@@ -31,6 +31,7 @@
 #include "gguf.h"
 
 #include "../src/llama-kv-cache.h"
+#include "../src/llama-kv-cache-iswa.h"
 #include "../src/llama-context.h"
 #include "../src/llama-arch.h"
 #include "../src/llama-model-saver.h"
@@ -89,6 +90,17 @@ static llama_model * make_model(bool resident = false, llm_arch arch = LLM_ARCH_
             const int32_t sections[4] = { 32, 48, 48, 0 }; // M-RoPE: time, y, x
             gguf_set_arr_data(meta, (std::string(llm_arch_name(arch)) + ".rope.dimension_sections").c_str(), GGUF_TYPE_INT32, sections, 4);
         }
+        if (arch == LLM_ARCH_GEMMA4) {
+            const uint32_t pattern[n_layer] = { 1, 0, 1, 0 };
+            const auto key = std::string(llm_arch_name(arch)) + ".attention.sliding_window_pattern";
+            gguf_set_arr_data(meta, key.c_str(), GGUF_TYPE_UINT32, pattern, n_layer);
+            ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW, uint32_t(256));
+            ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH, uint32_t(512));
+            ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH, uint32_t(512));
+            ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH_SWA, uint32_t(256));
+            ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH_SWA, uint32_t(256));
+            ms.add_kv(LLM_KV_EMBEDDING_LENGTH_PER_LAYER, uint32_t(0));
+        }
         std::vector<std::string> tokens(n_vocab);
         for (uint32_t i = 0; i < n_vocab; ++i) tokens[i] = "tok_" + std::to_string(i);
         ms.add_kv(LLM_KV_TOKENIZER_MODEL,  "test");
@@ -138,6 +150,7 @@ static llama_context * make_ctx(llama_model * model, const sj_cfg & c, uint32_t 
     cp.n_threads_batch = 4;
     cp.n_seq_max = n_seq;
     cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    if (model->arch == LLM_ARCH_GEMMA4) { cp.swa_full = false; }
     if (!c.plain) {
         cp.sj_kvarn_bits_k = c.bits_k;
         cp.sj_kvarn_bits_v = c.bits_v;
@@ -346,6 +359,37 @@ static void device_bytes_case(llama_model * model) {
 
 static bool same_logits(const std::vector<float> & a, const std::vector<float> & b) {
     return a.size() == b.size() && memcmp(a.data(), b.data(), a.size()*sizeof(float)) == 0;
+}
+
+// Mixed D256 SWA / D512 full-history graph, with real stores, seals and slot reuse.
+static void mixed_swa_case(llama_model * model, const sj_cfg & cfg) {
+    llama_context_ptr src(make_ctx(model, cfg));
+    llama_context_ptr dst(make_ctx(model, cfg));
+    require(src && dst, "mixed SWA contexts");
+    auto * memory = dynamic_cast<llama_kv_cache_iswa *>(llama_get_memory(src.get()));
+    require(memory && memory->get_base()->is_sj_kvarn() && memory->get_swa()->is_sj_kvarn(), "both caches use SJ");
+    require(memory->get_swa()->get_size() == 512, "SWA storage bounded to window plus ubatch");
+    require(model->hparams.n_embd_head_k(0) == 256 && model->hparams.n_embd_head_k(1) == 512, "mixed head sizes");
+    for (llama_pos end : { 384, 768, 1152 }) {
+        decode(src.get(), end - 384, end, 128);
+        const auto saved = seq_state(src.get());
+        require(llama_state_seq_set_data(dst.get(), saved.data(), saved.size(), 0) == saved.size(), "mixed sequence restore");
+        require(seq_state(dst.get()) == saved, "mixed sequence bytes survive wrapped slots");
+        const auto a = decode(src.get(), end, end + 1, 1, 7);
+        const auto b = decode(dst.get(), end, end + 1, 1, 7);
+        for (float v : a) { require(std::isfinite(v), "mixed logits finite"); }
+        require(same_logits(a, b), "mixed restored continuation bit-identical");
+        require(llama_memory_seq_rm(llama_get_memory(src.get()), 0, end, -1), "mixed one-token rollback");
+    }
+    const auto before = seq_state(src.get());
+    require(!llama_memory_seq_rm(llama_get_memory(src.get()), 0, 128, -1), "overwritten SWA window refuses suffix cut");
+    require(seq_state(src.get()) == before, "refused cut leaves both caches unchanged");
+    std::vector<uint8_t> whole(llama_state_get_size(src.get()));
+    require(llama_state_get_data(src.get(), whole.data(), whole.size()) == whole.size(), "mixed whole-state save");
+    require(llama_state_set_data(dst.get(), whole.data(), whole.size()) == whole.size(), "mixed whole-state restore");
+    require(seq_state(dst.get()) == before, "whole restore preserves both slot layouts");
+    require(same_logits(decode(src.get(), 1152, 1153, 1, 9), decode(dst.get(), 1152, 1153, 1, 9)), "whole restore continuation identical");
+    printf("OK: mixed D256 SWA / D512 full SJ cache, bounded slots, wrapped sequence/whole state and rollback\n");
 }
 
 static void exact_sink_case(llama_model * model) {
@@ -1843,6 +1887,7 @@ int main(int argc, char ** argv) {
     }
     const bool scratch_views = argc > 1 && strcmp(argv[1], "--scratch-views") == 0;
     const bool resident = argc > 1 && strcmp(argv[1], "--resident") == 0;
+    const bool mixed_swa = argc > 1 && strcmp(argv[1], "--mixed-swa") == 0;
     const bool scalar_only = argc > 1 && strcmp(argv[1], "--scalar-only") == 0;
     const bool device_bytes = argc > 1 && strcmp(argv[1], "--device-bytes") == 0;
     const bool exact_sink = argc > 1 && strcmp(argv[1], "--exact-sink") == 0;
@@ -1854,13 +1899,21 @@ int main(int argc, char ** argv) {
     llama_log_set([](ggml_log_level level, const char * text, void *) {
         if (level == GGML_LOG_LEVEL_ERROR) g_last_error = text;
     }, nullptr);
-    llama_model * model = make_model(resident);
+    llama_model * model = make_model(resident, mixed_swa ? LLM_ARCH_GEMMA4 : LLM_ARCH_LLAMA);
     if (!model) {
         fprintf(stderr, "model init failed\n");
         return 1;
     }
 
     const sj_cfg s44  = { "4/4",        4, 4, GGML_TYPE_F32 };
+    if (mixed_swa) {
+        int result = 0;
+        try { mixed_swa_case(model, s44); }
+        catch (const std::exception & e) { fprintf(stderr, "mixed SWA: FAIL: %s (%s)\n", e.what(), g_last_error.c_str()); result = 1; }
+        llama_model_free(model);
+        llama_backend_free();
+        return result;
+    }
     if (exact_sink) {
         int result = 0;
         try {

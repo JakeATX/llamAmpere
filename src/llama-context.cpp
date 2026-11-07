@@ -14647,9 +14647,19 @@ llama_context * llama_init_from_model(llama_model * model, llama_context_params 
                     continue;
                 }
             }
-            if (model->hparams.n_embd_head_k(il) != 256 || model->hparams.n_embd_head_v(il) != 256) {
-                LLAMA_LOG_ERROR("%s: SJ-KVaRN cache requires 256-channel K/V heads (layer %u has %u/%u)\n", __func__,
-                        il, model->hparams.n_embd_head_k(il), model->hparams.n_embd_head_v(il));
+            const uint32_t D = model->hparams.n_embd_head_k(il);
+            if ((D != 256 && D != 512) || model->hparams.n_embd_head_v(il) != D) {
+                LLAMA_LOG_ERROR("%s: SJ-KVaRN cache requires equal 256- or 512-channel K/V heads (layer %u has %u/%u)\n", __func__,
+                        il, D, model->hparams.n_embd_head_v(il));
+                return nullptr;
+            }
+            const bool edge = params.sj_kvarn_edge_layers > 0 &&
+                    (il < params.sj_kvarn_edge_layers || il + params.sj_kvarn_edge_layers >= model->hparams.n_layer());
+            if (D == 512 && ((edge ? params.sj_kvarn_edge_bits_k : params.sj_kvarn_bits_k) != 4 ||
+                             (edge ? params.sj_kvarn_edge_bits_v : params.sj_kvarn_bits_v) != 4 ||
+                             (edge ? params.sj_kvarn_edge_body_type : params.sj_kvarn_body_type) != GGML_TYPE_F32 ||
+                             (params.sj_kvarn_transform && params.sj_kvarn_transform[0]))) {
+                LLAMA_LOG_ERROR("%s: 512-channel SJ-KVaRN requires scalar K4/V4 and the standard rotation\n", __func__);
                 return nullptr;
             }
         }

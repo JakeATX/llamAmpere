@@ -256,7 +256,14 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
     const llama_hparams * hparams_base = &hparams;
     ggml_type type_k_swa = type_k;
     ggml_type type_v_swa = type_v;
-    if (sj_kvarn.enabled()) {
+    // SJ-KVaRN on both halves: models other than Inkling and the Inkling DSpark drafter (INKKV above) seal the
+    // full-attention half and keep bounded, unsealed SJ staging slots on the SWA half (256- or 512-channel heads).
+    const bool sj_both = sj_kvarn.enabled() && model.arch != LLM_ARCH_INKLING2 && model.arch != LLM_ARCH_INKLING2_LOOP &&
+            model.arch != LLM_ARCH_DFLASH;
+    if (sj_both && (has_swa_mid || base_ring)) {
+        throw std::runtime_error("SJ-KVaRN on both iSWA halves: no mid sliding tier or windowed full-attention cache");
+    }
+    if (sj_kvarn.enabled() && !sj_both) {
         bool pack = false;
         for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {
             if ((!filter || filter(il)) && !hparams.is_swa(il) && hparams.n_embd_head_k(il) == 128 && hparams.n_embd_head_v(il) == 128 &&
@@ -325,7 +332,7 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
     // per-stream SWA caches. The mask holes of the first build came from the prepare() dry run, which did not put back
     // the cells a later ubatch purged (llama-kv-dryrun.h; LLAMA_INKKV_SWA_DRYRUN_KEEP=0 = that old dry run).
     bool swa_unified = unified;
-    if (!unified && !swa_full && sj_kvarn.enabled() && n_seq_max > 1 && hparams.n_swa > 0) {
+    if (!unified && !swa_full && sj_kvarn.enabled() && !sj_both && n_seq_max > 1 && hparams.n_swa > 0) {
         const char * e = getenv("LLAMA_INKKV_SWA_SHARED");
         if (e && *e && atoi(e) != 0) {
             swa_unified = true;
@@ -339,13 +346,20 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
     LLAMA_LOG_INFO("%s: creating     SWA KV cache, size = %u cells\n", __func__, size_swa);
 
     const bool swa_is_full_length = size_swa == kv_size; // fork (DSPARKWIN): the context, not a windowed base ring
+    // SJ-KVaRN on both halves (not INKKV): SWA has no permanent sink; its slots hold only the visible window and
+    // ubatch headroom. INKKV keeps a plain SWA cache.
+    llama_sj_kvarn_config sj_swa;
+    if (sj_both) {
+        sj_swa = sj_kvarn;
+        sj_swa.sink_type = GGML_TYPE_COUNT;
+    }
     kv_swa = std::make_unique<llama_kv_cache>(
             model, no_alloc, hparams, type_k_swa, type_v_swa,
             v_trans, offload, swa_unified, size_swa, n_seq_max,
             hparams.n_swa, hparams.swa_type, mem_other_swa, filter_swa, reuse, share,
             "", swa_is_full_length ? kv_stream_stage_bytes : 0,
             swa_is_full_length ? kv_stream_phase_arena : nullptr,
-            swa_is_full_length ? kv_stream_maximum_pool_bytes : 0);
+            swa_is_full_length ? kv_stream_maximum_pool_bytes : 0, sj_swa);
     if (swa_shared) {
         kv_swa->set_first_fit(true);
     }
@@ -373,6 +387,11 @@ void llama_kv_cache_iswa::clear(bool data) {
 }
 
 bool llama_kv_cache_iswa::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+    // Check the retained window before changing either half of an SJ cache (SJ-KVaRN on both halves).
+    if (kv_base->is_sj_kvarn() && kv_swa->is_sj_kvarn()) {
+        return kv_swa->sj_kvarn_swa_can_rm(seq_id, p0, p1) &&
+               kv_base->seq_rm(seq_id, p0, p1) && kv_swa->seq_rm(seq_id, p0, p1);
+    }
     bool res = true;
 
     if (kv_base->is_sj_kvarn()) {
