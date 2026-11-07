@@ -436,6 +436,10 @@ static void mixed_swa_case(llama_model * model, const sj_cfg & cfg, const char *
         require(llama_memory_seq_rm(llama_get_memory(src.get()), 0, end, -1), "mixed one-token rollback");
     }
     const auto before = seq_state(src.get());
+    for (llama_seq_id id : { -2, -1, (llama_seq_id) memory->get_base()->get_n_stream() }) {
+        require(!llama_sj_kvarn_prefill_cut(src.get(), id, 1024), "mixed prefill cut refuses invalid sequence IDs");
+        require(seq_state(src.get()) == before, "invalid sequence cut leaves both caches unchanged");
+    }
     require(memory->get_base()->sj_kvarn_rm_floor(0, 256) == 256, "full cache alone allows the overwritten SWA cut");
     require(llama_sj_kvarn_rm_floor(src.get(), 0, 256) == 0, "overwritten SWA cut requires a fresh prompt");
     require(llama_sj_kvarn_rm_floor(src.get(), 0, 1024) == 1024, "recent SWA cut keeps the cached prompt");
