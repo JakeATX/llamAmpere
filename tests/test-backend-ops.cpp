@@ -30755,6 +30755,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(4, 24, 4, 3, 1024, true, false, GGML_TYPE_Q8_0, 256, false, GGML_TYPE_I16, 4, 4));
     // fork: wide scalar records: all GQA dispatch classes, rotation modes and prompt tiles.
     for (ggml_type staging : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_TQ6_0}) {
+        // More than 128 K/V tiles must reuse each wide CTA's scratch and metadata.
+        test_cases.emplace_back(new test_sj_kvarn_seal(512, 128, 2, 33, 4, 4, 16, true, staging));
+        for (int groups : {0, 17}) {
+            test_cases.emplace_back(new test_sj_kvarn_seal_dyn(512, 128, 4, 128, 20*128,
+                128 + 5*128, 128 + (5 + groups)*128, 40, 40, 4, 4, 16, staging, GGML_TYPE_F32, true));
+        }
         for (bool strided : {false, true}) {
             test_cases.emplace_back(new test_sj_kvarn_seal(512, 128, 4, 2, 4, 4, 16, strided, staging));
         }
