@@ -436,6 +436,11 @@ static void mixed_swa_case(llama_model * model, const sj_cfg & cfg, const char *
         require(llama_memory_seq_rm(llama_get_memory(src.get()), 0, end, -1), "mixed one-token rollback");
     }
     const auto before = seq_state(src.get());
+    require(memory->get_base()->sj_kvarn_rm_floor(0, 256) == 256, "full cache alone allows the overwritten SWA cut");
+    require(llama_sj_kvarn_rm_floor(src.get(), 0, 256) == 0, "overwritten SWA cut requires a fresh prompt");
+    require(llama_sj_kvarn_rm_floor(src.get(), 0, 1152) == 1152, "recent SWA cut keeps the cached prompt");
+    require(!llama_sj_kvarn_prefill_cut(src.get(), 0, 256), "prefill cut refuses an overwritten SWA window");
+    require(seq_state(src.get()) == before, "refused prefill cut leaves both caches unchanged");
     require(!llama_memory_seq_rm(llama_get_memory(src.get()), 0, 128, -1), "overwritten SWA window refuses suffix cut");
     require(seq_state(src.get()) == before, "refused cut leaves both caches unchanged");
     std::vector<uint8_t> whole(llama_state_get_size(src.get()));

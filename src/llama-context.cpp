@@ -3969,7 +3969,13 @@ int32_t llama_sj_kvarn_compress_idle_keep(llama_context * ctx, llama_seq_id seq_
 
 llama_pos llama_sj_kvarn_rm_floor(llama_context * ctx, llama_seq_id seq_id, llama_pos pos) {
     auto * kv = ctx ? llama_sj_kvarn_cache(ctx->get_memory()) : nullptr;
-    return kv && kv->is_sj_kvarn() ? kv->sj_kvarn_rm_floor(seq_id, pos) : pos;
+    if (!kv || !kv->is_sj_kvarn()) { return pos; }
+    pos = kv->sj_kvarn_rm_floor(seq_id, pos);
+    if (auto * sw = dynamic_cast<llama_kv_cache_iswa *>(ctx->get_memory())) {
+        // fork: an overwritten SWA window needs a fresh prompt, even if the full cache can cut here.
+        if (!sw->get_swa()->sj_kvarn_swa_can_rm(seq_id, pos, -1)) { return 0; }
+    }
+    return pos;
 }
 
 llama_pos llama_sj_kvarn_group_floor(llama_context * ctx, llama_pos pos) {
@@ -3983,6 +3989,9 @@ llama_pos llama_sj_kvarn_group_floor(llama_context * ctx, llama_pos pos) {
 bool llama_sj_kvarn_prefill_cut(llama_context * ctx, llama_seq_id seq_id, llama_pos pos) {
     auto * kv = ctx ? llama_sj_kvarn_cache(ctx->get_memory()) : nullptr;
     if (!kv || !kv->is_sj_kvarn() || pos <= 0) { return false; }
+    if (auto * sw = dynamic_cast<llama_kv_cache_iswa *>(ctx->get_memory())) {
+        if (!sw->get_swa()->sj_kvarn_swa_can_rm(seq_id, pos, -1)) { return false; }
+    }
     return kv->sj_kvarn_prefill_cut(seq_id, pos);
 }
 
