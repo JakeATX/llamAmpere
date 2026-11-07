@@ -3972,6 +3972,9 @@ llama_pos llama_sj_kvarn_rm_floor(llama_context * ctx, llama_seq_id seq_id, llam
     if (!kv || !kv->is_sj_kvarn()) { return pos; }
     pos = kv->sj_kvarn_rm_floor(seq_id, pos);
     if (auto * sw = dynamic_cast<llama_kv_cache_iswa *>(ctx->get_memory())) {
+        if (seq_id < -1 || (seq_id >= 0 && (uint32_t) seq_id >= kv->get_n_stream())) {
+            return pos;
+        }
         // fork: an overwritten SWA window needs a fresh prompt, even if the full cache can cut here.
         if (!sw->get_swa()->sj_kvarn_swa_can_rm(seq_id, pos, -1)) { return 0; }
     }

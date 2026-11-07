@@ -440,6 +440,15 @@ static void mixed_swa_case(llama_model * model, const sj_cfg & cfg, const char *
         require(!llama_sj_kvarn_prefill_cut(src.get(), id, 1024), "mixed prefill cut refuses invalid sequence IDs");
         require(seq_state(src.get()) == before, "invalid sequence cut leaves both caches unchanged");
     }
+    for (llama_seq_id id : { -2, (llama_seq_id) memory->get_base()->get_n_stream(), INT32_MAX }) {
+        for (llama_pos pos : { 256, 1024 }) {
+            require(llama_sj_kvarn_rm_floor(src.get(), id, pos) == memory->get_base()->sj_kvarn_rm_floor(id, pos),
+                    "mixed floor preserves full-cache behavior for invalid sequence IDs");
+            require(seq_state(src.get()) == before, "invalid sequence floor leaves both caches unchanged");
+        }
+    }
+    require(llama_sj_kvarn_rm_floor(src.get(), -1, 256) == 0 && llama_sj_kvarn_rm_floor(src.get(), -1, 1024) == 1024,
+            "all-sequence floor still checks the retained SWA window");
     require(memory->get_base()->sj_kvarn_rm_floor(0, 256) == 256, "full cache alone allows the overwritten SWA cut");
     require(llama_sj_kvarn_rm_floor(src.get(), 0, 256) == 0, "overwritten SWA cut requires a fresh prompt");
     require(llama_sj_kvarn_rm_floor(src.get(), 0, 1024) == 1024, "recent SWA cut keeps the cached prompt");
