@@ -1267,10 +1267,12 @@ static bool lsa_graph_reusable(const llm_graph_input_attn_kv & inp, const llama_
 }
 
 bool llm_graph_input_attn_kv::can_reuse(const llm_graph_params & params) {
-    const auto * mctx = static_cast<const llama_kv_cache_context *>(params.mctx);
+    mctx = static_cast<const llama_kv_cache_context *>(params.mctx);
 
-    this->mctx = mctx;
+    return can_reuse_impl(params);
+}
 
+bool llm_graph_input_attn_kv::can_reuse_impl(const llm_graph_params & params) {
     bool res = true;
 
     res &= self_k_idxs->ne[0] == params.ubatch.n_tokens;
@@ -1399,6 +1401,12 @@ bool llm_graph_input_attn_k_dsa_iswa::can_reuse(const llm_graph_params & params)
 }
 
 void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
+    if (sj_base) {
+        sj_base->set_input(ubatch);
+        sj_swa->set_input(ubatch);
+        return;
+    }
+
     // base tensors may not be allocated if there are no non-SWA attention layers
     if (self_k_idxs && self_k_idxs->buffer) {
         mctx->get_base()->set_input_k_idxs(self_k_idxs, ubatch);
@@ -1439,6 +1447,14 @@ bool llm_graph_input_attn_kv_iswa::can_reuse(const llm_graph_params & params) {
     const auto * mctx = static_cast<const llama_kv_cache_iswa_context *>(params.mctx);
 
     this->mctx = mctx;
+
+    if (sj_base) {
+        sj_base->mctx = mctx->get_base();
+        sj_swa->mctx = mctx->get_swa();
+        bool res = sj_base->can_reuse_impl(params);
+        res &= sj_swa->can_reuse_impl(params);
+        return res;
+    }
 
     bool res = true;
 
@@ -5437,18 +5453,19 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
     const llama_hparams & hparams,
     const llama_cparams & cparams,
     const llama_kv_cache_context * mctx_cur,
-    bool is_reserve) {
+    bool is_reserve,
+    bool is_iswa = false) {
 
     auto inp = std::make_unique<llm_graph_input_attn_kv>(hparams, cparams, mctx_cur);
     inp->tree1seq_live = mctx_cur->tree1seq_live(&ubatch);
 
     {
-        GGML_ASSERT(hparams.swa_type == LLAMA_SWA_TYPE_NONE && "Use llama_kv_cache_iswa for SWA");
+        GGML_ASSERT((is_iswa || hparams.swa_type == LLAMA_SWA_TYPE_NONE) && "Use llama_kv_cache_iswa for SWA");
 
         inp->self_k_idxs = mctx_cur->build_input_k_idxs(ctx0, ubatch);
         inp->self_v_idxs = mctx_cur->build_input_v_idxs(ctx0, ubatch);
 
-        inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, mctx_cur, ubatch, cparams, /*allow_packed=*/true);
+        inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, mctx_cur, ubatch, cparams, /*allow_packed=*/!is_iswa);
     }
 
     inp->self_k_rot = mctx_cur->get_k_rot();
@@ -9421,6 +9438,11 @@ ggml_tensor * llm_graph_context::build_attn(
             int       il) const {
     const bool is_swa = hparams.is_swa(il);
 
+    if (inp->sj_base) {
+        auto * sj_inp = is_swa ? inp->sj_swa.get() : inp->sj_base.get();
+        return build_attn(sj_inp, wo, wo_b, wo_s, q_cur, k_cur, v_cur, kq_b, sinks, v_mla, kq_scale, il);
+    }
+
     const auto & kq_mask = is_swa ? inp->self_attn_mask_swa.raw  : inp->self_attn_mask.raw;
     const auto & kv_rows = is_swa ? inp->self_attn_mask_swa.rows : inp->self_attn_mask.rows;
 
@@ -9642,6 +9664,15 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
     const auto * mctx_cur = static_cast<const llama_kv_cache_iswa_context *>(mctx);
 
     auto inp = std::make_unique<llm_graph_input_attn_kv_iswa>(hparams, cparams, mctx_cur);
+
+    // SJ-KVaRN on both halves (sliding-window SJ caches): each half gets its own full SJ input set. A base-only SJ
+    // cache (INKKV: the Inkling DSpark drafter) keeps the shared iSWA inputs below.
+    if (mctx_cur->get_base()->is_sj_kvarn() && mctx_cur->get_swa()->is_sj_kvarn()) {
+        GGML_ASSERT(mctx_cur->get_swa_mid() == nullptr && "SJ-KVaRN sliding-window caches: no mid sliding tier");
+        inp->sj_base = build_attn_inp_kv_impl(ctx0, ubatch, hparams, cparams, mctx_cur->get_base(), is_reserve, true);
+        inp->sj_swa  = build_attn_inp_kv_impl(ctx0, ubatch, hparams, cparams, mctx_cur->get_swa(),  is_reserve, true);
+        return (llm_graph_input_attn_kv_iswa *) res->add_input(std::move(inp));
+    }
 
     {
         inp->self_k_idxs = mctx_cur->get_base()->build_input_k_idxs(ctx0, ubatch);

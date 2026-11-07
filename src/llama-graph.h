@@ -511,6 +511,8 @@ public:
 
     bool can_reuse(const llm_graph_params & params) override;
 
+    bool can_reuse_impl(const llm_graph_params & params);
+
     ggml_tensor * get_k_idxs() const { return self_k_idxs; }
     ggml_tensor * get_v_idxs() const { return self_v_idxs; }
 
@@ -759,6 +761,9 @@ public:
     void set_input(const llama_ubatch * ubatch) override;
 
     bool can_reuse(const llm_graph_params & params) override;
+
+    std::unique_ptr<llm_graph_input_attn_kv> sj_base;
+    std::unique_ptr<llm_graph_input_attn_kv> sj_swa;
 
     ggml_tensor * get_k_idxs()         const { return self_k_idxs; }
     ggml_tensor * get_v_idxs()         const { return self_v_idxs; }
