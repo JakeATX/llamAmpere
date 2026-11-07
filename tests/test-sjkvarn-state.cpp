@@ -110,10 +110,10 @@ static llama_model * make_model(bool resident = false, llm_arch arch = LLM_ARCH_
     }
     llama_model_params mp = llama_model_default_params();
     ggml_backend_dev_t no_devices[] = { nullptr };
-    if (resident) {
+    if (resident || getenv("SJ_TEST_GPU")) {
         mp.n_gpu_layers = 99;
-    } else if (!getenv("SJ_TEST_GPU")) {
-        mp.devices = no_devices; // CPU only, also in a CUDA build (SJ_TEST_GPU=1: default devices, all layers offloaded)
+    } else {
+        mp.devices = no_devices; // CPU only, also in a CUDA build
     }
     llama_model * model = llama_model_init_from_user(meta, tensor_data, nullptr, mp);
     gguf_free(meta);
@@ -170,6 +170,22 @@ static llama_context * make_ctx(llama_model * model, const sj_cfg & c, uint32_t 
         cp.kv_gpu_tokens = c.resident;
     }
     llama_context * ctx = llama_init_from_model(model, cp);
+    if (ctx && model->arch == LLM_ARCH_GEMMA4 && getenv("SJ_TEST_GPU")) {
+        try {
+            auto * memory = dynamic_cast<llama_kv_cache_iswa *>(llama_get_memory(ctx));
+            require(memory != nullptr, "GPU mixed test uses ISWA cache");
+            for (uint32_t il = 0; il < n_layer; ++il) {
+                auto * cache = model->hparams.is_swa(il) ? memory->get_swa() : memory->get_base();
+                const ggml_tensor * body = cache->get_sj_kvarn_body(il);
+                require(ggml_backend_dev_type(model->dev_layer(il)) == GGML_BACKEND_DEVICE_TYPE_GPU, "mixed model layer runs on GPU");
+                require(body && body->buffer, "mixed GPU body allocated");
+                require(ggml_backend_buft_get_device(ggml_backend_buffer_get_type(body->buffer)) == model->dev_layer(il), "mixed cache body stays on layer GPU");
+            }
+        } catch (...) {
+            llama_free(ctx);
+            throw;
+        }
+    }
     if (ctx && c.resident && !c.plain) {
         try {
             auto * cache = dynamic_cast<llama_kv_cache *>(llama_get_memory(ctx));
@@ -372,6 +388,7 @@ static void mixed_swa_case(llama_model * model, const sj_cfg & cfg, const char *
     require(memory && memory->get_base()->is_sj_kvarn() && memory->get_swa()->is_sj_kvarn(), "both caches use SJ");
     require(memory->get_swa()->get_size() == 512, "SWA storage bounded to window plus ubatch");
     require(model->hparams.n_embd_head_k(0) == 256 && model->hparams.n_embd_head_k(1) == 512, "mixed head sizes");
+    if (getenv("SJ_TEST_GPU")) { printf("OK: mixed CUDA placement: all 4 model layers and both SJ cache bodies on GPU\n"); }
     for (llama_pos end : { 384, 768, 1152 }) {
         decode(src.get(), end - 384, end, 128);
         const auto saved = seq_state(src.get());
