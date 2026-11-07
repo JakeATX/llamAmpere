@@ -6958,6 +6958,9 @@ const slot_info_vec_t *   sinfos_in) {
         if (sj_kvarn_swa && cell_count > v_cells[strm].size()) {
             throw std::runtime_error("SJ-KVaRN SWA: saved cell count exceeds cache capacity");
         }
+        if (sj_kvarn_swa && single_seq && mirror_used) {
+            throw std::runtime_error("SJ-KVaRN SWA: a saved sequence has multiple populated streams");
+        }
 
         slot_info sinfo;
 

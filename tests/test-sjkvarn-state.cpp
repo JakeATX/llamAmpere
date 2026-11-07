@@ -501,6 +501,18 @@ static void mixed_swa_case(llama_model * model, const sj_cfg & cfg, const char *
                 LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == 0, "mixed invalid SWA saved layout refused");
         require(seq_state(src.get()) == before, "invalid SWA saved layout leaves both caches unchanged");
     }
+    auto duplicate = partial;
+    const uint32_t streams = 2;
+    std::memcpy(duplicate.data() + count_offset - sizeof(uint32_t), &streams, sizeof(streams));
+    duplicate.insert(duplicate.end(), partial.begin() + count_offset, partial.end());
+    g_last_error.clear();
+    require(llama_state_seq_set_data_ext(dst.get(), duplicate.data(), duplicate.size(), 0,
+            LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == 0, "mixed SWA per-sequence restore refuses multiple populated streams");
+    require(g_last_error.find("multiple populated streams") != std::string::npos, "mixed duplicate streams rejected by stream validation");
+    require(llama_state_seq_set_data(dst.get(), before.data(), before.size(), 0) == before.size(),
+            "mixed sequence restores after a rejected multi-stream state");
+    require(seq_state(dst.get()) == before, "mixed sequence bytes recover after a rejected multi-stream state");
+    printf("OK: mixed per-sequence SWA restore rejects duplicate populated streams and recovers bytes\n");
     for (llama_seq_id id : { -2, -1, (llama_seq_id) memory->get_base()->get_n_stream() }) {
         require(!llama_sj_kvarn_prefill_cut(src.get(), id, 1024), "mixed prefill cut refuses invalid sequence IDs");
         require(seq_state(src.get()) == before, "invalid sequence cut leaves both caches unchanged");
