@@ -399,6 +399,10 @@ static void mixed_swa_case(llama_model * model, const sj_cfg & cfg) {
         require(cache != nullptr, "mixed exact memory");
         decode(ctx.get(), 0, 384, 128);
         const auto before_exact = seq_state(ctx.get());
+        const auto partial = seq_state(ctx.get(), LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        require(llama_state_seq_set_data_ext(ctx.get(), partial.data(), partial.size(), 0,
+                LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == partial.size(), "mixed partial restore without exact suffix");
+        require(seq_state(ctx.get()) == before_exact, "mixed partial restore without suffix preserves cache bytes");
         const auto checkpoint = seq_state(ctx.get(), flags);
         const auto sealed = cache->get_base()->get_sj_kvarn_sealed_end();
         llama_pos pos_end = -1;
@@ -411,7 +415,9 @@ static void mixed_swa_case(llama_model * model, const sj_cfg & cfg) {
         }
         require(cache->get_base()->get_sj_kvarn_sealed_end() > sealed, "mixed exact continuation crosses seals");
         for (int reuse = 0; reuse < 2; ++reuse) {
-            require(llama_state_seq_set_data_ext(ctx.get(), checkpoint.data(), checkpoint.size(), 0, flags) == checkpoint.size(),
+            const auto restore_flags = reuse == 1 && (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) ?
+                    LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY : flags;
+            require(llama_state_seq_set_data_ext(ctx.get(), checkpoint.data(), checkpoint.size(), 0, restore_flags) == checkpoint.size(),
                     "mixed exact checkpoint restore");
             require(cache->get_base()->get_sj_kvarn_sealed_end() == sealed, "mixed exact restores base seal boundary");
             require(llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, 384, -1), "mixed exact trim restored sequence");
