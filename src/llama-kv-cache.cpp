@@ -376,7 +376,8 @@ llama_kv_cache::llama_kv_cache(
             if (sj_kvarn_noseal) {
                 throw std::runtime_error("SJ-KVaRN SWA cannot use LLAMA_SJKVARN_NOSEAL");
             }
-            sj_kvarn_cap = GGML_PAD(kv_size, 128);
+            // The first sink slots already live before the ring. Only the remaining slots need ring rows.
+            sj_kvarn_cap = GGML_PAD(kv_size > sj_kvarn.sink ? kv_size - sj_kvarn.sink : 1u, 128);
             sj_kvarn_grid = sj_kvarn_split_grid = 0;
         }
         // Records the pool can ever hold: every seal target is sink + group*floor((end - tail - sink)/group) with

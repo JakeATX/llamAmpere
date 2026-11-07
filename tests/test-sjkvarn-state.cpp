@@ -138,6 +138,7 @@ struct sj_cfg {
     bool      plain = false;        // plain f16 cache (no SJ-KVaRN)
     const char * transform = nullptr; // EXPERIMENTAL WUSH-KV transform file (--sjkvarn-transform)
     uint32_t resident = 0;
+    uint32_t sink_rows = 128;
 };
 
 static llama_context * make_ctx(llama_model * model, const sj_cfg & c, uint32_t n_seq = 1, bool unified = false, uint32_t n_ctx = 4096) {
@@ -158,7 +159,7 @@ static llama_context * make_ctx(llama_model * model, const sj_cfg & c, uint32_t 
         cp.sj_kvarn_body_type = c.body;
         cp.sj_kvarn_staging_type = c.staging;
         cp.sj_kvarn_sink_type = c.sink;
-        cp.sj_kvarn_sink = 128;
+        cp.sj_kvarn_sink = c.sink_rows;
         cp.sj_kvarn_tail = c.tail;
         cp.sj_kvarn_tail_max = c.tail_max;
         cp.sj_kvarn_flush_chunk = c.flush_chunk;
@@ -376,6 +377,40 @@ static void device_bytes_case(llama_model * model) {
 
 static bool same_logits(const std::vector<float> & a, const std::vector<float> & b) {
     return a.size() == b.size() && memcmp(a.data(), b.data(), a.size()*sizeof(float)) == 0;
+}
+
+static void mixed_swa_slots_case(llama_model * model, sj_cfg cfg) {
+    for (uint32_t sink : { 64u, 128u, 512u }) {
+        cfg.sink_rows = sink;
+        llama_context_ptr ctx(make_ctx(model, cfg));
+        require(ctx != nullptr, "mixed SWA slot context");
+        auto * memory = dynamic_cast<llama_kv_cache_iswa *>(llama_get_memory(ctx.get()));
+        require(memory && memory->get_swa()->get_size() == 512, "mixed SWA slot budget");
+        auto * cache = memory->get_swa();
+        const auto d = descriptor(cache, 0);
+        require(d[GGML_SJKVARN_DESC_CAP] > 0, "mixed SWA nonzero ring even when sink covers all slots");
+        for (uint32_t p = 0; p < cache->get_size(); ++p) {
+            const uint32_t row = p < sink ? p : sink + (p - sink) % d[GGML_SJKVARN_DESC_CAP];
+            require(row == p, "mixed SWA slot mapping stays the identity");
+        }
+        ggml_context * gctx = ggml_init({ 16*ggml_tensor_overhead(), nullptr, true });
+        require(gctx != nullptr, "mixed SWA slot view context");
+        llama_kv_cache::slot_info si;
+        si.s0 = si.s1 = 0; si.strm = { 0 }; si.idxs = { { 0 } };
+        const int64_t k_rows = cache->get_k(gctx, 0, 0, si)->ne[2];
+        const int64_t v_rows = cache->get_v(gctx, 0, 0, si)->ne[2];
+        ggml_free(gctx);
+        const int64_t expected_rows = sink == 64 ? 576 : sink == 128 ? 512 : 640;
+        require(k_rows == expected_rows && v_rows == expected_rows, "mixed SWA staging has no unused whole sink padding");
+        decode(ctx.get(), 0, 768, 128);
+        const auto saved = seq_state(ctx.get());
+        const auto logits = decode(ctx.get(), 768, 769, 1, 7);
+        for (float v : logits) { require(std::isfinite(v), "mixed SWA slot logits finite"); }
+        require(llama_state_seq_set_data(ctx.get(), saved.data(), saved.size(), 0) == saved.size(), "mixed SWA slot restore");
+        require(seq_state(ctx.get()) == saved, "mixed SWA slot bytes survive restore");
+        require(same_logits(logits, decode(ctx.get(), 768, 769, 1, 7)), "mixed SWA slot continuation unchanged");
+    }
+    printf("OK: mixed SWA sink sizes 64/128/512 keep bounded staging, identity slot mapping and restored bytes/logits\n");
 }
 
 // Mixed D256 SWA / D512 full-history graph, with real stores, seals and slot reuse.
@@ -1987,7 +2022,7 @@ int main(int argc, char ** argv) {
     const sj_cfg s44  = { "4/4",        4, 4, GGML_TYPE_F32 };
     if (mixed_swa) {
         int result = 0;
-        try { mixed_swa_case(model, s44, tmp_dir); }
+        try { mixed_swa_slots_case(model, s44); mixed_swa_case(model, s44, tmp_dir); }
         catch (const std::exception & e) { fprintf(stderr, "mixed SWA: FAIL: %s (%s)\n", e.what(), g_last_error.c_str()); result = 1; }
         llama_model_free(model);
         llama_backend_free();
