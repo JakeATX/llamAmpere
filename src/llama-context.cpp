@@ -12816,7 +12816,10 @@ class llama_io_read_file : public llama_io_read_i {
     size_t n_bytes() override { return size_read; }
 
     // the sequence/session data runs to the end of the file, so an optional suffix section can be detected
-    size_t n_left() override { return file->size() - file->tell(); }
+    size_t n_left() override {
+        const size_t pos = file->tell();
+        return pos < file->size() ? file->size() - pos : 0;
+    }
 
   private:
     llama_file *         file;

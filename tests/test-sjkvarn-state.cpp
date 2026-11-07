@@ -362,7 +362,7 @@ static bool same_logits(const std::vector<float> & a, const std::vector<float> &
 }
 
 // Mixed D256 SWA / D512 full-history graph, with real stores, seals and slot reuse.
-static void mixed_swa_case(llama_model * model, const sj_cfg & cfg) {
+static void mixed_swa_case(llama_model * model, const sj_cfg & cfg, const char * tmp_dir) {
     llama_context_ptr src(make_ctx(model, cfg));
     llama_context_ptr dst(make_ctx(model, cfg));
     require(src && dst, "mixed SWA contexts");
@@ -403,7 +403,20 @@ static void mixed_swa_case(llama_model * model, const sj_cfg & cfg) {
         require(llama_state_seq_set_data_ext(ctx.get(), partial.data(), partial.size(), 0,
                 LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == partial.size(), "mixed partial restore without exact suffix");
         require(seq_state(ctx.get()) == before_exact, "mixed partial restore without suffix preserves cache bytes");
+        const std::string path = std::string(tmp_dir) + "/sjkvarn-mixed-" + std::to_string(flags) + ".bin";
+        const std::vector<llama_token> tokens = { 3, 5, 7 };
+        std::vector<llama_token> loaded(tokens.size());
+        size_t n_loaded = 0;
+        const size_t partial_size = llama_state_seq_save_file_ext(ctx.get(), path.c_str(), 0,
+                tokens.data(), tokens.size(), LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        require(partial_size > 0, "mixed partial file save without exact suffix");
+        require(llama_state_seq_load_file_ext(ctx.get(), path.c_str(), 0, loaded.data(), loaded.size(), &n_loaded,
+                LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == partial_size, "mixed partial file restore without exact suffix");
+        require(n_loaded == tokens.size() && loaded == tokens, "mixed partial file prompt tokens");
+        require(seq_state(ctx.get()) == before_exact, "mixed partial file without suffix preserves cache bytes");
         const auto checkpoint = seq_state(ctx.get(), flags);
+        const size_t file_size = llama_state_seq_save_file_ext(ctx.get(), path.c_str(), 0, tokens.data(), tokens.size(), flags);
+        require(file_size > partial_size, "mixed exact file includes full-cache suffix");
         const auto sealed = cache->get_base()->get_sj_kvarn_sealed_end();
         llama_pos pos_end = -1;
         require(llama_sj_kvarn_ckpt_sealed_end(checkpoint.data(), checkpoint.size(), &pos_end) == (int32_t) sealed,
@@ -414,11 +427,18 @@ static void mixed_swa_case(llama_model * model, const sj_cfg & cfg) {
             expected.push_back(decode(ctx.get(), p, p + 128, 128, 7));
         }
         require(cache->get_base()->get_sj_kvarn_sealed_end() > sealed, "mixed exact continuation crosses seals");
-        for (int reuse = 0; reuse < 2; ++reuse) {
-            const auto restore_flags = reuse == 1 && (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) ?
+        for (int reuse = 0; reuse < 4; ++reuse) {
+            const auto restore_flags = reuse % 2 == 1 && (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) ?
                     LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY : flags;
-            require(llama_state_seq_set_data_ext(ctx.get(), checkpoint.data(), checkpoint.size(), 0, restore_flags) == checkpoint.size(),
-                    "mixed exact checkpoint restore");
+            if (reuse < 2) {
+                require(llama_state_seq_set_data_ext(ctx.get(), checkpoint.data(), checkpoint.size(), 0, restore_flags) == checkpoint.size(),
+                        "mixed exact checkpoint restore");
+            } else {
+                n_loaded = 0;
+                require(llama_state_seq_load_file_ext(ctx.get(), path.c_str(), 0, loaded.data(), loaded.size(), &n_loaded,
+                        restore_flags) == file_size, "mixed exact checkpoint file restore");
+                require(n_loaded == tokens.size() && loaded == tokens, "mixed exact file prompt tokens");
+            }
             require(cache->get_base()->get_sj_kvarn_sealed_end() == sealed, "mixed exact restores base seal boundary");
             require(llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, 384, -1), "mixed exact trim restored sequence");
             require(seq_state(ctx.get()) == before_exact, "mixed exact restores both cache bytes after slot reuse");
@@ -427,7 +447,8 @@ static void mixed_swa_case(llama_model * model, const sj_cfg & cfg) {
                         "mixed exact continuation bit-identical across seals and SWA wraps");
             }
         }
-        printf("OK: mixed exact flags=%u restored twice after seals and SWA wraps with identical bytes and logits\n", flags);
+        std::remove(path.c_str());
+        printf("OK: mixed exact flags=%u restored from memory and file after seals and SWA wraps with identical bytes and logits\n", flags);
     }
 }
 
@@ -1931,7 +1952,7 @@ int main(int argc, char ** argv) {
     const bool device_bytes = argc > 1 && strcmp(argv[1], "--device-bytes") == 0;
     const bool exact_sink = argc > 1 && strcmp(argv[1], "--exact-sink") == 0;
     const bool compact = argc > 1 && strcmp(argv[1], "--compact") == 0;
-    const int tmp_arg = resident || scalar_only || compact ? 2 : 1;
+    const int tmp_arg = resident || scalar_only || compact || mixed_swa ? 2 : 1;
     const char * tmp_dir = argc > tmp_arg ? argv[tmp_arg] : (getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp");
     ggml_backend_load_all();
     llama_backend_init();
@@ -1947,7 +1968,7 @@ int main(int argc, char ** argv) {
     const sj_cfg s44  = { "4/4",        4, 4, GGML_TYPE_F32 };
     if (mixed_swa) {
         int result = 0;
-        try { mixed_swa_case(model, s44); }
+        try { mixed_swa_case(model, s44, tmp_dir); }
         catch (const std::exception & e) { fprintf(stderr, "mixed SWA: FAIL: %s (%s)\n", e.what(), g_last_error.c_str()); result = 1; }
         llama_model_free(model);
         llama_backend_free();
