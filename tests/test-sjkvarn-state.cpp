@@ -342,11 +342,11 @@ static std::vector<std::vector<uint8_t>> records(llama_context * ctx, uint32_t n
     return res;
 }
 
-static std::vector<uint8_t> seq_state(llama_context * ctx, llama_state_seq_flags flags = 0) {
-    const size_t n = llama_state_seq_get_size_ext(ctx, 0, flags);
+static std::vector<uint8_t> seq_state(llama_context * ctx, llama_state_seq_flags flags = 0, llama_seq_id seq = 0) {
+    const size_t n = llama_state_seq_get_size_ext(ctx, seq, flags);
     require(n > 0, "llama_state_seq_get_size > 0");
     std::vector<uint8_t> buf(n);
-    require(llama_state_seq_get_data_ext(ctx, buf.data(), n, 0, flags) == n, "llama_state_seq_get_data");
+    require(llama_state_seq_get_data_ext(ctx, buf.data(), n, seq, flags) == n, "llama_state_seq_get_data");
     return buf;
 }
 
@@ -420,21 +420,31 @@ static void mixed_swa_empty_case(llama_model * model, const sj_cfg & cfg) {
     const auto empty = seq_state(src.get());
     const auto expected = decode(src.get(), 0, 384, 128);
     const auto saved = seq_state(src.get());
+    decode(src.get(), 0, 384, 128, 3, 1);
     decode(dst.get(), 0, 768, 128, 9);
     decode(dst.get(), 0, 384, 128, 3, 1);
+    llama_pos other_pos = 384;
+    auto check_other = [&]() {
+        require(seq_state(dst.get(), 0, 1) == seq_state(src.get(), 0, 1), "empty restore preserves other sequence bytes");
+        require(same_logits(decode(dst.get(), other_pos, other_pos + 1, 1, 3, 1),
+                            decode(src.get(), other_pos, other_pos + 1, 1, 3, 1)), "empty restore preserves other sequence continuation");
+        ++other_pos;
+    };
     for (int reuse = 0; reuse < 2; ++reuse) {
         require(llama_state_seq_set_data(dst.get(), empty.data(), empty.size(), 0) == empty.size(), "mixed empty sequence restore");
         auto * memory = dynamic_cast<llama_kv_cache_iswa *>(llama_get_memory(dst.get()));
         require(memory && memory->get_base()->seq_pos_max(0) == -1 && memory->get_swa()->seq_pos_max(0) == -1,
                 "empty restore removes full and sliding cache cells");
-        require(memory->get_base()->seq_pos_max(1) == 383 && memory->get_swa()->seq_pos_max(1) == 383,
+        require(memory->get_base()->seq_pos_max(1) == other_pos - 1 && memory->get_swa()->seq_pos_max(1) == other_pos - 1,
                 "empty restore preserves the other sequence");
+        check_other();
         require(seq_state(dst.get()) == empty, "empty restore preserves serialized bytes");
         require(same_logits(decode(dst.get(), 0, 384, 128), expected), "empty restore matches fresh prefill logits");
         require(seq_state(dst.get()) == saved, "empty restore matches fresh prefill bytes");
         decode(dst.get(), 384, 768, 128, 9);
         require(llama_state_seq_set_data(dst.get(), saved.data(), saved.size(), 0) == saved.size(), "mixed nonempty sequence restore");
         require(seq_state(dst.get()) == saved, "other empty streams do not clear the restored sequence");
+        check_other();
     }
     printf("OK: mixed empty sequence restores clear both caches and match fresh bytes/logits; nonempty multi-stream restores survive\n");
 }
