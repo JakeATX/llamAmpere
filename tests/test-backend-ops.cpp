@@ -30757,6 +30757,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (ggml_type staging : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_TQ6_0}) {
         // More than 128 K/V tiles must reuse each wide CTA's scratch and metadata.
         test_cases.emplace_back(new test_sj_kvarn_seal(512, 128, 2, 33, 4, 4, 16, true, staging));
+        test_cases.emplace_back(new test_sj_kvarn_seal_dyn(512, 128, 4, 128, 20*128,
+            128 + 5*128, 128 + 6*128, 40, 40, 4, 4, 16, staging, GGML_TYPE_F32, true));
         for (int groups : {0, 17}) {
             test_cases.emplace_back(new test_sj_kvarn_seal_dyn(512, 128, 4, 128, 20*128,
                 128 + 5*128, 128 + (5 + groups)*128, 40, 40, 4, 4, 16, staging, GGML_TYPE_F32, true));

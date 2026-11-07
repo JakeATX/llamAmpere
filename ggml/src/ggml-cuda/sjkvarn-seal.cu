@@ -787,7 +787,14 @@ static __global__ void __launch_bounds__(NT, 1) k_sj_kvarn_seal(const char * __r
                                     uint8_t * __restrict__ body, const int32_t * __restrict__ desc,
                                     const sj_kvarn_seal_params p, half * global_tile = nullptr, const int n_tiles = 0) {
     if constexpr (max_dim > SJKVARN_SEAL_MAX_DIM) {
-        for (int tile_index = blockIdx.x; tile_index < n_tiles; tile_index += gridDim.x) {
+        int tile_end = n_tiles;
+        if (desc != nullptr) {
+            const int B = desc[GGML_SJKVARN_DESC_B], B_old = desc[GGML_SJKVARN_DESC_B_OLD];
+            const int n_new = B > B_old ? (B - B_old)/p.G : 0;
+            const int64_t active_tiles = int64_t(2)*p.hkv*n_new;
+            if (active_tiles < tile_end) { tile_end = (int) active_tiles; }
+        }
+        for (int tile_index = blockIdx.x; tile_index < tile_end; tile_index += gridDim.x) {
             sj_kvarn_seal_record<NT, max_dim>(ksrc, vsrc, body, desc, p, global_tile, tile_index);
             // All threads must finish this record before this CTA reuses its tile and metadata.
             __syncthreads();
