@@ -5653,7 +5653,8 @@ void llm_graph_context::build_attn_store(
 
     if (inp->self_sj_kvarn_desc != nullptr) {
         GGML_ASSERT(!mctx_cur->sj_kvarn_kunrot() && "LLAMA_INKKV_KUNROT: Inkling pair path only");
-        GGML_ASSERT(k_cur->ne[0] == 256 && v_cur->ne[0] == 256);
+        GGML_ASSERT((k_cur->ne[0] == 256 || k_cur->ne[0] == 512) &&
+                v_cur->ne[0] == k_cur->ne[0]);
         if (!ggml_is_contiguous(k_cur)) { k_cur = ggml_cont(ctx0, k_cur); }
         if (!ggml_is_contiguous(v_cur)) { v_cur = ggml_cont(ctx0, v_cur); }
         const int group = mctx_cur->get_sj_kvarn().body_type == GGML_TYPE_TURBO4_0 ? 128 : 256;
@@ -5695,7 +5696,8 @@ bool llm_graph_context::build_attn_sj_kvarn_rot(
     const auto * sj_wush = mctx_cur->get_sj_wush(il); // EXPERIMENTAL WUSH-KV layer
     const bool fused_rot = sj_wush == nullptr && mctx_cur->get_sj_kvarn().body_type != GGML_TYPE_TURBO4_0 &&
         ggml_sj_kvarn_fused_rot_enabled();
-    GGML_ASSERT(q_cur->ne[0] == 256 && k_cur->ne[0] == 256 && v_cur->ne[0] == 256);
+    GGML_ASSERT((q_cur->ne[0] == 256 || q_cur->ne[0] == 512) &&
+            k_cur->ne[0] == q_cur->ne[0] && v_cur->ne[0] == q_cur->ne[0]);
     if (!fused_rot && !ggml_is_contiguous(q_cur)) { q_cur = ggml_cont(ctx0, q_cur); }
     if (!ggml_is_contiguous(k_cur)) { k_cur = ggml_cont(ctx0, k_cur); }
     if (!ggml_is_contiguous(v_cur)) { v_cur = ggml_cont(ctx0, v_cur); }
@@ -8711,7 +8713,8 @@ ggml_tensor * llm_graph_context::build_attn(
         ggml_sj_kvarn_fused_rot_enabled();
     if (is_sj_kvarn) {
         GGML_ASSERT(!mctx_cur->sj_kvarn_kunrot() && "LLAMA_INKKV_KUNROT: Inkling pair path only");
-        GGML_ASSERT(q_cur->ne[0] == 256 && k_cur->ne[0] == 256 && v_cur->ne[0] == 256);
+        GGML_ASSERT((q_cur->ne[0] == 256 || q_cur->ne[0] == 512) &&
+                k_cur->ne[0] == q_cur->ne[0] && v_cur->ne[0] == q_cur->ne[0]);
         if (!sj_kvarn_fused_rot && !ggml_is_contiguous(q_cur)) { q_cur = ggml_cont(ctx0, q_cur); }
         if (!ggml_is_contiguous(k_cur)) { k_cur = ggml_cont(ctx0, k_cur); }
         if (!ggml_is_contiguous(v_cur)) { v_cur = ggml_cont(ctx0, v_cur); }
