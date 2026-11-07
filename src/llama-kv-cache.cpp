@@ -6972,6 +6972,17 @@ const slot_info_vec_t *   sinfos_in) {
             }
         }
 
+        if (sj_kvarn_swa) {
+            if (layout_head > v_cells[strm].size()) {
+                throw std::runtime_error("SJ-KVaRN SWA: saved stream head exceeds cache capacity");
+            }
+            for (uint32_t i = 0; i < cell_count; ++i) {
+                if (layout[i] >= v_cells[strm].size() || (i > 0 && layout[i] <= layout[i - 1])) {
+                    throw std::runtime_error("SJ-KVaRN SWA: invalid saved cell layout");
+                }
+            }
+        }
+
         // [KVRESTORE] masked cells of a KEEP_LAYOUT save that cannot go back to their saved indices are dropped,
         // except when another cache mirrors this layout cell for cell
         std::vector<bool> dropped;

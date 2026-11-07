@@ -451,6 +451,20 @@ static void mixed_swa_case(llama_model * model, const sj_cfg & cfg, const char *
                 LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == 0, "mixed oversized SWA cell count refused before layout allocation");
         require(seq_state(src.get()) == before, "invalid SWA cell count leaves both caches unchanged");
     }
+    uint32_t cell_count;
+    std::memcpy(&cell_count, partial.data() + count_offset, sizeof(cell_count));
+    require(cell_count >= 2 && count_offset + (2 + (size_t) cell_count)*sizeof(uint32_t) <= partial.size(), "mixed SWA saved layout present");
+    for (int field : { 0, 1, 2 }) {
+        auto invalid = partial;
+        uint32_t value = memory->get_swa()->get_size() + (field == 0 ? 1 : 0);
+        if (field == 2) {
+            std::memcpy(&value, partial.data() + count_offset + 2*sizeof(uint32_t), sizeof(value));
+        }
+        std::memcpy(invalid.data() + count_offset + (1 + field)*sizeof(uint32_t), &value, sizeof(value));
+        require(llama_state_seq_set_data_ext(src.get(), invalid.data(), invalid.size(), 0,
+                LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == 0, "mixed invalid SWA saved layout refused");
+        require(seq_state(src.get()) == before, "invalid SWA saved layout leaves both caches unchanged");
+    }
     for (llama_seq_id id : { -2, -1, (llama_seq_id) memory->get_base()->get_n_stream() }) {
         require(!llama_sj_kvarn_prefill_cut(src.get(), id, 1024), "mixed prefill cut refuses invalid sequence IDs");
         require(seq_state(src.get()) == before, "invalid sequence cut leaves both caches unchanged");
