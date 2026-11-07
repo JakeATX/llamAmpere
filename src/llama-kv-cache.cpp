@@ -1236,6 +1236,9 @@ llama_kv_cache::llama_kv_cache(
             body->op_params[7] = layer_new.sj_kvarn_body_type;
             ggml_format_name(body, "cache_%ssj_kvarn_l%d", name_tag, il);
             layer_new.body = body;
+            LLAMA_LOG_INFO("%s: SJ-KVaRN layer %u: D=%u, KV heads=%u, K%u/V%u, %s, staging=%u rows/stream, record=%zu bytes\n",
+                    __func__, il, D, hparams.n_head_kv(il), layer_new.sj_kvarn_bits_k, layer_new.sj_kvarn_bits_v,
+                    sj_kvarn_swa ? "sliding window" : "sealed body", kv_rows, rb);
 
             auto wit = sj_wush_host.find((int32_t) il);
             if (wit != sj_wush_host.end()) {
