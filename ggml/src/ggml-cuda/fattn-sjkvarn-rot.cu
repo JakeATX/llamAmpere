@@ -7,9 +7,11 @@
 
 #include <cstring>
 
+template <int ngroups_fixed = 0>
 static __global__ void k_sj_kvarn_rot256_rows(
-        const char * __restrict__ src, float * __restrict__ dst, const int64_t nrows, const int ngroups, const int ne1, const int ne2,
+        const char * __restrict__ src, float * __restrict__ dst, const int64_t nrows, const int ngroups_runtime, const int ne1, const int ne2,
         const size_t nb1, const size_t nb2, const size_t nb3) {
+    const int ngroups = ngroups_fixed ? ngroups_fixed : ngroups_runtime;
     const int lane = threadIdx.x;
     const int64_t r = (int64_t) blockIdx.x*blockDim.y + threadIdx.y;
     if (r >= nrows) {
@@ -42,7 +44,11 @@ static void sj_kvarn_rot256_launch(const char * src, float * dst, const int64_t 
     constexpr int warps = 4;
     const dim3 block(WARP_SIZE, warps, 1);
     const dim3 grid((unsigned) ((nrows + warps - 1)/warps), 1, 1);
-    k_sj_kvarn_rot256_rows<<<grid, block, 0, stream>>>(src, dst, nrows, ngroups, (int) ne1, (int) ne2, nb1, nb2, nb3);
+    if (D == 512) {
+        k_sj_kvarn_rot256_rows<2><<<grid, block, 0, stream>>>(src, dst, nrows, ngroups, (int) ne1, (int) ne2, nb1, nb2, nb3);
+    } else {
+        k_sj_kvarn_rot256_rows<><<<grid, block, 0, stream>>>(src, dst, nrows, ngroups, (int) ne1, (int) ne2, nb1, nb2, nb3);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
