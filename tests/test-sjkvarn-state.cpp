@@ -438,7 +438,7 @@ static void mixed_swa_case(llama_model * model, const sj_cfg & cfg, const char *
     const auto before = seq_state(src.get());
     require(memory->get_base()->sj_kvarn_rm_floor(0, 256) == 256, "full cache alone allows the overwritten SWA cut");
     require(llama_sj_kvarn_rm_floor(src.get(), 0, 256) == 0, "overwritten SWA cut requires a fresh prompt");
-    require(llama_sj_kvarn_rm_floor(src.get(), 0, 1152) == 1152, "recent SWA cut keeps the cached prompt");
+    require(llama_sj_kvarn_rm_floor(src.get(), 0, 1024) == 1024, "recent SWA cut keeps the cached prompt");
     require(!llama_sj_kvarn_prefill_cut(src.get(), 0, 256), "prefill cut refuses an overwritten SWA window");
     require(seq_state(src.get()) == before, "refused prefill cut leaves both caches unchanged");
     require(!llama_memory_seq_rm(llama_get_memory(src.get()), 0, 128, -1), "overwritten SWA window refuses suffix cut");
@@ -448,6 +448,16 @@ static void mixed_swa_case(llama_model * model, const sj_cfg & cfg, const char *
     require(llama_state_set_data(dst.get(), whole.data(), whole.size()) == whole.size(), "mixed whole-state restore");
     require(seq_state(dst.get()) == before, "whole restore preserves both slot layouts");
     require(same_logits(decode(src.get(), 1152, 1153, 1, 9), decode(dst.get(), 1152, 1153, 1, 9)), "whole restore continuation identical");
+    require(llama_sj_kvarn_rm_floor(src.get(), 0, 1024) == 1024, "retained SWA cut remains usable after continuation");
+    require(llama_memory_seq_rm(llama_get_memory(src.get()), 0, 1024, -1), "retained SWA suffix cut succeeds");
+    require(memory->get_base()->seq_pos_max(0) == 1023 && memory->get_swa()->seq_pos_max(0) == 1023,
+            "retained SWA cut trims both caches to the requested position");
+    const auto trimmed = seq_state(src.get());
+    const auto continued = decode(src.get(), 1024, 1152, 128);
+    for (float v : continued) { require(std::isfinite(v), "trimmed mixed logits finite"); }
+    require(llama_state_seq_set_data(src.get(), trimmed.data(), trimmed.size(), 0) == trimmed.size(), "trimmed mixed restore");
+    require(seq_state(src.get()) == trimmed, "trimmed mixed saved bytes unchanged");
+    require(same_logits(continued, decode(src.get(), 1024, 1152, 128)), "trimmed mixed restored continuation identical");
     printf("OK: mixed D256 SWA / D512 full SJ cache, bounded slots, wrapped sequence/whole state and rollback\n");
 
     for (const llama_state_seq_flags flags : { LLAMA_STATE_SEQ_FLAGS_SJ_EXACT,
