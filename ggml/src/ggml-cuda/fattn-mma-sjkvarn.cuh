@@ -160,7 +160,6 @@ extern DECL_FATTN_MMA_SJKVARN_CASE(256, 256, 8, 1);
 extern DECL_FATTN_MMA_SJKVARN_CASE(512, 512, 1, 8);
 extern DECL_FATTN_MMA_SJKVARN_CASE(512, 512, 2, 8);
 extern DECL_FATTN_MMA_SJKVARN_CASE(512, 512, 4, 8);
-extern DECL_FATTN_MMA_SJKVARN_CASE(512, 512, 8, 8);
 extern DECL_FATTN_MMA_SJKVARN_CASE(512, 512, 2, 4);
 extern DECL_FATTN_MMA_SJKVARN_CASE(512, 512, 4, 4);
 extern DECL_FATTN_MMA_SJKVARN_CASE(512, 512, 4, 2);
@@ -288,8 +287,13 @@ static void ggml_cuda_flash_attn_ext_mma_sj_kvarn_switch_ncols2(ggml_backend_cud
     if (gqa_ratio > 4) {
         if (n_q <= 1) { ggml_cuda_flash_attn_ext_mma_sj_kvarn_case<DKQ, DV, 1, 8>(ctx, dst); return; }
         if (n_q <= 2) { ggml_cuda_flash_attn_ext_mma_sj_kvarn_case<DKQ, DV, 2, 8>(ctx, dst); return; }
-        if (n_q <= 4) { ggml_cuda_flash_attn_ext_mma_sj_kvarn_case<DKQ, DV, 4, 8>(ctx, dst); return; }
-        ggml_cuda_flash_attn_ext_mma_sj_kvarn_case<DKQ, DV, 8, 8>(ctx, dst);
+        // Wide heads keep Q in shared memory as well as the full decoded K/V tile.
+        if constexpr (DKQ == 512) {
+            ggml_cuda_flash_attn_ext_mma_sj_kvarn_case<DKQ, DV, 4, 8>(ctx, dst);
+        } else {
+            if (n_q <= 4) { ggml_cuda_flash_attn_ext_mma_sj_kvarn_case<DKQ, DV, 4, 8>(ctx, dst); return; }
+            ggml_cuda_flash_attn_ext_mma_sj_kvarn_case<DKQ, DV, 8, 8>(ctx, dst);
+        }
         return;
     }
     if (gqa_ratio > 2) {

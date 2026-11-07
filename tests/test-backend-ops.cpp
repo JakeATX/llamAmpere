@@ -30765,7 +30765,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                 128 + 5*128, 128 + 5*128, 9, 3, 4, 4, 16, staging, GGML_TYPE_F32, paged));
         }
         for (int64_t gqa : {1, 2, 4, 8}) {
-            for (int64_t n_q : {1, 2, 4, 8, 129}) {
+            for (int64_t n_q : {1, 2, 4, 5, 8, 129}) {
                 for (int rot : {0, 1, 2}) {
                     test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(n_q, gqa*4, 4, 3, 301,
                         true, false, staging, 128, staging == GGML_TYPE_TQ6_0, GGML_TYPE_F32,
