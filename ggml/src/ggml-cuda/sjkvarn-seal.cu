@@ -565,12 +565,13 @@ static __device__ __forceinline__ void sj_kvarn_seal_record(const char * __restr
     __shared__ double red_m2[max_dim]; // per-vector m2 of the current balancing pass
     __shared__ float  q_lo[max_dim];
     __shared__ float  q_step[max_dim];
-    constexpr bool trellis_ok = NT == SJKVARN_SEAL_THREADS;
+    constexpr bool trellis_ok = NT == SJKVARN_SEAL_THREADS && max_dim <= SJKVARN_SEAL_MAX_DIM;
     constexpr int  TRW = trellis_ok ? SJKVARN_SEAL_THREADS/32 : 1; // trellis scratch only in the 256-thread instance
     __shared__ float    tr_y[TRW][SJKVARN_TR3_NVAL > SJKVARN_TR_NVAL ? SJKVARN_TR3_NVAL : SJKVARN_TR_NVAL];
     __shared__ float    tr_M[TRW][sj_kvarn_tr::NSTATE];
     __shared__ uint32_t tr_arg[TRW][SJKVARN_TR_ARGW];
 
+    // Wide heads only use scalar records (trellis_ok is false there: no trellis code or shared scratch).
     const bool trellis = trellis_ok && p.trellis; // the host launches trellis bodies on the 256-thread instance only
     const bool is_V = tile_index & 1;
     const int  D = p.D, G = p.G;
