@@ -1,6 +1,8 @@
 #include "llama-kv-cache-iswa.h"
 #include "llama-verify-ragged.h"
 
+#include "llama-io.h"
+
 #include "llama-impl.h"
 #include "llama-batch.h"
 #include "llama-model.h"
