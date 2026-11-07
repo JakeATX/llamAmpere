@@ -17656,6 +17656,7 @@ struct test_flash_attn_ext_sj_kvarn : public test_case {
 
     std::string vars() override {
         std::string result = VARS_TO_STR9(n_q, nh, hkv, n_groups, n_ring, row_mask, attn_options, staging_type, S) + ",f16_sink=" + std::to_string(f16_sink) + ",body_type=" + ggml_type_name(body_type);
+        if (D != 256) { result += ",D=" + std::to_string(D); }
         if (bits_k != 4 || bits_v != 4) {
             result += ",bits_k=" + std::to_string(bits_k) + ",bits_v=" + std::to_string(bits_v);
         }
@@ -30752,6 +30753,29 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(5, 24, 4, 255, 128, true, false, GGML_TYPE_TQ6_0, 128, true, GGML_TYPE_I16, 4, 4));
     test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(64, 24, 4, 3, 301, true, true, GGML_TYPE_F16, 128, false, GGML_TYPE_I16, 4, 4));
     test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(4, 24, 4, 3, 1024, true, false, GGML_TYPE_Q8_0, 256, false, GGML_TYPE_I16, 4, 4));
+    // fork: wide scalar records: all GQA dispatch classes, rotation modes and prompt tiles.
+    for (ggml_type staging : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_TQ6_0}) {
+        for (bool strided : {false, true}) {
+            test_cases.emplace_back(new test_sj_kvarn_seal(512, 128, 4, 2, 4, 4, 16, strided, staging));
+        }
+        for (bool paged : {false, true}) {
+            test_cases.emplace_back(new test_sj_kvarn_seal_dyn(512, 128, 4, 128, 384,
+                128 + 5*128, 128 + 7*128, 9, 3, 4, 4, 16, staging, GGML_TYPE_F32, paged));
+            test_cases.emplace_back(new test_sj_kvarn_seal_dyn(512, 128, 4, 128, 384,
+                128 + 5*128, 128 + 5*128, 9, 3, 4, 4, 16, staging, GGML_TYPE_F32, paged));
+        }
+        for (int64_t gqa : {1, 2, 4, 8}) {
+            for (int64_t n_q : {1, 2, 4, 8, 129}) {
+                for (int rot : {0, 1, 2}) {
+                    test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(n_q, gqa*4, 4, 3, 301,
+                        true, false, staging, 128, staging == GGML_TYPE_TQ6_0, GGML_TYPE_F32,
+                        4, 4, rot, 0, 0, 0, 0, 128, 512));
+                }
+            }
+        }
+        test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(8, 32, 4, 3, 301,
+            true, true, staging, 128, false, GGML_TYPE_F32, 4, 4, 1, 0, 0, 0, 0, 128, 512));
+    }
     // [#139] fused Q/output rotation: rot=1 vs the CPU reference, rot=2 bit-exact vs the separate WHT nodes on the same
     // backend. 4/4 scalar (stream decode widths 1-8, combine across blocks, prefill fallback), trellis 3/3 and 3/2
     // (low-bit tile kernel, stream-k fixups), scalar low-bit widths, f16 / q8_0 / tq6_0 staging, f16 sink.

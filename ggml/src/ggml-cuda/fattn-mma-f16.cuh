@@ -259,6 +259,8 @@ static_assert(GGML_CUDA_FATTN_TQ_NBFA_C16 == 0 || GGML_CUDA_FATTN_TQ_NBFA_C16 ==
 
 static constexpr __host__ __device__ int ggml_cuda_fattn_tq_nbatch_fa(
         const int DKQ, const int DV, const int ncols, const ggml_type type_K, const bool ampere, const int nbatch_fa) {
+    // Full 512-channel rows need 64 token rows for the four-warp, eight-column MMA tile.
+    if (DKQ == 512 && DV == 512 && type_K == GGML_TYPE_I8) { return 64; }
     if (!ampere || DKQ != 256 || DV != 256 || (type_K != GGML_TYPE_TQ5_0 && type_K != GGML_TYPE_TQ6_0)) {
         return nbatch_fa;
     }
@@ -1990,7 +1992,7 @@ static __device__ __forceinline__ void flash_attn_ext_turbo_stage_issue(const un
 template<int D, int nbatch_fa, int nwarps>
 static __device__ __forceinline__ bool fattn_sj_kvarn_k_finite(
         const fattn_sj_kvarn_ctx & kv, const int p0) {
-    static_assert(D == 256, "SJ-KVaRN finite guard requires D256 scalar 4/4 records");
+    static_assert(D == 256 || D == 512, "SJ-KVaRN finite guard requires scalar 4/4 records");
     static_assert(nbatch_fa % 16 == 0 && nbatch_fa <= 128, "SJ-KVaRN finite guard requires one record tile");
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     const int tid = threadIdx.y*warp_size + threadIdx.x;
@@ -2079,8 +2081,8 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
     constexpr int  cols_per_thread = get_cols_per_thread();
     constexpr int  np              = cols_per_warp > ncols ? nwarps : nwarps * cols_per_warp/ncols; // Number of parallel CUDA warps per Q column.
     constexpr int  nbatch_fa       = ggml_cuda_fattn_mma_get_nbatch_fa_t<type_K, preserve_cand>(DKQ, DV, ncols);
-    constexpr int  nbatch_K2       = ggml_cuda_fattn_mma_get_nbatch_K2<preserve_cand>(DKQ, DV, ncols);
-    constexpr int  nbatch_V2       = ggml_cuda_fattn_mma_get_nbatch_V2<preserve_cand>(DKQ, DV, ncols);
+    constexpr int  nbatch_K2       = type_K == GGML_TYPE_I8 && DKQ == 512 ? DKQ/2 : ggml_cuda_fattn_mma_get_nbatch_K2<preserve_cand>(DKQ, DV, ncols);
+    constexpr int  nbatch_V2       = type_K == GGML_TYPE_I8 && DV == 512 ? DV/2 : ggml_cuda_fattn_mma_get_nbatch_V2<preserve_cand>(DKQ, DV, ncols);
     constexpr bool Q_in_reg        = ggml_cuda_fattn_mma_get_Q_in_reg<preserve_cand> (DKQ, DV, ncols);
     // turbo4 KV is dequantized synchronously into SRAM in the load tile; the cp.async
     // multi-stage pipeline (nstages>1) would copy raw turbo bytes as half2 => garbage.
@@ -2928,8 +2930,8 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
     constexpr int  cols_per_thread = get_cols_per_thread();
     constexpr int  np              = cols_per_warp > ncols ? nwarps : nwarps * cols_per_warp/ncols; // Number of parallel CUDA warps per Q column.
     constexpr int  nbatch_fa       = ggml_cuda_fattn_mma_get_nbatch_fa_t<type_K, preserve_cand>(DKQ, DV, ncols);
-    constexpr int  nbatch_K2       = ggml_cuda_fattn_mma_get_nbatch_K2<preserve_cand>     (DKQ, DV, ncols);
-    constexpr int  nbatch_V2       = ggml_cuda_fattn_mma_get_nbatch_V2<preserve_cand>     (DKQ, DV, ncols);
+    constexpr int  nbatch_K2       = type_K == GGML_TYPE_I8 && DKQ == 512 ? DKQ/2 : ggml_cuda_fattn_mma_get_nbatch_K2<preserve_cand>     (DKQ, DV, ncols);
+    constexpr int  nbatch_V2       = type_K == GGML_TYPE_I8 && DV == 512 ? DV/2 : ggml_cuda_fattn_mma_get_nbatch_V2<preserve_cand>     (DKQ, DV, ncols);
     constexpr int  nbatch_combine  = ggml_cuda_fattn_mma_get_nbatch_combine<preserve_cand>(DKQ, DV, ncols);
     constexpr bool Q_in_reg        = ggml_cuda_fattn_mma_get_Q_in_reg<preserve_cand>      (DKQ, DV, ncols);
     // Force single-stage synchronous loading for the turbo path (see iter for rationale).
