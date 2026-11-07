@@ -574,7 +574,8 @@ static __device__ __forceinline__ void sj_kvarn_seal_record(const char * __restr
     // Wide heads only use scalar records (trellis_ok is false there: no trellis code or shared scratch).
     const bool trellis = trellis_ok && p.trellis; // the host launches trellis bodies on the 256-thread instance only
     const bool is_V = tile_index & 1;
-    const int  D = p.D, G = p.G;
+    const int  D = max_dim == 512 ? 512 : p.D;
+    const int  G = max_dim == 512 ? 128 : p.G;
     const int  tid = threadIdx.x;
     int rec  = tile_index >> 1; // record index into body
     int row0;                   // first source token row of the group
