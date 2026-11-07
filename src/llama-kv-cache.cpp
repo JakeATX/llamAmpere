@@ -6955,6 +6955,10 @@ const slot_info_vec_t *   sinfos_in) {
             continue;
         }
 
+        if (sj_kvarn_swa && cell_count > v_cells[strm].size()) {
+            throw std::runtime_error("SJ-KVaRN SWA: saved cell count exceeds cache capacity");
+        }
+
         slot_info sinfo;
 
         // [EVALFLAG] the saved cell layout (see state_write)

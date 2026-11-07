@@ -436,6 +436,21 @@ static void mixed_swa_case(llama_model * model, const sj_cfg & cfg, const char *
         require(llama_memory_seq_rm(llama_get_memory(src.get()), 0, end, -1), "mixed one-token rollback");
     }
     const auto before = seq_state(src.get());
+    const auto partial = seq_state(src.get(), LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+    uint32_t header[4];
+    require(partial.size() >= sizeof(header) + sizeof(uint32_t), "mixed partial state header present");
+    std::memcpy(header, partial.data(), sizeof(header));
+    require(header[2] == 0x57534a53u, "mixed partial state starts with SWA header");
+    require(header[3] <= (partial.size() - sizeof(header) - sizeof(uint32_t))/sizeof(int64_t), "mixed SWA config fits state");
+    const size_t count_offset = sizeof(header) + (size_t) header[3]*sizeof(int64_t) + sizeof(uint32_t);
+    require(count_offset + sizeof(uint32_t) <= partial.size(), "mixed SWA cell count present");
+    for (uint32_t count : { memory->get_swa()->get_size() + 1, UINT32_MAX }) {
+        auto invalid = partial;
+        std::memcpy(invalid.data() + count_offset, &count, sizeof(count));
+        require(llama_state_seq_set_data_ext(src.get(), invalid.data(), invalid.size(), 0,
+                LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == 0, "mixed oversized SWA cell count refused before layout allocation");
+        require(seq_state(src.get()) == before, "invalid SWA cell count leaves both caches unchanged");
+    }
     for (llama_seq_id id : { -2, -1, (llama_seq_id) memory->get_base()->get_n_stream() }) {
         require(!llama_sj_kvarn_prefill_cut(src.get(), id, 1024), "mixed prefill cut refuses invalid sequence IDs");
         require(seq_state(src.get()) == before, "invalid sequence cut leaves both caches unchanged");
