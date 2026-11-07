@@ -7016,7 +7016,11 @@ const slot_info_vec_t *   sinfos_in) {
     // LLAMA_KV_EMPTY_RESTORE_CLEAR=1 (default off): a single-sequence state with no cells empties the destination
     // sequence, like a state with cells replaces it. Off: the destination keeps its old cells (the base behaviour).
     // Only when no stream of the file held cells: an empty stream must not clear cells restored from an earlier one.
-    if (seq_id != -1 && !mirror_used) {
+    // SJ-KVaRN sliding-window half: always (the full-attention SJ half clears its sequence too, see
+    // state_read_sj_kvarn), so both halves of the iSWA pair stay consistent.
+    if (sj_kvarn_swa && seq_id != -1 && !mirror_used) {
+        seq_rm(seq_id, -1, -1);
+    } else if (seq_id != -1 && !mirror_used) {
         const char * env = getenv("LLAMA_KV_EMPTY_RESTORE_CLEAR");
         if (env != nullptr && atoi(env) != 0) {
             seq_rm(seq_id, -1, -1);
@@ -7277,6 +7281,8 @@ uint32_t llama_kv_cache::state_read_sj_kvarn(llama_io_read_i & io, llama_seq_id 
     if (n == 0) {
         if (seq_id == -1) {
             clear(true);
+        } else if (sj_kvarn_empty_restore_clear) {
+            seq_rm(seq_id, -1, -1); // full-attention half of an iSWA pair with an SJ-KVaRN sliding-window half
         }
         return 0;
     }

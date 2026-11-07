@@ -269,6 +269,9 @@ public:
     // INKKV shared SWA staging: search free cells from cell 0 on every ubatch (first fit), so the used cells of a
     // pool sized for n_seq_max windows stay packed at the front and n_kv follows the cells in use, not the pool
     void set_first_fit(bool on) { first_fit = on; }
+
+    // SJ-KVaRN on both iSWA halves: restoring an empty sequence clears it here as well (llama_kv_cache_iswa)
+    void set_sj_kvarn_empty_restore_clear(bool on) { sj_kvarn_empty_restore_clear = on; }
     ggml_tensor * get_k_storage(int32_t il) const;
     ggml_tensor * get_v_storage(int32_t il) const;
     bool get_v_transposed() const;
@@ -650,6 +653,7 @@ private:
     size_t   sj_kvarn_rec_bytes[2]  = {0, 0}; // per tier (0 interior, 1 edge)
     uint32_t sj_kvarn_n_layers_edge = 0;      // cache layers on tier 1 (first + last edge_layers)
     bool sj_kvarn_swa = false; // bounded, unsealed staging slots with the ordinary SWA mask
+    bool sj_kvarn_empty_restore_clear = false; // see set_sj_kvarn_empty_restore_clear
 
     // [NOSEAL] investigation switch LLAMA_SJKVARN_NOSEAL=<model layers>: those layers never seal (tier 1 with the
     // interior codec; their descriptor keeps the sealed end at the sink, so every position past the sink is read from the

@@ -413,6 +413,32 @@ static void mixed_swa_slots_case(llama_model * model, sj_cfg cfg) {
     printf("OK: mixed SWA sink sizes 64/128/512 keep bounded staging, identity slot mapping and restored bytes/logits\n");
 }
 
+static void mixed_swa_empty_case(llama_model * model, const sj_cfg & cfg) {
+    llama_context_ptr src(make_ctx(model, cfg, 2));
+    llama_context_ptr dst(make_ctx(model, cfg, 2));
+    require(src && dst, "mixed empty-state contexts");
+    const auto empty = seq_state(src.get());
+    const auto expected = decode(src.get(), 0, 384, 128);
+    const auto saved = seq_state(src.get());
+    decode(dst.get(), 0, 768, 128, 9);
+    decode(dst.get(), 0, 384, 128, 3, 1);
+    for (int reuse = 0; reuse < 2; ++reuse) {
+        require(llama_state_seq_set_data(dst.get(), empty.data(), empty.size(), 0) == empty.size(), "mixed empty sequence restore");
+        auto * memory = dynamic_cast<llama_kv_cache_iswa *>(llama_get_memory(dst.get()));
+        require(memory && memory->get_base()->seq_pos_max(0) == -1 && memory->get_swa()->seq_pos_max(0) == -1,
+                "empty restore removes full and sliding cache cells");
+        require(memory->get_base()->seq_pos_max(1) == 383 && memory->get_swa()->seq_pos_max(1) == 383,
+                "empty restore preserves the other sequence");
+        require(seq_state(dst.get()) == empty, "empty restore preserves serialized bytes");
+        require(same_logits(decode(dst.get(), 0, 384, 128), expected), "empty restore matches fresh prefill logits");
+        require(seq_state(dst.get()) == saved, "empty restore matches fresh prefill bytes");
+        decode(dst.get(), 384, 768, 128, 9);
+        require(llama_state_seq_set_data(dst.get(), saved.data(), saved.size(), 0) == saved.size(), "mixed nonempty sequence restore");
+        require(seq_state(dst.get()) == saved, "other empty streams do not clear the restored sequence");
+    }
+    printf("OK: mixed empty sequence restores clear both caches and match fresh bytes/logits; nonempty multi-stream restores survive\n");
+}
+
 // Mixed D256 SWA / D512 full-history graph, with real stores, seals and slot reuse.
 static void mixed_swa_case(llama_model * model, const sj_cfg & cfg, const char * tmp_dir) {
     require(model->hparams.n_rot(0) == 256 && model->hparams.n_rot(1) == 512, "mixed per-layer rotary dimensions");
@@ -2079,7 +2105,7 @@ int main(int argc, char ** argv) {
     const sj_cfg s44  = { "4/4",        4, 4, GGML_TYPE_F32 };
     if (mixed_swa) {
         int result = 0;
-        try { mixed_swa_slots_case(model, s44); mixed_swa_case(model, s44, tmp_dir); }
+        try { mixed_swa_empty_case(model, s44); mixed_swa_slots_case(model, s44); mixed_swa_case(model, s44, tmp_dir); }
         catch (const std::exception & e) { fprintf(stderr, "mixed SWA: FAIL: %s (%s)\n", e.what(), g_last_error.c_str()); result = 1; }
         llama_model_free(model);
         llama_backend_free();

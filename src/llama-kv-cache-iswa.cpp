@@ -362,6 +362,9 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
             "", swa_is_full_length ? kv_stream_stage_bytes : 0,
             swa_is_full_length ? kv_stream_phase_arena : nullptr,
             swa_is_full_length ? kv_stream_maximum_pool_bytes : 0, sj_swa);
+    if (sj_both) {
+        kv_base->set_sj_kvarn_empty_restore_clear(true);
+    }
     if (swa_shared) {
         kv_swa->set_first_fit(true);
     }
