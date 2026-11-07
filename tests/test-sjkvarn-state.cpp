@@ -99,6 +99,7 @@ static llama_model * make_model(bool resident = false, llm_arch arch = LLM_ARCH_
             ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH, uint32_t(512));
             ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH_SWA, uint32_t(256));
             ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH_SWA, uint32_t(256));
+            ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT_SWA, uint32_t(256));
             ms.add_kv(LLM_KV_EMBEDDING_LENGTH_PER_LAYER, uint32_t(0));
         }
         std::vector<std::string> tokens(n_vocab);
@@ -363,6 +364,7 @@ static bool same_logits(const std::vector<float> & a, const std::vector<float> &
 
 // Mixed D256 SWA / D512 full-history graph, with real stores, seals and slot reuse.
 static void mixed_swa_case(llama_model * model, const sj_cfg & cfg, const char * tmp_dir) {
+    require(model->hparams.n_rot(0) == 256 && model->hparams.n_rot(1) == 512, "mixed per-layer rotary dimensions");
     llama_context_ptr src(make_ctx(model, cfg));
     llama_context_ptr dst(make_ctx(model, cfg));
     require(src && dst, "mixed SWA contexts");
