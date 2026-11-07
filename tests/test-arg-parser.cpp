@@ -1193,7 +1193,7 @@ static void test(void) {
     }
 
     {
-        argv = {"binary_name", "--no-spec-mb-mtp"};
+        argv = {"binary_name", "-m", "model_file.gguf", "--no-spec-mb-mtp"};
         common_params exact;
         exact.sampling.spec_lossy = true;
         assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), exact, LLAMA_EXAMPLE_PERPLEXITY));
