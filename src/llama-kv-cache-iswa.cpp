@@ -625,6 +625,14 @@ bool llama_kv_cache_iswa::get_can_shift() const {
 }
 
 void llama_kv_cache_iswa::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
+    if ((flags & LLAMA_STATE_SEQ_FLAGS_SJ_EXACT) && kv_base->is_sj_kvarn() && kv_swa->is_sj_kvarn()) {
+        // fork: exact checkpoints need both caches, with the seal trailer last for the server (SJ-KVaRN on both
+        // halves; INKKV keeps the order below).
+        kv_swa->state_write(io, seq_id, flags);
+        kv_base->state_write(io, seq_id, flags);
+        return;
+    }
+
     kv_base->state_write(io, seq_id, flags);
     kv_swa ->state_write(io, seq_id, flags);
     if (kv_swa_mid) {
@@ -633,6 +641,12 @@ void llama_kv_cache_iswa::state_write(llama_io_write_i & io, llama_seq_id seq_id
 }
 
 void llama_kv_cache_iswa::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    if ((flags & LLAMA_STATE_SEQ_FLAGS_SJ_EXACT) && kv_base->is_sj_kvarn() && kv_swa->is_sj_kvarn()) {
+        kv_swa->state_read(io, seq_id, flags);
+        kv_base->state_read(io, seq_id, flags);
+        return;
+    }
+
     kv_base->state_read(io, seq_id, flags);
     kv_swa ->state_read(io, seq_id, flags);
     if (kv_swa_mid) {

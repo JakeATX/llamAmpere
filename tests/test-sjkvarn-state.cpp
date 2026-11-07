@@ -390,6 +390,39 @@ static void mixed_swa_case(llama_model * model, const sj_cfg & cfg) {
     require(seq_state(dst.get()) == before, "whole restore preserves both slot layouts");
     require(same_logits(decode(src.get(), 1152, 1153, 1, 9), decode(dst.get(), 1152, 1153, 1, 9)), "whole restore continuation identical");
     printf("OK: mixed D256 SWA / D512 full SJ cache, bounded slots, wrapped sequence/whole state and rollback\n");
+
+    for (const llama_state_seq_flags flags : { LLAMA_STATE_SEQ_FLAGS_SJ_EXACT,
+            LLAMA_STATE_SEQ_FLAGS_SJ_EXACT | LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY }) {
+        llama_context_ptr ctx(make_ctx(model, cfg));
+        require(ctx != nullptr, "mixed exact context");
+        auto * cache = dynamic_cast<llama_kv_cache_iswa *>(llama_get_memory(ctx.get()));
+        require(cache != nullptr, "mixed exact memory");
+        decode(ctx.get(), 0, 384, 128);
+        const auto before_exact = seq_state(ctx.get());
+        const auto checkpoint = seq_state(ctx.get(), flags);
+        const auto sealed = cache->get_base()->get_sj_kvarn_sealed_end();
+        llama_pos pos_end = -1;
+        require(llama_sj_kvarn_ckpt_sealed_end(checkpoint.data(), checkpoint.size(), &pos_end) == (int32_t) sealed,
+                "mixed exact checkpoint has base seal trailer last");
+        require(pos_end == 384, "mixed exact checkpoint position");
+        std::vector<std::vector<float>> expected;
+        for (llama_pos p = 384; p < 1024; p += 128) {
+            expected.push_back(decode(ctx.get(), p, p + 128, 128, 7));
+        }
+        require(cache->get_base()->get_sj_kvarn_sealed_end() > sealed, "mixed exact continuation crosses seals");
+        for (int reuse = 0; reuse < 2; ++reuse) {
+            require(llama_state_seq_set_data_ext(ctx.get(), checkpoint.data(), checkpoint.size(), 0, flags) == checkpoint.size(),
+                    "mixed exact checkpoint restore");
+            require(cache->get_base()->get_sj_kvarn_sealed_end() == sealed, "mixed exact restores base seal boundary");
+            require(llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, 384, -1), "mixed exact trim restored sequence");
+            require(seq_state(ctx.get()) == before_exact, "mixed exact restores both cache bytes after slot reuse");
+            for (llama_pos p = 384; p < 1024; p += 128) {
+                require(same_logits(decode(ctx.get(), p, p + 128, 128, 7), expected[(p - 384)/128]),
+                        "mixed exact continuation bit-identical across seals and SWA wraps");
+            }
+        }
+        printf("OK: mixed exact flags=%u restored twice after seals and SWA wraps with identical bytes and logits\n", flags);
+    }
 }
 
 static void exact_sink_case(llama_model * model) {
