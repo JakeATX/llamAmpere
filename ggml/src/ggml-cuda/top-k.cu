@@ -120,10 +120,12 @@ static __global__ void topk_unmap(const int * cand_idx, const int * order, int *
 }
 
 // true when ggml_cuda_top_k_tiled takes the row (narrow rows go to the bitonic sort, wide ones with a large k to the
-// sort fallback)
+// sort fallback). [QSA tie] a narrow row with a large k (the pooled-block selection below 1,025 pools) takes the one-tile
+// key path too: its ties break by the lowest column, so the picked set does not move with the column offset of the
+// sequence's pools (the sort's tie order depends on position). k < 256 (MoE routing, groups) keeps the sort.
 static bool ggml_cuda_top_k_tiled_fits(const int64_t ncols, const int64_t k) {
     const int64_t tile = ncols >= 65536 ? TOPK_TILE_WIDE : TOPK_TILE;
-    return ncols > TOPK_CAND && ((ncols + tile - 1) / tile) * k <= TOPK_CAND;
+    return (ncols > TOPK_CAND || (k >= 256 && k < ncols)) && ((ncols + tile - 1) / tile) * k <= TOPK_CAND;
 }
 
 // [PREFILLFAST] GGML_CUDA_TOPK_TILE_SELECT=1: the per-tile candidate pick by radix select (defined below)
