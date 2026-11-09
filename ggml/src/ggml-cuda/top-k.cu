@@ -143,11 +143,19 @@ static bool ggml_cuda_top_k_tiled(ggml_cuda_pool & pool, const float * src, int 
         return false;
     }
 
+    static const bool tile_select = [] { const char * e = getenv("GGML_CUDA_TOPK_TILE_SELECT"); return e == nullptr || atoi(e) != 0; }();
+    if (tile_select && ntiles == 1) {
+        // one tile: the radix select already writes the top k by (value, lowest column), in that key order, one row of k
+        // per row, which is dst's layout; the argsort and the unmap would only reorder exact ties (TOP_K is unordered)
+        ggml_cuda_pool_alloc<float> one_val(pool, (size_t) nrows * k);
+        if (topk_tile_select_launch(src, one_val.get(), dst, ncols, nrows, 1, k, tile, stream)) {
+            return true;
+        }
+    }
     ggml_cuda_pool_alloc<float> cand_val(pool, (size_t) nrows * ncand);
     ggml_cuda_pool_alloc<int>   cand_idx(pool, (size_t) nrows * ncand);
     ggml_cuda_pool_alloc<int>   order   (pool, (size_t) nrows * ncand);
 
-    static const bool tile_select = [] { const char * e = getenv("GGML_CUDA_TOPK_TILE_SELECT"); return e == nullptr || atoi(e) != 0; }();
     if (tile_select && topk_tile_select_launch(src, cand_val.get(), cand_idx.get(), ncols, nrows, ntiles, k, tile, stream)) {
         // same candidates in the same order as topk_tile
     } else if (tile == TOPK_TILE_WIDE) {
