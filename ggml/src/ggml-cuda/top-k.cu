@@ -144,9 +144,10 @@ static bool ggml_cuda_top_k_tiled(ggml_cuda_pool & pool, const float * src, int 
     }
 
     static const bool tile_select = [] { const char * e = getenv("GGML_CUDA_TOPK_TILE_SELECT"); return e == nullptr || atoi(e) != 0; }();
-    if (tile_select && ntiles == 1) {
-        // one tile: the radix select already writes the top k by (value, lowest column), in that key order, one row of k
-        // per row, which is dst's layout; the argsort and the unmap would only reorder exact ties (TOP_K is unordered)
+    if (tile_select && ntiles == 1 && ncols <= TOPK_CAND) {
+        // [QSA tie] a narrow row (only those the condition above newly admits: wider rows keep the argsort, whose order a
+        // gather such as minimax-m3's follows): the radix select already writes the top k by (value, lowest column), in
+        // key order, one row of k per row, which is dst's layout; the argsort and the unmap would only reorder exact ties
         ggml_cuda_pool_alloc<float> one_val(pool, (size_t) nrows * k);
         if (topk_tile_select_launch(src, one_val.get(), dst, ncols, nrows, 1, k, tile, stream)) {
             return true;
