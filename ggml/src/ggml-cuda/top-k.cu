@@ -119,6 +119,41 @@ static __global__ void topk_unmap(const int * cand_idx, const int * order, int *
     }
 }
 
+// [QSA tie] rows of 2+ tiles with k >= 128: rank the tiles' candidates by the tile select's own 64-bit key (ordered value
+// bits, then the lowest global column) instead of the float argsort, whose order among equal values follows the candidate
+// position and so the column offset of a sequence's pools. The top k set and its order then follow the values alone,
+// whatever the tile count. A tile's slots past its valid columns are padding (key 0, sorts last).
+static __global__ void topk_merge_keys(const float * cand_val, const int * cand_idx, int * dst, const int ncols,
+                                       const int ntiles, const int k, const int tile, const int n2) {
+    __shared__ uint64_t s_keys[TOPK_CAND];
+    const size_t in = (size_t) blockIdx.x * ntiles * k;
+    for (int i = threadIdx.x; i < n2; i += blockDim.x) {
+        uint64_t key = 0;
+        if (i < ntiles * k && i % k < min(tile, ncols - (i / k) * tile)) {
+            uint32_t b = __float_as_uint(cand_val[in + i]);
+            b = (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+            key = ((uint64_t) b << 32) | (uint32_t) (ncols - 1 - cand_idx[in + i]);
+        }
+        s_keys[i] = key;
+    }
+    __syncthreads();
+    for (int kk = 2; kk <= n2; kk *= 2) {
+        for (int j = kk / 2; j > 0; j /= 2) {
+            for (int c = threadIdx.x; c < n2; c += blockDim.x) {
+                const int x = c ^ j;
+                if (x > c) {
+                    const uint64_t a = s_keys[c], b = s_keys[x];
+                    if ((c & kk) == 0 ? a < b : a > b) { s_keys[c] = b; s_keys[x] = a; }
+                }
+            }
+            __syncthreads();
+        }
+    }
+    for (int i = threadIdx.x; i < k; i += blockDim.x) {
+        dst[(size_t) blockIdx.x * k + i] = ncols - 1 - (int) (s_keys[i] & 0xFFFFFFFFu);
+    }
+}
+
 // true when ggml_cuda_top_k_tiled takes the row (narrow rows go to the bitonic sort, wide ones with a large k to the
 // sort fallback). [QSA tie] a narrow row with a large k (the pooled-block selection below 1,025 pools) takes the one-tile
 // key path too: its ties break by the lowest column, so the picked set does not move with the column offset of the
@@ -145,8 +180,8 @@ static bool ggml_cuda_top_k_tiled(ggml_cuda_pool & pool, const float * src, int 
 
     static const bool tile_select = [] { const char * e = getenv("GGML_CUDA_TOPK_TILE_SELECT"); return e == nullptr || atoi(e) != 0; }();
     if (tile_select && ntiles == 1 && ncols <= TOPK_CAND) {
-        // [QSA tie] a narrow row (only those the condition above newly admits: wider rows keep the argsort, whose order a
-        // gather such as minimax-m3's follows): the radix select already writes the top k by (value, lowest column), in
+        // [QSA tie] a narrow row (only those the condition above newly admits: wider one-tile rows keep the argsort, whose
+        // order a gather such as minimax-m3's follows; 2+ tile rows with k >= 128 take the key merge below): the radix select already writes the top k by (value, lowest column), in
         // key order, one row of k per row, which is dst's layout; the argsort and the unmap would only reorder exact ties
         ggml_cuda_pool_alloc<float> one_val(pool, (size_t) nrows * k);
         if (topk_tile_select_launch(src, one_val.get(), dst, ncols, nrows, 1, k, tile, stream)) {
@@ -158,7 +193,13 @@ static bool ggml_cuda_top_k_tiled(ggml_cuda_pool & pool, const float * src, int 
     ggml_cuda_pool_alloc<int>   order   (pool, (size_t) nrows * ncand);
 
     if (tile_select && topk_tile_select_launch(src, cand_val.get(), cand_idx.get(), ncols, nrows, ntiles, k, tile, stream)) {
-        // same candidates in the same order as topk_tile
+        // same candidates in the same order as topk_tile; k < 128 (samplers, routing) keeps the argsort below
+        if (ntiles >= 2 && k >= 128) {
+            int n2 = 1;
+            while (n2 < ncand) { n2 *= 2; }
+            topk_merge_keys<<<nrows, TOPK_BLOCK, 0, stream>>>(cand_val.get(), cand_idx.get(), dst, ncols, ntiles, k, tile, n2);
+            return true;
+        }
     } else if (tile == TOPK_TILE_WIDE) {
         topk_tile<TOPK_TILE_WIDE, TOPK_BLOCK><<<nrows * ntiles, TOPK_BLOCK, 0, stream>>>(
                 src, cand_val.get(), cand_idx.get(), ncols, ntiles, k);
