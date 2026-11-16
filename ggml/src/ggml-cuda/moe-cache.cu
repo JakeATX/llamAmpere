@@ -9546,6 +9546,7 @@ void ggml_cuda_moe_cache_table_graph_end(ggml_backend_cuda_context & ctx) {
 static std::atomic<uint64_t> g_moe_device_copy_stats[5];
 static std::atomic<uint64_t> g_moe_device_copy_calls{0};
 static std::atomic<uint64_t> g_moe_device_copy_experts{0};
+static std::atomic<uint64_t> g_moe_device_copy_uploads{0};
 
 static void moe_cache_device_release(moe_cache_session & session, bool retain_sources) {
     if (session.mass_trace) {
@@ -9566,11 +9567,11 @@ static void moe_cache_device_release(moe_cache_session & session, bool retain_so
     }
     moe_pf_release(&session); // fork PREFETCHFIX: tables below are about to be freed
     if (session.devices.size() > 1 && session.device_ready.load()) {
-        MOE_CACHE_LOG("[moe-cache] device copies for prompt graphs (process total): done=%llu not-ready=%llu no-table=%llu other-device=%llu not-resident=%llu experts=%llu copy-calls=%llu\n",
+        MOE_CACHE_LOG("[moe-cache] device copies for prompt graphs (process total): done=%llu not-ready=%llu no-table=%llu other-device=%llu not-resident=%llu experts=%llu copy-calls=%llu host-uploads=%llu\n",
                 (unsigned long long) g_moe_device_copy_stats[0].load(), (unsigned long long) g_moe_device_copy_stats[1].load(),
                 (unsigned long long) g_moe_device_copy_stats[2].load(), (unsigned long long) g_moe_device_copy_stats[3].load(),
                 (unsigned long long) g_moe_device_copy_stats[4].load(), (unsigned long long) g_moe_device_copy_experts.load(),
-                (unsigned long long) g_moe_device_copy_calls.load());
+                (unsigned long long) g_moe_device_copy_calls.load(), (unsigned long long) g_moe_device_copy_uploads.load());
     }
     session.device_ready.store(false);
     ggml_moe_bank_onepath_set_live(false);
@@ -9728,8 +9729,12 @@ static int moe_cache_decode_capacity(void * opaque, int64_t n_expert_used, const
 }
 
 // One block column per expert, split into slices along y; copies 8-byte words and then the last bytes.
+// A null table entry is skipped.
 static __global__ void moe_device_gather_kernel(const void * const * table, char * dst, size_t stride, size_t bytes) {
     const char * src = (const char *) table[blockIdx.x];
+    if (!src) {
+        return;
+    }
     char * out = dst + (size_t) blockIdx.x * stride;
     const size_t words = bytes / 8;
     const size_t per_slice = (words + gridDim.y - 1) / gridDim.y;
@@ -9775,6 +9780,58 @@ static int moe_cache_device_copy(void * opaque, void * backend, ggml_tensor * ds
         g_moe_device_copy_stats[3]++;
         return 0;
     }
+    ggml_cuda_set_device(ctx->device);
+    cudaStream_t stream = ctx->stream();
+    // One kernel copies every resident expert of the tensor through a pointer table on the card. The pool
+    // slots are not in expert order, so separate copies would be one call per expert. Resident experts the
+    // batch does not use are copied too; nothing reads them. Used experts that are not resident are
+    // uploaded from host memory.
+    bool gather = table.device != nullptr && table.host_stride >= expert_bytes && expert_bytes >= 8 &&
+        dst_stride % 8 == 0 && (uintptr_t) dst->data % 8 == 0;
+    bool all_resident = true;
+    for (int64_t e = 0; e < n_expert && gather; ++e) {
+        all_resident = all_resident && table.resident[e];
+        gather = !table.resident[e] || (uintptr_t) table.addresses[e] % 8 == 0;
+    }
+    if (gather) {
+        g_moe_device_copy_stats[0]++;
+        const void * const * sources = (const void * const *) table.device;
+        ggml_cuda_pool_alloc<const void *> partial;
+        if (!all_resident) {
+            std::vector<const void *> resident((size_t) n_expert, nullptr);
+            for (int64_t e = 0; e < n_expert; ++e) {
+                if (table.resident[e]) {
+                    resident[e] = table.addresses[e];
+                }
+            }
+            partial.alloc(ctx->pool(), (size_t) n_expert);
+            // pageable source: the call returns after the pointers are staged
+            CUDA_CHECK(cudaMemcpyAsync(partial.get(), resident.data(), resident.size() * sizeof(void *),
+                        cudaMemcpyHostToDevice, stream));
+            sources = partial.get();
+        }
+        const int slices = (int) std::min<size_t>(64, std::max<size_t>(1, expert_bytes / (8 * 4096)));
+        moe_device_gather_kernel<<<dim3((unsigned) n_expert, (unsigned) slices), 256, 0, stream>>>(
+                sources, (char *) dst->data, dst_stride, expert_bytes);
+        CUDA_CHECK(cudaGetLastError());
+        g_moe_device_copy_calls++;
+        for (int64_t e = 0; e < n_expert; ++e) {
+            if (table.resident[e]) {
+                g_moe_device_copy_experts++;
+                continue;
+            }
+            char * target = (char *) dst->data + (size_t) e * dst_stride;
+            if (used[e]) {
+                CUDA_CHECK(cudaMemcpyAsync(target, (const char *) host_base + (size_t) e * table.host_stride,
+                            expert_bytes, cudaMemcpyHostToDevice, stream));
+                g_moe_device_copy_uploads++;
+            } else {
+                // no stale bytes right after the expert before this one (the host upload writes zeros there)
+                CUDA_CHECK(cudaMemsetAsync(target, 0, std::min(expert_bytes, (size_t) 512), stream));
+            }
+        }
+        return 1;
+    }
     for (int64_t e = 0; e < n_expert; ++e) {
         if (used[e] && !table.resident[e]) {
             g_moe_device_copy_stats[4]++;
@@ -9782,25 +9839,6 @@ static int moe_cache_device_copy(void * opaque, void * backend, ggml_tensor * ds
         }
     }
     g_moe_device_copy_stats[0]++;
-    ggml_cuda_set_device(ctx->device);
-    cudaStream_t stream = ctx->stream();
-    // Every expert resident: one kernel copies the whole tensor through the pointer table on the card. The
-    // pool slots are not in expert order, so separate copies would be one call per expert. Experts the batch
-    // does not use are copied too; nothing reads them.
-    bool gather = table.device != nullptr && expert_bytes >= 8 && dst_stride % 8 == 0 &&
-        (uintptr_t) dst->data % 8 == 0;
-    for (int64_t e = 0; e < n_expert && gather; ++e) {
-        gather = table.resident[e] && (uintptr_t) table.addresses[e] % 8 == 0;
-    }
-    if (gather) {
-        const int slices = (int) std::min<size_t>(64, std::max<size_t>(1, expert_bytes / (8 * 4096)));
-        moe_device_gather_kernel<<<dim3((unsigned) n_expert, (unsigned) slices), 256, 0, stream>>>(
-                (const void * const *) table.device, (char *) dst->data, dst_stride, expert_bytes);
-        CUDA_CHECK(cudaGetLastError());
-        g_moe_device_copy_calls++;
-        g_moe_device_copy_experts += (uint64_t) n_expert;
-        return 1;
-    }
     // Experts that follow each other in the pool and in the target go in one copy.
     const bool packed = dst_stride == expert_bytes;
     for (int64_t e = 0; e < n_expert;) {
