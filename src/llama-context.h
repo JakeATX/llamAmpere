@@ -703,6 +703,8 @@ private:
     uint32_t sched_reserve_tokens = 0;
     // true only when the default context entered the dynamic-ub dense boot-reserve ladder (!rotate).
     bool sched_reserve_ubfit = false;
+    // true while prompt_buffers_resize can retry a failed reserve with fewer rows
+    bool sched_reserve_retry = false;
     // The scheduler owns expert residency independently of its compute allocator.
     // Reuse it for graph-shape changes while its fixed capacity/configuration fits.
     size_t sched_node_capacity = 0;
