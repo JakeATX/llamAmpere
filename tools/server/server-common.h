@@ -441,6 +441,11 @@ struct server_slot_stats {
     uint64_t n_draft_accepted    = 0;
     uint64_t n_draft_verif_steps = 0;
 
+    // --spec-grammar-forced
+    uint64_t n_grammar_cut    = 0; // draft tokens cut because the grammar rejects them
+    uint64_t n_grammar_forced = 0; // draft tokens appended from grammar-forced text
+    int64_t  t_grammar_us     = 0;
+
     // these are absolute timestamps (in us)
     // note: must be signed - they are subtracted before the later ones are set
     int64_t t_start       = 0;

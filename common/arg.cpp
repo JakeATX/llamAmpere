@@ -5634,6 +5634,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_P_MIN"));
     add_opt(common_arg(
+        {"--spec-grammar-forced"},
+        "with a grammar (JSON schema, tool calls): cut each speculative draft at the first token the grammar rejects, "
+        "and fill the draft up to its maximum length with the tokens the grammar forces (default: off)",
+        [](common_params & params) {
+            params.speculative.grammar_forced = true;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPEC_GRAMMAR_FORCED"));
+    add_opt(common_arg(
         {"--spec-draft-vocab-map"}, "{auto,auto:N,none,FNAME}",
         "draft-only vocabulary shortlist for the MTP draft head; the target is unaffected. 'auto' uses the list compiled in for this "
         "model's tokenizer and architecture (every quant of a supported base model, e.g. Qwen3.8-27B), 'auto:N' the one of size N, "

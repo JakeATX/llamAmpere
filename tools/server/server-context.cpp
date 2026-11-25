@@ -7384,6 +7384,28 @@ private:
             for (server_slot * s : drafting) {
                 s->spec_draft_us_pending = t_draft;
             }
+
+            // --spec-grammar-forced (default off): cut drafts at the first grammar-rejected token and fill up with
+            // grammar-forced tokens. Replay rounds keep their draft as it is.
+            if (params_base.speculative.grammar_forced) {
+                const int32_t n_spec_max = common_speculative_n_max(spec.get());
+                for (server_slot * s : drafting) {
+                    if (s->spec_is_replay) {
+                        continue;
+                    }
+                    int32_t n_max = std::min(n_spec_max, s->get_n_draft_max());
+                    if (draft_budget[s->id] >= 0) {
+                        n_max = std::min(n_max, draft_budget[s->id]);
+                    }
+                    const auto gs = common_sampler_grammar_draft(s->smpl.get(), vocab, s->spec_draft, s->spec_draft_q, n_max);
+                    s->stats.n_grammar_cut    += gs.n_cut;
+                    s->stats.n_grammar_forced += gs.n_forced;
+                    s->stats.t_grammar_us     += gs.t_us;
+                    if (gs.t_us > 0 && s->stats.n_draft_verif_steps == 0) {
+                        SLT_WRN(*s, "spec grammar forced: engaged (cut %d, forced %d this round)\n", gs.n_cut, gs.n_forced);
+                    }
+                }
+            }
         }
 
 
