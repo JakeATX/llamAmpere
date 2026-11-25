@@ -32,6 +32,8 @@ using json = nlohmann::ordered_json;
 //   apply_env       values the table sets when unset (before the model load)
 //   watch           flags that are OFF by default and still under gate (report only)
 //   best            best config per card class for the gate: preset + extra args/env, the evidence and the file
+//   shape           layers (block_count - nextn_predict_layers) and embedding size of the model the row was measured on;
+//                   --preset auto refuses a file of the same architecture name with another shape (report: not used)
 static const char * k_arch_defaults_json = R"ARCHJSON(
 {
   "version": "2026-11-25.1",
@@ -41,6 +43,7 @@ static const char * k_arch_defaults_json = R"ARCHJSON(
     {
       "name": "Inkling 2 Mini",
       "arch": ["inkling2", "inkling2_loop"],
+      "shape": {"n_layer": 24, "n_embd": 2304},
       "ub": {"ladder": true, "ceiling_24g": 1024, "needs_ctx": true, "batch_24g": 2048,
              "why": "UBDEFAULT sweep 3090 4/4 c131072: 1024 best at 32K/100K (SWA rel-bias work grows with ub); INKCOMP F262: -ub 1024 -b 2048 +3% decode, +131K max ctx"},
       "lean_prompt": {"24g": "off", "small": "auto",
@@ -97,6 +100,7 @@ static const char * k_arch_defaults_json = R"ARCHJSON(
     {
       "name": "Qwen3.8 27B (24dense)",
       "arch": ["qwen35"],
+      "shape": {"n_layer": 64, "n_embd": 5120},
       "ub": {"ladder": true, "ceiling_24g": 2048, "needs_ctx": false, "batch_24g": 0,
              "why": "UBDEFAULT: 4096 vs 2048 no prefill gain, 16-token replies -26%/-29% -> 2048"},
       "lean_prompt": {"24g": "auto", "small": "auto", "why": "dense: the MoE-only rule never fires"},
@@ -244,6 +248,17 @@ int32_t common_arch_ub_ceiling_24g(const std::string & arch, bool * needs_ctx) {
 int32_t common_arch_batch_24g(const std::string & arch) {
     const json * row = arch_row(arch);
     return row ? (*row)["ub"].value("batch_24g", 0) : 0;
+}
+
+bool common_arch_shape(const std::string & arch, int32_t & n_layer, int32_t & n_embd, std::string & name) {
+    const json * row = arch_row(arch);
+    if (!row || !row->contains("shape")) {
+        return false;
+    }
+    n_layer = (*row)["shape"].value("n_layer", 0);
+    n_embd  = (*row)["shape"].value("n_embd", 0);
+    name    = row->value("name", arch);
+    return n_layer > 0 && n_embd > 0;
 }
 
 std::string common_arch_best_preset(const std::string & arch, bool card_24g) {

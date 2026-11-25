@@ -964,8 +964,12 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     bool card_headless = false;
     bool card_headed = false;
     std::string card_auto_model; // --preset auto: the -m file whose architecture picks the preset
+    std::string card_auto_devices; // --preset auto: the --device value, so the cards the run uses size the preset
     if (const char * env_model = std::getenv("LLAMA_ARG_MODEL")) {
         card_auto_model = env_model;
+    }
+    if (const char * env_device = std::getenv("LLAMA_ARG_DEVICE")) {
+        card_auto_devices = env_device;
     }
     for (int i = 1; i < argc; ++i) {
         std::string key = argv[i];
@@ -994,6 +998,8 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         }
         if (key == "-m" || key == "--model") {
             card_auto_model = value;
+        } else if (key == "-dev" || key == "--device") {
+            card_auto_devices = value;
         }
         if (key == "headless") {
             card_headless = true;
@@ -1010,11 +1016,15 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
             card_name = key == "--preset" ? value : key;
         }
     }
-    if (card_name == "auto") {
+    if (card_name == "auto" || card_name == "auto-headless") {
         // fork: one launch command for every card size (opt-in value; common/preset-auto.cpp)
+        const bool auto_headless = card_name != "auto";
         std::string why;
-        card_name = common_card_preset_auto(card_auto_model, why);
+        card_name = common_card_preset_auto(card_auto_model, card_auto_devices, why);
         LOG_INF("--preset auto: %s (%s)\n", card_name.c_str(), why.c_str());
+        if (auto_headless) {
+            card_name += "-headless";
+        }
     }
     if ((card_headless || card_headed) && card_name.empty()) {
         throw std::invalid_argument("headed/headless requires a card preset");
@@ -6199,12 +6209,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
 
     add_opt(common_arg(
         {"--preset"}, "auto|24dense|16dense|12dense|10dense|8dense|24ink|12ink|10ink|8ink",
-        "card profile: auto = picked from the -m file's architecture and the smallest GPU's memory; *dense = 27B dense, *ink = Inkling 2 Mini (8/10/12ink: experts in RAM, auto-sized VRAM expert cache, "
+        "card profile: auto = picked from the -m file (it must be a model the presets were made for) and the memory of "
+        "the smallest GPU in use (--device, else all; cards of different sizes need --device); *dense = 27B dense, *ink = Inkling 2 Mini (8/10/12ink: experts in RAM, auto-sized VRAM expert cache, "
         "4/4 KV, drafter off unless --card-drafter on; 24ink: whole model on the GPU, 262K, DSpark drafter "
         "Inkling-2-Mini-ATX-Drafter-Q8_0.gguf from beside the model, or from the -hf repo); append headless or "
         "-headless for a 500 MiB margin (default: 1024; 8dense: always 500); explicit flags override",
         [](common_params & params, const std::string & value) {
-            if (value == "auto") {
+            if (value == "auto" || value == "auto-headless") {
                 // resolved from the command line before the handlers run; nothing else can resolve it
                 if (params.card_preset.empty()) {
                     throw std::invalid_argument("--preset auto works on the command line only");
