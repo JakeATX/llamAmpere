@@ -774,6 +774,8 @@ struct server_prompt_cache {
     bool fit_ram = false;
     bool   evict_value   = false; // --cache-evict value, see evict_front()
     size_t n_evict_value = 0;     // entries evicted by value so far
+    // text for the "removing ..." log lines: unchanged with lru, in value mode the entry may not be the oldest one
+    const char * evict_label() const { return evict_value && states.size() > 1 ? "the entry picked by value, oldest entry is" : "oldest entry"; }
     std::function<uint64_t()> available_ram;
     bool reserve_ram(size_t extra);
     size_t disk_read_budget() const;

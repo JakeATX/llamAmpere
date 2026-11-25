@@ -1973,8 +1973,8 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         // make room before allocating the new vectors to avoid breaching the limit
         trim_spare(state_size_new);
         while (!states.empty() && size() + state_size_new > limit_size) {
-            SRV_WRN(" - making room for prompt cache entry, removing oldest entry (size = %.3f MiB)\n",
-                    states.front().size() / (1024.0 * 1024.0));
+            SRV_WRN(" - making room for prompt cache entry, removing %s (size = %.3f MiB)\n",
+                    evict_label(), states.front().size() / (1024.0 * 1024.0));
 
             evict_front();
         }
@@ -2315,7 +2315,7 @@ void server_prompt_cache::update() {
 
     if (limit_size > 0) {
         while (!states.empty() && size() > limit_size) {
-            SRV_WRN(" - cache size limit reached, removing oldest entry (size = %.3f MiB)\n", states.front().size() / (1024.0 * 1024.0));
+            SRV_WRN(" - cache size limit reached, removing %s (size = %.3f MiB)\n", evict_label(), states.front().size() / (1024.0 * 1024.0));
 
             evict_front();
         }
@@ -2329,8 +2329,8 @@ void server_prompt_cache::update() {
 
     if (limit_tokens > 0) {
         while (!states.empty() && n_tokens() > limit_tokens_cur) {
-            SRV_WRN(" - cache token limit (%zu, est: %zu) reached, removing oldest entry (size = %.3f MiB)\n",
-                    limit_tokens, limit_tokens_cur, states.front().size() / (1024.0 * 1024.0));
+            SRV_WRN(" - cache token limit (%zu, est: %zu) reached, removing %s (size = %.3f MiB)\n",
+                    limit_tokens, limit_tokens_cur, evict_label(), states.front().size() / (1024.0 * 1024.0));
 
             evict_front();
         }
@@ -2407,8 +2407,8 @@ void server_prompt_cache::evict_front() {
     auto it = states.begin();
 
     if (evict_value && states.size() > 1) {
-        // --cache-evict value: least prompt tokens saved per resident byte first; the newest entry (the one a
-        // save just added) goes last
+        // --cache-evict value: least prompt tokens saved per resident byte first; the newest entry in the list
+        // goes last (while a save makes room that is the previous save, the new entry is not in the list yet)
         std::vector<pc_evict::evict_item> items;
         items.reserve(states.size());
         uint64_t age = states.size();
