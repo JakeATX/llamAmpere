@@ -1,4 +1,5 @@
 #include "set-rows.cuh"
+#include "set-rows-q8-fast.cuh"
 #include "cpy-utils.cuh"
 #include "turbo-quant.cuh"
 #include "set-rows-sjkvarn-rot.cuh"
@@ -1782,15 +1783,24 @@ static void set_rows_cuda(
             stream, dst_row_base
         );
     } else if (dst->type == GGML_TYPE_Q8_0) {
-        set_rows_cuda_quant<idx_t, block_q8_0, QK8_0, quantize_f32_q8_0_block, DstRowBase>(
-            src0_d, src1_d, (block_q8_0*)dst->data,
-            ne00, ne01, ne02, ne03,
-            ne10, ne11, ne12, ne13,
-            nb01, nb02, nb03,
-            nb10, nb11, nb12,
-            nb1, nb2, nb3,
-            stream, dst_row_base
-        );
+        if (!ggml_cuda_set_rows_q8_fast_try(
+                src0_d, src1_d, sizeof(idx_t) == sizeof(int64_t), dst->data,
+                ne00, ne01, ne02, ne03,
+                ne10, ne11, ne12, ne13,
+                nb01, nb02, nb03,
+                nb10, nb11, nb12,
+                nb1, nb2, nb3,
+                stream, dst_row_base, DstRowBase)) {
+            set_rows_cuda_quant<idx_t, block_q8_0, QK8_0, quantize_f32_q8_0_block, DstRowBase>(
+                src0_d, src1_d, (block_q8_0*)dst->data,
+                ne00, ne01, ne02, ne03,
+                ne10, ne11, ne12, ne13,
+                nb01, nb02, nb03,
+                nb10, nb11, nb12,
+                nb1, nb2, nb3,
+                stream, dst_row_base
+            );
+        }
     } else if (dst->type == GGML_TYPE_IQ4_NL) {
         set_rows_cuda_quant<idx_t, block_iq4_nl, QK4_NL, quantize_f32_iq4_nl_block, DstRowBase>(
             src0_d, src1_d, (block_iq4_nl*)dst->data,
