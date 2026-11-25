@@ -19120,6 +19120,12 @@ static void add_ink200_cases(std::vector<std::unique_ptr<test_case>> & cases) {
         cases.emplace_back(new test_mul_mat_id_ai4(GGML_TYPE_AIT3_U, 128, 8, false, 2304, n, 1152, false, false, 1));
         cases.emplace_back(new test_mul_mat_id_ai4(GGML_TYPE_AIT3_U, 4, 3, false, 2304, n, 1152, true));
     }
+    // [FDS34D] the GGML_TEST_AIV2_PERF=fds34d cases in test mode: AIT4_U at the same shapes, all 128 experts initialized,
+    // widths 1-8, so GGML_CUDA_AI4_FD=2 compares FD bit for bit at the shapes the fds34d perf mode times.
+    for (int n : {1, 2, 3, 4, 5, 6, 7, 8}) {
+        cases.emplace_back(new test_mul_mat_id_ai4(t, 128, 8, true,  2304, n, 2304, false, true));
+        cases.emplace_back(new test_mul_mat_id_ai4(t, 128, 8, false, 2304, n, 1152, false, true));
+    }
 }
 
 static void add_ai23_cases(std::vector<std::unique_ptr<test_case>> & cases) {
