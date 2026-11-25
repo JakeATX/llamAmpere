@@ -4130,8 +4130,8 @@ private:
         if (params_base.n_parallel < 2) {
             return "one slot";
         }
-        if (n_swa > 0 || (ctx_dft && llama_model_n_swa(llama_get_model(ctx_dft)) > 0)) {
-            return "sliding-window attention";
+        if ((n_swa > 0 || (ctx_dft && llama_model_n_swa(llama_get_model(ctx_dft)) > 0)) && !server_prefix_borrow_swa()) {
+            return "sliding-window attention (LLAMA_CACHE_BORROW_SWA=1 borrows with the window rows of the checkpoint)";
         }
         if (params_base.kv_stream_arena_mib > 0) {
             return "--kv-stream-arena";
