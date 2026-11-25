@@ -112,6 +112,13 @@ int main() {
     require(on.piece_engaged(42, 1) && on.n_pieces == 3, "the next warm task prints again");
     require(!off.piece_engaged(1, 4) && off.n_pieces == 0, "off: never");
 
+    // a request pinned to a slot busy with a foreground task is deferred without stopping warm slots
+    require(on.defer_pinned_keep_warm(true, true, false), "pinned slot busy with a foreground task: keep warm slots");
+    require(!on.defer_pinned_keep_warm(true, true, true), "pinned slot runs the warm task: stop it (base)");
+    require(!on.defer_pinned_keep_warm(true, false, false), "pinned slot free: base path");
+    require(!on.defer_pinned_keep_warm(false, true, false), "unknown pinned slot: base path");
+    require(!off.defer_pinned_keep_warm(true, true, false), "off: base path");
+
     // env parsing: unset and garbage are off
     set_env("LLAMA_SERVER_WARM_STAGGER", nullptr);
     set_env("LLAMA_SERVER_WARM_STAGGER_PIECE", nullptr);

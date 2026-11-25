@@ -97,6 +97,13 @@ struct server_warm_stagger {
         return n_other_prompt > 0 ? WAIT : LAUNCH;
     }
 
+    // a request pinned to a slot that is busy with a foreground (non-warm) task would be deferred whatever the warm
+    // slots do; with the flag on it is deferred WITHOUT stopping them, so a parked warm task is not stopped and
+    // relaunched on every slot release until the pinned slot frees. Off (or pinned slot free / warm / unknown): base.
+    bool defer_pinned_keep_warm(bool pinned_exists, bool pinned_busy, bool pinned_warm) const {
+        return on() && pinned_exists && pinned_busy && !pinned_warm;
+    }
+
     // once per round: true = warm slots add nothing this round
     bool hold(bool writers) {
         if (!on() || !writers) {

@@ -6059,6 +6059,18 @@ private:
                         break;
                     }
 
+                    // LLAMA_SERVER_WARM_STAGGER: a request pinned to a slot busy with a foreground task is deferred
+                    // without stopping warm slots (it could not start anyway)
+                    if (warm_stagger.on() && task.id_slot >= 0) {
+                        server_slot * pinned = get_slot_by_id(task.id_slot);
+                        if (warm_stagger.defer_pinned_keep_warm(pinned != nullptr, pinned && pinned->is_processing(),
+                                                                pinned && pinned->task && pinned->task->params.warm)) {
+                            SRV_DBG("pinned slot %d busy, defer task, warm slots kept, id_task = %d\n", task.id_slot, id_task);
+                            queue_tasks.defer(std::move(task));
+                            break;
+                        }
+                    }
+
                     // any foreground request stops background warm prefill first, so it never waits
                     // for more than the ubatch that is already in flight
                     stop_warm_slots("new request", server_warm_stagger::STOP_NEW_REQUEST);
