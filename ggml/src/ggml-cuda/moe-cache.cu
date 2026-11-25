@@ -8831,7 +8831,7 @@ static std::vector<moe_swap_pair> moe_cache_swap_plan(moe_cache_session & sessio
     // own counter: the async planner runs on a snapshot whose swap_updates stays 0
     static std::atomic<uint64_t> residency_plans{0};
     if (residency_mode && [] { const uint64_t k = residency_plans++; return k < 4 || k % 64 == 0; }()) {
-        MOE_CACHE_LOG("[moe-cache] swap residency scan: mode=%d checks=%zu\n", residency_mode, residency_checks);
+        GGML_LOG_WARN("[moe-cache] swap residency scan: mode=%d checks=%zu\n", residency_mode, residency_checks);
     }
     std::vector<pair> pairs;
     const size_t limit = (size_t)session.swap_max;
