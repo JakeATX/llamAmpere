@@ -10336,9 +10336,10 @@ static bool llama_inkattn_ragrel_dev_ok(ggml_context * ctx0, ggml_tensor * q_cur
         ggml_flash_attn_ext_set_row_groups(fa, groups); // after set_inkrel (it asserts op_params[5..] == 0)
         ok = ggml_backend_dev_supports_op(dev, fa);
     }
-    static std::atomic<int> n_logged{0};
-    if (n_logged.fetch_add(1) == 0) {
-        LLAMA_LOG_INFO("[INKATTN-RAGREL] ragged verify node %s (layer %d: S %lld, rows %lld, n_kv %lld, K %s; logged once)\n",
+    // WARN: the server log drops INFO; the first acceptance and the first refusal are logged once each
+    static std::atomic<int> n_logged[2] = {{0}, {0}};
+    if (n_logged[ok ? 1 : 0].fetch_add(1) == 0) {
+        LLAMA_LOG_WARN("[INKATTN-RAGREL] ragged verify node %s (layer %d: S %lld, rows %lld, n_kv %lld, K %s; logged once)\n",
                 ok ? "ON" : "refused by the device: dense ragged path", il, (long long) kv->ne[3], (long long) q_cur->ne[2],
                 (long long) kv->ne[2], ggml_type_name(kv->type));
     }
