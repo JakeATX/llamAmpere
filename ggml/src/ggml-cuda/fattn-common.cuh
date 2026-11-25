@@ -2216,9 +2216,22 @@ void launch_fattn(
                                                      n_kv, sj_fill_kv_splits, ggml_nrows(KQV));
             // engage proof for gates (opt-in path only), printed by a real attention launch: [0] the first call,
             // [1] the first decode-sized call (<= 16 query rows) at 64K+ positions, [2] the first such call where
-            // the policy picked another split than the default rule (no [2] line in a run = no effect on deep decode)
+            // the policy picked another split than the default rule (no [2] line in a run = no effect on deep decode).
+            // A short prompt tail (<= 16 rows at 64K+) looks the same as decode at the op level, so a call counts as
+            // decode only once the K buffer of the first such call is seen again (the next forward of that layer):
+            // a prompt tail visits each layer once, the decode that follows visits it again.
             static bool sj_fill_logged[3] = { false, false, false };
-            const bool sj_fill_deep = n_kv >= 65536 && Q->ne[1] <= 16;
+            static const void * sj_fill_first_k = nullptr;
+            static bool sj_fill_second_pass = false;
+            const bool sj_fill_small = n_kv >= 65536 && Q->ne[1] <= 16;
+            if (sj_fill_small && !sj_fill_second_pass) {
+                if (sj_fill_first_k == nullptr) {
+                    sj_fill_first_k = K->data;
+                } else if (sj_fill_first_k == K->data) {
+                    sj_fill_second_pass = true;
+                }
+            }
+            const bool sj_fill_deep = sj_fill_small && sj_fill_second_pass;
             const bool sj_fill_diff = sj_fill_deep && parallel_blocks != sj_fill_default;
             if (!sj_fill_logged[0] || (sj_fill_deep && !sj_fill_logged[1]) || (sj_fill_diff && !sj_fill_logged[2])) {
                 sj_fill_logged[0] = true;
