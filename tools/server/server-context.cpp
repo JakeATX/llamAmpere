@@ -1243,6 +1243,13 @@ struct server_slot {
     // id of the last task this slot finished (used to reject stale warm-prefill tasks)
     int id_last_task = -1;
 
+    // bumped whenever this slot's prompt is cleared, restored, erased or replaced (read only when stagger is on)
+    uint64_t prompt_state = 0;
+
+    void bump_prompt_state() {
+        prompt_state = server_warm_stagger::next_slot_state(prompt_state);
+    }
+
     stop_type stop;
     server_loop_guard loop_guard;
 
@@ -1385,6 +1392,7 @@ struct server_slot {
         if (!res) {
             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
         }
+        bump_prompt_state();
 
         return res;
     }
@@ -1398,6 +1406,7 @@ struct server_slot {
         mem.seq_rm(id, -1, -1);
 
         prompt.clear();
+        bump_prompt_state();
     }
 
     std::vector<common_adapter_lora_info> lora;
@@ -2118,6 +2127,7 @@ struct server_slot {
         mem.seq_cp(id, other.id, -1, -1);
 
         other.prompt = prompt.clone();
+        other.bump_prompt_state();
     }
 
     void copy_state_to(server_slot & other) const {
@@ -2131,6 +2141,7 @@ struct server_slot {
         other.stats = stats;
 
         other.prompt = prompt.clone();
+        other.bump_prompt_state();
         other.init_sampler();
     }
 };
@@ -2474,8 +2485,12 @@ private:
     std::unique_ptr<server_prompt_cache> prompt_cache;
 
     // LLAMA_SERVER_WARM_STAGGER (default off): staggered warm prefill, see server-warm-stagger.h
-    server_warm_stagger      warm_stagger = server_warm_stagger::from_env();
-    std::vector<server_task> warm_parked; // warm tasks waiting for their turn, at most one per slot
+    struct warm_parked_task {
+        server_task task;
+        uint64_t    slot_state = 0;
+    };
+    server_warm_stagger           warm_stagger = server_warm_stagger::from_env();
+    std::vector<warm_parked_task> warm_parked; // warm tasks waiting for their turn, at most one per slot
 
     // --eval-cache [EVALFLAG]
     std::unique_ptr<server_eval_cache> eval_cache;
@@ -2764,6 +2779,7 @@ private:
     }
 
     void destroy() {
+        warm_parked.clear();
         spec.reset();
         spec_init.reset();
 
@@ -4353,6 +4369,7 @@ private:
                 if (lora_should_clear_cache(slot.lora, task_loras)) {
                     SLT_TRC(slot, "clearing cache for lora change. %zu loras -> %zu loras\n", slot.lora.size(), task.params.lora.size());
                     slot.prompt.clear();
+                    slot.bump_prompt_state();
                 } else {
                     SLT_TRC(slot, "keeping cache for alora. %zu target loras\n", task_loras.size());
                 }
@@ -4545,6 +4562,9 @@ private:
         slot.sj_kvarn_accepted_end = -1;
         slot.sj_kvarn_idle_pending = false;
         slot.task = std::make_unique<const server_task>(std::move(task));
+        if (!slot.task->params.warm) {
+            slot.bump_prompt_state();
+        }
         slot.t_admit_us = ggml_time_us();
         slot.t_fill_us  = slot.t_admit_us;
 
@@ -5881,9 +5901,9 @@ private:
     void stop_warm_slots(const char * reason, server_warm_stagger::stop_reason why, int id_slot_action = -1) {
         // a slot save / restore / erase also forgets what is parked for that slot (all slots if it is unknown)
         if (why != server_warm_stagger::STOP_NEW_REQUEST && !warm_parked.empty()) {
-            std::vector<server_task> kept;
+            std::vector<warm_parked_task> kept;
             for (auto & parked : warm_parked) {
-                int  id   = parked.id_slot;
+                int  id   = parked.task.id_slot;
                 bool keep = false;
                 server_warm_stagger::drop_parked_for(&id, &keep, 1, id_slot_action);
                 if (keep) {
@@ -5899,7 +5919,7 @@ private:
                 SLT_INF(slot, "warm prefill stopped (%s) at n_tokens = %d of %d\n", reason, slot.prompt.n_tokens(), slot.task->n_tokens());
                 if (warm_stagger.park_on_stop(why)) {
                     // staggered, stopped by a new request: keep the rest for later, launch_warm_task() drops it if
-                    // the slot moves on
+                    // the slot moves on or its prompt state changes
                     server_task rest(slot.task->type);
                     rest.id      = slot.task->id;
                     rest.index   = slot.task->index;
@@ -5910,7 +5930,7 @@ private:
                     slot.release();
                     slot.id_last_task = id_last; // the stopped warm task is not a new turn of the conversation
                     slot.i_batch = -1;
-                    park_warm_task(std::move(rest));
+                    park_warm_task(std::move(rest), slot.prompt_state);
                     continue;
                 }
                 slot.release();
@@ -5920,14 +5940,15 @@ private:
     }
 
     // LLAMA_SERVER_WARM_STAGGER: a newer warm task for the same slot replaces the parked one
-    void park_warm_task(server_task && task) {
+    void park_warm_task(server_task && task, uint64_t slot_state) {
         for (auto & parked : warm_parked) {
-            if (parked.id_slot == task.id_slot) {
-                parked = std::move(task);
+            if (parked.task.id_slot == task.id_slot) {
+                parked.task       = std::move(task);
+                parked.slot_state = slot_state;
                 return;
             }
         }
-        warm_parked.push_back(std::move(task));
+        warm_parked.push_back(warm_parked_task{ std::move(task), slot_state });
     }
 
     // LLAMA_SERVER_WARM_STAGGER: offer the parked warm tasks again (start of every round)
@@ -5935,14 +5956,14 @@ private:
         if (warm_parked.empty()) {
             return;
         }
-        std::vector<server_task> parked = std::move(warm_parked);
+        std::vector<warm_parked_task> parked = std::move(warm_parked);
         warm_parked.clear();
-        for (auto & task : parked) {
-            launch_warm_task(std::move(task));
+        for (auto & entry : parked) {
+            launch_warm_task(std::move(entry.task), true, entry.slot_state);
         }
     }
 
-    void launch_warm_task(server_task && task) {
+    void launch_warm_task(server_task && task, bool is_parked = false, uint64_t parked_state = 0) {
         server_slot * slot = task.id_slot >= 0 ? get_slot_by_id(task.id_slot) : nullptr;
         if (slot == nullptr) {
             SRV_INF("warm prefill dropped: no slot %d\n", task.id_slot);
@@ -5961,9 +5982,16 @@ private:
                     (other.state == SLOT_STATE_GENERATING ? n_other_writers : n_other_prompt)++;
                 }
             }
-            if (slot->id_last_task == task.params.warm_src_task &&
-                    warm_stagger.launch_rule(n_other_prompt, n_other_writers) == server_warm_stagger::WAIT) {
-                park_warm_task(std::move(task));
+            const auto act = is_parked
+                ? warm_stagger.relaunch_rule(parked_state, slot->prompt_state, n_other_prompt, n_other_writers)
+                : warm_stagger.launch_rule(n_other_prompt, n_other_writers);
+            if (act == server_warm_stagger::DROP) {
+                SLT_INF(*slot, "warm prefill dropped: slot prompt changed after park (parked %llu, slot %llu)\n",
+                        (unsigned long long) parked_state, (unsigned long long) slot->prompt_state);
+                return;
+            }
+            if (slot->id_last_task == task.params.warm_src_task && act == server_warm_stagger::WAIT) {
+                park_warm_task(std::move(task), is_parked ? parked_state : slot->prompt_state);
                 return;
             }
         } else
@@ -6278,6 +6306,7 @@ private:
                         queue_tasks.defer(std::move(task));
                         break;
                     }
+                    slot->bump_prompt_state();
 
                     const int64_t t_start = ggml_time_us();
 
@@ -6384,6 +6413,7 @@ private:
 
                         slot->prompt.clear();
                         slot->prompt.tokens = std::move(restored);
+                        slot->bump_prompt_state();
                         slot->loop_guard = {};
                     } catch (const std::exception & err) {
                         slot->prompt_clear();
@@ -7237,6 +7267,7 @@ private:
 
                     slot.prompt.clear();
                     slot.prompt.tokens.insert(new_tokens);
+                    slot.bump_prompt_state();
                 }
 
                 slot.truncated = true;

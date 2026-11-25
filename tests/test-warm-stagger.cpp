@@ -76,6 +76,35 @@ int main() {
         require(S::drop_parked_for(ids, keep, 3, -1) == 3 && !keep[0] && !keep[1] && !keep[2], "unknown slot drops all");
     }
 
+    // slot prompt state counter: a parked warm task relaunches only when the slot's prompt state is unchanged
+    {
+        const uint64_t s0 = 10;
+        // unchanged case: slot prompt was not cleared or replaced after park -> waits during prompt, relaunches next to writers or when idle
+        require(on.parked_state_matches(s0, s0), "unchanged slot state matches");
+        require(on.relaunch_rule(s0, s0, 1, 0) == S::WAIT, "unchanged: waits while another slot reads prompt");
+        require(on.relaunch_rule(s0, s0, 0, 1) == S::LAUNCH, "unchanged: relaunches next to writers");
+        require(on.relaunch_rule(s0, s0, 0, 0) == S::LAUNCH, "unchanged: relaunches when idle");
+
+        // clear by idle slot save (cache_idle_slots + unified KV saves and calls prompt_clear, bumping state)
+        const uint64_t after_idle_save_clear = S::next_slot_state(s0);
+        require(after_idle_save_clear != s0, "idle slot save clear bumps state counter");
+        require(!on.parked_state_matches(s0, after_idle_save_clear), "idle slot save clear mismatches parked state");
+        require(on.relaunch_rule(s0, after_idle_save_clear, 1, 0) == S::DROP, "idle slot save clear drops parked task during prompt");
+        require(on.relaunch_rule(s0, after_idle_save_clear, 0, 1) == S::DROP, "idle slot save clear drops parked task next to writers");
+        require(on.relaunch_rule(s0, after_idle_save_clear, 0, 0) == S::DROP, "idle slot save clear drops parked task when idle");
+
+        // clear by try_clear_idle_slots under unified KV (purges idle slot via prompt_clear, bumping state)
+        const uint64_t s_parked = 25;
+        const uint64_t after_try_clear = S::next_slot_state(s_parked);
+        require(!on.parked_state_matches(s_parked, after_try_clear), "try_clear_idle_slots mismatches parked state");
+        require(on.relaunch_rule(s_parked, after_try_clear, 0, 1) == S::DROP, "try_clear_idle_slots drops parked task next to writers");
+        require(on.relaunch_rule(s_parked, after_try_clear, 0, 0) == S::DROP, "try_clear_idle_slots drops parked task when idle");
+
+        // flag off: never approves a parked relaunch
+        require(!off.parked_state_matches(s0, s0), "off: parked state never matches");
+        require(off.relaunch_rule(s0, s0, 0, 0) == S::DROP, "off: parked task never relaunches");
+    }
+
     // proof line: once per warm task, and only for a piece that shares its batch with writer rows
     require(!on.piece_engaged(41, 0) && on.n_pieces == 0, "a piece alone in its batch is no proof and is not counted");
     require(on.piece_engaged(41, 2) && on.n_pieces == 1, "first overlapped piece of a task prints");

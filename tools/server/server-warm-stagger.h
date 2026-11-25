@@ -7,8 +7,10 @@
 //   - a warm task may start while other slots are writing (never while another slot still reads its prompt);
 //   - while writers are active the warm slot adds one piece every K-th round and sits the other rounds out,
 //     so a writer pays for at most one piece per K rounds;
-//   - a warm task stopped by a new request (or that could not start yet) is parked and offered again; a slot
-//     save / restore / erase stops it for good and also drops a task parked for that slot (its source is gone).
+//   - a warm task stopped by a new request (or that could not start yet) is parked with the slot's prompt state
+//     counter and offered again; if the slot's prompt is cleared, restored, erased or replaced after the park, the
+//     counter advances and launch_warm_task() drops the parked task. A slot save / restore / erase also stops it for
+//     good and drops any task parked for that slot.
 // LLAMA_SERVER_WARM_STAGGER_PIECE=P (default 0 = one ubatch): tokens per piece while writers are active, capped at
 // one ubatch. With no writer the base rule holds: one ubatch per round.
 // The pieces run in the target context's own batches: no second context and no extra device, so the compute
@@ -68,6 +70,24 @@ struct server_warm_stagger {
     }
 
     bool on() const { return period > 0; }
+
+    // advance a slot's prompt state counter whenever its prompt is cleared, restored, erased or replaced
+    static uint64_t next_slot_state(uint64_t state) {
+        return state + 1;
+    }
+
+    // true only while the slot's prompt state matches what was recorded when the warm task was parked
+    bool parked_state_matches(uint64_t parked_state, uint64_t slot_state) const {
+        return on() && parked_state == slot_state;
+    }
+
+    // what to do with a parked warm task on an idle slot whose prompt state is now slot_state
+    launch_action relaunch_rule(uint64_t parked_state, uint64_t slot_state, int n_other_prompt, int n_other_writers) const {
+        if (!parked_state_matches(parked_state, slot_state)) {
+            return DROP;
+        }
+        return launch_rule(n_other_prompt, n_other_writers);
+    }
 
     // what to do with a warm task for an idle slot, given the other slots that are processing
     launch_action launch_rule(int n_other_prompt, int n_other_writers) const {
