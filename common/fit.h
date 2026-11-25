@@ -142,6 +142,12 @@ struct common_fit_extra_memory {
     size_t compute;
 };
 
+// fork (FIT-SCRATCH): bytes the fit adds to one GPU's measured use for LLAMA_FIT_COUNT_SCRATCH=<value> (opt-in).
+//   unset / empty / "0" / not a number / above 4096 -> 0 (off, the fit is unchanged)
+//   "auto"   -> compute_bytes: one more copy of that device's measured compute buffer
+//   "<MiB>"  -> that many MiB, fractions allowed, rounded up to a byte (146.68 = the 8dense measurement)
+size_t common_fit_scratch_bytes(const char * value, size_t compute_bytes);
+
 // memory the extra model adds to one device at context size n_ctx, from a measurement at n_ctx_measured:
 //   - the weights do not depend on the context, the KV cache grows linearly with it (rounded up)
 //   - a context that shares compute buffers grows the main context's buffer (compute_main) to the larger of the two
