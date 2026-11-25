@@ -1253,6 +1253,7 @@ struct unit_src {
 
 static void slab_rows(const char * w, size_t row_bytes, int k, uint32_t C, int64_t a, int64_t b, int64_t K, int nt,
                       const float * const * y, float * const * o, int path = -1) {
+    GGML_UNUSED(path); // read only by the SIMD paths of some builds
     unit_src us((const uint8_t *) w + (size_t) a*row_bytes, row_bytes, k, K);
     const int tw = AIK_TILE_WORDS(k);
     float acc[8][AI4_TR] = {};
@@ -1329,6 +1330,7 @@ static void slab_rows(const char * w, size_t row_bytes, int k, uint32_t C, int64
 // kernel when GGML_MOE_AI_HOST_Q8_VBMI=1 and the host has it, 0 = never, 1 = whenever the host has it (test/bench).
 static void slab_rows_q8(const char * w, size_t row_bytes, int k, uint32_t C, int64_t a, int64_t b, int64_t K, int nt,
                          const void * const * xq, float * const * o, bool scalar = false, int vbmi = -1, int lv = -1) {
+    GGML_UNUSED(scalar); GGML_UNUSED(vbmi); GGML_UNUSED(lv); // read only by the SIMD paths of some builds
     unit_src us((const uint8_t *) w + (size_t) a*row_bytes, row_bytes, k, K);
     float acc[8][AI4_TR] = {};
     for (int64_t u = 0; u < K/AI4U_UK; ++u) {

@@ -471,7 +471,7 @@ static void test_ngram_checkpoint_load_quotas() {
     expect(common_ngram_cache_sync_file(params.lookup_cache_dynamic, live, delta, 0, vocab, err, &from_disk, 0, 0) &&
             from_disk && live.empty() && delta.empty(), "zero-quota output stays reloadable at the next checkpoint");
     const std::pair<uint64_t, uint64_t> zero_quotas[] = {{0, UINT64_MAX}, {UINT64_MAX, 0}};
-    for (const auto limits : zero_quotas) {
+    for (const auto & limits : zero_quotas) {
         fs::remove(params.lookup_cache_dynamic);
         live = {{hot, {{1, 1}}}};
         delta = live;
@@ -695,7 +695,7 @@ static void test_ngram_live_successor_budget() {
                 "warm-cache credit saturates without unsigned wrap and preserves unlimited mode");
     }
     const std::pair<uint64_t, uint64_t> zero_quotas[] = {{0, UINT64_MAX}, {UINT64_MAX, 0}};
-    for (const auto caps : zero_quotas) {
+    for (const auto & caps : zero_quotas) {
         common_ngram_cache empty;
         common_ngram_cache_limits zero(empty, caps.first, caps.second);
         common_ngram_cache_update(empty, 1, 1, tokens, tokens.size(), false, 0, nullptr, &zero);
@@ -825,7 +825,7 @@ static void test_ngram_load_limits() {
     common_ngram_cache loaded;
     expect(common_ngram_cache_load_file(path, loaded, vocab, err, 2, 3) == COMMON_NGRAM_CACHE_LOAD_OK && loaded == source,
             "exact record and continuation quotas load all counts");
-    for (const auto limits : {std::pair<uint64_t, uint64_t>{0, 3}, {1, 3}, {2, 0}, {2, 2}}) {
+    for (const auto & limits : {std::pair<uint64_t, uint64_t>{0, 3}, {1, 3}, {2, 0}, {2, 2}}) {
         loaded = source;
         expect(common_ngram_cache_load_file(path, loaded, vocab, err, limits.first, limits.second) == COMMON_NGRAM_CACHE_LOAD_LIMIT,
                 "one-under and zero quotas refuse nonempty versioned input");
