@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <type_traits>
@@ -1251,8 +1252,11 @@ static int host_pf_dist() {
         const char * e = getenv("GGML_MOE_AI_HOST_PF");
         if (!e || atoi(e) <= 0) { return 0; }
         const char * v = getenv("GGML_MOE_AI_HOST_PF_DIST");
-        const int x = v ? atoi(v) : 2048;
-        return std::min(65536, std::max(64, x));
+        const int x = std::min(65536, std::max(64, v ? atoi(v) : 2048));
+        // engage proof: the first slab kernel call of this build (static init runs on that call, so a graph that is
+        // only built, never computed, prints nothing)
+        fprintf(stderr, "[moe-ai] CPUPF ENGAGED: AI+ host slab prefetch %d B ahead (GGML_MOE_AI_HOST_PF)\n", x);
+        return x;
     }();
     return d;
 }
