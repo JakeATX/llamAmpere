@@ -269,6 +269,39 @@ static void test(void) {
 
     std::vector<std::string> argv;
 
+    // launcher RAM-only fit (LLAMA_LAUNCHER_FIT_RAM): applied before the CLI / LLAMA_ARG_FIT, which still win
+    {
+        const std::string saved_launcher = common_get_env("LLAMA_LAUNCHER_FIT_RAM");
+        const std::string saved_fit = common_get_env("LLAMA_ARG_FIT");
+        common_set_env("LLAMA_ARG_FIT", "");
+        auto check_fit = [&](std::vector<std::string> args, bool device, bool ram, bool full) {
+            common_params parsed;
+            assert(common_params_parse(args.size(), list_str_to_char(args).data(), parsed, LLAMA_EXAMPLE_SERVER));
+            const llama_model_params mp = common_model_params_to_llama(parsed);
+            assert(common_params_should_fit_device_memory(parsed) == device);
+            assert(mp.fit_ram == ram);
+            assert(mp.fit_ram_full_arena == full);
+        };
+        common_set_env("LLAMA_LAUNCHER_FIT_RAM", "1");
+        check_fit({"binary_name"}, false, true, true);
+        check_fit({"binary_name", "--fit", "on"}, true, true, false);
+        check_fit({"binary_name", "-fit", "off"}, false, false, false);
+        common_set_env("LLAMA_ARG_FIT", "on");
+        check_fit({"binary_name"}, true, true, false);
+        check_fit({"binary_name", "--fit", "off"}, false, false, false);
+        common_set_env("LLAMA_ARG_FIT", "off");
+        check_fit({"binary_name"}, false, false, false);
+        check_fit({"binary_name", "--fit", "on"}, true, true, false);
+        common_set_env("LLAMA_ARG_FIT", "");
+        common_set_env("LLAMA_LAUNCHER_FIT_RAM", "0");
+        check_fit({"binary_name"}, false, false, false);
+        check_fit({"binary_name", "--fit", "on"}, true, true, false);
+        common_set_env("LLAMA_LAUNCHER_FIT_RAM", "");
+        check_fit({"binary_name"}, true, true, false);   // unset: base behaviour
+        common_set_env("LLAMA_ARG_FIT", saved_fit);
+        common_set_env("LLAMA_LAUNCHER_FIT_RAM", saved_launcher);
+    }
+
     {
         auto parse_card = [&](std::vector<std::string> args, common_params & out, llama_example ex = LLAMA_EXAMPLE_SERVER) {
             args.insert(args.begin(), "test-arg-parser");

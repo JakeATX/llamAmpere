@@ -1141,6 +1141,26 @@ static void test_ram_fit() {
                 !llama_moe_arena::fits_ram_budget(MiB, available, true, false),
                 "unknown or low RAM disables automatic pinned expert storage");
     }
+    // launcher RAM-only fit (LLAMA_LAUNCHER_FIT_RAM=1): full-arena admission keeps a 5 GiB floor plus the reserve
+    expect(llama_moe_arena::fits_full_ram_budget(43 * GiB, 84 * GiB, 7 * GiB),
+            "launcher keeps a full arena on a RAM-rich host");
+    expect(!llama_moe_arena::fits_full_ram_budget(43 * GiB, 53 * GiB, 7 * GiB),
+            "launcher cannot spend the RAM floor or the future-growth reserve");
+    expect(llama_moe_arena::fits_full_ram_budget(43 * GiB, 55 * GiB, 7 * GiB) &&
+            !llama_moe_arena::fits_full_ram_budget(43 * GiB, 55 * GiB - 1, 7 * GiB),
+            "full-arena admission uses the exact byte boundary");
+    expect(!llama_moe_arena::fits_full_ram_budget(MiB, 0, 7 * GiB) &&
+            !llama_moe_arena::fits_full_ram_budget(MiB, 5 * GiB - 1, 7 * GiB) &&
+            !llama_moe_arena::fits_full_ram_budget(MiB, 12 * GiB, 7 * GiB),
+            "unknown or tight RAM cannot underflow full-arena admission");
+    expect(llama_moe_arena::fits_full_ram_budget(SIZE_MAX, UINT64_MAX, 7 * GiB) == (SIZE_MAX <= UINT64_MAX - 12 * GiB),
+            "extreme arena sizes cannot wrap into the full-arena budget");
+    expect(llama_moe_arena::fits_full_ram_budget(MiB, UINT64_MAX, UINT64_MAX - 5 * GiB - MiB) &&
+            !llama_moe_arena::fits_full_ram_budget(MiB, UINT64_MAX, UINT64_MAX - 5 * GiB - MiB + 1),
+            "extreme headroom honors the exact byte boundary");
+    expect(!llama_moe_arena::fits_full_ram_budget(MiB, UINT64_MAX, UINT64_MAX) &&
+            !llama_moe_arena::fits_full_ram_budget(43 * GiB, 55 * GiB, 8 * GiB),
+            "larger headroom is honored without overflow");
     // RAMSAFE (opt-in): pinning headroom scales with host RAM, 8..16 GiB; unknown RAM keeps the 7 GiB
     expect(llama_moe_arena::ram_headroom_for(0) == 7 * GiB && llama_moe_arena::ram_headroom_for(16 * GiB) == 8 * GiB &&
             llama_moe_arena::ram_headroom_for(48 * GiB) == 8 * GiB && llama_moe_arena::ram_headroom_for(60 * GiB) == 10 * GiB &&

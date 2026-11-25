@@ -2347,7 +2347,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     ml.init_mappings(true, use_mlock ? &pimpl->mlock_mmaps : nullptr, private_dense, params.fit_ram);
     prefetch_remaining.store(ml.prefetch_remaining, std::memory_order_relaxed);
     pimpl->mappings.reserve(ml.mappings.size());
-    pimpl->moe_arena = ml.load_moe_arena(params.progress_callback, params.progress_callback_user_data, params.fit_ram);
+    pimpl->moe_arena = ml.load_moe_arena(params.progress_callback, params.progress_callback_user_data, params.fit_ram,
+            params.fit_ram_full_arena);
     moe_unpinned_bytes = pimpl->moe_arena ? 0 : ml.moe_unpinned_bytes;
     moe_unpinned_need  = pimpl->moe_arena ? 0 : ml.moe_unpinned_need;
     moe_unpinned_avail = pimpl->moe_arena ? 0 : ml.moe_unpinned_avail;
@@ -4415,6 +4416,7 @@ llama_model_params llama_model_default_params() {
         /*.no_alloc                    =*/ false,
         /*.load_mtp                    =*/ false,
         /*.fit_ram                     =*/ false,
+        /*.fit_ram_full_arena          =*/ false,
         /*.sj_kvarn                    =*/ false,
     };
 

@@ -116,6 +116,11 @@ struct llama_moe_arena {
     static bool fits_ram_budget(size_t bytes, uint64_t available, bool fit, bool explicit_request) {
         return !fit || explicit_request || bytes <= fit_memory_budget(available);
     }
+    // fork: launcher RAM-only fit: the whole arena fits when it leaves a 5 GiB floor plus the reserve free
+    static bool fits_full_ram_budget(size_t bytes, uint64_t available, uint64_t reserve) {
+        constexpr uint64_t floor = 5ull << 30;
+        return available >= floor && reserve <= available - floor && bytes <= available - floor - reserve;
+    }
     static bool pin_supported();
 
     explicit llama_moe_arena(size_t bytes);

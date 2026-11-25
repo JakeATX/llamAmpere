@@ -34,6 +34,13 @@ if [[ $slot_count != 1 ]]; then
 fi
 # The caller's own shape arguments come later, so they win.
 shape=(-ngl 999 -fa on -b 131072 -ub 8192 --fit off --moe-arena on --moe-cache on --ctx-checkpoints 4)
+# FLASH_NEXT_FIT_RAM=1 (default off): let the server budget host RAM without device auto-fit (LLAMA_LAUNCHER_FIT_RAM=1):
+# the expert arena stays pinned when RAM covers a 5 GiB floor plus headroom, else the --fit RAM share decides. An explicit
+# --fit / LLAMA_ARG_FIT from the caller still wins (the server applies the launcher default first).
+if [[ ${FLASH_NEXT_FIT_RAM-0} == 1 ]]; then
+    shape=(-ngl 999 -fa on -b 131072 -ub 8192 --moe-cache on --ctx-checkpoints 4)
+    export LLAMA_LAUNCHER_FIT_RAM=${LLAMA_LAUNCHER_FIT_RAM-1}
+fi
 # The resident QSA window supports one stream; several slots use the existing per-sequence GPU cache instead.
 # Explicit CLI values come last, and an explicit environment value also wins.
 [[ $slot_count == 1 || -n ${LLAMA_ARG_KV_GPU_TOKENS+x} ]] || shape+=(--kv-gpu-tokens 0)

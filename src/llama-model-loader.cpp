@@ -3043,7 +3043,8 @@ void llama_model_loader::print_info() const {
     }
 }
 
-std::unique_ptr<llama_moe_arena> llama_model_loader::load_moe_arena(llama_progress_callback callback, void * user_data, bool fit_ram) {
+std::unique_ptr<llama_moe_arena> llama_model_loader::load_moe_arena(llama_progress_callback callback, void * user_data, bool fit_ram,
+        bool fit_ram_full_arena) {
     if (!use_moe_arena || no_alloc) { return nullptr; }
     std::map<int, std::vector<ggml_tensor *>> layers;
     for (const auto & entry : ctx_map) {
@@ -3097,8 +3098,12 @@ std::unique_ptr<llama_moe_arena> llama_model_loader::load_moe_arena(llama_progre
         reserve += largest_layer + mapping_margin;
     }
     const size_t available = llama_moe_arena::available_memory();
-    const bool quota_ok = llama_moe_arena::fits_ram_budget(total, available, fit_ram,
-            getenv("LLAMA_MOE_ARENA") != nullptr);
+    const bool explicit_arena = getenv("LLAMA_MOE_ARENA") != nullptr;
+    // fork: under the launcher RAM-only fit (LLAMA_LAUNCHER_FIT_RAM=1) keep the full arena when RAM covers a 5 GiB floor
+    // plus the headroom; otherwise the usual --fit RAM share decides
+    const bool full_if_safe = fit_ram && fit_ram_full_arena && !explicit_arena &&
+            llama_moe_arena::fits_full_ram_budget(total, available, reserve);
+    const bool quota_ok = full_if_safe || llama_moe_arena::fits_ram_budget(total, available, fit_ram, explicit_arena);
     const bool pin_ok = llama_moe_arena::pin_supported();
     if (available < reserve || total > available - reserve || !pin_ok || !quota_ok) {
         if (!quota_ok) {
@@ -3146,6 +3151,10 @@ std::unique_ptr<llama_moe_arena> llama_model_loader::load_moe_arena(llama_progre
         // No arena tensor has been allocated or reshaped yet. Normal buffer creation
         // and load_all_data bind the original file views without faulting them all in.
         return nullptr;
+    }
+    if (full_if_safe) {
+        LLAMA_LOG_INFO("RAM fit: launcher keeps full %.2f GiB expert arena; %.2f GiB available covers a 5 GiB floor plus %.2f GiB headroom\n",
+                total / double(GiB), available / double(GiB), reserve / double(GiB));
     }
     auto arena = std::make_unique<llama_moe_arena>(total);
 #ifdef __linux__
