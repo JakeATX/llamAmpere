@@ -568,6 +568,13 @@ struct llama_moe_cache::impl {
     elastic_page_fn  el_page = nullptr;
     llama_moe_kvtail kvtail; // groups parallel to `groups`; armed() only between kvtail_arm() and the next resize()
     size_t kvtail_n_drop = 0, kvtail_n_grow = 0, kvtail_n_retired = 0, kvtail_n_moved = 0;
+    // policy: before a give-back, up to this many of the hottest experts in the slots that go (per group) take the place
+    // of colder experts in slots that stay, uploaded again from their host copies. LLAMA_MOE_KVTAIL_HOT (default 64, 0 =
+    // off: the experts of the retired slots just become misses).
+    const int32_t kvtail_hot = [] {
+        const char * e = getenv("LLAMA_MOE_KVTAIL_HOT");
+        return (int32_t) std::max(0l, std::min(4096l, e && e[0] ? strtol(e, nullptr, 10) : 64l));
+    }();
     bool elastic_warned = false;
     int32_t res_n_up = 0, res_n_all = 0; // the last resume(): slots uploaded, of the filled slots
     size_t  res_bytes = 0;
@@ -2227,6 +2234,57 @@ struct llama_moe_cache::impl {
         return true;
     }
 
+    // policy of a give-back: group g keeps slots [0, n_keep) and loses [n_keep, n_live). The hottest experts of the
+    // slots that go (by decayed use count, at most kvtail_hot) replace the experts victim() would evict first among the
+    // slots that stay, while they are hotter than those. Each moved expert is one synchronous upload from its host copy.
+    void kvtail_keep_hot(group & g, int32_t n_keep, int32_t n_live) {
+        moe_cache_lru & lru = g.lru;
+        if (kvtail_hot <= 0 || nvme != nullptr || n_keep <= 0) {
+            return; // (the RAM tier of LLAMA_MOE_NVME_TIER reads through its own batches: no moves there)
+        }
+        auto heat = [&](int32_t key) { return lru.decayed_crf(lru.key_layer(key), key); };
+        std::vector<std::pair<float, int32_t>> hot; // (heat, slot)
+        for (int32_t s = n_keep; s < n_live; ++s) {
+            if (lru.key_of[s] >= 0) {
+                hot.push_back({ heat(lru.key_of[s]), s });
+            }
+        }
+        std::sort(hot.begin(), hot.end(), [](const auto & a, const auto & b) { return a.first != b.first ? a.first > b.first : a.second < b.second; });
+        hot.resize(std::min(hot.size(), (size_t) kvtail_hot));
+        for (const auto & h : hot) {
+            const int32_t s   = h.second;
+            const int32_t key = lru.key_of[s];
+            // the coldest slot that stays (no plan is running: layer -1 selects nothing)
+            const int32_t v = lru.victim_keep(-1, [&](int32_t q) { return q >= n_keep || lru.is_busy(q); });
+            if (v < 0) {
+                break;
+            }
+            const int32_t old = lru.key_of[v];
+            if (old >= 0 && heat(old) >= h.first) {
+                break; // the rest of the list is colder still
+            }
+            if (old >= 0) {
+                lru.slot_map[lru.key_layer(old)][lru.key_expert(old)] = lru.empty;
+            } else {
+                lru.n_filled++;
+            }
+            const int32_t il = lru.key_layer(key);
+            const int32_t e  = lru.key_expert(key);
+            lru.key_of[v] = key;
+            lru.slot_map[il][e] = v;
+            lru.move(v, std::max(0, lru.class_of(key)));
+            lru.key_of[s] = -1; // the old slot is unused now; the caller retires it
+            lru.n_filled--;
+            const layer & l = layers[il];
+            for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                const ggml_tensor * w    = l.experts[ip];
+                ggml_tensor       * bank = g.banks[ip];
+                ggml_backend_tensor_set(bank, (const uint8_t *) w->data + e*w->nb[2], v*bank->nb[2], bank->nb[2]);
+            }
+            kvtail_n_moved++;
+        }
+    }
+
     // give back at least `bytes` (as far as the floor allows): returns the bytes unmapped
     size_t kvtail_drop(size_t bytes) {
         device * one = kvtail.armed() && !is_suspended && bytes > 0 ? kvtail_device() : nullptr;
@@ -2245,6 +2303,7 @@ struct llama_moe_cache::impl {
         }
         const std::unique_lock<std::mutex> og_lock = og_hold(true);
         for (size_t ig = 0; ig < groups.size(); ++ig) {
+            kvtail_keep_hot(groups[ig], out[ig], live[ig]);
             for (int32_t s = live[ig] - 1; s >= out[ig]; --s) {
                 kvtail_n_retired += groups[ig].lru.key_of[s] >= 0 ? 1 : 0;
                 llama_moe_kvtail_retire(groups[ig].lru, s); // the expert reads as a miss from the next lookup on
@@ -2677,6 +2736,10 @@ struct llama_moe_cache::impl {
         if (round_n > 0) {
             LLAMA_LOG_INFO("llama_moe_cache: [MCROUND] %zu rounds, %zu swaps (%.2f per round), %zu rounds under a backlog\n",
                 round_n, round_n_swaps, (double) round_n_swaps/round_n, round_n_backlog);
+        }
+        if (kvtail_n_drop + kvtail_n_grow > 0) {
+            LLAMA_LOG_INFO("llama_moe_cache: [KVTAIL] %zu give-backs (%zu experts retired, %zu hot experts moved to kept slots), %zu take-agains\n",
+                kvtail_n_drop, kvtail_n_retired, kvtail_n_moved, kvtail_n_grow);
         }
         if (stats_copy.hits > 0) {
             LLAMA_LOG_INFO("llama_moe_cache: large batches: %zu experts copied from the cache, %.2f MiB\n", stats_copy.hits, stats_copy.bytes/1024.0/1024.0);
