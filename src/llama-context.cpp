@@ -6747,6 +6747,7 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
         };
         const size_t size0 = moe_cache->size();
         bool grown = false;
+        size_t headroom_want = 0; // fork (ING-S1c item 1): the refill's own size when the banks were prearmed at the cap
         // fork (PLOAN): the kept bank pages count as free, as with the whole cache lent (the same resize as PLOAN off)
         const bool ploan_part = llama_ink_ploan_on() && moe_cache->partial();
         if (ink_loan && sched_reserve_tokens == ink_loan_rows) {
@@ -6770,6 +6771,7 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
             static const bool kvtail_headroom = [] { const char * e = getenv("LLAMA_MOE_KVTAIL_HEADROOM"); return e && atoi(e) == 1; }();
             const bool headroom = kvtail_headroom && want > ink_loan_boot && want < cap && elastic_kv && elastic_kv->elastic_on();
             bool sized = headroom && moe_cache->resize(cap) && moe_cache->kvtail_prearm(ink_loan_boot, want);
+            headroom_want = sized ? want : 0;
             sized = sized || (want > ink_loan_boot && moe_cache->resize(want));
             if (sized) {
                 grown = moe_cache->size() > ink_loan_boot;
@@ -6815,6 +6817,15 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
             return r;
         };
         bool ok = resume();
+        if (!ok && headroom_want > 0) {
+            // fork (ING-S1c item 1 rev3): the cap-sized VMM banks did not allocate. The cache disarmed and allocated nothing
+            // (no cap-sized plain banks): the plain refill size, as with the flag unset, then the fallback below.
+            moe_cache->resize(headroom_want);
+            grown = moe_cache->size() > ink_loan_boot;
+            LLAMA_LOG_WARN("%s: [KVTAIL] HEADROOM: the cap-sized banks did not allocate: refill at %.0f MiB, no headroom\n", __func__,
+                    moe_cache->size()/1048576.0);
+            ok = resume();
+        }
         if (!ok && grown) {
             // fallback (WDDM can refuse a large allocation right after the frees): the boot size
             moe_cache->resize(ink_loan_boot);
@@ -7036,6 +7047,7 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
             if (ink_loan_regrown && moe_cache && !moe_cache->suspended() && moe_cache->kvtail_droppable() > 0) {
                 const size_t size0 = moe_cache->size();
                 const int64_t t0 = ggml_time_us();
+                synchronize(); // rev3: as elastic_kv_make_room: no graph in flight reads a slot that goes
                 moe_cache->kvtail_drop(size0 > ink_loan_boot ? size0 - ink_loan_boot : 0);
                 if (moe_cache->size() <= ink_loan_boot) {
                     ink_loan_grown = false;
