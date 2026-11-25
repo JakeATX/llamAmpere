@@ -107,6 +107,7 @@ add_library(${TARGET}
     peg-parser.h
     preset.cpp
     preset.h
+    prompt-cache-admission.h
     reasoning-budget.cpp
     reasoning-budget.h
     sampling.cpp

@@ -238,6 +238,7 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `--threads-http N` | number of threads used to process HTTP requests (default: -1)<br/>(env: LLAMA_ARG_THREADS_HTTP) |
 | `--cache-prompt, --no-cache-prompt` | whether to enable prompt caching (default: enabled)<br/>(env: LLAMA_ARG_CACHE_PROMPT) |
 | `--cache-reuse N` | min chunk size to attempt reusing from the cache via KV shifting, requires prompt caching to be enabled (default: 0)<br/>[(card)](https://ggml.ai/f0.png)<br/>(env: LLAMA_ARG_CACHE_REUSE) |
+| `--cache-admission, --no-cache-admission` | restore a context checkpoint only when all of its state can be restored at its resume position (positions, target bytes, recurrent snapshot, draft state); every refusal and miss is logged with its reason (default: disabled)<br/>(env: LLAMA_ARG_CACHE_ADMISSION) |
 | `--cache-evict {lru,value}` | eviction order of the RAM prompt cache when it is over budget: lru = oldest first, value = least prompt work saved per resident byte first, the newest entry last (default: lru)<br/>(env: LLAMA_ARG_CACHE_EVICT) |
 | `--metrics` | enable prometheus compatible metrics endpoint (default: disabled)<br/>(env: LLAMA_ARG_ENDPOINT_METRICS) |
 | `--props` | enable changing global properties via POST /props (default: disabled)<br/>(env: LLAMA_ARG_ENDPOINT_PROPS) |

@@ -880,6 +880,7 @@ struct common_params {
     int32_t cache_ram_ckpt      = 4;     // RAM tier: newest context checkpoints kept per entry (+ log-spaced older), 0 = all
     std::string eval_cache_path;          // --eval-cache DIR: read-mostly folder of pre-built prompt states (empty = off)
     bool        eval_cache_build = false; // --eval-cache-build: requests may add entries to the eval-cache folder
+    bool    cache_admission     = false; // --cache-admission: restore a context checkpoint only when pc_admit::check() finds all of its state restorable
     bool    cache_evict_value   = false; // --cache-evict value: evict RAM prompt-cache entries by prompt work saved per resident byte (default lru)
     bool    cache_ram_explicit  = false; // set by --cache-ram, decision models disable the cache otherwise
 

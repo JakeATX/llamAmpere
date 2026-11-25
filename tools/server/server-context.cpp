@@ -34,6 +34,7 @@
 #include "speculative-copy-ctl.h"
 #include "speculative-cost-depth.h"
 #include "preset.h"
+#include "prompt-cache-admission.h"
 #include "spec-tree.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
@@ -7934,6 +7935,8 @@ private:
                                     slot.loop_guard = {};
                                     SLT_INF(slot, "eval cache: continuing from the restored entry at n_past = %d (pos_min = %d)\n", n_past, pos_min);
                                 } else if (pos_min >= pos_min_thold || !live_ok) {
+                                    // --cache-admission (default off): count the position-eligible checkpoints refused
+                                    size_t n_ckpt_refused = 0;
                                     // search for a context checkpoint
                                     const auto it = std::find_if(
                                         slot.prompt.checkpoints.rbegin(),
@@ -7954,11 +7957,42 @@ private:
                                             if (!sj_kvarn_ckpt_reachable(slot.id, cur)) {
                                                 return false;
                                             }
-                                            return cur.pos_min < pos_min_thold || cur.pos_min == 0;
+                                            const bool eligible = cur.pos_min < pos_min_thold || cur.pos_min == 0;
+                                            if (eligible && params_base.cache_admission) {
+                                                // the rule only ever refuses: a refused checkpoint falls back to an
+                                                // earlier one or to a full re-process, as a missing one does
+                                                pc_admit::admission_input in;
+                                                in.kind             = pc_admit::entry_kind::checkpoint;
+                                                in.multimodal       = slot.prompt.tokens.has_media();
+                                                in.single_recurrent = llama_model_is_hybrid(model_tgt) || llama_model_is_recurrent(model_tgt);
+                                                in.n_tokens         = cur.n_tokens;
+                                                in.pos_min          = cur.pos_min;
+                                                in.pos_max          = cur.pos_max;
+                                                in.resume           = cur.n_tokens; // text-only: positions equal token indices
+                                                in.bytes_tgt        = cur.data_tgt.size();
+                                                in.bytes_dft        = cur.data_dft.size();
+                                                in.has_draft_ctx    = ckpt_needs_dft();
+                                                in.spec             = ckpt_needs_dft() ? pc_admit::spec_kind::draft_kv_only : pc_admit::spec_kind::none;
+                                                in.limit            = pos_next;
+                                                in.live_end         = (int64_t) llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id) + 1;
+                                                const pc_admit::reason r = pc_admit::check(in);
+                                                if (r != pc_admit::reason::ok) {
+                                                    n_ckpt_refused++;
+                                                    SLT_INF(slot, "cache admission: context checkpoint refused at restore (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", pos_next = %d): %s\n",
+                                                            cur.pos_min, cur.pos_max, cur.n_tokens, pos_next, pc_admit::reason_str(r));
+                                                    return false;
+                                                }
+                                            }
+                                            return eligible;
                                         }
                                     );
 
                                     bool do_reset = it == slot.prompt.checkpoints.rend();
+                                    if (params_base.cache_admission) {
+                                        // printed on every checkpoint search of the serving loop: the engage proof
+                                        SLT_INF(slot, "cache admission ENGAGED: %zu checkpoint(s) stored, %zu refused, %s at pos_next = %d\n",
+                                                slot.prompt.checkpoints.size(), n_ckpt_refused, do_reset ? "miss (full prompt re-processing)" : "hit", pos_next);
+                                    }
 
                                     if (!do_reset) {
                                         try {
