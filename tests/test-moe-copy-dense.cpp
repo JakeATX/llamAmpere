@@ -137,8 +137,36 @@ static void test_random() {
     }
 }
 
+// cached-gap row (third KIB value) and the calibration math (W-SPEC-c)
+static void test_cached_cal() {
+    llama_moe_copy_dense_table t = llama_moe_copy_dense_parse("1", nullptr);
+    CHECK(!t.cached && !t.cal && t.gap_bytes[2] == (size_t) 128 << 10);
+    t = llama_moe_copy_dense_parse("1", "64,96,32");
+    CHECK(t.gap_bytes[0] == (size_t) 64 << 10 && t.gap_bytes[1] == (size_t) 96 << 10 && t.gap_bytes[2] == (size_t) 32 << 10);
+    t = llama_moe_copy_dense_parse("1", "64");
+    CHECK(t.gap_bytes[2] == (size_t) 128 << 10); // one value sets the two host rows only
+    t = llama_moe_copy_dense_parse("1", "64,96,-1");
+    CHECK(t.gap_bytes[2] == (size_t) 128 << 10);
+
+    // 8 us per call, 4 MiB - 4 KiB in 200 us more: ~20.9 GB/s -> ~163 KiB per call time
+    const size_t b = llama_moe_copy_dense_cal_bytes(8.0, 208.0, 4096, (size_t) 4 << 20);
+    CHECK(b > ((size_t) 160 << 10) && b < ((size_t) 166 << 10));
+    CHECK(llama_moe_copy_dense_cal_bytes(0.0, 100.0, 4096, 1 << 20) == 0);
+    CHECK(llama_moe_copy_dense_cal_bytes(10.0, 10.0, 4096, 1 << 20) == 0);
+    CHECK(llama_moe_copy_dense_cal_bytes(10.0, 20.0, 4096, 4096) == 0);
+    CHECK(llama_moe_copy_dense_cal_bytes(1000.0, 1001.0, 4096, (size_t) 1 << 30) == (size_t) 4 << 20); // capped
+
+    const size_t es = 1000;
+    CHECK( llama_moe_copy_dense_reupload(0, 3, 2, 9, es, 2000)); // upload pending, run goes on, 2 experts fit
+    CHECK(!llama_moe_copy_dense_reupload(3, 3, 2, 9, es, 2000)); // nothing pending before e
+    CHECK(!llama_moe_copy_dense_reupload(0, 3, 2, 4, es, 2000)); // stretch ends the run
+    CHECK(!llama_moe_copy_dense_reupload(0, 3, 3, 9, es, 2000)); // too big
+    CHECK(!llama_moe_copy_dense_reupload(0, 3, 0, 9, es, 2000)); // not cached
+}
+
 int main() {
     test_parse();
+    test_cached_cal();
     test_fixed();
     test_random();
     if (n_fail) {

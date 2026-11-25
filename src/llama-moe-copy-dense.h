@@ -21,6 +21,18 @@
 // 512 B after each run get the same bytes as before (the pad of a bridged run is the first bytes of the next expert,
 // which is what the split copy sent). So the outputs are token-identical; only the number and size of the copies change.
 // Off (unset or 0): the caller keeps its own loop and none of this runs.
+//
+// Cached-gap row (W-SPEC item 5), LLAMA_MOE_COPY_DENSE_CACHED=1, default off, independent of the flag above. Inside one
+// run, a short stretch of experts the MoE cache holds splits the upload into upload + device copy + upload. When the
+// stretch fits row 2 (default 128 KiB, an ESTIMATE; third value of LLAMA_MOE_COPY_DENSE_KIB) and the upload goes on
+// after it, the stretch is uploaded from the host with the rest: one copy call instead of three. Exact as long as the
+// cache bank holds the host bytes of those experts (it is a plain copy of them; the identity gate checks it).
+//
+// Boot calibration (W-SPEC item 3), LLAMA_MOE_COPY_DENSE_CAL=1, default off, read only when one of the two flags above is
+// on and LLAMA_MOE_COPY_DENSE_KIB is unset. On the first copy from pageable (or page-locked) host experts the callback
+// times, synchronized, a few small copies (the call cost) and one large copy (the link rate) of the real expert bytes
+// into their own place in the destination (the same bytes the copies send anyway), and sets that memory kind's row
+// (and the cached row) to the bytes the link moves in one call's time. Cost: a few ms once per memory kind.
 
 #include <cstddef>
 #include <cstdint>
@@ -30,7 +42,9 @@
 
 struct llama_moe_copy_dense_table {
     bool   on = false;
-    size_t gap_bytes[2] = { (size_t) 128 << 10, (size_t) 192 << 10 }; // [pageable, page-locked]: estimates, see above
+    size_t gap_bytes[3] = { (size_t) 128 << 10, (size_t) 192 << 10, (size_t) 128 << 10 }; // [pageable, page-locked, cached]: estimates
+    bool   cached = false; // LLAMA_MOE_COPY_DENSE_CACHED=1
+    bool   cal    = false; // LLAMA_MOE_COPY_DENSE_CAL=1 (and no KIB override)
 };
 
 // parse the two env values (nullptr = unset). Malformed or negative KiB values keep the default row.
@@ -50,12 +64,25 @@ inline llama_moe_copy_dense_table llama_moe_copy_dense_parse(const char * on, co
         }
         if (ok_a) { t.gap_bytes[0] = (size_t) a << 10; }
         if (ok_b) { t.gap_bytes[1] = (size_t) b << 10; }
+        if (end != nullptr && *end == ',') { // third value: the cached row
+            const char * p = end + 1;
+            const long long c = strtoll(p, &end, 10);
+            if (end != p && c >= 0 && c <= ((long long) 1 << 30)) { t.gap_bytes[2] = (size_t) c << 10; }
+        }
     }
     return t;
 }
 
 inline const llama_moe_copy_dense_table & llama_moe_copy_dense_get() {
-    static const llama_moe_copy_dense_table t = llama_moe_copy_dense_parse(getenv("LLAMA_MOE_COPY_DENSE"), getenv("LLAMA_MOE_COPY_DENSE_KIB"));
+    static const llama_moe_copy_dense_table t = [] {
+        const char * kib = getenv("LLAMA_MOE_COPY_DENSE_KIB");
+        llama_moe_copy_dense_table r = llama_moe_copy_dense_parse(getenv("LLAMA_MOE_COPY_DENSE"), kib);
+        const char * cached = getenv("LLAMA_MOE_COPY_DENSE_CACHED");
+        const char * cal    = getenv("LLAMA_MOE_COPY_DENSE_CAL");
+        r.cached = cached != nullptr && atoi(cached) != 0;
+        r.cal    = (r.on || r.cached) && cal != nullptr && atoi(cal) != 0 && (kib == nullptr || *kib == '\0');
+        return r;
+    }();
     return t;
 }
 
@@ -89,4 +116,23 @@ inline llama_moe_copy_dense_run llama_moe_copy_dense_extend(const used_t & used,
         r.gap_experts += gap;
         r.last = next;
     }
+}
+
+// Calibrated row from the timings: t_small_us = mean host time of one synchronized copy of small_bytes (the call cost),
+// t_large_us = one synchronized copy of large_bytes. Row = bytes the link moves in one call's time, at most 4 MiB.
+// 0 = timings unusable (keep the table entry).
+inline size_t llama_moe_copy_dense_cal_bytes(double t_small_us, double t_large_us, size_t small_bytes, size_t large_bytes) {
+    if (!(t_small_us > 0.0) || !(t_large_us > t_small_us) || large_bytes <= small_bytes) {
+        return 0;
+    }
+    const double rate = (double) (large_bytes - small_bytes) / (t_large_us - t_small_us); // bytes per us
+    const double b    = t_small_us * rate;
+    return b >= (double) ((size_t) 4 << 20) ? (size_t) 4 << 20 : (size_t) b;
+}
+
+// The cached-gap rule: re-upload the n experts the cache holds at e when an upload is pending before them
+// (upload_from < e), the run goes on after them (e + n <= last) and their bytes fit max_bytes.
+inline bool llama_moe_copy_dense_reupload(int64_t upload_from, int64_t e, int64_t n, int64_t last,
+                                          size_t expert_size, size_t max_bytes) {
+    return n > 0 && upload_from < e && e + n <= last && expert_size > 0 && (size_t) n <= max_bytes / expert_size;
 }

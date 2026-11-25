@@ -76,6 +76,48 @@
 // [PP12] host expert bytes this context uploaded through the copy callback, and copies the MoE cache served;
 // read by the normal-prefill log so a fallback prompt reports what it moved to the card
 static std::atomic<uint64_t> g_pp_upload_bytes{0};
+
+// fork (GS12 calibration, LLAMA_MOE_COPY_DENSE_CAL=1, default off; llama-moe-copy-dense.h): the row of one host memory kind
+// [pageable, page-locked], timed on its first copy. 0 = not timed yet or unusable (the table entry stays).
+static std::atomic<size_t> g_copy_dense_cal_bytes[2] = {};
+static std::atomic<bool>   g_copy_dense_cal_taken[2] = {};
+
+static size_t llama_copy_dense_calibrate(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, int kind) {
+    bool expected = false;
+    if (g_copy_dense_cal_taken[kind].compare_exchange_strong(expected, true)) {
+        // the real expert bytes go to their own place in the destination: the bytes the copies send anyway
+        const size_t total   = std::min(ggml_nbytes(src), ggml_nbytes(dst));
+        const size_t small   = std::min<size_t>(4096, total);
+        const size_t large   = std::min<size_t>((size_t) 4 << 20, total);
+        const int    n_small = 8;
+        ggml_backend_synchronize(backend);
+        const int64_t t0 = ggml_time_us();
+        for (int i = 0; i < n_small; ++i) {
+            ggml_backend_tensor_set_async(backend, dst, src->data, 0, small);
+            ggml_backend_synchronize(backend);
+        }
+        const int64_t t1 = ggml_time_us();
+        ggml_backend_tensor_set_async(backend, dst, src->data, 0, large);
+        ggml_backend_synchronize(backend);
+        const int64_t t2 = ggml_time_us();
+        const double t_small = (double) (t1 - t0) / n_small;
+        const size_t b = llama_moe_copy_dense_cal_bytes(t_small, (double) (t2 - t1), small, large);
+        g_copy_dense_cal_bytes[kind].store(b);
+        LLAMA_LOG_INFO("%s: [COPYDENSE] CAL %s: call %.1f us, %zu KiB copy %.1f us -> row %zu KiB%s\n", __func__,
+                kind ? "page-locked" : "pageable", t_small, large >> 10, (double) (t2 - t1), b >> 10, b ? "" : " (unusable, table kept)");
+    }
+    return g_copy_dense_cal_bytes[kind].load();
+}
+
+// [COPYDENSE] engage lines: only when something engaged, at the 1st, 64th, 4,096th, ... event of the process
+static bool llama_copy_dense_log_mark(uint64_t before, uint64_t now) {
+    for (uint64_t mark = 1; mark != 0 && mark <= now; mark <<= 6) {
+        if (mark > before) {
+            return true;
+        }
+    }
+    return false;
+}
 static std::atomic<uint64_t> g_pp_cache_copies{0};
 
 
@@ -11696,7 +11738,22 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     }
 
     const llama_moe_copy_dense_table & dense = llama_moe_copy_dense_get();
-    const size_t dense_gap = dense.on ? dense.gap_bytes[llama_ink_host_pinned(src->data, ggml_nbytes(src)) ? 1 : 0] : 0;
+    size_t dense_gap    = 0;
+    size_t dense_cached = 0;
+    if (dense.on || (dense.cached && lctx->moe_cache)) {
+        const int kind = llama_ink_host_pinned(src->data, ggml_nbytes(src)) ? 1 : 0;
+        dense_gap    = dense.gap_bytes[kind];
+        dense_cached = dense.gap_bytes[2];
+        if (dense.cal) {
+            const size_t cal = llama_copy_dense_calibrate(backend, src, dst, kind);
+            if (cal > 0) {
+                dense_gap    = cal;
+                dense_cached = cal;
+            }
+        }
+        dense_gap    = dense.on ? dense_gap : 0;
+        dense_cached = dense.cached && lctx->moe_cache ? dense_cached : 0;
+    }
 
     // group consecutive experts and copy them together
     for (int64_t first = 0; first < n_expert; ) {
@@ -11735,6 +11792,22 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         // the experts in the MoE cache are copied from device memory, the others are uploaded
         int64_t next = first;
         for (int64_t e = first; e <= last && lctx->moe_cache; ) {
+            // fork (GS12 cached-gap row, LLAMA_MOE_COPY_DENSE_CACHED=1, default off): a short cached stretch inside a
+            // pending upload goes up with it instead of splitting it (llama-moe-copy-dense.h)
+            if (dense_cached > 0 && next < e) {
+                const int64_t n = lctx->moe_cache->peek_experts(backend, src, e, last);
+                if (llama_moe_copy_dense_reupload(next, e, n, last, expert_size, dense_cached)) {
+                    static std::atomic<uint64_t> n_reup{0};
+                    const uint64_t r1 = n_reup.fetch_add(1) + 1;
+                    if (llama_copy_dense_log_mark(r1 - 1, r1)) {
+                        LLAMA_LOG_INFO("%s: [COPYDENSE] CACHED ENGAGED: %llu cached stretches re-uploaded with their run "
+                                "(last: %lld experts, %.1f KiB); row %zu KiB\n", __func__, (unsigned long long) r1,
+                                (long long) n, n*expert_size/1024.0, dense_cached >> 10);
+                    }
+                    e += n;
+                    continue;
+                }
+            }
             const int64_t n = lctx->moe_cache->copy_experts(backend, src, dst, e, last);
             if (n == 0) {
                 e++;
