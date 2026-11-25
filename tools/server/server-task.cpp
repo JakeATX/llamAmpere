@@ -2162,6 +2162,16 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 
     // the disk tier competes under the same rule; a RAM entry wins ties
     // disk entries are text-only, so with a projector loaded they can still be a prefix of a prompt with media
+    if (disk_enabled() && !admit_refused_disk.empty()) {
+        // forget refused files the disk tier no longer holds (FIFO-evicted or superseded)
+        std::unordered_set<std::string> live;
+        for (const auto & e : disk.entries) {
+            if (admit_refused_disk.count(e.file)) {
+                live.insert(e.file);
+            }
+        }
+        admit_refused_disk.swap(live);
+    }
     if (disk_enabled()) {
         for (auto it = disk.entries.begin(); it != disk.entries.end(); ++it) {
             if (admit && admit_refused_disk.count(it->file)) {

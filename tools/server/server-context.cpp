@@ -1305,6 +1305,18 @@ struct server_slot {
         }
 
         const size_t spec_bytes = common_speculative_get_state_size(spec, id);
+        if (prompt_cache.admit) {
+            // 08:#9 entry admission: decided before reserve_ram() (auto --cache-ram) and alloc(), so a refused save
+            // evicts, erases and copies nothing. The blob's presence comes from its serialized size (SIZE_MAX =
+            // unsupported, which the rule refuses from the live size regardless).
+            const bool spec_blob = spec_bytes != SIZE_MAX && spec_bytes > 0;
+            const pc_admit::reason r = prompt_cache.admit(prompt, cur_size_tgt, cur_size_dft, spec_blob, id, spec);
+            if (r != pc_admit::reason::ok) {
+                prompt_cache.n_admit_refused++;
+                SLT_INF(*this, "cache admission: not storing prompt with %d tokens: %s\n", (int) prompt.tokens.size(), pc_admit::reason_str(r));
+                return nullptr;
+            }
+        }
         if (prompt_cache.fit_ram && (spec_bytes == SIZE_MAX || !prompt_cache.reserve_ram(spec_bytes))) {
             SRV_WRN("%s", "prompt cache save skipped before speculative state copy to leave 5 GiB free\n");
             return nullptr;
@@ -1319,16 +1331,6 @@ struct server_slot {
             return nullptr;
         }
         const size_t cur_size = cur_size_tgt + cur_size_dft + spec_state.size();
-
-        if (prompt_cache.admit) {
-            // 08:#9 entry admission: decided before alloc(), so a refused save evicts, erases and copies nothing
-            const pc_admit::reason r = prompt_cache.admit(prompt, cur_size_tgt, cur_size_dft, !spec_state.empty(), id, spec);
-            if (r != pc_admit::reason::ok) {
-                prompt_cache.n_admit_refused++;
-                SLT_INF(*this, "cache admission: not storing prompt with %d tokens: %s\n", (int) prompt.tokens.size(), pc_admit::reason_str(r));
-                return nullptr;
-            }
-        }
 
         SRV_TRC(" - saving prompt with length %d, total state size = %.3f MiB (draft: %.3f MiB)\n",
                 (int) prompt.tokens.size(), cur_size / (1024.0 * 1024.0), cur_size_dft / (1024.0 * 1024.0));
