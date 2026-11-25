@@ -3,6 +3,8 @@
 #include "llama-impl.h"
 #include "llama-memory-recurrent.h"
 
+#include <atomic>
+
 // utility to get one slice from the third dimension
 // input dim:  [x, y, c, b]
 // output dim: [x, y, 1, b]
@@ -1014,6 +1016,12 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
         ggml_tensor * ckpt_dst = ckpt_from_op ? ggml_view_2d(ctx0, ckpt_all, hparams.n_embd_s(il), n_seqs,
             ckpt_all->nb[1], (size_t) kv_head * state_row_bytes) : nullptr;
         ggml_gated_delta_net_set_state_dst(gdn_out, final_dst, ckpt_dst);
+        // one line per process, only when the state destinations are really handed to the op (the gates key on it)
+        static std::atomic<bool> state_dst_logged{false};
+        if (!state_dst_logged.exchange(true)) {
+            LLAMA_LOG_INFO("%s: [GDNSTATEDST] engaged: the gdn op stores the final state%s in the cache rows (LLAMA_GDN_STATE_DST=1), layer %d, n_seqs %d\n",
+                    __func__, ckpt_dst ? " and its checkpoint" : "", il, (int) n_seqs);
+        }
         // the gdn writes the cache rows: keep it in the graph even though no node reads those blocks
         ggml_build_forward_expand(gf, gdn_out);
         if (ckpt_from_op) {
