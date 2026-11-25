@@ -4047,8 +4047,7 @@ private:
         if (ret != nullptr && task.id_slot == -1 && server_prefix_borrow_enabled() && server_prefix_borrow_route() &&
                 !ret->is_processing() && borrow_prefix_blocked() == nullptr && task.type == SERVER_TASK_TYPE_COMPLETION &&
                 task.params.cache_prompt && !task.is_child() && !task.tokens.has_mtmd &&
-                server_prefix_borrow_route_away((size_t) ret->prompt.n_tokens(), ret->prompt.tokens.get_common_prefix(task.tokens),
-                        server_prefix_borrow_min_gain())) {
+                borrow_route_wanted(*ret, task)) {
             for (server_slot * s : get_free_slots(slots.size(), ret->id)) {
                 if (s->prompt.n_tokens() == 0 && (allowed.empty() || allowed[s->id])) {
                     SLT_INF(*s, "prefix borrow route: slot %d holds %d tokens the request would cut; empty slot taken instead\n",
@@ -4138,6 +4137,44 @@ private:
     }
 
     // [S2-BORROW] why no request can borrow on this server (nullptr = it can). Fixed after load.
+    // [S2-BORROW] LLAMA_CACHE_BORROW_ROUTE=1: route away from `donor` only when (a) the LCP pick would cut >= min_gain of
+    // its tokens, (b) the cut reaches into the prompt of its last task (a cut that only drops its last reply is the same
+    // conversation's next turn, e.g. a reasoning template that drops the thinking: old pick), and (c) the borrow would
+    // engage from it for an empty receiver (adapters, media, a restorable checkpoint / a cut both caches take). Not
+    // pre-checked: the host RAM reserve of the checkpoint copy (the borrow may still skip there: cold prompt read).
+    bool borrow_route_wanted(const server_slot & donor, const server_task & task) const {
+        const size_t n_slot   = (size_t) donor.prompt.n_tokens();
+        const size_t lcp      = donor.prompt.tokens.get_common_prefix(task.tokens);
+        const size_t min_gain = server_prefix_borrow_min_gain();
+        if (!server_prefix_borrow_route_away(n_slot, lcp, min_gain) || donor.prompt.tokens.has_mtmd) {
+            return false;
+        }
+        if (donor.task_prev && lcp >= (size_t) donor.task_prev->n_tokens()) {
+            return false;
+        }
+        const auto requested_lora = task.params.lora.empty() ? params_base.lora_adapters : construct_lora_list(task.params.lora);
+        if (!are_lora_equal(donor.lora, requested_lora)) {
+            return false;
+        }
+        if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART) {
+            const size_t n = server_prefix_borrow_part_len(n_slot, lcp, task.tokens.size(), 0, min_gain);
+            return n > 0 && (size_t) sj_kvarn_rm_floor(donor.id, (llama_pos) n) >= min_gain;
+        }
+        std::vector<server_prefix_borrow_ckpt> cand;
+        for (const auto & c : donor.prompt.checkpoints) {
+            server_prefix_borrow_ckpt v;
+            v.n_tokens   = c.n_tokens;
+            v.pos_min    = c.pos_min;
+            v.pos_max    = c.pos_max;
+            v.restorable = c.n_tokens > 1 && (size_t) c.n_tokens <= lcp && !c.data_tgt.empty() &&
+                    (!ckpt_needs_dft() || !c.data_dft.empty()) &&
+                    llama_sj_kvarn_ckpt_sealed_end(c.data_tgt.data(), c.data_tgt.size(), nullptr) < 0 &&
+                    sj_kvarn_ckpt_reachable(donor.id, c);
+            cand.push_back(v);
+        }
+        return server_prefix_borrow_pick(cand, n_slot, lcp, 0, min_gain) >= 0;
+    }
+
     const char * borrow_prefix_blocked() const {
         if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART && !server_prefix_borrow_part()) {
             return "the model's memory can be cut at any position (no prompt checkpoints to borrow; LLAMA_CACHE_BORROW_PART=1 copies and cuts)";
@@ -4326,11 +4363,6 @@ private:
         auto & counts = server_prefix_borrow_stats();
         const int64_t t_start = ggml_time_us();
         try {
-            llama_tokens prefix;
-            prefix.reserve(best);
-            for (size_t i = 0; i < best; ++i) {
-                prefix.push_back(donor->prompt.tokens[i]);
-            }
             receiver.eval_cache_restored = false;
             receiver.prompt_clear();
             donor->mem.seq_cp(donor->id, receiver.id, -1, -1);
@@ -4339,9 +4371,25 @@ private:
             if (!target_copied || !draft_copied) {
                 throw std::runtime_error("cannot finish borrowed KV copy");
             }
-            receiver.mem.seq_rm(receiver.id, (llama_pos) best, -1);
-            if (llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), receiver.id) != (llama_pos) best - 1) {
+            // SJ-KVaRN: a cut inside a sealed body is refused, so round down to a cut both caches take (as STARTED does).
+            // The caches are cut directly (not common_memory::seq_rm, which aborts on a refusal): a refused cut
+            // (e.g. a drafter memory that cannot be cut partially) throws and the receiver reads the full prompt.
+            const llama_pos cut = sj_kvarn_rm_floor(receiver.id, (llama_pos) best);
+            if (cut <= 0 || (size_t) cut <= have || (size_t) cut < min_gain) {
+                throw std::runtime_error("cut floor of the borrowed copy below the gain");
+            }
+            if (!llama_memory_seq_rm(llama_get_memory(ctx_tgt), receiver.id, cut, -1) ||
+                    (ctx_dft && !llama_memory_seq_rm(llama_get_memory(ctx_dft), receiver.id, cut, -1))) {
                 throw std::runtime_error("cut of the borrowed copy refused");
+            }
+            if (llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), receiver.id) != cut - 1) {
+                throw std::runtime_error("cut of the borrowed copy left other positions");
+            }
+            best = (size_t) cut;
+            llama_tokens prefix;
+            prefix.reserve(best);
+            for (size_t i = 0; i < best; ++i) {
+                prefix.push_back(donor->prompt.tokens[i]);
             }
             receiver.prompt.tokens = server_tokens(std::move(prefix), false);
             receiver.lora = requested_lora;

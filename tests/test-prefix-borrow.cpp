@@ -95,14 +95,15 @@ static void test_env_defaults() {
     if (!std::getenv("LLAMA_CACHE_BORROW_BUSY")) {
         CHECK(server_prefix_borrow_busy_donor());
     }
-    for (const char * e : { "LLAMA_CACHE_BORROW_SWA", "LLAMA_CACHE_BORROW_PART", "LLAMA_CACHE_BORROW_ROUTE" }) {
-        if (std::getenv(e)) {
-            return;
-        }
+    if (!std::getenv("LLAMA_CACHE_BORROW_SWA")) {
+        CHECK(!server_prefix_borrow_swa());
     }
-    CHECK(!server_prefix_borrow_swa());
-    CHECK(!server_prefix_borrow_part());
-    CHECK(!server_prefix_borrow_route());
+    if (!std::getenv("LLAMA_CACHE_BORROW_PART")) {
+        CHECK(!server_prefix_borrow_part());
+    }
+    if (!std::getenv("LLAMA_CACHE_BORROW_ROUTE")) {
+        CHECK(!server_prefix_borrow_route());
+    }
     auto & counts = server_prefix_borrow_stats();
     CHECK(counts.engaged == 0 && counts.tokens == 0 && counts.failed == 0);
     counts.engaged += 1;
