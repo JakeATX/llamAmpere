@@ -35,6 +35,12 @@ struct llama_ubatch {
         return type != nullptr;
     }
 
+    // LLAMA_VERIFY_RAGGED (llama-verify-ragged.h): n_seqs_unq sequences, stream-major, data->seq_rows[s] rows each
+    // (b_equal_seqs set, n_seq_tokens = the largest). Empty seq_rows = an ordinary ubatch.
+    bool is_ragged() const {
+        return data && !data->seq_rows.empty();
+    }
+
     uint32_t b_equal_seqs; // note: this is a boolean, but we use an int32_t for alignment
                            //       otherwise address sanitizer complains
     // TODO: whole_seqs for embeddings?
@@ -80,6 +86,8 @@ struct llama_ubatch {
         std::vector<int32_t>        decision_order;
 
         std::vector<llama_seq_id> seq_id_data;
+
+        std::vector<uint32_t>     seq_rows;    // [n_seqs_unq] rows of each sequence, ragged ubatch only (else empty)
     };
 
     // the llama_ubatch pointers above point to this data if set. otherwise - point to external non-owning data
@@ -190,6 +198,10 @@ public:
     // memory whose per-ubatch state follows the cell of the ubatch start, e.g. the SJ-KVaRN sealed end)
     void set_split_pos_grid(uint32_t grid) { split_pos_grid = grid; }
 
+    // LLAMA_VERIFY_RAGGED: split_equal may take every sequence set's remaining rows as one ragged ubatch when they all
+    // fit (llama_verify_ragged_fits) and differ; 0 = off (default)
+    void set_split_ragged(uint32_t rows_max, uint32_t total_max) { ragged_rows_max = rows_max; ragged_total_max = total_max; }
+
     // simple split, unknown number of sequence sets of unequal lengths
     llama_ubatch split_simple(uint32_t n_ubatch);
 
@@ -231,6 +243,9 @@ private:
     uint32_t split_pos_grid = 0;
     uint32_t split_cut      = 0;
 
+    uint32_t ragged_rows_max  = 0;
+    uint32_t ragged_total_max = 0;
+
     // true if the token at batch index idx starts a new grid cell (a ubatch must not continue into it)
     bool split_on_grid(int32_t idx) const {
         return split_pos_grid > 0 && batch.pos[idx] > 0 && batch.pos[idx] % (llama_pos) split_pos_grid == 0;
@@ -238,7 +253,8 @@ private:
 
     // create the next ubatch based on the provided batch indices (idxs) and the number of sequence sets (n_seqs)
     // return llama_ubatch.n_tokens == 0 if the entire batch was consumed
-    llama_ubatch ubatch_add(const std::vector<int32_t> & idxs, uint32_t n_seqs, bool equal_seqs);
+    // seq_rows != nullptr: a ragged ubatch (rows per sequence set, stream-major)
+    llama_ubatch ubatch_add(const std::vector<int32_t> & idxs, uint32_t n_seqs, bool equal_seqs, const std::vector<uint32_t> * seq_rows = nullptr);
 
     // for debugging, start with LLAMA_BATCH_DEBUG=2
     void ubatch_print(const llama_ubatch & ubatch, int debug);

@@ -3,6 +3,7 @@
 #include "llama.h"
 
 #include "../src/llama-batch.h"
+#include "../src/llama-verify-ragged.h"
 #include "../src/llama-arch.h"
 #include "../src/llama-hparams.h"
 #include "../src/llama-memory.h"
@@ -1386,6 +1387,88 @@ static void test_cached_decode_split(testing & t) {
     }
 }
 
+// LLAMA_VERIFY_RAGGED: split_equal takes unequal verify widths of several sequences as one ragged ubatch
+static void test_verify_ragged(testing & t) {
+    llama_vocab vocab;
+
+    // n_tokens[s] tokens for seq s at positions 100.., output on every token (a verify batch)
+    auto make_batch = [](batch_builder & bb, std::initializer_list<int> n_tokens) {
+        llama_seq_id s = 0;
+        for (int n : n_tokens) {
+            for (int i = 0; i < n; ++i) {
+                bb.add(100 + i, {s}, true);
+            }
+            ++s;
+        }
+    };
+
+    t.test("fits", [&](testing & t) {
+        t.assert_true("3 5 5 8", llama_verify_ragged_fits({3, 5, 5, 8}, 512, 8, 32));
+        t.assert_true("1 8", llama_verify_ragged_fits({1, 8}, 512, 8, 32));
+        t.assert_true("equal rows stay equal", !llama_verify_ragged_fits({5, 5, 5, 5}, 512, 8, 32));
+        t.assert_true("one seq", !llama_verify_ragged_fits({5}, 512, 8, 32));
+        t.assert_true("9 rows", !llama_verify_ragged_fits({3, 9}, 512, 8, 32));
+        t.assert_true("total cap", !llama_verify_ragged_fits({8, 8, 8, 7, 2}, 512, 8, 32));
+        t.assert_true("n_ubatch", !llama_verify_ragged_fits({3, 5}, 7, 8, 32));
+        t.assert_true("off", !llama_verify_ragged_fits({3, 5}, 512, 0, 32));
+    });
+
+    t.test("one_ragged_ubatch", [&](testing & t) {
+        batch_builder bb;
+        make_batch(bb, {3, 5, 5, 8});
+        llama_batch_allocr ba(1);
+        t.assert_true(ba.init(bb.b, vocab, false));
+        ba.set_split_ragged(LLAMA_VERIFY_RAGGED_ROWS_MAX, LLAMA_VERIFY_RAGGED_TOTAL_MAX);
+
+        llama_ubatch ub = ba.split_equal(512, true, 0);
+        t.assert_true(ub.is_ragged());
+        t.assert_true(ub.equal_seqs());
+        t.assert_equal(21u, ub.n_tokens);
+        t.assert_equal(4u, ub.n_seqs);
+        t.assert_equal(4u, ub.n_seqs_unq);
+        t.assert_equal("n_seq_tokens = widest", 8u, ub.n_seq_tokens);
+        const uint32_t rows[4] = {3, 5, 5, 8};
+        uint32_t i = 0;
+        for (uint32_t s = 0; s < 4; ++s) {
+            t.assert_equal(rows[s], ub.data->seq_rows[s]);
+            t.assert_equal((llama_seq_id) s, ub.seq_id_unq[s]);
+            for (uint32_t r = 0; r < rows[s]; ++r, ++i) {
+                t.assert_equal("stream-major rows", (llama_seq_id) s, ub.seq_id[i][0]);
+                t.assert_equal((llama_pos) (100 + r), ub.pos[i]);
+            }
+        }
+        t.assert_equal(0u, ba.split_equal(512, true, 0).n_tokens);
+        t.assert_equal(21u, ba.get_n_used());
+    });
+
+    t.test("keep_tail_holds", [&](testing & t) {
+        batch_builder bb;
+        make_batch(bb, {2, 6});
+        llama_batch_allocr ba(1);
+        t.assert_true(ba.init(bb.b, vocab, false));
+        ba.set_split_ragged(LLAMA_VERIFY_RAGGED_ROWS_MAX, LLAMA_VERIFY_RAGGED_TOTAL_MAX);
+        llama_ubatch ub = ba.split_equal(512, true, 3);
+        t.assert_true("every seq is emptied, so the tails are whole", ub.is_ragged() && ub.n_tokens == 8);
+    });
+
+    // the equal split, as before, when ragged is off or does not fit
+    auto equal_case = [&](testing & t, std::initializer_list<int> n, uint32_t rows_max, bool sequential, uint32_t want_tokens) {
+        batch_builder bb;
+        make_batch(bb, n);
+        llama_batch_allocr ba(1);
+        t.assert_true(ba.init(bb.b, vocab, false));
+        ba.set_split_ragged(rows_max, LLAMA_VERIFY_RAGGED_TOTAL_MAX);
+        llama_ubatch ub = ba.split_equal(512, sequential, 0);
+        t.assert_true("not ragged", !ub.is_ragged());
+        t.assert_equal(want_tokens, ub.n_tokens);
+        t.assert_equal(want_tokens/ub.n_seqs, ub.n_seq_tokens);
+    };
+    t.test("off",            [&](testing & t) { equal_case(t, {3, 5}, 0, true, 6); });
+    t.test("equal_rows",     [&](testing & t) { equal_case(t, {4, 4}, 8, true, 8); });
+    t.test("over_rows_max",  [&](testing & t) { equal_case(t, {3, 9}, 8, true, 6); });
+    t.test("not_sequential", [&](testing & t) { equal_case(t, {3, 5}, 8, false, 6); });
+}
+
 int main(int argc, char ** argv) {
     testing t;
 
@@ -1411,6 +1494,7 @@ int main(int argc, char ** argv) {
     t.test("keep_tail",      test_keep_tail);
     t.test("mrope",          test_mrope);
     t.test("mtp_embd_width", test_mtp_embd_width);
+    t.test("verify_ragged",  test_verify_ragged);
 
     return t.summary();
 }
