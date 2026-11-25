@@ -2273,6 +2273,29 @@ static void ai4_mm_id_kernels(const uint8_t * W, const int8_t * q, const float *
     }
 }
 
+// [TOKFIRST] GGML_CUDA_AI4_ID_TOKEN_FIRST=1 (default off; unset or 0 = the code below is never reached). See the use in
+// ggml_cuda_mul_mat_id_ai4. The log line prints only when a second expert matmul took the shared activation (a launch
+// was saved): at the 1st, 64th, 4,096th, ... take of the process, so a muted first take (memory-fit pass) is not the
+// only one. Counts are graph builds / captures, not CUDA graph replays.
+static bool ai4_id_token_first() {
+    static const bool v = ai4_env_int("GGML_CUDA_AI4_ID_TOKEN_FIRST", nullptr, 0) != 0;
+    return v;
+}
+
+static void ai4_id_token_first_note(bool shared, int64_t n_rows, int K) {
+    static std::atomic<uint64_t> n_first{0}, n_shared{0};
+    if (!shared) {
+        n_first++;
+        return;
+    }
+    const uint64_t n = ++n_shared;
+    if (n == 1 || n == 64 || n == 4096 || n == 262144 || n == 16777216) {
+        GGML_LOG_INFO("[TOKFIRST] ENGAGED: expert matmul took a shared token activation: %llu shared, %llu quantized "
+                      "(last: %lld rows, K %d)\n", (unsigned long long) n, (unsigned long long) n_first.load(),
+                      (long long) n_rows, K);
+    }
+}
+
 // MUL_MAT_ID: src0 [K, M, n_expert] AI+ unit expert stack, src1 [K, ne11 (1 or n_used), n_tok] f32, ids [n_used, n_tok],
 // dst [M, n_used, n_tok]. Fast path: all src1 rows quantized once, one routing CTA (ai4k::ids_helper) builds the per-expert
 // token lists on the device (no host sync, graph-capturable), then mmv-ID (n_tok <= 8) or GEMM-ID over (active expert, token
@@ -2381,6 +2404,23 @@ void ggml_cuda_mul_mat_id_ai4(ggml_backend_cuda_context & ctx, const ggml_tensor
     }
     ggml_cuda_pool_alloc<int8_t> q_buf(ctx.pool());
     ggml_cuda_pool_alloc<float>  s_buf(ctx.pool());
+    // [TOKFIRST] opt-in GGML_CUDA_AI4_ID_TOKEN_FIRST=1 (default off): the activation is quantized per token before any
+    // routing, so the expert matmuls that read one activation tensor (separate gate and up stacks) can share one quantize.
+    // The first of them writes it into the [KAIFUSE R1] prep cache keyed on src1; the next takes it and launches nothing.
+    // Same ai4_quantize_x call on the same floats, so the kernels read the same bytes. Only where the cache holds it
+    // (main stream, <= 256 KiB: decode and verify widths); anything else quantizes below as before.
+    if (!pre && !fused && ai4_id_token_first() && ai4_prep_cache_on() && !ctx.scratch_borrowed && ctx.curr_stream_no == 0 &&
+            src1->data != nullptr &&
+            GGML_PAD((size_t) n_rows*(K >> (7 + xsh))*sizeof(float), 256) + (size_t) n_rows*K <= AI4_PREP_CACHE_BYTES) {
+        int8_t * tq = nullptr;
+        float  * ts = nullptr;
+        const int64_t hits0 = ctx.fusion_stats.ai_prep_hits;
+        ai4_prep(ctx, src1, (const float *) src1->data, n_rows, K, xsh, AI4_PREP_PLAIN, q_buf, s_buf, tq, ts);
+        ai4_id_token_first_note(ctx.fusion_stats.ai_prep_hits != hits0, n_rows, K);
+        pre   = true;
+        pre_q = tq;
+        pre_s = ts;
+    }
     if (!pre) {
         q_buf.alloc((size_t) n_rows*K);
         s_buf.alloc((size_t) n_rows*(K >> (7 + xsh)));
