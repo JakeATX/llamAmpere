@@ -772,6 +772,8 @@ struct server_prompt_cache {
     static void configure(std::unique_ptr<server_prompt_cache> & cache, int32_t limit_mib, size_t n_ctx, bool fit_ram);
 
     bool fit_ram = false;
+    bool   evict_value   = false; // --cache-evict value, see evict_front()
+    size_t n_evict_value = 0;     // entries evicted by value so far
     std::function<uint64_t()> available_ram;
     bool reserve_ram(size_t extra);
     size_t disk_read_budget() const;
@@ -849,8 +851,6 @@ private:
     // drop the oldest RAM entry, spilling it to disk first when the disk tier is enabled
     // with evict_value (--cache-evict value): the entry with the least prompt work saved per resident byte instead
     void evict_front();
-    bool   evict_value   = false;
-    size_t n_evict_value = 0; // entries evicted by value so far
 
     bool disk_spill(const server_prompt_cache_state & state);
 };
