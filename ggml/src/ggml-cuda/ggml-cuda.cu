@@ -23,6 +23,7 @@ static void ggml_cuda_q8p_to_blocks(const ggml_tensor * t) {
 #include "ggml-cuda/common.cuh"
 #include "ggml-cuda/moe-cache.cuh"
 #include "ggml-cuda/moe-cpu-split.h"
+#include "ggml-cuda/head-topk.h"
 #include "ggml-cuda/acc.cuh"
 #include "ggml-cuda/add-id.cuh"
 #include "ggml-cuda/arange.cuh"
@@ -17508,8 +17509,47 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, ui
 }
 #endif // USE_CUDA_GRAPH
 
+// [HEADTOPK] GGML_CUDA_HEADTOPK=1 (default off): report whether each graph has the LM-head -> top-k shape a fused head
+// kernel would take (head-topk.h). Diagnostic only: there is no fused kernel yet, so the graph runs unchanged. A line is
+// printed when the verdict for a (n_rows, K, verdict) shape is first seen and every GGML_CUDA_HEADTOPK_EVERY graphs.
+static bool ggml_cuda_head_topk_on() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_HEADTOPK");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return on;
+}
+
+static void ggml_cuda_head_topk_report(const ggml_cgraph * cgraph) {
+    static const int64_t every = [] {
+        const char * e = getenv("GGML_CUDA_HEADTOPK_EVERY");
+        const int64_t v = e ? atoll(e) : 4096;
+        return v > 0 ? v : (int64_t) 4096;
+    }();
+    static std::mutex mu;
+    static std::set<std::string> seen;
+    static int64_t graphs = 0, with_topk = 0, fusable = 0;
+    const ggml_head_topk_scan r = ggml_head_topk_scan_graph(cgraph, 64);
+    std::lock_guard<std::mutex> lock(mu);
+    graphs++;
+    with_topk += r.n_topk > 0;
+    fusable   += r.fusable;
+    if (r.n_topk == 0 && graphs % every != 0) {
+        return;
+    }
+    const std::string key = std::to_string(r.n_rows) + "/" + std::to_string(r.k_max) + "/" + r.why;
+    if (seen.insert(key).second || graphs % every == 0) {
+        GGML_LOG_INFO("HEADTOPK graphs=%lld with_topk=%lld fusable=%lld | this: rows=%lld vocab=%lld K=%lld topk=%d vals=%d head=%s verdict=%s\n",
+                      (long long) graphs, (long long) with_topk, (long long) fusable, (long long) r.n_rows, (long long) r.n_vocab,
+                      (long long) r.k_max, r.n_topk, r.n_vals, r.head && r.head->src[0] ? ggml_type_name(r.head->src[0]->type) : "-", r.why);
+    }
+}
+
 static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    if (ggml_cuda_head_topk_on()) {
+        ggml_cuda_head_topk_report(cgraph);
+    }
     const ggml_cuda_draft_graph_scope draft_scope(ggml_cuda_mmq_few_draft_scoped() && ggml_cuda_cgraph_is_draft(cgraph));
     if (ggml_cuda_launch_stats_enabled()) {
         g_cuda_graph_compute_t_entry = ggml_time_us();

@@ -9065,6 +9065,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         // extract logits
         const bool raw_logits_copied = logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers);
+        // [HEADTOPK] a graph whose logit rows stay on the card is only built when every output row has a top-k chain
+        GGML_ASSERT(!(raw_logits_copied && res->logits_internal) && "HEADTOPK: raw logits requested from a graph that keeps them internal");
         if (raw_logits_copied) {
             ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
             GGML_ASSERT(backend_res != nullptr);

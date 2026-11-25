@@ -2264,6 +2264,7 @@ void llm_graph_result::reset() {
     t_sampled_rows.clear();
     sampled_rows.clear();
     t_topk_rows.clear();
+    logits_internal = false;
     t_sampled_probs.clear();
     t_sampled_logits.clear();
     t_candidates.clear();
@@ -2328,7 +2329,7 @@ void llm_graph_result::set_inputs(const llama_ubatch * ubatch) {
 }
 
 void llm_graph_result::set_outputs(const llm_graph_params & params) {
-    if (t_logits != nullptr) {
+    if (t_logits != nullptr && !logits_internal) {
         ggml_set_output(t_logits);
     }
     if (t_embd != nullptr) {
@@ -11051,10 +11052,27 @@ void llm_graph_context::build_h_nextn_dev() const {
     res->add_input(std::move(inp));
 }
 
+// [HEADTOPK] LLAMA_HEADTOPK=1 (default off), see llm_graph_result::logits_internal
+static bool llm_graph_head_topk_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_HEADTOPK");
+        const bool v = e != nullptr && atoi(e) == 1;
+        if (v) {
+            LLAMA_LOG_INFO("%s: [HEADTOPK] logits stay on the card when every output row takes the top-k download\n", __func__);
+        }
+        return v;
+    }();
+    return on;
+}
+
 void llm_graph_context::build_sampling() const {
     if (samplers.empty() || !res->t_logits) {
         return;
     }
+
+    // [HEADTOPK] stays true only while every output row is covered by a top-k truncation chain and nothing else reads
+    // the logit rows (no shortlist id map, no shared argmax, no inactive single-row sampler)
+    bool all_topk = llm_graph_head_topk_enabled() && res->t_logits_ids == nullptr && res->t_logits->ne[1] > 0;
 
     std::array<ggml_tensor *, 2> outs;
     outs[0] = res->t_logits;
@@ -11088,6 +11106,7 @@ void llm_graph_context::build_sampling() const {
             llama_seq_id seq_id = ubatch.seq_id[i][0];
             sampling_input->output_seqs.push_back(seq_id);
             const auto it = samplers.find(seq_id);
+            all_topk = all_topk && it != samplers.end() && ubatch.n_seq_id[i] == 1;
             if (it != samplers.end() && shares_argmax(it->second)) {
                 res->greedy_rows.push_back(logit_row_idx);
             }
@@ -11101,6 +11120,7 @@ void llm_graph_context::build_sampling() const {
     GGML_ASSERT(res->t_logits != nullptr && "missing t_logits tensor");
 
     if (!res->greedy_rows.empty()) {
+        all_topk = false;
         res->t_greedy_rows = ggml_argmax(ctx0, res->t_logits);
         if (ids_map) {
             ggml_tensor * rows = ggml_reshape_2d(ctx0, ids_map, 1, ids_map->ne[0]);
@@ -11138,6 +11158,9 @@ void llm_graph_context::build_sampling() const {
         if (argmax_only && seq_rows.find(seq_id) == seq_rows.end()) {
             continue;
         }
+        if (argmax_only || seq_rows.find(seq_id) == seq_rows.end()) {
+            all_topk = false;   // an argmax chain exports ids only; an inactive chain reads row 0 through the select below
+        }
 
         // row-block sampling: a sequence with several output rows (speculative verification) runs its
         // chain once over the [n_vocab, n_rows] block of its rows and exports only the sampled ids
@@ -11173,6 +11196,7 @@ void llm_graph_context::build_sampling() const {
             if (data.candidates  != nullptr) { res->t_sampling_all.push_back(data.candidates);  }
 
             if (data.sampled == nullptr && !ids_map && data.candidates != nullptr && data.logits != nullptr && data.candidates->ne[1] == n_rows) {
+                all_topk = all_topk && data.candidates->ne[0] <= 64;
                 // truncation-only chain: export the kept ids and logits of every row, the host finishes the sampling
                 ggml_format_name(data.candidates, "topk_ids_rows_%d", seq_id);
                 ggml_format_name(data.logits, "topk_logits_rows_%d", seq_id);
@@ -11184,6 +11208,7 @@ void llm_graph_context::build_sampling() const {
                 res->sampled_rows[seq_id].assign(rows.begin(), rows.end());
                 continue;
             }
+            all_topk = false;
 
             GGML_ASSERT(data.sampled != nullptr && ggml_nelements(data.sampled) == n_rows && "row-block sampler chain produced no sampled ids");
 
@@ -11223,6 +11248,12 @@ void llm_graph_context::build_sampling() const {
         if (data.logits      != nullptr) { res->t_sampling_all.push_back(data.logits);      }
         if (data.candidates  != nullptr) { res->t_sampling_all.push_back(data.candidates);  }
 
+        // [HEADTOPK] a single-row truncation chain: K ids + K logits, no sampled id, no probs, read from t_logits itself
+        if (data.sampled != nullptr || data.probs != nullptr || data.candidates == nullptr || data.logits == nullptr ||
+                data.candidates->ne[0] > 64 || logits_t != res->t_logits) {
+            all_topk = false;
+        }
+
         if (data.sampled != nullptr) {
             res->t_sampled[seq_id] = data.sampled;
             outs[1] = data.sampled;
@@ -11247,6 +11278,8 @@ void llm_graph_context::build_sampling() const {
             ggml_build_forward_select(gf, outs.data(), outs.size(), i_out);
         }
     }
+
+    res->logits_internal = all_topk;
 
     // TODO: Call llama_sampler_accept_ggml after all samplers have been applied.
     /*
