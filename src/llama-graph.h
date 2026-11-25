@@ -1329,6 +1329,11 @@ struct llm_graph_params {
             return false;
         }
 
+        // [VOCABDEF #134] a bypassed shortlist builds the full-head draft graph
+        if (draft_vocab_ids != other.draft_vocab_ids || draft_vocab_compact != other.draft_vocab_compact) {
+            return false;
+        }
+
         if (moe_onepath_live != other.moe_onepath_live) {
             return false;
         }

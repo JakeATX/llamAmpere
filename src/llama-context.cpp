@@ -2113,15 +2113,17 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot) {
 
     int64_t auto_size = 0;
     const bool rm24h = std::strcmp(path, "auto:rm24h") == 0;
-    if (rm24h || llama_mtp_vocab_parse_auto(path, auto_size)) {
+    const bool ink32k = std::strcmp(path, "auto:ink32k") == 0;
+    if (rm24h || ink32k || llama_mtp_vocab_parse_auto(path, auto_size)) {
         // pick the list compiled into the binary for this tokenizer + architecture, if there is one
         // [DSPINE2] a DFlash drafter shares the target's tokenizer: look its list up under the target's architecture
         const llama_model & m_key = model.arch == LLM_ARCH_DFLASH && cparams.ctx_other != nullptr ?
                 *llama_get_model(cparams.ctx_other) : model;
         const uint64_t fp   = llama_model_tokenizer_fingerprint(&m_key);
         const char *   arch = llm_arch_name(m_key.arch);
-        const llama_mtp_vocab_builtin * b = rm24h ? llama_mtp_vocab_builtin_find_rm24h(fp, n_vocab, arch, n_hot) :
-                                                  llama_mtp_vocab_builtin_find(fp, n_vocab, arch, auto_size);
+        const llama_mtp_vocab_builtin * b = rm24h  ? llama_mtp_vocab_builtin_find_rm24h(fp, n_vocab, arch, n_hot) :
+                                            ink32k ? llama_mtp_vocab_builtin_find_ink32k(fp, n_vocab, arch, n_hot) :
+                                                     llama_mtp_vocab_builtin_find(fp, n_vocab, arch, auto_size);
         if (b == nullptr) {
             LLAMA_LOG_INFO("%s: draft vocabulary '%s': no built-in shortlist for this tokenizer (fingerprint %016" PRIx64
                     ", %lld tokens, arch %s), the draft scores the full head\n",
@@ -2375,6 +2377,44 @@ void llama_context::draft_vocab_observe(const llama_token * toks, size_t n) {
     draft_vocab.hot.observe(toks, n);
 }
 
+float llama_context::draft_vocab_coverage(const llama_token * toks, size_t n) {
+    if (draft_vocab.ids == nullptr || draft_vocab.host.empty()) {
+        return -1.0f;
+    }
+    if (toks == nullptr || n == 0) {
+        return 1.0f;
+    }
+    if (draft_vocab.listed_stale) {
+        draft_vocab.listed.assign((size_t) model.vocab.n_tokens(), 0);
+        for (const int32_t id : draft_vocab.host) {
+            if (id >= 0 && (size_t) id < draft_vocab.listed.size()) {
+                draft_vocab.listed[id] = 1;
+            }
+        }
+        draft_vocab.listed_stale = false;
+    }
+    size_t hit = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const llama_token t = toks[i];
+        // an id outside the vocabulary (a media placeholder) is not text the shortlist could miss
+        hit += t < 0 || (size_t) t >= draft_vocab.listed.size() ? 1 : draft_vocab.listed[t];
+    }
+    return (float) hit / (float) n;
+}
+
+bool llama_context::draft_vocab_set_bypass(bool bypass) {
+    bypass = bypass && draft_vocab.ids != nullptr;
+    if (bypass == draft_vocab.bypass) {
+        return false;
+    }
+    // the allocated draft graphs hold (or lack) the shortlist nodes: finish what is on the card, then drop them.
+    // The next build re-plans; a full-head graph larger than the last reserve is caught by the allocator's own re-plan.
+    synchronize();
+    draft_vocab.bypass = bypass;
+    gf_res_prev_active = nullptr;
+    return true;
+}
+
 int32_t llama_context::draft_vocab_reset() {
     if (draft_vocab.n_hot <= 0 || draft_vocab.ids == nullptr) {
         return 0;
@@ -2399,6 +2439,7 @@ int32_t llama_context::draft_vocab_apply(const std::vector<llama_mtp_hot_vocab::
     for (const auto & rep : reps) {
         draft_vocab.host[base + rep.slot] = rep.id;
     }
+    draft_vocab.listed_stale = true;
 
     // one upload of the whole hot region: cheap at request granularity and keeps the tensor fixed
     ggml_backend_tensor_set(draft_vocab.ids, draft_vocab.host.data() + base,
@@ -11324,8 +11365,8 @@ llm_graph_params llama_context::graph_params(llm_graph_result *             res,
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
         /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
         /*.samplers    =*/ sampling.samplers,
-        /*.draft_vocab =*/ draft_vocab.ids,
-        /*.draft_vocab_compact =*/ draft_vocab.compact,
+        /*.draft_vocab =*/ draft_vocab.bypass ? nullptr : draft_vocab.ids,
+        /*.draft_vocab_compact =*/ draft_vocab.bypass ? nullptr : draft_vocab.compact,
         /*.draft_vocab_compact_src =*/ draft_vocab.compact_src,
         /*.draft_vocab_warned =*/ &draft_vocab.warned,
         /*.mtp_chain_samp =*/ &mtp_chain_samp,
@@ -14186,6 +14227,18 @@ int32_t llama_draft_vocab_n_hot(const llama_context * ctx) {
 
 size_t llama_draft_vocab_n_candidates(const llama_context * ctx) {
     return ctx->draft_vocab_n_candidates();
+}
+
+float llama_draft_vocab_coverage(llama_context * ctx, const llama_token * toks, size_t n) {
+    return ctx->draft_vocab_coverage(toks, n);
+}
+
+bool llama_draft_vocab_set_bypass(llama_context * ctx, bool bypass) {
+    return ctx->draft_vocab_set_bypass(bypass);
+}
+
+bool llama_draft_vocab_bypassed(const llama_context * ctx) {
+    return ctx->draft_vocab_bypassed();
 }
 
 llama_token llama_get_sampled_token_ith(llama_context * ctx, int32_t i) {

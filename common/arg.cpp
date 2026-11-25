@@ -5655,6 +5655,19 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_VOCAB_HOT"));
     add_opt(common_arg(
+        {"--spec-draft-vocab-bypass"}, "F",
+        "server: the drafter scores the full head instead of the shortlist while more than this share (0..1) of a slot's "
+        "recent tokens is outside the shortlist (text in a language the map does not cover); checked on the prompt's tail "
+        "and then every 64 generated tokens, and the shortlist comes back when the share falls under half of F. "
+        "Works for MTP, DSpine and DSpark drafters. Negative = never (default: -1)",
+        [](common_params & params, const std::string & value) {
+            params.speculative.draft.vocab_bypass = std::stof(value);
+            if (params.speculative.draft.vocab_bypass > 1.0f) {
+                throw std::invalid_argument("--spec-draft-vocab-bypass must be <= 1 (negative disables it)");
+            }
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPEC_DRAFT_VOCAB_BYPASS"));
+    add_opt(common_arg(
         {"--spec-draft-window"}, "N",
         "[EXPERIMENTAL] MTP drafter attention window: the drafter attends only to its last N positions plus "
         "--spec-draft-window-sink sink positions; its KV cache becomes a ring of that size (default: 0 = full attention)",

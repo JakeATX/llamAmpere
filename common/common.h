@@ -388,6 +388,9 @@ struct common_params_speculative_draft {
 
     std::string vocab_map = "auto"; // draft-only vocabulary shortlist for the MTP draft head: auto, auto:N, none or a map file
     int32_t vocab_hot = 0; // trailing entries of that map kept adaptive: repointed at ids seen in recent requests
+    // [#134 VOCABDEF] server: a slot whose text has more than this share of tokens outside the shortlist drafts over
+    // the full head, and returns to the shortlist when the share falls under half of it (negative = never, the default)
+    float   vocab_bypass = -1.0f;
 
     bool probabilistic = false; // sample the draft and verify by rejection, instead of argmax and match
 

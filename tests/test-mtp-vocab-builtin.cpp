@@ -97,6 +97,23 @@ static void check_ordered() {
     GGML_ASSERT(llama_mtp_vocab_builtin_find_rm24h(fp, 248321, "qwen35", n_hot) == nullptr && n_hot == 0);
     GGML_ASSERT(llama_mtp_vocab_builtin_find_rm24h(fp, 248320, "llama", n_hot) == nullptr && n_hot == 0);
 
+    // [VOCABDEF] ordered Inkling 2 list: 32,768 unique ids, the last 4,096 hot; both Inkling 2 graphs, nothing else
+    {
+        const uint64_t ink_fp = 0xde5babf8787c4599ULL;
+        const auto * ink = llama_mtp_vocab_builtin_find_ink32k(ink_fp, 200058, "inkling2_loop", n_hot);
+        GGML_ASSERT(ink != nullptr && ink->n_sel == 32768 && n_hot == 4096);
+        GGML_ASSERT(llama_mtp_vocab_builtin_find_ink32k(ink_fp, 200058, "inkling2", n_hot) == ink && n_hot == 4096);
+        const auto ink_ids = llama_mtp_vocab_builtin_ids(*ink); // throws on a duplicate or out-of-range id
+        GGML_ASSERT(ink_ids.size() == 32768 && ink_ids[0] == 196997);
+        GGML_ASSERT(llama_mtp_vocab_builtin_find_ink32k(ink_fp ^ 1, 200058, "inkling2_loop", n_hot) == nullptr && n_hot == 0);
+        GGML_ASSERT(llama_mtp_vocab_builtin_find_ink32k(ink_fp, 200059, "inkling2_loop", n_hot) == nullptr && n_hot == 0);
+        GGML_ASSERT(llama_mtp_vocab_builtin_find_ink32k(ink_fp, 200058, "qwen35", n_hot) == nullptr && n_hot == 0);
+        GGML_ASSERT(llama_mtp_vocab_builtin_find_ink32k(ink_fp, 200058, nullptr, n_hot) == nullptr && n_hot == 0);
+        // the generic lookup never returns it: "auto" / "auto:N" on another context type keep their behaviour
+        GGML_ASSERT(llama_mtp_vocab_builtin_find(ink_fp, 200058, "inkling2_loop", 0) == nullptr);
+        GGML_ASSERT(llama_mtp_vocab_builtin_find(ink_fp, 200058, "inkling2_loop", 32768) == nullptr);
+    }
+
     for (const auto & bad_ids : { std::vector<int32_t>{ 1, 1, 2 }, std::vector<int32_t>{ 0, -1, 2 }, std::vector<int32_t>{ 0, 1, 8 } }) {
         auto bad = *b;
         bad.n_vocab = 8;

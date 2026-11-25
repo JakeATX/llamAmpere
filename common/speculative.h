@@ -203,6 +203,8 @@ void    common_speculative_observe(common_speculative_init_result * spec, const 
 void common_speculative_set_seq_muted(common_speculative * spec, llama_seq_id seq_id, bool muted);
 int32_t common_speculative_refresh(common_speculative_init_result * spec);
 int32_t common_speculative_vocab_reset(common_speculative_init_result * spec);
+// [VOCABDEF] true when a DSpark drafter takes the built-in Inkling 2 shortlist for "auto" (LLAMA_DSPARK_VOCAB_AUTO)
+bool    common_speculative_dspark_vocab_auto();
 
 common_speculative_init_result_ptr common_speculative_init_from_params(common_params & params, llama_model * model_tgt, llama_context * ctx_tgt);
 

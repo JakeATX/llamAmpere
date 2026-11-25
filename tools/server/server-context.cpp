@@ -1225,6 +1225,47 @@ struct server_slot {
     // true once this request's output was folded into the adaptive draft-vocabulary tail
     bool draft_vocab_observed = false;
 
+    // [#134 VOCABDEF] --spec-draft-vocab-bypass: this slot's text is outside the draft shortlist (another language),
+    // so the drafter scores the full head. Decided on the prompt's tail, then on every window of generated tokens.
+    static constexpr size_t DRAFT_VOCAB_BYPASS_WINDOW = 64;
+    static constexpr size_t DRAFT_VOCAB_BYPASS_PROMPT = 1024;
+    bool         draft_vocab_bypass = false;
+    int32_t      draft_vocab_bypass_flips = 0;
+    llama_tokens draft_vocab_recent;
+
+    // one decision over `toks`: on above `thr`, off again under half of it (hysteresis); returns true on a change
+    bool draft_vocab_bypass_decide(const llama_token * toks, size_t n, float thr) {
+        if (ctx_dft == nullptr || thr < 0.0f || n == 0) {
+            return false;
+        }
+        const float cov = llama_draft_vocab_coverage(ctx_dft, toks, n);
+        if (cov < 0.0f) {
+            return false; // no shortlist on the draft context
+        }
+        const float miss = 1.0f - cov;
+        const bool  next = draft_vocab_bypass ? !(miss < 0.5f * thr) : miss > thr;
+        if (next == draft_vocab_bypass) {
+            return false;
+        }
+        draft_vocab_bypass = next;
+        draft_vocab_bypass_flips++;
+        SLT_INF(*this, "draft vocab bypass: %.1f%% of the last %zu tokens outside the shortlist -> %s\n",
+                100.0f * miss, n, next ? "full head" : "shortlist");
+        return true;
+    }
+
+    // a generated token: one decision per full window
+    void draft_vocab_bypass_note(llama_token id, float thr) {
+        if (ctx_dft == nullptr || thr < 0.0f) {
+            return;
+        }
+        draft_vocab_recent.push_back(id);
+        if (draft_vocab_recent.size() >= DRAFT_VOCAB_BYPASS_WINDOW) {
+            draft_vocab_bypass_decide(draft_vocab_recent.data(), draft_vocab_recent.size(), thr);
+            draft_vocab_recent.clear();
+        }
+    }
+
     std::vector<completion_token_output> generated_token_probs;
 
     bool has_next_token = true;
@@ -1514,6 +1555,9 @@ struct server_slot {
         generated_tokens.clear();
         generated_token_probs.clear();
         draft_vocab_observed = false;
+        draft_vocab_bypass = false;
+        draft_vocab_bypass_flips = 0;
+        draft_vocab_recent.clear();
         json_schema = json();
 
         task_prev = std::move(task);
@@ -5547,6 +5591,21 @@ private:
 
     // the MTP drafter KV is a ring (--spec-draft-window), or the DSpark drafter's full-attention KV is (DSPARKWIN,
     // --spec-dspark-window)
+    // [#134 VOCABDEF] the draft context is shared by the slots: it bypasses its shortlist while any running slot
+    // asks for it. Called between decodes on the main loop (request start, before each draft round).
+    void draft_vocab_bypass_apply() {
+        if (ctx_dft == nullptr || params_base.speculative.draft.vocab_bypass < 0.0f) {
+            return;
+        }
+        bool any = false;
+        for (const auto & s : slots) {
+            any = any || (s.is_processing() && s.draft_vocab_bypass);
+        }
+        if (llama_draft_vocab_set_bypass(ctx_dft, any)) {
+            SRV_INF("draft vocab bypass: draft context now scores %s\n", any ? "the full head" : "the shortlist");
+        }
+    }
+
     bool dft_windowed() const {
         return ctx_dft != nullptr && (params_base.speculative.draft.attn_window > 0 || dft_dspark_ring());
     }
@@ -7375,6 +7434,8 @@ private:
 
         // generate the actual drafts (if any)
         if (!drafting.empty()) {
+            // [#134 VOCABDEF] between rounds: the draft context follows the slots' bypass decisions
+            draft_vocab_bypass_apply();
             const int64_t t_draft_start = ggml_time_us();
             LLAMA_HOSTPROF_SCOPE("srv.draft");
             queue_tasks.yield_to_queue([&]() {
@@ -8017,6 +8078,21 @@ private:
                                     hot_carry ? "carry" : (others_busy ? "shared, other slot busy" : "reset"), n_reset,
                                     n_replaced, llama_draft_vocab_n_hot(ctx_dft),
                                     llama_draft_vocab_n_candidates(ctx_dft));
+                        }
+                        // [#134 VOCABDEF] first bypass decision of the request: the tail of its prompt against the
+                        // shortlist as this request will use it (after the hot slots took the prompt's ids)
+                        if (ctx_dft && params_base.speculative.draft.vocab_bypass >= 0.0f) {
+                            slot.draft_vocab_bypass = false;
+                            slot.draft_vocab_recent.clear();
+                            llama_tokens tail;
+                            const size_t nt = input_tokens.size();
+                            for (size_t i = nt > server_slot::DRAFT_VOCAB_BYPASS_PROMPT ? nt - server_slot::DRAFT_VOCAB_BYPASS_PROMPT : 0; i < nt; ++i) {
+                                if (input_tokens[i] != LLAMA_TOKEN_NULL) {
+                                    tail.push_back(input_tokens[i]);
+                                }
+                            }
+                            slot.draft_vocab_bypass_decide(tail.data(), tail.size(), params_base.speculative.draft.vocab_bypass);
+                            draft_vocab_bypass_apply();
                         }
                     } // end of SLOT_STATE_STARTED
 
@@ -9342,6 +9418,7 @@ private:
             slot.t_spec_round_last = t_now;
 
             slot.stats.n_gen += 1;
+            slot.draft_vocab_bypass_note(id, params_base.speculative.draft.vocab_bypass);
 
             if (slot.stats.n_gen == 1) {
                 slot.stats.update_prompt_last();
@@ -9724,6 +9801,7 @@ private:
                 }
 
                 slot.stats.n_gen += 1;
+                slot.draft_vocab_bypass_note(ids[i], params_base.speculative.draft.vocab_bypass);
 
                 if (!process_token(result, slot, i + 1 == ids.size())) {
                     slot.print_timings();

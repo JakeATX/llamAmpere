@@ -415,6 +415,12 @@ public:
     int32_t draft_vocab_refresh();
     int32_t draft_vocab_reset();
     int32_t draft_vocab_apply(const std::vector<llama_mtp_hot_vocab::replacement> & reps);
+    // [VOCABDEF #134] share of `toks` in the shortlist as it is now (static part + hot slots), -1 without a shortlist
+    float   draft_vocab_coverage(const llama_token * toks, size_t n);
+    // [VOCABDEF #134] bypass: the draft graphs score the full head until it is cleared; the map, its hot tail and
+    // the compact head stay loaded. Returns true when the state changed (the allocated draft graphs are dropped).
+    bool    draft_vocab_set_bypass(bool bypass);
+    bool    draft_vocab_bypassed()     const { return draft_vocab.bypass; }
     int32_t draft_vocab_n_hot()        const { return draft_vocab.n_hot; }
     size_t  draft_vocab_n_candidates() const { return draft_vocab.hot.cands.size(); }
 
@@ -597,6 +603,10 @@ private:
         int32_t                 n_hot = 0;     // trailing adaptive slots (0 = fully static map)
         llama_mtp_hot_vocab     hot;           // ranking policy for those slots
         mutable std::atomic<uint32_t> warned{0}; // full-head fallback reasons already logged (llm_graph_params)
+        // [VOCABDEF #134] membership table of `host` for draft_vocab_coverage, rebuilt after the hot slots change
+        std::vector<uint8_t>    listed;
+        bool                    listed_stale = true;
+        bool                    bypass = false; // graphs are built without the shortlist while set
     };
 
     draft_vocab_info draft_vocab;

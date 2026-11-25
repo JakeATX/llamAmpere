@@ -1720,6 +1720,17 @@ extern "C" {
     LLAMA_API int32_t llama_draft_vocab_n_hot(const struct llama_context * ctx);
     LLAMA_API size_t  llama_draft_vocab_n_candidates(const struct llama_context * ctx);
 
+    // share (0..1) of `toks` that the shortlist holds right now, hot slots included; -1 when the context has no
+    // shortlist. Same call rules as observe/refresh.
+    LLAMA_API float llama_draft_vocab_coverage(struct llama_context * ctx, const llama_token * toks, size_t n);
+
+    // bypass the shortlist: while set the draft scores the full head, as a context without a map does (text in a
+    // language the map does not cover). The map and its hot slots stay loaded and keep updating. Call it between
+    // decodes from the thread that decodes; it waits for queued work and the next decode rebuilds its graph.
+    // Returns true when the state changed; a no-op (false) on a context without a shortlist.
+    LLAMA_API bool llama_draft_vocab_set_bypass(struct llama_context * ctx, bool bypass);
+    LLAMA_API bool llama_draft_vocab_bypassed(const struct llama_context * ctx);
+
     // mirror of llama_sampler_i:
     LLAMA_API struct llama_sampler * llama_sampler_init  (      struct llama_sampler_i * iface, llama_sampler_context_t ctx);
     LLAMA_API const char *           llama_sampler_name  (const struct llama_sampler * smpl);
