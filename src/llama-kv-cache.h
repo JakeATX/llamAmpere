@@ -16,6 +16,7 @@ struct llama_context;
 
 // INKKV candidate A: LLAMA_INKKV_KUNROT=1 stores SJ-KVaRN K un-rotated (V rotated) on a q8_0 staging ring
 bool llama_inkkv_kunrot_switch();
+bool llama_inkkv_kunrot_tq6_ring(); // LLAMA_INKKV_KUNROT=2: keep the TQ6 ring, K coded raw (no WHT)
 
 // Auto-asymmetric turbo-K upgrade decision (see llama-kv-cache.cpp for the
 // full rationale: high-GQA-ratio models amplify turbo K's quantization

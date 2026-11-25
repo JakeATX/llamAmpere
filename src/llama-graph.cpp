@@ -4700,7 +4700,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             lsa_lse_req = false;
             ggml_tensor * lse_all = nullptr;
             const bool kunrot = sj_kvarn_pending.kunrot; // INKKV candidate A
-            GGML_ASSERT(!kunrot || (fused_rot && !wush_ao));
+            GGML_ASSERT(!kunrot || !wush_ao);
             ggml_tensor * out = nullptr;
             for (int64_t s = 0; s < ns; ++s) {
                 const int32_t n_kv_s = (int32_t) (*sj_kvarn_pending.n_kv_streams)[s];
@@ -4744,8 +4744,8 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                     ggml_flash_attn_ext_set_lse(c, lse_s);
                     lse_all = lse_all ? ggml_concat(ctx0, lse_all, lse_s, 2) : lse_s;
                 }
-                if (kunrot) {
-                    ggml_flash_attn_ext_set_sj_kunrot(c); // ggml-inksj.h (set before the node is expanded)
+                if (kunrot && fused_rot) {
+                    ggml_flash_attn_ext_set_sj_kunrot(c); // ggml-inksj.h (set before the node is expanded; unfused: the graph skipped the Q WHT)
                 }
                 ggml_build_forward_expand(gf, c);
                 out = out ? ggml_concat(ctx0, out, c, 3) : c;
@@ -4835,8 +4835,8 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                     ggml_flash_attn_ext_set_row_groups(cur, groups);
                 }
             }
-            if (kunrot) {
-                GGML_ASSERT(fused_rot && !wush_ao);
+            GGML_ASSERT(!kunrot || !wush_ao);
+            if (kunrot && fused_rot) {
                 ggml_flash_attn_ext_set_sj_kunrot(cur); // INKKV candidate A: K un-rotated, Q stays so (ggml-inksj.h)
             }
             if (wush_ao) {
@@ -9919,7 +9919,9 @@ void llm_graph_context::build_sj_pair_store(
     cb(k, mctx_cur->sj_kvarn_kunrot() ? "k_sj_kvarn_plain" : "k_sj_kvarn_rot", il);
     cb(v, "v_sj_kvarn_rot", il);
     if (mctx_cur->sj_kvarn_fused_rot()) {
-        k = llm_graph_sj_kvarn_unrotate(k); // #139: rotated inside the cache write
+        if (!mctx_cur->sj_kvarn_kunrot()) {
+            k = llm_graph_sj_kvarn_unrotate(k); // #139: rotated inside the cache write (kunrot: K has no WHT node, written raw)
+        }
         v = llm_graph_sj_kvarn_unrotate(v);
     }
     ggml_build_forward_expand(gf, v);
@@ -9989,7 +9991,7 @@ ggml_tensor * llm_graph_context::build_attn_sj_pair(
     // the SJ-KVaRN rotation, step for step as build_attn (llm_graph_input_attn_kv) does it
     const bool fused_rot = mctx_cur->get_sj_kvarn().body_type != GGML_TYPE_TURBO4_0 && ggml_sj_kvarn_fused_rot_enabled();
     const int group = mctx_cur->get_sj_kvarn().body_type == GGML_TYPE_TURBO4_0 ? 128 : 256;
-    if (!fused_rot) {
+    if (!fused_rot && !mctx_cur->sj_kvarn_kunrot()) { // INKKV candidate A: K un-rotated, so Q stays un-rotated too
         q = ggml_turbo_wht(ctx0, q, 0, group, nullptr);
         cb(q, "q_sj_kvarn_rot", il);
     }
@@ -10009,8 +10011,7 @@ ggml_tensor * llm_graph_context::build_attn_sj_pair(
     sj_kvarn_pending.n_kv_streams = n_kv_streams;
     sj_kvarn_pending.wush_ao      = nullptr;
     sj_kvarn_pending.inksj        = fused_rot; // the marker needs un-rotated Q (ggml-inksj.h)
-    sj_kvarn_pending.kunrot       = mctx_cur->sj_kvarn_kunrot(); // INKKV candidate A
-    GGML_ASSERT(!sj_kvarn_pending.kunrot || fused_rot); // the flagged node keeps Q un-rotated (llama_kv_cache checks)
+    sj_kvarn_pending.kunrot       = mctx_cur->sj_kvarn_kunrot(); // INKKV candidate A (fused node: marker; else no Q WHT)
 
     lsa_lse_req = lse_out != nullptr;
     ggml_tensor * cur = build_attn_mha(q, mctx_cur->get_k(ctx0, il), mctx_cur->get_v(ctx0, il), nullptr, kq_mask, nullptr, sinks,
@@ -10027,7 +10028,8 @@ ggml_tensor * llm_graph_context::build_attn_sj_pair(
                 continue;
             }
             if (t->op == GGML_OP_FLASH_ATTN_EXT) {
-                if (t->src[6] != nullptr && t->op_params[GGML_INK_SJ_D128_PARAM] == 0) { // a KUNROT node already holds slot 13: no D128 marker
+                // LLAMA_INKKV_KUNROT: no D128 marker (its expand un-rotates K; fused KUNROT nodes also hold slot 13)
+                if (t->src[6] != nullptr && t->op_params[GGML_INK_SJ_D128_PARAM] == 0 && !mctx_cur->sj_kvarn_kunrot()) {
                     ggml_flash_attn_ext_set_ink_sj_d128(t);
                 }
             } else if (t->op == GGML_OP_CONCAT) {

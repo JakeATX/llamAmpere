@@ -159,6 +159,16 @@ bool llama_inkkv_kunrot_switch() {
     return on;
 }
 
+// LLAMA_INKKV_KUNROT=2: candidate A on the production TQ6 ring. K goes through ggml_set_rows_tq6_rotated with no
+// WHT, so the TQ6 codebook codes raw K (the ring and seal decode it back un-rotated, no kernel change). Fused or unfused.
+bool llama_inkkv_kunrot_tq6_ring() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_INKKV_KUNROT");
+        return e != nullptr && atoi(e) == 2;
+    }();
+    return on;
+}
+
 //
 // llama_kv_cache
 //
@@ -1269,13 +1279,12 @@ llama_kv_cache::llama_kv_cache(
     }
 
     if (sj_kvarn.enabled() && llama_inkkv_kunrot_switch() && (model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP)) {
-        if (type_k == GGML_TYPE_TQ6_0 || type_v == GGML_TYPE_TQ6_0 || !sj_wush.empty() || sj_kvarn.body_type == GGML_TYPE_TURBO4_0 ||
-                !ggml_sj_kvarn_fused_rot_enabled()) {
-            throw std::runtime_error("LLAMA_INKKV_KUNROT needs a q8_0/f16 SJ-KVaRN staging ring, the plain Hadamard body and "
-                                     "GGML_SJKVARN_FUSED_ROT on (the FA node keeps Q un-rotated)");
+        const bool tq6_ok = llama_inkkv_kunrot_tq6_ring();
+        if ((!tq6_ok && (type_k == GGML_TYPE_TQ6_0 || type_v == GGML_TYPE_TQ6_0)) || !sj_wush.empty() || sj_kvarn.body_type == GGML_TYPE_TURBO4_0) {
+            throw std::runtime_error("LLAMA_INKKV_KUNROT needs a q8_0/f16 SJ-KVaRN staging ring (=2: TQ6 ring, K coded raw) and the plain Hadamard body");
         }
         sj_kvarn_kunrot_on = true;
-        LLAMA_LOG_INFO("%s: SJ-KVaRN K stored un-rotated, V rotated (LLAMA_INKKV_KUNROT, candidate A)\n", __func__);
+        LLAMA_LOG_INFO("%s: SJ-KVaRN K stored un-rotated, V rotated (LLAMA_INKKV_KUNROT, candidate A, %s ring)\n", __func__, ggml_type_name(type_k));
     }
 
     if (reuse) {
@@ -3822,7 +3831,8 @@ ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggm
     }
 
     // store the current K values into the cache
-    ggml_tensor * result = sj_kvarn_fused_rot_on ? ggml_set_rows_sj_kvarn_rot(ctx, k, k_cur, k_idxs, sj_kvarn_rot_group())
+    // INKKV candidate A on the TQ6 ring (LLAMA_INKKV_KUNROT=2): K is written raw (no WHT), V keeps the fused rotation
+    ggml_tensor * result = sj_kvarn_fused_rot_on && !sj_kvarn_kunrot_on ? ggml_set_rows_sj_kvarn_rot(ctx, k, k_cur, k_idxs, sj_kvarn_rot_group())
         : (sj_kvarn.enabled() && k->type == GGML_TYPE_TQ6_0)
         ? ggml_set_rows_tq6_rotated(ctx, k, k_cur, k_idxs) : ggml_set_rows(ctx, k, k_cur, k_idxs);
 
