@@ -990,14 +990,41 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
         ggml_build_forward_expand(gf, ggml_cpy(ctx0, ingr_src, ingr_dst));
     }
 
+    // [CPYNODE] LLAMA_GDN_STATE_DST=1 (default off): the op stores the final state (and its own checkpoint block) in the
+    // cache rows itself (ggml_gated_delta_net_set_state_dst, CPU and CUDA), so the graph has no copy nodes for them;
+    // an F32 state cache only (the copy nodes convert otherwise)
+    static const bool state_dst_on = [] {
+        const char * e = getenv("LLAMA_GDN_STATE_DST");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    // the op must run where the cache rows live: a state dst on a host buffer (--no-kv-offload, or a layer left on the
+    // CPU by partial offload) would make the scheduler hand a GPU op a copy of the rows, and the store would be lost
+    const bool cache_on_gpu = cparams.offload_kqv &&
+        ssm_states_all->buffer != nullptr && !ggml_backend_buffer_is_host(ssm_states_all->buffer) &&
+        ckpt_all->buffer != nullptr && !ggml_backend_buffer_is_host(ckpt_all->buffer);
+    const bool state_dst = state_dst_on && cache_on_gpu && ssm_states_all->type == GGML_TYPE_F32 && ckpt_all->type == GGML_TYPE_F32 &&
+        ggml_row_size(ssm_states_all->type, hparams.n_embd_s(il)) == ssm_states_all->nb[1] &&
+        ssm_states_all->nb[1] == ckpt_all->nb[1] && hparams.n_embd_s(il) == S_v * S_v * H_v;
+
     // the trailing final-state block -> s_l (single row, no widening).
-    ggml_tensor * final_state = ggml_view_2d(ctx0, gdn_out, S_v * H_v, S_v * n_seqs,
-        ggml_row_size(gdn_out->type, S_v * H_v),
-        (attn_score_elems + ingr_elems_total) * ggml_element_size(gdn_out));
     ggml_tensor * final_dst = ggml_view_2d(ctx0, ssm_states_all, hparams.n_embd_s(il), n_seqs,
         ssm_states_all->nb[1], (size_t) kv_head * state_row_bytes);
-    ggml_build_forward_expand(gf,
-        ggml_cpy(ctx0, ggml_reshape_2d(ctx0, final_state, hparams.n_embd_s(il), n_seqs), final_dst));
+    if (state_dst) {
+        ggml_tensor * ckpt_dst = ckpt_from_op ? ggml_view_2d(ctx0, ckpt_all, hparams.n_embd_s(il), n_seqs,
+            ckpt_all->nb[1], (size_t) kv_head * state_row_bytes) : nullptr;
+        ggml_gated_delta_net_set_state_dst(gdn_out, final_dst, ckpt_dst);
+        // the gdn writes the cache rows: keep it in the graph even though no node reads those blocks
+        ggml_build_forward_expand(gf, gdn_out);
+        if (ckpt_from_op) {
+            return output;
+        }
+    } else {
+        ggml_tensor * final_state = ggml_view_2d(ctx0, gdn_out, S_v * H_v, S_v * n_seqs,
+            ggml_row_size(gdn_out->type, S_v * H_v),
+            (attn_score_elems + ingr_elems_total) * ggml_element_size(gdn_out));
+        ggml_build_forward_expand(gf,
+            ggml_cpy(ctx0, ggml_reshape_2d(ctx0, final_state, hparams.n_embd_s(il), n_seqs), final_dst));
+    }
 
     // the checkpoint for the NEXT decode's replay base.
     //

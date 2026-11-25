@@ -7626,6 +7626,44 @@ struct test_gated_delta_net_lanes : public test_gated_delta_net {
     }
 };
 
+// [CPYNODE] ggml_gated_delta_net_set_state_dst: the final state (and checkpoint) land in leaf tensors standing in for the
+// cache rows. Output = [attention + ingredient region | final dst | ckpt dst] (the op's own trailing blocks are
+// unspecified with the destinations set). n_seqs lanes with a prefix, as at multi-user verify.
+struct test_gated_delta_net_state_dst : public test_gated_delta_net_lanes {
+    const bool ckpt;
+
+    test_gated_delta_net_state_dst(int64_t tokens, int64_t K, int32_t emit, std::vector<int64_t> accepted, bool ckpt)
+        : test_gated_delta_net_lanes(tokens, K, emit, std::move(accepted), true), ckpt(ckpt) {}
+
+    std::string vars() override { return test_gated_delta_net_lanes::vars() + ",ckpt=" + std::to_string(ckpt) + ",state_dst=1"; }
+    std::string op_desc(ggml_tensor *) override { return "GATED_DELTA_NET_STATE_DST"; }
+    // the leaves fd / cd are written by the gdn and read by the concat: the whole graph runs on each backend
+    bool run_whole_graph() override { return true; }
+    const char * required_fusion() override { return nullptr; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * gdn = test_gated_delta_net_lanes::build_graph(ctx);
+        const int64_t H   = head_count * v_repeat;
+        const int64_t D   = head_size * head_size * H * n_seqs;
+        ggml_tensor * fd  = ggml_new_tensor_1d(ctx, type, D);
+        ggml_set_name(fd, "fin_dst");
+        ggml_tensor * cd  = nullptr;
+        if (ckpt) {
+            cd = ggml_new_tensor_1d(ctx, type, D);
+            ggml_set_name(cd, "ckpt_dst");
+        }
+        ggml_gated_delta_net_set_state_dst(gdn, fd, cd);
+        const int64_t head = head_size * H * n_seq_tokens * n_seqs +
+            ggml_gated_delta_net_ingr_region(head_size, 1, H, n_seqs, K, emit_mode);
+        // the first concat operand depends on the gdn, so the leaves are read after it
+        ggml_tensor * out = ggml_concat(ctx, ggml_scale(ctx, ggml_view_1d(ctx, gdn, head, 0), 1.0f), fd, 0);
+        if (cd) {
+            out = ggml_concat(ctx, out, cd, 0);
+        }
+        return out;
+    }
+};
+
 static void add_gated_delta_net_range_cases(std::vector<std::unique_ptr<test_case>> & cases, bool perf) {
     if (!perf) {
         for (int emit : {0, 1, 2}) {
@@ -25351,6 +25389,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                 test_cases.emplace_back(new test_gated_delta_net_lanes(n, 4, emit, { 4, 1, 0 }, true));
                 test_cases.emplace_back(new test_gated_delta_net_lanes(n, 4, emit, { 1, 4, 2, 0 }, true));
                 test_cases.emplace_back(new test_gated_delta_net_lanes(n, 4, emit, { 2, 2, 2, 2 }, true));
+                // [CPYNODE] the same lanes storing final state + checkpoint through set_state_dst
+                test_cases.emplace_back(new test_gated_delta_net_state_dst(n, 4, emit, { 2, 2, 2, 2 }, true));
+                test_cases.emplace_back(new test_gated_delta_net_state_dst(n, 4, emit, { 0, 3, 1, 4 }, false));
             }
         }
     }

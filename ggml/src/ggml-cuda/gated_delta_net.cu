@@ -2238,11 +2238,39 @@ static void ggml_cuda_op_gated_delta_net_impl(
 #undef GDN_DISPATCH
 }
 
+// [CPYNODE] ggml_gated_delta_net_set_state_dst: a call the direct planner did not take (or a route that does not store
+// directly) copies its trailing final-state / checkpoint blocks from the op output to srcs 8 / 9
+static void ggml_cuda_gdn_state_dst_copy(ggml_backend_cuda_context & ctx, const ggml_tensor * dst) {
+    const ggml_tensor * fin_dst  = dst->src[8];
+    const ggml_tensor * ckpt_dst = dst->src[9];
+    if (fin_dst == nullptr) {
+        return;
+    }
+    for (const auto & e : ctx.gdn_replay_directs) {
+        if (e.gdn == dst && e.used) {
+            return; // stored by the kernel (a row conflict: by gdn_direct_fallback)
+        }
+    }
+    const ggml_tensor * v = dst->src[2];
+    const int64_t S_v = v->ne[0], H = v->ne[1], n_tokens = v->ne[2], n_seqs = v->ne[3];
+    const int64_t D   = S_v * S_v * H * n_seqs;
+    const int64_t off = S_v * H * n_tokens * n_seqs + ggml_gated_delta_net_ingr_region(S_v, dst->src[3]->ne[0], H, n_seqs,
+        ggml_get_op_params_i32(dst, 0), ggml_get_op_params_i32(dst, 1));
+    GGML_ASSERT(off + (ckpt_dst ? 2 : 1) * D <= ggml_nelements(dst));
+    const float * src = (const float *) dst->data + off;
+    CUDA_CHECK(cudaMemcpyAsync(fin_dst->data, src, D * sizeof(float), cudaMemcpyDeviceToDevice, ctx.stream()));
+    if (ckpt_dst) {
+        CUDA_CHECK(cudaMemcpyAsync(ckpt_dst->data, src + D, D * sizeof(float), cudaMemcpyDeviceToDevice, ctx.stream()));
+    }
+}
+
 void ggml_cuda_op_gated_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_op_gated_delta_net_impl(ctx, dst, nullptr);
+    ggml_cuda_gdn_state_dst_copy(ctx, dst);
 }
 
 void ggml_cuda_op_gated_delta_net_fused_cache(
         ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_cuda_gated_delta_net_fused_cache cache) {
     ggml_cuda_op_gated_delta_net_impl(ctx, dst, &cache);
+    ggml_cuda_gdn_state_dst_copy(ctx, dst);
 }
