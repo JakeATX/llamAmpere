@@ -851,15 +851,21 @@ if (TARGET gguf-model-data)
 endif()
 
 if (NOT LLAMA_USE_SYSTEM_GGML)
-    add_executable(test-ple-cache test-ple-cache.cpp ../src/llama-ple-cache.cpp ../src/llama-moe-arena.cpp)
+    add_executable(test-ple-cache test-ple-cache.cpp ../src/llama-ple-cache.cpp ../src/llama-moe-arena.cpp ../src/llama-moe-nvme-stripe.cpp)
     target_link_libraries(test-ple-cache PRIVATE llama ggml ggml-cpu ggml-base)
     llama_test(test-ple-cache LABEL "main;cpu")
 
-    add_executable(test-moe-arena test-moe-arena.cpp ../src/llama-moe-arena.cpp)
+    add_executable(test-moe-arena test-moe-arena.cpp ../src/llama-moe-arena.cpp ../src/llama-moe-nvme-stripe.cpp)
     target_link_libraries(test-moe-arena PRIVATE llama ggml ggml-cpu ggml-base)
     llama_test(test-moe-arena LABEL "main;cpu")
     llama_test(test-moe-arena NAME test-moe-arena-thp ARGS --thp LABEL "main;cpu")
     llama_test(test-moe-arena NAME test-moe-arena-ram ARGS --ram LABEL "main;cpu")
+
+    # LLAMA_MOE_ARENA_STRIPE=1: arena load through the two-copy stripe reader (temp files)
+    add_executable(test-moe-arena-stripe test-moe-arena-stripe.cpp ../src/llama-moe-arena.cpp ../src/llama-moe-nvme-stripe.cpp)
+    target_link_libraries(test-moe-arena-stripe PRIVATE llama ggml ggml-cpu ggml-base)
+    target_include_directories(test-moe-arena-stripe PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    llama_test(test-moe-arena-stripe LABEL "main;cpu")
 endif()
 
 if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT LLAMA_USE_SYSTEM_GGML)
