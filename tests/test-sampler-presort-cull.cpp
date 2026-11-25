@@ -2,7 +2,10 @@
 // same size, sorted flag, selected token, and the same ids, logits and probabilities bit for bit in the same order,
 // ties included. Each case runs the same chain on the same input with the env unset and set; random and adversarial
 // inputs (many ties at the cut, all-equal logits, -inf and NaN entries, huge and tiny ranges, k >= n, p = 1, tiny p,
-// temperature before or after the cut). Also checks that the cull really ran (its ENGAGED log line). Exit 1 on failure.
+// temperature before or after the cut). Also checks that the cull really ran, per case: the env is set to 2, which logs
+// the ENGAGED line at every cull, so each case knows whether its cull-on run took the cut path. The cull must engage in
+// every plain top_k case on the normal input at n = 151936 with 16 k <= n (there the sampled cut always holds), and the
+// test prints how many cases engaged in all. Exit 1 on failure.
 #include "llama.h"
 
 #include <cmath>
@@ -19,9 +22,9 @@ static int g_engaged = 0;
 
 static void set_cull(bool on) {
 #if defined(_WIN32)
-    _putenv_s("LLAMA_SAMPLER_PRESORT_CULL", on ? "1" : "");
+    _putenv_s("LLAMA_SAMPLER_PRESORT_CULL", on ? "2" : "");
 #else
-    if (on) { setenv("LLAMA_SAMPLER_PRESORT_CULL", "1", 1); } else { unsetenv("LLAMA_SAMPLER_PRESORT_CULL"); }
+    if (on) { setenv("LLAMA_SAMPLER_PRESORT_CULL", "2", 1); } else { unsetenv("LLAMA_SAMPLER_PRESORT_CULL"); }
 #endif
 }
 
@@ -79,14 +82,17 @@ int main() {
     const std::vector<int> ks = { 129, 200, 256, 1000, 4100, 9000, 151936, 160000 };
     const std::vector<float> ps = { 1.0f, 0.95f, 0.5f, 1e-6f };
 
-    int fails = 0, cases = 0;
+    int fails = 0, cases = 0, engaged_cases = 0;
     for (size_t n : sizes) {
         for (const gen & g : gens) {
             std::vector<llama_token_data> in(n);
             for (size_t i = 0; i < n; ++i) { in[i] = { (llama_token) i, g.f(i, n), 0.0f }; }
             std::vector<std::pair<std::string, std::function<void(llama_sampler *)>>> chains;
+            std::vector<bool> must_engage;   // per chain, filled in step with chains
             for (int k : ks) {
                 chains.push_back({ "top_k " + std::to_string(k), [k](llama_sampler * c) { llama_sampler_chain_add(c, llama_sampler_init_top_k(k)); } });
+                must_engage.push_back(n == 151936 && strcmp(g.name, "normal3") == 0 && (size_t) k*16 <= n);
+                must_engage.push_back(false);
                 chains.push_back({ "top_k " + std::to_string(k) + " +top_p 0.95 +temp 0.8 +dist", [k](llama_sampler * c) {
                     llama_sampler_chain_add(c, llama_sampler_init_top_k(k));
                     llama_sampler_chain_add(c, llama_sampler_init_top_p(0.95f, 1));
@@ -104,9 +110,23 @@ int main() {
                     llama_sampler_chain_add(c, llama_sampler_init_top_p(p, 1));
                     llama_sampler_chain_add(c, llama_sampler_init_dist(9)); } });
             }
-            for (const auto & ch : chains) {
+            must_engage.resize(chains.size(), false);
+            for (size_t ci = 0; ci < chains.size(); ++ci) {
+                const auto & ch = chains[ci];
+                const int e0 = g_engaged;
                 const result a = run_chain(in, ch.second, false);
+                if (g_engaged != e0) {
+                    ++fails;
+                    printf("FAIL n=%zu input=%s chain=[%s]: ENGAGED logged with the cull off\n", n, g.name, ch.first.c_str());
+                }
+                const int e1 = g_engaged;
                 const result b = run_chain(in, ch.second, true);
+                const bool eng = g_engaged != e1;
+                engaged_cases += eng;
+                if (must_engage[ci] && !eng) {
+                    ++fails;
+                    printf("FAIL n=%zu input=%s chain=[%s]: the cull did not engage where it must\n", n, g.name, ch.first.c_str());
+                }
                 const bool same = a.data.size() == b.data.size() && a.sorted == b.sorted && a.selected == b.selected &&
                                   (a.data.empty() || memcmp(a.data.data(), b.data.data(), a.data.size()*sizeof(llama_token_data)) == 0);
                 ++cases;
@@ -118,9 +138,9 @@ int main() {
             }
         }
     }
-    printf("presort cull on == off: %d of %d cases identical; cull engaged: %s\n", cases - fails, cases, g_engaged ? "yes" : "NO");
-    if (!g_engaged) { printf("FAIL: the cull never engaged, the test proves nothing\n"); }
-    const bool ok = fails == 0 && g_engaged > 0;
+    printf("presort cull on == off: %d cases, %d failures; cull engaged in %d of %d cases\n", cases, fails, engaged_cases, cases);
+    if (!engaged_cases) { printf("FAIL: the cull never engaged, the test proves nothing\n"); }
+    const bool ok = fails == 0 && engaged_cases > 0;
     printf("%s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

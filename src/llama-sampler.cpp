@@ -175,11 +175,12 @@ static bool llama_presort_cull(const llama_token_data_array & cur, int npartial,
 static void llama_token_data_array_partial_sort(const llama_token_data_array & cur, int npartial, std::vector<llama_token_data> & res) {
     if (npartial > 0 && (size_t) npartial*16 <= cur.size) {
         const char * e = getenv("LLAMA_SAMPLER_PRESORT_CULL");
-        if (e && atoi(e) != 0) {
+        const int mode = e ? atoi(e) : 0;   // 1 = on, ENGAGED logged once per process; 2 = on, logged at every cull (unit test)
+        if (mode != 0) {
             std::vector<llama_token_data> kept;
             if (llama_presort_cull(cur, npartial, kept)) {
                 static std::atomic<bool> logged{false};
-                if (!logged.exchange(true)) {
+                if (!logged.exchange(true) || mode == 2) {
                     LLAMA_LOG_INFO("%s: LLAMA_SAMPLER_PRESORT_CULL ENGAGED: sorting %zu of %zu candidates (npartial %d)\n",
                                    __func__, kept.size(), cur.size, npartial);
                 }
