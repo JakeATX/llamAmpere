@@ -1517,10 +1517,19 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         }
 
         const llama_pos pos_max = llama_memory_seq_pos_max(llama_get_memory(params.ctx_dft), seq_id);
-        if (pos_max < N - 1) {
+        // VISSPEC-DRAFT: with images kept out of the draft cache the token count is not the position count (an image
+        // has more rows than positions), so the complete draft cache ends at the target's last position, below N - 1
+        llama_pos pos_need = N - 1;
+        if (skip_media_rows) {
+            const llama_pos pos_max_tgt = llama_memory_seq_pos_max(llama_get_memory(params.ctx_tgt), seq_id);
+            if (pos_max_tgt >= 0) {
+                pos_need = std::min(pos_need, pos_max_tgt);
+            }
+        }
+        if (pos_max < pos_need) {
             LOG_WRN("%s: ctx_dft pos_max=%d < N-1=%d - process() did not run on every prefill ubatch. "
                     "Drafts may degrade.\n",
-                    __func__, (int) pos_max, N - 1);
+                    __func__, (int) pos_max, (int) pos_need);
         }
     }
 
