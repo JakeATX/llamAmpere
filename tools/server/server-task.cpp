@@ -2046,7 +2046,9 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
 bool server_prompt_cache::restore(server_prompt_cache_state & state, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, common_speculative * spec,
         bool keep, llama_pos pos_end) {
     // [RADIX-PFX] pos_end > 0: place only the cells below pos_end (0 = the plain restore)
-    const auto set_data = [pos_end](llama_context * ctx, const std::vector<uint8_t> & data, int32_t seq) {
+    // The drafter gets pos_end only when the target really stopped there: an SJ-KVaRN / recurrent target restores whole,
+    // and a drafter cut alone would leave the two contexts at different lengths (the caller then gives the share up).
+    const auto set_data = [&pos_end](llama_context * ctx, const std::vector<uint8_t> & data, int32_t seq) {
         return pos_end > 0 ? llama_state_seq_set_data_upto(ctx, data.data(), data.size(), seq, 0, pos_end)
                            : llama_state_seq_set_data_ext(ctx, data.data(), data.size(), seq, 0);
     };
@@ -2063,6 +2065,9 @@ bool server_prompt_cache::restore(server_prompt_cache_state & state, llama_conte
             SRV_ERR("failed to restore state with size %zu\n", size);
 
             return false;
+        }
+        if (pos_end > 0 && llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), id_slot) >= pos_end) {
+            pos_end = 0; // [RADIX-PFX] the target restored whole: restore the drafter whole too
         }
 
         if (!keep) {

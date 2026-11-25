@@ -4498,6 +4498,8 @@ private:
             }
             receiver.prompt = std::move(shared);
             receiver.lora   = requested_lora;
+            // the transfer line is built before the top-up below: that may evict the entry the listed checkpoints live in
+            const std::string xfer_at = xfer.empty() ? std::string() : ckpt_tokens_str(xfer);
             if (!xfer.empty()) {
                 xfer_reserve_held(receiver, need + xfer_bytes,
                         xfer_bytes + (checkpoint ? checkpoint->size() + sizeof(common_prompt_checkpoint) + 2 * sizeof(void *) : 0));
@@ -4521,7 +4523,7 @@ private:
                     (unsigned long long) counts.engaged, (unsigned long long) counts.tokens, (unsigned long long) counts.failed);
             if (!xfer.empty()) {
                 SLT_INF(receiver, "checkpoint transfer ENGAGED: %zu further checkpoints (%.1f MiB, at tokens [%s]) came with the shared prefix of a cached prompt\n",
-                        xfer.size(), xfer_bytes / (1024.0 * 1024.0), ckpt_tokens_str(xfer).c_str());
+                        xfer.size(), xfer_bytes / (1024.0 * 1024.0), xfer_at.c_str());
             }
         } catch (const std::exception & err) {
             counts.failed += 1;
