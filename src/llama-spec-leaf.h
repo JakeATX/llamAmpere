@@ -44,6 +44,23 @@ struct llama_spec_leaf_layout {
     int32_t conv_row0(int32_t n_keep)   const { return parent() + 1 - (n_keep - conv_n_hist(n_keep)); }
 };
 
+// op_params[0] value on GGML_OP_SSM_CONV: 0 = chain, > 0 = parent + 1
+inline int32_t llama_spec_leaf_conv_param(const llama_spec_leaf_layout & lay) {
+    return lay.parent() + 1;
+}
+
+// Guard parity with the CUDA conv ring (d_conv 4, T <= 8, C % 128 == 0, F32, no dynamic taps).
+// Dynamic-tap convs decline because the ring matcher refuses extra CONCAT views.
+inline bool llama_spec_leaf_conv_ring_eligible(
+        int64_t n_conv, int64_t n_channels, int64_t n_tokens, int64_t n_seqs,
+        int32_t leaf_skip, bool has_dynamic,
+        ggml_type cur_type, ggml_type hist_type, ggml_type weight_type) {
+    return leaf_skip > 0 && !has_dynamic && n_seqs == 1 && n_conv == 4 &&
+           n_tokens >= 3 && n_tokens <= 8 && n_channels > 0 && n_channels % 128 == 0 &&
+           cur_type == GGML_TYPE_F32 && hist_type == GGML_TYPE_F32 && weight_type == GGML_TYPE_F32 &&
+           llama_spec_leaf_layout::valid((int32_t) n_tokens, leaf_skip);
+}
+
 // The leaf's conv window as graph nodes, shared by models/inkling2.cpp (convolve_leaf) and the CPU test.
 //   cur [n_channels, n_tokens], weight [n_conv, n_channels], dynamic = [n_conv, n_heads, n_tokens] taps or null,
 //   history [n_conv - 1, n_channels_all, 1] with this conv's channels at `offset`, res = the chain conv's result.

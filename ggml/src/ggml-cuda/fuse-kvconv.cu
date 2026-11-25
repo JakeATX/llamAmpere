@@ -11,6 +11,7 @@ struct kvconv_unit {
     float         epi_bias;
     const float * bias;    // conv bias: nullptr (the ring epilogue call passes none), read as the ring kernel does
     int           n_blk;   // blocks of 128 channels
+    int           leaf_p1; // 0 = chain, > 0 = parent + 1 for the last row
 };
 
 // ssm_conv_ring_f32<apply_silu = false, d_conv = 4, n_t, epi = true> with no conv bias and no residual, for block row
@@ -74,9 +75,38 @@ static __device__ __forceinline__ void kvconv_body(const kvconv_unit & u, const 
 #pragma unroll
     for (int i = 0; i < n_t; i++) {
         float sumf = 0.0f;
+        if constexpr (n_t >= 2) {
+            if (i == n_t - 1 && u.leaf_p1 > 0) {
+                float lx[n_keep];
 #pragma unroll
-        for (int j = 0; j < d_conv; j++) {
-            sumf += x[i + j] * w[j];
+                for (int j = 0; j < n_keep; ++j) {
+                    lx[j] = 0.0f;
+                }
+#pragma unroll
+                for (int q = 1; q < n_t; ++q) {
+                    if (q == u.leaf_p1) {
+#pragma unroll
+                        for (int j = 0; j < n_keep; ++j) {
+                            lx[j] = x[q + j];
+                        }
+                    }
+                }
+#pragma unroll
+                for (int j = 0; j < n_keep; ++j) {
+                    sumf += lx[j] * w[j];
+                }
+                sumf += x[n_keep + n_t - 1] * w[n_keep];
+            } else {
+#pragma unroll
+                for (int j = 0; j < d_conv; j++) {
+                    sumf += x[i + j] * w[j];
+                }
+            }
+        } else {
+#pragma unroll
+            for (int j = 0; j < d_conv; j++) {
+                sumf += x[i + j] * w[j];
+            }
         }
         sumf += b;
         float v = sumf;
@@ -106,7 +136,9 @@ static bool kvconv_unit_prep(ggml_backend_cuda_context & ctx, ggml_tensor * conv
     const int64_t nr  = src0->ne[1];
     const int64_t n_t = conv->ne[1];
     const int64_t n_s = conv->ne[2];
+    const int leaf_p1 = ggml_get_op_params_i32(conv, 0);
     if (nc != 4 || n_s != 1 || n_t < 1 || n_t > GGML_CUDA_CONV_RING_MAX_T || src1->type != GGML_TYPE_F32 ||
+            (leaf_p1 != 0 && (n_t < 2 || leaf_p1 < 1 || leaf_p1 >= n_t)) ||
             src1->nb[0] != sizeof(float) || out->type != GGML_TYPE_F32 || !ggml_is_contiguous(out) ||
             ggml_nelements(out) != nr*n_t || out->ne[0] != nr || nr % 128 != 0 ||
             x->type != GGML_TYPE_F32 || x->ne[0] != nr || ggml_nrows(x) != n_t || x->nb[0] != sizeof(float)) {
@@ -147,6 +179,7 @@ static bool kvconv_unit_prep(ggml_backend_cuda_context & ctx, ggml_tensor * conv
         u.epi_bias  = bias;
         u.bias      = nullptr;
         u.n_blk     = (int) (nr / 128);
+        u.leaf_p1   = leaf_p1;
         ep = &e;
         return true;
     }

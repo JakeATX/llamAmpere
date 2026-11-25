@@ -22,13 +22,17 @@ static int n_fail = 0;
 
 // the chain conv of models/inkling2.cpp (convolve, without the state store): cur [C, T], history [n_keep, C_all, 1]
 static ggml_tensor * conv_chain(ggml_context * ctx0, ggml_tensor * cur, ggml_tensor * weight, ggml_tensor * dynamic,
-                                ggml_tensor * history, int64_t offset, int64_t n_conv, ggml_tensor ** dyn3 = nullptr) {
+                                ggml_tensor * history, int64_t offset, int64_t n_conv, ggml_tensor ** dyn3 = nullptr,
+                                int32_t leaf_p1 = 0) {
     const int64_t n_channels = cur->ne[0];
     const int64_t n_tokens   = cur->ne[1];
     ggml_tensor * past = ggml_view_3d(ctx0, history, n_conv - 1, n_channels, 1, history->nb[1], history->nb[2], offset*history->nb[1]);
     ggml_tensor * x = ggml_transpose(ctx0, ggml_reshape_3d(ctx0, cur, n_channels, n_tokens, 1));
     x = ggml_concat(ctx0, past, x, 0);
     ggml_tensor * out = ggml_ssm_conv(ctx0, x, weight);
+    if (leaf_p1 > 0) {
+        ggml_set_op_params_i32(out, 0, leaf_p1);
+    }
     out = ggml_reshape_2d(ctx0, out, n_channels, n_tokens);
     if (dynamic) {
         const int64_t n_heads = dynamic->ne[0]/n_conv;
@@ -102,6 +106,93 @@ static void test_conv(bool with_dynamic) {
             CHECK(d_wrong > 1e-3f); // and the plain graph's last row is not (the test would pass on nothing otherwise)
             ggml_free(ctx);
         }
+    }
+}
+
+// GGML_CUDA_CONV_RING_LEAF=1 vs 0: SSM_CONV op_params[0] = parent + 1 (no convolve_leaf) against llama_spec_leaf_conv
+static void test_conv_ring_leaf() {
+    // guard parity checks
+    CHECK( llama_spec_leaf_conv_ring_eligible(4,  256, 5, 1, 2, false, GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_F32));
+    CHECK( llama_spec_leaf_conv_ring_eligible(4, 2304, 8, 1, 6, false, GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_F32));
+    CHECK(!llama_spec_leaf_conv_ring_eligible(4,  256, 5, 1, 2, true,  GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_F32)); // dynamic taps
+    CHECK(!llama_spec_leaf_conv_ring_eligible(4,  256, 5, 1, 0, false, GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_F32)); // leaf_skip == 0
+    CHECK(!llama_spec_leaf_conv_ring_eligible(4,  256, 9, 1, 2, false, GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_F32)); // T > 8
+    CHECK(!llama_spec_leaf_conv_ring_eligible(4,  256, 2, 1, 1, false, GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_F32)); // invalid layout
+    CHECK(!llama_spec_leaf_conv_ring_eligible(4,  256, 5, 2, 2, false, GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_F32)); // n_seqs != 1
+    CHECK(!llama_spec_leaf_conv_ring_eligible(3,  256, 5, 1, 2, false, GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_F32)); // d_conv != 4
+    CHECK(!llama_spec_leaf_conv_ring_eligible(4,    6, 5, 1, 2, false, GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_F32)); // C % 128 != 0
+    CHECK(!llama_spec_leaf_conv_ring_eligible(4,  256, 5, 1, 2, false, GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_F16)); // non-F32 weight
+
+    const int64_t n_conv = 4, n_keep = 3, C = 256, C_all = 512, offset = 128;
+    struct cfg { int32_t T; int32_t skip; };
+    const cfg cfgs[] = { { 3, 1 }, { 5, 1 }, { 5, 2 }, { 5, 3 }, { 8, 1 }, { 8, 5 }, { 8, 6 } };
+    for (const auto & k : cfgs) {
+        const llama_spec_leaf_layout lay = { k.T, k.skip };
+        CHECK(llama_spec_leaf_conv_ring_eligible(n_conv, C, k.T, 1, k.skip, false, GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_F32));
+        const int32_t Tc = lay.parent() + 2;
+
+        ggml_init_params ip = { 64u*1024*1024, nullptr, false };
+        ggml_context * ctx = ggml_init(ip);
+        ggml_tensor * history = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_keep, C_all, 1);
+        ggml_tensor * weight  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_conv, C);
+        ggml_tensor * cur     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C, k.T);
+        ggml_tensor * cur_c   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C, Tc);
+        for (ggml_tensor * t : { history, weight, cur }) {
+            for (int64_t i = 0; i < ggml_nelements(t); ++i) {
+                ((float *) t->data)[i] = frand();
+            }
+        }
+        for (int32_t r = 0; r < Tc; ++r) {
+            const int32_t src = r < Tc - 1 ? r : lay.leaf();
+            memcpy((float *) cur_c->data + r*C, (float *) cur->data + src*C, C*sizeof(float));
+        }
+
+        // flag off: plain SSM_CONV + llama_spec_leaf_conv
+        ggml_tensor * plain = conv_chain(ctx, cur, weight, nullptr, history, offset, n_conv, nullptr, 0);
+        ggml_tensor * off   = llama_spec_leaf_conv(ctx, cur, weight, nullptr, history, offset, plain, n_conv, lay);
+        // flag on: SSM_CONV with op_params[0] = parent + 1, no convolve_leaf
+        ggml_tensor * on    = conv_chain(ctx, cur, weight, nullptr, history, offset, n_conv, nullptr, llama_spec_leaf_conv_param(lay));
+        // exact chain [0..parent, leaf]
+        ggml_tensor * ref   = conv_chain(ctx, cur_c, weight, nullptr, history, offset, n_conv, nullptr, 0);
+
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, off);
+        ggml_build_forward_expand(gf, on);
+        ggml_build_forward_expand(gf, ref);
+        ggml_graph_compute_with_ctx(ctx, gf, 1);
+
+        const float * p_plain = (const float *) plain->data;
+        const float * p_off   = (const float *) off->data;
+        const float * p_on    = (const float *) on->data;
+        const float * p_ref   = (const float *) ref->data;
+
+        float d_rows = 0.0f, d_leaf = 0.0f, d_wrong = 0.0f;
+        double diff_sq = 0.0, ref_sq = 0.0;
+        size_t n_bit_diff = 0;
+        for (int64_t c = 0; c < C; ++c) {
+            for (int32_t r = 0; r < k.T - 1; ++r) {
+                d_rows = std::max(d_rows, std::fabs(p_on[r*C + c] - p_off[r*C + c]));
+            }
+            const float vo = p_on[(k.T - 1)*C + c];
+            const float vf = p_off[(k.T - 1)*C + c];
+            const float vr = p_ref[(Tc - 1)*C + c];
+            const float vp = p_plain[(k.T - 1)*C + c];
+            if (memcmp(&vo, &vr, sizeof(float)) != 0) {
+                n_bit_diff++;
+            }
+            const float da = std::fabs(vo - vf);
+            d_leaf = std::max(d_leaf, da);
+            diff_sq += (double) da * (double) da;
+            ref_sq  += (double) vf * (double) vf;
+            d_wrong = std::max(d_wrong, std::fabs(vp - vr));
+        }
+        const double l2_rel = ref_sq > 0.0 ? std::sqrt(diff_sq / ref_sq) : std::sqrt(diff_sq);
+        CHECK(d_rows == 0.0f);     // chain rows unchanged
+        CHECK(n_bit_diff == 0);    // flag-on leaf column is bit-identical to chain [0..parent, leaf]
+        CHECK(l2_rel < 1e-6);      // flag-on vs llama_spec_leaf_conv within 1e-6 relative (rounding only)
+        CHECK(d_leaf < 1e-5f);     // no per-element outlier
+        CHECK(d_wrong > 1e-3f);    // plain last row differs (non-trivial check)
+        ggml_free(ctx);
     }
 }
 
@@ -211,6 +302,7 @@ int main() {
     test_layout();
     test_conv(false);
     test_conv(true);
+    test_conv_ring_leaf();
     test_pick();
     if (n_fail) {
         printf("test-spec-tree-light: %d FAILED\n", n_fail);

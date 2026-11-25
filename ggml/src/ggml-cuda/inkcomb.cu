@@ -91,7 +91,7 @@ bool ggml_cuda_ink_wsum_conv(ggml_backend_cuda_context & ctx, const ggml_tensor 
             n_used > WARP_SIZE || w->type != GGML_TYPE_F32 || w->ne[0] != 1 || w->ne[1] != n_used ||
             sum->type != GGML_TYPE_F32 || !ggml_is_contiguous(sum) || ggml_nelements(sum) != n_embd ||
             cw->type != GGML_TYPE_F32 || cw->ne[0] != 4 || cw->nb[0] != sizeof(float) || cw->ne[1] != n_embd ||
-            conv->ne[0] != n_embd || conv->ne[1] != 1 || conv->ne[2] != 1 ||
+            conv->ne[0] != n_embd || conv->ne[1] != 1 || conv->ne[2] != 1 || ggml_get_op_params_i32(conv, 0) != 0 ||
             out->type != GGML_TYPE_F32 || !ggml_is_contiguous(out) || ggml_nelements(out) != n_embd ||
             (res && (res->type != GGML_TYPE_F32 || !ggml_is_contiguous(res) || ggml_nelements(res) != n_embd)) ||
             n_embd > INT_MAX) {

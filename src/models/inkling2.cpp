@@ -1,6 +1,7 @@
 #include "models.h"
 #include "../llama-memory-hybrid-iswa.h"
 #include "../llama-spec-leaf.h"
+#include "../llama-impl.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -390,7 +391,24 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
     static const bool slot_cpy = [] { const char * e = getenv("LLAMA_INKLING2_SLOT_CPY"); return !e || atoi(e) != 0; }();
     build_conv_state_store(inp, state, x, n_conv - 1, offset*(n_conv - 1)*ggml_element_size(state), slot_cpy && n_tokens <= 16);
 
+    // GGML_CUDA_CONV_RING_LEAF=1 (default off): compute the leaf conv window in SSM_CONV via op_params[0]
+    static const bool conv_ring_leaf = [] { const char * e = getenv("GGML_CUDA_CONV_RING_LEAF"); return e != nullptr && atoi(e) != 0; }();
+    const bool use_ring_leaf = conv_ring_leaf && n_seq_tokens == n_tokens &&
+            ggml_is_contiguous(cur) && ggml_is_contiguous(weight) &&
+            llama_spec_leaf_conv_ring_eligible(n_conv, n_channels, n_tokens, n_seqs, ubatch.leaf_skip,
+                                               dynamic != nullptr, cur->type, history->type, weight->type);
+
     ggml_tensor * out = ggml_ssm_conv(ctx0, x, weight);
+    if (use_ring_leaf) {
+        const llama_spec_leaf_layout lay = { (int32_t) n_tokens, ubatch.leaf_skip };
+        ggml_set_op_params_i32(out, 0, llama_spec_leaf_conv_param(lay));
+        static bool logged_leaf = false;
+        if (!logged_leaf) {
+            logged_leaf = true;
+            LLAMA_LOG_INFO("[CONV-RING-LEAF] leaf window in the ring kernel ENGAGED (T %d, parent %d)\n",
+                           (int) lay.n_tokens, (int) lay.parent());
+        }
+    }
     out = ggml_reshape_2d(ctx0, out, n_channels, n_tokens);
 
     if (dynamic) {
@@ -412,7 +430,7 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
     }
 
     ggml_tensor * res = ggml_scale(ctx0, ggml_add(ctx0, cur, out), 1.0f/sqrtf((dynamic ? 2 : 1)*n_conv + 1));
-    if (ubatch.leaf_skip > 0) {
+    if (ubatch.leaf_skip > 0 && !use_ring_leaf) {
         res = convolve_leaf(cur, weight, dynamic, history, offset, res); // TREELITE-b, never set on a chain ubatch
     }
     return res;

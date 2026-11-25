@@ -76,7 +76,8 @@ static bool match_at(ggml_cgraph * graph, int first, nemotron_ssm_match & m) {
         }
     }
     if (m.conv == nullptr || m.scan == nullptr || m.glu == nullptr || ggml_get_glu_op(m.glu) != GGML_GLU_OP_SWIGLU ||
-        ggml_get_op_params_i32(m.glu, 1) != 0 || ggml_get_op_params_i32(m.scan, 0) != 1) {
+        ggml_get_op_params_i32(m.glu, 1) != 0 || ggml_get_op_params_i32(m.scan, 0) != 1 ||
+        ggml_get_op_params_i32(m.conv, 0) != 0) {
         return false;
     }
     ggml_tensor * x = m.scan->src[1];
