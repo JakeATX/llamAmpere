@@ -10302,6 +10302,49 @@ static bool llama_inkfa_device_ok(ggml_context * ctx0, ggml_tensor * q_cur, ggml
     return ggml_backend_dev_supports_op(dev, fa);
 }
 
+// INKATTN-RAGREL (W-NEON-DW5): a ragged verify ubatch (LLAMA_VERIFY_RAGGED, S >= 2 streams of 1..8 rows, one-plane mask,
+// row t reads K/V plane s(t)) takes the INKATTN-rel node with the row groups set, instead of the dense path's gathered
+// [n_kv, T, n_head] bias mask + the ragged D2 node. GGML_CUDA_INKATTN_RAGREL=1 (the CUDA kernel's switch, default off):
+// unset = nothing is probed or built, the graph is unchanged.
+static bool llama_inkattn_ragrel_on() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_INKATTN_RAGREL");
+        return e && *e && atoi(e) != 0;
+    }();
+    return on;
+}
+
+// does the K/V device run the ragged INKATTN-rel node? A probe node with the graph node's sources and settings (not part of
+// the graph). No buffer = the memory-fit dry run: planned as the device run. A refusal (other backend, a shape outside the
+// kernel's contract) keeps the dense ragged path; logged once.
+static bool llama_inkattn_ragrel_dev_ok(ggml_context * ctx0, ggml_tensor * q_cur, ggml_tensor * kv, ggml_tensor * vv,
+        ggml_tensor * raw, ggml_tensor * table, ggml_tensor * rel_pos, ggml_tensor * sinks, ggml_tensor * g2, float kq_scale,
+        uint32_t groups, int il) {
+    const ggml_tensor * ks = kv->view_src ? kv->view_src : kv;
+    if (!ks->buffer) {
+        return true;
+    }
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(ks->buffer));
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    bool ok = false;
+    if (reg && std::strcmp(ggml_backend_reg_name(reg), "CUDA") == 0) {
+        ggml_tensor * fa = ggml_flash_attn_ext(ctx0, ggml_permute(ctx0, q_cur, 0, 2, 1, 3), ggml_permute(ctx0, kv, 0, 2, 1, 3),
+                ggml_permute(ctx0, vv, 0, 2, 1, 3), raw, kq_scale, 0.0f, 0.0f);
+        ggml_prec_set_acc(fa, GGML_PREC_F32);
+        ggml_flash_attn_ext_add_sinks(fa, sinks);
+        ggml_flash_attn_ext_set_inkrel(fa, table, rel_pos, g2);
+        ggml_flash_attn_ext_set_row_groups(fa, groups); // after set_inkrel (it asserts op_params[5..] == 0)
+        ok = ggml_backend_dev_supports_op(dev, fa);
+    }
+    static std::atomic<int> n_logged{0};
+    if (n_logged.fetch_add(1) == 0) {
+        LLAMA_LOG_INFO("[INKATTN-RAGREL] ragged verify node %s (layer %d: S %lld, rows %lld, n_kv %lld, K %s; logged once)\n",
+                ok ? "ON" : "refused by the device: dense ragged path", il, (long long) kv->ne[3], (long long) q_cur->ne[2],
+                (long long) kv->ne[2], ggml_type_name(kv->type));
+    }
+    return ok;
+}
+
 // INKKV row chunks (build_attn_rel_base): rows per stream per chunk so that one chunk's F32 per-head bias
 // [n_kv, rows, n_head, n_stream] stays within LLAMA_INKKV_BIAS_MIB (0 = no chunks); a multiple of 64 rows
 // (default 1024 with one sequence: rc9 32K prefill at 512 was -3.5% vs rc8, 1024 +2.8%; 512 with several sequences,
@@ -10629,16 +10672,23 @@ ggml_tensor * llm_graph_context::build_attn_rel_base(
         const bool rot = is_swa_mid ? (inp_attn->self_k_rot_swa_mid[il] || inp_attn->self_v_rot_swa_mid[il]) :
                          (is_swa    ? (inp_attn->self_k_rot_swa[il]     || inp_attn->self_v_rot_swa[il]) :
                                       (inp_attn->self_k_rot[il]         || inp_attn->self_v_rot[il]));
+        // INKATTN-RAGREL: a ragged verify ubatch (S planes, one-plane mask, rows stream-major) with the flag set; the
+        // device probe below is the last check of the condition (the dense ragged path otherwise)
+        const bool rag = kv->ne[3] > 1 && llama_inkattn_ragrel_on() && ubatch.is_ragged() && n_tok == (int64_t) ubatch.n_tokens &&
+                n_tok <= (int64_t) LLAMA_VERIFY_RAGGED_TOTAL_MAX && kv->ne[3] == (int64_t) ubatch.data->seq_rows.size();
+        const uint32_t rag_groups = rag ? llama_verify_ragged_row_groups(ubatch.data->seq_rows) : 0;
+        ggml_tensor * g2_rag = rag && gate && ggml_is_contiguous(gate) ? ggml_reshape_2d(ctx0, gate, q_cur->ne[0]*n_head, n_tok) : nullptr;
         if (am.rows == nullptr && raw->type == GGML_TYPE_F16 && raw->ne[2] == 1 && raw->ne[3] == 1 &&
                 ((kv->type == GGML_TYPE_F16 && vv->type == GGML_TYPE_F16) || (is_swa && kv->type == GGML_TYPE_Q8_0 && vv->type == GGML_TYPE_Q8_0)) &&
-                kv->ne[3] == 1 && vv->nb[1] < vv->nb[2] &&
+                (kv->ne[3] == 1 || rag) && vv->nb[1] < vv->nb[2] &&
                 kv->ne[0] == 128 && vv->ne[0] == 128 && q_cur->ne[0] == 128 && n_head % n_head_kv == 0 &&
                 rel_pos->ne[0] == kv->ne[2] && rel_pos->ne[1] == n_tok &&
                 !rot && !mctx_l->get_k_scale(il) && !mctx_l->get_v_scale(il) &&
                 hparams.f_max_alibi_bias == 0.0f && !hparams.attn_soft_cap &&
                 sinks && sinks->type == GGML_TYPE_F32 && (!gate || gate->type == GGML_TYPE_F32) &&
+                (rag ? llama_inkattn_ragrel_dev_ok(ctx0, q_cur, kv, vv, raw, table, rel_pos, sinks, g2_rag, kq_scale, rag_groups, il) :
                 (((n_head/n_head_kv)*n_tok <= 16 && kv->ne[2] >= llama_inkattn_min_kv()) ||
-                 ((n_head/n_head_kv)*n_tok > 16 && is_swa && llama_inkfa_prefill_on() && llama_inkfa_device_ok(ctx0, q_cur, kv, vv, raw, table, rel_pos, sinks, gate, kq_scale)))) {
+                 ((n_head/n_head_kv)*n_tok > 16 && is_swa && llama_inkfa_prefill_on() && llama_inkfa_device_ok(ctx0, q_cur, kv, vv, raw, table, rel_pos, sinks, gate, kq_scale))))) {
             ggml_build_forward_expand(gf, q_cur);
             ggml_build_forward_expand(gf, k_cur);
             ggml_build_forward_expand(gf, v_cur);
@@ -10654,13 +10704,16 @@ ggml_tensor * llm_graph_context::build_attn_rel_base(
             ggml_tensor * g2 = gate && ggml_is_contiguous(gate) ? ggml_reshape_2d(ctx0, gate, q_cur->ne[0]*n_head, n_tok) : nullptr;
             ggml_tensor * rf = nullptr;
             ggml_tensor * rs = nullptr;
-            if ((n_head/n_head_kv)*n_tok > 16 && llama_inkfa_relf_on() &&
+            if (!rag && (n_head/n_head_kv)*n_tok > 16 && llama_inkfa_relf_on() &&
                     llama_inkfa_relf_inputs(ctx0, table, n_head, n_tok, rf, rs) &&
                     llama_inkfa_relf_device_ok(ctx0, q, k, v, raw, rf, rel_pos, rs, g2, kq_scale, kv)) {
                 ggml_flash_attn_ext_set_inkrel_factor(fa, rf, rel_pos, g2, rs); // [INKGQA-3] factor form: no bias table
             } else {
                 ggml_flash_attn_ext_add_sinks(fa, sinks);
                 ggml_flash_attn_ext_set_inkrel(fa, table, rel_pos, g2);
+                if (rag) {
+                    ggml_flash_attn_ext_set_row_groups(fa, rag_groups); // after set_inkrel, as the probe
+                }
             }
             gated = g2 != nullptr;
             res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN, fa, il}); // the auto-FA probe checks this node's device
