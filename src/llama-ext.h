@@ -12,6 +12,11 @@
 #include <string>
 #include <vector>
 
+// fork: apply the queued memory copies/shifts now and wait for the device, so the source sequence may change
+// afterwards. Invalidates graph outputs (logits, embeddings) of the last decode.
+// Returns true on success, including when nothing was queued; false on failure.
+LLAMA_API bool llama_memory_update(llama_context * ctx);
+
 // Borrowed outputs for one row, valid until the next decode, reserve, reorder, or state restore.
 // Missing sampled arrays have zero counts. Candidates keep the full-vocabulary fallback.
 struct llama_sampler_output {

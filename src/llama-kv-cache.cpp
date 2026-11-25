@@ -1993,7 +1993,14 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
         is_full = false;
     }
 
-    GGML_ASSERT(is_full && "seq_cp() is only supported for full KV buffers");
+    if (!is_full) {
+        throw std::runtime_error("seq_cp() is only supported for full KV buffers");
+    }
+    // Check before queuing a copy or changing destination metadata. The server
+    // can abandon prefix reuse and read the prompt if a seal did not complete.
+    if (sj_kvarn.enabled() && sj_kvarn_st[s0].B_pending != sj_kvarn_st[s0].B) {
+        throw std::runtime_error("SJ-KVaRN cache: seq_cp while a seal is pending");
+    }
 
     // enqueue the copy operation - the buffer copy will be performed during the next update
     sc_info.ssrc.push_back(s0);
@@ -2029,7 +2036,6 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
         // the ring/sink rows follow with the stream buffer copy in update(); sealed records are immutable, so
         // the destination shares them (reference counts) instead of copying the body
         const auto & src = sj_kvarn_st[s0];
-        GGML_ASSERT(src.B_pending == src.B && "SJ-KVaRN cache: seq_cp while a seal is pending");
         sj_kvarn_reset_stream(s1);
         auto & dst = sj_kvarn_st[s1];
         dst.B        = src.B;
