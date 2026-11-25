@@ -6629,6 +6629,40 @@ static bool ggml_cuda_graph_rows_reject(const ggml_cgraph * cgraph) {
     return max_rows > 0 && ggml_cuda_graph_batch_rows(cgraph) > max_rows;
 }
 
+// GGML_CUDA_GRAPH_SUPERSEDE=1 (opt-in, default off): see ggml_backend_cuda_context::supersede_cuda_graphs.
+// GGML_CUDA_GRAPH_SUPERSEDE_MS=N (default 500, 0..600000): idle time before an older same-row-shape graph may go.
+static bool ggml_cuda_graph_supersede_on() {
+    static const bool on = [] {
+        const char * s = getenv("GGML_CUDA_GRAPH_SUPERSEDE");
+        return s != nullptr && s[0] == '1' && s[1] == '\0';
+    }();
+    return on;
+}
+static int64_t ggml_cuda_graph_supersede_idle_us() {
+    static const int64_t us = [] {
+        const char * s = getenv("GGML_CUDA_GRAPH_SUPERSEDE_MS");
+        const long long ms = s && s[0] ? atoll(s) : 500;
+        return (int64_t) (ms >= 0 && ms <= 600000 ? ms : 500) * 1000;
+    }();
+    return us;
+}
+// first/last node op + shape, without the node pointer and the node count of ggml_cuda_graph_get_key; never 0
+static uint64_t ggml_cuda_graph_row_sig(const ggml_cgraph * cgraph) {
+    uint64_t sig = 0xcbf29ce484222325ull;
+    auto mix = [&sig](uint64_t v) {
+        sig = (sig ^ v) * 0x100000001b3ull;
+    };
+    const ggml_tensor * f = cgraph->nodes[0];
+    const ggml_tensor * l = cgraph->nodes[cgraph->n_nodes - 1];
+    mix((uint64_t) f->op);
+    mix((uint64_t) l->op);
+    for (int d = 0; d < GGML_MAX_DIMS; d++) {
+        mix((uint64_t) f->ne[d]);
+        mix((uint64_t) l->ne[d]);
+    }
+    return sig ? sig : 1;
+}
+
 // a captured graph hard-codes its shapes, so with one key per split an alternating shape
 // (a speculative verify batch) resets warmup forever. O(1) on purpose: walking nodes undoes the
 // point of a cuda graph. A shape this fails to separate re-captures as before, so it cannot regress.
@@ -17579,6 +17613,15 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
                                 ggml_op_desc(l), l->name,
                                 (long long) l->ne[0], (long long) l->ne[1], (long long) l->ne[2], (long long) l->ne[3],
                                 cuda_ctx->cuda_graphs.size());
+                        }
+                        if (ggml_cuda_graph_supersede_on() && cgraph->n_nodes > 0) {
+                            graph->row_sig = ggml_cuda_graph_row_sig(cgraph);
+                            const size_t n_gone = cuda_ctx->supersede_cuda_graphs(graph, graph->row_sig, ggml_cuda_graph_supersede_idle_us());
+                            if (n_gone > 0 && ggml_cuda_graph_log_on()) {
+                                GGML_LOG_INFO("cuda_graph: supersede key %016llx n_nodes %d rows %lld: %zu older graph(s) with the same row shape erased, cached %zu\n",
+                                    (unsigned long long) graph_key, cgraph->n_nodes, (long long) ggml_cuda_graph_batch_rows(cgraph),
+                                    n_gone, cuda_ctx->cuda_graphs.size());
+                            }
                         }
                         use_cuda_graph = true;
                         cuda_graph_update_required = true;
