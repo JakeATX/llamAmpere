@@ -2,6 +2,7 @@
 #undef NDEBUG
 
 #include "speculative-copy-ctl.h"
+#include "speculative-copy-snap.h"
 #include "speculative-cost-depth.h"
 #include "sampling-hash.h"
 
@@ -464,6 +465,55 @@ static void test_hash_gumbel() {
     assert(rtb::hash_gumbel(1, 2, 3) != rtb::hash_gumbel(1, 3, 3));
 }
 
+// LLAMA_RTB_GDNSNAP policy: who may use it, and the span the one pre-span snapshot serves
+static void test_copy_snap() {
+    typedef rtb::copy_snap cs;
+    // the built-in MTP head alone with one slot, and only with the flag
+    assert( cs::eligible(true,  true,  false, 1));
+    assert(!cs::eligible(false, true,  false, 1));
+    assert(!cs::eligible(true,  false, false, 1));
+    assert(!cs::eligible(true,  true,  true,  1));
+    assert(!cs::eligible(true,  true,  false, 2));
+    // keep-base serves batches of n_rs_seq + 2 .. 2 * (n_rs_seq + 1) rows; the span is the batch minus the sampled token
+    assert(cs::keep_base_span(7) == 15);
+    assert(cs::keep_base_span(2) == 5);
+    assert(cs::keep_base_span(1) == 1); // no keep-base below 3 planes
+    assert(cs::keep_base_span(0) == 0);
+    // load-time clamp
+    assert(cs::clamp_first(32, 7, 0) == 15);
+    assert(cs::clamp_first(8,  7, 0) == 8);
+    assert(cs::clamp_first(32, 7, 24) == 24);
+    assert(cs::clamp_first(16, 7, 24) == 16);
+    assert(cs::clamp_first(0,  7, 0) == 0);
+    assert(cs::clamp_first(32, 0, 0) == 0);
+    // per-round cap: the memory's keep-base rows when it has them, else the snapshots
+    assert(cs::round_cap(7, 16, 0) == 15);
+    assert(cs::round_cap(7, 0,  0) == 7);
+    assert(cs::round_cap(7, 16, 24) == 24);
+    assert(cs::round_cap(7, 0,  4) == 4);
+    for (uint32_t n = 2; n <= 64; ++n) {
+        // a capped span's verify batch (span + 1) is inside the keep-base range of the memory (K < n <= 2K)
+        const uint32_t K = n + 1, rows = 2 * K;
+        const int32_t cap = cs::round_cap(n, rows, 0);
+        assert(cap == cs::keep_base_span(n));
+        assert((uint32_t) cap + 1 <= rows && (uint32_t) cap + 1 > K);
+    }
+#if !defined(_WIN32)
+    unsetenv("LLAMA_RTB_GDNSNAP");
+    unsetenv("LLAMA_RTB_GDNSNAP_SPAN");
+    assert(!cs::requested());
+    assert(cs::span_env() == 0);
+    setenv("LLAMA_RTB_GDNSNAP", "1", 1);
+    setenv("LLAMA_RTB_GDNSNAP_SPAN", "500", 1);
+    assert(cs::requested());
+    assert(cs::span_env() == cs::SPAN_MAX);
+    setenv("LLAMA_RTB_GDNSNAP", "0", 1);
+    assert(!cs::requested());
+    unsetenv("LLAMA_RTB_GDNSNAP");
+    unsetenv("LLAMA_RTB_GDNSNAP_SPAN");
+#endif
+}
+
 int main() {
     setvbuf(stdout, nullptr, _IONBF, 0);
     printf("test-speculative-copy-ctl\n");
@@ -476,6 +526,7 @@ int main() {
     test_cost_depth();
     test_req_depth();
     test_hash_gumbel();
+    test_copy_snap();
     printf("OK\n");
     return 0;
 }

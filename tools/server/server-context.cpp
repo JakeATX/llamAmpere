@@ -31,6 +31,7 @@
 #include "speculative.h"
 #include "speculative-copy.h"
 #include "speculative-copy-ctl.h"
+#include "speculative-copy-snap.h"
 #include "speculative-cost-depth.h"
 #include "preset.h"
 #include "spec-tree.h"
@@ -2824,6 +2825,12 @@ private:
         return true;
     }
 
+    // rounds whose draft may be wider than the recurrent snapshots: copy mode (the lookup tail) and, with
+    // LLAMA_RTB_GDNSNAP, copy-first spans. They share the keep-base plane and the in-place tail rollback.
+    bool spec_copy_wide() const {
+        return params_base.speculative.copy_tail > 0 || params_base.speculative.copy_snap;
+    }
+
     // LLAMA_RTB_COPYCTL: a set value wins (0 = kill switch). Unset, the card preset's value is applied here, before
     // copy-first is resolved; the rest of the profile env lands later in common_init (24ink turns it on).
     static bool server_rtb_copyctl(const common_params & params) {
@@ -2862,18 +2869,36 @@ private:
             // turns copy-first on by default (span cap LLAMA_RTB_COPYCTL_CAP, 32) where auto would leave it off
             const int32_t first_def = server_rtb_copyctl(params)
                     ? rtb::copyctl_cap(common_speculative_copy_params::FIRST_MAX) : 0;
+            // LLAMA_RTB_GDNSNAP=1 (default off, speculative-copy-snap.h): a span may also stand in for the built-in MTP
+            // head (Qwen 27B, 24dense), rolled back with one pre-span snapshot: no n_rs_seq raise, no ingredient replay
+            const bool snap = rtb::copy_snap::eligible(rtb::copy_snap::requested(), mtp, params.speculative.has_dft(),
+                    params.n_parallel);
+            params.speculative.copy_snap = false; // (a resume resolves it again)
             params.speculative.copy_first = common_speculative_copy_params::resolve_first(
-                    params.speculative.copy_first, dspark && params.n_parallel == 1, first_def);
+                    params.speculative.copy_first, (dspark || snap) && params.n_parallel == 1, first_def);
             // INKCOPY gate (HOME 3090 Ti, 4/4, DSpark d4): edit/quote tasks +33% but normal chat not faster (3K +0.2%,
             // 100K -2.4% over 6 seeds), so auto stays off; opt in with --spec-copy-first 32 or LLAMA_SPEC_COPY_FIRST=32
             // an explicit N needs a drafter a span can stand in for, else it would only raise n_rs_seq / outputs
             const bool dflash = params.speculative.has_dft() &&
                     std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) != types.end();
-            if (!dspark && !dflash) {
+            if (!dspark && !dflash && !snap) {
                 params.speculative.copy_first = 0;
             }
             if (params.speculative.has_synth()) {
                 params.speculative.copy_first = 0;
+            }
+            if (snap && params.speculative.copy_first > 0) {
+                // the span cap follows the snapshot, not the other way round: n_rs_seq stays at the drafter's depth
+                params.speculative.copy_snap  = true;
+                params.speculative.copy_first = rtb::copy_snap::clamp_first(params.speculative.copy_first,
+                        params.speculative.need_n_rs_seq(), rtb::copy_snap::span_env());
+                params.speculative.copy_snap  = params.speculative.copy_first > 0;
+                SRV_INF("copy-first snapshot form (LLAMA_RTB_GDNSNAP): %s, span cap = %d, n_rs_seq = %u\n",
+                        params.speculative.copy_snap ? "ENGAGED" : "not engaged", params.speculative.copy_first,
+                        params.speculative.need_n_rs_seq());
+            } else if (rtb::copy_snap::requested()) {
+                SRV_INF("%s", "copy-first snapshot form (LLAMA_RTB_GDNSNAP): not engaged (needs the built-in MTP head alone, "
+                        "one slot, and copy-first on: --spec-copy-first N, LLAMA_SPEC_COPY_FIRST=N or LLAMA_RTB_COPYCTL=1)\n");
             }
             SRV_INF("copy-first: %s (max span = %d)\n", params.speculative.copy_first > 0 ? "on" : "off",
                     params.speculative.copy_first);
@@ -2917,6 +2942,10 @@ private:
             setenv("LLAMA_RS_KEEP_BASE", "1", 0);
         }
 #endif
+        // snapshot-form copy-first: the pre-span snapshot is that same kept plane (an explicit LLAMA_RS_KEEP_BASE wins)
+        if (params.speculative.copy_snap && server_copy_inplace() && std::getenv("LLAMA_RS_KEEP_BASE") == nullptr) {
+            common_set_env("LLAMA_RS_KEEP_BASE", "1");
+        }
         const bool is_resume = sleeping;
         if (!is_resume) {
             params_load = params;
@@ -7356,7 +7385,11 @@ private:
                             // and, on a recurrent/hybrid target, at its snapshots: every span miss rolls back in place
                             int32_t first_cap = std::min(n_draft_max, params_base.speculative.copy_first);
                             if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS) {
-                                first_cap = std::min(first_cap, (int32_t) llama_n_rs_seq(ctx_tgt));
+                                // (snapshot form: up to the batch that keeps its pre-span plane, see spec_copy_wide())
+                                first_cap = std::min(first_cap, !params_base.speculative.copy_snap
+                                        ? (int32_t) llama_n_rs_seq(ctx_tgt)
+                                        : rtb::copy_snap::round_cap(llama_n_rs_seq(ctx_tgt),
+                                                server_copy_inplace() ? llama_n_rs_keep_base() : 0, rtb::copy_snap::span_env()));
                             } else if (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_PART) {
                                 first_cap = 0; // a target that restores a checkpoint per miss: no spans
                             }
@@ -7432,7 +7465,7 @@ private:
                 // copy mode: the memory keeps the pre-round plane of this verify batch (one slot, draft + sampled token
                 // in one ubatch), so a reject deeper than the tail rolls the whole batch back in place and replays
                 const bool keep_base = use_ckpt_tgt && ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS &&
-                    params_base.speculative.copy_tail > 0 && server_copy_inplace() &&
+                    spec_copy_wide() && server_copy_inplace() &&
                     slot.spec_replay_prefix.empty() &&
                     draft.size() + 1 <= llama_n_rs_keep_base();
                 // A draft context (MTP) keeps its own handling: its checkpoint below when it needs one, load_dft on
@@ -9505,7 +9538,7 @@ private:
                 // width, so a reject of up to n_rs_seq tokens is rolled back in place like a narrow draft. Not on a
                 // replay pass (nothing is rejected there) and not when the draft context would need its checkpoint.
                 if (n_rollback > 0 && use_ckpt_tgt && ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS &&
-                        params_base.speculative.copy_tail > 0 && server_copy_inplace() && !slot.spec_is_replay &&
+                        spec_copy_wide() && server_copy_inplace() && !slot.spec_is_replay &&
                         n_rollback + (slot.spec_round_kb ? 1 : 0) <= llama_n_rs_seq(ctx_tgt) &&
                         (slot.ctx_dft == nullptr || ctx_dft_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_RS ||
                          n_draft <= llama_n_rs_seq(slot.ctx_dft))) {
