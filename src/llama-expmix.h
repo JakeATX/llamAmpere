@@ -1,7 +1,8 @@
 #pragma once
 
 // fork (EXPMIX): the experts of a MoE layer stored as two banks, hot and cold, each an ordinary expert tensor of its
-// own (existing) type, plus the expert remap: a map per bank, F32 [n_expert], the expert's slot in that bank or -1.
+// own (existing) type, plus the expert remap: a map per bank, F32 [n_expert], the expert's slot in that bank or -1
+// (blk.N.ffn_exps_hot_map, blk.N.ffn_exps_cold_slot).
 // Every expert is in exactly one bank. The layer runs one MUL_MAT_ID chain per bank on all n_expert_used routes (the
 // routes of the other bank get distinct unused filler slots), then takes each route's output from its own bank:
 // e = e_hot*mask + e_cold*(1 - mask), mask = 1 for hot routes. With finite filler outputs that select is exact, so

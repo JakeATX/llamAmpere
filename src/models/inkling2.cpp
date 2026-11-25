@@ -287,7 +287,7 @@ void llama_model_inkling2::load_arch_tensors(llama_model_loader &) {
         layer.ffn_gate_inp     = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,     "weight", i), {n_embd, n_expert}, 0);
         layer.ffn_exp_probs_b  = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B,  "bias",   i), {n_expert}, TENSOR_NOT_REQUIRED);
         // fork (EXPMIX): a split layer stores its experts as a hot and a cold bank plus the expert maps (llama-expmix.h)
-        if (ml.get_tensor_meta(tn(LLM_TENSOR_FFN_EXPS_COLD_MAP, "weight", i).str().c_str())) {
+        if (ml.get_tensor_meta(tn(LLM_TENSOR_FFN_EXPS_COLD_SLOT, "weight", i).str().c_str())) {
             if (!llama_expmix_enabled()) {
                 throw std::runtime_error(format("inkling2: layer %d has hot/cold expert banks; run it with LLAMA_INK_EXPMIX=1", i));
             }
@@ -297,7 +297,7 @@ void llama_model_inkling2::load_arch_tensors(llama_model_loader &) {
             auto & b = expmix[i];
             const llm_tensor gu[2] = { LLM_TENSOR_FFN_GATE_UP_EXPS_HOT, LLM_TENSOR_FFN_GATE_UP_EXPS_COLD };
             const llm_tensor dn[2] = { LLM_TENSOR_FFN_DOWN_EXPS_HOT,    LLM_TENSOR_FFN_DOWN_EXPS_COLD    };
-            const llm_tensor mp[2] = { LLM_TENSOR_FFN_EXPS_HOT_MAP,     LLM_TENSOR_FFN_EXPS_COLD_MAP     };
+            const llm_tensor mp[2] = { LLM_TENSOR_FFN_EXPS_HOT_MAP,     LLM_TENSOR_FFN_EXPS_COLD_SLOT    };
             for (int s = 0; s < 2; ++s) {
                 const ggml_tensor * meta = ml.get_tensor_meta(tn(dn[s], "weight", i).str().c_str());
                 if (!meta) {

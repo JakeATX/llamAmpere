@@ -648,7 +648,7 @@ enum llm_tensor {
     LLM_TENSOR_FFN_GATE_UP_EXPS_HOT, // fork (EXPMIX)
     LLM_TENSOR_FFN_GATE_UP_EXPS_COLD,
     LLM_TENSOR_FFN_DOWN_EXPS_COLD,
-    LLM_TENSOR_FFN_EXPS_COLD_MAP,
+    LLM_TENSOR_FFN_EXPS_COLD_SLOT, // F32 [n_expert]: slot in the cold bank, -1 if hot (EXPMIX)
     LLM_TENSOR_FFN_EXPS_COLD_MAP, // F32 [n_expert]: expert id used on the cold bank (hot experts -> a cold stand-in)
     LLM_TENSOR_FFN_DOWN_SHEXP,
     LLM_TENSOR_FFN_GATE_SHEXP,
