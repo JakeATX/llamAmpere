@@ -1,6 +1,7 @@
 #include "dense-tc.cuh"
 
 #include <atomic>
+#include <cstdio>
 #include <cstdlib>
 #include <mutex>
 
@@ -170,7 +171,7 @@ bool ggml_cuda_dense_tc_wants(ggml_type type, int64_t ne11) {
     return device >= 0 && device < GGML_CUDA_MAX_DEVICES && g_dense_tc[device].load(std::memory_order_relaxed) == 1;
 }
 
-// [U0] tensor-core unlock rate detection (GGML_CUDA_TC_RATE_PROBE=1, default off): times FP16-in and BF16-in GEMMs
+// [U0] tensor-core unlock rate detection (GGML_CUDA_TC_RATE_PROBE=1, default off; =2 = forced-failure negative control): times FP16-in and BF16-in GEMMs
 // with FP32 accumulate against FP16-in/FP16-accumulate. GeForce GA102 runs FP32-accumulate 16-bit math at half the
 // FP16-accumulate rate; a card switched to full rate shows a ratio near 1. Detection and report only: no kernel
 // choice reads it yet (which paths to flip on a full-rate card is an open decision).
@@ -179,8 +180,9 @@ static std::once_flag   g_tc_rate_once[GGML_CUDA_MAX_DEVICES];
 
 static void tc_rate_detect_impl(int device) {
     const char * e = getenv("GGML_CUDA_TC_RATE_PROBE");
+    const int mode = e ? atoi(e) : 0;   // 1 = probe; 2 = negative control: skip the GEMMs, as if every timing failed
     const int cc = ggml_cuda_info().devices[device].cc;
-    if (!e || atoi(e) == 0 || !GGML_CUDA_CC_IS_NVIDIA(cc) || !fast_bf16_hardware_available(cc)) {
+    if (mode <= 0 || !GGML_CUDA_CC_IS_NVIDIA(cc) || !fast_bf16_hardware_available(cc)) {
         return;
     }
     const dense_tc_probe_cfg cfg[3] = {
@@ -188,15 +190,29 @@ static void tc_rate_detect_impl(int device) {
         { CUDA_R_16BF, CUDA_R_32F, CUBLAS_COMPUTE_32F },   // bf16 in, FP32 accumulate
         { CUDA_R_16F,  CUDA_R_16F, CUBLAS_COMPUTE_16F },   // fp16 in, FP16 accumulate (full rate on every card)
     };
-    float ms[3];
-    dense_tc_probe(device, cfg, 3, ms);
-    const float r16 = (ms[0] > 0.0f && ms[2] > 0.0f) ? ms[0]/ms[2] : -1.0f;
-    const float rbf = (ms[1] > 0.0f && ms[2] > 0.0f) ? ms[1]/ms[2] : -1.0f;
-    const bool  f16_full = r16 > 0.0f && r16 < 1.4f;
-    const bool  bf_full  = rbf > 0.0f && rbf < 1.4f;
+    float ms[3] = { -1.0f, -1.0f, -1.0f };
+    if (mode != 2) {
+        dense_tc_probe(device, cfg, 3, ms);
+    }
+    if (!(ms[0] > 0.0f && ms[1] > 0.0f && ms[2] > 0.0f)) {
+        // a failed timing is no evidence of either rate: stay "not probed" (ggml_cuda_tc_rate_full() == -1)
+        GGML_LOG_INFO("%s: [TC_RATE] ENGAGED device %d (cc %d): probe FAILED (%.3f / %.3f / %.3f ms%s) -> rate unknown\n",
+                __func__, device, cc, ms[0], ms[1], ms[2], mode == 2 ? ", forced by GGML_CUDA_TC_RATE_PROBE=2" : "");
+        return;
+    }
+    const float r16 = ms[0]/ms[2];
+    const float rbf = ms[1]/ms[2];
+    const bool  f16_full = r16 < 1.4f;
+    const bool  bf_full  = rbf < 1.4f;
     g_tc_rate[device] = 1 | (f16_full ? 2 : 0) | (bf_full ? 4 : 0);
-    GGML_LOG_INFO("%s: [TC_RATE] ENGAGED device %d: fp16/f32-acc %.3f ms, bf16/f32-acc %.3f ms, fp16/f16-acc %.3f ms; "
-            "ratios %.2f / %.2f -> fp16 FP32-acc %s, bf16 FP32-acc %s\n", __func__, device, ms[0], ms[1], ms[2], r16, rbf,
+    cudaDeviceProp prop = {};
+    if (cudaGetDeviceProperties(&prop, ggml_cuda_info().devices[device].physical_device) != cudaSuccess) {
+        cudaGetLastError();
+        snprintf(prop.name, sizeof(prop.name), "unknown");
+    }
+    GGML_LOG_INFO("%s: [TC_RATE] ENGAGED device %d (cc %d, %s): fp16/f32-acc %.3f ms, bf16/f32-acc %.3f ms, fp16/f16-acc %.3f ms; "
+            "ratios %.2f / %.2f -> fp16 FP32-acc %s, bf16 FP32-acc %s\n", __func__, device, cc,
+            prop.name, ms[0], ms[1], ms[2], r16, rbf,
             f16_full ? "FULL rate" : "half rate", bf_full ? "FULL rate" : "half rate");
 }
 
