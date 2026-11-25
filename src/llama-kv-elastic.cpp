@@ -192,6 +192,22 @@ bool llama_context::elastic_kv_make_room(size_t bytes) {
         }
         bytes -= kept;
     }
+    // fork (ING-S1, LLAMA_MOE_KVTAIL=1; llama-moe-kvtail.h): the cache's tail slots go first, slot by slot: their experts
+    // fall back to the host copies and their pages are unmapped before the KV maps its own. No bank rebuild, no upload
+    // of the experts that stay, the graphs stay. Nothing droppable (flag unset, not armed, suspended): the paths below.
+    if (moe_cache && !moe_cache->suspended() && moe_cache->kvtail_droppable() > 0) {
+        const int64_t t0    = ggml_time_us();
+        const size_t  size0 = moe_cache->size();
+        synchronize(); // no graph in flight reads a slot that goes
+        const size_t got = moe_cache->kvtail_drop(bytes + (size_t(8) << 20));
+        ink_loan_grown = moe_cache->size() > ink_loan_boot;
+        LLAMA_LOG_WARN("%s: [KVTAIL] MoE cache %.0f -> %.0f MiB: %.0f MiB of tail slots for %.0f MiB of KV records (%.1f ms)\n", __func__,
+                size0/1048576.0, moe_cache->size()/1048576.0, got/1048576.0, bytes/1048576.0, (ggml_time_us() - t0)/1000.0);
+        if (got >= bytes) {
+            return true;
+        }
+        bytes -= got;
+    }
     if (!moe_cache || !ink_loan || moe_cache->size() <= ink_loan_boot) {
         // the boot sizes were fitted with every KV page mapped: only the cache loan or the compute rows grown on the
         // lent pages can be given back
@@ -277,6 +293,20 @@ bool llama_context::elastic_kv_prepare(const llama_batch_ext & batch) {
         if (kv->elastic_fit(n_pos, true)) {
             LLAMA_LOG_WARN("%s: [ELASTICKV] KV records for %u positions: %.0f -> %.0f MiB mapped (the rest goes to the MoE cache)\n",
                     __func__, n_pos, before/1048576.0, kv->elastic_mapped()/1048576.0);
+        }
+        // fork (ING-S1, LLAMA_MOE_KVTAIL=1): the tail slots retired for those pages come back now, empty, within the free
+        // VRAM less the KV margin (a no-op unless slots are retired); the next misses fill them
+        // Only while the cache still holds the loan: once it is back at its boot size the next refill sizes it again.
+        if (moe_cache && ink_loan_grown && !moe_cache->suspended() && moe_cache->kvtail_retired() > 0) {
+            const char * e = getenv("LLAMA_ELASTIC_KV_MARGIN_MIB");
+            const size_t keep = ((size_t) std::max(32l, e && e[0] ? strtol(e, nullptr, 10) : 128l) << 20) + (size_t(64) << 20);
+            const size_t free = elastic_gpu_free(backend_ptrs);
+            const size_t size0 = moe_cache->size();
+            const size_t got = free > keep ? moe_cache->kvtail_grow(free - keep) : 0;
+            if (got > 0) {
+                LLAMA_LOG_WARN("%s: [KVTAIL] MoE cache %.0f -> %.0f MiB: tail slots mapped again, empty (%.0f MiB free before)\n", __func__,
+                        size0/1048576.0, moe_cache->size()/1048576.0, free/1048576.0);
+            }
         }
     }
     return true;

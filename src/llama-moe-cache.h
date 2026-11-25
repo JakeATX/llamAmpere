@@ -72,6 +72,19 @@ public:
     bool   resize(size_t size);
     size_t size() const;
 
+    // fork (ING-S1, LLAMA_MOE_KVTAIL=1, off by default; llama-moe-kvtail.h): expert slots on the unwritten KV tail.
+    // kvtail_arm(): after a grown refill (banks resumed), the slots above what a cache of floor_bytes would have become
+    // tail slots; false with the flag unset or where it cannot work (several devices, plain banks, LLAMA_INK_PLOAN,
+    // ONEGRAPH, trace). kvtail_drop(): retire tail slots and unmap their pages until `bytes` are free (the device is
+    // synchronized first; the experts read as misses afterwards); returns the bytes freed, 0 when not armed or
+    // suspended. kvtail_grow(): map retired slots again within `bytes`, empty; returns the bytes mapped.
+    // The banks, views and graphs stay. resize() ends it. size() counts the live slots only.
+    bool   kvtail_arm(size_t floor_bytes);
+    size_t kvtail_drop(size_t bytes);
+    size_t kvtail_grow(size_t bytes);
+    size_t kvtail_droppable() const; // bytes kvtail_drop() can still free
+    size_t kvtail_retired() const;   // bytes kvtail_grow() could map
+
     // fork (SURGE-PROMPT): whether the scheduler offloads large ops on host weights (cparams.op_offload). Only read by the
     // few-row CPU tier (LLAMA_MOE_CACHE_FEWROW_CPU): with it off, the CPU part of a prompt chunk stays on the CPU.
     void   set_op_offload(bool on);
