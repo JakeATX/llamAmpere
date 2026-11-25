@@ -1166,40 +1166,40 @@ static bool lsa_graph_reusable_set(const llm_graph_input_attn_kv & x, const llam
             llama_lsa_chunk_is_stream(ubatch.pos, ubatch.n_seq_id, ubatch.seq_id, o, n, x.lsa_stream);
 }
 
-static bool lsa_graph_reusable_multi(const llm_graph_input_attn_kv & inp, const llama_ubatch & ubatch, uint32_t n_kv) {
+static bool lsa_graph_reusable_multi(const llm_graph_input_attn_kv & inp, const llama_ubatch & ubatch,
+        const llama_kv_cache_context * mctx) {
     if (!llama_lsa_multi_reuse_on() || ubatch.n_tokens == 0) {
         return false;
     }
     const size_t ns = inp.lsa_streams.size();
     bool ok = true;
     if (ns == 0) {
-        ok = lsa_graph_reusable_set(inp, ubatch, 0, ubatch.n_tokens, (int64_t) n_kv); // one stream in the ubatch
+        ok = lsa_graph_reusable_set(inp, ubatch, 0, ubatch.n_tokens, (int64_t) mctx->get_n_kv()); // one stream in the ubatch
     } else {
-        ok = ubatch.n_tokens % ns == 0 && inp.sj_kvarn_n_kv_streams.size() == ns; // can_reuse compares the lengths themselves
+        // each stream's attended length now, against the length its input set was built for (checked here as well:
+        // can_reuse's own comparison is skipped when the descriptor input is unallocated)
+        const std::vector<uint32_t> cur = mctx->get_sj_kvarn_n_kv_streams();
+        ok = ubatch.n_tokens % ns == 0 && cur.size() == ns;
         const uint32_t T = ubatch.n_tokens/(uint32_t) ns;
         for (size_t s = 0; ok && s < ns; ++s) {
             const auto & x = *inp.lsa_streams[s];
-            ok = x.lsa_sub_s == (int64_t) s && x.lsa_n_kv_s == (int64_t) inp.sj_kvarn_n_kv_streams[s] &&
+            ok = x.lsa_sub_s == (int64_t) s && x.lsa_n_kv_s == (int64_t) cur[s] &&
                     lsa_graph_reusable_set(x, ubatch, (uint32_t) s*T, T, x.lsa_n_kv_s);
         }
     }
     if (ok) {
-        // count for gates: this attention input accepted the kept graph (the other inputs still have their say)
-        static std::atomic<uint64_t> n_kept{0};
-        const uint64_t n = n_kept.fetch_add(1, std::memory_order_relaxed) + 1;
-        if ((n & (n - 1)) == 0) {
-            LLAMA_LOG_WARN("%s: LSA multi-stream graph reuse: %llu ubatches kept their graph (LLAMA_LSA_MULTI_REUSE=%d, %d streams in this one)\n",
-                    __func__, (unsigned long long) n, llama_lsa_cfg().multi_reuse, (int) std::max<size_t>(1, ns));
-        }
+        llama_lsa_multi_reuse_note(1); // this input accepts; llama_context counts the graph if it is really kept
     }
     return ok;
 }
 
-static bool lsa_graph_reusable(const llm_graph_input_attn_kv & inp, const llama_ubatch & ubatch, uint32_t n_kv) {
+static bool lsa_graph_reusable(const llm_graph_input_attn_kv & inp, const llama_ubatch & ubatch,
+        const llama_kv_cache_context * mctx) {
+    const uint32_t n_kv = mctx->get_n_kv();
     if (!inp.lsa_streams.empty() || (inp.lsa_cell_pos && llama_lsa_cfg().multi)) {
         // LLAMA_LSA_MULTI=1: per-stream inputs and caches follow the ubatch's sequences, rebuild (LLAMA_LSA_MULTI_REUSE:
         // keep the graph while they are the same sequences with settled caches)
-        return lsa_graph_reusable_multi(inp, ubatch, n_kv);
+        return lsa_graph_reusable_multi(inp, ubatch, mctx);
     }
     if (inp.lsa_cell_pos == nullptr) {
         return true;
@@ -1227,7 +1227,7 @@ bool llm_graph_input_attn_kv::can_reuse(const llm_graph_params & params) {
         res &= sj_kvarn_n_kv_streams == mctx->get_sj_kvarn_n_kv_streams();
     }
 
-    res &= lsa_graph_reusable(*this, params.ubatch, mctx->get_n_kv());
+    res &= lsa_graph_reusable(*this, params.ubatch, mctx);
 
     return res;
 }
@@ -1840,7 +1840,7 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
         res &= inp_attn->sj_kvarn_n_kv_streams == mctx->get_attn()->get_sj_kvarn_n_kv_streams();
     }
 
-    res &= lsa_graph_reusable(*inp_attn, params.ubatch, mctx->get_attn()->get_n_kv());
+    res &= lsa_graph_reusable(*inp_attn, params.ubatch, mctx->get_attn());
 
     res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
 

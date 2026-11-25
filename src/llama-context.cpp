@@ -6042,6 +6042,7 @@ build_graph:
         }
 
         n_reused++;
+        llama_lsa_multi_reuse_note(2); // LLAMA_LSA_MULTI_REUSE gate count (no-op unless an LSA multi input accepted)
         if (vg_slot > 0 && !(vg_logged_reuse & (1u << vg_slot))) {
             vg_logged_reuse |= 1u << vg_slot;
             vgraph_log_vram("first reuse", vg_slot);
@@ -6049,6 +6050,7 @@ build_graph:
         llama_hostprof::mark("ctx.graph_reused");
     } else {
         LLAMA_HOSTPROF_SCOPE("ctx.graph_build");
+        llama_lsa_multi_reuse_note(0); // an accepting LSA multi input whose graph is rebuilt after all is not counted
         gf_res_prev_active = nullptr;
         res->reset();
 

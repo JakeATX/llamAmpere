@@ -261,6 +261,10 @@ bool llama_lsa_graph_reuse_on();
 // LLAMA_LSA_MULTI_REUSE and a configuration it serves (the rules of llama_lsa_graph_reuse_on; level 2 lifts the
 // resident-slot rule); LLAMA_LSA_GRAPH_REUSE itself is not needed
 bool llama_lsa_multi_reuse_on();
+// gate count of LLAMA_LSA_MULTI_REUSE (this thread). 1: an attention input of the graph being checked accepts the kept
+// graph. 2 / 0: llama_context kept / rebuilt that graph; a kept graph with an accepting input is counted and logged at
+// powers of two ("LSA multi-stream graph reuse: N graphs reused"). No-op unless llama_lsa_multi_reuse_on().
+void llama_lsa_multi_reuse_note(int what);
 // rows [o, o + n) of a ubatch are one sequence each, all of the stream strm, and the first is not position 0
 bool llama_lsa_chunk_is_stream(const int32_t * pos, const int32_t * n_seq_id, int32_t * const * seq_id, uint32_t o, uint32_t n,
         int32_t strm);

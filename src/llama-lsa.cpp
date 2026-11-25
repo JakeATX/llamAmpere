@@ -417,6 +417,26 @@ bool llama_lsa_multi_reuse_on() {
     return on;
 }
 
+void llama_lsa_multi_reuse_note(int what) {
+    static thread_local bool accepted = false;
+    if (what == 1) {
+        accepted = true;
+        return;
+    }
+    if (!accepted) {
+        return;
+    }
+    accepted = false;
+    if (what == 2) {
+        static std::atomic<uint64_t> n_kept{0};
+        const uint64_t n = n_kept.fetch_add(1, std::memory_order_relaxed) + 1;
+        if ((n & (n - 1)) == 0) {
+            LLAMA_LOG_WARN("%s: LSA multi-stream graph reuse: %llu graphs reused (LLAMA_LSA_MULTI_REUSE=%d)\n", __func__,
+                    (unsigned long long) n, llama_lsa_cfg().multi_reuse);
+        }
+    }
+}
+
 bool llama_lsa_chunk_is_stream(const int32_t * pos, const int32_t * n_seq_id, int32_t * const * seq_id, uint32_t o, uint32_t n,
         int32_t strm) {
     if (pos == nullptr || n_seq_id == nullptr || seq_id == nullptr || n == 0 || strm < 0 || pos[o] == 0) {

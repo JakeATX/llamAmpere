@@ -169,6 +169,10 @@ static int exercise(const std::string & dir, const std::string & mode) {
             assert(!llama_lsa_chunk_is_stream(pos, nsi, sid, 3, 3, 6));  // a row shared by two sequences
             assert(!llama_lsa_chunk_is_stream(nullptr, nsi, sid, 0, 3, 4));
             assert(!llama_lsa_chunk_is_stream(pos, nsi, sid, 0, 0, 4));
+            // gate count calls in any order never fault (kept without an accept, accept then rebuilt, accept then kept)
+            llama_lsa_multi_reuse_note(2);
+            llama_lsa_multi_reuse_note(1); llama_lsa_multi_reuse_note(0);
+            llama_lsa_multi_reuse_note(1); llama_lsa_multi_reuse_note(2);
         }
         return 0;
     }
