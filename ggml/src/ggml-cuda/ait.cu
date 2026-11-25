@@ -1585,38 +1585,39 @@ static __device__ __forceinline__ void ait_group_mq(uint4 (&buf)[4][2], const in
             mma_s8(c[0][nb], a[0][0], a[0][1], a[0][2], a[0][3], b.x, b.y);
             mma_s8(c[1][nb], a[1][0], a[1][1], a[1][2], a[1][3], b.x, b.y);
         }
-        return;
-    }
-    uint32_t Lv[4][8];
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const uint32_t R0 = comp(cur0, i), R1 = comp(cur1, i);
-        const uint32_t A = __funnelshift_r(R0, R1, r);
-        uint32_t F1 = A;
-        if constexpr (!ONE) {
-            F1 = __funnelshift_r(A, R1 >> r, 4 * KB);
-        }
-        Lv[i][0] = st1<KB, 0>(A, F1); Lv[i][1] = st1<KB, 1>(A, F1); Lv[i][2] = st1<KB, 2>(A, F1); Lv[i][3] = st1<KB, 3>(A, F1);
-        Lv[i][4] = st1<KB, 4>(A, F1); Lv[i][5] = st1<KB, 5>(A, F1); Lv[i][6] = st1<KB, 6>(A, F1); Lv[i][7] = st1<KB, 7>(A, F1);
-    }
-    uint32_t a[2][4];
-#pragma unroll
-    for (int u = 0; u < 2; ++u) {
+    } else {
+        uint32_t a[2][4];
 #pragma unroll
         for (int hs = 0; hs < 2; ++hs) {
+            uint32_t Lv[2][8];
 #pragma unroll
-            for (int h8 = 0; h8 < 2; ++h8) {
-                const int j = (2 * u + h8) * 2;
-                a[u][2 * hs + h8] = pack4(Lv[2 * hs][j], Lv[2 * hs][j + 1], Lv[2 * hs + 1][j], Lv[2 * hs + 1][j + 1]);
+            for (int r2 = 0; r2 < 2; ++r2) {
+                const int i = 2 * hs + r2;
+                const uint32_t R0 = comp(cur0, i), R1 = comp(cur1, i);
+                const uint32_t A = __funnelshift_r(R0, R1, r);
+                uint32_t F1 = A;
+                if constexpr (!ONE) {
+                    F1 = __funnelshift_r(A, R1 >> r, 4 * KB);
+                }
+                Lv[r2][0] = st1<KB, 0>(A, F1); Lv[r2][1] = st1<KB, 1>(A, F1); Lv[r2][2] = st1<KB, 2>(A, F1); Lv[r2][3] = st1<KB, 3>(A, F1);
+                Lv[r2][4] = st1<KB, 4>(A, F1); Lv[r2][5] = st1<KB, 5>(A, F1); Lv[r2][6] = st1<KB, 6>(A, F1); Lv[r2][7] = st1<KB, 7>(A, F1);
+            }
+#pragma unroll
+            for (int u = 0; u < 2; ++u) {
+#pragma unroll
+                for (int h8 = 0; h8 < 2; ++h8) {
+                    const int j = (2 * u + h8) * 2;
+                    a[u][2 * hs + h8] = pack4(Lv[0][j], Lv[0][j + 1], Lv[1][j], Lv[1][j + 1]);
+                }
             }
         }
-    }
-    const char * bg = bs + G * (NB * 8 * 32);
+        const char * bg = bs + G * (NB * 8 * 32);
 #pragma unroll
-    for (int nb = 0; nb < NB; ++nb) {
-        const uint2 b = *reinterpret_cast<const uint2 *>(bg + nb * 8 * 32);
-        mma_s8(c[0][nb], a[0][0], a[0][1], a[0][2], a[0][3], b.x, b.y);
-        mma_s8(c[1][nb], a[1][0], a[1][1], a[1][2], a[1][3], b.x, b.y);
+        for (int nb = 0; nb < NB; ++nb) {
+            const uint2 b = *reinterpret_cast<const uint2 *>(bg + nb * 8 * 32);
+            mma_s8(c[0][nb], a[0][0], a[0][1], a[0][2], a[0][3], b.x, b.y);
+            mma_s8(c[1][nb], a[1][0], a[1][1], a[1][2], a[1][3], b.x, b.y);
+        }
     }
 }
 
@@ -1649,15 +1650,27 @@ static __global__ void __launch_bounds__(256, 1) k_ait_mmq(const char * __restri
     }
 
     // staging with cp.async (no registers held across the compute): element e = tid + 256 i -> group G = e / (2 TN),
-    // token e % (2 TN) / 2, 16-byte half e % 2; tokens past T are zero-filled (src size 0)
+    // token e % (2 TN) / 2, 16-byte half e % 2; tokens past T are zero-filled (src size 0).
+    // When 256 % (2 * TN) != 0 (e.g. NB = 3, 5, 6, 7), keep the cp.async loop rolled so nvcc does not hoist
+    // NV distinct 64-bit addresses + predicates across the ks loop (which spilled 8-40 B at NB = 6, 7).
     const uint32_t sm0 = (uint32_t) __cvta_generic_to_shared(sm);
     auto issue_slice = [&](int ks, int buf_i) {
+        if constexpr (256 % (2 * TN) == 0) {
 #pragma unroll
-        for (int i = 0; i < NV; ++i) {
-            const int e = threadIdx.x + 256 * i, G = e / (2 * TN), w = e - G * 2 * TN, n = n0 + (w >> 1);
-            const int8_t * src = X + ((int64_t) (16 * ks + G) * T + (n < T ? n : 0)) * 32 + 16 * (w & 1);
-            const uint32_t dst = sm0 + buf_i * SLB + 16 * e;
-            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" :: "r"(dst), "l"(src), "r"(n < T ? 16 : 0));
+            for (int i = 0; i < NV; ++i) {
+                const int e = threadIdx.x + 256 * i, G = e / (2 * TN), w = e - G * 2 * TN, n = n0 + (w >> 1);
+                const int8_t * src = X + ((int64_t) (16 * ks + G) * T + (n < T ? n : 0)) * 32 + 16 * (w & 1);
+                const uint32_t dst = sm0 + buf_i * SLB + 16 * e;
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" :: "r"(dst), "l"(src), "r"(n < T ? 16 : 0));
+            }
+        } else {
+#pragma unroll 1
+            for (int i = 0; i < NV; ++i) {
+                const int e = threadIdx.x + 256 * i, G = e / (2 * TN), w = e - G * 2 * TN, n = n0 + (w >> 1);
+                const int8_t * src = X + ((int64_t) (16 * ks + G) * T + (n < T ? n : 0)) * 32 + 16 * (w & 1);
+                const uint32_t dst = sm0 + buf_i * SLB + 16 * e;
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" :: "r"(dst), "l"(src), "r"(n < T ? 16 : 0));
+            }
         }
         asm volatile("cp.async.commit_group;");
     };
