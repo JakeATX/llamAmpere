@@ -629,6 +629,8 @@ llama_build_and_test(test-model-resolution.cpp  LABEL behavior)
 # the test serves its repos from an httplib server, and the library links it privately
 target_link_libraries(test-model-resolution PRIVATE cpp-httplib)
 llama_build_and_test(test-speculative-adaptive.cpp)
+# LLAMA_INKDEPTH_MU: per-sequence depth controller timing by verify-row share (pure CPU, no model)
+llama_build_and_test(test-inkdepth-mu.cpp)
 llama_build_and_test(test-speculative-copy.cpp)
 llama_build_and_test(test-speculative-copy-ctl.cpp)
 # [DSPINE-V07] lattice walk, verify-length planner, p/q exactness at T=1 (pure CPU, no model)
