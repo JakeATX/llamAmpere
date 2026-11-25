@@ -1369,6 +1369,18 @@ bool moe_cs_start(moe_cs_job * job, const float * x, size_t x_stride, float * ou
     // thread to the second physical core, and so does any single-core affinity of the calling thread; both are
     // skipped. Threads take the highest cores first, away from ggml's own pinned workers (cores 1.. upward).
     std::vector<int> cores = core_leaders();
+    // fork CPUSPLIT88: GGML_MOE_CPU_SPLIT_ALLOWED_ONLY=1 (default off) keeps the pool inside the caller's allowed cpu set
+    // (taskset / cgroup): cores outside it are dropped here, CPULIST entries outside it below, and the thread-count
+    // fallback counts allowed physical cores instead of the whole machine.
+    const bool allowed_only = env_int("GGML_MOE_CPU_SPLIT_ALLOWED_ONLY", 0, 0, 1) != 0;
+#if defined(__linux__)
+    if (allowed_only && have_allowed) {
+        cores.erase(std::remove_if(cores.begin(), cores.end(), [&](int c) {
+            return c < 0 || c >= CPU_SETSIZE || !CPU_ISSET(c, &card_allowed);
+        }), cores.end());
+        fprintf(stderr, "[moe-cpu-split] ALLOWED_ONLY ENGAGED: %zu allowed physical cores\n", cores.size());
+    }
+#endif
     std::vector<int> avail;
     std::string skipped;
     if (!cores.empty()) {
@@ -1471,7 +1483,15 @@ bool moe_cs_start(moe_cs_job * job, const float * x, size_t x_stride, float * ou
         if (!forced.empty()) { avail = forced; skipped = "forced by GGML_MOE_CPU_SPLIT_CPULIST"; }
     }
 #endif
-    const int hw_free = !avail.empty() ? (int) avail.size() : (int) std::max(1u, std::thread::hardware_concurrency() / 2 - 1);
+#if defined(__linux__)
+    if (allowed_only) {
+        avail.erase(std::remove_if(avail.begin(), avail.end(), [&](int c) {
+            return !have_allowed || c < 0 || c >= CPU_SETSIZE || !CPU_ISSET(c, &card_allowed);
+        }), avail.end());
+    }
+#endif
+    int hw_free = !avail.empty() ? (int) avail.size() : (int) std::max(1u, std::thread::hardware_concurrency() / 2 - 1);
+    if (allowed_only && avail.empty() && !cores.empty()) { hw_free = std::max(1, (int) cores.size() - 1); }
     s.threads = env_int("GGML_MOE_CPU_SPLIT_THREADS", hw_free, 1, 64);
     s.own_xq = s.item_barrier && env_int("GGML_MOE_CPU_SPLIT_OWN_XQ", 0, 0, 1) != 0;
     s.flow = s.item_barrier && env_int("GGML_MOE_CPU_SPLIT_FLOW", 0, 0, 1) != 0;
