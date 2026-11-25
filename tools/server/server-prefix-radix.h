@@ -28,6 +28,7 @@ bool server_prefix_radix_enabled();
 bool server_prefix_radix_verify();
 bool   server_prefix_radix_share();
 size_t server_prefix_radix_share_min();
+bool   server_prefix_radix_share_prefix();
 
 // running counts for the "prefix share ENGAGED" log line (server thread only)
 struct server_prefix_radix_counts {

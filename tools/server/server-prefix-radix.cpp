@@ -23,6 +23,13 @@ bool server_prefix_radix_share() {
     return on;
 }
 
+// LLAMA_CACHE_RADIX_SHARE_PREFIX=1 (default off, needs the share): a share that resumes by a cut restores only the
+// shared prefix of the entry (llama_state_seq_set_data_upto), not the whole entry followed by a cut
+bool server_prefix_radix_share_prefix() {
+    static const bool on = server_prefix_radix_share() && radix_env_on("LLAMA_CACHE_RADIX_SHARE_PREFIX");
+    return on;
+}
+
 size_t server_prefix_radix_share_min() {
     static const size_t n = [] () -> size_t {
         const char * e = getenv("LLAMA_CACHE_RADIX_SHARE_MIN");

@@ -864,8 +864,9 @@ struct server_prompt_cache {
     // moves to the young end of the list (evicted last).
     const server_prompt_cache_state * share_pick(const server_tokens & tokens_new, size_t have, size_t min_gain, bool cut_anywhere,
             bool need_dft, int32_t n_ctx_max, const common_prompt_checkpoint *& ckpt, size_t & depth);
+    // pos_end > 0 [RADIX-PFX]: only the attention cells at positions < pos_end are placed (see llama_state_seq_set_data_upto)
     bool share_restore(const server_prompt_cache_state * entry, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot,
-            common_speculative * spec = nullptr);
+            common_speculative * spec = nullptr, llama_pos pos_end = 0);
 
     // write every RAM entry (and the staging area) to the disk tier, oldest first; used at shutdown and
     // before sleeping so that a restarted server finds them. The RAM entries are kept.
@@ -875,7 +876,7 @@ private:
     // move a RAM entry's state into the slot's contexts; clears the entry's data on success
     // keep [RADIX]: the entry keeps its buffers (a shared entry is restored again later)
     bool restore(server_prompt_cache_state & state, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, common_speculative * spec = nullptr,
-            bool keep = false);
+            bool keep = false, llama_pos pos_end = 0);
 
     // drop the oldest RAM entry, spilling it to disk first when the disk tier is enabled
     void evict_front();

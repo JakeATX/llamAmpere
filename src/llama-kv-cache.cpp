@@ -7430,6 +7430,20 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
     }
 }
 
+static thread_local llama_pos g_kv_state_read_pos_end = 0;
+
+llama_pos llama_kv_state_read_pos_end() {
+    return g_kv_state_read_pos_end;
+}
+
+llama_kv_state_read_pos_end_scope::llama_kv_state_read_pos_end_scope(llama_pos pos_end) : prev(g_kv_state_read_pos_end) {
+    g_kv_state_read_pos_end = pos_end;
+}
+
+llama_kv_state_read_pos_end_scope::~llama_kv_state_read_pos_end_scope() {
+    g_kv_state_read_pos_end = prev;
+}
+
 bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, slot_info & sinfo, llama_seq_id dest_seq_id, const slot_info * sinfo_in,
         const std::vector<uint32_t> * layout, uint32_t layout_head, std::vector<bool> * dropped) {
     auto & cells = v_cells[strm];
@@ -7493,6 +7507,32 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
             ubatch.n_seq_id[i] = n_seq_id;
             ubatch.seq_id[i]   = &dest_seq_id;
         }
+
+        // keep the n_keep cells *dropped does not mark, in order (ubatch and exts are rebuilt without the others)
+        const auto compact_dropped = [&](uint32_t n_keep) {
+            const llama_ubatch full = ubatch;
+            const uint32_t n_pos = hparams.n_pos_per_embd();
+            ubatch = balloc.ubatch_reserve(n_keep, 1);
+            ubatch.seq_id_unq[0] = dest_seq_id;
+            for (uint32_t i = 0, k = 0; i < cell_count; ++i) {
+                if ((*dropped)[i]) {
+                    continue;
+                }
+                for (uint32_t d = 0; d < n_pos; ++d) {
+                    ubatch.pos[k + d*n_keep] = full.pos[i + d*cell_count];
+                }
+                ubatch.token[k]    = full.token[i];
+                ubatch.n_seq_id[k] = 1;
+                ubatch.seq_id[k]   = &dest_seq_id;
+                if (!exts.empty()) {
+                    exts[k] = exts[i];
+                }
+                ++k;
+            }
+            if (!exts.empty()) {
+                exts.resize(n_keep);
+            }
+        };
 
         if (sinfo_in) {
             // this cache mirrors another one, so it takes that cache's restored layout rather
@@ -7561,31 +7601,28 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
                         if (n_keep == cell_count) {
                             dropped->clear();
                         } else {
-                            const llama_ubatch full = ubatch;
-                            const uint32_t n_pos = hparams.n_pos_per_embd();
-                            ubatch = balloc.ubatch_reserve(n_keep, 1);
-                            ubatch.seq_id_unq[0] = dest_seq_id;
-                            for (uint32_t i = 0, k = 0; i < cell_count; ++i) {
-                                if ((*dropped)[i]) {
-                                    continue;
-                                }
-                                for (uint32_t d = 0; d < n_pos; ++d) {
-                                    ubatch.pos[k + d*n_keep] = full.pos[i + d*cell_count];
-                                }
-                                ubatch.token[k]    = full.token[i];
-                                ubatch.n_seq_id[k] = 1;
-                                ubatch.seq_id[k]   = &dest_seq_id;
-                                if (!exts.empty()) {
-                                    exts[k] = exts[i];
-                                }
-                                ++k;
-                            }
-                            if (!exts.empty()) {
-                                exts.resize(n_keep);
-                            }
+                            compact_dropped(n_keep);
                             LLAMA_LOG_INFO("%s: %u of %u saved cells are outside the attention window and are not restored\n",
                                     __func__, cell_count - n_keep, cell_count);
                         }
+                    }
+                }
+                // [RADIX-PFX] llama_state_seq_set_data_upto: cells at or past the read end are not placed (their rows
+                // are read and discarded). Only for a plain single-sequence read that no other cache mirrors.
+                const llama_pos pos_end = llama_kv_state_read_pos_end();
+                if (pos_end > 0 && layout == nullptr && dropped != nullptr && dropped->empty()) {
+                    dropped->assign(cell_count, false);
+                    uint32_t n_keep = 0;
+                    for (uint32_t i = 0; i < cell_count; ++i) {
+                        (*dropped)[i] = ubatch.pos[i] >= pos_end;
+                        n_keep += (*dropped)[i] ? 0 : 1;
+                    }
+                    if (n_keep == cell_count || n_keep == 0) {
+                        dropped->clear(); // nothing past the end, or nothing before it: the whole state as before
+                    } else {
+                        compact_dropped(n_keep);
+                        LLAMA_LOG_DEBUG("%s: %u of %u saved cells are at or past the read end %d and are not restored\n",
+                                __func__, cell_count - n_keep, cell_count, (int) pos_end);
                     }
                 }
                 sinfo = find_slot(ubatch, false);

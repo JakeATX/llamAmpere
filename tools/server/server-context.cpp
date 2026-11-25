@@ -1389,9 +1389,9 @@ struct server_slot {
     }
 
     // [RADIX] LLAMA_CACHE_RADIX_SHARE=1: a copy of a RAM cache entry's state into this slot (the entry stays cached)
-    bool prompt_share(server_prompt_cache & prompt_cache, const server_prompt_cache_state * entry) {
+    bool prompt_share(server_prompt_cache & prompt_cache, const server_prompt_cache_state * entry, llama_pos pos_end = 0) {
         loop_guard = {};
-        return prompt_cache.share_restore(entry, ctx_tgt, ctx_dft, id, spec);
+        return prompt_cache.share_restore(entry, ctx_tgt, ctx_dft, id, spec, pos_end);
     }
 
     void prompt_clear() {
@@ -3330,9 +3330,10 @@ private:
                     server_prefix_xfer_ckpts());
         }
         if (server_prefix_radix_enabled()) { // [RADIX]
-            SRV_INF("prompt cache radix: ON (LLAMA_CACHE_RADIX=1, verify %s, cross-chat share %s, min gain %zu tokens)\n",
+            SRV_INF("prompt cache radix: ON (LLAMA_CACHE_RADIX=1, verify %s, cross-chat share %s, min gain %zu tokens%s)\n",
                     server_prefix_radix_verify() ? "yes" : "no",
-                    !server_prefix_radix_share() ? "no" : params_base.slot_ctx.empty() ? "yes" : "inactive (--slot-ctx)", server_prefix_radix_share_min());
+                    !server_prefix_radix_share() ? "no" : params_base.slot_ctx.empty() ? "yes" : "inactive (--slot-ctx)", server_prefix_radix_share_min(),
+                    server_prefix_radix_share_prefix() ? ", prefix-only restore" : "");
         }
         if (server_prefix_borrow_enabled()) { // [S2-BORROW]
             const char * why = borrow_prefix_blocked();
@@ -4468,13 +4469,29 @@ private:
             if (checkpoint) {
                 shared.checkpoints.push_back(*checkpoint);
             }
+            // [RADIX-PFX] LLAMA_CACHE_RADIX_SHARE_PREFIX=1: a share that resumes by a cut places only the cells below
+            // the resume point. The slot keeps the entry's whole token list unless BOTH contexts really stopped there
+            // (an SJ-KVaRN, recurrent or mirrored cache restores whole; then the usual cut follows, as without the flag)
+            const llama_pos pos_end = server_prefix_radix_share_prefix() && checkpoint == nullptr ? (llama_pos) depth : 0;
             receiver.eval_cache_restored = false;
             receiver.prompt_clear();
-            if (!receiver.prompt_share(*prompt_cache, entry)) {
+            if (!receiver.prompt_share(*prompt_cache, entry, pos_end)) {
                 throw std::runtime_error("cannot restore the cached state");
             }
             receiver.prompt = std::move(shared);
             receiver.lora   = requested_lora;
+            if (pos_end > 0) {
+                const bool lim_tgt = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), receiver.id) < pos_end;
+                const bool lim_dft = ctx_dft ? llama_memory_seq_pos_max(llama_get_memory(ctx_dft), receiver.id) < pos_end : lim_tgt;
+                if (lim_tgt != lim_dft) {
+                    // the slot's tokens would no longer describe both contexts: give up (full read)
+                    throw std::runtime_error("only one context stopped at the resume point");
+                }
+                if (lim_tgt) {
+                    receiver.prompt.tokens.keep_first(depth);
+                    SLT_INF(receiver, "prefix share prefix-only restore ENGAGED: %zu of %zu cached tokens placed\n", depth, n_entry);
+                }
+            }
             counts.engaged += 1;
             counts.tokens  += depth;
             SLT_INF(receiver, "prefix share ENGAGED: resume at %zu tokens from a cached prompt of %zu tokens (%s; slot had %zu; state copy %.1f MiB in %.1f ms; total %llu shares, %llu tokens, %llu failed)\n",

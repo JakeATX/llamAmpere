@@ -2034,7 +2034,12 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
 }
 
 bool server_prompt_cache::restore(server_prompt_cache_state & state, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, common_speculative * spec,
-        bool keep) {
+        bool keep, llama_pos pos_end) {
+    // [RADIX-PFX] pos_end > 0: place only the cells below pos_end (0 = the plain restore)
+    const auto set_data = [pos_end](llama_context * ctx, const std::vector<uint8_t> & data, int32_t seq) {
+        return pos_end > 0 ? llama_state_seq_set_data_upto(ctx, data.data(), data.size(), seq, 0, pos_end)
+                           : llama_state_seq_set_data_ext(ctx, data.data(), data.size(), seq, 0);
+    };
     if (!common_speculative_restore_state(spec, id_slot, state.data.spec)) {
         SRV_WRN("%s", "failed to restore speculative prompt state\n");
         return false;
@@ -2043,7 +2048,7 @@ bool server_prompt_cache::restore(server_prompt_cache_state & state, llama_conte
         auto & data = state.data.main;
 
         const size_t size = data.size();
-        const size_t n = llama_state_seq_set_data_ext(ctx_tgt, data.data(), size, id_slot, 0);
+        const size_t n = set_data(ctx_tgt, data, id_slot);
         if (n != size) {
             SRV_ERR("failed to restore state with size %zu\n", size);
 
@@ -2062,7 +2067,7 @@ bool server_prompt_cache::restore(server_prompt_cache_state & state, llama_conte
             GGML_ASSERT(ctx_dft);
 
             const size_t size = data.size();
-            const size_t n = llama_state_seq_set_data_ext(ctx_dft, data.data(), size, id_slot, 0);
+            const size_t n = set_data(ctx_dft, data, id_slot);
             if (n != size) {
                 SRV_WRN("failed to restore state with size %zu\n", size);
 
@@ -2362,12 +2367,12 @@ const server_prompt_cache_state * server_prompt_cache::share_pick(const server_t
 }
 
 bool server_prompt_cache::share_restore(const server_prompt_cache_state * entry, llama_context * ctx_tgt, llama_context * ctx_dft,
-        int32_t id_slot, common_speculative * spec) {
+        int32_t id_slot, common_speculative * spec, llama_pos pos_end) {
     for (auto it = states.begin(); it != states.end(); ++it) {
         if (&*it != entry) {
             continue;
         }
-        if (!restore(*it, ctx_tgt, ctx_dft, id_slot, spec, true)) {
+        if (!restore(*it, ctx_tgt, ctx_dft, id_slot, spec, true, pos_end)) {
             return false;
         }
         states.splice(states.end(), states, it); // in use again: the oldest entry is evicted first
