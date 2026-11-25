@@ -1076,7 +1076,15 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         int32_t      patched_n   = 0;
     };
     mutable prestage_state prestage;
-    uint64_t n_prestage_armed = 0, n_prestage_patched = 0;
+    // rounds: armed = placeholders handed out; patched = the hook wrote every row; partial = it stopped at a row (rest
+    // stay placeholders); mismatch = it fired on a batch that is not the armed draft; dropped = it never fired
+    mutable uint64_t n_prestage_armed = 0, n_prestage_patched = 0, n_prestage_partial = 0, n_prestage_mismatch = 0, n_prestage_dropped = 0;
+
+    void prestage_log_counts() const {
+        LOG_INF("verify prestage COUNTS: armed %llu patched %llu partial %llu mismatch %llu dropped %llu\n",
+                (unsigned long long) n_prestage_armed, (unsigned long long) n_prestage_patched, (unsigned long long) n_prestage_partial,
+                (unsigned long long) n_prestage_mismatch, (unsigned long long) n_prestage_dropped);
+    }
 
     bool    is_dflash2     = false;
     bool    is_mrope       = false;
@@ -1453,6 +1461,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
     ~common_speculative_impl_draft_dflash() override {
         flush_pending_rnn();
+        if (n_prestage_armed > 0) {
+            prestage_log_counts();
+        }
         if (aw_on) {
             LOG_INF("DSpine adaptive width: rounds at %d / %d tokens: %llu / %llu, %llu switches\n", aw_lo, params.n_max,
                     (unsigned long long) aw_rounds[0], (unsigned long long) aw_rounds[1], (unsigned long long) aw_switch);
@@ -1489,6 +1500,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             return;
         }
         prestage.active = false;
+        n_prestage_dropped++;
         if (this->params.ctx_tgt) {
             llama_set_verify_prestage(this->params.ctx_tgt, nullptr, nullptr);
         }
@@ -1517,6 +1529,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             match = tokens[i] == ps.id_last && (*ps.result)[i - 1] == ps.id_last;
         }
         if (!match) {
+            n_prestage_mismatch++;
             return false; // the caller changed the draft: its rows stay placeholders
         }
         const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(this->params.ctx_tgt)));
@@ -1558,12 +1571,17 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             tokens[i] = id;
             n_set = i;
         }
+        if (n_set < k) {
+            n_prestage_partial++;
+        }
         if (n_set == 0) {
             return false;
         }
         ps.patched_seq = ps.seq;
         ps.patched_n   = k;
-        n_prestage_patched++;
+        if (n_set == k) {
+            n_prestage_patched++;
+        }
         return true;
     }
 
@@ -2078,6 +2096,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     prestage.result_q = dp.result_q;
                     prestage.patched_seq = -1;
                     prestage.patched_n   = 0;
+                    if (n_prestage_armed > 0 && n_prestage_armed % 256 == 0) {
+                        prestage_log_counts();
+                    }
                     if (n_prestage_armed++ == 0) {
                         LOG_INF("%s: verify prestage ENGAGED (LLAMA_SPEC_VERIFY_PRESTAGE=1): the target prepares the verify batch while the draft runs\n", __func__);
                     }

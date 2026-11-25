@@ -7357,7 +7357,8 @@ private:
                         common_speculative_get_draft_params(spec.get(), slot.id).prestage =
                             common_speculative_verify_prestage_enabled() && slots.size() == 1 && draft_budget[slot.id] < 0 &&
                             spec_tree_n == 0 && slot.spec_replay_prefix.empty() && !slot.prompt.tokens.has_mtmd &&
-                            params_base.speculative.copy_tail <= 0;
+                            params_base.speculative.copy_tail <= 0 &&
+                            !params_base.speculative.draft.sj_kvarn; // plain drafter KV: its seq_rm during the draft is bookkeeping only
                         if (draft_budget[slot.id] >= 0) {
                             common_speculative_get_draft_params(spec.get(), slot.id).n_min =
                                 std::min(params_base.speculative.draft.n_min, n_draft_req);
