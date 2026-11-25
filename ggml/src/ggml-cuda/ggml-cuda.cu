@@ -104,6 +104,7 @@ static void ggml_cuda_q8p_to_blocks(const ggml_tensor * t) {
 #include "ggml-cuda/gffn-p9.cuh"
 #include "ggml-cuda/nk-pf-mm.cuh"
 #include "ggml-cuda/nvfp4moe.cuh"
+#include "ggml-cuda/nvfp4-planar.cuh"
 #include "ggml-cuda/inkreltab.cuh"
 #include "ggml-cuda/inkreltab2.cuh"
 #include "ggml-cuda/inkprep.cuh"
@@ -1522,6 +1523,7 @@ struct ggml_backend_cuda_buffer_context {
 };
 
 static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
+    ggml_cuda_nvfp4_planar_on_buffer_free(buffer);
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
     delete ctx;
 }
@@ -1591,6 +1593,7 @@ static enum ggml_status ggml_backend_cuda_buffer_init_tensor(ggml_backend_buffer
     if (tensor->view_src != NULL) {
         assert(tensor->view_src->buffer->buft == buffer->buft);
         ggml_backend_cuda_buffer_tq_view_follow_base(ctx, tensor);
+        ggml_cuda_nvfp4_planar_on_view(tensor);
         return GGML_STATUS_SUCCESS;
     }
 
@@ -1613,6 +1616,7 @@ static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer,
 
     ggml_cuda_set_device(ctx->device);
     ggml_cuda_q8p_to_blocks(tensor);
+    ggml_cuda_nvfp4_planar_ensure_blocks(tensor);
     CUDA_CHECK(cudaMemsetAsync((char *) tensor->data + offset, value, size, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
@@ -1635,6 +1639,7 @@ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
 
     ggml_cuda_set_device(ctx->device);
     ggml_cuda_q8p_to_blocks(tensor);
+    ggml_cuda_nvfp4_planar_ensure_blocks(tensor);
     // TQ4_1S → q8_0 load-time conversion (default on, GGML_TQ_NATIVE=1 disables). Skipped for views
     // and for bases that already have a view (see ggml_backend_cuda_buffer_tq_view_follow_base).
     if (ggml_tq_convert_q8() && tensor->type == GGML_TYPE_TQ4_1S && offset == 0 && size == ggml_nbytes(tensor) &&
@@ -1673,6 +1678,7 @@ static void ggml_backend_cuda_buffer_get_tensor(ggml_backend_buffer_t buffer, co
 
     ggml_cuda_set_device(ctx->device);
     ggml_cuda_q8p_to_blocks(tensor);
+    ggml_cuda_nvfp4_planar_ensure_blocks(tensor);
     CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
@@ -1683,6 +1689,7 @@ static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
 
     ggml_cuda_set_device(ctx->device);
     ggml_cuda_q8p_to_blocks(tensor);
+    ggml_cuda_nvfp4_planar_ensure_blocks(tensor);
     CUDA_CHECK(ggml_cuda_memcpy_h2d_2d_async(
         (char *) tensor->data + offset, stride_tensor, data, stride_data, size, n_copies, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
@@ -1694,6 +1701,7 @@ static void ggml_backend_cuda_buffer_get_tensor_2d(ggml_backend_buffer_t buffer,
 
     ggml_cuda_set_device(ctx->device);
     ggml_cuda_q8p_to_blocks(tensor);
+    ggml_cuda_nvfp4_planar_ensure_blocks(tensor);
     CUDA_CHECK(cudaMemcpy2DAsync(
         data, stride_data, (const char *) tensor->data + offset, stride_tensor, size, n_copies, cudaMemcpyDeviceToHost, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
@@ -1706,6 +1714,7 @@ static void ggml_backend_cuda_buffer_set_tensor_n(ggml_backend_buffer_t buffer, 
 
     for (size_t i = 0; i < n_tensors; i++) {
         ggml_cuda_q8p_to_blocks(tensors[i]);
+        ggml_cuda_nvfp4_planar_ensure_blocks(tensors[i]);
         if (sizes[i] == 0) {
             continue;
         }
@@ -1724,6 +1733,11 @@ static void ggml_backend_cuda_buffer_get_tensor_n(ggml_backend_buffer_t buffer, 
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+    if (ggml_cuda_nvfp4_planar_active()) {
+        for (size_t i = 0; i < n_tensors; i++) {
+            ggml_cuda_nvfp4_planar_ensure_blocks(tensors[i]);
+        }
+    }
 
     if (!ggml_cuda_pinned_memory_disabled() &&
             ggml_cuda_get_tensor_n(ctx->device, tensors, data, offsets, sizes, n_tensors)) {
@@ -1749,6 +1763,8 @@ static void ggml_backend_cuda_buffer_get_tensor_n(ggml_backend_buffer_t buffer, 
 static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * src, ggml_tensor * dst) {
     ggml_cuda_q8p_to_blocks(src);
     ggml_cuda_q8p_to_blocks(dst);
+    ggml_cuda_nvfp4_planar_ensure_blocks(src);
+    ggml_cuda_nvfp4_planar_ensure_blocks(dst);
     if (ggml_backend_buffer_is_cuda(src->buffer)) {
         ggml_backend_cuda_buffer_context * src_ctx = (ggml_backend_cuda_buffer_context *)src->buffer->context;
         ggml_backend_cuda_buffer_context * dst_ctx = (ggml_backend_cuda_buffer_context *)dst->buffer->context;
@@ -1800,6 +1816,12 @@ static bool ggml_backend_cuda_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer, 
 #endif
 
     ggml_cuda_set_device(dst_ctx->device);
+    if (ggml_cuda_nvfp4_planar_active()) {
+        for (size_t i = 0; i < n_tensors; i++) {
+            ggml_cuda_nvfp4_planar_ensure_blocks(srcs[i]);
+            ggml_cuda_nvfp4_planar_ensure_blocks(dsts[i]);
+        }
+    }
 
     for (size_t i = 0; i < n_tensors; i++) {
         ggml_backend_buffer_t src_buf = srcs[i]->view_src ? srcs[i]->view_src->buffer : srcs[i]->buffer;
@@ -1827,6 +1849,7 @@ static void ggml_backend_cuda_buffer_clear(ggml_backend_buffer_t buffer, uint8_t
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+    ggml_cuda_nvfp4_planar_on_buffer_clear(buffer);
     if (ctx->elastic != nullptr) {
         ggml_cuda_elastic_clear(ctx->elastic, value); // unmapped pages take the value when they are mapped
         return;
@@ -4483,6 +4506,9 @@ static ggml_cuda_mm_route ggml_cuda_mul_mat_route(const ggml_tensor * src0, cons
 }
 
 static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0_, const ggml_tensor * src1_, ggml_tensor * dst) {
+    if (ggml_cuda_nvfp4_planar_active() && (ggml_cuda_nvfp4_planar_any(src0_) || ggml_cuda_nvfp4_planar_any(src1_))) {
+        GGML_ABORT("%s: planar NVFP4 tensor reached unhooked mul_mat (%s)", __func__, src0_->name);
+    }
     if (ggml_cuda_q8p_is(src0_)) {
         // [INKDENSE Q8P] decode: planar matvec; larger batches: unpack to Q8_0 blocks in the pool and take the usual path
         if (dst->src[0] == src0_ && dst->src[1] == src1_ && ggml_cuda_q8p_mmv(ctx, &dst, 1)) {
@@ -4888,6 +4914,10 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const ggml_tensor * src1 = dst->src[1];
     const ggml_tensor * ids  = dst->src[2];
 
+    if (ggml_cuda_nvfp4_planar_active() && (ggml_cuda_nvfp4_planar_any(src0) || ggml_cuda_nvfp4_planar_any(src1))) {
+        GGML_ABORT("%s: planar NVFP4 tensor reached unhooked mul_mat_id (%s)", __func__, src0->name);
+    }
+
     GGML_ASSERT(src1->type == GGML_TYPE_F32);
     GGML_ASSERT(dst->type  == GGML_TYPE_F32);
 
@@ -5148,6 +5178,16 @@ static bool ggml_cuda_kv_stream_staged_set_rows_range(
 }
 
 static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
+    if (ggml_cuda_nvfp4_planar_active()) {
+        if (ggml_cuda_nvfp4_planar_any(dst)) {
+            GGML_ABORT("%s: planar NVFP4 dst reached unhooked op %s (%s)", __func__, ggml_op_name(dst->op), dst->name);
+        }
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            if (dst->src[s] != nullptr && ggml_cuda_nvfp4_planar_any(dst->src[s])) {
+                GGML_ABORT("%s: planar NVFP4 src[%d] reached unhooked op %s (%s)", __func__, s, ggml_op_name(dst->op), dst->src[s]->name);
+            }
+        }
+    }
     if (ggml_cuda_moe_skipmass_supports(dst)) { return ggml_cuda_moe_skipmass_compute(ctx, dst); }
     // [HEAD2] LLAMA_HEAD2 (default off): the relaid-out output head
     if (ggml_cuda_head2_active() && ggml_cuda_head2_forward(ctx, dst)) {
@@ -5623,6 +5663,7 @@ static const char * ggml_backend_cuda_get_name(ggml_backend_t backend) {
 static void ggml_backend_cuda_free(ggml_backend_t backend) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
 
+    ggml_cuda_nvfp4_planar_on_ctx_free(cuda_ctx);
     delete cuda_ctx;
     delete backend;
 }
@@ -5635,6 +5676,7 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
         static_cast<ggml_backend_cuda_buffer_context *>(buf->context)->device == cuda_ctx->device &&
         "unsupported buffer type");
     ggml_cuda_q8p_to_blocks(tensor);
+    ggml_cuda_nvfp4_planar_ensure_blocks(tensor);
 
     CUDA_CHECK(ggml_cuda_memcpy_h2d_async((char *) tensor->data + offset, data, size, cuda_ctx->stream()));
 }
@@ -5647,6 +5689,7 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
         static_cast<ggml_backend_cuda_buffer_context *>(buf->context)->device == cuda_ctx->device &&
         "unsupported buffer type");
     ggml_cuda_q8p_to_blocks(tensor);
+    ggml_cuda_nvfp4_planar_ensure_blocks(tensor);
 
     CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
 }
@@ -5660,6 +5703,7 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
         static_cast<ggml_backend_cuda_buffer_context *>(buf->context)->device == cuda_ctx->device &&
         "unsupported buffer type");
     ggml_cuda_q8p_to_blocks(tensor);
+    ggml_cuda_nvfp4_planar_ensure_blocks(tensor);
 
     CUDA_CHECK(ggml_cuda_memcpy_h2d_2d_async(
         (char *) tensor->data + offset, stride_tensor, data, stride_data, size, n_copies, cuda_ctx->stream()));
@@ -5674,6 +5718,7 @@ static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const 
         static_cast<ggml_backend_cuda_buffer_context *>(buf->context)->device == cuda_ctx->device &&
         "unsupported buffer type");
     ggml_cuda_q8p_to_blocks(tensor);
+    ggml_cuda_nvfp4_planar_ensure_blocks(tensor);
 
     CUDA_CHECK(cudaMemcpy2DAsync(
         data, stride_data, (const char *) tensor->data + offset, stride_tensor, size, n_copies, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
@@ -5682,6 +5727,9 @@ static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const 
 static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_backend_t backend_dst, const ggml_tensor * src, ggml_tensor * dst) {
     if (ggml_cuda_q8p_any(src) || ggml_cuda_q8p_any(dst)) {
         return false;   // [INKDENSE Q8P] the scheduler falls back to the synchronous copy, which converts
+    }
+    if (ggml_cuda_nvfp4_planar_any(src) || ggml_cuda_nvfp4_planar_any(dst)) {
+        return false;   // fall back to synchronous copy, which restores native block_nvfp4 first
     }
     ggml_backend_buffer_t buf_src = src->view_src ? src->view_src->buffer : src->buffer;
     ggml_backend_buffer_t buf_dst = dst->view_src ? dst->view_src->buffer : dst->buffer;
@@ -6174,6 +6222,9 @@ static void ggml_backend_cuda_upload_flush(ggml_backend_t backend) {
 static bool ggml_backend_cuda_upload_host_small(ggml_backend_t backend, const void * src, ggml_tensor * dst, size_t size) {
     if (!backend || !ggml_backend_is_cuda(backend) || !src || !dst || !dst->data || size == 0 ||
             size > ggml_cuda_upload_ring::RING_BYTES / 8) {
+        return false;
+    }
+    if (ggml_cuda_nvfp4_planar_any(dst)) {
         return false;
     }
     auto * ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
@@ -6691,6 +6742,15 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
             res = true;
         }
     }
+    bool nvfp4p_changed = false;
+    if (ggml_cuda_nvfp4_planar_enabled()) {
+        const uint64_t nvfp4p_gen = ggml_cuda_nvfp4_planar_generation();
+        if (graph->nvfp4p_generation != nvfp4p_gen) {
+            graph->nvfp4p_generation = nvfp4p_gen;
+            nvfp4p_changed = true;
+            res = true;
+        }
+    }
     // J3 scratch moved (generation bump): every graph holding the old pointers re-captures, including one reused by uid
     bool lsa_j3_changed = false;
     if (ggml_cuda_lsa_j3_graphs()) {
@@ -6733,7 +6793,7 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
         }
     }
 
-    if (!moe_cache_changed && !lsa_j3_changed && !q8p_changed && cgraph->uid != 0 &&
+    if (!moe_cache_changed && !lsa_j3_changed && !q8p_changed && !nvfp4p_changed && cgraph->uid != 0 &&
         cgraph->uid == graph->uid &&
         kv_stream_generation == previous_kv_stream_generation) {
         GGML_LOG_DEBUG("CUDA Graph id %zu reused\n", cgraph->uid);
@@ -12137,7 +12197,15 @@ static int ggml_cuda_try_fuse_gffn_p9(ggml_backend_cuda_context * ctx, ggml_cgra
     return last - i;
 }
 
-static int ggml_cuda_try_fuse_ink_nvfp4moe(ggml_backend_cuda_context * ctx, ggml_cgraph * cgraph, int i) {
+struct ink_nvfp4p_plan_match {
+    const ggml_tensor * w_gu   = nullptr;
+    const ggml_tensor * w_dn   = nullptr;
+    int                 gu_idx = -1;
+    int                 dn_idx = -1;
+};
+
+static int ggml_cuda_try_fuse_ink_nvfp4moe_impl(
+        ggml_backend_cuda_context * ctx, ggml_cgraph * cgraph, int i, ink_nvfp4p_plan_match * dry_out) {
     ggml_tensor * gu = cgraph->nodes[i];
     if (gu->op != GGML_OP_MUL_MAT_ID) {
         return 0;
@@ -12226,6 +12294,7 @@ static int ggml_cuda_try_fuse_ink_nvfp4moe(ggml_backend_cuda_context * ctx, ggml
     if (j >= cgraph->n_nodes) {
         return 0;
     }
+    const int dn_idx = j;
     ggml_tensor * dn = cgraph->nodes[j];
     const ggml_tensor * w_dn = dn->src[0];
     const size_t dn_row_bytes = is_q8_0 ? (size_t) (F/QK8_0)*sizeof(block_q8_0) : (size_t) (F/64)*36;
@@ -12296,10 +12365,24 @@ static int ggml_cuda_try_fuse_ink_nvfp4moe(ggml_backend_cuda_context * ctx, ggml
         P.K = (int) K; P.F = (int) F; P.n_used = (int) n_used; P.T = (int) T; P.write_sum = 0;
         P.actf = (float *) act->data; P.acth = (half2 *) act->data; P.f32act = (!is_q8_0 && T == 1) ? ggml_cuda_nvfp4moe_f32act() : 0;
         if (P.f32act == 1 && (uintptr_t) x->data % 16 != 0) { P.f32act = 0; }  // gu1f reads x as float4
+        if (dry_out) {
+            if (!is_q8_0 && !ctx->scratch_borrowed && P.f32act == 0 && T <= NVFP4MT_SPLIT_MAX_TOK &&
+                    ggml_cuda_nvfp4_planar_shape_ok(w_gu) && ggml_cuda_nvfp4_planar_shape_ok(w_dn)) {
+                dry_out->w_gu   = w_gu;
+                dry_out->w_dn   = w_dn;
+                dry_out->gu_idx = i;
+                dry_out->dn_idx = dn_idx;
+                return last - i;
+            }
+            return 0;
+        }
         if (is_q8_0) {
             if (!ggml_cuda_nk_q8_0_tc_launch(P, ctx->stream())) {
                 return 0;
             }
+        } else if (!ctx->scratch_borrowed && P.f32act == 0 && T <= NVFP4MT_SPLIT_MAX_TOK && ggml_cuda_nvfp4_planar_enabled() &&
+                ggml_cuda_nvfp4_planar_is(w_gu) && ggml_cuda_nvfp4_planar_is(w_dn)) {
+            ggml_cuda_nvfp4_planar_moe_launch(*ctx, P);
         } else {
             ggml_cuda_nvfp4moe_launch(P, ctx->stream());
         }
@@ -12367,21 +12450,42 @@ static int ggml_cuda_try_fuse_ink_nvfp4moe(ggml_backend_cuda_context * ctx, ggml
     P.K = (int) K; P.F = (int) F; P.n_used = (int) n_used; P.T = (int) T; P.write_sum = is_q8_0 ? 0 : 1;
     P.actf = (float *) act->data; P.acth = (half2 *) act->data; P.f32act = (!is_q8_0 && T == 1) ? ggml_cuda_nvfp4moe_f32act() : 0;
     if (P.f32act == 1 && (uintptr_t) x->data % 16 != 0) { P.f32act = 0; }  // gu1f reads x as float4
+    if (dry_out) {
+        if (!is_q8_0 && !ctx->scratch_borrowed && P.f32act == 0 && T <= NVFP4MT_SPLIT_MAX_TOK &&
+                ggml_cuda_nvfp4_planar_shape_ok(w_gu) && ggml_cuda_nvfp4_planar_shape_ok(w_dn)) {
+            dry_out->w_gu   = w_gu;
+            dry_out->w_dn   = w_dn;
+            dry_out->gu_idx = i;
+            dry_out->dn_idx = dn_idx;
+            return last - i;
+        }
+        return 0;
+    }
+    const bool use_planar = !is_q8_0 && !ctx->scratch_borrowed && P.f32act == 0 && T <= NVFP4MT_SPLIT_MAX_TOK &&
+        ggml_cuda_nvfp4_planar_enabled() &&
+        ggml_cuda_nvfp4_planar_is(w_gu) && ggml_cuda_nvfp4_planar_is(w_dn);
     // NVFP4MT at one token writes e_out (dn_out) like T > 1 and the weighted sum runs below; else dn1 writes the sum
     bool e_out_sum = T > 1;
     if (T == 1) {
-        P.write_sum = 0;
-        e_out_sum = (is_q8_0 ? ggml_cuda_nk_q8_0_tc_accepts(P) : (ggml_cuda_nk_nvfp4_tc_accepts(P) || ggml_cuda_nvfp4mt_accepts(P))) &&
-            !ink_overlap(dn_out, act) && !ink_overlap(dn_out, sum);
-        for (const ggml_tensor * rd : reads) {
-            e_out_sum = e_out_sum && !(rd && ink_overlap(dn_out, rd));
+        if (use_planar) {
+            P.write_sum = 1;
+            e_out_sum   = false;
+        } else {
+            P.write_sum = 0;
+            e_out_sum = (is_q8_0 ? ggml_cuda_nk_q8_0_tc_accepts(P) : (ggml_cuda_nk_nvfp4_tc_accepts(P) || ggml_cuda_nvfp4mt_accepts(P))) &&
+                !ink_overlap(dn_out, act) && !ink_overlap(dn_out, sum);
+            for (const ggml_tensor * rd : reads) {
+                e_out_sum = e_out_sum && !(rd && ink_overlap(dn_out, rd));
+            }
+            P.write_sum = (is_q8_0 || e_out_sum) ? 0 : 1;
         }
-        P.write_sum = (is_q8_0 || e_out_sum) ? 0 : 1;
     }
     if (is_q8_0) {
         if (!e_out_sum || !ggml_cuda_nk_q8_0_tc_launch(P, ctx->stream())) {
             return 0;
         }
+    } else if (use_planar) {
+        ggml_cuda_nvfp4_planar_moe_launch(*ctx, P);
     } else {
         ggml_cuda_nvfp4moe_launch(P, ctx->stream());
     }
@@ -12389,6 +12493,10 @@ static int ggml_cuda_try_fuse_ink_nvfp4moe(ggml_backend_cuda_context * ctx, ggml
         ggml_cuda_ink_moe_wsum(*ctx, dn_out, rw, sum);
     }
     return last - i;
+}
+
+static int ggml_cuda_try_fuse_ink_nvfp4moe(ggml_backend_cuda_context * ctx, ggml_cgraph * cgraph, int i) {
+    return ggml_cuda_try_fuse_ink_nvfp4moe_impl(ctx, cgraph, i, nullptr);
 }
 
 // [MUL(x, m) ->] L2_NORM -> SCALE: the Inkling q/k/r clips
@@ -17504,6 +17612,137 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, ui
 }
 #endif // USE_CUDA_GRAPH
 
+// Lazy graph-time planar NVFP4 layout manager (GGML_CUDA_NVFP4_PLANAR=1, default OFF).
+// Runs synchronously before any CUDA graph capture/replay. Guarantees every NVFP4 tensor touched by any
+// unhooked consumer in cgraph stays in native block_nvfp4, and packs (w_gu, w_dn) pairs only when every
+// consumer of both tensors in cgraph is the planar-aware ggml_cuda_try_fuse_ink_nvfp4moe hook.
+static void ggml_cuda_nvfp4p_prepare(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph) {
+    if (cgraph == nullptr || cgraph->n_nodes <= 0) {
+        return;
+    }
+    bool fusion_ok = !ggml_cuda_fusion_disabled() && !ctx.scratch_borrowed && ctx.stream_context().concurrent_events.empty();
+    if (fusion_ok && ggml_cuda_shexp_side_enabled() && ctx.curr_stream_no == 0) {
+        std::vector<ggml_cuda_shexp_side_run> shexp_runs;
+        ggml_cuda_shexp_side_plan(cgraph, shexp_runs);
+        if (!shexp_runs.empty()) {
+            fusion_ok = false;
+        }
+    }
+
+    std::vector<uint8_t> covered_node((size_t) cgraph->n_nodes, 0);
+    std::vector<std::pair<const ggml_tensor *, const ggml_tensor *>> cand_pairs;
+    if (fusion_ok) {
+        for (int i = 0; i < cgraph->n_nodes; ++i) {
+            ggml_tensor * node = cgraph->nodes[i];
+            if (ggml_cuda_is_view_or_noop(node) || (node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+                continue;
+            }
+            if (node->op != GGML_OP_MUL_MAT_ID || node->src[0] == nullptr || node->src[0]->type != GGML_TYPE_NVFP4) {
+                continue;
+            }
+            bool head2_nofuse = false;
+            if (ggml_cuda_head2_active()) {
+                for (int j = i; j < cgraph->n_nodes && j <= i + 8 && !head2_nofuse; ++j) {
+                    head2_nofuse = ggml_cuda_head2_touches(cgraph->nodes[j]);
+                }
+            }
+            if (head2_nofuse || ggml_cuda_try_fuse_gffn_p9(nullptr, cgraph, i) > 0) {
+                continue;
+            }
+            ink_nvfp4p_plan_match m;
+            const int n_skip = ggml_cuda_try_fuse_ink_nvfp4moe_impl(&ctx, cgraph, i, &m);
+            if (n_skip > 0 && m.w_gu != nullptr && m.w_dn != nullptr &&
+                    m.gu_idx >= 0 && m.gu_idx < cgraph->n_nodes &&
+                    m.dn_idx >= 0 && m.dn_idx < cgraph->n_nodes) {
+                covered_node[(size_t) m.gu_idx] = 1;
+                covered_node[(size_t) m.dn_idx] = 1;
+                cand_pairs.emplace_back(m.w_gu, m.w_dn);
+                i += n_skip;
+            }
+        }
+    }
+
+    auto root_nvfp4 = [](const ggml_tensor * t) -> const ggml_tensor * {
+        while (t != nullptr && t->view_src != nullptr) {
+            t = t->view_src;
+        }
+        return (t != nullptr && t->type == GGML_TYPE_NVFP4) ? t : nullptr;
+    };
+
+    std::unordered_set<const ggml_tensor *> must_be_blocks;
+    for (int k = 0; k < cgraph->n_nodes; ++k) {
+        const ggml_tensor * t = cgraph->nodes[k];
+        if (const ggml_tensor * r = root_nvfp4(t)) {
+            must_be_blocks.insert(r);
+        }
+        if (ggml_cuda_is_view_or_noop(t) || (t->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            continue;
+        }
+        const int s0 = covered_node[(size_t) k] ? 1 : 0;
+        for (int s = s0; s < GGML_MAX_SRC; ++s) {
+            if (const ggml_tensor * r = root_nvfp4(t->src[s])) {
+                must_be_blocks.insert(r);
+            }
+        }
+    }
+
+    // Pair closure: if either partner of a candidate (w_gu, w_dn) pair must stay block_nvfp4, both must.
+    bool closed = false;
+    while (!closed) {
+        closed = true;
+        for (const auto & p : cand_pairs) {
+            const bool bg = must_be_blocks.count(p.first) != 0;
+            const bool bd = must_be_blocks.count(p.second) != 0;
+            if (bg != bd) {
+                must_be_blocks.insert(p.first);
+                must_be_blocks.insert(p.second);
+                closed = false;
+            }
+        }
+    }
+
+    for (const ggml_tensor * w : must_be_blocks) {
+        ggml_cuda_nvfp4_planar_unpack_inplace(w, ctx.stream());
+    }
+
+    for (const auto & p : cand_pairs) {
+        if (must_be_blocks.count(p.first) != 0 || must_be_blocks.count(p.second) != 0) {
+            continue;
+        }
+        const bool ok_gu = ggml_cuda_nvfp4_planar_pack_inplace(p.first, ctx.device, ctx.stream());
+        const bool ok_dn = ok_gu ? ggml_cuda_nvfp4_planar_pack_inplace(p.second, ctx.device, ctx.stream()) : false;
+        if (!(ok_gu && ok_dn)) {
+            if (ok_gu) {
+                ggml_cuda_nvfp4_planar_unpack_inplace(p.first, ctx.stream());
+            }
+            if (ok_dn) {
+                ggml_cuda_nvfp4_planar_unpack_inplace(p.second, ctx.stream());
+            }
+            must_be_blocks.insert(p.first);
+            must_be_blocks.insert(p.second);
+        }
+    }
+
+    // Final pair invariant pass: no matched pair may end up half-planar (e.g., if a shared weight failed pack).
+    bool rollback_changed = true;
+    while (rollback_changed) {
+        rollback_changed = false;
+        for (const auto & p : cand_pairs) {
+            const bool p_gu = ggml_cuda_nvfp4_planar_is(p.first);
+            const bool p_dn = ggml_cuda_nvfp4_planar_is(p.second);
+            if (p_gu != p_dn) {
+                if (p_gu) {
+                    ggml_cuda_nvfp4_planar_unpack_inplace(p.first, ctx.stream());
+                }
+                if (p_dn) {
+                    ggml_cuda_nvfp4_planar_unpack_inplace(p.second, ctx.stream());
+                }
+                rollback_changed = true;
+            }
+        }
+    }
+}
+
 static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     const ggml_cuda_draft_graph_scope draft_scope(ggml_cuda_mmq_few_draft_scoped() && ggml_cuda_cgraph_is_draft(cgraph));
@@ -17516,6 +17755,9 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_cuda_lsa_ahead_graph_begin(*cuda_ctx, cgraph); // GGML_CUDA_LSA_STAGE_AHEAD: none applied across graphs; first layer queued here
     if (ggml_cuda_q8p_enabled()) {
         ggml_cuda_q8p_prepare(*cuda_ctx, cgraph);   // [INKDENSE Q8P] before any capture: repacks are synchronous
+    }
+    if (ggml_cuda_nvfp4_planar_enabled()) {
+        ggml_cuda_nvfp4p_prepare(*cuda_ctx, cgraph);
     }
     if (cuda_ctx->scratch_borrowed && !ggml_cuda_borrowed_plan_fits(*cuda_ctx, cgraph)) {
         GGML_LOG_ERROR("%s: graph does not fit borrowed CUDA scratch\n", __func__);
@@ -17556,7 +17798,8 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
                     cgraph->uid != 0 && cgraph->uid == graph->uid &&
                     g_kv_stream_runtime_count.load(std::memory_order_acquire) == 0 &&
                     graph->moe_cache_generation == ggml_cuda_moe_cache_device_capture_generation(cuda_ctx->device) &&
-                    (!ggml_cuda_lsa_j3_graphs() || graph->lsa_j3_generation == ggml_cuda_lsa_j3_generation())) {
+                    (!ggml_cuda_lsa_j3_graphs() || graph->lsa_j3_generation == ggml_cuda_lsa_j3_generation()) &&
+                    (!ggml_cuda_nvfp4_planar_enabled() || graph->nvfp4p_generation == ggml_cuda_nvfp4_planar_generation())) {
                 graph->recaptured_last = false;
                 use_cuda_graph = true;
                 cuda_graph_update_required = false;
@@ -19581,6 +19824,9 @@ int64_t ggml_backend_cuda_fusion_count(ggml_backend_t backend, const char * name
     }
     if (strcmp(name, "ink_kvstore") == 0) {
         return g_fuse_kvstore_count.load();
+    }
+    if (strcmp(name, "nvfp4_planar") == 0) {
+        return ggml_cuda_nvfp4_planar_launch_count();
     }
     return -1;
 }

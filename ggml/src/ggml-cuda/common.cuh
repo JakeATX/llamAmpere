@@ -1469,6 +1469,7 @@ struct ggml_cuda_graph {
         uint64_t kv_stream_generation;
     };
     std::vector<node_properties> node_props;
+    uint64_t nvfp4p_generation = 0; // GGML_CUDA_NVFP4_PLANAR: layout change invalidation
 
     bool is_enabled() const {
         static const bool disable_cuda_graphs_due_to_env = ggml_cuda_graphs_disabled_by_env();

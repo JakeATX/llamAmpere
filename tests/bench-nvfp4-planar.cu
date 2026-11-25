@@ -11,7 +11,7 @@
 //   CUDA_VISIBLE_DEVICES=0 /tmp/bench_nvfp4_planar 200
 
 #include "nvfp4moe-kern.cuh"
-#include "nvfp4-planar.cuh"
+#include "nvfp4-planar-kern.cuh"
 
 #include <algorithm>
 #include <cmath>
@@ -163,10 +163,12 @@ int main(int argc, char ** argv) {
     CK(cudaMalloc(&dx, hx.size() * 4)); CK(cudaMemcpy(dx, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice));
     CK(cudaMalloc(&dw, hw.size() * 4)); CK(cudaMemcpy(dw, hw.data(), hw.size() * 4, cudaMemcpyHostToDevice));
 
-    __half2 * dxh; float * dinv_sx, * dact, * de_out, * dout_ref, * dout_base, * dout_opt2;
+    __half2 * dxh, * dah; float * dinv_sx, * dinv_sa, * dact, * de_out, * dout_ref, * dout_base, * dout_opt2;
     block_q8_1 * dactq;
     CK(cudaMalloc(&dxh, (size_t) 128 * (K / 2) * sizeof(__half2)));
     CK(cudaMalloc(&dinv_sx, 128 * sizeof(float)));
+    CK(cudaMalloc(&dah, (size_t) TM * NU * (F / 2) * sizeof(__half2)));
+    CK(cudaMalloc(&dinv_sa, (size_t) TM * NU * sizeof(float)));
     CK(cudaMalloc(&dact, (size_t) TM * NU * F * sizeof(float)));
     CK(cudaMalloc(&dactq, (size_t) TM * NU * (F / 32) * sizeof(block_q8_1)));
     CK(cudaMalloc(&de_out, (size_t) TM * NU * K * sizeof(float)));
@@ -214,21 +216,26 @@ int main(int argc, char ** argv) {
     auto run_opt2 = [&](int set, int T) {
         P_opt2.ids = dids + (size_t) set * TM * NU; P_opt2.T = T;
         P_opt2.write_sum = (T == 1) ? 1 : 0;
+        const int n_act_rows = T * NU;
         k_nvfp4p_f32_to_f16_scaled<<<T, 256>>>(dx, K, dxh, dinv_sx, K, T);
         if (T == 1) {
             k_nvfp4p_moe_gu_hfma2<1, 4><<<dim3(F / 32, NU), 256>>>(P_opt2, dxh, dinv_sx);
-            k_nvfp4p_moe_dn1_hfma2<<<K / 8, 256>>>(P_opt2);
+            k_nvfp4p_f32_to_f16_scaled<<<n_act_rows, 256>>>(dact, F, dah, dinv_sa, F, n_act_rows);
+            k_nvfp4p_moe_dn1_hfma2<<<K / 8, 256>>>(P_opt2, dah, dinv_sa);
         } else if (T <= 8) {
-            k_nvfp4p_moe_gu_hmma<8, 4><<<dim3(F / 16, T * NU), 128>>>(P_opt2, dxh, dinv_sx);
-            k_nvfp4p_moe_dn_hmma<8, 4><<<dim3(K / 16, T * NU), 128>>>(P_opt2);
+            k_nvfp4p_moe_gu_hmma<8, 4><<<dim3(F / 16, n_act_rows), 128>>>(P_opt2, dxh, dinv_sx);
+            k_nvfp4p_f32_to_f16_scaled<<<n_act_rows, 256>>>(dact, F, dah, dinv_sa, F, n_act_rows);
+            k_nvfp4p_moe_dn_hmma<8, 4><<<dim3(K / 16, n_act_rows), 128>>>(P_opt2, dah, dinv_sa);
             b_wsum<<<(K * T * 32 + 255) / 256, 256>>>(de_out, dw, dout_opt2, T);
         } else if (T <= 16) {
-            k_nvfp4p_moe_gu_hmma<16, 4><<<dim3(F / 16, T * NU), 128>>>(P_opt2, dxh, dinv_sx);
-            k_nvfp4p_moe_dn_hmma<16, 4><<<dim3(K / 16, T * NU), 128>>>(P_opt2);
+            k_nvfp4p_moe_gu_hmma<16, 4><<<dim3(F / 16, n_act_rows), 128>>>(P_opt2, dxh, dinv_sx);
+            k_nvfp4p_f32_to_f16_scaled<<<n_act_rows, 256>>>(dact, F, dah, dinv_sa, F, n_act_rows);
+            k_nvfp4p_moe_dn_hmma<16, 4><<<dim3(K / 16, n_act_rows), 128>>>(P_opt2, dah, dinv_sa);
             b_wsum<<<(K * T * 32 + 255) / 256, 256>>>(de_out, dw, dout_opt2, T);
         } else {
-            k_nvfp4p_moe_gu_hmma<32, 4><<<dim3(F / 16, T * NU), 128>>>(P_opt2, dxh, dinv_sx);
-            k_nvfp4p_moe_dn_hmma<32, 4><<<dim3(K / 16, T * NU), 128>>>(P_opt2);
+            k_nvfp4p_moe_gu_hmma<32, 4><<<dim3(F / 16, n_act_rows), 128>>>(P_opt2, dxh, dinv_sx);
+            k_nvfp4p_f32_to_f16_scaled<<<n_act_rows, 256>>>(dact, F, dah, dinv_sa, F, n_act_rows);
+            k_nvfp4p_moe_dn_hmma<32, 4><<<dim3(K / 16, n_act_rows), 128>>>(P_opt2, dah, dinv_sa);
             b_wsum<<<(K * T * 32 + 255) / 256, 256>>>(de_out, dw, dout_opt2, T);
         }
     };
