@@ -5666,7 +5666,9 @@ common_speculative_init_result::common_speculative_init_result(
         // Other 'auto:N' values are not forwarded, so init_draft_vocab never logs a shortlist that does not exist.
         const std::string & vmap = params.speculative.draft.vocab_map;
         const bool is_auto = vmap == "auto" || vmap.rfind("auto:", 0) == 0;
-        const bool ink_auto = common_speculative_dspark_vocab_auto() &&
+        // an operator's LLAMA_DSPARK_VOCAB_MAP file (read by the context when no map is passed) keeps its precedence
+        const char * env_map = getenv("LLAMA_DSPARK_VOCAB_MAP");
+        const bool ink_auto = common_speculative_dspark_vocab_auto() && (env_map == nullptr || env_map[0] == '\0') &&
                 !(params.speculative.user_set & (COMMON_PARAMS_SPECULATIVE_USER_DRAFT_VOCAB_MAP | COMMON_PARAMS_SPECULATIVE_USER_DRAFT_VOCAB_HOT)) &&
                 vmap == "auto" && params.speculative.draft.vocab_hot == 0;
         if (ink_auto) {

@@ -1230,10 +1230,10 @@ struct server_slot {
     static constexpr size_t DRAFT_VOCAB_BYPASS_WINDOW = 64;
     static constexpr size_t DRAFT_VOCAB_BYPASS_PROMPT = 1024;
     bool         draft_vocab_bypass = false;
-    int32_t      draft_vocab_bypass_flips = 0;
     llama_tokens draft_vocab_recent;
 
-    // one decision over `toks`: on above `thr`, off again under half of it (hysteresis); returns true on a change
+    // one decision over `toks`: on above `thr`, off again under half of it (hysteresis; with thr 0 it never turns
+    // off within a request); returns true on a change. Every change is logged: tests read the bypass state there.
     bool draft_vocab_bypass_decide(const llama_token * toks, size_t n, float thr) {
         if (ctx_dft == nullptr || thr < 0.0f || n == 0) {
             return false;
@@ -1248,7 +1248,6 @@ struct server_slot {
             return false;
         }
         draft_vocab_bypass = next;
-        draft_vocab_bypass_flips++;
         SLT_INF(*this, "draft vocab bypass: %.1f%% of the last %zu tokens outside the shortlist -> %s\n",
                 100.0f * miss, n, next ? "full head" : "shortlist");
         return true;
@@ -1556,7 +1555,6 @@ struct server_slot {
         generated_token_probs.clear();
         draft_vocab_observed = false;
         draft_vocab_bypass = false;
-        draft_vocab_bypass_flips = 0;
         draft_vocab_recent.clear();
         json_schema = json();
 
@@ -8035,6 +8033,29 @@ private:
                                 send_partial_response(slot, {}, false, true);
                             }
                         }
+                        // [#134 VOCABDEF] first bypass decision of the request: the tail of its prompt against the
+                        // shortlist before the hot slots take this prompt's ids (a language the list does not hold
+                        // shows here; once its ids are hot the prompt itself no longer does). Later decisions come
+                        // from the generated tokens.
+                        auto draft_vocab_bypass_first = [&]() {
+                            if (!ctx_dft || params_base.speculative.draft.vocab_bypass < 0.0f) {
+                                return;
+                            }
+                            slot.draft_vocab_bypass = false;
+                            slot.draft_vocab_recent.clear();
+                            llama_tokens tail;
+                            const size_t nt = input_tokens.size();
+                            for (size_t i = nt > server_slot::DRAFT_VOCAB_BYPASS_PROMPT ? nt - server_slot::DRAFT_VOCAB_BYPASS_PROMPT : 0; i < nt; ++i) {
+                                if (input_tokens[i] != LLAMA_TOKEN_NULL) {
+                                    tail.push_back(input_tokens[i]);
+                                }
+                            }
+                            slot.draft_vocab_bypass_decide(tail.data(), tail.size(), params_base.speculative.draft.vocab_bypass);
+                            draft_vocab_bypass_apply();
+                        };
+                        if (ctx_dft && llama_draft_vocab_n_hot(ctx_dft) <= 0) {
+                            draft_vocab_bypass_first();
+                        }
                         // adaptive draft-vocabulary tail: make this prompt's own ids hot before it is
                         // decoded, then re-rank the slots. Request granularity, no graph in flight.
                         if (ctx_dft && llama_draft_vocab_n_hot(ctx_dft) > 0) {
@@ -8057,6 +8078,7 @@ private:
                             if (!hot_carry && !others_busy) {
                                 n_reset = common_speculative_vocab_reset(spec_init.get());
                             }
+                            draft_vocab_bypass_first(); // after the reset: a function of this prompt, not of earlier requests
                             if (!input_tokens.has_mtmd) {
                                 common_speculative_observe(spec_init.get(), input_tokens.get_tokens());
                             } else {
@@ -8078,21 +8100,6 @@ private:
                                     hot_carry ? "carry" : (others_busy ? "shared, other slot busy" : "reset"), n_reset,
                                     n_replaced, llama_draft_vocab_n_hot(ctx_dft),
                                     llama_draft_vocab_n_candidates(ctx_dft));
-                        }
-                        // [#134 VOCABDEF] first bypass decision of the request: the tail of its prompt against the
-                        // shortlist as this request will use it (after the hot slots took the prompt's ids)
-                        if (ctx_dft && params_base.speculative.draft.vocab_bypass >= 0.0f) {
-                            slot.draft_vocab_bypass = false;
-                            slot.draft_vocab_recent.clear();
-                            llama_tokens tail;
-                            const size_t nt = input_tokens.size();
-                            for (size_t i = nt > server_slot::DRAFT_VOCAB_BYPASS_PROMPT ? nt - server_slot::DRAFT_VOCAB_BYPASS_PROMPT : 0; i < nt; ++i) {
-                                if (input_tokens[i] != LLAMA_TOKEN_NULL) {
-                                    tail.push_back(input_tokens[i]);
-                                }
-                            }
-                            slot.draft_vocab_bypass_decide(tail.data(), tail.size(), params_base.speculative.draft.vocab_bypass);
-                            draft_vocab_bypass_apply();
                         }
                     } // end of SLOT_STATE_STARTED
 
