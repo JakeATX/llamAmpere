@@ -435,6 +435,19 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     const llama_hparams & hparams = ud->model->hparams;
     std::string tensor_name = tensor->name;
 
+    // [INKTSPLIT] MoE cache banks ("moe_cache.<group>.<weight>", llama-moe-cache.cpp; their views "moe_cache.<weight>"
+    // follow the bank through the view rule of the meta backend) hold slots of the experts of <weight>
+    // {ne0, ne1, n_slots}: the rules below see the weight's name, so a bank gets the axis, segments and granularity of
+    // the experts it caches and every card holds its slice of every cached expert. The split axes are 0 / 1 and the
+    // bank itself stays the reference for ne and type, so the slot count on the last dim does not enter.
+    // Only reached with LLAMA_INK_TSPLIT=1: the cache refuses -sm tensor otherwise.
+    if (tensor_name.compare(0, 10, "moe_cache.") == 0) {
+        const size_t pos_blk = tensor_name.find("blk.", 10);
+        if (pos_blk != std::string::npos) {
+            tensor_name = tensor_name.substr(pos_blk);
+        }
+    }
+
     // EXL3 side vectors: .suh [K] scales the input of the weight W[K, N], .svh [N] its output (see build_lora_mm).
     // Every rule below is written for the weight, so a side vector takes its weight's name and reference tensor
     // and its axis is mapped afterwards: split on its only axis where it follows the weight's split axis, mirrored
