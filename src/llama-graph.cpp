@@ -3522,6 +3522,34 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             ai_unit(moe_hot.up) && ai_unit(moe_hot.gate) && ai_unit(moe_hot.down)) {
         moe_hot = {};
     }
+    // fork (EXPMIX): hot and cold expert banks (llama-expmix.h): one unweighted expert chain per bank on bank ids, each
+    // route's output taken from its own bank, then the weighting and reduction below this call's (same nodes)
+    if (moe_split.on()) {
+        const llama_expmix_bank bank = moe_split;
+        moe_split = {};
+        GGML_ASSERT(moe_hot.hot_map == nullptr && !weight_before_ffn && !moe_defer_reduce && moe_weights_override == nullptr);
+        GGML_ASSERT(res->get_b1_ffn_phase() == 0 && !up_exps && !gate_exps && !up_exps_b && !gate_exps_b && !down_exps_b);
+        ggml_tensor * slot[2] = {};
+        llama_expmix_slots(ctx0, bank, selected_experts, n_expert, &slot[0], &slot[1]);
+        ggml_tensor * mask = llama_expmix_hot_mask(ctx0, slot[0]);
+        cb(mask, "ffn_moe_split_mask", il);
+        ggml_tensor * bank_out[2] = {};
+        for (int s = 0; s < 2; ++s) {
+            ggml_tensor * ids = llama_expmix_bank_ids(ctx0, slot[s], s == 0 ? mask : ggml_scale_bias(ctx0, mask, -1.0f, 1.0f),
+                    bank.down[s]->ne[2]);
+            cb(ids, s == 0 ? "ffn_moe_split_hot_ids" : "ffn_moe_split_cold_ids", il);
+            moe_defer_reduce = true;
+            bank_out[s] = build_moe_ffn(cur, gate_inp, nullptr,
+                    nullptr, nullptr, nullptr, nullptr, bank.down[s], nullptr, exp_probs_b,
+                    n_expert, n_expert_used, type_op, norm_w, w_scale, gating_op, il,
+                    logits, bank.gate_up[s], nullptr, bank.gate_up_s[s], nullptr, bank.down_s[s], ids,
+                    post_exp_norm, post_exp_norm_eps);
+            moe_defer_reduce = false;
+        }
+        ggml_tensor * experts = llama_expmix_merge(ctx0, bank_out[0], bank_out[1], mask);
+        cb(experts, "ffn_moe_split_merged", il);
+        return build_moe_reduce(experts, weights, n_expert_used, il);
+    }
     if (moe_hot.hot_map != nullptr) {
         // split the selected experts between the hot bank and the cold bank; each bank runs on all
         // n_expert_used columns with the weights of the other bank's experts set to zero
@@ -4012,7 +4040,16 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         return experts;
     }
 
-    if (!weight_before_ffn) {
+    return build_moe_reduce(experts, weight_before_ffn ? nullptr : weights, n_expert_used, il);
+}
+
+// the router weighting (weights null: applied before the FFN) and the sum over the routes of the expert outputs
+// [n_embd, n_expert_used, n_tokens]; fork (EXPMIX): the tail of build_moe_ffn, shared with its split-bank path
+ggml_tensor * llm_graph_context::build_moe_reduce(ggml_tensor * experts, ggml_tensor * weights, int64_t n_expert_used, int il) const {
+    const int64_t n_embd   = experts->ne[0];
+    const int64_t n_tokens = experts->ne[2];
+
+    if (weights) {
         // LLAMA_MOE_WEIGHT_INPLACE=1 (opt-in): prompt batches scale the expert outputs in place, so the weighted copy
         // (n_embd x n_expert_used x n_tokens f32, 400 MiB at 4,096 tokens) does not sit next to the unweighted one in the
         // layer graph. Same values; only valid while nothing else reads ffn_moe_down after this node.
