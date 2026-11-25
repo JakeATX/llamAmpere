@@ -26223,7 +26223,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
             if (const char * e = getenv("GGML_TEST_WREAD_N")) {
                 ns.clear();
                 for (const char * p = e; *p; ) {
-                    ns.push_back(strtoll(p, (char **) &p, 10));
+                    char * end = nullptr;
+                    ns.push_back(strtoll(p, &end, 10));
+                    p = end;
                     while (*p == ',') { ++p; }
                 }
             }

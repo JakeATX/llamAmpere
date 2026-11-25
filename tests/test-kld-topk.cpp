@@ -24,7 +24,7 @@ static metrics score(const std::vector<double> & p, const std::vector<double> & 
         top.push((int) i, (float) std::log(p[i]));
         ear += kld_topk::accept((float) std::log(p[i]), (float) std::log(q[i]));
     }
-    float lq[kld_topk::K];
+    float lq[kld_topk::K] = {};
     for (int k = 0; k < top.n; ++k) {
         lq[k] = (float) std::log(q[top.id[k]]);
     }

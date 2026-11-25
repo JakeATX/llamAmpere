@@ -1,3 +1,5 @@
+// the __wrap_ functions below are link-time wrappers (ld --wrap): they have no header
+#pragma GCC diagnostic ignored "-Wmissing-declarations"
 #include "../src/llama-mmap.h"
 #include "../src/llama-ple-prefetch.h"
 #include "../src/llama-moe-arena.h"

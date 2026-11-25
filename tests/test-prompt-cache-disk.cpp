@@ -3,6 +3,10 @@
 //   restart), the free-space guard, key mismatch, corrupt / partial / outdated entry cleanup, and the
 //   supersede / dedupe rules.
 
+#if defined(__GNUC__) && !defined(__clang__)
+// the replaced global operator new below returns malloc memory on purpose
+#pragma GCC diagnostic ignored "-Wmismatched-new-delete"
+#endif
 #include "server-prompt-cache-disk.h"
 #include "server-task.h"
 
