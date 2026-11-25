@@ -7209,6 +7209,9 @@ static int moe_cache_warm(void * opaque, const ggml_moe_cache_tensor_desc * tens
     bool warm_capped = false;
     const size_t batch_bytes_max = (size_t) 256 << 20;
     std::vector<std::pair<moe_cache_device *, cudaStream_t>> warm_streams;
+    // r102 (port of the fed5bd9d1 warm-sync part) GGML_MOE_CACHE_WARM_SYNC_SETDEV=1: make each warm stream's device
+    // current before synchronizing it (several cards). Off by default: single-card base path unchanged.
+    static const bool warm_sync_setdev = moe_cache_env_on("GGML_MOE_CACHE_WARM_SYNC_SETDEV");
     warm_batch batches[2];
     int filling = 0;
     size_t batch_copies = 0, batch_count = 0;
@@ -7251,7 +7254,12 @@ static int moe_cache_warm(void * opaque, const ggml_moe_cache_tensor_desc * tens
         if (batch.done) {
             ok = cudaEventSynchronize(batch.done) == cudaSuccess;
         } else {
-            for (const auto & s : warm_streams) { if (s.second) { ok = cudaStreamSynchronize(s.second) == cudaSuccess && ok; } }
+            for (const auto & s : warm_streams) {
+                if (s.second) {
+                    if (warm_sync_setdev) { ggml_cuda_set_device(s.first->logical); }
+                    ok = cudaStreamSynchronize(s.second) == cudaSuccess && ok;
+                }
+            }
         }
         if (!ok) { (void) cudaGetLastError(); }
         warm_finish(batch, ok);
@@ -7283,7 +7291,12 @@ static int moe_cache_warm(void * opaque, const ggml_moe_cache_tensor_desc * tens
         batch.issued = true;
         if (!ok) {
             (void) cudaGetLastError();
-            for (const auto & s : warm_streams) { if (s.second) { (void) cudaStreamSynchronize(s.second); } }
+            for (const auto & s : warm_streams) {
+                if (s.second) {
+                    if (warm_sync_setdev) { ggml_cuda_set_device(s.first->logical); }
+                    (void) cudaStreamSynchronize(s.second);
+                }
+            }
             warm_finish(batch, false);
         }
     };
