@@ -160,15 +160,23 @@ static bool ggml_cuda_top_k_tie_key() {
     return on;
 }
 
-// one INFO line per key path, the first time it runs (gate proof that the flag engaged on a real shape)
-static void ggml_cuda_top_k_tie_key_note(std::atomic<bool> & done, const char * path, int64_t ncols, int64_t nrows, int64_t k) {
-    if (!done.exchange(true)) {
-        ggml_log_internal(GGML_LOG_LEVEL_INFO, "top_k tie key: %s engaged (ncols %lld, nrows %lld, k %lld)\n", path,
-                          (long long) ncols, (long long) nrows, (long long) k);
+// INFO line per key path on its 1st, 2nd, 4th, 8th ... call (gate proof that the flag engaged on a real shape, also
+// late in a run; log2 of the call count lines in all)
+static void ggml_cuda_top_k_tie_key_note(std::atomic<uint64_t> & calls, const char * path, int64_t ncols, int64_t nrows, int64_t k) {
+    const uint64_t n = ++calls;
+    if ((n & (n - 1)) == 0) {
+        ggml_log_internal(GGML_LOG_LEVEL_INFO, "top_k tie key: %s engaged (call %llu, ncols %lld, nrows %lld, k %lld)\n", path,
+                          (unsigned long long) n, (long long) ncols, (long long) nrows, (long long) k);
     }
 }
-static std::atomic<bool> g_topk_tie_note_narrow{false};
-static std::atomic<bool> g_topk_tie_note_merge{false};
+static std::atomic<uint64_t> g_topk_tie_note_narrow{0};
+static std::atomic<uint64_t> g_topk_tie_note_merge{0};
+
+// [PREFILLFAST] GGML_CUDA_TOPK_TILE_SELECT (default on): the per-tile candidate pick by radix select
+static bool ggml_cuda_top_k_tile_select() {
+    static const bool on = [] { const char * e = getenv("GGML_CUDA_TOPK_TILE_SELECT"); return e == nullptr || atoi(e) != 0; }();
+    return on;
+}
 
 // [QSA tie] rows of 2+ tiles with k >= 128 (GGML_CUDA_TOPK_TIE_KEY=1): rank the tiles' candidates by the tile select's
 // own 64-bit key (ordered value bits, then the lowest global column) instead of the float argsort, whose order among
@@ -211,7 +219,9 @@ static __global__ void topk_merge_keys(const float * cand_val, const int * cand_
 // position). k < 256 (MoE routing, groups) keeps the sort.
 static bool ggml_cuda_top_k_tiled_fits(const int64_t ncols, const int64_t k) {
     const int64_t tile = ncols >= 65536 ? TOPK_TILE_WIDE : TOPK_TILE;
-    const bool narrow_key = ggml_cuda_top_k_tie_key() && k >= 256 && k < ncols;
+    // (only with the radix tile select on: without it the narrow row would take topk_tile + argsort, slower and without
+    // the key order)
+    const bool narrow_key = ggml_cuda_top_k_tie_key() && ggml_cuda_top_k_tile_select() && k >= 256 && k < ncols;
     return (ncols > TOPK_CAND || narrow_key) && ((ncols + tile - 1) / tile) * k <= TOPK_CAND;
 }
 
@@ -230,7 +240,7 @@ static bool ggml_cuda_top_k_tiled(ggml_cuda_pool & pool, const float * src, int 
         return false;
     }
 
-    static const bool tile_select = [] { const char * e = getenv("GGML_CUDA_TOPK_TILE_SELECT"); return e == nullptr || atoi(e) != 0; }();
+    const bool tile_select = ggml_cuda_top_k_tile_select();
     if (tile_select && ggml_cuda_top_k_tie_key() && ntiles == 1 && ncols <= TOPK_CAND) {
         // [QSA tie] a narrow row (only those GGML_CUDA_TOPK_TIE_KEY newly admits above; wider one-tile rows keep the
         // argsort, whose order a gather such as minimax-m3's follows): the radix select already writes the top k by
