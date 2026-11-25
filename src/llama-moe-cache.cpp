@@ -583,6 +583,7 @@ struct llama_moe_cache::impl {
         return e != nullptr && atoi(e) != 0;
     }();
     size_t kvtail_n_moved_d2d = 0;
+    bool   kvtail_d2d_logged  = false;
     bool elastic_warned = false;
     int32_t res_n_up = 0, res_n_all = 0; // the last resume(): slots uploaded, of the filled slots
     size_t  res_bytes = 0;
@@ -2307,6 +2308,10 @@ struct llama_moe_cache::impl {
         }
         if (d2d) {
             ggml_backend_synchronize(be); // every move lands before the retired pages are unmapped
+            if (!kvtail_d2d_logged && kvtail_n_moved_d2d > 0) {
+                kvtail_d2d_logged = true; // runtime engagement marker (the exit stats line may be lost on a slow shutdown)
+                LLAMA_LOG_INFO("llama_moe_cache: [KVTAIL] D2D engaged: first hot moves done as device copies (%zu)\n", kvtail_n_moved_d2d);
+            }
         }
     }
 
