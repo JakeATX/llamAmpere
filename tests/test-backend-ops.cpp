@@ -26143,6 +26143,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
             }
             return test_cases;
         }
+        // GGML_TEST_AIV2_PERF=fds34d: the same A/B at the Inkling small-card (S34d) expert shapes: AIT4_U, top 8 of 128,
+        // gate_up 2304 <- 2304 and down 2304 <- 1152, widths 1-8 (16 rows). On Ampere exp-turbo and decode-fast take these
+        // launches first; run with GGML_CUDA_AI4_EXP_TURBO=0 GGML_CUDA_AI4_DECODE_FAST=0 GGML_CUDA_AI_RES_GROUP=0 to reach FD.
+        if (std::string(getenv("GGML_TEST_AIV2_PERF")) == "fds34d") {
+            for (int64_t n = 1; n <= 8; ++n) {
+                test_cases.emplace_back(new test_mul_mat_id_ai4(GGML_TYPE_AIT4_U, 128, 8, true,  2304, n, 2304, false, true));
+                test_cases.emplace_back(new test_mul_mat_id_ai4(GGML_TYPE_AIT4_U, 128, 8, false, 2304, n, 1152, false, true));
+            }
+            return test_cases;
+        }
         // Unit formats at Flash-Next expert shapes, including the 640-wide H128 tail.
         if (std::string(getenv("GGML_TEST_AIV2_PERF")) == "unit") {
             for (auto mk : std::vector<std::pair<int64_t, int64_t>>{{640, 2560}, {2560, 640}}) {
