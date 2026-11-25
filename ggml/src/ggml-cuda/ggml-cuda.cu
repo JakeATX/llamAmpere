@@ -16312,8 +16312,9 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 //    to just after their input, and keeps them allocated until their first outside reader, so nothing the main
 //    stream allocates while they run can be placed over them.
 //  - graph_compute forks the second stream at the first moved node and joins it right after the layer's
-//    "ffn_moe_out-<il>" (or at the first outside reader). Only for small batches (<= 16 rows); larger ones run the
-//    moved nodes in order on the main stream.
+//    "ffn_moe_out-<il>" (or at the first outside reader). Only for small batches (<= 16 rows, or up to
+//    GGML_CUDA_SHEXP_SIDE_ROWS when that is set: BC-252); larger ones run the moved nodes in order on the main stream.
+//    Above 16 rows stream-0-only fusions decline on the side stream, so that range is not claimed bit-identical.
 // Same kernels on the same inputs in the same order within each stream: the output is bit-identical.
 static bool ggml_cuda_shexp_side_enabled() {
     static const bool on = [] { const char * e = getenv("GGML_CUDA_SHEXP_SIDE"); return e == nullptr || atoi(e) != 0; }();

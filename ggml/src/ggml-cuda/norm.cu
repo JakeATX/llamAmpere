@@ -716,6 +716,25 @@ static void rms_norm_rows_f32_cuda(
         } else {
             launch(std::integral_constant<int, 256>{});
         }
+        // GGML_CUDA_NORM_ROWS_CHECK=1 with STATIC=1: also run the dynamic rows kernel and trap on any bit difference
+        // (out of place only: an in-place norm has already overwritten its input)
+        static const bool check = [] { const char * e = getenv("GGML_CUDA_NORM_ROWS_CHECK"); return e && atoi(e) != 0; }();
+        if (check && (const void *) x != (const void *) dst) {
+            const int64_t n = nrows_total*ncols;
+            float * ref = nullptr;
+            CUDA_CHECK(cudaMallocAsync((void **) &ref, n*sizeof(float), stream));
+            ggml_cuda_kernel_launch(rms_norm_rows_f32<mode>, launch_params, x, ref, ncols, (uint32_t) nrows_total,
+                init_fastdiv_values(nrows), init_fastdiv_values(nchannels), stride_row, stride_channel, stride_sample, eps,
+                scale_out, mul, gate, gate_stride_row, gate_stride_channel, gate_stride_sample);
+            rms_norm_rows_check<<<(n + 255)/256, 256, 0, stream>>>(dst, ref, n);
+            CUDA_CHECK(cudaGetLastError());
+            CUDA_CHECK(cudaFreeAsync(ref, stream));
+            static bool logged = false;
+            if (!logged) {
+                logged = true;
+                GGML_LOG_INFO("%s: [NORM-ROWS-STATIC] CHECK fixed vs dynamic rows kernel, trap on any bit difference\n", __func__);
+            }
+        }
         return;
     }
     ggml_cuda_kernel_launch(rms_norm_rows_f32<mode>, launch_params, x, dst, ncols, (uint32_t) nrows_total,

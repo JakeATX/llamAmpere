@@ -4289,6 +4289,7 @@ struct test_norm_mrope_fuse : public test_case {
     const bool strided;
     const int n_offs;
     const bool set_rows;             // K-cache style VIEW + SET_ROWS tail: the five-node multi-axis fusion must decline it
+    const std::array<int, 4> secs;   // explicit rope sections; all 0 = derived from n_rot (n/8, n/16, n/32, rest)
     ggml_tensor * result = nullptr;
     int64_t last_count = -1;
 
@@ -4300,12 +4301,14 @@ struct test_norm_mrope_fuse : public test_case {
     bool run_whole_graph() override { return true; }
 
     std::string vars() override {
-        return VARS_TO_STR7(ne, mode, n_rot, freq_factors, strided, n_offs, set_rows);
+        const bool explicit_secs = secs[0] || secs[1] || secs[2] || secs[3];
+        return VARS_TO_STR7(ne, mode, n_rot, freq_factors, strided, n_offs, set_rows) + (explicit_secs ? "," + VAR_TO_STR(secs) : "");
     }
 
     test_norm_mrope_fuse(std::array<int64_t, 4> ne, int mode, int n_rot = 0, bool freq_factors = false,
-                         bool strided = false, int n_offs = 0, bool set_rows = false)
-        : ne(ne), mode(mode), n_rot(n_rot), freq_factors(freq_factors), strided(strided), n_offs(n_offs), set_rows(set_rows) {}
+                         bool strided = false, int n_offs = 0, bool set_rows = false, std::array<int, 4> secs = {0, 0, 0, 0})
+        : ne(ne), mode(mode), n_rot(n_rot), freq_factors(freq_factors), strided(strided), n_offs(n_offs), set_rows(set_rows),
+          secs(secs) {}
 
     static bool flag_on() {
         const char * e = getenv("GGML_CUDA_FUSE_NORM_MROPE");
@@ -4336,6 +4339,9 @@ struct test_norm_mrope_fuse : public test_case {
         const int n_dims  = n_rot ? n_rot : (int) ne[0];
         const int section = n_dims/8;
         int sections[4] = { section, section/2, section/4, n_dims/2 - section - section/2 - section/4 };
+        if (secs[0] || secs[1] || secs[2] || secs[3]) {
+            for (int i = 0; i < 4; ++i) { sections[i] = secs[i]; }
+        }
         // the CPU reference builds its frequency cache across the full row
         ggml_tensor * ff = freq_factors ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne[0]/2) : nullptr;
         if (ff) {
@@ -19451,15 +19457,14 @@ static void add_fn_dense_cases(std::vector<std::unique_ptr<test_case>> & test_ca
     }
 }
 
-// [#223] Flash-Next routed-expert prompt matmuls: 512 experts, top-10, gate_up (merged, M 1280 / K 2560, input broadcast
-// over the slots) and down (M 2560 / K 640, one input row per slot) at 1024 / 4096 / 8192 tokens, ship layout AIT4_U2.
+// [#223] Flash-Next routed-expert prompt matmuls in the product layout of the gated main file (parked AI3): 512 experts,
+// top-10, ffn_gate_exps and ffn_up_exps SEPARATE, each AIT3_U2 (type 123) M 640 / K 2560 with the input broadcast over the
+// slots, at 1024 / 4096 / 8192 tokens (one case covers both: same type and shape). ffn_down_exps (M 2560 / K 640) is
+// AIT3_U (type 116, dead-format range): no case until Jake OKs that type for gate use.
 // GGML_TEST_FN_EXPERT_PERF=1 runs only these (eval: CUDA vs CPU at the real shapes; perf: GB/s and FLOPS per case).
 static void add_fn_expert_cases(std::vector<std::unique_ptr<test_case>> & cases) {
-    for (ggml_type type : {GGML_TYPE_AIT4_U2}) {
-        for (int64_t n : {1024, 4096, 8192}) {
-            cases.emplace_back(new test_mul_mat_id_ai4(type, 512, 10, true,  1280, n, 2560, false, true));
-            cases.emplace_back(new test_mul_mat_id_ai4(type, 512, 10, false, 2560, n,  640, false, true));
-        }
+    for (int64_t n : {1024, 4096, 8192}) {
+        cases.emplace_back(new test_mul_mat_id_ai4(GGML_TYPE_AIT3_U2, 512, 10, true, 640, n, 2560, false, true));
     }
 }
 
@@ -20407,7 +20412,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         return test_cases;
     }
     // [#223] GGML_TEST_FN_EXPERT_PERF=1 limits the eval list to the Flash-Next routed-expert prompt shapes
-    if (getenv("GGML_TEST_FN_EXPERT_PERF") != nullptr) {
+    if (getenv("GGML_TEST_FN_EXPERT_PERF") && atoi(getenv("GGML_TEST_FN_EXPERT_PERF")) == 1) {
         add_fn_expert_cases(test_cases);
         return test_cases;
     }
@@ -25841,6 +25846,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_norm_mrope_fuse({128, 4, 8192, 1}, mode));
         test_cases.emplace_back(new test_norm_mrope_fuse({8, 1, 65536, 1}, mode));          // grid.y clamp loop
         test_cases.emplace_back(new test_norm_mrope_fuse({8, 1, 9, 65536}, mode));          // grid.z clamp loop
+        // product shape (Flash-Next attention): head dim 256, 64 dims rotated, sections {11, 11, 10, 0}; q-like and k-like
+        // head counts, plus a prompt-sized ubatch
+        for (int64_t heads : {16, 2}) {
+            test_cases.emplace_back(new test_norm_mrope_fuse({256, heads, 37, 1}, mode, 64, false, false, 0, false, {11, 11, 10, 0}));
+        }
+        test_cases.emplace_back(new test_norm_mrope_fuse({256, 2, 4096, 1}, mode, 64, false, false, 0, false, {11, 11, 10, 0}));
     }
     // [BC-252] shared-expert side stream at prompt widths (run with GGML_CUDA_SHEXP_SIDE_ROWS=8192; unset they stay on
     // the main stream)
@@ -26184,7 +26195,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         return test_cases;
     }
     // [#223] Flash-Next routed-expert prompt matmuls: GGML_TEST_FN_EXPERT_PERF=1
-    if (getenv("GGML_TEST_FN_EXPERT_PERF") != nullptr) {
+    if (getenv("GGML_TEST_FN_EXPERT_PERF") && atoi(getenv("GGML_TEST_FN_EXPERT_PERF")) == 1) {
         add_fn_expert_cases(test_cases);
         return test_cases;
     }
