@@ -3,6 +3,7 @@
 // Kill switch: GGML_CUDA_AI4_DECODE_FAST=0 (= exact rc7 behavior); default ON since 0.7.4.
 
 #include "ai4-decode-fast.cuh"
+#include "l2-hints.cuh"
 #include "../ggml-aif25.h"
 #include "../ggml-aif175.h"
 
@@ -736,6 +737,7 @@ bool ggml_cuda_ai4_decode_fast_unit_try(
     }
 #undef AI4_FAST_DISPATCH
     CUDA_CHECK(cudaGetLastError());
+    ggml_cuda_l2_count(GGML_CUDA_L2S_DECODE_FAST); // [L2HINT] report only (no-op unless GGML_CUDA_L2_HINTS is set)
     return true;
 }
 

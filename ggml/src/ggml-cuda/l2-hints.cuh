@@ -8,11 +8,12 @@
 //   2: evict-first on the AI+ decode weight tiles (mmv), which are streamed once per token.
 // No ggml dependencies (ai4-kern.cuh includes it for the standalone bench too).
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 
-static inline int ggml_cuda_l2_hints() {
+inline int ggml_cuda_l2_hints() { // one value and one log line for the whole library
     static const int v = [] {
         const char * s = getenv("GGML_CUDA_L2_HINTS");
         const int m = s ? (atoi(s) & 3) : 0;
@@ -27,6 +28,62 @@ static inline int ggml_cuda_l2_hints() {
 
 static inline bool ggml_cuda_l2_discard_on()     { return (ggml_cuda_l2_hints() & 1) != 0; }
 static inline bool ggml_cuda_l2_weight_ef_on()   { return (ggml_cuda_l2_hints() & 2) != 0; }
+
+// Engagement counters (host, touched only while GGML_CUDA_L2_HINTS is set): one per hinted launch site, counted when the
+// hinted kernel is launched (or captured into a CUDA graph: a replay does not reach the host, so a count is "the site is
+// on the path", not a launch total). The first hinted launch of a site logs "[L2HINT] first hinted launch: <site>"; the
+// totals print at exit as "[L2HINT] counts: ...". The decode_fast_unit entry counts the unhinted AI+ decode kernel that
+// runs before mmv (N <= 8), so a zero mmv count next to it shows which kernel the decode path took.
+enum ggml_cuda_l2_site {
+    GGML_CUDA_L2S_FA_COMBINE = 0,   // bit 1: fattn-common.cuh flash_attn_combine_results
+    GGML_CUDA_L2S_FA_COMBINE_SJ,    // bit 1: fattn-sjkvarn-lowbits-common.cuh flash_attn_combine_results
+    GGML_CUDA_L2S_SPLITK_SMALL,     // bit 1: ai4.cu split_k_reduce, small-split layouts
+    GGML_CUDA_L2S_SPLITK_AI23,      // bit 1: ai4.cu split_k_reduce, AI23 split layouts
+    GGML_CUDA_L2S_SPLITK_PORT3,     // bit 1: ai4.cu split_k_reduce, port 3
+    GGML_CUDA_L2S_SPLITK_MIDT,      // bit 1: ai4.cu split_k_reduce, midt
+    GGML_CUDA_L2S_MMV,              // bit 2: ai4-kern.cuh launch_mmv
+    GGML_CUDA_L2S_MMV_GRP,          // bit 2: ai4-kern.cuh launch_mmv_grp
+    GGML_CUDA_L2S_DECODE_FAST,      // report: unhinted ai4 decode_fast_unit kernel (runs before mmv)
+    GGML_CUDA_L2S_COUNT,
+};
+
+struct ggml_cuda_l2_counts {
+    std::atomic<uint64_t> n[GGML_CUDA_L2S_COUNT];
+    static const char * name(int i) {
+        static const char * k[GGML_CUDA_L2S_COUNT] = { "fa_combine", "fa_combine_sjkvarn", "splitk_small", "splitk_ai23",
+            "splitk_port3", "splitk_midt", "mmv", "mmv_grp", "decode_fast_unit(unhinted)" };
+        return k[i];
+    }
+    static void print() {
+        auto & c = get();
+        fprintf(stderr, "[L2HINT] counts (bit 1 sites: fa_combine fa_combine_sjkvarn splitk_*; bit 2: mmv mmv_grp):");
+        for (int i = 0; i < GGML_CUDA_L2S_COUNT; ++i) {
+            fprintf(stderr, " %s=%llu", name(i), (unsigned long long) c.n[i].load());
+        }
+        fprintf(stderr, "\n");
+    }
+    // one object for the whole library (inline function, external linkage: shared by every translation unit)
+    static ggml_cuda_l2_counts & get() {
+        static ggml_cuda_l2_counts * c = [] {
+            auto * p = new ggml_cuda_l2_counts();
+            for (auto & x : p->n) {
+                x.store(0);
+            }
+            atexit(print);
+            return p;
+        }();
+        return *c;
+    }
+};
+
+inline void ggml_cuda_l2_count(int site) {
+    if (ggml_cuda_l2_hints() == 0) {
+        return;
+    }
+    if (ggml_cuda_l2_counts::get().n[site].fetch_add(1) == 0) {
+        fprintf(stderr, "[L2HINT] first hinted launch: %s\n", ggml_cuda_l2_counts::name(site));
+    }
+}
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 #define GGML_CUDA_L2_HINTS_DEVICE 1

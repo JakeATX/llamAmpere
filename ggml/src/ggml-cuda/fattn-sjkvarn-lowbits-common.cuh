@@ -2448,6 +2448,9 @@ void launch_fattn(
                 combine = bmerge ? flash_attn_combine_results<DV, true, true> : flash_attn_combine_results<DV, true>;
             }
         }
+        if (ggml_cuda_l2_discard_on()) {
+            ggml_cuda_l2_count(GGML_CUDA_L2S_FA_COMBINE_SJ);
+        }
         combine
             <<<blocks_num_combine, block_dim_combine, nbytes_shared_combine, main_stream>>>
             (dst_tmp.ptr, dst_tmp_meta.ptr, (float *) KQV->data, parallel_blocks,

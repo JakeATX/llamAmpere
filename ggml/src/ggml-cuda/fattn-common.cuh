@@ -2337,6 +2337,9 @@ void launch_fattn(
         const size_t nbytes_shared_combine = parallel_blocks*sizeof(float2);
 
         const bool bmerge = ggml_cuda_fa_bounded_merge();
+        if (ggml_cuda_l2_discard_on()) {
+            ggml_cuda_l2_count(GGML_CUDA_L2S_FA_COMBINE);
+        }
         if (ggml_cuda_fattn_sj_kvarn_rot(KQV)) { // [#139] the SJ-KVaRN stream kernel rotated Q; the combine rotates the output
             if constexpr (DV == 256) {
                 auto combine = bmerge ? flash_attn_combine_results<DV, true, true> : flash_attn_combine_results<DV, true>;

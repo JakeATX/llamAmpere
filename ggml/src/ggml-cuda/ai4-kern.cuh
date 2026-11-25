@@ -1029,6 +1029,7 @@ static void launch_mmv_grp(const mmv_group & grp, const int8_t * Xq, const float
         attr_set[dev & 63] = true;
     }
     if (ggml_cuda_l2_weight_ef_on()) {
+        ggml_cuda_l2_count(GGML_CUDA_L2S_MMV_GRP);
         mmv_group g2 = grp;
         g2.l2_ef = true;
         mmv_grp<STAGES, MINB, XREG, LAY, XSH, WARPS><<<grp.s0[grp.n], WARPS*32, smem, stream>>>(g2, Xq, Xs, N, K);
@@ -1052,6 +1053,7 @@ static void launch_mmv(const uint8_t * W, const int8_t * Xq, const float * Xs, f
     }
     const dim3 grid(M/16, ID ? max_experts : 1);
     if (ggml_cuda_l2_weight_ef_on()) { // [L2HINT]
+        ggml_cuda_l2_count(GGML_CUDA_L2S_MMV);
         idmap idm2 = idm;
         idm2.l2_ef = true;
         mmv<STAGES, MINB, XREG, LAY, XSH, ID, WARPS><<<grid, WARPS*32, smem, stream>>>(W, Xq, Xs, Y, ldy, M, N, K, idm2);
