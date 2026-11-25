@@ -38,6 +38,41 @@ int main() {
         for (int i = 0; i < 64; ++i) { CHECK(!g.on_scope(5000.0, 0.0)); CHECK(!g.on_scope(0.0, 0.0)); }
         CHECK(g.phase == phase::measure_blocking && g.n == 0);
     }
+    {   // prompt scopes are not counted and drop the partial window: the decision is made on decode scopes only
+        moe_swap_async_gate g;
+        for (int i = 0; i < 200; ++i) { CHECK(!g.on_scope(400.0, 200.0, false)); } // prompt chunks, planner-heavy
+        CHECK(g.phase == phase::measure_blocking && g.n == 0);
+        for (int i = 0; i < 40; ++i) { g.on_scope(10.0, 1.0, true); }
+        CHECK(g.n == 40);
+        CHECK(!g.on_scope(300.0, 0.0, false));                                       // next request's prompt
+        CHECK(g.n == 0 && g.phase == phase::measure_blocking);
+        for (int i = 0; i < 63; ++i) { CHECK(!g.on_scope(10.0, 0.1, true)); }
+        CHECK(g.on_scope(10.0, 0.1, true));
+        CHECK(g.phase == phase::keep_blocking && g.n_decisions == 1);                // 1% share from decode only
+    }
+    {   // a final decision is re-checked after `recheck` decode scopes (prompt scopes do not advance it)
+        moe_swap_async_gate g;
+        g.recheck = 100;
+        for (int i = 0; i < 64; ++i) { g.on_scope(10.0, 1.0); }
+        for (int i = 0; i < 64; ++i) { g.on_scope(9.0, 0.0); }
+        CHECK(g.phase == phase::keep_async && g.n_decisions == 1);
+        for (int i = 0; i < 500; ++i) { CHECK(!g.on_scope(400.0, 0.0, false)); }
+        for (int i = 0; i < 99; ++i) { CHECK(!g.on_scope(9.0, 0.0)); }
+        CHECK(g.phase == phase::keep_async);
+        CHECK(g.on_scope(9.0, 0.0));
+        CHECK(g.phase == phase::measure_blocking && !g.use_async());
+        // the workload changed: the planner share is now small, so the re-check settles on blocking
+        for (int i = 0; i < 64; ++i) { g.on_scope(10.0, 0.2); }
+        CHECK(g.phase == phase::keep_blocking && g.n_decisions == 2);
+    }
+    {   // recheck 0: a decision is final
+        moe_swap_async_gate g;
+        g.recheck = 0;
+        for (int i = 0; i < 64; ++i) { g.on_scope(10.0, 0.1); }
+        CHECK(g.phase == phase::keep_blocking);
+        for (int i = 0; i < 10000; ++i) { CHECK(!g.on_scope(10.0, 5.0)); }
+        CHECK(g.phase == phase::keep_blocking);
+    }
     std::printf("test-moe-swap-async-gate: %s\n", g_fail ? "FAIL" : "OK");
     return g_fail ? 1 : 0;
 }

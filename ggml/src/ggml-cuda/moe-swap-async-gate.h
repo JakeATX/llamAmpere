@@ -6,7 +6,10 @@
 // swap scopes) and the time the blocking planner held the scope. If the planner held less than `min_share`
 // of the wall time, it stays blocking for good. Otherwise it runs the async planner for `windows` scopes and
 // keeps it unless the async mean scope time is more than `max_slowdown` above the blocking mean.
-// Scopes longer than `gap_ms` (idle gaps between requests, prompt chunks) are not counted.
+// Only decode scopes count: the caller passes decode = false for prompt chunks and mixed windows (the scheduler's
+// window hint, ggml_backend_sched_moe_cache_set_decode_window); such a scope also drops the partial window, because a
+// window must not straddle a phase change. Scopes longer than `gap_ms` (idle gaps between requests) are not counted.
+// A final decision is re-checked: after `recheck` counted decode scopes the gate measures again (0 = never).
 // The decision changes only when planning runs, never what a plan contains.
 
 #include <cstdint>
@@ -24,6 +27,7 @@ struct moe_swap_async_gate {
     double   min_share    = 0.05;
     double   max_slowdown = 0.02;
     double   gap_ms       = 1000.0;
+    uint32_t recheck      = 4096;
 
     // state
     moe_swap_async_gate_phase phase = moe_swap_async_gate_phase::measure_blocking;
@@ -33,6 +37,8 @@ struct moe_swap_async_gate {
     double   blocking_mean_ms = 0.0;
     double   async_mean_ms    = 0.0;
     double   plan_share       = 0.0;
+    uint32_t n_decided        = 0; // counted decode scopes since the last final decision
+    uint32_t n_decisions      = 0; // final decisions so far
 
     bool use_async() const {
         return phase == moe_swap_async_gate_phase::trial_async || phase == moe_swap_async_gate_phase::keep_async;
@@ -42,10 +48,25 @@ struct moe_swap_async_gate {
     }
 
     // One finished scope: scope_ms = wall time since the previous scope, blocking_plan_ms = time the blocking
-    // planner ran inside it (0 when no plan ran or the plan ran async). Returns true when the phase changed.
-    bool on_scope(double scope_ms, double blocking_plan_ms) {
-        if (decided() || !(scope_ms > 0.0) || scope_ms > gap_ms) {
+    // planner ran inside it (0 when no plan ran or the plan ran async), decode = the scope was a decode / verify
+    // window. Returns true when the phase changed.
+    bool on_scope(double scope_ms, double blocking_plan_ms, bool decode = true) {
+        if (!decode) {
+            n = 0; // a window never mixes prompt and decode scopes
+            wall_ms = 0.0;
+            plan_ms = 0.0;
             return false;
+        }
+        if (!(scope_ms > 0.0) || scope_ms > gap_ms) {
+            return false;
+        }
+        if (decided()) {
+            if (recheck == 0 || ++n_decided < recheck) {
+                return false;
+            }
+            n_decided = 0;
+            phase = moe_swap_async_gate_phase::measure_blocking;
+            return true;
         }
         ++n;
         wall_ms += scope_ms;
@@ -62,6 +83,10 @@ struct moe_swap_async_gate {
             async_mean_ms = mean;
             phase = async_mean_ms > blocking_mean_ms * (1.0 + max_slowdown) ?
                 moe_swap_async_gate_phase::keep_blocking : moe_swap_async_gate_phase::keep_async;
+        }
+        if (decided()) {
+            n_decided = 0;
+            ++n_decisions;
         }
         n = 0;
         wall_ms = 0.0;

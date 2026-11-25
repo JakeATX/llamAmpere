@@ -1266,6 +1266,8 @@ struct moe_cache_session {
     std::chrono::steady_clock::time_point swap_async_gate_last;
     bool swap_async_gate_started = false;
     double swap_async_gate_plan_ms = 0.0; // blocking planner time in the scope being measured
+    // window kind of the graph being computed (set_decode_window; true when no hint arrives)
+    std::atomic<bool> swap_window_decode{true};
     moe_swap_write * swap_writes_host[2] = {};
     cudaEvent_t swap_writes_event[2] = {};
     int swap_writes_cap = 0;
@@ -9280,17 +9282,19 @@ static void moe_cache_swap_step(moe_cache_session & session) {
     if (async_auto) {
         auto & gate = session.swap_async_gate;
         const auto now = std::chrono::steady_clock::now();
+        // the scope that just ended ran the graph the last window hint was set for
         if (session.swap_async_gate_started && gate.on_scope(
                 std::chrono::duration<double, std::milli>(now - session.swap_async_gate_last).count(),
-                session.swap_async_gate_plan_ms)) {
-            GGML_LOG_WARN("[moe-cache] swap async gate: phase=%s plan_share=%.4f blocking_mean_ms=%.3f async_mean_ms=%.3f scope=%llu\n",
+                session.swap_async_gate_plan_ms, session.swap_window_decode.load(std::memory_order_relaxed))) {
+            GGML_LOG_WARN("[moe-cache] swap async gate: phase=%s plan_share=%.4f blocking_mean_ms=%.3f async_mean_ms=%.3f decisions=%u scope=%llu (decode scopes)\n",
                     gate.phase == moe_swap_async_gate_phase::trial_async ? "trial-async" :
-                    gate.phase == moe_swap_async_gate_phase::keep_async ? "keep-async" : "keep-blocking",
-                    gate.plan_share, gate.blocking_mean_ms, gate.async_mean_ms, (unsigned long long) scope);
+                    gate.phase == moe_swap_async_gate_phase::keep_async ? "keep-async" :
+                    gate.phase == moe_swap_async_gate_phase::keep_blocking ? "keep-blocking" : "measure-blocking",
+                    gate.plan_share, gate.blocking_mean_ms, gate.async_mean_ms, gate.n_decisions, (unsigned long long) scope);
         }
         if (!session.swap_async_gate_started) {
-            GGML_LOG_WARN("[moe-cache] swap async gate: engaged windows=%u min_share=%.3f max_slowdown=%.3f (starts blocking)\n",
-                    gate.windows, gate.min_share, gate.max_slowdown);
+            GGML_LOG_WARN("[moe-cache] swap async gate: engaged windows=%u min_share=%.3f max_slowdown=%.3f recheck=%u (starts blocking, decode scopes only)\n",
+                    gate.windows, gate.min_share, gate.max_slowdown, gate.recheck);
         }
         session.swap_async_gate_started = true;
         session.swap_async_gate_last = now;
@@ -14262,6 +14266,12 @@ static int moe_cache_device_prepare(void * opaque, const ggml_moe_cache_tensor_d
 #endif
 }
 
+static void moe_cache_set_decode_window(void * opaque, bool decode) {
+    if (auto * session = (moe_cache_session *) opaque) {
+        session->swap_window_decode.store(decode, std::memory_order_relaxed);
+    }
+}
+
 static void moe_cache_set_skip_tail(void * opaque, int rank, bool mass) {
     auto * session = (moe_cache_session *) opaque;
     if (!session || rank < 0 || rank > 9) {
@@ -14369,6 +14379,7 @@ static void moe_cache_register(const void * owner) {
     api.prompt_resume = moe_cache_prompt_resume;
     api.resident = moe_cache_resident;
     api.set_skip_tail = moe_cache_set_skip_tail;
+    api.set_decode_window = moe_cache_set_decode_window;
     ggml_moe_cache_register(&api);
 }
 

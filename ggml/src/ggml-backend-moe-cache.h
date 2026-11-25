@@ -165,6 +165,11 @@ struct ggml_moe_cache_api {
     // output rows are zero and its weights are never read. mass independently enables the environment-selected
     // weight-budget policy; rank 0 and mass false keep the window exact. NULL means always exact.
     void (*set_skip_tail)(void * session, int rank, bool mass);
+
+    // Window kind hint, set before each graph: true for a decode / verify window (every token an output, at most 8
+    // tokens per sequence), false for prompt chunks. Host policies that must learn from decode only read it
+    // (GGML_MOE_SWAP_ASYNC_AUTO). Never changes what is computed. NULL means no hint.
+    void (*set_decode_window)(void * session, bool decode);
 };
 
 // plan() slot index for a row the route-rank cutoff left out: the caller writes a zero row and does no work.
@@ -190,6 +195,9 @@ static inline bool ggml_moe_cache_tail_rank_ok(const int32_t * ids, int n_ids, i
 
 // Sets the rank cutoff and weight-budget enable; synchronizes only when either value or the session changes.
 GGML_API void ggml_backend_sched_moe_cache_set_skip_tail(ggml_backend_sched_t sched, int rank, bool mass);
+
+// Window kind hint (see set_decode_window); a plain store, no synchronization.
+GGML_API void ggml_backend_sched_moe_cache_set_decode_window(ggml_backend_sched_t sched, bool decode);
 
 GGML_API void ggml_backend_sched_moe_cache_prefetch_configure(ggml_backend_sched_t sched, int mode);
 GGML_API int ggml_backend_sched_moe_cache_warm(ggml_backend_sched_t sched,
