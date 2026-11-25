@@ -24,17 +24,19 @@ typedef int (*heat_nvml_init_t)(void);
 typedef int (*heat_nvml_handle_t)(unsigned int, void **);
 typedef int (*heat_nvml_temp_t)(void *, int, unsigned int *);
 typedef int (*heat_nvml_shut_t)(void);
+typedef int (*heat_nvml_bus_t)(const char *, void **);
 
 static void * heat_lib_open() {
 #if defined(_WIN32)
-    HMODULE h = LoadLibraryA("nvml.dll");
+    // System32 only (no application or current folder search, so no planted copy is picked up)
+    HMODULE h = LoadLibraryExA("nvml.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!h) {
-        // older drivers install it only under NVSMI
+        // older drivers install it only under NVSMI (absolute path)
         char path[MAX_PATH];
         const DWORD n = GetEnvironmentVariableA("ProgramW6432", path, MAX_PATH);
         if (n > 0 && n < MAX_PATH - 48) {
             std::string p = std::string(path) + "\\NVIDIA Corporation\\NVSMI\\nvml.dll";
-            h = LoadLibraryA(p.c_str());
+            h = LoadLibraryExA(p.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
         }
     }
     return (void *) h;
@@ -89,7 +91,7 @@ void server_heat_gate_nvml::close() {
     inited = false;
 }
 
-bool server_heat_gate_nvml::open(int device, std::string & err) {
+bool server_heat_gate_nvml::open(int device, const std::string & pci_bus_id, std::string & err) {
     close();
     file.clear();
     if (const char * f = getenv("LLAMA_HEAT_GATE_TEMP_FILE"); f && *f) {
@@ -122,6 +124,20 @@ bool server_heat_gate_nvml::open(int device, std::string & err) {
         return false;
     }
     inited = true;
+    if (!pci_bus_id.empty()) {
+        auto f_bus = (heat_nvml_bus_t) heat_lib_sym(lib, "nvmlDeviceGetHandleByPciBusId_v2");
+        if (!f_bus) {
+            err = "NVML symbol nvmlDeviceGetHandleByPciBusId_v2 missing";
+            close();
+            return false;
+        }
+        if (int rc = f_bus(pci_bus_id.c_str(), &dev); rc != 0) {
+            err = "NVML device with PCI bus id " + pci_bus_id + " not found, code " + std::to_string(rc);
+            close();
+            return false;
+        }
+        return true;
+    }
     if (int rc = f_handle((unsigned int) device, &dev); rc != 0) {
         err = "NVML device " + std::to_string(device) + " not found, code " + std::to_string(rc);
         close();

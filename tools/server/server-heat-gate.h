@@ -17,7 +17,7 @@
 struct server_heat_gate_cfg {
     int   high_c      = 0;      // pause at or above this temperature (C); 0 = gate off
     int   low_c       = 0;      // resume at or below this temperature (C)
-    int   device      = 0;      // NVML device index
+    int   device      = 0;      // GPU index among the server's GPU devices (CUDA order)
     int   poll_ms     = 250;    // poll interval while paused
     int   max_wait_ms = 120000; // give up waiting after this long and run the chunk anyway (never hang)
 
@@ -34,8 +34,9 @@ struct server_heat_gate_nvml {
     server_heat_gate_nvml(const server_heat_gate_nvml &) = delete;
     server_heat_gate_nvml & operator=(const server_heat_gate_nvml &) = delete;
 
+    // pci_bus_id (the CUDA device's bus id, e.g. "0000:01:00.0") picks the NVML device; empty = NVML index `device`.
     // false + err on failure; then read() returns -1 and nothing stays loaded
-    bool open(int device, std::string & err);
+    bool open(int device, const std::string & pci_bus_id, std::string & err);
     int  read() const;
     void close();
 

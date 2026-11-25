@@ -105,12 +105,16 @@ static void test_heat_gate() {
     {   // file source (LLAMA_HEAT_GATE_TEMP_FILE), as the server reads it
         const char * path = "test-server-tfsrv.temp";
         FILE * f = fopen(path, "w");
+        CHECK(f != nullptr, "cannot write %s in the current folder", path);
+        if (f == nullptr) {
+            return;
+        }
         fprintf(f, "71\n");
         fclose(f);
         setenv("LLAMA_HEAT_GATE_TEMP_FILE", path, 1);
         server_heat_gate_nvml src;
         std::string err;
-        CHECK(src.open(0, err) && src.read() == 71, "file temperature source");
+        CHECK(src.open(0, "", err) && src.read() == 71, "file temperature source");
         unsetenv("LLAMA_HEAT_GATE_TEMP_FILE");
         remove(path);
         CHECK(src.read() == -1, "missing file reads as unknown");

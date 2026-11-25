@@ -3476,13 +3476,31 @@ private:
         }
 
         if (params_base.heat_gate_high > 0) { // --heat-gate (#236); off = NVML is never loaded
+            // --heat-gate-device N = the N-th GPU the server sees (CUDA order, after CUDA_VISIBLE_DEVICES), matched to
+            // NVML by its PCI bus id; NVML's own index N only when the backend reports no bus id
             std::string err;
-            if (heat_nvml.open(params_base.heat_gate_device, err)) {
+            std::string bus_id;
+            std::string dev_name = "?";
+            for (size_t i = 0, n_gpu = 0; i < ggml_backend_dev_count(); i++) {
+                ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+                if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+                    continue;
+                }
+                if ((int) n_gpu++ == params_base.heat_gate_device) {
+                    ggml_backend_dev_props props;
+                    ggml_backend_dev_get_props(dev, &props);
+                    bus_id   = props.device_id ? props.device_id : "";
+                    dev_name = ggml_backend_dev_name(dev);
+                    break;
+                }
+            }
+            if (heat_nvml.open(params_base.heat_gate_device, bus_id, err)) {
                 heat_cfg.high_c = params_base.heat_gate_high;
                 heat_cfg.low_c  = params_base.heat_gate_low;
                 heat_cfg.device = params_base.heat_gate_device;
-                SRV_INF("heat gate on: pause prompt chunks at >= %d C until <= %d C (NVML device %d, now %d C)\n",
-                        heat_cfg.high_c, heat_cfg.low_c, heat_cfg.device, heat_nvml.read());
+                SRV_INF("heat gate on: pause prompt chunks at >= %d C until <= %d C (GPU %d %s, PCI %s, now %d C)\n",
+                        heat_cfg.high_c, heat_cfg.low_c, heat_cfg.device, dev_name.c_str(),
+                        bus_id.empty() ? "unknown: NVML index" : bus_id.c_str(), heat_nvml.read());
             } else {
                 SRV_WRN("heat gate disabled: %s\n", err.c_str());
             }
