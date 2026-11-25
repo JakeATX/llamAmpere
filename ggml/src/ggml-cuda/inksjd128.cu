@@ -285,8 +285,10 @@ bool ggml_cuda_ink_sj_d128_try(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     const size_t pool_cap = size_t(256) << 20;
     const bool reserved = avail_r >= kv_head_bytes;
     const size_t qu_bytes = GGML_PAD((size_t) n_head*T*128*sizeof(float), 128);
-    bool try_i8qk = ggml_cuda_fattn_i8qk_enabled() && ggml_cuda_fattn_i8qk_f16_enabled() &&
-        T >= ggml_cuda_fattn_i8qk_min_q() && ((!snk && !lse) || ggml_cuda_fattn_i8qk_ext_enabled());
+    // [I8SJ] GGML_CUDA_FA_I8QK_SJ=1 (opt-in, default off) takes this route as F16=1 + EXT=1 did
+    const bool sj = ggml_cuda_fattn_i8qk_sj_enabled();
+    bool try_i8qk = ggml_cuda_fattn_i8qk_enabled() && (ggml_cuda_fattn_i8qk_f16_enabled() || sj) &&
+        T >= ggml_cuda_fattn_i8qk_min_q() && ((!snk && !lse) || ggml_cuda_fattn_i8qk_ext_enabled() || sj);
     // the pool part (Q, the group's output and LSE, K/V unless reserved, and i8qk Kq when enabled) stays within pool_cap:
     // shrink the group if needed, or fall back to f16 if even G=1 with Kq would exceed pool_cap
     auto pool_bytes = [&](int G_, bool with_i8qk) {
