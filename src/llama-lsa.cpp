@@ -134,6 +134,7 @@ const llama_lsa_config & llama_lsa_cfg() {
         c.j3_first  = (int) std::max<int64_t>(0, lsa_env_i64("LLAMA_LSA_J3_FIRST", 3));
         c.j3_lead   = lsa_env_i64("LLAMA_LSA_J3_LEAD",  0) != 0;
         c.multi     = lsa_env_i64("LLAMA_LSA_MULTI",    0) != 0;
+        c.multi_batch = c.multi && lsa_env_i64("LLAMA_LSA_MULTI_BATCH", 0) != 0;
         c.resident_first = (int) std::max<int64_t>(0, lsa_env_i64("LLAMA_LSA_RESIDENT_FIRST", 0));
         c.recall    = lsa_env_i64("LLAMA_LSA_RECALL",    0) != 0;
         c.block     = lsa_env_i64("LLAMA_LSA_BLOCK",     0);
@@ -251,6 +252,7 @@ const llama_lsa_config & llama_lsa_cfg() {
             c.j3 = false;
             c.j3_lead = false;
             c.multi = false;
+            c.multi_batch = false;
         }
         if (c.mode != llama_lsa_config::OFF && c.map_path.empty() && !c.mapless_probe()) {
             LLAMA_LOG_WARN("%s: LLAMA_LSA_MODE set but LLAMA_LSA_MAP is empty, LSA stays off\n", __func__);
@@ -280,7 +282,7 @@ static std::string llama_lsa_describe_cfg(const llama_lsa_config & c) {
        << " topp=" << c.topp << " topp_tau=" << c.topp_tau << " topp_min=" << c.topp_min << " stats=" << (c.stats ? 1 : 0) << " recall=" << (c.recall ? 1 : 0)
        << " spec_recall=" << (c.spec_recall ? 1 : 0)
        << " j3=" << (c.j3 ? 1 : 0) << " j3_a3=" << c.j3_a3 << " j3_a1=" << c.j3_a1 << " j3_prev=" << (c.j3_prev ? 1 : 0)
-       << " j3_first=" << c.j3_first << (c.j3 && c.j3_lead ? " j3_lead=1 j3_ahead=" + std::to_string(c.j3_ahead) : std::string()) << (c.gather ? " gather=1" : "") << (c.multi ? " multi=1" : "") << (c.resident_first > 0 ? " resident_first=" + std::to_string(c.resident_first) : std::string()) << " map=" << c.map_path;
+       << " j3_first=" << c.j3_first << (c.j3 && c.j3_lead ? " j3_lead=1 j3_ahead=" + std::to_string(c.j3_ahead) : std::string()) << (c.gather ? " gather=1" : "") << (c.multi ? " multi=1" : "") << (c.multi_batch ? " multi_batch=1" : "") << (c.resident_first > 0 ? " resident_first=" + std::to_string(c.resident_first) : std::string()) << " map=" << c.map_path;
     return os.str();
 }
 

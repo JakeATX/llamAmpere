@@ -179,6 +179,11 @@ struct llama_lsa_config {
     // LSA side caches (index, block means, staging ring, pick, owner) per stream and builds the LSA mask per stream, so
     // every slot runs LSA at once. Off: one set, one owner (unchanged). Refused with LLAMA_LSA_PACKED, _J3 and _GATHER.
     bool        multi     = false;
+    // LLAMA_LSA_MULTI_BATCH=1 (opt-in, needs LLAMA_LSA_MULTI=1): the part of the per-stream chain that only reads the
+    // ubatch's own rows runs once for all streams: the index keys rms_norm(Wk^T k) and the index query Wq^T sum_g(q)
+    // are one node each over every row, and each stream takes its columns. Same math per row; the matmul sees more
+    // columns at once, so the last bits may differ from the per-stream nodes. Off: one chain per stream (unchanged).
+    bool        multi_batch = false;
     // LLAMA_LSA_RESIDENT_FIRST=N (opt-in, MULTI4LSA W4): with LLAMA_LSA_RESIDENT the first N mapped LSA layers keep their
     // whole body on the card (no slots, no fetch), independent of J3; 0 = off (J3 keeps its own _J3_FIRST rule)
     int         resident_first = 0;

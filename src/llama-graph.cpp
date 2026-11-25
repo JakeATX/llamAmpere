@@ -5694,6 +5694,13 @@ static bool lsa_k_plain(ggml_type t) {
 // A shared pick (LLAMA_LSA_SHARED, LLAMA_LSA_FAST) ranks blocks by all rows of the ubatch together. Rows of different
 // sequences (several server slots in one ubatch) see different cells, so one sequence's rows would spend the keep
 // budget on cells the other sequence's rows cannot see. Such ubatches pick per row; one-sequence ubatches are unchanged.
+// LLAMA_LSA_MULTI_BATCH=1: stream u's columns of a [d, T] node computed for all ns streams (rows stream-major)
+static ggml_tensor * lsa_mb_cols(ggml_context * ctx0, ggml_tensor * all, int64_t u, int64_t ns) {
+    GGML_ASSERT(ns > 0 && u >= 0 && u < ns && all->ne[1] % ns == 0 && all->ne[2] == 1 && all->ne[3] == 1);
+    const int64_t Ts = all->ne[1]/ns;
+    return ggml_view_2d(ctx0, all, all->ne[0], Ts, all->nb[1], u*Ts*all->nb[1]);
+}
+
 static bool lsa_one_seq(const llama_ubatch & ub, int il = -1) {
     if (ub.n_seqs_unq <= 1) {
         return true;
@@ -5819,12 +5826,31 @@ ggml_tensor * llm_graph_context::build_attn_lsa_mask(
 
     // index query: sum the q heads of each GQA group (q head h reads KV head h / g) -> [d_kv, T]
     const int64_t g = n_head/n_head_kv;
-    ggml_tensor * qc = ggml_is_contiguous(q) ? q : ggml_cont(ctx0, q);
-    ggml_tensor * q4 = ggml_reshape_4d(ctx0, qc, d_head, g, n_head_kv, T);
-    q4 = ggml_cont(ctx0, ggml_permute(ctx0, q4, 1, 0, 2, 3)); // [g, d_head, n_head_kv, T]
-    ggml_tensor * qs = ggml_reshape_2d(ctx0, ggml_sum_rows(ctx0, q4), d_kv, T);
-    if (qs->type != GGML_TYPE_F32) {
-        qs = ggml_cast(ctx0, qs, GGML_TYPE_F32);
+    // LLAMA_LSA_MULTI_BATCH=1: q is this stream's rows of lsa_mb_q; the sum below is built once over every stream's rows
+    const bool mb_q = lsa_mb_q != nullptr && q == lsa_mb_q_u && lsa_mb_ns > 1 && lsa_mb_q->ne[3] == 1 &&
+        lsa_mb_q->ne[0] == d_head && lsa_mb_q->ne[1] == n_head && lsa_mb_q->ne[2] == T*lsa_mb_ns;
+    ggml_tensor * qs = nullptr;
+    if (mb_q) {
+        if (lsa_mb_qs == nullptr) {
+            const int64_t Ta = lsa_mb_q->ne[2];
+            ggml_tensor * qa = ggml_is_contiguous(lsa_mb_q) ? lsa_mb_q : ggml_cont(ctx0, lsa_mb_q);
+            ggml_tensor * q4 = ggml_reshape_4d(ctx0, qa, d_head, g, n_head_kv, Ta);
+            q4 = ggml_cont(ctx0, ggml_permute(ctx0, q4, 1, 0, 2, 3)); // [g, d_head, n_head_kv, Ta]
+            lsa_mb_qs = ggml_reshape_2d(ctx0, ggml_sum_rows(ctx0, q4), d_kv, Ta);
+            if (lsa_mb_qs->type != GGML_TYPE_F32) {
+                lsa_mb_qs = ggml_cast(ctx0, lsa_mb_qs, GGML_TYPE_F32);
+            }
+            cb(lsa_mb_qs, "lsa_mb_qs", il);
+        }
+        qs = lsa_mb_cols(ctx0, lsa_mb_qs, lsa_mb_u, lsa_mb_ns);
+    } else {
+        ggml_tensor * qc = ggml_is_contiguous(q) ? q : ggml_cont(ctx0, q);
+        ggml_tensor * q4 = ggml_reshape_4d(ctx0, qc, d_head, g, n_head_kv, T);
+        q4 = ggml_cont(ctx0, ggml_permute(ctx0, q4, 1, 0, 2, 3)); // [g, d_head, n_head_kv, T]
+        qs = ggml_reshape_2d(ctx0, ggml_sum_rows(ctx0, q4), d_kv, T);
+        if (qs->type != GGML_TYPE_F32) {
+            qs = ggml_cast(ctx0, qs, GGML_TYPE_F32);
+        }
     }
 
     // all heads of a cell as one row: [d_kv, n_kv]
@@ -6040,7 +6066,18 @@ ggml_tensor * llm_graph_context::build_attn_lsa_mask(
             ggml_tensor * P = ggml_mul_mat(ctx0, kv2, wk);                                 // [n_kv, d_idx]
             PT = ggml_rms_norm(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, P)), 1e-12f);
         }
-        ggml_tensor * qi = ggml_mul_mat(ctx0, wq, qs);                                     // [d_idx, T]
+        ggml_tensor * qi = nullptr;                                                        // [d_idx, T]
+        if (mb_q && (lsa_mb_qi == nullptr || lsa_mb_wq == wq)) {
+            // LLAMA_LSA_MULTI_BATCH=1: one Wq^T qs over every stream's rows; this stream scores with its columns
+            if (lsa_mb_qi == nullptr) {
+                lsa_mb_qi = ggml_mul_mat(ctx0, wq, lsa_mb_qs);
+                lsa_mb_wq = wq;
+                cb(lsa_mb_qi, "lsa_mb_qi", il);
+            }
+            qi = lsa_mb_cols(ctx0, lsa_mb_qi, lsa_mb_u, lsa_mb_ns);
+        } else {
+            qi = ggml_mul_mat(ctx0, wq, qs);
+        }
         S = ggml_mul_mat(ctx0, PT, qi);
         if (dump_dense()) {
             return nullptr;
@@ -7048,13 +7085,39 @@ ggml_tensor * llm_graph_context::build_attn_lsa_idx_sj(
         }
         return nullptr;
     }
-    ggml_tensor * kc = ggml_is_contiguous(k_cur) ? k_cur : ggml_cont(ctx0, k_cur);
-    kc = ggml_reshape_2d(ctx0, kc, d_kv, k_cur->ne[2]);
-    if (kc->type != GGML_TYPE_F32) {
-        kc = ggml_cast(ctx0, kc, GGML_TYPE_F32);
-    }
     ggml_tensor * Pn = nullptr;
-    if (ph) {
+    // LLAMA_LSA_MULTI_BATCH=1: k_cur is this stream's rows of lsa_mb_k; the keys of every stream's rows are one node
+    // (same map for every stream of the layer), written to each stream's index cache from its columns
+    if (!ph && lsa_mb_k != nullptr && k_cur == lsa_mb_k_u && lsa_mb_ns > 1 && lsa_mb_k->ne[3] == 1 &&
+            lsa_mb_k->ne[0]*lsa_mb_k->ne[1] == d_kv && lsa_mb_k->ne[2] == k_cur->ne[2]*lsa_mb_ns &&
+            (lsa_mb_pn == nullptr || lsa_mb_wk == wk)) {
+        if (lsa_mb_pn == nullptr) {
+            ggml_tensor * ka = ggml_is_contiguous(lsa_mb_k) ? lsa_mb_k : ggml_cont(ctx0, lsa_mb_k);
+            ka = ggml_reshape_2d(ctx0, ka, d_kv, lsa_mb_k->ne[2]);
+            if (ka->type != GGML_TYPE_F32) {
+                ka = ggml_cast(ctx0, ka, GGML_TYPE_F32);
+            }
+            lsa_mb_pn = ggml_rms_norm(ctx0, ggml_mul_mat(ctx0, wk, ka), 1e-12f); // [d_idx, T of every stream]
+            lsa_mb_wk = wk;
+            cb(lsa_mb_pn, "lsa_mb_keys", il);
+            static uint32_t logged_mb = 0;
+            if (llama_lsa_log_once(logged_mb)) {
+                LLAMA_LOG_WARN("%s: LSA multi-stream batched chain active (LLAMA_LSA_MULTI_BATCH=1; layer %d, %lld streams, %lld rows)\n",
+                        __func__, il, (long long) lsa_mb_ns, (long long) lsa_mb_k->ne[2]);
+            }
+        }
+        Pn = lsa_mb_cols(ctx0, lsa_mb_pn, lsa_mb_u, lsa_mb_ns);
+    }
+    ggml_tensor * kc = Pn ? nullptr : ggml_is_contiguous(k_cur) ? k_cur : ggml_cont(ctx0, k_cur);
+    if (kc) {
+        kc = ggml_reshape_2d(ctx0, kc, d_kv, k_cur->ne[2]);
+        if (kc->type != GGML_TYPE_F32) {
+            kc = ggml_cast(ctx0, kc, GGML_TYPE_F32);
+        }
+    }
+    if (Pn) {
+        // batched above
+    } else if (ph) {
         // key_j = rms_norm(Wk[j]^T k_j), Wk[j] = rows j*d_head.. of the map (block-diagonal part): [d_idx, T, H]
         ggml_tensor * wk3 = ggml_cont(ctx0, ggml_view_3d(ctx0, wk, d_hd, d_idx, n_hkv, wk->nb[1], d_hd*wk->nb[0], 0));
         ggml_tensor * kc3 = ggml_cont(ctx0, ggml_permute(ctx0, ggml_reshape_3d(ctx0, kc, d_hd, n_hkv, kc->ne[1]), 0, 2, 1, 3));
@@ -8203,6 +8266,20 @@ ggml_tensor * llm_graph_context::build_attn(
             v_lsa = rows3(v_lsa_all);
             k_lsa_rot = rows3(k_lsa_rot_all);
             v_lsa_rot = rows3(v_lsa_rot_all);
+            if (llama_lsa_cfg().multi_batch) {
+                // LLAMA_LSA_MULTI_BATCH=1: the builders below recognise this stream's row views and take their columns
+                // of one node over all rows (built by the first stream of the layer that needs it)
+                if (lsa_u == 0) {
+                    lsa_mb_pn = nullptr; lsa_mb_wk = nullptr;
+                    lsa_mb_qs = nullptr; lsa_mb_qi = nullptr; lsa_mb_wq = nullptr;
+                }
+                lsa_mb_k   = k_lsa_all;
+                lsa_mb_q   = q_lsa_all;
+                lsa_mb_k_u = k_lsa;
+                lsa_mb_q_u = q_lsa;
+                lsa_mb_u   = lsa_u;
+                lsa_mb_ns  = lsa_n_units;
+            }
             k = ggml_view_4d(ctx0, k_all, k_all->ne[0], k_all->ne[1], k_all->ne[2], 1, k_all->nb[1], k_all->nb[2], k_all->nb[3],
                     lsa_u*k_all->nb[3]);
             v = ggml_view_4d(ctx0, v_all, v_all->ne[0], v_all->ne[1], v_all->ne[2], 1, v_all->nb[1], v_all->nb[2], v_all->nb[3],
@@ -8364,6 +8441,8 @@ ggml_tensor * llm_graph_context::build_attn(
     }
     inp    = inp_all;
     lsa_ub = nullptr;
+    lsa_mb_k = nullptr; lsa_mb_q = nullptr; lsa_mb_k_u = nullptr; lsa_mb_q_u = nullptr; lsa_mb_ns = 0; lsa_mb_u = 0;
+    lsa_mb_pn = nullptr; lsa_mb_wk = nullptr; lsa_mb_qs = nullptr; lsa_mb_qi = nullptr; lsa_mb_wq = nullptr;
     if (lsa_n_units > 1) {
         v = v_all; // build_attn_turbo_v_out below: the cache view (one pass keeps whatever the LSA path left in v)
     }
