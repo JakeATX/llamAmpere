@@ -8569,6 +8569,12 @@ static bool moe_cache_swap_init(moe_cache_session & session) {
         MOE_CACHE_LOG("[moe-cache] whole swap refused: incomplete projections, names or resident bundles; using slice policy\n");
         session.swap_whole = false;
         session.swap_groups.clear();
+        if (session.swap_mmap_recycle) {
+            // recycle is a whole-swap lever: under the slice policy a retired fallback could never be evicted again.
+            // Nothing is registered yet (registration happens on swap issue, after this init), so turning it off is clean.
+            MOE_CACHE_LOG("[moe-cache] mmap recycle disabled: whole swaps downgraded to the slice policy\n");
+            session.swap_mmap_recycle = false;
+        }
     }
     session.swap_writes_cap = writes_cap;
     if (g_swscore && g_hf_experts > 0) {
@@ -8760,6 +8766,18 @@ static bool moe_cache_mmap_register(moe_cache_session & session, const moe_swap_
 
 static void moe_cache_mmap_retire(moe_cache_session & session) {
     if (!session.swap_mmap_recycle) { return; }
+    // Every range retired in this publish is unregistered in one batch: one drain of all devices instead of one per
+    // projection (ggml_cuda_host_unregister drains every card per call). Bookkeeping below runs after the batch.
+    std::vector<void *> batch;
+    for (const auto & fill : session.swap_inflight) {
+        const auto & table = *fill.table;
+        if (table.recycle_range.empty() || table.recycle_range[fill.expert] < 0) { continue; }
+        batch.push_back((void *) session.mapped_ranges[table.recycle_range[fill.expert]].begin);
+    }
+    if (batch.empty()) { return; }
+    const auto start = std::chrono::steady_clock::now();
+    ggml_cuda_host_unregister_batch(batch.data(), batch.size());
+    const double batch_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     for (size_t i = 0; i < session.swap_inflight.size(); i += 3) {
         double retire_ms = 0;
         size_t retired = 0;
@@ -8768,11 +8786,9 @@ static void moe_cache_mmap_retire(moe_cache_session & session) {
             auto & table = *fill.table;
             if (table.recycle_range.empty() || table.recycle_range[fill.expert] < 0) { continue; }
             auto & range = session.mapped_ranges[table.recycle_range[fill.expert]];
-            // The registry drains all devices after the resident address was published.
+            // The registry drained all devices after the resident address was published.
             // The mmap bytes and CPU source pointer remain valid without page locking.
-            const auto start = std::chrono::steady_clock::now();
-            ggml_cuda_host_unregister((void *)range.begin);
-            retire_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+            retire_ms += batch_ms / batch.size(); // the batch time, shared out per projection
             session.recycle_pinned -= range.end - range.begin;
             range = {};
             table.fallback[fill.expert] = nullptr;
