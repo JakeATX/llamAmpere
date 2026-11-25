@@ -6405,6 +6405,75 @@ bool ggml_flash_attn_ext_is_sj_kvarn(const struct ggml_tensor * a) {
 
 #define GGML_LSA_VK_PARAM 10
 
+static const int GGML_SJKVARN_MS_PARAMS[4] = { 9, 11, 13, 14 };
+
+void ggml_flash_attn_ext_set_sj_kvarn_streams(
+        struct ggml_tensor * a,
+        const int32_t      * n_kv_streams,
+        int32_t              n_streams) {
+    GGML_ASSERT(ggml_flash_attn_ext_is_sj_kvarn(a));
+    GGML_ASSERT(a->src[7] == NULL && a->src[8] == NULL && ggml_get_op_params_i32(a, GGML_LSA_VK_PARAM) == 0);
+    GGML_ASSERT(n_streams >= 2 && n_streams <= GGML_SJKVARN_MAX_STREAMS);
+    GGML_ASSERT(n_kv_streams != NULL);
+    GGML_ASSERT(a->src[0]->ne[3] == n_streams && a->src[1]->ne[3] == n_streams && a->src[2]->ne[3] == n_streams);
+    GGML_ASSERT(a->src[3] == NULL || a->src[3]->ne[3] == n_streams);
+    GGML_ASSERT(a->src[6]->ne[1] == n_streams && a->src[6]->ne[2] == 1 && a->src[6]->ne[3] == 1);
+
+    const int32_t n_kv_pad = ggml_get_op_params_i32(a, 6);
+    uint16_t units[GGML_SJKVARN_MAX_STREAMS] = { 0 };
+    int32_t max_nkv = 0;
+    for (int32_t s = 0; s < n_streams; ++s) {
+        const int32_t n_kv = n_kv_streams[s];
+        GGML_ASSERT(n_kv > 0 && n_kv % 64 == 0);
+        const int32_t u = n_kv / 64;
+        GGML_ASSERT(u >= 1 && u <= 65535);
+        units[s] = (uint16_t) u;
+        if (n_kv > max_nkv) {
+            max_nkv = n_kv;
+        }
+    }
+    GGML_ASSERT(n_kv_pad >= max_nkv);
+
+    for (int k = 0; k < 4; ++k) {
+        const uint32_t w = (uint32_t) units[2*k] | ((uint32_t) units[2*k + 1] << 16);
+        ggml_set_op_params_i32(a, GGML_SJKVARN_MS_PARAMS[k], (int32_t) w);
+    }
+}
+
+int32_t ggml_flash_attn_ext_get_sj_kvarn_streams(
+        const struct ggml_tensor * a,
+        int32_t                  * n_kv_streams,
+        int32_t                    max_streams) {
+    if (!ggml_flash_attn_ext_is_sj_kvarn(a)) {
+        return 0;
+    }
+    if (a->src[7] != NULL || a->src[8] != NULL || ggml_get_op_params_i32(a, GGML_LSA_VK_PARAM) != 0) {
+        return 0;
+    }
+    const int64_t ns = a->src[0]->ne[3];
+    if (ns < 2 || ns > GGML_SJKVARN_MAX_STREAMS) {
+        return 0;
+    }
+    uint16_t units[GGML_SJKVARN_MAX_STREAMS];
+    for (int k = 0; k < 4; ++k) {
+        const uint32_t w = (uint32_t) ggml_get_op_params_i32(a, GGML_SJKVARN_MS_PARAMS[k]);
+        units[2*k]     = (uint16_t) (w & 0xFFFFu);
+        units[2*k + 1] = (uint16_t) (w >> 16);
+    }
+    for (int32_t s = 0; s < GGML_SJKVARN_MAX_STREAMS; ++s) {
+        if (s < ns ? units[s] == 0 : units[s] != 0) {
+            return 0;
+        }
+    }
+    if (n_kv_streams != NULL) {
+        const int32_t n_copy = (int32_t) ns < max_streams ? (int32_t) ns : max_streams;
+        for (int32_t s = 0; s < n_copy; ++s) {
+            n_kv_streams[s] = (int32_t) units[s] * 64;
+        }
+    }
+    return (int32_t) ns;
+}
+
 void ggml_flash_attn_ext_set_lse(struct ggml_tensor * a, struct ggml_tensor * lse) {
     GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
     GGML_ASSERT(ggml_get_op_params_i32(a, GGML_LSA_VK_PARAM) == 0);
@@ -6518,7 +6587,8 @@ struct ggml_tensor * ggml_flash_attn_ext_get_lsa_spec_recall(const struct ggml_t
     return a->op == GGML_OP_FLASH_ATTN_EXT && ggml_get_op_params_i32(a, 14) == 1 ? a->src[8] : NULL;
 }
 
-// op_params[12]: free on FA nodes (11 = LSA VK bias, 13 = INK SJ D128, 14/15 = INKREL / INKSJ markers and LSA recall)
+// op_params[12]: free on FA nodes (9/11/13/14 = multi-stream SJ-KVaRN n_kv_s/64 when ne[3] > 1 and src[8] == NULL;
+// otherwise 9 = LSA block, 11 = LSA VK bias, 13 = INK SJ D128, 14/15 = INKREL / INKSJ markers and LSA recall)
 #define GGML_FA_ROW_GROUPS_PARAM 12
 
 void ggml_flash_attn_ext_set_row_groups(struct ggml_tensor * a, uint32_t groups) {

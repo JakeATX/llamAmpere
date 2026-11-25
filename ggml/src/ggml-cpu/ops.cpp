@@ -10247,7 +10247,7 @@ static void ggml_compute_forward_flash_attn_ext_f16(
 
 // SJ-KVaRN region-aware attention reference: exact rows for the sink and the ring, sealed records for the
 // body, causal by position. Scalar and slow; the CUDA kernel is checked against this path.
-static void ggml_compute_forward_flash_attn_ext_sj_kvarn(
+static void ggml_compute_forward_flash_attn_ext_sj_kvarn_one(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
     const ggml_tensor * q     = dst->src[0];
@@ -10458,6 +10458,82 @@ static void ggml_compute_forward_flash_attn_ext_sj_kvarn(
         if (ggml_tensor * lse = ggml_flash_attn_ext_get_lse(dst)) { // LSE [H, T]
             ((float *) lse->data)[iq2 + iq1*dst->ne[1]] = Ssum == 0.0f ? -INFINITY : M + logf(Ssum);
         }
+    }
+}
+
+static void ggml_compute_forward_flash_attn_ext_sj_kvarn(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    if (dst->src[0]->ne[3] == 1) {
+        ggml_compute_forward_flash_attn_ext_sj_kvarn_one(params, dst);
+        return;
+    }
+
+    int32_t n_kv_s[GGML_SJKVARN_MAX_STREAMS] = {};
+    const int32_t ns = ggml_flash_attn_ext_get_sj_kvarn_streams(dst, n_kv_s, GGML_SJKVARN_MAX_STREAMS);
+    const ggml_tensor * q    = dst->src[0];
+    const ggml_tensor * k    = dst->src[1];
+    const ggml_tensor * v    = dst->src[2];
+    const ggml_tensor * mask = dst->src[3];
+    const ggml_tensor * desc = dst->src[6];
+    ggml_tensor       * lse  = ggml_flash_attn_ext_get_lse(dst);
+
+    GGML_ASSERT(ns >= 2 && ns <= GGML_SJKVARN_MAX_STREAMS);
+    GGML_ASSERT(q->ne[3] == ns && k->ne[3] == ns && v->ne[3] == ns && dst->ne[3] == ns && desc->ne[1] == ns);
+    GGML_ASSERT(mask == nullptr || mask->ne[3] == ns);
+    GGML_ASSERT(lse == nullptr || (lse->ne[2] == ns && lse->ne[3] == 1));
+
+    for (int32_t s = 0; s < ns; ++s) {
+        ggml_tensor q_s = *q;
+        q_s.ne[3] = 1;
+        q_s.data  = (char *) q->data + (size_t) s*q->nb[3];
+
+        ggml_tensor k_s = *k;
+        k_s.ne[3] = 1;
+        k_s.data  = (char *) k->data + (size_t) s*k->nb[3];
+
+        ggml_tensor v_s = *v;
+        v_s.ne[3] = 1;
+        v_s.data  = (char *) v->data + (size_t) s*v->nb[3];
+
+        ggml_tensor m_s;
+        if (mask != nullptr) {
+            m_s = *mask;
+            m_s.ne[3] = 1;
+            m_s.data  = (char *) mask->data + (size_t) s*mask->nb[3];
+        }
+
+        ggml_tensor d_s = *desc;
+        d_s.ne[1] = 1;
+        d_s.ne[2] = 1;
+        d_s.ne[3] = 1;
+        d_s.data  = (char *) desc->data + (size_t) s*desc->nb[1];
+
+        ggml_tensor lse_s;
+        if (lse != nullptr) {
+            lse_s = *lse;
+            lse_s.ne[2] = 1;
+            lse_s.data  = (char *) lse->data + (size_t) s*lse->nb[2];
+        }
+
+        ggml_tensor dst_s = *dst;
+        dst_s.ne[3] = 1;
+        dst_s.data  = (char *) dst->data + (size_t) s*dst->nb[3];
+        dst_s.src[0] = &q_s;
+        dst_s.src[1] = &k_s;
+        dst_s.src[2] = &v_s;
+        dst_s.src[3] = mask != nullptr ? &m_s : nullptr;
+        dst_s.src[6] = &d_s;
+        if (lse != nullptr) {
+            dst_s.src[9] = &lse_s;
+        }
+        ggml_set_op_params_i32(&dst_s, 6,  n_kv_s[s]);
+        ggml_set_op_params_i32(&dst_s, 9,  0);
+        ggml_set_op_params_i32(&dst_s, 11, 0);
+        ggml_set_op_params_i32(&dst_s, 13, 0);
+        ggml_set_op_params_i32(&dst_s, 14, 0);
+
+        ggml_compute_forward_flash_attn_ext_sj_kvarn_one(params, &dst_s);
     }
 }
 

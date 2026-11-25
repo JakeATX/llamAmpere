@@ -15212,6 +15212,11 @@ struct test_flash_attn_ext_sj_kvarn : public test_case {
     // llama-graph: one FA node per stream on k/v/q/mask/desc-row views, joined with ggml_concat on dim 3.
     // Stream s sees n_ring - 37*s ring positions; logical groups map to shuffled pool records.
     const int ns;
+    // Multi-stream single-node SJ-KVaRN (GGML_SJKVARN_MS / GGML_SJKVARN_MSF): one FLASH_ATTN_EXT with S on dim 3
+    // and per-stream attended lengths attached via ggml_flash_attn_ext_set_sj_kvarn_streams.
+    bool ms_single = false;
+    std::vector<int64_t> ms_n_kv; // optional explicit per-stream attended lengths (size == ns, each mult of 64)
+    uint32_t ms_row_groups = 0;   // optional row-group hint (Guard 2 decline test)
     bool packed_pair = false;
     bool lse_fix = false; // COMPFIX: SJ + LSE route cases, own op name (FLASH_ATTN_EXT_SJKVARN_LSE_ROUTES)
     bool lse_out = false; // LSA compensation: the node also writes its row log-sum-exp (ggml_flash_attn_ext_set_lse), appended to out
@@ -15249,12 +15254,47 @@ struct test_flash_attn_ext_sj_kvarn : public test_case {
     int64_t n_streams() const { return ns > 0 ? ns : 1; }
     int64_t n_rec_pool() const { return ns > 0 ? ns*n_groups + 2 : n_groups; }
     int64_t desc_n() const { return GGML_SJKVARN_DESC_N_ENTRIES + (ns > 0 ? n_groups : 0); }
-    int64_t N_s(int64_t s) const { return B() + n_ring - 37*s; }
+    int64_t S_s(int64_t s) const {
+        return ms_single && !ms_n_kv.empty() ? std::min<int64_t>(S, ms_n_kv[s]) : S;
+    }
+    int64_t n_groups_s(int64_t s) const {
+        if (!ms_single || ms_n_kv.empty()) {
+            return n_groups;
+        }
+        const int64_t nkv = ms_n_kv[s];
+        const int64_t ss  = S_s(s);
+        const int64_t keep_ring = std::min<int64_t>(std::max<int64_t>(n_ring, 64), nkv - ss);
+        const int64_t avail = nkv - ss - keep_ring;
+        return avail > 0 ? std::min<int64_t>(n_groups, avail / G) : 0;
+    }
+    int64_t B_s(int64_t s) const { return S_s(s) + n_groups_s(s)*G; }
+    int64_t N_s(int64_t s) const {
+        if (ms_single && !ms_n_kv.empty()) {
+            const int64_t nkv = ms_n_kv[s];
+            return nkv - std::min<int64_t>(nkv - n_q, (s*13 + 7) % 32);
+        }
+        return B() + n_ring - 37*s;
+    }
+    int64_t n_kv_s(int64_t s) const {
+        if (ms_single && !ms_n_kv.empty()) {
+            return ms_n_kv[s];
+        }
+        return n_kv_pad();
+    }
 
     int64_t B()        const { return S + n_groups*G; }
     int64_t N()        const { return B() + n_ring; }
     int64_t qpos0()    const { return N() - n_q; }
-    int64_t n_kv_pad() const { return ((N() + 255) / 256) * 256; }
+    int64_t n_kv_pad() const {
+        if (ms_single && !ms_n_kv.empty()) {
+            int64_t w = 0;
+            for (int64_t v : ms_n_kv) {
+                w = std::max(w, v);
+            }
+            return ((w + 255) / 256) * 256;
+        }
+        return ((N() + 255) / 256) * 256;
+    }
     int64_t rec_bytes() const { return body_type == GGML_TYPE_TURBO4_0 ? 2*G*ggml_row_size(body_type, D) : (int64_t) ggml_sj_kvarn_rec_bytes(D, G, bits_k, bits_v); }
 
     std::string vars() override {
@@ -15267,6 +15307,19 @@ struct test_flash_attn_ext_sj_kvarn : public test_case {
         }
         if (ns != 0) {
             result += ",ns=" + std::to_string(ns);
+        }
+        if (ms_single) {
+            result += ",ms=1";
+            if (!ms_n_kv.empty()) {
+                result += ",ms_kv=";
+                for (size_t i = 0; i < ms_n_kv.size(); ++i) {
+                    if (i > 0) { result += "_"; }
+                    result += std::to_string(ms_n_kv[i]);
+                }
+            }
+            if (ms_row_groups != 0) {
+                result += ",rg=1";
+            }
         }
         if (packed_pair) { result += ",packed=1"; }
         if (lse_out) { result += ",lse=1"; }
@@ -15295,9 +15348,9 @@ struct test_flash_attn_ext_sj_kvarn : public test_case {
         return result;
     }
 
-    bool run_whole_graph() override { return rot == 2 || data_case != 0 || ns > 1 || packed_pair || lse_out || inksj; } // lse: output is CONCAT(out, lse), time the FA too
+    bool run_whole_graph() override { return rot == 2 || data_case != 0 || (ns > 1 && !ms_single) || packed_pair || lse_out || inksj; } // lse: output is CONCAT(out, lse), time the FA too
     // Repeat the producer attention nodes each time, as well as the final CONCAT.
-    bool perf_whole_graph() override { return ns > 1; }
+    bool perf_whole_graph() override { return (ns > 1 && !ms_single) || (ms_single && lse_out); }
     const char * required_fusion() override {
         const char * compact = getenv("GGML_SJKVARN_COMPACT");
         const char * heads4 = getenv("GGML_SJKVARN_COMPACT_HEADS4"); // 4 KV heads compact only when asked (LSA sets it)
@@ -15313,8 +15366,8 @@ struct test_flash_attn_ext_sj_kvarn : public test_case {
     double err(const float * a, const float * b, size_t n) override {
         if (inksj) {
             // output rows [D] per (q head, query), then the LSE (lse_out); keep the real half of each row
-            GGML_ASSERT(ns == 0 && rot != 2 && data_case == 0 && !packed_pair);
-            const size_t rows = (size_t) nh*n_q;
+            GGML_ASSERT((ns == 0 || ms_single) && rot != 2 && data_case == 0 && !packed_pair);
+            const size_t rows = (size_t) nh*n_q*n_streams();
             const size_t nl = lse_out ? rows : 0;
             GGML_ASSERT(n == rows*D + nl);
             const int r = (int) (nh/hkv);
@@ -15329,6 +15382,11 @@ struct test_flash_attn_ext_sj_kvarn : public test_case {
         }
         if (packed_pair && !kq_mask_packed_pair_equal(a, b, n, 2*(size_t) D)) { return INFINITY; }
         if (rot != 2) {
+            if (lse_out && ms_single) {
+                const size_t nl = (size_t) nh * n_q * n_streams();
+                GGML_ASSERT(n > nl);
+                return std::max(nmse(a, b, n - nl), nmse(a + (n - nl), b + (n - nl), nl));
+            }
             // A5 trellis + LSE: output and LSE checked separately, so the LSE values (about 8-10 each) do not dilute
             // the output error in one NMSE over CONCAT(out, lse)
             if (lse_out && (body_type == GGML_TYPE_I16 || lse_fix) && ns == 0) {
@@ -15351,6 +15409,9 @@ struct test_flash_attn_ext_sj_kvarn : public test_case {
         }
         if (rot == 2) {
             return "FLASH_ATTN_EXT_SJKVARN_ROT_EXACT";
+        }
+        if (ms_single) {
+            return "FLASH_ATTN_EXT_SJKVARN_MS";
         }
         if (lse_fix) {
             return "FLASH_ATTN_EXT_SJKVARN_LSE_ROUTES"; // own name: the older filters keep their case sets
@@ -15378,7 +15439,7 @@ struct test_flash_attn_ext_sj_kvarn : public test_case {
         GGML_ASSERT(n_ring <= cap && n_ring - 37*(n_streams() - 1) >= n_q);
         GGML_ASSERT(mask_mode >= 0 && mask_mode <= 11);
         GGML_ASSERT(mask_mode != 11 || (ns == 0 && n_q > 8 && n_q <= 32)); // [POSTREV4] 4 users in one unified cache
-        GGML_ASSERT(mask_mode != 7 || (ns == 0 && compact_bound == 0));
+        GGML_ASSERT(mask_mode != 7 || compact_bound == 0);
         GGML_ASSERT(mask_mode != 10 || (ns == 0 && compact_bound == 0 && !row_mask));
         GGML_ASSERT(mask_mode != 9 || (ns == 0 && compact_bound == 0 && rot != 2 && !row_mask));
         GGML_ASSERT(data_case >= 0 && data_case <= 15);
@@ -15417,7 +15478,7 @@ struct test_flash_attn_ext_sj_kvarn : public test_case {
         ggml_set_name(v, "v");
         // Packed masks must also cover the physical ring passed to the generic FA constructor.
         const int64_t mask_kv = packed_pair ? std::max(n_kv_pad(), k->ne[1]) : n_kv_pad();
-        GGML_ASSERT(!mask_bits || (mask_mode == 0 && !row_mask && ns == 0 && !packed_pair && data_case == 0));
+        GGML_ASSERT(!mask_bits || (mask_mode == 0 && !row_mask && (ns == 0 || ms_single) && !packed_pair && data_case == 0));
         ggml_tensor * m = mask_bits ? new_tensor_kq_mask_packed(ctx, mask_kv, n_q, 1, n_streams()) :
             ggml_new_tensor_4d(ctx, GGML_TYPE_F16, mask_kv, n_q, mask_mode == 7 || mask_mode == 10 ? nh : 1, n_streams());
         ggml_set_name(m, "m");
@@ -15434,7 +15495,37 @@ struct test_flash_attn_ext_sj_kvarn : public test_case {
         }
         auto fa = [&](ggml_tensor * qq, bool fused_rot) {
             ggml_tensor * out = nullptr;
-            if (ns > 0) {
+            if (ns > 0 && ms_single) {
+                GGML_ASSERT(ns >= 2 && ns <= GGML_SJKVARN_MAX_STREAMS);
+                GGML_ASSERT(ms_n_kv.empty() || (int64_t) ms_n_kv.size() == ns);
+                ggml_tensor * o = ggml_flash_attn_ext(ctx, qq, k, v, m, 1.0f/sqrtf((float) D), 0.0f, attn_options ? 2.0f : 0.0f);
+                ggml_flash_attn_ext_add_sinks(o, sinks);
+                ggml_flash_attn_ext_set_sj_kvarn(o, body, desc, bits_k, bits_v, (int32_t) n_kv_pad());
+                std::vector<int32_t> n_kv_arr(ns);
+                for (int64_t s = 0; s < ns; ++s) {
+                    n_kv_arr[s] = (int32_t) n_kv_s(s);
+                }
+                ggml_flash_attn_ext_set_sj_kvarn_streams(o, n_kv_arr.data(), ns);
+                ggml_flash_attn_ext_set_n_kv_max(o, compact_bound);
+                ggml_prec_set_acc(o, GGML_PREC_F32);
+                if (ms_row_groups != 0) {
+                    ggml_flash_attn_ext_set_row_groups(o, ms_row_groups);
+                }
+                if (inksj) {
+                    ggml_flash_attn_ext_set_inksj(o);
+                }
+                if (fused_rot) {
+                    ggml_flash_attn_ext_set_sj_kvarn_rot(o, 256);
+                }
+                out = o;
+                if (lse_out) {
+                    GGML_ASSERT(rot != 2);
+                    ggml_tensor * lse = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, nh, n_q, ns);
+                    ggml_set_name(lse, "lse");
+                    ggml_flash_attn_ext_set_lse(o, lse);
+                    out = ggml_concat(ctx, ggml_reshape_1d(ctx, o, ggml_nelements(o)), ggml_reshape_1d(ctx, lse, nh*n_q*ns), 0);
+                }
+            } else if (ns > 0) {
                 // per-stream nodes over views, exactly as llm_graph_context::build_attn_mha splits a multi-stream cache
                 for (int64_t s = 0; s < ns; ++s) {
                     ggml_tensor * qs = ggml_view_4d(ctx, qq, qq->ne[0], qq->ne[1], qq->ne[2], 1, qq->nb[1], qq->nb[2], qq->nb[3], s*qq->nb[3]);
@@ -15596,11 +15687,14 @@ struct test_flash_attn_ext_sj_kvarn : public test_case {
             } else if (strcmp(t->name, "m") == 0 && mask_bits) {
                 // the mask_mode 0 visibility below, as bits
                 const int64_t mkv = t->op_params[0];
-                std::vector<uint8_t> vis((size_t) mkv*n_q);
-                for (int64_t j = 0; j < n_q; ++j) {
-                    const int64_t pos = N() - n_q + j;
-                    for (int64_t p = 0; p < mkv; ++p) {
-                        vis[j*mkv + p] = p <= pos - far_gap && p < N();
+                std::vector<uint8_t> vis((size_t) mkv*n_q*n_streams());
+                for (int64_t s = 0; s < n_streams(); ++s) {
+                    const int64_t Ns = ns > 0 ? N_s(s) : N();
+                    for (int64_t j = 0; j < n_q; ++j) {
+                        const int64_t pos = Ns - n_q + j;
+                        for (int64_t p = 0; p < mkv; ++p) {
+                            vis[(s*n_q + j)*mkv + p] = p <= pos - far_gap && p < Ns;
+                        }
                     }
                 }
                 set_tensor_kq_mask_binary(t, vis, mkv);
@@ -15608,6 +15702,8 @@ struct test_flash_attn_ext_sj_kvarn : public test_case {
                 const int64_t nhm = t->ne[2]; // nh for the per-head mode 7, else 1
                 std::vector<ggml_fp16_t> mask((size_t) n_kv_pad() * n_q * nhm * n_streams());
                 for (int64_t s = 0; s < n_streams(); ++s) {
+                    const int64_t Ss = S_s(s);
+                    const int64_t Bs = B_s(s);
                     const int64_t Ns = ns > 0 ? N_s(s) : N();
                     for (int64_t hm = 0; hm < nhm; ++hm) {
                     const uint32_t kvh = uint32_t(hm / (nh/hkv)); // KV group of q head hm
@@ -15615,7 +15711,7 @@ struct test_flash_attn_ext_sj_kvarn : public test_case {
                         const int64_t pos = Ns - n_q + j;
                         for (int64_t p = 0; p < n_kv_pad(); ++p) {
                             float value = p <= pos - far_gap && p < Ns ? 0.0f : -INFINITY;
-                            if (row_mask && p >= S && p < B()) {
+                            if (row_mask && p >= Ss && p < Bs) {
                                 value = (p / 16 + j + s) % 3 == 0 ? -INFINITY : -0.25f * (float) ((p + 3*j) % 11);
                             }
                             if (mask_mode == 10 && value == 0.0f) {
@@ -15667,10 +15763,14 @@ struct test_flash_attn_ext_sj_kvarn : public test_case {
                 for (size_t i = 0; i < perm.size(); ++i) perm[i] = (int32_t) i;
                 std::shuffle(perm.begin(), perm.end(), std::mt19937(77 + epoch));
                 std::vector<int32_t> dd((size_t) desc_n()*n_streams(), 0);
+                int64_t pool_off = 0;
                 for (int64_t s = 0; s < n_streams(); ++s) {
                     int32_t * d = dd.data() + s*desc_n();
-                    const int64_t Ns = ns > 0 ? N_s(s) : N();
-                    d[GGML_SJKVARN_DESC_S] = S; d[GGML_SJKVARN_DESC_CAP] = cap; d[GGML_SJKVARN_DESC_B] = B(); d[GGML_SJKVARN_DESC_N] = Ns;
+                    const int64_t Ss  = S_s(s);
+                    const int64_t ngs = n_groups_s(s);
+                    const int64_t Bs  = B_s(s);
+                    const int64_t Ns  = ns > 0 ? N_s(s) : N();
+                    d[GGML_SJKVARN_DESC_S] = Ss; d[GGML_SJKVARN_DESC_CAP] = cap; d[GGML_SJKVARN_DESC_B] = Bs; d[GGML_SJKVARN_DESC_N] = Ns;
                     d[GGML_SJKVARN_DESC_QPOS0] = Ns - n_q; d[GGML_SJKVARN_DESC_G] = G; d[GGML_SJKVARN_DESC_D] = D;
                     d[GGML_SJKVARN_DESC_RECBYTES] = rec_bytes(); d[GGML_SJKVARN_DESC_HKV] = hkv;
                     d[GGML_SJKVARN_DESC_BODY_TYPE] = body_type;
@@ -15685,7 +15785,8 @@ struct test_flash_attn_ext_sj_kvarn : public test_case {
                     }
                     if (ns > 0) {
                         d[GGML_SJKVARN_DESC_TABLE] = 1;
-                        for (int64_t g = 0; g < n_groups; ++g) d[GGML_SJKVARN_DESC_N_ENTRIES + g] = perm[s*n_groups + g];
+                        for (int64_t g = 0; g < ngs; ++g) d[GGML_SJKVARN_DESC_N_ENTRIES + g] = perm[pool_off + g];
+                        pool_off += ngs;
                     }
                 }
                 ggml_backend_tensor_set(t, dd.data(), 0, dd.size()*sizeof(int32_t));
@@ -15697,8 +15798,9 @@ struct test_flash_attn_ext_sj_kvarn : public test_case {
                 if (f16_sink) {
                     const int64_t rows = t->ne[1] / n_streams();
                     for (int64_t s = 0; s < n_streams(); ++s) {
-                        auto * sink = (ggml_fp16_t *) (bytes.data() + (s*rows + S + cap)*t->nb[1]);
-                        for (int64_t i = 0; i < S*D*hkv; ++i) { sink[i] = ggml_fp32_to_fp16(uni(-1.0f, 1.0f)); }
+                        const int64_t Ss = S_s(s);
+                        auto * sink = (ggml_fp16_t *) (bytes.data() + (s*rows + Ss + cap)*t->nb[1]);
+                        for (int64_t i = 0; i < Ss*D*hkv; ++i) { sink[i] = ggml_fp32_to_fp16(uni(-1.0f, 1.0f)); }
                     }
                 }
                 ggml_backend_tensor_set(t, bytes.data(), 0, bytes.size());
@@ -15820,6 +15922,81 @@ static void add_sj_fill_cases(std::vector<std::unique_ptr<test_case>> & cases, b
             cases.emplace_back(new test_flash_attn_ext_sj_fill(n_q, 32768, 4, true));
         }
     }
+}
+
+// Multi-stream single-node SJ-KVaRN 4/4 cases (C1: GGML_SJKVARN_MS=1 at n_q=1; C2: GGML_SJKVARN_MSF=1 at n_q=2..8).
+// Filter: -o FLASH_ATTN_EXT_SJKVARN_MS (test mode) or GGML_TEST_SJKVARN_MS_PERF=1 (perf mode).
+static void add_sj_kvarn_ms_cases(std::vector<std::unique_ptr<test_case>> & cases, bool perf) {
+    auto add_ms = [&](int64_t n_q, int64_t nh, int64_t hkv, int64_t n_groups, int64_t n_ring,
+                      ggml_type st, bool f16_sink, int rot, int ns, bool lse,
+                      std::vector<int64_t> n_kv_list = {},
+                      ggml_type body_type = GGML_TYPE_F32, int bk = 4, int bv = 4,
+                      int64_t S_sink = 128, int mask_mode = 0, int compact_bound = 0,
+                      bool attn_options = false, bool sinks_only = false, bool mask_bits = false,
+                      bool inksj = false, int64_t far_gap = 0, uint32_t row_groups = 0) {
+        auto * t = new test_flash_attn_ext_sj_kvarn(n_q, nh, hkv, n_groups, n_ring, false, attn_options,
+            st, S_sink, f16_sink, body_type, bk, bv, rot, ns, mask_mode, 0, compact_bound);
+        t->ms_single     = true;
+        t->lse_out       = lse;
+        t->ms_n_kv       = std::move(n_kv_list);
+        t->sinks_only    = sinks_only;
+        t->mask_bits     = mask_bits;
+        t->inksj         = inksj;
+        t->far_gap       = far_gap;
+        t->ms_row_groups = row_groups;
+        cases.emplace_back(t);
+    };
+
+    if (perf) {
+        // Production Inkling 2 Mini 100K far-attention kill test: S in {2, 4}, n_q in {1, 5}, equal and mixed lengths.
+        for (int64_t n_q : {1, 5}) {
+            add_ms(n_q, 24, 4, 791, 1024, GGML_TYPE_TQ6_0, true, 1, 2, true, {102400, 102400},
+                   GGML_TYPE_F32, 4, 4, 128, 0, 0, false, false, false, true);
+            add_ms(n_q, 24, 4, 791, 1024, GGML_TYPE_TQ6_0, true, 1, 4, true, {102400, 102400, 102400, 102400},
+                   GGML_TYPE_F32, 4, 4, 128, 0, 0, false, false, false, true);
+            add_ms(n_q, 24, 4, 791, 1024, GGML_TYPE_TQ6_0, true, 1, 4, true, {102400, 102400, 51200, 3072},
+                   GGML_TYPE_F32, 4, 4, 128, 0, 0, false, false, false, true);
+            add_ms(n_q, 24, 4, 791, 1024, GGML_TYPE_TQ6_0, true, 1, 2, true, {102400, 3072},
+                   GGML_TYPE_F32, 4, 4, 128, 0, 0, false, false, false, true);
+        }
+        return;
+    }
+
+    // --- C1 (GGML_SJKVARN_MS=1): n_q = 1, S in {2, 3, 4, 8}, F16/Q8_0/TQ6_0, rot 0/1, LSE off/on, equal & mixed ---
+    for (int ns : {2, 3, 4, 8}) {
+        add_ms(1, 24, 4, 12, 300, GGML_TYPE_TQ6_0, true, 0, ns, true);
+    }
+    for (ggml_type st : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_TQ6_0}) {
+        for (int rot : {0, 1}) {
+            for (bool lse : {false, true}) {
+                add_ms(1, 24, 4, 12, 300, st, st == GGML_TYPE_TQ6_0, rot, 4, lse);
+            }
+        }
+    }
+    // Mixed stream lengths: scaled 100K/100K/50K/3K (4096/4096/2048/192), non-multiple-of-128 (192, 320), min 64.
+    for (int rot : {0, 1}) {
+        for (bool lse : {false, true}) {
+            add_ms(1, 24, 4, 29, 300, GGML_TYPE_TQ6_0, true, rot, 4, lse, {4096, 4096, 2048, 192});
+        }
+    }
+    add_ms(1, 24, 4, 29, 300, GGML_TYPE_TQ6_0, true, 1, 4, true, {4096, 2048, 320, 64});
+    add_ms(1, 24, 4, 29, 300, GGML_TYPE_F16,  false, 0, 2, true, {4096, 64});
+    add_ms(1, 24, 4, 29, 300, GGML_TYPE_Q8_0, false, 0, 2, true, {4096, 64});
+    add_ms(1, 24, 4,  1, 128, GGML_TYPE_TQ6_0, true, 1, 2, true, {256, 64});
+    add_ms(1, 24, 4,  1, 128, GGML_TYPE_TQ6_0, true, 1, 2, true, {64, 64}); // gridDim.y == 1 (single-block LSE + rot)
+    add_ms(1, 24, 4, 29, 300, GGML_TYPE_TQ6_0, true, 1, 4, true, {4096, 4096, 2048, 192},
+           GGML_TYPE_F32, 4, 4, 128, 0, 0, false, false, false, true, 11);
+
+    // Guard parity decline cases (each must fall back cleanly and match CPU reference):
+    add_ms(1, 24, 4, 6, 300, GGML_TYPE_TQ6_0, true,  0, 2, false, {}, GGML_TYPE_TURBO4_0);                 // Guard 2: TURBO4 body
+    add_ms(1, 24, 4, 6, 300, GGML_TYPE_TQ6_0, true,  0, 2, false, {}, GGML_TYPE_I16, 3, 3);                // Guard 2: I16 trellis body
+    add_ms(1, 24, 4, 6, 300, GGML_TYPE_TQ6_0, true,  0, 2, false, {}, GGML_TYPE_F32, 4, 4, 128, 0, 0, false, true); // Guard 2: sinks
+    add_ms(1, 24, 4, 6, 300, GGML_TYPE_TQ6_0, true,  0, 2, false, {}, GGML_TYPE_F32, 4, 4, 128, 0, 0, true);        // Guard 2: logit_softcap + sinks
+    add_ms(1, 24, 4, 8,  64, GGML_TYPE_TQ6_0, true,  0, 2, false, {}, GGML_TYPE_F32, 4, 4,  64, 4, 256);   // Guard 2: sparse n_kv_max
+    add_ms(1, 24, 4, 6, 300, GGML_TYPE_TQ6_0, true,  0, 2, false, {}, GGML_TYPE_F32, 4, 4, 128, 0, 0, false, false, false, false, 0, 1u); // Guard 2: row_groups
+    add_ms(1, 16, 2, 6, 300, GGML_TYPE_TQ6_0, true,  0, 2, true);                                          // Guard 3: GQA 8 != 6
+    add_ms(1, 24, 4, 6, 300, GGML_TYPE_TQ6_0, true,  0, 2, false, {}, GGML_TYPE_F32, 4, 4, 128, 7);        // Guard 3: per-head mask (ne[2] > 1)
+    add_ms(1, 24, 4, 6, 300, GGML_TYPE_TQ6_0, true,  0, 2, false, {}, GGML_TYPE_F32, 4, 4, 128, 0, 0, false, false, true); // Guard 4: packed I32 mask
 }
 
 // GGML_OP_SJKVARN_SEAL: CUDA sealer must reproduce the CPU records byte for byte (max_nmse_err 0)
@@ -24722,6 +24899,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
+    add_sj_kvarn_ms_cases(test_cases, false);
     test_cases.emplace_back(new test_sj_kvarn_seal_dyn(256, 128, 4, 128, 384, 128 + 5*128, 128 + 7*128, 9, 3, 4, 4, 16, GGML_TYPE_TQ6_0, GGML_TYPE_F32, true));
     test_cases.emplace_back(new test_sj_kvarn_seal_dyn(256, 128, 4, 128, 384, 128 + 0*128, 128 + 2*128, 9, 3, 4, 4, 16, GGML_TYPE_TQ6_0, GGML_TYPE_F32, true));
     test_cases.emplace_back(new test_sj_kvarn_seal_dyn(256, 128, 4, 128, 384, 128 + 5*128, 128 + 7*128, 9, 3, 4, 4, 16, GGML_TYPE_TQ6_0, GGML_TYPE_TURBO4_0, true));
@@ -25917,6 +26095,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     // [SEAL08] one layer of the 24dense adaptive-tail flush (32 groups x 4 KV heads, tq6_0 ring): GGML_TEST_SEAL_PERF=1
     if (getenv("GGML_TEST_SEAL_PERF") != nullptr) {
         test_cases.emplace_back(new test_sj_kvarn_seal(256, 128, 4, 32, 4, 4, 16, true, GGML_TYPE_TQ6_0));
+        return test_cases;
+    }
+    // [SJKVARN_MS] Multi-stream SJ-KVaRN 4/4 far-attention kill test: GGML_TEST_SJKVARN_MS_PERF=1
+    if (getenv("GGML_TEST_SJKVARN_MS_PERF") != nullptr) {
+        add_sj_kvarn_ms_cases(test_cases, true);
         return test_cases;
     }
     // [INKDEC] Inkling 2 decode attention at 100K, DSpark verify width 5: the SWA / near window nodes over the whole SWA
