@@ -2214,13 +2214,18 @@ void launch_fattn(
             const int sj_fill_default = parallel_blocks;
             parallel_blocks = ggml_cuda_sj_fill_split(nsm, max_blocks_per_sm, ntiles_dst, ntiles_KV,
                                                      n_kv, sj_fill_kv_splits, ggml_nrows(KQV));
-            // engage proof for gates (opt-in path only): printed by a real attention launch, once for the first
-            // call and once for the first call at 64K+ positions
-            static bool sj_fill_logged[2] = { false, false };
-            const int sj_fill_deep = n_kv >= 65536 ? 1 : 0;
-            if (!sj_fill_logged[sj_fill_deep]) {
-                sj_fill_logged[sj_fill_deep] = true;
-                GGML_LOG_INFO("%s: SJ fill split ENGAGED: n_kv %d, split %d (default rule %d)\n", __func__, (int) n_kv, parallel_blocks, sj_fill_default);
+            // engage proof for gates (opt-in path only), printed by a real attention launch: [0] the first call,
+            // [1] the first decode-sized call (<= 16 query rows) at 64K+ positions, [2] the first such call where
+            // the policy picked another split than the default rule (no [2] line in a run = no effect on deep decode)
+            static bool sj_fill_logged[3] = { false, false, false };
+            const bool sj_fill_deep = n_kv >= 65536 && Q->ne[1] <= 16;
+            const bool sj_fill_diff = sj_fill_deep && parallel_blocks != sj_fill_default;
+            if (!sj_fill_logged[0] || (sj_fill_deep && !sj_fill_logged[1]) || (sj_fill_diff && !sj_fill_logged[2])) {
+                sj_fill_logged[0] = true;
+                sj_fill_logged[1] = sj_fill_logged[1] || sj_fill_deep;
+                sj_fill_logged[2] = sj_fill_logged[2] || sj_fill_diff;
+                GGML_LOG_INFO("%s: SJ fill split ENGAGED: n_kv %d, n_q %d, split %d (default rule %d)%s\n", __func__, (int) n_kv, (int) Q->ne[1],
+                        parallel_blocks, sj_fill_default, sj_fill_diff ? " [deep decode, split differs]" : sj_fill_deep ? " [deep decode]" : "");
             }
         }
 
