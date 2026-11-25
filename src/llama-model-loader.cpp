@@ -3104,6 +3104,14 @@ std::unique_ptr<llama_moe_arena> llama_model_loader::load_moe_arena(llama_progre
     const bool full_if_safe = fit_ram && fit_ram_full_arena && !explicit_arena &&
             llama_moe_arena::fits_full_ram_budget(total, available, reserve);
     const bool quota_ok = full_if_safe || llama_moe_arena::fits_ram_budget(total, available, fit_ram, explicit_arena);
+    if (fit_ram && fit_ram_full_arena) {
+        // available_memory() honours a cgroup MemoryMax: a capped scope can take another branch than an uncapped host
+        LLAMA_LOG_INFO("[FIT-RAM] launcher RAM fit: experts %.2f GiB, available %.2f GiB, headroom %.2f GiB -> %s\n",
+                total / double(GiB), available / double(GiB), reserve / double(GiB),
+                explicit_arena ? "LLAMA_MOE_ARENA set: explicit request decides" :
+                full_if_safe ? "branch full-arena (kept whole)" :
+                quota_ok ? "branch fit-share (arena within the --fit RAM share)" : "branch unpinned (over the --fit RAM share)");
+    }
     const bool pin_ok = llama_moe_arena::pin_supported();
     if (available < reserve || total > available - reserve || !pin_ok || !quota_ok) {
         if (!quota_ok) {

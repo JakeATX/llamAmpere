@@ -221,15 +221,26 @@ static bool moe_fill_split() {
     return on;
 }
 
+// FILL_SPLIT proof counters (process-wide, logged on the 'fill paths:' line): split_mixed = fills whose source mixes
+// registered and unregistered bytes (one end inside a registration, the whole range not) copied by the split path;
+// split_bounced = split fills that were still refused and bounced (expected 0).
+static std::atomic<uint64_t> g_fill_split_mixed{0};
+static std::atomic<uint64_t> g_fill_split_bounced{0};
+
 static cudaError_t moe_h2d_fill(void * dst, const void * src, size_t bytes, cudaStream_t stream) {
     if (!moe_fill_split()) {
         return moe_h2d_async(dst, src, bytes, cudaMemcpyHostToDevice, stream);
     }
+    const bool mixed = src && bytes && !ggml_cuda_host_pin_contains(src, bytes) &&
+            (ggml_cuda_host_pin_contains(src, 1) || ggml_cuda_host_pin_contains((const char *) src + bytes - 1, 1));
     const cudaError_t err = ggml_cuda_memcpy_h2d_async(dst, src, bytes, stream);
     if (err != cudaErrorInvalidValue || !dst || !src || !bytes) {
+        if (err == cudaSuccess && mixed) { g_fill_split_mixed.fetch_add(1, std::memory_order_relaxed); }
         return err;
     }
+    (void) cudaGetLastError();
     (void) cudaStreamSynchronize(stream);   // earlier fragments finish before the bounce rewrites the destination
+    g_fill_split_bounced.fetch_add(1, std::memory_order_relaxed);
     return moe_h2d_bounce_copy(dst, src, bytes, stream, false);
 }
 
@@ -2574,17 +2585,6 @@ static bool moe_cache_env_on(const char * name) {
 // Whole experts only. Partial residency (some of an expert's gate/up/down slices on the GPU, the rest on the host)
 // is removed: a partly resident expert still pays the host miss, and the measured whole-only plan held 163 more
 // complete experts at flat speed (home, 2026-10-27). GGML_MOE_CACHE_WHOLE_ONLY=0 is ignored with a warning.
-// r102 STAGE_RESERVE (default off): see moe_cache_build_global_profile.
-static bool moe_cache_stage_reserve() {
-    static const bool on = [] {
-        const char * e = getenv("GGML_MOE_CACHE_STAGE_RESERVE");
-        const bool v = e && strcmp(e, "1") == 0;
-        if (v) { GGML_LOG_INFO("[STAGE-RESERVE] ENGAGED: prefetch staging slots reserved before whole-only residents\n"); }
-        return v;
-    }();
-    return on;
-}
-
 static bool moe_cache_whole_only() {
     static const bool once = [] {
         const char * value = getenv("GGML_MOE_CACHE_WHOLE_ONLY");
@@ -3378,6 +3378,17 @@ static bool moe_prefetch_release_staging(moe_cache_device & device) {
     return true;
 }
 
+// r102 STAGE_RESERVE (default off): see moe_cache_build_global_profile.
+static bool moe_cache_stage_reserve() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_MOE_CACHE_STAGE_RESERVE");
+        const bool v = e && strcmp(e, "1") == 0;
+        if (v) { GGML_LOG_INFO("[STAGE-RESERVE] ENGAGED: prefetch staging slots reserved before whole-only residents\n"); }
+        return v;
+    }();
+    return on;
+}
+
 static bool moe_cache_build_global_profile(moe_cache_session & session, moe_cache_device & device,
         const std::vector<moe_cache_shape *> & pending, size_t budget, bool resize = false) {
     if (session.profile_global_tensors.empty() || (!resize && !device.pools.empty()) || pending.empty()) {
@@ -3918,8 +3929,11 @@ static void moe_cache_log_stats(moe_cache_device & device) {
             device.fused_attempts,
             device.fused_nodes, device.contention_bypasses);
     if (moe_fill_split()) {
-        MOE_CACHE_LOG("[moe-cache] CUDA%d fill paths: batch-filled=%lld direct-filled=%lld bounced=%llu\n", device.physical,
-                device.batch_fills, device.direct_fills, (unsigned long long) g_h2d_bounced.load(std::memory_order_relaxed));
+        MOE_CACHE_LOG("[moe-cache] CUDA%d fill paths: batch-filled=%lld direct-filled=%lld bounced=%llu split-mixed=%llu split-bounced=%llu\n",
+                device.physical, device.batch_fills, device.direct_fills,
+                (unsigned long long) g_h2d_bounced.load(std::memory_order_relaxed),
+                (unsigned long long) g_fill_split_mixed.load(std::memory_order_relaxed),
+                (unsigned long long) g_fill_split_bounced.load(std::memory_order_relaxed));
     }
 }
 

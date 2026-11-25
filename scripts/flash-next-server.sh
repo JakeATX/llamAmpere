@@ -96,12 +96,15 @@ if [[ ${FLASH_NEXT_MULTI_GPU-0} == 1 ]] || (( used_cards > 1 )); then
     echo "flash-next-server: WARN two-card Flash-Next is experimental and very slow unless the host has enough RAM for the experts; this version runs Flash-Next on one card (name it with --device)" >&2
 fi
 if [[ -n $low_cards ]]; then
+    fit_set=0
     for i in "${!shape[@]}"; do
         case ${shape[i]} in
             -ngl) shape[i+1]=auto ;;
-            --fit) shape[i+1]=on ;;
+            --fit) shape[i+1]=on; fit_set=1 ;;
         esac
     done
+    # FLASH_NEXT_FIT_RAM=1 leaves --fit out of the shape: the planner still needs device fit on (an explicit CLI --fit wins)
+    (( fit_set )) || shape+=(--fit on)
     # Skipping light experts needs the card-side expert tables, which a nearly full card cannot hold; the host path
     # computes every expert (#96: a 2x3090 rental with 3.2 GB free stopped on an assertion with skipping on).
     shape+=(--moe-skip off)

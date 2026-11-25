@@ -7923,8 +7923,11 @@ static bool run_arena_stride(ggml_backend_t gpu, ggml_backend_t cpu,
             const char * path = worker_batch ? "batch-filled=" : "direct-filled=";
             mixed_ok &= run_scenario("cache-arena-mixed-pin", nullptr, gpu, cpu, graph, reference, capture, "1", path);
             mixed_ok &= max_field_value(capture.get(), path) == 2 && max_field_value(capture.get(), "fill-fail=") == 0;
-            mixed_ok &= capture.get().find("[FILL-SPLIT] ENGAGED") != std::string::npos ||
-                    capture.get().find("fill paths:") != std::string::npos;
+            // Proof the split path copied the mixed source in place: split-mixed > 0, nothing bounced after a split attempt.
+            mixed_ok &= capture.get().find("fill paths:") != std::string::npos &&
+                    max_field_value(capture.get(), "split-mixed=") > 0 && max_field_value(capture.get(), "split-bounced=") == 0;
+            printf("cache-arena-mixed-pin (FILL_SPLIT) split-mixed=%lld split-bounced=%lld\n",
+                    max_field_value(capture.get(), "split-mixed="), max_field_value(capture.get(), "split-bounced="));
             unpin((void *)prefix);
         }
         ok &= mixed_ok;
