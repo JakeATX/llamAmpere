@@ -728,6 +728,14 @@ static bool inkattn_check(const int cc, const ggml_tensor * dst, const int mode,
     if (lse && (!ggml_is_contiguous(lse) || lse->ne[0] != H || lse->ne[1] != T || lse->ne[2] != S)) {
         return false;
     }
+    if (g*(rows > 0 ? rows : T) > 16) {
+        // [INK180] 17..32 rows: only the hc kernel runs these, so its own launch conditions are checked here
+        const ggml_tensor * hc_gate = inkrel ? ggml_flash_attn_ext_inkrel_gate(dst) : nullptr;
+        if (!inkattn_aligned(dst->data, dst->nb[1], dst->nb[2], dst->nb[3], 16) ||
+                (hc_gate && ((reinterpret_cast<uintptr_t>(hc_gate->data) % 16) != 0 || (hc_gate->nb[1] % 16) != 0))) {
+            return false;
+        }
+    }
     if (inkrel) {
         const ggml_tensor * tab  = ggml_flash_attn_ext_inkrel_table(dst);
         const ggml_tensor * rp   = ggml_flash_attn_ext_inkrel_pos(dst);

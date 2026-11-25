@@ -1559,6 +1559,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     }
 
     bool process(const llama_batch & batch_in) override {
+        if (!use_dev_frnn) {
+            flush_pending_rnn(); // default path: flush before the empty-batch return, as before LLAMA_DSPARK_FRNN_DEV
+        }
         if (batch_in.n_tokens <= 0) {
             return true;
         }
@@ -1576,8 +1579,6 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             } else {
                 flush_pending_rnn();
             }
-        } else {
-            flush_pending_rnn();
         }
 
         // Target prefill may contain token IDs or multimodal embeddings (image chunks).
