@@ -1213,7 +1213,26 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         // fork (INKMU2): 24ink-mu4 keeps the model on the GPU but its 4 x 106K context leaves no room for the drafter
         // (common/preset.cpp): drafter off unless --card-drafter on, as on the small cards
         const bool ink_card = string_ends_with(params.card_preset, "ink") || params.card_preset == "24ink-mu4";
-        if (ink_card && (ink24 ? params.card_drafter == "off" : params.card_drafter != "on")) {
+        // fork (INKMU4X) LLAMA_MU4_DRAFTER=1 (default off): 24ink-mu4 keeps its drafter when the estimate says it fits.
+        // Estimate (MiB) = model file + 631 + 1,449 per 106,496 tokens of -c + drafter (600 + 500 per slot), against
+        // 23,552 - 256. Fitted on RTX 3090 peaks at 4 x 106K with SJ-KVaRN 4/4: 4.4 bpw 2/3/4 slots 17,235 / 18,545 /
+        // 20,133 without and 18,799 / 20,623 / 22,655 with the drafter; 5.4 bpw 4 slots 23,083 without. So a 4.4 bpw
+        // file keeps it at 4 slots, a 5.4 bpw file only up to 2. No estimate (remote model, no file): off, as before.
+        bool mu4_fit = false;
+        if (const char * e = std::getenv("LLAMA_MU4_DRAFTER"); e && std::string(e) == "1" &&
+                params.card_preset == "24ink-mu4" && params.card_drafter == "auto" && !spec_off &&
+                params.speculative.draft.mparams.path.compare(0, 7, "@model/") == 0 && !params.model.path.empty()) {
+            std::error_code ec;
+            const auto bytes = std::filesystem::file_size(params.model.path, ec);
+            if (!ec && params.n_ctx > 0) {
+                const int64_t est = (int64_t) (bytes >> 20) + 631 + (int64_t) params.n_ctx * 1449 / 106496 +
+                    600 + 500 * (int64_t) params.n_parallel;
+                mu4_fit = est <= 23552 - 256;
+                LOG_INF("card preset 24ink-mu4: LLAMA_MU4_DRAFTER=1, estimate %" PRId64 " MiB with the drafter: %s\n", est,
+                        mu4_fit ? "fits, drafter on" : "does not fit, drafter off");
+            }
+        }
+        if (ink_card && !mu4_fit && (ink24 ? params.card_drafter == "off" : params.card_drafter != "on")) {
             if (params.speculative.draft.mparams.path.compare(0, 7, "@model/") == 0) {
                 const bool mu4 = params.card_preset == "24ink-mu4";
                 LOG_INF("card preset %s: drafter off (%s; --card-drafter on forces it)\n", params.card_preset.c_str(),
