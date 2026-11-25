@@ -575,6 +575,14 @@ struct llama_moe_cache::impl {
         const char * e = getenv("LLAMA_MOE_KVTAIL_HOT");
         return (int32_t) std::max(0l, std::min(4096l, e && e[0] ? strtol(e, nullptr, 10) : 64l));
     }();
+    // LLAMA_MOE_KVTAIL_D2D=1 (default off, only read under LLAMA_MOE_KVTAIL): a hot move copies the expert from the slot
+    // that goes to the slot that stays on the device (one bank-to-bank copy per weight, one sync per give-back) instead of
+    // uploading it again from its host copy (~3.4 MB over PCIe each). Same bytes either way.
+    const bool kvtail_d2d = [] {
+        const char * e = getenv("LLAMA_MOE_KVTAIL_D2D");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    size_t kvtail_n_moved_d2d = 0;
     bool elastic_warned = false;
     int32_t res_n_up = 0, res_n_all = 0; // the last resume(): slots uploaded, of the filled slots
     size_t  res_bytes = 0;
@@ -2236,13 +2244,16 @@ struct llama_moe_cache::impl {
 
     // policy of a give-back: group g keeps slots [0, n_keep) and loses [n_keep, n_live). The hottest experts of the
     // slots that go (by decayed use count, at most kvtail_hot) replace the experts victim() would evict first among the
-    // slots that stay, while they are hotter than those. Each moved expert is one synchronous upload from its host copy.
+    // slots that stay, while they are hotter than those. Each moved expert is one synchronous upload from its host copy
+    // (LLAMA_MOE_KVTAIL_D2D=1: one device copy from the slot that goes, one sync per call).
     void kvtail_keep_hot(group & g, int32_t n_keep, int32_t n_live) {
         moe_cache_lru & lru = g.lru;
         if (kvtail_hot <= 0 || nvme != nullptr || n_keep <= 0) {
             return; // (the RAM tier of LLAMA_MOE_NVME_TIER reads through its own batches: no moves there)
         }
         auto heat = [&](int32_t key) { return lru.decayed_crf(lru.key_layer(key), key); };
+        ggml_backend_t be  = devices[g.id].backend;
+        const bool     d2d = kvtail_d2d && be != nullptr;
         std::vector<std::pair<float, int32_t>> hot; // (heat, slot)
         for (int32_t s = n_keep; s < n_live; ++s) {
             if (lru.key_of[s] >= 0) {
@@ -2279,9 +2290,23 @@ struct llama_moe_cache::impl {
             for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                 const ggml_tensor * w    = l.experts[ip];
                 ggml_tensor       * bank = g.banks[ip];
-                ggml_backend_tensor_set(bank, (const uint8_t *) w->data + e*w->nb[2], v*bank->nb[2], bank->nb[2]);
+                if (d2d) {
+                    // slot s is still mapped here: the caller retires and unmaps it after this returns
+                    ggml_reset(ctx_views.get());
+                    ggml_tensor * src_view = ggml_view_3d(ctx_views.get(), bank, bank->ne[0], bank->ne[1], 1, bank->nb[1], bank->nb[2], s*bank->nb[2]);
+                    ggml_tensor * dst_view = ggml_view_3d(ctx_views.get(), bank, bank->ne[0], bank->ne[1], 1, bank->nb[1], bank->nb[2], v*bank->nb[2]);
+                    ggml_backend_view_init(src_view);
+                    ggml_backend_view_init(dst_view);
+                    ggml_backend_tensor_copy_async(be, be, src_view, dst_view);
+                } else {
+                    ggml_backend_tensor_set(bank, (const uint8_t *) w->data + e*w->nb[2], v*bank->nb[2], bank->nb[2]);
+                }
             }
             kvtail_n_moved++;
+            kvtail_n_moved_d2d += d2d ? 1 : 0;
+        }
+        if (d2d) {
+            ggml_backend_synchronize(be); // every move lands before the retired pages are unmapped
         }
     }
 
@@ -2738,8 +2763,8 @@ struct llama_moe_cache::impl {
                 round_n, round_n_swaps, (double) round_n_swaps/round_n, round_n_backlog);
         }
         if (kvtail_n_drop + kvtail_n_grow > 0) {
-            LLAMA_LOG_INFO("llama_moe_cache: [KVTAIL] %zu give-backs (%zu experts retired, %zu hot experts moved to kept slots), %zu take-agains\n",
-                kvtail_n_drop, kvtail_n_retired, kvtail_n_moved, kvtail_n_grow);
+            LLAMA_LOG_INFO("llama_moe_cache: [KVTAIL] %zu give-backs (%zu experts retired, %zu hot experts moved to kept slots, %zu of them on the device), %zu take-agains\n",
+                kvtail_n_drop, kvtail_n_retired, kvtail_n_moved, kvtail_n_moved_d2d, kvtail_n_grow);
         }
         if (stats_copy.hits > 0) {
             LLAMA_LOG_INFO("llama_moe_cache: large batches: %zu experts copied from the cache, %.2f MiB\n", stats_copy.hits, stats_copy.bytes/1024.0/1024.0);
