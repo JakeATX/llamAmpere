@@ -1388,6 +1388,12 @@ struct server_slot {
         return res;
     }
 
+    // [RADIX] LLAMA_CACHE_RADIX_SHARE=1: a copy of a RAM cache entry's state into this slot (the entry stays cached)
+    bool prompt_share(server_prompt_cache & prompt_cache, const server_prompt_cache_state * entry) {
+        loop_guard = {};
+        return prompt_cache.share_restore(entry, ctx_tgt, ctx_dft, id, spec);
+    }
+
     void prompt_clear() {
         sj_kvarn_accepted_end = -1;
         sj_kvarn_idle_pending = false;
@@ -3319,6 +3325,10 @@ private:
             SRV_TRC("%s", "speculative decoding will use checkpoints\n");
         }
 
+        if (server_prefix_radix_enabled()) { // [RADIX]
+            SRV_INF("prompt cache radix: ON (LLAMA_CACHE_RADIX=1, verify %s, cross-chat share %s, min gain %zu tokens)\n",
+                    server_prefix_radix_verify() ? "yes" : "no", server_prefix_radix_share() ? "yes" : "no", server_prefix_radix_share_min());
+        }
         if (server_prefix_borrow_enabled()) { // [S2-BORROW]
             const char * why = borrow_prefix_blocked();
             if (why) {
@@ -4096,6 +4106,11 @@ private:
                     }
                 }
 
+                // [RADIX] a cached chat with the same start holds more of this prompt than the slot does (default off)
+                if (server_prefix_radix_share()) {
+                    radix_share_prefix(*ret, task);
+                }
+
                 // (the TheTom merge left `if (saved || loaded)` here with no `loaded`; update unconditionally as before)
                 prompt_cache->update();
 
@@ -4260,6 +4275,76 @@ private:
             // A draft seq_cp may throw after the target copy was queued.
             llama_memory_update(ctx_tgt);
             if (ctx_dft) { llama_memory_update(ctx_dft); }
+            receiver.prompt_clear();
+        }
+    }
+
+    // [RADIX] LLAMA_CACHE_RADIX_SHARE=1 (default off, needs LLAMA_CACHE_RADIX=1). `receiver` is the idle slot picked for
+    // `task`; its previous content has just been offered to the prompt cache. When a text-only RAM entry computed with
+    // the same adapter scales lets the slot resume deeper into the prompt than its own content does, restore a COPY
+    // of that entry (state, tokens, the one checkpoint to resume at). The slot is then in the state an ordinary cache
+    // load of an entry with a thinned checkpoint list leaves, and STARTED takes its normal path: restore the checkpoint,
+    // cut the tail, read the rest. The entry is not consumed. Any failure leaves `receiver` empty (full read).
+    void radix_share_prefix(server_slot & receiver, const server_task & task) {
+        if (!prompt_cache || receiver.is_processing() || task.type != SERVER_TASK_TYPE_COMPLETION || !task.params.cache_prompt ||
+                task.is_child() || task.is_stateless() || task.tokens.has_media() ||
+                ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
+            return;
+        }
+        const bool   cut_anywhere = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART;
+        const size_t have         = eval_cache_slot_reuse(receiver, task.tokens);
+        // [CKPTASYNC] checkpoint bytes of an async save must have landed before they are copied
+        llama_state_seq_flush(ctx_tgt);
+        if (ctx_dft) {
+            llama_state_seq_flush(ctx_dft);
+        }
+        const common_prompt_checkpoint * checkpoint = nullptr;
+        size_t depth = 0;
+        const server_prompt_cache_state * entry = prompt_cache->share_pick(task.tokens, have, server_prefix_radix_share_min(),
+                cut_anywhere, ckpt_needs_dft(), receiver.n_ctx_cap, checkpoint, depth);
+        if (entry == nullptr) {
+            return;
+        }
+        const auto requested_lora = task.params.lora.empty() ? params_base.lora_adapters : construct_lora_list(task.params.lora);
+        const auto & scales = entry->prompt.lora_scales;
+        bool lora_ok = scales.size() == requested_lora.size();
+        for (size_t i = 0; lora_ok && i < scales.size(); ++i) {
+            lora_ok = scales[i] == requested_lora[i].scale;
+        }
+        size_t need = 0;
+        if (!lora_ok || !server_prefix_borrow_bytes(checkpoint ? checkpoint->size() : 0, sizeof(common_prompt_checkpoint) + 2 * sizeof(void *),
+                    entry->prompt.tokens.size(), sizeof(llama_token), need) ||
+                !prompt_cache->reserve_ram(need) || !prompt_cache->holds(entry)) {
+            SLT_INF(receiver, "prefix share skipped: %s (%zu tokens in a cache entry)\n",
+                    lora_ok ? "no host RAM for the copy" : "the entry was computed with other adapter scales", depth);
+            return;
+        }
+        auto & counts = server_prefix_radix_stats();
+        const int64_t t_start  = ggml_time_us();
+        const size_t  n_entry  = entry->prompt.tokens.size();
+        const size_t  n_bytes  = entry->data.size();
+        try {
+            server_prompt shared;
+            shared.tokens      = entry->prompt.tokens.clone();
+            shared.lora_scales = scales;
+            if (checkpoint) {
+                shared.checkpoints.push_back(*checkpoint);
+            }
+            receiver.eval_cache_restored = false;
+            receiver.prompt_clear();
+            if (!receiver.prompt_share(*prompt_cache, entry)) {
+                throw std::runtime_error("cannot restore the cached state");
+            }
+            receiver.prompt = std::move(shared);
+            receiver.lora   = requested_lora;
+            counts.engaged += 1;
+            counts.tokens  += depth;
+            SLT_INF(receiver, "prefix share ENGAGED: resume at %zu tokens from a cached prompt of %zu tokens (%s; slot had %zu; state copy %.1f MiB in %.1f ms; total %llu shares, %llu tokens, %llu failed)\n",
+                    depth, n_entry, checkpoint ? "checkpoint" : "cut", have, n_bytes / (1024.0 * 1024.0), (ggml_time_us() - t_start) / 1000.0,
+                    (unsigned long long) counts.engaged, (unsigned long long) counts.tokens, (unsigned long long) counts.failed);
+        } catch (const std::exception & err) {
+            counts.failed += 1;
+            SLT_WRN(receiver, "prefix share failed: %s; reading the full prompt\n", err.what());
             receiver.prompt_clear();
         }
     }

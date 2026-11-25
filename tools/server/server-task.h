@@ -856,13 +856,26 @@ struct server_prompt_cache {
     uint64_t            n_radix_lookups = 0;
     std::unordered_map<uint64_t, size_t> radix_lcp(const server_tokens & tokens);
 
+    // [RADIX] LLAMA_CACHE_RADIX_SHARE=1 (default off). share_pick: the text-only RAM entry that lets a slot resume
+    // deepest into `tokens_new`, when that beats `have` (what the slot can already reuse) by `min_gain` tokens.
+    // `depth` is the resume point: the entry's largest prompt checkpoint inside the common prefix (`ckpt`), or the
+    // common prefix itself when `cut_anywhere` (then `ckpt` stays null). nullptr = no such entry.
+    // share_restore: write a copy of that entry's state into the slot's sequence. The entry keeps its bytes and
+    // moves to the young end of the list (evicted last).
+    const server_prompt_cache_state * share_pick(const server_tokens & tokens_new, size_t have, size_t min_gain, bool cut_anywhere,
+            bool need_dft, int32_t n_ctx_max, const common_prompt_checkpoint *& ckpt, size_t & depth);
+    bool share_restore(const server_prompt_cache_state * entry, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot,
+            common_speculative * spec = nullptr);
+
     // write every RAM entry (and the staging area) to the disk tier, oldest first; used at shutdown and
     // before sleeping so that a restarted server finds them. The RAM entries are kept.
     void flush_to_disk();
 
 private:
     // move a RAM entry's state into the slot's contexts; clears the entry's data on success
-    bool restore(server_prompt_cache_state & state, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, common_speculative * spec = nullptr);
+    // keep [RADIX]: the entry keeps its buffers (a shared entry is restored again later)
+    bool restore(server_prompt_cache_state & state, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, common_speculative * spec = nullptr,
+            bool keep = false);
 
     // drop the oldest RAM entry, spilling it to disk first when the disk tier is enabled
     void evict_front();

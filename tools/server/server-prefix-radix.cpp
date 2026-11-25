@@ -18,6 +18,32 @@ bool server_prefix_radix_verify() {
     return on;
 }
 
+bool server_prefix_radix_share() {
+    static const bool on = server_prefix_radix_enabled() && radix_env_on("LLAMA_CACHE_RADIX_SHARE");
+    return on;
+}
+
+size_t server_prefix_radix_share_min() {
+    static const size_t n = [] () -> size_t {
+        const char * e = getenv("LLAMA_CACHE_RADIX_SHARE_MIN");
+        if (e == nullptr || e[0] == '\0') {
+            return 1024;
+        }
+        char * end = nullptr;
+        const long long v = strtoll(e, &end, 10);
+        if (end == e) {
+            return 1024;
+        }
+        return v < 1 ? 1 : (size_t) v;
+    }();
+    return n;
+}
+
+server_prefix_radix_counts & server_prefix_radix_stats() {
+    static server_prefix_radix_counts counts;
+    return counts;
+}
+
 void server_prefix_radix::clear() {
     root.kids.clear();
     root.ids.clear();
