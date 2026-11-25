@@ -6221,6 +6221,12 @@ build_graph:
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
 
+    if (verify_prestage_cb != nullptr) {
+        // VERIFY-PRESTAGE (armed by the drafter's caller under LLAMA_SPEC_VERIFY_PRESTAGE=1; never set otherwise)
+        LLAMA_HOSTPROF_SCOPE("ctx.verify_prestage");
+        verify_prestage_run(res, ubatch);
+    }
+
     if (compute_is_shared() && compute_peer->sched) {
         // the peer's last graph may still be running on its own stream over the shared buffers
         ggml_backend_sched_synchronize(compute_peer->sched.get());

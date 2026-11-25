@@ -122,6 +122,12 @@ struct common_speculative_draft_params {
     // copy-first: history tokens a span may be copied from (the request prompt; < 0: the whole history)
     int32_t n_first_src = -1;
 
+    // VERIFY-PRESTAGE (LLAMA_SPEC_VERIFY_PRESTAGE=1): the caller allows placeholder draft tokens for this sequence this
+    // round. It must then verify *result unchanged (it may only shorten it) in the next target decode, as one batch
+    // [id_last, draft...] of this sequence alone with every row an output, and after that decode ask
+    // common_speculative_prestage_patched() and take the tokens from *result again.
+    bool prestage = false;
+
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);
@@ -131,6 +137,12 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
 
 // process the batch and update the internal state of the speculative context
 bool common_speculative_process(common_speculative * spec, const common_batch & batch);
+
+// VERIFY-PRESTAGE: whether LLAMA_SPEC_VERIFY_PRESTAGE=1 is set, and, after the target decode of a round whose draft
+// params had .prestage set, the number of leading draft rows of seq_id whose placeholder tokens (and q) were replaced
+// in *result / *result_q and in the decoded batch (read once; 0 = the draft was returned or left as it is).
+bool common_speculative_verify_prestage_enabled();
+int32_t common_speculative_prestage_patched(common_speculative * spec, llama_seq_id seq_id);
 
 // Whether process() reads target features strictly on device and can run before llama_synchronize(ctx_tgt).
 bool common_speculative_can_pipe_process(const common_speculative * spec, const common_batch & batch);

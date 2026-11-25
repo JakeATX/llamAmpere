@@ -50,6 +50,15 @@ static float spec_conf_stop_th() {
     return th;
 }
 
+// VERIFY-PRESTAGE (opt-in: LLAMA_SPEC_VERIFY_PRESTAGE=1; unset or 0 = off). See src/llama-verify-prestage.cpp.
+bool common_speculative_verify_prestage_enabled() {
+    static const bool on = [] {
+        const char * v = getenv("LLAMA_SPEC_VERIFY_PRESTAGE");
+        return v != nullptr && atoi(v) != 0;
+    }();
+    return on;
+}
+
 // [RTPORT] LLAMA_PLE_HINT=1: hand the target each token the next check will hold (with its predecessors), so the
 // pages of its per-layer n-gram rows are read while the helper keeps drawing (see llama_ple_hint)
 static void spec_ple_hint(llama_context * ctx_tgt, const common_speculative_draft_params & dp, const llama_tokens * drafted) {
@@ -244,6 +253,8 @@ struct common_speculative_impl {
     virtual bool process_range(const llama_batch & batch, int32_t output_offset) { return output_offset == 0 && process(batch); }
     virtual bool can_pipe_process(int32_t /*n_tokens*/) const { return false; }
     virtual bool is_pipe_dflash() const { return false; }
+    // VERIFY-PRESTAGE: draft rows of seq_id that the last verify decode replaced in place (read once; 0 = none)
+    virtual int32_t prestage_take(llama_seq_id /*seq_id*/) { return 0; }
 
     virtual void draft(common_speculative_draft_params_vec & dparams) = 0;
 
@@ -1045,6 +1056,28 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     mutable llama_seq_id           pending_rnn_seq   = 0;
     mutable std::vector<llama_pos> pending_rnn_pos;
 
+    // VERIFY-PRESTAGE (LLAMA_SPEC_VERIFY_PRESTAGE=1, default off): draft() returns placeholder tokens right after the
+    // draft graph is launched and arms the target's verify hook; the hook (prestage_resolve, inside the target's
+    // verify decode, after its inputs are set) waits for the drafter and writes the real ids and their q into the
+    // caller's result vectors and into the verify ubatch. A placeholder is the committed token with a point-mass q,
+    // so a round whose hook does not fire or does not match still verifies exactly (it only drafts badly).
+    struct prestage_state {
+        bool         active  = false; // a draft decode is in flight and the target's hook is armed
+        llama_seq_id seq     = -1;
+        int32_t      beg     = 0;     // first block row of the seq in the draft batch
+        int32_t      k0      = 0;     // placeholders handed out
+        llama_pos    pos0    = 0;     // position of the committed token (row 0 of the verify batch)
+        llama_token  id_last = LLAMA_TOKEN_NULL;
+        int32_t      sk      = 0;     // K of the sampled walk of this draft (0 = argmax ids)
+        float        st      = 1.0f;  // its draw temperature
+        llama_tokens * result = nullptr;
+        std::vector<std::vector<llama_token_data>> * result_q = nullptr;
+        llama_seq_id patched_seq = -1; // the hook replaced the placeholders of this seq (read once by the caller)
+        int32_t      patched_n   = 0;
+    };
+    mutable prestage_state prestage;
+    uint64_t n_prestage_armed = 0, n_prestage_patched = 0;
+
     bool    is_dflash2     = false;
     bool    is_mrope       = false;
     int32_t selector_top_k = 0;
@@ -1449,7 +1482,103 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         llama_batch_free(batch_inject);
     }
 
+    // VERIFY-PRESTAGE: the hook did not fire for the pending draft (no verify batch followed): disarm it and let the
+    // draft graph finish, as the readback in draft() would have
+    void prestage_drop() const {
+        if (!prestage.active) {
+            return;
+        }
+        prestage.active = false;
+        if (this->params.ctx_tgt) {
+            llama_set_verify_prestage(this->params.ctx_tgt, nullptr, nullptr);
+        }
+        if (this->params.ctx_dft) {
+            llama_synchronize(this->params.ctx_dft);
+        }
+    }
+
+    static bool prestage_cb(void * user, llama_seq_id seq_id, llama_pos pos0, int32_t n_tokens, llama_token * tokens) {
+        return static_cast<common_speculative_impl_draft_dflash *>(user)->prestage_resolve(seq_id, pos0, n_tokens, tokens);
+    }
+
+    // runs inside the target's verify decode: tokens = the verify ubatch's ids (row 0 = the committed token)
+    bool prestage_resolve(llama_seq_id seq_id, llama_pos pos0, int32_t n_tokens, llama_token * tokens) {
+        auto & ps = prestage;
+        if (!ps.active) {
+            return false;
+        }
+        ps.active = false;
+        // waits for the draft graph (the drafter is idle again whatever is decided below)
+        const float * h = llama_get_embeddings_nextn(this->params.ctx_dft);
+        const int32_t k = ps.result ? (int32_t) ps.result->size() : 0;
+        bool match = h != nullptr && seq_id == ps.seq && pos0 == ps.pos0 && k >= 1 && k <= ps.k0 && n_tokens == k + 1 &&
+                tokens[0] == ps.id_last && (ps.sk == 0 || (ps.result_q && (int32_t) ps.result_q->size() == k));
+        for (int32_t i = 1; match && i <= k; ++i) {
+            match = tokens[i] == ps.id_last && (*ps.result)[i - 1] == ps.id_last;
+        }
+        if (!match) {
+            return false; // the caller changed the draft: its rows stay placeholders
+        }
+        const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(this->params.ctx_tgt)));
+        int32_t n_set = 0;
+        for (int32_t i = 1; i <= k; ++i) {
+            // row = [state(rank), id, K candidate ids, K candidate logits] (sampled) or [state(rank), id] (argmax)
+            const float * row = h + (size_t) (ps.beg + i) * n_embd_dec + dspark_rank;
+            if (!(row[0] >= 0.0f && row[0] < (float) n_vocab)) {
+                break;
+            }
+            const llama_token id = (llama_token) row[0];
+            if (ps.sk > 0) {
+                // the same q as the readback in draft()
+                float lmax = row[1 + ps.sk];
+                for (int j = 1; j < ps.sk; ++j) {
+                    lmax = std::max(lmax, row[1 + ps.sk + j]);
+                }
+                std::vector<llama_token_data> q;
+                q.reserve(ps.sk);
+                double z = 0.0;
+                bool found = false;
+                for (int j = 0; j < ps.sk; ++j) {
+                    const float l = row[1 + ps.sk + j];
+                    const float e = std::exp((l - lmax)/ps.st);
+                    q.push_back({ (llama_token) row[1 + j], l, e });
+                    z += e;
+                    found = found || (llama_token) row[1 + j] == id;
+                }
+                if (!found) {
+                    LOG_WRN("%s: sampled DSpark slot %d: drawn id not among the candidates, keeping the placeholders from here\n", __func__, i);
+                    break;
+                }
+                for (auto & c : q) {
+                    c.p = (float) (c.p/z);
+                }
+                (*ps.result_q)[i - 1] = std::move(q);
+            }
+            (*ps.result)[i - 1] = id;
+            tokens[i] = id;
+            n_set = i;
+        }
+        if (n_set == 0) {
+            return false;
+        }
+        ps.patched_seq = ps.seq;
+        ps.patched_n   = k;
+        n_prestage_patched++;
+        return true;
+    }
+
+    int32_t prestage_take(llama_seq_id seq_id) override {
+        if (prestage.patched_n <= 0 || prestage.patched_seq != seq_id) {
+            return 0;
+        }
+        const int32_t n = prestage.patched_n;
+        prestage.patched_n   = 0;
+        prestage.patched_seq = -1;
+        return n;
+    }
+
     void flush_pending_rnn() const {
+        prestage_drop();
         if (!pending_rnn_valid) {
             return;
         }
@@ -1912,6 +2041,49 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         if (ret != 0) {
             LOG_WRN("%s: llama_decode returned %d\n", __func__, ret);
             return;
+        }
+
+        // VERIFY-PRESTAGE: one drafting sequence that asked for it, fixed-length readback (ids from the graph, no stop
+        // rule, no INKDEPTH, no tree, no drafter-logit log): hand out placeholders now, the target's hook reads the ids
+        if (common_speculative_verify_prestage_enabled() && has_rnn_context && dspark_ids && !idp &&
+                common_spec_tree_paths() == 0 && !common_inkspec_log_on() && spec_conf_stop_th() <= 0.0f) {
+            static const bool no_stop = [] { const char * e = getenv("LLAMA_DSPARK_STOP"); return !(e && atof(e) > 0.0); }();
+            llama_seq_id one = -1;
+            int nd = 0;
+            for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
+                if (i_block_beg[s] >= 0) {
+                    nd++;
+                    one = s;
+                }
+            }
+            if (no_stop && nd == 1 && dparams[one].prestage && dparams[one].result != nullptr) {
+                auto & dp = dparams[one];
+                const int32_t k0 = std::min(n_block[one] - 1, ds_cap[one]);
+                if (k0 >= 1 && k0 >= params.n_min && (dspark_sk == 0 || dp.result_q != nullptr) && !tree_greedy &&
+                        llama_set_verify_prestage(this->params.ctx_tgt, prestage_cb, this)) {
+                    dp.result->assign((size_t) k0, dp.id_last);
+                    if (dspark_sk > 0) {
+                        dp.result_q->assign((size_t) k0, std::vector<llama_token_data>{ { dp.id_last, 0.0f, 1.0f } });
+                    }
+                    ds_last[one] = k0;
+                    prestage.active   = true;
+                    prestage.seq      = one;
+                    prestage.beg      = i_block_beg[one];
+                    prestage.k0       = k0;
+                    prestage.pos0     = (llama_pos) n_ctx_seq[one];
+                    prestage.id_last  = dp.id_last;
+                    prestage.sk       = dspark_sk;
+                    prestage.st       = dspark_st;
+                    prestage.result   = dp.result;
+                    prestage.result_q = dp.result_q;
+                    prestage.patched_seq = -1;
+                    prestage.patched_n   = 0;
+                    if (n_prestage_armed++ == 0) {
+                        LOG_INF("%s: verify prestage ENGAGED (LLAMA_SPEC_VERIFY_PRESTAGE=1): the target prepares the verify batch while the draft runs\n", __func__);
+                    }
+                    return;
+                }
+            }
         }
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
@@ -6223,6 +6395,17 @@ bool common_speculative_process(common_speculative * spec, const common_batch & 
     }
 
     return result;
+}
+
+int32_t common_speculative_prestage_patched(common_speculative * spec, llama_seq_id seq_id) {
+    if (spec == nullptr) {
+        return 0;
+    }
+    int32_t n = 0;
+    for (auto & impl : spec->impls) {
+        n = std::max(n, impl->prestage_take(seq_id));
+    }
+    return n;
 }
 
 bool common_speculative_can_pipe_process(const common_speculative * spec, const common_batch & batch) {
