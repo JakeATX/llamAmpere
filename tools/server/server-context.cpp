@@ -6,6 +6,7 @@
 #include "server-chat.h"
 #include "server-eval-cache.h"
 #include "server-numerics-probe.h"
+#include "server-prefix-borrow.h"
 #include "server-loop-guard.h"
 #include "server-par-sample.h"
 #include "server-common.h"
@@ -3318,6 +3319,17 @@ private:
             SRV_TRC("%s", "speculative decoding will use checkpoints\n");
         }
 
+        if (server_prefix_borrow_enabled()) { // [S2-BORROW]
+            const char * why = borrow_prefix_blocked();
+            if (why) {
+                SRV_WRN("prefix borrow: LLAMA_CACHE_BORROW=1 but inactive: %s\n", why);
+            } else {
+                SRV_INF("prefix borrow: ON (LLAMA_CACHE_BORROW=1, min gain %zu tokens, busy donors %s, copy-only reserve skip %s)\n",
+                        server_prefix_borrow_min_gain(), server_prefix_borrow_busy_donor() ? "yes" : "no",
+                        getenv("LLAMA_MEMCP_NORESERVE") && getenv("LLAMA_MEMCP_NORESERVE")[0] == '1' ? "on" : "off");
+            }
+        }
+
         // setup slots
         SRV_INF("initializing, n_slots = %d, n_ctx_slot = %d, kv_unified = '%s'\n",
                 params_base.n_parallel, n_ctx_slot(), params_base.kv_unified ? "true" : "false");
@@ -4094,9 +4106,155 @@ private:
                     task.params.eval_cache_save_at == 0 && !task.tokens.has_mtmd && !task.is_child()) {
                 eval_cache_load(*ret, task);
             }
+
+            // [S2-BORROW] another live slot holds more of this prompt than the chosen one (default off)
+            if (server_prefix_borrow_enabled() && !ret->is_processing()) {
+                borrow_prompt_prefix(*ret, task);
+            }
         }
 
         return ret;
+    }
+
+    // [S2-BORROW] why no request can borrow on this server (nullptr = it can). Fixed after load.
+    const char * borrow_prefix_blocked() const {
+        if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART) {
+            return "the model's memory can be cut at any position (no prompt checkpoints to borrow)";
+        }
+        if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
+            return "the context has no sequence removal";
+        }
+        if (params_base.n_parallel < 2) {
+            return "one slot";
+        }
+        if (n_swa > 0 || (ctx_dft && llama_model_n_swa(llama_get_model(ctx_dft)) > 0)) {
+            return "sliding-window attention";
+        }
+        if (params_base.kv_stream_arena_mib > 0) {
+            return "--kv-stream-arena";
+        }
+        if (!params_base.slot_ctx.empty()) {
+            return "--slot-ctx (per-slot context sizes)";
+        }
+        if (sj_exact_ckpt()) {
+            return "LLAMA_SJKVARN_EXACT_CKPT=1";
+        }
+        return nullptr;
+    }
+
+    // [S2-BORROW] LLAMA_CACHE_BORROW=1 (default off). `receiver` is the idle slot picked for `task`. When another
+    // live slot (idle, reading its prompt or generating) with the same adapters holds a prompt checkpoint inside the
+    // common prefix that covers more tokens than `receiver` can reuse, copy that slot's memory (cross-stream seq_cp of
+    // target and drafter, finished here so the donor may move on) and hand `receiver` the prefix tokens plus a copy
+    // of that one checkpoint. STARTED then takes its normal path: restore the checkpoint (the copied recurrent
+    // state is ahead of the prefix), cut the tail, read the rest of the prompt. The donor is not changed.
+    // Any failure leaves `receiver` empty: it reads the full prompt, as without the flag.
+    void borrow_prompt_prefix(server_slot & receiver, const server_task & task) {
+        if (borrow_prefix_blocked() != nullptr || task.type != SERVER_TASK_TYPE_COMPLETION ||
+                !task.params.cache_prompt || task.is_child() || task.is_stateless() || task.tokens.has_mtmd ||
+                receiver.prompt.tokens.has_mtmd) {
+            return;
+        }
+        const auto requested_lora = task.params.lora.empty() ? params_base.lora_adapters : construct_lora_list(task.params.lora);
+        const size_t have     = eval_cache_slot_reuse(receiver, task.tokens);
+        const size_t min_gain = server_prefix_borrow_min_gain();
+        // [CKPTASYNC] checkpoint bytes of an async save must have landed before they are read or copied
+        llama_state_seq_flush(ctx_tgt);
+        if (ctx_dft) {
+            llama_state_seq_flush(ctx_dft);
+        }
+        server_slot * donor = nullptr;
+        const common_prompt_checkpoint * checkpoint = nullptr;
+        size_t best = have;
+        std::vector<server_prefix_borrow_ckpt> cand;
+        std::vector<const common_prompt_checkpoint *> cand_ptr;
+        for (auto & other : slots) {
+            if (&other == &receiver || other.prompt.tokens.has_mtmd || other.prompt.tokens.empty() ||
+                    (other.state != SLOT_STATE_IDLE && other.state != SLOT_STATE_GENERATING &&
+                     other.state != SLOT_STATE_PROCESSING_PROMPT) ||
+                    (other.state != SLOT_STATE_IDLE && !server_prefix_borrow_busy_donor()) ||
+                    !are_lora_equal(other.lora, requested_lora)) {
+                continue;
+            }
+            const size_t lcp = other.prompt.tokens.get_common_prefix(task.tokens);
+            if (lcp <= best) {
+                continue;
+            }
+            cand.clear();
+            cand_ptr.clear();
+            for (const auto & c : other.prompt.checkpoints) {
+                server_prefix_borrow_ckpt v;
+                v.n_tokens = c.n_tokens;
+                v.pos_min  = c.pos_min;
+                v.pos_max  = c.pos_max;
+                // Only plain checkpoints: a deferred cross-stream KV copy must never overwrite the staging rows of
+                // an exact SJ snapshot. The cheap range test first, the device-side reachability test last.
+                v.restorable = c.n_tokens > 1 && (size_t) c.n_tokens > best && (size_t) c.n_tokens <= lcp &&
+                        !c.data_tgt.empty() && (!ckpt_needs_dft() || !c.data_dft.empty()) &&
+                        llama_sj_kvarn_ckpt_sealed_end(c.data_tgt.data(), c.data_tgt.size(), nullptr) < 0 &&
+                        sj_kvarn_ckpt_reachable(other.id, c);
+                cand.push_back(v);
+                cand_ptr.push_back(&c);
+            }
+            const int pick = server_prefix_borrow_pick(cand, (size_t) other.prompt.n_tokens(), lcp, best,
+                    best == have ? min_gain : 1);
+            if (pick >= 0) {
+                best       = (size_t) cand[pick].n_tokens;
+                donor      = &other;
+                checkpoint = cand_ptr[pick];
+            }
+        }
+        if (!donor) {
+            return;
+        }
+        auto & counts = server_prefix_borrow_stats();
+        // Allocate before touching receiver state; leave the donor and its checkpoints alone.
+        size_t need = 0;
+        if (!server_prefix_borrow_bytes(checkpoint->size(), sizeof(common_prompt_checkpoint) + 2 * sizeof(void *),
+                    best, sizeof(llama_token), need) || (prompt_cache && !prompt_cache->reserve_ram(need))) {
+            SLT_INF(receiver, "prefix borrow skipped: no host RAM for the checkpoint copy (%zu tokens in slot %d)\n", best, donor->id);
+            return;
+        }
+        const int64_t t_start = ggml_time_us();
+        try {
+            server_prompt borrowed;
+            llama_tokens prefix;
+            prefix.reserve(best);
+            for (size_t i = 0; i < best; ++i) {
+                prefix.push_back(donor->prompt.tokens[i]);
+            }
+            borrowed.tokens = server_tokens(std::move(prefix), false);
+            borrowed.checkpoints.push_back(*checkpoint);
+            // A borrowed checkpoint replaces any full eval-cache state. STARTED
+            // must restore it before trimming the donor's live recurrent tail.
+            receiver.eval_cache_restored = false;
+            receiver.prompt_clear();
+            donor->mem.seq_cp(donor->id, receiver.id, -1, -1);
+            // seq_cp defers cross-stream KV bytes until a memory update. Finish
+            // both copies before another queued request can change the donor.
+            const bool target_copied = llama_memory_update(ctx_tgt);
+            const bool draft_copied  = !ctx_dft || llama_memory_update(ctx_dft);
+            if (!target_copied || !draft_copied) {
+                throw std::runtime_error("cannot finish borrowed KV copy");
+            }
+            if (!common_speculative_restore_state(spec.get(), receiver.id, checkpoint->data_spec)) {
+                throw std::runtime_error("cannot restore borrowed speculative state");
+            }
+            receiver.prompt = std::move(borrowed);
+            receiver.lora   = requested_lora;
+            counts.engaged += 1;
+            counts.tokens  += best;
+            SLT_INF(receiver, "prefix borrow ENGAGED: borrowed prefix of %zu tokens from slot %d (%s; slot had %zu; %.1f ms; total %llu borrows, %llu tokens, %llu failed)\n",
+                    best, donor->id, slot_state_name(donor->state), have, (ggml_time_us() - t_start) / 1000.0,
+                    (unsigned long long) counts.engaged, (unsigned long long) counts.tokens, (unsigned long long) counts.failed);
+        } catch (const std::exception & err) {
+            counts.failed += 1;
+            SLT_WRN(receiver, "prefix borrow failed: %s; reading the full prompt\n", err.what());
+            // A draft seq_cp may throw after the target copy was queued.
+            llama_memory_update(ctx_tgt);
+            if (ctx_dft) { llama_memory_update(ctx_dft); }
+            receiver.prompt_clear();
+        }
     }
 
     // [EVALFLAG] the number of prompt tokens the slot can keep for `tokens` without the eval cache: the common
