@@ -514,6 +514,35 @@ static void test_copy_snap() {
 #endif
 }
 
+// LLAMA_RTB_GDNSNAP_DFT policy: a DFlash drafter file with one slot, independent of the MTP-head flag
+static void test_copy_snap_dft() {
+    typedef rtb::copy_snap cs;
+    assert( cs::eligible_dft(true,  true,  true,  1));
+    assert(!cs::eligible_dft(false, true,  true,  1));
+    assert(!cs::eligible_dft(true,  false, true,  1)); // DSpark / MTP / n-gram: not this form
+    assert(!cs::eligible_dft(true,  true,  false, 1)); // no file
+    assert(!cs::eligible_dft(true,  true,  true,  2));
+    // the MTP form never takes a file drafter, so the two never engage together
+    for (int f = 0; f < 2; ++f) {
+        for (int m = 0; m < 2; ++m) {
+            for (int d = 0; d < 2; ++d) {
+                assert(!(cs::eligible(f, m, true, 1) && cs::eligible_dft(f, d, true, 1)));
+            }
+        }
+    }
+#if !defined(_WIN32)
+    unsetenv("LLAMA_RTB_GDNSNAP_DFT");
+    unsetenv("LLAMA_RTB_GDNSNAP");
+    assert(!cs::requested_dft());
+    setenv("LLAMA_RTB_GDNSNAP_DFT", "1", 1);
+    assert(cs::requested_dft());
+    assert(!cs::requested()); // separate flags
+    setenv("LLAMA_RTB_GDNSNAP_DFT", "0", 1);
+    assert(!cs::requested_dft());
+    unsetenv("LLAMA_RTB_GDNSNAP_DFT");
+#endif
+}
+
 int main() {
     setvbuf(stdout, nullptr, _IONBF, 0);
     printf("test-speculative-copy-ctl\n");
@@ -527,6 +556,7 @@ int main() {
     test_req_depth();
     test_hash_gumbel();
     test_copy_snap();
+    test_copy_snap_dft();
     printf("OK\n");
     return 0;
 }

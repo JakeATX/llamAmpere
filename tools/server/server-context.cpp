@@ -2871,16 +2871,19 @@ private:
                     ? rtb::copyctl_cap(common_speculative_copy_params::FIRST_MAX) : 0;
             // LLAMA_RTB_GDNSNAP=1 (default off, speculative-copy-snap.h): a span may also stand in for the built-in MTP
             // head (Qwen 27B, 24dense), rolled back with one pre-span snapshot: no n_rs_seq raise, no ingredient replay
-            const bool snap = rtb::copy_snap::eligible(rtb::copy_snap::requested(), mtp, params.speculative.has_dft(),
-                    params.n_parallel);
+            const bool dflash = params.speculative.has_dft() &&
+                    std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) != types.end();
+            // LLAMA_RTB_GDNSNAP_DFT=1 (default off): the same form for a DFlash drafter file (24dense: DSpine b16)
+            const bool snap_dft = rtb::copy_snap::eligible_dft(rtb::copy_snap::requested_dft(), dflash,
+                    params.speculative.has_dft(), params.n_parallel);
+            const bool snap = snap_dft || rtb::copy_snap::eligible(rtb::copy_snap::requested(), mtp,
+                    params.speculative.has_dft(), params.n_parallel);
             params.speculative.copy_snap = false; // (a resume resolves it again)
             params.speculative.copy_first = common_speculative_copy_params::resolve_first(
                     params.speculative.copy_first, (dspark || snap) && params.n_parallel == 1, first_def);
             // INKCOPY gate (HOME 3090 Ti, 4/4, DSpark d4): edit/quote tasks +33% but normal chat not faster (3K +0.2%,
             // 100K -2.4% over 6 seeds), so auto stays off; opt in with --spec-copy-first 32 or LLAMA_SPEC_COPY_FIRST=32
             // an explicit N needs a drafter a span can stand in for, else it would only raise n_rs_seq / outputs
-            const bool dflash = params.speculative.has_dft() &&
-                    std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) != types.end();
             if (!dspark && !dflash && !snap) {
                 params.speculative.copy_first = 0;
             }
@@ -2893,9 +2896,13 @@ private:
                 params.speculative.copy_first = rtb::copy_snap::clamp_first(params.speculative.copy_first,
                         params.speculative.need_n_rs_seq(), rtb::copy_snap::span_env());
                 params.speculative.copy_snap  = params.speculative.copy_first > 0;
-                SRV_INF("copy-first snapshot form (LLAMA_RTB_GDNSNAP): %s, span cap = %d, n_rs_seq = %u\n",
+                SRV_INF("copy-first snapshot form (%s): %s, span cap = %d, n_rs_seq = %u\n",
+                        snap_dft ? "LLAMA_RTB_GDNSNAP_DFT, file drafter" : "LLAMA_RTB_GDNSNAP",
                         params.speculative.copy_snap ? "ENGAGED" : "not engaged", params.speculative.copy_first,
                         params.speculative.need_n_rs_seq());
+            } else if (rtb::copy_snap::requested_dft() && !rtb::copy_snap::requested()) {
+                SRV_INF("%s", "copy-first snapshot form (LLAMA_RTB_GDNSNAP_DFT): not engaged (needs a DFlash drafter file, "
+                        "one slot, and copy-first on: --spec-copy-first N, LLAMA_SPEC_COPY_FIRST=N or LLAMA_RTB_COPYCTL=1)\n");
             } else if (rtb::copy_snap::requested()) {
                 SRV_INF("%s", "copy-first snapshot form (LLAMA_RTB_GDNSNAP): not engaged (needs the built-in MTP head alone, "
                         "one slot, and copy-first on: --spec-copy-first N, LLAMA_SPEC_COPY_FIRST=N or LLAMA_RTB_COPYCTL=1)\n");

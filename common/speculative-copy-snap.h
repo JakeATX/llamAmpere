@@ -15,6 +15,12 @@
 //                             a layout that has no ring) it is capped at n_rs_seq, so every miss is in place.
 //   LLAMA_RTB_GDNSNAP_SPAN=N  (default 0 = the cap above) A/B only: spans up to N tokens. A span wider than the
 //                             keep-base batch saves a host checkpoint of the recurrent state before its verify.
+//   LLAMA_RTB_GDNSNAP_DFT=1   (default off) the same snapshot form for a FILE drafter on a recurrent target: DFlash
+//                             (24dense: DSpine b16 beside the model), one slot. Without it an explicit copy-first there
+//                             raises n_rs_seq by one full GDN state per span token. The drafter context is attention
+//                             only: it is trimmed with the target (common_memory::seq_rm) on a deep miss and refilled
+//                             by the replay pass; DSpine keeps no per-sequence host state (get_state_size() == 0).
+//                             Independent of LLAMA_RTB_GDNSNAP (which serves the MTP head alone).
 //
 // The verify is the copy-first one (point-mass id match on every span position), so the output law is unchanged.
 
@@ -36,9 +42,19 @@ struct copy_snap {
         return (int32_t) env_num("LLAMA_RTB_GDNSNAP_SPAN", 0, 0, SPAN_MAX);
     }
 
+    static bool requested_dft() {
+        return env_on("LLAMA_RTB_GDNSNAP_DFT");
+    }
+
     // the drafters the snapshot form serves: the built-in MTP head alone, with one slot
     static bool eligible(bool flag, bool mtp, bool has_dft, int32_t n_parallel) {
         return flag && mtp && !has_dft && n_parallel == 1;
+    }
+
+    // file-drafter form (LLAMA_RTB_GDNSNAP_DFT): a DFlash drafter file, one slot. (A drafter context that is itself
+    // recurrent stays correct: the server then checkpoints it per wide round, as it does for any wide draft.)
+    static bool eligible_dft(bool flag, bool dflash, bool has_dft, int32_t n_parallel) {
+        return flag && dflash && has_dft && n_parallel == 1;
     }
 
     // widest span whose verify batch (span + the sampled token) keeps its pre-batch plane; keep-base needs a ring of
