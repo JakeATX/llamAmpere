@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.cuh"
+#include "l2-hints.cuh"
 #include "convert.cuh"
 #include "vecdotq.cuh"
 #include "turbo-quant.cuh"
@@ -1909,7 +1910,8 @@ static __global__ void flash_attn_combine_results(
         const float2 * __restrict__ VKQ_meta,
         float * __restrict__ dst,
         const int parallel_blocks,
-        float * __restrict__ lse = nullptr) { // [TRW-LSE] [H, T, S] row log-sum-exp, same row order as the fixup
+        float * __restrict__ lse = nullptr,  // [TRW-LSE] [H, T, S] row log-sum-exp, same row order as the fixup
+        const bool l2_discard = false) {
     // Dimension 0: threadIdx.x
     // Dimension 1: blockIdx.x
     // Dimension 2: blockIdx.y
@@ -1964,6 +1966,11 @@ static __global__ void flash_attn_combine_results(
         VKQ_denominator += KQ_max_scale * meta[l].y;
     }
 
+    if (l2_discard) { // [L2HINT] GGML_CUDA_L2_HINTS & 1: every read of this row's parts and meta is done; drop them from L2
+        __syncthreads();
+        ggml_cuda_l2_discard_range(VKQ_parts, (int64_t) parallel_blocks*D*sizeof(float), tid, D);
+        ggml_cuda_l2_discard_range(VKQ_meta, (int64_t) parallel_blocks*sizeof(float2), tid, D);
+    }
     if (lse != nullptr && tid == 0) { // rotation-invariant (orthonormal), as the uniform fixup
         lse[j_dst_unrolled] = VKQ_denominator > 0.0f ? kqmax + logf(VKQ_denominator) : -INFINITY;
     }
@@ -2444,7 +2451,7 @@ void launch_fattn(
         combine
             <<<blocks_num_combine, block_dim_combine, nbytes_shared_combine, main_stream>>>
             (dst_tmp.ptr, dst_tmp_meta.ptr, (float *) KQV->data, parallel_blocks,
-             combine_lse ? (float *) ggml_flash_attn_ext_get_lse(KQV)->data : nullptr);
+             combine_lse ? (float *) ggml_flash_attn_ext_get_lse(KQV)->data : nullptr, ggml_cuda_l2_discard_on());
     }
     CUDA_CHECK(cudaGetLastError());
 }
