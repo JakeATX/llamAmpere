@@ -1270,6 +1270,7 @@ struct moe_cache_session {
     bool recycle_budget_set = false;
     size_t recycle_range_limit = 0;
     size_t recycle_base_capacity = 0;
+    size_t recycle_base_registered = 0;
     size_t recycle_page = 0;
     unsigned recycle_flags = 0;
     uint64_t recycle_registered = 0, recycle_released = 0;
@@ -9536,8 +9537,8 @@ bool ggml_cuda_moe_cache_swap_async_test() {
                 moe_cache_mmap_admit(layout, initial_baseline, extra_cap + 1, 0) ||
                 moe_cache_mmap_admit(layout, SIZE_MAX, 1, 0) ||
                 moe_cache_mmap_admit(layout, initial_baseline, 0, initial_limit) ||
-                initial_limit * (256 + sizeof(uint32_t) + 2 * sizeof(size_t)) +
-                    (initial_limit - layout.recycle_base_capacity) * sizeof(moe_cache_mapped_range) +
+                initial_limit * (sizeof(moe_cache_mapped_range) + sizeof(uint32_t) + 2 * sizeof(size_t)) +
+                    (initial_limit - layout.recycle_base_registered) * 256 +
                     512 + 2 * (sizeof(std::vector<int32_t>) + 8 * sizeof(int32_t)) > (4u << 20)) {
             fprintf(stderr, "cache-swap-async: mmap retained admission or registry metadata budget failed\n"); ok = false;
         }
@@ -9546,6 +9547,45 @@ bool ggml_cuda_moe_cache_swap_async_test() {
                 layout.recycle_baseline != initial_baseline || table.recycle_range != std::vector<int32_t>(8, -1)) {
             fprintf(stderr, "cache-swap-async: mmap borrowed source must stay retained\n");
             ok = false;
+        }
+    }
+    {
+        // Match the production mmap layout size, including its staging ranges.
+        moe_cache_session layout;
+        int tensors[144] = {};
+        constexpr size_t page = 4096, ranges = 15678, registered = 15474;
+        layout.mapped_ranges.reserve(ranges);
+        for (size_t t = 0; t < 144; ++t) {
+            auto & table = layout.device_tables[&tensors[t]];
+            const uintptr_t base = 0x100000 + t * 257 * page;
+            table.desc.data = (const void *)base;
+            table.desc.n_expert = 256; table.desc.expert_size = table.host_stride = page;
+            table.addresses.assign(256, (const void *)0x80000000);
+            table.fallback.assign(256, nullptr); table.copy_source.assign(256, nullptr);
+            table.permanent.assign(256, 0);
+            for (size_t e = 0; e < 108 + (t < 126); ++e) {
+                const uintptr_t host = base + e * page;
+                const bool pinned = layout.mapped_ranges.size() < registered;
+                layout.mapped_ranges.push_back({host, host + page, (void *)host, pinned ? nullptr : (void *)host, pinned});
+                table.addresses[e] = table.fallback[e] = table.copy_source[e] = (const void *)host;
+            }
+        }
+        const bool initialized = moe_cache_mmap_init(layout, 0, page);
+        size_t metadata = 512 + 144 * 2 * (sizeof(std::vector<int32_t>) + 256 * sizeof(int32_t));
+        const size_t limit = layout.recycle_range_limit;
+        const size_t per_range = sizeof(moe_cache_mapped_range) + sizeof(uint32_t) + 2 * sizeof(size_t);
+        const bool budget = initialized && limit >= ranges + 3 && layout.recycle_base_registered == registered &&
+                metadata + limit * per_range + (limit - registered) * 256 <= (4u << 20) &&
+                metadata + (limit + 1) * per_range + (limit + 1 - registered) * 256 > (4u << 20);
+        const size_t baseline = layout.recycle_baseline;
+        auto & first = layout.device_tables.at(&tensors[0]);
+        const bool classified = initialized && first.recycle_range[0] == 0 && first.recycle_range[109] == -2;
+        layout.mapped_ranges[0] = {};
+        first.fallback[0] = nullptr; first.addresses[0] = (const void *)0x80000000;
+        if (!budget || !classified || !moe_cache_mmap_init(layout, 0, page) ||
+                layout.recycle_range_limit != limit || layout.recycle_base_registered != registered ||
+                layout.recycle_baseline != baseline) {
+            fprintf(stderr, "cache-swap-async: production mmap layout metadata or retained baseline failed\n"); ok = false;
         }
     }
     for (bool whole : {false, true}) {
@@ -10033,7 +10073,7 @@ static void moe_cache_device_release(moe_cache_session & session, bool retain_so
         if (session.recycle_range_limit) {
             std::vector<moe_cache_mapped_range>().swap(session.mapped_ranges);
         }
-        session.recycle_range_limit = session.recycle_base_capacity = 0;
+        session.recycle_range_limit = session.recycle_base_capacity = session.recycle_base_registered = 0;
         session.recycle_budget_set = false;
         session.recycle_baseline = session.recycle_pinned = session.recycle_peak = 0;
     }
@@ -14058,16 +14098,27 @@ static bool moe_cache_mmap_init(moe_cache_session & session, unsigned flags, siz
         if (entry.second.addresses.size() > (metadata_cap - std::min(metadata, metadata_cap)) / (2 * sizeof(int32_t))) { return false; }
         metadata += entry.second.addresses.size() * 2 * sizeof(int32_t); // live and planner snapshot
     }
-    // Reserve 256 bytes per CUDA registry map node, including allocator overhead.
-    const size_t per_range = 256 + sizeof(uint32_t) + 2 * sizeof(size_t);
+    // Existing registry nodes are part of the cold-source baseline, not added metadata.
+    // Charge the full replacement range vector to cover the reserve allocation peak.
+    const size_t per_range = sizeof(moe_cache_mapped_range) + sizeof(uint32_t) + 2 * sizeof(size_t);
     const size_t capacity = session.mapped_ranges.capacity();
-    if (!session.recycle_range_limit) { session.recycle_base_capacity = capacity; }
+    if (!session.recycle_range_limit) {
+        session.recycle_base_capacity = capacity;
+        session.recycle_base_registered = 0;
+        for (const auto & range : session.mapped_ranges) { session.recycle_base_registered += range.registered; }
+    }
     if (metadata >= metadata_cap || session.recycle_base_capacity >= INT32_MAX ||
+            session.recycle_base_registered > session.recycle_base_capacity ||
             session.recycle_base_capacity > (metadata_cap - metadata) / per_range) { return false; }
     metadata += session.recycle_base_capacity * per_range;
-    const size_t limit = std::min<size_t>(INT32_MAX,
-            session.recycle_base_capacity + (metadata_cap - metadata) / (sizeof(moe_cache_mapped_range) + per_range));
+    const size_t new_nodes = session.recycle_base_capacity - session.recycle_base_registered;
+    if (new_nodes > (metadata_cap - metadata) / 256) { return false; }
+    metadata += new_nodes * 256; // Includes allocator overhead and rollback peaks.
+    size_t limit = std::min<size_t>(INT32_MAX,
+            session.recycle_base_capacity + (metadata_cap - metadata) / (256 + per_range));
+    if (session.recycle_range_limit) { limit = std::min(limit, session.recycle_range_limit); }
     if (capacity > limit) { return false; }
+    metadata += (limit - session.recycle_base_capacity) * (256 + per_range);
     session.recycle_range_limit = limit;
     session.mapped_ranges.reserve(limit);
     std::vector<uint32_t> users(session.mapped_ranges.size(), 0);
@@ -14123,8 +14174,8 @@ static bool moe_cache_mmap_init(moe_cache_session & session, unsigned flags, siz
     }
     session.recycle_peak = std::max(session.recycle_peak, session.recycle_pinned);
     if (session.recycle_pinned > session.recycle_baseline + (96u << 20)) { return false; }
-    MOE_CACHE_LOG("[moe-cache] mmap recycle: initial_resident_projections=%zu registerable_resident_projections=%zu sole_owner_ranges=%zu baseline_bytes=%zu extra_cap_bytes=%u metadata_cap_bytes=%zu; merged ranges retained, synchronous retirement\n",
-            resident, eligible, owned, session.recycle_baseline, 96u << 20, metadata_cap);
+    MOE_CACHE_LOG("[moe-cache] mmap recycle: initial_resident_projections=%zu registerable_resident_projections=%zu sole_owner_ranges=%zu baseline_bytes=%zu extra_cap_bytes=%u metadata_bytes=%zu metadata_cap_bytes=%zu baseline_registry_nodes=%zu; merged ranges retained, synchronous retirement\n",
+            resident, eligible, owned, session.recycle_baseline, 96u << 20, metadata, metadata_cap, session.recycle_base_registered);
     return true;
 }
 
