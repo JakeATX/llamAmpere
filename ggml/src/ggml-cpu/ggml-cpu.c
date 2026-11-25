@@ -3088,6 +3088,7 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 // nop
             } break;
+        case GGML_OP_MOE_OG_SLOTS: // CUDA only (ONEGRAPH); the CPU backend does not take it
         case GGML_OP_COUNT:
             {
                 GGML_ABORT("fatal error");
@@ -3431,6 +3432,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
                 n_tasks = n_threads;
             } break;
         case GGML_OP_NONE:
+        case GGML_OP_MOE_OG_SLOTS: // CUDA only (ONEGRAPH): never computed here
             {
                 n_tasks = 1;
             } break;

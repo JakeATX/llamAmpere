@@ -15,9 +15,6 @@
 #include <type_traits>
 #include <unordered_set>
 
-void llama_pfdiag_kv_begin(uint32_t n);
-void llama_pfdiag_kv_mark(int which);
-void llama_pfdiag_kv_report(const char * tag, size_t n_ub);
 
 //
 // llama_memory_hybrid_idx

@@ -396,7 +396,7 @@ static void ggml_dyn_tallocr_free(struct ggml_dyn_tallocr * alloc) {
     free(alloc);
 }
 
-static size_t ggml_dyn_tallocr_max_size(struct ggml_dyn_tallocr * alloc, int chunk) {
+static size_t ggml_dyn_tallocr_max_size(const struct ggml_dyn_tallocr * alloc, int chunk) {
     return chunk < alloc->n_chunks ? alloc->chunks[chunk]->max_size : 0;
 }
 

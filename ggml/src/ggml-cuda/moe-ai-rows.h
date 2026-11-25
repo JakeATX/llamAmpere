@@ -344,7 +344,7 @@ static void rotate_q8(const float * x, void * vq, int64_t k) {
 
 static inline const int16_t * q8_xs(const void * q) { return (const int16_t *) q; }
 static inline const float * q8_d(const void * q, int64_t K) { return (const float *) ((const uint8_t *) q + (size_t) K*4); }
-static inline const int32_t * q8_xu(const void * q, int64_t K) { return q8_xu_w((void *) q, K); }
+static inline const int32_t * q8_xu(const void * q, int64_t K) { return (const int32_t *) ((const uint8_t *) q + (size_t) K*4) + K/256; }
 
 // scalar reference of the Q8 path (and the non-AVX2 fallback): same integer dots, same float order as the AVX2 kernel
 static void unit_rows_q8_scalar(ublk blk, int k, uint32_t C, int nt, const void * const * xq, int64_t koff,

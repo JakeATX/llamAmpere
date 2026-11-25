@@ -98,17 +98,17 @@ static inline void ggml_moe_og_fence_acq(void) {
 #endif
 #else
 static inline void ggml_moe_og_store_rel(volatile uint64_t * p, uint64_t v) {
-    __atomic_store_n((uint64_t *) p, v, __ATOMIC_RELEASE);
+    __atomic_store_n(p, v, __ATOMIC_RELEASE);
 }
 static inline uint64_t ggml_moe_og_load_acq(const volatile uint64_t * p) {
-    return __atomic_load_n((const uint64_t *) p, __ATOMIC_ACQUIRE);
+    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
 }
 static inline void ggml_moe_og_fence_acq(void) {
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
 }
 static inline void ggml_moe_og_set_if_zero(volatile uint64_t * p, uint64_t v) {
     uint64_t zero = 0;
-    __atomic_compare_exchange_n((uint64_t *) p, &zero, v, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    __atomic_compare_exchange_n(p, &zero, v, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
 }
 #endif
 

@@ -38,7 +38,10 @@ struct kv_host_us {
         on = en && n >= 256; split = find = cp = apply = restore = ctor = 0; t = std::chrono::steady_clock::now();
     }
     void add(double & acc) {
-        if (!on) return; auto n = std::chrono::steady_clock::now();
+        if (!on) {
+            return;
+        }
+        auto n = std::chrono::steady_clock::now();
         acc += std::chrono::duration<double, std::milli>(n - t).count(); t = n;
     }
 };
@@ -257,11 +260,11 @@ llama_kv_cache::llama_kv_cache(
                      bool   k_host_mapped,
                      bool   is_indexer) :
     model(model), hparams(hparams), v_trans(v_trans),
-    n_seq_max(n_seq_max), n_stream((unified && !sj_kvarn.enabled()) ? 1 : n_seq_max), n_swa(n_swa), is_indexer(is_indexer),
+    sj_kvarn(sj_kvarn), n_seq_max(n_seq_max), n_stream((unified && !sj_kvarn.enabled()) ? 1 : n_seq_max), n_swa(n_swa), is_indexer(is_indexer),
     attn_rot_bufs(no_alloc), swa_type(swa_type), ctxs_bufs(no_alloc),
     other(static_cast<llama_kv_cache *>(mem_other)),
     v_cells_impl(other ? other->v_cells_impl : std::make_shared<llama_kv_cells_vec>()),
-    v_cells(*v_cells_impl), sj_kvarn(sj_kvarn) {
+    v_cells(*v_cells_impl) {
 
     // shared cells view the source cache's K/V tensors, so the cell count
     // follows the source allocation: a fitted target can be smaller than the

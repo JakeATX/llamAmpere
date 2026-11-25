@@ -1017,3 +1017,8 @@ private:
     // see llama_kv_cache::get_n_kv_rows
     uint32_t n_kv_rows = 0;
 };
+
+// [PFDIAG] host-time hooks of llama-kv-cache.cpp, called by the hybrid_idx wrapper (LLAMA_DECODE_HOST_US=1)
+void llama_pfdiag_kv_begin(uint32_t n);
+void llama_pfdiag_kv_mark(int which);
+void llama_pfdiag_kv_report(const char * tag, size_t n_ub);
