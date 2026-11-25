@@ -323,7 +323,8 @@ struct ggml_cuda_ar_pipeline {
     ggml_cuda_ar_event_slot  ev_pool[GGML_CUDA_MAX_DEVICES][GGML_CUDA_AR_POOL_SIZE];
 
     // Copy-engine: per-device "I finished reading my peer's host_large"
-    // event.  Indexed by RECORDER device.  Recorded same-device on streams[i]
+    // event.  Indexed by RECORDER device.  Recorded same-device on the stream that
+    // carries the H2Ds (streams[i], or streams_h2d[i] with the duplex wire)
     // after stage 2's last H2D from host_large[peer].  Waited cross-device
     // by peer's stage-1 stream before the next AR overwrites host_large[peer].
     cudaEvent_t              host_large_read_done[GGML_CUDA_MAX_DEVICES];
@@ -434,11 +435,15 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
                       __func__, p->copy_chunk_bytes, GGML_CUDA_AR_COPY_CHUNK_BYTES_MIN);
         p->copy_chunk_bytes = GGML_CUDA_AR_COPY_CHUNK_BYTES_MIN;
     }
-    // Default 0: F32 inputs travel as F32, so the wire adds no rounding to a
-    // tensor-split reduce.  GGML_CUDA_AR_BF16_THRESHOLD=1 brings back the
-    // BF16 round-trip for every reduce (half the bytes, not exact); a larger
-    // value uses BF16 only for inputs of at least that many bytes.
-    p->bf16_threshold   = ggml_cuda_ar_env_u64("GGML_CUDA_AR_BF16_THRESHOLD", 0);
+    // Default 1: BF16 round-trip for every reduce (half the bytes, not exact).
+    // 0 = F32 inputs travel as F32, so the wire adds no rounding to a
+    // tensor-split reduce; a larger value uses BF16 only for inputs of at
+    // least that many bytes.  LLAMA_INK_TSPLIT=1 (Inkling 2 under tensor
+    // split, held to the exact wire) makes 0 the default; the env still wins.
+    {
+        const char * ink = getenv("LLAMA_INK_TSPLIT");
+        p->bf16_threshold = ggml_cuda_ar_env_u64("GGML_CUDA_AR_BF16_THRESHOLD", (ink && atoi(ink) != 0) ? 0 : 1);
+    }
     // Default off: D2H and H2D of one device share streams[i], so a device
     // uploads nothing until all of its downloads are queued behind it.  With
     // GGML_CUDA_AR_DUPLEX=1 the H2Ds get their own stream and the two
