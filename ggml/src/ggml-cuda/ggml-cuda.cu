@@ -11579,11 +11579,12 @@ static bool ggml_cuda_ai_mmv_group_pair(const ggml_tensor * a, const ggml_tensor
 }
 
 static bool ggml_cuda_ai8h_group_member(const ggml_tensor * n) {
-    if (!ggml_cuda_ai8h_group_enabled() || n->op != GGML_OP_MUL_MAT || n->src[0] == nullptr || n->src[1] == nullptr) {
+    if (n->op != GGML_OP_MUL_MAT || n->src[0] == nullptr || n->src[1] == nullptr) {
         return false;
     }
     const ggml_tensor * w = n->src[0];
-    return w->type == GGML_TYPE_AI8H &&
+    // type test first: the env lookup is only reached for AI8H weights
+    return w->type == GGML_TYPE_AI8H && ggml_cuda_ai8h_group_enabled() &&
            w->op == GGML_OP_NONE && w->ne[2] == 1 && w->ne[3] == 1 &&
            w->ne[0] > 0 && w->ne[0] % 128 == 0 && w->ne[1] >= 16 && w->ne[1] % 16 == 0 &&
            n->src[1]->type == GGML_TYPE_F32 && n->type == GGML_TYPE_F32 && ggml_get_op_params_i32(n, 1) == 0;
@@ -16180,7 +16181,8 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 const ggml_glu_op gop = ggml_get_glu_op(glu);
                 const bool oai_ok = (gop != GGML_GLU_OP_SWIGLU_OAI) ||
                     (ggml_get_op_params_f32(glu, 2) == 1.702f && ggml_get_op_params_f32(glu, 3) == 7.0f);
-                if (oai_ok && ggml_cuda_ai65nl_a16_glu_try(
+                // same checks as the stock GLU fusions: shared activations, GLU op list, not swapped
+                if (oai_ok && ggml_cuda_should_fuse_mul_mat(up, gate, glu) && ggml_cuda_ai65nl_a16_glu_try(
                         *cuda_ctx, src0, gate->src[0], src1, glu, gop, ggml_get_op_params_f32(glu, 3))) {
                     cuda_ctx->fusion_stats.mul_mat_glu++;
                     fused_mul_mat_vec = true;
