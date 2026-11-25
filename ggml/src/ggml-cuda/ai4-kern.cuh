@@ -1340,7 +1340,7 @@ static __device__ __forceinline__ int dp4a_us(uint32_t a, uint32_t b, int c) {
     return r;
 }
 
-template <int LAY, int XSH, bool ID, int KT, int STAGES = 2, int WARPS = 4, int MINB = 6, bool DIRECT = false, bool FUSED_X = false, int SPLITS = 1, int LOOP_UNROLL = 1, bool SINGLE_N = false, bool SPW = false, bool GROUPED = false>
+template <int LAY, int XSH, bool ID, int KT, int STAGES = 2, int WARPS = 4, int MINB = 6, bool DIRECT = false, bool FUSED_X = false, int SPLITS = 1, int LOOP_UNROLL = 1, bool SINGLE_N = false, bool SPW = false, bool GROUPED = false, bool FD8 = false>
 static __device__ __forceinline__ void mmvr_body(
         const uint8_t * __restrict__ W, const int8_t * __restrict__ Xq, const float * __restrict__ Xs,
         float * __restrict__ Y, int64_t ldy, int M, int N, int Kr, const idmap idm,
@@ -1355,7 +1355,11 @@ static __device__ __forceinline__ void mmvr_body(
     constexpr int CW = SPW ? 1 : WARPS;
     static_assert(STAGES % 2 == 0, "mmvr: even stages (activation double buffer)");
     static_assert(WARPS >= 2 && (WARPS & (WARPS - 1)) == 0 && WARPS <= 16, "mmvr warps");
-    constexpr bool PERM = KR == 2;
+    // FD8 (GGML_CUDA_AI4_FD, rate 4): the rate-2 whole-row lane map (PERM) with one 4-bit tile row per word: row r's
+    // columns 4..7 are word r (states at shifts 12..0) and columns 0..3 the half-word pair (r - 1, r), so 8 states cost
+    // 2 LDS + 1 PRMT instead of 4 LDS + 2 SHF. MMA rows stay g / g + 8. Same integers per chunk: same bits.
+    static_assert(!FD8 || (KR == 4 && ID && DIRECT && !FUSED_X && !GROUPED && !lay_pair<LAY>()), "FD8 scope: 4-bit direct experts");
+    constexpr bool PERM = KR == 2 || FD8;
     constexpr int  CHB  = ch_bytes<LAY>();
     constexpr int  ST   = mmv_stage_bytes<true, LAY>();
     constexpr int  OSC  = CHB;
@@ -1549,7 +1553,16 @@ static __device__ __forceinline__ void mmvr_body(
         for (int j = 0; j < 4; ++j) {
             uint32_t a[4];
             uint32_t b0, b1;
-            if constexpr (PERM) {
+            if constexpr (FD8) {
+                const uint32_t * ta = tw + 4*j*TW;
+                const uint32_t x0 = ta[g],     y0 = ta[(g + 15) & 15];
+                const uint32_t x1 = ta[g + 8], y1 = ta[g + 7];
+                a[0] = levels4<lay_mul<LAY>()>(__byte_perm(x0, y0, 0x5432));   // row g, columns 0..3: (y0:x0) >> 16
+                a[2] = levels4<lay_mul<LAY>()>(x0);                            // row g, columns 4..7
+                a[1] = levels4<lay_mul<LAY>()>(__byte_perm(x1, y1, 0x5432));   // row g + 8
+                a[3] = levels4<lay_mul<LAY>()>(x1);
+                b0 = xv[j]; b1 = xv[4 + j];
+            } else if constexpr (PERM) {
                 const uint32_t * ta = tw + 4*j*TW;
                 const uint32_t f0 = __funnelshift_l(ta[wa.w1], ta[wa.w0], wa.sh);
                 const uint32_t f1 = __funnelshift_l(ta[wb.w1], ta[wb.w0], wb.sh);
@@ -1755,7 +1768,7 @@ static __device__ __forceinline__ void mmvr_body(
     (void) M;
 }
 
-template <int LAY, int XSH, bool ID, int KT, int STAGES = 2, int WARPS = 4, int MINB = 6, bool DIRECT = false, bool FUSED_X = false, int SPLITS = 1, int LOOP_UNROLL = 1, bool SINGLE_N = false, bool SPW = false>
+template <int LAY, int XSH, bool ID, int KT, int STAGES = 2, int WARPS = 4, int MINB = 6, bool DIRECT = false, bool FUSED_X = false, int SPLITS = 1, int LOOP_UNROLL = 1, bool SINGLE_N = false, bool SPW = false, bool FD8 = false>
 static __global__ void __launch_bounds__(WARPS*32, MINB) mmvr(
         const uint8_t * W, const int8_t * Xq, const float * Xs,
         float * Y, int64_t ldy, int M, int N, int K, const idmap idm) {
@@ -1768,15 +1781,15 @@ static __global__ void __launch_bounds__(WARPS*32, MINB) mmvr(
             m.filter = second ? idm.filter2 : idm.filter;
             m.glu_pfilter = second ? idm.filter : idm.filter2;
             m.glu_prev = second ? idm.glu_prev : idm.glu_prev2;
-            mmvr_body<LAY, XSH, ID, KT, STAGES, WARPS, MINB, DIRECT, FUSED_X, SPLITS, LOOP_UNROLL, SINGLE_N, SPW>(
+            mmvr_body<LAY, XSH, ID, KT, STAGES, WARPS, MINB, DIRECT, FUSED_X, SPLITS, LOOP_UNROLL, SINGLE_N, SPW, false, FD8>(
                     W, Xq, Xs, second ? idm.y2 : Y, ldy, M, N, K, m, nullptr, (int) blockIdx.x - (second ? half : 0));
             return;
         }
     }
-    mmvr_body<LAY, XSH, ID, KT, STAGES, WARPS, MINB, DIRECT, FUSED_X, SPLITS, LOOP_UNROLL, SINGLE_N, SPW>(W, Xq, Xs, Y, ldy, M, N, K, idm);
+    mmvr_body<LAY, XSH, ID, KT, STAGES, WARPS, MINB, DIRECT, FUSED_X, SPLITS, LOOP_UNROLL, SINGLE_N, SPW, false, FD8>(W, Xq, Xs, Y, ldy, M, N, K, idm);
 }
 
-template <int LAY, int XSH, bool ID, int KT, int STAGES = 2, int WARPS = 4, int MINB = 6, bool DIRECT = false, bool FUSED_X = false, int SPLITS = 1, int LOOP_UNROLL = 1, bool SINGLE_N = false, bool SPW = false>
+template <int LAY, int XSH, bool ID, int KT, int STAGES = 2, int WARPS = 4, int MINB = 6, bool DIRECT = false, bool FUSED_X = false, int SPLITS = 1, int LOOP_UNROLL = 1, bool SINGLE_N = false, bool SPW = false, bool FD8 = false>
 static void launch_mmvr(const uint8_t * W, const int8_t * Xq, const float * Xs, float * Y, int64_t ldy,
                         int M, int N, int K, cudaStream_t stream, const idmap & idm = idmap{}, int max_experts = 1) {
     constexpr int smem = WARPS*STAGES*mmv_stage_bytes<true, LAY>();
@@ -1784,7 +1797,7 @@ static void launch_mmvr(const uint8_t * W, const int8_t * Xq, const float * Xs, 
     int dev = 0;
     CUDA_CHECK_AI4K(cudaGetDevice(&dev));
     if (!attr_set[dev & 63]) {
-        CUDA_CHECK_AI4K(cudaFuncSetAttribute(mmvr<LAY, XSH, ID, KT, STAGES, WARPS, MINB, DIRECT, FUSED_X, SPLITS, LOOP_UNROLL, SINGLE_N, SPW>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+        CUDA_CHECK_AI4K(cudaFuncSetAttribute(mmvr<LAY, XSH, ID, KT, STAGES, WARPS, MINB, DIRECT, FUSED_X, SPLITS, LOOP_UNROLL, SINGLE_N, SPW, FD8>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
         attr_set[dev & 63] = true;
     }
     // Direct routing has one slot and token per block; separate dimensions avoid device-side integer division.
@@ -1796,16 +1809,16 @@ static void launch_mmvr(const uint8_t * W, const int8_t * Xq, const float * Xs, 
     if (report && !reported[dev & 63]) {
         cudaFuncAttributes attr;
         int blocks = 0, reserved = 0, sm_shared = 0;
-        CUDA_CHECK_AI4K(cudaFuncGetAttributes(&attr, mmvr<LAY, XSH, ID, KT, STAGES, WARPS, MINB, DIRECT, FUSED_X, SPLITS, LOOP_UNROLL, SINGLE_N, SPW>));
-        CUDA_CHECK_AI4K(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, mmvr<LAY, XSH, ID, KT, STAGES, WARPS, MINB, DIRECT, FUSED_X, SPLITS, LOOP_UNROLL, SINGLE_N, SPW>, WARPS*32, smem));
+        CUDA_CHECK_AI4K(cudaFuncGetAttributes(&attr, mmvr<LAY, XSH, ID, KT, STAGES, WARPS, MINB, DIRECT, FUSED_X, SPLITS, LOOP_UNROLL, SINGLE_N, SPW, FD8>));
+        CUDA_CHECK_AI4K(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, mmvr<LAY, XSH, ID, KT, STAGES, WARPS, MINB, DIRECT, FUSED_X, SPLITS, LOOP_UNROLL, SINGLE_N, SPW, FD8>, WARPS*32, smem));
         CUDA_CHECK_AI4K(cudaDeviceGetAttribute(&reserved, cudaDevAttrReservedSharedMemoryPerBlock, dev));
         CUDA_CHECK_AI4K(cudaDeviceGetAttribute(&sm_shared, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev));
-        fprintf(stderr, "AI23 MMVR resource LAY=%d XSH=%d ID=%d KT=%d ST=%d WARPS=%d MINB=%d DIRECT=%d FUSED_X=%d SPLITS=%d UNROLL=%d SINGLE_N=%d SPW=%d REG=%d STATIC_SHARED=%zu DYNAMIC_SHARED=%d RESERVED_SHARED=%d SM_SHARED=%d LOCAL=%zu ACTIVE_BLOCKS=%d GRID=%u,%u,%u\n",
-                LAY, XSH, ID, KT, STAGES, WARPS, MINB, DIRECT, FUSED_X, SPLITS, LOOP_UNROLL, SINGLE_N, SPW,
+        fprintf(stderr, "AI23 MMVR resource LAY=%d XSH=%d ID=%d KT=%d ST=%d WARPS=%d MINB=%d DIRECT=%d FUSED_X=%d SPLITS=%d UNROLL=%d SINGLE_N=%d SPW=%d FD8=%d REG=%d STATIC_SHARED=%zu DYNAMIC_SHARED=%d RESERVED_SHARED=%d SM_SHARED=%d LOCAL=%zu ACTIVE_BLOCKS=%d GRID=%u,%u,%u\n",
+                LAY, XSH, ID, KT, STAGES, WARPS, MINB, DIRECT, FUSED_X, SPLITS, LOOP_UNROLL, SINGLE_N, SPW, FD8,
                 attr.numRegs, attr.sharedSizeBytes, smem, reserved, sm_shared, attr.localSizeBytes, blocks, grid.x, grid.y, grid.z);
         reported[dev & 63] = true;
     }
-    mmvr<LAY, XSH, ID, KT, STAGES, WARPS, MINB, DIRECT, FUSED_X, SPLITS, LOOP_UNROLL, SINGLE_N, SPW><<<grid, WARPS*32, smem, stream>>>(W, Xq, Xs, Y, ldy, M, N, K, idm);
+    mmvr<LAY, XSH, ID, KT, STAGES, WARPS, MINB, DIRECT, FUSED_X, SPLITS, LOOP_UNROLL, SINGLE_N, SPW, FD8><<<grid, WARPS*32, smem, stream>>>(W, Xq, Xs, Y, ldy, M, N, K, idm);
 }
 
 // ---------------------------------------------------------------------------------------------

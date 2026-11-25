@@ -548,6 +548,45 @@ constexpr bool ai4_mmvr_kt_ok() {
     else { return XSH == 1 ? KT % 256 == 0 : KT % 256 != 0; }
 }
 
+// GGML_CUDA_AI4_FD=1 (opt-in, default off): 4-bit (rate-4) direct and slab-per-warp expert launches decode whole tile rows
+// (mmvr_body FD8): 2 LDS + 1 PRMT per 8 states instead of 4 LDS + 2 SHF; same integer dot per chunk, so bitwise equal.
+// =2 also runs the plain kernel into a scratch copy and prints the bitwise mismatch count per launch (synchronous; skipped
+// for GLU epilogues and paired tables, whose side outputs a second run would disturb).
+static int ai4_fd_mode() {
+    static const int v = ai4_env_int("GGML_CUDA_AI4_FD", nullptr, 0);
+    return v;
+}
+static __global__ void ai4_fd_cmp(const float * a, const float * b, int64_t n, unsigned int * bad) {
+    unsigned int c = 0;
+    for (int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x*blockDim.x) {
+        c += __float_as_uint(a[i]) != __float_as_uint(b[i]);
+    }
+    if (c) atomicAdd(bad, c);
+}
+template <typename FR, typename FN>
+static void ai4_fd_run(bool check, float * Y, int64_t n, cudaStream_t stream, FR ref_launch, FN fd_launch,
+                       const char * tag, int LAY, int M, int K, int cols) {
+    if (!check) {
+        fd_launch(Y);
+        return;
+    }
+    float * ref = nullptr;
+    unsigned int * bad = nullptr;
+    CUDA_CHECK(cudaMallocAsync((void **) &ref, n*sizeof(float), stream));
+    CUDA_CHECK(cudaMallocAsync((void **) &bad, sizeof(unsigned int), stream));
+    CUDA_CHECK(cudaMemcpyAsync(ref, Y, n*sizeof(float), cudaMemcpyDeviceToDevice, stream));
+    CUDA_CHECK(cudaMemsetAsync(bad, 0, sizeof(unsigned int), stream));
+    ref_launch(ref);
+    fd_launch(Y);
+    ai4_fd_cmp<<<(unsigned) std::min<int64_t>((n + 255)/256, 1024), 256, 0, stream>>>(Y, ref, n, bad);
+    unsigned int h = 0;
+    CUDA_CHECK(cudaMemcpyAsync(&h, bad, sizeof(unsigned int), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    CUDA_CHECK(cudaFreeAsync(ref, stream));
+    CUDA_CHECK(cudaFreeAsync(bad, stream));
+    fprintf(stderr, "AI4FD check %s LAY=%d M=%d K=%d cols=%d mismatches=%u\n", tag, LAY, M, K, cols, h);
+}
+
 template <int LAY, int XSH, bool ID, int KT, int STAGES = 2, int WARPS = 4, int MINB = 6, bool DIRECT = false, bool FUSED_X = false, bool SINGLE_N = false>
 static void ai23_launch_mmvr(const uint8_t * W, const int8_t * q, const float * s, float * Y, int64_t ldy,
                              int M, int N, int K, cudaStream_t stream, const ai4k::idmap & idm, int max_tiles) {
@@ -567,6 +606,16 @@ static void ai23_launch_mmvr(const uint8_t * W, const int8_t * q, const float * 
         }
     }
     if constexpr (SINGLE_N && !DIRECT) GGML_ASSERT(N == 1);
+    if constexpr (ID && DIRECT && !FUSED_X && ai4k::lay_rate<LAY>() == 4 && !ai4k::lay_pair<LAY>()) {
+        if (ai4_fd_mode() != 0) {
+            const bool check = ai4_fd_mode() == 2 && idm.glu == nullptr && idm.table2 == nullptr;
+            ai4_fd_run(check, Y, (int64_t) max_tiles*ldy, stream,
+                [&](float * y) { ai4k::launch_mmvr<LAY, XSH, ID, KT, STAGES, WARPS, MINB, DIRECT, FUSED_X, 1, 1, SINGLE_N>(W, q, s, y, ldy, M, N, K, stream, idm, max_tiles); },
+                [&](float * y) { ai4k::launch_mmvr<LAY, XSH, ID, KT, STAGES, WARPS, MINB, DIRECT, FUSED_X, 1, 1, SINGLE_N, false, true>(W, q, s, y, ldy, M, N, K, stream, idm, max_tiles); },
+                "direct", LAY, M, K, max_tiles);
+            return;
+        }
+    }
     if constexpr (!ID && WARPS == 4 && (KT == 5120 || KT == 17408)) {
         static const int stages = ai4_env_int("GGML_CUDA_AI23_MMVR_STAGES", nullptr, 2);
         if (stages == 4) {
@@ -623,6 +672,16 @@ static bool ai4_spw_try(const uint8_t * W, const int8_t * q, const float * s, fl
         }
         if (ai4_table_grouped_try<LAY, XSH, KT>(W, q, s, Y, M, K, stream, idm, max_tiles)) {
             return true;
+        }
+        if constexpr (ai4k::lay_rate<LAY>() == 4 && !ai4k::lay_pair<LAY>()) {
+            if (ai4_fd_mode() != 0) {
+                const bool check = ai4_fd_mode() == 2 && idm.glu == nullptr && idm.table2 == nullptr;
+                ai4_fd_run(check, Y, (int64_t) max_tiles*M, stream,
+                    [&](float * y) { ai4k::launch_mmvr<LAY, XSH, ID, KT, 2, 4, 6, true, false, 1, 1, false, true>(W, q, s, y, M, M, 1, K, stream, idm, max_tiles); },
+                    [&](float * y) { ai4k::launch_mmvr<LAY, XSH, ID, KT, 2, 4, 6, true, false, 1, 1, false, true, true>(W, q, s, y, M, M, 1, K, stream, idm, max_tiles); },
+                    "spw", LAY, M, K, max_tiles);
+                return true;
+            }
         }
         ai4k::launch_mmvr<LAY, XSH, ID, KT, 2, 4, 6, true, false, 1, 1, false, true>(W, q, s, Y, M, M, 1, K, stream, idm, max_tiles);
         return true;
