@@ -31,6 +31,7 @@
 #include "speculative.h"
 #include "speculative-copy.h"
 #include "speculative-copy-ctl.h"
+#include "speculative-lookconf.h"
 #include "speculative-cost-depth.h"
 #include "preset.h"
 #include "spec-tree.h"
@@ -2860,8 +2861,11 @@ private:
                     std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) != types.end();
             // LLAMA_RTB_COPYCTL=1: the cost-model copy controller only copies when copying is measured to pay, so it
             // turns copy-first on by default (span cap LLAMA_RTB_COPYCTL_CAP, 32) where auto would leave it off
-            const int32_t first_def = server_rtb_copyctl(params)
-                    ? rtb::copyctl_cap(common_speculative_copy_params::FIRST_MAX) : 0;
+            // LLAMA_SPEC_LOOKCONF=1 (lookup confidence, see speculative-lookconf.h) does the same with its own cap
+            // (LLAMA_SPEC_LOOKCONF_CAP, 32); it takes over the copy-first decision from the controller
+            const int32_t first_def = common_spec_lookconf_params::enabled()
+                    ? common_spec_lookconf_params::from_env().cap
+                    : server_rtb_copyctl(params) ? rtb::copyctl_cap(common_speculative_copy_params::FIRST_MAX) : 0;
             params.speculative.copy_first = common_speculative_copy_params::resolve_first(
                     params.speculative.copy_first, dspark && params.n_parallel == 1, first_def);
             // INKCOPY gate (HOME 3090 Ti, 4/4, DSpark d4): edit/quote tasks +33% but normal chat not faster (3K +0.2%,
