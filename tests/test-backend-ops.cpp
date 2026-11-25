@@ -19781,6 +19781,128 @@ static void add_inkmu_cases(std::vector<std::unique_ptr<test_case>> & cases) {
     cases.emplace_back(new test_flash_attn_ext_inkmu(3, 6, 1536, 24, 1, true));
 }
 
+// [INKATTN-SR D1] Row-identity check: row r of a T=8 node must match row r of the same data run as two T=4 nodes
+// bit-for-bit when GGML_CUDA_INKATTN_SR=1 (including tiles dead for one group and live for its partner).
+struct test_flash_attn_ext_inksr_ident : public test_case {
+    const int64_t S, kv;
+    const bool sinks, lse_out;
+    const ggml_type tkv;
+
+    test_flash_attn_ext_inksr_ident(int64_t S, int64_t kv, bool sinks, bool lse_out, ggml_type tkv = GGML_TYPE_F16)
+        : S(S), kv(kv), sinks(sinks), lse_out(lse_out), tkv(tkv) {}
+
+    std::string vars() override {
+        return "inksr_id=1,S=" + std::to_string(S) + ",kv=" + std::to_string(kv) + ",sinks=" + std::to_string(sinks) +
+            ",lse=" + std::to_string(lse_out) + ",kv_type=" + ggml_type_name(tkv);
+    }
+    std::string op_desc(ggml_tensor *) override { return "FLASH_ATTN_EXT"; }
+    bool run_whole_graph() override { return true; }
+    double max_nmse_err() override { return 5e-4; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t D = 128, H = 24, Hkv = 8;
+        const float scale = 1.0f/sqrtf((float) D);
+
+        ggml_tensor * q  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, D, 8, H, S);   ggml_set_name(q, "q");
+        ggml_tensor * k  = ggml_new_tensor_4d(ctx, tkv, D, kv, Hkv, S);          ggml_set_name(k, "k");
+        ggml_tensor * v  = ggml_new_tensor_4d(ctx, tkv, D, kv, Hkv, S);          ggml_set_name(v, "v");
+        ggml_tensor * m  = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, 8, H, S);  ggml_set_name(m, "m");
+        ggml_tensor * sk = sinks ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H) : nullptr;
+        if (sk) { ggml_set_name(sk, "s"); }
+
+        ggml_tensor * a8 = ggml_flash_attn_ext(ctx, q, k, v, m, scale, 0.0f, 0.0f);
+        ggml_flash_attn_ext_add_sinks(a8, sk);
+        ggml_prec_set_acc(a8, GGML_PREC_F32);
+
+        ggml_tensor * q_lo = ggml_view_4d(ctx, q, D, 4, H, S, q->nb[1], q->nb[2], q->nb[3], 0);
+        ggml_tensor * q_hi = ggml_view_4d(ctx, q, D, 4, H, S, q->nb[1], q->nb[2], q->nb[3], 4*q->nb[1]);
+        ggml_tensor * m_lo = ggml_view_4d(ctx, m, kv, 4, H, S, m->nb[1], m->nb[2], m->nb[3], 0);
+        ggml_tensor * m_hi = ggml_view_4d(ctx, m, kv, 4, H, S, m->nb[1], m->nb[2], m->nb[3], 4*m->nb[1]);
+
+        ggml_tensor * a_lo = ggml_flash_attn_ext(ctx, q_lo, k, v, m_lo, scale, 0.0f, 0.0f);
+        ggml_flash_attn_ext_add_sinks(a_lo, sk);
+        ggml_prec_set_acc(a_lo, GGML_PREC_F32);
+
+        ggml_tensor * a_hi = ggml_flash_attn_ext(ctx, q_hi, k, v, m_hi, scale, 0.0f, 0.0f);
+        ggml_flash_attn_ext_add_sinks(a_hi, sk);
+        ggml_prec_set_acc(a_hi, GGML_PREC_F32);
+
+        ggml_tensor * a4 = ggml_concat(ctx, a_lo, a_hi, 2);
+
+        ggml_tensor * h0 = ggml_reshape_1d(ctx, a8, ggml_nelements(a8));
+        ggml_tensor * h1 = ggml_reshape_1d(ctx, a4, ggml_nelements(a4));
+        if (lse_out) {
+            ggml_tensor * lse8  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, H, 8, S); ggml_set_name(lse8,  "lse8");
+            ggml_tensor * lselo = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, H, 4, S); ggml_set_name(lselo, "lselo");
+            ggml_tensor * lsehi = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, H, 4, S); ggml_set_name(lsehi, "lsehi");
+            ggml_flash_attn_ext_set_lse(a8,   lse8);
+            ggml_flash_attn_ext_set_lse(a_lo, lselo);
+            ggml_flash_attn_ext_set_lse(a_hi, lsehi);
+            ggml_tensor * lse4 = ggml_concat(ctx, lselo, lsehi, 1);
+            h0 = ggml_concat(ctx, h0, ggml_reshape_1d(ctx, lse8, ggml_nelements(lse8)), 0);
+            h1 = ggml_concat(ctx, h1, ggml_reshape_1d(ctx, lse4, ggml_nelements(lse4)), 0);
+        }
+        ggml_tensor * out = ggml_concat(ctx, h0, h1, 0);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE || t->view_src != nullptr) {
+                continue;
+            }
+            if (strcmp(t->name, "m") == 0) {
+                std::vector<ggml_fp16_t> d(ggml_nelements(t), ggml_fp32_to_fp16(-INFINITY));
+                for (int64_t b = 0; b < S; ++b) {
+                    for (int64_t h = 0; h < t->ne[2]; ++h) {
+                        for (int64_t q = 0; q < 8; ++q) {
+                            // Rows 0..3 and 4..7 have distinct dead/live tiles so paired mixed-liveness is verified.
+                            const int64_t lo = kv >= 64 ? (q < 4 ? 32 : 0) : (q < 4 ? 0 : 16);
+                            const int64_t hi = kv >= 64 ? (q < 4 ? kv - 32 : kv - 16) : (q < 4 ? 16 : kv);
+                            for (int64_t c = lo; c < hi; ++c) {
+                                const int64_t i = ((b*t->ne[2] + h)*t->ne[1] + q)*t->ne[0] + c;
+                                d[i] = ggml_fp32_to_fp16(0.125f*((c + 3*q + 5*h + 7*b) % 17 - 8));
+                            }
+                        }
+                    }
+                }
+                ggml_backend_tensor_set(t, d.data(), 0, d.size()*sizeof(ggml_fp16_t));
+            } else if (strcmp(t->name, "s") == 0) {
+                init_tensor_uniform(t, -10.0f, 10.0f);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        const size_t expected_n = 2 * (size_t) (128 * 24 * 8 * S + (lse_out ? 24 * 8 * S : 0));
+        const char * e_sr    = getenv("GGML_CUDA_INKATTN_SR");
+        const char * e_ia    = getenv("GGML_CUDA_INKATTN");
+        const char * e_fast  = getenv("GGML_CUDA_INKATTN_FAST");
+        const char * e_mu    = getenv("GGML_CUDA_INKATTN_MU");
+        const char * e_minkv = getenv("GGML_CUDA_INKATTN_MIN_KV");
+        const bool sr_on    = e_sr && *e_sr && atoi(e_sr) != 0;
+        const bool ia_on    = !(e_ia && *e_ia && atoi(e_ia) == 0);
+        const bool fast_on  = !(e_fast && *e_fast && atoi(e_fast) == 0);
+        const bool mu_takes = (e_mu && *e_mu && atoi(e_mu) != 0) && S == 1;
+        const int  min_kv   = e_minkv && *e_minkv ? atoi(e_minkv) : 0;
+        if (n == expected_n && sr_on && ia_on && fast_on && !mu_takes && (lse_out || kv >= min_kv)) {
+            const size_t half = n / 2;
+            if (memcmp(a, a + half, half * sizeof(float)) != 0) {
+                double dmax = 0.0;
+                for (size_t i = 0; i < half; ++i) {
+                    dmax = std::max(dmax, (double) fabsf(a[i] - a[half + i]));
+                }
+                printf("[inksr_id] T=8 differs from T=4+4 (max |diff| %.3g) ", dmax);
+                return INFINITY;
+            }
+        }
+        return nmse(a, b, n);
+    }
+};
+
 static void add_inkattn_cases(std::vector<std::unique_ptr<test_case>> & cases, bool perf) {
     auto add = [&](int64_t kv, int64_t nb, int64_t mh, bool sinks, bool lse, int64_t nh = 8, std::array<int64_t, 2> nr23 = {3, 1},
             ggml_type tkv = GGML_TYPE_F16) {
@@ -19800,6 +19922,12 @@ static void add_inkattn_cases(std::vector<std::unique_ptr<test_case>> & cases, b
                 }
             }
             add(kv, 4, 24, false, false);
+        }
+        // [INKATTN-SR D1] multi-user S=4 window perf rows (5 stock vs 6..8 SR)
+        for (ggml_type tkv : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+            for (int64_t nb : {5, 6, 7, 8}) {
+                add(3072, nb, 24, true, false, 8, {3, 4}, tkv);
+            }
         }
         return;
     }
@@ -19905,6 +20033,43 @@ static void add_inkattn_cases(std::vector<std::unique_ptr<test_case>> & cases, b
             add(kv, nb, 8, false, kv >= 1000, 8, {1, 1});
             add(kv, nb, 16, true, kv >= 1000, 4, {4, 1});
             add(kv, 2, 16, false, false, 2, {8, 1});
+        }
+    }
+    // [INKATTN-SR D1] T in {6,7,8} x S in {1,2,4} x {F16,Q8_0} x mh {24,1} x sinks {0,1} x LSE {0,1},
+    // partial & full n_kv {33,1536,3072,4097}; T=9 declines to generic kernels; row-identity T=8 vs T=4+4.
+    // Note: generic fallback for LSE asserts ntiles_KV >= 2 (kv >= 1000), so skip LSE at kv=33 so SR=0 passes too.
+    for (int64_t kv : {33, 1536, 3072, 4097}) {
+        for (int64_t nb : {6, 7, 8}) {
+            for (int64_t S : {1, 2, 4}) {
+                for (ggml_type tkv : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+                    for (int64_t mh : {24, 1}) {
+                        for (bool sinks : {false, true}) {
+                            for (bool lse : {false, true}) {
+                                if (lse && kv < 1000) {
+                                    continue;
+                                }
+                                add(kv, nb, mh, sinks, lse, 8, {3, S}, tkv);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // T=9 must decline SR and match CPU through generic kernels (F16 & Q8_0, S=1 & S=4).
+    for (int64_t S : {1, 4}) {
+        for (ggml_type tkv : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+            add(33,   9, 24, true,  false, 8, {3, S}, tkv);
+            add(1536, 9, 24, false, true,  8, {3, S}, tkv);
+        }
+    }
+    // Row-identity check: row r of T=8 equals row r of T=4 bit-for-bit under GGML_CUDA_INKATTN_SR=1.
+    for (int64_t S : {1, 2, 4}) {
+        for (ggml_type tkv : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+            cases.emplace_back(new test_flash_attn_ext_inksr_ident(S, 33,   true,  false, tkv));
+            cases.emplace_back(new test_flash_attn_ext_inksr_ident(S, 1536, true,  false, tkv));
+            cases.emplace_back(new test_flash_attn_ext_inksr_ident(S, 3072, false, true,  tkv));
+            cases.emplace_back(new test_flash_attn_ext_inksr_ident(S, 4097, true,  true,  tkv));
         }
     }
 }
@@ -25901,6 +26066,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     }
     if (getenv("GGML_TEST_INKATTN") != nullptr) {
         add_inkattn_cases(test_cases, true);
+        return test_cases;
+    }
+    // [INKATTN-SR D1] Fast kill test perf suite: S=4, kv=3072, F16 & Q8_0, rows 5 (stock) vs 6 / 7 / 8 (SR).
+    if (getenv("GGML_TEST_INKSR_PERF") != nullptr) {
+        for (ggml_type tkv : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+            for (int64_t nb : {5, 6, 7, 8}) {
+                test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 4}, 3072, nb, true, true, 0.0f, 0.0f,
+                    GGML_PREC_F32, tkv, tkv, {0, 1, 2, 3}, true, false, 0, 0, 24));
+            }
+        }
         return test_cases;
     }
     const bool test_nvfp4_moe = getenv("GGML_TEST_INK_NVFP4_MOE") != nullptr;
