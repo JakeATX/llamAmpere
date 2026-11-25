@@ -20043,15 +20043,38 @@ struct test_ink_nvfp4_moe : public test_case {
     }
     bool run_whole_graph() override { return true; }
     double max_nmse_err() override { return 1e-3; }
+    static bool not_off(const char * name) {
+        const char * e = getenv(name);
+        return !(e != nullptr && *e && atoi(e) == 0);
+    }
+    bool split_expected() const {
+        const char * act = getenv("GGML_CUDA_NVFP4MOE_ACT");
+        const bool f32act = act != nullptr && (strcmp(act, "f32") == 0 || strcmp(act, "f16") == 0);
+        return w_type == GGML_TYPE_NVFP4 && switch_on("GGML_CUDA_NVFP4MOE_SPLIT") &&
+            not_off("GGML_CUDA_NVFP4MOE") && not_off("GGML_CUDA_INKGLUE") && not_off("GGML_CUDA_INKGLUE_WSUM") &&
+            !f32act && K == 2304 && n_used == 8 && F >= 64 && F < 1152 && (F % 64 == 0) && T >= 1 && T <= 8;
+    }
     const char * required_fusion() override {
         if (w_type == GGML_TYPE_Q8_0) {
             return switch_on("GGML_CUDA_NK_Q8_0_TC") ? "nk_q8_0_tc" : nullptr;
         }
-        return switch_on("GGML_CUDA_NK_NVFP4_TC") ? "nk_nvfp4_tc" : nullptr;
+        if (split_expected()) {
+            return "nvfp4moe_split";
+        }
+        if (F == 1152 && K == 2304 && n_used == 8 && switch_on("GGML_CUDA_NK_NVFP4_TC")) {
+            return "nk_nvfp4_tc";
+        }
+        return nullptr;
     }
     const char * forbidden_fusion() override {
         if (w_type == GGML_TYPE_Q8_0) {
             return switch_on("GGML_CUDA_NK_Q8_0_TC") ? nullptr : "nk_q8_0_tc";
+        }
+        if (split_expected()) {
+            return "nk_nvfp4_tc";
+        }
+        if (switch_on("GGML_CUDA_NVFP4MOE_SPLIT")) {
+            return "nvfp4moe_split";
         }
         return switch_on("GGML_CUDA_NK_NVFP4_TC") ? nullptr : "nk_nvfp4_tc";
     }
@@ -20221,15 +20244,46 @@ static void add_ink_nvfp4_moe_cases(std::vector<std::unique_ptr<test_case>> & ca
         for (int64_t T : {1, 5, 8}) {
             cases.emplace_back(new test_ink_nvfp4_moe(128, 8, 2304, 1152, T, true, false, 0));
         }
+        // INKTSPLIT A1: 2-card shard shapes (F = 576 half, plus uneven 512 / 640) at the same routing patterns
+        for (int64_t T : {1, 2, 3, 4, 5, 6, 7, 8}) {
+            cases.emplace_back(new test_ink_nvfp4_moe(128, 8, 2304, 576, T, true, false, 1));
+        }
+        for (int64_t T : {1, 5, 8}) {
+            cases.emplace_back(new test_ink_nvfp4_moe(128, 8, 2304, 576, T, true, false, 0));
+            cases.emplace_back(new test_ink_nvfp4_moe(128, 8, 2304, 512, T, true, false, 1));
+            cases.emplace_back(new test_ink_nvfp4_moe(128, 8, 2304, 640, T, true, false, 1));
+        }
         return;
     }
     // Correctness: T=1..8, scales on/off, strided & contiguous ids, distinct/correlated/all-shared (N=T) routing.
+    // F = 1152 must decline nvfp4moe_split (even with GGML_CUDA_NVFP4MOE_SPLIT=1) and stay on today's path.
     for (int64_t T : {1, 2, 3, 4, 5, 6, 7, 8}) {
         cases.emplace_back(new test_ink_nvfp4_moe(16, 8, 2304, 1152, T, true,  false, 0));
         cases.emplace_back(new test_ink_nvfp4_moe(16, 8, 2304, 1152, T, false, true,  2));
     }
     cases.emplace_back(new test_ink_nvfp4_moe(32, 8, 2304, 1152, 5, true, false, 1));
     cases.emplace_back(new test_ink_nvfp4_moe(32, 8, 2304, 1152, 8, true, true,  1));
+    // INKTSPLIT A1: split shards F = 576, 512, 640 across T = 1..8, scaled on/off, strided ids, all routing modes
+    for (int64_t F : {576, 512, 640}) {
+        for (int64_t T : {1, 2, 3, 4, 5, 6, 7, 8}) {
+            cases.emplace_back(new test_ink_nvfp4_moe(16, 8, 2304, F, T, true,  false, 0));
+            cases.emplace_back(new test_ink_nvfp4_moe(16, 8, 2304, F, T, false, true,  2));
+        }
+        cases.emplace_back(new test_ink_nvfp4_moe(32, 8, 2304, F, 5, true, false, 1));
+        cases.emplace_back(new test_ink_nvfp4_moe(32, 8, 2304, F, 8, true, true,  1));
+    }
+    // Partial K-chunk edge widths (1 block = 64, 3 blocks = 192, > 32 half-blocks = 1088)
+    for (int64_t T : {1, 5, 8}) {
+        cases.emplace_back(new test_ink_nvfp4_moe(16, 8, 2304,   64, T, true, false, 0));
+        cases.emplace_back(new test_ink_nvfp4_moe(16, 8, 2304, 1088, T, true, true,  1));
+    }
+    cases.emplace_back(new test_ink_nvfp4_moe(16, 8, 2304, 192, 1, false, false, 0));
+    cases.emplace_back(new test_ink_nvfp4_moe(16, 8, 2304, 192, 5, true,  false, 2));
+    // Guard-parity decline checks (K != 2304, n_used != 8): must decline nvfp4moe_split and match CPU reference
+    cases.emplace_back(new test_ink_nvfp4_moe(16, 8, 2240, 576, 1, true, false, 0));
+    cases.emplace_back(new test_ink_nvfp4_moe(16, 8, 2240, 576, 5, true, false, 1));
+    cases.emplace_back(new test_ink_nvfp4_moe(16, 4, 2304, 576, 1, true, false, 0));
+    cases.emplace_back(new test_ink_nvfp4_moe(16, 4, 2304, 576, 5, true, false, 1));
 }
 
 static void add_ink_q8_0_moe_cases(std::vector<std::unique_ptr<test_case>> & cases, bool perf) {
@@ -20251,6 +20305,78 @@ static void add_ink_q8_0_moe_cases(std::vector<std::unique_ptr<test_case>> & cas
     }
     cases.emplace_back(new test_ink_nvfp4_moe(32, 8, 2304, 1152, 5, false, false, 1, GGML_TYPE_Q8_0));
     cases.emplace_back(new test_ink_nvfp4_moe(32, 8, 2304, 1152, 8, false, true,  1, GGML_TYPE_Q8_0));
+}
+
+// INKTSPLIT A2: NVFP4 MoE prefill down shard (GGML_CUDA_NVFP4PF_SPLIT=1, default off) for K % 64 == 0, K >= 128
+struct test_nvfp4pf_split : public test_case {
+    const int n_expert, n_used;
+    const int64_t M, K, ne11, T;
+    test_nvfp4pf_split(int n_expert, int n_used, int64_t M, int64_t K, int64_t ne11, int64_t T)
+        : n_expert(n_expert), n_used(n_used), M(M), K(K), ne11(ne11), T(T) {}
+    std::string op_desc(ggml_tensor *) override { return "NVFP4PF_SPLIT"; }
+    std::string vars() override { return VARS_TO_STR6(n_expert, n_used, M, K, ne11, T); }
+    bool run_whole_graph() override { return true; }
+    double max_nmse_err() override { return 1e-3; }
+    uint64_t op_flops(ggml_tensor *) override {
+        return 2ull * (uint64_t) M * (uint64_t) K * (uint64_t) n_used * (uint64_t) T;
+    }
+    bool pf_split_expected() const {
+        const char * sp = getenv("GGML_CUDA_NVFP4PF_SPLIT");
+        const char * pf = getenv("GGML_CUDA_NVFP4PF");
+        const char * nk = getenv("GGML_CUDA_NK_PF_MM");
+        const bool sp_on = sp != nullptr && atoi(sp) != 0;
+        const bool pf_on = !(pf != nullptr && *pf && atoi(pf) == 0 && strcmp(pf, "k32") != 0 && strcmp(pf, "k64") != 0);
+        const bool nk_on = !(nk != nullptr && *nk && atoi(nk) == 0);
+        return sp_on && pf_on && nk_on && K >= 128 && (K % 64 == 0) && (K % 128 != 0) && (M % 16 == 0) && T >= 512;
+    }
+    const char * required_fusion() override { return pf_split_expected() ? "nk_pf_mm" : nullptr; }
+    const char * forbidden_fusion() override { return (!pf_split_expected() && (K % 128 != 0)) ? "nk_pf_mm" : nullptr; }
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * w   = ggml_new_tensor_3d(ctx, GGML_TYPE_NVFP4, K, M, n_expert);
+        ggml_tensor * x   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32,   K, ne11, T);
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32,   n_used, T);
+        ggml_tensor * sc  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32,   n_expert);
+        ggml_set_name(w, "w"); ggml_set_name(x, "x"); ggml_set_name(ids, "ids"); ggml_set_name(sc, "s_dn");
+        ggml_tensor * mm = ggml_mul_mat_id(ctx, w, x, ids);
+        ggml_tensor * s  = ggml_reshape_3d(ctx, sc, 1, n_expert, 1);
+        s = ggml_repeat_4d(ctx, s, 1, n_expert, T, 1);
+        s = ggml_get_rows(ctx, s, ids);
+        return ggml_mul(ctx, mm, s);
+    }
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 rng(20261125u + (uint32_t) K * 13u + (uint32_t) T * 7u);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (ggml_is_view_op(t->op) || t->op != GGML_OP_NONE) { continue; }
+            if (t->type == GGML_TYPE_I32) {
+                std::vector<int32_t> perm(n_expert), row(n_used);
+                std::iota(perm.begin(), perm.end(), 0);
+                for (int64_t tok = 0; tok < T; ++tok) {
+                    std::shuffle(perm.begin(), perm.end(), rng);
+                    for (int u = 0; u < n_used; ++u) { row[u] = perm[u]; }
+                    ggml_backend_tensor_set(t, row.data(), (size_t) tok * t->nb[1], (size_t) n_used * sizeof(int32_t));
+                }
+            } else if (strcmp(t->name, "s_dn") == 0) {
+                init_tensor_uniform(t, 0.5f, 1.5f);
+            } else {
+                init_tensor_uniform(t, -0.5f, 0.5f);
+            }
+        }
+    }
+};
+
+static void add_nvfp4pf_split_cases(std::vector<std::unique_ptr<test_case>> & cases, bool perf) {
+    if (perf) {
+        for (int64_t K : {576, 512, 640}) {
+            for (int64_t T : {512, 1024, 2048}) {
+                cases.emplace_back(new test_nvfp4pf_split(128, 8, 2304, K, 8, T));
+            }
+        }
+        return;
+    }
+    cases.emplace_back(new test_nvfp4pf_split(128, 8, 2304, 576, 8, 512)); // BN=64 Inkling down shard
+    cases.emplace_back(new test_nvfp4pf_split( 16, 8, 2304, 576, 8, 517)); // BN=128 ragged token tail
+    cases.emplace_back(new test_nvfp4pf_split( 16, 8,   80, 192, 1, 512)); // partial M tile + odd K=3*64
+    cases.emplace_back(new test_nvfp4pf_split( 16, 8, 2304,  64, 8, 512)); // K < 128: declined to MMQ
 }
 
 // PFG-4 (GGML_CUDA_MMQ_Q8PF): dense Q8_0 prompt GEMMs at the Inkling 2 Mini shapes plus tile-edge cases.
@@ -20290,6 +20416,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     std::vector<std::unique_ptr<test_case>> test_cases;
     if (getenv("GGML_TEST_INK_Q8_0_MOE") != nullptr) {
         add_ink_q8_0_moe_cases(test_cases, false);
+        return test_cases;
+    }
+    if (getenv("GGML_TEST_NVFP4PF_SPLIT") != nullptr) {
+        add_nvfp4pf_split_cases(test_cases, false);
         return test_cases;
     }
     if (getenv("GGML_TEST_INKQ8PF") != nullptr) {
@@ -23848,6 +23978,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_gffn_p9(16,  517,  true,  false, 2));
     test_cases.emplace_back(new test_gffn_p9(16,  512,  false, false, 0));
     add_ink_q8_0_moe_cases(test_cases, false);
+    add_nvfp4pf_split_cases(test_cases, false);
     for (bool packed : {false, true}) {
         for (bool gated : {false, true}) {
             for (int64_t T : {1, 2, 5, 8}) {
@@ -26044,6 +26175,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         if (test_q8_0_moe) {
             add_ink_q8_0_moe_cases(test_cases, true);
         }
+        return test_cases;
+    }
+    if (getenv("GGML_TEST_NVFP4PF_SPLIT") != nullptr) {
+        add_nvfp4pf_split_cases(test_cases, true);
         return test_cases;
     }
     // [SEAL08] one layer of the 24dense adaptive-tail flush (32 groups x 4 KV heads, tq6_0 ring): GGML_TEST_SEAL_PERF=1
