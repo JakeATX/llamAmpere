@@ -629,11 +629,12 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         }();
         const float far_bias = far_bias_env_set ? far_bias_env : hparams.lsa_far_bias(il);
         if (far_bias != 0.0f && (hparams.is_swa_mid(il) || hparams.is_lsa_layer(il))) {
-            const int64_t E = table->ne[1] - 1;
-            ggml_tensor * near_rows = ggml_cont(ctx0, ggml_view_3d(ctx0, table, n_head, E, n_tokens, table->nb[1], table->nb[2], 0));
-            ggml_tensor * far_row   = ggml_cont(ctx0, ggml_view_3d(ctx0, table, n_head, 1, n_tokens, table->nb[1], table->nb[2], E*table->nb[1]));
-            far_row = ggml_scale_bias(ctx0, far_row, 1.0f, far_bias);
-            table = ggml_concat(ctx0, near_rows, far_row, 1);
+            const int64_t E_near = std::min<int64_t>(hparams.n_relative_extent, table->ne[1] - 1);
+            const int64_t n_far  = table->ne[1] - E_near;
+            ggml_tensor * near_rows = ggml_cont(ctx0, ggml_view_3d(ctx0, table, n_head, E_near, n_tokens, table->nb[1], table->nb[2], 0));
+            ggml_tensor * far_rows  = ggml_cont(ctx0, ggml_view_3d(ctx0, table, n_head, n_far,  n_tokens, table->nb[1], table->nb[2], E_near*table->nb[1]));
+            far_rows = ggml_scale_bias(ctx0, far_rows, 1.0f, far_bias);
+            table = ggml_concat(ctx0, near_rows, far_rows, 1);
         }
 
         // fork (INKGLUE): one zero-sink fill per graph instead of one per visit (same values). LLAMA_INKLING2_SINK_ONCE=0 = old

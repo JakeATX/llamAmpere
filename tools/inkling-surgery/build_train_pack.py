@@ -160,16 +160,57 @@ def build_long_retrieval_items(
     return items
 
 
+def collect_source_texts_split(repo_root: Path, max_train: int = 360, max_val: int = 100) -> tuple[List[str], List[str]]:
+    """Collect repo source/doc files strictly split into disjoint train vs held-out val by path hash."""
+    exts = {".cpp", ".h", ".c", ".py", ".md", ".cmake", ".sh"}
+    train_paths: List[Path] = []
+    val_paths: List[Path] = []
+    for sub in ("src", "common", "ggml/src", "tools", "docs"):
+        d = repo_root / sub
+        if not d.is_dir():
+            continue
+        for p in sorted(d.rglob("*")):
+            if not p.is_file() or p.suffix not in exts:
+                continue
+            sp = str(p)
+            if "inke21" in sp or ".git" in sp or "build" in sp or "inkling-surgery" in sp:
+                continue
+            sz = p.stat().st_size
+            if 1024 <= sz <= 140_000:
+                rel_s = str(p.relative_to(repo_root))
+                h_val = int(hashlib.sha256(rel_s.encode()).hexdigest()[:8], 16)
+                if h_val % 5 == 0:
+                    val_paths.append(p)
+                else:
+                    train_paths.append(p)
+    rng = random.Random(20261125)
+    rng.shuffle(train_paths)
+    rng.shuffle(val_paths)
+
+    def _read_list(plist: List[Path], limit: int) -> List[str]:
+        out: List[str] = []
+        for p in plist[:limit]:
+            try:
+                txt = p.read_text(encoding="utf-8", errors="ignore")
+                if len(txt) >= 1000:
+                    rel = p.relative_to(repo_root)
+                    out.append(f"// FILE: {rel}\n{txt}\n")
+            except OSError:
+                continue
+        return out
+
+    return _read_list(train_paths, max_train), _read_list(val_paths, max_val)
+
+
 def build_real_long_continuation_items(
     tokenizer: Tokenizer,
     texts: List[str],
     n_items: int,
     target_len: int,
-    loss_tail: int = 256,
+    loss_start: int = 2048,
 ) -> List[Dict[str, torch.Tensor]]:
-    """Build real 8K code/doc continuation items (never saturates to 0 like pure synthetic needles)."""
+    """Build real 8K..16K code/doc items scored on all long-range positions pos >= loss_start."""
     all_ids: List[int] = []
-    # Use reversed text order with offset so these do not duplicate the KL sequences
     for txt in texts[::-1]:
         all_ids.extend(tokenizer.encode(txt, add_special_tokens=False).ids)
         if len(all_ids) >= (n_items + 2) * target_len:
@@ -182,7 +223,8 @@ def build_real_long_continuation_items(
         start = (i * stride) % max(1, len(all_ids) - target_len)
         chunk = all_ids[start : start + target_len]
         if len(chunk) == target_len:
-            mask = [False] * (target_len - loss_tail) + [True] * loss_tail
+            ls = min(loss_start, target_len - 256)
+            mask = [False] * ls + [True] * (target_len - ls)
             items.append(
                 {
                     "ids": torch.tensor(chunk, dtype=torch.int32),
@@ -196,42 +238,60 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--repo-root", type=str, default="/home/jakek/agy-inkmod/wt")
     ap.add_argument("--tokenizer", type=str, default="/mnt/data/inkling2/hf-full/tokenizer.json")
-    ap.add_argument("--out", type=str, default="/home/jakek/agy-inkmod/out/phase1_3a_v2/train_pack_v2.pt")
+    ap.add_argument("--out", type=str, default="/home/jakek/agy-inkmod/out/phase1_3a_v3/train_pack_v3.pt")
+    ap.add_argument("--heldout-txt", type=str, default="/home/jakek/agy-inkmod/out/phase1_3a_v3/heldout_long_eval.txt")
     ap.add_argument("--n-kl", type=int, default=48)
     ap.add_argument("--n-val-kl", type=int, default=4)
+    ap.add_argument("--n-val-long", type=int, default=4)
     ap.add_argument("--kl-len", type=int, default=4096)
     ap.add_argument("--n-ce", type=int, default=64)
     ap.add_argument("--ce-len", type=int, default=8192)
     args = ap.parse_args()
 
     tok = Tokenizer.from_file(args.tokenizer)
-    texts = collect_source_texts(Path(args.repo_root))
-    print(f"[pack] collected {len(texts)} clean source files (zero E21 overlap)")
+    train_texts, val_texts = collect_source_texts_split(Path(args.repo_root))
+    print(f"[pack] strict disjoint split: {len(train_texts)} train files, {len(val_texts)} held-out val files (zero E21 overlap)")
 
-    all_kl = build_kl_sequences(tok, texts, args.n_kl + args.n_val_kl, args.kl_len)
-    val_kl_seqs = all_kl[: args.n_val_kl]
-    kl_seqs = all_kl[args.n_val_kl :]
+    kl_seqs = build_kl_sequences(tok, train_texts, args.n_kl, args.kl_len)
+    val_kl_seqs = build_kl_sequences(tok, val_texts, args.n_val_kl, args.kl_len)
+    val_long_seqs = build_kl_sequences(tok, val_texts[::-1], args.n_val_long, args.ce_len)
 
-    # Build 512-token filler chunks from second half of texts for synthetic needle items
+    # Save held-out unseen long technical/code documents as raw text for Taichi llama-perplexity eval
+    if args.heldout_txt:
+        hp = Path(args.heldout_txt)
+        hp.parent.mkdir(parents=True, exist_ok=True)
+        # Write ~48K tokens of held-out val files so llama-perplexity -c 8192 / 16384 gets multi-chunk ground-truth PPL
+        held_chunks = []
+        tot_chars = 0
+        for t in val_texts:
+            held_chunks.append(t)
+            tot_chars += len(t)
+            if tot_chars >= 220_000:
+                break
+        hp.write_text("\n".join(held_chunks), encoding="utf-8")
+        print(f"[pack] wrote held-out eval text {hp} ({tot_chars/1024:.1f} KB, {len(held_chunks)} unseen files)")
+
     filler_chunks: List[List[int]] = []
-    for txt in texts[::-1]:
+    for txt in train_texts[::-1]:
         ids = tok.encode(txt, add_special_tokens=False).ids
         for i in range(0, len(ids) - 512, 512):
             filler_chunks.append(ids[i : i + 512])
         if len(filler_chunks) >= 400:
             break
 
-    # Mix 50% real 8K code/doc continuation + 50% 8K multi-needle retrieval (interleaved)
-    n_needle = args.n_ce // 2
+    # Mix 75% real 8K code/doc long-range CE (pos >= 2048) + 25% 8K multi-needle retrieval
+    n_needle = args.n_ce // 4
     n_real = args.n_ce - n_needle
-    needle_items = build_long_retrieval_items(tok, filler_chunks, n_needle, args.ce_len)
-    real_items = build_real_long_continuation_items(tok, texts, n_real, args.ce_len, loss_tail=256)
+    needle_items = build_long_retrieval_items(tok, filler_chunks, n_needle, args.ce_len, seed=20261125)
+    real_items = build_real_long_continuation_items(tok, train_texts, n_real, args.ce_len, loss_start=2048)
     ce_items: List[Dict[str, torch.Tensor]] = []
-    for i in range(max(len(needle_items), len(real_items))):
-        if i < len(real_items):
-            ce_items.append(real_items[i])
-        if i < len(needle_items):
-            ce_items.append(needle_items[i])
+    ri, ni = 0, 0
+    while ri < len(real_items) or ni < len(needle_items):
+        for _ in range(3):
+            if ri < len(real_items):
+                ce_items.append(real_items[ri]); ri += 1
+        if ni < len(needle_items):
+            ce_items.append(needle_items[ni]); ni += 1
 
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -239,10 +299,12 @@ def main() -> None:
         {
             "kl_seqs": kl_seqs,
             "val_kl_seqs": val_kl_seqs,
+            "val_long_seqs": val_long_seqs,
             "ce_items": ce_items,
             "meta": {
                 "n_kl": len(kl_seqs),
                 "n_val_kl": len(val_kl_seqs),
+                "n_val_long": len(val_long_seqs),
                 "kl_len": args.kl_len,
                 "n_ce": len(ce_items),
                 "n_real_ce": len(real_items),
@@ -256,8 +318,8 @@ def main() -> None:
     avg_mask = sum(int(it["loss_mask"].sum().item()) for it in ce_items) / max(1, len(ce_items))
     print(
         f"[pack] wrote {out_path} ({sz_mb:.2f} MB) | kl={len(kl_seqs)}x{args.kl_len} "
-        f"val_kl={len(val_kl_seqs)}x{args.kl_len} ce={len(ce_items)}x{args.ce_len} "
-        f"(real={len(real_items)}, needle={len(needle_items)}, avg_ce_toks={avg_mask:.1f})"
+        f"val_kl={len(val_kl_seqs)}x{args.kl_len} val_long={len(val_long_seqs)}x{args.ce_len} "
+        f"ce={len(ce_items)}x{args.ce_len} (real={len(real_items)}, needle={len(needle_items)}, avg_ce_toks={avg_mask:.1f})"
     )
 
 
