@@ -50,6 +50,7 @@ static void moe_cache_register_stub(const void * owner) {
 #include "moe-cs-greedy.h"
 #include "moe-hf-copy.cuh"
 #include "moe-swap-async-gate.h"
+#include "moe-swap-residency.h"
 #include "unary.cuh"
 
 #include <algorithm>
@@ -8793,15 +8794,8 @@ static std::vector<moe_swap_pair> moe_cache_swap_plan(moe_cache_session & sessio
         if (residency_mode) {
             resident.assign(n, 0);
             for (const auto & pool : device.pools) {
-                for (const auto & item : pool->map) {
-                    const auto found = session.device_tables.find(item.first.tensor);
-                    if (found == session.device_tables.end()) { continue; }
-                    const auto & table = found->second;
-                    if (table.swap_pool == pool.get() && item.first.expert >= 0 && item.first.expert < table.desc.n_expert) {
-                        GGML_ASSERT(table.count_offset < n && (size_t) item.first.expert < n - table.count_offset);
-                        resident[table.count_offset + item.first.expert] = 1;
-                    }
-                }
+                const bool marked = moe_swap_residency_mark(resident, pool.get(), session.device_tables);
+                GGML_ASSERT(marked && "swap residency scan: count offsets out of range");
             }
         }
         for (auto & entry : session.device_tables) {
