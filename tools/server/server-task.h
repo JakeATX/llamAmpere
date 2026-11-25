@@ -3,7 +3,9 @@
 #include "common.h"
 #include "llama.h"
 
+#include <atomic>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <list>
 #include <map>
@@ -11,6 +13,7 @@
 // TODO: prevent including the whole server-common.h as we only use server_tokens
 #include "server-common.h"
 #include "server-prompt-cache-disk.h"
+#include "server-prefix-radix.h"
 #include "mtmd-helper.h"
 
 
@@ -748,9 +751,16 @@ struct server_prompt_data {
     }
 };
 
+// [RADIX] a number no other cache entry of this process has: the key of an entry in the token-prefix index
+inline uint64_t server_prompt_cache_state_uid() {
+    static std::atomic<uint64_t> next { 0 };
+    return ++next;
+}
+
 struct server_prompt_cache_state {
     server_prompt prompt;
     server_prompt_data data;
+    uint64_t uid = server_prompt_cache_state_uid();
 
     size_t size() const {
         size_t res = data.size();
@@ -837,6 +847,14 @@ struct server_prompt_cache {
     bool load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, common_speculative * spec = nullptr, int32_t n_ctx_max = 0);
 
     void update();
+
+    // [RADIX] LLAMA_CACHE_RADIX=1 (default off): token-prefix index of the text-only RAM entries, keyed by entry uid.
+    // radix_lcp brings the index in line with `states` (new entries in, gone entries out) and returns the common
+    // prefix length of every indexed entry with `tokens` from one walk of the tree. Entries with media are not
+    // indexed: the caller compares those as before.
+    server_prefix_radix radix;
+    uint64_t            n_radix_lookups = 0;
+    std::unordered_map<uint64_t, size_t> radix_lcp(const server_tokens & tokens);
 
     // write every RAM entry (and the staging area) to the disk tier, oldest first; used at shutdown and
     // before sleeping so that a restarted server finds them. The RAM entries are kept.

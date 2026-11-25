@@ -2087,9 +2087,14 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
     auto it_best      = states.end();
     auto it_best_disk = disk.entries.end();
 
+    // [RADIX] LLAMA_CACHE_RADIX=1: the common prefix of every text-only RAM entry from one walk of the prefix index
+    const std::unordered_map<uint64_t, size_t> radix_hits = server_prefix_radix_enabled() ? radix_lcp(tokens_new)
+                                                                                           : std::unordered_map<uint64_t, size_t>();
+
     // find the most similar cached prompt, that would also preserve the most context
     for (auto it = states.begin(); it != states.end(); ++it) {
-        const int lcp_cur = it->prompt.tokens.get_common_prefix(tokens_new);
+        const auto radix_hit = radix_hits.find(it->uid);
+        const int lcp_cur = radix_hit != radix_hits.end() ? (int) radix_hit->second : (int) it->prompt.tokens.get_common_prefix(tokens_new);
 
         const float f_keep_cur = float(lcp_cur) / it->prompt.tokens.size();
         const float f_sim_cur  = float(lcp_cur) / tokens_new.size();
@@ -2241,6 +2246,63 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
     }
 
     return true;
+}
+
+std::unordered_map<uint64_t, size_t> server_prompt_cache::radix_lcp(const server_tokens & tokens) {
+    // bring the index in line with the RAM entries: by uid, so no code that adds or drops an entry has to tell it
+    std::unordered_set<uint64_t> live;
+    size_t n_new = 0;
+    size_t n_gone = 0;
+    for (const auto & s : states) {
+        if (s.prompt.tokens.has_media()) {
+            continue; // media chunks compare by chunk id, not by token
+        }
+        live.insert(s.uid);
+        if (!radix.contains(s.uid)) {
+            // (operator[] and not get_tokens(): that one refuses a server with a projector loaded)
+            const size_t n = s.prompt.tokens.size();
+            radix.insert(s.uid, n > 0 ? &s.prompt.tokens[0] : nullptr, n);
+            n_new++;
+        }
+    }
+    for (const uint64_t id : radix.ids()) {
+        if (live.count(id) == 0) {
+            radix.erase(id);
+            n_gone++;
+        }
+    }
+
+    std::vector<std::pair<uint64_t, size_t>> hits;
+    // the raw token row of the new prompt: a media position holds LLAMA_TOKEN_NULL, which no indexed (text-only)
+    // entry contains, so the walk stops there exactly as the comparison does
+    const size_t  n_q      = tokens.size();
+    const int64_t t_start  = ggml_time_us();
+    const size_t  longest  = radix.match(n_q > 0 ? &tokens[0] : nullptr, n_q, hits);
+    const int64_t t_walk   = ggml_time_us() - t_start;
+    std::unordered_map<uint64_t, size_t> res(hits.begin(), hits.end());
+    n_radix_lookups++;
+
+    size_t n_bad = 0;
+    if (server_prefix_radix_verify()) {
+        for (const auto & s : states) {
+            const auto it = res.find(s.uid);
+            if (it == res.end()) {
+                continue;
+            }
+            const size_t want = s.prompt.tokens.get_common_prefix(tokens);
+            if (it->second != want) {
+                n_bad++;
+                SRV_ERR("prompt cache radix MISMATCH: entry %llu (%zu tokens) index %zu, comparison %zu\n",
+                        (unsigned long long) s.uid, s.prompt.tokens.size(), it->second, want);
+                it->second = want;
+            }
+        }
+    }
+    // one line per lookup: the engage proof of LLAMA_CACHE_RADIX=1 on this context
+    SRV_INF("prompt cache radix ENGAGED: lookup %llu, %zu of %zu RAM entries indexed (%zu nodes, +%zu -%zu), longest shared prefix %zu of %zu tokens, walk %.3f ms%s\n",
+            (unsigned long long) n_radix_lookups, radix.size(), states.size(), radix.n_nodes(), n_new, n_gone, longest, n_q, t_walk / 1000.0,
+            server_prefix_radix_verify() ? (n_bad == 0 ? ", verify 0 mismatches" : ", verify FAILED") : "");
+    return res;
 }
 
 size_t server_prompt_cache::spare_size() const {
