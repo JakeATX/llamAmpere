@@ -6317,19 +6317,26 @@ static void common_speculative_occdraft_apply(common_speculative * spec, const s
         }
         const auto & dp = dparams[s];
         const auto & res = *dp.result;
-        std::vector<double> q(res.size(), -1.0);
-        // the drafter's probability of each drafted token; no candidate rows (argmax drafts, id-match rows) = kept whole
+        std::vector<double> q(res.size(), -1.0), qmax(res.size(), -1.0);
+        // the drafter's probability of each drafted token and its row's largest probability; no candidate rows (argmax
+        // drafts, id-match rows) = kept whole
         if (dp.result_q != nullptr && dp.result_q->size() == res.size()) {
             for (size_t j = 0; j < res.size(); ++j) {
-                for (const auto & td : (*dp.result_q)[j]) {
+                const auto & row = (*dp.result_q)[j];
+                if (row.empty()) {
+                    continue;
+                }
+                double m = 0.0;
+                for (const auto & td : row) {
+                    m = std::max(m, (double) td.p);
                     if (td.id == res[j]) {
                         q[j] = td.p;
-                        break;
                     }
                 }
+                qmax[j] = m;
             }
         }
-        keep[s] = common_spec_occdraft_keep(q, thr, spec->occ.min_keep);
+        keep[s] = common_spec_occdraft_keep(q, qmax, thr, spec->occ.min_keep);
     }
     const auto out = common_spec_occdraft_lengths(spec->occ, len, keep);
     spec->occ_rounds++;
@@ -6341,6 +6348,11 @@ static void common_speculative_occdraft_apply(common_speculative * spec, const s
         if (out[s] < len[s]) {
             auto & dp = dparams[s];
             spec->occ_cut += len[s] - out[s];
+            // the drafter's #gen tokens stat counts what is verified
+            if (s < (int32_t) spec->impl_last.size() && spec->impl_last[s] != nullptr) {
+                auto * im = spec->impl_last[s];
+                im->n_gen_tokens -= std::min<size_t>(im->n_gen_tokens, (size_t) (len[s] - out[s]));
+            }
             dp.result->resize(out[s]);
             if (dp.result_q != nullptr && (int32_t) dp.result_q->size() > out[s]) {
                 dp.result_q->resize(out[s]);

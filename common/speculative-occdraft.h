@@ -1,10 +1,14 @@
 #pragma once
 
 // Occupancy-scaled draft counts (LLAMA_SPEC_OCCDRAFT=1, default off): with several sequences drafting in one round, each
-// sequence keeps its drafted tokens while the product of the drafter's own probabilities of them stays above
-// max(FLOOR, THETA x busy / slots), at least MIN tokens. busy = sequences drafting this round, slots = the server's
-// parallel slots. A full server raises the bar (every extra verify row competes with the other users' rows); a lightly
-// used one drafts deeper. The cut depends on the drafter's tokens and probabilities only, so the verify stays exact.
+// sequence keeps token i while conf(< i) x qmax(i) stays above max(FLOOR, THETA x busy / slots), at least MIN tokens.
+// conf(< i) = product of the drafter's probabilities of the tokens before i, qmax(i) = the largest probability of row i.
+// busy = sequences drafting this round, slots = the server's parallel slots. A full server raises the bar (every extra
+// verify row competes with the other users' rows); a lightly used one drafts deeper.
+// Exactness: the decision on token i depends on tokens < i and row i's distribution only, never on the token drawn at i
+// (the same pre-draw rule as LLAMA_DSPARK_STOP / CONF_STOP). A stop that looked at q(x_i) would bias the output under the
+// min(1, p/q) verify: a dropped token is replaced by a fresh draw from p, which the residual step does not account for.
+// In equal mode a sequence's length also depends on the other sequences' drafts, which are independent of its own draws.
 //
 // Lengths: on this tree the verify of a hybrid target splits a batch with unequal draft lengths into one ubatch per
 // length (one weight pass each), so the default keeps every sequence at the round's longest kept length (equal mode:
@@ -65,20 +69,25 @@ struct common_spec_occdraft_params {
     }
 };
 
-// tokens of one draft to keep: q[i] = the drafter's probability of its token i (< 0 = not recorded: the draft is kept whole)
-inline int32_t common_spec_occdraft_keep(const std::vector<double> & q, double thr, int32_t min_keep) {
+// tokens of one draft to keep: q[i] = the drafter's probability of its drawn token i, qmax[i] = the largest probability of
+// row i (< 0 in either = not recorded: the draft is kept whole). Token i is kept while conf(< i) x qmax[i] > thr (pre-draw).
+inline int32_t common_spec_occdraft_keep(const std::vector<double> & q, const std::vector<double> & qmax, double thr,
+        int32_t min_keep) {
     const int32_t n = (int32_t) q.size();
-    double conf = 1.0;
+    if ((int32_t) qmax.size() != n) {
+        return n;
+    }
+    double conf = 1.0; // product of q over the kept tokens before i
     int32_t keep = 0;
     for (int32_t i = 0; i < n; ++i) {
-        if (q[i] < 0.0) {
+        if (q[i] < 0.0 || qmax[i] < 0.0) {
             return n;
         }
-        conf *= q[i];
-        if (i >= min_keep && conf <= thr) {
+        if (i >= min_keep && conf * qmax[i] <= thr) {
             break;
         }
         keep = i + 1;
+        conf *= q[i];
     }
     return std::max(std::min(min_keep, n), keep);
 }
