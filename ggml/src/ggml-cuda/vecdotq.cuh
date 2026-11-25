@@ -346,7 +346,10 @@ static __device__ __forceinline__ float vec_dot_nvfp4_q8_1(
                                         const int32_t & kbx,
                                         const int32_t & iqs) {
 
+    static_assert(VDR_NVFP4_Q8_1_MMVQ % 4 == 0, "VDR_NVFP4_Q8_1_MMVQ must be a multiple of 4 so &bq4->d[iqs >> 1] is 2-byte aligned");
+    static_assert(VDR_NVFP4_Q8_1_MMVQ == 4, "d2 unpacks 2 sub-block scales per half-block");
     const block_nvfp4 * bq4 = (const block_nvfp4 *) vbq + kbx;
+    const uint32_t d2 = *reinterpret_cast<const uint16_t *>(&bq4->d[iqs >> 1]);
     float sum = 0.0f;
 #pragma unroll
     for (int i = 0; i < VDR_NVFP4_Q8_1_MMVQ/2; i++) {
@@ -363,7 +366,8 @@ static __device__ __forceinline__ float vec_dot_nvfp4_q8_1(
         sumi = ggml_cuda_dp4a(v1.x, get_int_b4(bq8->qs, i8 + 1), sumi);
         sumi = ggml_cuda_dp4a(v1.y, get_int_b4(bq8->qs, i8 + 3), sumi);
 
-        const float d = ggml_cuda_ue4m3_to_fp32(bq4->d[is]) * __low2float(bq8->ds);
+        const float sc = (i == 0) ? ggml_cuda_ue4m3_to_fp32_packed<0>(d2) : ggml_cuda_ue4m3_to_fp32_packed<1>(d2);
+        const float d = sc * __low2float(bq8->ds);
         sum += d * float(sumi);
     }
 
