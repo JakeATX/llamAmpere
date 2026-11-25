@@ -6637,14 +6637,12 @@ ggml_tensor * llm_graph_context::build_attn_lsa_comp(
         ggml_tensor * sm = ggml_sum_rows(ctx0, ggml_reshape_3d(ctx0, xt, B, nb, Dx*H_kv));              // [1, nb, Dx*H_kv]
         return ggml_reshape_3d(ctx0, ggml_scale(ctx0, sm, 1.0f/(float) B), nb, Dx, H_kv);
     };
-    ggml_tensor * Kb = ggml_cont(ctx0, ggml_permute(ctx0, blk_mean(k, D), 1, 0, 2, 3));                // [D, nb, H_kv]
-    ggml_tensor * Vb = blk_mean(v, Dv);                                                                   // [nb, Dv, H_kv]
+    const bool    c_drop = cfg.comp_drop;  // LLAMA_LSA_COMP_DROP probe: means over the dropped cells only
+    const bool    c_var  = cfg.comp_var;   // LLAMA_LSA_COMP_VAR probe: + 0.5*scale^2*sum_d q_d^2*var_d on the logit
 
     ggml_tensor * qp = ggml_permute(ctx0, q, 0, 2, 1, 3);                                                 // [D, T, H]
     ggml_tensor * kq = ggml_mul_mat(ctx0, ggml_permute(ctx0, k, 0, 2, 1, 3), qp);                         // [n_kv, T, H]
     ggml_prec_set_acc(kq, GGML_PREC_F32);
-    ggml_tensor * ks = ggml_mul_mat(ctx0, Kb, qp);                                                        // [nb, T, H]
-    ggml_prec_set_acc(ks, GGML_PREC_F32);
 
     ggml_tensor * mf = ggml_reshape_2d(ctx0, lsa_mask->type == GGML_TYPE_F32 ? lsa_mask : ggml_cast(ctx0, lsa_mask, GGML_TYPE_F32), n_kv, T);
     ggml_tensor * cf = ggml_reshape_2d(ctx0, kq_mask->type == GGML_TYPE_F32 ? kq_mask : ggml_cast(ctx0, kq_mask, GGML_TYPE_F32), n_kv, T);
@@ -6655,6 +6653,67 @@ ggml_tensor * llm_graph_context::build_attn_lsa_comp(
         drop = ggml_pad(ctx0, drop, (int) pad, 0, 0, 0);
     }
     ggml_tensor * nd   = ggml_reshape_2d(ctx0, ggml_sum_rows(ctx0, ggml_reshape_3d(ctx0, drop, B, nb, T)), nb, T);
+
+    // GQA layout helpers: q head h reads K/V head h / (H/H_kv), as the dense kq above (ggml mul_mat broadcast)
+    const int64_t g  = H/H_kv;
+    ggml_tensor * qc = ggml_cont(ctx0, q);                                                                // [D, H, T]
+    ggml_tensor * Kb = nullptr;  // [D, nb, H_kv]          (all-cell means)
+    ggml_tensor * Vb = nullptr;  // [nb, Dv, H_kv]         (all-cell means)
+    ggml_tensor * Kd = nullptr;  // [D*H_kv, T, nb]        (dropped-cell means, per row)
+    ggml_tensor * Vd = nullptr;  // [Dv*H_kv, T, nb]
+    ggml_tensor * ks = nullptr;  // [nb, T, H]             q.k_mean (unscaled)
+    // per-row block logits from per-row block vectors x [D*H_kv, T, nb] and query-side y [D, H, T]: [nb, T, H]
+    auto row_dot = [&](ggml_tensor * x, ggml_tensor * y) {
+        ggml_tensor * a = ggml_cont(ctx0, ggml_permute(ctx0, ggml_reshape_4d(ctx0, x, D, H_kv, T, nb), 0, 2, 3, 1)); // [D, nb, H_kv, T]
+        ggml_tensor * r = ggml_mul_mat(ctx0, a, ggml_reshape_4d(ctx0, y, D, g, H_kv, T));                          // [nb, g, H_kv, T]
+        ggml_prec_set_acc(r, GGML_PREC_F32);
+        return ggml_cont(ctx0, ggml_permute(ctx0, ggml_reshape_3d(ctx0, r, nb, H, T), 0, 2, 1, 3));               // [nb, T, H]
+    };
+    if (c_drop) {
+        // sum over each block's dropped cells for every row: out_prod contracts the B cells of a block
+        // (x [Dx*H_kv, B, nb] with the 0/1 drop plane [T, B, nb]); / n_dropped (0/0 -> 0: such blocks are off below)
+        ggml_tensor * dk  = ggml_cont(ctx0, ggml_permute(ctx0, ggml_reshape_3d(ctx0, drop, B, nb, T), 1, 2, 0, 3));  // [T, B, nb]
+        ggml_tensor * ndp = ggml_cont(ctx0, ggml_permute(ctx0, ggml_reshape_3d(ctx0, ggml_scale_bias(ctx0, nd, 1.0f, 1e-30f), nb, T, 1),
+                                                          2, 1, 0, 3));                                                // [1, T, nb]
+        auto drop_mean = [&](ggml_tensor * xf, int64_t Dx) { // xf: f32, contiguous, Dx*H_kv*n_kv elements
+            xf = ggml_reshape_2d(ctx0, xf, Dx*H_kv, n_kv);
+            if (pad) {
+                xf = ggml_pad(ctx0, xf, 0, (int) pad, 0, 0);
+            }
+            return ggml_div(ctx0, ggml_out_prod(ctx0, ggml_reshape_3d(ctx0, xf, Dx*H_kv, B, nb), dk), ndp);       // [Dx*H_kv, T, nb]
+        };
+        ggml_tensor * kf = ggml_cast(ctx0, k, GGML_TYPE_F32);
+        Kd = drop_mean(kf, D);
+        Vd = drop_mean(ggml_cast(ctx0, v, GGML_TYPE_F32), Dv);
+        ks = row_dot(Kd, qc);
+        if (c_var) {
+            // diagonal variance of the dropped cells' keys, clamped at 0 (f32 cancellation)
+            ggml_tensor * var = ggml_relu(ctx0, ggml_sub(ctx0, drop_mean(ggml_sqr(ctx0, kf), D), ggml_sqr(ctx0, Kd)));
+            ks = ggml_add(ctx0, ks, ggml_scale(ctx0, row_dot(var, ggml_sqr(ctx0, qc)), 0.5f*kq_scale));
+        }
+    } else {
+        ggml_tensor * Km = blk_mean(k, D);                                                                // [nb, D, H_kv]
+        Kb = ggml_cont(ctx0, ggml_permute(ctx0, Km, 1, 0, 2, 3));                                        // [D, nb, H_kv]
+        Vb = blk_mean(v, Dv);                                                                             // [nb, Dv, H_kv]
+        ks = ggml_mul_mat(ctx0, Kb, qp);                                                                  // [nb, T, H]
+        ggml_prec_set_acc(ks, GGML_PREC_F32);
+        if (c_var) {
+            // diagonal variance over all B cells of the block (the all-cell mean's own spread)
+            ggml_tensor * var = ggml_relu(ctx0, ggml_sub(ctx0, blk_mean(ggml_sqr(ctx0, ggml_cast(ctx0, k, GGML_TYPE_F32)), D),
+                                                          ggml_sqr(ctx0, Km)));                           // [nb, D, H_kv]
+            ggml_tensor * vt = ggml_mul_mat(ctx0, ggml_cont(ctx0, ggml_permute(ctx0, var, 1, 0, 2, 3)),
+                                            ggml_sqr(ctx0, ggml_cont(ctx0, qp)));                         // [nb, T, H]
+            ggml_prec_set_acc(vt, GGML_PREC_F32);
+            ks = ggml_add(ctx0, ks, ggml_scale(ctx0, vt, 0.5f*kq_scale));
+        }
+    }
+    if (c_drop || c_var) {
+        static uint32_t logged_ep = 0;
+        if (llama_lsa_log_once(logged_ep)) {
+            LLAMA_LOG_WARN("%s: LSA comp probe active: drop=%d var=%d (layer %d, B %lld, T %lld)\n", __func__, (int) c_drop,
+                    (int) c_var, il, (long long) B, (long long) T);
+        }
+    }
     ggml_tensor * off  = ggml_scale_bias(ctx0, ggml_step(ctx0, ggml_scale_bias(ctx0, nd, 1.0f, -0.5f)), 1e30f, -1e30f); // 0 or -1e30
     ggml_tensor * bias = ggml_add(ctx0, ggml_scale_bias(ctx0, ggml_log(ctx0, ggml_scale_bias(ctx0, nd, 1.0f, 1e-30f)), 1.0f,
                                   (float) cfg.comp_bias), off);                                           // [nb, T]
@@ -6665,8 +6724,16 @@ ggml_tensor * llm_graph_context::build_attn_lsa_comp(
     ggml_tensor * Ps = ggml_cont(ctx0, ggml_view_3d(ctx0, P, nb, T, H, P->nb[1], P->nb[2], n_kv*ggml_element_size(P)));
     cb(Ps, "lsa_comp_p", il);
     ggml_tensor * alpha = ggml_scale_bias(ctx0, ggml_sum_rows(ctx0, Ps), -1.0f, 1.0f);                   // [1, T, H]
-    ggml_tensor * os = ggml_mul_mat(ctx0, Vb, Ps);                                                        // [Dv, T, H]
-    os    = ggml_cont(ctx0, ggml_permute(ctx0, os, 0, 2, 1, 3));                                          // [Dv, H, T]
+    ggml_tensor * os = nullptr;
+    if (c_drop) {
+        // per-row dropped-cell V means: [nb, Dv, H_kv, T] x P [nb, g, H_kv, T] -> [Dv, g, H_kv, T] = [Dv, H, T]
+        ggml_tensor * a = ggml_cont(ctx0, ggml_permute(ctx0, ggml_reshape_4d(ctx0, Vd, Dv, H_kv, T, nb), 1, 2, 3, 0));
+        ggml_tensor * b = ggml_reshape_4d(ctx0, ggml_cont(ctx0, ggml_permute(ctx0, Ps, 0, 2, 1, 3)), nb, g, H_kv, T);
+        os = ggml_reshape_3d(ctx0, ggml_mul_mat(ctx0, a, b), Dv, H, T);                                  // [Dv, H, T]
+    } else {
+        os = ggml_mul_mat(ctx0, Vb, Ps);                                                                  // [Dv, T, H]
+        os = ggml_cont(ctx0, ggml_permute(ctx0, os, 0, 2, 1, 3));                                        // [Dv, H, T]
+    }
     alpha = ggml_cont(ctx0, ggml_permute(ctx0, alpha, 0, 2, 1, 3));                                       // [1, H, T]
     ggml_tensor * ok = ggml_reshape_3d(ctx0, o_kept, Dv, H, T);
     ggml_tensor * out = ggml_add(ctx0, ggml_mul(ctx0, ok, alpha), os);
