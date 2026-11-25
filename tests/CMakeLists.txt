@@ -553,6 +553,7 @@ llama_build_and_test(test-thread-safety.cpp  LABEL "main backend"  ARGS -m "${MO
 set_tests_properties(test-thread-safety PROPERTIES FIXTURES_REQUIRED test-download-model)
 
 llama_build_and_test(test-arg-parser.cpp  LABEL behavior)
+llama_build_and_test(test-visspec.cpp     LABEL behavior)
 if (NOT WIN32)
     # UPSYNC 0.7: local FP8/TURBO2 type-ID load guard + FLASH_ATTN_EXT kv_rows (src[9]) / SJ-KVaRN slot guards (uses fork)
     llama_build_and_test(test-upsync-guards.cpp  LABEL behavior)

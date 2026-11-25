@@ -29,6 +29,7 @@
 #include "sampling.h"
 #include "reasoning-budget.h"
 #include "speculative.h"
+#include "visspec.h"
 #include "speculative-copy.h"
 #include "speculative-copy-ctl.h"
 #include "speculative-cost-depth.h"
@@ -7573,6 +7574,13 @@ private:
                                 for (size_t i = 0; i < input_tokens.size() && !media; ++i) {
                                     media = input_tokens[i] == LLAMA_TOKEN_NULL;
                                 }
+                            }
+                            // VISSPEC-DRAFT (LLAMA_VISSPEC_DRAFT=1, default off; common/visspec.h): a block drafter
+                            // whose cache takes the position jump keeps running; the draft cache gets no image rows
+                            if (common_visspec_keep_drafter(common_visspec_draft_enabled(), media,
+                                        common_speculative_media_jump_ok(slot.spec), params_base.speculative.draft.sj_kvarn)) {
+                                SLT_INF(slot, "%s", "VISSPEC-DRAFT engaged: prompt has media, drafter stays on (image rows not in the draft cache)\n");
+                                media = false;
                             }
                             if (media || slot.spec_media) {
                                 if (!media) {

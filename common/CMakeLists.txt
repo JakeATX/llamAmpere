@@ -119,6 +119,7 @@ add_library(${TARGET}
     spec-tree.h
     speculative.cpp
     speculative.h
+    visspec.h
     subproc.cpp
     subproc.h
     trie.cpp
