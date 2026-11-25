@@ -5608,6 +5608,11 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
         }
 
         set_input_kq_mask(dst, ubatch, causal_attn, rows, attn_mask.block_uniform);
+
+        // INKKV debug (LLAMA_INKKV_SWA_CHECK=1, off by default): llama-kv-cache-swacheck.cpp
+        if (n_swa > 0 && rows == nullptr && causal_attn && !attn_mask.block_uniform) {
+            check_swa_mask(dst, ubatch);
+        }
     }
 }
 
