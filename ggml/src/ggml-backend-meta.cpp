@@ -956,6 +956,20 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
         return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
     };
 
+    // ops that only run replicated: every source is mirrored and so is the result
+    auto handle_mirrored_only = [&](const std::vector<ggml_backend_meta_split_state> & src_ss) -> ggml_backend_meta_split_state {
+        for (size_t i = 0; i < GGML_MAX_SRC; i++) {
+            if (tensor->src[i] == nullptr || tensor->src[i] == tensor) {
+                continue;
+            }
+            if (src_ss[i].axis != GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
+                GGML_ABORT("%s (%s): src[%zu] %s has split axis %d, this op only runs replicated",
+                    tensor->name, ggml_op_name(tensor->op), i, tensor->src[i]->name, (int) src_ss[i].axis);
+            }
+        }
+        return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
+    };
+
     auto handle_ssm_conv = [&](const std::vector<ggml_backend_meta_split_state> & src_ss) -> ggml_backend_meta_split_state {
         if (src_ss[0].axis == src_ss[1].axis) {
             if (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_0) {
@@ -1264,6 +1278,16 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
                 GGML_ASSERT(src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
                 GGML_ASSERT(tensor->src[2] == nullptr || src_ss[2].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
                 split_state = {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
+            } break;
+            case GGML_OP_DEPTH_MIX:
+            case GGML_OP_LOOP_GATE:
+            case GGML_OP_LSA_BLOCK_SELECT:
+            case GGML_OP_LSA_COMP_MERGE:
+            case GGML_OP_LSA_UNIT_LSE: {
+                // depth mix / loop gate read the replicated stream; the LSA select / merge ops read the replicated KV
+                // body and in-graph selection state. Not listed on purpose (they abort below): LSA_PREFETCH and
+                // MOE_OG_SLOTS keep host-side state with one consumer, which a replicated node would drain twice.
+                split_state = handle_mirrored_only(src_ss);
             } break;
             default: {
                 GGML_ABORT("ggml op not implemented: %s", ggml_op_name(tensor->op));
