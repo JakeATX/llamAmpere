@@ -2574,6 +2574,17 @@ static bool moe_cache_env_on(const char * name) {
 // Whole experts only. Partial residency (some of an expert's gate/up/down slices on the GPU, the rest on the host)
 // is removed: a partly resident expert still pays the host miss, and the measured whole-only plan held 163 more
 // complete experts at flat speed (home, 2026-10-27). GGML_MOE_CACHE_WHOLE_ONLY=0 is ignored with a warning.
+// r102 STAGE_RESERVE (default off): see moe_cache_build_global_profile.
+static bool moe_cache_stage_reserve() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_MOE_CACHE_STAGE_RESERVE");
+        const bool v = e && strcmp(e, "1") == 0;
+        if (v) { GGML_LOG_INFO("[STAGE-RESERVE] ENGAGED: prefetch staging slots reserved before whole-only residents\n"); }
+        return v;
+    }();
+    return on;
+}
+
 static bool moe_cache_whole_only() {
     static const bool once = [] {
         const char * value = getenv("GGML_MOE_CACHE_WHOLE_ONLY");
@@ -3339,6 +3350,34 @@ static const void * moe_bank_zero_block(int device, size_t bytes) {
     return pointer;
 }
 
+// r102 STAGE_RESERVE: caller holds session.mu. Checks every pool before returning any staging slot to the free list.
+static bool moe_prefetch_release_staging(moe_cache_device & device) {
+    for (const auto & pool : device.pools) {
+        for (const auto & slot : pool->slots) {
+            if (slot.staging && (slot.readers || slot.state != moe_cache_slot_state::free)) {
+                MOE_CACHE_LOG("[moe-cache] CUDA%d prefetch off plan held: staging still in use\n", device.physical);
+                return false;
+            }
+        }
+    }
+    for (size_t p = 0; p < device.pools.size(); ++p) {
+        auto & pool = *device.pools[p];
+        int released = 0;
+        for (int i = 0; i < pool.n_slots; ++i) {
+            if (pool.slots[i].staging) {
+                pool.slots[i].staging = false;
+                moe_cache_slot_reset(pool, i, true);
+                ++released;
+            }
+        }
+        if (released) {
+            MOE_CACHE_LOG("[moe-cache] CUDA%d prefetch staging released: pool=%zu released_slots=%d\n",
+                    device.physical, p, released);
+        }
+    }
+    return true;
+}
+
 static bool moe_cache_build_global_profile(moe_cache_session & session, moe_cache_device & device,
         const std::vector<moe_cache_shape *> & pending, size_t budget, bool resize = false) {
     if (session.profile_global_tensors.empty() || (!resize && !device.pools.empty()) || pending.empty()) {
@@ -3441,7 +3480,15 @@ static bool moe_cache_build_global_profile(moe_cache_session & session, moe_cach
     // fork: an unchanged capacity needs new ranks, not a destructive slab rebuild.
     // [ALLOCSIM] opt-in: GGML_MOE_CACHE_PLAN_REFRESH=1 (default off keeps the slab rebuild).
     static const bool plan_refresh = moe_cache_env_on("GGML_MOE_CACHE_PLAN_REFRESH");
-    if (plan_refresh && whole_only && resize) {
+    // fork r102 (port of d81f336b7 + 5f7bd9a95 + efd59fb98): GGML_MOE_CACHE_STAGE_RESERVE=1 (default off) keeps the four
+    // prefetch staging slots of each >= 16-slot pool out of the whole-only resident plan (reserved before complete
+    // residents are chosen, so warm cannot fill them), releases idle staging slots before a prefetch-off plan, and keeps
+    // the plan refresh away from prefetch sessions. Off: base planning.
+    static const bool stage_reserve = moe_cache_stage_reserve();
+    if (stage_reserve && !session.prefetch_enabled && !moe_prefetch_release_staging(device)) {
+        return true;
+    }
+    if (plan_refresh && whole_only && resize && !(stage_reserve && session.prefetch_enabled)) {
         bool same_capacity = true;
         for (size_t p = 0; p < pending.size(); ++p) {
             const int pool = pending[p]->pool;
@@ -3554,6 +3601,81 @@ static bool moe_cache_build_global_profile(moe_cache_session & session, moe_cach
                 plan, density, (size_t)ranked_limit)) {
             MOE_CACHE_LOG("[moe-cache] CUDA%d whole-only plan refused: actual pools cannot hold the minimum complete plan\n", device.physical);
             return true;
+        }
+        // fork r102 STAGE_RESERVE: stage space belongs to the slab grant, before complete residents are chosen.
+        if (stage_reserve && session.prefetch_enabled) {
+            static constexpr int stage_slots = 4, stage_pool_min = 16;   // as moe_prefetch_stage_slot
+            auto stage_caps = caps;
+            for (size_t p = 0; p < pending.size(); ++p) {
+                if (pending[p]->pool >= 0 && device.pools[pending[p]->pool]->n_slots >= stage_pool_min) {
+                    stage_caps[p] -= std::min<size_t>(stage_caps[p], stage_slots);
+                }
+            }
+            ggml_cuda_moe_profile_plan stage_plan;
+            bool ready = ggml_cuda_moe_cache_profile_plan(items, stage_caps, budget, moe_cache_pool_slots_min,
+                    stage_plan, density, (size_t)ranked_limit);
+            std::unordered_set<moe_cache_key, moe_cache_key_hash> selected;
+            if (ready) {
+                for (size_t i = 0; i < keys.size(); ++i) { if (stage_plan.selected[i]) { selected.insert(keys[i]); } }
+            }
+            bool held_staging = false;
+            for (const auto * shape : pending) {
+                if (shape->pool < 0) { continue; }
+                const auto & pool = *device.pools[shape->pool];
+                if (pool.n_slots < stage_pool_min) { continue; }
+                size_t available = pool.free_slots.size();
+                for (const auto & slot : pool.slots) {
+                    if (slot.staging) {
+                        held_staging = true;
+                        ready = ready && !slot.readers && slot.state == moe_cache_slot_state::free;
+                        ++available;
+                    } else if (slot.state == moe_cache_slot_state::valid && !selected.count(slot.key)) {
+                        ready = ready && !slot.readers;
+                        ++available;
+                    }
+                }
+                ready = ready && available >= (size_t)stage_slots;
+            }
+            if (ready) {
+                for (size_t p = 0; p < pending.size(); ++p) {
+                    if (pending[p]->pool < 0) { continue; }
+                    auto & pool = *device.pools[pending[p]->pool];
+                    if (pool.n_slots < stage_pool_min) {
+                        MOE_CACHE_LOG("[moe-cache] CUDA%d prefetch staging skipped: small pool=%d slots=%d\n",
+                                device.physical, pending[p]->pool, pool.n_slots);
+                        continue;
+                    }
+                    int reserved = 0;
+                    for (int i = 0; i < pool.n_slots; ++i) {
+                        auto & slot = pool.slots[i];
+                        if (slot.staging) { ++reserved; }
+                        else if (!slot.readers && slot.state == moe_cache_slot_state::valid && !selected.count(slot.key)) {
+                            moe_cache_slot_reset(pool, i, true);
+                            ++device.evictions;
+                        }
+                    }
+                    while (reserved < stage_slots && !pool.free_slots.empty()) {
+                        const int index = pool.free_slots.back();
+                        pool.free_slots.pop_back();
+                        pool.slots[index].staging = true;
+                        ++reserved;
+                    }
+                    std::set<std::pair<size_t, int32_t>> lost;
+                    size_t lost_bytes = 0;
+                    for (size_t i = 0; i < items.size(); ++i) {
+                        if (items[i].pool == p && plan.selected[i] && !stage_plan.selected[i]) {
+                            lost.insert({items[i].group, items[i].expert});
+                            lost_bytes += items[i].bytes;
+                        }
+                    }
+                    MOE_CACHE_LOG("[moe-cache] CUDA%d prefetch staging reserve: pool=%d staging_slots=%d resident_experts_lost=%zu resident_lost_MiB=%.6f\n",
+                            device.physical, pending[p]->pool, reserved, lost.size(), lost_bytes / 1048576.0);
+                }
+                plan = std::move(stage_plan);
+            } else {
+                MOE_CACHE_LOG("[moe-cache] CUDA%d prefetch staging declined: minimum complete plan and four idle slots per pool do not fit\n", device.physical);
+                if (held_staging) { return true; }
+            }
         }
         publish_plan();
         MOE_CACHE_LOG("[moe-cache] CUDA%d whole-only plan reconciled: bundles=%zu slices=%zu actual_pool_bytes=%zu\n",
@@ -7264,6 +7386,20 @@ static int moe_cache_warm(void * opaque, const ggml_moe_cache_tensor_desc * tens
             return true;
         });
     }
+    if (moe_cache_stage_reserve() && session->prefetch_enabled) {
+        std::lock_guard<std::mutex> lock(session->mu);
+        for (const auto & device : session->devices) {
+            for (size_t p = 0; p < device->pools.size(); ++p) {
+                int staged = 0, overlap = 0;
+                for (const auto & slot : device->pools[p]->slots) {
+                    staged += slot.staging;
+                    overlap += slot.staging && slot.state != moe_cache_slot_state::free;
+                }
+                MOE_CACHE_LOG("[moe-cache] CUDA%d prefetch staging after warm: pool=%zu staging_slots=%d staging_resident_overlap=%d\n",
+                        device->physical, p, staged, overlap);
+            }
+        }
+    }
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     MOE_CACHE_LOG("[moe-cache] %s warm: %d queued of %zu touched entries, %.3f ms; decode lookup counters unchanged\n", loading ? "profile" : "prompt", queued, ranked.size(), ms);
     if (warm_capped) {
@@ -7427,8 +7563,8 @@ static int moe_prefetch_stage_slot(moe_cache_pool & pool, moe_cache_device & dev
             return i;
         }
     }
-    if (reserved >= 4 || pool.n_slots < 16) {
-        return -1;
+    if (reserved >= 4 || pool.n_slots < 16 || (moe_cache_stage_reserve() && moe_cache_whole_only())) {
+        return -1;   // STAGE_RESERVE: whole-only staging is reserved by the plan, never taken from residents later
     }
     if (!pool.free_slots.empty()) {
         const int index = pool.free_slots.back();
@@ -9126,6 +9262,65 @@ static void moe_cache_swap_finish_plan(moe_cache_session & session) {
 bool ggml_cuda_moe_cache_swap_async_test() {
     bool ok = true;
     int keys[3] = {};
+    {
+        // r102 STAGE_RESERVE (port of 3af9ee231): the prefetch-off release without a GPU or model. A busy slot in
+        // either pool holds every pool; once idle, all staging slots return once (no duplicate free-list entries).
+        bool staging_ok = true;
+        for (int busy_pool : {0, 1}) {
+            for (auto busy_state : {moe_cache_slot_state::free, moe_cache_slot_state::copying,
+                    moe_cache_slot_state::valid}) {
+                moe_cache_device device(0, 0);
+                const moe_cache_key resident{&keys[0], 0};
+                device.profile_global_ranks[resident] = 7;
+                device.profile_global_selected.insert(resident);
+                device.profile_global_slots = {5, 5};
+                device.profile_global_bytes = 640;
+                for (int p = 0; p < 2; ++p) {
+                    device.pools.emplace_back(new moe_cache_pool);
+                    auto & pool = *device.pools.back();
+                    pool.n_slots = 5; pool.slots.resize(5); pool.free_slots = {4};
+                    for (int i = 0; i < 4; ++i) {
+                        pool.slots[i].staging = true;
+                        pool.slots[i].generation = 19;
+                    }
+                }
+                auto & busy = device.pools[busy_pool]->slots[3];
+                const int busy_readers = busy_state == moe_cache_slot_state::free ? 1 : 0;
+                busy.state = busy_state;
+                busy.readers = busy_readers;
+                staging_ok &= !moe_prefetch_release_staging(device);
+                staging_ok &= device.profile_global_ranks.size() == 1 &&
+                        device.profile_global_ranks.at(resident) == 7 &&
+                        device.profile_global_selected.size() == 1 && device.profile_global_selected.count(resident) &&
+                        device.profile_global_slots == std::vector<size_t>({5, 5}) && device.profile_global_bytes == 640;
+                for (int p = 0; p < 2; ++p) {
+                    const auto & pool = *device.pools[p];
+                    staging_ok &= pool.free_slots == std::vector<int>({4}) && pool.map.empty() &&
+                            pool.lru_head == -1 && pool.lru_tail == -1;
+                    for (int i = 0; i < 4; ++i) {
+                        const auto & slot = pool.slots[i];
+                        const bool held = p == busy_pool && i == 3;
+                        staging_ok &= slot.staging && slot.generation == 19 &&
+                                slot.state == (held ? busy_state : moe_cache_slot_state::free) &&
+                                slot.readers == (held ? busy_readers : 0);
+                    }
+                }
+                busy.state = moe_cache_slot_state::free; busy.readers = 0;
+                staging_ok &= moe_prefetch_release_staging(device);
+                staging_ok &= moe_prefetch_release_staging(device); // No duplicate free-list entries.
+                for (const auto & pool : device.pools) {
+                    staging_ok &= pool->free_slots == std::vector<int>({4, 0, 1, 2, 3});
+                    for (int i = 0; i < 4; ++i) {
+                        const auto & slot = pool->slots[i];
+                        staging_ok &= !slot.staging && slot.generation == 20 &&
+                                slot.state == moe_cache_slot_state::free && slot.readers == 0;
+                    }
+                }
+            }
+        }
+        printf("cache-prefetch off held/release/idempotent: %s (6 CPU cases)\n", staging_ok ? "OK" : "FAIL");
+        ok &= staging_ok;
+    }
     for (bool whole : {false, true}) {
         for (bool prior : {false, true}) {
             auto check = [&](bool pass, const char * step, int round = -1) {
