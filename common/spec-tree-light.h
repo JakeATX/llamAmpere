@@ -40,14 +40,31 @@ float common_spec_tree_light_acc();
 //   1 = the server compares the logits of every winning leaf row with the logits the same token gets when the target
 //       re-decodes it as a chain row in the next round, and logs the difference ([TREELITE-CHECK] lines);
 //   2 = shadow: the leaf row is decoded and compared (against the next round's anchor row, the same token in the
-//       same context) but never used, so the committed tokens are the chain's own, draw for draw.
+//       same context) but never used, so the committed tokens are the chain's own, draw for draw;
+//   3 = noise floor: no leaf row is armed; the last accepted chain token of a plain chain round is re-decoded in the
+//       next round's different-size verify ubatch and compared, measuring kernel-route rounding across ubatch widths.
 // The negative control of the comparison is LLAMA_SPEC_LEAF_NOFIX=1 (src/llama-spec-leaf.cpp): the leaf row then
 // keeps a chain row's attention inputs, and the comparison must show it.
 int32_t common_spec_tree_light_check();
 
-// KL(softmax(ref) || softmax(other)) over n logits, in nats (the check's measure: ref = the chain row, other = the
-// leaf row). An entry that is not finite in either row is left out of both distributions.
+struct common_spec_tree_light_cmp {
+    double kld         = 0.0;   // KL(softmax(ref) || softmax(other)) in nats (INFINITY if n_nonfinite > 0 or n_finite == 0)
+    float  dmax        = 0.0f;  // largest |ref[i] - other[i]| (INFINITY if n_nonfinite > 0 or n_finite == 0)
+    bool   argmax_same = false; // true only when n_nonfinite == 0, n_finite > 0, and both finite argmax indices agree
+    size_t n_finite    = 0;     // entries finite in both rows
+    size_t n_nonfinite = 0;     // entries with NaN or +inf in either row, or finite in exactly one row (only both -inf is ignored)
+};
+
+// Compare ref (chain row) and other (leaf or re-decoded row) over n logits.
+// Never hides NaN, +inf, or one-sided -inf: all are counted in n_nonfinite and yield INFINITY for kld and dmax.
+common_spec_tree_light_cmp common_spec_tree_light_compare(const float * ref, const float * other, size_t n);
+
+// KL(softmax(ref) || softmax(other)) over n logits, in nats (ref = chain row, other = leaf row).
+// Returns INFINITY on any NaN, +inf, finite/non-finite mismatch, or when no entry is finite in both rows.
 double common_spec_tree_light_kld(const float * ref, const float * other, size_t n);
+
+// true iff logits is non-null, n > 0, and every entry is finite (no NaN or +/-inf).
+bool common_spec_tree_light_logits_finite(const float * logits, size_t n);
 
 struct common_spec_tree_leaf {
     int32_t     depth = -1;               // the leaf replaces chain[depth]; its parent is chain[depth - 1] (the anchor at 0)

@@ -31,9 +31,11 @@ bool llama_spec_leaf_set(llama_context * ctx, llama_pos leaf_pos, int32_t n_skip
 
     const llama_model   & model   = ctx->get_model();
     const llama_hparams & hparams = model.hparams;
-    // the only graph with the leaf's conv window (models/inkling2.cpp); inputs that read the previous tokens of a
-    // row from the cache (n-gram hashes) or a second position axis are not covered
-    if (model.arch != LLM_ARCH_INKLING2 || hparams.is_lsa_any() || hparams.ple_n_heads > 0 || hparams.n_pos_per_embd() > 1) {
+    // the only graphs with the leaf's conv window (models/inkling2.cpp and inkling2-loop.cpp); inputs that read
+    // previous tokens from the cache (n-gram hashes), non-standard SWA eviction, or a second position axis are not covered
+    if ((model.arch != LLM_ARCH_INKLING2 && model.arch != LLM_ARCH_INKLING2_LOOP) ||
+            (hparams.swa_type != LLAMA_SWA_TYPE_NONE && hparams.swa_type != LLAMA_SWA_TYPE_STANDARD) ||
+            hparams.is_lsa_any() || hparams.ple_n_heads > 0 || hparams.n_pos_per_embd() > 1) {
         return false;
     }
     if (dynamic_cast<llama_memory_hybrid_iswa *>(ctx->get_memory()) == nullptr) {
@@ -74,10 +76,13 @@ struct leaf_mask_ref {
     int64_t       n_kv;
 
     bool ok() const {
-        if (t == nullptr || t->data == nullptr || t->ne[2] != 1 || t->ne[3] != 1) {
+        if (t == nullptr || t->data == nullptr || t->ne[2] != 1 || t->ne[3] != 1 || n_kv <= 0) {
             return false;
         }
-        return t->type == GGML_TYPE_F16 || t->type == GGML_TYPE_F32 || (t->type == GGML_TYPE_I32 && t->op_params[0] > 0);
+        if (t->type == GGML_TYPE_F16 || t->type == GGML_TYPE_F32) {
+            return n_kv == t->ne[0];
+        }
+        return t->type == GGML_TYPE_I32 && t->op_params[0] > 0 && n_kv == (int64_t) t->op_params[0] && (n_kv + 31)/32 <= t->ne[0];
     }
     char * row(int64_t r) const { return (char *) t->data + r*t->nb[1]; }
     bool get(int64_t r, int64_t c) const {
@@ -99,12 +104,21 @@ struct leaf_mask_ref {
     }
 };
 
-// Patches one cache's mask and distances for the leaf row. The state before the patch is what the position rule
-// gives for a row at parent + 1: its own cell (stored later) hidden, the first skipped row's cell (the same
-// position) visible, the other skipped cells hidden. Anything else means the layout is not the one this code was
-// written for, and nothing is changed.
-bool leaf_fix_cache(const llama_kv_cache_context * kctx, const llm_attn_mask & mask, ggml_tensor * rel_pos,
-                    const llama_spec_leaf_layout & lay) {
+struct leaf_cache_plan {
+    bool                 active  = false;
+    leaf_mask_ref        mask    = { nullptr, 0 };
+    ggml_tensor *        rel_pos = nullptr;
+    int64_t              own     = -1;
+    std::vector<int64_t> hide;
+};
+
+// Validates one cache's mask and distances for the leaf row without mutating any tensor. The state before the patch
+// is what the causal position rule gives for a row at parent + 1: its own cell (stored later) hidden, the first
+// skipped row's cell (the same position) visible, the other skipped cells hidden. Anything else means the layout is
+// not covered, and nothing is changed.
+bool leaf_plan_cache(const llama_kv_cache_context * kctx, const llm_attn_mask & mask, ggml_tensor * rel_pos,
+                     const llama_spec_leaf_layout & lay, leaf_cache_plan & out) {
+    out = {};
     const bool has_mask = mask.raw != nullptr && mask.raw->buffer != nullptr;
     const bool has_rel  = rel_pos != nullptr && rel_pos->buffer != nullptr;
     if (!has_mask && !has_rel) {
@@ -122,6 +136,7 @@ bool leaf_fix_cache(const llama_kv_cache_context * kctx, const llm_attn_mask & m
         return false;
     }
     std::vector<int64_t> hide;
+    hide.reserve((size_t) lay.n_skip);
     for (int32_t r = lay.parent() + 1; r < lay.leaf(); ++r) {
         const int64_t c = kctx->get_cell_idx((uint32_t) r);
         if (c < 0 || c >= m.n_kv || c == own || m.get(lay.leaf(), c) != (r == lay.parent() + 1)) {
@@ -133,29 +148,82 @@ bool leaf_fix_cache(const llama_kv_cache_context * kctx, const llm_attn_mask & m
                     rel_pos->ne[2] != 1 || rel_pos->ne[3] != 1)) {
         return false;
     }
-    for (int64_t c : hide) {
-        m.set(lay.leaf(), c, false);
-    }
-    m.set(lay.leaf(), own, true);
-    if (has_rel) {
-        const int32_t zero = 0; // the leaf's distance to itself (a hidden cell's distance is never read)
-        ggml_backend_tensor_set(rel_pos, &zero, (size_t) (lay.leaf()*m.n_kv + own)*sizeof(int32_t), sizeof(int32_t));
-    }
+    out.active  = true;
+    out.mask    = m;
+    out.rel_pos = has_rel ? rel_pos : nullptr;
+    out.own     = own;
+    out.hide    = std::move(hide);
     return true;
+}
+
+void leaf_apply_cache(const leaf_cache_plan & p, const llama_spec_leaf_layout & lay) {
+    if (!p.active) {
+        return;
+    }
+    for (int64_t c : p.hide) {
+        p.mask.set(lay.leaf(), c, false);
+    }
+    // own is always visible at distance 0 after hiding skipped cells, so the patched row is never fully masked
+    p.mask.set(lay.leaf(), p.own, true);
+    if (p.rel_pos != nullptr) {
+        const int32_t zero = 0; // the leaf's distance to itself (a hidden cell's distance is never read)
+        ggml_backend_tensor_set(p.rel_pos, &zero, (size_t) (lay.leaf()*p.mask.n_kv + p.own)*sizeof(int32_t), sizeof(int32_t));
+    }
 }
 
 } // namespace
 
 bool llm_graph_input_mem_hybrid_iswa_rel::set_input_leaf_fix(const llama_ubatch * ubatch) const {
-    if (inklsa_on || inkrel.on || ink_b1_bound != 0 || mctx == nullptr ||
+    if (inklsa_on || inkrel.on || ink_b1_bound != 0 || mctx == nullptr || !cparams.causal_attn ||
+            ubatch == nullptr || ubatch->pos == nullptr || ubatch->seq_id == nullptr || ubatch->n_seq_id == nullptr ||
+            ubatch->n_seqs_unq != 1 || ubatch->is_pos_2d() ||
             !llama_spec_leaf_layout::valid((int32_t) ubatch->n_tokens, ubatch->leaf_skip)) {
         return false;
     }
+    const llama_seq_id seq = ubatch->seq_id[0][0];
+    if (ubatch->n_seq_id[0] != 1 || ubatch->pos[0] < 0) {
+        return false;
+    }
+    for (uint32_t i = 1; i < ubatch->n_tokens; ++i) {
+        if (ubatch->n_seq_id[i] != 1 || ubatch->seq_id[i][0] != seq || ubatch->pos[i] != ubatch->pos[i - 1] + 1) {
+            return false;
+        }
+    }
     const llama_spec_leaf_layout lay = { (int32_t) ubatch->n_tokens, ubatch->leaf_skip };
     const auto * attn_ctx = mctx->get_attn();
-    return leaf_fix_cache(attn_ctx->get_base(),    inp_attn->self_attn_mask,         self_rel_pos,         lay) &&
-           leaf_fix_cache(attn_ctx->get_swa(),     inp_attn->self_attn_mask_swa,     self_rel_pos_swa,     lay) &&
-           leaf_fix_cache(attn_ctx->get_swa_mid(), inp_attn->self_attn_mask_swa_mid, self_rel_pos_swa_mid, lay);
+    const bool has_far = self_sj_far_mask != nullptr && self_sj_far_mask->buffer != nullptr;
+    if (has_far) {
+        // far/near split: verify the leaf row has >= 1 visible far cell and no gap at the far/near boundary
+        if (self_sj_far_desc == nullptr || self_sj_far_desc->buffer == nullptr ||
+                self_sj_far_mask->ne[1] < lay.n_tokens || self_sj_far_mask->ne[2] != 1 || self_sj_far_mask->ne[3] != 1 ||
+                extent == 0 || extent != extent_swa ||
+                attn_ctx->get_base() == nullptr || attn_ctx->get_swa() == nullptr ||
+                !attn_ctx->get_base()->is_sj_kvarn() ||
+                inp_attn->self_attn_mask_swa.raw == nullptr || inp_attn->self_attn_mask_swa.raw->buffer == nullptr) {
+            return false;
+        }
+        const llama_pos leaf_pos = ubatch->pos[lay.parent()] + 1;
+        const llama_pos base_min = attn_ctx->get_base()->get_seq_pos_min(seq);
+        const llama_pos swa_min  = attn_ctx->get_swa()->get_seq_pos_min(seq);
+        if (leaf_pos < (llama_pos) extent ||
+                base_min < 0 || base_min > leaf_pos - (llama_pos) extent ||
+                swa_min  < 0 || swa_min  > leaf_pos - (llama_pos) extent + 1) {
+            return false;
+        }
+    }
+    leaf_cache_plan p_base, p_swa, p_mid;
+    if (!leaf_plan_cache(attn_ctx->get_base(),    inp_attn->self_attn_mask,         self_rel_pos,         lay, p_base) ||
+        !leaf_plan_cache(attn_ctx->get_swa(),     inp_attn->self_attn_mask_swa,     self_rel_pos_swa,     lay, p_swa)  ||
+        !leaf_plan_cache(attn_ctx->get_swa_mid(), inp_attn->self_attn_mask_swa_mid, self_rel_pos_swa_mid, lay, p_mid)) {
+        return false;
+    }
+    if (!p_base.active && !p_swa.active && !p_mid.active) {
+        return false;
+    }
+    leaf_apply_cache(p_base, lay);
+    leaf_apply_cache(p_swa,  lay);
+    leaf_apply_cache(p_mid,  lay);
+    return true;
 }
 
 void llm_graph_result::set_inputs_leaf(const llama_ubatch * ubatch) {

@@ -154,6 +154,55 @@ static void test_kld() {
     CHECK(common_spec_tree_light_kld(a, b, 4) < 1e-12);
     // p = softmax(1, 2, 3), q = softmax(1, 2, 3.5): sum p*log(p/q) = 0.0261415 nats
     CHECK(std::fabs(common_spec_tree_light_kld(a, c, 4) - 0.0261415) < 1e-5);
+
+    // clean all-finite row
+    const float clean0[4] = { 1.0f, 2.0f, 3.0f, 4.0f };
+    const float clean1[4] = { 1.0f, 2.0f, 3.25f, 4.0f };
+    const float clean_diff_arg[4] = { 5.0f, 2.0f, 3.0f, 4.0f };
+    const auto r_clean = common_spec_tree_light_compare(clean0, clean1, 4);
+    CHECK(r_clean.n_nonfinite == 0 && r_clean.n_finite == 4 && r_clean.argmax_same);
+    CHECK(std::isfinite(r_clean.kld) && r_clean.kld > 0.0 && r_clean.kld < 1e-1);
+    CHECK(std::fabs(r_clean.dmax - 0.25f) < 1e-6f);
+    CHECK(common_spec_tree_light_logits_finite(clean0, 4));
+    const auto r_arg = common_spec_tree_light_compare(clean0, clean_diff_arg, 4);
+    CHECK(r_arg.n_nonfinite == 0 && !r_arg.argmax_same);
+
+    // all-NaN leaf row: must NEVER score KLD 0 or diff 0 or argmax same
+    const float all_nan[4] = { NAN, NAN, NAN, NAN };
+    const auto r_nan = common_spec_tree_light_compare(clean0, all_nan, 4);
+    CHECK(r_nan.n_nonfinite == 4 && r_nan.n_finite == 0 && !r_nan.argmax_same);
+    CHECK(!std::isfinite(r_nan.kld) && r_nan.kld > 0.0);
+    CHECK(!std::isfinite(r_nan.dmax) && r_nan.dmax > 0.0f);
+    CHECK(!std::isfinite(common_spec_tree_light_kld(clean0, all_nan, 4)));
+    CHECK(!common_spec_tree_light_logits_finite(all_nan, 4));
+
+    // partly -inf row (finite in one row, -inf in the other): counted and flagged non-finite
+    const float part_ninf[4] = { 1.0f, 2.0f, 3.0f, -INFINITY };
+    const auto r_pn0 = common_spec_tree_light_compare(clean0, part_ninf, 4);
+    CHECK(r_pn0.n_nonfinite == 1 && r_pn0.n_finite == 3 && !r_pn0.argmax_same);
+    CHECK(!std::isfinite(r_pn0.kld) && !std::isfinite(r_pn0.dmax));
+    const auto r_pn1 = common_spec_tree_light_compare(part_ninf, clean0, 4);
+    CHECK(r_pn1.n_nonfinite == 1 && r_pn1.n_finite == 3 && !r_pn1.argmax_same);
+    CHECK(!std::isfinite(r_pn1.kld) && !std::isfinite(r_pn1.dmax));
+    CHECK(!common_spec_tree_light_logits_finite(part_ninf, 4));
+
+    // partly NaN, +inf, all -inf, and null/empty guards
+    const float part_nan[4] = { 1.0f, NAN, 3.0f, 4.0f };
+    const auto r_pnan = common_spec_tree_light_compare(clean0, part_nan, 4);
+    CHECK(r_pnan.n_nonfinite == 1 && r_pnan.n_finite == 3 && !r_pnan.argmax_same && !std::isfinite(r_pnan.kld));
+    CHECK(!common_spec_tree_light_logits_finite(part_nan, 4));
+
+    const float pinf[4] = { 1.0f, INFINITY, 3.0f, 4.0f };
+    const auto r_pinf = common_spec_tree_light_compare(pinf, pinf, 4);
+    CHECK(r_pinf.n_nonfinite == 1 && !std::isfinite(r_pinf.kld));
+    CHECK(!common_spec_tree_light_logits_finite(pinf, 4));
+
+    const float all_ninf[2] = { -INFINITY, -INFINITY };
+    const auto r_aninf = common_spec_tree_light_compare(all_ninf, all_ninf, 2);
+    CHECK(r_aninf.n_nonfinite == 2 && r_aninf.n_finite == 0 && !r_aninf.argmax_same && !std::isfinite(r_aninf.kld));
+
+    CHECK(!common_spec_tree_light_logits_finite(nullptr, 4));
+    CHECK(!common_spec_tree_light_logits_finite(clean0, 0));
 }
 
 int main() {

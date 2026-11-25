@@ -40,21 +40,67 @@ float common_spec_tree_light_acc() {
 }
 
 int32_t common_spec_tree_light_check() {
-    static const int32_t mode = [] { const char * e = getenv("LLAMA_SPEC_TREE_LIGHT_CHECK"); return e ? std::max(0, std::min(2, atoi(e))) : 0; }();
+    static const int32_t mode = [] { const char * e = getenv("LLAMA_SPEC_TREE_LIGHT_CHECK"); return e ? std::max(0, std::min(3, atoi(e))) : 0; }();
     return mode;
 }
 
-double common_spec_tree_light_kld(const float * ref, const float * other, size_t n) {
+common_spec_tree_light_cmp common_spec_tree_light_compare(const float * ref, const float * other, size_t n) {
+    common_spec_tree_light_cmp res;
+    if (ref == nullptr || other == nullptr || n == 0) {
+        res.kld         = INFINITY;
+        res.dmax        = INFINITY;
+        res.n_nonfinite = n;
+        return res;
+    }
+
     double ma = -INFINITY, mb = -INFINITY;
+    float  dmax = 0.0f;
+    size_t a0 = 0, a1 = 0;
+    bool   has_fin = false;
+
     for (size_t i = 0; i < n; ++i) {
-        if (std::isfinite(ref[i]) && std::isfinite(other[i])) {
-            ma = std::max(ma, (double) ref[i]);
-            mb = std::max(mb, (double) other[i]);
+        const float r = ref[i];
+        const float o = other[i];
+        const bool r_fin = std::isfinite(r);
+        const bool o_fin = std::isfinite(o);
+        if (r_fin && o_fin) {
+            if (!has_fin) {
+                a0 = i;
+                a1 = i;
+                has_fin = true;
+            } else {
+                if (o > other[a0]) {
+                    a0 = i;
+                }
+                if (r > ref[a1]) {
+                    a1 = i;
+                }
+            }
+            ma = std::max(ma, (double) r);
+            mb = std::max(mb, (double) o);
+            dmax = std::max(dmax, std::fabs(r - o));
+            res.n_finite += 1;
+        } else if (std::isinf(r) && r < 0.0f && std::isinf(o) && o < 0.0f) {
+            continue; // masked in both rows
+        } else {
+            res.n_nonfinite += 1; // NaN, +inf, or finite in exactly one row
         }
     }
-    if (!std::isfinite(ma)) {
-        return 0.0;
+
+    if (res.n_finite == 0) {
+        if (res.n_nonfinite == 0) {
+            res.n_nonfinite = n; // all -inf in both rows: no valid distribution
+        }
+        res.kld  = INFINITY;
+        res.dmax = INFINITY;
+        return res;
     }
+    if (res.n_nonfinite > 0) {
+        res.kld  = INFINITY;
+        res.dmax = INFINITY;
+        return res;
+    }
+
     double za = 0.0, zb = 0.0;
     for (size_t i = 0; i < n; ++i) {
         if (std::isfinite(ref[i]) && std::isfinite(other[i])) {
@@ -70,7 +116,26 @@ double common_spec_tree_light_kld(const float * ref, const float * other, size_t
             kld += std::exp(pa) * (pa - ((double) other[i] - lb));
         }
     }
-    return std::max(0.0, kld);
+    res.kld         = std::isfinite(kld) ? std::max(0.0, kld) : INFINITY;
+    res.dmax        = dmax;
+    res.argmax_same = a0 == a1;
+    return res;
+}
+
+double common_spec_tree_light_kld(const float * ref, const float * other, size_t n) {
+    return common_spec_tree_light_compare(ref, other, n).kld;
+}
+
+bool common_spec_tree_light_logits_finite(const float * logits, size_t n) {
+    if (logits == nullptr || n == 0) {
+        return false;
+    }
+    for (size_t i = 0; i < n; ++i) {
+        if (!std::isfinite(logits[i])) {
+            return false;
+        }
+    }
+    return true;
 }
 
 common_spec_tree_leaf common_spec_tree_light_pick(const common_spec_tree_marg & m, size_t n_depth, float acc, float min_gain) {
