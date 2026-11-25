@@ -6027,6 +6027,13 @@ build_graph:
         }
         if (ggml_backend_sched_plan_select(sched.get(), want)) {
             dg_slot = want >= 2 && !use_vgraph ? want : -1;
+            if (dg_slot > 0) {
+                static bool dgraph_logged = false;
+                if (!dgraph_logged) {
+                    dgraph_logged = true;
+                    LLAMA_LOG_INFO("%s: DSpark DGRAPH ENGAGED (LLAMA_DSPARK_DGRAPH=1): one kept drafter graph per inject row count / walk depth\n", __func__);
+                }
+            }
             vg_slot = use_vgraph ? want : -1;
             plan_slot = want;
             const bool valid = plan_res[want] != nullptr &&
