@@ -570,6 +570,9 @@ struct llama_moe_cache::impl {
     // a partial loan maps the live ranges again instead of the whole bank (retired slots stay the KV's).
     const bool kvtail_ploan = [] { const char * e = getenv("LLAMA_MOE_KVTAIL_PLOAN"); return e && atoi(e) == 1; }();
     bool kvtail_ploan_ok() const { return !ploan_on || (kvtail_on && kvtail_ploan); }
+    // fork (ING-S1c item 1, LLAMA_MOE_KVTAIL_HEADROOM=1, default off, under LLAMA_MOE_KVTAIL=1): see kvtail_prearm()
+    const bool kvtail_headroom = [] { const char * e = getenv("LLAMA_MOE_KVTAIL_HEADROOM"); return e && atoi(e) == 1; }();
+    bool kvtail_pre = false; // armed by kvtail_prearm() on banks not allocated yet: the resume checks the planned offsets
     elastic_page_fn  el_page = nullptr;
     llama_moe_kvtail kvtail; // groups parallel to `groups`; armed() only between kvtail_arm() and the next resize()
     size_t kvtail_n_drop = 0, kvtail_n_grow = 0, kvtail_n_retired = 0, kvtail_n_moved = 0;
@@ -2195,6 +2198,87 @@ struct llama_moe_cache::impl {
             }
         }
         kvtail.clear();
+        kvtail_pre = false;
+    }
+
+    // fork (ING-S1c item 1, LLAMA_MOE_KVTAIL_HEADROOM=1): on a suspended cache right after a resize() to more than fits
+    // (the cap): the banks have that many slots, but only the slots a cache of live_bytes would have are live, the rest
+    // start retired and the floor is the share of floor_bytes, as kvtail_arm() sets it. The resume then maps only the
+    // live ranges (offsets planned the way the VMM allocation lays out the banks: one buffer, tensors in context order at
+    // the buffer type's alignment, views skipped), and kvtail_grow() can later map slots past the refill size with no
+    // refill. false: not possible here, nothing changed (the caller resizes to live_bytes).
+    bool kvtail_prearm(size_t floor_bytes, size_t live_bytes_want) {
+        if (!kvtail_on || !kvtail_headroom || !kvtail_ploan_ok() || og || trace != nullptr || !is_suspended || is_partial ||
+                kvtail.armed() || groups.empty() || !buft_elastic || !el_first || !el_page || !el_set || !el_mapped) {
+            return false;
+        }
+        device * one = nullptr;
+        int n_dev = 0;
+        for (device & d : devices) {
+            if (d.ctx) {
+                one = &d;
+                n_dev++;
+            }
+        }
+        const size_t cur = bank_bytes();
+        if (n_dev != 1 || one->buf || live_bytes_want >= cur || floor_bytes >= live_bytes_want) {
+            return false;
+        }
+        std::unordered_map<const ggml_tensor *, size_t> plan;
+        const size_t align = ggml_backend_buft_get_alignment(buft_elastic);
+        size_t o = 0;
+        for (ggml_tensor * t = ggml_get_first_tensor(one->ctx.get()); t; t = ggml_get_next_tensor(one->ctx.get(), t)) {
+            if (t->view_src == nullptr && t->data == nullptr) {
+                plan[t] = o;
+                o += GGML_PAD(ggml_backend_buft_get_alloc_size(buft_elastic, t), align);
+            }
+        }
+        if (o > ggml_backend_buft_get_max_size(buft_elastic)) {
+            return false; // several buffers: no single offset space
+        }
+        llama_moe_kvtail t;
+        t.page = size_t(2) << 20; // provisional (the usual VMM granularity): the buffer's own page replaces it at the resume
+        bool any = false;
+        for (const group & g : groups) {
+            llama_moe_kvtail_group tg;
+            tg.n_slots = g.n_slots;
+            tg.n_pad   = n_zero + n_stage + 1;
+            if (g.n_slots > 0) {
+                auto count = [&](size_t bytes) { // the slots a cache of `bytes` gives this group (its share, as resize())
+                    const size_t budget = (size_t) ((double) bytes*group_bytes(g, g.n_slots)/cur);
+                    int32_t n = std::min(g.n_slots, n_expert_used);
+                    while (n < g.n_slots && group_bytes(g, n + 1) <= budget) {
+                        n++;
+                    }
+                    return n;
+                };
+                tg.n_floor = count(floor_bytes);
+                tg.n_live  = std::max(tg.n_floor, count(live_bytes_want));
+                for (const ggml_tensor * bank : g.banks) {
+                    const auto it = plan.find(bank);
+                    if (it == plan.end()) {
+                        return false;
+                    }
+                    tg.banks.push_back({ it->second, (size_t) bank->nb[2] });
+                }
+                any = any || tg.n_live < g.n_slots;
+            }
+            t.groups.push_back(std::move(tg));
+        }
+        if (!any) {
+            return false;
+        }
+        const std::unique_lock<std::mutex> og_lock = og_hold(true);
+        for (size_t ig = 0; ig < groups.size(); ++ig) {
+            for (int32_t s = groups[ig].n_slots - 1; s >= t.groups[ig].n_live; --s) {
+                llama_moe_kvtail_retire(groups[ig].lru, s); // an expert the resize kept there becomes a miss
+            }
+        }
+        kvtail     = std::move(t);
+        kvtail_pre = true;
+        LLAMA_LOG_WARN("%s: [KVTAIL] HEADROOM: banks of %.0f MiB, %.0f MiB live, floor %.0f MiB: the rest maps as VRAM frees\n", __func__,
+                cur/1048576.0, live_bytes()/1048576.0, floor_bytes/1048576.0);
+        return true;
     }
 
     // the slots above the counts a cache of floor_bytes would have become tail slots; false: none, or not possible here
@@ -2601,6 +2685,25 @@ struct llama_moe_cache::impl {
             d.buf_size = ggml_backend_buffer_get_size(buf);
             ggml_backend_buffer_clear(buf, 0);
             ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            if (kvtail_pre && kvtail.armed() && d.elastic) {
+                // fork (ING-S1c item 1): the page and bank offsets of the buffer the plan was made for; a moved bank
+                // is mapped by its real offset by the set below (which also unmaps the planned pages it does not keep)
+                const size_t pg = el_page(buf);
+                kvtail.page = pg > 0 ? pg : kvtail.page;
+                const char * base = (const char *) ggml_backend_buffer_get_base(buf);
+                size_t n_moved = 0;
+                for (size_t ig = 0; ig < groups.size(); ++ig) {
+                    for (size_t ib = 0; ib < kvtail.groups[ig].banks.size(); ++ib) {
+                        const size_t real = (size_t) ((const char *) groups[ig].banks[ib]->data - base);
+                        n_moved += real != kvtail.groups[ig].banks[ib].first ? 1 : 0;
+                        kvtail.groups[ig].banks[ib].first = real;
+                    }
+                }
+                if (n_moved > 0) {
+                    LLAMA_LOG_WARN("%s: [KVTAIL] HEADROOM: %zu banks are not at their planned offsets: mapped at the real ones\n", __func__, n_moved);
+                }
+            }
+            kvtail_pre = false;
             if (kvtail.armed()) {
                 // fork (ING-S1): the retired slots hold no pages (a no-op after the allocation above); with plain
                 // banks (the VMM buffer did not allocate) every slot is live again
@@ -3115,6 +3218,10 @@ size_t llama_moe_cache::size() const {
 
 bool llama_moe_cache::kvtail_arm(size_t floor_bytes) {
     return pimpl->kvtail_arm(floor_bytes);
+}
+
+bool llama_moe_cache::kvtail_prearm(size_t floor_bytes, size_t live_bytes) {
+    return pimpl->kvtail_prearm(floor_bytes, live_bytes);
 }
 
 size_t llama_moe_cache::kvtail_drop(size_t bytes) {

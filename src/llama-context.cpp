@@ -6764,7 +6764,14 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
             }
             const size_t free = gpu_free() + (ploan_part ? moe_cache->kept_bytes() : 0);
             const size_t want = std::min(cap, free > loan_margin ? free - loan_margin : 0);
-            if (want > ink_loan_boot && moe_cache->resize(want)) {
+            // fork (ING-S1c item 1, LLAMA_MOE_KVTAIL_HEADROOM=1, default off, under LLAMA_MOE_KVTAIL=1 and elastic KV): banks
+            // sized at the cap with only `want` of them mapped; the rest are retired tail slots that a take-again maps as
+            // the KV frees VRAM, with no refill. Not possible (logged by the cache when it engages): the plain `want`.
+            static const bool kvtail_headroom = [] { const char * e = getenv("LLAMA_MOE_KVTAIL_HEADROOM"); return e && atoi(e) == 1; }();
+            const bool headroom = kvtail_headroom && want > ink_loan_boot && want < cap && elastic_kv && elastic_kv->elastic_on();
+            bool sized = headroom && moe_cache->resize(cap) && moe_cache->kvtail_prearm(ink_loan_boot, want);
+            sized = sized || (want > ink_loan_boot && moe_cache->resize(want));
+            if (sized) {
                 grown = moe_cache->size() > ink_loan_boot;
             } else {
                 moe_cache->resize(ink_loan_boot);
