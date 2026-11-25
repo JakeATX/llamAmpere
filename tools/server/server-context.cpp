@@ -7,6 +7,7 @@
 #include "server-eval-cache.h"
 #include "server-numerics-probe.h"
 #include "server-loop-guard.h"
+#include "server-warm-stagger.h"
 #include "server-par-sample.h"
 #include "server-common.h"
 #include "server-decision.h"
@@ -2470,6 +2471,10 @@ private:
     int n_empty_consecutive = 0;
 
     std::unique_ptr<server_prompt_cache> prompt_cache;
+
+    // LLAMA_SERVER_WARM_STAGGER (default off): staggered warm prefill, see server-warm-stagger.h
+    server_warm_stagger      warm_stagger = server_warm_stagger::from_env();
+    std::vector<server_task> warm_parked; // warm tasks waiting for their turn, at most one per slot
 
     // --eval-cache [EVALFLAG]
     std::unique_ptr<server_eval_cache> eval_cache;
@@ -5872,9 +5877,47 @@ private:
         for (auto & slot : slots) {
             if (slot.is_processing() && slot.task && slot.task->params.warm) {
                 SLT_INF(slot, "warm prefill stopped (%s) at n_tokens = %d of %d\n", reason, slot.prompt.n_tokens(), slot.task->n_tokens());
+                if (warm_stagger.on()) {
+                    // staggered: keep the rest for later, launch_warm_task() drops it if the slot moves on
+                    server_task rest(slot.task->type);
+                    rest.id      = slot.task->id;
+                    rest.index   = slot.task->index;
+                    rest.params  = slot.task->params;
+                    rest.tokens  = slot.task->tokens.clone();
+                    rest.id_slot = slot.id;
+                    const int id_last = slot.id_last_task;
+                    slot.release();
+                    slot.id_last_task = id_last; // the stopped warm task is not a new turn of the conversation
+                    slot.i_batch = -1;
+                    park_warm_task(std::move(rest));
+                    continue;
+                }
                 slot.release();
                 slot.i_batch = -1;
             }
+        }
+    }
+
+    // LLAMA_SERVER_WARM_STAGGER: a newer warm task for the same slot replaces the parked one
+    void park_warm_task(server_task && task) {
+        for (auto & parked : warm_parked) {
+            if (parked.id_slot == task.id_slot) {
+                parked = std::move(task);
+                return;
+            }
+        }
+        warm_parked.push_back(std::move(task));
+    }
+
+    // LLAMA_SERVER_WARM_STAGGER: offer the parked warm tasks again (start of every round)
+    void retry_parked_warm() {
+        if (warm_parked.empty()) {
+            return;
+        }
+        std::vector<server_task> parked = std::move(warm_parked);
+        warm_parked.clear();
+        for (auto & task : parked) {
+            launch_warm_task(std::move(task));
         }
     }
 
@@ -5884,6 +5927,25 @@ private:
             SRV_INF("warm prefill dropped: no slot %d\n", task.id_slot);
             return;
         }
+        if (warm_stagger.on()) {
+            // staggered: the slot itself must be free; writers on other slots are fine, a prompt still being
+            // read is not (the task waits parked until that prompt is done)
+            if (slot->is_processing()) {
+                SLT_INF(*slot, "%s", "warm prefill dropped: slot busy\n");
+                return;
+            }
+            int n_other_prompt = 0, n_other_writers = 0;
+            for (auto & other : slots) {
+                if (other.is_processing()) {
+                    (other.state == SLOT_STATE_GENERATING ? n_other_writers : n_other_prompt)++;
+                }
+            }
+            if (slot->id_last_task == task.params.warm_src_task &&
+                    warm_stagger.launch_rule(n_other_prompt, n_other_writers) == server_warm_stagger::WAIT) {
+                park_warm_task(std::move(task));
+                return;
+            }
+        } else
         // run only when the whole server is idle: warm work must never compete with a request
         for (auto & other : slots) {
             if (other.is_processing()) {
@@ -6796,6 +6858,7 @@ private:
 
     void update_slots() {
         LLAMA_HOSTPROF_SCOPE("srv.update_slots");
+        retry_parked_warm(); // no-op unless LLAMA_SERVER_WARM_STAGGER parked a task
         slot_ctx_share_update();
 
         llama_set_decode_phase(ctx_tgt, LLAMA_DECODE_PHASE_AUTOMATIC);
@@ -7168,7 +7231,17 @@ private:
         std::vector<server_slot *> generating;
         std::vector<server_slot *> drafting;
 
-        const bool has_checkpoint_restored_prompt = std::any_of(slots.begin(), slots.end(), [](const server_slot & slot) {
+        // LLAMA_SERVER_WARM_STAGGER (off: warm_hold false, warm_piece = one ubatch): while writers are active the
+        // warm slots add one piece every K-th round and sit the other rounds out
+        const bool warm_writers = warm_stagger.on() && std::any_of(slots.begin(), slots.end(), [](const server_slot & slot) {
+            return slot.state == SLOT_STATE_GENERATING;
+        });
+        const bool warm_hold = warm_stagger.hold(warm_writers);
+
+        const bool has_checkpoint_restored_prompt = std::any_of(slots.begin(), slots.end(), [&](const server_slot & slot) {
+            if (warm_hold && slot.task && slot.task->params.warm) {
+                return false; // a held warm slot adds nothing this round, the writers need not sit out for it
+            }
             return slot.prompt_checkpoint_restored && slot.state == SLOT_STATE_PROCESSING_PROMPT;
         });
 
@@ -7493,6 +7566,7 @@ private:
         // process in chunks of params.n_batch
         int32_t n_batch  = llama_n_batch(ctx_tgt);
         int32_t n_ubatch = llama_n_ubatch(ctx_tgt);
+        const int32_t warm_piece = warm_stagger.piece_tokens(warm_writers, n_ubatch); // off: one ubatch, as before
 
         auto & alora_scale       = batch.alora_scale;
         auto & alora_disabled_id = batch.alora_disabled_id;
@@ -7530,6 +7604,11 @@ private:
                 }
 
                 if (!slot.is_processing() || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
+                    return;
+                }
+
+                // staggered warm prefill: not this round
+                if (warm_hold && slot.task->params.warm) {
                     return;
                 }
 
@@ -8274,7 +8353,7 @@ private:
                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
                         // warm prefill adds at most one ubatch per iteration, so a request that
                         // arrives meanwhile waits for at most one ubatch
-                        if (slot.task->params.warm && batch.size() - n_tokens_prev >= n_ubatch) {
+                        if (slot.task->params.warm && batch.size() - n_tokens_prev >= warm_piece) {
                             break;
                         }
 
@@ -8375,6 +8454,15 @@ private:
                     const auto n_tokens_cur = batch.size() - n_tokens_prev;
                     if (n_tokens_cur > 0) {
                         slot.t_fill_us = ggml_time_us();
+                    }
+                    if (warm_writers && n_tokens_cur > 0 && slot.task->params.warm) {
+                        warm_stagger.n_pieces++;
+                        if (!warm_stagger.engaged_logged) {
+                            // printed from the serving loop only: proof that a piece really overlapped writers
+                            warm_stagger.engaged_logged = true;
+                            SLT_INF(slot, "warm stagger ENGAGED: period %d, piece %d tokens, first piece %d tokens with %d writer row(s) in the batch\n",
+                                    warm_stagger.period, warm_piece, (int) n_tokens_cur, (int) n_tokens_prev);
+                        }
                     }
 
                     if (!batch.ckpt_spots.empty()) {
@@ -9279,6 +9367,9 @@ private:
                 if (slot.task->params.warm) {
                     // background warm prefill done: keep the cache, sample nothing, send nothing
                     SLT_INF(slot, "warm prefill done, n_tokens = %d\n", slot.prompt.n_tokens());
+                    if (warm_stagger.on()) {
+                        SLT_INF(slot, "warm stagger: %" PRIu64 " piece(s) batched with writers so far\n", warm_stagger.n_pieces);
+                    }
                     slot.release();
                     slot.i_batch = -1;
                     return;
