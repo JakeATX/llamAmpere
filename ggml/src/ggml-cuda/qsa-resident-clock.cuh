@@ -107,6 +107,15 @@ void ggml_cuda_lsa_page_ahead(ggml_backend_cuda_context & ctx, const ggml_tensor
 // at every graph compute: joins any ahead copy still in flight, then (HOSTKV08, GGML_CUDA_LSA_STAGE_AHEAD_FIRST) queues the
 // ahead copy of the graph's first record-page decode attention
 void ggml_cuda_lsa_ahead_graph_begin(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph);
+// V08-C2, GGML_CUDA_LSA_AHEAD_GRAPHS=1|2 (default off): ahead copies for replayed CUDA graphs. _graphs: the flag (with
+// the copy-engine stage ahead on and CUDA graphs not disabled). _cut_at: node i is a decode attention on a record-page
+// body with an ahead list (=2: or the node after one); a chunked capture cuts right before it. _graph_has_cut: any such
+// node. _replay_cut: host step of a replay, before the first chunk (c = -1) and before the chunk that starts at node
+// cuts[c] (c >= 0); see qsa-resident-clock.cu.
+bool ggml_cuda_lsa_ahead_graphs();
+bool ggml_cuda_lsa_ahead_cut_at(const ggml_cgraph * cgraph, int i);
+bool ggml_cuda_lsa_ahead_graph_has_cut(const ggml_cgraph * cgraph);
+void ggml_cuda_lsa_ahead_replay_cut(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int * cuts, int n_cuts, int c);
 // GGML_OP_LSA_PREFETCH (LLAMA_LSA_J3): mark the target body's predicted (and/or previously picked) records, give them
 // CLOCK slots and copy them in on the low-priority side stream; the target's next prepare/refresh joins it. No-op for a
 // body without record-page slots.
