@@ -15997,6 +15997,34 @@ static void add_sj_kvarn_ms_cases(std::vector<std::unique_ptr<test_case>> & case
     add_ms(1, 16, 2, 6, 300, GGML_TYPE_TQ6_0, true,  0, 2, true);                                          // Guard 3: GQA 8 != 6
     add_ms(1, 24, 4, 6, 300, GGML_TYPE_TQ6_0, true,  0, 2, false, {}, GGML_TYPE_F32, 4, 4, 128, 7);        // Guard 3: per-head mask (ne[2] > 1)
     add_ms(1, 24, 4, 6, 300, GGML_TYPE_TQ6_0, true,  0, 2, false, {}, GGML_TYPE_F32, 4, 4, 128, 0, 0, false, false, true); // Guard 4: packed I32 mask
+
+    // --- C2 (GGML_SJKVARN_MSF=1): n_q in {2..8} x S in {2, 4}, plus n_q = 9 decline ---
+    for (int64_t n_q : {2, 3, 4, 5, 6, 7, 8}) {
+        for (int ns : {2, 4}) {
+            add_ms(n_q, 24, 4, 12, 300, GGML_TYPE_TQ6_0, true, 1, ns, true);
+            if (ns == 2) {
+                add_ms(n_q, 24, 4, 29, 300, GGML_TYPE_TQ6_0, true, 1, 2, true, {4096, 192});
+            } else {
+                add_ms(n_q, 24, 4, 29, 300, GGML_TYPE_TQ6_0, true, 1, 4, true, {4096, 4096, 2048, 192});
+            }
+        }
+    }
+    for (ggml_type st : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_TQ6_0}) {
+        for (int rot : {0, 1}) {
+            for (bool lse : {false, true}) {
+                add_ms(5, 24, 4, 12, 300, st, st == GGML_TYPE_TQ6_0, rot, 4, lse);
+            }
+        }
+    }
+    add_ms(2, 24, 4, 12, 300, GGML_TYPE_F16,  false, 0, 2, false);
+    add_ms(3, 24, 4, 12, 300, GGML_TYPE_Q8_0, false, 0, 2, true);
+    add_ms(5, 24, 4, 29, 300, GGML_TYPE_TQ6_0, true, 1, 4, true, {4096, 2048, 320, 64});
+    add_ms(5, 24, 4, 12, 300, GGML_TYPE_TQ6_0, true, 1, 8, true);
+    add_ms(5, 24, 4,  1, 128, GGML_TYPE_TQ6_0, true, 1, 2, true, {64, 64}); // gridDim.y == 1 (single-block LSE + rot)
+    add_ms(8, 24, 4, 29, 300, GGML_TYPE_Q8_0, false, 0, 4, true, {4096, 4096, 2048, 192});
+    // C2 decline: n_q = 9 (> 8)
+    add_ms(9, 24, 4, 12, 300, GGML_TYPE_TQ6_0, true, 1, 2, false);
+    add_ms(9, 24, 4, 12, 300, GGML_TYPE_TQ6_0, true, 1, 4, true);
 }
 
 // GGML_OP_SJKVARN_SEAL: CUDA sealer must reproduce the CPU records byte for byte (max_nmse_err 0)

@@ -7,6 +7,7 @@
 #include "fattn-sjkvarn-v16.cuh"
 #include "fattn-sjkvarn-w8.cuh"
 #include "fattn-sjkvarn-ms.cuh"
+#include "fattn-sjkvarn-msf.cuh"
 #include "fattn-mma-turbo-d128-tq5t4.cuh"
 #include "fattn-sjkvarn-verify.cuh"
 #include "fattn-tile.cuh"
@@ -4753,6 +4754,9 @@ static bool ggml_cuda_fattn_sj_kvarn_rot_in_kernel(ggml_backend_cuda_context & c
     if (ggml_cuda_fattn_sj_kvarn_ms_rot_in_kernel(ctx.device, dst)) {
         return true;
     }
+    if (ggml_cuda_fattn_sj_kvarn_msf_rot_in_kernel(ctx.device, dst)) {
+        return true;
+    }
     // 4/4: the stream decode kernel (fattn-sjkvarn-stream.cuh) through ggml_cuda_flash_attn_ext_sj_kvarn_direct_impl
     static const int stream_max = getenv("GGML_SJKVARN_DIRECT_STREAM_MAX") != nullptr
                                 ? atoi(getenv("GGML_SJKVARN_DIRECT_STREAM_MAX")) : 8; // same default as fattn-sjkvarn-direct.cuh
@@ -5216,6 +5220,9 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         if (ggml_cuda_fattn_sj_kvarn_ms_try(ctx, dst)) {
             return;
         }
+        if (ggml_cuda_fattn_sj_kvarn_msf_try(ctx, dst)) {
+            return;
+        }
         if (ggml_flash_attn_ext_get_sj_kvarn_streams(dst, nullptr, 0) > 0) {
             ggml_cuda_fattn_sj_kvarn_ms_fallback(ctx, dst, ggml_cuda_flash_attn_ext);
             return;
@@ -5333,6 +5340,9 @@ bool ggml_cuda_flash_attn_ext_supported(int device, const ggml_tensor * dst) {
         const int cc = ggml_cuda_info().devices[device].cc;
         if (ggml_flash_attn_ext_get_sj_kvarn_streams(dst, nullptr, 0) > 0) {
             if (ggml_cuda_fattn_sj_kvarn_ms_supported(device, dst)) {
+                return true;
+            }
+            if (ggml_cuda_fattn_sj_kvarn_msf_supported(device, dst)) {
                 return true;
             }
             return ggml_cuda_fattn_sj_kvarn_ms_fallback_supported(cc, dst, ggml_cuda_flash_attn_ext_sj_kvarn_supported);
