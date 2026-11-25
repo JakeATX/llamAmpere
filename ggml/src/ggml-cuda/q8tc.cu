@@ -1,5 +1,6 @@
 // INKNVFP4K Q8TC: host side (see q8tc-kern.cuh)
 #include "q8tc.cuh"
+#include "q8tc-db.cuh"
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 #include "q8tc-kern.cuh"
 #endif
@@ -121,6 +122,10 @@ int ggml_cuda_q8tc_prep(ggml_backend_cuda_context & ctx, q8a16_args & a, int T, 
 }
 
 bool ggml_cuda_q8tc_try(ggml_backend_cuda_context & ctx, q8a16_args & a, int T, int nb, const ggml_tensor * w, bool group) {
+    // [INK180] opt-in evict-hint kernel (GGML_CUDA_Q8TC_DB=1, default off), on this tensor's Q8TC mode (Q8TC_M1 kept)
+    if (ggml_cuda_q8tc_db_try(ctx, a, T, nb, q8tc_tensor_mode(ggml_cuda_q8tc_mode(), w, group))) {
+        return true;
+    }
     const int mode = ggml_cuda_q8tc_prep(ctx, a, T, nb, w, group);
     if (mode == 0) {
         return false;
