@@ -5878,12 +5878,28 @@ private:
     // --warm-prefill: release every slot that is running a background warm task. The tokens
     // it already processed stay in the slot's cache (prompt tokens and memory agree at every
     // batch boundary), so a following request that extends them reuses them as usual.
-    void stop_warm_slots(const char * reason) {
+    void stop_warm_slots(const char * reason, server_warm_stagger::stop_reason why, int id_slot_action = -1) {
+        // a slot save / restore / erase also forgets what is parked for that slot (all slots if it is unknown)
+        if (why != server_warm_stagger::STOP_NEW_REQUEST && !warm_parked.empty()) {
+            std::vector<server_task> kept;
+            for (auto & parked : warm_parked) {
+                int  id   = parked.id_slot;
+                bool keep = false;
+                server_warm_stagger::drop_parked_for(&id, &keep, 1, id_slot_action);
+                if (keep) {
+                    kept.push_back(std::move(parked));
+                } else {
+                    SRV_INF("warm prefill: parked task for slot %d dropped (%s)\n", id, reason);
+                }
+            }
+            warm_parked = std::move(kept);
+        }
         for (auto & slot : slots) {
             if (slot.is_processing() && slot.task && slot.task->params.warm) {
                 SLT_INF(slot, "warm prefill stopped (%s) at n_tokens = %d of %d\n", reason, slot.prompt.n_tokens(), slot.task->n_tokens());
-                if (warm_stagger.on()) {
-                    // staggered: keep the rest for later, launch_warm_task() drops it if the slot moves on
+                if (warm_stagger.park_on_stop(why)) {
+                    // staggered, stopped by a new request: keep the rest for later, launch_warm_task() drops it if
+                    // the slot moves on
                     server_task rest(slot.task->type);
                     rest.id      = slot.task->id;
                     rest.index   = slot.task->index;
@@ -6017,7 +6033,7 @@ private:
 
                     // any foreground request stops background warm prefill first, so it never waits
                     // for more than the ubatch that is already in flight
-                    stop_warm_slots("new request");
+                    stop_warm_slots("new request", server_warm_stagger::STOP_NEW_REQUEST);
 
                     server_slot * slot = get_available_slot(task);
 
@@ -6249,7 +6265,7 @@ private:
                 } break;
             case SERVER_TASK_TYPE_SLOT_SAVE:
                 {
-                    stop_warm_slots("slot save");
+                    stop_warm_slots("slot save", server_warm_stagger::STOP_SLOT_SAVE, task.slot_action.id_slot);
                     const int id_slot = task.slot_action.id_slot;
                     server_slot * slot = get_slot_by_id(id_slot);
                     if (slot == nullptr) {
@@ -6318,7 +6334,7 @@ private:
                 } break;
             case SERVER_TASK_TYPE_SLOT_RESTORE:
                 {
-                    stop_warm_slots("slot restore");
+                    stop_warm_slots("slot restore", server_warm_stagger::STOP_SLOT_RESTORE, task.slot_action.id_slot);
                     const int id_slot = task.slot_action.id_slot;
                     server_slot * slot = get_slot_by_id(id_slot);
                     if (slot == nullptr) {
@@ -6444,7 +6460,7 @@ private:
                 } break;
             case SERVER_TASK_TYPE_SLOT_ERASE:
                 {
-                    stop_warm_slots("slot erase");
+                    stop_warm_slots("slot erase", server_warm_stagger::STOP_SLOT_ERASE, task.slot_action.id_slot);
                     const int id_slot = task.slot_action.id_slot;
                     server_slot * slot = get_slot_by_id(id_slot);
                     if (slot == nullptr) {
@@ -8493,14 +8509,13 @@ private:
                     if (n_tokens_cur > 0) {
                         slot.t_fill_us = ggml_time_us();
                     }
-                    if (warm_writers && n_tokens_cur > 0 && slot.task->params.warm) {
-                        warm_stagger.n_pieces++;
-                        if (!warm_stagger.engaged_logged) {
-                            // printed from the serving loop only: proof that a piece really overlapped writers
-                            warm_stagger.engaged_logged = true;
-                            SLT_INF(slot, "warm stagger ENGAGED: period %d, piece %d tokens, first piece %d tokens with %d writer row(s) in the batch\n",
-                                    warm_stagger.period, warm_piece, (int) n_tokens_cur, (int) n_tokens_prev);
-                        }
+                    if (warm_writers && n_tokens_cur > 0 && slot.task->params.warm &&
+                            warm_stagger.piece_engaged(slot.task->id, (int) n_tokens_prev)) {
+                        // printed from the serving loop, once per warm task: its first piece that shares a batch with
+                        // writer rows (a warm task starts only when no other slot reads a prompt, so the rows before
+                        // it are writers')
+                        SLT_INF(slot, "warm stagger ENGAGED: task %d, period %d, piece %d tokens, first piece %d tokens with %d writer row(s) in the batch\n",
+                                slot.task->id, warm_stagger.period, warm_piece, (int) n_tokens_cur, (int) n_tokens_prev);
                     }
 
                     if (!batch.ckpt_spots.empty()) {

@@ -7,7 +7,8 @@
 //   - a warm task may start while other slots are writing (never while another slot still reads its prompt);
 //   - while writers are active the warm slot adds one piece every K-th round and sits the other rounds out,
 //     so a writer pays for at most one piece per K rounds;
-//   - a warm task stopped by a new request (or that could not start yet) is parked and offered again.
+//   - a warm task stopped by a new request (or that could not start yet) is parked and offered again; a slot
+//     save / restore / erase stops it for good and also drops a task parked for that slot (its source is gone).
 // LLAMA_SERVER_WARM_STAGGER_PIECE=P (default 0 = one ubatch): tokens per piece while writers are active, capped at
 // one ubatch. With no writer the base rule holds: one ubatch per round.
 // The pieces run in the target context's own batches: no second context and no extra device, so the compute
@@ -21,10 +22,41 @@ struct server_warm_stagger {
     int32_t  period = 0; // K, 0 = off
     int32_t  piece  = 0; // P, 0 = one ubatch
     uint64_t n_writer_rounds = 0;
-    uint64_t n_pieces        = 0; // pieces batched while writers were active
-    bool     engaged_logged  = false;
+    uint64_t n_pieces        = 0;  // pieces batched together with writer rows
+    int      engaged_task    = -1; // id of the last warm task whose first overlapped piece was logged
 
     enum launch_action { LAUNCH, WAIT, DROP };
+    enum stop_reason { STOP_NEW_REQUEST, STOP_SLOT_SAVE, STOP_SLOT_RESTORE, STOP_SLOT_ERASE };
+
+    // keep the rest of a stopped warm task for later? Only when a new request stopped it: after a save / restore /
+    // erase the slot's state is no longer the conversation the task was made for.
+    bool park_on_stop(stop_reason r) const {
+        return on() && r == STOP_NEW_REQUEST;
+    }
+
+    // a slot action on id_slot (-1 = unknown slot) forgets the tasks parked for it; returns the number dropped.
+    // ids = slot id of each parked task, keep[i] is set to false for the dropped ones
+    static int drop_parked_for(const int * ids, bool * keep, int n, int id_slot) {
+        int n_drop = 0;
+        for (int i = 0; i < n; i++) {
+            keep[i] = id_slot >= 0 && ids[i] != id_slot;
+            n_drop += keep[i] ? 0 : 1;
+        }
+        return n_drop;
+    }
+
+    // count a piece; true = print the proof line (once per warm task, only when writer rows share its batch)
+    bool piece_engaged(int id_task, int n_writer_rows) {
+        if (!on() || n_writer_rows <= 0) {
+            return false;
+        }
+        n_pieces++;
+        if (engaged_task == id_task) {
+            return false;
+        }
+        engaged_task = id_task;
+        return true;
+    }
 
     static server_warm_stagger from_env() {
         server_warm_stagger s;

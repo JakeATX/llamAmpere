@@ -58,6 +58,31 @@ int main() {
     on.piece = 0;
     require(on.piece_tokens(true, 2048) == 2048, "on: piece 0 = one ubatch");
 
+    // only a new request parks the rest of a stopped warm task: after a slot erase the parked task would read the
+    // erased conversation back in, after a restore it would overwrite the restored state
+    on.piece = 256;
+    require(on.park_on_stop(S::STOP_NEW_REQUEST), "on: a new request parks");
+    require(!on.park_on_stop(S::STOP_SLOT_ERASE), "on: a slot erase never parks");
+    require(!on.park_on_stop(S::STOP_SLOT_RESTORE), "on: a slot restore never parks");
+    require(!on.park_on_stop(S::STOP_SLOT_SAVE), "on: a slot save never parks");
+    require(!off.park_on_stop(S::STOP_NEW_REQUEST) && !off.park_on_stop(S::STOP_SLOT_ERASE), "off: nothing parks");
+
+    // a slot erase / restore also forgets a task parked earlier for that slot, and only that slot
+    {
+        const int ids[3] = { 0, 1, 2 };
+        bool keep[3] = { false, false, false };
+        require(S::drop_parked_for(ids, keep, 3, 1) == 1 && keep[0] && !keep[1] && keep[2], "erase of slot 1 drops its parked task only");
+        require(S::drop_parked_for(ids, keep, 3, 7) == 0 && keep[0] && keep[1] && keep[2], "restore of another slot drops nothing");
+        require(S::drop_parked_for(ids, keep, 3, -1) == 3 && !keep[0] && !keep[1] && !keep[2], "unknown slot drops all");
+    }
+
+    // proof line: once per warm task, and only for a piece that shares its batch with writer rows
+    require(!on.piece_engaged(41, 0) && on.n_pieces == 0, "a piece alone in its batch is no proof and is not counted");
+    require(on.piece_engaged(41, 2) && on.n_pieces == 1, "first overlapped piece of a task prints");
+    require(!on.piece_engaged(41, 2) && on.n_pieces == 2, "later pieces of the task count but do not print");
+    require(on.piece_engaged(42, 1) && on.n_pieces == 3, "the next warm task prints again");
+    require(!off.piece_engaged(1, 4) && off.n_pieces == 0, "off: never");
+
     // env parsing: unset and garbage are off
     set_env("LLAMA_SERVER_WARM_STAGGER", nullptr);
     set_env("LLAMA_SERVER_WARM_STAGGER_PIECE", nullptr);
