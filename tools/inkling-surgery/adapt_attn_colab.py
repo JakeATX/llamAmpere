@@ -950,6 +950,7 @@ def train_surgery(args: argparse.Namespace) -> None:
     kl_seqs: List[torch.Tensor] = pack["kl_seqs"]
     val_kl_seqs: List[torch.Tensor] = pack.get("val_kl_seqs", kl_seqs[-4:])
     val_long_seqs: List[torch.Tensor] = pack.get("val_long_seqs", [])
+    val_long_domains: List[str] = pack.get("val_long_domains", ["long"] * len(val_long_seqs))
     ce_items: List[Dict[str, object]] = pack["ce_items"]
     print(
         f"[data] loaded {len(kl_seqs)} KL seqs, {len(val_kl_seqs)} val KL seqs, "
@@ -963,24 +964,41 @@ def train_surgery(args: argparse.Namespace) -> None:
     print(f"[surgery] mode={args.train_mode} modified physical layers: {mod_layers}", flush=True)
 
     @torch.no_grad()
-    def compute_long_ce(seq_ids: torch.Tensor, modes: List[int], start_pos: int = 2048, stats_out: Optional[Dict[str, float]] = None) -> float:
+    def compute_long_ce_dual(
+        seq_ids: torch.Tensor,
+        modes: List[int],
+        stats_out: Optional[Dict[str, float]] = None,
+    ) -> Tuple[float, float]:
+        """Compute ground-truth CE on pos>=2048 AND pos>=4096 in a single forward pass."""
         sh, _ = model.forward_sequence(seq_ids, modes, use_checkpoint=False, q_blk=args.q_blk, tap_visits=(), stats_out=stats_out)
-        s0 = min(start_pos, seq_ids.shape[0] - 256)
-        n_tok = seq_ids.shape[0] - 1 - s0
-        ce_sum = 0.0
-        for c0 in range(s0, seq_ids.shape[0] - 1, 256):
-            c1 = min(c0 + 256, seq_ids.shape[0] - 1)
+        t_len = seq_ids.shape[0]
+        s2k = max(0, min(2048, t_len - 256))
+        s4k = max(0, min(4096, t_len - 256))
+        ce2k_sum = 0.0
+        n2k = 0
+        ce4k_sum = 0.0
+        n4k = 0
+        for c0 in range(s2k, t_len - 1, 256):
+            c1 = min(c0 + 256, t_len - 1)
             logits_c = model.lm_head_logits(sh[c0:c1])
-            ce_sum += float(F.cross_entropy(logits_c, seq_ids[c0 + 1 : c1 + 1], reduction="sum").item())
-            del logits_c
+            per_tok = F.cross_entropy(logits_c, seq_ids[c0 + 1 : c1 + 1], reduction="none")
+            ce2k_sum += float(per_tok.sum().item())
+            n2k += (c1 - c0)
+            if c1 > s4k:
+                off4 = max(0, s4k - c0)
+                ce4k_sum += float(per_tok[off4:].sum().item())
+                n4k += (c1 - c0 - off4)
+            del logits_c, per_tok
         del sh
-        return ce_sum / float(max(1, n_tok))
+        return ce2k_sum / float(max(1, n2k)), ce4k_sum / float(max(1, n4k))
 
     # 1. Precompute exact self-teacher targets + stock held-out long-context CE BEFORE modifying weights!
     n_kl_use = min(len(kl_seqs), args.cache_teacher_seqs)
     teacher_cache: List[Tuple[torch.Tensor, Dict[int, torch.Tensor]]] = []
-    val_teacher_cache: List[torch.Tensor] = []
-    stock_val_long_ce = 0.0
+    val_teacher_cache: List[Tuple[torch.Tensor, Dict[int, torch.Tensor]]] = []
+    stock_val_long_ce_2k = 0.0
+    stock_val_long_ce_4k = 0.0
+    stock_val_dom_2k: Dict[str, List[float]] = {}
     t_cache0 = time.time()
     print(
         f"[teacher] precomputing exact stock 5:1 targets for {n_kl_use} train + {len(val_kl_seqs)} val KL + {len(val_long_seqs)} held-out long seqs...",
@@ -994,20 +1012,26 @@ def train_surgery(args: argparse.Namespace) -> None:
             del th, tt, seq_i
         for v_seq in val_kl_seqs:
             seq_i = v_seq[: args.kl_len].to(device=device, dtype=torch.long)
-            th, _ = model.forward_sequence(seq_i, stock_modes, use_checkpoint=False, q_blk=args.q_blk)
-            val_teacher_cache.append(th.detach().to("cpu", dtype=torch.bfloat16))
-            del th, seq_i
+            th, tt = model.forward_sequence(seq_i, stock_modes, use_checkpoint=False, q_blk=args.q_blk)
+            val_teacher_cache.append((th.detach().to("cpu", dtype=torch.bfloat16), {k: v.detach().to("cpu", dtype=torch.bfloat16) for k, v in tt.items()}))
+            del th, tt, seq_i
         if val_long_seqs:
-            ces = []
-            for vl_seq in val_long_seqs:
+            ces2, ces4 = [], []
+            for idx_vl, vl_seq in enumerate(val_long_seqs):
                 seq_i = vl_seq[: args.ce_len].to(device=device, dtype=torch.long)
-                ces.append(compute_long_ce(seq_i, stock_modes, start_pos=2048))
+                c2, c4 = compute_long_ce_dual(seq_i, stock_modes)
+                ces2.append(c2)
+                ces4.append(c4)
+                dom = val_long_domains[idx_vl] if idx_vl < len(val_long_domains) else "long"
+                stock_val_dom_2k.setdefault(dom, []).append(c2)
                 del seq_i
-            stock_val_long_ce = sum(ces) / len(ces)
+            stock_val_long_ce_2k = sum(ces2) / len(ces2)
+            stock_val_long_ce_4k = sum(ces4) / len(ces4)
     torch.cuda.empty_cache()
+    stock_dom_avg = {d: round(sum(v) / len(v), 5) for d, v in stock_val_dom_2k.items()}
     print(
         f"[teacher] cached {len(teacher_cache)} train + {len(val_teacher_cache)} val seqs in {time.time() - t_cache0:.1f}s "
-        f"| stock held-out long CE (pos>=2048) = {stock_val_long_ce:.5f} (PPL={math.exp(min(20.0, stock_val_long_ce)):.3f})",
+        f"| stock held-out long CE >=2K={stock_val_long_ce_2k:.5f} >=4K={stock_val_long_ce_4k:.5f} | per-dom={stock_dom_avg}",
         flush=True,
     )
 
@@ -1114,12 +1138,14 @@ def train_surgery(args: argparse.Namespace) -> None:
     t_start = time.time()
 
     @torch.no_grad()
-    def eval_val_kl_and_mass() -> Dict[str, float]:
+    def eval_val_kl_and_mass() -> Dict[str, object]:
         val_kls = []
+        val_hids = []
         for v_idx, v_seq in enumerate(val_kl_seqs):
             seq_t = v_seq[: args.kl_len].to(device=device, dtype=torch.long)
-            th_v = val_teacher_cache[v_idx].to(device=device)
-            sh_v, _ = model.forward_sequence(seq_t, pat_a_modes, use_checkpoint=False, q_blk=args.q_blk, tap_visits=())
+            th_v_cpu, tt_v_cpu = val_teacher_cache[v_idx]
+            th_v = th_v_cpu.to(device=device)
+            sh_v, st_v = model.forward_sequence(seq_t, pat_a_modes, use_checkpoint=False, q_blk=args.q_blk)
             kl_start_v = 128 if seq_t.shape[0] > 256 else 0
             n_tok_v = seq_t.shape[0] - kl_start_v
             kv_sum = 0.0
@@ -1130,17 +1156,37 @@ def train_surgery(args: argparse.Namespace) -> None:
                 kv_sum += float(F.kl_div(slp_c, tp_c, reduction="sum", log_target=False).item()) / float(n_tok_v)
                 del tp_c, slp_c
             val_kls.append(kv_sum)
-            del seq_t, th_v, sh_v
-        # Held-out long-context ground-truth CE (pos >= 2048) AND d > 1K attention mass on unseen 8K docs
+            vh = 0.0
+            for tid in (5, 23, 41):
+                tt_d = tt_v_cpu[tid][kl_start_v:].to(device=device, dtype=torch.float32)
+                diff = st_v[tid][kl_start_v:].float() - tt_d
+                denom = tt_d.pow(2).mean().clamp_min(1e-4)
+                vh += float((diff.pow(2).mean() / denom).item()) / 3.0
+                del tt_d
+            val_hids.append(vh)
+            del seq_t, th_v, sh_v, st_v
+        # Held-out long-context ground-truth CE (pos>=2048 & pos>=4096) AND d>1K mass across all domains
         m_stats: Dict[str, float] = {}
-        val_long_ce = 0.0
+        val_long_ce_2k = 0.0
+        val_long_ce_4k = 0.0
+        dom_ce2k: Dict[str, List[float]] = {}
         if val_long_seqs:
-            ces = []
+            ces2, ces4 = [], []
+            # Measure attention mass on 1 doc per domain (first occurrence of each domain)
+            seen_mass_doms = set()
             for idx_vl, vl_seq in enumerate(val_long_seqs):
                 seq_i = vl_seq[: args.ce_len].to(device=device, dtype=torch.long)
-                ces.append(compute_long_ce(seq_i, pat_a_modes, start_pos=2048, stats_out=(m_stats if idx_vl == 0 else None)))
+                dom = val_long_domains[idx_vl] if idx_vl < len(val_long_domains) else "long"
+                collect_m = dom not in seen_mass_doms
+                if collect_m:
+                    seen_mass_doms.add(dom)
+                c2, c4 = compute_long_ce_dual(seq_i, pat_a_modes, stats_out=(m_stats if collect_m else None))
+                ces2.append(c2)
+                ces4.append(c4)
+                dom_ce2k.setdefault(dom, []).append(c2)
                 del seq_i
-            val_long_ce = sum(ces) / len(ces)
+            val_long_ce_2k = sum(ces2) / len(ces2)
+            val_long_ce_4k = sum(ces4) / len(ces4)
         else:
             ce0 = ce_items[0]["ids"][: args.ce_len].to(device=device, dtype=torch.long)
             _, _ = model.forward_sequence(ce0, pat_a_modes, use_checkpoint=False, q_blk=args.q_blk, tap_visits=(), stats_out=m_stats)
@@ -1148,10 +1194,19 @@ def train_surgery(args: argparse.Namespace) -> None:
         torch.cuda.empty_cache()
         sm_q = m_stats.get("swa_mid_q_cnt", 0.0)
         ls_q = m_stats.get("lsa_q_cnt", 0.0)
+        dom_deltas = {}
+        for dom, vals in dom_ce2k.items():
+            if dom in stock_val_dom_2k:
+                s_avg = sum(stock_val_dom_2k[dom]) / len(stock_val_dom_2k[dom])
+                dom_deltas[dom] = round((sum(vals) / len(vals)) - s_avg, 5)
         return {
             "val_kl": round(sum(val_kls) / max(1, len(val_kls)), 6),
-            "val_long_ce": round(val_long_ce, 5),
-            "val_long_ce_delta_vs_stock": round(val_long_ce - stock_val_long_ce, 5) if val_long_seqs else 0.0,
+            "val_hid_mse": round(sum(val_hids) / max(1, len(val_hids)), 5),
+            "val_long_ce": round(val_long_ce_2k, 5),
+            "val_long_ce_delta_vs_stock": round(val_long_ce_2k - stock_val_long_ce_2k, 5) if val_long_seqs else 0.0,
+            "val_long_ce_4k": round(val_long_ce_4k, 5),
+            "val_long_ce_4k_delta_vs_stock": round(val_long_ce_4k - stock_val_long_ce_4k, 5) if val_long_seqs else 0.0,
+            "val_dom_delta_2k": dom_deltas,
             "val_swa4k_gt1k": round((m_stats.get("swa_mid_far_sum", 0.0) / sm_q) if sm_q > 0 else 0.0, 5),
             "val_lsa_gt1k": round((m_stats.get("lsa_far_sum", 0.0) / ls_q) if ls_q > 0 else 0.0, 5),
             "val_lsa_1k_4k": round((m_stats.get("lsa_mid_sum", 0.0) / ls_q) if ls_q > 0 else 0.0, 5),
@@ -1161,12 +1216,16 @@ def train_surgery(args: argparse.Namespace) -> None:
     # Evaluate Step 0 baseline on Colab before any update
     v0 = eval_val_kl_and_mass()
     best_score = float("inf")
-    best_val_kl = v0["val_kl"]
+    best_intel_delta = float("inf")
+    best_val_kl = float(v0["val_kl"])
     best_step = 0
+    best_intel_step = 0
     save_overlay(model, mod_layers, pat_a_modes, out_dir / "best_adapted_attn.pt", args)
     print(
-        f"step    0/{args.steps} | VAL kl={v0['val_kl']:.5f} long_ce={v0['val_long_ce']:.5f} "
-        f"(d_stock={v0['val_long_ce_delta_vs_stock']:+.5f}) mass>1K: swa4k={v0['val_swa4k_gt1k']:.4f} "
+        f"step    0/{args.steps} | VAL kl={v0['val_kl']:.5f} hid={v0['val_hid_mse']:.4f} "
+        f"ce2k={v0['val_long_ce']:.5f}({v0['val_long_ce_delta_vs_stock']:+.5f}) "
+        f"ce4k={v0['val_long_ce_4k']:.5f}({v0['val_long_ce_4k_delta_vs_stock']:+.5f}) "
+        f"dom={v0['val_dom_delta_2k']} mass>1K: swa4k={v0['val_swa4k_gt1k']:.4f} "
         f"lsa={v0['val_lsa_gt1k']:.4f} (1-4K={v0['val_lsa_1k_4k']:.4f}, >=4K={v0['val_lsa_ge4k']:.4f})",
         flush=True,
     )
@@ -1175,6 +1234,10 @@ def train_surgery(args: argparse.Namespace) -> None:
     aborted_reason = None
     last_step = 0
     for step in range(1, args.steps + 1):
+        if args.max_wall_sec > 0 and (time.time() - t_start) >= args.max_wall_sec:
+            aborted_reason = f"wall_budget_reached: elapsed={time.time() - t_start:.1f}s >= {args.max_wall_sec}s before step {step}"
+            print(f"[budget] {aborted_reason}", flush=True)
+            break
         last_step = step
         t_step = time.time()
         in_stage1 = (step <= args.stage1_steps)
@@ -1185,8 +1248,8 @@ def train_surgery(args: argparse.Namespace) -> None:
         if in_stage1 or args.lambda_ce <= 0.0:
             cur_lambda_ce = 0.0
         else:
-            s2_prog = float(step - args.stage1_steps) / float(max(1, args.steps - args.stage1_steps))
-            cur_lambda_ce = args.lambda_ce * min(1.0, s2_prog * 2.5)
+            ramp = max(1, args.ce_ramp_steps)
+            cur_lambda_ce = args.lambda_ce * min(1.0, float(step - args.stage1_steps) / float(ramp))
 
         optimizer.zero_grad(set_to_none=True)
         collect_stats = (step == 1) or (step % args.log_every == 0) or (step == args.steps)
@@ -1274,19 +1337,26 @@ def train_surgery(args: argparse.Namespace) -> None:
 
         if step == args.stage1_steps:
             save_overlay(model, mod_layers, pat_a_modes, out_dir / "stage1_bias_only.pt", args)
+        if args.save_every > 0 and step % args.save_every == 0:
+            save_overlay(model, mod_layers, pat_a_modes, out_dir / f"ckpt_step{step:04d}.pt", args)
 
         do_eval = (step % args.eval_every == 0) or (step == args.stage1_steps) or (step == args.steps)
-        val_info: Dict[str, float] = {}
+        val_info: Dict[str, object] = {}
         if do_eval:
             val_info = eval_val_kl_and_mass()
-            mass_ok = (val_info["val_swa4k_gt1k"] >= args.min_swa4k_mass) and (val_info["val_lsa_gt1k"] >= args.min_lsa_mass)
-            # Combined selection score: prioritize low val_kl + improving held-out long CE vs stock
-            sel_score = val_info["val_kl"] + 0.5 * val_info["val_long_ce_delta_vs_stock"]
-            if mass_ok and val_info["val_kl"] <= 0.0080 and sel_score < best_score:
+            mass_ok = (float(val_info["val_swa4k_gt1k"]) >= args.min_swa4k_mass) and (float(val_info["val_lsa_gt1k"]) >= args.min_lsa_mass)
+            mean_ce_delta = 0.5 * float(val_info["val_long_ce_delta_vs_stock"]) + 0.5 * float(val_info["val_long_ce_4k_delta_vs_stock"])
+            # Combined selection score: prioritize real long-context intelligence gains over stock while guarding val_kl
+            sel_score = float(val_info["val_kl"]) + args.ce_select_weight * mean_ce_delta
+            if mass_ok and float(val_info["val_kl"]) <= args.max_best_val_kl and sel_score < best_score:
                 best_score = sel_score
-                best_val_kl = val_info["val_kl"]
+                best_val_kl = float(val_info["val_kl"])
                 best_step = step
                 save_overlay(model, mod_layers, pat_a_modes, out_dir / "best_adapted_attn.pt", args)
+            if mass_ok and float(val_info["val_kl"]) <= (args.max_best_val_kl + 0.0015) and mean_ce_delta < best_intel_delta:
+                best_intel_delta = mean_ce_delta
+                best_intel_step = step
+                save_overlay(model, mod_layers, pat_a_modes, out_dir / "best_intel_attn.pt", args)
 
         if collect_stats or do_eval:
             fb_mid = {str(il): round(float(model.layers[il].attn.lsa_far_bias.item()), 3) for il in mod_layers if pat_a_modes[il] == MODE_SWA_MID}
@@ -1308,8 +1378,11 @@ def train_surgery(args: argparse.Namespace) -> None:
             }
             metrics_log.append(row)
             val_str = (
-                f" | VAL kl={val_info['val_kl']:.5f} lce={val_info['val_long_ce']:.5f}({val_info['val_long_ce_delta_vs_stock']:+.5f}) "
-                f"swa4k={val_info['val_swa4k_gt1k']:.4f} lsa={val_info['val_lsa_gt1k']:.4f} (best@s{best_step})"
+                f" | VAL kl={val_info['val_kl']:.5f} hid={val_info['val_hid_mse']:.4f} "
+                f"ce2k={val_info['val_long_ce']:.5f}({val_info['val_long_ce_delta_vs_stock']:+.5f}) "
+                f"ce4k={val_info['val_long_ce_4k']:.5f}({val_info['val_long_ce_4k_delta_vs_stock']:+.5f}) "
+                f"swa4k={val_info['val_swa4k_gt1k']:.4f} lsa={val_info['val_lsa_gt1k']:.4f} "
+                f"(best@s{best_step}, intel@s{best_intel_step})"
                 if val_info
                 else ""
             )
@@ -1331,7 +1404,11 @@ def train_surgery(args: argparse.Namespace) -> None:
         "steps_run": last_step,
         "best_step": best_step,
         "best_val_kl": best_val_kl,
-        "stock_val_long_ce": round(stock_val_long_ce, 5),
+        "best_intel_step": best_intel_step,
+        "best_intel_delta": round(best_intel_delta, 5) if math.isfinite(best_intel_delta) else None,
+        "stock_val_long_ce_2k": round(stock_val_long_ce_2k, 5),
+        "stock_val_long_ce_4k": round(stock_val_long_ce_4k, 5),
+        "stock_val_dom_2k": stock_dom_avg,
         "aborted_reason": aborted_reason,
         "elapsed_sec": round(time.time() - t_start, 1),
         "mod_layers": mod_layers,
@@ -1339,7 +1416,7 @@ def train_surgery(args: argparse.Namespace) -> None:
         "final": metrics_log[-1] if metrics_log else {},
     }
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
-    print(f"[done] saved overlays to {out_dir} in {summary['elapsed_sec']}s (best_step={best_step}, best_val_kl={best_val_kl:.5f})", flush=True)
+    print(f"[done] saved overlays to {out_dir} in {summary['elapsed_sec']}s (best_step={best_step}, best_intel_step={best_intel_step}, best_val_kl={best_val_kl:.5f})", flush=True)
 
 
 def save_overlay(
@@ -1413,13 +1490,17 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--weight-decay", type=float, default=0.0)
     ap.add_argument("--grad-clip", type=float, default=1.0)
     ap.add_argument("--lambda-kl", type=float, default=1.0)
-    ap.add_argument("--lambda-ce", type=float, default=0.08)
-    ap.add_argument("--lambda-hid", type=float, default=0.15)
-    ap.add_argument("--max-train-kl", type=float, default=0.020)
+    ap.add_argument("--lambda-ce", type=float, default=0.05)
+    ap.add_argument("--ce-ramp-steps", type=int, default=50)
+    ap.add_argument("--lambda-hid", type=float, default=0.30)
+    ap.add_argument("--max-train-kl", type=float, default=0.025)
+    ap.add_argument("--max-best-val-kl", type=float, default=0.0055)
+    ap.add_argument("--ce-select-weight", type=float, default=1.0)
+    ap.add_argument("--max-wall-sec", type=float, default=22200.0)
     ap.add_argument("--min-swa4k-mass", type=float, default=0.02)
     ap.add_argument("--min-lsa-mass", type=float, default=0.01)
     ap.add_argument("--kl-len", type=int, default=4096)
-    ap.add_argument("--ce-len", type=int, default=8192)
+    ap.add_argument("--ce-len", type=int, default=16384)
     ap.add_argument("--cache-teacher-seqs", type=int, default=32)
     ap.add_argument("--q-blk", type=int, default=512)
     ap.add_argument("--chunk-experts", type=int, default=32)
