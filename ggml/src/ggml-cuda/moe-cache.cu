@@ -11187,9 +11187,8 @@ static __global__ void moe_cs_join_kernel(moe_cs_plan_dev * plan, moe_cs_job * j
     }
     if (threadIdx.x == 0) {
         const unsigned long long t0 = moe_cs_now_ns();
-        const int abort_late = job->timeout_abort;
         while (!moe_cs_wait_over(moe_cs_ld_sys(&job->done), seq, moe_cs_now_ns() - t0,
-                blockIdx.x == 0 ? &job->gpu_timeouts : nullptr, abort_late)) {
+                blockIdx.x == 0 ? &job->gpu_timeouts : nullptr, &job->timeout_abort)) {
             __nanosleep(256);
         }
         if (blockIdx.x == 0) {

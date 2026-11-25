@@ -30,14 +30,15 @@ struct moe_cs_job {
 };
 
 // fork CPUSPLIT88: true once the card should stop waiting for job `seq`. Past the 2 s deadline the old behaviour
-// counts a timeout and stops waiting (the join then reads stale rows); with abort_late it aborts before any read.
+// counts a timeout and stops waiting (the join then reads stale rows); with *abort_late != 0 (read only past the
+// deadline) it aborts before any read.
 #if defined(__CUDACC__) || defined(__HIPCC__)
 __host__ __device__ __forceinline__
 #else
 inline
 #endif
 bool moe_cs_wait_over(unsigned long long done, unsigned long long seq, unsigned long long elapsed_ns,
-        volatile unsigned long long * timeouts, int abort_late) {
+        volatile unsigned long long * timeouts, const volatile int32_t * abort_late) {
     if (done >= seq) {
         return true;
     }
@@ -47,7 +48,8 @@ bool moe_cs_wait_over(unsigned long long done, unsigned long long seq, unsigned 
     if (timeouts) {
         *timeouts = *timeouts + 1;
     }
-    if (abort_late) {
+    // the flag is read only past the deadline: the flag-off wait never touches it
+    if (abort_late && *abort_late) {
         printf("CPU split job timeout: seq=%llu done=%llu; aborting before result read\n", seq, done);
 #if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
         __threadfence_system();
