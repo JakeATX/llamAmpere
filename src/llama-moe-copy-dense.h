@@ -23,16 +23,21 @@
 // Off (unset or 0): the caller keeps its own loop and none of this runs.
 //
 // Cached-gap row (W-SPEC item 5), LLAMA_MOE_COPY_DENSE_CACHED=1, default off, independent of the flag above. Inside one
-// run, a short stretch of experts the MoE cache holds splits the upload into upload + device copy + upload. When the
-// stretch fits row 2 (default 128 KiB, an ESTIMATE; third value of LLAMA_MOE_COPY_DENSE_KIB) and the upload goes on
-// after it, the stretch is uploaded from the host with the rest: one copy call instead of three. Exact as long as the
-// cache bank holds the host bytes of those experts (it is a plain copy of them; the identity gate checks it).
+// run, a short stretch of experts the MoE cache holds splits the upload into upload + device copy + upload. When an
+// upload is pending before the stretch, the expert right after it is NOT cached (so the upload really goes on after it),
+// and all stretches re-uploaded into this one pending upload together fit row 2 (default 128 KiB, an ESTIMATE; third
+// value of LLAMA_MOE_COPY_DENSE_KIB), the stretch goes up from the host with the rest. Exact as long as the cache bank
+// holds the host bytes of those experts (it is a plain copy of them; the identity gate checks it).
+// Experts larger than the row are never re-uploaded: with 0.3-1.3 MB experts the default row engages nothing.
 //
 // Boot calibration (W-SPEC item 3), LLAMA_MOE_COPY_DENSE_CAL=1, default off, read only when one of the two flags above is
 // on and LLAMA_MOE_COPY_DENSE_KIB is unset. On the first copy from pageable (or page-locked) host experts the callback
 // times, synchronized, a few small copies (the call cost) and one large copy (the link rate) of the real expert bytes
 // into their own place in the destination (the same bytes the copies send anyway), and sets that memory kind's row
-// (and the cached row) to the bytes the link moves in one call's time. Cost: a few ms once per memory kind.
+// to the bytes the link moves in one call's time, and the cached row to twice that (a re-upload saves two calls: the
+// device copy and the second upload). A warm-up copy of the same bytes runs first, so file-backed pages are resident
+// before the timed copies (no page fault inside the timing). One result per (device, memory kind). Cost: a few ms once.
+// LLAMA_MOE_COPY_DENSE_CAL=1 alone (no other flag) only measures and logs: the copies themselves are unchanged.
 
 #include <cstddef>
 #include <cstdint>
@@ -80,7 +85,7 @@ inline const llama_moe_copy_dense_table & llama_moe_copy_dense_get() {
         const char * cached = getenv("LLAMA_MOE_COPY_DENSE_CACHED");
         const char * cal    = getenv("LLAMA_MOE_COPY_DENSE_CAL");
         r.cached = cached != nullptr && atoi(cached) != 0;
-        r.cal    = (r.on || r.cached) && cal != nullptr && atoi(cal) != 0 && (kib == nullptr || *kib == '\0');
+        r.cal    = cal != nullptr && atoi(cal) != 0 && (kib == nullptr || *kib == '\0');
         return r;
     }();
     return t;
@@ -130,9 +135,42 @@ inline size_t llama_moe_copy_dense_cal_bytes(double t_small_us, double t_large_u
     return b >= (double) ((size_t) 4 << 20) ? (size_t) 4 << 20 : (size_t) b;
 }
 
-// The cached-gap rule: re-upload the n experts the cache holds at e when an upload is pending before them
-// (upload_from < e), the run goes on after them (e + n <= last) and their bytes fit max_bytes.
-inline bool llama_moe_copy_dense_reupload(int64_t upload_from, int64_t e, int64_t n, int64_t last,
-                                          size_t expert_size, size_t max_bytes) {
-    return n > 0 && upload_from < e && e + n <= last && expert_size > 0 && (size_t) n <= max_bytes / expert_size;
+// The cached-gap plan of one run [first, last] (LLAMA_MOE_COPY_DENSE_CACHED=1):
+//   peek(e)        -> length of the cached stretch at e that the device copy would take (0 = expert e not cached)
+//   dev(e, last)   -> device-copies that stretch, returns its length (the caller's copy_experts)
+//   up(from, to)   -> uploads host experts [from, to) (to > from)
+// A stretch is re-uploaded (left in the pending upload) only when an upload is pending before it, the expert after it is in
+// the run and not cached, and the experts re-uploaded into this pending upload, this stretch included, fit max_bytes.
+// Returns the first expert of the tail the caller still uploads (with its 512 B pad); *n_reup = experts re-uploaded.
+template <typename peek_t, typename dev_t, typename up_t>
+inline int64_t llama_moe_copy_dense_cached_run(int64_t first, int64_t last, size_t expert_size, size_t max_bytes,
+                                               peek_t && peek, dev_t && dev, up_t && up, int64_t * n_reup) {
+    const int64_t cap = expert_size > 0 ? (int64_t) (max_bytes / expert_size) : 0;
+    int64_t next = first, pending = 0;
+    *n_reup = 0;
+    for (int64_t e = first; e <= last; ) {
+        const int64_t n = peek(e);
+        if (n == 0) {
+            e++;
+            continue;
+        }
+        if (next < e && e + n <= last && pending + n <= cap && peek(e + n) == 0) {
+            pending += n;
+            *n_reup += n;
+            e += n;
+            continue;
+        }
+        const int64_t c = dev(e, last);
+        if (c == 0) {
+            e++;
+            continue;
+        }
+        if (next < e) {
+            up(next, e);
+        }
+        e      += c;
+        next    = e;
+        pending = 0;
+    }
+    return next;
 }
