@@ -565,6 +565,11 @@ struct llama_moe_cache::impl {
     using elastic_first_fn = void   (*)(const size_t *, const size_t *, int);
     elastic_first_fn el_first = nullptr;
     const bool kvtail_on = [] { const char * e = getenv("LLAMA_MOE_KVTAIL"); return e && atoi(e) == 1; }();
+    // fork (ING-S1c, LLAMA_MOE_KVTAIL_PLOAN=1, default off, only read under LLAMA_MOE_KVTAIL=1): tail slots together with
+    // LLAMA_INK_PLOAN=1. A streamed prompt keeps a mapped prefix of the LIVE slots only (keep_n <= live), and the resume of
+    // a partial loan maps the live ranges again instead of the whole bank (retired slots stay the KV's).
+    const bool kvtail_ploan = [] { const char * e = getenv("LLAMA_MOE_KVTAIL_PLOAN"); return e && atoi(e) == 1; }();
+    bool kvtail_ploan_ok() const { return !ploan_on || (kvtail_on && kvtail_ploan); }
     elastic_page_fn  el_page = nullptr;
     llama_moe_kvtail kvtail; // groups parallel to `groups`; armed() only between kvtail_arm() and the next resize()
     size_t kvtail_n_drop = 0, kvtail_n_grow = 0, kvtail_n_retired = 0, kvtail_n_moved = 0;
@@ -2059,6 +2064,9 @@ struct llama_moe_cache::impl {
                 continue;
             }
             keep_n[ig] = std::min(g.n_slots, (int32_t) (f*g.n_slots));
+            if (kvtail.armed()) {
+                keep_n[ig] = std::min(keep_n[ig], kvtail.groups[ig].n_live); // fork (ING-S1c): retired slots hold no pages
+            }
             n_kept += keep_n[ig];
             for (const ggml_tensor * bank : g.banks) {
                 off.push_back((size_t) ((const char *) bank->data - base));
@@ -2133,7 +2141,7 @@ struct llama_moe_cache::impl {
     // ---- fork (ING-S1, LLAMA_MOE_KVTAIL): tail slots, see llama-moe-kvtail.h ----
 
     void kvtail_init() {
-        if (ploan_on) {
+        if (!kvtail_ploan_ok()) {
             // LLAMA_INK_PLOAN keeps its own mapped prefix of the VMM banks: kvtail_arm() refuses
             LLAMA_LOG_WARN("%s: [KVTAIL] off: not with LLAMA_INK_PLOAN=1\n", __func__);
             return;
@@ -2154,7 +2162,8 @@ struct llama_moe_cache::impl {
         el_page   = reg ? (elastic_page_fn)   ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_elastic_page") : nullptr;
         el_first  = reg ? (elastic_first_fn)  ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_elastic_first_ranges") : nullptr;
         const bool ok = n_dev == 1 && get_buft && el_set && el_mapped && el_page && el_first && !llama_moe_og::requested() && trace == nullptr;
-        buft_elastic = ok ? get_buft(dev) : nullptr;
+        // fork (ING-S1c): with PLOAN on (LLAMA_MOE_KVTAIL_PLOAN) a refusal here keeps PLOAN's own VMM banks
+        buft_elastic = ok ? get_buft(dev) : ploan_on ? buft_elastic : nullptr;
         if (buft_elastic) {
             LLAMA_LOG_WARN("%s: [KVTAIL] on: MoE cache banks in a VMM buffer; slots past the boot size are given back to the KV one by one\n", __func__);
         } else {
@@ -2193,7 +2202,7 @@ struct llama_moe_cache::impl {
         if (kvtail.armed()) {
             return true; // same banks as when it was armed (a resize disarms)
         }
-        device * one = kvtail_on && !ploan_on && !og && trace == nullptr && !is_suspended && !groups.empty() ? kvtail_device() : nullptr;
+        device * one = kvtail_on && kvtail_ploan_ok() && !og && trace == nullptr && !is_suspended && !groups.empty() ? kvtail_device() : nullptr;
         const size_t cur = bank_bytes();
         if (one == nullptr || floor_bytes >= cur) {
             return false;
@@ -2544,7 +2553,12 @@ struct llama_moe_cache::impl {
                     continue;
                 }
                 const size_t off = 0, len = ggml_backend_buffer_get_size(d.buf.get());
-                if (!el_set(d.buf.get(), &off, &len, 1)) {
+                // fork (ING-S1c, armed tail with PLOAN): the live ranges only, the retired slots' VRAM is the KV's
+                std::vector<size_t> toff(1, off), tlen(1, len);
+                if (kvtail.armed()) {
+                    kvtail.ranges(kvtail.live(), toff, tlen);
+                }
+                if (!el_set(d.buf.get(), toff.data(), tlen.data(), (int) toff.size())) {
                     // a full loan from here: the kept pages go too and the retry allocates the banks whole
                     LLAMA_LOG_WARN("%s: [PLOAN] mapping the lent bank pages again failed: the kept banks are lent too (retried later)\n", __func__);
                     suspend();
