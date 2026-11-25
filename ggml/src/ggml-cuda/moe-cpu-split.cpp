@@ -1373,6 +1373,7 @@ bool moe_cs_start(moe_cs_job * job, const float * x, size_t x_stride, float * ou
     // (taskset / cgroup): cores outside it are dropped here, CPULIST entries outside it below, and the thread-count
     // fallback counts allowed physical cores instead of the whole machine.
     const bool allowed_only = env_int("GGML_MOE_CPU_SPLIT_ALLOWED_ONLY", 0, 0, 1) != 0;
+    const std::vector<int> leaders_all = cores;   // before ALLOWED_ONLY: the core-0 / EXPERT_PIN skips name these cores
 #if defined(__linux__)
     if (allowed_only && have_allowed) {
         cores.erase(std::remove_if(cores.begin(), cores.end(), [&](int c) {
@@ -1387,17 +1388,21 @@ bool moe_cs_start(moe_cs_job * job, const float * x, size_t x_stride, float * ou
         // The cooperative host occupies the reserved core instead of competing with a pool worker.
         if (s.host_help) { s.host_cpu = cores[0]; pin_thread(s.host_cpu); }
         std::vector<char> skip(cores.size(), 0);
-        if (!max_threads) { skip[0] = 1; }
+        // skip by core identity (machine leader k), not list position: equal unless ALLOWED_ONLY dropped cores
+        auto skip_leader = [&](size_t k) {
+            for (size_t i = 0; k < leaders_all.size() && i < cores.size(); ++i) { if (cores[i] == leaders_all[k]) { skip[i] = 1; } }
+        };
+        if (!max_threads) { skip_leader(0); }
         // GGML_MOE_CPU_SPLIT_CORE0=0 keeps the pool off core 0 even with MAX_THREADS: the card queue fences every
         // other process onto core 0 during a timed run, and a pool thread there stalls the layer when it is preempted.
-        if (env_int("GGML_MOE_CPU_SPLIT_CORE0", 1, 0, 1) == 0 && cores.size() > 2) { skip[0] = 1; }
+        if (env_int("GGML_MOE_CPU_SPLIT_CORE0", 1, 0, 1) == 0 && cores.size() > 2) { skip_leader(0); }
 #if defined(_WIN32)
         // Windows: the caller is not pinned to a home core (no sched_getcpu pin above), so keep core 0 free for the
         // card-driving thread and the desktop instead of placing a spinning pool thread on every core.
-        if (cores.size() > 2) { skip[0] = 1; }
+        if (cores.size() > 2) { skip_leader(0); }
 #endif
         const char * ep = getenv("GGML_CPU_EXPERT_PIN");
-        if (!s.host_help && !max_threads && ep && strcmp(ep, "1") == 0 && cores.size() > 2) { skip[1] = 1; }
+        if (!s.host_help && !max_threads && ep && strcmp(ep, "1") == 0 && cores.size() > 2) { skip_leader(1); }
 #if defined(__linux__)
         cpu_set_t mine;
         if (pthread_getaffinity_np(pthread_self(), sizeof(mine), &mine) == 0 && CPU_COUNT(&mine) <= 2) {
@@ -1488,6 +1493,12 @@ bool moe_cs_start(moe_cs_job * job, const float * x, size_t x_stride, float * ou
         avail.erase(std::remove_if(avail.begin(), avail.end(), [&](int c) {
             return !have_allowed || c < 0 || c >= CPU_SETSIZE || !CPU_ISSET(c, &card_allowed);
         }), avail.end());
+        if (avail.empty() && have_allowed) {
+            // every allowed core was skipped: pin to the allowed cpus (siblings included) rather than start unpinned
+            // threads, which would inherit the caller's single-cpu home pin and all share it
+            for (int c = 0; c < CPU_SETSIZE; ++c) { if (CPU_ISSET(c, &card_allowed)) { avail.push_back(c); } }
+            fprintf(stderr, "[moe-cpu-split] ALLOWED_ONLY: no free allowed core left, pool pinned to all %zu allowed cpus\n", avail.size());
+        }
     }
 #endif
     int hw_free = !avail.empty() ? (int) avail.size() : (int) std::max(1u, std::thread::hardware_concurrency() / 2 - 1);
