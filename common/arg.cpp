@@ -1313,6 +1313,25 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
                     params.speculative.draft.n_max,
                     params.n_ubatch);
         }
+        // fork (MULTI08-WIN0) LLAMA_PRESET_MU_WIN0=N (default off; unset or 0 = the preset's window 4096): 24dense with
+        // N or more slots drafts with full attention (window 0); N = 1 or 2 means every multi-user slot count. Measured at
+        // 4 users only (acceptance +9.2%, speed +1.0%), so the default flip waits for its own gate. An explicit
+        // --spec-draft-window (flag or environment) still wins; one slot is the block above. GDN replay, depth and ubatch
+        // keep their multi-user values. The draft KV is no longer a 4096 ring: check the fit line when this is on.
+        if (params.card_preset == "24dense" && params.n_parallel > 1 && !explicit_or_env("--spec-draft-window")) {
+            const char * win0     = std::getenv("LLAMA_PRESET_MU_WIN0");
+            const int    n_slots  = win0 ? std::atoi(win0) : 0;
+            if (n_slots > 0 && params.n_parallel >= n_slots) {
+                const std::string preset_win = " --spec-draft-window " + std::to_string(params.speculative.draft.attn_window);
+                const size_t pos = params.card_preset_flags.find(preset_win);
+                if (pos != std::string::npos) {
+                    params.card_preset_flags.replace(pos, preset_win.size(), " --spec-draft-window 0");
+                }
+                LOG_INF("card preset 24dense, %d slots: draft window %d -> 0 (LLAMA_PRESET_MU_WIN0=%d)\n",
+                        params.n_parallel, params.speculative.draft.attn_window, n_slots);
+                params.speculative.draft.attn_window = 0;
+            }
+        }
     }
 
     // fork UBDEFAULT (Jake 11-22): with no -ub/-b (flag or env), common_init picks the ub ceiling from the card
