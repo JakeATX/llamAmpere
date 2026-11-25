@@ -34,6 +34,7 @@
 #include "speculative-cost-depth.h"
 #include "preset.h"
 #include "spec-tree.h"
+#include "spec-tree-light.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
 #include "mtmd-internal.h"
@@ -1165,6 +1166,30 @@ struct server_slot {
     uint64_t  spec_tree_rounds = 0;  // rounds verified with extra paths
     uint64_t  spec_tree_won    = 0;  // rounds an extra path extended
     uint64_t  spec_tree_tokens = 0;  // tokens those extensions committed
+
+    // TREELITE-b (LLAMA_SPEC_TREE_LIGHT, common/spec-tree-light.h): this round's leaf, the alternative to
+    // spec_draft[spec_leaf.depth], verified as the last row of the chain's own sequence (the spec_tree_* counters
+    // above count its rounds too)
+    common_spec_tree_leaf spec_leaf;
+    size_t                spec_leaf_n_draft = 0;     // the draft length the leaf was picked for
+    int32_t               spec_leaf_row     = -1;    // its batch row, -1 = no leaf in the batch
+    bool                  spec_leaf_armed   = false; // llama_spec_leaf_set is pending on ctx_tgt
+    // LLAMA_SPEC_TREE_LIGHT_CHECK=1: the logits of the last winning leaf row and the batch row that re-decodes its token
+    std::vector<float>    spec_leaf_chk;
+    int32_t               spec_leaf_chk_row = -1;
+    uint64_t              spec_leaf_chk_n   = 0;
+    uint64_t              spec_leaf_chk_bad = 0;     // re-decodes whose argmax differs from the leaf row's
+    float                 spec_leaf_chk_max = 0.0f;  // largest logit difference seen
+
+    // drops a leaf that never reached its verify (the context must not keep it armed for a later decode)
+    void spec_leaf_drop() {
+        if (spec_leaf_armed && ctx_tgt) {
+            llama_spec_leaf_end(ctx_tgt);
+        }
+        spec_leaf_armed = false;
+        spec_leaf_row   = -1;
+        spec_leaf       = common_spec_tree_leaf();
+    }
     bool spec_is_replay = false;
     bool spec_round_kb  = false; // copy mode: this wide round keeps its pre-round state plane on the card (no checkpoint)
     common_sampler_ptr spec_smpl_after_verify;
@@ -1507,9 +1532,14 @@ struct server_slot {
             }
             spec_tree.clear();
         }
-        if (common_spec_tree_paths() > 0) {
+        if (common_spec_tree_any()) {
             spec_replay_prefix.clear();
         }
+        spec_leaf_drop();
+        spec_leaf_chk.clear();
+        spec_leaf_chk_row = -1;
+        spec_leaf_chk_n = spec_leaf_chk_bad = 0;
+        spec_leaf_chk_max = 0.0f;
         spec_tree_rounds = spec_tree_won = spec_tree_tokens = 0;
         generated_tokens.clear();
         generated_token_probs.clear();
@@ -1691,7 +1721,7 @@ struct server_slot {
         // note: slot.prompt is not yet expanded with the `id` token sampled above
         //       also, need to leave space for 1 extra token to allow context shifts
         int n_draft_max = n_ctx - prompt.n_tokens() - 2;
-        if (common_spec_tree_paths() > 0) {
+        if (common_spec_tree_any()) {
             n_draft_max -= (int) spec_replay_prefix.size(); // UZU-1T: tree tokens still to re-decode
         }
 
@@ -1709,10 +1739,18 @@ struct server_slot {
         bool add_ok = true;
         // the audio stream has no token before the first step, track the position with a dummy token
         const llama_token tok_track = sampled == LLAMA_TOKEN_NULL ? 0 : sampled;
+        if (spec_leaf_armed) {
+            // TREELITE-b: a leaf whose round never reached its verify
+            llama_spec_leaf_end(ctx_tgt);
+            spec_leaf_armed = false;
+        }
+        spec_leaf_row     = -1;
+        spec_leaf_chk_row = -1;
         if (spec_draft.empty() && !spec_smpl_after_verify) {
             // no speculative decoding
             // UZU-1T: tokens a tree path committed last round and that no draft round re-decoded yet (the drafter
             // holds their rows from the commit; the decode below injects them again)
+            spec_leaf_chk.clear(); // TREELITE-b check: this decode gives the re-decoded token no output row
             if (!spec_replay_prefix.empty() && ctx_dft) {
                 llama_memory_seq_rm(llama_get_memory(ctx_dft), id, prompt.tokens.pos_next(), -1);
             }
@@ -1756,13 +1794,22 @@ struct server_slot {
             // the checkpoint and this round, in the same pass as the replayed draft and without output rows
             const llama_tokens tree_prefix = spec_tree.empty() ? llama_tokens() : spec_replay_prefix;
             const llama_pos    tree_pos_pre = prompt.tokens.pos_next();
-            for (auto token : spec_replay_prefix) {
-                add_ok &= batch.add(this->id, token, prompt.tokens.pos_next(), false, false);
+            for (size_t i = 0; i < spec_replay_prefix.size(); ++i) {
+                const llama_token token = spec_replay_prefix[i];
+                // TREELITE-b check: the token a leaf row verified last round gets an output row for the comparison
+                const bool chk = !spec_leaf_chk.empty() && i + 1 == spec_replay_prefix.size();
+                if (chk) {
+                    spec_leaf_chk_row = batch.size();
+                }
+                add_ok &= batch.add(this->id, token, prompt.tokens.pos_next(), chk, false);
                 prompt.tokens.push_back(token);
             }
             spec_replay_prefix_n += spec_replay_prefix.size();
             spec_replay_prefix.clear();
 
+            if (!spec_leaf_chk.empty() && spec_leaf_chk_row < 0) {
+                spec_leaf_chk_row = batch.size(); // TREELITE-b shadow check: the leaf's token is this round's anchor
+            }
             spec_i_batch.push_back(batch.size());
             for (size_t i = 0; i < spec_draft.size(); i++) {
                 spec_i_batch.push_back(batch.size() + i + 1);
@@ -1774,6 +1821,22 @@ struct server_slot {
             add_ok &= batch.add(id, sampled, pos0++, true, false);
             for (auto token : spec_draft) {
                 add_ok &= batch.add(this->id, token, pos0++, true, false);
+            }
+
+            // TREELITE-b: the leaf is the last row of the same sequence, stored after the chain (the commit's
+            // seq_rm removes it with the rejected drafts) and computed as the child of the row before
+            // spec_draft[depth] (llama_spec_leaf_set). It is not a prompt token.
+            if (spec_leaf.depth >= 0) {
+                const int32_t n_skip = (int32_t) spec_draft.size() - spec_leaf.depth;
+                if (spec_leaf_n_draft == spec_draft.size() && n_skip >= 1 && spec_tree.empty() &&
+                        llama_spec_leaf_set(ctx_tgt, pos0, n_skip)) {
+                    spec_leaf_armed = true;
+                    spec_leaf_row   = batch.size();
+                    add_ok &= batch.add(this->id, spec_leaf.token, pos0, true, false);
+                    spec_tree_rounds += 1;
+                } else {
+                    spec_leaf = common_spec_tree_leaf();
+                }
             }
 
             // UZU-1T: every extra path repeats the pending prefix and the anchor on its own sequence (equal length,
@@ -1989,6 +2052,10 @@ struct server_slot {
             if (spec_tree_rounds > 0) {
                 SLT_INF(*this, "tree verify: %" PRIu64 " / %d rounds with extra paths, %" PRIu64 " extended, %" PRIu64 " tokens from extra paths\n",
                         spec_tree_rounds, n_draft_verif_steps, spec_tree_won, spec_tree_tokens);
+            }
+            if (spec_leaf_chk_n > 0) {
+                SLT_INF(*this, "[TREELITE-CHECK] total: %" PRIu64 " leaf rows re-decoded as chain rows, %" PRIu64 " argmax differ, max logit diff %.6f\n",
+                        spec_leaf_chk_n, spec_leaf_chk_bad, spec_leaf_chk_max);
             }
             // [D56] LLAMA_SPEC_ACCPOS=1 prints the per-position acceptance at info level (no -lv 4 needed)
             static const bool accpos_inf = getenv("LLAMA_SPEC_ACCPOS") != nullptr && strcmp(getenv("LLAMA_SPEC_ACCPOS"), "0") != 0;
@@ -2448,6 +2515,7 @@ private:
 
     common_context_seq_rm_type ctx_tgt_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
     int32_t spec_tree_n = 0; // UZU-1T: extra verify paths per round (LLAMA_SPEC_TREE, after the config checks)
+    bool    spec_leaf_on = false; // TREELITE-b: one leaf per round in the chain's sequence (LLAMA_SPEC_TREE_LIGHT, after the config checks)
     common_context_seq_rm_type ctx_dft_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
 
     common_speculative_ptr spec;
@@ -2905,6 +2973,32 @@ private:
                 params.speculative.copy_first = 0;
                 SRV_INF("tree verify: on, %d extra paths per round, max %d children per node (copy mode and copy-first off)\n",
                         spec_tree_n, common_spec_tree_branch());
+            }
+        }
+        // TREELITE-b (LLAMA_SPEC_TREE_LIGHT=1, ignored with LLAMA_SPEC_TREE): the chain plus one leaf in the same
+        // sequence. The same configuration limits as the tree verify; no sequence is reserved.
+        spec_leaf_on = false;
+        if (common_spec_tree_light()) {
+            const char * why = nullptr;
+            if (params.n_parallel != 1) {
+                why = "needs --parallel 1";
+            } else if (!params.speculative.has_dft() || mtp) {
+                why = "needs a block drafter (-md DSpark), not MTP";
+            } else if (params.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
+                why = "not with -sm tensor";
+            } else if (!params.mmproj.path.empty()) {
+                why = "not with a multimodal projector";
+            } else if (params.speculative.has_synth()) {
+                why = "not with synthetic acceptance";
+            }
+            if (why) {
+                SRV_WRN("light tree verify (LLAMA_SPEC_TREE_LIGHT=1) refused: %s; drafts stay chains\n", why);
+            } else {
+                spec_leaf_on = true;
+                params.speculative.copy_tail  = 0;
+                params.speculative.copy_first = 0;
+                SRV_INF("light tree verify: on, one leaf per round, at most %d verify rows, min gain %.3f (copy mode and copy-first off)\n",
+                        common_spec_tree_light_rows(), common_spec_tree_light_min());
             }
         }
 
@@ -7324,7 +7418,7 @@ private:
                         common_speculative_get_draft_params(spec.get(), slot.id) = {
                             /* .drafting = */ true,
                             /* .n_max    = */ n_draft_req,
-                            /* .pos0     = */ slot.prompt.tokens.pos_next() + (llama_pos) (spec_tree_n > 0 ? slot.spec_replay_prefix.size() : 0),
+                            /* .pos0     = */ slot.prompt.tokens.pos_next() + (llama_pos) ((spec_tree_n > 0 || spec_leaf_on) ? slot.spec_replay_prefix.size() : 0),
                             /* .id_last  = */ slot.sampled,
                             /* .prompt   = */ spec_prompt,
                             /* .result   = */ &slot.spec_draft,
@@ -7472,6 +7566,9 @@ private:
 
             if (spec_tree_n > 0) {
                 spec_tree_prepare(slot);
+            }
+            if (spec_leaf_on) {
+                spec_leaf_prepare(slot);
             }
         });
 
@@ -9392,6 +9489,9 @@ private:
             // UZU-1T: tokens an extra path commits after the chain's miss, and that path
             std::vector<llama_token> tree_ext;
             int32_t tree_k = -1;
+            // TREELITE-b: the leaf's row as a path (rows[depth + 1]) when the leaf extended the round
+            common_spec_tree_path leaf_path;
+            bool leaf_won = false;
 
             // verify and try to accept the draft
             {
@@ -9472,6 +9572,59 @@ private:
                     for (const auto & p : slot.spec_tree) {
                         llama_memory_seq_rm(llama_get_memory(slot.ctx_tgt), p.seq, -1, -1);
                     }
+                }
+                if (slot.spec_leaf_chk_row >= 0 && !slot.spec_leaf_chk.empty()) {
+                    // TREELITE-b check: last round's leaf row against the chain row that re-decoded its token
+                    const float * lg = llama_get_logits_ith(slot.ctx_tgt, slot.spec_leaf_chk_row);
+                    if (lg != nullptr) {
+                        size_t a0 = 0, a1 = 0;
+                        float  dmax = 0.0f;
+                        for (size_t v = 0; v < slot.spec_leaf_chk.size(); ++v) {
+                            if (std::isfinite(lg[v]) && std::isfinite(slot.spec_leaf_chk[v])) {
+                                dmax = std::max(dmax, std::fabs(lg[v] - slot.spec_leaf_chk[v]));
+                            }
+                            a0 = slot.spec_leaf_chk[v] > slot.spec_leaf_chk[a0] ? v : a0;
+                            a1 = lg[v] > lg[a1] ? v : a1;
+                        }
+                        slot.spec_leaf_chk_n   += 1;
+                        slot.spec_leaf_chk_bad += a0 != a1;
+                        slot.spec_leaf_chk_max  = std::max(slot.spec_leaf_chk_max, dmax);
+                        SLT_INF(slot, "[TREELITE-CHECK] row: max logit diff %.6f, argmax %s\n", dmax, a0 == a1 ? "same" : "DIFFER");
+                    }
+                }
+                slot.spec_leaf_chk.clear();
+                slot.spec_leaf_chk_row = -1;
+                if (slot.spec_leaf_row >= 0) {
+                    // TREELITE-b: the chain missed at the leaf's depth and the target committed the leaf's token: the
+                    // next token comes from the leaf's row. Exactly one ubatch must have run the row as a leaf.
+                    const bool leaf_ok = slot.spec_leaf_armed && llama_spec_leaf_end(slot.ctx_tgt) == 1;
+                    slot.spec_leaf_armed = false;
+                    const size_t n0 = accepted.size() - 1;
+                    const llama_token x = accepted.back();
+                    const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(slot.ctx_tgt));
+                    const llama_tokens before(accepted.begin(), accepted.end() - 1);
+                    if (leaf_ok && tree_ext.empty() && !replayed_verify && synth_probs.empty() && !slot.spec_is_replay &&
+                            n0 == (size_t) slot.spec_leaf.depth && n0 < n_draft && x == slot.spec_leaf.token &&
+                            x != slot.spec_draft[n0] && !llama_vocab_is_eog(vocab, x) && !is_stop(x, before) &&
+                            ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft + 1 <= llama_n_rs_seq(ctx_tgt) &&
+                            llama_get_sampled_token_ith(slot.ctx_tgt, spec_i_batch[0]) == LLAMA_TOKEN_NULL) {
+                        if (common_spec_tree_light_check() > 0) {
+                            const float * lg = llama_get_logits_ith(slot.ctx_tgt, slot.spec_leaf_row);
+                            const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+                            if (lg != nullptr) {
+                                slot.spec_leaf_chk.assign(lg, lg + n_vocab);
+                            }
+                        }
+                        if (common_spec_tree_light_check() < 2) { // 2 = shadow: compared next round, never used
+                            tree_ext.push_back(common_spec_tree_light_extend(slot.smpl.get(), slot.ctx_tgt, slot.spec_leaf_row));
+                            leaf_path.seq = slot.id;
+                            leaf_path.rows.assign(n0 + 2, slot.spec_leaf_row);
+                            leaf_won = true;
+                            tree_k   = 0;
+                        }
+                    }
+                    slot.spec_leaf_row = -1;
+                    slot.spec_leaf     = common_spec_tree_leaf();
                 }
                 if (FILE * tl = server_spec_toklog(); tl && !slot.spec_is_replay && !replayed_verify) {
                     const char path = !synth_probs.empty() ? 's' : (slot.spec_draft_q.empty() ? 'i' : 'p');
@@ -9688,7 +9841,7 @@ private:
             if (tree_k >= 0) {
                 // UZU-1T: the path's rows of x and the extension go to the drafter now; the target re-decodes those
                 // tokens ahead of the next anchor (no output rows), the last extension token is the new anchor
-                const auto & tp = slot.spec_tree[tree_k];
+                const auto & tp = leaf_won ? leaf_path : slot.spec_tree[tree_k];
                 if (!spec_tree_commit_dft(slot, tp, n_accepted + 1, tree_ext.size())) {
                     SLT_WRN(slot, "%s", "tree verify: drafter feature commit failed\n");
                 }
@@ -9774,6 +9927,26 @@ private:
         if (!slot.spec_tree.empty()) {
             slot.spec_tree_rounds += 1;
         }
+    }
+
+    // TREELITE-b: pick this round's leaf from the drafter's per-depth candidates (handle_last_sampled_token adds it)
+    void spec_leaf_prepare(server_slot & slot) {
+        slot.spec_leaf_drop();
+        const auto & draft = slot.spec_draft;
+        // the leaf is one more row to roll back in place, and the batch must stay inside the small-batch kernels
+        const size_t n_rows = slot.spec_replay_prefix.size() + 1 + draft.size() + 1;
+        if (draft.empty() || slot.spec_smpl_after_verify || slot.spec_is_replay || slot.prompt.tokens.has_mtmd ||
+                !slot.use_spec_rejection() || ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_RS ||
+                draft.size() + 1 > llama_n_rs_seq(ctx_tgt) || n_rows > (size_t) common_spec_tree_light_rows() ||
+                n_rows > (size_t) llama_n_ubatch(ctx_tgt) || n_rows > (size_t) llama_n_batch(ctx_tgt)) {
+            return;
+        }
+        const common_spec_tree_marg * marg = common_speculative_get_tree_marg(spec.get(), slot.id);
+        if (!marg || marg->chain.size() < draft.size() || !std::equal(draft.begin(), draft.end(), marg->chain.begin())) {
+            return; // not a block draft with candidates (other drafter, failed walk)
+        }
+        slot.spec_leaf = common_spec_tree_light_pick(*marg, draft.size(), common_spec_tree_light_acc(), common_spec_tree_light_min());
+        slot.spec_leaf_n_draft = draft.size();
     }
 
     // UZU-1T: the drafter takes the target features of the winning path's rows [r0, r0 + n) as the slot's committed
