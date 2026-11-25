@@ -4395,9 +4395,11 @@ uint32_t llama_sampler_get_seed(const struct llama_sampler * smpl) {
 // perf
 
 std::vector<llama_sampler_child_perf> llama_perf_sampler_children(const struct llama_sampler * sampler) {
-    GGML_ASSERT(sampler != nullptr && sampler->iface == &llama_sampler_chain_i);
-    const auto * chain = (const llama_sampler_chain *) sampler->ctx;
     std::vector<llama_sampler_child_perf> result;
+    if (sampler == nullptr || sampler->iface != &llama_sampler_chain_i) {
+        return result; // diagnostic: no chain, no rows
+    }
+    const auto * chain = (const llama_sampler_chain *) sampler->ctx;
     for (size_t i = 0; i < chain->child_perf.size() && i < chain->samplers.size(); ++i) {
         result.push_back({ llama_sampler_name(chain->samplers[i].ptr), chain->child_perf[i].first, chain->child_perf[i].second });
     }
