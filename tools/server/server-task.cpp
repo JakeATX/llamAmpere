@@ -2517,8 +2517,15 @@ std::list<server_prompt_cache_state>::iterator server_prompt_cache::pick_evict(i
         }
         const int64_t pick = pc_evict::evict_pick(items);
         if (it_pending != states.end()) {
-            SRV_INF(" - cache evict pending ENGAGED: the entry the pending request loads (%d tokens) is protected%s\n",
-                    (int) it_pending->prompt.n_tokens(), pick >= 0 && items[pick].in_use ? "; nothing else left, picked as a last resort" : "");
+            // ENGAGED only when the protection changed the pick: without it, value eviction would take the pending entry
+            const int64_t i_pending = (int64_t) std::distance(states.begin(), it_pending);
+            const bool    newest    = (size_t) i_pending + 1 == states.size();
+            auto unprotected = items;
+            unprotected[i_pending].in_use = newest;
+            if (pc_evict::evict_pick(unprotected) == i_pending && pick != i_pending) {
+                SRV_INF(" - cache evict pending ENGAGED: kept the entry the pending request loads (%d tokens), evicting entry %lld instead\n",
+                        (int) it_pending->prompt.n_tokens(), (long long) pick);
+            }
         }
         if (pick >= 0 && (size_t) pick < items.size()) {
             std::advance(it, pick);

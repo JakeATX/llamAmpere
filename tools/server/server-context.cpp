@@ -5851,7 +5851,9 @@ private:
             const int64_t pick = pc_evict::evict_pick(items);
             auto it = cps.begin();
             std::advance(it, pick);
-            SLT_INF(slot, "ckpt evict by value ENGAGED: n_tokens = %" PRId64 " saves %" PRId64 " tokens, %.3f MiB, %.3g tokens per MiB%s\n",
+            // ENGAGED only when the pick differs from the base rule (the oldest checkpoint, list front)
+            SLT_INF(slot, "ckpt evict by value%s: n_tokens = %" PRId64 " saves %" PRId64 " tokens, %.3f MiB, %.3g tokens per MiB%s\n",
+                    pick != 0 ? " ENGAGED" : " (same pick as oldest-first)",
                     it->n_tokens, marginal[pick], (float) it->size() / 1024 / 1024, pc_evict::evict_score(items[pick]) * 1024.0 * 1024.0,
                     items[pick].in_use ? " (current task's, last resort)" : "");
             slot.ckpt_recycle(*it);
