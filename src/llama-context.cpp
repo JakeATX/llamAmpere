@@ -2106,8 +2106,8 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
             // --slot-ctx: every sequence may address the whole pool, but none holds more than the largest slot cap,
             // so the worst-case graph (masks, relative positions) is sized for that cap like a separate stream
             if (auto * kv = llama_sj_kvarn_cache(memory.get())) {
-                const uint32_t cap = GGML_PAD(params.n_ctx_seq_cap, 256);
-                kv->set_reserve_cap(cap);
+                kv->set_reserve_cap(params.n_ctx_seq_cap);
+                const uint32_t cap = kv->get_reserve_cap();
                 LLAMA_LOG_INFO("%s: graph reserve sized over %u of %u cells per sequence (largest --slot-ctx cap)\n",
                         __func__, cap, cparams.n_ctx_seq);
             }

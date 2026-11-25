@@ -3805,6 +3805,12 @@ static uint32_t llama_nk_kv_pad_step() {
     return pad;
 }
 
+void llama_kv_cache::set_reserve_cap(uint32_t cells) {
+    // a decode graph pads n_kv to the LLAMA_NK_KV_PAD step, so the cap is padded the same way
+    const uint32_t step = std::max<uint32_t>(256u, llama_nk_kv_pad_step());
+    reserve_cap = ((cells + step - 1) / step) * step; // the step need not be a power of 2
+}
+
 uint32_t llama_kv_cache::nk_kv_pad_for(uint32_t used_max_p1, uint32_t n_tps) const {
     const uint32_t step = llama_nk_kv_pad_step();
     if (step <= 256u || swa_type != LLAMA_SWA_TYPE_NONE || used_max_p1 < 4096u || n_tps == 0u || n_tps > 32u) {

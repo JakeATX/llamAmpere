@@ -2416,7 +2416,7 @@ struct llama_context_params common_context_params_to_llama(const common_params &
         // A shared slot (0) may grow to the shared budget, so the whole-pool reserve stays. LLAMA_SLOT_CTX_RESERVE=0 = off
         const char * e = getenv("LLAMA_SLOT_CTX_RESERVE");
         int32_t cap = 0;
-        bool    ok  = params.kv_unified && (int) params.slot_ctx.size() == params.n_parallel && !(e && atoi(e) == 0);
+        bool    ok  = params.kv_unified && (int) params.slot_ctx.size() == params.n_parallel && !(e && strcmp(e, "0") == 0); // only a literal 0 turns it off
         for (const int32_t n : params.slot_ctx) {
             ok  = ok && n > 0;
             cap = std::max(cap, n);

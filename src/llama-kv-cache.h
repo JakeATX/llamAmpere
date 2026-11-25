@@ -273,7 +273,8 @@ public:
     uint32_t get_size()     const;
 
     // --slot-ctx: init_full() sizes the worst-case graph over at most this many cells (0 = the whole cache)
-    void     set_reserve_cap(uint32_t cells) { reserve_cap = cells; }
+    // (padded up to the decode n_kv step, see LLAMA_NK_KV_PAD)
+    void     set_reserve_cap(uint32_t cells);
     uint32_t get_reserve_cap() const         { return reserve_cap; }
     uint32_t get_n_seq_max() const;
     uint32_t get_n_stream() const;
