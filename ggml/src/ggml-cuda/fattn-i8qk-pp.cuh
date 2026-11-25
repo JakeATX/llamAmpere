@@ -38,6 +38,16 @@ extern "C" GGML_BACKEND_API uint64_t ggml_cuda_fattn_i8qk_pp_fire_count(void) {
     return g_i8qk_pp_fires.load(std::memory_order_relaxed);
 }
 
+#if !I8QK_PP_KERNEL
+// not a template: one notice per process, whatever the number of <D, PV16, NS> instantiations
+static void i8qk_pp_no_kernel_notice() {
+    static std::atomic<bool> told{false};
+    if (!told.exchange(true)) {
+        GGML_LOG_WARN("%s: GGML_CUDA_FA_I8QK_PP=1 but the ping-pong kernel is not built in (I8QK_PP_KERNEL=0): base kernel runs\n", __func__);
+    }
+}
+#endif
+
 // Launches the ping-pong kernel in its scope and returns true; false = the caller runs the base kernel.
 // Scope: whole 64-key KV tiles, one mask plane, no sinks, no LSE output (the base kernel keeps every other case).
 template <int D, bool PV16, int NS>
@@ -79,10 +89,7 @@ static bool i8qk_pp_try_launch(const ggml_tensor * dst, const char * Qp, const i
     GGML_UNUSED(flags); GGML_UNUSED(n_qtiles); GGML_UNUSED(n_ktiles); GGML_UNUSED(dstp); GGML_UNUSED(lse_s_q);
     GGML_UNUSED(head0); GGML_UNUSED(heads); GGML_UNUSED(gqa); GGML_UNUSED(n_q); GGML_UNUSED(n_kv_pad);
     GGML_UNUSED(scale_log2); GGML_UNUSED(kmean); GGML_UNUSED(stream);
-    static std::atomic<bool> told{false};
-    if (!told.exchange(true)) {
-        GGML_LOG_WARN("%s: GGML_CUDA_FA_I8QK_PP=1 but the ping-pong kernel is not built in (I8QK_PP_KERNEL=0): base kernel runs\n", __func__);
-    }
+    i8qk_pp_no_kernel_notice();
     return false;
 #endif
 }
