@@ -49,6 +49,17 @@ struct server_prefix_borrow_ckpt {
 int server_prefix_borrow_pick(const std::vector<server_prefix_borrow_ckpt> & ckpts,
         size_t donor_tokens, size_t lcp, size_t have, size_t min_gain);
 
+// [XFER] LLAMA_CACHE_XFER_CKPTS=N (default 0 = off): checkpoint transfer. A prefix that moves to another slot (the borrow
+// between live slots, LLAMA_CACHE_BORROW=1, or the share from a RAM cache entry, LLAMA_CACHE_RADIX_SHARE=1) takes up to N
+// further prompt checkpoints of its conversation along, the newest ones below the one it resumes at. Without them the
+// receiving slot can only roll back to that one checkpoint; an earlier fork or edit reads the prompt from the start.
+// Each transferred checkpoint is a host copy (the source keeps its own).
+size_t server_prefix_xfer_ckpts();
+
+// Indexes (ascending) of the checkpoints to transfer with the one at `picked`: up to n_max restorable checkpoints that
+// cover fewer tokens than it and end at or before it, largest first. picked < 0 or n_max == 0: none.
+std::vector<int> server_prefix_xfer_pick(const std::vector<server_prefix_borrow_ckpt> & ckpts, int picked, size_t n_max);
+
 // host bytes a borrow adds to the receiving slot (checkpoint copy + token list); false on overflow
 bool server_prefix_borrow_bytes(size_t ckpt_bytes, size_t ckpt_struct_bytes, size_t n_tokens, size_t token_bytes, size_t & need);
 

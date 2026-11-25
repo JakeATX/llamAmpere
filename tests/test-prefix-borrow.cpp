@@ -101,7 +101,34 @@ static void test_env_defaults() {
     CHECK(server_prefix_borrow_stats().engaged == 1);
 }
 
+// [XFER] LLAMA_CACHE_XFER_CKPTS: which further checkpoints move with a borrowed or shared prefix
+static void test_xfer_pick() {
+    const std::vector<server_prefix_borrow_ckpt> grid = {
+        ckpt(1024), ckpt(16384), ckpt(49152, false), ckpt(81920), ckpt(90000), ckpt(98304), ckpt(100000),
+    };
+    typedef std::vector<int> idx;
+    // resume at 90,000 (index 4): the newest restorable ones below it, in list order
+    CHECK(server_prefix_xfer_pick(grid, 4, 1) == idx({3}));
+    CHECK(server_prefix_xfer_pick(grid, 4, 2) == idx({1, 3}));    // 49,152 cannot be restored: skipped
+    CHECK(server_prefix_xfer_pick(grid, 4, 8) == idx({0, 1, 3})); // never the picked one, never a later one
+    CHECK(server_prefix_xfer_pick(grid, 0, 8).empty());           // nothing below the first
+    CHECK(server_prefix_xfer_pick(grid, 4, 0).empty());           // off
+    CHECK(server_prefix_xfer_pick(grid, -1, 8).empty());          // no checkpoint (memory that can be cut anywhere)
+    CHECK(server_prefix_xfer_pick(grid, 7, 8).empty());           // out of range
+    // a checkpoint that covers fewer tokens but ends after the picked one stays behind
+    std::vector<server_prefix_borrow_ckpt> odd = { ckpt(500), ckpt(800), ckpt(1000) };
+    odd[1].pos_max = 2000;
+    CHECK(server_prefix_xfer_pick(odd, 2, 8) == idx({0}));
+    if (!std::getenv("LLAMA_CACHE_XFER_CKPTS")) {
+        CHECK(server_prefix_xfer_ckpts() == 0); // default off
+    }
+    if (!std::getenv("LLAMA_CACHE_BORROW_FORK")) {
+        CHECK(server_prefix_borrow_fork_tail() == 0); // [PFX-FORK] default off
+    }
+}
+
 int main() {
+    test_xfer_pick();
     test_pick();
     test_pick_rejects();
     test_bytes();

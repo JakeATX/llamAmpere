@@ -3325,6 +3325,10 @@ private:
             SRV_TRC("%s", "speculative decoding will use checkpoints\n");
         }
 
+        if (server_prefix_xfer_ckpts() > 0) { // [XFER]
+            SRV_INF("checkpoint transfer: ON (LLAMA_CACHE_XFER_CKPTS=%zu further checkpoints move with a borrowed or shared prefix)\n",
+                    server_prefix_xfer_ckpts());
+        }
         if (server_prefix_radix_enabled()) { // [RADIX]
             SRV_INF("prompt cache radix: ON (LLAMA_CACHE_RADIX=1, verify %s, cross-chat share %s, min gain %zu tokens)\n",
                     server_prefix_radix_verify() ? "yes" : "no", server_prefix_radix_share() ? "yes" : "no", server_prefix_radix_share_min());
@@ -4251,6 +4255,12 @@ private:
             SLT_INF(receiver, "prefix borrow skipped: no host RAM for the checkpoint copy (%zu tokens in slot %d)\n", best, donor->id);
             return;
         }
+        // [XFER] further checkpoints of the donor's conversation, when asked for and when their copies fit too
+        size_t xfer_bytes = 0;
+        auto xfer = xfer_checkpoints(donor->prompt.checkpoints, checkpoint, donor->id, xfer_bytes);
+        if (!xfer.empty() && (xfer_bytes > SIZE_MAX - need || (prompt_cache && !prompt_cache->reserve_ram(need + xfer_bytes)))) {
+            xfer.clear();
+        }
         const int64_t t_start = ggml_time_us();
         try {
             server_prompt borrowed;
@@ -4260,6 +4270,9 @@ private:
                 prefix.push_back(donor->prompt.tokens[i]);
             }
             borrowed.tokens = server_tokens(std::move(prefix), false);
+            for (const auto * c : xfer) { // [XFER] earlier rollback points first, as in the donor's list
+                borrowed.checkpoints.push_back(*c);
+            }
             borrowed.checkpoints.push_back(*checkpoint);
             // A borrowed checkpoint replaces any full eval-cache state. STARTED
             // must restore it before trimming the donor's live recurrent tail.
@@ -4283,6 +4296,10 @@ private:
             SLT_INF(receiver, "prefix borrow ENGAGED: borrowed prefix of %zu tokens from slot %d (%s; slot had %zu; %.1f ms; total %llu borrows, %llu tokens, %llu failed)\n",
                     best, donor->id, slot_state_name(donor->state), have, (ggml_time_us() - t_start) / 1000.0,
                     (unsigned long long) counts.engaged, (unsigned long long) counts.tokens, (unsigned long long) counts.failed);
+            if (!xfer.empty()) {
+                SLT_INF(receiver, "checkpoint transfer ENGAGED: %zu further checkpoints (%.1f MiB, first at %lld tokens) came with the borrowed prefix of slot %d\n",
+                        xfer.size(), xfer_bytes / (1024.0 * 1024.0), (long long) xfer.front()->n_tokens, donor->id);
+            }
         } catch (const std::exception & err) {
             counts.failed += 1;
             SLT_WRN(receiver, "prefix borrow failed: %s; reading the full prompt\n", err.what());
@@ -4291,6 +4308,44 @@ private:
             if (ctx_dft) { llama_memory_update(ctx_dft); }
             receiver.prompt_clear();
         }
+    }
+
+    // [XFER] LLAMA_CACHE_XFER_CKPTS=N (default off): the further checkpoints of `list` that move with a prefix resumed at
+    // `picked` (list order), and the host bytes their copies need. donor_seq = the live slot that owns the list (its
+    // checkpoints must be plain and reachable in its stream, as for the borrowed one), or -1 for a cache entry.
+    std::vector<const common_prompt_checkpoint *> xfer_checkpoints(const std::list<common_prompt_checkpoint> & list,
+            const common_prompt_checkpoint * picked, llama_seq_id donor_seq, size_t & bytes) const {
+        std::vector<const common_prompt_checkpoint *> res;
+        bytes = 0;
+        if (server_prefix_xfer_ckpts() == 0 || picked == nullptr) {
+            return res;
+        }
+        std::vector<server_prefix_borrow_ckpt>         cand;
+        std::vector<const common_prompt_checkpoint *> cand_ptr;
+        int i_picked = -1;
+        for (const auto & c : list) {
+            server_prefix_borrow_ckpt v;
+            v.n_tokens   = c.n_tokens;
+            v.pos_min    = c.pos_min;
+            v.pos_max    = c.pos_max;
+            v.restorable = !c.data_tgt.empty() && (!ckpt_needs_dft() || !c.data_dft.empty()) &&
+                    (donor_seq < 0 || (llama_sj_kvarn_ckpt_sealed_end(c.data_tgt.data(), c.data_tgt.size(), nullptr) < 0 &&
+                                       sj_kvarn_ckpt_reachable(donor_seq, c)));
+            if (&c == picked) {
+                i_picked = (int) cand.size();
+            }
+            cand.push_back(v);
+            cand_ptr.push_back(&c);
+        }
+        for (const int i : server_prefix_xfer_pick(cand, i_picked, server_prefix_xfer_ckpts())) {
+            const size_t n = cand_ptr[i]->size() + sizeof(common_prompt_checkpoint) + 2 * sizeof(void *);
+            if (n > SIZE_MAX - bytes) {
+                break;
+            }
+            bytes += n;
+            res.push_back(cand_ptr[i]);
+        }
+        return res;
     }
 
     // [PFX-FORK] LLAMA_CACHE_BORROW_FORK=N (default off, needs LLAMA_CACHE_BORROW=1). `similar` is the idle slot the
@@ -4370,6 +4425,15 @@ private:
                     lora_ok ? "no host RAM for the copy" : "the entry was computed with other adapter scales", depth);
             return;
         }
+        // [XFER] further checkpoints of the cached conversation, when asked for and when their copies fit too
+        size_t xfer_bytes = 0;
+        auto xfer = xfer_checkpoints(entry->prompt.checkpoints, checkpoint, -1, xfer_bytes);
+        if (!xfer.empty() && (xfer_bytes > SIZE_MAX - need || !prompt_cache->reserve_ram(need + xfer_bytes))) {
+            xfer.clear();
+        }
+        if (!prompt_cache->holds(entry)) {
+            return; // making room evicted the entry itself
+        }
         auto & counts = server_prefix_radix_stats();
         const int64_t t_start  = ggml_time_us();
         const size_t  n_entry  = entry->prompt.tokens.size();
@@ -4378,6 +4442,9 @@ private:
             server_prompt shared;
             shared.tokens      = entry->prompt.tokens.clone();
             shared.lora_scales = scales;
+            for (const auto * c : xfer) { // [XFER]
+                shared.checkpoints.push_back(*c);
+            }
             if (checkpoint) {
                 shared.checkpoints.push_back(*checkpoint);
             }
@@ -4393,6 +4460,10 @@ private:
             SLT_INF(receiver, "prefix share ENGAGED: resume at %zu tokens from a cached prompt of %zu tokens (%s; slot had %zu; state copy %.1f MiB in %.1f ms; total %llu shares, %llu tokens, %llu failed)\n",
                     depth, n_entry, checkpoint ? "checkpoint" : "cut", have, n_bytes / (1024.0 * 1024.0), (ggml_time_us() - t_start) / 1000.0,
                     (unsigned long long) counts.engaged, (unsigned long long) counts.tokens, (unsigned long long) counts.failed);
+            if (!xfer.empty()) {
+                SLT_INF(receiver, "checkpoint transfer ENGAGED: %zu further checkpoints (%.1f MiB, first at %lld tokens) came with the shared prefix of a cached prompt\n",
+                        xfer.size(), xfer_bytes / (1024.0 * 1024.0), (long long) xfer.front()->n_tokens);
+            }
         } catch (const std::exception & err) {
             counts.failed += 1;
             SLT_WRN(receiver, "prefix share failed: %s; reading the full prompt\n", err.what());
