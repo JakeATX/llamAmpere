@@ -40,10 +40,10 @@ struct inkattn_fast_params {
     const int32_t * rp;  int64_t rp_t;
     int n_kv, T, g, H, Hkv;
     int W;
-    int n_cta, n_qt, R_pad;
     float scale;
     float  * Op;         // [S][Hkv][W][16][D] (or [S][Hkv][n_cta][R_pad][D] in hc_mode)
     float2 * Mp;         // [S][Hkv][W][16]    (or [S][Hkv][n_cta][R_pad]    in hc_mode)
+    int n_cta, n_qt, R_pad; // hc_mode only; kept after Mp so the default instantiation's parameter offsets equal the base
 };
 
 static __device__ __forceinline__ void inkattn_fast_mma(

@@ -778,7 +778,7 @@ bool ggml_cuda_fattn_sj_kvarn_compact_imma_try(ggml_backend_cuda_context & ctx, 
     const bool evict = (mode == 2);
     static std::atomic_flag engaged = ATOMIC_FLAG_INIT;
     if (!engaged.test_and_set(std::memory_order_relaxed)) {
-        GGML_LOG_INFO("ENGAGED GGML_SJKVARN_COMPACT_IMMA: flash_attn_ext_sj_kvarn_compact_imma first launch T=%d W=%d n_kv_pad=%d\n",
+        GGML_LOG_INFO("ENGAGED GGML_SJKVARN_COMPACT_IMMA: flash_attn_ext_sj_kvarn_compact_imma first launch T=%d W=%d n_kv=%d\n",
             (int) n_q, W, (int) K->ne[1]);
     }
     auto dispatch = [&](auto r_tag, auto e_tag) {
