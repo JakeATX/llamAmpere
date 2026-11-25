@@ -8,3 +8,9 @@
 void ggml_cuda_dense_tc_detect(int device);
 // true when a dense matmul of this weight type with ne11 tokens on the current device should take the bf16 path
 bool ggml_cuda_dense_tc_wants(ggml_type type, int64_t ne11);
+
+// [U0] GGML_CUDA_TC_RATE_PROBE=1 (default off): at backend start, time fp16/bf16 FP32-accumulate tensor math against
+// fp16 FP16-accumulate and log whether the card runs it at full rate (an unlocked GeForce GA102) or half rate.
+void ggml_cuda_tc_rate_detect(int device);
+// -1 = not probed; else bit 0 = fp16-in FP32-acc at full rate, bit 1 = bf16-in FP32-acc at full rate
+int ggml_cuda_tc_rate_full(int device);

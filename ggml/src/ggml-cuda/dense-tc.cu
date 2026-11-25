@@ -52,22 +52,16 @@ static float dense_tc_time(cublasHandle_t h, cudaStream_t s, void * a, void * b,
     return ok ? ms : -1.0f;
 }
 
-static void dense_tc_detect_impl(int device) {
-    const int mode = dense_tc_mode();
-    const int cc   = ggml_cuda_info().devices[device].cc;
-    if (mode == 0 || !GGML_CUDA_CC_IS_NVIDIA(cc) || !fast_bf16_hardware_available(cc)) {
-        g_dense_tc[device] = 0;
-        return;
-    }
-    if (mode > 0) {
-        g_dense_tc[device] = 1;
-        GGML_LOG_INFO("%s: [DENSE_TC] device %d: bf16 dense prompt matmuls forced on (>= %lld tokens)\n", __func__,
-                device, (long long) dense_tc_min());
-        return;
-    }
-    // auto: compare bf16 in / FP32 accumulate against fp16 in / fp16 accumulate at 2048^3 (32 MiB of scratch).
-    // The probe runs in a throwaway context so the library code it loads is unloaded with it; otherwise that code
-    // stays resident and shrinks the memory left for other buffers planned after backend start.
+struct dense_tc_probe_cfg {
+    cudaDataType_t      in_t;
+    cudaDataType_t      out_t;
+    cublasComputeType_t ct;
+};
+
+// Times n_cfg cuBLAS GEMM configurations at 2048^3 (32 MiB of scratch) on `device`; out_ms[i] < 0 on failure.
+// The probe runs in a throwaway context so the library code it loads is unloaded with it; otherwise that code
+// stays resident and shrinks the memory left for other buffers planned after backend start.
+static void dense_tc_probe(int device, const dense_tc_probe_cfg * cfg, int n_cfg, float * out_ms) {
 #if defined(GGML_USE_VMM) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     CUcontext prev_ctx = nullptr, probe_ctx = nullptr;
     CUdevice  cu_dev;
@@ -90,7 +84,9 @@ static void dense_tc_detect_impl(int device) {
     void * a = nullptr, * b = nullptr, * c = nullptr;
     cublasHandle_t h = nullptr;
     cudaStream_t   s = nullptr;
-    float t32 = -1.0f, t16 = -1.0f;
+    for (int i = 0; i < n_cfg; ++i) {
+        out_ms[i] = -1.0f;
+    }
     if (cudaMalloc(&a, (size_t) n*n*2) == cudaSuccess && cudaMalloc(&b, (size_t) n*n*2) == cudaSuccess &&
             cudaMalloc(&c, (size_t) n*n*4) == cudaSuccess && cudaMemset(a, 0, (size_t) n*n*2) == cudaSuccess &&
             cudaMemset(b, 0, (size_t) n*n*2) == cudaSuccess &&
@@ -98,8 +94,11 @@ static void dense_tc_detect_impl(int device) {
             cublasCreate(&h) == CUBLAS_STATUS_SUCCESS && cublasSetStream(h, s) == CUBLAS_STATUS_SUCCESS) {
         const float  one_f = 1.0f, zero_f = 0.0f;
         const half   one_h = 1.0f, zero_h = 0.0f;
-        t32 = dense_tc_time(h, s, a, b, c, n, CUDA_R_16BF, CUDA_R_32F, CUBLAS_COMPUTE_32F, &one_f, &zero_f);
-        t16 = dense_tc_time(h, s, a, b, c, n, CUDA_R_16F,  CUDA_R_16F, CUBLAS_COMPUTE_16F, &one_h, &zero_h);
+        for (int i = 0; i < n_cfg; ++i) {
+            const bool acc16 = cfg[i].ct == CUBLAS_COMPUTE_16F;
+            out_ms[i] = dense_tc_time(h, s, a, b, c, n, cfg[i].in_t, cfg[i].out_t, cfg[i].ct,
+                    acc16 ? (const void *) &one_h : (const void *) &one_f, acc16 ? (const void *) &zero_h : (const void *) &zero_f);
+        }
     }
     if (h) { cublasDestroy(h); }
     if (s) { cudaStreamDestroy(s); }
@@ -116,6 +115,29 @@ static void dense_tc_detect_impl(int device) {
         }
     }
 #endif
+}
+
+static void dense_tc_detect_impl(int device) {
+    const int mode = dense_tc_mode();
+    const int cc   = ggml_cuda_info().devices[device].cc;
+    if (mode == 0 || !GGML_CUDA_CC_IS_NVIDIA(cc) || !fast_bf16_hardware_available(cc)) {
+        g_dense_tc[device] = 0;
+        return;
+    }
+    if (mode > 0) {
+        g_dense_tc[device] = 1;
+        GGML_LOG_INFO("%s: [DENSE_TC] device %d: bf16 dense prompt matmuls forced on (>= %lld tokens)\n", __func__,
+                device, (long long) dense_tc_min());
+        return;
+    }
+    // auto: compare bf16 in / FP32 accumulate against fp16 in / fp16 accumulate.
+    const dense_tc_probe_cfg cfg[2] = {
+        { CUDA_R_16BF, CUDA_R_32F, CUBLAS_COMPUTE_32F },
+        { CUDA_R_16F,  CUDA_R_16F, CUBLAS_COMPUTE_16F },
+    };
+    float ms[2];
+    dense_tc_probe(device, cfg, 2, ms);
+    const float t32 = ms[0], t16 = ms[1];
     const float ratio = (t32 > 0.0f && t16 > 0.0f) ? t32/t16 : -1.0f;
     const bool  on    = ratio > 0.0f && ratio < 1.4f;
     g_dense_tc[device] = on ? 1 : 0;
@@ -128,6 +150,7 @@ void ggml_cuda_dense_tc_detect(int device) {
         return;
     }
     std::call_once(g_dense_tc_once[device], [device] { dense_tc_detect_impl(device); });
+    ggml_cuda_tc_rate_detect(device);   // [U0] GGML_CUDA_TC_RATE_PROBE=1 only; called here to keep ggml-cuda.cu untouched
 }
 
 bool ggml_cuda_dense_tc_wants(ggml_type type, int64_t ne11) {
@@ -145,4 +168,49 @@ bool ggml_cuda_dense_tc_wants(ggml_type type, int64_t ne11) {
     }
     const int device = ggml_cuda_get_device();
     return device >= 0 && device < GGML_CUDA_MAX_DEVICES && g_dense_tc[device].load(std::memory_order_relaxed) == 1;
+}
+
+// [U0] tensor-core unlock rate detection (GGML_CUDA_TC_RATE_PROBE=1, default off): times FP16-in and BF16-in GEMMs
+// with FP32 accumulate against FP16-in/FP16-accumulate. GeForce GA102 runs FP32-accumulate 16-bit math at half the
+// FP16-accumulate rate; a card switched to full rate shows a ratio near 1. Detection and report only: no kernel
+// choice reads it yet (which paths to flip on a full-rate card is an open decision).
+static std::atomic<int> g_tc_rate[GGML_CUDA_MAX_DEVICES] = {};   // 0 = not probed, else 1 | 2 (f16 full) | 4 (bf16 full)
+static std::once_flag   g_tc_rate_once[GGML_CUDA_MAX_DEVICES];
+
+static void tc_rate_detect_impl(int device) {
+    const char * e = getenv("GGML_CUDA_TC_RATE_PROBE");
+    const int cc = ggml_cuda_info().devices[device].cc;
+    if (!e || atoi(e) == 0 || !GGML_CUDA_CC_IS_NVIDIA(cc) || !fast_bf16_hardware_available(cc)) {
+        return;
+    }
+    const dense_tc_probe_cfg cfg[3] = {
+        { CUDA_R_16F,  CUDA_R_32F, CUBLAS_COMPUTE_32F },   // fp16 in, FP32 accumulate (our FP16 kernels' math)
+        { CUDA_R_16BF, CUDA_R_32F, CUBLAS_COMPUTE_32F },   // bf16 in, FP32 accumulate
+        { CUDA_R_16F,  CUDA_R_16F, CUBLAS_COMPUTE_16F },   // fp16 in, FP16 accumulate (full rate on every card)
+    };
+    float ms[3];
+    dense_tc_probe(device, cfg, 3, ms);
+    const float r16 = (ms[0] > 0.0f && ms[2] > 0.0f) ? ms[0]/ms[2] : -1.0f;
+    const float rbf = (ms[1] > 0.0f && ms[2] > 0.0f) ? ms[1]/ms[2] : -1.0f;
+    const bool  f16_full = r16 > 0.0f && r16 < 1.4f;
+    const bool  bf_full  = rbf > 0.0f && rbf < 1.4f;
+    g_tc_rate[device] = 1 | (f16_full ? 2 : 0) | (bf_full ? 4 : 0);
+    GGML_LOG_INFO("%s: [TC_RATE] ENGAGED device %d: fp16/f32-acc %.3f ms, bf16/f32-acc %.3f ms, fp16/f16-acc %.3f ms; "
+            "ratios %.2f / %.2f -> fp16 FP32-acc %s, bf16 FP32-acc %s\n", __func__, device, ms[0], ms[1], ms[2], r16, rbf,
+            f16_full ? "FULL rate" : "half rate", bf_full ? "FULL rate" : "half rate");
+}
+
+void ggml_cuda_tc_rate_detect(int device) {
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
+        return;
+    }
+    std::call_once(g_tc_rate_once[device], [device] { tc_rate_detect_impl(device); });
+}
+
+int ggml_cuda_tc_rate_full(int device) {
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
+        return -1;
+    }
+    const int v = g_tc_rate[device].load(std::memory_order_relaxed);
+    return v == 0 ? -1 : (v >> 1);
 }
