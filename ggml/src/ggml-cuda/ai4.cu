@@ -556,6 +556,33 @@ static int ai4_fd_mode() {
     static const int v = ai4_env_int("GGML_CUDA_AI4_FD", nullptr, 0);
     return v;
 }
+// GGML_CUDA_AI4_FD_MAX_N=n (default 6; 0 = no limit): with GGML_CUDA_AI4_FD on, only launches of at most n routed tokens
+// take the FD kernel; wider ones keep today's kernel (the 11-12 microbench had FD slower at 7-8 tokens on gate/up).
+// Counters: launches that took FD / that the limit sent back to the plain kernel.
+static std::atomic<uint64_t> g_ai4_fd_fires{0};
+static std::atomic<uint64_t> g_ai4_fd_wide_skips{0};
+static bool ai4_fd_take(const ai4k::idmap & idm, int max_tiles, int N) {
+    if (ai4_fd_mode() == 0) {
+        return false;
+    }
+    static const int max_n = ai4_env_int("GGML_CUDA_AI4_FD_MAX_N", nullptr, 6);
+    const int n_tok = idm.direct_n_used > 0 ? max_tiles/idm.direct_n_used : N;
+    if (max_n > 0 && n_tok > max_n) {
+        g_ai4_fd_wide_skips.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    if (g_ai4_fd_fires.fetch_add(1, std::memory_order_relaxed) == 0) {
+        // printed at the first real FD kernel launch (never at graph build or reserve)
+        fprintf(stderr, "AI4FD ENGAGED first launch n_tok=%d max_n=%d mode=%d\n", n_tok, max_n, ai4_fd_mode());
+    }
+    return true;
+}
+extern "C" GGML_BACKEND_API uint64_t ggml_cuda_ai4_fd_fire_count(void) {
+    return g_ai4_fd_fires.load(std::memory_order_relaxed);
+}
+extern "C" GGML_BACKEND_API uint64_t ggml_cuda_ai4_fd_wide_skip_count(void) {
+    return g_ai4_fd_wide_skips.load(std::memory_order_relaxed);
+}
 static __global__ void ai4_fd_cmp(const float * a, const float * b, int64_t n, unsigned int * bad) {
     unsigned int c = 0;
     for (int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x*blockDim.x) {
@@ -607,7 +634,7 @@ static void ai23_launch_mmvr(const uint8_t * W, const int8_t * q, const float * 
     }
     if constexpr (SINGLE_N && !DIRECT) GGML_ASSERT(N == 1);
     if constexpr (ID && DIRECT && !FUSED_X && ai4k::lay_rate<LAY>() == 4 && !ai4k::lay_pair<LAY>()) {
-        if (ai4_fd_mode() != 0) {
+        if (ai4_fd_take(idm, max_tiles, N)) {
             const bool check = ai4_fd_mode() == 2 && idm.glu == nullptr && idm.table2 == nullptr;
             ai4_fd_run(check, Y, (int64_t) max_tiles*ldy, stream,
                 [&](float * y) { ai4k::launch_mmvr<LAY, XSH, ID, KT, STAGES, WARPS, MINB, DIRECT, FUSED_X, 1, 1, SINGLE_N>(W, q, s, y, ldy, M, N, K, stream, idm, max_tiles); },
@@ -674,7 +701,7 @@ static bool ai4_spw_try(const uint8_t * W, const int8_t * q, const float * s, fl
             return true;
         }
         if constexpr (ai4k::lay_rate<LAY>() == 4 && !ai4k::lay_pair<LAY>()) {
-            if (ai4_fd_mode() != 0) {
+            if (ai4_fd_take(idm, max_tiles, 1)) {
                 const bool check = ai4_fd_mode() == 2 && idm.glu == nullptr && idm.table2 == nullptr;
                 ai4_fd_run(check, Y, (int64_t) max_tiles*M, stream,
                     [&](float * y) { ai4k::launch_mmvr<LAY, XSH, ID, KT, 2, 4, 6, true, false, 1, 1, false, true>(W, q, s, y, M, M, 1, K, stream, idm, max_tiles); },
