@@ -1660,7 +1660,7 @@ common_sampler_grammar_draft_stats common_sampler_grammar_draft(struct common_sa
     }
     llama_sampler_free(grmr);
 
-    stats.t_us = ggml_time_us() - t_start;
+    stats.t_us = std::max<int64_t>(1, ggml_time_us() - t_start); // > 0 marks "the grammar check ran"
     return stats;
 }
 
