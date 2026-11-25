@@ -1,4 +1,5 @@
 #include "ops.h"
+#include "ggml-inksj.h" // INKKV candidate A K-domain flag
 #include "ggml-inkrel.h"
 #include "../ggml-sjkvarn.h"
 
@@ -10327,6 +10328,8 @@ static void ggml_compute_forward_flash_attn_ext_sj_kvarn(
         }
     };
     std::vector<float> qrot(fused_rot ? D : 0);
+    // INKKV candidate A (ggml-inksj.h): K stored un-rotated, Q stays un-rotated; the output is still un-rotated
+    const bool kunrot = ggml_flash_attn_ext_is_sj_kunrot(dst);
 
     for (int64_t ir = params->ith; ir < nrows; ir += params->nth) {
         const int64_t iq1 = ir % n_q;
@@ -10334,7 +10337,7 @@ static void ggml_compute_forward_flash_attn_ext_sj_kvarn(
         const int64_t ikv = iq2 / gqa;
         const int32_t qpos = qpos0 + (int32_t) iq1;
         const float * pq = (const float *) ((const char *) q->data + iq1*q->nb[1] + iq2*q->nb[2]);
-        if (fused_rot) {
+        if (fused_rot && !kunrot) {
             memcpy(qrot.data(), pq, D*sizeof(float));
             rot256(qrot.data());
             pq = qrot.data();

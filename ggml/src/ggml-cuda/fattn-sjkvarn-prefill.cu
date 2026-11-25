@@ -778,9 +778,12 @@ bool ggml_cuda_flash_attn_ext_sj_kvarn_inksj_prefill(ggml_backend_cuda_context &
             mask->ne[2] == 1 ? (const char *) mask->data : nullptr, mask->nb[1], T, false);
         CUDA_CHECK(cudaGetLastError());
         {
-            const int64_t nrows = 2*(int64_t) n_kv*heads; // K rows then V rows, contiguous
+            // K rows then V rows, contiguous; INKKV candidate A (kunrot): K is already un-rotated, only V rows
+            const bool kunrot = ggml_flash_attn_ext_is_sj_kunrot(dst);
+            const int64_t nrows = (kunrot ? 1 : 2)*(int64_t) n_kv*heads;
             constexpr int warps = 4;
-            k_inksj_unrot_rows_f16<<<(nrows + warps - 1)/warps, dim3(WARP_SIZE, warps, 1), 0, stream>>>(scratch_ptr, nrows);
+            k_inksj_unrot_rows_f16<<<(nrows + warps - 1)/warps, dim3(WARP_SIZE, warps, 1), 0, stream>>>(
+                    kunrot ? scratch_ptr + elements : scratch_ptr, nrows);
             CUDA_CHECK(cudaGetLastError());
         }
 

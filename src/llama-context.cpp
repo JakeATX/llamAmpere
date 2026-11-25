@@ -13636,6 +13636,13 @@ llama_context * llama_init_from_model(llama_model * model, llama_context_params 
                 params.sj_kvarn_sink_type    = GGML_TYPE_COUNT;
             }
         }
+        if (llama_inkkv_kunrot_switch() && params.sj_kvarn_staging_type == GGML_TYPE_TQ6_0 &&
+                (model->arch == LLM_ARCH_INKLING2 || model->arch == LLM_ARCH_INKLING2_LOOP)) {
+            // INKKV candidate A: the TQ6 ring codes the rotated basis; an un-rotated K goes to a q8_0 ring (sink inherits)
+            LLAMA_LOG_INFO("%s: LLAMA_INKKV_KUNROT: SJ-KVaRN staging tq6_0 -> q8_0 (K un-rotated)\n", __func__);
+            params.sj_kvarn_staging_type = GGML_TYPE_Q8_0;
+            params.sj_kvarn_sink_type    = GGML_TYPE_COUNT;
+        }
         if (params.sj_kvarn_staging_type != GGML_TYPE_F16 && params.sj_kvarn_staging_type != GGML_TYPE_Q8_0 && params.sj_kvarn_staging_type != GGML_TYPE_TQ6_0) {
             LLAMA_LOG_ERROR("%s: SJ-KVaRN staging type must be f16, q8_0 or tq6_0\n", __func__);
             return nullptr;

@@ -3,6 +3,7 @@
 // tables). Same values as the graph-level GGML_OP_TURBO_WHT pair; it only removes the graph nodes.
 
 #include "fattn-sjkvarn-rot.cuh"
+#include "ggml-inksj.h"
 
 #include <cstring>
 
@@ -42,8 +43,13 @@ static void sj_kvarn_rot256_launch(const char * src, float * dst, const int64_t 
     CUDA_CHECK(cudaGetLastError());
 }
 
-void ggml_cuda_sj_kvarn_rot256_q_pass(ggml_backend_cuda_context & ctx, const ggml_tensor * Q, float * q_rot, ggml_tensor * q2) {
+void ggml_cuda_sj_kvarn_rot256_q_pass(ggml_backend_cuda_context & ctx, const ggml_tensor * Q, float * q_rot, ggml_tensor * q2,
+        bool kunrot) {
     GGML_ASSERT(Q->type == GGML_TYPE_F32 && Q->ne[0] == 256 && Q->nb[0] == sizeof(float));
+    if (kunrot) {
+        *q2 = *Q; // INKKV candidate A: K un-rotated in the cache, Q.K in the plain basis
+        return;
+    }
     sj_kvarn_rot256_launch((const char *) Q->data, q_rot, Q->ne[1], Q->ne[2], Q->ne[3], Q->nb[1], Q->nb[2], Q->nb[3], ctx.stream());
 
     *q2 = *Q;
@@ -62,9 +68,13 @@ void ggml_cuda_flash_attn_ext_sj_kvarn_rot_unfused(ggml_backend_cuda_context & c
     GGML_ASSERT(dst->type == GGML_TYPE_F32 && dst->ne[0] == 256 && ggml_is_contiguous(dst));
     cudaStream_t stream = ctx.stream();
 
-    ggml_cuda_pool_alloc<float> q_rot(ctx.pool(), ggml_nelements(Q));
+    const bool kunrot = ggml_flash_attn_ext_is_sj_kunrot(dst);
+    ggml_cuda_pool_alloc<float> q_rot;
+    if (!kunrot) {
+        q_rot.alloc(ctx.pool(), ggml_nelements(Q));
+    }
     ggml_tensor q2;
-    ggml_cuda_sj_kvarn_rot256_q_pass(ctx, Q, q_rot.ptr, &q2);
+    ggml_cuda_sj_kvarn_rot256_q_pass(ctx, Q, q_rot.ptr, &q2, kunrot);
 
     ggml_tensor d2 = *dst;
     d2.src[0] = &q2;
