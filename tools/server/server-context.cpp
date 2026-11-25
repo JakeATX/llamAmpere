@@ -1354,6 +1354,19 @@ struct server_slot {
             return nullptr;
         }
 
+        if (prompt_cache.admit) {
+            // 08:#9 --cache-admission: an entry load() would refuse is not kept (frees its RAM for others)
+            const pc_admit::reason r = prompt_cache.admit(*cur, id, spec);
+            if (r != pc_admit::reason::ok) {
+                SLT_INF(*this, "cache admission: not storing prompt with %d tokens: %s\n", (int) prompt.tokens.size(), pc_admit::reason_str(r));
+                if (hand_over_ckpts) {
+                    prompt.checkpoints = std::move(cur->prompt.checkpoints); // give the handed-over checkpoints back
+                }
+                prompt_cache.drop(cur);
+                return nullptr;
+            }
+        }
+
         // [#187] the save is on the request's critical path (the next prompt waits for it)
         SRV_INF(" - saved prompt with %d tokens to the prompt cache: %.3f MiB (target %.3f, draft %.3f, %zu checkpoints %.3f) in %.2f ms (alloc + checkpoint copy %.2f ms, state %.2f ms)\n",
                 (int) prompt.tokens.size(), cur->size() / (1024.0 * 1024.0), cur_size_tgt / (1024.0 * 1024.0), cur_size_dft / (1024.0 * 1024.0),
@@ -3545,6 +3558,12 @@ private:
             prompt_cache->evict_value = true;
             SRV_INF("%s", "prompt cache: --cache-evict value\n");
         }
+        if (prompt_cache && params_base.cache_admission) {
+            prompt_cache->admit = [this](const server_prompt_cache_state & state, int32_t id_slot, common_speculative * slot_spec) {
+                return prompt_entry_admission(state, id_slot, slot_spec);
+            };
+            SRV_INF("%s", "prompt cache: --cache-admission also checks prompt-cache entries (RAM, staged, disk) and saves\n");
+        }
         std::string disk_cache_key, eval_cache_key;
         bool disk_cache_enabled = params_base.cache_disk && params_base.cache_disk_mib != 0;
         if (prompt_cache && disk_cache_enabled) {
@@ -5570,6 +5589,32 @@ private:
     // at that position and the drafts differ (8 GB 3/3t restore drift: 2145 vs 2304 drafter cells at 65280). It keeps
     // its ring in every checkpoint too.
     // LLAMA_CKPT_DFT_KV=1 keeps the drafter KV in every checkpoint (the earlier behaviour, for A/B).
+    // 08:#9 --cache-admission, prompt-cache entries (full sequence state, resumed at its end). The cand restores the
+    // speculative blob with common_speculative_restore_state (set, then read back and compare): there is no decoder that
+    // validates a blob without applying it, so "valid" here means present; a live implementation that holds state
+    // refuses an entry without a blob (restore_state would fail), SIZE_MAX = not serializable. The SJ-KVaRN cut check applies to checkpoints only (a full state carries its body).
+    pc_admit::reason prompt_entry_admission(const server_prompt_cache_state & state, int32_t id_slot, common_speculative * slot_spec) const {
+        pc_admit::admission_input in;
+        in.kind          = pc_admit::entry_kind::prompt_state;
+        in.multimodal    = state.prompt.tokens.has_media();
+        in.n_tokens      = state.prompt.n_tokens();
+        in.resume        = in.n_tokens;
+        in.bytes_tgt     = state.data.main.size();
+        in.bytes_dft     = state.data.drft.size();
+        in.has_draft_ctx = ctx_dft != nullptr;
+        const size_t live_spec = slot_spec ? common_speculative_get_state_size(slot_spec, id_slot) : 0;
+        if (live_spec == SIZE_MAX) {
+            in.spec = pc_admit::spec_kind::unsupported;
+        } else if (live_spec > 0 || !state.data.spec.empty()) {
+            in.spec               = pc_admit::spec_kind::impl_state;
+            in.spec_state_present = !state.data.spec.empty();
+            in.spec_state_valid   = in.spec_state_present; // restore_state still verifies it after the set
+        } else {
+            in.spec = ctx_dft != nullptr ? pc_admit::spec_kind::draft_kv_only : pc_admit::spec_kind::none;
+        }
+        return pc_admit::check(in);
+    }
+
     bool ckpt_needs_dft() const {
         static const bool force = [] { const char * s = getenv("LLAMA_CKPT_DFT_KV"); return s && s[0] == '1'; }();
         return ctx_dft != nullptr && (force || ctx_dft_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_PART || dft_windowed());

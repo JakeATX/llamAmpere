@@ -63,6 +63,23 @@ int main() {
     // without speculative decoding the draft side is not looked at
     in = base_ckpt(); in.spec = pc_admit::spec_kind::none; in.bytes_dft = 0; EXPECT(in, reason::ok);
 
+    // prompt-cache entries (full sequence state, resumed at its end): no checkpoint positions, the server's spec mapping
+    // (live state size SIZE_MAX = unsupported; live state or a stored blob = impl_state; a draft context = draft_kv_only)
+    pc_admit::admission_input e;
+    e.kind = pc_admit::entry_kind::prompt_state; e.n_tokens = e.resume = 4096; e.bytes_tgt = 1000;
+    EXPECT(e, reason::ok);
+    e.pos_min = 5; e.pos_max = 2;                           EXPECT(e, reason::ok); // positions are not checked for entries
+    e.multimodal = true;                                    EXPECT(e, reason::multimodal);
+    e.multimodal = false; e.bytes_tgt = 0;                  EXPECT(e, reason::empty_target_state);
+    e.bytes_tgt = 1000; e.spec = pc_admit::spec_kind::draft_kv_only; e.has_draft_ctx = true;
+    EXPECT(e, reason::empty_draft_state);
+    e.bytes_dft = 10;                                       EXPECT(e, reason::ok);
+    e.spec = pc_admit::spec_kind::impl_state;               EXPECT(e, reason::spec_state_missing);
+    e.spec_state_present = e.spec_state_valid = true;       EXPECT(e, reason::ok);
+    e.spec = pc_admit::spec_kind::unsupported;              EXPECT(e, reason::spec_unsupported);
+    e.spec = pc_admit::spec_kind::none; e.n_tokens = e.resume = 0; EXPECT(e, reason::ok); // empty entry: never picked by load
+    e.resume = I32 + 1;                                     EXPECT(e, reason::bad_positions);
+
     // every reason has a name
     for (int r = 0; r < (int) reason::count; r++) {
         if (pc_admit::reason_str((reason) r)[0] == 'u') {

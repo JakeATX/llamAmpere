@@ -2077,9 +2077,49 @@ bool server_prompt_cache::restore(server_prompt_cache_state & state, llama_conte
     return true;
 }
 
+void server_prompt_cache::drop(server_prompt_cache_state * state) {
+    if (state == nullptr) {
+        return;
+    }
+    if (state == &staging) {
+        staging = server_prompt_cache_state();
+        staging_pending = false;
+        return;
+    }
+    for (auto it = states.begin(); it != states.end(); ++it) {
+        if (&*it == state) {
+            recycle(it->data.main);
+            recycle(it->data.drft);
+            states.erase(it);
+            return;
+        }
+    }
+}
+
 bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, common_speculative * spec, int32_t n_ctx_max) {
     // --slot-ctx: an entry larger than the slot's cap would hold cells the slot does not own
     const auto too_big = [n_ctx_max](size_t n_tokens) { return n_ctx_max > 0 && n_tokens > (size_t) n_ctx_max; };
+
+    // 08:#9 --cache-admission: an entry whose state cannot all be restored is skipped before any mutation
+    size_t n_refused = 0;
+    const auto admitted = [&](const server_prompt_cache_state & state, const char * where) {
+        if (!admit) {
+            return true;
+        }
+        const pc_admit::reason r = admit(state, id_slot, spec);
+        if (r == pc_admit::reason::ok) {
+            return true;
+        }
+        n_refused++;
+        n_admit_refused++;
+        SRV_INF(" - cache admission: refused %s entry with %d tokens: %s\n", where, state.prompt.n_tokens(), pc_admit::reason_str(r));
+        return false;
+    };
+    const auto admission_line = [&](const char * outcome) {
+        if (admit) {
+            SRV_INF(" - cache admission ENGAGED (entries): %zu refused this load (%zu total), %s\n", n_refused, n_admit_refused, outcome);
+        }
+    };
 
     int lcp_best = prompt.tokens.get_common_prefix(tokens_new);
 
@@ -2105,7 +2145,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             continue;
         }
 
-        if (f_keep_best < f_keep_cur && f_sim_best < f_sim_cur) {
+        if (f_keep_best < f_keep_cur && f_sim_best < f_sim_cur && admitted(*it, "RAM")) {
             f_keep_best = f_keep_cur;
             f_sim_best  = f_sim_cur;
             lcp_best    = lcp_cur;
@@ -2122,7 +2162,8 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         const float f_keep_cur = float(lcp_cur) / staging.prompt.tokens.size();
         const float f_sim_cur  = float(lcp_cur) / tokens_new.size();
 
-        if (f_keep_cur >= 0.25f && !too_big(staging.prompt.tokens.size()) && f_keep_best < f_keep_cur && f_sim_best < f_sim_cur) {
+        if (f_keep_cur >= 0.25f && !too_big(staging.prompt.tokens.size()) && f_keep_best < f_keep_cur && f_sim_best < f_sim_cur &&
+                admitted(staging, "staged")) {
             f_keep_best = f_keep_cur;
             f_sim_best  = f_sim_cur;
 
@@ -2166,6 +2207,10 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         }
     }
 
+    if (it_best_disk == disk.entries.end() || use_staging) {
+        admission_line(use_staging ? "hit (staged)" : it_best != states.end() ? "hit (RAM)" : "miss");
+    }
+
     if (use_staging) {
         SRV_INF(" - found better prompt in the disk-tier staging area with f_keep = %.3f, f_sim = %.3f\n", f_keep_best, f_sim_best);
 
@@ -2207,6 +2252,14 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         state.data.main          = std::move(rec.main);
         state.data.drft          = std::move(rec.drft);
         state.data.spec          = std::move(rec.spec);
+
+        if (!admitted(state, "disk")) {
+            // refused after the read, before any mutation: the slot keeps its own prompt
+            admission_line("miss (disk entry refused, the slot keeps its own prompt)");
+
+            return true;
+        }
+        admission_line("hit (disk, admitted after the read)");
 
         if (!restore(state, ctx_tgt, ctx_dft, id_slot, spec)) {
             SRV_WRN("%s", " - failed to restore prompt from the disk tier\n");
