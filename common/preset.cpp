@@ -230,6 +230,30 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
             ink24.options.push_back({"--spec-draft-threads-batch", "1"});
         }
         std::vector<common_card_preset> cards {large, large16, medium, small, tiny, ink8, ink10, ink12, ink24, ink24mu4};
+        // fork (PRESET-CEILINGS): LLAMA_PRESET_UB_CEILING=<rows> (opt-in, 64..4096; unset, 0 or out of range = the table
+        // values) raises the -ub ceiling of every small-card preset and of 24dense to <rows>, and -b with it; a preset
+        // already at or above <rows> keeps its value. With the dynamic ub ladder (on in every preset) the boot reserve
+        // and the memory fit stay at LLAMA_UB_FIT_ROWS rows, so on the dense presets the ceiling takes no context: prompt
+        // rows above the fit rows come from free memory or the unused KV tail and go back before writing. The table
+        // values (24dense 1024 with several slots, 16/12/10/8dense 512) date from the fixed-ub fits. On 8ink/10ink the
+        // SWA KV and attention scratch are sized by n_swa + n_ubatch, so there a higher ceiling takes VRAM from the
+        // expert cache (see the INKSTREAM note above); 24ink and 24ink-mu4 keep their measured values. An explicit
+        // -ub / -b still wins (arg.cpp), and one-slot 24dense keeps its own 2048 rule there.
+        if (const char * e = std::getenv("LLAMA_PRESET_UB_CEILING"); e && e[0]) {
+            const int rows = std::atoi(e);
+            if (rows >= 64 && rows <= 4096) {
+                for (auto & card : cards) {
+                    if (card.name == "24ink" || card.name == "24ink-mu4") {
+                        continue;
+                    }
+                    for (auto & [opt, val] : card.options) {
+                        if ((opt == "--ubatch-size" || opt == "--batch-size") && std::atoi(val.c_str()) < rows) {
+                            val = std::to_string(rows);
+                        }
+                    }
+                }
+            }
+        }
         for (auto & card : cards) {
             if (string_ends_with(card.name, "ink") || card.name == "24ink-mu4") {
                 continue; // fork (INKSMALL2): Inkling profiles keep their own version and the model's sampling defaults
