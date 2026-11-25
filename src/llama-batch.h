@@ -41,6 +41,19 @@ struct llama_ubatch {
         return data && !data->seq_rows.empty();
     }
 
+    // first token and token count of sequence set s (equal split: s*n_seq_tokens and n_seq_tokens)
+    uint32_t set_first(uint32_t s) const {
+        uint32_t i = 0;
+        for (uint32_t k = 0; k < s; ++k) {
+            i += set_rows(k);
+        }
+        return i;
+    }
+
+    uint32_t set_rows(uint32_t s) const {
+        return is_ragged() ? data->seq_rows[s] : n_seq_tokens;
+    }
+
     uint32_t b_equal_seqs; // note: this is a boolean, but we use an int32_t for alignment
                            //       otherwise address sanitizer complains
     // TODO: whole_seqs for embeddings?

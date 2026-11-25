@@ -300,6 +300,24 @@ public:
     const uint32_t n_outputs;
 };
 
+// LLAMA_VERIFY_RAGGED: the short-convolution maps of a ragged ubatch (llama_verify_ragged_conv_maps): pad gathers each
+// stream's [past | rows] right-aligned into [n_past + T_max] columns, out picks the kept rows of the conv output
+class llm_graph_input_ragged : public llm_graph_input_i {
+public:
+    llm_graph_input_ragged(std::vector<uint32_t> rows, uint32_t n_past) : rows(std::move(rows)), n_past(n_past) {}
+    virtual ~llm_graph_input_ragged() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+
+    bool can_reuse(const llm_graph_params & params) override;
+
+    ggml_tensor * pad = nullptr; // I32 [S*(n_past + T_max)]
+    ggml_tensor * out = nullptr; // I32 [n_tokens]
+
+    const std::vector<uint32_t> rows;
+    const uint32_t n_past;
+};
+
 class llm_graph_input_mean : public llm_graph_input_i {
 public:
     llm_graph_input_mean(const llama_cparams & cparams) : cparams(cparams) {}
@@ -1283,6 +1301,11 @@ struct llm_graph_params {
             }
         }
 
+        // LLAMA_VERIFY_RAGGED: the rows per stream are baked into the graph (row groups, per-stream views, conv maps)
+        if (can_reuse_ubatch && (ubatch.is_ragged() || other.ubatch.is_ragged())) {
+            can_reuse_ubatch = ubatch.is_ragged() && other.ubatch.is_ragged() && ubatch.data->seq_rows == other.ubatch.data->seq_rows;
+        }
+
         // [POSTREV4] the FA row-group hint is baked into the graph; a different sequence layout rebuilds it
         if (can_reuse_ubatch && llm_graph_mu_split_enabled() && !ubatch.equal_seqs()) {
             can_reuse_ubatch = ubatch.data && llm_graph_ubatch_row_groups(ubatch) == llm_graph_ubatch_row_groups(other.ubatch);
@@ -1844,6 +1867,8 @@ struct llm_graph_context {
     ggml_tensor * build_rope_indexer(ggml_tensor * cur, ggml_tensor * pos, int il) const;
     ggml_tensor * build_inp_attn_scale() const;
     ggml_tensor * build_inp_out_ids() const;
+    // LLAMA_VERIFY_RAGGED: conv maps of the current ragged ubatch (nullptr for any other ubatch)
+    llm_graph_input_ragged * build_inp_ragged(uint32_t n_past) const;
     ggml_tensor * build_inp_mean() const;
     ggml_tensor * build_inp_cls() const;
 

@@ -536,8 +536,8 @@ llama_memory_context_ptr llama_kv_cache_iswa::init_batch(llama_batch_allocr & ba
         balloc.split_reset();
 
         std::vector<llama_ubatch> ubatches;
-        // LLAMA_VERIFY_RAGGED: unequal verify widths of several streams in one ubatch (rows max 0 = off)
-        balloc.set_split_ragged(unified ? 0 : llama_verify_ragged_rows_max(), LLAMA_VERIFY_RAGGED_TOTAL_MAX);
+        // LLAMA_VERIFY_RAGGED: no iswa-only graph takes a ragged ubatch yet (the Inkling 2 hybrid memory does): rows max 0
+        balloc.set_split_ragged(0, 0);
         while (true) {
             auto ubatch = embd_all ? balloc.split_seq(n_ubatch) : balloc.split_equal(n_ubatch, !unified, 0, compat);
 

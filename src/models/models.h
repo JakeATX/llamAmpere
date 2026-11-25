@@ -2460,6 +2460,7 @@ struct llama_model_inkling2 : public llama_model_base {
         llm_graph_input_mem_hybrid_iswa_rel * inp  = nullptr;
         llm_graph_input_attn_kv_iswa        * attn = nullptr;
         llm_graph_input_rs                  * recr = nullptr;
+        llm_graph_input_ragged              * rag  = nullptr; // LLAMA_VERIFY_RAGGED: conv maps (ragged ubatch only)
 
         ggml_tensor * inp_out_ids = nullptr;
         ggml_tensor * tau         = nullptr; // log-scaled positions
