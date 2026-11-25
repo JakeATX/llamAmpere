@@ -446,6 +446,20 @@ struct server_slot_stats {
     uint64_t n_grammar_forced = 0; // draft tokens appended from grammar-forced text
     int64_t  t_grammar_us     = 0;
 
+    // [#230] benchmark receipt: FNV-1a 64 over the generated token ids (int32 little-endian), set per request
+    bool     receipt      = false;
+    uint64_t receipt_hash = 0xcbf29ce484222325ULL;
+    uint64_t receipt_n    = 0;
+
+    void receipt_add(llama_token tok) {
+        const uint32_t u = (uint32_t) tok;
+        for (int b = 0; b < 4; b++) {
+            receipt_hash ^= (u >> (8*b)) & 0xffu;
+            receipt_hash *= 0x100000001b3ULL;
+        }
+        receipt_n++;
+    }
+
     // these are absolute timestamps (in us)
     // note: must be signed - they are subtracted before the later ones are set
     int64_t t_start       = 0;

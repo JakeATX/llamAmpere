@@ -36,6 +36,9 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
     add((new field_bool("return_tokens", params.return_tokens))
         ->set_desc("Return the raw generated token ids in the `tokens` field"));
 
+    add((new field_bool("receipt", params.receipt))
+        ->set_desc("Add `timings.receipt` to the final response: a hash of the generated token ids and the cache state (cold/reused) from the server's own cached-token count"));
+
     add((new field_bool("return_progress", params.return_progress))
         ->set_desc("Include prompt processing progress events in stream mode"));
 

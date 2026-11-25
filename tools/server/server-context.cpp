@@ -4605,6 +4605,9 @@ private:
         }
 
         slot.generated.append(token_str, result.tok);
+        if (slot.task->params.receipt) {
+            slot.stats.receipt_add(result.tok);
+        }
         if (slot.task->params.return_tokens) {
             slot.generated_tokens.push_back(result.tok);
         }
@@ -5014,6 +5017,7 @@ private:
             res->tokens      = std::move(slot.generated_tokens);
         }
         res->stats           = slot.stats;
+        res->stats.receipt   = slot.task->params.receipt;
         res->prompt          = slot.task->tokens.detokenize(ctx_tgt, true);
         res->response_fields = std::move(slot.task->params.response_fields);
 
