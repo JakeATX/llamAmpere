@@ -7269,8 +7269,17 @@ private:
                                 llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id),
                                 llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id));
 
+                        static const bool skip_unused_spec_state = [] {
+                            const char * e = getenv("LLAMA_DSPARK_FRNN_DEV");
+                            return e && *e && atoi(e) != 0;
+                        }();
+                        const bool need_spec_state = !skip_unused_spec_state || use_ckpt_tgt || use_ckpt_dft ||
+                            (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft_max > llama_n_rs_seq(ctx_tgt)) ||
+                            (ctx_dft && ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft_max > llama_n_rs_seq(ctx_dft));
                         slot.spec_ckpt.data_spec.clear();
-                        common_speculative_get_state(spec.get(), slot.id, slot.spec_ckpt.data_spec);
+                        if (need_spec_state) {
+                            common_speculative_get_state(spec.get(), slot.id, slot.spec_ckpt.data_spec);
+                        }
                         if (use_ckpt_dft) {
                             slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                         }

@@ -1089,6 +1089,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     // committed anchor, which comes back from the injection (h_nextn) and is kept per sequence by position in the
     // lilicorr_* rows; the draft block carries it as the state embedding of its entries (batch_rnn)
     bool         has_rnn_context = false;
+    bool         use_dev_frnn    = false; // LLAMA_DSPARK_FRNN_DEV=1: keep f_rnn on GPU between process() and draft()
     int32_t      dspark_rank     = 0;     // markov rank; with ids_out the walked slots carry their id at h_nextn[rank]
     bool         dspark_ids      = false; // ids_out was set for the last draft decode
     int32_t      dspark_sk       = 0;     // INKSPEC: K of the sampled walk of the last draft decode (0 = argmax)
@@ -1402,6 +1403,19 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         // Inkling2 DSpark reads every injected row's context feature back from h_nextn.
         llama_set_embeddings_nextn(ctx_dft, true, /*masked*/ !is_dflash2 && !is_lilicorr && !has_rnn_context);
 
+        static const bool dev_frnn_env = [] {
+            const char * e = std::getenv("LLAMA_DSPARK_FRNN_DEV");
+            return e != nullptr && std::atoi(e) != 0;
+        }();
+        if (dev_frnn_env && has_rnn_context) {
+            if (llama_set_embeddings_nextn_dev(ctx_dft, true) && llama_set_ctx_state_src(ctx_dft, ctx_dft)) {
+                use_dev_frnn = true;
+                LOG_INF("%s: device-resident DSpark f_rnn handoff enabled (LLAMA_DSPARK_FRNN_DEV=1)\n", __func__);
+            } else {
+                llama_set_embeddings_nextn_dev(ctx_dft, false);
+            }
+        }
+
         // generic DFlash drafts with non-causal block attention; Laguna drafters are
         // trained with a causal noise block and older GGUFs carry no dflash.attention.causal
         {
@@ -1456,20 +1470,46 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         pending_rnn_valid = false;
         auto * ctx_dft = this->params.ctx_dft;
         if (ctx_dft && !pending_rnn_pos.empty()) {
-            const float * projected = llama_get_embeddings_nextn(ctx_dft);
-            if (projected) {
-                const int32_t n_chunk = (int32_t) pending_rnn_pos.size();
-                const size_t seq_offset = (size_t) pending_rnn_seq * lilicorr_rows;
-                const llama_pos pos_min = std::max<llama_pos>(0, pending_rnn_pos[n_chunk - 1] - block_size);
+            const int32_t n_chunk = (int32_t) pending_rnn_pos.size();
+            const size_t seq_offset = (size_t) pending_rnn_seq * lilicorr_rows;
+            const llama_pos pos_min = std::max<llama_pos>(0, pending_rnn_pos[n_chunk - 1] - block_size);
+            if (use_dev_frnn) {
+                int32_t row0 = n_chunk;
                 for (int32_t i = 0; i < n_chunk; ++i) {
-                    const llama_pos pos = pending_rnn_pos[i];
-                    if (pos < pos_min) {
-                        continue;
+                    if (pending_rnn_pos[i] >= pos_min) {
+                        row0 = i;
+                        break;
                     }
-                    const size_t slot = seq_offset + (size_t) pos % lilicorr_rows;
-                    std::memcpy(lilicorr_embd.data() + slot * (size_t) n_embd_dec,
-                            projected + (size_t) i * n_embd_dec, (size_t) n_embd_dec * sizeof(float));
-                    lilicorr_pos[slot] = pos;
+                }
+                const int32_t n_keep = n_chunk - row0;
+                if (n_keep > 0) {
+                    std::vector<float> tmp((size_t) n_keep * n_embd_dec);
+                    if (llama_get_embeddings_nextn_rows(ctx_dft, row0, n_keep, tmp.data())) {
+                        for (int32_t j = 0; j < n_keep; ++j) {
+                            const llama_pos pos = pending_rnn_pos[row0 + j];
+                            if (pos < pos_min) {
+                                continue;
+                            }
+                            const size_t slot = seq_offset + (size_t) pos % lilicorr_rows;
+                            std::memcpy(lilicorr_embd.data() + slot * (size_t) n_embd_dec,
+                                    tmp.data() + (size_t) j * n_embd_dec, (size_t) n_embd_dec * sizeof(float));
+                            lilicorr_pos[slot] = pos;
+                        }
+                    }
+                }
+            } else {
+                const float * projected = llama_get_embeddings_nextn(ctx_dft);
+                if (projected) {
+                    for (int32_t i = 0; i < n_chunk; ++i) {
+                        const llama_pos pos = pending_rnn_pos[i];
+                        if (pos < pos_min) {
+                            continue;
+                        }
+                        const size_t slot = seq_offset + (size_t) pos % lilicorr_rows;
+                        std::memcpy(lilicorr_embd.data() + slot * (size_t) n_embd_dec,
+                                projected + (size_t) i * n_embd_dec, (size_t) n_embd_dec * sizeof(float));
+                        lilicorr_pos[slot] = pos;
+                    }
                 }
             }
         }
@@ -1519,9 +1559,25 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     }
 
     bool process(const llama_batch & batch_in) override {
-        flush_pending_rnn();
         if (batch_in.n_tokens <= 0) {
             return true;
+        }
+        if (use_dev_frnn) {
+            // If overwriting the same single sequence, old dev rows are superseded; otherwise preserve them to host first
+            bool same_single_seq = pending_rnn_valid && batch_in.n_seq_id && batch_in.seq_id;
+            for (int32_t k = 0; same_single_seq && k < batch_in.n_tokens; ++k) {
+                if (batch_in.n_seq_id[k] != 1 || batch_in.seq_id[k][0] != pending_rnn_seq) {
+                    same_single_seq = false;
+                }
+            }
+            if (same_single_seq) {
+                pending_rnn_valid = false;
+                pending_rnn_pos.clear();
+            } else {
+                flush_pending_rnn();
+            }
+        } else {
+            flush_pending_rnn();
         }
 
         // Target prefill may contain token IDs or multimodal embeddings (image chunks).
@@ -1659,7 +1715,25 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     // Ordinary DFlash can write to the KV cache, but LiliCorr needs to store embeddings across sequences.
                     // Inkling2 DSpark keeps the committed boundary when the target rejects part of a verification batch.
                     const bool is_last_chunk = (seq_id == last_active_seq) && (offset + n_chunk >= n_rows);
-                    if (async_rnn_process && is_last_chunk) {
+                    if (use_dev_frnn) {
+                        if (is_last_chunk) {
+                            pending_rnn_pos.resize(n_chunk);
+                            for (int32_t i = 0; i < n_chunk; ++i) {
+                                pending_rnn_pos[i] = batch_in.pos[i_batch_beg[seq_id] + offset + i];
+                            }
+                            pending_rnn_seq   = seq_id;
+                            pending_rnn_valid = true;
+                        } else if (offset + n_chunk >= n_rows) {
+                            // end of an earlier sequence in a multi-seq batch: flush its tail rows to host before next seq overwrites h_nextn_dev
+                            pending_rnn_pos.resize(n_chunk);
+                            for (int32_t i = 0; i < n_chunk; ++i) {
+                                pending_rnn_pos[i] = batch_in.pos[i_batch_beg[seq_id] + offset + i];
+                            }
+                            pending_rnn_seq   = seq_id;
+                            pending_rnn_valid = true;
+                            flush_pending_rnn();
+                        }
+                    } else if (async_rnn_process && is_last_chunk) {
                         // [T5-IDLE] H2: let p35 run asynchronously while post_decode() runs on CPU;
                         // flush_pending_rnn() completes the readback before draft()/get_state()/next process().
                         pending_rnn_pos.resize(n_chunk);
@@ -1707,7 +1781,42 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     }
 
     void draft(common_speculative_draft_params_vec & dparams) override {
-        {
+        // Check if every drafting seq can read its committed anchor f_rnn directly from ctx_dft's h_nextn_dev (0 sync!)
+        bool all_dev_frnn = use_dev_frnn && has_rnn_context && pending_rnn_valid && !pending_rnn_pos.empty();
+        std::vector<int32_t> dev_row_for_seq(n_seq, -1);
+        if (all_dev_frnn) {
+            bool any_drafting = false;
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                auto & dp = dparams[seq_id];
+                if (!dp.drafting) {
+                    continue;
+                }
+                any_drafting = true;
+                if (seq_id != pending_rnn_seq) {
+                    all_dev_frnn = false;
+                    break;
+                }
+                const llama_pos pos_max_tgt = llama_memory_seq_pos_max(llama_get_memory(params.ctx_tgt), seq_id);
+                const int32_t n = pos_max_tgt >= 0 ? (int32_t) pos_max_tgt + 1 : (int32_t) dp.pos0;
+                const llama_pos pos = n - 1;
+                int32_t found = -1;
+                for (int32_t i = (int32_t) pending_rnn_pos.size() - 1; i >= 0; --i) {
+                    if (pending_rnn_pos[i] == pos) {
+                        found = i;
+                        break;
+                    }
+                }
+                if (found < 0) {
+                    all_dev_frnn = false;
+                    break;
+                }
+                dev_row_for_seq[seq_id] = found;
+            }
+            if (!any_drafting) {
+                all_dev_frnn = false;
+            }
+        }
+        if (!all_dev_frnn) {
             LLAMA_HOSTPROF_SCOPE("spec.flush_rnn");
             flush_pending_rnn();
         }
@@ -1778,7 +1887,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 // the recurrent head reads a full block; every entry carries the context feature of the committed anchor
                 const llama_pos pos  = n - 1;
                 const size_t    slot = (size_t) seq_id * lilicorr_rows + (size_t) std::max(0, pos) % lilicorr_rows;
-                if (pos < 0 || lilicorr_pos[slot] != pos) {
+                if (!all_dev_frnn && (pos < 0 || lilicorr_pos[slot] != pos)) {
                     LOG_WRN("%s: DSpark committed context feature of pos %d is missing, not drafting\n", __func__, (int) pos);
                     continue;
                 }
@@ -1797,7 +1906,11 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 ds_last[seq_id] = 0;
                 for (int32_t i = 0; i < block_size; ++i) {
                     const int32_t idx = batch_rnn.add(i == 0 ? dp.id_last : mask_token_id, n + i, seq_id, true);
-                    batch_rnn.set_embd_state(idx, { lilicorr_embd.data() + slot * (size_t) n_embd_dec, 1, (size_t) n_embd_dec });
+                    if (all_dev_frnn) {
+                        batch_rnn.set_embd_state_row(idx, dev_row_for_seq[seq_id]);
+                    } else {
+                        batch_rnn.set_embd_state(idx, { lilicorr_embd.data() + slot * (size_t) n_embd_dec, 1, (size_t) n_embd_dec });
+                    }
                 }
                 continue;
             }
