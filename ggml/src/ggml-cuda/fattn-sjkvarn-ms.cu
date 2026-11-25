@@ -12,12 +12,14 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cfloat>
 #include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 
 namespace fattn_sj_kvarn_ms {
 
@@ -51,12 +53,52 @@ typedef tile<16, 8, half2> T_A;
 typedef tile< 8, 8, half2> T_B;
 typedef tile<16, 8, float> T_C;
 
+// Scalar fields selected by switch(stream) avoid runtime-indexed param arrays, preventing local-memory copies.
 struct sj_kvarn_ms_args {
-    int32_t n_kv[GGML_SJKVARN_MAX_STREAMS];
-    int32_t pb_s[GGML_SJKVARN_MAX_STREAMS];
+    int32_t n_kv_0, n_kv_1, n_kv_2, n_kv_3, n_kv_4, n_kv_5, n_kv_6, n_kv_7;
+    int32_t pb_0,   pb_1,   pb_2,   pb_3,   pb_4,   pb_5,   pb_6,   pb_7;
     int32_t desc_stride_i32;
     int32_t n_streams;
 };
+
+static __device__ __forceinline__ int32_t ms_select_n_kv(const sj_kvarn_ms_args & a, const int s) {
+    switch (s) {
+        case 0: return a.n_kv_0;
+        case 1: return a.n_kv_1;
+        case 2: return a.n_kv_2;
+        case 3: return a.n_kv_3;
+        case 4: return a.n_kv_4;
+        case 5: return a.n_kv_5;
+        case 6: return a.n_kv_6;
+        default: return a.n_kv_7;
+    }
+}
+
+static __device__ __forceinline__ int32_t ms_select_pb(const sj_kvarn_ms_args & a, const int s) {
+    switch (s) {
+        case 0: return a.pb_0;
+        case 1: return a.pb_1;
+        case 2: return a.pb_2;
+        case 3: return a.pb_3;
+        case 4: return a.pb_4;
+        case 5: return a.pb_5;
+        case 6: return a.pb_6;
+        default: return a.pb_7;
+    }
+}
+
+static __host__ __forceinline__ void ms_set_stream_args(sj_kvarn_ms_args & a, const int s, const int32_t n_kv, const int32_t pb) {
+    switch (s) {
+        case 0: a.n_kv_0 = n_kv; a.pb_0 = pb; break;
+        case 1: a.n_kv_1 = n_kv; a.pb_1 = pb; break;
+        case 2: a.n_kv_2 = n_kv; a.pb_2 = pb; break;
+        case 3: a.n_kv_3 = n_kv; a.pb_3 = pb; break;
+        case 4: a.n_kv_4 = n_kv; a.pb_4 = pb; break;
+        case 5: a.n_kv_5 = n_kv; a.pb_5 = pb; break;
+        case 6: a.n_kv_6 = n_kv; a.pb_6 = pb; break;
+        default: a.n_kv_7 = n_kv; a.pb_7 = pb; break;
+    }
+}
 
 static constexpr __host__ __device__ __forceinline__ size_t split_bytes(const int nstage) {
     return (size_t) nstage*STAGE_BYTES + 2*RMETA_BYTES;
@@ -152,7 +194,7 @@ static __global__ void flash_attn_ext_sj_kvarn_ms(
     const int stream    = (int) blockIdx.z / ne12;
     const int z_KV      = (int) blockIdx.z % ne12;
     const int head0     = z_KV * GQA;
-    const int pb_stream = args.pb_s[stream];
+    const int pb_stream = ms_select_pb(args, stream);
 
     // Blocks past this stream's active split count exit immediately with a neutral partial.
     if ((int) blockIdx.y >= pb_stream) {
@@ -194,7 +236,7 @@ static __global__ void flash_attn_ext_sj_kvarn_ms(
     const char    * V_s    = V + (size_t) stream*nb23;
     const half    * mrow_h = (const half *) (mask + (size_t) stream*nb33);
     const int32_t * desc_s = sj_kvarn_desc + (size_t) stream*args.desc_stride_i32;
-    const int       n_kv_s = args.n_kv[stream];
+    const int       n_kv_s = ms_select_n_kv(args, stream);
 
     const fattn_sj_kvarn_ctx kv = fattn_sj_kvarn_make_ctx(sj_kvarn_body, desc_s, z_KV, D, 4, 4, nb12, nb22);
     const int G16 = kv.G / 16;
@@ -203,7 +245,7 @@ static __global__ void flash_attn_ext_sj_kvarn_ms(
     const int split     = (int) blockIdx.y * KW + kw;
     const int n_ex_sink = min(kv.S, n_kv_s) / 16;
     const int sb0       = kv.S / 16;
-    const int sb1       = kv.B > kv.S ? min(kv.B, n_kv_s) / 16 : sb0;
+    const int sb1       = kv.B > kv.S ? max(sb0, min(kv.B, n_kv_s) / 16) : sb0;
     const int nbody     = sb1 - sb0;
     const int s_lo      = sb0 + (int) (((int64_t) nbody *  split     ) / nsplit);
     const int s_hi      = sb0 + (int) (((int64_t) nbody * (split + 1)) / nsplit);
@@ -692,40 +734,66 @@ static __global__ void flash_attn_ext_sj_kvarn_ms(
 #endif
 }
 
+static bool ms_env_nonzero(const char * name) {
+    const char * e = getenv(name);
+    return e != nullptr && *e != '\0' && atoi(e) != 0;
+}
+
+static bool ms_env_truthy_explicit(const char * name) {
+    const char * e = getenv(name);
+    if (e == nullptr || *e == '\0') {
+        return false;
+    }
+    std::string w(e);
+    for (char & c : w) {
+        c = (char) tolower((unsigned char) c);
+    }
+    return w == "1" || w == "on" || w == "true" || w == "yes";
+}
+
 static bool ms_env_enabled() {
-    static const bool on = [] {
-        const char * e = getenv("GGML_SJKVARN_MS");
-        return e != nullptr && *e != '\0' && atoi(e) != 0;
-    }();
-    return on;
-}
-
-static bool ms_stable_env() {
-    static const bool on = [] {
-        const char * e = getenv("GGML_SJKVARN_DIRECT_STABLE");
-        return e != nullptr && *e != '\0' && atoi(e) != 0;
-    }();
-    return on;
-}
-
-static bool ms_live_env() {
-    static const bool on = [] {
-        const char * e_ts = getenv("GGML_SJKVARN_TILE_SKIP");
-        const char * e_ls = getenv("GGML_SJKVARN_LIVE_STRIPS");
-        const char * e_lr = getenv("GGML_SJKVARN_LIVE_RECORDS");
-        return (e_ts && *e_ts && atoi(e_ts) != 0) ||
-               (e_ls && *e_ls && atoi(e_ls) > 0) ||
-               (e_lr && *e_lr && atoi(e_lr) != 0);
-    }();
-    return on;
+    return ms_env_nonzero("GGML_SJKVARN_MS");
 }
 
 static bool ms_rot_separate_env() {
-    static const bool on = [] {
-        const char * e = getenv("GGML_SJKVARN_FUSED_ROT_SEPARATE");
-        return e != nullptr && *e != '\0' && atoi(e) != 0;
-    }();
-    return on;
+    return ms_env_nonzero("GGML_SJKVARN_FUSED_ROT_SEPARATE");
+}
+
+// Guard parity: decline under every env/opt-in that disables or reroutes the stock 4/4 direct/stream path.
+static bool ms_decline_envs() {
+    if (getenv("GGML_SJKVARN_NO_DIRECT") != nullptr) {
+        return true;
+    }
+    if (ms_env_nonzero("GGML_SJKVARN_V16") ||
+            ms_env_nonzero("GGML_SJKVARN_W8") ||
+            ms_env_nonzero("GGML_SJKVARN_COMPACT") ||
+            ms_env_truthy_explicit("GGML_SJKVARN_COMPACT_OCC") ||
+            ms_env_truthy_explicit("GGML_SJKVARN_COMPACT_W78") ||
+            ms_env_nonzero("GGML_SJKVARN_COMPACT8W") ||
+            ms_env_nonzero("GGML_SJKVARN_KQX") ||
+            ms_env_truthy_explicit("GGML_SJKVARN_COMPACT16") ||
+            ms_env_truthy_explicit("GGML_SJKVARN_ROWSPLIT") ||
+            ms_env_nonzero("GGML_SJKVARN_MU_SPLIT") ||
+            ms_env_nonzero("GGML_SJKVARN_DIRECT_VERIFY") ||
+            ms_env_nonzero("GGML_SJKVARN_STREAM_PV16") ||
+            ms_env_nonzero("GGML_SJKVARN_STREAM_I8QK") ||
+            getenv("GGML_SJKVARN_DIRECT_KW8") != nullptr ||
+            ms_env_nonzero("GGML_SJKVARN_DIRECT_NSTAGE") ||
+            ms_env_nonzero("GGML_SJKVARN_DIRECT_STABLE") ||
+            ms_env_nonzero("GGML_SJKVARN_TILE_SKIP") ||
+            ms_env_nonzero("GGML_SJKVARN_LIVE_RECORDS")) {
+        return true;
+    }
+    if (const char * e = getenv("GGML_SJKVARN_LIVE_STRIPS"); e != nullptr && *e != '\0' && atoi(e) > 0) {
+        return true;
+    }
+    if (const char * e = getenv("GGML_CUDA_SJ_FILL"); e != nullptr && strcmp(e, "1") == 0) {
+        return true;
+    }
+    if (const char * e = getenv("GGML_SJKVARN_DIRECT_STREAM_MAX"); e != nullptr && *e != '\0' && atoi(e) < 1) {
+        return true;
+    }
+    return false;
 }
 
 template <int NSTAGE, bool rot>
@@ -753,14 +821,21 @@ static int ms_ctas_per_sm(const int id) {
     const size_t shared = shared_bytes(NSTAGE);
     int blocks = 0;
     if (shared <= ggml_cuda_info().devices[id].smpbo) {
+        const int prev_dev = ggml_cuda_get_device();
+        if (prev_dev != id) {
+            ggml_cuda_set_device(id);
+        }
         CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, ms_kernel_ptr<NSTAGE, rot>(id), WARP_SIZE*KW, shared));
+        if (prev_dev != id) {
+            ggml_cuda_set_device(prev_dev);
+        }
     }
     cached[id].store(blocks + 1, std::memory_order_relaxed);
     return blocks;
 }
 
 static bool ms_guard_check(const int cc, const ggml_tensor * dst, int32_t * n_kv_out, int32_t & ns_out, int32_t & max_nkv_out) {
-    if (!ms_env_enabled() || ms_stable_env() || ms_live_env()) {
+    if (!ms_env_enabled() || ms_decline_envs()) {
         return false;
     }
     if (!GGML_CUDA_CC_IS_NVIDIA(cc) || !cp_async_available(cc) || !turing_mma_available(cc)) {
@@ -858,10 +933,10 @@ static bool ms_guard_check(const int cc, const ggml_tensor * dst, int32_t * n_kv
         return false;
     }
 
-    // Alignments assumed by kernel loads:
+    // Alignments assumed by kernel loads (matching stock direct_supported):
     //   Q: 16 B (float2 loads + rot256 Q pre-pass)
     //   K/V: 16 B for F16 (cp.async 16 B), 4 B for Q8_0/TQ6_0 (cp.async 4 B + half2 ring loader)
-    //   mask: nb[0] == 2 B, nb[1] % 16 == 0, nb[3] % 16 == 0, data 2 B aligned
+    //   mask: 16 B on data, view_offs, nb[1], nb[3] (parity with fattn-sjkvarn-direct.cuh:938)
     //   body: 16 B (cp.async 16 B)
     //   desc: 4 B (int32)
     if (Q->nb[0] != sizeof(float) || Q->nb[1] % 16 != 0 || Q->nb[2] % 16 != 0 || Q->nb[3] % 16 != 0 ||
@@ -877,7 +952,7 @@ static bool ms_guard_check(const int cc, const ggml_tensor * dst, int32_t * n_kv
         }
     }
     if (mask->nb[0] != sizeof(half) || mask->nb[1] % 16 != 0 || mask->nb[3] % 16 != 0 ||
-            mask->view_offs % sizeof(half) != 0 || (mask->data != nullptr && ((uintptr_t) mask->data % sizeof(half)) != 0)) {
+            mask->view_offs % 16 != 0 || (mask->data != nullptr && ((uintptr_t) mask->data % 16) != 0)) {
         return false;
     }
     if (body->view_offs % 16 != 0 || (body->data != nullptr && ((uintptr_t) body->data % 16) != 0)) {
@@ -956,14 +1031,15 @@ static void ms_launch(
     const int nsm = ggml_cuda_info().devices[id].nsm;
     const size_t shared = shared_bytes(NSTAGE);
 
+    int32_t pb_arr[GGML_SJKVARN_MAX_STREAMS] = {};
+    const int parallel_blocks = ms_compute_pb(nsm, ctas, (int) K->ne[2], n_kv_s, ns, max_nkv, pb_arr);
+
     sj_kvarn_ms_args args = {};
     for (int s = 0; s < ns; ++s) {
-        args.n_kv[s] = n_kv_s[s];
+        ms_set_stream_args(args, s, n_kv_s[s], pb_arr[s]);
     }
     args.desc_stride_i32 = (int32_t) (desc->nb[1] / sizeof(int32_t));
     args.n_streams       = ns;
-
-    const int parallel_blocks = ms_compute_pb(nsm, ctas, (int) K->ne[2], n_kv_s, ns, max_nkv, args.pb_s);
 
     const void * fn = ms_kernel_ptr<NSTAGE, rot>(id);
     static std::atomic_flag logged = ATOMIC_FLAG_INIT;
@@ -1109,67 +1185,90 @@ static void make_stream_slice(
     ggml_set_op_params_i32(&dst_s, 14, 0);
 }
 
-} // namespace fattn_sj_kvarn_ms
-
-bool ggml_cuda_fattn_sj_kvarn_ms_supported(const int device, const ggml_tensor * dst) {
-    const int cc = ggml_cuda_info().devices[device].cc;
-    int32_t ns = 0, max_nkv = 0;
-    if (!fattn_sj_kvarn_ms::ms_guard_check(cc, dst, nullptr, ns, max_nkv)) {
-        return false;
-    }
-    return fattn_sj_kvarn_ms::shared_bytes(fattn_sj_kvarn_ms::NSTAGE_DEFAULT) <= ggml_cuda_info().devices[device].smpbo;
-}
-
-bool ggml_cuda_fattn_sj_kvarn_ms_rot_in_kernel(const int device, const ggml_tensor * dst) {
-    if (fattn_sj_kvarn_ms::ms_rot_separate_env() || !ggml_cuda_fattn_sj_kvarn_rot(dst)) {
+// Single source of truth shared by ms_supported() and ms_try() so supported() == "try will serve it".
+static bool ms_plan_ok(
+        const int device, const ggml_tensor * dst,
+        int32_t * n_kv_out, int32_t & ns_out, int32_t & max_nkv_out,
+        int & ctas_out, bool & use_fused_rot_out, bool & use_unfused_rot_out) {
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
         return false;
     }
     const int cc = ggml_cuda_info().devices[device].cc;
-    int32_t ns = 0, max_nkv = 0;
-    if (!fattn_sj_kvarn_ms::ms_guard_check(cc, dst, nullptr, ns, max_nkv)) {
+    if (!ms_guard_check(cc, dst, n_kv_out, ns_out, max_nkv_out)) {
         return false;
+    }
+    if (shared_bytes(NSTAGE_DEFAULT) > ggml_cuda_info().devices[device].smpbo) {
+        return false;
+    }
+    const int ctas_plain = ms_ctas_per_sm<NSTAGE_DEFAULT, false>(device);
+    if (ctas_plain <= 0) {
+        return false;
+    }
+    const bool rot = ggml_cuda_fattn_sj_kvarn_rot(dst);
+    if (!rot) {
+        ctas_out            = ctas_plain;
+        use_fused_rot_out   = false;
+        use_unfused_rot_out = false;
+        return true;
+    }
+    if (ms_rot_separate_env()) {
+        ctas_out            = ctas_plain;
+        use_fused_rot_out   = false;
+        use_unfused_rot_out = true;
+        return true;
     }
     if (!ggml_cuda_fattn_sj_kvarn_rot_q_aligned(dst->src[0])) {
         return false;
     }
-    const int ctas_plain = fattn_sj_kvarn_ms::ms_ctas_per_sm<fattn_sj_kvarn_ms::NSTAGE_DEFAULT, false>(device);
-    const int ctas_rot   = fattn_sj_kvarn_ms::ms_ctas_per_sm<fattn_sj_kvarn_ms::NSTAGE_DEFAULT, true>(device);
-    return ctas_plain > 0 && ctas_rot == ctas_plain;
+    const int ctas_rot = ms_ctas_per_sm<NSTAGE_DEFAULT, true>(device);
+    if (ctas_rot <= 0 || ctas_rot != ctas_plain) {
+        return false;
+    }
+    ctas_out            = ctas_rot;
+    use_fused_rot_out   = true;
+    use_unfused_rot_out = false;
+    return true;
+}
+
+static void ms_run_unrotated(ggml_backend_cuda_context & ctx, ggml_tensor * d2) {
+    int32_t n_kv_s[GGML_SJKVARN_MAX_STREAMS] = {};
+    int32_t ns = 0, max_nkv = 0;
+    int ctas = 0;
+    bool use_fused_rot = false, use_unfused_rot = false;
+    const bool ok = ms_plan_ok(ctx.device, d2, n_kv_s, ns, max_nkv, ctas, use_fused_rot, use_unfused_rot);
+    GGML_ASSERT(ok && !use_fused_rot && !use_unfused_rot);
+    ms_launch<NSTAGE_DEFAULT, false>(ctx, d2, d2->src[0], n_kv_s, ns, max_nkv, ctas);
+}
+
+} // namespace fattn_sj_kvarn_ms
+
+bool ggml_cuda_fattn_sj_kvarn_ms_supported(const int device, const ggml_tensor * dst) {
+    int32_t ns = 0, max_nkv = 0;
+    int ctas = 0;
+    bool use_fused_rot = false, use_unfused_rot = false;
+    return fattn_sj_kvarn_ms::ms_plan_ok(device, dst, nullptr, ns, max_nkv, ctas, use_fused_rot, use_unfused_rot);
 }
 
 bool ggml_cuda_fattn_sj_kvarn_ms_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    const int id = ctx.device;
-    const int cc = ggml_cuda_info().devices[id].cc;
     int32_t n_kv_s[GGML_SJKVARN_MAX_STREAMS] = {};
     int32_t ns = 0, max_nkv = 0;
-    if (!fattn_sj_kvarn_ms::ms_guard_check(cc, dst, n_kv_s, ns, max_nkv)) {
+    int ctas = 0;
+    bool use_fused_rot = false, use_unfused_rot = false;
+    if (!fattn_sj_kvarn_ms::ms_plan_ok(ctx.device, dst, n_kv_s, ns, max_nkv, ctas, use_fused_rot, use_unfused_rot)) {
         return false;
     }
-    if (fattn_sj_kvarn_ms::shared_bytes(fattn_sj_kvarn_ms::NSTAGE_DEFAULT) > ggml_cuda_info().devices[id].smpbo) {
-        return false;
+    if (use_unfused_rot) {
+        ggml_cuda_flash_attn_ext_sj_kvarn_rot_unfused(ctx, dst, fattn_sj_kvarn_ms::ms_run_unrotated);
+        return true;
     }
-    const int ctas_plain = fattn_sj_kvarn_ms::ms_ctas_per_sm<fattn_sj_kvarn_ms::NSTAGE_DEFAULT, false>(id);
-    if (ctas_plain <= 0) {
-        return false;
-    }
-
-    const bool rot = ggml_cuda_fattn_sj_kvarn_rot(dst);
-    if (rot) {
-        if (fattn_sj_kvarn_ms::ms_rot_separate_env() || !ggml_cuda_fattn_sj_kvarn_rot_q_aligned(dst->src[0])) {
-            return false;
-        }
-        const int ctas_rot = fattn_sj_kvarn_ms::ms_ctas_per_sm<fattn_sj_kvarn_ms::NSTAGE_DEFAULT, true>(id);
-        if (ctas_rot <= 0 || ctas_rot != ctas_plain) {
-            return false;
-        }
+    if (use_fused_rot) {
         ggml_cuda_pool_alloc<float> q_rot(ctx.pool(), ggml_nelements(dst->src[0]));
         ggml_tensor q2;
         ggml_cuda_sj_kvarn_rot256_q_pass(ctx, dst->src[0], q_rot.ptr, &q2);
-        fattn_sj_kvarn_ms::ms_launch<fattn_sj_kvarn_ms::NSTAGE_DEFAULT, true>(ctx, dst, &q2, n_kv_s, ns, max_nkv, ctas_rot);
+        fattn_sj_kvarn_ms::ms_launch<fattn_sj_kvarn_ms::NSTAGE_DEFAULT, true>(ctx, dst, &q2, n_kv_s, ns, max_nkv, ctas);
         return true;
     }
-
-    fattn_sj_kvarn_ms::ms_launch<fattn_sj_kvarn_ms::NSTAGE_DEFAULT, false>(ctx, dst, dst->src[0], n_kv_s, ns, max_nkv, ctas_plain);
+    fattn_sj_kvarn_ms::ms_launch<fattn_sj_kvarn_ms::NSTAGE_DEFAULT, false>(ctx, dst, dst->src[0], n_kv_s, ns, max_nkv, ctas);
     return true;
 }
 
@@ -1187,6 +1286,7 @@ bool ggml_cuda_fattn_sj_kvarn_ms_fallback_supported(
     const ggml_tensor * desc = dst->src[6];
     const ggml_tensor * lse  = ggml_flash_attn_ext_get_lse(dst);
     if (Q->ne[3] != ns || K->ne[3] != ns || V->ne[3] != ns || dst->ne[3] != ns ||
+            dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst) ||
             mask == nullptr || mask->ne[3] != ns ||
             desc == nullptr || desc->ne[1] != ns || desc->ne[2] != 1 || desc->ne[3] != 1) {
         return false;
@@ -1195,9 +1295,11 @@ bool ggml_cuda_fattn_sj_kvarn_ms_fallback_supported(
         return false;
     }
     const int32_t W = ggml_get_op_params_i32(dst, 6);
+    const int64_t mask_width = mask->type == GGML_TYPE_I32 ? mask->ne[0]*32 : mask->ne[0];
     for (int32_t s = 0; s < ns; ++s) {
-        const int32_t slice_nkv = ((n_kv_s[s] + FATTN_KQ_STRIDE - 1) / FATTN_KQ_STRIDE) * FATTN_KQ_STRIDE;
-        if (slice_nkv > W) {
+        // Pass each stream's exact attended length (no 256-padding), matching today's per-stream graph route.
+        const int32_t slice_nkv = n_kv_s[s];
+        if (slice_nkv <= 0 || slice_nkv > W || slice_nkv > mask_width) {
             return false;
         }
         ggml_tensor q_s, k_s, v_s, m_s, d_s, lse_s, dst_s;
@@ -1217,8 +1319,8 @@ void ggml_cuda_fattn_sj_kvarn_ms_fallback(
     GGML_ASSERT(ns >= 2 && ns <= GGML_SJKVARN_MAX_STREAMS);
     const int32_t W = ggml_get_op_params_i32(dst, 6);
     for (int32_t s = 0; s < ns; ++s) {
-        const int32_t slice_nkv = ((n_kv_s[s] + FATTN_KQ_STRIDE - 1) / FATTN_KQ_STRIDE) * FATTN_KQ_STRIDE;
-        GGML_ASSERT(slice_nkv <= W);
+        const int32_t slice_nkv = n_kv_s[s];
+        GGML_ASSERT(slice_nkv > 0 && slice_nkv <= W);
         ggml_tensor q_s, k_s, v_s, m_s, d_s, lse_s, dst_s;
         fattn_sj_kvarn_ms::make_stream_slice(dst, s, slice_nkv, q_s, k_s, v_s, m_s, d_s, lse_s, dst_s);
         run(ctx, &dst_s);

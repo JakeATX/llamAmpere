@@ -6405,7 +6405,10 @@ bool ggml_flash_attn_ext_is_sj_kvarn(const struct ggml_tensor * a) {
 
 #define GGML_LSA_VK_PARAM 10
 
-static const int GGML_SJKVARN_MS_PARAMS[4] = { 9, 11, 13, 14 };
+// Interleaved across slots {13, 9, 11, 14} so slots 13 (u0|u2<<16) and 9 (u1|u3<<16) are always non-zero for S >= 2.
+static const int GGML_SJKVARN_MS_PARAMS[4] = { 13, 9, 11, 14 };
+static const int GGML_SJKVARN_MS_LO[4]     = {  0, 1,  4,  5 };
+static const int GGML_SJKVARN_MS_HI[4]     = {  2, 3,  6,  7 };
 
 void ggml_flash_attn_ext_set_sj_kvarn_streams(
         struct ggml_tensor * a,
@@ -6413,6 +6416,10 @@ void ggml_flash_attn_ext_set_sj_kvarn_streams(
         int32_t              n_streams) {
     GGML_ASSERT(ggml_flash_attn_ext_is_sj_kvarn(a));
     GGML_ASSERT(a->src[7] == NULL && a->src[8] == NULL && ggml_get_op_params_i32(a, GGML_LSA_VK_PARAM) == 0);
+    for (int k = 0; k < 4; ++k) {
+        GGML_ASSERT(ggml_get_op_params_i32(a, GGML_SJKVARN_MS_PARAMS[k]) == 0 &&
+                    "FLASH_ATTN_EXT multi-stream op_params slot already in use");
+    }
     GGML_ASSERT(n_streams >= 2 && n_streams <= GGML_SJKVARN_MAX_STREAMS);
     GGML_ASSERT(n_kv_streams != NULL);
     GGML_ASSERT(a->src[0]->ne[3] == n_streams && a->src[1]->ne[3] == n_streams && a->src[2]->ne[3] == n_streams);
@@ -6435,7 +6442,8 @@ void ggml_flash_attn_ext_set_sj_kvarn_streams(
     GGML_ASSERT(n_kv_pad >= max_nkv);
 
     for (int k = 0; k < 4; ++k) {
-        const uint32_t w = (uint32_t) units[2*k] | ((uint32_t) units[2*k + 1] << 16);
+        const uint32_t w = (uint32_t) units[GGML_SJKVARN_MS_LO[k]] |
+                           ((uint32_t) units[GGML_SJKVARN_MS_HI[k]] << 16);
         ggml_set_op_params_i32(a, GGML_SJKVARN_MS_PARAMS[k], (int32_t) w);
     }
 }
@@ -6457,8 +6465,8 @@ int32_t ggml_flash_attn_ext_get_sj_kvarn_streams(
     uint16_t units[GGML_SJKVARN_MAX_STREAMS];
     for (int k = 0; k < 4; ++k) {
         const uint32_t w = (uint32_t) ggml_get_op_params_i32(a, GGML_SJKVARN_MS_PARAMS[k]);
-        units[2*k]     = (uint16_t) (w & 0xFFFFu);
-        units[2*k + 1] = (uint16_t) (w >> 16);
+        units[GGML_SJKVARN_MS_LO[k]] = (uint16_t) (w & 0xFFFFu);
+        units[GGML_SJKVARN_MS_HI[k]] = (uint16_t) (w >> 16);
     }
     for (int32_t s = 0; s < GGML_SJKVARN_MAX_STREAMS; ++s) {
         if (s < ns ? units[s] == 0 : units[s] != 0) {
@@ -6587,8 +6595,9 @@ struct ggml_tensor * ggml_flash_attn_ext_get_lsa_spec_recall(const struct ggml_t
     return a->op == GGML_OP_FLASH_ATTN_EXT && ggml_get_op_params_i32(a, 14) == 1 ? a->src[8] : NULL;
 }
 
-// op_params[12]: free on FA nodes (9/11/13/14 = multi-stream SJ-KVaRN n_kv_s/64 when ne[3] > 1 and src[8] == NULL;
-// otherwise 9 = LSA block, 11 = LSA VK bias, 13 = INK SJ D128, 14/15 = INKREL / INKSJ markers and LSA recall)
+// op_params[12]: free on FA nodes (13/9/11/14 = interleaved multi-stream SJ-KVaRN n_kv_s/64 when ne[3] > 1 and
+// src[8] == NULL, with slots 13 and 9 always non-zero for S >= 2; otherwise 9 = LSA block, 11 = LSA VK bias,
+// 13 = INK SJ D128, 14/15 = INKREL / INKSJ markers and LSA recall)
 #define GGML_FA_ROW_GROUPS_PARAM 12
 
 void ggml_flash_attn_ext_set_row_groups(struct ggml_tensor * a, uint32_t groups) {

@@ -4751,12 +4751,6 @@ static bool ggml_cuda_fattn_sj_kvarn_rot_in_kernel(ggml_backend_cuda_context & c
         ggml_cuda_flash_attn_ext_sj_kvarn_stream_pv16_applies(dst)) {
         return true;
     }
-    if (ggml_cuda_fattn_sj_kvarn_ms_rot_in_kernel(ctx.device, dst)) {
-        return true;
-    }
-    if (ggml_cuda_fattn_sj_kvarn_msf_rot_in_kernel(ctx.device, dst)) {
-        return true;
-    }
     // 4/4: the stream decode kernel (fattn-sjkvarn-stream.cuh) through ggml_cuda_flash_attn_ext_sj_kvarn_direct_impl
     static const int stream_max = getenv("GGML_SJKVARN_DIRECT_STREAM_MAX") != nullptr
                                 ? atoi(getenv("GGML_SJKVARN_DIRECT_STREAM_MAX")) : 8; // same default as fattn-sjkvarn-direct.cuh
@@ -5191,6 +5185,16 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 
     // SJ-KVaRN region-aware attention (sink/ring f16 rows + sealed 4-bit body records): dedicated MMA path.
     if (dst->src[6] != nullptr) {
+        if (ggml_flash_attn_ext_get_sj_kvarn_streams(dst, nullptr, 0) > 0) {
+            if (ggml_cuda_fattn_sj_kvarn_ms_try(ctx, dst)) {
+                return;
+            }
+            if (ggml_cuda_fattn_sj_kvarn_msf_try(ctx, dst)) {
+                return;
+            }
+            ggml_cuda_fattn_sj_kvarn_ms_fallback(ctx, dst, ggml_cuda_flash_attn_ext);
+            return;
+        }
         if (ggml_cuda_ink_sj_d128_try(ctx, dst)) { // [INKPREFILL] packed D128 heads at D 128 (inksjd128.cu, GGML_CUDA_INK_SJ_D128=0 off)
             return;
         }
@@ -5207,24 +5211,10 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         ggml_cuda_qsa_clock_prepare(ctx, dst);
         // 4/4 token-axis trellis4 body (I16 under an explicit nonzero GGML_SJKVARN_TRELLIS_TOKENS; the low-bit token-axis default does not apply to 4/4): the low-bit tile loader
         if (ggml_get_op_params_i32(dst,5) != ((4 << 8) | 4) || (ggml_get_op_params_i32(dst,7) == GGML_TYPE_I16 && ggml_sj_kvarn::trellis3::tokens4())) {
-            if (ggml_flash_attn_ext_get_sj_kvarn_streams(dst, nullptr, 0) > 0) {
-                ggml_cuda_fattn_sj_kvarn_ms_fallback(ctx, dst, ggml_cuda_flash_attn_ext);
-                return;
-            }
             ggml_cuda_lsa_page_prepare(ctx, dst); // LLAMA_LSA_RESIDENT record pages only (no-op otherwise)
             ggml_cuda_fattn_sj_kvarn_q5g6_refuse(dst, "the low-bit kernels");
             ggml_cuda_flash_attn_sj_kvarn_lowbits(ctx,dst);
             ggml_cuda_lsa_page_ahead(ctx, dst); // GGML_CUDA_LSA_STAGE_AHEAD (no-op unless record pages + stage)
-            return;
-        }
-        if (ggml_cuda_fattn_sj_kvarn_ms_try(ctx, dst)) {
-            return;
-        }
-        if (ggml_cuda_fattn_sj_kvarn_msf_try(ctx, dst)) {
-            return;
-        }
-        if (ggml_flash_attn_ext_get_sj_kvarn_streams(dst, nullptr, 0) > 0) {
-            ggml_cuda_fattn_sj_kvarn_ms_fallback(ctx, dst, ggml_cuda_flash_attn_ext);
             return;
         }
         if (ggml_cuda_fattn_sj_kvarn_q5g6_set() && !ggml_cuda_flash_attn_ext_sj_kvarn_direct_supported(dst)) {
@@ -5333,6 +5323,13 @@ bool ggml_cuda_flash_attn_ext_supported(int device, const ggml_tensor * dst) {
         ggml_cuda_fattn_mask_f16_desc(dst->src[3], m2);
         ggml_tensor d2 = *dst;
         d2.src[3] = &m2;
+        if (dst->src[6] != nullptr && ggml_flash_attn_ext_get_sj_kvarn_streams(dst, nullptr, 0) > 0) {
+            if (dst->src[3]->ne[0]*32 < ggml_get_op_params_i32(dst, 6) || m2.ne[1] > 65535) {
+                return false;
+            }
+            const int cc = ggml_cuda_info().devices[device].cc;
+            return ggml_cuda_fattn_sj_kvarn_ms_fallback_supported(cc, &d2, ggml_cuda_flash_attn_ext_sj_kvarn_supported);
+        }
         return ggml_cuda_flash_attn_ext_supported(device, &d2);
     }
     if (dst->src[6] != NULL) {

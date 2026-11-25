@@ -15215,8 +15215,12 @@ struct test_flash_attn_ext_sj_kvarn : public test_case {
     // Multi-stream single-node SJ-KVaRN (GGML_SJKVARN_MS / GGML_SJKVARN_MSF): one FLASH_ATTN_EXT with S on dim 3
     // and per-stream attended lengths attached via ggml_flash_attn_ext_set_sj_kvarn_streams.
     bool ms_single = false;
-    std::vector<int64_t> ms_n_kv; // optional explicit per-stream attended lengths (size == ns, each mult of 64)
-    uint32_t ms_row_groups = 0;   // optional row-group hint (Guard 2 decline test)
+    std::vector<int64_t> ms_n_kv;        // optional explicit per-stream attended lengths (size == ns, each mult of 64)
+    uint32_t ms_row_groups = 0;          // optional row-group hint (Guard 2 decline test)
+    bool ms_exact_w = false;             // use W = max_s n_kv_s (may be non-256 mult of 64) instead of rounding up to 256
+    int64_t ms_explicit_w = 0;           // optional explicit W (mult of 64 >= max_s n_kv_s, e.g. W = 320 with streams 256)
+    int64_t ms_keep_ring = 0;            // optional ring floor (< n_ring) so short non-128-multiple streams keep sealed bodies
+    bool ms_test_slot13_walker = false;  // verify the INKPREFILL slot-13 walker leaves MS op_params[13] intact
     bool packed_pair = false;
     bool lse_fix = false; // COMPFIX: SJ + LSE route cases, own op name (FLASH_ATTN_EXT_SJKVARN_LSE_ROUTES)
     bool lse_out = false; // LSA compensation: the node also writes its row log-sum-exp (ggml_flash_attn_ext_set_lse), appended to out
@@ -15263,7 +15267,8 @@ struct test_flash_attn_ext_sj_kvarn : public test_case {
         }
         const int64_t nkv = ms_n_kv[s];
         const int64_t ss  = S_s(s);
-        const int64_t keep_ring = std::min<int64_t>(std::max<int64_t>(n_ring, 64), nkv - ss);
+        const int64_t ring_floor = ms_keep_ring > 0 ? ms_keep_ring : std::max<int64_t>(n_ring, 64);
+        const int64_t keep_ring  = std::min<int64_t>(ring_floor, nkv - ss);
         const int64_t avail = nkv - ss - keep_ring;
         return avail > 0 ? std::min<int64_t>(n_groups, avail / G) : 0;
     }
@@ -15286,12 +15291,15 @@ struct test_flash_attn_ext_sj_kvarn : public test_case {
     int64_t N()        const { return B() + n_ring; }
     int64_t qpos0()    const { return N() - n_q; }
     int64_t n_kv_pad() const {
+        if (ms_single && ms_explicit_w > 0) {
+            return ms_explicit_w;
+        }
         if (ms_single && !ms_n_kv.empty()) {
             int64_t w = 0;
             for (int64_t v : ms_n_kv) {
                 w = std::max(w, v);
             }
-            return ((w + 255) / 256) * 256;
+            return ms_exact_w ? w : ((w + 255) / 256) * 256;
         }
         return ((N() + 255) / 256) * 256;
     }
@@ -15319,6 +15327,15 @@ struct test_flash_attn_ext_sj_kvarn : public test_case {
             }
             if (ms_row_groups != 0) {
                 result += ",rg=1";
+            }
+            if (ms_exact_w || ms_explicit_w > 0) {
+                result += ",ms_w=" + std::to_string(n_kv_pad());
+            }
+            if (ms_keep_ring > 0) {
+                result += ",ms_kr=" + std::to_string(ms_keep_ring);
+            }
+            if (ms_test_slot13_walker) {
+                result += ",slot13=1";
             }
         }
         if (packed_pair) { result += ",packed=1"; }
@@ -15524,6 +15541,38 @@ struct test_flash_attn_ext_sj_kvarn : public test_case {
                     ggml_set_name(lse, "lse");
                     ggml_flash_attn_ext_set_lse(o, lse);
                     out = ggml_concat(ctx, ggml_reshape_1d(ctx, o, ggml_nelements(o)), ggml_reshape_1d(ctx, lse, nh*n_q*ns), 0);
+                }
+                if (ms_test_slot13_walker) {
+                    // Reproduce the INKPREFILL walker (src/llama-graph.cpp:10005-10022): slot 13 must already be
+                    // non-zero on every MS node (S in 2..8), the walker must skip it, and streams must survive intact.
+                    GGML_ASSERT(o->op_params[GGML_INK_SJ_D128_PARAM] != 0);
+                    GGML_ASSERT(o->op_params[GGML_INK_SJ_D128_PARAM] != GGML_INK_SJ_D128_MAGIC);
+                    std::vector<ggml_tensor *> todo = { out };
+                    for (int step = 0; !todo.empty() && step < 64; ++step) {
+                        ggml_tensor * t = todo.back();
+                        todo.pop_back();
+                        if (!t) {
+                            continue;
+                        }
+                        if (t->op == GGML_OP_FLASH_ATTN_EXT) {
+                            if (t->src[6] != nullptr && t->src[0] != nullptr && t->src[0]->ne[3] == 1 &&
+                                    ggml_flash_attn_ext_get_sj_kvarn_streams(t, nullptr, 0) == 0 &&
+                                    t->op_params[GGML_INK_SJ_D128_PARAM] == 0) {
+                                ggml_flash_attn_ext_set_ink_sj_d128(t);
+                            }
+                        } else if (t->op == GGML_OP_CONCAT) {
+                            todo.push_back(t->src[0]);
+                            todo.push_back(t->src[1]);
+                        } else if (step < 16) {
+                            todo.push_back(t->src[0]);
+                        }
+                    }
+                    int32_t got[GGML_SJKVARN_MAX_STREAMS] = {};
+                    const int32_t got_ns = ggml_flash_attn_ext_get_sj_kvarn_streams(o, got, GGML_SJKVARN_MAX_STREAMS);
+                    GGML_ASSERT(got_ns == ns);
+                    for (int64_t s = 0; s < ns; ++s) {
+                        GGML_ASSERT(got[s] == n_kv_arr[s]);
+                    }
                 }
             } else if (ns > 0) {
                 // per-stream nodes over views, exactly as llm_graph_context::build_attn_mha splits a multi-stream cache
@@ -15933,17 +15982,23 @@ static void add_sj_kvarn_ms_cases(std::vector<std::unique_ptr<test_case>> & case
                       ggml_type body_type = GGML_TYPE_F32, int bk = 4, int bv = 4,
                       int64_t S_sink = 128, int mask_mode = 0, int compact_bound = 0,
                       bool attn_options = false, bool sinks_only = false, bool mask_bits = false,
-                      bool inksj = false, int64_t far_gap = 0, uint32_t row_groups = 0) {
+                      bool inksj = false, int64_t far_gap = 0, uint32_t row_groups = 0,
+                      bool exact_w = false, int64_t explicit_w = 0, int64_t keep_ring = 0,
+                      bool test_slot13 = false) {
         auto * t = new test_flash_attn_ext_sj_kvarn(n_q, nh, hkv, n_groups, n_ring, false, attn_options,
             st, S_sink, f16_sink, body_type, bk, bv, rot, ns, mask_mode, 0, compact_bound);
-        t->ms_single     = true;
-        t->lse_out       = lse;
-        t->ms_n_kv       = std::move(n_kv_list);
-        t->sinks_only    = sinks_only;
-        t->mask_bits     = mask_bits;
-        t->inksj         = inksj;
-        t->far_gap       = far_gap;
-        t->ms_row_groups = row_groups;
+        t->ms_single             = true;
+        t->lse_out               = lse;
+        t->ms_n_kv               = std::move(n_kv_list);
+        t->sinks_only            = sinks_only;
+        t->mask_bits             = mask_bits;
+        t->inksj                 = inksj;
+        t->far_gap               = far_gap;
+        t->ms_row_groups         = row_groups;
+        t->ms_exact_w            = exact_w;
+        t->ms_explicit_w         = explicit_w;
+        t->ms_keep_ring          = keep_ring;
+        t->ms_test_slot13_walker = test_slot13;
         cases.emplace_back(t);
     };
 
@@ -15973,19 +16028,41 @@ static void add_sj_kvarn_ms_cases(std::vector<std::unique_ptr<test_case>> & case
             }
         }
     }
-    // Mixed stream lengths: scaled 100K/100K/50K/3K (4096/4096/2048/192), non-multiple-of-128 (192, 320), min 64.
+    // Mixed stream lengths: scaled 100K/100K/50K/3K (4096/4096/2048/192), non-multiple-of-128 with real sealed bodies
+    // (keep_ring=64 -> 320 has 1 body record, 448 has 2, 576 has 3; S=0 + 192 has 1 body record + 64-tok partial tail),
+    // W not a multiple of 256 (W=320, 448, 576), min 64, and slot-13 walker survival.
     for (int rot : {0, 1}) {
         for (bool lse : {false, true}) {
             add_ms(1, 24, 4, 29, 300, GGML_TYPE_TQ6_0, true, rot, 4, lse, {4096, 4096, 2048, 192});
         }
     }
-    add_ms(1, 24, 4, 29, 300, GGML_TYPE_TQ6_0, true, 1, 4, true, {4096, 2048, 320, 64});
+    add_ms(1, 24, 4, 29, 300, GGML_TYPE_TQ6_0, true, 1, 4, true, {4096, 2048, 320, 64},
+           GGML_TYPE_F32, 4, 4, 128, 0, 0, false, false, false, false, 0, 0, false, 0, 64);
     add_ms(1, 24, 4, 29, 300, GGML_TYPE_F16,  false, 0, 2, true, {4096, 64});
     add_ms(1, 24, 4, 29, 300, GGML_TYPE_Q8_0, false, 0, 2, true, {4096, 64});
     add_ms(1, 24, 4,  1, 128, GGML_TYPE_TQ6_0, true, 1, 2, true, {256, 64});
     add_ms(1, 24, 4,  1, 128, GGML_TYPE_TQ6_0, true, 1, 2, true, {64, 64}); // gridDim.y == 1 (single-block LSE + rot)
     add_ms(1, 24, 4, 29, 300, GGML_TYPE_TQ6_0, true, 1, 4, true, {4096, 4096, 2048, 192},
            GGML_TYPE_F32, 4, 4, 128, 0, 0, false, false, false, true, 11);
+    // W not a multiple of 256 (streams multiple of 256: runs on GPU for BOTH MS=0 fallback and MS=1, exact positions):
+    add_ms(1, 24, 4,  4, 300, GGML_TYPE_TQ6_0, true, 0, 2, true, {256, 256},
+           GGML_TYPE_F32, 4, 4, 128, 0, 0, false, false, false, false, 0, 0, false, 320, 64);
+    add_ms(1, 24, 4,  4, 300, GGML_TYPE_TQ6_0, true, 1, 2, true, {256, 256},
+           GGML_TYPE_F32, 4, 4, 128, 0, 0, false, false, false, false, 0, 0, false, 320, 64);
+    add_ms(1, 24, 4,  4, 300, GGML_TYPE_TQ6_0, true, 1, 4, true, {512, 256, 256, 512},
+           GGML_TYPE_F32, 4, 4, 128, 0, 0, false, false, false, false, 0, 0, false, 576, 64);
+    // W not a multiple of 256 + non-128-multiple stream lengths WITH real sealed body records (partial-group tail):
+    add_ms(1, 24, 4,  6, 300, GGML_TYPE_TQ6_0, true,  1, 2, true, {448, 320},
+           GGML_TYPE_F32, 4, 4, 128, 0, 0, false, false, false, false, 0, 0, true, 0, 64);
+    add_ms(1, 24, 4,  6, 300, GGML_TYPE_F16,  false,  0, 4, true, {576, 448, 320, 192},
+           GGML_TYPE_F32, 4, 4,   0, 0, 0, false, false, false, false, 0, 0, true, 0, 64); // S=0 -> 192 has 1 body + 64 tail
+    add_ms(1, 24, 4,  6, 300, GGML_TYPE_TQ6_0, true,  1, 2, true, {320, 64},
+           GGML_TYPE_F32, 4, 4, 128, 0, 0, false, false, false, false, 0, 0, true, 0, 64);
+    // Slot-13 collision tests (INKPREFILL walker must not corrupt MS op_params[13] for S in {2, 3, 4, 8}):
+    for (int ns : {2, 3, 4, 8}) {
+        add_ms(1, 24, 4, 6, 300, GGML_TYPE_TQ6_0, true, 1, ns, true, {},
+               GGML_TYPE_F32, 4, 4, 128, 0, 0, false, false, false, true, 0, 0, false, 0, 0, true);
+    }
 
     // Guard parity decline cases (each must fall back cleanly and match CPU reference):
     add_ms(1, 24, 4, 6, 300, GGML_TYPE_TQ6_0, true,  0, 2, false, {}, GGML_TYPE_TURBO4_0);                 // Guard 2: TURBO4 body
@@ -16018,10 +16095,22 @@ static void add_sj_kvarn_ms_cases(std::vector<std::unique_ptr<test_case>> & case
     }
     add_ms(2, 24, 4, 12, 300, GGML_TYPE_F16,  false, 0, 2, false);
     add_ms(3, 24, 4, 12, 300, GGML_TYPE_Q8_0, false, 0, 2, true);
-    add_ms(5, 24, 4, 29, 300, GGML_TYPE_TQ6_0, true, 1, 4, true, {4096, 2048, 320, 64});
+    add_ms(5, 24, 4, 29, 300, GGML_TYPE_TQ6_0, true, 1, 4, true, {4096, 2048, 320, 64},
+           GGML_TYPE_F32, 4, 4, 128, 0, 0, false, false, false, false, 0, 0, false, 0, 64);
     add_ms(5, 24, 4, 12, 300, GGML_TYPE_TQ6_0, true, 1, 8, true);
     add_ms(5, 24, 4,  1, 128, GGML_TYPE_TQ6_0, true, 1, 2, true, {64, 64}); // gridDim.y == 1 (single-block LSE + rot)
     add_ms(8, 24, 4, 29, 300, GGML_TYPE_Q8_0, false, 0, 4, true, {4096, 4096, 2048, 192});
+    // C2 W not a multiple of 256 & non-128-multiple stream lengths WITH real sealed bodies + slot-13 walker:
+    for (int64_t n_q : {2, 5, 8}) {
+        add_ms(n_q, 24, 4, 4, 300, GGML_TYPE_TQ6_0, true, 1, 2, true, {256, 256},
+               GGML_TYPE_F32, 4, 4, 128, 0, 0, false, false, false, false, 0, 0, false, 320, 64);
+        add_ms(n_q, 24, 4, 6, 300, GGML_TYPE_TQ6_0, true, 1, 2, true, {448, 320},
+               GGML_TYPE_F32, 4, 4, 128, 0, 0, false, false, false, false, 0, 0, true, 0, 64);
+    }
+    add_ms(5, 24, 4, 6, 300, GGML_TYPE_F16, false, 0, 4, true, {576, 448, 320, 192},
+           GGML_TYPE_F32, 4, 4, 0, 0, 0, false, false, false, false, 0, 0, true, 0, 64);
+    add_ms(5, 24, 4, 6, 300, GGML_TYPE_TQ6_0, true, 1, 4, true, {},
+           GGML_TYPE_F32, 4, 4, 128, 0, 0, false, false, false, true, 0, 0, false, 0, 0, true);
     // C2 decline: n_q = 9 (> 8)
     add_ms(9, 24, 4, 12, 300, GGML_TYPE_TQ6_0, true, 1, 2, false);
     add_ms(9, 24, 4, 12, 300, GGML_TYPE_TQ6_0, true, 1, 4, true);
@@ -30079,6 +30168,332 @@ static int run_nk_pf_mm_check() {
     return fails ? 1 : 0;
 }
 
+// Standalone guard-parity, W-padding, and slot-13 collision self-test for multi-stream SJ-KVaRN 4/4
+// (C1: GGML_SJKVARN_MS=1 at n_q=1; C2: GGML_SJKVARN_MSF=1 at n_q=2..8).
+// Invoked via GGML_TEST_SJKVARN_MS_GUARDS=1 test-backend-ops (single-threaded; safe for setenv/unsetenv).
+static int run_sjkvarn_ms_guards_check() {
+    auto set_env = [](const char * k, const char * v) {
+#ifdef _WIN32
+        _putenv_s(k, v ? v : "");
+#else
+        if (v != nullptr) {
+            setenv(k, v, 1);
+        } else {
+            unsetenv(k);
+        }
+#endif
+    };
+
+    const char * all_envs[] = {
+        "GGML_SJKVARN_MS",
+        "GGML_SJKVARN_MSF",
+        "GGML_SJKVARN_NO_DIRECT",
+        "GGML_SJKVARN_V16",
+        "GGML_SJKVARN_W8",
+        "GGML_SJKVARN_COMPACT",
+        "GGML_SJKVARN_COMPACT_OCC",
+        "GGML_SJKVARN_COMPACT_W78",
+        "GGML_SJKVARN_COMPACT8W",
+        "GGML_SJKVARN_KQX",
+        "GGML_SJKVARN_COMPACT16",
+        "GGML_SJKVARN_ROWSPLIT",
+        "GGML_SJKVARN_MU_SPLIT",
+        "GGML_SJKVARN_DIRECT_VERIFY",
+        "GGML_SJKVARN_STREAM_PV16",
+        "GGML_SJKVARN_STREAM_I8QK",
+        "GGML_SJKVARN_DIRECT_KW8",
+        "GGML_SJKVARN_DIRECT_NSTAGE",
+        "GGML_SJKVARN_DIRECT_STREAM_MAX",
+        "GGML_SJKVARN_DIRECT_STABLE",
+        "GGML_SJKVARN_TILE_SKIP",
+        "GGML_SJKVARN_LIVE_STRIPS",
+        "GGML_SJKVARN_LIVE_RECORDS",
+        "GGML_CUDA_SJ_FILL",
+        "GGML_SJKVARN_FAST",
+        "GGML_SJKVARN_FAST_MIN_NQ",
+        "GGML_SJKVARN_FUSED_ROT_SEPARATE",
+    };
+    auto clear_envs = [&]() {
+        for (const char * k : all_envs) {
+            set_env(k, nullptr);
+        }
+    };
+    clear_envs();
+
+    ggml_backend_load_all();
+    ggml_backend_dev_t dev_gpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+    ggml_backend_dev_t dev_cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    if (!dev_gpu || !dev_cpu) {
+        fprintf(stderr, "sjkvarn_ms_guards: missing GPU or CPU backend\n");
+        return 1;
+    }
+    ggml_backend_t be_gpu = ggml_backend_dev_init(dev_gpu, nullptr);
+    ggml_backend_t be_cpu = ggml_backend_dev_init(dev_cpu, nullptr);
+    if (!be_gpu || !be_cpu) {
+        fprintf(stderr, "sjkvarn_ms_guards: failed to init backends\n");
+        return 1;
+    }
+
+    int passed = 0;
+    int fails  = 0;
+    auto check = [&](bool cond, const char * name) {
+        if (cond) {
+            ++passed;
+        } else {
+            ++fails;
+            printf("sjkvarn_ms_guards FAIL: %s\n", name);
+        }
+    };
+
+    auto make_fa_ctx = [](test_flash_attn_ext_sj_kvarn & tc, ggml_context * & ctx_out) -> ggml_tensor * {
+        ggml_init_params ip = { ggml_tensor_overhead() * 128 + ggml_graph_overhead(), nullptr, true };
+        ctx_out = ggml_init(ip);
+        ggml_tensor * out = tc.build_graph(ctx_out);
+        ggml_cgraph * gf  = ggml_new_graph(ctx_out);
+        ggml_build_forward_expand(gf, out);
+        for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+            ggml_tensor * n = ggml_graph_node(gf, i);
+            if (n->op == GGML_OP_FLASH_ATTN_EXT) {
+                return n;
+            }
+        }
+        return nullptr;
+    };
+
+    auto eval_case = [&](test_flash_attn_ext_sj_kvarn & tc, const char * tag) -> bool {
+        ggml_init_params ip = { ggml_tensor_overhead() * 128 + ggml_graph_overhead(), nullptr, true };
+        ggml_context * ctx_g = ggml_init(ip);
+        ggml_context * ctx_c = ggml_init(ip);
+        ggml_tensor * out_g = tc.build_graph(ctx_g);
+        ggml_tensor * out_c = tc.build_graph(ctx_c);
+        ggml_cgraph * gf_g = ggml_new_graph(ctx_g);
+        ggml_cgraph * gf_c = ggml_new_graph(ctx_c);
+        ggml_build_forward_expand(gf_g, out_g);
+        ggml_build_forward_expand(gf_c, out_c);
+        ggml_backend_buffer_t buf_g = ggml_backend_alloc_ctx_tensors(ctx_g, be_gpu);
+        ggml_backend_buffer_t buf_c = ggml_backend_alloc_ctx_tensors(ctx_c, be_cpu);
+        tc.initialize_tensors(ctx_c);
+        for (ggml_tensor * tc_t = ggml_get_first_tensor(ctx_c), * tg_t = ggml_get_first_tensor(ctx_g);
+             tc_t != nullptr && tg_t != nullptr;
+             tc_t = ggml_get_next_tensor(ctx_c, tc_t), tg_t = ggml_get_next_tensor(ctx_g, tg_t)) {
+            GGML_ASSERT(strcmp(tc_t->name, tg_t->name) == 0);
+            if (tc_t->view_src != nullptr || tc_t->op != GGML_OP_NONE) {
+                continue;
+            }
+            const size_t nb = ggml_nbytes(tc_t);
+            std::vector<uint8_t> tmp(nb);
+            ggml_backend_tensor_get(tc_t, tmp.data(), 0, nb);
+            ggml_backend_tensor_set(tg_t, tmp.data(), 0, nb);
+        }
+        const ggml_status sg = ggml_backend_graph_compute(be_gpu, gf_g);
+        const ggml_status sc = ggml_backend_graph_compute(be_cpu, gf_c);
+        bool ok = (sg == GGML_STATUS_SUCCESS && sc == GGML_STATUS_SUCCESS);
+        if (ok) {
+            const size_t n = (size_t) ggml_nelements(out_g);
+            std::vector<float> vg(n), vc(n);
+            ggml_backend_tensor_get(out_g, vg.data(), 0, n * sizeof(float));
+            ggml_backend_tensor_get(out_c, vc.data(), 0, n * sizeof(float));
+            for (size_t i = 0; i < n; ++i) {
+                if (std::isnan(vg[i]) || std::isnan(vc[i]) || std::isinf(vg[i]) != std::isinf(vc[i])) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) {
+                const double err = tc.err(vg.data(), vc.data(), n);
+                if (!(err <= tc.max_nmse_err())) {
+                    printf("sjkvarn_ms_guards %-38s FAIL (err=%.6g > %.6g)\n", tag, err, tc.max_nmse_err());
+                    ok = false;
+                }
+            } else {
+                printf("sjkvarn_ms_guards %-38s FAIL (NaN/Inf)\n", tag);
+            }
+        } else {
+            printf("sjkvarn_ms_guards %-38s FAIL (status gpu=%d cpu=%d)\n", tag, (int) sg, (int) sc);
+        }
+        ggml_backend_buffer_free(buf_g);
+        ggml_backend_buffer_free(buf_c);
+        ggml_free(ctx_g);
+        ggml_free(ctx_c);
+        return ok;
+    };
+
+    // Helper: run all 1-test-per-env decline checks against an MS-only node (non-256 streams, so fallback returns
+    // false -> supports_op(dev_gpu, fa_only) == true iff MS/MSF accepted) and a fallback-capable node (256-mult
+    // streams with W=320 not mult of 256 -> supports_op(dev_gpu, fa_fb) must remain true under every decline).
+    auto run_env_decline_matrix = [&](const char * lever_tag, const char * enable_env,
+                                      const char * stream_max_decline_val,
+                                      ggml_tensor * fa_only, ggml_tensor * fa_fb) {
+        const std::vector<std::pair<const char *, const char *>> decline_cases = {
+            { "GGML_SJKVARN_NO_DIRECT",         "1" },
+            { "GGML_SJKVARN_NO_DIRECT",         "0" }, // stock checks != nullptr
+            { "GGML_SJKVARN_V16",               "1" },
+            { "GGML_SJKVARN_V16",               "2" },
+            { "GGML_SJKVARN_W8",                "1" },
+            { "GGML_SJKVARN_W8",                "2" },
+            { "GGML_SJKVARN_COMPACT",           "1" },
+            { "GGML_SJKVARN_COMPACT",           "2" },
+            { "GGML_SJKVARN_COMPACT_OCC",       "1" },
+            { "GGML_SJKVARN_COMPACT_W78",       "1" },
+            { "GGML_SJKVARN_COMPACT8W",         "4" },
+            { "GGML_SJKVARN_KQX",               "1" },
+            { "GGML_SJKVARN_COMPACT16",         "1" },
+            { "GGML_SJKVARN_ROWSPLIT",          "1" },
+            { "GGML_SJKVARN_MU_SPLIT",          "1" },
+            { "GGML_SJKVARN_DIRECT_VERIFY",     "1" },
+            { "GGML_SJKVARN_STREAM_PV16",       "1" },
+            { "GGML_SJKVARN_STREAM_I8QK",       "1" },
+            { "GGML_SJKVARN_DIRECT_KW8",        "1" },
+            { "GGML_SJKVARN_DIRECT_KW8",        "0" }, // stock checks != nullptr
+            { "GGML_SJKVARN_DIRECT_NSTAGE",     "4" },
+            { "GGML_SJKVARN_DIRECT_STREAM_MAX", stream_max_decline_val },
+            { "GGML_SJKVARN_DIRECT_STABLE",     "1" },
+            { "GGML_SJKVARN_TILE_SKIP",         "1" },
+            { "GGML_SJKVARN_LIVE_STRIPS",       "1" },
+            { "GGML_SJKVARN_LIVE_RECORDS",      "1" },
+            { "GGML_CUDA_SJ_FILL",              "1" },
+        };
+        clear_envs();
+        set_env(enable_env, "1");
+        check(ggml_backend_dev_supports_op(dev_gpu, fa_only), (std::string(lever_tag) + " baseline engage").c_str());
+        for (const auto & kv : decline_cases) {
+            clear_envs();
+            set_env(enable_env, "1");
+            set_env(kv.first, kv.second);
+            const std::string label = std::string(lever_tag) + " decline " + kv.first + "=" + kv.second;
+            const bool declined_only = !ggml_backend_dev_supports_op(dev_gpu, fa_only);
+            const bool kept_fallback =  ggml_backend_dev_supports_op(dev_gpu, fa_fb);
+            check(declined_only && kept_fallback, label.c_str());
+        }
+        clear_envs();
+    };
+
+    auto run_mask_align_declines = [&](const char * lever_tag, const char * enable_env, ggml_tensor * fa_only) {
+        clear_envs();
+        set_env(enable_env, "1");
+        // 2-byte view_offs (not 16-byte aligned)
+        {
+            ggml_tensor m_bad = *fa_only->src[3];
+            m_bad.view_offs = sizeof(ggml_fp16_t);
+            ggml_tensor fa_bad = *fa_only;
+            fa_bad.src[3] = &m_bad;
+            check(!ggml_backend_dev_supports_op(dev_gpu, &fa_bad), (std::string(lever_tag) + " decline mask view_offs%16!=0").c_str());
+        }
+        // 2-byte data pointer (not 16-byte aligned)
+        {
+            ggml_tensor m_bad = *fa_only->src[3];
+            m_bad.data = (void *) (uintptr_t) 0x1002u;
+            ggml_tensor fa_bad = *fa_only;
+            fa_bad.src[3] = &m_bad;
+            check(!ggml_backend_dev_supports_op(dev_gpu, &fa_bad), (std::string(lever_tag) + " decline mask data%16!=0").c_str());
+        }
+        // nb[1] not a multiple of 16 bytes
+        {
+            ggml_tensor m_bad = *fa_only->src[3];
+            m_bad.nb[1] = (size_t) 450 * sizeof(ggml_fp16_t);
+            ggml_tensor fa_bad = *fa_only;
+            fa_bad.src[3] = &m_bad;
+            check(!ggml_backend_dev_supports_op(dev_gpu, &fa_bad), (std::string(lever_tag) + " decline mask nb1%16!=0").c_str());
+        }
+        clear_envs();
+    };
+
+    // --- C1 (GGML_SJKVARN_MS=1, n_q = 1) guard, W-padding, partial-tail body, and slot-13 checks ---
+    {
+        test_flash_attn_ext_sj_kvarn tc_only(1, 24, 4, 6, 300, false, false, GGML_TYPE_TQ6_0, 128, true, GGML_TYPE_F32, 4, 4, 1, 2);
+        tc_only.ms_single = true; tc_only.lse_out = true; tc_only.ms_n_kv = {448, 320}; tc_only.ms_exact_w = true; tc_only.ms_keep_ring = 64;
+
+        test_flash_attn_ext_sj_kvarn tc_fb(1, 24, 4, 4, 300, false, false, GGML_TYPE_TQ6_0, 128, true, GGML_TYPE_F32, 4, 4, 1, 2);
+        tc_fb.ms_single = true; tc_fb.lse_out = true; tc_fb.ms_n_kv = {256, 256}; tc_fb.ms_explicit_w = 320; tc_fb.ms_keep_ring = 64;
+
+        ggml_context * ctx_only = nullptr;
+        ggml_context * ctx_fb   = nullptr;
+        ggml_tensor  * fa_only  = make_fa_ctx(tc_only, ctx_only);
+        ggml_tensor  * fa_fb    = make_fa_ctx(tc_fb,   ctx_fb);
+        check(fa_only != nullptr && fa_fb != nullptr, "C1 build test nodes");
+
+        // MS=0: W=320 with 256-mult streams stays on GPU (no CPU fallback, no assert); W=448 with non-256 streams reports unsupported cleanly.
+        clear_envs();
+        check(!ggml_backend_dev_supports_op(dev_gpu, fa_only), "C1 MS=0 non-256 stream unsupported cleanly");
+        check( ggml_backend_dev_supports_op(dev_gpu, fa_fb),   "C1 MS=0 W=320 stays on GPU fallback");
+        check(eval_case(tc_fb, "C1 MS=0 W=320 fallback compute"), "C1 MS=0 W=320 fallback compute");
+
+        // MS=1: both W=448 (with real body records + partial-group tail) and W=320 execute and match CPU.
+        set_env("GGML_SJKVARN_MS", "1");
+        check(eval_case(tc_only, "C1 MS=1 W=448 body+tail compute"), "C1 MS=1 W=448 body+tail compute");
+        check(eval_case(tc_fb,   "C1 MS=1 W=320 compute"),           "C1 MS=1 W=320 compute");
+
+        run_env_decline_matrix("C1", "GGML_SJKVARN_MS", "0", fa_only, fa_fb);
+        run_mask_align_declines("C1", "GGML_SJKVARN_MS", fa_only);
+
+        // Slot-13 collision check across S in {2, 3, 4, 8}
+        set_env("GGML_SJKVARN_MS", "1");
+        for (int ns : {2, 3, 4, 8}) {
+            test_flash_attn_ext_sj_kvarn tc_s13(1, 24, 4, 6, 300, false, false, GGML_TYPE_TQ6_0, 128, true, GGML_TYPE_F32, 4, 4, 1, ns);
+            tc_s13.ms_single = true; tc_s13.lse_out = true; tc_s13.inksj = true; tc_s13.ms_test_slot13_walker = true;
+            const std::string tag = "C1 slot13 walker S=" + std::to_string(ns);
+            check(eval_case(tc_s13, tag.c_str()), tag.c_str());
+        }
+
+        ggml_free(ctx_only);
+        ggml_free(ctx_fb);
+    }
+
+    // --- C2 (GGML_SJKVARN_MSF=1, n_q = 5) guard, FAST parity, W-padding, and partial-tail body checks ---
+    {
+        test_flash_attn_ext_sj_kvarn tc_only(5, 24, 4, 6, 300, false, false, GGML_TYPE_TQ6_0, 128, true, GGML_TYPE_F32, 4, 4, 1, 2);
+        tc_only.ms_single = true; tc_only.lse_out = true; tc_only.ms_n_kv = {448, 320}; tc_only.ms_exact_w = true; tc_only.ms_keep_ring = 64;
+
+        test_flash_attn_ext_sj_kvarn tc_fb(5, 24, 4, 4, 300, false, false, GGML_TYPE_TQ6_0, 128, true, GGML_TYPE_F32, 4, 4, 1, 2);
+        tc_fb.ms_single = true; tc_fb.lse_out = true; tc_fb.ms_n_kv = {256, 256}; tc_fb.ms_explicit_w = 320; tc_fb.ms_keep_ring = 64;
+
+        ggml_context * ctx_only = nullptr;
+        ggml_context * ctx_fb   = nullptr;
+        ggml_tensor  * fa_only  = make_fa_ctx(tc_only, ctx_only);
+        ggml_tensor  * fa_fb    = make_fa_ctx(tc_fb,   ctx_fb);
+        check(fa_only != nullptr && fa_fb != nullptr, "C2 build test nodes");
+
+        clear_envs();
+        check(!ggml_backend_dev_supports_op(dev_gpu, fa_only), "C2 MSF=0 non-256 stream unsupported cleanly");
+        check( ggml_backend_dev_supports_op(dev_gpu, fa_fb),   "C2 MSF=0 W=320 stays on GPU fallback");
+        check(eval_case(tc_fb, "C2 MSF=0 W=320 fallback compute"), "C2 MSF=0 W=320 fallback compute");
+
+        set_env("GGML_SJKVARN_MSF", "1");
+        check(eval_case(tc_only, "C2 MSF=1 W=448 body+tail compute"), "C2 MSF=1 W=448 body+tail compute");
+        check(eval_case(tc_fb,   "C2 MSF=1 W=320 compute"),           "C2 MSF=1 W=320 compute");
+
+        // GGML_SJKVARN_FAST exact stock parity: 0/2/3 decline; unset/1/4/-1 engage mode 1; FAST_MIN_NQ=6 declines at n_q=5.
+        const std::vector<std::pair<const char *, bool>> fast_cases = {
+            { "0", false }, { "2", false }, { "3", false },
+            { "1", true  }, { "4", true  }, { "-1", true },
+        };
+        for (const auto & kv : fast_cases) {
+            clear_envs();
+            set_env("GGML_SJKVARN_MSF", "1");
+            set_env("GGML_SJKVARN_FAST", kv.first);
+            const bool sup = ggml_backend_dev_supports_op(dev_gpu, fa_only);
+            const std::string tag = std::string("C2 GGML_SJKVARN_FAST=") + kv.first;
+            check(sup == kv.second, tag.c_str());
+        }
+        clear_envs();
+        set_env("GGML_SJKVARN_MSF", "1");
+        set_env("GGML_SJKVARN_FAST_MIN_NQ", "6");
+        check(!ggml_backend_dev_supports_op(dev_gpu, fa_only), "C2 decline GGML_SJKVARN_FAST_MIN_NQ=6");
+
+        run_env_decline_matrix("C2", "GGML_SJKVARN_MSF", "4", fa_only, fa_fb);
+        run_mask_align_declines("C2", "GGML_SJKVARN_MSF", fa_only);
+
+        ggml_free(ctx_only);
+        ggml_free(ctx_fb);
+    }
+
+    clear_envs();
+    ggml_backend_free(be_gpu);
+    ggml_backend_free(be_cpu);
+    printf("sjkvarn_ms_guards summary: %d PASS, %d FAIL\n", passed, fails);
+    return fails ? 1 : 0;
+}
+
 int main(int argc, char ** argv) {
     // the expert-bank MUL_MAT_ID cases pass skipped (-1 / out-of-stack) ids without loading a bank model; the CUDA
     // backend zeroes their outputs only when told to (or when a hot-bank model is loaded)
@@ -30111,6 +30526,11 @@ int main(int argc, char ** argv) {
     if (const char * nk = getenv("GGML_TEST_NK_PF_MM")) {
         if (atoi(nk) != 0) {
             return run_nk_pf_mm_check();
+        }
+    }
+    if (const char * ms = getenv("GGML_TEST_SJKVARN_MS_GUARDS")) {
+        if (atoi(ms) != 0) {
+            return run_sjkvarn_ms_guards_check();
         }
     }
     test_mode mode = MODE_TEST;

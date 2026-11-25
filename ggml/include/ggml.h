@@ -2620,7 +2620,9 @@ extern "C" {
     // Multi-stream SJ-KVaRN (fork-only, S in [2..GGML_SJKVARN_MAX_STREAMS]): attaches per-stream attended
     // lengths n_kv_streams[0..n_streams-1] (each > 0, multiple of 64, <= n_kv_pad) to one FLASH_ATTN_EXT node
     // whose Q/K/V/mask/dst carry S on dim 3 and desc carries [desc_len, S]. Packed as 16-bit multiples of 64
-    // in op_params[9, 11, 13, 14] (leaves op_params[10] = 0 for LSE and op_params[12] untouched).
+    // interleaved across op_params[13, 9, 11, 14] (slots 13 and 9 are always non-zero for S >= 2, preventing
+    // D128/LSA overwrites; setter asserts all four slots are 0 before writing; leaves op_params[10] = 0 for
+    // LSE and op_params[12] untouched).
 #define GGML_SJKVARN_MAX_STREAMS 8
     GGML_API void ggml_flash_attn_ext_set_sj_kvarn_streams(
             struct ggml_tensor * a,
