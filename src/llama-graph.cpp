@@ -4656,6 +4656,42 @@ ggml_tensor * llm_graph_context::build_attn_turbo_v_out(
 
 static ggml_tensor * llm_graph_sj_wush_apply(ggml_context * ctx0, ggml_tensor * x, ggml_tensor * A); // EXPERIMENTAL WUSH-KV
 
+// LLAMA_VERIFY_RAGGED: does the device that holds K run the ragged attention node (the D2 form, GGML_CUDA_INKATTN_RAG)?
+// A probe node with the same sources and settings (not part of the graph), as llama_inkfa_device_ok. No buffer = the
+// memory-fit dry run: planned as the device run. A refused node would run on the CPU (ops.cpp reference), so the caller
+// builds one plain attention node per stream instead (row views of q and the mask, plane s of K/V).
+static bool llama_verify_ragged_dev_ok(ggml_context * ctx0, ggml_tensor * q, ggml_tensor * k, ggml_tensor * v,
+        ggml_tensor * mask, ggml_tensor * sinks, int64_t n_kv_max, float kq_scale, float max_bias, float softcap, bool lse,
+        uint32_t groups, int il) {
+    const ggml_tensor * ks = k->view_src ? k->view_src : k;
+    if (!ks->buffer) {
+        return true;
+    }
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(ks->buffer));
+    if (dev == nullptr || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+        return true; // a CPU cache: the CPU node is the planned run
+    }
+    ggml_tensor * fa = ggml_flash_attn_ext(ctx0, q, k, v, mask, kq_scale, max_bias, softcap);
+    ggml_flash_attn_ext_set_row_groups(fa, groups);
+    ggml_flash_attn_ext_add_sinks(fa, sinks);
+    ggml_flash_attn_ext_set_n_kv_max(fa, (int32_t) n_kv_max);
+    ggml_prec_set_acc(fa, GGML_PREC_F32);
+    if (lse) {
+        ggml_flash_attn_ext_set_lse(fa, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, q->ne[2], q->ne[1], 1));
+    }
+    const bool ok = ggml_backend_dev_supports_op(dev, fa);
+    if (!ok) {
+        static std::atomic<int> n_logged{0};
+        if (n_logged.fetch_add(1) == 0) {
+            LLAMA_LOG_WARN("[VERIFY-RAGGED] %s refuses the ragged attention node (layer %d: K %s/V %s, mask %s ne2 %lld, n_kv_max "
+                    "%lld, lse %d): one attention node per stream instead (logged once)\n", ggml_backend_dev_name(dev), il,
+                    ggml_type_name(k->type), ggml_type_name(v->type), ggml_type_name(mask->type), (long long) mask->ne[2],
+                    (long long) n_kv_max, (int) lse);
+        }
+    }
+    return ok;
+}
+
 ggml_tensor * llm_graph_context::build_attn_mha(
          ggml_tensor * q,
          ggml_tensor * k,
@@ -4817,20 +4853,62 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             GGML_ASSERT(kq_mask->ne[0] >= (k->ne[1] + 31)/32);
         }
 
+        const float max_bias = hparams.f_max_alibi_bias;
+        const float softcap  = hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f;
+        GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);
+        // LLAMA_VERIFY_RAGGED: the D2 node when the device takes it, else one plain node per stream (never the CPU)
+        const uint32_t rag_groups = ragged ? llama_verify_ragged_row_groups(ubatch.data->seq_rows) : 0;
+        const bool rag_split = ragged && sj_kvarn_pending.body == nullptr && fa_sel_rows == nullptr &&
+            !llama_verify_ragged_dev_ok(ctx0, q, k, v, kq_mask, sinks, n_kv_max, kq_scale, max_bias, softcap, lsa_lse_req,
+                    rag_groups, il);
+        ggml_tensor * fa_node = nullptr;
+        if (rag_split) {
+            GGML_ASSERT(lsa_fa_sel == nullptr && lsa_spec_sel == nullptr);
+            ggml_tensor * out = nullptr;
+            ggml_tensor * lse_all = nullptr;
+            for (int64_t s = 0; s < n_stream; ++s) {
+                const int64_t r0 = ubatch.set_first((uint32_t) s);
+                const int64_t nr = ubatch.set_rows((uint32_t) s);
+                ggml_tensor * q_s = ggml_view_4d(ctx0, q, q->ne[0], nr, q->ne[2], 1, q->nb[1], q->nb[2], q->nb[3], r0*q->nb[1]);
+                ggml_tensor * k_s = ggml_view_4d(ctx0, k, k->ne[0], k->ne[1], k->ne[2], 1, k->nb[1], k->nb[2], k->nb[3], s*k->nb[3]);
+                ggml_tensor * v_s = ggml_view_4d(ctx0, v, v->ne[0], v->ne[1], v->ne[2], 1, v->nb[1], v->nb[2], v->nb[3], s*v->nb[3]);
+                ggml_tensor * m_s = ggml_view_4d(ctx0, kq_mask, kq_mask->ne[0], nr, kq_mask->ne[2], 1,
+                        kq_mask->nb[1], kq_mask->nb[2], kq_mask->nb[3], r0*kq_mask->nb[1]);
+                if (!ggml_is_contiguous(m_s)) {
+                    m_s = ggml_cont(ctx0, m_s);
+                }
+                ggml_tensor * c = ggml_flash_attn_ext(ctx0, q_s, k_s, v_s, m_s, kq_scale, max_bias, softcap);
+                res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN, c, il});
+                ggml_flash_attn_ext_add_sinks(c, sinks);
+                ggml_flash_attn_ext_set_n_kv_max(c, static_cast<int32_t>(n_kv_max));
+                ggml_prec_set_acc(c, GGML_PREC_F32);
+                if (lsa_lse_req) {
+                    ggml_tensor * lse_s = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, q_s->ne[2], nr, 1);
+                    ggml_format_name(lse_s, "lsa_lse-%d-s%d", il, (int) s);
+                    ggml_flash_attn_ext_set_lse(c, lse_s);
+                    lse_all = lse_all ? ggml_concat(ctx0, lse_all, lse_s, 1) : lse_s;
+                }
+                ggml_build_forward_expand(gf, c); // the LSE is written through src[9]: run the node before its readers
+                out = out ? ggml_concat(ctx0, out, c, 2) : c;
+            }
+            cur = out;
+            if (lsa_lse_req) {
+                lsa_lse = lse_all;
+            }
+            lsa_lse_req = false;
+        } else {
         if (kv_rows) {
             // kv_rows: src[9] here (upstream uses src[5], taken by SJ-KVaRN)
-            cur = ggml_flash_attn_ext_rows(ctx0, q, k, v, kq_mask, kv_rows, kq_scale, hparams.f_max_alibi_bias,
-                                           hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
+            cur = ggml_flash_attn_ext_rows(ctx0, q, k, v, kq_mask, kv_rows, kq_scale, max_bias, softcap);
         } else {
-            cur = ggml_flash_attn_ext(ctx0, q, k, v, kq_mask, kq_scale, hparams.f_max_alibi_bias,
-                                      hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
+            cur = ggml_flash_attn_ext(ctx0, q, k, v, kq_mask, kq_scale, max_bias, softcap);
         }
         res->add_fused_node({kv_rows ? LLM_FUSED_OP_FLASH_ATTN_KV_ROWS : LLM_FUSED_OP_FLASH_ATTN, cur, il});
-        ggml_tensor * fa_node = cur; // the pick below attaches after the SJ-KVaRN record pool (src[6]/src[7])
+        fa_node = cur; // the pick below attaches after the SJ-KVaRN record pool (src[6]/src[7])
         if (ragged) {
             // the D2 node form (GGML_CUDA_INKATTN_RAG): Q [d, T, H, 1], K/V [d, n_kv, Hkv, S], mask [n_kv, T, *, 1]
-            ggml_flash_attn_ext_set_row_groups(cur, llama_verify_ragged_row_groups(ubatch.data->seq_rows));
-        } // the pick below attaches after the SJ-KVaRN record pool (src[6]/src[7])
+            ggml_flash_attn_ext_set_row_groups(cur, rag_groups);
+        }
 
         ggml_flash_attn_ext_add_sinks(cur, sinks);
         if (fa_sel_rows != nullptr) {
@@ -4838,7 +4916,6 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             cur->src[8] = fa_sel_rows;
             fa_sel_rows = nullptr;
         }
-        GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);
         ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(n_kv_max));
         ggml_prec_set_acc(cur, GGML_PREC_F32);
         if (lsa_lse_req) { // LLAMA_LSA_COMP=2 (opt-in): row log-sum-exp output (plain and SJ-KVaRN FA)
@@ -4847,6 +4924,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             ggml_flash_attn_ext_set_lse(cur, lsa_lse);
         }
         lsa_lse_req = false;
+        }
 
         // SJ-KVaRN: attach the sealed record pool + region descriptor; Q/K/V are Hadamard-rotated, so un-rotate the output
         const bool is_sj_kvarn_attn = sj_kvarn_pending.body != nullptr;
