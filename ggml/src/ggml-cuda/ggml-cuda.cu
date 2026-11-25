@@ -16743,6 +16743,13 @@ static void ggml_cuda_shexp_side_plan(const ggml_cgraph * g, std::vector<ggml_cu
                 break;
             }
         }
+        if (D->ne[1] > 16) {
+            static bool logged_prompt = false;
+            if (!logged_prompt) {
+                logged_prompt = true;
+                GGML_LOG_INFO("%s: [BC-252] side-stream shared-expert run at %lld rows (%s)\n", __func__, (long long) D->ne[1], D->name);
+            }
+        }
         runs.push_back(r);
     }
     if (ggml_cuda_qkv_side_enabled()) {
