@@ -26,16 +26,23 @@
 // - A file can therefore be left behind only inside the startup window before common_nv_p0_after_init(), by:
 //   SIGKILL, any other terminating signal that is not SIGINT/SIGTERM (SIGHUP, SIGQUIT, SIGUSR1/2, SIGALRM, ...),
 //   a fatal crash, a signal between the first rename and the handler install or in the brief execv handoff before
-//   main() re-arms the handler, a second signal landing inside the handler before its unlink, or an unlink
-//   permission failure. A .tmp file can be left by a signal before the rename.
-// - Per-process filenames keep sibling servers and router children independent: one process never removes a file
-//   belonging to a live sibling. A leftover file (or .tmp file) from a dead pid is detected and removed on the next
-//   SERVER start of the same executable name (llama-server, or `llama serve`), with or without the env; with the
-//   env unset a removed leftover also restarts once so the driver does not keep it. Only the server entry point
-//   runs this cleanup: other subcommands of the unified binary (bench, completion, perplexity, cli) share the
-//   executable name, neither clean up nor are protected, and run under a leftover profile until the next server
-//   start. Known gaps: a leftover whose pid was reused by a live process of the same user is kept; a live server
-//   in another pid namespace sharing $HOME looks dead.
+//   main() re-arms the handler, a second signal landing inside the handler before its unlink, or any unlink error
+//   other than ENOENT (EACCES, EPERM, EROFS, EIO, ...). A .tmp file can be left by a signal before the rename.
+// - Per-process filenames keep sibling servers and router children independent: a process does not remove a file
+//   whose pid it sees as a live process. A leftover file (or .tmp file) from a pid it sees as dead is removed only
+//   by the next SERVER start of a build that contains this change (llama-server, or `llama serve`, of the same
+//   executable name), with or without the env. With the env unset, a removed leftover .json file prints one log
+//   line and restarts once so the driver does not keep it; a .tmp-only leftover is removed silently, with no log
+//   line and no restart. Until such a server starts, every process of that executable name runs under the
+//   leftover profile and does not remove it: llama-server binaries from other builds without this change (the
+//   base branch, release binaries, build bundles), and the other subcommands of the unified binary (e.g. bench,
+//   batched-bench, completion, perplexity, cli, fit-params, quantize), which share the executable name but never
+//   run the cleanup.
+// - Known gaps: a leftover whose pid was reused by a live process of the same user is kept; a live server in
+//   another pid namespace sharing $HOME looks dead; kill() returning EPERM is treated as dead, so the file of a
+//   live server of another user sharing $HOME (e.g. sudo -E) is removed (lost tuning for that server, not a
+//   leftover); a restarted process that finds its own file present but not byte-exact (outside tampering)
+//   reports it as missing and leaves that file in place.
 // - With the env unset and no profile directory/files present, nothing is written or printed (three getenv, one
 //   readlink, one stat when ~/.nv/nvidia-application-profiles-rc.d does not exist).
 //
