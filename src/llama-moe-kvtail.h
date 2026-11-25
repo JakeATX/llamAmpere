@@ -241,3 +241,86 @@ static inline void llama_moe_kvtail_revive(L & lru, int32_t s) {
     lru.list_of[s] = 0;
     lru.n_dead--;
 }
+
+// ---- fork (ING-S1c item 1, LLAMA_MOE_KVTAIL_HEADROOM=1): pure planning of a pre-armed tail (kvtail_prearm) ----
+
+// Offsets of the tensors of one buffer laid out as the default allocator lays them out: in order, each at the running
+// offset, padded to `align`. alloc_size[i] = 0 marks a tensor that takes no room (a view): offset left at 0.
+// false: the total is past max_size (the allocator would split it into several buffers: no single offset space).
+static inline bool llama_moe_kvtail_plan_offsets(const std::vector<size_t> & alloc_size, size_t align, size_t max_size,
+                                                 std::vector<size_t> & off, size_t * total = nullptr) {
+    off.assign(alloc_size.size(), 0);
+    size_t o = 0;
+    for (size_t i = 0; i < alloc_size.size(); ++i) {
+        if (alloc_size[i] == 0) {
+            continue;
+        }
+        off[i] = o;
+        o += align > 0 ? (alloc_size[i] + align - 1)/align*align : alloc_size[i];
+    }
+    if (total) {
+        *total = o;
+    }
+    return o <= max_size;
+}
+
+// The slot count a group gets from its share of a cache of `bytes`, as the cache's resize() counts it: the largest n in
+// [min(n_min, n_slots), n_slots] whose bank bytes fit share = bytes * group_all / all_bytes (group_bytes(n) grows with n).
+template <typename F>
+static inline int32_t llama_moe_kvtail_count_slots(size_t bytes, size_t all_bytes, int32_t n_min, int32_t n_slots, F group_bytes) {
+    if (n_slots <= 0 || all_bytes == 0) {
+        return 0;
+    }
+    const size_t budget = (size_t) ((double) bytes*group_bytes(n_slots)/all_bytes);
+    int32_t n = std::min(n_slots, n_min);
+    while (n < n_slots && group_bytes(n + 1) <= budget) {
+        n++;
+    }
+    return n;
+}
+
+// Before the slots [n_live, n_slots) are retired: the n_live best filled slots by `score` (lower = keep, as resize()
+// keeps the experts victim() would take last) end up in [0, n_live). A kept expert above n_live moves into a slot below
+// it that holds a dropped expert or none (map change only: the caller uploads nothing, the banks are not allocated yet
+// and the resume uploads what key_of says). The moved-from slot is left empty in its list (the retire takes it out).
+// Returns the experts moved. L: as llama_moe_kvtail_retire, plus move(slot, class).
+template <typename L>
+static inline int32_t llama_moe_kvtail_keep_best(L & lru, int32_t n_live, int32_t n_slots, const std::vector<double> & score) {
+    std::vector<std::pair<double, int32_t>> f; // (score, slot)
+    for (int32_t s = 0; s < n_slots; ++s) {
+        if (lru.key_of[s] >= 0 && lru.list_of[s] >= 0) {
+            f.push_back({ score[s], s });
+        }
+    }
+    std::sort(f.begin(), f.end());
+    std::vector<char> keep(n_slots, 0);
+    for (size_t k = 0; k < f.size() && (int32_t) k < n_live; ++k) {
+        keep[f[k].second] = 1;
+    }
+    std::vector<int32_t> donor; // slots below n_live whose expert is not kept (or empty), lowest first
+    for (int32_t s = 0; s < n_live && s < n_slots; ++s) {
+        if (!keep[s] && lru.list_of[s] >= 0) {
+            donor.push_back(s);
+        }
+    }
+    int32_t moved = 0;
+    size_t  di    = 0;
+    for (int32_t s = n_live; s < n_slots; ++s) {
+        if (!keep[s] || di >= donor.size()) {
+            continue;
+        }
+        const int32_t v   = donor[di++];
+        const int32_t old = lru.key_of[v];
+        if (old >= 0) {
+            lru.slot_map[lru.key_layer(old)][lru.key_expert(old)] = lru.empty;
+            lru.n_filled--;
+        }
+        const int32_t key = lru.key_of[s];
+        lru.key_of[v] = key;
+        lru.slot_map[lru.key_layer(key)][lru.key_expert(key)] = v;
+        lru.move(v, lru.list_of[s]);
+        lru.key_of[s] = -1; // n_filled unchanged: the expert moved
+        moved++;
+    }
+    return moved;
+}

@@ -6866,7 +6866,8 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
                         moe_cache->size()/1048576.0, free/1048576.0, sched_reserve_tokens);
             }
         }
-        ink_loan_grown = grown;
+        ink_loan_grown   = grown;
+        ink_loan_regrown = false; // fork (ING-S1c): a refill sizes the loan itself
         const double ms = (ggml_time_us() - t0)/1000.0;
         ink_loan_refill_ms = ink_loan_refill_ms > 0 ? 0.5*(ink_loan_refill_ms + ms) : ms;
         LLAMA_LOG_WARN("%s: [INKSTREAM] MoE cache refilled in %.1f ms (bank alloc + copies %.1f ms%s)\n", __func__, ms, copy_ms,
@@ -7029,7 +7030,25 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
                         n_tokens, ink_loan_chunk_n, ink_loan_rows);
             }
         } else if (ink_loan_grown) {
-            ink_loan_shrink(loan_alone ? "prompt above the crossover, streamer off" : "shared slots");
+            // fork (ING-S1c item 4 rev2, LLAMA_MOE_KVTAIL_REGROW=1): a loan that came back by a REGROW take-again goes back
+            // the way it came: its tail slots retire down to the floor (unmap only, no suspend, no resize, no re-upload),
+            // so a long prompt after a cut pays no full cache rebuild. Anything short of the boot size: the old shrink.
+            if (ink_loan_regrown && moe_cache && !moe_cache->suspended() && moe_cache->kvtail_droppable() > 0) {
+                const size_t size0 = moe_cache->size();
+                const int64_t t0 = ggml_time_us();
+                moe_cache->kvtail_drop(size0 > ink_loan_boot ? size0 - ink_loan_boot : 0);
+                if (moe_cache->size() <= ink_loan_boot) {
+                    ink_loan_grown = false;
+                    ink_swa_set(false, "loan returned (REGROW tail)");
+                    sched_need_reserve = true;
+                    LLAMA_LOG_WARN("%s: [KVTAIL] REGROW give-back: %.0f -> %.0f MiB by retiring tail slots in %.1f ms (no re-upload)\n",
+                            __func__, size0/1048576.0, moe_cache->size()/1048576.0, (ggml_time_us() - t0)/1000.0);
+                }
+            }
+            ink_loan_regrown = false;
+            if (ink_loan_grown) {
+                ink_loan_shrink(loan_alone ? "prompt above the crossover, streamer off" : "shared slots");
+            }
         }
     }
     if (ink_armed && n_tokens > 32) {

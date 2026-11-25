@@ -331,9 +331,86 @@ static void test_give_back() {
     }
 }
 
+// fork (ING-S1c item 1): the pre-arm planning: offsets as the default allocator lays them out, the slot count of a share,
+// and the keep-best move (the hottest experts end below n_live, the retire then drops only colder ones)
+static void test_prearm_plan() {
+    {
+        std::vector<size_t> off;
+        size_t total = 0;
+        CHECK(llama_moe_kvtail_plan_offsets({ 1000, 0, 4096, 1 }, 512, 1 << 20, off, &total));
+        CHECK(off[0] == 0 && off[1] == 0 && off[2] == 1024 && off[3] == 1024 + 4096 && total == 1024 + 4096 + 512);
+        CHECK(!llama_moe_kvtail_plan_offsets({ 1000, 1000 }, 512, 1500, off));
+        CHECK(llama_moe_kvtail_plan_offsets({}, 512, 0, off) && off.empty());
+    }
+    {
+        // bank bytes of n slots: (n + pad) * slot bytes, padded to 256
+        auto gb = [](int32_t n) { return (size_t) ((n + 9)*2500 + 255)/256*256; };
+        const int32_t n_slots = 400;
+        const size_t  all     = gb(n_slots); // one group: its share is everything
+        CHECK(llama_moe_kvtail_count_slots(all, all, 8, n_slots, gb) == n_slots);
+        CHECK(llama_moe_kvtail_count_slots(0, all, 8, n_slots, gb) == 8);            // never below n_min
+        const int32_t n = llama_moe_kvtail_count_slots(gb(100) + 100, all, 8, n_slots, gb);
+        CHECK(n == 100);
+        CHECK(llama_moe_kvtail_count_slots(all, all, 500, n_slots, gb) == n_slots); // n_min past n_slots: n_slots
+        // monotonic in the bytes
+        int32_t last = 0;
+        for (size_t b = 0; b <= all; b += all/97) {
+            const int32_t c = llama_moe_kvtail_count_slots(b, all, 8, n_slots, gb);
+            CHECK(c >= last && gb(c) <= std::max(b, gb(8)));
+            last = c;
+        }
+    }
+    std::mt19937 rng(5);
+    for (int rep = 0; rep < 200; ++rep) {
+        mini_lru lru;
+        const int32_t n_slots = 16 + (int32_t) (rng() % 200);
+        lru.init(4*n_slots, n_slots);
+        const int32_t n_fill = (int32_t) (rng() % (n_slots + 1));
+        for (int32_t k = 0; k < n_fill; ++k) {
+            int32_t e;
+            do { e = (int32_t) (rng() % lru.n_expert); } while (lru.map0[e] != lru.empty);
+            lru.put(e, (int) (rng() % mini_lru::n_class));
+        }
+        std::vector<double> score(n_slots);
+        for (auto & x : score) {
+            x = (double) (rng() % 1000);
+        }
+        const int32_t n_live = (int32_t) (rng() % (n_slots + 1));
+        // the experts that should stay: the n_live lowest scores (ties by slot), by expert id
+        std::vector<std::pair<double, int32_t>> f;
+        for (int32_t s = 0; s < n_slots; ++s) {
+            if (lru.key_of[s] >= 0) {
+                f.push_back({ score[s], s });
+            }
+        }
+        std::sort(f.begin(), f.end());
+        std::vector<int32_t> want;
+        for (size_t k = 0; k < f.size() && (int32_t) k < n_live; ++k) {
+            want.push_back(lru.key_of[f[k].second]);
+        }
+        llama_moe_kvtail_keep_best(lru, n_live, n_slots, score);
+        std::vector<char> is_want(lru.n_expert, 0);
+        for (int32_t e : want) {
+            is_want[e] = 1;
+        }
+        for (int32_t s = n_live; s < n_slots; ++s) {
+            CHECK(lru.key_of[s] < 0 || !is_want[lru.key_of[s]]); // no kept expert above n_live: the retire drops only colder ones
+        }
+        for (int32_t s = n_slots - 1; s >= n_live; --s) {
+            llama_moe_kvtail_retire(lru, s);
+        }
+        CHECK(lru.check(n_live));
+        for (int32_t e : want) {
+            CHECK(lru.map0[e] != lru.empty && lru.map0[e] < n_live);
+        }
+        CHECK(lru.n_filled == (int32_t) want.size());
+    }
+}
+
 int main() {
     test_accounting();
     test_give_back();
+    test_prearm_plan();
     if (n_fail) {
         fprintf(stderr, "test-moe-kvtail: %d FAILED\n", n_fail);
         return 1;
