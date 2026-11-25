@@ -12,7 +12,6 @@
 #include "llama-lsa-fit.h"
 
 #include <algorithm>
-#include <atomic>
 #include <cassert>
 #include <cmath>
 #include <cstdlib>
@@ -5639,84 +5638,6 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
         }
 
         set_input_kq_mask(dst, ubatch, causal_attn, rows, attn_mask.block_uniform);
-        if (!rows && n_swa > 0 && causal_attn) {
-            check_swa_mask(dst, ubatch);
-        }
-    }
-}
-
-// INKKV debug (LLAMA_INKKV_SWA_CHECK=1): verify the SWA mask just built against the positions alone. Each query row
-// (seq s, pos p) must see exactly one cell per expected key position q (q <= p, inside the window or a sink), every
-// visible cell must belong to s, and no other cell may be visible. A cell evicted or reused while a stream still needs
-// it shows as a missing position; a cell of another stream (or a stale copy) shows as foreign / duplicate.
-void llama_kv_cache::check_swa_mask(const ggml_tensor * dst, const llama_ubatch * ubatch) const {
-    static const bool on = [] { const char * e = getenv("LLAMA_INKKV_SWA_CHECK"); return e && atoi(e) != 0; }();
-    if (!on) {
-        return;
-    }
-    static std::atomic<int64_t> n_rows_checked{0}, n_bad{0};
-    const int64_t n_kv = dst->type == GGML_TYPE_I32 ? dst->op_params[0] : dst->ne[0];
-    const int64_t ns   = dst->ne[3];
-    const uint32_t n_tokens = ubatch->n_tokens;
-    if (ns < 1 || n_tokens % ns != 0 || dst->ne[2] != 1) {
-        LLAMA_LOG_WARN("%s: SWA check: layout ne2 %lld ne3 %lld not covered\n", __func__, (long long) dst->ne[2], (long long) ns);
-        return;
-    }
-    const uint32_t tps = n_tokens/ns;
-    std::vector<int32_t> nv; int64_t n_kv_d = 0;
-    const bool d = llama_kq_mask_deferred_get(dst, nv, &n_kv_d);
-    for (uint32_t i = 0; i < n_tokens; ++i) {
-        const llama_seq_id seq = ubatch->seq_id[i][0];
-        const llama_pos    p   = ubatch->pos[i];
-        const int64_t strm_blk = i/tps, row = i%tps;
-        const auto & cells = v_cells[seq_to_stream[seq]]; // the ubatch may hold one stream of a per-stream cache
-        const int64_t r = strm_blk*dst->ne[1] + row; // flat row index
-        auto visible = [&](int64_t j) -> bool {
-            if (d) { return j < nv[r]; }
-            if (dst->type == GGML_TYPE_I32) {
-                const uint32_t * w = (const uint32_t *) ((const char *) dst->data + r*dst->nb[1]);
-                return (w[j >> 5] >> (j & 31)) & 1u;
-            }
-            const ggml_fp16_t * m = (const ggml_fp16_t *) ((const char *) dst->data + r*dst->nb[1]);
-            return ggml_fp16_to_fp32(m[j]) != -INFINITY;
-        };
-        std::vector<int32_t> seen(p + 1, 0);
-        int64_t foreign = 0, future = 0, outside = 0, dup = 0, missing = 0;
-        for (int64_t j = 0; j < n_kv && j < (int64_t) cells.size(); ++j) {
-            if (!visible(j)) { continue; }
-            if (cells.is_empty(j) || !cells.seq_has(j, seq)) { ++foreign; continue; }
-            const llama_pos q = cells.pos_get(j);
-            if (q > p) { ++future; continue; }
-            if (q >= (llama_pos) n_swa_sink && llama_hparams::is_masked_swa(n_swa, swa_type, q, p)) { ++outside; continue; }
-            if (seen[q]++) { ++dup; }
-        }
-        llama_pos q_miss = -1;
-        for (llama_pos q = 0; q <= p; ++q) {
-            const bool want = q < (llama_pos) n_swa_sink || !llama_hparams::is_masked_swa(n_swa, swa_type, q, p);
-            if (want && !seen[q]) { ++missing; if (q_miss < 0) { q_miss = q; } }
-        }
-        // where the first missing position lives: its cell (-1 = no cell holds it), beyond the graph's n_kv, masked off
-        int64_t j_miss = -1; int vis_miss = -1;
-        if (q_miss >= 0) {
-            for (int64_t j = 0; j < (int64_t) cells.size(); ++j) {
-                if (!cells.is_empty(j) && cells.seq_has(j, seq) && cells.pos_get(j) == q_miss) { j_miss = j; break; }
-            }
-            if (j_miss >= 0 && j_miss < n_kv) { vis_miss = visible(j_miss) ? 1 : 0; }
-        }
-        ++n_rows_checked;
-        if (foreign || future || outside || dup || missing) {
-            if (n_bad++ < 50) {
-                LLAMA_LOG_ERROR("%s: SWA CHECK FAIL seq %d pos %d row %lld: foreign %lld future %lld outside %lld dup %lld missing %lld (n_kv %lld, deferred %d) first-missing q %d cell %lld visible %d seq_pos_min %d max %d cells %u\n",
-                        __func__, seq, p, (long long) r, (long long) foreign, (long long) future, (long long) outside, (long long) dup,
-                        (long long) missing, (long long) n_kv, (int) d, q_miss, (long long) j_miss, vis_miss, cells.seq_pos_min(seq),
-                        cells.seq_pos_max(seq), cells.size());
-            }
-        }
-    }
-    static std::atomic<int64_t> last{0};
-    if (n_rows_checked - last >= 20000) {
-        last = n_rows_checked.load();
-        LLAMA_LOG_INFO("%s: SWA CHECK rows %lld bad %lld\n", __func__, (long long) n_rows_checked.load(), (long long) n_bad.load());
     }
 }
 
