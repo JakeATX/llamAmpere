@@ -16,24 +16,34 @@ bool ggml_cuda_nvfp4mt_t1() {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 #include "nvfp4mt-kern.cuh"
 
-template <int T, int NW, int FPW, int D, int DNW, int SPW, int DD>
-static void nvfp4mt_launch_t(const nvfp4moe_params & P, cudaStream_t stream) {
-    constexpr size_t sg = nvfp4mt_gu_smem<T, NW, FPW, D>(), sd = nvfp4mt_dn_smem<T, DNW, SPW, DD>();
+template <int T, int NW, int FPW, int D, int DNW, int SPW, int DD, bool CK>
+static void nvfp4mt_launch_k(const nvfp4moe_params & P, cudaStream_t stream) {
+    constexpr size_t sg = nvfp4mt_gu_smem<T, NW, FPW, D, CK>(), sd = nvfp4mt_dn_smem<T, DNW, SPW, DD, CK>();
     static_assert(sg <= 99*1024 && sd <= 99*1024, "NVFP4MT shared memory");
     static bool init[GGML_CUDA_MAX_DEVICES] = {};  // the attribute is per device
     int dev;
     CUDA_CHECK(cudaGetDevice(&dev));
     if (!init[dev]) {
-        CUDA_CHECK(cudaFuncSetAttribute(k_nvfp4mt_gu<T, NW, FPW, D>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sg));
-        CUDA_CHECK(cudaFuncSetAttribute(k_nvfp4mt_dn<T, DNW, SPW, DD>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sd));
+        CUDA_CHECK(cudaFuncSetAttribute(k_nvfp4mt_gu<T, NW, FPW, D, CK>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sg));
+        CUDA_CHECK(cudaFuncSetAttribute(k_nvfp4mt_dn<T, DNW, SPW, DD, CK>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sd));
         init[dev] = true;
     }
     k_nvfp4moe_xq<<<(T*(P.K/QK8_1) + 7)/8, 256, 0, stream>>>(P);
     CUDA_CHECK(cudaGetLastError());
-    k_nvfp4mt_gu<T, NW, FPW, D><<<dim3(P.F/(NW*FPW), T*P.n_used), NW*32, sg, stream>>>(P);
+    k_nvfp4mt_gu<T, NW, FPW, D, CK><<<dim3(P.F/(NW*FPW), T*P.n_used), NW*32, sg, stream>>>(P);
     CUDA_CHECK(cudaGetLastError());
-    k_nvfp4mt_dn<T, DNW, SPW, DD><<<dim3(P.K/(DNW*SPW*4), T*P.n_used), DNW*32, sd, stream>>>(P);
+    k_nvfp4mt_dn<T, DNW, SPW, DD, CK><<<dim3(P.K/(DNW*SPW*4), T*P.n_used), DNW*32, sd, stream>>>(P);
     CUDA_CHECK(cudaGetLastError());
+}
+
+// GGML_CUDA_LOWBIT_INK=0: the cand kernels (CK = true)
+template <int T, int NW, int FPW, int D, int DNW, int SPW, int DD>
+static void nvfp4mt_launch_t(const nvfp4moe_params & P, cudaStream_t stream) {
+    if (!ggml_cuda_lowbit_ink()) {
+        nvfp4mt_launch_k<T, NW, FPW, D, DNW, SPW, DD, true>(P, stream);
+        return;
+    }
+    nvfp4mt_launch_k<T, NW, FPW, D, DNW, SPW, DD, false>(P, stream);
 }
 
 bool ggml_cuda_nvfp4mt_accepts(const nvfp4moe_params & P) {

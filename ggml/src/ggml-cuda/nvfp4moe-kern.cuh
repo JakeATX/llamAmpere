@@ -26,10 +26,58 @@ static __device__ __forceinline__ int2 nvfp4moe_lut(const uint32_t q4, const uin
     return make_int2(__byte_perm(tmp[0], tmp[1], 0x6420), __byte_perm(tmp[0], tmp[1], 0x7531));
 }
 
+// Runtime kill switch GGML_CUDA_LOWBIT_INK=0 (ggml_cuda_lowbit_ink): the launches pick CK = true and the kernels read
+// the sub-block scales from a 256-entry shared UE4M3 table per CTA, filled with the branch decode below (the scale path
+// of int/v0.8-cand). CK = false (default) is the branchless packed decode; the CK = false code is unchanged.
+static __device__ __forceinline__ float nvfp4moe_ue4m3_cand(const uint8_t x) {
+#if defined(FP8_AVAILABLE) && __CUDA_ARCH__ >= 900
+    return ggml_cuda_ue4m3_to_fp32(x);
+#else
+    if (x == 0 || x == 0x7F) { // NaN -> 0.0f
+        return 0.0f;
+    }
+    const int exp = (x >> 3) & 0xF;
+    const int man = x & 0x7;
+    float raw;
+    if (exp == 0) {
+        raw = ldexpf((float) man, -9);
+    } else {
+        raw = ldexpf(1.0f + (float) man / 8.0f, exp - 7);
+    }
+    return static_cast<float>(raw / 2);
+#endif
+}
+// the shared table of a CK = true kernel (nullptr for CK = false: nothing declared)
+template <bool CK>
+static __device__ __forceinline__ float * nvfp4moe_ue_tab() {
+    if constexpr (CK) {
+        __shared__ float ue4m3[256];
+        return ue4m3;
+    } else {
+        return nullptr;
+    }
+}
+// any block size; the caller puts a barrier between the fill and the first read
+static __device__ __forceinline__ void nvfp4moe_fill_ue4m3(float * lut) {
+    for (int i = threadIdx.x; i < 256; i += blockDim.x) {
+        lut[i] = nvfp4moe_ue4m3_cand((uint8_t) i);
+    }
+}
+// scale of sub-block sub (0, 1) of the packed scales sc
+template <bool CK, int sub>
+static __device__ __forceinline__ float nvfp4moe_sc(const uint32_t sc, const float * ue) {
+    if constexpr (CK) {
+        return ue[(sc >> (8*sub)) & 0xFF];
+    } else {
+        return ggml_cuda_ue4m3_to_fp32_packed<sub>(sc);
+    }
+}
+
 // One half-block of weights (codes c[0..3], the two UE4M3 scales in sc) against one q8_1 block (qs ints q, d8):
 // vec_dot_nvfp4_q8_1 for the two sub-blocks of the half, same operations in the same order.
+template <bool CK = false>
 static __device__ __forceinline__ float nvfp4moe_hb_dot(const uint4 c, const uint32_t sc, const int * q, const float d8,
-        const uint32_t t0, const uint32_t t1, const uint32_t t2, const uint32_t t3) {
+        const uint32_t t0, const uint32_t t1, const uint32_t t2, const uint32_t t3, const float * ue = nullptr) {
     float sum = 0.0f;
     {
         const int2 v0 = nvfp4moe_lut(c.x, t0, t1, t2, t3);
@@ -38,7 +86,7 @@ static __device__ __forceinline__ float nvfp4moe_hb_dot(const uint4 c, const uin
         sumi = ggml_cuda_dp4a(v0.y, q[2], sumi);
         sumi = ggml_cuda_dp4a(v1.x, q[1], sumi);
         sumi = ggml_cuda_dp4a(v1.y, q[3], sumi);
-        const float d = ggml_cuda_ue4m3_to_fp32_packed<0>(sc) * d8;
+        const float d = nvfp4moe_sc<CK, 0>(sc, ue) * d8;
         sum += d * float(sumi);
     }
     {
@@ -48,7 +96,7 @@ static __device__ __forceinline__ float nvfp4moe_hb_dot(const uint4 c, const uin
         sumi = ggml_cuda_dp4a(v0.y, q[6], sumi);
         sumi = ggml_cuda_dp4a(v1.x, q[5], sumi);
         sumi = ggml_cuda_dp4a(v1.y, q[7], sumi);
-        const float d = ggml_cuda_ue4m3_to_fp32_packed<1>(sc) * d8;
+        const float d = nvfp4moe_sc<CK, 1>(sc, ue) * d8;
         sum += d * float(sumi);
     }
     return sum;
@@ -59,15 +107,16 @@ struct nvfp4moe_hbd {
     int v[8];
     float da, db;
 };
+template <bool CK = false>
 static __device__ __forceinline__ nvfp4moe_hbd nvfp4moe_decode(const uint4 c, const uint32_t sc,
-        const uint32_t t0, const uint32_t t1, const uint32_t t2, const uint32_t t3) {
+        const uint32_t t0, const uint32_t t1, const uint32_t t2, const uint32_t t3, const float * ue = nullptr) {
     nvfp4moe_hbd r;
     const int2 a0 = nvfp4moe_lut(c.x, t0, t1, t2, t3), a1 = nvfp4moe_lut(c.y, t0, t1, t2, t3);
     const int2 b0 = nvfp4moe_lut(c.z, t0, t1, t2, t3), b1 = nvfp4moe_lut(c.w, t0, t1, t2, t3);
     r.v[0] = a0.x; r.v[1] = a0.y; r.v[2] = a1.x; r.v[3] = a1.y;
     r.v[4] = b0.x; r.v[5] = b0.y; r.v[6] = b1.x; r.v[7] = b1.y;
-    r.da = ggml_cuda_ue4m3_to_fp32_packed<0>(sc);
-    r.db = ggml_cuda_ue4m3_to_fp32_packed<1>(sc);
+    r.da = nvfp4moe_sc<CK, 0>(sc, ue);
+    r.db = nvfp4moe_sc<CK, 1>(sc, ue);
     return r;
 }
 // same terms as nvfp4moe_hb_dot
@@ -178,7 +227,7 @@ static __global__ void __launch_bounds__(256) k_nvfp4moe_xq(const nvfp4moe_param
 
 // GO (GGML_CUDA_NVFP4MOE_GORD, T > 1): every token's sums in the generic order (mul_mat_vec_q_moe: lane l holds
 // 0 + p[l] + p[l+32] + p[l+64], xor 16..1 butterfly), so each token is bit-identical to the generic path; else sequential
-template <int MAXM, int NHB, bool PREQ = false, bool GO = false>  // NHB: half-blocks per lane (K/32/8); PREQ: x q8_1 from P.xq (k_nvfp4moe_xq)
+template <int MAXM, int NHB, bool PREQ = false, bool GO = false, bool CK = false>  // NHB: half-blocks per lane (K/32/8); PREQ: x q8_1 from P.xq (k_nvfp4moe_xq); CK: cand scale path
 static __global__ void __launch_bounds__(256) k_nvfp4moe_gu(const nvfp4moe_params P) {
     constexpr int L = 8;
     extern __shared__ __align__(16) char smem_raw[];
@@ -216,6 +265,10 @@ static __global__ void __launch_bounds__(256) k_nvfp4moe_gu(const nvfp4moe_param
     }
     const float scale = P.s_gu ? P.s_gu[e] : 1.0f;
 
+    float * const ue = nvfp4moe_ue_tab<CK>();
+    if constexpr (CK) {
+        nvfp4moe_fill_ue4m3(ue);
+    }
     if constexpr (MAXM == 1) {
         __syncthreads();
     }
@@ -254,8 +307,8 @@ static __global__ void __launch_bounds__(256) k_nvfp4moe_gu(const nvfp4moe_param
                 qv[l] = q[l];
             }
             const float d8 = __low2float(yb->ds);
-            pg[i] = nvfp4moe_hb_dot(cg[i], sg[i], qv, d8, t0, t1, t2, t3);
-            pu[i] = nvfp4moe_hb_dot(cu[i], su[i], qv, d8, t0, t1, t2, t3);
+            pg[i] = nvfp4moe_hb_dot<CK>(cg[i], sg[i], qv, d8, t0, t1, t2, t3, ue);
+            pu[i] = nvfp4moe_hb_dot<CK>(cu[i], su[i], qv, d8, t0, t1, t2, t3, ue);
         }
         float rg_, ru_;
         if constexpr (NHB == 9) {
@@ -289,8 +342,8 @@ static __global__ void __launch_bounds__(256) k_nvfp4moe_gu(const nvfp4moe_param
         float ag[MAXM][4], au[MAXM][4];
 #pragma unroll
         for (int i = 0; i < NHB; ++i) {
-            const nvfp4moe_hbd wg = nvfp4moe_decode(cg[i], sg[i], t0, t1, t2, t3);
-            const nvfp4moe_hbd wu = nvfp4moe_decode(cu[i], su[i], t0, t1, t2, t3);
+            const nvfp4moe_hbd wg = nvfp4moe_decode<CK>(cg[i], sg[i], t0, t1, t2, t3, ue);
+            const nvfp4moe_hbd wu = nvfp4moe_decode<CK>(cu[i], su[i], t0, t1, t2, t3, ue);
 #pragma unroll
             for (int m = 0; m < MAXM; ++m) {
                 if (m < n_tok) {
@@ -323,8 +376,8 @@ static __global__ void __launch_bounds__(256) k_nvfp4moe_gu(const nvfp4moe_param
         for (int m = 0; m < MAXM; ++m) { ag[m] = 0.0f; au[m] = 0.0f; }
 #pragma unroll
         for (int i = 0; i < NHB; ++i) {
-            const nvfp4moe_hbd wg = nvfp4moe_decode(cg[i], sg[i], t0, t1, t2, t3);
-            const nvfp4moe_hbd wu = nvfp4moe_decode(cu[i], su[i], t0, t1, t2, t3);
+            const nvfp4moe_hbd wg = nvfp4moe_decode<CK>(cg[i], sg[i], t0, t1, t2, t3, ue);
+            const nvfp4moe_hbd wu = nvfp4moe_decode<CK>(cu[i], su[i], t0, t1, t2, t3, ue);
 #pragma unroll
             for (int m = 0; m < MAXM; ++m) {
                 if (m < n_tok) {
@@ -360,7 +413,7 @@ static __global__ void __launch_bounds__(256) k_nvfp4moe_gu(const nvfp4moe_param
 // gate_up + scale + SITU -> q8_1 for one token, the generic MMVQ thread layout: grid (F/(8*NF), n_used), 256 threads,
 // warp w takes features f0 + w + 8i (i < NF; gate row f, up row F + f; the next rows load while one is reduced), lane l owns half-blocks l, l + 32 and (l < 8) l + 64, as thread
 // l, 32 + l, 64 + l of the 4-warp small_k MMVQ CTA: s_l = (p_l + p_{l+32}) + p_{l+64}, then the xor 16..1 butterfly.
-template <int NF>  // NF features per warp (256 threads: 8*NF features per CTA, F/(8*NF) CTAs per slot)
+template <int NF, bool CK = false>  // NF features per warp (256 threads: 8*NF features per CTA, F/(8*NF) CTAs per slot)
 static __global__ void __launch_bounds__(256) k_nvfp4moe_gu1w(const nvfp4moe_params P) {
     __shared__ __align__(16) block_q8_1 xq[2304/QK8_1];
     __shared__ float act_s[8*NF];
@@ -393,6 +446,10 @@ static __global__ void __launch_bounds__(256) k_nvfp4moe_gu1w(const nvfp4moe_par
         load(1, 1);
     }
     const float scale = P.s_gu ? P.s_gu[e] : 1.0f;
+    float * const ue = nvfp4moe_ue_tab<CK>();
+    if constexpr (CK) {
+        nvfp4moe_fill_ue4m3(ue);
+    }
 
     const float * xt = P.x + t*P.x_s2;
     for (int b = warp; b < nb_k; b += 8) {
@@ -416,8 +473,8 @@ static __global__ void __launch_bounds__(256) k_nvfp4moe_gu1w(const nvfp4moe_par
                     qv[l] = q[l];
                 }
                 const float d8 = __low2float(yb->ds);
-                const float pg = nvfp4moe_hb_dot(cg[b][m], sg[b][m], qv, d8, t0, t1, t2, t3);
-                const float pu = nvfp4moe_hb_dot(cu[b][m], su[b][m], qv, d8, t0, t1, t2, t3);
+                const float pg = nvfp4moe_hb_dot<CK>(cg[b][m], sg[b][m], qv, d8, t0, t1, t2, t3, ue);
+                const float pu = nvfp4moe_hb_dot<CK>(cu[b][m], su[b][m], qv, d8, t0, t1, t2, t3, ue);
                 if (m == 0) { sgv = pg; suv = pu; } else { sgv += pg; suv += pu; }
             }
         }
@@ -461,8 +518,9 @@ static __device__ __forceinline__ float nvfp4moe_dot4f(const int v, const float4
     return r;
 }
 // one half-block (32 weights) against 32 f32 activations x4[0..7] (float4)
+template <bool CK = false>
 static __device__ __forceinline__ float nvfp4moe_hb_dotf(const uint4 c, const uint32_t sc, const float4 * __restrict__ x4,
-        const uint32_t t0, const uint32_t t1, const uint32_t t2, const uint32_t t3) {
+        const uint32_t t0, const uint32_t t1, const uint32_t t2, const uint32_t t3, const float * ue = nullptr) {
     const int2 a0 = nvfp4moe_lut(c.x, t0, t1, t2, t3), a1 = nvfp4moe_lut(c.y, t0, t1, t2, t3);
     const int2 b0 = nvfp4moe_lut(c.z, t0, t1, t2, t3), b1 = nvfp4moe_lut(c.w, t0, t1, t2, t3);
     // sub-block: word 0 low nibbles = elements 0..3, word 1 low = 4..7, word 0 high = 8..11, word 1 high = 12..15
@@ -470,11 +528,11 @@ static __device__ __forceinline__ float nvfp4moe_hb_dotf(const uint4 c, const ui
                      (nvfp4moe_dot4f(a0.y, __ldg(x4 + 2)) + nvfp4moe_dot4f(a1.y, __ldg(x4 + 3)));
     const float sb = (nvfp4moe_dot4f(b0.x, __ldg(x4 + 4)) + nvfp4moe_dot4f(b1.x, __ldg(x4 + 5))) +
                      (nvfp4moe_dot4f(b0.y, __ldg(x4 + 6)) + nvfp4moe_dot4f(b1.y, __ldg(x4 + 7)));
-    return fmaf(ggml_cuda_ue4m3_to_fp32_packed<1>(sc), sb, ggml_cuda_ue4m3_to_fp32_packed<0>(sc)*sa);
+    return fmaf(nvfp4moe_sc<CK, 1>(sc, ue), sb, nvfp4moe_sc<CK, 0>(sc, ue)*sa);
 }
 
 // gate_up + scale + SITU, f32 activations: same lane layout as k_nvfp4moe_gu1w, writes the f32 SITU output P.actf[k][f]
-template <int NF>
+template <int NF, bool CK = false>
 static __global__ void __launch_bounds__(256) k_nvfp4moe_gu1f(const nvfp4moe_params P) {
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int nb_k = P.K / QK8_1;  // 72
@@ -504,6 +562,11 @@ static __global__ void __launch_bounds__(256) k_nvfp4moe_gu1f(const nvfp4moe_par
         load(1, 1);
     }
     const float scale = P.s_gu ? P.s_gu[e] : 1.0f;
+    float * const ue = nvfp4moe_ue_tab<CK>();
+    if constexpr (CK) {
+        nvfp4moe_fill_ue4m3(ue);
+        __syncthreads();
+    }
 
     const float4 * x4 = (const float4 *) (P.x + t*P.x_s2);
     const uint32_t t0 = 0x03020100, t1 = 0x0C080604, t2 = 0xFDFEFF00, t3 = 0xF4F8FAFC; // kvalues_mxfp4
@@ -515,8 +578,8 @@ static __global__ void __launch_bounds__(256) k_nvfp4moe_gu1f(const nvfp4moe_par
         for (int m = 0; m < 3; ++m) {
             if (m < 2 || three) {
                 const float4 * xb = x4 + 8*(lane + 32*m);
-                sgv += nvfp4moe_hb_dotf(cg[b][m], sg[b][m], xb, t0, t1, t2, t3);
-                suv += nvfp4moe_hb_dotf(cu[b][m], su[b][m], xb, t0, t1, t2, t3);
+                sgv += nvfp4moe_hb_dotf<CK>(cg[b][m], sg[b][m], xb, t0, t1, t2, t3, ue);
+                suv += nvfp4moe_hb_dotf<CK>(cu[b][m], su[b][m], xb, t0, t1, t2, t3, ue);
             }
         }
         if (i + 2 < NF) {
@@ -536,6 +599,7 @@ static __global__ void __launch_bounds__(256) k_nvfp4moe_gu1f(const nvfp4moe_par
 
 // down + scale (+ routing weight and expert sum when write_sum), f32 activations, one token, n_used == 8:
 // k_nvfp4moe_dn1's layout (warp = output row, lane = 4k + j, lane j owns half-blocks j + 4m of slot k)
+template <bool CK = false>
 static __global__ void __launch_bounds__(256) k_nvfp4moe_dn1f(const nvfp4moe_params P) {
     constexpr int NHB = 9;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -551,13 +615,18 @@ static __global__ void __launch_bounds__(256) k_nvfp4moe_dn1f(const nvfp4moe_par
     }
     const float scale = P.s_dn ? P.s_dn[e] : 1.0f;
     const float w = P.write_sum ? P.rw[k*P.rw_s1] : 0.0f;
+    float * const ue = nvfp4moe_ue_tab<CK>();
+    if constexpr (CK) {
+        nvfp4moe_fill_ue4m3(ue);
+        __syncthreads();
+    }
 
     const float4 * a4 = (const float4 *) (P.actf + (int64_t) k*P.F);
     const uint32_t t0 = 0x03020100, t1 = 0x0C080604, t2 = 0xFDFEFF00, t3 = 0xF4F8FAFC;
     float v = 0.0f;
 #pragma unroll
     for (int m = 0; m < NHB; ++m) {
-        v += nvfp4moe_hb_dotf(c[m], sc[m], a4 + 8*(j + 4*m), t0, t1, t2, t3);
+        v += nvfp4moe_hb_dotf<CK>(c[m], sc[m], a4 + 8*(j + 4*m), t0, t1, t2, t3, ue);
     }
     v += __shfl_xor_sync(0xffffffff, v, 2, 32);
     v += __shfl_xor_sync(0xffffffff, v, 1, 32);
@@ -588,8 +657,9 @@ static __device__ __forceinline__ void nvfp4moe_fill_lut2(__half2 * lut2) {
     lut2[b] = __halves2half2(__int2half_rn(kvalues_mxfp4[b & 15]), __int2half_rn(kvalues_mxfp4[b >> 4]));
 }
 // one half-block (2 sub-blocks) against its 16 activation pairs xp[0..15] (sub-block s: pairs 8s .. 8s + 7)
+template <bool CK = false>
 static __device__ __forceinline__ float nvfp4moe_hb_doth(const uint4 c, const uint32_t sc, const __half2 * xp,
-        const __half2 * lut2) {
+        const __half2 * lut2, const float * ue = nullptr) {
     const uint32_t w[4] = { c.x, c.y, c.z, c.w };
     float sum = 0.0f;
 #pragma unroll
@@ -600,14 +670,16 @@ static __device__ __forceinline__ float nvfp4moe_hb_doth(const uint4 c, const ui
             acc = __hfma2(lut2[(w[2*s + b/4] >> (8*(b%4))) & 0xFF], xp[8*s + b], acc);
         }
         const float2 f = __half22float2(acc);
-        const float d = (s == 0) ? ggml_cuda_ue4m3_to_fp32_packed<0>(sc) : ggml_cuda_ue4m3_to_fp32_packed<1>(sc);
+        const float d = (s == 0) ? nvfp4moe_sc<CK, 0>(sc, ue) : nvfp4moe_sc<CK, 1>(sc, ue);
         sum = fmaf(d, f.x + f.y, sum);
     }
     return sum;
 }
 
 // register decode variant: the int8 table gives (value + 128) bytes, paired with 0x64 into f16 1024 + 128 + value, minus 1152
-static __device__ __forceinline__ float nvfp4moe_hb_dothr(const uint4 c, const uint32_t sc, const __half2 * xp) {
+template <bool CK = false>
+static __device__ __forceinline__ float nvfp4moe_hb_dothr(const uint4 c, const uint32_t sc, const __half2 * xp,
+        const float * ue = nullptr) {
     const uint32_t t0 = 0x83828180, t1 = 0x8C888684, t2 = 0x7D7E7F80, t3 = 0x74787A7C; // kvalues_mxfp4 + 128
     const uint32_t C = 0x64646464;
     const __half2 off = __float2half2_rn(1152.0f);
@@ -632,20 +704,20 @@ static __device__ __forceinline__ float nvfp4moe_hb_dothr(const uint4 c, const u
             }
         }
         const float2 f = __half22float2(acc);
-        const float d = (s == 0) ? ggml_cuda_ue4m3_to_fp32_packed<0>(sc) : ggml_cuda_ue4m3_to_fp32_packed<1>(sc);
+        const float d = (s == 0) ? nvfp4moe_sc<CK, 0>(sc, ue) : nvfp4moe_sc<CK, 1>(sc, ue);
         sum = fmaf(d, f.x + f.y, sum);
     }
     return sum;
 }
 #ifdef NVFP4MOE_H_LUT
-#define NVFP4MOE_HDOT(c, sc, xp) nvfp4moe_hb_doth(c, sc, xp, lut2)
+#define NVFP4MOE_HDOT(c, sc, xp) nvfp4moe_hb_doth<CK>(c, sc, xp, lut2, ue)
 #else
-#define NVFP4MOE_HDOT(c, sc, xp) nvfp4moe_hb_dothr(c, sc, xp)
+#define NVFP4MOE_HDOT(c, sc, xp) nvfp4moe_hb_dothr<CK>(c, sc, xp, ue)
 #endif
 
 // gate_up + scale + SITU, f16 activations, one token: k_nvfp4moe_gu1w's lane layout. Writes the SITU output of the
 // CTA's 8*NF features as pre-scaled f16 pairs into P.acth[k][F/2] (pair index 8*(f/16) + f%8 holds (f, f + 8)).
-template <int NF>
+template <int NF, bool CK = false>
 static __global__ void __launch_bounds__(256) k_nvfp4moe_gu1h(const nvfp4moe_params P) {
 #ifdef NVFP4MOE_H_LUT
     __shared__ __half2 lut2[256];
@@ -680,6 +752,10 @@ static __global__ void __launch_bounds__(256) k_nvfp4moe_gu1h(const nvfp4moe_par
         load(1, 1);
     }
     const float scale = (P.s_gu ? P.s_gu[e] : 1.0f) * (1.0f/NVFP4MOE_H_PRE);
+    float * const ue = nvfp4moe_ue_tab<CK>();
+    if constexpr (CK) {
+        nvfp4moe_fill_ue4m3(ue);
+    }
 #ifdef NVFP4MOE_H_LUT
     nvfp4moe_fill_lut2(lut2);
 #endif
@@ -724,6 +800,7 @@ static __global__ void __launch_bounds__(256) k_nvfp4moe_gu1h(const nvfp4moe_par
 }
 
 // down + scale (+ routing weight and expert sum), f16 activation pairs from k_nvfp4moe_gu1h, one token, n_used == 8
+template <bool CK = false>
 static __global__ void __launch_bounds__(256) k_nvfp4moe_dn1h(const nvfp4moe_params P) {
     constexpr int NHB = 9;
 #ifdef NVFP4MOE_H_LUT
@@ -744,6 +821,10 @@ static __global__ void __launch_bounds__(256) k_nvfp4moe_dn1h(const nvfp4moe_par
     }
     const float scale = (P.s_dn ? P.s_dn[e] : 1.0f) * (1.0f/NVFP4MOE_H_PRE);
     const float w = P.write_sum ? P.rw[k*P.rw_s1] : 0.0f;
+    float * const ue = nvfp4moe_ue_tab<CK>();
+    if constexpr (CK) {
+        nvfp4moe_fill_ue4m3(ue);
+    }
 #ifdef NVFP4MOE_H_LUT
     nvfp4moe_fill_lut2(lut2);
 #endif
@@ -781,6 +862,7 @@ static __global__ void __launch_bounds__(256) k_nvfp4moe_dn1h(const nvfp4moe_par
 // ---------------------------------------------------------------------------------------------------------------------
 // down + scale + routing weight + expert sum, one token, n_used == 8. grid K/8, 256 threads: warp = output row r,
 // lane = 4k + j (slot k, lane j owns half-blocks j + 4m). F = 1152: 36 half-blocks = 9 per lane.
+template <bool CK = false>
 static __global__ void __launch_bounds__(256) k_nvfp4moe_dn1(const nvfp4moe_params P) {
     constexpr int NHB = 9;
     __shared__ __align__(16) block_q8_1 aq[8*36];
@@ -800,6 +882,10 @@ static __global__ void __launch_bounds__(256) k_nvfp4moe_dn1(const nvfp4moe_para
     const float scale = P.s_dn ? P.s_dn[e] : 1.0f;
     const float w = P.write_sum ? P.rw[k*P.rw_s1] : 0.0f;
 
+    float * const ue = nvfp4moe_ue_tab<CK>();
+    if constexpr (CK) {
+        nvfp4moe_fill_ue4m3(ue);
+    }
     {
         const uint4 * src = (const uint4 *) P.act;
         uint4 * dst = (uint4 *) aq;
@@ -821,7 +907,7 @@ static __global__ void __launch_bounds__(256) k_nvfp4moe_dn1(const nvfp4moe_para
         for (int l = 0; l < 8; ++l) {
             qv[l] = q[l];
         }
-        p[i] = nvfp4moe_hb_dot(c[i], sc[i], qv, __low2float(yb->ds), t0, t1, t2, t3);
+        p[i] = nvfp4moe_hb_dot<CK>(c[i], sc[i], qv, __low2float(yb->ds), t0, t1, t2, t3, ue);
     }
     // generic order (36 half-blocks): s_l = p[l] + p[l+32] for l < 4, else p[l]; lane j holds s_{j+4a}
     const float s0 = p[0] + p[8];
@@ -855,7 +941,7 @@ static __global__ void __launch_bounds__(256) k_nvfp4moe_dn1(const nvfp4moe_para
 // down for 2..MAXM tokens: grid (K/64, T*n_used), 256 threads: lane = 4*row + j, warp w rows 8w..8w+7 of the chunk.
 // Each CTA reads the rows of its expert once and dots every token routed to it; writes e_out[t][k][r] (scaled).
 // GO: generic order per token (lane l of mul_mat_vec_q_moe: 0 + p[l] + p[l+32], l < 4), as k_nvfp4moe_dn1 rebuilds it
-template <int MAXM, bool GO = false>
+template <int MAXM, bool GO = false, bool CK = false>
 static __global__ void __launch_bounds__(256) k_nvfp4moe_dnm(const nvfp4moe_params P) {
     constexpr int NHB = 9;
     extern __shared__ __align__(16) char smem_raw[];
@@ -880,6 +966,10 @@ static __global__ void __launch_bounds__(256) k_nvfp4moe_dnm(const nvfp4moe_para
         nvfp4moe_load_hb(row, j + 4*m, c[m], sc[m]);
     }
     const float scale = P.s_dn ? P.s_dn[e] : 1.0f;
+    float * const ue = nvfp4moe_ue_tab<CK>();
+    if constexpr (CK) {
+        nvfp4moe_fill_ue4m3(ue);
+    }
     const int nb_f = P.F / QK8_1;
     for (int m = 0; m < n_tok; ++m) {
         const uint4 * src = (const uint4 *) (P.act + ((int64_t) tok_t[m]*P.n_used + tok_k[m])*nb_f);
@@ -900,7 +990,7 @@ static __global__ void __launch_bounds__(256) k_nvfp4moe_dnm(const nvfp4moe_para
 #pragma unroll
         for (int ii = 0; ii < NHB; ++ii) {
             const int i = ord[ii];
-            const nvfp4moe_hbd wd = nvfp4moe_decode(c[i], sc[i], t0, t1, t2, t3);
+            const nvfp4moe_hbd wd = nvfp4moe_decode<CK>(c[i], sc[i], t0, t1, t2, t3, ue);
 #pragma unroll
             for (int m = 0; m < MAXM; ++m) {
                 if (m < n_tok) {
@@ -918,7 +1008,7 @@ static __global__ void __launch_bounds__(256) k_nvfp4moe_dnm(const nvfp4moe_para
     for (int m = 0; m < MAXM; ++m) { acc[m] = 0.0f; }
 #pragma unroll
     for (int i = 0; i < NHB; ++i) {
-        const nvfp4moe_hbd wd = nvfp4moe_decode(c[i], sc[i], t0, t1, t2, t3);
+        const nvfp4moe_hbd wd = nvfp4moe_decode<CK>(c[i], sc[i], t0, t1, t2, t3, ue);
 #pragma unroll
         for (int m = 0; m < MAXM; ++m) {
             if (m < n_tok) {
