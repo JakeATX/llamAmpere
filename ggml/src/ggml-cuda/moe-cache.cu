@@ -1273,7 +1273,11 @@ struct moe_cache_session {
     size_t recycle_page = 0;
     unsigned recycle_flags = 0;
     uint64_t recycle_registered = 0, recycle_released = 0;
-    double recycle_register_ms = 0;
+    double recycle_register_ms = 0, recycle_retire_ms = 0;
+    uint64_t recycle_retire_triples = 0, recycle_capture_checks = 0, recycle_decline_capture = 0;
+    uint64_t recycle_decline_alias = 0, recycle_decline_cap = 0, recycle_decline_ram = 0;
+    uint64_t recycle_decline_cgroup = 0, recycle_decline_register = 0, recycle_decline_device = 0, recycle_decline_prefetch = 0;
+    bool recycle_trace = false;
     bool swap_layer = false;
     bool swap_top_only = false;
     bool swap_free_probe = false;
@@ -8664,16 +8668,16 @@ static bool moe_cache_mmap_register(moe_cache_session & session, const moe_swap_
         if (table.fallback[slot.key.expert]) { continue; }
         moe_cache_mapped_range span;
         if (table.recycle_range.empty() || table.recycle_range[slot.key.expert] != -2 ||
-                !moe_cache_mmap_span(table, slot.key.expert, session.recycle_page, span) ||
-                span.end - span.begin > (96u << 20) - bytes) { return false; }
+                !moe_cache_mmap_span(table, slot.key.expert, session.recycle_page, span)) { return false; }
+        if (span.end - span.begin > (96u << 20) - bytes) { ++session.recycle_decline_cap; return false; }
         bytes += span.end - span.begin;
     }
     if (!bytes) { return true; }
     const size_t cap = 96u << 20, floor = 5ull << 30;
-    if (moe_pf_mode() != 0 || g_pf.worker.joinable() || session.prefetch_enabled ||
-            session.recycle_pinned > session.recycle_baseline + cap - bytes ||
-            moe_cache_mem_available() < floor + bytes ||
-            !moe_cache_cgroup_headroom(bytes, session.recycle_pinned)) { return false; }
+    if (moe_pf_mode() != 0 || g_pf.worker.joinable() || session.prefetch_enabled) { ++session.recycle_decline_prefetch; return false; }
+    if (session.recycle_pinned > session.recycle_baseline + cap - bytes) { ++session.recycle_decline_cap; return false; }
+    if (moe_cache_mem_available() < floor + bytes) { ++session.recycle_decline_ram; return false; }
+    if (!moe_cache_cgroup_headroom(bytes, session.recycle_pinned)) { ++session.recycle_decline_cgroup; return false; }
     const auto start = std::chrono::steady_clock::now();
     int64_t fail_after = -1;
     (void)moe_cache_env_i64("GGML_MOE_CACHE_MMAP_FAIL_AFTER", 0, 3, fail_after);
@@ -8695,15 +8699,15 @@ static bool moe_cache_mmap_register(moe_cache_session & session, const moe_swap_
             session.mapped_ranges.push_back({}); // capacity reserved before enabling
         }
         for (const auto & range : session.mapped_ranges) {
-            if (range.end && range.begin < next.end && next.begin < range.end) { ok = false; break; }
+            if (range.end && range.begin < next.end && next.begin < range.end) { ++session.recycle_decline_alias; ok = false; break; }
         }
         if (!ok) { break; }
         if (ggml_cuda_host_register((void *)next.begin, next.end - next.begin, session.recycle_flags) != cudaSuccess) {
-            (void)cudaGetLastError(); ok = false; break;
+            ++session.recycle_decline_register; (void)cudaGetLastError(); ok = false; break;
         }
         next.registered = true;
         if (cudaHostGetDevicePointer(&next.device, (void *)next.begin, 0) != cudaSuccess) {
-            (void)cudaGetLastError();
+            ++session.recycle_decline_device; (void)cudaGetLastError();
             ggml_cuda_host_unregister((void *)next.begin);
             ok = false; break;
         }
@@ -8712,8 +8716,11 @@ static bool moe_cache_mmap_register(moe_cache_session & session, const moe_swap_
         session.recycle_peak = std::max(session.recycle_peak, session.recycle_pinned);
         added[count++] = {&table, expert, index};
     }
-    if (moe_cache_mem_available() < floor || (fail_after >= 0 && count >= (size_t)fail_after)) { ok = false; }
-    session.recycle_register_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    if (moe_cache_mem_available() < floor) { ++session.recycle_decline_ram; ok = false; }
+    if (fail_after >= 0 && count >= (size_t)fail_after) { ok = false; }
+    const double register_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    session.recycle_register_ms += register_ms;
+    if (session.recycle_trace) { MOE_CACHE_LOG("[moe-cache] mmap recycle register: projections=%zu bytes=%zu ok=%d ms=%.6f\n", count, bytes, ok, register_ms); }
     for (size_t i = 0; i < count; ++i) {
         const auto & item = added[i];
         auto & range = session.mapped_ranges[item.range];
@@ -8739,19 +8746,42 @@ static bool moe_cache_mmap_register(moe_cache_session & session, const moe_swap_
 
 static void moe_cache_mmap_retire(moe_cache_session & session) {
     if (!session.swap_mmap_recycle) { return; }
-    for (const auto & fill : session.swap_inflight) {
-        auto & table = *fill.table;
-        if (table.recycle_range.empty() || table.recycle_range[fill.expert] < 0) { continue; }
-        auto & range = session.mapped_ranges[table.recycle_range[fill.expert]];
-        // The registry drains all devices after the resident address was published.
-        // The mmap bytes and CPU source pointer remain valid without page locking.
-        ggml_cuda_host_unregister((void *)range.begin);
-        session.recycle_pinned -= range.end - range.begin;
-        range = {};
-        table.fallback[fill.expert] = nullptr;
-        table.recycle_range[fill.expert] = -2;
-        ++session.recycle_released;
+    for (size_t i = 0; i < session.swap_inflight.size(); i += 3) {
+        double retire_ms = 0;
+        size_t retired = 0;
+        for (size_t k = i; k < std::min(i + 3, session.swap_inflight.size()); ++k) {
+            const auto & fill = session.swap_inflight[k];
+            auto & table = *fill.table;
+            if (table.recycle_range.empty() || table.recycle_range[fill.expert] < 0) { continue; }
+            auto & range = session.mapped_ranges[table.recycle_range[fill.expert]];
+            // The registry drains all devices after the resident address was published.
+            // The mmap bytes and CPU source pointer remain valid without page locking.
+            const auto start = std::chrono::steady_clock::now();
+            ggml_cuda_host_unregister((void *)range.begin);
+            retire_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+            session.recycle_pinned -= range.end - range.begin;
+            range = {};
+            table.fallback[fill.expert] = nullptr;
+            table.recycle_range[fill.expert] = -2;
+            ++session.recycle_released;
+            ++retired;
+        }
+        if (retired) {
+            ++session.recycle_retire_triples;
+            session.recycle_retire_ms += retire_ms;
+            if (session.recycle_trace) { MOE_CACHE_LOG("[moe-cache] mmap recycle retire: projections=%zu ms=%.6f\n", retired, retire_ms); }
+        }
     }
+}
+
+static bool moe_cache_mmap_admit(const moe_cache_session & session, size_t retained, size_t bytes, size_t ranges) {
+    if (!session.recycle_budget_set) { return true; }
+    const size_t cap = 96u << 20;
+    if (session.recycle_baseline > SIZE_MAX - cap || retained > session.recycle_baseline + cap ||
+            bytes > session.recycle_baseline + cap - retained ||
+            session.mapped_ranges.size() > session.recycle_range_limit ||
+            ranges > session.recycle_range_limit - session.mapped_ranges.size()) { return false; }
+    return true;
 }
 
 static bool moe_cache_mmap_init(moe_cache_session & session, unsigned flags, size_t page);
@@ -9501,6 +9531,16 @@ bool ggml_cuda_moe_cache_swap_async_test() {
         }
         const size_t initial_limit = layout.recycle_range_limit;
         const size_t initial_baseline = layout.recycle_baseline;
+        const size_t extra_cap = 96u << 20;
+        if (!moe_cache_mmap_admit(layout, initial_baseline, extra_cap, 0) ||
+                moe_cache_mmap_admit(layout, initial_baseline, extra_cap + 1, 0) ||
+                moe_cache_mmap_admit(layout, SIZE_MAX, 1, 0) ||
+                moe_cache_mmap_admit(layout, initial_baseline, 0, initial_limit) ||
+                initial_limit * (256 + sizeof(uint32_t) + 2 * sizeof(size_t)) +
+                    (initial_limit - layout.recycle_base_capacity) * sizeof(moe_cache_mapped_range) +
+                    512 + 2 * (sizeof(std::vector<int32_t>) + 8 * sizeof(int32_t)) > (4u << 20)) {
+            fprintf(stderr, "cache-swap-async: mmap retained admission or registry metadata budget failed\n"); ok = false;
+        }
         table.borrowed = (const void *)base;
         if (!moe_cache_mmap_init(layout, 0, page) || layout.recycle_range_limit != initial_limit ||
                 layout.recycle_baseline != initial_baseline || table.recycle_range != std::vector<int32_t>(8, -1)) {
@@ -9652,6 +9692,15 @@ static void moe_cache_swap_step(moe_cache_session & session) {
     }
     auto & device = *session.devices[0];
     ggml_cuda_set_device(device.logical);
+    if (session.swap_mmap_recycle) {
+        const int n = session.swap_n_streams.load(std::memory_order_acquire);
+        for (int i = 0; i < n; ++i) {
+            cudaStreamCaptureStatus status;
+            CUDA_CHECK(cudaStreamIsCapturing(session.swap_streams[i], &status));
+            ++session.recycle_capture_checks;
+            if (status != cudaStreamCaptureStatusNone) { ++session.recycle_decline_capture; return; }
+        }
+    }
     if (!moe_cache_swap_init(session)) {
         session.swap_broken = true;
         return;
@@ -9752,9 +9801,14 @@ static void moe_cache_swap_release(moe_cache_session & session) {
                 (unsigned long long)session.swap_bytes_total, (unsigned long long)session.swap_commits,
                 session.swap_host_ms_total, session.swap_land_ms_total, (unsigned long long)session.swap_scopes, session.swap_async_ms_total);
     }
-    if (session.swap_mmap_recycle) { MOE_CACHE_LOG("[moe-cache] mmap recycle totals: enabled=%d pinned_bytes=%zu baseline_bytes=%zu peak_bytes=%zu registered=%llu released=%llu registration_ms=%.3f\n",
+    if (session.swap_mmap_recycle) { MOE_CACHE_LOG("[moe-cache] mmap recycle totals: enabled=%d pinned_bytes=%zu baseline_bytes=%zu peak_bytes=%zu registered=%llu released=%llu registration_ms=%.3f retire_ms=%.3f retire_triples=%llu capture_checks=%llu decline_capture=%llu decline_alias=%llu decline_cap=%llu decline_ram=%llu decline_cgroup=%llu decline_register=%llu decline_device=%llu decline_prefetch=%llu\n",
             session.swap_mmap_recycle, session.recycle_pinned, session.recycle_baseline, session.recycle_peak,
-            (unsigned long long)session.recycle_registered, (unsigned long long)session.recycle_released, session.recycle_register_ms); }
+            (unsigned long long)session.recycle_registered, (unsigned long long)session.recycle_released, session.recycle_register_ms,
+            session.recycle_retire_ms, (unsigned long long)session.recycle_retire_triples,
+            (unsigned long long)session.recycle_capture_checks, (unsigned long long)session.recycle_decline_capture,
+            (unsigned long long)session.recycle_decline_alias, (unsigned long long)session.recycle_decline_cap,
+            (unsigned long long)session.recycle_decline_ram, (unsigned long long)session.recycle_decline_cgroup,
+            (unsigned long long)session.recycle_decline_register, (unsigned long long)session.recycle_decline_device, (unsigned long long)session.recycle_decline_prefetch); }
     moe_cache_swap_commit(session, true, false);
     session.swap_mmap_recycle = false;
     moe_cache_swap_free(session);
@@ -13998,18 +14052,21 @@ private:
 static bool moe_cache_mmap_init(moe_cache_session & session, unsigned flags, size_t page) {
     if (!page || (page & (page - 1))) { return false; }
     const size_t metadata_cap = 4u << 20;
-    size_t metadata = session.device_tables.size() * 2 * sizeof(std::vector<int32_t>);
+    if (session.device_tables.size() > (metadata_cap - 512) / (2 * sizeof(std::vector<int32_t>))) { return false; }
+    size_t metadata = 512 + session.device_tables.size() * 2 * sizeof(std::vector<int32_t>);
     for (const auto & entry : session.device_tables) {
         if (entry.second.addresses.size() > (metadata_cap - std::min(metadata, metadata_cap)) / (2 * sizeof(int32_t))) { return false; }
         metadata += entry.second.addresses.size() * 2 * sizeof(int32_t); // live and planner snapshot
     }
-    if (metadata >= metadata_cap || session.mapped_ranges.size() >= INT32_MAX ||
-            session.mapped_ranges.size() > (metadata_cap - metadata) / (sizeof(uint32_t) + 2 * sizeof(size_t))) { return false; }
-    metadata += session.mapped_ranges.size() * (sizeof(uint32_t) + 2 * sizeof(size_t));
+    // Reserve 256 bytes per CUDA registry map node, including allocator overhead.
+    const size_t per_range = 256 + sizeof(uint32_t) + 2 * sizeof(size_t);
     const size_t capacity = session.mapped_ranges.capacity();
     if (!session.recycle_range_limit) { session.recycle_base_capacity = capacity; }
+    if (metadata >= metadata_cap || session.recycle_base_capacity >= INT32_MAX ||
+            session.recycle_base_capacity > (metadata_cap - metadata) / per_range) { return false; }
+    metadata += session.recycle_base_capacity * per_range;
     const size_t limit = std::min<size_t>(INT32_MAX,
-            session.recycle_base_capacity + (metadata_cap - metadata) / sizeof(moe_cache_mapped_range));
+            session.recycle_base_capacity + (metadata_cap - metadata) / (sizeof(moe_cache_mapped_range) + per_range));
     if (capacity > limit) { return false; }
     session.recycle_range_limit = limit;
     session.mapped_ranges.reserve(limit);
@@ -14454,6 +14511,12 @@ static int moe_cache_device_prepare(void * opaque, const ggml_moe_cache_tensor_d
         };
         MOE_CACHE_LOG("[moe-cache] source mappings reuse: retained_ranges=%zu retained_copied_bytes=%zu retained_registered_bytes=%zu new_ranges=%zu newly_uncovered_bytes=%zu\n",
                 retained_ranges, retained_staging, retained_registered, ranges.size(), pin_bytes);
+        if (retained_staging > SIZE_MAX - retained_registered ||
+                !moe_cache_mmap_admit(*session, retained_staging + retained_registered, pin_bytes, ranges.size())) {
+            MOE_CACHE_LOG("[moe-cache] mmap recycle rebuild refused before registration: saved pin or metadata budget\n");
+            ++session->recycle_decline_cap;
+            return fail();
+        }
         session->mapped_ranges.insert(session->mapped_ranges.end(), ranges.begin(), ranges.end());
         int readonly_supported = 0;
         if (cudaDeviceGetAttribute(&readonly_supported, cudaDevAttrHostRegisterReadOnlySupported,
@@ -14706,9 +14769,11 @@ static int moe_cache_device_prepare(void * opaque, const ggml_moe_cache_tensor_d
             CUDA_CHECK(cudaMemset(session->mass_trace_counts, 0, 2 * sizeof(unsigned)));
         }
         session->swap_mmap_recycle = false;
-        if (session->swap_enabled && session->swap_whole && !session->prefetch_enabled && moe_pf_mode() == 0 && !g_pf.worker.joinable() &&
+        if (session->swap_enabled && session->swap_whole &&
                 moe_cache_env_i64("GGML_MOE_CACHE_MMAP_RECYCLE", 0, 1, adaptation_value) && adaptation_value) {
-            session->swap_mmap_recycle = moe_cache_mmap_init(*session, registration_flags, page);
+            session->recycle_trace = moe_cache_env_i64("GGML_MOE_CACHE_MMAP_TRACE", 0, 1, adaptation_value) && adaptation_value;
+            if (session->prefetch_enabled || moe_pf_mode() != 0 || g_pf.worker.joinable()) { ++session->recycle_decline_prefetch; }
+            else { session->swap_mmap_recycle = moe_cache_mmap_init(*session, registration_flags, page); }
         }
         session->device_ready.store(true, std::memory_order_release);
         if (moe_onepath()) {
