@@ -3,7 +3,10 @@
 // fork (NVSTRIPE, backlog BC-NV1): see llama-moe-nvme-stripe.h. Linux only; elsewhere nothing is ever opened.
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdio>
+#include <deque>
+#include <functional>
 #include <cstdlib>
 #include <cstring>
 #include <map>
@@ -121,7 +124,60 @@ struct llama_moe_nvme_stripe::impl {
     std::atomic<int> fails_in_row{0};
     std::atomic<uint64_t> bytes0{0}, bytes1{0}, requests{0}, fallbacks{0}, fallback_bytes{0};
 
+    // LLAMA_MOE_NVME_STRIPE_HELPERS=N (default 0 = one new thread per large request, as before): N persistent threads
+    // that read the copy's half of large requests, so no thread is created per request
+    std::mutex              hmtx;
+    std::condition_variable hcv;
+    std::deque<std::function<void()>> hjobs;
+    std::vector<std::thread> helpers;
+    bool hstop = false;
+
+    void start_helpers(int n) {
+        for (int i = 0; i < n; i++) {
+            try {
+                helpers.emplace_back([this]() {
+                    for (;;) {
+                        std::function<void()> job;
+                        {
+                            std::unique_lock<std::mutex> lk(hmtx);
+                            hcv.wait(lk, [this]() { return hstop || !hjobs.empty(); });
+                            if (hjobs.empty()) {
+                                return; // stopping, nothing left
+                            }
+                            job = std::move(hjobs.front());
+                            hjobs.pop_front();
+                        }
+                        job();
+                    }
+                });
+            } catch (const std::system_error &) {
+                break; // fewer helpers; with none the per-request path is used
+            }
+        }
+    }
+
+    // run fn on a helper; false when there is none (the caller then reads it itself or on its own thread)
+    bool post(std::function<void()> fn) {
+        if (helpers.empty()) {
+            return false;
+        }
+        {
+            std::lock_guard<std::mutex> lk(hmtx);
+            hjobs.push_back(std::move(fn));
+        }
+        hcv.notify_one();
+        return true;
+    }
+
     ~impl() {
+        {
+            std::lock_guard<std::mutex> lk(hmtx);
+            hstop = true;
+        }
+        hcv.notify_all();
+        for (auto & t : helpers) {
+            t.join();
+        }
         if (fd1 >= 0) {
             close(fd1);
         }
@@ -193,8 +249,12 @@ std::shared_ptr<llama_moe_nvme_stripe> llama_moe_nvme_stripe::open(int fd0, cons
         P.stripe = stripe_align;
     }
     P.path = path;
-    fprintf(stderr, "llama_moe_nvme_stripe: armed: %s, %.2f MiB, fingerprint %016llx, stripe %zu KiB, %s%s\n", path,
-            P.size/1048576.0, (unsigned long long) fp0, P.stripe/1024, direct1 ? "O_DIRECT" : "buffered",
+    if (const char * h = getenv("LLAMA_MOE_NVME_STRIPE_HELPERS")) {
+        const long n = atol(h);
+        P.start_helpers(n > 0 ? (int) (n < 64 ? n : 64) : 0);
+    }
+    fprintf(stderr, "llama_moe_nvme_stripe: armed: %s, %.2f MiB, fingerprint %016llx, stripe %zu KiB, %s, %zu helper thread(s)%s\n", path,
+            P.size/1048576.0, (unsigned long long) fp0, P.stripe/1024, direct1 ? "O_DIRECT" : "buffered", P.helpers.size(),
             st0.st_dev == st1.st_dev ? " (WARNING: both copies are on one device, no speedup expected)" : "");
     return s;
 }
@@ -243,7 +303,24 @@ int64_t llama_moe_nvme_stripe::read_at(int fd0, void * buf, size_t n, int64_t of
         }
     };
     bool threaded = false;
-    if (any_d0 && bytes_d1 >= stripe_thread_min) {
+    if (any_d0 && bytes_d1 >= stripe_thread_min && !P.helpers.empty()) {
+        // [HELPERS] the copy's half on a persistent helper, the model file's half here
+        std::mutex dm;
+        std::condition_variable dcv;
+        bool done = false;
+        threaded = P.post([&]() {
+            run(true);
+            std::lock_guard<std::mutex> lk(dm);
+            done = true;
+            dcv.notify_one();
+        });
+        if (threaded) {
+            run(false);
+            std::unique_lock<std::mutex> lk(dm);
+            dcv.wait(lk, [&]() { return done; });
+        }
+    }
+    if (!threaded && any_d0 && bytes_d1 >= stripe_thread_min) {
         try {
             std::thread t(run, true);
             threaded = true;

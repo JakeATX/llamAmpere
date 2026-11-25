@@ -16,6 +16,8 @@
 // Environment (read when a tensor is registered with the tier):
 //   LLAMA_MOE_NVME_STRIPE2=<path>   the copy on the second drive (default unset: the single-file reader, as before)
 //   LLAMA_MOE_NVME_STRIPE_KIB=N     stripe size in KiB (default 1024, 4..1048576, a multiple of 4)
+//   LLAMA_MOE_NVME_STRIPE_HELPERS=N persistent threads (1..64) that read the copy's half of a large request (default 0:
+//                                   a new thread per request of >= 256 KiB on the copy, as in the first version)
 
 #include <cstddef>
 #include <cstdint>

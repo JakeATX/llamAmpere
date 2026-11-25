@@ -11,6 +11,7 @@
 #include <cstring>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 #if defined(__linux__)
@@ -140,8 +141,10 @@ int main() {
         }
     }
 
-    // byte identity, buffered and O_DIRECT first file, several stripe sizes
-    for (int direct = 0; direct < 2; direct++) {
+    // byte identity, buffered and O_DIRECT first file, several stripe sizes; helpers 0 (a thread per request) and 2 (persistent)
+    for (int pass = 0; pass < 4; pass++) {
+        const int direct = pass % 2;
+        if (pass >= 2) { setenv("LLAMA_MOE_NVME_STRIPE_HELPERS", "2", 1); } else { unsetenv("LLAMA_MOE_NVME_STRIPE_HELPERS"); }
         const int fd0 = open(p0.c_str(), O_RDONLY | (direct ? O_DIRECT : 0));
         if (fd0 < 0) {
             fprintf(stderr, "note: no O_DIRECT in this directory, the direct pass is skipped\n");
@@ -176,6 +179,34 @@ int main() {
             }
         }
         close(fd0);
+    }
+
+    // helpers shared by concurrent callers (the tier's read pool): 4 callers, 1 helper, every byte right
+    {
+        setenv("LLAMA_MOE_NVME_STRIPE_HELPERS", "1", 1);
+        auto s = llama_moe_nvme_stripe::open(fdb, p1.c_str(), 65536);
+        CHECK(s != nullptr);
+        std::atomic<int> wrong{0};
+        std::vector<std::thread> callers;
+        for (int t = 0; s && t < 4; t++) {
+            callers.emplace_back([&, t]() {
+                std::mt19937_64 r(100 + t);
+                void * buf = nullptr;
+                if (posix_memalign(&buf, 4096, 1u << 20) != 0) { wrong += 1; return; }
+                for (int i = 0; i < 50; i++) { // aligned requests (the tier's), so an O_DIRECT copy serves them too
+                    const size_t n = (64 + r() % 128)*4096, off = (r() % ((size - n)/4096))*4096;
+                    const int64_t got = s->read_at(fdb, buf, n, (int64_t) off);
+                    wrong += got != (int64_t) n || memcmp(buf, bytes.data() + off, n) != 0;
+                }
+                free(buf);
+            });
+        }
+        for (auto & c : callers) {
+            c.join();
+        }
+        CHECK(wrong.load() == 0);
+        CHECK(!s || s->stats().bytes1 > 0);
+        unsetenv("LLAMA_MOE_NVME_STRIPE_HELPERS");
     }
 
     // failures of the copy: the bytes come from the first file, nothing wrong is returned
