@@ -1243,7 +1243,8 @@ static inline bool slab_is_v2(size_t row_bytes, int k, int64_t K) {
 // step asks for the bytes one distance ahead of the bytes it reads (the stream runs on into the next 16-row slab or R8
 // group, which the next call reads). A prefetch is a hint only: no arithmetic, no store and no fault changes, so the
 // output is bit-identical on or off (test-moe-ai-rows checks it). Off (unset or 0) returns 0 and no prefetch is issued:
-// the kernels read the value once per call and test it once per 128-K unit, outside the tile/row loops.
+// the kernels read the value once per call and test it once per 128-K unit (in r8_group: once per unit of each token-tile
+// call, and only the first token tile of a group prefetches, so nt > 4 does not repeat the hints).
 // GGML_MOE_AI_HOST_PF_DIST = distance in bytes, default 2048, clamped to [64, 65536]: about two units of a k = 4 slab,
 // the distance the IQ row kernels measured best (GGML_MOE_CPU_SPLIT_PF, CPUCMP r8), so one unit of decode work covers
 // the DRAM latency of the line it asked for without running so far ahead that L1 evicts it first.
@@ -1512,11 +1513,12 @@ static void slab_rows_r8_pf(const uint8_t * R, int64_t a, int64_t n_out, int64_t
         const uint16_t * sg = (const uint16_t *) (R + r8_w_bytes(n_out, K)) + gi*nu*8;
         for (int t0 = 0; t0 < nt; ) {
             const int n = nt - t0 >= 4 ? (nt - t0 == 5 ? 3 : 4) : nt - t0;   // 5 = 3 + 2, 6 = 4 + 2, 7 = 4 + 3, 8 = 4 + 4
+            const int gpf = t0 == 0 ? pf : 0;   // CPUPF: the first token tile already asked for this group's lines
             switch (n) {
-                case 1:  r8_group<1>(wg, sg, K, qb, q + t0, d + t0, acc + t0, g*8, pf); break;
-                case 2:  r8_group<2>(wg, sg, K, qb, q + t0, d + t0, acc + t0, g*8, pf); break;
-                case 3:  r8_group<3>(wg, sg, K, qb, q + t0, d + t0, acc + t0, g*8, pf); break;
-                default: r8_group<4>(wg, sg, K, qb, q + t0, d + t0, acc + t0, g*8, pf); break;
+                case 1:  r8_group<1>(wg, sg, K, qb, q + t0, d + t0, acc + t0, g*8, gpf); break;
+                case 2:  r8_group<2>(wg, sg, K, qb, q + t0, d + t0, acc + t0, g*8, gpf); break;
+                case 3:  r8_group<3>(wg, sg, K, qb, q + t0, d + t0, acc + t0, g*8, gpf); break;
+                default: r8_group<4>(wg, sg, K, qb, q + t0, d + t0, acc + t0, g*8, gpf); break;
             }
             t0 += n;
         }
