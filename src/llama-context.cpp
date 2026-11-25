@@ -11759,6 +11759,13 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         }
         dense_gap    = dense.on ? dense_gap : 0;
         dense_cached = dense.cached && lctx->moe_cache ? dense_cached : 0;
+        // engagement proof of the path itself (a row may bridge nothing on a model): once per process
+        static std::atomic<bool> shown{false};
+        if (!shown.exchange(true)) {
+            LLAMA_LOG_INFO("%s: [COPYDENSE] ACTIVE: gap row %zu KiB (%s), cached row %zu KiB (%s), calibration %s, expert %.1f KiB\n",
+                    __func__, dense_gap >> 10, dense.on ? "on" : "off", dense_cached >> 10,
+                    dense.cached ? (lctx->moe_cache ? "on" : "on, no MoE cache") : "off", dense.cal ? "on" : "off", expert_size/1024.0);
+        }
     }
 
     // group consecutive experts and copy them together
