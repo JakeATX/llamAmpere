@@ -80,6 +80,9 @@ public:
     // suspended. kvtail_grow(): map retired slots again within `bytes`, empty; returns the bytes mapped.
     // The banks, views and graphs stay. resize() ends it. size() counts the live slots only.
     bool   kvtail_arm(size_t floor_bytes);
+    // fork (ING-S1c item 1, LLAMA_MOE_KVTAIL_HEADROOM=1): on a suspended cache just resized past what fits, keep live only
+    // the slots of live_bytes (the rest retired, mapped later by kvtail_grow); false: not here, nothing changed
+    bool   kvtail_prearm(size_t floor_bytes, size_t live_bytes);
     size_t kvtail_drop(size_t bytes);
     size_t kvtail_grow(size_t bytes);
     size_t kvtail_droppable() const; // bytes kvtail_drop() can still free
