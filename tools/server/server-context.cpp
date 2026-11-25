@@ -4157,6 +4157,10 @@ private:
             return false;
         }
         if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART) {
+            std::vector<uint8_t> spec_state;
+            if (spec && common_speculative_get_state(spec.get(), donor.id, spec_state)) {
+                return false; // the PART borrow refuses a drafter with per-sequence state
+            }
             const size_t n = server_prefix_borrow_part_len(n_slot, lcp, task.tokens.size(), 0, min_gain);
             return n > 0 && (size_t) sj_kvarn_rm_floor(donor.id, (llama_pos) n) >= min_gain;
         }
@@ -4360,6 +4364,13 @@ private:
         if (spec && common_speculative_get_state(spec.get(), donor->id, spec_state)) {
             return; // the drafter keeps per-sequence state that no checkpoint holds here
         }
+        // SJ-KVaRN: a cut inside a sealed body is refused, so round down to a cut both caches take (as STARTED does). The
+        // copy has the donor's layout, so the floor is taken on the donor first: a floor below the gain leaves the
+        // receiver's own prefix alone.
+        const llama_pos cut = sj_kvarn_rm_floor(donor->id, (llama_pos) best);
+        if (cut <= 0 || (size_t) cut <= have || (size_t) cut < min_gain) {
+            return;
+        }
         auto & counts = server_prefix_borrow_stats();
         const int64_t t_start = ggml_time_us();
         try {
@@ -4371,12 +4382,10 @@ private:
             if (!target_copied || !draft_copied) {
                 throw std::runtime_error("cannot finish borrowed KV copy");
             }
-            // SJ-KVaRN: a cut inside a sealed body is refused, so round down to a cut both caches take (as STARTED does).
-            // The caches are cut directly (not common_memory::seq_rm, which aborts on a refusal): a refused cut
-            // (e.g. a drafter memory that cannot be cut partially) throws and the receiver reads the full prompt.
-            const llama_pos cut = sj_kvarn_rm_floor(receiver.id, (llama_pos) best);
-            if (cut <= 0 || (size_t) cut <= have || (size_t) cut < min_gain) {
-                throw std::runtime_error("cut floor of the borrowed copy below the gain");
+            // The caches are cut directly (not common_memory::seq_rm, which aborts on a refusal): a refused cut (e.g. a
+            // drafter memory that cannot be cut partially) throws and the receiver reads the full prompt.
+            if (sj_kvarn_rm_floor(receiver.id, cut) != cut) {
+                throw std::runtime_error("cut floor of the borrowed copy differs from the donor's");
             }
             if (!llama_memory_seq_rm(llama_get_memory(ctx_tgt), receiver.id, cut, -1) ||
                     (ctx_dft && !llama_memory_seq_rm(llama_get_memory(ctx_dft), receiver.id, cut, -1))) {
