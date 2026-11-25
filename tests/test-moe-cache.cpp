@@ -7905,6 +7905,32 @@ static bool run_arena_stride(ggml_backend_t gpu, ggml_backend_t cpu,
     auto reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(gpu));
     auto pin = (bool (*)(void *, size_t))ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_host_pin");
     auto unpin = (void (*)(void *))ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_host_unpin");
+#if defined(__linux__)
+    // r102 GGML_MOE_CACHE_FILL_SPLIT=1 (port of b8f4975cb + fed5bd9d1 + cad128380): an expert source that starts inside
+    // a registered page and crosses into pageable bytes is filled split at the registration boundary: no fill failure,
+    // both requested experts (0 and 1) published by the worker path, and output equal to the reference.
+    if (const long page_size = sysconf(_SC_PAGESIZE); pin && unpin && page_size > 0 && getenv("GGML_MOE_CACHE_FILL_SPLIT") &&
+            strcmp(getenv("GGML_MOE_CACHE_FILL_SPLIT"), "1") == 0) {
+        const size_t page = (size_t)page_size;
+        const uintptr_t prefix = (uintptr_t)arena / page * page;
+        bool mixed_ok = prefix + page > (uintptr_t)arena && prefix + page < (uintptr_t)arena + bytes;
+        const bool mixed_pinned = mixed_ok && pin((void *)prefix, page);
+        mixed_ok &= mixed_pinned;
+        if (mixed_pinned) {
+            mixed_ok &= run_prompt_warm(gpu, cpu, weights, graph, reference, capture);
+            const char * batch_env = getenv("GGML_MOE_CACHE_FILL_BATCH");
+            const bool worker_batch = !batch_env || atoi(batch_env) > 1;
+            const char * path = worker_batch ? "batch-filled=" : "direct-filled=";
+            mixed_ok &= run_scenario("cache-arena-mixed-pin", nullptr, gpu, cpu, graph, reference, capture, "1", path);
+            mixed_ok &= max_field_value(capture.get(), path) == 2 && max_field_value(capture.get(), "fill-fail=") == 0;
+            mixed_ok &= capture.get().find("[FILL-SPLIT] ENGAGED") != std::string::npos ||
+                    capture.get().find("fill paths:") != std::string::npos;
+            unpin((void *)prefix);
+        }
+        ok &= mixed_ok;
+        printf("cache-arena-mixed-pin (FILL_SPLIT): %s\n", mixed_ok ? "OK" : "FAIL");
+    }
+#endif
     const bool registered = pin && unpin && pin(arena, arena_size);
     ok &= registered;
     if (registered) {

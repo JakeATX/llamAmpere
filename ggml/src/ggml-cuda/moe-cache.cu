@@ -207,6 +207,32 @@ static cudaError_t moe_h2d_async(void * dst, const void * src, size_t bytes, cud
     return moe_h2d_bounce_copy(dst, src, bytes, stream, false);
 }
 
+// fork r102 (port of b8f4975cb + fed5bd9d1): GGML_MOE_CACHE_FILL_SPLIT=1 (default off) copies expert cache fills
+// (worker batch, worker direct, prompt warm) split at host registration boundaries (ggml_cuda_memcpy_h2d_async), so a
+// source that mixes page-locked and pageable pages is copied in place instead of through the bounce buffer; a still
+// refused copy drains the stream and bounces as before. Off: moe_h2d_async.
+static bool moe_fill_split() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_MOE_CACHE_FILL_SPLIT");
+        const bool v = e && strcmp(e, "1") == 0;
+        if (v) { GGML_LOG_INFO("[FILL-SPLIT] ENGAGED: expert fills split at host registration boundaries\n"); }
+        return v;
+    }();
+    return on;
+}
+
+static cudaError_t moe_h2d_fill(void * dst, const void * src, size_t bytes, cudaStream_t stream) {
+    if (!moe_fill_split()) {
+        return moe_h2d_async(dst, src, bytes, cudaMemcpyHostToDevice, stream);
+    }
+    const cudaError_t err = ggml_cuda_memcpy_h2d_async(dst, src, bytes, stream);
+    if (err != cudaErrorInvalidValue || !dst || !src || !bytes) {
+        return err;
+    }
+    (void) cudaStreamSynchronize(stream);   // earlier fragments finish before the bounce rewrites the destination
+    return moe_h2d_bounce_copy(dst, src, bytes, stream, false);
+}
+
 // Blocking host-to-device copy from an expert source: exactly cudaMemcpy, with the same bounce on a refused copy.
 static cudaError_t moe_h2d_sync(void * dst, const void * src, size_t bytes) {
     const cudaError_t err = cudaMemcpy(dst, src, bytes, cudaMemcpyHostToDevice);
@@ -1059,6 +1085,8 @@ struct moe_cache_device {
     long long misses = 0;
     long long inserts = 0;
     long long fills = 0;
+    long long batch_fills = 0;    // worker batch fills published (logged under GGML_MOE_CACHE_FILL_SPLIT=1)
+    long long direct_fills = 0;   // worker GGML_MOE_CACHE_FILL_DIRECT fills published (same)
     long long fill_failures = 0;
     long long evictions = 0;
     // Evictions that sacrificed a hot (frequently-used) expert because every
@@ -2603,7 +2631,7 @@ static void moe_cache_worker_fill_batch(moe_cache_session * session, moe_cache_d
                 errors[i] = first_error = cudaErrorInvalidValue;
                 continue;
             }
-            errors[i] = moe_h2d_async(destinations[i], job.source, job.bytes, cudaMemcpyHostToDevice, stream);
+            errors[i] = moe_h2d_fill(destinations[i], job.source, job.bytes, stream);
             if (errors[i] != cudaSuccess) {
                 first_error = errors[i];
             } else {
@@ -2653,6 +2681,7 @@ static void moe_cache_worker_fill_batch(moe_cache_session * session, moe_cache_d
                     if (errors[i] == cudaSuccess && (!slot.prediction || !slot.prediction->closed)) {
                         moe_cache_fill_publish(*device, *pool, job, moe_cache_det() && !session->device_frozen);
                         device->fills++;
+                        device->batch_fills++;
                     } else {
                         moe_cache_slot_reset(*pool, job.slot, true);
                         if (errors[i] != cudaSuccess) {
@@ -2678,6 +2707,7 @@ static void moe_cache_worker(moe_cache_session * session, moe_cache_device * dev
     char * stage = nullptr;
     size_t stage_capacity = 0;
     std::vector<moe_cache_job> batch;
+    static const bool fill_direct = moe_cache_env_on("GGML_MOE_CACHE_FILL_DIRECT");
 
     for (;;) {
         moe_cache_job job;
@@ -2791,10 +2821,15 @@ static void moe_cache_worker(moe_cache_session * session, moe_cache_device * dev
             // [PREFILLFAST] GGML_MOE_CACHE_FILL_DIRECT=1: copy the host source straight to the slot.
             // Arena sources are page-locked, so this skips one host memcpy per fill; a pageable
             // source still works (the driver stages it). Off by default.
-            static const bool fill_direct = moe_cache_env_on("GGML_MOE_CACHE_FILL_DIRECT");
             if (!expired && error == cudaSuccess && fill_direct) {
-                error = moe_h2d_async(destination, job.source, job.bytes, cudaMemcpyHostToDevice, stream);
-                if (error == cudaSuccess) {
+                error = moe_h2d_fill(destination, job.source, job.bytes, stream);
+                if (moe_fill_split()) {
+                    // Drain even a failed split copy (earlier fragments may be queued) before releasing source and slot.
+                    const cudaError_t sync_error = cudaStreamSynchronize(stream);
+                    if (error == cudaSuccess) {
+                        error = sync_error;
+                    }
+                } else if (error == cudaSuccess) {
                     error = cudaStreamSynchronize(stream);
                 }
             } else if (!expired && error == cudaSuccess && stage && stage_capacity >= job.bytes) {
@@ -2842,6 +2877,7 @@ static void moe_cache_worker(moe_cache_session * session, moe_cache_device * dev
                     if (!expired && error == cudaSuccess && (!slot.prediction || !slot.prediction->closed)) {
                         moe_cache_fill_publish(*device, *pool, job, moe_cache_det() && !session->device_frozen);
                         device->fills++;
+                        device->direct_fills += fill_direct;
                     } else {
                         moe_cache_slot_reset(*pool, job.slot, true);
                         if (!expired && error != cudaSuccess) {
@@ -3759,6 +3795,10 @@ static void moe_cache_log_stats(moe_cache_device & device) {
             device.pair_gate_only, device.pair_neither,
             device.fused_attempts,
             device.fused_nodes, device.contention_bypasses);
+    if (moe_fill_split()) {
+        MOE_CACHE_LOG("[moe-cache] CUDA%d fill paths: batch-filled=%lld direct-filled=%lld bounced=%llu\n", device.physical,
+                device.batch_fills, device.direct_fills, (unsigned long long) g_h2d_bounced.load(std::memory_order_relaxed));
+    }
 }
 
 static void moe_cache_log_configuration(moe_cache_session & session) {
@@ -7087,7 +7127,7 @@ static int moe_cache_warm(void * opaque, const ggml_moe_cache_tensor_desc * tens
             ggml_cuda_set_device(f.device->logical);
             ok = ok && !f.device->dead.load() && !moe_cache_fail(*session, "insert") &&
                     moe_resident_host_restore(f.job.source, f.job.bytes) &&
-                    moe_h2d_async(f.destination, f.job.source, f.job.bytes, cudaMemcpyHostToDevice, stream) == cudaSuccess;
+                    moe_h2d_fill(f.destination, f.job.source, f.job.bytes, stream) == cudaSuccess;
             last = stream;
             ++batch_copies;
         }

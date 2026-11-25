@@ -1343,6 +1343,8 @@ const ggml_cuda_device_info & ggml_cuda_info();
 void ggml_cuda_set_device(int device);
 int ggml_cuda_get_device();
 bool ggml_cuda_host_pin_contains(const void * ptr, size_t size);
+// Host-to-device copy split at host registration boundaries (pinned and pageable parts copied separately).
+cudaError_t ggml_cuda_memcpy_h2d_async(void * dst, const void * src, size_t bytes, cudaStream_t stream);
 cudaError_t ggml_cuda_host_register(void * ptr, size_t size, unsigned int flags);
 void ggml_cuda_host_unregister(void * ptr);
 
