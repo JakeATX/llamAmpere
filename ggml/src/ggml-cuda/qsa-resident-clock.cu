@@ -62,6 +62,8 @@ struct qsa_clock_tensor {
     // GGML_CUDA_LSA_AHEAD_GRAPHS: launches (captures and replays) of this layer's captured stage reset; the reset counts
     // itself in ahead_host[2*(stage_n + 1) + 1] when it ends, so equal numbers mean none is still queued or running
     uint32_t g_launched = 0;
+    bool g_eager = false;    // an eager (not captured) stage reset of this layer was queued and is not known to be done
+    bool g_replayed = false; // a replay launched this layer's resolve since the last KV clear
     // GGML_CUDA_LSA_PREFETCH (opt-in, record pages): the previous LSA layer's pick fills this layer's slots on a side
     // stream; pf_done joins it back before this layer's seal refresh or resolve touches the map.
     cudaEvent_t pf_done = nullptr;
@@ -292,6 +294,8 @@ static uint64_t lsa_ahead_g_issued = 0;     // ahead copies queued at a replay c
 static uint64_t lsa_ahead_g_not_idle = 0;   // the layer's previous captured reset had not finished: no ahead copy
 static uint64_t lsa_ahead_g_no_cut = 0;     // next layer has no cut before it (or shares the stage): no ahead copy
 static bool lsa_ahead_g_logged = false;
+// recorded on the compute stream after each eager stage reset of a layer that takes graph ahead copies (never in a capture)
+static cudaEvent_t lsa_ahead_g_eager_ev[GGML_CUDA_MAX_DEVICES] = {};
 
 static void lsa_ahead_join(cudaStream_t stream, int device) {
     if (device >= 0 && lsa_ahead_pending[device]) {
@@ -403,6 +407,9 @@ static void qsa_clock_reset(ggml_backend_buffer_t buffer) {
                 entry->ahead_host[2*(size_t(entry->map.stage_n) + 1)] = 0;
                 entry->ahead_host[2*(size_t(entry->map.stage_n) + 1) + 1] = 0;
                 entry->g_launched = 0;
+                entry->g_eager = false;
+                entry->g_replayed = false;
+                entry->ahead_host[0] = 0; // empty mirror: no list from before the clear is read by a replay
             }
         }
     }
@@ -2315,12 +2322,19 @@ void ggml_cuda_lsa_page_prepare(ggml_backend_cuda_context & ctx, const ggml_tens
     // GGML_CUDA_LSA_AHEAD_GRAPHS: in a capture the reset reads the layer's armed word (set per replay by
     // ggml_cuda_lsa_ahead_replay_cut); apply is false here (nothing is queued while capturing)
     bool armed = false;
-    if (ggml_cuda_lsa_ahead_graphs() && e->map.stage_n && e->map.ahead_list && e->ahead_host && !lsa_ahead_blocked &&
-            dst->src[0]->ne[1] <= 8 && !apply) {
+    bool g_eager_reset = false;
+    if (ggml_cuda_lsa_ahead_graphs() && e->map.stage_n && e->map.ahead_list && e->ahead_host && e->device >= 0) {
         cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
         CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &cap));
-        armed = cap != cudaStreamCaptureStatusNone;
+        const bool capturing = cap != cudaStreamCaptureStatusNone;
+        armed = capturing && !lsa_ahead_blocked && dst->src[0]->ne[1] <= 8 && !apply;
         e->g_launched += armed ? 1 : 0; // every capture is launched once as it is made
+        // an eager reset may read this layer's applied list (apply) and must finish before a replay's host step
+        // rewrites the list; a captured reset queued after it covers it (the launch count), an eager one is tracked
+        g_eager_reset = !capturing;
+        if (capturing) {
+            e->g_replayed = false; // host code ran: mirror_valid is set below as before
+        }
     }
     if (e->map.stage_n) {
         // before anything reads this layer's table again
@@ -2330,6 +2344,13 @@ void ggml_cuda_lsa_page_prepare(ggml_backend_cuda_context & ctx, const ggml_tens
         CUDA_CHECK(cudaGetLastError());
         if (e->applied_used) {
             CUDA_CHECK(cudaEventRecord(e->applied_used, ctx.stream())); // the host may rewrite the applied list after this
+        }
+        if (g_eager_reset) {
+            if (!lsa_ahead_g_eager_ev[e->device]) {
+                CUDA_CHECK(cudaEventCreateWithFlags(&lsa_ahead_g_eager_ev[e->device], cudaEventDisableTiming));
+            }
+            CUDA_CHECK(cudaEventRecord(lsa_ahead_g_eager_ev[e->device], ctx.stream()));
+            e->g_eager = true;
         }
     }
     if (dst->src[0]->ne[1] > 8) return; // prefill reads every record: slots as they are, the rest from the master
@@ -2606,10 +2627,21 @@ static void lsa_ahead_g_issue(ggml_backend_cuda_context & ctx, qsa_clock_tensor 
     if (!e->mirror_valid || lsa_ahead_pending[dev]) {
         return;
     }
+    if (e->g_eager) {
+        // the device's last eager stage reset (it is after this layer's) must have run before the list is rewritten
+        const cudaError_t q = lsa_ahead_g_eager_ev[dev] ? cudaEventQuery(lsa_ahead_g_eager_ev[dev]) : cudaSuccess;
+        if (q != cudaSuccess) {
+            if (cudaPeekAtLastError() == q) (void) cudaGetLastError(); // only the error this query reported
+            ++lsa_ahead_g_not_idle;
+            return;
+        }
+        e->g_eager = false;
+    }
     const uint32_t sn = e->map.stage_n;
     const int32_t * mirror = e->ahead_host;
     int32_t * applied = e->ahead_host + (sn + 1);
-    const uint32_t n = std::min<uint32_t>(uint32_t(std::max(reinterpret_cast<const volatile int32_t *>(mirror)[0], 0)), sn);
+    const int32_t mirror_n = reinterpret_cast<const volatile int32_t *>(mirror)[0];
+    const uint32_t n = std::min<uint32_t>(uint32_t(std::max<int32_t>(mirror_n, 0)), sn);
     uint32_t k = 0;
     for (uint32_t i = 0; i < n; ++i) {
         const int32_t r = reinterpret_cast<const volatile int32_t *>(mirror)[1 + i];
@@ -2677,9 +2709,16 @@ void ggml_cuda_lsa_ahead_replay_cut(ggml_backend_cuda_context & ctx, const ggml_
             for (const auto & seen : st.nodes) {
                 twice = twice || seen.e == e;
             }
-            const uint32_t done = uint32_t(reinterpret_cast<const volatile int32_t *>(e->ahead_host)[2*(size_t(e->map.stage_n) + 1) + 1]);
+            const int32_t done_word = reinterpret_cast<const volatile int32_t *>(e->ahead_host)[2*(size_t(e->map.stage_n) + 1) + 1];
+            const uint32_t done = uint32_t(done_word);
             st.nodes.push_back({ i, e, done == e->g_launched });
             ++e->g_launched;
+            // the captured resolve writes the mirror on every launch: from the second replay after a KV clear the list
+            // is this layer's again (the clear empties it), so a replay-only run gets its ahead copies back
+            if (e->g_replayed) {
+                e->mirror_valid = true;
+            }
+            e->g_replayed = true;
         }
         if (st.nodes.empty() || twice || !cuts || n_cuts <= 0) { // twice: a body read by two attentions of one graph
             return;
