@@ -49,6 +49,7 @@ static void moe_cache_register_stub(const void * owner) {
 #include "moe-cpu-split.h"
 #include "moe-cs-greedy.h"
 #include "moe-hf-copy.cuh"
+#include "moe-swap-async-gate.h"
 #include "unary.cuh"
 
 #include <algorithm>
@@ -1259,6 +1260,11 @@ struct moe_cache_session {
     std::unique_ptr<moe_cache_session> swap_snapshot;
     std::future<moe_swap_decision> swap_decision;
     double swap_async_ms_total = 0;
+    // GGML_MOE_SWAP_ASYNC_AUTO=1: measured blocking/async planner choice (moe-swap-async-gate.h)
+    moe_swap_async_gate swap_async_gate;
+    std::chrono::steady_clock::time_point swap_async_gate_last;
+    bool swap_async_gate_started = false;
+    double swap_async_gate_plan_ms = 0.0; // blocking planner time in the scope being measured
     moe_swap_write * swap_writes_host[2] = {};
     cudaEvent_t swap_writes_event[2] = {};
     int swap_writes_cap = 0;
@@ -9273,6 +9279,29 @@ static void moe_cache_swap_step(moe_cache_session & session) {
         return;
     }
     const uint64_t scope = ++session.swap_scopes;
+    // GGML_MOE_SWAP_ASYNC_AUTO=1 (default off, ignored when GGML_MOE_SWAP_ASYNC is set non-zero): close the
+    // previous scope's measurement (wall time since its start, blocking planner time inside it).
+    static const bool async_forced = getenv("GGML_MOE_SWAP_ASYNC") && atoi(getenv("GGML_MOE_SWAP_ASYNC")) != 0;
+    static const bool async_auto = !async_forced && getenv("GGML_MOE_SWAP_ASYNC_AUTO") && atoi(getenv("GGML_MOE_SWAP_ASYNC_AUTO")) != 0;
+    if (async_auto) {
+        auto & gate = session.swap_async_gate;
+        const auto now = std::chrono::steady_clock::now();
+        if (session.swap_async_gate_started && gate.on_scope(
+                std::chrono::duration<double, std::milli>(now - session.swap_async_gate_last).count(),
+                session.swap_async_gate_plan_ms)) {
+            GGML_LOG_WARN("[moe-cache] swap async gate: phase=%s plan_share=%.4f blocking_mean_ms=%.3f async_mean_ms=%.3f scope=%llu\n",
+                    gate.phase == moe_swap_async_gate_phase::trial_async ? "trial-async" :
+                    gate.phase == moe_swap_async_gate_phase::keep_async ? "keep-async" : "keep-blocking",
+                    gate.plan_share, gate.blocking_mean_ms, gate.async_mean_ms, (unsigned long long) scope);
+        }
+        if (!session.swap_async_gate_started) {
+            GGML_LOG_WARN("[moe-cache] swap async gate: engaged windows=%u min_share=%.3f max_slowdown=%.3f (starts blocking)\n",
+                    gate.windows, gate.min_share, gate.max_slowdown);
+        }
+        session.swap_async_gate_started = true;
+        session.swap_async_gate_last = now;
+        session.swap_async_gate_plan_ms = 0.0;
+    }
     // 1) Publish fills whose bytes landed (normally during the graph just enqueued).
     if (!session.swap_inflight.empty()) {
         const cudaError_t q = cudaEventQuery(session.swap_copy_event);
@@ -9313,7 +9342,7 @@ static void moe_cache_swap_step(moe_cache_session & session) {
             session.swap_counts_pending = false;
             if (q == cudaSuccess) {
                 moe_swap_fill_policy_counts(session);
-                static const bool async = getenv("GGML_MOE_SWAP_ASYNC") && atoi(getenv("GGML_MOE_SWAP_ASYNC")) != 0;
+                const bool async = async_forced || (async_auto && session.swap_async_gate.use_async());
                 if (async) {
                     try {
                         const auto start = std::chrono::steady_clock::now();
@@ -9329,6 +9358,7 @@ static void moe_cache_swap_step(moe_cache_session & session) {
                     }
                 } else {
                     auto result = moe_cache_swap_run_plan(session);
+                    session.swap_async_gate_plan_ms += result.ms;
                     moe_cache_swap_apply_decision(session, result.pairs, result.candidates, result.ms);
                 }
             } else {
