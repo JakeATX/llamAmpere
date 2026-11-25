@@ -6555,7 +6555,7 @@ ggml_tensor * llm_graph_context::build_attn_lsa_mask(
             } else {
                 if (kv2 == nullptr) { node_why = "no plain K view"; }
                 else if (kv2->type != GGML_TYPE_F16 && kv2->type != GGML_TYPE_F32 && kv2->type != GGML_TYPE_Q8_0) { node_why = "K type unsupported"; }
-                else if (kv2->type == GGML_TYPE_Q8_0 && d_head % QK8_0 != 0) { node_why = "Q8_0 head dim not multiple of QK8_0"; }
+                else if (kv2->type == GGML_TYPE_Q8_0 && d_head % 32 != 0) { node_why = "Q8_0 head dim not a multiple of 32"; } // 32 = Q8_0 block size
                 else if (kv2->type != GGML_TYPE_Q8_0 && kv2->nb[1] % 4 != 0) { node_why = "K row stride not 4-byte aligned"; }
             }
             // Probe target GPU device supports_op before emitting any R2 node so a backend decline
@@ -6596,7 +6596,7 @@ ggml_tensor * llm_graph_context::build_attn_lsa_mask(
                         probe_k.nb[2]  = k->nb[1];
                         probe_k.buffer = kbase->buffer;
                         params[2]      = (4 << 8) | 4;
-                        params[3]      = ggml_get_op_params_i32(sj_kvarn_pending.body, 7);
+                        params[3]      = sj_kvarn_pending.body->op_params[7];
                         params[4]      = 256;
                         probe_dst.src[0] = &probe_k;
                         probe_dst.src[3] = sj_kvarn_pending.body;
