@@ -833,6 +833,10 @@ struct server_prompt_cache {
 
     size_t size() const;
 
+    // [XFER] what size() counts for these checkpoints when they sit in an entry: capacity + list node under fit_ram,
+    // else size(). A slot that copied checkpoints sizes its reservation with this, so both use one rule.
+    size_t checkpoints_ram(const std::list<common_prompt_checkpoint> & list) const;
+
     size_t n_tokens() const;
 
     // [#187] hand_over: the entry takes these checkpoints by move instead of copying them (the caller is about to

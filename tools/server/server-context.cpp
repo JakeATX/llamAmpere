@@ -4293,6 +4293,10 @@ private:
             }
             receiver.prompt = std::move(borrowed);
             receiver.lora   = requested_lora;
+            if (!xfer.empty()) {
+                xfer_reserve_held(receiver, need + xfer_bytes,
+                        xfer_bytes + checkpoint->size() + sizeof(common_prompt_checkpoint) + 2 * sizeof(void *));
+            }
             counts.engaged += 1;
             counts.tokens  += best;
             SLT_INF(receiver, "prefix borrow ENGAGED: borrowed prefix of %zu tokens from slot %d (%s; slot had %zu; %.1f ms; total %llu borrows, %llu tokens, %llu failed)\n",
@@ -4351,6 +4355,20 @@ private:
             res.push_back(cand_ptr[i]);
         }
         return res;
+    }
+
+    // [XFER] the reservation was sized from the sources' size(); the cache counts what the slot's copies really hold
+    // (capacity + list node under fit_ram). Make room for the difference, so --cache-ram sees the same number.
+    void xfer_reserve_held(const server_slot & receiver, size_t reserved, size_t reserved_ckpts) {
+        if (!prompt_cache) {
+            return;
+        }
+        const size_t held = prompt_cache->checkpoints_ram(receiver.prompt.checkpoints);
+        if (held > reserved_ckpts && held - reserved_ckpts <= SIZE_MAX - reserved) {
+            const bool ok = prompt_cache->reserve_ram(reserved + (held - reserved_ckpts));
+            SLT_DBG(receiver, "checkpoint transfer: copies hold %zu bytes, %zu reserved; room for the difference %s\n",
+                    held, reserved_ckpts, ok ? "made" : "not found");
+        }
     }
 
     // "a,b,c": the token counts of checkpoints, for the engage lines (a gate reads them to prove which one was used)
@@ -4480,6 +4498,10 @@ private:
             }
             receiver.prompt = std::move(shared);
             receiver.lora   = requested_lora;
+            if (!xfer.empty()) {
+                xfer_reserve_held(receiver, need + xfer_bytes,
+                        xfer_bytes + (checkpoint ? checkpoint->size() + sizeof(common_prompt_checkpoint) + 2 * sizeof(void *) : 0));
+            }
             if (pos_end > 0) {
                 const bool lim_tgt = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), receiver.id) < pos_end;
                 const bool lim_dft = ctx_dft ? llama_memory_seq_pos_max(llama_get_memory(ctx_dft), receiver.id) < pos_end : lim_tgt;

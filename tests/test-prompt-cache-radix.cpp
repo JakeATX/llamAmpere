@@ -104,6 +104,24 @@ int main() {
     CHECK(cache.radix.size() == 0 && cache.radix.n_nodes() == 0);
     CHECK(cache.share_pick(query, 0, 1, false, false, 0, ck, depth) == nullptr);
 
+    // [XFER] checkpoints_ram is the rule size() uses: size() off fit_ram, capacity + list node on it
+    {
+        std::list<common_prompt_checkpoint> held;
+        held.push_back(ckpt(100));
+        held.back().data_tgt.reserve(64); // capacity 64, size 8
+        CHECK(cache.checkpoints_ram(held) == 8);
+        server_prompt_cache fit(64, 0);
+        fit.fit_ram = true;
+        const size_t node = sizeof(common_prompt_checkpoint) + 2 * sizeof(void *);
+        CHECK(fit.checkpoints_ram(held) == held.back().data_tgt.capacity() + node);
+        add(fit, row(0, 0, 1), {});
+        const size_t empty_entry = fit.size();
+        fit.states.clear();
+        add(fit, row(0, 0, 1), {});
+        fit.states.back().prompt.checkpoints = held; // a copy: what an entry holding these copies counts
+        CHECK(fit.size() == empty_entry + fit.checkpoints_ram(fit.states.back().prompt.checkpoints));
+    }
+
     std::printf("test-prompt-cache-radix: PASS\n");
     return 0;
 }

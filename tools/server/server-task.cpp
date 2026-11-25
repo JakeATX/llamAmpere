@@ -1840,12 +1840,22 @@ size_t server_prompt_cache::size() const {
                 sizeof(server_prompt_cache_state) + 2 * sizeof(void *)}) {
             res = server_prompt_ram_add(res, part);
         }
-        for (const auto & checkpoint : state.prompt.checkpoints) {
-            res = server_prompt_ram_add(res, server_prompt_checkpoint_ram(checkpoint));
-            res = server_prompt_ram_add(res, sizeof(checkpoint) + 2 * sizeof(void *));
-        }
+        res = server_prompt_ram_add(res, checkpoints_ram(state.prompt.checkpoints));
     }
 
+    return res;
+}
+
+size_t server_prompt_cache::checkpoints_ram(const std::list<common_prompt_checkpoint> & list) const {
+    size_t res = 0;
+    for (const auto & checkpoint : list) {
+        if (!fit_ram) {
+            res += checkpoint.size();
+            continue;
+        }
+        res = server_prompt_ram_add(res, server_prompt_checkpoint_ram(checkpoint));
+        res = server_prompt_ram_add(res, sizeof(checkpoint) + 2 * sizeof(void *));
+    }
     return res;
 }
 
