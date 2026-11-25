@@ -317,6 +317,17 @@ static bool server_mtp_topk_verify_enabled() {
     return on;
 }
 
+// [TOPK-PLAIN] LLAMA_TOPK_PLAIN=1 (default off): a slot that does not speculate also takes the top-K candidate download,
+// so a plain step copies K logits per slot from the card instead of the whole vocabulary row. Same eligibility as the
+// verify download (chain starts with [bans,] top-k <= 64, temp > 0, no grammar / n_probs / mirostat), else unchanged.
+static bool server_topk_plain_enabled() {
+    static const bool on = [] {
+        const char * e = std::getenv("LLAMA_TOPK_PLAIN");
+        return e != nullptr && std::atoi(e) == 1;
+    }();
+    return on;
+}
+
 static bool server_mtp_gpu_verify_sampled_enabled() {
     const char * gpu_verify = std::getenv("LLAMA_MTP_GPU_VERIFY");
     return gpu_verify != nullptr && std::strcmp(gpu_verify, "1") == 0;
@@ -4472,6 +4483,12 @@ private:
                 speculative_sampler = common_sampler_get_topk_backend(slot.smpl.get(), model_tgt);
                 speculative_topk = speculative_sampler != nullptr;
             }
+            // [TOPK-PLAIN] no draft: the same candidate download for the plain steps (only when the request did not ask
+            // for full backend sampling, which stays as it is)
+            if (!slot.can_speculate() && !use_backend_sampling && !need_pre_sample_logits && server_topk_plain_enabled()) {
+                speculative_sampler = common_sampler_get_topk_backend(slot.smpl.get(), model_tgt);
+                speculative_topk = speculative_sampler != nullptr;
+            }
             use_backend_sampling &= !slot.can_speculate();
             use_backend_sampling |= speculative_sampler != nullptr;
 
@@ -4505,6 +4522,9 @@ private:
                     enabled = false;
                 }
                 if (speculative_sampler) {
+                    if (!slot.can_speculate()) {
+                        SLT_INF(slot, "TOPK-PLAIN: top-K candidate download %s\n", enabled ? "enabled" : "unavailable; using full rows");
+                    } else
                     SLT_INF(slot, "GPU %s verification %s\n", speculative_topk ? "top-K candidate" : speculative_sampled ? "sampled" : "greedy",
                             enabled ? "enabled" : "unavailable; using CPU verification");
                 }
