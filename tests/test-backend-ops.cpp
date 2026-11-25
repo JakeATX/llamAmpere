@@ -20731,7 +20731,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_dsv4_hc_fused(2560, 320, nt, false, true, 1, GGML_TYPE_Q8_0));
         test_cases.emplace_back(new test_dsv4_hc_fused(2560, 320, nt, true,  true, 2, GGML_TYPE_Q8_0));
     }
-    for (int64_t nt : { 1, 3, 5, 8 }) {
+    for (int64_t nt = 1; nt <= 8; ++nt) {
         test_cases.emplace_back(new test_dsv4_hc_fused(512, 64, nt, true,  true, 1, GGML_TYPE_Q8_0));
         test_cases.emplace_back(new test_dsv4_hc_fused(512, 64, nt, false, true, 1, GGML_TYPE_Q8_0));
     }
