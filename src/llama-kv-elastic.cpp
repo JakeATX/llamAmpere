@@ -311,7 +311,8 @@ bool llama_context::elastic_kv_prepare(const llama_batch_ext & batch) {
                 LLAMA_LOG_WARN("%s: [KVTAIL] MoE cache %.0f -> %.0f MiB: tail slots mapped again, empty (%.0f MiB free before)\n", __func__,
                         size0/1048576.0, moe_cache->size()/1048576.0, free/1048576.0);
                 if (regrow && !ink_loan_grown && moe_cache->size() > ink_loan_boot) {
-                    ink_loan_grown = true;
+                    ink_loan_grown   = true;
+                    ink_loan_regrown = true; // a prompt past the crossover gives it back by retiring, not by a shrink
                     LLAMA_LOG_WARN("%s: [KVTAIL] REGROW: take-again from the floor, the cache holds the loan again\n", __func__);
                 }
             }

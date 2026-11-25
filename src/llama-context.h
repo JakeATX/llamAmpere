@@ -736,6 +736,7 @@ private:
     // fork (CACHELOAN): after a streamed prompt, decode keeps a small reserve and the MoE cache takes the rest of the card
     bool     ink_loan       = false;  // LLAMA_INK_CACHE_LOAN=0 = off
     bool     ink_loan_grown = false;  // the cache holds the loan (sized from free VRAM at the small reserve)
+    bool     ink_loan_regrown = false; // fork (ING-S1c, LLAMA_MOE_KVTAIL_REGROW): the loan came back by a take-again from the floor
     uint32_t ink_loan_rows  = 32;     // reserve while grown (LLAMA_INK_DECODE_ROWS); short prompts run in chunks of it
     size_t   ink_loan_boot  = 0;      // cache bytes at boot
     double   ink_loan_chunk_ms  = 0;  // measured: one chunk of a short prompt at the small reserve
