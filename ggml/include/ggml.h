@@ -326,7 +326,13 @@ extern "C" {
         // FP8 E4M3 weights/KV (upstream ggml 68d20b884 uses 43, which is our TURBO2_0 - local ID 60 here;
         // upstream F8_E4M3 GGUFs are refused at load, see llama-model-loader.cpp)
         GGML_TYPE_F8_E4M3 = 60,
-        GGML_TYPE_COUNT   = 144,
+        // ---- GGML_TYPE_*_TEST range (150..159): test integration branch only ----
+        // Placeholder numbers for formats that are still being refined. They are NOT assigned format numbers: the final
+        // numbers are decided at release, and files written with a TEST number are for tests only (they may stop loading).
+        // The sub-scale (s32i4) layouts live here; the earlier layouts that were written as 131 / 132 / 144 do not load.
+        GGML_TYPE_AI8H_TEST   = 151, // Hadamard-rotated 8-bit integer with 4-bit /32 sub-scales (SPAN=128, 16-row slabs, 8.250 bpw)
+        GGML_TYPE_AI8H        = GGML_TYPE_AI8H_TEST,
+        GGML_TYPE_COUNT   = 152,
     };
 
     // [TAG_GGML_PREC]
@@ -387,6 +393,7 @@ extern "C" {
         GGML_FTYPE_MOSTLY_Q5_CR   = 30, // except 1d tensors
         GGML_FTYPE_MOSTLY_Q6_CR   = 31, // except 1d tensors
         GGML_FTYPE_MOSTLY_F8_E4M3 = 32, // except 1d tensors (upstream uses 29 = our Q8_CR)
+        GGML_FTYPE_MOSTLY_AI8H    = 33, // except 1d tensors (Hadamard-rotated 8-bit slabs)
     };
 
     // available tensor operations:
