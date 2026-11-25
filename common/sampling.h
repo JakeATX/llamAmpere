@@ -36,6 +36,16 @@
 
 struct common_sampler;
 
+// fork HOSTCPU-2: diagnostic intervals overlap (fused_topk_us is inside prepare_us). Zero
+// unless LLAMA_BOOKKEEP_TIMING is set; neither counter changes sampler state.
+struct common_sampler_prep_perf {
+    uint64_t prepare_calls = 0;
+    int64_t prepare_us = 0;
+    uint64_t fused_topk_calls = 0;
+    int64_t fused_topk_us = 0;
+};
+common_sampler_prep_perf common_sampler_get_prep_perf(const struct common_sampler * gsmpl);
+
 // llama_sampler API overloads
 
 // note: can mutate params in some cases
