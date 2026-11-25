@@ -1139,6 +1139,8 @@ struct moe_cache_device_table {
     std::vector<const void *> fallback;
     // Host addresses are distinct from the CUDA aliases in fallback.
     std::vector<const void *> copy_source;
+    // -1: retained/shared source, -2: unregistered, >=0: sole owned range.
+    std::vector<int32_t> recycle_range;
     // fork CACHEHIT: 1 where the expert lives in permanent residency (never swapped).
     std::vector<uint8_t> permanent;
     // 1 where the expert belongs to the always-resident bank: its entry points at a shared zero block
@@ -1261,6 +1263,17 @@ struct moe_cache_session {
     bool swap_enabled = false;
     bool swap_broken = false;
     bool swap_whole = false;
+    bool swap_mmap_recycle = false;
+    size_t recycle_baseline = 0;
+    size_t recycle_pinned = 0;
+    size_t recycle_peak = 0;
+    bool recycle_budget_set = false;
+    size_t recycle_range_limit = 0;
+    size_t recycle_base_capacity = 0;
+    size_t recycle_page = 0;
+    unsigned recycle_flags = 0;
+    uint64_t recycle_registered = 0, recycle_released = 0;
+    double recycle_register_ms = 0;
     bool swap_layer = false;
     bool swap_top_only = false;
     bool swap_free_probe = false;
@@ -8621,8 +8634,129 @@ static void moe_swap_push_address(std::vector<moe_swap_write> & writes, moe_cach
     }
 }
 
-// Mark landed fills valid. With publish=false (after a device sync, tables
-// about to be rebuilt) only host state changes.
+static bool moe_cache_mmap_span(const moe_cache_device_table & table, int32_t expert, size_t page,
+        moe_cache_mapped_range & range) {
+    const size_t count = (size_t)table.desc.n_expert, stride = table.host_stride, bytes = table.desc.expert_size;
+    const uintptr_t base = (uintptr_t)table.desc.data;
+    if (!page || (page & (page - 1)) || expert < 0 || (size_t)expert >= count || !stride || !bytes ||
+            bytes > stride || count - 1 > (UINTPTR_MAX - base) / stride) { return false; }
+    const uintptr_t last = base + (count - 1) * stride;
+    if (bytes > UINTPTR_MAX - last) { return false; }
+    const uintptr_t host = base + (size_t)expert * stride;
+    if (bytes > UINTPTR_MAX - host || page - 1 > UINTPTR_MAX - host - bytes) { return false; }
+    range.begin = host & ~(uintptr_t)(page - 1);
+    range.end = (host + bytes + page - 1) & ~(uintptr_t)(page - 1);
+    return range.begin >= base && range.end <= last + bytes;
+}
+
+// All three registrations succeed before any fallback or slot is changed.
+static bool moe_cache_mmap_register(moe_cache_session & session, const moe_swap_pair * pairs) {
+    if (!session.swap_mmap_recycle) { return true; }
+#if defined(__linux__) && CUDART_VERSION >= 11010 && !defined(GGML_USE_HIP)
+    struct pending { moe_cache_device_table * table; int32_t expert; size_t range; };
+    std::array<pending, 3> added{};
+    size_t count = 0, bytes = 0;
+    for (size_t k = 0; k < 3; ++k) {
+        const auto & p = pairs[k];
+        if (p.free) { continue; }
+        const auto & slot = p.pool->slots[p.slot];
+        auto & table = session.device_tables.at(slot.key.tensor);
+        if (table.fallback[slot.key.expert]) { continue; }
+        moe_cache_mapped_range span;
+        if (table.recycle_range.empty() || table.recycle_range[slot.key.expert] != -2 ||
+                !moe_cache_mmap_span(table, slot.key.expert, session.recycle_page, span) ||
+                span.end - span.begin > (96u << 20) - bytes) { return false; }
+        bytes += span.end - span.begin;
+    }
+    if (!bytes) { return true; }
+    const size_t cap = 96u << 20, floor = 5ull << 30;
+    if (moe_pf_mode() != 0 || g_pf.worker.joinable() || session.prefetch_enabled ||
+            session.recycle_pinned > session.recycle_baseline + cap - bytes ||
+            moe_cache_mem_available() < floor + bytes ||
+            !moe_cache_cgroup_headroom(bytes, session.recycle_pinned)) { return false; }
+    const auto start = std::chrono::steady_clock::now();
+    int64_t fail_after = -1;
+    (void)moe_cache_env_i64("GGML_MOE_CACHE_MMAP_FAIL_AFTER", 0, 3, fail_after);
+    bool ok = true;
+    for (size_t k = 0; k < 3 && ok; ++k) {
+        const auto & p = pairs[k];
+        if (p.free) { continue; }
+        const auto & slot = p.pool->slots[p.slot];
+        auto & table = session.device_tables.at(slot.key.tensor);
+        const int32_t expert = slot.key.expert;
+        if (table.fallback[expert]) { continue; }
+        if (fail_after >= 0 && count >= (size_t)fail_after) { ok = false; break; }
+        moe_cache_mapped_range next;
+        if (!moe_cache_mmap_span(table, expert, session.recycle_page, next)) { ok = false; break; }
+        size_t index = 0;
+        while (index < session.mapped_ranges.size() && session.mapped_ranges[index].end) { ++index; }
+        if (index == session.mapped_ranges.size()) {
+            if (index >= session.recycle_range_limit) { ok = false; break; }
+            session.mapped_ranges.push_back({}); // capacity reserved before enabling
+        }
+        for (const auto & range : session.mapped_ranges) {
+            if (range.end && range.begin < next.end && next.begin < range.end) { ok = false; break; }
+        }
+        if (!ok) { break; }
+        if (ggml_cuda_host_register((void *)next.begin, next.end - next.begin, session.recycle_flags) != cudaSuccess) {
+            (void)cudaGetLastError(); ok = false; break;
+        }
+        next.registered = true;
+        if (cudaHostGetDevicePointer(&next.device, (void *)next.begin, 0) != cudaSuccess) {
+            (void)cudaGetLastError();
+            ggml_cuda_host_unregister((void *)next.begin);
+            ok = false; break;
+        }
+        session.mapped_ranges[index] = next;
+        session.recycle_pinned += next.end - next.begin;
+        session.recycle_peak = std::max(session.recycle_peak, session.recycle_pinned);
+        added[count++] = {&table, expert, index};
+    }
+    if (moe_cache_mem_available() < floor || (fail_after >= 0 && count >= (size_t)fail_after)) { ok = false; }
+    session.recycle_register_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    for (size_t i = 0; i < count; ++i) {
+        const auto & item = added[i];
+        auto & range = session.mapped_ranges[item.range];
+        if (!ok) {
+            ggml_cuda_host_unregister((void *)range.begin);
+            session.recycle_pinned -= range.end - range.begin;
+            range = {};
+        } else {
+            const uintptr_t host = (uintptr_t)item.table->desc.data + (size_t)item.expert * item.table->host_stride;
+            item.table->fallback[item.expert] = (const char *)range.device + (host - range.begin);
+            // CPU readers keep the mmap address even after this registration retires.
+            __atomic_store_n(&item.table->copy_source[item.expert], (const void *)host, __ATOMIC_RELEASE);
+            item.table->recycle_range[item.expert] = (int32_t)item.range;
+            ++session.recycle_registered;
+        }
+    }
+    return ok;
+#else
+    GGML_UNUSED(session); GGML_UNUSED(pairs);
+    return false;
+#endif
+}
+
+static void moe_cache_mmap_retire(moe_cache_session & session) {
+    if (!session.swap_mmap_recycle) { return; }
+    for (const auto & fill : session.swap_inflight) {
+        auto & table = *fill.table;
+        if (table.recycle_range.empty() || table.recycle_range[fill.expert] < 0) { continue; }
+        auto & range = session.mapped_ranges[table.recycle_range[fill.expert]];
+        // The registry drains all devices after the resident address was published.
+        // The mmap bytes and CPU source pointer remain valid without page locking.
+        ggml_cuda_host_unregister((void *)range.begin);
+        session.recycle_pinned -= range.end - range.begin;
+        range = {};
+        table.fallback[fill.expert] = nullptr;
+        table.recycle_range[fill.expert] = -2;
+        ++session.recycle_released;
+    }
+}
+
+static bool moe_cache_mmap_init(moe_cache_session & session, unsigned flags, size_t page);
+
+// Mark landed fills valid. With publish=false only host state changes.
 static void moe_cache_swap_commit(moe_cache_session & session, bool ok, bool publish) {
     if (session.swap_inflight.empty()) {
         return;
@@ -8653,13 +8787,15 @@ static void moe_cache_swap_commit(moe_cache_session & session, bool ok, bool pub
         }
     }
     session.swap_commits += session.swap_inflight.size();
-    session.swap_inflight.clear();
     session.swap_inflight_bytes = 0;
     if (publish && !moe_cache_swap_launch(session, writes)) {
         MOE_CACHE_LOG("[moe-cache] swap publish failed; swaps stop, tables stay exact\n");
         (void) cudaGetLastError();
         session.swap_broken = true;
+    } else if (ok && publish) {
+        moe_cache_mmap_retire(session);
     }
+    session.swap_inflight.clear();
 }
 
 // fork SWAPPOL: swap payback per (layer, expert), host only (GGML_MOE_SWAP_STATS). One projection (kind 0) stands
@@ -8813,7 +8949,8 @@ static std::vector<moe_swap_pair> moe_cache_swap_whole_pairs(moe_cache_session &
                     const auto found = pool->map.find({table.desc.data, e});
                     if (found != pool->map.end()) {
                         const auto & slot = pool->slots[found->second];
-                        if (slot.state != moe_cache_slot_state::valid || slot.readers || slot.staging || !table.fallback[e]) { usable = false; break; }
+                        if (slot.state != moe_cache_slot_state::valid || slot.readers || slot.staging || (!table.fallback[e] &&
+                                (!session.swap_mmap_recycle || table.recycle_range.empty() || table.recycle_range[e] != -2))) { usable = false; break; }
                         item.slots[k] = found->second;
                         ++present;
                     } else if (session.swap_cold_prune && k == 0 && !(item.score >= 2.0f && item.score > session.swap_margin)) {
@@ -9048,7 +9185,9 @@ static void moe_cache_swap_apply_decision(moe_cache_session & session, const std
                 } else {
                     const auto found = session.device_tables.find(slot.key.tensor);
                     if (slot.state != moe_cache_slot_state::valid || found == session.device_tables.end() ||
-                            found->second.permanent[slot.key.expert] || !found->second.fallback[slot.key.expert]) { valid = false; break; }
+                            found->second.permanent[slot.key.expert] || (!found->second.fallback[slot.key.expert] &&
+                            (!session.swap_mmap_recycle || found->second.recycle_range.empty() ||
+                             found->second.recycle_range[slot.key.expert] != -2))) { valid = false; break; }
                 }
             }
             if (!valid) { continue; }
@@ -9061,7 +9200,7 @@ static void moe_cache_swap_apply_decision(moe_cache_session & session, const std
             } catch (const std::bad_alloc &) {
                 // Roll back reservations before any resident slot or table changes.
             }
-            if (inserted != 3) {
+            if (inserted != 3 || !moe_cache_mmap_register(session, pairs.data() + index)) {
                 for (size_t k = 0; k < inserted; ++k) {
                     const auto & p = pairs[index + k];
                     p.pool->map.erase({p.table->desc.data, p.expert});
@@ -9162,6 +9301,7 @@ static std::unique_ptr<moe_cache_session> moe_cache_swap_snapshot(const moe_cach
         std::unique_ptr<moe_cache_session> copy = {}) {
     if (!copy) { copy.reset(new moe_cache_session); }
     copy->swap_whole = session.swap_whole;
+    copy->swap_mmap_recycle = session.swap_mmap_recycle;
     copy->swap_layer = session.swap_layer;
     copy->swap_decay_after = session.swap_decay_after;
     copy->swap_max = session.swap_max;
@@ -9320,6 +9460,53 @@ bool ggml_cuda_moe_cache_swap_async_test() {
         }
         printf("cache-prefetch off held/release/idempotent: %s (6 CPU cases)\n", staging_ok ? "OK" : "FAIL");
         ok &= staging_ok;
+    }
+    {
+        moe_cache_session layout;
+        auto & table = layout.device_tables[&keys[0]];
+        constexpr uintptr_t base = 0x100000;
+        constexpr size_t page = 4096;
+        table.desc.data = (const void *)base;
+        table.desc.n_expert = 8; table.desc.expert_size = page; table.host_stride = page;
+        table.addresses.assign(8, (const void *)0x800000);
+        table.fallback.assign(8, nullptr); table.copy_source.assign(8, nullptr);
+        table.permanent.assign(8, 0); table.permanent[7] = 1;
+        layout.mapped_ranges = {
+            {base + page, base + 2 * page, (void *)(base + page), nullptr, true},
+            {base + 2 * page, base + 4 * page, (void *)(base + 2 * page), nullptr, true},
+            {base + 4 * page, base + 5 * page, (void *)(base + 4 * page), (void *)0x900000, false},
+            {base + 5 * page + page / 2, base + 6 * page + page / 2, (void *)0xa00000, nullptr, true},
+        };
+        for (size_t e = 1; e <= 4; ++e) {
+            table.addresses[e] = table.fallback[e] = (const void *)(base + e * page);
+            table.copy_source[e] = (const void *)(base + e * page);
+        }
+        const bool initialized = moe_cache_mmap_init(layout, 0, page);
+        const bool classified = initialized && table.recycle_range == std::vector<int32_t>{-2, 0, -1, -1, -1, -1, -1, -1};
+        const bool budget = initialized && layout.recycle_baseline == 5 * page &&
+                layout.mapped_ranges.capacity() >= layout.recycle_range_limit;
+        if (!classified || !budget || moe_cache_mmap_init(layout, 0, 3)) {
+            fprintf(stderr, "cache-swap-async: mmap sole-owner/shared/staging/partial-page/permanent classification failed\n");
+            ok = false;
+        }
+        auto rounded = table;
+        rounded.desc.expert_size = rounded.host_stride = 1024;
+        moe_cache_mapped_range span;
+        if (!moe_cache_mmap_span(rounded, 3, page, span) || span.begin != base || span.end != base + page) {
+            fprintf(stderr, "cache-swap-async: mmap expert page rounding failed\n"); ok = false;
+        }
+        rounded.desc.data = (const void *)(base + 1);
+        if (moe_cache_mmap_span(rounded, 0, page, span)) {
+            fprintf(stderr, "cache-swap-async: mmap registration must not include neighboring allocation\n"); ok = false;
+        }
+        const size_t initial_limit = layout.recycle_range_limit;
+        const size_t initial_baseline = layout.recycle_baseline;
+        table.borrowed = (const void *)base;
+        if (!moe_cache_mmap_init(layout, 0, page) || layout.recycle_range_limit != initial_limit ||
+                layout.recycle_baseline != initial_baseline || table.recycle_range != std::vector<int32_t>(8, -1)) {
+            fprintf(stderr, "cache-swap-async: mmap borrowed source must stay retained\n");
+            ok = false;
+        }
     }
     for (bool whole : {false, true}) {
         for (bool prior : {false, true}) {
@@ -9565,7 +9752,11 @@ static void moe_cache_swap_release(moe_cache_session & session) {
                 (unsigned long long)session.swap_bytes_total, (unsigned long long)session.swap_commits,
                 session.swap_host_ms_total, session.swap_land_ms_total, (unsigned long long)session.swap_scopes, session.swap_async_ms_total);
     }
+    if (session.swap_mmap_recycle) { MOE_CACHE_LOG("[moe-cache] mmap recycle totals: enabled=%d pinned_bytes=%zu baseline_bytes=%zu peak_bytes=%zu registered=%llu released=%llu registration_ms=%.3f\n",
+            session.swap_mmap_recycle, session.recycle_pinned, session.recycle_baseline, session.recycle_peak,
+            (unsigned long long)session.recycle_registered, (unsigned long long)session.recycle_released, session.recycle_register_ms); }
     moe_cache_swap_commit(session, true, false);
+    session.swap_mmap_recycle = false;
     moe_cache_swap_free(session);
     session.swap_groups.clear();
     session.swap_prev.clear();
@@ -9785,6 +9976,12 @@ static void moe_cache_device_release(moe_cache_session & session, bool retain_so
             }
         }
         session.mapped_ranges.clear();
+        if (session.recycle_range_limit) {
+            std::vector<moe_cache_mapped_range>().swap(session.mapped_ranges);
+        }
+        session.recycle_range_limit = session.recycle_base_capacity = 0;
+        session.recycle_budget_set = false;
+        session.recycle_baseline = session.recycle_pinned = session.recycle_peak = 0;
     }
     session.device_tables.clear();
     session.device_frozen = false;
@@ -13786,10 +13983,93 @@ public:
         if (found) { *found = index; }
         return (const char *)range.device + (begin - range.begin);
     }
+    bool overlaps(uintptr_t begin, size_t bytes) const {
+        if (!bytes || bytes > UINTPTR_MAX - begin) { return true; }
+        const auto end = std::lower_bound(order.begin(), order.end(), begin + bytes,
+                [&](size_t index, uintptr_t address) { return ranges[index].begin < address; });
+        return end != order.begin() && ranges[prefix[(size_t)(end - order.begin() - 1)]].end > begin;
+    }
 private:
     const std::vector<moe_cache_mapped_range> & ranges;
     std::vector<size_t> order, prefix;
 };
+
+// Keep merged ranges intact. Rounded boundary pages must stay inside the tensor.
+static bool moe_cache_mmap_init(moe_cache_session & session, unsigned flags, size_t page) {
+    if (!page || (page & (page - 1))) { return false; }
+    const size_t metadata_cap = 4u << 20;
+    size_t metadata = session.device_tables.size() * 2 * sizeof(std::vector<int32_t>);
+    for (const auto & entry : session.device_tables) {
+        if (entry.second.addresses.size() > (metadata_cap - std::min(metadata, metadata_cap)) / (2 * sizeof(int32_t))) { return false; }
+        metadata += entry.second.addresses.size() * 2 * sizeof(int32_t); // live and planner snapshot
+    }
+    if (metadata >= metadata_cap || session.mapped_ranges.size() >= INT32_MAX ||
+            session.mapped_ranges.size() > (metadata_cap - metadata) / (sizeof(uint32_t) + 2 * sizeof(size_t))) { return false; }
+    metadata += session.mapped_ranges.size() * (sizeof(uint32_t) + 2 * sizeof(size_t));
+    const size_t capacity = session.mapped_ranges.capacity();
+    if (!session.recycle_range_limit) { session.recycle_base_capacity = capacity; }
+    const size_t limit = std::min<size_t>(INT32_MAX,
+            session.recycle_base_capacity + (metadata_cap - metadata) / sizeof(moe_cache_mapped_range));
+    if (capacity > limit) { return false; }
+    session.recycle_range_limit = limit;
+    session.mapped_ranges.reserve(limit);
+    std::vector<uint32_t> users(session.mapped_ranges.size(), 0);
+    moe_cache_mapping_index mappings(session.mapped_ranges);
+    for (const auto & entry : session.device_tables) {
+        const auto & table = entry.second;
+        if (table.borrowed || table.permanent_sources) { continue; }
+        for (size_t e = 0; e < table.fallback.size(); ++e) {
+            size_t index = 0;
+            const uintptr_t base = (uintptr_t)table.desc.data;
+            if (!table.host_stride || e > (UINTPTR_MAX - base) / table.host_stride) { continue; }
+            if (mappings.find(base + e * table.host_stride, table.desc.expert_size, &index)) { ++users[index]; }
+        }
+    }
+    size_t owned = 0, resident = 0, eligible = 0;
+    for (auto & entry : session.device_tables) {
+        auto & table = entry.second;
+        table.recycle_range.assign(table.addresses.size(), -1);
+        if (table.borrowed || table.permanent_sources) { continue; }
+        for (size_t e = 0; e < table.addresses.size(); ++e) {
+            if (table.permanent[e]) { continue; }
+            resident += table.addresses[e] != table.fallback[e];
+            const uintptr_t base = (uintptr_t)table.desc.data;
+            if (!table.host_stride || e > (UINTPTR_MAX - base) / table.host_stride) { continue; }
+            const uintptr_t host = base + e * table.host_stride;
+            const size_t bytes = table.desc.expert_size;
+            moe_cache_mapped_range span;
+            if (!moe_cache_mmap_span(table, (int32_t)e, page, span)) { continue; }
+            size_t index = 0;
+            const void * alias = mappings.find(host, bytes, &index);
+            if (alias) {
+                const auto & range = session.mapped_ranges[index];
+                if (alias == table.fallback[e] && table.copy_source[e] == (const void *)host && range.registered && !range.staging && range.begin == span.begin && range.end == span.end && users[index] == 1) {
+                    table.recycle_range[e] = (int32_t)index;
+                    ++owned;
+                }
+            } else if (!table.fallback[e] && !mappings.overlaps(span.begin, span.end - span.begin)) {
+                table.recycle_range[e] = -2;
+                eligible += table.addresses[e] != nullptr;
+            }
+        }
+    }
+    session.recycle_flags = flags;
+    session.recycle_page = page;
+    session.recycle_pinned = 0;
+    for (const auto & range : session.mapped_ranges) {
+        if (range.registered || range.staging) { session.recycle_pinned += range.end - range.begin; }
+    }
+    if (session.recycle_pinned > SIZE_MAX - (96u << 20)) { return false; }
+    if (!session.recycle_budget_set) {
+        session.recycle_baseline = session.recycle_pinned;
+        session.recycle_budget_set = true;
+    }
+    session.recycle_peak = std::max(session.recycle_peak, session.recycle_pinned);
+    if (session.recycle_pinned > session.recycle_baseline + (96u << 20)) { return false; }
+    MOE_CACHE_LOG("[moe-cache] mmap recycle: initial_resident_projections=%zu registerable_resident_projections=%zu sole_owner_ranges=%zu baseline_bytes=%zu extra_cap_bytes=%u metadata_cap_bytes=%zu; merged ranges retained, synchronous retirement\n",
+            resident, eligible, owned, session.recycle_baseline, 96u << 20, metadata_cap);
+    return true;
+}
 
 #if (defined(__linux__) || defined(_WIN32)) && CUDART_VERSION >= 11010 && !defined(GGML_USE_HIP)
 static void * moe_cache_host_alias(const void * source, size_t bytes) {
@@ -14424,6 +14704,11 @@ static int moe_cache_device_prepare(void * opaque, const ggml_moe_cache_tensor_d
             CUDA_CHECK(cudaMalloc(&session->mass_trace, 16384 * sizeof(moe_mass_record)));
             CUDA_CHECK(cudaMalloc((void **) &session->mass_trace_counts, 2 * sizeof(unsigned)));
             CUDA_CHECK(cudaMemset(session->mass_trace_counts, 0, 2 * sizeof(unsigned)));
+        }
+        session->swap_mmap_recycle = false;
+        if (session->swap_enabled && session->swap_whole && !session->prefetch_enabled && moe_pf_mode() == 0 && !g_pf.worker.joinable() &&
+                moe_cache_env_i64("GGML_MOE_CACHE_MMAP_RECYCLE", 0, 1, adaptation_value) && adaptation_value) {
+            session->swap_mmap_recycle = moe_cache_mmap_init(*session, registration_flags, page);
         }
         session->device_ready.store(true, std::memory_order_release);
         if (moe_onepath()) {
