@@ -21,6 +21,18 @@ int ggml_cuda_nvfp4pf_mode() {
     return mode;
 }
 
+int ggml_cuda_nvfp4pf_min_t() {
+    static const int min_t = [] {
+        const char * e = getenv("GGML_CUDA_NVFP4PF_MIN_T");
+        if (!e || !*e) {
+            return 512; // default 512; GGML_CUDA_NVFP4PF_MIN_T=64 opts in to the lower floor (not gated yet)
+        }
+        const int v = atoi(e);
+        return v > 0 ? v : 512;
+    }();
+    return min_t;
+}
+
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 #include "nk-pf-mm.cuh"
 #include "nvfp4pf-kern.cuh"
@@ -51,7 +63,7 @@ bool ggml_cuda_nvfp4pf_try_mode(ggml_backend_cuda_context & ctx, const ggml_tens
     }
     if (src0->type != GGML_TYPE_NVFP4 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32 ||
             K % 128 != 0 || M % 16 != 0 || K > INT_MAX || M > INT_MAX || n_expert <= 0 || n_expert > NVFP4PF_MAX_EXPERTS ||
-            n_tok < 512 || n_tok > INT_MAX || src0->ne[3] != 1 || src1->ne[2] != n_tok || src1->ne[3] != 1 || ids->ne[2] != 1 ||
+            n_tok < ggml_cuda_nvfp4pf_min_t() || n_tok > INT_MAX || src0->ne[3] != 1 || src1->ne[2] != n_tok || src1->ne[3] != 1 || ids->ne[2] != 1 ||
             ids->ne[3] != 1) {
         return false;
     }
@@ -148,7 +160,7 @@ double ggml_cuda_nvfp4pf_bench_kern(ggml_backend_cuda_context & ctx, const ggml_
     }
     const int64_t K = src0->ne[0], M = src0->ne[1], n_expert = src0->ne[2];
     const int64_t ne11 = src1->ne[1], n_used = ids->ne[0], n_tok = ids->ne[1];
-    if (K <= 0 || M <= 0 || K % 128 != 0 || M % 16 != 0 || n_expert <= 0 || n_expert > NVFP4PF_MAX_EXPERTS || n_tok < 512) {
+    if (K <= 0 || M <= 0 || K % 128 != 0 || M % 16 != 0 || n_expert <= 0 || n_expert > NVFP4PF_MAX_EXPERTS || n_tok < ggml_cuda_nvfp4pf_min_t()) {
         return -1.0;
     }
     const int64_t n_rows = ne11 * n_tok, n_pairs = n_used * n_tok;
