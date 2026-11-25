@@ -1647,6 +1647,10 @@ struct llm_graph_context {
     };
     mutable moe_hot_bank  moe_hot;
     mutable ggml_tensor * moe_weights_override = nullptr;
+    // fork (LOOPSCALE): per-pass expert output row scales of the next build_moe_ffn call ([m, n_expert] planes, set by
+    // the model, consumed by the call): gate_up rows before the activation, down rows before the router weights
+    mutable ggml_tensor * moe_pass_scale_gate_up = nullptr;
+    mutable ggml_tensor * moe_pass_scale_down    = nullptr;
     mutable bool          moe_defer_reduce     = false;
     mutable bool          moe_b1_bypass        = false; // [B1] hot bank call inside the routing phase: compute it now
     mutable ggml_tensor * moe_route_skip       = nullptr; // per-route value >= 0: the cold MUL_MAT_IDs may skip the route

@@ -16,6 +16,7 @@
 #include "llama-moe-cache.h"
 #include "llama-ink-stream.h"
 #include "llama-peer-experts.h"
+#include "llama-pass-scale.h"
 #include "llama-batch.h"
 #include "llama-cparams.h"
 #include "llama-sampler.h"
@@ -3337,6 +3338,12 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     const int64_t n_tokens = cur->ne[1];
     const bool weight_before_ffn = arch == LLM_ARCH_LLAMA4; // for llama4, we apply the sigmoid-ed weights before the FFN
 
+    // fork (LOOPSCALE): take the per-pass row scales of this call (llama-pass-scale.h)
+    ggml_tensor * pass_scale_gate_up = moe_pass_scale_gate_up;
+    ggml_tensor * pass_scale_down    = moe_pass_scale_down;
+    moe_pass_scale_gate_up = nullptr;
+    moe_pass_scale_down    = nullptr;
+
     ggml_tensor * logits = nullptr;
 
     if (probs_in == nullptr) {
@@ -3521,6 +3528,20 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             up_exps && gate_exps && down_exps && !gate_up_exps &&
             ai_unit(moe_hot.up) && ai_unit(moe_hot.gate) && ai_unit(moe_hot.down)) {
         moe_hot = {};
+    }
+    // fork (LOOPSCALE): the hot/cold bank paths do not apply pass scales; such a layer runs without them (warned once)
+    if (moe_hot.hot_map != nullptr && (pass_scale_gate_up || pass_scale_down)) {
+        static bool warned = false;
+        if (!warned) {
+            warned = true;
+            LLAMA_LOG_WARN("%s: pass scales are not applied on hot-bank MoE layers (first: layer %d)\n", __func__, il);
+        }
+        pass_scale_gate_up = nullptr;
+        pass_scale_down    = nullptr;
+    }
+    // the merged gate_up projection only
+    if (pass_scale_gate_up && !gate_up_exps) {
+        GGML_ABORT("%s: a gate_up pass scale needs merged gate_up experts (layer %d)", __func__, il);
     }
     if (moe_hot.hot_map != nullptr) {
         // split the selected experts between the hot bank and the cold bank; each bank runs on all
@@ -3772,6 +3793,11 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 cb(gate_up, "ffn_moe_gate_up_biased", il);
             }
 
+            if (pass_scale_gate_up) {
+                gate_up = llama_pass_scale_apply(ctx0, gate_up, pass_scale_gate_up, ids);
+                cb(gate_up, "ffn_moe_gate_up_pass_scaled", il);
+            }
+
             const int64_t n_ff = gate_up->ne[0] / 2;
             cur = ggml_view_3d(ctx0, gate_up, n_ff, gate_up->ne[1], gate_up->ne[2], gate_up->nb[1], gate_up->nb[2], 0);
             cb(cur, "ffn_moe_gate", il);
@@ -3993,6 +4019,11 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     if (down_exps_s) {
         cb(experts, "ffn_moe_down_scaled", il);
+    }
+
+    if (pass_scale_down) {
+        experts = llama_pass_scale_apply(ctx0, experts, pass_scale_down, selected_experts);
+        cb(experts, "ffn_moe_down_pass_scaled", il);
     }
 
     if (down_exps_b) {
