@@ -24389,6 +24389,28 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(n_q, 24, 4, 12, 600, true, false, GGML_TYPE_F16, 128, false,
                                                                  GGML_TYPE_F32, 4, 4, 1, 0, 11));
     }
+    // [WIDEVERIFY] GGML_SJKVARN_WIDE_VERIFY=1 coverage at the 27B shape (nh 24, hkv 4): uneven splits (7, 13, 97),
+    // ring lengths 300 and 1100, causal partial last strip / all-open body / row_mask / fully masked body records
+    // (mask_mode 2 and 8), f16_sink on/off, tq6_0 and f16 staging, plus per-head mask decline (mask_mode 7 and 10).
+    for (int64_t n_q : {8, 9, 12, 16}) {
+        test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(n_q, 24, 4,  7,  300, false, false, GGML_TYPE_TQ6_0, 128, true));
+        test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(n_q, 24, 4, 13, 1100, false, false, GGML_TYPE_TQ6_0, 128, false));
+        test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(n_q, 24, 4, 97,  300, false, false, GGML_TYPE_TQ6_0, 128, true,
+                                                                 GGML_TYPE_F32, 4, 4, 1));
+        test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(n_q, 24, 4, 13,  300, false, false, GGML_TYPE_F16,   128, false));
+        test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(n_q, 24, 4,  7,  300, false, false, GGML_TYPE_F16,   128, true));
+        test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(n_q, 24, 4, 13,  300, true,  false, GGML_TYPE_TQ6_0, 128, true));
+        test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(n_q, 24, 4, 13,  300, false, false, GGML_TYPE_TQ6_0, 128, true,
+                                                                 GGML_TYPE_F32, 4, 4, 0, 0, 2));
+        test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(n_q, 24, 4, 13,  300, false, false, GGML_TYPE_TQ6_0, 128, true,
+                                                                 GGML_TYPE_F32, 4, 4, 0, 0, 8));
+    }
+    for (int64_t n_q : {9, 12, 16}) {
+        test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(n_q, 24, 4,  7,  300, false, false, GGML_TYPE_TQ6_0, 128, true,
+                                                                 GGML_TYPE_F32, 4, 4, 0, 0, 7));
+        test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(n_q, 24, 4,  7,  300, false, false, GGML_TYPE_TQ6_0, 128, true,
+                                                                 GGML_TYPE_F32, 4, 4, 0, 0, 10));
+    }
     test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(12,  4, 4, 2, 200)); // GQA 1, 12 rows
     // V16 single-pass 4/4 verify coverage: partial-warp widths (9/10/12/15/16), multi-group bodies, Q8_0/TQ6_0 staging,
     // f16_sink off/on, rot=0/1/2, even GQA 2/4/8, and a 1-group body (small split count).
@@ -26051,6 +26073,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
                     for (ggml_type t : { GGML_TYPE_Q6_K, GGML_TYPE_Q8_0 }) {
                         test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, mk.first, n, mk.second, {1, 1}, {1, 1}));
                     }
+                }
+            }
+            return test_cases;
+        }
+        // [WIDEVERIFY] GGML_TEST_AIV2_PERF=wideverify: attention-only A/B perf set for wide verify at 27B shape
+        // (widths 8, 9, 12, 16 x {775, 1560} records + 300 ring, ~100K and ~200K, rot 1)
+        if (std::string(getenv("GGML_TEST_AIV2_PERF")) == "wideverify") {
+            for (int64_t ng : { 775, 1560 }) {
+                for (int64_t n_q : { 8, 9, 12, 16 }) {
+                    test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(n_q, 24, 4, ng, 300, false, false, GGML_TYPE_TQ6_0, 128, true,
+                                                                             GGML_TYPE_F32, 4, 4, 1));
                 }
             }
             return test_cases;

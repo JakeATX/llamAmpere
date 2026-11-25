@@ -1,6 +1,7 @@
 #include "common.cuh"
 #include "fattn-common.cuh"
 #include "fattn-mma-f16.cuh"
+#include "fattn-sjkvarn-wide.cuh"
 #include "../ggml-sjkvarn.h"
 
 #include <algorithm>
@@ -291,6 +292,10 @@ bool ggml_cuda_flash_attn_ext_sj_kvarn_compact(ggml_backend_cuda_context & ctx, 
     GGML_UNUSED_VARS(ctx, dst, run_reference);
     return false;
 #else
+    if (ggml_cuda_flash_attn_ext_sj_kvarn_wide_verify_applies(dst)) {
+        ggml_cuda_flash_attn_ext_sj_kvarn_wide_verify_run(ctx, dst);
+        return true;
+    }
     static const int mode = [] {
         // Default on (VATTN2 READY 2026-10-22: KL inside same-setup yardsticks, +15% writing); 0 = off, 2 = in-op check.
         const char * value = getenv("GGML_SJKVARN_COMPACT");
