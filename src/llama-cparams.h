@@ -50,6 +50,7 @@ struct llama_cparams {
     bool embeddings_nextn;        // also extract the hidden state before the final output norm
     bool embeddings_nextn_masked; // extract for only rows where batch.logits != 0
     bool mtp_chain;               // DECODER_MTP: chain rows in-graph from the first row's inputs
+    bool mtp_chain_merge;         // [V08-M] LLAMA_MTP_CHAIN_MERGE=1: catch-up rows and the first chain row share one block
     int32_t mtp_chain_top_k;      // [#69] 0: the chain drafts by argmax; > 0: it samples over this many candidates
     bool causal_attn;
     bool offload_kqv;

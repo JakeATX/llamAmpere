@@ -1346,6 +1346,7 @@ struct llm_graph_params {
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
             cparams.embeddings_nextn_masked == other.cparams.embeddings_nextn_masked &&
             cparams.mtp_chain               == other.cparams.mtp_chain               &&
+            cparams.mtp_chain_merge         == other.cparams.mtp_chain_merge         &&
             cparams.mtp_chain_top_k         == other.cparams.mtp_chain_top_k         &&
             cparams.causal_attn             == other.cparams.causal_attn             &&
             layer_inp_dev == other.layer_inp_dev &&

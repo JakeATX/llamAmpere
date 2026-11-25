@@ -528,6 +528,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
     cparams.embeddings_nextn     = false;
     cparams.embeddings_nextn_masked = false;
     cparams.mtp_chain               = false;
+    cparams.mtp_chain_merge         = false;
     cparams.mtp_chain_top_k         = 0;
     cparams.offload_kqv             = params.offload_kqv;
     cparams.kv_stream_arena_mib     = params.kv_stream_arena_mib;
@@ -5676,6 +5677,10 @@ void llama_context::set_nextn_layer_offset(int32_t offset) {
 
 void llama_context::set_mtp_chain(bool value) {
     cparams.mtp_chain = value;
+    // [V08-M] port of 82e8d4386 (merge lever): off unless LLAMA_MTP_CHAIN_MERGE is exactly "1"; read on every arm so a
+    // scalar (non-chain) decode always clears it
+    const char * merge = std::getenv("LLAMA_MTP_CHAIN_MERGE");
+    cparams.mtp_chain_merge = value && merge && std::strcmp(merge, "1") == 0;
     if (value && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && model.arch == LLM_ARCH_QWEN4EXP) {
         mtp_chain_qwen4exp_reserve = true;
         const uint32_t reserve_tokens = sched_reserve_tokens ? std::min(cparams.n_ubatch, sched_reserve_tokens) : cparams.n_ubatch;

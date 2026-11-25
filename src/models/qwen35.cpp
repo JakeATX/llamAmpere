@@ -1388,7 +1388,24 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
         // Slices of the projected result are sched-allocated and safe to split.
         ggml_tensor * proj_all = build_proj(tok_embd, h_embd);
 
-        if (n_catchup > 0) {
+        // [V08-M] LLAMA_MTP_CHAIN_MERGE=1: the catch-up rows and the first chain row run as one causal block (one
+        // Q/K/V + store pass instead of two). The block's width changes, so the draft head's numbers can move by
+        // rounding; the target still verifies every draft token.
+        const bool merge_first = params.cparams.mtp_chain_merge && n_catchup > 0;
+        ggml_tensor * merged_first = nullptr;
+        if (merge_first) {
+            ggml_tensor * proj_c = ggml_view_2d(ctx0, proj_all, proj_all->ne[0], n_catchup + 1, proj_all->nb[1], 0);
+            ggml_tensor * cur_c = build_block(proj_c, 0, n_catchup + 1);
+            merged_first = ggml_view_2d(ctx0, cur_c, cur_c->ne[0], 1, cur_c->nb[1], (size_t) n_catchup*cur_c->nb[1]);
+            // named after slicing, so the row view does not inherit the block's name
+            ggml_set_name(cur_c, "mtp_chain_merged_first");
+            static bool logged_merge = false;
+            if (!logged_merge) {
+                logged_merge = true;
+                LLAMA_LOG_INFO("%s: MTP chain merge ENGAGED (LLAMA_MTP_CHAIN_MERGE=1): %lld catch-up rows + the first chain "
+                               "row in one block (logged once)\n", __func__, (long long) n_catchup);
+            }
+        } else if (n_catchup > 0) {
             ggml_tensor * proj_c = ggml_view_2d(ctx0, proj_all, proj_all->ne[0], n_catchup, proj_all->nb[1], 0);
             build_block(proj_c, 0, n_catchup);
         }
@@ -1417,7 +1434,7 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
         }
 
         for (int64_t j = 0; j < n_chain; ++j) {
-            ggml_tensor * cur_j = build_block(proj_cur, n_catchup + j, 1);
+            ggml_tensor * cur_j = j == 0 && merge_first ? merged_first : build_block(proj_cur, n_catchup + j, 1);
 
             ggml_tensor * head_norm_w2 = layer.nextn.shared_head_norm
                     ? layer.nextn.shared_head_norm
