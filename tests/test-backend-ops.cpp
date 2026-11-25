@@ -26133,15 +26133,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
             }
             return test_cases;
         }
-        // GGML_TEST_AIV2_PERF=fd: 4-bit routed experts only (AIT4_U2, AIT4_U2_512) at the Flash-Next expert shapes, top 10
-        // of 512, decode widths 1-8, for the GGML_CUDA_AI4_FD / GGML_CUDA_AI4_FD_MAX_N off/on A/B in one binary.
+        // GGML_TEST_AIV2_PERF=fd: 4-bit routed experts only (AIT4_U2; the 512-wide sibling has no CUDA MUL_MAT_ID) at the
+        // Flash-Next expert shapes, top 10 of 512, decode widths 1-8, for the GGML_CUDA_AI4_FD / _MAX_N off/on A/B in one binary.
         if (std::string(getenv("GGML_TEST_AIV2_PERF")) == "fd") {
             for (auto mk : std::vector<std::pair<int64_t, int64_t>>{{640, 2560}, {2560, 640}}) {
                 for (int64_t n = 1; n <= 8; ++n) {
-                    for (ggml_type t : {GGML_TYPE_AIT4_U2, GGML_TYPE_AIT4_U2_512}) {
-                        if (mk.second % (t == GGML_TYPE_AIT4_U2 ? 640 : 512) != 0) { continue; }
-                        test_cases.emplace_back(new test_mul_mat_id_ai4(t, 512, 10, mk.second == 2560, mk.first, n, mk.second, false, true));
-                    }
+                    test_cases.emplace_back(new test_mul_mat_id_ai4(GGML_TYPE_AIT4_U2, 512, 10, mk.second == 2560, mk.first, n, mk.second, false, true));
                 }
             }
             return test_cases;

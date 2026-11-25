@@ -551,7 +551,9 @@ constexpr bool ai4_mmvr_kt_ok() {
 // GGML_CUDA_AI4_FD=1 (opt-in, default off): 4-bit (rate-4) direct and slab-per-warp expert launches decode whole tile rows
 // (mmvr_body FD8): 2 LDS + 1 PRMT per 8 states instead of 4 LDS + 2 SHF; same integer dot per chunk, so bitwise equal.
 // =2 also runs the plain kernel into a scratch copy and prints the bitwise mismatch count per launch (synchronous; skipped
-// for GLU epilogues and paired tables, whose side outputs a second run would disturb).
+// for GLU epilogues and paired tables, whose side outputs a second run would disturb). Level 2 is for test-backend-ops
+// only: it synchronizes the stream and allocates in the launch path, so it must never run in llama-server under CUDA graph
+// capture; ai4_fd_check refuses the check while the stream is capturing (the launch then behaves as level 1).
 static int ai4_fd_mode() {
     static const int v = ai4_env_int("GGML_CUDA_AI4_FD", nullptr, 0);
     return v;
@@ -567,7 +569,13 @@ static bool ai4_fd_take(const ai4k::idmap & idm, int max_tiles, int N) {
     }
     static const int max_n = ai4_env_int("GGML_CUDA_AI4_FD_MAX_N", nullptr, 6);
     const int n_tok = idm.direct_n_used > 0 ? max_tiles/idm.direct_n_used : N;
-    if (max_n > 0 && n_tok > max_n) {
+    const bool wide = max_n > 0 && n_tok > max_n;
+    // one line per routed-token width (1-32) at its first real launch: the proof of where the limit cut
+    static std::atomic<uint32_t> seen{0};
+    if (n_tok >= 1 && n_tok <= 32 && (seen.fetch_or(1u << (n_tok - 1), std::memory_order_relaxed) >> (n_tok - 1) & 1u) == 0) {
+        fprintf(stderr, "AI4FD width n_tok=%d %s max_n=%d\n", n_tok, wide ? "skipped" : "taken", max_n);
+    }
+    if (wide) {
         g_ai4_fd_wide_skips.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
@@ -576,6 +584,14 @@ static bool ai4_fd_take(const ai4k::idmap & idm, int max_tiles, int N) {
         fprintf(stderr, "AI4FD ENGAGED first launch n_tok=%d max_n=%d mode=%d\n", n_tok, max_n, ai4_fd_mode());
     }
     return true;
+}
+// GGML_CUDA_AI4_FD=2 bitwise check: test-backend-ops only, refused while the stream is under CUDA graph capture.
+static bool ai4_fd_check(const ai4k::idmap & idm, cudaStream_t stream) {
+    if (ai4_fd_mode() != 2 || idm.glu != nullptr || idm.table2 != nullptr) {
+        return false;
+    }
+    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+    return cudaStreamIsCapturing(stream, &cs) == cudaSuccess && cs == cudaStreamCaptureStatusNone;
 }
 extern "C" GGML_BACKEND_API uint64_t ggml_cuda_ai4_fd_fire_count(void) {
     return g_ai4_fd_fires.load(std::memory_order_relaxed);
@@ -635,7 +651,7 @@ static void ai23_launch_mmvr(const uint8_t * W, const int8_t * q, const float * 
     if constexpr (SINGLE_N && !DIRECT) GGML_ASSERT(N == 1);
     if constexpr (ID && DIRECT && !FUSED_X && ai4k::lay_rate<LAY>() == 4 && !ai4k::lay_pair<LAY>()) {
         if (ai4_fd_take(idm, max_tiles, N)) {
-            const bool check = ai4_fd_mode() == 2 && idm.glu == nullptr && idm.table2 == nullptr;
+            const bool check = ai4_fd_check(idm, stream);
             ai4_fd_run(check, Y, (int64_t) max_tiles*ldy, stream,
                 [&](float * y) { ai4k::launch_mmvr<LAY, XSH, ID, KT, STAGES, WARPS, MINB, DIRECT, FUSED_X, 1, 1, SINGLE_N>(W, q, s, y, ldy, M, N, K, stream, idm, max_tiles); },
                 [&](float * y) { ai4k::launch_mmvr<LAY, XSH, ID, KT, STAGES, WARPS, MINB, DIRECT, FUSED_X, 1, 1, SINGLE_N, false, true>(W, q, s, y, ldy, M, N, K, stream, idm, max_tiles); },
@@ -702,7 +718,7 @@ static bool ai4_spw_try(const uint8_t * W, const int8_t * q, const float * s, fl
         }
         if constexpr (ai4k::lay_rate<LAY>() == 4 && !ai4k::lay_pair<LAY>()) {
             if (ai4_fd_take(idm, max_tiles, 1)) {
-                const bool check = ai4_fd_mode() == 2 && idm.glu == nullptr && idm.table2 == nullptr;
+                const bool check = ai4_fd_check(idm, stream);
                 ai4_fd_run(check, Y, (int64_t) max_tiles*M, stream,
                     [&](float * y) { ai4k::launch_mmvr<LAY, XSH, ID, KT, 2, 4, 6, true, false, 1, 1, false, true>(W, q, s, y, M, M, 1, K, stream, idm, max_tiles); },
                     [&](float * y) { ai4k::launch_mmvr<LAY, XSH, ID, KT, 2, 4, 6, true, false, 1, 1, false, true, true>(W, q, s, y, M, M, 1, K, stream, idm, max_tiles); },
