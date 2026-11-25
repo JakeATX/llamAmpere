@@ -3,6 +3,7 @@
 #include "llama-inklsa.h"
 #include "llama-kq-mask-pack.h"
 #include "llama-kv-stream-plan.h"
+#include "llama-kv-dryrun.h"
 
 #include "llama-impl.h"
 #include "llama-io.h"
@@ -2323,7 +2324,20 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
         std::vector<uint32_t> v_heads_old; // old positions of the heads, before placing the ubatch
 
         std::vector<llama_kv_cells> v_cells; // copy of the old cells, before placing the ubatch
+
+        // INKKV shared SWA staging: the cells saved per stream when they are more than sinfo.idxs (else empty)
+        std::vector<std::vector<uint32_t>> idxs_saved;
     };
+
+    // INKKV shared SWA staging (first-fit pool, LLAMA_INKKV_SWA_SHARED=1): the dry run also saves and restores the
+    // cells apply_ubatch() purges outside the ubatch's own cells (llama-kv-dryrun.h). Without it an earlier ubatch of
+    // the same batch ran without positions still inside its window. LLAMA_INKKV_SWA_DRYRUN_KEEP=0 = the old dry run
+    // (A/B of the mask-holes fix); nothing here runs for a cache that is not first-fit.
+    static const bool dryrun_keep_env = [] {
+        const char * e = getenv("LLAMA_INKKV_SWA_DRYRUN_KEEP");
+        return !(e && *e && atoi(e) == 0);
+    }();
+    const bool dryrun_keep = first_fit && dryrun_keep_env;
 
     // remember the old state of the cells so we can restore it in the end
     std::vector<state_t> states;
@@ -2354,10 +2368,20 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
 
         // store the old state of the cells in the recovery stack
         {
-            state_t state = { sinfo_new, v_heads, {} };
+            state_t state = { sinfo_new, v_heads, {}, {} };
 
             for (uint32_t s = 0; s < sinfo_new.n_stream(); ++s) {
                 auto & cells = v_cells[sinfo_new.strm[s]];
+
+                if (dryrun_keep) {
+                    std::vector<uint32_t> extra;
+                    llama_kv_cells_purge_extra(cells, sinfo_new.idxs[s], (llama_pos) n_swa_sink, extra);
+                    std::vector<uint32_t> all = sinfo_new.idxs[s];
+                    all.insert(all.end(), extra.begin(), extra.end());
+                    state.v_cells.push_back(cells.cp(all));
+                    state.idxs_saved.push_back(std::move(all));
+                    continue;
+                }
 
                 state.v_cells.push_back(cells.cp(sinfo_new.idxs[s]));
             }
@@ -2392,7 +2416,7 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
             auto & cells = v_cells[sinfo.strm[s]];
             auto & head  = v_heads[sinfo.strm[s]];
 
-            cells.set(sinfo.idxs[s], it->v_cells[s]);
+            cells.set(it->idxs_saved.empty() ? sinfo.idxs[s] : it->idxs_saved[s], it->v_cells[s]);
             head = it->v_heads_old[s];
         }
     }
