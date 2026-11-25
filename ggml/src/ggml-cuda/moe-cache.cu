@@ -10387,9 +10387,11 @@ static void moe_cs_prepare(moe_cache_session & session) {
         }
         const bool first = moe_cs_env_float("GGML_MOE_CPU_SPLIT_FIRST", 0.0f) != 0.0f;
         // fork CPUSPLIT88: GGML_MOE_CPU_SPLIT_PARTIAL_AUTO=1 turns partial misses on when the probed link makes even the
-        // smallest projection copy dearer than one host job (default off; an explicit FIRST or PARTIAL still wins).
+        // smallest projection copy dearer than one host job (default off). As in the original: any GGML_MOE_CPU_SPLIT_FIRST
+        // value (=0 included) skips the auto choice, and an explicit GGML_MOE_CPU_SPLIT_PARTIAL still wins.
+        const char * first_env = getenv("GGML_MOE_CPU_SPLIT_FIRST");
         bool partial_auto = false;
-        if (moe_cs_env_float("GGML_MOE_CPU_SPLIT_PARTIAL_AUTO", 0.0f) != 0.0f && cpu_ok && !first &&
+        if (moe_cs_env_float("GGML_MOE_CPU_SPLIT_PARTIAL_AUTO", 0.0f) != 0.0f && cpu_ok && !(first_env && *first_env) &&
                 timed_layer >= 0 && timed_layer < (int) session.mj_groups.size()) {
             const auto & group = session.mj_groups[timed_layer];
             if (group[0] && group[1] && group[2]) {
