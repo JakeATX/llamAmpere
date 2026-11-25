@@ -1,5 +1,6 @@
 #include "fuse-routert.cuh"
 #include "topk-moe-device.cuh"
+#include "mu-groups.cuh"
 
 #include <mutex>
 #include <unordered_map>
@@ -172,7 +173,9 @@ bool ggml_cuda_op_router_t(ggml_backend_cuda_context &     ctx,
 
     const int n_experts = (int) logits->ne[0];
     const int n_rows    = (int) logits->ne[1];
-    if (ctx.curr_stream_no != 0 || n_rows < 2 || n_rows > GGML_CUDA_ROUTERT_MAX_ROWS ||
+    // [MU-GROUPS] 9..32 rows: n_groups launches of 2..8 rows each (0 = the one launch of 2..8 rows)
+    const int n_groups = n_rows > GGML_CUDA_ROUTERT_MAX_ROWS ? ggml_cuda_mu_group_count(n_rows) : 0;
+    if (ctx.curr_stream_no != 0 || n_rows < 2 || (n_rows > GGML_CUDA_ROUTERT_MAX_ROWS && n_groups == 0) ||
             (n_experts != 32 && n_experts != 64 && n_experts != 128)) {
         return false;
     }
@@ -215,11 +218,22 @@ bool ggml_cuda_op_router_t(ggml_backend_cuda_context &     ctx,
     a.slot          = slot;
 
     const ggml_cuda_kernel_launch_params lp(dim3(n_experts, 1, 1), dim3(WARP_SIZE, ROUTERT_BLOCK/WARP_SIZE, 1), 0, ctx.stream());
-    switch (n_experts) {
-        case 32:  routert_launch_rows<32>(lp, a, n_rows);  break;
-        case 64:  routert_launch_rows<64>(lp, a, n_rows);  break;
-        case 128: routert_launch_rows<128>(lp, a, n_rows); break;
-        default: GGML_ABORT("routert: unsupported n_expert %d", n_experts);
+    // one launch per row group; the launches share the slot's counter, which each one leaves at zero when it ends (they
+    // run one after another on the stream). Row r of a group reads / writes exactly what it would in a whole-batch launch.
+    for (int g = 0, r0 = 0; g < std::max(n_groups, 1); ++g) {
+        const int rows = n_groups > 0 ? ggml_cuda_mu_group_width(n_rows, n_groups, g) : n_rows;
+        routert_launch_args b = a;
+        b.y       = a.y + (int64_t) r0 * 2 * a.stride_col_y2;
+        b.logits  = a.logits + (int64_t) r0 * n_experts;
+        b.weights = a.weights + (int64_t) r0 * a.n_expert_used;
+        b.ids     = a.ids + (int64_t) r0 * n_experts;
+        switch (n_experts) {
+            case 32:  routert_launch_rows<32>(lp, b, rows);  break;
+            case 64:  routert_launch_rows<64>(lp, b, rows);  break;
+            case 128: routert_launch_rows<128>(lp, b, rows); break;
+            default: GGML_ABORT("routert: unsupported n_expert %d", n_experts);
+        }
+        r0 += rows;
     }
     return true;
 }

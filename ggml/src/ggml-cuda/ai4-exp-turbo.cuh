@@ -27,6 +27,11 @@
 // frees the per-context ids_helper cache (call from the CUDA context destructor)
 void ggml_cuda_ai4_exp_turbo_free(const ggml_backend_cuda_context * ctx);
 
+// [MU-GROUPS] whether ggml_cuda_ai4_exp_turbo_try() will run this 9..32-row batch as 2..8-row groups (false unless
+// GGML_CUDA_MU_GROUPS is set)
+bool ggml_cuda_ai4_exp_turbo_mu_groups(
+        ggml_backend_cuda_context & ctx, ggml_type t, int M, int K, int n_tok, int n_used, int ne11, int n_expert);
+
 bool ggml_cuda_ai4_exp_turbo_try(
         ggml_backend_cuda_context & ctx,
         const ggml_tensor * src0,

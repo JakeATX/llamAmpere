@@ -2,6 +2,7 @@
 // Standalone translation unit for fast incremental builds and clean SASS auditing.
 #include "ai4-exp-turbo.cuh"
 #include "ai4-kern.cuh"
+#include "mu-groups.cuh"
 
 #include <algorithm>
 #include <atomic>
@@ -727,6 +728,27 @@ void ggml_cuda_ai4_exp_turbo_free(const ggml_backend_cuda_context * ctx) {
     ai4_exp_turbo::g_idcache.erase(it);
 }
 
+// [MU-GROUPS] true exactly when ggml_cuda_ai4_exp_turbo_try() will take a 9..32-row batch on its row-group branch (same
+// checks, in the same order), so the caller only steers a batch here when it is accepted
+bool ggml_cuda_ai4_exp_turbo_mu_groups(
+        ggml_backend_cuda_context & ctx, const ggml_type t, const int M, const int K, const int n_tok, const int n_used,
+        const int ne11, const int n_expert) {
+    if (!ai4_exp_turbo::turbo_enabled() || n_tok <= 8 || n_tok > ai4_exp_turbo::turbo_max_n()) {
+        return false;
+    }
+    if (t != GGML_TYPE_AIT4_U && t != GGML_TYPE_AIT3_U && t != GGML_TYPE_AIT2_U) {
+        return false;
+    }
+    if (M <= 0 || M % 16 != 0 || K <= 0 || K % 128 != 0 || n_used <= 0 || n_used > 8 || n_expert <= 0 || ne11 < 1) {
+        return false;
+    }
+    const auto & dev = ggml_cuda_info().devices[ctx.device];
+    if (!GGML_CUDA_CC_IS_NVIDIA(dev.cc) || dev.cc < GGML_CUDA_CC_AMPERE) {
+        return false;
+    }
+    return ggml_cuda_mu_group_count(n_tok) != 0;
+}
+
 bool ggml_cuda_ai4_exp_turbo_try(
         ggml_backend_cuda_context & ctx,
         const ggml_tensor * src0,
@@ -767,10 +789,14 @@ bool ggml_cuda_ai4_exp_turbo_try(
     const int64_t n_pairs = (int64_t) n_used * n_tok;
 
     // Regime 1: M = 2..8 AND n_pairs <= 64 -> ZERO ids_helper direct-grouped Split-K!
-    if (n_tok <= 8 && n_pairs <= 64) {
+    // rows [r0, r0 + rows) of the batch: x rows, ids columns and output columns of those tokens only
+    const auto launch_direct_rows = [&](const int r0, const int rows) {
+        const int8_t * xq_r = xq + (int64_t) r0 * ne11 * K;
+        const float  * xs_r = xs + (int64_t) r0 * ne11 * (K >> (7 + xsh));
+        float        * y_r  = y_out + (int64_t) r0 * n_used * M;
         ai4k::idmap idm{};
         idm.nb02            = src0->nb[2];
-        idm.direct_ids      = (const char *) ids->data;
+        idm.direct_ids      = (const char *) ids->data + (int64_t) r0 * ids->nb[1];
         idm.direct_nb0      = ids->nb[0];
         idm.direct_nb1      = ids->nb[1];
         idm.direct_n_used   = n_used;
@@ -779,16 +805,31 @@ bool ggml_cuda_ai4_exp_turbo_try(
         idm.direct_zero     = !has_y_into;
 
         if (t == GGML_TYPE_AIT4_U) {
-            if (xsh) ai4_exp_turbo::dispatch_direct_lay<ai4k::LAY_AIT4_U, 1>(W, xq, xs, y_out, M, K, n_used, n_tok, idm, stream);
-            else     ai4_exp_turbo::dispatch_direct_lay<ai4k::LAY_AIT4_U, 0>(W, xq, xs, y_out, M, K, n_used, n_tok, idm, stream);
+            if (xsh) ai4_exp_turbo::dispatch_direct_lay<ai4k::LAY_AIT4_U, 1>(W, xq_r, xs_r, y_r, M, K, n_used, rows, idm, stream);
+            else     ai4_exp_turbo::dispatch_direct_lay<ai4k::LAY_AIT4_U, 0>(W, xq_r, xs_r, y_r, M, K, n_used, rows, idm, stream);
         } else if (t == GGML_TYPE_AIT3_U) {
-            if (xsh) ai4_exp_turbo::dispatch_direct_lay<ai4k::LAY_AIT3_U, 1>(W, xq, xs, y_out, M, K, n_used, n_tok, idm, stream);
-            else     ai4_exp_turbo::dispatch_direct_lay<ai4k::LAY_AIT3_U, 0>(W, xq, xs, y_out, M, K, n_used, n_tok, idm, stream);
+            if (xsh) ai4_exp_turbo::dispatch_direct_lay<ai4k::LAY_AIT3_U, 1>(W, xq_r, xs_r, y_r, M, K, n_used, rows, idm, stream);
+            else     ai4_exp_turbo::dispatch_direct_lay<ai4k::LAY_AIT3_U, 0>(W, xq_r, xs_r, y_r, M, K, n_used, rows, idm, stream);
         } else {
-            if (xsh) ai4_exp_turbo::dispatch_direct_lay<ai4k::LAY_AIT2_U, 1>(W, xq, xs, y_out, M, K, n_used, n_tok, idm, stream);
-            else     ai4_exp_turbo::dispatch_direct_lay<ai4k::LAY_AIT2_U, 0>(W, xq, xs, y_out, M, K, n_used, n_tok, idm, stream);
+            if (xsh) ai4_exp_turbo::dispatch_direct_lay<ai4k::LAY_AIT2_U, 1>(W, xq_r, xs_r, y_r, M, K, n_used, rows, idm, stream);
+            else     ai4_exp_turbo::dispatch_direct_lay<ai4k::LAY_AIT2_U, 0>(W, xq_r, xs_r, y_r, M, K, n_used, rows, idm, stream);
         }
+    };
+    if (n_tok <= 8 && n_pairs <= 64) {
+        launch_direct_rows(0, n_tok);
         return true;
+    }
+    // [MU-GROUPS] (GGML_CUDA_MU_GROUPS, default off) 9..32 rows as one direct launch per 2..8-row group
+    if (n_tok > 8 && n_used <= 8 && ne11 >= 1) {
+        const int n_groups = ggml_cuda_mu_group_count(n_tok);
+        for (int g = 0, r0 = 0; g < n_groups; ++g) {
+            const int rows = ggml_cuda_mu_group_width(n_tok, n_groups, g);
+            launch_direct_rows(r0, rows);
+            r0 += rows;
+        }
+        if (n_groups > 0) {
+            return true;
+        }
     }
 
     // Regime 2: M = 9..32 (or M = 2..8 with n_pairs > 64) -> zero-static-SMEM grouped Split-K + cached ids_helper
