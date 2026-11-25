@@ -4042,6 +4042,24 @@ private:
             }
         }
 
+        // [S2-BORROW] LLAMA_CACHE_BORROW_ROUTE=1 (default off): the LCP pick would cut a slot (a sub-agent forking from
+        // its parent): take an empty idle slot instead and let the borrow copy the shared prefix from that slot
+        if (ret != nullptr && task.id_slot == -1 && server_prefix_borrow_enabled() && server_prefix_borrow_route() &&
+                !ret->is_processing() && borrow_prefix_blocked() == nullptr && task.type == SERVER_TASK_TYPE_COMPLETION &&
+                task.params.cache_prompt && !task.is_child() && !task.tokens.has_mtmd &&
+                server_prefix_borrow_route_away((size_t) ret->prompt.n_tokens(), ret->prompt.tokens.get_common_prefix(task.tokens),
+                        server_prefix_borrow_min_gain())) {
+            for (server_slot * s : get_free_slots(slots.size(), ret->id)) {
+                if (s->prompt.n_tokens() == 0 && (allowed.empty() || allowed[s->id])) {
+                    SLT_INF(*s, "prefix borrow route: slot %d holds %d tokens the request would cut; empty slot taken instead\n",
+                            ret->id, ret->prompt.n_tokens());
+                    ret = s;
+                    update_cache = false;
+                    break;
+                }
+            }
+        }
+
         // find an empty slot, or the one that has been least recently used
         if (ret == nullptr) {
             auto free_slots = get_free_slots(allowed.empty() ? 1 : slots.size(), -1);
