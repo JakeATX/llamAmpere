@@ -849,6 +849,10 @@ int ggml_q8k_nofma(void) {
     if (cached < 0) {
         const char * e = getenv("GGML_Q8K_NOFMA");
         cached = (e != NULL && atoi(e) != 0) ? 1 : 0;
+        if (cached) {
+            // engagement proof for gates: the first Q8_K row quantized with the flag set (one line per process)
+            fprintf(stderr, "ggml_q8k_nofma: Q8K_NOFMA ENGAGED (first Q8_K row rounded without FMA)\n");
+        }
     }
     return cached;
 }
