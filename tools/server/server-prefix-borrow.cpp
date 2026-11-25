@@ -35,6 +35,14 @@ size_t server_prefix_borrow_min_gain() {
     return n;
 }
 
+size_t server_prefix_borrow_fork_tail() {
+    static const size_t n = [] {
+        const int64_t v = borrow_env_num("LLAMA_CACHE_BORROW_FORK", 0);
+        return (size_t) (v < 0 ? 0 : v);
+    }();
+    return n;
+}
+
 int server_prefix_borrow_pick(const std::vector<server_prefix_borrow_ckpt> & ckpts,
         size_t donor_tokens, size_t lcp, size_t have, size_t min_gain) {
     int    best_i = -1;

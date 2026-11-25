@@ -23,6 +23,13 @@ bool   server_prefix_borrow_busy_donor();
 bool   server_prefix_borrow_started_donor();
 size_t server_prefix_borrow_min_gain();
 
+// [PFX-FORK] LLAMA_CACHE_BORROW_FORK=N (default 0 = off, needs LLAMA_CACHE_BORROW=1): keep the live slot whole. A request
+// that the server would hand to an idle slot by prompt similarity, and that would cut at least N tokens off that
+// slot's content (a sub-agent forking from its parent, a second chat with the same start), goes to an EMPTY idle slot
+// instead and borrows the shared prefix there; the slot it forked from keeps its whole conversation. When no empty
+// slot is free or nothing can be borrowed, the request takes the similar slot as without the flag.
+size_t server_prefix_borrow_fork_tail();
+
 // what the pick needs to know about one prompt checkpoint of a donor slot
 struct server_prefix_borrow_ckpt {
     int64_t n_tokens   = 0;    // prompt tokens the checkpoint covers

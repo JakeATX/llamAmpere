@@ -3334,6 +3334,10 @@ private:
             if (why) {
                 SRV_WRN("prefix borrow: LLAMA_CACHE_BORROW=1 but inactive: %s\n", why);
             } else {
+                if (server_prefix_borrow_fork_tail() > 0) { // [PFX-FORK]
+                    SRV_INF("prefix fork: ON (LLAMA_CACHE_BORROW_FORK=%zu: a request that would cut that many tokens off a similar idle slot goes to an empty slot)\n",
+                            server_prefix_borrow_fork_tail());
+                }
                 SRV_INF("prefix borrow: ON (LLAMA_CACHE_BORROW=1, min gain %zu tokens, busy donors %s, started donors %s, copy-only reserve skip %s)\n",
                         server_prefix_borrow_min_gain(), server_prefix_borrow_busy_donor() ? "yes" : "no",
                         server_prefix_borrow_started_donor() ? "yes" : "no",
@@ -4050,6 +4054,16 @@ private:
             }
         }
 
+        // [PFX-FORK] the similar slot would lose its tail: fork into an empty slot and leave it whole (default off)
+        if (ret != nullptr && task.id_slot == -1 && !ret->is_processing() && server_prefix_borrow_enabled() &&
+                server_prefix_borrow_fork_tail() > 0) {
+            server_slot * fork = borrow_fork_slot(*ret, task);
+            if (fork != nullptr) {
+                ret          = fork;
+                update_cache = false; // the fork slot was empty: nothing to save, and its borrowed prefix must stay
+            }
+        }
+
         // find an empty slot, or the one that has been least recently used
         if (ret == nullptr) {
             auto free_slots = get_free_slots(allowed.empty() ? 1 : slots.size(), -1);
@@ -4277,6 +4291,43 @@ private:
             if (ctx_dft) { llama_memory_update(ctx_dft); }
             receiver.prompt_clear();
         }
+    }
+
+    // [PFX-FORK] LLAMA_CACHE_BORROW_FORK=N (default off, needs LLAMA_CACHE_BORROW=1). `similar` is the idle slot the
+    // LCP rule picked for `task`. When the task would cut at least N tokens off it, try an empty idle slot instead:
+    // borrow the shared prefix there (the usual borrow, any live donor) and return that slot. nullptr = keep `similar`:
+    // no empty slot, no borrow, or a borrow that resumes earlier than `similar` itself could (then it is undone).
+    server_slot * borrow_fork_slot(server_slot & similar, const server_task & task) {
+        const size_t n_have = similar.prompt.tokens.size();
+        const size_t lcp    = similar.prompt.tokens.get_common_prefix(task.tokens);
+        if (borrow_prefix_blocked() != nullptr || lcp > n_have || n_have - lcp < server_prefix_borrow_fork_tail()) {
+            return nullptr;
+        }
+        server_slot * fresh = nullptr;
+        for (auto & s : slots) {
+            if (&s != &similar && !s.is_processing() && !s.ctx_shared && s.prompt.tokens.empty() &&
+                    (fresh == nullptr || s.t_last_used < fresh->t_last_used)) {
+                fresh = &s;
+            }
+        }
+        if (fresh == nullptr) {
+            return nullptr;
+        }
+        const uint64_t n_before = server_prefix_borrow_stats().engaged;
+        borrow_prompt_prefix(*fresh, task);
+        if (server_prefix_borrow_stats().engaged == n_before) {
+            return nullptr; // nothing borrowed (the slot is still empty)
+        }
+        const size_t n_own = eval_cache_slot_reuse(similar, task.tokens);
+        if (fresh->prompt.tokens.size() < n_own) {
+            SLT_INF(*fresh, "prefix fork undone: the borrow resumes at %zu tokens, slot %d itself at %zu\n",
+                    fresh->prompt.tokens.size(), similar.id, n_own);
+            fresh->prompt_clear();
+            return nullptr;
+        }
+        SLT_INF(*fresh, "prefix fork ENGAGED: took the request instead of slot %d, which keeps its %zu tokens (%zu after the shared prefix)\n",
+                similar.id, n_have, n_have - lcp);
+        return fresh;
     }
 
     // [RADIX] LLAMA_CACHE_RADIX_SHARE=1 (default off, needs LLAMA_CACHE_RADIX=1). `receiver` is the idle slot picked for
