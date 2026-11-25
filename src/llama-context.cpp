@@ -1,4 +1,5 @@
 #include "llama-context.h"
+#include "ggml-alloc.h"
 #include "llama-split-buft.h"
 #include "llama-lsa.h"
 #include "llama-moe-arena.h"
@@ -1987,6 +1988,9 @@ void llama_context::ple_hint_add(const llama_token * window, int32_t n_window) {
 }
 
 llama_context::~llama_context() {
+    gdn_fold_wait(); // [FOLDAHEAD] no fold may still write into the memory freed below
+    if (gdn_fold.galloc) { ggml_gallocr_free(gdn_fold.galloc); gdn_fold.galloc = nullptr; }
+    if (gdn_fold.backend) { ggml_backend_free(gdn_fold.backend); gdn_fold.backend = nullptr; }
     if (sched && (ckpt_async[0].pending || ckpt_async[1].pending)) { ggml_backend_sched_synchronize(sched.get()); } // [CKPTASYNC] no copy lands in freed staging
     for (auto & c : ckpt_async) { if (c.buf) { ggml_backend_buffer_free(c.buf); } if (c.ev) { ggml_backend_event_free(c.ev); } }
     if (ink_headloan) { // [HEADLOAN] the head points at its host copy again; the VRAM copy goes
@@ -3399,6 +3403,7 @@ void llama_context::sched_reserve(bool suspend_prompt_cache) {
 }
 
 void llama_context::synchronize() {
+    gdn_fold_wait(); // [FOLDAHEAD]
     if (d1) {
         d1->drain(); // [EXACTHEAD] async d1 rows: every reader and writer of the outputs synchronizes first
     }
@@ -6238,6 +6243,7 @@ build_graph:
 }
 
 int llama_context::encode(const llama_batch_ext & batch_inp) {
+    gdn_fold_wait(); // [FOLDAHEAD]
     if (batch_inp.tokens.empty()) {
         LLAMA_LOG_ERROR("%s: n_tokens == 0\n", __func__);
         return -1;
@@ -8314,6 +8320,7 @@ void llama_context::ub_loan_end() {
 }
 
 int llama_context::decode(const llama_batch_ext & batch_inp) {
+    gdn_fold_wait(); // [FOLDAHEAD] the fold writes the checkpoint rows this decode reads
     LLAMA_HOSTPROF_SCOPE(model.arch == LLM_ARCH_DFLASH ? "dft.decode" : "tgt.decode");
     // Wait for any in-flight async DSpine inject before warm join, memory updates, phase switches, or graph prep.
     if (pipe_inject_pending) {
@@ -12380,6 +12387,7 @@ size_t llama_context::state_get_size() {
 }
 
 size_t llama_context::state_get_data(uint8_t * dst, size_t size) {
+    gdn_fold_wait(); // [FOLDAHEAD]
     llama_io_write_host io(dst, size);
     try {
         return state_write_data(io);
@@ -12390,6 +12398,7 @@ size_t llama_context::state_get_data(uint8_t * dst, size_t size) {
 }
 
 size_t llama_context::state_set_data(const uint8_t * src, size_t size) {
+    gdn_fold_wait(); // [FOLDAHEAD]
     llama_io_read_host io(src, size);
     try {
         return state_read_data(io);
@@ -12452,6 +12461,7 @@ void llama_context::ckpt_async_finish() {
 }
 
 size_t llama_context::state_seq_get_data_async(llama_seq_id seq_id, uint8_t * dst, size_t size, llama_state_seq_flags flags) {
+    gdn_fold_wait(); // [FOLDAHEAD]
     if (!sched || (ckpt_sel >= 0 && seq_id == ckpt_seq) || !(flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) ||
             (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) || model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
         return 0;
@@ -12516,6 +12526,7 @@ size_t llama_context::state_seq_get_data_async(llama_seq_id seq_id, uint8_t * ds
 }
 
 size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, size_t size, llama_state_seq_flags flags) {
+    gdn_fold_wait(); // [FOLDAHEAD]
     if (pipe_inject_pending) {
         synchronize();
     }
@@ -12634,6 +12645,93 @@ const llama_memory_recurrent * llama_context::capture_mem() const {
         return nullptr;
     }
     return mem_recr;
+}
+
+// [FOLDAHEAD] the recurrent memory of a recurrent, hybrid or hybrid-iSWA context (nullptr otherwise)
+static llama_memory_recurrent * llama_fold_mem_recr(llama_memory_i * mem) {
+    if (auto * h = dynamic_cast<llama_memory_hybrid *>(mem)) {
+        return h->get_mem_recr();
+    }
+    if (auto * h = dynamic_cast<llama_memory_hybrid_iswa *>(mem)) {
+        return h->get_mem_recr();
+    }
+    return dynamic_cast<llama_memory_recurrent *>(mem);
+}
+
+int32_t llama_context::gdn_fold_ahead(const llama_seq_id * seqs, int32_t n_seqs) {
+    if (!llama_memory_recurrent::fold_ahead_enabled() || gdn_fold.off || seqs == nullptr || n_seqs <= 0 || !memory ||
+            model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+        return 0;
+    }
+    llama_memory_recurrent * mem = llama_fold_mem_recr(memory.get());
+    if (mem == nullptr || !mem->gdn_replay) {
+        return 0;
+    }
+    // the previous decode wrote the ring and the checkpoint rows on this context's streams: done before another
+    // stream reads them (the caller has normally synchronized already, sampling the verify); an earlier fold too
+    gdn_fold_wait();
+    if (sched) {
+        ggml_backend_sched_synchronize(sched.get());
+    }
+
+    const size_t max_nodes = 16384;
+    ggml_init_params ip = {
+        /*.mem_size   =*/ ggml_tensor_overhead() * max_nodes + ggml_graph_overhead_custom(max_nodes, false),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context * gctx = ggml_init(ip);
+    if (gctx == nullptr) {
+        return 0;
+    }
+    ggml_cgraph * gf = ggml_new_graph_custom(gctx, max_nodes, false);
+    ggml_backend_dev_t dev = nullptr;
+    const std::vector<llama_seq_id> done = mem->fold_ahead_build(gctx, gf, seqs, n_seqs, &dev);
+    if (done.empty() || dev == nullptr) {
+        ggml_free(gctx);
+        return 0;
+    }
+    if (gdn_fold.backend == nullptr) {
+        gdn_fold.backend = ggml_backend_dev_init(dev, "stream_priority=low");
+        gdn_fold.galloc  = gdn_fold.backend ? ggml_gallocr_new(ggml_backend_get_default_buffer_type(gdn_fold.backend)) : nullptr;
+        if (gdn_fold.galloc == nullptr) {
+            LLAMA_LOG_WARN("%s: LLAMA_GDN_FOLD_AHEAD=1: no backend for the fold on %s, the verify keeps its in-graph replay\n",
+                    __func__, ggml_backend_dev_name(dev));
+            gdn_fold.off = true;
+            ggml_free(gctx);
+            return 0;
+        }
+    }
+    if (!ggml_gallocr_alloc_graph(gdn_fold.galloc, gf)) {
+        LLAMA_LOG_WARN("%s: LLAMA_GDN_FOLD_AHEAD=1: fold graph allocation failed, the verify keeps its in-graph replay\n", __func__);
+        gdn_fold.off = true;
+        ggml_free(gctx);
+        return 0;
+    }
+    // nothing is committed before the launch: a failure here leaves the checkpoint rows partly folded, so it is fatal
+    if (ggml_backend_graph_compute_async(gdn_fold.backend, gf) != GGML_STATUS_SUCCESS) {
+        GGML_ABORT("LLAMA_GDN_FOLD_AHEAD=1: fold graph compute failed");
+    }
+    mem->fold_ahead_commit(done);
+    gdn_fold.ctx     = gctx;
+    gdn_fold.pending = true;
+    gdn_fold.n_seq  += done.size();
+    gdn_fold.n_round++;
+    if (gdn_fold.n_round == 1) {
+        LLAMA_LOG_WARN("%s: LLAMA_GDN_FOLD_AHEAD=1: accepted-prefix GDN fold runs on a side stream during drafting "
+                "(first fold: %zu seqs, %d graph nodes on %s)\n", __func__, done.size(), ggml_graph_n_nodes(gf), ggml_backend_dev_name(dev));
+    }
+    return (int32_t) done.size();
+}
+
+void llama_context::gdn_fold_wait() {
+    if (!gdn_fold.pending) {
+        return;
+    }
+    ggml_backend_synchronize(gdn_fold.backend);
+    ggml_free(gdn_fold.ctx);
+    gdn_fold.ctx     = nullptr;
+    gdn_fold.pending = false;
 }
 
 bool llama_context::is_gdn_replay() const {
@@ -12829,6 +12927,7 @@ size_t llama_context::state_seq_set_data(llama_seq_id          seq_id,
                                          const uint8_t *       src,
                                          size_t                size,
                                          llama_state_seq_flags flags) {
+    gdn_fold_wait(); // [FOLDAHEAD]
     if (pipe_inject_pending) {
         synchronize();
     }
@@ -13880,6 +13979,16 @@ uint32_t llama_n_rs_seq(const llama_context * ctx) {
     return ctx->get_cparams().n_rs_seq;
 }
 
+int32_t llama_gdn_fold_ahead(llama_context * ctx, const llama_seq_id * seqs, int32_t n_seqs) {
+    return ctx ? ctx->gdn_fold_ahead(seqs, n_seqs) : 0;
+}
+
+void llama_gdn_fold_wait(llama_context * ctx) {
+    if (ctx) {
+        ctx->gdn_fold_wait();
+    }
+}
+
 bool llama_gdn_replay_enabled(const llama_context * ctx) {
     return ctx != nullptr && ctx->is_gdn_replay();
 }
@@ -14540,6 +14649,7 @@ int llama_context::encode(const llama_batch & batch_inp) {
 }
 
 int llama_context::decode(const llama_batch & batch_inp) {
+    gdn_fold_wait(); // [FOLDAHEAD]
     static const bool reuse_enabled = [] {
         const char * value = std::getenv("LLAMA_MTP_COMPAT_REUSE");
         return value && std::strcmp(value, "1") == 0;

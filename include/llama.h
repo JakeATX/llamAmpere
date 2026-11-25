@@ -644,6 +644,13 @@ extern "C" {
     LLAMA_API uint32_t llama_n_ubatch   (const struct llama_context * ctx);
     LLAMA_API uint32_t llama_n_seq_max  (const struct llama_context * ctx);
     LLAMA_API uint32_t llama_n_rs_seq   (const struct llama_context * ctx);
+    // [FOLDAHEAD] LLAMA_GDN_FOLD_AHEAD=1 only (a no-op returning 0 otherwise, or without --gdn-replay): fold the
+    // accepted prefix of each listed seq's pending GDN replay into its checkpoint, launched asynchronously on a
+    // separate (lowest-priority) stream of the GPU that holds the recurrent rows, so it overlaps what the caller runs
+    // next (the drafter, on its own context). Returns the number of seqs folded. llama_gdn_fold_wait() blocks until
+    // the fold is done; decode, encode, synchronize and every state call of the context wait for it first.
+    LLAMA_API int32_t  llama_gdn_fold_ahead(struct llama_context * ctx, const llama_seq_id * seqs, int32_t n_seqs);
+    LLAMA_API void     llama_gdn_fold_wait (struct llama_context * ctx);
     // widest batch (tokens per sequence) whose whole length can be rolled back in place on a recurrent/hybrid
     // context (LLAMA_RS_KEEP_BASE=1, ring layout); 0 = not available
     LLAMA_API uint32_t llama_n_rs_keep_base(void);

@@ -900,6 +900,10 @@ bool llm_graph_input_rs::replay_reusable(const llama_memory_recurrent_context * 
     if (replay_w == nullptr) {
         return replay_len == r && ckpt_span == S && s_stale == z;
     }
+    // [FOLDAHEAD] the prefix-free form is a different topology: reuse only while it still applies
+    if (replay_noprefix != m->get_replay_no_prefix()) {
+        return false;
+    }
     // same graph for every pending rollback; set_input() hands the new span back to the memory
     const uint32_t n = ubatch.n_seqs > 0 ? ubatch.n_tokens / ubatch.n_seqs : 0;
     replay_len = r;
@@ -9192,6 +9196,7 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
             : ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, (int64_t) mctx_cur->get_n_rs_seq());
         ggml_set_input(inp->replay_w);
         ggml_set_name(inp->replay_w, "rs_replay_w");
+        inp->replay_noprefix = mctx_cur->get_replay_no_prefix();
     }
 
     // [TAG_RECURRENT_ROLLBACK_RING]

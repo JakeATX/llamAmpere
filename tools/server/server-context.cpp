@@ -329,6 +329,15 @@ static bool server_mtp_gpu_verify_sampled_enabled() {
 //                              0: checkpoint every wide round). A restore from a reused checkpoint re-decodes the gap.
 //   LLAMA_SPEC_COPY_TAIL_CAP   -1 (default): cap the tail at n_rs_seq on a recurrent/hybrid target; 0: no cap;
 //                              N > 0: cap at N
+// [FOLDAHEAD] LLAMA_GDN_FOLD_AHEAD=1 (default off): see llama_gdn_fold_ahead (the library reads the same env)
+static bool server_gdn_fold_ahead() {
+    static const bool v = [] {
+        const char * e = getenv("LLAMA_GDN_FOLD_AHEAD");
+        return e != nullptr && strcmp(e, "0") != 0 && strcmp(e, "") != 0;
+    }();
+    return v;
+}
+
 static bool server_copy_inplace() {
     static const bool v = common_speculative_copy_params::env_int("LLAMA_SPEC_COPY_INPLACE", 1, 0, 1) != 0;
     return v;
@@ -7375,6 +7384,16 @@ private:
 
         // generate the actual drafts (if any)
         if (!drafting.empty()) {
+            // [FOLDAHEAD] LLAMA_GDN_FOLD_AHEAD=1: fold each drafting slot's accepted GDN prefix into its checkpoint on a
+            // side stream while the drafter runs (no-op otherwise); the next target decode waits for it
+            if (server_gdn_fold_ahead()) {
+                std::vector<llama_seq_id> fold_seqs;
+                fold_seqs.reserve(drafting.size());
+                for (const server_slot * s : drafting) {
+                    fold_seqs.push_back(s->id);
+                }
+                llama_gdn_fold_ahead(ctx_tgt, fold_seqs.data(), (int32_t) fold_seqs.size());
+            }
             const int64_t t_draft_start = ggml_time_us();
             LLAMA_HOSTPROF_SCOPE("srv.draft");
             queue_tasks.yield_to_queue([&]() {

@@ -393,6 +393,9 @@ public:
     ggml_tensor * s_copy_pair      = nullptr; // I32 [n_rs]
     ggml_tensor * s_copy_pair_main = nullptr; // I32 [n_seqs] view
     ggml_tensor * replay_w         = nullptr; // F32 [n_rs_seq], or [n_rs_seq, n_seqs] per lane ([TAG_GDN_REPLAY_LANES])
+    // [FOLDAHEAD] static verify graph only: every lane's mask is all zero (LLAMA_GDN_FOLD_AHEAD=1 folded the accepted
+    // prefix ahead), so the delta-net builder drops the masked ring prefix. Topology -> checked in can_reuse.
+    bool replay_noprefix = false;
 
     // [CONVGATHER] one-graph conv history gather (LLAMA_INKLING2_CONV_GATHER=1): s_copy once per layer plane of the
     // memory's r_all, and the gathered rows {n_embd_r, n_rs, n_layer} built by the first layer that asks (build_rs_all).
