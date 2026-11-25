@@ -16612,6 +16612,127 @@ static void ggml_cuda_qkv_side_optimize(ggml_cgraph * g, ggml_backend_graph_opti
     }
 }
 
+// [GDNSIDE] GGML_CUDA_GDN_SIDE=1 (default off): in a gated delta net layer the gate/beta controls (the beta and alpha
+// projections, the beta sigmoid and the alpha bias + softplus + scale) depend only on the layer's normed input, so they
+// run on the second stream while the main one runs the QKV / output-gate projections, the causal conv and the q/k norms;
+// the main stream joins before the first reader of beta or gate (the gated_delta_net launch). Same kernels on the same
+// inputs in the same order within each stream: bit-identical. Fork and join are events, so a captured CUDA graph keeps
+// them as graph edges. Small batches only (decode and verify, <= GGML_CUDA_GDN_SIDE_MAX_ROWS token rows).
+// Not combined with GGML_CUDA_GRAPH_OPT=1 (like the shared-expert and Q/K/V side runs).
+static bool ggml_cuda_gdn_side_enabled() {
+    static const bool on = [] { const char * e = getenv("GGML_CUDA_GDN_SIDE"); return e != nullptr && atoi(e) != 0; }();
+    return on;
+}
+
+static constexpr int64_t GGML_CUDA_GDN_SIDE_MAX_ROWS = 64;
+
+// a seed's outermost single view: while the node's only reader is a view / reshape / permute, take the reader, so the
+// group's first outside reader is the real consumer and not the reshape the graph builds right after the seed
+static int ggml_cuda_gdn_side_seed(const ggml_cgraph * g, int s, const std::unordered_map<const ggml_tensor *, int> & n_use) {
+    for (int hop = 0; hop < 4; ++hop) {
+        const ggml_tensor * t = g->nodes[s];
+        const auto u = n_use.find(t);
+        if (u == n_use.end() || u->second != 1) {
+            break;
+        }
+        int r = -1;
+        for (int k = s + 1; k < g->n_nodes && k <= s + 256 && r < 0; ++k) {
+            const ggml_tensor * c = g->nodes[k];
+            if (c->op == GGML_OP_NONE) {
+                continue;
+            }
+            for (int j = 0; j < GGML_MAX_SRC; ++j) {
+                if (c->src[j] == t) {
+                    r = k;
+                    break;
+                }
+            }
+        }
+        if (r < 0) {
+            break;
+        }
+        const ggml_tensor * c = g->nodes[r];
+        if (!(c->op == GGML_OP_RESHAPE || c->op == GGML_OP_VIEW || c->op == GGML_OP_PERMUTE) || c->src[0] != t) {
+            break;
+        }
+        s = r;
+    }
+    return s;
+}
+
+// the control group of every gated delta net layer (a layer with "beta_sigmoid-<il>" and "gate-<il>" nodes)
+static void ggml_cuda_gdn_side_groups(const ggml_cgraph * g, const std::unordered_map<const ggml_tensor *, int> & idx,
+                                      const std::unordered_map<const ggml_tensor *, int> & n_use,
+                                      std::vector<ggml_cuda_shexp_chain> & groups) {
+    groups.clear();
+    std::unordered_map<std::string, int> beta, gate;  // layer suffix -> last graph index
+    for (int i = 0; i < g->n_nodes; ++i) {
+        const ggml_tensor * t = g->nodes[i];
+        if (t->op == GGML_OP_UNARY && ggml_get_unary_op(t) == GGML_UNARY_OP_SIGMOID && strncmp(t->name, "beta_sigmoid-", 13) == 0) {
+            beta[t->name + 13] = i;
+        } else if (t->op == GGML_OP_MUL && strncmp(t->name, "gate-", 5) == 0) {
+            gate[t->name + 5] = i;
+        }
+    }
+    for (const auto & b : beta) {
+        const auto gt = gate.find(b.first);
+        if (gt == gate.end()) {
+            continue;
+        }
+        const ggml_tensor * G = g->nodes[gt->second];
+        if (G->ne[0] <= 0 || ggml_nelements(G)/G->ne[0] > GGML_CUDA_GDN_SIDE_MAX_ROWS) {
+            continue;  // [n_v_heads, tokens, seqs]: prompt batches stay on the main stream
+        }
+        std::vector<int> seeds = { ggml_cuda_gdn_side_seed(g, b.second, n_use), ggml_cuda_gdn_side_seed(g, gt->second, n_use) };
+        ggml_cuda_shexp_chain c;
+        if (!ggml_cuda_side_group_find(g, seeds, idx, n_use, c)) {
+            continue;
+        }
+        groups.push_back(c);
+    }
+    std::sort(groups.begin(), groups.end(), [](const ggml_cuda_shexp_chain & a, const ggml_cuda_shexp_chain & b) {
+        return a.nodes.front() < b.nodes.front();
+    });
+}
+
+// graph_optimize: move every GDN control group up to its insert point and keep it (and its outside inputs) allocated until
+// the first outside reader (the same move as [QKVSIDE]; the groups are per layer and never overlap)
+static void ggml_cuda_gdn_side_optimize(ggml_cgraph * g, ggml_backend_graph_optimize_params * params) {
+    std::unordered_map<const ggml_tensor *, int> idx, n_use;
+    ggml_cuda_shexp_uses(g, idx, n_use);
+    std::vector<ggml_cuda_shexp_chain> groups;
+    ggml_cuda_gdn_side_groups(g, idx, n_use, groups);
+    for (const ggml_cuda_shexp_chain & c : groups) {
+        ggml_tensor * until = g->nodes[c.first_use];
+        std::vector<ggml_tensor *> members;
+        for (const int j : c.nodes) {
+            members.push_back(g->nodes[j]);
+        }
+        const int last = c.nodes.back();
+        if (c.insert_at < c.nodes.front()) {
+            std::vector<ggml_tensor *> chain, rest;
+            size_t ci = 0;
+            for (int k = c.insert_at; k <= last; ++k) {
+                if (ci < c.nodes.size() && c.nodes[ci] == k) {
+                    chain.push_back(g->nodes[k]);
+                    ++ci;
+                } else {
+                    rest.push_back(g->nodes[k]);
+                }
+            }
+            int k = c.insert_at;
+            for (ggml_tensor * t : chain) { g->nodes[k++] = t; }
+            for (ggml_tensor * t : rest)  { g->nodes[k++] = t; }
+        }
+        for (ggml_tensor * t : members) {
+            params->add_alloc_dep(params->user_data, t, until);
+        }
+        for (const ggml_tensor * x : c.ext) {
+            params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(x), until);
+        }
+    }
+}
+
 static bool ggml_cuda_shexp_is_down(const ggml_tensor * t) {
     return t->op != GGML_OP_NONE && strncmp(t->name, "ffn_shexp-", 10) == 0;
 }
@@ -16673,7 +16794,8 @@ static void ggml_cuda_shexp_side_plan(const ggml_cgraph * g, std::vector<ggml_cu
     runs.clear();
     bool any = false;
     for (int d = 0; d < g->n_nodes && !any; ++d) {
-        any = ggml_cuda_shexp_is_down(g->nodes[d]) || (ggml_cuda_qkv_side_enabled() && strncmp(g->nodes[d]->name, "indexer_score-", 14) == 0);
+        any = ggml_cuda_shexp_is_down(g->nodes[d]) || (ggml_cuda_qkv_side_enabled() && strncmp(g->nodes[d]->name, "indexer_score-", 14) == 0) ||
+              (ggml_cuda_gdn_side_enabled() && strncmp(g->nodes[d]->name, "beta_sigmoid-", 13) == 0);
     }
     if (!any) {
         return;
@@ -16682,7 +16804,7 @@ static void ggml_cuda_shexp_side_plan(const ggml_cgraph * g, std::vector<ggml_cu
     ggml_cuda_shexp_uses(g, idx, n_use);
     for (int d = 0; d < g->n_nodes; ++d) {
         const ggml_tensor * D = g->nodes[d];
-        if (!ggml_cuda_shexp_is_down(D)) {
+        if (!ggml_cuda_shexp_side_enabled() || !ggml_cuda_shexp_is_down(D)) {  // [GDNSIDE] plan may run with only GDN_SIDE on
             continue;
         }
         ggml_cuda_shexp_chain c;
@@ -16704,13 +16826,32 @@ static void ggml_cuda_shexp_side_plan(const ggml_cgraph * g, std::vector<ggml_cu
         }
         runs.push_back(r);
     }
-    if (ggml_cuda_qkv_side_enabled()) {
+    const bool qkv_side = ggml_cuda_shexp_side_enabled() && ggml_cuda_qkv_side_enabled();  // the optimize pass moves them only then
+    if (qkv_side || ggml_cuda_gdn_side_enabled()) {
         std::vector<ggml_cuda_shexp_chain> groups;
-        ggml_cuda_qkv_side_groups(g, idx, n_use, groups);
+        if (qkv_side) {
+            ggml_cuda_qkv_side_groups(g, idx, n_use, groups);
+        }
         for (const ggml_cuda_shexp_chain & c : groups) {
             // only groups the optimize pass left contiguous at their insert point
             if (c.nodes.back() - c.nodes.front() + 1 == (int) c.nodes.size() && c.insert_at == c.nodes.front()) {
                 runs.push_back({ c.nodes.front(), c.nodes.back(), c.first_use, c.first_use });
+            }
+        }
+        size_t n_gdn = 0;
+        if (ggml_cuda_gdn_side_enabled()) {
+            std::vector<ggml_cuda_shexp_chain> gdn;
+            ggml_cuda_gdn_side_groups(g, idx, n_use, gdn);
+            for (const ggml_cuda_shexp_chain & c : gdn) {
+                if (c.nodes.back() - c.nodes.front() + 1 == (int) c.nodes.size() && c.insert_at == c.nodes.front()) {
+                    runs.push_back({ c.nodes.front(), c.nodes.back(), c.first_use, c.first_use });
+                    ++n_gdn;
+                }
+            }
+            static std::atomic<bool> gdn_logged{false};
+            if (n_gdn > 0 && !gdn_logged.exchange(true)) {
+                GGML_LOG_WARN("%s: GGML_CUDA_GDN_SIDE=1: GDN gate/beta controls on the side stream (%zu of %zu layers in the first planned graph)\n",
+                              __func__, n_gdn, gdn.size());
             }
         }
         std::sort(runs.begin(), runs.end(), [](const ggml_cuda_shexp_side_run & a, const ggml_cuda_shexp_side_run & b) {
@@ -17082,8 +17223,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             }
             // [VSHX] shared-expert chains that run on the side stream (ggml_cuda_shexp_side_plan)
             std::vector<ggml_cuda_shexp_side_run> shexp_runs;
-            if (ggml_cuda_shexp_side_enabled() && !should_launch_concurrent_events && stream_ctx.concurrent_events.empty() &&
-                    cuda_ctx->curr_stream_no == 0) {
+            if ((ggml_cuda_shexp_side_enabled() || ggml_cuda_gdn_side_enabled()) && !should_launch_concurrent_events &&
+                    stream_ctx.concurrent_events.empty() && cuda_ctx->curr_stream_no == 0) {
                 ggml_cuda_shexp_side_plan(cgraph, shexp_runs);
             }
             size_t shexp_next  = 0;
@@ -17721,10 +17862,16 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
 
     // [VSHX] shared expert on the side stream: move its chains up (ahead of the fusion matchers, which then see the
     // final order); not combined with the generic concurrent streams of GGML_CUDA_GRAPH_OPT
-    if (ggml_cuda_shexp_side_enabled() && !(getenv("GGML_CUDA_GRAPH_OPT") && atoi(getenv("GGML_CUDA_GRAPH_OPT")) == 1)) {
-        ggml_cuda_shexp_side_optimize(cgraph, params);
-        if (ggml_cuda_qkv_side_enabled()) {
-            ggml_cuda_qkv_side_optimize(cgraph, params);
+    if ((ggml_cuda_shexp_side_enabled() || ggml_cuda_gdn_side_enabled()) &&
+            !(getenv("GGML_CUDA_GRAPH_OPT") && atoi(getenv("GGML_CUDA_GRAPH_OPT")) == 1)) {
+        if (ggml_cuda_shexp_side_enabled()) {
+            ggml_cuda_shexp_side_optimize(cgraph, params);
+            if (ggml_cuda_qkv_side_enabled()) {
+                ggml_cuda_qkv_side_optimize(cgraph, params);
+            }
+        }
+        if (ggml_cuda_gdn_side_enabled()) {
+            ggml_cuda_gdn_side_optimize(cgraph, params);  // [GDNSIDE]
         }
     }
 
