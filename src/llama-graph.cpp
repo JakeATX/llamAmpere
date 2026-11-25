@@ -7141,6 +7141,16 @@ ggml_tensor * llm_graph_context::build_attn_lsa_idx_sj(
             lsa_mb_pn = ggml_rms_norm(ctx0, ggml_mul_mat(ctx0, wk, ka), 1e-12f); // [d_idx, T of every stream]
             lsa_mb_wk = wk;
             cb(lsa_mb_pn, "lsa_mb_keys", il);
+            if (!lsa_mb_counted) {
+                // count for gates: graphs built with the batched chain (once per graph), logged at powers of two
+                lsa_mb_counted = true;
+                static std::atomic<uint64_t> n_graphs{0};
+                const uint64_t n = n_graphs.fetch_add(1, std::memory_order_relaxed) + 1;
+                if ((n & (n - 1)) == 0) {
+                    LLAMA_LOG_WARN("%s: LSA multi-stream batched chain: %llu graphs built (%lld streams in this one)\n", __func__,
+                            (unsigned long long) n, (long long) lsa_mb_ns);
+                }
+            }
             static uint32_t logged_mb = 0;
             if (llama_lsa_log_once(logged_mb)) {
                 LLAMA_LOG_WARN("%s: LSA multi-stream batched chain active (LLAMA_LSA_MULTI_BATCH=1; layer %d, %lld streams, %lld rows)\n",

@@ -1511,6 +1511,7 @@ struct llm_graph_context {
     mutable ggml_tensor *       lsa_mb_qs  = nullptr; // [d_kv, T] GQA-summed query of every row
     mutable ggml_tensor *       lsa_mb_qi  = nullptr; // [d_idx, T] index query of every row
     mutable const ggml_tensor * lsa_mb_wq  = nullptr;
+    mutable bool                lsa_mb_counted = false; // this graph is in the batched-chain graph count
 
     const int64_t n_embd;
     const int64_t n_layer;
