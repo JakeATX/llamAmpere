@@ -1431,10 +1431,24 @@ static inline bool ggml_cuda_graphs_disabled_by_env() {
     return e != nullptr && e[0] != '\0' && strcmp(e, "0") != 0;
 }
 
+#ifdef USE_CUDA_GRAPH
+// [GRAPHSHARE] GGML_CUDA_GRAPH_SHARE=1: one executable held by every cached graph of one topology class (graph-share.h).
+// loaded_id = the graph whose parameters the executable holds now (0 = unknown, the next launch updates it first).
+struct ggml_cuda_graph_shared_exec {
+    cudaGraphExec_t exec = nullptr;
+    uint64_t loaded_id = 0;
+    ~ggml_cuda_graph_shared_exec() {
+        if (exec != nullptr) {
+            CUDA_CHECK(cudaGraphExecDestroy(exec));
+        }
+    }
+};
+#endif
+
 struct ggml_cuda_graph {
 #ifdef USE_CUDA_GRAPH
     ~ggml_cuda_graph() {
-        if (instance != nullptr) {
+        if (instance != nullptr && !share) { // [GRAPHSHARE] a shared executable is destroyed with its last holder
             CUDA_CHECK(cudaGraphExecDestroy(instance));
         }
         for (cudaGraphExec_t exec : chunk_tail) {
@@ -1446,6 +1460,10 @@ struct ggml_cuda_graph {
     }
     cudaGraph_t graph = nullptr;
     cudaGraphExec_t instance = nullptr;
+    // [GRAPHSHARE] with share set, instance == share->exec (not owned here); share_id is unique per cached graph
+    std::shared_ptr<ggml_cuda_graph_shared_exec> share;
+    uint64_t share_class = 0;
+    uint64_t share_id = 0;
     // [GLCHUNK] GGML_CUDA_GRAPH_CHUNK: with cuts, graph / instance hold the first chunk and chunk_tail the executables of the
     // chunks after it, launched in order
     std::vector<cudaGraphExec_t> chunk_tail;
@@ -1967,6 +1985,8 @@ struct ggml_backend_cuda_context {
 
 #ifdef USE_CUDA_GRAPH
     std::unordered_map<uint64_t, std::unique_ptr<ggml_cuda_graph>> cuda_graphs;
+    // [GRAPHSHARE] topology class -> the executable its graphs share (GGML_CUDA_GRAPH_SHARE=1; empty when off)
+    std::unordered_map<uint64_t, std::weak_ptr<ggml_cuda_graph_shared_exec>> graph_share;
 
     // GGML_CUDA_GRAPH_MAX=N (default 64): most graphs kept; the least recently used is evicted (and logged) past it
     static size_t max_cuda_graphs() {
