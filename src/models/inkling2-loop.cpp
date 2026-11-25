@@ -91,6 +91,15 @@ void llama_model_inkling2_loop::load_arch_tensors(llama_model_loader & ml) {
         }
     }
 
+    if (llama_pass_scale_enabled()) {
+        int n_with = 0;
+        for (const auto & l : loop_layers) {
+            n_with += l.ffn_gate_up_pass_scale || l.ffn_down_pass_scale;
+        }
+        LLAMA_LOG_INFO("%s: [LOOPSCALE] pass scales on: %d of %zu core layers carry them, %u passes\n", __func__,
+                n_with, loop_layers.size(), n_passes);
+    }
+
     // share the physical weights, each cache slot keeps its own KV and conv state
     for (int il = n_phys; il < (int) hparams.n_layer(); ++il) {
         layers[il] = layers[layer_phys(il)];
