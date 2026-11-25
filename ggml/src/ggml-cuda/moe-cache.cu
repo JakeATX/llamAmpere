@@ -10264,6 +10264,11 @@ static void moe_cs_prepare(moe_cache_session & session) {
         void * p = nullptr;
         bool ok = cudaHostAlloc(&p, sizeof(moe_cs_job), cudaHostAllocMapped) == cudaSuccess;
         if (ok) { g_cs_job_h = (moe_cs_job *) p; memset(p, 0, sizeof(moe_cs_job)); ok = cudaHostGetDevicePointer((void **) &g_cs_job_d, p, 0) == cudaSuccess; }
+        if (ok) {
+            const char * ta = getenv("GGML_MOE_CPU_SPLIT_TIMEOUT_ABORT");   // fork CPUSPLIT88, default off
+            g_cs_job_h->timeout_abort = (ta && atoi(ta) != 0) ? 1 : 0;
+            if (g_cs_job_h->timeout_abort) { MOE_CACHE_LOG("[moe-cache] cpu split: TIMEOUT_ABORT ENGAGED\n"); }
+        }
         const size_t xb = MOE_CS_MAX_ROUTES * g_cs_x_stride * sizeof(float);
         const size_t ob = MOE_CS_MAX_ROUTES * g_cs_out_stride * sizeof(float);
         if (ok) { ok = cudaHostAlloc(&p, xb, cudaHostAllocMapped) == cudaSuccess; }
@@ -11182,12 +11187,10 @@ static __global__ void moe_cs_join_kernel(moe_cs_plan_dev * plan, moe_cs_job * j
     }
     if (threadIdx.x == 0) {
         const unsigned long long t0 = moe_cs_now_ns();
-        while (moe_cs_ld_sys(&job->done) < seq) {
+        const int abort_late = job->timeout_abort;
+        while (!moe_cs_wait_over(moe_cs_ld_sys(&job->done), seq, moe_cs_now_ns() - t0,
+                blockIdx.x == 0 ? &job->gpu_timeouts : nullptr, abort_late)) {
             __nanosleep(256);
-            if (moe_cs_now_ns() - t0 > 2000000000ULL) {
-                if (blockIdx.x == 0) { job->gpu_timeouts = job->gpu_timeouts + 1; }
-                break;
-            }
         }
         if (blockIdx.x == 0) {
             plan->stat_wait_ns += moe_cs_now_ns() - t0;
