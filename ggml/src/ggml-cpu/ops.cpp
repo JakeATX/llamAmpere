@@ -14196,3 +14196,167 @@ void ggml_compute_forward_loop_gate(
         }
     }
 }
+
+// ggml_compute_forward_lsa_r2_mass (fork, LSA R2 fused rerank; see ggml.h). Reference path:
+// thread 0 computes dots in float and lse/exp-sum in double over each row's shortlisted cells.
+void ggml_compute_forward_lsa_r2_mass(
+    const ggml_compute_params * params,
+    ggml_tensor * dst) {
+
+    if (params->ith != 0) {
+        return;
+    }
+    const ggml_tensor * k   = dst->src[0];
+    const ggml_tensor * q   = dst->src[1];
+    const ggml_tensor * msk = dst->src[2];
+    const int32_t H_kv  = ggml_get_op_params_i32(dst, 0);
+    const float   scale = ggml_get_op_params_f32(dst, 1);
+    const int64_t D     = q->ne[0];
+    const int64_t H     = q->ne[1];
+    const int64_t T     = q->ne[2];
+    const int64_t n_kv  = msk->ne[0];
+    const int64_t g     = H / H_kv;
+    const float * mk    = (const float *) msk->data;
+    const bool    is_sj = dst->src[3] != nullptr;
+
+    std::vector<float> qrot;
+    const float * qdata = (const float *) q->data;
+    if (is_sj && ggml_get_op_params_i32(dst, 4) == 256) {
+        GGML_ASSERT(D == 256);
+        qrot.assign(qdata, qdata + (size_t) D * H * T);
+        for (int64_t r = 0; r < H * T; ++r) {
+            float * x = qrot.data() + r * 256;
+            for (int h = 1; h < 256; h *= 2) {
+                for (int i = 0; i < 256; i += h * 2) {
+                    for (int j = i; j < i + h; ++j) {
+                        const float a = x[j], b = x[j + h];
+                        x[j] = a + b;
+                        x[j + h] = a - b;
+                    }
+                }
+            }
+            for (int i = 0; i < 256; ++i) {
+                x[i] *= 0.0625f;
+            }
+        }
+        qdata = qrot.data();
+    }
+
+    std::vector<float> l((size_t) n_kv*T*H, -INFINITY), kf(D);
+    if (is_sj) {
+        const ggml_tensor * body = dst->src[3];
+        const ggml_tensor * desc = dst->src[4];
+        const int32_t * dd = (const int32_t *) desc->data;
+        const int32_t S = dd[GGML_SJKVARN_DESC_S], cap = dd[GGML_SJKVARN_DESC_CAP], B = dd[GGML_SJKVARN_DESC_B];
+        const int32_t G = dd[GGML_SJKVARN_DESC_G];
+        const size_t  rec_bytes = (size_t) dd[GGML_SJKVARN_DESC_RECBYTES];
+        const int32_t bits = ggml_get_op_params_i32(dst, 2);
+        const ggml_sj_kvarn::layout lay = ggml_sj_kvarn::make_layout((int) D, G, bits >> 8, bits & 0xff);
+        const bool turbo4_body  = dd[GGML_SJKVARN_DESC_BODY_TYPE] == GGML_TYPE_TURBO4_0;
+        const bool trellis_body = dd[GGML_SJKVARN_DESC_BODY_TYPE] == GGML_TYPE_I16;
+        for (int64_t c = 0; c < n_kv; ++c) {
+            bool any = false;
+            for (int64_t t = 0; t < T; ++t) {
+                any = any || mk[t*n_kv + c] > -1e29f;
+            }
+            if (!any) {
+                continue;
+            }
+            for (int64_t hk = 0; hk < H_kv; ++hk) {
+                if (c >= S && c < B) {
+                    const int32_t grp = (int32_t) ((c - S) / G);
+                    const int32_t tok = (int32_t) ((c - S) % G);
+                    const int32_t gr  = dd[GGML_SJKVARN_DESC_TABLE] ? dd[GGML_SJKVARN_DESC_N_ENTRIES + grp] : grp;
+                    const uint8_t * rec = (const uint8_t *) body->data + ((size_t) gr * H_kv + hk) * rec_bytes;
+                    if (turbo4_body) {
+                        const size_t rb = ggml_row_size(GGML_TYPE_TURBO4_0, D);
+                        dequantize_row_turbo4_0((const block_turbo4_0 *) (rec + tok * rb), kf.data(), D);
+                    } else {
+                        ggml_sj_kvarn::decode_k_row(rec, lay, tok, kf.data(), trellis_body);
+                    }
+                } else {
+                    const int32_t row = (int32_t) (c < S ? c : S + (c - S) % cap);
+                    const bool f16_sink = c < S && dd[GGML_SJKVARN_DESC_SINK_TYPE] == GGML_TYPE_F16;
+                    const void * kr = f16_sink
+                        ? (const void *) ((const char *) k->data + (size_t) (S + cap) * k->nb[1] + (size_t) (c * H_kv + hk) * D * sizeof(ggml_fp16_t))
+                        : (const void *) ((const char *) k->data + row * k->nb[1] + hk * k->nb[2]);
+                    ggml_get_type_traits(f16_sink ? GGML_TYPE_F16 : k->type)->to_float(kr, kf.data(), D);
+                }
+                for (int64_t r = 0; r < g; ++r) {
+                    const int64_t h = hk*g + r;
+                    for (int64_t t = 0; t < T; ++t) {
+                        if (mk[t*n_kv + c] <= -1e29f) {
+                            continue;
+                        }
+                        const float * qt = qdata + (t*H + h)*D;
+                        float acc = 0.0f;
+                        for (int64_t i = 0; i < D; ++i) {
+                            acc += kf[i]*qt[i];
+                        }
+                        l[((size_t) t*H + h)*n_kv + c] = scale*acc + mk[t*n_kv + c];
+                    }
+                }
+            }
+        }
+    } else {
+        const size_t hb = ggml_row_size(k->type, D);
+        for (int64_t c = 0; c < n_kv; ++c) {
+            bool any = false;
+            for (int64_t t = 0; t < T; ++t) {
+                any = any || mk[t*n_kv + c] > -1e29f;
+            }
+            if (!any) {
+                continue;
+            }
+            for (int64_t hk = 0; hk < H_kv; ++hk) {
+                const char * kc = (const char *) k->data + c*k->nb[1] + hk*hb;
+                for (int64_t i = 0; i < D; ++i) {
+                    kf[i] = k->type == GGML_TYPE_F16 ? GGML_CPU_FP16_TO_FP32(((const ggml_fp16_t *) kc)[i]) :
+                            k->type == GGML_TYPE_F32 ? ((const float *) kc)[i] :
+                            GGML_CPU_FP16_TO_FP32(((const block_q8_0 *) kc)[i/QK8_0].d)*(float) ((const block_q8_0 *) kc)[i/QK8_0].qs[i%QK8_0];
+                }
+                for (int64_t r = 0; r < g; ++r) {
+                    const int64_t h = hk*g + r;
+                    for (int64_t t = 0; t < T; ++t) {
+                        if (mk[t*n_kv + c] <= -1e29f) {
+                            continue;
+                        }
+                        const float * qt = qdata + (t*H + h)*D;
+                        float acc = 0.0f;
+                        for (int64_t i = 0; i < D; ++i) {
+                            acc += kf[i]*qt[i];
+                        }
+                        l[((size_t) t*H + h)*n_kv + c] = scale*acc + mk[t*n_kv + c];
+                    }
+                }
+            }
+        }
+    }
+
+    float * out = (float *) dst->data;
+    for (int64_t t = 0; t < T; ++t) {
+        for (int64_t c = 0; c < n_kv; ++c) {
+            out[t*n_kv + c] = mk[t*n_kv + c] > -1e29f ? 0.0f : -1e30f;
+        }
+        for (int64_t h = 0; h < H; ++h) {
+            const float * lr = l.data() + ((size_t) t*H + h)*n_kv;
+            float mx = -INFINITY;
+            for (int64_t c = 0; c < n_kv; ++c) {
+                mx = std::max(mx, lr[c]);
+            }
+            if (mx == -INFINITY) {
+                continue;
+            }
+            double s = 0.0;
+            for (int64_t c = 0; c < n_kv; ++c) {
+                s += lr[c] == -INFINITY ? 0.0 : exp((double) lr[c] - (double) mx);
+            }
+            const double lse = (double) mx + log(s);
+            for (int64_t c = 0; c < n_kv; ++c) {
+                if (mk[t*n_kv + c] > -1e29f) {
+                    out[t*n_kv + c] += (float) exp((double) lr[c] - lse);
+                }
+            }
+        }
+    }
+}

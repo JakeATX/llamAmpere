@@ -182,6 +182,9 @@ const llama_lsa_config & llama_lsa_cfg() {
         c.refine      = lsa_env_i64("LLAMA_LSA_REFINE", 0);
         c.refine_mult = std::max(1.0, lsa_env_f64("LLAMA_LSA_REFINE_MULT", c.refine_mult));
         c.refine_sh   = lsa_env_i64("LLAMA_LSA_REFINE_SH", 0) != 0;
+        c.r2_mult     = lsa_env_f64("LLAMA_LSA_R2_MULT", 0.0);
+        c.r2_fused    = lsa_env_i64("LLAMA_LSA_R2_FUSED", 0) != 0;
+        c.r2_sj       = lsa_env_i64("LLAMA_LSA_R2_SJ", 0) != 0;
         c.blist_min_unit = lsa_env_i64("LLAMA_LSA_BLKLIST_FINE", 0) != 0 ? 1 : 16;
         if (c.refine > 0 && (c.block <= 1 || c.block % c.refine != 0)) {
             LLAMA_LOG_WARN("%s: LLAMA_LSA_REFINE=%lld needs LLAMA_LSA_BLOCK > 1 and a divisor of it, refine stays off\n",
@@ -280,8 +283,29 @@ static std::string llama_lsa_describe_cfg(const llama_lsa_config & c) {
        << " topp=" << c.topp << " topp_tau=" << c.topp_tau << " topp_min=" << c.topp_min << " stats=" << (c.stats ? 1 : 0) << " recall=" << (c.recall ? 1 : 0)
        << " spec_recall=" << (c.spec_recall ? 1 : 0)
        << " j3=" << (c.j3 ? 1 : 0) << " j3_a3=" << c.j3_a3 << " j3_a1=" << c.j3_a1 << " j3_prev=" << (c.j3_prev ? 1 : 0)
-       << " j3_first=" << c.j3_first << (c.j3 && c.j3_lead ? " j3_lead=1 j3_ahead=" + std::to_string(c.j3_ahead) : std::string()) << (c.gather ? " gather=1" : "") << (c.multi ? " multi=1" : "") << (c.resident_first > 0 ? " resident_first=" + std::to_string(c.resident_first) : std::string()) << " map=" << c.map_path;
+       << " j3_first=" << c.j3_first << (c.j3 && c.j3_lead ? " j3_lead=1 j3_ahead=" + std::to_string(c.j3_ahead) : std::string()) << (c.gather ? " gather=1" : "") << (c.multi ? " multi=1" : "") << (c.resident_first > 0 ? " resident_first=" + std::to_string(c.resident_first) : std::string()) << (c.r2_fused ? " r2_fused=1" : "") << (c.r2_sj ? " r2_sj=1" : "") << (c.r2_mult > 0.0 ? " r2_mult=" + std::to_string(c.r2_mult) : std::string()) << " map=" << c.map_path;
     return os.str();
+}
+
+const char * llama_lsa_r2_inactive_reason(const llama_lsa_config & c, int n_seq_max, bool one_seq) {
+    if (!c.r2_fused) { return "LLAMA_LSA_R2_FUSED unset"; }
+    if (c.r2_mult < 1.0) { return "LLAMA_LSA_R2_MULT < 1"; }
+    if (n_seq_max > 1) { return "n_seq_max > 1"; }
+    if (!one_seq) { return "ubatch has >1 sequence"; }
+    if (c.mode != llama_lsa_config::KEY) { return "not key mode"; }
+    if (c.refine > 0) { return "REFINE set"; }
+    if (c.fused_sel) { return "FUSED_SEL set"; }
+    if (c.shared || c.shared_max || c.shared_union) { return "SHARED set"; }
+    if (c.per_head) { return "PER_HEAD set"; }
+    if (c.fast) { return "FAST set"; }
+    if (c.topp > 0.0) { return "TOPP set"; }
+    if (c.rec_blk) { return "REC_BLK set"; }
+    if (c.block_sum) { return "BLOCK_SUM set"; }
+    if (c.blk_list) { return "BLKLIST set"; }
+    if (c.resident > 0.0 || c.resident_auto || c.resident_mib > 0.0) { return "RESIDENT set"; }
+    if (c.block > 1) { return "BLOCK set"; }
+    if (c.multi) { return "MULTI set"; }
+    return nullptr;
 }
 
 static std::atomic<uint32_t> g_lsa_log_epoch{1};

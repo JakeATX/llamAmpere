@@ -16990,6 +16990,85 @@ struct test_lsa_unit_pick : public test_case {
     }
 };
 
+// [E1] GGML_OP_LSA_R2_MASS (plain K, opt-in LLAMA_LSA_R2_FUSED): exact shortlisted head-summed attention mass.
+struct test_lsa_r2_mass : public test_case {
+    const ggml_type kt;
+    const int64_t n_kv, T, D, H, H_kv;
+    const int density_pct;
+    const bool empty_row;
+
+    test_lsa_r2_mass(ggml_type kt, int64_t n_kv, int64_t T, int64_t D, int64_t H, int64_t H_kv,
+            int density_pct, bool empty_row = false)
+        : kt(kt), n_kv(n_kv), T(T), D(D), H(H), H_kv(H_kv), density_pct(density_pct), empty_row(empty_row) {}
+
+    std::string vars() override { return VARS_TO_STR8(kt, n_kv, T, D, H, H_kv, density_pct, empty_row); }
+    double max_nmse_err() override { return 2e-3; }
+
+    int64_t kept_count() const {
+        if (density_pct == 56 && n_kv == 102400) {
+            return 57472;
+        }
+        return density_pct >= 100 ? n_kv : std::max<int64_t>(1, (n_kv * density_pct) / 100);
+    }
+
+    uint64_t op_flops(ggml_tensor *) override {
+        return 2ull * (uint64_t) kept_count() * (uint64_t) D * (uint64_t) H * (uint64_t) T;
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        double mx = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            const bool ma = a[i] <= -1e29f, mb = b[i] <= -1e29f;
+            if (ma != mb) {
+                return INFINITY;
+            }
+            if (!ma) {
+                if (!std::isfinite(a[i]) || !std::isfinite(b[i])) {
+                    return INFINITY;
+                }
+                mx = std::max(mx, std::fabs((double) a[i] - (double) b[i]) / (1e-3 + std::fabs((double) a[i])));
+            }
+        }
+        return mx;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t pad = std::max<int64_t>(32, ggml_blck_size(kt));
+        ggml_tensor * kf  = ggml_new_tensor_2d(ctx, kt, D * H_kv + pad, n_kv);
+        ggml_tensor * q   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, H, T);
+        ggml_tensor * msk = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_kv, T);
+        ggml_set_name(kf, "kf");
+        ggml_set_name(q, "q");
+        ggml_set_name(msk, "msk");
+        ggml_tensor * k = ggml_view_2d(ctx, kf, D * H_kv, n_kv, kf->nb[1], 0);
+        return ggml_lsa_r2_mass(ctx, k, q, msk, (int) H_kv, 1.0f / sqrtf((float) D));
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        init_tensor_uniform(ggml_get_tensor(ctx, "kf"), -4.0f, 4.0f);
+        init_tensor_uniform(ggml_get_tensor(ctx, "q"),  -4.0f, 4.0f);
+        std::mt19937 rng((uint32_t) (9011 + n_kv + 13 * T + 7 * D + 31 * density_pct + (int) kt));
+        const int64_t k_keep = kept_count();
+        std::vector<float> mv((size_t) n_kv * T, -INFINITY);
+        std::vector<int32_t> idx(n_kv);
+        std::iota(idx.begin(), idx.end(), 0);
+        for (int64_t t = 0; t < T; ++t) {
+            if (empty_row && t == T - 1) {
+                continue;
+            }
+            if (k_keep >= n_kv) {
+                std::fill_n(mv.data() + t * n_kv, n_kv, 0.0f);
+            } else {
+                std::shuffle(idx.begin(), idx.end(), rng);
+                for (int64_t i = 0; i < k_keep; ++i) {
+                    mv[t * n_kv + idx[i]] = 0.0f;
+                }
+            }
+        }
+        ggml_backend_tensor_set(ggml_get_tensor(ctx, "msk"), mv.data(), 0, mv.size() * sizeof(float));
+    }
+};
+
 struct test_lsa_comp_merge : public test_case {
     const int64_t nbs, T, H, H_kv, D, zero_all;
     static constexpr float scale = 0.0625f, cbias = 0.25f;
@@ -17038,6 +17117,162 @@ struct test_lsa_comp_merge : public test_case {
             init_tensor_uniform(t);
         }
         lsa_comp_init_nd_lse(ctx, zero_all != 0);
+    }
+};
+
+// [E2] GGML_OP_LSA_R2_MASS SJ-KVaRN 4/4 K-only scorer (opt-in LLAMA_LSA_R2_SJ): exact shortlisted mass over
+// sink + sealed 4/4 body + ring, with optional H256/16 query rotation.
+struct test_lsa_r2_mass_sj : public test_case {
+    const int64_t   n_kv, T, H, H_kv;
+    const int       density_pct;
+    const int       rot_group;
+    const ggml_type staging_type;
+    const bool      f16_sink;
+    const ggml_type body_type;
+    const bool      empty_row;
+    static constexpr int64_t D = 256, G = 128, S = 128, n_ring = 384, cap = 1280;
+
+    test_lsa_r2_mass_sj(int64_t n_kv, int64_t T, int64_t H, int64_t H_kv, int density_pct, int rot_group,
+            ggml_type staging_type = GGML_TYPE_TQ6_0, bool f16_sink = true, ggml_type body_type = GGML_TYPE_F32,
+            bool empty_row = false)
+        : n_kv(n_kv), T(T), H(H), H_kv(H_kv), density_pct(density_pct), rot_group(rot_group),
+          staging_type(staging_type), f16_sink(f16_sink), body_type(body_type), empty_row(empty_row) {
+        GGML_ASSERT(n_kv >= S + G + n_ring && (n_kv - S - n_ring) % G == 0);
+    }
+
+    int64_t n_groups() const { return (n_kv - S - n_ring) / G; }
+    int64_t B()        const { return S + n_groups() * G; }
+    int64_t rec_bytes() const { return (int64_t) ggml_sj_kvarn_rec_bytes(D, G, 4, 4); }
+
+    std::string op_desc(ggml_tensor *) override { return "LSA_R2_MASS_SJ"; }
+    std::string vars() override {
+        return VARS_TO_STR10(n_kv, T, H, H_kv, density_pct, rot_group, staging_type, f16_sink, body_type, empty_row);
+    }
+    double max_nmse_err() override { return 2e-3; }
+
+    int64_t kept_count() const {
+        if (density_pct == 56 && n_kv == 102400) {
+            return 57472;
+        }
+        return density_pct >= 100 ? n_kv : std::max<int64_t>(1, (n_kv * density_pct) / 100);
+    }
+
+    uint64_t op_flops(ggml_tensor *) override {
+        return 2ull * (uint64_t) kept_count() * (uint64_t) D * (uint64_t) H * (uint64_t) T;
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        double mx = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            const bool ma = a[i] <= -1e29f, mb = b[i] <= -1e29f;
+            if (ma != mb) {
+                return INFINITY;
+            }
+            if (!ma) {
+                if (!std::isfinite(a[i]) || !std::isfinite(b[i])) {
+                    return INFINITY;
+                }
+                mx = std::max(mx, std::fabs((double) a[i] - (double) b[i]) / (1e-3 + std::fabs((double) a[i])));
+            }
+        }
+        return mx;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const size_t row_bytes = ggml_row_size(staging_type, D * H_kv);
+        const int64_t rows = S + cap + (f16_sink ? (S * D * H_kv * 2 + row_bytes - 1) / row_bytes : 0);
+        ggml_tensor * storage = ggml_new_tensor_2d(ctx, staging_type, D * H_kv, rows);
+        ggml_set_name(storage, "k_ring_storage");
+        ggml_tensor * k_ring = ggml_view_4d(ctx, storage, D, rows, H_kv, 1, row_bytes,
+                ggml_row_size(staging_type, D), rows * row_bytes, 0);
+        ggml_tensor * q    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, H, T);
+        ggml_tensor * msk  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_kv, T);
+        ggml_tensor * body = ggml_new_tensor_1d(ctx, GGML_TYPE_I8, rec_bytes() * H_kv * n_groups());
+        body->op_params[7] = body_type;
+        ggml_tensor * desc = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, GGML_SJKVARN_DESC_N_ENTRIES);
+        ggml_set_name(q, "q");
+        ggml_set_name(msk, "msk");
+        ggml_set_name(body, "body");
+        ggml_set_name(desc, "desc");
+        return ggml_lsa_r2_mass_sj(ctx, k_ring, q, msk, body, desc, (int) H_kv, 1.0f / sqrtf((float) D), 4, 4, rot_group);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 rng((uint32_t) (4217 + n_kv + 17 * T + 31 * density_pct + 7 * rot_group + (int) staging_type));
+        auto uni = [&](float lo, float hi) { return lo + (hi - lo) * (float) (rng() / 4294967296.0); };
+        init_tensor_uniform(ggml_get_tensor(ctx, "q"), -4.0f, 4.0f);
+        {
+            ggml_tensor * t = ggml_get_tensor(ctx, "k_ring_storage");
+            std::vector<float> vals(ggml_nelements(t));
+            for (auto & v : vals) { v = uni(-1.0f, 1.0f); }
+            std::vector<uint8_t> bytes(ggml_nbytes(t));
+            ggml_quantize_chunk(staging_type, vals.data(), bytes.data(), 0, t->ne[1], t->ne[0], nullptr);
+            if (f16_sink) {
+                auto * sink = (ggml_fp16_t *) (bytes.data() + (S + cap) * t->nb[1]);
+                for (int64_t i = 0; i < S * D * H_kv; ++i) { sink[i] = ggml_fp32_to_fp16(uni(-1.0f, 1.0f)); }
+            }
+            ggml_backend_tensor_set(t, bytes.data(), 0, bytes.size());
+        }
+        {
+            ggml_tensor * t = ggml_get_tensor(ctx, "body");
+            const size_t k_row = D / 2, v_row = D / 2;
+            const size_t v_payload = k_row * G, k_scale = v_payload + v_row * G, k_zero = k_scale + 2 * D, k_tok = k_zero + 2 * D;
+            const size_t v_ch = k_tok + 2 * G, v_scale = v_ch + 2 * D, v_zero = v_scale + 2 * G;
+            std::vector<uint8_t> buf((size_t) rec_bytes() * H_kv * n_groups());
+            auto put = [&](uint8_t * rec, size_t off, float x) { ggml_fp16_t h = ggml_fp32_to_fp16(x); memcpy(rec + off, &h, 2); };
+            for (int64_t r = 0; r < H_kv * n_groups(); ++r) {
+                uint8_t * rec = buf.data() + r * rec_bytes();
+                for (size_t i = 0; i < k_scale; ++i) { rec[i] = (uint8_t) (rng() & 0xFF); }
+                for (int64_t d = 0; d < D; ++d) {
+                    put(rec, k_scale + 2 * d, uni(0.02f, 0.08f));
+                    put(rec, k_zero  + 2 * d, uni(-0.6f, -0.2f));
+                    put(rec, v_ch    + 2 * d, uni(0.5f, 1.5f));
+                }
+                for (int64_t t2 = 0; t2 < G; ++t2) {
+                    put(rec, k_tok   + 2 * t2, uni(0.5f, 1.5f));
+                    put(rec, v_scale + 2 * t2, uni(0.02f, 0.08f));
+                    put(rec, v_zero  + 2 * t2, uni(-0.6f, -0.2f));
+                }
+            }
+            ggml_backend_tensor_set(t, buf.data(), 0, buf.size());
+        }
+        {
+            std::vector<int32_t> d(GGML_SJKVARN_DESC_N_ENTRIES, 0);
+            d[GGML_SJKVARN_DESC_S]         = (int32_t) S;
+            d[GGML_SJKVARN_DESC_CAP]       = (int32_t) cap;
+            d[GGML_SJKVARN_DESC_B]         = (int32_t) B();
+            d[GGML_SJKVARN_DESC_N]         = (int32_t) n_kv;
+            d[GGML_SJKVARN_DESC_QPOS0]     = (int32_t) (n_kv - T);
+            d[GGML_SJKVARN_DESC_G]         = (int32_t) G;
+            d[GGML_SJKVARN_DESC_D]         = (int32_t) D;
+            d[GGML_SJKVARN_DESC_RECBYTES]  = (int32_t) rec_bytes();
+            d[GGML_SJKVARN_DESC_HKV]       = (int32_t) H_kv;
+            d[GGML_SJKVARN_DESC_TYPE_K]    = (int32_t) staging_type;
+            d[GGML_SJKVARN_DESC_TYPE_V]    = (int32_t) staging_type;
+            d[GGML_SJKVARN_DESC_BODY_TYPE] = (int32_t) body_type;
+            d[GGML_SJKVARN_DESC_SINK_TYPE] = f16_sink ? (int32_t) GGML_TYPE_F16 : 0;
+            ggml_backend_tensor_set(ggml_get_tensor(ctx, "desc"), d.data(), 0, d.size() * sizeof(int32_t));
+        }
+        {
+            const int64_t k_keep = kept_count();
+            std::vector<float> mv((size_t) n_kv * T, -INFINITY);
+            std::vector<int32_t> idx(n_kv);
+            std::iota(idx.begin(), idx.end(), 0);
+            for (int64_t t = 0; t < T; ++t) {
+                if (empty_row && t == T - 1) {
+                    continue;
+                }
+                if (k_keep >= n_kv) {
+                    std::fill_n(mv.data() + t * n_kv, n_kv, 0.0f);
+                } else {
+                    std::shuffle(idx.begin(), idx.end(), rng);
+                    for (int64_t i = 0; i < k_keep; ++i) {
+                        mv[t * n_kv + idx[i]] = 0.0f;
+                    }
+                }
+            }
+            ggml_backend_tensor_set(ggml_get_tensor(ctx, "msk"), mv.data(), 0, mv.size() * sizeof(float));
+        }
     }
 };
 
@@ -23727,6 +23962,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
         test_cases.emplace_back(new test_lsa_unit_pick(16384, 5, 128, sh));
     }
+    // [E1] LSA_R2_MASS: F16/Q8_0/F32 K, partial and full chunks, D=128/256, GQA 8/2 and 24/4, density 10/50/100%, empty row, declined fallback
+    for (ggml_type kt : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_F32}) {
+        for (int64_t T : {1, 5, 8}) {
+            test_cases.emplace_back(new test_lsa_r2_mass(kt, 4100, T, 128, 8, 2, 10));
+            test_cases.emplace_back(new test_lsa_r2_mass(kt, 4100, T, 256, 24, 4, 50));
+        }
+        test_cases.emplace_back(new test_lsa_r2_mass(kt, 32768, 5, 256, 24, 4, 10));
+        test_cases.emplace_back(new test_lsa_r2_mass(kt, 4100,  5, 256, 24, 4, 100));
+        test_cases.emplace_back(new test_lsa_r2_mass(kt, 4100,  5, 256, 24, 4, 50, true));
+    }
+    test_cases.emplace_back(new test_lsa_r2_mass(GGML_TYPE_F16, 4100, 9, 256, 24, 4, 10)); // T > 8 declined -> CPU reference
     // [LSA] fused compensation merge vs CPU and vs the COMP=2 chain (100K / 200K blocks, decode/verify/prefill-tail
     // widths, Swift heads 24/4 x 256; G = 8 x 128; a small odd case; no stand-in at all)
     for (int64_t nbs : {784, 1568, 37}) {
@@ -24458,6 +24704,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(4, 4, 4, 3, 1024, true, true, GGML_TYPE_Q8_0, 256));
     test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(5, 24, 4, 3, 4096, true, true, GGML_TYPE_Q8_0, 256));
+
+    // [E2] LSA_R2_MASS_SJ: SJ-KVaRN 4/4 K-only scorer, T in {1, 5, 8}, n_kv 4096/32768, rot 0/256,
+    // shortlist 10%/100% + empty row, TQ6_0+F16-sink / F16 / Q8_0 ring, plus declined I16 trellis and T=9 fallback.
+    for (int64_t T : {1, 5, 8}) {
+        for (int rot : {0, 256}) {
+            test_cases.emplace_back(new test_lsa_r2_mass_sj(4096, T, 24, 4, 10, rot, GGML_TYPE_TQ6_0, true));
+        }
+        test_cases.emplace_back(new test_lsa_r2_mass_sj(4096, T, 24, 4, 100, 256, GGML_TYPE_TQ6_0, true));
+    }
+    test_cases.emplace_back(new test_lsa_r2_mass_sj(32768, 5, 24, 4, 10,  256, GGML_TYPE_TQ6_0, true));
+    test_cases.emplace_back(new test_lsa_r2_mass_sj(4096,  5, 24, 4, 10,  256, GGML_TYPE_F16,   false));
+    test_cases.emplace_back(new test_lsa_r2_mass_sj(4096,  5, 24, 4, 10,  256, GGML_TYPE_Q8_0,  false));
+    test_cases.emplace_back(new test_lsa_r2_mass_sj(4096,  5, 24, 4, 50,  256, GGML_TYPE_TQ6_0, true, GGML_TYPE_F32, true));
+    test_cases.emplace_back(new test_lsa_r2_mass_sj(4096,  1, 24, 4, 10,  256, GGML_TYPE_TQ6_0, true, GGML_TYPE_I16)); // declined -> CPU
+    test_cases.emplace_back(new test_lsa_r2_mass_sj(4096,  9, 24, 4, 10,  256, GGML_TYPE_TQ6_0, true)); // T > 8 declined -> CPU
     test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(5, 24, 4, 3, 4096, true, false, GGML_TYPE_Q8_0, 256));
     test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(257, 24, 4, 3, 300, true, true, GGML_TYPE_Q8_0, 256));
     test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(257, 24, 3, 60, 300, true, true, GGML_TYPE_Q8_0, 256));
@@ -27400,6 +27661,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         }
     }
 
+    // [E2] LSA_R2_MASS_SJ perf: 27B 100K shape (n_kv 102,400, shortlist 57,472, 4/4 body, TQ6_0 ring + F16 sink, rot 256)
+    for (int64_t T : { 1, 5 }) {
+        test_cases.emplace_back(new test_lsa_r2_mass_sj(102400, T, 24, 4, 56, 256, GGML_TYPE_TQ6_0, true));
+    }
+
     // launch-overhead isolation: single L2_NORM launch vs batched siblings at the GDN
     // production shape (strided qkv views) -- perf-mode only, the eval list has its own
     // 2/4-wide coverage
@@ -27409,6 +27675,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_l2_norm_batch(GGML_TYPE_F32, { n, 16, 16, 1 }, 4, 1e-12f, true));
     }
 
+    // [E1] LSA_R2_MASS perf: 27B 100K shape (n_kv 102,400, shortlist 57,472, D 256, H 24 / H_kv 4, T 1 and 5)
+    for (ggml_type kt : { GGML_TYPE_F16, GGML_TYPE_Q8_0 }) {
+        for (int64_t T : { 1, 5 }) {
+            test_cases.emplace_back(new test_lsa_r2_mass(kt, 102400, T, 256, 24, 4, 56));
+        }
+    }
 
     return test_cases;
 }

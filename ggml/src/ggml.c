@@ -1410,6 +1410,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "LSA_COMP_MERGE",
     "LSA_UNIT_LSE",
     "LSA_PREFETCH",
+    "LSA_R2_MASS",
     "DEPTH_MIX",
     "LOOP_GATE",
 
@@ -1431,7 +1432,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "MOE_OG_SLOTS",
 };
 
-static_assert(GGML_OP_COUNT == 110, "GGML_OP_COUNT != 110");
+static_assert(GGML_OP_COUNT == 111, "GGML_OP_COUNT != 111");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1535,6 +1536,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "lsa_comp_merge(o, lse, q, kmean, vmean, nd)",
     "lsa_unit_lse(k, q, mask)",
     "lsa_prefetch(desc, body, units)",
+    "lsa_r2_mass(k, q, msk)",
     "depth_mix(stack, cur, query)",
     "loop_gate(x, m, down, gain, forget)",
 
@@ -1556,7 +1558,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "moe_og_slots(ids, map, ctrl)",
 };
 
-static_assert(GGML_OP_COUNT == 110, "GGML_OP_COUNT != 110");
+static_assert(GGML_OP_COUNT == 111, "GGML_OP_COUNT != 111");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6109,6 +6111,81 @@ struct ggml_tensor * ggml_lsa_unit_lse(
     result->src[0] = k;
     result->src[1] = q;
     result->src[2] = mask;
+
+    return result;
+}
+
+// ggml_lsa_r2_mass
+
+struct ggml_tensor * ggml_lsa_r2_mass(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * msk,
+        int                   n_head_kv,
+        float                 scale) {
+    GGML_ASSERT(k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_Q8_0);
+    GGML_ASSERT(q->type == GGML_TYPE_F32 && ggml_is_contiguous(q));
+    GGML_ASSERT(msk->type == GGML_TYPE_F32 && ggml_is_contiguous(msk));
+    GGML_ASSERT(n_head_kv > 0 && q->ne[1] % n_head_kv == 0);
+    GGML_ASSERT(k->ne[0] == q->ne[0]*n_head_kv && k->nb[0] == ggml_type_size(k->type) && k->ne[2] == 1 && k->ne[3] == 1);
+    GGML_ASSERT(q->ne[3] == 1);
+    GGML_ASSERT(msk->ne[0] == k->ne[1] && msk->ne[1] == q->ne[2] && msk->ne[2] == 1 && msk->ne[3] == 1);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, msk->ne[0], q->ne[2]);
+
+    int32_t params[5] = { n_head_kv, 0, 0, 0, 0 };
+    memcpy(&params[1], &scale, sizeof(float));
+    ggml_set_op_params(result, params, sizeof(params));
+
+    result->op     = GGML_OP_LSA_R2_MASS;
+    result->src[0] = k;
+    result->src[1] = q;
+    result->src[2] = msk;
+
+    return result;
+}
+
+// ggml_lsa_r2_mass_sj
+
+struct ggml_tensor * ggml_lsa_r2_mass_sj(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * k_ring,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * msk,
+        struct ggml_tensor  * body,
+        struct ggml_tensor  * desc,
+        int                   n_head_kv,
+        float                 scale,
+        int                   bits_k,
+        int                   bits_v,
+        int                   rot_group) {
+    GGML_ASSERT(k_ring->type == GGML_TYPE_F16 || k_ring->type == GGML_TYPE_Q8_0 || k_ring->type == GGML_TYPE_TQ6_0);
+    GGML_ASSERT(q->type == GGML_TYPE_F32 && ggml_is_contiguous(q) && q->ne[3] == 1);
+    GGML_ASSERT(msk->type == GGML_TYPE_F32 && ggml_is_contiguous(msk) && msk->ne[2] == 1 && msk->ne[3] == 1);
+    GGML_ASSERT(body != NULL && desc != NULL && desc->type == GGML_TYPE_I32 && desc->ne[0] >= GGML_SJKVARN_DESC_N_ENTRIES);
+    GGML_ASSERT(n_head_kv > 0 && q->ne[1] % n_head_kv == 0);
+    GGML_ASSERT(k_ring->ne[0] == q->ne[0] && k_ring->ne[2] == n_head_kv && k_ring->ne[3] == 1);
+    GGML_ASSERT(msk->ne[1] == q->ne[2] && (rot_group == 0 || rot_group == 256));
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, msk->ne[0], q->ne[2]);
+
+    int32_t params[5] = {
+        n_head_kv,
+        0,
+        (bits_k << 8) | (bits_v & 0xff),
+        ggml_get_op_params_i32(body, 7),
+        rot_group
+    };
+    memcpy(&params[1], &scale, sizeof(float));
+    ggml_set_op_params(result, params, sizeof(params));
+
+    result->op     = GGML_OP_LSA_R2_MASS;
+    result->src[0] = k_ring;
+    result->src[1] = q;
+    result->src[2] = msk;
+    result->src[3] = body;
+    result->src[4] = desc;
 
     return result;
 }

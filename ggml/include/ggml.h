@@ -492,6 +492,7 @@ extern "C" {
         GGML_OP_LSA_COMP_MERGE,
         GGML_OP_LSA_UNIT_LSE,
         GGML_OP_LSA_PREFETCH,
+        GGML_OP_LSA_R2_MASS,
         GGML_OP_DEPTH_MIX,
         GGML_OP_LOOP_GATE,
 
@@ -2470,6 +2471,34 @@ extern "C" {
             struct ggml_tensor  * mask,
             int                   F,
             float                 tau);
+
+    // fork (LSA R2 fused rerank, opt-in LLAMA_LSA_R2_FUSED): head-summed attention probability on a shortlist, with
+    // exact q.k on shortlisted cells only. k: F16/F32/Q8_0 [D*H_kv, n_kv] plain K cache rows (rows may be strided);
+    // q: F32 [D, H, T] contiguous; msk: F32 [n_kv, T] contiguous (> -1e29 = cell in row t's shortlist).
+    // Result F32 [n_kv, T]: sum_h exp(l(t,h,c) - lse(t,h)) on shortlisted cells (lse over row t's shortlist), -1e30 outside.
+    GGML_API struct ggml_tensor * ggml_lsa_r2_mass(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * msk,
+            int                   n_head_kv,
+            float                 scale);
+
+    // fork (LSA R2 SJ-KVaRN 4/4 K-only rerank, opt-in LLAMA_LSA_R2_SJ): same output as ggml_lsa_r2_mass,
+    // scoring K from an SJ-KVaRN record stream (body + desc) and exact sink/ring view k_ring [D, rows, H_kv, 1].
+    // rot_group: 0 if q is already in the cache basis, 256 to apply plain H256/16 to q before scoring.
+    GGML_API struct ggml_tensor * ggml_lsa_r2_mass_sj(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * k_ring,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * msk,
+            struct ggml_tensor  * body,
+            struct ggml_tensor  * desc,
+            int                   n_head_kv,
+            float                 scale,
+            int                   bits_k,
+            int                   bits_v,
+            int                   rot_group);
 
     // fork (INKFLAGS, Inkling 2 attention over depth, LLAMA_INKLING2_MIX_FUSED): states = the rows of stack (F32 [n, k, T],
     // already normed, newest first; NULL when k = 0) then rms_norm(cur) (cur F32 [n, T], eps, no weight);

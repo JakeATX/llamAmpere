@@ -134,6 +134,9 @@ struct llama_lsa_config {
     bool        refine_sh = false;  // LLAMA_LSA_REFINE_SH=1 (REFINE + FUSED_SEL + SHARED, T > 1): both refine stages pick once
                                     // per ubatch (select op shared mode), so the unit pick can go to the SJ-KVaRN block list
     double      refine_mult = 2.0;  // LLAMA_LSA_REFINE_MULT: candidate blocks = mult x keep/B (>= 1)
+    double      r2_mult   = 0.0;    // LLAMA_LSA_R2_MULT=M (>= 1): two-stage shortlist rerank multiplier (M * keep)
+    bool        r2_fused  = false;  // LLAMA_LSA_R2_FUSED=1 (opt-in, 1 user): fuse shortlist exact-K attention mass (GGML_OP_LSA_R2_MASS)
+    bool        r2_sj     = false;  // LLAMA_LSA_R2_SJ=1 (opt-in, needs LLAMA_LSA_R2_FUSED=1): SJ-KVaRN 4/4 K-only scorer for R2 mass
     std::string dump;               // LLAMA_LSA_DUMP=<prefix>: probe only, plain K/V: the first decode graph (T <= 8,
                                     // n_kv >= LLAMA_LSA_DUMP_MIN_KV) of each LSA layer writes q, K, V, index/exact score,
                                     // mask and positions as f32 files <prefix>.L<il>.<name>.f32; attention stays dense
@@ -238,6 +241,9 @@ struct llama_lsa_config {
 
 // parsed once from the environment
 const llama_lsa_config & llama_lsa_cfg();
+
+// Config-level guard for LLAMA_LSA_R2_FUSED: nullptr if active, else reason string for the one-shot inactive log line.
+const char * llama_lsa_r2_inactive_reason(const llama_lsa_config & c, int n_seq_max, bool one_seq);
 
 // Build the logging probe's coarse gate and fine pick with the same cell-to-unit map.
 ggml_tensor * llama_lsa_build_recall_pick(ggml_context * ctx, ggml_tensor * scores, ggml_tensor * mask,
