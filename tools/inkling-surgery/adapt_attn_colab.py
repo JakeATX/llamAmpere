@@ -1286,7 +1286,11 @@ def train_surgery(args: argparse.Namespace) -> None:
             kl_seq, pat_a_modes, use_checkpoint=True, q_blk=args.q_blk, stats_out=(step_stats if cur_lambda_ce == 0.0 else None)
         )
         kl_start = 128 if kl_seq.shape[0] > 256 else 0
-        n_kl_toks = kl_seq.shape[0] - kl_start
+        pos_w = torch.ones(kl_seq.shape[0], device=device, dtype=torch.float32)
+        if args.kl_far_weight < 1.0 and kl_seq.shape[0] > 1024:
+            pos_w[1024:] = args.kl_far_weight
+        pos_w[:kl_start] = 0.0
+        w_kl_denom = float(pos_w.sum().item())
         kl_chunk = 256
         grad_s_hidden = torch.zeros_like(s_hidden, dtype=torch.float32)
         kl_val_sum = 0.0
@@ -1296,11 +1300,12 @@ def train_surgery(args: argparse.Namespace) -> None:
                 t_probs_c = F.softmax(model.lm_head_logits(t_hidden[c0:c1]), dim=-1)
             s_hc = s_hidden[c0:c1].detach().float().requires_grad_(True)
             s_logp_c = F.log_softmax(model.lm_head_logits(s_hc), dim=-1)
-            chunk_kl = F.kl_div(s_logp_c, t_probs_c, reduction="sum", log_target=False) / float(n_kl_toks)
+            tok_kl = F.kl_div(s_logp_c, t_probs_c, reduction="none", log_target=False).sum(dim=-1)
+            chunk_kl = (tok_kl * pos_w[c0:c1]).sum() / max(1.0, w_kl_denom)
             kl_val_sum += float(chunk_kl.item())
             (g_hc,) = torch.autograd.grad(args.lambda_kl * chunk_kl, s_hc)
             grad_s_hidden[c0:c1] = g_hc
-            del t_probs_c, s_hc, s_logp_c, chunk_kl, g_hc
+            del t_probs_c, s_hc, s_logp_c, tok_kl, chunk_kl, g_hc
 
         kl_pos = slice(kl_start, None)
         loss_hid = torch.zeros((), device=device, dtype=torch.float32)
@@ -1349,6 +1354,10 @@ def train_surgery(args: argparse.Namespace) -> None:
 
         grad_norm = float(torch.nn.utils.clip_grad_norm_(all_trainable, args.grad_clip).item())
         optimizer.step()
+        if args.far_bias_min is not None or args.far_bias_max is not None:
+            with torch.no_grad():
+                for p_fb in scalar_bias_params:
+                    p_fb.clamp_(min=args.far_bias_min, max=args.far_bias_max)
         scheduler.step()
 
         total_val = args.lambda_kl * kl_val + args.lambda_hid * hid_val + cur_lambda_ce * ce_val
@@ -1512,6 +1521,9 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--weight-decay", type=float, default=0.0)
     ap.add_argument("--grad-clip", type=float, default=1.0)
     ap.add_argument("--lambda-kl", type=float, default=1.0)
+    ap.add_argument("--kl-far-weight", type=float, default=0.35, help="Relative KL-to-stock weight for pos >= 1024")
+    ap.add_argument("--far-bias-min", type=float, default=-4.0, help="Lower clamp for scalar lsa_far_bias (prevents gate closing)")
+    ap.add_argument("--far-bias-max", type=float, default=0.5, help="Upper clamp for scalar lsa_far_bias")
     ap.add_argument("--lambda-ce", type=float, default=0.05)
     ap.add_argument("--ce-ramp-steps", type=int, default=50)
     ap.add_argument("--lambda-hid", type=float, default=0.30)
