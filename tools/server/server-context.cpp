@@ -4121,8 +4121,8 @@ private:
 
     // [S2-BORROW] why no request can borrow on this server (nullptr = it can). Fixed after load.
     const char * borrow_prefix_blocked() const {
-        if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART) {
-            return "the model's memory can be cut at any position (no prompt checkpoints to borrow)";
+        if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART && !server_prefix_borrow_part()) {
+            return "the model's memory can be cut at any position (no prompt checkpoints to borrow; LLAMA_CACHE_BORROW_PART=1 copies and cuts)";
         }
         if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
             return "the context has no sequence removal";
@@ -4156,6 +4156,10 @@ private:
         if (borrow_prefix_blocked() != nullptr || task.type != SERVER_TASK_TYPE_COMPLETION ||
                 !task.params.cache_prompt || task.is_child() || task.is_stateless() || task.tokens.has_mtmd ||
                 receiver.prompt.tokens.has_mtmd) {
+            return;
+        }
+        if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART) {
+            borrow_prompt_prefix_part(receiver, task); // LLAMA_CACHE_BORROW_PART=1 (borrow_prefix_blocked() checked it)
             return;
         }
         const auto requested_lora = task.params.lora.empty() ? params_base.lora_adapters : construct_lora_list(task.params.lora);
@@ -4260,6 +4264,77 @@ private:
             counts.failed += 1;
             SLT_WRN(receiver, "prefix borrow failed: %s; reading the full prompt\n", err.what());
             // A draft seq_cp may throw after the target copy was queued.
+            llama_memory_update(ctx_tgt);
+            if (ctx_dft) { llama_memory_update(ctx_dft); }
+            receiver.prompt_clear();
+        }
+    }
+
+    // [S2-BORROW] LLAMA_CACHE_BORROW_PART=1 (default off): memory that can be cut at any position keeps no prompt
+    // checkpoints, so the borrow copies the donor's streams whole and cuts the copy at the common prefix (at most the
+    // prompt minus one token). Donor rules as in borrow_prompt_prefix. A drafter with per-sequence state is left alone
+    // (no checkpoint carries it). Any failure leaves `receiver` empty: it reads the full prompt.
+    void borrow_prompt_prefix_part(server_slot & receiver, const server_task & task) {
+        const auto requested_lora = task.params.lora.empty() ? params_base.lora_adapters : construct_lora_list(task.params.lora);
+        const size_t have     = eval_cache_slot_reuse(receiver, task.tokens);
+        const size_t min_gain = server_prefix_borrow_min_gain();
+        server_slot * donor = nullptr;
+        size_t best = 0;
+        for (auto & other : slots) {
+            const bool started_ok = other.state == SLOT_STATE_STARTED && server_prefix_borrow_started_donor() &&
+                    params_base.lora_adapters.empty() && task.params.lora.empty() && other.task && !other.task->is_child();
+            if (&other == &receiver || other.prompt.tokens.has_mtmd || other.prompt.tokens.empty() ||
+                    (other.state != SLOT_STATE_IDLE && other.state != SLOT_STATE_GENERATING &&
+                     other.state != SLOT_STATE_PROCESSING_PROMPT && !started_ok) ||
+                    (other.state != SLOT_STATE_IDLE && !server_prefix_borrow_busy_donor()) ||
+                    !are_lora_equal(other.lora, requested_lora)) {
+                continue;
+            }
+            const size_t lcp = other.prompt.tokens.get_common_prefix(task.tokens);
+            const size_t n   = server_prefix_borrow_part_len((size_t) other.prompt.n_tokens(), lcp, task.tokens.size(),
+                    std::max(have, best), best == 0 ? min_gain : 1);
+            if (n > 0) {
+                best  = n;
+                donor = &other;
+            }
+        }
+        if (!donor) {
+            return;
+        }
+        std::vector<uint8_t> spec_state;
+        if (spec && common_speculative_get_state(spec.get(), donor->id, spec_state)) {
+            return; // the drafter keeps per-sequence state that no checkpoint holds here
+        }
+        auto & counts = server_prefix_borrow_stats();
+        const int64_t t_start = ggml_time_us();
+        try {
+            llama_tokens prefix;
+            prefix.reserve(best);
+            for (size_t i = 0; i < best; ++i) {
+                prefix.push_back(donor->prompt.tokens[i]);
+            }
+            receiver.eval_cache_restored = false;
+            receiver.prompt_clear();
+            donor->mem.seq_cp(donor->id, receiver.id, -1, -1);
+            const bool target_copied = llama_memory_update(ctx_tgt);
+            const bool draft_copied  = !ctx_dft || llama_memory_update(ctx_dft);
+            if (!target_copied || !draft_copied) {
+                throw std::runtime_error("cannot finish borrowed KV copy");
+            }
+            receiver.mem.seq_rm(receiver.id, (llama_pos) best, -1);
+            if (llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), receiver.id) != (llama_pos) best - 1) {
+                throw std::runtime_error("cut of the borrowed copy refused");
+            }
+            receiver.prompt.tokens = server_tokens(std::move(prefix), false);
+            receiver.lora = requested_lora;
+            counts.engaged += 1;
+            counts.tokens  += best;
+            SLT_INF(receiver, "prefix borrow ENGAGED (part): borrowed prefix of %zu tokens from slot %d (%s; slot had %zu; %.1f ms; total %llu borrows, %llu tokens, %llu failed)\n",
+                    best, donor->id, slot_state_name(donor->state), have, (ggml_time_us() - t_start) / 1000.0,
+                    (unsigned long long) counts.engaged, (unsigned long long) counts.tokens, (unsigned long long) counts.failed);
+        } catch (const std::exception & err) {
+            counts.failed += 1;
+            SLT_WRN(receiver, "prefix borrow failed: %s; reading the full prompt\n", err.what());
             llama_memory_update(ctx_tgt);
             if (ctx_dft) { llama_memory_update(ctx_dft); }
             receiver.prompt_clear();
