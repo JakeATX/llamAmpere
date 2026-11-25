@@ -11437,6 +11437,7 @@ static void ggml_cuda_q8p_prepare(ggml_backend_cuda_context & ctx, ggml_cgraph *
             base->flags |= GGML_CUDA_Q8P_FLAG_DENY;
         }
     }
+    int n_packed = 0;
     for (int i = 0; i < g->n_nodes; ++i) {
         const ggml_tensor * n = g->nodes[i];
         if (n->op != GGML_OP_MUL_MAT || n->src[0] == nullptr) {
@@ -11449,6 +11450,10 @@ static void ggml_cuda_q8p_prepare(ggml_backend_cuda_context & ctx, ggml_cgraph *
         }
         ggml_cuda_q8p_pack_inplace(w, ctx.stream());
         w->flags |= GGML_CUDA_Q8P_FLAG;
+        ++n_packed;
+    }
+    if (n_packed > 0) {
+        GGML_LOG_INFO("%s: [Q8P] %d Q8_0 weights repacked to planes (GGML_CUDA_Q8P=1)\n", __func__, n_packed);
     }
 }
 
