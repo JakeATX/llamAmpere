@@ -24,6 +24,7 @@
 #include "moe-weighted-reduction.cuh"
 #include "unary.cuh"
 #include "vecdotq.cuh"
+#include "ai4-split-decl.inc" // BUILDFAST: gemm/mmv/ampere_mmv/mmvr(DIRECT=false) instances live in ai4-split-NN.cu
 
 // ai4-coop128.cu (own TU): opt-in BN=128 cooperative AIT4_U prefill GEMM, GGML_CUDA_AI4_COOP128=1 (MoE expert tiles),
 // GGML_CUDA_AI4_COOP128_DENSE=1 (dense MUL_MAT at the gemm<128> width)
