@@ -3,6 +3,7 @@
 // See inklg-tc.cuh for interface.
 
 #include "inklg-tc.cuh"
+#include "inklg-tc-exact.cuh"
 #include "inkglue.cuh"
 
 #include <atomic>
@@ -308,6 +309,16 @@ static bool lgtc_launch_common(ggml_backend_cuda_context & ctx, ggml_tensor * co
         a.eps[k]    = ggml_get_op_params_f32(d, 0);
     }
 
+    if (inklg_tc_exact::enabled()) {
+        inklg_tc_exact::lgtc_exact_args ea{};
+        for (int k = 0; k < G; ++k) {
+            ea.x[k] = a.x[k]; ea.m[k] = a.m[k]; ea.x_nb1[k] = a.x_nb1[k]; ea.m_nb1[k] = a.m_nb1[k];
+            ea.down[k] = a.down[k]; ea.gain[k] = a.gain[k]; ea.forget[k] = a.forget[k];
+            ea.dst[k] = a.dst[k]; ea.eps[k] = a.eps[k];
+        }
+        inklg_tc_exact::launch(ctx, ea, G, n, R, T);
+        return true;
+    }
     ggml_cuda_pool_alloc<float> part(ctx.pool(), (size_t) G * T * 2 * LGTC_CHUNKS * (R + 1));
     cudaStream_t stream = ctx.stream();
     static std::atomic_flag engaged = ATOMIC_FLAG_INIT;

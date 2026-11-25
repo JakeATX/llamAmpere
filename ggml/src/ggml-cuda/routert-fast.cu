@@ -3,6 +3,7 @@
 // 0-barrier warp reduction, and a register-only topk_moe_row_fast128 (STACK:0, LOCAL:0).
 
 #include "routert-fast.cuh"
+#include "routert-fast-exact.cuh"
 #include "topk-moe-device.cuh"
 
 #include <atomic>
@@ -148,6 +149,14 @@ static __device__ __forceinline__ void topk_moe_row_fast128(
     }
 }
 
+struct rtf_topk_dispatch {
+    template <bool has_bias>
+    __device__ __forceinline__ void run(float (&wt)[4], float * weights, int32_t * ids, const float * bias,
+            int n_expert_used, float clamp_val, float scale_val, topk_moe_config config) const {
+        topk_moe_row_fast128<has_bias>(wt, weights, ids, bias, n_expert_used, clamp_val, scale_val, config);
+    }
+};
+
 template <int n_experts, bool has_bias, int ncols, int NW>
 static __global__ void __launch_bounds__(NW * WARP_SIZE)
 k_routert_fast(const nv_bfloat16 * __restrict__ w, const float * __restrict__ y,
@@ -208,11 +217,13 @@ k_routert_fast(const nv_bfloat16 * __restrict__ w, const float * __restrict__ y,
         if (s_last) {
             g_rtf_done[slot] = 0u;
         }
+        __threadfence();
     }
     __syncthreads();
     if (!s_last) {
         return;
     }
+    __threadfence();
 
     // Load ALL rows before storing ANY weights/ids (safe if ids/weights alias logits)
     constexpr int EPT    = n_experts / WARP_SIZE; // 4 for n_experts=128
@@ -321,6 +332,36 @@ bool ggml_cuda_routert_fast_try(ggml_backend_cuda_context &     ctx,
     const int64_t stride_row8 = (int64_t) (w->nb[1] / 16);
     const int64_t stride_y4   = (int64_t) (y->nb[1] / 16);
     const float scale_val     = scale ? ggml_get_op_params_f32(scale, 0) : 1.0f;
+
+    if (routert_fast_exact::enabled()) {
+        rtf_topk_dispatch fn{};
+        const int ncols2 = (int) (w->ne[0] / 2);
+        const int64_t stride_row = (int64_t) (w->nb[1] / ggml_type_size(w->type));
+        const int64_t stride_col_y2 = (int64_t) (y->nb[1] / sizeof(float) / 2);
+        if (mode == 2) {
+            routert_fast_exact::launch_rows<128, 4>(n_rows, ctx.stream(), (const nv_bfloat16 *) w->data, (const float *) y->data,
+                (float *) logits->data, (float *) weights->data, (int32_t *) ids->data,
+                bias ? (const float *) bias->data : nullptr,
+                ncols2, stride_row, stride_col_y2, n_expert_used, clamp_val, scale_val, config, slot, fn);
+        } else if (mode == 3) {
+            routert_fast_exact::launch_rows<128, 2>(n_rows, ctx.stream(), (const nv_bfloat16 *) w->data, (const float *) y->data,
+                (float *) logits->data, (float *) weights->data, (int32_t *) ids->data,
+                bias ? (const float *) bias->data : nullptr,
+                ncols2, stride_row, stride_col_y2, n_expert_used, clamp_val, scale_val, config, slot, fn);
+        } else if (mode == 4) {
+            routert_fast_exact::launch_rows<128, 16>(n_rows, ctx.stream(), (const nv_bfloat16 *) w->data, (const float *) y->data,
+                (float *) logits->data, (float *) weights->data, (int32_t *) ids->data,
+                bias ? (const float *) bias->data : nullptr,
+                ncols2, stride_row, stride_col_y2, n_expert_used, clamp_val, scale_val, config, slot, fn);
+        } else {
+            routert_fast_exact::launch_rows<128, 8>(n_rows, ctx.stream(), (const nv_bfloat16 *) w->data, (const float *) y->data,
+                (float *) logits->data, (float *) weights->data, (int32_t *) ids->data,
+                bias ? (const float *) bias->data : nullptr,
+                ncols2, stride_row, stride_col_y2, n_expert_used, clamp_val, scale_val, config, slot, fn);
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return true;
+    }
 
     static std::atomic_flag engaged = ATOMIC_FLAG_INIT;
     if (!engaged.test_and_set(std::memory_order_relaxed)) {

@@ -12744,6 +12744,65 @@ struct test_inkrouter_mm : public test_case {
     }
 };
 
+// [A7] Bit-identity and tie-breaking check for GGML_CUDA_ROUTERT_FAST_EXACT=1 (dump_hash enables TBOHASH comparison vs stock).
+// tie_mode=0: non-exact continuous BF16*FP32 dot products (order-sensitive) with col-0 margin so top-k set is unambiguous.
+// tie_mode=1: deliberate exact ties across lanes and expert slots (e, e+32, e+64, e+96) verifying lowest-ID tie rule.
+struct test_inkrouter_exact : public test_inkrouter_mm {
+    const int tie_mode;
+    test_inkrouter_exact(int64_t ncols, int64_t T, int n_used, bool with_norm, bool norm_bias, bool bias_probs,
+            float scale_w, int tie_mode)
+        : test_inkrouter_mm(128, ncols, T, n_used, with_norm, norm_bias, bias_probs, scale_w), tie_mode(tie_mode) {}
+    std::string op_desc(ggml_tensor *) override { return "INKROUTER_EXACT"; }
+    std::string vars() override { return test_inkrouter_mm::vars() + ",tie_mode=" + std::to_string(tie_mode); }
+    bool dump_hash() override { return true; }
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op == GGML_OP_NONE && t != w && t != x && t != exp_probs_b) {
+                init_tensor_uniform(t);
+            }
+        }
+        std::mt19937 rng(0xA701u + (uint32_t) (T * 31 + ncols + tie_mode * 997));
+        std::vector<ggml_bf16_t> wd(ncols * n_expert, ggml_fp32_to_bf16(0.0f));
+        std::vector<float> xd(ncols * T, 0.0f);
+        if (tie_mode == 1) {
+            const int hi[]  = { 3, 35, 67, 99, 10, 42 };
+            const int mid[] = { 5, 37, 69, 101, 12, 44 };
+            for (int e : hi)  { wd[e * ncols + 0] = ggml_fp32_to_bf16(4.0f); }
+            for (int e : mid) { wd[e * ncols + 0] = ggml_fp32_to_bf16(2.0f); }
+            for (int64_t t = 0; t < T; ++t) { xd[t * ncols + 0] = 1.0f; }
+            if (exp_probs_b) {
+                std::vector<float> b(n_expert, 0.0f);
+                for (int e : { 12, 37, 69, 101 }) { b[e] = 0.5f; }
+                ggml_backend_tensor_set(exp_probs_b, b.data(), 0, ggml_nbytes(exp_probs_b));
+            }
+        } else {
+            std::uniform_real_distribution<float> dist(-0.02f, 0.02f);
+            std::vector<int> perm(n_expert);
+            std::iota(perm.begin(), perm.end(), 0);
+            std::shuffle(perm.begin(), perm.end(), rng);
+            for (int64_t e = 0; e < n_expert; ++e) {
+                wd[e * ncols + 0] = ggml_fp32_to_bf16((float) (perm[e] - n_expert / 2) * 0.125f);
+                for (int64_t c = 1; c < ncols; ++c) {
+                    wd[e * ncols + c] = ggml_fp32_to_bf16(dist(rng));
+                }
+            }
+            for (int64_t t = 0; t < T; ++t) {
+                xd[t * ncols + 0] = 1.0f;
+                for (int64_t c = 1; c < ncols; ++c) {
+                    xd[t * ncols + c] = dist(rng);
+                }
+            }
+            if (exp_probs_b) {
+                std::vector<float> b(n_expert);
+                for (auto & v : b) { v = dist(rng) * 0.05f; }
+                ggml_backend_tensor_set(exp_probs_b, b.data(), 0, ggml_nbytes(exp_probs_b));
+            }
+        }
+        ggml_backend_tensor_set(w, wd.data(), 0, ggml_nbytes(w));
+        ggml_backend_tensor_set(x, xd.data(), 0, ggml_nbytes(x));
+    }
+};
+
 // MUL_MAT -> ADD with a full same-shape residual (the bias-epilogue fusion). self_add builds
 // ADD(mm, mm): both inputs are the matmul output, which a fused kernel never materialises, so
 // the fusion must decline it.
@@ -16807,6 +16866,28 @@ struct test_loop_gate : public test_case {
             const bool act = strcmp(t->name, "xm") == 0 || strcmp(t->name, "xc") == 0;
             init_tensor_uniform(t, act ? -4.0f : -0.05f, act ? 4.0f : 0.05f);
         }
+    }
+};
+
+// [A7] Bit-identity check for GGML_CUDA_INK_LG_TC_EXACT=1 vs stock k_loop_gate_down/apply (G=1) and k_ink_lg_down/apply (G>1).
+struct test_loop_gate_exact : public test_loop_gate {
+    const int G;
+    test_loop_gate_exact(int64_t n, int64_t R, int64_t T, int G = 1, bool mixed = false)
+        : test_loop_gate(n, R, T, GGML_TYPE_BF16, mixed), G(G) {}
+    std::string op_desc(ggml_tensor *) override { return "LOOP_GATE_EXACT"; }
+    std::string vars() override { return test_loop_gate::vars() + ",G=" + std::to_string(G); }
+    bool run_whole_graph() override { return G > 1; }
+    bool dump_hash() override { return true; }
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        if (G == 1) {
+            return test_loop_gate::build_graph(ctx);
+        }
+        ggml_tensor * cur = nullptr;
+        for (int k = 0; k < G; ++k) {
+            ggml_tensor * g = test_loop_gate::build_graph(ctx);
+            cur = cur ? ggml_concat(ctx, cur, g, 0) : g;
+        }
+        return cur;
     }
 };
 
@@ -23752,6 +23833,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
     test_cases.emplace_back(new test_loop_gate(100, 24, 2, GGML_TYPE_F32));
+    // [A7] LOOP_GATE_EXACT (GGML_CUDA_INK_LG_TC=1 GGML_CUDA_INK_LG_TC_EXACT=1): T=1..8 single and multi-gate, dump_hash enabled.
+    for (int64_t T = 1; T <= 8; ++T) {
+        test_cases.emplace_back(new test_loop_gate_exact(2304, 64, T, 1));
+    }
+    test_cases.emplace_back(new test_loop_gate_exact(2304, 64, 5, 1, true));
+    test_cases.emplace_back(new test_loop_gate_exact(2304, 64, 5, 2));
+    test_cases.emplace_back(new test_loop_gate_exact(2304, 64, 5, 3));
+    test_cases.emplace_back(new test_loop_gate_exact(512,  32, 5, 1));
     // GGML_CUDA_FUSE_KVSTORE: Q rotation and the K / V SJ-KVaRN stores in one launch (decode and verify widths, I64 / I32
     // rows, a partial last Q block)
     for (ggml_type type_idx : {GGML_TYPE_I64, GGML_TYPE_I32}) {
@@ -25311,6 +25400,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_inkrouter_mm(64,  2304, 5,  8, true, true,  true,  0.0f)); // declined: n_experts != 128
     test_cases.emplace_back(new test_inkrouter_mm(128, 512,  5, 36, true, false, false, 0.0f)); // declined: n_used > 32
     test_cases.emplace_back(new test_inkrouter_mm(128, 2304, 9,  8, true, true,  true,  0.0f)); // declined: T > 8
+    // [A7] INKROUTER_EXACT (GGML_CUDA_ROUTERT_FAST=1 GGML_CUDA_ROUTERT_FAST_EXACT=1): order-sensitive continuous dots
+    // and deliberate cross-lane/slot ties, dump_hash enabled for bit-exact TBOHASH check vs stock fuse-routert.
+    for (int64_t T = 2; T <= 8; ++T) {
+        test_cases.emplace_back(new test_inkrouter_exact(2304, T, 8, true, true, T % 2 == 1, 2.5f, 0));
+    }
+    test_cases.emplace_back(new test_inkrouter_exact(240,  5, 8, true, true,  false, 0.0f, 0));
+    test_cases.emplace_back(new test_inkrouter_exact(2304, 5, 8, true, true,  false, 0.0f, 1)); // exact ties without bias
+    test_cases.emplace_back(new test_inkrouter_exact(2304, 5, 8, true, true,  true,  2.5f, 1)); // exact ties with bias
+    test_cases.emplace_back(new test_inkrouter_exact(2304, 8, 8, true, false, false, 1.0f, 1)); // exact ties, clamp norm
     for (auto gate : {GATING_FUNC_SOFTMAX, GATING_FUNC_SIGMOID, GATING_FUNC_SOFTMAX_WEIGHT, GATING_FUNC_SQRT_SOFTPLUS}) {
         for (bool with_norm : {false, true}) {
             for (bool bias_probs : {false, true}) {
