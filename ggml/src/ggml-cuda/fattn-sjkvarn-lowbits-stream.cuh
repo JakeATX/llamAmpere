@@ -182,7 +182,7 @@ struct cursor {
 static __device__ unsigned int fattn_sj_kvarn_lowbits_stream_dbg_run = 0;
 #endif
 
-template <int max_warps, int NSTAGE, int bits_k, int bits_v, bool turbo4_body = false, bool rot = false>
+template <int max_warps, int NSTAGE, int bits_k, int bits_v, bool turbo4_body = false, bool rot = false, int ZH = 1>
 __launch_bounds__(WARP_SIZE*max_warps, max_warps == 4 || max_warps == 5 ? 2 : 1)
 static __global__ void flash_attn_ext_sj_kvarn_lowbits_stream(
         const char * __restrict__ Q,
@@ -221,20 +221,27 @@ static __global__ void flash_attn_ext_sj_kvarn_lowbits_stream(
     long long dbg_wait = 0, dbg_body = 0, dbg_exact = 0, dbg_rec = 0, dbg_ts = 0;
 #endif
 
+    static_assert(ZH == 1 || ZH == 2, "ZH must be 1 (GQA <= 8) or 2 (GQA <= 16)");
     const int lane   = threadIdx.x;
     const int warp   = threadIdx.y;
     const int nwarps = blockDim.y;
     const int n_q    = int(ne01.z);
-    const int NT     = max_warps == 5 ? 5 : n_q; // specialize MTP-4 verification
-    const int KW     = max_warps == 5 ? 1 : nwarps / NT;  // KV splits inside the block (host: nwarps == NT*KW, KW a power of two)
-    const int nt     = max_warps == 5 ? warp : warp % NT;    // this warp's query row
-    const int kw     = max_warps == 5 ? 0 : warp / NT;    // this warp's KV split
+    // ZH = 2 pairs two 8-head warps per query row on the same KV smem ring so GQA 12 reads KV once.
+    constexpr bool kw_is_one = (ZH == 1 && max_warps == 5) || (ZH > 1 && max_warps > 4);
+    const int NT      = (ZH == 1 && max_warps == 5) ? 5 : n_q; // specialize MTP-4 verification
+    const int W_SPLIT = NT * ZH;                                // warps sharing one KV split ring
+    const int KW      = kw_is_one ? 1 : nwarps / W_SPLIT;       // KV splits inside the block (host: nwarps == NT*ZH*KW)
+    const int w_split = kw_is_one ? warp : warp % W_SPLIT;      // this warp's index inside the KV split
+    const int nt      = ZH == 1 ? w_split : w_split % NT;       // this warp's query row
+    const int zh      = ZH == 1 ? 0       : w_split / NT;       // this warp's 8-head column group
+    const int kw      = kw_is_one ? 0     : warp / W_SPLIT;     // this warp's KV split
 
     const int z_KV  = blockIdx.z;    // KV head (ne03 == 1)
     const int gqa   = ne02 / ne12;
-    const int head0 = z_KV*gqa;
+    const int head0 = z_KV*gqa + zh*NCOLS2;
+    const int h_rem = gqa - zh*NCOLS2;
     const int hcol  = lane >> 2;     // the lane's head column (B/C fragment row)
-    const bool hvalid = hcol < gqa;
+    const bool hvalid = hcol < h_rem;
 
     // [TRW] bits_k | 8: 2/3-bit trellis body, values from the staged codebooks (make_ctx strips the flag; record layout,
     // metadata offsets and the fragment (token, channel) map are those of the scalar 3/3 record)
@@ -277,10 +284,10 @@ static __global__ void flash_attn_ext_sj_kvarn_lowbits_stream(
     const uint32_t ring_s = ggml_cuda_cvta_generic_to_shared(ring);
     const uint32_t rmeta_s = ring_s + NSTAGE*body_stage_bytes;
     auto sync_split = [&]() {
-        if (NT == 1) {
+        if (W_SPLIT == 1) {
             __syncwarp();
         } else {
-            split_sync(1 + kw, NT*WARP_SIZE);
+            split_sync(1 + kw, W_SPLIT*WARP_SIZE);
         }
     };
     const uint32_t magic = 0x64006400U;
@@ -485,7 +492,7 @@ static __global__ void flash_attn_ext_sj_kvarn_lowbits_stream(
         if constexpr (turbo4_body) {
             const char * ks = rec + cu.sl*TURBO4_STRIP_BYTES;
             const size_t v_offset = (size_t) kv.G*(D/QK_TURBO4)*sizeof(block_turbo4_0);
-            for (int q = nt*WARP_SIZE + lane; q < TURBO4_STAGE_BYTES/16; q += NT*WARP_SIZE) {
+            for (int q = w_split*WARP_SIZE + lane; q < TURBO4_STAGE_BYTES/16; q += W_SPLIT*WARP_SIZE) {
                 const char * src = q < TURBO4_STRIP_BYTES/16 ? ks + 16*q : ks + v_offset + 16*q - TURBO4_STRIP_BYTES;
                 cp_async_cg_16<0>(ring_s + stage*stage_bytes + 16*q, src);
             }
@@ -494,7 +501,7 @@ static __global__ void flash_attn_ext_sj_kvarn_lowbits_stream(
         }
         if (with_meta) {
             half * metadata = reinterpret_cast<half *>(ring + NSTAGE*body_stage_bytes + buf*RMETA_BYTES);
-            for (int i = nt*WARP_SIZE + lane; i < 3*D; i += NT*WARP_SIZE) {
+            for (int i = w_split*WARP_SIZE + lane; i < 3*D; i += W_SPLIT*WARP_SIZE) {
                 const bool is_v = i >= 2*D;
                 const int slot = i % D;
                 const int channel = is_v ? (bits_v == 4 ? slot : sj_kvarn_lowbits::v_channel(slot))
@@ -508,7 +515,7 @@ static __global__ void flash_attn_ext_sj_kvarn_lowbits_stream(
             uint4 * vals = reinterpret_cast<uint4 *>(ring + stage*TR_STAGE_BYTES);
             const uint8_t * kp = reinterpret_cast<const uint8_t *>(rec);
             const uint8_t * vp = reinterpret_cast<const uint8_t *>(rec + kv.v_payload);
-            for (int word = nt*WARP_SIZE + lane; word < STRIP_BYTES/4; word += NT*WARP_SIZE) {
+            for (int word = w_split*WARP_SIZE + lane; word < STRIP_BYTES/4; word += W_SPLIT*WARP_SIZE) {
                 const int source_word = cu.sl*(STRIP_BYTES/4) + word;
                 half2 qk[4], qv[4];
                 fattn_sj_kvarn_trellis_lb_word_w<BK, false>(kp, source_word, qk);
@@ -521,14 +528,14 @@ static __global__ void flash_attn_ext_sj_kvarn_lowbits_stream(
             }
         } else {
             uint32_t * codes = reinterpret_cast<uint32_t *>(ring + stage*STAGE_BYTES);
-            for (int word = nt*WARP_SIZE + lane; word < STRIP_BYTES/4; word += NT*WARP_SIZE) {
+            for (int word = w_split*WARP_SIZE + lane; word < STRIP_BYTES/4; word += W_SPLIT*WARP_SIZE) {
                 const int source_word = cu.sl*(STRIP_BYTES/4) + word;
                 codes[word] = sj_kvarn_lowbits::fragment_word<bits_k, false>(reinterpret_cast<const uint8_t *>(rec), source_word);
                 codes[STRIP_BYTES/4 + word] = sj_kvarn_lowbits::fragment_word<bits_v, true>(reinterpret_cast<const uint8_t *>(rec + kv.v_payload), source_word);
             }
         }
         const uint32_t dst_s = ring_s + stage*body_stage_bytes;
-        for (int m = nt*WARP_SIZE + lane; m < META_BYTES/16; m += NT*WARP_SIZE) {
+        for (int m = w_split*WARP_SIZE + lane; m < META_BYTES/16; m += W_SPLIT*WARP_SIZE) {
             const int half_off = 16*(m & 1);
             const char * src = m < 2 ? rec + kv.k_tok + cu.sl*32 + half_off
                 : m < 4 ? rec + kv.v_scale + cu.sl*32 + half_off
@@ -559,7 +566,7 @@ static __global__ void flash_attn_ext_sj_kvarn_lowbits_stream(
         const int row = kv.S + (p - kv.S) % kv.cap;
         const char * kr = Kh + (size_t) row*nb11 - packed_k_shift;
         const char * vr = Vh + (size_t) row*nb21 - packed_v_shift;
-        for (int q = nt*WARP_SIZE + lane; q < 2*packed_strip_bytes/16; q += NT*WARP_SIZE) {
+        for (int q = w_split*WARP_SIZE + lane; q < 2*packed_strip_bytes/16; q += W_SPLIT*WARP_SIZE) {
             const int byte = 16*q;
             const bool is_k = byte < packed_strip_bytes;
             const int local = is_k ? byte : byte - packed_strip_bytes;
@@ -574,7 +581,7 @@ static __global__ void flash_attn_ext_sj_kvarn_lowbits_stream(
     // stage one exact f16 strip (16 rows of D halves, K or V) into the ring, rows swizzled by 16-byte chunk
     auto issue_exact = [&](const char * rows, const size_t nb, const int type, const int offset, auto packed_tag) {
         constexpr bool packed = decltype(packed_tag)::value;
-        for (int q = nt*WARP_SIZE + lane; q < EXACT_BYTES/16; q += NT*WARP_SIZE) {
+        for (int q = w_split*WARP_SIZE + lane; q < EXACT_BYTES/16; q += W_SPLIT*WARP_SIZE) {
             const int r = q / (EXACT_ROW_BYTES/16);
             const int j = q % (EXACT_ROW_BYTES/16);
             if (type != GGML_TYPE_F16) {
@@ -925,7 +932,7 @@ static __global__ void flash_attn_ext_sj_kvarn_lowbits_stream(
     __syncthreads();
     for (int hf = KW/2; hf >= 1; hf >>= 1) {
         if (kw >= hf && kw < 2*hf) {
-            const int slot = nt*hf + (kw - hf);
+            const int slot = w_split*hf + (kw - hf);
             float * a = slot_acc (smem_combine, slot);
             float * m = slot_meta(smem_combine, slot);
 #pragma unroll
@@ -944,7 +951,7 @@ static __global__ void flash_attn_ext_sj_kvarn_lowbits_stream(
         }
         __syncthreads();
         if (kw < hf) {
-            const int slot = nt*hf + kw;
+            const int slot = w_split*hf + kw;
             const float * a = slot_acc (smem_combine, slot);
             const float * m = slot_meta(smem_combine, slot);
             const float om0 = m[2*(2*(lane & 3) + 0) + 0], os0 = m[2*(2*(lane & 3) + 0) + 1];
@@ -974,7 +981,7 @@ static __global__ void flash_attn_ext_sj_kvarn_lowbits_stream(
         return;
     }
 
-    // output: heads head0 + col for col < gqa; unnormalized parts + meta when several blocks share the KV range
+    // output: heads head0 + col for col < h_rem; unnormalized parts + meta when several blocks share the KV range
     const bool single = gridDim.y == 1;
     if constexpr (rot) {
         // [#139] fused rotation: the final rows are normalized first, then rotated (combine_results rotates parts)
@@ -998,7 +1005,7 @@ static __global__ void flash_attn_ext_sj_kvarn_lowbits_stream(
 #pragma unroll
         for (int e = 0; e < 2; ++e) {
             const int col = 2*(lane & 3) + e;
-            if (col >= gqa) {
+            if (col >= h_rem) {
                 continue;
             }
             const int head = head0 + col;
@@ -1027,7 +1034,7 @@ static __global__ void flash_attn_ext_sj_kvarn_lowbits_stream(
 #pragma unroll
         for (int e = 0; e < 2; ++e) {
             const int col = 2*lane + e;
-            if (col < gqa) {
+            if (col < h_rem) {
                 dst_meta[(size_t) (nt*ne02 + head0 + col)*gridDim.y + blockIdx.y] = make_float2(kq_max[e], kq_sum[e]);
             }
         }
@@ -1045,16 +1052,16 @@ static __global__ void flash_attn_ext_sj_kvarn_lowbits_stream(
 
 // Dedicated lower-bit instantiations leave the selected 4/4 kernels unchanged.
 // [TRW] bits_k | 8: trellis body (2-stage ring of decoded strips, staged codebooks in static shared memory)
-template<int max_warps, int bits_k, int bits_v, bool rot = false>
+template<int max_warps, int bits_k, int bits_v, bool rot = false, int ZH = 1>
 static void ggml_cuda_sj_kvarn_lowbits_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst, int nt, int kw) {
     using namespace fattn_sj_kvarn_lowbits_stream;
     constexpr bool trellis = (bits_k & 8) != 0;
     constexpr int stages = trellis ? TR_NSTAGE : 6;
-    fattn_kernel_t kernel = flash_attn_ext_sj_kvarn_lowbits_stream<max_warps, stages, bits_k, bits_v, false, rot>;
+    fattn_kernel_t kernel = flash_attn_ext_sj_kvarn_lowbits_stream<max_warps, stages, bits_k, bits_v, false, rot, ZH>;
     const int id = ggml_cuda_get_device();
     // #139: the rot build plans its grid from the plain build's occupancy (register counts differ), so both launch alike
-    fattn_kernel_t plain = flash_attn_ext_sj_kvarn_lowbits_stream<max_warps, stages, bits_k, bits_v, false, false>;
-    const size_t shared = std::max(ring_bytes(kw, stages, false, trellis), (size_t) nt*(kw/2)*SLOT_BYTES);
+    fattn_kernel_t plain = flash_attn_ext_sj_kvarn_lowbits_stream<max_warps, stages, bits_k, bits_v, false, false, ZH>;
+    const size_t shared = std::max(ring_bytes(kw, stages, false, trellis), (size_t) (nt*ZH)*(kw/2)*SLOT_BYTES);
     static bool initialized[GGML_CUDA_MAX_DEVICES] = {};
     if (!initialized[id]) {
         // [TRW] the dynamic limit plus the kernel's static shared memory (trellis: the 2 KB codebook copy) must fit smpbo
@@ -1070,7 +1077,7 @@ static void ggml_cuda_sj_kvarn_lowbits_launch(ggml_backend_cuda_context & ctx, g
         }
         initialized[id] = true;
     }
-    launch_fattn<D, NCOLS2, NCOLS2>(ctx, dst, kernel, nt*kw, shared, UNIT,
+    launch_fattn<D, NCOLS2, NCOLS2*ZH>(ctx, dst, kernel, nt*ZH*kw, shared, UNIT,
         false, false, false, false, WARP_SIZE, 0, rot ? plain : nullptr);
 }
 
@@ -1091,7 +1098,7 @@ static bool sj_kvarn_trellis_w5_mw8() {
     }();
     return v;
 }
-template<int bits_k, int bits_v, bool rot = false>
+template<int bits_k, int bits_v, bool rot = false, int ZH = 1>
 static void ggml_cuda_sj_kvarn_lowbits_width(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int nt = dst->src[0]->ne[1];
     GGML_ASSERT(nt >= 1 && nt <= 8);
@@ -1107,12 +1114,22 @@ static void ggml_cuda_sj_kvarn_lowbits_width(ggml_backend_cuda_context & ctx, gg
         d2.src[0] = &q2;
         dst = &d2;
     }
-    if (nt <= 4) {
-        ggml_cuda_sj_kvarn_lowbits_launch<4,bits_k,bits_v,rot>(ctx,dst,nt,nt == 1 ? 2 : 4/nt);
-    } else if (nt == 5 && !((bits_k & 8) && sj_kvarn_trellis_w5_mw8())) {
-        ggml_cuda_sj_kvarn_lowbits_launch<5,bits_k,bits_v,rot>(ctx,dst,nt,1);
+    if constexpr (ZH == 2) {
+        if (nt <= 2) {
+            ggml_cuda_sj_kvarn_lowbits_launch<4,bits_k,bits_v,rot,2>(ctx,dst,nt,nt == 1 ? 2 : 1);
+        } else if (nt <= 5) {
+            ggml_cuda_sj_kvarn_lowbits_launch<10,bits_k,bits_v,rot,2>(ctx,dst,nt,1);
+        } else {
+            ggml_cuda_sj_kvarn_lowbits_launch<16,bits_k,bits_v,rot,2>(ctx,dst,nt,1);
+        }
     } else {
-        ggml_cuda_sj_kvarn_lowbits_launch<8,bits_k,bits_v,rot>(ctx,dst,nt,1);
+        if (nt <= 4) {
+            ggml_cuda_sj_kvarn_lowbits_launch<4,bits_k,bits_v,rot,1>(ctx,dst,nt,nt == 1 ? 2 : 4/nt);
+        } else if (nt == 5 && !((bits_k & 8) && sj_kvarn_trellis_w5_mw8())) {
+            ggml_cuda_sj_kvarn_lowbits_launch<5,bits_k,bits_v,rot,1>(ctx,dst,nt,1);
+        } else {
+            ggml_cuda_sj_kvarn_lowbits_launch<8,bits_k,bits_v,rot,1>(ctx,dst,nt,1);
+        }
     }
 }
 

@@ -35,6 +35,41 @@ static constexpr int HCF_MAX_T      = 8;
 static __device__ __forceinline__ float hcf_bf16_lo(uint32_t v) { return __uint_as_float(v << 16); }
 static __device__ __forceinline__ float hcf_bf16_hi(uint32_t v) { return __uint_as_float(v & 0xFFFF0000u); }
 
+// Q8_0 blocks are 34 bytes (2-byte aligned); read scale and quants with 16-bit loads only.
+struct hcf_q8_4 {
+    half     d;
+    uint32_t q4;
+};
+
+struct hcf_q8_8 {
+    half     d;
+    uint32_t q0;
+    uint32_t q1;
+};
+
+static __device__ __forceinline__ hcf_q8_4 hcf_load_q8_4(const char * row, const int blk_idx, const int iq) {
+    const block_q8_0 * blk = (const block_q8_0 *) row + blk_idx;
+    const uint16_t * qp = (const uint16_t *) (blk->qs + iq);
+    hcf_q8_4 r;
+    r.d  = blk->d;
+    r.q4 = (uint32_t) qp[0] | ((uint32_t) qp[1] << 16);
+    return r;
+}
+
+static __device__ __forceinline__ hcf_q8_8 hcf_load_q8_8(const char * row, const int blk_idx, const int iq) {
+    const block_q8_0 * blk = (const block_q8_0 *) row + blk_idx;
+    const uint16_t * qp = (const uint16_t *) (blk->qs + iq);
+    hcf_q8_8 r;
+    r.d  = blk->d;
+    r.q0 = (uint32_t) qp[0] | ((uint32_t) qp[1] << 16);
+    r.q1 = (uint32_t) qp[2] | ((uint32_t) qp[3] << 16);
+    return r;
+}
+
+static __device__ __forceinline__ float hcf_q8_val(const float d, const uint32_t q4, const int shift) {
+    return d * (float) (int8_t) ((q4 >> shift) & 0xFFu);
+}
+
 // [HCFUSED v2] Per-launch arrival counters for the fused finish. Each backend context gets its own slot of
 // HCF_CNT_RB counters (one per row block); the last CTA of a row block resets its counter, so they are zero
 // between launches and a captured graph can replay them. The mixes of one context run in stream order (each needs
@@ -401,7 +436,7 @@ static __global__ void __launch_bounds__(128) hcf_down_owner(
 // ssq [row block][n_chunks][T]    partial sums of x^2 (only row block 0 when cnt == nullptr)
 // cnt != nullptr: the last CTA to finish a row block (over all chunks) also runs the finish for its 32 rows
 // (same sums in the same order as hcf_down_finish, so the result is bit-identical to the two-kernel path).
-template <int T, bool FOLD, int HCF_DOWN_ROWS, bool WARP_FINISH = false, bool LATE_WEIGHTS = false, int HCF_DOWN_WARPS = HCF_DOWN_WARPS_DEF>
+template <int T, bool FOLD, int HCF_DOWN_ROWS, bool WARP_FINISH = false, bool LATE_WEIGHTS = false, int HCF_DOWN_WARPS = HCF_DOWN_WARPS_DEF, bool Q8W = false>
 static __global__ void __launch_bounds__(HCF_DOWN_WARPS*WARP_SIZE)
 hcf_down_partial(
         const float * __restrict__ x, const float * __restrict__ wn,
@@ -411,6 +446,7 @@ hcf_down_partial(
         float * __restrict__ P, float * __restrict__ ssq,
         const int cnt_off, const int n_embd, const float eps, const float lo_scale, const float inj_scale,
         float * __restrict__ dst, const hcf_post_fold pf) {
+    static_assert(!Q8W || !LATE_WEIGHTS, "q8 weight path uses preloaded groups");
     __shared__ float4 xs[T][HCF_CHUNK/4];
     __shared__ float  rr[4][T];
     __shared__ int    last_s;
@@ -428,21 +464,35 @@ hcf_down_partial(
     const int k_base = blockIdx.x*(HCF_DOWN_WARPS*HCF_DOWN_ROWS) + warp*HCF_DOWN_ROWS;
 
     constexpr int NP = LATE_WEIGHTS ? 1 : NG;
-    uint2 w[HCF_DOWN_ROWS][NP];
+    using w_reg_t = std::conditional_t<Q8W, hcf_q8_4, uint2>;
+    w_reg_t w[HCF_DOWN_ROWS][NP];
 #pragma unroll
     for (int q = 0; q < HCF_DOWN_ROWS; ++q) {
         const int k = k_base + q;
         if (k < n_rows) {
             const char * row = k < R ? wd + (int64_t) k*sd : wi + (int64_t) (k - R)*si;
-            const uint2 * rp = (const uint2 *) (row + (int64_t) j0*2);
+            if constexpr (Q8W) {
+                const int blk0 = j0/QK8_0 + (lane >> 3);
+                const int iq   = 4*(lane & 7);
 #pragma unroll
-            for (int g = 0; g < NP; ++g) {
-                w[q][g] = rp[g*WARP_SIZE + lane];
+                for (int g = 0; g < NP; ++g) {
+                    w[q][g] = hcf_load_q8_4(row, blk0 + 4*g, iq);
+                }
+            } else {
+                const uint2 * rp = (const uint2 *) (row + (int64_t) j0*2);
+#pragma unroll
+                for (int g = 0; g < NP; ++g) {
+                    w[q][g] = rp[g*WARP_SIZE + lane];
+                }
             }
         } else {
 #pragma unroll
             for (int g = 0; g < NP; ++g) {
-                w[q][g] = make_uint2(0, 0);
+                if constexpr (Q8W) {
+                    w[q][g] = { __float2half(0.0f), 0u };
+                } else {
+                    w[q][g] = make_uint2(0, 0);
+                }
             }
         }
     }
@@ -505,22 +555,31 @@ hcf_down_partial(
         float wf[HCF_DOWN_ROWS][4];
 #pragma unroll
         for (int q = 0; q < HCF_DOWN_ROWS; ++q) {
-            uint2 v;
-            if constexpr (LATE_WEIGHTS) {
-                v = w[q][0];
-                if (g > 0 && k_base + q < n_rows) {
-                    const int k = k_base + q;
-                    const char * row = k < R ? wd + (int64_t) k*sd : wi + (int64_t) (k - R)*si;
-                    const uint2 * rp = (const uint2 *) (row + (int64_t) j0*2);
-                    v = rp[g*WARP_SIZE + lane];
-                }
+            if constexpr (Q8W) {
+                const hcf_q8_4 v = w[q][g];
+                const float d = __half2float(v.d);
+                wf[q][0] = hcf_q8_val(d, v.q4,  0);
+                wf[q][1] = hcf_q8_val(d, v.q4,  8);
+                wf[q][2] = hcf_q8_val(d, v.q4, 16);
+                wf[q][3] = hcf_q8_val(d, v.q4, 24);
             } else {
-                v = w[q][g];
+                uint2 v;
+                if constexpr (LATE_WEIGHTS) {
+                    v = w[q][0];
+                    if (g > 0 && k_base + q < n_rows) {
+                        const int k = k_base + q;
+                        const char * row = k < R ? wd + (int64_t) k*sd : wi + (int64_t) (k - R)*si;
+                        const uint2 * rp = (const uint2 *) (row + (int64_t) j0*2);
+                        v = rp[g*WARP_SIZE + lane];
+                    }
+                } else {
+                    v = w[q][g];
+                }
+                wf[q][0] = hcf_bf16_lo(v.x);
+                wf[q][1] = hcf_bf16_hi(v.x);
+                wf[q][2] = hcf_bf16_lo(v.y);
+                wf[q][3] = hcf_bf16_hi(v.y);
             }
-            wf[q][0] = hcf_bf16_lo(v.x);
-            wf[q][1] = hcf_bf16_hi(v.x);
-            wf[q][2] = hcf_bf16_lo(v.y);
-            wf[q][3] = hcf_bf16_hi(v.y);
         }
 #pragma unroll
         for (int t = 0; t < T; ++t) {
@@ -735,7 +794,7 @@ static __device__ __forceinline__ void hcf_up_q8_block(const float xi, block_q8_
     y->ds = make_half2(d, d * sum);
 }
 
-template <int T, int Q = 0, int W = HCF_UP_WARPS, int PRE = HCF_UP_PRE>
+template <int T, int Q = 0, int W = HCF_UP_WARPS, int PRE = HCF_UP_PRE, bool Q8W = false>
 static __global__ void __launch_bounds__(W*WARP_SIZE, 32/W)
 hcf_up_gate(
         const float * __restrict__ x, const float * __restrict__ wn,
@@ -755,13 +814,18 @@ hcf_up_gate(
     const int l8 = lane % 8;
     const int j  = s*n_embd + (live ? i : 0);
 
-    const uint4 * rp = (const uint4 * ) (wu + (int64_t) j*su);
-    const int n_it = R/64;  // uint4 (8 values) per lane per pass, 8 lanes per row
+    const char * row = wu + (int64_t) j*su;
+    const int n_it = R/64;  // 8 values per lane per pass, 8 lanes per row
 
-    uint4 wv[PRE];
+    using w_up_t = std::conditional_t<Q8W, hcf_q8_8, uint4>;
+    w_up_t wv[PRE];
 #pragma unroll
     for (int it = 0; it < PRE; ++it) {
-        wv[it] = (live && it < n_it) ? rp[it*8 + l8] : make_uint4(0, 0, 0, 0);
+        if constexpr (Q8W) {
+            wv[it] = (live && it < n_it) ? hcf_load_q8_8(row, 2*it + (l8 >> 2), 8*(l8 & 3)) : hcf_q8_8{ __float2half(0.0f), 0u, 0u };
+        } else {
+            wv[it] = (live && it < n_it) ? ((const uint4 *) row)[it*8 + l8] : make_uint4(0, 0, 0, 0);
+        }
     }
     float xn[T];
     const float wnj = live ? wn[j] : 0.0f;
@@ -793,10 +857,18 @@ hcf_up_gate(
         if (it >= n_it) {
             break;
         }
-        const int    u  = it*8 + l8;
-        const uint4  q  = it < PRE ? wv[it < PRE ? it : 0] : rp[u];
-        const float  w0 = hcf_bf16_lo(q.x), w1 = hcf_bf16_hi(q.x), w2 = hcf_bf16_lo(q.y), w3 = hcf_bf16_hi(q.y);
-        const float  w4 = hcf_bf16_lo(q.z), w5 = hcf_bf16_hi(q.z), w6 = hcf_bf16_lo(q.w), w7 = hcf_bf16_hi(q.w);
+        const int u = it*8 + l8;
+        float w0, w1, w2, w3, w4, w5, w6, w7;
+        if constexpr (Q8W) {
+            const hcf_q8_8 q = it < PRE ? wv[it < PRE ? it : 0] : hcf_load_q8_8(row, 2*it + (l8 >> 2), 8*(l8 & 3));
+            const float d = __half2float(q.d);
+            w0 = hcf_q8_val(d, q.q0,  0); w1 = hcf_q8_val(d, q.q0,  8); w2 = hcf_q8_val(d, q.q0, 16); w3 = hcf_q8_val(d, q.q0, 24);
+            w4 = hcf_q8_val(d, q.q1,  0); w5 = hcf_q8_val(d, q.q1,  8); w6 = hcf_q8_val(d, q.q1, 16); w7 = hcf_q8_val(d, q.q1, 24);
+        } else {
+            const uint4 q = it < PRE ? wv[it < PRE ? it : 0] : ((const uint4 *) row)[u];
+            w0 = hcf_bf16_lo(q.x); w1 = hcf_bf16_hi(q.x); w2 = hcf_bf16_lo(q.y); w3 = hcf_bf16_hi(q.y);
+            w4 = hcf_bf16_lo(q.z); w5 = hcf_bf16_hi(q.z); w6 = hcf_bf16_lo(q.w); w7 = hcf_bf16_hi(q.w);
+        }
 #pragma unroll
         for (int t = 0; t < T; ++t) {
             const float4 a0 = ((const float4 *) (act_s + t*R))[2*u + 0];
@@ -862,10 +934,76 @@ static bool hcf_common_supported(const ggml_tensor * x, const ggml_tensor * wn) 
         x->ne[0] % HCF_CHUNK == 0;
 }
 
+static bool hcf_q8w_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_HC_Q8W");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return on;
+}
+
+static bool hcf_down_row_owner_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_HC_DOWN_ROW_OWNER");
+        return e && atoi(e) == 1;
+    }();
+    return on;
+}
+
+static bool hcf_down_owner_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_HC_DOWN_OWNER");
+        return e && atoi(e) == 1;
+    }();
+    return on;
+}
+
+static int hcf_down_rows_env() {
+    static const int rows = [] {
+        const char * e = getenv("LLAMA_HC_DOWN_ROWS");
+        const int v = e ? atoi(e) : HCF_DOWN_ROWS_DEF;
+        return v == 1 || v == 2 ? v : HCF_DOWN_ROWS_DEF;
+    }();
+    return rows;
+}
+
+static bool hcf_down_warp_finish_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_HC_DOWN_WARP_FINISH");
+        return e && atoi(e) == 1;
+    }();
+    return on;
+}
+
+static bool hcf_down_late_weights_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_HC_DOWN_LATE_WEIGHTS");
+        return e && atoi(e) == 1;
+    }();
+    return on;
+}
+
+static int hcf_down_warps_env() {
+    static const int warps = [] {
+        const char * e = getenv("LLAMA_HC_DOWN_WARPS");
+        return e && atoi(e) == 4 ? 4 : HCF_DOWN_WARPS_DEF;
+    }();
+    return warps;
+}
+
 static bool hcf_weight_ok(const ggml_tensor * w) {
-    return w->type == GGML_TYPE_BF16 && w->nb[0] == 2 && w->nb[1] % 16 == 0 &&
-        w->view_offs % 16 == 0 &&
-        ((uintptr_t) w->data) % 16 == 0;
+    if (w->type == GGML_TYPE_BF16) {
+        return w->nb[0] == 2 && w->nb[1] % 16 == 0 &&
+            w->view_offs % 16 == 0 &&
+            ((uintptr_t) w->data) % 16 == 0;
+    }
+    if (hcf_q8w_enabled() && w->type == GGML_TYPE_Q8_0) {
+        return w->ne[0] % QK8_0 == 0 && w->nb[0] == sizeof(block_q8_0) &&
+            w->nb[1] % 2 == 0 &&
+            w->view_offs % sizeof(block_q8_0) == 0 &&
+            ((uintptr_t) w->data) % 2 == 0;
+    }
+    return false;
 }
 
 bool ggml_cuda_dsv4_hc_down_supported(const ggml_tensor * op) {
@@ -873,7 +1011,21 @@ bool ggml_cuda_dsv4_hc_down_supported(const ggml_tensor * op) {
     const ggml_tensor * wd = op->src[2];
     const ggml_tensor * wi = op->src[3];
     // data pointers may still be null at the supports check; the alignment test then passes trivially
-    return hcf_common_supported(x, op->src[1]) && hcf_weight_ok(wd) && (wi == nullptr || hcf_weight_ok(wi));
+    if (!hcf_common_supported(x, op->src[1]) || !hcf_weight_ok(wd) || (wi != nullptr && !hcf_weight_ok(wi))) {
+        return false;
+    }
+    if (wd->type == GGML_TYPE_Q8_0 || (wi != nullptr && wi->type == GGML_TYPE_Q8_0)) {
+        if (wi != nullptr && wi->type != wd->type) {
+            return false;
+        }
+        // Q8_0 weights are only supported on the default split-K down path.
+        if (hcf_down_row_owner_enabled() || hcf_down_owner_enabled() ||
+                hcf_down_rows_env() != HCF_DOWN_ROWS_DEF || hcf_down_warps_env() != HCF_DOWN_WARPS_DEF ||
+                hcf_down_warp_finish_enabled() || hcf_down_late_weights_enabled()) {
+            return false;
+        }
+    }
+    return true;
 }
 
 bool ggml_cuda_dsv4_hc_up_supported(const ggml_tensor * op) {
@@ -957,12 +1109,9 @@ static void hcf_down_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst, 
         pf.sp1  = hpost->src[2]->nb[1]/sizeof(float);
         GGML_ASSERT(pf.h == x->data);
     }
-    static const bool row_owner = [] {
-        const char * e = getenv("LLAMA_HC_DOWN_ROW_OWNER");
-        return e && atoi(e) == 1;
-    }();
+    const bool row_owner = hcf_down_row_owner_enabled();
     // Full rows do not use arrival counters or consume a counter slot.
-    if (row_owner && hcf_fused_finish_enabled() && n_embd % 256 == 0) {
+    if (wd->type != GGML_TYPE_Q8_0 && row_owner && hcf_fused_finish_enabled() && n_embd % 256 == 0) {
         // Four row warps fill more SMs without changing each row's sums.
         static const int row_warps = [] {
             const char * e = getenv("LLAMA_HC_DOWN_ROW_WARPS");
@@ -1010,36 +1159,19 @@ static void hcf_down_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst, 
     }
     // rows per warp: 4 by default; LLAMA_HC_DOWN_ROWS=2|1 launches 2x|4x as many CTAs (the same per-row sums in the
     // same order, so the result is bit-identical). The counter slots hold 64 row blocks, so a larger count falls back.
-    static const int rows_env = [] {
-        const char * e = getenv("LLAMA_HC_DOWN_ROWS");
-        const int v = e ? atoi(e) : HCF_DOWN_ROWS_DEF;
-        return v == 1 || v == 2 ? v : HCF_DOWN_ROWS_DEF;
-    }();
-    static const bool warp_finish = [] {
-        const char * e = getenv("LLAMA_HC_DOWN_WARP_FINISH");
-        return e && atoi(e) == 1;
-    }();
+    const int  rows_env     = hcf_down_rows_env();
+    const bool warp_finish  = hcf_down_warp_finish_enabled();
     // Keep one weight group live across activation staging; fetch the rest at use.
-    static const bool late_weights = [] {
-        const char * e = getenv("LLAMA_HC_DOWN_LATE_WEIGHTS");
-        return e && atoi(e) == 1;
-    }();
-    static const int warps_env = [] {
-        const char * e = getenv("LLAMA_HC_DOWN_WARPS");
-        return e && atoi(e) == 4 ? 4 : HCF_DOWN_WARPS_DEF;
-    }();
-    const int down_w = warps_env;
+    const bool late_weights = hcf_down_late_weights_enabled();
+    const int  down_w       = hcf_down_warps_env();
 
     const int n_chunks = hc_dim/HCF_CHUNK;
     const int rows_pw = (n_rows + down_w*rows_env - 1)/(down_w*rows_env) <= HCF_CNT_RB ? rows_env : HCF_DOWN_ROWS_DEF;
     const int n_rb     = (n_rows + down_w*rows_pw - 1)/(down_w*rows_pw);
     const int slot    = n_rb <= HCF_CNT_RB ? hcf_cnt_slot(ctx) : -1;
     const int cnt_off = slot >= 0 ? slot*HCF_CNT_RB : -1;
-    static const bool owner = [] {
-        const char * e = getenv("LLAMA_HC_DOWN_OWNER");
-        return e && atoi(e) == 1;
-    }();
-    if (owner && slot >= 0 && n_rows <= HCF_OWNER_MAX_ROWS && n_embd % 256 == 0) {
+    const bool owner = hcf_down_owner_enabled();
+    if (wd->type != GGML_TYPE_Q8_0 && owner && slot >= 0 && n_rows <= HCF_OWNER_MAX_ROWS && n_embd % 256 == 0) {
         static const bool owner_lookahead = [] {
             const char * e = getenv("LLAMA_HC_DOWN_OWNER_LOOKAHEAD");
             return e && atoi(e) == 1;
@@ -1113,39 +1245,54 @@ static void hcf_down_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst, 
     ggml_cuda_pool_alloc<float> P(ctx.pool(), (size_t) n_chunks*n_rows*T);
     ggml_cuda_pool_alloc<float> ssq(ctx.pool(), (size_t) (cnt_off >= 0 ? n_rb : 1)*n_chunks*T);
     const dim3 grid(n_rb, n_chunks, 1);
-    auto launch = [&](auto finish, auto late, auto warps) {
-        constexpr bool WF = decltype(finish)::value;
-        constexpr bool LW = decltype(late)::value;
-        constexpr int NW = decltype(warps)::value;
+    if (wd->type == GGML_TYPE_Q8_0) {
+        GGML_ASSERT(wi == nullptr || wi->type == GGML_TYPE_Q8_0);
+        GGML_ASSERT(rows_pw == HCF_DOWN_ROWS_DEF && down_w == HCF_DOWN_WARPS_DEF && !warp_finish && !late_weights);
         auto kernel = hpost != nullptr ?
-            (rows_pw == 1 ? hcf_down_partial<T, true, 1, WF, LW, NW> : rows_pw == 2 ? hcf_down_partial<T, true, 2, WF, LW, NW> : hcf_down_partial<T, true, HCF_DOWN_ROWS_DEF, WF, LW, NW>) :
-            (rows_pw == 1 ? hcf_down_partial<T, false, 1, WF, LW, NW> : rows_pw == 2 ? hcf_down_partial<T, false, 2, WF, LW, NW> : hcf_down_partial<T, false, HCF_DOWN_ROWS_DEF, WF, LW, NW>);
-        kernel<<<grid, NW*WARP_SIZE, 0, stream>>>(
+            hcf_down_partial<T, true,  HCF_DOWN_ROWS_DEF, false, false, HCF_DOWN_WARPS_DEF, true> :
+            hcf_down_partial<T, false, HCF_DOWN_ROWS_DEF, false, false, HCF_DOWN_WARPS_DEF, true>;
+        kernel<<<grid, HCF_DOWN_WARPS_DEF*WARP_SIZE, 0, stream>>>(
             (const float *) x->data, (const float *) wn->data,
             (const char *) wd->data, wd->nb[1],
             wi ? (const char *) wi->data : nullptr, wi ? wi->nb[1] : 0,
             R, n_rows, hc_dim, P.get(), ssq.get(),
             cnt_off, n_embd, eps, lo_scale, inj_scale, (float *) dst->data, pf);
         CUDA_CHECK(cudaGetLastError());
-    };
-    auto launch_warps = [&](auto finish, auto late) {
-        if (down_w == 4) {
-            launch(finish, late, std::integral_constant<int, 4>{});
-        } else {
-            launch(finish, late, std::integral_constant<int, HCF_DOWN_WARPS_DEF>{});
-        }
-    };
-    if (late_weights) {
-        if (warp_finish) {
-            launch_warps(std::true_type{}, std::true_type{});
-        } else {
-            launch_warps(std::false_type{}, std::true_type{});
-        }
     } else {
-        if (warp_finish) {
-            launch_warps(std::true_type{}, std::false_type{});
+        auto launch = [&](auto finish, auto late, auto warps) {
+            constexpr bool WF = decltype(finish)::value;
+            constexpr bool LW = decltype(late)::value;
+            constexpr int NW = decltype(warps)::value;
+            auto kernel = hpost != nullptr ?
+                (rows_pw == 1 ? hcf_down_partial<T, true, 1, WF, LW, NW> : rows_pw == 2 ? hcf_down_partial<T, true, 2, WF, LW, NW> : hcf_down_partial<T, true, HCF_DOWN_ROWS_DEF, WF, LW, NW>) :
+                (rows_pw == 1 ? hcf_down_partial<T, false, 1, WF, LW, NW> : rows_pw == 2 ? hcf_down_partial<T, false, 2, WF, LW, NW> : hcf_down_partial<T, false, HCF_DOWN_ROWS_DEF, WF, LW, NW>);
+            kernel<<<grid, NW*WARP_SIZE, 0, stream>>>(
+                (const float *) x->data, (const float *) wn->data,
+                (const char *) wd->data, wd->nb[1],
+                wi ? (const char *) wi->data : nullptr, wi ? wi->nb[1] : 0,
+                R, n_rows, hc_dim, P.get(), ssq.get(),
+                cnt_off, n_embd, eps, lo_scale, inj_scale, (float *) dst->data, pf);
+            CUDA_CHECK(cudaGetLastError());
+        };
+        auto launch_warps = [&](auto finish, auto late) {
+            if (down_w == 4) {
+                launch(finish, late, std::integral_constant<int, 4>{});
+            } else {
+                launch(finish, late, std::integral_constant<int, HCF_DOWN_WARPS_DEF>{});
+            }
+        };
+        if (late_weights) {
+            if (warp_finish) {
+                launch_warps(std::true_type{}, std::true_type{});
+            } else {
+                launch_warps(std::false_type{}, std::true_type{});
+            }
         } else {
-            launch_warps(std::false_type{}, std::false_type{});
+            if (warp_finish) {
+                launch_warps(std::true_type{}, std::false_type{});
+            } else {
+                launch_warps(std::false_type{}, std::false_type{});
+            }
         }
     }
 
@@ -1203,20 +1350,28 @@ static void hcf_up_launch_impl(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     }();
     const dim3 grid((n_embd + up_w - 1)/up_w);
     const dim3 block(up_w*WARP_SIZE);
-    if (q8 == nullptr) {
-        auto kernel = up_w == 4 ? hcf_up_gate<T, 0, 4, PRE> : up_w == 8 ? hcf_up_gate<T, 0, 8, PRE> : hcf_up_gate<T, 0, HCF_UP_WARPS, PRE>;
-        kernel<<<grid, block, smem, ctx.stream()>>>(
-            (const float *) x->data, (const float *) wn->data, act, r,
-            (const char *) wu->data, wu->nb[1], n_embd, R, out_scale, (float *) dst->data, nullptr, 0);
+    auto launch = [&](auto q8w_tag) {
+        constexpr bool Q8W = decltype(q8w_tag)::value;
+        if (q8 == nullptr) {
+            auto kernel = up_w == 4 ? hcf_up_gate<T, 0, 4, PRE, Q8W> : up_w == 8 ? hcf_up_gate<T, 0, 8, PRE, Q8W> : hcf_up_gate<T, 0, HCF_UP_WARPS, PRE, Q8W>;
+            kernel<<<grid, block, smem, ctx.stream()>>>(
+                (const float *) x->data, (const float *) wn->data, act, r,
+                (const char *) wu->data, wu->nb[1], n_embd, R, out_scale, (float *) dst->data, nullptr, 0);
+        } else {
+            const int slot = hcf_up_cnt_slot(ctx);
+            GGML_ASSERT(slot >= 0 && n_embd % QK8_1 == 0 && n_embd/QK8_1 <= HCF_UP_CNT);
+            auto kernel = swizzle ?
+                (up_w == 4 ? hcf_up_gate<T, 2, 4, PRE, Q8W> : up_w == 8 ? hcf_up_gate<T, 2, 8, PRE, Q8W> : hcf_up_gate<T, 2, HCF_UP_WARPS, PRE, Q8W>) :
+                (up_w == 4 ? hcf_up_gate<T, 1, 4, PRE, Q8W> : up_w == 8 ? hcf_up_gate<T, 1, 8, PRE, Q8W> : hcf_up_gate<T, 1, HCF_UP_WARPS, PRE, Q8W>);
+            kernel<<<grid, block, smem, ctx.stream()>>>(
+                (const float *) x->data, (const float *) wn->data, act, r,
+                (const char *) wu->data, wu->nb[1], n_embd, R, out_scale, (float *) dst->data, (block_q8_1 *) q8, slot*HCF_UP_CNT);
+        }
+    };
+    if (wu->type == GGML_TYPE_Q8_0) {
+        launch(std::true_type{});
     } else {
-        const int slot = hcf_up_cnt_slot(ctx);
-        GGML_ASSERT(slot >= 0 && n_embd % QK8_1 == 0 && n_embd/QK8_1 <= HCF_UP_CNT);
-        auto kernel = swizzle ?
-            (up_w == 4 ? hcf_up_gate<T, 2, 4, PRE> : up_w == 8 ? hcf_up_gate<T, 2, 8, PRE> : hcf_up_gate<T, 2, HCF_UP_WARPS, PRE>) :
-            (up_w == 4 ? hcf_up_gate<T, 1, 4, PRE> : up_w == 8 ? hcf_up_gate<T, 1, 8, PRE> : hcf_up_gate<T, 1, HCF_UP_WARPS, PRE>);
-        kernel<<<grid, block, smem, ctx.stream()>>>(
-            (const float *) x->data, (const float *) wn->data, act, r,
-            (const char *) wu->data, wu->nb[1], n_embd, R, out_scale, (float *) dst->data, (block_q8_1 *) q8, slot*HCF_UP_CNT);
+        launch(std::false_type{});
     }
     CUDA_CHECK(cudaGetLastError());
 }

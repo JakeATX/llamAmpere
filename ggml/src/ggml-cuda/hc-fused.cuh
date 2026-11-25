@@ -3,7 +3,7 @@
 #include "common.cuh"
 
 // [HCFUSED] Flash-Next hyper-connection mix as two ops (see ggml_dsv4_hc_down / ggml_dsv4_hc_up in ggml.h).
-// Small batches only (1..8 tokens); n_embd a multiple of 512, R a multiple of 64, hc == 4, BF16 weights.
+// Small batches only (1..8 tokens); n_embd a multiple of 512, R a multiple of 64, hc == 4, BF16 (or Q8_0 with GGML_CUDA_HC_Q8W=1) weights.
 bool ggml_cuda_dsv4_hc_down_supported(const ggml_tensor * op);
 bool ggml_cuda_dsv4_hc_up_supported(const ggml_tensor * op);
 

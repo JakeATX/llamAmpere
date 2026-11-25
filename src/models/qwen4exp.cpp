@@ -425,8 +425,20 @@ llama_model_qwen4exp::graph::build_hc_mix(
     // The merged [w_down | w_inject] weight (upstream converter) is not fused: it takes the unfused path.
     if (lo_mm != nullptr) {
         static const bool hc_fused = [] { const char * e = getenv("LLAMA_HC_FUSED"); return !e || atoi(e) != 0; }();
-        const auto plain_bf16 = [](const ggml_tensor * t, const ggml_tensor * w, const ggml_tensor * src) {
-            if (t->op != GGML_OP_MUL_MAT || t->src[0] != w || t->src[1] != src || w->type != GGML_TYPE_BF16 ||
+        static const bool hc_q8w   = [] { const char * e = getenv("GGML_CUDA_HC_Q8W"); return e != nullptr && atoi(e) != 0; }();
+        static const bool hc_q8w_down_ok = [] {
+            auto eq1 = [](const char * k) { const char * e = getenv(k); return e != nullptr && atoi(e) == 1; };
+            const char * er = getenv("LLAMA_HC_DOWN_ROWS");
+            const int rows = er != nullptr ? atoi(er) : 4;
+            const char * ew = getenv("LLAMA_HC_DOWN_WARPS");
+            const int warps = ew != nullptr ? atoi(ew) : 8;
+            return !eq1("LLAMA_HC_DOWN_ROW_OWNER") && !eq1("LLAMA_HC_DOWN_OWNER") &&
+                   rows != 1 && rows != 2 && warps != 4 &&
+                   !eq1("LLAMA_HC_DOWN_WARP_FINISH") && !eq1("LLAMA_HC_DOWN_LATE_WEIGHTS");
+        }();
+        const auto plain_hc_w = [&](const ggml_tensor * t, const ggml_tensor * w, const ggml_tensor * src) {
+            const bool w_ok = w->type == GGML_TYPE_BF16 || (hc_q8w && w->type == GGML_TYPE_Q8_0);
+            if (t->op != GGML_OP_MUL_MAT || t->src[0] != w || t->src[1] != src || !w_ok ||
                     t->src[2] != nullptr || t->src[3] != nullptr) {
                 return false;
             }
@@ -443,10 +455,11 @@ llama_model_qwen4exp::graph::build_hc_mix(
         bool ok = hc_fused && !hc_fused_blocked && nt >= 1 && nt <= 8 && hc == 4 && n_embd % 512 == 0 && R % 64 == 0 &&
             x->type == GGML_TYPE_F32 && ggml_is_contiguous(x) && x->ne[0] == n_embd && x->ne[1] == hc &&
             w_norm->type == GGML_TYPE_F32 && ggml_is_contiguous(w_norm) && ggml_nelements(w_norm) == hc_dim &&
-            plain_bf16(lo_mm, w_down, xn) && plain_bf16(gate, w_up, lo);
+            plain_hc_w(lo_mm, w_down, xn) && plain_hc_w(gate, w_up, lo) &&
+            (w_down->type != GGML_TYPE_Q8_0 || hc_q8w_down_ok);
         if (ok && w_inject) {
             ggml_tensor * inj_mm = build_lora_mm(w_inject, xn);
-            ok = plain_bf16(inj_mm, w_inject, xn);
+            ok = plain_hc_w(inj_mm, w_inject, xn) && w_inject->type == w_down->type;
         }
         if (ok) {
             ggml_tensor * x3 = ggml_reshape_3d(ctx0, x, n_embd, hc, nt);

@@ -12620,7 +12620,7 @@ void ggml_compute_forward_dsv4_hc_down(
     for (int64_t k = k0; k < k1; ++k) {
         const ggml_tensor * w = k < R ? w_down : w_inject;
         const int64_t       kr = k < R ? k : k - R;
-        const ggml_bf16_t * wr = (const ggml_bf16_t *) ((const char *) w->data + kr*w->nb[1]);
+        const char *        row = (const char *) w->data + kr*w->nb[1];
 
         for (int64_t t = 0; t < T; ++t) {
             float total = 0.0f;
@@ -12628,8 +12628,28 @@ void ggml_compute_forward_dsv4_hc_down(
                 const float * xr = (const float *) ((const char *) x->data + s*x->nb[1] + t*x->nb[2]);
                 const float * gr = (const float *) ((const char *) w_norm->data + s*w_norm->nb[1]);
                 float acc = 0.0f;
-                for (int64_t i = 0; i < n_embd; ++i) {
-                    acc += GGML_BF16_TO_FP32(wr[s*n_embd + i]) * (xr[i] * gr[i]);
+                if (w->type == GGML_TYPE_BF16) {
+                    const ggml_bf16_t * wr = (const ggml_bf16_t *) row + s*n_embd;
+                    for (int64_t i = 0; i < n_embd; ++i) {
+                        acc += GGML_BF16_TO_FP32(wr[i]) * (xr[i] * gr[i]);
+                    }
+                } else {
+                    GGML_ASSERT(w->type == GGML_TYPE_Q8_0);
+                    const int64_t col0 = s*n_embd;
+                    int64_t i = 0;
+                    while (i < n_embd) {
+                        const int64_t col = col0 + i;
+                        const int64_t blk_i = col / QK8_0;
+                        const int64_t q0    = col % QK8_0;
+                        const int64_t n_q   = MIN(n_embd - i, QK8_0 - q0);
+                        block_q8_0 blk;
+                        memcpy(&blk, row + blk_i*sizeof(block_q8_0), sizeof(block_q8_0));
+                        const float d = GGML_FP16_TO_FP32(blk.d);
+                        for (int64_t q = 0; q < n_q; ++q) {
+                            acc += (d * (float) blk.qs[q0 + q]) * (xr[i + q] * gr[i + q]);
+                        }
+                        i += n_q;
+                    }
                 }
                 total += r[t*hc + s] * acc;
             }
@@ -12673,10 +12693,24 @@ void ggml_compute_forward_dsv4_hc_up(
         for (int64_t i = i0; i < i1; ++i) {
             float sum = 0.0f;
             for (int64_t s = 0; s < hc; ++s) {
-                const ggml_bf16_t * wr = (const ggml_bf16_t *) ((const char *) w_up->data + (s*n_embd + i)*w_up->nb[1]);
+                const char * row = (const char *) w_up->data + (s*n_embd + i)*w_up->nb[1];
                 float g = 0.0f;
-                for (int64_t k = 0; k < R; ++k) {
-                    g += GGML_BF16_TO_FP32(wr[k]) * at[k];
+                if (w_up->type == GGML_TYPE_BF16) {
+                    const ggml_bf16_t * wr = (const ggml_bf16_t *) row;
+                    for (int64_t k = 0; k < R; ++k) {
+                        g += GGML_BF16_TO_FP32(wr[k]) * at[k];
+                    }
+                } else {
+                    GGML_ASSERT(w_up->type == GGML_TYPE_Q8_0 && R % QK8_0 == 0);
+                    const int64_t nb = R / QK8_0;
+                    for (int64_t b = 0; b < nb; ++b) {
+                        block_q8_0 blk;
+                        memcpy(&blk, row + b*sizeof(block_q8_0), sizeof(block_q8_0));
+                        const float d = GGML_FP16_TO_FP32(blk.d);
+                        for (int64_t q = 0; q < QK8_0; ++q) {
+                            g += (d * (float) blk.qs[q]) * at[b*QK8_0 + q];
+                        }
+                    }
                 }
                 const float xv = *(const float *) ((const char *) x->data + i*x->nb[0] + s*x->nb[1] + t*x->nb[2]);
                 const float gv = *(const float *) ((const char *) w_norm->data + i*w_norm->nb[0] + s*w_norm->nb[1]);

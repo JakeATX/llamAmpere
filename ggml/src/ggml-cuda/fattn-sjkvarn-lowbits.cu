@@ -417,9 +417,24 @@ static bool sj_kvarn_trellis_width_lse() {
     }();
     return v;
 }
+// Defined in fattn-sjkvarn-lowbits-gqa12.cu (env GGML_SJKVARN_GQA12=1, default OFF).
+bool ggml_cuda_sj_kvarn_gqa12_enabled();
+void ggml_cuda_sj_kvarn_lowbits_gqa12_width(ggml_backend_cuda_context & ctx, ggml_tensor * dst, int bits_k, int bits_v, bool rot);
+void ggml_cuda_sj_kvarn_lowbits_gqa12_tile16x4(ggml_backend_cuda_context & ctx, ggml_tensor * dst, int bits_k, int bits_v, bool rot);
+
+static void sj_kvarn_gqa12_note(const int bits_k, const int bits_v, const int n_q, const char * route) {
+    static std::atomic_flag done = ATOMIC_FLAG_INIT;
+    if (!done.test_and_set()) {
+        GGML_LOG_INFO("[SJKVARN] GQA 12 low-bit path ENGAGED (bits %d/%d, n_q=%d, route %s)\n", bits_k, bits_v, n_q, route);
+    }
+}
+
 static bool sj_kvarn_trellis_width_applies(const ggml_tensor * dst) {
     const int bits = ggml_get_op_params_i32(dst,5);
-    return sj_kvarn_trellis_width() && bits == ((3 << 8) | 3) && ggml_get_op_params_i32(dst,7) == GGML_TYPE_I16 &&
+    const int gqa  = (int) (dst->src[0]->ne[2] / dst->src[1]->ne[2]);
+    const bool bits_ok = bits == ((3 << 8) | 3) ||
+        (gqa == 12 && ggml_cuda_sj_kvarn_gqa12_enabled() && (bits == ((3 << 8) | 2) || bits == ((2 << 8) | 2)));
+    return sj_kvarn_trellis_width() && bits_ok && ggml_get_op_params_i32(dst,7) == GGML_TYPE_I16 &&
         dst->src[0]->ne[1] <= 8 && !sj_kvarn_lowbits_no_direct() && !ggml_cuda_lsa_page_full_stage(dst->src[5]) &&
         (ggml_flash_attn_ext_get_lse(dst) == nullptr || sj_kvarn_trellis_width_lse());
     // LSE nodes (LLAMA_LSA_COMP=2 + COMP_LB=1): with GGML_SJKVARN_TRELLIS_WIDTH_LSE on (default) the width launch writes the
@@ -443,6 +458,7 @@ static void sj_kvarn_trellis_words_note() {
 
 template<int bits_k, int bits_v, bool rot = false>
 static void ggml_cuda_lowbits_case(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const int gqa = (int) (dst->src[0]->ne[2] / dst->src[1]->ne[2]);
     if constexpr (bits_k == 4 && bits_v == 4) {
         static_assert(!rot, "the 4/4 trellis4 tile build takes the separate rotation passes");
         // 4/4 reaches this path only as the token-axis trellis4 body (explicit nonzero GGML_SJKVARN_TRELLIS_TOKENS, fattn.cu)
@@ -470,17 +486,25 @@ static void ggml_cuda_lowbits_case(ggml_backend_cuda_context & ctx, ggml_tensor 
                 // [TRPF] n_q >= 128: expand each record once into f16, then the plain f16 MMA kernel (fattn-sjkvarn-prefill.cu)
                 // fork (A5): the expand path writes no LSE output; the graph never asks for one at n_q >= 128
                 if (ggml_flash_attn_ext_get_lse(dst) == nullptr && ggml_cuda_flash_attn_ext_sj_kvarn_prefill(ctx, dst)) {
+                    if (gqa == 12) {
+                        sj_kvarn_gqa12_note(bits_k, bits_v, (int) dst->src[0]->ne[1], "expand");
+                    }
                     return;
                 }
             }
             ggml_cuda_sj_kvarn_trellis_cb_init();
-            if constexpr (bits_k == 3 && bits_v == 3) {
-                if (sj_kvarn_trellis_width()) {
-                    const bool taken = sj_kvarn_trellis_width_applies(dst);
-                    if (dst->src[0]->ne[1] <= 8) { // prompt batches never take it; an OFF line means an n_q <= 8 call missed it
-                        sj_kvarn_trellis_width_note(taken, (int) dst->src[0]->ne[1]);
+            if (sj_kvarn_trellis_width()) {
+                const bool taken = sj_kvarn_trellis_width_applies(dst);
+                if (dst->src[0]->ne[1] <= 8 && (gqa == 12 || (bits_k == 3 && bits_v == 3))) {
+                    sj_kvarn_trellis_width_note(taken, (int) dst->src[0]->ne[1]);
+                }
+                if (taken) {
+                    if (gqa == 12) {
+                        sj_kvarn_gqa12_note(bits_k, bits_v, (int) dst->src[0]->ne[1], "width");
+                        ggml_cuda_sj_kvarn_lowbits_gqa12_width(ctx, dst, bits_k | 8, bits_v, rot);
+                        return;
                     }
-                    if (taken) {
+                    if constexpr (bits_k == 3 && bits_v == 3) {
                         ggml_cuda_sj_kvarn_lowbits_width<bits_k | 8,bits_v,rot>(ctx,dst);
                         return;
                     }
@@ -488,8 +512,18 @@ static void ggml_cuda_lowbits_case(ggml_backend_cuda_context & ctx, ggml_tensor 
             }
             if (sj_kvarn_trellis_words()) {
                 sj_kvarn_trellis_words_note();
+                if (gqa == 12) {
+                    sj_kvarn_gqa12_note(bits_k, bits_v, (int) dst->src[0]->ne[1], "tile");
+                    if (dst->src[0]->ne[1] >= 16 && !sj_kvarn_live_tiles()) {
+                        ggml_cuda_sj_kvarn_lowbits_gqa12_tile16x4(ctx, dst, bits_k | 8, bits_v, rot);
+                        return;
+                    }
+                }
                 ggml_cuda_lowbits_prefill_case<256,256,8,8,bits_k | 8,bits_v,rot>(ctx,dst);
             } else if constexpr (!rot) {
+                if (gqa == 12) {
+                    sj_kvarn_gqa12_note(bits_k, bits_v, (int) dst->src[0]->ne[1], "tile");
+                }
                 ggml_cuda_lowbits_prefill_case<256,256,8,8,bits_k | 16,bits_v>(ctx,dst);
             } else {
                 GGML_ABORT("SJ-KVaRN fused rotation on the byte-load trellis build (the caller takes the separate passes)");
@@ -499,8 +533,20 @@ static void ggml_cuda_lowbits_case(ggml_backend_cuda_context & ctx, ggml_tensor 
         }
     } else if (dst->src[0]->ne[1] <= 8 && !sj_kvarn_lowbits_no_direct() && !ggml_cuda_lsa_page_full_stage(dst->src[5])) {
         GGML_ASSERT(ggml_flash_attn_ext_get_lse(dst) == nullptr && "SJ-KVaRN scalar low-bit width kernel writes no LSE output");
+        if (gqa == 12) {
+            sj_kvarn_gqa12_note(bits_k, bits_v, (int) dst->src[0]->ne[1], "width");
+            ggml_cuda_sj_kvarn_lowbits_gqa12_width(ctx, dst, bits_k, bits_v, rot);
+            return;
+        }
         ggml_cuda_sj_kvarn_lowbits_width<bits_k,bits_v,rot>(ctx,dst);
     } else {
+        if (gqa == 12) {
+            sj_kvarn_gqa12_note(bits_k, bits_v, (int) dst->src[0]->ne[1], "tile");
+            if (dst->src[0]->ne[1] >= 16) {
+                ggml_cuda_sj_kvarn_lowbits_gqa12_tile16x4(ctx, dst, bits_k, bits_v, rot);
+                return;
+            }
+        }
         ggml_cuda_lowbits_prefill_case<256,256,8,8,bits_k,bits_v,rot>(ctx,dst);
     }
 }
