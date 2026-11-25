@@ -496,6 +496,7 @@ endif()
 llama_build(test-fusion.cpp)
 
 llama_build_and_test(test-chat-peg-parser.cpp peg-parser/simple-tokenize.cpp  LABEL behavior)
+llama_build_and_test(test-tool-args-repair.cpp WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}) # LLAMA_TOOL_ARGS_REPAIR: cut-off tool-call arguments
 llama_build_and_test(test-jinja.cpp  LABEL behavior)
 llama_test(test-jinja  NAME test-jinja-py  ARGS -py  LABEL "python behavior")
 llama_test_cmd(python3

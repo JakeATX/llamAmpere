@@ -72,6 +72,8 @@ add_library(${TARGET}
     chat-tts-norm.h
     chat.cpp
     chat.h
+    tool-args-repair.cpp
+    tool-args-repair.h
     common.cpp
     common.h
     console.cpp
