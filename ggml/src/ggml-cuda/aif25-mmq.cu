@@ -7,6 +7,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 
 // GGML_CUDA_AIF_MMQ_FAST=1 (default 0, opt-in until gated): magic2::mmq_fast in place of magic2::mmq
@@ -17,6 +18,14 @@ static bool aif_mmq_fast() {
         return e && *e && atoi(e) != 0;
     }();
     return v;
+}
+
+// one line on the first launch that takes the opt-in kernel (proof the arm is engaged in a gate log)
+static void aif_mmq_fast_note(bool use_fast, int n) {
+    static std::atomic<bool> said{false};
+    if (use_fast && !said.exchange(true)) {
+        fprintf(stderr, "[aif-mmq-fast] first launch: N=%d\n", n);
+    }
 }
 
 template <int XSH, int B = 5, int V = 2, uint32_t C = AIF25_MUL, bool ROW_SCALE = false, int SCALE_CHUNKS = 5>
@@ -35,7 +44,8 @@ static bool aif25_mmq_launch(int tile, int strips, const uint8_t * w, const int8
         return false;
     }
     const dim3 grid((unsigned) ((M/16 + strips - 1)/strips), (unsigned) gy);
-    const bool use_fast = aif_mmq_fast() && (((uintptr_t) w & 15) == 0);
+    const bool use_fast = aif_mmq_fast() && (((uintptr_t) w & 15) == 0) && (((uintptr_t) q & 7) == 0);
+    aif_mmq_fast_note(use_fast, (int) N);
 #define AIF25_MMQ_LAUNCH(NB, S) \
     do { \
         if (use_fast) { \
@@ -64,7 +74,8 @@ static bool aif25_narrow_launch(const uint8_t * w, const int8_t * q, const float
     }
     const dim3 grid((unsigned) (M/16), 1);
     const int nb = (int) ((N + 7)/8);
-    const bool use_fast = aif_mmq_fast() && (((uintptr_t) w & 15) == 0);
+    const bool use_fast = aif_mmq_fast() && (((uintptr_t) w & 15) == 0) && (((uintptr_t) q & 7) == 0);
+    aif_mmq_fast_note(use_fast, (int) N);
 #define AIF25_NARROW_LAUNCH(NB) \
     do { \
         if (use_fast) { \

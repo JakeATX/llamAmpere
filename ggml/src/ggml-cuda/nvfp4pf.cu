@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <climits>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
@@ -140,6 +141,12 @@ bool ggml_cuda_nvfp4pf_try_mode(ggml_backend_cuda_context & ctx, const ggml_tens
         }
     }
     CUDA_CHECK(cudaGetLastError());
+    if (n_tok < 512) {   // only reachable with GGML_CUDA_NVFP4PF_MIN_T below the default 512: one line as engagement proof
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true)) {
+            fprintf(stderr, "[nvfp4pf-min-t] first launch below 512 tokens: T=%lld\n", (long long) n_tok);
+        }
+    }
     return true;
 }
 

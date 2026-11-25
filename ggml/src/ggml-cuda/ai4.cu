@@ -2264,8 +2264,15 @@ static void ai4_mm_id_kernels(const uint8_t * W, const int8_t * q, const float *
         ai23_launch_id_gemm<128, LAY, XSH>(W, q, s, Y, M, K, stream, idm, max_tiles);
     } else {
         if constexpr (LAY == ai4k::LAY_AIT4_U || LAY == ai4k::LAY_AIT3_U) {
-            const bool use_lowreg = (LAY == ai4k::LAY_AIT4_U) ? ai4_lowreg_id(n_tok) : ai3_lowreg_id(n_tok);
+            // AIT3_U: an explicit GGML_CUDA_AI23_ID_BN wins here too (same rule as the host tile choice below)
+            const bool use_lowreg = (LAY == ai4k::LAY_AIT4_U) ? ai4_lowreg_id(n_tok) : (ai23_id_bn() == 0 && ai3_lowreg_id(n_tok));
             if (sms && use_lowreg) {
+                if constexpr (LAY == ai4k::LAY_AIT3_U) {
+                    static std::atomic<bool> said{false};
+                    if (!said.exchange(true)) {
+                        fprintf(stderr, "[ai3-lowreg-id] first launch: tokens=%d M=%d K=%d\n", n_tok, M, K);
+                    }
+                }
                 ai4_turbo::launch_gemm_s8_lowreg<LAY, XSH, true>(W, q, s, Y, M, M, 0, K, stream, idm, max_tiles, sms);
                 return;
             }
@@ -3966,6 +3973,12 @@ void ggml_cuda_mul_mat_aif25(ggml_backend_cuda_context & ctx, const ggml_tensor 
     // [KAIMULTI] the narrow kernel obeys the same kill switches (GGML_CUDA_AIF25_MMQ=0, GGML_CUDA_AIF_RS_MMQ=0) plus its own
     const bool mmq_ok = (!row_scale || aif_rs_mmq()) && tile > 0;
     const bool wide = mmq_ok && N >= aif25_mmq_min();
+    if (wide && N < 64) {   // only reachable with GGML_CUDA_AIF25_MMQ_MIN below the default 64: one line as engagement proof
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true)) {
+            fprintf(stderr, "[aif-mmq-min] first wide prompt launch below 64 tokens: N=%d\n", (int) N);
+        }
+    }
     // [OPT10] GGML_CUDA_AIF_ASYNC=1 (default off): the verify-width tile and the mmv tiling of the widths between 8 and
     // the prompt threshold take the cp.async kernel of aif-async-mmv.cu (bit-identical to mmv; also covered by
     // GGML_CUDA_AIF25_MMQ_CHECK). The mmq kill switches (GGML_CUDA_AIF25_MMQ=0, GGML_CUDA_AIF_RS_MMQ=0) still give mmv.
