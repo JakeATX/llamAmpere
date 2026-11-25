@@ -511,6 +511,7 @@ void quantize_row_q8_K(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, i
     const __m256 absmask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
     const __m256i cap = _mm256_set1_epi32(127);
     const __m256i ones16 = _mm256_set1_epi16(1);
+    const int nofma = ggml_q8k_nofma();
     for (int64_t i = 0; i < nb; i++, x += QK_K) {
         __m256 vmax = _mm256_setzero_ps();
         for (int j = 0; j < QK_K; j += 8) {
@@ -537,6 +538,21 @@ void quantize_row_q8_K(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, i
         }
         const float iscale = -127.f/max;
         const __m256 viscale = _mm256_set1_ps(iscale);
+        if (nofma) {
+            // GGML_Q8K_NOFMA=1: float multiply, then round to nearest even (matches the ref's no-FMA branch).
+            for (int j = 0; j < QK_K; j += 32) {
+                __m256i qi[4];
+                for (int n = 0; n < 4; ++n) {
+                    const __m256 xv = _mm256_loadu_ps(x + j + 8*n);
+                    const __m256 rounded = _mm256_round_ps(_mm256_mul_ps(viscale, xv), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+                    qi[n] = _mm256_min_epi32(_mm256_cvttps_epi32(rounded), cap);
+                }
+                const __m256i p01 = _mm256_packs_epi32(qi[0], qi[1]);
+                const __m256i p23 = _mm256_packs_epi32(qi[2], qi[3]);
+                const __m256i b = _mm256_permutevar8x32_epi32(_mm256_packs_epi16(p01, p23), _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7));
+                _mm256_storeu_si256((__m256i *)(y[i].qs + j), b);
+            }
+        } else {
         const __m256 vmagic = _mm256_set1_ps(12582912.f);
         const __m256i vmask = _mm256_set1_epi32(0x007fffff);
         const __m256i vbias = _mm256_set1_epi32(0x00400000);
@@ -556,6 +572,7 @@ void quantize_row_q8_K(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, i
             const __m256i p23 = _mm256_packs_epi32(i2, i3);
             const __m256i b = _mm256_permutevar8x32_epi32(_mm256_packs_epi16(p01, p23), _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7));
             _mm256_storeu_si256((__m256i *)(y[i].qs + j), b);
+        }
         }
         for (int j = 0; j < QK_K/16; ++j) {
             const __m256i w = _mm256_madd_epi16(_mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(y[i].qs + j*16))), ones16);

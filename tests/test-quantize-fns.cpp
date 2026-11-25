@@ -587,6 +587,20 @@ static int test_q8_K_quantizer_matches_ref(bool verbose) {
             }
         }
     }
+    // Half-integers and their neighbors: with GGML_Q8K_NOFMA=1 the CPU and ref bytes must agree on any compiler.
+    for (int sign : {-1, 1}) {
+        if (!ggml_q8k_nofma()) break;
+        std::vector<float> t(QK_K, 0.0f);
+        std::vector<block_q8_K> ta(1), tb(1);
+        t[0] = -127.0f;
+        for (int i = 1; i < QK_K; ++i) {
+            const float tie = sign*(float(i % 120) + 0.5f);
+            t[i] = i % 3 == 0 ? tie : std::nextafter(tie, i % 3 == 1 ? INFINITY : -INFINITY);
+        }
+        quantize_row_q8_K_ref(t.data(), ta.data(), t.size());
+        cpu->from_float(t.data(), tb.data(), t.size());
+        if (memcmp(ta.data(), tb.data(), sizeof(block_q8_K)) != 0) failed = 1;
+    }
     if (failed || verbose) {
         printf(" q8_K input quantizer vs reference:     %s\n", RESULT_STR[failed]);
     }
