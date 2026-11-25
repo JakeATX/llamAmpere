@@ -46,6 +46,7 @@
 #include "fattn-mma-f16.cuh" // fattn_sj_kvarn_u32_as_half2
 #include "mma.cuh"
 #include "fattn-sjkvarn-rot.cuh"
+#include "sjkvarn-compact-imma.cuh"
 #include "ggml-inksj.h" // GGML_INKSJ_DESC_FLAGS, GGML_INKSJ_FAR_END_SHIFT (INKKV far visible end)
 #include "fattn-sjkvarn-fast.cuh"
 
@@ -2273,6 +2274,12 @@ inline void ggml_cuda_flash_attn_ext_sj_kvarn_stream_impl(ggml_backend_cuda_cont
         return;
     }
     GGML_ASSERT(NT >= 1 && NT <= 8);
+    if constexpr (!turbo4_body) {
+        if (!stable && ggml_cuda_fattn_sj_live_records == nullptr && !strip_res && lsa_blk == 0 &&
+                ggml_cuda_fattn_sj_kvarn_compact_imma_try(ctx, dst, rot)) {
+            return;
+        }
+    }
     if (stable) {
         if (NT == 5) {
             ggml_cuda_fattn_sj_kvarn_q5g6_off("the GGML_SJKVARN_DIRECT_STABLE launch");
