@@ -33,6 +33,14 @@ static void nvfp4pf_launch_mm(const char * w, int64_t stride_blk, const int8_t *
     k_nvfp4pf_mm<KF, BN><<<dim3((M + 63)/64, max_tiles), 256, smem, stream>>>(w, stride_blk, xq, xs, y, M, M, K, map, s_exp, 1.0f);
 }
 
+static bool nvfp4pf_split_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_NVFP4PF_SPLIT");
+        return e && atoi(e) != 0;
+    }();
+    return on;
+}
+
 bool ggml_cuda_nvfp4pf_try_mode(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
         const ggml_tensor * ids, ggml_tensor * dst, const ggml_tensor * s_exp, int nk_override) {
     const int KF = ggml_cuda_nvfp4pf_mode();
@@ -49,8 +57,10 @@ bool ggml_cuda_nvfp4pf_try_mode(ggml_backend_cuda_context & ctx, const ggml_tens
             dst->ne[2] != n_tok || src1->nb[0] != sizeof(float) || dst->nb[0] != sizeof(float)) {
         return false;
     }
+    const bool use_nk = nk_override > 0 || (nk_override < 0 && ggml_cuda_nk_pf_mm_enabled());
+    const bool k_ok = (K % 128 == 0) || (nvfp4pf_split_enabled() && use_nk && K >= 128 && K % 64 == 0);
     if (src0->type != GGML_TYPE_NVFP4 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32 ||
-            K % 128 != 0 || M % 16 != 0 || K > INT_MAX || M > INT_MAX || n_expert <= 0 || n_expert > NVFP4PF_MAX_EXPERTS ||
+            !k_ok || M % 16 != 0 || K > INT_MAX || M > INT_MAX || n_expert <= 0 || n_expert > NVFP4PF_MAX_EXPERTS ||
             n_tok < 512 || n_tok > INT_MAX || src0->ne[3] != 1 || src1->ne[2] != n_tok || src1->ne[3] != 1 || ids->ne[2] != 1 ||
             ids->ne[3] != 1) {
         return false;
@@ -101,7 +111,6 @@ bool ggml_cuda_nvfp4pf_try_mode(ggml_backend_cuda_context & ctx, const ggml_tens
         (int) n_expert, bn, max_tiles, work.get(), y, (int) M);
     CUDA_CHECK(cudaGetLastError());
     const nvfp4pf_map map = nvfp4pf_map_of(work.get(), (int) n_expert, n_pairs, src0->nb[2]);
-    const bool use_nk = nk_override > 0 || (nk_override < 0 && ggml_cuda_nk_pf_mm_enabled());
     const dim3 gq((unsigned) ((K/KF + 3)/4), (unsigned) n_rows);
     if (!pre) {
         if (KF == 64) {
@@ -148,7 +157,8 @@ double ggml_cuda_nvfp4pf_bench_kern(ggml_backend_cuda_context & ctx, const ggml_
     }
     const int64_t K = src0->ne[0], M = src0->ne[1], n_expert = src0->ne[2];
     const int64_t ne11 = src1->ne[1], n_used = ids->ne[0], n_tok = ids->ne[1];
-    if (K <= 0 || M <= 0 || K % 128 != 0 || M % 16 != 0 || n_expert <= 0 || n_expert > NVFP4PF_MAX_EXPERTS || n_tok < 512) {
+    const bool k_ok = (K % 128 == 0) || (nvfp4pf_split_enabled() && use_nk > 0 && K >= 128 && K % 64 == 0);
+    if (K <= 0 || M <= 0 || !k_ok || M % 16 != 0 || n_expert <= 0 || n_expert > NVFP4PF_MAX_EXPERTS || n_tok < 512) {
         return -1.0;
     }
     const int64_t n_rows = ne11 * n_tok, n_pairs = n_used * n_tok;
