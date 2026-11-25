@@ -462,6 +462,59 @@ int main(int argc, char ** argv) {
                         fails += !(sk && sh8);
                     }
 #endif
+                    {
+                        // CPUPF (GGML_MOE_AI_HOST_PF): prefetch on (64 B, 2048 B, 64 KiB distances) == off, bit for bit, for the
+                        // f32 slab kernel (default path), the q8 kernel, and (AVX2 + r8_ok) the R8 keep and hit kernels
+                        bool spf = true;
+                        const int dists[3] = { 64, 2048, 65536 };
+                        std::vector<float> f0((size_t) nt * M), f1((size_t) nt * M), q0((size_t) nt * M), q1((size_t) nt * M);
+                        auto run_pf = [&](std::vector<float> & of, std::vector<float> & oq8, int pf) {
+                            float * opf[8];
+                            float * opq[8];
+                            for (int64_t a = 0; a < M; a += AI4_TR) {
+                                for (int t = 0; t < nt; ++t) { opf[t] = of.data() + t * M + a; opq[t] = oq8.data() + t * M + a; }
+                                moe_ai::slab_rows((const char *) w.data(), row_bytes, k, C, a, a + AI4_TR, K, nt, yp, opf, -1, pf);
+                                moe_ai::slab_rows_q8((const char *) w.data(), row_bytes, k, C, a, a + AI4_TR, K, nt, qp, opq, false, -1, -1, pf);
+                            }
+                        };
+                        run_pf(f0, q0, 0);
+                        for (int di = 0; di < 3; ++di) {
+                            run_pf(f1, q1, dists[di]);
+                            spf = spf && memcmp(f0.data(), f1.data(), f0.size() * sizeof(float)) == 0 &&
+                                         memcmp(q0.data(), q1.data(), q0.size() * sizeof(float)) == 0;
+                        }
+#if defined(__AVX2__) && defined(__FMA__)
+                        if (moe_ai::r8_ok(k, C, M, K)) {
+                            std::vector<uint8_t> s0(moe_ai::r8_slot_bytes(M, K) + 64, 0), s1(s0.size(), 0);
+                            uint8_t * R0 = s0.data() + (64 - (uintptr_t) s0.data() % 64) % 64;
+                            uint8_t * R1 = s1.data() + (64 - (uintptr_t) s1.data() % 64) % 64;
+                            const size_t sb = moe_ai::r8_slot_bytes(M, K);
+                            for (int di = 0; di < 3; ++di) {
+                                std::fill(s0.begin(), s0.end(), 0);
+                                std::fill(s1.begin(), s1.end(), 0);
+                                float * opa[8];
+                                float * opb[8];
+                                for (int pass = 0; pass < 2; ++pass) {   // pass 0 = keep (miss), pass 1 = hit
+                                    for (int64_t a = 0; a < M; a += AI4_TR) {
+                                        for (int t = 0; t < nt; ++t) { opa[t] = f0.data() + t * M + a; opb[t] = f1.data() + t * M + a; }
+                                        if (pass == 0) {
+                                            moe_ai::slab_rows_q8_keep_pf((const char *) w.data(), row_bytes, k, C, a, M, K, nt, qp, opa, R0, 0);
+                                            moe_ai::slab_rows_q8_keep_pf((const char *) w.data(), row_bytes, k, C, a, M, K, nt, qp, opb, R1, dists[di]);
+                                        } else {
+                                            moe_ai::slab_rows_r8_pf(R0, a, M, K, nt, qp, opa, 0);
+                                            moe_ai::slab_rows_r8_pf(R1, a, M, K, nt, qp, opb, dists[di]);
+                                        }
+                                    }
+                                    spf = spf && memcmp(f0.data(), f1.data(), f0.size() * sizeof(float)) == 0;
+                                }
+                                spf = spf && memcmp(R0, R1, sb) == 0;
+                            }
+                        }
+#endif
+                        printf("%-8s K=%5lld M=%5lld nt=%d  CPUPF prefetch on == off (f32, q8, r8 keep/hit): %s\n",
+                               ggml_type_name(type), (long long) K, (long long) M, nt, spf ? "bit-identical OK" : "DIFFERENT FAIL");
+                        fails += !spf;
+                    }
                     float sc = 0.0f, eabs = 0.0f, erel = 0.0f;
                     for (size_t i = 0; i < ref.size(); ++i) { sc = std::max(sc, std::fabs(ref[i])); }
                     for (size_t i = 0; i < ref.size(); ++i) {
