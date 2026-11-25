@@ -3,16 +3,15 @@
 #include "common.cuh"
 
 // [INKGQA-4] GGML_CUDA_INKGQA_DIRECT=1 (default OFF; acts only with GGML_CUDA_INKGQA_FAR=1): full-visit prefill of the
-// packed D128 SJ-KVaRN route (inksjd128.cu) without the f16 expand scratch. Today that route expands every packed
-// head's 4/4 K/V rows over the whole n_kv to f16 (k_ink_sj_d128_expand: decode, rotate back, split into the two
-// 128-wide KV heads), and the attention kernel reads the scratch again. The direct form decodes a key tile from its
-// 4/4 records straight into the attention kernel's shared-memory tile, so the scratch write + read (about
-// n_kv * 1 KiB per packed head per ubatch) and its reserve go away. Same decode, same rotation: results equal the
-// expand route with the same attention kernel.
+// packed D128 SJ-KVaRN route (inksjd128.cu) without the f16 expand launch or pool K/V scratch. Without the flag that
+// route expands every packed head's 4/4 K/V rows over the whole n_kv to f16 (k_ink_sj_d128_expand: decode, rotate back,
+// split into the two 128-wide KV heads), and the attention kernel reads the scratch again. The direct form decodes each
+// 32-key tile from its 4/4 records straight into the attention kernel's shared-memory tile, skipping the expand write
+// and read (about n_kv * 1 KiB per packed head per ubatch) and the pool K/V allocation. Same decode, same rotation,
+// same head grouping and key split: results are bit-identical to the expand route with inkgqa_fa.
 //
-// This file is the host side: the job the packed route hands over and the dispatch hook. The tile-loader kernel is
-// not in the tree yet, so ggml_cuda_inkgqa_direct_supported() declines every shape and the expand route runs (the
-// flag changes nothing until the kernel lands).
+// This header defines the job contract between inksjd128.cu and inkgqa-direct.cu (implemented by inkgqa_direct_fa).
+// Unsupported shapes are declined by ggml_cuda_inkgqa_direct_supported() and keep the expand route.
 
 struct ink_gqa_direct_job {
     // packed 4/4 SJ-KVaRN source, as k_ink_sj_d128_expand reads it (fattn_sj_kvarn_make_ctx(body, desc, head, 256, 4, 4, ..))

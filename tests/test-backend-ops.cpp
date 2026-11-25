@@ -24300,66 +24300,80 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(t);
     }
     // [INKGQA-4] Direct 4/4 tile loader coverage (GGML_CUDA_INKGQA_FAR=1 + GGML_CUDA_INKGQA_DIRECT in {0, 1}):
-    // broadcast-mask sinks (exercising job.sinks != nullptr in direct), n_q 4096 (mode 0 lse/sinks + mode 10 decline
-    // check, mask_bits on/off), and one n_kv 32,768 body-heavy case. Run with GGML_TEST_DUMP_HASH=1 to diff 0 vs 1.
+    // covers every shape inksjd128.cu + inkgqa-direct.cu accept: n_q 128/160/170/257/1024/4096 (exact, odd rb32,
+    // ragged tail, split=1 and split>1), packed heads P 1/2/3/4 (+ g=2 and mode=10 decline parity), all three ring
+    // staging types (F16, Q8_0, TQ6_0) and f16_sink off/on, all four (lse, sinks) combinations, F16 and packed far
+    // masks (including row_mask non-zero biases and far_gap dead tiles), mixed-tile S=144 (same_g=false fallback),
+    // min n_kv=256 (S=0), group_size=256, and every head-grouping regime (G=4 at 32K, G=3 uneven 3+1 at 81,920,
+    // G=2 at 102,400, G=1 at 131,328). Run with GGML_TEST_DUMP_HASH=1 to diff flag 0 vs 1.
     {
         const char * far_env = getenv("GGML_CUDA_INKGQA_FAR");
         const char * dir_env = getenv("GGML_CUDA_INKGQA_DIRECT");
         if ((far_env && *far_env && atoi(far_env) != 0) || dir_env != nullptr) {
+            auto add_d128 = [&](int64_t n_q, int64_t nh, int64_t hkv, int64_t n_groups, int64_t n_ring,
+                    bool lse_out, bool sinks_only, bool mb,
+                    ggml_type st = GGML_TYPE_TQ6_0, int64_t S = 128, bool f16_sink = true,
+                    int mode = 0, bool row_mask = false, int64_t far_gap = 0, int64_t group_size = 128) {
+                auto * t = new test_flash_attn_ext_sj_kvarn(n_q, nh, hkv, n_groups, n_ring, row_mask, false,
+                        st, S, f16_sink, GGML_TYPE_F32, 4, 4, 1, 0, mode, 0, 0, group_size);
+                t->inksj      = true;
+                t->d128       = true;
+                t->mask_bits  = mb;
+                t->lse_out    = lse_out;
+                t->sinks_only = sinks_only;
+                t->far_gap    = far_gap;
+                test_cases.emplace_back(t);
+            };
+            // Broadcast-mask sinks across base widths (128, 257, 1024), F16 and packed masks
             for (int64_t n_q : {128, 257, 1024}) {
                 for (bool mb : {false, true}) {
-                    auto * t = new test_flash_attn_ext_sj_kvarn(n_q, 24, 4, 7, 1100, false, false, GGML_TYPE_TQ6_0, 128, true,
-                            GGML_TYPE_F32, 4, 4, 1, 0, 0);
-                    t->inksj = true;
-                    t->d128 = true;
-                    t->mask_bits = mb;
-                    t->sinks_only = true;
-                    test_cases.emplace_back(t);
+                    add_d128(n_q, 24, 4, 7, 1100, false, true, mb);
                 }
             }
-            for (int mode : {0, 10}) {
-                auto * t = new test_flash_attn_ext_sj_kvarn(4096, 24, 4, 7, 4100, false, false, GGML_TYPE_TQ6_0, 128, true,
-                        GGML_TYPE_F32, 4, 4, 1, 0, mode);
-                t->inksj = true;
-                t->d128 = true;
-                t->lse_out = mode == 0;
-                t->sinks_only = mode == 10;
-                test_cases.emplace_back(t);
-            }
+            // Ceiling ubatch n_q = 4096 (split=1): mode 0 lse/sinks (F16 + packed) and mode 10 decline parity
+            add_d128(4096, 24, 4, 7, 4100, true,  false, false, GGML_TYPE_TQ6_0, 128, true,  0);
+            add_d128(4096, 24, 4, 7, 4100, false, true,  false, GGML_TYPE_TQ6_0, 128, true, 10);
+            add_d128(4096, 24, 4, 7, 4100, true,  false, true);
+            add_d128(4096, 24, 4, 7, 4100, false, true,  false);
+            add_d128(4096, 24, 4, 7, 4100, false, true,  true);
+            // Plain O (neither LSE nor sinks), odd rb32 (160), odd rb32 + ragged tail (170), and combined LSE + sinks
             for (bool mb : {false, true}) {
-                if (mb) {
-                    auto * tl = new test_flash_attn_ext_sj_kvarn(4096, 24, 4, 7, 4100, false, false, GGML_TYPE_TQ6_0, 128, true,
-                            GGML_TYPE_F32, 4, 4, 1, 0, 0);
-                    tl->inksj = true;
-                    tl->d128 = true;
-                    tl->mask_bits = true;
-                    tl->lse_out = true;
-                    test_cases.emplace_back(tl);
-                }
-                auto * ts = new test_flash_attn_ext_sj_kvarn(4096, 24, 4, 7, 4100, false, false, GGML_TYPE_TQ6_0, 128, true,
-                        GGML_TYPE_F32, 4, 4, 1, 0, 0);
-                ts->inksj = true;
-                ts->d128 = true;
-                ts->mask_bits = mb;
-                ts->sinks_only = true;
-                test_cases.emplace_back(ts);
+                add_d128(128, 24, 4, 7, 1100, false, false, mb);
             }
-            // Body-heavy n_kv = 32,768 (128 sink + 246 * 128 body + 1100 ring = 32,716 -> n_kv_pad = 32,768)
+            add_d128(160, 24, 4, 7, 1100, true, false, true);
+            add_d128(170, 24, 4, 7, 1100, true, true,  false);
+            add_d128(257, 24, 4, 7, 1100, true, true,  true);
+            // All accepted ring staging types (F16, Q8_0, TQ6_0) and f16_sink off/on
+            add_d128(128, 24, 4, 7, 1100, true, false, false, GGML_TYPE_F16,   128, false);
+            add_d128(128, 24, 4, 7, 1100, true, false, false, GGML_TYPE_Q8_0,  128, false);
+            add_d128(128, 24, 4, 7, 1100, true, false, false, GGML_TYPE_Q8_0,  128, true);
+            add_d128(128, 24, 4, 7, 1100, true, false, false, GGML_TYPE_TQ6_0, 128, false);
+            // Packed head counts P = 1, 2, 3 (g = 3) plus g = 2 decline parity
+            add_d128(257,  6, 1, 7, 1100, true, false, true);
+            add_d128(257, 12, 2, 7, 1100, true, false, false);
+            add_d128(257, 18, 3, 7, 1100, true, true,  true);
+            add_d128(257, 16, 4, 7, 1100, true, false, false);
+            // Mask patterns & cache boundaries: non-zero F16 bias (row_mask), far_gap dead tiles, mixed 32-key tiles
+            // (S=144: sink+body, rec0+rec1 same_g=false, body+ring), min n_kv=256 (S=0, split=1), and group_size=256
+            add_d128(257, 24, 4, 7, 1100, true, false, false, GGML_TYPE_TQ6_0, 128, true,  0, true);
+            add_d128(257, 24, 4, 7, 1100, true, false, true,  GGML_TYPE_TQ6_0, 128, true,  0, false,  300);
+            add_d128(257, 24, 4, 7, 1100, true, true,  true,  GGML_TYPE_TQ6_0, 128, true,  0, false, 1500);
+            add_d128(257, 24, 4, 7, 1100, true, false, false, GGML_TYPE_TQ6_0, 144, true);
+            add_d128(128, 24, 4, 1,  128, true, false, true,  GGML_TYPE_TQ6_0,   0, false);
+            add_d128(128, 24, 4, 4, 1100, true, false, false, GGML_TYPE_TQ6_0, 128, true,  0, false, 0, 256);
+            // Head-grouping & split regimes on P = 4:
+            //   n_kv =  32,768 -> G = 4 (single group of 4)
+            //   n_kv =  81,920 -> G = 3 (uneven 3+1 groups with distinct splits: 9 vs 16 at T=257)
+            //   n_kv = 102,400 -> G = 2 (2+2 groups)
+            //   n_kv = 131,328 -> G = 1 (1+1+1+1 groups, head0 = 0..3)
             for (bool mb : {false, true}) {
-                auto * tb = new test_flash_attn_ext_sj_kvarn(1024, 24, 4, 246, 1100, false, false, GGML_TYPE_TQ6_0, 128, true,
-                        GGML_TYPE_F32, 4, 4, 1, 0, 0);
-                tb->inksj = true;
-                tb->d128 = true;
-                tb->mask_bits = mb;
-                tb->lse_out = true;
-                test_cases.emplace_back(tb);
+                add_d128(1024, 24, 4, 246, 1100, true, false, mb);
             }
-            auto * tbs = new test_flash_attn_ext_sj_kvarn(1024, 24, 4, 246, 1100, false, false, GGML_TYPE_TQ6_0, 128, true,
-                    GGML_TYPE_F32, 4, 4, 1, 0, 0);
-            tbs->inksj = true;
-            tbs->d128 = true;
-            tbs->sinks_only = true;
-            test_cases.emplace_back(tbs);
+            add_d128(1024, 24, 4,  246, 1100, false, true,  false);
+            add_d128( 257, 24, 4,  630, 1100, true,  false, true);
+            add_d128( 257, 24, 4,  630, 1100, false, true,  false);
+            add_d128( 257, 24, 4,  790, 1100, true,  false, true);
+            add_d128( 128, 24, 4, 1016, 1100, true,  false, true);
         }
     }
     // INKKV far visible end (ggml-inksj.h): the far mask hides the last far_gap positions of every row, the desc says so

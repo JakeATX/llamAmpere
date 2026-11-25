@@ -284,45 +284,53 @@ bool ggml_cuda_ink_sj_d128_try(ggml_backend_cuda_context & ctx, ggml_tensor * ds
         ggml_backend_buffer_get_alloc_size(dst->buffer, dst) : 0;
     const size_t avail_r  = alloc > offset ? alloc - offset : 0;
     const size_t pool_cap = size_t(256) << 20;
-    // [INKGQA-4] GGML_CUDA_INKGQA_DIRECT=1 (with _FAR, default off): the attention kernel decodes its key tiles from
-    // the 4/4 records itself, so there is no expand and no K/V scratch (inkgqa-direct.cuh; false until its kernel lands)
-    const bool direct = ggml_cuda_inkgqa_direct_enabled() && ggml_cuda_inkgqa_far_enabled() &&
+    // [INKGQA-4] GGML_CUDA_INKGQA_DIRECT=1 (with _FAR, default off): inkgqa-direct.cu decodes each key tile straight
+    // from the 4/4 records, skipping k_ink_sj_d128_expand and pool K/V scratch. Group size G still matches the expand
+    // route (same avail_r / pool_cap logic) so each group gets the exact same key split as inkgqa_fa.
+    const bool direct_shape_ok = P <= 32767 &&
+        (reinterpret_cast<uintptr_t>(body) & 15) == 0 &&
+        (!snk || (ggml_is_contiguous(snk) && ggml_nelements(snk) == n_head)) &&
+        (mpk ? (mask->nb[0] == sizeof(uint32_t) && mask->nb[1] % sizeof(uint32_t) == 0)
+             : (mask->nb[0] == sizeof(half)     && mask->nb[1] % sizeof(half)     == 0));
+    const bool direct = ggml_cuda_inkgqa_direct_enabled() && ggml_cuda_inkgqa_far_enabled() && direct_shape_ok &&
         ggml_cuda_inkgqa_direct_supported(ctx.device, g, T, n_kv, mpk, lse != nullptr, snk != nullptr);
-    const bool reserved = !direct && avail_r >= kv_head_bytes;
+    const bool reserved_ref = avail_r >= kv_head_bytes;
     const size_t qu_bytes = GGML_PAD((size_t) n_head*T*128*sizeof(float), 128);
-    bool try_i8qk = !direct && ggml_cuda_fattn_i8qk_enabled() && ggml_cuda_fattn_i8qk_f16_enabled() &&
+    bool try_i8qk_ref = ggml_cuda_fattn_i8qk_enabled() && ggml_cuda_fattn_i8qk_f16_enabled() &&
         T >= ggml_cuda_fattn_i8qk_min_q() && ((!snk && !lse) || ggml_cuda_fattn_i8qk_ext_enabled());
     // the pool part (Q, the group's output and LSE, K/V unless reserved, and i8qk Kq when enabled) stays within pool_cap:
     // shrink the group if needed, or fall back to f16 if even G=1 with Kq would exceed pool_cap
-    auto pool_bytes = [&](int G_, bool with_i8qk) {
+    auto pool_bytes_for = [&](int G_, bool no_kv, bool with_i8qk) {
         const size_t Hg_ = (size_t) 2*g*G_;
         return qu_bytes + GGML_PAD(Hg_*T*128*sizeof(float), 128) + (lse ? GGML_PAD(Hg_*T*sizeof(float), 128) : 0) +
-            (reserved || direct ? 0 : GGML_PAD((size_t) G_*kv_head_bytes, 128)) +
+            (no_kv ? 0 : GGML_PAD((size_t) G_*kv_head_bytes, 128)) +
             (with_i8qk ? GGML_PAD((size_t) G_*n_kv*256, 128) : 0);
     };
-    int G = direct ? P : (int) std::min<size_t>(P, reserved ? avail_r/kv_head_bytes : pool_cap/kv_head_bytes);
-    if (try_i8qk && G >= 1 && pool_bytes(1, true) > pool_cap) {
-        try_i8qk = false;
+    int G = (int) std::min<size_t>(P, reserved_ref ? avail_r/kv_head_bytes : pool_cap/kv_head_bytes);
+    if (try_i8qk_ref && G >= 1 && pool_bytes_for(1, reserved_ref, true) > pool_cap) {
+        try_i8qk_ref = false;
     }
-    while (G >= 1 && pool_bytes(G, try_i8qk) > pool_cap) {
+    while (G >= 1 && pool_bytes_for(G, reserved_ref, try_i8qk_ref) > pool_cap) {
         --G;
     }
     if (G < 1) {
         return false; // keep the VMM pool bounded: the generic route
     }
+    const bool reserved = !direct && reserved_ref;
+    const bool try_i8qk = !direct && try_i8qk_ref;
     const int Hg_max = 2*g*G;
     const size_t ou_bytes = GGML_PAD((size_t) Hg_max*T*128*sizeof(float), 128);
     const size_t lg_bytes = lse ? GGML_PAD((size_t) Hg_max*T*sizeof(float), 128) : 0;
     const size_t kv_bytes = reserved || direct ? 0 : GGML_PAD((size_t) G*kv_head_bytes, 128);
-    const size_t pool_need = pool_bytes(G, try_i8qk);
+    const size_t pool_need = pool_bytes_for(G, reserved || direct, try_i8qk);
     ggml_cuda_pool_alloc<char> pool(ctx.pool(), pool_need);
     float * Qu    = (float *) pool.get();
     float * Ou    = (float *) (pool.get() + qu_bytes);
     float * Lg    = lse ? (float *) (pool.get() + qu_bytes + ou_bytes) : nullptr;
     char  * kvp   = reserved ? (char *) dst->data + offset : pool.get() + qu_bytes + ou_bytes + lg_bytes;
     char  * kq_ws = try_i8qk ? (pool.get() + qu_bytes + ou_bytes + lg_bytes + kv_bytes) : nullptr;
-    half  * Ks    = (half *) kvp;
-    half  * Vs    = Ks + (size_t) G*n_kv*256;
+    half  * Ks    = direct ? nullptr : (half *) kvp;
+    half  * Vs    = direct ? nullptr : Ks + (size_t) G*n_kv*256;
 
     {
         const int64_t rows_q = (int64_t) T*n_head;

@@ -18,6 +18,7 @@
 #include "fattn-mma-f16.cuh"
 
 #include <algorithm>
+#include <atomic>
 #include <climits>
 #include <cstdint>
 #include <cstdlib>
@@ -901,7 +902,7 @@ bool ggml_cuda_inkgqa_direct_supported(const int device, const int g, const int 
 void ggml_cuda_inkgqa_direct_run(ggml_backend_cuda_context & ctx, const ink_gqa_direct_job & job) {
     GGML_ASSERT(ggml_cuda_inkgqa_direct_supported(ctx.device, job.g, job.T, job.n_kv,
             job.mask && ggml_flash_attn_ext_mask_packed(job.mask), job.lse != nullptr, job.sinks != nullptr));
-    GGML_ASSERT(job.n_packed >= 1 && job.n_packed <= 65535 && job.mask != nullptr);
+    GGML_ASSERT(job.n_packed >= 1 && job.n_packed <= 32767 && job.mask != nullptr);
     GGML_ASSERT(((uintptr_t) job.body & 15) == 0);
 
     cudaStream_t stream = ctx.stream();
@@ -957,21 +958,21 @@ void ggml_cuda_inkgqa_direct_run(ggml_backend_cuda_context & ctx, const ink_gqa_
         flags.get(), NT, tiles.get(), reinterpret_cast<int32_t *>(tiles.get() + (size_t) n_rb_ref * NT));
     CUDA_CHECK(cudaGetLastError());
 
-    // Match the expand route's reserved group size (256 MiB / (n_kv * 1 KiB)) so split counts agree bit-for-bit.
-    const size_t kv_head_bytes = (size_t) job.n_kv * 256 * 2 * sizeof(half);
-    const int G_eq = std::min(job.n_packed, (int) std::max<size_t>(1, (size_t(256) << 20) / kv_head_bytes));
-    const int Hkv_split = 2 * G_eq;
+    // job is one reference group (Gc = job.n_packed packed heads, Hkv = 2 * Gc 128-wide KV heads) from inksjd128.cu;
+    // compute split with the exact inkgqa.cu gq_run formula so partial sums and combine order are bit-identical.
+    const int Hkv = 2 * job.n_packed;
     int split = split_env > 0 ? split_env
-                              : (int) ((3 * nsm + (int64_t) Hkv_split * n_rb_ref - 1) / ((int64_t) Hkv_split * n_rb_ref));
+                              : (int) ((3 * nsm + (int64_t) Hkv * n_rb_ref - 1) / ((int64_t) Hkv * n_rb_ref));
     split = std::max(1, std::min({split, 16, std::max(1, NT / 8)}));
     p.split = split;
 
-    // Bound split partial scratch so direct pool usage stays <= expand route's pool usage.
+    // Size part_cap so the full reference group's partials fit (no tighter than inkgqa.cu's gq_run).
     int G_sub = job.n_packed;
     if (split > 1) {
-        const size_t part_cap = G_eq < job.n_packed ? (size_t(16) << 20) : (size_t(24) << 20);
         const size_t per_packed = (size_t) split * job.T * (2 * DGQ_G) * DGQ_D * sizeof(float);
-        G_sub = std::max(1, std::min(job.n_packed, (int) (part_cap / per_packed)));
+        const size_t ref_part_bytes = (size_t) job.n_packed * per_packed;
+        const size_t part_cap = std::max<size_t>(size_t(24) << 20, ref_part_bytes);
+        G_sub = (int) std::max<size_t>(1, std::min<size_t>(job.n_packed, part_cap / per_packed));
     }
 
     ggml_cuda_pool_alloc<float>  part_o(ctx.pool());
@@ -990,6 +991,7 @@ void ggml_cuda_inkgqa_direct_run(ggml_backend_cuda_context & ctx, const ink_gqa_
     }
 #endif
 
+    static std::atomic<uint64_t> direct_launches{0};
     for (int ph = 0; ph < job.n_packed; ph += G_sub) {
         const int Gc = std::min(G_sub, job.n_packed - ph);
         const int h_off = 2 * DGQ_G * ph;
@@ -1007,12 +1009,11 @@ void ggml_cuda_inkgqa_direct_run(ggml_backend_cuda_context & ctx, const ink_gqa_
             inkgqa_direct_combine<<<(unsigned) ((rows + 7) / 8), dim3(WARP_SIZE, 8), 0, stream>>>(p);
             CUDA_CHECK(cudaGetLastError());
         }
-    }
 
-    static bool logged = false;
-    if (!logged) {
-        logged = true;
-        GGML_LOG_WARN("[INKGQA] direct 4/4 tile loader ENGAGED (T %d, n_kv %d, packed heads %d, BM %d)\n",
-            job.T, job.n_kv, job.n_packed, DGQ_BM);
+        const uint64_t launches = direct_launches.fetch_add(1, std::memory_order_relaxed) + 1;
+        if ((launches & (launches - 1)) == 0) {
+            GGML_LOG_WARN("[INKGQA] direct 4/4 tile loader ENGAGED (launches %llu, T %d, n_kv %d, packed heads %d, split %d, BM %d)\n",
+                (unsigned long long) launches, job.T, job.n_kv, Gc, split, DGQ_BM);
+        }
     }
 }
