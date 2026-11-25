@@ -6266,10 +6266,11 @@ void ggml_compute_forward_clamp(
         case GGML_TYPE_I64:
         case GGML_TYPE_F64:
         case GGML_TYPE_COUNT:
-        default: // the fork's quantized types (AI*, AIF*, EXL3*): no clamp on them either
             {
                 GGML_ABORT("fatal error");
             }
+        default: // the fork's quantized types (AI*, AIF*, EXL3*): no-op, as before they were unlisted
+            break;
     }
 }
 
