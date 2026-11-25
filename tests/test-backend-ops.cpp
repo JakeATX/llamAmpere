@@ -15243,7 +15243,7 @@ struct test_flash_attn_ext_sj_kvarn : public test_case {
     const int data_case; // nonzero cases are CUDA differential checks over exceptional Q/K/V data
     const int compact_bound;
     unsigned init_epoch = 0; // changed device inputs at fixed captured pointers on replay
-    static constexpr int64_t D = 256;
+    const int64_t D;
     const int64_t G; // fork: record group size (ARG3 fill cases use 256)
     const int64_t cap;
     int64_t n_streams() const { return ns > 0 ? ns : 1; }
@@ -15291,6 +15291,9 @@ struct test_flash_attn_ext_sj_kvarn : public test_case {
         }
         if (G != 128) {
             result += ",group_size=" + std::to_string(G);
+        }
+        if (D != 256) {
+            result += ",D=" + std::to_string(D);
         }
         return result;
     }
@@ -15372,8 +15375,8 @@ struct test_flash_attn_ext_sj_kvarn : public test_case {
         return rot == 2 ? 0.0 : 5e-4;
     }
 
-    test_flash_attn_ext_sj_kvarn(int64_t n_q = 1, int64_t nh = 16, int64_t hkv = 2, int64_t n_groups = 3, int64_t n_ring = 300, bool row_mask = false, bool attn_options = false, ggml_type staging_type = GGML_TYPE_F16, int64_t S = 128, bool f16_sink = false, ggml_type body_type = GGML_TYPE_F32, int bits_k = 4, int bits_v = 4, int rot = 0, int ns = 0, int mask_mode = 0, int data_case = 0, int compact_bound = 0, int64_t group_size = 128)
-        : n_q(n_q), nh(nh), hkv(hkv), n_groups(n_groups), n_ring(n_ring), row_mask(row_mask), attn_options(attn_options), staging_type(staging_type), body_type(body_type), bits_k(bits_k), bits_v(bits_v), S(S), f16_sink(f16_sink), rot(rot), ns(ns), mask_mode(mask_mode), data_case(data_case), compact_bound(compact_bound), G(group_size),
+    test_flash_attn_ext_sj_kvarn(int64_t n_q = 1, int64_t nh = 16, int64_t hkv = 2, int64_t n_groups = 3, int64_t n_ring = 300, bool row_mask = false, bool attn_options = false, ggml_type staging_type = GGML_TYPE_F16, int64_t S = 128, bool f16_sink = false, ggml_type body_type = GGML_TYPE_F32, int bits_k = 4, int bits_v = 4, int rot = 0, int ns = 0, int mask_mode = 0, int data_case = 0, int compact_bound = 0, int64_t group_size = 128, int64_t head_dim = 256)
+        : n_q(n_q), nh(nh), hkv(hkv), n_groups(n_groups), n_ring(n_ring), row_mask(row_mask), attn_options(attn_options), staging_type(staging_type), body_type(body_type), bits_k(bits_k), bits_v(bits_v), S(S), f16_sink(f16_sink), rot(rot), ns(ns), mask_mode(mask_mode), data_case(data_case), compact_bound(compact_bound), D(head_dim), G(group_size),
           cap(std::max<int64_t>(1280, ((n_ring + G - 1)/G)*G)) {
         GGML_ASSERT(n_ring <= cap && n_ring - 37*(n_streams() - 1) >= n_q);
         GGML_ASSERT(mask_mode >= 0 && mask_mode <= 11);
@@ -16008,6 +16011,8 @@ struct test_flash_attn_ext : public test_case {
     int packed_mode = -1;
     std::vector<uint8_t> packed_vis;
     bool lse_out = false; // LSA compensation: the node also writes its row log-sum-exp (src[9]), appended to out
+    uint32_t row_groups = 0; // non-zero: set row-group hint (op_params[12], ggml_flash_attn_ext_set_row_groups)
+    int64_t kv_v = 0;        // > 0: override V->ne[1] (mismatched V length guard test)
 
     std::string op_desc(ggml_tensor * t) override {
         return lse_out ? "FLASH_ATTN_EXT" : ggml_op_desc(t); // lse_out: the output node is CONCAT(FA output, LSE)
@@ -16015,7 +16020,9 @@ struct test_flash_attn_ext : public test_case {
 
     std::string vars() override {
         return VARS_TO_STR17(hsk, hsv, nh, nr23, kv, nb, mask, sinks, max_bias, logit_softcap, prec, type_K, type_V, permute, kv_view, v_is_view_of_k, n_kv_max) +
-               (lse_out ? ",lse=1" : "") + (mask_heads != 1 ? ",mask_heads=" + std::to_string(mask_heads) : "");
+               (lse_out ? ",lse=1" : "") + (mask_heads != 1 ? ",mask_heads=" + std::to_string(mask_heads) : "") +
+               (row_groups != 0 ? ",row_groups=" + std::to_string(row_groups) : "") +
+               (kv_v > 0 ? ",kv_v=" + std::to_string(kv_v) : "");
     }
 
     double max_nmse_err() override {
@@ -16081,7 +16088,7 @@ struct test_flash_attn_ext : public test_case {
 
             v = ggml_view_4d(ctx, k, hsv_padded, kv, nh, nr23[1], k->nb[1], k->nb[2], k->nb[3], 0);
         } else {
-            v = create_permuted(type_V,        hsv_padded, kv, nh,         nr23[1], kv_view); // the V tensor is usually a view of the V cache
+            v = create_permuted(type_V,        hsv_padded, kv_v > 0 ? kv_v : kv, nh, nr23[1], kv_view); // the V tensor is usually a view of the V cache
         }
         ggml_set_name(v, "v");
 
@@ -16100,6 +16107,9 @@ struct test_flash_attn_ext : public test_case {
         ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f/sqrtf(hsk), max_bias, logit_softcap);
         ggml_flash_attn_ext_add_sinks(out, s);
         ggml_flash_attn_ext_set_n_kv_max(out, n_kv_max);
+        if (row_groups != 0) {
+            ggml_flash_attn_ext_set_row_groups(out, row_groups);
+        }
         ggml_prec_set_acc(out, prec);
         if (lse_out) {
             ggml_tensor * lse = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, q->ne[2], q->ne[1], q->ne[3]);
@@ -22451,6 +22461,50 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // [A2] Dense Q8_0 evict-hint matvec (GGML_CUDA_Q8TC_DB=1 / _DB_IA=1): K in {2304, 3072}, rows in {16, 17, 2304, 8600},
+    // T = 1..8, plus grouped members named blk.0.* so GGML_CUDA_Q8TC_M1=g selects mode 1 on grouped launches.
+    for (int64_t k : {2304, 3072}) {
+        for (int64_t m : {16, 17, 2304, 8600}) {
+            for (int64_t n = 1; n <= 8; ++n) {
+                test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}));
+            }
+        }
+    }
+    {
+        struct test_q8tc_group : public test_case {
+            const std::vector<int64_t> ms;
+            const int64_t k, n;
+            test_q8tc_group(std::vector<int64_t> ms, int64_t k, int64_t n) : ms(std::move(ms)), k(k), n(n) {}
+            std::string op_desc(ggml_tensor *) override { return "MUL_MAT"; }
+            double max_nmse_err() override { return 5e-4; }
+            size_t max_tensors() override { return 4 * ms.size() + 8; }
+            std::string vars() override {
+                std::string m;
+                for (int64_t v : ms) { m += (m.empty() ? "" : "+") + std::to_string(v); }
+                return "q8tc_group=1,type=q8_0,m=" + m + ",k=" + std::to_string(k) + ",n=" + std::to_string(n);
+            }
+            bool run_whole_graph() override { return true; }
+            ggml_tensor * build_graph(ggml_context * ctx) override {
+                ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+                std::vector<ggml_tensor *> ys;
+                for (size_t idx = 0; idx < ms.size(); ++idx) {
+                    ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, k, ms[idx]);
+                    ggml_format_name(w, "blk.0.q8g_%zu.weight", idx);
+                    ys.push_back(ggml_mul_mat(ctx, w, x));
+                }
+                ggml_tensor * out = ys.back();
+                for (int j = (int) ys.size() - 2; j >= 0; --j) {
+                    out = ggml_concat(ctx, ys[j], out, 0);
+                }
+                return out;
+            }
+        };
+        for (int64_t n = 1; n <= 8; ++n) {
+            test_cases.emplace_back(new test_q8tc_group({3072, 3072, 1024, 1024, 384, 24}, 2304, n));
+            test_cases.emplace_back(new test_q8tc_group({2304, 17}, 3072, n));
+        }
+    }
+
 #if 0
     {
         // Test paths in OpenCL
@@ -24234,6 +24288,64 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {2, 1}, 1024, 32, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 4, {2, 1}, 1024,  4, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
 
+    // [A1] Q8_0 / Q4_0 TC decode attention (GGML_CUDA_FATTN_Q8_TC=1): D=128, T=1..8 x g in {1,3,4} (R up to 32),
+    // partial KV tiles (33, 1000, 4097), logit_softcap, sinks/mask broadcast/multi-seq, and declined guard cases 1..4.
+    for (ggml_type tkv : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
+        for (int64_t kv : {33, 1000, 4097}) {
+            for (int64_t g : {1, 3, 4}) {
+                for (int64_t T = 1; T <= 8; ++T) {
+                    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {g, 1}, kv, T, true, false, 0.0f, 0.0f,
+                                                                    GGML_PREC_F32, tkv, tkv));
+                }
+            }
+        }
+        // logit_softcap != 0 (R <= 16 single-group and R > 16 two-group templates), plus sinks, per-head mask and S=2
+        for (float cap : {10.0f, 30.0f}) {
+            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {3, 1}, 1000, 4, true, false, 0.0f, cap,
+                                                            GGML_PREC_F32, tkv, tkv));
+            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {3, 1}, 1000, 8, true, true,  0.0f, cap,
+                                                            GGML_PREC_F32, tkv, tkv));
+        }
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {3, 2}, 1000, 4, true, true, 0.0f, 0.0f,
+                                                        GGML_PREC_F32, tkv, tkv, {0, 1, 2, 3}, true, false, 0, 0, 6));
+        // Guard 2: LSE output (src[9] != NULL; kv=1024 ensures ntiles_KV >= 2 for fallback combine)
+        for (int64_t T : {4, 8}) {
+            auto * t_lse = new test_flash_attn_ext(128, 128, 2, {3, 1}, 1024, T, true, false, 0.0f, 0.0f,
+                                                   GGML_PREC_F32, tkv, tkv);
+            t_lse->lse_out = true;
+            test_cases.emplace_back(t_lse);
+        }
+        // Guard 3: op_params[12] row_groups and op_params[4] n_kv_max
+        {
+            auto * t_rg = new test_flash_attn_ext(128, 128, 2, {3, 1}, 256, 4, true, false, 0.0f, 0.0f,
+                                                  GGML_PREC_F32, tkv, tkv);
+            t_rg->row_groups = 0x5u;
+            test_cases.emplace_back(t_rg);
+            auto * t_rg2 = new test_flash_attn_ext(128, 128, 2, {3, 1}, 256, 6, true, false, 0.0f, 0.0f,
+                                                   GGML_PREC_F32, tkv, tkv);
+            t_rg2->row_groups = 0x9u;
+            test_cases.emplace_back(t_rg2);
+        }
+        for (int64_t T : {4, 8}) {
+            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {3, 1}, 1024, T, true, false, 0.0f, 0.0f,
+                                                            GGML_PREC_F32, tkv, tkv, {0, 1, 2, 3}, true, false, 128));
+        }
+        // Guard 4: mismatched V length (V->ne[1] > K->ne[1])
+        for (int64_t T : {4, 8}) {
+            auto * t_mv = new test_flash_attn_ext(128, 128, 2, {3, 1}, 256, T, true, false, 0.0f, 0.0f,
+                                                  GGML_PREC_F32, tkv, tkv, {0, 1, 2, 3}, false);
+            t_mv->kv_v = 384;
+            test_cases.emplace_back(t_mv);
+        }
+    }
+    // Guard 1: LSA block list via ggml_flash_attn_ext_set_lsa_blocks (src[8] + op_params[9] on Q8_0 staging SJ-KVaRN node)
+    {
+        auto * t_lsa = new test_flash_attn_ext_sj_kvarn(4, 24, 4, 8, 300, false, false,
+            GGML_TYPE_Q8_0, 128, false, GGML_TYPE_F32, 4, 4, 0, 0, 9);
+        t_lsa->lsa_blk = 128;
+        test_cases.emplace_back(t_lsa);
+    }
+
     // SJ-KVaRN region attention (sink + sealed 4-bit body + ring), decode widths 1..8 at GQA 8 and the Qwen3.8 shape (GQA 6)
     for (int64_t n_q : {1, 2, 4, 8}) {
         test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(n_q, 16, 2));
@@ -24722,6 +24834,38 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
+    // [A3] Compact int8 far attention (GGML_SJKVARN_FAST=0 GGML_SJKVARN_COMPACT_IMMA in {1, 2}):
+    // n_q 1..8 at 24/4 heads, partial last record (N = 128 + 10*128 + 301 = 1709, n_kv_pad = 1792),
+    // ring types F16 / Q8_0 / TQ6_0, rot 0/1/2, plus declined guard cases (sinks, per-head mask, D != 256).
+    for (int64_t n_q = 1; n_q <= 8; ++n_q) {
+        for (ggml_type st : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_TQ6_0}) {
+            const bool f16_sink = (st == GGML_TYPE_TQ6_0);
+            for (int rot : {0, 1, 2}) {
+                if (rot == 2 && n_q < 4 && st != GGML_TYPE_TQ6_0) {
+                    continue;
+                }
+                test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(
+                    n_q, 24, 4, 10, 301, false, false, st, 128, f16_sink, GGML_TYPE_F32, 4, 4, rot));
+            }
+        }
+    }
+    for (int64_t n_q : {4, 5, 8}) {
+        // Declined: sinks (src[4] != NULL)
+        auto * t_snk = new test_flash_attn_ext_sj_kvarn(
+            n_q, 24, 4, 10, 301, false, false, GGML_TYPE_TQ6_0, 128, true, GGML_TYPE_F32, 4, 4, 0);
+        t_snk->sinks_only = true;
+        test_cases.emplace_back(t_snk);
+        // Declined: per-head mask (mask->ne[2] == 24 != 1)
+        test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(
+            n_q, 24, 4, 10, 301, false, false, GGML_TYPE_TQ6_0, 128, true, GGML_TYPE_F32, 4, 4, 0, 0, 7));
+        auto * t_ph = new test_flash_attn_ext_sj_kvarn(
+            n_q, 24, 4, 10, 301, false, false, GGML_TYPE_F16, 128, false, GGML_TYPE_F32, 4, 4, 0, 0, 10);
+        t_ph->sinks_only = true;
+        test_cases.emplace_back(t_ph);
+    }
+    // Declined: D != 256 SJ-KVaRN node (D = 128)
+    test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(
+        4, 24, 4, 10, 301, false, false, GGML_TYPE_F16, 128, false, GGML_TYPE_F32, 4, 4, 0, 0, 0, 0, 0, 128, 128));
     test_cases.emplace_back(new test_sj_kvarn_seal_dyn(256, 128, 4, 128, 384, 128 + 5*128, 128 + 7*128, 9, 3, 4, 4, 16, GGML_TYPE_TQ6_0, GGML_TYPE_F32, true));
     test_cases.emplace_back(new test_sj_kvarn_seal_dyn(256, 128, 4, 128, 384, 128 + 0*128, 128 + 2*128, 9, 3, 4, 4, 16, GGML_TYPE_TQ6_0, GGML_TYPE_F32, true));
     test_cases.emplace_back(new test_sj_kvarn_seal_dyn(256, 128, 4, 128, 384, 128 + 5*128, 128 + 7*128, 9, 3, 4, 4, 16, GGML_TYPE_TQ6_0, GGML_TYPE_TURBO4_0, true));
