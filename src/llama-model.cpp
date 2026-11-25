@@ -455,6 +455,8 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     const bool is_dsv4 = ud->model->arch == LLM_ARCH_DEEPSEEK4 || ud->model->arch == LLM_ARCH_DEEPSEEK41 ||
         (ud->model->arch == LLM_ARCH_DFLASH && hparams.dsv4_hc_mult > 0);
     const bool is_glm5_next = ud->model->arch == LLM_ARCH_GLM5_NEXT;
+    // [INKTSPLIT] only reached with LLAMA_INK_TSPLIT=1 (llm_arch_supports_sm_tensor refuses the load otherwise)
+    const bool is_inkling2 = ud->model->arch == LLM_ARCH_INKLING2 || ud->model->arch == LLM_ARCH_INKLING2_LOOP;
 
     static const std::regex pattern_q_weight        ("blk\\.\\d*\\.attn_q.weight");
     static const std::regex pattern_kv_weight       ("blk\\.\\d*\\.attn_(k|v).weight");
@@ -566,6 +568,22 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         if (ud->model->arch == LLM_ARCH_HRM_TEXT || ud->model->arch == LLM_ARCH_METIS16) {
             // aliased cache slots cannot satisfy the meta-split invariants, so replicate all tensors
             return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, tensor, 0, 0};
+        }
+        if (is_inkling2) {
+            // [INKTSPLIT] Inkling 2 split map. Only the routed experts are cut, on the hidden axis:
+            //   ffn_gate_up_exps {n_embd, 2*n_ff_exp, n_expert}: AXIS_1 in two segments (gate | up), exact slices, no reduce
+            //   ffn_down_exps    {n_ff_exp, n_embd, n_expert}:   AXIS_0, per-card partial sums + one reduce per layer visit
+            // (the generic FFN rules below, with their block / 128 granularity). Everything else is replicated:
+            //   - attention (Q/K/V/O, output gate, q clip, sink proj, rel-pos projection + bias table + clip, the K/V and
+            //     post convs, the conv taps) and its caches: SJ-KVaRN seals whole KV heads into a mirrored body, and the
+            //     rel-pos table and the sink logits are indexed from head 0;
+            //   - the conv state (cache_r: K, V, attention-out and FFN-out channels of the replicated stream);
+            //   - the router (ffn_gate_inp, F32 logits) so every card picks the same experts;
+            //   - norms, depth-mix queries, loop control tensors, token embedding;
+            //   - the output head: the graph reads a row view of it (unpadded vocabulary), which a row split cannot follow.
+            if (!std::regex_match(tensor_name, pattern_ffn_gate_up_weight) && !std::regex_match(tensor_name, pattern_ffn_down_weight)) {
+                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+            }
         }
         if (is_dsv4) {
             if (std::regex_match(tensor_name, pattern_kv_cache) ||

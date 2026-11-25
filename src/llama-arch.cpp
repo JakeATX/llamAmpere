@@ -1673,7 +1673,17 @@ bool llm_arch_supports_mixed_batch(const llm_arch & arch) {
     }
 }
 
+// [INKTSPLIT] LLAMA_INK_TSPLIT=1 (default off): Inkling 2 under -sm tensor. Unset or 0 keeps the refusal below.
+bool llm_ink_tsplit_on() {
+    static const bool on = [] { const char * e = getenv("LLAMA_INK_TSPLIT"); return e && atoi(e) != 0; }();
+    return on;
+}
+
 bool llm_arch_supports_sm_tensor(const llm_arch & arch) {
+    if ((arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) && llm_ink_tsplit_on()) {
+        // the split rules are in llama_meta_device_get_split_state: attention replicated, routed experts split on the hidden axis
+        return true;
+    }
     switch (arch) {
         case LLM_ARCH_CLOVER_MOE:
         case LLM_ARCH_GROK:
