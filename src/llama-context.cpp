@@ -5894,12 +5894,13 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch &     ubatch
                                                  llama_memory_context_i * mctx,
                                                  ggml_status &            ret) {
     LLAMA_HOSTPROF_SCOPE(model.arch == LLM_ARCH_DFLASH ? "dft.ubatch" : "tgt.ubatch");
-    // [MU-GROUPS] GGML_CUDA_MU_GROUPS=1 (default off): tell the CUDA backend how many equal-length sequences this ubatch
+    // [MU-GROUPS] GGML_CUDA_MU_GROUPS=1 / GGML_CUDA_MU_GROUPS_DRAFT=1 (default off): tell the CUDA backend how many equal-length sequences this ubatch
     // holds (their rows are contiguous per sequence), so a 9..32-row op is cut into one row group per sequence
     {
         static const auto mu_set_seqs = [] () -> void (*)(int) {
             const char * e = getenv("GGML_CUDA_MU_GROUPS");
-            ggml_backend_reg_t reg = e && atoi(e) == 1 ? ggml_backend_reg_by_name("CUDA") : nullptr;
+            const char * d = getenv("GGML_CUDA_MU_GROUPS_DRAFT");
+            ggml_backend_reg_t reg = (e && atoi(e) == 1) || (d && atoi(d) == 1) ? ggml_backend_reg_by_name("CUDA") : nullptr;
             return reg ? (void (*)(int)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_mu_set_seqs") : nullptr;
         }();
         if (mu_set_seqs) {

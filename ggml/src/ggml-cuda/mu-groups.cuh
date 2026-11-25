@@ -8,11 +8,13 @@
 // gets the result the same kernel gives it in a one-slot batch of that width (rows do not interact in these ops).
 //   1 = one group per sequence when the batch is S sequences x R rows (R = 2..8; S from the llama context), else as 2
 //   2 = ceil(T/8) groups of near-equal width
-// Draft-model graphs (DSpark / DSpine draft and feature-write graphs) are only grouped with GGML_CUDA_MU_GROUPS_DRAFT=1.
+// GGML_CUDA_MU_GROUPS covers target-model graphs only. Draft-model graphs (DSpark / DSpine draft decode and feature
+// write, e.g. the draft LM head at walk x slots columns) have their own switch with the same values:
+// GGML_CUDA_MU_GROUPS_DRAFT (default 0 = off).
 #define GGML_CUDA_MU_GROUPS_MAX_ROWS 32
 
-// number of row groups for a T-row op in the graph being computed: 0 = not grouped (env off, T outside 9..32, draft graph
-// without its env). The answer for a given T never depends on the sequence hint, only the widths do.
+// number of row groups for a T-row op in the graph being computed: 0 = not grouped (the graph kind's env is off, or T
+// outside 9..32). The answer for a given T never depends on the sequence hint, only the widths do.
 int ggml_cuda_mu_group_count(int64_t T);
 
 // width of group s of n (from ggml_cuda_mu_group_count); widths sum to T, each is 2..8

@@ -1044,6 +1044,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     mutable bool                   pending_rnn_valid = false;
     mutable llama_seq_id           pending_rnn_seq   = 0;
     mutable std::vector<llama_pos> pending_rnn_pos;
+    // [INJECT-MU] one sequence id per pending row when the pending decode held several sequences (rows grouped by
+    // sequence); empty = every row belongs to pending_rnn_seq
+    mutable std::vector<llama_seq_id> pending_rnn_seqs;
 
     bool    is_dflash2     = false;
     bool    is_mrope       = false;
@@ -1458,22 +1461,31 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         if (ctx_dft && !pending_rnn_pos.empty()) {
             const float * projected = llama_get_embeddings_nextn(ctx_dft);
             if (projected) {
-                const int32_t n_chunk = (int32_t) pending_rnn_pos.size();
-                const size_t seq_offset = (size_t) pending_rnn_seq * lilicorr_rows;
-                const llama_pos pos_min = std::max<llama_pos>(0, pending_rnn_pos[n_chunk - 1] - block_size);
-                for (int32_t i = 0; i < n_chunk; ++i) {
-                    const llama_pos pos = pending_rnn_pos[i];
-                    if (pos < pos_min) {
-                        continue;
+                const int32_t n_all = (int32_t) pending_rnn_pos.size();
+                const bool multi = pending_rnn_seqs.size() == pending_rnn_pos.size();
+                // rows [g0, g1) = one sequence's rows of the decode (all rows when it held one sequence)
+                for (int32_t g0 = 0, g1 = n_all; g0 < n_all; g0 = g1, g1 = n_all) {
+                    const llama_seq_id seq = multi ? pending_rnn_seqs[g0] : pending_rnn_seq;
+                    if (multi) {
+                        for (g1 = g0 + 1; g1 < n_all && pending_rnn_seqs[g1] == seq; ++g1) {}
                     }
-                    const size_t slot = seq_offset + (size_t) pos % lilicorr_rows;
-                    std::memcpy(lilicorr_embd.data() + slot * (size_t) n_embd_dec,
-                            projected + (size_t) i * n_embd_dec, (size_t) n_embd_dec * sizeof(float));
-                    lilicorr_pos[slot] = pos;
+                    const size_t seq_offset = (size_t) seq * lilicorr_rows;
+                    const llama_pos pos_min = std::max<llama_pos>(0, pending_rnn_pos[g1 - 1] - block_size);
+                    for (int32_t i = g0; i < g1; ++i) {
+                        const llama_pos pos = pending_rnn_pos[i];
+                        if (pos < pos_min) {
+                            continue;
+                        }
+                        const size_t slot = seq_offset + (size_t) pos % lilicorr_rows;
+                        std::memcpy(lilicorr_embd.data() + slot * (size_t) n_embd_dec,
+                                projected + (size_t) i * n_embd_dec, (size_t) n_embd_dec * sizeof(float));
+                        lilicorr_pos[slot] = pos;
+                    }
                 }
             }
         }
         pending_rnn_pos.clear();
+        pending_rnn_seqs.clear();
     }
 
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
@@ -1568,6 +1580,71 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
         const int32_t n_ubatch = (int32_t) llama_n_ubatch(ctx_dft);
         const bool dev_inject_ok = use_dev_inject && n_tokens <= llama_layer_inp_dev_rows(ctx_tgt);
+
+        // [INJECT-MU] LLAMA_DSPARK_INJECT_MU=1 (default off): when several sequences each bring the same small number of
+        // rows (a decode or verify step of several slots), write all their features with ONE drafter decode and defer the
+        // one readback, instead of one decode per sequence with a forced readback after all but the last. The batch is
+        // sequence-major, the order the drafter stores its rows in (and so the order of its nextn rows) for every
+        // split it uses on such a batch; LLAMA_INKKV_DECODE_SOLO != 0 can reorder sequences, so the path is off there.
+        static const bool inject_mu = [] {
+            const char * e = std::getenv("LLAMA_DSPARK_INJECT_MU");
+            const char * s = std::getenv("LLAMA_INKKV_DECODE_SOLO");
+            return e && std::atoi(e) == 1 && !(s && *s && std::atoi(s) != 0);
+        }();
+        if (inject_mu && dev_inject_ok) {
+            int32_t n_act = 0;
+            int32_t n_rows_mu = 0;
+            bool mu_ok = true;
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq && mu_ok; ++seq_id) {
+                if (i_batch_beg[seq_id] < 0) {
+                    continue;
+                }
+                const int32_t n_rows = i_batch_end[seq_id] - i_batch_beg[seq_id] + 1;
+                // rows must be this sequence's only (contiguous) and no skipped image chunk: those cases stay serial
+                for (int32_t k = i_batch_beg[seq_id]; k <= i_batch_end[seq_id] && mu_ok; ++k) {
+                    mu_ok = batch_in.seq_id[k][0] == seq_id;
+                }
+                mu_ok = mu_ok && !has_embeddings && (n_act == 0 || n_rows == n_rows_mu);
+                n_rows_mu = n_rows;
+                ++n_act;
+            }
+            if (mu_ok && n_act >= 2 && n_rows_mu <= 8 && n_act * n_rows_mu <= n_ubatch) {
+                const bool readback = is_lilicorr || has_rnn_context;
+                batch_inject_dev.clear();
+                pending_rnn_pos.clear();
+                pending_rnn_seqs.clear();
+                for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                    if (i_batch_beg[seq_id] < 0) {
+                        continue;
+                    }
+                    for (int32_t i = 0; i < n_rows_mu; ++i) {
+                        const int32_t row = i_batch_beg[seq_id] + i;
+                        const llama_pos p = batch_in.pos[row];
+                        const llama_pos pos_arr[4] = { p, p, p, 0 };
+                        batch_inject_dev.add_embd_row(row, pos_arr, seq_id, false);
+                        if (readback) {
+                            pending_rnn_pos.push_back(p);
+                            pending_rnn_seqs.push_back(seq_id);
+                        }
+                    }
+                }
+                const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject_dev.get());
+                if (rc != 0) {
+                    pending_rnn_pos.clear();
+                    pending_rnn_seqs.clear();
+                    LOG_ERR("%s: llama_decode(ctx_dft) failed rc=%d (n_tokens=%d, %d sequences in one decode)\n",
+                            __func__, rc, (int) (n_act * n_rows_mu), (int) n_act);
+                    return false;
+                }
+                if (readback) {
+                    pending_rnn_valid = true;
+                    if (!async_rnn_process) {
+                        flush_pending_rnn();
+                    }
+                }
+                return true;
+            }
+        }
 
         llama_seq_id last_active_seq = -1;
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
@@ -1666,6 +1743,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                         for (int32_t i = 0; i < n_chunk; ++i) {
                             pending_rnn_pos[i] = batch_in.pos[i_batch_beg[seq_id] + offset + i];
                         }
+                        pending_rnn_seqs.clear();
                         pending_rnn_seq   = seq_id;
                         pending_rnn_valid = true;
                     } else {

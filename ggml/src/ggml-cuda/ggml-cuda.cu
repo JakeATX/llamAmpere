@@ -4340,36 +4340,53 @@ struct ggml_cuda_draft_graph_scope {
 
 // [MU-GROUPS] see mu-groups.cuh. The sequence hint is process-wide: the llama context sets it ahead of every graph it
 // computes, and it only picks group widths, never whether an op is grouped.
-static int ggml_cuda_mu_groups_mode() {
-    static const int mode = [] {
-        const char * e = getenv("GGML_CUDA_MU_GROUPS");
-        const int v = e ? atoi(e) : 0;
-        return v == 1 || v == 2 ? v : 0;
-    }();
+static int ggml_cuda_mu_env_mode(const char * name) {
+    const char * e = getenv(name);
+    const int v = e ? atoi(e) : 0;
+    return v == 1 || v == 2 ? v : 0;
+}
+static int ggml_cuda_mu_groups_mode() { // target-model graphs
+    static const int mode = ggml_cuda_mu_env_mode("GGML_CUDA_MU_GROUPS");
+    return mode;
+}
+static int ggml_cuda_mu_groups_draft_mode() { // draft-model graphs (draft decode and feature write)
+    static const int mode = ggml_cuda_mu_env_mode("GGML_CUDA_MU_GROUPS_DRAFT");
     return mode;
 }
 static std::atomic<int> g_cuda_mu_seqs{0};
-static thread_local bool g_cuda_mu_graph_on = false;
+static thread_local int g_cuda_mu_graph_mode = 0;
+
+// a draft-model graph: the DFlash / DSpine tags, or a DSpark node (its graphs name their layer outputs "dspark_...")
+static bool ggml_cuda_mu_cgraph_is_draft(const ggml_cgraph * cgraph) {
+    if (ggml_cuda_cgraph_is_draft(cgraph)) {
+        return true;
+    }
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        if (strncmp(cgraph->nodes[i]->name, "dspark_", 7) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
 
 struct ggml_cuda_mu_graph_scope {
-    bool prev;
-    explicit ggml_cuda_mu_graph_scope(const ggml_cgraph * cgraph) : prev(g_cuda_mu_graph_on) {
-        if (ggml_cuda_mu_groups_mode() != 0) {
-            static const bool draft = [] { const char * e = getenv("GGML_CUDA_MU_GROUPS_DRAFT"); return e && atoi(e) == 1; }();
-            g_cuda_mu_graph_on = draft || !ggml_cuda_cgraph_is_draft(cgraph);
+    int prev;
+    explicit ggml_cuda_mu_graph_scope(const ggml_cgraph * cgraph) : prev(g_cuda_mu_graph_mode) {
+        if (ggml_cuda_mu_groups_mode() != 0 || ggml_cuda_mu_groups_draft_mode() != 0) {
+            g_cuda_mu_graph_mode = ggml_cuda_mu_cgraph_is_draft(cgraph) ? ggml_cuda_mu_groups_draft_mode() : ggml_cuda_mu_groups_mode();
         }
     }
     ~ggml_cuda_mu_graph_scope() {
-        g_cuda_mu_graph_on = prev;
+        g_cuda_mu_graph_mode = prev;
     }
 };
 
 int ggml_cuda_mu_group_count(const int64_t T) {
-    if (!g_cuda_mu_graph_on || T <= 8 || T > GGML_CUDA_MU_GROUPS_MAX_ROWS) {
+    if (g_cuda_mu_graph_mode == 0 || T <= 8 || T > GGML_CUDA_MU_GROUPS_MAX_ROWS) {
         return 0;
     }
     const int S = g_cuda_mu_seqs.load(std::memory_order_relaxed);
-    if (ggml_cuda_mu_groups_mode() == 1 && S >= 2 && T % S == 0 && T / S >= 2 && T / S <= 8) {
+    if (g_cuda_mu_graph_mode == 1 && S >= 2 && T % S == 0 && T / S >= 2 && T / S <= 8) {
         return S;
     }
     return (int) ((T + 7) / 8);
