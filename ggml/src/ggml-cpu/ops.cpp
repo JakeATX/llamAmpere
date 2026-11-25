@@ -9189,12 +9189,15 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
     GGML_ASSERT(nb1 <= nb2);
     GGML_ASSERT(nb2 <= nb3);
 
+    const bool ragged_planes = (neq3 == 1 && nek3 > 1);
+    const uint32_t rag_groups = ragged_planes ? ggml_flash_attn_ext_get_row_groups(dst) : 0u;
+
     // broadcast factors
     const int64_t rk2 = neq2/nek2;
-    const int64_t rk3 = neq3/nek3;
+    const int64_t rk3 = ragged_planes ? 1 : neq3/nek3;
 
     const int64_t rv2 = neq2/nev2;
-    const int64_t rv3 = neq3/nev3;
+    const int64_t rv3 = ragged_planes ? 1 : neq3/nev3;
 
     // parallelize by q rows using ggml_vec_dot_f32
 
@@ -9251,12 +9254,27 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         const uint32_t * mw = mask_packed ? (const uint32_t *) m_row : NULL;
         const int64_t mlim = mask_imp ? *(const int64_t *) m_row : 0;
 
-        // k indices
-        const int ik3 = iq3 / rk3;
+        // k/v indices (ragged multi-plane nodes pick the plane from op_params[12] row-group starts)
+        int ik3 = iq3 / rk3;
+        int iv3 = iq3 / rv3;
+        if (ragged_planes) {
+            int plane = -1;
+            const int lim = iq1 < 31 ? iq1 : 31;
+            for (int r = 0; r <= lim; ++r) {
+                if ((rag_groups >> r) & 1u) {
+                    ++plane;
+                }
+            }
+            if (plane < 0) {
+                plane = 0;
+            }
+            if (plane >= nek3) {
+                plane = (int) nek3 - 1;
+            }
+            ik3 = plane;
+            iv3 = plane;
+        }
         const int ik2 = iq2 / rk2;
-
-        // v indices
-        const int iv3 = iq3 / rv3;
         const int iv2 = iq2 / rv2;
 
         const float * pq = (const float *) ((char *) q->data + (iq1*nbq1 + iq2*nbq2 + iq3*nbq3));
@@ -10106,7 +10124,8 @@ static void ggml_compute_forward_flash_attn_ext_f16(
 
     // When use_ref is set, force the vec-only reference implementation (no tiling, no KV-chunking)
     // an LSE output (src[9], LSA compensation) is written by the plain one-chunk path only
-    const bool use_ref = params->use_ref || ggml_flash_attn_ext_get_lse(dst) != nullptr || ggml_flash_attn_ext_is_inkrel(dst);
+    const bool use_ref = params->use_ref || ggml_flash_attn_ext_get_lse(dst) != nullptr || ggml_flash_attn_ext_is_inkrel(dst) ||
+                         (neq3 == 1 && nek3 > 1);
 
     // with kv_rows the loops run over the mask columns, the split KV path does not support it
     const ggml_tensor * kv_rows = ggml_flash_attn_ext_get_kv_rows(dst); // kv_rows: src[9] here (upstream uses src[5], taken by SJ-KVaRN)

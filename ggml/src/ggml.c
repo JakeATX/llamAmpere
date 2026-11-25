@@ -6257,7 +6257,13 @@ static struct ggml_tensor * ggml_flash_attn_ext_impl(
         float                 scale,
         float                 max_bias,
         float                 logit_softcap) {
-    GGML_ASSERT(ggml_can_mul_mat(k, q));
+    const bool ragged_planes = !kv_rows && q->ne[3] == 1 && k->ne[3] > 1 && k->ne[3] == v->ne[3];
+    if (ragged_planes) {
+        // ragged multi-stream window attention: Q rows are packed stream-major on ne[1], each group selects one K/V plane on ne[3]
+        GGML_ASSERT(k->ne[0] == q->ne[0] && q->ne[2] % k->ne[2] == 0);
+    } else {
+        GGML_ASSERT(ggml_can_mul_mat(k, q));
+    }
     // TODO: check if vT can be multiplied by (k*qT)
 
     if (kv_rows) {
@@ -6269,7 +6275,7 @@ static struct ggml_tensor * ggml_flash_attn_ext_impl(
         GGML_ASSERT(kv_rows->ne[1] == q->ne[3] && kv_rows->ne[2] == 1 && kv_rows->ne[3] == 1);
         GGML_ASSERT(k->ne[3] == 1);
         GGML_ASSERT(v->ne[3] == 1);
-    } else {
+    } else if (!ragged_planes) {
         GGML_ASSERT(q->ne[3] == k->ne[3]);
         GGML_ASSERT(q->ne[3] == v->ne[3]);
     }
