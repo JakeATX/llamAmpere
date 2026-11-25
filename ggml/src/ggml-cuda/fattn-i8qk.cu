@@ -81,7 +81,11 @@ bool ggml_cuda_fattn_i8qk_f16_enabled() {
 bool ggml_cuda_fattn_i8qk_sj_enabled() {
     static const bool v = [] {
         const char * e = getenv("GGML_CUDA_FA_I8QK_SJ");
-        return ggml_cuda_fattn_i8qk_enabled() && e != nullptr && e[0] == '1' && e[1] == '\0';
+        const bool on = ggml_cuda_fattn_i8qk_enabled() && e != nullptr && e[0] == '1' && e[1] == '\0';
+        if (on) {
+            GGML_LOG_INFO("%s: [I8SJ] GGML_CUDA_FA_I8QK_SJ=1: int8 Q.K in the SJ-KVaRN prefill (F16/EXT follow it when unset)\n", __func__);
+        }
+        return on;
     }();
     return v;
 }
