@@ -37,7 +37,7 @@ constexpr int      stripe_fail_max   = 8;         // failures in a row before th
 constexpr int      stripe_fp_blocks  = 32;        // sampled blocks of the open-time fingerprint
 
 // process totals, for the engage proof
-std::atomic<uint64_t> g_bytes0{0}, g_bytes1{0}, g_requests{0}, g_fallbacks{0};
+std::atomic<uint64_t> g_bytes0{0}, g_bytes1{0}, g_requests{0}, g_fallbacks{0}, g_helped{0};
 
 struct aligned_block {
     void * p = nullptr;
@@ -120,6 +120,8 @@ struct llama_moe_nvme_stripe::impl {
     uint64_t fp = 0;
     std::string path;
     std::atomic<pread_fn> test_pread{nullptr};
+    std::atomic<pread_fn> test_pread0{nullptr};
+    std::atomic<uint64_t> helped{0};
     std::atomic<bool> dropped{false};
     std::atomic<int> fails_in_row{0};
     std::atomic<uint64_t> bytes0{0}, bytes1{0}, requests{0}, fallbacks{0}, fallback_bytes{0};
@@ -288,12 +290,13 @@ int64_t llama_moe_nvme_stripe::read_at(int fd0, void * buf, size_t n, int64_t of
     }
     char * out = (char *) buf;
     const pread_fn fn1 = P.test_pread.load(std::memory_order_relaxed);
+    const pread_fn fn0 = P.test_pread0.load(std::memory_order_relaxed);
     auto run = [&](bool d1) {
         for (piece & p : pieces) {
             if (p.d1 != d1 || p.need == 0) {
                 continue;
             }
-            p.got = read_full(d1 ? fn1 : nullptr, d1 ? P.fd1 : fd0, out + (p.o - o0), p.len, p.need, (off_t) p.o, &p.err);
+            p.got = read_full(d1 ? fn1 : fn0, d1 ? P.fd1 : fd0, out + (p.o - o0), p.len, p.need, (off_t) p.o, &p.err);
             if (d1 && !P.direct1 && p.got > 0) {
                 posix_fadvise(P.fd1, (off_t) p.o, (off_t) p.got, POSIX_FADV_DONTNEED);
             }
@@ -315,6 +318,7 @@ int64_t llama_moe_nvme_stripe::read_at(int fd0, void * buf, size_t n, int64_t of
             dcv.notify_one();
         });
         if (threaded) {
+            P.helped++; g_helped++;
             run(false);
             std::unique_lock<std::mutex> lk(dm);
             dcv.wait(lk, [&]() { return done; });
@@ -407,12 +411,14 @@ llama_moe_nvme_stripe_stats llama_moe_nvme_stripe::stats() const {
     s.bytes0 = P.bytes0; s.bytes1 = P.bytes1; s.requests = P.requests;
     s.fallbacks = P.fallbacks; s.fallback_bytes = P.fallback_bytes;
     s.direct1 = P.direct1; s.dropped = P.dropped;
+    s.helped = P.helped; s.helpers = P.helpers.size();
     return s;
 }
 
 size_t llama_moe_nvme_stripe::stripe_bytes() const { return pimpl->stripe; }
 uint64_t llama_moe_nvme_stripe::fingerprint() const { return pimpl->fp; }
 void llama_moe_nvme_stripe::set_test_pread(pread_fn fn) { pimpl->test_pread = fn; }
+void llama_moe_nvme_stripe::set_test_pread0(pread_fn fn) { pimpl->test_pread0 = fn; }
 
 std::shared_ptr<llama_moe_nvme_stripe> llama_moe_nvme_stripe_for_fd(int fd0) {
     const char * path = llama_moe_nvme_stripe_env_path();
@@ -451,8 +457,9 @@ bool llama_moe_nvme_stripe_print_engaged(const char * tag) {
         return false;
     }
     fprintf(stderr, "llama_moe_nvme_stripe: ENGAGED %s: drive0 %llu bytes drive1 %llu bytes (%.1f%% on drive1), "
-            "%llu striped requests, %llu fallbacks\n", tag ? tag : "", (unsigned long long) b0, (unsigned long long) b1,
-            100.0*b1/(double) (b0 + b1), (unsigned long long) g_requests.load(), (unsigned long long) g_fallbacks.load());
+            "%llu striped requests, %llu fallbacks, %llu helper-served\n", tag ? tag : "", (unsigned long long) b0, (unsigned long long) b1,
+            100.0*b1/(double) (b0 + b1), (unsigned long long) g_requests.load(), (unsigned long long) g_fallbacks.load(),
+            (unsigned long long) g_helped.load());
     return true;
 }
 
@@ -468,6 +475,7 @@ llama_moe_nvme_stripe_stats llama_moe_nvme_stripe::stats() const { return {}; }
 size_t llama_moe_nvme_stripe::stripe_bytes() const { return 0; }
 uint64_t llama_moe_nvme_stripe::fingerprint() const { return 0; }
 void llama_moe_nvme_stripe::set_test_pread(pread_fn) {}
+void llama_moe_nvme_stripe::set_test_pread0(pread_fn) {}
 std::shared_ptr<llama_moe_nvme_stripe> llama_moe_nvme_stripe_for_fd(int) { return nullptr; }
 bool llama_moe_nvme_stripe_print_engaged(const char *) { return false; }
 

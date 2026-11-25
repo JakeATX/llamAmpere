@@ -31,6 +31,8 @@ struct llama_moe_nvme_stripe_stats {
     uint64_t fallback_bytes = 0;
     bool     direct1        = false; // the copy is read with O_DIRECT
     bool     dropped        = false; // the copy was dropped after repeated failures
+    uint64_t helped         = 0; // requests whose copy half ran on a persistent helper (LLAMA_MOE_NVME_STRIPE_HELPERS)
+    size_t   helpers        = 0; // persistent helper threads started
 };
 
 class llama_moe_nvme_stripe {
@@ -54,6 +56,8 @@ public:
     size_t stripe_bytes() const;
     uint64_t fingerprint() const;
     void set_test_pread(pread_fn fn);
+    // test hook: stands in for pread() on the model file's stripes of a striped request (fd0)
+    void set_test_pread0(pread_fn fn);
 
 private:
     llama_moe_nvme_stripe();
