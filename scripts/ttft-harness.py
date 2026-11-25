@@ -121,9 +121,11 @@ def check(row, a):
     if row['cell'] == 'cold' and (row['cache_n'] or 0) != 0:
         bad.append(f"cold request reused {row['cache_n']} cached tokens")
     if row['cell'] != 'cold':
-        # a warm request may re-read up to its checkpoint spacing, never most of a long prompt
-        if row['prompt_n'] > max(a.warm_max, 0) and row['prompt_n'] > row['prompt_tokens'] // 2:
-            bad.append(f"warm request processed {row['prompt_n']} of {row['prompt_tokens']} tokens")
+        # a warm request may re-read up to its checkpoint spacing (--warm-max), and never half of the prompt or more:
+        # the second bound is the one that can fail on a short prompt (3K), where --warm-max is above the whole prompt
+        limit = min(a.warm_max, max(row['prompt_tokens'] // 2, 64))
+        if row['prompt_n'] > limit:
+            bad.append(f"warm request processed {row['prompt_n']} of {row['prompt_tokens']} tokens (limit {limit})")
     return bad
 
 
@@ -163,7 +165,7 @@ def main():
     ap.add_argument('--boot-timeout', type=float, default=900.0)
     ap.add_argument('--selfcheck', action='store_true', help='check the harness invariants; exit 1 on a failure')
     ap.add_argument('--slack-ms', type=float, default=5.0); ap.add_argument('--tok-slack', type=int, default=8)
-    ap.add_argument('--warm-max', type=int, default=8192, help='most tokens a warm request may re-read')
+    ap.add_argument('--warm-max', type=int, default=8192, help='most tokens a warm request may re-read (and never more than half the prompt)')
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     proc, base = None, a.base.rstrip('/')
