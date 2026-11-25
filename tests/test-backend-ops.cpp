@@ -19451,6 +19451,18 @@ static void add_fn_dense_cases(std::vector<std::unique_ptr<test_case>> & test_ca
     }
 }
 
+// [#223] Flash-Next routed-expert prompt matmuls: 512 experts, top-10, gate_up (merged, M 1280 / K 2560, input broadcast
+// over the slots) and down (M 2560 / K 640, one input row per slot) at 1024 / 4096 / 8192 tokens, ship layout AIT4_U2.
+// GGML_TEST_FN_EXPERT_PERF=1 runs only these (eval: CUDA vs CPU at the real shapes; perf: GB/s and FLOPS per case).
+static void add_fn_expert_cases(std::vector<std::unique_ptr<test_case>> & cases) {
+    for (ggml_type type : {GGML_TYPE_AIT4_U2}) {
+        for (int64_t n : {1024, 4096, 8192}) {
+            cases.emplace_back(new test_mul_mat_id_ai4(type, 512, 10, true,  1280, n, 2560, false, true));
+            cases.emplace_back(new test_mul_mat_id_ai4(type, 512, 10, false, 2560, n,  640, false, true));
+        }
+    }
+}
+
 static void add_ai_parw_shape_cases(std::vector<std::unique_ptr<test_case>> & cases) {
     for (ggml_type type : {GGML_TYPE_AIT2_U2, GGML_TYPE_AIT3_U2, GGML_TYPE_AIT4_U2}) {
         for (auto mk : std::vector<std::pair<int64_t, int64_t>>{{640, 2560}, {2560, 640}}) {
@@ -20392,6 +20404,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                 }
             }
         }
+        return test_cases;
+    }
+    // [#223] GGML_TEST_FN_EXPERT_PERF=1 limits the eval list to the Flash-Next routed-expert prompt shapes
+    if (getenv("GGML_TEST_FN_EXPERT_PERF") != nullptr) {
+        add_fn_expert_cases(test_cases);
         return test_cases;
     }
     // [PFGAP-U3] GGML_TEST_FN_DENSE_PERF=1 also limits the eval list to the Flash-Next dense shapes
@@ -26164,6 +26181,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
                 test_cases.emplace_back(new test_moe_bank_mixed(bank, GGML_TYPE_Q2_0, width, 1, 1, false, false, 640, 2560, 8));
             }
         }
+        return test_cases;
+    }
+    // [#223] Flash-Next routed-expert prompt matmuls: GGML_TEST_FN_EXPERT_PERF=1
+    if (getenv("GGML_TEST_FN_EXPERT_PERF") != nullptr) {
+        add_fn_expert_cases(test_cases);
         return test_cases;
     }
     // [PFGAP-U3] Flash-Next non-routed prompt matmuls (attention, GDN output, shared expert): GGML_TEST_FN_DENSE_PERF=1
