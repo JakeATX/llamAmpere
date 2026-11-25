@@ -437,7 +437,7 @@ bool ggml_cuda_ink_sj_d128_try(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     static bool noted = false;
     if (!noted) {
         noted = true;
-        GGML_LOG_WARN("[INKSJD128] packed D128 SJ-KVaRN prefill: %d packed heads x 2 at D 128 (GQA %d), T %d, n_kv %d, %s rotation, KV %s, %d heads per group\n", P, g, T, n_kv, rot ? "graph" : "fused", reserved ? "reserved" : "pool", G);
+        GGML_LOG_WARN("[INKSJD128] packed D128 SJ-KVaRN prefill: %d packed heads x 2 at D 128 (GQA %d), T %d, n_kv %d, %s rotation, KV %s, %d heads per group\n", P, g, T, n_kv, rot ? "graph" : "fused", direct ? "direct" : reserved ? "reserved" : "pool", G);
     }
     return true;
 }
