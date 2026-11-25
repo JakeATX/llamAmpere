@@ -95,14 +95,44 @@ static void test_env_defaults() {
     if (!std::getenv("LLAMA_CACHE_BORROW_BUSY")) {
         CHECK(server_prefix_borrow_busy_donor());
     }
+    for (const char * e : { "LLAMA_CACHE_BORROW_SWA", "LLAMA_CACHE_BORROW_PART", "LLAMA_CACHE_BORROW_ROUTE" }) {
+        if (std::getenv(e)) {
+            return;
+        }
+    }
+    CHECK(!server_prefix_borrow_swa());
+    CHECK(!server_prefix_borrow_part());
+    CHECK(!server_prefix_borrow_route());
     auto & counts = server_prefix_borrow_stats();
     CHECK(counts.engaged == 0 && counts.tokens == 0 && counts.failed == 0);
     counts.engaged += 1;
     CHECK(server_prefix_borrow_stats().engaged == 1);
 }
 
+// W-REC-2b: no-checkpoint borrow length and the routing rule
+static void test_part_and_route() {
+    // parent 100K, sub-agent shares 90K of a 95K prompt: take 90K
+    CHECK(server_prefix_borrow_part_len(100000, 90000, 95000, 0, 256) == 90000);
+    // the whole prompt is the donor's prefix: leave one token to read
+    CHECK(server_prefix_borrow_part_len(100000, 95000, 95000, 0, 256) == 94999);
+    // donor shorter than the common prefix cannot give more than it holds
+    CHECK(server_prefix_borrow_part_len(5000, 5000, 9000, 0, 256) == 5000);
+    // gain below the minimum over what the slot has: no borrow
+    CHECK(server_prefix_borrow_part_len(100000, 90000, 95000, 89800, 256) == 0);
+    CHECK(server_prefix_borrow_part_len(100000, 90000, 95000, 89744, 256) == 90000);
+    CHECK(server_prefix_borrow_part_len(100000, 90000, 95000, 90000, 1) == 0);
+    CHECK(server_prefix_borrow_part_len(10, 10, 1, 0, 1) == 0);
+    CHECK(server_prefix_borrow_part_len(10, 10, 2, 0, 0) == 1);
+    // routing: the parent would lose 10K -> away; continuing its own conversation (lcp == its tokens) -> stay
+    CHECK( server_prefix_borrow_route_away(100000, 90000, 256));
+    CHECK(!server_prefix_borrow_route_away(100000, 100000, 256));
+    CHECK(!server_prefix_borrow_route_away(100000, 99900, 256));
+    CHECK(!server_prefix_borrow_route_away(1000, 5000, 256));
+}
+
 int main() {
     test_pick();
+    test_part_and_route();
     test_pick_rejects();
     test_bytes();
     test_env_defaults();

@@ -17,6 +17,40 @@ bool server_prefix_borrow_enabled() {
     return on;
 }
 
+bool server_prefix_borrow_swa() {
+    static const bool on = borrow_env_num("LLAMA_CACHE_BORROW_SWA", 0) == 1;
+    return on;
+}
+
+bool server_prefix_borrow_part() {
+    static const bool on = borrow_env_num("LLAMA_CACHE_BORROW_PART", 0) == 1;
+    return on;
+}
+
+bool server_prefix_borrow_route() {
+    static const bool on = borrow_env_num("LLAMA_CACHE_BORROW_ROUTE", 0) == 1;
+    return on;
+}
+
+size_t server_prefix_borrow_part_len(size_t donor_tokens, size_t lcp, size_t prompt_len, size_t have, size_t min_gain) {
+    if (prompt_len < 2) {
+        return 0;
+    }
+    size_t n = lcp < donor_tokens ? lcp : donor_tokens;
+    n = n < prompt_len - 1 ? n : prompt_len - 1;
+    if (min_gain < 1) {
+        min_gain = 1;
+    }
+    return n > have && n - have >= min_gain ? n : 0;
+}
+
+bool server_prefix_borrow_route_away(size_t slot_tokens, size_t lcp, size_t min_gain) {
+    if (min_gain < 1) {
+        min_gain = 1;
+    }
+    return slot_tokens > lcp && slot_tokens - lcp >= min_gain;
+}
+
 bool server_prefix_borrow_busy_donor() {
     static const bool on = borrow_env_num("LLAMA_CACHE_BORROW_BUSY", 1) != 0;
     return on;

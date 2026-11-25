@@ -3324,6 +3324,8 @@ private:
             if (why) {
                 SRV_WRN("prefix borrow: LLAMA_CACHE_BORROW=1 but inactive: %s\n", why);
             } else {
+                SRV_INF("prefix borrow: sub-flags swa %s, part %s, route %s\n", server_prefix_borrow_swa() ? "on" : "off",
+                        server_prefix_borrow_part() ? "on" : "off", server_prefix_borrow_route() ? "on" : "off");
                 SRV_INF("prefix borrow: ON (LLAMA_CACHE_BORROW=1, min gain %zu tokens, busy donors %s, started donors %s, copy-only reserve skip %s)\n",
                         server_prefix_borrow_min_gain(), server_prefix_borrow_busy_donor() ? "yes" : "no",
                         server_prefix_borrow_started_donor() ? "yes" : "no",
