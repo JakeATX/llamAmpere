@@ -17,6 +17,7 @@
 #include "llama.h"
 #include "spec-tree.h"
 
+#include <cstddef>
 #include <cstdint>
 
 // LLAMA_SPEC_TREE_LIGHT=1 and LLAMA_SPEC_TREE off
@@ -43,6 +44,10 @@ float common_spec_tree_light_acc();
 // The negative control of the comparison is LLAMA_SPEC_LEAF_NOFIX=1 (src/llama-spec-leaf.cpp): the leaf row then
 // keeps a chain row's attention inputs, and the comparison must show it.
 int32_t common_spec_tree_light_check();
+
+// KL(softmax(ref) || softmax(other)) over n logits, in nats (the check's measure: ref = the chain row, other = the
+// leaf row). An entry that is not finite in either row is left out of both distributions.
+double common_spec_tree_light_kld(const float * ref, const float * other, size_t n);
 
 struct common_spec_tree_leaf {
     int32_t     depth = -1;               // the leaf replaces chain[depth]; its parent is chain[depth - 1] (the anchor at 0)

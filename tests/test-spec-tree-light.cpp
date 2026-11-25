@@ -1,8 +1,8 @@
 // TREELITE-b: CPU checks of the light tree verify pieces that need no model:
 //   1. the leaf layout arithmetic (src/llama-spec-leaf.h),
-//   2. the leaf's conv window graph: the node sequence of llama_model_inkling2::graph::convolve_leaf, rebuilt here on
-//      the CPU backend, gives the leaf the value a chain [.., parent, leaf] gets from the plain conv graph, and
-//      leaves every other row alone,
+//   2. the leaf's conv window graph: llama_spec_leaf_conv, the function llama_model_inkling2::graph::convolve_leaf
+//      calls, gives the leaf on the CPU backend the value a chain [.., parent, leaf] gets from the plain conv graph,
+//      and leaves every other row alone,
 //   3. the leaf pick (common/spec-tree-light.h).
 
 #include "../src/llama-spec-leaf.h"
@@ -47,51 +47,6 @@ static ggml_tensor * conv_chain(ggml_context * ctx0, ggml_tensor * cur, ggml_ten
     return ggml_scale(ctx0, ggml_add(ctx0, cur, out), 1.0f/sqrtf((dynamic ? 2 : 1)*n_conv + 1));
 }
 
-// the node sequence of llama_model_inkling2::graph::convolve_leaf (keep in step with models/inkling2.cpp)
-static ggml_tensor * conv_leaf(ggml_context * ctx0, ggml_tensor * cur, ggml_tensor * weight, ggml_tensor * dynamic,
-                               ggml_tensor * history, int64_t offset, ggml_tensor * res, int64_t n_conv, int32_t n_skip) {
-    const int64_t n_keep     = n_conv - 1;
-    const int64_t n_channels = cur->ne[0];
-    const int64_t n_tokens   = cur->ne[1];
-    const llama_spec_leaf_layout lay = { (int32_t) n_tokens, n_skip };
-
-    const int64_t n_hist = lay.conv_n_hist((int32_t) n_keep);
-    const int64_t row0   = lay.conv_row0((int32_t) n_keep);
-    const int64_t n_rows = n_keep - n_hist;
-    ggml_tensor * xl = nullptr;
-    if (n_hist > 0) {
-        xl = ggml_cont(ctx0, ggml_view_3d(ctx0, history, n_hist, n_channels, 1, history->nb[1], history->nb[2],
-                offset*history->nb[1] + (n_keep - n_hist)*history->nb[0]));
-    }
-    if (n_rows > 0) {
-        ggml_tensor * rows = ggml_cont(ctx0, ggml_transpose(ctx0, ggml_view_2d(ctx0, cur, n_channels, n_rows, cur->nb[1], row0*cur->nb[1])));
-        xl = xl ? ggml_concat(ctx0, xl, rows, 0) : rows;
-    }
-    ggml_tensor * cur_leaf = ggml_view_2d(ctx0, cur, n_channels, 1, cur->nb[1], lay.leaf()*cur->nb[1]);
-    xl = ggml_concat(ctx0, xl, ggml_cont(ctx0, ggml_transpose(ctx0, cur_leaf)), 0);
-    xl = ggml_reshape_2d(ctx0, xl, n_conv, n_channels);
-
-    ggml_tensor * w = weight->type == GGML_TYPE_F32 ? weight : ggml_cast(ctx0, weight, GGML_TYPE_F32);
-    ggml_tensor * out = ggml_sum_rows(ctx0, ggml_mul(ctx0, xl, ggml_reshape_2d(ctx0, w, n_conv, n_channels)));
-    out = ggml_reshape_2d(ctx0, out, n_channels, 1);
-
-    if (dynamic) {
-        const int64_t n_heads = dynamic->ne[1];
-        ggml_tensor * taps = ggml_view_3d(ctx0, dynamic, n_conv, n_heads, 1, dynamic->nb[1], dynamic->nb[2], lay.leaf()*dynamic->nb[2]);
-        for (int64_t lag = 0; lag < n_conv; ++lag) {
-            ggml_tensor * tap    = ggml_view_3d(ctx0, taps, 1, n_heads, 1, taps->nb[1], taps->nb[2], lag*taps->nb[0]);
-            ggml_tensor * window = ggml_view_2d(ctx0, xl, 1, n_channels, xl->nb[1], (n_conv - 1 - lag)*xl->nb[0]);
-            window = ggml_cont(ctx0, ggml_transpose(ctx0, window));
-            window = ggml_reshape_3d(ctx0, window, n_channels/n_heads, n_heads, 1);
-            out = ggml_add(ctx0, out, ggml_reshape_2d(ctx0, ggml_mul(ctx0, window, tap), n_channels, 1));
-        }
-    }
-
-    ggml_tensor * leaf = ggml_scale(ctx0, ggml_add(ctx0, cur_leaf, out), 1.0f/sqrtf((dynamic ? 2 : 1)*n_conv + 1));
-    ggml_tensor * head = ggml_view_2d(ctx0, res, n_channels, n_tokens - 1, res->nb[1], 0);
-    return ggml_concat(ctx0, head, leaf, 1);
-}
-
 static float frand() { return (float) rand() / (float) RAND_MAX - 0.5f; }
 
 static void test_conv(bool with_dynamic) {
@@ -125,7 +80,7 @@ static void test_conv(bool with_dynamic) {
 
             ggml_tensor * dyn3  = nullptr;
             ggml_tensor * plain = conv_chain(ctx, cur, weight, dyn, history, offset, n_conv, &dyn3);
-            ggml_tensor * got   = conv_leaf(ctx, cur, weight, dyn3, history, offset, plain, n_conv, skip);
+            ggml_tensor * got   = llama_spec_leaf_conv(ctx, cur, weight, dyn3, history, offset, plain, n_conv, lay);
             ggml_tensor * ref   = conv_chain(ctx, cur_c, weight, dyn_c, history, offset, n_conv);
 
             ggml_cgraph * gf = ggml_new_graph(ctx);
@@ -191,8 +146,19 @@ static void test_pick() {
     CHECK(l.depth == 0 && l.token == 11);
 }
 
+static void test_kld() {
+    const float a[4] = { 1.0f, 2.0f, 3.0f, -INFINITY };
+    const float b[4] = { 2.0f, 3.0f, 4.0f, -INFINITY }; // a shift of every logit is the same distribution
+    const float c[4] = { 1.0f, 2.0f, 3.5f, -INFINITY };
+    CHECK(common_spec_tree_light_kld(a, a, 4) == 0.0);
+    CHECK(common_spec_tree_light_kld(a, b, 4) < 1e-12);
+    // p = softmax(1, 2, 3), q = softmax(1, 2, 3.5): sum p*log(p/q) = 0.0261415 nats
+    CHECK(std::fabs(common_spec_tree_light_kld(a, c, 4) - 0.0261415) < 1e-5);
+}
+
 int main() {
     srand(1234);
+    test_kld();
     test_layout();
     test_conv(false);
     test_conv(true);

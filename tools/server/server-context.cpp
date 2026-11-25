@@ -1180,6 +1180,8 @@ struct server_slot {
     uint64_t              spec_leaf_chk_n   = 0;
     uint64_t              spec_leaf_chk_bad = 0;     // re-decodes whose argmax differs from the leaf row's
     float                 spec_leaf_chk_max = 0.0f;  // largest logit difference seen
+    double                spec_leaf_chk_kld = 0.0;   // sum of KL(chain row || leaf row) over the compared rows
+    double                spec_leaf_chk_kld_max = 0.0;
 
     // drops a leaf that never reached its verify (the context must not keep it armed for a later decode)
     void spec_leaf_drop() {
@@ -1540,6 +1542,7 @@ struct server_slot {
         spec_leaf_chk_row = -1;
         spec_leaf_chk_n = spec_leaf_chk_bad = 0;
         spec_leaf_chk_max = 0.0f;
+        spec_leaf_chk_kld = spec_leaf_chk_kld_max = 0.0;
         spec_tree_rounds = spec_tree_won = spec_tree_tokens = 0;
         generated_tokens.clear();
         generated_token_probs.clear();
@@ -2054,8 +2057,8 @@ struct server_slot {
                         spec_tree_rounds, n_draft_verif_steps, spec_tree_won, spec_tree_tokens);
             }
             if (spec_leaf_chk_n > 0) {
-                SLT_INF(*this, "[TREELITE-CHECK] total: %" PRIu64 " leaf rows re-decoded as chain rows, %" PRIu64 " argmax differ, max logit diff %.6f\n",
-                        spec_leaf_chk_n, spec_leaf_chk_bad, spec_leaf_chk_max);
+                SLT_INF(*this, "[TREELITE-CHECK] total: %" PRIu64 " leaf rows re-decoded as chain rows, %" PRIu64 " argmax differ, max logit diff %.6f, mean kld %.3e, max kld %.3e\n",
+                        spec_leaf_chk_n, spec_leaf_chk_bad, spec_leaf_chk_max, spec_leaf_chk_kld / (double) spec_leaf_chk_n, spec_leaf_chk_kld_max);
             }
             // [D56] LLAMA_SPEC_ACCPOS=1 prints the per-position acceptance at info level (no -lv 4 needed)
             static const bool accpos_inf = getenv("LLAMA_SPEC_ACCPOS") != nullptr && strcmp(getenv("LLAMA_SPEC_ACCPOS"), "0") != 0;
@@ -9586,10 +9589,13 @@ private:
                             a0 = slot.spec_leaf_chk[v] > slot.spec_leaf_chk[a0] ? v : a0;
                             a1 = lg[v] > lg[a1] ? v : a1;
                         }
+                        const double kld = common_spec_tree_light_kld(lg, slot.spec_leaf_chk.data(), slot.spec_leaf_chk.size());
                         slot.spec_leaf_chk_n   += 1;
                         slot.spec_leaf_chk_bad += a0 != a1;
                         slot.spec_leaf_chk_max  = std::max(slot.spec_leaf_chk_max, dmax);
-                        SLT_INF(slot, "[TREELITE-CHECK] row: max logit diff %.6f, argmax %s\n", dmax, a0 == a1 ? "same" : "DIFFER");
+                        slot.spec_leaf_chk_kld += kld;
+                        slot.spec_leaf_chk_kld_max = std::max(slot.spec_leaf_chk_kld_max, kld);
+                        SLT_INF(slot, "[TREELITE-CHECK] row: max logit diff %.6f, argmax %s, kld %.3e\n", dmax, a0 == a1 ? "same" : "DIFFER", kld);
                     }
                 }
                 slot.spec_leaf_chk.clear();

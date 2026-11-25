@@ -44,6 +44,35 @@ int32_t common_spec_tree_light_check() {
     return mode;
 }
 
+double common_spec_tree_light_kld(const float * ref, const float * other, size_t n) {
+    double ma = -INFINITY, mb = -INFINITY;
+    for (size_t i = 0; i < n; ++i) {
+        if (std::isfinite(ref[i]) && std::isfinite(other[i])) {
+            ma = std::max(ma, (double) ref[i]);
+            mb = std::max(mb, (double) other[i]);
+        }
+    }
+    if (!std::isfinite(ma)) {
+        return 0.0;
+    }
+    double za = 0.0, zb = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        if (std::isfinite(ref[i]) && std::isfinite(other[i])) {
+            za += std::exp((double) ref[i] - ma);
+            zb += std::exp((double) other[i] - mb);
+        }
+    }
+    const double la = ma + std::log(za), lb = mb + std::log(zb);
+    double kld = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        if (std::isfinite(ref[i]) && std::isfinite(other[i])) {
+            const double pa = (double) ref[i] - la;
+            kld += std::exp(pa) * (pa - ((double) other[i] - lb));
+        }
+    }
+    return std::max(0.0, kld);
+}
+
 common_spec_tree_leaf common_spec_tree_light_pick(const common_spec_tree_marg & m, size_t n_depth, float acc, float min_gain) {
     common_spec_tree_leaf best;
     if (n_depth == 0 || m.chain.size() < n_depth || m.cand.size() < n_depth) {
