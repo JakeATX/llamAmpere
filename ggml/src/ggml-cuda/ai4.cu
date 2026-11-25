@@ -2363,7 +2363,7 @@ static const ggml_tensor * ai4_id_token_first_key(const ggml_tensor * src1) {
 // [TOKFIRST-WIDE] GGML_CUDA_AI4_ID_TOKEN_FIRST_WIDE=1 (default off, only with GGML_CUDA_AI4_ID_TOKEN_FIRST=1): past the
 // 256 KiB prep entry (prefill widths) the shared activation goes into a grown prep-cache entry instead of each matmul
 // quantizing it again. Bound: GGML_CUDA_AI4_ID_TOKEN_FIRST_WIDE_MIB (default 16, clamped to 1..256) per entry: a prep is
-// rows x (K + K/32 B of scales), so 16 MiB holds ub 4096 at K 2560 (10.3 MiB) and ub 2048 up to K 7680. An entry that grows
+// rows x (K + K/32 B of scales), so 16 MiB holds ub 4096 at K 2560 (10.16 MiB) and ub 2048 up to K 7680. An entry that grows
 // is allocated at that bound at once (the old buffer is retired: a captured graph may still read it), so at most 3 grown
 // entries + 3 retired 256 KiB buffers per device. A failed allocation falls back to the old path. Returns 0 when off.
 static size_t ai4_id_token_first_wide_bytes() {
