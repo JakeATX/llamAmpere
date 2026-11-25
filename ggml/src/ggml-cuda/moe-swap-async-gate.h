@@ -8,7 +8,8 @@
 // keeps it unless the async mean scope time is more than `max_slowdown` above the blocking mean.
 // Only decode scopes count: the caller passes decode = false for prompt chunks and mixed windows (the scheduler's
 // window hint, ggml_backend_sched_moe_cache_set_decode_window); such a scope also drops the partial window, because a
-// window must not straddle a phase change. Scopes longer than `gap_ms` (idle gaps between requests) are not counted.
+// window must not straddle a phase change. The first decode scope after a prompt scope is not counted either: its
+// interval holds the planner run that followed the last prompt chunk and the gap before the reply started. Scopes longer than `gap_ms` (idle gaps between requests) are not counted.
 // A final decision is re-checked: after `recheck` counted decode scopes the gate measures again (0 = never).
 // The decision changes only when planning runs, never what a plan contains.
 
@@ -39,6 +40,7 @@ struct moe_swap_async_gate {
     double   plan_share       = 0.0;
     uint32_t n_decided        = 0; // counted decode scopes since the last final decision
     uint32_t n_decisions      = 0; // final decisions so far
+    bool     after_prompt     = false; // the last scope was a prompt scope: skip the next decode scope
 
     bool use_async() const {
         return phase == moe_swap_async_gate_phase::trial_async || phase == moe_swap_async_gate_phase::keep_async;
@@ -55,6 +57,11 @@ struct moe_swap_async_gate {
             n = 0; // a window never mixes prompt and decode scopes
             wall_ms = 0.0;
             plan_ms = 0.0;
+            after_prompt = true;
+            return false;
+        }
+        if (after_prompt) {
+            after_prompt = false;
             return false;
         }
         if (!(scope_ms > 0.0) || scope_ms > gap_ms) {

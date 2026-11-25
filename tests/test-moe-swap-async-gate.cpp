@@ -43,9 +43,11 @@ int main() {
         for (int i = 0; i < 200; ++i) { CHECK(!g.on_scope(400.0, 200.0, false)); } // prompt chunks, planner-heavy
         CHECK(g.phase == phase::measure_blocking && g.n == 0);
         for (int i = 0; i < 40; ++i) { g.on_scope(10.0, 1.0, true); }
-        CHECK(g.n == 40);
+        CHECK(g.n == 39);                                                            // the first one after the prompt is skipped
         CHECK(!g.on_scope(300.0, 0.0, false));                                       // next request's prompt
         CHECK(g.n == 0 && g.phase == phase::measure_blocking);
+        CHECK(!g.on_scope(900.0, 400.0, true));                                      // first decode scope after it:
+        CHECK(g.n == 0);                                                             // gap + prompt-side plan, skipped
         for (int i = 0; i < 63; ++i) { CHECK(!g.on_scope(10.0, 0.1, true)); }
         CHECK(g.on_scope(10.0, 0.1, true));
         CHECK(g.phase == phase::keep_blocking && g.n_decisions == 1);                // 1% share from decode only
@@ -57,6 +59,7 @@ int main() {
         for (int i = 0; i < 64; ++i) { g.on_scope(9.0, 0.0); }
         CHECK(g.phase == phase::keep_async && g.n_decisions == 1);
         for (int i = 0; i < 500; ++i) { CHECK(!g.on_scope(400.0, 0.0, false)); }
+        CHECK(!g.on_scope(9.0, 0.0));                                                 // skipped: first after prompt
         for (int i = 0; i < 99; ++i) { CHECK(!g.on_scope(9.0, 0.0)); }
         CHECK(g.phase == phase::keep_async);
         CHECK(g.on_scope(9.0, 0.0));
