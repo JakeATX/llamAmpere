@@ -10,6 +10,9 @@
 //
 // LLAMA_CACHE_BORROW_MIN=N   (default 256): smallest gain in tokens over what the slot already holds.
 // LLAMA_CACHE_BORROW_BUSY=0  : only idle slots donate (default: slots that are reading a prompt or generating too).
+// LLAMA_CACHE_BORROW_STARTED=1 (default off, needs LLAMA_CACHE_BORROW=1): a slot that was handed a task in the same
+//   queue pass and has not started it yet may donate too. Sub-agent requests that arrive together all land in that
+//   pass: the first takes the parent's slot, and without this the others see it as "started" and read the prompt.
 
 #include <cstddef>
 #include <cstdint>
@@ -17,6 +20,7 @@
 
 bool   server_prefix_borrow_enabled();
 bool   server_prefix_borrow_busy_donor();
+bool   server_prefix_borrow_started_donor();
 size_t server_prefix_borrow_min_gain();
 
 // what the pick needs to know about one prompt checkpoint of a donor slot

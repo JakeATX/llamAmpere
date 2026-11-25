@@ -1,6 +1,7 @@
 # [S2-BORROW] prefix borrow between live slots (LLAMA_CACHE_BORROW=1, default off).
 # Needs a local hybrid / recurrent model (its memory cannot be cut at any position, so the server keeps prompt
 # checkpoints): set LLAMA_TEST_AGENT_CACHE_MODEL_FILE. Skipped otherwise.
+# A tiny one: `test-llama-archs -a qwen35 -o <dir>` writes <dir>/qwen35-dense.gguf (5 MB, random weights).
 import os
 from pathlib import Path
 
@@ -37,10 +38,9 @@ def borrow_server(tmp_path, monkeypatch):
         server.log_path = str(tmp_path / f"{name}.log")
         monkeypatch.setenv("LLAMA_ARG_DEVICE", "none")
         monkeypatch.setenv("LLAMA_ARG_NO_CACHE_DISK", "1")
-        monkeypatch.setenv("LLAMA_ARG_CTX_CHECKPOINTS", "4")
-        monkeypatch.setenv("LLAMA_ARG_CHECKPOINT_MIN_SPACING_NT", "256")
-        monkeypatch.setenv("LLAMA_ARG_SPEC_MB_MTP", "0")
+        monkeypatch.setenv("LLAMA_ARG_CTX_CHECKPOINTS", "8")
         monkeypatch.setenv("LLAMA_CACHE_BORROW", "1" if borrow else "0")
+        monkeypatch.setenv("LLAMA_CACHE_BORROW_STARTED", "1" if borrow else "0")
         monkeypatch.setenv("LLAMA_MEMCP_NORESERVE", "1" if noreserve else "0")
         server.start()
         return server
@@ -64,7 +64,9 @@ def erase_slot(server, slot):
 
 
 PARENT = [5 + i % 24 for i in range(4096)]
-CHILD = PARENT[:3072] + [39] * 256
+# The fork is near the parent's end: on a raw token prompt the server keeps checkpoints only near the end of the prompt
+# (4 and 4 + n_ubatch tokens before it), and the borrow needs one inside the shared prefix.
+CHILD = PARENT[:4000] + [5 + (i * 7 + 1) % 23 for i in range(256)]
 
 
 @pytest.mark.parametrize("noreserve", [False, True])

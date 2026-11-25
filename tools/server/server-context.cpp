@@ -3324,8 +3324,9 @@ private:
             if (why) {
                 SRV_WRN("prefix borrow: LLAMA_CACHE_BORROW=1 but inactive: %s\n", why);
             } else {
-                SRV_INF("prefix borrow: ON (LLAMA_CACHE_BORROW=1, min gain %zu tokens, busy donors %s, copy-only reserve skip %s)\n",
+                SRV_INF("prefix borrow: ON (LLAMA_CACHE_BORROW=1, min gain %zu tokens, busy donors %s, started donors %s, copy-only reserve skip %s)\n",
                         server_prefix_borrow_min_gain(), server_prefix_borrow_busy_donor() ? "yes" : "no",
+                        server_prefix_borrow_started_donor() ? "yes" : "no",
                         getenv("LLAMA_MEMCP_NORESERVE") && getenv("LLAMA_MEMCP_NORESERVE")[0] == '1' ? "on" : "off");
             }
         }
@@ -4169,9 +4170,15 @@ private:
         std::vector<server_prefix_borrow_ckpt> cand;
         std::vector<const common_prompt_checkpoint *> cand_ptr;
         for (auto & other : slots) {
+            // LLAMA_CACHE_BORROW_STARTED=1: a slot handed a task earlier in this queue pass still holds the tokens,
+            // checkpoints and memory its last task left (launch changes none of them; its own restore and cut run
+            // in the next update_slots). launch_slot_with_task may have swapped its adapter list for the new task
+            // without clearing the prompt (aLoRA), so this case is taken only on a server without adapters.
+            const bool started_ok = other.state == SLOT_STATE_STARTED && server_prefix_borrow_started_donor() &&
+                    params_base.lora_adapters.empty() && task.params.lora.empty() && other.task && !other.task->is_child();
             if (&other == &receiver || other.prompt.tokens.has_mtmd || other.prompt.tokens.empty() ||
                     (other.state != SLOT_STATE_IDLE && other.state != SLOT_STATE_GENERATING &&
-                     other.state != SLOT_STATE_PROCESSING_PROMPT) ||
+                     other.state != SLOT_STATE_PROCESSING_PROMPT && !started_ok) ||
                     (other.state != SLOT_STATE_IDLE && !server_prefix_borrow_busy_donor()) ||
                     !are_lora_equal(other.lora, requested_lora)) {
                 continue;

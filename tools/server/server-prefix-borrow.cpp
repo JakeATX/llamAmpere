@@ -22,6 +22,11 @@ bool server_prefix_borrow_busy_donor() {
     return on;
 }
 
+bool server_prefix_borrow_started_donor() {
+    static const bool on = borrow_env_num("LLAMA_CACHE_BORROW_STARTED", 0) == 1;
+    return on;
+}
+
 size_t server_prefix_borrow_min_gain() {
     static const size_t n = [] {
         const int64_t v = borrow_env_num("LLAMA_CACHE_BORROW_MIN", 256);

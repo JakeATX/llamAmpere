@@ -89,6 +89,9 @@ static void test_env_defaults() {
     if (!std::getenv("LLAMA_CACHE_BORROW_MIN")) {
         CHECK(server_prefix_borrow_min_gain() == 256);
     }
+    if (!std::getenv("LLAMA_CACHE_BORROW_STARTED")) {
+        CHECK(!server_prefix_borrow_started_donor());
+    }
     if (!std::getenv("LLAMA_CACHE_BORROW_BUSY")) {
         CHECK(server_prefix_borrow_busy_donor());
     }
