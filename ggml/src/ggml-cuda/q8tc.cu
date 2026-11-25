@@ -18,7 +18,7 @@ int ggml_cuda_q8tc_mode() {
     return m;
 }
 
-static int q8tc_min_t() {
+int ggml_cuda_q8tc_min_t() {
     static const int m = [] { const char * e = getenv("GGML_CUDA_Q8TC_MINT"); const int v = e ? atoi(e) : 4; return v < 2 ? 2 : v; }();
     return m;
 }
@@ -73,14 +73,14 @@ bool ggml_cuda_q8tc_ia() {
 
 // GGML_CUDA_Q8TC_PIPE=1 (Q8TC-HLF PIPE): double-buffered chunk copies, same arithmetic (bit-exact); measured slower
 // (+5..+22%), default off. Not combined with IA (IA wins when both are set).
-static bool q8tc_pipe() {
+bool ggml_cuda_q8tc_pipe() {
     static const bool p = [] { const char * e = getenv("GGML_CUDA_Q8TC_PIPE"); return e && atoi(e) == 1; }();
     return p;
 }
 
 template <int NW, bool HILO, int MINB>
 static void q8tc_launch(const q8a16_args & a, int T, int nb, cudaStream_t st) {
-    if (q8tc_pipe() && !(HILO && ggml_cuda_q8tc_ia())) {
+    if (ggml_cuda_q8tc_pipe() && !(HILO && ggml_cuda_q8tc_ia())) {
         const size_t sm = 2*NW*16*68*sizeof(uint32_t);   // 52 KB at NW = 6: over the 48 KB default
         static bool raised[GGML_CUDA_MAX_DEVICES] = {false};   // per device, like mmq
         const int id = ggml_cuda_get_device();
@@ -102,7 +102,7 @@ static void q8tc_launch(const q8a16_args & a, int T, int nb, cudaStream_t st) {
 
 int ggml_cuda_q8tc_prep(ggml_backend_cuda_context & ctx, q8a16_args & a, int T, int nb, const ggml_tensor * w, bool group) {
     const int mode = q8tc_tensor_mode(ggml_cuda_q8tc_mode(), w, group);
-    if (mode == 0 || T < q8tc_min_t() || T > 8 || nb < 8 || nb % 8 != 0 || a.ids != nullptr || a.n < 1 ||
+    if (mode == 0 || T < ggml_cuda_q8tc_min_t() || T > 8 || nb < 8 || nb % 8 != 0 || a.ids != nullptr || a.n < 1 ||
             !ampere_mma_available(ggml_cuda_info().devices[ctx.device].cc)) { // compiled sm_80+ code, not only the card
         return 0;
     }
@@ -167,7 +167,7 @@ bool ggml_cuda_q8tc_wide(ggml_backend_cuda_context & ctx, const ggml_tensor * sr
     const int nb = (int) (src0->ne[0]/QK8_0);
     // slices differ only in the column offset (sx % 4 == 0 keeps x 16-byte aligned), so the narrowest one is the only
     // extra condition: when it is below MINT nothing is launched and the MMQ route runs the whole product
-    if ((int) (T/ns) < q8tc_min_t()) {
+    if ((int) (T/ns) < ggml_cuda_q8tc_min_t()) {
         return false;
     }
     for (int s = 0, c0 = 0; s < ns; ++s) {
@@ -195,6 +195,7 @@ bool ggml_cuda_q8tc_wide(ggml_backend_cuda_context & ctx, const ggml_tensor * sr
 bool ggml_cuda_q8tc_try(ggml_backend_cuda_context &, q8a16_args &, int, int, const ggml_tensor *, bool) { return false; }
 bool ggml_cuda_q8tc_wide(ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, ggml_tensor *) { return false; }
 bool ggml_cuda_q8tc_ia() { return false; }
+bool ggml_cuda_q8tc_pipe() { return false; }
 int ggml_cuda_q8tc_prep(ggml_backend_cuda_context &, q8a16_args &, int, int, const ggml_tensor *, bool) { return 0; }
 
 #endif

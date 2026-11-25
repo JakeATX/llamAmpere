@@ -1,7 +1,8 @@
-// Double-buffered SM 8.6 Q8_0 Tensor Core matmul (2-stage cp.async + L2::evict_first).
+// Single-stage SM 8.6 Q8_0 Tensor Core matvec with L2::evict_first cp.async weight streaming.
 // See q8tc-db.cuh for design summary.
 
 #include "q8tc-db.cuh"
+#include "q8tc-db-ia.cuh"
 #include "q8tc.cuh"
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 #include "q8tc-kern.cuh"
@@ -189,8 +190,13 @@ bool ggml_cuda_q8tc_db_try(ggml_backend_cuda_context & ctx, q8a16_args & a, int 
     if (db_mode == 0) {
         return false;
     }
-    if (tc_mode == 0 || T < 4 || T > 8 || nb < 8 || nb % 8 != 0 || a.ids != nullptr || a.n < 1 ||
+    if (tc_mode == 0 || T < ggml_cuda_q8tc_min_t() || T > 8 || nb < 8 || nb % 8 != 0 || a.ids != nullptr || a.n < 1 ||
+            ggml_cuda_q8tc_pipe() ||
             !ampere_mma_available(ggml_cuda_info().devices[ctx.device].cc)) {
+        return false;
+    }
+    const bool use_ia = (tc_mode == 2 && ggml_cuda_q8tc_ia());
+    if (use_ia && !ggml_cuda_q8tc_db_ia_enabled()) {
         return false;
     }
     const int max_rows = q8tc_db_head_on() ? 262144 : 16384;
@@ -207,11 +213,15 @@ bool ggml_cuda_q8tc_db_try(ggml_backend_cuda_context & ctx, q8a16_args & a, int 
     }
     cudaStream_t st = ctx.stream();
     // Single-stage identical SMEM/occupancy to stock k_q8tc3, with L2::evict_first cache hint
-    const bool use_nw3 = (nb / 8 <= 9);
-    if (tc_mode == 1) {
-        use_nw3 ? q8evict_launch<3, false, 4>(a, T, nb, st) : q8evict_launch<6, false, 2>(a, T, nb, st);
+    if (use_ia) {
+        ggml_cuda_q8tc_db_ia_launch(a, T, nb, st);
     } else {
-        use_nw3 ? q8evict_launch<3, true, 4>(a, T, nb, st) : q8evict_launch<6, true, 2>(a, T, nb, st);
+        const bool use_nw3 = (nb / 8 <= 9);
+        if (tc_mode == 1) {
+            use_nw3 ? q8evict_launch<3, false, 4>(a, T, nb, st) : q8evict_launch<6, false, 2>(a, T, nb, st);
+        } else {
+            use_nw3 ? q8evict_launch<3, true, 4>(a, T, nb, st) : q8evict_launch<6, true, 2>(a, T, nb, st);
+        }
     }
     CUDA_CHECK(cudaGetLastError());
     return true;
