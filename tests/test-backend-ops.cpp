@@ -20148,6 +20148,7 @@ static void add_inkattn_cases(std::vector<std::unique_ptr<test_case>> & cases, b
 // Exercises ggml_cuda_try_fuse_ink_nvfp4moe -> nvfp4mt / nk-nvfp4-tc / nk-q8-moe-tc across T = 1..8 and routing patterns.
 struct test_ink_nvfp4_moe : public test_case {
     const ggml_type w_type;
+    const ggml_type w_dn_type;
     const int n_expert;
     const int n_used;
     const int64_t K;
@@ -20159,8 +20160,9 @@ struct test_ink_nvfp4_moe : public test_case {
 
     test_ink_nvfp4_moe(int n_expert, int n_used, int64_t K, int64_t F, int64_t T,
                        bool scaled = true, bool strided_ids = false, int route_mode = 0,
-                       ggml_type w_type = GGML_TYPE_NVFP4)
-        : w_type(w_type), n_expert(n_expert), n_used(n_used), K(K), F(F), T(T),
+                       ggml_type w_type = GGML_TYPE_NVFP4, ggml_type w_dn_type = GGML_TYPE_COUNT)
+        : w_type(w_type), w_dn_type(w_dn_type == GGML_TYPE_COUNT ? w_type : w_dn_type),
+          n_expert(n_expert), n_used(n_used), K(K), F(F), T(T),
           scaled(scaled), strided_ids(strided_ids), route_mode(route_mode) {}
 
     static bool switch_on(const char * name) {
@@ -20198,7 +20200,7 @@ struct test_ink_nvfp4_moe : public test_case {
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * w_gu = ggml_new_tensor_3d(ctx, w_type, K, 2 * F, n_expert);
-        ggml_tensor * w_dn = ggml_new_tensor_3d(ctx, w_type, F, K, n_expert);
+        ggml_tensor * w_dn = ggml_new_tensor_3d(ctx, w_dn_type, F, K, n_expert);
         ggml_tensor * x    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, 1, T);
         ggml_tensor * rw   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_used, T);
         ggml_set_name(w_gu, "w_gu");
@@ -20314,9 +20316,18 @@ struct test_ink_nvfp4_moe : public test_case {
 // ones must not); the SITU output and the expert sum are checked and hashed (flag off vs on byte for byte)
 struct test_gffn_p9 : public test_ink_nvfp4_moe {
     std::vector<ggml_tensor *> checked;
-    test_gffn_p9(int n_expert, int64_t T, bool scaled, bool strided_ids, int route_mode)
-        : test_ink_nvfp4_moe(n_expert, 8, 2304, 1152, T, scaled, strided_ids, route_mode) {}
+    const bool inject_nan;
+    test_gffn_p9(int n_expert, int64_t T, bool scaled, bool strided_ids, int route_mode,
+                 int64_t F_val = 1152, ggml_type dn_type = GGML_TYPE_NVFP4, bool inject_nan = false)
+        : test_ink_nvfp4_moe(n_expert, 8, 2304, F_val, T, scaled, strided_ids, route_mode, GGML_TYPE_NVFP4, dn_type),
+          inject_nan(inject_nan) {}
     std::string op_desc(ggml_tensor *) override { return "INKGFFNP9"; }
+    std::string vars() override {
+        std::string s = test_ink_nvfp4_moe::vars();
+        if (w_dn_type != w_type) { s += std::string(",dn=") + ggml_type_name(w_dn_type); }
+        if (inject_nan) { s += ",nan=1"; }
+        return s;
+    }
     bool dump_hash() override { return true; }
     std::vector<ggml_tensor *> fusion_test_nodes() override { return checked; }
     // the matcher's switches: GGML_CUDA_GFFN_P9=1, NVFP4PF not off (default k64), INKGLUE / INKGLUE_SITU not off
@@ -20326,11 +20337,42 @@ struct test_gffn_p9 : public test_ink_nvfp4_moe {
         return !(e != nullptr && *e && atoi(e) == 0 && strcmp(e, "k32") != 0 && strcmp(e, "k64") != 0);
     }
     bool p9_expected() {
-        return scaled && switch_on("GGML_CUDA_GFFN_P9") && not_off("GGML_CUDA_NVFP4PF") &&
+        return scaled && T >= 512 && switch_on("GGML_CUDA_GFFN_P9") && not_off("GGML_CUDA_NVFP4PF") &&
             not_off("GGML_CUDA_INKGLUE") && not_off("GGML_CUDA_INKGLUE_SITU");
     }
     const char * required_fusion() override { return p9_expected() ? "gffn_p9" : nullptr; }
     const char * forbidden_fusion() override { return p9_expected() ? nullptr : "gffn_p9"; }
+    double err(const float * a, const float * b, size_t n) override {
+        if (!inject_nan) {
+            return test_ink_nvfp4_moe::err(a, b, n);
+        }
+        double mse_ab = 0.0, mse_a0 = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            const bool na = std::isnan(a[i]), nb = std::isnan(b[i]);
+            if (na != nb) {
+                return INFINITY;
+            }
+            if (!na) {
+                const double d = (double) a[i] - (double) b[i];
+                mse_ab += d * d;
+                mse_a0 += (double) a[i] * (double) a[i];
+            }
+        }
+        return mse_a0 > 0.0 ? mse_ab / mse_a0 : mse_ab;
+    }
+    void initialize_tensors(ggml_context * ctx) override {
+        test_ink_nvfp4_moe::initialize_tensors(ctx);
+        if (inject_nan) {
+            ggml_tensor * x = ggml_get_tensor(ctx, "x");
+            std::vector<float> xv(ggml_nelements(x));
+            ggml_backend_tensor_get(x, xv.data(), 0, xv.size() * sizeof(float));
+            xv[0] = std::numeric_limits<float>::quiet_NaN();
+            if (T > 1) {
+                xv[K] = 1e38f;
+            }
+            ggml_backend_tensor_set(x, xv.data(), 0, xv.size() * sizeof(float));
+        }
+    }
     ggml_tensor * build_graph(ggml_context * ctx) override {
         checked.clear();
         ggml_tensor * out = test_ink_nvfp4_moe::build_graph(ctx);
@@ -23994,6 +24036,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_gffn_p9(16,  1024, true,  true,  1));
     test_cases.emplace_back(new test_gffn_p9(16,  517,  true,  false, 2));
     test_cases.emplace_back(new test_gffn_p9(16,  512,  false, false, 0));
+    // [E3] GFFN-P9-XQ: small widths (declined <512 fallback), unequal expert groups at 1024, NaN/overflow
+    // propagation, and F % 64 != 0 (F=96, Q8_0 down: GFFN-P9 runs, E3 XQ emit declines cleanly).
+    for (int64_t T : {1, 7, 64}) {
+        test_cases.emplace_back(new test_gffn_p9(16, T, true, false, 1));
+    }
+    test_cases.emplace_back(new test_gffn_p9(128, 1024, true, false, 1));
+    test_cases.emplace_back(new test_gffn_p9(16,  1024, true, false, 1, 1152, GGML_TYPE_NVFP4, true));
+    test_cases.emplace_back(new test_gffn_p9(16,  512,  true, false, 0, 96,   GGML_TYPE_Q8_0,  false));
     add_ink_q8_0_moe_cases(test_cases, false);
     for (bool packed : {false, true}) {
         for (bool gated : {false, true}) {
@@ -27651,6 +27701,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
                 }
             }
         }
+    }
+
+    // [E3] INKGFFNP9 perf: Inkling 2 Mini gate_up -> SITU -> down pair (128 experts, top-8, K 2304, F 1152)
+    // at ubatch 1024 and 4096 (uniform and correlated/skewed expert row groups)
+    for (int64_t T : { 1024, 4096 }) {
+        test_cases.emplace_back(new test_gffn_p9(128, T, true, false, 0));
+        test_cases.emplace_back(new test_gffn_p9(128, T, true, false, 1));
     }
 
     // top_k_mask, Flash-Next QSA shapes: 512 pools of 4 + a 3-cell tail, and DSA shapes: 2048 cells

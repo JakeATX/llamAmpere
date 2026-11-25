@@ -23,6 +23,7 @@ int64_t ggml_cuda_gffn_p9_count() {
 }
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#include "gffn-p9-xq.cuh"
 #include "nk-pf-mm.cuh"
 #include "nvfp4pf-kern.cuh"
 
@@ -152,8 +153,11 @@ bool ggml_cuda_gffn_p9_launch(ggml_backend_cuda_context & ctx, const ggml_tensor
     }
     if (use_nk) {
         const nk_pf_map nk_map = { map.hdr, map.exps, map.off, map.rows, map.cols, map.tiles, map.nb02 };
-        ggml_cuda_nk_pf_mm_launch_situ(KF, bn, w, stride_blk, xq_use, xs_use, y, (int) M, (int) K, nk_map, max_tiles,
-            se, p, ctx.device, stream);
+        if (!ggml_cuda_gffn_p9_xq_try_launch(ctx, w, stride_blk, xq_use, xs_use, act, ids, (int) M, (int) K,
+                (int) n_expert, (int) n_used, (int) n_tok, bn, nk_map, max_tiles, se, p, KF)) {
+            ggml_cuda_nk_pf_mm_launch_situ(KF, bn, w, stride_blk, xq_use, xs_use, y, (int) M, (int) K, nk_map,
+                max_tiles, se, p, ctx.device, stream);
+        }
     } else if (KF == 64) {
         if (bn == 64) {
             gffn_p9_launch_mm<64, 64>(w, stride_blk, xq_use, xs_use, y, (int) M, (int) K, map, max_tiles, se, p,
