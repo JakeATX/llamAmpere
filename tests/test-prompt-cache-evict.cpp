@@ -1,0 +1,45 @@
+// --cache-evict value pick rule (pure function, no model)
+#include "server-prompt-cache-evict.h"
+
+#include <cstdio>
+#include <cstdlib>
+
+static void require(bool ok, const char * what) {
+    if (!ok) {
+        std::fprintf(stderr, "cache evict check failed: %s\n", what);
+        std::exit(1);
+    }
+}
+
+static pc_evict::evict_item item(double recompute, uint64_t bytes, uint64_t age, bool in_use = false) {
+    pc_evict::evict_item it;
+    it.recompute = recompute;
+    it.bytes     = bytes;
+    it.age       = age;
+    it.in_use    = in_use;
+    return it;
+}
+
+int main() {
+    using namespace pc_evict;
+
+    require(evict_pick({}) == -1, "empty list");
+    require(evict_pick({item(100, 10, 1)}) == 0, "single entry");
+    require(evict_pick({item(100, 10, 1, true)}) == 0, "single protected entry is the last resort");
+
+    // lowest work per byte goes first, whatever its age
+    require(evict_pick({item(1000, 100, 3), item(100, 100, 2), item(1000, 50, 1)}) == 1, "lowest score");
+    // equal scores: the older entry (list order is oldest first, as in the server)
+    require(evict_pick({item(100, 10, 3), item(200, 20, 2), item(300, 30, 1)}) == 0, "tie goes to the oldest");
+    require(evict_pick({item(100, 10, 1), item(200, 20, 3), item(300, 30, 2)}) == 1, "tie follows age, not index");
+    // a protected entry is skipped while another one is left
+    require(evict_pick({item(1, 100, 2, true), item(1000, 100, 1)}) == 1, "protected entry is skipped");
+    require(evict_pick({item(5, 100, 2, true), item(1, 100, 1, true)}) == 1, "all protected: lowest score");
+    // an entry without bytes is never worth evicting before one that holds memory
+    require(evict_pick({item(0, 0, 9), item(1e9, 1, 1)}) == 1, "zero bytes scores highest");
+    // negative work counts as zero
+    require(evict_score(item(-5, 10, 1)) == 0.0, "negative work clamps to zero");
+
+    std::printf("cache evict: OK\n");
+    return 0;
+}

@@ -4800,6 +4800,20 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_CACHE_REUSE"));
     add_opt(common_arg(
+        {"--cache-evict"}, "{lru,value}",
+        "eviction order of the RAM prompt cache when it is over budget: lru = oldest first, "
+        "value = least prompt work saved per resident byte first, the newest entry last (default: lru)",
+        [](common_params & params, const std::string & value) {
+            if (value == "lru") {
+                params.cache_evict_value = false;
+            } else if (value == "value") {
+                params.cache_evict_value = true;
+            } else {
+                throw std::invalid_argument("cache-evict must be lru or value");
+            }
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_CACHE_EVICT"));
+    add_opt(common_arg(
         {"--metrics"},
         string_format("enable prometheus compatible metrics endpoint (default: %s)", params.endpoint_metrics ? "enabled" : "disabled"),
         [](common_params & params) {

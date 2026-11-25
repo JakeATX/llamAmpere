@@ -847,7 +847,10 @@ private:
     bool restore(server_prompt_cache_state & state, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, common_speculative * spec = nullptr);
 
     // drop the oldest RAM entry, spilling it to disk first when the disk tier is enabled
+    // with evict_value (--cache-evict value): the entry with the least prompt work saved per resident byte instead
     void evict_front();
+    bool   evict_value   = false;
+    size_t n_evict_value = 0; // entries evicted by value so far
 
     bool disk_spill(const server_prompt_cache_state & state);
 };

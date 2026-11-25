@@ -9,6 +9,7 @@
 #include "sampling.h"
 #include "speculative.h"
 #include "server-common.h"
+#include "server-prompt-cache-evict.h"
 
 #include <sstream>
 #include <algorithm>
@@ -2403,11 +2404,35 @@ void server_prompt_cache::evict_front() {
         return;
     }
 
-    if (disk_enabled()) {
-        disk_spill(states.front());
+    auto it = states.begin();
+
+    if (evict_value && states.size() > 1) {
+        // --cache-evict value: least prompt tokens saved per resident byte first; the newest entry (the one a
+        // save just added) goes last
+        std::vector<pc_evict::evict_item> items;
+        items.reserve(states.size());
+        uint64_t age = states.size();
+        for (auto cur = states.begin(); cur != states.end(); ++cur) {
+            pc_evict::evict_item item;
+            item.recompute = (double) cur->prompt.n_tokens();
+            item.bytes     = cur->size();
+            item.in_use    = std::next(cur) == states.end();
+            item.age       = age--;
+            items.push_back(item);
+        }
+        const int64_t pick = pc_evict::evict_pick(items);
+        std::advance(it, pick);
+        n_evict_value++;
+        SRV_INF(" - cache evict by value ENGAGED: entry %lld of %zu, %d tokens, %.3f MiB, %.3g tokens saved per MiB (%zu by value so far)\n",
+                (long long) pick, states.size(), (int) it->prompt.n_tokens(), it->size() / (1024.0 * 1024.0),
+                pc_evict::evict_score(items[pick]) * 1024.0 * 1024.0, n_evict_value);
     }
 
-    states.pop_front();
+    if (disk_enabled()) {
+        disk_spill(*it);
+    }
+
+    states.erase(it);
 }
 
 bool server_prompt_cache::disk_spill(const server_prompt_cache_state & state) {

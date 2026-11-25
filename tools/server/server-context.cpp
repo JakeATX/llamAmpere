@@ -3524,6 +3524,10 @@ private:
         // it when RAM fit disables this optional cache.
         server_prompt_cache::configure(prompt_cache, cache_ram_mib, n_ctx,
                 params_base.fit_params && params_base.cache_ram_mib == COMMON_CACHE_RAM_AUTO);
+        if (prompt_cache && params_base.cache_evict_value) {
+            prompt_cache->evict_value = true;
+            SRV_INF("%s", "prompt cache: --cache-evict value\n");
+        }
         std::string disk_cache_key, eval_cache_key;
         bool disk_cache_enabled = params_base.cache_disk && params_base.cache_disk_mib != 0;
         if (prompt_cache && disk_cache_enabled) {
