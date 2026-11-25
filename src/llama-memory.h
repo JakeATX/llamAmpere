@@ -145,6 +145,10 @@ struct llama_memory_context_i {
     // return false on failure
     virtual bool apply() = 0;
 
+    // fork: false when apply() of an update context ran no graph and did not reset the scheduler (stream copies only);
+    // read after apply(). Only used under LLAMA_MEMCP_NORESERVE=1.
+    virtual bool update_needs_reserve() const { return true; }
+
     // get the current ubatch
     virtual const llama_ubatch & get_ubatch() const = 0;
 

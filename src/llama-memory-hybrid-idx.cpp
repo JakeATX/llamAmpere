@@ -774,6 +774,11 @@ bool llama_memory_hybrid_idx_context::apply() {
     return res;
 }
 
+bool llama_memory_hybrid_idx_context::update_needs_reserve() const {
+    return llama_memory_hybrid_context::update_needs_reserve() ||
+           (ctx_idx && ctx_idx->get_status() != LLAMA_MEMORY_STATUS_NO_UPDATE && ctx_idx->update_needs_reserve());
+}
+
 bool llama_memory_hybrid_idx_context::b1_supported() const {
     return llama_memory_hybrid_context::b1_supported() && (!ctx_idx || ctx_idx->b1_supported());
 }

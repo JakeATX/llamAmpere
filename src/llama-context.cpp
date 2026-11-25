@@ -96,6 +96,15 @@ static bool llama_ub_bound_enabled() {
     return on;
 }
 
+// fork: LLAMA_MEMCP_NORESERVE=1 (default off), see llama_context::memory_update
+static bool llama_memcp_noreserve_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_MEMCP_NORESERVE");
+        return e && e[0] == '1';
+    }();
+    return on;
+}
+
 // fork UBDEFAULT: rows of the boot reserve (and so of the memory fit) while the dynamic ub ladder is on.
 static uint32_t llama_ub_fit_rows_cfg() {
     static const uint32_t rows = [] {
@@ -3721,6 +3730,7 @@ bool llama_context::memory_update(bool optimize, bool * success) {
     }
 
     bool update_ok = true;
+    bool reserve_needed = true;
     {
         const auto mctx = memory->init_update(this, optimize);
         switch (mctx->get_status()) {
@@ -3756,6 +3766,15 @@ bool llama_context::memory_update(bool optimize, bool * success) {
             LLAMA_LOG_ERROR("%s: failed to apply memory update\n", __func__);
             update_ok = false;
         }
+        reserve_needed = mctx->update_needs_reserve();
+    }
+
+    // fork: LLAMA_MEMCP_NORESERVE=1 (default off): an explicit llama_memory_update() that only copied KV streams keeps
+    // the scheduler's graph reserve (the copy runs outside the graph and does not reset the scheduler). Decode callers
+    // (success == nullptr) always take the reserve below, as before.
+    if (success && update_ok && !reserve_needed && llama_memcp_noreserve_enabled()) {
+        *success = true;
+        return true;
     }
 
     // if the memory module did any computation, we have to reserve a new worst-case graph
