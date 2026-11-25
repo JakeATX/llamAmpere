@@ -9,6 +9,7 @@
 
 #include "../ggml/src/ggml-backend-moe-cache.h"
 #include "ggml.h"
+#include "ggml-backend-bookkeep.h"
 #include "llama-arch.h"
 #include "llama-batch.h"
 #include "llama-ext.h"
@@ -108,6 +109,7 @@ struct llama_bookkeep_context_counters {
     std::atomic<uint64_t> graph_submit_host_us{0};
     std::atomic<uint64_t> graph_rebuild_calls{0};
     std::atomic<uint64_t> graph_reuse_calls{0};
+    std::array<std::atomic<uint64_t>, 10> backend_submit{}; // ggml_backend_sched_bookkeep_perf deltas of graph_compute
 };
 
 static_assert(std::atomic<uint64_t>::is_always_lock_free, "bookkeeping counters must be lock-free");
@@ -6310,6 +6312,28 @@ build_graph:
     }
 
     bookkeep_stage.next(bookkeep_perf ? &bookkeep_perf->graph_submit_host_us : nullptr);
+    // fork HOSTCPU-2: LLAMA_BOOKKEEP_SPLIT_DUMP=1 prints the backend of every node of the first small MTP no-output
+    // graph once (diagnostic, read after allocation; no callback or extra device fence)
+    static const bool bookkeep_split_dump = [] {
+        const char * e = getenv("LLAMA_BOOKKEEP_SPLIT_DUMP");
+        return e && atoi(e) != 0;
+    }();
+    if (bookkeep_split_dump && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && n_outputs == 0 && ubatch.n_tokens <= 8) {
+        static std::atomic_flag dumped = ATOMIC_FLAG_INIT;
+        if (!dumped.test_and_set(std::memory_order_relaxed)) {
+            ggml_cgraph * dump_gf = res->get_gf();
+            fprintf(stderr, "BOOKKEEP_GRAPH nodes=%d tokens=%u outputs=%d\n", ggml_graph_n_nodes(dump_gf), ubatch.n_tokens, n_outputs);
+            for (int i = 0; i < ggml_graph_n_nodes(dump_gf); ++i) {
+                auto * node = ggml_graph_node(dump_gf, i);
+                if (node->op == GGML_OP_VIEW || node->op == GGML_OP_RESHAPE ||
+                        node->op == GGML_OP_PERMUTE || node->op == GGML_OP_TRANSPOSE) { continue; }
+                auto * backend = ggml_backend_sched_get_tensor_backend(sched.get(), node);
+                fprintf(stderr, "BOOKKEEP_GRAPH node=%d op=%s name=%s backend=%s shape=%lld,%lld,%lld,%lld\n",
+                        i, ggml_op_desc(node), node->name, backend ? ggml_backend_name(backend) : "none",
+                        (long long) node->ne[0], (long long) node->ne[1], (long long) node->ne[2], (long long) node->ne[3]);
+            }
+        }
+    }
     if (cparams.moe_skip_tail > 0 || cparams.moe_skip_mass) {
         // Lossy expert skipping only in one sequence's decode or verify window (every token an output, at most
         // 8 tokens); prompt processing and windows that mix requests stay exact. The scheduler only acts on a change.
@@ -11587,7 +11611,21 @@ ggml_status llama_context::graph_compute(ggml_cgraph * gf, bool batched, bool cp
     }
 
     LLAMA_HOSTPROF_SCOPE(model.arch == LLM_ARCH_DFLASH ? "dft.compute_submit" : "tgt.compute_submit");
+    auto * bookkeep_perf = llama_bookkeep_context_bucket(cparams.ctx_type);
+    const auto bookkeep_snapshot = [&]() -> std::array<uint64_t, 10> {
+        const auto p = ggml_backend_sched_get_bookkeep_perf(sched.get());
+        return { p.session_host_us, p.transition_host_us, p.input_copy_host_us,
+                 p.user_input_sync_host_us, p.cpu_compute_host_us, p.gpu_compute_host_us,
+                 p.other_compute_host_us, p.cpu_split_calls, p.gpu_split_calls, p.other_split_calls };
+    };
+    const auto bookkeep_before = bookkeep_perf ? bookkeep_snapshot() : std::array<uint64_t, 10>{};
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
+    if (bookkeep_perf) {
+        const auto after = bookkeep_snapshot();
+        for (size_t i = 0; i < after.size(); ++i) {
+            bookkeep_perf->backend_submit[i].fetch_add(after[i] - bookkeep_before[i], std::memory_order_relaxed);
+        }
+    }
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
     }
@@ -14356,6 +14394,9 @@ llama_bookkeep_context_perf llama_perf_bookkeep_context(const llama_context * ct
         result.graph_submit_host_us       = perf->graph_submit_host_us.load(std::memory_order_relaxed);
         result.graph_rebuild_calls        = perf->graph_rebuild_calls.load(std::memory_order_relaxed);
         result.graph_reuse_calls          = perf->graph_reuse_calls.load(std::memory_order_relaxed);
+        for (size_t i = 0; i < perf->backend_submit.size(); ++i) {
+            result.backend_submit[i] = perf->backend_submit[i].load(std::memory_order_relaxed);
+        }
     }
     return result;
 }
