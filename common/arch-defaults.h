@@ -42,6 +42,9 @@ int32_t common_arch_ub_ceiling_24g(const std::string & arch, bool * needs_ctx);
 // the table's -b for a 24 GB-class card (0 = UBDEFAULT rule)
 int32_t common_arch_batch_24g(const std::string & arch);
 
+// the table's best card preset of this arch for a 24 GB-class card or a smaller one ("" = no row / no preset)
+std::string common_arch_best_preset(const std::string & arch, bool card_24g);
+
 // set the env values of the arch row that are not set yet (before the model load); remembers which were the user's
 void common_arch_defaults_apply(const common_params & params);
 

@@ -105,6 +105,8 @@ add_library(${TARGET}
     ngram-mod.h
     peg-parser.cpp
     peg-parser.h
+    preset-auto.cpp
+    preset-auto.h
     preset.cpp
     preset.h
     reasoning-budget.cpp

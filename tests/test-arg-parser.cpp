@@ -5,6 +5,7 @@
 #include "speculative.h"
 #include "spec-defaults.h"
 #include "preset.h"
+#include "preset-auto.h"
 #include "fit.h"
 
 #include <algorithm>
@@ -274,6 +275,26 @@ static void test(void) {
             args.insert(args.begin(), "test-arg-parser");
             return common_params_parse(args.size(), list_str_to_char(args).data(), out, ex);
         };
+        // --preset auto: size class and family -> preset name (pure part), and the errors of the resolver
+        assert(common_card_preset_auto_pick("ink", 24576) == "24ink");
+        assert(common_card_preset_auto_pick("ink", 23552) == "24ink");
+        assert(common_card_preset_auto_pick("ink", 16384) == "12ink"); // no 16ink: the next smaller class
+        assert(common_card_preset_auto_pick("ink", 12288) == "12ink");
+        assert(common_card_preset_auto_pick("ink", 10240) == "10ink");
+        assert(common_card_preset_auto_pick("ink", 8192) == "8ink");
+        assert(common_card_preset_auto_pick("dense", 24576) == "24dense");
+        assert(common_card_preset_auto_pick("dense", 16384) == "16dense");
+        assert(common_card_preset_auto_pick("dense", 12288) == "12dense");
+        assert(common_card_preset_auto_pick("dense", 10240) == "10dense");
+        assert(common_card_preset_auto_pick("dense", 8192) == "8dense");
+        assert(common_card_preset_auto_pick("dense", 6144).empty());
+        assert(common_card_preset_auto_pick("", 24576).empty());
+        assert(common_card_preset_auto_pick("nosuch", 24576).empty());
+        {
+            common_params none;
+            assert(!parse_card({"--preset", "auto"}, none));                              // no -m
+            assert(!parse_card({"--preset", "auto", "-m", "/nonexistent/x.gguf"}, none)); // not a local file
+        }
         for (const std::string name : {"24dense", "12dense", "10dense", "8dense"}) {
             for (const auto & args : std::vector<std::vector<std::string>>{
                     {"--preset", name}, {name}, {"--preset", name, "headless"},

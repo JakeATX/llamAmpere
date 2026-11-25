@@ -246,6 +246,15 @@ int32_t common_arch_batch_24g(const std::string & arch) {
     return row ? (*row)["ub"].value("batch_24g", 0) : 0;
 }
 
+std::string common_arch_best_preset(const std::string & arch, bool card_24g) {
+    const json * row = arch_row(arch);
+    if (!row || !row->contains("best")) {
+        return {};
+    }
+    const json & best = (*row)["best"][card_24g ? "24g" : "small"];
+    return best.is_object() ? best.value("preset", "") : "";
+}
+
 // env names that were set before the table applied anything (user, launcher or card preset)
 static std::set<std::string> & env_preset() {
     static std::set<std::string> s;
