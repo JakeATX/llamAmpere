@@ -25825,6 +25825,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_norm_mrope_fuse({8, 1, 65536, 1}, mode));          // grid.y clamp loop
         test_cases.emplace_back(new test_norm_mrope_fuse({8, 1, 9, 65536}, mode));          // grid.z clamp loop
     }
+    // [NORM-ROWS-STATIC] fixed 128 / 256 column widths at >= 4096 rows (GGML_CUDA_NORM_ROWS_STATIC=1), plus the
+    // 4095-row and odd-shape controls that keep the dynamic kernel
+    for (int mode : {0, 1, 2}) {
+        for (bool strided : {false, true}) {
+            for (auto ne : std::vector<std::array<int64_t, 3>>{{128, 1, 4095}, {128, 1, 4096}, {256, 1, 4096}, {128, 7, 587}, {256, 16, 300}}) {
+                test_cases.emplace_back(new test_rms_norm_gate(ne, mode, strided));
+            }
+        }
+    }
+
     return test_cases;
 }
 #ifdef _MSC_VER
