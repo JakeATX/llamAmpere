@@ -20003,6 +20003,19 @@ static void add_inkattn_cases(std::vector<std::unique_ptr<test_case>> & cases, b
             add(kv, 2, 16, false, false, 2, {8, 1});
         }
     }
+    // [A8] Window attention folded HC mode (GGML_CUDA_INKATTN_FAST_HC=1): T=6..8 (R=18..24 > 16, 2 Q-tiles),
+    // R=32 boundary, declined R=36, both F16 and Q8_0 K/V, inkrel + gate, sinks, LSE, partial n_kv.
+    for (int64_t kv : {113, 1536}) {
+        for (int64_t nb : {6, 7, 8}) {
+            add(kv, nb, 24, true, false, 8, {3, 1}, GGML_TYPE_F16);
+            add(kv, nb, 24, false, kv >= 1000, 8, {3, 1}, GGML_TYPE_F16);
+            add(kv, nb, 24, true, false, 8, {3, 1}, GGML_TYPE_Q8_0);
+            cases.emplace_back(new test_flash_attn_ext_inkrel(24, 8, kv, nb, 1025, true, 0, GGML_TYPE_F16));
+            cases.emplace_back(new test_flash_attn_ext_inkrel(24, 8, kv, nb, 1025, true, 0, GGML_TYPE_Q8_0));
+        }
+    }
+    add(1536, 8, 32, true, false, 8, {4, 1}, GGML_TYPE_F16); // R=32 exact fast-hc max boundary
+    add(1536, 9, 32, true, false, 8, {4, 1}, GGML_TYPE_F16); // R=36 > 32 declined fallback
 }
 
 // NEONKERN: fused Inkling 2 Mini NVFP4 / Q8_0 MoE graph (gate_up [+ scale] + SITU + down [+ scale] + wsum)
@@ -25009,6 +25022,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         5, 24, 4, 10, 301, false, false, GGML_TYPE_TQ6_0, 128, true, GGML_TYPE_F32, 4, 4, 0, 0, 9)); // declined: lsa_blk > 0
     test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(
         5, 24, 4, 10, 301, false, false, GGML_TYPE_TQ6_0, 128, true, GGML_TYPE_TURBO4_0, 4, 4, 0));  // declined: non-F32 body
+    // [A8] Far 4/4 attention folded CI mode (GGML_SJKVARN_FAST_CI=1/2/3): 0-body-strip and 1-group partial-split
+    // ring edge cases exercising the NSTAGE=3 1-barrier loop boundary (s_lo == s_hi and short body).
+    for (int64_t n_q : {4, 5, 8}) {
+        test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(
+            n_q, 24, 4, 0, 1037, false, false, GGML_TYPE_TQ6_0, 128, true, GGML_TYPE_F32, 4, 4, 1));
+        test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(
+            n_q, 24, 4, 1, 1037, false, false, GGML_TYPE_TQ6_0, 128, true, GGML_TYPE_F32, 4, 4, 1));
+    }
     test_cases.emplace_back(new test_sj_kvarn_seal_dyn(256, 128, 4, 128, 384, 128 + 5*128, 128 + 7*128, 9, 3, 4, 4, 16, GGML_TYPE_TQ6_0, GGML_TYPE_F32, true));
     test_cases.emplace_back(new test_sj_kvarn_seal_dyn(256, 128, 4, 128, 384, 128 + 0*128, 128 + 2*128, 9, 3, 4, 4, 16, GGML_TYPE_TQ6_0, GGML_TYPE_F32, true));
     test_cases.emplace_back(new test_sj_kvarn_seal_dyn(256, 128, 4, 128, 384, 128 + 5*128, 128 + 7*128, 9, 3, 4, 4, 16, GGML_TYPE_TQ6_0, GGML_TYPE_TURBO4_0, true));

@@ -18,6 +18,7 @@
 #include "inkattn-fast.cuh"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <type_traits>
@@ -39,9 +40,10 @@ struct inkattn_fast_params {
     const int32_t * rp;  int64_t rp_t;
     int n_kv, T, g, H, Hkv;
     int W;
+    int n_cta, n_qt, R_pad;
     float scale;
-    float  * Op;         // [S][Hkv][W][16][D]
-    float2 * Mp;         // [S][Hkv][W][16]
+    float  * Op;         // [S][Hkv][W][16][D] (or [S][Hkv][n_cta][R_pad][D] in hc_mode)
+    float2 * Mp;         // [S][Hkv][W][16]    (or [S][Hkv][n_cta][R_pad]    in hc_mode)
 };
 
 static __device__ __forceinline__ void inkattn_fast_mma(
@@ -113,7 +115,7 @@ static __device__ __forceinline__ uint4 inkattn_fast_ld8(const char * row, const
     }
 }
 
-template <bool rows16, bool rel, bool q8>
+template <bool rows16, bool rel, bool q8, bool hc_mode = false>
 static __global__ void __launch_bounds__(INKATTN_FAST_WARPS*WARP_SIZE, 4)
 inkattn_fast_decode(const inkattn_fast_params p) {
 #ifdef AMPERE_MMA_AVAILABLE
@@ -121,13 +123,15 @@ inkattn_fast_decode(const inkattn_fast_params p) {
     const int lane = threadIdx.x % WARP_SIZE;
     const int warp = threadIdx.x / WARP_SIZE;
     const int kvh  = blockIdx.y;
-    const int seq  = blockIdx.z;
+    const int seq  = hc_mode ? (int) (blockIdx.z / p.n_qt) : (int) blockIdx.z;
+    const int qt   = hc_mode ? (int) (blockIdx.z % p.n_qt) : 0;
+    const int q_off = hc_mode ? 16 * qt : 0;
     const int c    = lane & 3;
     const int ln   = lane >> 2;
     const int R    = p.g*p.T;
 
-    const int r0 = ln;
-    const int r1 = ln + 8;
+    const int r0 = q_off + ln;
+    const int r1 = q_off + ln + 8;
 
     // Cooperatively stage pre-scaled f16 Q fragments into 4 KB SMEM (shared by all 4 warps in CTA),
     // plus the 16-row mask/INKREL row pointers (384 B SMEM -> frees 12 regs/thread across KQ+PV loops!).
@@ -166,7 +170,7 @@ inkattn_fast_decode(const inkattn_fast_params p) {
         s_qa[2*s + 1][lane] = make_uint4(q1_r0, q1_r1, q1_z0, q1_z1);
 
         if (threadIdx.x < 16) {
-            const int rr = (int)threadIdx.x < R ? (int)threadIdx.x : R - 1;
+            const int rr = q_off + (int)threadIdx.x < R ? q_off + (int)threadIdx.x : R - 1;
             const int hh = kvh*p.g + rr % p.g;
             const int tq = rr / p.g;
             s_mrow[threadIdx.x] = reinterpret_cast<const half *>(
@@ -180,8 +184,10 @@ inkattn_fast_decode(const inkattn_fast_params p) {
     __syncthreads();
 
     const int wi = blockIdx.x*INKATTN_FAST_WARPS + warp;
-    if (wi >= p.W) {
-        return;
+    if constexpr (!hc_mode) {
+        if (wi >= p.W) {
+            return;
+        }
     }
 
     const char * Kh = p.K + seq*p.nbk3 + kvh*p.nbk2;
@@ -205,8 +211,8 @@ inkattn_fast_decode(const inkattn_fast_params p) {
         const bool full = k0 + 16 <= p.n_kv;
 
         // 1. Load mask FIRST (16 keys x 2 rows) and skip all-(-INF) tiles before touching K, V, or rel_pos/tab!
-        const half * mrow0 = s_mrow[r0];
-        const half * mrow1 = rows16 ? s_mrow[r1] : mrow0;
+        const half * mrow0 = s_mrow[ln];
+        const half * mrow1 = rows16 ? s_mrow[ln + 8] : mrow0;
         float2 mk00, mk10, mk01, mk11;
         const int key_m0 = k0 + 2*c;
         const int key_m1 = k0 + 8 + 2*c;
@@ -237,9 +243,9 @@ inkattn_fast_decode(const inkattn_fast_params p) {
         }
 
         // Bit-exact dead-tile check: if all live rows see -INF across all 16 keys, this tile contributes exactly 0.
-        bool any_live = (mk00.x != -INFINITY) | (mk00.y != -INFINITY) | (mk10.x != -INFINITY) | (mk10.y != -INFINITY);
+        bool any_live = (!hc_mode || r0 < R) && ((mk00.x != -INFINITY) | (mk00.y != -INFINITY) | (mk10.x != -INFINITY) | (mk10.y != -INFINITY));
         if constexpr (rows16) {
-            any_live |= (mk01.x != -INFINITY) | (mk01.y != -INFINITY) | (mk11.x != -INFINITY) | (mk11.y != -INFINITY);
+            any_live |= (!hc_mode || r1 < R) && ((mk01.x != -INFINITY) | (mk01.y != -INFINITY) | (mk11.x != -INFINITY) | (mk11.y != -INFINITY));
         }
         if (!__any_sync(0xFFFFFFFF, any_live)) {
             continue;
@@ -247,15 +253,15 @@ inkattn_fast_decode(const inkattn_fast_params p) {
 
         // Apply INKREL relative bias only on finite mask entries (f16(mask + bias) matches dense path bitwise).
         if constexpr (rel) {
-            const float   * trow0 = s_trow[r0];
-            const int32_t * rrow0 = s_rrow[r0];
+            const float   * trow0 = s_trow[ln];
+            const int32_t * rrow0 = s_rrow[ln];
             if (mk00.x != -INFINITY) mk00.x = __half2float(__float2half_rn(mk00.x + __ldg(trow0 + (int64_t)__ldg(rrow0 + key_m0 + 0)*p.tab_h1)));
             if (mk00.y != -INFINITY) mk00.y = __half2float(__float2half_rn(mk00.y + __ldg(trow0 + (int64_t)__ldg(rrow0 + key_m0 + 1)*p.tab_h1)));
             if (mk10.x != -INFINITY) mk10.x = __half2float(__float2half_rn(mk10.x + __ldg(trow0 + (int64_t)__ldg(rrow0 + key_m1 + 0)*p.tab_h1)));
             if (mk10.y != -INFINITY) mk10.y = __half2float(__float2half_rn(mk10.y + __ldg(trow0 + (int64_t)__ldg(rrow0 + key_m1 + 1)*p.tab_h1)));
             if constexpr (rows16) {
-                const float   * trow1 = s_trow[r1];
-                const int32_t * rrow1 = s_rrow[r1];
+                const float   * trow1 = s_trow[ln + 8];
+                const int32_t * rrow1 = s_rrow[ln + 8];
                 if (mk01.x != -INFINITY) mk01.x = __half2float(__float2half_rn(mk01.x + __ldg(trow1 + (int64_t)__ldg(rrow1 + key_m0 + 0)*p.tab_h1)));
                 if (mk01.y != -INFINITY) mk01.y = __half2float(__float2half_rn(mk01.y + __ldg(trow1 + (int64_t)__ldg(rrow1 + key_m0 + 1)*p.tab_h1)));
                 if (mk11.x != -INFINITY) mk11.x = __half2float(__float2half_rn(mk11.x + __ldg(trow1 + (int64_t)__ldg(rrow1 + key_m1 + 0)*p.tab_h1)));
@@ -401,6 +407,71 @@ inkattn_fast_decode(const inkattn_fast_params p) {
         sm1 += __shfl_xor_sync(0xFFFFFFFF, sm1, 2);
     }
 
+    // [A8] Opt-in HC mode: in-CTA 4-warp SMEM reduction (4 rows/pass -> 8.7 KB dyn SMEM, 13.2 KB total -> 4 CTAs/SM inside 64 KB).
+    if constexpr (hc_mode) {
+        extern __shared__ __align__(16) char smem_hc[];
+        float2 * sMp = reinterpret_cast<float2 *>(smem_hc);       // 4 * 16 * 8 = 512 B
+        float  * sOp = reinterpret_cast<float  *>(smem_hc + 512); // 4 * 4 * 128 * 4 = 8192 B
+        if (c == 0) {
+            sMp[warp * 16 + ln] = make_float2(mx0, sm0);
+            if constexpr (rows16) {
+                sMp[warp * 16 + ln + 8] = make_float2(mx1, sm1);
+            }
+        }
+        const int64_t cta_base = ((int64_t)(seq * p.Hkv + kvh) * p.n_cta + (int)blockIdx.x) * p.R_pad + q_off;
+        constexpr int NPASS = rows16 ? 4 : 2;
+#pragma unroll
+        for (int pass = 0; pass < NPASS; ++pass) {
+            const int rl_w  = ln & 3;
+            const int r_loc = 4 * pass + rl_w;
+            const float mxi = (pass < 2) ? mx0 : mx1;
+            if ((ln >> 2) == (pass & 1) && q_off + r_loc < R && mxi != -INFINITY) {
+                float * so = sOp + (warp * 4 + rl_w) * D;
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const int j = 4 * k;
+                    if (pass < 2) {
+                        *reinterpret_cast<float4 *>(so + 32 * c + j)      = make_float4(O[j+0][0], O[j+1][0], O[j+2][0], O[j+3][0]);
+                        *reinterpret_cast<float4 *>(so + 32 * c + 16 + j) = make_float4(O[j+0][1], O[j+1][1], O[j+2][1], O[j+3][1]);
+                    } else {
+                        *reinterpret_cast<float4 *>(so + 32 * c + j)      = make_float4(O[j+0][2], O[j+1][2], O[j+2][2], O[j+3][2]);
+                        *reinterpret_cast<float4 *>(so + 32 * c + 16 + j) = make_float4(O[j+0][3], O[j+1][3], O[j+2][3], O[j+3][3]);
+                    }
+                }
+            }
+            __syncthreads();
+            const int r_in_tile = 4 * pass + warp;
+            if (q_off + r_in_tile < R) {
+                const float2 m0 = sMp[0 * 16 + r_in_tile];
+                const float2 m1 = sMp[1 * 16 + r_in_tile];
+                const float2 m2 = sMp[2 * 16 + r_in_tile];
+                const float2 m3 = sMp[3 * 16 + r_in_tile];
+                const float M = fmaxf(fmaxf(m0.x, m1.x), fmaxf(m2.x, m3.x));
+                float L = 0.0f;
+                if (M != -INFINITY) {
+                    const float f0 = m0.x != -INFINITY ? __expf(m0.x - M) : 0.0f;
+                    const float f1 = m1.x != -INFINITY ? __expf(m1.x - M) : 0.0f;
+                    const float f2 = m2.x != -INFINITY ? __expf(m2.x - M) : 0.0f;
+                    const float f3 = m3.x != -INFINITY ? __expf(m3.x - M) : 0.0f;
+                    L = f0 * m0.y + f1 * m1.y + f2 * m2.y + f3 * m3.y;
+                    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                    if (f0 != 0.0f) { const float4 v = reinterpret_cast<const float4 *>(sOp + (0 * 4 + warp) * D)[lane]; acc.x += f0*v.x; acc.y += f0*v.y; acc.z += f0*v.z; acc.w += f0*v.w; }
+                    if (f1 != 0.0f) { const float4 v = reinterpret_cast<const float4 *>(sOp + (1 * 4 + warp) * D)[lane]; acc.x += f1*v.x; acc.y += f1*v.y; acc.z += f1*v.z; acc.w += f1*v.w; }
+                    if (f2 != 0.0f) { const float4 v = reinterpret_cast<const float4 *>(sOp + (2 * 4 + warp) * D)[lane]; acc.x += f2*v.x; acc.y += f2*v.y; acc.z += f2*v.z; acc.w += f2*v.w; }
+                    if (f3 != 0.0f) { const float4 v = reinterpret_cast<const float4 *>(sOp + (3 * 4 + warp) * D)[lane]; acc.x += f3*v.x; acc.y += f3*v.y; acc.z += f3*v.z; acc.w += f3*v.w; }
+                    reinterpret_cast<float4 *>(p.Op + (cta_base + r_in_tile) * D)[lane] = acc;
+                }
+                if (lane == 0) {
+                    p.Mp[cta_base + r_in_tile] = make_float2(M, L);
+                }
+            }
+            if (pass + 1 < NPASS) {
+                __syncthreads();
+            }
+        }
+        return;
+    }
+
     const int64_t base = ((int64_t)(seq*p.Hkv + kvh)*p.W + wi)*16;
 
     // Vectorized float4 Op stores, skipped completely for rows that saw no finite tiles (mx == -INF).
@@ -514,6 +585,85 @@ inkattn_fast_combine(
     }
 }
 
+// [A8] Single-wave 4-warp/CTA parallel combine over n_cta L2-resident CTA partials (handles aligned or unaligned dst/gate).
+static __global__ void __launch_bounds__(128, 8)
+inkattn_fast_combine_hc(
+        const float * __restrict__ Op, const float2 * __restrict__ Mp, const float * __restrict__ sinks,
+        char * __restrict__ dst, const int64_t nbd1, const int64_t nbd2, const int64_t nbd3,
+        float * __restrict__ lse, const float * __restrict__ gate, const int64_t gate_t,
+        const int n_cta, const int R_pad, const int g, const int H, const int T, const int Hkv,
+        const int dst_al16, const int gate_al16) {
+    constexpr int D = INKATTN_FAST_D;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int idx  = blockIdx.x * 4 + warp;
+    if (idx >= H * T) {
+        return;
+    }
+    const int h   = idx % H;
+    const int j   = idx / H;
+    const int seq = blockIdx.y;
+    const int kvh = h / g;
+    const int r   = j * g + h % g;
+    const int64_t base = (int64_t)(seq * Hkv + kvh) * n_cta * R_pad + r;
+
+    float M = -INFINITY;
+    for (int u = lane; u < n_cta; u += WARP_SIZE) {
+        M = fmaxf(M, Mp[base + (int64_t)u * R_pad].x);
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        M = fmaxf(M, __shfl_xor_sync(0xFFFFFFFF, M, off));
+    }
+
+    float  L   = 0.0f;
+    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (M != -INFINITY) {
+        for (int u0 = 0; u0 < n_cta; u0 += WARP_SIZE) {
+            const int nu = min(WARP_SIZE, n_cta - u0);
+            const float2 msl = lane < nu ? Mp[base + (int64_t)(u0 + lane) * R_pad] : make_float2(-INFINITY, 0.0f);
+            for (int u = 0; u < nu; ++u) {
+                const float msx = __shfl_sync(0xFFFFFFFF, msl.x, u);
+                const float msy = __shfl_sync(0xFFFFFFFF, msl.y, u);
+                if (msx != -INFINITY) {
+                    const float f = __expf(msx - M);
+                    const float4 ov = reinterpret_cast<const float4 *>(Op + (base + (int64_t)(u0 + u) * R_pad) * D)[lane];
+                    L     += f * msy;
+                    acc.x += f * ov.x; acc.y += f * ov.y; acc.z += f * ov.z; acc.w += f * ov.w;
+                }
+            }
+        }
+    }
+    if (sinks) {
+        const float s  = sinks[h];
+        const float M2 = fmaxf(M, s);
+        const float f  = M == -INFINITY ? 0.0f : __expf(M - M2);
+        L     = L * f + __expf(s - M2);
+        acc.x *= f; acc.y *= f; acc.z *= f; acc.w *= f;
+        M = M2;
+    }
+    const float inv = L > 0.0f ? (1.0f / L) : 0.0f;
+    float4 res = make_float4(acc.x * inv, acc.y * inv, acc.z * inv, acc.w * inv);
+    if (gate) {
+        const float * gp = gate + (int64_t)j * gate_t + h * D + 4 * lane;
+        const float4 gv = gate_al16 ? *reinterpret_cast<const float4 *>(gp) : make_float4(gp[0], gp[1], gp[2], gp[3]);
+        res.x *= 1.0f / (1.0f + expf(-gv.x));
+        res.y *= 1.0f / (1.0f + expf(-gv.y));
+        res.z *= 1.0f / (1.0f + expf(-gv.z));
+        res.w *= 1.0f / (1.0f + expf(-gv.w));
+    }
+    char * dp = dst + seq * nbd3 + j * nbd2 + h * nbd1 + 16 * lane;
+    if (dst_al16) {
+        *reinterpret_cast<float4 *>(dp) = res;
+    } else {
+        float * df = reinterpret_cast<float *>(dp);
+        df[0] = res.x; df[1] = res.y; df[2] = res.z; df[3] = res.w;
+    }
+    if (lse && lane == 0) {
+        lse[((int64_t)seq * T + j) * H + h] = L > 0.0f ? M + logf(L) : -INFINITY;
+    }
+}
+
 static int inkattn_fast_env_int(const char * name, const int def) {
     const char * e = getenv(name);
     return e && *e ? atoi(e) : def;
@@ -529,6 +679,14 @@ bool ggml_cuda_inkattn_fast_enabled() {
     static const bool on = [] {
         const char * e = getenv("GGML_CUDA_INKATTN_FAST");
         return !(e && *e) || atoi(e) != 0; // default ON (gated at 100K on the card); GGML_CUDA_INKATTN_FAST=0 = baseline inkattn.cu kernel
+    }();
+    return on;
+}
+
+bool ggml_cuda_inkattn_fast_hc_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_INKATTN_FAST_HC");
+        return e && *e && atoi(e) != 0;
     }();
     return on;
 }
@@ -563,6 +721,78 @@ void ggml_cuda_inkattn_fast_launch(
     static const int tgt_wps = inkattn_fast_env_int("GGML_CUDA_INKATTN_WPS", 16);
     static const int min_tpw = inkattn_fast_env_int("GGML_CUDA_INKATTN_TPW", 4);
     const int NT = (n_kv + 15) / 16;
+
+    // [A8] Opt-in folded HC mode (GGML_CUDA_INKATTN_FAST_HC=1, default OFF):
+    // in-CTA 4-warp SMEM reduction + single-wave 4-warp combine + g*T <= 32 Q-tiling, keeping 4 CTAs/SM & full guard set.
+    if (ggml_cuda_inkattn_fast_hc_enabled()) {
+        const int R     = g * T;
+        const int n_qt  = (R + 15) / 16;
+        const int R_pad = n_qt * 16;
+        static const int hc_wps = inkattn_fast_env_int("GGML_CUDA_INKATTN_WPS", 8);
+        static const int hc_tpw = inkattn_fast_env_int("GGML_CUDA_INKATTN_TPW", 4);
+        int W = (nsm * hc_wps + S * Hkv * n_qt - 1) / (S * Hkv * n_qt);
+        W = std::min(W, std::max(1, NT / std::max(1, hc_tpw)));
+        W = std::min(W, 32);
+        const int n_cta = std::max(1, (W + INKATTN_FAST_WARPS - 1) / INKATTN_FAST_WARPS);
+        W = n_cta * INKATTN_FAST_WARPS;
+
+        ggml_cuda_pool_alloc<float>  Op(ctx.pool(), (size_t) S * Hkv * n_cta * R_pad * INKATTN_FAST_D);
+        ggml_cuda_pool_alloc<float2> Mp(ctx.pool(), (size_t) S * Hkv * n_cta * R_pad);
+
+        inkattn_fast_params p{};
+        p.Q = (const char *) Q->data; p.nbq1 = Q->nb[1]; p.nbq2 = Q->nb[2]; p.nbq3 = Q->nb[3];
+        p.K = (const char *) K->data; p.nbk1 = K->nb[1]; p.nbk2 = K->nb[2]; p.nbk3 = K->nb[3];
+        p.V = (const char *) V->data; p.nbv1 = V->nb[1]; p.nbv2 = V->nb[2]; p.nbv3 = V->nb[3];
+        p.M = (const char *) mask->data; p.nbm1 = mask->nb[1]; p.nbm2 = mask->nb[2]; p.nbm3 = mask->nb[3];
+        p.ne32 = (int) mask->ne[2]; p.ne33 = (int) mask->ne[3];
+        p.mask_al4 = inkattn_fast_aligned(mask->data, mask->nb[1], mask->nb[2], mask->nb[3], 4) ? 1 : 0;
+        p.kv_al4   = (inkattn_fast_aligned(K->data, K->nb[1], K->nb[2], K->nb[3], 4) &&
+                      inkattn_fast_aligned(V->data, V->nb[1], V->nb[2], V->nb[3], 4)) ? 1 : 0;
+        p.n_kv = n_kv; p.T = T; p.g = g; p.H = H; p.Hkv = Hkv; p.W = W; p.n_cta = n_cta; p.n_qt = n_qt; p.R_pad = R_pad;
+        p.scale = scale; p.Op = Op.get(); p.Mp = Mp.get();
+        p.tab = nullptr; p.tab_h1 = 0; p.tab_t = 0; p.rp = nullptr; p.rp_t = 0;
+        if (inkrel && tab && rp) {
+            p.tab = (const float *) tab->data; p.tab_h1 = tab->nb[1]/sizeof(float); p.tab_t = tab->nb[2]/sizeof(float);
+            p.rp  = (const int32_t *) rp->data; p.rp_t = rp->nb[1]/sizeof(int32_t);
+        }
+
+        static std::atomic_flag engaged = ATOMIC_FLAG_INIT;
+        if (!engaged.test_and_set(std::memory_order_relaxed)) {
+            GGML_LOG_INFO("ENGAGED GGML_CUDA_INKATTN_FAST_HC: inkattn_fast_decode_hc first launch T=%d H=%d Hkv=%d n_kv=%d\n",
+                T, H, Hkv, n_kv);
+        }
+
+        constexpr size_t hc_smem = 512 + (size_t) INKATTN_FAST_WARPS * 4 * INKATTN_FAST_D * sizeof(float);
+        cudaStream_t stream = ctx.stream();
+        const dim3 grid(n_cta, Hkv, S * n_qt);
+        auto launch_hc = [&](auto r16, auto rel, auto kq8) {
+            inkattn_fast_decode<decltype(r16)::value, decltype(rel)::value, decltype(kq8)::value, true>
+                <<<grid, INKATTN_FAST_WARPS*WARP_SIZE, hc_smem, stream>>>(p);
+        };
+        using T_ = std::true_type;
+        using F_ = std::false_type;
+        if (q8) {
+            if (inkrel) { rows16 ? launch_hc(T_{}, T_{}, T_{}) : launch_hc(F_{}, T_{}, T_{}); }
+            else        { rows16 ? launch_hc(T_{}, F_{}, T_{}) : launch_hc(F_{}, F_{}, T_{}); }
+        } else {
+            if (inkrel) { rows16 ? launch_hc(T_{}, T_{}, F_{}) : launch_hc(F_{}, T_{}, F_{}); }
+            else        { rows16 ? launch_hc(T_{}, F_{}, F_{}) : launch_hc(F_{}, F_{}, F_{}); }
+        }
+        CUDA_CHECK(cudaGetLastError());
+
+        const int dst_al16  = inkattn_fast_aligned(dst->data, dst->nb[1], dst->nb[2], dst->nb[3], 16) ? 1 : 0;
+        const int gate_al16 = (gate && (reinterpret_cast<uintptr_t>(gate->data) % 16) == 0 && (gate->nb[1] % 16) == 0) ? 1 : 0;
+        inkattn_fast_combine_hc<<<dim3((H * T + 3) / 4, S, 1), 128, 0, stream>>>(
+            Op.get(), Mp.get(), snk ? (const float *) snk->data : nullptr,
+            (char *) dst->data, dst->nb[1], dst->nb[2], dst->nb[3],
+            lse ? (float *) lse->data : nullptr,
+            gate ? (const float *) gate->data : nullptr,
+            gate ? (int64_t)(gate->nb[1]/sizeof(float)) : 0,
+            n_cta, R_pad, g, H, T, Hkv, dst_al16, gate_al16);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+
     int W = (nsm*tgt_wps + S*Hkv - 1) / (S*Hkv);
     W = std::min(W, std::max(1, NT / std::max(1, min_tpw)));
     W = std::max(W, 1);
@@ -570,7 +800,7 @@ void ggml_cuda_inkattn_fast_launch(
     ggml_cuda_pool_alloc<float>  Op(ctx.pool(), (size_t) S*Hkv*W*16*INKATTN_FAST_D);
     ggml_cuda_pool_alloc<float2> Mp(ctx.pool(), (size_t) S*Hkv*W*16);
 
-    inkattn_fast_params p;
+    inkattn_fast_params p{};
     p.Q = (const char *) Q->data; p.nbq1 = Q->nb[1]; p.nbq2 = Q->nb[2]; p.nbq3 = Q->nb[3];
     p.K = (const char *) K->data; p.nbk1 = K->nb[1]; p.nbk2 = K->nb[2]; p.nbk3 = K->nb[3];
     p.V = (const char *) V->data; p.nbv1 = V->nb[1]; p.nbv2 = V->nb[2]; p.nbv3 = V->nb[3];

@@ -709,8 +709,9 @@ static bool inkattn_check(const int cc, const ggml_tensor * dst, const int mode,
     const int S   = (int) Q->ne[3];
     const int g   = H / Hkv;
     const int n_kv = (int) K->ne[1];
-    // [INK180] the opt-in hc kernel (GGML_CUDA_INKATTN_HC=1, F16 K/V, no row groups) takes up to 32 query rows
-    const int max_r = (!q8 && rows == 0 && ggml_cuda_inkattn_hc_enabled()) ? 32 : 16;
+    // [INK180] the opt-in hc / fast-hc kernels (no row groups) take up to 32 query rows
+    const bool fast_hc = ggml_cuda_inkattn_fast_enabled() && ggml_cuda_inkattn_fast_hc_enabled();
+    const int max_r = (rows == 0 && ((!q8 && ggml_cuda_inkattn_hc_enabled()) || fast_hc)) ? 32 : 16;
     if (g*(rows > 0 ? rows : T) > max_r || mask->ne[0] < n_kv || mask->ne[1] < T || H % mask->ne[2] != 0 || S % mask->ne[3] != 0) {
         return false;
     }
@@ -728,8 +729,8 @@ static bool inkattn_check(const int cc, const ggml_tensor * dst, const int mode,
     if (lse && (!ggml_is_contiguous(lse) || lse->ne[0] != H || lse->ne[1] != T || lse->ne[2] != S)) {
         return false;
     }
-    if (g*(rows > 0 ? rows : T) > 16) {
-        // [INK180] 17..32 rows: only the hc kernel runs these, so its own launch conditions are checked here
+    if (g*(rows > 0 ? rows : T) > 16 && !fast_hc) {
+        // [INK180] 17..32 rows: only the hc kernel runs these when fast-hc is off, so check its alignment here
         const ggml_tensor * hc_gate = inkrel ? ggml_flash_attn_ext_inkrel_gate(dst) : nullptr;
         if (!inkattn_aligned(dst->data, dst->nb[1], dst->nb[2], dst->nb[3], 16) ||
                 (hc_gate && ((reinterpret_cast<uintptr_t>(hc_gate->data) % 16) != 0 || (hc_gate->nb[1] % 16) != 0))) {
@@ -795,8 +796,8 @@ bool ggml_cuda_inkattn_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         if (ggml_cuda_inkattn_hc_try(ctx, dst)) {
             return true;
         }
-        if ((Q->ne[2] / K->ne[2])*Q->ne[1] > 16) {
-            return false; // only the hc kernel holds more than 16 rows
+        if ((Q->ne[2] / K->ne[2])*Q->ne[1] > 16 && !(ggml_cuda_inkattn_fast_enabled() && ggml_cuda_inkattn_fast_hc_enabled())) {
+            return false; // only the hc / fast-hc kernels hold more than 16 rows
         }
     }
 
