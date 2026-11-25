@@ -17393,6 +17393,99 @@ struct test_flash_attn_ext_large_logits : public test_flash_attn_ext {
     }
 };
 
+// [I8QK-PP] Ping-pong int8-QK prefill coverage (GGML_CUDA_FA_I8QK_PP=1):
+//   pp_mask = 0: standard mask (used for partial-KV / sinks / LSE fallback checks)
+//   pp_mask = 1: striped tile-class F16 mask (fl 0 leading/middle/trailing skip, fl 1 all-zero, fl 2 mixed with biases)
+//   pp_mask = 2: single unmasked KV tile (fl 2 on tile 2 only, all other tiles fl 0)
+//   pp_mask = 3: striped tile-class binary mask paired with its 1-bit packed I32 twin (packed_mode = 2)
+struct test_flash_attn_ext_i8qk_pp : public test_flash_attn_ext {
+    const int pp_mask;
+
+    test_flash_attn_ext_i8qk_pp(int pp_mask, int64_t hs, int64_t nh, std::array<int64_t, 2> nr23, int64_t kv, int64_t nb,
+                                bool sinks, ggml_type type_K, ggml_type type_V,
+                                std::array<int32_t, 4> permute = {0, 1, 2, 3}, bool kv_view = true, bool lse = false)
+        : test_flash_attn_ext(hs, hs, nh, nr23, kv, nb, true, sinks, 0.0f, 0.0f, GGML_PREC_F32, type_K, type_V, permute, kv_view),
+          pp_mask(pp_mask) {
+        lse_out = lse;
+        if (pp_mask == 3) {
+            packed_mode = 2;
+        }
+    }
+
+    std::string vars() override {
+        return test_flash_attn_ext::vars() + ",i8qk_pp=" + std::to_string(pp_mask);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "FLASH_ATTN_EXT";
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        if (pp_mask == 3) {
+            const int64_t rows = nb*nr23[1];
+            packed_vis.assign((size_t) (kv*rows), 0);
+            for (int64_t r = 0; r < rows; ++r) {
+                uint8_t * row = packed_vis.data() + r*kv;
+                for (int64_t k = 0; k < kv; ++k) {
+                    const int64_t kt = k / 64;
+                    const int64_t kl = k % 64;
+                    bool vis = false;
+                    if (kt == 0 || kt == 3 || kt == (kv/64) - 1) {
+                        vis = false; // fully masked tile (flags 0)
+                    } else if (kt == 2 || kt == 5) {
+                        vis = true;  // all-zero tile (flags 1)
+                    } else if (kt == 1) {
+                        // mixed tile (flags 2): group 1 has rows completely masked in this tile (tests mu = 0 on -inf)
+                        vis = (r % 128) < 64 ? (kl < 32) : ((r % 4) != 0 && kl >= 32);
+                    } else if (kt == 4) {
+                        vis = ((kl + r) % 3) != 0;
+                    } else {
+                        vis = kl < 1 + (r % 63);
+                    }
+                    row[k] = vis ? 1 : 0;
+                }
+            }
+            test_flash_attn_ext::initialize_tensors(ctx);
+            return;
+        }
+        test_flash_attn_ext::initialize_tensors(ctx);
+        if (pp_mask == 0) {
+            return;
+        }
+        ggml_tensor * m = ggml_get_tensor(ctx, "m");
+        const int64_t rows = ggml_nrows(m);
+        std::vector<ggml_fp16_t> data((size_t) (kv*rows), ggml_fp32_to_fp16(-INFINITY));
+        for (int64_t r = 0; r < rows; ++r) {
+            ggml_fp16_t * row = data.data() + r*kv;
+            for (int64_t k = 0; k < kv; ++k) {
+                const int64_t kt = k / 64;
+                const int64_t kl = k % 64;
+                float v = -INFINITY;
+                if (pp_mask == 2) {
+                    if (kt == 2 && kl < 16 + (r % 32)) {
+                        v = 0.0f;
+                    }
+                } else {
+                    if (kt == 0 || kt == 3 || kt == (kv/64) - 1) {
+                        v = -INFINITY; // fully masked tile (flags 0)
+                    } else if (kt == 2 || kt == 5) {
+                        v = 0.0f;      // all-zero tile (flags 1)
+                    } else if (kt == 1) {
+                        v = ((r % 128) < 64 ? (kl < 32) : ((r % 4) != 0 && kl >= 32)) ? 0.0f : -INFINITY;
+                    } else if (kt == 4) {
+                        v = ((kl + r) % 3) != 0 ? 0.125f*(float) (((k + 3*r) % 9) - 4) : -INFINITY;
+                    } else {
+                        v = kl < 1 + (r % 63) ? 0.0f : -INFINITY;
+                    }
+                }
+                row[k] = ggml_fp32_to_fp16(v);
+            }
+        }
+        ggml_backend_tensor_set(m, data.data(), 0, data.size()*sizeof(ggml_fp16_t));
+    }
+};
+
 // GGML_OP_FLASH_ATTN_EXT with kv_rows: each q slice attends to its own list of K/V cache rows
 struct test_flash_attn_ext_kv_rows : public test_case {
     const int64_t hs;
@@ -23952,6 +24045,39 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             auto * t = new test_flash_attn_ext(128, 128, 4, {6, 1}, kv, 128, true, true, 0, 0, GGML_PREC_F32, types.first, types.second, {0, 1, 2, 3}, true, false, 0, 0, 24);
             t->lse_out = true;
             test_cases.emplace_back(t);
+        }
+    }
+    // [I8QK-PP] Ping-pong int8-QK prefill cases (GGML_CUDA_FA_I8QK_PP=1; PV16 default on).
+    // Covers D = 128 and 256, NS = 1 (Q8_0 / F16) and NS = D/128 (TQ5_0 / TQ6_0 KCB), masks with fully masked tiles
+    // (leading/middle/trailing skip, single live tile, packed 1-bit I32 twin), partial query groups (nb 64/96/200),
+    // plus out-of-scope fallback checks (partial last KV tile 531, sinks, LSE output) under the same flag.
+    for (int64_t hs : {128, 256}) {
+        for (const auto & types : {std::pair{GGML_TYPE_Q8_0,  GGML_TYPE_Q8_0},
+                                   std::pair{GGML_TYPE_Q8_0,  GGML_TYPE_TURBO4_0},
+                                   std::pair{GGML_TYPE_TQ5_0, GGML_TYPE_TURBO4_0},
+                                   std::pair{GGML_TYPE_TQ6_0, GGML_TYPE_TURBO4_0},
+                                   std::pair{GGML_TYPE_F16,   GGML_TYPE_F16}}) {
+            test_cases.emplace_back(new test_flash_attn_ext_i8qk_pp(1, hs, 2, {6, 1}, 512, 200, false, types.first, types.second, {0, 2, 1, 3}, false));
+        }
+        for (const auto & types : {std::pair{GGML_TYPE_Q8_0,  GGML_TYPE_Q8_0},
+                                   std::pair{GGML_TYPE_TQ5_0, GGML_TYPE_TURBO4_0}}) {
+            test_cases.emplace_back(new test_flash_attn_ext_i8qk_pp(1, hs, 2, {6, 1}, 512, 64, false, types.first, types.second));
+            test_cases.emplace_back(new test_flash_attn_ext_i8qk_pp(1, hs, 2, {6, 1}, 512, 96, false, types.first, types.second));
+        }
+        for (const auto & types : {std::pair{GGML_TYPE_Q8_0,  GGML_TYPE_Q8_0},
+                                   std::pair{GGML_TYPE_TQ5_0, GGML_TYPE_TURBO4_0},
+                                   std::pair{GGML_TYPE_F16,   GGML_TYPE_F16}}) {
+            test_cases.emplace_back(new test_flash_attn_ext_i8qk_pp(2, hs, 2, {6, 1}, 512, 128, false, types.first, types.second));
+            test_cases.emplace_back(new test_flash_attn_ext_i8qk_pp(0, hs, 2, {6, 1}, 531, 128, false, types.first, types.second));
+            test_cases.emplace_back(new test_flash_attn_ext_i8qk_pp(1, hs, 2, {6, 1}, 512, 128, true,  types.first, types.second));
+            test_cases.emplace_back(new test_flash_attn_ext_i8qk_pp(1, hs, 2, {6, 1}, 512, 128, false, types.first, types.second, {0, 1, 2, 3}, true, true));
+            test_cases.emplace_back(new test_flash_attn_ext_i8qk_pp(0, hs, 2, {6, 1}, 531, 128, true,  types.first, types.second, {0, 1, 2, 3}, true, true));
+        }
+        for (const auto & types : {std::pair{GGML_TYPE_Q8_0,  GGML_TYPE_Q8_0},
+                                   std::pair{GGML_TYPE_TQ5_0, GGML_TYPE_TURBO4_0},
+                                   std::pair{GGML_TYPE_TQ6_0, GGML_TYPE_TURBO4_0},
+                                   std::pair{GGML_TYPE_F16,   GGML_TYPE_F16}}) {
+            test_cases.emplace_back(new test_flash_attn_ext_i8qk_pp(3, hs, 2, {6, 1}, 512, 200, false, types.first, types.second, {0, 2, 1, 3}, false));
         }
     }
 
