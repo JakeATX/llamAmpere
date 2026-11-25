@@ -3437,8 +3437,6 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
             {
                 n_tasks = 1;
             } break;
-        case GGML_OP_MOE_OG_SLOTS: // CUDA only (ONEGRAPH): n_tasks stays 0, as before this case was listed
-            break;
         case GGML_OP_COUNT:
             {
                 GGML_ABORT("fatal error");
