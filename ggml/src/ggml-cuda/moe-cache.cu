@@ -10381,8 +10381,21 @@ static void moe_cs_prepare(moe_cache_session & session) {
             }
         }
         const bool first = moe_cs_env_float("GGML_MOE_CPU_SPLIT_FIRST", 0.0f) != 0.0f;
+        // fork CPUSPLIT88: GGML_MOE_CPU_SPLIT_PARTIAL_AUTO=1 turns partial misses on when the probed link makes even the
+        // smallest projection copy dearer than one host job (default off; an explicit FIRST or PARTIAL still wins).
+        bool partial_auto = false;
+        if (moe_cs_env_float("GGML_MOE_CPU_SPLIT_PARTIAL_AUTO", 0.0f) != 0.0f && cpu_ok && !first &&
+                timed_layer >= 0 && timed_layer < (int) session.mj_groups.size()) {
+            const auto & group = session.mj_groups[timed_layer];
+            if (group[0] && group[1] && group[2]) {
+                float bytes[3];
+                for (int k = 0; k < 3; ++k) { bytes[k] = (float) moe_missjoin_copy_bytes(*group[k]); }
+                partial_auto = moe_cs_auto_partial(g_cs_route_ns, g_cs_fixed_ns, g_cs_ns_per_byte, bytes);
+            }
+            MOE_CACHE_LOG("[moe-cache] cpu split: PARTIAL_AUTO ENGAGED -> partial experts %s\n", partial_auto ? "on" : "off");
+        }
         g_cs_adapt = moe_cs_env_float("GGML_MOE_CPU_SPLIT_ADAPT", first ? 1.0f : 0.0f) != 0.0f ? 1 : 0;
-        g_cs_partial = moe_cs_env_float("GGML_MOE_CPU_SPLIT_PARTIAL", first ? 1.0f : 0.0f) != 0.0f ? 1 : 0;
+        g_cs_partial = moe_cs_env_float("GGML_MOE_CPU_SPLIT_PARTIAL", first || partial_auto ? 1.0f : 0.0f) != 0.0f ? 1 : 0;
         if (g_cs_share >= 0.0f) { g_cs_partial = 1; }
         g_cs_floor_ns = std::max(0.0f, moe_cs_env_float("GGML_MOE_CPU_SPLIT_FLOOR_US", first ? 4.0f : 0.0f)) * 1000.0f;
         g_cs_link_w = std::max(0.05f, moe_cs_env_float("GGML_MOE_CPU_SPLIT_LINK_WEIGHT", 1.0f));
