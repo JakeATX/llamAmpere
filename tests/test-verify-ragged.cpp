@@ -2,6 +2,9 @@
 // A generated 2-layer llama (CPU only, no model file), a per-stream F16 cache of 4 sequences. For a ragged ubatch
 // {3, 5, 1, 8} it checks, per stream, against the same rows sent as a one-sequence ubatch:
 //   find_slot cells, apply_ubatch positions, k/v idxs (stream-major rows), and the one-plane KQ mask rows.
+// Graph side (W-NEON-DW3): set_first / set_rows, the FA row-group bits, and the ragged short convolution of
+// models/inkling2.cpp (conv maps + ggml ops on the CPU) against a per-stream reference: every kept output, the new
+// conv state and each rollback state k < rows of every stream.
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
@@ -13,8 +16,10 @@
 #include "../src/llama-kv-cache.h"
 #include "../src/llama-model.h"
 #include "../src/llama-arch.h"
+#include "../src/llama-verify-ragged.h"
 #include "test-kv-writer.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -118,6 +123,79 @@ static std::vector<llama_pos> range(llama_pos p0, uint32_t n) {
     return r;
 }
 
+// the ragged convolve of models/inkling2.cpp, op for op, on the CPU
+static void test_ragged_conv(const std::vector<uint32_t> & rows) {
+    const int64_t C = 8, n_conv = 4, n_past = n_conv - 1, S = (int64_t) rows.size();
+    int64_t T = 0, t_max = 0;
+    for (const uint32_t r : rows) {
+        T += r;
+        t_max = std::max<int64_t>(t_max, r);
+    }
+    std::vector<int32_t> pad, out;
+    llama_verify_ragged_conv_maps(rows, (uint32_t) n_past, pad, out);
+    require((int64_t) pad.size() == S*(n_past + t_max) && (int64_t) out.size() == T, "conv map sizes");
+
+    ggml_init_params ip = { 16u*1024*1024, nullptr, /*no_alloc*/ false };
+    ggml_context * ctx = ggml_init(ip);
+    ggml_tensor * past = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_past, C, S);
+    ggml_tensor * cur  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C, T);
+    ggml_tensor * w    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_conv, C);
+    ggml_tensor * tp   = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, (int64_t) pad.size());
+    ggml_tensor * to   = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, T);
+    std::mt19937 gen(7);
+    std::uniform_real_distribution<float> dis(-1.0f, 1.0f);
+    for (ggml_tensor * t : {past, cur, w}) {
+        for (int64_t i = 0; i < ggml_nelements(t); ++i) {
+            ((float *) t->data)[i] = dis(gen);
+        }
+    }
+    memcpy(tp->data, pad.data(), ggml_nbytes(tp));
+    memcpy(to->data, out.data(), ggml_nbytes(to));
+
+    ggml_tensor * src = ggml_cont(ctx, ggml_permute(ctx, past, 1, 0, 2, 3));
+    src = ggml_concat(ctx, ggml_reshape_2d(ctx, src, C, n_past*S), cur, 1);
+    ggml_tensor * x = ggml_get_rows(ctx, src, tp);
+    x = ggml_cont(ctx, ggml_transpose(ctx, ggml_reshape_3d(ctx, x, C, n_past + t_max, S)));
+    ggml_tensor * y = ggml_ssm_conv(ctx, x, w);
+    y = ggml_get_rows(ctx, ggml_reshape_2d(ctx, y, C, t_max*S), to);
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, y);
+    ggml_graph_compute_with_ctx(ctx, gf, 2);
+
+    const float * pd = (const float *) past->data;
+    const float * cd = (const float *) cur->data;
+    const float * wd = (const float *) w->data;
+    const float * xd = (const float *) x->data; // [W, C, S]
+    const float * yd = (const float *) y->data; // [C, T]
+    const int64_t W = n_past + t_max;
+    int64_t off = 0;
+    for (int64_t s = 0; s < S; ++s) {
+        const int64_t r = rows[s];
+        for (int64_t c = 0; c < C; ++c) {
+            // this stream's [past | rows] for channel c
+            std::vector<float> seq(n_past + r);
+            for (int64_t p = 0; p < n_past + r; ++p) {
+                seq[p] = p < n_past ? pd[(s*C + c)*n_past + p] : cd[(off + p - n_past)*C + c];
+            }
+            for (int64_t j = 0; j < r; ++j) {
+                float acc = 0.0f;
+                for (int64_t k = 0; k < n_conv; ++k) {
+                    acc += seq[j + k]*wd[c*n_conv + k];
+                }
+                require(std::fabs(acc - yd[(off + j)*C + c]) < 1e-5f, "ragged conv output equals the per-stream conv");
+            }
+            // rollback state k (0 = the new state): the n_past inputs ending at row r - 1 - k (stored from column t_max - k)
+            for (int64_t k = 0; k < r; ++k) {
+                for (int64_t q = 0; q < n_past; ++q) {
+                    require(xd[(s*C + c)*W + t_max - k + q] == seq[r - k + q], "ragged conv state equals the per-stream state");
+                }
+            }
+        }
+        off += r;
+    }
+    ggml_free(ctx);
+}
+
 int main() {
     ggml_backend_load_all();
     llama_backend_init();
@@ -146,6 +224,13 @@ int main() {
         }
         const llama_ubatch rag = make_ubatch(seqs, true);
         require(rag.is_ragged() && rag.n_tokens == 17, "ragged ubatch");
+        for (uint32_t s = 0, off = 0; s < n_seq; off += rows[s], ++s) {
+            require(rag.set_first(s) == off && rag.set_rows(s) == rows[s], "set_first / set_rows");
+        }
+        require(llama_verify_ragged_row_groups({3, 5, 1, 8}) == ((1u << 0) | (1u << 3) | (1u << 8) | (1u << 9)), "row groups");
+        test_ragged_conv({3, 5, 1, 8});
+        test_ragged_conv({1, 2});
+        test_ragged_conv({8, 8, 7});
 
         const auto si = cache.find_slot(rag, false);
         require(!si.empty() && si.ragged && si.n_stream() == n_seq && si.n_tokens() == 17 && si.size_max() == 8, "ragged slot");
