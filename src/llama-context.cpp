@@ -2102,6 +2102,16 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                 }
             }
         }
+        if (sj_kvarn_shared_pool && params.n_ctx_seq_cap > 0 && params.n_ctx_seq_cap < cparams.n_ctx_seq) {
+            // --slot-ctx: every sequence may address the whole pool, but none holds more than the largest slot cap,
+            // so the worst-case graph (masks, relative positions) is sized for that cap like a separate stream
+            if (auto * kv = llama_sj_kvarn_cache(memory.get())) {
+                const uint32_t cap = GGML_PAD(params.n_ctx_seq_cap, 256);
+                kv->set_reserve_cap(cap);
+                LLAMA_LOG_INFO("%s: graph reserve sized over %u of %u cells per sequence (largest --slot-ctx cap)\n",
+                        __func__, cap, cparams.n_ctx_seq);
+            }
+        }
     }
 
     // init backends
@@ -15328,6 +15338,7 @@ llama_context_params llama_context_default_params() {
         /*.kv_stream_arena_mib         =*/ 0,
         /*.draft_attn_window           =*/ 0,
         /*.draft_attn_sink             =*/ 0,
+        /*.n_ctx_seq_cap               =*/ 0,
     };
 
     return result;

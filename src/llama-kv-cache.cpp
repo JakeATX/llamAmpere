@@ -8826,6 +8826,10 @@ llama_kv_cache_context::llama_kv_cache_context(llama_memory_status status) : sta
 llama_kv_cache_context::llama_kv_cache_context(
         llama_kv_cache * kv, bool single_seq) : status(LLAMA_MEMORY_STATUS_SUCCESS), kv(kv) {
     n_kv = kv->get_size();
+    if (kv->get_reserve_cap() > 0) {
+        // --slot-ctx: no sequence holds more cells than the largest slot cap
+        n_kv = std::min<int64_t>(n_kv, kv->get_reserve_cap());
+    }
     if (g_reserve_bound_kv == kv && g_reserve_bound_cells > 0) {
         n_kv = std::min<int64_t>(n_kv, g_reserve_bound_cells);
     }

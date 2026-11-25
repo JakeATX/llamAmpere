@@ -2411,6 +2411,18 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.op_offload        = !params.no_op_offload;
     cparams.swa_full          = params.swa_full;
     cparams.kv_unified        = params.kv_unified;
+    {
+        // --slot-ctx with reserved caps only: the graph reserve is sized for the largest cap, not the shared pool.
+        // A shared slot (0) may grow to the shared budget, so the whole-pool reserve stays. LLAMA_SLOT_CTX_RESERVE=0 = off
+        const char * e = getenv("LLAMA_SLOT_CTX_RESERVE");
+        int32_t cap = 0;
+        bool    ok  = params.kv_unified && (int) params.slot_ctx.size() == params.n_parallel && !(e && atoi(e) == 0);
+        for (const int32_t n : params.slot_ctx) {
+            ok  = ok && n > 0;
+            cap = std::max(cap, n);
+        }
+        cparams.n_ctx_seq_cap = ok ? (uint32_t) cap : 0;
+    }
     if (params.n_seq_tree > 0) {
         // UZU-1T: the tree paths are sequences of their own next to the slot's, over the slot's whole context
         cparams.n_seq_max  = params.n_parallel + params.n_seq_tree;

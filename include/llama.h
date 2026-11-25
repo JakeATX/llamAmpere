@@ -504,6 +504,11 @@ extern "C" {
         // draft_attn_sink positions (a sliding-window ring). 0 = full attention (default).
         int32_t draft_attn_window;
         int32_t draft_attn_sink;
+
+        // SJ-KVaRN with kv_unified (one shared record pool): the most cells one sequence may hold (--slot-ctx, the
+        // largest slot cap). The worst-case graph is reserved over this many cells instead of the whole pool.
+        // 0 = whole pool (default).
+        uint32_t n_ctx_seq_cap;
     };
 
     struct llama_model_tensor_override {
