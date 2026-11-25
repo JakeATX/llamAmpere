@@ -17,6 +17,7 @@
 #include "kv-stream-span-tuner.h"
 #include "inkattn.cuh"
 #include "inkattn-rag.cuh"
+#include "inkattn-ragrel.cuh"
 #include "inkfa.cuh"
 #include "inkgqa.cuh"
 #include "inksjd128.cuh"
@@ -5129,6 +5130,9 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     ggml_cuda_set_device(ctx.device);
     // fork (INKATTN): relative bias table + gate inside the node (ggml-inkrel.h): no other route reads them
     if (ggml_flash_attn_ext_is_inkrel(dst)) {
+        if (ggml_cuda_inkattn_ragrel_try(ctx, dst)) { // [INKRAGREL] ragged multi-stream INKREL (inkattn-ragrel.cu, GGML_CUDA_INKATTN_RAGREL=1)
+            return;
+        }
         // [INKGQA] GQA-group prefill (inkgqa.cu): the INKREL factor form, and table nodes under GGML_CUDA_INKGQA_SWA=1
         if (ggml_cuda_inkgqa_inkrel_try(ctx, dst)) {
             return;
@@ -5300,7 +5304,7 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 
 bool ggml_cuda_flash_attn_ext_supported(int device, const ggml_tensor * dst) {
     if (dst->src[0] && dst->src[1] && dst->src[0]->ne[3] == 1 && dst->src[1]->ne[3] > 1) {
-        return ggml_cuda_inkattn_rag_supported(device, dst);
+        return ggml_cuda_inkattn_rag_supported(device, dst) || ggml_cuda_inkattn_ragrel_supported(device, dst);
     }
     if (ggml_flash_attn_ext_is_inkrel(dst)) {
         if (ggml_cuda_inkgqa_inkrel_supported(device, dst)) { // [INKGQA] inkgqa.cu

@@ -9309,10 +9309,11 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         // ref: https://arxiv.org/pdf/2112.05682.pdf
 
         for (int64_t ic = ic_start; ic < ic_end; ++ic) {
-            const float mv = ir_fac ? GGML_CPU_FP16_TO_FP32(GGML_CPU_FP32_TO_FP16(GGML_CPU_FP16_TO_FP32(mp[ic]) + ir_fbias(ir_prow[ic]))) :
-                             ir_trow ? GGML_CPU_FP16_TO_FP32(GGML_CPU_FP32_TO_FP16(GGML_CPU_FP16_TO_FP32(mp[ic]) +
-                                 *(const float *) ((const char *) ir_trow + ir_prow[ic]*ir_tnb1))) :
-                             mp ? slope*GGML_CPU_FP16_TO_FP32(mp[ic]) :
+            const float mf = mp ? GGML_CPU_FP16_TO_FP32(mp[ic]) : 0.0f;
+            const float mv = (ir_fac || ir_trow) ? (mf == -INFINITY ? -INFINITY :
+                                 GGML_CPU_FP16_TO_FP32(GGML_CPU_FP32_TO_FP16(mf + (ir_fac ? ir_fbias(ir_prow[ic]) :
+                                     *(const float *) ((const char *) ir_trow + ir_prow[ic]*ir_tnb1))))) :
+                             mp ? slope*mf :
                              mw ? slope*((mw[ic >> 5] >> (ic & 31)) & 1 ? 0.0f : -INFINITY) :
                              mask_imp ? slope*(ic < mlim ? 0.0f : -INFINITY) : 0.0f;
             if (mv == -INFINITY) {

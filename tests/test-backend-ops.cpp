@@ -20046,6 +20046,346 @@ static void add_inkrag_cases(std::vector<std::unique_ptr<test_case>> & cases) {
         (1u << 0) | (1u << 5) | (1u << 10) | (1u << 15) | (1u << 20) | (1u << 25) | (1u << 29)));
 }
 
+// [INKRAGREL] Ragged multi-stream INKREL attention: Q [128, T_total, 24, 1], K/V [128, kv, 8, S],
+// 1-plane mask F16 [kv, T_total, 1, 1], table F32 [24, n_rel, T_total], rel_pos I32 [kv, T_total],
+// optional sinks F32 [24] and gate F32 [128*24, T_total], op_params {12: row_groups, 15: GGML_INKREL_MAGIC}.
+struct test_flash_attn_ext_inkragrel : public test_case {
+    const std::vector<int64_t> rows;
+    const int64_t kv, n_rel;
+    const bool sinks, gate;
+    const ggml_type tkv;
+    const int mask_mode; // 0 = SWA ~1024 window (perf parity), 1 = mixed per-stream dead/live windows + sentinel -1 rp
+    const uint32_t bad_groups_override;
+    const bool k_interleaved;
+    int64_t T_total = 0;
+
+    test_flash_attn_ext_inkragrel(std::vector<int64_t> rows_in, int64_t kv, int64_t n_rel, bool sinks, bool gate,
+            ggml_type tkv = GGML_TYPE_F16, int mask_mode = 1, uint32_t bad_groups_override = 0, bool k_interleaved = false)
+        : rows(std::move(rows_in)), kv(kv), n_rel(n_rel), sinks(sinks), gate(gate), tkv(tkv),
+          mask_mode(mask_mode), bad_groups_override(bad_groups_override), k_interleaved(k_interleaved) {
+        for (int64_t r : rows) {
+            T_total += r;
+        }
+    }
+
+    bool mask_visible(size_t s, int64_t loc, int64_t c) const {
+        if (mask_mode == 0) {
+            const int64_t win = 1024;
+            const int64_t hi  = std::min<int64_t>(kv, kv - (rows[s] - 1 - loc));
+            const int64_t lo  = std::max<int64_t>(0, hi - win);
+            return c >= lo && c < hi;
+        }
+        const int64_t lo = kv >= 64
+            ? ((int64_t) s*16 + (loc < rows[s]/2 ? 32 : 0)) % std::max<int64_t>(1, kv/2)
+            : (loc < rows[s]/2 ? 0 : std::min<int64_t>(16, kv - 1));
+        const int64_t hi = kv >= 64
+            ? std::min<int64_t>(kv, std::max<int64_t>(lo + 1, kv - (rows[s] - 1 - loc)*16))
+            : (loc < rows[s]/2 ? std::min<int64_t>(kv, 16) : kv);
+        return c >= lo && c < hi && !(c == lo + 5 && c + 1 < hi);
+    }
+
+    std::string vars() override {
+        std::string rstr = "{";
+        for (size_t i = 0; i < rows.size(); ++i) {
+            if (i) { rstr += ","; }
+            rstr += std::to_string(rows[i]);
+        }
+        rstr += "}";
+        return "inkragrel=1,S=" + std::to_string(rows.size()) + ",rows=" + rstr + ",kv=" + std::to_string(kv) +
+            ",rel=" + std::to_string(n_rel) + ",sinks=" + std::to_string(sinks) + ",gate=" + std::to_string(gate) +
+            ",kv_type=" + ggml_type_name(tkv) +
+            (mask_mode == 0 ? ",mm=0" : "") +
+            (k_interleaved ? ",perm=0213" : "") +
+            (bad_groups_override ? ",badgrp=1" : "");
+    }
+    std::string op_desc(ggml_tensor *) override { return "FLASH_ATTN_EXT"; }
+    double max_nmse_err() override { return 5e-4; }
+    uint64_t op_flops(ggml_tensor *) override { return 2*2*(uint64_t)(24*T_total*128*kv); }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t D = 128, H = 24, Hkv = 8;
+        const int64_t S = (int64_t) rows.size();
+        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, D, T_total, H, 1); ggml_set_name(q, "q");
+        ggml_tensor * k = nullptr;
+        ggml_tensor * v = nullptr;
+        if (k_interleaved) {
+            ggml_tensor * kr = ggml_new_tensor_4d(ctx, tkv, D, Hkv, kv, S); ggml_set_name(kr, "k");
+            ggml_tensor * vr = ggml_new_tensor_4d(ctx, tkv, D, Hkv, kv, S); ggml_set_name(vr, "v");
+            k = ggml_permute(ctx, kr, 0, 2, 1, 3);
+            v = ggml_permute(ctx, vr, 0, 2, 1, 3);
+        } else {
+            k = ggml_new_tensor_4d(ctx, tkv, D, kv, Hkv, S); ggml_set_name(k, "k");
+            v = ggml_new_tensor_4d(ctx, tkv, D, kv, Hkv, S); ggml_set_name(v, "v");
+        }
+        ggml_tensor * m   = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, T_total, 1, 1); ggml_set_name(m, "m");
+        ggml_tensor * tab = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, H, n_rel, T_total); ggml_set_name(tab, "tab");
+        ggml_tensor * rp  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kv, T_total);       ggml_set_name(rp, "rp");
+        ggml_tensor * gt  = gate ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D*H, T_total) : nullptr;
+        if (gt) { ggml_set_name(gt, "gate"); }
+
+        ggml_tensor * a = ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f/sqrtf((float) D), 0.0f, 0.0f);
+        if (sinks) {
+            ggml_tensor * sk = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H); ggml_set_name(sk, "s");
+            ggml_flash_attn_ext_add_sinks(a, sk);
+        }
+        ggml_prec_set_acc(a, GGML_PREC_F32);
+        ggml_flash_attn_ext_set_inkrel(a, tab, rp, gt);
+
+        uint32_t groups = bad_groups_override;
+        if (groups == 0u) {
+            int64_t off = 0;
+            for (int64_t r : rows) {
+                if (off < 32) {
+                    groups |= (1u << off);
+                }
+                off += r;
+            }
+        }
+        if (bad_groups_override == 0u && T_total <= 32) {
+            ggml_flash_attn_ext_set_row_groups(a, groups);
+        } else {
+            ggml_set_op_params_i32(a, 12, (int32_t) groups);
+        }
+        ggml_set_name(a, "out");
+        return a;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 gen(0x5241474Cu ^ (uint32_t) (kv*131 + T_total*17 + (int) tkv*7));
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE || t->view_src != nullptr) {
+                continue;
+            }
+            if (strcmp(t->name, "m") == 0) {
+                std::vector<ggml_fp16_t> d(ggml_nelements(t), ggml_fp32_to_fp16(-INFINITY));
+                int64_t off = 0;
+                for (size_t s = 0; s < rows.size(); ++s) {
+                    for (int64_t loc = 0; loc < rows[s]; ++loc) {
+                        const int64_t r = off + loc;
+                        for (int64_t c = 0; c < kv; ++c) {
+                            if (mask_visible(s, loc, c)) {
+                                d[r*kv + c] = ggml_fp32_to_fp16(0.0f);
+                            }
+                        }
+                    }
+                    off += rows[s];
+                }
+                ggml_backend_tensor_set(t, d.data(), 0, d.size()*sizeof(ggml_fp16_t));
+            } else if (strcmp(t->name, "rp") == 0) {
+                std::vector<int32_t> d(ggml_nelements(t), 0);
+                int64_t off = 0;
+                for (size_t s = 0; s < rows.size(); ++s) {
+                    for (int64_t loc = 0; loc < rows[s]; ++loc) {
+                        const int64_t r = off + loc;
+                        for (int64_t c = 0; c < kv; ++c) {
+                            if (mask_visible(s, loc, c)) {
+                                d[r*kv + c] = (int32_t) (gen() % n_rel);
+                            } else {
+                                d[r*kv + c] = mask_mode == 1 ? -1 : 0;
+                            }
+                        }
+                    }
+                    off += rows[s];
+                }
+                ggml_backend_tensor_set(t, d.data(), 0, d.size()*sizeof(int32_t));
+            } else if (strcmp(t->name, "tab") == 0) {
+                init_tensor_uniform(t, -3.0f, 3.0f);
+            } else if (strcmp(t->name, "s") == 0 || strcmp(t->name, "gate") == 0) {
+                init_tensor_uniform(t, -4.0f, 4.0f);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
+// [INKRAGREL] Whole-graph equivalence: one ragged INKREL node vs S single-stream INKREL nodes on row views.
+struct test_flash_attn_ext_inkragrel_equiv : public test_case {
+    const std::vector<int64_t> rows;
+    const int64_t kv, n_rel;
+    const bool gate;
+    const ggml_type tkv;
+    int64_t T_total = 0;
+
+    test_flash_attn_ext_inkragrel_equiv(std::vector<int64_t> rows_in, int64_t kv, int64_t n_rel, bool gate, ggml_type tkv)
+        : rows(std::move(rows_in)), kv(kv), n_rel(n_rel), gate(gate), tkv(tkv) {
+        for (int64_t r : rows) {
+            T_total += r;
+        }
+    }
+
+    std::string vars() override {
+        std::string rstr = "{";
+        for (size_t i = 0; i < rows.size(); ++i) {
+            if (i) { rstr += ","; }
+            rstr += std::to_string(rows[i]);
+        }
+        rstr += "}";
+        return "inkragrel_eq=1,S=" + std::to_string(rows.size()) + ",rows=" + rstr + ",kv=" + std::to_string(kv) +
+            ",gate=" + std::to_string(gate) + ",kv_type=" + ggml_type_name(tkv);
+    }
+    std::string op_desc(ggml_tensor *) override { return "FLASH_ATTN_EXT"; }
+    bool run_whole_graph() override { return true; }
+    size_t max_tensors() override { return 12*rows.size() + 64; }
+    double max_nmse_err() override { return 5e-4; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t D = 128, H = 24, Hkv = 8;
+        const int64_t S = (int64_t) rows.size();
+        const float scale = 1.0f/sqrtf((float) D);
+
+        ggml_tensor * q   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, D, T_total, H, 1);  ggml_set_name(q, "q");
+        ggml_tensor * k   = ggml_new_tensor_4d(ctx, tkv, D, kv, Hkv, S);               ggml_set_name(k, "k");
+        ggml_tensor * v   = ggml_new_tensor_4d(ctx, tkv, D, kv, Hkv, S);               ggml_set_name(v, "v");
+        ggml_tensor * m   = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, T_total, 1, 1); ggml_set_name(m, "m");
+        ggml_tensor * tab = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, H, n_rel, T_total); ggml_set_name(tab, "tab");
+        ggml_tensor * rp  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kv, T_total);       ggml_set_name(rp, "rp");
+        ggml_tensor * sk  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);                 ggml_set_name(sk, "s");
+        ggml_tensor * gt  = gate ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D*H, T_total) : nullptr;
+        if (gt) { ggml_set_name(gt, "gate"); }
+
+        ggml_tensor * fa_rag = ggml_flash_attn_ext(ctx, q, k, v, m, scale, 0.0f, 0.0f);
+        ggml_flash_attn_ext_add_sinks(fa_rag, sk);
+        ggml_prec_set_acc(fa_rag, GGML_PREC_F32);
+        ggml_flash_attn_ext_set_inkrel(fa_rag, tab, rp, gt);
+        uint32_t groups = 0u;
+        int64_t off = 0;
+        for (int64_t r : rows) {
+            groups |= (1u << off);
+            off += r;
+        }
+        ggml_flash_attn_ext_set_row_groups(fa_rag, groups);
+        ggml_tensor * h0 = ggml_reshape_1d(ctx, fa_rag, ggml_nelements(fa_rag));
+
+        ggml_tensor * h1 = nullptr;
+        off = 0;
+        for (int64_t s = 0; s < S; ++s) {
+            const int64_t r = rows[s];
+            ggml_tensor * qs = ggml_view_4d(ctx, q,   D,  r,     H,   1, q->nb[1],   q->nb[2],   q->nb[3],   (size_t) off * q->nb[1]);
+            ggml_tensor * ks = ggml_view_4d(ctx, k,   D,  kv,    Hkv, 1, k->nb[1],   k->nb[2],   k->nb[3],   (size_t) s   * k->nb[3]);
+            ggml_tensor * vs = ggml_view_4d(ctx, v,   D,  kv,    Hkv, 1, v->nb[1],   v->nb[2],   v->nb[3],   (size_t) s   * v->nb[3]);
+            ggml_tensor * ms = ggml_view_4d(ctx, m,   kv, r,     1,   1, m->nb[1],   m->nb[2],   m->nb[3],   (size_t) off * m->nb[1]);
+            ggml_tensor * ts = ggml_view_3d(ctx, tab, H,  n_rel, r,      tab->nb[1], tab->nb[2],             (size_t) off * tab->nb[2]);
+            ggml_tensor * ps = ggml_view_2d(ctx, rp,  kv, r,             rp->nb[1],                          (size_t) off * rp->nb[1]);
+            ggml_tensor * gs = gt ? ggml_view_2d(ctx, gt, D*H, r, gt->nb[1], (size_t) off * gt->nb[1]) : nullptr;
+
+            ggml_tensor * fa_s = ggml_flash_attn_ext(ctx, qs, ks, vs, ms, scale, 0.0f, 0.0f);
+            ggml_flash_attn_ext_add_sinks(fa_s, sk);
+            ggml_prec_set_acc(fa_s, GGML_PREC_F32);
+            ggml_flash_attn_ext_set_inkrel(fa_s, ts, ps, gs);
+            ggml_tensor * hs = ggml_reshape_1d(ctx, fa_s, ggml_nelements(fa_s));
+            h1 = h1 ? ggml_concat(ctx, h1, hs, 0) : hs;
+            off += r;
+        }
+        ggml_tensor * out = ggml_concat(ctx, h0, h1, 0);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 gen(0x52414745u ^ (uint32_t) (kv*131 + T_total*17 + (int) tkv*7));
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE || t->view_src != nullptr) {
+                continue;
+            }
+            if (strcmp(t->name, "m") == 0) {
+                std::vector<ggml_fp16_t> d(ggml_nelements(t), ggml_fp32_to_fp16(-INFINITY));
+                int64_t off = 0;
+                for (size_t s = 0; s < rows.size(); ++s) {
+                    for (int64_t loc = 0; loc < rows[s]; ++loc) {
+                        const int64_t r  = off + loc;
+                        const int64_t lo = ((int64_t) s*16 + (loc < rows[s]/2 ? 32 : 0)) % std::max<int64_t>(1, kv/2);
+                        const int64_t hi = std::min<int64_t>(kv, std::max<int64_t>(lo + 1, kv - (rows[s] - 1 - loc)*16));
+                        for (int64_t c = lo; c < hi; ++c) {
+                            d[r*kv + c] = ggml_fp32_to_fp16(0.0f);
+                        }
+                    }
+                    off += rows[s];
+                }
+                ggml_backend_tensor_set(t, d.data(), 0, d.size()*sizeof(ggml_fp16_t));
+            } else if (strcmp(t->name, "rp") == 0) {
+                std::vector<int32_t> d(ggml_nelements(t));
+                for (auto & x : d) { x = (int32_t) (gen() % n_rel); }
+                ggml_backend_tensor_set(t, d.data(), 0, d.size()*sizeof(int32_t));
+            } else if (strcmp(t->name, "tab") == 0) {
+                init_tensor_uniform(t, -3.0f, 3.0f);
+            } else if (strcmp(t->name, "s") == 0 || strcmp(t->name, "gate") == 0) {
+                init_tensor_uniform(t, -4.0f, 4.0f);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        const size_t expected_n = 2 * (size_t) (128 * 24 * T_total);
+        if (n == expected_n) {
+            const size_t half = n / 2;
+            if (memcmp(b, b + half, half * sizeof(float)) != 0) {
+                printf("[inkragrel_eq] CPU ragged differs from S single-stream nodes ");
+                return INFINITY;
+            }
+            const double eq_err = nmse(a, a + half, half);
+            if (eq_err > max_nmse_err()) {
+                printf("[inkragrel_eq] CUDA ragged vs S single-stream nmse %.3g ", eq_err);
+                return eq_err;
+            }
+            return std::max(nmse(a, b, n), eq_err);
+        }
+        return nmse(a, b, n);
+    }
+};
+
+static void add_inkragrel_cases(std::vector<std::unique_ptr<test_case>> & cases) {
+    const std::vector<std::vector<int64_t>> row_lists = {
+        {1, 2}, {1, 3}, {3, 8}, {8, 8},
+        {1, 3, 8},
+        {5, 5, 5, 5}, {3, 5, 5, 8}, {8, 8, 8, 8},
+        {1, 1, 2, 2, 3, 3, 4, 4}, {1, 2, 3, 4, 5, 6, 3, 8},
+    };
+    for (const auto & rl : row_lists) {
+        for (int64_t kv : {256, 1280, 1536}) {
+            for (ggml_type tkv : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+                for (bool gate : {false, true}) {
+                    cases.emplace_back(new test_flash_attn_ext_inkragrel(rl, kv, 65, true, gate, tkv, 1));
+                }
+            }
+        }
+    }
+    // No-sink coverage across S in {2, 4, 8}, Regime A and Regime B, F16 and Q8_0, gate on/off.
+    cases.emplace_back(new test_flash_attn_ext_inkragrel({1, 2},                   256,  65, false, false, GGML_TYPE_F16,  1));
+    cases.emplace_back(new test_flash_attn_ext_inkragrel({3, 8},                   1536, 65, false, true,  GGML_TYPE_Q8_0, 1));
+    cases.emplace_back(new test_flash_attn_ext_inkragrel({5, 5, 5, 5},             1536, 65, false, true,  GGML_TYPE_F16,  1));
+    cases.emplace_back(new test_flash_attn_ext_inkragrel({8, 8, 8, 8},             1536, 65, false, false, GGML_TYPE_Q8_0, 1));
+    cases.emplace_back(new test_flash_attn_ext_inkragrel({1, 2, 3, 4, 5, 6, 3, 8}, 256,  65, false, true,  GGML_TYPE_F16,  1));
+    // Odd n_kv tails (unaligned mask/rel_pos strides and partial last tile) in Regime A and Regime B.
+    for (int64_t kv : {33, 273}) {
+        cases.emplace_back(new test_flash_attn_ext_inkragrel({1, 2},       kv, 65, true, false, GGML_TYPE_F16,  1));
+        cases.emplace_back(new test_flash_attn_ext_inkragrel({5, 5, 5, 5}, kv, 65, true, true,  GGML_TYPE_Q8_0, 1));
+        cases.emplace_back(new test_flash_attn_ext_inkragrel({1, 3, 8},    kv, 65, true, true,  GGML_TYPE_F16,  1));
+        cases.emplace_back(new test_flash_attn_ext_inkragrel({8, 8, 8, 8}, kv, 65, true, false, GGML_TYPE_Q8_0, 1));
+    }
+    // KV-cache interleaved layout (permute 0,2,1,3) on both F16 and Q8_0 in Regime A and Regime B.
+    for (ggml_type tkv : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+        cases.emplace_back(new test_flash_attn_ext_inkragrel({5, 5, 5, 5}, 1536, 65, true, true,  tkv, 1, 0u, true));
+        cases.emplace_back(new test_flash_attn_ext_inkragrel({3, 5, 5, 8}, 1536, 65, true, false, tkv, 1, 0u, true));
+        cases.emplace_back(new test_flash_attn_ext_inkragrel({8, 8, 8, 8}, 1280, 65, true, true,  tkv, 1, 0u, true));
+    }
+    // Equivalence vs S separate single-stream INKREL nodes on row views.
+    for (bool gate : {false, true}) {
+        cases.emplace_back(new test_flash_attn_ext_inkragrel_equiv({5, 5, 5, 5}, 1536, 65, gate, GGML_TYPE_F16));
+        cases.emplace_back(new test_flash_attn_ext_inkragrel_equiv({1, 3, 8},    1280, 65, gate, GGML_TYPE_F16));
+        cases.emplace_back(new test_flash_attn_ext_inkragrel_equiv({8, 8, 8, 8}, 1536, 65, gate, GGML_TYPE_F16));
+        cases.emplace_back(new test_flash_attn_ext_inkragrel_equiv({5, 5, 5, 5}, 1536, 65, gate, GGML_TYPE_Q8_0));
+        cases.emplace_back(new test_flash_attn_ext_inkragrel_equiv({1, 3, 5},    1536, 65, gate, GGML_TYPE_Q8_0));
+    }
+    // Decline cases: > 8 rows in a stream, group count != S, and T_total > 32 cap.
+    cases.emplace_back(new test_flash_attn_ext_inkragrel({9, 1}, 1536, 65, false, false, GGML_TYPE_F16, 1));
+    cases.emplace_back(new test_flash_attn_ext_inkragrel({3, 5}, 1536, 65, false, false, GGML_TYPE_F16, 1, (1u << 0) | (1u << 2) | (1u << 5)));
+    cases.emplace_back(new test_flash_attn_ext_inkragrel({5, 5, 5, 5, 5, 4, 4}, 1536, 65, false, false, GGML_TYPE_F16, 1,
+        (1u << 0) | (1u << 5) | (1u << 10) | (1u << 15) | (1u << 20) | (1u << 25) | (1u << 29)));
+}
+
 static void add_inkmu_cases(std::vector<std::unique_ptr<test_case>> & cases) {
     for (int64_t kv : {1536, 6144}) {
         for (int64_t U : {2, 4}) {
@@ -24187,6 +24527,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     add_inkattn_cases(test_cases, false);
     add_inkmu_cases(test_cases);
     add_inkrag_cases(test_cases);
+    add_inkragrel_cases(test_cases);
     add_ink_nvfp4_moe_cases(test_cases, false);
     // GFFN-P9: both NVFP4PF tile widths (bn 64: 128 experts, bn 128: 16 experts), strided ids, all-shared routing,
     // unscaled (no -1 id case: the scale's GET_ROWS takes the same ids, so the graph has none)
@@ -26383,6 +26724,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
                 GGML_PREC_F32, tkv, tkv, {0, 1, 2, 3}, true, false, 0, 0, 24));
             test_cases.emplace_back(new test_flash_attn_ext_inkrag({5, 5, 5, 5}, 3072, 24, true, false, tkv, 0));
             test_cases.emplace_back(new test_flash_attn_ext_inkrag({3, 5, 5, 8}, 3072, 24, true, false, tkv, 0));
+        }
+        return test_cases;
+    }
+    // [INKRAGREL] Ragged INKREL vs D2 INKRAG perf suite: S=4, kv=1280/1536, F16 & Q8_0, {5,5,5,5}, {3,5,5,8}, {8,8,8,8}.
+    if (getenv("GGML_TEST_INKRAGREL_PERF") != nullptr) {
+        for (int64_t kv : {1280, 1536}) {
+            for (ggml_type tkv : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+                for (const std::vector<int64_t> & rl : std::vector<std::vector<int64_t>>{{5, 5, 5, 5}, {3, 5, 5, 8}, {8, 8, 8, 8}}) {
+                    test_cases.emplace_back(new test_flash_attn_ext_inkrag(rl, kv, 24, true, false, tkv, 0));
+                    test_cases.emplace_back(new test_flash_attn_ext_inkragrel(rl, kv, 65, true, true, tkv, 0));
+                }
+            }
         }
         return test_cases;
     }

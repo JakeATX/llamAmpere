@@ -9,6 +9,7 @@
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
+#include "ggml-inkrel.h"
 #include "llama.h"
 #include "llama-cpp.h"
 #include "gguf.h"
@@ -196,6 +197,140 @@ static void test_ragged_conv(const std::vector<uint32_t> & rows) {
     ggml_free(ctx);
 }
 
+// ragged INKREL FLASH_ATTN_EXT on CPU vs S separate single-stream INKREL nodes on row views
+static void test_ragged_inkrel_cpu(const std::vector<uint32_t> & rows, int64_t n_kv, ggml_type kv_type,
+        bool with_gate, bool with_sinks, bool k_interleaved) {
+    const int64_t D = 128, H = 24, Hkv = 8, n_rel = 65;
+    const int64_t S = (int64_t) rows.size();
+    int64_t T = 0;
+    for (const uint32_t r : rows) {
+        T += r;
+    }
+
+    ggml_init_params ip = { 64u*1024*1024, nullptr, /*no_alloc*/ false };
+    ggml_context * ctx = ggml_init(ip);
+    require(ctx != nullptr, "inkrel cpu ctx");
+
+    ggml_tensor * q    = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, D, T, H, 1);
+    ggml_tensor * kr   = k_interleaved ? ggml_new_tensor_4d(ctx, kv_type, D, Hkv, n_kv, S) : nullptr;
+    ggml_tensor * vr   = k_interleaved ? ggml_new_tensor_4d(ctx, kv_type, D, Hkv, n_kv, S) : nullptr;
+    ggml_tensor * k    = k_interleaved ? ggml_permute(ctx, kr, 0, 2, 1, 3) : ggml_new_tensor_4d(ctx, kv_type, D, n_kv, Hkv, S);
+    ggml_tensor * v    = k_interleaved ? ggml_permute(ctx, vr, 0, 2, 1, 3) : ggml_new_tensor_4d(ctx, kv_type, D, n_kv, Hkv, S);
+    ggml_tensor * mask = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv, T, 1, 1);
+    ggml_tensor * tab  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, H, n_rel, T);
+    ggml_tensor * rp   = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_kv, T);
+    ggml_tensor * snk  = with_sinks ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H) : nullptr;
+    ggml_tensor * gate = with_gate  ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D*H, T) : nullptr;
+
+    std::mt19937 gen(0x52414752u ^ (uint32_t) (n_kv*31 + T*13 + (int) kv_type*7 + (with_gate ? 1 : 0)));
+    std::uniform_real_distribution<float> u1(-1.0f, 1.0f);
+    std::uniform_real_distribution<float> u3(-3.0f, 3.0f);
+    std::uniform_real_distribution<float> u4(-4.0f, 4.0f);
+
+    auto fill_f32 = [&](ggml_tensor * t, std::uniform_real_distribution<float> & dist) {
+        float * p = (float *) t->data;
+        for (int64_t i = 0; i < ggml_nelements(t); ++i) {
+            p[i] = dist(gen);
+        }
+    };
+    auto fill_kv = [&](ggml_tensor * t) {
+        const int64_t ne = ggml_nelements(t);
+        std::vector<float> tmp(ne);
+        for (int64_t i = 0; i < ne; ++i) {
+            tmp[i] = u1(gen);
+        }
+        if (kv_type == GGML_TYPE_F16) {
+            ggml_fp16_t * p = (ggml_fp16_t *) t->data;
+            for (int64_t i = 0; i < ne; ++i) {
+                p[i] = ggml_fp32_to_fp16(tmp[i]);
+            }
+        } else {
+            ggml_quantize_chunk(kv_type, tmp.data(), t->data, 0, ggml_nrows(t), t->ne[0], nullptr);
+        }
+    };
+
+    fill_f32(q, u1);
+    fill_kv(k_interleaved ? kr : k);
+    fill_kv(k_interleaved ? vr : v);
+    fill_f32(tab, u3);
+    if (snk)  { fill_f32(snk,  u4); }
+    if (gate) { fill_f32(gate, u4); }
+
+    // Per-stream live windows with masked -inf holes (including out-of-range sentinel rel_pos = -1 on masked cells).
+    ggml_fp16_t * mp = (ggml_fp16_t *) mask->data;
+    int32_t     * rp_p = (int32_t *) rp->data;
+    int64_t off = 0;
+    for (int64_t s = 0; s < S; ++s) {
+        const int64_t r = rows[s];
+        for (int64_t loc = 0; loc < r; ++loc) {
+            const int64_t row = off + loc;
+            const int64_t lo = (s*11 + (loc < r/2 ? 16 : 0)) % std::max<int64_t>(1, n_kv/2);
+            const int64_t hi = std::min<int64_t>(n_kv, std::max<int64_t>(lo + 1, n_kv - (r - 1 - loc)*7));
+            for (int64_t c = 0; c < n_kv; ++c) {
+                const bool vis = c >= lo && c < hi && !((c == lo + 5) && (c + 1 < hi));
+                mp[row*n_kv + c]   = ggml_fp32_to_fp16(vis ? 0.0f : -INFINITY);
+                rp_p[row*n_kv + c] = vis ? (int32_t) (gen() % n_rel) : -1;
+            }
+        }
+        off += r;
+    }
+
+    const float scale = 1.0f / std::sqrt((float) D);
+    ggml_tensor * fa_rag = ggml_flash_attn_ext(ctx, q, k, v, mask, scale, 0.0f, 0.0f);
+    if (snk) {
+        ggml_flash_attn_ext_add_sinks(fa_rag, snk);
+    }
+    ggml_prec_set_acc(fa_rag, GGML_PREC_F32);
+    ggml_flash_attn_ext_set_inkrel(fa_rag, tab, rp, gate);
+    ggml_flash_attn_ext_set_row_groups(fa_rag, llama_verify_ragged_row_groups(rows));
+
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, fa_rag);
+
+    std::vector<ggml_tensor *> fa_refs;
+    fa_refs.reserve(S);
+    off = 0;
+    for (int64_t s = 0; s < S; ++s) {
+        const int64_t r = rows[s];
+        ggml_tensor * qs = ggml_view_4d(ctx, q,    D,    r,    H,   1, q->nb[1],    q->nb[2],    q->nb[3],    (size_t) off * q->nb[1]);
+        ggml_tensor * ks = ggml_view_4d(ctx, k,    D,    n_kv, Hkv, 1, k->nb[1],    k->nb[2],    k->nb[3],    (size_t) s   * k->nb[3]);
+        ggml_tensor * vs = ggml_view_4d(ctx, v,    D,    n_kv, Hkv, 1, v->nb[1],    v->nb[2],    v->nb[3],    (size_t) s   * v->nb[3]);
+        ggml_tensor * ms = ggml_view_4d(ctx, mask, n_kv, r,    1,   1, mask->nb[1], mask->nb[2], mask->nb[3], (size_t) off * mask->nb[1]);
+        ggml_tensor * ts = ggml_view_3d(ctx, tab,  H,    n_rel, r,     tab->nb[1],  tab->nb[2],               (size_t) off * tab->nb[2]);
+        ggml_tensor * ps = ggml_view_2d(ctx, rp,   n_kv, r,            rp->nb[1],                             (size_t) off * rp->nb[1]);
+        ggml_tensor * gs = gate ? ggml_view_2d(ctx, gate, D*H, r, gate->nb[1], (size_t) off * gate->nb[1]) : nullptr;
+
+        ggml_tensor * fa_s = ggml_flash_attn_ext(ctx, qs, ks, vs, ms, scale, 0.0f, 0.0f);
+        if (snk) {
+            ggml_flash_attn_ext_add_sinks(fa_s, snk);
+        }
+        ggml_prec_set_acc(fa_s, GGML_PREC_F32);
+        ggml_flash_attn_ext_set_inkrel(fa_s, ts, ps, gs);
+        ggml_build_forward_expand(gf, fa_s);
+        fa_refs.push_back(fa_s);
+        off += r;
+    }
+
+    ggml_graph_compute_with_ctx(ctx, gf, 2);
+
+    off = 0;
+    for (int64_t s = 0; s < S; ++s) {
+        const int64_t r = rows[s];
+        const float * got = (const float *) ((const char *) fa_rag->data + (size_t) off * fa_rag->nb[2]);
+        const float * ref = (const float *) fa_refs[s]->data;
+        const int64_t n_el = D * H * r;
+        require(ggml_nbytes(fa_refs[s]) == (size_t) n_el * sizeof(float), "inkrel cpu ref byte size");
+        for (int64_t i = 0; i < n_el; ++i) {
+            require(std::isfinite(got[i]) && std::isfinite(ref[i]), "inkrel cpu finite output");
+        }
+        require(memcmp(got, ref, (size_t) n_el * sizeof(float)) == 0,
+            "ragged inkrel CPU output equals per-stream inkrel node (stream " + std::to_string(s) + ")");
+        off += r;
+    }
+
+    ggml_free(ctx);
+}
+
 int main() {
     ggml_backend_load_all();
     llama_backend_init();
@@ -231,6 +366,14 @@ int main() {
         test_ragged_conv({3, 5, 1, 8});
         test_ragged_conv({1, 2});
         test_ragged_conv({8, 8, 7});
+
+        // CPU ragged INKREL reference vs S separate single-stream INKREL nodes on row views
+        test_ragged_inkrel_cpu({1, 3},                   97,  GGML_TYPE_F16,  false, false, false);
+        test_ragged_inkrel_cpu({3, 8},                   128, GGML_TYPE_Q8_0, true,  true,  false);
+        test_ragged_inkrel_cpu({1, 3, 8},                97,  GGML_TYPE_F16,  true,  true,  true);
+        test_ragged_inkrel_cpu({8, 8, 8, 8},             129, GGML_TYPE_Q8_0, true,  false, true);
+        test_ragged_inkrel_cpu({3, 5, 1, 8},             256, GGML_TYPE_F16,  false, true,  false);
+        test_ragged_inkrel_cpu({1, 2, 3, 4, 5, 6, 3, 8}, 97,  GGML_TYPE_F16,  true,  true,  false);
 
         const auto si = cache.find_slot(rag, false);
         require(!si.empty() && si.ragged && si.n_stream() == n_seq && si.n_tokens() == 17 && si.size_max() == 8, "ragged slot");
