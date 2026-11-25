@@ -3273,9 +3273,8 @@ struct test_get_rows : public test_case {
             if (t->type == GGML_TYPE_I32) {
                 // rows
                 std::vector<int> data(ggml_nelements(t));
-                const uint64_t serial = tbo_seeded() ? g_tbo_case_counter++ : 0;
                 for (size_t i = 0; i < data.size(); i++) {
-                    data[i] = tbo_seeded() ? tbo_fnv1a(&i, sizeof(i), g_tbo_case_seed + serial) % m : rand() % m;
+                    data[i] = rand() % m;
                 }
                 ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(int));
             } else {
@@ -3305,7 +3304,7 @@ struct test_get_rows_sorted : public test_get_rows {
     bool verify_backend_result(ggml_backend_t backend) override {
         GGML_UNUSED(backend);
         const char * dir = getenv("GGML_TEST_GET_ROWS_SORT_DUMP");
-        GGML_ASSERT(dir && tbo_seeded());
+        GGML_ASSERT(dir);   // rows come from rand(): same case list and order in both runs = same rows
         std::vector<uint8_t> bytes(ggml_nbytes(result));
         ggml_backend_tensor_get(result, bytes.data(), 0, bytes.size());
         const std::string key = vars();

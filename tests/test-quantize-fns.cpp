@@ -601,6 +601,37 @@ static int test_q8_K_quantizer_matches_ref(bool verbose) {
         cpu->from_float(t.data(), tb.data(), t.size());
         if (memcmp(ta.data(), tb.data(), sizeof(block_q8_K)) != 0) failed = 1;
     }
+    // Contraction-sensitive inputs: an inexact scale (-127/3) and values whose fused iscale*x + 1.5*2^23 rounds to another
+    // integer than the separately rounded product. With GGML_Q8K_NOFMA=1 both quantizers must give the separately rounded
+    // (round-to-nearest-even) value, so a quantizer that still contracts fails here.
+    if (ggml_q8k_nofma()) {
+        std::vector<float> t(QK_K, 0.0f);
+        std::vector<block_q8_K> ta(1), tb(1);
+        t[0] = 3.0f;
+        const float iscale = -127.f/t[0];
+        int n = 1, sensitive = 0;
+        for (int k = 0; k < 127 && n < QK_K; ++k) {   // floats within 4 ulps of each (k + 0.5)/|iscale|
+            const float c = (k + 0.5f)/127.f*t[0];
+            for (int u = -4; u <= 4 && n < QK_K; ++u) {
+                float x = c;
+                for (int j = 0; j < std::abs(u); ++j) { x = std::nextafter(x, u < 0 ? 0.0f : 10.0f); }
+                x = (n % 2) ? x : -x;
+                const volatile float prod = iscale*x;
+                const float sep = prod + 12582912.f;
+                const float fused = std::fma(iscale, x, 12582912.f);
+                if (sep != fused) { t[n++] = x; ++sensitive; }
+            }
+        }
+        std::vector<int8_t> want(QK_K);
+        for (int i = 0; i < QK_K; ++i) {
+            const volatile float prod = iscale*t[i];
+            want[i] = (int8_t) std::min(127, (int) std::nearbyint((float) prod));
+        }
+        quantize_row_q8_K_ref(t.data(), ta.data(), t.size());
+        cpu->from_float(t.data(), tb.data(), t.size());
+        if (sensitive < 32 || memcmp(ta[0].qs, want.data(), QK_K) != 0 || memcmp(tb[0].qs, want.data(), QK_K) != 0) failed = 1;
+        if (verbose) printf(" q8_K no-FMA: %d contraction-sensitive values\n", sensitive);
+    }
     if (failed || verbose) {
         printf(" q8_K input quantizer vs reference:     %s\n", RESULT_STR[failed]);
     }
