@@ -7269,8 +7269,9 @@ private:
                                 llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id),
                                 llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id));
 
+                        // Opt-in skip of unused speculative state snapshot (default off; split from LLAMA_DSPARK_FRNN_DEV).
                         static const bool skip_unused_spec_state = [] {
-                            const char * e = getenv("LLAMA_DSPARK_FRNN_DEV");
+                            const char * e = getenv("LLAMA_SPEC_SKIP_UNUSED_STATE");
                             return e && *e && atoi(e) != 0;
                         }();
                         const bool need_spec_state = !skip_unused_spec_state || use_ckpt_tgt || use_ckpt_dft ||
