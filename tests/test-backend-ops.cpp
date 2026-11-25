@@ -19576,17 +19576,22 @@ struct test_inkrel_merge : public test_case {
 // (GET_ROWS by distance, CONT(PERMUTE), ADD mask, CAST F16) and the far LSE constant (view of row E, ADD to the LSE)
 struct test_inkrel_table : public test_case {
     const int64_t H, E, T, n_kv;
+    const bool unaligned_r;
     std::vector<ggml_tensor *> checked;
     ggml_tensor * rel_pos {};
-    test_inkrel_table(int64_t H, int64_t E, int64_t T, int64_t n_kv) : H(H), E(E), T(T), n_kv(n_kv) {}
+    test_inkrel_table(int64_t H, int64_t E, int64_t T, int64_t n_kv, bool unaligned_r = false)
+        : H(H), E(E), T(T), n_kv(n_kv), unaligned_r(unaligned_r) {}
     std::string op_desc(ggml_tensor *) override { return "INKRELTAB"; }
-    std::string vars() override { return VARS_TO_STR4(H, E, T, n_kv); }
+    std::string vars() override { return unaligned_r ? VARS_TO_STR5(H, E, T, n_kv, unaligned_r) : VARS_TO_STR4(H, E, T, n_kv); }
     bool run_whole_graph() override { return true; }
     std::vector<ggml_tensor *> fusion_test_nodes() override { return checked; }
     ggml_tensor * build_graph(ggml_context * ctx) override {
         const int64_t n_rel = 16;
         ggml_tensor * bias  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_rel, E);
-        ggml_tensor * r     = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_rel, H, T);
+        ggml_tensor * r     = unaligned_r
+            ? ggml_view_3d(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_rel + 1, H, T), n_rel, H, T,
+                  (n_rel + 1) * sizeof(float), (n_rel + 1) * H * sizeof(float), 0)
+            : ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_rel, H, T);
         ggml_tensor * sinks = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, H, T);
         ggml_tensor * table = ggml_mul_mat(ctx, ggml_pad(ctx, bias, 0, 1, 0, 0), r);
         table = ggml_sub(ctx, table, sinks);
@@ -23824,6 +23829,23 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_inkrel_table(24, 1024, T, 1536));
     }
     test_cases.emplace_back(new test_inkrel_table(8, 300, 1, 64));
+    // [A6] reltab-fast (GGML_CUDA_INK_RELTAB_FAST=1): full T=1..8 at Inkling shape (H=24, E=1024),
+    // partial tiles (H not multiple of 16, E+1 odd/even not multiple of 16, H=32 boundary), plus declined guards.
+    for (int64_t T : {3, 4, 6, 7}) {
+        test_cases.emplace_back(new test_inkrel_table(24, 1024, T, 1536));
+    }
+    for (int64_t T = 1; T <= 8; ++T) {
+        test_cases.emplace_back(new test_inkrel_table(13, 17, T, 37));
+    }
+    for (int64_t T : {3, 5, 8}) {
+        test_cases.emplace_back(new test_inkrel_table(24, 100, T, 113));
+    }
+    test_cases.emplace_back(new test_inkrel_table(24, 1023, 5, 1024));
+    test_cases.emplace_back(new test_inkrel_table(32, 31, 5, 64));
+    test_cases.emplace_back(new test_inkrel_table(32, 32, 8, 64));
+    test_cases.emplace_back(new test_inkrel_table(24, 64, 5, 128, true)); // declined: r->nb[1] % 16 != 0
+    test_cases.emplace_back(new test_inkrel_table(33, 32, 5, 64));        // declined: H > 32
+    test_cases.emplace_back(new test_inkrel_table(24, 64, 9, 128));       // declined: T > 8
 
     // prefill-shaped cases with long KV (nb >= 32, kv >= 1024): covers the
     // XMX/GEMM-accelerated SYCL FA path which only activates for these shapes.
@@ -24866,6 +24888,38 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // Declined: D != 256 SJ-KVaRN node (D = 128)
     test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(
         4, 24, 4, 10, 301, false, false, GGML_TYPE_F16, 128, false, GGML_TYPE_F32, 4, 4, 0, 0, 0, 0, 0, 128, 128));
+    // [A6] compact-imma (GGML_SJKVARN_FAST=0 GGML_SJKVARN_COMPACT_IMMA=1/2): T=1..8 partial ring/odd groups,
+    // G=256 with far_gap, paged pool, plus remaining A3 declined guard shapes (short KV, non-GQA-6, softcap, LSE, LSA, turbo4 body).
+    for (int64_t n_q = 1; n_q <= 8; ++n_q) {
+        test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(
+            n_q, 24, 4, 7, 133, false, false, GGML_TYPE_TQ6_0, 128, true, GGML_TYPE_F32, 4, 4, 1));
+    }
+    for (int64_t n_q = 4; n_q <= 8; ++n_q) {
+        auto * t_far = new test_flash_attn_ext_sj_kvarn(
+            n_q, 24, 4, 5, 277, false, false, GGML_TYPE_TQ6_0, 128, true, GGML_TYPE_F32, 4, 4, 1, 0, 0, 0, 0, 256);
+        t_far->far_gap = 1024;
+        test_cases.emplace_back(t_far);
+    }
+    test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(
+        5, 24, 4, 9, 205, false, false, GGML_TYPE_TQ6_0, 128, true, GGML_TYPE_F32, 4, 4, 0, 2)); // paged pool (TABLE=1)
+    test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(
+        5, 24, 4, 2, 100, false, false, GGML_TYPE_F16, 128, false, GGML_TYPE_F32, 4, 4, 0));     // declined: n_kv_pad=512 < 1024
+    test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(
+        5, 16, 2, 10, 301, false, false, GGML_TYPE_F16, 128, false, GGML_TYPE_F32, 4, 4, 0));    // declined: GQA=8 != 6
+    test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(
+        5, 8, 4, 10, 301, false, false, GGML_TYPE_F16, 128, false, GGML_TYPE_F32, 4, 4, 0));     // declined: GQA=2 != 6
+    test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(
+        5, 24, 4, 10, 301, false, true, GGML_TYPE_F16, 128, false, GGML_TYPE_F32, 4, 4, 0));     // declined: sinks + logit_softcap
+    {
+        auto * t_lse = new test_flash_attn_ext_sj_kvarn(
+            5, 24, 4, 10, 301, false, false, GGML_TYPE_TQ6_0, 128, true, GGML_TYPE_F32, 4, 4, 0);
+        t_lse->lse_out = true;
+        test_cases.emplace_back(t_lse);                                                           // declined: LSE output (src[9])
+    }
+    test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(
+        5, 24, 4, 10, 301, false, false, GGML_TYPE_TQ6_0, 128, true, GGML_TYPE_F32, 4, 4, 0, 0, 9)); // declined: lsa_blk > 0
+    test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(
+        5, 24, 4, 10, 301, false, false, GGML_TYPE_TQ6_0, 128, true, GGML_TYPE_TURBO4_0, 4, 4, 0));  // declined: non-F32 body
     test_cases.emplace_back(new test_sj_kvarn_seal_dyn(256, 128, 4, 128, 384, 128 + 5*128, 128 + 7*128, 9, 3, 4, 4, 16, GGML_TYPE_TQ6_0, GGML_TYPE_F32, true));
     test_cases.emplace_back(new test_sj_kvarn_seal_dyn(256, 128, 4, 128, 384, 128 + 0*128, 128 + 2*128, 9, 3, 4, 4, 16, GGML_TYPE_TQ6_0, GGML_TYPE_F32, true));
     test_cases.emplace_back(new test_sj_kvarn_seal_dyn(256, 128, 4, 128, 384, 128 + 5*128, 128 + 7*128, 9, 3, 4, 4, 16, GGML_TYPE_TQ6_0, GGML_TYPE_TURBO4_0, true));
@@ -25235,6 +25289,28 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
+    // [A6] routert-fast (GGML_CUDA_ROUTERT_FAST=1..4): complete T=1..8 at Inkling router shape (128 experts, top-8, K=2304,
+    // sigmoid + norm_eps + optional bias/scale), partial K tiles / non-16 top-k, and declined guard cases.
+    for (int64_t T : {4, 6, 7}) {
+        for (int nm = 0; nm < 3; ++nm) {
+            for (bool bias_probs : {false, true}) {
+                test_cases.emplace_back(new test_inkrouter_mm(128, 2304, T, 8, nm > 0, nm == 2, bias_probs, nm == 1 ? 2.5f : 0.0f));
+            }
+        }
+    }
+    for (int64_t T = 1; T <= 8; ++T) {
+        test_cases.emplace_back(new test_inkrouter_mm(128, 2304, T, 8, true, true, true, 2.5f));
+    }
+    for (int64_t T : {2, 5, 7, 8}) {
+        for (int n_used : {1, 3, 13, 17}) {
+            test_cases.emplace_back(new test_inkrouter_mm(128, 240, T, n_used, true, true, n_used % 2 == 1, 0.0f));
+        }
+        test_cases.emplace_back(new test_inkrouter_mm(128, 536, T, 8, true, true, true, 1.5f));
+    }
+    test_cases.emplace_back(new test_inkrouter_mm(128, 260,  5,  8, true, true,  false, 0.0f)); // declined: K % 8 != 0
+    test_cases.emplace_back(new test_inkrouter_mm(64,  2304, 5,  8, true, true,  true,  0.0f)); // declined: n_experts != 128
+    test_cases.emplace_back(new test_inkrouter_mm(128, 512,  5, 36, true, false, false, 0.0f)); // declined: n_used > 32
+    test_cases.emplace_back(new test_inkrouter_mm(128, 2304, 9,  8, true, true,  true,  0.0f)); // declined: T > 8
     for (auto gate : {GATING_FUNC_SOFTMAX, GATING_FUNC_SIGMOID, GATING_FUNC_SOFTMAX_WEIGHT, GATING_FUNC_SQRT_SOFTPLUS}) {
         for (bool with_norm : {false, true}) {
             for (bool bias_probs : {false, true}) {
