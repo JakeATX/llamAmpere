@@ -145,7 +145,10 @@ static const char * k_arch_defaults_json = R"ARCHJSON(
         {"env": "LLAMA_UB_SMALL_CARD_CAP", "off": "0", "why": "-ub 6144 cap below 14,336 MiB free"}
       ],
       "apply_env": [],
-      "watch": [],
+      "watch": [
+        {"env": "GGML_CUDA_AI4_ID_TOKEN_FIRST", "why": "BC-251: gate and up expert matmuls share one activation quantize (_VIEW, _WIDE extend it); exact, gate pending"},
+        {"env": "LLAMA_MOE_COPY_DENSE",         "why": "GS12: bridge short gaps in routed expert uploads with one dense copy; exact, gate pending"}
+      ],
       "best": {
         "24g": null,
         "small": null

@@ -1253,6 +1253,60 @@ static void ai4_prep(ggml_backend_cuda_context & ctx, const ggml_tensor * key, c
     s = sa.get();
 }
 
+// [TOKFIRST-WIDE] ai4_prep (PLAIN layout, cacheable key) for preps past AI4_PREP_CACHE_BYTES and up to max_bytes: a hit
+// on this graph eval's entry, else the entry ai4_prep would take, grown to max_bytes when it is smaller than the prep.
+static void ai4_prep_tf_wide(ggml_backend_cuda_context & ctx, const ggml_tensor * key, const float * X, int64_t N, int K, int xsh,
+                             size_t max_bytes, int8_t * & q, float * & s) {
+    const size_t ns     = (size_t) N*(K >> (7 + xsh));
+    const size_t q_off  = GGML_PAD(ns*sizeof(float), 256);
+    const size_t bytes  = q_off + (size_t) N*K;
+    const int    layout = xsh | AI4_PREP_PLAIN << 1;
+    auto & pc = ctx.ai_prep_cache;
+    ggml_backend_cuda_context::ai_prep_entry * e = nullptr;
+    for (auto & c : pc.entries) {
+        if (c.epoch == ctx.graph_epoch && c.src1 == key && c.data == key->data && c.n_rows == N && c.k == K &&
+                c.layout == layout && c.dev == ctx.device && c.ptr != nullptr && c.cap >= bytes) {
+            e = &c;
+            break;
+        }
+    }
+    if (e != nullptr) {
+        e->last_use = ++pc.tick;
+        ctx.fusion_stats.ai_prep_hits++;
+    } else {
+        e = &pc.entries[0];
+        for (auto & c : pc.entries) {
+            if (c.epoch != ctx.graph_epoch) {
+                e = &c;
+                break;
+            }
+            if (c.last_use < e->last_use) {
+                e = &c;
+            }
+        }
+        if (e->ptr == nullptr || e->dev != ctx.device || e->cap < bytes) {
+            if (e->ptr != nullptr) {
+                pc.retired.push_back({ e->ptr, e->cap, e->dev });
+            }
+            const size_t alloc_sz = std::max(std::max(AI4_PREP_CACHE_BYTES, bytes), max_bytes);
+            CUDA_CHECK(ggml_cuda_device_malloc((void **) &e->ptr, alloc_sz, ctx.device));
+            e->cap = alloc_sz;
+            e->dev = ctx.device;
+        }
+        e->src1     = key;
+        e->data     = key->data;
+        e->epoch    = ctx.graph_epoch;
+        e->n_rows   = N;
+        e->k        = K;
+        e->layout   = layout;
+        e->last_use = ++pc.tick;
+        ai4_quantize_variant(AI4_PREP_PLAIN, X, N, K, xsh, (int8_t *) (e->ptr + q_off), (float *) e->ptr, ctx.stream());
+        ctx.fusion_stats.ai_prep_runs++;
+    }
+    s = (float *) e->ptr;
+    q = (int8_t *) (e->ptr + q_off);
+}
+
 // [PREFILL-GLUE] the prep variant ai4_mul_mat_fast picks (same policy); a wrong guess only means the cache is not taken
 int ggml_cuda_ai4_prefill_variant(const ggml_backend_cuda_context & ctx, ggml_type w_type, int M, int N, int K, bool is_id) {
     if (is_id || w_type == GGML_TYPE_AIT2P_U) {
@@ -2282,6 +2336,29 @@ static bool ai4_id_token_first() {
     return v;
 }
 
+// [TOKFIRST-VIEW] GGML_CUDA_AI4_ID_TOKEN_FIRST_VIEW=1 (default off, only with the flag above): the shared activation is
+// keyed on the parent of a zero-offset contiguous RESHAPE / VIEW of the same size (the [K, n_tok] -> [K, 1, n_tok] view a
+// MUL_MAT_ID reads), so expert matmuls reading different views of one tensor, and a plain AI+ matmul of the parent at the
+// same rows and layout, take one quantize. Same floats, same quantize call.
+static const ggml_tensor * ai4_id_token_first_key(const ggml_tensor * src1) {
+    static const bool v = ai4_env_int("GGML_CUDA_AI4_ID_TOKEN_FIRST_VIEW", nullptr, 0) != 0;
+    const ggml_tensor * p = src1->src[0];
+    const bool alias = v && (src1->op == GGML_OP_RESHAPE || src1->op == GGML_OP_VIEW) && p != nullptr && p->data == src1->data &&
+                       ggml_nelements(p) == ggml_nelements(src1) && ggml_is_contiguous(src1) && ggml_is_contiguous(p);
+    return alias ? p : src1;
+}
+
+// [TOKFIRST-WIDE] GGML_CUDA_AI4_ID_TOKEN_FIRST_WIDE=1 (default off, only with GGML_CUDA_AI4_ID_TOKEN_FIRST=1): past the
+// 256 KiB prep entry (prefill widths) the shared activation goes into a grown prep-cache entry instead of each matmul
+// quantizing it again. Bound: GGML_CUDA_AI4_ID_TOKEN_FIRST_WIDE_MIB (default 8) per entry; an entry that grows is
+// allocated at that bound at once (the old buffer is retired: a captured graph may still read it), so at most 3 grown
+// entries + 3 retired 256 KiB buffers per device. Returns 0 when off.
+static size_t ai4_id_token_first_wide_bytes() {
+    static const size_t v = ai4_env_int("GGML_CUDA_AI4_ID_TOKEN_FIRST_WIDE", nullptr, 0) != 0 ?
+        (size_t) std::max(1, ai4_env_int("GGML_CUDA_AI4_ID_TOKEN_FIRST_WIDE_MIB", nullptr, 8)) << 20 : 0;
+    return v;
+}
+
 static void ai4_id_token_first_note(bool shared, int64_t n_rows, int K) {
     static std::atomic<uint64_t> n_first{0}, n_shared{0};
     if (!shared) {
@@ -2409,13 +2486,18 @@ void ggml_cuda_mul_mat_id_ai4(ggml_backend_cuda_context & ctx, const ggml_tensor
     // The first of them writes it into the [KAIFUSE R1] prep cache keyed on src1; the next takes it and launches nothing.
     // Same ai4_quantize_x call on the same floats, so the kernels read the same bytes. Only where the cache holds it
     // (main stream, <= 256 KiB: decode and verify widths); anything else quantizes below as before.
+    const size_t tf_bytes = GGML_PAD((size_t) n_rows*(K >> (7 + xsh))*sizeof(float), 256) + (size_t) n_rows*K;
     if (!pre && !fused && ai4_id_token_first() && ai4_prep_cache_on() && !ctx.scratch_borrowed && ctx.curr_stream_no == 0 &&
-            src1->data != nullptr &&
-            GGML_PAD((size_t) n_rows*(K >> (7 + xsh))*sizeof(float), 256) + (size_t) n_rows*K <= AI4_PREP_CACHE_BYTES) {
+            src1->data != nullptr && (tf_bytes <= AI4_PREP_CACHE_BYTES || tf_bytes <= ai4_id_token_first_wide_bytes())) {
         int8_t * tq = nullptr;
         float  * ts = nullptr;
         const int64_t hits0 = ctx.fusion_stats.ai_prep_hits;
-        ai4_prep(ctx, src1, (const float *) src1->data, n_rows, K, xsh, AI4_PREP_PLAIN, q_buf, s_buf, tq, ts);
+        const ggml_tensor * tf_key = ai4_id_token_first_key(src1); // src1 unless [TOKFIRST-VIEW]
+        if (tf_bytes <= AI4_PREP_CACHE_BYTES) {
+            ai4_prep(ctx, tf_key, (const float *) src1->data, n_rows, K, xsh, AI4_PREP_PLAIN, q_buf, s_buf, tq, ts);
+        } else {
+            ai4_prep_tf_wide(ctx, tf_key, (const float *) src1->data, n_rows, K, xsh, ai4_id_token_first_wide_bytes(), tq, ts);
+        }
         ai4_id_token_first_note(ctx.fusion_stats.ai_prep_hits != hits0, n_rows, K);
         pre   = true;
         pre_q = tq;
