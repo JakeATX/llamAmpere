@@ -2595,7 +2595,7 @@ public:
     }
 
     bool can_reuse(const llm_graph_params & params) override {
-        const bool state = params.ubatch.embd_state != nullptr;
+        const bool state = params.ubatch.embd_state != nullptr || (params.ubatch.data && !params.ubatch.data->embd_state_row.empty());
         if (state != has_state || !params.ubatch.token || tokens->ne[0] != params.ubatch.n_tokens) {
             return false;
         }
@@ -2690,7 +2690,7 @@ llama_model_dflash::graph_inkling2::graph_inkling2(const llm_graph_params & para
     const auto * target = llama_get_model(cparams.ctx_other);
     GGML_ASSERT(target->tok_embd && target->tok_norm && target->output);
 
-    const bool has_state = ubatch.embd_state != nullptr;
+    const bool has_state = ubatch.embd_state != nullptr || (ubatch.data && !ubatch.data->embd_state_row.empty());
     auto inp = std::make_unique<llm_graph_input_inkling2_draft>(n_embd, has_state);
     ggml_tensor * tokens = inp->tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
     ggml_set_input(tokens);

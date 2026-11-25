@@ -13,6 +13,7 @@
 
 #include "inkattn.cuh"
 #include "inkattn-fast.cuh"
+#include "inkattn-hc.cuh"
 
 #include <cstdlib>
 #include <climits>
@@ -708,7 +709,9 @@ static bool inkattn_check(const int cc, const ggml_tensor * dst, const int mode,
     const int S   = (int) Q->ne[3];
     const int g   = H / Hkv;
     const int n_kv = (int) K->ne[1];
-    if (g*(rows > 0 ? rows : T) > 16 || mask->ne[0] < n_kv || mask->ne[1] < T || H % mask->ne[2] != 0 || S % mask->ne[3] != 0) {
+    // [INK180] the opt-in hc kernel (GGML_CUDA_INKATTN_HC=1, F16 K/V, no row groups) takes up to 32 query rows
+    const int max_r = (!q8 && rows == 0 && ggml_cuda_inkattn_hc_enabled()) ? 32 : 16;
+    if (g*(rows > 0 ? rows : T) > max_r || mask->ne[0] < n_kv || mask->ne[1] < T || H % mask->ne[2] != 0 || S % mask->ne[3] != 0) {
         return false;
     }
     // scope: 1 = per-head masks only (the Inkling rel bias: dense decode, SWA, INKREL near, INKLSA compact);
@@ -724,6 +727,14 @@ static bool inkattn_check(const int cc, const ggml_tensor * dst, const int mode,
     }
     if (lse && (!ggml_is_contiguous(lse) || lse->ne[0] != H || lse->ne[1] != T || lse->ne[2] != S)) {
         return false;
+    }
+    if (g*(rows > 0 ? rows : T) > 16) {
+        // [INK180] 17..32 rows: only the hc kernel runs these, so its own launch conditions are checked here
+        const ggml_tensor * hc_gate = inkrel ? ggml_flash_attn_ext_inkrel_gate(dst) : nullptr;
+        if (!inkattn_aligned(dst->data, dst->nb[1], dst->nb[2], dst->nb[3], 16) ||
+                (hc_gate && ((reinterpret_cast<uintptr_t>(hc_gate->data) % 16) != 0 || (hc_gate->nb[1] % 16) != 0))) {
+            return false;
+        }
     }
     if (inkrel) {
         const ggml_tensor * tab  = ggml_flash_attn_ext_inkrel_table(dst);
@@ -778,6 +789,16 @@ bool ggml_cuda_inkattn_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const bool inkrel = ggml_flash_attn_ext_is_inkrel(dst);
     float scale;
     memcpy(&scale, (const float *) dst->op_params + 0, sizeof(float));
+
+    // [INK180] opt-in hill-climb kernel (GGML_CUDA_INKATTN_HC=1, default off); runs ahead of the default fast kernel
+    if (mu_rows == 0 && ggml_cuda_inkattn_hc_enabled()) {
+        if (ggml_cuda_inkattn_hc_try(ctx, dst)) {
+            return true;
+        }
+        if ((Q->ne[2] / K->ne[2])*Q->ne[1] > 16) {
+            return false; // only the hc kernel holds more than 16 rows
+        }
+    }
 
     if (ggml_cuda_inkattn_fast_enabled() && mu_rows == 0) {
         const ggml_tensor * tab  = inkrel ? ggml_flash_attn_ext_inkrel_table(dst) : nullptr;

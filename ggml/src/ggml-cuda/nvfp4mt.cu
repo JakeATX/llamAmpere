@@ -1,5 +1,6 @@
 // INKNVFP4K NVFP4MT: 1..8 token NVFP4 MoE decode launches (kernels in nvfp4mt-kern.cuh), called by ggml_cuda_nvfp4moe_launch
 #include "nvfp4mt.cuh"
+#include "nvfp4mt-fast.cuh"
 
 #include <cstdlib>
 
@@ -48,6 +49,9 @@ bool ggml_cuda_nvfp4mt_accepts(const nvfp4moe_params & P) {
 bool ggml_cuda_nvfp4mt_launch(const nvfp4moe_params & P, cudaStream_t stream) {
     if (!ggml_cuda_nvfp4mt_accepts(P)) {
         return false;
+    }
+    if (ggml_cuda_nvfp4mt_fast_launch(P, stream)) {
+        return true;
     }
     switch (P.T) {
         case 1:  nvfp4mt_launch_t<1, 4, 8, 2, 4, 8, 2>(P, stream); break;
