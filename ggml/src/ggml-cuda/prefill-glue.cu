@@ -621,12 +621,12 @@ static pf_consumer_route pf_inspect_consumer(const ggml_backend_cuda_context & c
             return r;
         }
     }
-    // NVFP4PF (MoE >= 512 tokens on SM 8.0 / 8.6)
+    // NVFP4PF (MoE >= ggml_cuda_nvfp4pf_min_t() tokens on SM 8.0 / 8.6)
     if (is_id && src0->type == GGML_TYPE_NVFP4) {
         const ggml_tensor * ids = mm->src[2];
         const int KF = ggml_cuda_nvfp4pf_mode();
         if (KF > 0 && ids && ids->type == GGML_TYPE_I32 && (cc == GGML_CUDA_CC_AMPERE || cc == 860) &&
-                M % 16 == 0 && src0->ne[2] <= NVFP4PF_MAX_EXPERTS && ids->ne[1] >= 512 &&
+                M % 16 == 0 && src0->ne[2] <= NVFP4PF_MAX_EXPERTS && ids->ne[1] >= ggml_cuda_nvfp4pf_min_t() &&
                 src1->ne[1] * src1->ne[2] <= 65535 && src1->ne[3] == 1 &&
                 src0->nb[0] == 36 && src0->nb[1] % 36 == 0 && src0->nb[1] >= (size_t) (K / 64) * 36 &&
                 src0->nb[2] % 4 == 0 && (uintptr_t) src0->data % 4 == 0) {

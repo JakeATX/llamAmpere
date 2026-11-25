@@ -376,4 +376,250 @@ static __global__ void __launch_bounds__(128 * S) mmq(const uint8_t * weights, c
             (partial[s][0][n][r] + partial[s][1][n][r]) + (partial[s][2][n][r] + partial[s][3][n][r]);
     }
 }
+
+// =================================================================================================
+// Fast Ampere (SM >= 80) fractional MMQ: 2-stage cp.async.16 double-buffering + whole-row 8-weight
+// levels8_frac decode (single LDG.64 activation load per 8-token block) + magic_i2f (zero I2FP).
+// 0-ULP bit-identical to magic2::mmv / magic2::mmq (exact int32 dot over 128 K, same float order).
+// =================================================================================================
+
+static __device__ __forceinline__ float magic_i2f(int x) {
+    return __fsub_rn(__int_as_float(x + 0x4B400000), 12582912.0f);
+}
+
+static __device__ __forceinline__ void cp_async_ca_16(void * smem_ptr, const void * gmem_ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const uint32_t s = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" :: "r"(s), "l"(gmem_ptr) : "memory");
+#else
+    *reinterpret_cast<uint4 *>(smem_ptr) = *reinterpret_cast<const uint4 *>(gmem_ptr);
+#endif
+}
+
+static __device__ __forceinline__ void cp_async_commit() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
+}
+
+template <int N_WAIT>
+static __device__ __forceinline__ void cp_async_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.wait_group %0;\n" :: "n"(N_WAIT) : "memory");
+#endif
+}
+
+struct frac_win_t {
+    int w0;
+    int w1;
+    int sh;
+};
+
+template <int B, int V>
+static __device__ __forceinline__ frac_win_t frac_row_win(int r) {
+    constexpr int BITS  = 128 * B / V;
+    constexpr int WORDS = tile_words<B, V>;
+    int s = (B * 8 / V) * (r + 1) - 32;
+    if (s < 0) s += BITS;
+    frac_win_t w;
+    w.w0 = s >> 5;
+    w.sh = s & 31;
+    w.w1 = (w.w0 + 1 == WORDS) ? 0 : (w.w0 + 1);
+    return w;
+}
+
+template <int B, int V, uint32_t C>
+static __device__ __forceinline__ void levels8_frac(uint32_t f, uint32_t & lo, uint32_t & hi) {
+    static_assert((B == 5 && V == 2) || (B == 7 && V == 4), "fractional pair layout");
+    constexpr uint32_t C2 = static_cast<uint32_t>(static_cast<uint64_t>(C) * C);
+    constexpr int sh0 = (B == 7 && V == 4) ? 11 : 15;
+    constexpr int sh1 = (B == 7 && V == 4) ?  7 : 10;
+    constexpr int sh2 = (B == 7 && V == 4) ?  4 :  5;
+    const uint32_t s0 = (f >> sh0) & 0xFFFFu;
+    const uint32_t s1 = (f >> sh1) & 0xFFFFu;
+    const uint32_t s2 = (f >> sh2) & 0xFFFFu;
+    const uint32_t s3 =  f         & 0xFFFFu;
+    lo = __byte_perm(__byte_perm(level_byte<C>(s0), level_byte<C2>(s0), 0x0051),
+                     __byte_perm(level_byte<C>(s1), level_byte<C2>(s1), 0x0051), 0x5410);
+    hi = __byte_perm(__byte_perm(level_byte<C>(s2), level_byte<C2>(s2), 0x0051),
+                     __byte_perm(level_byte<C>(s3), level_byte<C2>(s3), 0x0051), 0x5410);
+}
+
+template <int B, int V, bool ROW_SCALE, int SCALE_CHUNKS>
+struct unit_cursor {
+    static constexpr int UB        = unit_bytes<B, V>;
+    static constexpr int PAYLOAD_B = UB - 32;
+    static constexpr int BLOCK_B   = 32 + SCALE_CHUNKS * PAYLOAD_B;
+    static_assert(UB % 16 == 0 && PAYLOAD_B % 16 == 0, "16-byte aligned fractional unit");
+
+    const uint8_t * ptr;
+    int rem;
+
+    __device__ __forceinline__ void init(const uint8_t * weights, int64_t ms, int nu, int warp) {
+        if constexpr (ROW_SCALE) {
+            ptr = weights + (ms * (nu / SCALE_CHUNKS)) * int64_t(BLOCK_B);
+            rem = warp;
+        } else {
+            ptr = weights + (ms * nu + warp) * int64_t(UB);
+            rem = 0;
+        }
+    }
+
+    __device__ __forceinline__ void advance() {
+        if constexpr (ROW_SCALE) {
+            if constexpr (SCALE_CHUNKS == 4) {
+                ptr += BLOCK_B;
+            } else {
+                static_assert(SCALE_CHUNKS == 5, "unit_cursor supports SCALE_CHUNKS 4 or 5");
+                if (rem == 0) {
+                    rem = 4;
+                } else {
+                    rem -= 1;
+                    ptr += BLOCK_B;
+                }
+            }
+        } else {
+            ptr += 4 * UB;
+        }
+    }
+
+    __device__ __forceinline__ void load_async(uint32_t * __restrict__ dst_tile, int lane, int warp) const {
+        constexpr int UW16   = UB / 16;
+        constexpr int PASSES = (UW16 + 31) / 32;
+        if constexpr (ROW_SCALE) {
+            const int chunk = (SCALE_CHUNKS == 4) ? warp : rem;
+            const uint8_t * payload = ptr + 32 + chunk * PAYLOAD_B;
+            if (UW16 >= 32 || lane < UW16) {
+                const uint8_t * src = (lane < 2) ? (ptr + lane * 16) : (payload + (lane - 2) * 16);
+                cp_async_ca_16(dst_tile + lane * 4, src);
+            }
+#pragma unroll
+            for (int p = 1; p < PASSES; ++p) {
+                const int idx = lane + 32 * p;
+                if (idx < UW16) {
+                    cp_async_ca_16(dst_tile + idx * 4, payload + (idx - 2) * 16);
+                }
+            }
+        } else {
+#pragma unroll
+            for (int p = 0; p < PASSES; ++p) {
+                const int idx = lane + 32 * p;
+                if (idx < UW16) {
+                    cp_async_ca_16(dst_tile + idx * 4, ptr + idx * 16);
+                }
+            }
+        }
+    }
+};
+
+template <int NB, int S>
+constexpr int mmq_fast_min_blocks = (S == 1) ? (NB <= 2 ? 6 : NB <= 4 ? 4 : NB <= 8 ? 2 : 1) : (NB <= 4 ? 2 : 1);
+
+template <int B, int V, uint32_t C, int XSH, int NB, int S, bool ROW_SCALE = false, int SCALE_CHUNKS = 5>
+static __global__ void __launch_bounds__(128 * S, mmq_fast_min_blocks<NB, S>) mmq_fast(
+        const uint8_t * __restrict__ weights, const int8_t * __restrict__ x,
+        const float * __restrict__ xs, float * __restrict__ y, int M, int K, int N) {
+    static_assert(XSH == 0 || XSH == 1, "activation scale covers 128 or 256 columns");
+    static_assert(S == 1 || S == 2, "one or two 16-row strips per block");
+    static_assert(!ROW_SCALE || (B == 5 && V == 2 && (SCALE_CHUNKS == 5 || SCALE_CHUNKS == 4)) ||
+        (B == 7 && V == 4 && SCALE_CHUNKS == 4), "row-scale pair layout");
+    constexpr int UW = unit_bytes<B, V> / 4, TW = tile_words<B, V>, TN = 8 * NB;
+    __shared__ __align__(16) union {
+        uint32_t tiles[S][2][4][UW];
+        float    partial[S][4][TN][16];
+    } smem;
+
+    const int lane = threadIdx.x & 31, warp = (threadIdx.x >> 5) & 3, strip = threadIdx.x >> 7;
+    const int row = lane >> 2, col = lane & 3, nu = K / 128;
+    const int64_t ms = int64_t(blockIdx.x) * S + strip, nbase = int64_t(blockIdx.y) * TN;
+    const frac_win_t wa = frac_row_win<B, V>(row);
+    const frac_win_t wb = frac_row_win<B, V>(row + 8);
+
+    float sum[NB][4];
+#pragma unroll
+    for (int nb = 0; nb < NB; ++nb) {
+        sum[nb][0] = sum[nb][1] = sum[nb][2] = sum[nb][3] = 0.0f;
+    }
+
+    if (ms < M / 16) {
+        unit_cursor<B, V, ROW_SCALE, SCALE_CHUNKS> cur;
+        cur.init(weights, ms, nu, warp);
+        const int64_t x_nb_stride = int64_t(K) * 8;
+        const int64_t xs_stride   = int64_t(nu >> XSH);
+        const int8_t * x_row_base = x + (nbase + row) * int64_t(K) + col * 8;
+        const float * xs_col_base = xs + (nbase + 2 * col) * xs_stride;
+        int stage = 0;
+        if (warp < nu) {
+            cur.load_async(smem.tiles[strip][0][warp], lane, warp);
+        }
+        cp_async_commit();
+        for (int u = warp; u < nu; u += 4) {
+            if (u + 4 < nu) {
+                cur.advance();
+                cur.load_async(smem.tiles[strip][1 - stage][warp], lane, warp);
+            }
+            cp_async_commit();
+            cp_async_wait<1>();
+            __syncwarp();
+
+            const uint32_t * cur_tile = smem.tiles[strip][stage][warp];
+            const uint32_t * tl_base  = cur_tile + 8 + col * TW;
+            int c[NB][4];
+#pragma unroll
+            for (int nb = 0; nb < NB; ++nb) {
+                c[nb][0] = c[nb][1] = c[nb][2] = c[nb][3] = 0;
+            }
+            const int8_t * x_u = x_row_base + int64_t(u) * 128;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint32_t * tj = tl_base + (4 * j) * TW;
+                uint32_t a[4];
+                levels8_frac<B, V, C>(__funnelshift_l(tj[wa.w1], tj[wa.w0], wa.sh), a[0], a[2]);
+                levels8_frac<B, V, C>(__funnelshift_l(tj[wb.w1], tj[wb.w0], wb.sh), a[1], a[3]);
+                const int8_t * p = x_u + j * 32;
+#pragma unroll
+                for (int nb = 0; nb < NB; ++nb) {
+                    const int64_t t = nbase + 8 * nb + row;
+                    uint2 bv = make_uint2(0u, 0u);
+                    if (t < N) {
+                        bv = __ldg(reinterpret_cast<const uint2 *>(p));
+                    }
+                    mma(c[nb], a, bv.x, bv.y);
+                    p += x_nb_stride;
+                }
+            }
+            const __half * scales = reinterpret_cast<const __half *>(cur_tile);
+            const float d0 = __half2float(scales[row]), d1 = __half2float(scales[row + 8]);
+            const float * xsp = xs_col_base + (u >> XSH);
+#pragma unroll
+            for (int nb = 0; nb < NB; ++nb) {
+                const int64_t t = nbase + 8 * nb + 2 * col;
+                const float s0 = t < N ? __ldg(xsp) : 0.0f;
+                const float s1 = t + 1 < N ? __ldg(xsp + xs_stride) : 0.0f;
+                sum[nb][0] += magic_i2f(c[nb][0]) * d0 * s0; sum[nb][1] += magic_i2f(c[nb][1]) * d0 * s1;
+                sum[nb][2] += magic_i2f(c[nb][2]) * d1 * s0; sum[nb][3] += magic_i2f(c[nb][3]) * d1 * s1;
+                xsp += 8 * xs_stride;
+            }
+            __syncwarp();
+            stage ^= 1;
+        }
+        cp_async_wait<0>();
+    }
+    __syncthreads();
+#pragma unroll
+    for (int nb = 0; nb < NB; ++nb) {
+        smem.partial[strip][warp][8 * nb + 2 * col][row]     = sum[nb][0];
+        smem.partial[strip][warp][8 * nb + 2 * col + 1][row] = sum[nb][1];
+        smem.partial[strip][warp][8 * nb + 2 * col][row + 8]     = sum[nb][2];
+        smem.partial[strip][warp][8 * nb + 2 * col + 1][row + 8] = sum[nb][3];
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < S * TN * 16; i += 128 * S) {
+        const int s = i / (TN * 16), n = (i / 16) % TN, r = i % 16;
+        const int64_t m = (int64_t(blockIdx.x) * S + s) * 16 + r, t = nbase + n;
+        if (m < M && t < N) y[t * M + m] =
+            (smem.partial[s][0][n][r] + smem.partial[s][1][n][r]) +
+            (smem.partial[s][2][n][r] + smem.partial[s][3][n][r]);
+    }
+}
 }

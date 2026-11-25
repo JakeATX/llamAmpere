@@ -882,26 +882,57 @@ static __device__ __forceinline__ float ggml_cuda_ue4m3_to_fp32(uint8_t x) {
     const uint32_t bits = x * (x != 0x7F && x != 0xFF); // Convert NaN to 0.0f to match CPU implementation.
     const __hip_fp8_e4m3_fnuz xf = *reinterpret_cast<const __hip_fp8_e4m3_fnuz *>(&bits);
     return static_cast<float>(xf) / 2;
-#else
-#if defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP) && __CUDA_ARCH__ >= 900
+#elif defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP) && __CUDA_ARCH__ >= 900
     const uint32_t bits = x * (x != 0x7F && x != 0xFF); // Convert NaN to 0.0f to match CPU implementation.
     const __nv_fp8_e4m3 xf = *reinterpret_cast<const __nv_fp8_e4m3 *>(&bits);
     return static_cast<float>(xf) / 2;
+#elif !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    // Branchless, bit-exact UE4M3 -> FP32 (* 0.5 for kvalues_mxfp4 2x convention) on SM < 9.0 (e.g. SM 8.6):
+    //   x == 0x7F -> 0.0f (NaN mapped to 0, matching CPU ggml_ue4m3_to_fp32 across all 256 uint8_t values).
+    //   bits = (x & 0x7F) << 20 places UE4M3 exp in FP32 exp[3:0] and man in FP32 man[22:20]:
+    //     exp == 0 (subnormal): FP32 subnormal man * 2^-129; * 2^119 = man * 2^-10
+    //     exp >= 1 (normal):    FP32 normal (1 + man/8) * 2^(exp - 127); * 2^119 = (1 + man/8) * 2^(exp - 8)
+    //   Explicit PTX mul.rn.f32 (no .ftz) preserves FP32 subnormals even under -use_fast_math
+    //   and executes on the full-rate FP32 FMA pipe (5 SASS insns total, 0 BRA, 0 MUFU).
+    const uint32_t ux   = x;
+    const uint32_t bits = (ux == 0x7Fu) ? 0u : ((ux << 20) & 0x07F00000u);
+    float out;
+    asm("mul.rn.f32 %0, %1, 0f7B000000;" : "=f"(out) : "f"(__uint_as_float(bits))); // 0x7B000000 == 2^119
+    return out;
 #else
-    if (x == 0 || (x == 0x7F && x != 0xFF)) { // Convert NaN to 0.0f
-        return 0.0f;
-    }
-    const int exp = (x >> 3) & 0xF;
-    const int man = x & 0x7;
-    float raw;
-    if (exp == 0) {
-        raw = ldexpf((float) man, -9);
+    // Portable branchless FP16-convert fallback for non-CDNA3 HIP / MUSA (cvt.f32.f16 preserves FP16 subnormals):
+    //   FP16((x & 0x7F) << 7) = raw_ue4m3(x) * 2^-8 = (raw_ue4m3(x) / 2) * 2^-7; multiply by 128.0f (2^7).
+    const uint32_t ux = x;
+    const uint32_t u  = (ux == 0x7Fu) ? 0u : (ux & 0x7Fu);
+    return __half2float(__ushort_as_half((uint16_t)(u << 7))) * 128.0f;
+#endif
+}
+
+// Extract and decode byte `sub` (0..3, compile-time template parameter) from a packed uint32_t of UE4M3 scales.
+// Avoids intermediate byte-extraction shifts before shifting into FP32 bit position 20..26.
+template <int sub>
+static __device__ __forceinline__ float ggml_cuda_ue4m3_to_fp32_packed(uint32_t packed) {
+    static_assert(sub >= 0 && sub <= 3, "sub must be in 0..3");
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && (!defined(FP8_AVAILABLE) || __CUDA_ARCH__ < 900)
+    constexpr uint32_t mask_b = 0xFFu << (8 * sub);
+    constexpr uint32_t nan_b  = 0x7Fu << (8 * sub);
+    uint32_t shifted;
+    if constexpr (sub == 0) {
+        shifted = (packed << 20) & 0x07F00000u;
+    } else if constexpr (sub == 1) {
+        shifted = (packed << 12) & 0x07F00000u;
+    } else if constexpr (sub == 2) {
+        shifted = (packed << 4)  & 0x07F00000u;
     } else {
-        raw = ldexpf(1.0f + (float) man / 8.0f, exp - 7);
+        shifted = (packed >> 4)  & 0x07F00000u;
     }
-    return static_cast<float>(raw / 2);
-#endif // defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP)
-#endif // defined(GGML_USE_HIP) && defined(CDNA3) && defined(FP8_AVAILABLE) && HIP_VERSION >= 60200000
+    const uint32_t bits = ((packed & mask_b) == nan_b) ? 0u : shifted;
+    float out;
+    asm("mul.rn.f32 %0, %1, 0f7B000000;" : "=f"(out) : "f"(__uint_as_float(bits))); // 2^119
+    return out;
+#else
+    return ggml_cuda_ue4m3_to_fp32((uint8_t) (packed >> (8 * sub)));
+#endif
 }
 
 static __host__ __device__ __forceinline__ float ggml_cuda_f8_e4m3_to_fp32(uint8_t x) {
