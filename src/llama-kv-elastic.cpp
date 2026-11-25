@@ -297,7 +297,11 @@ bool llama_context::elastic_kv_prepare(const llama_batch_ext & batch) {
         // fork (ING-S1, LLAMA_MOE_KVTAIL=1): the tail slots retired for those pages come back now, empty, within the free
         // VRAM less the KV margin (a no-op unless slots are retired); the next misses fill them
         // Only while the cache still holds the loan: once it is back at its boot size the next refill sizes it again.
-        if (moe_cache && ink_loan_grown && !moe_cache->suspended() && moe_cache->kvtail_retired() > 0) {
+        // fork (ING-S1c item 4, LLAMA_MOE_KVTAIL_REGROW=1, default off): also after a give-back down to the floor (the
+        // cache at its boot size, ink_loan_grown false): the tail stays armed until the next resize, so its slots can come
+        // back here instead of waiting for the next refill; a take-again past the boot size marks the loan grown again
+        static const bool regrow = [] { const char * e = getenv("LLAMA_MOE_KVTAIL_REGROW"); return e && atoi(e) == 1; }();
+        if (moe_cache && (ink_loan_grown || (regrow && ink_loan)) && !moe_cache->suspended() && moe_cache->kvtail_retired() > 0) {
             const char * e = getenv("LLAMA_ELASTIC_KV_MARGIN_MIB");
             const size_t keep = ((size_t) std::max(32l, e && e[0] ? strtol(e, nullptr, 10) : 128l) << 20) + (size_t(64) << 20);
             const size_t free = elastic_gpu_free(backend_ptrs);
@@ -306,6 +310,10 @@ bool llama_context::elastic_kv_prepare(const llama_batch_ext & batch) {
             if (got > 0) {
                 LLAMA_LOG_WARN("%s: [KVTAIL] MoE cache %.0f -> %.0f MiB: tail slots mapped again, empty (%.0f MiB free before)\n", __func__,
                         size0/1048576.0, moe_cache->size()/1048576.0, free/1048576.0);
+                if (regrow && !ink_loan_grown && moe_cache->size() > ink_loan_boot) {
+                    ink_loan_grown = true;
+                    LLAMA_LOG_WARN("%s: [KVTAIL] REGROW: take-again from the floor, the cache holds the loan again\n", __func__);
+                }
             }
         }
     }
