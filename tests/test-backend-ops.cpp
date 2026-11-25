@@ -24299,6 +24299,69 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         t->lse_out = true;
         test_cases.emplace_back(t);
     }
+    // [INKGQA-4] Direct 4/4 tile loader coverage (GGML_CUDA_INKGQA_FAR=1 + GGML_CUDA_INKGQA_DIRECT in {0, 1}):
+    // broadcast-mask sinks (exercising job.sinks != nullptr in direct), n_q 4096 (mode 0 lse/sinks + mode 10 decline
+    // check, mask_bits on/off), and one n_kv 32,768 body-heavy case. Run with GGML_TEST_DUMP_HASH=1 to diff 0 vs 1.
+    {
+        const char * far_env = getenv("GGML_CUDA_INKGQA_FAR");
+        const char * dir_env = getenv("GGML_CUDA_INKGQA_DIRECT");
+        if ((far_env && *far_env && atoi(far_env) != 0) || dir_env != nullptr) {
+            for (int64_t n_q : {128, 257, 1024}) {
+                for (bool mb : {false, true}) {
+                    auto * t = new test_flash_attn_ext_sj_kvarn(n_q, 24, 4, 7, 1100, false, false, GGML_TYPE_TQ6_0, 128, true,
+                            GGML_TYPE_F32, 4, 4, 1, 0, 0);
+                    t->inksj = true;
+                    t->d128 = true;
+                    t->mask_bits = mb;
+                    t->sinks_only = true;
+                    test_cases.emplace_back(t);
+                }
+            }
+            for (int mode : {0, 10}) {
+                auto * t = new test_flash_attn_ext_sj_kvarn(4096, 24, 4, 7, 4100, false, false, GGML_TYPE_TQ6_0, 128, true,
+                        GGML_TYPE_F32, 4, 4, 1, 0, mode);
+                t->inksj = true;
+                t->d128 = true;
+                t->lse_out = mode == 0;
+                t->sinks_only = mode == 10;
+                test_cases.emplace_back(t);
+            }
+            for (bool mb : {false, true}) {
+                if (mb) {
+                    auto * tl = new test_flash_attn_ext_sj_kvarn(4096, 24, 4, 7, 4100, false, false, GGML_TYPE_TQ6_0, 128, true,
+                            GGML_TYPE_F32, 4, 4, 1, 0, 0);
+                    tl->inksj = true;
+                    tl->d128 = true;
+                    tl->mask_bits = true;
+                    tl->lse_out = true;
+                    test_cases.emplace_back(tl);
+                }
+                auto * ts = new test_flash_attn_ext_sj_kvarn(4096, 24, 4, 7, 4100, false, false, GGML_TYPE_TQ6_0, 128, true,
+                        GGML_TYPE_F32, 4, 4, 1, 0, 0);
+                ts->inksj = true;
+                ts->d128 = true;
+                ts->mask_bits = mb;
+                ts->sinks_only = true;
+                test_cases.emplace_back(ts);
+            }
+            // Body-heavy n_kv = 32,768 (128 sink + 246 * 128 body + 1100 ring = 32,716 -> n_kv_pad = 32,768)
+            for (bool mb : {false, true}) {
+                auto * tb = new test_flash_attn_ext_sj_kvarn(1024, 24, 4, 246, 1100, false, false, GGML_TYPE_TQ6_0, 128, true,
+                        GGML_TYPE_F32, 4, 4, 1, 0, 0);
+                tb->inksj = true;
+                tb->d128 = true;
+                tb->mask_bits = mb;
+                tb->lse_out = true;
+                test_cases.emplace_back(tb);
+            }
+            auto * tbs = new test_flash_attn_ext_sj_kvarn(1024, 24, 4, 246, 1100, false, false, GGML_TYPE_TQ6_0, 128, true,
+                    GGML_TYPE_F32, 4, 4, 1, 0, 0);
+            tbs->inksj = true;
+            tbs->d128 = true;
+            tbs->sinks_only = true;
+            test_cases.emplace_back(tbs);
+        }
+    }
     // INKKV far visible end (ggml-inksj.h): the far mask hides the last far_gap positions of every row, the desc says so
     for (int64_t n_q : {1, 2, 4, 8}) {
         for (int64_t gap : {11, 16, 300, 1024, 1500}) { // 11: far_end % 16 == 1 (an off-by-one drops a visible column)
@@ -27032,6 +27095,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
                 t->lse_out = lse != 0;
                 test_cases.emplace_back(t);
             }
+        }
+    }
+    // [INKGQA-4] Packed D128 SJ-KVaRN 4/4 prefill perf cells (eval list off, perf list on):
+    // n_q 1024 / 4096 x n_kv 102,400 / 204,800 (128 sink + 735/1535 records + 8192 ring), packed far mask + LSE.
+    // Run with GGML_CUDA_INKGQA_FAR=1 and GGML_CUDA_INKGQA_DIRECT in {0, 1} to time direct vs expand + inkgqa_fa.
+    for (int64_t depth : {102400, 204800}) {
+        const int64_t n_groups = (depth - 128 - 8192) / 128;
+        for (int64_t n_q : {1024, 4096}) {
+            auto * t = new test_flash_attn_ext_sj_kvarn(n_q, 24, 4, n_groups, 8192, false, false,
+                GGML_TYPE_TQ6_0, 128, true, GGML_TYPE_F32, 4, 4, 1, 0, 0);
+            t->inksj = true;
+            t->d128 = true;
+            t->mask_bits = true;
+            t->lse_out = true;
+            test_cases.emplace_back(t);
         }
     }
     // [LSA] fast path cost at 100K/200K: gather + attention over sinks 128 + window 8192 + 5% of the middle (rounded to
