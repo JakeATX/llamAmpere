@@ -486,7 +486,7 @@ static bool test_comm_api_and_guards(int n_dev, std::mt19937 & rng) {
     // (a) Default OFF: GGML_CUDA_AR_FUSE_ADD unset must decline.
     set_env_var("GGML_CUDA_ALLREDUCE", "internal");
     set_env_var("GGML_CUDA_AR_FUSE_ADD", nullptr);
-    set_env_var("GGML_CUDA_AR_BF16_THRESHOLD", nullptr);
+    set_env_var("GGML_CUDA_AR_BF16_THRESHOLD", "0");
     {
         void * cc = comm_init(be, 2);
         if (!cc) { std::fprintf(stderr, "FAIL: comm_init (env-off) returned null\n"); ok = false; }
@@ -515,7 +515,7 @@ static bool test_comm_api_and_guards(int n_dev, std::mt19937 & rng) {
     // (d) Live 2-GPU internal + GGML_CUDA_AR_FUSE_ADD=1 (FP32 wire).
     set_env_var("GGML_CUDA_ALLREDUCE", "internal");
     set_env_var("GGML_CUDA_AR_FUSE_ADD", "1");
-    set_env_var("GGML_CUDA_AR_BF16_THRESHOLD", nullptr);
+    set_env_var("GGML_CUDA_AR_BF16_THRESHOLD", "0");
     {
         void * cc = comm_init(be, 2);
         if (!cc) {
