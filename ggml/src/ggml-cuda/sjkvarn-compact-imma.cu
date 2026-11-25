@@ -3,12 +3,13 @@
 // - NSTAGE=3 single-barrier-per-strip ring (15,648 B) + SMEM-cached half2 Q (0 global Q loads in body!)
 // - Mask prefetched before K IMMA (overlapped with 8x u8.s8 IMMA)
 // - Pipelined cp.async raw TQ6_0/Q8_0 staging for the 4K exact ring
-// - Mode 1 = L2::evict_first cp.async, Mode 2 = plain cp.async.cg (for A/B on sm_86)
+// - Mode 1 = plain cp.async.cg, Mode 2 = L2::evict_first cp.async.cg (for A/B on sm_86)
 
 #include "sjkvarn-compact-imma.cuh"
 #include "fattn-common.cuh"
 #include "fattn-mma-f16.cuh"
 #include "fattn-sjkvarn-rot.cuh"
+#include "qsa-resident.cuh"
 #include "mma.cuh"
 #include "ggml-inksj.h"
 
@@ -688,22 +689,91 @@ bool ggml_cuda_fattn_sj_kvarn_compact_imma_try(ggml_backend_cuda_context & ctx, 
     if (mode == 0) {
         return false;
     }
+    static const bool stable = getenv("GGML_SJKVARN_DIRECT_STABLE") != nullptr && atoi(getenv("GGML_SJKVARN_DIRECT_STABLE")) != 0;
+    if (stable) {
+        return false;
+    }
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
-    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || !ampere_mma_available(cc)) {
+    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || !ampere_mma_available(cc) || !cp_async_available(cc)) {
         return false;
     }
-    const int n_q = (int) dst->src[0]->ne[1];
-    if (n_q < 4 || n_q > 8 || dst->src[0]->ne[2] != 6 * dst->src[1]->ne[2] || dst->src[0]->ne[3] != 1) {
+    if (dst->src[5] == nullptr || dst->src[6] == nullptr) {
         return false;
     }
-    if (dst->src[3] != nullptr && dst->src[3]->ne[2] > 1) {
+    if (ggml_get_op_params_i32(dst, 5) != ((4 << 8) | 4) || ggml_get_op_params_i32(dst, 7) != GGML_TYPE_F32) {
         return false;
     }
-    const int n_kv = ggml_get_op_params_i32(dst, 6);
-    if (n_kv < 1024) {
+    if (ggml_get_op_params_i32(dst, 4) > 0 || ggml_flash_attn_ext_get_lsa_block(dst) > 0 ||
+            dst->src[4] != nullptr || dst->src[7] != nullptr || dst->src[8] != nullptr || dst->src[9] != nullptr ||
+            ggml_cuda_fattn_sj_live_records != nullptr) {
         return false;
     }
-    const int W = (6 * n_q + 7) / 8;
+    if ((dst->src[5]->buffer &&
+            ggml_cuda_qsa_resident_is_buft(ggml_backend_buffer_get_type(dst->src[5]->buffer))) ||
+            ggml_cuda_qsa_strip_body(dst->src[5])) {
+        return false;
+    }
+    const ggml_tensor * Q    = dst->src[0];
+    const ggml_tensor * K    = dst->src[1];
+    const ggml_tensor * V    = dst->src[2];
+    const ggml_tensor * mask = dst->src[3];
+    if (Q == nullptr || K == nullptr || V == nullptr || mask == nullptr) {
+        return false;
+    }
+    const int64_t n_q = Q->ne[1];
+    if (n_q < 4 || n_q > 8 || dst->ne[2] != n_q) {
+        return false;
+    }
+    if (Q->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst) ||
+            Q->ne[0] != sj_cimma::D || K->ne[0] != sj_cimma::D || V->ne[0] != sj_cimma::D ||
+            Q->nb[0] != sizeof(float) || dst->nb[0] != sizeof(float) ||
+            dst->ne[0] != sj_cimma::D || dst->ne[1] != Q->ne[2] ||
+            Q->ne[3] != 1 || K->ne[3] != 1 || V->ne[3] != 1 || dst->ne[3] != 1) {
+        return false;
+    }
+    if (K->ne[2] <= 0 || V->ne[2] != K->ne[2] || Q->ne[2] != 6 * K->ne[2]) {
+        return false;
+    }
+    if (mask->type != GGML_TYPE_F16 || mask->ne[1] < n_q || mask->ne[2] != 1 || mask->ne[3] != 1 ||
+            mask->nb[0] != sizeof(half)) {
+        return false;
+    }
+    const auto ring_type_ok = [](const ggml_type t) {
+        return t == GGML_TYPE_F16 || t == GGML_TYPE_Q8_0 || t == GGML_TYPE_TQ6_0;
+    };
+    if (!ring_type_ok(K->type) || !ring_type_ok(V->type)) {
+        return false;
+    }
+    const int32_t n_kv_pad = ggml_get_op_params_i32(dst, 6);
+    if (n_kv_pad < 1024 || n_kv_pad % FATTN_KQ_STRIDE != 0 || mask->ne[0] < n_kv_pad) {
+        return false;
+    }
+    float max_bias = 0.0f;
+    float logit_softcap = 0.0f;
+    memcpy(&max_bias,      (const float *) dst->op_params + 1, sizeof(float));
+    memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
+    if (max_bias != 0.0f || logit_softcap != 0.0f) {
+        return false;
+    }
+    // Alignment assumptions: mask rows 16 B, Q float2 loads (base/nb[2] 8 B, nb[1] 16 B),
+    // body cp.async 16 B, ring K/V contiguous blocks (F16 cp.async 16 B, quantized 4 B).
+    if (((uintptr_t) mask->data) % 16 != 0 || mask->nb[1] % 16 != 0 ||
+            ((uintptr_t) Q->data) % 8 != 0 || Q->nb[1] % 16 != 0 || Q->nb[2] % 8 != 0 ||
+            ((uintptr_t) dst->src[5]->data) % 16 != 0 ||
+            K->nb[0] != ggml_type_size(K->type) || V->nb[0] != ggml_type_size(V->type)) {
+        return false;
+    }
+    for (const ggml_tensor * kv : {K, V}) {
+        const size_t align = kv->type == GGML_TYPE_F16 ? 16 : sizeof(half2);
+        if (((uintptr_t) kv->data) % align != 0 || kv->nb[1] % align != 0 || kv->nb[2] % align != 0) {
+            return false;
+        }
+    }
+    const int W = (6 * (int) n_q + 7) / 8;
+    const size_t smem = (size_t) sj_cimma::BODY_SMEM_B + (size_t) W * sj_cimma::Q_WARP_BYTES;
+    if (smem > ggml_cuda_info().devices[ctx.device].smpbo) {
+        return false;
+    }
     const bool evict = (mode == 2);
     auto dispatch = [&](auto r_tag, auto e_tag) {
         constexpr bool R = decltype(r_tag)::value;
