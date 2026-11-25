@@ -785,11 +785,14 @@ struct server_prompt_cache {
     // text for the "removing ..." log lines: unchanged with lru, in value mode the entry picked by value is logged with its own size
     const char * evict_label() const { return evict_value && states.size() > 1 ? "entry picked by value" : "oldest entry"; }
     std::function<uint64_t()> available_ram;
-    // 08:#9 --cache-admission (entry admission; unset = off): load() restores only the RAM / staged / disk entries this
-    // returns ok for, checked before any context is mutated (a disk entry after its read); prompt_save drops an entry
-    // it refuses. Refusals and the per-load outcome are logged.
-    std::function<pc_admit::reason(const server_prompt_cache_state &, int32_t id_slot, common_speculative * spec)> admit;
+    // 08:#9 entry admission (LLAMA_SERVER_ENTRY_ADMISSION=1; unset = off): load() restores only the RAM / staged / disk
+    // entries this returns ok for, checked before any context is mutated (a disk entry after its read; a refused disk
+    // entry falls back to the best RAM / staged pick and is not read again); prompt_save asks it before alloc().
+    // Arguments: the entry's prompt, its target / draft state bytes, whether it holds a speculative blob.
+    std::function<pc_admit::reason(const server_prompt & prompt, uint64_t bytes_tgt, uint64_t bytes_dft, bool spec_blob,
+            int32_t id_slot, common_speculative * spec)> admit;
     size_t n_admit_refused = 0;
+    std::unordered_set<std::string> admit_refused_disk; // disk entry files refused once
     bool reserve_ram(size_t extra);
     size_t disk_read_budget() const;
     size_t live_ram_budget() const;
@@ -849,9 +852,6 @@ struct server_prompt_cache {
 
     // [#187] true while `state` is a RAM entry of this cache (not loaded, evicted or staged)
     bool holds(const server_prompt_cache_state * state) const;
-
-    // 08:#9 drop an entry returned by alloc() (a RAM entry or the staging area), e.g. one refused at save time
-    void drop(server_prompt_cache_state * state);
 
     // n_ctx_max > 0 (--slot-ctx): entries with more tokens than the slot's cap are never loaded
     bool load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, common_speculative * spec = nullptr, int32_t n_ctx_max = 0);

@@ -2077,36 +2077,18 @@ bool server_prompt_cache::restore(server_prompt_cache_state & state, llama_conte
     return true;
 }
 
-void server_prompt_cache::drop(server_prompt_cache_state * state) {
-    if (state == nullptr) {
-        return;
-    }
-    if (state == &staging) {
-        staging = server_prompt_cache_state();
-        staging_pending = false;
-        return;
-    }
-    for (auto it = states.begin(); it != states.end(); ++it) {
-        if (&*it == state) {
-            recycle(it->data.main);
-            recycle(it->data.drft);
-            states.erase(it);
-            return;
-        }
-    }
-}
-
 bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, common_speculative * spec, int32_t n_ctx_max) {
     // --slot-ctx: an entry larger than the slot's cap would hold cells the slot does not own
     const auto too_big = [n_ctx_max](size_t n_tokens) { return n_ctx_max > 0 && n_tokens > (size_t) n_ctx_max; };
 
-    // 08:#9 --cache-admission: an entry whose state cannot all be restored is skipped before any mutation
+    // 08:#9 entry admission (LLAMA_SERVER_ENTRY_ADMISSION=1): an entry whose state cannot all be restored is skipped
+    // before any mutation
     size_t n_refused = 0;
     const auto admitted = [&](const server_prompt_cache_state & state, const char * where) {
         if (!admit) {
             return true;
         }
-        const pc_admit::reason r = admit(state, id_slot, spec);
+        const pc_admit::reason r = admit(state.prompt, state.data.main.size(), state.data.drft.size(), !state.data.spec.empty(), id_slot, spec);
         if (r == pc_admit::reason::ok) {
             return true;
         }
@@ -2172,10 +2154,19 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         }
     }
 
+    // entry admission: a refused disk entry falls back to the best RAM / staged pick made before the disk scan
+    const auto  it_best_pre     = it_best;
+    const bool  use_staging_pre = use_staging;
+    const float f_keep_pre      = f_keep_best;
+    const float f_sim_pre       = f_sim_best;
+
     // the disk tier competes under the same rule; a RAM entry wins ties
     // disk entries are text-only, so with a projector loaded they can still be a prefix of a prompt with media
     if (disk_enabled()) {
         for (auto it = disk.entries.begin(); it != disk.entries.end(); ++it) {
+            if (admit && admit_refused_disk.count(it->file)) {
+                continue; // refused before: not read again
+            }
             if (!it->match) {
                 continue; // another model or KV configuration
             }
@@ -2207,9 +2198,50 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         }
     }
 
-    if (it_best_disk == disk.entries.end() || use_staging) {
-        admission_line(use_staging ? "hit (staged)" : it_best != states.end() ? "hit (RAM)" : "miss");
+    // read a disk entry into a cache state (the file stays on disk: it is FIFO-evicted, or superseded once a longer
+    // prompt with this prefix is written)
+    const auto read_disk = [&](std::list<server_prompt_disk_entry>::iterator it, server_prompt_cache_state & state) {
+        server_prompt_disk_record rec;
+        const size_t budget = disk_read_budget();
+        if ((fit_ram && budget == 0) || !disk.read(it, rec, budget)) {
+            SRV_WRN("%s", " - failed to read prompt from the disk tier\n");
+
+            return false;
+        }
+
+        // keep the server's projector flag, so media chunks can still follow the restored text prefix
+        state.prompt.tokens      = server_tokens(rec.tokens, tokens_new.has_mtmd);
+        state.prompt.checkpoints = std::move(rec.checkpoints);
+        state.prompt.lora_scales = std::move(rec.lora_scales);
+        state.data.main          = std::move(rec.main);
+        state.data.drft          = std::move(rec.drft);
+        state.data.spec          = std::move(rec.spec);
+        return true;
+    };
+
+    // entry admission: a winning disk entry is read and checked first; refused = remembered, the pre-disk pick restores
+    server_prompt_cache_state disk_state;
+    bool disk_ready = false;
+    const int64_t t_disk = ggml_time_us();
+    if (admit && it_best_disk != disk.entries.end()) {
+        if (!read_disk(it_best_disk, disk_state)) {
+            return false;
+        }
+        if (admitted(disk_state, "disk")) {
+            disk_ready = true;
+        } else {
+            admit_refused_disk.insert(it_best_disk->file);
+            disk_state   = server_prompt_cache_state();
+            it_best_disk = disk.entries.end();
+            it_best      = it_best_pre;
+            use_staging  = use_staging_pre;
+            f_keep_best  = f_keep_pre;
+            f_sim_best   = f_sim_pre;
+        }
     }
+
+    admission_line(use_staging ? "hit (staged)" : it_best_disk != disk.entries.end() ? "hit (disk, admitted after the read)" :
+            it_best != states.end() ? "hit (RAM)" : "miss");
 
     if (use_staging) {
         SRV_INF(" - found better prompt in the disk-tier staging area with f_keep = %.3f, f_sim = %.3f\n", f_keep_best, f_sim_best);
@@ -2233,33 +2265,14 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         SRV_INF(" - found better prompt on disk with f_keep = %.3f, f_sim = %.3f (%zu tokens, %.3f MiB), restoring\n",
                 f_keep_best, f_sim_best, it_best_disk->tokens.size(), it_best_disk->size / (1024.0 * 1024.0));
 
-        const int64_t t_start = ggml_time_us();
-
-        // the file stays on disk: it is FIFO-evicted, or superseded once a longer prompt with this prefix is written
-        server_prompt_disk_record rec;
-        const size_t budget = disk_read_budget();
-        if ((fit_ram && budget == 0) || !disk.read(it_best_disk, rec, budget)) {
-            SRV_WRN("%s", " - failed to read prompt from the disk tier\n");
-
-            return false;
-        }
+        const int64_t t_start = disk_ready ? t_disk : ggml_time_us();
 
         server_prompt_cache_state state;
-        // keep the server's projector flag, so media chunks can still follow the restored text prefix
-        state.prompt.tokens      = server_tokens(rec.tokens, tokens_new.has_mtmd);
-        state.prompt.checkpoints = std::move(rec.checkpoints);
-        state.prompt.lora_scales = std::move(rec.lora_scales);
-        state.data.main          = std::move(rec.main);
-        state.data.drft          = std::move(rec.drft);
-        state.data.spec          = std::move(rec.spec);
-
-        if (!admitted(state, "disk")) {
-            // refused after the read, before any mutation: the slot keeps its own prompt
-            admission_line("miss (disk entry refused, the slot keeps its own prompt)");
-
-            return true;
+        if (disk_ready) {
+            state = std::move(disk_state);
+        } else if (!read_disk(it_best_disk, state)) {
+            return false;
         }
-        admission_line("hit (disk, admitted after the read)");
 
         if (!restore(state, ctx_tgt, ctx_dft, id_slot, spec)) {
             SRV_WRN("%s", " - failed to restore prompt from the disk tier\n");

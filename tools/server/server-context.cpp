@@ -1320,6 +1320,16 @@ struct server_slot {
         }
         const size_t cur_size = cur_size_tgt + cur_size_dft + spec_state.size();
 
+        if (prompt_cache.admit) {
+            // 08:#9 entry admission: decided before alloc(), so a refused save evicts, erases and copies nothing
+            const pc_admit::reason r = prompt_cache.admit(prompt, cur_size_tgt, cur_size_dft, !spec_state.empty(), id, spec);
+            if (r != pc_admit::reason::ok) {
+                prompt_cache.n_admit_refused++;
+                SLT_INF(*this, "cache admission: not storing prompt with %d tokens: %s\n", (int) prompt.tokens.size(), pc_admit::reason_str(r));
+                return nullptr;
+            }
+        }
+
         SRV_TRC(" - saving prompt with length %d, total state size = %.3f MiB (draft: %.3f MiB)\n",
                 (int) prompt.tokens.size(), cur_size / (1024.0 * 1024.0), cur_size_dft / (1024.0 * 1024.0));
 
@@ -1353,19 +1363,6 @@ struct server_slot {
                 prompt_cache.states.pop_back();
             }
             return nullptr;
-        }
-
-        if (prompt_cache.admit) {
-            // 08:#9 --cache-admission: an entry load() would refuse is not kept (frees its RAM for others)
-            const pc_admit::reason r = prompt_cache.admit(*cur, id, spec);
-            if (r != pc_admit::reason::ok) {
-                SLT_INF(*this, "cache admission: not storing prompt with %d tokens: %s\n", (int) prompt.tokens.size(), pc_admit::reason_str(r));
-                if (hand_over_ckpts) {
-                    prompt.checkpoints = std::move(cur->prompt.checkpoints); // give the handed-over checkpoints back
-                }
-                prompt_cache.drop(cur);
-                return nullptr;
-            }
         }
 
         // [#187] the save is on the request's critical path (the next prompt waits for it)
@@ -3564,11 +3561,13 @@ private:
                 SRV_INF("%s", "prompt cache: value eviction protects the entry the pending request loads (LLAMA_SERVER_CACHE_EVICT_PENDING=1)\n");
             }
         }
-        if (prompt_cache && params_base.cache_admission) {
-            prompt_cache->admit = [this](const server_prompt_cache_state & state, int32_t id_slot, common_speculative * slot_spec) {
-                return prompt_entry_admission(state, id_slot, slot_spec);
+        const char * entry_adm = getenv("LLAMA_SERVER_ENTRY_ADMISSION");
+        if (prompt_cache && entry_adm && atoi(entry_adm) != 0) {
+            prompt_cache->admit = [this](const server_prompt & entry, uint64_t bytes_tgt, uint64_t bytes_dft, bool spec_blob,
+                    int32_t id_slot, common_speculative * slot_spec) {
+                return prompt_entry_admission(entry, bytes_tgt, bytes_dft, spec_blob, id_slot, slot_spec);
             };
-            SRV_INF("%s", "prompt cache: --cache-admission also checks prompt-cache entries (RAM, staged, disk) and saves\n");
+            SRV_INF("%s", "prompt cache: entry admission (LLAMA_SERVER_ENTRY_ADMISSION=1) checks RAM, staged and disk entries and saves\n");
         }
         std::string disk_cache_key, eval_cache_key;
         bool disk_cache_enabled = params_base.cache_disk && params_base.cache_disk_mib != 0;
@@ -5604,21 +5603,22 @@ private:
     // speculative blob with common_speculative_restore_state (set, then read back and compare): there is no decoder that
     // validates a blob without applying it, so "valid" here means present; a live implementation that holds state
     // refuses an entry without a blob (restore_state would fail), SIZE_MAX = not serializable. The SJ-KVaRN cut check applies to checkpoints only (a full state carries its body).
-    pc_admit::reason prompt_entry_admission(const server_prompt_cache_state & state, int32_t id_slot, common_speculative * slot_spec) const {
+    pc_admit::reason prompt_entry_admission(const server_prompt & entry, uint64_t bytes_tgt, uint64_t bytes_dft, bool spec_blob,
+            int32_t id_slot, common_speculative * slot_spec) const {
         pc_admit::admission_input in;
         in.kind          = pc_admit::entry_kind::prompt_state;
-        in.multimodal    = state.prompt.tokens.has_media();
-        in.n_tokens      = state.prompt.n_tokens();
+        in.multimodal    = entry.tokens.has_media();
+        in.n_tokens      = entry.n_tokens();
         in.resume        = in.n_tokens;
-        in.bytes_tgt     = state.data.main.size();
-        in.bytes_dft     = state.data.drft.size();
+        in.bytes_tgt     = bytes_tgt;
+        in.bytes_dft     = bytes_dft;
         in.has_draft_ctx = ctx_dft != nullptr;
         const size_t live_spec = slot_spec ? common_speculative_get_state_size(slot_spec, id_slot) : 0;
         if (live_spec == SIZE_MAX) {
             in.spec = pc_admit::spec_kind::unsupported;
-        } else if (live_spec > 0 || !state.data.spec.empty()) {
+        } else if (live_spec > 0 || spec_blob) {
             in.spec               = pc_admit::spec_kind::impl_state;
-            in.spec_state_present = !state.data.spec.empty();
+            in.spec_state_present = spec_blob;
             in.spec_state_valid   = in.spec_state_present; // restore_state still verifies it after the set
         } else {
             in.spec = ctx_dft != nullptr ? pc_admit::spec_kind::draft_kv_only : pc_admit::spec_kind::none;
