@@ -6631,12 +6631,17 @@ static bool ggml_cuda_graph_rows_reject(const ggml_cgraph * cgraph) {
 
 // GGML_CUDA_GRAPH_SUPERSEDE=1 (opt-in, default off): see ggml_backend_cuda_context::supersede_cuda_graphs.
 // GGML_CUDA_GRAPH_SUPERSEDE_MS=N (default 500, 0..600000): idle time before an older same-row-shape graph may go.
-static bool ggml_cuda_graph_supersede_on() {
-    static const bool on = [] {
+// GGML_CUDA_GRAPH_SUPERSEDE=2: as 1, and the row signature also carries the first/last node names (they name the layer),
+// so sibling per-layer splits with the same shapes no longer supersede each other (W-SC-3 review item 4).
+static int ggml_cuda_graph_supersede_mode() {
+    static const int mode = [] {
         const char * s = getenv("GGML_CUDA_GRAPH_SUPERSEDE");
-        return s != nullptr && s[0] == '1' && s[1] == '\0';
+        return s != nullptr && (s[0] == '1' || s[0] == '2') && s[1] == '\0' ? s[0] - '0' : 0;
     }();
-    return on;
+    return mode;
+}
+static bool ggml_cuda_graph_supersede_on() {
+    return ggml_cuda_graph_supersede_mode() != 0;
 }
 static int64_t ggml_cuda_graph_supersede_idle_us() {
     static const int64_t us = [] {
@@ -6659,6 +6664,14 @@ static uint64_t ggml_cuda_graph_row_sig(const ggml_cgraph * cgraph) {
     for (int d = 0; d < GGML_MAX_DIMS; d++) {
         mix((uint64_t) f->ne[d]);
         mix((uint64_t) l->ne[d]);
+    }
+    if (ggml_cuda_graph_supersede_mode() == 2) {
+        for (const ggml_tensor * t : { f, l }) {
+            for (const char * c = t->name; *c != '\0' && c < t->name + GGML_MAX_NAME; c++) {
+                mix((uint64_t) (unsigned char) *c);
+            }
+            mix(0xffull); // separator
+        }
     }
     return sig ? sig : 1;
 }
