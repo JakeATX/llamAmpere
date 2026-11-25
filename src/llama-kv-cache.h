@@ -472,6 +472,7 @@ public:
 
     // attention sinks for a sliding-window cache: positions [0, n) are never SWA-masked or evicted
     void set_swa_sink(uint32_t n) { n_swa_sink = n; }
+    void check_swa_mask(const ggml_tensor * dst, const llama_ubatch * ubatch) const; // INKKV debug, LLAMA_INKKV_SWA_CHECK=1
 
     // fork (SURGE-cache, elastic KV; LLAMA_ELASTIC_KV=1, off by default): a single-sequence SJ-KVaRN cache keeps its
     // sealed-record pools in a CUDA VMM buffer (all pages mapped at boot, so the fit and the boot sizes are unchanged).
