@@ -1451,6 +1451,60 @@ static void test_verify_ragged(testing & t) {
         t.assert_true("every seq is emptied, so the tails are whole", ub.is_ragged() && ub.n_tokens == 8);
     });
 
+    // drafter features (embd_layer_inp / unmasked nextn) are stored in ubatch row order and put back in batch order by
+    // llama_context::output_reorder through ubatch.data->batch_idxs (the device copy scatters by the same idxs): with
+    // round-robin batch rows the ragged ubatch (stream-major) must still map every row to its own batch token
+    t.test("batch_idxs_map", [&](testing & t) {
+        const int n_rows[3] = {3, 5, 1};
+        batch_builder bb;
+        std::vector<llama_seq_id> bseq; // batch index -> (seq, pos)
+        std::vector<llama_pos>    bpos;
+        for (int r = 0; r < 5; ++r) {
+            for (int s = 0; s < 3; ++s) {
+                if (r < n_rows[s]) {
+                    t.assert_equal((int32_t) bseq.size(), bb.add(100 + r, {s}, true));
+                    bseq.push_back(s);
+                    bpos.push_back(100 + r);
+                }
+            }
+        }
+        llama_batch_allocr ba(1);
+        t.assert_true(ba.init(bb.b, vocab, false));
+        ba.set_split_ragged(LLAMA_VERIFY_RAGGED_ROWS_MAX, LLAMA_VERIFY_RAGGED_TOTAL_MAX);
+        llama_ubatch ub = ba.split_equal(512, true, 0);
+        t.assert_true(ub.is_ragged());
+        t.assert_equal(9u, ub.n_tokens);
+        const auto & bi = ub.data->batch_idxs;
+        t.assert_equal((size_t) 9, bi.size());
+        std::vector<int> seen(9, 0);
+        bool moved = false;
+        for (uint32_t i = 0; i < ub.n_tokens; ++i) {
+            t.assert_true("idx in range", bi[i] >= 0 && bi[i] < 9);
+            seen[bi[i]]++;
+            moved = moved || bi[i] != (int32_t) i;
+            t.assert_equal("row -> its batch token (seq)", bseq[bi[i]], ub.seq_id[i][0]);
+            t.assert_equal("row -> its batch token (pos)", bpos[bi[i]], ub.pos[i]);
+        }
+        for (int k = 0; k < 9; ++k) {
+            t.assert_equal("permutation", 1, seen[k]);
+        }
+        t.assert_true("stream-major rows differ from the round-robin batch order", moved);
+
+        // the cycle swap of output_reorder on a row buffer tagged with the row's batch token: row j ends at batch j
+        std::vector<int32_t> idx(bi.begin(), bi.end());
+        std::vector<llama_pos> buf(ub.pos, ub.pos + ub.n_tokens);
+        for (size_t i = 0; i < idx.size(); ++i) {
+            while (idx[i] != (int32_t) i) {
+                const int32_t j = idx[i];
+                std::swap(buf[i], buf[j]);
+                std::swap(idx[i], idx[j]);
+            }
+        }
+        for (int k = 0; k < 9; ++k) {
+            t.assert_equal("reordered row = batch row", bpos[k], buf[k]);
+        }
+    });
+
     // the equal split, as before, when ragged is off or does not fit
     auto equal_case = [&](testing & t, std::initializer_list<int> n, uint32_t rows_max, bool sequential, uint32_t want_tokens) {
         batch_builder bb;
