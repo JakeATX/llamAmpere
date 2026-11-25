@@ -11424,8 +11424,10 @@ bool llama_context::prompt_plan(const llama_ubatch & ubatch, const llama_memory_
     // the same ubatch, built at the depth the prompt reaches; only its tensor sizes are used
     const uint32_t ob = kb->set_n_kv_plan(tb);
     const uint32_t os = ks ? ks->set_n_kv_plan(ts) : 0;
+    // sizing-only graph, never executed: built from the same params as before LLAMA_GDN_STATE_DST (is_reserve untouched);
+    // only the per-context engage stats pointer is dropped, so this build neither logs nor counts as an engaged build
     llm_graph_params gparams_plan = gparams;
-    gparams_plan.is_reserve = true; // sizing-only graph, never executed
+    gparams_plan.gdn_state_dst = nullptr;
     ggml_cgraph * gs = model.build_graph(gparams_plan);
     if (gs && (mtp_hidden_source || mtp_feedback.active)) {
         mtp_prefill_place(*res); // the same backend placement as the real graph, so the split matches
