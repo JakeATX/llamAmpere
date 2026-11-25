@@ -249,6 +249,19 @@ void llama_moe_arena_parallel_load(const std::vector<llama_moe_arena_copy> & cop
                 if (r <= 0) { break; }
                 got += (size_t) r;
             }
+            if (stripes[it.copy] && direct && it.first + got < need_end) {
+                // a striped read that came back short on the direct descriptor (e.g. EINVAL from the model file after
+                // the copy's stripes were read): read this item again with plain buffered reads, as the plain path would
+                direct_failed = 1;
+                fd = c.fd;
+                got = 0;
+                while (got < len) {
+                    const ssize_t r = pread(fd, buf + got, len - got, (off_t) (it.first + got));
+                    if (r < 0 && errno == EINTR) { continue; }
+                    if (r <= 0) { break; }
+                    got += (size_t) r;
+                }
+            }
             if (it.first + got < need_end) {
                 fail("short read while loading the expert arena");
                 break;
