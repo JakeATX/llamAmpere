@@ -142,6 +142,36 @@ static int exercise(const std::string & dir, const std::string & mode) {
         ggml_free(c);
         return 0;
     }
+    if (mode.compare(0, 5, "reuse") == 0) {
+        // LLAMA_LSA_MULTI_REUSE: off without MULTI; level 1 refuses resident slots, level 2 takes them; never with J3
+        unsetenv("LLAMA_LSA_RESIDENT");
+        unsetenv("LLAMA_LSA_J3");
+        setenv("LLAMA_LSA_MULTI_REUSE", mode == "reuse2_res" ? "2" : "1", 1);
+        if (mode == "reuse_alone") { setenv("LLAMA_LSA_MULTI", "0", 1); }
+        if (mode == "reuse1_res" || mode == "reuse2_res") { setenv("LLAMA_LSA_RESIDENT_MIB", "64", 1); }
+        const bool want = mode == "reuse1" || mode == "reuse2_res";
+        assert(llama_lsa_multi_reuse_on() == want);
+        assert(llama_lsa_cfg().multi_reuse == (mode == "reuse_alone" ? 0 : mode == "reuse2_res" ? 2 : 1));
+        if (mode == "reuse1") {
+            // 2 streams x 3 rows: sequences 4 and 6 (stream = sequence id)
+            int32_t pos[6] = { 10, 11, 12, 0, 1, 2 };
+            int32_t nsi[6] = { 1, 1, 1, 1, 1, 1 };
+            int32_t s4 = 4, s6 = 6;
+            int32_t * sid[6] = { &s4, &s4, &s4, &s6, &s6, &s6 };
+            assert(llama_lsa_chunk_is_stream(pos, nsi, sid, 0, 3, 4));
+            assert(!llama_lsa_chunk_is_stream(pos, nsi, sid, 0, 3, 6));  // another sequence's caches
+            assert(!llama_lsa_chunk_is_stream(pos, nsi, sid, 3, 3, 6));  // the chunk starts a sequence (position 0)
+            pos[3] = 7;
+            assert(llama_lsa_chunk_is_stream(pos, nsi, sid, 3, 3, 6));
+            sid[5] = &s4;
+            assert(!llama_lsa_chunk_is_stream(pos, nsi, sid, 3, 3, 6));  // mixed chunk
+            sid[5] = &s6; nsi[4] = 2;
+            assert(!llama_lsa_chunk_is_stream(pos, nsi, sid, 3, 3, 6));  // a row shared by two sequences
+            assert(!llama_lsa_chunk_is_stream(nullptr, nsi, sid, 0, 3, 4));
+            assert(!llama_lsa_chunk_is_stream(pos, nsi, sid, 0, 0, 4));
+        }
+        return 0;
+    }
     if (mode == "spec") {
         setenv("LLAMA_LSA_SPEC_RECALL", "1", 1); // whole-ubatch stale queries: refused under multi
         assert(llama_lsa_cfg().multi && llama_lsa_cfg().spec_recall);
@@ -271,7 +301,7 @@ int main(int argc, char ** argv) {
     char dir[] = "/tmp/test-lsa-multi-XXXXXX";
     assert(mkdtemp(dir));
     make_map(std::string(dir) + "/a.gguf");
-    for (const char * mode : { "multi", "off", "refuse", "accept", "lead", "lead_off", "spec", "batch", "batch_alone" }) {
+    for (const char * mode : { "multi", "off", "refuse", "accept", "lead", "lead_off", "spec", "batch", "batch_alone", "reuse1", "reuse_alone", "reuse1_res", "reuse2_res" }) {
         const pid_t pid = fork();
         assert(pid >= 0);
         if (pid == 0) { execl(argv[0], argv[0], dir, mode, (char *) nullptr); _exit(127); }

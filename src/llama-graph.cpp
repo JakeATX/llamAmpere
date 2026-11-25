@@ -1156,9 +1156,50 @@ void llm_graph_input_attn_kv::set_input(const llama_ubatch * ubatch) {
 // same (the caller's mask check), this graph built no cache (nothing to commit, so it is the settled form), no cache
 // changed since (a restore or K shift bumps the generation), and neither ubatch starts a sequence (position 0 rebuilds).
 // Positions, rows and ring slots are graph inputs, refreshed by set_input on every decode.
+// LLAMA_LSA_MULTI_REUSE (opt-in): the rule above per stream. One input set (x) serves rows [o, o + n) of the ubatch and
+// n_kv_x attended cells; its caches are the stream's, so the rows must still be that stream's sequence.
+static bool lsa_graph_reusable_set(const llm_graph_input_attn_kv & x, const llama_ubatch & ubatch, uint32_t o, uint32_t n,
+        int64_t n_kv_x) {
+    return x.lsa_cell_pos != nullptr && x.lsa_pos0 != 0 && x.lsa_cell_pos->ne[0] == n_kv_x &&
+            x.lsa_graph_gen == llama_lsa_graph_gen() &&
+            x.lsa_idx_commit.empty() && x.lsa_mean_commit.empty() && x.lsa_pick_commit.empty() &&
+            llama_lsa_chunk_is_stream(ubatch.pos, ubatch.n_seq_id, ubatch.seq_id, o, n, x.lsa_stream);
+}
+
+static bool lsa_graph_reusable_multi(const llm_graph_input_attn_kv & inp, const llama_ubatch & ubatch, uint32_t n_kv) {
+    if (!llama_lsa_multi_reuse_on() || ubatch.n_tokens == 0) {
+        return false;
+    }
+    const size_t ns = inp.lsa_streams.size();
+    bool ok = true;
+    if (ns == 0) {
+        ok = lsa_graph_reusable_set(inp, ubatch, 0, ubatch.n_tokens, (int64_t) n_kv); // one stream in the ubatch
+    } else {
+        ok = ubatch.n_tokens % ns == 0 && inp.sj_kvarn_n_kv_streams.size() == ns; // can_reuse compares the lengths themselves
+        const uint32_t T = ubatch.n_tokens/(uint32_t) ns;
+        for (size_t s = 0; ok && s < ns; ++s) {
+            const auto & x = *inp.lsa_streams[s];
+            ok = x.lsa_sub_s == (int64_t) s && x.lsa_n_kv_s == (int64_t) inp.sj_kvarn_n_kv_streams[s] &&
+                    lsa_graph_reusable_set(x, ubatch, (uint32_t) s*T, T, x.lsa_n_kv_s);
+        }
+    }
+    if (ok) {
+        // count for gates: this attention input accepted the kept graph (the other inputs still have their say)
+        static std::atomic<uint64_t> n_kept{0};
+        const uint64_t n = n_kept.fetch_add(1, std::memory_order_relaxed) + 1;
+        if ((n & (n - 1)) == 0) {
+            LLAMA_LOG_WARN("%s: LSA multi-stream graph reuse: %llu ubatches kept their graph (LLAMA_LSA_MULTI_REUSE=%d, %d streams in this one)\n",
+                    __func__, (unsigned long long) n, llama_lsa_cfg().multi_reuse, (int) std::max<size_t>(1, ns));
+        }
+    }
+    return ok;
+}
+
 static bool lsa_graph_reusable(const llm_graph_input_attn_kv & inp, const llama_ubatch & ubatch, uint32_t n_kv) {
     if (!inp.lsa_streams.empty() || (inp.lsa_cell_pos && llama_lsa_cfg().multi)) {
-        return false; // LLAMA_LSA_MULTI=1: per-stream inputs and caches follow the ubatch's sequences, rebuild
+        // LLAMA_LSA_MULTI=1: per-stream inputs and caches follow the ubatch's sequences, rebuild (LLAMA_LSA_MULTI_REUSE:
+        // keep the graph while they are the same sequences with settled caches)
+        return lsa_graph_reusable_multi(inp, ubatch, n_kv);
     }
     if (inp.lsa_cell_pos == nullptr) {
         return true;
