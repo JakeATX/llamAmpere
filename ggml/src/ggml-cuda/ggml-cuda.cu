@@ -19201,7 +19201,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         case GGML_OP_LSA_UNIT_LSE:
             return ggml_cuda_lsa_unit_lse_supported(op);
         case GGML_OP_LSA_R2_MASS:
-            return ggml_cuda_lsa_r2_mass_supported(op);
+            return ggml_cuda_lsa_r2_mass_supported(op, dev_ctx->device);
         case GGML_OP_DEPTH_MIX:
             return ggml_cuda_depth_mix_supported(op);
         case GGML_OP_LOOP_GATE:

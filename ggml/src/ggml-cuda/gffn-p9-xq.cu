@@ -7,6 +7,7 @@
 #include "prefill-glue.cuh"
 
 #include <atomic>
+#include <cstdint>
 #include <cstdlib>
 
 static std::atomic<int64_t> g_gffn_p9_xq_count{0};
@@ -51,28 +52,53 @@ static __global__ void __launch_bounds__(256) k_gffn_p9_xq_zero_invalid(
     }
 }
 
+static bool gffn_p9_xq_aliases_input(
+        const ggml_backend_cuda_context::prefill_act_entry & c,
+        const int8_t * xq_in, const float * xs_in) {
+    if (!c.ptr || c.cap == 0) {
+        return false;
+    }
+    const uintptr_t base = (uintptr_t) c.ptr;
+    const uintptr_t end  = base + c.cap;
+    const uintptr_t q    = (uintptr_t) xq_in;
+    const uintptr_t s    = (uintptr_t) xs_in;
+    return (q >= base && q < end) || (s >= base && s < end);
+}
+
+static size_t gffn_p9_xq_cache_bytes(const ggml_backend_cuda_context & ctx) {
+    size_t total = 0;
+    for (const auto & c : ctx.prefill_act_cache.entries) {
+        if (c.ptr && c.dev == ctx.device) {
+            total += c.cap;
+        }
+        for (const auto & r : c.retired) {
+            if (r.ptr && r.dev == ctx.device) {
+                total += r.cap;
+            }
+        }
+    }
+    return total;
+}
+
 static bool gffn_p9_xq_alloc_buf(
         ggml_backend_cuda_context & ctx,
         ggml_backend_cuda_context::prefill_act_entry * e,
-        const size_t bytes) {
-    if (e->ptr && e->dev == ctx.device && e->cap >= bytes) {
+        const size_t alloc_bytes) {
+    if (e->ptr && e->dev == ctx.device && e->cap >= alloc_bytes) {
         return true;
+    }
+    ggml_cuda_set_device(ctx.device);
+    char * new_ptr = nullptr;
+    if (cudaMalloc(&new_ptr, alloc_bytes) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
     }
     if (e->ptr) {
         // Keep previously allocated buffer alive until context teardown for safe graph replay.
         e->retired.push_back({ e->ptr, e->cap, e->dev });
-        e->ptr = nullptr;
-        e->cap = 0;
-        e->dev = -1;
-    }
-    ggml_cuda_set_device(ctx.device);
-    char * new_ptr = nullptr;
-    if (cudaMalloc(&new_ptr, bytes) != cudaSuccess) {
-        (void) cudaGetLastError();
-        return false;
     }
     e->ptr = new_ptr;
-    e->cap = bytes;
+    e->cap = alloc_bytes;
     e->dev = ctx.device;
     return true;
 }
@@ -109,35 +135,82 @@ bool ggml_cuda_gffn_p9_xq_try_launch(
         return false;
     }
 
-    // Reserve a free prefill_act_cache entry without evicting another live entry in this graph epoch.
+    const size_t xq_bytes   = GGML_PAD((size_t) n_pairs * (size_t) F, (size_t) 256);
+    const size_t xs_bytes   = (size_t) n_pairs * (size_t) (F / 64) * sizeof(float);
+    const size_t need_bytes = xq_bytes + xs_bytes;
+
+    // Reserve a prefill_act_cache entry that never aliases xq_in / xs_in (keeps pf_find's invariant
+    // even if take cleared the norm entry to NONE just before this call) and never evicts a live entry.
     auto & pc = ctx.prefill_act_cache;
+    constexpr int n_slots = (int) (sizeof(pc.entries) / sizeof(pc.entries[0]));
+    auto is_reusable = [&](const ggml_backend_cuda_context::prefill_act_entry & c) {
+        if (gffn_p9_xq_aliases_input(c, xq_in, xs_in)) {
+            return false;
+        }
+        return c.kind == ggml_backend_cuda_context::PREFILL_ACT_NONE ||
+               c.epoch != ctx.graph_epoch ||
+               (c.src1 == act && c.dev == ctx.device);
+    };
+
+    // Pass 1: zero-alloc best-fit reuse (prefer smallest sufficient buffer; tie-break toward high index).
     ggml_backend_cuda_context::prefill_act_entry * e = nullptr;
-    for (auto & c : pc.entries) {
-        if (c.src1 == act && c.dev == ctx.device) {
+    for (int idx = n_slots - 1; idx >= 0; --idx) {
+        auto & c = pc.entries[idx];
+        if (!is_reusable(c) || !c.ptr || c.dev != ctx.device || c.cap < need_bytes) {
+            continue;
+        }
+        if (!e || c.cap < e->cap || (c.cap == e->cap && c.src1 == act && e->src1 != act)) {
             e = &c;
-            break;
         }
     }
+
+    // Pass 2: capped allocation (hard 64 MiB limit on total non-pool prefill_act_cache bytes on this device;
+    // two-tier sizing avoids intermediate retired buffers across ub 512..4096 ladders).
     if (!e) {
-        for (auto & c : pc.entries) {
-            if (c.kind == ggml_backend_cuda_context::PREFILL_ACT_NONE || c.epoch != ctx.graph_epoch) {
+        constexpr size_t MAX_NONPOOL = 64ull << 20;
+        constexpr size_t TIER_1024   = GGML_PAD((size_t) 8 * 1024 * 1152, (size_t) 256) +
+                                       (size_t) 8 * 1024 * (1152 / 64) * sizeof(float);
+        constexpr size_t TIER_4096   = GGML_PAD((size_t) 8 * 4096 * 1152, (size_t) 256) +
+                                       (size_t) 8 * 4096 * (1152 / 64) * sizeof(float);
+        const size_t cache_bytes = gffn_p9_xq_cache_bytes(ctx);
+        size_t alloc_bytes = need_bytes;
+        if (need_bytes <= TIER_1024 && cache_bytes + TIER_1024 <= MAX_NONPOOL) {
+            alloc_bytes = TIER_1024;
+        } else if (need_bytes <= TIER_4096 && cache_bytes + TIER_4096 <= MAX_NONPOOL) {
+            alloc_bytes = TIER_4096;
+        }
+        if (cache_bytes + alloc_bytes > MAX_NONPOOL) {
+            return false;
+        }
+        // Prefer matching act slot, else highest-index empty slot (keeps E3 away from pf_reserve's low-index slots),
+        // else smallest reusable buffer to minimize retired VRAM.
+        for (int idx = n_slots - 1; idx >= 0; --idx) {
+            auto & c = pc.entries[idx];
+            if (is_reusable(c) && c.src1 == act && c.dev == ctx.device) {
                 e = &c;
                 break;
             }
         }
-    }
-    if (!e) {
-        return false;
-    }
-
-    const size_t xq_bytes = GGML_PAD((size_t) n_pairs * (size_t) F, 256);
-    const size_t xs_bytes = (size_t) n_pairs * (size_t) (F / 64) * sizeof(float);
-    e->src1     = nullptr;
-    e->data     = nullptr;
-    e->kind     = ggml_backend_cuda_context::PREFILL_ACT_NONE;
-    e->rem_uses = 0;
-    if (!gffn_p9_xq_alloc_buf(ctx, e, xq_bytes + xs_bytes)) {
-        return false;
+        if (!e) {
+            for (int idx = n_slots - 1; idx >= 0; --idx) {
+                auto & c = pc.entries[idx];
+                if (is_reusable(c) && !c.ptr) {
+                    e = &c;
+                    break;
+                }
+            }
+        }
+        if (!e) {
+            for (int idx = n_slots - 1; idx >= 0; --idx) {
+                auto & c = pc.entries[idx];
+                if (is_reusable(c) && (!e || c.cap < e->cap)) {
+                    e = &c;
+                }
+            }
+        }
+        if (!e || !gffn_p9_xq_alloc_buf(ctx, e, alloc_bytes)) {
+            return false;
+        }
     }
 
     int8_t * y_xq = (int8_t *) e->ptr;
@@ -149,6 +222,16 @@ bool ggml_cuda_gffn_p9_xq_try_launch(
         n_used, n_tok, n_expert, F, nk_map, y_xq, y_xs);
     CUDA_CHECK(cudaGetLastError());
 
+    // Drop any stale non-aliasing entry for the same act tensor before publishing the chosen slot.
+    for (auto & c : pc.entries) {
+        if (&c != e && c.src1 == act && c.dev == ctx.device && !gffn_p9_xq_aliases_input(c, xq_in, xs_in)) {
+            c.src1     = nullptr;
+            c.data     = nullptr;
+            c.kind     = ggml_backend_cuda_context::PREFILL_ACT_NONE;
+            c.rem_uses = 0;
+        }
+    }
+
     e->src1     = act;
     e->data     = act->data;
     e->epoch    = ctx.graph_epoch;
@@ -158,14 +241,15 @@ bool ggml_cuda_gffn_p9_xq_try_launch(
     e->kind     = ggml_backend_cuda_context::PREFILL_ACT_NVFP4PF;
     e->param    = 64;
     e->aux_off  = xq_bytes;
-    e->rem_uses = 0;
+    e->rem_uses = 1;
     e->born     = ++pc.tick;
     e->last_use = e->born;
 
-    static std::atomic<int> logged{0};
-    if (logged.exchange(1) == 0) {
-        GGML_LOG_INFO("GFFN-P9-XQ: emitting KF=64 int8 activation in SITU epilogue: %s F %d rows %lld (bn %d)\n",
-            act->name, F, (long long) n_pairs, bn);
+    static std::atomic<const void *> last_logged_ctx{nullptr};
+    if (last_logged_ctx.exchange(&ctx) != &ctx) {
+        const double cache_mib = (double) gffn_p9_xq_cache_bytes(ctx) / (1024.0 * 1024.0);
+        GGML_LOG_WARN("GFFN-P9-XQ: engaged (emitting KF=64 int8 activation in SITU epilogue): %s F %d rows %lld (bn %d, cache %.2f MiB)\n",
+            act->name, F, (long long) n_pairs, bn, cache_mib);
     }
     g_gffn_p9_xq_count.fetch_add(1);
     return true;

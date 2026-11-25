@@ -6535,27 +6535,84 @@ ggml_tensor * llm_graph_context::build_attn_lsa_mask(
     if (S_heads.empty()) {
         if (cfg.r2_fused && r2_cfg_why == nullptr) {
             const int64_t k_sl = cfg.sinks + cfg.window + (int64_t) (cfg.r2_mult * (double) std::max<int64_t>(keep_lr, 0));
-            const bool k_type_ok = kv2 != nullptr &&
-                (kv2->type == GGML_TYPE_F16 || kv2->type == GGML_TYPE_F32 ||
-                 (kv2->type == GGML_TYPE_Q8_0 && d_head % QK8_0 == 0)) &&
-                (kv2->type == GGML_TYPE_Q8_0 || kv2->nb[1] % 4 == 0);
             auto env_on = [](const char * nm) { const char * e = getenv(nm); return e && *e && atoi(e) != 0; };
-            const char * sj_why = nullptr;
-            if (sj) {
-                if (!cfg.r2_sj) { sj_why = "LLAMA_LSA_R2_SJ unset"; }
-                else if (!sj_kvarn_pending.body || !sj_kvarn_pending.desc) { sj_why = "no SJ body/desc"; }
-                else if (sj_kvarn_pending.bits_k != 4 || sj_kvarn_pending.bits_v != 4) { sj_why = "SJ width not 4/4"; }
-                else if (sj_kvarn_pending.body->op_params[7] != GGML_TYPE_F32) { sj_why = "SJ body not scalar F32"; }
-                else if (sj_kvarn_pending.wush_ao != nullptr || sj_kvarn_pending.inksj || sj_kvarn_pending.selected != nullptr) { sj_why = "SJ special mode set"; }
-                else if (cfg.sj_skip || cfg.sj_compact || cfg.fa_sparse) { sj_why = "SJ sparse/skip mode set"; }
-                else if (env_on("GGML_SJKVARN_LIVE_RECORDS") || env_on("GGML_SJKVARN_LIVE_STRIPS") || env_on("GGML_SJKVARN_TILE_SKIP")) { sj_why = "SJ live-walk env set"; }
-                else if (d_head != 256 || g > 8) { sj_why = "SJ geometry unsupported"; }
-                else if (k->type != GGML_TYPE_F16 && k->type != GGML_TYPE_Q8_0 && k->type != GGML_TYPE_TQ6_0) { sj_why = "SJ ring K type unsupported"; }
+            const char * node_why = nullptr;
+            if (T < 1 || T > 8) { node_why = "T > 8"; }
+            else if (n_kv <= k_sl) { node_why = "n_kv <= shortlist"; }
+            else if (d_head < 16 || d_head % 16 != 0) { node_why = "head dim not multiple of 16"; }
+            else if (g * T > 64) { node_why = "g * T > 64"; }
+            else if (kq_scale_lsa == 0.0f) { node_why = "kq_scale_lsa == 0"; }
+            else if (sj) {
+                if (!cfg.r2_sj) { node_why = "LLAMA_LSA_R2_SJ unset"; }
+                else if (!sj_kvarn_pending.body || !sj_kvarn_pending.desc) { node_why = "no SJ body/desc"; }
+                else if (sj_kvarn_pending.bits_k != 4 || sj_kvarn_pending.bits_v != 4) { node_why = "SJ width not 4/4"; }
+                else if (sj_kvarn_pending.body->op_params[7] != GGML_TYPE_F32) { node_why = "SJ body not scalar F32"; }
+                else if (sj_kvarn_pending.wush_ao != nullptr || sj_kvarn_pending.inksj || sj_kvarn_pending.selected != nullptr) { node_why = "SJ special mode set"; }
+                else if (cfg.sj_skip || cfg.sj_compact || cfg.fa_sparse) { node_why = "SJ sparse/skip mode set"; }
+                else if (env_on("GGML_SJKVARN_LIVE_RECORDS") || env_on("GGML_SJKVARN_LIVE_STRIPS") || env_on("GGML_SJKVARN_TILE_SKIP")) { node_why = "SJ live-walk env set"; }
+                else if (d_head != 256 || g > 8) { node_why = "SJ geometry unsupported"; }
+                else if (k->type != GGML_TYPE_F16 && k->type != GGML_TYPE_Q8_0 && k->type != GGML_TYPE_TQ6_0) { node_why = "SJ ring K type unsupported"; }
+            } else {
+                if (kv2 == nullptr) { node_why = "no plain K view"; }
+                else if (kv2->type != GGML_TYPE_F16 && kv2->type != GGML_TYPE_F32 && kv2->type != GGML_TYPE_Q8_0) { node_why = "K type unsupported"; }
+                else if (kv2->type == GGML_TYPE_Q8_0 && d_head % QK8_0 != 0) { node_why = "Q8_0 head dim not multiple of QK8_0"; }
+                else if (kv2->type != GGML_TYPE_Q8_0 && kv2->nb[1] % 4 != 0) { node_why = "K row stride not 4-byte aligned"; }
             }
-            const bool sj_ok = sj && sj_why == nullptr;
-            const bool node_ok = T >= 1 && T <= 8 && n_kv > k_sl && d_head >= 16 && d_head % 16 == 0 &&
-                g * T <= 64 && kq_scale_lsa != 0.0f && (sj ? sj_ok : k_type_ok);
-            if (node_ok) {
+            // Probe target GPU device supports_op before emitting any R2 node so a backend decline
+            // (cc without mma, smem > smpb, resident/strip/clock/host buffer) falls back to today's pick
+            // instead of running the CPU reference of GGML_OP_LSA_R2_MASS.
+            if (node_why == nullptr) {
+                ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(kbase->buffer));
+                if (!dev || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU ||
+                        ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_ACCEL) {
+                    node_why = "no GPU backend";
+                } else {
+                    auto init_f32_probe = [](ggml_tensor & t, int64_t ne0, int64_t ne1, int64_t ne2) {
+                        memset(&t, 0, sizeof(t));
+                        t.type  = GGML_TYPE_F32;
+                        t.ne[0] = ne0;
+                        t.ne[1] = ne1;
+                        t.ne[2] = ne2;
+                        t.ne[3] = 1;
+                        t.nb[0] = sizeof(float);
+                        t.nb[1] = t.nb[0] * (size_t) ne0;
+                        t.nb[2] = t.nb[1] * (size_t) ne1;
+                        t.nb[3] = t.nb[2] * (size_t) ne2;
+                    };
+                    ggml_tensor probe_q, probe_msk, probe_dst, probe_k;
+                    init_f32_probe(probe_q,   d_head, n_head, T);
+                    init_f32_probe(probe_msk, n_kv,   T,      1);
+                    init_f32_probe(probe_dst, n_kv,   T,      1);
+                    probe_dst.op     = GGML_OP_LSA_R2_MASS;
+                    probe_dst.src[1] = &probe_q;
+                    probe_dst.src[2] = &probe_msk;
+                    int32_t params[5] = { (int32_t) n_head_kv, 0, 0, 0, 0 };
+                    memcpy(&params[1], &kq_scale_lsa, sizeof(float));
+                    if (sj) {
+                        probe_k        = *k;
+                        probe_k.ne[1]  = k->ne[2];
+                        probe_k.ne[2]  = k->ne[1];
+                        probe_k.nb[1]  = k->nb[2];
+                        probe_k.nb[2]  = k->nb[1];
+                        probe_k.buffer = kbase->buffer;
+                        params[2]      = (4 << 8) | 4;
+                        params[3]      = ggml_get_op_params_i32(sj_kvarn_pending.body, 7);
+                        params[4]      = 256;
+                        probe_dst.src[0] = &probe_k;
+                        probe_dst.src[3] = sj_kvarn_pending.body;
+                        probe_dst.src[4] = sj_kvarn_pending.desc;
+                    } else {
+                        probe_k        = *kv2;
+                        probe_k.buffer = kbase->buffer;
+                        probe_dst.src[0] = &probe_k;
+                    }
+                    memcpy(probe_dst.op_params, params, sizeof(params));
+                    if (!ggml_backend_dev_supports_op(dev, &probe_dst)) {
+                        node_why = "backend unsupported (cc/smem/buffer)";
+                    }
+                }
+            }
+            if (node_why == nullptr) {
                 ggml_tensor * dq_r2  = ggml_sub(ctx0, ggml_repeat(ctx0, inp->lsa_cell_pos, S), inp->lsa_q_pos);
                 ggml_tensor * bon_r2 = ggml_add(ctx0,
                         ggml_step(ctx0, ggml_scale_bias(ctx0, dq_r2, 1.0f, (float) cfg.window - 0.5f)),
@@ -6569,7 +6626,7 @@ ggml_tensor * llm_graph_context::build_attn_lsa_mask(
                 sl_r2 = ggml_set_rows(ctx0, sl_r2, ggml_fill(ctx0, ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, 1, k_sl, T, 1), 0.0f), tk_r2);
                 sl_r2 = ggml_add(ctx0, ggml_view_2d(ctx0, sl_r2, n_kv, T, sl_r2->nb[2], 0), mk_r2);
                 ggml_tensor * q_r2   = qc->type == GGML_TYPE_F32 ? qc : ggml_cast(ctx0, qc, GGML_TYPE_F32);
-                if (sj_ok) {
+                if (sj) {
                     ggml_tensor * k_sj = ggml_permute(ctx0, k, 0, 2, 1, 3); // [D, rows, H_kv, 1]
                     S = ggml_lsa_r2_mass_sj(ctx0, k_sj, q_r2, sl_r2, sj_kvarn_pending.body, sj_kvarn_pending.desc,
                             (int) n_head_kv, kq_scale_lsa, 4, 4, 256);
@@ -6582,11 +6639,10 @@ ggml_tensor * llm_graph_context::build_attn_lsa_mask(
                     LLAMA_LOG_WARN("%s: LSA R2 fused active (layer %d, n_kv %lld, shortlist %lld, keep %lld, T %lld)\n",
                             __func__, il, (long long) n_kv, (long long) k_sl, (long long) keep_lr, (long long) T);
                 }
-            } else if (sj || kv2 == nullptr) {
+            } else {
                 static uint32_t logged_r2_nok = 0;
                 if (llama_lsa_log_once(logged_r2_nok)) {
-                    LLAMA_LOG_WARN("%s: LSA R2 fused: inactive (%s), today's pick\n", __func__,
-                            sj_why ? sj_why : "no plain K view");
+                    LLAMA_LOG_WARN("%s: LSA R2 fused: inactive (%s), today's pick\n", __func__, node_why);
                 }
             }
         }

@@ -532,7 +532,7 @@ static bool lsa_r2sj_env_on(const char * name) {
     return e != nullptr && *e && atoi(e) != 0;
 }
 
-bool ggml_cuda_lsa_r2_sj_supported(const ggml_tensor * op) {
+bool ggml_cuda_lsa_r2_sj_supported(const ggml_tensor * op, int device) {
     const ggml_tensor * k_ring = op->src[0];
     const ggml_tensor * q      = op->src[1];
     const ggml_tensor * msk    = op->src[2];
@@ -597,12 +597,14 @@ bool ggml_cuda_lsa_r2_sj_supported(const ggml_tensor * op) {
     if (g < 1 || g > 8 || g * (int) T > LSA_R2SJ_MAX_COLS) {
         return false;
     }
-    const int dev = ggml_cuda_get_device();
-    const int cc  = ggml_cuda_info().devices[dev].cc;
+    if (device < 0 || device >= ggml_cuda_info().device_count) {
+        return false;
+    }
+    const int cc = ggml_cuda_info().devices[device].cc;
     if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_AMPERE) {
         return false;
     }
-    return LSA_R2SJ_SMEM_BYTES <= ggml_cuda_info().devices[dev].smpb;
+    return LSA_R2SJ_SMEM_BYTES <= ggml_cuda_info().devices[device].smpb;
 }
 
 void ggml_cuda_lsa_r2_sj(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -645,7 +647,7 @@ void ggml_cuda_lsa_r2_sj(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
 #else
 
-bool ggml_cuda_lsa_r2_sj_supported(const ggml_tensor *) {
+bool ggml_cuda_lsa_r2_sj_supported(const ggml_tensor *, int) {
     return false;
 }
 

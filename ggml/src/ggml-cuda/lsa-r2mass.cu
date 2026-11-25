@@ -350,7 +350,8 @@ static __global__ void __launch_bounds__(WARP_SIZE * 4) k_lsa_r2m_lse(
             }
         }
     }
-    const float lse = (mm == -INFINITY) ? INFINITY : (mm + logf(ss));
+    float lse = (mm == -INFINITY) ? INFINITY : (mm + logf(ss));
+    lse = __shfl_sync(0xffffffffu, lse, 0, WARP_SIZE);
     float * cr = ch_scale + (int64_t) row * n_chunk;
     for (int ch = lane; ch < n_chunk; ch += WARP_SIZE) {
         const float mx = pr[ch].x;
@@ -426,9 +427,9 @@ static void lsa_r2m_dispatch_nt(
     }
 }
 
-bool ggml_cuda_lsa_r2_mass_supported(const ggml_tensor * op) {
+bool ggml_cuda_lsa_r2_mass_supported(const ggml_tensor * op, int device) {
     if (op->src[3] != nullptr) {
-        return ggml_cuda_lsa_r2_sj_supported(op);
+        return ggml_cuda_lsa_r2_sj_supported(op, device);
     }
     const ggml_tensor * k   = op->src[0];
     const ggml_tensor * q   = op->src[1];
@@ -465,13 +466,15 @@ bool ggml_cuda_lsa_r2_mass_supported(const ggml_tensor * op) {
     if (g * (int) T > LSA_R2M_MAX_COLS) {
         return false;
     }
-    const int dev = ggml_cuda_get_device();
-    const int cc  = ggml_cuda_info().devices[dev].cc;
+    if (device < 0 || device >= ggml_cuda_info().device_count) {
+        return false;
+    }
+    const int cc = ggml_cuda_info().devices[device].cc;
     if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_AMPERE) {
         return false;
     }
     const size_t smem = lsa_r2m_smem_bytes(k->type, g, (int) T);
-    return smem <= ggml_cuda_info().devices[dev].smpb;
+    return smem <= ggml_cuda_info().devices[device].smpb;
 }
 
 void ggml_cuda_lsa_r2_mass(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -512,7 +515,7 @@ void ggml_cuda_lsa_r2_mass(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
 #else
 
-bool ggml_cuda_lsa_r2_mass_supported(const ggml_tensor *) {
+bool ggml_cuda_lsa_r2_mass_supported(const ggml_tensor *, int) {
     return false;
 }
 
