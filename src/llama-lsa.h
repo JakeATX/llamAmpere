@@ -96,7 +96,8 @@ struct llama_lsa_config {
                                     // for the blocks each ubatch writes (full rebuild when the index cache is invalid)
     double      comp_bias = 0.0;    // LLAMA_LSA_COMP_BIAS: added to the stand-in logits
     bool        comp_drop = false;  // LLAMA_LSA_COMP_DROP=1 (probe, COMP=1 only): stand-in key/value = mean over the block's
-                                    // DROPPED cells only (today: mean over all B cells, kept ones included); no extra memory
+                                    // DROPPED cells only (today: mean over all B cells, kept ones included); the probe builds f32
+                                    // [D*H_kv, T, n_blocks] tensors (T <= comp_max_t rows), not free
     bool        comp_var  = false;  // LLAMA_LSA_COMP_VAR=1 (probe, COMP=1 only): stand-in logit += 0.5*scale^2*sum_d q_d^2*var_d
                                     // (diagonal K variance of the same cell set: log E[exp] of a Gaussian); +1 K-sized plane
     int64_t     comp_max_t = 64;    // LLAMA_LSA_COMP_MAX_T: wider ubatches skip the compensation
