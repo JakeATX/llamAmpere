@@ -387,6 +387,13 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
         // LLAMA_VERIFY_RAGGED: each stream's [past | rows] right-aligned in n_conv - 1 + n_seq_tokens (the widest) columns,
         // so the state store below and the conv see the equal-split layout; rag->out picks each stream's kept outputs
         GGML_ASSERT(rag->n_past == (uint32_t) (n_conv - 1) && (int64_t) rag->rows.size() == n_seqs);
+        // the CUDA conv-ring fusions (ring, FUSE-WO, kvconv, inkcomb) match only ssm_conv(concat(state, x)) with one width for
+        // every stream: the gather below is refused there ("input not a dim-0 concat") and runs as plain ssm_conv + get_rows
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            LLAMA_LOG_WARN("[VERIFY-RAGGED] short conv: gather layout on ragged ubatches, CUDA conv-ring fusions not used there\n");
+        }
         ggml_tensor * src = ggml_cont(ctx0, ggml_permute(ctx0, past, 1, 0, 2, 3));              // [C, n_conv - 1, S]
         src = ggml_concat(ctx0, ggml_reshape_2d(ctx0, src, n_channels, (n_conv - 1)*n_seqs), cur, 1);
         x = ggml_get_rows(ctx0, src, rag->pad);                                                  // [C, S*(n_conv - 1 + T_max)]
