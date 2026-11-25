@@ -1071,13 +1071,24 @@ bool help_items(pool_state & s) {
     return false;
 }
 
-void pin_thread(int cpu) {
+// fork CPUSPLIT88 (port of a788dd615): under GGML_MOE_CPU_SPLIT_ALLOWED_ONLY=1 a failed pin is reported and the pool
+// thread records cpu -1 (unpinned) instead of the cpu it never reached. Off: the old silent pin.
+static bool pin_report() {
+    static const bool on = [] { const char * e = getenv("GGML_MOE_CPU_SPLIT_ALLOWED_ONLY"); return e && strcmp(e, "1") == 0; }();
+    return on;
+}
+
+void pin_thread(int cpu, bool * ok = nullptr) {
+    if (ok) { *ok = true; }
 #if defined(__linux__)
     if (cpu < 0) { return; }
+    if (cpu >= CPU_SETSIZE) { if (ok) { *ok = false; } return; }
     cpu_set_t set;
     CPU_ZERO(&set);
     CPU_SET(cpu, &set);
-    (void) pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+    const int rc = pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+    if (rc != 0 && pin_report()) { fprintf(stderr, "[moe-cpu-split] cannot pin to cpu %d: %s\n", cpu, strerror(rc)); }
+    if (ok) { *ok = rc == 0; }
 #elif defined(_WIN32)
     if (cpu < 0 || cpu >= 64) { return; }
     (void) SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR) 1 << cpu);
@@ -1145,7 +1156,9 @@ void sleep_us(int us) {
 
 void worker_main(pool_state * sp, int idx, int cpu) {
     pool_state & s = *sp;
-    pin_thread(cpu);
+    bool pinned = true;
+    pin_thread(cpu, &pinned);
+    if (!pinned && pin_report()) { cpu = -1; }
     moe_cs_no_power_throttling();
     if (idx < 64) { s.wst[idx].cpu = cpu; }
     unsigned long long seen = 0;
@@ -1173,7 +1186,9 @@ void worker_main(pool_state * sp, int idx, int cpu) {
 // Thread 0: watches the mapped job (and host-posted probe jobs), runs its share, publishes `done`.
 void leader_main(pool_state * sp, int cpu) {
     pool_state & s = *sp;
-    pin_thread(cpu);
+    bool pinned = true;
+    pin_thread(cpu, &pinned);
+    if (!pinned && pin_report()) { cpu = -1; }
     moe_cs_no_power_throttling();
     s.wst[0].cpu = cpu;
 #if defined(__linux__)
