@@ -999,7 +999,8 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
     }();
     // the op must run where the cache rows live: a state dst on a host buffer (--no-kv-offload, or a layer left on the
     // CPU by partial offload) would make the scheduler hand a GPU op a copy of the rows, and the store would be lost
-    const bool cache_on_gpu = cparams.offload_kqv &&
+    // (and not split across cards: -sm tensor hands each card a slice of the rows, the op's srcs 8/9 are not split)
+    const bool cache_on_gpu = cparams.offload_kqv && model.split_mode() != LLAMA_SPLIT_MODE_TENSOR &&
         ssm_states_all->buffer != nullptr && !ggml_backend_buffer_is_host(ssm_states_all->buffer) &&
         ckpt_all->buffer != nullptr && !ggml_backend_buffer_is_host(ckpt_all->buffer);
     const bool state_dst = state_dst_on && cache_on_gpu && ssm_states_all->type == GGML_TYPE_F32 && ckpt_all->type == GGML_TYPE_F32 &&
