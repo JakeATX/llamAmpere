@@ -62,6 +62,29 @@ int main() {
             topk_chain(g.ctx, g.gf, ggml_get_rows(g.ctx, g.logits, idx), 20);
         }
         expect("4 seq x 5 rows", ggml_head_topk_scan_graph(g.gf, 64), true, "fusable");
+        ggml_free(g.ctx);
+    }
+    {   // an earlier TOP_K (MoE routing) on another tensor is ignored
+        graph g = make(2);
+        ggml_tensor * router = ggml_new_tensor_2d(g.ctx, GGML_TYPE_F32, 64, 2);
+        ggml_build_forward_expand(g.gf, ggml_top_k(g.ctx, router, 8));
+        g.logits = ggml_mul_mat(g.ctx, ggml_new_tensor_2d(g.ctx, GGML_TYPE_Q8_0, 256, 4096), ggml_new_tensor_2d(g.ctx, GGML_TYPE_F32, 256, 2));
+        ggml_tensor * idx = ggml_new_tensor_1d(g.ctx, GGML_TYPE_I32, 2);
+        topk_chain(g.ctx, g.gf, ggml_get_rows(g.ctx, g.logits, idx), 20);
+        const ggml_head_topk_scan r = ggml_head_topk_scan_graph(g.gf, 64);
+        expect("router top_k before the head", r, true, "fusable");
+        if (r.n_topk != 1) {
+            std::printf("FAIL router top_k counted: topk=%d\n", r.n_topk);
+            g_fail++;
+        }
+        ggml_free(g.ctx);
+    }
+    {
+        graph g = make(20);
+        for (int s = 0; s < 4; ++s) {
+            ggml_tensor * idx = ggml_new_tensor_1d(g.ctx, GGML_TYPE_I32, 5);
+            topk_chain(g.ctx, g.gf, ggml_get_rows(g.ctx, g.logits, idx), 20);
+        }
         expect("4 seq x 5 rows, K limit 16", ggml_head_topk_scan_graph(g.gf, 16), false, "K above the fused limit");
         ggml_free(g.ctx);
     }
@@ -86,6 +109,22 @@ int main() {
         ggml_tensor * b = ggml_new_tensor_1d(g.ctx, GGML_TYPE_F32, 4096);
         topk_chain(g.ctx, g.gf, ggml_add(g.ctx, g.logits, b), 20);
         expect("bias add", ggml_head_topk_scan_graph(g.gf, 64), false, "top_k input is not the head matmul");
+        ggml_free(g.ctx);
+    }
+    {   // the Inkling head tail: softcap 30 (scale, tanh, scale) and the padded-vocabulary trim (cont of a column view)
+        graph g = make(5);
+        ggml_tensor * c = ggml_scale(g.ctx, ggml_tanh(g.ctx, ggml_scale(g.ctx, g.logits, 1.0f/30.0f)), 30.0f);
+        ggml_tensor * l = ggml_cont(g.ctx, ggml_view_2d(g.ctx, c, 4000, c->ne[1], c->nb[1], 0));
+        ggml_tensor * idx = ggml_new_tensor_1d(g.ctx, GGML_TYPE_I32, 5);
+        topk_chain(g.ctx, g.gf, ggml_get_rows(g.ctx, l, idx), 20);
+        const ggml_head_topk_scan r = ggml_head_topk_scan_graph(g.gf, 64);
+        expect("softcap + trim tail", r, true, "fusable");
+        if (r.softcap != 30.0f || r.n_cols != 4000 || r.head != g.logits) {
+            std::printf("FAIL softcap %.3f n_cols %lld head ok %d\n", r.softcap, (long long) r.n_cols, r.head == g.logits);
+            g_fail++;
+        }
+        ggml_build_forward_expand(g.gf, ggml_argmax(g.ctx, c));   // a second reader of the softcapped rows
+        expect("softcap tail with another reader", ggml_head_topk_scan_graph(g.gf, 64), false, "a head tail tensor has another reader");
         ggml_free(g.ctx);
     }
     {   // no top-k at all

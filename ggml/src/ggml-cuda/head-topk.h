@@ -4,7 +4,9 @@
 //
 // Pattern (llama-graph build_sampling with LLAMA_HEADTOPK=1, every output row on a top-k truncation chain):
 //
-//   L    = MUL_MAT(W_head, h)                         [n_vocab, n_rows]  NOT a graph output
+//   P    = MUL_MAT(W_head, h)                         [n_head_rows, n_rows]
+//   L    = P [-> SCALE(1/c) -> TANH -> SCALE(c)] [-> CONT(VIEW cols 0..n_vocab)]   [n_vocab, n_rows]  NOT a graph output
+//          (the head tail: final-logit softcap and the padded-vocabulary trim, each node read only by the next)
 //   R_s  = GET_ROWS(L, rows_s) | VIEW(L) [+ RESHAPE]  per sequence s (its output rows)
 //   T_s  = TOP_K(R_s, K_s)                            [K_s, n_rows_s] I32
 //   V_s  = GET_ROWS(RESHAPE(R_s), T_s) [+ RESHAPE]    [K_s, n_rows_s] F32 (the kept logits)
@@ -15,11 +17,17 @@
 
 #include "ggml.h"
 
+#include <cmath>
 #include <cstdint>
+#include <cstring>
+#include <vector>
 #include <unordered_set>
 
 struct ggml_head_topk_scan {
-    const ggml_tensor * head   = nullptr;   // the MUL_MAT producing L
+    const ggml_tensor * head   = nullptr;   // the MUL_MAT P
+    const ggml_tensor * logits = nullptr;   // L (the tensor the top-k chains read)
+    float               softcap = 0.0f;     // c of the tail, 0 = none
+    int64_t             n_cols  = 0;        // columns of L (<= rows of the head weight)
     int                 n_topk = 0;         // TOP_K nodes reading L through the chain
     int                 n_vals = 0;         // value gathers (GET_ROWS of the chain by a TOP_K)
     int64_t             k_max  = 0;
@@ -28,6 +36,12 @@ struct ggml_head_topk_scan {
     bool                fusable = false;
     const char *        why     = "no top_k";
 };
+
+static inline float ggml_head_topk_param_f32(const ggml_tensor * t, int i) {
+    float v;
+    std::memcpy(&v, (const char *) t->op_params + i * sizeof(float), sizeof(float));
+    return v;
+}
 
 static inline const ggml_tensor * ggml_head_topk_strip(const ggml_tensor * t) {
     while (t && (t->op == GGML_OP_RESHAPE || t->op == GGML_OP_VIEW)) {
@@ -41,32 +55,31 @@ static inline ggml_head_topk_scan ggml_head_topk_scan_graph(const ggml_cgraph * 
     ggml_head_topk_scan r;
     const int n = ggml_graph_n_nodes(const_cast<ggml_cgraph *>(cgraph));
 
-    // 1. the one MUL_MAT every TOP_K reads (through views / reshapes / one GET_ROWS)
-    for (int i = 0; i < n; ++i) {
-        const ggml_tensor * t = ggml_graph_node(const_cast<ggml_cgraph *>(cgraph), i);
-        if (t->op != GGML_OP_TOP_K) {
-            continue;
-        }
+    // 1. L = the tensor the LAST TOP_K of the graph reads (through views / reshapes / one GET_ROWS): the sampler chains come
+    //    after the head; earlier TOP_K nodes (MoE routing, sparse-attention block picks) read other tensors and are ignored
+    auto topk_src = [](const ggml_tensor * t) {
         const ggml_tensor * s = ggml_head_topk_strip(t->src[0]);
-        if (s && s->op == GGML_OP_GET_ROWS) {
-            s = ggml_head_topk_strip(s->src[0]);
+        return s && s->op == GGML_OP_GET_ROWS ? ggml_head_topk_strip(s->src[0]) : s;
+    };
+    const ggml_tensor * L = nullptr;
+    for (int i = n - 1; i >= 0 && !L; --i) {
+        const ggml_tensor * t = ggml_graph_node(const_cast<ggml_cgraph *>(cgraph), i);
+        if (t->op == GGML_OP_TOP_K) {
+            L = topk_src(t);
         }
-        if (!s || s->op != GGML_OP_MUL_MAT) {
-            r.why = "top_k input is not the head matmul";
-            return r;
-        }
-        if (r.head && r.head != s) {
-            r.why = "top_k nodes read different matmuls";
-            return r;
-        }
-        r.head = s;
-        r.n_topk++;
-        r.k_max = t->ne[0] > r.k_max ? t->ne[0] : r.k_max;
     }
-    if (!r.head) {
+    for (int i = 0; L && i < n; ++i) {
+        const ggml_tensor * t = ggml_graph_node(const_cast<ggml_cgraph *>(cgraph), i);
+        if (t->op == GGML_OP_TOP_K && topk_src(t) == L) {
+            r.n_topk++;
+            r.k_max = t->ne[0] > r.k_max ? t->ne[0] : r.k_max;
+        }
+    }
+    if (!L) {
         return r;
     }
-    const ggml_tensor * L = r.head;
+    r.logits  = L;
+    r.n_cols  = L->ne[0];
     r.n_vocab = L->ne[0];
     r.n_rows  = L->ne[1];
     if (L->flags & GGML_TENSOR_FLAG_OUTPUT) {
@@ -77,9 +90,61 @@ static inline ggml_head_topk_scan ggml_head_topk_scan_graph(const ggml_cgraph * 
         r.why = "logits are not a 2-D f32 matrix";
         return r;
     }
+
+    // walk the head tail down to the matmul: trim (CONT of a column VIEW at offset 0), softcap (SCALE c, TANH, SCALE 1/c)
+    std::vector<const ggml_tensor *> tail;   // L and every node between it and P (each must have one reader)
+    const ggml_tensor * p = L;
+    if (p->op == GGML_OP_CONT && p->src[0]->op == GGML_OP_VIEW && p->src[0]->view_offs == 0 && p->src[0]->ne[1] == p->ne[1]) {
+        tail.push_back(p);
+        p = p->src[0];
+        tail.push_back(p);
+        p = p->src[0];
+    }
+    if (p->op == GGML_OP_SCALE && p->src[0]->op == GGML_OP_UNARY && ggml_get_unary_op(p->src[0]) == GGML_UNARY_OP_TANH &&
+            p->src[0]->src[0]->op == GGML_OP_SCALE) {
+        const ggml_tensor * th = p->src[0];
+        const ggml_tensor * s1 = th->src[0];
+        const float c = ggml_head_topk_param_f32(p, 0), inv = ggml_head_topk_param_f32(s1, 0);
+        if (!(c > 0.0f) || ggml_head_topk_param_f32(p, 1) != 0.0f || ggml_head_topk_param_f32(s1, 1) != 0.0f ||
+                std::fabs(c * inv - 1.0f) > 1e-5f) {
+            r.why = "head tail scale is not a softcap";
+            return r;
+        }
+        r.softcap = c;
+        tail.push_back(p);
+        tail.push_back(th);
+        tail.push_back(s1);
+        p = s1->src[0];
+    }
+    if (p->op != GGML_OP_MUL_MAT || p->ne[1] != L->ne[1] || p->ne[0] < L->ne[0]) {
+        r.why = "top_k input is not the head matmul";
+        return r;
+    }
+    r.head = p;
+    tail.push_back(p);
+    for (const ggml_tensor * t : tail) {
+        if (t != L && (t->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+            r.why = "a head tail tensor is a graph output";
+            return r;
+        }
+    }
     if (r.k_max > k_limit) {
         r.why = "K above the fused limit";
         return r;
+    }
+    // every tail node below L has exactly one reader (the next node up the tail)
+    for (size_t j = 1; j < tail.size(); ++j) {
+        int readers = 0;
+        for (int i = 0; i < n; ++i) {
+            const ggml_tensor * t = ggml_graph_node(const_cast<ggml_cgraph *>(cgraph), i);
+            for (int k = 0; k < GGML_MAX_SRC; ++k) {
+                readers += t->src[k] == tail[j];
+            }
+        }
+        if (readers != 1) {
+            r.why = "a head tail tensor has another reader";
+            return r;
+        }
     }
 
     // 2. every reader of L or of a row view of it must be a view, a row select, a TOP_K or a value gather
