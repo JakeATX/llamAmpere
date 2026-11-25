@@ -25825,6 +25825,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_norm_mrope_fuse({8, 1, 65536, 1}, mode));          // grid.y clamp loop
         test_cases.emplace_back(new test_norm_mrope_fuse({8, 1, 9, 65536}, mode));          // grid.z clamp loop
     }
+    // [BC-252] shared-expert side stream at prompt widths (run with GGML_CUDA_SHEXP_SIDE_ROWS=8192; unset they stay on
+    // the main stream)
+    for (int64_t nt : { 17, 64, 512, 4096 }) {
+        test_cases.emplace_back(new test_shexp_gate(256, 256, nt, true, true));
+        test_cases.emplace_back(new test_shexp_gate(256, 256, nt, false, true));
+    }
     // [NORM-ROWS-STATIC] fixed 128 / 256 column widths at >= 4096 rows (GGML_CUDA_NORM_ROWS_STATIC=1), plus the
     // 4095-row and odd-shape controls that keep the dynamic kernel
     for (int mode : {0, 1, 2}) {

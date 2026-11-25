@@ -16320,6 +16320,23 @@ static bool ggml_cuda_shexp_side_enabled() {
     return on;
 }
 
+// [BC-252] GGML_CUDA_SHEXP_SIDE_ROWS=<n> (unset = 16, the base bound): largest batch whose shared-expert chain runs on
+// the side stream. A prompt value (e.g. 8192) overlaps the shared expert with the routed experts and their host-RAM
+// uploads on prompt ubatches. On the side stream the stream-0-only paths (prefill glue, act caches) decline for the
+// chain, so flag-on is checked by identity / KLD, not assumed bit-equal.
+static int64_t ggml_cuda_shexp_side_max_rows() {
+    static const int64_t rows = [] {
+        const char * e = getenv("GGML_CUDA_SHEXP_SIDE_ROWS");
+        const long long v = e ? atoll(e) : 0;
+        if (v > 16) {
+            GGML_LOG_INFO("%s: [BC-252] ENGAGED shared expert on the side stream up to %lld rows\n", __func__, v);
+            return (int64_t) v;
+        }
+        return (int64_t) 16;
+    }();
+    return rows;
+}
+
 struct ggml_cuda_shexp_chain {
     std::vector<int> nodes;       // graph indices, ascending; the last one is the ffn_shexp tensor
     int insert_at = -1;           // first index after every node the chain reads from outside
@@ -16710,7 +16727,7 @@ static void ggml_cuda_shexp_side_plan(const ggml_cgraph * g, std::vector<ggml_cu
             continue;
         }
         ggml_cuda_shexp_chain c;
-        if (D->ne[1] > 16 || !ggml_cuda_shexp_chain_find(g, d, idx, n_use, c) ||
+        if (D->ne[1] > ggml_cuda_shexp_side_max_rows() || !ggml_cuda_shexp_chain_find(g, d, idx, n_use, c) ||
                 c.nodes.back() - c.nodes.front() + 1 != (int) c.nodes.size() || c.insert_at != c.nodes.front() ||
                 (!runs.empty() && runs.back().first_use >= c.nodes.front())) {
             continue;
