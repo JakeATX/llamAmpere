@@ -3331,7 +3331,8 @@ private:
         }
         if (server_prefix_radix_enabled()) { // [RADIX]
             SRV_INF("prompt cache radix: ON (LLAMA_CACHE_RADIX=1, verify %s, cross-chat share %s, min gain %zu tokens)\n",
-                    server_prefix_radix_verify() ? "yes" : "no", server_prefix_radix_share() ? "yes" : "no", server_prefix_radix_share_min());
+                    server_prefix_radix_verify() ? "yes" : "no",
+                    !server_prefix_radix_share() ? "no" : params_base.slot_ctx.empty() ? "yes" : "inactive (--slot-ctx)", server_prefix_radix_share_min());
         }
         if (server_prefix_borrow_enabled()) { // [S2-BORROW]
             const char * why = borrow_prefix_blocked();
@@ -4297,8 +4298,8 @@ private:
                     best, donor->id, slot_state_name(donor->state), have, (ggml_time_us() - t_start) / 1000.0,
                     (unsigned long long) counts.engaged, (unsigned long long) counts.tokens, (unsigned long long) counts.failed);
             if (!xfer.empty()) {
-                SLT_INF(receiver, "checkpoint transfer ENGAGED: %zu further checkpoints (%.1f MiB, first at %lld tokens) came with the borrowed prefix of slot %d\n",
-                        xfer.size(), xfer_bytes / (1024.0 * 1024.0), (long long) xfer.front()->n_tokens, donor->id);
+                SLT_INF(receiver, "checkpoint transfer ENGAGED: %zu further checkpoints (%.1f MiB, at tokens [%s]) came with the borrowed prefix of slot %d\n",
+                        xfer.size(), xfer_bytes / (1024.0 * 1024.0), ckpt_tokens_str(xfer).c_str(), donor->id);
             }
         } catch (const std::exception & err) {
             counts.failed += 1;
@@ -4328,7 +4329,10 @@ private:
             v.n_tokens   = c.n_tokens;
             v.pos_min    = c.pos_min;
             v.pos_max    = c.pos_max;
-            v.restorable = !c.data_tgt.empty() && (!ckpt_needs_dft() || !c.data_dft.empty()) &&
+            // the cheap range test first (only checkpoints below the resume point can move), the device-side
+            // reachability test last, as in the borrow
+            v.restorable = c.n_tokens > 1 && c.n_tokens < picked->n_tokens && c.pos_max <= picked->pos_max &&
+                    !c.data_tgt.empty() && (!ckpt_needs_dft() || !c.data_dft.empty()) &&
                     (donor_seq < 0 || (llama_sj_kvarn_ckpt_sealed_end(c.data_tgt.data(), c.data_tgt.size(), nullptr) < 0 &&
                                        sj_kvarn_ckpt_reachable(donor_seq, c)));
             if (&c == picked) {
@@ -4344,6 +4348,15 @@ private:
             }
             bytes += n;
             res.push_back(cand_ptr[i]);
+        }
+        return res;
+    }
+
+    // "a,b,c": the token counts of checkpoints, for the engage lines (a gate reads them to prove which one was used)
+    static std::string ckpt_tokens_str(const std::vector<const common_prompt_checkpoint *> & list) {
+        std::string res;
+        for (const auto * c : list) {
+            res += (res.empty() ? "" : ",") + std::to_string(c->n_tokens);
         }
         return res;
     }
@@ -4380,8 +4393,14 @@ private:
             fresh->prompt_clear();
             return nullptr;
         }
-        SLT_INF(*fresh, "prefix fork ENGAGED: took the request instead of slot %d, which keeps its %zu tokens (%zu after the shared prefix)\n",
-                similar.id, n_have, n_have - lcp);
+        std::vector<const common_prompt_checkpoint *> below; // what slot `similar` could hand over next (same line with and without the transfer)
+        for (const auto & c : similar.prompt.checkpoints) {
+            if (c.n_tokens > 1 && (size_t) c.n_tokens < fresh->prompt.tokens.size()) {
+                below.push_back(&c);
+            }
+        }
+        SLT_INF(*fresh, "prefix fork ENGAGED: took the request instead of slot %d, which keeps its %zu tokens (%zu after the shared prefix); its checkpoints below the borrowed %zu tokens: [%s]\n",
+                similar.id, n_have, n_have - lcp, fresh->prompt.tokens.size(), ckpt_tokens_str(below).c_str());
         return fresh;
     }
 
@@ -4394,7 +4413,8 @@ private:
     void radix_share_prefix(server_slot & receiver, const server_task & task) {
         if (!prompt_cache || receiver.is_processing() || task.type != SERVER_TASK_TYPE_COMPLETION || !task.params.cache_prompt ||
                 task.is_child() || task.is_stateless() || task.tokens.has_media() ||
-                ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
+                ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_NO ||
+                !params_base.slot_ctx.empty()) { // --slot-ctx: a slot's room is sized to its task, not to a whole cached chat (as the borrow)
             return;
         }
         const bool   cut_anywhere = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART;
@@ -4461,8 +4481,8 @@ private:
                     depth, n_entry, checkpoint ? "checkpoint" : "cut", have, n_bytes / (1024.0 * 1024.0), (ggml_time_us() - t_start) / 1000.0,
                     (unsigned long long) counts.engaged, (unsigned long long) counts.tokens, (unsigned long long) counts.failed);
             if (!xfer.empty()) {
-                SLT_INF(receiver, "checkpoint transfer ENGAGED: %zu further checkpoints (%.1f MiB, first at %lld tokens) came with the shared prefix of a cached prompt\n",
-                        xfer.size(), xfer_bytes / (1024.0 * 1024.0), (long long) xfer.front()->n_tokens);
+                SLT_INF(receiver, "checkpoint transfer ENGAGED: %zu further checkpoints (%.1f MiB, at tokens [%s]) came with the shared prefix of a cached prompt\n",
+                        xfer.size(), xfer_bytes / (1024.0 * 1024.0), ckpt_tokens_str(xfer).c_str());
             }
         } catch (const std::exception & err) {
             counts.failed += 1;
