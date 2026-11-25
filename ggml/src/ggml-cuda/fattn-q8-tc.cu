@@ -7,6 +7,7 @@
 #include "fattn-q8-tc.cuh"
 #include "ggml-inkrel.h"
 
+#include <climits>
 #include <cstdlib>
 #include <cstdint>
 #include <cmath>
@@ -559,11 +560,23 @@ bool ggml_cuda_fattn_q8_tc_try(ggml_backend_cuda_context & ctx, ggml_tensor * ds
         return false;
     }
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
-    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || !ampere_mma_available(cc)) {
+    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || !ampere_mma_available(cc) || !cp_async_available(cc) ||
+            (size_t) FQ8_SMEM_B > ggml_cuda_info().devices[ctx.device].smpbo) {
         return false;
     }
     if (ggml_flash_attn_ext_get_lse(dst) != nullptr || ggml_flash_attn_ext_is_inkrel(dst)) {
         return false;
+    }
+    // Decline any extra sources (SJ-KVaRN body/desc, LSA means/blocks/recall, kv_rows/LSE) or extended op params.
+    for (int i = 5; i < GGML_MAX_SRC; ++i) {
+        if (dst->src[i] != nullptr) {
+            return false;
+        }
+    }
+    for (int i = 4; i < (int) (GGML_MAX_OP_PARAMS / sizeof(int32_t)); ++i) {
+        if (ggml_get_op_params_i32(dst, i) != 0) {
+            return false;
+        }
     }
     const ggml_tensor * Q    = dst->src[0];
     const ggml_tensor * K    = dst->src[1];
@@ -571,7 +584,10 @@ bool ggml_cuda_fattn_q8_tc_try(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     const ggml_tensor * mask = dst->src[3];
     const ggml_tensor * snk  = dst->src[4];
     if (!Q || !K || !V || !mask || dst->type != GGML_TYPE_F32 || Q->type != GGML_TYPE_F32 ||
-            mask->type != GGML_TYPE_F16 || (snk && snk->type != GGML_TYPE_F32)) {
+            mask->type != GGML_TYPE_F16) {
+        return false;
+    }
+    if (snk && (snk->type != GGML_TYPE_F32 || snk->nb[0] != sizeof(float) || snk->ne[0] != Q->ne[2])) {
         return false;
     }
     const bool is_q8 = K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0;
@@ -582,6 +598,16 @@ bool ggml_cuda_fattn_q8_tc_try(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     if (Q->ne[0] != FQ8_D || K->ne[0] != FQ8_D || V->ne[0] != FQ8_D) {
         return false;
     }
+    if (K->ne[1] < 1 || K->ne[1] > INT_MAX || K->ne[1] != V->ne[1] ||
+            K->ne[2] < 1 || K->ne[2] > 65535 || K->ne[2] != V->ne[2] ||
+            Q->ne[1] < 1 || Q->ne[1] > 32 ||
+            Q->ne[2] < 1 || Q->ne[2] > INT_MAX || Q->ne[2] % K->ne[2] != 0 ||
+            Q->ne[3] < 1 || Q->ne[3] > 65535 || K->ne[3] != Q->ne[3] || V->ne[3] != Q->ne[3]) {
+        return false;
+    }
+    if (dst->ne[0] != FQ8_D || dst->ne[1] != Q->ne[2] || dst->ne[2] != Q->ne[1] || dst->ne[3] != Q->ne[3]) {
+        return false;
+    }
     float scale, max_bias, softcap;
     memcpy(&scale,    (const float *) dst->op_params + 0, sizeof(float));
     memcpy(&max_bias, (const float *) dst->op_params + 1, sizeof(float));
@@ -589,21 +615,26 @@ bool ggml_cuda_fattn_q8_tc_try(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     if (max_bias != 0.0f) {
         return false;
     }
+    const int64_t g64 = Q->ne[2] / K->ne[2];
+    const int64_t R64 = g64 * Q->ne[1];
+    if (R64 < 1 || R64 > 32) {
+        return false;
+    }
     const int T    = (int) Q->ne[1];
     const int H    = (int) Q->ne[2];
     const int Hkv  = (int) K->ne[2];
     const int S    = (int) Q->ne[3];
-    const int g    = H / Hkv;
+    const int g    = (int) g64;
     const int n_kv = (int) K->ne[1];
-    const int R    = g * T;
-    if (R < 1 || R > 32 || H % Hkv != 0 || mask->ne[0] < n_kv || mask->ne[1] < T ||
+    const int R    = (int) R64;
+    if (mask->ne[0] < n_kv || mask->ne[1] < T || mask->ne[2] < 1 || mask->ne[3] < 1 ||
             H % mask->ne[2] != 0 || S % mask->ne[3] != 0) {
         return false;
     }
     if (!fq8_al(Q->data, Q->nb[1], Q->nb[2], Q->nb[3], 16) || Q->nb[0] != sizeof(float) ||
-            !fq8_al(K->data, K->nb[1], K->nb[2], K->nb[3], 8) ||
-            !fq8_al(V->data, V->nb[1], V->nb[2], V->nb[3], 8) ||
-            !fq8_al(dst->data, dst->nb[1], dst->nb[2], dst->nb[3], 16) ||
+            !fq8_al(K->data, K->nb[1], K->nb[2], K->nb[3], 8) || K->nb[0] != ggml_type_size(K->type) ||
+            !fq8_al(V->data, V->nb[1], V->nb[2], V->nb[3], 8) || V->nb[0] != ggml_type_size(V->type) ||
+            !fq8_al(dst->data, dst->nb[1], dst->nb[2], dst->nb[3], 16) || dst->nb[0] != sizeof(float) ||
             mask->nb[0] != sizeof(half)) {
         return false;
     }
