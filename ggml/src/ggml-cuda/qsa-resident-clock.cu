@@ -2,6 +2,7 @@
 #include "ggml-backend-impl.h"
 #include "../ggml-sjkvarn.h"
 #include "../ggml-lsa-recall.h"
+#include "ggml-h2d-budget.h"
 #include "sjkvarn-lowbits.cuh"
 #include "sjkvarn-seal.cuh"
 
@@ -2407,6 +2408,15 @@ void ggml_cuda_lsa_page_prepare(ggml_backend_cuda_context & ctx, const ggml_tens
     }
 }
 
+// HOSTKV08-INK (GGML_H2D_BUDGET_MIB, default off): the records of a copy-engine ahead copy the round's shared
+// host-to-device budget grants (ggml-h2d-budget.h); the list is cut to that many, the rest take the resolve's own copy
+static uint32_t lsa_ahead_budget(uint32_t records, size_t stride) {
+    if (records == 0 || stride == 0 || !ggml_h2d_budget_on()) {
+        return records;
+    }
+    return uint32_t(ggml_h2d_budget_take(GGML_H2D_CLASS_LSA_AHEAD, size_t(records)*stride, stride)/stride);
+}
+
 // GGML_CUDA_LSA_STAGE_AHEAD: queue the ahead copy of `next` (its last staged pick into its stage) on the side stream,
 // after everything queued on the compute stream so far; next's prepare joins it and applies it only if that prepare is
 // the device's very next one (ahead_seq + 1). from = issuing layer for the log (-1: graph begin).
@@ -2443,6 +2453,7 @@ static void lsa_ahead_issue(ggml_backend_cuda_context & ctx, qsa_clock_tensor * 
         }
         std::sort(applied + 1, applied + 1 + k);
         k = uint32_t(std::unique(applied + 1, applied + 1 + k) - (applied + 1));
+        k = lsa_ahead_budget(k, next->map.stride); // HOSTKV08-INK: no-op unless GGML_H2D_BUDGET_MIB is set
         applied[0] = int32_t(k);
         if (k == 0) {
             return;
@@ -2606,6 +2617,7 @@ static void lsa_ahead_g_issue(ggml_backend_cuda_context & ctx, qsa_clock_tensor 
     }
     std::sort(applied + 1, applied + 1 + k);
     k = uint32_t(std::unique(applied + 1, applied + 1 + k) - (applied + 1));
+    k = lsa_ahead_budget(k, e->map.stride); // HOSTKV08-INK: no-op unless GGML_H2D_BUDGET_MIB is set
     applied[0] = int32_t(k);
     if (k == 0) {
         return;

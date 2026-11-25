@@ -195,6 +195,8 @@ add_library(ggml-base
             ggml-alloc.c
             ggml-backend.cpp
             ggml-backend-meta.cpp
+            ../include/ggml-h2d-budget.h
+            ggml-h2d-budget.cpp
             ggml-opt.cpp
             ggml-threading.cpp
             ggml-threading.h

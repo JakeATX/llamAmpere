@@ -9,6 +9,7 @@
 
 #include "../ggml/src/ggml-backend-moe-cache.h"
 #include "ggml.h"
+#include "ggml-h2d-budget.h"
 #include "llama-arch.h"
 #include "llama-batch.h"
 #include "llama-ext.h"
@@ -11477,6 +11478,7 @@ ggml_status llama_context::graph_compute(ggml_cgraph * gf, bool batched, bool cp
     if (moe_cache) {
         moe_cache->og_prepare(); // fork (ONEGRAPH): no-op unless LLAMA_MOE_ONEGRAPH=1
     }
+    ggml_h2d_budget_round(); // HOSTKV08-INK: no-op unless GGML_H2D_BUDGET_MIB is set
 
     LLAMA_HOSTPROF_SCOPE(model.arch == LLM_ARCH_DFLASH ? "dft.compute_submit" : "tgt.compute_submit");
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);

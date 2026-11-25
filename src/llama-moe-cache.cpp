@@ -8,6 +8,7 @@
 #include "llama-model.h"
 #include "llama-moe-nvme.h"
 #include "llama-moe-onegraph.h"
+#include "ggml-h2d-budget.h"
 
 #include "ggml-cpp.h"
 
@@ -1142,6 +1143,7 @@ struct llama_moe_cache::impl {
         st.hits   += n_hit;
         st.misses += og_fills.size();
         st.bytes  += bytes;
+        ggml_h2d_budget_demand(bytes); // HOSTKV08-INK: no-op unless GGML_H2D_BUDGET_MIB is set
         return og_fills.empty() ? 0 : 1;
     }
 
@@ -1784,6 +1786,7 @@ struct llama_moe_cache::impl {
         st.misses += fills.size() + cpu.size();
         st.cpu    += cpu.size();
         st.bytes  += bytes;
+        ggml_h2d_budget_demand(bytes); // HOSTKV08-INK: no-op unless GGML_H2D_BUDGET_MIB is set
 
         // the next copy synchronizes the backend before it changes the slot map again
         ggml_backend_tensor_set_async(backend, dst, g.lru.slot_map[ci], 0, ggml_nbytes(l.slot_map));
@@ -1822,11 +1825,22 @@ struct llama_moe_cache::impl {
         };
         pf_fills.clear();
         pf_experts.clear();
+        // HOSTKV08-INK (GGML_H2D_BUDGET_MIB, default off): an expert is prefetched only while the round's shared
+        // host-to-device budget grants all its bytes (ggml-h2d-budget.h); asked before a victim slot is taken
+        size_t pf_expert_bytes = 0;
+        if (ggml_h2d_budget_on()) {
+            for (size_t ip = 0; ip < layers[nl].experts.size(); ++ip) {
+                pf_expert_bytes += g.banks[ip]->nb[2];
+            }
+        }
         for (int32_t e : pred) {
             if (slots[e] < g.n_slots) {
                 continue; // cached (a slot >= n_slots is empty or a zero slot of a CPU miss)
             }
             if ((int32_t) pf_fills.size() >= prefetch->budget()) {
+                break;
+            }
+            if (pf_expert_bytes > 0 && ggml_h2d_budget_take(GGML_H2D_CLASS_EXPERT_PREFETCH, pf_expert_bytes, pf_expert_bytes) == 0) {
                 break;
             }
             const int32_t s = lru.victim_keep(ci, keep);
@@ -2437,6 +2451,7 @@ struct llama_moe_cache::impl {
     }
 
     void log_stats() const {
+        ggml_h2d_budget_log(); // HOSTKV08-INK: one line when GGML_H2D_BUDGET_MIB is set
         auto log = [](const char * name, const stats & st) {
             const size_t n = st.hits + st.misses;
             if (n == 0) {
