@@ -999,13 +999,26 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
         const char * e = getenv("LLAMA_GDN_STATE_DST");
         return e != nullptr && atoi(e) != 0;
     }();
+    // writes through src[8]/src[9] are invisible to dependency analysis: turn off under concurrent streams or pipelining
+    static const bool cuda_graph_opt_on = [] {
+        const char * e = getenv("GGML_CUDA_GRAPH_OPT");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    const char * reorder_reason = cuda_graph_opt_on ? "concurrent CUDA streams (GGML_CUDA_GRAPH_OPT)" :
+        cparams.pipeline_parallel ? "pipeline parallelism (pipeline_parallel)" : nullptr;
+    const bool real_build = !model.no_alloc() && !is_reserve && gdn_state_dst != nullptr;
+    if (state_dst_on && reorder_reason != nullptr && real_build && !gdn_state_dst->guard_logged.exchange(true)) {
+        LLAMA_LOG_WARN("%s: [GDNSTATEDST] disabled: %s may reorder invisible src[8]/src[9] state writes, falling back to explicit state copy nodes\n",
+                __func__, reorder_reason);
+    }
     // the op must run where the cache rows live: a state dst on a host buffer (--no-kv-offload, or a layer left on the
     // CPU by partial offload) would make the scheduler hand a GPU op a copy of the rows, and the store would be lost
     // (and not split across cards: -sm tensor hands each card a slice of the rows, the op's srcs 8/9 are not split)
     const bool cache_on_gpu = cparams.offload_kqv && model.split_mode() != LLAMA_SPLIT_MODE_TENSOR &&
         ssm_states_all->buffer != nullptr && !ggml_backend_buffer_is_host(ssm_states_all->buffer) &&
         ckpt_all->buffer != nullptr && !ggml_backend_buffer_is_host(ckpt_all->buffer);
-    const bool state_dst = state_dst_on && cache_on_gpu && ssm_states_all->type == GGML_TYPE_F32 && ckpt_all->type == GGML_TYPE_F32 &&
+    const bool state_dst = state_dst_on && reorder_reason == nullptr && cache_on_gpu &&
+        ssm_states_all->type == GGML_TYPE_F32 && ckpt_all->type == GGML_TYPE_F32 &&
         ggml_row_size(ssm_states_all->type, hparams.n_embd_s(il)) == ssm_states_all->nb[1] &&
         ssm_states_all->nb[1] == ckpt_all->nb[1] && hparams.n_embd_s(il) == S_v * S_v * H_v;
 
@@ -1016,11 +1029,18 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
         ggml_tensor * ckpt_dst = ckpt_from_op ? ggml_view_2d(ctx0, ckpt_all, hparams.n_embd_s(il), n_seqs,
             ckpt_all->nb[1], (size_t) kv_head * state_row_bytes) : nullptr;
         ggml_gated_delta_net_set_state_dst(gdn_out, final_dst, ckpt_dst);
-        // one line per process, only when the state destinations are really handed to the op (the gates key on it)
-        static std::atomic<bool> state_dst_logged{false};
-        if (!state_dst_logged.exchange(true)) {
-            LLAMA_LOG_INFO("%s: [GDNSTATEDST] engaged: the gdn op stores the final state%s in the cache rows (LLAMA_GDN_STATE_DST=1), layer %d, n_seqs %d\n",
-                    __func__, ckpt_dst ? " and its checkpoint" : "", il, (int) n_seqs);
+        // log once per real context (never for no_alloc fit or reserve/sizing builds) and count engaged builds
+        if (real_build) {
+            if (!gdn_state_dst->logged.exchange(true)) {
+                LLAMA_LOG_INFO("%s: [GDNSTATEDST] engaged: the gdn op stores the final state%s in the cache rows (LLAMA_GDN_STATE_DST=1), layer %d, n_seqs %d\n",
+                        __func__, ckpt_dst ? " and its checkpoint" : "", il, (int) n_seqs);
+            }
+            if (!gdn_state_dst_counted) {
+                gdn_state_dst_counted = true;
+                gdn_state_dst->builds.fetch_add(1, std::memory_order_relaxed);
+                gdn_state_dst->builds_since_reset.fetch_add(1, std::memory_order_relaxed);
+            }
+            gdn_state_dst->nodes.fetch_add(1, std::memory_order_relaxed);
         }
         // the gdn writes the cache rows: keep it in the graph even though no node reads those blocks
         ggml_build_forward_expand(gf, gdn_out);

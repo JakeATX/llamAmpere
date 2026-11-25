@@ -18090,8 +18090,13 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
     stream_context.reset();
 
     // fork: weight decisions publish the layer masks before its first projection.
+    // [CPYNODE] GDN state_dst writes cache rows through src[8]/src[9], invisible to concurrent-stream dependency analysis.
     for (int i = 0; i < cgraph->n_nodes; ++i) {
-        if (ggml_cuda_moe_skipmass_supports(cgraph->nodes[i])) { return; }
+        const ggml_tensor * node = cgraph->nodes[i];
+        if (ggml_cuda_moe_skipmass_supports(node) ||
+                (node->op == GGML_OP_GATED_DELTA_NET && (node->src[8] != nullptr || node->src[9] != nullptr))) {
+            return;
+        }
     }
 
     if (!use_cuda_graph) {

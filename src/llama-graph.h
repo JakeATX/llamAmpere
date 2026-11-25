@@ -58,6 +58,15 @@ class llama_kv_cache_msa_context;
 class llama_kv_cache_dsv4_raw_context;
 class llama_kv_cache_dsv4_context;
 
+// [CPYNODE] per-context proof-of-engagement state for LLAMA_GDN_STATE_DST (owned by llama_context)
+struct llm_gdn_state_dst_stats {
+    std::atomic<bool>     logged{false};
+    std::atomic<bool>     guard_logged{false};
+    std::atomic<uint64_t> builds{0};
+    std::atomic<uint64_t> builds_since_reset{0};
+    std::atomic<uint64_t> nodes{0};
+};
+
 class llama_kv_cache_iswa_context;
 class llama_memory_recurrent_context;
 class llama_memory_hybrid_context;
@@ -1248,6 +1257,7 @@ struct llm_graph_params {
     bool is_reserve = false;
     const llm_b1_ffn * b1_ffn = nullptr;
     int b1_ffn_phase = 0; // 1: attention/router, 2: packed experts, 3: residual combine
+    llm_gdn_state_dst_stats * gdn_state_dst = nullptr;
 
 
     // return true if the "other" params would result in a graph with the same topology as with the current params
@@ -1566,6 +1576,7 @@ struct llm_graph_context {
     ggml_tensor * const b1_carry; // see llm_graph_params
     llama_ple_prefetch * const ple_pf; // see llm_graph_params
     const bool mtp_tok_row; // see llm_graph_params
+    llm_gdn_state_dst_stats * const gdn_state_dst; // see llm_graph_params
 
     // [#81] logits of the compact draft head for `cur` [n_embd, n], [n_sel, n]: plain mul_mat on the activation the
     // head consumes (EXL3: x_rot = H128(suh * cur), the fused kernel's input glue built from generic ops)
@@ -1657,6 +1668,7 @@ struct llm_graph_context {
     mutable ggml_tensor * moe_onechain_cold = nullptr; // F32 [1, n_expert_used, n_tokens]: 1 = regular route, 0 = bank route
     mutable ggml_tensor * sj_kvarn_mask_src = nullptr;
     mutable std::vector<ggml_tensor *> sj_kvarn_mask_s;
+    mutable bool gdn_state_dst_counted = false; // count at most one engaged build per graph context
 
     llm_graph_context(const llm_graph_params & params);
     virtual ~llm_graph_context() = default;

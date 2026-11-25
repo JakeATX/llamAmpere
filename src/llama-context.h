@@ -320,6 +320,7 @@ struct llama_context {
 
     llama_perf_context_data perf_get_data() const;
     void perf_reset();
+    void perf_print_gdn_state_dst(const char * fn) const;
 
     llama_memory_breakdown memory_breakdown() const;
 
@@ -600,6 +601,9 @@ private:
     };
 
     draft_vocab_info draft_vocab;
+
+    // [CPYNODE] per-context engagement state and build counts for LLAMA_GDN_STATE_DST
+    mutable llm_gdn_state_dst_stats gdn_state_dst_stats;
 
     // [#69] sampled MTP chain inputs: the packed sampling params, then one uniform per chain step
     std::vector<float> dspark_noise; // INKSPEC: fixed capacity, so the graph input pointer stays valid
