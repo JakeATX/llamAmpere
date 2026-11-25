@@ -1305,6 +1305,8 @@ static void i8qk_launch_attn(const ggml_tensor * dst, const char * Qp, const int
     CUDA_CHECK(cudaGetLastError());
 }
 
+#include "fattn-i8qk-pp.cuh" // [#210] GGML_CUDA_FA_I8QK_PP (opt-in)
+
 template <int D>
 static void ggml_cuda_flash_attn_ext_i8qk_impl(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const int first,
                                                const int heads, void * ws_k, half * ws_v) {
@@ -1506,7 +1508,18 @@ static void ggml_cuda_flash_attn_ext_i8qk_impl(ggml_backend_cuda_context & ctx, 
         else        { if (kbf) { I8QK_LAUNCH(true, NS, false, true); } else { I8QK_LAUNCH(true, NS, false, false); } }
     // Q2L and KBLK=n run on the PV16 kernel only (the modes switch PV16 on)
     constexpr int NH = D/128;
-    if (ns == 1) {
+    // [#210] opt-in ping-pong kernel (GGML_CUDA_FA_I8QK_PP=1); false = out of its scope or not built in
+#define I8QK_PP(PV16, NS) i8qk_pp_try_launch<D, PV16, NS>(dst, Qp, Kq, ksc.ptr, Vp, v_nb1, v_nb2, flags_ptr, n_qtiles, \
+        n_ktiles, dstp, sinksp, lsep, lse_s_q, head0, heads, gqa, n_q, n_kv, n_kv_pad, scale_log2, kmean_attn, stream)
+    bool pp = false;
+    if (ggml_cuda_fattn_i8qk_pp() && !md.q2l && !kbf) {
+        pp = ns == 1 ? (md.pv16 ? I8QK_PP(true, 1)  : I8QK_PP(false, 1))
+                     : (md.pv16 ? I8QK_PP(true, NH) : I8QK_PP(false, NH));
+    }
+#undef I8QK_PP
+    if (pp) {
+        // launched above
+    } else if (ns == 1) {
         if (md.pv16) { I8QK_LAUNCH_PV16(1) } else { I8QK_LAUNCH(false, 1, false, false); }
     } else {
         if (md.pv16) { I8QK_LAUNCH_PV16(NH) } else { I8QK_LAUNCH(false, NH, false, false); }
