@@ -3558,6 +3558,11 @@ private:
         if (prompt_cache && params_base.cache_evict_value) {
             prompt_cache->evict_value = true;
             SRV_INF("%s", "prompt cache: --cache-evict value\n");
+            const char * ep = getenv("LLAMA_SERVER_CACHE_EVICT_PENDING");
+            prompt_cache->evict_pending = ep && atoi(ep) != 0;
+            if (prompt_cache->evict_pending) {
+                SRV_INF("%s", "prompt cache: value eviction protects the entry the pending request loads (LLAMA_SERVER_CACHE_EVICT_PENDING=1)\n");
+            }
         }
         if (prompt_cache && params_base.cache_admission) {
             prompt_cache->admit = [this](const server_prompt_cache_state & state, int32_t id_slot, common_speculative * slot_spec) {
@@ -4109,7 +4114,12 @@ private:
 
                 const int64_t t_start = ggml_time_us();
 
+                if (prompt_cache->evict_pending) {
+                    prompt_cache->pending_tokens = &task.tokens;
+                    prompt_cache->pending_base   = &ret->prompt.tokens;
+                }
                 const auto * saved = ret->prompt_save(*prompt_cache, true);
+                prompt_cache->pending_tokens = prompt_cache->pending_base = nullptr;
 
                 if (!ret->prompt_load(*prompt_cache, task.tokens)) {
                     ret->prompt_clear();

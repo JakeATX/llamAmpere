@@ -2473,6 +2473,24 @@ std::list<server_prompt_cache_state>::iterator server_prompt_cache::pick_evict(i
     if (evict_value && states.size() > 1) {
         // --cache-evict value: least prompt tokens saved per resident byte first; the newest entry in the list
         // goes last (while a save makes room that is the previous save, the new entry is not in the list yet)
+        // the RAM entry the pending load would pick (load()'s RAM rule without the --slot-ctx cap: protecting one more
+        // entry than load() takes is harmless)
+        auto it_pending = states.end();
+        if (evict_pending && pending_tokens && pending_base && pending_tokens->size() > 0) {
+            const int lcp_base = pending_base->get_common_prefix(*pending_tokens);
+            float f_keep_best = pending_base->size() > 0 ? float(lcp_base) / pending_base->size() : -1.0f;
+            float f_sim_best  = float(lcp_base) / pending_tokens->size();
+            for (auto cur = states.begin(); cur != states.end(); ++cur) {
+                const int   lcp    = cur->prompt.tokens.get_common_prefix(*pending_tokens);
+                const float f_keep = cur->prompt.tokens.size() > 0 ? float(lcp) / cur->prompt.tokens.size() : 0.0f;
+                const float f_sim  = float(lcp) / pending_tokens->size();
+                if (f_keep >= 0.25f && f_keep_best < f_keep && f_sim_best < f_sim) {
+                    f_keep_best = f_keep;
+                    f_sim_best  = f_sim;
+                    it_pending  = cur;
+                }
+            }
+        }
         std::vector<pc_evict::evict_item> items;
         items.reserve(states.size());
         uint64_t age = states.size();
@@ -2480,11 +2498,15 @@ std::list<server_prompt_cache_state>::iterator server_prompt_cache::pick_evict(i
             pc_evict::evict_item item;
             item.recompute = (double) cur->prompt.n_tokens();
             item.bytes     = cur->size();
-            item.in_use    = std::next(cur) == states.end();
+            item.in_use    = std::next(cur) == states.end() || cur == it_pending;
             item.age       = age--;
             items.push_back(item);
         }
         const int64_t pick = pc_evict::evict_pick(items);
+        if (it_pending != states.end()) {
+            SRV_INF(" - cache evict pending ENGAGED: the entry the pending request loads (%d tokens) is protected%s\n",
+                    (int) it_pending->prompt.n_tokens(), pick >= 0 && items[pick].in_use ? "; nothing else left, picked as a last resort" : "");
+        }
         if (pick >= 0 && (size_t) pick < items.size()) {
             std::advance(it, pick);
             if (pick_idx) {

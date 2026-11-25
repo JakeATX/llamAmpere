@@ -776,6 +776,12 @@ struct server_prompt_cache {
     bool fit_ram = false;
     bool   evict_value   = false; // --cache-evict value, see evict_front()
     size_t n_evict_value = 0;     // entries evicted by value so far
+    // BC-65 LLAMA_SERVER_CACHE_EVICT_PENDING=1 (default off; only with evict_value): while pending_tokens is set (the save
+    // right before a load), the RAM entry load() would restore for those tokens over pending_base (the slot's prompt) is
+    // protected from value eviction, as the newest entry is
+    bool evict_pending = false;
+    const server_tokens * pending_tokens = nullptr;
+    const server_tokens * pending_base   = nullptr;
     // text for the "removing ..." log lines: unchanged with lru, in value mode the entry picked by value is logged with its own size
     const char * evict_label() const { return evict_value && states.size() > 1 ? "entry picked by value" : "oldest entry"; }
     std::function<uint64_t()> available_ram;
