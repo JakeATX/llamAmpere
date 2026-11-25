@@ -2,9 +2,11 @@
 """Split the expert tensors of MoE layers into a hot and a cold bank (EXPMIX, llama-expmix.h).
 
 The banks keep the type of the source tensor; the bytes of each expert are copied unchanged, so a split file runs the
-same experts (identity gate). A bank of another type comes from quantizing that bank on its own (not done here).
+same experts (identity gate). --hot-from takes the hot bank (and its scales) from another file of the same model, e.g.
+a quant of another type, so the two banks have two types (the equal-bytes KLD gate).
 
-  expmix-split.py IN.gguf OUT.gguf (--hot HOT.json | --hot-first N) [--layers 6,7,...] [--min-free-gib 120]
+  expmix-split.py IN.gguf OUT.gguf (--hot HOT.json | --hot-first N) [--layers 6,7,...] [--hot-from HOT.gguf]
+                  [--min-free-gib 120]
 
 HOT.json: {"<layer>": [expert ids], ...}; --hot-first N: experts 0..N-1 of every split layer are hot.
 Per split layer L the output has blk.L.ffn_gate_up_exps_{hot,cold}.weight, blk.L.ffn_down_exps_{hot,cold}.weight,
@@ -27,6 +29,7 @@ def main():
     ap.add_argument('src'); ap.add_argument('dst')
     ap.add_argument('--hot'); ap.add_argument('--hot-first', type=int)
     ap.add_argument('--layers', default='')
+    ap.add_argument('--hot-from', default='')
     ap.add_argument('--min-free-gib', type=float, default=120.0)
     a = ap.parse_args()
     if (a.hot is None) == (a.hot_first is None):
@@ -35,6 +38,7 @@ def main():
     r = gguf.GGUFReader(a.src)
     arch = bytes(r.fields['general.architecture'].parts[r.fields['general.architecture'].data[0]]).decode()
     T = {t.name: t for t in r.tensors}
+    H = {t.name: t for t in gguf.GGUFReader(a.hot_from).tensors} if a.hot_from else T
     have = sorted({int(m.group(1)) for n in T for m in [re.match(r'blk\.(\d+)\.ffn_down_exps\.weight$', n)] if m})
     layers = [int(x) for x in a.layers.split(',') if x] or have
     hot_json = json.loads(Path(a.hot).read_text()) if a.hot else None
@@ -68,7 +72,10 @@ def main():
         if m and int(m.group(1)) in split and m.group(2) in PARTS:
             L = int(m.group(1)); hot, cold, _ = split[L]
             for side, idx in (('hot', hot), ('cold', cold)):
-                out.append((f'blk.{L}.{m.group(2)}_{side}.{m.group(3)}', t, idx, t.tensor_type))
+                src = H.get(t.name) if side == 'hot' else t
+                if src is None or [int(x) for x in src.shape] != [int(x) for x in t.shape]:
+                    sys.exit(f'{t.name}: missing or of another shape in --hot-from')
+                out.append((f'blk.{L}.{m.group(2)}_{side}.{m.group(3)}', src, idx, src.tensor_type))
         else:
             out.append((t.name, t, None, t.tensor_type))
     maps = {}
