@@ -189,6 +189,7 @@ target_include_directories(test-sjkvarn-attn PRIVATE ${PROJECT_SOURCE_DIR}/ggml/
 llama_build_and_test(test-sjkvarn-fused-rot.cpp LABEL "turbo")
 llama_build_and_test(test-sjkvarn-state.cpp LABEL "turbo")
 target_include_directories(test-sjkvarn-state PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+llama_build_and_test(test-verify-ragged.cpp)
 llama_build_and_test(test-sjkvarn-split.cpp LABEL "turbo")
 target_include_directories(test-sjkvarn-split PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
 llama_build_and_test(test-sjkvarn-fill.cpp LABEL "turbo")

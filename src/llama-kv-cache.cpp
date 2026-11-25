@@ -2579,14 +2579,17 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
         }
     }
 
-    uint32_t n_tokens = ubatch.n_tokens;
-    uint32_t n_seqs   = 1;
+    uint32_t n_tps  = ubatch.n_tokens;
+    uint32_t n_seqs = 1;
+
+    // LLAMA_VERIFY_RAGGED: per-stream row counts (a one-stream cache takes the ragged ubatch as one run, as any multi-seq ubatch)
+    const bool ragged = n_stream > 1 && ubatch.is_ragged();
 
     if (n_stream > 1) {
-        GGML_ASSERT(n_tokens % ubatch.n_seqs_unq == 0);
+        GGML_ASSERT(ragged || n_tps % ubatch.n_seqs_unq == 0);
 
-        n_seqs   = ubatch.n_seqs_unq;
-        n_tokens = n_tokens / n_seqs;
+        n_seqs = ubatch.n_seqs_unq;
+        n_tps  = n_tps / n_seqs;
     }
 
     slot_info res = {
@@ -2597,13 +2600,20 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
     };
 
     res.resize(n_seqs);
+    res.ragged = ragged;
 
+    uint32_t i_next = 0; // ragged: first ubatch row of stream s
     for (uint32_t s = 0; s < n_seqs; ++s) {
         const auto seq_id = ubatch.seq_id_unq[s];
 
+        // rows of this stream and its first row in the ubatch (equal: n_tps rows at s*n_tps)
+        const uint32_t n_tokens = ragged ? ubatch.data->seq_rows[s] : n_tps;
+        const uint32_t i0       = ragged ? i_next : s*n_tps;
+        i_next += n_tokens;
+
         if (n_stream > 1) {
-            GGML_ASSERT(ubatch.n_seq_id[s*n_tokens]    == 1);
-            GGML_ASSERT(ubatch.seq_id  [s*n_tokens][0] == seq_id);
+            GGML_ASSERT(ubatch.n_seq_id[i0]    == 1);
+            GGML_ASSERT(ubatch.seq_id  [i0][0] == seq_id);
         }
 
         res.s0 = std::min<uint32_t>(res.s0, seq_to_stream[seq_id]);
@@ -2622,7 +2632,7 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
             llama_pos p_prev    = cells.seq_pos_max(seq_id); // -1 for an empty sequence
             bool      prev_embd = c_next > 0 && ubatch.is_pos_2d() && cells.ext_get(c_next - 1).tok == LLAMA_TOKEN_NULL;
             for (uint32_t ii = 0; ii < n_tokens; ++ii) {
-                const uint32_t  i    = s*n_tokens + ii;
+                const uint32_t  i    = i0 + ii;
                 const llama_pos pos  = ubatch.pos[i];
                 const uint32_t  idx  = c_next + ii;
                 const bool      embd = !ubatch.token || (ubatch.is_mixed() && ubatch.type[i]);
@@ -2762,11 +2772,13 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
         seq_pos_max_rm[s] = -1;
     }
 
-    assert(ubatch.n_tokens == sinfo.n_stream()*sinfo.size());
+    assert(ubatch.n_tokens == sinfo.n_tokens());
 
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
-        for (uint32_t ii = 0; ii < sinfo.size(); ++ii) {
-            const uint32_t i = s*sinfo.size() + ii;
+        const uint32_t n_s = sinfo.size_s(s); // LLAMA_VERIFY_RAGGED: rows of this stream, from ubatch row i0
+        const uint32_t i0  = sinfo.off_s(s);
+        for (uint32_t ii = 0; ii < n_s; ++ii) {
+            const uint32_t i = i0 + ii;
 
             auto & cells = v_cells[sinfo.strm[s]];
 
@@ -2846,7 +2858,7 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
     if (sj_kvarn.enabled()) {
         for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
             const uint32_t strm = sinfo.strm[s];
-            const uint32_t nt   = sinfo.size(); // tokens of this stream (a multi-stream ubatch is stream-major)
+            const uint32_t nt   = sinfo.size_s(s); // tokens of this stream (a multi-stream ubatch is stream-major)
             auto & st = sj_kvarn_st[strm];
 
             // ring rows and sealed records are addressed by cell: the ubatch fills the cells after the last one (find_slot)
@@ -3471,7 +3483,7 @@ uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
 
     // pad the n_kv value so that the graph remains constant across batches and can be reused
     // note: this also helps some backends with performance (f.ex https://github.com/ggml-org/llama.cpp/pull/16812#issuecomment-3455112220)
-    const uint32_t n_tps = sinfo.empty() ? 0u : (uint32_t) sinfo.size();
+    const uint32_t n_tps = sinfo.empty() ? 0u : (uint32_t) sinfo.size_max();
     uint32_t max_pad = 256u;
     uint32_t max_used = 0u;
 
@@ -3946,7 +3958,7 @@ std::vector<ggml_tensor *> llama_kv_cache::get_v_rot() const {
 
 void llama_kv_cache::set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const {
     const uint32_t n_tokens = ubatch->n_tokens;
-    GGML_ASSERT(n_tokens == (int64_t) sinfo.size()*sinfo.n_stream());
+    GGML_ASSERT(n_tokens == (int64_t) sinfo.n_tokens());
 
     GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
     int64_t * data = (int64_t *) dst->data;
@@ -3960,8 +3972,9 @@ void llama_kv_cache::set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ub
         }
         for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
             const int64_t offs = (int64_t) sinfo.strm[s]*sj_kvarn_kv_rows;
-            for (uint32_t i = 0; i < sinfo.size(); ++i) {
-                const uint32_t j = s*sinfo.size() + i;
+            const uint32_t n_s = sinfo.size_s(s), i0 = sinfo.off_s(s); // LLAMA_VERIFY_RAGGED: per-stream rows
+            for (uint32_t i = 0; i < n_s; ++i) {
+                const uint32_t j = i0 + i;
                 data[j] = offs + sj_kvarn_ring_row(sinfo.idxs[s][i]);
             }
         }
@@ -3970,9 +3983,10 @@ void llama_kv_cache::set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ub
 
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
         const int64_t offs = sinfo.strm[s]*get_size();
+        const uint32_t n_s = sinfo.size_s(s), i0 = sinfo.off_s(s);
 
-        for (uint32_t i = 0; i < sinfo.size(); ++i) {
-            data[s*sinfo.size() + i] = offs + sinfo.idxs[s][i];
+        for (uint32_t i = 0; i < n_s; ++i) {
+            data[i0 + i] = offs + sinfo.idxs[s][i];
         }
     }
 
@@ -3986,7 +4000,7 @@ void llama_kv_cache::set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ub
 
 void llama_kv_cache::set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const {
     const uint32_t n_tokens = ubatch->n_tokens;
-    GGML_ASSERT(n_tokens == (int64_t) sinfo.size()*sinfo.n_stream());
+    GGML_ASSERT(n_tokens == (int64_t) sinfo.n_tokens());
 
     GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
     int64_t * data = (int64_t *) dst->data;
@@ -4000,8 +4014,9 @@ void llama_kv_cache::set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ub
         }
         for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
             const int64_t offs = (int64_t) sinfo.strm[s]*sj_kvarn_kv_rows;
-            for (uint32_t i = 0; i < sinfo.size(); ++i) {
-                const uint32_t j = s*sinfo.size() + i;
+            const uint32_t n_s = sinfo.size_s(s), i0 = sinfo.off_s(s); // LLAMA_VERIFY_RAGGED: per-stream rows
+            for (uint32_t i = 0; i < n_s; ++i) {
+                const uint32_t j = i0 + i;
                 data[j] = offs + sj_kvarn_ring_row(sinfo.idxs[s][i]);
             }
         }
@@ -4011,9 +4026,10 @@ void llama_kv_cache::set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ub
     if (!v_trans) {
         for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
             const int64_t offs = sinfo.strm[s]*get_size();
+            const uint32_t n_s = sinfo.size_s(s), i0 = sinfo.off_s(s);
 
-            for (uint32_t i = 0; i < sinfo.size(); ++i) {
-                data[s*sinfo.size() + i] = offs + sinfo.idxs[s][i];
+            for (uint32_t i = 0; i < n_s; ++i) {
+                data[i0 + i] = offs + sinfo.idxs[s][i];
             }
         }
     } else {
@@ -4025,9 +4041,10 @@ void llama_kv_cache::set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ub
         for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
             const int64_t offs = sinfo.strm[s]*kv_size*n_embd_v_gqa;
 
-            for (uint32_t i = 0; i < sinfo.size(); ++i) {
+            const uint32_t n_s = sinfo.size_s(s), i0 = sinfo.off_s(s);
+            for (uint32_t i = 0; i < n_s; ++i) {
                 for (uint32_t j = 0; j < n_embd_v_gqa; ++j) {
-                    data[s*sinfo.size()*n_embd_v_gqa + i*n_embd_v_gqa + j] = offs + j*kv_size + sinfo.idxs[s][i];
+                    data[i0*n_embd_v_gqa + i*n_embd_v_gqa + j] = offs + j*kv_size + sinfo.idxs[s][i];
                 }
             }
         }
@@ -5385,7 +5402,7 @@ void llama_kv_cache::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * u
 
         // fork: pack the common sequence-prefix mask without an intermediate F16 allocation.
         if (dst->ne[3] == 1 && causal_attn && swa_type == LLAMA_SWA_TYPE_NONE && !hparams.use_alibi && !block_uniform &&
-                n_tokens > 0 && !ubatch->is_pos_2d() && kq_mask_fast_enabled()) {
+                n_tokens > 0 && !ubatch->is_pos_2d() && kq_mask_fast_enabled() && !ubatch->is_ragged()) {
             const llama_seq_id seq_id = ubatch->seq_id[0][0];
             const auto & cells = v_cells.at(seq_to_stream[seq_id]);
             bool ok = n_kv <= (int64_t) cells.size();
@@ -5481,6 +5498,11 @@ void llama_kv_cache::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * u
 
     GGML_ASSERT(n_tokens%n_stream == 0);
 
+    // LLAMA_VERIFY_RAGGED: one mask [n_kv, n_tokens, 1, 1], rows stream-major; the fill below masks every row against
+    // its own sequence's stream (v_cells[seq_to_stream[seq]]), so one run over all rows is the per-stream fill
+    const bool ragged = ubatch->is_ragged() && this->n_stream > 1;
+    GGML_ASSERT(!ragged || (n_stream == 1 && rows == nullptr));
+
     // n_tps == n_tokens_per_stream
     const int64_t n_tps = n_tokens/n_stream;
 
@@ -5511,7 +5533,7 @@ void llama_kv_cache::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * u
     };
 
     if (n_stream == 1 && causal_attn && swa_type == LLAMA_SWA_TYPE_NONE && !hparams.use_alibi && n_tokens > 0 &&
-            rows == nullptr && !block_uniform && kq_mask_fast_enabled()) {
+            rows == nullptr && !block_uniform && kq_mask_fast_enabled() && !ragged) {
         const llama_seq_id seq_id = ubatch->seq_id[0][0];
         const auto & cells = v_cells.at(seq_to_stream[seq_id]);
         bool ok = n_kv <= (int64_t) cells.size();
@@ -8363,7 +8385,7 @@ std::vector<uint32_t> llama_kv_cache_context::get_sj_kvarn_n_kv_streams() const 
         return res;
     }
     const auto & sinfo = sinfos[i_cur];
-    const uint32_t n_tps = ubatches.empty() || sinfo.empty() ? 0u : (uint32_t) sinfo.size();
+    const uint32_t n_tps = ubatches.empty() || sinfo.empty() ? 0u : (uint32_t) sinfo.size_max();
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
         // the graph-reserve context (n_kv = kv size) attends the whole stream
         res.push_back(ubatches.empty() ? n_kv : std::min<uint32_t>(n_kv, kv->get_sj_kvarn_n_kv_stream(sinfo.strm[s], n_tps)));

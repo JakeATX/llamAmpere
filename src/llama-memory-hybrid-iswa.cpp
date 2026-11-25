@@ -1,4 +1,5 @@
 #include "llama-memory-hybrid-iswa.h"
+#include "llama-verify-ragged.h"
 #include "llama-io.h"
 
 #include "llama-impl.h"
@@ -97,6 +98,8 @@ llama_memory_context_ptr llama_memory_hybrid_iswa::init_batch(llama_batch_allocr
         // follow the recurrent pattern for creating the ubatch splits
         std::vector<llama_ubatch> ubatches;
 
+        // LLAMA_VERIFY_RAGGED: unequal verify widths of several streams in one ubatch (rows max 0 = off)
+        balloc.set_split_ragged(mem_attn->get_base()->get_n_stream() == 1 ? 0 : llama_verify_ragged_rows_max(), LLAMA_VERIFY_RAGGED_TOTAL_MAX);
         while (true) {
             llama_ubatch ubatch;
 
@@ -124,6 +127,7 @@ llama_memory_context_ptr llama_memory_hybrid_iswa::init_batch(llama_batch_allocr
 
             ubatches.push_back(std::move(ubatch)); // NOLINT
         }
+        balloc.set_split_ragged(0, 0);
 
         if (balloc.get_n_used() < balloc.get_n_tokens()) {
             // failed to find a suitable split
