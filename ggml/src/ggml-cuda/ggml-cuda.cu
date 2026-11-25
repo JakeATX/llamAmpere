@@ -18720,13 +18720,16 @@ static ggml_backend_t ggml_backend_cuda_device_init_backend(ggml_backend_dev_t d
     // "stream_priority=low": the new instance's main stream is created at the lowest stream priority (llama: the
     // LLAMA_GDN_FOLD_AHEAD=1 fold backend). On current drivers that equals the default priority, so the stream only
     // yields to streams created above it (e.g. the MoE prefetch main stream). Any other params: unchanged behaviour.
-    if (backend != nullptr && params != nullptr && strstr(params, "stream_priority=low") != nullptr) {
+    // "stream_priority=high": the same at the highest priority (llama: LLAMA_SPEC_DRAFT_PRIO=high drafter contexts).
+    const bool prio_low  = params != nullptr && strstr(params, "stream_priority=low")  != nullptr;
+    const bool prio_high = params != nullptr && strstr(params, "stream_priority=high") != nullptr;
+    if (backend != nullptr && (prio_low || prio_high)) {
         ggml_backend_cuda_context * cctx = (ggml_backend_cuda_context *) backend->context;
         if (cctx->streams[ctx->device][0] == nullptr) {
             ggml_cuda_set_device(ctx->device);
             int least = 0, greatest = 0;
             CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&least, &greatest));
-            CUDA_CHECK(cudaStreamCreateWithPriority(&cctx->streams[ctx->device][0], cudaStreamNonBlocking, least));
+            CUDA_CHECK(cudaStreamCreateWithPriority(&cctx->streams[ctx->device][0], cudaStreamNonBlocking, prio_high ? greatest : least));
         }
     }
     return backend;

@@ -1110,9 +1110,23 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
     }
 
     if (!hparams.vocab_only) {
+        // [FOLDAHEAD] LLAMA_SPEC_DRAFT_PRIO=high (default off): a drafter context (MTP head context, DSpine / EAGLE3
+        // drafter) creates its GPU main streams at the highest stream priority, so its kernels go ahead of the
+        // LLAMA_GDN_FOLD_AHEAD=1 fold (lowest priority) and of the default-priority streams. Unset: nullptr params.
+        static const bool draft_prio_high = [] {
+            const char * e = getenv("LLAMA_SPEC_DRAFT_PRIO");
+            return e != nullptr && strcmp(e, "high") == 0;
+        }();
+        const bool is_drafter = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP ||
+                model.arch == LLM_ARCH_DFLASH || model.arch == LLM_ARCH_EAGLE3;
+        const char * gpu_params = draft_prio_high && is_drafter ? "stream_priority=high" : nullptr;
+        if (gpu_params) {
+            LLAMA_LOG_WARN("%s: LLAMA_SPEC_DRAFT_PRIO=high: drafter context GPU streams at the highest priority\n", __func__);
+        }
         // GPU backends
         for (const auto & dev : model.devices) {
-            ggml_backend_t backend = ggml_backend_dev_init(dev.dev, nullptr);
+            ggml_backend_t backend = ggml_backend_dev_init(dev.dev,
+                    ggml_backend_dev_type(dev.dev) == GGML_BACKEND_DEVICE_TYPE_GPU ? gpu_params : nullptr);
             if (backend == nullptr) {
                 throw std::runtime_error(format("failed to initialize %s backend", ggml_backend_dev_name(dev.dev)));
             }
@@ -13258,6 +13272,23 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
             !(ink_headloan && ink_headloan->is_lent())) {
         ggml_backend_buffer_type_t dbuft = ggml_backend_dev_buffer_type(model.dev_output());
         ret[dbuft].model += ink_headloan ? ink_headloan->bytes() : ggml_backend_buft_get_alloc_size(dbuft, model.output);
+    }
+    // [FOLDAHEAD] LLAMA_GDN_FOLD_AHEAD=1: the fold graph's buffer (live size once allocated, else the worst case) plus a
+    // fixed allowance for the extra backend instance (its stream and pool scratch; 32 MiB, an ESTIMATE: the gate's
+    // VRAM peak is the check)
+    if (memory && llama_memory_recurrent::fold_ahead_enabled() && model.split_mode() != LLAMA_SPLIT_MODE_TENSOR) {
+        if (const llama_memory_recurrent * mr = llama_fold_mem_recr(memory.get()); mr && mr->gdn_replay) {
+            auto [fbuft, fbytes] = mr->fold_ahead_bytes(cparams.n_seq_max);
+            if (fbuft == nullptr && !model.devices.empty()) {
+                fbuft = ggml_backend_dev_buffer_type(model.devices[0].dev);
+            }
+            if (gdn_fold.galloc) {
+                fbytes = std::max(fbytes, ggml_gallocr_get_buffer_size(gdn_fold.galloc, 0));
+            }
+            if (fbuft) {
+                ret[fbuft].compute += fbytes + (size_t) 32 * 1024 * 1024;
+            }
+        }
     }
     if (mtp_hidden.buf) {
         ret[ggml_backend_buffer_get_type(mtp_hidden.buf.get())].context += ggml_backend_buffer_get_size(mtp_hidden.buf.get());

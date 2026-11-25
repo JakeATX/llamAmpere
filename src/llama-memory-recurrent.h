@@ -208,6 +208,10 @@ public:
     // host bookkeeping once the fold graph is launched: ckpt_span = replay_len (no accepted slot left to replay;
     // the conv history keeps its pending rollback, s_stale stays so the base is still read from the checkpoint)
     void fold_ahead_commit(const std::vector<llama_seq_id> & seqs);
+    // [FOLDAHEAD] fit: worst-case bytes of one fold graph's intermediates (all n_seqs seqs with a full ring of
+    // accepted slots, one layer's chains live at once, no reuse inside a chain) and the buffer type they live in;
+    // {nullptr, 0} when fold-ahead cannot run on this memory (buffer type nullptr with bytes > 0 before allocation)
+    std::pair<ggml_backend_buffer_type_t, size_t> fold_ahead_bytes(uint32_t n_seqs) const;
 
     // [TAG_GDN_REPLAY_SPLIT] the replay subtree of a ubatch is built from one (replay_len,
     // ckpt_span, s_stale) -- see llama_memory_recurrent_context::get_replay_len() -- so seqs that

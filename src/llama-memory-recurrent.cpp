@@ -795,6 +795,31 @@ std::vector<llama_seq_id> llama_memory_recurrent::fold_ahead_build(ggml_context 
     return out;
 }
 
+std::pair<ggml_backend_buffer_type_t, size_t> llama_memory_recurrent::fold_ahead_bytes(uint32_t n_seqs) const {
+    if (!fold_ahead_enabled() || !gdn_replay || n_rs_seq == 0 || hparams.wkv_head_size != 0 || hparams.n_embd_head_kda != 0 ||
+            hparams.n_embd_head_la != 0 || hparams.mix_enabled || hparams.ssm_d_state == 0) {
+        return {nullptr, 0};
+    }
+    const int64_t S_v = hparams.ssm_d_state;
+    const int64_t m   = n_rs_seq;
+    ggml_backend_buffer_type_t buft = nullptr;
+    size_t worst = 0;
+    for (size_t il = 0; il < s_ckpt_l.size(); ++il) {
+        if (s_ckpt_l[il] == nullptr) {
+            continue;
+        }
+        if (buft == nullptr && s_ckpt_l[il]->buffer != nullptr) {
+            buft = ggml_backend_buffer_get_type(s_ckpt_l[il]->buffer);
+        }
+        const int64_t H_v = hparams.n_embd_s((uint32_t) il) / (S_v * S_v);
+        // q, k, v [S_v, H_v, m]; g, beta [1, H_v, m]; op output = attention [S_v, H_v, m] + state [S_v, S_v, H_v]
+        const int64_t f = 3 * S_v * H_v * m + 2 * H_v * m + S_v * H_v * m + S_v * S_v * H_v;
+        // 6 tensors per chain, each padded to the allocator alignment
+        worst = std::max(worst, (size_t) n_seqs * ((size_t) f * sizeof(float) + 6 * 512));
+    }
+    return {buft, worst}; // buft nullptr in the fit dry run (rows not allocated yet): the caller picks the device
+}
+
 void llama_memory_recurrent::fold_ahead_commit(const std::vector<llama_seq_id> & seqs) {
     for (const llama_seq_id seq : seqs) {
         ckpt_span[seq] = replay_len[seq];
