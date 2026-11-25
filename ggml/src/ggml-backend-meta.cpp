@@ -2518,6 +2518,23 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                     }
                 }
 
+                // [INKTSPLIT] LLAMA_INK_TSPLIT=1 (default off): decode / verify widths sum the weighted experts with
+                // PERMUTE -> CONT -> SUM_ROWS, which is linear in the partial node, so the reduce moves behind the sum:
+                // [n_embd, n_tokens] on the wire instead of [n_embd, n_expert_used, n_tokens]. Flag-held because it
+                // changes the order of the cross-card sum for every MoE architecture (the prompt-width view/add tree
+                // below already does the same).
+                static const bool delay_sum_rows = [] { const char * e = getenv("LLAMA_INK_TSPLIT"); return e && atoi(e) != 0; }();
+                if (delay_sum_rows && n_used == 1 && id + 3 < cgraph->n_nodes) {
+                    const ggml_tensor * perm = cgraph->nodes[id+1];
+                    const ggml_tensor * cont = cgraph->nodes[id+2];
+                    const ggml_tensor * sum  = cgraph->nodes[id+3];
+                    if (perm->op == GGML_OP_PERMUTE  && perm->src[0] == node && ggml_node_get_use_count(cgraph, id+1) == 1 &&
+                        cont->op == GGML_OP_CONT     && cont->src[0] == perm && ggml_node_get_use_count(cgraph, id+2) == 1 &&
+                        sum->op  == GGML_OP_SUM_ROWS && sum->src[0]  == cont) {
+                        return id + 3;
+                    }
+                }
+
                 if (n_used != node->ne[1] || id + 2*n_used-1 >= cgraph->n_nodes) {
                     return idr;
                 }
