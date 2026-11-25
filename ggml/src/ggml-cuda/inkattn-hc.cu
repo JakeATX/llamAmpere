@@ -9,6 +9,7 @@
 #include "inkattn-hc.cuh"
 #include "ggml-inkrel.h"
 
+#include <atomic>
 #include <cstdlib>
 #include <cstdint>
 
@@ -588,6 +589,11 @@ bool ggml_cuda_inkattn_hc_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     }
 
     cudaStream_t stream = ctx.stream();
+    static std::atomic_flag engaged = ATOMIC_FLAG_INIT;
+    if (!engaged.test_and_set(std::memory_order_relaxed)) {
+        GGML_LOG_INFO("ENGAGED GGML_CUDA_INKATTN_HC: k_inkattn_hc_decode first launch T=%d H=%d Hkv=%d n_kv=%d\n",
+            T, H, Hkv, n_kv);
+    }
     const dim3 grid(n_cta, Hkv, S * n_qt);
     if (inkrel) {
         if (rows16) {

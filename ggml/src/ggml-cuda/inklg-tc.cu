@@ -5,6 +5,7 @@
 #include "inklg-tc.cuh"
 #include "inkglue.cuh"
 
+#include <atomic>
 #include <cstdlib>
 #include <cuda_bf16.h>
 
@@ -309,6 +310,11 @@ static bool lgtc_launch_common(ggml_backend_cuda_context & ctx, ggml_tensor * co
 
     ggml_cuda_pool_alloc<float> part(ctx.pool(), (size_t) G * T * 2 * LGTC_CHUNKS * (R + 1));
     cudaStream_t stream = ctx.stream();
+    static std::atomic_flag engaged = ATOMIC_FLAG_INIT;
+    if (!engaged.test_and_set(std::memory_order_relaxed)) {
+        GGML_LOG_INFO("ENGAGED GGML_CUDA_INK_LG_TC: k_ink_lg_tc first launch T=%d G=%d n=%d R=%d\n",
+            T, G, n, R);
+    }
     k_ink_lg_tc_down<4><<<dim3(R / 16, 2 * LGTC_CHUNKS / 4, G), 4 * WARP_SIZE, 0, stream>>>(a, part.get(), n, R, T);
     k_ink_lg_tc_apply<4><<<dim3((n + 63) / 64, G, 1), 4 * WARP_SIZE, 0, stream>>>(a, part.get(), n, R, T);
     CUDA_CHECK(cudaGetLastError());

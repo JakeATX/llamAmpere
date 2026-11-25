@@ -6,6 +6,7 @@
 #include "nvfp4mt-kern.cuh"
 #endif
 
+#include <atomic>
 #include <cstdlib>
 
 namespace {
@@ -364,6 +365,11 @@ bool ggml_cuda_nvfp4mt_fast_launch(const nvfp4moe_params & P, cudaStream_t strea
     const int mode = nvfp4mt_fast_mode();
     if (mode == 0) {
         return false;
+    }
+    static std::atomic_flag engaged = ATOMIC_FLAG_INIT;
+    if (!engaged.test_and_set(std::memory_order_relaxed)) {
+        GGML_LOG_INFO("ENGAGED GGML_CUDA_NVFP4MT_FAST: k_nvfp4mt_fast first launch T=%d K=%d F=%d mode=%d\n",
+            P.T, P.K, P.F, mode);
     }
     if (mode == 2) {
         switch (P.T) {

@@ -5,6 +5,7 @@
 #include "routert-fast.cuh"
 #include "topk-moe-device.cuh"
 
+#include <atomic>
 #include <cstdlib>
 #include <cstdint>
 
@@ -320,6 +321,12 @@ bool ggml_cuda_routert_fast_try(ggml_backend_cuda_context &     ctx,
     const int64_t stride_row8 = (int64_t) (w->nb[1] / 16);
     const int64_t stride_y4   = (int64_t) (y->nb[1] / 16);
     const float scale_val     = scale ? ggml_get_op_params_f32(scale, 0) : 1.0f;
+
+    static std::atomic_flag engaged = ATOMIC_FLAG_INIT;
+    if (!engaged.test_and_set(std::memory_order_relaxed)) {
+        GGML_LOG_INFO("ENGAGED GGML_CUDA_ROUTERT_FAST: k_routert_fast first launch T=%d n_experts=%d k=%d\n",
+            n_rows, n_experts, n_expert_used);
+    }
 
     if (mode == 2) {
         rtf_launch_rows<128, 4>(n_rows, ctx.stream(), (const nv_bfloat16 *) w->data, (const float *) y->data,

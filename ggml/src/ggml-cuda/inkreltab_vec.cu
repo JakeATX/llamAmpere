@@ -4,6 +4,7 @@
 
 #include "inkreltab_vec.cuh"
 
+#include <atomic>
 #include <cstdlib>
 
 #define RELTAB_VEC_WARPS 8
@@ -196,6 +197,11 @@ bool ggml_cuda_ink_rel_table_vec(ggml_backend_cuda_context & ctx, const ggml_ten
     const int64_t r_s1 = r->nb[1] / sizeof(float);
     const int64_t r_s2 = r->nb[2] / sizeof(float);
     if (fast_mode > 0 && ((uintptr_t) r->data & 15) == 0 && (r->nb[1] & 15) == 0 && (r->nb[2] & 15) == 0) {
+        static std::atomic_flag engaged = ATOMIC_FLAG_INIT;
+        if (!engaged.test_and_set(std::memory_order_relaxed)) {
+            GGML_LOG_INFO("ENGAGED GGML_CUDA_INK_RELTAB_FAST: k_ink_rel_table_fast16 first launch T=%d E=%d H=%d\n",
+                T, E, H);
+        }
         constexpr int RPW = 2;
         const dim3 grid((unsigned) ((E + 1 + RELTAB_VEC_WARPS * RPW - 1) / (RELTAB_VEC_WARPS * RPW)), 1, 1);
         if (T == 1) {

@@ -6,6 +6,7 @@
 #include "q8tc-kern.cuh"
 #endif
 
+#include <atomic>
 #include <cstdlib>
 
 namespace {
@@ -173,6 +174,11 @@ bool ggml_cuda_q8tc_db_ia_enabled() {
 
 void ggml_cuda_q8tc_db_ia_launch(const q8a16_args & a, int T, int nb, cudaStream_t st) {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    static std::atomic_flag engaged = ATOMIC_FLAG_INIT;
+    if (!engaged.test_and_set(std::memory_order_relaxed)) {
+        GGML_LOG_INFO("ENGAGED GGML_CUDA_Q8TC_DB_IA: k_q8tc_evict_ia first launch T=%d nb=%d n=%d\n",
+            T, nb, a.n);
+    }
     const bool use_nw3 = (nb / 8 <= 9);
     if (use_nw3) {
         constexpr size_t smem = (size_t) 3 * 16 * 68 * sizeof(uint32_t);

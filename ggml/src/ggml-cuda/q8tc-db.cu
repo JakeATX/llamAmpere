@@ -8,6 +8,7 @@
 #include "q8tc-kern.cuh"
 #endif
 
+#include <atomic>
 #include <cstdlib>
 
 namespace {
@@ -212,6 +213,11 @@ bool ggml_cuda_q8tc_db_try(ggml_backend_cuda_context & ctx, q8a16_args & a, int 
         a.blk_end[k] = blk;
     }
     cudaStream_t st = ctx.stream();
+    static std::atomic_flag engaged = ATOMIC_FLAG_INIT;
+    if (!engaged.test_and_set(std::memory_order_relaxed)) {
+        GGML_LOG_INFO("ENGAGED GGML_CUDA_Q8TC_DB: %s first launch T=%d nb=%d n=%d\n",
+            use_ia ? "k_q8tc_evict_ia" : "k_q8tc_evict", T, nb, a.n);
+    }
     // Single-stage identical SMEM/occupancy to stock k_q8tc3, with L2::evict_first cache hint
     if (use_ia) {
         ggml_cuda_q8tc_db_ia_launch(a, T, nb, st);
