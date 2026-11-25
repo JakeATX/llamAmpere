@@ -7094,7 +7094,8 @@ static bool ggml_cuda_should_fuse_rope_set_rows(const ggml_tensor * rope,
 
 static bool ggml_cuda_should_fuse_rms_norm_mul_rope(const ggml_tensor * rms_norm,
                                                     const ggml_tensor * mul,
-                                                    const ggml_tensor * rope) {
+                                                    const ggml_tensor * rope,
+                                                    const bool          with_set_rows = false) {
     if (rms_norm->op != GGML_OP_RMS_NORM || mul->op != GGML_OP_MUL || rope->op != GGML_OP_ROPE) {
         return false;
     }
@@ -7124,10 +7125,33 @@ static bool ggml_cuda_should_fuse_rms_norm_mul_rope(const ggml_tensor * rms_norm
         return false;
     }
 
-    // the fused kernel handles the norm/neox rope modes only
+    // the fused kernel handles the norm/neox rope modes, plus multi-axis rope on prompts when opted in
     const int mode = ((const int32_t *) rope->op_params)[2];
     if (mode != GGML_ROPE_TYPE_NORMAL && mode != GGML_ROPE_TYPE_NEOX) {
-        return false;
+        // GGML_CUDA_FUSE_NORM_MROPE=1 (default off): prompt-only multi-axis fusion; decode keeps its existing path
+        static const bool multi = [] {
+            const char * value = getenv("GGML_CUDA_FUSE_NORM_MROPE");
+            return value != nullptr && atoi(value) == 1;
+        }();
+        if (!multi || with_set_rows || (mode != GGML_ROPE_TYPE_MROPE && mode != GGML_ROPE_TYPE_IMROPE) || rope->ne[2] <= 8) {
+            return false;
+        }
+        int64_t section_sum = 0;
+        for (int i = 0; i < 4; ++i) {
+            const int section = ((const int32_t *) rope->op_params)[11 + i];
+            if (section < 0 || section > INT_MAX/3) {
+                return false;
+            }
+            section_sum += section;
+        }
+        if (section_sum == 0 || section_sum > INT_MAX || rope->ne[2] > INT_MAX/4 || rope->src[1]->type != GGML_TYPE_I32 ||
+                !ggml_is_contiguous(rope->src[1]) || rope->src[1]->ne[0]/4 < rope->ne[2]) {
+            return false;
+        }
+        const int n_dims_multi = ((const int32_t *) rope->op_params)[1];
+        if (n_dims_multi <= 0 || n_dims_multi > rope->ne[0]) {
+            return false;
+        }
     }
 
     const int n_dims = ((const int32_t *) rope->op_params)[1];
@@ -9189,7 +9213,7 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
         const ggml_tensor * set_rows = cgraph->nodes[node_idx + 4];
 
         if (ggml_check_edges(cgraph, node_idx, {{1, 0, 0}, {2, 0, 1}, {3, 0, 2}, {4, 0, 3}}) &&
-            ggml_cuda_should_fuse_rms_norm_mul_rope(rms_norm, mul, rope) &&
+            ggml_cuda_should_fuse_rms_norm_mul_rope(rms_norm, mul, rope, true) &&
             ggml_cuda_should_fuse_rope_set_rows(rope, view, set_rows)) {
             int out_nodes[] = { node_idx + 4 };
             return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1);
@@ -19449,6 +19473,9 @@ int64_t ggml_backend_cuda_fusion_count(ggml_backend_t backend, const char * name
     }
     if (strcmp(name, "norm_pair_concat") == 0) {
         return ctx->fusion_stats.norm_pair_concat;
+    }
+    if (strcmp(name, "norm_mrope") == 0) {
+        return ggml_cuda_norm_mrope_count();
     }
     if (strcmp(name, "gdn_state_read") == 0) {
         return ctx->fusion_stats.gdn_state_read;
