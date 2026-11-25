@@ -12,6 +12,7 @@
 #include "fit.h"
 #include "llama.h"
 #include "log.h"
+#include "nv-p0.h"
 #include "spec-defaults.h"
 
 #include <algorithm>
@@ -845,6 +846,9 @@ static int server_run(common_params & params, int argc, char ** argv, server_rol
 }
 
 int llama_server(int argc, char ** argv) {
+    // fork (ING-7): LLAMA_CUDA_P0_PROFILE (opt-in, Linux): before any CUDA call; may start the process over once
+    common_nv_p0_profile(argv);
+
     server_role role;
 
     std::setlocale(LC_NUMERIC, "C");
@@ -870,6 +874,8 @@ int llama_server(int argc, char ** argv) {
     SRV_INF("%s", "initializing ...\n");
 
     llama_backend_init();
+    // fork (ING-7): remove the per-process driver profile now that backend/CUDA init has run
+    common_nv_p0_after_init();
     llama_numa_init(params.numa);
 
     const int result = server_run(params, argc, argv, role, server_run_opts{});
