@@ -273,6 +273,18 @@ bool llama_context::elastic_kv_prepare(const llama_batch_ext & batch) {
     const uint32_t want  = kv->elastic_groups_for(n_pos);
     const uint32_t have  = kv->elastic_groups();
     if (want > have) {
+        // fork (ING-S1c rev3, LLAMA_MOE_KVTAIL_TEST_FLOOR=1, default off, gate emulation only): every armed tail slot is
+        // given back at the first KV step, as a KV that took the whole loan would; the cache is then at its floor with the
+        // tail armed (the state LLAMA_MOE_KVTAIL_REGROW and the PLOAN keep path start from). The slots' VRAM stays free.
+        static const bool test_floor = [] { const char * e = getenv("LLAMA_MOE_KVTAIL_TEST_FLOOR"); return e && atoi(e) == 1; }();
+        if (test_floor && moe_cache && ink_loan_grown && !moe_cache->suspended() && moe_cache->kvtail_droppable() > 0) {
+            const size_t size0 = moe_cache->size();
+            synchronize(); // no graph in flight reads a slot that goes
+            moe_cache->kvtail_drop(moe_cache->kvtail_droppable());
+            ink_loan_grown = moe_cache->size() > ink_loan_boot;
+            LLAMA_LOG_WARN("%s: [KVTAIL] TEST-FLOOR: MoE cache %.0f -> %.0f MiB, tail given back to the floor (emulation, LLAMA_MOE_KVTAIL_TEST_FLOOR=1)\n",
+                    __func__, size0/1048576.0, moe_cache->size()/1048576.0);
+        }
         static const size_t margin = [] {
             const char * e = getenv("LLAMA_ELASTIC_KV_MARGIN_MIB");
             return (size_t) std::max(32l, e && e[0] ? strtol(e, nullptr, 10) : 128l) << 20;

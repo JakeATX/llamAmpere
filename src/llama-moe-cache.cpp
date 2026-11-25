@@ -2703,12 +2703,18 @@ struct llama_moe_cache::impl {
                 kvtail.ranges(kvtail.live(), off, len);
                 el_first(off.data(), len.data(), (int) off.size());
             }
+            // fork (ING-S1c item 1 rev3): banks prearmed at the cap never fall back to plain banks of that size (every host
+            // expert, which on WDDM can spill into system memory): nothing is allocated, the tail disarms, the caller sizes again
             ggml_backend_buffer_t buf = buft_elastic && alloc_elastic(d) ? d.buf.release() :
-                ggml_backend_alloc_ctx_tensors_from_buft(d.ctx.get(), d.buft);
+                kvtail_pre ? nullptr : ggml_backend_alloc_ctx_tensors_from_buft(d.ctx.get(), d.buft);
             if (tail) {
                 el_first(nullptr, nullptr, -1); // not consumed when the VMM buffer was not tried
             }
             if (!buf) {
+                if (kvtail_pre) {
+                    LLAMA_LOG_WARN("%s: [KVTAIL] HEADROOM: the VMM banks did not allocate: no plain banks at the cap, tail disarmed\n", __func__);
+                    kvtail_disarm();
+                }
                 // free what was allocated so far, the context stays suspended
                 for (device & o : devices) {
                     if (o.buf && o.ctx) {
