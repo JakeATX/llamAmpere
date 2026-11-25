@@ -40,6 +40,10 @@ int main() {
     // negative work counts as zero
     require(evict_score(item(-5, 10, 1)) == 0.0, "negative work clamps to zero");
 
+    // checkpoint marginal tokens: each one saves the distance to the next one below it (list order kept)
+    require(checkpoint_marginal_tokens({}).empty(), "no checkpoints");
+    require(checkpoint_marginal_tokens({4096, 1024, 8192}) == std::vector<int64_t>({3072, 1024, 4096}), "marginal tokens");
+    require(checkpoint_marginal_tokens({2048, 2048, -5}) == std::vector<int64_t>({2048, 0, 0}), "duplicates and negatives");
     std::printf("cache evict: OK\n");
     return 0;
 }

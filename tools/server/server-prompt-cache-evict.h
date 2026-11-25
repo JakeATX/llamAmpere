@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <numeric>
 #include <vector>
 
 namespace pc_evict {
@@ -47,6 +48,23 @@ inline int64_t evict_pick(const std::vector<evict_item> & items) {
         }
     }
     return best;
+}
+
+// BC-65 (port of 9f62fe068): tokens a context checkpoint saves over the next checkpoint below it. Restore takes the
+// latest checkpoint at or before the resume, so dropping checkpoint i falls back to the one below (or to a full
+// re-read). n_tokens in list order; the result is aligned with the input.
+inline std::vector<int64_t> checkpoint_marginal_tokens(const std::vector<int64_t> & n_tokens) {
+    std::vector<size_t> idx(n_tokens.size());
+    std::iota(idx.begin(), idx.end(), 0);
+    std::stable_sort(idx.begin(), idx.end(), [&](size_t a, size_t b) { return n_tokens[a] < n_tokens[b]; });
+    std::vector<int64_t> res(n_tokens.size(), 0);
+    int64_t prev = 0;
+    for (size_t k = 0; k < idx.size(); ++k) {
+        const int64_t cur = std::max<int64_t>(0, n_tokens[idx[k]]);
+        res[idx[k]] = std::max<int64_t>(0, cur - prev);
+        prev = std::max(prev, cur);
+    }
+    return res;
 }
 
 } // namespace pc_evict

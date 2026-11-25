@@ -35,6 +35,7 @@
 #include "speculative-cost-depth.h"
 #include "preset.h"
 #include "prompt-cache-admission.h"
+#include "server-prompt-cache-evict.h"
 #include "spec-tree.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
@@ -5810,6 +5811,41 @@ private:
 
             last = cur.n_tokens;
             ++it;
+        }
+
+        // BC-65 LLAMA_SERVER_CKPT_EVICT_VALUE=1 (default off; port of 9f62fe068): make room by dropping the checkpoint that
+        // saves the fewest re-read tokens per resident byte (marginal tokens over the next checkpoint below it; one
+        // SJ-KVaRN seq_rm cannot reach saves nothing). The current task's checkpoints go only when nothing else is left.
+        // LLAMA_RTB_CKPTGAP or LLAMA_SERVER_CKPT_BRANCH, when set, keep their own eviction (this one stands aside).
+        static const bool ckpt_evict_value = [] { const char * s = getenv("LLAMA_SERVER_CKPT_EVICT_VALUE"); return s && atoi(s) != 0; }();
+        while (ckpt_evict_value && !server_rtb_ckptgap() && !ckpt_branch_on() &&
+                slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints && !slot.prompt.checkpoints.empty()) {
+            auto & cps = slot.prompt.checkpoints;
+            std::vector<int64_t> n_tok;
+            for (const auto & cur : cps) {
+                n_tok.push_back(cur.n_tokens);
+            }
+            const auto marginal = pc_evict::checkpoint_marginal_tokens(n_tok);
+            std::vector<pc_evict::evict_item> items;
+            uint64_t age = cps.size();
+            size_t i = 0;
+            for (const auto & cur : cps) {
+                pc_evict::evict_item item;
+                item.recompute = sj_kvarn_ckpt_reachable(slot.id, cur) ? (double) marginal[i] : 0.0;
+                item.bytes     = cur.size();
+                item.in_use    = cur.id_task == id_task;
+                item.age       = age--;
+                items.push_back(item);
+                ++i;
+            }
+            const int64_t pick = pc_evict::evict_pick(items);
+            auto it = cps.begin();
+            std::advance(it, pick);
+            SLT_INF(slot, "ckpt evict by value ENGAGED: n_tokens = %" PRId64 " saves %" PRId64 " tokens, %.3f MiB, %.3g tokens per MiB%s\n",
+                    it->n_tokens, marginal[pick], (float) it->size() / 1024 / 1024, pc_evict::evict_score(items[pick]) * 1024.0 * 1024.0,
+                    items[pick].in_use ? " (current task's, last resort)" : "");
+            slot.ckpt_recycle(*it);
+            cps.erase(it);
         }
 
         // LLAMA_RTB_CKPTGAP and LLAMA_SERVER_CKPT_BRANCH both set: the CKPTDYN eviction below wins (it keeps the
