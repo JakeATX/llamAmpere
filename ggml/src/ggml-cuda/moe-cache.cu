@@ -8763,6 +8763,15 @@ static std::vector<moe_swap_pair> moe_cache_swap_plan(moe_cache_session & sessio
     using pair = moe_swap_pair;
     std::unordered_map<moe_cache_pool *, std::vector<cand>> cands;
     n_cands = 0;
+    // GGML_MOE_SWAP_RESIDENCY_SCAN=1: snapshot pool membership once into a scratch indexed by the
+    // counter offsets (they index the experts uniquely) instead of one hash lookup per candidate;
+    // =2 also asserts the scan matches the lookup. Unset/0: the per-candidate lookup (base behaviour).
+    static const int residency_mode = [] {
+        const char * v = getenv("GGML_MOE_SWAP_RESIDENCY_SCAN");
+        return v && strcmp(v, "2") == 0 ? 2 : v && strcmp(v, "1") == 0 ? 1 : 0;
+    }();
+    std::vector<uint8_t> resident;
+    size_t residency_checks = 0;
     if (!session.swap_whole) {
         for (auto & entry : session.device_tables) {
             auto & table = entry.second;
@@ -8774,6 +8783,23 @@ static std::vector<moe_swap_pair> moe_cache_swap_plan(moe_cache_session & sessio
                     }
                 }
             }
+        }
+        if (residency_mode) {
+            resident.assign(n, 0);
+            for (const auto & pool : device.pools) {
+                for (const auto & item : pool->map) {
+                    const auto found = session.device_tables.find(item.first.tensor);
+                    if (found == session.device_tables.end()) { continue; }
+                    const auto & table = found->second;
+                    if (table.swap_pool == pool.get() && item.first.expert >= 0 && item.first.expert < table.desc.n_expert) {
+                        GGML_ASSERT(table.count_offset < n && (size_t) item.first.expert < n - table.count_offset);
+                        resident[table.count_offset + item.first.expert] = 1;
+                    }
+                }
+            }
+        }
+        for (auto & entry : session.device_tables) {
+            auto & table = entry.second;
             if (!table.swap_pool) {
                 continue;
             }
@@ -8781,13 +8807,25 @@ static std::vector<moe_swap_pair> moe_cache_swap_plan(moe_cache_session & sessio
             auto & list = cands[&pool];
             for (int32_t e = 0; e < (int32_t)table.desc.n_expert; ++e) {
                 const float score = session.swap_score[table.count_offset + e];
-                if (score <= session.swap_margin || table.permanent[e] || pool.map.count({table.desc.data, e})) {
+                if (score <= session.swap_margin || table.permanent[e]) {
+                    continue;
+                }
+                const bool present = residency_mode ? resident[table.count_offset + e] != 0 :
+                    pool.map.count({table.desc.data, e}) != 0;
+                if (residency_mode == 2) { GGML_ASSERT(present == (pool.map.count({table.desc.data, e}) != 0)); }
+                residency_checks += residency_mode != 0;
+                if (present) {
                     continue;
                 }
                 list.push_back({score, &table, e});
                 ++n_cands;
             }
         }
+    }
+    // own counter: the async planner runs on a snapshot whose swap_updates stays 0
+    static std::atomic<uint64_t> residency_plans{0};
+    if (residency_mode && [] { const uint64_t k = residency_plans++; return k < 4 || k % 64 == 0; }()) {
+        MOE_CACHE_LOG("[moe-cache] swap residency scan: mode=%d checks=%zu\n", residency_mode, residency_checks);
     }
     std::vector<pair> pairs;
     const size_t limit = (size_t)session.swap_max;
