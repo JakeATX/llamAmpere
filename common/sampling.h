@@ -4,6 +4,7 @@
 
 #include "common.h"
 
+#include <memory>
 #include <functional>
 #include <random>
 #include <string>
@@ -231,7 +232,12 @@ struct common_sampler_grammar_draft_stats {
     int64_t t_us     = 0; // time spent
 };
 
-common_sampler_grammar_draft_stats common_sampler_grammar_draft(struct common_sampler * gsmpl, const struct llama_vocab * vocab, llama_tokens & draft, std::vector<std::vector<llama_token_data>> & draft_q, int32_t n_max);
+// Vocabulary lookups the fill needs (piece -> token, single-byte pieces). Owned by the caller, whose lifetime must not
+// outlast the model (the server keeps one per loaded model); built on first use and rebuilt if the vocab differs.
+struct common_grammar_draft_vocab;
+using common_grammar_draft_vocab_ptr = std::shared_ptr<common_grammar_draft_vocab>;
+
+common_sampler_grammar_draft_stats common_sampler_grammar_draft(struct common_sampler * gsmpl, const struct llama_vocab * vocab, llama_tokens & draft, std::vector<std::vector<llama_token_data>> & draft_q, int32_t n_max, common_grammar_draft_vocab_ptr & vocab_cache);
 
 uint32_t common_sampler_get_seed(const struct common_sampler * gsmpl);
 

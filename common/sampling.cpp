@@ -1509,40 +1509,43 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
     return common_sampler_sample_and_accept_n(gsmpl, ctx, idxs, draft, grammar_first, is_stop);
 }
 
-// vocabulary lookups for common_sampler_grammar_draft, built once per vocab
-struct grammar_draft_vocab {
+// vocabulary lookups for common_sampler_grammar_draft; the caller owns the cache (no process-wide map keyed by a
+// vocab address that a later model could reuse)
+struct common_grammar_draft_vocab {
+    const llama_vocab *                          vocab   = nullptr;
+    int32_t                                      n_vocab = 0;
     std::unordered_map<std::string, llama_token> by_piece; // text piece -> token (first token with that piece)
     std::vector<std::pair<char, llama_token>>    bytes;    // single-byte pieces, used to probe the grammar one char at a time
     std::vector<llama_token>                     eog;
     size_t                                       max_piece = 0;
 };
+using grammar_draft_vocab = common_grammar_draft_vocab;
 
-static const grammar_draft_vocab & grammar_draft_vocab_get(const llama_vocab * vocab) {
-    static std::unordered_map<const llama_vocab *, grammar_draft_vocab> cache;
-    static std::mutex cache_mutex;
-    std::lock_guard<std::mutex> lock(cache_mutex);
-    auto it = cache.find(vocab);
-    if (it != cache.end()) {
-        return it->second;
-    }
-    grammar_draft_vocab & gv = cache[vocab];
+static const grammar_draft_vocab & grammar_draft_vocab_get(const llama_vocab * vocab, common_grammar_draft_vocab_ptr & cache) {
     const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+    if (cache && cache->vocab == vocab && cache->n_vocab == n_vocab) {
+        return *cache;
+    }
+    auto gv = std::make_shared<common_grammar_draft_vocab>();
+    gv->vocab   = vocab;
+    gv->n_vocab = n_vocab;
     for (llama_token t = 0; t < n_vocab; t++) {
         if (llama_vocab_is_eog(vocab, t)) {
-            gv.eog.push_back(t);
+            gv->eog.push_back(t);
             continue;
         }
         const std::string piece = common_token_to_piece(vocab, t, false); // control tokens render empty
-        if (piece.empty() || gv.by_piece.count(piece)) {
+        if (piece.empty() || gv->by_piece.count(piece)) {
             continue;
         }
-        gv.by_piece.emplace(piece, t);
-        gv.max_piece = std::max(gv.max_piece, piece.size());
+        gv->by_piece.emplace(piece, t);
+        gv->max_piece = std::max(gv->max_piece, piece.size());
         if (piece.size() == 1) {
-            gv.bytes.emplace_back(piece[0], t);
+            gv->bytes.emplace_back(piece[0], t);
         }
     }
-    return gv;
+    cache = std::move(gv);
+    return *cache;
 }
 
 static bool grammar_allows(llama_sampler * grmr, llama_token token) {
@@ -1590,13 +1593,13 @@ static std::string grammar_forced_text(llama_sampler * grmr, const grammar_draft
     return out;
 }
 
-common_sampler_grammar_draft_stats common_sampler_grammar_draft(struct common_sampler * gsmpl, const struct llama_vocab * vocab, llama_tokens & draft, std::vector<std::vector<llama_token_data>> & draft_q, int32_t n_max) {
+common_sampler_grammar_draft_stats common_sampler_grammar_draft(struct common_sampler * gsmpl, const struct llama_vocab * vocab, llama_tokens & draft, std::vector<std::vector<llama_token_data>> & draft_q, int32_t n_max, common_grammar_draft_vocab_ptr & vocab_cache) {
     common_sampler_grammar_draft_stats stats;
     if (!gsmpl || draft.empty() || !grammar_should_apply(gsmpl)) {
         return stats;
     }
     const int64_t t_start = ggml_time_us();
-    const auto &  gv      = grammar_draft_vocab_get(vocab);
+    const auto &  gv      = grammar_draft_vocab_get(vocab, vocab_cache);
 
     llama_sampler * grmr = llama_sampler_clone(gsmpl->grmr);
     try {

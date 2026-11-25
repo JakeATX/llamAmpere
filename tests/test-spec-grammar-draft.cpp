@@ -59,6 +59,7 @@ int main(int argc, char ** argv) {
         return 2;
     }
     const llama_vocab * vocab = llama_model_get_vocab(model);
+    common_grammar_draft_vocab_ptr gv_cache; // built on first use, lives no longer than the model
 
     common_params_sampling sparams;
     sparams.temp    = 0.0f;
@@ -83,7 +84,7 @@ int main(int argc, char ** argv) {
             // 1. true continuation: never cut
             llama_tokens d1(ref.begin() + i, ref.begin() + std::min(ref.size(), i + n_max));
             const llama_tokens d1_in = d1;
-            auto s1 = common_sampler_grammar_draft(smpl, vocab, d1, q, n_max);
+            auto s1 = common_sampler_grammar_draft(smpl, vocab, d1, q, n_max, gv_cache);
             n_calls++;
             t_total_us += s1.t_us;
             t_max_us = std::max(t_max_us, (double) s1.t_us);
@@ -93,7 +94,7 @@ int main(int argc, char ** argv) {
             // 2. first token only, refilled from forced text
             llama_tokens d2 = { ref[i] };
             std::vector<std::vector<llama_token_data>> q2 = { { { ref[i], 0.0f, 1.0f } } };
-            auto s2 = common_sampler_grammar_draft(smpl, vocab, d2, q2, n_max);
+            auto s2 = common_sampler_grammar_draft(smpl, vocab, d2, q2, n_max, gv_cache);
             n_calls++;
             t_total_us += s2.t_us;
             t_max_us = std::max(t_max_us, (double) s2.t_us);
@@ -121,7 +122,7 @@ int main(int argc, char ** argv) {
 
             // 3. a grammar-invalid token in second place is cut (unless "@" is allowed here, inside a string)
             llama_tokens d3 = { ref[i], tok_bad, tok_bad, tok_bad };
-            auto s3 = common_sampler_grammar_draft(smpl, vocab, d3, q, n_max);
+            auto s3 = common_sampler_grammar_draft(smpl, vocab, d3, q, n_max, gv_cache);
             n_calls++;
             if (s3.n_cut > 0) {
                 n_bad_cut++;
@@ -148,6 +149,7 @@ int main(int argc, char ** argv) {
     printf("time per call: mean %.1f us, max %.1f us (%ld calls)\n", t_total_us / (2.0 * n_pos), t_max_us, n_calls);
     printf("failures: %d\n", g_failures);
 
+    gv_cache.reset();
     llama_model_free(model);
     return g_failures == 0 ? 0 : 1;
 }
