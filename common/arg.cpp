@@ -2364,6 +2364,41 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_DISK_MIN_FREE").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--heat-gate"}, "HIGH[,LOW]",
+        "pause between prompt chunks while the GPU temperature is at or above HIGH (C), resume at or below LOW "
+        "(default LOW = HIGH-5); reads NVML, loaded at run time (default: off)",
+        [](common_params & params, const std::string & value) {
+            int hi = 0, lo = -1;
+            const size_t comma = value.find(',');
+            try {
+                hi = std::stoi(value.substr(0, comma));
+                if (comma != std::string::npos) {
+                    lo = std::stoi(value.substr(comma + 1));
+                }
+            } catch (const std::exception &) {
+                throw std::invalid_argument("--heat-gate: expected HIGH[,LOW] in degrees C");
+            }
+            if (lo < 0) {
+                lo = hi - 5;
+            }
+            if (hi <= 0 || hi > 150 || lo < 0 || lo >= hi) {
+                throw std::invalid_argument("--heat-gate: need 0 <= LOW < HIGH <= 150");
+            }
+            params.heat_gate_high = hi;
+            params.heat_gate_low  = lo;
+        }
+    ).set_env("LLAMA_ARG_HEAT_GATE").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--heat-gate-device"}, "N",
+        "NVML device index read by --heat-gate (default: 0)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--heat-gate-device: need N >= 0");
+            }
+            params.heat_gate_device = value;
+        }
+    ).set_env("LLAMA_ARG_HEAT_GATE_DEVICE").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--cache-ram-checkpoints"}, "N",
         string_format("RAM prompt cache: context checkpoints (hybrid/recurrent models) kept per cached entry: the N newest "
             "plus one each time the distance from the end doubles; an edit between two kept checkpoints re-processes "
