@@ -1973,10 +1973,13 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         // make room before allocating the new vectors to avoid breaching the limit
         trim_spare(state_size_new);
         while (!states.empty() && size() + state_size_new > limit_size) {
+            int64_t pick_idx   = -1;
+            double  pick_score = 0.0;
+            auto it = pick_evict(&pick_idx, &pick_score);
             SRV_WRN(" - making room for prompt cache entry, removing %s (size = %.3f MiB)\n",
-                    evict_label(), states.front().size() / (1024.0 * 1024.0));
+                    evict_label(), it->size() / (1024.0 * 1024.0));
 
-            evict_front();
+            evict_entry(it, pick_idx, pick_score);
         }
     }
 
@@ -2315,9 +2318,12 @@ void server_prompt_cache::update() {
 
     if (limit_size > 0) {
         while (!states.empty() && size() > limit_size) {
-            SRV_WRN(" - cache size limit reached, removing %s (size = %.3f MiB)\n", evict_label(), states.front().size() / (1024.0 * 1024.0));
+            int64_t pick_idx   = -1;
+            double  pick_score = 0.0;
+            auto it = pick_evict(&pick_idx, &pick_score);
+            SRV_WRN(" - cache size limit reached, removing %s (size = %.3f MiB)\n", evict_label(), it->size() / (1024.0 * 1024.0));
 
-            evict_front();
+            evict_entry(it, pick_idx, pick_score);
         }
     }
 
@@ -2329,10 +2335,13 @@ void server_prompt_cache::update() {
 
     if (limit_tokens > 0) {
         while (!states.empty() && n_tokens() > limit_tokens_cur) {
+            int64_t pick_idx   = -1;
+            double  pick_score = 0.0;
+            auto it = pick_evict(&pick_idx, &pick_score);
             SRV_WRN(" - cache token limit (%zu, est: %zu) reached, removing %s (size = %.3f MiB)\n",
-                    limit_tokens, limit_tokens_cur, evict_label(), states.front().size() / (1024.0 * 1024.0));
+                    limit_tokens, limit_tokens_cur, evict_label(), it->size() / (1024.0 * 1024.0));
 
-            evict_front();
+            evict_entry(it, pick_idx, pick_score);
         }
     }
 
@@ -2399,12 +2408,14 @@ bool server_prompt_cache::disk_open(const std::string & dir, const std::string &
     return true;
 }
 
-void server_prompt_cache::evict_front() {
-    if (states.empty()) {
-        return;
-    }
-
+std::list<server_prompt_cache_state>::iterator server_prompt_cache::pick_evict(int64_t * pick_idx, double * pick_score) {
     auto it = states.begin();
+    if (pick_idx) {
+        *pick_idx = -1;
+    }
+    if (pick_score) {
+        *pick_score = 0.0;
+    }
 
     if (evict_value && states.size() > 1) {
         // --cache-evict value: least prompt tokens saved per resident byte first; the newest entry in the list
@@ -2421,11 +2432,26 @@ void server_prompt_cache::evict_front() {
             items.push_back(item);
         }
         const int64_t pick = pc_evict::evict_pick(items);
-        std::advance(it, pick);
+        if (pick >= 0 && (size_t) pick < items.size()) {
+            std::advance(it, pick);
+            if (pick_idx) {
+                *pick_idx = pick;
+            }
+            if (pick_score) {
+                *pick_score = pc_evict::evict_score(items[pick]);
+            }
+        }
+    }
+
+    return it;
+}
+
+void server_prompt_cache::evict_entry(std::list<server_prompt_cache_state>::iterator it, int64_t pick_idx, double pick_score) {
+    if (pick_idx >= 0) {
         n_evict_value++;
         SRV_INF(" - cache evict by value ENGAGED: entry %lld of %zu, %d tokens, %.3f MiB, %.3g tokens saved per MiB (%zu by value so far)\n",
-                (long long) pick, states.size(), (int) it->prompt.n_tokens(), it->size() / (1024.0 * 1024.0),
-                pc_evict::evict_score(items[pick]) * 1024.0 * 1024.0, n_evict_value);
+                (long long) pick_idx, states.size(), (int) it->prompt.n_tokens(), it->size() / (1024.0 * 1024.0),
+                pick_score * 1024.0 * 1024.0, n_evict_value);
     }
 
     if (disk_enabled()) {
@@ -2433,6 +2459,17 @@ void server_prompt_cache::evict_front() {
     }
 
     states.erase(it);
+}
+
+void server_prompt_cache::evict_front() {
+    if (states.empty()) {
+        return;
+    }
+
+    int64_t pick_idx   = -1;
+    double  pick_score = 0.0;
+    auto it = pick_evict(&pick_idx, &pick_score);
+    evict_entry(it, pick_idx, pick_score);
 }
 
 bool server_prompt_cache::disk_spill(const server_prompt_cache_state & state) {

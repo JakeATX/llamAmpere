@@ -774,8 +774,8 @@ struct server_prompt_cache {
     bool fit_ram = false;
     bool   evict_value   = false; // --cache-evict value, see evict_front()
     size_t n_evict_value = 0;     // entries evicted by value so far
-    // text for the "removing ..." log lines: unchanged with lru, in value mode the entry may not be the oldest one
-    const char * evict_label() const { return evict_value && states.size() > 1 ? "the entry picked by value, oldest entry is" : "oldest entry"; }
+    // text for the "removing ..." log lines: unchanged with lru, in value mode the entry picked by value is logged with its own size
+    const char * evict_label() const { return evict_value && states.size() > 1 ? "entry picked by value" : "oldest entry"; }
     std::function<uint64_t()> available_ram;
     bool reserve_ram(size_t extra);
     size_t disk_read_budget() const;
@@ -849,6 +849,12 @@ struct server_prompt_cache {
 private:
     // move a RAM entry's state into the slot's contexts; clears the entry's data on success
     bool restore(server_prompt_cache_state & state, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, common_speculative * spec = nullptr);
+
+    // pick the entry to evict (states.begin() in lru mode; least value per byte when evict_value && states.size() > 1)
+    std::list<server_prompt_cache_state>::iterator pick_evict(int64_t * pick_idx = nullptr, double * pick_score = nullptr);
+
+    // drop a picked RAM entry, spilling it to disk first when the disk tier is enabled
+    void evict_entry(std::list<server_prompt_cache_state>::iterator it, int64_t pick_idx, double pick_score);
 
     // drop the oldest RAM entry, spilling it to disk first when the disk tier is enabled
     // with evict_value (--cache-evict value): the entry with the least prompt work saved per resident byte instead
