@@ -6700,6 +6700,16 @@ const slot_info_vec_t *   sinfos_in) {
     if (seq_id != -1 && sinfos_in && !mirror_used && !(*sinfos_in)[seq_to_stream[seq_id]].empty()) {
         throw std::runtime_error("failed to restore kv cache: mirrored cache holds cells this one does not");
     }
+
+    // LLAMA_KV_EMPTY_RESTORE_CLEAR=1 (default off): a single-sequence state with no cells empties the destination
+    // sequence, like a state with cells replaces it. Off: the destination keeps its old cells (the base behaviour).
+    // Only when no stream of the file held cells: an empty stream must not clear cells restored from an earlier one.
+    if (seq_id != -1 && !mirror_used) {
+        const char * env = getenv("LLAMA_KV_EMPTY_RESTORE_CLEAR");
+        if (env != nullptr && atoi(env) != 0) {
+            seq_rm(seq_id, -1, -1);
+        }
+    }
 }
 
 //

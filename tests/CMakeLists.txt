@@ -287,6 +287,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     target_include_directories(test-mtp-qsa-compact PRIVATE ${PROJECT_SOURCE_DIR}/src)
     llama_test(test-mtp-state NAME test-prompt-tail-chunks ARGS --tail-chunks)
     llama_test(test-mtp-state NAME test-mtp-draft-ring-restore ARGS --draft-ring-restore-only)
+    llama_test(test-mtp-state NAME test-kv-empty-seq-restore ARGS --empty-seq-restore-only)
 endif()
 
 llama_build(test-llama-archs.cpp)
