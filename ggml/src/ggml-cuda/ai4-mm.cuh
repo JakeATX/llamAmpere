@@ -36,6 +36,19 @@ int  ggml_cuda_ai4_prefill_variant(const ggml_backend_cuda_context & ctx, ggml_t
 // y_into != nullptr: write the routed pairs into y_into (same layout as dst) and leave skipped pairs untouched
 void ggml_cuda_mul_mat_id_ai4(ggml_backend_cuda_context & ctx, const ggml_tensor * dst, float * y_into = nullptr);
 
+// GGML_CUDA_MOE_DISTINCT_STATS=1 (diagnostic, default off): host count of the distinct experts each MoE layer visit
+// routes to (ai4.cu). It reads the routed ids back after a stream sync, so every batch then runs eagerly (no CUDA
+// graph capture or replay, see ggml_cuda_graph_rows_reject).
+static inline bool ggml_cuda_moe_distinct_stats_on() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_MOE_DISTINCT_STATS");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return on;
+}
+// print the MOE_DISTINCT lines gathered so far (no-op when off or nothing new)
+void ggml_cuda_moe_distinct_stats_flush();
+
 // true when ggml_cuda_mul_mat_id_ai4 would take the host-routed reference path (GGML_CUDA_AI4_REF=1 or pre-Ampere)
 bool ggml_cuda_ai4_id_needs_sync(int cc, ggml_type t);
 

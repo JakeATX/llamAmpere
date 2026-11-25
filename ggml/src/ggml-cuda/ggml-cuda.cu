@@ -1453,6 +1453,7 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     ggml_cuda_ink_ai4_preq_free(this);
     ggml_cuda_ai4_exp_turbo_free(this);
     ggml_cuda_prefill_glue_free(this);
+    ggml_cuda_moe_distinct_stats_flush();
 
     // [OPT9] which AI+ drop-in fusions ran (graph builds/captures, not replays); only with one of the switches on
     if (ggml_cuda_ai_fuse_act_enabled() || ggml_cuda_ai_fuse_glu_enabled() || ggml_cuda_ai_mmv_group_spec_enabled()) {
@@ -6626,6 +6627,9 @@ static bool ggml_cuda_graph_rows_reject(const ggml_cgraph * cgraph) {
         const char * s = getenv("GGML_CUDA_GRAPH_MAX_ROWS");
         return (int64_t) (s ? atoll(s) : 0);
     }();
+    if (ggml_cuda_moe_distinct_stats_on()) {
+        return true;   // GGML_CUDA_MOE_DISTINCT_STATS: its id readback synchronizes, so nothing is captured
+    }
     return max_rows > 0 && ggml_cuda_graph_batch_rows(cgraph) > max_rows;
 }
 
