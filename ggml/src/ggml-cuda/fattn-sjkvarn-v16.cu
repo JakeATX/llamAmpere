@@ -844,7 +844,7 @@ void ggml_cuda_flash_attn_ext_sj_kvarn_v16(ggml_backend_cuda_context & ctx, ggml
     if (ggml_cuda_fattn_sj_kvarn_rot(dst)) {
         ggml_cuda_pool_alloc<float> q_rot(ctx.pool(), ggml_nelements(dst->src[0]));
         ggml_tensor q2;
-        ggml_cuda_sj_kvarn_rot256_q_pass(ctx, dst->src[0], q_rot.ptr, &q2);
+        ggml_cuda_sj_kvarn_rot256_q_pass(ctx, dst->src[0], q_rot.ptr, &q2, ggml_flash_attn_ext_is_sj_kunrot(dst)); // KUNROT: Q stays un-rotated
         ggml_tensor d2 = *dst;
         d2.src[0] = &q2;
         v16_dispatch_warps<true>(ctx, &d2);

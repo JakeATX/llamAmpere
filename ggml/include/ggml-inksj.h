@@ -43,7 +43,9 @@ static inline int ggml_inksj_half(int h, int r) {
 // INKKV candidate A (LLAMA_INKKV_KUNROT, opt-in): the cache holds K in the un-rotated basis (V stays rotated). A fused-
 // rotation SJ-KVaRN node (op_params[GGML_SJKVARN_ROT_PARAM] == 256) flagged here takes Q un-rotated and keeps it so (no
 // Q rotation anywhere: Q.K needs both in one basis), and still un-rotates its output (V basis). Slot op_params[13] is
-// free on FA nodes. Backends that do not read the flag would rotate Q against an un-rotated K: the CUDA SJ paths read it.
+// SHARED with the INKPREFILL D128 marker (ggml-inksjd128.h, magic 0x494b44): the pair builder sets KUNROT first, so a
+// KUNROT node never gets the D128 marker and the D128 path (whose expand un-rotates K) declines it. Backends that do not
+// read the flag would rotate Q against an un-rotated K: the CUDA SJ paths read it.
 #define GGML_INKSJ_KUNROT_PARAM 13
 #define GGML_INKSJ_KUNROT_MAGIC 0x4b55
 

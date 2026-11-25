@@ -5,6 +5,7 @@
 
 #define FATTN_SJKVARN_STREAM_KERNEL_ONLY
 #include "fattn-sjkvarn-w8.cuh"
+#include "ggml-inksj.h" // ggml_flash_attn_ext_is_sj_kunrot (LLAMA_INKKV_KUNROT)
 #include "fattn-sjkvarn-stream.cuh"
 #include "qsa-resident-clock.cuh"
 
@@ -143,7 +144,7 @@ static void w8_launch_rot_checked(ggml_backend_cuda_context & ctx, ggml_tensor *
     }
     ggml_cuda_pool_alloc<float> q_rot(ctx.pool(), ggml_nelements(dst->src[0]));
     ggml_tensor q2;
-    ggml_cuda_sj_kvarn_rot256_q_pass(ctx, dst->src[0], q_rot.ptr, &q2);
+    ggml_cuda_sj_kvarn_rot256_q_pass(ctx, dst->src[0], q_rot.ptr, &q2, ggml_flash_attn_ext_is_sj_kunrot(dst)); // KUNROT: Q stays un-rotated
     ggml_tensor d2 = *dst;
     d2.src[0] = &q2;
     w8_launch_impl<NSTAGE, true, raw_k>(ctx, &d2);
