@@ -1994,11 +1994,15 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
     }
 
     if (!is_full) {
+        // logged first: a caller that does not catch ends in std::terminate, which prints no location
+        LLAMA_LOG_ERROR("%s: refused: seq %d -> %d, range [%d, %d): only whole sequences can be copied across streams\n",
+                __func__, seq_id_src, seq_id_dst, p0, p1);
         throw std::runtime_error("seq_cp() is only supported for full KV buffers");
     }
     // Check before queuing a copy or changing destination metadata. The server
     // can abandon prefix reuse and read the prompt if a seal did not complete.
     if (sj_kvarn.enabled() && sj_kvarn_st[s0].B_pending != sj_kvarn_st[s0].B) {
+        LLAMA_LOG_ERROR("%s: refused: seq %d -> %d while a seal of the source stream is pending\n", __func__, seq_id_src, seq_id_dst);
         throw std::runtime_error("SJ-KVaRN cache: seq_cp while a seal is pending");
     }
 
