@@ -2184,7 +2184,9 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot) {
         ggml_backend_dev_t hd = ggml_backend_buft_get_device(hb);
         // raw row copies are only valid for plain row-major heads: no rotation folded into the head, no EXL3 rows
         // (rebuilt by llama_draft_compact_build), no AI+ slab layouts
+        // a head sharded by tensor split has no plain rows to copy (the Meta buffer only reads whole chunks)
         if (n_sel >= head->ne[1] || !ggml_is_contiguous(head) || ggml_get_type_traits(head->type)->to_float == nullptr ||
+                head_model->split_mode() == LLAMA_SPLIT_MODE_TENSOR ||
                 head_model->hadamard_rotations.count(head) || head_model->hadamard_inverses.count(head) ||
                 ggml_exl3_bits(head->type) != 0 || ggml_ai4_rate(head->type) != 0 || ggml_ait_rate(head->type) != 0 ||
                 (!ggml_backend_buft_is_host(hb) && (hd == nullptr || ggml_backend_dev_buffer_type(hd) != hb))) {
