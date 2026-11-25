@@ -86,10 +86,22 @@ common_tool_args_result common_tool_args_repair(const std::string & args, const 
     if (!in_string) {
         // A cut right after digits may have dropped more digits ("12" of "125"): the closed text would parse with a
         // silently different number, which no schema check can catch, so it is not repaired.
+        // The last token is a number only if it starts with a digit or '-' ("1e" is, the 'e' ending "false" or
+        // "true" is not).
         const size_t last = args.find_last_not_of(" \t\r\n");
-        if (last != std::string::npos && strchr("0123456789.eE+-", args[last]) != nullptr) {
-            return { COMMON_TOOL_ARGS_REJECTED, "", "cut inside a number" };
+        if (last != std::string::npos) {
+            size_t first = last;
+            while (first > 0 && strchr("0123456789.eE+-", args[first - 1]) != nullptr) {
+                first--;
+            }
+            if (strchr("0123456789.eE+-", args[last]) != nullptr && strchr("0123456789-", args[first]) != nullptr) {
+                return { COMMON_TOOL_ARGS_REJECTED, "", "cut inside a number" };
+            }
         }
+        // Any other cut outside a string (right after a complete value, array element or key/value pair, or right
+        // after an opening bracket) may have dropped later array items or optional properties, which no schema check
+        // can see: not repaired. Only a cut inside a string value is closed.
+        return { COMMON_TOOL_ARGS_REJECTED, "", "cut outside a string value: later items may be missing" };
     }
 
     std::string out = args;

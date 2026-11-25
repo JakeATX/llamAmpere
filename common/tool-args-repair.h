@@ -7,8 +7,9 @@
 
 // Repair of cut-off tool-call arguments (JSON text that ends early).
 //
-// Only text that does not parse is ever touched. The repair closes an open string and appends the missing ']' / '}'
-// in nesting order, nothing else. The result is kept only if it parses to an object and matches the tool's JSON
+// Only text that does not parse is ever touched, and only a cut inside a string value is repaired (a cut after a
+// complete value, element or pair may have dropped later items, so it is refused). The repair closes the open string
+// and appends the missing ']' / '}' in nesting order, nothing else. The result is kept only if it parses to an object and matches the tool's JSON
 // schema (types, enums, required properties, additionalProperties: false); otherwise the input is reported as
 // rejected and the caller keeps its current behaviour.
 

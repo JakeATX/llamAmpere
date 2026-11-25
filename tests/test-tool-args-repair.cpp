@@ -127,13 +127,13 @@ int main() {
     const bad_case bad[] = {
         { "read_file",   R"({"path": "a.txt", "start_line": "12)" },        // string where an integer is required
         { "read_file",   R"({"path": "a.txt", "bogus": "y)" },              // additionalProperties: false
-        { "read_file",   R"({"start_line": 3, "end_line": 9, "path": ["a.txt")" }, // array where a string is required
+        { "read_file",   R"({"start_line": 3, "end_line": 9, "path": ["a.txt)" }, // array where a string is required
         { "web_search",  R"({"query": "x", "recency": "mon)" },             // cut enum value
-        { "web_search",  R"({"max_results": 5, "recency": "week")" },        // required "query" missing
+        { "web_search",  R"({"max_results": 5, "recency": "week)" },        // required "query" missing
         { "edit_file",   R"({"path": "x", "edits": [{"old": "a)" },          // item missing required "new"
-        { "edit_file",   R"({"path": "x", "edits": {"old": "a", "new": "b")" }, // object where an array is required
+        { "edit_file",   R"({"path": "x", "edits": {"old": "a", "new": "b)" }, // object where an array is required
         { "edit_file",   R"({"path": "x", "edits": [{"old": "a", "new": "b"}], "dry_run": "fal)" }, // string for boolean
-        { "run_command", R"({"cwd": "/tmp", "env": {"A": "1")" },            // required "command" missing
+        { "run_command", R"({"cwd": "/tmp", "env": {"A": "1)" },            // required "command" missing
         { "run_command", R"({"command": "ls", "timeout_s": "6)" },          // string for integer
     };
     int n_bad = 0;
@@ -141,6 +141,25 @@ int main() {
         const auto r = common_tool_args_repair(b.cut, schema_of(b.tool));
         CHECK(r.status == COMMON_TOOL_ARGS_REJECTED, "%s schema-breaking cut was not rejected: %s", b.tool, b.cut);
         printf("schema-break %-12s -> %s (%s)\n", b.tool, r.status == COMMON_TOOL_ARGS_REJECTED ? "rejected" : "ACCEPTED", r.reason.c_str());
+        n_bad++;
+    }
+
+    // 3b. rejection reasons for cuts outside a string: a literal ending in 'e' is not a number; a cut right after a
+    //     complete pair or array element is refused (later items may be missing)
+    struct reason_case { const char * tool; const char * cut; const char * reason; };
+    const reason_case why_cases[] = {
+        { "edit_file", R"({"path": "x", "edits": [{"old": "a", "new": "b"}], "dry_run": false)", "cut outside a string value" },
+        { "edit_file", R"({"path": "x", "edits": [{"old": "a", "new": "b"}], "dry_run": true )", "cut outside a string value" },
+        { "edit_file", R"({"path": "x", "edits": [{"old": "a", "new": "b"})",                    "cut outside a string value" },
+        { "read_file", R"({"path": "a.txt")",                                                    "cut outside a string value" },
+        { "read_file", R"({"path": "a.txt", "start_line": 1e)",                                  "cut inside a number" },
+        { "read_file", R"({"path": "a.txt", "start_line": -)",                                   "cut inside a number" },
+        { "read_file", R"({"path": "a.txt", "start_line": 12)",                                  "cut inside a number" },
+    };
+    for (const auto & w : why_cases) {
+        const auto r = common_tool_args_repair(w.cut, schema_of(w.tool));
+        CHECK(r.status == COMMON_TOOL_ARGS_REJECTED && r.reason.rfind(w.reason, 0) == 0,
+              "%s: want rejected '%s', got status %d '%s'", w.cut, w.reason, (int) r.status, r.reason.c_str());
         n_bad++;
     }
 
