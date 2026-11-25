@@ -1048,6 +1048,22 @@ def train_surgery(args: argparse.Namespace) -> None:
                 torch.tensor([args.lsa_far_bias_init], dtype=torch.float32, device=device), requires_grad=True
             )
 
+    # Optional resume from a previously saved surgery overlay (loads adapted weights + far biases before fresh zero-init LoRA)
+    if args.resume_overlay:
+        ov = torch.load(args.resume_overlay, map_location="cpu", weights_only=False)
+        ov_layers = ov["layers"]
+        ov_fb = ov.get("lsa_far_bias", [0.0] * model.n_phys)
+        for il in mod_layers:
+            if il not in ov_layers and str(il) not in ov_layers:
+                raise KeyError(f"Resume overlay missing layer {il}")
+            ld = ov_layers[il] if il in ov_layers else ov_layers[str(il)]
+            attn = model.layers[il].attn
+            for k in ("wq", "wk", "wv", "wo"):
+                getattr(attn, k).data.copy_(ld[k].to(device=device, dtype=getattr(attn, k).dtype))
+            attn.rel_bias.data = ld["rel_bias"].to(device=device, dtype=torch.float32)
+            attn.lsa_far_bias.data.fill_(float(ov_fb[il]))
+        print(f"[resume] loaded adapted weights & far biases from {args.resume_overlay} (start_step={args.start_step})", flush=True)
+
     # Configure trainable parameters according to --train-mode
     bias_params: List[nn.Parameter] = []
     scalar_bias_params: List[nn.Parameter] = []
@@ -1131,6 +1147,10 @@ def train_surgery(args: argparse.Namespace) -> None:
         return _fn
 
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, [lr_lambda_group(g["name"]) for g in param_groups])
+    if args.start_step > 0:
+        scheduler.last_epoch = args.start_step
+        for pg, lam in zip(optimizer.param_groups, scheduler.lr_lambdas):
+            pg["lr"] = pg["initial_lr"] * lam(args.start_step)
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1232,8 +1252,8 @@ def train_surgery(args: argparse.Namespace) -> None:
     metrics_log.append({"step": 0, **v0})
 
     aborted_reason = None
-    last_step = 0
-    for step in range(1, args.steps + 1):
+    last_step = args.start_step
+    for step in range(args.start_step + 1, args.steps + 1):
         if args.max_wall_sec > 0 and (time.time() - t_start) >= args.max_wall_sec:
             aborted_reason = f"wall_budget_reached: elapsed={time.time() - t_start:.1f}s >= {args.max_wall_sec}s before step {step}"
             print(f"[budget] {aborted_reason}", flush=True)
@@ -1478,6 +1498,8 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--lora-rank", type=int, default=16)
     ap.add_argument("--lora-alpha", type=float, default=16.0)
     ap.add_argument("--steps", type=int, default=42)
+    ap.add_argument("--start-step", type=int, default=0)
+    ap.add_argument("--resume-overlay", type=str, default=None)
     ap.add_argument("--stage1-steps", type=int, default=8)
     ap.add_argument("--warmup-steps", type=int, default=4)
     ap.add_argument("--log-every", type=int, default=6)
