@@ -5178,8 +5178,22 @@ kq_mask_deferred * kq_mask_deferred_find(const ggml_tensor * t) {
 }
 } // namespace
 
+// TREELITE-b: see llama-kv-cache.h
+static thread_local const ggml_tensor * g_kq_defer_blocked[4] = { nullptr, nullptr, nullptr, nullptr };
+
+void llama_kq_mask_defer_block(const ggml_tensor * const * masks, size_t n) {
+    for (size_t i = 0; i < 4; ++i) {
+        g_kq_defer_blocked[i] = i < n ? masks[i] : nullptr;
+    }
+}
+
 bool llama_kq_mask_deferred_set(const ggml_tensor * t, int64_t n_kv, std::vector<int32_t> && n_visible,
                                 const char * tag, bool has_host_ref) {
+    for (const ggml_tensor * b : g_kq_defer_blocked) {
+        if (b != nullptr && b == t) {
+            return false; // the caller fills the mask on the host
+        }
+    }
     if (!t || !t->data || t->type != GGML_TYPE_F16 || n_kv <= 0 || t->ne[0] != n_kv ||
             !ggml_is_contiguous(t) || ggml_nrows(t) != (int64_t) n_visible.size()) {
         return false;

@@ -644,6 +644,16 @@ extern "C" {
     LLAMA_API uint32_t llama_n_ubatch   (const struct llama_context * ctx);
     LLAMA_API uint32_t llama_n_seq_max  (const struct llama_context * ctx);
     LLAMA_API uint32_t llama_n_rs_seq   (const struct llama_context * ctx);
+    // TREELITE-b (light tree verify, src/llama-spec-leaf.h). Arms a tree leaf for the decode calls that follow: the
+    // ubatch whose last row sits at position leaf_pos runs that row as a leaf, a token whose context is the cache plus
+    // the rows before the n_skip rows in front of it (n_skip >= 1: the other branch, which the leaf does not see).
+    // The leaf is stored at leaf_pos like a chain row; the caller removes it again (llama_memory_seq_rm from leaf_pos)
+    // before the sequence continues. Returns false, with nothing armed, when the context cannot run a leaf (only the
+    // Inkling 2 hybrid memory with one sequence per decode, no LSA). Never armed: no code path changes.
+    LLAMA_API bool     llama_spec_leaf_set(struct llama_context * ctx, llama_pos leaf_pos, int32_t n_skip);
+    // disarms; returns how many ubatches ran with the leaf since llama_spec_leaf_set (the caller expects exactly 1,
+    // anything else means the leaf row was decoded as a plain chain row and must not be used)
+    LLAMA_API int32_t  llama_spec_leaf_end(struct llama_context * ctx);
     // widest batch (tokens per sequence) whose whole length can be rolled back in place on a recurrent/hybrid
     // context (LLAMA_RS_KEEP_BASE=1, ring layout); 0 = not available
     LLAMA_API uint32_t llama_n_rs_keep_base(void);
