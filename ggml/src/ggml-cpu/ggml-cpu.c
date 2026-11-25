@@ -462,6 +462,12 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
         .vec_dot_type             = GGML_TYPE_F32,
         .nrows                    = 1,
     },
+    [GGML_TYPE_AI65NL] = {
+        .from_float               = NULL,
+        .vec_dot                  = NULL, // whole-operation slab reference path
+        .vec_dot_type             = GGML_TYPE_F32,
+        .nrows                    = 1,
+    },
     [GGML_TYPE_AIT2] = {
         .from_float               = NULL,
         .vec_dot                  = NULL,
@@ -1868,7 +1874,7 @@ void ggml_compute_forward_mul_mat(
         ggml_compute_forward_mul_mat_exl3(params, dst);
         return;
     }
-    if (ggml_ai4_rate(src0->type) != 0 || src0->type == GGML_TYPE_AI8H) {
+    if (ggml_ai4_rate(src0->type) != 0 || src0->type == GGML_TYPE_AI8H || src0->type == GGML_TYPE_AI65NL) {
         ggml_compute_forward_mul_mat_ai4(params, dst);
         return;
     }
@@ -2612,7 +2618,7 @@ collect_cache:
 static void ggml_compute_forward_mul_mat_id(
         const struct ggml_compute_params * params,
               struct ggml_tensor * dst) {
-    if (ggml_ai4_rate(dst->src[0]->type) != 0 || dst->src[0]->type == GGML_TYPE_AI8H) {
+    if (ggml_ai4_rate(dst->src[0]->type) != 0 || dst->src[0]->type == GGML_TYPE_AI8H || dst->src[0]->type == GGML_TYPE_AI65NL) {
         ggml_compute_forward_mul_mat_id_ai4(params, dst);
         return;
     }
@@ -3839,7 +3845,7 @@ struct ggml_cplan ggml_graph_plan(
                     {
                         const enum ggml_type vec_dot_type = type_traits_cpu[node->src[0]->type].vec_dot_type;
 
-                        if (ggml_ai4_rate(node->src[0]->type) != 0 || node->src[0]->type == GGML_TYPE_AI8H) {
+                        if (ggml_ai4_rate(node->src[0]->type) != 0 || node->src[0]->type == GGML_TYPE_AI8H || node->src[0]->type == GGML_TYPE_AI65NL) {
                             cur = (size_t) n_tasks * 16 * node->src[0]->ne[0] * sizeof(float);
                             if (ggml_cpu_ai4_avx2_use(node)) {   // opt-in GGML_CPU_AI4_AVX2=1: + rotated activations
                                 cur = ggml_cpu_ai4_avx2_work_size(node, n_tasks);
@@ -3868,7 +3874,7 @@ struct ggml_cplan ggml_graph_plan(
                             break;
                         }
                         cur = 0;
-                        if (ggml_ai4_rate(node->src[0]->type) != 0 || node->src[0]->type == GGML_TYPE_AI8H) {
+                        if (ggml_ai4_rate(node->src[0]->type) != 0 || node->src[0]->type == GGML_TYPE_AI8H || node->src[0]->type == GGML_TYPE_AI65NL) {
                             cur = (size_t) n_tasks * 16 * node->src[0]->ne[0] * sizeof(float);
                             if (ggml_cpu_ai4_avx2_use(node)) {   // opt-in GGML_CPU_AI4_AVX2=1: + rotated activations
                                 cur = ggml_cpu_ai4_avx2_work_size(node, n_tasks);
@@ -4097,7 +4103,7 @@ static bool ggml_moe_cache_can_fuse(
     }
 
     if (cgraph->nodes[node_n]->src[0] &&
-            (ggml_ai4_rate(cgraph->nodes[node_n]->src[0]->type) != 0 || cgraph->nodes[node_n]->src[0]->type == GGML_TYPE_AI8H)) {
+            (ggml_ai4_rate(cgraph->nodes[node_n]->src[0]->type) != 0 || cgraph->nodes[node_n]->src[0]->type == GGML_TYPE_AI8H || cgraph->nodes[node_n]->src[0]->type == GGML_TYPE_AI65NL)) {
         return false;
     }
 

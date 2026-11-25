@@ -330,6 +330,10 @@ extern "C" {
         // Placeholder numbers for formats that are still being refined. They are NOT assigned format numbers: the final
         // numbers are decided at release, and files written with a TEST number are for tests only (they may stop loading).
         // The sub-scale (s32i4) layouts live here; the earlier layouts that were written as 131 / 132 / 144 do not load.
+        // AI6.5NL (Base-45 sign-magnitude paired non-linear INT8, SPAN=128) with 4-bit /32 sub-scales: 16 rows x 128 K units,
+        // 1,728 bytes per unit (108 bytes per row, 6.750 bpw), any K % 128 == 0, H256 rotation when K % 256 == 0 else H128.
+        GGML_TYPE_AI65NL_TEST = 150,
+        GGML_TYPE_AI65NL      = GGML_TYPE_AI65NL_TEST,
         GGML_TYPE_AI8H_TEST   = 151, // Hadamard-rotated 8-bit integer with 4-bit /32 sub-scales (SPAN=128, 16-row slabs, 8.250 bpw)
         GGML_TYPE_AI8H        = GGML_TYPE_AI8H_TEST,
         GGML_TYPE_COUNT   = 152,

@@ -114,6 +114,8 @@ static void ggml_cuda_q8p_to_blocks(const ggml_tensor * t) {
 #include "ggml-cuda/inkdyn.cuh"
 #include "ggml-cuda/inkpreq.cuh"
 #include "ggml-cuda/ai4-exp-turbo.cuh"
+#include "ggml-cuda/ai65a16.cuh"
+#include "ggml-cuda/ai65-coop128.cuh"
 #include "ggml-cuda/dspark-head.cuh"
 #include "ggml-cuda/unary.cuh"
 #include "ggml-cuda/upscale.cuh"
@@ -1918,7 +1920,7 @@ static size_t ggml_backend_cuda_buffer_type_get_alloc_size_for_device(
 
     // Fractional row-scale and AI8H slab kernels read complete slabs, with no generic row padding.
     if (ggml_is_quantized(tensor->type) && tensor->type != GGML_TYPE_AIF25_U2 && tensor->type != GGML_TYPE_AIF175_U2 &&
-        tensor->type != GGML_TYPE_AIF25_U2_512 && tensor->type != GGML_TYPE_AI8H) {
+        tensor->type != GGML_TYPE_AIF25_U2_512 && tensor->type != GGML_TYPE_AI8H && tensor->type != GGML_TYPE_AI65NL) {
         if (ne0 % MATRIX_ROW_PADDING != 0) {
             GGML_ASSERT(tensor->nb[0] == ggml_element_size(tensor));
             size += ggml_row_size(tensor->type, MATRIX_ROW_PADDING - ne0 % MATRIX_ROW_PADDING);
@@ -4003,10 +4005,14 @@ static bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
     }
 
     // CR and AI8H weights need their activations rotated first, not supported by the fused kernels
+    // AI65NL supports dense plain GLU fusion (T=1 inline WHT) only, not MUL_MAT_ID or bias/scale.
     if (ffn_up->src[0]->type == GGML_TYPE_Q8_CR ||
             ffn_up->src[0]->type == GGML_TYPE_Q5_CR ||
             ffn_up->src[0]->type == GGML_TYPE_Q6_CR ||
             ffn_up->src[0]->type == GGML_TYPE_AI8H) {
+        return false;
+    }
+    if (ffn_up->src[0]->type == GGML_TYPE_AI65NL && (!is_mul_mat || has_bias || has_scale)) {
         return false;
     }
 
@@ -4076,7 +4082,7 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor, bool
     const bool is_tq_weight = (src0->type == GGML_TYPE_TQ4_1S || src0->type == GGML_TYPE_TQ3_1S);
     bool use_mul_mat_vec_q = ggml_is_quantized(src0->type) && !bad_padding_clear && !is_tq_weight &&
                              ggml_exl3_bits(src0->type) == 0 && ggml_ai4_rate(src0->type) == 0 && ggml_ait_rate(src0->type) == 0 && src0->type != GGML_TYPE_AIF25_U && src0->type != GGML_TYPE_AIF25_U2 && src0->type != GGML_TYPE_AIF175_U2 && src0->type != GGML_TYPE_AIF25_U2_512 &&
-                             src0->type != GGML_TYPE_AI8H &&
+                             src0->type != GGML_TYPE_AI8H && src0->type != GGML_TYPE_AI65NL &&
                              src0->type != GGML_TYPE_Q8_CR &&
                              src0->type != GGML_TYPE_Q5_CR &&
                              src0->type != GGML_TYPE_Q6_CR &&
@@ -4648,6 +4654,10 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         ggml_cuda_op_mul_mat_ai8h(ctx, src0, src1, dst);
         return;
     }
+    if (src0->type == GGML_TYPE_AI65NL) {
+        ggml_cuda_mul_mat_ai65nl(ctx, src0, src1, dst);
+        return;
+    }
 
     if (ggml_ai4_rate(src0->type) != 0) {
         ggml_cuda_mul_mat_ai4(ctx, src0, src1, dst);
@@ -4863,6 +4873,9 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
     if (src0->type == GGML_TYPE_AI8H) {
         return ggml_cuda_ai8h_id_needs_sync(cc, src0->type);
     }
+    if (src0->type == GGML_TYPE_AI65NL) {
+        return ggml_cuda_ai65nl_id_needs_sync(cc, dst);
+    }
 
     if (ggml_ai4_rate(src0->type) != 0) {
         return ggml_cuda_ai4_id_needs_sync(cc, src0->type);
@@ -4925,6 +4938,10 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const bool is_tq_weight_id = (src0->type == GGML_TYPE_TQ4_1S || src0->type == GGML_TYPE_TQ3_1S);
     if (src0->type == GGML_TYPE_AI8H) {
         ggml_cuda_op_mul_mat_id_ai8h(ctx, dst);
+        return;
+    }
+    if (src0->type == GGML_TYPE_AI65NL) {
+        ggml_cuda_mul_mat_id_ai65nl(ctx, dst);
         return;
     }
 
@@ -10352,7 +10369,7 @@ static ggml_type ggml_cuda_add_rms_q8_consumer_type(const ggml_backend_cuda_cont
             continue;
         }
         const ggml_tensor * w = node->src[0];
-        const bool rotated = w->type == GGML_TYPE_Q8_CR || w->type == GGML_TYPE_Q5_CR || w->type == GGML_TYPE_Q6_CR || w->type == GGML_TYPE_AI8H;
+        const bool rotated = w->type == GGML_TYPE_Q8_CR || w->type == GGML_TYPE_Q5_CR || w->type == GGML_TYPE_Q6_CR || w->type == GGML_TYPE_AI8H || w->type == GGML_TYPE_AI65NL;
         if (rotated || w->buffer == nullptr || ggml_exl3_bits(w->type) != 0 || ggml_ai4_rate(w->type) != 0 || ggml_ait_rate(w->type) != 0 || (w->type == GGML_TYPE_AIF25_U || w->type == GGML_TYPE_AIF25_U2 || w->type == GGML_TYPE_AIF175_U2 || w->type == GGML_TYPE_AIF25_U2_512) ||
                 ggml_get_op_params_i32(node, 1) == GGML_HINT_SRC0_IS_HADAMARD ||
                 ggml_cuda_mul_mat_route(w, act, node, cc, warp_size) != GGML_CUDA_MM_ROUTE_MMVQ) {
@@ -11131,7 +11148,7 @@ static bool ggml_cuda_try_hc_up_q8(ggml_backend_cuda_context & ctx, ggml_cgraph 
         const ggml_tensor * node = cgraph->nodes[j];
         if (node->op == GGML_OP_MUL_MAT && node->src[1] == dst) {
             const ggml_tensor * w = node->src[0];
-            const bool rotated = w->type == GGML_TYPE_Q8_CR || w->type == GGML_TYPE_Q5_CR || w->type == GGML_TYPE_Q6_CR || w->type == GGML_TYPE_AI8H;
+            const bool rotated = w->type == GGML_TYPE_Q8_CR || w->type == GGML_TYPE_Q5_CR || w->type == GGML_TYPE_Q6_CR || w->type == GGML_TYPE_AI8H || w->type == GGML_TYPE_AI65NL;
             if (rotated || w->buffer == nullptr || ggml_exl3_bits(w->type) != 0 || ggml_ai4_rate(w->type) != 0 ||
                     ggml_get_op_params_i32(node, 1) == GGML_HINT_SRC0_IS_HADAMARD ||
                     ggml_cuda_mul_mat_route(w, dst, node, cc, warp_size) != GGML_CUDA_MM_ROUTE_MMVQ) {
@@ -11547,9 +11564,12 @@ static bool ggml_cuda_ai_mmv_group_member(const ggml_tensor * n) {
     const ggml_type t = w->type;
     // [OPT9] GGML_CUDA_AI_MMV_GROUP_SPEC=1 groups all 11 AI+ unit layouts (the 9..32-token launch takes every layout;
     // at <= 8 tokens ggml_cuda_mul_mat_ai4_group still takes only these four)
-    return (t == GGML_TYPE_AIT4_U || t == GGML_TYPE_AIT5_U || t == GGML_TYPE_AIT2_U || t == GGML_TYPE_AIT3_U ||
-            (ggml_cuda_ai_mmv_group_spec_enabled() && ggml_ai4_rate(t) != 0)) &&
-           w->op == GGML_OP_NONE && w->ne[2] == 1 && w->ne[3] == 1 && w->ne[1] > 128 && w->ne[1] % 16 == 0 &&
+    const bool is_ai65nl = (t == GGML_TYPE_AI65NL) && (w->ne[0] % 128 == 0);
+    const bool is_ait = t != GGML_TYPE_AI65NL &&
+            (t == GGML_TYPE_AIT4_U || t == GGML_TYPE_AIT5_U || t == GGML_TYPE_AIT2_U || t == GGML_TYPE_AIT3_U ||
+             (ggml_cuda_ai_mmv_group_spec_enabled() && ggml_ai4_rate(t) != 0));
+    return (is_ait ? (w->ne[1] > 128) : (is_ai65nl && w->ne[1] >= 16)) &&
+           w->op == GGML_OP_NONE && w->ne[2] == 1 && w->ne[3] == 1 && w->ne[1] % 16 == 0 &&
            n->src[1]->type == GGML_TYPE_F32 && n->type == GGML_TYPE_F32 && ggml_get_op_params_i32(n, 1) == 0;
 }
 
@@ -11612,7 +11632,8 @@ static void ggml_cuda_ai_mmv_group_optimize(ggml_cgraph * g) {
         while (base->view_src) {
             base = base->view_src;
         }
-        const int max_grp = (a->src[0]->type == GGML_TYPE_AI8H) ? 8 : GGML_CUDA_AI4_GRP_MAX;
+        const int max_grp = (a->src[0]->type == GGML_TYPE_AI8H) ? 8 :
+                            (a->src[0]->type == GGML_TYPE_AI65NL) ? 4 : GGML_CUDA_AI4_GRP_MAX;
         for (int j = i + 1; j < n && cnt < max_grp; ++j) {
             const ggml_tensor * k = g->nodes[j];
             const bool pure_view = k->op == GGML_OP_VIEW || k->op == GGML_OP_RESHAPE || k->op == GGML_OP_PERMUTE ||
@@ -11623,6 +11644,9 @@ static void ggml_cuda_ai_mmv_group_optimize(ggml_cgraph * g) {
             }
             if (!taken[j] && (a->src[0]->type == GGML_TYPE_AI8H ? kb : k->view_src) == base && !pure_view) {
                 break;   // writes the shared activations in place: no later member may move above it
+            }
+            if (!taken[j] && a->src[0]->type == GGML_TYPE_AI65NL && k->op == GGML_OP_GLU && (k->src[0] == a || k->src[1] == a)) {
+                break;   // AI65NL: preserve {gate, up, GLU} adjacency for its fused GLU kernel
             }
             if (!taken[j] && ggml_cuda_grp_pair(a, g->nodes[j])) {
                 taken[j] = 1;
@@ -11644,9 +11668,11 @@ static int ggml_cuda_try_ai_mmv_group(ggml_backend_cuda_context & ctx, ggml_cgra
     if (!ggml_cuda_ai_mmv_group_on() || !ctx.stream_context().concurrent_events.empty() || !ggml_cuda_ai_mmv_group_member(a)) {
         return 0;
     }
+    const bool is_ai65nl = (a->src[0]->type == GGML_TYPE_AI65NL);
+    const int  max_grp   = is_ai65nl ? 4 : GGML_CUDA_AI4_GRP_MAX;
     ggml_tensor * dsts[GGML_CUDA_AI4_GRP_MAX] = { a };
     int n = 1;
-    while (i + n < cgraph->n_nodes && n < GGML_CUDA_AI4_GRP_MAX) {
+    while (i + n < cgraph->n_nodes && n < max_grp) {
         ggml_tensor * b = cgraph->nodes[i + n];
         if (!ggml_cuda_ai_mmv_group_pair(a, b) || (b->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
             break;
@@ -11661,6 +11687,17 @@ static int ggml_cuda_try_ai_mmv_group(ggml_backend_cuda_context & ctx, ggml_cgra
         if (!w->buffer || w->buffer->buft != ggml_backend_cuda_buffer_type(ctx.device)) {
             return 0;   // split / host / foreign weights keep their own path
         }
+    }
+    if (is_ai65nl) {
+        // Never steal {gate, up, GLU} from fused k_ai65nl_t1_dense_glu!
+        if (n == 2 && i + 2 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_GLU) {
+            const ggml_tensor * glu = cgraph->nodes[i + 2];
+            if ((glu->src[0] == dsts[0] && glu->src[1] == dsts[1]) ||
+                (glu->src[0] == dsts[1] && glu->src[1] == dsts[0])) {
+                return 0;
+            }
+        }
+        return ggml_cuda_ai65nl_a16_group_try(ctx, dsts, n) ? n - 1 : 0;
     }
     return ggml_cuda_mul_mat_ai4_group(ctx, dsts, n) ? n - 1 : 0;
 }
@@ -16139,6 +16176,19 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 break;
             }
 
+            if (src0->type == GGML_TYPE_AI65NL && op == GGML_OP_MUL_MAT) {
+                const ggml_glu_op gop = ggml_get_glu_op(glu);
+                const bool oai_ok = (gop != GGML_GLU_OP_SWIGLU_OAI) ||
+                    (ggml_get_op_params_f32(glu, 2) == 1.702f && ggml_get_op_params_f32(glu, 3) == 7.0f);
+                if (oai_ok && ggml_cuda_ai65nl_a16_glu_try(
+                        *cuda_ctx, src0, gate->src[0], src1, glu, gop, ggml_get_op_params_f32(glu, 3))) {
+                    cuda_ctx->fusion_stats.mul_mat_glu++;
+                    fused_mul_mat_vec = true;
+                    fused_node_count  = 3;
+                    break;
+                }
+            }
+
             if (ggml_cuda_should_fuse_mul_mat_q(up, gate, glu)) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate      = gate->src[0];
@@ -18920,6 +18970,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 if (a->type == GGML_TYPE_AI8H) {
                     const int cc = ggml_cuda_info().devices[dev_ctx->device].cc;
                     return ggml_cuda_ai8h_supported(op, cc);
+                }
+                if (a->type == GGML_TYPE_AI65NL) {
+                    return ggml_cuda_ai65nl_supported(op);
                 }
                 if (ggml_ai4_rate(a->type) != 0) {
                     return ggml_cuda_ai4_supported(op);
