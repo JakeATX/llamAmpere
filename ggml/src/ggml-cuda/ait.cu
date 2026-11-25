@@ -33,6 +33,7 @@
 // GGML_CUDA_AIT4_EARLY_X=1 loads each activation vector before decoding its weight group.
 // GGML_CUDA_AIT4_BOUNDS=1 sets the plain decode thread bound to 384 for a larger register budget.
 #include "ait.cuh"
+#include "ait-v8.cuh"
 #include <set>
 #include <tuple>
 #include "ait-mm.cuh"
@@ -1045,6 +1046,14 @@ static void ait_fast_nt(ggml_backend_cuda_context & ctx, const uint8_t * W, cons
         }
     }
     k_ait_actq<NT><<<NT * S, 64, 0, stream>>>(X, W, xq.get(), sa.get(), actq_zero, M, K, k);
+    if constexpr (NT == 7 || NT == 8) {
+        if (ggml_cuda_ait_v8_enabled() && (k == 3 || k == 4) && code == 0 && full && ordered &&
+            !fuse && !use_v && occ == 0 && !ait_kernel_exp && !neighbor4 && warps == 12 &&
+            ggml_cuda_ait_v8_try(ctx, w, xq.get(), sa.get(), Y, M, K, k, NT, partial, cta ? cta_mode : 0)) {
+            finish();
+            return;
+        }
+    }
     static const bool bounds4 = ait_env_int("GGML_CUDA_AIT4_BOUNDS", 0) == 1;
     if (bounds4 && k == 4 && code == 0 && full && warps <= 12 && occ == 0) {
         k_ait_mmv<4, NT, true, 0, 0, 4, false, false, false, false, false, false, false, true><<<grid, block, 0, stream>>>(w, xq.get(), sa.get(), Y, M, K, nullptr, 0, partial);
