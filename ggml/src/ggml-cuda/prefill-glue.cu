@@ -572,7 +572,8 @@ struct pf_consumer_route {
     bool valid = false;
 };
 
-static pf_consumer_route pf_inspect_consumer(const ggml_backend_cuda_context & ctx, const ggml_tensor * mm) {
+static pf_consumer_route pf_inspect_consumer(const ggml_backend_cuda_context & ctx, const ggml_tensor * mm,
+        bool allow_wide_id = false) {
     pf_consumer_route r;
     const ggml_tensor * src0 = mm->src[0];
     const ggml_tensor * src1 = mm->src[1];
@@ -604,7 +605,8 @@ static pf_consumer_route pf_inspect_consumer(const ggml_backend_cuda_context & c
     }
     if (ggml_ai4_rate(src0->type) != 0 && is_id && ggml_cuda_ai4_supported(mm) && !ggml_cuda_ai4_id_needs_sync(cc, src0->type)) {
         const int64_t n_rows = src1->ne[1] * src1->ne[2];
-        if (n_rows <= 65535 && src1->ne[3] == 1) {
+        const int64_t max_id_rows = allow_wide_id ? (int64_t) INT32_MAX : (int64_t) 65535;
+        if (n_rows > 0 && n_rows <= max_id_rows && src1->ne[3] == 1) {
             const int variant = ggml_cuda_ai4_prefill_variant(ctx, src0->type, (int) M, (int) n_rows, (int) K, true);
             r.kind  = ggml_backend_cuda_context::PREFILL_ACT_AI4;
             r.param = xsh | (variant << 1);
@@ -663,7 +665,7 @@ static pf_consumer_route pf_inspect_consumer(const ggml_backend_cuda_context & c
 // The first predicted layout among the matmuls that read prod_out as src1 (directly or through a view), and how many
 // of them want that same layout. Other readers need nothing: the f32 output is always written.
 static bool pf_pick_target(const ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int prod_idx,
-        const ggml_tensor * prod_out, pf_consumer_route & tgt, int & uses) {
+        const ggml_tensor * prod_out, pf_consumer_route & tgt, int & uses, bool allow_wide_id = false) {
     uses = 0;
     tgt  = pf_consumer_route{};
     for (int j = prod_idx + 1; j < cgraph->n_nodes; ++j) {
@@ -679,7 +681,7 @@ static bool pf_pick_target(const ggml_backend_cuda_context & ctx, const ggml_cgr
         if (src1->ne[0] != prod_out->ne[0] || ggml_nrows(src1) != ggml_nrows(prod_out)) {
             continue;
         }
-        const pf_consumer_route r = pf_inspect_consumer(ctx, node);
+        const pf_consumer_route r = pf_inspect_consumer(ctx, node, allow_wide_id);
         if (!r.valid) {
             continue;
         }
@@ -850,6 +852,36 @@ static bool pf_reserve_for(ggml_backend_cuda_context & ctx, const ggml_tensor * 
     return false;
 }
 } // namespace
+
+bool ggml_cuda_prefill_ai4_swiglu_epi_reserve(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int prod_idx,
+        const ggml_tensor * glu, int8_t * & q, float * & s) {
+    if (!ggml_cuda_prefill_fuse_glu_actq_on() || !pf_producer_ok(ctx) || !cgraph || !glu || !glu->data ||
+            glu->type != GGML_TYPE_F32 || !ggml_is_contiguous(glu) || glu->ne[3] != 1 ||
+            ((uintptr_t) glu->data & 15) != 0 || !pf_cuda_buf(glu, ctx.device)) {
+        return false;
+    }
+    const int64_t K    = glu->ne[0];
+    const int64_t rows = glu->ne[1] * glu->ne[2];
+    // act128 epilogue produces xsh=0, variant=0 (PLAIN); requires K % 128 == 0 and K % 256 != 0.
+    if (K < 128 || K > INT32_MAX || (K % 128) != 0 || (K % 256) == 0 || rows <= 0 || rows > INT32_MAX) {
+        return false;
+    }
+    pf_consumer_route tgt;
+    int uses = 0;
+    if (!pf_pick_target(ctx, cgraph, prod_idx, glu, tgt, uses, /*allow_wide_id=*/true)) {
+        return false;
+    }
+    if (tgt.kind != ggml_backend_cuda_context::PREFILL_ACT_AI4 || tgt.param != 0 || uses <= 0) {
+        return false;
+    }
+    pf_buffers b;
+    if (!pf_reserve_for(ctx, glu, tgt, uses, rows, (int) K, b)) {
+        return false;
+    }
+    q = b.q;
+    s = b.s;
+    return true;
+}
 
 // =================================================================================================
 // Kernel Launchers (also called by bench-prefill-glue)

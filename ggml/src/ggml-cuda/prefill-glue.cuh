@@ -35,6 +35,9 @@ int  ggml_cuda_try_fuse_prefill_norm(ggml_backend_cuda_context * ctx, ggml_cgrap
 // depth mix + norm: true = an entry for mul was created; quantize into q / s (kf = 0: AI+ H256, 32 / 64: NVFP4PF)
 bool ggml_cuda_prefill_try_mix_norm_actq(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int last,
         const ggml_tensor * mul, int & kf, int8_t ** q, float ** s);
+// Fused gate_up MUL_MAT_ID -> SwiGLU -> act128 epilogue: reserves an act128 PLAIN (xsh=0, variant=0) entry for glu.
+bool ggml_cuda_prefill_ai4_swiglu_epi_reserve(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int prod_idx,
+        const ggml_tensor * glu, int8_t * & q, float * & s);
 
 // Direct kernel launchers (also used by bench-prefill-glue). All write the f32 output and the quantized activation.
 GGML_BACKEND_API void ggml_cuda_prefill_launch_glu_ai4(

@@ -1504,6 +1504,8 @@ struct test_case {
     // Name of a backend fusion counter that must NOT advance (a guard that has to refuse the fusion).
     virtual const char * forbidden_fusion() { return nullptr; }
     virtual bool use_weight_context() { return false; }
+    // Opt-in for cases that inject NaN/inf inputs and handle finite-row checks inside err().
+    virtual bool allow_nonfinite_compare() { return false; }
 
     ggml_cgraph * gf = nullptr;
     ggml_cgraph * gb = nullptr;
@@ -1733,25 +1735,27 @@ struct test_case {
             std::vector<float> f1 = tensor_to_float(t1);
             std::vector<float> f2 = tensor_to_float(t2);
 
-            for (size_t i = 0; i < f1.size(); i++) {
-                // check for nans
-                if (std::isnan(f1[i]) || std::isnan(f2[i])) {
-                    printf("[%s] NaN at index %zu (%s=%f %s=%f) ", ggml_op_desc(t1), i, bn1, f1[i], bn2, f2[i]);
-                    ud->ok = false;
-                    return true;
-                }
-                // check for infs: both must be inf of the same sign, or both must be finite
-                if (isinf_or_max(f1[i]) || isinf_or_max(f2[i])) {
-                    if (isinf_or_max(f1[i]) && isinf_or_max(f2[i])) {
-                        if (std::signbit(f1[i]) != std::signbit(f2[i])) {
-                            printf("[%s] inf sign mismatch: %s=%f %s=%f ", ggml_op_desc(t1), bn1, f1[i], bn2, f2[i]);
+            if (!ud->tc->allow_nonfinite_compare()) {
+                for (size_t i = 0; i < f1.size(); i++) {
+                    // check for nans
+                    if (std::isnan(f1[i]) || std::isnan(f2[i])) {
+                        printf("[%s] NaN at index %zu (%s=%f %s=%f) ", ggml_op_desc(t1), i, bn1, f1[i], bn2, f2[i]);
+                        ud->ok = false;
+                        return true;
+                    }
+                    // check for infs: both must be inf of the same sign, or both must be finite
+                    if (isinf_or_max(f1[i]) || isinf_or_max(f2[i])) {
+                        if (isinf_or_max(f1[i]) && isinf_or_max(f2[i])) {
+                            if (std::signbit(f1[i]) != std::signbit(f2[i])) {
+                                printf("[%s] inf sign mismatch: %s=%f %s=%f ", ggml_op_desc(t1), bn1, f1[i], bn2, f2[i]);
+                                ud->ok = false;
+                                return true;
+                            }
+                        } else {
+                            printf("[%s] inf mismatch: %s=%f %s=%f ", ggml_op_desc(t1), bn1, f1[i], bn2, f2[i]);
                             ud->ok = false;
                             return true;
                         }
-                    } else {
-                        printf("[%s] inf mismatch: %s=%f %s=%f ", ggml_op_desc(t1), bn1, f1[i], bn2, f2[i]);
-                        ud->ok = false;
-                        return true;
                     }
                 }
             }
@@ -20154,6 +20158,257 @@ static void add_ink_q8_0_moe_cases(std::vector<std::unique_ptr<test_case>> & cas
     cases.emplace_back(new test_ink_nvfp4_moe(32, 8, 2304, 1152, 8, false, true,  1, GGML_TYPE_Q8_0));
 }
 
+// Fused AI+ gate_up MUL_MAT_ID -> SwiGLU -> act128 epilogue + down MUL_MAT_ID chain (Flash-Next shape).
+// With GGML_CUDA_AI4_SWIGLU_EPI=1, gate_up + SwiGLU + act128 run in one GEMM and feed down via prefill_act_cache.
+// Both glu and down outputs are checked and hashed (GGML_TEST_DUMP_HASH=1, env 0 vs 1 bit-equal).
+struct test_ai4_swiglu_epi : public test_case {
+    const int n_expert;
+    const int n_used;
+    const int64_t K_in;
+    const int64_t F;
+    const int64_t T;
+    const ggml_glu_op glu_op;
+    const bool swapped;
+    const bool split_views;
+    const bool uneven;
+    const bool nan_row;
+    std::vector<ggml_tensor *> checked;
+
+    test_ai4_swiglu_epi(int n_expert, int n_used, int64_t K_in, int64_t F, int64_t T,
+                        ggml_glu_op glu_op = GGML_GLU_OP_SWIGLU, bool swapped = false,
+                        bool split_views = true, bool uneven = true, bool nan_row = false)
+        : n_expert(n_expert), n_used(n_used), K_in(K_in), F(F), T(T),
+          glu_op(glu_op), swapped(swapped), split_views(split_views), uneven(uneven), nan_row(nan_row) {}
+
+    std::string op_desc(ggml_tensor *) override { return "AI4_SWIGLU_EPI"; }
+
+    std::string vars() override {
+        std::string s = VARS_TO_STR5(n_expert, n_used, K_in, F, T);
+        if (glu_op != GGML_GLU_OP_SWIGLU) { s += ",glu_op=" + std::to_string((int) glu_op); }
+        if (swapped)                      { s += ",swapped=1"; }
+        if (!split_views)                 { s += ",split_views=0"; }
+        if (!uneven)                      { s += ",uneven=0"; }
+        if (nan_row)                      { s += ",nan_row=1"; }
+        return s;
+    }
+
+    bool run_whole_graph() override         { return true; }
+    bool perf_whole_graph() override        { return true; }
+    bool dump_hash() override               { return true; }
+    bool allow_nonfinite_compare() override { return nan_row; }
+    double max_nmse_err() override          { return 5e-3; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return checked; }
+
+    static bool env_on(const char * name, bool def) {
+        const char * e = getenv(name);
+        return e != nullptr ? atoi(e) != 0 : def;
+    }
+
+    static bool mmvid_route(int64_t n_tok, int n_used, int n_expert) {
+        if (n_tok <= 8) {
+            return true;
+        }
+        const char * ep = getenv("GGML_CUDA_AI4_MMVID_PAIRS");
+        const int p = ep != nullptr ? atoi(ep) : (env_on("GGML_CUDA_AIKERN", true) ? 4 : 0);
+        if (p <= 0 || n_expert <= 0) {
+            return false;
+        }
+        const double act = n_expert * (1.0 - std::pow(1.0 - (double) n_used / n_expert, (double) n_tok));
+        return (double) n_used * n_tok <= p * act;
+    }
+
+    bool epi_expected() const {
+        if (!env_on("GGML_CUDA_AI4_SWIGLU_EPI", false) || !env_on("GGML_CUDA_PREFILL_FUSE_GLU_ACTQ", true)) {
+            return false;
+        }
+        if (env_on("GGML_CUDA_AI4_REF", false) || env_on("GGML_CUDA_AI4_ID_SHAPE", false)) {
+            return false;
+        }
+        if (glu_op != GGML_GLU_OP_SWIGLU || swapped) {
+            return false;
+        }
+        if (F < 128 || (F % 128) != 0 || (F % 256) == 0 || T < 64) {
+            return false;
+        }
+        return !mmvid_route(T, n_used, n_expert);
+    }
+
+    const char * required_fusion() override  { return epi_expected() ? "ai4_swiglu_epi" : nullptr; }
+    const char * forbidden_fusion() override { return epi_expected() ? nullptr : "ai4_swiglu_epi"; }
+
+    uint64_t op_flops(ggml_tensor *) override {
+        return (uint64_t) (6 * F * K_in * n_used * T);
+    }
+
+    size_t op_size(ggml_tensor *) override {
+        const size_t w_gu_sz = (size_t) n_expert * (size_t) (2 * F) * ggml_row_size(GGML_TYPE_AIT4_U2, K_in);
+        const size_t w_dn_sz = (size_t) n_expert * (size_t) K_in * ggml_row_size(GGML_TYPE_AIT4_U2, F);
+        const size_t x_sz    = (size_t) K_in * (size_t) T * sizeof(float);
+        const size_t dn_sz   = (size_t) K_in * (size_t) n_used * (size_t) T * sizeof(float);
+        return w_gu_sz + w_dn_sz + x_sz + dn_sz;
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        if (!nan_row) {
+            return nmse(a, b, n);
+        }
+        const int64_t nan_tok = 1;
+        const int64_t inf_tok = 3;
+        const size_t per_tok  = n / (size_t) T;
+        double sum_diff2 = 0.0;
+        double sum_b2    = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            const int64_t tok = (int64_t) (i / per_tok);
+            if (tok == nan_tok || tok == inf_tok) {
+                continue;
+            }
+            if (!std::isfinite(a[i]) || !std::isfinite(b[i])) {
+                return 1e9;
+            }
+            const double d = (double) a[i] - (double) b[i];
+            sum_diff2 += d * d;
+            sum_b2    += (double) b[i] * (double) b[i];
+        }
+        return sum_b2 > 0.0 ? sum_diff2 / sum_b2 : sum_diff2;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        checked.clear();
+        ggml_tensor * w_gu = ggml_new_tensor_3d(ctx, GGML_TYPE_AIT4_U2, K_in, 2 * F, n_expert);
+        ggml_tensor * w_dn = ggml_new_tensor_3d(ctx, GGML_TYPE_AIT4_U2, F, K_in, n_expert);
+        ggml_tensor * x    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K_in, 1, T);
+        ggml_tensor * ids  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, T);
+        ggml_set_name(w_gu, "w_gu");
+        ggml_set_name(w_dn, "w_dn");
+        ggml_set_name(x, "x");
+        ggml_set_name(ids, "ids");
+
+        ggml_tensor * gu = ggml_mul_mat_id(ctx, w_gu, x, ids);
+        ggml_tensor * glu = nullptr;
+        if (split_views) {
+            ggml_tensor * gate = ggml_view_3d(ctx, gu, F, n_used, T, gu->nb[1], gu->nb[2], 0);
+            ggml_tensor * up   = ggml_view_3d(ctx, gu, F, n_used, T, gu->nb[1], gu->nb[2], (size_t) F * gu->nb[0]);
+            if (glu_op == GGML_GLU_OP_GEGLU) {
+                glu = ggml_geglu_split(ctx, gate, up);
+            } else if (glu_op == GGML_GLU_OP_SWIGLU_OAI) {
+                glu = ggml_swiglu_oai(ctx, gate, up, 1.702f, 7.0f);
+            } else {
+                glu = ggml_swiglu_split(ctx, gate, up);
+            }
+        } else {
+            glu = ggml_swiglu(ctx, gu);
+            if (swapped) {
+                ggml_set_op_params_i32(glu, 1, 1);
+            }
+        }
+        ggml_tensor * dn = ggml_mul_mat_id(ctx, w_dn, glu, ids);
+        checked.push_back(glu);
+        checked.push_back(dn);
+        return dn;
+    }
+
+    void fill_ids(ggml_tensor * t, uint32_t seed, std::vector<bool> * used) const {
+        std::mt19937 rng(seed);
+        std::vector<int32_t> ids((size_t) n_used * (size_t) T, 0);
+        if (used) {
+            used->assign(n_expert, false);
+        }
+        const int64_t hot1 = uneven ? std::min<int64_t>(T, 160) : 0;
+        const int64_t hot2 = (uneven && T >= 256) ? 135 : 0;
+        const int pool_lo  = uneven ? 3 : 0;
+        std::vector<int32_t> pool;
+        pool.reserve(n_expert - pool_lo);
+        for (int e = pool_lo; e < n_expert; ++e) {
+            pool.push_back(e);
+        }
+        for (int64_t tok = 0; tok < T; ++tok) {
+            int slot = 0;
+            if (tok < hot1) {
+                ids[(size_t) tok * n_used + slot++] = 1; // expert 1: > 128 rows for T >= 160
+            }
+            if (tok < hot2 && slot < n_used) {
+                ids[(size_t) tok * n_used + slot++] = 2; // expert 2: 135 rows (multi-tile + odd tail)
+            }
+            // Partial Fisher-Yates for remaining distinct experts (expert 0 stays strictly unused when uneven=true)
+            const int need = n_used - slot;
+            for (int k = 0; k < need; ++k) {
+                const size_t j = (size_t) k + (rng() % (pool.size() - (size_t) k));
+                std::swap(pool[k], pool[j]);
+                ids[(size_t) tok * n_used + slot + k] = pool[k];
+            }
+            if (used) {
+                for (int u = 0; u < n_used; ++u) {
+                    (*used)[ids[(size_t) tok * n_used + u]] = true;
+                }
+            }
+        }
+        ggml_backend_tensor_set(t, ids.data(), 0, ids.size() * sizeof(int32_t));
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::vector<bool> used(n_expert, true);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op == GGML_OP_NONE && t->type == GGML_TYPE_I32) {
+                fill_ids(t, 20261125u + (uint32_t) T * 17u + (uint32_t) n_expert * 3u, uneven ? &used : nullptr);
+            }
+        }
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE || ggml_is_view_op(t->op) || t->type == GGML_TYPE_I32) {
+                continue;
+            }
+            if (is_ai4_family(t->type)) {
+                init_tensor_ai4_random(t, uneven ? &used : nullptr);
+            } else {
+                init_tensor_uniform(t, -0.5f, 0.5f);
+                if (nan_row && strcmp(t->name, "x") == 0) {
+                    GGML_ASSERT(T >= 4);
+                    const float qnan = std::numeric_limits<float>::quiet_NaN();
+                    const float pinf = std::numeric_limits<float>::infinity();
+                    ggml_backend_tensor_set(t, &qnan, (size_t) 1 * (size_t) K_in * sizeof(float), sizeof(float));
+                    ggml_backend_tensor_set(t, &pinf, (size_t) 3 * (size_t) K_in * sizeof(float), sizeof(float));
+                }
+            }
+        }
+    }
+
+    void reinit_perf_iter(ggml_context * ctx) override {
+        static uint32_t iter = 0;
+        ++iter;
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op == GGML_OP_NONE && t->type == GGML_TYPE_I32) {
+                fill_ids(t, 77701u + iter * 1009u + (uint32_t) T * 17u, nullptr);
+            }
+        }
+    }
+};
+
+static void add_ai4_swiglu_epi_cases(std::vector<std::unique_ptr<test_case>> & cases, bool perf) {
+    if (perf) {
+        // Flash-Next AIT4_U2 expert pair (gate_up -> SwiGLU -> down) at n_tok 1024 and 8192
+        cases.emplace_back(new test_ai4_swiglu_epi(512, 10, 2560, 640, 1024, GGML_GLU_OP_SWIGLU, false, true, false, false));
+        cases.emplace_back(new test_ai4_swiglu_epi(512, 10, 2560, 640, 8192, GGML_GLU_OP_SWIGLU, false, true, false, false));
+        return;
+    }
+    // Flash-Next 512 experts top-10 with uneven loads (expert 0 = 0 rows, expert 1 = 160 rows > 128 for T >= 160)
+    for (int64_t T : { 64, 160, 256, 1024, 8192 }) {
+        cases.emplace_back(new test_ai4_swiglu_epi(512, 10, 2560, 640, T, GGML_GLU_OP_SWIGLU, false, true, true, false));
+    }
+    // Direct BN=64 engagement at T=64 and T=160 (64 experts top-10, above mmv-ID density cutoff)
+    cases.emplace_back(new test_ai4_swiglu_epi(64, 10, 2560, 640,  64, GGML_GLU_OP_SWIGLU, false, true, true, false));
+    cases.emplace_back(new test_ai4_swiglu_epi(64, 10, 2560, 640, 160, GGML_GLU_OP_SWIGLU, false, true, true, false));
+    // Single-source ggml_swiglu(gu) engagement
+    cases.emplace_back(new test_ai4_swiglu_epi(64, 10, 2560, 640,  64, GGML_GLU_OP_SWIGLU, false, false, true, false));
+    // NaN and +inf activation rows on both BN=64 (T=256) and BN=128 (T=1024)
+    cases.emplace_back(new test_ai4_swiglu_epi(512, 10, 2560, 640,  256, GGML_GLU_OP_SWIGLU, false, true, true, true));
+    cases.emplace_back(new test_ai4_swiglu_epi(512, 10, 2560, 640, 1024, GGML_GLU_OP_SWIGLU, false, true, true, true));
+    // Guard-decline cases (must keep forbidden_fusion = "ai4_swiglu_epi")
+    cases.emplace_back(new test_ai4_swiglu_epi(64, 10, 2560,  640, 32, GGML_GLU_OP_SWIGLU,     false, true,  true, false)); // n_tok < 64
+    cases.emplace_back(new test_ai4_swiglu_epi(64, 10, 2560,  640, 64, GGML_GLU_OP_GEGLU,      false, true,  true, false)); // non-SWIGLU
+    cases.emplace_back(new test_ai4_swiglu_epi(64, 10, 2560,  640, 64, GGML_GLU_OP_SWIGLU_OAI, false, true,  true, false)); // OAI variant
+    cases.emplace_back(new test_ai4_swiglu_epi(64, 10, 2560,  640, 64, GGML_GLU_OP_SWIGLU,     true,  false, true, false)); // swapped
+    cases.emplace_back(new test_ai4_swiglu_epi(64, 10, 2560, 1280, 64, GGML_GLU_OP_SWIGLU,     false, true,  true, false)); // F%256==0 (xsh=1)
+}
+
 // PFG-4 (GGML_CUDA_MMQ_Q8PF): dense Q8_0 prompt GEMMs at the Inkling 2 Mini shapes plus tile-edge cases.
 // GGML_TEST_INKQ8PF=1 selects only these (eval and perf); GGML_TEST_INKQ8PF_N = comma list of widths for perf (default 1024).
 static void add_inkq8pf_cases(std::vector<std::unique_ptr<test_case>> & tc, bool perf) {
@@ -25655,6 +25910,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     add_dspine_fuse_cases(test_cases, false);
     add_dspine_mmq_few_exact_cases(test_cases, false);
+    add_ai4_swiglu_epi_cases(test_cases, false);
 
     return test_cases;
 }
@@ -27409,6 +27665,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_l2_norm_batch(GGML_TYPE_F32, { n, 16, 16, 1 }, 4, 1e-12f, true));
     }
 
+    add_ai4_swiglu_epi_cases(test_cases, true);
 
     return test_cases;
 }

@@ -35,6 +35,9 @@ int  ggml_cuda_ai4_prefill_variant(const ggml_backend_cuda_context & ctx, ggml_t
 // MUL_MAT_ID over an AI+ unit expert stack (device-side routing, only the selected experts are read)
 // y_into != nullptr: write the routed pairs into y_into (same layout as dst) and leave skipped pairs untouched
 void ggml_cuda_mul_mat_id_ai4(ggml_backend_cuda_context & ctx, const ggml_tensor * dst, float * y_into = nullptr);
+// Opt-in fused gate_up MUL_MAT_ID -> SwiGLU -> act128 epilogue (GGML_CUDA_AI4_SWIGLU_EPI=1, default off).
+bool ggml_cuda_mul_mat_id_ai4_swiglu_epi(ggml_backend_cuda_context & ctx, const ggml_tensor * gu,
+        ggml_tensor * glu, const ggml_cgraph * cgraph, int last_idx);
 
 // true when ggml_cuda_mul_mat_id_ai4 would take the host-routed reference path (GGML_CUDA_AI4_REF=1 or pre-Ampere)
 bool ggml_cuda_ai4_id_needs_sync(int cc, ggml_type t);
