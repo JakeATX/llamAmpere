@@ -1,0 +1,267 @@
+#include "ai4_v3_encode.h"
+
+#include "ggml-ai4-decode.h"
+#include "ggml-aif25v3.h"
+
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <vector>
+
+static int g_failures = 0;
+
+#define CHECK(cond, fmt, ...) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "[FAIL] %s:%d: " fmt "\n", __FILE__, __LINE__, ##__VA_ARGS__); \
+        ++g_failures; \
+    } \
+} while (0)
+
+static double weighted_sqnr_db(
+        const std::vector<float> & W_ref,
+        const std::vector<float> & W_hat,
+        const std::vector<double> & H_orig,
+        int64_t M, int64_t K) {
+    double sig = 0.0, err = 0.0;
+    for (int64_t r = 0; r < M; ++r) {
+        const float * wr = W_ref.data() + (size_t) r * (size_t) K;
+        const float * wh = W_hat.data() + (size_t) r * (size_t) K;
+        for (int64_t i = 0; i < K; ++i) {
+            double hwi = 0.0, hei = 0.0;
+            const double * Hi = H_orig.data() + (size_t) i * (size_t) K;
+            for (int64_t j = 0; j < K; ++j) {
+                hwi += Hi[j] * (double) wr[j];
+                hei += Hi[j] * ((double) wr[j] - (double) wh[j]);
+            }
+            sig += (double) wr[i] * hwi;
+            err += ((double) wr[i] - (double) wh[i]) * hei;
+        }
+    }
+    return (err > 1e-30 && sig > 0.0) ? 10.0 * std::log10(sig / err) : 99.0;
+}
+
+static double diag_weighted_sqnr_db(
+        const std::vector<float> & W_ref,
+        const std::vector<float> & W_hat,
+        const std::vector<double> & h_diag,
+        int64_t M, int64_t K) {
+    double sig = 0.0, err = 0.0;
+    for (int64_t r = 0; r < M; ++r) {
+        for (int64_t c = 0; c < K; ++c) {
+            const double w = (double) W_ref[(size_t) r * (size_t) K + (size_t) c];
+            const double e = w - (double) W_hat[(size_t) r * (size_t) K + (size_t) c];
+            sig += w * w * h_diag[(size_t) c];
+            err += e * e * h_diag[(size_t) c];
+        }
+    }
+    return (err > 1e-30 && sig > 0.0) ? 10.0 * std::log10(sig / err) : 99.0;
+}
+
+static void test_all_formats_roundtrip() {
+    printf("[test-v3-encoder-cpu] 1. Roundtrip SQNR, cosine, byte-size, and libggml dequant parity across locked weekend formats...\n");
+    std::mt19937 rng(20261126u);
+    std::normal_distribution<float> nd(0.0f, 0.04f);
+
+    struct Case { ggml_type type; int64_t M; int64_t K; double min_sqnr_db; double min_cos; };
+    const Case cases[] = {
+        { GGML_TYPE_AIF25_V3,     64, 1024, 14.5,  0.980 },
+        { GGML_TYPE_AIF25_V3_128, 32,  640, 14.5,  0.980 },
+        { GGML_TYPE_AI65NL,       32, 1152, 36.0,  0.9998 },
+        { GGML_TYPE_AI65NL,       32, 1024, 36.0,  0.9998 },
+        { GGML_TYPE_Q8_0,         32, 1024, 38.0,  0.9999 },
+        { GGML_TYPE_Q6_K,         32, 1024, 33.0,  0.9997 },
+    };
+
+    for (const Case & c : cases) {
+        std::vector<float> W((size_t) c.M * (size_t) c.K);
+        for (float & v : W) v = nd(rng);
+        const size_t nb = ai4_v3_tensor_nbytes(c.type, c.M, c.K);
+        CHECK(nb > 0, "tensor_nbytes == 0 for %s", ggml_type_name(c.type));
+        std::vector<uint8_t> enc(nb);
+        CHECK(ai4_v3_cpu_encode_tensor(c.type, W.data(), c.M, c.K, nullptr, nullptr, enc.data(), nb),
+              "encode failed for %s", ggml_type_name(c.type));
+        const ai4_v3_verify_stats st = ai4_v3_verify_dequant_cpu(c.type, W.data(), enc.data(), nb, c.M, c.K, c.min_cos, true);
+        printf("  %-13s %3lldx%-4lld | %7zu B | SQNR=%6.2f dB (>= %.1f) | min_cos=%.6f | NaNs=%lld | %s\n",
+               ggml_type_name(c.type), (long long) c.M, (long long) c.K, nb,
+               st.sqnr_db, c.min_sqnr_db, st.min_cos, (long long) st.nan_count,
+               (st.ok && st.sqnr_db >= c.min_sqnr_db) ? "PASS" : "FAIL");
+        CHECK(st.ok && st.nan_count == 0, "verify failed for %s", ggml_type_name(c.type));
+        CHECK(st.sqnr_db >= c.min_sqnr_db, "%s SQNR %.2f dB < %.2f dB", ggml_type_name(c.type), st.sqnr_db, c.min_sqnr_db);
+    }
+}
+
+static void test_diag_imatrix_intra_block_ldlq() {
+    printf("[test-v3-encoder-cpu] 2. Diagonal imatrix intra-block Hessian-LDLQ on AIF25_V3 (SPAN=256 == rb=256)...\n");
+    const int64_t M = 16, K = 512;
+    std::mt19937 rng(2026u);
+    std::normal_distribution<float> nd(0.0f, 0.05f);
+    std::vector<float> W((size_t) M * (size_t) K);
+    for (float & v : W) v = nd(rng);
+
+    // Realistic outlier diagonal imatrix (4 channels per 256-block are 500x larger)
+    std::vector<double> h_diag((size_t) K, 1.0);
+    for (int64_t b = 0; b < K; b += 256) {
+        h_diag[(size_t) (b + 3)]   = 800.0;
+        h_diag[(size_t) (b + 41)]  = 400.0;
+        h_diag[(size_t) (b + 137)] = 600.0;
+        h_diag[(size_t) (b + 219)] = 300.0;
+    }
+
+    ai4_v3_hess_plan plan;
+    CHECK(ai4_v3_build_hess_plan_diag_fp64(h_diag.data(), K, 256, GGML_TYPE_AIF25_V3, 0.05, nullptr, plan),
+          "build_hess_plan_diag_fp64 failed");
+
+    const size_t nb = ai4_v3_tensor_nbytes(GGML_TYPE_AIF25_V3, M, K);
+    std::vector<uint8_t> enc_unwt(nb), enc_auto(nb);
+    ai4_v3_encode_opts o_auto;
+    o_auto.ldlq_mode = AI4_V3_LDLQ_AUTO; o_auto.mm_iters = 2; o_auto.refine_passes = 2; o_auto.hess_scale = true;
+
+    CHECK(ai4_v3_cpu_encode_tensor(GGML_TYPE_AIF25_V3, W.data(), M, K, nullptr, nullptr, enc_unwt.data(), nb), "unwt encode failed");
+    CHECK(ai4_v3_cpu_encode_tensor_ex(GGML_TYPE_AIF25_V3, W.data(), M, K, &plan, nullptr, o_auto, enc_auto.data(), nb), "diagH encode failed");
+
+    std::vector<float> deq_u((size_t) M * (size_t) K), deq_a((size_t) M * (size_t) K);
+    CHECK(ggml_ai4_dequantize_slab(GGML_TYPE_AIF25_V3, enc_unwt.data(), K, 0, deq_u.data()), "deq unwt failed");
+    CHECK(ggml_ai4_dequantize_slab(GGML_TYPE_AIF25_V3, enc_auto.data(), K, 0, deq_a.data()), "deq diagH failed");
+
+    const auto st_a = ai4_v3_verify_dequant_cpu(GGML_TYPE_AIF25_V3, W.data(), enc_auto.data(), nb, M, K, 0.945, true);
+    const double db_u = diag_weighted_sqnr_db(W, deq_u, h_diag, M, K);
+    const double db_a = diag_weighted_sqnr_db(W, deq_a, h_diag, M, K);
+    printf("  AIF25_V3 (SPAN=256) diag-imatrix SQNR: old-unwt=%.2f dB -> new-diagH(AUTO)=%.2f dB (gain=%+.2f dB, min_cos=%.5f)\n",
+           db_u, db_a, db_a - db_u, st_a.min_cos);
+    CHECK(st_a.ok, "diagH verify failed (min_cos=%.5f)", st_a.min_cos);
+    CHECK(db_a > db_u + 1.5, "diagH intra-block gain %.2f dB <= 1.5 dB", db_a - db_u);
+}
+
+static void test_full_hess_ldlq_gain() {
+    printf("[test-v3-encoder-cpu] 3. Full-Hessian H=X^T X LDLQ + Sub-block/MM-Viterbi + Scale Polish on AIF25_V3 & AIF25_V3_128...\n");
+    const int64_t M = 16, K = 512;
+    std::mt19937 rng(777u);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+
+    // Strongly correlated low-rank + diagonal Hessian H_orig
+    const int64_t R = 32;
+    std::vector<double> X((size_t) R * (size_t) K);
+    for (double & v : X) v = (double) nd(rng);
+    std::vector<double> H((size_t) K * (size_t) K, 0.0);
+    for (int64_t i = 0; i < K; ++i) {
+        H[(size_t) i * (size_t) K + (size_t) i] = 1e-3;
+        for (int64_t j = 0; j < K; ++j) {
+            double s = 0.0;
+            for (int64_t r = 0; r < R; ++r) s += X[(size_t) r * (size_t) K + (size_t) i] * X[(size_t) r * (size_t) K + (size_t) j];
+            H[(size_t) i * (size_t) K + (size_t) j] += s / (double) R;
+        }
+    }
+
+    std::vector<float> W((size_t) M * (size_t) K);
+    for (float & v : W) v = nd(rng) * 0.05f;
+
+    for (ggml_type t : { GGML_TYPE_AIF25_V3, GGML_TYPE_AIF25_V3_128 }) {
+        const size_t nb = ai4_v3_tensor_nbytes(t, M, K);
+        std::vector<uint8_t> enc_no(nb), enc_auto(nb);
+        ai4_v3_encode_opts o;
+        o.ldlq_mode = AI4_V3_LDLQ_AUTO; o.mm_iters = 2; o.refine_passes = 2; o.hess_scale = true;
+
+        CHECK(ai4_v3_cpu_encode_tensor(t, W.data(), M, K, nullptr, nullptr, enc_no.data(), nb), "no-ldlq encode failed");
+
+        // Exercise adaptive damping ladder (0.05 -> 0.10 -> 0.20 -> 0.40 -> 0.80) enforcing unweighted min_cos guard!
+        const double guard = 0.945;
+        ai4_v3_verify_stats st;
+        double used_d = 0.05;
+        for (double d_try : { 0.05, 0.10, 0.20, 0.40, 0.80 }) {
+            ai4_v3_hess_plan plan;
+            CHECK(ai4_v3_build_hess_plan_fp64(H.data(), K, ai4_v3_rot_size(t, K), t, d_try, nullptr, plan),
+                  "build_hess_plan_fp64 failed for %s", ggml_type_name(t));
+            CHECK(ai4_v3_cpu_encode_tensor_ex(t, W.data(), M, K, &plan, nullptr, o, enc_auto.data(), nb), "fullH encode failed");
+            st = ai4_v3_verify_dequant_cpu(t, W.data(), enc_auto.data(), nb, M, K, guard, true);
+            used_d = d_try;
+            if (st.ok) break;
+        }
+
+        std::vector<float> deq_no((size_t) M * (size_t) K), deq_a((size_t) M * (size_t) K);
+        CHECK(ggml_ai4_dequantize_slab(t, enc_no.data(), K, 0, deq_no.data()), "deq no failed");
+        CHECK(ggml_ai4_dequantize_slab(t, enc_auto.data(), K, 0, deq_a.data()), "deq fullH failed");
+
+        const double h_no = weighted_sqnr_db(W, deq_no, H, M, K);
+        const double h_a  = weighted_sqnr_db(W, deq_a,  H, M, K);
+        printf("  %-10s full-H SQNR: unwt=%.2f dB -> fullH-LDLQ(AUTO d=%.2f)=%.2f dB (gain=%+.2f dB, min_cos=%.5f)\n",
+               ggml_type_name(t), h_no, used_d, h_a, h_a - h_no, st.min_cos);
+        CHECK(st.ok, "%s fullH verify failed (min_cos=%.5f)", ggml_type_name(t), st.min_cos);
+        CHECK(h_a > h_no + 2.5, "%s fullH gain %.2f dB <= 2.5 dB", ggml_type_name(t), h_a - h_no);
+    }
+}
+
+static void test_pre_hadamard_pis() {
+    printf("[test-v3-encoder-cpu] 4. Pre-Hadamard Fisher diagonal channel balancing (pis) & RMSNorm absorption...\n");
+    const int64_t M = 16, K = 256;
+    std::mt19937 rng(999u);
+    std::normal_distribution<float> nd(0.0f, 0.05f);
+
+    std::vector<float> W((size_t) M * (size_t) K);
+    std::vector<float> h_I((size_t) K, 1.0f);
+    for (int64_t c = 0; c < K; ++c) {
+        const float ch_scale = (c < 16) ? 10.0f : 1.0f;
+        h_I[(size_t) c] = (c < 16) ? 0.05f : 1.0f;
+        for (int64_t r = 0; r < M; ++r) W[(size_t) r * (size_t) K + (size_t) c] = nd(rng) * ch_scale;
+    }
+    std::vector<float> pis((size_t) K);
+    CHECK(ai4_v3_compute_pis(W.data(), M, K, h_I.data(), nullptr, pis.data()), "compute_pis failed");
+
+    double log_sum = 0.0;
+    for (int64_t c = 0; c < K; ++c) log_sum += std::log((double) pis[(size_t) c]);
+    const double gmean = std::exp(log_sum / (double) K);
+    CHECK(std::abs(gmean - 1.0) < 1e-4, "pis gmean %.6f != 1.0", gmean);
+
+    const size_t nb = ai4_v3_tensor_nbytes(GGML_TYPE_AI65NL, M, K);
+    std::vector<uint8_t> enc_raw(nb), enc_pis(nb);
+    CHECK(ai4_v3_cpu_encode_tensor(GGML_TYPE_AI65NL, W.data(), M, K, nullptr, nullptr,    enc_raw.data(), nb), "AI65NL raw failed");
+    CHECK(ai4_v3_cpu_encode_tensor(GGML_TYPE_AI65NL, W.data(), M, K, nullptr, pis.data(), enc_pis.data(), nb), "AI65NL pis failed");
+    std::vector<float> deq_raw((size_t) M * (size_t) K), deq_pis((size_t) M * (size_t) K);
+    CHECK(ggml_ai4_dequantize_slab(GGML_TYPE_AI65NL, enc_raw.data(), K, 0, deq_raw.data()), "deq raw failed");
+    CHECK(ggml_ai4_dequantize_slab(GGML_TYPE_AI65NL, enc_pis.data(), K, 0, deq_pis.data()), "deq pis failed");
+
+    double sig = 0.0, err_raw = 0.0, err_pis = 0.0;
+    for (int t = 0; t < 32; ++t) {
+        std::vector<float> x((size_t) K);
+        for (int64_t c = 0; c < K; ++c) x[(size_t) c] = nd(rng) * std::sqrt(h_I[(size_t) c]);
+        for (int64_t r = 0; r < M; ++r) {
+            double y_ref = 0.0, y_r = 0.0, y_p = 0.0;
+            for (int64_t c = 0; c < K; ++c) {
+                y_ref += (double) W[(size_t) r * (size_t) K + (size_t) c] * (double) x[(size_t) c];
+                y_r   += (double) deq_raw[(size_t) r * (size_t) K + (size_t) c] * (double) x[(size_t) c];
+                y_p   += (double) deq_pis[(size_t) r * (size_t) K + (size_t) c] * ((double) x[(size_t) c] * (double) pis[(size_t) c]);
+            }
+            sig += y_ref * y_ref; err_raw += (y_ref - y_r) * (y_ref - y_r); err_pis += (y_ref - y_p) * (y_ref - y_p);
+        }
+    }
+    const double sqnr_raw = 10.0 * std::log10(sig / err_raw), sqnr_pis = 10.0 * std::log10(sig / err_pis);
+    printf("  AI65NL matvec SQNR: raw=%.2f dB -> Pre-Hadamard pis=%.2f dB (gain=%+.2f dB, gmean=%.6f)\n",
+           sqnr_raw, sqnr_pis, sqnr_pis - sqnr_raw, gmean);
+    CHECK(sqnr_pis > sqnr_raw + 0.5, "pis gain failed");
+}
+
+static void test_qwen35_gdn_permutation() {
+    printf("[test-v3-encoder-cpu] 5. Qwen 3.5 GDN V-head permutation (16, 3, 128) -> (3, 16, 128) exactness...\n");
+    const int64_t M = 4, K = 6144;
+    std::vector<float> src((size_t) M * (size_t) K), dst((size_t) M * (size_t) K);
+    for (int64_t r = 0; r < M; ++r)
+        for (int64_t c = 0; c < K; ++c) src[(size_t) r * (size_t) K + (size_t) c] = (float) (r * 100000 + c);
+    CHECK(ai4_v3_permute_qwen35_gdn_f32("blk.0.ssm_out.weight", src.data(), dst.data(), M, K), "ssm_out perm failed");
+    CHECK(dst[(size_t) 2 * 6144u + (size_t) ((2 * 16 + 5) * 128 + 11)] == (float) (2 * 100000 + (5 * 3 + 2) * 128 + 11), "ssm_out mismatch");
+    printf("  Qwen 3.5 GDN V-head permutation: PASS\n");
+}
+
+int main() {
+    test_all_formats_roundtrip();
+    test_diag_imatrix_intra_block_ldlq();
+    test_full_hess_ldlq_gain();
+    test_pre_hadamard_pis();
+    test_qwen35_gdn_permutation();
+    if (g_failures == 0) {
+        printf("\n[test-v3-encoder-cpu] ALL CPU TESTS PASSED (failures=0)\n");
+        return 0;
+    }
+    fprintf(stderr, "\n[test-v3-encoder-cpu] FAILED (%d failures)\n", g_failures);
+    return 1;
+}
