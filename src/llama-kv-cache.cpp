@@ -7370,6 +7370,7 @@ void llama_kv_cache::state_write_meta(llama_io_write_i & io, const cell_ranges_t
 }
 
 void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t & cr) const {
+    tree1seq_async_sync();
     const auto & cells = v_cells[cr.strm];
 
     const uint32_t v_trans = this->v_trans ? 1 : 0;
@@ -7756,6 +7757,7 @@ void llama_kv_cache::lsa_idx_forget() const {
 
 bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, const slot_info & sinfo,
         const std::vector<bool> & dropped) {
+    tree1seq_async_sync();
     lsa_idx_invalidate("state_read_data");
     auto & cells = v_cells[strm];
 
@@ -8021,6 +8023,8 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
     if (sinfo.empty() || sinfo.size() == 0) {
         return;
     }
+
+    tree1seq_async_sync();
 
     const auto & cells = v_cells[strm];
 
@@ -8867,23 +8871,12 @@ void llama_kv_cache::tree1seq_async_sync() const {
     tree1_async_backends.clear();
 }
 
-void llama_kv_cache::tree1seq_compact_sj_kvarn(
-        llama_context * lctx,
-        uint32_t        cell0,
-        const int32_t * path_cols,
-        int32_t         n,
-        bool            move_f16_sink) {
-    std::vector<uint32_t> src_rows;
-    std::vector<uint32_t> dst_rows;
-    src_rows.reserve((size_t) n);
-    dst_rows.reserve((size_t) n);
-    for (int32_t d = 1; d < n; ++d) {
-        if (path_cols[d] == d) {
-            continue;
-        }
-        src_rows.push_back(sj_kvarn_ring_row(cell0 + (uint32_t) path_cols[d]));
-        dst_rows.push_back(sj_kvarn_ring_row(cell0 + (uint32_t) d));
-    }
+void llama_kv_cache::tree1seq_compact_rows(
+        llama_context               * lctx,
+        const std::vector<uint32_t> & src_rows,
+        const std::vector<uint32_t> & dst_rows,
+        bool                          move_f16_sink) {
+    GGML_ASSERT(src_rows.size() == dst_rows.size());
     if (src_rows.empty()) {
         return;
     }
@@ -8917,10 +8910,13 @@ void llama_kv_cache::tree1seq_compact_sj_kvarn(
             ggml_backend_t, ggml_tensor * const *, const size_t *, const size_t *,
             int, const uint32_t *, const uint32_t *, int);
 
+    const char * host_env = getenv("LLAMA_TREE1SEQ_COMPACT_HOST");
+    const bool force_host = host_env != nullptr && atoi(host_env) != 0;
+
     std::vector<uint8_t> buf;
     for (auto & [be, g] : groups) {
         bool ok = false;
-        if (be != nullptr) {
+        if (!force_host && be != nullptr) {
             ggml_backend_dev_t dev = ggml_backend_get_device(be);
             auto compact_fn = dev != nullptr
                 ? (compact_fn_t) ggml_backend_reg_get_proc_address(
@@ -8935,8 +8931,12 @@ void llama_kv_cache::tree1seq_compact_sj_kvarn(
             }
         }
         if (!ok) {
-            if (be != nullptr && !g.tensors.empty() && !ggml_backend_buffer_is_host(g.tensors[0]->buffer)) {
+            if (be != nullptr) {
                 ggml_backend_synchronize(be);
+                auto it = std::find(tree1_async_backends.begin(), tree1_async_backends.end(), be);
+                if (it != tree1_async_backends.end()) {
+                    tree1_async_backends.erase(it);
+                }
             }
             for (size_t i = 0; i < g.tensors.size(); ++i) {
                 ggml_tensor * x = g.tensors[i];
@@ -9015,7 +9015,18 @@ bool llama_kv_cache::tree1seq_commit(llama_seq_id seq, const int32_t * path_cols
         GGML_ASSERT(st.B_pending == st.B);
         const bool move_f16_sink = sj_kvarn.sink_type == GGML_TYPE_F16 &&
                 t.cell0 + (uint32_t) n_cols <= sj_kvarn.sink;
-        tree1seq_compact_sj_kvarn(lctx, t.cell0, path_cols, n, move_f16_sink);
+        std::vector<uint32_t> src_rows;
+        std::vector<uint32_t> dst_rows;
+        src_rows.reserve((size_t) n);
+        dst_rows.reserve((size_t) n);
+        for (int32_t d = 1; d < n; ++d) {
+            if (path_cols[d] == d) {
+                continue;
+            }
+            src_rows.push_back(sj_kvarn_ring_row(t.cell0 + (uint32_t) path_cols[d]));
+            dst_rows.push_back(sj_kvarn_ring_row(t.cell0 + (uint32_t) d));
+        }
+        tree1seq_compact_rows(lctx, src_rows, dst_rows, move_f16_sink);
 
         std::vector<llama_kv_cell_ext> ext(n);
         for (int32_t d = 1; d < n; ++d) {
@@ -9051,25 +9062,18 @@ bool llama_kv_cache::tree1seq_commit(llama_seq_id seq, const int32_t * path_cols
     }
 
     // K/V rows: depth d takes column path_cols[d] (>= d, rising along the path: in-place safe in increasing d)
-    std::vector<uint8_t> buf;
+    std::vector<uint32_t> src_rows;
+    std::vector<uint32_t> dst_rows;
+    src_rows.reserve((size_t) n);
+    dst_rows.reserve((size_t) n);
     for (int32_t d = 1; d < n; ++d) {
-        const uint32_t src = t.cell0 + (uint32_t) path_cols[d];
-        const uint32_t dst = t.cell0 + (uint32_t) d;
-        if (src == dst) {
+        if (path_cols[d] == d) {
             continue;
         }
-        for (const auto & l : layers) {
-            for (ggml_tensor * x : { l.k, l.v }) {
-                if (x == nullptr) {
-                    continue;
-                }
-                const size_t row = x->nb[1];
-                buf.resize(row);
-                ggml_backend_tensor_get(x, buf.data(), (size_t) src * row, row);
-                ggml_backend_tensor_set(x, buf.data(), (size_t) dst * row, row);
-            }
-        }
+        src_rows.push_back(t.cell0 + (uint32_t) path_cols[d]);
+        dst_rows.push_back(t.cell0 + (uint32_t) d);
     }
+    tree1seq_compact_rows(lctx, src_rows, dst_rows, /*move_f16_sink=*/ false);
 
     // cell metadata: free every tree cell but column 0, then put the path back at depths 1..n-1
     std::vector<llama_kv_cell_ext> ext(n);

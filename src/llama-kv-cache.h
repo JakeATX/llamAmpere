@@ -779,10 +779,10 @@ private:
         uint32_t              sj_n_pre        = 0;
     };
     std::map<llama_seq_id, tree1seq_state> tree1;
-    // CUDA backends with queued on-stream SJ-KVaRN compaction (synced before host state reads or buffer clears)
+    // CUDA backends with queued on-stream tree compaction (synced before host state reads/writes or buffer clears)
     mutable std::vector<ggml_backend_t> tree1_async_backends;
     void tree1seq_async_sync() const;
-    void tree1seq_compact_sj_kvarn(llama_context * lctx, uint32_t cell0, const int32_t * path_cols, int32_t n, bool move_f16_sink);
+    void tree1seq_compact_rows(llama_context * lctx, const std::vector<uint32_t> & src_rows, const std::vector<uint32_t> & dst_rows, bool move_f16_sink);
     bool first_fit = false;
 
     // [INKB1] b1_undo_mark / b1_undo

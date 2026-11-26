@@ -31,13 +31,15 @@ struct row_t {
 
 using logits_t = std::vector<std::vector<float>>;
 
-static llama_context * mk_ctx(uint32_t n_ubatch) {
+static llama_context * mk_ctx(uint32_t n_ubatch, ggml_type type_k = GGML_TYPE_F16, ggml_type type_v = GGML_TYPE_F16) {
     llama_context_params p = llama_context_default_params();
     p.n_ctx           = 256;
     p.n_batch         = 64;
     p.n_ubatch        = n_ubatch;
     p.n_seq_max       = 2;
     p.kv_unified      = true;
+    p.type_k          = type_k;
+    p.type_v          = type_v;
     p.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
     p.n_threads       = 2;
     p.n_threads_batch = 2;
@@ -175,6 +177,117 @@ static void t_tree(const refs_t & R) {
     CHECK(decode(ctx, { { 50, P0 + 3, 0, true } }, &n) == 0 && close_to(n[0], R.next_b[0]), "tree: next token after the branch commit differs");
     llama_free(ctx);
     printf("ok  tree      one ubatch: tree verify, branch commit exact\n");
+}
+
+static void set_compact_host(bool host) {
+#ifdef _WIN32
+    _putenv_s("LLAMA_TREE1SEQ_COMPACT_HOST", host ? "1" : "0");
+#else
+    if (host) {
+        setenv("LLAMA_TREE1SEQ_COMPACT_HOST", "1", 1);
+    } else {
+        unsetenv("LLAMA_TREE1SEQ_COMPACT_HOST");
+    }
+#endif
+}
+
+// N4: on-stream device gather vs host v1 (LLAMA_TREE1SEQ_COMPACT_HOST=1) must be bitwise identical in both
+// serialized KV state (read immediately after commit without manual sync) and next-token logits.
+static void t_n4_bitwise() {
+    std::vector<ggml_type> kv_types = { GGML_TYPE_F16 };
+    const int32_t n_head = llama_model_n_head(g_model);
+    const int32_t head_dim = n_head > 0 ? llama_model_n_embd(g_model) / n_head : 0;
+    const int32_t kv_gqa = head_dim * llama_model_n_head_kv(g_model);
+    if (kv_gqa > 0 && (kv_gqa % 32) == 0) {
+        kv_types.push_back(GGML_TYPE_Q8_0);
+    }
+
+    for (ggml_type kt : kv_types) {
+        auto run_arm = [&](bool host_v1, const std::vector<int32_t> & keep,
+                std::vector<uint8_t> & state_out, logits_t & next_out) {
+            set_compact_host(host_v1);
+            llama_context * ctx = mk_ctx(64, kt, kt);
+            if (ctx == nullptr) {
+                CHECK(false, "n4_bit(%s): mk_ctx failed", ggml_type_name(kt));
+                return;
+            }
+            CHECK(decode(ctx, prefix_rows(0, 1)) == 0, "n4_bit(%s): prefix failed", ggml_type_name(kt));
+            CHECK(arm(ctx), "n4_bit(%s): arm refused", ggml_type_name(kt));
+            CHECK(decode(ctx, tree_rows(0)) == 0, "n4_bit(%s): tree decode failed", ggml_type_name(kt));
+            CHECK(llama_tree1seq_declined(ctx, 0) == nullptr, "n4_bit(%s): declined", ggml_type_name(kt));
+            CHECK(llama_tree1seq_commit(ctx, 0, keep.data(), (int32_t) keep.size()), "n4_bit(%s): commit failed", ggml_type_name(kt));
+
+            // no llama_synchronize here: state_write_data must sync any queued async compaction
+            const size_t sz = llama_state_seq_get_size(ctx, 0);
+            state_out.resize(sz);
+            const size_t got = llama_state_seq_get_data(ctx, state_out.data(), state_out.size(), 0);
+            CHECK(sz > 0 && got == sz, "n4_bit(%s): state_seq_get_data %zu != %zu", ggml_type_name(kt), got, sz);
+
+            next_out.clear();
+            CHECK(decode(ctx, { { 50, P0 + (llama_pos) keep.size(), 0, true } }, &next_out) == 0,
+                    "n4_bit(%s): next decode failed", ggml_type_name(kt));
+            llama_free(ctx);
+        };
+
+        const std::vector<int32_t> keep_branch = { 0, 4, 5 };
+        const std::vector<int32_t> keep_chain  = { 0, 1, 2 };
+
+        std::vector<uint8_t> st_dev_b, st_host_b, st_dev_c, st_host_c;
+        logits_t lg_dev_b, lg_host_b, lg_dev_c, lg_host_c;
+        run_arm(false, keep_branch, st_dev_b,  lg_dev_b);
+        run_arm(true,  keep_branch, st_host_b, lg_host_b);
+        run_arm(false, keep_chain,  st_dev_c,  lg_dev_c);
+        run_arm(true,  keep_chain,  st_host_c, lg_host_c);
+
+        CHECK(!st_dev_b.empty() && st_dev_b.size() == st_host_b.size() &&
+                std::memcmp(st_dev_b.data(), st_host_b.data(), st_dev_b.size()) == 0,
+                "n4_bit(%s): branch KV state differs from host v1", ggml_type_name(kt));
+        CHECK(lg_dev_b.size() == 1 && lg_host_b.size() == 1 &&
+                !lg_dev_b[0].empty() && lg_dev_b[0].size() == lg_host_b[0].size() &&
+                std::memcmp(lg_dev_b[0].data(), lg_host_b[0].data(), lg_dev_b[0].size() * sizeof(float)) == 0,
+                "n4_bit(%s): branch next logits differ from host v1", ggml_type_name(kt));
+        CHECK(!st_dev_c.empty() && st_dev_c.size() == st_host_c.size() &&
+                std::memcmp(st_dev_c.data(), st_host_c.data(), st_dev_c.size()) == 0,
+                "n4_bit(%s): chain KV state differs from host v1", ggml_type_name(kt));
+        CHECK(lg_dev_c.size() == 1 && lg_host_c.size() == 1 &&
+                !lg_dev_c[0].empty() && lg_dev_c[0].size() == lg_host_c[0].size() &&
+                std::memcmp(lg_dev_c[0].data(), lg_host_c[0].data(), lg_dev_c[0].size() * sizeof(float)) == 0,
+                "n4_bit(%s): chain next logits differ from host v1", ggml_type_name(kt));
+
+        // async safety: immediate state_read_data and clear(true) right after async branch commit
+        set_compact_host(false);
+        llama_context * ctx = mk_ctx(64, kt, kt);
+        if (ctx != nullptr) {
+            CHECK(decode(ctx, prefix_rows(0, 1)) == 0, "n4_bit(%s): async prefix failed", ggml_type_name(kt));
+            CHECK(arm(ctx), "n4_bit(%s): async arm 1 refused", ggml_type_name(kt));
+            CHECK(decode(ctx, tree_rows(0)) == 0, "n4_bit(%s): async tree 1 failed", ggml_type_name(kt));
+            CHECK(llama_tree1seq_commit(ctx, 0, keep_branch.data(), (int32_t) keep_branch.size()),
+                    "n4_bit(%s): async commit 1 failed", ggml_type_name(kt));
+            const size_t rsz = llama_state_seq_set_data(ctx, st_host_b.data(), st_host_b.size(), 0);
+            CHECK(rsz == st_host_b.size(), "n4_bit(%s): state_seq_set_data %zu != %zu", ggml_type_name(kt), rsz, st_host_b.size());
+            logits_t lg_restored;
+            CHECK(decode(ctx, { { 50, P0 + 3, 0, true } }, &lg_restored) == 0 &&
+                    lg_restored.size() == 1 && lg_host_b.size() == 1 &&
+                    std::memcmp(lg_restored[0].data(), lg_host_b[0].data(), lg_host_b[0].size() * sizeof(float)) == 0,
+                    "n4_bit(%s): restored logits after async commit differ", ggml_type_name(kt));
+
+            llama_memory_seq_rm(llama_get_memory(ctx), 0, P0, -1);
+            CHECK(arm(ctx), "n4_bit(%s): async arm 2 refused", ggml_type_name(kt));
+            CHECK(decode(ctx, tree_rows(0)) == 0, "n4_bit(%s): async tree 2 failed", ggml_type_name(kt));
+            CHECK(llama_tree1seq_commit(ctx, 0, keep_branch.data(), (int32_t) keep_branch.size()),
+                    "n4_bit(%s): async commit 2 failed", ggml_type_name(kt));
+            llama_memory_clear(llama_get_memory(ctx), true);
+            CHECK(decode(ctx, prefix_rows(0, 1)) == 0, "n4_bit(%s): post-clear prefix failed", ggml_type_name(kt));
+            CHECK(decode(ctx, path_rows({ 0, 4, 5 }, 0, false)) == 0, "n4_bit(%s): post-clear branch failed", ggml_type_name(kt));
+            logits_t lg_cleared;
+            CHECK(decode(ctx, { { 50, P0 + 3, 0, true } }, &lg_cleared) == 0 &&
+                    lg_cleared.size() == 1 && lg_host_b.size() == 1 && close_to(lg_cleared[0], lg_host_b[0]),
+                    "n4_bit(%s): post-clear logits differ", ggml_type_name(kt));
+            llama_free(ctx);
+        }
+    }
+    set_compact_host(false);
+    printf("ok  n4_bit    device gather == host v1 bitwise (KV state + logits, async state/clear sync)\n");
 }
 
 // forced split: n_ubatch 4 < 6 columns -> declined, chain exact, chain-prefix commit, next token exact
@@ -347,6 +460,7 @@ int main(int argc, char ** argv) {
         return 1;
     }
     t_tree(R);
+    t_n4_bitwise();
     t_split(R);
     t_mixed(R);
     t_cells(R);

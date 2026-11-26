@@ -1,4 +1,4 @@
-// TREE1SEQ N3: on-stream row compaction for SJ-KVaRN 4/4 tree verify commit.
+// TREE1SEQ N3/N4: on-stream row compaction for SJ-KVaRN 4/4 and plain-KV tree verify commit.
 // Each thread owns fixed byte/word lanes in one tensor region and runs the moves in order,
 // so chained in-place moves (dst[m2] == src[m1]) have no cross-thread hazards and need no scratch.
 
@@ -10,7 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 
-static constexpr int SJKVARN_TREE_COMPACT_MAX_TENSORS = 64;
+static constexpr int SJKVARN_TREE_COMPACT_MAX_TENSORS = 256;
 static constexpr int SJKVARN_TREE_COMPACT_MAX_MOVES   = 63;
 
 struct sjkvarn_tree_compact_args {
@@ -20,6 +20,8 @@ struct sjkvarn_tree_compact_args {
     uint32_t dst_row[SJKVARN_TREE_COMPACT_MAX_MOVES];
     int32_t  n_moves;
 };
+
+static_assert(sizeof(sjkvarn_tree_compact_args) <= 4096, "sjkvarn_tree_compact_args exceeds 4096 B CUDA param limit");
 
 static __global__ __launch_bounds__(256, 4) void k_sjkvarn_tree_compact(const sjkvarn_tree_compact_args args) {
     const int      e       = (int) blockIdx.y;
@@ -32,24 +34,36 @@ static __global__ __launch_bounds__(256, 4) void k_sjkvarn_tree_compact(const sj
 
     if ((((uintptr_t) base) & 15u) == 0u && (rb & 15u) == 0u) {
         const uint32_t n_vec = rb >> 4;
-        uint4 * vbase = (uint4 *) base;
-        for (uint32_t q = tid; q < n_vec; q += stride) {
+        if (tid < n_vec) {
+            uint4 * vbase = (uint4 *) base;
             for (int m = 0; m < n_moves; ++m) {
-                vbase[(size_t) args.dst_row[m] * n_vec + q] = vbase[(size_t) args.src_row[m] * n_vec + q];
+                const uint4 * src = vbase + (size_t) args.src_row[m] * n_vec;
+                uint4       * dst = vbase + (size_t) args.dst_row[m] * n_vec;
+                for (uint32_t q = tid; q < n_vec; q += stride) {
+                    dst[q] = src[q];
+                }
             }
         }
     } else if ((((uintptr_t) base) & 3u) == 0u && (rb & 3u) == 0u) {
         const uint32_t n_u32 = rb >> 2;
-        uint32_t * wbase = (uint32_t *) base;
-        for (uint32_t q = tid; q < n_u32; q += stride) {
+        if (tid < n_u32) {
+            uint32_t * wbase = (uint32_t *) base;
             for (int m = 0; m < n_moves; ++m) {
-                wbase[(size_t) args.dst_row[m] * n_u32 + q] = wbase[(size_t) args.src_row[m] * n_u32 + q];
+                const uint32_t * src = wbase + (size_t) args.src_row[m] * n_u32;
+                uint32_t       * dst = wbase + (size_t) args.dst_row[m] * n_u32;
+                for (uint32_t q = tid; q < n_u32; q += stride) {
+                    dst[q] = src[q];
+                }
             }
         }
     } else {
-        for (uint32_t q = tid; q < rb; q += stride) {
+        if (tid < rb) {
             for (int m = 0; m < n_moves; ++m) {
-                base[(size_t) args.dst_row[m] * rb + q] = base[(size_t) args.src_row[m] * rb + q];
+                const char * src = base + (size_t) args.src_row[m] * rb;
+                char       * dst = base + (size_t) args.dst_row[m] * rb;
+                for (uint32_t q = tid; q < rb; q += stride) {
+                    dst[q] = src[q];
+                }
             }
         }
     }
@@ -84,14 +98,16 @@ bool ggml_backend_cuda_sj_kvarn_compact_rows(
         return false;
     }
 
+    ggml_backend_buffer_type_t dev_buft = ggml_backend_dev_buffer_type(be_dev);
+
     // validate every tensor before launching any chunk so failures leave device memory untouched
     for (int i = 0; i < n_tensors; ++i) {
         ggml_tensor * t = tensors[i];
         if (!t || !t->data || !t->buffer || ggml_backend_buffer_is_host(t->buffer)) {
             return false;
         }
-        ggml_backend_dev_t buf_dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer));
-        if (buf_dev != be_dev) {
+        ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(t->buffer);
+        if (buft != dev_buft || ggml_backend_buft_get_device(buft) != be_dev) {
             return false;
         }
         const size_t rb = row_bytes[i];
