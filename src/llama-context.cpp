@@ -7042,8 +7042,12 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
             }
         } else if (ink_loan_grown) {
             // fork (ING-S1c item 4 rev2, LLAMA_MOE_KVTAIL_REGROW=1): a loan that came back by a REGROW take-again goes back
-            // the way it came: its tail slots retire down to the floor (unmap only, no suspend, no resize, no re-upload),
-            // so a long prompt after a cut pays no full cache rebuild. Anything short of the boot size: the old shrink.
+            // the way it came: its tail slots retire down to the floor (unmap only, no suspend, no resize, no re-upload).
+            // Anything short of the boot size: the old shrink. rev5: UNTESTED, reached only when the streamer does not arm
+            // for this prompt (ink_stream_take returned false: the SWAGROW window or the expert slots did not allocate; or
+            // the streamer is off after 2 failures / not ok). A prompt above the
+            // crossover alone otherwise goes through ink_stream_take (whole cache lent, the refill resets the loan), and
+            // several sequences have no elastic KV, so no REGROW. Not a speed path; kept as that fallback's cheaper give-back.
             if (ink_loan_regrown && moe_cache && !moe_cache->suspended() && moe_cache->kvtail_droppable() > 0) {
                 const size_t size0 = moe_cache->size();
                 const int64_t t0 = ggml_time_us();
