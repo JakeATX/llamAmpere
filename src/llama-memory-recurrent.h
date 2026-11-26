@@ -346,7 +346,7 @@ private:
     };
     std::map<llama_seq_id, tree1seq_state> tree1;
 
-    // Lazy TREE1SEQ staging buffers (allocated only on first armed tree verify; 0 bytes when off)
+    // TREE1SEQ staging buffers (reserved at ctor when LLAMA_TREE1SEQ=1, else lazily at arm time; 0 bytes when off)
     struct tree_staging_bufs {
         std::vector<ggml_context_ptr>        ctxs;
         std::vector<ggml_backend_buffer_ptr> bufs;
@@ -364,7 +364,7 @@ private:
     uint32_t                   tree_cap_cols = 0;
     uint32_t                   tree_cap_nt   = 0;
 
-    void ensure_tree_staging(uint32_t n_cols, uint32_t n_seq_tokens, bool need_s_base);
+    bool ensure_tree_staging(uint32_t n_cols, uint32_t n_seq_tokens, bool need_s_base);
     const tree1seq_state * tree1seq_find_live(const llama_ubatch * ubatch) const;
 
     // true if no layers - can happen if the layer filter removes all layers

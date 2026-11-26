@@ -564,6 +564,9 @@ void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, g
 // [channels, n_t]); x must be the ring's new-row operand (the residual the ADD reads). false: not planned / not this shape
 bool ggml_cuda_op_ssm_conv_ring_epi(ggml_backend_cuda_context & ctx, ggml_tensor * conv, const ggml_tensor * x,
         ggml_tensor * out, float scale, float bias, const ggml_tensor * res) {
+    if (ggml_ssm_conv_get_tree_parent(conv) != nullptr) {
+        return false;
+    }
     const ggml_tensor * src0 = conv->src[0];
     const ggml_tensor * src1 = conv->src[1];
     const int64_t nc  = src1->ne[0];

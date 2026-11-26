@@ -1,9 +1,75 @@
 #include "gated-delta-net-tree.cuh"
 #include "ggml-tree1seq.h"
 
+#include <atomic>
 #include <cinttypes>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
+#include <mutex>
+
+namespace {
+
+struct ggml_cuda_tree1seq_err_slot {
+    std::mutex         mu;
+    std::atomic<bool>  armed{false};
+    volatile int32_t * host = nullptr;
+    int32_t *          dev  = nullptr;
+    bool               init = false;
+};
+
+ggml_cuda_tree1seq_err_slot & ggml_cuda_tree1seq_err_for(int device) {
+    static ggml_cuda_tree1seq_err_slot slots[GGML_CUDA_MAX_DEVICES];
+    return slots[device];
+}
+
+int32_t * ggml_cuda_tree1seq_err_dev(int device, bool capturing) {
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
+        return nullptr;
+    }
+    auto & s = ggml_cuda_tree1seq_err_for(device);
+    std::lock_guard<std::mutex> lock(s.mu);
+    if (!s.init && !capturing) {
+        s.init = true;
+        int32_t * h = nullptr;
+        int32_t * d = nullptr;
+        if (cudaHostAlloc((void **) &h, sizeof(int32_t), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
+                cudaHostGetDevicePointer((void **) &d, h, 0) == cudaSuccess) {
+            *h = 0;
+            s.host = h;
+            s.dev  = d;
+            s.armed.store(true, std::memory_order_release);
+        } else {
+            (void) cudaGetLastError();
+            if (h != nullptr) {
+                (void) cudaFreeHost(h);
+            }
+        }
+    }
+    return s.dev;
+}
+
+} // namespace
+
+bool ggml_cuda_tree1seq_check_error(int device) {
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
+        return false;
+    }
+    auto & s = ggml_cuda_tree1seq_err_for(device);
+    if (!s.armed.load(std::memory_order_acquire)) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(s.mu);
+    if (s.host == nullptr) {
+        return false;
+    }
+    const int32_t v = *s.host;
+    if (v != 0) {
+        *s.host = 0;
+        return true;
+    }
+    return false;
+}
 
 // TREE1SEQ N1: per-column parent-indexed GDN recurrence kernel.
 //
@@ -55,7 +121,8 @@ gated_delta_net_tree_cuda(
         int64_t         prefix_s1,
         int             prefix_n,
         int             prefix_ingr_w,
-        int             prefix_off_b) {
+        int             prefix_off_b,
+        int32_t *       err_flag) {
     const uint32_t h_idx    = blockIdx.x;
     const uint32_t sequence = blockIdx.y;
     const int      lane     = threadIdx.x;
@@ -75,31 +142,53 @@ gated_delta_net_tree_cuda(
     __shared__ int8_t smem_load_slot[GGML_TREE1SEQ_MAX_COLS];
     __shared__ int8_t smem_rem[GGML_TREE1SEQ_MAX_COLS];
     __shared__ int8_t smem_slot_col[GGML_TREE1SEQ_MAX_LIVE];
+    __shared__ int    smem_plan_err;
 
     ggml_cuda_pdl_sync();
 
     if (lane == 0 && warp_id == 0) {
-        for (int c = 0; c < n_cols; ++c) {
-            smem_rem[c] = 0;
-        }
-        for (int s = 0; s < GGML_TREE1SEQ_MAX_LIVE; ++s) {
-            smem_slot_col[s] = -1;
-        }
-        for (int c = 1; c < n_cols; ++c) {
-            const int p = tree_parent[c];
-            if (p >= 0 && p < c) {
+        int plan_err = (n_cols < 1 || n_cols > GGML_TREE1SEQ_MAX_COLS || tree_parent[0] != -1) ? 1 : 0;
+        if (plan_err == 0) {
+            for (int c = 0; c < n_cols; ++c) {
+                smem_rem[c] = 0;
+            }
+            for (int s = 0; s < GGML_TREE1SEQ_MAX_LIVE; ++s) {
+                smem_slot_col[s] = -1;
+            }
+            for (int c = 1; c < n_cols; ++c) {
+                const int p = tree_parent[c];
+                if (p < 0 || p >= c) {
+                    plan_err = 1;
+                    break;
+                }
                 smem_rem[p]++;
             }
         }
-        int prev_col = -1;
-        for (int c = 0; c < n_cols; ++c) {
-            const int p = tree_parent[c];
-            int8_t sv = -1;
-            int8_t ld = -1;
-            if (p == prev_col) {
-                if (prev_col >= 0) {
-                    smem_rem[prev_col]--;
-                    if (smem_rem[prev_col] > 0) {
+        if (plan_err == 0) {
+            int prev_col = -1;
+            for (int c = 0; c < n_cols; ++c) {
+                const int p = tree_parent[c];
+                int8_t sv = -1;
+                int8_t ld = -1;
+                if (p == prev_col) {
+                    if (prev_col >= 0) {
+                        smem_rem[prev_col]--;
+                        if (smem_rem[prev_col] > 0) {
+                            for (int s = 0; s < GGML_TREE1SEQ_MAX_LIVE; ++s) {
+                                if (smem_slot_col[s] < 0) {
+                                    smem_slot_col[s] = (int8_t) prev_col;
+                                    sv = (int8_t) s;
+                                    break;
+                                }
+                            }
+                            if (sv < 0) {
+                                plan_err = 1;
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    if (prev_col >= 0 && smem_rem[prev_col] > 0) {
                         for (int s = 0; s < GGML_TREE1SEQ_MAX_LIVE; ++s) {
                             if (smem_slot_col[s] < 0) {
                                 smem_slot_col[s] = (int8_t) prev_col;
@@ -107,35 +196,62 @@ gated_delta_net_tree_cuda(
                                 break;
                             }
                         }
-                    }
-                }
-            } else {
-                if (prev_col >= 0 && smem_rem[prev_col] > 0) {
-                    for (int s = 0; s < GGML_TREE1SEQ_MAX_LIVE; ++s) {
-                        if (smem_slot_col[s] < 0) {
-                            smem_slot_col[s] = (int8_t) prev_col;
-                            sv = (int8_t) s;
+                        if (sv < 0) {
+                            plan_err = 1;
                             break;
                         }
                     }
-                }
-                for (int s = 0; s < GGML_TREE1SEQ_MAX_LIVE; ++s) {
-                    if ((int) smem_slot_col[s] == p) {
-                        ld = (int8_t) s;
-                        smem_rem[p]--;
-                        if (smem_rem[p] == 0) {
-                            smem_slot_col[s] = -1;
+                    for (int s = 0; s < GGML_TREE1SEQ_MAX_LIVE; ++s) {
+                        if ((int) smem_slot_col[s] == p) {
+                            ld = (int8_t) s;
+                            smem_rem[p]--;
+                            if (smem_rem[p] == 0) {
+                                smem_slot_col[s] = -1;
+                            }
+                            break;
                         }
+                    }
+                    if (ld < 0) {
+                        plan_err = 1;
                         break;
                     }
                 }
+                smem_save_slot[c] = sv;
+                smem_load_slot[c] = ld;
+                prev_col = c;
             }
-            smem_save_slot[c] = sv;
-            smem_load_slot[c] = ld;
-            prev_col = c;
+        }
+        smem_plan_err = plan_err;
+        if (plan_err != 0 && blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0 && err_flag != nullptr) {
+            *err_flag = 1;
+            __threadfence_system();
         }
     }
     __syncthreads();
+
+    if (smem_plan_err != 0) {
+        const float qnan = NAN;
+        if (lane == 0) {
+            float * ad = dst + (sequence * n_tokens * H + h_idx) * S_v;
+            for (int t = 0; t < (int) n_tokens; ++t) {
+                ad[t * (S_v * H) + col] = qnan;
+            }
+        }
+        if constexpr (emit_ingredients_t) {
+            float * final_slot = state_f + ingr_region + (sequence * H + h_idx) * S_v * S_v;
+#pragma unroll
+            for (int r = 0; r < rows_per_lane; ++r) {
+                final_slot[col * S_v + r * warp_size + lane] = qnan;
+            }
+        } else if (K >= 1) {
+            float * snap0 = state_f + (sequence * H + h_idx) * S_v * S_v + col * S_v;
+#pragma unroll
+            for (int r = 0; r < rows_per_lane; ++r) {
+                snap0[r * warp_size + lane] = qnan;
+            }
+        }
+        return;
+    }
 
     float * attn_data = dst + (sequence * n_tokens * H + h_idx) * S_v;
     const int64_t state_in_offset = (sequence * H + h_idx) * S_v * S_v;
@@ -352,7 +468,7 @@ static void launch_gated_delta_net_tree_inst(
         int64_t state_slot_stride, int K, int ingr_w, int64_t ingr_region,
         const float * prefix, const float * prefix_w, int64_t prefix_w_s1,
         int64_t prefix_s1, int prefix_n, int prefix_ingr_w, int prefix_off_b,
-        cudaStream_t stream) {
+        int32_t * err_flag, cudaStream_t stream) {
     const int dev_warp  = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
     const int warp_size = dev_warp < S_v ? dev_warp : S_v;
     constexpr int n_warps = 4;
@@ -367,11 +483,11 @@ static void launch_gated_delta_net_tree_inst(
         sq1, sq2, sq3, sv1, sv2, sv3, sg1, sg2, sg3, sb1, sb2, sb3,
         init_fastdiv_values((uint32_t) neqk1), init_fastdiv_values((uint32_t) rq3),
         scale, state_slot_stride, K, ingr_w, ingr_region,
-        prefix, prefix_w, prefix_w_s1, prefix_s1, prefix_n, prefix_ingr_w, prefix_off_b);
+        prefix, prefix_w, prefix_w_s1, prefix_s1, prefix_n, prefix_ingr_w, prefix_off_b, err_flag);
     CUDA_CHECK(cudaGetLastError());
 }
 
-void ggml_cuda_op_gated_delta_net_tree(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+bool ggml_cuda_op_gated_delta_net_tree(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src_q      = dst->src[0];
     const ggml_tensor * src_k      = dst->src[1];
     const ggml_tensor * src_v      = dst->src[2];
@@ -389,7 +505,10 @@ void ggml_cuda_op_gated_delta_net_tree(ggml_backend_cuda_context & ctx, ggml_ten
     const int64_t n_seqs   = src_v->ne[3];
     const int     n_cols   = (int) src_parent->ne[0];
 
-    GGML_ASSERT(n_cols >= 1 && n_cols <= GGML_TREE1SEQ_MAX_COLS && n_cols <= n_tokens);
+    if (n_cols < 1 || n_cols > GGML_TREE1SEQ_MAX_COLS || n_cols > n_tokens) {
+        GGML_LOG_ERROR("%s: invalid n_cols=%d (n_tokens=%" PRId64 "); refusing launch\n", __func__, n_cols, n_tokens);
+        return false;
+    }
     GGML_ASSERT(src_q->ne[1] == src_k->ne[1]);
     GGML_ASSERT(src_q->ne[3] > 0 && n_seqs >= src_q->ne[3] && n_seqs % src_q->ne[3] == 0);
     GGML_ASSERT(src_k->ne[3] == src_q->ne[3]);
@@ -463,13 +582,58 @@ void ggml_cuda_op_gated_delta_net_tree(ggml_backend_cuda_context & ctx, ggml_ten
     const int32_t * parent_d = (const int32_t *) src_parent->data;
     cudaStream_t    stream   = ctx.stream();
 
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    (void) cudaStreamIsCapturing(stream, &cap_status);
+    const bool capturing = cap_status != cudaStreamCaptureStatusNone;
+
+    struct tree1seq_plan_cache {
+        int             device = -1;
+        uint64_t        epoch  = 0;
+        const int32_t * ptr    = nullptr;
+        int             n_cols = 0;
+        bool            valid  = false;
+    };
+    static thread_local tree1seq_plan_cache plan_cache;
+
+    const bool can_cache = ctx.graph_epoch != 0 && src_parent->op == GGML_OP_NONE;
+    if (can_cache && plan_cache.device == ctx.device && plan_cache.epoch == ctx.graph_epoch &&
+            plan_cache.ptr == parent_d && plan_cache.n_cols == n_cols) {
+        if (!plan_cache.valid) {
+            return false;
+        }
+    } else {
+        int32_t h_parent[GGML_TREE1SEQ_MAX_COLS];
+        bool have_host = false;
+        if (src_parent->buffer != nullptr && ggml_backend_buffer_is_host(src_parent->buffer)) {
+            memcpy(h_parent, parent_d, (size_t) n_cols * sizeof(int32_t));
+            have_host = true;
+        } else if (!capturing) {
+            CUDA_CHECK(cudaMemcpyAsync(h_parent, parent_d, (size_t) n_cols * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            have_host = true;
+        }
+        if (have_host) {
+            const bool plan_ok = ggml_tree1seq_plan_slots(h_parent, n_cols, GGML_TREE1SEQ_MAX_LIVE, nullptr, nullptr);
+            if (can_cache) {
+                plan_cache = { ctx.device, ctx.graph_epoch, parent_d, n_cols, plan_ok };
+            }
+            if (!plan_ok) {
+                GGML_LOG_ERROR("%s: tree topology invalid or requires > %d live states (n_cols=%d); refusing launch\n",
+                        __func__, GGML_TREE1SEQ_MAX_LIVE, n_cols);
+                return false;
+            }
+        }
+    }
+
+    int32_t * err_flag_d = ggml_cuda_tree1seq_err_dev(ctx.device, capturing);
+
 #define GDN_TREE_CALL(SV_, KDA_, EMIT_) \
     launch_gated_delta_net_tree_inst<SV_, KDA_, EMIT_>( \
         q_d, k_d, v_d, g_d, b_d, s_d, parent_d, dst_d, state_d, \
         H, n_tokens, n_seqs, n_cols, \
         sq1, sq2, sq3, sv1, sv2, sv3, sg1, sg2, sg3, sb1, sb2, sb3, \
         neqk1, rq3, scale, state_slot_stride, K, ingr_w, ingr_region, \
-        prefix, prefix_w, prefix_w_s1, prefix_s1, prefix_n, prefix_ingr_w, prefix_off_b, stream)
+        prefix, prefix_w, prefix_w_s1, prefix_s1, prefix_n, prefix_ingr_w, prefix_off_b, err_flag_d, stream)
 
 #define GDN_TREE_DISPATCH_SV(SV_) \
     do { \
@@ -492,4 +656,5 @@ void ggml_cuda_op_gated_delta_net_tree(ggml_backend_cuda_context & ctx, ggml_ten
 
 #undef GDN_TREE_DISPATCH_SV
 #undef GDN_TREE_CALL
+    return true;
 }

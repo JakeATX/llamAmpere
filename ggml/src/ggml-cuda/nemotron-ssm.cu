@@ -1,4 +1,5 @@
 #include "nemotron-ssm.cuh"
+#include "ggml-tree1seq.h"
 #include "unary.cuh"
 #include "ggml-backend-impl.h"
 
@@ -60,7 +61,7 @@ static bool match_at(ggml_cgraph * graph, int first, nemotron_ssm_match & m) {
     // A decode block is small; a longer interval contains unrelated graph work.
     for (int j = first + 1; j < graph->n_nodes && j - first < 64; ++j) {
         ggml_tensor * t = graph->nodes[j];
-        if (t->op == GGML_OP_SSM_CONV && t->src[0] == concat) {
+        if (t->op == GGML_OP_SSM_CONV && t->src[0] == concat && ggml_ssm_conv_get_tree_parent(t) == nullptr) {
             m.conv = t;
         }
         if (t->op == GGML_OP_SSM_SCAN) {

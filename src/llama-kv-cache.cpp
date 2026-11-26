@@ -4,6 +4,7 @@
 #include "llama-inklsa.h"
 #include "llama-kq-mask-pack.h"
 #include "llama-kv-stream-plan.h"
+#include "ggml-tree1seq.h"
 
 #include "llama-impl.h"
 #include "llama-io.h"
@@ -8525,7 +8526,7 @@ const char * llama_kv_cache::tree1seq_unsupported() const {
 
 bool llama_kv_cache::tree1seq_arm(llama_seq_id seq, const int32_t * parent, int32_t n_cols) {
     tree1.erase(seq);
-    if (tree1seq_unsupported() || seq < 0 || n_cols < 1 || n_cols > 64 || parent == nullptr || parent[0] != -1) {
+    if (tree1seq_unsupported() || seq < 0 || n_cols < 1 || n_cols > GGML_TREE1SEQ_MAX_COLS || parent == nullptr || parent[0] != -1) {
         return false;
     }
     tree1seq_state t;
@@ -8538,6 +8539,9 @@ bool llama_kv_cache::tree1seq_arm(llama_seq_id seq, const int32_t * parent, int3
             return false;
         }
         t.depth[c] = t.depth[p] + 1;
+        if (t.depth[c] > GGML_TREE1SEQ_MAX_DEPTH) {
+            return false;
+        }
         t.anc[c]   = t.anc[p] | (uint64_t(1) << c);
     }
     t.armed = true;

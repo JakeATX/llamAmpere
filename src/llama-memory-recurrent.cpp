@@ -287,6 +287,21 @@ llama_memory_recurrent::llama_memory_recurrent(
                 ggml_type_name(type_s), (float)memory_size_s / (1024.0f * 1024.0f),
                 ggml_type_name(type_r), (float)memory_size_p / (1024.0f * 1024.0f));
     }
+
+    {
+        const char * e_tree = getenv("LLAMA_TREE1SEQ");
+        if (e_tree != nullptr && atoi(e_tree) != 0 && !is_empty() && tree1seq_unsupported() == nullptr) {
+            const char * e_cols = getenv("LLAMA_TREE1SEQ_COLS");
+            uint32_t cap_cols = e_cols != nullptr ? (uint32_t) std::max(2, atoi(e_cols)) : 16u;
+            if (cap_cols > GGML_TREE1SEQ_MAX_COLS) {
+                cap_cols = GGML_TREE1SEQ_MAX_COLS;
+            }
+            if (!ensure_tree_staging(cap_cols, cap_cols, /*need_s_base=*/ gdn_replay)) {
+                LLAMA_LOG_WARN("%s: TREE1SEQ: failed to reserve staging buffers for %u cols; will retry at arm time\n",
+                        __func__, cap_cols);
+            }
+        }
+    }
 }
 
 llama_memory_recurrent::~llama_memory_recurrent() {
@@ -688,9 +703,16 @@ void llama_memory_recurrent::set_rs_idx(llama_seq_id seq_id, uint32_t idx) {
 std::map<ggml_backend_buffer_type_t, size_t> llama_memory_recurrent::memory_breakdown() const {
     auto res = ctxs_bufs.memory_breakdown();
     auto add_pool = [&](const tree_staging_bufs & pool) {
-        for (const auto & buf : pool.bufs) {
-            if (buf) {
-                res[ggml_backend_buffer_get_type(buf.get())] += ggml_backend_buffer_get_size(buf.get());
+        for (size_t k = 0; k < pool.bufs.size(); ++k) {
+            ggml_backend_buffer_t buf = pool.bufs[k].get();
+            if (!buf) {
+                continue;
+            }
+            ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(buf);
+            if (ctxs_bufs.no_alloc) {
+                res[buft] += ggml_backend_alloc_ctx_tensors_from_buft_size(pool.ctxs[k].get(), buft);
+            } else {
+                res[buft] += ggml_backend_buffer_get_size(buf);
             }
         }
     };
@@ -1073,12 +1095,40 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch, bool dry_run
     }
 
     llama_seq_id tree_seq = -1;
-    if (!tree1.empty() && n_seqs == 1 && ubatch.n_seq_id != nullptr && ubatch.n_seq_id[0] == 1 &&
-            ubatch.seq_id != nullptr && ubatch.seq_id[0] != nullptr) {
-        const llama_seq_id s0 = ubatch.seq_id[0][0];
-        const auto it = tree1.find(s0);
-        if (it != tree1.end() && it->second.armed) {
-            tree_seq = s0;
+    if (!tree1.empty() && ubatch.n_seq_id != nullptr && ubatch.seq_id != nullptr) {
+        llama_seq_id armed_seq = -1;
+        bool multi_seq_conflict = false;
+        for (uint32_t k = 0; k < ubatch.n_tokens; ++k) {
+            const int32_t n_sid = ubatch.n_seq_id[k];
+            if (ubatch.seq_id[k] == nullptr) {
+                continue;
+            }
+            for (int32_t j = 0; j < n_sid; ++j) {
+                const llama_seq_id sid = ubatch.seq_id[k][j];
+                const auto it = tree1.find(sid);
+                if (it != tree1.end() && it->second.armed) {
+                    if (armed_seq < 0) {
+                        armed_seq = sid;
+                    } else if (armed_seq != sid) {
+                        multi_seq_conflict = true;
+                    }
+                }
+            }
+        }
+        if (armed_seq >= 0) {
+            if (multi_seq_conflict || n_seqs != 1 || ubatch.n_seqs_unq != 1) {
+                LLAMA_LOG_ERROR("%s: TREE1SEQ: armed sequence %d in multi-sequence ubatch (n_seqs=%u, n_seqs_unq=%u); refusing\n",
+                        __func__, armed_seq, n_seqs, ubatch.n_seqs_unq);
+                return false;
+            }
+            for (uint32_t k = 0; k < ubatch.n_tokens; ++k) {
+                if (ubatch.n_seq_id[k] != 1 || ubatch.seq_id[k] == nullptr || ubatch.seq_id[k][0] != armed_seq) {
+                    LLAMA_LOG_ERROR("%s: TREE1SEQ: armed sequence %d shares ubatch with another sequence at token %u; refusing\n",
+                            __func__, armed_seq, k);
+                    return false;
+                }
+            }
+            tree_seq = armed_seq;
         }
     }
 
@@ -1384,7 +1434,10 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch, bool dry_run
             t.armed        = false;
             t.recorded     = true;
             t.live         = true;
-            ensure_tree_staging(n_cols, n_seq_tokens, need_s_base);
+            if (!ensure_tree_staging(n_cols, n_seq_tokens, need_s_base)) {
+                tree1.erase(tree_seq);
+                return false;
+            }
         }
     }
 
@@ -2164,9 +2217,7 @@ bool llama_memory_recurrent_context::apply() {
         return true;
     }
 
-    mem->find_slot(ubatches[i_next]);
-
-    return true;
+    return mem->find_slot(ubatches[i_next]);
 }
 
 bool llama_memory_recurrent_context::b1_supported() const {
@@ -2666,6 +2717,9 @@ int32_t llama_memory_recurrent_context::s_copy(int i) const {
 //
 
 const char * llama_memory_recurrent::tree1seq_unsupported() const {
+    if (n_seq_max > 1) {
+        return "hybrid/recurrent TREE1SEQ requires single-sequence context (n_seq_max == 1)";
+    }
     if (is_empty()) {
         return nullptr;
     }
@@ -2721,6 +2775,12 @@ bool llama_memory_recurrent::tree1seq_arm(llama_seq_id seq, const int32_t * pare
             return false;
         }
         t.depth[c] = t.depth[p] + 1;
+        if (t.depth[c] > GGML_TREE1SEQ_MAX_DEPTH) {
+            return false;
+        }
+    }
+    if (!ensure_tree_staging((uint32_t) n_cols, (uint32_t) n_cols, false)) {
+        return false;
     }
     t.armed = true;
     tree1[seq] = std::move(t);
@@ -2799,9 +2859,9 @@ ggml_tensor * llama_memory_recurrent::get_r_tree_l(int32_t il) const {
     return r_tree_l[il];
 }
 
-void llama_memory_recurrent::ensure_tree_staging(uint32_t n_cols, uint32_t n_seq_tokens, bool need_s_base) {
+bool llama_memory_recurrent::ensure_tree_staging(uint32_t n_cols, uint32_t n_seq_tokens, bool need_s_base) {
     if (is_empty()) {
-        return;
+        return true;
     }
     const uint32_t n_layer = hparams.n_layer();
 
@@ -2812,12 +2872,14 @@ void llama_memory_recurrent::ensure_tree_staging(uint32_t n_cols, uint32_t n_seq
     };
 
     auto alloc_pool = [&](
+            const char * tag,
+            uint32_t cap_val,
             tree_staging_bufs & pool,
             std::vector<ggml_tensor *> & vec,
             const std::vector<ggml_tensor *> & ref_l,
-            const auto & make_tensor) {
-        pool.clear();
-        vec.assign(n_layer, nullptr);
+            const auto & make_tensor) -> bool {
+        tree_staging_bufs next_pool;
+        std::vector<ggml_tensor *> next_vec(n_layer, nullptr);
 
         std::map<ggml_backend_buffer_type_t, ggml_context_ptr, buft_cmp> ctx_map;
         auto get_ctx = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
@@ -2830,7 +2892,8 @@ void llama_memory_recurrent::ensure_tree_staging(uint32_t n_cols, uint32_t n_seq
                 };
                 ggml_context * ctx = ggml_init(params);
                 if (!ctx) {
-                    throw std::runtime_error("failed to create ggml context for TREE1SEQ staging");
+                    LLAMA_LOG_ERROR("%s: TREE1SEQ: failed to create ggml context for %s staging\n", __func__, tag);
+                    return nullptr;
                 }
                 ctx_map.emplace(buft, ctx);
                 return ctx;
@@ -2844,23 +2907,54 @@ void llama_memory_recurrent::ensure_tree_staging(uint32_t n_cols, uint32_t n_seq
             }
             ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(ref_l[il]->buffer);
             ggml_context * ctx = get_ctx(buft);
-            vec[il] = make_tensor(ctx, il);
+            if (!ctx) {
+                return false;
+            }
+            next_vec[il] = make_tensor(ctx, il);
         }
 
+        size_t total_bytes = 0;
         for (auto & [buft, ctx] : ctx_map) {
-            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft);
-            if (!buf) {
-                throw std::runtime_error("failed to allocate TREE1SEQ staging buffer");
+            const size_t need_bytes = ggml_backend_alloc_ctx_tensors_from_buft_size(ctx.get(), buft);
+            ggml_backend_buffer_t buf = nullptr;
+            if (ctxs_bufs.no_alloc) {
+                buf = ggml_backend_buft_alloc_buffer(buft, /*size=*/ 0);
+                if (!buf) {
+                    LLAMA_LOG_ERROR("%s: TREE1SEQ: failed to plan %s staging buffer on %s (%.2f MiB); refusing\n",
+                            __func__, tag, ggml_backend_buft_name(buft), need_bytes / 1024.0 / 1024.0);
+                    return false;
+                }
+                for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != nullptr; t = ggml_get_next_tensor(ctx.get(), t)) {
+                    t->buffer = buf;
+                }
+                total_bytes += need_bytes;
+            } else {
+                buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft);
+                if (!buf) {
+                    LLAMA_LOG_ERROR("%s: TREE1SEQ: failed to allocate %s staging buffer on %s (%.2f MiB); refusing\n",
+                            __func__, tag, ggml_backend_buft_name(buft), need_bytes / 1024.0 / 1024.0);
+                    return false;
+                }
+                ggml_backend_buffer_clear(buf, 0);
+                total_bytes += ggml_backend_buffer_get_size(buf);
             }
-            ggml_backend_buffer_clear(buf, 0);
-            pool.ctxs.emplace_back(std::move(ctx));
-            pool.bufs.emplace_back(buf);
+            next_pool.ctxs.emplace_back(std::move(ctx));
+            next_pool.bufs.emplace_back(buf);
         }
+
+        pool = std::move(next_pool);
+        vec  = std::move(next_vec);
+        if (total_bytes > 0) {
+            LLAMA_LOG_INFO("%s: TREE1SEQ %s staging buffer%s = %7.2f MiB (cap=%u)\n",
+                    __func__, tag, ctxs_bufs.no_alloc ? " (planned)" : "",
+                    total_bytes / 1024.0 / 1024.0, cap_val);
+        }
+        return true;
     };
 
     if (n_cols > tree_cap_cols) {
         const uint32_t cap = std::min<uint32_t>(GGML_TREE1SEQ_MAX_COLS, std::max<uint32_t>(16u, n_cols));
-        alloc_pool(tree_ingr_bufs, ingr_tree_l, s_l, [&](ggml_context * ctx, uint32_t il) {
+        if (!alloc_pool("ingr", cap, tree_ingr_bufs, ingr_tree_l, s_l, [&](ggml_context * ctx, uint32_t il) {
             const int64_t sv      = hparams.ssm_state_dim_l(il);
             const int64_t hv      = hparams.ssm_d_inner_l(il) / sv;
             const int64_t g_dim   = hparams.n_embd_head_kda > 0 ? sv : 1;
@@ -2868,34 +2962,42 @@ void llama_memory_recurrent::ensure_tree_staging(uint32_t n_cols, uint32_t n_seq
             ggml_tensor * t = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ingr_w * hv, (int64_t) cap);
             ggml_format_name(t, "cache_ingr_tree_l%u", il);
             return t;
-        });
+        })) {
+            return false;
+        }
         tree_cap_cols = cap;
     }
 
     if (need_s_base && s_tree_base_l.empty()) {
-        alloc_pool(tree_s_base_bufs, s_tree_base_l, s_l, [&](ggml_context * ctx, uint32_t il) {
+        if (!alloc_pool("s_base", 1u, tree_s_base_bufs, s_tree_base_l, s_l, [&](ggml_context * ctx, uint32_t il) {
             ggml_tensor * t = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hparams.n_embd_s(il), 1);
             ggml_format_name(t, "cache_s_tree_base_l%u", il);
             return t;
-        });
+        })) {
+            return false;
+        }
     }
 
     if (n_seq_tokens > tree_cap_nt) {
         const uint32_t cap = std::max<uint32_t>(16u, n_seq_tokens);
         const int64_t n_keep = (int64_t) hparams.ssm_d_conv - 1;
-        alloc_pool(tree_r_bufs, r_tree_l, r_l, [&](ggml_context * ctx, uint32_t il) {
+        if (!alloc_pool("conv", cap, tree_r_bufs, r_tree_l, r_l, [&](ggml_context * ctx, uint32_t il) {
             const int64_t conv_ch = (int64_t) hparams.n_embd_r(il) / n_keep;
             ggml_tensor * t = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_keep + (int64_t) cap, conv_ch);
             ggml_format_name(t, "cache_r_tree_l%u", il);
             return t;
-        });
+        })) {
+            return false;
+        }
         tree_cap_nt = cap;
     }
+
+    return true;
 }
 
 bool llama_memory_recurrent::tree1seq_commit(llama_context * lctx, llama_seq_id seq, const int32_t * path_cols, int32_t n) {
     auto it = tree1.find(seq);
-    if (it == tree1.end() || !it->second.recorded || lctx == nullptr || n < 1 || path_cols == nullptr || path_cols[0] != 0) {
+    if (it == tree1.end() || !it->second.recorded || ctxs_bufs.no_alloc || lctx == nullptr || n < 1 || path_cols == nullptr || path_cols[0] != 0) {
         return false;
     }
     const int32_t n_cols = (int32_t) it->second.parent.size();
