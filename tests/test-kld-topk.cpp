@@ -98,6 +98,21 @@ int main() {
         expect("far: EAR (= 10 x 1e-9 + 10 x 1e-4)", m.ear, 10*1e-9 + 10*1e-4, 1e-8);
         expect("far: EAR@10 (q uniform after renorm)", m.ear10, 1.0, 1e-6);
     }
+    // 7. AGREE@10: same top 10 in another order = 1; q's top 10 shares 6 of p's = 0.6; fewer than K tokens counts over K
+    {
+        kld_topk::top_k a, b, c, d;
+        for (int i = 0; i < 30; ++i) {
+            a.push(i, (float) -i);            // top 10 = 0..9
+            b.push(i, (float) (i < 10 ? i : -100 - i)); // top 10 = 0..9, reversed order
+            c.push(i, (float) (i < 6 || (i >= 20 && i < 24) ? 0 : -i)); // 0..5 and 20..23
+        }
+        for (int i = 0; i < 5; ++i) {
+            d.push(i, (float) -i);
+        }
+        expect("agree: same set, other order", kld_topk::agree(a, b), 1.0);
+        expect("agree: 6 of 10 shared", kld_topk::agree(a, c), 0.6);
+        expect("agree: 5-token list vs top 10", kld_topk::agree(d, a), 0.5);
+    }
     std::printf("%s\n", g_fail ? "FAIL" : "PASS");
     return g_fail ? 1 : 0;
 }

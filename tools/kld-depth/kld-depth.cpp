@@ -19,6 +19,9 @@
 //   KLD_BINS=a,b,c,...    bin upper edges in tokens (default 10240,25600,51200,76800,102400,128000,153600)
 //   KLD_SJKVARN_IDLE_EVERY=n compress adaptive SJ-KVaRN after every n input tokens (default 0/off)
 //   KLD_FULL_VOCAB=1     dense double log-probabilities, exact token/config validation
+//   KLD_TOP10_AGREE=1     full mode, read: also AGREE@10 (base/q top-10 set overlap) per position (CSV column agree10
+//                         after ear) and a second per-bin table of mean KL@10, EAR@10, AGREE@10, EAR. Unset = the
+//                         output is unchanged.
 //   KLD_CONTRACT=<text>   required in full mode; caller model/config identity (exclude cache type)
 //   KLD_MAX_TOKENS=<n>    use at most n tokens of the file (default: the context size)
 //   KLD_INPUT_IDS=<path>  read the sequence as raw int32 token IDs instead of tokenizing -f (exact replay of a
@@ -79,7 +82,16 @@ struct pos_result {
     double  kl10 = NAN; // full mode only (kld-topk.h)
     double  ear10 = NAN;
     double  ear = NAN;
+    double  agree10 = NAN; // KLD_TOP10_AGREE=1 only
 };
+
+static bool kld_top10_agree() {
+    static const bool on = [] {
+        const char * e = getenv("KLD_TOP10_AGREE");
+        return e != nullptr && strcmp(e, "1") == 0;
+    }();
+    return on;
+}
 
 static int integer_env(const char * name, int fallback, int minimum = 1) {
     const char * value = getenv(name);
@@ -164,10 +176,11 @@ static pos_result score_record(const float * logits, int n_vocab, const sparse_r
         const float lp_q    = logits[rec.ids[k]] - shift;
         kld += expf(lp_base) * (double) (lp_base - lp_q);
     }
-    double ear = NAN, kl10 = NAN, ear10 = NAN;
+    double ear = NAN, kl10 = NAN, ear10 = NAN, agree10 = NAN;
     if (full) {
         const double shift_full = (double) max_logit + lse;
-        kld_topk::top_k top;
+        kld_topk::top_k top, qtop;
+        const bool want_agree = kld_top10_agree();
         ear = 0.0;
         for (int i = 0; i < n_vocab; ++i) {
             const double lp = rec.full_logp[i];
@@ -175,6 +188,12 @@ static pos_result score_record(const float * logits, int n_vocab, const sparse_r
             kld += exp(lp) * (lp - lq);
             ear += exp(lp < lq ? lp : lq);
             top.push(i, (float) lp);
+            if (want_agree) {
+                qtop.push(i, logits[i]);
+            }
+        }
+        if (want_agree) {
+            agree10 = kld_topk::agree(top, qtop);
         }
         float tq[kld_topk::K];
         for (int k = 0; k < top.n; ++k) tq[k] = (float) ((double) logits[top.id[k]] - shift_full);
@@ -182,7 +201,7 @@ static pos_result score_record(const float * logits, int n_vocab, const sparse_r
         kl10 = t.kl; ear10 = t.ear;
     }
     pos_result r;
-    r.kl10 = kl10; r.ear10 = ear10; r.ear = ear;
+    r.kl10 = kl10; r.ear10 = ear10; r.ear = ear; r.agree10 = agree10;
     r.pos      = rec.pos;
     r.tok      = rec.tok;
     r.kld      = (float) kld;
@@ -506,9 +525,14 @@ int main(int argc, char ** argv) {
         if (env_out && *env_out) {
             std::ofstream csv(env_out);
             csv << std::setprecision(9);
-            csv << "pos,tok,kld,p_diff,nll_q,nll_base,same_top,kl10,ear10,ear\n";
+            const bool agree = kld_top10_agree();
+            csv << "pos,tok,kld,p_diff,nll_q,nll_base,same_top,kl10,ear10,ear" << (agree ? ",agree10" : "") << "\n";
             for (const auto & r : results) {
-                csv << r.pos << "," << r.tok << "," << r.kld << "," << r.p_diff << "," << r.nll << "," << r.nll_base << "," << r.same_top << "," << r.kl10 << "," << r.ear10 << "," << r.ear << "\n";
+                csv << r.pos << "," << r.tok << "," << r.kld << "," << r.p_diff << "," << r.nll << "," << r.nll_base << "," << r.same_top << "," << r.kl10 << "," << r.ear10 << "," << r.ear;
+                if (agree) {
+                    csv << "," << r.agree10;
+                }
+                csv << "\n";
             }
             csv.close();
             if (!csv) { LOG_ERR("CSV write failed\n"); return 1; }
@@ -539,6 +563,27 @@ int main(int argc, char ** argv) {
             printf("%-16s %8zu %12.6f %10.6f %10.6f %10.6f %10.6f %10.6f %10.4f %8.3f %9.4f %9.4f %9.4f\n",
                    name, k.size(), mean, sqrt(var / n), quantile(k, 0.5), quantile(k, 0.9), quantile(k, 0.99), quantile(k, 0.999), (double) k.back(),
                    100.0 * same / n, snb / n, snq / n, exp(snq / n - snb / n));
+        }
+        if (kld_top10_agree()) {
+            if (!full) {
+                LOG_WRN("KLD_TOP10_AGREE=1 needs KLD_FULL_VOCAB=1: no top-10 table\n");
+            } else {
+                printf("\n== top-10 by position bin (KL@10 / EAR@10 renormalized over the base top 10, AGREE@10 set overlap) ==\n");
+                printf("%-16s %8s %12s %10s %10s %10s %10s\n", "bin", "n", "mean_kl10", "sem", "ear10", "agree10", "ear");
+                for (size_t b = 0; b < ranges.size(); ++b) {
+                    double s = 0, s2 = 0, se = 0, sa = 0, sf = 0; size_t n = 0;
+                    for (const auto & r : results) {
+                        if (r.pos < ranges[b].first || r.pos >= ranges[b].second) continue;
+                        s += r.kl10; s2 += r.kl10 * r.kl10; se += r.ear10; sa += r.agree10; sf += r.ear; n++;
+                    }
+                    if (n == 0) continue;
+                    const double m = s / n, var = std::max(0.0, s2 / n - m * m);
+                    char name[32];
+                    if (b + 1 == ranges.size()) snprintf(name, sizeof(name), "ALL");
+                    else                        snprintf(name, sizeof(name), "%d-%d", ranges[b].first, ranges[b].second);
+                    printf("%-16s %8zu %12.6f %10.6f %10.6f %10.6f %10.6f\n", name, n, m, sqrt(var / n), se / n, sa / n, sf / n);
+                }
+            }
         }
     }
 
