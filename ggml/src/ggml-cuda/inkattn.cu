@@ -13,6 +13,7 @@
 
 #include "inkattn.cuh"
 #include "inkattn-fast.cuh"
+#include "ggml-fa-mask.h"
 
 #include <cstdlib>
 #include <climits>
@@ -691,7 +692,9 @@ static bool inkattn_check(const int cc, const ggml_tensor * dst, const int mode,
         return false;
     }
     for (int i = 4; i < GGML_MAX_OP_PARAMS / (int) sizeof(int32_t); ++i) {
-        if (ggml_get_op_params_i32(dst, i) != 0 && !(inkrel && i == GGML_INKREL_PARAM)) {
+        const int32_t p = ggml_get_op_params_i32(dst, i);
+        if (p != 0 && !(inkrel && i == GGML_INKREL_PARAM) &&
+                !(!inkrel && i == GGML_FA_MASK_ARBITRARY_PARAM && p == GGML_FA_MASK_ARBITRARY_BIT)) {
             return false;
         }
     }

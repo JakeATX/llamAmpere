@@ -179,6 +179,9 @@ struct llama_memory_context_i {
     virtual bool b1_seek(size_t i) { GGML_UNUSED(i); return false; }
     // the token count of every ubatch of this context, readable before any apply(); empty when unknown
     virtual std::vector<uint32_t> b1_ubatch_sizes() const { return {}; }
+
+    // TREE1SEQ (N5): true when ubatch carries a live single-sequence tree mask
+    virtual bool tree1seq_live(const llama_ubatch * ubatch) const { GGML_UNUSED(ubatch); return false; }
 };
 
 using llama_memory_context_ptr = std::unique_ptr<llama_memory_context_i>;

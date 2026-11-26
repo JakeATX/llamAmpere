@@ -4,6 +4,7 @@
 #include "fattn-i8qk.cuh"
 #include "fattn-prefill-policy.h"
 #include "fattn-sjkvarn-rot.cuh"
+#include "ggml-fa-mask.h"
 #include "ggml-inksj.h"
 #include "inkgqa.cuh"
 #include "qsa-resident-clock.cuh"
@@ -724,8 +725,9 @@ static bool fattn_sj_kvarn_inksj_enabled() {
 }
 
 bool ggml_cuda_flash_attn_ext_sj_kvarn_inksj_prefill(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    if (!ggml_flash_attn_ext_is_inksj(dst) || !fattn_sj_kvarn_inksj_enabled() || !ggml_cuda_fattn_sj_kvarn_rot(dst)) {
-        return false; // an unflagged node holds rotated Q: the halves are mixed
+    if (!ggml_flash_attn_ext_is_inksj(dst) || !fattn_sj_kvarn_inksj_enabled() || !ggml_cuda_fattn_sj_kvarn_rot(dst) ||
+            ggml_flash_attn_ext_is_mask_arbitrary(dst)) {
+        return false; // an unflagged node holds rotated Q: the halves are mixed; arbitrary masks decline INKKV prefill
     }
     const ggml_tensor * Q    = dst->src[0];
     const ggml_tensor * K    = dst->src[1];

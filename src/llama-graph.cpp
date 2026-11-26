@@ -1,5 +1,6 @@
 #include "llama-graph.h"
 #include "../common/host-prof.h"
+#include "ggml-fa-mask.h"
 #include "ggml-inkrel.h"
 #include "ggml-inksjd128.h"
 #include "ggml-inksj.h"
@@ -165,7 +166,8 @@ static bool inkkv_split_want(const llama_kv_cache_iswa_context * attn_ctx, const
         uint32_t extent, uint32_t extent_swa, int32_t il_full, bool reserve) {
     if (il_full < 0 || !attn_ctx->get_base()->is_sj_kvarn() || !attn_ctx->get_swa()->has_layer(il_full) ||
             extent == 0 || extent != extent_swa || ubatch.n_tokens == 0 ||
-            !cparams.causal_attn || cparams.training || !cparams.offload_kqv) {
+            !cparams.causal_attn || cparams.training || !cparams.offload_kqv ||
+            attn_ctx->get_base()->tree1seq_live(&ubatch)) {
         return false;
     }
     if (ubatch.n_seqs_unq > 1 && (reserve || !llama_inkkv_multi_split_on() || cparams.kv_unified || ubatch.n_tokens % ubatch.n_seqs_unq != 0)) {
@@ -233,9 +235,13 @@ static bool can_reuse_kq_mask(
 static uint32_t llm_graph_n_kv_rows(
         const llama_kv_cache_context * mctx,
         const llama_cparams & cparams,
-        bool packed_mask) {
+        bool packed_mask,
+        const llama_ubatch * ubatch = nullptr) {
     if (!cparams.fused_kv_rows || packed_mask) {
         return 0;
+    }
+    if (ubatch != nullptr && mctx->tree1seq_live(ubatch)) {
+        return 0; // TREE1SEQ (N5): kv_rows is not supported on a live tree ubatch
     }
     if (mctx->is_sj_kvarn() || cparams.kv_stream_arena_mib > 0 ||
             llm_graph_kv_type_is_turbo(mctx->type_k()) || llm_graph_kv_type_is_turbo(mctx->type_v())) {
@@ -250,7 +256,7 @@ static bool can_reuse_attn_mask(
         const llama_ubatch & ubatch,
         const llama_cparams & cparams) {
     const bool     packed    = attn_mask.raw && attn_mask.raw->type == GGML_TYPE_I32; // [#175] fixed per context
-    const uint32_t n_kv_rows = llm_graph_n_kv_rows(mctx, cparams, packed);
+    const uint32_t n_kv_rows = llm_graph_n_kv_rows(mctx, cparams, packed, &ubatch);
     const uint32_t n_slices  = llama_kv_cache::get_n_kv_slices(ubatch);
     const auto     n_tokens  = ubatch.n_tokens;
 
@@ -289,7 +295,7 @@ static llm_attn_mask build_attn_inp_attn_mask(
     attn_mask.n_kv = mctx->get_n_kv();
 
     const bool     packed    = allow_packed && cparams.kq_mask_packed && cparams.flash_attn && !cparams.training;
-    const uint32_t n_kv_rows = llm_graph_n_kv_rows(mctx, cparams, packed);
+    const uint32_t n_kv_rows = llm_graph_n_kv_rows(mctx, cparams, packed, &ubatch);
 
     if (n_kv_rows == 0) {
         attn_mask.rows = nullptr;
@@ -1176,6 +1182,7 @@ bool llm_graph_input_attn_kv::can_reuse(const llm_graph_params & params) {
     bool res = true;
 
     res &= self_k_idxs->ne[0] == params.ubatch.n_tokens;
+    res &= tree1seq_live == mctx->tree1seq_live(&params.ubatch);
   //res &= self_v_idxs->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
 
     if (!skip_unused || (self_attn_mask.raw && self_attn_mask.raw->buffer)) {
@@ -1207,6 +1214,7 @@ bool llm_graph_input_attn_k::can_reuse_impl(const llm_graph_params & params) {
     bool res = true;
 
     res &= self_k_idxs->ne[0] == params.ubatch.n_tokens;
+    res &= tree1seq_live == mctx->tree1seq_live(&params.ubatch);
 
     res &= can_reuse_attn_mask(self_attn_mask, mctx, params.ubatch, params.cparams);
 
@@ -1238,6 +1246,7 @@ bool llm_graph_input_attn_kv_msa::can_reuse(const llm_graph_params & params) {
     bool res = true;
 
     res &= self_k_idxs->ne[0] == params.ubatch.n_tokens;
+    res &= tree1seq_live == this->mctx->tree1seq_live(&params.ubatch);
     if (self_k_idxs_idx) {
         res &= self_k_idxs_idx->ne[0] == params.ubatch.n_tokens;
     }
@@ -1791,6 +1800,7 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
     bool res = true;
 
     res &= inp_attn->self_k_idxs->ne[0] == params.ubatch.n_tokens;
+    res &= inp_attn->tree1seq_live == mctx->get_attn()->tree1seq_live(&params.ubatch);
   //res &= inp_attn->self_v_idxs->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
 
     res &= can_reuse_attn_mask(inp_attn->self_attn_mask, mctx->get_attn(), params.ubatch, params.cparams);
@@ -1842,6 +1852,7 @@ bool llm_graph_input_mem_hybrid_k::can_reuse(const llm_graph_params & params) {
     bool res = true;
 
     res &= inp_attn->self_k_idxs->ne[0] == params.ubatch.n_tokens;
+    res &= inp_attn->tree1seq_live == mctx->get_attn()->tree1seq_live(&params.ubatch);
 
     res &= can_reuse_attn_mask(inp_attn->self_attn_mask, mctx->get_attn(), params.ubatch, params.cparams);
 
@@ -4680,6 +4691,8 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                     "kv_rows cannot be combined with a TurboQuant/TQ K/V cache");
         }
 
+        const bool tree_mask = mctx != nullptr && mctx->tree1seq_live(&ubatch);
+
         if (sj_kvarn_pending.body != nullptr && k->ne[3] > 1) {
             // SJ-KVaRN with several streams (one per sequence) in the ubatch: one FA node per stream, each with its
             // own descriptor row (sealed end, ring state, group table) and its own attended length, exactly the
@@ -4736,6 +4749,9 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                 if (inksj) {
                     ggml_flash_attn_ext_set_inksj(c); // as the one-stream node (pair-packed Inkling heads)
                 }
+                if (tree_mask) {
+                    ggml_flash_attn_ext_set_mask_arbitrary(c);
+                }
                 if (want_lse) {
                     ggml_tensor * lse_s = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, q_s->ne[2], q_s->ne[1], 1);
                     ggml_format_name(lse_s, "lsa_lse-%d-s%d", il, (int) s);
@@ -4777,6 +4793,9 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                                       hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
         }
         res->add_fused_node({kv_rows ? LLM_FUSED_OP_FLASH_ATTN_KV_ROWS : LLM_FUSED_OP_FLASH_ATTN, cur, il});
+        if (tree_mask) {
+            ggml_flash_attn_ext_set_mask_arbitrary(cur);
+        }
         ggml_tensor * fa_node = cur; // the pick below attaches after the SJ-KVaRN record pool (src[6]/src[7])
 
         ggml_flash_attn_ext_add_sinks(cur, sinks);
@@ -5079,6 +5098,7 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
     bool is_reserve) {
 
     auto inp = std::make_unique<llm_graph_input_attn_kv>(hparams, cparams, mctx_cur);
+    inp->tree1seq_live = mctx_cur->tree1seq_live(&ubatch);
 
     {
         GGML_ASSERT(hparams.swa_type == LLAMA_SWA_TYPE_NONE && "Use llama_kv_cache_iswa for SWA");
@@ -5226,7 +5246,7 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
             lsa_make_inputs(x.get(), x->lsa_n_kv_s, T, x->lsa_sub_ub);
             inp->lsa_streams.push_back(std::move(x));
         }
-    } else if (lsa_cfg.mode != llama_lsa_config::OFF && !cparams.training && lsa_sj_ok &&
+    } else if (lsa_cfg.mode != llama_lsa_config::OFF && !cparams.training && !inp->tree1seq_live && lsa_sj_ok &&
             (lsa_multi ? lsa_multi_ok : (cparams.kv_unified || ubatch.n_seqs_unq == 1))) {
         // LLAMA_LSA_MULTI: LSA inputs only when every chunk is one in-range sequence (never stream 0's caches for another)
         inp->lsa_stream = lsa_multi_ok ? lsa_chunk_seq(0) : 0;
@@ -5719,7 +5739,7 @@ ggml_tensor * llm_graph_context::build_attn_lsa_mask(
               float   kq_scale_lsa,
         std::vector<ggml_tensor *> * masks_h) const {
     const auto & cfg = llama_lsa_cfg();
-    if (cfg.mode == llama_lsa_config::OFF || !cfg.layer_enabled(il)) {
+    if (cfg.mode == llama_lsa_config::OFF || !cfg.layer_enabled(il) || (inp != nullptr && inp->tree1seq_live)) {
         return nullptr;
     }
     const bool cfg_shared = cfg.shared && lsa_one_seq(lsa_ubatch(), il); // rows of other sequences never share a pick
@@ -8407,6 +8427,7 @@ static std::unique_ptr<llm_graph_input_attn_k> build_attn_inp_k_impl(
     const llama_kv_cache_context * mctx_cur) {
 
     auto inp = std::make_unique<llm_graph_input_attn_k>(hparams, cparams, mctx_cur);
+    inp->tree1seq_live = mctx_cur->tree1seq_live(&ubatch);
 
     {
         GGML_ASSERT(hparams.swa_type == LLAMA_SWA_TYPE_NONE && "Use llama_kv_cache_iswa for SWA");
