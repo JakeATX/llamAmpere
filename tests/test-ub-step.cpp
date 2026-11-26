@@ -76,6 +76,15 @@ int main() {
         CHECK(p.chunk >= 100 * MiB);
         CHECK(p.chunk % align == 0);
     }
+    {
+        // one spare chunk (LLAMA_UB_STEP_FINE=2): never more chunks than two spares, payload still covers the compute
+        const size_t bytes = 1393 * MiB;
+        const auto p2 = llama_ub_loan_plan(bytes, 75 * MiB, align, tails, 0, 16, 2);
+        const auto p1 = llama_ub_loan_plan(bytes, 75 * MiB, align, tails, 0, 16, 1);
+        CHECK(p1.ok && p2.ok);
+        CHECK(p1.n_total <= p2.n_total);
+        CHECK(p1.chunk * (p1.n_total - 1) >= bytes);
+    }
     if (n_fail) {
         fprintf(stderr, "test-ub-step: %d failures\n", n_fail);
         return 1;

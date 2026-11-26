@@ -19,6 +19,11 @@ static inline bool llama_ub_step_fine_on() {
     }();
     return on;
 }
+// LLAMA_UB_STEP_FINE=2: one spare chunk instead of the base two (test arm: can reach a rung the 2-spare plan misses)
+static inline size_t llama_ub_step_fine_slack() {
+    static const size_t slack = [] { const char * e = getenv("LLAMA_UB_STEP_FINE"); return e && atoi(e) == 2 ? 1u : 2u; }();
+    return slack;
+}
 
 // Next rung below `rows` (never below `floor`). Coarse (base): rows / 2. Fine: the largest value under `rows` of the
 // form 2^k or 3 * 2^k that is a multiple of 256, so 4096 -> 3072 -> 2048 -> 1536 -> 1024 -> 768 -> 512.
@@ -62,7 +67,7 @@ static inline size_t llama_ub_align_down(size_t x, size_t a) { return a ? x / a 
 // max_chunks   : vbuffer chunk limit (16)
 // Picks the chunk size with the fewest owned bytes; ties go to fewer chunks.
 static inline llama_ub_loan_plan_t llama_ub_loan_plan(size_t bytes, size_t largest, size_t alignment,
-        const std::vector<size_t> & tails, size_t owned_budget, size_t max_chunks = 16) {
+        const std::vector<size_t> & tails, size_t owned_budget, size_t max_chunks = 16, size_t slack = 2) {
     llama_ub_loan_plan_t best;
     for (size_t t : tails) {
         best.kv_bytes += t;
@@ -85,7 +90,7 @@ static inline llama_ub_loan_plan_t llama_ub_loan_plan(size_t bytes, size_t large
             }
         }
     }
-    for (size_t parts = 1; parts + 2 <= max_chunks; ++parts) {
+    for (size_t parts = 1; parts + slack <= max_chunks; ++parts) {
         cands.push_back(llama_ub_align_up(std::max(min_chunk, (bytes + parts - 1) / parts), alignment));
     }
     bool any_count = false;
@@ -95,7 +100,7 @@ static inline llama_ub_loan_plan_t llama_ub_loan_plan(size_t bytes, size_t large
         if (c < min_chunk || c == 0) {
             continue;
         }
-        const size_t n_total = (bytes + c - 1) / c + 2;
+        const size_t n_total = (bytes + c - 1) / c + slack;
         if (n_total > max_chunks) {
             continue;
         }

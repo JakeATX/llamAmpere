@@ -8351,7 +8351,8 @@ bool llama_context::ub_loan_begin_fine(uint32_t rows, llama_kv_cache * cache, gg
         return false;
     }
     const size_t alignment = ggml_backend_buft_get_alignment(buft);
-    const llama_ub_loan_plan_t plan = llama_ub_loan_plan(bytes, largest, alignment, tails, owned_budget, 16);
+    const llama_ub_loan_plan_t plan = llama_ub_loan_plan(bytes, largest, alignment, tails, owned_budget, 16,
+            llama_ub_step_fine_slack());
     if (!plan.ok) {
         if (why) {
             snprintf(buf, sizeof(buf), "%s: compute %.0f MiB, loanable %.0f MiB in %zu KV tails, largest tensor %.0f MiB, "
