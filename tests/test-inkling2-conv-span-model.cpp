@@ -11,12 +11,18 @@
 //      the same rollback; flag off refuses that rollback (no snapshots after a restore), which is reported, not compared.
 // The flag-on contexts must log "rollback layout = conv_span", the flag-off contexts must not.
 // usage: test-inkling2-conv-span-model -m <generated inkling2-moe.gguf> [-ngl 0]   (F16 KV, no -fit: set here)
+// -ngl 99 on a CUDA build runs the same scripts through the CUDA conv kernels: the flag stays set for the whole life of each
+// flag-on context (the CUDA side reads it at run time), and the run ends with a "SPANLOG fused N refused M" line (the CUDA
+// [CONVSPAN] conv ring diagnostics seen; CPU: 0 0). LLAMA_TEST_CONVSPAN_TOL=<x> accepts a max |logit diff| <= x instead of
+// bit-identical rows (default 0 = bit-identical); each compare prints whether it was bit-identical either way.
 
 #include "arg.h"
 #include "common.h"
 #include "llama.h"
 
+#include <algorithm>
 #include <clocale>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -24,10 +30,18 @@
 #include <vector>
 
 static std::string g_log;
+static int         g_span_fused   = 0;
+static int         g_span_refused = 0;
+static float       g_tol          = 0.0f;
 
 static void log_cb(ggml_log_level level, const char * text, void *) {
     if (text != nullptr) {
         g_log += text;
+        g_span_fused   += std::strstr(text, "[CONVSPAN] conv ring fused span store") != nullptr;
+        g_span_refused += std::strstr(text, "[CONVSPAN] conv ring refused") != nullptr;
+        if (std::strstr(text, "[CONVSPAN] conv ring") != nullptr) {
+            fputs(text, stderr);
+        }
     }
     if (level == GGML_LOG_LEVEL_ERROR) {
         fputs(text, stderr);
@@ -57,8 +71,8 @@ static llama_context * make_ctx(const common_params & params, llama_model * mode
     cparams.type_k    = GGML_TYPE_F16; // the dummy model's 32-channel heads do not take the SJ-KVaRN cache
     cparams.type_v    = GGML_TYPE_F16;
     g_log.clear();
+    // the flag stays as set here until the next make_ctx: the CUDA conv paths read it at run time (contexts never overlap)
     llama_context * ctx = llama_init_from_model(model, cparams);
-    unsetenv("LLAMA_INKLING2_CONV_SPAN");
     if (ctx == nullptr) {
         return nullptr;
     }
@@ -241,16 +255,25 @@ static bool same(const script_out & a, const script_out & b, const char * what) 
                 a.logits.size(), b.logits.size(), (int) (a.accepted != b.accepted));
         return false;
     }
+    bool   exact = true;
+    double maxd  = 0.0;
     for (size_t i = 0; i < a.logits.size(); ++i) {
-        if (std::memcmp(a.logits[i].data(), b.logits[i].data(), a.logits[i].size()*sizeof(float)) != 0) {
-            size_t t = 0;
-            while (t < a.logits[i].size() && a.logits[i][t] == b.logits[i][t]) { ++t; }
-            fprintf(stderr, "conv-span-model : %s FAIL row %zu token %zu: %.9g vs %.9g\n", what, i, t,
-                    (double) a.logits[i][t], (double) b.logits[i][t]);
-            return false;
+        if (std::memcmp(a.logits[i].data(), b.logits[i].data(), a.logits[i].size()*sizeof(float)) == 0) {
+            continue;
+        }
+        exact = false;
+        for (size_t t = 0; t < a.logits[i].size(); ++t) {
+            const double d = std::fabs((double) a.logits[i][t] - (double) b.logits[i][t]);
+            if (!(d <= (double) g_tol)) {
+                fprintf(stderr, "conv-span-model : %s FAIL row %zu token %zu: %.9g vs %.9g (tol %g)\n", what, i, t,
+                        (double) a.logits[i][t], (double) b.logits[i][t], (double) g_tol);
+                return false;
+            }
+            maxd = std::max(maxd, d);
         }
     }
-    fprintf(stderr, "conv-span-model : %s PASS (%zu rows, %zu rollbacks, bit-identical)\n", what, a.logits.size(), a.accepted.size());
+    fprintf(stderr, "conv-span-model : %s PASS (%zu rows, %zu rollbacks, %s, max |diff| %g)\n", what, a.logits.size(),
+            a.accepted.size(), exact ? "bit-identical" : "NOT bit-identical", maxd);
     return true;
 }
 
@@ -266,6 +289,9 @@ int main(int argc, char ** argv) {
         return 1;
     }
     params.fit_params = false;
+    if (const char * e = getenv("LLAMA_TEST_CONVSPAN_TOL")) {
+        g_tol = (float) std::atof(e);
+    }
     ggml_backend_load_all();
     unsetenv("LLAMA_INKLING2_CONV_SPAN");
     common_init_result_ptr init = common_init_from_params(params);
@@ -294,6 +320,8 @@ int main(int argc, char ** argv) {
     } else {
         fails += !same(c1.u_rb, c1.r_rb, "C flag on: rollback right after restore vs uninterrupted");
     }
+    unsetenv("LLAMA_INKLING2_CONV_SPAN");
+    fprintf(stderr, "SPANLOG fused %d refused %d\n", g_span_fused, g_span_refused);
     if (fails == 0) {
         fprintf(stderr, "OK: conv-span model tests passed\n");
     }
