@@ -1402,7 +1402,9 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
             static bool logged_merge = false;
             if (!logged_merge) {
                 logged_merge = true;
-                LLAMA_LOG_INFO("%s: MTP chain merge ENGAGED (LLAMA_MTP_CHAIN_MERGE=1): %lld catch-up rows + the first chain "
+                // WARN, not INFO: the common log callback maps library INFO to trace verbosity, so an INFO line never
+                // reaches a default server log and the gate's ENGAGED count reads 0 even when the merge runs
+                LLAMA_LOG_WARN("%s: MTP chain merge ENGAGED (LLAMA_MTP_CHAIN_MERGE=1): %lld catch-up rows + the first chain "
                                "row in one block (logged once)\n", __func__, (long long) n_catchup);
             }
         } else if (n_catchup > 0) {
