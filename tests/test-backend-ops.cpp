@@ -8112,8 +8112,10 @@ struct test_conv_ring : public test_case {
     // folded at n_s > 1 only with GGML_CUDA_CONV_RING_MU=1 (n_s == 1 is dense and always folds)
     // GM_LATE_READER ([CONVRING4U]): a reader of the CONCAT after the ssm_conv (as Inkling's dynamic k/v taps); the ring
     // folds it at n_s > 1 only with GGML_CUDA_CONV_RING_MU_KEEPCAT=1 (the CONCAT then still runs for that reader)
+    // GM_INK_EPI ([CONVRING4U]): no SiLU; the Inkling epilogue ADD(res, SCALE(ADD(conv, x))) follows the ssm_conv, which
+    // the ring kernel runs at n_s > 1 with GGML_CUDA_CONV_RING_MU_EPI=1 (otherwise the nodes run unfused)
     enum guard_mode { GM_NONE = 0, GM_PADDED_INPUT, GM_EXTRA_READER, GM_CACHE_BIAS, GM_SHIFTED_WINDOWS, GM_STRIDED_PAST,
-                      GM_LATE_READER };
+                      GM_LATE_READER, GM_INK_EPI };
 
     const int64_t channels;
     const int64_t n_t;
@@ -8133,6 +8135,7 @@ struct test_conv_ring : public test_case {
     std::vector<ggml_tensor *> check_nodes;
     ggml_tensor * cache     = nullptr;
     ggml_tensor * cache_ref = nullptr;
+    ggml_tensor * epi_res   = nullptr;  // GM_INK_EPI residual
 
     static std::string rows_str(const std::vector<int32_t> & r) {
         std::string s = "[";
@@ -8233,6 +8236,11 @@ struct test_conv_ring : public test_case {
             ggml_build_forward_expand(gf, reader);
             check_nodes.push_back(reader);
         }
+        if (guard == GM_INK_EPI) {
+            ggml_tensor * x2 = ggml_reshape_2d(ctx, qkv, channels, n_t * n_s);
+            ggml_tensor * sc = ggml_scale_bias(ctx, ggml_add(ctx, ggml_reshape_2d(ctx, out, channels, n_t * n_s), x2), 0.5f, 0.25f);
+            return ggml_add(ctx, epi_res, sc);
+        }
         if (bias != nullptr) {
             out = ggml_add(ctx, out, bias);
         }
@@ -8264,6 +8272,11 @@ struct test_conv_ring : public test_case {
         }
         ggml_tensor * weight = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_conv, channels);
         ggml_set_name(weight, "conv_weight");
+        epi_res = nullptr;
+        if (guard == GM_INK_EPI) {
+            epi_res = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, channels, n_t * n_s);
+            ggml_set_name(epi_res, "epi_res");
+        }
         std::vector<ggml_tensor *> rows;
         if (wmode == WM_RING) {
             for (int64_t j = 0; j < nw; ++j) {
@@ -25615,6 +25628,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new t(256, 1, 4, 5, t::WM_STATIC, 0, { 1, 3, 0, 2 }, { 0 }, false, true, t::GM_LATE_READER));
         test_cases.emplace_back(new t(256, 2, 2, 5, t::WM_STATIC, 0, { 3, 2 }, { 2 }, false, true, t::GM_LATE_READER));
         test_cases.emplace_back(new t(256, 1, 1, 5, t::WM_STATIC, 0, { 1 }, { 1 }, false, true, t::GM_LATE_READER));
+        // [CONVRING4U] the Inkling conv epilogue (+ residual) on the ring: 4 and 2 sequences with GGML_CUDA_CONV_RING_MU_EPI=1
+        // run it in the ring kernel (per-sequence residual rows); one sequence is the shipped [INKGLUE] case
+        test_cases.emplace_back(new t(256, 1, 4, 5, t::WM_STATIC, 0, { 1, 3, 0, 2 }, { 0 }, false, true, t::GM_INK_EPI));
+        test_cases.emplace_back(new t(256, 3, 2, 5, t::WM_STATIC, 0, { 3, 2 }, { 2 }, false, true, t::GM_INK_EPI));
+        test_cases.emplace_back(new t(256, 1, 1, 5, t::WM_STATIC, 0, { 1 }, { 1 }, false, true, t::GM_INK_EPI));
     }
 
 #if 0

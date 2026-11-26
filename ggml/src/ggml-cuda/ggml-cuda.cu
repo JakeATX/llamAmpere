@@ -12721,7 +12721,9 @@ static int ggml_cuda_try_fuse_ink_rel(ggml_backend_cuda_context * ctx, ggml_cgra
 static int ggml_cuda_try_fuse_ink_conv_epi(ggml_backend_cuda_context * ctx, ggml_cgraph * cgraph, int i) {
     static const bool on = ggml_cuda_inkglue_on("GGML_CUDA_INKGLUE_CONV");
     ggml_tensor * conv = cgraph->nodes[i];
-    if (!on || conv->op != GGML_OP_SSM_CONV || conv->type != GGML_TYPE_F32 || conv->ne[2] != 1) {
+    // [CONVRING4U] n_seqs > 1 only with GGML_CUDA_CONV_RING_MU_EPI=1 (the ring kernel then indexes res per sequence)
+    if (!on || conv->op != GGML_OP_SSM_CONV || conv->type != GGML_TYPE_F32 ||
+            (conv->ne[2] != 1 && !ggml_cuda_conv_ring_mu_epi_enabled())) {
         return 0;
     }
     ggml_tensor * add = nullptr;
