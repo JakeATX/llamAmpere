@@ -419,14 +419,16 @@ llama_model_qwen4exp::graph::build_hc_mix(
 
     // [HCFUSED] LLAMA_HC_FUSED (default on 2026-10-22: verify -3.5..-5.4%/round on 3 trios, KLD inside ub4 noise; 0 = off): at 1..8 tokens run the whole mix as two ops, ggml_dsv4_hc_down (norm folded
     // into one split-K pass over W_down and W_inject, then silu and the 2*sigmoid scatter weights) and ggml_dsv4_hc_up
-    // (W_up, sigmoid gate and the mean over the streams). Only plain BF16 or Q8_0 matmuls on xn / lo qualify (no LoRA, Hadamard
+    // (W_up, sigmoid gate and the mean over the streams). Only plain BF16 (or Q8_0 with LLAMA_HC_FUSED=1 set) matmuls on xn / lo qualify (no LoRA, Hadamard
     // fold, scale tensor or precision policy). The activations stay f32 throughout. The unfused nodes above are left unreferenced.
     // The merged [w_down | w_inject] weight (upstream converter) is not fused: it takes the unfused path.
     if (lo_mm != nullptr) {
         static const bool hc_fused = [] { const char * e = getenv("LLAMA_HC_FUSED"); return !e || atoi(e) != 0; }();
+        // [HCQ8] Q8_0 HC weights take the fused path only with LLAMA_HC_FUSED=1 set explicitly (default: unfused, as before HCQ8).
+        static const bool hc_fused_q8 = [] { const char * e = getenv("LLAMA_HC_FUSED"); return e && atoi(e) != 0; }();
         const auto plain_hc_mm = [](const ggml_tensor * t, const ggml_tensor * w, const ggml_tensor * src) {
             if (t->op != GGML_OP_MUL_MAT || t->src[0] != w || t->src[1] != src ||
-                    (w->type != GGML_TYPE_BF16 && w->type != GGML_TYPE_Q8_0) ||
+                    (w->type != GGML_TYPE_BF16 && !(w->type == GGML_TYPE_Q8_0 && hc_fused_q8)) ||
                     t->src[2] != nullptr || t->src[3] != nullptr) {
                 return false;
             }
