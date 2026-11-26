@@ -62,7 +62,7 @@ void ggml_cuda_head_topk_note(const char * what) {
     static std::mutex mtx;
     static std::set<std::string> seen;
     std::lock_guard<std::mutex> lock(mtx);
-    if (seen.size() < 64 && seen.insert(what).second) {
+    if (seen.size() < 512 && seen.insert(what).second) {
         GGML_LOG_INFO("[HEADTOPK] %s\n", what);
     }
 }
@@ -1456,8 +1456,25 @@ bool ggml_cuda_head_topk_plan_build(
             scan.k_max < 1 || scan.k_max > HEAD_TOPK_MAX_K ||
             scan.n_cols < scan.k_max || scan.n_cols > INT_MAX ||
             scan.n_topk < 1 || scan.n_vals != scan.n_topk) {
+        // engagement proof (rev3): a head graph outside the kernel's range (info: by design, e.g. > 32 rows)
+        char msg[160];
+        snprintf(msg, sizeof(msg), "fused plan out of range: rows=%lld K=%lld cols=%lld",
+            (long long) scan.n_rows, (long long) scan.k_max, (long long) scan.n_cols);
+        ggml_cuda_head_topk_note(msg);
         return false;
     }
+    // engagement proof (rev3): any later refusal of an in-range head graph (cross-split guard, tail / chain shape,
+    // scatter overlap, regime / smem) logs "fused plan rejected" once per shape; the gate fails an h2 cell on it
+    struct reject_note {
+        bool ok = false; long long rows, k, cols;
+        ~reject_note() {
+            if (!ok) {
+                char msg[160];
+                snprintf(msg, sizeof(msg), "fused plan rejected: in-range head graph rows=%lld K=%lld cols=%lld", rows, k, cols);
+                ggml_cuda_head_topk_note(msg);
+            }
+        }
+    } reject_guard{false, (long long) scan.n_rows, (long long) scan.k_max, (long long) scan.n_cols};
 
     const int n_nodes = cgraph->n_nodes;
     std::unordered_map<const ggml_tensor *, int> node_idx;
@@ -1819,6 +1836,7 @@ bool ggml_cuda_head_topk_plan_build(
     for (const auto & m : metas) {
         plan.seqs.push_back(m.seq);
     }
+    reject_guard.ok = true;
     return true;
 }
 
@@ -1866,11 +1884,22 @@ void ggml_cuda_head_topk_execute(
         }
     }
 
-    if (g_head_topk_fires.fetch_add(1, std::memory_order_relaxed) == 0) {
+    // engagement proof (rev3): the first launch of every (regime, rows) shape, and the running count at 1, 10, 100, ...
+    // launches (host side: under CUDA graphs a capture counts once, replays are not counted). Lock-free on the hot path.
+    static std::atomic<uint64_t> shape_seen[4];
+    const int64_t  fires = g_head_topk_fires.fetch_add(1, std::memory_order_relaxed) + 1;
+    const int      rg    = (int) plan.regime & 3;
+    const uint64_t bit   = 1ull << (plan.n_rows & 63);
+    if ((shape_seen[rg].load(std::memory_order_relaxed) & bit) == 0 && (shape_seen[rg].fetch_or(bit) & bit) == 0) {
         static const char * names[] = {"none", "q8a16", "nk_grid", "mmq"};
         char msg[160];
         snprintf(msg, sizeof(msg), "fused ran: regime=%s rows=%d cols=%d K=%d seqs=%d",
-            names[(int) plan.regime & 3], plan.n_rows, plan.n_cols, plan.k_max, (int) plan.seqs.size());
+            names[rg], plan.n_rows, plan.n_cols, plan.k_max, (int) plan.seqs.size());
+        ggml_cuda_head_topk_note(msg);
+    }
+    if (fires == 1 || fires == 10 || fires == 100 || fires == 1000 || fires == 10000 || fires == 100000 || fires == 1000000) {
+        char msg[64];
+        snprintf(msg, sizeof(msg), "fused fires: %lld", (long long) fires);
         ggml_cuda_head_topk_note(msg);
     }
 }
