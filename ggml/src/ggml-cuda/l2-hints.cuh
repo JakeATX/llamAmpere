@@ -29,11 +29,14 @@ inline int ggml_cuda_l2_hints() { // one value and one log line for the whole li
 static inline bool ggml_cuda_l2_discard_on()     { return (ggml_cuda_l2_hints() & 1) != 0; }
 static inline bool ggml_cuda_l2_weight_ef_on()   { return (ggml_cuda_l2_hints() & 2) != 0; }
 
-// Engagement counters (host, touched only while GGML_CUDA_L2_HINTS is set): one per hinted launch site, counted when the
-// hinted kernel is launched (or captured into a CUDA graph: a replay does not reach the host, so a count is "the site is
-// on the path", not a launch total). The first hinted launch of a site logs "[L2HINT] first hinted launch: <site>"; the
-// totals print at exit as "[L2HINT] counts: ...". The decode_fast_unit entry counts the unhinted AI+ decode kernel that
-// runs before mmv (N <= 8), so a zero mmv count next to it shows which kernel the decode path took.
+// Engagement counters (host, touched only while GGML_CUDA_L2_HINTS is set): one per hinted launch site and phase, counted
+// when the hinted kernel is launched (or captured into a CUDA graph: a replay does not reach the host, so a count is "the
+// site is on the path", not a launch total). Phase = decode when the launch's token count (Q->ne[1] for the fattn
+// combine, N for the ai4 sites) is <= 8 (decode and draft verify), else prefill. The first hinted launch of a site in a
+// phase logs "[L2HINT] first hinted launch: <site> phase=<decode|prefill>"; the totals print at exit as
+// "[L2HINT] counts (decode/prefill): ...". The decode_fast_unit entry counts the unhinted AI+ decode kernel that runs
+// before mmv (N <= 8), under its own labels ("[L2HINT] first unhinted launch (report only)", "unhinted report:"), so a zero
+// mmv count next to it shows which kernel the decode path took.
 enum ggml_cuda_l2_site {
     GGML_CUDA_L2S_FA_COMBINE = 0,   // bit 1: fattn-common.cuh flash_attn_combine_results
     GGML_CUDA_L2S_FA_COMBINE_SJ,    // bit 1: fattn-sjkvarn-lowbits-common.cuh flash_attn_combine_results
@@ -47,27 +50,32 @@ enum ggml_cuda_l2_site {
     GGML_CUDA_L2S_COUNT,
 };
 
+// launches with at most this many tokens count as decode (decode, draft verify)
+#define GGML_CUDA_L2_DECODE_MAX_TOKENS 8
+
 struct ggml_cuda_l2_counts {
-    std::atomic<uint64_t> n[GGML_CUDA_L2S_COUNT];
+    std::atomic<uint64_t> n[GGML_CUDA_L2S_COUNT][2]; // [site][0 = decode, 1 = prefill]
     static const char * name(int i) {
         static const char * k[GGML_CUDA_L2S_COUNT] = { "fa_combine", "fa_combine_sjkvarn", "splitk_small", "splitk_ai23",
-            "splitk_port3", "splitk_midt", "mmv", "mmv_grp", "decode_fast_unit(unhinted)" };
+            "splitk_port3", "splitk_midt", "mmv", "mmv_grp", "decode_fast_unit" };
         return k[i];
     }
     static void print() {
         auto & c = get();
-        fprintf(stderr, "[L2HINT] counts (bit 1 sites: fa_combine fa_combine_sjkvarn splitk_*; bit 2: mmv mmv_grp):");
-        for (int i = 0; i < GGML_CUDA_L2S_COUNT; ++i) {
-            fprintf(stderr, " %s=%llu", name(i), (unsigned long long) c.n[i].load());
+        fprintf(stderr, "[L2HINT] counts (decode/prefill; bit 1 sites: fa_combine fa_combine_sjkvarn splitk_*; bit 2: mmv mmv_grp):");
+        for (int i = 0; i < GGML_CUDA_L2S_DECODE_FAST; ++i) {
+            fprintf(stderr, " %s=%llu/%llu", name(i), (unsigned long long) c.n[i][0].load(), (unsigned long long) c.n[i][1].load());
         }
-        fprintf(stderr, "\n");
+        fprintf(stderr, " | unhinted report: %s=%llu/%llu\n", name(GGML_CUDA_L2S_DECODE_FAST),
+                (unsigned long long) c.n[GGML_CUDA_L2S_DECODE_FAST][0].load(), (unsigned long long) c.n[GGML_CUDA_L2S_DECODE_FAST][1].load());
     }
     // one object for the whole library (inline function, external linkage: shared by every translation unit)
     static ggml_cuda_l2_counts & get() {
         static ggml_cuda_l2_counts * c = [] {
             auto * p = new ggml_cuda_l2_counts();
             for (auto & x : p->n) {
-                x.store(0);
+                x[0].store(0);
+                x[1].store(0);
             }
             atexit(print);
             return p;
@@ -76,12 +84,16 @@ struct ggml_cuda_l2_counts {
     }
 };
 
-inline void ggml_cuda_l2_count(int site) {
+// n_tokens: the launch's token count (decode when <= GGML_CUDA_L2_DECODE_MAX_TOKENS)
+inline void ggml_cuda_l2_count(int site, int64_t n_tokens) {
     if (ggml_cuda_l2_hints() == 0) {
         return;
     }
-    if (ggml_cuda_l2_counts::get().n[site].fetch_add(1) == 0) {
-        fprintf(stderr, "[L2HINT] first hinted launch: %s\n", ggml_cuda_l2_counts::name(site));
+    const int ph = n_tokens <= GGML_CUDA_L2_DECODE_MAX_TOKENS ? 0 : 1;
+    if (ggml_cuda_l2_counts::get().n[site][ph].fetch_add(1) == 0) {
+        fprintf(stderr, "[L2HINT] %s: %s phase=%s\n",
+                site == GGML_CUDA_L2S_DECODE_FAST ? "first unhinted launch (report only)" : "first hinted launch",
+                ggml_cuda_l2_counts::name(site), ph == 0 ? "decode" : "prefill");
     }
 }
 

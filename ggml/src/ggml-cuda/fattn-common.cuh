@@ -2338,7 +2338,7 @@ void launch_fattn(
 
         const bool bmerge = ggml_cuda_fa_bounded_merge();
         if (ggml_cuda_l2_discard_on()) {
-            ggml_cuda_l2_count(GGML_CUDA_L2S_FA_COMBINE);
+            ggml_cuda_l2_count(GGML_CUDA_L2S_FA_COMBINE, Q->ne[1]);
         }
         if (ggml_cuda_fattn_sj_kvarn_rot(KQV)) { // [#139] the SJ-KVaRN stream kernel rotated Q; the combine rotates the output
             if constexpr (DV == 256) {

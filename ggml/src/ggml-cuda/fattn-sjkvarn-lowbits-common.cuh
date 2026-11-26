@@ -2449,7 +2449,7 @@ void launch_fattn(
             }
         }
         if (ggml_cuda_l2_discard_on()) {
-            ggml_cuda_l2_count(GGML_CUDA_L2S_FA_COMBINE_SJ);
+            ggml_cuda_l2_count(GGML_CUDA_L2S_FA_COMBINE_SJ, Q->ne[1]);
         }
         combine
             <<<blocks_num_combine, block_dim_combine, nbytes_shared_combine, main_stream>>>

@@ -1293,11 +1293,11 @@ static ai4_dense_prep_sel ai4_dense_prep_select(ggml_type t, int M, int N, int K
 
 // [L2HINT] bit 1 for a split_k_reduce launch: on, and counted, only when the kernel's discard condition can hold
 // (partials 128 B aligned, size % 32 == 0); otherwise the kernel would discard nothing
-static bool ai4_l2_discard(const float * partial, int64_t size, int site) {
+static bool ai4_l2_discard(const float * partial, int64_t size, int site, int64_t n_tokens) {
     if (!ggml_cuda_l2_discard_on() || ((uintptr_t) partial & 127) != 0 || (size & 31) != 0) {
         return false;
     }
-    ggml_cuda_l2_count(site);
+    ggml_cuda_l2_count(site, n_tokens);
     return true;
 }
 
@@ -1346,7 +1346,7 @@ static void ai4_mul_mat_fast(ggml_backend_cuda_context & ctx, ggml_type t, const
                 break;
             default: GGML_ABORT("invalid small split layout");
         }
-        ai4k::split_k_reduce<<<((int64_t) M*N + 255)/256, 256, 0, stream>>>(partial.get(), Y, (int64_t) M*N, small_splits, ai4_l2_discard(partial.get(), (int64_t) M*N, GGML_CUDA_L2S_SPLITK_SMALL));
+        ai4k::split_k_reduce<<<((int64_t) M*N + 255)/256, 256, 0, stream>>>(partial.get(), Y, (int64_t) M*N, small_splits, ai4_l2_discard(partial.get(), (int64_t) M*N, GGML_CUDA_L2S_SPLITK_SMALL, N));
         CUDA_CHECK(cudaGetLastError());
         return;
     }
@@ -1368,7 +1368,7 @@ static void ai4_mul_mat_fast(ggml_backend_cuda_context & ctx, ggml_type t, const
 #undef AI23_SPLIT_U
             default: GGML_ABORT("unsupported AI23 split layout");
         }
-        ai4k::split_k_reduce<<<((int64_t) M*N + 255)/256, 256, 0, stream>>>(partial.get(), Y, (int64_t) M*N, splits, ai4_l2_discard(partial.get(), (int64_t) M*N, GGML_CUDA_L2S_SPLITK_AI23));
+        ai4k::split_k_reduce<<<((int64_t) M*N + 255)/256, 256, 0, stream>>>(partial.get(), Y, (int64_t) M*N, splits, ai4_l2_discard(partial.get(), (int64_t) M*N, GGML_CUDA_L2S_SPLITK_AI23, N));
         return;
     }
     if (N >= 512 && ai4_ampere_sms(ctx) && ai4_prefill_v2(M, K) && t == GGML_TYPE_AIT4_U) {
@@ -1422,7 +1422,7 @@ static void ai4_mul_mat_fast(ggml_backend_cuda_context & ctx, ggml_type t, const
                 default: GGML_ABORT("port 3 layout");
             }
             if (sp > 1) {
-                ai4k::split_k_reduce<<<((int64_t) M*N + 255)/256, 256, 0, stream>>>(out, Y, (int64_t) M*N, sp, ai4_l2_discard(out, (int64_t) M*N, GGML_CUDA_L2S_SPLITK_PORT3));
+                ai4k::split_k_reduce<<<((int64_t) M*N + 255)/256, 256, 0, stream>>>(out, Y, (int64_t) M*N, sp, ai4_l2_discard(out, (int64_t) M*N, GGML_CUDA_L2S_SPLITK_PORT3, N));
             }
             CUDA_CHECK(cudaGetLastError());
             ai4_fewport_log(3, t, M, N, K, sp);
@@ -1442,7 +1442,7 @@ static void ai4_mul_mat_fast(ggml_backend_cuda_context & ctx, ggml_type t, const
             if (xsh) { ai5_midt_width<1>(W, xq_p, xs_p, out, M, N, K, midt, stream); }
             else     { ai5_midt_width<0>(W, xq_p, xs_p, out, M, N, K, midt, stream); }
             if (midt > 1) {
-                ai4k::split_k_reduce<<<((int64_t) M*N + 255)/256, 256, 0, stream>>>(out, Y, (int64_t) M*N, midt, ai4_l2_discard(out, (int64_t) M*N, GGML_CUDA_L2S_SPLITK_MIDT));
+                ai4k::split_k_reduce<<<((int64_t) M*N + 255)/256, 256, 0, stream>>>(out, Y, (int64_t) M*N, midt, ai4_l2_discard(out, (int64_t) M*N, GGML_CUDA_L2S_SPLITK_MIDT, N));
                 CUDA_CHECK(cudaGetLastError());
             }
             return;

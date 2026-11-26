@@ -737,7 +737,7 @@ bool ggml_cuda_ai4_decode_fast_unit_try(
     }
 #undef AI4_FAST_DISPATCH
     CUDA_CHECK(cudaGetLastError());
-    ggml_cuda_l2_count(GGML_CUDA_L2S_DECODE_FAST); // [L2HINT] report only (no-op unless GGML_CUDA_L2_HINTS is set)
+    ggml_cuda_l2_count(GGML_CUDA_L2S_DECODE_FAST, N); // [L2HINT] report only (no-op unless GGML_CUDA_L2_HINTS is set)
     return true;
 }
 
