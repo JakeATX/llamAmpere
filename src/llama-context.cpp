@@ -577,11 +577,14 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                     model.arch_name() + " requires ctx_other to be set (this warning is normal during memory fitting)");
             }
             cparams.ctx_other = params.ctx_other;
-            // [HEADTIERS] a tiered target has no single output head to lend (not supported in this version)
+            // [HEADTIERS] a tiered target has no single output head to lend. DFlash / DSpark score the tiers directly
+            // (full head, see build_target_head); EAGLE3, QWEN4EXP and the DSpine lattice (row gathers) are not supported
             if (model.output == nullptr && llama_get_model(params.ctx_other)->output == nullptr &&
-                    llama_get_model(params.ctx_other)->output_tier[0] != nullptr) {
-                throw std::runtime_error(model.arch_name() + " borrows the target's output head, but the target has a "
-                        "frequency-tiered head (LLAMA_HEAD_TIERS); use a single-head target file");
+                    llama_get_model(params.ctx_other)->output_tier[0] != nullptr &&
+                    (model.arch != LLM_ARCH_DFLASH || model.dspine_codebook != nullptr)) {
+                throw std::runtime_error(model.arch_name() + std::string(model.dspine_codebook ? " (DSpine)" : "") +
+                        " borrows the target's output head, but the target has a frequency-tiered head (LLAMA_HEAD_TIERS); "
+                        "use a single-head target file");
             }
         } else if (model.arch == LLM_ARCH_DFLASH) {
             // used to read the target's layer input device buffer
@@ -2166,7 +2169,10 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot) {
             head = model_other->output;
             head_model = model_other;
             if (head == nullptr && model_other->output_tier[0] != nullptr) {
-                throw std::runtime_error("draft vocabulary map: the target has a frequency-tiered head (LLAMA_HEAD_TIERS), not supported");
+                // [HEADTIERS] no shortlist over a tiered head: the drafter scores the full tiered head
+                LLAMA_LOG_WARN("%s: draft vocabulary shortlist not applied: the target head is frequency-tiered "
+                        "(LLAMA_HEAD_TIERS), the drafter scores the full head\n", __func__);
+                return;
             }
         }
     }

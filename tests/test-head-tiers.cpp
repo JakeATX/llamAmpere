@@ -1,7 +1,9 @@
 // [HEADTIERS] CPU check of the frequency-tiered output head (src/llama-head-tiers.h), no model:
 //  1. same type in every tier, rows copied byte for byte in a shuffled order: logits == the single head, bit for bit
 //     (1, 2 and 3 tiers; 1 and 5 tokens);
-//  2. mixed tier types (Q8_0 / Q4_0 / Q4_0 rows requantized from f32): every logit matches its own row's dot product.
+//  2. mixed tier types (Q8_0 / Q4_0 / Q4_0 rows requantized from f32): every logit matches its own row's dot product;
+//  3. the drafter view (llama_head_tiers_logits_padded): a padded single head [n_vocab + pad rows] vs tiers of its real
+//     rows: same shape, the real columns bit for bit, the padded columns 0.
 
 #include "ggml.h"
 #include "ggml-cpu.h"
@@ -126,6 +128,42 @@ int main() {
             }
             CHECK(bad == 0, "mixed tiers %d token(s): %d logits not from their own row", n_tok, bad);
             printf("mixed Q8_0/Q4_0/Q4_0 tokens=%d: %s\n", n_tok, bad == 0 ? "gather exact" : "DIFF");
+            ggml_free(ctx);
+        }
+    }
+
+    // 3. drafter view over a padded head (the borrowed target head of DFlash / DSpark)
+    for (ggml_type type : {GGML_TYPE_Q8_0, GGML_TYPE_F16}) {
+        const int64_t n_pad = 24, n_rows = n_vocab + n_pad;
+        std::vector<float> wp((size_t) n_embd * n_rows);
+        for (auto & x : wp) x = nd(rng) * 0.05f;   // padded rows are not zero in real heads
+        for (int n_tok : {1, 7}) {
+            ggml_init_params ip = { 64u << 20, nullptr, false };
+            ggml_context * ctx = ggml_init(ip);
+            ggml_tensor * head = ggml_new_tensor_2d(ctx, type, n_embd, n_rows);
+            ggml_quantize_chunk(type, wp.data(), head->data, 0, n_rows, n_embd, nullptr);
+            ggml_tensor * h = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tok);
+            for (int64_t i = 0; i < n_embd * n_tok; ++i) ((float *) h->data)[i] = nd(rng);
+            ggml_tensor * map = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_vocab);
+            memcpy(map->data, inv.data(), inv.size() * sizeof(int32_t));
+            ggml_tensor * tiers[3] = { copy_rows(ctx, head, order, 0, 96), copy_rows(ctx, head, order, 96, 400),
+                                       copy_rows(ctx, head, order, 400, n_vocab) };
+            ggml_tensor * ref = ggml_mul_mat(ctx, head, h);
+            ggml_prec_set_acc(ref, GGML_PREC_F32);
+            ggml_tensor * got = llama_head_tiers_logits_padded(ctx, tiers, 3, map, h, n_rows);
+            compute(ctx, ref);
+            compute(ctx, got);
+            CHECK(got->ne[0] == n_rows && got->ne[1] == n_tok, "padded shape %lld", (long long) got->ne[0]);
+            int bad = 0, pad_nz = 0;
+            for (int j = 0; j < n_tok; ++j) {
+                const float * r = (const float *) ref->data + (size_t) j * n_rows;
+                const float * g = (const float *) got->data + (size_t) j * n_rows;
+                bad += memcmp(r, g, (size_t) n_vocab * sizeof(float)) != 0;
+                for (int64_t v = n_vocab; v < n_rows; ++v) pad_nz += g[v] != 0.0f;
+            }
+            CHECK(bad == 0 && pad_nz == 0, "drafter view %s %d token(s): %d rows differ, %d padded logits not 0",
+                  ggml_type_name(type), n_tok, bad, pad_nz);
+            printf("drafter view %-5s tokens=%d: %s\n", ggml_type_name(type), n_tok, bad == 0 && pad_nz == 0 ? "bit-exact, pad 0" : "DIFF");
             ggml_free(ctx);
         }
     }

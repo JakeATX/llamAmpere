@@ -39,3 +39,13 @@ static inline ggml_tensor * llama_head_tiers_logits(ggml_context * ctx, ggml_ten
     ggml_tensor * g  = ggml_get_rows(ctx, yt, map);              // [n_tok, n_vocab]
     return ggml_cont(ctx, ggml_transpose(ctx, g));               // [n_vocab, n_tok]
 }
+
+// [HEADTIERS] for a drafter that borrows the target head (DFlash / DSpark): the tiered logits zero-padded to the
+// single head's padded row count n_padded, so the drafter graph and the fused DSpark head see the shapes they had.
+// Columns [0, n_vocab) equal the single head's; the padded columns are 0 (the single head's padded rows are never read:
+// every reader takes the first n_vocab_unpadded columns).
+static inline ggml_tensor * llama_head_tiers_logits_padded(ggml_context * ctx, ggml_tensor * const * tiers, int n_tiers,
+                                                           ggml_tensor * map, ggml_tensor * h, int64_t n_padded) {
+    ggml_tensor * l = llama_head_tiers_logits(ctx, tiers, n_tiers, map, h);
+    return n_padded > l->ne[0] ? ggml_pad(ctx, l, (int) (n_padded - l->ne[0]), 0, 0, 0) : l;
+}
