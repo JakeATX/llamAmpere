@@ -50,8 +50,10 @@ static inline const ggml_tensor * ggml_head_topk_strip(const ggml_tensor * t) {
     return t;
 }
 
-// one pass over the graph; k_limit = largest K a fused kernel takes
-static inline ggml_head_topk_scan ggml_head_topk_scan_graph(const ggml_cgraph * cgraph, int64_t k_limit) {
+// k_limit = largest K a fused kernel takes; min_cols = narrowest row taken as a vocabulary (default 8,192)
+// Scope: only the nodes of this graph are seen. A reader of L in another backend split is invisible here, so the fused
+// wiring must also check that L is not an input of another split (ggml_backend_sched) before it skips writing L.
+static inline ggml_head_topk_scan ggml_head_topk_scan_graph(const ggml_cgraph * cgraph, int64_t k_limit, int64_t min_cols = 8192) {
     ggml_head_topk_scan r;
     const int n = ggml_graph_n_nodes(const_cast<ggml_cgraph *>(cgraph));
 
@@ -61,18 +63,38 @@ static inline ggml_head_topk_scan ggml_head_topk_scan_graph(const ggml_cgraph * 
         const ggml_tensor * s = ggml_head_topk_strip(t->src[0]);
         return s && s->op == GGML_OP_GET_ROWS ? ggml_head_topk_strip(s->src[0]) : s;
     };
+    // Guards against picking a router / drafter top-k: L must be head-sized (>= min_cols columns: router, expert and block-pick
+    // rows are far narrower), every head-sized TOP_K source must be the same L, and no TOP_K after the first one on L may read
+    // another tensor (a drafter or MTP block in the same graph after the head).
     const ggml_tensor * L = nullptr;
-    for (int i = n - 1; i >= 0 && !L; --i) {
+    int first_on_l = -1;
+    for (int i = n - 1; i >= 0; --i) {
         const ggml_tensor * t = ggml_graph_node(const_cast<ggml_cgraph *>(cgraph), i);
-        if (t->op == GGML_OP_TOP_K) {
-            L = topk_src(t);
+        if (t->op != GGML_OP_TOP_K) {
+            continue;
         }
+        const ggml_tensor * s = topk_src(t);
+        if (!s || s->ne[0] < min_cols) {
+            continue;
+        }
+        if (L && s != L) {
+            r.why = "several head-sized top_k sources";
+            return r;
+        }
+        L = s;
+        first_on_l = i;
     }
     for (int i = 0; L && i < n; ++i) {
         const ggml_tensor * t = ggml_graph_node(const_cast<ggml_cgraph *>(cgraph), i);
-        if (t->op == GGML_OP_TOP_K && topk_src(t) == L) {
+        if (t->op != GGML_OP_TOP_K) {
+            continue;
+        }
+        if (topk_src(t) == L) {
             r.n_topk++;
             r.k_max = t->ne[0] > r.k_max ? t->ne[0] : r.k_max;
+        } else if (i > first_on_l) {
+            r.why = "a top_k after the head reads another tensor";
+            return r;
         }
     }
     if (!L) {

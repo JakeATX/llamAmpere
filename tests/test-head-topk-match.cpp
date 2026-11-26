@@ -40,7 +40,7 @@ static graph make(int n_rows) {
     graph g;
     g.ctx = ggml_init(ip);
     g.gf  = ggml_new_graph_custom(g.ctx, 1024, false);
-    ggml_tensor * w = ggml_new_tensor_2d(g.ctx, GGML_TYPE_Q8_0, 256, 4096);
+    ggml_tensor * w = ggml_new_tensor_2d(g.ctx, GGML_TYPE_Q8_0, 256, 16384);
     ggml_tensor * h = ggml_new_tensor_2d(g.ctx, GGML_TYPE_F32, 256, n_rows);
     g.logits = ggml_mul_mat(g.ctx, w, h);
     ggml_build_forward_expand(g.gf, g.logits);
@@ -68,7 +68,7 @@ int main() {
         graph g = make(2);
         ggml_tensor * router = ggml_new_tensor_2d(g.ctx, GGML_TYPE_F32, 64, 2);
         ggml_build_forward_expand(g.gf, ggml_top_k(g.ctx, router, 8));
-        g.logits = ggml_mul_mat(g.ctx, ggml_new_tensor_2d(g.ctx, GGML_TYPE_Q8_0, 256, 4096), ggml_new_tensor_2d(g.ctx, GGML_TYPE_F32, 256, 2));
+        g.logits = ggml_mul_mat(g.ctx, ggml_new_tensor_2d(g.ctx, GGML_TYPE_Q8_0, 256, 16384), ggml_new_tensor_2d(g.ctx, GGML_TYPE_F32, 256, 2));
         ggml_tensor * idx = ggml_new_tensor_1d(g.ctx, GGML_TYPE_I32, 2);
         topk_chain(g.ctx, g.gf, ggml_get_rows(g.ctx, g.logits, idx), 20);
         const ggml_head_topk_scan r = ggml_head_topk_scan_graph(g.gf, 64);
@@ -106,7 +106,7 @@ int main() {
     }
     {   // a bias added before the top-k (finite logit bias) needs the full rows
         graph g = make(1);
-        ggml_tensor * b = ggml_new_tensor_1d(g.ctx, GGML_TYPE_F32, 4096);
+        ggml_tensor * b = ggml_new_tensor_1d(g.ctx, GGML_TYPE_F32, 16384);
         topk_chain(g.ctx, g.gf, ggml_add(g.ctx, g.logits, b), 20);
         expect("bias add", ggml_head_topk_scan_graph(g.gf, 64), false, "top_k input is not the head matmul");
         ggml_free(g.ctx);
@@ -114,17 +114,34 @@ int main() {
     {   // the Inkling head tail: softcap 30 (scale, tanh, scale) and the padded-vocabulary trim (cont of a column view)
         graph g = make(5);
         ggml_tensor * c = ggml_scale(g.ctx, ggml_tanh(g.ctx, ggml_scale(g.ctx, g.logits, 1.0f/30.0f)), 30.0f);
-        ggml_tensor * l = ggml_cont(g.ctx, ggml_view_2d(g.ctx, c, 4000, c->ne[1], c->nb[1], 0));
+        ggml_tensor * l = ggml_cont(g.ctx, ggml_view_2d(g.ctx, c, 16000, c->ne[1], c->nb[1], 0));
         ggml_tensor * idx = ggml_new_tensor_1d(g.ctx, GGML_TYPE_I32, 5);
         topk_chain(g.ctx, g.gf, ggml_get_rows(g.ctx, l, idx), 20);
         const ggml_head_topk_scan r = ggml_head_topk_scan_graph(g.gf, 64);
         expect("softcap + trim tail", r, true, "fusable");
-        if (r.softcap != 30.0f || r.n_cols != 4000 || r.head != g.logits) {
+        if (r.softcap != 30.0f || r.n_cols != 16000 || r.head != g.logits) {
             std::printf("FAIL softcap %.3f n_cols %lld head ok %d\n", r.softcap, (long long) r.n_cols, r.head == g.logits);
             g_fail++;
         }
         ggml_build_forward_expand(g.gf, ggml_argmax(g.ctx, c));   // a second reader of the softcapped rows
         expect("softcap tail with another reader", ggml_head_topk_scan_graph(g.gf, 64), false, "a head tail tensor has another reader");
+        ggml_free(g.ctx);
+    }
+    {   // a router top_k AFTER the head (drafter / MTP block in the same graph) is refused
+        graph g = make(2);
+        ggml_tensor * idx = ggml_new_tensor_1d(g.ctx, GGML_TYPE_I32, 2);
+        topk_chain(g.ctx, g.gf, ggml_get_rows(g.ctx, g.logits, idx), 20);
+        ggml_tensor * router = ggml_mul_mat(g.ctx, ggml_new_tensor_2d(g.ctx, GGML_TYPE_F32, 256, 64), ggml_new_tensor_2d(g.ctx, GGML_TYPE_F32, 256, 2));
+        ggml_build_forward_expand(g.gf, ggml_top_k(g.ctx, router, 8));
+        expect("router top_k after the head", ggml_head_topk_scan_graph(g.gf, 64), false, "a top_k after the head reads another tensor");
+        ggml_free(g.ctx);
+    }
+    {   // a router-sized top_k alone is never taken as a head
+        graph g = make(1);
+        ggml_tensor * router = ggml_mul_mat(g.ctx, ggml_new_tensor_2d(g.ctx, GGML_TYPE_F32, 256, 64), ggml_new_tensor_2d(g.ctx, GGML_TYPE_F32, 256, 2));
+        ggml_tensor * tk = ggml_top_k(g.ctx, router, 8);
+        ggml_build_forward_expand(g.gf, ggml_get_rows(g.ctx, ggml_reshape_3d(g.ctx, router, 1, 64, 2), tk));
+        expect("router-sized top_k only", ggml_head_topk_scan_graph(g.gf, 64), false, "no top_k");
         ggml_free(g.ctx);
     }
     {   // no top-k at all
