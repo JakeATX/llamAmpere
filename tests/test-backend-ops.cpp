@@ -7772,7 +7772,27 @@ struct test_gated_delta_net_rec : public test_gated_delta_net {
         fill_inputs_deterministic(ctx);
     }
 
+    // the split check on the backend under test, then the no-record skip of the CPU op (ops.cpp) on a CPU backend:
+    // the compare loop runs verify_backend_result on the tested backend only, so the CPU branch is not reached otherwise
     bool verify_backend_result(ggml_backend_t backend) override {
+        if (!verify_split(backend)) {
+            return false;
+        }
+        if (strncmp(ggml_backend_name(backend), "CPU", 3) != 0) {
+            ggml_backend_ptr cpu(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
+            if (!cpu) {
+                printf("[GDNREC] CPU backend init failed ");
+                return false;
+            }
+            if (!verify_split(cpu.get())) {
+                printf("[GDNREC] CPU no_record skip check failed ");
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool verify_split(ggml_backend_t backend) {
         const int64_t H     = head_count * v_repeat;
         const int64_t B_qk  = bcast_seq ? 1 : n_seqs;
         const int64_t g_ne0 = kda ? head_size : 1;
@@ -25946,7 +25966,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     {
         constexpr int64_t K_rec = 5;
         for (int32_t emit : { 1, 2 }) {
-            for (int64_t pfx : { 0, K_rec }) {
+            for (int64_t pfx : { (int64_t) 0, K_rec }) {
                 for (int64_t ns : { 1, 2, 4 }) {
                     for (int64_t n : { (int64_t) 1, K_rec, K_rec + 1, 2 * K_rec }) {
                         test_cases.emplace_back(new test_gated_delta_net_rec(16, 128, n, ns, 3, K_rec, emit, pfx));
