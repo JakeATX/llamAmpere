@@ -166,6 +166,21 @@ int main(int argc, char ** argv) {
     set_hot(rnd.c_str());
     (void) logits_of(model, toks, nv);
 
+    // a side file built from another model (seed 2) must be refused by the row check
+    {
+        const std::string dir2 = dir + "/other";
+        std::filesystem::create_directories(dir2);
+        const std::string gen2 = "'" + archs + "' -a '^qwen35$' -s 2 -o '" + dir2 + "' > '" + dir2 + "/gen.log' 2>&1";
+        CHECK(system(gen2.c_str()) == 0, "%s failed", gen2.c_str());
+        const std::string other = dir2 + "/other.gguf";
+        const std::string c2 = "'" + tool + "' --src '" + dir2 + "/qwen35-dense.gguf' --ids '" + ids + "' --k 16 --out '" + other + "'";
+        CHECK(system(c2.c_str()) == 0, "%s failed", c2.c_str());
+        set_hot(other.c_str());
+        llama_model * m = llama_model_load_from_file(model.c_str(), llama_model_default_params());
+        CHECK(m == nullptr, "a side file of another model was accepted");
+        printf("row check: side file of another model refused\n");
+    }
+
     // 4. fit path
     set_hot(hot.c_str());
     {

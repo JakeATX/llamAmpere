@@ -103,7 +103,7 @@ void llama_model::load_head_hotword(int head2_state) {
         const ggml_type_traits * th = ggml_get_type_traits(ht);
         const ggml_type_traits * tq = ggml_get_type_traits(GGML_TYPE_Q8_0);
         const bool rotated = hadamard_rotations.count(output) != 0 || hdmd.weight_blocks.count("output.weight") != 0;
-        if (row_wise && !rotated && th->to_float != nullptr && ggml_is_contiguous(output)) {
+        if (row_wise && !rotated && (ht == GGML_TYPE_F32 || th->to_float != nullptr) && ggml_is_contiguous(output)) {
             std::vector<uint8_t> raw(output->nb[1]);
             std::vector<float> a(n_embd), b(n_embd);
             const int64_t n_check = std::min<int64_t>(k, 8);
