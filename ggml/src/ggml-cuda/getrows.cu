@@ -285,8 +285,8 @@ static void get_rows_cuda_float(
         const int64_t n_batch = ne11*ne12;
         // Pack small rows into one block instead of launching a block per value.
         // Overlapping narrow F32 row views (nb01 == sizeof(dst_t) && ne00 > 1, used by conv_span offset gather)
-        // always take the narrow kernel so 253/256 threads do not sit idle; legacy paths stay flag-gated.
-        const bool span_narrow = nb01 == sizeof(dst_t) && ne00 > 1;
+        // take the narrow kernel only when LLAMA_INKLING2_CONV_SPAN is on so flag-off stays unchanged.
+        const bool span_narrow = nb01 == sizeof(dst_t) && ne00 > 1 && ggml_cuda_conv_span_enabled();
         if (sizeof(dst_t) == 4 && (narrow_enabled || span_narrow) && ne00 > 0 && ne00 <= 4 && ne10 > 0 && n_batch > 0 &&
             ne10 <= INT32_MAX / ne00 / n_batch && ne10*n_batch >= 128) {
             const uint32_t n_elements = ne00*ne10*n_batch;

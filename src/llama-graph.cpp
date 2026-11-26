@@ -9458,11 +9458,12 @@ ggml_tensor * llm_graph_context::build_rs_conv_span(
 
     ggml_tensor * history = ggml_get_rows(ctx0, win_view, col_off_view);
     ggml_build_forward_expand(gf, history);
-    {
-        // [CONVSPAN] engagement (WARN, once for one sequence and once for several): the offset gather is in the graph
-        static std::atomic<int> n_logged[2] = {{0}, {0}};
-        if (n_logged[n_seqs > 1 ? 1 : 0].fetch_add(1) == 0) {
-            LLAMA_LOG_WARN("[CONVSPAN] offset gather built: n_seqs %d, span_w %lld, K %lld (logged once per 1 / several seqs)\n",
+    if (!is_reserve) {
+        // [CONVSPAN] engagement (WARN, once per distinct n_seqs): the offset gather is in the graph
+        static std::atomic<uint64_t> logged_mask{0};
+        const uint64_t bit = uint64_t(1) << (n_seqs < 1 ? 0 : (n_seqs >= 63 ? 63 : n_seqs));
+        if ((logged_mask.fetch_or(bit, std::memory_order_relaxed) & bit) == 0) {
+            LLAMA_LOG_WARN("[CONVSPAN] offset gather built: n_seqs=%d, span_w=%lld, K=%lld\n",
                     n_seqs, (long long) span_w, (long long) K);
         }
     }
@@ -9502,12 +9503,12 @@ void llm_graph_context::build_conv_state_span_store(
             cell_offs);
 
     ggml_build_forward_expand(gf, ggml_cpy(ctx0, span_src, span_dst));
-    {
-        // [CONVSPAN] engagement (WARN, once for one sequence and once for several): the span store is in the graph
-        static std::atomic<int> n_logged[2] = {{0}, {0}};
-        if (n_logged[n_seqs > 1 ? 1 : 0].fetch_add(1) == 0) {
-            LLAMA_LOG_WARN("[CONVSPAN] span store built: n_seqs %lld, n_seq_tokens %lld, Kw %lld, span_cols %lld (logged once per 1 / several seqs)\n",
-                    (long long) n_seqs, (long long) n, (long long) Kw, (long long) span_cols);
+    if (!is_reserve) {
+        // [CONVSPAN] engagement (WARN, once per distinct n_seqs): proves span store engagement at N users
+        static std::atomic<uint64_t> logged_mask{0};
+        const uint64_t bit = uint64_t(1) << (n_seqs < 1 ? 0 : (n_seqs >= 63 ? 63 : n_seqs));
+        if ((logged_mask.fetch_or(bit, std::memory_order_relaxed) & bit) == 0) {
+            LLAMA_LOG_WARN("[CONVSPAN] span store on, n_seqs=%lld\n", (long long) n_seqs);
         }
     }
 }

@@ -1,7 +1,7 @@
 #include "inkdyn.cuh"
 
 // one thread per (channel, unit); every thread reads its channel's operands before it writes anything
-template <int M>
+template <int M, bool SPAN = false>
 static __global__ void k_ink_dyn_conv(const ink_dyn_args args) {
     const int c = blockIdx.x*blockDim.x + threadIdx.x;
     if (c >= args.ch || (int) blockIdx.y >= args.n_units) {
@@ -27,13 +27,26 @@ static __global__ void k_ink_dyn_conv(const ink_dyn_args args) {
 
     // the conv state stores (CPY of concat columns store_col .. store_col + store_cols - 1), in graph order
     for (int k = 0; k < u.n_store; ++k) {
-        float * st = u.store[k] + (int64_t) c*u.store_nb1[k];
+        if constexpr (SPAN) {
+            float * st = u.store[k] + (int64_t) c*u.store_nb1[k];
 #pragma unroll
-        for (int q = 0; q <= M; ++q) {
-            if (q == u.store_col[k]) {
+            for (int q = 0; q <= M; ++q) {
+                if (q == u.store_col[k]) {
 #pragma unroll
-                for (int j = 0; j < 3 + M - q; ++j) {
-                    if (j < u.store_cols[k]) {
+                    for (int j = 0; j < 3 + M - q; ++j) {
+                        if (j < u.store_cols[k]) {
+                            st[j] = x[q + j];
+                        }
+                    }
+                }
+            }
+        } else {
+            float * st = u.store[k] + (int64_t) c*3;
+#pragma unroll
+            for (int q = 0; q <= M; ++q) {
+                if (q == u.store_col[k]) {
+#pragma unroll
+                    for (int j = 0; j < 3; ++j) {
                         st[j] = x[q + j];
                     }
                 }
@@ -72,20 +85,29 @@ static __global__ void k_ink_dyn_conv(const ink_dyn_args args) {
     }
 }
 
+template <bool SPAN>
+static void launch_ink_dyn_conv(const int M, const dim3 grid, const int bs, cudaStream_t st, const ink_dyn_args & args) {
+    switch (M) {
+        case 1: k_ink_dyn_conv<1, SPAN><<<grid, bs, 0, st>>>(args); break;
+        case 2: k_ink_dyn_conv<2, SPAN><<<grid, bs, 0, st>>>(args); break;
+        case 3: k_ink_dyn_conv<3, SPAN><<<grid, bs, 0, st>>>(args); break;
+        case 4: k_ink_dyn_conv<4, SPAN><<<grid, bs, 0, st>>>(args); break;
+        case 5: k_ink_dyn_conv<5, SPAN><<<grid, bs, 0, st>>>(args); break;
+        case 6: k_ink_dyn_conv<6, SPAN><<<grid, bs, 0, st>>>(args); break;
+        case 7: k_ink_dyn_conv<7, SPAN><<<grid, bs, 0, st>>>(args); break;
+        case 8: k_ink_dyn_conv<8, SPAN><<<grid, bs, 0, st>>>(args); break;
+        default: GGML_ABORT("ink_dyn_conv: M");
+    }
+}
+
 void ggml_cuda_ink_dyn_conv(ggml_backend_cuda_context & ctx, const ink_dyn_args & args) {
     const int bs = 128;
     const dim3 grid((unsigned) ((args.ch + bs - 1)/bs), (unsigned) args.n_units);
     cudaStream_t st = ctx.stream();
-    switch (args.M) {
-        case 1: k_ink_dyn_conv<1><<<grid, bs, 0, st>>>(args); break;
-        case 2: k_ink_dyn_conv<2><<<grid, bs, 0, st>>>(args); break;
-        case 3: k_ink_dyn_conv<3><<<grid, bs, 0, st>>>(args); break;
-        case 4: k_ink_dyn_conv<4><<<grid, bs, 0, st>>>(args); break;
-        case 5: k_ink_dyn_conv<5><<<grid, bs, 0, st>>>(args); break;
-        case 6: k_ink_dyn_conv<6><<<grid, bs, 0, st>>>(args); break;
-        case 7: k_ink_dyn_conv<7><<<grid, bs, 0, st>>>(args); break;
-        case 8: k_ink_dyn_conv<8><<<grid, bs, 0, st>>>(args); break;
-        default: GGML_ABORT("ink_dyn_conv: M");
+    if (args.has_span && ggml_cuda_conv_span_enabled()) {
+        launch_ink_dyn_conv<true>(args.M, grid, bs, st, args);
+    } else {
+        launch_ink_dyn_conv<false>(args.M, grid, bs, st, args);
     }
     CUDA_CHECK(cudaGetLastError());
 }

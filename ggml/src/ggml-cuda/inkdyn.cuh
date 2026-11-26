@@ -42,6 +42,7 @@ struct ink_dyn_args {
     int               n_units;
     int               ch;
     int               M;
+    bool              has_span;
     ink_dyn_unit_args u[INK_DYN_MAX_UNITS];
 };
 

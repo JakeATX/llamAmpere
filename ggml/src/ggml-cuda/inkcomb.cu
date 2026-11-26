@@ -6,7 +6,7 @@
 //    lane 0 (reduce_rows_f32 with one column per thread, starting from 0.0f), here in registers of one thread.
 // 2) The ring conv of ssm_conv_ring_f32<false, 4, 1, epi>: kept state columns then the new value, the windows in graph
 //    order, sumf = 0, += x[j]*w[j], += 0 (no bias), then v = x + sumf, v = scale*v + bias, v = res + v.
-template <int n_used_max>
+template <int n_used_max, bool SPAN = false>
 static __global__ void k_ink_wsum_conv(const float * __restrict__ e, const int64_t e_nb1, const float * __restrict__ wt,
         const int64_t w_nb1, const int n_used, float * __restrict__ sum_out, const ggml_cuda_conv_ring_args args,
         const float * __restrict__ cw, const int cw_nb1, float * __restrict__ dst, const float epi_scale,
@@ -55,13 +55,26 @@ static __global__ void k_ink_wsum_conv(const float * __restrict__ e, const int64
         if (k < args.n_win) {
             const ggml_cuda_conv_ring_window & win = args.win[k];
             const int64_t row = win.rows != nullptr ? (int64_t) win.rows[0] : 0;
-            float * o = win.dst + row*win.row_stride + (int64_t) c*win.ch_stride;
+            if constexpr (SPAN) {
+                float * o = win.dst + row*win.row_stride + (int64_t) c*win.ch_stride;
 #pragma unroll
-            for (int q = 0; q <= 1; ++q) {
-                if (q == win.s_idx) {
+                for (int q = 0; q <= 1; ++q) {
+                    if (q == win.s_idx) {
 #pragma unroll
-                    for (int j = 0; j < n_keep + 1 - q; ++j) {
-                        if (j < win.n_cols) {
+                        for (int j = 0; j < n_keep + 1 - q; ++j) {
+                            if (j < win.n_cols) {
+                                o[j] = x[q + j];
+                            }
+                        }
+                    }
+                }
+            } else {
+                float * o = win.dst + row*win.row_stride + (int64_t) c*n_keep;
+#pragma unroll
+                for (int q = 0; q <= 1; ++q) {
+                    if (q == win.s_idx) {
+#pragma unroll
+                        for (int j = 0; j < n_keep; ++j) {
                             o[j] = x[q + j];
                         }
                     }
@@ -109,9 +122,15 @@ bool ggml_cuda_ink_wsum_conv(ggml_backend_cuda_context & ctx, const ggml_tensor 
         }
         const int bs = 128;
         const dim3 grid((unsigned) ((n_embd + bs - 1)/bs));
-        k_ink_wsum_conv<WARP_SIZE><<<grid, bs, 0, ctx.stream()>>>((const float *) e->data, e->nb[1],
-            (const float *) w->data, w->nb[1], n_used, (float *) sum->data, r.args, (const float *) cw->data,
-            (int) cw->nb[1], (float *) out->data, scale, bias, res ? (const float *) res->data : nullptr, (int) n_embd);
+        if (r.args.has_span && ggml_cuda_conv_span_enabled()) {
+            k_ink_wsum_conv<WARP_SIZE, true><<<grid, bs, 0, ctx.stream()>>>((const float *) e->data, e->nb[1],
+                (const float *) w->data, w->nb[1], n_used, (float *) sum->data, r.args, (const float *) cw->data,
+                (int) cw->nb[1], (float *) out->data, scale, bias, res ? (const float *) res->data : nullptr, (int) n_embd);
+        } else {
+            k_ink_wsum_conv<WARP_SIZE, false><<<grid, bs, 0, ctx.stream()>>>((const float *) e->data, e->nb[1],
+                (const float *) w->data, w->nb[1], n_used, (float *) sum->data, r.args, (const float *) cw->data,
+                (int) cw->nb[1], (float *) out->data, scale, bias, res ? (const float *) res->data : nullptr, (int) n_embd);
+        }
         CUDA_CHECK(cudaGetLastError());
         r.used = true;
         ctx.fusion_stats.conv_ring++;

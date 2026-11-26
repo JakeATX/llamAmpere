@@ -71,7 +71,7 @@ static __device__ __forceinline__ uint32_t q8tc_h2(const float a, const float b)
 // expressions of ssm_conv_ring_f32<false, 4, n_t, epi = true>: windows, 4-tap conv, SCALE(ADD(x, conv)), residual ADD),
 // on the T columns the CTA just reduced, so the separate ring launch is gone. x is still stored (other readers).
 
-template <int NW, bool HILO, bool IA, bool EPI, bool PIPE = false>
+template <int NW, bool HILO, bool IA, bool EPI, bool PIPE = false, bool SPAN = false>
 static __device__ __forceinline__ void q8tc3_dev(const q8a16_args & a, const int nb, const int T, const q8tc_epi * ep) {
 #ifdef AMPERE_MMA_AVAILABLE
     extern __shared__ __align__(16) uint32_t sw3[];
@@ -249,13 +249,26 @@ static __device__ __forceinline__ void q8tc3_dev(const q8a16_args & a, const int
                 if (kw < ra.n_win) {
                     const ggml_cuda_conv_ring_window & win = ra.win[kw];
                     const int64_t row = win.rows != nullptr ? (int64_t) win.rows[0] : 0;
-                    float * o = win.dst + row*win.row_stride + (int64_t) c*win.ch_stride;
+                    if constexpr (SPAN) {
+                        float * o = win.dst + row*win.row_stride + c*win.ch_stride;
 #pragma unroll
-                    for (int q = 0; q <= 8; ++q) {
-                        if (q <= T && q == win.s_idx) {
+                        for (int q = 0; q <= 8; ++q) {
+                            if (q <= T && q == win.s_idx) {
 #pragma unroll
-                            for (int j = 0; j < n_keep + 8 - q; ++j) {
-                                if (j < win.n_cols) {
+                                for (int j = 0; j < n_keep + 8 - q; ++j) {
+                                    if (j < win.n_cols) {
+                                        o[j] = x[q + j];
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        float * o = win.dst + row*win.row_stride + c*n_keep;
+#pragma unroll
+                        for (int q = 0; q <= 8; ++q) {
+                            if (q <= T && q == win.s_idx) {
+#pragma unroll
+                                for (int j = 0; j < n_keep; ++j) {
                                     o[j] = x[q + j];
                                 }
                             }
@@ -295,8 +308,8 @@ static __global__ void __launch_bounds__(32*NW, MINB) k_q8tc3(const q8a16_args a
     q8tc3_dev<NW, HILO, IA, false, PIPE>(a, nb, T, nullptr);
 }
 
-template <int NW, bool HILO, int MINB, bool IA = false>
+template <int NW, bool HILO, int MINB, bool IA = false, bool SPAN = false>
 static __global__ void __launch_bounds__(32*NW, MINB) k_q8tc3e(const q8a16_args a, const int nb, const int T, const __grid_constant__ q8tc_epi e) {
-    q8tc3_dev<NW, HILO, IA, true>(a, nb, T, &e);
+    q8tc3_dev<NW, HILO, IA, true, false, SPAN>(a, nb, T, &e);
 }
 
