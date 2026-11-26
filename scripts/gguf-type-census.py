@@ -74,7 +74,10 @@ def main():
     end = os.path.getsize(path)
     order = sorted(range(n_t), key=lambda i: tens[i][3])
     for a, b in zip(order, order[1:] + [None]):
-        tens[a].append((tens[b][3] if b is not None else end - data0) - tens[a][3])
+        # last tensor: up to end of file, 0 if the file is a truncated header-only download
+        tens[a].append(max(0, (tens[b][3] if b is not None else end - data0) - tens[a][3]))
+    if n_t and end - data0 < tens[order[-1]][3]:
+        print("NOTE truncated file: data region shorter than the tensor offsets; the last tensor's bytes count as 0")
     arch = kv.get("general.architecture", "?")
     print(f"file {path}\nbytes {end}  gguf v{version}  arch {arch}  file_type {kv.get('general.file_type', '?')}"
           f"  tensors {n_t}  kv {n_kv}")
