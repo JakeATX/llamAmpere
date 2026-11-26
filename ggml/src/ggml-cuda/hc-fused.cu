@@ -21,6 +21,7 @@
 
 #include "hc-fused.cuh"
 
+#include <atomic>
 #include <cstdlib>
 #include <mutex>
 #include <type_traits>
@@ -1039,6 +1040,26 @@ static void hcf_down_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst, 
         const char * e = getenv("LLAMA_HC_DOWN_OWNER");
         return e && atoi(e) == 1;
     }();
+    // A requested owner launch that falls back says why, once per reason and token count (the gate needs to see a
+    // fallback; the one-time [hc-down-owner] line alone cannot show a later call that left the owner path).
+    static std::atomic<unsigned> owner_declined{0};
+    auto owner_decline = [&](unsigned bit, const char * why, size_t smem, size_t limit) {
+        if ((owner_declined.fetch_or(1u << bit) & (1u << bit)) == 0) {
+            fprintf(stderr, "[hc-down-owner] declined T=%d reason=%s rows=%d embd=%d smem=%zu limit=%zu: legacy split-K path\n",
+                    T, why, n_rows, n_embd, smem, limit);
+        }
+    };
+    if (owner) {
+        if (!hcf_fused_finish_enabled()) {
+            owner_decline(5, "fused-finish-off", 0, 0);
+        } else if (slot < 0) {
+            owner_decline(0, "counter-slot", 0, 0);
+        } else if (n_rows > HCF_OWNER_MAX_ROWS) {
+            owner_decline(1, "rows", 0, 0);
+        } else if (n_embd % 256 != 0) {
+            owner_decline(2, "embd", 0, 0);
+        }
+    }
     if (owner && slot >= 0 && n_rows <= HCF_OWNER_MAX_ROWS && n_embd % 256 == 0) {
         static const bool owner_lookahead = [] {
             const char * e = getenv("LLAMA_HC_DOWN_OWNER_LOOKAHEAD");
@@ -1067,6 +1088,9 @@ static void hcf_down_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst, 
                 ggml_cuda_info().devices[ctx.device].smpbo - owner_static : 0);
         // A disabled fused finish or exhausted slot table keeps the original two-kernel fallback.
         const int owner_slot = owner_smem <= owner_limit ? hcf_owner_cnt_slot(ctx) : -1;
+        if (owner_slot < 0) {
+            owner_decline(owner_smem > owner_limit ? 3 : 4, owner_smem > owner_limit ? "smem" : "owner-slot", owner_smem, owner_limit);
+        }
         if (owner_slot >= 0) {
             auto select = [&](auto fold, auto lookahead, auto pack, auto stripes, auto stage) {
                 constexpr bool F = decltype(fold)::value;
