@@ -2,7 +2,8 @@
 // on fragmented KV cells, a tree split over llama_decode calls and a batch with wrong tree positions all decline
 // without an assert, and the chain rows then give the logits of a plain chain decode. A tree in one ubatch on
 // consecutive cells is still verified as a tree (baseline), and a context that never arms decodes as before.
-// usage: test-spec-tree1seq-decode -m <llama-dense.gguf>
+// usage: test-spec-tree1seq-decode -m <llama-dense.gguf> [-ngl N] [-tol T]   (-ngl 99: the same cases on the GPU
+//   backend; T = max |diff| / (1 + max |ref|) per row, default 1e-3)
 
 #include "llama.h"
 
@@ -17,6 +18,7 @@
 static llama_model * g_model = nullptr;
 static int32_t       g_vocab = 0;
 static int           g_fail  = 0;
+static float         g_tol   = 1e-3f;
 
 #define CHECK(cond, ...) do { if (!(cond)) { fprintf(stderr, "FAIL %s:%d: ", __FILE__, __LINE__); fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); g_fail++; } } while (0)
 
@@ -73,7 +75,7 @@ static bool close_to(const std::vector<float> & a, const std::vector<float> & re
         m = std::max(m, std::fabs(ref[i]));
         d = std::max(d, std::fabs(a[i] - ref[i]));
     }
-    return std::isfinite(d) && d <= 1e-3f * (1.0f + m);
+    return std::isfinite(d) && d <= g_tol * (1.0f + m);
 }
 
 // the tree: anchor a, chain d1 d2 d3 (columns 0..3), branch x4 (child of the anchor) and x5 (child of x4)
@@ -315,9 +317,14 @@ static void t_kv_rows() {
 
 int main(int argc, char ** argv) {
     const char * path = nullptr;
+    int32_t      ngl  = 0;
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "-m") == 0 && i + 1 < argc) {
             path = argv[++i];
+        } else if (strcmp(argv[i], "-ngl") == 0 && i + 1 < argc) {
+            ngl = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "-tol") == 0 && i + 1 < argc) {
+            g_tol = (float) atof(argv[++i]);
         }
     }
     if (path == nullptr) {
@@ -326,7 +333,7 @@ int main(int argc, char ** argv) {
     }
     llama_backend_init();
     llama_model_params mp = llama_model_default_params();
-    mp.n_gpu_layers = 0;
+    mp.n_gpu_layers = ngl;
     g_model = llama_model_load_from_file(path, mp);
     if (g_model == nullptr) {
         fprintf(stderr, "failed to load %s\n", path);

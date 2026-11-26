@@ -8513,7 +8513,9 @@ const char * llama_kv_cache::tree1seq_unsupported() const {
         return "transposed V (flash attention off)";
     }
     for (const auto & l : layers) {
-        if (l.k_scale || l.v_scale || l.body || l.shared) {
+        // the FP8 cache scales are one value per layer ({1}), not per cell: the row moves of commit keep them valid
+        const bool cell_scale = (l.k_scale && ggml_nelements(l.k_scale) != 1) || (l.v_scale && ggml_nelements(l.v_scale) != 1);
+        if (cell_scale || l.body || l.shared) {
             return "KV layout with per-cell side tensors";
         }
     }
