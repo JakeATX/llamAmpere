@@ -34,6 +34,7 @@
 #include "llama-mtp-chain-sample.h"
 #include "llama-moe-cache.h"
 #include "llama-ink-stream.h"
+#include "llama-smallfit.h"
 #include "llama-ink-headloan.h"
 #include "llama-ink-host.h"
 #include "llama-b1.h"
@@ -1642,10 +1643,25 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                 const uint32_t n_swa_max = std::max(model.hparams.n_swa, model.hparams.n_swa_mid);
                 const double swa_extra = ink_rows_cap && n_swa_max > 0 ?
                     (double) (cparams.n_ubatch - 512) * 512.0 * model.hparams.n_head() * 4.0 / (1024.0 * 1024.0) : 0.0;
-                const double reserve = 900.0 + 256.0 + (double) cparams.n_ctx * 2.0 / 1024.0 +
+                const double reserve0 = 900.0 + 256.0 + (double) cparams.n_ctx * 2.0 / 1024.0 +
                     std::max(0.0, (double) (ink_rows_cap ? 512u : cparams.n_ubatch) - 512.0) * 1.9 + swa_extra + extra;
+                // fork (SMALLFIT): LLAMA_SMALLFIT=1 sizes the cache to the fit line (llama-smallfit.h); 0 when off
+                const llama_smallfit_cfg sf = llama_smallfit_get();
+                const double sf_extra = llama_smallfit_boot_extra_mib(sf, 256.0);
+                const double reserve = sf.on ? reserve0 + sf_extra : reserve0;
                 const double free_mib = (double) free / (1024.0 * 1024.0);
                 const double want_mib = std::min(free_mib - reserve, (double) host_bytes / (1024.0 * 1024.0) + 64.0);
+                if (sf.on) {
+                    const double total_mib = (double) total / (1024.0 * 1024.0);
+                    LLAMA_LOG_WARN("%s: [SMALLFIT] FIT boot: line %.0f MiB = total %.0f - margin %.0f; keep free %.0f (margin + guard %.0f); "
+                                   "weights + KV + context %.0f MiB; reserve %.0f = compute est %.0f + base margin 256 + ub %.0f + swa %.0f + "
+                                   "extra %.0f + smallfit %.0f (boot slack %.0f); expert cache %.0f MiB (base %.0f)\n", __func__,
+                                   total_mib - sf.margin_mib, total_mib, sf.margin_mib, llama_smallfit_keep_mib(sf), sf.guard_mib,
+                                   total_mib - free_mib, reserve, 900.0 + (double) cparams.n_ctx * 2.0 / 1024.0,
+                                   std::max(0.0, (double) (ink_rows_cap ? 512u : cparams.n_ubatch) - 512.0) * 1.9, swa_extra, extra,
+                                   sf_extra, sf.boot_slack_mib, std::max(0.0, want_mib),
+                                   std::max(0.0, std::min(free_mib - reserve0, (double) host_bytes / (1024.0 * 1024.0) + 64.0)));
+                }
                 if (want_mib >= 256.0) {
                     cparams.moe_cache_size = (size_t) want_mib * 1024 * 1024;
                     LLAMA_LOG_WARN("%s: MoE cache auto-size %.0f MiB (free %.0f MiB - reserve %.0f MiB [ctx %u, ub %u, extra %.0f]; "
@@ -6728,11 +6744,14 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
         gf_res_prev_active = nullptr;
         // fork (CACHELOAN): at the small reserve the cache takes the free VRAM less a decode margin
         // (LLAMA_INK_LOAN_MARGIN_MIB, default 256: the CUDA pool of decode and short-prompt chunks)
-        static const size_t loan_margin = [] {
+        static const size_t loan_margin_base = [] {
             const char * e = getenv("LLAMA_INK_LOAN_MARGIN_MIB");
             const long v = e && e[0] ? strtol(e, nullptr, 10) : 256;
             return (size_t) std::max(64l, v) << 20;
         }();
+        // fork (SMALLFIT): LLAMA_SMALLFIT=1 keeps the fit line's margin + guard free at decode (the base margin when off)
+        const llama_smallfit_cfg sf = llama_smallfit_get();
+        const size_t loan_margin = llama_smallfit_loan_margin(sf, loan_margin_base);
         auto gpu_free = [&]() {
             size_t free = 0, total = 0;
             for (ggml_backend_t backend : backend_ptrs) {
@@ -6849,6 +6868,11 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
             } else {
                 LLAMA_LOG_WARN("%s: [CACHELOAN] grown cache %.0f MiB, %.0f MiB free after the %u-row reserve\n", __func__,
                         moe_cache->size()/1048576.0, free/1048576.0, sched_reserve_tokens);
+                if (sf.on) {
+                    LLAMA_LOG_WARN("%s: [SMALLFIT] FIT decode: expert cache %.0f MiB (boot %.0f); free %.0f MiB after the reserve, "
+                            "loan margin %.0f = line margin %.0f + guard %.0f\n", __func__, moe_cache->size()/1048576.0,
+                            ink_loan_boot/1048576.0, free/1048576.0, loan_margin/1048576.0, sf.margin_mib, sf.guard_mib);
+                }
             }
         }
         ink_loan_grown = grown;
