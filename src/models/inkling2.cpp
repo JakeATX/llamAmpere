@@ -387,7 +387,12 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
 
     // [INKGLUE SLOTCPY] per-slot CPY stores at verify widths (the conv ring folds them); LLAMA_INKLING2_SLOT_CPY=0 = SET_ROWS
     static const bool slot_cpy = [] { const char * e = getenv("LLAMA_INKLING2_SLOT_CPY"); return !e || atoi(e) != 0; }();
-    build_conv_state_store(inp, state, x, n_conv - 1, offset*(n_conv - 1)*ggml_element_size(state), slot_cpy && n_tokens <= 16);
+    // [CONVRING4U] LLAMA_INKLING2_SLOT_CPY_MU=1 (default off): multi-sequence ubatches use the CPY stores up to 8 tokens per
+    // sequence (the CUDA ring's widest; Kw <= 8 windows) instead of up to 16 tokens in all, so 4-user draft verify
+    // (4 x 5 = 20 tokens) keeps the form the ring folds. Same cache bytes as the SET_ROWS form.
+    static const bool slot_cpy_mu = [] { const char * e = getenv("LLAMA_INKLING2_SLOT_CPY_MU"); return e && atoi(e) != 0; }();
+    const bool use_slot_cpy = slot_cpy && (n_tokens <= 16 || (slot_cpy_mu && n_seqs > 1 && n_seq_tokens <= 8));
+    build_conv_state_store(inp, state, x, n_conv - 1, offset*(n_conv - 1)*ggml_element_size(state), use_slot_cpy);
 
     ggml_tensor * out = ggml_ssm_conv(ctx0, x, weight);
     out = ggml_reshape_2d(ctx0, out, n_channels, n_tokens);
