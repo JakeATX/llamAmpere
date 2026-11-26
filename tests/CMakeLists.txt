@@ -633,6 +633,8 @@ llama_build_and_test(test-speculative-copy.cpp)
 llama_build_and_test(test-speculative-copy-ctl.cpp)
 # [DSPINE-V07] lattice walk, verify-length planner, p/q exactness at T=1 (pure CPU, no model)
 llama_build_and_test(test-spec-lattice.cpp)
+# INKDEPTH_MU (MU4X lever b): per-seq DSpark kept-depth allocation + stopping-time property (pure CPU, no model)
+llama_build_and_test(test-spec-inkdepth-mu.cpp)
 
 if (NOT LLAMA_SANITIZE_ADDRESS AND NOT GGML_SCHED_NO_REALLOC)
   # TODO: repair known memory leaks
