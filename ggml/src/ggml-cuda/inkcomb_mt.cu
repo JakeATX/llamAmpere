@@ -36,8 +36,7 @@ static __global__ void __launch_bounds__(128) k_ink_wsum_conv_mt(
         const int n_used, float * __restrict__ sum_out,
         const ggml_cuda_conv_ring_args args, const float * __restrict__ cw, const int cw_nb1,
         float * __restrict__ dst, const int dst_nb1,
-        const float epi_scale, const float epi_bias, const float * __restrict__ res, const int n_embd,
-        const int leaf_p1) {
+        const float epi_scale, const float epi_bias, const float * __restrict__ res, const int n_embd) {
     // Load router weights w[t, k] once per block into SMEM (tiny: <= 8 * 32 * 4 = 1 KB)
     __shared__ float sw[N_T][N_USED_MAX];
     const int tid = threadIdx.x;
@@ -120,39 +119,9 @@ static __global__ void __launch_bounds__(128) k_ink_wsum_conv_mt(
 #pragma unroll
     for (int i = 0; i < N_T; ++i) {
         float sumf = 0.0f;
-        if constexpr (N_T >= 2) {
-            if (i == N_T - 1 && leaf_p1 > 0) {
-                float lx[n_keep];
 #pragma unroll
-                for (int j = 0; j < n_keep; ++j) {
-                    lx[j] = 0.0f;
-                }
-#pragma unroll
-                for (int q = 1; q < N_T; ++q) {
-                    if (q == leaf_p1) {
-#pragma unroll
-                        for (int j = 0; j < n_keep; ++j) {
-                            lx[j] = x[q + j];
-                        }
-                    }
-                }
-#pragma unroll
-                for (int j = 0; j < n_keep; ++j) {
-                    sumf += lx[j] * w[j];
-                }
-                sumf += x[n_keep + N_T - 1] * w[n_keep];
-            } else {
-#pragma unroll
-                for (int j = 0; j < d_conv; ++j) {
-                    sumf += x[i + j] * w[j];
-                }
-            }
-        } else {
-            GGML_UNUSED(leaf_p1);
-#pragma unroll
-            for (int j = 0; j < d_conv; ++j) {
-                sumf += x[i + j] * w[j];
-            }
+        for (int j = 0; j < d_conv; ++j) {
+            sumf += x[i + j] * w[j];
         }
         sumf += 0.0f;
         float v = x[n_keep + i] + sumf;
@@ -171,15 +140,15 @@ static void launch_wsum_conv_mt(
         int n_used, float * sum_out,
         const ggml_cuda_conv_ring_args & args, const float * cw, int cw_nb1,
         float * dst, int dst_nb1, float epi_scale, float epi_bias, const float * res, int n_embd,
-        int leaf_p1, cudaStream_t stream) {
+        cudaStream_t stream) {
     const int bs = 128;
     const dim3 grid((unsigned) ((n_embd + bs - 1) / bs));
     if (n_used <= 8) {
         k_ink_wsum_conv_mt<N_T, 8><<<grid, bs, 0, stream>>>(
-            e, e_nb1, e_nb2, wt, w_nb1, w_nb2, n_used, sum_out, args, cw, cw_nb1, dst, dst_nb1, epi_scale, epi_bias, res, n_embd, leaf_p1);
+            e, e_nb1, e_nb2, wt, w_nb1, w_nb2, n_used, sum_out, args, cw, cw_nb1, dst, dst_nb1, epi_scale, epi_bias, res, n_embd);
     } else {
         k_ink_wsum_conv_mt<N_T, WARP_SIZE><<<grid, bs, 0, stream>>>(
-            e, e_nb1, e_nb2, wt, w_nb1, w_nb2, n_used, sum_out, args, cw, cw_nb1, dst, dst_nb1, epi_scale, epi_bias, res, n_embd, leaf_p1);
+            e, e_nb1, e_nb2, wt, w_nb1, w_nb2, n_used, sum_out, args, cw, cw_nb1, dst, dst_nb1, epi_scale, epi_bias, res, n_embd);
     }
 }
 
@@ -188,13 +157,14 @@ bool ggml_cuda_ink_wsum_conv_mt(ggml_backend_cuda_context & ctx, const ggml_tens
     if (!ggml_cuda_ink_wsum_conv_mt_enabled()) {
         return false;
     }
+    if (ggml_get_op_params_i32(conv, 0) != 0) {
+        return false; // TREELITE-b leaf row: chain-only kernel; the unfused nodes run the leaf conv kernels
+    }
     const ggml_tensor * cw = conv->src[1];
     const int64_t n_embd = e->ne[0];
     const int     n_used = (int) e->ne[1];
     const int     n_t    = (int) e->ne[2];
-    const int     leaf_p1 = ggml_get_op_params_i32(conv, 0);
     if (e->type != GGML_TYPE_F32 || e->nb[0] != sizeof(float) || n_t < 1 || n_t > GGML_CUDA_CONV_RING_MAX_T || e->ne[3] != 1 ||
-            (leaf_p1 != 0 && (n_t < 2 || leaf_p1 < 1 || leaf_p1 >= n_t)) ||
             n_used < 1 || n_used > WARP_SIZE ||
             w->type != GGML_TYPE_F32 || w->ne[0] != 1 || w->ne[1] != n_used || w->ne[2] != n_t || w->ne[3] != 1 ||
             sum->type != GGML_TYPE_F32 || !ggml_is_contiguous(sum) || ggml_nelements(sum) != n_embd * n_t ||
@@ -220,14 +190,14 @@ bool ggml_cuda_ink_wsum_conv_mt(ggml_backend_cuda_context & ctx, const ggml_tens
         const char * wp = (const char *) w->data;
         const float * rp = res ? (const float *) res->data : nullptr;
         switch (n_t) {
-            case 1: launch_wsum_conv_mt<1>(ep, e->nb[1], e->nb[2], wp, w->nb[1], w->nb[2], n_used, (float *) sum->data, r.args, (const float *) cw->data, (int) cw->nb[1], (float *) out->data, dst_nb1, scale, bias, rp, (int) n_embd, leaf_p1, stream); break;
-            case 2: launch_wsum_conv_mt<2>(ep, e->nb[1], e->nb[2], wp, w->nb[1], w->nb[2], n_used, (float *) sum->data, r.args, (const float *) cw->data, (int) cw->nb[1], (float *) out->data, dst_nb1, scale, bias, rp, (int) n_embd, leaf_p1, stream); break;
-            case 3: launch_wsum_conv_mt<3>(ep, e->nb[1], e->nb[2], wp, w->nb[1], w->nb[2], n_used, (float *) sum->data, r.args, (const float *) cw->data, (int) cw->nb[1], (float *) out->data, dst_nb1, scale, bias, rp, (int) n_embd, leaf_p1, stream); break;
-            case 4: launch_wsum_conv_mt<4>(ep, e->nb[1], e->nb[2], wp, w->nb[1], w->nb[2], n_used, (float *) sum->data, r.args, (const float *) cw->data, (int) cw->nb[1], (float *) out->data, dst_nb1, scale, bias, rp, (int) n_embd, leaf_p1, stream); break;
-            case 5: launch_wsum_conv_mt<5>(ep, e->nb[1], e->nb[2], wp, w->nb[1], w->nb[2], n_used, (float *) sum->data, r.args, (const float *) cw->data, (int) cw->nb[1], (float *) out->data, dst_nb1, scale, bias, rp, (int) n_embd, leaf_p1, stream); break;
-            case 6: launch_wsum_conv_mt<6>(ep, e->nb[1], e->nb[2], wp, w->nb[1], w->nb[2], n_used, (float *) sum->data, r.args, (const float *) cw->data, (int) cw->nb[1], (float *) out->data, dst_nb1, scale, bias, rp, (int) n_embd, leaf_p1, stream); break;
-            case 7: launch_wsum_conv_mt<7>(ep, e->nb[1], e->nb[2], wp, w->nb[1], w->nb[2], n_used, (float *) sum->data, r.args, (const float *) cw->data, (int) cw->nb[1], (float *) out->data, dst_nb1, scale, bias, rp, (int) n_embd, leaf_p1, stream); break;
-            case 8: launch_wsum_conv_mt<8>(ep, e->nb[1], e->nb[2], wp, w->nb[1], w->nb[2], n_used, (float *) sum->data, r.args, (const float *) cw->data, (int) cw->nb[1], (float *) out->data, dst_nb1, scale, bias, rp, (int) n_embd, leaf_p1, stream); break;
+            case 1: launch_wsum_conv_mt<1>(ep, e->nb[1], e->nb[2], wp, w->nb[1], w->nb[2], n_used, (float *) sum->data, r.args, (const float *) cw->data, (int) cw->nb[1], (float *) out->data, dst_nb1, scale, bias, rp, (int) n_embd, stream); break;
+            case 2: launch_wsum_conv_mt<2>(ep, e->nb[1], e->nb[2], wp, w->nb[1], w->nb[2], n_used, (float *) sum->data, r.args, (const float *) cw->data, (int) cw->nb[1], (float *) out->data, dst_nb1, scale, bias, rp, (int) n_embd, stream); break;
+            case 3: launch_wsum_conv_mt<3>(ep, e->nb[1], e->nb[2], wp, w->nb[1], w->nb[2], n_used, (float *) sum->data, r.args, (const float *) cw->data, (int) cw->nb[1], (float *) out->data, dst_nb1, scale, bias, rp, (int) n_embd, stream); break;
+            case 4: launch_wsum_conv_mt<4>(ep, e->nb[1], e->nb[2], wp, w->nb[1], w->nb[2], n_used, (float *) sum->data, r.args, (const float *) cw->data, (int) cw->nb[1], (float *) out->data, dst_nb1, scale, bias, rp, (int) n_embd, stream); break;
+            case 5: launch_wsum_conv_mt<5>(ep, e->nb[1], e->nb[2], wp, w->nb[1], w->nb[2], n_used, (float *) sum->data, r.args, (const float *) cw->data, (int) cw->nb[1], (float *) out->data, dst_nb1, scale, bias, rp, (int) n_embd, stream); break;
+            case 6: launch_wsum_conv_mt<6>(ep, e->nb[1], e->nb[2], wp, w->nb[1], w->nb[2], n_used, (float *) sum->data, r.args, (const float *) cw->data, (int) cw->nb[1], (float *) out->data, dst_nb1, scale, bias, rp, (int) n_embd, stream); break;
+            case 7: launch_wsum_conv_mt<7>(ep, e->nb[1], e->nb[2], wp, w->nb[1], w->nb[2], n_used, (float *) sum->data, r.args, (const float *) cw->data, (int) cw->nb[1], (float *) out->data, dst_nb1, scale, bias, rp, (int) n_embd, stream); break;
+            case 8: launch_wsum_conv_mt<8>(ep, e->nb[1], e->nb[2], wp, w->nb[1], w->nb[2], n_used, (float *) sum->data, r.args, (const float *) cw->data, (int) cw->nb[1], (float *) out->data, dst_nb1, scale, bias, rp, (int) n_embd, stream); break;
             default: return false;
         }
         CUDA_CHECK(cudaGetLastError());
