@@ -87,7 +87,8 @@ def main():
         sc = tby.get(t.name[:-len('.weight')] + '.scale')
         svec = np.asarray(sc.data, dtype=np.float32).reshape(-1) if sc is not None else None
         ship = np.asarray(t.data)
-        truth = np.asarray(tt.data)
+        truth = np.asarray(tt.data).view(np.uint16)                     # gguf-py hands BF16 out as raw bytes
+        assert truth.shape[-1] == K, (t.name, truth.shape)
         slab_b = (K // 128) * unit_bytes(k)
         for e in experts:
             r0 = ((e * 37) % (M // 16 - a.rows // 16 + 1)) * 16          # 16-aligned, varies per expert

@@ -279,7 +279,8 @@ static bool run_cut(const cut & ct, int n_threads, const std::string & sidecar, 
             const size_t off = (size_t) sl * 16 * ct.K;
             decode_slab_rotated(ct.k, (scale_rule) rule, rule ? pc.data() + sl * cb : pu.data() + sl * ub, ct.K, dec.data() + off);
         }
-        if (memcmp(dec.data(), rule ? rec_c.data() : rec_u.data(), n * sizeof(float)) != 0) { res.pack_ok = false; }
+        const float * rec = rule ? rec_c.data() : rec_u.data();
+        for (size_t i = 0; i < n; ++i) { if (!(dec[i] == rec[i])) { res.pack_ok = false; break; } }   // == : 0 * level may be -0
     }
     for (int sl = 0; sl < nslab; ++sl) {
         aik_dequantize_slab_c(ct.k, rate_mul(ct.k), sb.data() + (size_t) sl * ub, ship.data() + (size_t) sl * 16 * ct.K, ct.K);
