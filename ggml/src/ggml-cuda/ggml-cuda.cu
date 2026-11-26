@@ -17104,10 +17104,14 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             // [HEADTOPK] GGML_CUDA_HEADTOPK=2: fused LM-head matmul + softcap + top-K + sequence scatter.
             // Mode 0 (unset/0) and mode 1 (diagnostic only) leave head_topk_plan inactive.
             ggml_cuda_head_topk_plan head_topk_plan;
-            if (ggml_cuda_head_topk_mode() == 2 && !ggml_cuda_fusion_disabled() &&
+            const bool head_topk_pre = !ggml_cuda_fusion_disabled() &&
                     !should_launch_concurrent_events && stream_ctx.concurrent_events.empty() &&
                     shexp_runs.empty() && autofuse == nullptr && !cuda_ctx->scratch_borrowed &&
-                    cuda_ctx->curr_stream_no == 0) {
+                    cuda_ctx->curr_stream_no == 0;
+            if (ggml_cuda_head_topk_mode() == 2 && !head_topk_pre) {
+                ggml_cuda_head_topk_note("fused not tried on a graph: fusion disabled, concurrent streams, shexp runs, autofuse or borrowed scratch");
+            }
+            if (ggml_cuda_head_topk_mode() == 2 && head_topk_pre) {
                 if (ggml_cuda_head_topk_plan_build(*cuda_ctx, cgraph, head_topk_plan)) {
                     const int cc        = ggml_cuda_info().devices[cuda_ctx->device].cc;
                     const int warp_size = ggml_cuda_info().devices[cuda_ctx->device].warp_size;
@@ -17142,6 +17146,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     }
                     if (!ok) {
                         head_topk_plan.active = false;
+                        ggml_cuda_head_topk_note("fused declined: route, buffer or skip-set check after a fusable plan");
                     }
                 }
             }

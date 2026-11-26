@@ -28,10 +28,14 @@
 #include <climits>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <unordered_map>
 #include <unordered_set>
+#include <mutex>
+#include <set>
+#include <string>
 
 static constexpr int HEAD_TOPK_TILE_COLS     = 256;
 static constexpr int HEAD_TOPK_MAX_ROWS      = 32;
@@ -52,6 +56,15 @@ int ggml_cuda_head_topk_mode() {
 
 int64_t ggml_cuda_head_topk_count() {
     return g_head_topk_fires.load(std::memory_order_relaxed);
+}
+
+void ggml_cuda_head_topk_note(const char * what) {
+    static std::mutex mtx;
+    static std::set<std::string> seen;
+    std::lock_guard<std::mutex> lock(mtx);
+    if (seen.size() < 64 && seen.insert(what).second) {
+        GGML_LOG_INFO("[HEADTOPK] %s\n", what);
+    }
 }
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
@@ -121,7 +134,7 @@ static bool head_topk_nk_l2_evict_first() {
 static bool head_topk_q8tc_mu_enabled() {
     static const bool on = [] {
         const char * e = getenv("GGML_CUDA_Q8TC_MU");
-        return e != nullptr && atoi(e) != 0;
+        return e != nullptr && atoi(e) == 1; // same parse as the stock Q8TC path (q8tc.cu)
     }();
     return on;
 }
@@ -829,10 +842,10 @@ static bool head_topk_mmq_ensure_smem(const int dev, const size_t need_bytes, cu
     if ((done_mask.load(std::memory_order_acquire) & bit) != 0u) {
         return true;
     }
-    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-    if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) {
-        return false;
-    }
+    // cudaFuncSetAttribute is not a stream operation and is legal while the stream captures (the stock MMQ launch raises
+    // the same limit from inside captured graphs via CUDA_SET_SHARED_MEMORY_LIMIT), so a shape first seen during a capture
+    // still fuses.
+    GGML_UNUSED(stream);
     // Request enough dynamic SMEM once per (device, J, fallback) to cover any n_rows <= J.
     const size_t max_for_j = head_topk_mmq_smem_bytes<J>(J);
     const int req = (int) std::min<size_t>(smpbo, max_for_j);
@@ -842,6 +855,7 @@ static bool head_topk_mmq_ensure_smem(const int dev, const size_t need_bytes, cu
     if (cudaFuncSetAttribute(k_head_topk_mmq<J, fallback>,
             cudaFuncAttributeMaxDynamicSharedMemorySize, req) != cudaSuccess) {
         (void) cudaGetLastError();
+        ggml_cuda_head_topk_note("fused declined: MMQ dynamic shared memory attribute refused");
         return false;
     }
     done_mask.fetch_or(bit, std::memory_order_release);
@@ -1852,7 +1866,13 @@ void ggml_cuda_head_topk_execute(
         }
     }
 
-    g_head_topk_fires.fetch_add(1, std::memory_order_relaxed);
+    if (g_head_topk_fires.fetch_add(1, std::memory_order_relaxed) == 0) {
+        static const char * names[] = {"none", "q8a16", "nk_grid", "mmq"};
+        char msg[160];
+        snprintf(msg, sizeof(msg), "fused ran: regime=%s rows=%d cols=%d K=%d seqs=%d",
+            names[(int) plan.regime & 3], plan.n_rows, plan.n_cols, plan.k_max, (int) plan.seqs.size());
+        ggml_cuda_head_topk_note(msg);
+    }
 }
 
 bool ggml_cuda_head_topk_direct(

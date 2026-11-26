@@ -57,6 +57,8 @@ static inline ggml_backend_buffer_t ggml_cuda_head_topk_buffer(const ggml_tensor
 // 0 = off, 1 = diagnostic report only, 2 = fused kernel + report
 int     ggml_cuda_head_topk_mode();
 int64_t ggml_cuda_head_topk_count();
+// GGML_CUDA_HEADTOPK=2 only: log "[HEADTOPK] <what>" once per distinct message (engagement / decline proof in server logs)
+void    ggml_cuda_head_topk_note(const char * what);
 
 // Build a fused execution plan for cgraph on ctx. Returns false (plan.active == false) if any guard fails,
 // including cross-split readers of L/tail/chain via cgraph->use_counts.

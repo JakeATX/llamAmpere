@@ -30363,7 +30363,10 @@ static int run_head_topk_fused_check() {
         ggml_free(ctx_w);
     }
 
-    // 2. Explicit tie-break across 256-col tiles + exact -0.0f vs +0.0f ranking & sign-bit preservation
+    // 2. Explicit tie-break across 256-col tiles + zero logits from -0.0f / +0.0f scaled rows (ranked by column).
+    // These rows do NOT produce a -0.0f logit: every head path starts its accumulator at +0, so a zero dot product sums to
+    // +0 whatever the sign of the scale. The key's -0 == +0 rule is therefore not exercised here (it cannot arise from
+    // this head); only cross-tile ties and zero-valued ties are.
     {
         const int64_t M = 20496, n_cols = 20485, K_dim = 256;
         const int T = 4, k_top = 20;
@@ -30400,7 +30403,7 @@ static int run_head_topk_fused_check() {
             int8_t * qs = (int8_t *) (bp + sizeof(d_neg));
             qs[0] = 4;
         }
-        // Plant exact ties across 256-col tiles (lower column must win) and exact -0.0f / +0.0f rows.
+        // Plant exact ties across 256-col tiles (lower column must win) and zero-logit rows with -0.0f / +0.0f scales.
         const int tie_cols[8]  = { 19, 256 + 19, 512 + 19, 1024 + 19, 4096 + 19, 8192 + 19, 16384 + 19, 20480 };
         const int zero_cols[6] = { 7, 260, 520, 4100, 12000, 20484 };
         for (int c : tie_cols) {
@@ -30453,10 +30456,10 @@ static int run_head_topk_fused_check() {
         }
         if (st_l != GGML_STATUS_SUCCESS || !ok_t1 || !exact || !order_ok) {
             ++fails;
-            printf("HEAD_TOPK_FUSED(ties_and_negzero    ): FAIL st=%d ok=%d exact=%d order=%d\n",
+            printf("HEAD_TOPK_FUSED(ties_and_zeros      ): FAIL st=%d ok=%d exact=%d order=%d\n",
                    (int) st_l, ok_t1, exact, order_ok);
         } else {
-            printf("HEAD_TOPK_FUSED(ties_and_negzero    ): OK (ties + -0.0f bit-exact)\n");
+            printf("HEAD_TOPK_FUSED(ties_and_zeros      ): OK (cross-tile ties + zero-logit ties bit-exact)\n");
         }
 
         ggml_backend_buffer_free(buf);
