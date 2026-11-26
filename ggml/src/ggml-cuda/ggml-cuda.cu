@@ -24,6 +24,7 @@ static void ggml_cuda_q8p_to_blocks(const ggml_tensor * t) {
 #include "ggml-cuda/moe-cache.cuh"
 #include "ggml-cuda/moe-cpu-split.h"
 #include "ggml-cuda/head-topk.h"
+#include "ggml-cuda/head-topk.cuh"
 #include "ggml-cuda/acc.cuh"
 #include "ggml-cuda/add-id.cuh"
 #include "ggml-cuda/arange.cuh"
@@ -17100,6 +17101,51 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             ggml_cuda_autofuse_plan * autofuse = ggml_cuda_autofuse_enabled() && !ggml_cuda_fusion_disabled() && stream_ctx.concurrent_events.empty() ?
                 ggml_cuda_autofuse_prepare(*cuda_ctx, cgraph) : nullptr;
 
+            // [HEADTOPK] GGML_CUDA_HEADTOPK=2: fused LM-head matmul + softcap + top-K + sequence scatter.
+            // Mode 0 (unset/0) and mode 1 (diagnostic only) leave head_topk_plan inactive.
+            ggml_cuda_head_topk_plan head_topk_plan;
+            if (ggml_cuda_head_topk_mode() == 2 && !ggml_cuda_fusion_disabled() &&
+                    !should_launch_concurrent_events && stream_ctx.concurrent_events.empty() &&
+                    shexp_runs.empty() && autofuse == nullptr && !cuda_ctx->scratch_borrowed &&
+                    cuda_ctx->curr_stream_no == 0) {
+                if (ggml_cuda_head_topk_plan_build(*cuda_ctx, cgraph, head_topk_plan)) {
+                    const int cc        = ggml_cuda_info().devices[cuda_ctx->device].cc;
+                    const int warp_size = ggml_cuda_info().devices[cuda_ctx->device].warp_size;
+                    const ggml_tensor * head_node = cgraph->nodes[head_topk_plan.head_idx];
+                    const ggml_cuda_mm_route route = ggml_cuda_mul_mat_route(
+                        head_topk_plan.w, head_topk_plan.h, head_node, cc, warp_size);
+                    const bool route_ok =
+                        (head_topk_plan.regime == GGML_CUDA_HEAD_TOPK_MMQ && route == GGML_CUDA_MM_ROUTE_MMQ) ||
+                        ((head_topk_plan.regime == GGML_CUDA_HEAD_TOPK_Q8A16 || head_topk_plan.regime == GGML_CUDA_HEAD_TOPK_NK_GRID) &&
+                         route == GGML_CUDA_MM_ROUTE_MMVQ);
+                    const auto is_cuda_t = [](const ggml_tensor * t) -> bool {
+                        const ggml_backend_buffer_t buf = ggml_cuda_head_topk_buffer(t);
+                        return buf != nullptr && buf->buft != nullptr && ggml_backend_buft_is_cuda(buf->buft);
+                    };
+                    bool ok = route_ok && !ggml_cuda_mmq_few_takes(head_topk_plan.w, head_topk_plan.h, head_node, cc) &&
+                        is_cuda_t(head_topk_plan.w) && is_cuda_t(head_topk_plan.h);
+                    for (const auto & seq : head_topk_plan.seqs) {
+                        ok = ok &&
+                            is_cuda_t(seq.dst_ids) &&
+                            is_cuda_t(seq.dst_vals) &&
+                            (seq.rows == nullptr || is_cuda_t(seq.rows));
+                    }
+                    for (int k = head_topk_plan.head_idx; ok && k <= head_topk_plan.last_idx; ++k) {
+                        if (k == head_topk_plan.head_idx || head_topk_plan.skip[k]) {
+                            if ((!lid_gather_skip.empty() && lid_gather_skip[k]) ||
+                                    (!gdn_state_read_skip.empty() && gdn_state_read_skip[k]) ||
+                                    (!gdn_direct_skip.empty() && gdn_direct_skip[k]) ||
+                                    (!conv_ring_skip.empty() && conv_ring_skip[k])) {
+                                ok = false;
+                            }
+                        }
+                    }
+                    if (!ok) {
+                        head_topk_plan.active = false;
+                    }
+                }
+            }
+
             static thread_local ggml_cuda_op_times op_times_state;
             ggml_cuda_op_times * op_times = !use_cuda_graph && ggml_cuda_op_times::min_ms() > 0.0f ? &op_times_state : nullptr;
             cudaStream_t op_times_stream = cuda_ctx->stream(cuda_ctx->device, 0);
@@ -17204,6 +17250,18 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 } else if (shexp_next < shexp_runs.size()) {
                     fusion_graph.n_nodes = shexp_runs[shexp_next].begin;
                 }
+                if (head_topk_plan.active) {
+                    if (i < head_topk_plan.head_idx) {
+                        fusion_graph.n_nodes = std::min(fusion_graph.n_nodes, head_topk_plan.head_idx);
+                    } else if (i > head_topk_plan.head_idx && i < head_topk_plan.last_idx && !head_topk_plan.skip[i]) {
+                        for (int k = i + 1; k <= head_topk_plan.last_idx; ++k) {
+                            if (head_topk_plan.skip[k]) {
+                                fusion_graph.n_nodes = std::min(fusion_graph.n_nodes, k);
+                                break;
+                            }
+                        }
+                    }
+                }
 
                 if (!q8p_mark.empty() && q8p_mark[i]) {
                     if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
@@ -17243,6 +17301,22 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
                 if (!conv_ring_skip.empty() && conv_ring_skip[i]) {
                     continue;
+                }
+
+                if (head_topk_plan.active) {
+                    if (i == head_topk_plan.head_idx) {
+                        ggml_cuda_head_topk_execute(*cuda_ctx, head_topk_plan);
+                        if (pf_on) {
+                            for (const auto & seq : head_topk_plan.seqs) {
+                                ggml_cuda_prefill_invalidate_ptr(*cuda_ctx, seq.dst_ids->data, ggml_nbytes(seq.dst_ids));
+                                ggml_cuda_prefill_invalidate_ptr(*cuda_ctx, seq.dst_vals->data, ggml_nbytes(seq.dst_vals));
+                            }
+                        }
+                        continue;
+                    }
+                    if (head_topk_plan.skip[i]) {
+                        continue;
+                    }
                 }
 
                 // [INKGLUE PREP] a k / v SET_ROWS the prep launch already wrote
@@ -17509,15 +17583,11 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, ui
 }
 #endif // USE_CUDA_GRAPH
 
-// [HEADTOPK] GGML_CUDA_HEADTOPK=1 (default off): report whether each graph has the LM-head -> top-k shape a fused head
-// kernel would take (head-topk.h). Diagnostic only: there is no fused kernel yet, so the graph runs unchanged. A line is
-// printed when the verdict for a (n_rows, K, verdict) shape is first seen and every GGML_CUDA_HEADTOPK_EVERY graphs.
+// [HEADTOPK] GGML_CUDA_HEADTOPK (default 0 = off): 1 = diagnostic report only (graph runs unchanged),
+// 2 = report + fused LM-head + softcap + top-K + scatter kernel (head-topk.cu).
+// A line is printed when a (n_rows, K, verdict) shape is first seen and every GGML_CUDA_HEADTOPK_EVERY graphs.
 static bool ggml_cuda_head_topk_on() {
-    static const bool on = [] {
-        const char * e = getenv("GGML_CUDA_HEADTOPK");
-        return e != nullptr && atoi(e) != 0;
-    }();
-    return on;
+    return ggml_cuda_head_topk_mode() != 0;
 }
 
 static void ggml_cuda_head_topk_report(const ggml_cgraph * cgraph) {
@@ -19626,6 +19696,9 @@ int64_t ggml_backend_cuda_fusion_count(ggml_backend_t backend, const char * name
     if (strcmp(name, "ink_kvstore") == 0) {
         return g_fuse_kvstore_count.load();
     }
+    if (strcmp(name, "head_topk") == 0) {
+        return ggml_cuda_head_topk_count();
+    }
     return -1;
 }
 
@@ -19843,6 +19916,25 @@ static bool ggml_backend_cuda_nk_dense_tc_group_run(
         return ggml_cuda_nk_dense_tc_group(*ctx, dsts, n, false, true);
     }
     return ggml_cuda_q8a16_group(*ctx, dsts, n, false);
+}
+
+// test-backend-ops helper for GGML_TEST_HEAD_TOPK_FUSED=1 (direct head_topk_fused Phase 1 + Phase 2)
+static bool ggml_backend_cuda_head_topk_run(
+        ggml_backend_t      backend,
+        const ggml_tensor * w,
+        const ggml_tensor * h,
+        float               softcap,
+        float               inv_softcap,
+        int                 n_cols,
+        int                 k_max,
+        ggml_tensor       * ids_out,
+        ggml_tensor       * vals_out) {
+    if (!backend || !ggml_backend_is_cuda(backend)) {
+        return false;
+    }
+    auto * ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(ctx->device);
+    return ggml_cuda_head_topk_direct(*ctx, w, h, softcap, inv_softcap, n_cols, k_max, ids_out, vals_out);
 }
 
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
@@ -20245,6 +20337,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_nk_dense_tc_group_run") == 0) {
         return (void *)ggml_backend_cuda_nk_dense_tc_group_run;
+    }
+    if (strcmp(name, "ggml_backend_cuda_head_topk_run") == 0) {
+        return (void *)ggml_backend_cuda_head_topk_run;
     }
     if (strcmp(name, "ggml_backend_cuda_nk_pf_mm_run") == 0) {
         return (void *) +[](ggml_backend_t backend,
