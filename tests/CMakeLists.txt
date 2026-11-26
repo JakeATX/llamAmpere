@@ -338,6 +338,12 @@ llama_build_and_test(test-speculative-rejection-sampling.cpp ARGS
     -m "${SPEC_TARGET_DIR}/llama-dense.gguf")
 set_tests_properties(test-speculative-rejection-sampling PROPERTIES FIXTURES_REQUIRED speculative-model)
 
+# TREE1SEQ decline paths on a real decode (CPU) with the same dummy llama model
+llama_build_and_test(test-spec-tree1seq-decode.cpp ARGS
+    -m "${SPEC_TARGET_DIR}/llama-dense.gguf")
+set_tests_properties(test-spec-tree1seq-decode PROPERTIES FIXTURES_REQUIRED speculative-model)
+add_dependencies(test-spec-tree1seq-decode test-llama-archs)
+
 # Test context state handling across all architectures, using the generated dummy models
 llama_test(
     test-llama-context

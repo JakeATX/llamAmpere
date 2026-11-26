@@ -19,6 +19,7 @@
 #include <fstream>
 #include <limits>
 #include <map>
+#include <string>
 #include <stdexcept>
 #include <unordered_map>
 #include <memory>
@@ -2279,6 +2280,7 @@ llama_memory_context_ptr llama_kv_cache::init_batch(
         if (sinfos.empty()) {
             break;
         }
+        tree1seq_plan(ubatches, sinfos); // TREE1SEQ: no-op unless llama_tree1seq_set armed a tree
 
         const size_t n_ub_diag = ubatches.size();
         auto ctx_ret = std::make_unique<llama_kv_cache_context>(
@@ -8535,42 +8537,147 @@ bool llama_kv_cache::tree1seq_arm(llama_seq_id seq, const int32_t * parent, int3
         t.depth[c] = t.depth[p] + 1;
         t.anc[c]   = t.anc[p] | (uint64_t(1) << c);
     }
+    while (t.n_chain < n_cols && parent[t.n_chain] == t.n_chain - 1) {
+        t.n_chain++;
+    }
     t.armed = true;
     tree1[seq] = std::move(t);
     return true;
 }
 
-void llama_kv_cache::tree1seq_record(const slot_info & sinfo, const llama_ubatch & ubatch) {
-    for (auto & [seq, t] : tree1) {
-        t.mask_live = false;
+// one log line per reason and process: a declined tree falls back to its chain, which is a normal (slower) round
+static void tree1seq_decline_note(const char * why) {
+    static std::mutex mtx;
+    static std::vector<std::string> seen;
+    std::lock_guard<std::mutex> lock(mtx);
+    if (std::find(seen.begin(), seen.end(), why) == seen.end()) {
+        seen.emplace_back(why);
+        LLAMA_LOG_WARN("[TREE1SEQ] declined: %s\n", why);
+    }
+}
+
+// llama_decode entry (before any split): the tree is the LAST n_cols rows of seq in the batch, each in seq only, at
+// column 0's position + depth. A batch that breaks that drops the arm (the plain decode then takes or refuses it).
+void llama_kv_cache::tree1seq_check_batch(const llama_batch & batch) {
+    for (auto it = tree1.begin(); it != tree1.end(); ) {
+        tree1seq_state & t = it->second;
         if (!t.armed) {
+            ++it;
             continue;
         }
+        const llama_seq_id seq = it->first;
         std::vector<int32_t> rows;
-        for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
-            if (ubatch.n_seq_id[i] >= 1 && ubatch.seq_id[i][0] == seq) {
-                rows.push_back((int32_t) i);
+        for (int32_t i = 0; i < batch.n_tokens; ++i) {
+            for (int32_t k = 0; k < batch.n_seq_id[i]; ++k) {
+                if (batch.seq_id[i][k] == seq) {
+                    rows.push_back(i);
+                    break;
+                }
             }
         }
         if (rows.empty()) {
-            continue; // the tree is in a later ubatch
+            ++it;
+            continue; // the tree is in a later decode
         }
         const int32_t n = (int32_t) t.parent.size();
-        GGML_ASSERT((int32_t) rows.size() >= n && "TREE1SEQ: the tree columns must be in one ubatch (n_ubatch too small)");
-        GGML_ASSERT(sinfo.n_stream() == 1);
-        t.col_ub.assign(rows.end() - n, rows.end());
-        t.cell0 = sinfo.idxs[0][t.col_ub[0]];
-        t.pos0  = ubatch.pos[t.col_ub[0]];
+        const char * why = nullptr;
+        if ((int32_t) rows.size() < n) {
+            why = "split (the tree spans llama_decode calls)";
+        } else {
+            const int32_t   r0   = (int32_t) rows.size() - n;
+            const llama_pos pos0 = batch.pos[rows[r0]];
+            for (int32_t c = 0; c < n && why == nullptr; ++c) {
+                const int32_t i = rows[r0 + c];
+                if (batch.n_seq_id[i] != 1) {
+                    why = "a tree row is in more than one sequence";
+                } else if (batch.pos[i] != pos0 + t.depth[c]) {
+                    why = "a column's position is not column 0's + its depth";
+                }
+            }
+        }
+        if (why) {
+            tree1seq_decline_note(why);
+            it = tree1.erase(it);
+            continue;
+        }
+        ++it;
+    }
+}
+
+// init_batch, after prepare placed every ubatch: map each column to its ubatch row and cell. A tree split across
+// ubatches or on non-consecutive cells is declined: the mask still hides every non-ancestor column from each row
+// (so the chain rows are exact), and commit then takes a chain prefix only (no K/V row moves).
+void llama_kv_cache::tree1seq_plan(const std::vector<llama_ubatch> & ubatches, const slot_info_vec_t & sinfos) {
+    for (auto it = tree1.begin(); it != tree1.end(); ) {
+        tree1seq_state & t = it->second;
+        t.planned = false;
+        if (!t.armed) {
+            ++it;
+            continue;
+        }
+        const llama_seq_id seq = it->first;
+        std::vector<std::pair<size_t, int32_t>> rows; // (ubatch, row)
+        for (size_t u = 0; u < ubatches.size(); ++u) {
+            for (uint32_t i = 0; i < ubatches[u].n_tokens; ++i) {
+                if (ubatches[u].n_seq_id[i] == 1 && ubatches[u].seq_id[i][0] == seq) {
+                    rows.emplace_back(u, (int32_t) i);
+                }
+            }
+        }
+        if (rows.empty()) {
+            ++it;
+            continue;
+        }
+        const int32_t n = (int32_t) t.parent.size();
+        if ((int32_t) rows.size() < n || sinfos.size() != ubatches.size()) {
+            tree1seq_decline_note("split (the tree is not in this decode)");
+            it = tree1.erase(it); // unreachable after tree1seq_check_batch
+            continue;
+        }
+        t.col_ub.assign(n, 0);
+        t.col_ubpos.assign(n, nullptr);
+        t.col_cell.assign(n, 0);
+        const size_t r0 = rows.size() - n;
         for (int32_t c = 0; c < n; ++c) {
-            const int32_t i = t.col_ub[c];
-            GGML_ASSERT(ubatch.n_seq_id[i] == 1 && "TREE1SEQ: a tree row belongs to its sequence only");
-            GGML_ASSERT(sinfo.idxs[0][i] == t.cell0 + (uint32_t) c && "TREE1SEQ: tree columns need consecutive cells");
-            GGML_ASSERT(ubatch.pos[i] == t.pos0 + t.depth[c] && "TREE1SEQ: a column's position is column 0's + its depth");
+            const auto [u, i] = rows[r0 + c];
+            t.col_ub[c]    = i;
+            t.col_ubpos[c] = ubatches[u].pos;
+            t.col_cell[c]  = sinfos[u].idxs[0][i];
+        }
+        t.cell0    = t.col_cell[0];
+        t.pos0     = ubatches[rows[r0].first].pos[rows[r0].second];
+        t.declined = nullptr;
+        for (int32_t c = 1; c < n && t.declined == nullptr; ++c) {
+            if (t.col_ubpos[c] != t.col_ubpos[0]) {
+                t.declined = "split (the tree columns span ubatches: n_ubatch too small or other rows before it)";
+            } else if (t.col_cell[c] != t.cell0 + (uint32_t) c) {
+                t.declined = "non-consecutive KV cells for the tree columns (fragmented cache)";
+            }
+        }
+        if (t.declined) {
+            tree1seq_decline_note(t.declined);
+        }
+        t.planned = true;
+        ++it;
+    }
+}
+
+void llama_kv_cache::tree1seq_record(const slot_info & sinfo, const llama_ubatch & ubatch) {
+    GGML_UNUSED(sinfo); // tree1seq_plan mapped the cells of every ubatch
+    for (auto & [seq, t] : tree1) {
+        t.mask_live = false;
+        if (!t.armed || !t.planned) {
+            continue;
+        }
+        if (std::find(t.col_ubpos.begin(), t.col_ubpos.end(), ubatch.pos) == t.col_ubpos.end()) {
+            continue; // the tree is in a later ubatch
         }
         t.ub_pos    = ubatch.pos;
-        t.armed     = false;
-        t.recorded  = true;
         t.mask_live = true;
+        if (ubatch.pos == t.col_ubpos.back()) {
+            t.armed    = false;
+            t.recorded = true;
+        }
     }
 }
 
@@ -8593,9 +8700,12 @@ void llama_kv_cache::tree1seq_patch_mask(ggml_tensor * dst, const llama_ubatch *
         }
         const int32_t n = (int32_t) t.parent.size();
         for (int32_t ci = 0; ci < n; ++ci) {
+            if (t.col_ubpos[ci] != ubatch->pos) {
+                continue; // a column of another ubatch (declined split)
+            }
             char * row = (char *) dst->data + (size_t) t.col_ub[ci] * dst->nb[1];
             for (int32_t cj = 1; cj < n; ++cj) {
-                const int64_t cell = (int64_t) t.cell0 + cj;
+                const int64_t cell = (int64_t) t.col_cell[cj];
                 if ((t.anc[ci] >> cj & 1) || cell >= n_kv) {
                     continue;
                 }
@@ -8624,6 +8734,25 @@ bool llama_kv_cache::tree1seq_commit(llama_seq_id seq, const int32_t * path_cols
         }
     }
     auto & cells = v_cells[0];
+
+    if (t.declined) {
+        // declined tree: the chain columns already sit at their positions; free every column past the kept prefix.
+        // Only a chain prefix is exact here: a branch path is refused, and the tree cells are freed all the same
+        // (the caller drops those positions and decodes them again).
+        bool chain = n <= t.n_chain;
+        for (int32_t d = 0; d < n && chain; ++d) {
+            chain = path_cols[d] == d;
+        }
+        const int32_t keep = chain ? n : 1;
+        for (int32_t c = keep; c < n_cols; ++c) {
+            const uint32_t i = t.col_cell[c];
+            if (!cells.is_empty(i) && cells.seq_has(i, seq)) {
+                cells.rm(i);
+                v_heads[0] = std::min<uint32_t>(v_heads[0], i);
+            }
+        }
+        return chain;
+    }
 
     // K/V rows: depth d takes column path_cols[d] (>= d, rising along the path: in-place safe in increasing d)
     std::vector<uint8_t> buf;
@@ -8670,4 +8799,12 @@ bool llama_kv_cache::tree1seq_commit(llama_seq_id seq, const int32_t * path_cols
 bool llama_tree1seq_armed(const llama_memory_i * mem, llama_seq_id seq) {
     const auto * kv = dynamic_cast<const llama_kv_cache *>(mem);
     return kv != nullptr && kv->tree1seq_armed(seq);
+}
+
+void llama_tree1seq_check_batch(const llama_memory_i * mem, const llama_batch & batch) {
+    // the memory module is the context's (non-const) one; the batch allocator only holds a const view of it
+    auto * kv = const_cast<llama_kv_cache *>(dynamic_cast<const llama_kv_cache *>(mem));
+    if (kv != nullptr) {
+        kv->tree1seq_check_batch(batch);
+    }
 }

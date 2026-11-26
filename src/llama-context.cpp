@@ -13886,12 +13886,24 @@ const char * llama_tree1seq_unsupported(llama_context * ctx) {
     if (kv == nullptr) {
         return "the memory is not a plain KV cache (recurrent/hybrid layers need the tree recurrence kernel; iSWA not handled)";
     }
+    if (ctx->get_cparams().fused_kv_rows) {
+        return "kv_rows (LLAMA_KV_ROWS=1: the KQ mask holds selected rows, not cells)";
+    }
     return kv->tree1seq_unsupported();
 }
 
 bool llama_tree1seq_set(llama_context * ctx, llama_seq_id seq, const int32_t * parent, int32_t n_cols) {
     auto * kv = ctx ? dynamic_cast<llama_kv_cache *>(ctx->get_memory()) : nullptr;
+    if (kv != nullptr && ctx->get_cparams().fused_kv_rows) {
+        kv->tree1seq_arm(seq, nullptr, 0); // drops an earlier arm
+        return false;
+    }
     return kv != nullptr && kv->tree1seq_arm(seq, parent, n_cols);
+}
+
+const char * llama_tree1seq_declined(llama_context * ctx, llama_seq_id seq) {
+    auto * kv = ctx ? dynamic_cast<llama_kv_cache *>(ctx->get_memory()) : nullptr;
+    return kv != nullptr ? kv->tree1seq_declined(seq) : nullptr;
 }
 
 bool llama_tree1seq_commit(llama_context * ctx, llama_seq_id seq, const int32_t * path_cols, int32_t n) {

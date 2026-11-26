@@ -1524,7 +1524,18 @@ struct server_slot {
             }
             spec_tree.clear();
         }
+        if (spec_tree1_b0 >= 0) {
+            // TREE1SEQ: a round dropped before its commit: free the extra columns (decoded or not), keep the chain
+            std::vector<int32_t> chain = { 0 };
+            while (chain.size() < spec_tree1.size() && spec_tree1.parent[chain.size()] == (int32_t) chain.size() - 1) {
+                chain.push_back((int32_t) chain.size());
+            }
+            if (!llama_tree1seq_commit(ctx_tgt, id, chain.data(), (int32_t) chain.size())) {
+                llama_tree1seq_set(ctx_tgt, id, nullptr, 0);
+            }
+        }
         spec_tree1 = common_tree1seq();
+        spec_tree1_b0 = -1;
         spec_tree1_cols.clear();
         if (common_spec_tree_paths() > 0) {
             spec_replay_prefix.clear();
@@ -1797,6 +1808,15 @@ struct server_slot {
 
             // TREE1SEQ: the tree's extra columns follow the chain (columns 0..L) in the slot's own sequence at
             // position anchor + depth; the library masks every node to its ancestors
+            // (armed first: a refused arm verifies the chain alone, with no extra column in the batch)
+            if (spec_tree1.size() > spec_draft.size() + 1 &&
+                    !llama_tree1seq_set(ctx_tgt, id, spec_tree1.parent.data(), (int32_t) spec_tree1.size())) {
+                static std::atomic<bool> warned{false};
+                if (!warned.exchange(true)) {
+                    SLT_WRN(*this, "%s", "[TREE1SEQ] declined: the context refused the tree, verifying the chain\n");
+                }
+                spec_tree1 = common_tree1seq();
+            }
             if (spec_tree1.size() > spec_draft.size() + 1) {
                 const int32_t b0 = spec_i_batch[0];
                 spec_tree1_b0 = b0;
@@ -1804,7 +1824,6 @@ struct server_slot {
                     add_ok &= batch.add(id, spec_tree1.tok[c], spec_tree_pos0 + spec_tree1.depth[c], true, false);
                     batch.tokens.back().tree_hidden = true;
                 }
-                GGML_ASSERT(llama_tree1seq_set(ctx_tgt, id, spec_tree1.parent.data(), (int32_t) spec_tree1.size()));
             }
             for (auto & p : spec_tree) {
                 llama_pos pos = tree_pos_pre;
@@ -6991,7 +7010,7 @@ private:
         int32_t n_batch = llama_n_batch(ctx_tgt);
         t_decode_pass = 0;
         for (int32_t off = 0; off < batch.size(); off = off_next) {
-            const int32_t n_tokens = std::min(n_batch, batch.size() - off);
+            const int32_t n_tokens = tree1seq_view_len(off, std::min(n_batch, batch.size() - off));
             try {
                 scoped_timer t(t_decode, n_decode);
                 // TODO @ngxson : maybe handle n_batch == 1 here instead of inside decode()
@@ -9516,7 +9535,9 @@ private:
                     if (spec_tree1seq) {
                         // TREE1SEQ: exact sample-and-walk from the chain's node at depth n0, whose target draw x
                         // the chain walk already committed: follow the child holding each draw, sample at its row
-                        if (slot.spec_tree1_b0 >= 0 && !replayed_verify && synth_probs.empty() && !slot.spec_is_replay &&
+                        // a declined tree (split over ubatches, fragmented cells) has exact chain rows only
+                        if (slot.spec_tree1_b0 >= 0 && llama_tree1seq_declined(slot.ctx_tgt, slot.id) == nullptr &&
+                                !replayed_verify && synth_probs.empty() && !slot.spec_is_replay &&
                                 n0 < n_draft && x != slot.spec_draft[n0] && !llama_vocab_is_eog(vocab, x) && !is_stop(x, before) &&
                                 llama_get_sampled_token_ith(slot.ctx_tgt, spec_i_batch[0]) == LLAMA_TOKEN_NULL) {
                             llama_tokens pre = before;
@@ -9765,7 +9786,14 @@ private:
                     keep.insert(keep.end(), slot.spec_tree1_cols.begin(), slot.spec_tree1_cols.end());
                 }
                 if (!llama_tree1seq_commit(ctx_tgt, slot.id, keep.data(), (int32_t) keep.size())) {
-                    GGML_ABORT("[TREE1SEQ] compaction of the accepted path failed (slot %d)\n", slot.id);
+                    // not reached (a declined tree is walked as its chain): keep the sampled token only, drop the
+                    // rest of the round from the cache, and let the next round decode from there
+                    SLT_ERR(slot, "[TREE1SEQ] compaction of the accepted path failed, keeping the first token (n_accepted = %zu)\n", n_accepted);
+                    llama_memory_seq_rm(llama_get_memory(ctx_tgt), slot.id, slot.spec_tree_pos0 + 1, -1);
+                    ids.resize(1);
+                    pre_sample_probs.resize(std::min<size_t>(pre_sample_probs.size(), 1));
+                    n_accepted = 0;
+                    tree_k     = -1;
                 }
                 if (tree_k >= 0) {
                     if (!spec_tree1seq_commit_dft(slot, n_accepted + 1)) {
@@ -9921,7 +9949,13 @@ private:
         if (tree.size() <= draft.size() + 1) {
             return; // no extra column fits
         }
-        GGML_ASSERT(common_tree1seq_valid(tree, draft.size()));
+        if (!common_tree1seq_valid(tree, draft.size())) {
+            static std::atomic<bool> warned{false};
+            if (!warned.exchange(true)) {
+                SLT_WRN(slot, "%s", "[TREE1SEQ] declined: the built tree breaks the column layout, verifying the chain\n");
+            }
+            return;
+        }
         if (slot.spec_tree_rounds == 0) {
             size_t n_full = 0;
             for (const auto & t : paths) {
@@ -9932,6 +9966,30 @@ private:
         }
         slot.spec_tree1 = std::move(tree);
         slot.spec_tree_rounds += 1;
+    }
+
+    // TREE1SEQ: a view never cuts through a slot's tree (the library takes a tree from one llama_decode only): end the
+    // view before the tree, or stretch it over the tree that starts it (a tree has at most n_ubatch <= n_batch rows,
+    // so the stretch only undoes a retry's halved n_batch)
+    int32_t tree1seq_view_len(int32_t off, int32_t n) const {
+        if (!spec_tree1seq) {
+            return n;
+        }
+        for (bool moved = true; moved; ) {
+            moved = false;
+            for (const auto & slot : slots) {
+                if (slot.spec_tree1_b0 < 0 || slot.spec_tree1.size() == 0) {
+                    continue;
+                }
+                const int32_t b0 = slot.spec_tree1_b0;
+                const int32_t b1 = std::min<int32_t>(b0 + (int32_t) slot.spec_tree1.size(), batch.size());
+                if (b0 < off + n && b1 > off + n) {
+                    n     = b0 > off ? b0 - off : b1 - off;
+                    moved = true;
+                }
+            }
+        }
+        return n;
     }
 
     // TREE1SEQ: the drafter takes the target features of the branch the walk took (columns spec_tree1_cols, depths

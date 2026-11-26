@@ -479,6 +479,12 @@ bool llama_batch_allocr::init(
         }
     }
 
+    // TREE1SEQ: an armed tree whose batch breaks the layout is dropped here (one "[TREE1SEQ] declined" line), so the
+    // decreasing-positions check below refuses such a batch cleanly instead of a later assert
+    if (mem) {
+        llama_tree1seq_check_batch(mem, batch);
+    }
+
     // disallow partial sequence sub-sets:
     //
     // invalid:          x

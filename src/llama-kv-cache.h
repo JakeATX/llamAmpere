@@ -430,9 +430,16 @@ public:
     // first pre-order, positions = column 0's + depth); record (after the real apply_ubatch) maps the columns to their
     // cells; patch clears, in every tree row of the KQ mask, the tree cells that are not that node's ancestors; commit
     // moves the accepted path's K/V rows to the cells of depths 1..k and frees every other tree cell.
+    // Decline (never an assert): check_batch drops an arm whose batch breaks the layout (llama_decode then refuses
+    // the batch only if its positions fall); plan (init_batch, all ubatches placed) declines a tree split across
+    // ubatches or on non-consecutive cells: the mask still hides the non-ancestors (the chain columns are exact) and
+    // commit keeps a chain prefix only (llama_tree1seq_declined tells the caller to walk the chain).
     const char * tree1seq_unsupported() const; // nullptr = supported
     bool tree1seq_arm(llama_seq_id seq, const int32_t * parent, int32_t n_cols);
     bool tree1seq_armed(llama_seq_id seq) const { auto it = tree1.find(seq); return it != tree1.end() && it->second.armed; }
+    const char * tree1seq_declined(llama_seq_id seq) const { auto it = tree1.find(seq); return it == tree1.end() ? nullptr : it->second.declined; }
+    void tree1seq_check_batch(const llama_batch & batch);
+    void tree1seq_plan(const std::vector<llama_ubatch> & ubatches, const slot_info_vec_t & sinfos);
     void tree1seq_record(const slot_info & sinfo, const llama_ubatch & ubatch);
     bool tree1seq_live(const llama_ubatch * ubatch) const;
     void tree1seq_patch_mask(ggml_tensor * dst, const llama_ubatch * ubatch) const;
@@ -746,10 +753,15 @@ private:
         bool armed     = false; // set by tree1seq_arm, consumed by the ubatch that holds the tree
         bool recorded  = false; // the columns' cells are known (until tree1seq_commit or the next arm)
         bool mask_live = false; // the recorded ubatch is the current one (its KQ mask gets the ancestor bits)
+        bool planned   = false; // tree1seq_plan placed the columns (col_*)
+        const char * declined = nullptr; // why the tree fell back to its chain (columns 0..n_chain-1)
+        int32_t n_chain = 1;
         std::vector<int32_t>  parent;
         std::vector<int32_t>  depth;
         std::vector<uint64_t> anc;
         std::vector<int32_t>  col_ub;          // ubatch row of each column
+        std::vector<const llama_pos *> col_ubpos; // the ubatch of each column (its pos array)
+        std::vector<uint32_t> col_cell;        // cell of each column
         uint32_t              cell0 = 0;       // cell of column 0; column c is cell cell0 + c
         llama_pos             pos0  = -1;      // position of column 0
         const llama_pos *     ub_pos = nullptr; // identifies the recorded ubatch
@@ -1047,3 +1059,5 @@ private:
 
 // TREE1SEQ: the next ubatch of seq carries an armed tree (its positions repeat and fall back by design)
 bool llama_tree1seq_armed(const llama_memory_i * mem, llama_seq_id seq);
+// TREE1SEQ: drop the arms whose batch breaks the tree layout (see llama_kv_cache::tree1seq_check_batch)
+void llama_tree1seq_check_batch(const llama_memory_i * mem, const llama_batch & batch);
