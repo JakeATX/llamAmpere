@@ -56,13 +56,15 @@ static __device__ __forceinline__ void kvconv_body(const kvconv_unit & u, const 
         if (k < u.args.n_win) {
             const ggml_cuda_conv_ring_window & win = u.args.win[k];
             const int64_t row = win.rows != nullptr ? (int64_t) win.rows[s] : (int64_t) s;
-            float * out = win.dst + row * win.row_stride + c * n_keep;
+            float * out = win.dst + row * win.row_stride + c * win.ch_stride;
 #pragma unroll
             for (int q = 0; q <= n_t; ++q) {
                 if (q == win.s_idx) {
 #pragma unroll
-                    for (int j = 0; j < n_keep; ++j) {
-                        out[j] = x[q + j];
+                    for (int j = 0; j < n_col - q; ++j) {
+                        if (j < win.n_cols) {
+                            out[j] = x[q + j];
+                        }
                     }
                 }
             }

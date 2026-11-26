@@ -401,6 +401,15 @@ public:
     ggml_tensor * s_copy_all = nullptr; // I32 [n_rs, n_layer]
     ggml_tensor * r_rows_all = nullptr;
 
+    // [CONVSPAN] single-plane wide conv-state span (LLAMA_INKLING2_CONV_SPAN=1, Inkling 2):
+    // per-lane column offset [n_seqs] in [0, n_rs_seq]. Values are data, not graph topology, so
+    // graphs stay reusable across every rollback count 0..Kw-1. rs_col_off_dev is duplicated once
+    // on the compute backend so every layer's broadcast view stays on device.
+    bool          conv_span       = false;
+    ggml_tensor * rs_col_off      = nullptr; // I32 [n_seqs], host input
+    ggml_tensor * rs_col_off_dev  = nullptr; // I32 [n_seqs], device copy (created once per graph)
+    ggml_tensor * rs_col_off_view = nullptr; // I32 [1, n_channels, n_seqs], cached device view
+
     // fill every rs input (s_copy and the shift or ring tensors) from the memory context; exactly
     // once per ubatch -- both fills consume the pending rollback
     void fill_s_copy(const llama_memory_recurrent_context * m);
@@ -2255,6 +2264,24 @@ struct llm_graph_context {
                 int64_t   n_cols,
                  size_t   offs,
                    bool   slot_cpy = false) const; // slot_cpy: one CPY per rollback slot instead of the SET_ROWS
+
+    // [CONVSPAN] gather n_cols columns per channel at per-sequence column offset inp->rs_col_off
+    // from single-plane wide span state s {n_channels * span_w, mem_size}; returns {n_cols, n_channels, n_seqs}
+    ggml_tensor * build_rs_conv_span(
+            llm_graph_input_rs * inp,
+            ggml_tensor * s,
+                int64_t   n_channels,
+                int64_t   n_cols,
+                int32_t   n_seqs) const;
+
+    // [CONVSPAN] store one contiguous span of (n_cols + Kw - 1) columns per channel of conv_x
+    // {n_cols + n_seq_tokens, channels, n_seqs} into the single-plane wide span state s at channel_offset
+    void build_conv_state_span_store(
+            llm_graph_input_rs * inp,
+            ggml_tensor * s,
+            ggml_tensor * conv_x,
+                int64_t   n_cols,
+                int64_t   channel_offset) const;
 
     ggml_tensor * build_rwkv_token_shift_load(
         llm_graph_input_rs * inp,

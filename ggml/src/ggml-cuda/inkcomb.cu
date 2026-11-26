@@ -55,13 +55,15 @@ static __global__ void k_ink_wsum_conv(const float * __restrict__ e, const int64
         if (k < args.n_win) {
             const ggml_cuda_conv_ring_window & win = args.win[k];
             const int64_t row = win.rows != nullptr ? (int64_t) win.rows[0] : 0;
-            float * o = win.dst + row*win.row_stride + c*n_keep;
+            float * o = win.dst + row*win.row_stride + (int64_t) c*win.ch_stride;
 #pragma unroll
             for (int q = 0; q <= 1; ++q) {
                 if (q == win.s_idx) {
 #pragma unroll
-                    for (int j = 0; j < n_keep; ++j) {
-                        o[j] = x[q + j];
+                    for (int j = 0; j < n_keep + 1 - q; ++j) {
+                        if (j < win.n_cols) {
+                            o[j] = x[q + j];
+                        }
                     }
                 }
             }

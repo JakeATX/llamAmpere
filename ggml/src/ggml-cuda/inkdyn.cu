@@ -25,15 +25,17 @@ static __global__ void k_ink_dyn_conv(const ink_dyn_args args) {
     }
     const int h = c / u.hs;
 
-    // the conv state stores (CPY of concat columns store_col .. store_col + 2), in graph order
+    // the conv state stores (CPY of concat columns store_col .. store_col + store_cols - 1), in graph order
     for (int k = 0; k < u.n_store; ++k) {
-        float * st = u.store[k] + (int64_t) c*3;
+        float * st = u.store[k] + (int64_t) c*u.store_nb1[k];
 #pragma unroll
         for (int q = 0; q <= M; ++q) {
             if (q == u.store_col[k]) {
 #pragma unroll
-                for (int j = 0; j < 3; ++j) {
-                    st[j] = x[q + j];
+                for (int j = 0; j < 3 + M - q; ++j) {
+                    if (j < u.store_cols[k]) {
+                        st[j] = x[q + j];
+                    }
                 }
             }
         }

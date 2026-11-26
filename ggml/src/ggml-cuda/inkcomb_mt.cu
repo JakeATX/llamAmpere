@@ -101,13 +101,15 @@ static __global__ void __launch_bounds__(128) k_ink_wsum_conv_mt(
         if (k < args.n_win) {
             const ggml_cuda_conv_ring_window & win = args.win[k];
             const int64_t row = win.rows != nullptr ? (int64_t) win.rows[0] : 0;
-            float * o = win.dst + row * win.row_stride + (int64_t) c * n_keep;
+            float * o = win.dst + row * win.row_stride + (int64_t) c * win.ch_stride;
 #pragma unroll
             for (int q = 0; q <= N_T; ++q) {
                 if (q == win.s_idx) {
 #pragma unroll
-                    for (int j = 0; j < n_keep; ++j) {
-                        o[j] = x[q + j];
+                    for (int j = 0; j < n_col - q; ++j) {
+                        if (j < win.n_cols) {
+                            o[j] = x[q + j];
+                        }
                     }
                 }
             }

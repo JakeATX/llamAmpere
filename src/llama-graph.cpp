@@ -705,15 +705,32 @@ void llm_graph_input_rs::fill_s_copy(const llama_memory_recurrent_context * m) {
     // a layer-range graph (LLAMA_B1) without a recurrent layer leaves s_copy unallocated. It still consumes the pending
     // rollback groups, as any graph of its ubatch does in the normal order (B1 restores them before each layer range)
     if (!s_copy || !s_copy->buffer) {
-        if (s_copy && m->b1_has_views() && !m->get_rs_ring()) {
-            for (uint32_t i = 0; i < m->get_n_rs(); ++i) {
-                (void) m->s_copy((int) i);
+        if (s_copy && m->b1_has_views()) {
+            if (m->get_conv_span()) {
+                m->fill_conv_span(nullptr, nullptr);
+            } else if (!m->get_rs_ring()) {
+                for (uint32_t i = 0; i < m->get_n_rs(); ++i) {
+                    (void) m->s_copy((int) i);
+                }
             }
         }
         return;
     }
     GGML_ASSERT(ggml_backend_buffer_is_host(s_copy->buffer));
     int32_t * data = (int32_t *) s_copy->data;
+
+    if (m->get_conv_span()) {
+        int32_t * col_off   = nullptr;
+        uint32_t  n_col_off = 0;
+        if (rs_col_off != nullptr && rs_col_off->buffer) {
+            GGML_ASSERT(ggml_backend_buffer_is_host(rs_col_off->buffer));
+            col_off   = (int32_t *) rs_col_off->data;
+            n_col_off = (uint32_t) rs_col_off->ne[0];
+        }
+        m->fill_conv_span(data, col_off, n_col_off);
+        fill_s_copy_all(data);
+        return;
+    }
 
     if (m->get_rs_ring()) {
         auto host_data = [](ggml_tensor * t) -> int32_t * {
@@ -930,6 +947,7 @@ bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
     res &= snap_shift == mctx->get_snap_shift();
     res &= n_written  == mctx->get_n_written();
     res &= n_older    == mctx->get_n_older();
+    res &= conv_span  == mctx->get_conv_span();
 
     return res;
 }
@@ -2048,7 +2066,9 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
 
     const int64_t n_rs = mctx->get_recr()->get_n_rs();
 
-    if (inp_rs->s_copy) {
+    if (inp_rs->conv_span) {
+        inp_rs->fill_s_copy(mctx->get_recr());
+    } else if (inp_rs->s_copy) {
         GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));
         int32_t * data = (int32_t *) inp_rs->s_copy->data;
 
@@ -2158,6 +2178,7 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
 
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
+    res &= inp_rs->conv_span == mctx->get_recr()->get_conv_span();
 
     return res;
 }
@@ -9220,6 +9241,14 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
         ggml_set_input(inp->rs_old_dst);
     }
 
+    // [CONVSPAN] per-lane column offset into single-plane wide conv state
+    inp->conv_span = mctx_cur->get_conv_span();
+    if (inp->conv_span) {
+        inp->rs_col_off = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_seqs);
+        ggml_set_input(inp->rs_col_off);
+        ggml_set_name(inp->rs_col_off, "rs_col_off");
+    }
+
     return inp;
 }
 
@@ -9387,6 +9416,84 @@ void llm_graph_context::build_conv_state_store(
             cell_offs);
 
     ggml_build_forward_expand(gf, ggml_set_rows(ctx0, slots, windows, slot_order));
+}
+
+ggml_tensor * llm_graph_context::build_rs_conv_span(
+        llm_graph_input_rs * inp,
+        ggml_tensor * s,
+            int64_t   n_channels,
+            int64_t   n_cols,
+            int32_t   n_seqs) const {
+    const auto * mctx_cur = inp->mctx;
+    const int64_t span_w  = (int64_t) mctx_cur->get_conv_span_cols();
+    GGML_ASSERT(inp->conv_span && inp->rs_col_off != nullptr && span_w >= n_cols);
+    const int64_t K         = span_w - n_cols + 1;
+    const int32_t wide_size = (int32_t) (n_channels * span_w);
+    GGML_ASSERT(s->ne[0] == wide_size);
+
+    ggml_tensor * wide = build_rs_all(inp, s, wide_size, n_seqs);
+    if (!wide) {
+        wide = build_rs(inp, s, wide_size, n_seqs);
+    }
+
+    if (inp->rs_col_off_dev == nullptr) {
+        // copy the tiny [n_seqs] host input onto the compute backend once per graph so every
+        // layer's broadcast view stays on device without per-layer H2D copies or syncs
+        inp->rs_col_off_dev = ggml_dup(ctx0, inp->rs_col_off);
+        ggml_set_name(inp->rs_col_off_dev, "rs_col_off_dev");
+    }
+    ggml_tensor * col_off_view = inp->rs_col_off_view;
+    if (col_off_view == nullptr || col_off_view->ne[1] != n_channels || col_off_view->ne[2] != n_seqs) {
+        col_off_view = ggml_view_3d(ctx0, inp->rs_col_off_dev,
+                1, n_channels, n_seqs,
+                0, inp->rs_col_off_dev->nb[0], 0);
+        inp->rs_col_off_view = col_off_view;
+    }
+
+    const size_t elem_size = ggml_element_size(wide);
+    // overlapping [n_cols, K, n_channels, n_seqs] view: byte span equals ggml_nbytes(wide) exactly
+    ggml_tensor * win_view = ggml_view_4d(ctx0, wide,
+            n_cols, K, n_channels, n_seqs,
+            elem_size, (size_t) span_w * elem_size, wide->nb[1], 0);
+
+    ggml_tensor * history = ggml_get_rows(ctx0, win_view, col_off_view);
+    ggml_build_forward_expand(gf, history);
+    return ggml_reshape_3d(ctx0, history, n_cols, n_channels, n_seqs);
+}
+
+void llm_graph_context::build_conv_state_span_store(
+        llm_graph_input_rs * inp,
+        ggml_tensor * s,
+        ggml_tensor * conv_x,
+            int64_t   n_cols,
+            int64_t   channel_offset) const {
+    const auto * mctx_cur = inp->mctx;
+    const int64_t span_w  = (int64_t) mctx_cur->get_conv_span_cols();
+    GGML_ASSERT(inp->conv_span && span_w >= n_cols);
+
+    const int64_t n         = conv_x->ne[0] - n_cols; // n_seq_tokens
+    const int64_t channels  = conv_x->ne[1];
+    const int64_t n_seqs    = conv_x->ne[2];
+    const int64_t K         = (int64_t) cparams.n_rs_seq + 1;
+    const int64_t Kw        = std::min(n, K);
+    const int64_t span_cols = n_cols + Kw - 1;
+    GGML_ASSERT(n >= 1 && span_cols <= span_w);
+
+    const size_t elem_size = ggml_element_size(s);
+    const size_t row_size  = s->nb[1];
+    const size_t cell_offs = (size_t) mctx_cur->get_head() * row_size + (size_t) channel_offset * (size_t) span_w * elem_size;
+
+    ggml_tensor * span_src = ggml_view_3d(ctx0, conv_x,
+            span_cols, channels, n_seqs,
+            conv_x->nb[1], conv_x->nb[2],
+            ggml_row_size(conv_x->type, n - (Kw - 1)));
+
+    ggml_tensor * span_dst = ggml_view_3d(ctx0, s,
+            span_cols, channels, n_seqs,
+            (size_t) span_w * elem_size, row_size,
+            cell_offs);
+
+    ggml_build_forward_expand(gf, ggml_cpy(ctx0, span_src, span_dst));
 }
 
 ggml_tensor * llm_graph_context::build_rwkv_token_shift_load(

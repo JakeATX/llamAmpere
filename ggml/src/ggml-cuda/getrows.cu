@@ -284,7 +284,10 @@ static void get_rows_cuda_float(
         }();
         const int64_t n_batch = ne11*ne12;
         // Pack small rows into one block instead of launching a block per value.
-        if (sizeof(dst_t) == 4 && narrow_enabled && ne00 > 0 && ne00 <= 4 && ne10 > 0 && n_batch > 0 &&
+        // Overlapping narrow F32 row views (nb01 == sizeof(dst_t) && ne00 > 1, used by conv_span offset gather)
+        // always take the narrow kernel so 253/256 threads do not sit idle; legacy paths stay flag-gated.
+        const bool span_narrow = nb01 == sizeof(dst_t) && ne00 > 1;
+        if (sizeof(dst_t) == 4 && (narrow_enabled || span_narrow) && ne00 > 0 && ne00 <= 4 && ne10 > 0 && n_batch > 0 &&
             ne10 <= INT32_MAX / ne00 / n_batch && ne10*n_batch >= 128) {
             const uint32_t n_elements = ne00*ne10*n_batch;
             const dim3 grid(MIN((n_elements + CUDA_GET_ROWS_BLOCK_SIZE - 1) / CUDA_GET_ROWS_BLOCK_SIZE, UINT16_MAX));

@@ -249,13 +249,15 @@ static __device__ __forceinline__ void q8tc3_dev(const q8a16_args & a, const int
                 if (kw < ra.n_win) {
                     const ggml_cuda_conv_ring_window & win = ra.win[kw];
                     const int64_t row = win.rows != nullptr ? (int64_t) win.rows[0] : 0;
-                    float * o = win.dst + row*win.row_stride + c*n_keep;
+                    float * o = win.dst + row*win.row_stride + (int64_t) c*win.ch_stride;
 #pragma unroll
                     for (int q = 0; q <= 8; ++q) {
                         if (q <= T && q == win.s_idx) {
 #pragma unroll
-                            for (int j = 0; j < n_keep; ++j) {
-                                o[j] = x[q + j];
+                            for (int j = 0; j < n_keep + 8 - q; ++j) {
+                                if (j < win.n_cols) {
+                                    o[j] = x[q + j];
+                                }
                             }
                         }
                     }

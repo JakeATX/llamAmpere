@@ -1639,6 +1639,8 @@ struct ggml_cuda_conv_ring_window {
     const int32_t * rows       = nullptr; // ring: cache row of each sequence (set_rows indices); nullptr: static
     int64_t         row_stride = 0;       // floats: static, between sequences; ring, between cache rows
     int             s_idx      = 0;       // first conv-input column of the window
+    int             n_cols     = 3;       // floats written per channel (d_conv - 1 for legacy; span_cols for conv_span)
+    int64_t         ch_stride  = 3;       // floats between channels in dst (d_conv - 1 for legacy; span_w for conv_span)
 };
 
 struct ggml_cuda_conv_ring_args {
