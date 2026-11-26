@@ -30066,6 +30066,8 @@ static int run_ait_v8_check() {
     // Same-process single-card ABBA perf kill test on real 27B shapes at NT = 7 and 8.
     const char * perf_e = getenv("GGML_TEST_AIT_V8_PERF");
     const bool do_perf = perf_e == nullptr || atoi(perf_e) != 0;
+    const char * orig_log_e = getenv("GGML_CUDA_AIT_V8_LOG");
+    const std::string orig_log = orig_log_e ? std::string(orig_log_e) : std::string();
     if (fails == 0 && do_perf) {
         struct perf_case {
             const char * name;
@@ -30084,17 +30086,22 @@ static int run_ait_v8_check() {
         };
         double base_ait4_n8 = 0.0, v8_ait4_n8 = 0.0;
         double base_ait3_n8 = 0.0, v8_ait3_n8 = 0.0;
-        printf("\nait_v8 ABBA perf kill test (includes k_ait_actq + k_ait_mmv, 300 iters/leg):\n");
+        set_env_val("GGML_CUDA_AIT_V8_LOG", "1");
+        printf("\nait_v8 ABBA perf kill test (kernel-only cudaEvent without k_ait_actq + whole-graph reference, 300 iters/leg):\n");
+        fflush(stdout);
         for (size_t pi = 0; pi < pcases.size(); ++pi) {
             const auto & pc = pcases[pi];
-            ggml_init_params ip = { 8 * ggml_tensor_overhead() + 2 * ggml_graph_overhead(), nullptr, true };
+            ggml_init_params ip = { 12 * ggml_tensor_overhead() + 3 * ggml_graph_overhead(), nullptr, true };
             ggml_context * ctx = ggml_init(ip);
             ggml_tensor * a = ggml_new_tensor_2d(ctx, pc.ty, pc.K, pc.M);
             ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, pc.K, pc.N);
+            ggml_tensor * y_kern = ggml_mul_mat(ctx, a, b);
             ggml_tensor * y_base = ggml_mul_mat(ctx, a, b);
             ggml_tensor * y_v8   = ggml_mul_mat(ctx, a, b);
+            ggml_cgraph * gf_kern = ggml_new_graph(ctx);
             ggml_cgraph * gf_base = ggml_new_graph(ctx);
             ggml_cgraph * gf_v8   = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf_kern, y_kern);
             ggml_build_forward_expand(gf_base, y_base);
             ggml_build_forward_expand(gf_v8,   y_v8);
             ggml_backend_buffer_t bb = ggml_backend_alloc_ctx_tensors(ctx, be);
@@ -30105,6 +30112,14 @@ static int run_ait_v8_check() {
             for (float & v : hx) { v = ux(rng); }
             ggml_backend_tensor_set(b, hx.data(), 0, hx.size() * sizeof(float));
 
+            // 1. Kernel-only cudaEvent ABBA (times k_ait_mmv vs k_ait_mmv_v8 without k_ait_actq, 2000-iter clock settle).
+            //    Single compute on fresh gf_kern always executes eagerly (not inside CUDA graph capture).
+            set_env_val("GGML_CUDA_AIT_V8", "1");
+            set_env_val("GGML_TEST_AIT_V8_KERN_ABBA", "300");
+            ggml_backend_graph_compute(be, gf_kern);
+            set_env_val("GGML_TEST_AIT_V8_KERN_ABBA", "0");
+
+            // 2. Whole-graph ABBA reference (includes k_ait_actq + graph replay, clocks already settled by step 1).
             auto run_leg = [&](int use_v8, int warmup, int iters) -> double {
                 set_env_val("GGML_CUDA_AIT_V8", use_v8 ? "1" : "0");
                 ggml_cgraph * gf = use_v8 ? gf_v8 : gf_base;
@@ -30121,9 +30136,8 @@ static int run_ait_v8_check() {
                 return (double) (t1 - t0) / (double) iters;
             };
 
-            // Settle GPU clocks under load before ABBA legs.
-            run_leg(0, 40, 40);
-            run_leg(1, 40, 40);
+            run_leg(0, 40, 100);
+            run_leg(1, 40, 100);
 
             const int iters = 300;
             const double a0 = run_leg(0, 20, iters);
@@ -30137,8 +30151,9 @@ static int run_ait_v8_check() {
             const double base_gbs = wbytes / (base_us * 1e3);
             const double v8_gbs   = wbytes / (v8_us * 1e3);
 
-            printf("  %-20s: base %6.2f us (%6.1f GB/s) -> v8 %6.2f us (%6.1f GB/s) | %+6.2f%% (ABBA: %.2f/%.2f vs %.2f/%.2f)\n",
+            printf("  [whole-gr ] %-20s (base=k_ait_mmv, cand=k_ait_mmv_v8): base %6.2f us (%6.1f GB/s) -> v8 %6.2f us (%6.1f GB/s) | %+6.2f%% (ABBA: %.2f/%.2f vs %.2f/%.2f)\n",
                    pc.name, base_us, base_gbs, v8_us, v8_gbs, pct, a0, a1, b0, b1);
+            fflush(stdout);
 
             if (pc.ty == GGML_TYPE_AIT4 && pc.N == 8) {
                 base_ait4_n8 += (pc.M == 17408 ? 2.0 / 3.0 : 1.0 / 3.0) * base_us;
@@ -30155,10 +30170,13 @@ static int run_ait_v8_check() {
         const double base_round_ms = (126.7 * base_ait4_n8 + 74.1 * base_ait3_n8) / 1000.0;
         const double v8_round_ms   = (126.7 * v8_ait4_n8   + 74.1 * v8_ait3_n8)   / 1000.0;
         const double slice_pct     = 100.0 * (v8_round_ms - base_round_ms) / base_round_ms;
-        printf("  27B N=8 FFN-weighted slice (126.7 AIT4 + 74.1 AIT3): base %.3f ms -> v8 %.3f ms (%+.2f%%; kill bar <= -5.0%%, target <= -10.0%%)\n",
+        printf("  [whole-gr ] 27B N=8 FFN-weighted slice (126.7 AIT4 + 74.1 AIT3): base %.3f ms -> v8 %.3f ms (%+.2f%%; kill bar <= -5.0%%, target <= -9.7%%)\n",
                base_round_ms, v8_round_ms, slice_pct);
+        fflush(stdout);
     }
 
+    set_env_val("GGML_TEST_AIT_V8_KERN_ABBA", "0");
+    set_env_val("GGML_CUDA_AIT_V8_LOG", orig_log.empty() ? "0" : orig_log.c_str());
     set_env_val("GGML_CUDA_AIT_V8", "0");
     ggml_backend_free(be);
     return fails ? 1 : 0;

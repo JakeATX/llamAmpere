@@ -4,18 +4,59 @@
 #include "ait-v8.cuh"
 #include "../ggml-ait.h"
 
+#include <atomic>
+#include <cstdio>
 #include <cstdlib>
+#include <mutex>
+#include <set>
+#include <tuple>
+
+namespace {
+
+std::atomic<int64_t> g_ait_v8_launch_count{0};
+
+void ait_v8_log_once(const char * kernel, const int M, const int K, const int k, const int NT, const int det, const bool is_v8) {
+    static std::mutex mu;
+    static std::set<std::tuple<int, int, int, int, int, int>> seen;
+    std::lock_guard<std::mutex> lk(mu);
+    if (seen.insert(std::make_tuple(M, K, k, NT, det, is_v8 ? 1 : 0)).second) {
+        fprintf(stderr, "[ait-v8] M=%d K=%d k=%d NT=%d det=%d: kernel=%s (v8_launches=%lld)\n",
+                M, K, k, NT, det, kernel, (long long) g_ait_v8_launch_count.load(std::memory_order_relaxed));
+        fflush(stderr);
+    }
+}
+
+} // namespace
 
 bool ggml_cuda_ait_v8_enabled() {
     const char * e = getenv("GGML_CUDA_AIT_V8");
     return e != nullptr && *e != '\0' && atoi(e) != 0;
 }
 
+bool ggml_cuda_ait_v8_log_enabled() {
+    const char * e = getenv("GGML_CUDA_AIT_V8_LOG");
+    return e != nullptr && *e != '\0' && atoi(e) != 0;
+}
+
+void ggml_cuda_ait_v8_log_stock(const int M, const int K, const int k, const int NT, const int det) {
+    ait_v8_log_once("k_ait_mmv", M, K, k, NT, det, false);
+}
+
 #if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+
+int ggml_cuda_ait_v8_kern_abba_iters(cudaStream_t) {
+    return 0;
+}
 
 bool ggml_cuda_ait_v8_try(
         ggml_backend_cuda_context &, const char *, const int8_t *, const float *,
         float *, int, int, int, int, float *, int) {
+    return false;
+}
+
+bool ggml_cuda_ait_v8_kern_abba(
+        ggml_backend_cuda_context &, const char *, const int8_t *, const float *,
+        float *, int, int, int, int, float *, int, int, void (*)(void *), void *) {
     return false;
 }
 
@@ -405,6 +446,22 @@ static void launch_v8(
 
 } // namespace ait_v8
 
+int ggml_cuda_ait_v8_kern_abba_iters(cudaStream_t stream) {
+    const char * e = getenv("GGML_TEST_AIT_V8_KERN_ABBA");
+    if (e == nullptr || *e == '\0') {
+        return 0;
+    }
+    const int iters = atoi(e);
+    if (iters <= 0) {
+        return 0;
+    }
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) {
+        return 0;
+    }
+    return iters;
+}
+
 bool ggml_cuda_ait_v8_try(
         ggml_backend_cuda_context & ctx, const char * w, const int8_t * xq, const float * sa,
         float * Y, const int M, const int K, const int k, const int NT, float * partial, const int det) {
@@ -424,6 +481,124 @@ bool ggml_cuda_ait_v8_try(
         if (NT == 8) { ait_v8::launch_v8<3, 8>(dev.nsm, stream, w, xq, sa, Y, M, K, partial, det); }
         else         { ait_v8::launch_v8<3, 7>(dev.nsm, stream, w, xq, sa, Y, M, K, partial, det); }
     }
+    g_ait_v8_launch_count.fetch_add(1, std::memory_order_relaxed);
+    if (ggml_cuda_ait_v8_log_enabled()) {
+        ait_v8_log_once("k_ait_mmv_v8", M, K, k, NT, det, true);
+    }
+    return true;
+}
+
+bool ggml_cuda_ait_v8_kern_abba(
+        ggml_backend_cuda_context & ctx, const char * w, const int8_t * xq, const float * sa,
+        float * Y, const int M, const int K, const int k, const int NT, float * partial, const int det,
+        const int iters, void (*launch_stock)(void *), void * stock_arg) {
+    if ((k != 3 && k != 4) || (NT != 7 && NT != 8) || iters <= 0 || launch_stock == nullptr) {
+        return false;
+    }
+    const int id = ggml_cuda_get_device();
+    const auto & dev = ggml_cuda_info().devices[id];
+    if (!GGML_CUDA_CC_IS_NVIDIA(dev.cc) || dev.cc < GGML_CUDA_CC_AMPERE) {
+        return false;
+    }
+    cudaStream_t stream = ctx.stream();
+    auto launch_v8_once = [&]() {
+        if (k == 4) {
+            if (NT == 8) { ait_v8::launch_v8<4, 8>(dev.nsm, stream, w, xq, sa, Y, M, K, partial, det); }
+            else         { ait_v8::launch_v8<4, 7>(dev.nsm, stream, w, xq, sa, Y, M, K, partial, det); }
+        } else {
+            if (NT == 8) { ait_v8::launch_v8<3, 8>(dev.nsm, stream, w, xq, sa, Y, M, K, partial, det); }
+            else         { ait_v8::launch_v8<3, 7>(dev.nsm, stream, w, xq, sa, Y, M, K, partial, det); }
+        }
+    };
+
+    g_ait_v8_launch_count.fetch_add(1, std::memory_order_relaxed);
+    if (ggml_cuda_ait_v8_log_enabled()) {
+        ait_v8_log_once("k_ait_mmv", M, K, k, NT, det, false);
+        ait_v8_log_once("k_ait_mmv_v8", M, K, k, NT, det, true);
+    }
+
+    cudaEvent_t ev0 = nullptr;
+    cudaEvent_t ev1 = nullptr;
+    CUDA_CHECK(cudaEventCreate(&ev0));
+    CUDA_CHECK(cudaEventCreate(&ev1));
+
+    // Settle steady-state 300 W clocks before ABBA legs (~2,000 kernel launches, ~100-130 ms).
+    for (int s = 0; s < 20; ++s) {
+        if (det != 0) {
+            CUDA_CHECK(cudaMemsetAsync(Y, 0, (size_t) NT * (size_t) M * sizeof(float), stream));
+        }
+        for (int i = 0; i < 50; ++i) { launch_stock(stock_arg); }
+        for (int i = 0; i < 50; ++i) { launch_v8_once(); }
+    }
+
+    auto time_leg = [&](const bool use_v8) -> double {
+        if (det != 0) {
+            CUDA_CHECK(cudaMemsetAsync(Y, 0, (size_t) NT * (size_t) M * sizeof(float), stream));
+        }
+        for (int i = 0; i < 20; ++i) {
+            if (use_v8) { launch_v8_once(); } else { launch_stock(stock_arg); }
+        }
+        CUDA_CHECK(cudaEventRecord(ev0, stream));
+        for (int i = 0; i < iters; ++i) {
+            if (use_v8) { launch_v8_once(); } else { launch_stock(stock_arg); }
+        }
+        CUDA_CHECK(cudaEventRecord(ev1, stream));
+        CUDA_CHECK(cudaEventSynchronize(ev1));
+        float ms = 0.0f;
+        CUDA_CHECK(cudaEventElapsedTime(&ms, ev0, ev1));
+        return (double) ms * 1000.0 / (double) iters;
+    };
+
+    const double a0 = time_leg(false);
+    const double b0 = time_leg(true);
+    const double b1 = time_leg(true);
+    const double a1 = time_leg(false);
+    const double base_us = 0.5 * (a0 + a1);
+    const double v8_us   = 0.5 * (b0 + b1);
+    const double pct     = 100.0 * (v8_us - base_us) / base_us;
+    const double wbytes  = (double) (M / 32) * (double) (K / 512) * (double) AIT_CHUNK_BYTES(k);
+
+    printf("  [kern-only] AIT%d %5dx%-5d N=%d (det=%d, base=k_ait_mmv, cand=k_ait_mmv_v8): base %6.2f us (%6.1f GB/s) -> v8 %6.2f us (%6.1f GB/s) | %+6.2f%% (ABBA: %.2f/%.2f vs %.2f/%.2f)\n",
+           k, M, K, NT, det, base_us, wbytes / (base_us * 1e3), v8_us, wbytes / (v8_us * 1e3), pct, a0, a1, b0, b1);
+
+    // Emit weighted 27B N=8 FFN slice once all four N=8 FFN cases are timed.
+    static std::mutex slice_mu;
+    static int slice_mask = 0;
+    static double slice_base[4] = {};
+    static double slice_v8[4]   = {};
+    if (NT == 8) {
+        int idx = -1;
+        if (k == 4 && M == 17408 && K ==  5120) { idx = 0; }
+        if (k == 4 && M ==  5120 && K == 17408) { idx = 1; }
+        if (k == 3 && M == 17408 && K ==  5120) { idx = 2; }
+        if (k == 3 && M ==  5120 && K == 17408) { idx = 3; }
+        if (idx >= 0) {
+            std::lock_guard<std::mutex> lk(slice_mu);
+            slice_base[idx] = base_us;
+            slice_v8[idx]   = v8_us;
+            slice_mask |= (1 << idx);
+            if (slice_mask == 0xF) {
+                const double b_ait4 = (2.0 * slice_base[0] + slice_base[1]) / 3.0;
+                const double v_ait4 = (2.0 * slice_v8[0]   + slice_v8[1])   / 3.0;
+                const double b_ait3 = (2.0 * slice_base[2] + slice_base[3]) / 3.0;
+                const double v_ait3 = (2.0 * slice_v8[2]   + slice_v8[3])   / 3.0;
+                const double b_ms   = (126.7 * b_ait4 + 74.1 * b_ait3) / 1000.0;
+                const double v_ms   = (126.7 * v_ait4 + 74.1 * v_ait3) / 1000.0;
+                const double s_pct  = 100.0 * (v_ms - b_ms) / b_ms;
+                printf("  [kern-only] 27B N=8 FFN-weighted slice (126.7 AIT4 + 74.1 AIT3): base %.3f ms -> v8 %.3f ms (%+.2f%%; kill bar <= -5.0%%, target <= -9.7%%)\n",
+                       b_ms, v_ms, s_pct);
+                slice_mask = 0;
+            }
+        }
+    }
+    fflush(stdout);
+
+    if (det != 0) {
+        CUDA_CHECK(cudaMemsetAsync(Y, 0, (size_t) NT * (size_t) M * sizeof(float), stream));
+    }
+    launch_v8_once();
+    CUDA_CHECK(cudaEventDestroy(ev0));
+    CUDA_CHECK(cudaEventDestroy(ev1));
     return true;
 }
 
