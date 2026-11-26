@@ -440,12 +440,13 @@ public:
     const char * tree1seq_declined(llama_seq_id seq) const { auto it = tree1.find(seq); return it == tree1.end() ? nullptr : it->second.declined; }
     void tree1seq_check_batch(const llama_batch & batch);
     void tree1seq_plan(const std::vector<llama_ubatch> & ubatches, const slot_info_vec_t & sinfos);
+    void tree1seq_sj_capture_pre(const slot_info & sinfo, const llama_ubatch & ubatch);
     void tree1seq_record(const slot_info & sinfo, const llama_ubatch & ubatch);
     void tree1seq_end(const std::vector<llama_ubatch> & ubatches); // the decode context of these ubatches is gone
     void tree1seq_b1_decline(); // INKB1 replay applies every ubatch up front: chain fallback
     bool tree1seq_live(const llama_ubatch * ubatch) const;
     void tree1seq_patch_mask(ggml_tensor * dst, const llama_ubatch * ubatch) const;
-    bool tree1seq_commit(llama_seq_id seq, const int32_t * path_cols, int32_t n);
+    bool tree1seq_commit(llama_seq_id seq, const int32_t * path_cols, int32_t n, llama_context * lctx = nullptr);
 
     // emplace the ubatch context into slot: [sinfo.idxs[0...ubatch.n_tokens - 1]]
     void apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch);
@@ -752,10 +753,11 @@ private:
 
     // TREE1SEQ state per sequence (see tree1seq_arm)
     struct tree1seq_state {
-        bool armed     = false; // set by tree1seq_arm, consumed by the ubatch that holds the tree
-        bool recorded  = false; // the columns' cells are known (until tree1seq_commit or the next arm)
-        bool live      = false; // planned in the decode now running: the ubatches holding columns get the ancestor bits
-        bool planned   = false; // tree1seq_plan placed the columns (col_*)
+        bool armed         = false; // set by tree1seq_arm, consumed by the ubatch that holds the tree
+        bool recorded      = false; // the columns' cells are known (until tree1seq_commit or the next arm)
+        bool live          = false; // planned in the decode now running: the ubatches holding columns get the ancestor bits
+        bool planned       = false; // tree1seq_plan placed the columns (col_*)
+        bool batch_checked = false; // tree1seq_check_batch validated this batch's tree layout
         const char * declined = nullptr; // why the tree fell back to its chain (columns 0..n_chain-1)
         int32_t n_chain = 1;
         std::vector<int32_t>  parent;
@@ -764,10 +766,23 @@ private:
         std::vector<int32_t>  col_ub;          // ubatch row of each column
         std::vector<const llama_pos *> col_ubpos; // the ubatch of each column (its pos array)
         std::vector<uint32_t> col_cell;        // cell of each column
-        uint32_t              cell0 = 0;       // cell of column 0; column c is cell cell0 + c
-        llama_pos             pos0  = -1;      // position of column 0
+        uint32_t              cell0       = 0;  // cell of column 0; column c is cell cell0 + c
+        llama_pos             pos0        = -1; // position of column 0
+        llama_pos             batch_pos0  = -1; // column 0 position validated in tree1seq_check_batch
+        uint32_t              batch_n_pre = 0;  // non-tree rows of seq before the tree in this batch
+        uint32_t              prep_cell0  = 0;  // expected cell of column 0 during prepare()
+        // SJ-KVaRN pre-apply snapshot so commit matches chain-verify seal bookkeeping
+        bool                  sj_pre_valid    = false;
+        uint32_t              sj_pre_B        = 0;
+        bool                  sj_pre_draining = false;
+        uint32_t              sj_ub_pos0      = 0;
+        uint32_t              sj_n_pre        = 0;
     };
     std::map<llama_seq_id, tree1seq_state> tree1;
+    // CUDA backends with queued on-stream SJ-KVaRN compaction (synced before host state reads or buffer clears)
+    mutable std::vector<ggml_backend_t> tree1_async_backends;
+    void tree1seq_async_sync() const;
+    void tree1seq_compact_sj_kvarn(llama_context * lctx, uint32_t cell0, const int32_t * path_cols, int32_t n, bool move_f16_sink);
     bool first_fit = false;
 
     // [INKB1] b1_undo_mark / b1_undo
@@ -844,6 +859,8 @@ private:
     uint32_t sj_kvarn_floor_g(uint32_t pos) const;
     // [#197] the sealed-end schedule: B after one more ubatch starting in the grid cell at G (or at pos0 without grid)
     uint32_t sj_kvarn_next_B(uint32_t B, uint32_t G) const;
+    // seal schedule transition for one ubatch of nt tokens starting at cell pos0
+    void     sj_kvarn_step_seal(uint32_t B_in, bool draining_in, uint32_t pos0, uint32_t nt, uint32_t & B_out, bool & draining_out) const;
     // [#197] the sealed end a split-free prefill of [0, end) leaves (grid schedule only)
     uint32_t sj_kvarn_replay_B(uint32_t end) const;
     uint32_t sj_kvarn_seq_stream(llama_seq_id seq_id) const;

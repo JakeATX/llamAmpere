@@ -30112,6 +30112,142 @@ static int run_nk_pf_mm_check() {
     return fails ? 1 : 0;
 }
 
+// TREE1SEQ N3: direct CUDA unit test for ggml_backend_cuda_sj_kvarn_compact_rows (GGML_TEST_SJKVARN_TREE_COMPACT=1)
+static int run_sjkvarn_tree_compact_check() {
+    ggml_backend_load_all();
+    ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+    if (!dev) {
+        fprintf(stderr, "sjkvarn_tree_compact: no GPU backend\n");
+        return 1;
+    }
+    ggml_backend_t be = ggml_backend_dev_init(dev, nullptr);
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+    using compact_fn_t = bool (*)(
+            ggml_backend_t, ggml_tensor * const *, const size_t *, const size_t *,
+            int, const uint32_t *, const uint32_t *, int);
+    auto compact_fn = (compact_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_sj_kvarn_compact_rows");
+    if (!compact_fn) {
+        fprintf(stderr, "sjkvarn_tree_compact: missing ggml_backend_cuda_sj_kvarn_compact_rows proc address\n");
+        ggml_backend_free(be);
+        return 1;
+    }
+
+    struct compact_case {
+        const char          * name;
+        int                   n_tensors;
+        size_t                row_bytes;
+        size_t                base_off;
+        uint32_t              n_rows;
+        std::vector<uint32_t> src_rows;
+        std::vector<uint32_t> dst_rows;
+    };
+
+    const std::vector<compact_case> cases = {
+        // 16B-aligned rows (F16 / Q8_0 / even-hkv TQ6_0) with chained overlapping moves (dst[m+1] == src[m])
+        { "align16_chain",     8, 1024,    0,  64, { 2, 3, 4, 7 },        { 1, 2, 3, 4 } },
+        // 4B-aligned rows (odd-hkv TQ6_0: 1*196 B and 3*196 B = 588 B) with ring wrap-around
+        { "align4_tq6_h1",     6,  196,    0, 768, { 767, 128, 129 },     { 766, 767, 128 } },
+        { "align4_tq6_h3",     6,  588,    0, 768, { 128, 130, 133 },     { 766, 767, 128 } },
+        // Unaligned byte fallback (odd stride + odd offset)
+        { "align1_odd",        4,  131,    3,  32, { 5, 9, 12 },          { 1, 5, 9 } },
+        // Appended F16 sink region (non-zero base_off mimicking (S + cap) * 196)
+        { "f16_sink_off",      8, 1024, 768 * 196, 128, { 22, 23, 24 },   { 21, 22, 23 } },
+        // Multi-chunk launch: > 64 tensors (80 = 40 layers K+V)
+        { "chunk80_layers",   80, 1568,    0,  64, { 14, 15, 16, 17, 18 }, { 11, 12, 13, 14, 15 } },
+        // Max moves (63) chained shift by 1
+        { "max_moves_63",      4,  392,    0, 128,
+          [] { std::vector<uint32_t> v(63); for (uint32_t i = 0; i < 63; ++i) v[i] = i + 2; return v; }(),
+          [] { std::vector<uint32_t> v(63); for (uint32_t i = 0; i < 63; ++i) v[i] = i + 1; return v; }() },
+    };
+
+    int fails = 0;
+    std::mt19937 rng(20261125u);
+
+    for (const auto & tc : cases) {
+        const size_t total_bytes = tc.base_off + (size_t) tc.n_rows * tc.row_bytes;
+        ggml_init_params ip = { (size_t) (tc.n_tensors + 4) * ggml_tensor_overhead(), nullptr, true };
+        ggml_context * ctx = ggml_init(ip);
+        std::vector<ggml_tensor *> ts((size_t) tc.n_tensors);
+        std::vector<size_t> offs((size_t) tc.n_tensors, tc.base_off);
+        std::vector<size_t> rbs((size_t) tc.n_tensors, tc.row_bytes);
+        for (int i = 0; i < tc.n_tensors; ++i) {
+            ts[(size_t) i] = ggml_new_tensor_1d(ctx, GGML_TYPE_I8, (int64_t) total_bytes);
+        }
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+
+        std::vector<std::vector<uint8_t>> ref((size_t) tc.n_tensors, std::vector<uint8_t>(total_bytes));
+        for (int i = 0; i < tc.n_tensors; ++i) {
+            auto & h = ref[(size_t) i];
+            for (size_t b = 0; b < total_bytes; ++b) {
+                h[b] = (uint8_t) ((rng() ^ (uint32_t) (i * 131 + b * 17)) & 0xFFu);
+            }
+            ggml_backend_tensor_set(ts[(size_t) i], h.data(), 0, total_bytes);
+            for (size_t m = 0; m < tc.src_rows.size(); ++m) {
+                std::memcpy(
+                        h.data() + tc.base_off + (size_t) tc.dst_rows[m] * tc.row_bytes,
+                        h.data() + tc.base_off + (size_t) tc.src_rows[m] * tc.row_bytes,
+                        tc.row_bytes);
+            }
+        }
+
+        const bool ok = compact_fn(be, ts.data(), offs.data(), rbs.data(), tc.n_tensors,
+                tc.src_rows.data(), tc.dst_rows.data(), (int) tc.src_rows.size());
+        ggml_backend_synchronize(be);
+
+        bool exact = ok;
+        std::vector<uint8_t> got(total_bytes);
+        for (int i = 0; i < tc.n_tensors && exact; ++i) {
+            ggml_backend_tensor_get(ts[(size_t) i], got.data(), 0, total_bytes);
+            if (got != ref[(size_t) i]) {
+                exact = false;
+            }
+        }
+        if (!exact) {
+            ++fails;
+            printf("SJKVARN_TREE_COMPACT(%-16s): FAIL (ok=%d)\n", tc.name, ok);
+        } else {
+            printf("SJKVARN_TREE_COMPACT(%-16s): OK (bit-exact, %d tensors, %zu moves)\n",
+                    tc.name, tc.n_tensors, tc.src_rows.size());
+        }
+
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+    }
+
+    // Negative validation checks: OOB row, n_moves > 63, and host buffer must cleanly return false
+    {
+        ggml_init_params ip = { 8 * ggml_tensor_overhead(), nullptr, true };
+        ggml_context * ctx_dev  = ggml_init(ip);
+        ggml_context * ctx_host = ggml_init(ip);
+        ggml_tensor * t_dev  = ggml_new_tensor_1d(ctx_dev,  GGML_TYPE_I8, 4096);
+        ggml_tensor * t_host = ggml_new_tensor_1d(ctx_host, GGML_TYPE_I8, 4096);
+        ggml_backend_buffer_t b_dev  = ggml_backend_alloc_ctx_tensors(ctx_dev, be);
+        ggml_backend_buffer_t b_host = ggml_backend_alloc_ctx_tensors_from_buft(ctx_host, ggml_backend_cpu_buffer_type());
+        const size_t off0 = 0, rb = 256;
+        const uint32_t s_ok[1] = { 2 }, d_ok[1] = { 1 };
+        const uint32_t s_oob[1] = { 16 }, d_oob[1] = { 1 }; // 16 * 256 = 4096 -> OOB
+        const bool r_oob  = compact_fn(be, &t_dev,  &off0, &rb, 1, s_oob, d_oob, 1);
+        const bool r_host = compact_fn(be, &t_host, &off0, &rb, 1, s_ok,  d_ok,  1);
+        const bool r_zero = compact_fn(be, &t_dev,  &off0, &rb, 1, s_ok,  d_ok,  0);
+        const bool r_many = compact_fn(be, &t_dev,  &off0, &rb, 1, s_ok,  d_ok, 64);
+        if (r_oob || r_host || r_zero || r_many) {
+            ++fails;
+            printf("SJKVARN_TREE_COMPACT(validation      ): FAIL (oob=%d host=%d zero=%d many=%d)\n",
+                    r_oob, r_host, r_zero, r_many);
+        } else {
+            printf("SJKVARN_TREE_COMPACT(validation      ): OK (all invalid calls cleanly rejected)\n");
+        }
+        ggml_backend_buffer_free(b_dev);
+        ggml_backend_buffer_free(b_host);
+        ggml_free(ctx_dev);
+        ggml_free(ctx_host);
+    }
+
+    ggml_backend_free(be);
+    printf("sjkvarn_tree_compact summary: %s (%d fails)\n", fails ? "FAIL" : "PASS", fails);
+    return fails ? 1 : 0;
+}
+
 int main(int argc, char ** argv) {
     // the expert-bank MUL_MAT_ID cases pass skipped (-1 / out-of-stack) ids without loading a bank model; the CUDA
     // backend zeroes their outputs only when told to (or when a hot-bank model is loaded)
@@ -30122,6 +30258,9 @@ int main(int argc, char ** argv) {
 #endif
     if (getenv("GGML_TEST_NK_PREFIX_MASK") != nullptr) {
         return run_nk_prefix_mask_check();
+    }
+    if (getenv("GGML_TEST_SJKVARN_TREE_COMPACT") != nullptr) {
+        return run_sjkvarn_tree_compact_check();
     }
     if (getenv("GGML_TEST_NK_DSPARK_HEAD") != nullptr) {
         return run_nk_dspark_head_check();

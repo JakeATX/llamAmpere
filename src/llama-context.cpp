@@ -13908,7 +13908,7 @@ const char * llama_tree1seq_declined(llama_context * ctx, llama_seq_id seq) {
 
 bool llama_tree1seq_commit(llama_context * ctx, llama_seq_id seq, const int32_t * path_cols, int32_t n) {
     auto * kv = ctx ? dynamic_cast<llama_kv_cache *>(ctx->get_memory()) : nullptr;
-    return kv != nullptr && kv->tree1seq_commit(seq, path_cols, n);
+    return kv != nullptr && kv->tree1seq_commit(seq, path_cols, n, ctx);
 }
 
 bool llama_gdn_replay_enabled(const llama_context * ctx) {
