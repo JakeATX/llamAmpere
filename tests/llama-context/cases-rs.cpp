@@ -298,7 +298,7 @@ struct case_rollback : ctx_test {
             const float * l = llama_get_logits_ith(c, 0);
             CTX_REQUIRE(l != nullptr, "missing logits after the deep rollback");
             const logits_diff diff = compare_logits(logits_src_replay[0].data(), l, n_vocab);
-            CTX_REQUIRE(diff.n_nan == 0 && diff.nmse() <= 1e-4,
+            CTX_REQUIRE(diff.n_nan == 0 && diff.nmse() <= nmse_eps,
                     "an accepted rollback past single-token ubatches restored a wrong state (nmse " + std::to_string(diff.nmse()) + ")");
         }
 
@@ -362,7 +362,7 @@ struct case_rollback_bound : ctx_test {
     const char * name() const override { return "rollback_bound"; }
 
     const char * description() const override {
-        return "seq_rm accepts exactly the rollbacks whose snapshots the last ubatch wrote";
+        return "seq_rm refuses a rollback past the ring and accepts the rollback upstream guarantees";
     }
 
     case_result run(model_run & mr) const override {
@@ -506,9 +506,12 @@ struct case_shared_seq_reserve : ctx_test {
 };
 
 
-// every rollback seq_rm accepts must restore the exact state: after a ubatch of n tokens (mode "ub") or after n
-// single-token ubatches (mode "1x"), roll back r and decode the token at the new end; compare its logits against a
-// fresh context that decoded the same tokens without the rollback (same ubatch pattern, just r fewer tokens)
+// every rollback seq_rm accepts must restore the exact state: after a 16-token prefix ubatch and then a ubatch of n
+// tokens (mode "ub") or n single-token ubatches (mode "1x"), roll back r = 1 .. n_rs_seq + 1 (also r > n, which reaches
+// back into the prefix ubatch's snapshots) and decode the token at the new end; compare its logits against a fresh
+// context that decoded the same tokens without the rollback (same ubatch split, cut at the new end). Negative control:
+// the same probe against the reference for r + 1 (one token short) must fail the bar, so the bar can see an
+// off-by-one snapshot
 struct case_rollback_exact : ctx_test {
     test_group group() const override { return TEST_GROUP_RS; }
 
@@ -557,13 +560,31 @@ struct case_rollback_exact : ctx_test {
             return true;
         };
 
+        // a fresh context holding [0, p) with the split of the rolled-back run, cut at p
+        const auto make_ref = [&](bool single, llama_pos p) {
+            llama_context_ptr ref = make_ctx();
+            if (!ref) {
+                return ref;
+            }
+            const bool ok = p <= n_prefix
+                ? (p == 0 || decode_gen(ref.get(), n_vocab, 0, 0, p))
+                : (decode_gen(ref.get(), n_vocab, 0, 0, n_prefix) && run(ref.get(), single, n_prefix, p));
+            if (!ok) {
+                ref.reset();
+            }
+            return ref;
+        };
+
         std::string report;
         int n_accepted = 0;
         bool bad = false;
+        double nmse_max  = 0.0;
+        double ctrl_min  = 1e30;
+        int    n_ctrl_ok = 0; // controls that (wrongly) pass the bar
         for (const bool single : { false, true }) {
             for (const uint32_t n : { 1u, 2u, n_rs_seq, n_rs_seq + 1, n_rs_seq + 2, 2*n_rs_seq + 3 }) {
                 const llama_pos pos_end = n_prefix + (llama_pos) n;
-                for (uint32_t r = std::min(n, n_rs_seq + 1); r >= 1; --r) {
+                for (uint32_t r = n_rs_seq + 1; r >= 1; --r) {
                     llama_context_ptr ctx = make_ctx();
                     CTX_REQUIRE(ctx && decode_gen(ctx.get(), n_vocab, 0, 0, n_prefix) && run(ctx.get(), single, n_prefix, pos_end),
                             "the prefix / ubatch decode failed");
@@ -573,26 +594,36 @@ struct case_rollback_exact : ctx_test {
                     }
                     n_accepted++;
 
-                    llama_context_ptr ref = make_ctx();
-                    CTX_REQUIRE(ref && decode_gen(ref.get(), n_vocab, 0, 0, n_prefix) && run(ref.get(), single, n_prefix, p_new),
-                            "the reference decode failed");
+                    llama_context_ptr ref  = make_ref(single, p_new);
+                    llama_context_ptr ctrl = make_ref(single, p_new - 1);
+                    CTX_REQUIRE(ref && ctrl, "the reference decode failed");
 
                     const llama_token tok = gen_token(n_vocab, 0, p_new);
-                    CTX_REQUIRE(decode_one(ctx.get(), tok, p_new) && decode_one(ref.get(), tok, p_new), "the probe decode failed");
+                    CTX_REQUIRE(decode_one(ctx.get(), tok, p_new) && decode_one(ref.get(), tok, p_new) &&
+                            decode_one(ctrl.get(), tok, p_new - 1), "the probe decode failed");
                     const float * a = llama_get_logits_ith(ctx.get(), 0);
                     const float * b = llama_get_logits_ith(ref.get(), 0);
-                    CTX_REQUIRE(a && b, "missing probe logits");
-                    const logits_diff d = compare_logits(a, b, n_vocab);
-                    const bool ok = d.n_nan == 0 && d.nmse() <= nmse_eps;
-                    char buf[96];
-                    snprintf(buf, sizeof(buf), " %s n=%u r=%u nmse=%.1e%s;", single ? "1x" : "ub", n, r, d.nmse(), ok ? "" : " WRONG");
+                    const float * c = llama_get_logits_ith(ctrl.get(), 0);
+                    CTX_REQUIRE(a && b && c, "missing probe logits");
+                    const logits_diff d  = compare_logits(a, b, n_vocab);
+                    const logits_diff dc = compare_logits(a, c, n_vocab);
+                    const bool ok      = d.n_nan == 0 && d.nmse() <= nmse_eps;
+                    const bool ctrl_ok = dc.n_nan == 0 && dc.nmse() <= nmse_eps;
+                    nmse_max = std::max(nmse_max, (double) d.nmse());
+                    ctrl_min = std::min(ctrl_min, (double) dc.nmse());
+                    n_ctrl_ok += ctrl_ok ? 1 : 0;
+                    char buf[128];
+                    snprintf(buf, sizeof(buf), " %s n=%u r=%u nmse=%.1e ctrl=%.1e%s%s;", single ? "1x" : "ub", n, r,
+                            d.nmse(), dc.nmse(), ok ? "" : " WRONG", ctrl_ok ? " CTRL-PASSED" : "");
                     report += buf;
                     bad = bad || !ok;
                 }
             }
         }
-        TLOG_INF("%s: %d accepted rollbacks checked:%s\n", __func__, n_accepted, report.c_str());
+        TLOG_INF("%s: %d accepted rollbacks checked, max nmse %.1e, min control nmse %.1e:%s\n", __func__,
+                n_accepted, nmse_max, n_accepted ? ctrl_min : 0.0, report.c_str());
         CTX_REQUIRE(!bad, "an accepted rollback restored a wrong state:" + report);
+        CTX_REQUIRE(n_ctrl_ok == 0, "the nmse bar cannot see an off-by-one snapshot:" + report);
         return case_result::pass();
     }
 };
