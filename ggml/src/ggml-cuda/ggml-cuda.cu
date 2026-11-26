@@ -5148,12 +5148,40 @@ static bool ggml_cuda_kv_stream_staged_set_rows_range(
 }
 
 // [GDNREC] GGML_CUDA_GDN_REC_SIDE=1 (default off, only with GGML_CUDA_GDN_SIDE=1): graph_optimize sets the no-record
-// bit on small-batch gated_delta_net calls that emit ingredients (ggml_cuda_gdn_rec_side_mark); here such a call forks
+// bit on small-batch gated_delta_net calls that emit ingredients AND records the node in a runtime mark set
+// (ggml_cuda_gdn_rec_side_mark); here such a call (flag on + bit + mark) forks
 // its ingredient record (ggml_cuda_gdn_record: raw k, v, g, beta copies into the op output or the direct ring) onto the
 // second stream, runs the recurrence on the main stream, and joins right after it, so the record overlaps the
 // recurrence and every later reader of the slots (the ring cpy, the next round's prefix) sees it. Both kernels read
 // only the op inputs and write disjoint bytes. Without a free second stream (inside a GGML_CUDA_GRAPH_OPT concurrent
-// run) the record runs serially on the current stream. Same bytes either way; nodes without the bit are unchanged.
+// run) the record runs serially on the current stream. Same bytes either way. The plain bit keeps its documented meaning
+// ("skip the slots, an external recorder fills them"): a node with the bit but without the mark (test-backend-ops, any
+// other caller) runs the no-record op only.
+static bool ggml_cuda_gdn_rec_side_enabled() {
+    static const bool on = [] { const char * e = getenv("GGML_CUDA_GDN_REC_SIDE"); return e != nullptr && atoi(e) != 0; }();
+    return on;
+}
+
+struct ggml_cuda_gdn_rec_side_state {
+    std::mutex mtx;
+    std::unordered_set<const ggml_tensor *> marked;   // nodes graph_optimize split, see ggml_cuda_gdn_rec_side_mark
+    std::atomic<uint64_t> n_side{0}, n_serial{0};      // records launched since the last mark pass
+};
+
+static ggml_cuda_gdn_rec_side_state & ggml_cuda_gdn_rec_side_st() {
+    static ggml_cuda_gdn_rec_side_state st;
+    return st;
+}
+
+static bool ggml_cuda_gdn_rec_side_marked(const ggml_tensor * t) {
+    if (!ggml_cuda_gdn_rec_side_enabled() || ggml_get_op_params_i32(t, 1) == 0 || !ggml_gated_delta_net_get_no_record(t)) {
+        return false;
+    }
+    ggml_cuda_gdn_rec_side_state & st = ggml_cuda_gdn_rec_side_st();
+    std::lock_guard<std::mutex> lock(st.mtx);
+    return st.marked.count(t) != 0;
+}
+
 static cudaEvent_t ggml_cuda_gdn_rec_event(int device, int which) {
     static cudaEvent_t ev[GGML_CUDA_MAX_DEVICES][2] = {};
     if (ev[device][which] == nullptr) {
@@ -5167,6 +5195,7 @@ static void ggml_cuda_op_gated_delta_net_rec_side(ggml_backend_cuda_context & ct
     if (ctx.curr_stream_no != 0) {
         ggml_cuda_op_gated_delta_net(ctx, dst);
         ggml_cuda_gdn_record(ctx, dst, ctx.stream());
+        ggml_cuda_gdn_rec_side_st().n_serial.fetch_add(1);
         static std::atomic<bool> logged{false};
         if (!logged.exchange(true)) {
             GGML_LOG_WARN("%s: GGML_CUDA_GDN_REC_SIDE=1: %s ran on stream %d, ingredient record serial after it\n",
@@ -5182,6 +5211,7 @@ static void ggml_cuda_op_gated_delta_net_rec_side(ggml_backend_cuda_context & ct
     CUDA_CHECK(cudaEventRecord(ggml_cuda_gdn_rec_event(dev, 1), side_s));
     ggml_cuda_op_gated_delta_net(ctx, dst);
     CUDA_CHECK(cudaStreamWaitEvent(main_s, ggml_cuda_gdn_rec_event(dev, 1), 0));
+    ggml_cuda_gdn_rec_side_st().n_side.fetch_add(1);
 }
 
 static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
@@ -5593,7 +5623,7 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             ggml_cuda_op_gated_linear_attn(ctx, dst);
             break;
         case GGML_OP_GATED_DELTA_NET:
-            if (ggml_get_op_params_i32(dst, 1) != 0 && ggml_gated_delta_net_get_no_record(dst)) {
+            if (ggml_cuda_gdn_rec_side_marked(dst)) {
                 ggml_cuda_op_gated_delta_net_rec_side(ctx, dst);  // [GDNREC]
             } else {
                 ggml_cuda_op_gated_delta_net(ctx, dst);
@@ -16774,16 +16804,14 @@ static void ggml_cuda_gdn_side_optimize(ggml_cgraph * g, ggml_backend_graph_opti
     }
 }
 
-// [GDNREC] GGML_CUDA_GDN_REC_SIDE=1 (default off): only meaningful with GGML_CUDA_GDN_SIDE=1
-static bool ggml_cuda_gdn_rec_side_enabled() {
-    static const bool on = [] { const char * e = getenv("GGML_CUDA_GDN_REC_SIDE"); return e != nullptr && atoi(e) != 0; }();
-    return on;
-}
-
 // graph_optimize: the no-record bit on every gated_delta_net that emits ingredients (emit_mode 1/2) for a small batch
 // (decode and verify, the [GDNSIDE] row cap); graph_compute then runs its record on the side stream
 // (ggml_cuda_op_gated_delta_net_rec_side). Prompt batches and emit_mode 0 calls keep the in-kernel record.
+// The engagement line (once, from the second marked graph on) reports how the records of the graphs computed since the
+// previous pass ran: on the side stream or serial.
 static void ggml_cuda_gdn_rec_side_mark(ggml_cgraph * g) {
+    ggml_cuda_gdn_rec_side_state & st = ggml_cuda_gdn_rec_side_st();
+    std::lock_guard<std::mutex> lock(st.mtx);
     size_t n_mark = 0, n_gdn = 0;
     for (int i = 0; i < g->n_nodes; ++i) {
         ggml_tensor * t = g->nodes[i];
@@ -16797,12 +16825,15 @@ static void ggml_cuda_gdn_rec_side_mark(ggml_cgraph * g) {
             continue;
         }
         ggml_gated_delta_net_set_no_record(t, true);
+        st.marked.insert(t);
         ++n_mark;
     }
+    const uint64_t n_side = st.n_side.exchange(0), n_serial = st.n_serial.exchange(0);
     static std::atomic<bool> logged{false};
-    if (n_mark > 0 && !logged.exchange(true)) {
-        GGML_LOG_WARN("%s: GGML_CUDA_GDN_REC_SIDE=1: GDN ingredient record split off and run on the side stream "
-                      "(%zu of %zu gated_delta_net calls in the first marked graph)\n", __func__, n_mark, n_gdn);
+    if (n_mark > 0 && n_side + n_serial > 0 && !logged.exchange(true)) {
+        GGML_LOG_WARN("%s: GGML_CUDA_GDN_REC_SIDE=1: GDN ingredient record split off: %llu side, %llu serial since the "
+                      "previous marked graph (%zu of %zu gated_delta_net calls marked in this graph)\n", __func__,
+                      (unsigned long long) n_side, (unsigned long long) n_serial, n_mark, n_gdn);
     }
 }
 
