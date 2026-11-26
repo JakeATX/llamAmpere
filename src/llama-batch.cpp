@@ -6,6 +6,7 @@
 #include "llama-hparams.h"
 #include "llama-model.h"
 #include "llama-context.h"
+#include "llama-kv-cache.h"
 
 #include <cassert>
 #include <cstring>
@@ -505,6 +506,7 @@ bool llama_batch_allocr::init(
         for (uint32_t s = 0; s < n_seq_max; ++s) {
             cur_seq_pos[s] = -1;
         }
+        // TREE1SEQ: an armed tree's columns are in depth-first order, so their positions fall back at each branch
 
         for (int32_t i = 0; i < batch.n_tokens; ++i) {
             const llama_pos pos = batch.pos[i];
@@ -519,7 +521,7 @@ bool llama_batch_allocr::init(
                     return false;
                 }
 
-                if (pos < cur_seq_pos[seq_id]) {
+                if (pos < cur_seq_pos[seq_id] && !llama_tree1seq_armed(mem, seq_id)) {
                     LLAMA_LOG_ERROR("%s: sequence %d positions are decreasing (not allowed)\n", __func__, seq_id);
                     return false;
                 }

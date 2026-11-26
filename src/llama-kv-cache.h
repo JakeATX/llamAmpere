@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <unordered_map>
+#include <map>
 #include <vector>
 
 struct llama_cparams;
@@ -424,6 +425,19 @@ public:
     // return empty slot_info on failure
     slot_info find_slot(const llama_ubatch & ubatch, bool cont) const;
 
+    // TREE1SEQ (llama_tree1seq_set / llama_tree1seq_commit): tree verify in one sequence on a plain KV cache.
+    // arm: the next ubatch that holds `seq` carries the tree as its last n_cols rows of that seq (parent[c] < c, depth-
+    // first pre-order, positions = column 0's + depth); record (after the real apply_ubatch) maps the columns to their
+    // cells; patch clears, in every tree row of the KQ mask, the tree cells that are not that node's ancestors; commit
+    // moves the accepted path's K/V rows to the cells of depths 1..k and frees every other tree cell.
+    const char * tree1seq_unsupported() const; // nullptr = supported
+    bool tree1seq_arm(llama_seq_id seq, const int32_t * parent, int32_t n_cols);
+    bool tree1seq_armed(llama_seq_id seq) const { auto it = tree1.find(seq); return it != tree1.end() && it->second.armed; }
+    void tree1seq_record(const slot_info & sinfo, const llama_ubatch & ubatch);
+    bool tree1seq_live(const llama_ubatch * ubatch) const;
+    void tree1seq_patch_mask(ggml_tensor * dst, const llama_ubatch * ubatch) const;
+    bool tree1seq_commit(llama_seq_id seq, const int32_t * path_cols, int32_t n);
+
     // emplace the ubatch context into slot: [sinfo.idxs[0...ubatch.n_tokens - 1]]
     void apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch);
 
@@ -726,6 +740,21 @@ private:
     // the current index from where we start searching for a free slot in the ring buffer of KV cells (see find_slot())
     // note: this is not part of the KV state and it's only used to speed-up the find_slot() method
     std::vector<uint32_t> v_heads;
+
+    // TREE1SEQ state per sequence (see tree1seq_arm)
+    struct tree1seq_state {
+        bool armed     = false; // set by tree1seq_arm, consumed by the ubatch that holds the tree
+        bool recorded  = false; // the columns' cells are known (until tree1seq_commit or the next arm)
+        bool mask_live = false; // the recorded ubatch is the current one (its KQ mask gets the ancestor bits)
+        std::vector<int32_t>  parent;
+        std::vector<int32_t>  depth;
+        std::vector<uint64_t> anc;
+        std::vector<int32_t>  col_ub;          // ubatch row of each column
+        uint32_t              cell0 = 0;       // cell of column 0; column c is cell cell0 + c
+        llama_pos             pos0  = -1;      // position of column 0
+        const llama_pos *     ub_pos = nullptr; // identifies the recorded ubatch
+    };
+    std::map<llama_seq_id, tree1seq_state> tree1;
     bool first_fit = false;
 
     // [INKB1] b1_undo_mark / b1_undo
@@ -1015,3 +1044,6 @@ private:
     // see llama_kv_cache::get_n_kv_rows
     uint32_t n_kv_rows = 0;
 };
+
+// TREE1SEQ: the next ubatch of seq carries an armed tree (its positions repeat and fall back by design)
+bool llama_tree1seq_armed(const llama_memory_i * mem, llama_seq_id seq);

@@ -13880,6 +13880,25 @@ uint32_t llama_n_rs_seq(const llama_context * ctx) {
     return ctx->get_cparams().n_rs_seq;
 }
 
+// TREE1SEQ: a plain KV cache only (hybrid/recurrent memory needs the tree recurrence kernel, not written yet)
+const char * llama_tree1seq_unsupported(llama_context * ctx) {
+    auto * kv = ctx ? dynamic_cast<llama_kv_cache *>(ctx->get_memory()) : nullptr;
+    if (kv == nullptr) {
+        return "the memory is not a plain KV cache (recurrent/hybrid layers need the tree recurrence kernel; iSWA not handled)";
+    }
+    return kv->tree1seq_unsupported();
+}
+
+bool llama_tree1seq_set(llama_context * ctx, llama_seq_id seq, const int32_t * parent, int32_t n_cols) {
+    auto * kv = ctx ? dynamic_cast<llama_kv_cache *>(ctx->get_memory()) : nullptr;
+    return kv != nullptr && kv->tree1seq_arm(seq, parent, n_cols);
+}
+
+bool llama_tree1seq_commit(llama_context * ctx, llama_seq_id seq, const int32_t * path_cols, int32_t n) {
+    auto * kv = ctx ? dynamic_cast<llama_kv_cache *>(ctx->get_memory()) : nullptr;
+    return kv != nullptr && kv->tree1seq_commit(seq, path_cols, n);
+}
+
 bool llama_gdn_replay_enabled(const llama_context * ctx) {
     return ctx != nullptr && ctx->is_gdn_replay();
 }

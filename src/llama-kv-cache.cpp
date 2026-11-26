@@ -5607,7 +5607,13 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
             GGML_ASSERT(attn_mask.rows->ne[0] == dst->ne[0] && attn_mask.rows->ne[1] == dst->ne[3]);
         }
 
-        set_input_kq_mask(dst, ubatch, causal_attn, rows, attn_mask.block_uniform);
+        // TREE1SEQ: the tree's ubatch fills the mask on the host (no deferred device fill) and gets the ancestor bits
+        const bool tree = tree1seq_live(ubatch);
+        set_input_kq_mask(dst, ubatch, causal_attn, rows, attn_mask.block_uniform, /*allow_defer=*/ !tree);
+        if (tree) {
+            GGML_ASSERT(rows == nullptr && "TREE1SEQ: kv_rows not supported");
+            tree1seq_patch_mask(dst, ubatch);
+        }
     }
 }
 
@@ -8117,6 +8123,7 @@ bool llama_kv_cache_context::apply() {
     }
 
     kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
+    kv->tree1seq_record(sinfos[i_cur], ubatches[i_cur]); // TREE1SEQ: no-op unless llama_tree1seq_set armed a tree
     n_kv      = kv->get_n_kv(sinfos[i_cur]);
     n_kv_rows = kv->get_n_kv_rows(ubatches[i_cur]);
 
@@ -8432,7 +8439,11 @@ void llama_kv_cache_context::set_input_attn_mask(const llm_attn_mask & attn_mask
 
 void llama_kv_cache_context::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const {
     // fork compat: the dense mask without kv_rows (callers not yet on set_input_attn_mask)
-    kv->set_input_kq_mask(dst, ubatch, causal_attn);
+    const bool tree = kv->tree1seq_live(ubatch);
+    kv->set_input_kq_mask(dst, ubatch, causal_attn, nullptr, false, /*allow_defer=*/ !tree);
+    if (tree) {
+        kv->tree1seq_patch_mask(dst, ubatch);
+    }
 }
 
 void llama_kv_cache_context::set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const {
@@ -8477,4 +8488,186 @@ void llama_kv_cache_context::get_prev_tokens(const llama_ubatch & ubatch, uint32
 
 ggml_tensor * llama_kv_cache_context::get_sj_kvarn_body(int32_t il) const {
     return kv->get_sj_kvarn_body(il);
+}
+
+//
+// TREE1SEQ: tree verify in one sequence (see llama_tree1seq_set in llama.h)
+//
+
+const char * llama_kv_cache::tree1seq_unsupported() const {
+    if (other) {
+        return "shared-cell KV cache";
+    }
+    if (sj_kvarn.enabled()) {
+        return "SJ-KVaRN KV (ring rows and sealed records need the tree compaction kernel)";
+    }
+    if (v_cells.size() != 1) {
+        return "more than one KV stream";
+    }
+    if (swa_type != LLAMA_SWA_TYPE_NONE) {
+        return "sliding-window KV";
+    }
+    if (v_trans) {
+        return "transposed V (flash attention off)";
+    }
+    for (const auto & l : layers) {
+        if (l.k_scale || l.v_scale || l.body || l.shared) {
+            return "KV layout with per-cell side tensors";
+        }
+    }
+    return nullptr;
+}
+
+bool llama_kv_cache::tree1seq_arm(llama_seq_id seq, const int32_t * parent, int32_t n_cols) {
+    tree1.erase(seq);
+    if (tree1seq_unsupported() || seq < 0 || n_cols < 1 || n_cols > 64 || parent == nullptr || parent[0] != -1) {
+        return false;
+    }
+    tree1seq_state t;
+    t.parent.assign(parent, parent + n_cols);
+    t.depth.assign(n_cols, 0);
+    t.anc.assign(n_cols, 1);
+    for (int32_t c = 1; c < n_cols; ++c) {
+        const int32_t p = parent[c];
+        if (p < 0 || p >= c) {
+            return false;
+        }
+        t.depth[c] = t.depth[p] + 1;
+        t.anc[c]   = t.anc[p] | (uint64_t(1) << c);
+    }
+    t.armed = true;
+    tree1[seq] = std::move(t);
+    return true;
+}
+
+void llama_kv_cache::tree1seq_record(const slot_info & sinfo, const llama_ubatch & ubatch) {
+    for (auto & [seq, t] : tree1) {
+        t.mask_live = false;
+        if (!t.armed) {
+            continue;
+        }
+        std::vector<int32_t> rows;
+        for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+            if (ubatch.n_seq_id[i] >= 1 && ubatch.seq_id[i][0] == seq) {
+                rows.push_back((int32_t) i);
+            }
+        }
+        if (rows.empty()) {
+            continue; // the tree is in a later ubatch
+        }
+        const int32_t n = (int32_t) t.parent.size();
+        GGML_ASSERT((int32_t) rows.size() >= n && "TREE1SEQ: the tree columns must be in one ubatch (n_ubatch too small)");
+        GGML_ASSERT(sinfo.n_stream() == 1);
+        t.col_ub.assign(rows.end() - n, rows.end());
+        t.cell0 = sinfo.idxs[0][t.col_ub[0]];
+        t.pos0  = ubatch.pos[t.col_ub[0]];
+        for (int32_t c = 0; c < n; ++c) {
+            const int32_t i = t.col_ub[c];
+            GGML_ASSERT(ubatch.n_seq_id[i] == 1 && "TREE1SEQ: a tree row belongs to its sequence only");
+            GGML_ASSERT(sinfo.idxs[0][i] == t.cell0 + (uint32_t) c && "TREE1SEQ: tree columns need consecutive cells");
+            GGML_ASSERT(ubatch.pos[i] == t.pos0 + t.depth[c] && "TREE1SEQ: a column's position is column 0's + its depth");
+        }
+        t.ub_pos    = ubatch.pos;
+        t.armed     = false;
+        t.recorded  = true;
+        t.mask_live = true;
+    }
+}
+
+bool llama_kv_cache::tree1seq_live(const llama_ubatch * ubatch) const {
+    for (const auto & [seq, t] : tree1) {
+        if (t.mask_live && ubatch && ubatch->pos == t.ub_pos) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void llama_kv_cache::tree1seq_patch_mask(ggml_tensor * dst, const llama_ubatch * ubatch) const {
+    GGML_ASSERT(dst->ne[2] == 1 && dst->ne[3] == 1 && "TREE1SEQ: one stream, mask broadcast over heads");
+    const int64_t n_kv = dst->type == GGML_TYPE_I32 ? (int64_t) dst->op_params[0] : dst->ne[0];
+    const ggml_fp16_t drop16 = ggml_fp32_to_fp16(-INFINITY);
+    for (const auto & [seq, t] : tree1) {
+        if (!t.mask_live || ubatch == nullptr || ubatch->pos != t.ub_pos) {
+            continue;
+        }
+        const int32_t n = (int32_t) t.parent.size();
+        for (int32_t ci = 0; ci < n; ++ci) {
+            char * row = (char *) dst->data + (size_t) t.col_ub[ci] * dst->nb[1];
+            for (int32_t cj = 1; cj < n; ++cj) {
+                const int64_t cell = (int64_t) t.cell0 + cj;
+                if ((t.anc[ci] >> cj & 1) || cell >= n_kv) {
+                    continue;
+                }
+                switch (dst->type) {
+                    case GGML_TYPE_I32: ((uint32_t *) row)[cell / 32] &= ~(uint32_t(1) << (cell % 32)); break;
+                    case GGML_TYPE_F16: ((ggml_fp16_t *) row)[cell] = drop16; break;
+                    case GGML_TYPE_F32: ((float *) row)[cell] = -INFINITY; break;
+                    default: GGML_ABORT("TREE1SEQ: mask type %s", ggml_type_name(dst->type));
+                }
+            }
+        }
+    }
+}
+
+bool llama_kv_cache::tree1seq_commit(llama_seq_id seq, const int32_t * path_cols, int32_t n) {
+    auto it = tree1.find(seq);
+    if (it == tree1.end() || !it->second.recorded || n < 1 || path_cols == nullptr || path_cols[0] != 0) {
+        return false;
+    }
+    const tree1seq_state t = std::move(it->second);
+    tree1.erase(it);
+    const int32_t n_cols = (int32_t) t.parent.size();
+    for (int32_t d = 1; d < n; ++d) {
+        if (path_cols[d] <= 0 || path_cols[d] >= n_cols || t.parent[path_cols[d]] != path_cols[d - 1]) {
+            return false;
+        }
+    }
+    auto & cells = v_cells[0];
+
+    // K/V rows: depth d takes column path_cols[d] (>= d, rising along the path: in-place safe in increasing d)
+    std::vector<uint8_t> buf;
+    for (int32_t d = 1; d < n; ++d) {
+        const uint32_t src = t.cell0 + (uint32_t) path_cols[d];
+        const uint32_t dst = t.cell0 + (uint32_t) d;
+        if (src == dst) {
+            continue;
+        }
+        for (const auto & l : layers) {
+            for (ggml_tensor * x : { l.k, l.v }) {
+                if (x == nullptr) {
+                    continue;
+                }
+                const size_t row = x->nb[1];
+                buf.resize(row);
+                ggml_backend_tensor_get(x, buf.data(), (size_t) src * row, row);
+                ggml_backend_tensor_set(x, buf.data(), (size_t) dst * row, row);
+            }
+        }
+    }
+
+    // cell metadata: free every tree cell but column 0, then put the path back at depths 1..n-1
+    std::vector<llama_kv_cell_ext> ext(n);
+    for (int32_t d = 1; d < n; ++d) {
+        ext[d] = cells.ext_get(t.cell0 + (uint32_t) path_cols[d]);
+    }
+    for (int32_t c = 1; c < n_cols; ++c) {
+        const uint32_t i = t.cell0 + (uint32_t) c;
+        if (!cells.is_empty(i)) {
+            cells.rm(i);
+        }
+    }
+    for (int32_t d = 1; d < n; ++d) {
+        const uint32_t i = t.cell0 + (uint32_t) d;
+        cells.pos_set(i, t.pos0 + d);
+        cells.ext_set(i, ext[d]);
+        cells.seq_add(i, seq);
+    }
+    v_heads[0] = std::min<uint32_t>(v_heads[0], t.cell0 + (uint32_t) n);
+    return true;
+}
+
+bool llama_tree1seq_armed(const llama_memory_i * mem, llama_seq_id seq) {
+    const auto * kv = dynamic_cast<const llama_kv_cache *>(mem);
+    return kv != nullptr && kv->tree1seq_armed(seq);
 }
