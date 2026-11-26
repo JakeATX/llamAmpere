@@ -469,6 +469,12 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
         .vec_dot_type             = GGML_TYPE_F32,
         .nrows                    = 1,
     },
+    [GGML_TYPE_AI65NL] = {
+        .from_float               = NULL,
+        .vec_dot                  = NULL, // whole-operation slab reference path
+        .vec_dot_type             = GGML_TYPE_F32,
+        .nrows                    = 1,
+    },
     [GGML_TYPE_AIT2] = {
         .from_float               = NULL,
         .vec_dot                  = NULL,
@@ -1870,7 +1876,7 @@ void ggml_compute_forward_mul_mat(
         ggml_cpu_aif25v3_mul_mat(params, dst);
         return;
     }
-    if (ggml_ai4_rate(src0->type) != 0) {
+    if (ggml_ai4_rate(src0->type) != 0 || src0->type == GGML_TYPE_AI65NL) {
         ggml_compute_forward_mul_mat_ai4(params, dst);
         return;
     }
@@ -2618,7 +2624,7 @@ static void ggml_compute_forward_mul_mat_id(
         ggml_cpu_aif25v3_mul_mat_id(params, dst);
         return;
     }
-    if (ggml_ai4_rate(dst->src[0]->type) != 0) {
+    if (ggml_ai4_rate(dst->src[0]->type) != 0 || dst->src[0]->type == GGML_TYPE_AI65NL) {
         ggml_compute_forward_mul_mat_id_ai4(params, dst);
         return;
     }
@@ -3849,7 +3855,7 @@ struct ggml_cplan ggml_graph_plan(
                             cur = ggml_cpu_aif25v3_work_size(node, n_tasks);
                             break;
                         }
-                        if (ggml_ai4_rate(node->src[0]->type) != 0) {
+                        if (ggml_ai4_rate(node->src[0]->type) != 0 || node->src[0]->type == GGML_TYPE_AI65NL) {
                             cur = (size_t) n_tasks * 16 * node->src[0]->ne[0] * sizeof(float);
                             if (ggml_cpu_ai4_avx2_use(node)) {   // opt-in GGML_CPU_AI4_AVX2=1: + rotated activations
                                 cur = ggml_cpu_ai4_avx2_work_size(node, n_tasks);
@@ -3882,7 +3888,7 @@ struct ggml_cplan ggml_graph_plan(
                             cur = ggml_cpu_aif25v3_work_size(node, n_tasks);
                             break;
                         }
-                        if (ggml_ai4_rate(node->src[0]->type) != 0) {
+                        if (ggml_ai4_rate(node->src[0]->type) != 0 || node->src[0]->type == GGML_TYPE_AI65NL) {
                             cur = (size_t) n_tasks * 16 * node->src[0]->ne[0] * sizeof(float);
                             if (ggml_cpu_ai4_avx2_use(node)) {   // opt-in GGML_CPU_AI4_AVX2=1: + rotated activations
                                 cur = ggml_cpu_ai4_avx2_work_size(node, n_tasks);
@@ -4112,7 +4118,8 @@ static bool ggml_moe_cache_can_fuse(
 
     if (cgraph->nodes[node_n]->src[0] &&
             (ggml_ai4_rate(cgraph->nodes[node_n]->src[0]->type) != 0 ||
-             ggml_is_aif25_v3(cgraph->nodes[node_n]->src[0]->type))) {
+             ggml_is_aif25_v3(cgraph->nodes[node_n]->src[0]->type) ||
+             cgraph->nodes[node_n]->src[0]->type == GGML_TYPE_AI65NL)) {
         return false;
     }
 

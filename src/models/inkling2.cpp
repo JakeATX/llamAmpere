@@ -728,9 +728,10 @@ void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vec
             (loras == nullptr || loras->empty()) &&
             (hadamard_rotations == nullptr || hadamard_rotations->find(head) == hadamard_rotations->end())) {
         int64_t n_rows = hparams.n_vocab_unpadded;
-        // 16-row slab formats (AIT*_U, AIF25_U, AIT*_U2, AIF*_U2, and upcoming AI6.5NL/AI8H) require row counts aligned to 16
+        // 16-row slab formats (AIT*_U, AIF25_U, AIT*_U2, AIF*_U2, AI6.5NL, AIF25_V3) require row counts aligned to 16
         if (ggml_ai4_is_unit(head->type) || head->type == GGML_TYPE_AIF25_U || ggml_ai4v2_rate(head->type) > 0 ||
-                head->type == GGML_TYPE_AIF25_U2 || head->type == GGML_TYPE_AIF175_U2 || head->type == GGML_TYPE_AIF25_U2_512) {
+                head->type == GGML_TYPE_AIF25_U2 || head->type == GGML_TYPE_AIF175_U2 || head->type == GGML_TYPE_AIF25_U2_512 ||
+                head->type == GGML_TYPE_AI65NL || head->type == GGML_TYPE_AIF25_V3 || head->type == GGML_TYPE_AIF25_V3_128) {
             n_rows = std::min<int64_t>(head->ne[1], GGML_PAD(n_rows, 16));
         }
         if (n_rows < head->ne[1]) {

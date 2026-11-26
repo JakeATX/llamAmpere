@@ -891,6 +891,7 @@ set_tests_properties(test-gdn-conv-norm PROPERTIES SKIP_RETURN_CODE 77)
 llama_build_and_test(test-ait-format.cpp)
 llama_build_and_test(test-ai4-u2.cpp)
 llama_build_and_test(test-ai4-turbo-ids-route.cpp)   # [TURBO-IDS] direct-ids routing math vs the ids_helper contract (CPU only)
+llama_build_and_test(test-ai65nl-cpu.cpp)
 llama_build_and_test(test-gguf-deprecated-ai.cpp)
 
 llama_build_and_test(test-i8qk-ext-cpu.cpp LABEL "cpu" LINK ggml-base)

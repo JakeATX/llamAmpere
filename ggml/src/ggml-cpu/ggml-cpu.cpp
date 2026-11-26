@@ -489,7 +489,7 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
             if (ggml_ait_rate(src0->type) != 0) {
                 return false;   // AI+ tile layout: CUDA only
             }
-            if (ggml_ai4_rate(src0->type) != 0) {
+            if (ggml_ai4_rate(src0->type) != 0 || src0->type == GGML_TYPE_AI65NL) {
                 // reference path only (unit slab dequantize + f32 dot): 2-D weights, f32 activations
                 return src1->type == GGML_TYPE_F32 && src0->ne[2] == 1 && src0->ne[3] == 1 &&
                        src0->ne[0] % 128 == 0 && src0->ne[1] % 16 == 0 &&
@@ -524,7 +524,7 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
                 // opt-in EXL3 expert matmul (GGML_CPU_EXL3=1)
                 return ggml_cpu_exl3_enabled() && ggml_cpu_exl3_supported(op);
             }
-            if (ggml_ai4_rate(src0->type) != 0) {
+            if (ggml_ai4_rate(src0->type) != 0 || src0->type == GGML_TYPE_AI65NL) {
                 // unit slab reference path: 3-D expert stack, f32 activations
                 return src1->type == GGML_TYPE_F32 && src0->ne[3] == 1 &&
                        src0->ne[0] % 128 == 0 && src0->ne[1] % 16 == 0 &&

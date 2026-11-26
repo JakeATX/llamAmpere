@@ -321,6 +321,9 @@ extern "C" {
         GGML_TYPE_AIT2_U2_512 = 128,
         GGML_TYPE_AIT3_U2_512 = 129,
         GGML_TYPE_AIT4_U2_512 = 130, // the 4-bit sibling: 258 bytes per row and block, 4.03125 bpw
+        // AI6.5NL (Base-45 sign-magnitude paired non-linear INT8, SPAN=128): 16 rows x 128 K units = [fp16 d[16]][words[2][13][16]],
+        // 1,696 bytes per unit (106 bytes/row equiv, 6.625 bpw), universal K % 128 == 0, H256 rotation when K % 256 == 0 else H128.
+        GGML_TYPE_AI65NL = 131,
         GGML_TYPE_PQ2_0   = 142, // Prism group-128 ternary weights
         GGML_TYPE_PTQ1_0  = 143, // Prism packed group-128 ternary weights
         // FP8 E4M3 weights/KV (upstream ggml 68d20b884 uses 43, which is our TURBO2_0 - local ID 60 here;

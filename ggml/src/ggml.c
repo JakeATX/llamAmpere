@@ -11,6 +11,7 @@
 // FIXME: required here for quantization functions
 #include "ggml-quants.h"
 #include "ggml-aif25v3.h"
+#include "ggml-ai65nl.h"
 
 #ifdef GGML_USE_CPU_HBM
 #include <hbwmalloc.h>
@@ -986,6 +987,14 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .type_name                = "ait4_u",
         .blck_size                = 128,
         .type_size                = 66,
+        .is_quantized             = true,
+        .to_float                 = NULL, // 16-row units, not row-addressable
+        .from_float_ref           = NULL,
+    },
+    [GGML_TYPE_AI65NL] = {
+        .type_name                = "ai65nl",
+        .blck_size                = 128,
+        .type_size                = 106, // per row and 128 K (1696 B per 16-row slab, 6.625 bpw)
         .is_quantized             = true,
         .to_float                 = NULL, // 16-row units, not row-addressable
         .from_float_ref           = NULL,
@@ -9388,6 +9397,18 @@ size_t ggml_quantize_chunk(
         case GGML_TYPE_TQ4_1S:  result = quantize_tq4_1s(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_AIF25_V3:     result = quantize_aif25_v3    (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_AIF25_V3_128: result = quantize_aif25_v3_128(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
+        case GGML_TYPE_AI65NL:
+            {
+                GGML_ASSERT(nrows % AI65NL_SLAB_ROWS == 0 && n_per_row % AI65NL_SPAN == 0);
+                const size_t slab_bytes = ai65nl_slab_bytes(n_per_row);
+                const float * src_p = src + start;
+                char * dst_p = (char *) dst + start_row * row_size;
+                for (int64_t r = 0; r < nrows; r += AI65NL_SLAB_ROWS) {
+                    const bool ok = ai65nl_quantize_slab(src_p + r * n_per_row, n_per_row, dst_p + (size_t) (r / AI65NL_SLAB_ROWS) * slab_bytes);
+                    GGML_ASSERT(ok);
+                }
+                result = (size_t) nrows * row_size;
+            } break;
         case GGML_TYPE_F16:
             {
                 size_t elemsize = sizeof(ggml_fp16_t);

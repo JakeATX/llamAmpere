@@ -22,6 +22,7 @@
 #include "ggml-inkrel.h"
 #include "ggml-inksj.h"
 #include "ggml-inksjd128.h"
+#include "ggml-ai4-decode.h"
 #include "nmse-masked-inf.h"
 #include "../ggml/src/ggml-impl.h"
 #include "../ggml/src/ggml-ai4.h"
@@ -9184,7 +9185,7 @@ static void add_mmq_prefill_cases(std::vector<std::unique_ptr<test_case>> & case
 }
 
 static bool is_ai4_family(ggml_type t) {
-    return ggml_ai4_rate(t) != 0;
+    return ggml_ai4_rate(t) != 0 || t == GGML_TYPE_AI65NL;
 }
 
 static bool is_aif25_v3_family(ggml_type t) {
@@ -9220,13 +9221,39 @@ static void init_tensor_aif25_v3_random(ggml_tensor * t, const std::vector<bool>
 }
 
 static void init_tensor_ai4_random(ggml_tensor * t, const std::vector<bool> * used = nullptr) {
-    const int v2 = ggml_ai4v2_chunks(t->type);   // row-scale block = 16 rows x 640 K (5 chunks) or 512 K (4 chunks): [d[16]][chunks x 16k-byte tiles]; 0 = unit layout
+    const bool is_ai65nl = (t->type == GGML_TYPE_AI65NL);
+    const int v2 = is_ai65nl ? 0 : ggml_ai4v2_chunks(t->type);   // row-scale block = 16 rows x 640 K (5 chunks) or 512 K (4 chunks): [d[16]][chunks x 16k-byte tiles]; 0 = unit layout
     GGML_ASSERT(is_ai4_family(t->type) && ggml_is_contiguous(t) && t->ne[0] % (v2 ? 128*v2 : 128) == 0 && t->ne[1] % 16 == 0);
     std::random_device rd;
     const char * seed_env = getenv("GGML_TEST_SEED");
     std::mt19937 rng(seed_env ? (unsigned) strtoul(seed_env, nullptr, 10) : rd());
-    std::uniform_real_distribution<float> ud(0.002f, 0.02f);
     std::vector<uint8_t> buf(ggml_nbytes(t));
+    if (is_ai65nl) {
+        const int64_t K = t->ne[0];
+        const int64_t M = t->ne[1];
+        const int64_t n_exp = t->ne[2] * t->ne[3];
+        const int64_t n_slabs = M / 16;
+        const size_t sb = ggml_ai4_slab_nbytes(GGML_TYPE_AI65NL, K);
+        std::normal_distribution<float> nd(0.0f, 0.25f);
+        std::vector<float> slab_f32((size_t) 16 * (size_t) K);
+        for (int64_t e = 0; e < n_exp; ++e) {
+            uint8_t * eptr = buf.data() + (size_t) e * (size_t) n_slabs * sb;
+            if (used && !(*used)[(size_t) e]) {
+                memset(eptr, 0xFF, (size_t) n_slabs * sb);
+                continue;
+            }
+            for (int64_t g = 0; g < n_slabs; ++g) {
+                for (float & v : slab_f32) {
+                    v = nd(rng);
+                }
+                const bool ok = ggml_ai65nl_quantize_slab(slab_f32.data(), K, eptr + (size_t) g * sb, sb);
+                GGML_ASSERT(ok);
+            }
+        }
+        ggml_backend_tensor_set(t, buf.data(), 0, buf.size());
+        return;
+    }
+    std::uniform_real_distribution<float> ud(0.002f, 0.02f);
     // one unit = 16 rows x 128 K: [fp16 row scales d[16]][16k-byte trellis tiles]
     const size_t bb  = (size_t) (32 + (v2 ? v2 : 1)*256*ggml_ai4_rate(t->type));
     const size_t nsc = 16;
@@ -20492,6 +20519,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         for (int64_t n : {1, 9, 512}) {
             test_cases.emplace_back(new test_mul_mat_ai4(48, n, 1024, type));
         }
+    }
+    // AI65NL (Base-45 Sign-Magnitude Paired Non-Linear INT8, universal K % 128 == 0): decode, batch, MoE, H128 tails.
+    for (int64_t n : {1, 4, 5, 8, 9, 16, 64, 129, 512}) {
+        test_cases.emplace_back(new test_mul_mat_ai4(48,  n, 1024, GGML_TYPE_AI65NL));
+        test_cases.emplace_back(new test_mul_mat_ai4(640, n, 1152, GGML_TYPE_AI65NL));
+        test_cases.emplace_back(new test_mul_mat_ai4(640, n, 2560, GGML_TYPE_AI65NL));
+    }
+    for (int n : {1, 5, 8, 9, 32, 129}) {
+        for (bool dup : {false, true}) {
+            test_cases.emplace_back(new test_mul_mat_id_ai4(GGML_TYPE_AI65NL, 16, 4, true,  64, n, 1152, dup));
+            test_cases.emplace_back(new test_mul_mat_id_ai4(GGML_TYPE_AI65NL, 16, 4, false, 64, n, 2560, dup));
+        }
+        test_cases.emplace_back(new test_mul_mat_id_ai4(GGML_TYPE_AI65NL, 8, 4, false, 32, n, 1152, true, true, 1));
     }
     for (ggml_type type : {GGML_TYPE_AIT4_U, GGML_TYPE_AIT5_U}) {
         test_cases.emplace_back(new test_mul_mat_ai4(48, 5, 384, type));
