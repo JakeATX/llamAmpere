@@ -1128,7 +1128,9 @@ struct llama_model {
 
     void pin_borrowed_host_tensor(ggml_tensor * tensor) const;
     void register_moe_bank();
-    void load_head_hotword(); // HOTWORD-ROWS: LLAMA_HEAD_HOTWORD side file (no-op when unset)
+    // HOTWORD-ROWS: LLAMA_HEAD_HOTWORD side file (no-op when unset). head2_state: 1 = the LLAMA_HEAD2 two-stage head is on,
+    // 0 = off, -1 = unknown (no_alloc pass: its conditions are checked)
+    void load_head_hotword(int head2_state);
     size_t drop_moe_bank_host_copies(); // arena bytes released
 
     virtual void load_stats  (llama_model_loader & ml) = 0;

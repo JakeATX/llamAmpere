@@ -21,7 +21,17 @@
 #include <stdexcept>
 #include <vector>
 
-void llama_model::load_head_hotword() {
+// the conditions under which llama_head2_prepare (llama-model.cpp) hands the head to the CUDA two-stage head, minus the
+// backend's own accept: used where that function has not run (the no_alloc memory-fit pass)
+static bool head2_would_engage(const ggml_tensor * output, const ggml_tensor * tok_embd) {
+    const char * env = getenv("LLAMA_HEAD2");
+    const int mode = env ? atoi(env) : 0;
+    const char * d1 = getenv("LLAMA_D1_HEAD");
+    return (mode == 1 || mode == 2) && output != nullptr && output != tok_embd && output->type == GGML_TYPE_Q8_0 &&
+            !(d1 && *d1) && ggml_backend_reg_by_name("CUDA") != nullptr;
+}
+
+void llama_model::load_head_hotword(int head2_state) {
     const char * path = getenv("LLAMA_HEAD_HOTWORD");
     if (path == nullptr || path[0] == '\0' || strcmp(path, "0") == 0) {
         return;
@@ -30,11 +40,15 @@ void llama_model::load_head_hotword() {
         LLAMA_LOG_WARN("%s: LLAMA_HEAD_HOTWORD: the model has no loaded 2-D output head, hot rows not used\n", __func__);
         return;
     }
-    if (const char * h2 = getenv("LLAMA_HEAD2"); h2 && atoi(h2) != 0) {
-        // the two-stage head leaves non-top-K logits at -inf; finite hot logits written over them would break it
-        LLAMA_LOG_WARN("%s: LLAMA_HEAD_HOTWORD: not used with LLAMA_HEAD2\n", __func__);
+    // the two-stage head leaves non-top-K logits at -inf; finite hot logits written over them would break it. Refused
+    // only when it is on (state from llama_head2_prepare; in the no_alloc pass, its conditions)
+    if (head2_state > 0 || (head2_state < 0 && head2_would_engage(output, tok_embd))) {
+        LLAMA_LOG_WARN("%s: LLAMA_HEAD_HOTWORD: not used, the LLAMA_HEAD2 two-stage head is on\n", __func__);
         return;
     }
+    // memory-fit dry run (no_alloc): the hot rows go on a 0-size placeholder buffer like every weight, so the fit
+    // counts their bytes; no data is read or written
+    const bool dry = no_alloc();
 
     ggml_context * hctx = nullptr;
     gguf_init_params gp = { /*.no_alloc =*/ false, /*.ctx =*/ &hctx };
@@ -70,9 +84,17 @@ void llama_model::load_head_hotword() {
     }
 
     // membership check: on a head type with row-wise dequant, the hot rows must point the same way as the file's rows
-    // (a side file of another model fails here). Slab formats (16-row units) have no row-wise dequant: skipped.
+    // (a side file of another model fails here). Skipped: slab formats (16-row units, no row-wise dequant), a
+    // Hadamard-folded head (rotated rows; the fork table and upstream prism.hadamard are one table, hdmd.rot, plus
+    // hdmd.weight_blocks from the metadata), and the no_alloc pass (no data).
     float cos_min = 2.0f;
-    {
+    const char * skip_why = "slab head type";
+    if (dry) {
+        skip_why = "no_alloc pass";
+    } else if (hadamard_rotations.count(output) != 0 || hdmd.weight_blocks.count("output.weight") != 0) {
+        skip_why = "Hadamard-folded head";
+    }
+    if (!dry) {
         const ggml_type ht = output->type;
         const bool row_wise = ht == GGML_TYPE_F32 || ht == GGML_TYPE_F16 || ht == GGML_TYPE_BF16 || ht == GGML_TYPE_Q8_0 ||
                 ht == GGML_TYPE_Q6_K || ht == GGML_TYPE_Q5_K || ht == GGML_TYPE_Q4_K || ht == GGML_TYPE_Q3_K ||
@@ -80,8 +102,7 @@ void llama_model::load_head_hotword() {
                 ht == GGML_TYPE_Q5_0;
         const ggml_type_traits * th = ggml_get_type_traits(ht);
         const ggml_type_traits * tq = ggml_get_type_traits(GGML_TYPE_Q8_0);
-        // a Hadamard-folded head stores rotated rows: no row-wise comparison with the unrotated hot rows
-        const bool rotated = hadamard_rotations.count(output) != 0;
+        const bool rotated = hadamard_rotations.count(output) != 0 || hdmd.weight_blocks.count("output.weight") != 0;
         if (row_wise && !rotated && th->to_float != nullptr && ggml_is_contiguous(output)) {
             std::vector<uint8_t> raw(output->nb[1]);
             std::vector<float> a(n_embd), b(n_embd);
@@ -120,19 +141,24 @@ void llama_model::load_head_hotword() {
             }
         }
     }
+    // no_alloc: create_derived_tensor puts them on a 0-size placeholder buffer (sized by memory_breakdown)
     output_hot     = create_derived_tensor(buft, GGML_TYPE_Q8_0, n_embd, k, "output_hot.weight");
     output_hot_ids = create_derived_tensor(buft, GGML_TYPE_I32,  k,      1, "output_hot.ids");
-    ggml_backend_tensor_set(output_hot,     w->data,   0, ggml_nbytes(w));
-    ggml_backend_tensor_set(output_hot_ids, ids->data, 0, ggml_nbytes(ids));
+    if (!dry) {
+        ggml_backend_tensor_set(output_hot,     w->data,   0, ggml_nbytes(w));
+        ggml_backend_tensor_set(output_hot_ids, ids->data, 0, ggml_nbytes(ids));
+    }
     output_hot_max = id[k - 1];
 
     const int64_t kmode = gguf_find_key(g, "hotword.mode");
     const int64_t kcov  = gguf_find_key(g, "hotword.coverage");
-    char cos_str[48] = "skipped (slab or rotated head)";
+    char cos_str[64];
+    snprintf(cos_str, sizeof(cos_str), "skipped (%s)", skip_why);
     if (cos_min <= 1.5f) {
         snprintf(cos_str, sizeof(cos_str), "min %.4f", cos_min);
     }
-    LLAMA_LOG_INFO("%s: LLAMA_HEAD_HOTWORD: %lld %s hot rows (coverage %.4f) as Q8_0 over the %s head, %.2f MiB on %s, row check %s\n",
+    LLAMA_LOG_INFO("%s: LLAMA_HEAD_HOTWORD: %lld %s hot rows (coverage %.4f) as Q8_0 over the %s head, %.2f MiB on %s%s, row check %s\n",
             __func__, (long long) k, kmode >= 0 ? gguf_get_val_str(g, kmode) : "?", kcov >= 0 ? gguf_get_val_f32(g, kcov) : -1.0f,
-            ggml_type_name(output->type), (ggml_nbytes(w) + ggml_nbytes(ids)) / 1048576.0, ggml_backend_buft_name(buft), cos_str);
+            ggml_type_name(output->type), (ggml_nbytes(w) + ggml_nbytes(ids)) / 1048576.0, ggml_backend_buft_name(buft),
+            dry ? " (no_alloc placeholder)" : "", cos_str);
 }
