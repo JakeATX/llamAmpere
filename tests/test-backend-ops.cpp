@@ -15242,6 +15242,8 @@ struct test_flash_attn_ext_sj_kvarn : public test_case {
                          //      bias that differs per q head (also within one KV group)
     const int data_case; // nonzero cases are CUDA differential checks over exceptional Q/K/V data
     const int compact_bound;
+    float  v_scale_mult = 1.0f;    // > 1: stress large Vscale/Vzero dynamic range (e.g. PV16 overflow guard)
+    double max_err_override = 0.0; // > 0: tighter NMSE tolerance check for rot != 2
     unsigned init_epoch = 0; // changed device inputs at fixed captured pointers on replay
     static constexpr int64_t D = 256;
     const int64_t G; // fork: record group size (ARG3 fill cases use 256)
@@ -15291,6 +15293,12 @@ struct test_flash_attn_ext_sj_kvarn : public test_case {
         }
         if (G != 128) {
             result += ",group_size=" + std::to_string(G);
+        }
+        if (v_scale_mult != 1.0f) {
+            result += ",v_scale_mult=" + std::to_string(v_scale_mult);
+        }
+        if (max_err_override > 0.0) {
+            result += ",tol=" + std::to_string(max_err_override);
         }
         return result;
     }
@@ -15369,7 +15377,7 @@ struct test_flash_attn_ext_sj_kvarn : public test_case {
     }
 
     double max_nmse_err() override {
-        return rot == 2 ? 0.0 : 5e-4;
+        return rot == 2 ? 0.0 : (max_err_override > 0.0 ? max_err_override : 5e-4);
     }
 
     test_flash_attn_ext_sj_kvarn(int64_t n_q = 1, int64_t nh = 16, int64_t hkv = 2, int64_t n_groups = 3, int64_t n_ring = 300, bool row_mask = false, bool attn_options = false, ggml_type staging_type = GGML_TYPE_F16, int64_t S = 128, bool f16_sink = false, ggml_type body_type = GGML_TYPE_F32, int bits_k = 4, int bits_v = 4, int rot = 0, int ns = 0, int mask_mode = 0, int data_case = 0, int compact_bound = 0, int64_t group_size = 128)
@@ -15733,8 +15741,8 @@ struct test_flash_attn_ext_sj_kvarn : public test_case {
                     }
                     for (int64_t t2 = 0; t2 < G; ++t2) {
                         put(rec, k_tok   + 2*t2, uni(0.5f, 1.5f));
-                        put(rec, v_scale + 2*t2, uni(0.02f, 0.08f));
-                        put(rec, v_zero  + 2*t2, uni(-0.6f, -0.2f));
+                        put(rec, v_scale + 2*t2, uni(0.02f, 0.08f) * v_scale_mult);
+                        put(rec, v_zero  + 2*t2, uni(-0.6f, -0.2f) * v_scale_mult);
                     }
                     if (r == 0) {
                         if (data_case == 3) { put(rec, k_scale, std::numeric_limits<float>::quiet_NaN()); }
@@ -24442,6 +24450,45 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(12, 24, 4,  7,  300, false, false, GGML_TYPE_TQ6_0, 128, true,  GGML_TYPE_F32, 4, 4, 1, 0, 7));
     test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(12, 24, 4,  7,  300, false, false, GGML_TYPE_TQ6_0, 128, true,  GGML_TYPE_F32, 4, 4, 1, 0, 10));
     test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(12, 16, 4,  7,  300, false, false, GGML_TYPE_TQ6_0, 128, true,  GGML_TYPE_F32, 4, 4, 2));
+    // [WIDEVERIFY W4] FP16-accumulate PV (GGML_SJKVARN_WIDE_VERIFY=1 GGML_SJKVARN_WIDE_VERIFY_PV16=1, plus _MIN=8):
+    // tighter NMSE tolerance check (1e-4 vs CPU) across M_TILES=3..6 (widths 8, 9, 12, 16), uneven splits (13, 97),
+    // row_mask, dead-record/strip masks (mask_mode 2/8), high-Vscale overflow guard (v_scale_mult=10000 -> Vscale 200..800,
+    // which would overflow unscaled fp16 PV), bit-exact rot=2 under high Vscale, paged ns=2, plus decline controls
+    // (width 7, turbo4 body, GQA 4, per-head mask_mode 7/10, lse_out, sinks_only, softcap+sinks).
+    {
+        auto add_w4 = [&](test_flash_attn_ext_sj_kvarn * t, double tol = 1e-4, float vs_mult = 1.0f) {
+            t->max_err_override = tol;
+            t->v_scale_mult     = vs_mult;
+            test_cases.emplace_back(t);
+        };
+        for (int64_t n_q : {8, 9, 12, 16}) {
+            add_w4(new test_flash_attn_ext_sj_kvarn(n_q, 24, 4, 97,  300, false, false, GGML_TYPE_TQ6_0, 128, true,  GGML_TYPE_F32, 4, 4, 1));
+            add_w4(new test_flash_attn_ext_sj_kvarn(n_q, 24, 4, 13,  300, false, false, GGML_TYPE_TQ6_0, 128, true,  GGML_TYPE_F32, 4, 4, 1), 1e-4, 10000.0f);
+        }
+        for (int64_t n_q : {9, 12, 16}) {
+            add_w4(new test_flash_attn_ext_sj_kvarn(n_q, 24, 4, 13, 1100, true,  false, GGML_TYPE_TQ6_0, 128, true,  GGML_TYPE_F32, 4, 4, 0));
+        }
+        add_w4(new test_flash_attn_ext_sj_kvarn(16, 24, 4, 13,  300, false, false, GGML_TYPE_TQ6_0, 128, true,  GGML_TYPE_F32, 4, 4, 0), 1e-4, 10000.0f);
+        add_w4(new test_flash_attn_ext_sj_kvarn(16, 24, 4, 13,  300, false, false, GGML_TYPE_TQ6_0, 128, true,  GGML_TYPE_F32, 4, 4, 2), 0.0,  10000.0f);
+        add_w4(new test_flash_attn_ext_sj_kvarn(12, 24, 4, 13,  400, false, false, GGML_TYPE_TQ6_0, 128, true,  GGML_TYPE_F32, 4, 4, 1, 2), 1e-4, 10000.0f);
+        add_w4(new test_flash_attn_ext_sj_kvarn(16, 24, 4, 13,  300, false, false, GGML_TYPE_TQ6_0, 128, true,  GGML_TYPE_F32, 4, 4, 1, 0, 2));
+        add_w4(new test_flash_attn_ext_sj_kvarn(12, 24, 4, 13,  300, false, false, GGML_TYPE_TQ6_0, 128, true,  GGML_TYPE_F32, 4, 4, 1, 0, 8));
+        // Decline controls under WIDE_VERIFY=1 + PV16=1 (+ MIN=8): must cleanly decline wide verify and pass fallback.
+        test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn( 7, 24, 4, 13,  300, false, false, GGML_TYPE_TQ6_0, 128, true,  GGML_TYPE_F32, 4, 4, 1));
+        test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(16, 24, 4,  7,  300, false, false, GGML_TYPE_TQ6_0, 128, true,  GGML_TYPE_TURBO4_0));
+        test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(16, 16, 4,  7,  300, false, false, GGML_TYPE_TQ6_0, 128, true,  GGML_TYPE_F32, 4, 4, 1));
+        test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(16, 24, 4,  7,  300, false, false, GGML_TYPE_TQ6_0, 128, true,  GGML_TYPE_F32, 4, 4, 1, 0, 7));
+        test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(16, 24, 4,  7,  300, false, false, GGML_TYPE_TQ6_0, 128, true,  GGML_TYPE_F32, 4, 4, 1, 0, 10));
+        {
+            auto * t_lse = new test_flash_attn_ext_sj_kvarn(16, 24, 4, 7, 300, false, false, GGML_TYPE_TQ6_0, 128, true, GGML_TYPE_F32, 4, 4, 1);
+            t_lse->lse_out = true;
+            test_cases.emplace_back(t_lse);
+            auto * t_sinks = new test_flash_attn_ext_sj_kvarn(16, 24, 4, 7, 300, false, false, GGML_TYPE_TQ6_0, 128, true, GGML_TYPE_F32, 4, 4, 1);
+            t_sinks->sinks_only = true;
+            test_cases.emplace_back(t_sinks);
+        }
+        test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(12, 24, 4,  7,  300, false, true,  GGML_TYPE_TQ6_0, 128, true,  GGML_TYPE_F32, 4, 4, 0));
+    }
     test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(12,  4, 4, 2, 200)); // GQA 1, 12 rows
     // V16 single-pass 4/4 verify coverage: partial-warp widths (9/10/12/15/16), multi-group bodies, Q8_0/TQ6_0 staging,
     // f16_sink off/on, rot=0/1/2, even GQA 2/4/8, and a 1-group body (small split count).
