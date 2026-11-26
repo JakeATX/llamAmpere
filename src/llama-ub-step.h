@@ -47,6 +47,12 @@ static inline uint32_t llama_ub_step_next(uint32_t rows, uint32_t floor, bool fi
     return next > floor ? next : floor;
 }
 
+// Floor of the reserve-error path with the fine ladder: never below 512 rows (or -ub when smaller), so only tested
+// sizes are reachable (4096 3072 2048 1536 1024 768 512); the base path keeps its own floor.
+static inline uint32_t llama_ub_fine_floor(uint32_t base_floor, uint32_t n_ubatch) {
+    return std::min(n_ubatch, std::max(base_floor, 512u));
+}
+
 struct llama_ub_loan_plan_t {
     bool     ok        = false;
     size_t   chunk     = 0;  // bytes per chunk (aligned)

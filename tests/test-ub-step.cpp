@@ -85,6 +85,25 @@ int main() {
         CHECK(p1.n_total <= p2.n_total);
         CHECK(p1.chunk * (p1.n_total - 1) >= bytes);
     }
+    {
+        // fine error path: floor 512 (or -ub when smaller); every rung reachable from any start is a tested size
+        CHECK(llama_ub_fine_floor(256, 4096) == 512);
+        CHECK(llama_ub_fine_floor(256, 384) == 384);
+        CHECK(llama_ub_fine_floor(1024, 4096) == 1024);
+        const uint32_t ok[] = { 4096, 3072, 2048, 1536, 1024, 768, 512 };
+        for (uint32_t start : { 4096u, 3072u, 2048u, 1536u, 1024u, 768u }) {
+            const uint32_t fl = llama_ub_fine_floor(256, 4096);
+            for (uint32_t r = start; r > fl;) {
+                r = llama_ub_step_next(r, fl, true);
+                bool in = false;
+                for (uint32_t o : ok) { in = in || r == o; }
+                CHECK(in);
+                CHECK(r >= 512);
+            }
+        }
+        CHECK(llama_ub_step_next(768, llama_ub_fine_floor(256, 4096), true) == 512);
+        CHECK(llama_ub_step_next(768, 256, false) == 384); // base (flag off) unchanged
+    }
     if (n_fail) {
         fprintf(stderr, "test-ub-step: %d failures\n", n_fail);
         return 1;

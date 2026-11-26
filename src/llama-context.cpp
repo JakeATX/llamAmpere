@@ -7374,12 +7374,14 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
                 if (ub_loan_active) { ub_loan_end(); }
                 throw;
             }
-            const uint32_t floor = std::min(cparams.n_ubatch, std::max(256u, cparams.n_seq_max));
+            const bool fine = llama_ub_step_fine_on(); // UBSTEP: fine ladder, floor 512, no 384
+            const uint32_t floor = fine ? llama_ub_fine_floor(std::min(cparams.n_ubatch, std::max(256u, cparams.n_seq_max)), cparams.n_ubatch)
+                                        : std::min(cparams.n_ubatch, std::max(256u, cparams.n_seq_max));
             LLAMA_LOG_WARN("%s: dynamic scratch %u rows failed%s: %s\n", __func__, rows,
                     ub_loan_active ? " in the KV loan" : "", error.what());
             if (ub_loan_active) { ub_loan_end(); }
             if (rows <= floor) { sched_need_reserve = true; ink_cache_refill(); return false; }
-            rows = std::max(floor, rows / 2);
+            rows = llama_ub_step_next(rows, floor, fine);
             if (!ubdefault || sched_cache_mode != 0) { dynamic_ubatch_rows = rows; }
             if (exact_fit && rows > fit_floor) {
                 rows = ub_fit_rows(rows, fit_floor, n_tokens);
@@ -8248,6 +8250,11 @@ uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_to
         // fork (UBSTEP): owned chunks may top the loan up to free memory minus the headroom
         const size_t owned_budget = step_fine && loan_avail > loan_headroom ? loan_avail - loan_headroom : 0;
         if (gf && loan_ok && head_ok && n_gpu == 1 && ub_loan_begin(rows, n_tokens, gpu, sizes[gpu], gf, owned_budget, &why)) {
+            if (rows != first && (ub_warn_first != first || ub_warn_rows != rows)) { // log only
+                ub_warn_first = first; ub_warn_rows = rows;
+                LLAMA_LOG_WARN("%s: -ub %u not honored: prompt ubatch %u rows in the KV loan (%u rows need %zu MiB incl. headroom, free %zu MiB; last decline: %s)\n",
+                        __func__, first, rows, first, first_need_mib, free_mib, last_why ? last_why : "none");
+            }
             return rows;
         }
         const uint32_t next = llama_ub_step_next(rows, floor, step_fine);
