@@ -76,8 +76,13 @@ struct case_multi_seq_split_replay : ctx_test {
 
             ok = ok && llama_memory_seq_rm(llama_get_memory(ctx_roll.get()), (llama_seq_id) s, p0, -1);
 
-            // a second partial removal while one is pending must be refused
-            ok = ok && !llama_memory_seq_rm(llama_get_memory(ctx_roll.get()), (llama_seq_id) s, p0 - 1, -1);
+            // fork (RB1b): a second partial removal while one is pending composes with it (1 + 1 = a rollback of 2)
+            //   when the snapshots reach that deep (upstream refuses it: single-use pending rollback). When accepted,
+            //   re-decode the removed token so both contexts again end at p0 - 1; the replay below then also checks
+            //   that the composed rollback restored the right state
+            if (ok && llama_memory_seq_rm(llama_get_memory(ctx_roll.get()), (llama_seq_id) s, p0 - 1, -1)) {
+                ok = decode_gen(ctx_roll.get(), n_vocab, (llama_seq_id) s, (llama_pos) p0 - 1, (llama_pos) p0);
+            }
         }
         CTX_REQUIRE(ok, "the multi-seq prefill / rollback failed");
 
@@ -282,10 +287,20 @@ struct case_rollback : ctx_test {
                     "replay logits mismatch at position " + std::to_string(pos) + ", nmse " + std::to_string(diff.nmse()));
         }
 
-        // the replay ran in single-token ubatches, which hold no snapshot that deep
-        CTX_REQUIRE(!llama_memory_seq_rm(llama_get_memory(ctx_src.get()), 0, rollback_pos, -1) &&
-                    !llama_memory_seq_rm(llama_get_memory(ctx_dst.get()), 0, rollback_pos, -1),
-                "a rollback past the snapshots of single-token ubatches was accepted");
+        // the replay ran in single-token ubatches. Upstream refuses a rollback that deep (only the last ubatch's
+        //   snapshots count); this fork's layouts that keep older snapshots (shift ring, DSV4: RB1b rs_valid) accept
+        //   it. Either is fine, but an accepted rollback must restore the state the replay started from
+        for (llama_context * c : { ctx_src.get(), ctx_dst.get() }) {
+            if (!llama_memory_seq_rm(llama_get_memory(c), 0, rollback_pos, -1)) {
+                continue;
+            }
+            CTX_REQUIRE(decode_one(c, tokens[rollback_pos], rollback_pos), "the decode after the deep rollback failed");
+            const float * l = llama_get_logits_ith(c, 0);
+            CTX_REQUIRE(l != nullptr, "missing logits after the deep rollback");
+            const logits_diff diff = compare_logits(logits_src_replay[0].data(), l, n_vocab);
+            CTX_REQUIRE(diff.n_nan == 0 && diff.nmse() <= 1e-4,
+                    "an accepted rollback past single-token ubatches restored a wrong state (nmse " + std::to_string(diff.nmse()) + ")");
+        }
 
         // Repeat the load into a context that already has its own rollback state:
         // groups 1..n_rs_seq hold a different prompt's history, and rs_idx[0] is
@@ -337,8 +352,10 @@ struct case_rollback : ctx_test {
     }
 };
 
-// after a ubatch of n tokens, probe rollbacks from deepest to shallowest: every rollback past the
-// snapshots that ubatch guarantees is refused and the deepest guaranteed one is accepted
+// after a ubatch of n tokens: a rollback past the ring (n_rs_seq + 1) is refused, and the deepest rollback upstream
+// guarantees for that ubatch is accepted (the MTP verify path relies on it). This fork may accept more (RB1b rs_valid:
+// the shift ring and DSV4 keep older snapshots, also across ubatches); rollback_exact checks that every rollback it
+// accepts restores the exact state, so the upstream "refuse everything past the last ubatch" rule is not asserted
 struct case_rollback_bound : ctx_test {
     test_group group() const override { return TEST_GROUP_RS; }
 
@@ -394,10 +411,9 @@ struct case_rollback_bound : ctx_test {
                         decode_gen(ctx.get(), n_vocab, 0, n_prefix, pos_end),
                     "the prefix / ubatch decode failed");
 
-            for (uint32_t r = n_rs_seq + 1; r > r_max; --r) {
-                CTX_REQUIRE(!llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, pos_end - (llama_pos) r, -1),
-                        "rollback " + std::to_string(r) + " after a " + std::to_string(n) + "-token ubatch was accepted");
-            }
+            CTX_REQUIRE(!llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, pos_end - (llama_pos) (n_rs_seq + 1), -1),
+                    "rollback " + std::to_string(n_rs_seq + 1) + " (past the ring) after a " + std::to_string(n) +
+                        "-token ubatch was accepted");
 
             if (r_max > 0) {
                 CTX_REQUIRE(llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, pos_end - (llama_pos) r_max, -1),
@@ -405,7 +421,8 @@ struct case_rollback_bound : ctx_test {
             }
         }
 
-        TLOG_INF("%s: rollback bounds hold for ubatches of 1, 2, %u and %u tokens\n", __func__, n_rs_seq + 1, n_rs_seq + 2);
+        TLOG_INF("%s: rollback bounds hold for ubatches of 1, 2, %u and %u tokens (ring refused, upstream bound accepted)\n",
+                __func__, n_rs_seq + 1, n_rs_seq + 2);
 
         return case_result::pass();
     }
