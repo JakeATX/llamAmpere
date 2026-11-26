@@ -7949,6 +7949,16 @@ static bool ggml_cuda_conv_ring_any_enabled() {
     return ggml_cuda_conv_ring_enabled() || ggml_cuda_conv_ring_prefill_enabled();
 }
 
+// [CONVRING4U] GGML_CUDA_CONV_RING_MU=1 (default off): multi-sequence ubatches (n_seqs > 1) may hand the ring a strided
+// past, a [d_conv-1, ch, n_seqs] channel view of a wider history (Inkling: convolve() slices its site's channels out of
+// the gathered history of all four conv sites). The ring kernels already read the state through its byte strides
+// (state_nb1, state_nb2); the plan only refused it as "non-dense operands". Only the dense-in-time form is taken:
+// nb[0] = 4, whole-float nb[1] >= (d_conv-1)*4, nb[2] >= ch*nb[1] (sequences never share bytes). n_seqs == 1 is untouched.
+static bool ggml_cuda_conv_ring_mu_enabled() {
+    static const bool on = [] { const char * e = getenv("GGML_CUDA_CONV_RING_MU"); return e != nullptr && atoi(e) != 0; }();
+    return on;
+}
+
 struct ggml_cuda_conv_ring_match {
     int                 concat_idx = -1;
     int                 last_idx   = -1; // last node of the ssm_conv launch (SILU, or ADD+SILU when fused)
@@ -8013,7 +8023,11 @@ static bool ggml_cuda_conv_ring_match_at(const ggml_cgraph * cgraph, int conv_id
     // Qwen supplies a dense transpose of [channels, tokens, sequences]. Other strided inputs fall back.
     const bool x_transposed = xnew->nb[1] == sizeof(float) && xnew->nb[0] == ch * sizeof(float) &&
                               xnew->nb[2] == n_t * ch * sizeof(float);
-    if (!ggml_is_contiguous(keep) || (!ggml_is_contiguous(xnew) && !x_transposed) ||
+    // [CONVRING4U] the strided past (see ggml_cuda_conv_ring_mu_enabled)
+    const bool keep_strided = ggml_cuda_conv_ring_mu_enabled() && n_s > 1 && keep->nb[1] % sizeof(float) == 0 &&
+                              keep->nb[2] % sizeof(float) == 0 && keep->nb[1] >= (size_t) n_keep * sizeof(float) &&
+                              keep->nb[2] >= (size_t) ch * keep->nb[1];
+    if ((!ggml_is_contiguous(keep) && !keep_strided) || (!ggml_is_contiguous(xnew) && !x_transposed) ||
         !ggml_is_contiguous(concat) || !ggml_is_contiguous(conv) || !ggml_is_contiguous(weight)) {
         return refuse("non-dense operands");
     }
@@ -8377,12 +8391,26 @@ static void ggml_cuda_conv_ring_plan(ggml_backend_cuda_context * cuda_ctx, const
     }
 
     ggml_cuda_conv_ring_match m;
+    // [CONVRING4U] engagement report for multi-sequence graphs (only with a CONVRING4U flag on)
+    const bool mu_report = ggml_cuda_conv_ring_mu_enabled();
+    int mu_ring = 0, mu_refused = 0, mu_seqs = 0;
+    const char * mu_why = nullptr;
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         const ggml_tensor * conv = cgraph->nodes[i];
         if (conv->op != GGML_OP_SSM_CONV || (conv->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
             continue;
         }
-        if (!ggml_cuda_conv_ring_match_at(cgraph, i, m) || !ggml_cuda_conv_ring_check(cgraph, i, m)) {
+        const bool ok = ggml_cuda_conv_ring_match_at(cgraph, i, m) && ggml_cuda_conv_ring_check(cgraph, i, m);
+        if (mu_report && conv->ne[2] > 1 && conv->ne[1] <= GGML_CUDA_CONV_RING_MAX_T) {
+            mu_seqs = (int) conv->ne[2];
+            if (ok) {
+                mu_ring++;
+            } else {
+                mu_refused++;
+                mu_why = mu_why ? mu_why : (m.why ? m.why : "?");
+            }
+        }
+        if (!ok) {
             static bool logged_refuse = false;
             if (!logged_refuse && ggml_cuda_conv_ring_prefill_enabled() && conv->ne[1] > GGML_CUDA_CONV_RING_MAX_T) {
                 logged_refuse = true;
@@ -8423,6 +8451,15 @@ static void ggml_cuda_conv_ring_plan(ggml_backend_cuda_context * cuda_ctx, const
         }
         for (int j : m.skip) {
             skip[j] = 1;
+        }
+    }
+    if (mu_ring + mu_refused > 0) {
+        // the first multi-sequence decode graph, then the 256th one (past warm-up)
+        static std::atomic<int> n_mu_graphs{0};
+        const int g = ++n_mu_graphs;
+        if (g == 1 || g == 256) {
+            GGML_LOG_WARN("%s: GGML_CUDA_CONV_RING_MU: multi-seq graph %d (n_seqs %d): %d ssm_conv on the ring, %d refused%s%s\n",
+                          __func__, g, mu_seqs, mu_ring, mu_refused, mu_why ? ", first refusal: " : "", mu_why ? mu_why : "");
         }
     }
 }

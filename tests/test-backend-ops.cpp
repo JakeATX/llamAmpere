@@ -8107,7 +8107,10 @@ struct test_conv_ring : public test_case {
     // WM_CONT3: CPY(CONT(window [3, ch, n_s]), cache view [3*ch, n_s]) per slot, as qwen4exp build_conv_state_at emits
     // it (slot 0 at column n_t); folded only with GGML_CUDA_CONV_RING_PREFILL=1 ([CRP])
     enum window_mode { WM_RING = 0, WM_STATIC = 1, WM_CONT3 = 2 };
-    enum guard_mode { GM_NONE = 0, GM_PADDED_INPUT, GM_EXTRA_READER, GM_CACHE_BIAS, GM_SHIFTED_WINDOWS };
+    // GM_STRIDED_PAST ([CONVRING4U], WM_STATIC only): cache rows twice as wide, the past is the second channel half of
+    // the gathered rows (a strided [3, ch, n_s] view, as Inkling convolve() slices its site out of the history);
+    // folded at n_s > 1 only with GGML_CUDA_CONV_RING_MU=1 (n_s == 1 is dense and always folds)
+    enum guard_mode { GM_NONE = 0, GM_PADDED_INPUT, GM_EXTRA_READER, GM_CACHE_BIAS, GM_SHIFTED_WINDOWS, GM_STRIDED_PAST };
 
     const int64_t channels;
     const int64_t n_t;
@@ -8155,10 +8158,16 @@ struct test_conv_ring : public test_case {
                                 ggml_tensor * weight, const std::vector<ggml_tensor *> & rows,
                                 bool with_reader, ggml_tensor ** concat_out, ggml_tensor ** reader_out) {
         const int64_t row_count = (d_conv - 1) * channels;
-        const size_t  row_size  = ggml_row_size(GGML_TYPE_F32, row_count);
+        const size_t  row_size  = all->nb[1];  // = ggml_row_size(F32, row_count) unless GM_STRIDED_PAST (2x wide rows)
 
-        ggml_tensor * src = ggml_view_2d(ctx, all, row_count, mem_size, all->nb[1], (size_t) rollback * mem_size * all->nb[1]);
-        ggml_tensor * keep = ggml_reshape_3d(ctx, ggml_get_rows(ctx, src, s_copy), d_conv - 1, channels, n_s);
+        ggml_tensor * src = ggml_view_2d(ctx, all, all->ne[0], mem_size, all->nb[1], (size_t) rollback * mem_size * all->nb[1]);
+        ggml_tensor * keep = nullptr;
+        if (guard == GM_STRIDED_PAST) {
+            ggml_tensor * hist = ggml_reshape_3d(ctx, ggml_get_rows(ctx, src, s_copy), d_conv - 1, 2 * channels, n_s);
+            keep = ggml_view_3d(ctx, hist, d_conv - 1, channels, n_s, hist->nb[1], hist->nb[2], channels * hist->nb[1]);
+        } else {
+            keep = ggml_reshape_3d(ctx, ggml_get_rows(ctx, src, s_copy), d_conv - 1, channels, n_s);
+        }
         ggml_tensor * conv_input = ggml_concat(ctx, keep, ggml_transpose(ctx, qkv), 0);
         *concat_out = conv_input;
 
@@ -8227,12 +8236,14 @@ struct test_conv_ring : public test_case {
         GGML_ASSERT((int64_t) src_rows.size() == n_s);
         GGML_ASSERT(wmode == WM_RING ? (int64_t) dst_rows.size() == nw * n_s : dst_rows.size() == 1);
         GGML_ASSERT(wmode != WM_CONT3 || nw <= 8);
+        GGML_ASSERT(guard != GM_STRIDED_PAST || wmode == WM_STATIC);
+        const int64_t row_width = guard == GM_STRIDED_PAST ? 2 * row_count : row_count;
 
         check_nodes.clear();
 
-        cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, row_count, n_rows);
+        cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, row_width, n_rows);
         ggml_set_name(cache, "conv_cache");
-        cache_ref = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, row_count, n_rows);
+        cache_ref = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, row_width, n_rows);
         ggml_set_name(cache_ref, "conv_cache_ref");
         ggml_tensor * s_copy = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_s);
         ggml_set_name(s_copy, "s_copy");
@@ -8302,9 +8313,16 @@ struct test_conv_ring : public test_case {
         const char * e = getenv("GGML_CUDA_CONV_RING_PREFILL"); // on by default, =0 turns it off
         return e == nullptr || atoi(e) != 0;
     }
+    static bool env_on(const char * name) {
+        const char * e = getenv(name);
+        return e != nullptr && atoi(e) != 0;
+    }
     // decode widths (n_t <= 8) fold under GGML_VL_SF_CONVRING (the CONT3 window form also needs [CRP]); prefill
     // widths fold under GGML_CUDA_CONV_RING_PREFILL alone
     bool fusion_on() const {
+        if (guard == GM_STRIDED_PAST && n_s > 1 && !env_on("GGML_CUDA_CONV_RING_MU")) {
+            return false;
+        }
         if (n_t > 8) {
             return conv_ring_prefill_on();
         }
@@ -25574,6 +25592,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new t(256, 1, 1, 5, t::WM_RING, 0, { 1 }, { 5 }, false, false, t::GM_EXTRA_READER));
         test_cases.emplace_back(new t(256, 1, 1, 5, t::WM_RING, 0, { 1 }, { 5 }, false, false, t::GM_CACHE_BIAS));
         test_cases.emplace_back(new t(256, 2, 1, 5, t::WM_STATIC, 0, { 1 }, { 1 }, false, false, t::GM_SHIFTED_WINDOWS));
+        // [CONVRING4U] strided past (a channel half of 2x wide history rows): 4 and 2 sequences fold with
+        // GGML_CUDA_CONV_RING_MU=1 only; one sequence is dense and folds either way
+        test_cases.emplace_back(new t(256, 1, 4, 5, t::WM_STATIC, 0, { 1, 3, 0, 2 }, { 0 }, false, true, t::GM_STRIDED_PAST));
+        test_cases.emplace_back(new t(256, 3, 2, 5, t::WM_STATIC, 2, { 3, 1 }, { 2 }, false, true, t::GM_STRIDED_PAST));
+        test_cases.emplace_back(new t(256, 1, 1, 5, t::WM_STATIC, 0, { 1 }, { 1 }, false, true, t::GM_STRIDED_PAST));
     }
 
 #if 0
