@@ -6870,8 +6870,11 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
                         moe_cache->size()/1048576.0, free/1048576.0, sched_reserve_tokens);
                 if (sf.on) {
                     LLAMA_LOG_WARN("%s: [SMALLFIT] FIT decode: expert cache %.0f MiB (boot %.0f); free %.0f MiB after the reserve, "
-                            "loan margin %.0f = line margin %.0f + guard %.0f\n", __func__, moe_cache->size()/1048576.0,
-                            ink_loan_boot/1048576.0, free/1048576.0, loan_margin/1048576.0, sf.margin_mib, sf.guard_mib);
+                            "loan margin %.0f = line margin %.0f + guard %.0f; KV records mapped %.0f MiB%s; window cache %u cells\n",
+                            __func__, moe_cache->size()/1048576.0,
+                            ink_loan_boot/1048576.0, free/1048576.0, loan_margin/1048576.0, sf.margin_mib, sf.guard_mib,
+                            elastic_kv ? elastic_kv->elastic_mapped()/1048576.0 : 0.0, elastic_kv ? " (elastic)" : " (all, not elastic)",
+                            ink_swa_kv ? (ink_swa_small ? ink_swa_dec : ink_swa_boot) : 0u);
                 }
             }
         }
