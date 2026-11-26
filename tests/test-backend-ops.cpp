@@ -20,6 +20,7 @@
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
 #include "ggml-fa-mask.h"
+#include "ggml-tree1seq.h"
 #include "ggml-inkrel.h"
 #include "ggml-inksj.h"
 #include "ggml-inksjd128.h"
@@ -7624,6 +7625,676 @@ struct test_gated_delta_net_lanes : public test_gated_delta_net {
                 ggml_backend_tensor_set(t, w.data(), 0, ggml_nbytes(t));
             }
         }
+    }
+};
+
+// TREE1SEQ N1/N2 helper: build topological tree parent array (parent[0] = -1, 0 <= parent[c] < c).
+// Shapes: 0 = chain, 1 = star, 2 = balanced binary DFS, 3 = ternary DFS (depth <= 4),
+// 4 = deterministic random DFS (depth <= 7), 5 = BFS binary (non-DFS, n_cols <= 32).
+static std::vector<int32_t> make_tree1seq_parent(int shape, int n_cols) {
+    GGML_ASSERT(n_cols >= 1 && n_cols <= GGML_TREE1SEQ_MAX_COLS);
+    std::vector<int32_t> parent;
+    parent.reserve(n_cols);
+
+    if (shape == 0) {
+        for (int c = 0; c < n_cols; ++c) {
+            parent.push_back(c - 1);
+        }
+        return parent;
+    }
+    if (shape == 1) {
+        parent.push_back(-1);
+        for (int c = 1; c < n_cols; ++c) {
+            parent.push_back(0);
+        }
+        return parent;
+    }
+    if (shape == 2 || shape == 3) {
+        const int fanout    = (shape == 2) ? 2 : 3;
+        const int max_depth = (shape == 2) ? 6 : 4;
+        auto dfs = [&](auto && self, int32_t par, int depth) -> void {
+            if ((int) parent.size() >= n_cols) {
+                return;
+            }
+            const int32_t me = (int32_t) parent.size();
+            parent.push_back(par);
+            if (depth < max_depth) {
+                for (int k = 0; k < fanout; ++k) {
+                    self(self, me, depth + 1);
+                }
+            }
+        };
+        dfs(dfs, -1, 0);
+        return parent;
+    }
+    if (shape == 4) {
+        std::vector<std::vector<int>> children(n_cols);
+        std::vector<int> depth(n_cols, 0);
+        std::mt19937 rng(0x54524531u ^ ((uint32_t) n_cols * 2654435761u));
+        for (int i = 1; i < n_cols; ++i) {
+            std::vector<int> cands;
+            cands.reserve(i);
+            for (int j = 0; j < i; ++j) {
+                if (depth[j] < GGML_TREE1SEQ_MAX_DEPTH - 1) {
+                    cands.push_back(j);
+                }
+            }
+            const int par = cands[rng() % cands.size()];
+            children[par].push_back(i);
+            depth[i] = depth[par] + 1;
+        }
+        auto emit_dfs = [&](auto && self, int u, int32_t par_col) -> void {
+            const int32_t me = (int32_t) parent.size();
+            parent.push_back(par_col);
+            for (int v : children[u]) {
+                self(self, v, me);
+            }
+        };
+        emit_dfs(emit_dfs, 0, -1);
+        return parent;
+    }
+    // shape == 5: BFS binary tree (non-DFS order, exercises general refcount slot reuse)
+    parent.push_back(-1);
+    for (int c = 1; c < n_cols; ++c) {
+        parent.push_back((c - 1) / 2);
+    }
+    return parent;
+}
+
+// TREE1SEQ N1: GATED_DELTA_NET tree recurrence. Compares CUDA vs CPU and verifies every
+// root-to-leaf branch independently against sequential per-branch replay (<= 1e-5 rel L2).
+struct test_gated_delta_net_tree1seq : public test_case {
+    const int64_t head_count;
+    const int64_t head_size;
+    const int64_t n_prefix;
+    const int64_t n_cols;
+    const int64_t n_seqs;
+    const int     v_repeat;
+    const int     shape;
+    const bool    permuted;
+    const bool    kda;
+    const int64_t K;
+    const int32_t emit_mode;
+    const int64_t ring_accepted; // -1 = no prefix ring
+    const int64_t ring_K;
+
+    ggml_tensor * t_q      = nullptr;
+    ggml_tensor * t_k      = nullptr;
+    ggml_tensor * t_v      = nullptr;
+    ggml_tensor * t_g      = nullptr;
+    ggml_tensor * t_beta   = nullptr;
+    ggml_tensor * t_state  = nullptr;
+    ggml_tensor * t_ring   = nullptr;
+    ggml_tensor * t_w      = nullptr;
+    ggml_tensor * t_out    = nullptr;
+
+    test_gated_delta_net_tree1seq(
+            int64_t head_count, int64_t head_size, int64_t n_prefix, int64_t n_cols,
+            int64_t n_seqs, int v_repeat, int shape, bool permuted, bool kda,
+            int64_t K, int32_t emit_mode, int64_t ring_accepted = -1, int64_t ring_K = 0)
+        : head_count(head_count), head_size(head_size), n_prefix(n_prefix), n_cols(n_cols),
+          n_seqs(n_seqs), v_repeat(v_repeat), shape(shape), permuted(permuted), kda(kda),
+          K(K), emit_mode(emit_mode), ring_accepted(ring_accepted), ring_K(ring_K) {}
+
+    std::string op_desc(ggml_tensor *) override { return "GATED_DELTA_NET_TREE1SEQ"; }
+
+    double max_nmse_err() override { return 1e-6; }
+
+    std::string vars() override {
+        return VARS_TO_STR13(head_count, head_size, n_prefix, n_cols, n_seqs, v_repeat,
+                             shape, permuted, kda, K, emit_mode, ring_accepted, ring_K);
+    }
+
+    uint64_t op_flops(ggml_tensor *) override {
+        const int64_t T = n_prefix + n_cols;
+        return (7ull * head_size * head_size + 4ull * head_size) * head_count * v_repeat * T * n_seqs;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t T   = n_prefix + n_cols;
+        const int64_t H_v = head_count * v_repeat;
+        const int64_t g0  = kda ? head_size : 1;
+
+        ggml_tensor * q_in = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, head_size,
+            permuted ? T : head_count, permuted ? head_count : T, n_seqs);
+        ggml_tensor * k_in = ggml_dup_tensor(ctx, q_in);
+        ggml_tensor * v_in = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, head_size,
+            permuted ? T : H_v, permuted ? H_v : T, n_seqs);
+        ggml_set_name(q_in, "q");
+        ggml_set_name(k_in, "k");
+        ggml_set_name(v_in, "v");
+
+        ggml_tensor * q = ggml_l2_norm(ctx, q_in, 1e-6f);
+        ggml_tensor * k = ggml_l2_norm(ctx, k_in, 1e-6f);
+        ggml_tensor * v = v_in;
+        if (permuted) {
+            q = ggml_permute(ctx, q, 0, 2, 1, 3);
+            k = ggml_permute(ctx, k, 0, 2, 1, 3);
+            v = ggml_permute(ctx, v, 0, 2, 1, 3);
+        }
+
+        ggml_tensor * g     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, g0, H_v, T, n_seqs);
+        ggml_tensor * beta  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, H_v, T, n_seqs);
+        ggml_tensor * state = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, head_size, head_size, H_v, n_seqs);
+        ggml_tensor * par   = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_cols);
+        ggml_set_name(g,     "g");
+        ggml_set_name(beta,  "beta");
+        ggml_set_name(state, "state");
+        ggml_set_name(par,   "tree_parent");
+
+        ggml_tensor * out = ggml_gated_delta_net(ctx, q, k, v, g, beta, state, K, emit_mode);
+
+        t_ring = nullptr;
+        t_w    = nullptr;
+        if (ring_accepted >= 0) {
+            GGML_ASSERT(emit_mode != 0 && ring_K > 0);
+            const int64_t pw = ggml_gated_delta_net_ingr_width(head_size, g0, emit_mode);
+            t_ring = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ring_K * H_v * pw, n_seqs);
+            t_w    = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ring_K);
+            ggml_set_name(t_ring, "ring");
+            ggml_set_name(t_w,    "w");
+            ggml_gated_delta_net_set_prefix(out, t_ring, t_w, emit_mode);
+        }
+
+        ggml_gated_delta_net_set_tree_parent(out, par);
+
+        t_q     = q;
+        t_k     = k;
+        t_v     = v;
+        t_g     = g;
+        t_beta  = beta;
+        t_state = state;
+        t_out   = out;
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        const std::vector<int32_t> parent = make_tree1seq_parent(shape, (int) n_cols);
+        const int64_t H_v = head_count * v_repeat;
+        const int64_t g0  = kda ? head_size : 1;
+
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (ggml_is_view_op(t->op)) { continue; }
+            if (strcmp(t->name, "tree_parent") == 0) {
+                ggml_backend_tensor_set(t, parent.data(), 0, ggml_nbytes(t));
+            } else if (strcmp(t->name, "g") == 0) {
+                init_tensor_uniform(t, -2.0f, -1e-3f);
+            } else if (strcmp(t->name, "beta") == 0) {
+                init_tensor_uniform(t, 0.2f, 0.9f);
+            } else if (strcmp(t->name, "v") == 0) {
+                init_tensor_uniform(t, -1.0f, 1.0f);
+            } else if (strcmp(t->name, "state") == 0) {
+                init_tensor_uniform(t, -0.5f, 0.5f);
+            } else if (strcmp(t->name, "ring") == 0) {
+                const int64_t pw    = ggml_gated_delta_net_ingr_width(head_size, g0, emit_mode);
+                const int64_t off_b = (emit_mode == 1) ? 3 * head_size : 2 * head_size + g0;
+                const int64_t g_cnt = (emit_mode == 1) ? head_size : g0;
+                const int64_t b_cnt = (emit_mode == 1) ? head_size : 1;
+                std::vector<float> buf(ggml_nelements(t), 0.0f);
+                std::mt19937 rng(0x52494E47u ^ (uint32_t) (ring_K * 131 + head_size));
+                std::uniform_real_distribution<float> dist_kv(-0.5f, 0.5f);
+                std::uniform_real_distribution<float> dist_g(-0.5f, -0.01f);
+                std::uniform_real_distribution<float> dist_b(0.1f, 0.6f);
+                for (int64_t s = 0; s < n_seqs; ++s) {
+                    for (int64_t r = 0; r < ring_K; ++r) {
+                        for (int64_t h = 0; h < H_v; ++h) {
+                            float * slot = buf.data() + ((s * ring_K + r) * H_v + h) * pw;
+                            double ss = 0.0;
+                            for (int64_t i = 0; i < head_size; ++i) {
+                                slot[i] = dist_kv(rng);
+                                ss += (double) slot[i] * slot[i];
+                            }
+                            const float inv = 1.0f / std::sqrt((float) ss + 1e-6f);
+                            for (int64_t i = 0; i < head_size; ++i) {
+                                slot[i] *= inv;
+                                slot[head_size + i] = dist_kv(rng);
+                            }
+                            if (kda) {
+                                for (int64_t i = 0; i < g_cnt; ++i) {
+                                    slot[2 * head_size + i] = dist_g(rng);
+                                }
+                            } else {
+                                const float gv = dist_g(rng);
+                                for (int64_t i = 0; i < g_cnt; ++i) {
+                                    slot[2 * head_size + i] = gv;
+                                }
+                            }
+                            const float bv = dist_b(rng);
+                            for (int64_t i = 0; i < b_cnt; ++i) {
+                                slot[off_b + i] = bv;
+                            }
+                        }
+                    }
+                }
+                ggml_backend_tensor_set(t, buf.data(), 0, ggml_nbytes(t));
+            } else if (strcmp(t->name, "w") == 0) {
+                std::vector<float> w(ring_K, 0.0f);
+                std::fill(w.begin(), w.begin() + std::min(ring_accepted, ring_K), 1.0f);
+                ggml_backend_tensor_set(t, w.data(), 0, ggml_nbytes(t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+
+    bool verify_backend_result(ggml_backend_t backend) override {
+        ggml_backend_synchronize(backend);
+
+        const int64_t S_v = head_size;
+        const int64_t H_k = head_count;
+        const int64_t H_v = head_count * v_repeat;
+        const int64_t T   = n_prefix + n_cols;
+        const int64_t g0  = kda ? S_v : 1;
+        const float   scale = 1.0f / std::sqrt((float) S_v);
+
+        const std::vector<int32_t> parent = make_tree1seq_parent(shape, (int) n_cols);
+        const std::vector<float> q_buf    = tensor_to_float(t_q);
+        const std::vector<float> k_buf    = tensor_to_float(t_k);
+        const std::vector<float> v_buf    = tensor_to_float(t_v);
+        const std::vector<float> g_buf    = tensor_to_float(t_g);
+        const std::vector<float> b_buf    = tensor_to_float(t_beta);
+        const std::vector<float> s_buf    = tensor_to_float(t_state);
+        const std::vector<float> out_buf  = tensor_to_float(t_out);
+        const std::vector<float> ring_buf = t_ring ? tensor_to_float(t_ring) : std::vector<float>{};
+        const std::vector<float> w_buf    = t_w    ? tensor_to_float(t_w)    : std::vector<float>{};
+
+        // Identify all tree leaves so we replay every root-to-leaf branch independently.
+        std::vector<int> child_cnt(n_cols, 0);
+        for (int c = 1; c < (int) n_cols; ++c) {
+            child_cnt[parent[c]]++;
+        }
+        std::vector<int> leaves;
+        int deepest_leaf  = 0;
+        int deepest_depth = -1;
+        for (int c = 0; c < (int) n_cols; ++c) {
+            if (child_cnt[c] == 0) {
+                leaves.push_back(c);
+                int d = 0;
+                for (int u = c; u >= 0; u = parent[u]) { ++d; }
+                if (d > deepest_depth) {
+                    deepest_depth = d;
+                    deepest_leaf  = c;
+                }
+            }
+        }
+
+        auto gdn_step = [&](std::vector<float> & S, const float * q_p, const float * k_p,
+                            const float * v_p, const float * g_p, float beta_val, float * o_p) {
+            if (kda) {
+                std::vector<float> eg(S_v);
+                for (int64_t i = 0; i < S_v; ++i) { eg[i] = std::exp(g_p[i]); }
+                for (int64_t j = 0; j < S_v; ++j) {
+                    for (int64_t i = 0; i < S_v; ++i) {
+                        S[j * S_v + i] *= eg[i];
+                    }
+                }
+            } else {
+                const float gv = std::exp(g_p[0]);
+                for (int64_t idx = 0; idx < S_v * S_v; ++idx) {
+                    S[idx] *= gv;
+                }
+            }
+            for (int64_t j = 0; j < S_v; ++j) {
+                double dot_k = 0.0;
+                for (int64_t i = 0; i < S_v; ++i) {
+                    dot_k += (double) S[j * S_v + i] * k_p[i];
+                }
+                const float delta = (v_p[j] - (float) dot_k) * beta_val;
+                double dot_q = 0.0;
+                for (int64_t i = 0; i < S_v; ++i) {
+                    S[j * S_v + i] += k_p[i] * delta;
+                    if (o_p != nullptr) {
+                        dot_q += (double) S[j * S_v + i] * q_p[i];
+                    }
+                }
+                if (o_p != nullptr) {
+                    o_p[j] = (float) dot_q * scale;
+                }
+            }
+        };
+
+        const int64_t n_attn      = S_v * H_v * T * n_seqs;
+        const int64_t ingr_w      = emit_mode ? ggml_gated_delta_net_ingr_width(S_v, g0, emit_mode) : 0;
+        const int64_t ingr_region = emit_mode ? ggml_gated_delta_net_ingr_region(S_v, g0, H_v, n_seqs, K, emit_mode) : 0;
+        const int64_t slot_stride = emit_mode ? (ingr_w * H_v * n_seqs) : (S_v * S_v * H_v * n_seqs);
+        const bool    has_ckpt    = emit_mode != 0 && (T > K || ring_accepted >= 0);
+        const int64_t t_ckpt      = T > K ? (T - K - 1) : -1;
+
+        double attn_err = 0.0, attn_ref = 0.0;
+        double state_err = 0.0, state_ref = 0.0;
+        double ingr_err = 0.0, ingr_ref = 0.0;
+        double ckpt_err = 0.0, ckpt_ref = 0.0;
+        double commit_err = 0.0, commit_ref = 0.0;
+        bool   any_nonfinite = false;
+
+        auto accum = [&](const float * got, const float * ref, size_t cnt, double & err_acc, double & ref_acc) {
+            for (size_t i = 0; i < cnt; ++i) {
+                if (!std::isfinite(got[i]) || !std::isfinite(ref[i])) {
+                    any_nonfinite = true;
+                    return;
+                }
+                const double d = (double) got[i] - ref[i];
+                err_acc += d * d;
+                ref_acc += (double) ref[i] * ref[i];
+            }
+        };
+
+        std::vector<float> S_base(S_v * S_v);
+        std::vector<float> S_cur(S_v * S_v);
+        std::vector<float> o_ref(S_v);
+        std::vector<float> g_tmp(g0);
+
+        for (int64_t s = 0; s < n_seqs; ++s) {
+            for (int64_t h = 0; h < H_v; ++h) {
+                const int64_t hk = h % H_k;
+                const float * s_in = s_buf.data() + (s * H_v + h) * S_v * S_v;
+                std::copy(s_in, s_in + S_v * S_v, S_base.begin());
+
+                // 1. Optional ring prefix replay
+                if (ring_accepted >= 0) {
+                    const int64_t off_b = (emit_mode == 1) ? 3 * S_v : 2 * S_v + g0;
+                    for (int64_t r = 0; r < ring_K; ++r) {
+                        const float wt = w_buf[r];
+                        if (wt == 0.0f) { continue; }
+                        const float * slot = ring_buf.data() + ((s * ring_K + r) * H_v + h) * ingr_w;
+                        for (int64_t i = 0; i < g0; ++i) { g_tmp[i] = slot[2 * S_v + i] * wt; }
+                        gdn_step(S_base, slot, slot, slot + S_v, g_tmp.data(), slot[off_b] * wt, nullptr);
+                    }
+                }
+                if (has_ckpt && t_ckpt == -1) {
+                    const float * got = out_buf.data() + n_attn + ingr_region +
+                                        S_v * S_v * H_v * n_seqs + (s * H_v + h) * S_v * S_v;
+                    accum(got, S_base.data(), S_v * S_v, ckpt_err, ckpt_ref);
+                }
+
+                // 2. Chain prefix tokens 0 .. n_prefix - 1
+                for (int64_t t = 0; t < n_prefix; ++t) {
+                    const float * q_p = q_buf.data() + ((s * T + t) * H_k + hk) * S_v;
+                    const float * k_p = k_buf.data() + ((s * T + t) * H_k + hk) * S_v;
+                    const float * v_p = v_buf.data() + ((s * T + t) * H_v + h)  * S_v;
+                    const float * g_p = g_buf.data() + ((s * T + t) * H_v + h)  * g0;
+                    const float   bv  = b_buf[(s * T + t) * H_v + h];
+                    gdn_step(S_base, q_p, k_p, v_p, g_p, bv, o_ref.data());
+
+                    const float * got_o = out_buf.data() + ((s * T + t) * H_v + h) * S_v;
+                    accum(got_o, o_ref.data(), S_v, attn_err, attn_ref);
+                    if (emit_mode == 0) {
+                        const int64_t slot = T - 1 - t;
+                        if (slot >= 0 && slot < K) {
+                            const float * got_s = out_buf.data() + n_attn + slot * slot_stride +
+                                                  (s * H_v + h) * S_v * S_v;
+                            accum(got_s, S_base.data(), S_v * S_v, state_err, state_ref);
+                        }
+                    }
+                    if (has_ckpt && t == t_ckpt) {
+                        const float * got_c = out_buf.data() + n_attn + ingr_region +
+                                              S_v * S_v * H_v * n_seqs + (s * H_v + h) * S_v * S_v;
+                        accum(got_c, S_base.data(), S_v * S_v, ckpt_err, ckpt_ref);
+                    }
+                }
+
+                // 3. Independent sequential replay of every root-to-leaf branch
+                for (int leaf : leaves) {
+                    std::vector<int> path;
+                    for (int u = leaf; u >= 0; u = parent[u]) {
+                        path.push_back(u);
+                    }
+                    std::reverse(path.begin(), path.end());
+
+                    S_cur = S_base;
+                    for (int c : path) {
+                        const int64_t t = n_prefix + c;
+                        const float * q_p = q_buf.data() + ((s * T + t) * H_k + hk) * S_v;
+                        const float * k_p = k_buf.data() + ((s * T + t) * H_k + hk) * S_v;
+                        const float * v_p = v_buf.data() + ((s * T + t) * H_v + h)  * S_v;
+                        const float * g_p = g_buf.data() + ((s * T + t) * H_v + h)  * g0;
+                        const float   bv  = b_buf[(s * T + t) * H_v + h];
+                        gdn_step(S_cur, q_p, k_p, v_p, g_p, bv, o_ref.data());
+
+                        const float * got_o = out_buf.data() + ((s * T + t) * H_v + h) * S_v;
+                        accum(got_o, o_ref.data(), S_v, attn_err, attn_ref);
+                        if (emit_mode == 0) {
+                            const int64_t slot = T - 1 - t;
+                            if (slot >= 0 && slot < K) {
+                                const float * got_s = out_buf.data() + n_attn + slot * slot_stride +
+                                                      (s * H_v + h) * S_v * S_v;
+                                accum(got_s, S_cur.data(), S_v * S_v, state_err, state_ref);
+                            }
+                        } else if (c == n_cols - 1) {
+                            const float * got_f = out_buf.data() + n_attn + ingr_region +
+                                                  (s * H_v + h) * S_v * S_v;
+                            accum(got_f, S_cur.data(), S_v * S_v, state_err, state_ref);
+                        }
+                        if (has_ckpt && t == t_ckpt) {
+                            const float * got_c = out_buf.data() + n_attn + ingr_region +
+                                                  S_v * S_v * H_v * n_seqs + (s * H_v + h) * S_v * S_v;
+                            accum(got_c, S_cur.data(), S_v * S_v, ckpt_err, ckpt_ref);
+                        }
+                    }
+
+                    // 4. Simulate N1 tree1seq_commit replay from emitted compact ingredients on deepest leaf
+                    if (leaf == deepest_leaf && emit_mode == 2 && K == n_cols) {
+                        std::vector<float> S_commit = S_base;
+                        for (int c : path) {
+                            const float * slot = out_buf.data() + n_attn + (int64_t) c * slot_stride +
+                                                 (s * H_v + h) * ingr_w;
+                            gdn_step(S_commit, slot, slot, slot + S_v, slot + 2 * S_v, slot[2 * S_v + g0], nullptr);
+                        }
+                        accum(S_commit.data(), S_cur.data(), S_v * S_v, commit_err, commit_ref);
+                    }
+                }
+
+                // 5. Verify emitted ingredient slots (emit_mode 1 / 2)
+                if (emit_mode != 0) {
+                    std::vector<float> ref_slot(ingr_w);
+                    for (int64_t slot = 0; slot < K; ++slot) {
+                        const int64_t t = T - K + slot;
+                        if (t < 0) { continue; }
+                        const float * k_p = k_buf.data() + ((s * T + t) * H_k + hk) * S_v;
+                        const float * v_p = v_buf.data() + ((s * T + t) * H_v + h)  * S_v;
+                        const float * g_p = g_buf.data() + ((s * T + t) * H_v + h)  * g0;
+                        const float   bv  = b_buf[(s * T + t) * H_v + h];
+                        std::copy(k_p, k_p + S_v, ref_slot.begin());
+                        std::copy(v_p, v_p + S_v, ref_slot.begin() + S_v);
+                        if (emit_mode == 2) {
+                            std::copy(g_p, g_p + g0, ref_slot.begin() + 2 * S_v);
+                            ref_slot[2 * S_v + g0] = bv;
+                        } else {
+                            for (int64_t i = 0; i < S_v; ++i) {
+                                ref_slot[2 * S_v + i] = kda ? g_p[i] : g_p[0];
+                                ref_slot[3 * S_v + i] = bv;
+                            }
+                        }
+                        const float * got_slot = out_buf.data() + n_attn + slot * slot_stride +
+                                                 (s * H_v + h) * ingr_w;
+                        accum(got_slot, ref_slot.data(), ingr_w, ingr_err, ingr_ref);
+                    }
+                }
+            }
+        }
+
+        auto rel_l2 = [](double err_sq, double ref_sq) {
+            return std::sqrt(err_sq / std::max(ref_sq, 1e-30));
+        };
+        const double r_attn   = rel_l2(attn_err,   attn_ref);
+        const double r_state  = rel_l2(state_err,  state_ref);
+        const double r_ingr   = rel_l2(ingr_err,   ingr_ref);
+        const double r_ckpt   = rel_l2(ckpt_err,   ckpt_ref);
+        const double r_commit = rel_l2(commit_err, commit_ref);
+        const double worst    = std::max({ r_attn, r_state, r_ingr, r_ckpt, r_commit });
+        if (any_nonfinite || worst > 1e-5) {
+            printf("[GATED_DELTA_NET_TREE1SEQ branch_replay FAIL attn=%.3e state=%.3e ingr=%.3e ckpt=%.3e commit=%.3e] ",
+                   r_attn, r_state, r_ingr, r_ckpt, r_commit);
+            return false;
+        }
+        return true;
+    }
+};
+
+// TREE1SEQ N2: parent-indexed SSM_CONV (kernel 4 fast path + general fallback, optional fused bias + SiLU).
+// Compares CUDA vs CPU and verifies every root-to-leaf branch against sequential causal 1D conv replay.
+struct test_ssm_conv_tree1seq : public test_case {
+    const int64_t d_inner;
+    const int64_t d_conv;
+    const int64_t n_prefix;
+    const int64_t n_cols;
+    const int64_t n_seqs;
+    const int     shape;
+    const bool    fuse_bias;
+    const bool    fuse_silu;
+
+    ggml_tensor * t_sx   = nullptr;
+    ggml_tensor * t_w    = nullptr;
+    ggml_tensor * t_bias = nullptr;
+    ggml_tensor * t_out  = nullptr;
+
+    test_ssm_conv_tree1seq(
+            int64_t d_inner, int64_t d_conv, int64_t n_prefix, int64_t n_cols,
+            int64_t n_seqs, int shape, bool fuse_bias = false, bool fuse_silu = false)
+        : d_inner(d_inner), d_conv(d_conv), n_prefix(n_prefix), n_cols(n_cols),
+          n_seqs(n_seqs), shape(shape), fuse_bias(fuse_bias), fuse_silu(fuse_silu) {}
+
+    std::string op_desc(ggml_tensor *) override { return "SSM_CONV_TREE1SEQ"; }
+    bool run_whole_graph() override { return fuse_bias || fuse_silu; }
+    double max_nmse_err() override { return 1e-6; }
+
+    std::string vars() override {
+        return VARS_TO_STR8(d_inner, d_conv, n_prefix, n_cols, n_seqs, shape, fuse_bias, fuse_silu);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t n_t = n_prefix + n_cols;
+        t_sx = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d_conv - 1 + n_t, d_inner, n_seqs);
+        t_w  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_conv, d_inner);
+        ggml_tensor * par = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_cols);
+        ggml_set_name(t_sx, "sx");
+        ggml_set_name(t_w,  "w");
+        ggml_set_name(par,  "tree_parent");
+
+        ggml_tensor * out = ggml_ssm_conv(ctx, t_sx, t_w);
+        ggml_ssm_conv_set_tree_parent(out, par);
+
+        t_bias = nullptr;
+        if (fuse_bias) {
+            t_bias = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, d_inner);
+            ggml_set_name(t_bias, "bias");
+            out = ggml_add(ctx, out, t_bias);
+        }
+        if (fuse_silu) {
+            out = ggml_silu(ctx, out);
+        }
+        ggml_set_name(out, "out");
+        t_out = out;
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        const std::vector<int32_t> parent = make_tree1seq_parent(shape, (int) n_cols);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (ggml_is_view_op(t->op)) { continue; }
+            if (strcmp(t->name, "tree_parent") == 0) {
+                ggml_backend_tensor_set(t, parent.data(), 0, ggml_nbytes(t));
+            } else {
+                init_tensor_uniform(t, -1.0f, 1.0f);
+            }
+        }
+    }
+
+    bool verify_backend_result(ggml_backend_t backend) override {
+        ggml_backend_synchronize(backend);
+
+        const int64_t n_t   = n_prefix + n_cols;
+        const int64_t n_src = d_conv - 1 + n_t;
+
+        const std::vector<int32_t> parent = make_tree1seq_parent(shape, (int) n_cols);
+        const std::vector<float> sx_buf   = tensor_to_float(t_sx);
+        const std::vector<float> w_buf    = tensor_to_float(t_w);
+        const std::vector<float> b_buf    = t_bias ? tensor_to_float(t_bias) : std::vector<float>{};
+        const std::vector<float> out_buf  = tensor_to_float(t_out);
+
+        std::vector<int> child_cnt(n_cols, 0);
+        for (int c = 1; c < (int) n_cols; ++c) {
+            child_cnt[parent[c]]++;
+        }
+        std::vector<int> leaves;
+        for (int c = 0; c < (int) n_cols; ++c) {
+            if (child_cnt[c] == 0) { leaves.push_back(c); }
+        }
+
+        double err_sq = 0.0, ref_sq = 0.0;
+        bool any_nonfinite = false;
+
+        auto finish_val = [&](float sum, int64_t ch) {
+            if (fuse_bias) { sum += b_buf[ch]; }
+            if (fuse_silu) { sum = sum / (1.0f + std::exp(-sum)); }
+            return sum;
+        };
+
+        std::vector<float> seq_x;
+        for (int64_t s = 0; s < n_seqs; ++s) {
+            // Prefix tokens 0 .. n_prefix - 1: standard causal conv
+            for (int64_t t = 0; t < n_prefix; ++t) {
+                for (int64_t ch = 0; ch < d_inner; ++ch) {
+                    const float * xrow = sx_buf.data() + (s * d_inner + ch) * n_src;
+                    const float * wrow = w_buf.data()  + ch * d_conv;
+                    float sum = 0.0f;
+                    for (int64_t k = 0; k < d_conv; ++k) {
+                        sum += xrow[t + k] * wrow[k];
+                    }
+                    const float ref = finish_val(sum, ch);
+                    const float got = out_buf[(s * n_t + t) * d_inner + ch];
+                    if (!std::isfinite(got) || !std::isfinite(ref)) {
+                        any_nonfinite = true;
+                        break;
+                    }
+                    const double d = (double) got - ref;
+                    err_sq += d * d;
+                    ref_sq += (double) ref * ref;
+                }
+            }
+
+            // Tree columns: independent sequential causal conv along every root-to-leaf branch
+            for (int leaf : leaves) {
+                std::vector<int> path;
+                for (int u = leaf; u >= 0; u = parent[u]) {
+                    path.push_back(u);
+                }
+                std::reverse(path.begin(), path.end());
+                const int L = (int) path.size();
+                seq_x.resize((d_conv - 1) + L);
+
+                for (int64_t ch = 0; ch < d_inner; ++ch) {
+                    const float * xrow = sx_buf.data() + (s * d_inner + ch) * n_src;
+                    const float * wrow = w_buf.data()  + ch * d_conv;
+                    for (int64_t j = 0; j < d_conv - 1; ++j) {
+                        seq_x[j] = xrow[n_prefix + j];
+                    }
+                    for (int step = 0; step < L; ++step) {
+                        seq_x[(d_conv - 1) + step] = xrow[(d_conv - 1) + n_prefix + path[step]];
+                        float sum = 0.0f;
+                        for (int64_t k = 0; k < d_conv; ++k) {
+                            sum += seq_x[step + k] * wrow[k];
+                        }
+                        const float ref = finish_val(sum, ch);
+                        const float got = out_buf[(s * n_t + n_prefix + path[step]) * d_inner + ch];
+                        if (!std::isfinite(got) || !std::isfinite(ref)) {
+                            any_nonfinite = true;
+                            break;
+                        }
+                        const double d = (double) got - ref;
+                        err_sq += d * d;
+                        ref_sq += (double) ref * ref;
+                    }
+                }
+            }
+        }
+
+        const double r = std::sqrt(err_sq / std::max(ref_sq, 1e-30));
+        if (any_nonfinite || r > 1e-5) {
+            printf("[SSM_CONV_TREE1SEQ branch_replay FAIL rel_l2=%.3e] ", r);
+            return false;
+        }
+        return true;
     }
 };
 
@@ -25818,6 +26489,69 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new t(256, 1, 1, 5, t::WM_RING, 0, { 1 }, { 5 }, false, false, t::GM_EXTRA_READER));
         test_cases.emplace_back(new t(256, 1, 1, 5, t::WM_RING, 0, { 1 }, { 5 }, false, false, t::GM_CACHE_BIAS));
         test_cases.emplace_back(new t(256, 2, 1, 5, t::WM_STATIC, 0, { 1 }, { 1 }, false, false, t::GM_SHIFTED_WINDOWS));
+    }
+
+    // TREE1SEQ N1: GDN tree recurrence (CUDA vs CPU + independent per-branch sequential replay)
+    {
+        using t = test_gated_delta_net_tree1seq;
+        // All 6 tree shapes at S_v = 128, emit_mode = 2 (host verify format, includes simulated commit replay)
+        for (int shape = 0; shape <= 5; ++shape) {
+            test_cases.emplace_back(new t(4, 128, 0, 16, 1, 3, shape, false, false, 16, 2));
+        }
+        // All supported head sizes S_v in {16, 32, 64, 128} on random DFS tree
+        for (int64_t sv : { 16, 32, 64, 128 }) {
+            test_cases.emplace_back(new t(2, sv, 0, 12, 1, 2, 4, false, false, 12, 0));
+            test_cases.emplace_back(new t(2, sv, 0, 12, 1, 2, 4, false, false, 12, 2));
+        }
+        // Edge widths n_cols in {1, 4, 8, 32, 64} across shapes (chain, star, binary DFS, ternary DFS, random DFS)
+        test_cases.emplace_back(new t(4, 128, 0,  1, 1, 3, 0, false, false,  1, 2));
+        test_cases.emplace_back(new t(4, 128, 0,  4, 1, 3, 2, false, false,  4, 2));
+        test_cases.emplace_back(new t(4, 128, 0,  8, 1, 3, 5, false, false,  8, 0));
+        test_cases.emplace_back(new t(2, 128, 0, 32, 1, 3, 2, false, false, 32, 2));
+        test_cases.emplace_back(new t(2, 128, 0, 64, 1, 3, 0, false, false, 64, 2));
+        test_cases.emplace_back(new t(2, 128, 0, 64, 1, 3, 1, false, false, 64, 2));
+        test_cases.emplace_back(new t(2, 128, 0, 64, 1, 3, 2, false, false, 64, 2));
+        test_cases.emplace_back(new t(2, 128, 0, 64, 1, 3, 4, false, false, 64, 2));
+        // Qwen 27B production head layout (16 key heads x 3 = 48 value heads, S_v = 128)
+        test_cases.emplace_back(new t(16, 128, 0, 16, 1, 3, 3, false, false, 16, 2));
+        test_cases.emplace_back(new t(16, 128, 0, 16, 1, 3, 4, true,  false, 16, 2));
+        test_cases.emplace_back(new t(16, 128, 0, 64, 1, 3, 3, false, false, 64, 2));
+        // Permuted Q/K/V, KDA vector decay, multi-sequence, emit_mode 0/1/2, K < n_tokens, chain prefix + tree
+        test_cases.emplace_back(new t(4, 128, 0, 16, 1, 3, 4, true,  false, 16, 0));
+        test_cases.emplace_back(new t(4, 128, 0, 16, 1, 3, 4, true,  false, 16, 1));
+        test_cases.emplace_back(new t(4,  64, 0, 12, 2, 2, 4, false, true,  12, 2));
+        test_cases.emplace_back(new t(4, 128, 0, 12, 1, 2, 3, false, true,  12, 0));
+        test_cases.emplace_back(new t(4, 128, 3, 12, 1, 3, 4, false, false, 12, 2)); // chain prefix before tree + checkpoint
+        test_cases.emplace_back(new t(4, 128, 3, 12, 2, 3, 2, true,  false, 15, 0)); // multi-seq + prefix + full snapshots
+        // Folded prefix ring (gdn_replay mode) + tree verify
+        test_cases.emplace_back(new t(4, 128, 0, 16, 1, 3, 4, false, false, 16, 2, 2, 4));
+        test_cases.emplace_back(new t(4, 128, 0, 16, 1, 3, 3, false, false, 16, 1, 3, 4));
+        test_cases.emplace_back(new t(4, 128, 2, 12, 1, 3, 4, false, false, 12, 2, 2, 4));
+    }
+
+    // TREE1SEQ N2: parent-indexed SSM_CONV (CUDA vs CPU + independent per-branch sequential replay)
+    {
+        using t = test_ssm_conv_tree1seq;
+        // All 6 tree shapes at d_conv = 4 (unfused + fused SiLU)
+        for (int shape = 0; shape <= 5; ++shape) {
+            test_cases.emplace_back(new t(256, 4, 0, 16, 1, shape, false, false));
+            test_cases.emplace_back(new t(256, 4, 0, 16, 1, shape, false, true));
+        }
+        // Fused bias + SiLU
+        test_cases.emplace_back(new t(256, 4, 0, 16, 1, 4, true, true));
+        // Qwen 27B production channel count (d_inner = 10240, d_conv = 4) with fused SiLU
+        test_cases.emplace_back(new t(10240, 4, 0, 16, 1, 3, false, true));
+        test_cases.emplace_back(new t(10240, 4, 0, 64, 1, 4, false, true));
+        // Edge widths n_cols in {1, 4, 8, 32, 64}, non-128-multiple d_inner, chain prefix + multi-seq
+        test_cases.emplace_back(new t( 64, 4, 0,  1, 1, 0, false, false));
+        test_cases.emplace_back(new t(192, 4, 0,  4, 1, 2, false, true));
+        test_cases.emplace_back(new t(256, 4, 0, 32, 1, 2, false, false));
+        test_cases.emplace_back(new t(256, 4, 0, 64, 1, 1, false, true));
+        test_cases.emplace_back(new t(256, 4, 3, 12, 2, 4, false, true));
+        test_cases.emplace_back(new t(192, 4, 2, 16, 2, 5, true,  true));
+        // General fallback (d_conv != 4)
+        test_cases.emplace_back(new t(256, 3, 0, 16, 1, 4, false, false));
+        test_cases.emplace_back(new t(256, 5, 2, 12, 1, 3, true,  true));
     }
 
 #if 0

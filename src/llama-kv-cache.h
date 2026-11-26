@@ -432,6 +432,7 @@ public:
     // moves the accepted path's K/V rows to the cells of depths 1..k and frees every other tree cell.
     const char * tree1seq_unsupported() const; // nullptr = supported
     bool tree1seq_arm(llama_seq_id seq, const int32_t * parent, int32_t n_cols);
+    void tree1seq_disarm(llama_seq_id seq) { tree1.erase(seq); }
     bool tree1seq_armed(llama_seq_id seq) const { auto it = tree1.find(seq); return it != tree1.end() && it->second.armed; }
     void tree1seq_record(const slot_info & sinfo, const llama_ubatch & ubatch);
     bool tree1seq_live(const llama_ubatch * ubatch) const;

@@ -401,6 +401,12 @@ public:
     ggml_tensor * s_copy_all = nullptr; // I32 [n_rs, n_layer]
     ggml_tensor * r_rows_all = nullptr;
 
+    // TREE1SEQ (N1/N2): parent array for a live tree verify ubatch; nullptr / false / 0 on chain paths
+    ggml_tensor * tree_parent     = nullptr; // I32 [tree1seq_n_cols]
+    bool          tree1seq_live   = false;
+    uint32_t      tree1seq_n_cols = 0;
+    bool          tree1seq_need_s = false;
+
     // fill every rs input (s_copy and the shift or ring tensors) from the memory context; exactly
     // once per ubatch -- both fills consume the pending rollback
     void fill_s_copy(const llama_memory_recurrent_context * m);

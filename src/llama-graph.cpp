@@ -704,10 +704,30 @@ void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
 
     fill_s_copy(mctx);
 
-    mctx->consume_replay(span_new);
+    if (!tree1seq_live) {
+        mctx->consume_replay(span_new);
+    }
 }
 
 void llm_graph_input_rs::fill_s_copy(const llama_memory_recurrent_context * m) {
+    if (tree1seq_live) {
+        const llama_ubatch & ub = m->get_ubatch();
+        if (s_copy && s_copy->buffer) {
+            GGML_ASSERT(ggml_backend_buffer_is_host(s_copy->buffer));
+            int32_t * data = (int32_t *) s_copy->data;
+            const int32_t row = m->tree1seq_s_base_row(&ub);
+            for (int64_t i = 0; i < s_copy->ne[0]; ++i) {
+                data[i] = row;
+            }
+        }
+        if (tree_parent && tree_parent->buffer) {
+            const int32_t * parent = m->get_tree_parent(&ub);
+            GGML_ASSERT(parent != nullptr && (int64_t) tree1seq_n_cols == tree_parent->ne[0]);
+            ggml_backend_tensor_set(tree_parent, parent, 0, (size_t) tree1seq_n_cols * sizeof(int32_t));
+        }
+        return;
+    }
+
     // a layer-range graph (LLAMA_B1) without a recurrent layer leaves s_copy unallocated. It still consumes the pending
     // rollback groups, as any graph of its ubatch does in the normal order (B1 restores them before each layer range)
     if (!s_copy || !s_copy->buffer) {
@@ -936,6 +956,9 @@ bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
     res &= snap_shift == mctx->get_snap_shift();
     res &= n_written  == mctx->get_n_written();
     res &= n_older    == mctx->get_n_older();
+    res &= tree1seq_live   == mctx->tree1seq_live(&params.ubatch);
+    res &= tree1seq_n_cols == mctx->get_tree_n_cols(&params.ubatch);
+    res &= tree1seq_need_s == mctx->tree1seq_need_s_base(&params.ubatch);
 
     return res;
 }
@@ -1789,7 +1812,9 @@ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
 
     inp_rs->fill_s_copy(mctx->get_recr());
 
-    mctx->get_recr()->consume_replay(inp_rs->span_new);
+    if (!inp_rs->tree1seq_live) {
+        mctx->get_recr()->consume_replay(inp_rs->span_new);
+    }
 }
 
 bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
@@ -1824,6 +1849,9 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
     res &= inp_rs->snap_shift == mctx->get_recr()->get_snap_shift();
     res &= inp_rs->n_written  == mctx->get_recr()->get_n_written();
     res &= inp_rs->n_older    == mctx->get_recr()->get_n_older();
+    res &= inp_rs->tree1seq_live   == mctx->get_recr()->tree1seq_live(&params.ubatch);
+    res &= inp_rs->tree1seq_n_cols == mctx->get_recr()->get_tree_n_cols(&params.ubatch);
+    res &= inp_rs->tree1seq_need_s == mctx->get_recr()->tree1seq_need_s_base(&params.ubatch);
 
     return res;
 }
@@ -1841,7 +1869,9 @@ void llm_graph_input_mem_hybrid_k::set_input(const llama_ubatch * ubatch) {
 
     inp_rs->fill_s_copy(mctx->get_recr());
 
-    mctx->get_recr()->consume_replay(inp_rs->span_new);
+    if (!inp_rs->tree1seq_live) {
+        mctx->get_recr()->consume_replay(inp_rs->span_new);
+    }
 }
 
 bool llm_graph_input_mem_hybrid_k::can_reuse(const llm_graph_params & params) {
@@ -1869,6 +1899,9 @@ bool llm_graph_input_mem_hybrid_k::can_reuse(const llm_graph_params & params) {
     res &= inp_rs->snap_shift == mctx->get_recr()->get_snap_shift();
     res &= inp_rs->n_written  == mctx->get_recr()->get_n_written();
     res &= inp_rs->n_older    == mctx->get_recr()->get_n_older();
+    res &= inp_rs->tree1seq_live   == mctx->get_recr()->tree1seq_live(&params.ubatch);
+    res &= inp_rs->tree1seq_n_cols == mctx->get_recr()->get_tree_n_cols(&params.ubatch);
+    res &= inp_rs->tree1seq_need_s == mctx->get_recr()->tree1seq_need_s_base(&params.ubatch);
 
     return res;
 }
@@ -9180,6 +9213,17 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
     inp->ckpt_span  = mctx_cur->get_ckpt_span();
     inp->s_stale    = mctx_cur->get_s_stale();
     inp->snap_shift = mctx_cur->get_snap_shift();
+
+    // TREE1SEQ (N1/N2): live tree verify ubatch; keep committed cache untouched until tree1seq_commit
+    if (mctx_cur->tree1seq_live(&ubatch)) {
+        inp->tree1seq_live   = true;
+        inp->tree1seq_n_cols = mctx_cur->get_tree_n_cols(&ubatch);
+        inp->tree1seq_need_s = mctx_cur->tree1seq_need_s_base(&ubatch);
+        inp->tree_parent = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, inp->tree1seq_n_cols);
+        ggml_set_input(inp->tree_parent);
+        ggml_set_name(inp->tree_parent, "rs_tree_parent");
+        return inp;
+    }
 
     // DRC phase 2: the span the ring holds behind the checkpoint after this ubatch -- the
     // accepted prefix (ckpt_span - replay_len) plus this ubatch's tokens, capped at the ring

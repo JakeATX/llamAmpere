@@ -83,6 +83,7 @@ struct llama_context {
     LLAMA_API const llama_cparams & get_cparams() const;
 
     LLAMA_API ggml_backend_sched_t get_sched() const;
+    ggml_backend_sched_t get_tree_commit_sched(size_t min_nodes);
     int b1_status() const {
         if (!b1_tried) { return -1; }
         if (!b1 || moe_cache) { return 0; }
@@ -1155,4 +1156,9 @@ private:
     // HOSTOVL LLAMA_DSPARK_EMBD_DEV: the device copy of the target's token embeddings (cparams.tok_embd_dev)
     ggml_context_ptr        embd_dev_ctx;
     ggml_backend_buffer_ptr embd_dev_buf;
+
+    // TREE1SEQ: dedicated lightweight scheduler for recurrent commit replay (declared after backends
+    // so it is destroyed first; lazily created on first commit so off/chain runs allocate 0 bytes)
+    ggml_backend_sched_ptr  tree_commit_sched;
+    size_t                  tree_commit_sched_max_nodes = 0;
 };

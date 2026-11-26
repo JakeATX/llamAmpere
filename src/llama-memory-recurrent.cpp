@@ -1,6 +1,8 @@
 #include "llama-memory-recurrent.h"
 
 #include "ggml-backend.h"
+#include "ggml-tree1seq.h"
+#include "llama-context.h"
 #include "llama-impl.h"
 #include "llama-io.h"
 #include "llama-batch.h"
@@ -75,6 +77,7 @@ llama_memory_recurrent::llama_memory_recurrent(
         const bool   env_off = env != nullptr && strcmp(env, "0") == 0;
         const bool   arch_ok = model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE ||
                                model.arch == LLM_ARCH_QWEN3NEXT;
+        this->tree1seq_arch_ok = arch_ok;
         this->rs_ring = n_rs_seq > 0 && !this->gdn_replay && arch_ok && !env_off;
         // [TAG_GDN_REPLAY_LANES] same archs: their conv and replay go through llm_build_delta_net_base. qwen4exp,
         // kimi-k3 and bailingmoe3 read the scalar get_replay_len() in snapshot_shift_gather, so they keep the strict rule
@@ -319,6 +322,7 @@ void llama_memory_recurrent::clear(bool data) {
     std::fill(rs_base.begin(), rs_base.end(), 0);
     std::fill(ckpt_span.begin(), ckpt_span.end(), 0);
     std::fill(s_stale.begin(), s_stale.end(), 0);
+    tree1.clear();
 }
 
 bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
@@ -343,6 +347,7 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
     const bool rm_all = p0 == 0 && p1 == std::numeric_limits<llama_pos>::max();
     if (rm_all) {
         if (seq_id >= 0) {
+            tree1.erase(seq_id);
             set_rs_idx(seq_id, 0);
             if ((size_t) seq_id < rs_valid.size()) {
                 rs_valid[seq_id] = 0;
@@ -355,6 +360,7 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
                 s_stale[seq_id]    = 0;
             }
         } else {
+            tree1.clear();
             std::fill(rs_idx.begin(), rs_idx.end(), 0);
             std::fill(replay_len.begin(), replay_len.end(), 0);
             std::fill(rs_valid.begin(), rs_valid.end(), 0);
@@ -383,6 +389,7 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
                 }
                 // the filter kept no layer (e.g. an MTP draft context), so only the position moves back
                 if (is_empty()) {
+                    tree1.erase(seq_id);
                     cell.pos = p0 - 1;
                     return true;
                 }
@@ -403,6 +410,7 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
                 // [TAG_RECURRENT_KEEP_BASE] the whole last ubatch goes: its pre-ubatch plane is group K - 1
                 if (rs_keep_base && (size_t) seq_id < rs_keep_n.size() && rs_keep_n[seq_id] > 0 &&
                         rollback == (llama_pos) rs_keep_n[seq_id] && rs_valid[seq_id] == n_rs_seq - 1 && rs_idx[seq_id] == 0) {
+                    tree1.erase(seq_id);
                     set_rs_idx(seq_id, n_rs_seq);
                     rs_valid[seq_id]  = 0;
                     rs_keep_n[seq_id] = 0;
@@ -410,6 +418,7 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
                     return true;
                 }
                 if (rollback >= 1 && rollback <= (llama_pos) n_rs_seq && rollback <= (llama_pos) have) {
+                    tree1.erase(seq_id);
                     if (gdn_replay) {
                         replay_len[seq_id] += (uint32_t) rollback;
                         if (replay_len[seq_id] > n_rs_seq) {
@@ -431,6 +440,7 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
             }
             // invalidate tails which will be cleared
             if (p0 <= cell.pos && cell.pos < p1) {
+                tree1.erase(seq_id);
                 tail_id = -1;
             }
         }
@@ -486,6 +496,7 @@ void llama_memory_recurrent::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id
     if (seq_id_src == seq_id_dst) {
         return;
     }
+    tree1.erase(seq_id_dst);
 
     if (p0 < 0) {
         p0 = 0;
@@ -534,6 +545,13 @@ void llama_memory_recurrent::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id
 }
 
 void llama_memory_recurrent::seq_keep(llama_seq_id seq_id) {
+    for (auto it = tree1.begin(); it != tree1.end(); ) {
+        if (it->first != seq_id) {
+            it = tree1.erase(it);
+        } else {
+            ++it;
+        }
+    }
     uint32_t new_head = size;
 
     for (uint32_t i = 0; i < size; ++i) {
@@ -668,7 +686,18 @@ void llama_memory_recurrent::set_rs_idx(llama_seq_id seq_id, uint32_t idx) {
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_memory_recurrent::memory_breakdown() const {
-    return ctxs_bufs.memory_breakdown();
+    auto res = ctxs_bufs.memory_breakdown();
+    auto add_pool = [&](const tree_staging_bufs & pool) {
+        for (const auto & buf : pool.bufs) {
+            if (buf) {
+                res[ggml_backend_buffer_get_type(buf.get())] += ggml_backend_buffer_get_size(buf.get());
+            }
+        }
+    };
+    add_pool(tree_ingr_bufs);
+    add_pool(tree_s_base_bufs);
+    add_pool(tree_r_bufs);
+    return res;
 }
 
 static bool replay_static_on() {
@@ -963,7 +992,8 @@ llama_memory_context_ptr llama_memory_recurrent::init_batch(llama_batch_allocr &
                 // [TAG_RECURRENT_ROLLBACK_SPLITS]
                 // the trailing (1 + n_rs_seq) tokens of each seq must stay in the same ubatch
                 //   so that the rollback snapshots remain valid
-                ubatch = balloc.split_equal(n_ubatch, true, n_rs_seq > 0 ? n_rs_seq + 1 : 0, rsplit.fn(),
+                const uint32_t n_keep_tail = std::max<uint32_t>(n_rs_seq > 0 ? n_rs_seq + 1 : 0, tree1seq_armed_cols());
+                ubatch = balloc.split_equal(n_ubatch, true, n_keep_tail, rsplit.fn(),
                         rsplit.strict_fn(), rsplit.n_mixed_min(), rsplit.set_fn());
             }
 
@@ -1016,7 +1046,7 @@ bool llama_memory_recurrent::prepare(const std::vector<llama_ubatch> & ubatches)
     bool success = true;
 
     for (const auto & ubatch : ubatches) {
-        if (!find_slot(ubatch)) {
+        if (!find_slot(ubatch, /*dry_run=*/ true)) {
             success = false;
             break;
         }
@@ -1032,9 +1062,25 @@ bool llama_memory_recurrent::prepare(const std::vector<llama_ubatch> & ubatches)
     return success;
 }
 
-bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
+bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch, bool dry_run) {
     const uint32_t n_seq_tokens = ubatch.n_seq_tokens;
     const uint32_t n_seqs       = ubatch.n_seqs;
+
+    if (!dry_run && !tree1.empty()) {
+        for (auto & [_, st] : tree1) {
+            st.live = false;
+        }
+    }
+
+    llama_seq_id tree_seq = -1;
+    if (!tree1.empty() && n_seqs == 1 && ubatch.n_seq_id != nullptr && ubatch.n_seq_id[0] == 1 &&
+            ubatch.seq_id != nullptr && ubatch.seq_id[0] != nullptr) {
+        const llama_seq_id s0 = ubatch.seq_id[0][0];
+        const auto it = tree1.find(s0);
+        if (it != tree1.end() && it->second.armed) {
+            tree_seq = s0;
+        }
+    }
 
     // if we have enough unused cells before the current head ->
     //   better to start searching from the beginning of the cache, hoping to fill it
@@ -1180,6 +1226,13 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
     }
 
     // update the pos of the used seqs
+    if (tree_seq >= 0) {
+        const int32_t cell_id = min;
+        auto & cell = cells[cell_id];
+        cell.seq_id.clear();
+        cell.seq_id.insert(tree_seq);
+        cells[tree_seq].tail = cell_id;
+    } else {
     for (uint32_t s = 0; s < n_seqs; ++s) {
         const uint32_t i = s*n_seq_tokens;
         const llama_pos last_pos = ubatch.pos[i + n_seq_tokens - 1];
@@ -1231,6 +1284,7 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
             }
         }
     }
+    }
 
     // Find first cell without src refs, to use as the zero-ed state
     {
@@ -1261,12 +1315,15 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
             if (cells[i].src < 0) {
                 GGML_ASSERT(rs_z >= 0);
                 cells[i].src0 = rs_z;
+                cells[i].src  = i;
             } else {
                 // Stage the source ids for all used cells to allow correct seq_* behavior
                 // and still make these values available when setting the inputs
                 cells[i].src0 = cells[i].src;
+                if (tree_seq < 0) {
+                    cells[i].src = i; // avoid moving or clearing twice
+                }
             }
-            cells[i].src = i; // avoid moving or clearing twice
         }
     }
 
@@ -1275,6 +1332,61 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
     n    = max - min + 1;
     used = std::count_if(cells.begin(), cells.end(),
         [](const mem_cell & cell){ return !cell.is_empty(); });
+
+    if (tree_seq >= 0) {
+        auto & t = tree1[tree_seq];
+        const uint32_t n_cols = (uint32_t) t.parent.size();
+        if (n_seq_tokens < n_cols) {
+            LLAMA_LOG_ERROR("%s: TREE1SEQ: ubatch has %u tokens < %u tree columns (n_ubatch too small)\n",
+                    __func__, n_seq_tokens, n_cols);
+            return false;
+        }
+        const uint32_t t_tree0 = n_seq_tokens - n_cols;
+        if (ubatch.pos != nullptr) {
+            const llama_pos pos0 = ubatch.pos[t_tree0];
+            for (uint32_t c = 0; c < n_cols; ++c) {
+                if (ubatch.pos[t_tree0 + c] != pos0 + t.depth[c]) {
+                    LLAMA_LOG_ERROR("%s: TREE1SEQ: column %u pos %d != pos0 (%d) + depth (%d)\n",
+                            __func__, c, ubatch.pos[t_tree0 + c], pos0, t.depth[c]);
+                    return false;
+                }
+            }
+        }
+        if (!dry_run) {
+            const int32_t cell_id = min;
+            const int32_t src0    = cells[cell_id].src0;
+            GGML_ASSERT(src0 >= 0 && (uint32_t) src0 < size);
+            int32_t s_base_row = src0;
+            int32_t r_base_row = src0;
+            if (gdn_replay) {
+                s_base_row = src0;
+                r_base_row = (int32_t) replay_len[tree_seq] * (int32_t) size + src0;
+            } else if (rs_ring) {
+                const uint32_t K     = n_rs_seq + 1;
+                const uint32_t plane = (rs_base[src0] + rs_idx[tree_seq]) % K;
+                s_base_row = (int32_t) (plane * size) + src0;
+                r_base_row = s_base_row;
+            } else if (n_rs_seq > 0) {
+                const uint32_t plane = rs_idx[tree_seq];
+                s_base_row = (int32_t) (plane * size) + src0;
+                r_base_row = s_base_row;
+            }
+            const bool need_s_base = (t_tree0 > 0) ||
+                (gdn_replay && (replay_len[tree_seq] > 0 || s_stale[tree_seq] != 0));
+            t.ub_pos       = ubatch.pos;
+            t.n_seq_tokens = n_seq_tokens;
+            t.t_tree0      = t_tree0;
+            t.pos0         = ubatch.pos != nullptr ? ubatch.pos[t_tree0] : 0;
+            t.cell_id      = cell_id;
+            t.s_base_row   = s_base_row;
+            t.r_base_row   = r_base_row;
+            t.need_s_base  = need_s_base;
+            t.armed        = false;
+            t.recorded     = true;
+            t.live         = true;
+            ensure_tree_staging(n_cols, n_seq_tokens, need_s_base);
+        }
+    }
 
     // sanity check
     return n >= n_seqs;
@@ -1490,6 +1602,12 @@ void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_i
     if (!res) {
         state_clear(seq_id, cell_head, meta_read ? cell_count : 0);
         throw std::runtime_error("failed to restore kv cache");
+    }
+
+    if (seq_id == -1) {
+        tree1.clear();
+    } else {
+        tree1.erase(seq_id);
     }
 
     if (n_rs_seq != 0) {
@@ -2058,7 +2176,7 @@ bool llama_memory_recurrent_context::b1_supported() const {
     // carries the values its ubatch sees in the normal order (b1_save). The ring layout changes rs_base while the
     // inputs are set, so it stays off.
     return status == LLAMA_MEMORY_STATUS_SUCCESS && !is_full && !ubatches.empty() &&
-           !mem->rs_ring;
+           !mem->rs_ring && mem->tree1seq_armed_cols() == 0;
 }
 
 void llama_memory_recurrent_context::b1_save() {
@@ -2332,6 +2450,9 @@ uint32_t llama_memory_recurrent_context::get_snap_shift() const {
         return 0;
     }
     const llama_ubatch & ubatch = get_ubatch();
+    if (tree1seq_live(&ubatch)) {
+        return 0;
+    }
     const uint32_t K = mem->n_rs_seq + 1;
     const uint32_t n = ubatch.n_seq_tokens;
     if (n >= K) {
@@ -2368,8 +2489,12 @@ uint32_t llama_memory_recurrent_context::get_n_written() const {
     if (!get_rs_ring()) {
         return 0;
     }
+    const llama_ubatch & ubatch = get_ubatch();
+    if (tree1seq_live(&ubatch)) {
+        return 0;
+    }
     const uint32_t K = mem->n_rs_seq + 1;
-    const uint32_t n = get_ubatch().n_seq_tokens;
+    const uint32_t n = ubatch.n_seq_tokens;
     if (mem->keep_base_width(n)) {
         return K - 1; // [TAG_RECURRENT_KEEP_BASE] the newest K - 1 groups go to ring planes, the old logical plane stays
     }
@@ -2401,6 +2526,9 @@ uint32_t llama_memory_recurrent_context::get_n_older() const {
         return 0;
     }
     const llama_ubatch & ubatch = get_ubatch();
+    if (tree1seq_live(&ubatch)) {
+        return 0;
+    }
     const uint32_t K = mem->n_rs_seq + 1;
     const uint32_t n = mem->keep_base_width(ubatch.n_seq_tokens) ? K - 1 : ubatch.n_seq_tokens; // [TAG_RECURRENT_KEEP_BASE]
     uint32_t rows = 0;
@@ -2531,4 +2659,508 @@ int32_t llama_memory_recurrent_context::s_copy(int i) const {
         }
     }
     return (int32_t)(idx * mem->size) + src0;
+}
+
+//
+// TREE1SEQ (N1/N2): parent-indexed GDN tree verify and accepted-path commit replay
+//
+
+const char * llama_memory_recurrent::tree1seq_unsupported() const {
+    if (is_empty()) {
+        return nullptr;
+    }
+    if (!tree1seq_arch_ok) {
+        return "recurrent architecture not supported by TREE1SEQ (only Qwen3.5 / Qwen3-Next GDN)";
+    }
+    if (r_all != nullptr) {
+        return "CONVGATHER recurrent layout not supported by TREE1SEQ";
+    }
+    if (hparams.ssm_d_conv != 4) {
+        return "recurrent short-conv kernel size != 4";
+    }
+    const uint32_t n_layer = hparams.n_layer();
+    for (uint32_t il = 0; il < n_layer; ++il) {
+        if (s_l[il] == nullptr) {
+            continue;
+        }
+        if (p_l[il] != nullptr) {
+            return "PLE conv state not supported by TREE1SEQ";
+        }
+        const uint32_t sv = hparams.ssm_state_dim_l(il);
+        if (sv != 16 && sv != 32 && sv != 64 && sv != 128) {
+            return "GDN head dim not in {16, 32, 64, 128}";
+        }
+        const uint32_t d_inner = hparams.ssm_d_inner_l(il);
+        if (d_inner == 0 || d_inner % sv != 0 || (uint64_t) hparams.n_embd_s(il) != (uint64_t) sv * d_inner) {
+            return "unsupported GDN state shape";
+        }
+        if (r_l[il] == nullptr || hparams.n_embd_r(il) == 0 || hparams.n_embd_r(il) % (hparams.ssm_d_conv - 1) != 0) {
+            return "unsupported conv state shape";
+        }
+    }
+    return nullptr;
+}
+
+bool llama_memory_recurrent::tree1seq_arm(llama_seq_id seq, const int32_t * parent, int32_t n_cols) {
+    tree1.erase(seq);
+    if (tree1seq_unsupported() != nullptr || seq < 0 || (uint32_t) seq >= size || (uint32_t) seq >= n_seq_max) {
+        return false;
+    }
+    if (parent == nullptr || n_cols < 1 || n_cols > GGML_TREE1SEQ_MAX_COLS || parent[0] != -1) {
+        return false;
+    }
+    if (!ggml_tree1seq_plan_slots(parent, n_cols, GGML_TREE1SEQ_MAX_LIVE, nullptr, nullptr)) {
+        return false;
+    }
+    tree1seq_state t;
+    t.parent.assign(parent, parent + n_cols);
+    t.depth.assign(n_cols, 0);
+    for (int32_t c = 1; c < n_cols; ++c) {
+        const int32_t p = parent[c];
+        if (p < 0 || p >= c) {
+            return false;
+        }
+        t.depth[c] = t.depth[p] + 1;
+    }
+    t.armed = true;
+    tree1[seq] = std::move(t);
+    return true;
+}
+
+bool llama_memory_recurrent::tree1seq_armed(llama_seq_id seq) const {
+    const auto it = tree1.find(seq);
+    return it != tree1.end() && it->second.armed;
+}
+
+uint32_t llama_memory_recurrent::tree1seq_armed_cols() const {
+    uint32_t m = 0;
+    for (const auto & [_, t] : tree1) {
+        if (t.armed) {
+            m = std::max<uint32_t>(m, (uint32_t) t.parent.size());
+        }
+    }
+    return m;
+}
+
+const llama_memory_recurrent::tree1seq_state * llama_memory_recurrent::tree1seq_find_live(const llama_ubatch * ubatch) const {
+    if (ubatch == nullptr || tree1.empty()) {
+        return nullptr;
+    }
+    for (const auto & [_, t] : tree1) {
+        if (t.live && ubatch->pos == t.ub_pos) {
+            return &t;
+        }
+    }
+    return nullptr;
+}
+
+bool llama_memory_recurrent::tree1seq_live(const llama_ubatch * ubatch) const {
+    return tree1seq_find_live(ubatch) != nullptr;
+}
+
+uint32_t llama_memory_recurrent::tree1seq_live_cols(const llama_ubatch * ubatch) const {
+    const auto * t = tree1seq_find_live(ubatch);
+    return t != nullptr ? (uint32_t) t->parent.size() : 0u;
+}
+
+const int32_t * llama_memory_recurrent::tree1seq_live_parent(const llama_ubatch * ubatch) const {
+    const auto * t = tree1seq_find_live(ubatch);
+    return t != nullptr ? t->parent.data() : nullptr;
+}
+
+bool llama_memory_recurrent::tree1seq_live_need_s_base(const llama_ubatch * ubatch) const {
+    const auto * t = tree1seq_find_live(ubatch);
+    return t != nullptr && t->need_s_base;
+}
+
+int32_t llama_memory_recurrent::tree1seq_live_s_base_row(const llama_ubatch * ubatch) const {
+    const auto * t = tree1seq_find_live(ubatch);
+    return t != nullptr ? t->s_base_row : 0;
+}
+
+ggml_tensor * llama_memory_recurrent::get_ingr_tree_l(int32_t il) const {
+    if (il < 0 || (size_t) il >= ingr_tree_l.size()) {
+        return nullptr;
+    }
+    return ingr_tree_l[il];
+}
+
+ggml_tensor * llama_memory_recurrent::get_s_tree_base_l(int32_t il) const {
+    if (il < 0 || (size_t) il >= s_tree_base_l.size()) {
+        return nullptr;
+    }
+    return s_tree_base_l[il];
+}
+
+ggml_tensor * llama_memory_recurrent::get_r_tree_l(int32_t il) const {
+    if (il < 0 || (size_t) il >= r_tree_l.size()) {
+        return nullptr;
+    }
+    return r_tree_l[il];
+}
+
+void llama_memory_recurrent::ensure_tree_staging(uint32_t n_cols, uint32_t n_seq_tokens, bool need_s_base) {
+    if (is_empty()) {
+        return;
+    }
+    const uint32_t n_layer = hparams.n_layer();
+
+    struct buft_cmp {
+        bool operator()(const ggml_backend_buffer_type_t & lhs, const ggml_backend_buffer_type_t & rhs) const {
+            return strcmp(ggml_backend_buft_name(lhs), ggml_backend_buft_name(rhs)) < 0;
+        }
+    };
+
+    auto alloc_pool = [&](
+            tree_staging_bufs & pool,
+            std::vector<ggml_tensor *> & vec,
+            const std::vector<ggml_tensor *> & ref_l,
+            const auto & make_tensor) {
+        pool.clear();
+        vec.assign(n_layer, nullptr);
+
+        std::map<ggml_backend_buffer_type_t, ggml_context_ptr, buft_cmp> ctx_map;
+        auto get_ctx = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
+            auto it = ctx_map.find(buft);
+            if (it == ctx_map.end()) {
+                ggml_init_params params = {
+                    /*.mem_size   =*/ (size_t) (n_layer + 1) * ggml_tensor_overhead(),
+                    /*.mem_buffer =*/ nullptr,
+                    /*.no_alloc   =*/ true,
+                };
+                ggml_context * ctx = ggml_init(params);
+                if (!ctx) {
+                    throw std::runtime_error("failed to create ggml context for TREE1SEQ staging");
+                }
+                ctx_map.emplace(buft, ctx);
+                return ctx;
+            }
+            return it->second.get();
+        };
+
+        for (uint32_t il = 0; il < n_layer; ++il) {
+            if (ref_l[il] == nullptr || ref_l[il]->buffer == nullptr) {
+                continue;
+            }
+            ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(ref_l[il]->buffer);
+            ggml_context * ctx = get_ctx(buft);
+            vec[il] = make_tensor(ctx, il);
+        }
+
+        for (auto & [buft, ctx] : ctx_map) {
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft);
+            if (!buf) {
+                throw std::runtime_error("failed to allocate TREE1SEQ staging buffer");
+            }
+            ggml_backend_buffer_clear(buf, 0);
+            pool.ctxs.emplace_back(std::move(ctx));
+            pool.bufs.emplace_back(buf);
+        }
+    };
+
+    if (n_cols > tree_cap_cols) {
+        const uint32_t cap = std::min<uint32_t>(GGML_TREE1SEQ_MAX_COLS, std::max<uint32_t>(16u, n_cols));
+        alloc_pool(tree_ingr_bufs, ingr_tree_l, s_l, [&](ggml_context * ctx, uint32_t il) {
+            const int64_t sv      = hparams.ssm_state_dim_l(il);
+            const int64_t hv      = hparams.ssm_d_inner_l(il) / sv;
+            const int64_t g_dim   = hparams.n_embd_head_kda > 0 ? sv : 1;
+            const int64_t ingr_w  = ggml_gated_delta_net_ingr_width(sv, g_dim, /*emit_mode=*/ 2);
+            ggml_tensor * t = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ingr_w * hv, (int64_t) cap);
+            ggml_format_name(t, "cache_ingr_tree_l%u", il);
+            return t;
+        });
+        tree_cap_cols = cap;
+    }
+
+    if (need_s_base && s_tree_base_l.empty()) {
+        alloc_pool(tree_s_base_bufs, s_tree_base_l, s_l, [&](ggml_context * ctx, uint32_t il) {
+            ggml_tensor * t = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hparams.n_embd_s(il), 1);
+            ggml_format_name(t, "cache_s_tree_base_l%u", il);
+            return t;
+        });
+    }
+
+    if (n_seq_tokens > tree_cap_nt) {
+        const uint32_t cap = std::max<uint32_t>(16u, n_seq_tokens);
+        const int64_t n_keep = (int64_t) hparams.ssm_d_conv - 1;
+        alloc_pool(tree_r_bufs, r_tree_l, r_l, [&](ggml_context * ctx, uint32_t il) {
+            const int64_t conv_ch = (int64_t) hparams.n_embd_r(il) / n_keep;
+            ggml_tensor * t = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_keep + (int64_t) cap, conv_ch);
+            ggml_format_name(t, "cache_r_tree_l%u", il);
+            return t;
+        });
+        tree_cap_nt = cap;
+    }
+}
+
+bool llama_memory_recurrent::tree1seq_commit(llama_context * lctx, llama_seq_id seq, const int32_t * path_cols, int32_t n) {
+    auto it = tree1.find(seq);
+    if (it == tree1.end() || !it->second.recorded || lctx == nullptr || n < 1 || path_cols == nullptr || path_cols[0] != 0) {
+        return false;
+    }
+    const int32_t n_cols = (int32_t) it->second.parent.size();
+    for (int32_t d = 1; d < n; ++d) {
+        if (path_cols[d] <= 0 || path_cols[d] >= n_cols || it->second.parent[path_cols[d]] != path_cols[d - 1]) {
+            return false;
+        }
+    }
+
+    const tree1seq_state t = std::move(it->second);
+    tree1.erase(it);
+
+    if (is_empty()) {
+        cells[t.cell_id].pos = t.pos0 + n - 1;
+        cells[t.cell_id].src = t.cell_id;
+        return true;
+    }
+
+    lctx->synchronize();
+
+    const uint32_t n_layer = hparams.n_layer();
+    uint32_t n_active = 0;
+    for (uint32_t il = 0; il < n_layer; ++il) {
+        if (s_l[il] != nullptr) {
+            n_active++;
+        }
+    }
+    if (n_active == 0) {
+        cells[t.cell_id].pos = t.pos0 + n - 1;
+        cells[t.cell_id].src = t.cell_id;
+        return true;
+    }
+
+    const uint32_t K_all         = n_rs_seq + 1;
+    const int64_t  n_snap        = n_rs_seq > 0 ? std::min<int64_t>(n, (int64_t) K_all) : 1;
+    const int32_t  src0_cell     = t.s_base_row % (int32_t) size;
+    const bool     preserve_ring = rs_ring && t.t_tree0 == 0 && cells[t.cell_id].pos >= 0 && src0_cell == t.cell_id && n < (int32_t) K_all;
+    const uint32_t b_new         = preserve_ring
+        ? (rs_base[src0_cell] + rs_idx[seq] + K_all - (uint32_t) n) % K_all
+        : 0u;
+
+    const size_t max_nodes = std::max<size_t>(1024, (size_t) n_active * (48 + 6 * (size_t) K_all) + 64);
+    const size_t ctx_bytes = ggml_tensor_overhead() * max_nodes + ggml_graph_overhead_custom(max_nodes, false);
+    std::vector<uint8_t> ctx_buf(ctx_bytes);
+    ggml_init_params gparams = {
+        /*.mem_size   =*/ ctx_buf.size(),
+        /*.mem_buffer =*/ ctx_buf.data(),
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr ctx_ptr(ggml_init(gparams));
+    ggml_context * ctx = ctx_ptr.get();
+    if (!ctx) {
+        LLAMA_LOG_ERROR("%s: failed to create ggml context for TREE1SEQ commit\n", __func__);
+        return false;
+    }
+
+    ggml_cgraph * gf = ggml_new_graph_custom(ctx, max_nodes, false);
+
+    ggml_tensor * t_path_cols = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n);
+    ggml_set_input(t_path_cols);
+    ggml_set_name(t_path_cols, "tree1seq_commit_path");
+
+    ggml_tensor * t_s_base_row = nullptr;
+    if (!t.need_s_base) {
+        t_s_base_row = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+        ggml_set_input(t_s_base_row);
+        ggml_set_name(t_s_base_row, "tree1seq_commit_s_base_row");
+    }
+
+    const int64_t n_keep   = (int64_t) hparams.ssm_d_conv - 1;
+    const int64_t n_r_cols = n_keep + (int64_t) t.n_seq_tokens;
+    std::vector<int32_t> conv_idxs((size_t) (n_keep * n_snap));
+    for (int64_t g = 0; g < n_snap; ++g) {
+        const int32_t d_end = n - 1 - (int32_t) g;
+        for (int64_t j = 0; j < n_keep; ++j) {
+            const int32_t step = d_end - (int32_t) (n_keep - 1) + (int32_t) j;
+            const int32_t col_idx = step >= 0
+                ? (int32_t) (n_keep + (int64_t) t.t_tree0) + path_cols[step]
+                : (int32_t) (n_keep + (int64_t) t.t_tree0) + step;
+            GGML_ASSERT(col_idx >= 0 && col_idx < n_r_cols);
+            conv_idxs[(size_t) (g * n_keep + j)] = col_idx;
+        }
+    }
+    ggml_tensor * t_conv_idxs = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_keep * n_snap);
+    ggml_set_input(t_conv_idxs);
+    ggml_set_name(t_conv_idxs, "tree1seq_commit_conv_idxs");
+
+    for (uint32_t il = 0; il < n_layer; ++il) {
+        if (s_l[il] == nullptr) {
+            continue;
+        }
+        GGML_ASSERT(il < ingr_tree_l.size() && ingr_tree_l[il] != nullptr);
+        GGML_ASSERT(r_l[il] != nullptr && il < r_tree_l.size() && r_tree_l[il] != nullptr);
+
+        const int64_t sv         = hparams.ssm_state_dim_l(il);
+        const int64_t hv         = hparams.ssm_d_inner_l(il) / sv;
+        const int64_t g_dim      = hparams.n_embd_head_kda > 0 ? sv : 1;
+        const int64_t ingr_w     = ggml_gated_delta_net_ingr_width(sv, g_dim, /*emit_mode=*/ 2);
+        const int64_t ingr_row   = ingr_w * hv;
+        const int64_t n_embd_s   = hparams.n_embd_s(il);
+        const int64_t attn_elems = sv * hv * n;
+        const size_t  es         = sizeof(float);
+
+        ggml_tensor * ingr_sel = ggml_get_rows(ctx, ingr_tree_l[il], t_path_cols); // [ingr_row, n] F32
+        auto comp = [&](int64_t ne0, int64_t off) {
+            return ggml_cont(ctx, ggml_view_4d(ctx, ingr_sel, ne0, hv, n, 1,
+                    (size_t) ingr_w * es, (size_t) ingr_row * es, (size_t) n * ingr_row * es,
+                    (size_t) off * es));
+        };
+        ggml_tensor * k_p = comp(sv, 0);
+        ggml_tensor * v_p = comp(sv, sv);
+        ggml_tensor * g_p = comp(g_dim, 2 * sv);
+        ggml_tensor * b_p = comp(1, 2 * sv + g_dim);
+
+        ggml_tensor * s_base = nullptr;
+        if (t.need_s_base) {
+            GGML_ASSERT(il < s_tree_base_l.size() && s_tree_base_l[il] != nullptr);
+            s_base = ggml_reshape_4d(ctx, s_tree_base_l[il], sv, sv, hv, 1);
+        } else {
+            ggml_tensor * s_row = ggml_get_rows(ctx, s_l[il], t_s_base_row);
+            s_base = ggml_reshape_4d(ctx, s_row, sv, sv, hv, 1);
+        }
+
+        if (n_rs_seq == 0) {
+            ggml_tensor * gdn_rep = ggml_gated_delta_net(ctx, k_p, k_p, v_p, g_p, b_p, s_base, /*K=*/ 1, /*emit_mode=*/ 0);
+            ggml_tensor * s_final = ggml_view_1d(ctx, gdn_rep, n_embd_s, (size_t) attn_elems * es);
+            ggml_tensor * s_dst   = ggml_view_1d(ctx, s_l[il], n_embd_s, (size_t) t.cell_id * s_l[il]->nb[1]);
+            ggml_build_forward_expand(gf, ggml_cpy(ctx, s_final, s_dst));
+        } else if (gdn_replay) {
+            const int64_t ingr_r_row     = hparams.n_embd_s_ingredient(il);
+            const int32_t emit_mode_ring = ingr_r_row == 4 * sv * hv ? 1 : llama_gdn_ingr_emit_mode();
+            const int64_t K_emit         = std::min<int64_t>(n, (int64_t) n_rs_seq);
+            const int64_t ingr_elems     = ingr_r_row * K_emit;
+            const int64_t ingr_region    = ggml_gated_delta_net_ingr_region(sv, g_dim, hv, 1, K_emit, emit_mode_ring);
+            GGML_ASSERT(ingr_region >= ingr_elems);
+
+            ggml_tensor * gdn_rep = ggml_gated_delta_net(ctx, k_p, k_p, v_p, g_p, b_p, s_base, (int32_t) K_emit, emit_mode_ring);
+
+            ggml_tensor * ingr_src = ggml_view_1d(ctx, gdn_rep, ingr_elems, (size_t) attn_elems * es);
+            ggml_tensor * ingr_dst = ggml_view_1d(ctx, ingr_l[il], ingr_elems, (size_t) t.cell_id * ingr_l[il]->nb[1]);
+            ggml_build_forward_expand(gf, ggml_cpy(ctx, ingr_src, ingr_dst));
+
+            ggml_tensor * s_ckpt_src = n > K_emit
+                ? ggml_view_1d(ctx, gdn_rep, n_embd_s, (size_t) (attn_elems + ingr_region + n_embd_s) * es)
+                : ggml_reshape_1d(ctx, s_base, n_embd_s);
+            ggml_tensor * s_ckpt_dst = ggml_view_1d(ctx, s_ckpt_l[il], n_embd_s, (size_t) t.cell_id * s_ckpt_l[il]->nb[1]);
+            ggml_build_forward_expand(gf, ggml_cpy(ctx, s_ckpt_src, s_ckpt_dst));
+
+            ggml_tensor * s_final = ggml_view_1d(ctx, gdn_rep, n_embd_s, (size_t) (attn_elems + ingr_region) * es);
+            ggml_tensor * s_dst   = ggml_view_1d(ctx, s_l[il], n_embd_s, (size_t) t.cell_id * s_l[il]->nb[1]);
+            ggml_build_forward_expand(gf, ggml_cpy(ctx, s_final, s_dst));
+        } else {
+            ggml_tensor * gdn_rep = ggml_gated_delta_net(ctx, k_p, k_p, v_p, g_p, b_p, s_base, (int32_t) n_snap, /*emit_mode=*/ 0);
+            for (int64_t g = 0; g < n_snap; ++g) {
+                const uint32_t plane = rs_ring ? (b_new + (uint32_t) g) % K_all : (uint32_t) g;
+                const int64_t  row   = (int64_t) plane * (int64_t) size + t.cell_id;
+                ggml_tensor * snap_src = ggml_view_1d(ctx, gdn_rep, n_embd_s, (size_t) (attn_elems + g * n_embd_s) * es);
+                ggml_tensor * snap_dst = ggml_view_1d(ctx, s_l[il], n_embd_s, (size_t) row * s_l[il]->nb[1]);
+                ggml_build_forward_expand(gf, ggml_cpy(ctx, snap_src, snap_dst));
+            }
+        }
+
+        // N2 conv commit: gather the 3-tap windows along the accepted path into r_l[il]
+        const int64_t n_embd_r = hparams.n_embd_r(il);
+        const int64_t conv_ch  = n_embd_r / n_keep;
+        GGML_ASSERT(r_tree_l[il]->ne[0] >= n_r_cols && r_tree_l[il]->ne[1] == conv_ch);
+        ggml_tensor * r_view = ggml_view_2d(ctx, r_tree_l[il], n_r_cols, conv_ch, r_tree_l[il]->nb[1], 0);
+        ggml_tensor * r_t    = ggml_cont(ctx, ggml_transpose(ctx, r_view)); // [conv_ch, n_r_cols]
+        ggml_tensor * r_sel  = ggml_get_rows(ctx, r_t, t_conv_idxs);       // [conv_ch, n_keep * n_snap]
+        ggml_tensor * r_sel3 = ggml_reshape_3d(ctx, r_sel, conv_ch, n_keep, n_snap);
+        ggml_tensor * r_out3 = ggml_cont(ctx, ggml_permute(ctx, r_sel3, 1, 0, 2, 3)); // [n_keep, conv_ch, n_snap]
+        for (int64_t g = 0; g < n_snap; ++g) {
+            const uint32_t plane = n_rs_seq == 0 ? 0u : (rs_ring ? (b_new + (uint32_t) g) % K_all : (uint32_t) g);
+            const int64_t  row   = (int64_t) plane * (int64_t) size + t.cell_id;
+            ggml_tensor * r_src_g = ggml_view_1d(ctx, r_out3, n_embd_r, (size_t) (g * n_embd_r) * es);
+            ggml_tensor * r_dst_g = ggml_view_1d(ctx, r_l[il], n_embd_r, (size_t) row * r_l[il]->nb[1]);
+            ggml_build_forward_expand(gf, ggml_cpy(ctx, r_src_g, r_dst_g));
+        }
+    }
+
+    ggml_backend_sched_t sched = lctx->get_tree_commit_sched(max_nodes);
+    if (sched == nullptr) {
+        LLAMA_LOG_ERROR("%s: failed to create TREE1SEQ commit scheduler\n", __func__);
+        return false;
+    }
+    ggml_backend_sched_reset(sched);
+    if (!ggml_backend_sched_alloc_graph(sched, gf)) {
+        ggml_backend_sched_reset(sched);
+        LLAMA_LOG_ERROR("%s: failed to allocate TREE1SEQ commit graph\n", __func__);
+        return false;
+    }
+
+    ggml_backend_tensor_set(t_path_cols, path_cols, 0, (size_t) n * sizeof(int32_t));
+    if (t_s_base_row != nullptr) {
+        const int32_t row = t.s_base_row;
+        ggml_backend_tensor_set(t_s_base_row, &row, 0, sizeof(int32_t));
+    }
+    ggml_backend_tensor_set(t_conv_idxs, conv_idxs.data(), 0, conv_idxs.size() * sizeof(int32_t));
+
+    const ggml_status status = ggml_backend_sched_graph_compute(sched, gf);
+    ggml_backend_sched_reset(sched);
+    if (status != GGML_STATUS_SUCCESS) {
+        LLAMA_LOG_ERROR("%s: TREE1SEQ commit graph failed (status %d)\n", __func__, (int) status);
+        return false;
+    }
+
+    cells[t.cell_id].pos    = t.pos0 + n - 1;
+    cells[t.cell_id].src    = t.cell_id;
+    cells[t.cell_id].rs_max = n_rs_seq > 0 && (uint32_t) n <= K_all ? (uint32_t) (n - 1) : 0u;
+    if (n_rs_seq > 0) {
+        if (gdn_replay) {
+            replay_len[seq] = 0;
+            ckpt_span[seq]  = (uint32_t) std::min<int64_t>(n, (int64_t) n_rs_seq);
+            s_stale[seq]    = 0;
+            rs_valid[seq]   = (uint32_t) (n_snap - 1);
+            rs_idx[seq]     = 0;
+            rs_keep_n[seq]  = 0;
+        } else if (rs_ring) {
+            rs_base[t.cell_id] = b_new;
+            rs_idx[seq]        = 0;
+            rs_keep_n[seq]     = 0;
+            if (preserve_ring) {
+                const uint64_t grown = (uint64_t) rs_valid[seq] + (uint64_t) n;
+                rs_valid[seq] = grown > n_rs_seq ? n_rs_seq : (uint32_t) grown;
+            } else {
+                rs_valid[seq] = (uint32_t) (n_snap - 1);
+            }
+        } else {
+            rs_idx[seq]    = 0;
+            rs_keep_n[seq] = 0;
+            rs_valid[seq]  = (uint32_t) (n_snap - 1);
+        }
+    }
+
+    return true;
+}
+
+bool llama_memory_recurrent_context::tree1seq_live(const llama_ubatch * ubatch) const {
+    return !is_full && mem != nullptr && mem->tree1seq_live(ubatch);
+}
+
+uint32_t llama_memory_recurrent_context::get_tree_n_cols(const llama_ubatch * ubatch) const {
+    return !is_full && mem != nullptr ? mem->tree1seq_live_cols(ubatch) : 0u;
+}
+
+const int32_t * llama_memory_recurrent_context::get_tree_parent(const llama_ubatch * ubatch) const {
+    return !is_full && mem != nullptr ? mem->tree1seq_live_parent(ubatch) : nullptr;
+}
+
+bool llama_memory_recurrent_context::tree1seq_need_s_base(const llama_ubatch * ubatch) const {
+    return !is_full && mem != nullptr && mem->tree1seq_live_need_s_base(ubatch);
+}
+
+int32_t llama_memory_recurrent_context::tree1seq_s_base_row(const llama_ubatch * ubatch) const {
+    return !is_full && mem != nullptr ? mem->tree1seq_live_s_base_row(ubatch) : 0;
+}
+
+ggml_tensor * llama_memory_recurrent_context::get_ingr_tree_l(int32_t il) const {
+    return mem != nullptr ? mem->get_ingr_tree_l(il) : nullptr;
+}
+
+ggml_tensor * llama_memory_recurrent_context::get_s_tree_base_l(int32_t il) const {
+    return mem != nullptr ? mem->get_s_tree_base_l(il) : nullptr;
+}
+
+ggml_tensor * llama_memory_recurrent_context::get_r_tree_l(int32_t il) const {
+    return mem != nullptr ? mem->get_r_tree_l(il) : nullptr;
 }

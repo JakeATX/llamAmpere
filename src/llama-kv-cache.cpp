@@ -1,4 +1,5 @@
 #include "llama-kv-cache.h"
+#include "llama-memory-hybrid.h"
 #include "llama-split-buft.h"
 #include "llama-inklsa.h"
 #include "llama-kq-mask-pack.h"
@@ -8672,6 +8673,11 @@ bool llama_kv_cache::tree1seq_commit(llama_seq_id seq, const int32_t * path_cols
 }
 
 bool llama_tree1seq_armed(const llama_memory_i * mem, llama_seq_id seq) {
-    const auto * kv = dynamic_cast<const llama_kv_cache *>(mem);
-    return kv != nullptr && kv->tree1seq_armed(seq);
+    if (const auto * kv = dynamic_cast<const llama_kv_cache *>(mem)) {
+        return kv->tree1seq_armed(seq);
+    }
+    if (const auto * hyb = dynamic_cast<const llama_memory_hybrid *>(mem)) {
+        return hyb->tree1seq_armed(seq);
+    }
+    return false;
 }

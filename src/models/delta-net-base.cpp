@@ -1,5 +1,6 @@
 #include "models.h"
 
+#include "ggml-tree1seq.h"
 #include "llama-impl.h"
 #include "llama-memory-recurrent.h"
 
@@ -545,6 +546,19 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state(
     ggml_tensor * conv_input = ggml_concat(ctx0, conv_states, qkv_mixed, 0);
     cb(conv_input, "conv_input", il);
 
+    // TREE1SEQ N2: stage [d_conv - 1 + n_t, conv_channels] for llama_tree1seq_commit()
+    // without touching committed r_l[il].
+    if (inp->tree_parent != nullptr) {
+        GGML_ASSERT(n_seqs == 1);
+        ggml_tensor * r_tree = mctx_cur->get_r_tree_l(il);
+        GGML_ASSERT(r_tree != nullptr);
+        GGML_ASSERT(r_tree->ne[0] >= conv_input->ne[0] && r_tree->ne[1] == conv_channels);
+        ggml_tensor * r_src = ggml_reshape_2d(ctx0, conv_input, conv_input->ne[0], conv_channels);
+        ggml_tensor * r_dst = ggml_view_2d(ctx0, r_tree, conv_input->ne[0], conv_channels, r_tree->nb[1], 0);
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, r_src, r_dst));
+        return conv_input;
+    }
+
     const int64_t row_count = (conv_kernel_size - 1) * conv_channels;
 
     const size_t row_size  = ggml_row_size(conv_states_all->type, row_count);
@@ -663,6 +677,100 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
     const int64_t H_v          = s->ne[2];
     const int64_t n_seqs       = s->ne[3];
     const int64_t n_seq_tokens = q->ne[2];
+
+    // TREE1SEQ N1: parent-indexed GDN tree recurrence. Leaves committed s_l/ingr_l/s_ckpt_l untouched
+    // and stages per-column compact ingredients (plus S_base when needed) for llama_tree1seq_commit().
+    if (inp->tree_parent != nullptr) {
+        const int64_t n_cols = inp->tree_parent->ne[0];
+        GGML_ASSERT(n_seqs == 1 && n_seq_tokens >= n_cols);
+
+        ggml_tensor * base_state = s;
+        ggml_tensor * ingr_all   = mctx_cur->get_ingr_l(il);
+        if (ingr_all != nullptr) {
+            const uint32_t r     = mctx_cur->get_replay_len();
+            const uint32_t S     = mctx_cur->get_ckpt_span();
+            const bool     stale = mctx_cur->get_s_stale();
+            if (r > 0 || stale) {
+                GGML_ASSERT(r <= S);
+                const uint32_t m = S - r;
+                ggml_tensor * ckpt_all = mctx_cur->get_s_ckpt_l(il);
+                GGML_ASSERT(ckpt_all != nullptr);
+                ggml_tensor * s_ckpt = build_rs(inp, ckpt_all, hparams.n_embd_s(il), n_seqs);
+                s_ckpt = ggml_reshape_4d(ctx0, s_ckpt, S_v, S_v, H_v, n_seqs);
+                if (m == 0) {
+                    base_state = s_ckpt;
+                } else {
+                    const uint32_t K_ring       = cparams.n_rs_seq;
+                    const size_t   ingr_es      = ggml_element_size(ingr_all);
+                    const size_t   ingr_r_row   = (size_t) hparams.n_embd_s_ingredient(il);
+                    const int32_t  ingr_r_mode  = (int64_t) ingr_r_row == 4 * S_v * H_v ? 1 : llama_gdn_ingr_emit_mode();
+                    const int64_t  ingr_r_w     = ggml_gated_delta_net_ingr_width(S_v, g->ne[0], ingr_r_mode);
+                    const int64_t  ingr_r_off_b = ingr_r_mode == 1 ? 3 * S_v : 2 * S_v + g->ne[0];
+                    const bool     kda          = (g->ne[0] == S_v);
+                    ggml_tensor * ring = build_rs(inp, ingr_all, (int32_t) (ingr_r_row * K_ring), n_seqs);
+                    auto comp = [&](int64_t ne0, int64_t off) {
+                        return ggml_cont(ctx0, ggml_view_4d(ctx0, ring, ne0, H_v, m, n_seqs,
+                            ingr_r_w * ingr_es, ingr_r_row * ingr_es, ring->nb[1], (size_t) off * ingr_es));
+                    };
+                    ggml_tensor * k_b = comp(S_v, 0);
+                    ggml_tensor * v_b = comp(S_v, S_v);
+                    ggml_tensor * g_b = comp(kda ? S_v : 1, 2 * S_v);
+                    ggml_tensor * b_b = comp(1, ingr_r_off_b);
+                    ggml_tensor * out_r = ggml_gated_delta_net(ctx0, k_b, k_b, v_b, g_b, b_b, s_ckpt, /*K=*/1, /*emit_mode=*/0);
+                    const int64_t attn_r = S_v * H_v * m * n_seqs;
+                    base_state = ggml_view_4d(ctx0, out_r, S_v, S_v, H_v, n_seqs,
+                        ggml_row_size(out_r->type, S_v),
+                        ggml_row_size(out_r->type, S_v * S_v),
+                        ggml_row_size(out_r->type, S_v * S_v * H_v),
+                        attn_r * ggml_element_size(out_r));
+                }
+            }
+        }
+
+        ggml_tensor * gdn_out = ggml_gated_delta_net(ctx0, q, k, v, g, b, base_state, n_cols, /*emit_mode=*/2);
+        ggml_gated_delta_net_set_tree_parent(gdn_out, inp->tree_parent);
+        res->add_fused_node({LLM_FUSED_OP_GDN_CH, gdn_out, il});
+
+        const int64_t attn_score_elems = S_v * H_v * n_seq_tokens * n_seqs;
+        ggml_tensor * output = ggml_view_4d(ctx0, gdn_out,
+            S_v, H_v, n_seq_tokens, n_seqs,
+            ggml_row_size(gdn_out->type, S_v),
+            ggml_row_size(gdn_out->type, S_v * H_v),
+            ggml_row_size(gdn_out->type, S_v * H_v * n_seq_tokens),
+            0);
+        cb(output, "attn_output", il);
+
+        ggml_tensor * ingr_tree = mctx_cur->get_ingr_tree_l(il);
+        GGML_ASSERT(ingr_tree != nullptr && ingr_tree->ne[1] >= n_cols);
+        const int64_t ingr_w   = ggml_gated_delta_net_ingr_width(S_v, g->ne[0], /*emit_mode=*/2);
+        const int64_t ingr_row = ingr_w * H_v;
+        GGML_ASSERT(ingr_tree->ne[0] == ingr_row);
+
+        ggml_tensor * ingr_src = ggml_view_2d(ctx0, gdn_out,
+            ingr_row, n_cols,
+            ggml_row_size(gdn_out->type, ingr_row),
+            attn_score_elems * ggml_element_size(gdn_out));
+        ggml_tensor * ingr_dst = ggml_view_2d(ctx0, ingr_tree,
+            ingr_row, n_cols,
+            ingr_tree->nb[1], 0);
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, ingr_src, ingr_dst));
+
+        if (inp->tree1seq_need_s) {
+            ggml_tensor * s_base_dst = mctx_cur->get_s_tree_base_l(il);
+            GGML_ASSERT(s_base_dst != nullptr);
+            ggml_tensor * s_base_src = nullptr;
+            if (n_seq_tokens > n_cols) {
+                const int64_t ingr_region = ggml_gated_delta_net_ingr_region(S_v, g->ne[0], H_v, n_seqs, n_cols, /*emit_mode=*/2);
+                s_base_src = ggml_view_1d(ctx0, gdn_out, hparams.n_embd_s(il),
+                    (attn_score_elems + ingr_region + S_v * S_v * H_v * n_seqs) * ggml_element_size(gdn_out));
+            } else {
+                s_base_src = ggml_reshape_1d(ctx0, base_state, hparams.n_embd_s(il));
+            }
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0, s_base_src, ggml_reshape_1d(ctx0, s_base_dst, hparams.n_embd_s(il))));
+        }
+
+        return output;
+    }
 
     const bool keep = cparams.n_rs_seq > 0;
 

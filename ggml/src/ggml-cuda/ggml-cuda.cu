@@ -16,6 +16,7 @@ static void ggml_cuda_q8p_to_blocks(const ggml_tensor * t) {
     }
 }
 #include "ggml-impl.h"
+#include "ggml-tree1seq.h"
 #include "ggml-backend-impl.h"
 #include "ggml-alloc-impl.h"
 
@@ -7161,7 +7162,7 @@ static int ggml_cuda_try_gdn_cache_fusion(
     const ggml_tensor * gdn = cgraph->nodes[node_idx];
     // the kernel skips the snapshot tail, so the gdn output must not be a graph output
     if (gdn->op != GGML_OP_GATED_DELTA_NET || gdn->type != GGML_TYPE_F32 ||
-        (gdn->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        (gdn->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_gated_delta_net_get_tree_parent(gdn) != nullptr) {
         return 0;
     }
     // emit_mode 1/2 (ingredients) use a different output layout (ingredient slots plus a
@@ -7324,7 +7325,8 @@ static int32_t ggml_cuda_gdn_state_read_nonempty_uses(const ggml_cgraph * cgraph
 // structural match (no data pointers: also runs in graph_optimize before allocation): the GET_ROWS whose
 // output reaches gdn->src[5] and nothing else, or nullptr
 static const ggml_tensor * ggml_cuda_gdn_state_read_source(const ggml_cgraph * cgraph, const ggml_tensor * gdn) {
-    if (gdn->op != GGML_OP_GATED_DELTA_NET || gdn->type != GGML_TYPE_F32 || (gdn->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+    if (gdn->op != GGML_OP_GATED_DELTA_NET || gdn->type != GGML_TYPE_F32 ||
+        (gdn->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || ggml_gated_delta_net_get_tree_parent(gdn) != nullptr) {
         return nullptr;
     }
     const ggml_tensor * s = gdn->src[5];
@@ -7622,7 +7624,8 @@ static void ggml_cuda_gdn_replay_direct_plan(ggml_backend_cuda_context * cuda_ct
     for (int gi = 0; gi < cgraph->n_nodes; ++gi) {
         const ggml_tensor * gdn = cgraph->nodes[gi];
         if (gdn->op != GGML_OP_GATED_DELTA_NET || gdn->type != GGML_TYPE_F32 || gdn->data == nullptr ||
-            (gdn->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_get_op_params_i32(gdn, 1) == 0 || ggml_get_op_params_i32(gdn, 2) <= 0) {
+            (gdn->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_gated_delta_net_get_tree_parent(gdn) != nullptr ||
+            ggml_get_op_params_i32(gdn, 1) == 0 || ggml_get_op_params_i32(gdn, 2) <= 0) {
             if (gdn->op == GGML_OP_GATED_DELTA_NET && ggml_cuda_gdn_direct_debug_on()) {
                 ggml_cuda_gdn_direct_debug(gdn, "not a prefixed call");
             }
@@ -7973,6 +7976,9 @@ static bool ggml_cuda_conv_ring_match_at(const ggml_cgraph * cgraph, int conv_id
         m.why = why;
         return false;
     };
+    if (ggml_ssm_conv_get_tree_parent(conv) != nullptr) {
+        return refuse("tree1seq short-conv");
+    }
     if (concat->op != GGML_OP_CONCAT || ggml_get_op_params_i32(concat, 0) != 0) {
         return refuse("input not a dim-0 concat");
     }
@@ -8261,6 +8267,9 @@ static bool ggml_cuda_gdn_conv_norm_match(const ggml_cgraph * graph, int i, floa
         }
     }
     const ggml_tensor * conv = graph->nodes[i], * mixed = graph->nodes[i + 1];
+    if (ggml_ssm_conv_get_tree_parent(conv) != nullptr) {
+        return false;
+    }
     const int64_t ch = conv->ne[0], nt = conv->ne[1], ns = conv->ne[2];
     if (ch < 384 || ch % 128 || nt < 1 || (!any_width && nt > GGML_CUDA_CONV_RING_MAX_T) || ns < 1 ||
         ch > INT_MAX/(4*nt) || ns > INT_MAX/(4*nt*ch) || conv->ne[3] != 1 ||
@@ -19096,6 +19105,12 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             }
         }
         case GGML_OP_SSM_CONV: {
+            if (ggml_ssm_conv_get_tree_parent(op) != nullptr) {
+                return ggml_ssm_conv_tree_parent_valid(op) &&
+                       op->src[0]->type == GGML_TYPE_F32 &&
+                       op->src[1]->type == GGML_TYPE_F32 &&
+                       op->type         == GGML_TYPE_F32;
+            }
             // assumes d_inner % threads == 0
             return op->src[0]->ne[1] % 128 == 0;
         }
@@ -19173,6 +19188,11 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         case GGML_OP_GATED_DELTA_NET:
             // emit_mode==0 (full snapshots) and emit_mode 1/2 (replay ingredients, compact in 2)
             // implemented; upstream #29193 enabled the op on MUSA as well.
+            if (ggml_gated_delta_net_get_tree_parent(op) != nullptr) {
+                const int64_t S_v = op->src[2]->ne[0];
+                return ggml_gated_delta_net_tree_parent_valid(op) &&
+                       (S_v == 16 || S_v == 32 || S_v == 64 || S_v == 128);
+            }
             return true;
         case GGML_OP_DSV4_HC_COMB:
             return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&

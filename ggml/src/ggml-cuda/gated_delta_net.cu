@@ -1,6 +1,8 @@
 #include "gated_delta_net.cuh"
+#include "gated-delta-net-tree.cuh"
 #include "gated_delta_net_v16.cuh"
 #include "gated-delta-net-mma.cuh"
+#include "ggml-tree1seq.h"
 #include "ggml-cuda/common.cuh"
 #include "convert.cuh"
 #include "gated_delta_net_chunked_tc.cuh"
@@ -2035,6 +2037,12 @@ static ggml_cuda_gdn_mma_args ggml_cuda_gdn_mma_args_from_tensor(const ggml_tens
 
 static void ggml_cuda_op_gated_delta_net_impl(
         ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_gated_delta_net_fused_cache * cache) {
+    if (ggml_gated_delta_net_get_tree_parent(dst) != nullptr) {
+        GGML_ASSERT(cache == nullptr);
+        ggml_cuda_op_gated_delta_net_tree(ctx, dst);
+        return;
+    }
+
     ggml_tensor * src_q     = dst->src[0];
     ggml_tensor * src_k     = dst->src[1];
     ggml_tensor * src_v     = dst->src[2];
