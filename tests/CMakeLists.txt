@@ -349,6 +349,13 @@ set_tests_properties(test-llama-context PROPERTIES
     ENVIRONMENT "GGML_SCHED_DEBUG_REALLOC=1"
 )
 
+# INKREL (wide-ubatch far/near attention split, default on) on the dummy Inkling 2 model with an F16 KV cache,
+# against the single-call path (LLAMA_INKREL=0, the test re-runs itself for it)
+llama_build(test-inkrel-dummy.cpp)
+add_dependencies(test-inkrel-dummy test-llama-archs) # the generate-models fixture runs it
+llama_test(test-inkrel-dummy LABEL main ARGS -m "${MODEL_DIR}/inkling2-moe.gguf")
+set_tests_properties(test-inkrel-dummy PROPERTIES FIXTURES_REQUIRED generate-models)
+
 # fork: recurrent-state rollback and -fit probe gates on the generated dummy models
 # (they use internal symbols, so the same Windows shared-lib guard as before applies)
 if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
