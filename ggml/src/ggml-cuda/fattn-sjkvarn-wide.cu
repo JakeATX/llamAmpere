@@ -164,19 +164,96 @@ static __device__ __forceinline__ void add_mask_tile(
     kq.x[6] += mk11.x; kq.x[7] += mk11.y;
 }
 
-template <int PAIR>
+// In-place plain 256-point Sylvester Hadamard H256/16 on the 2-warp D-split accumulators (single-block epilogue).
+// Stages h = 1..128 run ascending with __fadd_rn/__fsub_rn then __fmul_rn(..., 0.0625f), matching k_turbo_wht_f32_plain256
+// bit-for-bit. Channel d = 128*dh + 16*c + 8*(l>>2) + 2*(lane&3) + (l&1) for pair0 (l in {0,1,4,5}) and pair1 (l in {2,3,6,7}).
+static __device__ __forceinline__ void rot256_acc_dsplit(
+        T_C16 * const __restrict__ acc,
+        float4 * const __restrict__ xchg_my,
+        const float4 * const __restrict__ xchg_other,
+        const int mt, const int dh, const int lane) {
+#pragma unroll
+    for (int c = 0; c < NTC_HALF; ++c) { // h = 1
+        sj_kvarn_rot_pair(acc[c].x[0], acc[c].x[1]);
+        sj_kvarn_rot_pair(acc[c].x[2], acc[c].x[3]);
+        sj_kvarn_rot_pair(acc[c].x[4], acc[c].x[5]);
+        sj_kvarn_rot_pair(acc[c].x[6], acc[c].x[7]);
+    }
+#pragma unroll
+    for (int m = 1; m <= 2; m <<= 1) { // h = 2, 4 (within each gid = lane >> 2 group)
+#pragma unroll
+        for (int c = 0; c < NTC_HALF; ++c) {
+#pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                acc[c].x[l] = sj_kvarn_rot_xlane(acc[c].x[l], lane, m);
+            }
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < NTC_HALF; ++c) { // h = 8
+        sj_kvarn_rot_pair(acc[c].x[0], acc[c].x[4]);
+        sj_kvarn_rot_pair(acc[c].x[1], acc[c].x[5]);
+        sj_kvarn_rot_pair(acc[c].x[2], acc[c].x[6]);
+        sj_kvarn_rot_pair(acc[c].x[3], acc[c].x[7]);
+    }
+#pragma unroll
+    for (int hc = 1; hc < NTC_HALF; hc <<= 1) { // h = 16, 32, 64
+#pragma unroll
+        for (int c = 0; c < NTC_HALF; ++c) {
+            if ((c & hc) == 0) {
+#pragma unroll
+                for (int l = 0; l < 8; ++l) {
+                    sj_kvarn_rot_pair(acc[c].x[l], acc[c + hc].x[l]);
+                }
+            }
+        }
+    }
+    auto combine_128 = [&](const float a, const float b) -> float {
+        return __fmul_rn(dh ? __fsub_rn(b, a) : __fadd_rn(a, b), 0.0625f);
+    };
+#pragma unroll
+    for (int c = 0; c < NTC_HALF; ++c) { // h = 128 across paired D-half warps via kq_xchg
+        xchg_my[lane]             = make_float4(acc[c].x[0], acc[c].x[1], acc[c].x[2], acc[c].x[3]);
+        xchg_my[WARP_SIZE + lane] = make_float4(acc[c].x[4], acc[c].x[5], acc[c].x[6], acc[c].x[7]);
+        bar_sync(BAR_XCHG + mt, 2 * WARP_SIZE);
+        const float4 o0 = xchg_other[lane];
+        const float4 o1 = xchg_other[WARP_SIZE + lane];
+        acc[c].x[0] = combine_128(acc[c].x[0], o0.x);
+        acc[c].x[1] = combine_128(acc[c].x[1], o0.y);
+        acc[c].x[2] = combine_128(acc[c].x[2], o0.z);
+        acc[c].x[3] = combine_128(acc[c].x[3], o0.w);
+        acc[c].x[4] = combine_128(acc[c].x[4], o1.x);
+        acc[c].x[5] = combine_128(acc[c].x[5], o1.y);
+        acc[c].x[6] = combine_128(acc[c].x[6], o1.z);
+        acc[c].x[7] = combine_128(acc[c].x[7], o1.w);
+        if (c + 1 < NTC_HALF) {
+            bar_sync(BAR_XCHG + mt, 2 * WARP_SIZE);
+        }
+    }
+}
+
+template <int PAIR, bool rot>
 static __device__ __forceinline__ void store_out_pair(
         float * const __restrict__ dst, float2 * const __restrict__ dst_meta, const T_C16 * const __restrict__ acc,
         const size_t row_idx, const float kq_max_v, const float kq_sum_v,
         const int dh, const int tid4, const bool single) {
-    const float inv = single ? (1.0f / kq_sum_v) : 1.0f;
     float * out = dst + row_idx * D;
     constexpr int o = PAIR == 0 ? 0 : 2;
+    if constexpr (rot) {
 #pragma unroll
-    for (int c = 0; c < NTC_HALF; ++c) {
-        const int d0 = 16 * (dh * NTC_HALF + c) + 2 * tid4;
-        *(float2 *) (out + d0)     = make_float2(acc[c].x[o + 0] * inv, acc[c].x[o + 1] * inv);
-        *(float2 *) (out + d0 + 8) = make_float2(acc[c].x[o + 4] * inv, acc[c].x[o + 5] * inv);
+        for (int c = 0; c < NTC_HALF; ++c) {
+            const int d0 = 16 * (dh * NTC_HALF + c) + 2 * tid4;
+            *(float2 *) (out + d0)     = make_float2(acc[c].x[o + 0], acc[c].x[o + 1]);
+            *(float2 *) (out + d0 + 8) = make_float2(acc[c].x[o + 4], acc[c].x[o + 5]);
+        }
+    } else {
+        const float inv = single ? (1.0f / kq_sum_v) : 1.0f;
+#pragma unroll
+        for (int c = 0; c < NTC_HALF; ++c) {
+            const int d0 = 16 * (dh * NTC_HALF + c) + 2 * tid4;
+            *(float2 *) (out + d0)     = make_float2(acc[c].x[o + 0] * inv, acc[c].x[o + 1] * inv);
+            *(float2 *) (out + d0 + 8) = make_float2(acc[c].x[o + 4] * inv, acc[c].x[o + 5] * inv);
+        }
     }
     if (!single && dh == 0 && tid4 == 0) {
         dst_meta[row_idx] = make_float2(kq_max_v, kq_sum_v);
@@ -185,7 +262,7 @@ static __device__ __forceinline__ void store_out_pair(
 
 #endif // AMPERE_MMA_AVAILABLE && CP_ASYNC_AVAILABLE
 
-template <int M_TILES, int NSTAGE, int LEAD = WIDE_LEAD, int MIN_CTAS = 1>
+template <int M_TILES, int NSTAGE, int LEAD = WIDE_LEAD, int MIN_CTAS = 1, bool rot = false>
 __launch_bounds__(WARP_SIZE * (2 * M_TILES + 1), MIN_CTAS)
 static __global__ void flash_attn_ext_sj_kvarn_wide_verify(
         const char * __restrict__ Q,
@@ -704,13 +781,26 @@ static __global__ void flash_attn_ext_sj_kvarn_wide_verify(
     kq_sum[1] += __shfl_xor_sync(0xFFFFFFFF, kq_sum[1], 2, WARP_SIZE);
 
     const bool single = (gridDim.y == 1);
+    if constexpr (rot) {
+        // Fused H256/16 output rotation: single block normalizes and rotates in-kernel; multi-split rotates in flash_attn_combine_results.
+        if (single) {
+            const float inv0 = 1.0f / kq_sum[0];
+            const float inv1 = 1.0f / kq_sum[1];
+#pragma unroll
+            for (int c = 0; c < NTC_HALF; ++c) {
+                acc[c].x[0] *= inv0; acc[c].x[1] *= inv0; acc[c].x[2] *= inv1; acc[c].x[3] *= inv1;
+                acc[c].x[4] *= inv0; acc[c].x[5] *= inv0; acc[c].x[6] *= inv1; acc[c].x[7] *= inv1;
+            }
+            rot256_acc_dsplit(acc, xchg_my, xchg_other, mt, dh, lane);
+        }
+    }
     if (v0) {
         const size_t row0 = (size_t) (q0 * ne02 + head0 + h0) * gridDim.y + blockIdx.y;
-        store_out_pair<0>(dst, dst_meta, acc, row0, kq_max[0], kq_sum[0], dh, tid4, single);
+        store_out_pair<0, rot>(dst, dst_meta, acc, row0, kq_max[0], kq_sum[0], dh, tid4, single);
     }
     if (v1) {
         const size_t row1 = (size_t) (q1 * ne02 + head0 + h1) * gridDim.y + blockIdx.y;
-        store_out_pair<1>(dst, dst_meta, acc, row1, kq_max[1], kq_sum[1], dh, tid4, single);
+        store_out_pair<1, rot>(dst, dst_meta, acc, row1, kq_max[1], kq_sum[1], dh, tid4, single);
     }
 #else
     GGML_UNUSED_VARS(Q, K, V, mask, sinks, KV_max, KV_rows, dst, dst_meta, scale, max_bias, m0, m1, n_head_log2, logit_softcap,
@@ -755,9 +845,9 @@ static int wide_min_nq() {
     return v;
 }
 
-template <int M_TILES, int NSTAGE = WIDE_NSTAGE, int LEAD = WIDE_LEAD, int MIN_CTAS = 1>
+template <int M_TILES, int NSTAGE = WIDE_NSTAGE, int LEAD = WIDE_LEAD, int MIN_CTAS = 1, bool rot = false>
 static fattn_kernel_t wide_kernel() {
-    fattn_kernel_t kernel = flash_attn_ext_sj_kvarn_wide_verify<M_TILES, NSTAGE, LEAD, MIN_CTAS>;
+    fattn_kernel_t kernel = flash_attn_ext_sj_kvarn_wide_verify<M_TILES, NSTAGE, LEAD, MIN_CTAS, rot>;
     const int id = ggml_cuda_get_device();
     static bool initialized[GGML_CUDA_MAX_DEVICES] = {false};
     if (!initialized[id]) {
@@ -769,7 +859,7 @@ static fattn_kernel_t wide_kernel() {
     return kernel;
 }
 
-template <int M_TILES, int NSTAGE = WIDE_NSTAGE, int LEAD = WIDE_LEAD, int MIN_CTAS = 1>
+template <int M_TILES, int NSTAGE = WIDE_NSTAGE, int LEAD = WIDE_LEAD, int MIN_CTAS = 1, bool rot = false>
 static int wide_ctas_per_sm() {
     const int id = ggml_cuda_get_device();
     static std::atomic<int> cached[GGML_CUDA_MAX_DEVICES];
@@ -781,7 +871,7 @@ static int wide_ctas_per_sm() {
     const size_t shared  = wide_shared_bytes(M_TILES, NSTAGE);
     int blocks = 0;
     if (shared <= ggml_cuda_info().devices[id].smpbo) {
-        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, wide_kernel<M_TILES, NSTAGE, LEAD, MIN_CTAS>(), WARP_SIZE * NWARPS, shared));
+        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, wide_kernel<M_TILES, NSTAGE, LEAD, MIN_CTAS, rot>(), WARP_SIZE * NWARPS, shared));
     }
     if (id >= 0 && id < GGML_CUDA_MAX_DEVICES) {
         cached[id].store(blocks + 1, std::memory_order_relaxed);
@@ -798,14 +888,16 @@ static int wide_choose_parallel_blocks(const ggml_tensor * dst, const int ctas_p
     return std::min(std::max(1, blocks_per_wave / ntiles_dst), ntiles_KV);
 }
 
-template <int M_TILES, int NSTAGE = WIDE_NSTAGE, int LEAD = WIDE_LEAD, int MIN_CTAS = 1>
+template <int M_TILES, int NSTAGE = WIDE_NSTAGE, int LEAD = WIDE_LEAD, int MIN_CTAS = 1, bool rot = false>
 static void wide_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     constexpr int NWARPS  = 2 * M_TILES + 1;
-    fattn_kernel_t kernel = wide_kernel<M_TILES, NSTAGE, LEAD, MIN_CTAS>();
+    fattn_kernel_t kernel = wide_kernel<M_TILES, NSTAGE, LEAD, MIN_CTAS, rot>();
     const size_t shared   = wide_shared_bytes(M_TILES, NSTAGE);
-    const int ctas        = wide_ctas_per_sm<M_TILES, NSTAGE, LEAD, MIN_CTAS>();
+    const int ctas        = wide_ctas_per_sm<M_TILES, NSTAGE, LEAD, MIN_CTAS, rot>();
     GGML_ASSERT(ctas > 0);
-    const int pb          = wide_choose_parallel_blocks(dst, ctas);
+    // Use plain build's occupancy for KV split sizing so fused rot and unfused rot walk identical splits (rot=2 bit-exact).
+    const int ctas_pb     = rot ? wide_ctas_per_sm<M_TILES, NSTAGE, LEAD, MIN_CTAS, false>() : ctas;
+    const int pb          = wide_choose_parallel_blocks(dst, ctas_pb > 0 ? ctas_pb : ctas);
     const int n_q         = (int) dst->src[0]->ne[1];
     const int n_kv        = ggml_get_op_params_i32(dst, 6);
 
@@ -814,14 +906,26 @@ static void wide_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     if (!(logged_w.fetch_or(bit) & bit) || wide_log_enabled()) {
         cudaFuncAttributes attr;
         CUDA_CHECK(cudaFuncGetAttributes(&attr, reinterpret_cast<const void *>(kernel)));
-        GGML_LOG_WARN("GGML_SJKVARN_WIDE_VERIFY=1: wide verify on (%d rows) [M_tiles=%d warps=%d ctas=%d regs=%d local=%zuB smem=%zuB nstage=%d pb=%d n_kv=%d]\n",
-            n_q, M_TILES, NWARPS, ctas, attr.numRegs, attr.localSizeBytes, shared, NSTAGE, pb, n_kv);
+        GGML_LOG_WARN("GGML_SJKVARN_WIDE_VERIFY=1: wide verify on (%d rows) [M_tiles=%d warps=%d ctas=%d regs=%d local=%zuB smem=%zuB nstage=%d rot=%d pb=%d n_kv=%d]\n",
+            n_q, M_TILES, NWARPS, ctas, attr.numRegs, attr.localSizeBytes, shared, NSTAGE, (int) rot, pb, n_kv);
     }
 
     launch_fattn<D, MAX_NQ, NCOLS2>(
         ctx, dst, kernel, NWARPS, shared, UNIT,
         /*need_f16_K=*/false, /*need_f16_V=*/false, /*stream_k=*/false, /*use_sparse=*/false, WARP_SIZE,
         nullptr, nullptr, pb);
+}
+
+template <bool rot>
+static void wide_dispatch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const int n_q     = (int) dst->src[0]->ne[1];
+    const int m_tiles = (GQA_FIXED * n_q + 15) / 16;
+    switch (m_tiles) {
+        case 3:  wide_launch<3, WIDE_NSTAGE_W2, WIDE_LEAD_W2, 2, rot>(ctx, dst); break;
+        case 4:  wide_launch<4, WIDE_NSTAGE,    WIDE_LEAD,    1, rot>(ctx, dst); break;
+        case 5:  wide_launch<5, WIDE_NSTAGE,    WIDE_LEAD,    1, rot>(ctx, dst); break;
+        default: wide_launch<6, WIDE_NSTAGE,    WIDE_LEAD,    1, rot>(ctx, dst); break;
+    }
 }
 
 } // namespace fattn_sj_kvarn_wide
@@ -872,8 +976,7 @@ bool ggml_cuda_flash_attn_ext_sj_kvarn_wide_verify_applies(const ggml_tensor * d
     if (n_q < wide_min_nq() || n_q > MAX_NQ) {
         return false;
     }
-    // Widths >= 9 arrive pre-unfused from fattn.cu; width 8 arrives with rot set (rot_in_kernel matches <= 8) and is wrapped in wide_verify_run.
-    if (ggml_cuda_fattn_sj_kvarn_rot(dst) && n_q >= MIN_NQ) {
+    if (ggml_cuda_fattn_sj_kvarn_rot(dst) && !ggml_cuda_fattn_sj_kvarn_rot_q_aligned(Q)) {
         return false;
     }
     if (Q->ne[0] != D || K->ne[0] != D || V->ne[0] != D ||
@@ -931,16 +1034,15 @@ void ggml_cuda_flash_attn_ext_sj_kvarn_wide_verify_run(ggml_backend_cuda_context
 #else
     using namespace fattn_sj_kvarn_wide;
     if (ggml_cuda_fattn_sj_kvarn_rot(dst)) {
-        ggml_cuda_flash_attn_ext_sj_kvarn_rot_unfused(ctx, dst, ggml_cuda_flash_attn_ext_sj_kvarn_wide_verify_run);
+        // Rotate Q once into contiguous pool scratch (read-only __ldg in kernel); output rotation fuses into combine or epilogue.
+        ggml_cuda_pool_alloc<float> q_rot(ctx.pool(), ggml_nelements(dst->src[0]));
+        ggml_tensor q2;
+        ggml_cuda_sj_kvarn_rot256_q_pass(ctx, dst->src[0], q_rot.ptr, &q2);
+        ggml_tensor d2 = *dst;
+        d2.src[0] = &q2;
+        wide_dispatch<true>(ctx, &d2);
         return;
     }
-    const int n_q     = (int) dst->src[0]->ne[1];
-    const int m_tiles = (GQA_FIXED * n_q + 15) / 16;
-    switch (m_tiles) {
-        case 3:  wide_launch<3, WIDE_NSTAGE_W2, WIDE_LEAD_W2, 2>(ctx, dst); break;
-        case 4:  wide_launch<4>(ctx, dst); break;
-        case 5:  wide_launch<5>(ctx, dst); break;
-        default: wide_launch<6>(ctx, dst); break;
-    }
+    wide_dispatch<false>(ctx, dst);
 #endif
 }
