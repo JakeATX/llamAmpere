@@ -20095,26 +20095,40 @@ struct test_ink_nvfp4_moe : public test_case {
         if (strcmp(name, "GGML_CUDA_NK_Q8_0_TC") == 0) { // default ON, =0 disables
             return !(e != nullptr && *e && atoi(e) == 0);
         }
+        if (strcmp(name, "GGML_CUDA_AI65NL_MOE_TC") == 0) { // default ON, =0 or GGML_CUDA_AI65NL=0 disables
+            const char * m = getenv("GGML_CUDA_AI65NL");
+            if (m != nullptr && *m && atoi(m) == 0) {
+                return false;
+            }
+            return !(e != nullptr && *e && atoi(e) == 0);
+        }
         return e != nullptr && atoi(e) != 0;
     }
 
     std::string op_desc(ggml_tensor *) override {
-        return w_type == GGML_TYPE_Q8_0 ? "INK_Q8_0_MOE" : "INK_NVFP4_MOE";
+        return w_type == GGML_TYPE_Q8_0 ? "INK_Q8_0_MOE"
+             : w_type == GGML_TYPE_AI65NL ? "INK_AI65_MOE" : "INK_NVFP4_MOE";
     }
     std::string vars() override {
         return VARS_TO_STR8(n_expert, n_used, K, F, T, scaled, strided_ids, route_mode);
     }
     bool run_whole_graph() override { return true; }
-    double max_nmse_err() override { return 1e-3; }
+    double max_nmse_err() override { return w_type == GGML_TYPE_AI65NL ? 2e-3 : 1e-3; }
     const char * required_fusion() override {
         if (w_type == GGML_TYPE_Q8_0) {
             return switch_on("GGML_CUDA_NK_Q8_0_TC") ? "nk_q8_0_tc" : nullptr;
+        }
+        if (w_type == GGML_TYPE_AI65NL) {
+            return switch_on("GGML_CUDA_AI65NL_MOE_TC") ? "nk_ai65_tc" : nullptr;
         }
         return switch_on("GGML_CUDA_NK_NVFP4_TC") ? "nk_nvfp4_tc" : nullptr;
     }
     const char * forbidden_fusion() override {
         if (w_type == GGML_TYPE_Q8_0) {
             return switch_on("GGML_CUDA_NK_Q8_0_TC") ? nullptr : "nk_q8_0_tc";
+        }
+        if (w_type == GGML_TYPE_AI65NL) {
+            return switch_on("GGML_CUDA_AI65NL_MOE_TC") ? nullptr : "nk_ai65_tc";
         }
         return switch_on("GGML_CUDA_NK_NVFP4_TC") ? nullptr : "nk_nvfp4_tc";
     }
@@ -20215,6 +20229,8 @@ struct test_ink_nvfp4_moe : public test_case {
             }
             if (t->type == GGML_TYPE_I32) {
                 fill_ids(t, 12345u + (uint32_t) T * 17u + (uint32_t) route_mode * 3u);
+            } else if (is_ai4_family(t->type)) {
+                init_tensor_ai4_random(t);
             } else if (strcmp(t->name, "s_gu") == 0 || strcmp(t->name, "s_dn") == 0) {
                 init_tensor_uniform(t, 0.5f, 1.5f);
             } else if (strcmp(t->name, "rw") == 0) {
@@ -20316,6 +20332,27 @@ static void add_ink_q8_0_moe_cases(std::vector<std::unique_ptr<test_case>> & cas
     cases.emplace_back(new test_ink_nvfp4_moe(32, 8, 2304, 1152, 8, false, true,  1, GGML_TYPE_Q8_0));
 }
 
+static void add_ink_ai65_moe_cases(std::vector<std::unique_ptr<test_case>> & cases, bool perf) {
+    if (perf) {
+        // Full 128-expert Inkling 2 Mini L20-23 AI65NL MoE visit: correlated (~24 unique at T=5), uniform random, and all-shared.
+        for (int64_t T : {1, 2, 3, 4, 5, 6, 7, 8}) {
+            cases.emplace_back(new test_ink_nvfp4_moe(128, 8, 2304, 1152, T, false, false, 1, GGML_TYPE_AI65NL));
+        }
+        for (int64_t T : {1, 5, 8}) {
+            cases.emplace_back(new test_ink_nvfp4_moe(128, 8, 2304, 1152, T, false, false, 0, GGML_TYPE_AI65NL));
+        }
+        cases.emplace_back(new test_ink_nvfp4_moe(128, 8, 2304, 1152, 5, false, false, 2, GGML_TYPE_AI65NL));
+        return;
+    }
+    // Correctness: T=1..8, contiguous & strided ids, distinct/correlated/all-shared (N=T) routing.
+    for (int64_t T : {1, 2, 3, 4, 5, 6, 7, 8}) {
+        cases.emplace_back(new test_ink_nvfp4_moe(16, 8, 2304, 1152, T, false, false, 0, GGML_TYPE_AI65NL));
+        cases.emplace_back(new test_ink_nvfp4_moe(16, 8, 2304, 1152, T, false, true,  2, GGML_TYPE_AI65NL));
+    }
+    cases.emplace_back(new test_ink_nvfp4_moe(32, 8, 2304, 1152, 5, false, false, 1, GGML_TYPE_AI65NL));
+    cases.emplace_back(new test_ink_nvfp4_moe(32, 8, 2304, 1152, 8, false, true,  1, GGML_TYPE_AI65NL));
+}
+
 // PFG-4 (GGML_CUDA_MMQ_Q8PF): dense Q8_0 prompt GEMMs at the Inkling 2 Mini shapes plus tile-edge cases.
 // GGML_TEST_INKQ8PF=1 selects only these (eval and perf); GGML_TEST_INKQ8PF_N = comma list of widths for perf (default 1024).
 static void add_inkq8pf_cases(std::vector<std::unique_ptr<test_case>> & tc, bool perf) {
@@ -20353,6 +20390,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     std::vector<std::unique_ptr<test_case>> test_cases;
     if (getenv("GGML_TEST_INK_Q8_0_MOE") != nullptr) {
         add_ink_q8_0_moe_cases(test_cases, false);
+        return test_cases;
+    }
+    if (getenv("GGML_TEST_INK_AI65_MOE") != nullptr) {
+        add_ink_ai65_moe_cases(test_cases, false);
         return test_cases;
     }
     if (getenv("GGML_TEST_INKQ8PF") != nullptr) {
@@ -20532,6 +20573,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_mul_mat_id_ai4(GGML_TYPE_AI65NL, 16, 4, false, 64, n, 2560, dup));
         }
         test_cases.emplace_back(new test_mul_mat_id_ai4(GGML_TYPE_AI65NL, 8, 4, false, 32, n, 1152, true, true, 1));
+    }
+    // Inkling-exact AI65NL MoE verify shapes (top-8, K=2304/1152, T=1,5,8, dup & skip parity).
+    for (int n : {1, 5, 8}) {
+        for (bool dup : {false, true}) {
+            test_cases.emplace_back(new test_mul_mat_id_ai4(GGML_TYPE_AI65NL, 32, 8, true,  256, n, 2304, dup));
+            test_cases.emplace_back(new test_mul_mat_id_ai4(GGML_TYPE_AI65NL, 32, 8, false, 256, n, 1152, dup));
+        }
+        test_cases.emplace_back(new test_mul_mat_id_ai4(GGML_TYPE_AI65NL, 16, 8, true,  128, n, 2304, true, true, 1));
+        test_cases.emplace_back(new test_mul_mat_id_ai4(GGML_TYPE_AI65NL, 16, 8, false, 128, n, 1152, true, true, 1));
     }
     for (ggml_type type : {GGML_TYPE_AIT4_U, GGML_TYPE_AIT5_U}) {
         test_cases.emplace_back(new test_mul_mat_ai4(48, 5, 384, type));
@@ -23943,6 +23993,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_gffn_p9(16,  517,  true,  false, 2));
     test_cases.emplace_back(new test_gffn_p9(16,  512,  false, false, 0));
     add_ink_q8_0_moe_cases(test_cases, false);
+    add_ink_ai65_moe_cases(test_cases, false);
     for (bool packed : {false, true}) {
         for (bool gated : {false, true}) {
             for (int64_t T : {1, 2, 5, 8}) {
@@ -26099,8 +26150,12 @@ static void add_inkdense_cases(std::vector<std::unique_ptr<test_case>> & tc) {
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
     // INK_Q8_0_MOE: GGML_TEST_INK_Q8_0_MOE=1 with -o INK_Q8_0_MOE (perf mode = 12 timing cases, test mode = 18 correctness cases)
-    if (getenv("GGML_TEST_INK_Q8_0_MOE") != nullptr) {
+    if (getenv("GGML_TEST_INK_Q8_0_MOE") != nullptr && getenv("GGML_TEST_INK_AI65_MOE") == nullptr) {
         add_ink_q8_0_moe_cases(test_cases, true);
+        return test_cases;
+    }
+    if (getenv("GGML_TEST_INK_AI65_MOE") != nullptr && getenv("GGML_TEST_INK_Q8_0_MOE") == nullptr) {
+        add_ink_ai65_moe_cases(test_cases, true);
         return test_cases;
     }
     if (getenv("GGML_TEST_INKQ8PF") != nullptr) {
@@ -26132,12 +26187,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     }
     const bool test_nvfp4_moe = getenv("GGML_TEST_INK_NVFP4_MOE") != nullptr;
     const bool test_q8_0_moe  = getenv("GGML_TEST_INK_Q8_0_MOE")  != nullptr;
-    if (test_nvfp4_moe || test_q8_0_moe) {
+    const bool test_ai65_moe  = getenv("GGML_TEST_INK_AI65_MOE")  != nullptr;
+    if (test_nvfp4_moe || test_q8_0_moe || test_ai65_moe) {
         if (test_nvfp4_moe) {
             add_ink_nvfp4_moe_cases(test_cases, true);
         }
         if (test_q8_0_moe) {
             add_ink_q8_0_moe_cases(test_cases, true);
+        }
+        if (test_ai65_moe) {
+            add_ink_ai65_moe_cases(test_cases, true);
         }
         return test_cases;
     }

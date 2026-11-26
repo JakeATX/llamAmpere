@@ -1,6 +1,7 @@
 #include "common.cuh"
 #include "ai65-coop128.cuh"
 #include "ai65a16.cuh"
+#include "nk-ai65-moe-tc.cuh"
 #include "ai4.cuh"
 #include "ai4-kern.cuh"
 #include "../ggml-ai65nl.h"
@@ -93,6 +94,16 @@ static bool ai65nl_coop_bm64_on() {
 
 static bool ai65nl_coop_bm64_sk_on() {
     static const bool on = ai65nl_coop_env_int("GGML_CUDA_AI65NL_BM64_SK", 1) != 0;
+    return on;
+}
+
+static bool ai65nl_coop_group_on() {
+    static const bool on = ai65nl_coop_env_int("GGML_CUDA_AI65NL_COOP_GROUP", 1) != 0;
+    return on;
+}
+
+static bool ai65nl_moe_tc_t1_on() {
+    static const bool on = ai65nl_coop_env_int("GGML_CUDA_AI65NL_MOE_TC_T1", 0) != 0;
     return on;
 }
 
@@ -740,6 +751,37 @@ static __device__ __forceinline__ void ai65_mma_s8_acc(
 // cp.async.cg weight ring, XREG=true (__ldg uint4 B-fragments + __ldg Xs), 0 SMEM LUT.
 // -----------------------------------------------------------------------------
 
+struct ai65_mmv_id_args {
+    const int * hdr;
+    const int * exps;
+    const int * off;
+    const int * rows;
+    const int * cols;
+    const int * tiles;
+    int64_t     nb02;
+};
+
+static __device__ __forceinline__ uint64_t ai65c_l2_evict_first() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint64_t p;
+    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p));
+    return p;
+#else
+    return 0ull;
+#endif
+}
+
+static __device__ __forceinline__ void ai65c_cp_async16_ef(void * smem, const void * gmem, uint64_t policy) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const uint32_t dst = (uint32_t) __cvta_generic_to_shared(smem);
+    asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;"
+        :: "r"(dst), "l"(gmem), "l"(policy) : "memory");
+#else
+    GGML_UNUSED_VARS(smem, gmem, policy);
+    __trap();
+#endif
+}
+
 template <int WARPS, int CG, bool ID, int LUT_MODE>
 static __global__ void __launch_bounds__(WARPS * 32) k_ai65nl_mmv(
         const uint8_t * __restrict__ W,
@@ -749,7 +791,7 @@ static __global__ void __launch_bounds__(WARPS * 32) k_ai65nl_mmv(
         int64_t ldy,
         int N,
         int K,
-        const ai4k::idmap idm) {
+        const ai65_mmv_id_args idm) {
     static_assert(!ID || CG == 1, "mmv ID uses CG=1 (bn=8)");
     constexpr int UNIT_BYTES = 1696;
     constexpr int LUT_BYTES  = (LUT_MODE == 2) ? 4096 : 0;
@@ -799,7 +841,7 @@ static __global__ void __launch_bounds__(WARPS * 32) k_ai65nl_mmv(
         }
     };
 
-    constexpr bool CACHE_PTRS = (CG <= 4);
+    constexpr bool CACHE_PTRS = (CG <= 2);
     const int8_t * xr[CACHE_PTRS ? CG : 1];
     const float  * xs_p0[CACHE_PTRS ? CG : 1];
     const float  * xs_p1[CACHE_PTRS ? CG : 1];
@@ -822,13 +864,14 @@ static __global__ void __launch_bounds__(WARPS * 32) k_ai65nl_mmv(
 
     uint8_t * const warp_ring = ring_base + warp * (2 * UNIT_BYTES);
     auto load_unit = [&](int u, int stage) {
+        const uint64_t l2_policy = ai65c_l2_evict_first();
         uint8_t       * dst = warp_ring + stage * UNIT_BYTES;
         const uint8_t * src = W_slab + static_cast<int64_t>(u) * UNIT_BYTES;
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const int idx = i * 32 + lane;
             if (idx < 106) {
-                ai4k::cp_async16(dst + idx * 16, src + idx * 16, true);
+                ai65c_cp_async16_ef(dst + idx * 16, src + idx * 16, l2_policy);
             }
         }
         ai4k::cp_async_commit();
@@ -1879,8 +1922,9 @@ static void launch_ai65nl_mmv_impl(
     ai65nl_coop_set_smem_once(
         smem_done, device, reinterpret_cast<const void *>(k_ai65nl_mmv<WARPS, CG, ID, LUT_MODE>),
         smem_bytes, 50);
+    const ai65_mmv_id_args id_a = { idm.hdr, idm.exps, idm.off, idm.rows, idm.cols, idm.tiles, idm.nb02 };
     k_ai65nl_mmv<WARPS, CG, ID, LUT_MODE><<<grid, WARPS * 32, smem_bytes, stream>>>(
-        W, Xq, Xs, Y, ldy, N, K, idm);
+        W, Xq, Xs, Y, ldy, N, K, id_a);
 }
 
 template <int WARPS, int CG, bool ID>
@@ -1928,6 +1972,127 @@ static void launch_ai65nl_gemm_v2(
 
 #endif // !HIP && !MUSA
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+static void ai65nl_dense_dispatch_prequant(
+        const uint8_t * Wp, const int8_t * q_buf, const float * s_buf, float * Yp,
+        int64_t M, int nt, int64_t K, int lut_mode, int device, cudaStream_t stream) {
+    const ai4k::idmap dummy{};
+    const int mmv_env = ai65nl_mmv_dense_max_t();
+    const bool small_m_short_k = (M < 4096 && K <= 2560);
+    const int mmv_cap = (M >= 32768) ? std::min(32, mmv_env)
+                      : ((small_m_short_k && mmv_env >= 32) ? 128 : mmv_env);
+    if (ai65nl_mmv_few_on() && nt <= mmv_cap) {
+        const int nk = static_cast<int>(K >> 7);
+        const bool use3 = ((nk % 4) != 0 && (nk % 3) == 0);
+        int cg = 1;
+        int y_blocks = 1;
+        if (nt <= 32) {
+            cg = (nt + 7) >> 3;
+        } else if (nt <= 48) {
+            cg = 6;
+        } else if (nt <= 64) {
+            cg = 8;
+        } else if (nt <= 96) {
+            cg = 6;
+            y_blocks = 2;
+        } else {
+            cg = 8;
+            y_blocks = 2;
+        }
+        if (use3) {
+            switch (cg) {
+                case 1: launch_ai65nl_mmv_lut<3, 1, false>(Wp, q_buf, s_buf, Yp, M, static_cast<int>(M), nt, static_cast<int>(K), dummy, y_blocks, lut_mode, device, stream); break;
+                case 2: launch_ai65nl_mmv_lut<3, 2, false>(Wp, q_buf, s_buf, Yp, M, static_cast<int>(M), nt, static_cast<int>(K), dummy, y_blocks, lut_mode, device, stream); break;
+                case 3: launch_ai65nl_mmv_lut<3, 3, false>(Wp, q_buf, s_buf, Yp, M, static_cast<int>(M), nt, static_cast<int>(K), dummy, y_blocks, lut_mode, device, stream); break;
+                case 4: launch_ai65nl_mmv_lut<3, 4, false>(Wp, q_buf, s_buf, Yp, M, static_cast<int>(M), nt, static_cast<int>(K), dummy, y_blocks, lut_mode, device, stream); break;
+                case 6: launch_ai65nl_mmv_lut<3, 6, false>(Wp, q_buf, s_buf, Yp, M, static_cast<int>(M), nt, static_cast<int>(K), dummy, y_blocks, lut_mode, device, stream); break;
+                default: launch_ai65nl_mmv_lut<3, 8, false>(Wp, q_buf, s_buf, Yp, M, static_cast<int>(M), nt, static_cast<int>(K), dummy, y_blocks, lut_mode, device, stream); break;
+            }
+        } else {
+            switch (cg) {
+                case 1: launch_ai65nl_mmv_lut<4, 1, false>(Wp, q_buf, s_buf, Yp, M, static_cast<int>(M), nt, static_cast<int>(K), dummy, y_blocks, lut_mode, device, stream); break;
+                case 2: launch_ai65nl_mmv_lut<4, 2, false>(Wp, q_buf, s_buf, Yp, M, static_cast<int>(M), nt, static_cast<int>(K), dummy, y_blocks, lut_mode, device, stream); break;
+                case 3: launch_ai65nl_mmv_lut<4, 3, false>(Wp, q_buf, s_buf, Yp, M, static_cast<int>(M), nt, static_cast<int>(K), dummy, y_blocks, lut_mode, device, stream); break;
+                case 4: launch_ai65nl_mmv_lut<4, 4, false>(Wp, q_buf, s_buf, Yp, M, static_cast<int>(M), nt, static_cast<int>(K), dummy, y_blocks, lut_mode, device, stream); break;
+                case 6: launch_ai65nl_mmv_lut<4, 6, false>(Wp, q_buf, s_buf, Yp, M, static_cast<int>(M), nt, static_cast<int>(K), dummy, y_blocks, lut_mode, device, stream); break;
+                default: launch_ai65nl_mmv_lut<4, 8, false>(Wp, q_buf, s_buf, Yp, M, static_cast<int>(M), nt, static_cast<int>(K), dummy, y_blocks, lut_mode, device, stream); break;
+            }
+        }
+        CUDA_CHECK(cudaGetLastError());
+        g_ai65_coop_fires[3].fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+
+    const int env_bn       = ai65nl_coop_bn_override();
+    const int env_st       = ai65nl_coop_stages_override();
+    const int nk           = static_cast<int>(K >> 7);
+    const int x_blocks_128 = (static_cast<int>(M) + 127) / 128;
+    const int x_blocks_64  = (static_cast<int>(M) + 63) / 64;
+    const int y_blocks_128 = (nt + 127) / 128;
+    const int y_blocks_64  = (nt + 63) / 64;
+    const int ctas_128     = x_blocks_128 * y_blocks_128;
+    const bool use_bm64 = ai65nl_coop_bm64_on() && env_bn == 0 && M < 32768 && (
+                              nt <= 128 ||
+                              ctas_128 < 120 ||
+                              (M <= 8192 && nt <= 512 && ctas_128 <= 256));
+    const bool use_bm32 = !use_bm64 && ai65nl_coop_bm32_on() && env_bn == 0 &&
+                          M < 4096 && nt <= 256 && (x_blocks_128 * y_blocks_64 < 164);
+
+    if (use_bm64) {
+        const int stages   = (env_st == 2 || env_st == 3) ? env_st : 2;
+        const int bm64_bn  = (nt <= 64) ? 64 : 128;
+        const int bm64_yb  = (bm64_bn == 64) ? y_blocks_64 : y_blocks_128;
+        const int base_cta = x_blocks_64 * bm64_yb;
+        int split_k = 1;
+        if (ai65nl_coop_bm64_sk_on() && nk >= 16 &&
+                (static_cast<int64_t>(M) * nt * 4 <= 8 * 1024 * 1024)) {
+            if (base_cta < 160) {
+                if (base_cta == 128 && nk >= 48) {
+                    split_k = 3;
+                } else if (base_cta < 128) {
+                    for (int sk = 2; sk <= 4; ++sk) {
+                        if ((nk / sk) >= 8) {
+                            split_k = sk;
+                            if (base_cta * sk >= 160) {
+                                break;
+                            }
+                        }
+                    }
+                }
+            } else if (base_cta == 256 && nk >= 48 && M <= 8192) {
+                split_k = 2;
+            }
+        }
+        if (bm64_bn == 64) {
+            if (stages == 2) launch_ai65nl_gemm_v2_bm64<64, 2>(Wp, q_buf, s_buf, Yp, M, static_cast<int>(M), nt, static_cast<int>(K), bm64_yb, split_k, lut_mode, device, stream);
+            else             launch_ai65nl_gemm_v2_bm64<64, 3>(Wp, q_buf, s_buf, Yp, M, static_cast<int>(M), nt, static_cast<int>(K), bm64_yb, split_k, lut_mode, device, stream);
+        } else {
+            if (stages == 2) launch_ai65nl_gemm_v2_bm64<128, 2>(Wp, q_buf, s_buf, Yp, M, static_cast<int>(M), nt, static_cast<int>(K), bm64_yb, split_k, lut_mode, device, stream);
+            else             launch_ai65nl_gemm_v2_bm64<128, 3>(Wp, q_buf, s_buf, Yp, M, static_cast<int>(M), nt, static_cast<int>(K), bm64_yb, split_k, lut_mode, device, stream);
+        }
+    } else if (use_bm32) {
+        const int stages = (env_st == 2 || env_st == 3) ? env_st : 2;
+        if (stages == 2) launch_ai65nl_gemm_v2_bm32<2>(Wp, q_buf, s_buf, Yp, M, static_cast<int>(M), nt, static_cast<int>(K), y_blocks_64, lut_mode, device, stream);
+        else             launch_ai65nl_gemm_v2_bm32<3>(Wp, q_buf, s_buf, Yp, M, static_cast<int>(M), nt, static_cast<int>(K), y_blocks_64, lut_mode, device, stream);
+    } else {
+        const int bn = (env_bn == 64 || env_bn == 128)
+            ? env_bn
+            : ((nt <= 64 || (x_blocks_128 * y_blocks_128 < 82)) ? 64 : 128);
+        const int stages = (env_st == 2 || env_st == 3) ? env_st : ((bn == 64) ? 2 : 3);
+        const int y_blocks = (nt + bn - 1) / bn;
+        if (bn == 64) {
+            if (stages == 2) launch_ai65nl_gemm_v2<64, false, 2>(Wp, q_buf, s_buf, Yp, M, static_cast<int>(M), nt, static_cast<int>(K), dummy, y_blocks, lut_mode, device, stream);
+            else             launch_ai65nl_gemm_v2<64, false, 3>(Wp, q_buf, s_buf, Yp, M, static_cast<int>(M), nt, static_cast<int>(K), dummy, y_blocks, lut_mode, device, stream);
+        } else {
+            if (stages == 2) launch_ai65nl_gemm_v2<128, false, 2>(Wp, q_buf, s_buf, Yp, M, static_cast<int>(M), nt, static_cast<int>(K), dummy, y_blocks, lut_mode, device, stream);
+            else             launch_ai65nl_gemm_v2<128, false, 3>(Wp, q_buf, s_buf, Yp, M, static_cast<int>(M), nt, static_cast<int>(K), dummy, y_blocks, lut_mode, device, stream);
+        }
+    }
+    CUDA_CHECK(cudaGetLastError());
+    g_ai65_coop_fires[0].fetch_add(1, std::memory_order_relaxed);
+}
+#endif // !HIP && !MUSA
+
 void ggml_cuda_mul_mat_ai65nl(
         ggml_backend_cuda_context & ctx,
         const ggml_tensor * src0,
@@ -1959,72 +2124,6 @@ void ggml_cuda_mul_mat_ai65nl(
         cudaStream_t stream = ctx.stream();
         const int device = ctx.device;
         const int lut_mode = ai65nl_coop_lut_mode();
-        const ai4k::idmap dummy{};
-
-        // Few/mid-token Tensor-Core MMV path:
-        //   - Large/huge M >= 4096: T <= MMV_MAXT (default 32, CG=1..4, y_blocks=1).
-        //     For 4096 <= M < 32768 at N=33..128, BM64 (BN=64 for 33..64, BN=128 for 65..128) wins cleanly!
-        //     For huge M >= 32768 (lm_head), N > 32 goes to BM=128 (1.07-1.44x vs Q6_K).
-        //   - Small M < 4096 (2304, 2560): T <= 128 via MMV (CG=6/8, y_blocks=1..2 -> 144-320 CTAs!).
-        const int mmv_env = ai65nl_mmv_dense_max_t();
-        const bool small_m_short_k = (M < 4096 && K <= 2560);
-        const int mmv_cap = (M >= 32768) ? std::min(32, mmv_env)
-                          : ((small_m_short_k && mmv_env >= 32) ? 128 : mmv_env);
-        if (ai65nl_mmv_few_on() && T <= mmv_cap) {
-            const int nt = static_cast<int>(T);
-            ggml_cuda_pool_alloc<int8_t> q_buf(ctx.pool(), static_cast<size_t>(nt) * K);
-            ggml_cuda_pool_alloc<float>  s_buf(ctx.pool(), static_cast<size_t>(nt) * (K >> 7));
-            launch_ai65nl_act_s128(
-                reinterpret_cast<const float *>(src1->data), q_buf.get(), s_buf.get(),
-                static_cast<int>(K), nt, stream);
-
-            const int nk = static_cast<int>(K >> 7);
-            const bool use3 = ((nk % 4) != 0 && (nk % 3) == 0);
-            int cg = 1;
-            int y_blocks = 1;
-            if (nt <= 32) {
-                cg = (nt + 7) >> 3; // 1..4
-            } else if (nt <= 48) {
-                cg = 6;
-            } else if (nt <= 64) {
-                cg = 8;
-            } else if (nt <= 96) {
-                cg = 6;
-                y_blocks = 2; // 48 cols/CTA x 2
-            } else {
-                cg = 8;
-                y_blocks = 2; // 64 cols/CTA x 2
-            }
-            const uint8_t * Wp = reinterpret_cast<const uint8_t *>(src0->data);
-            float * Yp = reinterpret_cast<float *>(dst->data);
-
-            if (use3) {
-                switch (cg) {
-                    case 1: launch_ai65nl_mmv_lut<3, 1, false>(Wp, q_buf.get(), s_buf.get(), Yp, M, static_cast<int>(M), nt, static_cast<int>(K), dummy, y_blocks, lut_mode, device, stream); break;
-                    case 2: launch_ai65nl_mmv_lut<3, 2, false>(Wp, q_buf.get(), s_buf.get(), Yp, M, static_cast<int>(M), nt, static_cast<int>(K), dummy, y_blocks, lut_mode, device, stream); break;
-                    case 3: launch_ai65nl_mmv_lut<3, 3, false>(Wp, q_buf.get(), s_buf.get(), Yp, M, static_cast<int>(M), nt, static_cast<int>(K), dummy, y_blocks, lut_mode, device, stream); break;
-                    case 4: launch_ai65nl_mmv_lut<3, 4, false>(Wp, q_buf.get(), s_buf.get(), Yp, M, static_cast<int>(M), nt, static_cast<int>(K), dummy, y_blocks, lut_mode, device, stream); break;
-                    case 6: launch_ai65nl_mmv_lut<3, 6, false>(Wp, q_buf.get(), s_buf.get(), Yp, M, static_cast<int>(M), nt, static_cast<int>(K), dummy, y_blocks, lut_mode, device, stream); break;
-                    default: launch_ai65nl_mmv_lut<3, 8, false>(Wp, q_buf.get(), s_buf.get(), Yp, M, static_cast<int>(M), nt, static_cast<int>(K), dummy, y_blocks, lut_mode, device, stream); break;
-                }
-            } else {
-                switch (cg) {
-                    case 1: launch_ai65nl_mmv_lut<4, 1, false>(Wp, q_buf.get(), s_buf.get(), Yp, M, static_cast<int>(M), nt, static_cast<int>(K), dummy, y_blocks, lut_mode, device, stream); break;
-                    case 2: launch_ai65nl_mmv_lut<4, 2, false>(Wp, q_buf.get(), s_buf.get(), Yp, M, static_cast<int>(M), nt, static_cast<int>(K), dummy, y_blocks, lut_mode, device, stream); break;
-                    case 3: launch_ai65nl_mmv_lut<4, 3, false>(Wp, q_buf.get(), s_buf.get(), Yp, M, static_cast<int>(M), nt, static_cast<int>(K), dummy, y_blocks, lut_mode, device, stream); break;
-                    case 4: launch_ai65nl_mmv_lut<4, 4, false>(Wp, q_buf.get(), s_buf.get(), Yp, M, static_cast<int>(M), nt, static_cast<int>(K), dummy, y_blocks, lut_mode, device, stream); break;
-                    case 6: launch_ai65nl_mmv_lut<4, 6, false>(Wp, q_buf.get(), s_buf.get(), Yp, M, static_cast<int>(M), nt, static_cast<int>(K), dummy, y_blocks, lut_mode, device, stream); break;
-                    default: launch_ai65nl_mmv_lut<4, 8, false>(Wp, q_buf.get(), s_buf.get(), Yp, M, static_cast<int>(M), nt, static_cast<int>(K), dummy, y_blocks, lut_mode, device, stream); break;
-                }
-            }
-            CUDA_CHECK(cudaGetLastError());
-            g_ai65_coop_fires[3].fetch_add(1, std::memory_order_relaxed);
-            return;
-        }
-
-        // Large-batch / prefill GEMM v2 (BM=64/128, BN=64/128, BK=128)
-        const int env_bn = ai65nl_coop_bn_override();
-        const int env_st = ai65nl_coop_stages_override();
 
         for (int64_t t0 = 0; t0 < T; t0 += 65535) {
             const int nt = static_cast<int>(std::min<int64_t>(65535, T - t0));
@@ -2034,108 +2133,9 @@ void ggml_cuda_mul_mat_ai65nl(
             float       * Y_chunk = reinterpret_cast<float *>(dst->data) + t0 * M;
 
             launch_ai65nl_act_s128(X_chunk, q_buf.get(), s_buf.get(), static_cast<int>(K), nt, stream);
-
-            const int nk           = static_cast<int>(K >> 7);
-            const int x_blocks_128 = (static_cast<int>(M) + 127) / 128;
-            const int x_blocks_64  = (static_cast<int>(M) + 63) / 64;
-            const int y_blocks_128 = (nt + 127) / 128;
-            const int y_blocks_64  = (nt + 63) / 64;
-            const int ctas_128     = x_blocks_128 * y_blocks_128;
-            const bool use_bm64 = ai65nl_coop_bm64_on() && env_bn == 0 && M < 32768 && (
-                                      nt <= 128 ||
-                                      ctas_128 < 120 ||
-                                      (M <= 8192 && nt <= 512 && ctas_128 <= 256));
-            const bool use_bm32 = !use_bm64 && ai65nl_coop_bm32_on() && env_bn == 0 &&
-                                  M < 4096 && nt <= 256 && (x_blocks_128 * y_blocks_64 < 164);
-
-            if (use_bm64) {
-                const int stages   = (env_st == 2 || env_st == 3) ? env_st : 2;
-                const int bm64_bn  = (nt <= 64) ? 64 : 128;
-                const int bm64_yb  = (bm64_bn == 64) ? y_blocks_64 : y_blocks_128;
-                const int base_cta = x_blocks_64 * bm64_yb;
-                int split_k = 1;
-                if (ai65nl_coop_bm64_sk_on() && nk >= 16 &&
-                        (static_cast<int64_t>(M) * nt * 4 <= 8 * 1024 * 1024)) {
-                    if (base_cta < 160) {
-                        if (base_cta == 128 && nk >= 48) {
-                            split_k = 3;
-                        } else if (base_cta < 128) {
-                            for (int sk = 2; sk <= 4; ++sk) {
-                                if ((nk / sk) >= 8) {
-                                    split_k = sk;
-                                    if (base_cta * sk >= 160) {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    } else if (base_cta == 256 && nk >= 48 && M <= 8192) {
-                        split_k = 2;
-                    }
-                }
-                if (bm64_bn == 64) {
-                    if (stages == 2) {
-                        launch_ai65nl_gemm_v2_bm64<64, 2>(
-                            reinterpret_cast<const uint8_t *>(src0->data), q_buf.get(), s_buf.get(), Y_chunk,
-                            M, static_cast<int>(M), nt, static_cast<int>(K), bm64_yb, split_k, lut_mode, device, stream);
-                    } else {
-                        launch_ai65nl_gemm_v2_bm64<64, 3>(
-                            reinterpret_cast<const uint8_t *>(src0->data), q_buf.get(), s_buf.get(), Y_chunk,
-                            M, static_cast<int>(M), nt, static_cast<int>(K), bm64_yb, split_k, lut_mode, device, stream);
-                    }
-                } else {
-                    if (stages == 2) {
-                        launch_ai65nl_gemm_v2_bm64<128, 2>(
-                            reinterpret_cast<const uint8_t *>(src0->data), q_buf.get(), s_buf.get(), Y_chunk,
-                            M, static_cast<int>(M), nt, static_cast<int>(K), bm64_yb, split_k, lut_mode, device, stream);
-                    } else {
-                        launch_ai65nl_gemm_v2_bm64<128, 3>(
-                            reinterpret_cast<const uint8_t *>(src0->data), q_buf.get(), s_buf.get(), Y_chunk,
-                            M, static_cast<int>(M), nt, static_cast<int>(K), bm64_yb, split_k, lut_mode, device, stream);
-                    }
-                }
-            } else if (use_bm32) {
-                const int stages = (env_st == 2 || env_st == 3) ? env_st : 2;
-                if (stages == 2) {
-                    launch_ai65nl_gemm_v2_bm32<2>(
-                        reinterpret_cast<const uint8_t *>(src0->data), q_buf.get(), s_buf.get(), Y_chunk,
-                        M, static_cast<int>(M), nt, static_cast<int>(K), y_blocks_64, lut_mode, device, stream);
-                } else {
-                    launch_ai65nl_gemm_v2_bm32<3>(
-                        reinterpret_cast<const uint8_t *>(src0->data), q_buf.get(), s_buf.get(), Y_chunk,
-                        M, static_cast<int>(M), nt, static_cast<int>(K), y_blocks_64, lut_mode, device, stream);
-                }
-            } else {
-                const int bn = (env_bn == 64 || env_bn == 128)
-                    ? env_bn
-                    : ((nt <= 64 || (x_blocks_128 * y_blocks_128 < 82)) ? 64 : 128);
-                const int stages = (env_st == 2 || env_st == 3) ? env_st : ((bn == 64) ? 2 : 3);
-                const int y_blocks = (nt + bn - 1) / bn;
-
-                if (bn == 64) {
-                    if (stages == 2) {
-                        launch_ai65nl_gemm_v2<64, false, 2>(
-                            reinterpret_cast<const uint8_t *>(src0->data), q_buf.get(), s_buf.get(), Y_chunk,
-                            M, static_cast<int>(M), nt, static_cast<int>(K), dummy, y_blocks, lut_mode, device, stream);
-                    } else {
-                        launch_ai65nl_gemm_v2<64, false, 3>(
-                            reinterpret_cast<const uint8_t *>(src0->data), q_buf.get(), s_buf.get(), Y_chunk,
-                            M, static_cast<int>(M), nt, static_cast<int>(K), dummy, y_blocks, lut_mode, device, stream);
-                    }
-                } else {
-                    if (stages == 2) {
-                        launch_ai65nl_gemm_v2<128, false, 2>(
-                            reinterpret_cast<const uint8_t *>(src0->data), q_buf.get(), s_buf.get(), Y_chunk,
-                            M, static_cast<int>(M), nt, static_cast<int>(K), dummy, y_blocks, lut_mode, device, stream);
-                    } else {
-                        launch_ai65nl_gemm_v2<128, false, 3>(
-                            reinterpret_cast<const uint8_t *>(src0->data), q_buf.get(), s_buf.get(), Y_chunk,
-                            M, static_cast<int>(M), nt, static_cast<int>(K), dummy, y_blocks, lut_mode, device, stream);
-                    }
-                }
-            }
-            CUDA_CHECK(cudaGetLastError());
-            g_ai65_coop_fires[0].fetch_add(1, std::memory_order_relaxed);
+            ai65nl_dense_dispatch_prequant(
+                reinterpret_cast<const uint8_t *>(src0->data), q_buf.get(), s_buf.get(), Y_chunk,
+                M, nt, K, lut_mode, device, stream);
         }
         return;
     }
@@ -2143,6 +2143,73 @@ void ggml_cuda_mul_mat_ai65nl(
 
     ai65nl_ref_gemm(ctx, src0, reinterpret_cast<const float *>(src1->data),
                     reinterpret_cast<float *>(dst->data), M, T, K);
+}
+
+bool ggml_cuda_ai65nl_coop_group_try(
+        ggml_backend_cuda_context & ctx,
+        ggml_tensor * const * dsts,
+        int n) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (!ai65nl_coop_master_on() || !ai65nl_coop_prefill_on() || !ai65nl_coop_group_on() || n < 2) {
+        return false;
+    }
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_AMPERE) {
+        return false;
+    }
+    const ggml_tensor * src1 = dsts[0]->src[1];
+    if (!src1 || src1->type != GGML_TYPE_F32 || !ggml_is_contiguous(src1)) {
+        return false;
+    }
+    const int64_t T = src1->ne[1] * src1->ne[2] * src1->ne[3];
+    if (T < 2) {
+        return false;
+    }
+    // Defer to a16 if user forced GGML_CUDA_AI65NL_A16_MAXT >= T or MMV_FEW=0 at T <= 8
+    const int a16_maxt = ai65nl_coop_env_int("GGML_CUDA_AI65NL_A16_MAXT", ai65nl_mmv_few_on() ? 1 : 8);
+    if (T <= a16_maxt && ai65nl_coop_env_int("GGML_CUDA_AI65NL_DECODE", 1) != 0) {
+        return false;
+    }
+    const int64_t K = dsts[0]->src[0]->ne[0];
+    if (K <= 0 || (K % 128) != 0) {
+        return false;
+    }
+    for (int j = 0; j < n; ++j) {
+        const ggml_tensor * w = dsts[j]->src[0];
+        const ggml_tensor * d = dsts[j];
+        if (!w || w->type != GGML_TYPE_AI65NL || d->type != GGML_TYPE_F32 ||
+                dsts[j]->src[1] != src1 || !ggml_is_contiguous(w) || !ggml_is_contiguous(d) ||
+                w->ne[0] != K || w->ne[2] != 1 || w->ne[3] != 1 || w->ne[1] <= 0 || (w->ne[1] % 16) != 0) {
+            return false;
+        }
+    }
+
+    cudaStream_t stream = ctx.stream();
+    const int device    = ctx.device;
+    const int lut_mode  = ai65nl_coop_lut_mode();
+
+    for (int64_t t0 = 0; t0 < T; t0 += 65535) {
+        const int nt = static_cast<int>(std::min<int64_t>(65535, T - t0));
+        ggml_cuda_pool_alloc<int8_t> q_buf(ctx.pool(), static_cast<size_t>(nt) * K);
+        ggml_cuda_pool_alloc<float>  s_buf(ctx.pool(), static_cast<size_t>(nt) * (K >> 7));
+        const float * X_chunk = reinterpret_cast<const float *>(src1->data) + t0 * K;
+
+        // Quantize shared activations ONCE for all n projections!
+        launch_ai65nl_act_s128(X_chunk, q_buf.get(), s_buf.get(), static_cast<int>(K), nt, stream);
+        for (int j = 0; j < n; ++j) {
+            const ggml_tensor * w = dsts[j]->src[0];
+            const int64_t M = w->ne[1];
+            float * Y_chunk = reinterpret_cast<float *>(dsts[j]->data) + t0 * M;
+            ai65nl_dense_dispatch_prequant(
+                reinterpret_cast<const uint8_t *>(w->data), q_buf.get(), s_buf.get(), Y_chunk,
+                M, nt, K, lut_mode, device, stream);
+        }
+    }
+    return true;
+#else
+    GGML_UNUSED_VARS(ctx, dsts, n);
+    return false;
+#endif
 }
 
 void ggml_cuda_mul_mat_id_ai65nl(
@@ -2159,7 +2226,17 @@ void ggml_cuda_mul_mat_id_ai65nl(
         return;
     }
 
+    if (ai65nl_moe_tc_t1_on() && ids->ne[1] == 1 && ggml_cuda_nk_ai65_id_tc_try(ctx, dst, y_into)) {
+        g_ai65_coop_fires[4].fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+
     if (ggml_cuda_ai65nl_a16_id_try(ctx, dst, y_into)) {
+        return;
+    }
+
+    if (ggml_cuda_nk_ai65_id_tc_try(ctx, dst, y_into)) {
+        g_ai65_coop_fires[4].fetch_add(1, std::memory_order_relaxed);
         return;
     }
 

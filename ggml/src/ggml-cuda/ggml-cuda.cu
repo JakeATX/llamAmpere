@@ -97,6 +97,7 @@ static void ggml_cuda_q8p_to_blocks(const ggml_tensor * t) {
 #include "ggml-cuda/nvfp4mt.cuh"
 #include "ggml-cuda/nk-nvfp4-tc.cuh"
 #include "ggml-cuda/nk-q8-moe-tc.cuh"
+#include "ggml-cuda/nk-ai65-moe-tc.cuh"
 #include "ggml-cuda/nk-mask-fill.cuh"
 #include "ggml-cuda/nk-dspark-head.cuh"
 #include "ggml-cuda/nk-dense-tc.cuh"
@@ -11594,7 +11595,7 @@ static void ggml_cuda_ai_mmv_group_optimize(ggml_cgraph * g) {
             continue;
         }
         int cnt = 1;
-        const int max_cnt = (a->src[0]->type == GGML_TYPE_AI65NL) ? 4 : GGML_CUDA_AI4_GRP_MAX;
+        const int max_cnt = (a->src[0]->type == GGML_TYPE_AI65NL) ? 6 : GGML_CUDA_AI4_GRP_MAX;
         const ggml_tensor * base = a->src[1]->view_src ? a->src[1]->view_src : a->src[1];
         for (int j = i + 1; j < n && cnt < max_cnt; ++j) {
             const ggml_tensor * k = g->nodes[j];
@@ -11627,7 +11628,7 @@ static int ggml_cuda_try_ai_mmv_group(ggml_backend_cuda_context & ctx, ggml_cgra
         return 0;
     }
     const bool is_ai65nl = (a->src[0]->type == GGML_TYPE_AI65NL);
-    const int  max_grp   = is_ai65nl ? 4 : GGML_CUDA_AI4_GRP_MAX;
+    const int  max_grp   = is_ai65nl ? 6 : GGML_CUDA_AI4_GRP_MAX;
     ggml_tensor * dsts[GGML_CUDA_AI4_GRP_MAX] = { a };
     int n = 1;
     while (i + n < cgraph->n_nodes && n < max_grp) {
@@ -11655,7 +11656,11 @@ static int ggml_cuda_try_ai_mmv_group(ggml_backend_cuda_context & ctx, ggml_cgra
                 return 0;
             }
         }
-        return ggml_cuda_ai65nl_a16_group_try(ctx, dsts, n) ? n - 1 : 0;
+        const int n_a16 = std::min(n, 4);
+        if (ggml_cuda_ai65nl_a16_group_try(ctx, dsts, n_a16)) {
+            return n_a16 - 1;
+        }
+        return ggml_cuda_ai65nl_coop_group_try(ctx, dsts, n) ? n - 1 : 0;
     }
     return ggml_cuda_mul_mat_ai4_group(ctx, dsts, n) ? n - 1 : 0;
 }
@@ -12199,8 +12204,10 @@ static int ggml_cuda_try_fuse_ink_nvfp4moe(ggml_backend_cuda_context * ctx, ggml
         return 0;
     }
     const ggml_type w_type = gu->src[0]->type;
-    const bool is_q8_0 = w_type == GGML_TYPE_Q8_0 && ggml_cuda_nk_q8_0_tc_enabled();
-    if (!is_q8_0 && (w_type != GGML_TYPE_NVFP4 || !ggml_cuda_nvfp4moe_enabled())) {
+    const bool is_q8_0   = w_type == GGML_TYPE_Q8_0 && ggml_cuda_nk_q8_0_tc_enabled();
+    const bool is_ai65nl = w_type == GGML_TYPE_AI65NL && ggml_cuda_nk_ai65_tc_enabled();
+    const bool is_nk_tc  = is_q8_0 || is_ai65nl;
+    if (!is_nk_tc && (w_type != GGML_TYPE_NVFP4 || !ggml_cuda_nvfp4moe_enabled())) {
         return 0;
     }
     const int device = ctx ? ctx->device : ggml_cuda_get_device();
@@ -12211,8 +12218,12 @@ static int ggml_cuda_try_fuse_ink_nvfp4moe(ggml_backend_cuda_context * ctx, ggml
     const int64_t K = w_gu->ne[0], F = w_gu->ne[1]/2, n_used = gu->ne[1], T = gu->ne[2];
     const bool shape_ok = is_q8_0
         ? (ggml_cuda_nk_q8_0_tc_supported(cc, K, F, n_used) && T >= 1 && T <= 8)
-        : (ggml_cuda_nvfp4moe_supported(cc, K, F, n_used) && T >= 1 && T <= ggml_cuda_nvfp4moe_max_tok());
-    const size_t gu_row_bytes = is_q8_0 ? (size_t) (K/QK8_0)*sizeof(block_q8_0) : (size_t) (K/64)*36;
+        : is_ai65nl
+            ? (ggml_cuda_nk_ai65_tc_supported(cc, K, F, n_used) && T >= 1 && T <= 8)
+            : (ggml_cuda_nvfp4moe_supported(cc, K, F, n_used) && T >= 1 && T <= ggml_cuda_nvfp4moe_max_tok());
+    const size_t gu_row_bytes = is_q8_0 ? (size_t) (K/QK8_0)*sizeof(block_q8_0)
+                              : is_ai65nl ? ggml_row_size(GGML_TYPE_AI65NL, K)
+                                          : (size_t) (K/64)*36;
     if (!shape_ok || w_gu->ne[1] != 2*F ||
             gu->ne[0] != 2*F || gu->ne[3] != 1 || !ggml_is_contiguous(gu) || gu->type != GGML_TYPE_F32 ||
             w_gu->nb[0] != ggml_type_size(w_type) || w_gu->nb[1] != gu_row_bytes || w_gu->ne[3] != 1 ||
@@ -12284,7 +12295,9 @@ static int ggml_cuda_try_fuse_ink_nvfp4moe(ggml_backend_cuda_context * ctx, ggml
     }
     ggml_tensor * dn = cgraph->nodes[j];
     const ggml_tensor * w_dn = dn->src[0];
-    const size_t dn_row_bytes = is_q8_0 ? (size_t) (F/QK8_0)*sizeof(block_q8_0) : (size_t) (F/64)*36;
+    const size_t dn_row_bytes = is_q8_0 ? (size_t) (F/QK8_0)*sizeof(block_q8_0)
+                              : is_ai65nl ? ggml_row_size(GGML_TYPE_AI65NL, F)
+                                          : (size_t) (F/64)*36;
     if (dn->op != GGML_OP_MUL_MAT_ID || dn->src[1] != act || dn->src[2] != ids || w_dn->type != w_type ||
             w_dn->ne[0] != F || w_dn->ne[1] != K || w_dn->ne[2] != w_gu->ne[2] || w_dn->ne[3] != 1 ||
             w_dn->nb[0] != ggml_type_size(w_type) || w_dn->nb[1] != dn_row_bytes || w_dn->nb[2] % 4 != 0 ||
@@ -12346,14 +12359,18 @@ static int ggml_cuda_try_fuse_ink_nvfp4moe(ggml_backend_cuda_context * ctx, ggml
         P.x = (const float *) x->data; P.x_s2 = x->nb[2]/sizeof(float);
         P.ids = (const int32_t *) ids->data; P.ids_s1 = ids->nb[1]/sizeof(int32_t);
         P.act = (block_q8_1 *) act->data;
-        P.xq = ggml_cuda_nvfp4moe_xq_slot(act, T, n_used, K, F, is_q8_0);
+        P.xq = ggml_cuda_nvfp4moe_xq_slot(act, T, n_used, K, F, is_nk_tc);
         P.e_out = (float *) dn_out->data;
         P.situ = sp;
         P.K = (int) K; P.F = (int) F; P.n_used = (int) n_used; P.T = (int) T; P.write_sum = 0;
-        P.actf = (float *) act->data; P.acth = (half2 *) act->data; P.f32act = (!is_q8_0 && T == 1) ? ggml_cuda_nvfp4moe_f32act() : 0;
+        P.actf = (float *) act->data; P.acth = (half2 *) act->data; P.f32act = (!is_nk_tc && T == 1) ? ggml_cuda_nvfp4moe_f32act() : 0;
         if (P.f32act == 1 && (uintptr_t) x->data % 16 != 0) { P.f32act = 0; }  // gu1f reads x as float4
         if (is_q8_0) {
             if (!ggml_cuda_nk_q8_0_tc_launch(P, ctx->stream())) {
+                return 0;
+            }
+        } else if (is_ai65nl) {
+            if (!ggml_cuda_nk_ai65_tc_launch(P, ctx->stream())) {
                 return 0;
             }
         } else {
@@ -12416,26 +12433,32 @@ static int ggml_cuda_try_fuse_ink_nvfp4moe(ggml_backend_cuda_context * ctx, ggml
     P.ids = (const int32_t *) ids->data; P.ids_s1 = ids->nb[1]/sizeof(int32_t);
     P.rw = (const float *) rw->data; P.rw_s1 = rw->nb[1]/sizeof(float); P.rw_s2 = rw->nb[2]/sizeof(float);
     P.act = (block_q8_1 *) act->data;
-    P.xq = ggml_cuda_nvfp4moe_xq_slot(act, T, n_used, K, F, is_q8_0);
+    P.xq = ggml_cuda_nvfp4moe_xq_slot(act, T, n_used, K, F, is_nk_tc);
     P.e_out = (float *) dn_out->data;
     P.out = (float *) sum->data;
     P.situ = sp;
-    P.K = (int) K; P.F = (int) F; P.n_used = (int) n_used; P.T = (int) T; P.write_sum = is_q8_0 ? 0 : 1;
-    P.actf = (float *) act->data; P.acth = (half2 *) act->data; P.f32act = (!is_q8_0 && T == 1) ? ggml_cuda_nvfp4moe_f32act() : 0;
+    P.K = (int) K; P.F = (int) F; P.n_used = (int) n_used; P.T = (int) T; P.write_sum = is_nk_tc ? 0 : 1;
+    P.actf = (float *) act->data; P.acth = (half2 *) act->data; P.f32act = (!is_nk_tc && T == 1) ? ggml_cuda_nvfp4moe_f32act() : 0;
     if (P.f32act == 1 && (uintptr_t) x->data % 16 != 0) { P.f32act = 0; }  // gu1f reads x as float4
     // NVFP4MT at one token writes e_out (dn_out) like T > 1 and the weighted sum runs below; else dn1 writes the sum
     bool e_out_sum = T > 1;
     if (T == 1) {
         P.write_sum = 0;
-        e_out_sum = (is_q8_0 ? ggml_cuda_nk_q8_0_tc_accepts(P) : (ggml_cuda_nk_nvfp4_tc_accepts(P) || ggml_cuda_nvfp4mt_accepts(P))) &&
+        e_out_sum = (is_q8_0 ? ggml_cuda_nk_q8_0_tc_accepts(P)
+                             : is_ai65nl ? ggml_cuda_nk_ai65_tc_accepts(P)
+                                         : (ggml_cuda_nk_nvfp4_tc_accepts(P) || ggml_cuda_nvfp4mt_accepts(P))) &&
             !ink_overlap(dn_out, act) && !ink_overlap(dn_out, sum);
         for (const ggml_tensor * rd : reads) {
             e_out_sum = e_out_sum && !(rd && ink_overlap(dn_out, rd));
         }
-        P.write_sum = (is_q8_0 || e_out_sum) ? 0 : 1;
+        P.write_sum = (is_nk_tc || e_out_sum) ? 0 : 1;
     }
     if (is_q8_0) {
         if (!e_out_sum || !ggml_cuda_nk_q8_0_tc_launch(P, ctx->stream())) {
+            return 0;
+        }
+    } else if (is_ai65nl) {
+        if (!e_out_sum || !ggml_cuda_nk_ai65_tc_launch(P, ctx->stream())) {
             return 0;
         }
     } else {
@@ -19551,6 +19574,9 @@ int64_t ggml_backend_cuda_fusion_count(ggml_backend_t backend, const char * name
     }
     if (strcmp(name, "nk_q8_0_tc") == 0) {
         return ggml_cuda_nk_q8_0_tc_count();
+    }
+    if (strcmp(name, "nk_ai65_tc") == 0) {
+        return ggml_cuda_nk_ai65_tc_count();
     }
     if (strcmp(name, "nk_dev_mask") == 0) {
         return ggml_cuda_nk_dev_mask_count();

@@ -698,6 +698,7 @@ int main(int argc, char ** argv) {
     int warmup = 5;
     bool run_check = true;
     bool check_only = false;
+    bool inkling_only = false;
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--device") == 0 && i + 1 < argc) device = std::atoi(argv[++i]);
@@ -705,6 +706,7 @@ int main(int argc, char ** argv) {
         else if (std::strcmp(argv[i], "--warmup") == 0 && i + 1 < argc) warmup = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--no-check") == 0) run_check = false;
         else if (std::strcmp(argv[i], "--check-only") == 0) check_only = true;
+        else if (std::strcmp(argv[i], "--inkling") == 0) inkling_only = true;
     }
 
     bwref_print_device(device);
@@ -728,6 +730,79 @@ int main(int argc, char ** argv) {
         std::printf("All GPU accuracy & fire-counter checks PASSED!\n");
     }
     if (check_only) {
+        ggml_backend_free(cpu_be);
+        ggml_backend_free(cuda_be);
+        bwref_free(bw);
+        return 0;
+    }
+
+    if (inkling_only) {
+        // 1. Inkling 2 Mini MoE MUL_MAT_ID (128x top-8, gate_up 2304x2304 ne11=1 & down 2304x1152 ne11=8): AI65NL vs Q8_0
+        struct InkMoeShape { const char * name; int64_t M, K; int ne11; };
+        const InkMoeShape ink_moe[] = {
+            { "ink_moe_gu_128x8_2304x2304", 2304, 2304, 1 },
+            { "ink_moe_dn_128x8_2304x1152", 2304, 1152, 8 },
+        };
+        const int ink_moe_ts[] = { 1, 4, 5, 8, 64, 512, 1024 };
+        for (const auto & ms : ink_moe) {
+            std::vector<uint8_t> w_ai65, w_q8;
+            generate_realistic_weights(GGML_TYPE_AI65NL, w_ai65, ms.M, ms.K, 128, 7777);
+            generate_realistic_weights(GGML_TYPE_Q8_0,   w_q8,   ms.M, ms.K, 128, 7777);
+            std::printf("\n=== %s (M=%lld, K=%lld, E=128, top=8, ne11=%d | AI65NL vs Q8_0) ===\n",
+                        ms.name, (long long) ms.M, (long long) ms.K, ms.ne11);
+            std::printf("  %5s | %10s %8s | %10s %8s | %8s | %s\n",
+                        "T", "AI65_us", "GB/s", "Q8_0_us", "GB/s", "Speedup", "Fires(a16/mmv/coop/ref)");
+            for (int T : ink_moe_ts) {
+                uint64_t f_a16 = 0, f_mmv = 0, f_coop = 0, f_ref = 0, dummy = 0;
+                const double us_ai65 = bench_moe_id_one(cuda_be, bw, stream, GGML_TYPE_AI65NL, w_ai65, ms.M, ms.K, 128, 8, ms.ne11, T, warmup, iters, f_a16, f_mmv, f_coop, f_ref);
+                const double us_q8   = bench_moe_id_one(cuda_be, bw, stream, GGML_TYPE_Q8_0,   w_q8,   ms.M, ms.K, 128, 8, ms.ne11, T, warmup, iters, dummy, dummy, dummy, dummy);
+                const double active_exp = std::min<double>(128.0, (double) T * 8.0);
+                const double wb_ai65 = active_exp * ms.M * ggml_row_size(GGML_TYPE_AI65NL, ms.K);
+                const double wb_q8   = active_exp * ms.M * ggml_row_size(GGML_TYPE_Q8_0,   ms.K);
+                std::printf("  %5d | %10.1f %8.1f | %10.1f %8.1f | %7.2fx | %llu/%llu/%llu/%llu\n",
+                            T, us_ai65, wb_ai65 / (us_ai65 * 1e3), us_q8, wb_q8 / (us_q8 * 1e3),
+                            us_q8 / us_ai65,
+                            (unsigned long long) f_a16, (unsigned long long) f_mmv,
+                            (unsigned long long) f_coop, (unsigned long long) f_ref);
+            }
+        }
+
+        // 2. Inkling 2 Mini Dense shapes (L18-L23 attention + output.weight): AI65NL vs Q8_0 vs Q6_K
+        struct InkDenseShape { const char * name; int64_t M, K; };
+        const InkDenseShape ink_dense[] = {
+            { "ink_dense_q_3072x2304",      3072,   2304 },
+            { "ink_dense_kv_1024x2304",     1024,   2304 },
+            { "ink_dense_rel_384x2304",      384,   2304 },
+            { "ink_dense_o_2304x3072",      2304,   3072 },
+            { "ink_dense_2304x2304",        2304,   2304 },
+            { "ink_lmhead_201024x2304",   201024,   2304 },
+        };
+        const int ink_dense_ts[] = { 1, 5, 512, 1024, 2048 };
+        for (const auto & ds : ink_dense) {
+            std::vector<uint8_t> w_ai65, w_q8, w_q6k;
+            generate_realistic_weights(GGML_TYPE_AI65NL, w_ai65, ds.M, ds.K, 1, 1234);
+            generate_realistic_weights(GGML_TYPE_Q8_0,   w_q8,   ds.M, ds.K, 1, 1234);
+            generate_realistic_weights(GGML_TYPE_Q6_K,   w_q6k,  ds.M, ds.K, 1, 1234);
+            std::printf("\n=== %s (M=%lld, K=%lld | AI65NL=%.1f MiB, Q8_0=%.1f MiB, Q6_K=%.1f MiB) ===\n",
+                        ds.name, (long long) ds.M, (long long) ds.K,
+                        w_ai65.size() / 1048576.0, w_q8.size() / 1048576.0, w_q6k.size() / 1048576.0);
+            std::printf("  %5s | %9s %7s | %9s %7s | %9s %7s | %7s %7s\n",
+                        "T", "AI65_us", "GB/s", "Q8_0_us", "GB/s", "Q6K_us", "GB/s", "vsQ8", "vsQ6K");
+            for (int T : ink_dense_ts) {
+                if (ds.M > 100000 && T > 5) continue;
+                uint64_t f_a16 = 0, f_mmv = 0, f_coop = 0, f_ref = 0, dummy = 0;
+                const double us_ai65 = bench_dense_one(cuda_be, bw, stream, GGML_TYPE_AI65NL, w_ai65, ds.M, T, ds.K, warmup, iters, f_a16, f_mmv, f_coop, f_ref);
+                const double us_q8   = bench_dense_one(cuda_be, bw, stream, GGML_TYPE_Q8_0,   w_q8,   ds.M, T, ds.K, warmup, iters, dummy, dummy, dummy, dummy);
+                const double us_q6k  = bench_dense_one(cuda_be, bw, stream, GGML_TYPE_Q6_K,   w_q6k,  ds.M, T, ds.K, warmup, iters, dummy, dummy, dummy, dummy);
+                const double act_b = static_cast<double>(T) * (ds.K + ds.M) * sizeof(float);
+                std::printf("  %5d | %9.1f %7.1f | %9.1f %7.1f | %9.1f %7.1f | %6.2fx %6.2fx\n",
+                            T,
+                            us_ai65, (w_ai65.size() + act_b) / (us_ai65 * 1e3),
+                            us_q8,   (w_q8.size()   + act_b) / (us_q8   * 1e3),
+                            us_q6k,  (w_q6k.size()  + act_b) / (us_q6k  * 1e3),
+                            us_q8 / us_ai65, us_q6k / us_ai65);
+            }
+        }
         ggml_backend_free(cpu_be);
         ggml_backend_free(cuda_be);
         bwref_free(bw);

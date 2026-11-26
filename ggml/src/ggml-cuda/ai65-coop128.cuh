@@ -15,6 +15,11 @@ void ggml_cuda_mul_mat_ai65nl(
     const ggml_tensor * src1,
     ggml_tensor * dst);
 
+bool ggml_cuda_ai65nl_coop_group_try(
+    ggml_backend_cuda_context & ctx,
+    ggml_tensor * const * dsts,
+    int n);
+
 void ggml_cuda_mul_mat_id_ai65nl(
     ggml_backend_cuda_context & ctx,
     const ggml_tensor * dst,
