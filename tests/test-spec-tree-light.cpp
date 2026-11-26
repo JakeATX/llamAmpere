@@ -31,7 +31,7 @@ static ggml_tensor * conv_chain(ggml_context * ctx0, ggml_tensor * cur, ggml_ten
     x = ggml_concat(ctx0, past, x, 0);
     ggml_tensor * out = ggml_ssm_conv(ctx0, x, weight);
     if (leaf_p1 > 0) {
-        ggml_set_op_params_i32(out, 0, leaf_p1);
+        out->op_params[0] = (int32_t) leaf_p1;
     }
     out = ggml_reshape_2d(ctx0, out, n_channels, n_tokens);
     if (dynamic) {

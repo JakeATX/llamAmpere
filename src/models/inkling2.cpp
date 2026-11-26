@@ -401,7 +401,7 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
     ggml_tensor * out = ggml_ssm_conv(ctx0, x, weight);
     if (use_ring_leaf) {
         const llama_spec_leaf_layout lay = { (int32_t) n_tokens, ubatch.leaf_skip };
-        ggml_set_op_params_i32(out, 0, llama_spec_leaf_conv_param(lay));
+        out->op_params[0] = (int32_t) llama_spec_leaf_conv_param(lay);
         static bool logged_leaf = false;
         if (!logged_leaf) {
             logged_leaf = true;
