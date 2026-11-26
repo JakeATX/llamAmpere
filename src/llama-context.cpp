@@ -582,8 +582,12 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
             // (full head, see build_target_head); EAGLE3, QWEN4EXP and the DSpine lattice (row gathers) are not supported
             if (model.output == nullptr && llama_get_model(params.ctx_other)->output == nullptr &&
                     llama_get_model(params.ctx_other)->output_tier[0] != nullptr &&
-                    (model.arch != LLM_ARCH_DFLASH || model.dspine_codebook != nullptr)) {
-                throw std::runtime_error(model.arch_name() + std::string(model.dspine_codebook ? " (DSpine)" : "") +
+                    (model.arch != LLM_ARCH_DFLASH || model.dspine_codebook != nullptr ||
+                     // the Mistral Large 4 / DeepSeek-V4(.1) DSpark graphs read the single head (only Inkling targets are tiered)
+                     (model.hparams.dspark_markov_rank == 0 && (model.hparams.n_lora_kv > 0 || model.hparams.dsv4_hc_mult > 0)))) {
+                const char * kind = model.dspine_codebook ? " (DSpine)" : model.hparams.dspark_markov_rank > 0 ? "" :
+                        model.hparams.n_lora_kv > 0 ? " (Mistral Large 4 DSpark)" : model.hparams.dsv4_hc_mult > 0 ? " (DeepSeek-V4 DSpark)" : "";
+                throw std::runtime_error(model.arch_name() + std::string(kind) +
                         " borrows the target's output head, but the target has a frequency-tiered head (LLAMA_HEAD_TIERS); "
                         "use a single-head target file");
             }
