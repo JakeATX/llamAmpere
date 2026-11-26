@@ -1,3 +1,4 @@
+#include "../llama-head-tiers.h"
 #include "models.h"
 #include "../llama-memory-hybrid-iswa.h"
 
@@ -213,7 +214,7 @@ void llama_model_inkling2::load_arch_hparams(llama_model_loader & ml) {
     type = LLM_TYPE_UNKNOWN;
 }
 
-void llama_model_inkling2::load_arch_tensors(llama_model_loader &) {
+void llama_model_inkling2::load_arch_tensors(llama_model_loader & ml) {
     LLAMA_LOAD_LOCALS;
 
     if (hparams.n_vocab_unpadded != vocab.n_tokens()) {
@@ -228,7 +229,34 @@ void llama_model_inkling2::load_arch_tensors(llama_model_loader &) {
     tok_norm = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD_NORM, "weight", 0), {n_embd}, 0);
 
     // output
-    output           = create_tensor(tn(LLM_TENSOR_OUTPUT,           "weight"), {n_embd, n_vocab_padded}, 0);
+    // [HEADTIERS] a frequency-tiered head (output_tier0..2 + output_tier_map, no output.weight) loads only with
+    // LLAMA_HEAD_TIERS=1; a single-head file loads as before with the flag on or off
+    const bool tiered = ml.get_tensor_meta(tn(LLM_TENSOR_OUTPUT_TIER_MAP).str().c_str()) != nullptr;
+    if (tiered && !llama_head_tiers_enabled()) {
+        throw std::runtime_error("inkling2: this file has a frequency-tiered output head (output_tier*); load it with LLAMA_HEAD_TIERS=1");
+    }
+    if (tiered) {
+        int64_t n_rows = 0;
+        for (int t = 0; t < 3; ++t) {
+            const LLM_TN_IMPL tt = tn((llm_tensor) (LLM_TENSOR_OUTPUT_TIER0 + t));
+            const ggml_tensor * meta = ml.get_tensor_meta(tt.str().c_str());
+            if (meta == nullptr) {
+                break;
+            }
+            output_tier[t] = create_tensor(tt, {n_embd, meta->ne[1]}, 0);
+            n_rows += meta->ne[1];
+        }
+        output_tier_map = create_tensor(tn(LLM_TENSOR_OUTPUT_TIER_MAP), {(int64_t) hparams.n_vocab_unpadded}, 0);
+        if (output_tier[0] == nullptr || output_tier_map->type != GGML_TYPE_I32 || n_rows < (int64_t) hparams.n_vocab_unpadded) {
+            throw std::runtime_error("inkling2: tiered output head needs output_tier0 and an I32 output_tier_map covering the vocabulary");
+        }
+        LLAMA_LOG_INFO("%s: [HEADTIERS] output head in %d tier(s): %s%s%s (%lld rows)\n", __func__,
+                       output_tier[2] ? 3 : output_tier[1] ? 2 : 1, ggml_type_name(output_tier[0]->type),
+                       output_tier[1] ? (std::string("/") + ggml_type_name(output_tier[1]->type)).c_str() : "",
+                       output_tier[2] ? (std::string("/") + ggml_type_name(output_tier[2]->type)).c_str() : "", (long long) n_rows);
+    } else {
+        output       = create_tensor(tn(LLM_TENSOR_OUTPUT,           "weight"), {n_embd, n_vocab_padded}, 0);
+    }
     output_norm      = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM,      "weight"), {n_embd}, 0);
     output_res_query = create_tensor(tn(LLM_TENSOR_OUTPUT_RES_QUERY, "weight"), {n_embd}, 0);
 
@@ -718,6 +746,19 @@ void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vec
 
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
+
+    // [HEADTIERS] tiered head: the logits come out in vocabulary order over the real tokens only (no trim needed)
+    if (model.output_tier[0] != nullptr) {
+        const int n_tiers = model.output_tier[2] ? 3 : model.output_tier[1] ? 2 : 1;
+        cur = llama_head_tiers_logits(ctx0, model.output_tier, n_tiers, model.output_tier_map, cur);
+        if (hparams.f_final_logit_softcapping != 0.0f) {
+            const float cap = hparams.f_final_logit_softcapping;
+            cur = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, cur, 1.0f/cap)), cap);
+        }
+        cb(cur, "result_output", -1);
+        res->t_logits = cur;
+        return;
+    }
 
     // lm_head. fork (INKSTACK): only the n_vocab_unpadded real rows go through the matmul (the 966 padded rows were
     // computed and then dropped). Lossless: every kept logit is the same row dot product. Off with LLAMA_INK_HEAD_FULL=1,

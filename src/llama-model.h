@@ -847,6 +847,9 @@ struct llama_model {
     struct ggml_tensor * output_res_query = nullptr; // inkling2: query of the final attention-residual mix
     struct ggml_tensor * output_norm_b   = nullptr;
     struct ggml_tensor * output          = nullptr;
+    // [HEADTIERS] LLAMA_HEAD_TIERS=1: the head as 1-3 row tiers in their own types + a token -> row map (output == nullptr)
+    struct ggml_tensor * output_tier[3]  = {};
+    struct ggml_tensor * output_tier_map = nullptr;
     mutable bool output_borrowed = false; // [HEADLOAN] a draft model shares this head tensor (set through its const donor pointer)
     mutable bool output_loaned   = false; // [HEADLOAN] a context owns the head's VRAM loan
     bool         output_host_loan = false; // [HEADLOAN] the loader kept the head in host memory for a VRAM loan (#247-FIT)
