@@ -228,6 +228,9 @@ public:
     // Borrow unused cache bytes until the consumer is synchronized and releases them.
     std::vector<ggml_backend_buffer_ptr> scratch_borrow(ggml_backend_buffer_type_t buft, size_t chunk_bytes, size_t max_chunks, size_t min_free_bytes, uint32_t guard_tokens, void (*cancel)(void *), void * user);
     bool scratch_safe(uint32_t n_tokens) const;
+    // fork (UBSTEP, LLAMA_UB_STEP_FINE): usable bytes of each region scratch_borrow would lend from (same regions,
+    // same guard, same alignment; read only). Empty with *why set when scratch_borrow would refuse outright.
+    std::vector<size_t> scratch_tails(ggml_backend_buffer_type_t buft, uint32_t guard_tokens, const char ** why) const;
 
     // fork UBDEFAULT: cells a graph can address after n_new more tokens (padded like get_n_kv); the size for SWA
     // caches (ring placement) and when the cache is full.

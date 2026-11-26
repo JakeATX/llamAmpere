@@ -785,7 +785,14 @@ private:
     uint32_t ub_bound_cells = 0, ub_bound_next = 0;
     uint32_t ub_memo_want = 0, ub_memo_rows = 0, ub_memo_bound = 0; // last exact fit that stepped down (want -> rows)
     int64_t ub_memo_us = 0;
-    bool ub_loan_begin(uint32_t rows, uint32_t n_tokens, size_t gpu, size_t bytes, ggml_cgraph * gf);
+    // fork (UBSTEP, LLAMA_UB_STEP_FINE=1): owned chunks topping up a loan the KV tails cannot hold alone (freed at
+    // ub_loan_end); owned_budget = 0 keeps the base loan. *why gets the decline reason (log only).
+    std::vector<ggml_backend_buffer_ptr> ub_loan_owned;
+    uint32_t ub_warn_first = 0, ub_warn_rows = 0; // last "-ub not honored" warning (one line per change)
+    bool ub_loan_begin(uint32_t rows, uint32_t n_tokens, size_t gpu, size_t bytes, ggml_cgraph * gf,
+            size_t owned_budget = 0, const char ** why = nullptr);
+    bool ub_loan_begin_fine(uint32_t rows, llama_kv_cache * cache, ggml_backend_t backend, ggml_backend_buffer_type_t buft,
+            size_t bytes, size_t largest, uint32_t guard, size_t owned_budget, const char ** why);
     void ub_loan_end();
     uint32_t ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_tokens);
     uint32_t dynamic_ubatch_rows = 0;
