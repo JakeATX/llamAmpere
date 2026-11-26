@@ -201,6 +201,9 @@ bool llama_context::elastic_kv_make_room(size_t bytes) {
         synchronize(); // no graph in flight reads a slot that goes
         const size_t got = moe_cache->kvtail_drop(bytes + (size_t(8) << 20));
         ink_loan_grown = moe_cache->size() > ink_loan_boot;
+        if (!ink_loan_grown) {
+            ink_loan_regrown = false; // fork (ING-S1c rev5): a REGROW loan given back to the floor here is not regrown any more
+        }
         LLAMA_LOG_WARN("%s: [KVTAIL] MoE cache %.0f -> %.0f MiB: %.0f MiB of tail slots for %.0f MiB of KV records (%.1f ms)\n", __func__,
                 size0/1048576.0, moe_cache->size()/1048576.0, got/1048576.0, bytes/1048576.0, (ggml_time_us() - t0)/1000.0);
         if (got >= bytes) {
