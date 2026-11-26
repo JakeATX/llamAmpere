@@ -317,6 +317,15 @@ set_tests_properties(test-generate-models PROPERTIES
     FIXTURES_SETUP generate-models
 )
 
+# FMTBEAT-DIET encode tool on the generated inkling2 model (tools/inkling-diet; needs the tools tree)
+if (LLAMA_BUILD_TOOLS AND LLAMA_BUILD_COMMON)
+    add_custom_target(test-inkling-diet DEPENDS llama-inkling-diet test-llama-archs)
+    add_test(NAME test-inkling-diet
+        COMMAND ${CMAKE_COMMAND} -DDIET=$<TARGET_FILE:llama-inkling-diet> -DMODEL=${MODEL_DIR}inkling2-moe.gguf
+                -DOUT=${CMAKE_CURRENT_BINARY_DIR}/inkling-diet-out -P ${CMAKE_CURRENT_SOURCE_DIR}/test-inkling-diet.cmake)
+    set_tests_properties(test-inkling-diet PROPERTIES LABELS main FIXTURES_REQUIRED generate-models)
+endif()
+
 # Target model for test-speculative-rejection-sampling
 set(SPEC_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-speculative-models/target")
 file(MAKE_DIRECTORY "${SPEC_TARGET_DIR}")
