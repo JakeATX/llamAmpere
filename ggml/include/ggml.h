@@ -326,7 +326,10 @@ extern "C" {
         // FP8 E4M3 weights/KV (upstream ggml 68d20b884 uses 43, which is our TURBO2_0 - local ID 60 here;
         // upstream F8_E4M3 GGUFs are refused at load, see llama-model-loader.cpp)
         GGML_TYPE_F8_E4M3 = 60,
-        GGML_TYPE_COUNT   = 144,
+        // AIF25_V3 (IH3-4b, zero-SMEM zero-table packed 4-way SIMD Irwin-Hall 2.5-bit):
+        GGML_TYPE_AIF25_V3     = 155, // SPAN=256 (H256), 1,312 B per 16x256 slab (82 B/row, 2.5625 bpw), K % 256 == 0
+        GGML_TYPE_AIF25_V3_128 = 156, // SPAN=128 (H128),   672 B per 16x128 slab (42 B/row, 2.6250 bpw), K % 128 == 0
+        GGML_TYPE_COUNT        = 157,
     };
 
     // [TAG_GGML_PREC]
@@ -386,7 +389,8 @@ extern "C" {
         GGML_FTYPE_MOSTLY_Q8_CR   = 29, // except 1d tensors
         GGML_FTYPE_MOSTLY_Q5_CR   = 30, // except 1d tensors
         GGML_FTYPE_MOSTLY_Q6_CR   = 31, // except 1d tensors
-        GGML_FTYPE_MOSTLY_F8_E4M3 = 32, // except 1d tensors (upstream uses 29 = our Q8_CR)
+        GGML_FTYPE_MOSTLY_F8_E4M3  = 32, // except 1d tensors (upstream uses 29 = our Q8_CR)
+        GGML_FTYPE_MOSTLY_AIF25_V3 = 59, // 2.5-bit zero-SMEM Irwin-Hall slabs (SPAN=256/128), except 1d/embd tensors
     };
 
     // available tensor operations:

@@ -852,6 +852,9 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         if (ggml_ait_rate(type) != 0) {
             return 1024;
         }
+        if (type == GGML_TYPE_AIF25_V3 || type == GGML_TYPE_AIF25_V3_128) {
+            return axis == 1 ? 16 : (type == GGML_TYPE_AIF25_V3 ? 256 : 128);
+        }
         if (ggml_ai4_rate(type) != 0 || type == GGML_TYPE_AIF25_U || type == GGML_TYPE_AIF25_U2 || type == GGML_TYPE_AIF175_U2 ||
                 type == GGML_TYPE_AIF25_U2_512) {
             if (axis == 1) {

@@ -169,6 +169,7 @@ extern "C" {
         LLAMA_FTYPE_MOSTLY_EXL3          = 47, // exllamav3 trellis weights (GGML_TYPE_EXL3_2..8), except 1d tensors
         LLAMA_FTYPE_MOSTLY_AI4           = 52, // AI+ trellis weights, except 1d tensors
         LLAMA_FTYPE_MOSTLY_F8_E4M3       = 53, // except 1d tensors (local ID: upstream uses 42 = our Q8_CR)
+        LLAMA_FTYPE_MOSTLY_AIF25_V3      = 59, // 2.5-bit zero-SMEM Irwin-Hall slabs (SPAN=256/128), except 1d/embd tensors
 
         LLAMA_FTYPE_GUESSED = 1024, // not specified in the model file
     };

@@ -19,6 +19,8 @@
 #include "ggml-ai4.h"
 #include "ggml-ai4-decode.h"
 #include "ai4-avx2.h"
+#include "aif25v3-avx2.h"
+#include "ggml-aif25v3.h"
 #include "tiled/tiled.h"
 #include "exl3.h"
 
@@ -434,6 +436,18 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
     [GGML_TYPE_AIF25_U2_512] = {
         .from_float               = NULL,
         .vec_dot                  = NULL, // dense CUDA dispatch; host slab decode is separate
+        .vec_dot_type             = GGML_TYPE_F32,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_AIF25_V3] = {
+        .from_float               = NULL,
+        .vec_dot                  = NULL, // whole-slab AVX2 VPMADDUBSW / scalar path (aif25v3-avx2.cpp)
+        .vec_dot_type             = GGML_TYPE_F32,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_AIF25_V3_128] = {
+        .from_float               = NULL,
+        .vec_dot                  = NULL, // whole-slab AVX2 VPMADDUBSW / scalar path (aif25v3-avx2.cpp)
         .vec_dot_type             = GGML_TYPE_F32,
         .nrows                    = 1,
     },
@@ -1852,6 +1866,10 @@ void ggml_compute_forward_mul_mat(
         ggml_compute_forward_mul_mat_exl3(params, dst);
         return;
     }
+    if (ggml_is_aif25_v3(src0->type)) {
+        ggml_cpu_aif25v3_mul_mat(params, dst);
+        return;
+    }
     if (ggml_ai4_rate(src0->type) != 0) {
         ggml_compute_forward_mul_mat_ai4(params, dst);
         return;
@@ -2596,6 +2614,10 @@ collect_cache:
 static void ggml_compute_forward_mul_mat_id(
         const struct ggml_compute_params * params,
               struct ggml_tensor * dst) {
+    if (ggml_is_aif25_v3(dst->src[0]->type)) {
+        ggml_cpu_aif25v3_mul_mat_id(params, dst);
+        return;
+    }
     if (ggml_ai4_rate(dst->src[0]->type) != 0) {
         ggml_compute_forward_mul_mat_id_ai4(params, dst);
         return;
@@ -3823,6 +3845,10 @@ struct ggml_cplan ggml_graph_plan(
                     {
                         const enum ggml_type vec_dot_type = type_traits_cpu[node->src[0]->type].vec_dot_type;
 
+                        if (ggml_is_aif25_v3(node->src[0]->type)) {
+                            cur = ggml_cpu_aif25v3_work_size(node, n_tasks);
+                            break;
+                        }
                         if (ggml_ai4_rate(node->src[0]->type) != 0) {
                             cur = (size_t) n_tasks * 16 * node->src[0]->ne[0] * sizeof(float);
                             if (ggml_cpu_ai4_avx2_use(node)) {   // opt-in GGML_CPU_AI4_AVX2=1: + rotated activations
@@ -3852,6 +3878,10 @@ struct ggml_cplan ggml_graph_plan(
                             break;
                         }
                         cur = 0;
+                        if (ggml_is_aif25_v3(node->src[0]->type)) {
+                            cur = ggml_cpu_aif25v3_work_size(node, n_tasks);
+                            break;
+                        }
                         if (ggml_ai4_rate(node->src[0]->type) != 0) {
                             cur = (size_t) n_tasks * 16 * node->src[0]->ne[0] * sizeof(float);
                             if (ggml_cpu_ai4_avx2_use(node)) {   // opt-in GGML_CPU_AI4_AVX2=1: + rotated activations
@@ -4080,7 +4110,9 @@ static bool ggml_moe_cache_can_fuse(
         return false;
     }
 
-    if (cgraph->nodes[node_n]->src[0] && ggml_ai4_rate(cgraph->nodes[node_n]->src[0]->type) != 0) {
+    if (cgraph->nodes[node_n]->src[0] &&
+            (ggml_ai4_rate(cgraph->nodes[node_n]->src[0]->type) != 0 ||
+             ggml_is_aif25_v3(cgraph->nodes[node_n]->src[0]->type))) {
         return false;
     }
 

@@ -9187,6 +9187,38 @@ static bool is_ai4_family(ggml_type t) {
     return ggml_ai4_rate(t) != 0;
 }
 
+static bool is_aif25_v3_family(ggml_type t) {
+    return t == GGML_TYPE_AIF25_V3 || t == GGML_TYPE_AIF25_V3_128;
+}
+
+static void init_tensor_aif25_v3_random(ggml_tensor * t, const std::vector<bool> * used = nullptr) {
+    GGML_ASSERT(is_aif25_v3_family(t->type) && ggml_is_contiguous(t));
+    const int64_t span = (t->type == GGML_TYPE_AIF25_V3) ? 256 : 128;
+    const size_t  bb   = (t->type == GGML_TYPE_AIF25_V3) ? 1312 : 672;
+    GGML_ASSERT(t->ne[0] % span == 0 && t->ne[1] % 16 == 0);
+    const char * seed_env = getenv("GGML_TEST_SEED");
+    std::mt19937 rng(seed_env ? (unsigned) strtoul(seed_env, nullptr, 10) : 20261125u);
+    std::uniform_real_distribution<float> ud(0.002f, 0.02f);
+    std::vector<uint8_t> buf(ggml_nbytes(t));
+    const size_t nblk = buf.size() / bb;
+    for (size_t b = 0; b < nblk; ++b) {
+        uint8_t * blk = buf.data() + b * bb;
+        if (used && !(*used)[(b * bb) / t->nb[2]]) {
+            memset(blk, 0xFF, bb);
+            continue;
+        }
+        ggml_fp16_t * d = (ggml_fp16_t *) blk;
+        for (size_t i = 0; i < 16; ++i) {
+            d[i] = ggml_fp32_to_fp16(ud(rng));
+        }
+        uint32_t * w = (uint32_t *) (blk + 32);
+        for (size_t i = 0; i < (bb - 32) / 4; ++i) {
+            w[i] = (uint32_t) rng();
+        }
+    }
+    ggml_backend_tensor_set(t, buf.data(), 0, buf.size());
+}
+
 static void init_tensor_ai4_random(ggml_tensor * t, const std::vector<bool> * used = nullptr) {
     const int v2 = ggml_ai4v2_chunks(t->type);   // row-scale block = 16 rows x 640 K (5 chunks) or 512 K (4 chunks): [d[16]][chunks x 16k-byte tiles]; 0 = unit layout
     GGML_ASSERT(is_ai4_family(t->type) && ggml_is_contiguous(t) && t->ne[0] % (v2 ? 128*v2 : 128) == 0 && t->ne[1] % 16 == 0);
@@ -9223,7 +9255,9 @@ struct test_mul_mat_ai4 : public test_mul_mat {
 
     void initialize_tensors(ggml_context * ctx) override {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
-            if (is_ai4_family(t->type)) {
+            if (is_aif25_v3_family(t->type)) {
+                init_tensor_aif25_v3_random(t);
+            } else if (is_ai4_family(t->type)) {
                 init_tensor_ai4_random(t);
             } else {
                 init_tensor_uniform(t);
@@ -10328,7 +10362,9 @@ struct test_mul_mat_id_ai4 : public test_mul_mat_id {
         }
         if (initialize_all) { std::fill(used.begin(), used.end(), true); }
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
-            if (is_ai4_family(t->type)) {
+            if (is_aif25_v3_family(t->type)) {
+                init_tensor_aif25_v3_random(t, &used);
+            } else if (is_ai4_family(t->type)) {
                 init_tensor_ai4_random(t, &used);
             } else if (t->type != GGML_TYPE_I32) {
                 init_tensor_uniform(t);
@@ -20506,6 +20542,25 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_mul_mat_ai4(1024, n, 2560, type));
             test_cases.emplace_back(new test_mul_mat_ai4(48, n, 5120, type));
         }
+    }
+
+    // AIF25_V3 (SPAN=256, H256) and AIF25_V3_128 (SPAN=128, H128): dense & MoE across all batch regimes
+    for (int n : {1, 2, 4, 5, 8, 9, 16, 32, 64, 128}) {
+        test_cases.emplace_back(new test_mul_mat_ai4(48, n, 512,  GGML_TYPE_AIF25_V3));
+        test_cases.emplace_back(new test_mul_mat_ai4(64, n, 2560, GGML_TYPE_AIF25_V3));
+        test_cases.emplace_back(new test_mul_mat_ai4(48, n, 640,  GGML_TYPE_AIF25_V3_128));
+        test_cases.emplace_back(new test_mul_mat_ai4(64, n, 1152, GGML_TYPE_AIF25_V3_128));
+    }
+    test_cases.emplace_back(new test_mul_mat_ai4(80,  1, 512,  GGML_TYPE_AIF25_V3));
+    test_cases.emplace_back(new test_mul_mat_ai4(16,  1, 256,  GGML_TYPE_AIF25_V3));
+    test_cases.emplace_back(new test_mul_mat_ai4(112, 4, 512,  GGML_TYPE_AIF25_V3));
+    test_cases.emplace_back(new test_mul_mat_ai4(128, 1, 5120, GGML_TYPE_AIF25_V3));     // SPLIT_K=2 T=1
+    test_cases.emplace_back(new test_mul_mat_ai4(128, 8, 5120, GGML_TYPE_AIF25_V3));     // SPLIT_K=2 T=8
+    for (int n : {1, 4, 8, 16, 64}) {
+        test_cases.emplace_back(new test_mul_mat_id_ai4(GGML_TYPE_AIF25_V3,     16, 4, false, 64, n, 512,  false, false, 0));
+        test_cases.emplace_back(new test_mul_mat_id_ai4(GGML_TYPE_AIF25_V3,     16, 4, true,  64, n, 512,  true,  false, 1));
+        test_cases.emplace_back(new test_mul_mat_id_ai4(GGML_TYPE_AIF25_V3_128, 16, 4, false, 64, n, 1152, false, false, 0));
+        test_cases.emplace_back(new test_mul_mat_id_ai4(GGML_TYPE_AIF25_V3_128, 16, 4, true,  48, n, 640,  true,  false, 1));
     }
 
     add_sj_fill_cases(test_cases, false);
