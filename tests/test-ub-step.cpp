@@ -104,6 +104,62 @@ int main() {
         CHECK(llama_ub_step_next(768, llama_ub_fine_floor(256, 4096), true) == 512);
         CHECK(llama_ub_step_next(768, 256, false) == 384); // base (flag off) unchanged
     }
+    {
+        // HOME gate 11-26 (24ink NQ q8d + DSpark, -ub 4096, FINE=1): every cell declined at the 1024 rung with
+        // "no KV tail holds one chunk: compute 1847 MiB, loanable 1844 MiB in 8 KV tails, largest tensor 480 MiB,
+        // owned budget 1782 MiB". Not a 3 MiB rounding miss: the equal plan needs chunks >= 1.25 x 480 = 600 MiB and
+        // each tail is ~230 MiB. The mixed plan lends the 8 tails whole and puts the big tensors in one owned chunk.
+        const std::vector<size_t> t8(8, llama_ub_align_down(1844 * MiB / 8, align));
+        const size_t bytes = 1847 * MiB, largest = 480 * MiB, budget = 1782 * MiB;
+        const auto eq = llama_ub_loan_plan(bytes, largest, align, t8, budget);
+        CHECK(!eq.ok);
+        const auto m = llama_ub_loan_plan_mixed(bytes, largest, align, t8, budget);
+        CHECK(m.ok && m.mixed);
+        CHECK(m.n_kv == 8 && m.n_owned == 1 && m.n_total == 9);
+        CHECK(m.chunk == t8[0]);
+        CHECK(m.owned_chunk >= largest + largest / 4);           // the big tensor fits the owned chunk
+        CHECK(m.owned_chunk <= budget);                          // never past free - headroom (card line)
+        CHECK(m.n_kv * m.chunk + m.owned_chunk >= bytes + 2 * m.chunk);
+        CHECK(m.owned_chunk == llama_ub_align_up(largest + (largest >> 2), align));
+        // 1536 rung (compute ~2770 MiB, largest ~720 MiB): one owned chunk holds the rest, within the budget
+        const auto r = llama_ub_loan_plan_mixed(2770 * MiB, 720 * MiB, align, t8, budget);
+        CHECK(r.ok && r.n_kv >= 8 && r.n_total <= 15 && r.owned_chunk <= budget);
+        CHECK(r.n_kv * r.chunk + r.owned_chunk >= 2770 * MiB + 2 * r.chunk);
+        // budget too small for the owned chunk -> declined (no loan past the cap)
+        CHECK(!llama_ub_loan_plan_mixed(bytes, largest, align, t8, 500 * MiB).ok);
+        // later in the prompt the tails shrink (loanable 1041 MiB): the owned chunk grows, still checked vs budget
+        const std::vector<size_t> t8b(8, llama_ub_align_down(1041 * MiB / 8, align));
+        const auto l = llama_ub_loan_plan_mixed(bytes, largest, align, t8b, 1727 * MiB);
+        CHECK(l.ok && l.owned_chunk <= 1727 * MiB && l.n_kv * l.chunk + l.owned_chunk >= bytes + 2 * l.chunk);
+        // regrade: fewer KV chunks than planned grow the owned chunk; none -> declined
+        auto g = m;
+        CHECK(llama_ub_loan_regrade(g, 6, align, budget));
+        CHECK(g.n_kv == 6 && g.n_owned == 1 && g.n_kv * g.chunk + g.owned_chunk >= bytes + 2 * g.chunk);
+        auto g0 = m;
+        CHECK(!llama_ub_loan_regrade(g0, 0, align, budget));
+        auto gs = m;
+        CHECK(!llama_ub_loan_regrade(gs, 1, align, 1000 * MiB)); // 1 tail lent -> owned > budget
+        // equal plan regrade keeps the base top-up rule
+        const auto e = llama_ub_loan_plan(1393 * MiB, 75 * MiB, align, tails, (2504 - 1140) * MiB);
+        auto eg = e;
+        CHECK(llama_ub_loan_regrade(eg, e.n_total - 1, align, (2504 - 1140) * MiB));
+        CHECK(eg.n_owned == 1 && eg.owned_chunk == e.chunk);
+        // the 3 MiB case with a small largest tensor: all-KV is short, the equal plan tops it up with owned chunks
+        CHECK(!llama_ub_loan_plan(bytes, 75 * MiB, align, t8, 0).ok);
+        const auto e3 = llama_ub_loan_plan(bytes, 75 * MiB, align, t8, budget);
+        CHECK(e3.ok && e3.n_owned > 0 && e3.n_owned * e3.owned_chunk <= budget);
+    }
+    {
+        // fine row cap: default 1536 (largest KLD-proven), LLAMA_UB_STEP_FINE_MAX overrides, never below 512
+        CHECK(llama_ub_fine_max_parse(nullptr) == 1536);
+        CHECK(llama_ub_fine_max_parse("") == 1536);
+        CHECK(llama_ub_fine_max_parse("0") == 1536);
+        CHECK(llama_ub_fine_max_parse("2048") == 2048);
+        CHECK(llama_ub_fine_max_parse("100") == 512);
+        // a capped start walks only tested rungs
+        CHECK(llama_ub_step_next(1536, 512, true) == 1024);
+        CHECK(llama_ub_step_next(2048, 512, true) == 1536);
+    }
     if (n_fail) {
         fprintf(stderr, "test-ub-step: %d failures\n", n_fail);
         return 1;

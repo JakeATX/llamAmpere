@@ -7225,6 +7225,17 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
             }
         }
         if (prompt) { rows = std::min({rows, dynamic_ubatch_rows, call_cap}); }
+        // fork (UBSTEP): with the fine ladder, prompt rows stay at or under the largest KLD-proven size
+        // (LLAMA_UB_STEP_FINE_MAX, default 1536); flag off: no cap
+        if (prompt && llama_ub_step_fine_on() && rows > llama_ub_fine_max()) {
+            static bool cap_logged = false;
+            if (!cap_logged) {
+                cap_logged = true;
+                LLAMA_LOG_WARN("%s: [UBSTEP] prompt ubatch capped at %u rows (-ub %u; LLAMA_UB_STEP_FINE_MAX=<rows> overrides)\n",
+                        __func__, llama_ub_fine_max(), cparams.n_ubatch);
+            }
+            rows = llama_ub_fine_max();
+        }
     }
     // fork SCRATCHHOLD: the first writing call after a prompt gave the prompt scratch back (1,024 -> 512 rows at 24 GB)
     // and the next prompt over 512 rows grew it again. That is two scheduler reserves per request: ~85 ms before the
@@ -8358,32 +8369,42 @@ bool llama_context::ub_loan_begin_fine(uint32_t rows, llama_kv_cache * cache, gg
         return false;
     }
     const size_t alignment = ggml_backend_buft_get_alignment(buft);
-    const llama_ub_loan_plan_t plan = llama_ub_loan_plan(bytes, largest, alignment, tails, owned_budget, 16,
+    llama_ub_loan_plan_t plan = llama_ub_loan_plan(bytes, largest, alignment, tails, owned_budget, 16,
             llama_ub_step_fine_slack());
     if (!plan.ok) {
-        if (why) {
-            snprintf(buf, sizeof(buf), "%s: compute %.0f MiB, loanable %.0f MiB in %zu KV tails, largest tensor %.0f MiB, "
-                    "owned budget %.0f MiB", plan.why, bytes / 1048576.0, plan.kv_bytes / 1048576.0, tails.size(),
+        // UBSTEP: the equal plan needs chunks >= 1.25x the largest tensor; when no tail holds one, the tails take
+        // tail-sized chunks and one owned chunk takes the big tensors (mixed plan, same owned budget)
+        const llama_ub_loan_plan_t mixed = llama_ub_loan_plan_mixed(bytes, largest, alignment, tails, owned_budget, 16,
+                llama_ub_step_fine_slack());
+        if (mixed.ok) {
+            plan = mixed;
+        } else if (why) {
+            snprintf(buf, sizeof(buf), "%s; mixed: %s: compute %.0f MiB, loanable %.0f MiB in %zu KV tails, largest tensor %.0f MiB, "
+                    "owned budget %.0f MiB", plan.why, mixed.why, bytes / 1048576.0, plan.kv_bytes / 1048576.0, tails.size(),
                     largest / 1048576.0, owned_budget / 1048576.0);
             *why = buf;
         }
+    }
+    if (!plan.ok) {
         return false;
     }
-    auto views = cache->scratch_borrow(buft, plan.chunk, plan.n_total, 0, guard,
+    auto views = cache->scratch_borrow(buft, plan.chunk, plan.mixed ? plan.n_kv : plan.n_total, 0, guard,
             [](void * user) { static_cast<llama_context *>(user)->ub_loan_end(); }, this);
-    const size_t n_kv = std::min(views.size(), plan.n_total);
-    const size_t n_owned = plan.n_total - n_kv;
-    if (views.empty() || n_owned * plan.chunk > owned_budget) {
+    const size_t planned_kv = plan.n_kv;
+    if (!llama_ub_loan_regrade(plan, views.size(), alignment, owned_budget, 16)) {
         if (!views.empty()) {
             cache->scratch_release();
         }
         if (why) {
-            snprintf(buf, sizeof(buf), "KV tails gave %zu of %zu planned chunks of %.0f MiB; owned top-up %.0f MiB over budget %.0f MiB",
-                    views.size(), plan.n_kv, plan.chunk / 1048576.0, n_owned * plan.chunk / 1048576.0, owned_budget / 1048576.0);
+            snprintf(buf, sizeof(buf), "KV tails gave %zu of %zu planned chunks of %.0f MiB; owned top-up %zu x %.0f MiB, budget %.0f MiB%s",
+                    views.size(), planned_kv, plan.chunk / 1048576.0, plan.n_owned, plan.owned_chunk / 1048576.0,
+                    owned_budget / 1048576.0, plan.mixed ? " (mixed plan)" : "");
             *why = buf;
         }
         return false;
     }
+    const size_t n_kv = plan.n_kv;
+    const size_t n_owned = plan.n_owned;
     std::vector<ggml_backend_buffer_ptr> owned;
     if (n_owned > 0) {
         // release the current compute buffer before the owned chunks are allocated (as ub_loan_end does)
@@ -8407,7 +8428,7 @@ bool llama_context::ub_loan_begin_fine(uint32_t rows, llama_kv_cache * cache, gg
         }
         sched_need_reserve = true;
         for (size_t i = 0; i < n_owned; ++i) {
-            ggml_backend_buffer_t b = ggml_backend_buft_alloc_buffer(buft, plan.chunk);
+            ggml_backend_buffer_t b = ggml_backend_buft_alloc_buffer(buft, plan.owned_chunk);
             if (!b) {
                 owned.clear();
                 cache->scratch_release();
@@ -8423,9 +8444,15 @@ bool llama_context::ub_loan_begin_fine(uint32_t rows, llama_kv_cache * cache, gg
     ub_loan_owned = std::move(owned);
     ub_loan_active = true;
     sched_need_reserve = true;
-    LLAMA_LOG_INFO("%s: [UBSTEP] dynamic ub %u rows: compute %.2f MiB in %zu x %.2f MiB chunks, %zu lent from the unused KV "
-            "tail (loanable %.0f MiB), %zu owned (guard %u tokens; LLAMA_UB_STEP_FINE=0 off)\n", __func__, rows,
-            bytes / 1048576.0, plan.n_total, plan.chunk / 1048576.0, n_kv, plan.kv_bytes / 1048576.0, n_owned, guard);
+    // log: WARN (visible without -v) when the loan shape changes, INFO otherwise; the gate greps "[UBSTEP] KV loan"
+    static thread_local size_t last_key[4] = { 0, 0, 0, 0 };
+    const bool changed = last_key[0] != rows || last_key[1] != n_kv || last_key[2] != n_owned || last_key[3] != plan.owned_chunk;
+    last_key[0] = rows; last_key[1] = n_kv; last_key[2] = n_owned; last_key[3] = plan.owned_chunk;
+    llama_log_internal(changed ? GGML_LOG_LEVEL_WARN : GGML_LOG_LEVEL_INFO, "%s: [UBSTEP] KV loan engaged: prompt ubatch %u rows: compute %.2f MiB, "
+            "%zu KV chunks x %.2f MiB lent from the unused KV tail (loanable %.0f MiB) + %zu owned x %.2f MiB (%s plan, "
+            "largest tensor %.0f MiB, owned budget %.0f MiB, guard %u tokens; LLAMA_UB_STEP_FINE=0 off)\n", __func__, rows,
+            bytes / 1048576.0, n_kv, plan.chunk / 1048576.0, plan.kv_bytes / 1048576.0, n_owned, plan.owned_chunk / 1048576.0,
+            plan.mixed ? "mixed" : "equal", largest / 1048576.0, owned_budget / 1048576.0, guard);
     return true;
 }
 

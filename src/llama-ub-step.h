@@ -25,6 +25,20 @@ static inline size_t llama_ub_step_fine_slack() {
     return slack;
 }
 
+// LLAMA_UB_STEP_FINE_MAX=<rows>: with the fine ladder on, prompt ubatch rows never exceed this (default 1536, the largest
+// size with a passing teacher KLD vs 512 rows, E21 11-26: 768 +1.7e-5, 1536 +8.6e-5, 2048 +2.4e-4 FAIL). Below 512 -> 512.
+static inline uint32_t llama_ub_fine_max_parse(const char * e) {
+    long v = e && e[0] ? atol(e) : 0;
+    if (v <= 0) {
+        v = 1536;
+    }
+    return (uint32_t) std::min<long>(std::max<long>(v, 512), 1 << 20);
+}
+static inline uint32_t llama_ub_fine_max() {
+    static const uint32_t cap = llama_ub_fine_max_parse(getenv("LLAMA_UB_STEP_FINE_MAX"));
+    return cap;
+}
+
 // Next rung below `rows` (never below `floor`). Coarse (base): rows / 2. Fine: the largest value under `rows` of the
 // form 2^k or 3 * 2^k that is a multiple of 256, so 4096 -> 3072 -> 2048 -> 1536 -> 1024 -> 768 -> 512.
 static inline uint32_t llama_ub_step_next(uint32_t rows, uint32_t floor, bool fine) {
@@ -60,6 +74,10 @@ struct llama_ub_loan_plan_t {
     size_t   n_kv      = 0;  // chunks lent from the KV tails
     size_t   n_owned   = 0;  // chunks allocated fresh (owned) to top up
     size_t   kv_bytes  = 0;  // sum of the KV tails (loanable)
+    size_t   owned_chunk = 0; // bytes per owned chunk (== chunk for the equal plan)
+    bool     mixed     = false; // KV chunks smaller than the largest tensor + one big owned chunk (llama_ub_loan_plan_mixed)
+    size_t   big       = 0;  // mixed: least owned chunk (1.25x the largest tensor, aligned)
+    size_t   need      = 0;  // mixed: bytes the chunks must hold (compute + slack x KV chunk)
     const char * why   = ""; // decline reason when !ok
 };
 
@@ -131,6 +149,7 @@ static inline llama_ub_loan_plan_t llama_ub_loan_plan(size_t bytes, size_t large
             best.n_total = n_total;
             best.n_kv = n_kv;
             best.n_owned = n_owned;
+            best.owned_chunk = c;
             best_owned = owned;
         }
     }
@@ -140,4 +159,90 @@ static inline llama_ub_loan_plan_t llama_ub_loan_plan(size_t bytes, size_t large
                                 "KV tails + free memory short of the compute";
     }
     return best;
+}
+
+// Mixed plan (fine ladder, used when the equal plan above declines). The equal plan needs every chunk >= 1.25x the
+// largest tensor; when that is bigger than every KV tail (HOME 24ink 1024 rung 11-26: largest 480 MiB -> 600 MiB chunk,
+// tails ~230 MiB) no tail holds a chunk and the loan never engages, although the tails hold 1,844 of 1,847 MiB.
+// Here the tails are cut into chunks of their own size (tail / k) and ONE owned chunk holds the big tensors: its size
+// is max(1.25x largest, what the KV chunks leave of compute + slack x KV chunk). The allocator seeds each borrowed
+// chunk with its own capacity, so the sizes may differ; anything that does not fit fails the reserve (caught, next
+// rung). Picks the fewest owned bytes, then the fewest chunks. Owned bytes stay within owned_budget (free - headroom).
+static inline llama_ub_loan_plan_t llama_ub_loan_plan_mixed(size_t bytes, size_t largest, size_t alignment,
+        const std::vector<size_t> & tails, size_t owned_budget, size_t max_chunks = 16, size_t slack = 2) {
+    llama_ub_loan_plan_t best;
+    best.mixed = true;
+    for (size_t t : tails) {
+        best.kv_bytes += t;
+    }
+    if (bytes == 0 || largest == 0 || tails.empty() || best.kv_bytes == 0 || max_chunks < 3) {
+        best.why = bytes == 0 || largest == 0 ? "empty compute graph" : "no unused KV tail";
+        return best;
+    }
+    const size_t big = llama_ub_align_up(largest + (largest >> 2), alignment);
+    size_t best_owned = SIZE_MAX;
+    bool any_kv = false;
+    for (size_t t : tails) {
+        for (size_t k = 1; k <= max_chunks; ++k) {
+            const size_t c = llama_ub_align_down(t / k, alignment);
+            if (c == 0) {
+                break;
+            }
+            size_t fit = 0;
+            for (size_t u : tails) {
+                fit += u / c;
+            }
+            const size_t need = bytes + slack * c;
+            // KV chunks: no more than the tails hold, the owned chunk covers >= big, and at most max_chunks - 1 chunks
+            // in all (the allocator seeds the last chunk slot as unbounded; keep it free so overflow reports cleanly)
+            const size_t want_kv = need > big ? (need - big + c - 1) / c : 0;
+            const size_t n_kv = std::min({ fit, max_chunks - 2, want_kv });
+            if (n_kv == 0) {
+                continue;
+            }
+            any_kv = true;
+            const size_t rest = need > n_kv * c ? need - n_kv * c : 0;
+            const size_t owned = std::max(big, llama_ub_align_up(rest, alignment));
+            if (owned > owned_budget) {
+                continue;
+            }
+            if (!best.ok || owned < best_owned || (owned == best_owned && n_kv + 1 < best.n_total)) {
+                best.ok = true;
+                best.chunk = c;
+                best.n_kv = n_kv;
+                best.n_owned = 1;
+                best.n_total = n_kv + 1;
+                best.owned_chunk = owned;
+                best.big = big;
+                best.need = need;
+                best_owned = owned;
+            }
+        }
+    }
+    if (!best.ok) {
+        best.why = !any_kv ? "no KV chunk needed or held" : "the owned chunk (1.25x largest tensor or the rest) is over the owned budget";
+    }
+    return best;
+}
+
+// After scratch_borrow gave `got` KV chunks: re-fit the owned part. Equal plan: the missing chunks become owned chunks of
+// the same size. Mixed plan: the one owned chunk grows by what the missing KV chunks would have held.
+// False when no KV chunk came back, the owned bytes exceed owned_budget, or the chunk limit is passed.
+static inline bool llama_ub_loan_regrade(llama_ub_loan_plan_t & p, size_t got, size_t alignment, size_t owned_budget,
+        size_t max_chunks = 16) {
+    if (!p.ok || got == 0) {
+        return false;
+    }
+    if (p.mixed) {
+        p.n_kv = std::min(got, p.n_kv);
+        const size_t rest = p.need > p.n_kv * p.chunk ? p.need - p.n_kv * p.chunk : 0;
+        p.owned_chunk = std::max(p.big, llama_ub_align_up(rest, alignment));
+        p.n_owned = 1;
+        p.n_total = p.n_kv + 1;
+    } else {
+        p.n_kv = std::min(got, p.n_total);
+        p.n_owned = p.n_total - p.n_kv;
+        p.owned_chunk = p.chunk;
+    }
+    return p.n_total <= max_chunks && p.n_owned * p.owned_chunk <= owned_budget;
 }
