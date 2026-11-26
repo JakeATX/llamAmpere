@@ -276,8 +276,10 @@ bool llama_context::elastic_kv_prepare(const llama_batch_ext & batch) {
         // fork (ING-S1c rev3, LLAMA_MOE_KVTAIL_TEST_FLOOR=1, default off, gate emulation only): every armed tail slot is
         // given back at the first KV step, as a KV that took the whole loan would; the cache is then at its floor with the
         // tail armed (the state LLAMA_MOE_KVTAIL_REGROW and the PLOAN keep path start from). The slots' VRAM stays free.
+        // rev4: once per refill: a loan taken again by REGROW (ink_loan_regrown, reset by the refill) is not dropped again,
+        // so its slots stay for the decode that reads them and its own give-back path runs.
         static const bool test_floor = [] { const char * e = getenv("LLAMA_MOE_KVTAIL_TEST_FLOOR"); return e && atoi(e) == 1; }();
-        if (test_floor && moe_cache && ink_loan_grown && !moe_cache->suspended() && moe_cache->kvtail_droppable() > 0) {
+        if (test_floor && moe_cache && ink_loan_grown && !ink_loan_regrown && !moe_cache->suspended() && moe_cache->kvtail_droppable() > 0) {
             const size_t size0 = moe_cache->size();
             synchronize(); // no graph in flight reads a slot that goes
             moe_cache->kvtail_drop(moe_cache->kvtail_droppable());
