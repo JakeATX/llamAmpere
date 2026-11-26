@@ -1083,7 +1083,9 @@ hcf_up_gate(
     }
 }
 
-// Q8_0 variant of hcf_up_gate (16 warps/CTA, 2 CTAs/SM, PRE=5 preloaded passes, f32 activations).
+// Q8_0 variant of hcf_up_gate (16 warps/CTA, 2 CTAs/SM, streamed weights, f32 activations).
+// Streaming W_up per 64-value pass and deferring x/wn loads to the epilogue avoids register spills
+// under the 64-reg launch-bounds cap while keeping 2 CTAs/SM (1 wave at n_embd=2560).
 template <int T, int Q = 0>
 static __global__ void __launch_bounds__(HCF_UP_WARPS*WARP_SIZE, 32/HCF_UP_WARPS)
 hcf_up_gate_q8(
@@ -1100,40 +1102,6 @@ hcf_up_gate_q8(
     const bool live = i < n_embd;
 
     constexpr int hc = 4;
-    const int s  = lane / 8;
-    const int l8 = lane % 8;
-    const int j  = s*n_embd + (live ? i : 0);
-
-    // 2 block_q8_0 (64 values) per pass; each of the 8 lanes owns 8 values strictly inside one block.
-    const block_q8_0 * rp = (const block_q8_0 *) (wu + (int64_t) j*su);
-    const int n_it = R/64;
-
-    uint2    wq[HCF_UP_PRE];
-    uint32_t wd_pk[(HCF_UP_PRE + 1)/2];
-#pragma unroll
-    for (int p = 0; p < (HCF_UP_PRE + 1)/2; ++p) {
-        wd_pk[p] = 0u;
-    }
-#pragma unroll
-    for (int it = 0; it < HCF_UP_PRE; ++it) {
-        if (live && it < n_it) {
-            const block_q8_0 * bp = rp + it*2 + (l8 >> 2);
-            const uint16_t dh = __half_as_ushort(bp->d);
-            wd_pk[it >> 1] |= ((uint32_t) dh) << (16*(it & 1));
-            const int q_off = (l8 & 3)*8;
-            wq[it].x = hcf_q8_load_u32(bp->qs + q_off + 0);
-            wq[it].y = hcf_q8_load_u32(bp->qs + q_off + 4);
-        } else {
-            wq[it] = make_uint2(0, 0);
-        }
-    }
-
-    float xn[T];
-    const float wnj = live ? wn[j] : 0.0f;
-#pragma unroll
-    for (int t = 0; t < T; ++t) {
-        xn[t] = live ? x[(int64_t) t*hc*n_embd + j] : 0.0f;
-    }
     __shared__ float r_s[HCF_MAX_T*hc];
     for (int idx = threadIdx.x; idx < T*R/4; idx += blockDim.x) {
         ((float4 *) act_s)[idx] = ((const float4 *) act)[idx];
@@ -1147,63 +1115,57 @@ hcf_up_gate_q8(
         return;
     }
 
+    const int s  = lane / 8;
+    const int l8 = lane % 8;
+    const int j  = s*n_embd + i;
+
+    // 2 block_q8_0 (64 values) per pass; each of the 8 lanes owns 8 values strictly inside one block.
+    const block_q8_0 * rp = (const block_q8_0 *) (wu + (int64_t) j*su) + (l8 >> 2);
+    const int q_off = (l8 & 3)*8;
+    const int n_it  = R/64;
+
     float g[T];
 #pragma unroll
     for (int t = 0; t < T; ++t) {
         g[t] = 0.0f;
     }
 
-#pragma unroll
-    for (int it = 0; it < HCF_UP_MAX_IT; ++it) {
-        if (it >= n_it) {
-            break;
-        }
-        const int u = it*8 + l8;
-        uint2 v;
-        float d;
-        if (it < HCF_UP_PRE) {
-            const int it_c = it < HCF_UP_PRE ? it : 0;
-            v = wq[it_c];
-            const uint16_t dh = (uint16_t) (wd_pk[it_c >> 1] >> (16*(it_c & 1)));
-            d = __half2float(__ushort_as_half(dh));
-        } else {
-            const block_q8_0 * bp = rp + it*2 + (l8 >> 2);
-            const int q_off = (l8 & 3)*8;
-            d   = __half2float(bp->d);
-            v.x = hcf_q8_load_u32(bp->qs + q_off + 0);
-            v.y = hcf_q8_load_u32(bp->qs + q_off + 4);
-        }
-        const float4 wlo = hcf_q8_unpack4(v.x, d);
-        const float4 whi = hcf_q8_unpack4(v.y, d);
+#pragma unroll 1
+    for (int it = 0; it < n_it; ++it) {
+        const block_q8_0 * bp = rp + it*2;
+        const float    d  = __half2float(bp->d);
+        const uint32_t q0 = hcf_q8_load_u32(bp->qs + q_off + 0);
+        const uint32_t q1 = hcf_q8_load_u32(bp->qs + q_off + 4);
+        const int      u  = it*8 + l8;
+
+        const float4 wlo = hcf_q8_unpack4(q0, d);
 #pragma unroll
         for (int t = 0; t < T; ++t) {
             const float4 a0 = ((const float4 *) (act_s + t*R))[2*u + 0];
-            float acc_t = g[t];
-            acc_t += wlo.x*a0.x + wlo.y*a0.y + wlo.z*a0.z + wlo.w*a0.w;
+            g[t] += wlo.x*a0.x + wlo.y*a0.y + wlo.z*a0.z + wlo.w*a0.w;
+        }
+
+        const float4 whi = hcf_q8_unpack4(q1, d);
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
             const float4 a1 = ((const float4 *) (act_s + t*R))[2*u + 1];
-            acc_t += whi.x*a1.x + whi.y*a1.y + whi.z*a1.z + whi.w*a1.w;
-            g[t] = acc_t;
+            g[t] += whi.x*a1.x + whi.y*a1.y + whi.z*a1.z + whi.w*a1.w;
         }
     }
 
-    float out[T];
+    const float wnj = wn[j];
 #pragma unroll
     for (int t = 0; t < T; ++t) {
         float gt = g[t];
         gt += __shfl_xor_sync(0xFFFFFFFF, gt, 4);
         gt += __shfl_xor_sync(0xFFFFFFFF, gt, 2);
         gt += __shfl_xor_sync(0xFFFFFFFF, gt, 1);
-        const float xnv = (xn[t]*r_s[t*hc + s])*wnj;
+        const float xnv = (x[(int64_t) t*hc*n_embd + j]*r_s[t*hc + s])*wnj;
         float v = xnv*(1.0f/(1.0f + expf(-gt)));
         v += __shfl_xor_sync(0xFFFFFFFF, v, 8);
         v += __shfl_xor_sync(0xFFFFFFFF, v, 16);
-        out[t] = v;
-    }
-
-#pragma unroll
-    for (int t = 0; t < T; ++t) {
         if (lane == t) {
-            dst[(int64_t) t*n_embd + i] = out_scale*out[t];
+            dst[(int64_t) t*n_embd + i] = out_scale*v;
         }
     }
 
