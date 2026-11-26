@@ -2,7 +2,8 @@
 // Included by fattn-i8qk.cu after i8qk_launch_attn (it uses that file's helpers, i8qk_smem and launch arguments).
 //
 // GGML_CUDA_FA_I8QK_PP: default ON (bit-identical, prefill +3.9% on the 24 GB gate); GGML_CUDA_FA_I8QK_PP=0 = kill switch
-// (the base kernel); =1 or unset = ping-pong kernel.
+// (the base kernel); =1 or unset = ping-pong kernel. Only the exact value "0" turns it off (house style, as
+// GGML_CUDA_FA_SPARSE_FIRST): an empty value, "false", "off" or "00" all leave the ping-pong kernel ON.
 //
 // Warps 0-3 (group 0, query rows 0-63) lead and warps 4-7 (group 1, rows 64-127) trail by about one softmax, so one
 // group's softmax runs under the other group's Q.K / P.V MMAs. K_j and V_j keep one shared buffer each and the groups
@@ -53,7 +54,7 @@ static __device__ __forceinline__ void i8qk_bar_arrive(const int id, const int n
 static bool ggml_cuda_fattn_i8qk_pp() {
     static const bool v = [] {
         const char * e = getenv("GGML_CUDA_FA_I8QK_PP");
-        return !(e != nullptr && e[0] == '0' && e[1] == '\0'); // default on; =0 turns it off
+        return !(e != nullptr && e[0] == '0' && e[1] == '\0'); // default on; only exact "0" turns it off (empty/false/off = on)
     }();
     return v;
 }
