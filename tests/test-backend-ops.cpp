@@ -24405,12 +24405,25 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(n_q, 24, 4, 13,  300, false, false, GGML_TYPE_TQ6_0, 128, true,
                                                                  GGML_TYPE_F32, 4, 4, 0, 0, 8));
     }
-    for (int64_t n_q : {9, 12, 16}) {
+    for (int64_t n_q : {8, 9, 12, 16}) {
         test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(n_q, 24, 4,  7,  300, false, false, GGML_TYPE_TQ6_0, 128, true,
                                                                  GGML_TYPE_F32, 4, 4, 0, 0, 7));
         test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(n_q, 24, 4,  7,  300, false, false, GGML_TYPE_TQ6_0, 128, true,
                                                                  GGML_TYPE_F32, 4, 4, 0, 0, 10));
     }
+    // [WIDEVERIFY W2] width 8 under GGML_SJKVARN_WIDE_VERIFY=1 GGML_SJKVARN_WIDE_VERIFY_MIN=8: rot=2 bit-exact
+    // (unfused wrapper vs WHT -> FA -> WHT), small/zero body strip counts for the 3-stage ring (0, 1, 2 groups),
+    // Q8_0 staging, paged multi-stream pool (ns=2), plus decline controls (width 7, turbo4 body, GQA 4).
+    test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(8, 24, 4, 13,  300, false, false, GGML_TYPE_TQ6_0, 128, true,  GGML_TYPE_F32, 4, 4, 2));
+    test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(8, 24, 4, 13,  300, true,  false, GGML_TYPE_TQ6_0, 128, true,  GGML_TYPE_F32, 4, 4, 2));
+    test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(8, 24, 4,  0,  300, false, false, GGML_TYPE_TQ6_0, 128, true,  GGML_TYPE_F32, 4, 4, 1));
+    test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(8, 24, 4,  1, 1024, false, false, GGML_TYPE_TQ6_0, 128, true,  GGML_TYPE_F32, 4, 4, 1));
+    test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(8, 24, 4,  2,  300, false, false, GGML_TYPE_TQ6_0, 128, true));
+    test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(8, 24, 4, 13,  300, false, false, GGML_TYPE_Q8_0,  128, true,  GGML_TYPE_F32, 4, 4, 1));
+    test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(8, 24, 4, 13,  400, false, false, GGML_TYPE_TQ6_0, 128, true,  GGML_TYPE_F32, 4, 4, 1, 2));
+    test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(7, 24, 4, 13,  300, false, false, GGML_TYPE_TQ6_0, 128, true,  GGML_TYPE_F32, 4, 4, 1));
+    test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(8, 24, 4,  7,  300, false, false, GGML_TYPE_TQ6_0, 128, true,  GGML_TYPE_TURBO4_0));
+    test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(8, 16, 4,  7,  300, false, false, GGML_TYPE_TQ6_0, 128, true));
     test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(12,  4, 4, 2, 200)); // GQA 1, 12 rows
     // V16 single-pass 4/4 verify coverage: partial-warp widths (9/10/12/15/16), multi-group bodies, Q8_0/TQ6_0 staging,
     // f16_sink off/on, rot=0/1/2, even GQA 2/4/8, and a 1-group body (small split count).

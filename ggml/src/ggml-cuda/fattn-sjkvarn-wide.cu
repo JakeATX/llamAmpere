@@ -1,6 +1,6 @@
-// Wide verify SJ-KVaRN 4/4 attention for 9..16 query rows (D=256, GQA=6, sm_80+).
-// Packs (query, head) pairs along MMA M (16 per M-tile, 4..6 M-tiles = 64..96 pairs) so one
-// loader warp streams each 16-token KV strip once into a 4-stage async smem ring.
+// Wide verify SJ-KVaRN 4/4 attention for 9..16 query rows (or 8..16 with GGML_SJKVARN_WIDE_VERIFY_MIN=8; D=256, GQA=6, sm_80+).
+// Packs (query, head) pairs along MMA M (16 per M-tile, 3..6 M-tiles = 48..96 pairs) so one
+// loader warp streams each 16-token KV strip once into an async smem ring.
 // Two compute warps per M-tile split D=256 into 128-channel halves (64 acc regs/thread).
 
 #include "fattn-sjkvarn-wide.cuh"
@@ -31,12 +31,15 @@ constexpr int NTC_HALF        = NTC / 2;                 // 8 channel tiles per 
 constexpr int NCOLS2          = 8;                       // launch_fattn head tile width
 constexpr int UNIT            = 128;                     // positions per sealed record
 constexpr int MIN_NQ          = 9;
+constexpr int MIN_NQ_W2       = 8;
 constexpr int MAX_NQ          = 16;
 constexpr int GQA_FIXED       = 6;
 constexpr int NH_FIXED        = 24;
 constexpr int HKV_FIXED       = 4;
 constexpr int WIDE_NSTAGE     = 4;
 constexpr int WIDE_LEAD       = 2;
+constexpr int WIDE_NSTAGE_W2  = 3;
+constexpr int WIDE_LEAD_W2    = 1;
 
 constexpr int STRIP_BYTES     = NTC * WARP_SIZE * 4;     // 2048 B per K or V strip
 constexpr int META_BYTES      = 96;                      // ktok, vscale, vzero: 16 halves each
@@ -58,7 +61,7 @@ constexpr int BAR_XCHG  = 1;
 constexpr int BAR_FULL  = 7;
 constexpr int BAR_EMPTY = BAR_FULL + WIDE_NSTAGE;
 static_assert(BAR_EMPTY + WIDE_NSTAGE <= 16, "named barriers must fit in 0..15");
-static_assert(WIDE_NSTAGE * STAGE_BYTES >= EXACT_BYTES, "ring must hold one exact K or V strip");
+static_assert(WIDE_NSTAGE_W2 * STAGE_BYTES >= EXACT_BYTES, "ring must hold one exact K or V strip");
 static_assert(STAGE_BYTES % 16 == 0 && RMETA_BYTES % 16 == 0, "smem sections must stay 16-byte aligned");
 
 static constexpr __host__ __device__ __forceinline__ size_t wide_shared_bytes(const int m_tiles, const int nstage) {
@@ -182,8 +185,8 @@ static __device__ __forceinline__ void store_out_pair(
 
 #endif // AMPERE_MMA_AVAILABLE && CP_ASYNC_AVAILABLE
 
-template <int M_TILES, int NSTAGE>
-__launch_bounds__(WARP_SIZE * (2 * M_TILES + 1), 1)
+template <int M_TILES, int NSTAGE, int LEAD = WIDE_LEAD, int MIN_CTAS = 1>
+__launch_bounds__(WARP_SIZE * (2 * M_TILES + 1), MIN_CTAS)
 static __global__ void flash_attn_ext_sj_kvarn_wide_verify(
         const char * __restrict__ Q,
         const char * __restrict__ K,
@@ -216,8 +219,8 @@ static __global__ void flash_attn_ext_sj_kvarn_wide_verify(
     constexpr int NCOMP  = 2 * M_TILES;
     constexpr int NWARPS = NCOMP + 1;
     constexpr int NTHR   = NWARPS * WARP_SIZE;
-    constexpr int LEAD   = WIDE_LEAD;
-    static_assert(NSTAGE == WIDE_NSTAGE && LEAD < NSTAGE, "bad ring parameters");
+    static_assert(NSTAGE >= WIDE_NSTAGE_W2 && NSTAGE <= WIDE_NSTAGE && LEAD >= 1 && LEAD < NSTAGE, "bad ring parameters");
+    static_assert(NSTAGE * STAGE_BYTES >= EXACT_BYTES && NSTAGE <= FLAG_BYTES / (int) sizeof(int), "bad ring sizing");
 
     extern __shared__ __align__(16) char smem[];
 
@@ -734,9 +737,27 @@ static bool wide_log_enabled() {
     return on;
 }
 
-template <int M_TILES>
+static int wide_min_nq() {
+    static const int v = []() -> int {
+        const char * e = getenv("GGML_SJKVARN_WIDE_VERIFY_MIN");
+        if (e == nullptr || *e == '\0') {
+            return MIN_NQ;
+        }
+        char * end = nullptr;
+        const long parsed = strtol(e, &end, 10);
+        if (end == e || *end != '\0' || parsed < MIN_NQ_W2 || parsed > MAX_NQ) {
+            GGML_LOG_WARN("GGML_SJKVARN_WIDE_VERIFY_MIN: invalid value \"%s\" (expected %d..%d); using default %d\n",
+                e, MIN_NQ_W2, MAX_NQ, MIN_NQ);
+            return MIN_NQ;
+        }
+        return (int) parsed;
+    }();
+    return v;
+}
+
+template <int M_TILES, int NSTAGE = WIDE_NSTAGE, int LEAD = WIDE_LEAD, int MIN_CTAS = 1>
 static fattn_kernel_t wide_kernel() {
-    fattn_kernel_t kernel = flash_attn_ext_sj_kvarn_wide_verify<M_TILES, WIDE_NSTAGE>;
+    fattn_kernel_t kernel = flash_attn_ext_sj_kvarn_wide_verify<M_TILES, NSTAGE, LEAD, MIN_CTAS>;
     const int id = ggml_cuda_get_device();
     static bool initialized[GGML_CUDA_MAX_DEVICES] = {false};
     if (!initialized[id]) {
@@ -748,7 +769,7 @@ static fattn_kernel_t wide_kernel() {
     return kernel;
 }
 
-template <int M_TILES>
+template <int M_TILES, int NSTAGE = WIDE_NSTAGE, int LEAD = WIDE_LEAD, int MIN_CTAS = 1>
 static int wide_ctas_per_sm() {
     const int id = ggml_cuda_get_device();
     static std::atomic<int> cached[GGML_CUDA_MAX_DEVICES];
@@ -757,10 +778,10 @@ static int wide_ctas_per_sm() {
         if (v != 0) { return v - 1; }
     }
     constexpr int NWARPS = 2 * M_TILES + 1;
-    const size_t shared  = wide_shared_bytes(M_TILES, WIDE_NSTAGE);
+    const size_t shared  = wide_shared_bytes(M_TILES, NSTAGE);
     int blocks = 0;
     if (shared <= ggml_cuda_info().devices[id].smpbo) {
-        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, wide_kernel<M_TILES>(), WARP_SIZE * NWARPS, shared));
+        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, wide_kernel<M_TILES, NSTAGE, LEAD, MIN_CTAS>(), WARP_SIZE * NWARPS, shared));
     }
     if (id >= 0 && id < GGML_CUDA_MAX_DEVICES) {
         cached[id].store(blocks + 1, std::memory_order_relaxed);
@@ -777,12 +798,12 @@ static int wide_choose_parallel_blocks(const ggml_tensor * dst, const int ctas_p
     return std::min(std::max(1, blocks_per_wave / ntiles_dst), ntiles_KV);
 }
 
-template <int M_TILES>
+template <int M_TILES, int NSTAGE = WIDE_NSTAGE, int LEAD = WIDE_LEAD, int MIN_CTAS = 1>
 static void wide_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     constexpr int NWARPS  = 2 * M_TILES + 1;
-    fattn_kernel_t kernel = wide_kernel<M_TILES>();
-    const size_t shared   = wide_shared_bytes(M_TILES, WIDE_NSTAGE);
-    const int ctas        = wide_ctas_per_sm<M_TILES>();
+    fattn_kernel_t kernel = wide_kernel<M_TILES, NSTAGE, LEAD, MIN_CTAS>();
+    const size_t shared   = wide_shared_bytes(M_TILES, NSTAGE);
+    const int ctas        = wide_ctas_per_sm<M_TILES, NSTAGE, LEAD, MIN_CTAS>();
     GGML_ASSERT(ctas > 0);
     const int pb          = wide_choose_parallel_blocks(dst, ctas);
     const int n_q         = (int) dst->src[0]->ne[1];
@@ -794,7 +815,7 @@ static void wide_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         cudaFuncAttributes attr;
         CUDA_CHECK(cudaFuncGetAttributes(&attr, reinterpret_cast<const void *>(kernel)));
         GGML_LOG_WARN("GGML_SJKVARN_WIDE_VERIFY=1: wide verify on (%d rows) [M_tiles=%d warps=%d ctas=%d regs=%d local=%zuB smem=%zuB nstage=%d pb=%d n_kv=%d]\n",
-            n_q, M_TILES, NWARPS, ctas, attr.numRegs, attr.localSizeBytes, shared, WIDE_NSTAGE, pb, n_kv);
+            n_q, M_TILES, NWARPS, ctas, attr.numRegs, attr.localSizeBytes, shared, NSTAGE, pb, n_kv);
     }
 
     launch_fattn<D, MAX_NQ, NCOLS2>(
@@ -817,9 +838,6 @@ bool ggml_cuda_flash_attn_ext_sj_kvarn_wide_verify_applies(const ggml_tensor * d
         return false;
     }
     if (ggml_get_op_params_i32(dst, 5) != ((4 << 8) | 4) || ggml_get_op_params_i32(dst, 7) != GGML_TYPE_F32) {
-        return false;
-    }
-    if (ggml_cuda_fattn_sj_kvarn_rot(dst)) {
         return false;
     }
     if (ggml_flash_attn_ext_get_lsa_block(dst) > 0 || ggml_get_op_params_i32(dst, 4) > 0 ||
@@ -851,7 +869,11 @@ bool ggml_cuda_flash_attn_ext_sj_kvarn_wide_verify_applies(const ggml_tensor * d
         return false;
     }
     const int64_t n_q = Q->ne[1];
-    if (n_q < MIN_NQ || n_q > MAX_NQ) {
+    if (n_q < wide_min_nq() || n_q > MAX_NQ) {
+        return false;
+    }
+    // Widths >= 9 arrive pre-unfused from fattn.cu; width 8 arrives with rot set (rot_in_kernel matches <= 8) and is wrapped in wide_verify_run.
+    if (ggml_cuda_fattn_sj_kvarn_rot(dst) && n_q >= MIN_NQ) {
         return false;
     }
     if (Q->ne[0] != D || K->ne[0] != D || V->ne[0] != D ||
@@ -897,7 +919,8 @@ bool ggml_cuda_flash_attn_ext_sj_kvarn_wide_verify_applies(const ggml_tensor * d
         return false;
     }
     const int m_tiles = (GQA_FIXED * (int) n_q + 15) / 16;
-    return wide_shared_bytes(m_tiles, WIDE_NSTAGE) <= ggml_cuda_info().devices[dev].smpbo;
+    const int nstage  = m_tiles == 3 ? WIDE_NSTAGE_W2 : WIDE_NSTAGE;
+    return wide_shared_bytes(m_tiles, nstage) <= ggml_cuda_info().devices[dev].smpbo;
 #endif
 }
 
@@ -907,9 +930,14 @@ void ggml_cuda_flash_attn_ext_sj_kvarn_wide_verify_run(ggml_backend_cuda_context
     GGML_ABORT("wide verify SJ-KVaRN is CUDA Ampere+ only");
 #else
     using namespace fattn_sj_kvarn_wide;
+    if (ggml_cuda_fattn_sj_kvarn_rot(dst)) {
+        ggml_cuda_flash_attn_ext_sj_kvarn_rot_unfused(ctx, dst, ggml_cuda_flash_attn_ext_sj_kvarn_wide_verify_run);
+        return;
+    }
     const int n_q     = (int) dst->src[0]->ne[1];
     const int m_tiles = (GQA_FIXED * n_q + 15) / 16;
     switch (m_tiles) {
+        case 3:  wide_launch<3, WIDE_NSTAGE_W2, WIDE_LEAD_W2, 2>(ctx, dst); break;
         case 4:  wide_launch<4>(ctx, dst); break;
         case 5:  wide_launch<5>(ctx, dst); break;
         default: wide_launch<6>(ctx, dst); break;
