@@ -8035,7 +8035,8 @@ static bool ggml_cuda_conv_ring_match_at(const ggml_cgraph * cgraph, int conv_id
     const bool x_transposed = xnew->nb[1] == sizeof(float) && xnew->nb[0] == ch * sizeof(float) &&
                               xnew->nb[2] == n_t * ch * sizeof(float);
     // [CONVRING4U] the strided past (see ggml_cuda_conv_ring_mu_enabled)
-    const bool keep_strided = ggml_cuda_conv_ring_mu_enabled() && n_s > 1 && keep->nb[1] % sizeof(float) == 0 &&
+    const bool keep_strided = ggml_cuda_conv_ring_mu_enabled() && n_s > 1 && keep->nb[0] == sizeof(float) &&
+                              keep->nb[1] % sizeof(float) == 0 &&
                               keep->nb[2] % sizeof(float) == 0 && keep->nb[1] >= (size_t) n_keep * sizeof(float) &&
                               keep->nb[2] >= (size_t) ch * keep->nb[1];
     if ((!ggml_is_contiguous(keep) && !keep_strided) || (!ggml_is_contiguous(xnew) && !x_transposed) ||
