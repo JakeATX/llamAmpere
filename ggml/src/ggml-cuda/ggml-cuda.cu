@@ -93,6 +93,7 @@ static void ggml_cuda_q8p_to_blocks(const ggml_tensor * t) {
 #include "ggml-cuda/fuse-routert.cuh"
 #include "ggml-cuda/fuse-kvconv.cuh"
 #include "ggml-cuda/fuse-kvstore.cuh"
+#include "ggml-cuda/fattn-sjkvarn-wide.cuh"
 #include "ggml-cuda/inksituq.cuh"
 #include "ggml-cuda/nvfp4mt.cuh"
 #include "ggml-cuda/nk-nvfp4-tc.cuh"
@@ -14801,12 +14802,117 @@ static int ggml_cuda_try_fuse_kvconv(ggml_backend_cuda_context * ctx, ggml_cgrap
 
 // fused KVSTORE launches (process-wide; test-backend-ops reads them as "ink_kvstore")
 static std::atomic<int64_t> g_fuse_kvstore_count{0};
+// fused WIDE_VERIFY_APPEND launches (process-wide; test-backend-ops reads them as "wide_verify_append")
+static std::atomic<int64_t> g_fuse_wide_verify_append_count{0};
 
 // [FUSE KVSTORE] (fuse-kvstore.cuh, GGML_CUDA_FUSE_KVSTORE=1, default off): TURBO_WHT(Q, group 256), then the K and V
 // SET_ROWS into the SJ-KVaRN TQ6_0 cache (256-point write rotation) with only views between, in one launch; the rotated
-// Q stays an output
+// Q stays an output.
+// [WIDEVERIFY W5] (fattn-sjkvarn-wide.cuh, GGML_SJKVARN_WIDE_VERIFY_APPEND=1 with GGML_SJKVARN_WIDE_VERIFY=1, default off):
+// the K and V SET_ROWS (256-point write rotation) plus views and an eligible rotated wide-verify FLASH_ATTN_EXT fold the
+// KV writes into W3's Q-rotation prologue launch (bit-exact to set_rows_sj_kvarn_rot + wide_verify_run).
 static int ggml_cuda_try_fuse_kvstore(ggml_backend_cuda_context * ctx, ggml_cgraph * cgraph, int i) {
-    ggml_tensor * wht = cgraph->nodes[i];
+    ggml_tensor * first = cgraph->nodes[i];
+    if (first->op == GGML_OP_SET_ROWS) {
+        if (!ggml_cuda_flash_attn_ext_sj_kvarn_wide_verify_append_enabled()) {
+            return 0;
+        }
+        ggml_tensor * st[2] = { first, nullptr };
+        ggml_tensor * fa    = nullptr;
+        for (int j = i + 1; j < cgraph->n_nodes && j < i + 32; ++j) {
+            ggml_tensor * t = cgraph->nodes[j];
+            if (st[1] == nullptr && t->op == GGML_OP_SET_ROWS) {
+                st[1] = t;
+            } else if (st[1] != nullptr && t->op == GGML_OP_FLASH_ATTN_EXT) {
+                fa = t;
+                break;
+            } else if (!ggml_cuda_is_view_or_noop(t)) {
+                break;
+            }
+        }
+        if (st[1] == nullptr || fa == nullptr) {
+            return 0;
+        }
+        for (int k = 0; k < 2; ++k) {
+            if (!ggml_cuda_kvstore_store_ok(st[k]) || !(st[k]->flags & GGML_TENSOR_FLAG_COMPUTE) ||
+                    ggml_cuda_kv_stream_runtime_from_tensor(st[k]) != nullptr) {
+                return 0;
+            }
+        }
+        if (!(fa->flags & GGML_TENSOR_FLAG_COMPUTE) || st[0]->src[1]->type != st[1]->src[1]->type) {
+            return 0;
+        }
+        const int device = ctx ? ctx->device : -1;
+        if (!ggml_cuda_flash_attn_ext_sj_kvarn_wide_verify_append_applies(fa, device, ctx == nullptr)) {
+            return 0;
+        }
+        if (ggml_cuda_kv_stream_runtime_from_tensor(fa->src[1]) != nullptr ||
+                ggml_cuda_kv_stream_runtime_from_tensor(fa->src[2]) != nullptr) {
+            return 0;
+        }
+        const ggml_tensor * bk0 = ink_base(st[0]);
+        const ggml_tensor * bk1 = ink_base(st[1]);
+        const ggml_tensor * fk  = ink_base(fa->src[1]);
+        const ggml_tensor * fv  = ink_base(fa->src[2]);
+        if (bk0 == bk1 || fk == fv) {
+            return 0;
+        }
+        ggml_tensor * sk = nullptr;
+        ggml_tensor * sv = nullptr;
+        if (bk0 == fk && bk1 == fv) {
+            sk = st[0];
+            sv = st[1];
+        } else if (bk0 == fv && bk1 == fk) {
+            sk = st[1];
+            sv = st[0];
+        } else {
+            return 0;
+        }
+        const int64_t n_q    = fa->src[0]->ne[1];
+        const int64_t kv_dim = fa->src[1]->ne[0] * fa->src[1]->ne[2];
+        if (sk->ne[0] != kv_dim || sv->ne[0] != kv_dim ||
+                sk->ne[2] != 1 || sk->ne[3] != 1 || sv->ne[2] != 1 || sv->ne[3] != 1 ||
+                sk->src[0]->ne[0] != kv_dim || sv->src[0]->ne[0] != kv_dim ||
+                sk->src[0]->ne[1] != n_q || sv->src[0]->ne[1] != n_q ||
+                sk->src[0]->ne[2] != 1 || sk->src[0]->ne[3] != 1 ||
+                sv->src[0]->ne[2] != 1 || sv->src[0]->ne[3] != 1) {
+            return 0;
+        }
+        ggml_tensor * set[3]        = { st[0], st[1], fa };
+        const ggml_tensor * outs[3] = { st[0], st[1], fa };
+        const int last = dspark_run_check(cgraph, i, set, 3, fa, outs, 3);
+        if (last < 0) {
+            return 0;
+        }
+        if (ink_overlap(sk, sv) || ink_overlap(fa, sk) || ink_overlap(fa, sv)) {
+            return 0;
+        }
+        const ggml_tensor * fa_reads[6] = { fa->src[0], fa->src[1], fa->src[2], fa->src[3], fa->src[5], fa->src[6] };
+        for (const ggml_tensor * r : fa_reads) {
+            if (r && ink_overlap(fa, r)) {
+                return 0;
+            }
+        }
+        const ggml_tensor * st_reads[8] = {
+            fa->src[0], fa->src[3], fa->src[5], fa->src[6],
+            sk->src[0], sk->src[1], sv->src[0], sv->src[1],
+        };
+        for (const ggml_tensor * r : st_reads) {
+            if (r && (ink_overlap(sk, r) || ink_overlap(sv, r))) {
+                return 0;
+            }
+        }
+        if (!ctx) {
+            return last - i;
+        }
+        if (!ggml_cuda_flash_attn_ext_sj_kvarn_wide_verify_run_append(*ctx, fa, sk, sv)) {
+            return 0;
+        }
+        ++g_fuse_wide_verify_append_count;
+        return last - i;
+    }
+
+    ggml_tensor * wht = first;
     if (!ggml_cuda_fuse_kvstore_on() || wht->op != GGML_OP_TURBO_WHT || !ggml_cuda_kvstore_wht_ok(wht)) {
         return 0;
     }
@@ -19581,6 +19687,9 @@ int64_t ggml_backend_cuda_fusion_count(ggml_backend_t backend, const char * name
     }
     if (strcmp(name, "ink_kvstore") == 0) {
         return g_fuse_kvstore_count.load();
+    }
+    if (strcmp(name, "wide_verify_append") == 0) {
+        return g_fuse_wide_verify_append_count.load();
     }
     return -1;
 }

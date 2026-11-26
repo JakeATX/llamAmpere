@@ -12,7 +12,10 @@
 #include "fattn-sjkvarn-stream.cuh"
 #include "qsa-resident-clock.cuh"
 #include "mma.cuh"
+#include "fuse-kvstore.cuh"
+#include "ggml-inkrel.h"
 #include "ggml-inksj.h"
+#include "ggml-inksjd128.h"
 
 #include <algorithm>
 #include <atomic>
@@ -925,6 +928,38 @@ static bool wide_pv16_enabled() {
     return on;
 }
 
+static bool wide_append_enabled() {
+    static const bool on = wide_enabled() && wide_env_bool("GGML_SJKVARN_WIDE_VERIFY_APPEND", false);
+    return on;
+}
+
+static bool wide_fused_rot_separate() {
+    static const bool sep = wide_env_bool("GGML_SJKVARN_FUSED_ROT_SEPARATE", false);
+    return sep;
+}
+
+static bool wide_rowsplit_enabled() {
+    static const bool v = [] {
+        const char * e = getenv("GGML_SJKVARN_ROWSPLIT");
+        if (e == nullptr || *e == '\0') {
+            return true;
+        }
+        if (strcmp(e, "0") == 0) {
+            return false;
+        }
+        char buf[8] = {};
+        for (size_t k = 0; k < 7 && e[k] != '\0'; ++k) {
+            char c = e[k];
+            if (c >= 'A' && c <= 'Z') {
+                c = (char) (c - 'A' + 'a');
+            }
+            buf[k] = c;
+        }
+        return !(strcmp(buf, "off") == 0 || strcmp(buf, "false") == 0 || strcmp(buf, "no") == 0);
+    }();
+    return v;
+}
+
 static int wide_min_nq() {
     static const int v = []() -> int {
         const char * e = getenv("GGML_SJKVARN_WIDE_VERIFY_MIN");
@@ -1026,16 +1061,44 @@ static void wide_dispatch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     }
 }
 
-} // namespace fattn_sj_kvarn_wide
+static bool wide_mask_is_packed(const ggml_tensor * dst) {
+    return dst->src[3] != nullptr && dst->src[3]->type == GGML_TYPE_I32;
+}
 
-#endif // !GGML_USE_HIP && !GGML_USE_MUSA && FLASH_ATTN_AVAILABLE
+static int64_t wide_mask_packed_width(const ggml_tensor * mask) {
+    const ggml_tensor * src = mask->view_src ? mask->view_src : mask;
+    const int64_t n = src->type == GGML_TYPE_I32 ? src->op_params[0] : 0;
+    return n > 0 && n <= mask->ne[0]*32 ? n : mask->ne[0]*32;
+}
 
-bool ggml_cuda_flash_attn_ext_sj_kvarn_wide_verify_applies(const ggml_tensor * dst) {
-#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA) || !defined(FLASH_ATTN_AVAILABLE)
-    GGML_UNUSED(dst);
-    return false;
-#else
-    using namespace fattn_sj_kvarn_wide;
+static void wide_mask_f16_desc(const ggml_tensor * mask, ggml_tensor & m2) {
+    m2 = *mask;
+    m2.type      = GGML_TYPE_F16;
+    m2.ne[0]     = wide_mask_packed_width(mask);
+    m2.nb[0]     = sizeof(half);
+    m2.nb[1]     = m2.nb[0]*m2.ne[0];
+    m2.nb[2]     = m2.nb[1]*m2.ne[1];
+    m2.nb[3]     = m2.nb[2]*m2.ne[2];
+    m2.view_src  = nullptr;
+    m2.view_offs = 0;
+    m2.data      = nullptr;
+}
+
+static __global__ void k_wide_mask_expand(
+        const char * src, half * dst, const int64_t ne0, const int64_t ne1, const int64_t ne2,
+        const size_t nb1, const size_t nb2, const size_t nb3) {
+    const int64_t i0 = int64_t(blockIdx.x)*blockDim.x + threadIdx.x;
+    if (i0 >= ne0) {
+        return;
+    }
+    const int64_t i1 = blockIdx.y;
+    const int64_t i2 = blockIdx.z % ne2;
+    const int64_t i3 = blockIdx.z / ne2;
+    const uint32_t w = ((const uint32_t *) (src + i1*nb1 + i2*nb2 + i3*nb3))[i0 >> 5];
+    dst[((i3*ne2 + i2)*ne1 + i1)*ne0 + i0] = ((w >> (i0 & 31)) & 1u) ? __float2half(0.0f) : __float2half(-INFINITY);
+}
+
+static bool wide_verify_applies_impl(const ggml_tensor * dst, const int device, const bool plan_mode) {
     if (!wide_enabled() || dst == nullptr || dst->src[5] == nullptr || dst->src[6] == nullptr) {
         return false;
     }
@@ -1101,10 +1164,9 @@ bool ggml_cuda_flash_attn_ext_sj_kvarn_wide_verify_applies(const ggml_tensor * d
     if (n_kv_pad <= 0 || n_kv_pad % FATTN_KQ_STRIDE != 0 || mask->ne[0] < n_kv_pad) {
         return false;
     }
-    if (((uintptr_t) mask->data) % 16 != 0 || mask->nb[1] % 16 != 0 ||
-            mask->nb[1] / sizeof(half) > (size_t) (INT32_MAX / MAX_NQ) ||
-            ((uintptr_t) Q->data) % 8 != 0 || Q->nb[1] % 16 != 0 || Q->nb[2] % 8 != 0 ||
-            ((uintptr_t) dst->data) % 8 != 0) {
+    if ((!plan_mode && (((uintptr_t) mask->data) % 16 != 0 || ((uintptr_t) Q->data) % 8 != 0 || ((uintptr_t) dst->data) % 8 != 0)) ||
+            mask->nb[1] % 16 != 0 || mask->nb[1] / sizeof(half) > (size_t) (INT32_MAX / MAX_NQ) ||
+            Q->nb[1] % 16 != 0 || Q->nb[2] % 8 != 0) {
         return false;
     }
     float max_bias = 0.0f, logit_softcap = 0.0f;
@@ -1113,8 +1175,11 @@ bool ggml_cuda_flash_attn_ext_sj_kvarn_wide_verify_applies(const ggml_tensor * d
     if (max_bias != 0.0f || logit_softcap != 0.0f) {
         return false;
     }
+    if (plan_mode) {
+        return true;
+    }
 
-    const int dev = ggml_cuda_get_device();
+    const int dev = device >= 0 ? device : ggml_cuda_get_device();
     const int cc  = ggml_cuda_info().devices[dev].cc;
     if (!ampere_mma_available(cc) || !cp_async_available(cc)) {
         return false;
@@ -1122,6 +1187,18 @@ bool ggml_cuda_flash_attn_ext_sj_kvarn_wide_verify_applies(const ggml_tensor * d
     const int m_tiles = (GQA_FIXED * (int) n_q + 15) / 16;
     const int nstage  = m_tiles == 3 ? WIDE_NSTAGE_W2 : WIDE_NSTAGE;
     return wide_shared_bytes(m_tiles, nstage) <= ggml_cuda_info().devices[dev].smpbo;
+}
+
+} // namespace fattn_sj_kvarn_wide
+
+#endif // !GGML_USE_HIP && !GGML_USE_MUSA && FLASH_ATTN_AVAILABLE
+
+bool ggml_cuda_flash_attn_ext_sj_kvarn_wide_verify_applies(const ggml_tensor * dst) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA) || !defined(FLASH_ATTN_AVAILABLE)
+    GGML_UNUSED(dst);
+    return false;
+#else
+    return fattn_sj_kvarn_wide::wide_verify_applies_impl(dst, ggml_cuda_get_device(), false);
 #endif
 }
 
@@ -1151,5 +1228,108 @@ void ggml_cuda_flash_attn_ext_sj_kvarn_wide_verify_run(ggml_backend_cuda_context
     } else {
         wide_dispatch<false, false>(ctx, dst);
     }
+#endif
+}
+
+bool ggml_cuda_flash_attn_ext_sj_kvarn_wide_verify_append_enabled() {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA) || !defined(FLASH_ATTN_AVAILABLE)
+    return false;
+#else
+    return fattn_sj_kvarn_wide::wide_append_enabled();
+#endif
+}
+
+bool ggml_cuda_flash_attn_ext_sj_kvarn_wide_verify_append_applies(const ggml_tensor * dst, const int device, const bool plan_mode) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA) || !defined(FLASH_ATTN_AVAILABLE)
+    GGML_UNUSED_VARS(dst, device, plan_mode);
+    return false;
+#else
+    using namespace fattn_sj_kvarn_wide;
+    if (!wide_append_enabled() || wide_fused_rot_separate() || dst == nullptr || dst->op != GGML_OP_FLASH_ATTN_EXT) {
+        return false;
+    }
+    if (ggml_flash_attn_ext_is_inkrel(dst) || ggml_flash_attn_ext_is_inksj(dst) ||
+            dst->op_params[GGML_INK_SJ_D128_PARAM] == GGML_INK_SJ_D128_MAGIC) {
+        return false;
+    }
+    if (!ggml_cuda_fattn_sj_kvarn_rot(dst)) {
+        return false;
+    }
+    if (dst->src[1] == nullptr || dst->src[2] == nullptr ||
+            dst->src[1]->type != GGML_TYPE_TQ6_0 || dst->src[2]->type != GGML_TYPE_TQ6_0) {
+        return false;
+    }
+    if (wide_mask_is_packed(dst)) {
+        const ggml_tensor * mask = dst->src[3];
+        if (dst->src[0] == nullptr || (dst->src[0]->ne[1] > 8 && !wide_rowsplit_enabled())) {
+            return false;
+        }
+        const int32_t n_kv_pad = ggml_get_op_params_i32(dst, 6);
+        if (mask->nb[0] != sizeof(int32_t) || (mask->nb[1] & 3) != 0 ||
+                (!plan_mode && (((uintptr_t) mask->data) & 3) != 0) ||
+                mask->ne[1] > 65535 || mask->ne[2] != 1 || mask->ne[3] != 1 ||
+                n_kv_pad <= 0 || mask->ne[0]*32 < n_kv_pad) {
+            return false;
+        }
+        ggml_tensor m16;
+        wide_mask_f16_desc(mask, m16);
+        ggml_tensor d16 = *dst;
+        d16.src[3] = &m16;
+        return wide_verify_applies_impl(&d16, device, plan_mode);
+    }
+    return wide_verify_applies_impl(dst, device, plan_mode);
+#endif
+}
+
+bool ggml_cuda_flash_attn_ext_sj_kvarn_wide_verify_run_append(
+        ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * sk, ggml_tensor * sv) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA) || !defined(FLASH_ATTN_AVAILABLE)
+    GGML_UNUSED_VARS(ctx, dst, sk, sv);
+    return false;
+#else
+    using namespace fattn_sj_kvarn_wide;
+    ggml_cuda_set_device(ctx.device);
+
+    const ggml_tensor * Q = dst->src[0];
+    ggml_cuda_pool_alloc<float> q_rot(ctx.pool(), ggml_nelements(Q));
+    ggml_tensor q2;
+    if (!ggml_cuda_kvstore_wide_q_launch(ctx, Q, q_rot.ptr, &q2, sk, sv)) {
+        return false;
+    }
+
+    ggml_tensor d2 = *dst;
+    d2.src[0] = &q2;
+
+    const bool packed_mask = wide_mask_is_packed(dst);
+    ggml_cuda_pool_alloc<half> mask_f16(ctx.pool());
+    ggml_tensor m2;
+    if (packed_mask) {
+        const ggml_tensor * mask = dst->src[3];
+        wide_mask_f16_desc(mask, m2);
+        GGML_ASSERT(m2.ne[1] <= 65535 && m2.ne[2]*m2.ne[3] <= 65535);
+        mask_f16.alloc(ggml_nelements(&m2));
+        m2.data = mask_f16.ptr;
+        const dim3 blocks((unsigned) ((m2.ne[0] + 255) / 256), (unsigned) m2.ne[1], (unsigned) (m2.ne[2]*m2.ne[3]));
+        k_wide_mask_expand<<<blocks, 256, 0, ctx.stream()>>>((const char *) mask->data, mask_f16.ptr,
+            m2.ne[0], m2.ne[1], m2.ne[2], mask->nb[1], mask->nb[2], mask->nb[3]);
+        CUDA_CHECK(cudaGetLastError());
+        d2.src[3] = &m2;
+    }
+
+    const int n_q = (int) Q->ne[1];
+    static std::atomic<uint32_t> logged_app{0};
+    const uint32_t bit = 1u << (n_q & 31);
+    if (!(logged_app.fetch_or(bit) & bit) || wide_log_enabled()) {
+        GGML_LOG_WARN("GGML_SJKVARN_WIDE_VERIFY_APPEND=1: fused KV append + Q rot on (%d rows) [i64=%d sink_k=%d sink_v=%d packed_mask=%d]\n",
+            n_q, (int) (sk->src[1]->type == GGML_TYPE_I64),
+            ggml_get_op_params_i32(sk, 2), ggml_get_op_params_i32(sv, 2), (int) packed_mask);
+    }
+
+    if (wide_pv16_enabled()) {
+        wide_dispatch<true, true>(ctx, &d2);
+    } else {
+        wide_dispatch<true, false>(ctx, &d2);
+    }
+    return true;
 #endif
 }

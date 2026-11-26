@@ -23,3 +23,9 @@ bool ggml_cuda_kvstore_store_ok(const ggml_tensor * st);
 
 // wht, sk and sv passed the checks above; sk and sv use the same index type. false (launches nothing): too many blocks
 bool ggml_cuda_kvstore_launch(ggml_backend_cuda_context & ctx, ggml_tensor * wht, ggml_tensor * sk, ggml_tensor * sv);
+
+// [WIDEVERIFY W5] merged prologue: K and V SET_ROWS (256-point write rotation, TQ6_0 + optional f16 sink mirror) plus
+// strided Q H256/16 rotation into contiguous q_rot (same butterfly as ggml_cuda_sj_kvarn_rot256_q_pass), in one launch.
+// Sets *q2 to a contiguous copy of Q pointing at q_rot. Returns false (launches nothing) on grid overflow or unsupported target.
+bool ggml_cuda_kvstore_wide_q_launch(ggml_backend_cuda_context & ctx, const ggml_tensor * Q, float * q_rot, ggml_tensor * q2,
+        ggml_tensor * sk, ggml_tensor * sv);
