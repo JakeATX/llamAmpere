@@ -419,14 +419,14 @@ llama_model_qwen4exp::graph::build_hc_mix(
 
     // [HCFUSED] LLAMA_HC_FUSED (default on 2026-10-22: verify -3.5..-5.4%/round on 3 trios, KLD inside ub4 noise; 0 = off): at 1..8 tokens run the whole mix as two ops, ggml_dsv4_hc_down (norm folded
     // into one split-K pass over W_down and W_inject, then silu and the 2*sigmoid scatter weights) and ggml_dsv4_hc_up
-    // (W_up, sigmoid gate and the mean over the streams). Only plain BF16 matmuls on xn / lo qualify (no LoRA, Hadamard
-    // fold, scale tensor or precision policy). The activations stay f32 where the unfused small-batch mul_mat_f rounds
-    // them to BF16, so the output moves by rounding only. The unfused nodes above are left unreferenced.
+    // (W_up, sigmoid gate and the mean over the streams). Only plain BF16 or Q8_0 matmuls on xn / lo qualify (no LoRA, Hadamard
+    // fold, scale tensor or precision policy). The activations stay f32 throughout. The unfused nodes above are left unreferenced.
     // The merged [w_down | w_inject] weight (upstream converter) is not fused: it takes the unfused path.
     if (lo_mm != nullptr) {
         static const bool hc_fused = [] { const char * e = getenv("LLAMA_HC_FUSED"); return !e || atoi(e) != 0; }();
-        const auto plain_bf16 = [](const ggml_tensor * t, const ggml_tensor * w, const ggml_tensor * src) {
-            if (t->op != GGML_OP_MUL_MAT || t->src[0] != w || t->src[1] != src || w->type != GGML_TYPE_BF16 ||
+        const auto plain_hc_mm = [](const ggml_tensor * t, const ggml_tensor * w, const ggml_tensor * src) {
+            if (t->op != GGML_OP_MUL_MAT || t->src[0] != w || t->src[1] != src ||
+                    (w->type != GGML_TYPE_BF16 && w->type != GGML_TYPE_Q8_0) ||
                     t->src[2] != nullptr || t->src[3] != nullptr) {
                 return false;
             }
@@ -443,10 +443,10 @@ llama_model_qwen4exp::graph::build_hc_mix(
         bool ok = hc_fused && !hc_fused_blocked && nt >= 1 && nt <= 8 && hc == 4 && n_embd % 512 == 0 && R % 64 == 0 &&
             x->type == GGML_TYPE_F32 && ggml_is_contiguous(x) && x->ne[0] == n_embd && x->ne[1] == hc &&
             w_norm->type == GGML_TYPE_F32 && ggml_is_contiguous(w_norm) && ggml_nelements(w_norm) == hc_dim &&
-            plain_bf16(lo_mm, w_down, xn) && plain_bf16(gate, w_up, lo);
+            plain_hc_mm(lo_mm, w_down, xn) && plain_hc_mm(gate, w_up, lo);
         if (ok && w_inject) {
             ggml_tensor * inj_mm = build_lora_mm(w_inject, xn);
-            ok = plain_bf16(inj_mm, w_inject, xn);
+            ok = plain_hc_mm(inj_mm, w_inject, xn) && w_inject->type == w_down->type;
         }
         if (ok) {
             ggml_tensor * x3 = ggml_reshape_3d(ctx0, x, n_embd, hc, nt);

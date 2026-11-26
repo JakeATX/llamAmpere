@@ -7772,7 +7772,7 @@ struct ggml_tensor * ggml_dsv4_hc_down(
         float                 inj_scale) {
     GGML_ASSERT(x->type == GGML_TYPE_F32);
     GGML_ASSERT(w_norm->type == GGML_TYPE_F32);
-    GGML_ASSERT(w_down->type == GGML_TYPE_BF16);
+    GGML_ASSERT(w_down->type == GGML_TYPE_BF16 || w_down->type == GGML_TYPE_Q8_0);
 
     const int64_t n_embd = x->ne[0];
     const int64_t hc     = x->ne[1];
@@ -7784,13 +7784,15 @@ struct ggml_tensor * ggml_dsv4_hc_down(
     GGML_ASSERT(w_norm->ne[0] == n_embd && w_norm->ne[1] == hc && w_norm->ne[2] == 1 && w_norm->ne[3] == 1);
     GGML_ASSERT(ggml_is_contiguous(w_norm));
     GGML_ASSERT(w_down->ne[0] == hc*n_embd && w_down->ne[2] == 1 && w_down->ne[3] == 1);
-    GGML_ASSERT(w_down->nb[0] == ggml_type_size(GGML_TYPE_BF16));
+    GGML_ASSERT(w_down->ne[0] % ggml_blck_size(w_down->type) == 0);
+    GGML_ASSERT(w_down->nb[0] == ggml_type_size(w_down->type));
 
     int32_t hc_inj = 0;
     if (w_inject) {
-        GGML_ASSERT(w_inject->type == GGML_TYPE_BF16);
+        GGML_ASSERT(w_inject->type == GGML_TYPE_BF16 || w_inject->type == GGML_TYPE_Q8_0);
         GGML_ASSERT(w_inject->ne[0] == hc*n_embd && w_inject->ne[1] == hc && w_inject->ne[2] == 1 && w_inject->ne[3] == 1);
-        GGML_ASSERT(w_inject->nb[0] == ggml_type_size(GGML_TYPE_BF16));
+        GGML_ASSERT(w_inject->ne[0] % ggml_blck_size(w_inject->type) == 0);
+        GGML_ASSERT(w_inject->nb[0] == ggml_type_size(w_inject->type));
         hc_inj = (int32_t) hc;
     }
 
@@ -7820,7 +7822,7 @@ struct ggml_tensor * ggml_dsv4_hc_up(
     GGML_ASSERT(x->type == GGML_TYPE_F32);
     GGML_ASSERT(w_norm->type == GGML_TYPE_F32);
     GGML_ASSERT(down->type == GGML_TYPE_F32 && down->op == GGML_OP_DSV4_HC_DOWN);
-    GGML_ASSERT(w_up->type == GGML_TYPE_BF16);
+    GGML_ASSERT(w_up->type == GGML_TYPE_BF16 || w_up->type == GGML_TYPE_Q8_0);
 
     const int64_t n_embd = x->ne[0];
     const int64_t hc     = x->ne[1];
@@ -7833,7 +7835,8 @@ struct ggml_tensor * ggml_dsv4_hc_up(
     GGML_ASSERT(down->src[0] == x && down->src[1] == w_norm);
     GGML_ASSERT(down->ne[0] == (R + hc_inj + hc)*T);
     GGML_ASSERT(w_up->ne[1] == hc*n_embd && w_up->ne[2] == 1 && w_up->ne[3] == 1);
-    GGML_ASSERT(w_up->nb[0] == ggml_type_size(GGML_TYPE_BF16));
+    GGML_ASSERT(w_up->ne[0] % ggml_blck_size(w_up->type) == 0);
+    GGML_ASSERT(w_up->nb[0] == ggml_type_size(w_up->type));
 
     struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, T);
 
