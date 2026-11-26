@@ -2594,6 +2594,20 @@ ggml_tensor * llm_graph_context::build_head_hotword(
         }
         return logits;
     }
+    // a LoRA adapter on the head: the hot rows would overwrite its delta for those K tokens, so the file head (with the
+    // adapter) is kept for every token while such an adapter is applied
+    if (loras != nullptr && model.output != nullptr) {
+        for (const auto & lora : *loras) {
+            if (lora.first->get_weight(model.output) != nullptr) {
+                static bool warned_lora = false;
+                if (!warned_lora) {
+                    warned_lora = true;
+                    LLAMA_LOG_WARN("%s: LLAMA_HEAD_HOTWORD: a LoRA adapter changes the output head, hot rows not applied\n", __func__);
+                }
+                return logits;
+            }
+        }
+    }
     const int64_t n_vocab = logits->ne[0];
     const int64_t n_tok   = logits->ne[1];
     ggml_tensor * hot = ggml_mul_mat(ctx0, w, embd); // [K, n_tok]
