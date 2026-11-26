@@ -380,6 +380,10 @@ static bool test_offset_math_exhaustive() {
         for (uint32_t s = 0; s < 4; ++s) {
             v_in[s].resize(n_ch * 8);
             for (float & v : v_in[s]) v = rnd(-2.0f, 2.0f);
+        }
+        // seqs 1..3 share seq 0's cell 0 (copy_seq): step them first, so each reads the shared base state before
+        // seq 0 writes its own step into cell 0
+        for (uint32_t s = 4; s-- > 0;) {
             cache.step_seq(s, s, 8, v_in[s]);
         }
 

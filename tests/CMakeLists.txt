@@ -410,6 +410,17 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         FIXTURES_REQUIRED generate-models
     )
 
+    llama_build(test-inkling2-conv-span-model.cpp)
+    add_dependencies(test-inkling2-conv-span-model test-llama-archs) # the generate-models fixture runs it
+    llama_test(
+        test-inkling2-conv-span-model
+        LABEL main
+        ARGS -m "${MODEL_DIR}/inkling2-moe.gguf" -ngl 0
+    )
+    set_tests_properties(test-inkling2-conv-span-model PROPERTIES
+        FIXTURES_REQUIRED generate-models
+    )
+
     llama_test(
         test-recurrent-state-rollback
         NAME test-recurrent-state-rollback-nemotron-h
