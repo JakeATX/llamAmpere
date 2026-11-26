@@ -2575,6 +2575,36 @@ ggml_tensor * llm_graph_context::build_rope_indexer(ggml_tensor * cur, ggml_tens
     return rp.n_rot > 0 && rp.n_offs > 0 ? ggml_rope_set_offset(res, rp.n_offs) : res;
 }
 
+ggml_tensor * llm_graph_context::build_head_hotword(
+          ggml_tensor * logits,
+          ggml_tensor * embd) const {
+    ggml_tensor * w   = model.output_hot;
+    ggml_tensor * ids = model.output_hot_ids;
+    if (w == nullptr || ids == nullptr || logits == nullptr || embd == nullptr) {
+        return logits;
+    }
+    if (logits->type != GGML_TYPE_F32 || !ggml_is_contiguous(logits) || logits->ne[2] != 1 || logits->ne[3] != 1 ||
+            logits->ne[0] <= model.output_hot_max || embd->ne[0] != w->ne[0] || embd->ne[1] != logits->ne[1] ||
+            embd->ne[2] != 1 || embd->ne[3] != 1) {
+        static bool warned = false;
+        if (!warned) {
+            warned = true;
+            LLAMA_LOG_WARN("%s: LLAMA_HEAD_HOTWORD: logits [%lld, %lld] do not fit the hot rows, file head only\n",
+                    __func__, (long long) logits->ne[0], (long long) logits->ne[1]);
+        }
+        return logits;
+    }
+    const int64_t n_vocab = logits->ne[0];
+    const int64_t n_tok   = logits->ne[1];
+    ggml_tensor * hot = ggml_mul_mat(ctx0, w, embd); // [K, n_tok]
+    ggml_mul_mat_set_prec(hot, GGML_PREC_F32);
+    cb(hot, "result_output_hot", -1);
+    // one logit per row: [1, n_vocab, n_tok] destination, [1, K, n_tok] source, ids [K, 1] broadcast over tokens
+    ggml_tensor * dst = ggml_set_rows(ctx0, ggml_reshape_3d(ctx0, logits, 1, n_vocab, n_tok),
+            ggml_reshape_3d(ctx0, hot, 1, w->ne[1], n_tok), ids);
+    return ggml_reshape_2d(ctx0, dst, n_vocab, n_tok);
+}
+
 ggml_tensor * llm_graph_context::build_lora_mm(
           ggml_tensor * w,
           ggml_tensor * cur,

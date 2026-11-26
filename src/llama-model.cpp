@@ -2554,6 +2554,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     load_tensors_hadamard();
+    load_head_hotword();
 
     register_moe_bank();
 

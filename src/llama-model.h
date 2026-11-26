@@ -856,6 +856,12 @@ struct llama_model {
     // NVFP4 per-tensor scale2, input_scale for LM head
     struct ggml_tensor * output_s    = nullptr;
 
+    // HOTWORD-ROWS (LLAMA_HEAD_HOTWORD=<side file>, llama-hotword.cpp): Q8_0 head rows of frequent tokens [n_embd, K] and
+    // their token ids [K, 1] (I32, ascending); the graph writes these K logits over the file head's (build_head_hotword)
+    struct ggml_tensor * output_hot     = nullptr;
+    struct ggml_tensor * output_hot_ids = nullptr;
+    int32_t              output_hot_max = -1; // largest hot token id
+
     // EXL3 (exllamav3 trellis) weights: per-weight .suh [K] / .svh [N] f32 side vectors and the shared 128-block
     // Hadamard (exl3_had128.weight). Applied around the mul_mat in llm_graph_context::build_lora_mm:
     //   y = svh * H128( W_trellis . H128( suh * x ) )
@@ -1122,6 +1128,7 @@ struct llama_model {
 
     void pin_borrowed_host_tensor(ggml_tensor * tensor) const;
     void register_moe_bank();
+    void load_head_hotword(); // HOTWORD-ROWS: LLAMA_HEAD_HOTWORD side file (no-op when unset)
     size_t drop_moe_bank_host_copies(); // arena bytes released
 
     virtual void load_stats  (llama_model_loader & ml) = 0;
