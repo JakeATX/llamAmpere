@@ -65,7 +65,10 @@ def parse_tiers(spec: str, n_vocab: int, head_type: str) -> list[tuple[str, int]
         elif not n:
             sys.exit("--tiers: every tier but the last needs :N")
         else:
-            rows = int(float(n) * n_vocab) if "." in n else int(n)
+            try:
+                rows = int(n)
+            except ValueError:
+                rows = int(float(n) * n_vocab)   # a fraction: 0.25, 1e-1, ...
         if rows <= 0 or used + rows > n_vocab:
             sys.exit(f"--tiers: tier {i} has {rows} rows ({used} of {n_vocab} already used)")
         out.append((name, rows))

@@ -3,7 +3,10 @@
 //     (1, 2 and 3 tiers; 1 and 5 tokens);
 //  2. mixed tier types (Q8_0 / Q4_0 / Q4_0 rows requantized from f32): every logit matches its own row's dot product;
 //  3. the drafter view (llama_head_tiers_logits_padded): a padded single head [n_vocab + pad rows] vs tiers of its real
-//     rows: same shape, the real columns bit for bit, the padded columns 0.
+//     rows: same shape, the real columns bit for bit, the padded columns 0;
+//  4. the draft vocabulary shortlist over tiers (llama_head_tiers_gather_rows): same-type tiers give the single head's
+//     shortlist rows byte for byte (compact type = the head's type); mixed Q8_0/Q4_0 tiers give a Q8_0 compact head with
+//     the hot rows copied and the cold rows requantized; a bad id or map entry is refused.
 
 #include "ggml.h"
 #include "ggml-cpu.h"
@@ -164,6 +167,56 @@ int main() {
             CHECK(bad == 0 && pad_nz == 0, "drafter view %s %d token(s): %d rows differ, %d padded logits not 0",
                   ggml_type_name(type), n_tok, bad, pad_nz);
             printf("drafter view %-5s tokens=%d: %s\n", ggml_type_name(type), n_tok, bad == 0 && pad_nz == 0 ? "bit-exact, pad 0" : "DIFF");
+            ggml_free(ctx);
+        }
+    }
+
+    // 4. shortlist rows from the tiers
+    {
+        std::vector<int32_t> ids;
+        for (int v = 0; v < n_vocab; v += 3) ids.push_back((v * 7919) % n_vocab);   // a scattered shortlist, both tiers
+        const int64_t n_sel = (int64_t) ids.size();
+        for (int mixed = 0; mixed <= 1; ++mixed) {
+            ggml_init_params ip = { 64u << 20, nullptr, false };
+            ggml_context * ctx = ggml_init(ip);
+            ggml_tensor * head = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, n_embd, n_vocab);
+            ggml_quantize_chunk(GGML_TYPE_Q8_0, w.data(), head->data, 0, n_vocab, n_embd, nullptr);
+            ggml_tensor * tiers[3] = { copy_rows(ctx, head, order, 0, 96),
+                                       mixed ? quant_rows(ctx, GGML_TYPE_Q4_0, w, order, 96, 400) : copy_rows(ctx, head, order, 96, 400),
+                                       mixed ? quant_rows(ctx, GGML_TYPE_Q4_0, w, order, 400, n_vocab) : copy_rows(ctx, head, order, 400, n_vocab) };
+            ggml_type types[3]; int64_t rows_t[3];
+            for (int t = 0; t < 3; ++t) { types[t] = tiers[t]->type; rows_t[t] = tiers[t]->ne[1]; }
+            const ggml_type ct = llama_head_tiers_compact_type(types, 3);
+            CHECK(ct == GGML_TYPE_Q8_0, "compact type %s", ggml_type_name(ct));
+            const size_t rs = ggml_row_size(ct, n_embd);
+            std::vector<uint8_t> got((size_t) n_sel * rs);
+            auto get_row = [&](int t, int64_t r, void * out) { memcpy(out, (const char *) tiers[t]->data + r * tiers[t]->nb[1], tiers[t]->nb[1]); };
+            const bool ok = llama_head_tiers_gather_rows(types, rows_t, 3, inv.data(), n_vocab, ids.data(), n_sel, n_embd, ct, got.data(), get_row);
+            CHECK(ok, "gather refused");
+            int bad = 0;
+            std::vector<float> f(n_embd);
+            std::vector<uint8_t> want(rs);
+            for (int64_t i = 0; i < n_sel && ok; ++i) {
+                const int r = inv[ids[i]];
+                const int t = r < 96 ? 0 : r < 400 ? 1 : 2;
+                if (!mixed || t == 0) {
+                    memcpy(want.data(), (const char *) head->data + (size_t) ids[i] * head->nb[1], rs);   // the single head's row
+                } else {
+                    const int64_t lr = r - (t == 1 ? 96 : 400);
+                    ggml_get_type_traits(GGML_TYPE_Q4_0)->to_float((const char *) tiers[t]->data + lr * tiers[t]->nb[1], f.data(), n_embd);
+                    ggml_quantize_chunk(GGML_TYPE_Q8_0, f.data(), want.data(), 0, 1, n_embd, nullptr);
+                }
+                bad += memcmp(want.data(), got.data() + (size_t) i * rs, rs) != 0;
+            }
+            CHECK(bad == 0, "shortlist %s: %d of %lld rows differ", mixed ? "mixed" : "same-type", bad, (long long) n_sel);
+            printf("shortlist %s tiers: %lld rows %s\n", mixed ? "Q8_0/Q4_0/Q4_0" : "Q8_0 x3", (long long) n_sel,
+                   bad == 0 ? (mixed ? "hot copied, cold requantized" : "byte-exact vs single head") : "DIFF");
+            // refusals: an id past the vocabulary, a map entry past the tier rows
+            std::vector<int32_t> badid = { 0, (int32_t) n_vocab };
+            CHECK(!llama_head_tiers_gather_rows(types, rows_t, 3, inv.data(), n_vocab, badid.data(), 2, n_embd, ct, got.data(), get_row), "bad id accepted");
+            std::vector<int32_t> badmap(inv);
+            badmap[ids[0]] = (int32_t) n_vocab;
+            CHECK(!llama_head_tiers_gather_rows(types, rows_t, 3, badmap.data(), n_vocab, ids.data(), 1, n_embd, ct, got.data(), get_row), "bad map accepted");
             ggml_free(ctx);
         }
     }

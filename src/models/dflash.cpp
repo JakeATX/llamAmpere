@@ -2838,7 +2838,9 @@ llama_model_dflash::graph_inkling2::graph_inkling2(const llm_graph_params & para
         auto * reg = ggml_backend_dev_backend_reg(dev);
         return reg != nullptr && std::strcmp(ggml_backend_reg_name(reg), "CUDA") == 0;
     };
-    const bool has_compact = target->output != nullptr && draft_vocab_compact != nullptr && draft_vocab_compact_src == target->output &&
+    // [HEADTIERS] a tiered target's compact shortlist head is keyed on its first tier (llama_context::init_draft_vocab)
+    ggml_tensor * target_head = target->output ? target->output : target->output_tier[0];
+    const bool has_compact = draft_vocab_compact != nullptr && draft_vocab_compact_src == target_head &&
             tensor_on_cuda(draft_vocab_compact);
     const bool target_head_direct = !has_compact && tensor_on_cuda(target->output) &&
             ggml_is_quantized(target->output->type) &&
@@ -2864,7 +2866,7 @@ llama_model_dflash::graph_inkling2::graph_inkling2(const llm_graph_params & para
         const int64_t n_sel   = draft_vocab_ids->ne[0];
         const int64_t n_out_b = cur_base->ne[1];
         if (has_compact) {
-            base = build_draft_vocab_compact(target->output, target->output_s, cur_base);
+            base = build_draft_vocab_compact(target_head, target->output_s, cur_base);
         } else {
             ggml_tensor * rows = ggml_reshape_3d(ctx0, target->output, target->output->ne[0], 1, target->output->ne[1]);
             if (n_out_b >= 1 && n_out_b <= 8 && ggml_is_contiguous(cur_base)) {

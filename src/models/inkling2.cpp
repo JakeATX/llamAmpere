@@ -6,6 +6,25 @@
 #include <cstdlib>
 #include <cstring>
 
+// [HEADTIERS] every map entry must name a row of the tiers (the graph's GET_ROWS does not check)
+void llama_model_inkling2::load_arch_data_post() {
+    if (output_tier_map == nullptr || output_tier_map->buffer == nullptr) {
+        return;
+    }
+    int64_t n_rows = 0;
+    for (const ggml_tensor * t : output_tier) {
+        n_rows += t ? t->ne[1] : 0;
+    }
+    std::vector<int32_t> m(ggml_nelements(output_tier_map));
+    ggml_backend_tensor_get(output_tier_map, m.data(), 0, m.size() * sizeof(int32_t));
+    for (size_t i = 0; i < m.size(); ++i) {
+        if (m[i] < 0 || m[i] >= n_rows) {
+            throw std::runtime_error("inkling2: output_tier_map[" + std::to_string(i) + "] = " + std::to_string(m[i]) +
+                    " is outside the " + std::to_string(n_rows) + " tier rows");
+        }
+    }
+}
+
 void llama_model_inkling2::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
     ml.get_key(LLM_KV_ATTENTION_QK_CLIP,           hparams.f_qk_clip);
@@ -750,6 +769,12 @@ void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vec
     // [HEADTIERS] tiered head: the logits come out in vocabulary order over the real tokens only (no trim needed)
     if (model.output_tier[0] != nullptr) {
         const int n_tiers = model.output_tier[2] ? 3 : model.output_tier[1] ? 2 : 1;
+        // a LoRA (refused at adapter load) or a Hadamard rotation keyed on a tier would be silently dropped here
+        for (int t = 0; t < n_tiers; ++t) {
+            if (hadamard_rotations != nullptr && hadamard_rotations->count(model.output_tier[t])) {
+                GGML_ABORT("inkling2: a Hadamard rotation on the frequency-tiered output head is not supported");
+            }
+        }
         cur = llama_head_tiers_logits(ctx0, model.output_tier, n_tiers, model.output_tier_map, cur);
         if (hparams.f_final_logit_softcapping != 0.0f) {
             const float cap = hparams.f_final_logit_softcapping;
