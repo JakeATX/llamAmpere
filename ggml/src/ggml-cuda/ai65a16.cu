@@ -442,7 +442,7 @@ static __device__ __forceinline__ void ai65nl_half_dot(
 }
 
 template <int WARPS, int T, int LUT_MODE>
-static __global__ void __launch_bounds__(WARPS * 32) k_ai65nl_a16_dense(
+static __global__ void __launch_bounds__(WARPS * 32, (T >= 5) ? 1 : 2) k_ai65nl_a16_dense(
         const uint8_t * __restrict__ W,
         const float   * __restrict__ Xrot,
         float         * __restrict__ Y,
@@ -1172,7 +1172,7 @@ static __host__ __device__ constexpr int ai65nl_t1_minb() {
 
 // Dense T=1 Full-Slab kernel (SLABS=1/2 for M=4096..32767; SLABS=4 for huge M >= 32768 e.g. lm_head).
 template <int KW, int RB, int SLABS, int LUT_MODE>
-static __global__ void __launch_bounds__(KW * 32, ai65nl_t1_minb<KW>()) k_ai65nl_t1_dense_full(
+static __global__ void __launch_bounds__(KW * 32, (LUT_MODE == 1 && SLABS >= 2 && KW == 4) ? 6 : ai65nl_t1_minb<KW>()) k_ai65nl_t1_dense_full(
         const uint8_t * __restrict__ W,
         const float   * __restrict__ X,
         float         * __restrict__ Y,

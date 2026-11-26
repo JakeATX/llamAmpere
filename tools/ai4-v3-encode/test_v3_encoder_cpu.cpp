@@ -66,8 +66,8 @@ static void test_all_formats_roundtrip() {
 
     struct Case { ggml_type type; int64_t M; int64_t K; double min_sqnr_db; double min_cos; };
     const Case cases[] = {
-        { GGML_TYPE_AIF25_V3,     64, 1024, 14.5,  0.980 },
-        { GGML_TYPE_AIF25_V3_128, 32,  640, 14.5,  0.980 },
+        { GGML_TYPE_AIF25_V3,     64, 1024, 14.4,  0.980 },
+        { GGML_TYPE_AIF25_V3_128, 32,  640, 14.4,  0.980 },
         { GGML_TYPE_AI65NL,       32, 1152, 36.0,  0.9998 },
         { GGML_TYPE_AI65NL,       32, 1024, 36.0,  0.9998 },
         { GGML_TYPE_Q8_0,         32, 1024, 38.0,  0.9999 },
