@@ -789,6 +789,8 @@ private:
     // ub_loan_end); owned_budget = 0 keeps the base loan. *why gets the decline reason (log only).
     std::vector<ggml_backend_buffer_ptr> ub_loan_owned;
     uint32_t ub_warn_first = 0, ub_warn_rows = 0; // last "-ub not honored" warning (one line per change)
+    bool ub_cap_logged = false;           // UBSTEP: "prompt ubatch capped" logged once per context
+    size_t ub_loan_log_key[4] = {0, 0, 0, 0}; // UBSTEP: last engaged-loan shape (WARN on change)
     bool ub_loan_begin(uint32_t rows, uint32_t n_tokens, size_t gpu, size_t bytes, ggml_cgraph * gf,
             size_t owned_budget = 0, const char ** why = nullptr);
     bool ub_loan_begin_fine(uint32_t rows, llama_kv_cache * cache, ggml_backend_t backend, ggml_backend_buffer_type_t buft,

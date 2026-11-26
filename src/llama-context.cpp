@@ -7228,9 +7228,8 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
         // fork (UBSTEP): with the fine ladder, prompt rows stay at or under the largest KLD-proven size
         // (LLAMA_UB_STEP_FINE_MAX, default 1536); flag off: no cap
         if (prompt && llama_ub_step_fine_on() && rows > llama_ub_fine_max()) {
-            static bool cap_logged = false;
-            if (!cap_logged) {
-                cap_logged = true;
+            if (!ub_cap_logged) {
+                ub_cap_logged = true;
                 LLAMA_LOG_WARN("%s: [UBSTEP] prompt ubatch capped at %u rows (-ub %u; LLAMA_UB_STEP_FINE_MAX=<rows> overrides)\n",
                         __func__, llama_ub_fine_max(), cparams.n_ubatch);
             }
@@ -8178,6 +8177,8 @@ uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_to
             (!mtp_scratch_clients.empty() || mtp_scratch_active) ? "an MTP KV scratch user" :
             "the batch-1 KV scratch is in use";
     size_t first_need_mib = 0;          // need at the -ub rung (log only)
+    // log only: the user's -ub (the fine cap may have lowered `first` below it)
+    const uint32_t ub_shown = step_fine && cparams.n_ubatch > first ? cparams.n_ubatch : first;
     const char * last_why = nullptr;    // last loan decline (log only)
     // gf_res_reserve was sized for the last reserve (512 rows at boot); several arches budget nodes per row.
     gf_res_reserve.reset(new llm_graph_result(graph_max_nodes(rows)));
@@ -8230,7 +8231,7 @@ uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_to
                     ub_warn_first = first;
                     ub_warn_rows = rows;
                     LLAMA_LOG_WARN("%s: -ub %u not honored: prompt ubatch %u rows (%u rows need %zu MiB incl. headroom, "
-                            "free %zu MiB; last KV loan decline: %s%s)\n", __func__, first, rows, first, first_need_mib, free_mib,
+                            "free %zu MiB; last KV loan decline: %s%s)\n", __func__, ub_shown, rows, first, first_need_mib, free_mib,
                             last_why ? last_why : "none",
                             step_fine ? "" : "; LLAMA_UB_STEP_FINE=1 tries finer rungs and a topped-up loan");
                 }
@@ -8246,7 +8247,7 @@ uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_to
                 ub_warn_first = first;
                 ub_warn_rows = floor;
                 LLAMA_LOG_WARN("%s: -ub %u not honored: prompt ubatch %u rows (floor; %u rows need %zu MiB incl. headroom, "
-                        "free %zu MiB; last KV loan decline: %s)\n", __func__, first, floor, first, first_need_mib, free_mib,
+                        "free %zu MiB; last KV loan decline: %s)\n", __func__, ub_shown, floor, first, first_need_mib, free_mib,
                         last_why ? last_why : "none");
             }
             return floor;
@@ -8264,7 +8265,7 @@ uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_to
             if (rows != first && (ub_warn_first != first || ub_warn_rows != rows)) { // log only
                 ub_warn_first = first; ub_warn_rows = rows;
                 LLAMA_LOG_WARN("%s: -ub %u not honored: prompt ubatch %u rows in the KV loan (%u rows need %zu MiB incl. headroom, free %zu MiB; last decline: %s)\n",
-                        __func__, first, rows, first, first_need_mib, free_mib, last_why ? last_why : "none");
+                        __func__, ub_shown, rows, first, first_need_mib, free_mib, last_why ? last_why : "none");
             }
             return rows;
         }
@@ -8305,7 +8306,22 @@ bool llama_context::ub_loan_begin(uint32_t rows, uint32_t n_tokens, size_t gpu, 
     const uint64_t guard64 = (uint64_t) n_tokens + 8ull * std::max(rows, cparams.n_batch);
     const uint32_t guard = (uint32_t) std::min<uint64_t>(guard64, UINT32_MAX - 1024);
     if (llama_ub_step_fine_on()) {
-        return ub_loan_begin_fine(rows, cache, backend, buft, bytes, largest, guard, owned_budget, why);
+        // UBSTEP: the mixed plan's owned chunk holds every tensor the KV chunks cannot. Inputs/leaves are not graph
+        // nodes, but GPU consumers get a copy in this compute buffer (e.g. the KQ mask at depth), so size from them too.
+        size_t largest_all = largest;
+        for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+            auto * node = ggml_graph_node(gf, i);
+            if (ggml_backend_sched_get_tensor_backend(sched.get(), node) != backend) {
+                continue;
+            }
+            for (int k = 0; k < GGML_MAX_SRC; ++k) {
+                const ggml_tensor * src = node->src[k];
+                if (src && !src->view_src && !src->data && (src->op == GGML_OP_NONE || (src->flags & GGML_TENSOR_FLAG_INPUT))) {
+                    largest_all = std::max(largest_all, ggml_backend_buft_get_alloc_size(buft, src));
+                }
+            }
+        }
+        return ub_loan_begin_fine(rows, cache, backend, buft, bytes, largest_all, guard, owned_budget, why);
     }
     // Fewest, largest chunks first (inputs and leaves are not in the node scan; big chunks leave room to pack),
     // then smaller ones while the per-layer KV tails cannot hold a chunk; at most 16 views.
@@ -8445,7 +8461,7 @@ bool llama_context::ub_loan_begin_fine(uint32_t rows, llama_kv_cache * cache, gg
     ub_loan_active = true;
     sched_need_reserve = true;
     // log: WARN (visible without -v) when the loan shape changes, INFO otherwise; the gate greps "[UBSTEP] KV loan"
-    static thread_local size_t last_key[4] = { 0, 0, 0, 0 };
+    size_t * last_key = ub_loan_log_key;
     const bool changed = last_key[0] != rows || last_key[1] != n_kv || last_key[2] != n_owned || last_key[3] != plan.owned_chunk;
     last_key[0] = rows; last_key[1] = n_kv; last_key[2] = n_owned; last_key[3] = plan.owned_chunk;
     llama_log_internal(changed ? GGML_LOG_LEVEL_WARN : GGML_LOG_LEVEL_INFO, "%s: [UBSTEP] KV loan engaged: prompt ubatch %u rows: compute %.2f MiB, "
