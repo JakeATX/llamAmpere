@@ -1,6 +1,7 @@
 // [INK200 T1] SM 8.0+ (Ampere RTX 3090/Ti) SpecDecode (M = 2..32) grouped MoE expert kernels.
 // Standalone translation unit for fast incremental builds and clean SASS auditing.
 #include "ai4-exp-turbo.cuh"
+#include "ai4-exp-dgroup.cuh"
 #include "ai4-kern.cuh"
 
 #include <algorithm>
@@ -47,18 +48,20 @@ static int turbo_max_n() {
     return v;
 }
 
-// [MOEGROUP] GGML_CUDA_AI4_EXP_TURBO_GROUP_SMALL=1 (default 0 = off): verify widths 2..8 with n_pairs <= 64 take the grouped
-// path (one block per touched expert and token tile: each touched expert's weights are read once per visit for all its
-// rows) instead of exp_turbo_direct_s8 (one block per (row, expert) pair: an expert routed by r rows is read r times).
-// Same int8 products; the float sum over the split-K warps may be ordered differently (rounding only, KLD gate). The
-// gate's MOE_DISTINCT stage (GGML_CUDA_MOE_DISTINCT_STATS) says how many reads this saves at each width.
-static bool turbo_group_small() {
-    static const bool v = [] {
-        const bool on = env_int("GGML_CUDA_AI4_EXP_TURBO_GROUP_SMALL", 0) != 0;
-        if (on) {
+// [MOEGROUP] GGML_CUDA_AI4_EXP_TURBO_GROUP_SMALL=0|1|2 (default 0 = off):
+//   0: exp_turbo_direct_s8 (default)
+//   1: regime-2 exp_turbo_grouped_s8 (BN=8 + ids_helper)
+//   2: exp_turbo_dgroup_s8 (2D direct-grouped Split-K with whole-row PERM decode, bit-identical to direct_s8)
+static int turbo_group_small() {
+    static const int v = [] {
+        const int raw  = env_int("GGML_CUDA_AI4_EXP_TURBO_GROUP_SMALL", 0);
+        const int mode = (raw == 2) ? 2 : (raw != 0 ? 1 : 0);
+        if (mode == 1) {
             GGML_LOG_INFO("%s: [MOEGROUP] verify widths 2..8 use the grouped expert kernel (one read per touched expert)\n", __func__);
+        } else if (mode == 2) {
+            GGML_LOG_INFO("%s: [MOEGROUP] verify widths 2..8 use exp_turbo_dgroup_s8 (direct-grouped, bit-exact)\n", __func__);
         }
-        return on;
+        return mode;
     }();
     return v;
 }
@@ -783,7 +786,8 @@ bool ggml_cuda_ai4_exp_turbo_try(
     const int64_t n_pairs = (int64_t) n_used * n_tok;
 
     // Regime 1: M = 2..8 AND n_pairs <= 64 -> ZERO ids_helper direct-grouped Split-K!
-    if (n_tok <= 8 && n_pairs <= 64 && !ai4_exp_turbo::turbo_group_small()) {
+    const int group_small = ai4_exp_turbo::turbo_group_small();
+    if (n_tok <= 8 && n_pairs <= 64 && group_small != 1) {
         ai4k::idmap idm{};
         idm.nb02            = src0->nb[2];
         idm.direct_ids      = (const char *) ids->data;
@@ -793,6 +797,12 @@ bool ggml_cuda_ai4_exp_turbo_try(
         idm.direct_ne11     = ne11;
         idm.direct_n_expert = n_expert;
         idm.direct_zero     = !has_y_into;
+
+        if (group_small == 2) {
+            ggml_cuda_ai4_exp_dgroup_dispatch(
+                    t, xsh, ai4_exp_turbo::turbo_direct_cfg(), W, xq, xs, y_out, M, K, n_used, n_tok, idm, stream);
+            return true;
+        }
 
         if (t == GGML_TYPE_AIT4_U) {
             if (xsh) ai4_exp_turbo::dispatch_direct_lay<ai4k::LAY_AIT4_U, 1>(W, xq, xs, y_out, M, K, n_used, n_tok, idm, stream);

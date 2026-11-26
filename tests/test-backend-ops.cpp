@@ -10352,6 +10352,129 @@ struct test_mul_mat_id_ai4 : public test_mul_mat_id {
     }
 };
 
+// [MOEGROUP] targeted verify-width (n = 2..8, n_pairs <= 64) MUL_MAT_ID matrix for exp_turbo_dgroup_s8
+// (GGML_CUDA_AI4_EXP_TURBO_GROUP_SMALL=2): covers AIT4_U / AIT3_U / AIT2_U, contiguous and strided ids,
+// ne11 = 1 / n_used / intermediate divisor, multi-leader duplicates (>8 repeats across the 32-route ballot
+// word boundary), skipped ids (-1 and >= n_expert, including an all-skipped token), and edge K (nk < WARPS).
+// Run with GGML_TEST_SEED=1 GGML_TEST_DUMP_HASH=1 to verify bit-identity between GROUP_SMALL=0 and =2.
+struct test_mul_mat_id_moegroup : public test_mul_mat_id_ai4 {
+    const int  ne11_ov;     // 0 = use b ? 1 : n_used; else explicit ne11 dividing n_used
+    const bool contig_ids;  // true = contiguous [n_used, n] ids; false = strided view of [n_mats, n]
+    const int  dup_mode;    // 0 = overlapping routes, 1 = heavy >8 repeats + mix, 2 = all routes expert 0
+
+    test_mul_mat_id_moegroup(ggml_type type_a, int n_mats, int n_used, bool b, int64_t m, int64_t n, int64_t k,
+                             int ne11_ov = 0, bool contig_ids = true, int dup_mode = 0, int skip = 0)
+        : test_mul_mat_id_ai4(type_a, n_mats, n_used, b, m, n, k, false, false, skip),
+          ne11_ov(ne11_ov), contig_ids(contig_ids), dup_mode(dup_mode) {
+        const int eff_ne11 = ne11_ov > 0 ? ne11_ov : (b ? 1 : n_used);
+        GGML_ASSERT(eff_ne11 >= 1 && eff_ne11 <= n_used && (n_used % eff_ne11) == 0);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_ID_MOEGROUP";
+    }
+
+    bool dump_hash() override { return true; }
+
+    std::string vars() override {
+        return test_mul_mat_id_ai4::vars() +
+               (ne11_ov > 0 ? ",ne11=" + std::to_string(ne11_ov) : "") +
+               (contig_ids ? ",contig_ids=1" : ",contig_ids=0") +
+               (dup_mode > 0 ? ",dup_mode=" + std::to_string(dup_mode) : "");
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * as = ggml_new_tensor_3d(ctx, type_a, k, m, n_mats);
+        ggml_set_name(as, "as");
+
+        ggml_tensor * ids = nullptr;
+        if (contig_ids) {
+            ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n);
+            ggml_set_name(ids, "ids");
+        } else {
+            ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_mats, n);
+            ggml_set_name(ids, "ids");
+            if (n_used != n_mats) {
+                ids = ggml_view_2d(ctx, ids, n_used, n, ids->nb[1], 0);
+                ggml_set_name(ids, "view_of_ids");
+            }
+        }
+
+        const int64_t ne11 = ne11_ov > 0 ? ne11_ov : (this->b ? 1 : n_used);
+        ggml_tensor * x = ggml_new_tensor_3d(ctx, type_b, k, ne11, n);
+        ggml_set_name(x, "b");
+
+        ggml_tensor * out = ggml_mul_mat_id(ctx, as, x, ids);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void fill_moegroup_ids(ggml_context * ctx, std::vector<bool> * used_out) {
+        const char * seed_env = getenv("GGML_TEST_SEED");
+        const std::string vs = vars();
+        const uint64_t s64 = seed_env
+            ? tbo_fnv1a(vs.data(), vs.size(), (uint64_t) strtoul(seed_env, nullptr, 10) + 0x9E3779B97F4A7C15ULL)
+            : (tbo_seeded() ? g_tbo_case_seed : (uint64_t) std::random_device{}());
+        std::mt19937 rng((uint32_t) (s64 ^ (s64 >> 32)));
+
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type != GGML_TYPE_I32 || ggml_is_view_op(t->op)) {
+                continue;
+            }
+            const int64_t ne0 = t->ne[0];
+            const int64_t ne1 = t->ne[1];
+            std::vector<int32_t> v((size_t) (ne0 * ne1), 0x7fffffff);
+            for (int64_t r = 0; r < ne1; ++r) {
+                for (int64_t i = 0; i < n_used; ++i) {
+                    int32_t e = 0;
+                    if (dup_mode == 2) {
+                        e = 0;
+                    } else if (dup_mode == 1) {
+                        // ~75% expert 0 so >8 repeats span both 32-route ballot words, plus varied experts
+                        e = ((rng() % 4) != 0) ? 0 : (int32_t) (rng() % (unsigned) n_mats);
+                    } else {
+                        // Draw from a hot subset + full pool to exercise both shared and unique experts
+                        const int hot = std::min(n_mats, std::max(2, n_used));
+                        e = ((rng() % 3) != 0) ? (int32_t) (rng() % (unsigned) hot)
+                                               : (int32_t) (rng() % (unsigned) n_mats);
+                    }
+                    if (skip) {
+                        if (r == ne1 - 1 && ne1 >= 3) {
+                            e = (i & 1) ? -1 : n_mats;  // all-skipped token
+                        } else if ((r * 7 + i) % 3 == 0) {
+                            e = -1;
+                        } else if ((r + 3 * i) % 11 == 0) {
+                            e = n_mats;
+                        }
+                    }
+                    v[(size_t) (r * ne0 + i)] = e;
+                    if (used_out && e >= 0 && e < n_mats) {
+                        (*used_out)[(size_t) e] = true;
+                    }
+                }
+            }
+            ggml_backend_tensor_set(t, v.data(), 0, ggml_nbytes(t));
+        }
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::vector<bool> used((size_t) n_mats, false);
+        fill_moegroup_ids(ctx, &used);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (is_ai4_family(t->type)) {
+                init_tensor_ai4_random(t, &used);
+            } else if (t->type != GGML_TYPE_I32) {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+
+    void reinit_perf_iter(ggml_context * ctx) override {
+        fill_moegroup_ids(ctx, nullptr);
+    }
+};
+
 struct test_mul_mat_id_cpu_grouped : public test_mul_mat_id {
     using test_mul_mat_id::test_mul_mat_id;
 
@@ -19122,6 +19245,42 @@ static void add_ink200_cases(std::vector<std::unique_ptr<test_case>> & cases) {
     }
 }
 
+// [MOEGROUP] verify widths 2..8 (n_pairs <= 64) for exp_turbo_dgroup_s8 (GGML_CUDA_AI4_EXP_TURBO_GROUP_SMALL=2):
+// tests all 3 unit layouts (AIT4_U, AIT3_U, AIT2_U), Inkling-2-Mini KT=2304/1152 and generic K, contiguous vs strided
+// ids, ne11 = 1 / n_used / intermediate divisor, multi-leader duplicates (>8 and up to 64 repeats), skipped ids
+// (-1 and >= n_expert with all-skipped tokens), and small K (nk < WARPS).
+static void add_moegroup_cases(std::vector<std::unique_ptr<test_case>> & cases) {
+    const ggml_type types[] = { GGML_TYPE_AIT4_U, GGML_TYPE_AIT3_U, GGML_TYPE_AIT2_U };
+    for (const ggml_type t : types) {
+        // Verify widths 2..8 on Inkling-2-Mini K=2304 (XSH=1) and K=1152 (XSH=0), contiguous ids
+        for (int n : {2, 3, 4, 5, 6, 7, 8}) {
+            cases.emplace_back(new test_mul_mat_id_moegroup(t, 128, 8, true, 64, n, 2304, 0, true, 0, 0));
+        }
+        for (int n : {2, 5, 8}) {
+            cases.emplace_back(new test_mul_mat_id_moegroup(t, 128, 8, false, 64, n, 1152, 0, true, 0, 0));
+        }
+        // Full Inkling-2-Mini M=2304 gate_up (XSH=1) and down (XSH=0) at d4 verify width n=5 and boundary n=8
+        cases.emplace_back(new test_mul_mat_id_moegroup(t, 128, 8, true,  2304, 5, 2304, 0, true, 0, 0));
+        cases.emplace_back(new test_mul_mat_id_moegroup(t, 128, 8, false, 2304, 5, 1152, 0, true, 0, 0));
+        // Multi-leader duplicates (>8 repeats crossing the 32-route ballot boundary, and 64/64 saturation = 8 leaders)
+        cases.emplace_back(new test_mul_mat_id_moegroup(t, 16, 8, true,  64, 5, 2304, 0, true,  1, 0));
+        cases.emplace_back(new test_mul_mat_id_moegroup(t, 16, 8, false, 64, 8, 1152, 0, false, 1, 0));
+        cases.emplace_back(new test_mul_mat_id_moegroup(t,  8, 8, true,  32, 8,  512, 0, true,  2, 0));
+        cases.emplace_back(new test_mul_mat_id_moegroup(t,  8, 8, false, 32, 8,  384, 0, false, 2, 0));
+        // Skipped ids (-1 and >= n_expert, including all-skipped token), plain and combined with heavy duplicates
+        cases.emplace_back(new test_mul_mat_id_moegroup(t, 16, 8, true,  64, 5, 2304, 0, true,  0, 1));
+        cases.emplace_back(new test_mul_mat_id_moegroup(t, 16, 8, false, 64, 8, 1152, 0, false, 1, 1));
+        // Intermediate 1 < ne11 < n_used (both non-power-of-2 n_used=6 and power-of-2 n_used=8, WARPS=3 and WARPS=4)
+        cases.emplace_back(new test_mul_mat_id_moegroup(t, 12, 6, false, 48, 6,  384, 2, true,  1, 0));
+        cases.emplace_back(new test_mul_mat_id_moegroup(t, 12, 6, false, 48, 6,  384, 2, false, 0, 1));
+        cases.emplace_back(new test_mul_mat_id_moegroup(t, 16, 8, false, 48, 5,  512, 4, true,  1, 0));
+        // Edge K: nk = 1 and 2 (< WARPS), nk = 3 (WARPS=3, XSH=0), nk = 4 (WARPS=4, XSH=1)
+        for (int64_t k : {128, 256, 384, 512}) {
+            cases.emplace_back(new test_mul_mat_id_moegroup(t, 8, 4, k % 256 == 0, 32, 5, k, 0, true, 1, 0));
+        }
+    }
+}
+
 static void add_ai23_cases(std::vector<std::unique_ptr<test_case>> & cases) {
     const ggml_type UT[] = { GGML_TYPE_AIT2_U, GGML_TYPE_AIT3_U };
     for (const ggml_type t : UT) {
@@ -20304,6 +20463,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     add_ai23_cases(test_cases);
     add_ink200_cases(test_cases);
+    add_moegroup_cases(test_cases);
     add_ai_bank_cases(test_cases);
     add_ait2pu_cases(test_cases);
     add_ait2pu_cases(test_cases, GGML_TYPE_AIT2_U2);
