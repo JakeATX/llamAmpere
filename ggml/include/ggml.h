@@ -2871,6 +2871,15 @@ extern "C" {
     // final-state block (the K slots plus emit_mode 2's padding)
     GGML_API int64_t ggml_gated_delta_net_ingr_region(int64_t S_v, int64_t g_width, int64_t H, int64_t n_seqs, int64_t K, int32_t emit_mode);
 
+    // op_params[4] bitmask flags for ggml_gated_delta_net (emit_mode 1 and 2 only)
+    #define GGML_GDN_FLAG_NO_RECORD 1
+
+    // emit_mode 1 or 2 only: skip writing the K ingredient slots in the recurrence op (attention
+    // output, final-state block and checkpoint block are unchanged) so an external recorder can
+    // fill them separately. Flag off (0) is the default.
+    GGML_API void ggml_gated_delta_net_set_no_record(struct ggml_tensor * gdn, bool no_record);
+    GGML_API bool ggml_gated_delta_net_get_no_record(const struct ggml_tensor * gdn);
+
     // TurboQuant Walsh-Hadamard Transform (O(d log d) rotation for KV cache compression)
     // Applies WHT rotation to 128-element groups along ne[0]: sign1 → butterfly → sign2 → normalize
     // direction: 0 = forward (signs1 → WHT → signs2), 1 = inverse (signs2 → WHT → signs1)

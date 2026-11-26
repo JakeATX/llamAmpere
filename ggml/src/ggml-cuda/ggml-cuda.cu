@@ -20375,6 +20375,7 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
             return ggml_cuda_nvfp4pf_bench_kern(*cuda_ctx, src0, src1, ids, dst, s_exp, use_nk, warmup, iters);
         };
     }
+    if (strcmp(name, "ggml_backend_cuda_gdn_record") == 0) { return (void *) ggml_backend_cuda_gdn_record; }
     return nullptr;
 }
 

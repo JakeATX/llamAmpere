@@ -12069,6 +12069,7 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
     // 2 = the same ingredients with g and beta stored once per head (compact).
     const int32_t emit_mode = ggml_get_op_params_i32(dst, 1);
     GGML_ASSERT(emit_mode >= 0 && emit_mode <= 2);
+    const bool no_record = (emit_mode != 0) && ggml_gated_delta_net_get_no_record(dst);
     // per-seq stride in floats (seq s starts at state + s * seq_stride)
     const int64_t state_seq_stride = src_state->nb[3] / sizeof(float);
 
@@ -12238,6 +12239,8 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
                         float * curr_state_o = state_out_base + target_slot * state_size_per_snap +
                                          (iv3 * H + iv1) * S_v * S_v;
                         memcpy(curr_state_o, s_out, S_v * S_v * sizeof(float));
+                    } else if (no_record) {
+                        // GGML_GDN_FLAG_NO_RECORD: skip ingredient stores, keep final and checkpoint blocks
                     } else if (emit_mode == 2) {
                         // compact ingredients: k, v, g (1 or S_v wide), beta, back to back
                         float * ingr_o = state_out_base + target_slot * state_size_per_snap +

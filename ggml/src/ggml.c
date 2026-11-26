@@ -7531,6 +7531,23 @@ int64_t ggml_gated_delta_net_ingr_region(int64_t S_v, int64_t g_width, int64_t H
     return (n + row - 1) / row * row;
 }
 
+void ggml_gated_delta_net_set_no_record(struct ggml_tensor * gdn, bool no_record) {
+    GGML_ASSERT(gdn->op == GGML_OP_GATED_DELTA_NET);
+    GGML_ASSERT(!no_record || ggml_get_op_params_i32(gdn, 1) != 0);
+    int32_t flags = ggml_get_op_params_i32(gdn, 4);
+    if (no_record) {
+        flags |= GGML_GDN_FLAG_NO_RECORD;
+    } else {
+        flags &= ~GGML_GDN_FLAG_NO_RECORD;
+    }
+    ggml_set_op_params_i32(gdn, 4, flags);
+}
+
+bool ggml_gated_delta_net_get_no_record(const struct ggml_tensor * gdn) {
+    GGML_ASSERT(gdn->op == GGML_OP_GATED_DELTA_NET);
+    return (ggml_get_op_params_i32(gdn, 4) & GGML_GDN_FLAG_NO_RECORD) != 0;
+}
+
 // ggml_turbo_wht
 
 struct ggml_tensor * ggml_turbo_wht(

@@ -23,7 +23,7 @@ static __device__ __forceinline__ void block_sync() {
     }
 }
 
-template <int C, int NW, bool keep_rs_t, bool emit_ingredients_t>
+template <int C, int NW, bool keep_rs_t, bool emit_ingredients_t, bool record_ingr_t = true>
 __global__ void __launch_bounds__(32 * NW)
 gated_delta_net_cuda_v16(const float * q,
                          const float * k,
@@ -73,6 +73,9 @@ gated_delta_net_cuda_v16(const float * q,
     const int64_t state_out_e     = emit_ingredients_t
         ? ((int64_t) sequence * H + h_idx) * (int64_t) ingr_w
         : state_in_offset;
+    if constexpr (emit_ingredients_t && !record_ingr_t) {
+        GGML_UNUSED_VARS(state_out_e, state_slot_stride, ingr_w);
+    }
     float * const state_f   = (float *) state;
     float *       attn_data = dst + ((int64_t) sequence * n_tokens * H + h_idx) * S_v;
 
@@ -378,43 +381,45 @@ gated_delta_net_cuda_v16(const float * q,
         attn_data += (int64_t) S_v * H;
 
         if constexpr (keep_rs_t) {
-            const int target_slot = emit_ingredients_t ? (t - ((int) n_tokens - K)) : ((int) n_tokens - 1 - t);
-            if (target_slot >= 0 && target_slot < K) {
-                if constexpr (emit_ingredients_t) {
-                    float * ingr_slot = state_src.ingr_dst
-                        ? state_src.ingr_dst + ((int64_t) sequence * K + target_slot) * ingr_w * H + (int64_t) h_idx * ingr_w
-                        : state_f + state_out_e + (int64_t) target_slot * state_slot_stride;
-                    const bool compact = ingr_w != 4 * S_v;
-                    if (blockIdx.z == 0 && threadIdx.y == 0) {
+            if constexpr (!emit_ingredients_t || record_ingr_t) {
+                const int target_slot = emit_ingredients_t ? (t - ((int) n_tokens - K)) : ((int) n_tokens - 1 - t);
+                if (target_slot >= 0 && target_slot < K) {
+                    if constexpr (emit_ingredients_t) {
+                        float * ingr_slot = state_src.ingr_dst
+                            ? state_src.ingr_dst + ((int64_t) sequence * K + target_slot) * ingr_w * H + (int64_t) h_idx * ingr_w
+                            : state_f + state_out_e + (int64_t) target_slot * state_slot_stride;
+                        const bool compact = ingr_w != 4 * S_v;
+                        if (blockIdx.z == 0 && threadIdx.y == 0) {
 #pragma unroll
-                        for (int r = 0; r < 4; r++) {
-                            const int i = r * 32 + lane;
-                            ingr_slot[i] = s_k[buf][(i & 7) * PAD + (i >> 3)];
-                            if (!compact) {
-                                ingr_slot[2 * S_v + i] = g_cur;
-                                ingr_slot[3 * S_v + i] = b_cur;
+                            for (int r = 0; r < 4; r++) {
+                                const int i = r * 32 + lane;
+                                ingr_slot[i] = s_k[buf][(i & 7) * PAD + (i >> 3)];
+                                if (!compact) {
+                                    ingr_slot[2 * S_v + i] = g_cur;
+                                    ingr_slot[3 * S_v + i] = b_cur;
+                                }
+                            }
+                            if (compact && lane == 0) {
+                                ingr_slot[2 * S_v]     = g_cur;
+                                ingr_slot[2 * S_v + 1] = b_cur;
                             }
                         }
-                        if (compact && lane == 0) {
-                            ingr_slot[2 * S_v]     = g_cur;
-                            ingr_slot[2 * S_v + 1] = b_cur;
+                        if (j == 0) {
+#pragma unroll
+                            for (int c = 0; c < C; c++) {
+                                ingr_slot[S_v + col0 + c] = v_cur[c];
+                            }
                         }
-                    }
-                    if (j == 0) {
+                    } else {
+                        const int64_t snap_e = slot_rows == nullptr
+                            ? state_out_e + (int64_t) target_slot * state_slot_stride
+                            : (int64_t) slot_rows[(int64_t) target_slot * n_seqs + sequence] * (H * S_v * S_v) + (int64_t) h_idx * S_v * S_v;
 #pragma unroll
                         for (int c = 0; c < C; c++) {
-                            ingr_slot[S_v + col0 + c] = v_cur[c];
-                        }
-                    }
-                } else {
-                    const int64_t snap_e = slot_rows == nullptr
-                        ? state_out_e + (int64_t) target_slot * state_slot_stride
-                        : (int64_t) slot_rows[(int64_t) target_slot * n_seqs + sequence] * (H * S_v * S_v) + (int64_t) h_idx * S_v * S_v;
 #pragma unroll
-                    for (int c = 0; c < C; c++) {
-#pragma unroll
-                        for (int n = 0; n < 16; n++) {
-                            state_f[snap_e + (int64_t) (col0 + c) * S_v + j + 8 * n] = s[c][n];
+                            for (int n = 0; n < 16; n++) {
+                                state_f[snap_e + (int64_t) (col0 + c) * S_v + j + 8 * n] = s[c][n];
+                            }
                         }
                     }
                 }
@@ -472,7 +477,7 @@ static int v16_warps() {
     return warps;
 }
 
-template <int C, int NW, bool keep_rs_t, bool emit_ingredients_t>
+template <int C, int NW, bool keep_rs_t, bool emit_ingredients_t, bool record_ingr_t = true>
 static void launch_inst(
         const float * q_d, const float * k_d, const float * v_d,
         const float * g_d, const float * b_d, const float * s_d,
@@ -493,9 +498,9 @@ static void launch_inst(
     if (!logged.exchange(true, std::memory_order_relaxed)) {
         cudaFuncAttributes attr;
         CUDA_CHECK(cudaFuncGetAttributes(&attr, reinterpret_cast<const void *>(
-            gated_delta_net_cuda_v16<C, NW, keep_rs_t, emit_ingredients_t>)));
-        GGML_LOG_INFO("GDN V16: C=%d NW=%d emit=%d keep_rs=%d (H=%lld n_tokens=%lld prefix=%d, regs %d, local %zu B, grid %u x %u x %u)\n",
-            C, NW, (int) emit_ingredients_t, (int) keep_rs_t,
+            gated_delta_net_cuda_v16<C, NW, keep_rs_t, emit_ingredients_t, record_ingr_t>)));
+        GGML_LOG_INFO("GDN V16: C=%d NW=%d emit=%d keep_rs=%d record=%d (H=%lld n_tokens=%lld prefix=%d, regs %d, local %zu B, grid %u x %u x %u)\n",
+            C, NW, (int) emit_ingredients_t, (int) keep_rs_t, (int) record_ingr_t,
             (long long) H, (long long) n_tokens, state_src.prefix_n,
             attr.numRegs, attr.localSizeBytes, grid_dims.x, grid_dims.y, grid_dims.z);
     }
@@ -503,13 +508,13 @@ static void launch_inst(
     const uint3 neqk1_magic = init_fastdiv_values(neqk1);
     const uint3 rq3_magic   = init_fastdiv_values(rq3);
     const ggml_cuda_kernel_launch_params launch_params(grid_dims, block_dims, 0, stream);
-    ggml_cuda_kernel_launch(gated_delta_net_cuda_v16<C, NW, keep_rs_t, emit_ingredients_t>, launch_params,
+    ggml_cuda_kernel_launch(gated_delta_net_cuda_v16<C, NW, keep_rs_t, emit_ingredients_t, record_ingr_t>, launch_params,
         q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_tokens, n_seqs,
         sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1_magic, rq3_magic,
         scale, state_slot_stride, K, slot_rows, ingr_w, ingr_region, state_src);
 }
 
-template <bool keep_rs_t, bool emit_ingredients_t>
+template <bool keep_rs_t, bool emit_ingredients_t, bool record_ingr_t = true>
 static void launch_shape(
         const int nc, const int nw,
         const float * q_d, const float * k_d, const float * v_d,
@@ -524,7 +529,7 @@ static void launch_shape(
         int ingr_w, int64_t ingr_region,
         const ggml_cuda_gated_delta_net_state_src & state_src, cudaStream_t stream) {
 #define GDN_V16_LAUNCH(C_, NW_) \
-    launch_inst<C_, NW_, keep_rs_t, emit_ingredients_t>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, \
+    launch_inst<C_, NW_, keep_rs_t, emit_ingredients_t, record_ingr_t>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, \
         H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1, rq3, \
         scale, state_slot_stride, K, slot_rows, ingr_w, ingr_region, state_src, stream)
     if (nc == 4) {
@@ -587,7 +592,7 @@ struct diff_region {
 };
 
 static void v16_check_bit_exact(
-        const int nc, const int nw, const bool keep_rs, const bool emit_ingr,
+        const int nc, const int nw, const bool keep_rs, const bool emit_ingr, const bool record_ingr,
         const float * q_d, const float * k_d, const float * v_d,
         const float * g_d, const float * b_d, const float * s_d,
         float * dst_d, void * state_d,
@@ -624,12 +629,18 @@ static void v16_check_bit_exact(
     ggml_cuda_gated_delta_net_ref_f32(
         keep_rs, emit_ingr, q_d, k_d, v_d, g_d, b_d, s_d, r_dst.get(), r_state.get(),
         H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1, rq3,
-        scale, ref_slot_stride, K, nullptr, ingr_w, ingr_region, ref_ss, stream);
+        scale, ref_slot_stride, K, nullptr, ingr_w, ingr_region, ref_ss, stream, record_ingr);
 
     if (emit_ingr) {
-        launch_shape<true, true>(nc, nw, q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
-            H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1, rq3,
-            scale, state_slot_stride, K, slot_rows, ingr_w, ingr_region, state_src, stream);
+        if (record_ingr) {
+            launch_shape<true, true, true>(nc, nw, q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
+                H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1, rq3,
+                scale, state_slot_stride, K, slot_rows, ingr_w, ingr_region, state_src, stream);
+        } else {
+            launch_shape<true, true, false>(nc, nw, q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
+                H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1, rq3,
+                scale, state_slot_stride, K, slot_rows, ingr_w, ingr_region, state_src, stream);
+        }
     } else if (keep_rs) {
         launch_shape<true, false>(nc, nw, q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
             H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1, rq3,
@@ -653,14 +664,16 @@ static void v16_check_bit_exact(
             conflict = host_direct_rows_conflict(s_d, state_src, h_rows, n_seqs, n_blk);
         }
         // Only slots written by t = 0..n_tokens-1 (target_slot in [max(0, K - n_tokens), K)) are valid.
-        const int64_t sl_beg = std::max<int64_t>(0, (int64_t) K - n_tokens);
-        for (int64_t sl = sl_beg; sl < K; sl++) {
-            for (int64_t sq = 0; sq < n_seqs; sq++) {
-                const float * real_ingr = state_src.ingr_dst
-                    ? state_src.ingr_dst + (sq * K + sl) * ingr_w * H
-                    : state_f + sq * H * ingr_w + sl * state_slot_stride;
-                const float * ref_ingr = r_state.get() + sq * H * ingr_w + sl * ref_slot_stride;
-                regs.push_back({ "ingr", (const uint32_t *) real_ingr, (const uint32_t *) ref_ingr, H * ingr_w });
+        if (record_ingr) {
+            const int64_t sl_beg = std::max<int64_t>(0, (int64_t) K - n_tokens);
+            for (int64_t sl = sl_beg; sl < K; sl++) {
+                for (int64_t sq = 0; sq < n_seqs; sq++) {
+                    const float * real_ingr = state_src.ingr_dst
+                        ? state_src.ingr_dst + (sq * K + sl) * ingr_w * H
+                        : state_f + sq * H * ingr_w + sl * state_slot_stride;
+                    const float * ref_ingr = r_state.get() + sq * H * ingr_w + sl * ref_slot_stride;
+                    regs.push_back({ "ingr", (const uint32_t *) real_ingr, (const uint32_t *) ref_ingr, H * ingr_w });
+                }
             }
         }
         const float * fin_real = (!conflict && state_src.final_dst) ? state_src.final_dst : (state_f + ingr_region);
@@ -753,7 +766,8 @@ bool ggml_cuda_gated_delta_net_v16_try(
         int64_t neqk1, int64_t rq3,
         float scale, int64_t state_slot_stride, int K, const int32_t * slot_rows,
         int ingr_w, int64_t ingr_region,
-        const ggml_cuda_gated_delta_net_state_src & state_src, ggml_cuda_pool * pool, cudaStream_t stream) {
+        const ggml_cuda_gated_delta_net_state_src & state_src, ggml_cuda_pool * pool, cudaStream_t stream,
+        bool record_ingr) {
     using namespace gdn_v16;
     const int mode = v16_mode();
     if (mode <= 0 || S_v != 128 || n_tokens < 1 || (emit_ingr && !keep_rs)) {
@@ -802,7 +816,7 @@ bool ggml_cuda_gated_delta_net_v16_try(
         } else {
             CUDA_CHECK(cudaStreamIsCapturing(stream, &cap));
             if (cap == cudaStreamCaptureStatusNone) {
-                v16_check_bit_exact(nc, nw, keep_rs, emit_ingr, q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
+                v16_check_bit_exact(nc, nw, keep_rs, emit_ingr, record_ingr, q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
                     H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1, rq3,
                     scale, state_slot_stride, K, slot_rows, ingr_w, ingr_region, state_src, *pool, stream);
                 return true;
@@ -815,9 +829,15 @@ bool ggml_cuda_gated_delta_net_v16_try(
     }
 
     if (emit_ingr) {
-        launch_shape<true, true>(nc, nw, q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
-            H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1, rq3,
-            scale, state_slot_stride, K, slot_rows, ingr_w, ingr_region, state_src, stream);
+        if (record_ingr) {
+            launch_shape<true, true, true>(nc, nw, q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
+                H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1, rq3,
+                scale, state_slot_stride, K, slot_rows, ingr_w, ingr_region, state_src, stream);
+        } else {
+            launch_shape<true, true, false>(nc, nw, q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
+                H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1, rq3,
+                scale, state_slot_stride, K, slot_rows, ingr_w, ingr_region, state_src, stream);
+        }
     } else if (keep_rs) {
         launch_shape<true, false>(nc, nw, q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
             H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1, rq3,

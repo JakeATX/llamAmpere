@@ -1898,7 +1898,7 @@ struct test_case {
         return test_passed ? test_status_t::OK : test_status_t::FAIL;
     }
 
-    bool eval_perf(ggml_backend_t backend, const char * op_names_filter, printer * output_printer) {
+    virtual bool eval_perf(ggml_backend_t backend, const char * op_names_filter, printer * output_printer) {
         mode = MODE_PERF;
 
         static const size_t graph_nodes = 8192;
@@ -7623,6 +7623,592 @@ struct test_gated_delta_net_lanes : public test_gated_delta_net {
                 ggml_backend_tensor_set(t, w.data(), 0, ggml_nbytes(t));
             }
         }
+    }
+};
+
+// [GDNREC] Split GDN recurrence (no_record=1) + standalone gdn_record vs unsplit op: byte-identical check
+// on full op output (attention + slots + trailing blocks) and direct ring destinations (contiguous, strided, scattered).
+struct test_gated_delta_net_rec : public test_gated_delta_net {
+    using gdn_record_fn_t = bool (*)(ggml_backend_t, const ggml_tensor *, float *, int64_t, const int32_t *);
+
+    const int64_t prefix_n;
+    const bool    bcast_seq;
+    const bool    test_direct;
+
+    test_gated_delta_net_rec(
+            int64_t head_count, int64_t head_size, int64_t n_seq_tokens, int64_t n_seqs,
+            int v_repeat, int64_t K, int32_t emit_mode, int64_t prefix_n = 0,
+            bool permuted = false, bool kda = false, bool bcast_seq = false, bool test_direct = true)
+        : test_gated_delta_net(GGML_TYPE_F32, head_count, head_size, n_seq_tokens, n_seqs, v_repeat, permuted, kda, K, emit_mode),
+          prefix_n(prefix_n), bcast_seq(bcast_seq), test_direct(test_direct) {}
+
+    std::string op_desc(ggml_tensor *) override { return "GATED_DELTA_NET"; }
+
+    std::string vars() override {
+        return "GDNREC=1," + test_gated_delta_net::vars() +
+               ",prefix_n=" + std::to_string(prefix_n) +
+               ",bcast_seq=" + std::to_string(bcast_seq) +
+               ",direct=" + std::to_string(test_direct);
+    }
+
+    uint64_t op_flops(ggml_tensor *) override {
+        return (7ull * (uint64_t) head_size * (uint64_t) head_size + 4ull * (uint64_t) head_size) *
+               (uint64_t) (head_count * v_repeat) * (uint64_t) (n_seq_tokens + prefix_n) * (uint64_t) n_seqs;
+    }
+
+    static gdn_record_fn_t get_gdn_record_fn(ggml_backend_t backend) {
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        return reg != nullptr ? (gdn_record_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_gdn_record") : nullptr;
+    }
+
+    uint32_t case_seed() const {
+        uint32_t s = 20261125u;
+        s = s * 131u + (uint32_t) head_count;
+        s = s * 131u + (uint32_t) head_size;
+        s = s * 131u + (uint32_t) n_seq_tokens;
+        s = s * 131u + (uint32_t) n_seqs;
+        s = s * 131u + (uint32_t) v_repeat;
+        s = s * 131u + (uint32_t) K;
+        s = s * 131u + (uint32_t) emit_mode;
+        s = s * 131u + (uint32_t) prefix_n;
+        s = s * 131u + (uint32_t) (permuted ? 1 : 0) + (uint32_t) (kda ? 2 : 0) + (uint32_t) (bcast_seq ? 4 : 0);
+        return s;
+    }
+
+    void fill_inputs_deterministic(ggml_context * ctx) const {
+        std::mt19937 rng(case_seed());
+        auto fill_range = [&](ggml_tensor * t, float lo, float hi) {
+            std::uniform_real_distribution<float> dist(lo, hi);
+            std::vector<float> buf((size_t) ggml_nelements(t));
+            for (float & x : buf) { x = dist(rng); }
+            ggml_backend_tensor_set(t, buf.data(), 0, buf.size() * sizeof(float));
+        };
+        auto fill_l2_rows = [&](ggml_tensor * t) {
+            std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+            std::vector<float> buf((size_t) ggml_nelements(t));
+            for (float & x : buf) { x = dist(rng); }
+            for (size_t row = 0; row < buf.size(); row += (size_t) head_size) {
+                double ss = 1e-6;
+                for (int64_t i = 0; i < head_size; ++i) {
+                    const double val = (double) buf[row + (size_t) i];
+                    ss += val * val;
+                }
+                const float inv = (float) (1.0 / sqrt(ss));
+                for (int64_t i = 0; i < head_size; ++i) {
+                    buf[row + (size_t) i] *= inv;
+                }
+            }
+            ggml_backend_tensor_set(t, buf.data(), 0, buf.size() * sizeof(float));
+        };
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (ggml_is_view_op(t->op)) {
+                continue;
+            }
+            if (strcmp(t->name, "q") == 0 || strcmp(t->name, "k") == 0) {
+                fill_l2_rows(t);
+            } else if (strcmp(t->name, "v") == 0) {
+                fill_range(t, -2.0f, 3.0f);
+            } else if (strcmp(t->name, "g") == 0) {
+                fill_range(t, -2.0f, -1e-4f);
+            } else if (strcmp(t->name, "beta") == 0) {
+                fill_range(t, 0.05f, 0.95f);
+            } else if (strcmp(t->name, "state") == 0) {
+                fill_range(t, -0.5f, 0.5f);
+            } else if (strcmp(t->name, "ring") == 0) {
+                fill_range(t, -0.05f, 0.0f);
+            } else if (strcmp(t->name, "w") == 0) {
+                std::vector<float> w((size_t) ggml_nelements(t), 0.0f);
+                for (int64_t s = 0; s < t->ne[1]; ++s) {
+                    const int64_t acc = (n_seqs == 1)
+                        ? std::max<int64_t>(1, prefix_n - 1)
+                        : (s == 0 ? 0 : (s == 1 ? prefix_n : ((s * 2 + 1) % (prefix_n + 1))));
+                    std::fill(w.begin() + (size_t) (s * prefix_n),
+                              w.begin() + (size_t) (s * prefix_n + std::min(acc, prefix_n)), 1.0f);
+                }
+                ggml_backend_tensor_set(t, w.data(), 0, w.size() * sizeof(float));
+            }
+        }
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t H     = head_count * v_repeat;
+        const int64_t B_qk  = bcast_seq ? 1 : n_seqs;
+        const int64_t g_ne0 = kda ? head_size : 1;
+        auto make_vec = [&](int64_t heads, int64_t seqs, const char * name) {
+            ggml_tensor * t = permuted
+                ? ggml_new_tensor_4d(ctx, type, head_size, n_seq_tokens, heads, seqs)
+                : ggml_new_tensor_4d(ctx, type, head_size, heads, n_seq_tokens, seqs);
+            ggml_set_name(t, name);
+            return permuted ? ggml_permute(ctx, t, 0, 2, 1, 3) : t;
+        };
+        ggml_tensor * q     = make_vec(head_count, B_qk, "q");
+        ggml_tensor * k     = make_vec(head_count, B_qk, "k");
+        ggml_tensor * v     = make_vec(H, n_seqs, "v");
+        ggml_tensor * g     = ggml_new_tensor_4d(ctx, type, g_ne0, H, n_seq_tokens, n_seqs);
+        ggml_tensor * beta  = ggml_new_tensor_4d(ctx, type, 1, H, n_seq_tokens, n_seqs);
+        ggml_tensor * state = ggml_new_tensor_4d(ctx, type, head_size, head_size, H, n_seqs);
+        ggml_set_name(g, "g");
+        ggml_set_name(beta, "beta");
+        ggml_set_name(state, "state");
+        ggml_tensor * out = ggml_gated_delta_net(ctx, q, k, v, g, beta, state, K, emit_mode);
+        if (prefix_n > 0) {
+            const int64_t ingr_w = ggml_gated_delta_net_ingr_width(head_size, g_ne0, emit_mode);
+            ggml_tensor * ring = ggml_new_tensor_2d(ctx, type, prefix_n * H * ingr_w, n_seqs);
+            ggml_tensor * w    = ggml_new_tensor_2d(ctx, type, prefix_n, n_seqs);
+            ggml_set_name(ring, "ring");
+            ggml_set_name(w, "w");
+            ggml_gated_delta_net_set_prefix(out, ring, w, emit_mode);
+        }
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (ggml_is_view_op(t->op)) {
+                continue;
+            }
+            init_tensor_uniform(t);
+        }
+        fill_inputs_deterministic(ctx);
+    }
+
+    bool verify_backend_result(ggml_backend_t backend) override {
+        const int64_t H     = head_count * v_repeat;
+        const int64_t B_qk  = bcast_seq ? 1 : n_seqs;
+        const int64_t g_ne0 = kda ? head_size : 1;
+        const int64_t ingr_w = ggml_gated_delta_net_ingr_width(head_size, g_ne0, emit_mode);
+        const int64_t row_pad = 16;
+        const int64_t row_stride = K * H * ingr_w + row_pad;
+        const int64_t n_total_rows = 2 * n_seqs + 3;
+
+        ggml_init_params params = {
+            /* .mem_size = */ ggml_tensor_overhead() * 48 + 2 * ggml_graph_overhead(),
+            /* .mem_base = */ NULL,
+            /* .no_alloc = */ true,
+        };
+        ggml_context_ptr ctx2(ggml_init(params));
+        if (!ctx2) {
+            printf("[GDNREC] ggml_init failed ");
+            return false;
+        }
+
+        auto make_vec_raw = [&](int64_t heads, int64_t seqs, const char * name) {
+            ggml_tensor * t = permuted
+                ? ::ggml_new_tensor_4d(ctx2.get(), type, head_size, n_seq_tokens, heads, seqs)
+                : ::ggml_new_tensor_4d(ctx2.get(), type, head_size, heads, n_seq_tokens, seqs);
+            ggml_set_name(t, name);
+            return permuted ? ggml_permute(ctx2.get(), t, 0, 2, 1, 3) : t;
+        };
+        ggml_tensor * q     = make_vec_raw(head_count, B_qk, "q");
+        ggml_tensor * k     = make_vec_raw(head_count, B_qk, "k");
+        ggml_tensor * v     = make_vec_raw(H, n_seqs, "v");
+        ggml_tensor * g     = ::ggml_new_tensor_4d(ctx2.get(), type, g_ne0, H, n_seq_tokens, n_seqs);
+        ggml_tensor * beta  = ::ggml_new_tensor_4d(ctx2.get(), type, 1, H, n_seq_tokens, n_seqs);
+        ggml_tensor * state = ::ggml_new_tensor_4d(ctx2.get(), type, head_size, head_size, H, n_seqs);
+        ggml_set_name(g, "g");
+        ggml_set_name(beta, "beta");
+        ggml_set_name(state, "state");
+
+        ggml_tensor * ring = nullptr;
+        ggml_tensor * w    = nullptr;
+        if (prefix_n > 0) {
+            ring = ::ggml_new_tensor_2d(ctx2.get(), type, prefix_n * H * ingr_w, n_seqs);
+            w    = ::ggml_new_tensor_2d(ctx2.get(), type, prefix_n, n_seqs);
+            ggml_set_name(ring, "ring");
+            ggml_set_name(w, "w");
+        }
+
+        ggml_tensor * out_ref = ggml_gated_delta_net(ctx2.get(), q, k, v, g, beta, state, K, emit_mode);
+        ggml_tensor * out_nr  = ggml_gated_delta_net(ctx2.get(), q, k, v, g, beta, state, K, emit_mode);
+        if (prefix_n > 0) {
+            ggml_gated_delta_net_set_prefix(out_ref, ring, w, emit_mode);
+            ggml_gated_delta_net_set_prefix(out_nr, ring, w, emit_mode);
+        }
+        // Verify bit set/clear round-trip on op_params[4] bit 0.
+        if (ggml_gated_delta_net_get_no_record(out_ref) || ggml_gated_delta_net_get_no_record(out_nr)) {
+            printf("[GDNREC] no_record flag not default-false ");
+            return false;
+        }
+        ggml_gated_delta_net_set_no_record(out_nr, true);
+        if (!ggml_gated_delta_net_get_no_record(out_nr)) {
+            printf("[GDNREC] set_no_record(true) failed ");
+            return false;
+        }
+        ggml_gated_delta_net_set_no_record(out_nr, false);
+        if (ggml_gated_delta_net_get_no_record(out_nr)) {
+            printf("[GDNREC] set_no_record(false) failed ");
+            return false;
+        }
+        ggml_gated_delta_net_set_no_record(out_nr, true);
+
+        ggml_tensor * ring_contig  = nullptr;
+        ggml_tensor * ring_strided = nullptr;
+        ggml_tensor * dst_rows_t   = nullptr;
+        if (test_direct) {
+            ring_contig  = ::ggml_new_tensor_1d(ctx2.get(), type, n_seqs * K * H * ingr_w);
+            ring_strided = ::ggml_new_tensor_1d(ctx2.get(), type, n_total_rows * row_stride);
+            dst_rows_t   = ::ggml_new_tensor_1d(ctx2.get(), GGML_TYPE_I32, n_seqs);
+        }
+
+        ggml_backend_buffer_ptr buf2(ggml_backend_alloc_ctx_tensors(ctx2.get(), backend));
+        if (!buf2) {
+            printf("[GDNREC] alloc failed ");
+            return false;
+        }
+
+        fill_inputs_deterministic(ctx2.get());
+
+        const size_t n_out = (size_t) ggml_nelements(out_ref);
+        const size_t n_attn = (size_t) head_size * (size_t) H * (size_t) n_seq_tokens * (size_t) n_seqs;
+        const size_t ingr_region = (size_t) ggml_gated_delta_net_ingr_region(head_size, g_ne0, H, n_seqs, K, emit_mode);
+        const size_t n_state = (size_t) head_size * (size_t) head_size * (size_t) H * (size_t) n_seqs;
+        const bool   has_ckpt = (n_seq_tokens > K) || (prefix_n > 0);
+        const size_t n_trail = n_state * (has_ckpt ? 2u : 1u);
+        if (n_out != n_attn + ingr_region + n_trail) {
+            printf("[GDNREC] unexpected output size %zu != %zu ", n_out, n_attn + ingr_region + n_trail);
+            return false;
+        }
+
+        std::vector<float> poison(n_out);
+        for (size_t i = 0; i < n_out; ++i) {
+            poison[i] = -777.25f + (float) (i & 255u) * 0.125f;
+        }
+        ggml_backend_tensor_set(out_ref, poison.data(), 0, n_out * sizeof(float));
+        ggml_backend_tensor_set(out_nr,  poison.data(), 0, n_out * sizeof(float));
+
+        ggml_cgraph * gf_ref = ggml_new_graph(ctx2.get());
+        ggml_cgraph * gf_nr  = ggml_new_graph(ctx2.get());
+        ggml_build_forward_expand(gf_ref, out_ref);
+        ggml_build_forward_expand(gf_nr,  out_nr);
+
+        if (ggml_backend_graph_compute(backend, gf_ref) != GGML_STATUS_SUCCESS ||
+            ggml_backend_graph_compute(backend, gf_nr)  != GGML_STATUS_SUCCESS) {
+            printf("[GDNREC] graph compute failed ");
+            return false;
+        }
+
+        std::vector<float> host_ref(n_out);
+        std::vector<float> host_nr(n_out);
+        ggml_backend_tensor_get(out_ref, host_ref.data(), 0, n_out * sizeof(float));
+        ggml_backend_tensor_get(out_nr,  host_nr.data(),  0, n_out * sizeof(float));
+
+        // 1. R1 alone: attention output and trailing final/checkpoint blocks are bit-identical.
+        if (std::memcmp(host_nr.data(), host_ref.data(), n_attn * sizeof(float)) != 0) {
+            printf("[GDNREC] R1 attention mismatch ");
+            return false;
+        }
+        if (std::memcmp(host_nr.data() + n_attn + ingr_region,
+                        host_ref.data() + n_attn + ingr_region, n_trail * sizeof(float)) != 0) {
+            printf("[GDNREC] R1 final/ckpt mismatch ");
+            return false;
+        }
+        // 2. R1 alone: ingredient region must remain untouched poison.
+        if (std::memcmp(host_nr.data() + n_attn, poison.data() + n_attn, ingr_region * sizeof(float)) != 0) {
+            printf("[GDNREC] R1 wrote into ingredient region ");
+            return false;
+        }
+
+        gdn_record_fn_t record_fn = get_gdn_record_fn(backend);
+        const bool is_cuda = strncmp(ggml_backend_name(backend), "CUDA", 4) == 0;
+        if (record_fn == nullptr) {
+            if (is_cuda) {
+                printf("[GDNREC] missing ggml_backend_cuda_gdn_record proc address ");
+                return false;
+            }
+            return true;
+        }
+
+        // 3. R1 + R2 into op output: full output buffer must be byte-equal to unsplit op.
+        if (!record_fn(backend, out_nr, nullptr, 0, nullptr)) {
+            printf("[GDNREC] gdn_record(op_out) returned false ");
+            return false;
+        }
+        ggml_backend_synchronize(backend);
+        ggml_backend_tensor_get(out_nr, host_nr.data(), 0, n_out * sizeof(float));
+        if (std::memcmp(host_nr.data(), host_ref.data(), n_out * sizeof(float)) != 0) {
+            for (size_t i = 0; i < n_out; ++i) {
+                if (std::memcmp(&host_nr[i], &host_ref[i], sizeof(float)) != 0) {
+                    printf("[GDNREC] R1+R2 op_out byte mismatch at %zu (got %.9g want %.9g) ", i, host_nr[i], host_ref[i]);
+                    break;
+                }
+            }
+            return false;
+        }
+
+        if (test_direct) {
+            const int64_t n_write = std::min<int64_t>(n_seq_tokens, K);
+            const int64_t slot0   = K - n_write;
+            const size_t  slot_h  = (size_t) (H * ingr_w);
+
+            // 4. R2 direct contiguous ring rows (row_stride=0, dst_rows=nullptr).
+            const size_t n_rc = (size_t) (n_seqs * K * H * ingr_w);
+            std::vector<float> poison_rc(n_rc);
+            for (size_t i = 0; i < n_rc; ++i) {
+                poison_rc[i] = -333.5f + (float) (i & 255u) * 0.25f;
+            }
+            ggml_backend_tensor_set(ring_contig, poison_rc.data(), 0, n_rc * sizeof(float));
+            if (!record_fn(backend, out_nr, (float *) ring_contig->data, 0, nullptr)) {
+                printf("[GDNREC] gdn_record(direct_contig) returned false ");
+                return false;
+            }
+            ggml_backend_synchronize(backend);
+            std::vector<float> got_rc(n_rc);
+            ggml_backend_tensor_get(ring_contig, got_rc.data(), 0, n_rc * sizeof(float));
+
+            for (int64_t seq = 0; seq < n_seqs; ++seq) {
+                for (int64_t slot = 0; slot < K; ++slot) {
+                    const size_t dst_off = (size_t) (seq * K + slot) * slot_h;
+                    if (slot < slot0) {
+                        if (std::memcmp(got_rc.data() + dst_off, poison_rc.data() + dst_off, slot_h * sizeof(float)) != 0) {
+                            printf("[GDNREC] direct_contig overwrote untouched slot %lld seq %lld ",
+                                   (long long) slot, (long long) seq);
+                            return false;
+                        }
+                    } else {
+                        const size_t ref_off = n_attn + (size_t) slot * (size_t) n_seqs * slot_h + (size_t) seq * slot_h;
+                        if (std::memcmp(got_rc.data() + dst_off, host_ref.data() + ref_off, slot_h * sizeof(float)) != 0) {
+                            printf("[GDNREC] direct_contig mismatch at slot %lld seq %lld ",
+                                   (long long) slot, (long long) seq);
+                            return false;
+                        }
+                    }
+                }
+            }
+
+            // 5. R2 direct strided + scattered per-seq ring rows with guard rows and trailing row padding.
+            const size_t n_rs = (size_t) (n_total_rows * row_stride);
+            std::vector<float> poison_rs(n_rs);
+            for (size_t i = 0; i < n_rs; ++i) {
+                poison_rs[i] = -555.125f + (float) (i & 255u) * 0.0625f;
+            }
+            std::vector<int32_t> h_rows((size_t) n_seqs);
+            std::vector<int64_t> row_owner((size_t) n_total_rows, -1);
+            for (int64_t s = 0; s < n_seqs; ++s) {
+                const int32_t r = (s == n_seqs - 1 && n_seqs > 1) ? 0 : (int32_t) (2 * s + 1);
+                h_rows[(size_t) s] = r;
+                row_owner[(size_t) r] = s;
+            }
+            ggml_backend_tensor_set(ring_strided, poison_rs.data(), 0, n_rs * sizeof(float));
+            ggml_backend_tensor_set(dst_rows_t, h_rows.data(), 0, (size_t) n_seqs * sizeof(int32_t));
+            if (!record_fn(backend, out_nr, (float *) ring_strided->data, row_stride, (const int32_t *) dst_rows_t->data)) {
+                printf("[GDNREC] gdn_record(direct_scattered) returned false ");
+                return false;
+            }
+            ggml_backend_synchronize(backend);
+            std::vector<float> got_rs(n_rs);
+            ggml_backend_tensor_get(ring_strided, got_rs.data(), 0, n_rs * sizeof(float));
+
+            for (int64_t r = 0; r < n_total_rows; ++r) {
+                const size_t row_off = (size_t) (r * row_stride);
+                const int64_t seq = row_owner[(size_t) r];
+                if (seq < 0) {
+                    if (std::memcmp(got_rs.data() + row_off, poison_rs.data() + row_off, (size_t) row_stride * sizeof(float)) != 0) {
+                        printf("[GDNREC] direct_scattered overwrote guard row %lld ", (long long) r);
+                        return false;
+                    }
+                    continue;
+                }
+                for (int64_t slot = 0; slot < K; ++slot) {
+                    const size_t dst_off = row_off + (size_t) slot * slot_h;
+                    if (slot < slot0) {
+                        if (std::memcmp(got_rs.data() + dst_off, poison_rs.data() + dst_off, slot_h * sizeof(float)) != 0) {
+                            printf("[GDNREC] direct_scattered overwrote untouched slot %lld row %lld ",
+                                   (long long) slot, (long long) r);
+                            return false;
+                        }
+                    } else {
+                        const size_t ref_off = n_attn + (size_t) slot * (size_t) n_seqs * slot_h + (size_t) seq * slot_h;
+                        if (std::memcmp(got_rs.data() + dst_off, host_ref.data() + ref_off, slot_h * sizeof(float)) != 0) {
+                            printf("[GDNREC] direct_scattered mismatch at slot %lld seq %lld row %lld ",
+                                   (long long) slot, (long long) seq, (long long) r);
+                            return false;
+                        }
+                    }
+                }
+                const size_t pad_off = row_off + (size_t) K * slot_h;
+                if (std::memcmp(got_rs.data() + pad_off, poison_rs.data() + pad_off, (size_t) row_pad * sizeof(float)) != 0) {
+                    printf("[GDNREC] direct_scattered overwrote row padding at row %lld ", (long long) r);
+                    return false;
+                }
+            }
+        }
+
+        return true;
+    }
+};
+
+// [GDNREC] One-layer serial perf sizing: op(unsplit) vs op(no_record) vs gdn_record vs op(no_record) + gdn_record
+// on the same stream (ABBA).
+struct test_gated_delta_net_rec_perf : public test_gated_delta_net_rec {
+    test_gated_delta_net_rec_perf(
+            int64_t head_count, int64_t head_size, int64_t n_seq_tokens, int64_t n_seqs,
+            int v_repeat, int64_t K, int32_t emit_mode, int64_t prefix_n = 0)
+        : test_gated_delta_net_rec(head_count, head_size, n_seq_tokens, n_seqs, v_repeat, K, emit_mode, prefix_n, false, false, false, true) {}
+
+    bool eval_perf(ggml_backend_t backend, const char * op_names_filter, printer * output_printer) override {
+        mode = MODE_PERF;
+
+        const int64_t H      = head_count * v_repeat;
+        const int64_t g_ne0  = kda ? head_size : 1;
+        const int64_t ingr_w = ggml_gated_delta_net_ingr_width(head_size, g_ne0, emit_mode);
+
+        ggml_init_params params = {
+            /* .mem_size = */ ggml_tensor_overhead() * 48 + 2 * ggml_graph_overhead(),
+            /* .mem_base = */ NULL,
+            /* .no_alloc = */ true,
+        };
+        ggml_context_ptr ctx(ggml_init(params));
+        GGML_ASSERT(ctx);
+
+        ggml_tensor * q     = ::ggml_new_tensor_4d(ctx.get(), type, head_size, head_count, n_seq_tokens, n_seqs);
+        ggml_tensor * k     = ::ggml_new_tensor_4d(ctx.get(), type, head_size, head_count, n_seq_tokens, n_seqs);
+        ggml_tensor * v     = ::ggml_new_tensor_4d(ctx.get(), type, head_size, H, n_seq_tokens, n_seqs);
+        ggml_tensor * g     = ::ggml_new_tensor_4d(ctx.get(), type, g_ne0, H, n_seq_tokens, n_seqs);
+        ggml_tensor * beta  = ::ggml_new_tensor_4d(ctx.get(), type, 1, H, n_seq_tokens, n_seqs);
+        ggml_tensor * state = ::ggml_new_tensor_4d(ctx.get(), type, head_size, head_size, H, n_seqs);
+        ggml_set_name(q, "q");
+        ggml_set_name(k, "k");
+        ggml_set_name(v, "v");
+        ggml_set_name(g, "g");
+        ggml_set_name(beta, "beta");
+        ggml_set_name(state, "state");
+
+        ggml_tensor * ring = nullptr;
+        ggml_tensor * w    = nullptr;
+        if (prefix_n > 0) {
+            ring = ::ggml_new_tensor_2d(ctx.get(), type, prefix_n * H * ingr_w, n_seqs);
+            w    = ::ggml_new_tensor_2d(ctx.get(), type, prefix_n, n_seqs);
+            ggml_set_name(ring, "ring");
+            ggml_set_name(w, "w");
+        }
+
+        ggml_tensor * out_ref  = ggml_gated_delta_net(ctx.get(), q, k, v, g, beta, state, K, emit_mode);
+        ggml_tensor * out_nr   = ggml_gated_delta_net(ctx.get(), q, k, v, g, beta, state, K, emit_mode);
+        if (prefix_n > 0) {
+            ggml_gated_delta_net_set_prefix(out_ref, ring, w, emit_mode);
+            ggml_gated_delta_net_set_prefix(out_nr, ring, w, emit_mode);
+        }
+        ggml_gated_delta_net_set_no_record(out_nr, true);
+        ggml_tensor * ring_dst = ::ggml_new_tensor_1d(ctx.get(), type, n_seqs * K * H * ingr_w);
+
+        current_op_name = op_desc(out_ref);
+        if (!matches_filter(out_ref, op_names_filter)) {
+            return true;
+        }
+        if (!ggml_backend_supports_op(backend, out_ref)) {
+            test_result result(ggml_backend_name(backend), current_op_name, vars(), "perf", false, false, "not supported");
+            if (output_printer) {
+                output_printer->print_test_result(result);
+            }
+            return true;
+        }
+
+        gdn_record_fn_t record_fn = get_gdn_record_fn(backend);
+        if (record_fn == nullptr) {
+            return test_case::eval_perf(backend, op_names_filter, output_printer);
+        }
+
+        ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), backend));
+        if (!buf) {
+            printf("[GDNREC PERF] failed to allocate tensors\n");
+            return false;
+        }
+        fill_inputs_deterministic(ctx.get());
+
+        ggml_cgraph * gf_ref = ggml_new_graph(ctx.get());
+        ggml_cgraph * gf_nr  = ggml_new_graph(ctx.get());
+        ggml_build_forward_expand(gf_ref, out_ref);
+        ggml_build_forward_expand(gf_nr,  out_nr);
+
+        const int warmup = 40;
+        const int iters  = 400;
+        for (int i = 0; i < warmup; ++i) {
+            if (ggml_backend_graph_compute_async(backend, gf_ref) != GGML_STATUS_SUCCESS ||
+                ggml_backend_graph_compute_async(backend, gf_nr)  != GGML_STATUS_SUCCESS ||
+                !record_fn(backend, out_nr, nullptr, 0, nullptr) ||
+                !record_fn(backend, out_nr, (float *) ring_dst->data, 0, nullptr)) {
+                printf("[GDNREC PERF] warmup failed\n");
+                return false;
+            }
+        }
+        ggml_backend_synchronize(backend);
+
+        auto time_leg = [&](auto fn) -> double {
+            ggml_backend_synchronize(backend);
+            const int64_t t0 = ggml_time_us();
+            for (int i = 0; i < iters; ++i) {
+                if (!fn()) {
+                    return -1.0;
+                }
+            }
+            ggml_backend_synchronize(backend);
+            return (double) (ggml_time_us() - t0) / (double) iters;
+        };
+
+        auto leg_unsplit = [&]() { return ggml_backend_graph_compute_async(backend, gf_ref) == GGML_STATUS_SUCCESS; };
+        auto leg_norec   = [&]() { return ggml_backend_graph_compute_async(backend, gf_nr)  == GGML_STATUS_SUCCESS; };
+        auto leg_rec_op  = [&]() { return record_fn(backend, out_nr, nullptr, 0, nullptr); };
+        auto leg_rec_rng = [&]() { return record_fn(backend, out_nr, (float *) ring_dst->data, 0, nullptr); };
+        auto leg_spl_op  = [&]() {
+            return ggml_backend_graph_compute_async(backend, gf_nr) == GGML_STATUS_SUCCESS &&
+                   record_fn(backend, out_nr, nullptr, 0, nullptr);
+        };
+        auto leg_spl_rng = [&]() {
+            return ggml_backend_graph_compute_async(backend, gf_nr) == GGML_STATUS_SUCCESS &&
+                   record_fn(backend, out_nr, (float *) ring_dst->data, 0, nullptr);
+        };
+
+        // ABBA ordering to cancel clock/thermal drift.
+        const double u0  = time_leg(leg_unsplit);
+        const double n0  = time_leg(leg_norec);
+        const double ro0 = time_leg(leg_rec_op);
+        const double rr0 = time_leg(leg_rec_rng);
+        const double so0 = time_leg(leg_spl_op);
+        const double sr0 = time_leg(leg_spl_rng);
+        const double sr1 = time_leg(leg_spl_rng);
+        const double so1 = time_leg(leg_spl_op);
+        const double rr1 = time_leg(leg_rec_rng);
+        const double ro1 = time_leg(leg_rec_op);
+        const double n1  = time_leg(leg_norec);
+        const double u1  = time_leg(leg_unsplit);
+
+        if (u0 < 0.0 || n0 < 0.0 || ro0 < 0.0 || rr0 < 0.0 || so0 < 0.0 || sr0 < 0.0 ||
+            sr1 < 0.0 || so1 < 0.0 || rr1 < 0.0 || ro1 < 0.0 || n1 < 0.0 || u1 < 0.0) {
+            printf("[GDNREC PERF] timing failed\n");
+            return false;
+        }
+
+        const double unsplit_us = 0.5 * (u0  + u1);
+        const double norec_us   = 0.5 * (n0  + n1);
+        const double rec_op_us  = 0.5 * (ro0 + ro1);
+        const double rec_rng_us = 0.5 * (rr0 + rr1);
+        const double spl_op_us  = 0.5 * (so0 + so1);
+        const double spl_rng_us = 0.5 * (sr0 + sr1);
+
+        const int64_t n_write = std::min<int64_t>(n_seq_tokens, K);
+        const double write_bytes = (double) n_seqs * (double) n_write * (double) H * (double) ingr_w * sizeof(float);
+        const double read_bytes  = (double) n_seqs * (double) n_write *
+            ((double) (head_count + H) * (double) head_size + (double) H * (double) (g_ne0 + 1)) * sizeof(float);
+        const double rw_gbs_rng  = (write_bytes + read_bytes) / (rec_rng_us * 1e3);
+        const double wr_gbs_rng  = write_bytes / (rec_rng_us * 1e3);
+
+        printf("[GDNREC PERF] emit=%d n=%lld K=%lld seqs=%lld prefix=%lld | "
+               "unsplit=%.2f us | norec=%.2f us (%+.2f us) | "
+               "rec_op=%.2f us | rec_ring=%.2f us (wr=%.0f rw=%.0f GB/s) | "
+               "serial_op=%.2f us (%+.2f us) | serial_ring=%.2f us (%+.2f us)\n",
+               emit_mode, (long long) n_seq_tokens, (long long) K, (long long) n_seqs, (long long) prefix_n,
+               unsplit_us, norec_us, norec_us - unsplit_us,
+               rec_op_us, rec_rng_us, wr_gbs_rng, rw_gbs_rng,
+               spl_op_us, spl_op_us - unsplit_us, spl_rng_us, spl_rng_us - unsplit_us);
+
+        const double flops = (double) op_flops(out_ref) / (unsplit_us * 1e-6);
+        const size_t mem_kb = op_size(out_ref) / 1024;
+        test_result result(ggml_backend_name(backend), current_op_name, vars(), "perf", true, true, "",
+                           unsplit_us, flops, 0.0, mem_kb, 2 * iters);
+        if (output_printer) {
+            output_printer->print_test_result(result);
+        }
+        return true;
     }
 };
 
@@ -25355,6 +25941,34 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // [GDNREC] Split recurrence (no_record=1) + standalone gdn_record vs unsplit op (byte-equal).
+    // Filter with: test-backend-ops -o GATED_DELTA_NET -p GDNREC
+    {
+        constexpr int64_t K_rec = 5;
+        for (int32_t emit : { 1, 2 }) {
+            for (int64_t pfx : { 0, K_rec }) {
+                for (int64_t ns : { 1, 2, 4 }) {
+                    for (int64_t n : { (int64_t) 1, K_rec, K_rec + 1, 2 * K_rec }) {
+                        test_cases.emplace_back(new test_gated_delta_net_rec(16, 128, n, ns, 3, K_rec, emit, pfx));
+                    }
+                }
+            }
+        }
+        // Extra coverage: permuted q/k/v, sequence-broadcast q/k (rq3 > 1), KDA vector gate,
+        // small S_v generic fallback, and long prompt hitting the chunked tensor-core kernel.
+        for (int32_t emit : { 1, 2 }) {
+            test_cases.emplace_back(new test_gated_delta_net_rec(16, 128, 6, 2, 3, K_rec, emit, 0,     true,  false, false, true));
+            test_cases.emplace_back(new test_gated_delta_net_rec(16, 128, 6, 2, 3, K_rec, emit, K_rec, true,  false, false, true));
+            test_cases.emplace_back(new test_gated_delta_net_rec(16, 128, 6, 4, 3, K_rec, emit, 0,     false, false, true,  true));
+            test_cases.emplace_back(new test_gated_delta_net_rec( 4, 128, 6, 2, 3, K_rec, emit, 0,     false, true,  false, true));
+            test_cases.emplace_back(new test_gated_delta_net_rec( 4, 128, 6, 2, 3, K_rec, emit, K_rec, false, true,  false, true));
+            test_cases.emplace_back(new test_gated_delta_net_rec( 2,  16, 6, 2, 2, K_rec, emit, 0,     false, false, false, true));
+            test_cases.emplace_back(new test_gated_delta_net_rec( 2,  32, 4, 2, 2, K_rec, emit, 0,     false, false, false, true));
+            test_cases.emplace_back(new test_gated_delta_net_rec( 2,  64, 6, 2, 2, K_rec, emit, K_rec, false, false, false, true));
+            test_cases.emplace_back(new test_gated_delta_net_rec(16, 128, 72, 2, 3, K_rec, emit, 0,    false, false, false, true));
+        }
+    }
+
     // fork: long CPU reference runs are opt-in; tail cases straddle the 32-token chunk boundary.
     const char * gdn_tc_tests = getenv("GGML_TEST_GDN_TC");
     if (gdn_tc_tests != nullptr && atoi(gdn_tc_tests) != 0) {
@@ -27358,6 +27972,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     for (int64_t n : {8192, 12288}) {
         test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, n, 1, 3));
     }
+    // [GDNREC] One-layer verify sizing: n=6, K=5, n_seqs=4 (and 2), emit_mode 1/2, serial on same stream.
+    for (int32_t emit : { 1, 2 }) {
+        test_cases.emplace_back(new test_gated_delta_net_rec_perf(16, 128, 6, 4, 3, 5, emit, 5));
+    }
+    test_cases.emplace_back(new test_gated_delta_net_rec_perf(16, 128, 6, 4, 3, 5, 1, 0));
+    test_cases.emplace_back(new test_gated_delta_net_rec_perf(16, 128, 6, 2, 3, 5, 1, 5));
 
     // fork: prefill timing uses the same scalar-gate fixtures as the CPU comparisons.
     const char * gdn_tc_tests = getenv("GGML_TEST_GDN_TC");

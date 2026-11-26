@@ -65,7 +65,8 @@ void ggml_cuda_gated_delta_net_ref_f32(
     int64_t neqk1, int64_t rq3,
     float scale, int64_t state_slot_stride, int K, const int32_t * slot_rows,
     int ingr_w, int64_t ingr_region,
-    const ggml_cuda_gated_delta_net_state_src & state_src, cudaStream_t stream);
+    const ggml_cuda_gated_delta_net_state_src & state_src, cudaStream_t stream,
+    bool record_ingr = true);
 
 // Opt-in bit-identical R16 GDN kernel for verify/replay (GGML_CUDA_GDN_V16=1, F32 state).
 // Returns true when launched; false falls back to the existing dispatch path.
@@ -81,4 +82,5 @@ bool ggml_cuda_gated_delta_net_v16_try(
     int64_t neqk1, int64_t rq3,
     float scale, int64_t state_slot_stride, int K, const int32_t * slot_rows,
     int ingr_w, int64_t ingr_region,
-    const ggml_cuda_gated_delta_net_state_src & state_src, ggml_cuda_pool * pool, cudaStream_t stream);
+    const ggml_cuda_gated_delta_net_state_src & state_src, ggml_cuda_pool * pool, cudaStream_t stream,
+    bool record_ingr = true);
