@@ -2858,6 +2858,21 @@ llama_model_dflash::graph_inkling2::graph_inkling2(const llm_graph_params & para
             (!target->output_s || ggml_nelements(target->output_s) == 1) &&
             (!loras || loras->empty()) &&
             (has_compact || target_head_direct);
+    // [DRAFTVOCAB] engagement: once per context, on a decode graph with a shortlist loaded, say how the draft scores it
+    if (draft_vocab_ids != nullptr && draft_vocab_warned != nullptr && !is_reserve) {
+        const uint32_t bit = use_shortlist ? (has_compact ? 1u << 31 : 1u << 30) : 1u << 29;
+        if ((draft_vocab_warned->fetch_or(bit) & bit) == 0) {
+            if (use_shortlist) {
+                LLAMA_LOG_WARN("%s: [DRAFTVOCAB] DSpark draft graph scores the shortlist: %s (n_sel %lld)\n", __func__,
+                        has_compact ? "compact head" : "head rows by id", (long long) draft_vocab_ids->ne[0]);
+            } else {
+                LLAMA_LOG_WARN("%s: draft vocabulary shortlist not applied (dspark_graph: %s), the draft scores the full head; "
+                        "logged once per context\n", __func__,
+                        !(has_compact || target_head_direct) ? "no compact head for this target head and no direct head path"
+                                                             : "graph conditions (env, head fold, batch shape, LoRA or head scale)");
+            }
+        }
+    }
 
     ggml_tensor * base = nullptr;
     ggml_tensor * fold_bias_sl = nullptr;

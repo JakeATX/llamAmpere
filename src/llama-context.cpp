@@ -2246,12 +2246,19 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot) {
         }
         ggml_backend_tensor_set(draft_vocab.compact, rows.data(), 0, rows.size());
         draft_vocab.compact_src = head;   // output_tier[0]: the DSpark graph matches it as the target's head
+        llama_fnv1a64 rh;
+        rh.add(rows.data(), rows.size());
+        bool all_same = true;
+        for (int t = 0; t < n_tiers; ++t) {
+            all_same = all_same && types[t] == ct;
+        }
         draft_vocab.host  = std::move(map.ids);
         draft_vocab.n_hot = 0;
         LLAMA_LOG_WARN("%s: [HEADTIERS] draft vocabulary shortlist over the tiered head: %lld of %lld tokens from %s, "
-                "compact head %s %.1f MiB on %s (%s)\n", __func__, (long long) n_sel, (long long) n_vocab, source.c_str(),
-                ggml_type_name(ct), ggml_nbytes(draft_vocab.compact) / 1024.0 / 1024.0, ggml_backend_buft_name(hb),
-                n_tiers > 1 && ct != types[n_tiers - 1] ? "hot rows copied, colder rows requantized" : "rows copied");
+                "compact head %s %.1f MiB on %s (%s), rows fnv64 %016llx\n", __func__, (long long) n_sel, (long long) n_vocab,
+                source.c_str(), ggml_type_name(ct), ggml_nbytes(draft_vocab.compact) / 1024.0 / 1024.0, ggml_backend_buft_name(hb),
+                all_same ? "rows copied" : "rows of the compact type copied, other tier types requantized",
+                (unsigned long long) rh.h);
         return;
     }
 
@@ -2425,11 +2432,13 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot) {
         }
         ggml_backend_tensor_set(draft_vocab.compact, rows.data(), 0, rows.size());
         draft_vocab.compact_src = head;
+        llama_fnv1a64 rh;
+        rh.add(rows.data(), rows.size());
         // WARN so it shows at the server's default verbosity: resident memory next to the model weights
-        LLAMA_LOG_WARN("%s: compact draft head: type %s, n_sel %lld, %.1f MiB on %s, from %s (%s) in %.2f s (%d threads)\n",
-                __func__, ggml_type_name(compact_type), (long long) n_sel,
+        LLAMA_LOG_WARN("%s: compact draft head: type %s, n_sel %lld, %.1f MiB on %s, from %s (%s) in %.2f s (%d threads), "
+                "rows fnv64 %016llx\n", __func__, ggml_type_name(compact_type), (long long) n_sel,
                 ggml_nbytes(draft_vocab.compact) / 1024.0 / 1024.0, ggml_backend_buft_name(buft),
-                ggml_get_name(head), ggml_type_name(head->type), (ggml_time_us() - t0) / 1e6, n_thr);
+                ggml_get_name(head), ggml_type_name(head->type), (ggml_time_us() - t0) / 1e6, n_thr, (unsigned long long) rh.h);
     }
     draft_vocab.host = std::move(map.ids);
 
