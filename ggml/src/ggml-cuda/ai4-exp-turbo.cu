@@ -43,6 +43,23 @@ static bool turbo_enabled() {
     return v;
 }
 
+// [MU-GROUPS-EXP] GGML_CUDA_MU_GROUPS_EXPERTS (default 1 = expert ops follow GGML_CUDA_MU_GROUPS like the other ops):
+// 0 = the expert MUL_MAT_ID of a 9..32-row batch is never split into row groups, so it keeps the whole-batch path (one
+// read per expert touched by any row, across all sequences) while dense, router and head ops are still grouped
+static bool mu_groups_experts() {
+    static const bool v = env_int("GGML_CUDA_MU_GROUPS_EXPERTS", 1) != 0;
+    return v;
+}
+
+// engagement lines for the gate, once per process each: 0 = experts grouped, 1 = experts kept whole (flag 0)
+static void mu_groups_experts_note(const int kind, const int n_tok, const int n_groups) {
+    static std::atomic<bool> seen[2] = {false, false};
+    if (!seen[kind].exchange(true, std::memory_order_relaxed)) {
+        GGML_LOG_INFO("GGML_CUDA_MU_GROUPS_EXPERTS=%d: %d-row expert op %s (%d row groups)\n", kind ? 0 : 1, n_tok,
+                      kind ? "kept whole across sequences" : "ran as row groups", n_groups);
+    }
+}
+
 static int turbo_max_n() {
     static const int v = std::max(0, std::min(32, env_int("GGML_CUDA_AI4_EXP_TURBO_MAX_N", 32)));
     return v;
@@ -746,7 +763,12 @@ bool ggml_cuda_ai4_exp_turbo_mu_groups(
     if (!GGML_CUDA_CC_IS_NVIDIA(dev.cc) || dev.cc < GGML_CUDA_CC_AMPERE) {
         return false;
     }
-    return ggml_cuda_mu_group_count(n_tok) != 0;
+    const int n_groups = ggml_cuda_mu_group_count(n_tok);
+    if (n_groups != 0 && !ai4_exp_turbo::mu_groups_experts()) {
+        ai4_exp_turbo::mu_groups_experts_note(1, n_tok, n_groups);
+        return false;
+    }
+    return n_groups != 0;
 }
 
 bool ggml_cuda_ai4_exp_turbo_try(
@@ -820,14 +842,19 @@ bool ggml_cuda_ai4_exp_turbo_try(
         return true;
     }
     // [MU-GROUPS] (GGML_CUDA_MU_GROUPS, default off) 9..32 rows as one direct launch per 2..8-row group
+    // [MU-GROUPS-EXP] GGML_CUDA_MU_GROUPS_EXPERTS=0: no groups here, the whole batch goes on to regime 2 below
     if (n_tok > 8 && n_used <= 8 && ne11 >= 1) {
+        const bool keep_whole = !ai4_exp_turbo::mu_groups_experts();
         const int n_groups = ggml_cuda_mu_group_count(n_tok);
-        for (int g = 0, r0 = 0; g < n_groups; ++g) {
+        if (n_groups > 0) {
+            ai4_exp_turbo::mu_groups_experts_note(keep_whole ? 1 : 0, n_tok, n_groups);
+        }
+        for (int g = 0, r0 = 0; !keep_whole && g < n_groups; ++g) {
             const int rows = ggml_cuda_mu_group_width(n_tok, n_groups, g);
             launch_direct_rows(r0, rows);
             r0 += rows;
         }
-        if (n_groups > 0) {
+        if (n_groups > 0 && !keep_whole) {
             return true;
         }
     }
