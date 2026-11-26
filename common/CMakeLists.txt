@@ -115,6 +115,8 @@ add_library(${TARGET}
     spec-defaults.h
     spec-tree.cpp
     spec-tree.h
+    spec-tree1seq.cpp
+    spec-tree1seq.h
     speculative.cpp
     speculative.h
     subproc.cpp
