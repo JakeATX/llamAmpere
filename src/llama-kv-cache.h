@@ -908,6 +908,7 @@ public:
     bool b1_supported() const override;
     void b1_save() override;
     bool b1_seek(size_t i) override;
+    bool tree1seq_live(const llama_ubatch * ubatch) const override;
     // [INKB1] the same, plus the cell metadata and n_kv_rows of each ubatch (llama_kv_cache::b1_cells_*): for a cache
     // whose later ubatches reuse the cells of earlier ones (the SWA half of an iSWA memory)
     bool b1_cells_supported() const { return kv->b1_cells_supported(); }
