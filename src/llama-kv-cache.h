@@ -441,6 +441,8 @@ public:
     void tree1seq_check_batch(const llama_batch & batch);
     void tree1seq_plan(const std::vector<llama_ubatch> & ubatches, const slot_info_vec_t & sinfos);
     void tree1seq_record(const slot_info & sinfo, const llama_ubatch & ubatch);
+    void tree1seq_end(const std::vector<llama_ubatch> & ubatches); // the decode context of these ubatches is gone
+    void tree1seq_b1_decline(); // INKB1 replay applies every ubatch up front: chain fallback
     bool tree1seq_live(const llama_ubatch * ubatch) const;
     void tree1seq_patch_mask(ggml_tensor * dst, const llama_ubatch * ubatch) const;
     bool tree1seq_commit(llama_seq_id seq, const int32_t * path_cols, int32_t n);
@@ -752,7 +754,7 @@ private:
     struct tree1seq_state {
         bool armed     = false; // set by tree1seq_arm, consumed by the ubatch that holds the tree
         bool recorded  = false; // the columns' cells are known (until tree1seq_commit or the next arm)
-        bool mask_live = false; // the recorded ubatch is the current one (its KQ mask gets the ancestor bits)
+        bool live      = false; // planned in the decode now running: the ubatches holding columns get the ancestor bits
         bool planned   = false; // tree1seq_plan placed the columns (col_*)
         const char * declined = nullptr; // why the tree fell back to its chain (columns 0..n_chain-1)
         int32_t n_chain = 1;
@@ -764,7 +766,6 @@ private:
         std::vector<uint32_t> col_cell;        // cell of each column
         uint32_t              cell0 = 0;       // cell of column 0; column c is cell cell0 + c
         llama_pos             pos0  = -1;      // position of column 0
-        const llama_pos *     ub_pos = nullptr; // identifies the recorded ubatch
     };
     std::map<llama_seq_id, tree1seq_state> tree1;
     bool first_fit = false;

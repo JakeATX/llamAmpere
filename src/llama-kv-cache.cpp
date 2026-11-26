@@ -8102,7 +8102,11 @@ llama_kv_cache_context::llama_kv_cache_context(
         std::vector<llama_ubatch> ubatches) : status(LLAMA_MEMORY_STATUS_SUCCESS), kv(kv), sinfos(std::move(sinfos)), ubatches(std::move(ubatches)) {
 }
 
-llama_kv_cache_context::~llama_kv_cache_context() = default;
+llama_kv_cache_context::~llama_kv_cache_context() {
+    if (kv != nullptr && !ubatches.empty()) {
+        kv->tree1seq_end(ubatches); // TREE1SEQ: no later graph (reserve or other decode) is built as a tree graph
+    }
+}
 
 bool llama_kv_cache_context::next() {
     assert(status == LLAMA_MEMORY_STATUS_SUCCESS);
@@ -8154,6 +8158,7 @@ void llama_kv_cache_context::b1_save() {
     }
     b1_n_kv[i_cur] = n_kv;
     kv->b1_sj_save(i_cur);
+    kv->tree1seq_b1_decline(); // TREE1SEQ: masks still patched per ubatch; commit takes the chain only
 }
 
 bool llama_kv_cache_context::b1_seek(size_t i) {
@@ -8617,6 +8622,7 @@ void llama_kv_cache::tree1seq_plan(const std::vector<llama_ubatch> & ubatches, c
     for (auto it = tree1.begin(); it != tree1.end(); ) {
         tree1seq_state & t = it->second;
         t.planned = false;
+        t.live    = false;
         if (!t.armed) {
             ++it;
             continue;
@@ -8664,6 +8670,7 @@ void llama_kv_cache::tree1seq_plan(const std::vector<llama_ubatch> & ubatches, c
             tree1seq_decline_note(t.declined);
         }
         t.planned = true;
+        t.live    = true;
         ++it;
     }
 }
@@ -8671,29 +8678,41 @@ void llama_kv_cache::tree1seq_plan(const std::vector<llama_ubatch> & ubatches, c
 void llama_kv_cache::tree1seq_record(const slot_info & sinfo, const llama_ubatch & ubatch) {
     GGML_UNUSED(sinfo); // tree1seq_plan mapped the cells of every ubatch
     for (auto & [seq, t] : tree1) {
-        t.mask_live = false;
-        if (!t.armed || !t.planned) {
-            continue;
-        }
-        if (std::find(t.col_ubpos.begin(), t.col_ubpos.end(), ubatch.pos) == t.col_ubpos.end()) {
-            continue; // the tree is in a later ubatch
-        }
-        t.ub_pos    = ubatch.pos;
-        t.mask_live = true;
-        if (ubatch.pos == t.col_ubpos.back()) {
-            t.armed    = false;
+        if (t.armed && t.planned && ubatch.pos == t.col_ubpos.back()) {
+            t.armed    = false; // the last ubatch with tree columns is in: commit may follow
             t.recorded = true;
         }
     }
 }
 
+// keyed to the ubatches of the running decode (not to the last applied one): INKB1's all-up-front apply and a
+// reserve graph built after the decode both see the right answer
 bool llama_kv_cache::tree1seq_live(const llama_ubatch * ubatch) const {
     for (const auto & [seq, t] : tree1) {
-        if (t.mask_live && ubatch && ubatch->pos == t.ub_pos) {
+        if (t.live && ubatch && std::find(t.col_ubpos.begin(), t.col_ubpos.end(), ubatch->pos) != t.col_ubpos.end()) {
             return true;
         }
     }
     return false;
+}
+
+void llama_kv_cache::tree1seq_end(const std::vector<llama_ubatch> & ubatches) {
+    for (auto & [seq, t] : tree1) {
+        for (const auto & ub : ubatches) {
+            if (t.live && std::find(t.col_ubpos.begin(), t.col_ubpos.end(), ub.pos) != t.col_ubpos.end()) {
+                t.live = false;
+            }
+        }
+    }
+}
+
+void llama_kv_cache::tree1seq_b1_decline() {
+    for (auto & [seq, t] : tree1) {
+        if (t.live && t.declined == nullptr) {
+            t.declined = "INKB1 replay (every ubatch applied up front)";
+            tree1seq_decline_note(t.declined);
+        }
+    }
 }
 
 void llama_kv_cache::tree1seq_patch_mask(ggml_tensor * dst, const llama_ubatch * ubatch) const {
@@ -8701,7 +8720,7 @@ void llama_kv_cache::tree1seq_patch_mask(ggml_tensor * dst, const llama_ubatch *
     const int64_t n_kv = dst->type == GGML_TYPE_I32 ? (int64_t) dst->op_params[0] : dst->ne[0];
     const ggml_fp16_t drop16 = ggml_fp32_to_fp16(-INFINITY);
     for (const auto & [seq, t] : tree1) {
-        if (!t.mask_live || ubatch == nullptr || ubatch->pos != t.ub_pos) {
+        if (!t.live || ubatch == nullptr) {
             continue;
         }
         const int32_t n = (int32_t) t.parent.size();
