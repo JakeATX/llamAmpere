@@ -7959,6 +7959,16 @@ static bool ggml_cuda_conv_ring_mu_enabled() {
     return on;
 }
 
+// [CONVRING4U] GGML_CUDA_CONV_RING_MU_KEEPCAT=1 (default off), n_seqs > 1 only: a concat with readers besides its windows
+// and the ssm_conv (Inkling's dynamic k/v convs read four more views of it after the ssm_conv) no longer refuses the
+// ring. The CONCAT then stays in the graph and is computed for those readers; the ring folds only the window stores
+// into the ssm_conv launch, reading the same operands the CONCAT copied. At n_seqs == 1 those convs belong to
+// [INKGLUE DYN], which this never touches.
+static bool ggml_cuda_conv_ring_mu_keepcat_enabled() {
+    static const bool on = [] { const char * e = getenv("GGML_CUDA_CONV_RING_MU_KEEPCAT"); return e != nullptr && atoi(e) != 0; }();
+    return on;
+}
+
 struct ggml_cuda_conv_ring_match {
     int                 concat_idx = -1;
     int                 last_idx   = -1; // last node of the ssm_conv launch (SILU, or ADD+SILU when fused)
@@ -7971,6 +7981,7 @@ struct ggml_cuda_conv_ring_match {
     } win[GGML_CUDA_CONV_RING_MAX_WIN];
     std::vector<int>    skip;              // CONCAT, CPY, CONT and SET_ROWS nodes the launch replaces
     std::vector<int>    between;           // other computed nodes between the CONCAT and the ssm_conv
+    bool                keep_concat = false; // [CONVRING4U] KEEPCAT: the CONCAT runs (other readers), only the windows fold
     const char *        why = nullptr;     // reason for a refusal
 };
 
@@ -8047,6 +8058,8 @@ static bool ggml_cuda_conv_ring_match_at(const ggml_cgraph * cgraph, int conv_id
     }
 
     const int64_t row_count = n_keep * ch;
+    const bool    keepcat   = ggml_cuda_conv_ring_mu_keepcat_enabled() && n_s > 1;
+    m.keep_concat = false;
     // a window: [d_conv-1, ch, n_seqs] view of the concat at column s_idx, read once
     auto window_col = [&](const ggml_tensor * v) -> int {
         if (v == nullptr || v->op != GGML_OP_VIEW || v->view_src != concat || v->type != GGML_TYPE_F32 ||
@@ -8074,6 +8087,9 @@ static bool ggml_cuda_conv_ring_match_at(const ggml_cgraph * cgraph, int conv_id
         const ggml_tensor * n = cgraph->nodes[j];
         if (n->op == GGML_OP_VIEW && n->view_src == concat) {
             if (window_col(n) < 0) {
+                if (keepcat) {
+                    continue;   // another reader of the computed CONCAT
+                }
                 return refuse("concat view is not a snapshot window");
             }
             n_views++;
@@ -8167,7 +8183,12 @@ static bool ggml_cuda_conv_ring_match_at(const ggml_cgraph * cgraph, int conv_id
     }
     // every reader of the concat is accounted for: the windows (each consumed above) and the ssm_conv
     if (ggml_cuda_gdn_state_read_uses(cgraph, concat) != n_views + 1 || n_views != m.n_win) {
-        return refuse("concat has other readers");
+        if (!keepcat || m.n_win < 1) {
+            return refuse("concat has other readers");
+        }
+        // [CONVRING4U] KEEPCAT: the CONCAT stays (skip[0] is its index), the matched windows fold
+        m.keep_concat = true;
+        m.skip.erase(m.skip.begin());
     }
     m.last_idx = conv_idx;
     if (conv_idx + 1 < cgraph->n_nodes) {
@@ -8392,7 +8413,7 @@ static void ggml_cuda_conv_ring_plan(ggml_backend_cuda_context * cuda_ctx, const
 
     ggml_cuda_conv_ring_match m;
     // [CONVRING4U] engagement report for multi-sequence graphs (only with a CONVRING4U flag on)
-    const bool mu_report = ggml_cuda_conv_ring_mu_enabled();
+    const bool mu_report = ggml_cuda_conv_ring_mu_enabled() || ggml_cuda_conv_ring_mu_keepcat_enabled();
     int mu_ring = 0, mu_refused = 0, mu_seqs = 0;
     const char * mu_why = nullptr;
     for (int i = 0; i < cgraph->n_nodes; ++i) {

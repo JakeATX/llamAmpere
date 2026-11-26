@@ -8110,7 +8110,10 @@ struct test_conv_ring : public test_case {
     // GM_STRIDED_PAST ([CONVRING4U], WM_STATIC only): cache rows twice as wide, the past is the second channel half of
     // the gathered rows (a strided [3, ch, n_s] view, as Inkling convolve() slices its site out of the history);
     // folded at n_s > 1 only with GGML_CUDA_CONV_RING_MU=1 (n_s == 1 is dense and always folds)
-    enum guard_mode { GM_NONE = 0, GM_PADDED_INPUT, GM_EXTRA_READER, GM_CACHE_BIAS, GM_SHIFTED_WINDOWS, GM_STRIDED_PAST };
+    // GM_LATE_READER ([CONVRING4U]): a reader of the CONCAT after the ssm_conv (as Inkling's dynamic k/v taps); the ring
+    // folds it at n_s > 1 only with GGML_CUDA_CONV_RING_MU_KEEPCAT=1 (the CONCAT then still runs for that reader)
+    enum guard_mode { GM_NONE = 0, GM_PADDED_INPUT, GM_EXTRA_READER, GM_CACHE_BIAS, GM_SHIFTED_WINDOWS, GM_STRIDED_PAST,
+                      GM_LATE_READER };
 
     const int64_t channels;
     const int64_t n_t;
@@ -8223,6 +8226,13 @@ struct test_conv_ring : public test_case {
             ggml_build_forward_expand(gf, bias);
         }
         ggml_tensor * out = ggml_ssm_conv(ctx, conv_input, weight);
+        if (guard == GM_LATE_READER) {
+            ggml_build_forward_expand(gf, out);
+            ggml_tensor * reader = ggml_sum(ctx, conv_input);
+            ggml_set_output(reader);
+            ggml_build_forward_expand(gf, reader);
+            check_nodes.push_back(reader);
+        }
         if (bias != nullptr) {
             out = ggml_add(ctx, out, bias);
         }
@@ -8321,6 +8331,9 @@ struct test_conv_ring : public test_case {
     // widths fold under GGML_CUDA_CONV_RING_PREFILL alone
     bool fusion_on() const {
         if (guard == GM_STRIDED_PAST && n_s > 1 && !env_on("GGML_CUDA_CONV_RING_MU")) {
+            return false;
+        }
+        if (guard == GM_LATE_READER && !(n_s > 1 && env_on("GGML_CUDA_CONV_RING_MU_KEEPCAT"))) {
             return false;
         }
         if (n_t > 8) {
@@ -25597,6 +25610,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new t(256, 1, 4, 5, t::WM_STATIC, 0, { 1, 3, 0, 2 }, { 0 }, false, true, t::GM_STRIDED_PAST));
         test_cases.emplace_back(new t(256, 3, 2, 5, t::WM_STATIC, 2, { 3, 1 }, { 2 }, false, true, t::GM_STRIDED_PAST));
         test_cases.emplace_back(new t(256, 1, 1, 5, t::WM_STATIC, 0, { 1 }, { 1 }, false, true, t::GM_STRIDED_PAST));
+        // [CONVRING4U] a CONCAT reader after the ssm_conv: 4 and 2 sequences fold with GGML_CUDA_CONV_RING_MU_KEEPCAT=1
+        // (the CONCAT stays); one sequence never folds
+        test_cases.emplace_back(new t(256, 1, 4, 5, t::WM_STATIC, 0, { 1, 3, 0, 2 }, { 0 }, false, true, t::GM_LATE_READER));
+        test_cases.emplace_back(new t(256, 2, 2, 5, t::WM_STATIC, 0, { 3, 2 }, { 2 }, false, true, t::GM_LATE_READER));
+        test_cases.emplace_back(new t(256, 1, 1, 5, t::WM_STATIC, 0, { 1 }, { 1 }, false, true, t::GM_LATE_READER));
     }
 
 #if 0
