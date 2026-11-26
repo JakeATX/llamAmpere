@@ -1,6 +1,7 @@
 // fork (SMALLFIT, row 45v): sizing math of LLAMA_SMALLFIT (pure, no model, no GPU)
 #include "../src/llama-smallfit.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -63,6 +64,21 @@ int main() {
     set_env("LLAMA_SMALLFIT_GUARD_MIB", "-5");
     c = llama_smallfit_get();
     CHECK(c.margin_mib == 1024.0 && c.guard_mib == 128.0);
+
+    // elastic KV keep: off = 0 (the elastic margins unchanged), on = margin + guard, ELASTIC_KEEP=0 = 0
+    set_env("LLAMA_SMALLFIT_MARGIN_MIB", nullptr);
+    set_env("LLAMA_SMALLFIT_GUARD_MIB", nullptr);
+    set_env("LLAMA_SMALLFIT", nullptr);
+    CHECK(llama_smallfit_elastic_keep(llama_smallfit_get()) == 0);
+    set_env("LLAMA_SMALLFIT", "1");
+    CHECK(llama_smallfit_elastic_keep(llama_smallfit_get()) == 1152*MiB);
+    set_env("LLAMA_SMALLFIT_ELASTIC_KEEP", "0");
+    CHECK(llama_smallfit_elastic_keep(llama_smallfit_get()) == 0);
+    set_env("LLAMA_SMALLFIT_ELASTIC_KEEP", nullptr);
+    // room: the base margin 128 when off; with the keep a 194 MiB map at 1,160 MiB free asks the cache for 186 MiB
+    CHECK(llama_smallfit_elastic_room(194*MiB, 1160*MiB, 128*MiB) == 0);
+    CHECK(llama_smallfit_elastic_room(194*MiB, 1160*MiB, std::max(128*MiB, 1152*MiB)) == 186*MiB);
+    CHECK(llama_smallfit_elastic_room(194*MiB, 100*MiB, 128*MiB) == 222*MiB);
 
     if (n_fail == 0) {
         printf("test-smallfit: OK\n");

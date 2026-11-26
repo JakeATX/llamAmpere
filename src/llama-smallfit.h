@@ -18,6 +18,15 @@
 // Env: LLAMA_SMALLFIT_MARGIN_MIB (common sets it from the card preset: 1024 headed, 500 headless; default 1024),
 //      LLAMA_SMALLFIT_GUARD_MIB (default 128: decode CUDA pool + short chunks past the reserve; r14 measured ~12),
 //      LLAMA_SMALLFIT_BOOT_SLACK_MIB (default 384).
+//
+// Second look (W-SMALLFIT 45v-2): the cache cut cost 8ink decode -20.6% (60.44 -> 48.00 tok/s at 100K). At 100K fill
+// two other buffers hold VRAM nothing reads: the SJ-KVaRN record pool past the live context (8ink ~786 MiB of 1,745,
+// existing LLAMA_ELASTIC_KV=1 unmaps it) and the window cache's prompt cells (2,048 -> 1,280, 144 MiB, existing
+// LLAMA_INK_SWA_GROW=1). With them the cache can stay near its base size at the line. Under SMALLFIT:
+//  - elastic KV page maps keep the line's free VRAM too (they shrink the cache first, best effort, never fail a call);
+//    LLAMA_SMALLFIT_ELASTIC_KEEP=0 = elastic's own 128 MiB margin;
+//  - LLAMA_SMALLFIT_KVLEND=1 (default off; common, 8/10/12ink only) sets LLAMA_ELASTIC_KV=1 + LLAMA_INK_SWA_GROW=1
+//    unless they are set already.
 
 #include <algorithm>
 #include <cstddef>
@@ -29,6 +38,7 @@ struct llama_smallfit_cfg {
     double margin_mib     = 1024.0;
     double guard_mib      = 128.0;
     double boot_slack_mib = 384.0;
+    bool   elastic_keep   = true;  // LLAMA_SMALLFIT_ELASTIC_KEEP (default 1 when on)
 };
 
 static inline double llama_smallfit_env_mib(const char * name, double def) {
@@ -50,6 +60,8 @@ static inline llama_smallfit_cfg llama_smallfit_get() {
         c.margin_mib     = llama_smallfit_env_mib("LLAMA_SMALLFIT_MARGIN_MIB", c.margin_mib);
         c.guard_mib      = llama_smallfit_env_mib("LLAMA_SMALLFIT_GUARD_MIB", c.guard_mib);
         c.boot_slack_mib = llama_smallfit_env_mib("LLAMA_SMALLFIT_BOOT_SLACK_MIB", c.boot_slack_mib);
+        const char * k   = getenv("LLAMA_SMALLFIT_ELASTIC_KEEP");
+        c.elastic_keep   = !(k && k[0] && strcmp(k, "0") == 0);
     }
     return c;
 }
@@ -75,4 +87,16 @@ static inline size_t llama_smallfit_loan_margin(const llama_smallfit_cfg & c, si
 // the cache the loan takes: min(cap, free - margin), 0 when free is at or below the margin
 static inline size_t llama_smallfit_loan_want(size_t free_bytes, size_t margin_bytes, size_t cap_bytes) {
     return std::min(cap_bytes, free_bytes > margin_bytes ? free_bytes - margin_bytes : 0);
+}
+
+// elastic KV (LLAMA_ELASTIC_KV=1): the free VRAM (bytes) a record page map leaves; 0 when off or ELASTIC_KEEP=0,
+// i.e. the elastic paths' own margins unchanged
+static inline size_t llama_smallfit_elastic_keep(const llama_smallfit_cfg & c) {
+    return c.on && c.elastic_keep ? (size_t) (llama_smallfit_keep_mib(c) * 1024.0 * 1024.0) : 0;
+}
+
+// elastic KV: the bytes to ask the cache for before mapping `need` bytes with `free` bytes free and `margin` to keep
+// (the elastic paths' own margin, or the SMALLFIT keep when larger); 0 = map at once
+static inline size_t llama_smallfit_elastic_room(size_t need, size_t free_bytes, size_t margin_bytes) {
+    return free_bytes < need + margin_bytes ? need + margin_bytes - free_bytes : 0;
 }

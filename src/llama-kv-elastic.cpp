@@ -8,6 +8,7 @@
 #include "llama-kv-cache.h"
 
 #include "llama-impl.h"
+#include "llama-smallfit.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -116,10 +117,15 @@ void llama_kv_cache::elastic_require(uint32_t n_pos) {
     if (ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(elastic_buf))) {
         ggml_backend_dev_memory(dev, &free, &total);
     }
-    if (free >= need && elastic_fit(n_pos, false)) {
+    // fork (SMALLFIT): with LLAMA_SMALLFIT=1 the map also keeps the fit line's free VRAM (cache first, best effort)
+    const size_t keep = llama_smallfit_elastic_keep(llama_smallfit_get());
+    if (free >= need + keep && elastic_fit(n_pos, false)) {
         return;
     }
-    if (elastic_make_room && elastic_make_room(need > free ? need - free : need) && elastic_fit(n_pos, false)) {
+    if (elastic_make_room && elastic_make_room(need + keep > free ? need + keep - free : need) && elastic_fit(n_pos, false)) {
+        return;
+    }
+    if (keep > 0 && free >= need && elastic_fit(n_pos, false)) {
         return;
     }
     LLAMA_LOG_ERROR("%s: [ELASTICKV] no VRAM to map the KV records of %u positions (%.0f MiB more)\n", __func__, n_pos, need/1048576.0);
@@ -263,8 +269,10 @@ bool llama_context::elastic_kv_prepare(const llama_batch_ext & batch) {
         }();
         const size_t need = kv->elastic_bytes(want - have) + (size_t(64) << 20); // + page rounding
         const size_t free = elastic_gpu_free(backend_ptrs);
-        if (free < need + margin) {
-            elastic_kv_make_room(need + margin - free);
+        // fork (SMALLFIT): LLAMA_SMALLFIT=1 keeps the fit line's margin + guard free here too (0 when off: the same margin)
+        const size_t room = llama_smallfit_elastic_room(need, free, std::max(margin, llama_smallfit_elastic_keep(llama_smallfit_get())));
+        if (room > 0) {
+            elastic_kv_make_room(room);
         }
         if (!kv->elastic_fit(n_pos, false) && !(elastic_kv_make_room(need) && kv->elastic_fit(n_pos, false))) {
             LLAMA_LOG_ERROR("%s: [ELASTICKV] no VRAM to map the KV records for %u positions\n", __func__, n_pos);
