@@ -17393,6 +17393,99 @@ struct test_flash_attn_ext_large_logits : public test_flash_attn_ext {
     }
 };
 
+// [I8QK-PP] Ping-pong int8-QK prefill coverage (GGML_CUDA_FA_I8QK_PP default on; =0 runs the base kernel):
+//   pp_mask = 0: standard mask (used for partial-KV / sinks / LSE fallback checks)
+//   pp_mask = 1: striped tile-class F16 mask (fl 0 leading/middle/trailing skip, fl 1 all-zero, fl 2 mixed with biases)
+//   pp_mask = 2: single unmasked KV tile (fl 2 on tile 2 only, all other tiles fl 0)
+//   pp_mask = 3: striped tile-class binary mask paired with its 1-bit packed I32 twin (packed_mode = 2)
+struct test_flash_attn_ext_i8qk_pp : public test_flash_attn_ext {
+    const int pp_mask;
+
+    test_flash_attn_ext_i8qk_pp(int pp_mask, int64_t hs, int64_t nh, std::array<int64_t, 2> nr23, int64_t kv, int64_t nb,
+                                bool sinks, ggml_type type_K, ggml_type type_V,
+                                std::array<int32_t, 4> permute = {0, 1, 2, 3}, bool kv_view = true, bool lse = false)
+        : test_flash_attn_ext(hs, hs, nh, nr23, kv, nb, true, sinks, 0.0f, 0.0f, GGML_PREC_F32, type_K, type_V, permute, kv_view),
+          pp_mask(pp_mask) {
+        lse_out = lse;
+        if (pp_mask == 3) {
+            packed_mode = 2;
+        }
+    }
+
+    std::string vars() override {
+        return test_flash_attn_ext::vars() + ",i8qk_pp=" + std::to_string(pp_mask);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "FLASH_ATTN_EXT";
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        if (pp_mask == 3) {
+            const int64_t rows = nb*nr23[1];
+            packed_vis.assign((size_t) (kv*rows), 0);
+            for (int64_t r = 0; r < rows; ++r) {
+                uint8_t * row = packed_vis.data() + r*kv;
+                for (int64_t k = 0; k < kv; ++k) {
+                    const int64_t kt = k / 64;
+                    const int64_t kl = k % 64;
+                    bool vis = false;
+                    if (kt == 0 || kt == 3 || kt == (kv/64) - 1) {
+                        vis = false; // fully masked tile (flags 0)
+                    } else if (kt == 2 || kt == 5) {
+                        vis = true;  // all-zero tile (flags 1)
+                    } else if (kt == 1) {
+                        // mixed tile (flags 2): group 1 has rows completely masked in this tile (tests mu = 0 on -inf)
+                        vis = (r % 128) < 64 ? (kl < 32) : ((r % 4) != 0 && kl >= 32);
+                    } else if (kt == 4) {
+                        vis = ((kl + r) % 3) != 0;
+                    } else {
+                        vis = kl < 1 + (r % 63);
+                    }
+                    row[k] = vis ? 1 : 0;
+                }
+            }
+            test_flash_attn_ext::initialize_tensors(ctx);
+            return;
+        }
+        test_flash_attn_ext::initialize_tensors(ctx);
+        if (pp_mask == 0) {
+            return;
+        }
+        ggml_tensor * m = ggml_get_tensor(ctx, "m");
+        const int64_t rows = ggml_nrows(m);
+        std::vector<ggml_fp16_t> data((size_t) (kv*rows), ggml_fp32_to_fp16(-INFINITY));
+        for (int64_t r = 0; r < rows; ++r) {
+            ggml_fp16_t * row = data.data() + r*kv;
+            for (int64_t k = 0; k < kv; ++k) {
+                const int64_t kt = k / 64;
+                const int64_t kl = k % 64;
+                float v = -INFINITY;
+                if (pp_mask == 2) {
+                    if (kt == 2 && kl < 16 + (r % 32)) {
+                        v = 0.0f;
+                    }
+                } else {
+                    if (kt == 0 || kt == 3 || kt == (kv/64) - 1) {
+                        v = -INFINITY; // fully masked tile (flags 0)
+                    } else if (kt == 2 || kt == 5) {
+                        v = 0.0f;      // all-zero tile (flags 1)
+                    } else if (kt == 1) {
+                        v = ((r % 128) < 64 ? (kl < 32) : ((r % 4) != 0 && kl >= 32)) ? 0.0f : -INFINITY;
+                    } else if (kt == 4) {
+                        v = ((kl + r) % 3) != 0 ? 0.125f*(float) (((k + 3*r) % 9) - 4) : -INFINITY;
+                    } else {
+                        v = kl < 1 + (r % 63) ? 0.0f : -INFINITY;
+                    }
+                }
+                row[k] = ggml_fp32_to_fp16(v);
+            }
+        }
+        ggml_backend_tensor_set(m, data.data(), 0, data.size()*sizeof(ggml_fp16_t));
+    }
+};
+
 // GGML_OP_FLASH_ATTN_EXT with kv_rows: each q slice attends to its own list of K/V cache rows
 struct test_flash_attn_ext_kv_rows : public test_case {
     const int64_t hs;
@@ -19119,6 +19212,12 @@ static void add_ink200_cases(std::vector<std::unique_ptr<test_case>> & cases) {
         cases.emplace_back(new test_mul_mat_id_ai4(GGML_TYPE_AIT3_U, 128, 8, true,  2304, n, 2304));
         cases.emplace_back(new test_mul_mat_id_ai4(GGML_TYPE_AIT3_U, 128, 8, false, 2304, n, 1152, false, false, 1));
         cases.emplace_back(new test_mul_mat_id_ai4(GGML_TYPE_AIT3_U, 4, 3, false, 2304, n, 1152, true));
+    }
+    // [FDS34D] the GGML_TEST_AIV2_PERF=fds34d cases in test mode: AIT4_U at the same shapes, all 128 experts initialized,
+    // widths 1-8, so GGML_CUDA_AI4_FD=2 compares FD bit for bit at the shapes the fds34d perf mode times.
+    for (int n : {1, 2, 3, 4, 5, 6, 7, 8}) {
+        cases.emplace_back(new test_mul_mat_id_ai4(t, 128, 8, true,  2304, n, 2304, false, true));
+        cases.emplace_back(new test_mul_mat_id_ai4(t, 128, 8, false, 2304, n, 1152, false, true));
     }
 }
 
@@ -23948,6 +24047,39 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(t);
         }
     }
+    // [I8QK-PP] Ping-pong int8-QK prefill cases (GGML_CUDA_FA_I8QK_PP default on, =0 = base; PV16 default on).
+    // Covers D = 128 and 256, NS = 1 (Q8_0 / F16) and NS = D/128 (TQ5_0 / TQ6_0 KCB), masks with fully masked tiles
+    // (leading/middle/trailing skip, single live tile, packed 1-bit I32 twin), partial query groups (nb 64/96/200),
+    // plus out-of-scope fallback checks (partial last KV tile 531, sinks, LSE output) under the same flag.
+    for (int64_t hs : {128, 256}) {
+        for (const auto & types : {std::pair{GGML_TYPE_Q8_0,  GGML_TYPE_Q8_0},
+                                   std::pair{GGML_TYPE_Q8_0,  GGML_TYPE_TURBO4_0},
+                                   std::pair{GGML_TYPE_TQ5_0, GGML_TYPE_TURBO4_0},
+                                   std::pair{GGML_TYPE_TQ6_0, GGML_TYPE_TURBO4_0},
+                                   std::pair{GGML_TYPE_F16,   GGML_TYPE_F16}}) {
+            test_cases.emplace_back(new test_flash_attn_ext_i8qk_pp(1, hs, 2, {6, 1}, 512, 200, false, types.first, types.second, {0, 2, 1, 3}, false));
+        }
+        for (const auto & types : {std::pair{GGML_TYPE_Q8_0,  GGML_TYPE_Q8_0},
+                                   std::pair{GGML_TYPE_TQ5_0, GGML_TYPE_TURBO4_0}}) {
+            test_cases.emplace_back(new test_flash_attn_ext_i8qk_pp(1, hs, 2, {6, 1}, 512, 64, false, types.first, types.second));
+            test_cases.emplace_back(new test_flash_attn_ext_i8qk_pp(1, hs, 2, {6, 1}, 512, 96, false, types.first, types.second));
+        }
+        for (const auto & types : {std::pair{GGML_TYPE_Q8_0,  GGML_TYPE_Q8_0},
+                                   std::pair{GGML_TYPE_TQ5_0, GGML_TYPE_TURBO4_0},
+                                   std::pair{GGML_TYPE_F16,   GGML_TYPE_F16}}) {
+            test_cases.emplace_back(new test_flash_attn_ext_i8qk_pp(2, hs, 2, {6, 1}, 512, 128, false, types.first, types.second));
+            test_cases.emplace_back(new test_flash_attn_ext_i8qk_pp(0, hs, 2, {6, 1}, 531, 128, false, types.first, types.second));
+            test_cases.emplace_back(new test_flash_attn_ext_i8qk_pp(1, hs, 2, {6, 1}, 512, 128, true,  types.first, types.second));
+            test_cases.emplace_back(new test_flash_attn_ext_i8qk_pp(1, hs, 2, {6, 1}, 512, 128, false, types.first, types.second, {0, 1, 2, 3}, true, true));
+            test_cases.emplace_back(new test_flash_attn_ext_i8qk_pp(0, hs, 2, {6, 1}, 531, 128, true,  types.first, types.second, {0, 1, 2, 3}, true, true));
+        }
+        for (const auto & types : {std::pair{GGML_TYPE_Q8_0,  GGML_TYPE_Q8_0},
+                                   std::pair{GGML_TYPE_TQ5_0, GGML_TYPE_TURBO4_0},
+                                   std::pair{GGML_TYPE_TQ6_0, GGML_TYPE_TURBO4_0},
+                                   std::pair{GGML_TYPE_F16,   GGML_TYPE_F16}}) {
+            test_cases.emplace_back(new test_flash_attn_ext_i8qk_pp(3, hs, 2, {6, 1}, 512, 200, false, types.first, types.second, {0, 2, 1, 3}, false));
+        }
+    }
 
     // SLOWKV (GGML_SLOWKV): the same verify-width coverage for the other fused D256 pairs. Width 5 takes the compact
     // tile when the switch is on, turbo4/tq6_0 widths 5-8 otherwise the fused (8,8) tile, q8_0/q5_1 the fused tiles at
@@ -26130,6 +26262,26 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
                         }
                     }
                 }
+            }
+            return test_cases;
+        }
+        // GGML_TEST_AIV2_PERF=fd: 4-bit routed experts only (AIT4_U2; the 512-wide sibling has no CUDA MUL_MAT_ID) at the
+        // Flash-Next expert shapes, top 10 of 512, decode widths 1-8, for the GGML_CUDA_AI4_FD / _MAX_N off/on A/B in one binary.
+        if (std::string(getenv("GGML_TEST_AIV2_PERF")) == "fd") {
+            for (auto mk : std::vector<std::pair<int64_t, int64_t>>{{640, 2560}, {2560, 640}}) {
+                for (int64_t n = 1; n <= 8; ++n) {
+                    test_cases.emplace_back(new test_mul_mat_id_ai4(GGML_TYPE_AIT4_U2, 512, 10, mk.second == 2560, mk.first, n, mk.second, false, true));
+                }
+            }
+            return test_cases;
+        }
+        // GGML_TEST_AIV2_PERF=fds34d: the same A/B at the Inkling small-card (S34d) expert shapes: AIT4_U, top 8 of 128,
+        // gate_up 2304 <- 2304 and down 2304 <- 1152, widths 1-8 (16 rows). On Ampere exp-turbo and decode-fast take these
+        // launches first; run with GGML_CUDA_AI4_EXP_TURBO=0 GGML_CUDA_AI4_DECODE_FAST=0 GGML_CUDA_AI_RES_GROUP=0 to reach FD.
+        if (std::string(getenv("GGML_TEST_AIV2_PERF")) == "fds34d") {
+            for (int64_t n = 1; n <= 8; ++n) {
+                test_cases.emplace_back(new test_mul_mat_id_ai4(GGML_TYPE_AIT4_U, 128, 8, true,  2304, n, 2304, false, true));
+                test_cases.emplace_back(new test_mul_mat_id_ai4(GGML_TYPE_AIT4_U, 128, 8, false, 2304, n, 1152, false, true));
             }
             return test_cases;
         }
