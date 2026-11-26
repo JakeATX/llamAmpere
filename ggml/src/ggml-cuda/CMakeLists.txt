@@ -310,6 +310,9 @@ endif()
 if (MSVC)
     # ai4.cu's host stub exceeds the default COFF section limit (C1128); per-file so the other .cu objects stay cached
     set_property(SOURCE ai4.cu APPEND PROPERTY COMPILE_OPTIONS "-Xcompiler=/bigobj")
+    # BUILDFAST: the generated ai4 launcher parts carry ~480 kernel instances each
+    file(GLOB GGML_AI4_SPLIT_SRCS "${CMAKE_CURRENT_SOURCE_DIR}/ai4-split-*.cu")
+    set_property(SOURCE ${GGML_AI4_SPLIT_SRCS} APPEND PROPERTY COMPILE_OPTIONS "-Xcompiler=/bigobj")
     # moe-cpu-split.cpp calls internal ggml-cpu helpers (ggml_vec_silu_f32 ...) that a .so exports by default but a DLL does not
     if (TARGET ggml-cpu AND NOT GGML_BACKEND_DL)
         set_target_properties(ggml-cpu PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)

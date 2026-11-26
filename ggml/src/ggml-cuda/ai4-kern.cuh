@@ -718,7 +718,7 @@ static __global__ void __launch_bounds__(M_SLABS*N_WARPS*32, MINB) gemm(
 
 // ID = true: grid.y = max_tiles (an upper bound of the idmap's token tiles; blocks past hdr[1] exit), N unused
 template <int BN, int STAGES = 3, int NTB = 4, int LAY = LAY_AIT4_U, int XSH = 1, bool ID = false, int N_WARPS = 1, int M_SLABS = GEMM_SLABS, bool PREDECODED = false, int MINB = 1, bool STREAM_A = false, bool J_MAJOR = false, bool X8 = false, bool WHOLE = false, bool SPLIT = false, bool SWAP8 = false, bool FIXED_LOAD = false, bool XPERM = false, bool XOR_X = false>
-static void launch_gemm(const uint8_t * W, const int8_t * Xq, const float * Xs, float * Y, int64_t ldy,
+void launch_gemm(const uint8_t * W, const int8_t * Xq, const float * Xs, float * Y, int64_t ldy,
                         int M, int N, int K, cudaStream_t stream, const idmap & idm = idmap{}, int max_tiles = 0, const int8_t * decoded_weights = nullptr, int split_k = 1) {
     constexpr int decoded = N_WARPS > 1 ? M_SLABS*4*4*32*4 : 0;
     constexpr int smem = STAGES*gemm_stage_bytes<BN, LAY, M_SLABS, PREDECODED, X8, XOR_X>() + decoded;
@@ -1008,7 +1008,7 @@ static void launch_mmv_grp(const mmv_group & grp, const int8_t * Xq, const float
 // ID = true: grid.y = max_experts = an upper bound of the token tiles (ids_max_tiles with bn = MMV_ID_BN; blocks past
 // hdr[1] exit); idm must come from ids_helper with bn = MMV_ID_BN; N unused
 template <int STAGES = 3, int MINB = 6, bool XREG = true, int LAY = LAY_AIT4_U, int XSH = 1, bool ID = false, int WARPS = MMV_WARPS>
-static void launch_mmv(const uint8_t * W, const int8_t * Xq, const float * Xs, float * Y, int64_t ldy,
+void launch_mmv(const uint8_t * W, const int8_t * Xq, const float * Xs, float * Y, int64_t ldy,
                        int M, int N, int K, cudaStream_t stream, const idmap & idm = idmap{}, int max_experts = 1) {
     constexpr int smem = mmv_smem_bytes<STAGES, XREG, LAY, WARPS>();
     static bool attr_set[64] = {};
@@ -1777,7 +1777,7 @@ static __global__ void __launch_bounds__(WARPS*32, MINB) mmvr(
 }
 
 template <int LAY, int XSH, bool ID, int KT, int STAGES = 2, int WARPS = 4, int MINB = 6, bool DIRECT = false, bool FUSED_X = false, int SPLITS = 1, int LOOP_UNROLL = 1, bool SINGLE_N = false, bool SPW = false>
-static void launch_mmvr(const uint8_t * W, const int8_t * Xq, const float * Xs, float * Y, int64_t ldy,
+void launch_mmvr(const uint8_t * W, const int8_t * Xq, const float * Xs, float * Y, int64_t ldy,
                         int M, int N, int K, cudaStream_t stream, const idmap & idm = idmap{}, int max_experts = 1) {
     constexpr int smem = WARPS*STAGES*mmv_stage_bytes<true, LAY>();
     static bool attr_set[64] = {};

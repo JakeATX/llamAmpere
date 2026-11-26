@@ -246,7 +246,7 @@ static __global__ void __launch_bounds__(WARPS*32, 1) ampere_mmv(
 }
 
 template <int BN, int LAY = LAY_AIT4_U, int XSH = 1, bool ID = false, int WARPS = 4, int KT = 0, bool PERM = false, bool XPERM = false>
-static void launch_ampere_mmv(const uint8_t * W, const int8_t * Xq, const float * Xs, float * Y, int64_t ldy,
+void launch_ampere_mmv(const uint8_t * W, const int8_t * Xq, const float * Xs, float * Y, int64_t ldy,
                                int M, int N, int K, cudaStream_t stream, const idmap & idm = idmap{}, int max_tiles = 1) {
     constexpr int smem = ampere_mmv_smem_bytes<BN, LAY, WARPS>();
     if constexpr (smem > 48*1024) {
