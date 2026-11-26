@@ -2297,6 +2297,23 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         }
     }
 
+    // [HCCOMPACT] LLAMA_QWEN_HC_Q8=1 (default off; not exact): Flash-Next hyper-connection projections (the per-layer
+    // down / up / inject weights, merged down+inject, and the trunk and MTP head down / up) are BF16 in the file and
+    // are read whole on every decode step (~1.2 GiB per token on the 3.8 file). With the flag they are stored on the
+    // CUDA device as Q8_0 (an existing type), half the bytes, quantized from the file's BF16 at load. The GGUF and
+    // CPU mappings are unchanged. The fused BF16 HC kernels then decline (they take BF16 only) and the mix runs
+    // unfused on the Q8_0 matmuls; a Q8_0 form of the fused kernels is NEON_NEEDED (W-FN-HCCOMPACT).
+    if (hc_q8_wanted(tn.tensor) && t_meta.type == GGML_TYPE_BF16 && !is_lazy && dev && !ggml_backend_buft_is_host(buft) &&
+            strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA") == 0 &&
+            t_meta.ne[0] % ggml_blck_size(GGML_TYPE_Q8_0) == 0 && ggml_is_contiguous(&t_meta)) {
+        t_meta.type = GGML_TYPE_Q8_0;
+        t_meta.nb[0] = ggml_type_size(t_meta.type);
+        t_meta.nb[1] = ggml_row_size(t_meta.type, t_meta.ne[0]);
+        for (size_t dim = 2; dim < GGML_MAX_DIMS; ++dim) {
+            t_meta.nb[dim] = t_meta.nb[dim - 1] * t_meta.ne[dim - 1];
+        }
+    }
+
     ggml_context * ctx = ctx_for_buft(buft);
 
     // if duplicated, check if the original tensor was allocated in the same buffer type context and avoid creating a new one
@@ -2319,6 +2336,23 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     }
 
     return tensor;
+}
+
+bool llama_model_loader::hc_q8_wanted(const llm_tensor t) const {
+    static const bool on = [] { const char * e = getenv("LLAMA_QWEN_HC_Q8"); return e && atoi(e) != 0; }();
+    if (!on || get_arch() != LLM_ARCH_QWEN4EXP) {
+        return false;
+    }
+    switch (t) {
+        case LLM_TENSOR_HC_ATTN_DOWN:  case LLM_TENSOR_HC_ATTN_UP: case LLM_TENSOR_HC_ATTN_INJECT:
+        case LLM_TENSOR_HC_FFN_DOWN:   case LLM_TENSOR_HC_FFN_UP:  case LLM_TENSOR_HC_FFN_INJECT:
+        case LLM_TENSOR_HC_ATTN_DOWN_INJECT: case LLM_TENSOR_HC_FFN_DOWN_INJECT:
+        case LLM_TENSOR_HC_HEAD_DOWN:  case LLM_TENSOR_HC_HEAD_UP:
+        case LLM_TENSOR_NEXTN_HC_HEAD_DOWN: case LLM_TENSOR_NEXTN_HC_HEAD_UP:
+            return true;
+        default:
+            return false;
+    }
 }
 
 bool llama_model_loader::router_bf16_exact_check(const char * name) const {
@@ -2769,6 +2803,8 @@ bool llama_model_loader::load_all_data(
 
     size_t router_bf16_bytes = 0;
     size_t router_bf16_count = 0;
+    size_t hc_q8_bytes = 0;
+    size_t hc_q8_count = 0;
     // staging buffer for non-host buffers without async uploads, reused because a fresh allocation per tensor page faults on every load
     std::vector<no_init<uint8_t>> read_buf;
     for (struct ggml_tensor * cur : tensors) {
@@ -2801,6 +2837,29 @@ bool llama_model_loader::load_all_data(
             size_done += source_size;
             router_bf16_bytes += source_size - n_size;
             ++router_bf16_count;
+            continue;
+        }
+
+        // [HCCOMPACT] a BF16 file tensor that create_tensor placed as Q8_0 (LLAMA_QWEN_HC_Q8=1): quantize row by row
+        if (cur->type == GGML_TYPE_Q8_0 && weight->tensor->type == GGML_TYPE_BF16) {
+            const int64_t n_per_row = cur->ne[0];
+            const int64_t nrows     = ggml_nelements(cur) / n_per_row;
+            if (!cur->data || !cur->buffer || ggml_backend_buffer_is_host(cur->buffer) ||
+                    ggml_nelements(cur) != ggml_nelements(weight->tensor) || weight->tensor->ne[0] != n_per_row) {
+                throw std::runtime_error(format("invalid Q8_0 HC allocation for '%s'", cur->name));
+            }
+            const size_t source_size = ggml_nbytes(weight->tensor);
+            std::vector<ggml_bf16_t> staging(use_mmap ? 0 : ggml_nelements(cur));
+            const auto * source = static_cast<const ggml_bf16_t *>(load_data_range(*weight, 0, source_size, staging.data()));
+            std::vector<float> f32(ggml_nelements(cur));
+            ggml_bf16_to_fp32_row(source, f32.data(), ggml_nelements(cur));
+            std::vector<uint8_t> q(n_size);
+            const size_t written = ggml_quantize_chunk(GGML_TYPE_Q8_0, f32.data(), q.data(), 0, nrows, n_per_row, nullptr);
+            GGML_ASSERT(written == n_size);
+            ggml_backend_tensor_set(cur, q.data(), 0, n_size);
+            size_done += source_size;
+            hc_q8_bytes += source_size - n_size;
+            ++hc_q8_count;
             continue;
         }
 
@@ -2966,6 +3025,10 @@ bool llama_model_loader::load_all_data(
         size_done += n_size;
     }
 
+    if (hc_q8_count) {
+        LLAMA_LOG_INFO("%s: LLAMA_QWEN_HC_Q8: %zu HC tensors stored as Q8_0 on CUDA, %.2f MiB less weight storage\n",
+                __func__, hc_q8_count, hc_q8_bytes / 1048576.0);
+    }
     if (router_bf16_count) {
         LLAMA_LOG_INFO("%s: BF16 router storage (exact, F32 sum order): %zu CUDA tensors, %.2f MiB less weight storage\n",
                 __func__, router_bf16_count, router_bf16_bytes / 1048576.0);

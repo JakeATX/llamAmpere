@@ -103,6 +103,8 @@ struct llama_model_loader {
     // fork: per-tensor answer to "is every F32 router value exactly BF16-representable" (low 16 bits zero)
     mutable std::unordered_map<std::string, bool> router_bf16_exact;
     bool router_bf16_exact_check(const char * name) const;
+    // [HCCOMPACT] LLAMA_QWEN_HC_Q8=1 and t is a Flash-Next HC projection weight
+    bool hc_q8_wanted(llm_tensor t) const;
     std::set<const ggml_tensor *> arena_tensors;
     std::unique_ptr<llama_moe_arena> load_moe_arena(llama_progress_callback callback, void * user_data, bool fit_ram = false);
 
