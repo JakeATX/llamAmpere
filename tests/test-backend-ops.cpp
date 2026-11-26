@@ -17393,7 +17393,7 @@ struct test_flash_attn_ext_large_logits : public test_flash_attn_ext {
     }
 };
 
-// [I8QK-PP] Ping-pong int8-QK prefill coverage (GGML_CUDA_FA_I8QK_PP=1):
+// [I8QK-PP] Ping-pong int8-QK prefill coverage (GGML_CUDA_FA_I8QK_PP default on; =0 runs the base kernel):
 //   pp_mask = 0: standard mask (used for partial-KV / sinks / LSE fallback checks)
 //   pp_mask = 1: striped tile-class F16 mask (fl 0 leading/middle/trailing skip, fl 1 all-zero, fl 2 mixed with biases)
 //   pp_mask = 2: single unmasked KV tile (fl 2 on tile 2 only, all other tiles fl 0)
@@ -24047,7 +24047,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(t);
         }
     }
-    // [I8QK-PP] Ping-pong int8-QK prefill cases (GGML_CUDA_FA_I8QK_PP=1; PV16 default on).
+    // [I8QK-PP] Ping-pong int8-QK prefill cases (GGML_CUDA_FA_I8QK_PP default on, =0 = base; PV16 default on).
     // Covers D = 128 and 256, NS = 1 (Q8_0 / F16) and NS = D/128 (TQ5_0 / TQ6_0 KCB), masks with fully masked tiles
     // (leading/middle/trailing skip, single live tile, packed 1-bit I32 twin), partial query groups (nb 64/96/200),
     // plus out-of-scope fallback checks (partial last KV tile 531, sinks, LSE output) under the same flag.
