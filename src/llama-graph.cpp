@@ -2597,7 +2597,7 @@ ggml_tensor * llm_graph_context::build_head_hotword(
     const int64_t n_vocab = logits->ne[0];
     const int64_t n_tok   = logits->ne[1];
     ggml_tensor * hot = ggml_mul_mat(ctx0, w, embd); // [K, n_tok]
-    ggml_mul_mat_set_prec(hot, GGML_PREC_F32);
+    ggml_prec_set_acc(hot, GGML_PREC_F32);
     cb(hot, "result_output_hot", -1);
     // one logit per row: [1, n_vocab, n_tok] destination, [1, K, n_tok] source, ids [K, 1] broadcast over tokens
     ggml_tensor * dst = ggml_set_rows(ctx0, ggml_reshape_3d(ctx0, logits, 1, n_vocab, n_tok),
