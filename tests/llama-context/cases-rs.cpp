@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <string>
 #include <vector>
 
@@ -487,11 +488,104 @@ struct case_shared_seq_reserve : ctx_test {
     }
 };
 
+
+// every rollback seq_rm accepts must restore the exact state: after a ubatch of n tokens (mode "ub") or after n
+// single-token ubatches (mode "1x"), roll back r and decode the token at the new end; compare its logits against a
+// fresh context that decoded the same tokens without the rollback (same ubatch pattern, just r fewer tokens)
+struct case_rollback_exact : ctx_test {
+    test_group group() const override { return TEST_GROUP_RS; }
+
+    const char * name() const override { return "rollback_exact"; }
+
+    const char * description() const override {
+        return "every accepted rollback restores the state a fresh decode reaches";
+    }
+
+    case_result run(model_run & mr) const override {
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
+
+        constexpr llama_pos n_prefix = 16;
+        // dummy models drift up to ~1.7e-5 between ubatch shapes (see replay); a wrong snapshot is orders larger
+        constexpr double nmse_eps = 1e-4;
+
+        const auto make_ctx = [&]() {
+            ctx_opts opts;
+            opts.n_batch   = 64;
+            opts.n_ubatch  = 64;
+            opts.n_seq_max = 1;
+            opts.n_rs_seq  = 8;
+            return mr.ctx(opts);
+        };
+
+        llama_context_ptr probe = make_ctx();
+        if (!probe) {
+            return case_result::fail();
+        }
+        const uint32_t n_rs_seq = llama_n_rs_seq(probe.get());
+        probe.reset();
+        if (n_rs_seq == 0) {
+            return case_result::skip("n_rs_seq is disabled");
+        }
+
+        // decode positions [p0, p1) as one ubatch or one token at a time
+        const auto run = [&](llama_context * ctx, bool single, llama_pos p0, llama_pos p1) {
+            if (!single) {
+                return p1 <= p0 || decode_gen(ctx, n_vocab, 0, p0, p1);
+            }
+            for (llama_pos p = p0; p < p1; ++p) {
+                if (!decode_gen(ctx, n_vocab, 0, p, p + 1)) {
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        std::string report;
+        int n_accepted = 0;
+        bool bad = false;
+        for (const bool single : { false, true }) {
+            for (const uint32_t n : { 1u, 2u, n_rs_seq, n_rs_seq + 1, n_rs_seq + 2, 2*n_rs_seq + 3 }) {
+                const llama_pos pos_end = n_prefix + (llama_pos) n;
+                for (uint32_t r = std::min(n, n_rs_seq + 1); r >= 1; --r) {
+                    llama_context_ptr ctx = make_ctx();
+                    CTX_REQUIRE(ctx && decode_gen(ctx.get(), n_vocab, 0, 0, n_prefix) && run(ctx.get(), single, n_prefix, pos_end),
+                            "the prefix / ubatch decode failed");
+                    const llama_pos p_new = pos_end - (llama_pos) r;
+                    if (!llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, p_new, -1)) {
+                        continue;
+                    }
+                    n_accepted++;
+
+                    llama_context_ptr ref = make_ctx();
+                    CTX_REQUIRE(ref && decode_gen(ref.get(), n_vocab, 0, 0, n_prefix) && run(ref.get(), single, n_prefix, p_new),
+                            "the reference decode failed");
+
+                    const llama_token tok = gen_token(n_vocab, 0, p_new);
+                    CTX_REQUIRE(decode_one(ctx.get(), tok, p_new) && decode_one(ref.get(), tok, p_new), "the probe decode failed");
+                    const float * a = llama_get_logits_ith(ctx.get(), 0);
+                    const float * b = llama_get_logits_ith(ref.get(), 0);
+                    CTX_REQUIRE(a && b, "missing probe logits");
+                    const logits_diff d = compare_logits(a, b, n_vocab);
+                    const bool ok = d.n_nan == 0 && d.nmse() <= nmse_eps;
+                    char buf[96];
+                    snprintf(buf, sizeof(buf), " %s n=%u r=%u nmse=%.1e%s;", single ? "1x" : "ub", n, r, d.nmse(), ok ? "" : " WRONG");
+                    report += buf;
+                    bad = bad || !ok;
+                }
+            }
+        }
+        TLOG_INF("%s: %d accepted rollbacks checked:%s\n", __func__, n_accepted, report.c_str());
+        CTX_REQUIRE(!bad, "an accepted rollback restored a wrong state:" + report);
+        return case_result::pass();
+    }
+};
+
 std::vector<ctx_test_ptr> make_rs_cases() {
     std::vector<ctx_test_ptr> cases;
 
     cases.push_back(std::make_unique<case_rollback>());
     cases.push_back(std::make_unique<case_rollback_bound>());
+    cases.push_back(std::make_unique<case_rollback_exact>());
     cases.push_back(std::make_unique<case_multi_seq_split_replay>());
     cases.push_back(std::make_unique<case_shared_seq_reserve>());
 
