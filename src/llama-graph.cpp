@@ -9458,6 +9458,14 @@ ggml_tensor * llm_graph_context::build_rs_conv_span(
 
     ggml_tensor * history = ggml_get_rows(ctx0, win_view, col_off_view);
     ggml_build_forward_expand(gf, history);
+    {
+        // [CONVSPAN] engagement (WARN, once for one sequence and once for several): the offset gather is in the graph
+        static std::atomic<int> n_logged[2] = {{0}, {0}};
+        if (n_logged[n_seqs > 1 ? 1 : 0].fetch_add(1) == 0) {
+            LLAMA_LOG_WARN("[CONVSPAN] offset gather built: n_seqs %d, span_w %lld, K %lld (logged once per 1 / several seqs)\n",
+                    n_seqs, (long long) span_w, (long long) K);
+        }
+    }
     return ggml_reshape_3d(ctx0, history, n_cols, n_channels, n_seqs);
 }
 
@@ -9494,6 +9502,14 @@ void llm_graph_context::build_conv_state_span_store(
             cell_offs);
 
     ggml_build_forward_expand(gf, ggml_cpy(ctx0, span_src, span_dst));
+    {
+        // [CONVSPAN] engagement (WARN, once for one sequence and once for several): the span store is in the graph
+        static std::atomic<int> n_logged[2] = {{0}, {0}};
+        if (n_logged[n_seqs > 1 ? 1 : 0].fetch_add(1) == 0) {
+            LLAMA_LOG_WARN("[CONVSPAN] span store built: n_seqs %lld, n_seq_tokens %lld, Kw %lld, span_cols %lld (logged once per 1 / several seqs)\n",
+                    (long long) n_seqs, (long long) n, (long long) Kw, (long long) span_cols);
+        }
+    }
 }
 
 ggml_tensor * llm_graph_context::build_rwkv_token_shift_load(

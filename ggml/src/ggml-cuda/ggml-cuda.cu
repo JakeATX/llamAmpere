@@ -8390,6 +8390,30 @@ static bool ggml_cuda_try_gdn_conv_norm(ggml_backend_cuda_context & ctx, ggml_cg
 }
 
 // fills cuda_ctx->conv_rings and marks the nodes the planned ssm_conv launches replace
+// [CONVSPAN] diagnostics, only with LLAMA_INKLING2_CONV_SPAN set (flag off: no output): the first conv ring refusal and the
+// first fused launch with a span window, each once for one sequence (n_s == 1) and once for several, at WARN (the server log
+// drops INFO). A refusal is not an error: the graph's own CONCAT / span CPY nodes then run unfused.
+static void ggml_cuda_conv_span_diag(const ggml_tensor * conv, const ggml_cuda_conv_ring_match & m, bool fused) {
+    static const bool on = [] { const char * e = getenv("LLAMA_INKLING2_CONV_SPAN"); return e && *e && atoi(e) != 0; }();
+    if (!on) {
+        return;
+    }
+    bool span = false;
+    for (int k = 0; fused && k < m.n_win; ++k) {
+        span = span || m.win[k].is_span;
+    }
+    if (fused && !span) {
+        return;
+    }
+    static std::atomic<int> n_logged[2][2] = {{{0}, {0}}, {{0}, {0}}};
+    const int several = conv->ne[2] > 1 ? 1 : 0;
+    if (n_logged[fused ? 1 : 0][several].fetch_add(1) == 0) {
+        GGML_LOG_WARN("[CONVSPAN] conv ring %s: %s n_t %lld n_s %lld (%s; logged once per 1 / several seqs)\n",
+                fused ? "fused span store" : "refused", conv->name, (long long) conv->ne[1], (long long) conv->ne[2],
+                fused ? "span window" : (m.why ? m.why : "?"));
+    }
+}
+
 static void ggml_cuda_conv_ring_plan(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph,
                                      std::vector<uint8_t> & skip) {
     cuda_ctx->conv_rings.clear();
@@ -8407,6 +8431,7 @@ static void ggml_cuda_conv_ring_plan(ggml_backend_cuda_context * cuda_ctx, const
             continue;
         }
         if (!ggml_cuda_conv_ring_match_at(cgraph, i, m) || !ggml_cuda_conv_ring_check(cgraph, i, m)) {
+            ggml_cuda_conv_span_diag(conv, m, false);
             static bool logged_refuse = false;
             if (!logged_refuse && ggml_cuda_conv_ring_prefill_enabled() && conv->ne[1] > GGML_CUDA_CONV_RING_MAX_T) {
                 logged_refuse = true;
@@ -8423,6 +8448,7 @@ static void ggml_cuda_conv_ring_plan(ggml_backend_cuda_context * cuda_ctx, const
             }
         }
 
+        ggml_cuda_conv_span_diag(conv, m, true);
         ggml_backend_cuda_context::conv_ring_entry e;
         e.conv           = conv;
         e.args.state     = (const float *) m.concat->src[0]->data;

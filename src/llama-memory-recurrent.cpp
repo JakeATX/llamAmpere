@@ -112,7 +112,8 @@ llama_memory_recurrent::llama_memory_recurrent(
         this->conv_span_cols = this->conv_span ? (hparams.n_shortconv_l_cache - 1 + n_rs_seq) : 0;
         if (n_rs_seq > 0) {
             if (this->conv_span) {
-                LLAMA_LOG_INFO("%s: rollback layout = conv_span (n_rs_seq %u, span_cols %u, 1 plane, LLAMA_INKLING2_CONV_SPAN=1)\n",
+                // WARN: the server log drops INFO, and the gate reads this line
+                LLAMA_LOG_WARN("%s: rollback layout = conv_span (n_rs_seq %u, span_cols %u, 1 plane, LLAMA_INKLING2_CONV_SPAN=1)\n",
                         __func__, n_rs_seq, this->conv_span_cols);
             } else {
                 // one line so A/B cells can confirm the rollback layout from the server log
