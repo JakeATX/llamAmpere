@@ -237,6 +237,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-sampling.cpp  LABEL behavior)   # fork: uses common/sampling.h, so keep the llama-common default link
     llama_build_and_test(test-sampler-topk-exact.cpp)
     llama_build_and_test(test-sampler-topk-law.cpp)    # [HOSTGAP08]
+    llama_build_and_test(test-sampler-presort-cull.cpp)   # fork LOGITCULL: opt-in pre-sort cull == no cull, bit for bit
     llama_build_and_test(test-spec-beat.cpp)
     llama_build_and_test(test-reasoning-budget.cpp  LABEL behavior)
     llama_build_and_test(test-grammar-parser.cpp  LABEL behavior  LINK llama)

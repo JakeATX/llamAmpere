@@ -8,6 +8,7 @@
 #include "ggml-cpp.h"
 
 #include <array>
+#include <atomic>
 #include <algorithm>
 #include <cassert>
 #include <cfloat>
@@ -16,6 +17,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <functional>
 #include <numeric>
 #include <random>
 #include <unordered_map>
@@ -133,8 +135,65 @@ struct ring_buffer {
     std::vector<T> data;
 };
 
+static void llama_token_data_array_partial_sort_impl(const llama_token_data_array & cur, int npartial, std::vector<llama_token_data> & res);
+
+// LOGITCULL (opt-in LLAMA_SAMPLER_PRESORT_CULL=1, read per eligible call; default off): before the bucket partial sort,
+// keep only the candidates that can land in a bucket the sort reads, in their original order. Exact: the sort below
+// reads only the histogram counts of buckets >= ib and the original-order subsequence of those buckets' candidates,
+// and both are unchanged when every dropped candidate sits in a bucket < ib. Proof of that bound: a candidate y is
+// dropped only if y <= t, with -9.5 <= t <= 9.5, and the pass also counts the candidates z >= u (u > t + 3/scale);
+// (and z <= 1e6, so its bucket conversion is in range); it is used only if that count is >= npartial. Then bucket(z) >= bucket(y) + 1 for every such pair (|float error|
+// of scale*v + inter is far below 1 in that range; the clamps at 0 and nbuckets-1 cannot merge them), so >= npartial
+// candidates sit at or above min bucket(z) > bucket(y), hence ib > bucket(y). NaN is never dropped (y <= t is false).
+// t comes from a 1-in-16 sample of the logits (a rank ~4x npartial); a bad sample only costs the fallback.
+static bool llama_presort_cull(const llama_token_data_array & cur, int npartial, std::vector<llama_token_data> & kept) {
+    constexpr int   stride = 16;
+    constexpr float width  = 20.0f/128;   // one bucket of llama_token_data_array_partial_sort_impl
+    std::vector<float> smp;
+    smp.reserve(cur.size/stride + 1);
+    for (size_t i = 0; i < cur.size; i += stride) {
+        if (!std::isnan(cur.data[i].logit)) { smp.push_back(cur.data[i].logit); }
+    }
+    const size_t r = std::min(smp.size(), (size_t) 4*npartial/stride + 8);
+    if (r == 0 || r >= smp.size()) { return false; }
+    std::nth_element(smp.begin(), smp.begin() + (r - 1), smp.end(), std::greater<float>());
+    const float t = std::min(smp[r - 1] - 3*width, 9.5f);
+    if (!(t >= -9.5f)) { return false; }
+    const float u = t + 4*width;
+    int64_t n_hi = 0;
+    kept.clear();
+    kept.reserve((size_t) 8*npartial);
+    for (size_t i = 0; i < cur.size; ++i) {
+        const float v = cur.data[i].logit;
+        n_hi += v >= u && v <= 1.0e6f;   // above 2^31/scale the bucket's float->int conversion is out of range
+        if (!(v <= t)) { kept.push_back(cur.data[i]); }
+    }
+    return n_hi >= npartial;
+}
+
 // writes result in res, does not mutate cur
 static void llama_token_data_array_partial_sort(const llama_token_data_array & cur, int npartial, std::vector<llama_token_data> & res) {
+    if (npartial > 0 && (size_t) npartial*16 <= cur.size) {
+        const char * e = getenv("LLAMA_SAMPLER_PRESORT_CULL");
+        const int mode = e ? atoi(e) : 0;   // 1 = on, ENGAGED logged once per process; 2 = on, logged at every cull (unit test)
+        if (mode != 0) {
+            std::vector<llama_token_data> kept;
+            if (llama_presort_cull(cur, npartial, kept)) {
+                static std::atomic<bool> logged{false};
+                if (!logged.exchange(true) || mode == 2) {
+                    LLAMA_LOG_INFO("%s: LLAMA_SAMPLER_PRESORT_CULL ENGAGED: sorting %zu of %zu candidates (npartial %d)\n",
+                                   __func__, kept.size(), cur.size, npartial);
+                }
+                const llama_token_data_array sub = { kept.data(), kept.size(), -1, false };
+                llama_token_data_array_partial_sort_impl(sub, npartial, res);
+                return;
+            }
+        }
+    }
+    llama_token_data_array_partial_sort_impl(cur, npartial, res);
+}
+
+static void llama_token_data_array_partial_sort_impl(const llama_token_data_array & cur, int npartial, std::vector<llama_token_data> & res) {
     static const auto comp = [](const llama_token_data & a, const llama_token_data & b) {
         return a.logit > b.logit;
     };

@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <type_traits>
@@ -1238,6 +1239,49 @@ static inline bool slab_is_v2(size_t row_bytes, int k, int64_t K) {
     return K % AI4V2_BK == 0 && row_bytes*AI4_TR == (size_t) (K/AI4V2_BK)*AI4V2_BLOCK_BYTES(k);
 }
 
+// CPUPF (opt-in GGML_MOE_AI_HOST_PF=1): software prefetch along the weight stream of the slab kernels below. Each unit
+// step asks for the bytes one distance ahead of the bytes it reads (the stream runs on into the next 16-row slab or R8
+// group, which the next call reads). A prefetch is a hint only: no arithmetic, no store and no fault changes, so the
+// output is bit-identical on or off (test-moe-ai-rows checks it). Off (unset or 0) returns 0 and no prefetch is issued:
+// the kernels read the value once per call and test it once per 128-K unit (in r8_group: once per unit of each token-tile
+// call, and only the first token tile of a group prefetches, so nt > 4 does not repeat the hints).
+// GGML_MOE_AI_HOST_PF_DIST = distance in bytes, default 2048, clamped to [64, 65536]: about two units of a k = 4 slab,
+// the distance the IQ row kernels measured best (GGML_MOE_CPU_SPLIT_PF, CPUCMP r8), so one unit of decode work covers
+// the DRAM latency of the line it asked for without running so far ahead that L1 evicts it first.
+static int host_pf_dist() {
+    static const int d = [] {
+        const char * e = getenv("GGML_MOE_AI_HOST_PF");
+        if (!e || atoi(e) <= 0) { return 0; }
+        const char * v = getenv("GGML_MOE_AI_HOST_PF_DIST");
+        const int x = std::min(65536, std::max(64, v ? atoi(v) : 2048));
+        // engage proof: the first slab kernel call of this build (static init runs on that call, so a graph that is
+        // only built, never computed, prints nothing)
+        fprintf(stderr, "[moe-ai] CPUPF ENGAGED: AI+ host slab prefetch %d B ahead (GGML_MOE_AI_HOST_PF)\n", x);
+        return x;
+    }();
+    return d;
+}
+
+// prefetch (read, all cache levels) every 64-byte line of [p, p + n); p may run past the tensor end (a prefetch never faults)
+static inline void host_pf_span(const uint8_t * p, size_t n) {
+    const uintptr_t e = (uintptr_t) p + n;
+    for (uintptr_t q = (uintptr_t) p & ~(uintptr_t) 63; q < e; q += 64) {
+#if defined(__GNUC__) || defined(__clang__)
+        __builtin_prefetch((const void *) q, 0, 3);
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+        _mm_prefetch((const char *) q, _MM_HINT_T0);
+#else
+        (void) q;
+#endif
+    }
+}
+
+// unit u of nu over a slab stream of `bytes` at base: prefetch that unit's share of the stream, pf bytes ahead
+static inline void host_pf_unit(const uint8_t * base, size_t bytes, int64_t u, int64_t nu, int pf) {
+    const size_t o0 = (size_t) (u*(int64_t) bytes/nu), o1 = (size_t) ((u + 1)*(int64_t) bytes/nu);
+    host_pf_span((const uint8_t *) ((uintptr_t) base + o0 + (size_t) pf), o1 - o0);
+}
+
 struct unit_src {
     const uint8_t * slab;
     int k, ub, tb;
@@ -1252,13 +1296,16 @@ struct unit_src {
 };
 
 static void slab_rows(const char * w, size_t row_bytes, int k, uint32_t C, int64_t a, int64_t b, int64_t K, int nt,
-                      const float * const * y, float * const * o, int path = -1) {
+                      const float * const * y, float * const * o, int path = -1, int pf = -1) {
     unit_src us((const uint8_t *) w + (size_t) a*row_bytes, row_bytes, k, K);
     const int tw = AIK_TILE_WORDS(k);
     float acc[8][AI4_TR] = {};
     uint32_t E[AIK_TILE_WORDS(5) + 3 + 4] = {};  // k <= 5; +4 words of slack for row_levels_shuf's 16-byte lane loads
-    for (int64_t u = 0; u < K/AI4U_UK; ++u) {
+    if (pf < 0) { pf = host_pf_dist(); }   // CPUPF: -1 = env, 0 = off
+    const int64_t nu = K/AI4U_UK;
+    for (int64_t u = 0; u < nu; ++u) {
         const ublk blk = us.at(u);
+        if (pf) { host_pf_unit(us.slab, (size_t) AI4_TR*row_bytes, u, nu, pf); }
         const uint16_t * dh  = blk.dh;
         const uint32_t * wd  = (const uint32_t *) blk.w;
 #if defined(__AVX2__) && defined(__FMA__)
@@ -1328,11 +1375,14 @@ static void slab_rows(const char * w, size_t row_bytes, int k, uint32_t C, int64
 // scalar = true forces the scalar reference (the test checks AVX2 == scalar bit for bit). vbmi: -1 = AVX-512 VBMI+VNNI
 // kernel when GGML_MOE_AI_HOST_Q8_VBMI=1 and the host has it, 0 = never, 1 = whenever the host has it (test/bench).
 static void slab_rows_q8(const char * w, size_t row_bytes, int k, uint32_t C, int64_t a, int64_t b, int64_t K, int nt,
-                         const void * const * xq, float * const * o, bool scalar = false, int vbmi = -1, int lv = -1) {
+                         const void * const * xq, float * const * o, bool scalar = false, int vbmi = -1, int lv = -1, int pf = -1) {
     unit_src us((const uint8_t *) w + (size_t) a*row_bytes, row_bytes, k, K);
     float acc[8][AI4_TR] = {};
-    for (int64_t u = 0; u < K/AI4U_UK; ++u) {
+    if (pf < 0) { pf = host_pf_dist(); }   // CPUPF: -1 = env, 0 = off
+    const int64_t nu = K/AI4U_UK;
+    for (int64_t u = 0; u < nu; ++u) {
         ublk blk = us.at(u);
+        if (pf) { host_pf_unit(us.slab, (size_t) AI4_TR*row_bytes, u, nu, pf); }
 #if defined(__AVX2__) && defined(__FMA__)
 #if defined(__GNUC__)
         if (!scalar && C != 0 && (vbmi > 0 || (vbmi < 0 && use_q8_vbmi())) && unit_rows_q8_vbmi(blk, k, C, nt, xq, u*AI4U_UK, K, acc)) {
@@ -1375,8 +1425,9 @@ static inline bool r8_ok(int k, uint32_t C, int64_t n_out, int64_t K) {
 #if defined(__AVX2__) && defined(__FMA__)
 // slab_rows_q8 for one full 16-row slab (a % 16 == 0) that also writes the slab's R8 words and scales into slot R
 // (needs r8_ok). Output equals slab_rows_q8 bit for bit (same AVX2 dots, only stores added).
-static void slab_rows_q8_keep(const char * w, size_t row_bytes, int k, uint32_t C, int64_t a, int64_t n_out, int64_t K, int nt,
-                              const void * const * xq, float * const * o, uint8_t * R) {
+// pf: CPUPF prefetch distance (0 = off); slab_rows_q8_keep below = this with the env value
+static void slab_rows_q8_keep_pf(const char * w, size_t row_bytes, int k, uint32_t C, int64_t a, int64_t n_out, int64_t K, int nt,
+                                 const void * const * xq, float * const * o, uint8_t * R, int pf) {
     unit_src us((const uint8_t *) w + (size_t) a*row_bytes, row_bytes, k, K);
     const int64_t nu = K/AI4U_UK, g0 = a/8;
     int8_t * W = (int8_t *) R + g0*K*8;
@@ -1384,6 +1435,7 @@ static void slab_rows_q8_keep(const char * w, size_t row_bytes, int k, uint32_t 
     float acc[8][AI4_TR] = {};
     for (int64_t u = 0; u < nu; ++u) {
         ublk blk = us.at(u);
+        if (pf) { host_pf_unit(us.slab, (size_t) AI4_TR*row_bytes, u, nu, pf); }
         memcpy(S + (g0*nu + u)*8, blk.dh, 16);
         memcpy(S + ((g0 + 1)*nu + u)*8, blk.dh + 8, 16);
         int8_t * Wu = W + u*AI4U_UK*8;
@@ -1392,18 +1444,23 @@ static void slab_rows_q8_keep(const char * w, size_t row_bytes, int k, uint32_t 
     }
     for (int t = 0; t < nt; ++t) { for (int r = 0; r < AI4_TR; ++r) { o[t][r] = acc[t][r]; } }
 }
+static void slab_rows_q8_keep(const char * w, size_t row_bytes, int k, uint32_t C, int64_t a, int64_t n_out, int64_t K, int nt,
+                              const void * const * xq, float * const * o, uint8_t * R) {
+    slab_rows_q8_keep_pf(w, row_bytes, k, C, a, n_out, K, nt, xq, o, R, host_pf_dist());
+}
 
 // one 8-row group, NT tokens: per 4 K one activation broadcast, |w| x sign(q, w) (|w| <= 128, |q| <= 127: no int16
 // saturation), pair sums to int32 lanes (one lane per row)
 template <int NT>
 static MOE_AI_INLINE void r8_group(const int8_t * wg, const uint16_t * sg, int64_t K, int qb,
                                                            const int8_t (*q)[8192], const float * const * d, float (*o)[AI4_TR],
-                                                           int r0) {
+                                                           int r0, int pf) {
     const __m256i ones = _mm256_set1_epi16(1);
     const int qbu = qb < AI4U_UK ? qb : AI4U_UK;
     __m256 accf[NT];
     for (int t = 0; t < NT; ++t) { accf[t] = _mm256_setzero_ps(); }
     for (int64_t u = 0; u < K/AI4U_UK; ++u) {
+        if (pf) { host_pf_span((const uint8_t *) ((uintptr_t) wg + (size_t) u*AI4U_UK*8 + (size_t) pf), (size_t) AI4U_UK*8); }   // CPUPF: the group's words run on into the next group
         __m256 rs[NT];
         for (int t = 0; t < NT; ++t) { rs[t] = _mm256_setzero_ps(); }
         for (int b0 = 0; b0 < AI4U_UK; b0 += qbu) {
@@ -1430,7 +1487,9 @@ static MOE_AI_INLINE void r8_group(const int8_t * wg, const uint16_t * sg, int64
 }
 
 // hit: rows [a, a + 16) of a filled slot R, nt <= 8 tokens (xq = quant_q8 buffers), same output as slab_rows_q8
-static void slab_rows_r8(const uint8_t * R, int64_t a, int64_t n_out, int64_t K, int nt, const void * const * xq, float * const * o) {
+// pf: CPUPF prefetch distance (0 = off); slab_rows_r8 below = this with the env value
+static void slab_rows_r8_pf(const uint8_t * R, int64_t a, int64_t n_out, int64_t K, int nt, const void * const * xq, float * const * o,
+                            int pf) {
     alignas(32) int8_t q[8][8192];   // plain int8 activations (the q8 buffer holds them as duplicated int16 pairs)
     const float * d[8];
     for (int t = 0; t < nt; ++t) {
@@ -1454,16 +1513,20 @@ static void slab_rows_r8(const uint8_t * R, int64_t a, int64_t n_out, int64_t K,
         const uint16_t * sg = (const uint16_t *) (R + r8_w_bytes(n_out, K)) + gi*nu*8;
         for (int t0 = 0; t0 < nt; ) {
             const int n = nt - t0 >= 4 ? (nt - t0 == 5 ? 3 : 4) : nt - t0;   // 5 = 3 + 2, 6 = 4 + 2, 7 = 4 + 3, 8 = 4 + 4
+            const int gpf = t0 == 0 ? pf : 0;   // CPUPF: the first token tile already asked for this group's lines
             switch (n) {
-                case 1:  r8_group<1>(wg, sg, K, qb, q + t0, d + t0, acc + t0, g*8); break;
-                case 2:  r8_group<2>(wg, sg, K, qb, q + t0, d + t0, acc + t0, g*8); break;
-                case 3:  r8_group<3>(wg, sg, K, qb, q + t0, d + t0, acc + t0, g*8); break;
-                default: r8_group<4>(wg, sg, K, qb, q + t0, d + t0, acc + t0, g*8); break;
+                case 1:  r8_group<1>(wg, sg, K, qb, q + t0, d + t0, acc + t0, g*8, gpf); break;
+                case 2:  r8_group<2>(wg, sg, K, qb, q + t0, d + t0, acc + t0, g*8, gpf); break;
+                case 3:  r8_group<3>(wg, sg, K, qb, q + t0, d + t0, acc + t0, g*8, gpf); break;
+                default: r8_group<4>(wg, sg, K, qb, q + t0, d + t0, acc + t0, g*8, gpf); break;
             }
             t0 += n;
         }
     }
     for (int t = 0; t < nt; ++t) { for (int r = 0; r < AI4_TR; ++r) { o[t][r] = acc[t][r]; } }
+}
+static void slab_rows_r8(const uint8_t * R, int64_t a, int64_t n_out, int64_t K, int nt, const void * const * xq, float * const * o) {
+    slab_rows_r8_pf(R, a, n_out, K, nt, xq, o, host_pf_dist());
 }
 #else
 static void slab_rows_q8_keep(const char *, size_t, int, uint32_t, int64_t, int64_t, int64_t, int, const void * const *, float * const *, uint8_t *) { abort(); }   // r8_ok is false without AVX2
