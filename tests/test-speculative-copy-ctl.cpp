@@ -506,6 +506,17 @@ static void test_ctl_cold_probe() {
             assert(copies == 0);            // the bug: never copies again
         }
     }
+    // warm timing: a cold first pass is replaced by the warm minimum with the flag, kept in the EWMA without it
+    for (int probe : {0, 1}) {
+        rtb::copy_ctl c;
+        c.probe_on = probe != 0;
+        c.time_copy(16, 140.0);
+        c.time_copy(16, 130.0);
+        c.time_copy(16, 45.0);
+        c.time_copy(16, 46.0);
+        printf("  warm min probe=%d: w16 %.1f ms\n", probe, c.t_ms[16]);
+        assert(probe ? c.t_ms[16] == 45.0 : c.t_ms[16] > 90.0);
+    }
     // a width that really is slow: probes back off and stay within the budget
     {
         rtb::copy_ctl c;
