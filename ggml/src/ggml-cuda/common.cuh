@@ -1460,6 +1460,7 @@ struct ggml_cuda_graph {
     uint64_t lsa_j3_generation = 0; // GGML_CUDA_LSA_J3_GRAPHS: see ggml_cuda_lsa_j3_generation
     int64_t last_used_time = 0;
     int stable_calls = 0; // warmup: calls in a row with no property change (GGML_CUDA_GRAPH_WARMUP)
+    uint64_t row_sig = 0; // GGML_CUDA_GRAPH_SUPERSEDE: first/last node op + shape at warmup (0 = not set)
     bool recaptured_last = false; // [HOSTGAP08] the last call re-captured a warm graph at once (GGML_CUDA_GRAPH_FAST_RECAPTURE)
     struct node_properties {
         ggml_tensor node;
@@ -1980,6 +1981,29 @@ struct ggml_backend_cuda_context {
 
     int64_t last_graph_eviction_sweep = 0;
     uint64_t n_lru_evictions = 0;
+
+    // GGML_CUDA_GRAPH_SUPERSEDE=1 (opt-in, default off; ggml_cuda_graph_supersede_on in ggml-cuda.cu): called when
+    // `keep` finishes warmup and is about to be captured. Every other cached graph that holds an executable, has the
+    // same row signature (first/last node op + shape, node count left out) and has not been looked up for min_idle_us
+    // is erased, which destroys its executable. A decode / verify graph whose node count grows with the fill gets a
+    // new key and a new executable while the old one stays for GGML_CUDA_GRAPH_EVICT_S; on an 8 GB card each such step
+    // is ~20 MiB of driver memory (after a checkpoint restore: +24..56 MiB over the fresh fit). Speed only: an erased
+    // shape that comes back warms up and captures again.
+    size_t supersede_cuda_graphs(const ggml_cuda_graph * keep, uint64_t row_sig, int64_t min_idle_us) {
+        const int64_t time_now = ggml_time_us();
+        size_t n = 0;
+        for (auto it = cuda_graphs.begin(); it != cuda_graphs.end(); ) {
+            const ggml_cuda_graph * g = it->second.get();
+            if (g != keep && g->instance != nullptr && g->row_sig == row_sig &&
+                    time_now - g->last_used_time >= min_idle_us) {
+                it = cuda_graphs.erase(it);
+                n++;
+            } else {
+                ++it;
+            }
+        }
+        return n;
+    }
 
     ggml_cuda_graph * cuda_graph(uint64_t graph_key) {
         const int64_t time_now = ggml_time_us();

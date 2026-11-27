@@ -569,6 +569,21 @@ private:
     ggml_log_level min_level;
 };
 
+size_t common_fit_scratch_bytes(const char * value, size_t compute_bytes) {
+    if (value == nullptr || value[0] == '\0') {
+        return 0;
+    }
+    if (std::strcmp(value, "auto") == 0) {
+        return compute_bytes;
+    }
+    char * end = nullptr;
+    const double mib = std::strtod(value, &end);
+    if (end == value || *end != '\0' || !(mib > 0.0) || mib > 4096.0) {
+        return 0;
+    }
+    return (size_t) std::ceil(mib * 1024.0 * 1024.0);
+}
+
 static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         const std::vector<std::string> & paths_model,
         const llama_model_params * mparams,
@@ -580,7 +595,8 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         uint32_t & hp_n_expert,
         ggml_log_level log_level,
         std::vector<llama_moe_tensor_info> * moe_tensors = nullptr,
-        llama_context * ctx_parent = nullptr) {
+        llama_context * ctx_parent = nullptr,
+        bool count_scratch = true) {
     common_fit_logger_guard logger_guard(log_level);
 
     llama_model_params mparams_copy = *mparams;
@@ -625,6 +641,33 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
                 ret[i].mb.context += mb.context;
                 ret[i].mb.compute += mb.compute;
                 break;
+            }
+        }
+    }
+
+    // fork (FIT-SCRATCH): LLAMA_FIT_COUNT_SCRATCH=<MiB>|auto (opt-in; unset or 0 = off, the fit is unchanged). The fit
+    // measures weights + KV + the boot compute reserve of a no_alloc context. On the 8 GB dense preset the real peak
+    // sat one writing scratch above that (146.68 MiB at -ub 256: RTX 3070, 7,819 MiB at -c 204800 against the 7,692
+    // line the fit had proven). With the flag every measurement of the target (never of a drafter / MTP context, which
+    // has a parent or passes count_scratch = false) carries that much more on each non-CPU device that holds a compute
+    // buffer, so the fitted context, the preset line proof and the expert-cache floor all see it. It is stored with the
+    // context bytes: the shared-compute rule (common_fit_extra_memory_at) compares compute buffers and must not see it.
+    if (ctx_parent == nullptr && count_scratch) {
+        const char * scratch_env = std::getenv("LLAMA_FIT_COUNT_SCRATCH");
+        if (scratch_env != nullptr && scratch_env[0] != '\0') {
+            for (size_t i = 0; i < nd; i++) {
+                if (ret[i].mb.compute == 0 ||
+                        ggml_backend_dev_type(llama_model_get_device(model.get(), i)) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                    continue;
+                }
+                const size_t scratch = common_fit_scratch_bytes(scratch_env, ret[i].mb.compute);
+                ret[i].mb.context += scratch;
+                static bool logged = false;
+                if (scratch > 0 && !logged) {
+                    logged = true;
+                    LOG_INF("%s: fit counts %.2f MiB of writing scratch on %s (LLAMA_FIT_COUNT_SCRATCH=%s)\n", __func__,
+                            scratch / 1048576.0, ggml_backend_dev_name(llama_model_get_device(model.get(), i)), scratch_env);
+                }
             }
         }
     }
@@ -1009,7 +1052,8 @@ static void common_params_fit_impl(
                 } else {
                     try {
                         measured = common_get_device_memory_data_impl(
-                            extra->paths_model, extra->mparams, extra->cparams, devs_extra, ngl_extra, nsk_extra, nct_extra, nex_extra, log_level);
+                            extra->paths_model, extra->mparams, extra->cparams, devs_extra, ngl_extra, nsk_extra, nct_extra, nex_extra, log_level,
+                            nullptr, nullptr, false);
                     } catch (const std::runtime_error &) {
                         // fork: a drafter that borrows the target's embedding/head (DFlash/DSpark without tok_embd)
                         // needs a parent context to be created; measure it next to a no_alloc parent instead

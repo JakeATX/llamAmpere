@@ -103,6 +103,8 @@ add_library(${TARGET}
     ngram-map.h
     ngram-mod.cpp
     ngram-mod.h
+    nv-p0.cpp
+    nv-p0.h
     peg-parser.cpp
     peg-parser.h
     preset.cpp

@@ -95,6 +95,10 @@ struct llama_lsa_config {
                                     // FA also writes its row log-sum-exp, block means come from a per-layer cache refreshed
                                     // for the blocks each ubatch writes (full rebuild when the index cache is invalid)
     double      comp_bias = 0.0;    // LLAMA_LSA_COMP_BIAS: added to the stand-in logits
+    bool        comp_drop = false;  // LLAMA_LSA_COMP_DROP=1 (probe, COMP=1 only): stand-in key/value = mean over the block's
+                                    // DROPPED cells only (today: mean over all B cells, kept ones included); no extra memory
+    bool        comp_var  = false;  // LLAMA_LSA_COMP_VAR=1 (probe, COMP=1 only): stand-in logit += 0.5*scale^2*sum_d q_d^2*var_d
+                                    // (diagonal K variance of the same cell set: log E[exp] of a Gaussian); +1 K-sized plane
     int64_t     comp_max_t = 64;    // LLAMA_LSA_COMP_MAX_T: wider ubatches skip the compensation
     bool        comp_lb   = false;  // LLAMA_LSA_COMP_LB=1 (opt-in, A5): fast compensation also on the 3/2 and 3/3 trellis
                                     // SJ-KVaRN bodies (the low-bit tile kernel writes the LSE in its uniform fixup)

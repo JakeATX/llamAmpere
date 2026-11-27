@@ -1533,7 +1533,25 @@ static void test_vram_layer_step() {
     }
 }
 
+// FIT-SCRATCH: LLAMA_FIT_COUNT_SCRATCH value parsing (off values add nothing)
+static void test_fit_scratch_bytes() {
+    const size_t MiB = 1024*1024;
+    expect(common_fit_scratch_bytes(nullptr, 70*MiB) == 0, "scratch: unset is off");
+    expect(common_fit_scratch_bytes("", 70*MiB) == 0, "scratch: empty is off");
+    expect(common_fit_scratch_bytes("0", 70*MiB) == 0, "scratch: 0 is off");
+    expect(common_fit_scratch_bytes("-5", 70*MiB) == 0, "scratch: negative is off");
+    expect(common_fit_scratch_bytes("147x", 70*MiB) == 0, "scratch: trailing text is off");
+    expect(common_fit_scratch_bytes("on", 70*MiB) == 0, "scratch: a word other than auto is off");
+    expect(common_fit_scratch_bytes("5000", 70*MiB) == 0, "scratch: above 4096 MiB is off");
+    expect(common_fit_scratch_bytes("auto", 70*MiB) == 70*MiB, "scratch: auto is one compute buffer");
+    expect(common_fit_scratch_bytes("auto", 0) == 0, "scratch: auto without a compute buffer adds nothing");
+    expect(common_fit_scratch_bytes("147", 70*MiB) == 147*MiB, "scratch: whole MiB");
+    const size_t frac = common_fit_scratch_bytes("146.68", 0);
+    expect(frac > 146*MiB && frac <= 147*MiB, "scratch: fractional MiB rounds up inside the next MiB");
+}
+
 int main() {
+    test_fit_scratch_bytes();
     test_vram_layer_step();
     test_vram_fit_floor();
     test_ngram_ram_load_fit();
