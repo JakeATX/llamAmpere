@@ -742,6 +742,151 @@ bool llama_memory_recurrent::replay_static_width(uint32_t n_seq_tokens, uint32_t
     return replay_static_on() && n_rs_seq > 0 && (n_seq_tokens >= n_rs_seq || (replay_short_on() && n_seq_tokens >= 2));
 }
 
+bool llama_memory_recurrent::fold_ahead_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_GDN_FOLD_AHEAD");
+        return e != nullptr && strcmp(e, "0") != 0 && strcmp(e, "") != 0;
+    }();
+    return on;
+}
+
+std::vector<llama_seq_id> llama_memory_recurrent::fold_ahead_build(ggml_context * ctx, ggml_cgraph * gf, const llama_seq_id * seqs,
+                                                                   int n_seqs, ggml_backend_dev_t * dev) const {
+    std::vector<llama_seq_id> out;
+    if (!gdn_replay || n_rs_seq == 0 || hparams.wkv_head_size != 0 || hparams.n_embd_head_kda != 0 ||
+            hparams.n_embd_head_la != 0 || hparams.mix_enabled || hparams.ssm_d_state == 0) {
+        return out;
+    }
+    // seqs with accepted slots to fold, on a cell that holds their data alone
+    std::vector<std::pair<llama_seq_id, uint32_t>> todo; // seq, cell
+    for (int i = 0; i < n_seqs; ++i) {
+        const llama_seq_id seq = seqs[i];
+        if (seq < 0 || (uint32_t) seq >= size || (size_t) seq >= replay_len.size()) {
+            continue;
+        }
+        const uint32_t r = replay_len[seq];
+        const uint32_t S = ckpt_span[seq];
+        if (!(r > 0 || s_stale[seq] != 0) || S <= r) {
+            continue; // nothing pending, or the checkpoint already is the logical state
+        }
+        const int32_t c = cells[seq].tail;
+        if (c < 0 || cells[c].src != c || cells[c].seq_id.size() != 1) {
+            continue;
+        }
+        todo.emplace_back(seq, (uint32_t) c);
+    }
+    if (todo.empty()) {
+        return out;
+    }
+    const int64_t S_v = hparams.ssm_d_state;
+    ggml_backend_dev_t dev0 = nullptr;
+    int n_layers = 0;
+    for (size_t il = 0; il < s_ckpt_l.size(); ++il) {
+        ggml_tensor * ckpt = s_ckpt_l[il];
+        ggml_tensor * ring = il < ingr_l.size() ? ingr_l[il] : nullptr;
+        if (ckpt == nullptr || ring == nullptr) {
+            continue;
+        }
+        if (ckpt->buffer == nullptr || ring->buffer == nullptr || ckpt->type != GGML_TYPE_F32 || ring->type != GGML_TYPE_F32) {
+            return {};
+        }
+        ggml_backend_dev_t d = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(ckpt->buffer));
+        if (d == nullptr || ggml_backend_dev_type(d) != GGML_BACKEND_DEVICE_TYPE_GPU ||
+                d != ggml_backend_buft_get_device(ggml_backend_buffer_get_type(ring->buffer)) || (dev0 && d != dev0)) {
+            return {}; // host rows, or rows on several devices: not supported (the verify keeps its in-graph replay)
+        }
+        dev0 = d;
+        const int64_t n_s = hparams.n_embd_s((uint32_t) il);
+        if (n_s % (S_v * S_v) != 0) {
+            return {};
+        }
+        const int64_t H_v      = n_s / (S_v * S_v);
+        const int64_t ingr_row = hparams.n_embd_s_ingredient((uint32_t) il);
+        const int32_t mode     = ingr_row == 4 * S_v * H_v ? 1 : llama_gdn_ingr_emit_mode();
+        const int64_t ingr_w   = ggml_gated_delta_net_ingr_width(S_v, 1, mode);
+        if (ingr_w * H_v != ingr_row || ring->ne[0] != ingr_row * (int64_t) n_rs_seq) {
+            return {};
+        }
+        const int64_t off_g = 2 * S_v;
+        const int64_t off_b = mode == 1 ? 3 * S_v : 2 * S_v + 1;
+        const size_t  es    = ggml_element_size(ring);
+        for (const auto & t : todo) {
+            const llama_seq_id seq = t.first;
+            const uint32_t     c   = t.second;
+            const uint32_t     m   = ckpt_span[seq] - replay_len[seq];
+            // ring slots [0, m) of cell c, materialized contiguous (the op needs contiguous g/beta, and q shares k's shape)
+            auto comp = [&](int64_t ne0, int64_t off) {
+                return ggml_cont(ctx, ggml_view_4d(ctx, ring, ne0, H_v, m, 1,
+                    ingr_w * es, ingr_row * es, ring->nb[1], (size_t) c * ring->nb[1] + (size_t) off * es));
+            };
+            ggml_tensor * k  = comp(S_v, 0);
+            ggml_tensor * v  = comp(S_v, S_v);
+            ggml_tensor * g  = comp(1, off_g);
+            ggml_tensor * b  = comp(1, off_b);
+            ggml_tensor * q  = ggml_scale(ctx, k, 0.0f); // q only shapes the (discarded) attention output
+            ggml_tensor * s0 = ggml_view_4d(ctx, ckpt, S_v, S_v, H_v, 1,
+                S_v * es, S_v * S_v * es, (size_t) n_s * es, (size_t) c * ckpt->nb[1]);
+            ggml_tensor * o  = ggml_gated_delta_net(ctx, q, k, v, g, b, s0, /*K=*/1, /*emit_mode=*/0);
+            ggml_tensor * s1 = ggml_view_4d(ctx, o, S_v, S_v, H_v, 1,
+                ggml_row_size(o->type, S_v), ggml_row_size(o->type, S_v * S_v), ggml_row_size(o->type, S_v * S_v * H_v),
+                (size_t) (S_v * H_v * (int64_t) m) * ggml_element_size(o));
+            ggml_build_forward_expand(gf, ggml_cpy(ctx, s1, s0));
+        }
+        ++n_layers;
+    }
+    if (n_layers == 0) {
+        return out;
+    }
+    if (dev) {
+        *dev = dev0;
+    }
+    for (const auto & t : todo) {
+        out.push_back(t.first);
+    }
+    return out;
+}
+
+std::pair<ggml_backend_buffer_type_t, size_t> llama_memory_recurrent::fold_ahead_bytes(uint32_t n_seqs) const {
+    if (!fold_ahead_enabled() || !gdn_replay || n_rs_seq == 0 || hparams.wkv_head_size != 0 || hparams.n_embd_head_kda != 0 ||
+            hparams.n_embd_head_la != 0 || hparams.mix_enabled || hparams.ssm_d_state == 0) {
+        return {nullptr, 0};
+    }
+    const int64_t S_v = hparams.ssm_d_state;
+    const int64_t m   = n_rs_seq;
+    ggml_backend_buffer_type_t buft = nullptr;
+    size_t worst = 0;
+    for (size_t il = 0; il < s_ckpt_l.size(); ++il) {
+        if (s_ckpt_l[il] == nullptr) {
+            continue;
+        }
+        if (buft == nullptr && s_ckpt_l[il]->buffer != nullptr) {
+            buft = ggml_backend_buffer_get_type(s_ckpt_l[il]->buffer);
+        }
+        const int64_t H_v = hparams.n_embd_s((uint32_t) il) / (S_v * S_v);
+        // q, k, v [S_v, H_v, m]; g, beta [1, H_v, m]; op output = attention [S_v, H_v, m] + state [S_v, S_v, H_v]
+        const int64_t f = 3 * S_v * H_v * m + 2 * H_v * m + S_v * H_v * m + S_v * S_v * H_v;
+        // 6 tensors per chain, each padded to the allocator alignment
+        worst = std::max(worst, (size_t) n_seqs * ((size_t) f * sizeof(float) + 6 * 512));
+    }
+    return {buft, worst}; // buft nullptr in the fit dry run (rows not allocated yet): the caller picks the device
+}
+
+static std::atomic<uint64_t> g_fold_ahead_noprefix{0};
+
+void llama_memory_recurrent::fold_ahead_noprefix_bump() {
+    g_fold_ahead_noprefix.fetch_add(1, std::memory_order_relaxed);
+}
+
+uint64_t llama_memory_recurrent::fold_ahead_noprefix_count() {
+    return g_fold_ahead_noprefix.load(std::memory_order_relaxed);
+}
+
+void llama_memory_recurrent::fold_ahead_commit(const std::vector<llama_seq_id> & seqs) {
+    for (const llama_seq_id seq : seqs) {
+        ckpt_span[seq] = replay_len[seq];
+    }
+}
+
 bool llama_memory_recurrent::replay_short_join() {
     static const bool join = [] {
         const char * e = getenv("LLAMA_GDN_REPLAY_SHORT_JOIN"); // =0: short rounds stay strict (split, A/B)
@@ -2478,6 +2623,28 @@ uint32_t llama_memory_recurrent_context::get_n_rs_seq() const {
 
 bool llama_memory_recurrent_context::get_replay_lanes() const {
     return mem->gdn_replay_lanes && !is_full;
+}
+
+bool llama_memory_recurrent_context::get_replay_no_prefix() const {
+    if (!mem->gdn_replay || is_full || !llama_memory_recurrent::fold_ahead_enabled()) {
+        return false;
+    }
+    const llama_ubatch & ubatch = get_ubatch();
+    for (uint32_t i = 0; i < ubatch.n_seqs_unq; ++i) {
+        const llama_seq_id seq = ubatch.seq_id_unq[i];
+        if (seq < 0 || (size_t) seq >= mem->replay_len.size()) {
+            continue;
+        }
+        const uint32_t r = mem->replay_len[seq];
+        const uint32_t S = mem->ckpt_span[seq];
+        const bool need_base = r > 0 || mem->s_stale[seq] != 0;
+        // the same rule as the mask fill (llm_graph_input_rs::fill_s_copy / fill_replay_lanes): slot j is
+        // replayed when need_base && j < S - r
+        if (need_base && S > r) {
+            return false;
+        }
+    }
+    return true;
 }
 
 llama_seq_id llama_memory_recurrent_context::lane_seq(int i) const {

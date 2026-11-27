@@ -989,8 +989,13 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
         // round (n < K) re-bases the checkpoint to the start of the ubatch like n == K does: the op
         // emits the state after the prefix as the checkpoint block and the ring keeps only the n new
         // slots (replay_span_new returns n).
-        replay_fold = fold_env && n <= 2 * K;
-        if (!replay_fold) {
+        replay_fold = fold_env && n <= 2 * K && !inp->replay_noprefix;
+        if (inp->replay_noprefix) {
+            // [FOLDAHEAD] every lane's mask is all zero (the accepted prefix was folded into the checkpoint ahead of
+            // this round, or nothing is pending): the masked replay would return `s` bit-exact, so it is skipped and
+            // `s` (state row or checkpoint row, as s_copy_pair picked it) is the base. n == K: it is also the new
+            // checkpoint (ckpt_new = base_state below); n > K: the op emits the checkpoint block as before.
+        } else if (!replay_fold) {
             ggml_tensor * w      = inp->replay_w;
             // [TAG_GDN_REPLAY_LANES] a 2-D w ([K, n_seqs]) gives each lane its own mask through the mul's broadcast
             ggml_tensor * w_slot = ggml_view_4d(ctx0, w, 1, 1, K, w->ne[1], w->nb[0], w->nb[0], w->nb[0] * K, 0);

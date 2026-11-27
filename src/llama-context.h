@@ -100,6 +100,10 @@ struct llama_context {
     uint32_t n_ubatch()  const;
     uint32_t n_seq_max() const;
     bool is_gdn_replay() const;
+    // [FOLDAHEAD] see llama_gdn_fold_ahead / llama_gdn_fold_wait
+    int32_t gdn_fold_ahead(const llama_seq_id * seqs, int32_t n_seqs);
+    void    gdn_fold_wait();
+    void    gdn_fold_log_counts() const;
 
     uint32_t n_threads()       const;
     uint32_t n_threads_batch() const;
@@ -746,6 +750,17 @@ private:
     std::unique_ptr<llama_ink_headloan> ink_headloan; // [HEADLOAN] (#247) LLAMA_INK_HEAD_LOAN=1
     struct ckpt_async_slot { ggml_backend_buffer_t buf = nullptr; ggml_backend_event_t ev = nullptr; uint8_t * dst = nullptr; size_t size = 0; bool pending = false; };
     std::array<ckpt_async_slot, 2> ckpt_async; // [CKPTASYNC] two in flight (the prompt-end pair)
+    // [FOLDAHEAD] LLAMA_GDN_FOLD_AHEAD=1: the fold graph runs on its own backend instance (own lowest-priority
+    // stream, own allocator) on the GPU of the recurrent rows; ctx holds the graph's tensors until the fold is waited
+    struct gdn_fold_slot {
+        ggml_backend_t        backend = nullptr;
+        struct ggml_gallocr * galloc  = nullptr;
+        ggml_context        * ctx     = nullptr;
+        bool                  pending = false;
+        bool                  off     = false; // set once when the fold cannot run here (logged)
+        uint64_t              n_seq   = 0;     // folded seqs
+        uint64_t              n_round = 0;     // launched fold graphs
+    } gdn_fold;
     uint32_t ink_head_retry = 0; // [HEADLOAN] rate limit of the upload retry after a failed restore
     uint32_t ink_rung_changes = 0, ink_rung_hold = 0; // [RUNG] ceiling changes this prompt; checks a lowered ceiling holds
     double   ink_rung_hold_free = 0.0;                // [RUNG] free VRAM when the ceiling was lowered

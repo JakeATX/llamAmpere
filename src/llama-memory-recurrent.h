@@ -209,6 +209,30 @@ public:
     static bool replay_short_join();
     static bool replay_join_width(uint32_t n_seq_tokens, uint32_t n_rs_seq);
 
+    // [FOLDAHEAD] LLAMA_GDN_FOLD_AHEAD=1 (default off): between a verify and the next one the accepted prefix of
+    // every pending replay is folded into the checkpoint row on a separate backend stream while the drafter runs
+    // (llama_context::gdn_fold_ahead). The checkpoint then IS the logical state and ckpt_span == replay_len (no
+    // accepted slots left), so the static verify graph may drop its masked ring prefix (get_replay_no_prefix).
+    // The conv history keeps its pending rollback (replay_len is untouched), only the delta-net state moves.
+    static bool fold_ahead_enabled();
+    // [FOLDAHEAD] adds to gf, per GDN layer, the fold of every listed seq whose accepted prefix is still pending
+    // (need_base && ckpt_span > replay_len): checkpoint row <- checkpoint advanced by ring slots
+    // [0, ckpt_span - replay_len), one K=1 replay call per seq and layer (the same call the graph's separate replay
+    // makes). Returns the seqs it folded; *dev gets the device holding the rows. Seqs on a shared, moved or empty
+    // cell are left alone (their next verify replays in-graph as before). Empty when the layout is not supported.
+    std::vector<llama_seq_id> fold_ahead_build(ggml_context * ctx, ggml_cgraph * gf, const llama_seq_id * seqs, int n_seqs,
+                                               ggml_backend_dev_t * dev) const;
+    // host bookkeeping once the fold graph is launched: ckpt_span = replay_len (no accepted slot left to replay;
+    // the conv history keeps its pending rollback, s_stale stays so the base is still read from the checkpoint)
+    void fold_ahead_commit(const std::vector<llama_seq_id> & seqs);
+    // [FOLDAHEAD] fit: worst-case bytes of one fold graph's intermediates (all n_seqs seqs with a full ring of
+    // accepted slots, one layer's chains live at once, no reuse inside a chain) and the buffer type they live in;
+    // {nullptr, 0} when fold-ahead cannot run on this memory (buffer type nullptr with bytes > 0 before allocation)
+    std::pair<ggml_backend_buffer_type_t, size_t> fold_ahead_bytes(uint32_t n_seqs) const;
+    // [FOLDAHEAD] process-wide count of verify ubatches whose graph took the prefix-free form (logged by the context)
+    static void     fold_ahead_noprefix_bump();
+    static uint64_t fold_ahead_noprefix_count();
+
     // [TAG_GDN_REPLAY_SPLIT] the replay subtree of a ubatch is built from one (replay_len,
     // ckpt_span, s_stale) -- see llama_memory_recurrent_context::get_replay_len() -- so seqs that
     // disagree on any of the three must not share a ubatch (a server with several slots
@@ -462,6 +486,10 @@ public:
 
     // [TAG_GDN_REPLAY_LANES] mem->gdn_replay_lanes and not a full-state context
     bool get_replay_lanes() const;
+    // [FOLDAHEAD] every seq of the ubatch has an all-zero replay mask (no accepted slot to replay: the replay base
+    // already is the logical state), so the static verify graph may skip the masked ring prefix. false when the
+    // fold-ahead flag is off (the graph keeps the prefix, as before).
+    bool get_replay_no_prefix() const;
     // seq of s_copy row i (the cell head + i, as s_copy() reads it), -1 for an empty cell
     llama_seq_id lane_seq(int i) const;
     // per-seq pending replay; seq < 0 gives 0 / 0 / false (all-zero w, state row)
