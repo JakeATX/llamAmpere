@@ -20302,7 +20302,8 @@ struct test_wstable_ink_moe : public test_ink_nvfp4_moe {
 // Enforces exact 0.0 bit-equality when the corresponding GGML_CUDA_WSTABLE bit is set (except kind 2
 // BF16 vs T_ref=1 MMVF, which checks <= 1e-5 F32 reduction-order agreement vs ~3e-3 BF16 truncation).
 struct test_wstable_identity : public test_case {
-    const int kind; // 0: Q8_0 dense, 1: Q8_0 head, 2: BF16 dense, 3: NVFP4 mmid, 4: Q8_0 mmid, 5: win INKREL, 6: far 4/4
+    const int kind; // 0: Q8_0 dense, 1: Q8_0 head, 2: BF16 dense, 3: NVFP4 mmid, 4: Q8_0 mmid, 5: win INKREL, 6: far 4/4,
+                    // 7: far 4/4 as the INKKV v2 far node (fused rotation + LSE output, inksj marker; WSTABLEFIX)
     const int64_t T_wide;
     const int64_t T_ref;
 
@@ -20328,6 +20329,7 @@ struct test_wstable_identity : public test_case {
             case 4: return 1u << 2;
             case 5: return 1u << 3;
             case 6: return 1u << 4;
+            case 7: return 1u << 4;
             default: return 0u;
         }
     }
@@ -20415,6 +20417,14 @@ struct test_wstable_identity : public test_case {
             ggml_tensor * aw = ggml_flash_attn_ext(ctx, qw, k, v, m, scale, 0.0f, 0.0f);
             ggml_flash_attn_ext_set_sj_kvarn(aw, body, desc, 4, 4, (int32_t) n_kv_pad);
             ggml_prec_set_acc(aw, GGML_PREC_F32);
+            ggml_tensor * lw = nullptr;
+            if (kind == 7) { // INKKV v2 far node: fused rotation, inksj marker, LSE [H, T] output
+                ggml_flash_attn_ext_set_sj_kvarn_rot(aw, 256);
+                ggml_flash_attn_ext_set_inksj(aw);
+                lw = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, H, T_wide, 1);
+                ggml_set_name(lw, "lsew");
+                ggml_flash_attn_ext_set_lse(aw, lw);
+            }
 
             ggml_tensor * qr = ggml_permute(ctx, ggml_view_4d(ctx, qb, D, H, T_ref, 1, qb->nb[1], qb->nb[2], qb->nb[3], 0), 0, 2, 1, 3);
             ggml_tensor * mr = ggml_view_4d(ctx, m, n_kv_pad, T_ref, 1, 1, m->nb[1], m->nb[2], m->nb[3], 0);
@@ -20424,6 +20434,16 @@ struct test_wstable_identity : public test_case {
 
             a_ws = ggml_cont(ctx, ggml_view_3d(ctx, aw, D, H, T_ref, aw->nb[1], aw->nb[2], 0));
             a_r  = ar;
+            if (kind == 7) { // the LSE rows [0, T_ref) are compared too
+                ggml_flash_attn_ext_set_sj_kvarn_rot(ar, 256);
+                ggml_flash_attn_ext_set_inksj(ar);
+                ggml_tensor * lr = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, H, T_ref, 1);
+                ggml_set_name(lr, "lser");
+                ggml_flash_attn_ext_set_lse(ar, lr);
+                ggml_tensor * lw_r = ggml_cont(ctx, ggml_view_2d(ctx, lw, H, T_ref, lw->nb[1], 0));
+                a_ws = ggml_concat(ctx, ggml_reshape_1d(ctx, a_ws, ggml_nelements(a_ws)), ggml_reshape_1d(ctx, lw_r, H*T_ref), 0);
+                a_r  = ggml_concat(ctx, ggml_reshape_1d(ctx, ar, ggml_nelements(ar)), ggml_reshape_1d(ctx, lr, H*T_ref), 0);
+            }
         }
         const int64_t n = ggml_nelements(a_r);
         ggml_tensor * out = ggml_concat(ctx, ggml_reshape_1d(ctx, a_ws, n), ggml_reshape_1d(ctx, a_r, n), 0);
@@ -20455,7 +20475,7 @@ struct test_wstable_identity : public test_case {
                 ggml_backend_tensor_set(t, d.data(), 0, d.size() * sizeof(int32_t));
             } else if (strcmp(t->name, "m") == 0) {
                 const int64_t kv = t->ne[0];
-                const int64_t N  = kind == 6 ? (128 + 3 * 128 + 301) : kv;
+                const int64_t N  = kind >= 6 ? (128 + 3 * 128 + 301) : kv;
                 std::vector<ggml_fp16_t> d(ggml_nelements(t));
                 for (int64_t r = 0; r < T_wide; ++r) {
                     const int64_t pos = N - T_wide + r;
@@ -20663,6 +20683,11 @@ static void add_wstable_cases(std::vector<std::unique_ptr<test_case>> & cases, b
     cases.emplace_back(new test_wstable_identity(5, 32, 5));
     cases.emplace_back(new test_wstable_identity(6, 32, 5));
     cases.emplace_back(new test_wstable_identity(6, 32, 8));
+    cases.emplace_back(new test_wstable_identity(6, 33, 8)); // WSTABLEFIX: the copy-first verify width
+    cases.emplace_back(new test_wstable_identity(7, 33, 5));
+    cases.emplace_back(new test_wstable_identity(7, 33, 8));
+    cases.emplace_back(new test_wstable_identity(7, 64, 8));
+    cases.emplace_back(new test_wstable_identity(7, 16, 8));
 }
 
 // [V78] INT8 tensor-core K-scoring SJ-KVaRN 4/4 verify kernel cases (n_q = 7, 8, GQA 6, sm_80+).
