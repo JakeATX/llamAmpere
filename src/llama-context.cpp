@@ -6784,6 +6784,7 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
         };
         const size_t size0 = moe_cache->size();
         bool grown = false;
+        size_t headroom_want = 0; // fork (ING-S1c item 1): the refill's own size when the banks were prearmed at the cap
         // fork (PLOAN): the kept bank pages count as free, as with the whole cache lent (the same resize as PLOAN off)
         const bool ploan_part = llama_ink_ploan_on() && moe_cache->partial();
         if (ink_loan && sched_reserve_tokens == ink_loan_rows) {
@@ -6801,7 +6802,15 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
             }
             const size_t free = gpu_free() + (ploan_part ? moe_cache->kept_bytes() : 0);
             const size_t want = std::min(cap, free > loan_margin ? free - loan_margin : 0);
-            if (want > ink_loan_boot && moe_cache->resize(want)) {
+            // fork (ING-S1c item 1, LLAMA_MOE_KVTAIL_HEADROOM=1, default off, under LLAMA_MOE_KVTAIL=1 and elastic KV): banks
+            // sized at the cap with only `want` of them mapped; the rest are retired tail slots that a take-again maps as
+            // the KV frees VRAM, with no refill. Not possible (logged by the cache when it engages): the plain `want`.
+            static const bool kvtail_headroom = [] { const char * e = getenv("LLAMA_MOE_KVTAIL_HEADROOM"); return e && atoi(e) == 1; }();
+            const bool headroom = kvtail_headroom && want > ink_loan_boot && want < cap && elastic_kv && elastic_kv->elastic_on();
+            bool sized = headroom && moe_cache->resize(cap) && moe_cache->kvtail_prearm(ink_loan_boot, want);
+            headroom_want = sized ? want : 0;
+            sized = sized || (want > ink_loan_boot && moe_cache->resize(want));
+            if (sized) {
                 grown = moe_cache->size() > ink_loan_boot;
             } else {
                 moe_cache->resize(ink_loan_boot);
@@ -6845,6 +6854,15 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
             return r;
         };
         bool ok = resume();
+        if (!ok && headroom_want > 0) {
+            // fork (ING-S1c item 1 rev3): the cap-sized VMM banks did not allocate. The cache disarmed and allocated nothing
+            // (no cap-sized plain banks): the plain refill size, as with the flag unset, then the fallback below.
+            moe_cache->resize(headroom_want);
+            grown = moe_cache->size() > ink_loan_boot;
+            LLAMA_LOG_WARN("%s: [KVTAIL] HEADROOM: the cap-sized banks did not allocate: refill at %.0f MiB, no headroom\n", __func__,
+                    moe_cache->size()/1048576.0);
+            ok = resume();
+        }
         if (!ok && grown) {
             // fallback (WDDM can refuse a large allocation right after the frees): the boot size
             moe_cache->resize(ink_loan_boot);
@@ -6896,7 +6914,8 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
                         moe_cache->size()/1048576.0, free/1048576.0, sched_reserve_tokens);
             }
         }
-        ink_loan_grown = grown;
+        ink_loan_grown   = grown;
+        ink_loan_regrown = false; // fork (ING-S1c): a refill sizes the loan itself
         const double ms = (ggml_time_us() - t0)/1000.0;
         ink_loan_refill_ms = ink_loan_refill_ms > 0 ? 0.5*(ink_loan_refill_ms + ms) : ms;
         LLAMA_LOG_WARN("%s: [INKSTREAM] MoE cache refilled in %.1f ms (bank alloc + copies %.1f ms%s)\n", __func__, ms, copy_ms,
@@ -7059,7 +7078,30 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
                         n_tokens, ink_loan_chunk_n, ink_loan_rows);
             }
         } else if (ink_loan_grown) {
-            ink_loan_shrink(loan_alone ? "prompt above the crossover, streamer off" : "shared slots");
+            // fork (ING-S1c item 4 rev2, LLAMA_MOE_KVTAIL_REGROW=1): a loan that came back by a REGROW take-again goes back
+            // the way it came: its tail slots retire down to the floor (unmap only, no suspend, no resize, no re-upload).
+            // Anything short of the boot size: the old shrink. rev5: UNTESTED, reached only when the streamer does not arm
+            // for this prompt (ink_stream_take returned false: the SWAGROW window or the expert slots did not allocate; or
+            // the streamer is off after 2 failures / not ok). A prompt above the
+            // crossover alone otherwise goes through ink_stream_take (whole cache lent, the refill resets the loan), and
+            // several sequences have no elastic KV, so no REGROW. Not a speed path; kept as that fallback's cheaper give-back.
+            if (ink_loan_regrown && moe_cache && !moe_cache->suspended() && moe_cache->kvtail_droppable() > 0) {
+                const size_t size0 = moe_cache->size();
+                const int64_t t0 = ggml_time_us();
+                synchronize(); // rev3: as elastic_kv_make_room: no graph in flight reads a slot that goes
+                moe_cache->kvtail_drop(size0 > ink_loan_boot ? size0 - ink_loan_boot : 0);
+                if (moe_cache->size() <= ink_loan_boot) {
+                    ink_loan_grown = false;
+                    ink_swa_set(false, "loan returned (REGROW tail)");
+                    sched_need_reserve = true;
+                    LLAMA_LOG_WARN("%s: [KVTAIL] REGROW give-back: %.0f -> %.0f MiB by retiring tail slots in %.1f ms (no re-upload)\n",
+                            __func__, size0/1048576.0, moe_cache->size()/1048576.0, (ggml_time_us() - t0)/1000.0);
+                }
+            }
+            ink_loan_regrown = false;
+            if (ink_loan_grown) {
+                ink_loan_shrink(loan_alone ? "prompt above the crossover, streamer off" : "shared slots");
+            }
         }
     }
     if (ink_armed && n_tokens > 32) {

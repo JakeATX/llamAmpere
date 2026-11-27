@@ -201,6 +201,9 @@ bool llama_context::elastic_kv_make_room(size_t bytes) {
         synchronize(); // no graph in flight reads a slot that goes
         const size_t got = moe_cache->kvtail_drop(bytes + (size_t(8) << 20));
         ink_loan_grown = moe_cache->size() > ink_loan_boot;
+        if (!ink_loan_grown) {
+            ink_loan_regrown = false; // fork (ING-S1c rev5): a REGROW loan given back to the floor here is not regrown any more
+        }
         LLAMA_LOG_WARN("%s: [KVTAIL] MoE cache %.0f -> %.0f MiB: %.0f MiB of tail slots for %.0f MiB of KV records (%.1f ms)\n", __func__,
                 size0/1048576.0, moe_cache->size()/1048576.0, got/1048576.0, bytes/1048576.0, (ggml_time_us() - t0)/1000.0);
         if (got >= bytes) {
@@ -273,6 +276,20 @@ bool llama_context::elastic_kv_prepare(const llama_batch_ext & batch) {
     const uint32_t want  = kv->elastic_groups_for(n_pos);
     const uint32_t have  = kv->elastic_groups();
     if (want > have) {
+        // fork (ING-S1c rev3, LLAMA_MOE_KVTAIL_TEST_FLOOR=1, default off, gate emulation only): every armed tail slot is
+        // given back at the first KV step, as a KV that took the whole loan would; the cache is then at its floor with the
+        // tail armed (the state LLAMA_MOE_KVTAIL_REGROW and the PLOAN keep path start from). The slots' VRAM stays free.
+        // rev4: once per refill: a loan taken again by REGROW (ink_loan_regrown, reset by the refill) is not dropped again,
+        // so its slots stay for the decode that reads them and its own give-back path runs.
+        static const bool test_floor = [] { const char * e = getenv("LLAMA_MOE_KVTAIL_TEST_FLOOR"); return e && atoi(e) == 1; }();
+        if (test_floor && moe_cache && ink_loan_grown && !ink_loan_regrown && !moe_cache->suspended() && moe_cache->kvtail_droppable() > 0) {
+            const size_t size0 = moe_cache->size();
+            synchronize(); // no graph in flight reads a slot that goes
+            moe_cache->kvtail_drop(moe_cache->kvtail_droppable());
+            ink_loan_grown = moe_cache->size() > ink_loan_boot;
+            LLAMA_LOG_WARN("%s: [KVTAIL] TEST-FLOOR: MoE cache %.0f -> %.0f MiB, tail given back to the floor (emulation, LLAMA_MOE_KVTAIL_TEST_FLOOR=1)\n",
+                    __func__, size0/1048576.0, moe_cache->size()/1048576.0);
+        }
         static const size_t margin = [] {
             const char * e = getenv("LLAMA_ELASTIC_KV_MARGIN_MIB");
             return (size_t) std::max(32l, e && e[0] ? strtol(e, nullptr, 10) : 128l) << 20;
@@ -297,7 +314,11 @@ bool llama_context::elastic_kv_prepare(const llama_batch_ext & batch) {
         // fork (ING-S1, LLAMA_MOE_KVTAIL=1): the tail slots retired for those pages come back now, empty, within the free
         // VRAM less the KV margin (a no-op unless slots are retired); the next misses fill them
         // Only while the cache still holds the loan: once it is back at its boot size the next refill sizes it again.
-        if (moe_cache && ink_loan_grown && !moe_cache->suspended() && moe_cache->kvtail_retired() > 0) {
+        // fork (ING-S1c item 4, LLAMA_MOE_KVTAIL_REGROW=1, default off): also after a give-back down to the floor (the
+        // cache at its boot size, ink_loan_grown false): the tail stays armed until the next resize, so its slots can come
+        // back here instead of waiting for the next refill; a take-again past the boot size marks the loan grown again
+        static const bool regrow = [] { const char * e = getenv("LLAMA_MOE_KVTAIL_REGROW"); return e && atoi(e) == 1; }();
+        if (moe_cache && (ink_loan_grown || (regrow && ink_loan)) && !moe_cache->suspended() && moe_cache->kvtail_retired() > 0) {
             const char * e = getenv("LLAMA_ELASTIC_KV_MARGIN_MIB");
             const size_t keep = ((size_t) std::max(32l, e && e[0] ? strtol(e, nullptr, 10) : 128l) << 20) + (size_t(64) << 20);
             const size_t free = elastic_gpu_free(backend_ptrs);
@@ -306,6 +327,11 @@ bool llama_context::elastic_kv_prepare(const llama_batch_ext & batch) {
             if (got > 0) {
                 LLAMA_LOG_WARN("%s: [KVTAIL] MoE cache %.0f -> %.0f MiB: tail slots mapped again, empty (%.0f MiB free before)\n", __func__,
                         size0/1048576.0, moe_cache->size()/1048576.0, free/1048576.0);
+                if (regrow && !ink_loan_grown && moe_cache->size() > ink_loan_boot) {
+                    ink_loan_grown   = true;
+                    ink_loan_regrown = true; // a prompt past the crossover gives it back by retiring, not by a shrink
+                    LLAMA_LOG_WARN("%s: [KVTAIL] REGROW: take-again from the floor, the cache holds the loan again\n", __func__);
+                }
             }
         }
     }
