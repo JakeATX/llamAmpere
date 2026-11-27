@@ -509,7 +509,7 @@ struct case_shared_seq_reserve : ctx_test {
 // every rollback seq_rm accepts must restore the exact state: after a 16-token prefix ubatch and then a ubatch of n
 // tokens (mode "ub") or n single-token ubatches (mode "1x"), roll back r = 1 .. max(n, n_rs_seq + 1) (also r > n, which
 // reaches back into the prefix ubatch's snapshots, and r = n, the whole last ubatch, which the keep-base layout takes)
-// and decode the token at the new end; compare its logits against a fresh context that decoded the same tokens without
+// and decode 4 tokens from the new end; compare their logits against a fresh context that decoded the same tokens without
 // the rollback (same ubatch split, cut at the new end). Every accepted r >= 2 is also tried as two pending seq_rm calls
 // (r - 1, then 1 more) before the decode, held to the same bar. Coarse negative control: the same probe against the
 // reference one token short must fail the bar. That control also moves the attention KV and the positions; a
@@ -588,6 +588,38 @@ struct case_rollback_exact : ctx_test {
             return ref;
         };
 
+        // decode n_probe single tokens (the tokens of positions p_new ..) starting at position p0 and keep each
+        // token's logits. DSV4 folds every 4 tokens into a compressed entry on the dummy models, so a wrong partial
+        // compressor state shows only once a probe token completes a block: 4 probes always cross one
+        constexpr int n_probe = 4;
+        const auto probe = [&](llama_context * c, llama_pos p_new, llama_pos p0, std::vector<std::vector<float>> & out) {
+            out.assign(n_probe, {});
+            for (int i = 0; i < n_probe; ++i) {
+                if (!decode_one(c, gen_token(n_vocab, 0, p_new + i), p0 + i)) {
+                    return false;
+                }
+                const float * l = llama_get_logits_ith(c, 0);
+                if (l == nullptr) {
+                    return false;
+                }
+                out[i].assign(l, l + n_vocab);
+            }
+            return true;
+        };
+        // the worst nmse over the probe tokens; n_nan counts every token
+        const auto worst = [&](const std::vector<std::vector<float>> & x, const std::vector<std::vector<float>> & y) {
+            logits_diff w = compare_logits(x[0].data(), y[0].data(), n_vocab);
+            for (int i = 1; i < n_probe; ++i) {
+                const logits_diff di = compare_logits(x[i].data(), y[i].data(), n_vocab);
+                const size_t nan = w.n_nan + di.n_nan;
+                if (di.nmse() > w.nmse()) {
+                    w = di;
+                }
+                w.n_nan = nan;
+            }
+            return w;
+        };
+
         std::string report;
         int n_accepted = 0;
         bool bad = false;
@@ -612,15 +644,11 @@ struct case_rollback_exact : ctx_test {
                     llama_context_ptr ctrl = make_ref(single, p_new - 1);
                     CTX_REQUIRE(ref && ctrl, "the reference decode failed");
 
-                    const llama_token tok = gen_token(n_vocab, 0, p_new);
-                    CTX_REQUIRE(decode_one(ctx.get(), tok, p_new) && decode_one(ref.get(), tok, p_new) &&
-                            decode_one(ctrl.get(), tok, p_new - 1), "the probe decode failed");
-                    const float * a = llama_get_logits_ith(ctx.get(), 0);
-                    const float * b = llama_get_logits_ith(ref.get(), 0);
-                    const float * c = llama_get_logits_ith(ctrl.get(), 0);
-                    CTX_REQUIRE(a && b && c, "missing probe logits");
-                    const logits_diff d  = compare_logits(a, b, n_vocab);
-                    const logits_diff dc = compare_logits(a, c, n_vocab);
+                    std::vector<std::vector<float>> a, b, c;
+                    CTX_REQUIRE(probe(ctx.get(), p_new, p_new, a) && probe(ref.get(), p_new, p_new, b) &&
+                            probe(ctrl.get(), p_new, p_new - 1, c), "the probe decode failed");
+                    const logits_diff d  = worst(a, b);
+                    const logits_diff dc = worst(a, c);
                     const bool ok      = d.n_nan == 0 && d.nmse() <= nmse_eps;
                     const bool ctrl_ok = dc.n_nan == 0 && dc.nmse() <= nmse_eps;
                     nmse_max = std::max(nmse_max, (double) d.nmse());
@@ -640,10 +668,9 @@ struct case_rollback_exact : ctx_test {
                         if (llama_memory_seq_rm(llama_get_memory(cc.get()), 0, p_new + 1, -1) &&
                             llama_memory_seq_rm(llama_get_memory(cc.get()), 0, p_new, -1)) {
                             n_composed++;
-                            CTX_REQUIRE(decode_one(cc.get(), tok, p_new), "the composed probe decode failed");
-                            const float * e = llama_get_logits_ith(cc.get(), 0);
-                            CTX_REQUIRE(e, "missing composed probe logits");
-                            const logits_diff de = compare_logits(e, b, n_vocab);
+                            std::vector<std::vector<float>> e;
+                            CTX_REQUIRE(probe(cc.get(), p_new, p_new, e), "the composed probe decode failed");
+                            const logits_diff de = worst(e, b);
                             const bool cok = de.n_nan == 0 && de.nmse() <= nmse_eps;
                             nmse_max = std::max(nmse_max, (double) de.nmse());
                             snprintf(buf, sizeof(buf), " %s n=%u r=%u-1+1 nmse=%.1e%s;", single ? "1x" : "ub", n, r - 1,
