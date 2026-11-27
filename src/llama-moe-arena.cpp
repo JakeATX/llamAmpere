@@ -1,4 +1,5 @@
 #include "llama-moe-arena.h"
+#include "llama-moe-nvme-stripe.h"
 #include "llama-impl.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
@@ -195,6 +196,20 @@ void llama_moe_arena_parallel_load(const std::vector<llama_moe_arena_copy> & cop
             items.push_back({ i, a, std::min(last, a + chunk) });
         }
     }
+    // LLAMA_MOE_ARENA_STRIPE=1 (default off; needs LLAMA_MOE_NVME_STRIPE2, and LLAMA_MOE_ARENA_FASTLOAD=1, the only caller of
+    // this parallel load in the model loader): the arena reads alternate stripes from the
+    // second drive's copy of the model file (same reader as the NVMe tier). A copy whose expert range differs is not used.
+    std::vector<std::shared_ptr<llama_moe_nvme_stripe>> stripes(copies.size());
+    if (arena_env_size("LLAMA_MOE_ARENA_STRIPE", 0, 0, 1) != 0) {
+        for (size_t i = 0; i < copies.size(); ++i) {
+            const auto & c = copies[i];
+            stripes[i] = llama_moe_nvme_stripe_for_fd(c.fd);
+            if (stripes[i] && !stripes[i]->verify_range(c.fd, c.src_offset, c.expert_bytes * (size_t) c.n_expert)) {
+                LLAMA_LOG_WARN("%s: the second copy differs in an expert range, that tensor is read from the model file\n", __func__);
+                stripes[i].reset();
+            }
+        }
+    }
     std::atomic<size_t> next{0}, done{0}, read_total{0};
     std::atomic<bool> stop{false};
     std::mutex error_mu;
@@ -222,9 +237,11 @@ void llama_moe_arena_parallel_load(const std::vector<llama_moe_arena_copy> & cop
             size_t got = 0;
             const size_t len = it.last - it.first;
             while (got < len) {
-                const ssize_t r = pread(fd, buf + got, len - got, (off_t) (it.first + got));
+                const ssize_t r = stripes[it.copy]
+                        ? (ssize_t) stripes[it.copy]->read_at(fd, buf + got, len - got, (int64_t) (it.first + got))
+                        : pread(fd, buf + got, len - got, (off_t) (it.first + got));
                 if (r < 0 && errno == EINTR) { continue; }
-                if (r < 0 && direct && errno == EINVAL && got == 0) {
+                if (r < 0 && direct && fd != c.fd && errno == EINVAL && got == 0) { // once: a second EINVAL on the buffered fd is a failure
                     // the filesystem refused this direct read: use buffered reads for it
                     direct_failed = 1;
                     fd = c.fd;
@@ -232,6 +249,19 @@ void llama_moe_arena_parallel_load(const std::vector<llama_moe_arena_copy> & cop
                 }
                 if (r <= 0) { break; }
                 got += (size_t) r;
+            }
+            if (stripes[it.copy] && it.first + got < need_end) {
+                // a striped read that came back short (e.g. EINVAL from the model file's direct descriptor after the
+                // copy's stripes were read): read this item again with plain buffered reads, as the plain path would
+                direct_failed = 1;
+                fd = c.fd;
+                got = 0;
+                while (got < len) {
+                    const ssize_t r = pread(fd, buf + got, len - got, (off_t) (it.first + got));
+                    if (r < 0 && errno == EINTR) { continue; }
+                    if (r <= 0) { break; }
+                    got += (size_t) r;
+                }
             }
             if (it.first + got < need_end) {
                 fail("short read while loading the expert arena");
@@ -283,6 +313,9 @@ void llama_moe_arena_parallel_load(const std::vector<llama_moe_arena_copy> & cop
     stats.threads = threads;
     stats.chunk = chunk;
     stats.direct = any_direct && !direct_failed.load();
+    if (std::any_of(stripes.begin(), stripes.end(), [](const auto & s) { return s != nullptr; })) {
+        llama_moe_nvme_stripe_print_engaged("arena load");
+    }
 #else
     (void) copies; (void) progress; (void) user; (void) ram_floor; (void) stats;
     throw std::runtime_error("parallel expert arena load requires POSIX");

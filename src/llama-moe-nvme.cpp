@@ -1,4 +1,5 @@
 #include "llama-moe-nvme.h"
+#include "llama-moe-nvme-stripe.h"
 
 // fork (NVMETIER, backlog #161): see llama-moe-nvme.h. POSIX only; elsewhere the tier is never enabled.
 
@@ -69,7 +70,14 @@ struct nvme_region {
     const void * owner = nullptr;
     int64_t first = 0;      // global id of expert 0
     bool live = true;
+    // fork (NVSTRIPE): the second-drive copy of this file, null unless LLAMA_MOE_NVME_STRIPE2 is set and it matched
+    std::shared_ptr<llama_moe_nvme_stripe> stripe;
 };
+
+// the region's file read: the plain pread, or the same bytes striped across the two copies
+inline ssize_t nvme_pread(const nvme_region & r, void * buf, size_t n, off_t off) {
+    return r.stripe ? (ssize_t) r.stripe->read_at(r.fd, buf, n, (int64_t) off) : pread(r.fd, buf, n, off);
+}
 
 // small fixed pool: run(jobs) runs every job once, on the pool and the calling thread
 struct nvme_pool {
@@ -189,6 +197,7 @@ struct llama_moe_nvme_tier::impl {
             close(r.fd);
         }
         r.live = false;
+        r.stripe.reset();
         r.map_base = nullptr;
         r.fd = -1;
     }
@@ -282,7 +291,7 @@ struct llama_moe_nvme_tier::impl {
         const size_t need_end = base + (size_t) (e + 1)*r.stride; // map offset the read must reach
         size_t done = 0;
         while (lo + done < hi) {
-            const ssize_t n = pread(r.fd, r.map_base + lo + done, hi - lo - done, (off_t) (f0 + lo + done));
+            const ssize_t n = nvme_pread(r, r.map_base + lo + done, hi - lo - done, (off_t) (f0 + lo + done));
             if (n < 0) {
                 if (errno == EINTR) {
                     continue;
@@ -446,6 +455,15 @@ bool llama_moe_nvme_tier::add(const void * host, int fd, size_t file_offset, siz
         }
         madvise(r.map_base, nvme_align, MADV_DONTNEED);
     }
+    // fork (NVSTRIPE): env unset = no stripe object, the plain pread above
+    if (llama_moe_nvme_stripe_env_path() != nullptr) {
+        r.stripe = llama_moe_nvme_stripe_for_fd(r.fd);
+        if (r.stripe && !r.stripe->verify_range(r.fd, file_offset, r.nbytes)) {
+            fprintf(stderr, "llama_moe_nvme_stripe: a tensor at file offset %zu differs in the second copy; "
+                    "single-file reads for it\n", file_offset);
+            r.stripe.reset();
+        }
+    }
 
     std::lock_guard<std::mutex> lk(pimpl->mtx);
     auto & P = *pimpl;
@@ -579,7 +597,7 @@ bool llama_moe_nvme_tier::read(const void * host, size_t len, void * dst) {
         size_t done = 0;
         bool ok = true;
         while (fa + done < f + s.n) {
-            const ssize_t n = pread(r->fd, bounce + done, fe - fa - done, (off_t) (fa + done));
+            const ssize_t n = nvme_pread(*r, bounce + done, fe - fa - done, (off_t) (fa + done));
             if (n < 0 && errno == EINTR) {
                 continue;
             }
@@ -632,6 +650,7 @@ void llama_moe_nvme_tier::print_stats(const char * tag) const {
             (unsigned long long) s.overflows, (unsigned long long) s.fallbacks,
             s.bytes_read/gib, s.direct_reads/gib, s.read_s, s.read_s > 0 ? s.bytes_read/gib/s.read_s : 0.0,
             s.resident/1048576.0, s.budget/1048576.0);
+    llama_moe_nvme_stripe_print_engaged(tag); // fork (NVSTRIPE): prints only when the second copy was really read
 }
 
 bool llama_moe_nvme_tier::resident(const void * host, int64_t e) const {
