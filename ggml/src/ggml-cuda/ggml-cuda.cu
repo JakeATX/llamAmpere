@@ -292,6 +292,32 @@ void ggml_cuda_host_unregister(void * ptr) {
     ggml_cuda_host_pins.erase(found);
 }
 
+void ggml_cuda_host_unregister_batch(void * const * ptrs, size_t n) {
+    std::lock_guard<std::mutex> lock(ggml_cuda_host_pin_mutex);
+    bool drained = false;
+    for (size_t i = 0; i < n; ++i) {
+        const auto found = ggml_cuda_host_pins.find((uintptr_t) ptrs[i]);
+        if (found == ggml_cuda_host_pins.end()) {
+            if (cudaHostUnregister(ptrs[i]) != cudaSuccess) { (void) cudaGetLastError(); }
+            continue;
+        }
+        if (!drained) {
+            // Portable aliases can be read on any visible card: drain them once before the first unmap.
+            int previous = 0, count = 0;
+            CUDA_CHECK(cudaGetDevice(&previous));
+            CUDA_CHECK(cudaGetDeviceCount(&count));
+            for (int device = 0; device < count; ++device) {
+                CUDA_CHECK(cudaSetDevice(device));
+                CUDA_CHECK(cudaDeviceSynchronize());
+            }
+            CUDA_CHECK(cudaSetDevice(previous));
+            drained = true;
+        }
+        CUDA_CHECK(cudaHostUnregister(ptrs[i]));
+        ggml_cuda_host_pins.erase(found);
+    }
+}
+
 static void ggml_cuda_host_unpin(void * ptr) {
     ggml_cuda_host_unregister(ptr);
 }

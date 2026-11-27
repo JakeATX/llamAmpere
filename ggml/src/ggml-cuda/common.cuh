@@ -1347,6 +1347,8 @@ bool ggml_cuda_host_pin_contains(const void * ptr, size_t size);
 cudaError_t ggml_cuda_memcpy_h2d_async(void * dst, const void * src, size_t bytes, cudaStream_t stream);
 cudaError_t ggml_cuda_host_register(void * ptr, size_t size, unsigned int flags);
 void ggml_cuda_host_unregister(void * ptr);
+// unregister several pointers after a single drain of all devices (same per-pointer rules as ggml_cuda_host_unregister)
+void ggml_cuda_host_unregister_batch(void * const * ptrs, size_t n);
 
 // raw device allocation, honors GGML_CUDA_ENABLE_UNIFIED_MEMORY. free with cudaFree
 cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device);
