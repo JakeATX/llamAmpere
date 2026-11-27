@@ -34,6 +34,13 @@ bool   server_prefix_borrow_busy_donor();
 bool   server_prefix_borrow_started_donor();
 size_t server_prefix_borrow_min_gain();
 
+// [PFX-FORK] LLAMA_CACHE_BORROW_FORK=N (default 0 = off, needs LLAMA_CACHE_BORROW=1): keep the live slot whole. A request
+// that the server would hand to an idle slot by prompt similarity, and that would cut at least N tokens off that
+// slot's content (a sub-agent forking from its parent, a second chat with the same start), goes to an EMPTY idle slot
+// instead and borrows the shared prefix there; the slot it forked from keeps its whole conversation. When no empty
+// slot is free or nothing can be borrowed, the request takes the similar slot as without the flag.
+size_t server_prefix_borrow_fork_tail();
+
 // what the pick needs to know about one prompt checkpoint of a donor slot
 struct server_prefix_borrow_ckpt {
     int64_t n_tokens   = 0;    // prompt tokens the checkpoint covers
@@ -60,6 +67,17 @@ size_t server_prefix_borrow_part_len(size_t donor_tokens, size_t lcp, size_t pro
 // LLAMA_CACHE_BORROW_ROUTE: route a request away from the slot its LCP pick chose (slot_tokens held, lcp shared) when
 // using that slot would cut at least min_gain of its tokens
 bool server_prefix_borrow_route_away(size_t slot_tokens, size_t lcp, size_t min_gain);
+
+// [XFER] LLAMA_CACHE_XFER_CKPTS=N (default 0 = off): checkpoint transfer. A prefix that moves to another slot (the borrow
+// between live slots, LLAMA_CACHE_BORROW=1, or the share from a RAM cache entry, LLAMA_CACHE_RADIX_SHARE=1) takes up to N
+// further prompt checkpoints of its conversation along, the newest ones below the one it resumes at. Without them the
+// receiving slot can only roll back to that one checkpoint; an earlier fork or edit reads the prompt from the start.
+// Each transferred checkpoint is a host copy (the source keeps its own).
+size_t server_prefix_xfer_ckpts();
+
+// Indexes (ascending) of the checkpoints to transfer with the one at `picked`: up to n_max restorable checkpoints that
+// cover fewer tokens than it and end at or before it, largest first. picked < 0 or n_max == 0: none.
+std::vector<int> server_prefix_xfer_pick(const std::vector<server_prefix_borrow_ckpt> & ckpts, int picked, size_t n_max);
 
 // host bytes a borrow adds to the receiving slot (checkpoint copy + token list); false on overflow
 bool server_prefix_borrow_bytes(size_t ckpt_bytes, size_t ckpt_struct_bytes, size_t n_tokens, size_t token_bytes, size_t & need);

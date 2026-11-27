@@ -10,6 +10,7 @@
 #include "speculative.h"
 #include "server-common.h"
 #include "server-prompt-cache-evict.h"
+#include "server-prefix-borrow.h"
 
 #include <sstream>
 #include <algorithm>
@@ -1840,12 +1841,22 @@ size_t server_prompt_cache::size() const {
                 sizeof(server_prompt_cache_state) + 2 * sizeof(void *)}) {
             res = server_prompt_ram_add(res, part);
         }
-        for (const auto & checkpoint : state.prompt.checkpoints) {
-            res = server_prompt_ram_add(res, server_prompt_checkpoint_ram(checkpoint));
-            res = server_prompt_ram_add(res, sizeof(checkpoint) + 2 * sizeof(void *));
-        }
+        res = server_prompt_ram_add(res, checkpoints_ram(state.prompt.checkpoints));
     }
 
+    return res;
+}
+
+size_t server_prompt_cache::checkpoints_ram(const std::list<common_prompt_checkpoint> & list) const {
+    size_t res = 0;
+    for (const auto & checkpoint : list) {
+        if (!fit_ram) {
+            res += checkpoint.size();
+            continue;
+        }
+        res = server_prompt_ram_add(res, server_prompt_checkpoint_ram(checkpoint));
+        res = server_prompt_ram_add(res, sizeof(checkpoint) + 2 * sizeof(void *));
+    }
     return res;
 }
 
@@ -2036,7 +2047,15 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     return &states.back();
 }
 
-bool server_prompt_cache::restore(server_prompt_cache_state & state, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, common_speculative * spec) {
+bool server_prompt_cache::restore(server_prompt_cache_state & state, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, common_speculative * spec,
+        bool keep, llama_pos pos_end) {
+    // [RADIX-PFX] pos_end > 0: place only the cells below pos_end (0 = the plain restore)
+    // The drafter gets pos_end only when the target really stopped there: an SJ-KVaRN / recurrent target restores whole,
+    // and a drafter cut alone would leave the two contexts at different lengths (the caller then gives the share up).
+    const auto set_data = [&pos_end](llama_context * ctx, const std::vector<uint8_t> & data, int32_t seq) {
+        return pos_end > 0 ? llama_state_seq_set_data_upto(ctx, data.data(), data.size(), seq, 0, pos_end)
+                           : llama_state_seq_set_data_ext(ctx, data.data(), data.size(), seq, 0);
+    };
     if (!common_speculative_restore_state(spec, id_slot, state.data.spec)) {
         SRV_WRN("%s", "failed to restore speculative prompt state\n");
         return false;
@@ -2045,14 +2064,19 @@ bool server_prompt_cache::restore(server_prompt_cache_state & state, llama_conte
         auto & data = state.data.main;
 
         const size_t size = data.size();
-        const size_t n = llama_state_seq_set_data_ext(ctx_tgt, data.data(), size, id_slot, 0);
+        const size_t n = set_data(ctx_tgt, data, id_slot);
         if (n != size) {
             SRV_ERR("failed to restore state with size %zu\n", size);
 
             return false;
         }
+        if (pos_end > 0 && llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), id_slot) >= pos_end) {
+            pos_end = 0; // [RADIX-PFX] the target restored whole: restore the drafter whole too
+        }
 
-        recycle(data);
+        if (!keep) {
+            recycle(data);
+        }
     }
 
     {
@@ -2062,18 +2086,22 @@ bool server_prompt_cache::restore(server_prompt_cache_state & state, llama_conte
             GGML_ASSERT(ctx_dft);
 
             const size_t size = data.size();
-            const size_t n = llama_state_seq_set_data_ext(ctx_dft, data.data(), size, id_slot, 0);
+            const size_t n = set_data(ctx_dft, data, id_slot);
             if (n != size) {
                 SRV_WRN("failed to restore state with size %zu\n", size);
 
                 return false;
             }
 
-            recycle(data);
+            if (!keep) {
+                recycle(data);
+            }
         }
     }
 
-    state.data.spec.clear();
+    if (!keep) {
+        state.data.spec.clear();
+    }
     return true;
 }
 
@@ -2113,9 +2141,14 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
     auto it_best      = states.end();
     auto it_best_disk = disk.entries.end();
 
+    // [RADIX] LLAMA_CACHE_RADIX=1: the common prefix of every text-only RAM entry from one walk of the prefix index
+    const std::unordered_map<uint64_t, size_t> radix_hits = server_prefix_radix_enabled() ? radix_lcp(tokens_new)
+                                                                                           : std::unordered_map<uint64_t, size_t>();
+
     // find the most similar cached prompt, that would also preserve the most context
     for (auto it = states.begin(); it != states.end(); ++it) {
-        const int lcp_cur = it->prompt.tokens.get_common_prefix(tokens_new);
+        const auto radix_hit = radix_hits.find(it->uid);
+        const int lcp_cur = radix_hit != radix_hits.end() ? (int) radix_hit->second : (int) it->prompt.tokens.get_common_prefix(tokens_new);
 
         const float f_keep_cur = float(lcp_cur) / it->prompt.tokens.size();
         const float f_sim_cur  = float(lcp_cur) / tokens_new.size();
@@ -2321,6 +2354,126 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
     }
 
     return true;
+}
+
+std::unordered_map<uint64_t, size_t> server_prompt_cache::radix_lcp(const server_tokens & tokens) {
+    // bring the index in line with the RAM entries: by uid, so no code that adds or drops an entry has to tell it
+    std::unordered_set<uint64_t> live;
+    size_t n_new = 0;
+    size_t n_gone = 0;
+    for (const auto & s : states) {
+        if (s.prompt.tokens.has_media()) {
+            continue; // media chunks compare by chunk id, not by token
+        }
+        live.insert(s.uid);
+        if (!radix.contains(s.uid)) {
+            // (operator[] and not get_tokens(): that one refuses a server with a projector loaded)
+            const size_t n = s.prompt.tokens.size();
+            radix.insert(s.uid, n > 0 ? &s.prompt.tokens[0] : nullptr, n);
+            n_new++;
+        }
+    }
+    for (const uint64_t id : radix.ids()) {
+        if (live.count(id) == 0) {
+            radix.erase(id);
+            n_gone++;
+        }
+    }
+
+    std::vector<std::pair<uint64_t, size_t>> hits;
+    // the raw token row of the new prompt: a media position holds LLAMA_TOKEN_NULL, which no indexed (text-only)
+    // entry contains, so the walk stops there exactly as the comparison does
+    const size_t  n_q      = tokens.size();
+    const int64_t t_start  = ggml_time_us();
+    const size_t  longest  = radix.match(n_q > 0 ? &tokens[0] : nullptr, n_q, hits);
+    const int64_t t_walk   = ggml_time_us() - t_start;
+    std::unordered_map<uint64_t, size_t> res(hits.begin(), hits.end());
+    n_radix_lookups++;
+
+    size_t n_bad = 0;
+    if (server_prefix_radix_verify()) {
+        for (const auto & s : states) {
+            const auto it = res.find(s.uid);
+            if (it == res.end()) {
+                continue;
+            }
+            const size_t want = s.prompt.tokens.get_common_prefix(tokens);
+            if (it->second != want) {
+                n_bad++;
+                SRV_ERR("prompt cache radix MISMATCH: entry %llu (%zu tokens) index %zu, comparison %zu\n",
+                        (unsigned long long) s.uid, s.prompt.tokens.size(), it->second, want);
+                it->second = want;
+            }
+        }
+    }
+    // one line per lookup: the engage proof of LLAMA_CACHE_RADIX=1 on this context
+    SRV_INF("prompt cache radix ENGAGED: lookup %llu, %zu of %zu RAM entries indexed (%zu nodes, +%zu -%zu), longest shared prefix %zu of %zu tokens, walk %.3f ms%s\n",
+            (unsigned long long) n_radix_lookups, radix.size(), states.size(), radix.n_nodes(), n_new, n_gone, longest, n_q, t_walk / 1000.0,
+            server_prefix_radix_verify() ? (n_bad == 0 ? ", verify 0 mismatches" : ", verify FAILED") : "");
+    return res;
+}
+
+const server_prompt_cache_state * server_prompt_cache::share_pick(const server_tokens & tokens_new, size_t have, size_t min_gain,
+        bool cut_anywhere, bool need_dft, int32_t n_ctx_max, const common_prompt_checkpoint *& ckpt, size_t & depth) {
+    ckpt  = nullptr;
+    depth = have;
+    const server_prompt_cache_state * res = nullptr;
+    const auto hits = radix_lcp(tokens_new);
+    std::vector<server_prefix_borrow_ckpt>         cand;
+    std::vector<const common_prompt_checkpoint *> cand_ptr;
+    for (const auto & s : states) {
+        const auto hit = hits.find(s.uid);
+        // not indexed (media), no state bytes, or larger than the slot's cap (--slot-ctx)
+        if (hit == hits.end() || s.data.main.empty() || (n_ctx_max > 0 && s.prompt.tokens.size() > (size_t) n_ctx_max)) {
+            continue;
+        }
+        const size_t lcp  = hit->second;
+        const size_t gain = res == nullptr ? std::max<size_t>(1, min_gain) : 1; // a later entry only has to be deeper
+        if (lcp <= depth || lcp - have < gain) {
+            continue;
+        }
+        if (cut_anywhere) {
+            depth = lcp;
+            ckpt  = nullptr;
+            res   = &s;
+            continue;
+        }
+        // the same rule as the borrow between live slots: the largest checkpoint that lies fully inside the common
+        // prefix and leaves one prompt token to evaluate
+        cand.clear();
+        cand_ptr.clear();
+        for (const auto & c : s.prompt.checkpoints) {
+            server_prefix_borrow_ckpt v;
+            v.n_tokens   = c.n_tokens;
+            v.pos_min    = c.pos_min;
+            v.pos_max    = c.pos_max;
+            v.restorable = !c.data_tgt.empty() && (!need_dft || !c.data_dft.empty());
+            cand.push_back(v);
+            cand_ptr.push_back(&c);
+        }
+        const int pick = server_prefix_borrow_pick(cand, s.prompt.tokens.size(), lcp, depth, depth == have ? gain : 1);
+        if (pick >= 0) {
+            depth = (size_t) cand[pick].n_tokens;
+            ckpt  = cand_ptr[pick];
+            res   = &s;
+        }
+    }
+    return res;
+}
+
+bool server_prompt_cache::share_restore(const server_prompt_cache_state * entry, llama_context * ctx_tgt, llama_context * ctx_dft,
+        int32_t id_slot, common_speculative * spec, llama_pos pos_end) {
+    for (auto it = states.begin(); it != states.end(); ++it) {
+        if (&*it != entry) {
+            continue;
+        }
+        if (!restore(*it, ctx_tgt, ctx_dft, id_slot, spec, true, pos_end)) {
+            return false;
+        }
+        states.splice(states.end(), states, it); // in use again: the oldest entry is evicted first
+        return true;
+    }
+    return false;
 }
 
 size_t server_prompt_cache::spare_size() const {

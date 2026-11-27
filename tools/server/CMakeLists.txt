@@ -13,6 +13,8 @@ add_library(${TARGET} STATIC
     server-prompt-cache-disk.h
     server-prefix-borrow.cpp
     server-prefix-borrow.h
+    server-prefix-radix.cpp
+    server-prefix-radix.h
     server-numerics-probe.cpp
     server-numerics-probe.h
     server-eval-cache.cpp

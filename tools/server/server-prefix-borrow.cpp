@@ -1,5 +1,6 @@
 #include "server-prefix-borrow.h"
 
+#include <algorithm>
 #include <cstdlib>
 
 static int64_t borrow_env_num(const char * name, int64_t def) {
@@ -69,6 +70,14 @@ size_t server_prefix_borrow_min_gain() {
     return n;
 }
 
+size_t server_prefix_borrow_fork_tail() {
+    static const size_t n = [] {
+        const int64_t v = borrow_env_num("LLAMA_CACHE_BORROW_FORK", 0);
+        return (size_t) (v < 0 ? 0 : v);
+    }();
+    return n;
+}
+
 int server_prefix_borrow_pick(const std::vector<server_prefix_borrow_ckpt> & ckpts,
         size_t donor_tokens, size_t lcp, size_t have, size_t min_gain) {
     int    best_i = -1;
@@ -93,6 +102,36 @@ int server_prefix_borrow_pick(const std::vector<server_prefix_borrow_ckpt> & ckp
         best_i = (int) i;
     }
     return best_i;
+}
+
+size_t server_prefix_xfer_ckpts() {
+    static const size_t n = [] {
+        const int64_t v = borrow_env_num("LLAMA_CACHE_XFER_CKPTS", 0);
+        return (size_t) (v < 0 ? 0 : v);
+    }();
+    return n;
+}
+
+std::vector<int> server_prefix_xfer_pick(const std::vector<server_prefix_borrow_ckpt> & ckpts, int picked, size_t n_max) {
+    std::vector<int> res;
+    if (picked < 0 || (size_t) picked >= ckpts.size() || n_max == 0) {
+        return res;
+    }
+    const auto & top = ckpts[picked];
+    for (size_t i = 0; i < ckpts.size(); ++i) {
+        const auto & c = ckpts[i];
+        if ((int) i != picked && c.restorable && c.n_tokens > 1 && c.pos_min >= 0 && c.pos_max >= c.pos_min &&
+                c.n_tokens < top.n_tokens && c.pos_max <= top.pos_max) {
+            res.push_back((int) i);
+        }
+    }
+    // keep the n_max that cover the most tokens (the newest rollback points), then back to list order
+    std::stable_sort(res.begin(), res.end(), [&](int a, int b) { return ckpts[a].n_tokens > ckpts[b].n_tokens; });
+    if (res.size() > n_max) {
+        res.resize(n_max);
+    }
+    std::sort(res.begin(), res.end());
+    return res;
 }
 
 bool server_prefix_borrow_bytes(size_t ckpt_bytes, size_t ckpt_struct_bytes, size_t n_tokens, size_t token_bytes, size_t & need) {

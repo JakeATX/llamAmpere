@@ -14886,6 +14886,18 @@ size_t llama_state_seq_set_data_ext(llama_context *       ctx,
     return ctx->state_seq_set_data(seq_id, src, size, flags);
 }
 
+size_t llama_state_seq_set_data_upto(llama_context *       ctx,
+                                     const uint8_t *       src,
+                                     size_t                size,
+                                     llama_seq_id          seq_id,
+                                     llama_state_seq_flags flags,
+                                     llama_pos             pos_end) {
+    ctx->synchronize();
+
+    llama_kv_state_read_pos_end_scope scope(seq_id >= 0 ? pos_end : 0);
+    return ctx->state_seq_set_data(seq_id, src, size, flags);
+}
+
 size_t llama_state_seq_save_file(llama_context *     ctx,
                                  const char *        filepath,
                                  llama_seq_id        seq_id,

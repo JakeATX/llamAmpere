@@ -1107,6 +1107,18 @@ extern "C" {
                     llama_seq_id   dest_seq_id,
            llama_state_seq_flags   flags);
 
+    // [RADIX-PFX] llama_state_seq_set_data_ext that places only the attention cells at positions < pos_end (the rows
+    // of the others are read and discarded), so a restore that is cut at pos_end right after needs no room for the
+    // tail. Applies to plain single-sequence KV caches that no other cache mirrors; SJ-KVaRN, recurrent and partial
+    // state is restored whole. pos_end <= 0 = llama_state_seq_set_data_ext.
+    LLAMA_API size_t llama_state_seq_set_data_upto(
+            struct llama_context * ctx,
+                   const uint8_t * src,
+                          size_t   size,
+                    llama_seq_id   dest_seq_id,
+           llama_state_seq_flags   flags,
+                       llama_pos   pos_end);
+
     // llama_state_seq_save_file / llama_state_seq_load_file with state flags
     LLAMA_API size_t llama_state_seq_save_file_ext(
             struct llama_context * ctx,

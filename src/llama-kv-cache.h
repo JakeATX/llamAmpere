@@ -59,6 +59,15 @@ bool llama_kq_mask_deferred_get(const ggml_tensor * t, std::vector<int32_t> & n_
                                 const char ** tag = nullptr, bool * has_host_ref = nullptr);
 void llama_kq_mask_deferred_fill_host(const ggml_tensor * t);
 
+// [RADIX-PFX] read end of the single-sequence state reads on this thread: cells at positions >= it are not placed
+// (<= 0 = the whole state, the default). Set only around llama_state_seq_set_data_upto.
+llama_pos llama_kv_state_read_pos_end();
+struct llama_kv_state_read_pos_end_scope {
+    explicit llama_kv_state_read_pos_end_scope(llama_pos pos_end);
+    ~llama_kv_state_read_pos_end_scope();
+    llama_pos prev;
+};
+
 class llama_kv_cache : public llama_memory_i {
 public:
     struct stream_copy_info {
