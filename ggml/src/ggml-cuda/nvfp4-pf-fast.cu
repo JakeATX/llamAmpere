@@ -19,13 +19,13 @@ int ggml_cuda_nvfp4_moe_pf_fast_mode() {
     static const int m = []() {
         const char * e = getenv("GGML_CUDA_NVFP4_MOE_PF_FAST");
         if (!e || !*e) {
-            return 128; // default ON: KF=128 fast tensor-core kernel (BM=128, BN=64, BK=128, 2 CTAs/SM)
+            return 64; // default ON: strictly 0-ULP KF=64 fast path (KF=128 failed b=1024 E21 self-KLD < 1e-4)
         }
         const int v = atoi(e);
         if (v == 0) {
             return 0;
         }
-        return (v == 64) ? 64 : 128;
+        return (v == 128) ? 128 : 64;
     }();
     return m;
 }

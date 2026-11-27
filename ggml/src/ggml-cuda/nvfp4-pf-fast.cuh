@@ -13,7 +13,7 @@
 #include <cstdint>
 
 bool    ggml_cuda_nvfp4_moe_pf_fast_enabled();
-int     ggml_cuda_nvfp4_moe_pf_fast_mode(); // 0=OFF, 64=lossless KF=64, 128=KF=128 (default)
+int     ggml_cuda_nvfp4_moe_pf_fast_mode(); // 0=OFF, 64=lossless KF=64 (default), 128=opt-in KF=128
 bool    ggml_cuda_nvfp4_moe_pf_fast_fuse_situ_enabled();
 int     ggml_cuda_nvfp4_moe_pf_fast_bn_override();
 int     ggml_cuda_nvfp4pf_min_tok();
