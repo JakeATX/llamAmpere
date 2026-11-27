@@ -408,6 +408,13 @@ int main(int argc, char ** argv) {
     for (int i = 0; i < n_tokens; ++i) {
         if (score_mask[i]) { first_scored = i; break; }
     }
+    if (score_batch > 0 && score_batch > (int) params.n_ubatch) {
+        LOG_WRN("KLD_SCORE_BATCH=%d is wider than -ub %d: the scored batches split at -ub\n", score_batch, (int) params.n_ubatch);
+    }
+    if (score_batch > 0 && idle_every > 0) {
+        LOG_ERR("KLD_SCORE_BATCH and KLD_SJKVARN_IDLE_EVERY do not combine (batch ends no longer meet the idle grid)\n");
+        return 1;
+    }
     if (score_batch > 0) {
         LOG_INF("KLD_SCORE_BATCH=%d: prefix of %d tokens at -b %d, then batches of %d\n", score_batch, first_scored, n_batch, score_batch);
     }
