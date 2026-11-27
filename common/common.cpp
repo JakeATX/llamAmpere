@@ -1670,14 +1670,17 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     // (+2.7 GiB measured) did not fit the 24dense preset at 262K (model load OOM). With the budget the fit runs at the
     // drafter's own n_rs_seq, and after the model loads only the snapshots that fit the fit's verified headroom are
     // added (the server caps copy spans at n_rs_seq). DSpark (Inkling short-conv snapshots, a few KiB) is unchanged.
+    // Headroom is only known from a card-preset fit (verified_free_min). With the fit off (the 24dense DSpine row has
+    // "fit": "off") or without a preset there is no verified headroom, so no snapshot is added and copy spans stay at
+    // the drafter's own n_rs_seq (n-max 7 on 24dense): copy-first then fits wherever copy-off fits. Longer spans on
+    // dense 27B need cheaper snapshots (GDNCOPY-SNAP), not more VRAM.
     uint32_t rs_copy_want = 0; // n_rs_seq copy-first asked for, when the budget applies (0 = it does not)
     {
         const auto & types = params.speculative.types;
         const bool dflash = std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) != types.end();
         const char * env = std::getenv("LLAMA_RTB_COPYCTL_RSBUDGET");
-        const bool budget_on = env == nullptr || env[0] == '\0' || std::strcmp(env, "0") != 0;
-        if (budget_on && dflash && params.speculative.copy_first > 0 && params.speculative.n_rs_seq_override < 0 &&
-                params.fit_params) {
+        const bool budget_off = env != nullptr && (!strcmp(env, "0") || !strcmp(env, "off") || !strcmp(env, "false") || !strcmp(env, "no"));
+        if (!budget_off && dflash && params.speculative.copy_first > 0 && params.speculative.n_rs_seq_override < 0) {
             auto spec_base = params.speculative;
             spec_base.copy_first = 0;
             const uint32_t base = spec_base.need_n_rs_seq();
@@ -1737,9 +1740,10 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
         const size_t   spare = fit_headroom > guard ? fit_headroom - guard : 0;
         const uint32_t add   = per > 0 ? (uint32_t) std::min<size_t>(rs_copy_want - base, spare / per) : rs_copy_want - base;
         cparams.n_rs_seq = base + add;
-        LOG_INF("%s: copy-first snapshot budget: %.1f MiB per snapshot, fit headroom %.0f MiB (guard 256), n_rs_seq %u -> %u "
+        LOG_INF("%s: copy-first snapshot budget: %.1f MiB per snapshot, fit headroom %.0f MiB%s (guard 256), n_rs_seq %u -> %u "
                 "(asked %u; copy spans capped at %u; LLAMA_RTB_COPYCTL_RSBUDGET=0 = old full raise)\n", __func__,
-                per / 1048576.0, fit_headroom / 1048576.0, base, cparams.n_rs_seq, rs_copy_want, cparams.n_rs_seq);
+                per / 1048576.0, fit_headroom / 1048576.0, fit_headroom == 0 ? " (not verified: fit off or no card preset)" : "",
+                base, cparams.n_rs_seq, rs_copy_want, cparams.n_rs_seq);
     }
 
     if (!params.card_preset.empty() && !string_ends_with(params.card_preset, "ink") && params.card_preset != "24ink-mu4") {

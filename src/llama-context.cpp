@@ -13895,6 +13895,9 @@ size_t llama_model_rs_seq_bytes(const llama_model * model, ggml_type type_s, boo
             continue;
         }
         bytes += (size_t) hp.n_embd_r(il) * sizeof(float); // conv state rows are always F32
+        if (hp.ple_conv_state() > 0 && hp.is_ple(il)) {
+            bytes += (size_t) hp.ple_conv_state() * sizeof(float); // PLE conv rows share the (1 + n_rs_seq) layout
+        }
         const uint32_t ingr = gdn_replay ? hp.n_embd_s_ingredient(il) : 0;
         bytes += ingr > 0 ? (size_t) ingr * sizeof(float) : ggml_row_size(all ? GGML_TYPE_F32 : type_s, hp.n_embd_s(il));
     }
