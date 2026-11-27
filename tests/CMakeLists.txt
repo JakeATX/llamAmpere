@@ -249,6 +249,9 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-sampler-presort-cull.cpp)   # fork LOGITCULL: opt-in pre-sort cull == no cull, bit for bit
     llama_build_and_test(test-spec-beat.cpp)
     llama_build_and_test(test-spec-occdraft.cpp)
+    llama_build_and_test(test-spec-tree1seq.cpp)
+    llama_build_and_test(test-sjkvarn-tree1seq.cpp LABEL "turbo")
+    target_include_directories(test-sjkvarn-tree1seq PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
     llama_build_and_test(test-reasoning-budget.cpp  LABEL behavior)
     llama_build_and_test(test-grammar-parser.cpp  LABEL behavior  LINK llama)
     llama_build_and_test(test-grammar-integration.cpp  LABEL behavior)
@@ -394,6 +397,12 @@ set_tests_properties(
 llama_build_and_test(test-speculative-rejection-sampling.cpp ARGS
     -m "${SPEC_TARGET_DIR}/llama-dense.gguf")
 set_tests_properties(test-speculative-rejection-sampling PROPERTIES FIXTURES_REQUIRED speculative-model)
+
+# TREE1SEQ decline paths on a real decode (CPU) with the same dummy llama model
+llama_build_and_test(test-spec-tree1seq-decode.cpp ARGS
+    -m "${SPEC_TARGET_DIR}/llama-dense.gguf")
+set_tests_properties(test-spec-tree1seq-decode PROPERTIES FIXTURES_REQUIRED speculative-model)
+add_dependencies(test-spec-tree1seq-decode test-llama-archs)
 
 # Test context state handling across all architectures, using the generated dummy models
 llama_test(

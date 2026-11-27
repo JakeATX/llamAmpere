@@ -7,6 +7,7 @@
 #include "llama-hparams.h"
 #include "llama-model.h"
 #include "llama-context.h"
+#include "llama-kv-cache.h"
 
 #include <cassert>
 #include <cstring>
@@ -479,6 +480,12 @@ bool llama_batch_allocr::init(
         }
     }
 
+    // TREE1SEQ: an armed tree whose batch breaks the layout is dropped here (one "[TREE1SEQ] declined" line), so the
+    // decreasing-positions check below refuses such a batch cleanly instead of a later assert
+    if (mem) {
+        llama_tree1seq_check_batch(mem, batch);
+    }
+
     // disallow partial sequence sub-sets:
     //
     // invalid:          x
@@ -506,6 +513,7 @@ bool llama_batch_allocr::init(
         for (uint32_t s = 0; s < n_seq_max; ++s) {
             cur_seq_pos[s] = -1;
         }
+        // TREE1SEQ: an armed tree's columns are in depth-first order, so their positions fall back at each branch
 
         for (int32_t i = 0; i < batch.n_tokens; ++i) {
             const llama_pos pos = batch.pos[i];
@@ -520,7 +528,7 @@ bool llama_batch_allocr::init(
                     return false;
                 }
 
-                if (pos < cur_seq_pos[seq_id]) {
+                if (pos < cur_seq_pos[seq_id] && !llama_tree1seq_armed(mem, seq_id)) {
                     LLAMA_LOG_ERROR("%s: sequence %d positions are decreasing (not allowed)\n", __func__, seq_id);
                     return false;
                 }

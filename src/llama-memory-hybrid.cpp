@@ -371,6 +371,10 @@ std::vector<uint32_t> llama_memory_hybrid_context::b1_ubatch_sizes() const {
     return res;
 }
 
+bool llama_memory_hybrid_context::tree1seq_live(const llama_ubatch * ubatch) const {
+    return ctx_attn ? ctx_attn->tree1seq_live(ubatch) : false;
+}
+
 llama_memory_status llama_memory_hybrid_context::get_status() const {
     return status;
 }

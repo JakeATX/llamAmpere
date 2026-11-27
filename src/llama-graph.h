@@ -520,6 +520,7 @@ public:
     // multi-stream SJ-KVaRN: attended (padded) position count per stream of the ubatch; one FA node per stream
     std::vector<uint32_t> sj_kvarn_n_kv_streams;
     bool skip_unused = false; // fork: KV-only device-input graphs do not consume attention geometry
+    bool tree1seq_live = false; // TREE1SEQ (N5): live tree ubatch (keeps chain and tree graphs distinct)
 
     // LSA probe (llama-lsa.h): F32 [n_kv, 1] position of each KV cell (1e9 for empty cells) and F32 [1, n_tokens]
     // position of each query row; nullptr unless LLAMA_LSA_MODE is set
@@ -644,6 +645,7 @@ public:
     ggml_tensor * self_k_idxs = nullptr; // I64 [n_batch]
 
     llm_attn_mask self_attn_mask;
+    bool tree1seq_live = false; // TREE1SEQ (N5): live tree ubatch (keeps chain and tree graphs distinct)
 
     const llama_hparams hparams;
     const llama_cparams cparams;

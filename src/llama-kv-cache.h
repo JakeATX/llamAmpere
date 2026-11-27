@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <unordered_map>
+#include <map>
 #include <vector>
 
 struct llama_cparams;
@@ -468,6 +469,29 @@ public:
     // return empty slot_info on failure
     slot_info find_slot(const llama_ubatch & ubatch, bool cont) const;
 
+    // TREE1SEQ (llama_tree1seq_set / llama_tree1seq_commit): tree verify in one sequence on a plain KV cache.
+    // arm: the next ubatch that holds `seq` carries the tree as its last n_cols rows of that seq (parent[c] < c, depth-
+    // first pre-order, positions = column 0's + depth); record (after the real apply_ubatch) maps the columns to their
+    // cells; patch clears, in every tree row of the KQ mask, the tree cells that are not that node's ancestors; commit
+    // moves the accepted path's K/V rows to the cells of depths 1..k and frees every other tree cell.
+    // Decline (never an assert): check_batch drops an arm whose batch breaks the layout (llama_decode then refuses
+    // the batch only if its positions fall); plan (init_batch, all ubatches placed) declines a tree split across
+    // ubatches or on non-consecutive cells: the mask still hides the non-ancestors (the chain columns are exact) and
+    // commit keeps a chain prefix only (llama_tree1seq_declined tells the caller to walk the chain).
+    const char * tree1seq_unsupported() const; // nullptr = supported
+    bool tree1seq_arm(llama_seq_id seq, const int32_t * parent, int32_t n_cols);
+    bool tree1seq_armed(llama_seq_id seq) const { auto it = tree1.find(seq); return it != tree1.end() && it->second.armed; }
+    const char * tree1seq_declined(llama_seq_id seq) const { auto it = tree1.find(seq); return it == tree1.end() ? nullptr : it->second.declined; }
+    void tree1seq_check_batch(const llama_batch & batch);
+    void tree1seq_plan(const std::vector<llama_ubatch> & ubatches, const slot_info_vec_t & sinfos);
+    void tree1seq_sj_capture_pre(const slot_info & sinfo, const llama_ubatch & ubatch);
+    void tree1seq_record(const slot_info & sinfo, const llama_ubatch & ubatch);
+    void tree1seq_end(const std::vector<llama_ubatch> & ubatches); // the decode context of these ubatches is gone
+    void tree1seq_b1_decline(); // INKB1 replay applies every ubatch up front: chain fallback
+    bool tree1seq_live(const llama_ubatch * ubatch) const;
+    void tree1seq_patch_mask(ggml_tensor * dst, const llama_ubatch * ubatch) const;
+    bool tree1seq_commit(llama_seq_id seq, const int32_t * path_cols, int32_t n, llama_context * lctx = nullptr);
+
     // emplace the ubatch context into slot: [sinfo.idxs[0...ubatch.n_tokens - 1]]
     void apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch);
 
@@ -770,6 +794,39 @@ private:
     // the current index from where we start searching for a free slot in the ring buffer of KV cells (see find_slot())
     // note: this is not part of the KV state and it's only used to speed-up the find_slot() method
     std::vector<uint32_t> v_heads;
+
+    // TREE1SEQ state per sequence (see tree1seq_arm)
+    struct tree1seq_state {
+        bool armed         = false; // set by tree1seq_arm, consumed by the ubatch that holds the tree
+        bool recorded      = false; // the columns' cells are known (until tree1seq_commit or the next arm)
+        bool live          = false; // planned in the decode now running: the ubatches holding columns get the ancestor bits
+        bool planned       = false; // tree1seq_plan placed the columns (col_*)
+        bool batch_checked = false; // tree1seq_check_batch validated this batch's tree layout
+        const char * declined = nullptr; // why the tree fell back to its chain (columns 0..n_chain-1)
+        int32_t n_chain = 1;
+        std::vector<int32_t>  parent;
+        std::vector<int32_t>  depth;
+        std::vector<uint64_t> anc;
+        std::vector<int32_t>  col_ub;          // ubatch row of each column
+        std::vector<const llama_pos *> col_ubpos; // the ubatch of each column (its pos array)
+        std::vector<uint32_t> col_cell;        // cell of each column
+        uint32_t              cell0       = 0;  // cell of column 0; column c is cell cell0 + c
+        llama_pos             pos0        = -1; // position of column 0
+        llama_pos             batch_pos0  = -1; // column 0 position validated in tree1seq_check_batch
+        uint32_t              batch_n_pre = 0;  // non-tree rows of seq before the tree in this batch
+        uint32_t              prep_cell0  = 0;  // expected cell of column 0 during prepare()
+        // SJ-KVaRN pre-apply snapshot so commit matches chain-verify seal bookkeeping
+        bool                  sj_pre_valid    = false;
+        uint32_t              sj_pre_B        = 0;
+        bool                  sj_pre_draining = false;
+        uint32_t              sj_ub_pos0      = 0;
+        uint32_t              sj_n_pre        = 0;
+    };
+    std::map<llama_seq_id, tree1seq_state> tree1;
+    // CUDA backends with queued on-stream tree compaction (synced before host state reads/writes or buffer clears)
+    mutable std::vector<ggml_backend_t> tree1_async_backends;
+    void tree1seq_async_sync() const;
+    void tree1seq_compact_rows(llama_context * lctx, const std::vector<uint32_t> & src_rows, const std::vector<uint32_t> & dst_rows, bool move_f16_sink);
     bool first_fit = false;
 
     // [INKB1] b1_undo_mark / b1_undo
@@ -846,6 +903,8 @@ private:
     uint32_t sj_kvarn_floor_g(uint32_t pos) const;
     // [#197] the sealed-end schedule: B after one more ubatch starting in the grid cell at G (or at pos0 without grid)
     uint32_t sj_kvarn_next_B(uint32_t B, uint32_t G) const;
+    // seal schedule transition for one ubatch of nt tokens starting at cell pos0
+    void     sj_kvarn_step_seal(uint32_t B_in, bool draining_in, uint32_t pos0, uint32_t nt, uint32_t & B_out, bool & draining_out) const;
     // [#197] the sealed end a split-free prefill of [0, end) leaves (grid schedule only)
     uint32_t sj_kvarn_replay_B(uint32_t end) const;
     uint32_t sj_kvarn_seq_stream(llama_seq_id seq_id) const;
@@ -925,6 +984,7 @@ public:
     bool b1_supported() const override;
     void b1_save() override;
     bool b1_seek(size_t i) override;
+    bool tree1seq_live(const llama_ubatch * ubatch) const override;
     // [INKB1] the same, plus the cell metadata and n_kv_rows of each ubatch (llama_kv_cache::b1_cells_*): for a cache
     // whose later ubatches reuse the cells of earlier ones (the SWA half of an iSWA memory)
     bool b1_cells_supported() const { return kv->b1_cells_supported(); }
@@ -1061,3 +1121,8 @@ private:
     // see llama_kv_cache::get_n_kv_rows
     uint32_t n_kv_rows = 0;
 };
+
+// TREE1SEQ: the next ubatch of seq carries an armed tree (its positions repeat and fall back by design)
+bool llama_tree1seq_armed(const llama_memory_i * mem, llama_seq_id seq);
+// TREE1SEQ: drop the arms whose batch breaks the tree layout (see llama_kv_cache::tree1seq_check_batch)
+void llama_tree1seq_check_batch(const llama_memory_i * mem, const llama_batch & batch);

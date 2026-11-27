@@ -19,6 +19,7 @@
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
+#include "ggml-fa-mask.h"
 #include "ggml-inkrel.h"
 #include "ggml-inksj.h"
 #include "ggml-inksjd128.h"
@@ -16764,6 +16765,30 @@ struct test_leaky_relu : public test_case {
     }
 };
 
+// [TREE1SEQ N5] deterministic DFS pre-order tree (parent[0] = -1, parent[c] < c, depth <= 4) with sibling
+// branches so earlier columns at equal or lower depth are masked for later branches.
+static std::vector<uint64_t> tree1seq_make_anc(int64_t n_cols) {
+    GGML_ASSERT(n_cols >= 1 && n_cols <= 64);
+    std::vector<int32_t>  parent((size_t) n_cols, -1);
+    std::vector<int32_t>  depth((size_t) n_cols, 0);
+    std::vector<uint64_t> anc((size_t) n_cols, 1ull);
+    for (int64_t c = 1; c < n_cols; ++c) {
+        int32_t p = (int32_t) (c - 1);
+        if (c == 2 && n_cols >= 4) {
+            p = 0; // direct sibling of column 1 at the root
+        } else if (depth[p] >= 4 || (c % 3 == 0)) {
+            p = (int32_t) ((c / 3) % std::min<int64_t>(c, 4));
+            if (depth[p] >= 4) {
+                p = 0;
+            }
+        }
+        parent[c] = p;
+        depth[c]  = depth[p] + 1;
+        anc[c]    = anc[p] | (1ull << c);
+    }
+    return anc;
+}
+
 // GGML_OP_FLASH_ATTN_EXT
 // GGML_OP_FLASH_ATTN_EXT over a SJ-KVaRN cache: exact f16 sink [0,S) and ring (p >= B) rows plus sealed 4-bit body
 // records for [S,B). The body is filled with random codes and plausible fp16 metadata (no sealing involved), the
@@ -16806,6 +16831,7 @@ struct test_flash_attn_ext_sj_kvarn : public test_case {
     bool mask_bits = false;  // mask "m" as the one-bit packed I32 mask (mask_mode 0, no row_mask / streams / packed_pair)
     bool d128 = false;       // INKPREFILL (ggml-inksjd128.h): also mark the node as packed D 128 pairs (same Q layout as inksj)
     bool inksj = false;      // INKKV (ggml-inksj.h): pair-packed Q (zero half per head), only the real output halves compared
+    bool tree1seq = false;   // [TREE1SEQ N5] arbitrary DFS tree ancestor mask on the in-ubatch ring tail + arbitrary-mask flag
     int64_t far_gap = 0;     // INKKV far node: query at pos sees positions <= pos - far_gap, desc carries the far visible end
     int lsa_blk = 128;    // mask_mode 9: LSA block size of the block list (ggml_flash_attn_ext_set_lsa_blocks)
     bool lsa_vk = false;  // mask_mode 9: virtual keys (ggml_flash_attn_ext_set_lsa_vk): "lsa_nd" [nbs, n_q] instead of
@@ -16923,6 +16949,7 @@ struct test_flash_attn_ext_sj_kvarn : public test_case {
         if (sinks_only) { result += ",sinks=1"; }
         if (inksj) { result += ",inksj=1"; }
         if (d128) { result += ",d128=1"; }
+        if (tree1seq) { result += ",tree1seq=1"; }
         if (mask_bits) { result += ",mbits=1"; }
         if (far_gap) { result += ",far_gap=" + std::to_string(far_gap); }
         if (mask_mode != 0) {
@@ -17010,6 +17037,9 @@ struct test_flash_attn_ext_sj_kvarn : public test_case {
     }
 
     std::string op_desc(ggml_tensor * t) override {
+        if (tree1seq) {
+            return "FLASH_ATTN_EXT_TREE1SEQ";
+        }
         if (data_case != 0) {
             return "FLASH_ATTN_EXT_SJKVARN_MASK_CHECK";
         }
@@ -17176,6 +17206,9 @@ struct test_flash_attn_ext_sj_kvarn : public test_case {
                     ggml_flash_attn_ext_set_sj_kvarn(o, body, ds, bits_k, bits_v, (int32_t) n_kv_pad());
                     ggml_flash_attn_ext_set_n_kv_max(o, compact_bound);
                     ggml_prec_set_acc(o, GGML_PREC_F32);
+                    if (tree1seq) {
+                        ggml_flash_attn_ext_set_mask_arbitrary(o);
+                    }
                     if (fused_rot) {
                         ggml_flash_attn_ext_set_sj_kvarn_rot(o, 256);
                     }
@@ -17199,6 +17232,9 @@ struct test_flash_attn_ext_sj_kvarn : public test_case {
                 }
                 if (d128) {
                     ggml_flash_attn_ext_set_ink_sj_d128(o);
+                }
+                if (tree1seq) {
+                    ggml_flash_attn_ext_set_mask_arbitrary(o);
                 }
                 if (mask_mode == 9) {
                     GGML_ASSERT(!packed_pair && lsa_blk >= (lsa_vk ? 16 : 1) && (lsa_blk & (lsa_blk - 1)) == 0);
@@ -17308,12 +17344,15 @@ struct test_flash_attn_ext_sj_kvarn : public test_case {
             } else if (packed_pair && (strcmp(t->name, "m") == 0 || strcmp(t->name, "mp") == 0)) {
                 const int64_t mask_kv = t->type == GGML_TYPE_F16 ? t->ne[0] : t->op_params[0];
                 std::vector<uint8_t> vis((size_t) mask_kv * n_q * n_streams());
+                const std::vector<uint64_t> anc = tree1seq ? tree1seq_make_anc(n_q) : std::vector<uint64_t>();
                 for (int64_t s = 0; s < n_streams(); ++s) {
                     const int64_t Ns = ns > 0 ? N_s(s) : N();
+                    const int64_t cell0 = Ns - n_q;
                     for (int64_t j = 0; j < n_q; ++j) {
                         const int64_t pos = Ns - n_q + j;
                         for (int64_t p = 0; p < mask_kv; ++p) {
-                            bool visible = p <= pos && p < Ns;
+                            bool visible = tree1seq ? (p < cell0 || (p < Ns && ((anc[j] >> (p - cell0)) & 1ull) != 0))
+                                                    : (p <= pos && p < Ns);
                             if (row_mask && p >= S && p < B()) {
                                 visible = (p / 16 + j + s) % 3 != 0;
                             }
@@ -17326,12 +17365,15 @@ struct test_flash_attn_ext_sj_kvarn : public test_case {
                 // the mask_mode 0 visibility below, as bits
                 const int64_t mkv = t->op_params[0];
                 std::vector<uint8_t> vis((size_t) mkv*n_q*n_streams());
+                const std::vector<uint64_t> anc = tree1seq ? tree1seq_make_anc(n_q) : std::vector<uint64_t>();
                 for (int64_t s = 0; s < n_streams(); ++s) {
                     const int64_t Ns = ns > 0 ? N_s(s) : N();
+                    const int64_t cell0 = Ns - n_q;
                     for (int64_t j = 0; j < n_q; ++j) {
                         const int64_t pos = Ns - n_q + j;
                         for (int64_t p = 0; p < mkv; ++p) {
-                            vis[(s*n_q + j)*mkv + p] = p <= pos - far_gap && p < Ns;
+                            vis[(s*n_q + j)*mkv + p] = tree1seq ? (p < cell0 || (p < Ns && ((anc[j] >> (p - cell0)) & 1ull) != 0))
+                                                                : (p <= pos - far_gap && p < Ns);
                         }
                     }
                 }
@@ -17339,18 +17381,21 @@ struct test_flash_attn_ext_sj_kvarn : public test_case {
             } else if (strcmp(t->name, "m") == 0) {
                 const int64_t nhm = t->ne[2]; // nh for the per-head mode 7, else 1
                 std::vector<ggml_fp16_t> mask((size_t) n_kv_pad() * n_q * nhm * n_streams());
+                const std::vector<uint64_t> anc = tree1seq ? tree1seq_make_anc(n_q) : std::vector<uint64_t>();
                 for (int64_t s = 0; s < n_streams(); ++s) {
                     const int64_t Ss = S_s(s);
                     const int64_t Bs = B_s(s);
                     const int64_t Ns = ns > 0 ? N_s(s) : N();
+                    const int64_t cell0 = Ns - n_q;
                     for (int64_t hm = 0; hm < nhm; ++hm) {
                     const uint32_t kvh = uint32_t(hm / (nh/hkv)); // KV group of q head hm
                     for (int64_t j = 0; j < n_q; ++j) {
                         const int64_t pos = Ns - n_q + j;
                         for (int64_t p = 0; p < n_kv_pad(); ++p) {
-                            float value = p <= pos - far_gap && p < Ns ? 0.0f : -INFINITY;
+                            float value = tree1seq ? ((p < cell0 || (p < Ns && ((anc[j] >> (p - cell0)) & 1ull) != 0)) ? 0.0f : -INFINITY)
+                                                   : (p <= pos - far_gap && p < Ns ? 0.0f : -INFINITY);
                             if (row_mask && p >= Ss && p < Bs) {
-                                value = (p / 16 + j + s) % 3 == 0 ? -INFINITY : -0.25f * (float) ((p + 3*j) % 11);
+                                value = (p / 16 + j + s) % 3 == 0 ? -INFINITY : (tree1seq ? 0.0f : -0.25f * (float) ((p + 3*j) % 11));
                             }
                             if (mask_mode == 10 && value == 0.0f) {
                                 value = -0.03f*float((7*p + 13*hm + j) % 29); // per-q-head relative bias
@@ -18147,6 +18192,128 @@ struct test_flash_attn_ext_implicit : public test_flash_attn_ext {
             }
         }
         return test_case::err(a, b, n);
+    }
+};
+
+// [TREE1SEQ N5] arbitrary non-causal ancestor masks on FLASH_ATTN_EXT with GGML_FA_MASK_ARBITRARY_BIT set.
+// Verifies plain/quantized/Turbo KV, D128/D256, packed I32 vs F16 bitwise equality, scan_mask suppression
+// (multi-stream and unpadded nb >= 1024), i8qk prefill, vec decode, and plain INKATTN / INKGQA against CPU.
+struct test_flash_attn_ext_tree1seq : public test_case {
+    const int64_t hsk;
+    const int64_t hsv;
+    const int64_t nh;
+    const std::array<int64_t, 2> nr23;
+    const int64_t kv;
+    const int64_t nb;
+    const ggml_type type_K;
+    const ggml_type type_V;
+    const int mask_variant; // 0 = tree at tail, 1 = tree at cell 0 (no prefix), 2 = interior 256-cell holes + tree tail
+    const bool packed_pair;
+
+    test_flash_attn_ext_tree1seq(
+            int64_t hsk, int64_t hsv, int64_t nh, std::array<int64_t, 2> nr23, int64_t kv, int64_t nb,
+            ggml_type type_K, ggml_type type_V, int mask_variant = 0, bool packed_pair = true)
+        : hsk(hsk), hsv(hsv), nh(nh), nr23(nr23), kv(kv), nb(nb), type_K(type_K), type_V(type_V),
+          mask_variant(mask_variant), packed_pair(packed_pair) {
+        GGML_ASSERT(hsk % ggml_blck_size(type_K) == 0 && hsv % ggml_blck_size(type_V) == 0);
+        GGML_ASSERT(kv >= std::min<int64_t>(nb, 64) && nb >= 1);
+    }
+
+    std::string op_desc(ggml_tensor *) override { return "FLASH_ATTN_EXT_TREE1SEQ"; }
+
+    std::string vars() override {
+        return VARS_TO_STR10(hsk, hsv, nh, nr23, kv, nb, type_K, type_V, mask_variant, packed_pair);
+    }
+
+    double max_nmse_err() override { return 5e-4; }
+
+    bool run_whole_graph() override { return packed_pair; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hsk, nb, nh*nr23[0], nr23[1]);
+        ggml_set_name(q, "q");
+        ggml_tensor * k = ggml_new_tensor_4d(ctx, type_K, hsk, kv, nh, nr23[1]);
+        ggml_set_name(k, "k");
+        ggml_tensor * v = ggml_new_tensor_4d(ctx, type_V, hsv, kv, nh, nr23[1]);
+        ggml_set_name(v, "v");
+        ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1, nr23[1]);
+        ggml_set_name(m, "m");
+
+        ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f/sqrtf((float) hsk), 0.0f, 0.0f);
+        ggml_prec_set_acc(out, GGML_PREC_F32);
+        ggml_flash_attn_ext_set_mask_arbitrary(out);
+
+        if (packed_pair) {
+            ggml_tensor * mp = new_tensor_kq_mask_packed(ctx, kv, nb, 1, nr23[1]);
+            ggml_set_name(mp, "mp");
+            ggml_tensor * out_p = ggml_flash_attn_ext(ctx, q, k, v, mp, 1.0f/sqrtf((float) hsk), 0.0f, 0.0f);
+            ggml_prec_set_acc(out_p, GGML_PREC_F32);
+            ggml_flash_attn_ext_set_mask_arbitrary(out_p);
+            out = ggml_concat(ctx, out, out_p, 0);
+        }
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    std::vector<uint8_t> make_tree_vis() const {
+        const int64_t n_streams = nr23[1];
+        const int64_t tree_cols = std::min<int64_t>(nb, 64);
+        const std::vector<uint64_t> anc = tree1seq_make_anc(tree_cols);
+        std::vector<uint8_t> vis((size_t) (kv * nb * n_streams), 0);
+        for (int64_t s = 0; s < n_streams; ++s) {
+            const int64_t valid_end = std::max<int64_t>(tree_cols, kv - 64*s);
+            const int64_t cell0     = mask_variant == 1 ? 0 : valid_end - tree_cols;
+            const int64_t tree_q0   = nb - tree_cols;
+            for (int64_t q = 0; q < nb; ++q) {
+                uint8_t * row = vis.data() + (size_t) ((s*nb + q)*kv);
+                if (q < tree_q0) {
+                    const int64_t lim = std::min<int64_t>(cell0, q + 1);
+                    for (int64_t p = 0; p < lim; ++p) {
+                        const bool hole = ((q & 1) == 0 && p >= 128 && p < 256) ||
+                                          ((q & 1) == 1 && p >= 256 && p < 384);
+                        row[p] = hole ? 0 : 1;
+                    }
+                    row[0] = 1;
+                } else {
+                    const int64_t c = q - tree_q0;
+                    for (int64_t p = 0; p < cell0; ++p) {
+                        bool visible = true;
+                        if (mask_variant == 2) {
+                            const bool odd = (c & 1) != 0;
+                            if (odd && ((p >= 128 && p < 384) || (p >= 640 && p < 704))) {
+                                visible = false;
+                            }
+                            if (!odd && ((p >= 384 && p < 640) || (p >= 704 && p < 768))) {
+                                visible = false;
+                            }
+                        }
+                        row[p] = visible ? 1 : 0;
+                    }
+                    for (int64_t cj = 0; cj < tree_cols; ++cj) {
+                        row[cell0 + cj] = ((anc[c] >> cj) & 1ull) ? 1 : 0;
+                    }
+                }
+            }
+        }
+        return vis;
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        if (packed_pair && !kq_mask_packed_pair_equal(a, b, n, 2*(size_t) hsv)) {
+            return INFINITY;
+        }
+        return test_case::err(a, b, n);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        const std::vector<uint8_t> vis = make_tree_vis();
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "m") == 0 || strcmp(t->name, "mp") == 0) {
+                set_tensor_kq_mask_binary(t, vis, kv);
+            } else if (t->op == GGML_OP_NONE && t->view_src == nullptr) {
+                init_tensor_uniform(t);
+            }
+        }
     }
 };
 
@@ -29617,6 +29784,83 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(1024, 24, 4, 4, 1280, true, false, GGML_TYPE_TQ6_0, 128, true, GGML_TYPE_I16, 3, 3, rot));
         test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(1024, 24, 4, 4, 1280, true, false, GGML_TYPE_TQ6_0, 128, true, GGML_TYPE_F32, 4, 4, rot));
     }
+    // [TREE1SEQ N5] arbitrary non-causal DFS tree ancestor masks across CUDA attention routes vs CPU reference.
+    // Filter: -o FLASH_ATTN_EXT_TREE1SEQ. All nodes carry GGML_FA_MASK_ARBITRARY_BIT.
+    {
+        // D=256 GQA 6 (Qwen / Inkling verify shapes): plain F16, Q8_0, and Turbo/TQ compressed KV, F16 + packed I32 pairs.
+        for (const auto & kv_t : {
+                std::pair{GGML_TYPE_F16,   GGML_TYPE_F16},
+                std::pair{GGML_TYPE_Q8_0,  GGML_TYPE_Q8_0},
+                std::pair{GGML_TYPE_Q8_0,  GGML_TYPE_TURBO4_0},
+                std::pair{GGML_TYPE_TQ6_0, GGML_TYPE_TURBO4_0},
+                std::pair{GGML_TYPE_TQ6_0, GGML_TYPE_TQ6_0},
+                std::pair{GGML_TYPE_TQ5_0, GGML_TYPE_TURBO4_0}}) {
+            for (int64_t nb : {4, 5, 8, 12, 16}) {
+                test_cases.emplace_back(new test_flash_attn_ext_tree1seq(256, 256, 4, {6, 1}, 1024, nb, kv_t.first, kv_t.second, 0, true));
+            }
+        }
+        // Tree at cell 0 (no prefix, dead tail tiles) and interior 256-cell holes + tree tail (also covers i8qk at nb=64).
+        for (const auto & kv_t : {
+                std::pair{GGML_TYPE_F16,   GGML_TYPE_F16},
+                std::pair{GGML_TYPE_Q8_0,  GGML_TYPE_Q8_0},
+                std::pair{GGML_TYPE_TQ6_0, GGML_TYPE_TURBO4_0}}) {
+            for (int64_t nb : {5, 16}) {
+                test_cases.emplace_back(new test_flash_attn_ext_tree1seq(256, 256, 4, {6, 1}, 1024, nb, kv_t.first, kv_t.second, 1, true));
+            }
+            for (int64_t nb : {5, 16, 64}) {
+                test_cases.emplace_back(new test_flash_attn_ext_tree1seq(256, 256, 4, {6, 1}, 1024, nb, kv_t.first, kv_t.second, 2, true));
+            }
+        }
+        // D=128 GQA 4 (plain INKATTN at nb=4 uses standalone F16 mask; nb=8,16,64 test MMA/TQ5T4/i8qk + packed pairs)
+        // and D=128 GQA 3 (plain INKGQA at nb=64 under GGML_CUDA_INKGQA_FAR=1).
+        for (const auto & kv_t : {
+                std::pair{GGML_TYPE_F16,   GGML_TYPE_F16},
+                std::pair{GGML_TYPE_Q8_0,  GGML_TYPE_Q8_0},
+                std::pair{GGML_TYPE_TQ5_0, GGML_TYPE_TURBO4_0}}) {
+            test_cases.emplace_back(new test_flash_attn_ext_tree1seq(128, 128, 4, {4, 1}, 1024, 4, kv_t.first, kv_t.second, 0, false));
+            test_cases.emplace_back(new test_flash_attn_ext_tree1seq(128, 128, 4, {4, 1}, 1024, 4, kv_t.first, kv_t.second, 2, false));
+            for (int64_t nb : {8, 16, 64}) {
+                test_cases.emplace_back(new test_flash_attn_ext_tree1seq(128, 128, 4, {4, 1}, 1024, nb, kv_t.first, kv_t.second, 0, true));
+            }
+        }
+        test_cases.emplace_back(new test_flash_attn_ext_tree1seq(128, 128, 4, {3, 1}, 1024, 64, GGML_TYPE_F16, GGML_TYPE_F16, 0, true));
+        test_cases.emplace_back(new test_flash_attn_ext_tree1seq(128, 128, 4, {3, 1}, 1024, 64, GGML_TYPE_F16, GGML_TYPE_F16, 2, true));
+        // scan_mask suppression checks: multi-stream (ne[3] > 1) and unpadded nb >= 1024 (would read past mask->ne[1] if scan_mask ran).
+        for (const auto & kv_t : {std::pair{GGML_TYPE_F16, GGML_TYPE_F16}, std::pair{GGML_TYPE_Q8_0, GGML_TYPE_Q8_0}}) {
+            test_cases.emplace_back(new test_flash_attn_ext_tree1seq(256, 256, 2, {6, 2}, 1024, 16, kv_t.first, kv_t.second, 0, true));
+            test_cases.emplace_back(new test_flash_attn_ext_tree1seq(256, 256, 2, {6, 2}, 1024, 16, kv_t.first, kv_t.second, 1, true));
+        }
+        test_cases.emplace_back(new test_flash_attn_ext_tree1seq(256, 256, 2, {2, 1}, 1024, 1025, GGML_TYPE_F16, GGML_TYPE_F16, 0, false));
+        // Vec kernel sanity with non-causal interior holes (nb = 1).
+        test_cases.emplace_back(new test_flash_attn_ext_tree1seq(256, 256, 4, {6, 1}, 1024, 1, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 2, true));
+        test_cases.emplace_back(new test_flash_attn_ext_tree1seq(128, 128, 4, {4, 1}, 1024, 1, GGML_TYPE_F16,  GGML_TYPE_F16,  2, false));
+        // SJ-KVaRN 4/4 (stream, fast, W8, V16, direct-verify, stream-pv16, compact16, rowsplit, MMA tile) and 3/3 trellis.
+        auto sjt = [&](test_flash_attn_ext_sj_kvarn * t, bool pp = false) {
+            t->tree1seq    = true;
+            t->packed_pair = pp;
+            test_cases.emplace_back(t);
+        };
+        for (int64_t n_q : {4, 5, 7, 8, 9, 12, 16, 64}) {
+            for (int rot : {0, 1}) {
+                sjt(new test_flash_attn_ext_sj_kvarn(n_q, 24, 4, 48, 1100, false, false, GGML_TYPE_TQ6_0, 128, true, GGML_TYPE_F32, 4, 4, rot));
+            }
+            sjt(new test_flash_attn_ext_sj_kvarn(n_q, 24, 4, 3, 300, false, false, GGML_TYPE_Q8_0, 256, false, GGML_TYPE_F32, 4, 4, 0));
+            sjt(new test_flash_attn_ext_sj_kvarn(n_q, 24, 4, 3, 300, false, false, GGML_TYPE_F16,  128, false, GGML_TYPE_F32, 4, 4, 0));
+        }
+        // Packed I32 vs F16 bitwise equality + non-causal body holes on SJ-KVaRN 4/4.
+        for (int64_t n_q : {4, 5, 8, 9, 16, 64}) {
+            sjt(new test_flash_attn_ext_sj_kvarn(n_q, 24, 4, 48, 1100, false, false, GGML_TYPE_TQ6_0, 128, true, GGML_TYPE_F32, 4, 4, 0), true);
+        }
+        for (int64_t n_q : {5, 8, 16}) {
+            sjt(new test_flash_attn_ext_sj_kvarn(n_q, 24, 4, 48, 1100, true, false, GGML_TYPE_TQ6_0, 128, true, GGML_TYPE_F32, 4, 4, 0), true);
+        }
+        // SJ-KVaRN lowbits (3/3 trellis width + tile kernels).
+        for (int64_t n_q : {5, 8, 16}) {
+            for (int rot : {0, 1}) {
+                sjt(new test_flash_attn_ext_sj_kvarn(n_q, 24, 4, 40, 300, false, false, GGML_TYPE_TQ6_0, 128, true, GGML_TYPE_I16, 3, 3, rot));
+            }
+        }
+    }
     test_cases.emplace_back(new test_sj_kvarn_seal_dyn(256, 128, 4, 128, 384, 128 + 5*128, 128 + 7*128, 9, 3, 4, 4, 16, GGML_TYPE_TQ6_0, GGML_TYPE_I16));
     test_cases.emplace_back(new test_sj_kvarn_seal_dyn(256, 128, 4, 128, 384, 128 + 5*128, 128 + 7*128, 9, 3, 3, 3, 16, GGML_TYPE_TQ6_0, GGML_TYPE_I16));
     for (int64_t end : {128 + 5*128, 128 + 7*128}) {
@@ -35737,6 +35981,577 @@ static int run_head_topk_fused_check() {
     return fails ? 1 : 0;
 }
 
+// TREE1SEQ N3: direct CUDA unit test for ggml_backend_cuda_sj_kvarn_compact_rows (GGML_TEST_SJKVARN_TREE_COMPACT=1)
+static int run_sjkvarn_tree_compact_check() {
+    ggml_backend_load_all();
+    ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+    if (!dev) {
+        fprintf(stderr, "sjkvarn_tree_compact: no GPU backend\n");
+        return 1;
+    }
+    ggml_backend_t be = ggml_backend_dev_init(dev, nullptr);
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+    using compact_fn_t = bool (*)(
+            ggml_backend_t, ggml_tensor * const *, const size_t *, const size_t *,
+            int, const uint32_t *, const uint32_t *, int);
+    auto compact_fn = (compact_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_sj_kvarn_compact_rows");
+    if (!compact_fn) {
+        fprintf(stderr, "sjkvarn_tree_compact: missing ggml_backend_cuda_sj_kvarn_compact_rows proc address\n");
+        ggml_backend_free(be);
+        return 1;
+    }
+
+    struct compact_case {
+        const char          * name;
+        int                   n_tensors;
+        size_t                row_bytes;
+        size_t                base_off;
+        uint32_t              n_rows;
+        std::vector<uint32_t> src_rows;
+        std::vector<uint32_t> dst_rows;
+    };
+
+    const std::vector<compact_case> cases = {
+        // 16B-aligned rows (F16 / Q8_0 / even-hkv TQ6_0) with chained overlapping moves (dst[m+1] == src[m])
+        { "align16_chain",     8, 1024,    0,  64, { 2, 3, 4, 7 },        { 1, 2, 3, 4 } },
+        // 4B-aligned rows (odd-hkv TQ6_0: 1*196 B and 3*196 B = 588 B) with ring wrap-around
+        { "align4_tq6_h1",     6,  196,    0, 768, { 767, 128, 129 },     { 766, 767, 128 } },
+        { "align4_tq6_h3",     6,  588,    0, 768, { 128, 130, 133 },     { 766, 767, 128 } },
+        // Unaligned byte fallback (odd stride + odd offset)
+        { "align1_odd",        4,  131,    3,  32, { 5, 9, 12 },          { 1, 5, 9 } },
+        // Appended F16 sink region (non-zero base_off mimicking (S + cap) * 196)
+        { "f16_sink_off",      8, 1024, 768 * 196, 128, { 22, 23, 24 },   { 21, 22, 23 } },
+        // Multi-chunk launch: > 64 tensors (80 = 40 layers K+V, single launch at MAX_TENSORS=256)
+        { "chunk80_layers",   80, 1568,    0,  64, { 14, 15, 16, 17, 18 }, { 11, 12, 13, 14, 15 } },
+        // Multi-chunk launch rollover: > 256 tensors (272 = 136 layers K+V)
+        { "chunk272_layers", 272, 1024,    0,  64, { 14, 15, 16, 17, 18 }, { 11, 12, 13, 14, 15 } },
+        // Max moves (63) chained shift by 1
+        { "max_moves_63",      4,  392,    0, 128,
+          [] { std::vector<uint32_t> v(63); for (uint32_t i = 0; i < 63; ++i) v[i] = i + 2; return v; }(),
+          [] { std::vector<uint32_t> v(63); for (uint32_t i = 0; i < 63; ++i) v[i] = i + 1; return v; }() },
+    };
+
+    int fails = 0;
+    std::mt19937 rng(20261125u);
+
+    for (const auto & tc : cases) {
+        const size_t total_bytes = tc.base_off + (size_t) tc.n_rows * tc.row_bytes;
+        ggml_init_params ip = { (size_t) (tc.n_tensors + 4) * ggml_tensor_overhead(), nullptr, true };
+        ggml_context * ctx = ggml_init(ip);
+        std::vector<ggml_tensor *> ts((size_t) tc.n_tensors);
+        std::vector<size_t> offs((size_t) tc.n_tensors, tc.base_off);
+        std::vector<size_t> rbs((size_t) tc.n_tensors, tc.row_bytes);
+        for (int i = 0; i < tc.n_tensors; ++i) {
+            ts[(size_t) i] = ggml_new_tensor_1d(ctx, GGML_TYPE_I8, (int64_t) total_bytes);
+        }
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+
+        std::vector<std::vector<uint8_t>> ref((size_t) tc.n_tensors, std::vector<uint8_t>(total_bytes));
+        for (int i = 0; i < tc.n_tensors; ++i) {
+            auto & h = ref[(size_t) i];
+            for (size_t b = 0; b < total_bytes; ++b) {
+                h[b] = (uint8_t) ((rng() ^ (uint32_t) (i * 131 + b * 17)) & 0xFFu);
+            }
+            ggml_backend_tensor_set(ts[(size_t) i], h.data(), 0, total_bytes);
+            for (size_t m = 0; m < tc.src_rows.size(); ++m) {
+                std::memcpy(
+                        h.data() + tc.base_off + (size_t) tc.dst_rows[m] * tc.row_bytes,
+                        h.data() + tc.base_off + (size_t) tc.src_rows[m] * tc.row_bytes,
+                        tc.row_bytes);
+            }
+        }
+
+        const bool ok = compact_fn(be, ts.data(), offs.data(), rbs.data(), tc.n_tensors,
+                tc.src_rows.data(), tc.dst_rows.data(), (int) tc.src_rows.size());
+        ggml_backend_synchronize(be);
+
+        bool exact = ok;
+        std::vector<uint8_t> got(total_bytes);
+        for (int i = 0; i < tc.n_tensors && exact; ++i) {
+            ggml_backend_tensor_get(ts[(size_t) i], got.data(), 0, total_bytes);
+            if (got != ref[(size_t) i]) {
+                exact = false;
+            }
+        }
+        if (!exact) {
+            ++fails;
+            printf("SJKVARN_TREE_COMPACT(%-16s): FAIL (ok=%d)\n", tc.name, ok);
+        } else {
+            printf("SJKVARN_TREE_COMPACT(%-16s): OK (bit-exact, %d tensors, %zu moves)\n",
+                    tc.name, tc.n_tensors, tc.src_rows.size());
+        }
+
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+    }
+
+    // Negative validation checks: OOB row, n_moves > 63, and host buffer must cleanly return false
+    {
+        ggml_init_params ip = { 8 * ggml_tensor_overhead(), nullptr, true };
+        ggml_context * ctx_dev  = ggml_init(ip);
+        ggml_context * ctx_host = ggml_init(ip);
+        ggml_tensor * t_dev  = ggml_new_tensor_1d(ctx_dev,  GGML_TYPE_I8, 4096);
+        ggml_tensor * t_host = ggml_new_tensor_1d(ctx_host, GGML_TYPE_I8, 4096);
+        ggml_backend_buffer_t b_dev  = ggml_backend_alloc_ctx_tensors(ctx_dev, be);
+        ggml_backend_buffer_t b_host = ggml_backend_alloc_ctx_tensors_from_buft(ctx_host, ggml_backend_cpu_buffer_type());
+        const size_t off0 = 0, rb = 256;
+        const uint32_t s_ok[1] = { 2 }, d_ok[1] = { 1 };
+        const uint32_t s_oob[1] = { 16 }, d_oob[1] = { 1 }; // 16 * 256 = 4096 -> OOB
+        const bool r_oob  = compact_fn(be, &t_dev,  &off0, &rb, 1, s_oob, d_oob, 1);
+        const bool r_host = compact_fn(be, &t_host, &off0, &rb, 1, s_ok,  d_ok,  1);
+        const bool r_zero = compact_fn(be, &t_dev,  &off0, &rb, 1, s_ok,  d_ok,  0);
+        const bool r_many = compact_fn(be, &t_dev,  &off0, &rb, 1, s_ok,  d_ok, 64);
+        if (r_oob || r_host || r_zero || r_many) {
+            ++fails;
+            printf("SJKVARN_TREE_COMPACT(validation      ): FAIL (oob=%d host=%d zero=%d many=%d)\n",
+                    r_oob, r_host, r_zero, r_many);
+        } else {
+            printf("SJKVARN_TREE_COMPACT(validation      ): OK (all invalid calls cleanly rejected)\n");
+        }
+        ggml_backend_buffer_free(b_dev);
+        ggml_backend_buffer_free(b_host);
+        ggml_free(ctx_dev);
+        ggml_free(ctx_host);
+    }
+
+    ggml_backend_free(be);
+    printf("sjkvarn_tree_compact summary: %s (%d fails)\n", fails ? "FAIL" : "PASS", fails);
+    return fails ? 1 : 0;
+}
+
+// TREE1SEQ N4: plain-KV device gather vs host v1 (ggml_backend_tensor_get/set) bitwise check + 100K-fill bench
+// Run with GGML_TEST_TREE_COMPACT=1
+static int run_tree_compact_check() {
+    ggml_backend_load_all();
+    ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+    if (!dev) {
+        fprintf(stderr, "tree_compact: no GPU backend\n");
+        return 1;
+    }
+    ggml_backend_t be = ggml_backend_dev_init(dev, nullptr);
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+    using compact_fn_t = bool (*)(
+            ggml_backend_t, ggml_tensor * const *, const size_t *, const size_t *,
+            int, const uint32_t *, const uint32_t *, int);
+    auto compact_fn = (compact_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_sj_kvarn_compact_rows");
+    if (!compact_fn) {
+        fprintf(stderr, "tree_compact: missing ggml_backend_cuda_sj_kvarn_compact_rows proc address\n");
+        ggml_backend_free(be);
+        return 1;
+    }
+
+    struct layer_spec {
+        ggml_type type_k;
+        int64_t   ne0_k;
+        ggml_type type_v;
+        int64_t   ne0_v; // 0 = MLA K-only (l.v == nullptr)
+    };
+    struct plain_case {
+        const char             * name;
+        std::vector<layer_spec>  layers;
+        uint32_t                 n_ctx;
+        uint32_t                 cell0;
+        std::vector<int32_t>     path_cols;
+    };
+
+    auto make_uniform = [](int n_layers, ggml_type tk, int64_t nk, ggml_type tv, int64_t nv) {
+        return std::vector<layer_spec>((size_t) n_layers, layer_spec{ tk, nk, tv, nv });
+    };
+
+    // Exact host v1 compaction loop from llama_kv_cache::tree1seq_commit
+    auto run_host_v1 = [](const std::vector<ggml_tensor *> & ts, uint32_t cell0, const std::vector<int32_t> & path_cols) {
+        std::vector<uint8_t> buf;
+        for (size_t d = 1; d < path_cols.size(); ++d) {
+            const uint32_t src = cell0 + (uint32_t) path_cols[d];
+            const uint32_t dst = cell0 + (uint32_t) d;
+            if (src == dst) {
+                continue;
+            }
+            for (ggml_tensor * x : ts) {
+                const size_t row = x->nb[1];
+                buf.resize(row);
+                ggml_backend_tensor_get(x, buf.data(), (size_t) src * row, row);
+                ggml_backend_tensor_set(x, buf.data(), (size_t) dst * row, row);
+            }
+        }
+    };
+
+    auto build_moves = [](uint32_t cell0, const std::vector<int32_t> & path_cols,
+            std::vector<uint32_t> & src_rows, std::vector<uint32_t> & dst_rows) {
+        src_rows.clear();
+        dst_rows.clear();
+        for (size_t d = 1; d < path_cols.size(); ++d) {
+            if (path_cols[d] == (int32_t) d) {
+                continue;
+            }
+            src_rows.push_back(cell0 + (uint32_t) path_cols[d]);
+            dst_rows.push_back(cell0 + (uint32_t) d);
+        }
+    };
+
+    std::vector<layer_spec> turbo_la;
+    for (int il = 0; il < 12; ++il) {
+        if (il < 2 || il >= 10) {
+            turbo_la.push_back({ GGML_TYPE_Q8_0, 512, GGML_TYPE_Q8_0, 512 });
+        } else if (il < 6) {
+            turbo_la.push_back({ GGML_TYPE_Q8_0, 512, GGML_TYPE_TURBO2_0, 512 });
+        } else {
+            turbo_la.push_back({ GGML_TYPE_TURBO3_0, 512, GGML_TYPE_TURBO4_0, 512 });
+        }
+    }
+
+    std::vector<int32_t> max_path(64);
+    max_path[0] = 0;
+    for (int32_t d = 1; d < 64; ++d) {
+        max_path[(size_t) d] = d + 1;
+    }
+
+    const std::vector<plain_case> cases = {
+        { "f16_32L_d4_ovl",    make_uniform( 32, GGML_TYPE_F16,     1024, GGML_TYPE_F16,     1024), 128, 64, { 0, 4, 5, 6, 7 } },
+        { "bf16_16L_d8_chain", make_uniform( 16, GGML_TYPE_BF16,     512, GGML_TYPE_BF16,     512), 128, 32, { 0, 2, 3, 4, 5, 6, 7, 8, 9 } },
+        { "f32_8L_wide",       make_uniform(  8, GGML_TYPE_F32,     2048, GGML_TYPE_F32,     2048), 128, 40, { 0, 5, 6, 9, 12 } },
+        { "f8_e4m3_16L",       make_uniform( 16, GGML_TYPE_F8_E4M3, 1024, GGML_TYPE_F8_E4M3, 1024), 128, 50, { 0, 3, 7, 8, 11 } },
+        { "q8_0_align16",      make_uniform( 16, GGML_TYPE_Q8_0,     512, GGML_TYPE_Q8_0,     512), 128, 32, { 0, 4, 5, 6, 7 } },
+        { "q8_0_odd_align4",   make_uniform( 16, GGML_TYPE_Q8_0,     128, GGML_TYPE_Q8_0,     128), 128, 32, { 0, 2, 3, 4, 5 } },
+        { "q8_0_1blk_align1",  make_uniform(  8, GGML_TYPE_Q8_0,      32, GGML_TYPE_Q8_0,      32), 128, 32, { 0, 2, 3, 4, 5 } },
+        { "q4_0_q4_k_asym",    make_uniform(  8, GGML_TYPE_Q4_0,     128, GGML_TYPE_Q4_K,     256), 128, 32, { 0, 3, 4, 7, 10 } },
+        { "turbo_la_mixed",    turbo_la,                                                            128, 40, { 0, 4, 5, 6, 7 } },
+        { "mla_k_only_16L",    make_uniform( 16, GGML_TYPE_F16,      576, GGML_TYPE_F16,        0), 128, 32, { 0, 2, 5, 6, 8 } },
+        { "single_launch_160", make_uniform( 80, GGML_TYPE_F16,      512, GGML_TYPE_F16,      512), 128, 32, { 0, 4, 5, 6, 7 } },
+        { "multi_chunk_272",   make_uniform(136, GGML_TYPE_F16,      256, GGML_TYPE_F16,      256),  64, 16, { 0, 2, 3, 5, 6 } },
+        { "max_moves_63",      make_uniform(  4, GGML_TYPE_F16,      512, GGML_TYPE_F16,      512), 128, 32, max_path },
+    };
+
+    int fails = 0;
+    std::mt19937 rng(20261126u);
+
+    auto run_plain_case = [&](const plain_case & tc) {
+        size_t n_tensors = 0;
+        for (const auto & l : tc.layers) {
+            n_tensors += 1u + (l.ne0_v > 0 ? 1u : 0u);
+        }
+
+        ggml_init_params ip = { (n_tensors + 4u) * ggml_tensor_overhead(), nullptr, true };
+        ggml_context * ctx_dev  = ggml_init(ip);
+        ggml_context * ctx_host = ggml_init(ip);
+
+        std::vector<ggml_tensor *> ts_dev;
+        std::vector<ggml_tensor *> ts_host;
+        std::vector<size_t> offs;
+        std::vector<size_t> rbs;
+        ts_dev.reserve(n_tensors);
+        ts_host.reserve(n_tensors);
+        offs.reserve(n_tensors);
+        rbs.reserve(n_tensors);
+
+        for (const auto & l : tc.layers) {
+            ggml_tensor * kd = ggml_new_tensor_3d(ctx_dev,  l.type_k, l.ne0_k, tc.n_ctx, 1);
+            ggml_tensor * kh = ggml_new_tensor_3d(ctx_host, l.type_k, l.ne0_k, tc.n_ctx, 1);
+            ts_dev.push_back(kd);
+            ts_host.push_back(kh);
+            offs.push_back(0);
+            rbs.push_back(kd->nb[1]);
+            if (l.ne0_v > 0) {
+                ggml_tensor * vd = ggml_new_tensor_3d(ctx_dev,  l.type_v, l.ne0_v, tc.n_ctx, 1);
+                ggml_tensor * vh = ggml_new_tensor_3d(ctx_host, l.type_v, l.ne0_v, tc.n_ctx, 1);
+                ts_dev.push_back(vd);
+                ts_host.push_back(vh);
+                offs.push_back(0);
+                rbs.push_back(vd->nb[1]);
+            }
+        }
+
+        ggml_backend_buffer_t buf_dev  = ggml_backend_alloc_ctx_tensors(ctx_dev,  be);
+        ggml_backend_buffer_t buf_host = ggml_backend_alloc_ctx_tensors(ctx_host, be);
+
+        for (size_t i = 0; i < n_tensors; ++i) {
+            const size_t nb = ggml_nbytes(ts_dev[i]);
+            std::vector<uint8_t> init(nb);
+            for (size_t b = 0; b < nb; ++b) {
+                init[b] = (uint8_t) ((rng() ^ (uint32_t) (i * 197u + b * 29u)) & 0xFFu);
+            }
+            ggml_backend_tensor_set(ts_dev[i],  init.data(), 0, nb);
+            ggml_backend_tensor_set(ts_host[i], init.data(), 0, nb);
+        }
+
+        std::vector<uint32_t> src_rows, dst_rows;
+        build_moves(tc.cell0, tc.path_cols, src_rows, dst_rows);
+
+        const bool ok = compact_fn(be, ts_dev.data(), offs.data(), rbs.data(), (int) n_tensors,
+                src_rows.data(), dst_rows.data(), (int) src_rows.size());
+        ggml_backend_synchronize(be);
+
+        run_host_v1(ts_host, tc.cell0, tc.path_cols);
+
+        bool exact = ok;
+        for (size_t i = 0; i < n_tensors && exact; ++i) {
+            const size_t nb = ggml_nbytes(ts_dev[i]);
+            std::vector<uint8_t> got_dev(nb), got_host(nb);
+            ggml_backend_tensor_get(ts_dev[i],  got_dev.data(),  0, nb);
+            ggml_backend_tensor_get(ts_host[i], got_host.data(), 0, nb);
+            if (std::memcmp(got_dev.data(), got_host.data(), nb) != 0) {
+                exact = false;
+            }
+        }
+
+        if (!exact) {
+            ++fails;
+            printf("TREE_COMPACT(%-18s): FAIL (ok=%d)\n", tc.name, ok);
+        } else {
+            printf("TREE_COMPACT(%-18s): OK (bitwise == host v1, %zu tensors, %zu moves)\n",
+                    tc.name, n_tensors, src_rows.size());
+        }
+
+        ggml_backend_buffer_free(buf_dev);
+        ggml_backend_buffer_free(buf_host);
+        ggml_free(ctx_dev);
+        ggml_free(ctx_host);
+    };
+
+    for (const auto & tc : cases) {
+        run_plain_case(tc);
+    }
+
+    // 100K-fill bitwise check (64-bit byte-offset addressing at cell0 = 100000, 16-col tree depth-4 and depth-8)
+    {
+        size_t vram_free = 0, vram_total = 0;
+        ggml_backend_dev_memory(dev, &vram_free, &vram_total);
+        const uint32_t n_ctx   = 100064u;
+        const uint32_t cell0   = 100000u;
+        const int      n_layer = vram_free >= (size_t) 5u * 1024u * 1024u * 1024u ? 8 :
+                                 vram_free >= (size_t) 3u * 1024u * 1024u * 1024u ? 4 : 1;
+        const int      n_tens  = n_layer * 2;
+        const int64_t  ne0     = 512; // F16 -> 1024 B/row -> ~102.5 MiB per tensor
+
+        ggml_init_params ip = { (size_t) (n_tens + 4) * ggml_tensor_overhead(), nullptr, true };
+        ggml_context * ctx_dev  = ggml_init(ip);
+        ggml_context * ctx_host = ggml_init(ip);
+        std::vector<ggml_tensor *> ts_dev((size_t) n_tens), ts_host((size_t) n_tens);
+        std::vector<size_t> offs((size_t) n_tens, 0), rbs((size_t) n_tens, 0);
+        for (int i = 0; i < n_tens; ++i) {
+            ts_dev[(size_t) i]  = ggml_new_tensor_3d(ctx_dev,  GGML_TYPE_F16, ne0, n_ctx, 1);
+            ts_host[(size_t) i] = ggml_new_tensor_3d(ctx_host, GGML_TYPE_F16, ne0, n_ctx, 1);
+            rbs[(size_t) i]     = ts_dev[(size_t) i]->nb[1];
+        }
+        ggml_backend_buffer_t buf_dev  = ggml_backend_alloc_ctx_tensors(ctx_dev,  be);
+        ggml_backend_buffer_t buf_host = ggml_backend_alloc_ctx_tensors(ctx_host, be);
+        if (!buf_dev || !buf_host) {
+            ++fails;
+            printf("TREE_COMPACT(fill100k_alloc    ): FAIL (unable to allocate 100K-fill twin buffers)\n");
+            if (buf_dev)  { ggml_backend_buffer_free(buf_dev); }
+            if (buf_host) { ggml_backend_buffer_free(buf_host); }
+            ggml_free(ctx_dev);
+            ggml_free(ctx_host);
+        } else {
+            const uint32_t win0 = cell0 - 8u;
+            const uint32_t win_rows = 40u; // covers pre-tree guard, 16 tree cols, and post-tree guard
+            const size_t   rb = rbs[0];
+            const size_t   win_bytes = (size_t) win_rows * rb;
+
+            const std::vector<std::pair<const char *, std::vector<int32_t>>> paths = {
+                { "fill100k_16c_d4", { 0, 4, 5, 6, 7 } },
+                { "fill100k_16c_d8", { 0, 2, 3, 4, 5, 6, 7, 8, 9 } },
+            };
+
+            for (const auto & [pname, pcols] : paths) {
+                std::vector<uint8_t> win(win_bytes), s0(rb), s_last(rb);
+                for (int i = 0; i < n_tens; ++i) {
+                    for (size_t b = 0; b < win_bytes; ++b) {
+                        win[b] = (uint8_t) ((rng() ^ (uint32_t) (i * 251u + b * 13u)) & 0xFFu);
+                    }
+                    for (size_t b = 0; b < rb; ++b) {
+                        s0[b]     = (uint8_t) ((i * 31u + b * 7u + 1u) & 0xFFu);
+                        s_last[b] = (uint8_t) ((i * 53u + b * 11u + 3u) & 0xFFu);
+                    }
+                    ggml_backend_tensor_set(ts_dev[(size_t) i],  win.data(),    (size_t) win0 * rb, win_bytes);
+                    ggml_backend_tensor_set(ts_host[(size_t) i], win.data(),    (size_t) win0 * rb, win_bytes);
+                    ggml_backend_tensor_set(ts_dev[(size_t) i],  s0.data(),     0, rb);
+                    ggml_backend_tensor_set(ts_host[(size_t) i], s0.data(),     0, rb);
+                    ggml_backend_tensor_set(ts_dev[(size_t) i],  s_last.data(), (size_t) (n_ctx - 1u) * rb, rb);
+                    ggml_backend_tensor_set(ts_host[(size_t) i], s_last.data(), (size_t) (n_ctx - 1u) * rb, rb);
+                }
+
+                std::vector<uint32_t> src_rows, dst_rows;
+                build_moves(cell0, pcols, src_rows, dst_rows);
+
+                const bool ok = compact_fn(be, ts_dev.data(), offs.data(), rbs.data(), n_tens,
+                        src_rows.data(), dst_rows.data(), (int) src_rows.size());
+                ggml_backend_synchronize(be);
+
+                run_host_v1(ts_host, cell0, pcols);
+
+                bool exact = ok;
+                std::vector<uint8_t> d_win(win_bytes), h_win(win_bytes), d_s(rb), h_s(rb);
+                for (int i = 0; i < n_tens && exact; ++i) {
+                    ggml_backend_tensor_get(ts_dev[(size_t) i],  d_win.data(), (size_t) win0 * rb, win_bytes);
+                    ggml_backend_tensor_get(ts_host[(size_t) i], h_win.data(), (size_t) win0 * rb, win_bytes);
+                    if (std::memcmp(d_win.data(), h_win.data(), win_bytes) != 0) {
+                        exact = false;
+                        break;
+                    }
+                    ggml_backend_tensor_get(ts_dev[(size_t) i],  d_s.data(), 0, rb);
+                    ggml_backend_tensor_get(ts_host[(size_t) i], h_s.data(), 0, rb);
+                    if (std::memcmp(d_s.data(), h_s.data(), rb) != 0) {
+                        exact = false;
+                        break;
+                    }
+                    ggml_backend_tensor_get(ts_dev[(size_t) i],  d_s.data(), (size_t) (n_ctx - 1u) * rb, rb);
+                    ggml_backend_tensor_get(ts_host[(size_t) i], h_s.data(), (size_t) (n_ctx - 1u) * rb, rb);
+                    if (std::memcmp(d_s.data(), h_s.data(), rb) != 0) {
+                        exact = false;
+                        break;
+                    }
+                }
+                if (!exact) {
+                    ++fails;
+                    printf("TREE_COMPACT(%-18s): FAIL (ok=%d)\n", pname, ok);
+                } else {
+                    printf("TREE_COMPACT(%-18s): OK (bitwise == host v1 at cell0=%u, %d tensors, %zu moves)\n",
+                            pname, cell0, n_tens, src_rows.size());
+                }
+            }
+
+            ggml_backend_buffer_free(buf_dev);
+            ggml_backend_buffer_free(buf_host);
+            ggml_free(ctx_dev);
+            ggml_free(ctx_host);
+        }
+    }
+
+    // Validation check: partial-list failure (valid GPU tensor + host or OOB tensor) returns false and leaves VRAM untouched
+    {
+        ggml_init_params ip = { 8 * ggml_tensor_overhead(), nullptr, true };
+        ggml_context * ctx_dev  = ggml_init(ip);
+        ggml_context * ctx_host = ggml_init(ip);
+        ggml_tensor * t_dev  = ggml_new_tensor_3d(ctx_dev,  GGML_TYPE_F16, 256, 32, 1);
+        ggml_tensor * t_host = ggml_new_tensor_3d(ctx_host, GGML_TYPE_F16, 256, 32, 1);
+        ggml_backend_buffer_t b_dev  = ggml_backend_alloc_ctx_tensors(ctx_dev, be);
+        ggml_backend_buffer_t b_host = ggml_backend_alloc_ctx_tensors_from_buft(ctx_host, ggml_backend_cpu_buffer_type());
+
+        const size_t nb = ggml_nbytes(t_dev);
+        std::vector<uint8_t> orig(nb), after(nb);
+        for (size_t b = 0; b < nb; ++b) {
+            orig[b] = (uint8_t) ((b * 37u + 11u) & 0xFFu);
+        }
+        ggml_backend_tensor_set(t_dev, orig.data(), 0, nb);
+
+        ggml_tensor * pair[2]     = { t_dev, t_host };
+        ggml_tensor * dev_pair[2] = { t_dev, t_dev };
+        const size_t offs[2]      = { 0, 0 };
+        const size_t rbs[2]       = { t_dev->nb[1], t_host->nb[1] };
+        const size_t rbs0[2]      = { t_dev->nb[1], 0 };
+        const uint32_t s_ok[1] = { 4 }, d_ok[1] = { 1 };
+        const uint32_t s_oob[1] = { 32 }, d_oob[1] = { 1 };
+
+        const bool r_mix  = compact_fn(be, pair,     offs, rbs,  2, s_ok,  d_ok,  1);
+        const bool r_rb0  = compact_fn(be, dev_pair, offs, rbs0, 2, s_ok,  d_ok,  1);
+        const bool r_oob  = compact_fn(be, &t_dev,   offs, rbs,  1, s_oob, d_oob, 1);
+        const bool r_zero = compact_fn(be, &t_dev,   offs, rbs,  1, s_ok,  d_ok,  0);
+        const bool r_many = compact_fn(be, &t_dev,   offs, rbs,  1, s_ok,  d_ok, 64);
+        ggml_backend_synchronize(be);
+        ggml_backend_tensor_get(t_dev, after.data(), 0, nb);
+
+        const bool untouched = std::memcmp(orig.data(), after.data(), nb) == 0;
+        if (r_mix || r_rb0 || r_oob || r_zero || r_many || !untouched) {
+            ++fails;
+            printf("TREE_COMPACT(validation        ): FAIL (mix=%d rb0=%d oob=%d zero=%d many=%d untouched=%d)\n",
+                    r_mix, r_rb0, r_oob, r_zero, r_many, untouched);
+        } else {
+            printf("TREE_COMPACT(validation        ): OK (all invalid calls rejected, VRAM untouched)\n");
+        }
+
+        ggml_backend_buffer_free(b_dev);
+        ggml_backend_buffer_free(b_host);
+        ggml_free(ctx_dev);
+        ggml_free(ctx_host);
+    }
+
+    // 100K-fill, 16-column commit-cost microbenchmark (device gather vs host v1)
+    {
+        size_t vram_free = 0, vram_total = 0;
+        ggml_backend_dev_memory(dev, &vram_free, &vram_total);
+        const uint32_t n_ctx = 100064u;
+        const uint32_t cell0 = 100000u;
+        ggml_type btype = GGML_TYPE_F16;
+        int n_layers = 32;
+        int64_t ne0 = 1024; // h_kv=8, D=128 -> 2048 B/row (64 tensors x 100064 x 2048 = 12.2 GiB)
+        if (vram_free < (size_t) 15u * 1024u * 1024u * 1024u) {
+            btype = GGML_TYPE_Q8_0; // 1088 B/row (6.5 GiB for 32 layers)
+            if (vram_free < (size_t) 9u * 1024u * 1024u * 1024u) {
+                n_layers = vram_free >= (size_t) 5u * 1024u * 1024u * 1024u ? 16 : 4;
+            }
+        }
+        const int n_tens = n_layers * 2;
+        ggml_init_params ip = { (size_t) (n_tens + 4) * ggml_tensor_overhead(), nullptr, true };
+        ggml_context * ctx = ggml_init(ip);
+        std::vector<ggml_tensor *> ts((size_t) n_tens);
+        std::vector<size_t> offs((size_t) n_tens, 0), rbs((size_t) n_tens, 0);
+        for (int i = 0; i < n_tens; ++i) {
+            ts[(size_t) i]  = ggml_new_tensor_3d(ctx, btype, ne0, n_ctx, 1);
+            rbs[(size_t) i] = ts[(size_t) i]->nb[1];
+        }
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+        if (!buf) {
+            ++fails;
+            printf("TREE_COMPACT_BENCH(100K): FAIL (unable to allocate benchmark KV buffer)\n");
+            ggml_free(ctx);
+        } else {
+            const std::vector<std::pair<int, std::vector<int32_t>>> bpaths = {
+                { 4, { 0, 4, 5, 6, 7 } },
+                { 8, { 0, 2, 3, 4, 5, 6, 7, 8, 9 } },
+            };
+            for (const auto & [depth, pcols] : bpaths) {
+                std::vector<uint32_t> src_rows, dst_rows;
+                build_moves(cell0, pcols, src_rows, dst_rows);
+
+                bool ok_bench = true;
+                for (int w = 0; w < 10; ++w) {
+                    ok_bench = ok_bench && compact_fn(be, ts.data(), offs.data(), rbs.data(), n_tens,
+                            src_rows.data(), dst_rows.data(), (int) src_rows.size());
+                }
+                ggml_backend_synchronize(be);
+                if (!ok_bench) {
+                    ++fails;
+                    printf("TREE_COMPACT_BENCH(100K, d=%d): FAIL (compact_fn returned false)\n", depth);
+                    continue;
+                }
+
+                const int dev_iters = 200;
+                const int64_t t0 = ggml_time_us();
+                for (int it = 0; it < dev_iters; ++it) {
+                    compact_fn(be, ts.data(), offs.data(), rbs.data(), n_tens,
+                            src_rows.data(), dst_rows.data(), (int) src_rows.size());
+                }
+                const int64_t t_enq = ggml_time_us();
+                ggml_backend_synchronize(be);
+                const int64_t t_gpu = ggml_time_us();
+
+                const int host_iters = 10;
+                run_host_v1(ts, cell0, pcols); // warmup
+                const int64_t th0 = ggml_time_us();
+                for (int it = 0; it < host_iters; ++it) {
+                    run_host_v1(ts, cell0, pcols);
+                }
+                const int64_t th1 = ggml_time_us();
+
+                const double enq_us  = (double) (t_enq - t0) / dev_iters;
+                const double gpu_us  = (double) (t_gpu - t0) / dev_iters;
+                const double host_us = (double) (th1 - th0)  / host_iters;
+                printf("TREE_COMPACT_BENCH(100K, 16col, %s, %d tensors, %zu B/row, d=%d): dev_gpu=%.1f us (cpu_enq=%.1f us) vs host_v1=%.1f us (%.1fx faster)\n",
+                        ggml_type_name(btype), n_tens, rbs[0], depth, gpu_us, enq_us, host_us,
+                        gpu_us > 0.0 ? host_us / gpu_us : 0.0);
+            }
+
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx);
+        }
+    }
+
+    ggml_backend_free(be);
+    printf("tree_compact summary: %s (%d fails)\n", fails ? "FAIL" : "PASS", fails);
+    return fails ? 1 : 0;
+}
+
 int main(int argc, char ** argv) {
     // the expert-bank MUL_MAT_ID cases pass skipped (-1 / out-of-stack) ids without loading a bank model; the CUDA
     // backend zeroes their outputs only when told to (or when a hot-bank model is loaded)
@@ -35747,6 +36562,12 @@ int main(int argc, char ** argv) {
 #endif
     if (getenv("GGML_TEST_NK_PREFIX_MASK") != nullptr) {
         return run_nk_prefix_mask_check();
+    }
+    if (getenv("GGML_TEST_SJKVARN_TREE_COMPACT") != nullptr) {
+        return run_sjkvarn_tree_compact_check();
+    }
+    if (getenv("GGML_TEST_TREE_COMPACT") != nullptr) {
+        return run_tree_compact_check();
     }
     if (getenv("GGML_TEST_NK_DSPARK_HEAD") != nullptr) {
         return run_nk_dspark_head_check();

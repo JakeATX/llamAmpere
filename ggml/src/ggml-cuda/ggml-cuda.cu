@@ -135,6 +135,7 @@ static void ggml_cuda_q8p_to_blocks(const ggml_tensor * t) {
 #include "ggml-cuda/loop-gate.cuh"
 #include "ggml-cuda/lsa-comp.cuh"
 #include "ggml-cuda/sjkvarn-seal.cuh"
+#include "ggml-cuda/sjkvarn-tree-compact.cuh"
 #include "ggml-cuda/mmvq-tq.cuh"
 #include "ggml-cuda/ai4-mm.cuh"
 #include "ggml-cuda/ait-mm.cuh"
@@ -21562,6 +21563,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_nk_fill_prefix_mask") == 0) {
         return (void *) ggml_backend_cuda_nk_fill_prefix_mask;
+    }
+    if (strcmp(name, "ggml_backend_cuda_sj_kvarn_compact_rows") == 0) {
+        return (void *) ggml_backend_cuda_sj_kvarn_compact_rows;
     }
     if (strcmp(name, "ggml_backend_cuda_dspark_head_run") == 0) {
         return (void *) ggml_backend_cuda_dspark_head_run;

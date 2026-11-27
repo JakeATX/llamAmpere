@@ -25,6 +25,7 @@
 #include "inkfa.cuh"
 #include "inkgqa.cuh"
 #include "inksjd128.cuh"
+#include "ggml-fa-mask.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -5105,6 +5106,9 @@ static void ggml_cuda_flash_attn_ext_mask_expanded(ggml_backend_cuda_context & c
 
 // Prefix masks initially use the ordinary F16-KV MMA route only. Other routes stay unsupported until ported.
 static bool ggml_cuda_fattn_prefix_supported(int device, const ggml_tensor * dst) {
+    if (ggml_flash_attn_ext_is_mask_arbitrary(dst)) {
+        return false; // TREE1SEQ (N5): I64 prefix masks cannot encode non-causal sibling holes
+    }
     const ggml_tensor * mask = dst->src[3];
     if (mask->ne[0] != 1 || mask->ne[2] != 1 || !ggml_is_contiguous(mask) ||
             dst->src[5] || dst->src[6] || ggml_get_op_params_i32(dst, 4) > 0 ||

@@ -18,6 +18,7 @@
 
 #include "inkgqa.cuh"
 #include "inkrel-bias.cuh"
+#include "ggml-fa-mask.h"
 #include "ggml-inkrel.h"
 
 #include <algorithm>
@@ -816,7 +817,8 @@ bool ggml_cuda_inkgqa_fa_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
         }
     }
     for (int i = 4; i < GGML_MAX_OP_PARAMS / (int) sizeof(int32_t); ++i) {
-        if (ggml_get_op_params_i32(dst, i) != 0) {
+        const int32_t p = ggml_get_op_params_i32(dst, i);
+        if (p != 0 && !(i == GGML_FA_MASK_ARBITRARY_PARAM && p == GGML_FA_MASK_ARBITRARY_BIT)) {
             return false; // n_kv_max, SJ-KVaRN, rotation, LSA and marker slots
         }
     }

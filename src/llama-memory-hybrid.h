@@ -149,6 +149,8 @@ public:
     bool b1_seek(size_t i) override;
     std::vector<uint32_t> b1_ubatch_sizes() const override;
 
+    bool tree1seq_live(const llama_ubatch * ubatch) const override;
+
     //
     // llama_memory_hybrid_context
     //

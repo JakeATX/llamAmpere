@@ -645,6 +645,25 @@ extern "C" {
     LLAMA_API uint32_t llama_n_ubatch   (const struct llama_context * ctx);
     LLAMA_API uint32_t llama_n_seq_max  (const struct llama_context * ctx);
     LLAMA_API uint32_t llama_n_rs_seq   (const struct llama_context * ctx);
+
+    // TREE1SEQ [EXPERIMENTAL]: tree verify in one sequence (common/spec-tree1seq.h has the layout and the walk).
+    // llama_tree1seq_unsupported: NULL when the context's memory can take a tree, else why not (recurrent or hybrid
+    //   memory needs the tree recurrence kernel; SJ-KVaRN, SWA, multi-stream and transposed-V caches are not handled).
+    // llama_tree1seq_set: the next llama_decode carries a tree as the LAST n_cols tokens of seq in the batch, one
+    //   ubatch, columns in depth-first pre-order: parent[0] = -1, parent[c] < c, position of column c = position of
+    //   column 0 + depth(c). Attention inside the tree then sees a node's ancestors and itself only.
+    // llama_tree1seq_commit: after that decode, keep the root path path_cols[0..n) of seq's tree (path_cols[0] = 0, each
+    //   the parent's child): its K/V rows move to positions column-0 + 0..n-1 and every other tree cell is freed.
+    //   One tree per sequence and decode; several sequences may each carry one. n_cols = 0 drops an arm.
+    // llama_tree1seq_declined: after that decode, NULL when the tree was verified as a tree, else why it fell back to
+    //   its chain (columns 0..L, parent[c] = c - 1): split over ubatches or non-consecutive cells. Only the chain rows'
+    //   logits are exact then, and commit takes a chain prefix only. A batch that breaks the layout above (tree split
+    //   over llama_decode calls, a tree row in two sequences, wrong positions) drops the arm at llama_decode instead,
+    //   and the decode refuses the batch (-1) if its positions fall. Each reason logs one "[TREE1SEQ] declined" line.
+    LLAMA_API const char * llama_tree1seq_unsupported(struct llama_context * ctx);
+    LLAMA_API bool llama_tree1seq_set   (struct llama_context * ctx, llama_seq_id seq, const int32_t * parent, int32_t n_cols);
+    LLAMA_API bool llama_tree1seq_commit(struct llama_context * ctx, llama_seq_id seq, const int32_t * path_cols, int32_t n);
+    LLAMA_API const char * llama_tree1seq_declined(struct llama_context * ctx, llama_seq_id seq);
     // widest batch (tokens per sequence) whose whole length can be rolled back in place on a recurrent/hybrid
     // context (LLAMA_RS_KEEP_BASE=1, ring layout); 0 = not available
     LLAMA_API uint32_t llama_n_rs_keep_base(void);
