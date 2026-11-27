@@ -10,13 +10,15 @@
 #include <cstdlib>
 #include <cstring>
 
-// [HEADTIERS] every map entry must name a row of the tiers (the graph's GET_ROWS does not check)
-void llama_model_inkling2::load_arch_data_post() {
+// [HEADTIERS] every map entry must name a row of the tiers (the graph's GET_ROWS does not check).
+// Called from load_arch_data_post (shared with EXPMIX, below).
+static void inkling2_check_output_tier_map(const llama_model_inkling2 & model) {
+    const ggml_tensor * output_tier_map = model.output_tier_map;
     if (output_tier_map == nullptr || output_tier_map->buffer == nullptr) {
         return;
     }
     int64_t n_rows = 0;
-    for (const ggml_tensor * t : output_tier) {
+    for (const ggml_tensor * t : model.output_tier) {
         n_rows += t ? t->ne[1] : 0;
     }
     std::vector<int32_t> m(ggml_nelements(output_tier_map));
@@ -338,7 +340,7 @@ void llama_model_inkling2::load_arch_tensors(llama_model_loader & ml) {
         layer.ffn_gate_inp     = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,     "weight", i), {n_embd, n_expert}, 0);
         layer.ffn_exp_probs_b  = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B,  "bias",   i), {n_expert}, TENSOR_NOT_REQUIRED);
         // fork (EXPMIX): a split layer stores its experts as a hot and a cold bank plus the expert maps (llama-expmix.h)
-        if (ml->get_tensor_meta(tn(LLM_TENSOR_FFN_EXPS_COLD_SLOT, "weight", i).str().c_str())) {
+        if (ml.get_tensor_meta(tn(LLM_TENSOR_FFN_EXPS_COLD_SLOT, "weight", i).str().c_str())) {
             if (!llama_expmix_enabled()) {
                 throw std::runtime_error(format("inkling2: layer %d has hot/cold expert banks; run it with LLAMA_INK_EXPMIX=1", i));
             }
@@ -350,7 +352,7 @@ void llama_model_inkling2::load_arch_tensors(llama_model_loader & ml) {
             const llm_tensor dn[2] = { LLM_TENSOR_FFN_DOWN_EXPS_HOT,    LLM_TENSOR_FFN_DOWN_EXPS_COLD    };
             const llm_tensor mp[2] = { LLM_TENSOR_FFN_EXPS_HOT_MAP,     LLM_TENSOR_FFN_EXPS_COLD_SLOT    };
             for (int s = 0; s < 2; ++s) {
-                const ggml_tensor * meta = ml->get_tensor_meta(tn(dn[s], "weight", i).str().c_str());
+                const ggml_tensor * meta = ml.get_tensor_meta(tn(dn[s], "weight", i).str().c_str());
                 if (!meta) {
                     throw std::runtime_error(format("inkling2: layer %d: missing %s", i, tn(dn[s], "weight", i).str().c_str()));
                 }
@@ -378,6 +380,7 @@ void llama_model_inkling2::load_arch_tensors(llama_model_loader & ml) {
 
 // fork (EXPMIX): every expert in exactly one bank, at a slot inside it, each slot used once
 void llama_model_inkling2::load_arch_data_post() {
+    inkling2_check_output_tier_map(*this); // [HEADTIERS]
     int n_split = 0;
     for (size_t i = 0; i < expmix.size(); ++i) {
         const auto & b = expmix[i];

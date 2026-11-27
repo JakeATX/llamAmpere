@@ -2412,14 +2412,13 @@ struct llama_model_inkling2 : public llama_model_base {
     llama_model_inkling2(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
-    void load_arch_data_post() override; // [HEADTIERS] range check of output_tier_map
+    void load_arch_data_post() override; // [HEADTIERS] output_tier_map range check + [EXPMIX] bank map check
 
     // the layers stored in the file
     virtual int n_layer_phys() const { return hparams.n_layer(); }
 
     // fork (EXPMIX): the hot/cold expert banks of a split file, by physical layer (empty: none; llama-expmix.h)
     std::vector<llama_expmix_bank> expmix;
-    void load_arch_data_post() override;
 
     // message controllers of the q, k, v and ffn inputs of a looped layer (inkling2_loop)
     enum { LOOP_CTRL_Q, LOOP_CTRL_K, LOOP_CTRL_V, LOOP_CTRL_FFN, LOOP_CTRL_COUNT };
