@@ -137,7 +137,7 @@ void ggml_cuda_flash_attn_ext_mma_sj_kvarn_case(ggml_backend_cuda_context & ctx,
         (ctx, dst, fattn_kernel, nwarps, nbytes_shared_total, nbatch_fa,
          /*need_f16_K=*/false, /*need_f16_V=*/false, /*stream_k=*/true, /*use_sparse=*/false, warp_size_host,
          /*partial_dst=*/nullptr, /*partial_meta=*/nullptr, /*parallel_blocks_override=*/0, /*async_kv_preload=*/false,
-         /*sj_fill_kv_splits=*/1);
+         /*sj_fill_kv_splits=*/1, /*skip_dead_tiles=*/false, /*sj_fill_route=*/SJ_FILL_ROUTE_TILE);
     if (mask_skip_mode == 2) {
         const int blocks = std::min<int64_t>((ggml_nelements(dst) + 255)/256, 1024);
         fattn_sj_masked_kq_check<<<blocks, 256, 0, ctx.stream()>>>(reference.get(), (const uint32_t *) dst->data, ggml_nelements(dst));

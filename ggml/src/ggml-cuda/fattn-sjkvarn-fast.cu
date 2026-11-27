@@ -843,7 +843,8 @@ static void launch_fast_nstage(ggml_backend_cuda_context & ctx, ggml_tensor * ds
         ctx, dst, kernel, NT*KW, shared_bytes(NT, KW, nstage), UNIT,
         /*need_f16_K=*/false, /*need_f16_V=*/false, /*stream_k=*/false, /*use_sparse=*/false,
         WARP_SIZE, nullptr, nullptr, /*parallel_blocks_override=*/0,
-        /*async_kv_preload=*/false, /*sj_fill_kv_splits=*/KW);
+        /*async_kv_preload=*/false, /*sj_fill_kv_splits=*/KW,
+        /*skip_dead_tiles=*/false, /*sj_fill_route=*/SJ_FILL_ROUTE_FAST);
 }
 
 template <int max_warps, bool rot, bool compact>

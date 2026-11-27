@@ -15805,8 +15805,9 @@ struct test_flash_attn_ext_sj_fill : public test_flash_attn_ext_sj_kvarn {
     }
 };
 
-// ARG-3 route "tile" (W-REC-4d): Inkling-shaped nodes on the SJ-KVaRN MMA tile kernel at depth (24 packed heads over 4 KV heads,
-// tq6_0 ring, per-q-head relative-bias mask + zero sinks = the 24ink decode route; mode 0 + LSE + inksj = the far node).
+// ARG-3 (W-REC-4d): Inkling-shaped SJ-KVaRN nodes at depth (24 packed heads over 4 KV heads, tq6_0 ring). mode 0 + LSE + inksj
+// + fused rotation = the far node of the 24ink far/near split, i.e. the deep decode / verify route (fast kernel at 2..8 rows,
+// stream kernel at 1 row); mode 10 = per-q-head relative-bias mask + zero sinks (MMA tile kernel, the dense node).
 // Run with and without GGML_CUDA_SJ_FILL=1: both must match the CPU reference.
 struct test_flash_attn_ext_sj_fill_tile : public test_flash_attn_ext_sj_kvarn {
     const int64_t n_kv;
@@ -15844,7 +15845,7 @@ static void add_sj_fill_cases(std::vector<std::unique_ptr<test_case>> & cases, b
             for (int64_t n_q : {1, 5, 8}) {
                 cases.emplace_back(new test_flash_attn_ext_sj_fill_tile(n_q, n_kv, 10, 0));
             }
-            for (int64_t n_q : {1, 8}) {
+            for (int64_t n_q : {1, 5, 8}) {
                 cases.emplace_back(new test_flash_attn_ext_sj_fill_tile(n_q, n_kv, 0, 1));
             }
         }

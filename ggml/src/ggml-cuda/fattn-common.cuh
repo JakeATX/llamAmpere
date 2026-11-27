@@ -1874,8 +1874,12 @@ static inline bool ggml_cuda_fa_bounded_merge() {
 #endif
 
 // fork (ARG-3): GGML_CUDA_SJ_FILL=1 (default off) split cost policy for the SJ-KVaRN 4/4 scalar body on SM80/86. Callers opt in
-// with sj_fill_kv_splits > 0: the 4/4 stream decode launchers (route "stream", KV split = parallel_blocks) and the SJ-KVaRN
-// MMA tile kernel (route "tile", stream-k blocks per output tile; Inkling 24ink decode takes it: zero sinks + per-head mask).
+// with sj_fill_kv_splits > 0 and name their route (sj_fill_route): the 4/4 stream decode kernel (route "stream", 1 query row),
+// the 4/4 fast kernel (route "fast", 2..8 rows; KV split = parallel_blocks for both), the W8 kernel (route "w8") and the
+// SJ-KVaRN MMA tile kernel (route "tile", stream-k blocks per output tile: per-head mask + sinks nodes).
+// Inkling 24ink deep decode/verify: the far/near split's far node (broadcast far mask, no sinks, LSE, fused rotation) runs
+// fattn.cu switch_ncols2 -> sj_kvarn_direct -> stream_impl -> fast_try (fattn-sjkvarn-fast.cu) at 2..8 rows, stream at 1.
+enum ggml_cuda_sj_fill_route_id { SJ_FILL_ROUTE_STREAM = 0, SJ_FILL_ROUTE_TILE = 1, SJ_FILL_ROUTE_FAST = 2, SJ_FILL_ROUTE_W8 = 3, SJ_FILL_ROUTE_N = 4 };
 static inline bool ggml_cuda_sj_fill_enabled() {
     static const bool on = [] { const char * e = getenv("GGML_CUDA_SJ_FILL"); return e && strcmp(e, "1") == 0; }();
     return on;
@@ -1886,16 +1890,19 @@ static inline bool ggml_cuda_sj_fill_eligible(const int cc, const ggml_tensor * 
         ggml_get_op_params_i32(KQV, 7) == GGML_TYPE_F32 && K->type == GGML_TYPE_TQ6_0 && V->type == GGML_TYPE_TQ6_0;
 }
 
-// engage proof for gates (opt-in path only), printed by a real attention launch, per route r (0 stream, 1 tile): [0] the first
-// call, [1] the first decode-sized call (<= 16 query rows) at 64K+ positions, [2] the first such call where the policy picked
-// another split than the default rule (no [2] line in a run = no effect on deep decode). A short prompt tail (<= 16 rows at
-// 64K+) looks the same as decode at the op level, so a call counts as decode only once the K buffer of the first such call is
-// seen again (the next forward of that layer): a prompt tail visits each layer once, the decode that follows visits it again.
+// engage proof for gates (opt-in path only), printed by a real attention launch, per route r: [0] the first call, [1] the first
+// decode-sized call (<= 16 query rows) at 64K+ positions, [2] the first such call where the policy picked another split than
+// the default rule (no [2] line in a run = no effect on deep decode). A short prompt tail (<= 16 rows at 64K+) looks the same
+// as decode at the op level, so a call counts as decode only once the K buffer of the first such call is seen again (the next
+// forward of that layer): a prompt tail visits each layer once, the decode that follows visits it again.
+// WARN level: llama-server's log callback maps GGML INFO to trace verbosity (common/log.cpp common_log_get_verbosity), so an
+// INFO line never reaches a default server log (the W-REC-4b gate saw 0 lines in every f cell for that reason).
 static inline void ggml_cuda_sj_fill_log(const int r, const char * fn, const void * k_data, const int64_t n_kv, const int64_t n_q,
         const int split, const int split_default, const bool differs) {
-    static bool logged[2][3] = { { false, false, false }, { false, false, false } };
-    static const void * first_k[2] = { nullptr, nullptr };
-    static bool second_pass[2] = { false, false };
+    static const char * names[SJ_FILL_ROUTE_N] = { "stream", "tile", "fast", "w8" };
+    static bool logged[SJ_FILL_ROUTE_N][3] = {};
+    static const void * first_k[SJ_FILL_ROUTE_N] = {};
+    static bool second_pass[SJ_FILL_ROUTE_N] = {};
     const bool small = n_kv >= 65536 && n_q <= 16;
     if (small && !second_pass[r]) {
         if (first_k[r] == nullptr) {
@@ -1910,7 +1917,7 @@ static inline void ggml_cuda_sj_fill_log(const int r, const char * fn, const voi
         logged[r][0] = true;
         logged[r][1] = logged[r][1] || deep;
         logged[r][2] = logged[r][2] || diff;
-        GGML_LOG_INFO("%s: SJ fill split ENGAGED: route %s, n_kv %d, n_q %d, split %d (default rule %d)%s\n", fn, r == 0 ? "stream" : "tile",
+        GGML_LOG_WARN("%s: SJ fill split ENGAGED: route %s, n_kv %d, n_q %d, split %d (default rule %d)%s\n", fn, names[r],
                 (int) n_kv, (int) n_q, split, split_default, diff ? " [deep decode, split differs]" : deep ? " [deep decode]" : "");
     }
 }
@@ -1922,7 +1929,7 @@ void launch_fattn(
     const int warp_size = WARP_SIZE,
     float * partial_dst = nullptr, float2 * partial_meta = nullptr,
     const int parallel_blocks_override = 0, const bool async_kv_preload = false, const int sj_fill_kv_splits = 0,
-    const bool skip_dead_tiles = false
+    const bool skip_dead_tiles = false, const int sj_fill_route = SJ_FILL_ROUTE_STREAM
 ) {
     if constexpr (compact_q5g6) {
         GGML_ASSERT(stream_k && !use_sparse && dst->src[0]->ne[1] == 5 && dst->src[0]->ne[3] == 1);
@@ -2224,7 +2231,7 @@ void launch_fattn(
             }
             const bool differs = (int) blocks_num.x != split*ntiles_dst; // the default grid may not be a whole multiple
             blocks_num.x = split*ntiles_dst;
-            ggml_cuda_sj_fill_log(1, __func__, K->data, n_kv, Q->ne[1], split, sj_fill_default, differs);
+            ggml_cuda_sj_fill_log(SJ_FILL_ROUTE_TILE, __func__, K->data, n_kv, Q->ne[1], split, sj_fill_default, differs);
         }
 
         if (ntiles_dst % blocks_num.x != 0) { // Fixup is only needed if the SMs work on fractional tiles.
@@ -2263,13 +2270,14 @@ void launch_fattn(
             parallel_blocks = std::min(parallel_blocks_override, ntiles_KV);
         }
 
-        // fork: only the scalar 4/4 stream launcher supplies its intra-block KV split count.
+        // fork: the scalar 4/4 stream / fast / W8 launchers supply their intra-block KV split count (route sj_fill_route).
         if (sj_fill_kv_splits > 0 && ggml_cuda_sj_fill_enabled() && !output_partial && parallel_blocks_override == 0 &&
             ggml_cuda_sj_fill_eligible(cc, KQV, K, V)) {
             const int sj_fill_default = parallel_blocks;
             parallel_blocks = ggml_cuda_sj_fill_split(nsm, max_blocks_per_sm, ntiles_dst, ntiles_KV,
                                                      n_kv, sj_fill_kv_splits, ggml_nrows(KQV));
-            ggml_cuda_sj_fill_log(0, __func__, K->data, n_kv, Q->ne[1], parallel_blocks, sj_fill_default,
+            ggml_cuda_sj_fill_log(sj_fill_route == SJ_FILL_ROUTE_TILE ? SJ_FILL_ROUTE_STREAM : sj_fill_route, __func__, K->data, n_kv,
+                                  Q->ne[1], parallel_blocks, sj_fill_default,
                                   parallel_blocks != sj_fill_default);
         }
 
