@@ -464,6 +464,82 @@ static void test_hash_gumbel() {
     assert(rtb::hash_gumbel(1, 2, 3) != rtb::hash_gumbel(1, 3, 3));
 }
 
+// LLAMA_RTB_COPYCTL_PROBE: the HOME 3090 Ti 24ink edit case. Drafter rounds 16.5 ms over 5 rows (3.8 ms/token), high
+// copy rates, and the only timed copy width a cold 16-row pass of 130 ms (warm: ~45 ms). Without the probe the
+// controller never copies again; with it, probes re-time the width within the budget and copying resumes.
+static void test_ctl_cold_probe() {
+    // true warm pass time by rows (what the card does once a width is warm)
+    auto warm = [](int rows) { return 12.0 + 1.85 * rows; };
+    for (int probe : {0, 1}) {
+        rtb::copy_ctl c;
+        c.probe_on = probe != 0;
+        for (int i = 0; i < 6; ++i) {
+            c.time_alt(16.5, 4, 5);
+        }
+        for (int b = 0; b < 4; ++b) {
+            c.r[1].first[b] = 0.95;
+        }
+        c.r[1].next = 0.99;
+        c.time_copy(16, 140.0); // graph record (not counted)
+        c.time_copy(16, 130.0); // cold
+        int copies = 0, probes0 = 0;
+        for (int round = 0; round < 2000; ++round) {
+            int W = c.choose(32, 3, false, false);
+            if (W == 0) {
+                W = c.probe(32, 3, false, false);
+                probes0 += W > 0;
+            }
+            if (W > 0) {
+                ++copies;
+                const int rows = W + 1;
+                c.time_copy(rows, c.t_n[rows] < 2 ? 3.0 * warm(rows) : warm(rows)); // each new width: one cold pass
+            } else {
+                c.time_alt(16.5, 4, 5);
+            }
+        }
+        printf("  cold probe=%d: copies %d of 2000, probes %d, w16 %.1f ms, factor %.0f\n", probe, copies, probes0,
+               c.t_n[16] > 1 ? c.t_ms[16] : -1.0, c.probe_factor);
+        if (probe) {
+            assert(copies > 1000);          // copying resumed
+            assert(probes0 >= 1 && probes0 < 60);
+        } else {
+            assert(copies == 0);            // the bug: never copies again
+        }
+    }
+    // a width that really is slow: probes back off and stay within the budget
+    {
+        rtb::copy_ctl c;
+        c.probe_on = true;
+        for (int i = 0; i < 6; ++i) {
+            c.time_alt(16.5, 4, 5);
+        }
+        for (int b = 0; b < 4; ++b) {
+            c.r[1].first[b] = 0.95;
+        }
+        c.r[1].next = 0.99;
+        double ms_probe = 0.0, ms_alt = 0.0;
+        int n_probe = 0;
+        for (int round = 0; round < 20000; ++round) {
+            int W = c.choose(32, 3, false, false);
+            if (W == 0) {
+                W = c.probe(32, 3, false, false);
+            }
+            if (W > 0) {
+                ++n_probe;
+                const double t = 400.0 + 10.0 * (W + 1);
+                ms_probe += t;
+                c.time_copy(W + 1, t);
+            } else {
+                ms_alt += 16.5;
+                c.time_alt(16.5, 4, 5);
+            }
+        }
+        printf("  slow width: %d probes, probe share %.4f, factor %.0f\n", n_probe, ms_probe / (ms_probe + ms_alt), c.probe_factor);
+        assert(ms_probe / (ms_probe + ms_alt) < 0.04);
+        assert(c.probe_factor >= 2.0);
+    }
+}
+
 int main() {
     setvbuf(stdout, nullptr, _IONBF, 0);
     printf("test-speculative-copy-ctl\n");
@@ -471,6 +547,7 @@ int main() {
     test_index_matches_reference();
     test_cursor_follows_source();
     test_ctl_choice();
+    test_ctl_cold_probe();
     test_edit_rules();
     test_ctl_random_text_stays_off();
     test_cost_depth();

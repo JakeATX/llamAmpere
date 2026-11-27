@@ -6026,6 +6026,13 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                     rs.reset_request();
                     rs.ctl.margin = rtb::env_num("LLAMA_RTB_COPYCTL_MARGIN", rs.ctl.margin, 0.5, 4.0);
                     rs.ctl.row_k  = rtb::env_num("LLAMA_RTB_COPYCTL_ROWK", rs.ctl.row_k, 0.0, 1.0);
+                    // cold-start fix (LLAMA_RTB_COPYCTL_PROBE, default off): warm timing + budgeted re-probe
+                    rs.ctl.probe_on     = result->rtb_fl.ctl && rtb::env_on("LLAMA_RTB_COPYCTL_PROBE");
+                    rs.ctl.probe_budget = rtb::env_num("LLAMA_RTB_COPYCTL_PROBE_BUDGET", rs.ctl.probe_budget, 0.0, 0.5);
+                }
+                if (result->rtb_seq[0].ctl.probe_on) {
+                    LOG_INF("%s: copy-first controller: probe = on (budget %.3f of drafter time, warm timing over %d passes)\n",
+                            __func__, result->rtb_seq[0].ctl.probe_budget, rtb::copy_ctl::WARM_N);
                 }
                 LOG_INF("%s: copy-first controller: ctl = %d, cursor = %d, edit = %d, source = %s, margin = %.2f, row_k = %.3f\n",
                         __func__, result->rtb_fl.ctl, result->rtb_fl.cursor, result->rtb_fl.edit,
@@ -6653,6 +6660,10 @@ void common_speculative_print_stats(const common_speculative * spec) {
             }
             LOG_INF("statistics copy-first controller: seq = %zu, pass ms by verify rows:%s; drafter round ms = %.2f over %.1f rows\n",
                     i, by_rows.empty() ? " none" : by_rows.c_str(), rs.ctl.alt_round_ms, rs.ctl.alt_rows);
+            if (rs.ctl.probe_on) {
+                LOG_INF("statistics copy-first controller: seq = %zu, probes = %" PRIu64 " (%" PRIu64 " found a width faster), credit %.1f ms, backoff %.0fx\n",
+                        i, rs.ctl.n_probe, rs.ctl.n_probe_hit, rs.ctl.probe_credit, rs.ctl.probe_factor);
+            }
         }
     }
 
