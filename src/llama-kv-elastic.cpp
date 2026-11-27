@@ -132,8 +132,11 @@ void llama_kv_cache::elastic_require(uint32_t n_pos) {
 #include "llama-moe-cache.h"
 #include "llama-batch.h"
 
-static size_t elastic_gpu_free(const std::vector<ggml_backend_t> & backends) {
+static size_t elastic_gpu_free(const std::vector<ggml_backend_t> & backends, ggml_backend_t skip) {
     for (ggml_backend_t backend : backends) {
+        if (backend == skip) {
+            continue; // [TSPLITBS] sampler-only card
+        }
         auto dev = ggml_backend_get_device(backend);
         if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
             size_t free = 0, total = 0;
@@ -168,7 +171,7 @@ bool llama_context::elastic_kv_shrink_compute(size_t bytes) {
         res.reset();
     }
     gf_res_prev_active = nullptr;
-    while (sched_reserve_tokens > elastic_boot_rows && elastic_gpu_free(backend_ptrs) < bytes) {
+    while (sched_reserve_tokens > elastic_boot_rows && elastic_gpu_free(backend_ptrs, backend_tsplit_sampler) < bytes) {
         const uint32_t rows = std::max(elastic_boot_rows, sched_reserve_tokens/2);
         sched_reserve_tokens = rows;
         dynamic_ubatch_rows  = rows;
@@ -262,7 +265,7 @@ bool llama_context::elastic_kv_prepare(const llama_batch_ext & batch) {
             return (size_t) std::max(32l, e && e[0] ? strtol(e, nullptr, 10) : 128l) << 20;
         }();
         const size_t need = kv->elastic_bytes(want - have) + (size_t(64) << 20); // + page rounding
-        const size_t free = elastic_gpu_free(backend_ptrs);
+        const size_t free = elastic_gpu_free(backend_ptrs, backend_tsplit_sampler);
         if (free < need + margin) {
             elastic_kv_make_room(need + margin - free);
         }
