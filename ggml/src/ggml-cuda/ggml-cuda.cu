@@ -140,6 +140,7 @@ static void ggml_cuda_q8p_to_blocks(const ggml_tensor * t) {
 #include "ggml-cuda/sjkvarn-tree-compact.cuh"
 #include "ggml-cuda/mmvq-tq.cuh"
 #include "ggml-cuda/ai4-mm.cuh"
+#include "ggml-cuda/ai4-swiglu-epi.cuh"
 #include "ggml-cuda/ait-mm.cuh"
 #include "ggml-cuda/exl3.cuh"
 #include "ggml-cuda/chain.cuh"
@@ -12715,6 +12716,89 @@ static int ggml_cuda_try_fuse_gffn_p9(ggml_backend_cuda_context * ctx, ggml_cgra
     return last - i;
 }
 
+// Fused AIT4_U2 gate_up MUL_MAT_ID -> [VIEW, VIEW] -> SWIGLU -> act128 epilogue (GGML_CUDA_AI4_SWIGLU_EPI=1, default off).
+// Writes both the f32 SwiGLU output and the prefill-cache int8 activation for the downstream AI+ down GEMM.
+static int ggml_cuda_try_fuse_ai4_swiglu_epi(ggml_backend_cuda_context * ctx, ggml_cgraph * cgraph, int i) {
+    if (!ggml_cuda_ai4_swiglu_epi_enabled() || !ggml_cuda_prefill_fuse_glu_actq_on()) {
+        return 0;
+    }
+    ggml_tensor * gu = cgraph->nodes[i];
+    if (gu->op != GGML_OP_MUL_MAT_ID || gu->type != GGML_TYPE_F32 || !ggml_is_contiguous(gu) || gu->ne[3] != 1) {
+        return 0;
+    }
+    const ggml_tensor * w_gu = gu->src[0];
+    const ggml_tensor * x    = gu->src[1];
+    const ggml_tensor * ids  = gu->src[2];
+    if (!w_gu || !x || !ids || w_gu->type != GGML_TYPE_AIT4_U2) {
+        return 0;
+    }
+    const int64_t M = w_gu->ne[1];
+    const int64_t F = M / 2;
+    const int64_t n_used = gu->ne[1];
+    const int64_t n_tok  = gu->ne[2];
+    if (M < 256 || (M % 256) != 0 || (F % 256) == 0 || n_tok < 64) {
+        return 0;
+    }
+    const int device = ctx ? ctx->device : ggml_cuda_get_device();
+    if (ctx) {
+        if (!w_gu->buffer || w_gu->buffer->buft != ggml_backend_cuda_buffer_type(device)) {
+            return 0;
+        }
+    } else if (w_gu->buffer && w_gu->buffer->buft != ggml_backend_cuda_buffer_type(device)) {
+        return 0;
+    }
+    if (ggml_cuda_moe_cache_device_supports(gu, device)) {
+        return 0;
+    }
+
+    ggml_tensor * glu = nullptr;
+    for (int j = i + 1; j < cgraph->n_nodes && j <= i + 5; ++j) {
+        if (!ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+            glu = cgraph->nodes[j];
+            break;
+        }
+    }
+    if (!glu || glu->op != GGML_OP_GLU || ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU ||
+            ggml_get_op_params_i32(glu, 1) != 0 || glu->type != GGML_TYPE_F32 || !ggml_is_contiguous(glu) ||
+            glu->ne[0] != F || glu->ne[1] != n_used || glu->ne[2] != n_tok || glu->ne[3] != 1) {
+        return 0;
+    }
+    const ggml_tensor * g = glu->src[0];
+    const ggml_tensor * u = glu->src[1];
+    const bool single_src = (g == gu && u == nullptr);
+    const bool split_views = g != nullptr && u != nullptr &&
+        g->op == GGML_OP_VIEW && u->op == GGML_OP_VIEW &&
+        g->view_src == gu && u->view_src == gu &&
+        g->view_offs == 0 && u->view_offs == (size_t) F * sizeof(float) &&
+        g->type == GGML_TYPE_F32 && u->type == GGML_TYPE_F32 &&
+        g->ne[0] == F && u->ne[0] == F &&
+        g->ne[1] == n_used && u->ne[1] == n_used &&
+        g->ne[2] == n_tok  && u->ne[2] == n_tok  &&
+        g->ne[3] == 1      && u->ne[3] == 1      &&
+        g->nb[0] == sizeof(float) && u->nb[0] == sizeof(float) &&
+        g->nb[1] == gu->nb[1] && u->nb[1] == gu->nb[1] &&
+        g->nb[2] == gu->nb[2] && u->nb[2] == gu->nb[2];
+    if (!single_src && !split_views) {
+        return 0;
+    }
+
+    ggml_tensor * set[2] = { gu, glu };
+    const int last = ink_run_check(cgraph, i, set, 2, glu);
+    if (last < 0) {
+        return 0;
+    }
+    if (!ctx) {
+        return last - i;
+    }
+    if (ink_overlap(glu, x) || ink_overlap(glu, ids) || ink_overlap(glu, w_gu)) {
+        return 0;
+    }
+    if (!ggml_cuda_mul_mat_id_ai4_swiglu_epi(*ctx, gu, glu, cgraph, last)) {
+        return 0;
+    }
+    return last - i;
+}
+
 struct ink_nvfp4p_plan_match {
     const ggml_tensor * w_gu   = nullptr;
     const ggml_tensor * w_dn   = nullptr;
@@ -16356,6 +16440,13 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         return 0;
     }
 
+    if (node->op == GGML_OP_MUL_MAT_ID && ggml_cuda_ai4_swiglu_epi_enabled()) {
+        const int n_ai4_epi = ggml_cuda_try_fuse_ai4_swiglu_epi(cuda_ctx, cgraph, i);
+        if (n_ai4_epi > 0) {
+            return n_ai4_epi;
+        }
+    }
+
     if (ggml_cuda_try_mmq_pair(*cuda_ctx, cgraph, i)) {
         return 1;
     }
@@ -19397,6 +19488,20 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
         }
     }
 
+    if (!disable_fusion && ggml_cuda_ai4_swiglu_epi_enabled()) {
+        for (int i = 0; i < cgraph->n_nodes; ++i) {
+            const int n = ggml_cuda_try_fuse_ai4_swiglu_epi(nullptr, cgraph, i);
+            if (n > 0) {
+                ggml_tensor * gu  = cgraph->nodes[i];
+                ggml_tensor * out = cgraph->nodes[i + n];
+                params->add_alloc_dep(params->user_data, gu->src[0], out);
+                params->add_alloc_dep(params->user_data, gu->src[1], out);
+                params->add_alloc_dep(params->user_data, gu->src[2], out);
+                i += n;
+            }
+        }
+    }
+
     if (!disable_fusion) {
         // add alloc deps for performance positive fusions. This may increase the overall compute buffer size.
         // TODO: consolidate fusion paths in graph_optimize and graph_compute
@@ -21135,6 +21240,9 @@ int64_t ggml_backend_cuda_fusion_count(ggml_backend_t backend, const char * name
     }
     if (strcmp(name, "gffn_p9") == 0) {
         return ggml_cuda_gffn_p9_count();
+    }
+    if (strcmp(name, "ai4_swiglu_epi") == 0) {
+        return ggml_cuda_ai4_swiglu_epi_count();
     }
     if (strcmp(name, "nk_q8_0_tc") == 0) {
         return ggml_cuda_nk_q8_0_tc_count();

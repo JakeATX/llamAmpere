@@ -11,6 +11,7 @@
 #include "ai4-exp-turbo.cuh"
 #include "ai4-decode-fast.cuh"
 #include "ai4-turbo-ids.cuh"
+#include "ai4-swiglu-epi.cuh"
 #include "ait5a16.cuh"
 #include "ai5-coop128.cuh"
 #include "magic2-v2.cuh"
@@ -2918,6 +2919,123 @@ void ggml_cuda_mul_mat_id_ai4(ggml_backend_cuda_context & ctx, const ggml_tensor
         default: GGML_ABORT("not an AI+ unit type");
     }
     CUDA_CHECK(cudaGetLastError());
+}
+
+// Opt-in fused gate_up MUL_MAT_ID -> SwiGLU -> act128 epilogue (GGML_CUDA_AI4_SWIGLU_EPI=1, default off).
+// Declines cleanly (returns false, leaving all caches untouched) whenever any guard differs from the
+// stock AIT4_U2 ID GEMM + prefill-glue act128 path.
+bool ggml_cuda_mul_mat_id_ai4_swiglu_epi(ggml_backend_cuda_context & ctx, const ggml_tensor * gu,
+        ggml_tensor * glu, const ggml_cgraph * cgraph, int last_idx) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    GGML_UNUSED(ctx); GGML_UNUSED(gu); GGML_UNUSED(glu); GGML_UNUSED(cgraph); GGML_UNUSED(last_idx);
+    return false;
+#else
+    if (!ggml_cuda_ai4_swiglu_epi_enabled() || !ggml_cuda_prefill_fuse_glu_actq_on() ||
+            gu == nullptr || glu == nullptr || cgraph == nullptr ||
+            !ai4_fast_ok(ctx) || !ggml_cuda_ai4_supported(gu)) {
+        return false;
+    }
+    const ggml_tensor * src0 = gu->src[0];
+    const ggml_tensor * src1 = gu->src[1];
+    const ggml_tensor * ids  = gu->src[2];
+    if (src0->type != GGML_TYPE_AIT4_U2 || ai4_id_ref_only_type(src0->type)) {
+        return false;
+    }
+    const int64_t K_64     = src0->ne[0];
+    const int64_t M_64     = src0->ne[1];
+    const int64_t n_exp_64 = src0->ne[2];
+    const int64_t ne11_64  = src1->ne[1];
+    const int64_t n_u_64   = ids->ne[0];
+    const int64_t n_t_64   = ids->ne[1];
+    if (K_64 <= 0 || K_64 > INT32_MAX || M_64 < 256 || M_64 > INT32_MAX || (M_64 % 256) != 0 ||
+            n_exp_64 <= 0 || n_exp_64 > ai4k::IDS_MAX_EXPERT || n_t_64 < 64 || n_t_64 > INT32_MAX) {
+        return false;
+    }
+    const int K        = (int) K_64;
+    const int M        = (int) M_64;
+    const int F        = M / 2;
+    const int n_expert = (int) n_exp_64;
+    const int ne11     = (int) ne11_64;
+    const int n_used   = (int) n_u_64;
+    const int n_tok    = (int) n_t_64;
+    if ((F % 128) != 0 || (F % 256) == 0 ||
+            glu->type != GGML_TYPE_F32 || !ggml_is_contiguous(glu) ||
+            glu->ne[0] != F || glu->ne[1] != n_used || glu->ne[2] != n_tok || glu->ne[3] != 1) {
+        return false;
+    }
+    if (ai4_mmvid_route(n_tok, n_used, n_expert, 4) || ai4_env_int("GGML_CUDA_AI4_ID_SHAPE", nullptr, 0) != 0) {
+        return false;
+    }
+    if (((uintptr_t) src0->data & 15) != 0 || ((uintptr_t) src1->data & 15) != 0 || ((uintptr_t) glu->data & 15) != 0) {
+        return false;
+    }
+    const int64_t n_pairs = (int64_t) n_used * n_tok;
+    const int64_t n_rows  = (int64_t) ne11 * n_tok;
+    if (n_pairs <= 0 || n_pairs > INT32_MAX || n_rows <= 0 || n_rows > INT32_MAX) {
+        return false;
+    }
+    const int bn = n_tok >= ai4_bn128_min() ? 128 : 64;
+    const int max_tiles = ai4k::ids_max_tiles(n_expert, n_pairs, bn, false);
+    if (max_tiles <= 0 || max_tiles > 65535) {
+        return false;
+    }
+
+    // Reserve the downstream prefill cache entry BEFORE touching any upstream one-shot activation cache.
+    int8_t * xq_out = nullptr;
+    float  * xs_out = nullptr;
+    if (!ggml_cuda_prefill_ai4_swiglu_epi_reserve(ctx, cgraph, last_idx, glu, xq_out, xs_out)) {
+        return false;
+    }
+
+    cudaStream_t stream = ctx.stream();
+    const int xsh_in = (K % 256 == 0) ? 1 : 0;
+    const int8_t * pre_q = nullptr;
+    const float  * pre_s = nullptr;
+    bool pre = xsh_in == 0 && ggml_cuda_ink_situq_take(ctx, gu, n_rows, K, &pre_q, &pre_s);
+    if (!pre && ctx.curr_stream_no == 0) {
+        pre = ggml_cuda_ink_ai4_preq_take(gu, src1->data, n_rows, K, xsh_in, &pre_q, &pre_s);
+    }
+    if (!pre && ctx.curr_stream_no == 0) {
+        pre = ggml_cuda_prefill_ai4_take(ctx, src1, n_rows, K, xsh_in, 0, pre_q, pre_s);
+    }
+    if (!pre) {
+        int8_t * fq = nullptr;
+        float  * fs = nullptr;
+        if (ai4_prep_lookup_fused(ctx, src1, src1->data, n_rows, K, xsh_in, AI4_PREP_PLAIN, fq, fs)) {
+            pre   = true;
+            pre_q = fq;
+            pre_s = fs;
+        }
+    }
+    ggml_cuda_pool_alloc<int8_t> q_buf(ctx.pool());
+    ggml_cuda_pool_alloc<float>  s_buf(ctx.pool());
+    if (!pre) {
+        q_buf.alloc((size_t) n_rows * K);
+        s_buf.alloc((size_t) n_rows * (K >> (7 + xsh_in)));
+        ai4_quantize_x((const float *) src1->data, n_rows, K, xsh_in, q_buf.get(), s_buf.get(), stream);
+    }
+    const int8_t * const xq = pre ? pre_q : q_buf.get();
+    const float  * const xs = pre ? pre_s : s_buf.get();
+
+    ggml_cuda_pool_alloc<int> routing(ctx.pool());
+    routing.alloc((size_t) ai4k::ids_helper_ints(n_expert, n_pairs, max_tiles));
+    ai4k::idmap idm = ai4k::launch_ids_helper(
+            ids->data, ids->nb[0], ids->nb[1], n_used, n_tok, ne11, n_expert, bn,
+            max_tiles, src0->nb[2], routing.get(), stream, nullptr, M, false, false);
+    static const bool tail_skip = ai4_env_int("GGML_CUDA_AI4_TAIL_SKIP", nullptr, 1) != 0;
+    idm.tail_skip = tail_skip;
+
+    const bool launched = ggml_cuda_ai4_swiglu_epi_launch(
+            ai4k::LAY_AIT4_U2, bn, xsh_in,
+            (const uint8_t *) src0->data, xq, xs,
+            (float *) glu->data, xq_out, xs_out,
+            M, K, idm, max_tiles,
+            ai4_id_skip_on(), ids->data, ids->nb[0], ids->nb[1],
+            n_used, n_tok, n_expert, stream);
+    GGML_ASSERT(launched);
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+#endif
 }
 
 // fork: each route owns one slab and chooses its weight format before reading either stack.
