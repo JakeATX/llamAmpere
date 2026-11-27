@@ -157,6 +157,28 @@ static const char * k_arch_defaults_json = R"ARCHJSON(
         "small": null
       },
       "best_note": "not frozen yet: take the 0.7 AI4 release gate config before the next Flash-Next release"
+    },
+    {
+      "name": "Qwen3.8 Flash-Next (qwen4exp files)",
+      "arch": ["qwen4exp"],
+      "ub": {"ladder": true, "ceiling_24g": 4096, "needs_ctx": false, "batch_24g": 0,
+             "why": "report-only row: the same values the engine uses with no row (ceiling 4096, needs_ctx off, -b by rule)"},
+      "lean_prompt": {"24g": "auto", "small": "auto", "why": "auto = the engine's free-MiB rule, as with no row"},
+      "kv": {"type_k": "sjkvarn4", "type_v": "sjkvarn4", "why": "AI4 ship config (as the qwen35moe Flash-Next row)"},
+      "spec": null,
+      "spec_note": "MTP head ships as a -md file: no automatic drafter yet",
+      "parallel": 0,
+      "env_on": [],
+      "apply_env": [],
+      "watch": [
+        {"env": "GGML_CUDA_AI4_ID_TOKEN_FIRST", "why": "BC-251: gate and up expert matmuls share one activation quantize (_VIEW, _WIDE extend it); exact, gate pending"},
+        {"env": "LLAMA_MOE_COPY_DENSE",         "why": "GS12: bridge short gaps in routed expert uploads with one dense copy; exact, gate pending"}
+      ],
+      "best": {
+        "24g": null,
+        "small": null
+      },
+      "best_note": "row added for the engaged report only (sets nothing): no gated best config yet"
     }
   ]
 }

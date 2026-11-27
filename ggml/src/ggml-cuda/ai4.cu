@@ -1358,6 +1358,72 @@ static void ai4_prep(ggml_backend_cuda_context & ctx, const ggml_tensor * key, c
     s = sa.get();
 }
 
+// [TOKFIRST-WIDE] ai4_prep (PLAIN layout, cacheable key) for preps past AI4_PREP_CACHE_BYTES and up to max_bytes: a hit
+// on this graph eval's entry, else the entry ai4_prep would take, grown to max_bytes when it is smaller than the prep.
+// Returns false (nothing changed, CUDA error cleared) when the grown buffer cannot be allocated: the caller quantizes as before.
+static bool ai4_prep_tf_wide(ggml_backend_cuda_context & ctx, const ggml_tensor * key, const float * X, int64_t N, int K, int xsh,
+                             size_t max_bytes, int8_t * & q, float * & s) {
+    const size_t ns     = (size_t) N*(K >> (7 + xsh));
+    const size_t q_off  = GGML_PAD(ns*sizeof(float), 256);
+    const size_t bytes  = q_off + (size_t) N*K;
+    const int    layout = xsh | AI4_PREP_PLAIN << 1;
+    auto & pc = ctx.ai_prep_cache;
+    ggml_backend_cuda_context::ai_prep_entry * e = nullptr;
+    for (auto & c : pc.entries) {
+        if (c.epoch == ctx.graph_epoch && c.src1 == key && c.data == key->data && c.n_rows == N && c.k == K &&
+                c.layout == layout && c.dev == ctx.device && c.ptr != nullptr && c.cap >= bytes) {
+            e = &c;
+            break;
+        }
+    }
+    if (e != nullptr) {
+        e->last_use = ++pc.tick;
+        ctx.fusion_stats.ai_prep_hits++;
+    } else {
+        e = &pc.entries[0];
+        for (auto & c : pc.entries) {
+            if (c.epoch != ctx.graph_epoch) {
+                e = &c;
+                break;
+            }
+            if (c.last_use < e->last_use) {
+                e = &c;
+            }
+        }
+        if (e->ptr == nullptr || e->dev != ctx.device || e->cap < bytes) {
+            const size_t alloc_sz = std::max(std::max(AI4_PREP_CACHE_BYTES, bytes), max_bytes);
+            char * nptr = nullptr;
+            if (ggml_cuda_device_malloc((void **) &nptr, alloc_sz, ctx.device) != cudaSuccess) {
+                (void) cudaGetLastError();
+                static std::atomic<bool> warned{false};
+                if (!warned.exchange(true)) {
+                    GGML_LOG_WARN("[TOKFIRST-WIDE] could not allocate %.1f MiB: wide preps quantize per matmul as before\n",
+                                  alloc_sz / 1048576.0);
+                }
+                return false;
+            }
+            if (e->ptr != nullptr) {
+                pc.retired.push_back({ e->ptr, e->cap, e->dev });
+            }
+            e->ptr = nptr;
+            e->cap = alloc_sz;
+            e->dev = ctx.device;
+        }
+        e->src1     = key;
+        e->data     = key->data;
+        e->epoch    = ctx.graph_epoch;
+        e->n_rows   = N;
+        e->k        = K;
+        e->layout   = layout;
+        e->last_use = ++pc.tick;
+        ai4_quantize_variant(AI4_PREP_PLAIN, X, N, K, xsh, (int8_t *) (e->ptr + q_off), (float *) e->ptr, ctx.stream());
+        ctx.fusion_stats.ai_prep_runs++;
+    }
+    s = (float *) e->ptr;
+    q = (int8_t *) (e->ptr + q_off);
+    return true;
+}
+
 // [PREFILL-GLUE] the prep variant ai4_mul_mat_fast picks (same policy); a wrong guess only means the cache is not taken
 int ggml_cuda_ai4_prefill_variant(const ggml_backend_cuda_context & ctx, ggml_type w_type, int M, int N, int K, bool is_id) {
     if (is_id || w_type == GGML_TYPE_AIT2P_U) {
@@ -2499,6 +2565,72 @@ void ggml_cuda_moe_distinct_stats_flush() {
     moe_distinct_print(st);
 }
 
+// [TOKFIRST] GGML_CUDA_AI4_ID_TOKEN_FIRST=1 (default off; unset or 0 = the code below is never reached). See the use in
+// ggml_cuda_mul_mat_id_ai4. The log line prints only when a second expert matmul took the shared activation (a launch
+// was saved): at the 1st, 64th, 4,096th, ... take of the process, so a muted first take (memory-fit pass) is not the
+// only one. Counts are graph builds / captures, not CUDA graph replays.
+static bool ai4_id_token_first() {
+    static const bool v = ai4_env_int("GGML_CUDA_AI4_ID_TOKEN_FIRST", nullptr, 0) != 0;
+    return v;
+}
+
+// [TOKFIRST-VIEW] GGML_CUDA_AI4_ID_TOKEN_FIRST_VIEW=1 (default off, only with the flag above): the shared activation is
+// keyed on the parent of a zero-offset contiguous RESHAPE / VIEW of the same size (the [K, n_tok] -> [K, 1, n_tok] view a
+// MUL_MAT_ID reads), so expert matmuls reading different views of one tensor, and a plain AI+ matmul of the parent at the
+// same rows and layout, take one quantize. Same floats, same quantize call.
+static const ggml_tensor * ai4_id_token_first_key(const ggml_tensor * src1) {
+    static const bool v = ai4_env_int("GGML_CUDA_AI4_ID_TOKEN_FIRST_VIEW", nullptr, 0) != 0;
+    const ggml_tensor * p = src1->src[0];
+    const bool alias = v && (src1->op == GGML_OP_RESHAPE || src1->op == GGML_OP_VIEW) && p != nullptr && p->data == src1->data &&
+                       ggml_nelements(p) == ggml_nelements(src1) && ggml_is_contiguous(src1) && ggml_is_contiguous(p);
+    return alias ? p : src1;
+}
+
+// [TOKFIRST-WIDE] GGML_CUDA_AI4_ID_TOKEN_FIRST_WIDE=1 (default off, only with GGML_CUDA_AI4_ID_TOKEN_FIRST=1): past the
+// 256 KiB prep entry (prefill widths) the shared activation goes into a grown prep-cache entry instead of each matmul
+// quantizing it again. Bound: GGML_CUDA_AI4_ID_TOKEN_FIRST_WIDE_MIB (default 16, clamped to 1..256) per entry: a prep is
+// rows x (K + K/32 B of scales), so 16 MiB holds ub 4096 at K 2560 (10.16 MiB) and ub 2048 up to K 7680. An entry that grows
+// is allocated at that bound at once (the old buffer is retired: a captured graph may still read it), so at most 3 grown
+// entries + 3 retired 256 KiB buffers per device. A failed allocation falls back to the old path. Returns 0 when off.
+static size_t ai4_id_token_first_wide_bytes() {
+    static const size_t v = ai4_env_int("GGML_CUDA_AI4_ID_TOKEN_FIRST_WIDE", nullptr, 0) != 0 ?
+        (size_t) std::min(256, std::max(1, ai4_env_int("GGML_CUDA_AI4_ID_TOKEN_FIRST_WIDE_MIB", nullptr, 16))) << 20 : 0;
+    return v;
+}
+
+// [TOKFIRST-VIEW] / [TOKFIRST-WIDE] engage proof, one counter per extension. A line prints when the extension saved a
+// quantize launch, at the 1st, 2nd, 4th, 8th, ... save (powers of two, so a take muted by the fit pass is never the only
+// line). VIEW saves only: a hit through the parent key on an entry another tensor wrote (the base rule would have missed).
+// WIDE: a hit on a prep past 256 KiB (the base rule quantizes those per matmul); the rows printed are the batch.
+// WIDE SKIP prints once when a prep is past the bound (size the bound to the ubatch).
+static void ai4_id_token_first_ext_note(const char * tag, int64_t n_rows, int K, size_t bytes) {
+    static std::atomic<uint64_t> n_view{0}, n_wide{0};
+    const bool view = tag[0] == 'V';
+    const uint64_t n = ++(view ? n_view : n_wide);
+    if ((n & (n - 1)) == 0) {
+        GGML_LOG_INFO("[TOKFIRST-%s] ENGAGED: %llu quantize launches saved (last: %lld rows, K %d, %.2f MiB)\n", tag,
+                      (unsigned long long) n, (long long) n_rows, K, bytes / 1048576.0);
+    }
+}
+
+// last tensor that quantized into each prep entry under token-first (per device, entry index; epoch = when)
+static const ggml_tensor * ai4_tf_writer[GGML_CUDA_MAX_DEVICES][3];
+static uint64_t            ai4_tf_writer_epoch[GGML_CUDA_MAX_DEVICES][3];
+
+static void ai4_id_token_first_note(bool shared, int64_t n_rows, int K) {
+    static std::atomic<uint64_t> n_first{0}, n_shared{0};
+    if (!shared) {
+        n_first++;
+        return;
+    }
+    const uint64_t n = ++n_shared;
+    if (n == 1 || n == 64 || n == 4096 || n == 262144 || n == 16777216) {
+        GGML_LOG_INFO("[TOKFIRST] ENGAGED: expert matmul took a shared token activation: %llu shared, %llu quantized "
+                      "(last: %lld rows, K %d)\n", (unsigned long long) n, (unsigned long long) n_first.load(),
+                      (long long) n_rows, K);
+    }
+}
+
 // MUL_MAT_ID: src0 [K, M, n_expert] AI+ unit expert stack, src1 [K, ne11 (1 or n_used), n_tok] f32, ids [n_used, n_tok],
 // dst [M, n_used, n_tok]. Fast path: all src1 rows quantized once, one routing CTA (ai4k::ids_helper) builds the per-expert
 // token lists on the device (no host sync, graph-capturable), then mmv-ID (n_tok <= 8) or GEMM-ID over (active expert, token
@@ -2611,6 +2743,59 @@ void ggml_cuda_mul_mat_id_ai4(ggml_backend_cuda_context & ctx, const ggml_tensor
     }
     ggml_cuda_pool_alloc<int8_t> q_buf(ctx.pool());
     ggml_cuda_pool_alloc<float>  s_buf(ctx.pool());
+    // [TOKFIRST] opt-in GGML_CUDA_AI4_ID_TOKEN_FIRST=1 (default off): the activation is quantized per token before any
+    // routing, so the expert matmuls that read one activation tensor (separate gate and up stacks) can share one quantize.
+    // The first of them writes it into the [KAIFUSE R1] prep cache keyed on src1; the next takes it and launches nothing.
+    // Same ai4_quantize_x call on the same floats, so the kernels read the same bytes. Only where the cache holds it
+    // (main stream, <= 256 KiB: decode and verify widths); anything else quantizes below as before.
+    const size_t tf_bytes = GGML_PAD((size_t) n_rows*(K >> (7 + xsh))*sizeof(float), 256) + (size_t) n_rows*K;
+    if (!pre && !fused && ai4_id_token_first() && ai4_prep_cache_on() && !ctx.scratch_borrowed && ctx.curr_stream_no == 0 &&
+            src1->data != nullptr && (tf_bytes <= AI4_PREP_CACHE_BYTES || tf_bytes <= ai4_id_token_first_wide_bytes())) {
+        int8_t * tq = nullptr;
+        float  * ts = nullptr;
+        const int64_t hits0 = ctx.fusion_stats.ai_prep_hits;
+        const ggml_tensor * tf_key = ai4_id_token_first_key(src1); // src1 unless [TOKFIRST-VIEW]
+        const bool wide = tf_bytes > AI4_PREP_CACHE_BYTES;
+        bool ok = true;
+        if (!wide) {
+            ai4_prep(ctx, tf_key, (const float *) src1->data, n_rows, K, xsh, AI4_PREP_PLAIN, q_buf, s_buf, tq, ts);
+        } else {
+            ok = ai4_prep_tf_wide(ctx, tf_key, (const float *) src1->data, n_rows, K, xsh, ai4_id_token_first_wide_bytes(), tq, ts);
+        }
+        if (ok) {
+            const bool shared = ctx.fusion_stats.ai_prep_hits != hits0;
+            ai4_id_token_first_note(shared, n_rows, K);
+            int ie = -1;   // the entry the prep sits in (always one: both calls above use the cache for these keys)
+            for (int i = 0; i < 3; ++i) {
+                if (ctx.ai_prep_cache.entries[i].ptr == (char *) ts) {
+                    ie = i;
+                }
+            }
+            if (ie >= 0 && ctx.device >= 0 && ctx.device < GGML_CUDA_MAX_DEVICES) {
+                const ggml_tensor * & w  = ai4_tf_writer[ctx.device][ie];
+                uint64_t            & we = ai4_tf_writer_epoch[ctx.device][ie];
+                if (!shared) {
+                    w  = src1;
+                    we = ctx.graph_epoch;
+                } else if (tf_key != src1 && !(w == src1 && we == ctx.graph_epoch)) {
+                    ai4_id_token_first_ext_note("VIEW", n_rows, K, tf_bytes);
+                }
+            }
+            if (shared && wide) {
+                ai4_id_token_first_ext_note("WIDE", n_rows, K, tf_bytes);
+            }
+            pre   = true;
+            pre_q = tq;
+            pre_s = ts;
+        }
+    } else if (!pre && !fused && ai4_id_token_first() && tf_bytes > AI4_PREP_CACHE_BYTES && ai4_id_token_first_wide_bytes() > 0) {
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true)) {
+            GGML_LOG_INFO("[TOKFIRST-WIDE] SKIP: %lld rows at K %d need %.2f MiB > GGML_CUDA_AI4_ID_TOKEN_FIRST_WIDE_MIB %zu "
+                          "(this and larger batches quantize per matmul)\n", (long long) n_rows, K, tf_bytes / 1048576.0,
+                          ai4_id_token_first_wide_bytes() >> 20);
+        }
+    }
     if (!pre) {
         q_buf.alloc((size_t) n_rows*K);
         s_buf.alloc((size_t) n_rows*(K >> (7 + xsh)));

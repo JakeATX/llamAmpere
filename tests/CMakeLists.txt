@@ -213,6 +213,7 @@ llama_build_and_test(test-head2.cpp) # [HEAD2] CPU reference of the exact two-st
 llama_build_and_test(test-head-tiers.cpp) # [HEADTIERS] tiered output head == single head on CPU (pure, no model)
 llama_build_and_test(test-moe-cache-policy.cpp) # [INKCACHEUX] expert-cache controls, heat file, miss split fit (pure, no model)
 llama_build_and_test(test-moe-kvtail.cpp) # [ING-S1] LLAMA_MOE_KVTAIL tail-slot accounting and give-back order (pure, no model)
+llama_build_and_test(test-moe-copy-dense.cpp) # [GS12] dense penalty table for expert copy coalescing: parser, run planner, byte equality (pure, no model)
 # prompt-cache state round trip over every KV / drafter / recurrent-state type (needs an MTP model: -m)
 llama_build(test-prompt-cache-types.cpp)
 

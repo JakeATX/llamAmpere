@@ -11198,6 +11198,40 @@ struct test_mul_mat_id_ai4 : public test_mul_mat_id {
     }
 };
 
+// [TOKFIRST] separate gate and up expert stacks that read one activation tensor (the [K, 1, n] reshape a MoE layer
+// without a merged gate_up builds). Run unset and with GGML_CUDA_AI4_ID_TOKEN_FIRST=1: the second matmul then takes
+// the first one's quantized activation; the "[TOKFIRST] ENGAGED" line prints when it did.
+struct test_mul_mat_id_ai4_pair : public test_mul_mat_id_ai4 {
+    test_mul_mat_id_ai4_pair(ggml_type type_a, int n_mats, int n_used, int64_t m, int64_t n, int64_t k, int skip = 0)
+        : test_mul_mat_id_ai4(type_a, n_mats, n_used, true, m, n, k, false, false, skip) {}
+
+    std::string vars() override { return test_mul_mat_id_ai4::vars() + ",pair=1"; }
+    std::string op_desc(ggml_tensor *) override { return "MUL_MAT_ID_AI4_PAIR"; }
+    bool run_whole_graph() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * up   = ggml_new_tensor_3d(ctx, type_a, k, m, n_mats);
+        ggml_tensor * gate = ggml_new_tensor_3d(ctx, type_a, k, m, n_mats);
+        ggml_set_name(up, "up");
+        ggml_set_name(gate, "gate");
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_mats, n);
+        ggml_set_name(ids, "ids");
+        if (n_used != n_mats) {
+            ids = ggml_view_2d(ctx, ids, n_used, n, ids->nb[1], 0);
+            ggml_set_name(ids, "view_of_ids");
+        }
+        ggml_tensor * x  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_set_name(x, "x");
+        ggml_tensor * x3 = ggml_reshape_3d(ctx, x, k, 1, n);
+        ggml_tensor * out_up   = ggml_mul_mat_id(ctx, up, x3, ids);
+        ggml_tensor * out_gate = ggml_mul_mat_id(ctx, gate, x3, ids);
+        // up - 0.5*gate: a swapped or stale activation in either product shows in the sum
+        ggml_tensor * out = ggml_sub(ctx, out_up, ggml_scale(ctx, out_gate, 0.5f));
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 struct test_mul_mat_id_cpu_grouped : public test_mul_mat_id {
     using test_mul_mat_id::test_mul_mat_id;
 
@@ -21150,6 +21184,23 @@ static void add_ink200_cases(std::vector<std::unique_ptr<test_case>> & cases) {
     }
 }
 
+// [TOKFIRST] gate + up over one activation at K 2048 (H256) and K 1152 (H128), 128 experts top 8 (512 top 10 at 1 and 8
+// rows): decode / verify widths 1-64 sit inside the prep cache; 160 rows at K 2048 is past it (both products quantize).
+static void add_tokfirst_cases(std::vector<std::unique_ptr<test_case>> & cases) {
+    for (ggml_type t : {GGML_TYPE_AIT4_U, GGML_TYPE_AIT3_U, GGML_TYPE_AIT2_U}) {
+        for (int n : {1, 2, 3, 5, 8, 16, 64, 160}) {
+            cases.emplace_back(new test_mul_mat_id_ai4_pair(t, 128, 8, 768, n, 2048));
+            cases.emplace_back(new test_mul_mat_id_ai4_pair(t, 128, 8, 2304, n, 1152));
+            if (n <= 8) {
+                cases.emplace_back(new test_mul_mat_id_ai4_pair(t, 128, 8, 768, n, 2048, 1));
+            }
+            if (n == 1 || n == 8) {
+                cases.emplace_back(new test_mul_mat_id_ai4_pair(t, 512, 10, 768, n, 2048));
+            }
+        }
+    }
+}
+
 static void add_ai23_cases(std::vector<std::unique_ptr<test_case>> & cases) {
     const ggml_type UT[] = { GGML_TYPE_AIT2_U, GGML_TYPE_AIT3_U };
     for (const ggml_type t : UT) {
@@ -23478,6 +23529,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     add_ai23_cases(test_cases);
     add_ink200_cases(test_cases);
+    add_tokfirst_cases(test_cases);
     add_ai_bank_cases(test_cases);
     add_ait2pu_cases(test_cases);
     add_ait2pu_cases(test_cases, GGML_TYPE_AIT2_U2);

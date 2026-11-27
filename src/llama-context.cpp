@@ -37,6 +37,7 @@
 #include "llama-ink-stream.h"
 #include "llama-ink-headloan.h"
 #include "llama-ink-host.h"
+#include "llama-moe-copy-dense.h"
 #include "llama-b1.h"
 #include "llama-ple-prefetch.h"
 #include "llama-ext.h"
@@ -11924,6 +11925,9 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         st.ids = ids;
     }
 
+    const llama_moe_copy_dense_table & dense = llama_moe_copy_dense_get();
+    const size_t dense_gap = dense.on ? dense.gap_bytes[llama_ink_host_pinned(src->data, ggml_nbytes(src)) ? 1 : 0] : 0;
+
     // group consecutive experts and copy them together
     for (int64_t first = 0; first < n_expert; ) {
         if (!st.used[first]) {
@@ -11933,6 +11937,29 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         int64_t last = first;
         while (last + 1 < n_expert && st.used[last + 1]) {
             last++;
+        }
+        // fork (GS12, LLAMA_MOE_COPY_DENSE=1, default off): also carry short gaps of unused experts so two runs go up as
+        // one copy (llama-moe-copy-dense.h). A gap expert the MoE cache holds is copied on the device like a used one.
+        if (dense_gap > 0) {
+            const llama_moe_copy_dense_run run = llama_moe_copy_dense_extend(st.used, n_expert, first, expert_size, dense_gap);
+            GGML_ASSERT(run.last >= last && run.last < n_expert && st.used[run.last]);
+            last = run.last;
+            if (run.n_gaps > 0) {
+                static std::atomic<uint64_t> n_gaps{0}, n_bytes{0};
+                const uint64_t b  = n_bytes.fetch_add((uint64_t) run.gap_experts*expert_size) + (uint64_t) run.gap_experts*expert_size;
+                const uint64_t g1 = n_gaps.fetch_add((uint64_t) run.n_gaps) + (uint64_t) run.n_gaps;
+                const uint64_t g0 = g1 - (uint64_t) run.n_gaps;
+                // only when a gap was bridged: at the 1st, 64th, 4,096th, ... gap of the process
+                for (uint64_t mark = 1; mark != 0 && mark <= g1; mark <<= 6) {
+                    if (mark > g0) {
+                        LLAMA_LOG_INFO("%s: [COPYDENSE] ENGAGED: %llu gaps of unused experts bridged (%llu copies saved), "
+                                "%.1f MiB of gap bytes uploaded; table %zu / %zu KiB (pageable / page-locked)\n", __func__,
+                                (unsigned long long) g1, (unsigned long long) g1, b/1048576.0,
+                                dense.gap_bytes[0] >> 10, dense.gap_bytes[1] >> 10);
+                        break;
+                    }
+                }
+            }
         }
 
         // the experts in the MoE cache are copied from device memory, the others are uploaded

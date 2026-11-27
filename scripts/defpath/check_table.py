@@ -54,6 +54,12 @@ def classify(window):
 def reader_defaults(root, name, texts, helpers):
     """code default per reader site of `name`: list of (file:line, ON|OFF|UNKNOWN)"""
     out = []
+    helpers3 = set()
+    for lines in texts.values():
+        src = '\n'.join(lines)
+        for m in re.finditer(r'static\s+int\s+(\w+)\s*\(\s*const char\s*\*\s*(\w+)\s*,[^)]*,\s*int\s+(\w+)\s*\)\s*\{(.*?)\n\}', src, re.S):
+            if re.search(r'getenv\(' + m.group(2) + r'\)', m.group(4)) and re.search(r'\?\s*atoi\(\w+\)\s*:\s*' + m.group(3) + r'\b', m.group(4)):
+                helpers3.add(m.group(1))
     for p, lines in texts.items():
         if p.name == 'arch-defaults.cpp': continue
         for i, l in enumerate(lines):
@@ -66,8 +72,14 @@ def reader_defaults(root, name, texts, helpers):
                 cls = classify(re.sub(r'(std::)?getenv\("' + re.escape(name) + r'"\)', 'X', win))
             else:
                 h = re.search(r'\b(\w+)\("' + re.escape(name) + r'"\)', l)
-                if not h or h.group(1) not in helpers: continue
-                cls = helpers[h.group(1)]
+                h3 = re.search(r'\b(\w+)\("' + re.escape(name) + r'"\s*,\s*[^,()]*,\s*(-?\d+)\s*\)', l)
+                if h and h.group(1) in helpers:
+                    cls = helpers[h.group(1)]
+                elif h3 and h3.group(1) in helpers3:
+                    # env-int helper (name, unused, def): unset returns def
+                    cls = 'ON' if int(h3.group(2)) != 0 else 'OFF'
+                else:
+                    continue
             out.append((f'{p.relative_to(root)}:{i + 1}', cls or 'UNKNOWN'))
     return out
 
