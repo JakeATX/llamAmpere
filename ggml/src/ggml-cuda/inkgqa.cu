@@ -17,6 +17,7 @@
 // B b0 (k 2tq.., n gr), b1 (k 2tq+8.., n gr); C c0,c1 (gr, 2tq..), c2,c3 (gr+8, 2tq..).
 
 #include "inkgqa.cuh"
+#include "wstable-winattn.cuh"
 #include "inkrel-bias.cuh"
 #include "ggml-inkrel.h"
 
@@ -742,6 +743,9 @@ static void gq_fill_qkv(gq_params & p, const ggml_tensor * dst) {
 }
 
 static bool gq_inkrel_check(const int device, const ggml_tensor * dst) {
+    if (ggml_cuda_wstable_winattn_block_factor(dst)) {
+        return false;
+    }
     if (!ggml_flash_attn_ext_is_inkrel(dst) || !gq_device_ok(device) || !gq_check_qkv(dst) ||
             dst->src[3]->type != GGML_TYPE_F16) {
         return false;

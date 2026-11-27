@@ -5,6 +5,7 @@
 #include "fattn-mma-sjkvarn.cuh"
 #include "fattn-sjkvarn-rot.cuh"
 #include "fattn-sjkvarn-v16.cuh"
+#include "fattn-sjkvarn-v78.cuh"
 #include "fattn-sjkvarn-w8.cuh"
 #include "fattn-mma-turbo-d128-tq5t4.cuh"
 #include "fattn-sjkvarn-verify.cuh"
@@ -19,6 +20,8 @@
 #include "inkfa.cuh"
 #include "inkgqa.cuh"
 #include "inksjd128.cuh"
+#include "wstable-winattn.cuh"
+#include "wstable-farattn.cuh"
 
 #include <algorithm>
 #include <cstdlib>
@@ -4744,7 +4747,8 @@ static bool ggml_cuda_fattn_sj_kvarn_rot_in_kernel(ggml_backend_cuda_context & c
     GGML_UNUSED(ctx);
     // 4/4: the single-pass V16 / W8 compact kernels (GGML_SJKVARN_V16 / GGML_SJKVARN_W8) rotate in-kernel too, as do
     // the opt-in direct verify / PV16 stream paths (GGML_SJKVARN_DIRECT_VERIFY / GGML_SJKVARN_STREAM_PV16)
-    if (ggml_cuda_flash_attn_ext_sj_kvarn_v16_supported(dst) || ggml_cuda_flash_attn_ext_sj_kvarn_w8_supported(dst) ||
+    if (ggml_cuda_flash_attn_ext_sj_kvarn_v16_supported(dst) || ggml_cuda_flash_attn_ext_sj_kvarn_v78_supported(dst) ||
+        ggml_cuda_flash_attn_ext_sj_kvarn_w8_supported(dst) ||
         ggml_cuda_flash_attn_ext_sj_kvarn_direct_verify_applies(dst) ||
         ggml_cuda_flash_attn_ext_sj_kvarn_stream_pv16_applies(dst)) {
         return true;
@@ -5125,6 +5129,9 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     ggml_cuda_set_device(ctx.device);
     // fork (INKATTN): relative bias table + gate inside the node (ggml-inkrel.h): no other route reads them
     if (ggml_flash_attn_ext_is_inkrel(dst)) {
+        if (ggml_cuda_wstable_winattn_try(ctx, dst)) {
+            return;
+        }
         // [INKGQA] GQA-group prefill (inkgqa.cu): the INKREL factor form, and table nodes under GGML_CUDA_INKGQA_SWA=1
         if (ggml_cuda_inkgqa_inkrel_try(ctx, dst)) {
             return;
@@ -5216,8 +5223,15 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             ggml_cuda_flash_attn_ext_sj_kvarn_v16(ctx, dst);
             return;
         }
+        if (ggml_cuda_flash_attn_ext_sj_kvarn_v78_supported(dst)) {
+            ggml_cuda_flash_attn_ext_sj_kvarn_v78(ctx, dst);
+            return;
+        }
         if (ggml_cuda_flash_attn_ext_sj_kvarn_w8_supported(dst)) {
             ggml_cuda_flash_attn_ext_sj_kvarn_w8(ctx, dst);
+            return;
+        }
+        if (ggml_cuda_wstable_farattn_try(ctx, dst)) {
             return;
         }
         if (ggml_cuda_fattn_sj_kvarn_rowsplit(dst)) {
@@ -5225,6 +5239,10 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             return;
         }
         ggml_cuda_flash_attn_ext_mma_sj_kvarn_switch_ncols2<256, 256>(ctx, dst);
+        return;
+    }
+
+    if (ggml_cuda_wstable_winattn_try(ctx, dst)) {
         return;
     }
 
