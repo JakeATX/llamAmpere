@@ -1932,9 +1932,15 @@ ggml_tensor * llama_model::create_derived_tensor(ggml_backend_buffer_type_t buft
     }
     ggml_tensor * t = ggml_new_tensor_2d(ctx.get(), type, ne0, ne1);
     ggml_set_name(t, name);
-    ggml_backend_buffer_ptr buf { ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft) };
+    // no_alloc (memory-fit dry run): a 0-size placeholder buffer like the loader's weights; memory_breakdown sizes the
+    // context from its tensors. The caller must not read or write the tensor.
+    ggml_backend_buffer_ptr buf { no_alloc() ? ggml_backend_buft_alloc_buffer(buft, /*size =*/ 0) :
+            ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft) };
     if (!buf) {
         throw std::runtime_error(format("unable to allocate the %s buffer for %s", ggml_backend_buft_name(buft), name));
+    }
+    if (no_alloc()) {
+        t->buffer = buf.get();
     }
     ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
     std::vector<ggml_backend_buffer_ptr> bufs;
@@ -1943,7 +1949,7 @@ ggml_tensor * llama_model::create_derived_tensor(ggml_backend_buffer_type_t buft
     return t;
 }
 
-static void llama_head2_prepare(ggml_tensor * output, const ggml_tensor * tok_embd, float softcap, int64_t n_vocab);
+static bool llama_head2_prepare(ggml_tensor * output, const ggml_tensor * tok_embd, float softcap, int64_t n_vocab);
 
 bool llama_model_base::load_tensors(llama_model_loader & ml) {
     const auto & split_mode   = params.split_mode;
@@ -2492,6 +2498,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     if (ml.no_alloc) {
+        load_head_hotword(-1); // HOTWORD-ROWS: placeholder tensors so the fit counts them (no-op when unset)
         return true;
     }
 
@@ -2557,7 +2564,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     register_moe_bank();
 
-    llama_head2_prepare(output, tok_embd, hparams.f_final_logit_softcapping, (int64_t) vocab.n_tokens());
+    const bool head2_on = llama_head2_prepare(output, tok_embd, hparams.f_final_logit_softcapping, (int64_t) vocab.n_tokens());
+    load_head_hotword(head2_on ? 1 : 0); // HOTWORD-ROWS (no-op when LLAMA_HEAD_HOTWORD is unset)
 
     return true;
 }
@@ -2569,11 +2577,12 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 // steps (top_k <= K - penalty_last_n with penalties on). LLAMA_HEAD2_TOPK=0: mass mode, rows whose softmax share after
 // the softcap can reach V e^-LLAMA_HEAD2_DELTA are exact, the rest get their upper bound (exact for any sampler at
 // temperature <= 1). Grammar and positive logit biases are not covered: leave the flag unset for them.
-static void llama_head2_prepare(ggml_tensor * output, const ggml_tensor * tok_embd, float softcap, int64_t n_vocab) {
+// returns true when the two-stage head is on (HOTWORD-ROWS refuses its hot rows then)
+static bool llama_head2_prepare(ggml_tensor * output, const ggml_tensor * tok_embd, float softcap, int64_t n_vocab) {
     const char * env = getenv("LLAMA_HEAD2");
     const int mode = env ? atoi(env) : 0;
     if (mode == 0) {
-        return;
+        return false;
     }
     const char * why = nullptr;
     if (mode != 1 && mode != 2) {
@@ -2596,7 +2605,7 @@ static void llama_head2_prepare(ggml_tensor * output, const ggml_tensor * tok_em
     }
     if (why != nullptr) {
         LLAMA_LOG_WARN("%s: LLAMA_HEAD2=%s ignored: %s\n", __func__, env, why);
-        return;
+        return false;
     }
     const auto env_f = [](const char * name, double def) {
         const char * v = getenv(name);
@@ -2608,7 +2617,9 @@ static void llama_head2_prepare(ggml_tensor * output, const ggml_tensor * tok_em
     const int   device = (int) env_f("LLAMA_HEAD2_DEVICE", 0);
     if (!fn(output, mode, device, top_k < 0 ? 0 : top_k, delta, cap)) {
         LLAMA_LOG_WARN("%s: LLAMA_HEAD2=%d: the CUDA backend refused %s; head2 off\n", __func__, mode, output->name);
+        return false;
     }
+    return true;
 }
 
 // read and check the prism.hadamard metadata, and record the folded weights (load_tensors_hadamard makes the tensors)

@@ -612,7 +612,9 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
     }
 
     // LM head
+    ggml_tensor * head_in = cur;
     cur = build_lora_mm(model.output, cur, model.output_s);
+    cur = build_head_hotword(cur, head_in); // HOTWORD-ROWS (LLAMA_HEAD_HOTWORD; unchanged when unset)
 
     cb(cur, "result_output", -1);
     res->t_logits = cur;

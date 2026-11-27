@@ -822,8 +822,10 @@ void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vec
             head = ggml_view_2d(ctx0, head, head->ne[0], n_rows, head->nb[1], 0);
         }
     }
+    ggml_tensor * head_in = cur;
     cur = build_lora_mm(head, cur);
     ggml_prec_set_acc(cur, GGML_PREC_F32);
+    cur = build_head_hotword(cur, head_in); // HOTWORD-ROWS (LLAMA_HEAD_HOTWORD; unchanged when unset)
 
     if (hparams.f_final_logit_softcapping != 0.0f) {
         const float cap = hparams.f_final_logit_softcapping;
