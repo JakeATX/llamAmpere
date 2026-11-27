@@ -1682,6 +1682,14 @@ bool llm_ink_tsplit_on() {
 bool llm_arch_supports_sm_tensor(const llm_arch & arch) {
     if ((arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) && llm_ink_tsplit_on()) {
         // the split rules are in llama_meta_device_get_split_state: attention replicated, routed experts split on the hidden axis
+        // R15: the meta backend's delayed reduce behind the expert SUM_ROWS is armed for Inkling only (it reads this variable)
+        if (getenv("GGML_META_DELAY_SUM_ROWS") == nullptr) {
+#ifdef _WIN32
+            _putenv_s("GGML_META_DELAY_SUM_ROWS", "1");
+#else
+            setenv("GGML_META_DELAY_SUM_ROWS", "1", 0);
+#endif
+        }
         return true;
     }
     switch (arch) {

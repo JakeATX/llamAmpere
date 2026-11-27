@@ -2550,7 +2550,9 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                 // [n_embd, n_tokens] on the wire instead of [n_embd, n_expert_used, n_tokens]. Flag-held because it
                 // changes the order of the cross-card sum for every MoE architecture (the prompt-width view/add tree
                 // below already does the same).
-                static const bool delay_sum_rows = [] { const char * e = getenv("LLAMA_INK_TSPLIT"); return e && atoi(e) != 0; }();
+                // INKTSPLIT R15: set by llama only for Inkling 2 under LLAMA_INK_TSPLIT=1 (llm_arch_supports_sm_tensor), so other MoE
+                // architectures keep the stock reduce order even with the lane flag set
+                static const bool delay_sum_rows = [] { const char * e = getenv("GGML_META_DELAY_SUM_ROWS"); return e && atoi(e) != 0; }();
                 if (delay_sum_rows && n_used == 1 && id + 3 < cgraph->n_nodes) {
                     const ggml_tensor * perm = cgraph->nodes[id+1];
                     const ggml_tensor * cont = cgraph->nodes[id+2];
