@@ -2877,6 +2877,21 @@ private:
             }
             SRV_INF("copy-first: %s (max span = %d)\n", params.speculative.copy_first > 0 ? "on" : "off",
                     params.speculative.copy_first);
+            // LLAMA_RTB_COPYCTL_WSTABLE (COPYFIX item 3, default off): with copy-first on, verify widths 9..64 (the
+            // copy rounds; drafter rounds are <= 8 rows) run as width-stable slices, so a copy verify gives the same
+            // logits as a drafter-width one. 1 = all bits (63), any other number = the GGML_CUDA_WSTABLE mask. A set
+            // GGML_CUDA_WSTABLE wins. The mask is read at the first CUDA op, after this point.
+            const char * ws = std::getenv("LLAMA_RTB_COPYCTL_WSTABLE");
+            if (params.speculative.copy_first > 0 && ws != nullptr && ws[0] != '\0' && std::strcmp(ws, "0") != 0) {
+                const char * cur = std::getenv("GGML_CUDA_WSTABLE");
+                if (cur == nullptr || cur[0] == '\0') {
+                    const std::string mask = std::strcmp(ws, "1") == 0 ? std::string("63") : std::string(ws);
+                    common_set_env("GGML_CUDA_WSTABLE", mask);
+                    SRV_INF("copy-first: width-stable verify on (GGML_CUDA_WSTABLE=%s)\n", mask.c_str());
+                } else {
+                    SRV_INF("copy-first: GGML_CUDA_WSTABLE=%s already set, LLAMA_RTB_COPYCTL_WSTABLE ignored\n", cur);
+                }
+            }
         }
         // UZU-1T (LLAMA_SPEC_TREE=P): P extra verify paths per round from the drafter's per-depth candidates. v1: one
         // slot with a block drafter (-md, the Inkling DSpark markov head; other drafters keep the chain every round),
