@@ -6199,12 +6199,13 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
 // [HCFUSED] Flash-Next hyper-connection mix, fused (DSV4_HC_DOWN + DSV4_HC_UP) or the unfused qwen4exp graph, chained
 // over n_layers mixes (each followed by the identity-comb hc_post the model runs) so perf runs see a layer-like stream.
 struct test_dsv4_hc_fused : public test_case {
-    const int64_t n_embd;
-    const int64_t R;
-    const int64_t n_tokens;
-    const bool    inject;
-    const bool    fused;
-    const int     n_layers;
+    const int64_t   n_embd;
+    const int64_t   R;
+    const int64_t   n_tokens;
+    const bool      inject;
+    const bool      fused;
+    const int       n_layers;
+    const ggml_type w_type;
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -6212,7 +6213,8 @@ struct test_dsv4_hc_fused : public test_case {
     }
 
     std::string vars() override {
-        return VARS_TO_STR6(n_embd, R, n_tokens, inject, fused, n_layers);
+        return VARS_TO_STR6(n_embd, R, n_tokens, inject, fused, n_layers) +
+            (w_type == GGML_TYPE_BF16 ? "" : "," + VAR_TO_STR(w_type));
     }
 
     size_t max_tensors() override { return std::max<size_t>(128, 32*n_layers + 16); }
@@ -6231,8 +6233,8 @@ struct test_dsv4_hc_fused : public test_case {
     double max_nmse_err() override { return fused ? 1e-7 : 5e-4; }
 
     test_dsv4_hc_fused(int64_t n_embd = 2560, int64_t R = 320, int64_t n_tokens = 5, bool inject = true,
-                       bool fused = true, int n_layers = 1)
-        : n_embd(n_embd), R(R), n_tokens(n_tokens), inject(inject), fused(fused), n_layers(n_layers) {}
+                       bool fused = true, int n_layers = 1, ggml_type w_type = GGML_TYPE_BF16)
+        : n_embd(n_embd), R(R), n_tokens(n_tokens), inject(inject), fused(fused), n_layers(n_layers), w_type(w_type) {}
 
     void initialize_tensors(ggml_context * ctx) override {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
@@ -6259,10 +6261,10 @@ struct test_dsv4_hc_fused : public test_case {
 
         ggml_tensor * cur = nullptr;
         for (int l = 0; l < n_layers; ++l) {
-            ggml_tensor * w_norm   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,  n_embd, hc);
-            ggml_tensor * w_down   = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, hc_dim, R);
-            ggml_tensor * w_up     = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, R, hc_dim);
-            ggml_tensor * w_inject = inject ? ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, hc_dim, hc) : nullptr;
+            ggml_tensor * w_norm   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, hc);
+            ggml_tensor * w_down   = ggml_new_tensor_2d(ctx, w_type, hc_dim, R);
+            ggml_tensor * w_up     = ggml_new_tensor_2d(ctx, w_type, R, hc_dim);
+            ggml_tensor * w_inject = inject ? ggml_new_tensor_2d(ctx, w_type, hc_dim, hc) : nullptr;
             ggml_format_name(w_norm, "w_norm%d", l);
             ggml_format_name(w_down, "w_down%d", l);
             ggml_format_name(w_up,   "w_up%d",   l);
@@ -6342,6 +6344,275 @@ struct test_dsv4_hc_alignment : public test_dsv4_hc_fused {
         ggml_tensor * wu = weight(R, 4*n_embd, 2);
         ggml_set_name(wu, "w_up");
         return ggml_dsv4_hc_up(ctx, x, wn, down, wu, 0.25f);
+    }
+};
+
+// Q8_0 block-offset alignment checks (block_q8_0 is 34 bytes; offsets 1, 2, 4, 8 blocks hit 2, 4, 8, 0 mod 16).
+struct test_dsv4_hc_q8_alignment : public test_dsv4_hc_fused {
+    const int weight_input;
+    const int block_offset;
+
+    test_dsv4_hc_q8_alignment(int weight_input, int block_offset)
+        : test_dsv4_hc_fused(512, 64, 1, true, true, 1, GGML_TYPE_Q8_0),
+          weight_input(weight_input), block_offset(block_offset) {}
+
+    std::string op_desc(ggml_tensor *) override { return "HC_Q8_ALIGNMENT"; }
+    std::string vars() override { return VARS_TO_STR2(weight_input, block_offset); }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto weight = [&](int64_t cols, int64_t rows, int input) {
+            if (weight_input != input) {
+                return ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, cols, rows);
+            }
+            const int64_t blck   = ggml_blck_size(GGML_TYPE_Q8_0);
+            const size_t  bsz    = ggml_type_size(GGML_TYPE_Q8_0);
+            const size_t  rbytes = ggml_row_size(GGML_TYPE_Q8_0, cols);
+            ggml_tensor * base   = ggml_new_tensor_1d(ctx, GGML_TYPE_Q8_0, cols*rows + block_offset*blck);
+            return ggml_view_2d(ctx, base, cols, rows, rbytes, (size_t) block_offset*bsz);
+        };
+        ggml_tensor * x  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, 4, 1);
+        ggml_tensor * wn = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, 4);
+        ggml_tensor * wd = weight(4*n_embd, R, 0);
+        ggml_tensor * wi = weight(4*n_embd, 4, 1);
+        ggml_set_name(x,  "x");
+        ggml_set_name(wn, "w_norm");
+        ggml_set_name(wd, "w_down");
+        ggml_set_name(wi, "w_inject");
+        ggml_tensor * down = ggml_dsv4_hc_down(ctx, x, wn, wd, wi, 1e-6f, 0.25f, 0.25f);
+        if (weight_input != 2) {
+            return down;
+        }
+        ggml_tensor * wu = weight(R, 4*n_embd, 2);
+        ggml_set_name(wu, "w_up");
+        return ggml_dsv4_hc_up(ctx, x, wn, down, wu, 0.25f);
+    }
+};
+
+// Direct Q8_0 hc_down parity (checks act, inj, and r segments before hc_up).
+struct test_dsv4_hc_q8_down : public test_dsv4_hc_fused {
+    test_dsv4_hc_q8_down(int64_t n_embd, int64_t R, int64_t n_tokens, bool inject)
+        : test_dsv4_hc_fused(n_embd, R, n_tokens, inject, true, 1, GGML_TYPE_Q8_0) {}
+
+    std::string op_desc(ggml_tensor *) override { return "HC_Q8_DOWN"; }
+    std::string vars() override { return VARS_TO_STR4(n_embd, R, n_tokens, inject); }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32,  n_embd, 4, n_tokens);
+        ggml_tensor * wn = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,  n_embd, 4);
+        ggml_tensor * wd = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 4*n_embd, R);
+        ggml_tensor * wi = inject ? ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 4*n_embd, 4) : nullptr;
+        ggml_set_name(x,  "x");
+        ggml_set_name(wn, "w_norm");
+        ggml_set_name(wd, "w_down");
+        if (wi) {
+            ggml_set_name(wi, "w_inject");
+        }
+        return ggml_dsv4_hc_down(ctx, x, wn, wd, wi, 1e-6f, 0.25f, 0.25f);
+    }
+};
+
+// Same-input comparison of fused Q8_0 HC ops vs the unfused chain (both exact f32-act dequant and raw Q8_0 matmul).
+struct test_dsv4_hc_fused_vs_unfused : public test_case {
+    const int64_t   n_embd;
+    const int64_t   R;
+    const int64_t   n_tokens;
+    const bool      inject;
+    const ggml_type w_type;
+    const bool      exact_f32_act;
+
+    ggml_tensor * t_fused   = nullptr;
+    ggml_tensor * t_unfused = nullptr;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "DSV4_HC_FUSED_VS_UNFUSED";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR6(n_embd, R, n_tokens, inject, w_type, exact_f32_act);
+    }
+
+    bool run_whole_graph() override { return true; }
+    // CUDA mul_mat_f uses TF32 MMA for F32 weights at n_tokens >= 4; n_tokens <= 3 runs exact FP32 mmvf.
+    double max_nmse_err() override { return exact_f32_act ? (n_tokens <= 3 ? 1e-7 : 1e-5) : 5e-4; }
+
+    test_dsv4_hc_fused_vs_unfused(int64_t n_embd = 2560, int64_t R = 320, int64_t n_tokens = 5,
+                                  bool inject = true, ggml_type w_type = GGML_TYPE_Q8_0, bool exact_f32_act = true)
+        : n_embd(n_embd), R(R), n_tokens(n_tokens), inject(inject), w_type(w_type), exact_f32_act(exact_f32_act) {}
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            const std::string name = ggml_get_name(t);
+            if (name == "w_norm") {
+                init_tensor_uniform(t, 0.5f, 1.5f);
+            } else if (name == "w_down" || name == "w_inject") {
+                init_tensor_uniform(t, -0.02f, 0.02f);
+            } else if (name == "w_up") {
+                init_tensor_uniform(t, -0.1f, 0.1f);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+
+    bool verify_backend_result(ggml_backend_t backend) override {
+        GGML_UNUSED(backend);
+        if (t_fused == nullptr || t_unfused == nullptr) {
+            return false;
+        }
+        const std::vector<float> ff = tensor_to_float(t_fused);
+        const std::vector<float> fu = tensor_to_float(t_unfused);
+        if (ff.size() != fu.size()) {
+            return false;
+        }
+        for (size_t i = 0; i < ff.size(); ++i) {
+            if (!std::isfinite(ff[i]) || !std::isfinite(fu[i])) {
+                printf("[DSV4_HC_FUSED_VS_UNFUSED] non-finite at %zu (fused=%f unfused=%f) ", i, ff[i], fu[i]);
+                return false;
+            }
+        }
+        const double e   = nmse(ff.data(), fu.data(), ff.size());
+        const double tol = max_nmse_err();
+        if (e > tol) {
+            printf("[DSV4_HC_FUSED_VS_UNFUSED] fused vs unfused NMSE = %.9f > %.9f ", e, tol);
+            return false;
+        }
+        return true;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t hc     = 4;
+        const int64_t hc_dim = hc*n_embd;
+        const float   eps    = 1e-6f;
+
+        ggml_tensor * x        = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n_tokens);
+        ggml_tensor * w_norm   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, hc);
+        ggml_tensor * w_down   = ggml_new_tensor_2d(ctx, w_type, hc_dim, R);
+        ggml_tensor * w_up     = ggml_new_tensor_2d(ctx, w_type, R, hc_dim);
+        ggml_tensor * w_inject = inject ? ggml_new_tensor_2d(ctx, w_type, hc_dim, hc) : nullptr;
+        ggml_set_name(x,      "x");
+        ggml_set_name(w_norm, "w_norm");
+        ggml_set_name(w_down, "w_down");
+        ggml_set_name(w_up,   "w_up");
+        if (w_inject) {
+            ggml_set_name(w_inject, "w_inject");
+        }
+
+        ggml_tensor * dn      = ggml_dsv4_hc_down(ctx, x, w_norm, w_down, w_inject, eps, 1.0f/hc, 1.0f/hc);
+        ggml_tensor * mixed_f = ggml_dsv4_hc_up(ctx, x, w_norm, dn, w_up, 1.0f/hc);
+        ggml_tensor * out_f   = mixed_f;
+        if (inject) {
+            ggml_tensor * wf = ggml_view_2d(ctx, dn, hc, n_tokens, hc*sizeof(float), R*n_tokens*sizeof(float));
+            out_f = ggml_dsv4_hc_post(ctx, mixed_f, x, wf, nullptr);
+        }
+
+        auto to_f32 = [&](ggml_tensor * w) {
+            return ggml_cpy(ctx, w, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, w->ne[0], w->ne[1]));
+        };
+        ggml_tensor * wd_u = exact_f32_act ? to_f32(w_down) : w_down;
+        ggml_tensor * wu_u = exact_f32_act ? to_f32(w_up)   : w_up;
+        ggml_tensor * wi_u = (inject && exact_f32_act) ? to_f32(w_inject) : w_inject;
+
+        ggml_tensor * xn = ggml_mul(ctx, ggml_rms_norm(ctx, x, eps), w_norm);
+        xn = ggml_reshape_2d(ctx, xn, hc_dim, n_tokens);
+        ggml_tensor * mm_down = ggml_mul_mat(ctx, wd_u, xn);
+        if (exact_f32_act) {
+            ggml_prec_set_acc(mm_down, GGML_PREC_F32);
+        }
+        ggml_tensor * lo   = ggml_silu(ctx, ggml_scale(ctx, mm_down, 1.0f/hc));
+        ggml_tensor * gate = ggml_mul_mat(ctx, wu_u, lo);
+        if (exact_f32_act) {
+            ggml_prec_set_acc(gate, GGML_PREC_F32);
+        }
+        ggml_tensor * mixed_u = ggml_dsv4_hc_pre_gated(ctx,
+                ggml_reshape_3d(ctx, xn,   n_embd, hc, n_tokens),
+                ggml_reshape_3d(ctx, gate, n_embd, hc, n_tokens), 1.0f/hc);
+        ggml_tensor * out_u = mixed_u;
+        if (inject) {
+            ggml_tensor * mm_inj = ggml_mul_mat(ctx, wi_u, xn);
+            if (exact_f32_act) {
+                ggml_prec_set_acc(mm_inj, GGML_PREC_F32);
+            }
+            ggml_tensor * wu_inj = ggml_sigmoid(ctx, ggml_scale(ctx, mm_inj, 1.0f/hc));
+            wu_inj = ggml_scale(ctx, wu_inj, 2.0f);
+            out_u = ggml_dsv4_hc_post(ctx, mixed_u, x, wu_inj, nullptr);
+        }
+
+        ggml_set_output(out_f);
+        ggml_set_output(out_u);
+        t_fused   = out_f;
+        t_unfused = out_u;
+        ggml_tensor * f1 = ggml_reshape_1d(ctx, out_f, ggml_nelements(out_f));
+        ggml_tensor * u1 = ggml_reshape_1d(ctx, out_u, ggml_nelements(out_u));
+        return ggml_concat(ctx, f1, u1, 0);
+    }
+};
+
+// Opt-in GGML_CUDA_HC_UP_Q8=1|check path with Q8_0 HC weights: exercises hcf_up_gate_q8<T, 1>
+// (plain q8_1 via Q4_0 consumer) and hcf_up_gate_q8<T, 2> (IQ4_XS-swizzled q8_1 via IQ4_XS consumer).
+struct test_dsv4_hc_q8_up_q8 : public test_case {
+    const int64_t   n_embd;
+    const int64_t   R;
+    const int64_t   n_tokens;
+    const ggml_type consumer_type;
+
+    test_dsv4_hc_q8_up_q8(int64_t n_embd, int64_t R, int64_t n_tokens, ggml_type consumer_type)
+        : n_embd(n_embd), R(R), n_tokens(n_tokens), consumer_type(consumer_type) {}
+
+    std::string op_desc(ggml_tensor *) override { return "HC_Q8_UP_Q8"; }
+    std::string vars() override { return VARS_TO_STR4(n_embd, R, n_tokens, consumer_type); }
+    bool run_whole_graph() override { return true; }
+    int graph_replays() override { return 2; }
+    double max_nmse_err() override { return 5e-4; }
+
+    const char * required_fusion() override {
+        const char * up_q8 = getenv("GGML_CUDA_HC_UP_Q8");
+        const bool up_q8_on = up_q8 != nullptr && (strcmp(up_q8, "check") == 0 || atoi(up_q8) != 0);
+        const char * q8c = getenv("GGML_CUDA_Q8CACHE");
+        const bool q8c_off = q8c != nullptr && atoi(q8c) == 0;
+        return up_q8_on && !q8c_off ? "q8_cache_hits" : nullptr;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            const std::string name = ggml_get_name(t);
+            if (name == "w_norm") {
+                init_tensor_uniform(t, 0.5f, 1.5f);
+            } else if (name == "w_down" || name == "w_inject") {
+                init_tensor_uniform(t, -0.02f, 0.02f);
+            } else if (name == "w_up") {
+                init_tensor_uniform(t, -0.1f, 0.1f);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t hc     = 4;
+        const int64_t hc_dim = hc*n_embd;
+        // 24 rows (not a multiple of 16) keeps IQ4_XS on MMVQ + q8_cache across T=1..8 (bypasses IQ4XS_K4).
+        const int64_t n_out  = 24;
+        const float   eps    = 1e-6f;
+
+        ggml_tensor * x          = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n_tokens);
+        ggml_tensor * w_norm     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, hc);
+        ggml_tensor * w_down     = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, hc_dim, R);
+        ggml_tensor * w_up       = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, R, hc_dim);
+        ggml_tensor * w_inject   = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, hc_dim, hc);
+        ggml_tensor * w_consumer = ggml_new_tensor_2d(ctx, consumer_type, n_embd, n_out);
+        ggml_set_name(x,          "x");
+        ggml_set_name(w_norm,     "w_norm");
+        ggml_set_name(w_down,     "w_down");
+        ggml_set_name(w_up,       "w_up");
+        ggml_set_name(w_inject,   "w_inject");
+        ggml_set_name(w_consumer, "w_consumer");
+
+        ggml_tensor * dn    = ggml_dsv4_hc_down(ctx, x, w_norm, w_down, w_inject, eps, 1.0f/hc, 1.0f/hc);
+        ggml_tensor * mixed = ggml_dsv4_hc_up(ctx, x, w_norm, dn, w_up, 1.0f/hc);
+        ggml_tensor * out   = ggml_mul_mat(ctx, w_consumer, mixed);
+        ggml_set_name(out, "out");
+        return out;
     }
 };
 
@@ -21266,6 +21537,55 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int64_t nt : { 3, 5, 8 }) {
         test_cases.emplace_back(new test_dsv4_hc_fused(1024, 64, nt, true, true, 3));
     }
+    // [HCFUSED-Q8] Q8_0 fused decode ops across 1..8 tokens, [HCPD] chains, preload tail, alignment, and unfused parity
+    for (int64_t nt = 1; nt <= 8; ++nt) {
+        test_cases.emplace_back(new test_dsv4_hc_fused(2560, 320, nt, true,  true, 1, GGML_TYPE_Q8_0));
+        test_cases.emplace_back(new test_dsv4_hc_fused(2560, 320, nt, false, true, 1, GGML_TYPE_Q8_0));
+        test_cases.emplace_back(new test_dsv4_hc_fused(2560, 320, nt, true,  true, 2, GGML_TYPE_Q8_0));
+    }
+    test_cases.emplace_back(new test_dsv4_hc_fused(512,  64,  3, true,  true,  1, GGML_TYPE_Q8_0));
+    test_cases.emplace_back(new test_dsv4_hc_fused(512,  64,  3, true,  true,  2, GGML_TYPE_Q8_0));
+    test_cases.emplace_back(new test_dsv4_hc_fused(2560, 320, 5, true,  true,  3, GGML_TYPE_Q8_0));
+    test_cases.emplace_back(new test_dsv4_hc_fused(512,  64,  1, true,  false, 2, GGML_TYPE_Q8_0));
+    test_cases.emplace_back(new test_dsv4_hc_fused(2560, 320, 5, true,  false, 1, GGML_TYPE_Q8_0));
+    for (int64_t nt : { 1, 4, 5, 8 }) {
+        test_cases.emplace_back(new test_dsv4_hc_fused(512, 512, nt, true, true, 1, GGML_TYPE_Q8_0));
+    }
+    for (int64_t nt : { 3, 5, 7 }) {
+        test_cases.emplace_back(new test_dsv4_hc_fused(512, 192, nt, false, true, 2, GGML_TYPE_Q8_0));
+        test_cases.emplace_back(new test_dsv4_hc_fused(512, 192, nt, true,  true, 2, GGML_TYPE_Q8_0));
+    }
+    for (int64_t nt : { 1, 4, 8 }) {
+        test_cases.emplace_back(new test_dsv4_hc_fused(1024, 128, nt, true, true, 2, GGML_TYPE_Q8_0));
+    }
+    for (int64_t nt : { 1, 4, 5, 8 }) {
+        test_cases.emplace_back(new test_dsv4_hc_q8_down(2560, 320, nt, true));
+        test_cases.emplace_back(new test_dsv4_hc_q8_down(2560, 320, nt, false));
+    }
+    test_cases.emplace_back(new test_dsv4_hc_q8_down(512, 64,   3, true));
+    test_cases.emplace_back(new test_dsv4_hc_q8_down(512, 2049, 1, false));
+    test_cases.emplace_back(new test_dsv4_hc_q8_down(512, 2045, 2, true));
+    for (int weight_input : { 0, 1, 2 }) {
+        for (int block_offset : { 0, 1, 2, 4, 8 }) {
+            test_cases.emplace_back(new test_dsv4_hc_q8_alignment(weight_input, block_offset));
+        }
+    }
+    for (int64_t nt : { 1, 4, 5, 8 }) {
+        test_cases.emplace_back(new test_dsv4_hc_fused_vs_unfused(2560, 320, nt, true,  GGML_TYPE_Q8_0, true));
+        test_cases.emplace_back(new test_dsv4_hc_fused_vs_unfused(2560, 320, nt, false, GGML_TYPE_Q8_0, true));
+        test_cases.emplace_back(new test_dsv4_hc_fused_vs_unfused(2560, 320, nt, true,  GGML_TYPE_Q8_0, false));
+        test_cases.emplace_back(new test_dsv4_hc_fused_vs_unfused(2560, 320, nt, false, GGML_TYPE_Q8_0, false));
+    }
+    test_cases.emplace_back(new test_dsv4_hc_fused_vs_unfused(512, 64,  3, true, GGML_TYPE_Q8_0, true));
+    test_cases.emplace_back(new test_dsv4_hc_fused_vs_unfused(512, 512, 5, true, GGML_TYPE_Q8_0, true));
+    test_cases.emplace_back(new test_dsv4_hc_fused_vs_unfused(512, 64,  3, true, GGML_TYPE_Q8_0, false));
+    for (ggml_type ctype : { GGML_TYPE_Q4_0, GGML_TYPE_IQ4_XS }) {
+        for (int64_t nt = 1; nt <= 8; ++nt) {
+            test_cases.emplace_back(new test_dsv4_hc_q8_up_q8(2560, 320, nt, ctype));
+        }
+        test_cases.emplace_back(new test_dsv4_hc_q8_up_q8(512, 64,  3, ctype));
+        test_cases.emplace_back(new test_dsv4_hc_q8_up_q8(512, 512, 5, ctype));
+    }
     // [GDNGATES] Flash-Next linear-attention gates at every token count the kernel specializes, both graph orders
     for (int64_t nt = 1; nt <= 8; ++nt) {
         test_cases.emplace_back(new test_gdn_gates(2560, 48, nt, true));
@@ -27324,6 +27644,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_dsv4_hc_down_owner(2560, 320, nt, true));
         test_cases.emplace_back(new test_dsv4_hc_fused(2560, 320, nt, true, true,  16));
         test_cases.emplace_back(new test_dsv4_hc_fused(2560, 320, nt, true, false, 16));
+        test_cases.emplace_back(new test_dsv4_hc_fused(2560, 320, nt, true, true,  16, GGML_TYPE_Q8_0));
+        test_cases.emplace_back(new test_dsv4_hc_fused(2560, 320, nt, true, false, 16, GGML_TYPE_Q8_0));
     }
 
     // [GDNGATES] gates at verify widths (compare GGML_CUDA_GDN_GATES=0/1)
