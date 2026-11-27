@@ -339,7 +339,8 @@ static __global__ void ssm_conv_ring_f32(const ggml_cuda_conv_ring_args args, co
             v = x[n_keep + i] + v;
             v = epi_scale * v + epi_bias;
             if (epi_res != nullptr) {
-                v = epi_res[c + i * stride_y] + v; // the residual ADD(res, scaled) of the next graph node
+                // the residual ADD(res, scaled) of the next graph node; res has dst's layout (s = 0 when n_seqs == 1)
+                v = epi_res[(int64_t) s * (dst_nb2 / (int) sizeof(float)) + c + i * stride_y] + v;
             }
         }
         y[i * stride_y] = v;
@@ -563,10 +564,12 @@ bool ggml_cuda_op_ssm_conv_ring_epi(ggml_backend_cuda_context & ctx, ggml_tensor
     const int64_t nr  = src0->ne[1];
     const int64_t n_t = conv->ne[1];
     const int64_t n_s = conv->ne[2];
-    if (nc != 4 || n_s != 1 || n_t < 1 || n_t > GGML_CUDA_CONV_RING_MAX_T || src1->type != GGML_TYPE_F32 ||
+    // [CONVRING4U] n_s > 1 only with GGML_CUDA_CONV_RING_MU_EPI=1
+    if (nc != 4 || n_s < 1 || (n_s != 1 && !ggml_cuda_conv_ring_mu_epi_enabled()) || n_t < 1 ||
+            n_t > GGML_CUDA_CONV_RING_MAX_T || src1->type != GGML_TYPE_F32 ||
             src1->nb[0] != sizeof(float) || out->type != GGML_TYPE_F32 || !ggml_is_contiguous(out) ||
-            ggml_nelements(out) != nr*n_t || out->ne[0] != nr || nr % 128 != 0 ||
-            x->type != GGML_TYPE_F32 || x->ne[0] != nr || ggml_nrows(x) != n_t || x->nb[0] != sizeof(float) ||
+            ggml_nelements(out) != nr*n_t*n_s || out->ne[0] != nr || nr % 128 != 0 ||
+            x->type != GGML_TYPE_F32 || x->ne[0] != nr || ggml_nrows(x) != n_t*n_s || x->nb[0] != sizeof(float) ||
             (res && (res->type != GGML_TYPE_F32 || !ggml_is_contiguous(res) || !ggml_are_same_shape(res, out)))) {
         return false;
     }
@@ -595,7 +598,8 @@ bool ggml_cuda_op_ssm_conv_ring_epi(ggml_backend_cuda_context & ctx, ggml_tensor
         }
         // the ring's new rows must be x itself: channel stride 4 bytes, token stride x->nb[1]
         if (e.args.x != (const float *) x->data || e.args.x_nb1 != (int64_t) sizeof(float) ||
-                (n_t > 1 && e.args.x_nb0 != (int64_t) x->nb[1])) {
+                (n_t > 1 && e.args.x_nb0 != (int64_t) x->nb[1]) ||
+                (n_s > 1 && e.args.x_nb2 != (int64_t) (n_t*x->nb[1]))) {
             return false;
         }
         ssm_conv_ring_f32_cuda<false, true>(e.args, (const float *) src1->data, src1->nb[1], nullptr, (float *) out->data,

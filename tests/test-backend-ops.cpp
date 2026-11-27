@@ -8381,7 +8381,15 @@ struct test_conv_ring : public test_case {
     // WM_CONT3: CPY(CONT(window [3, ch, n_s]), cache view [3*ch, n_s]) per slot, as qwen4exp build_conv_state_at emits
     // it (slot 0 at column n_t); folded only with GGML_CUDA_CONV_RING_PREFILL=1 ([CRP])
     enum window_mode { WM_RING = 0, WM_STATIC = 1, WM_CONT3 = 2 };
-    enum guard_mode { GM_NONE = 0, GM_PADDED_INPUT, GM_EXTRA_READER, GM_CACHE_BIAS, GM_SHIFTED_WINDOWS };
+    // GM_STRIDED_PAST ([CONVRING4U], WM_STATIC only): cache rows twice as wide, the past is the second channel half of
+    // the gathered rows (a strided [3, ch, n_s] view, as Inkling convolve() slices its site out of the history);
+    // folded at n_s > 1 only with GGML_CUDA_CONV_RING_MU=1 (n_s == 1 is dense and always folds)
+    // GM_LATE_READER ([CONVRING4U]): a reader of the CONCAT after the ssm_conv (as Inkling's dynamic k/v taps); the ring
+    // folds it at n_s > 1 only with GGML_CUDA_CONV_RING_MU_KEEPCAT=1 (the CONCAT then still runs for that reader)
+    // GM_INK_EPI ([CONVRING4U]): no SiLU; the Inkling epilogue ADD(res, SCALE(ADD(conv, x))) follows the ssm_conv, which
+    // the ring kernel runs at n_s > 1 with GGML_CUDA_CONV_RING_MU_EPI=1 (otherwise the nodes run unfused)
+    enum guard_mode { GM_NONE = 0, GM_PADDED_INPUT, GM_EXTRA_READER, GM_CACHE_BIAS, GM_SHIFTED_WINDOWS, GM_STRIDED_PAST,
+                      GM_LATE_READER, GM_INK_EPI };
 
     const int64_t channels;
     const int64_t n_t;
@@ -8401,6 +8409,7 @@ struct test_conv_ring : public test_case {
     std::vector<ggml_tensor *> check_nodes;
     ggml_tensor * cache     = nullptr;
     ggml_tensor * cache_ref = nullptr;
+    ggml_tensor * epi_res   = nullptr;  // GM_INK_EPI residual
 
     static std::string rows_str(const std::vector<int32_t> & r) {
         std::string s = "[";
@@ -8429,10 +8438,16 @@ struct test_conv_ring : public test_case {
                                 ggml_tensor * weight, const std::vector<ggml_tensor *> & rows,
                                 bool with_reader, ggml_tensor ** concat_out, ggml_tensor ** reader_out) {
         const int64_t row_count = (d_conv - 1) * channels;
-        const size_t  row_size  = ggml_row_size(GGML_TYPE_F32, row_count);
+        const size_t  row_size  = all->nb[1];  // = ggml_row_size(F32, row_count) unless GM_STRIDED_PAST (2x wide rows)
 
-        ggml_tensor * src = ggml_view_2d(ctx, all, row_count, mem_size, all->nb[1], (size_t) rollback * mem_size * all->nb[1]);
-        ggml_tensor * keep = ggml_reshape_3d(ctx, ggml_get_rows(ctx, src, s_copy), d_conv - 1, channels, n_s);
+        ggml_tensor * src = ggml_view_2d(ctx, all, all->ne[0], mem_size, all->nb[1], (size_t) rollback * mem_size * all->nb[1]);
+        ggml_tensor * keep = nullptr;
+        if (guard == GM_STRIDED_PAST) {
+            ggml_tensor * hist = ggml_reshape_3d(ctx, ggml_get_rows(ctx, src, s_copy), d_conv - 1, 2 * channels, n_s);
+            keep = ggml_view_3d(ctx, hist, d_conv - 1, channels, n_s, hist->nb[1], hist->nb[2], channels * hist->nb[1]);
+        } else {
+            keep = ggml_reshape_3d(ctx, ggml_get_rows(ctx, src, s_copy), d_conv - 1, channels, n_s);
+        }
         ggml_tensor * conv_input = ggml_concat(ctx, keep, ggml_transpose(ctx, qkv), 0);
         *concat_out = conv_input;
 
@@ -8488,6 +8503,18 @@ struct test_conv_ring : public test_case {
             ggml_build_forward_expand(gf, bias);
         }
         ggml_tensor * out = ggml_ssm_conv(ctx, conv_input, weight);
+        if (guard == GM_LATE_READER) {
+            ggml_build_forward_expand(gf, out);
+            ggml_tensor * reader = ggml_sum(ctx, conv_input);
+            ggml_set_output(reader);
+            ggml_build_forward_expand(gf, reader);
+            check_nodes.push_back(reader);
+        }
+        if (guard == GM_INK_EPI) {
+            ggml_tensor * x2 = ggml_reshape_2d(ctx, qkv, channels, n_t * n_s);
+            ggml_tensor * sc = ggml_scale_bias(ctx, ggml_add(ctx, ggml_reshape_2d(ctx, out, channels, n_t * n_s), x2), 0.5f, 0.25f);
+            return ggml_add(ctx, epi_res, sc);
+        }
         if (bias != nullptr) {
             out = ggml_add(ctx, out, bias);
         }
@@ -8501,12 +8528,14 @@ struct test_conv_ring : public test_case {
         GGML_ASSERT((int64_t) src_rows.size() == n_s);
         GGML_ASSERT(wmode == WM_RING ? (int64_t) dst_rows.size() == nw * n_s : dst_rows.size() == 1);
         GGML_ASSERT(wmode != WM_CONT3 || nw <= 8);
+        GGML_ASSERT(guard != GM_STRIDED_PAST || wmode == WM_STATIC);
+        const int64_t row_width = guard == GM_STRIDED_PAST ? 2 * row_count : row_count;
 
         check_nodes.clear();
 
-        cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, row_count, n_rows);
+        cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, row_width, n_rows);
         ggml_set_name(cache, "conv_cache");
-        cache_ref = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, row_count, n_rows);
+        cache_ref = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, row_width, n_rows);
         ggml_set_name(cache_ref, "conv_cache_ref");
         ggml_tensor * s_copy = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_s);
         ggml_set_name(s_copy, "s_copy");
@@ -8517,6 +8546,11 @@ struct test_conv_ring : public test_case {
         }
         ggml_tensor * weight = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_conv, channels);
         ggml_set_name(weight, "conv_weight");
+        epi_res = nullptr;
+        if (guard == GM_INK_EPI) {
+            epi_res = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, channels, n_t * n_s);
+            ggml_set_name(epi_res, "epi_res");
+        }
         std::vector<ggml_tensor *> rows;
         if (wmode == WM_RING) {
             for (int64_t j = 0; j < nw; ++j) {
@@ -8576,9 +8610,19 @@ struct test_conv_ring : public test_case {
         const char * e = getenv("GGML_CUDA_CONV_RING_PREFILL"); // on by default, =0 turns it off
         return e == nullptr || atoi(e) != 0;
     }
+    static bool env_on(const char * name) {
+        const char * e = getenv(name);
+        return e != nullptr && atoi(e) != 0;
+    }
     // decode widths (n_t <= 8) fold under GGML_VL_SF_CONVRING (the CONT3 window form also needs [CRP]); prefill
     // widths fold under GGML_CUDA_CONV_RING_PREFILL alone
     bool fusion_on() const {
+        if (guard == GM_STRIDED_PAST && n_s > 1 && !env_on("GGML_CUDA_CONV_RING_MU")) {
+            return false;
+        }
+        if (guard == GM_LATE_READER && !(n_s > 1 && env_on("GGML_CUDA_CONV_RING_MU_KEEPCAT"))) {
+            return false;
+        }
         if (n_t > 8) {
             return conv_ring_prefill_on();
         }
@@ -20395,6 +20439,216 @@ struct test_inkconv_pair : public test_case {
     }
 };
 
+// [INKDYNMU] Inkling dynamic short convs (k and v) at n_seqs 1..4 and M 1..8: builds both a fusible branch and a
+// barrier-separated unfused reference branch on identical inputs and strided conv-state caches, checking bit-exact
+// equality of outputs and conv-state bytes on the backend (plus CPU reference accuracy and fusion counter gating).
+struct test_ink_dyn : public test_case {
+    const int64_t ch, hs, M, n_seqs, K;
+    const int n_units;
+    const bool tap_4d;
+    std::vector<ggml_tensor *> checked;
+    ggml_tensor * st_fused {};
+    ggml_tensor * st_ref {};
+    ggml_tensor * s_copy {};
+    ggml_tensor * outs_fused[2] {};
+    ggml_tensor * outs_ref[2] {};
+    ggml_tensor * cache_fused {};
+    ggml_tensor * cache_ref {};
+
+    test_ink_dyn(int64_t ch, int64_t hs, int64_t M, int64_t n_seqs, int64_t K, int n_units, bool tap_4d) :
+        ch(ch), hs(hs), M(M), n_seqs(n_seqs), K(K), n_units(n_units), tap_4d(tap_4d) {}
+
+    std::string op_desc(ggml_tensor *) override { return "INKDYN"; }
+    std::string vars() override { return VARS_TO_STR7(ch, hs, M, n_seqs, K, n_units, tap_4d); }
+    bool run_whole_graph() override { return true; }
+    bool dump_hash() override { return true; }
+    size_t max_tensors() override { return 512; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return checked; }
+
+    static bool ink_dyn_off() {
+        const char * e0 = getenv("GGML_CUDA_DISABLE_FUSION");
+        const char * e1 = getenv("GGML_CUDA_INKGLUE");
+        const char * e2 = getenv("GGML_CUDA_INKGLUE_DYN");
+        return (e0 && atoi(e0) != 0) || (e1 && atoi(e1) == 0) || (e2 && atoi(e2) == 0);
+    }
+    static bool ink_dyn_mu_on() {
+        const char * e = getenv("GGML_CUDA_INKGLUE_DYN_MU");
+        return e != nullptr && atoi(e) != 0;
+    }
+    const char * required_fusion() override {
+        if (ink_dyn_off()) {
+            return nullptr;
+        }
+        if (n_seqs == 1) {
+            return "ink_dyn";
+        }
+        return ink_dyn_mu_on() ? "ink_dyn_mu" : nullptr;
+    }
+    const char * forbidden_fusion() override {
+        if (ink_dyn_off()) {
+            return "ink_dyn";
+        }
+        if (n_seqs == 1) {
+            return "ink_dyn_mu";
+        }
+        return ink_dyn_mu_on() ? nullptr : "ink_dyn";
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        checked.clear();
+        const int64_t nh = ch / hs;
+        const int64_t ctot = 2*ch + 64;
+        const int64_t n_cells = 7;
+        const int64_t head = 1;
+        st_fused = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3*ctot, K*n_cells);
+        st_ref   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3*ctot, K*n_cells);
+        ggml_set_name(st_fused, "conv_state_fused");
+        ggml_set_name(st_ref,   "conv_state_ref");
+        s_copy = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_seqs);
+        ggml_set_name(s_copy, "s_copy");
+
+        ggml_tensor * cur[2] = {}, * w[2] = {}, * dyn[2] = {};
+        for (int u = 0; u < n_units; ++u) {
+            cur[u] = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ch, M*n_seqs);
+            w[u]   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, ch);
+            dyn[u] = tap_4d ? ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 4, nh, M, n_seqs)
+                            : ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 4, nh, M*n_seqs);
+        }
+
+        auto build_branch = [&](ggml_tensor * st, bool force_unfused, ggml_tensor * outs[2]) -> ggml_tensor * {
+            ggml_tensor * hist = ggml_get_rows(ctx, ggml_view_2d(ctx, st, 3*ctot, n_cells, st->nb[1], 0), s_copy);
+            hist = ggml_reshape_3d(ctx, hist, 3, ctot, n_seqs);
+            ggml_tensor * xs[2] = {};
+            for (int u = 0; u < n_units; ++u) {
+                const int64_t offset = u*ch;
+                ggml_tensor * past = ggml_view_3d(ctx, hist, 3, ch, n_seqs, hist->nb[1], hist->nb[2], offset*hist->nb[1]);
+                ggml_tensor * x = ggml_transpose(ctx, ggml_reshape_3d(ctx, cur[u], ch, M, n_seqs));
+                x = ggml_concat(ctx, past, x, 0);
+                if (force_unfused) {
+                    ggml_set_output(x);
+                }
+                xs[u] = x;
+                const size_t row_size  = st->nb[1];
+                const size_t cell_offs = (size_t) head*row_size + (size_t) offset*3*ggml_element_size(st);
+                if (K == 1) {
+                    ggml_tensor * last = ggml_view_3d(ctx, x, 3, ch, n_seqs, x->nb[1], x->nb[2], ggml_row_size(x->type, M));
+                    ggml_tensor * cell = ggml_view_2d(ctx, st, 3*ch, n_seqs, row_size, cell_offs);
+                    ggml_build_forward_expand(gf, ggml_cpy(ctx, last, cell));
+                } else {
+                    const int64_t Kw = std::min(M, K);
+                    for (int64_t wi = 0; wi < Kw; ++wi) {
+                        ggml_tensor * win  = ggml_view_3d(ctx, x, 3, ch, n_seqs, x->nb[1], x->nb[2],
+                                                          ggml_row_size(x->type, M - (Kw - 1) + wi));
+                        ggml_tensor * cell = ggml_view_2d(ctx, st, 3*ch, n_seqs, row_size,
+                                                          cell_offs + (size_t) (Kw - 1 - wi)*(size_t) n_cells*row_size);
+                        ggml_build_forward_expand(gf, ggml_cpy(ctx, win, cell));
+                    }
+                }
+            }
+            if (force_unfused) {
+                // cache reader between stores and ssm_conv forces both ink_dyn and conv_ring to run unfused
+                ggml_build_forward_expand(gf, ggml_scale(ctx, st, 1.0f));
+            }
+            for (int u = 0; u < n_units; ++u) {
+                ggml_tensor * out = ggml_reshape_2d(ctx, ggml_ssm_conv(ctx, xs[u], w[u]), ch, M*n_seqs);
+                const size_t es = ggml_element_size(xs[u]);
+                for (int lag = 0; lag < 4; ++lag) {
+                    ggml_tensor * tap = tap_4d
+                        ? ggml_view_4d(ctx, dyn[u], 1, nh, M, n_seqs, dyn[u]->nb[1], dyn[u]->nb[2], dyn[u]->nb[3], (size_t) lag*es)
+                        : ggml_view_3d(ctx, dyn[u], 1, nh, M*n_seqs, dyn[u]->nb[1], dyn[u]->nb[2], (size_t) lag*es);
+                    ggml_tensor * win = ggml_view_3d(ctx, xs[u], M, ch, n_seqs, xs[u]->nb[1], xs[u]->nb[2], (size_t) (3 - lag)*es);
+                    ggml_tensor * ct  = ggml_cont(ctx, ggml_transpose(ctx, win));
+                    ggml_tensor * wnd = tap_4d
+                        ? ggml_reshape_4d(ctx, ct, hs, nh, M, n_seqs)
+                        : ggml_reshape_3d(ctx, ct, hs, nh, M*n_seqs);
+                    ggml_tensor * term = ggml_reshape_2d(ctx, ggml_mul(ctx, wnd, tap), ch, M*n_seqs);
+                    out = ggml_add(ctx, out, term);
+                }
+                outs[u] = ggml_scale_bias(ctx, ggml_add(ctx, cur[u], out), 1.0f/sqrtf(5.0f), u == 0 ? 0.0f : 0.125f);
+                ggml_build_forward_expand(gf, outs[u]);
+            }
+            ggml_tensor * cache_after = ggml_scale(ctx, st, 1.0f);
+            ggml_build_forward_expand(gf, cache_after);
+            return cache_after;
+        };
+
+        cache_fused = build_branch(st_fused, false, outs_fused);
+        cache_ref   = build_branch(st_ref,   true,  outs_ref);
+
+        ggml_tensor * acc = ggml_add(ctx, ggml_sum(ctx, cache_fused), ggml_sum(ctx, cache_ref));
+        for (int u = 0; u < n_units; ++u) {
+            checked.push_back(outs_fused[u]);
+            checked.push_back(outs_ref[u]);
+            acc = ggml_add(ctx, acc, ggml_add(ctx, ggml_sum(ctx, outs_fused[u]), ggml_sum(ctx, outs_ref[u])));
+        }
+        checked.push_back(cache_fused);
+        checked.push_back(cache_ref);
+        return acc;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::vector<float> st_init(ggml_nelements(st_fused));
+        std::mt19937 rng(0x14CD7A00u ^ (uint32_t) (ch*31 + M*7 + n_seqs*3 + n_units + (tap_4d ? 101 : 0)));
+        std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+        for (float & v : st_init) {
+            v = dist(rng);
+        }
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE) {
+                continue;
+            }
+            if (t == st_fused || t == st_ref) {
+                ggml_backend_tensor_set(t, st_init.data(), 0, st_init.size()*sizeof(float));
+            } else if (t == s_copy) {
+                std::vector<int32_t> idx(n_seqs);
+                for (int64_t s = 0; s < n_seqs; ++s) {
+                    idx[s] = (int32_t) ((2*s + 1) % 7);
+                }
+                ggml_backend_tensor_set(t, idx.data(), 0, idx.size()*sizeof(int32_t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+
+    bool verify_backend_result(ggml_backend_t backend) override {
+        GGML_UNUSED(backend);
+        auto cmp_exact = [](const char * label, ggml_tensor * a, ggml_tensor * b) -> bool {
+            const size_t n = ggml_nelements(a);
+            GGML_ASSERT(n == (size_t) ggml_nelements(b));
+            std::vector<uint32_t> va(n), vb(n);
+            ggml_backend_tensor_get(a, va.data(), 0, n*sizeof(uint32_t));
+            ggml_backend_tensor_get(b, vb.data(), 0, n*sizeof(uint32_t));
+            if (va != vb) {
+                size_t nd = 0, first = 0;
+                float md = 0.0f;
+                for (size_t i = 0; i < n; ++i) {
+                    if (va[i] != vb[i]) {
+                        if (nd == 0) {
+                            first = i;
+                        }
+                        nd++;
+                        float fa = 0.0f, fb = 0.0f;
+                        memcpy(&fa, &va[i], sizeof(float));
+                        memcpy(&fb, &vb[i], sizeof(float));
+                        md = std::max(md, fabsf(fa - fb));
+                    }
+                }
+                printf("[ink_dyn] %s fused != unfused: %zu/%zu differ (first=%zu, max|d|=%g) ",
+                        label, nd, n, first, md);
+                return false;
+            }
+            return true;
+        };
+        bool ok = true;
+        for (int u = 0; u < n_units; ++u) {
+            ok = cmp_exact(u == 0 ? "out0" : "out1", outs_fused[u], outs_ref[u]) && ok;
+        }
+        ok = cmp_exact("cache", cache_fused, cache_ref) && ok;
+        return ok;
+    }
+};
+
 // [INKMU2 MU-INKATTN] several users' verify rows on one unified KV stream: T = U users x rpu rows, row t belongs to
 // user t / rpu and sees only that user's cells (layout 0: one contiguous block per user, 1: 16-cell tiles dealt round
 // robin, 2: user blocks in reverse order), causal inside the user's cells; per-head (24) or broadcast mask, F16 or Q8_0
@@ -26755,6 +27009,37 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new t(256, 1, 1, 5, t::WM_RING, 0, { 1 }, { 5 }, false, false, t::GM_EXTRA_READER));
         test_cases.emplace_back(new t(256, 1, 1, 5, t::WM_RING, 0, { 1 }, { 5 }, false, false, t::GM_CACHE_BIAS));
         test_cases.emplace_back(new t(256, 2, 1, 5, t::WM_STATIC, 0, { 1 }, { 1 }, false, false, t::GM_SHIFTED_WINDOWS));
+        // [CONVRING4U] strided past (a channel half of 2x wide history rows): 4 and 2 sequences fold with
+        // GGML_CUDA_CONV_RING_MU=1 only; one sequence is dense and folds either way
+        test_cases.emplace_back(new t(256, 1, 4, 5, t::WM_STATIC, 0, { 1, 3, 0, 2 }, { 0 }, false, true, t::GM_STRIDED_PAST));
+        test_cases.emplace_back(new t(256, 3, 2, 5, t::WM_STATIC, 2, { 3, 1 }, { 2 }, false, true, t::GM_STRIDED_PAST));
+        test_cases.emplace_back(new t(256, 1, 1, 5, t::WM_STATIC, 0, { 1 }, { 1 }, false, true, t::GM_STRIDED_PAST));
+        // [CONVRING4U] a CONCAT reader after the ssm_conv: 4 and 2 sequences fold with GGML_CUDA_CONV_RING_MU_KEEPCAT=1
+        // (the CONCAT stays); one sequence never folds
+        test_cases.emplace_back(new t(256, 1, 4, 5, t::WM_STATIC, 0, { 1, 3, 0, 2 }, { 0 }, false, true, t::GM_LATE_READER));
+        test_cases.emplace_back(new t(256, 2, 2, 5, t::WM_STATIC, 0, { 3, 2 }, { 2 }, false, true, t::GM_LATE_READER));
+        test_cases.emplace_back(new t(256, 1, 1, 5, t::WM_STATIC, 0, { 1 }, { 1 }, false, true, t::GM_LATE_READER));
+        // [CONVRING4U] the Inkling conv epilogue (+ residual) on the ring: 4 and 2 sequences with GGML_CUDA_CONV_RING_MU_EPI=1
+        // run it in the ring kernel (per-sequence residual rows); one sequence is the shipped [INKGLUE] case
+        test_cases.emplace_back(new t(256, 1, 4, 5, t::WM_STATIC, 0, { 1, 3, 0, 2 }, { 0 }, false, true, t::GM_INK_EPI));
+        test_cases.emplace_back(new t(256, 3, 2, 5, t::WM_STATIC, 0, { 3, 2 }, { 2 }, false, true, t::GM_INK_EPI));
+        test_cases.emplace_back(new t(256, 1, 1, 5, t::WM_STATIC, 0, { 1 }, { 1 }, false, true, t::GM_INK_EPI));
+    }
+
+    // [INKDYNMU] multi-sequence [INKGLUE DYN] (GGML_CUDA_INKGLUE_DYN_MU=1, default off):
+    // fused vs unfused bit-exact check on outputs and strided conv state cache at n_seqs 1/2/4 and M 1/8,
+    // covering both the 3-D flattened tap layout (inkling2.cpp) and 4-D tap views, 1-unit and 2-unit (k+v).
+    {
+        using t = test_ink_dyn;
+        for (int64_t n_seqs : { 1, 2, 4 }) {
+            for (int64_t M : { 1, 8 }) {
+                test_cases.emplace_back(new t(256, 64, M, n_seqs, 5, 2, false)); // k+v pair, 3-D taps, rollback K=5
+                test_cases.emplace_back(new t(256, 64, M, n_seqs, 1, 1, true));  // single unit, 4-D taps, K=1
+            }
+        }
+        // production channel width (1024, hs=128) k+v pair at n_seqs=4, M=1 and M=8 (both tap layouts)
+        test_cases.emplace_back(new t(1024, 128, 1, 4, 5, 2, false));
+        test_cases.emplace_back(new t(1024, 128, 8, 4, 5, 2, true));
     }
 
 #if 0

@@ -7953,6 +7953,26 @@ static bool ggml_cuda_conv_ring_any_enabled() {
     return ggml_cuda_conv_ring_enabled() || ggml_cuda_conv_ring_prefill_enabled();
 }
 
+// [CONVRING4U] GGML_CUDA_CONV_RING_MU=1 (default off): multi-sequence ubatches (n_seqs > 1) may hand the ring a strided
+// past, a [d_conv-1, ch, n_seqs] channel view of a wider history (Inkling: convolve() slices its site's channels out of
+// the gathered history of all four conv sites). The ring kernels already read the state through its byte strides
+// (state_nb1, state_nb2); the plan only refused it as "non-dense operands". Only the dense-in-time form is taken:
+// nb[0] = 4, whole-float nb[1] >= (d_conv-1)*4, nb[2] >= ch*nb[1] (sequences never share bytes). n_seqs == 1 is untouched.
+static bool ggml_cuda_conv_ring_mu_enabled() {
+    static const bool on = [] { const char * e = getenv("GGML_CUDA_CONV_RING_MU"); return e != nullptr && atoi(e) != 0; }();
+    return on;
+}
+
+// [CONVRING4U] GGML_CUDA_CONV_RING_MU_KEEPCAT=1 (default off), n_seqs > 1 only: a concat with readers besides its windows
+// and the ssm_conv (Inkling's dynamic k/v convs read four more views of it after the ssm_conv) no longer refuses the
+// ring. The CONCAT then stays in the graph and is computed for those readers; the ring folds only the window stores
+// into the ssm_conv launch, reading the same operands the CONCAT copied. At n_seqs == 1 those convs belong to
+// [INKGLUE DYN], which this never touches.
+static bool ggml_cuda_conv_ring_mu_keepcat_enabled() {
+    static const bool on = [] { const char * e = getenv("GGML_CUDA_CONV_RING_MU_KEEPCAT"); return e != nullptr && atoi(e) != 0; }();
+    return on;
+}
+
 struct ggml_cuda_conv_ring_match {
     int                 concat_idx = -1;
     int                 last_idx   = -1; // last node of the ssm_conv launch (SILU, or ADD+SILU when fused)
@@ -7965,6 +7985,7 @@ struct ggml_cuda_conv_ring_match {
     } win[GGML_CUDA_CONV_RING_MAX_WIN];
     std::vector<int>    skip;              // CONCAT, CPY, CONT and SET_ROWS nodes the launch replaces
     std::vector<int>    between;           // other computed nodes between the CONCAT and the ssm_conv
+    bool                keep_concat = false; // [CONVRING4U] KEEPCAT: the CONCAT runs (other readers), only the windows fold
     const char *        why = nullptr;     // reason for a refusal
 };
 
@@ -8017,7 +8038,12 @@ static bool ggml_cuda_conv_ring_match_at(const ggml_cgraph * cgraph, int conv_id
     // Qwen supplies a dense transpose of [channels, tokens, sequences]. Other strided inputs fall back.
     const bool x_transposed = xnew->nb[1] == sizeof(float) && xnew->nb[0] == ch * sizeof(float) &&
                               xnew->nb[2] == n_t * ch * sizeof(float);
-    if (!ggml_is_contiguous(keep) || (!ggml_is_contiguous(xnew) && !x_transposed) ||
+    // [CONVRING4U] the strided past (see ggml_cuda_conv_ring_mu_enabled)
+    const bool keep_strided = ggml_cuda_conv_ring_mu_enabled() && n_s > 1 && keep->nb[0] == sizeof(float) &&
+                              keep->nb[1] % sizeof(float) == 0 &&
+                              keep->nb[2] % sizeof(float) == 0 && keep->nb[1] >= (size_t) n_keep * sizeof(float) &&
+                              keep->nb[2] >= (size_t) ch * keep->nb[1];
+    if ((!ggml_is_contiguous(keep) && !keep_strided) || (!ggml_is_contiguous(xnew) && !x_transposed) ||
         !ggml_is_contiguous(concat) || !ggml_is_contiguous(conv) || !ggml_is_contiguous(weight)) {
         return refuse("non-dense operands");
     }
@@ -8037,6 +8063,8 @@ static bool ggml_cuda_conv_ring_match_at(const ggml_cgraph * cgraph, int conv_id
     }
 
     const int64_t row_count = n_keep * ch;
+    const bool    keepcat   = ggml_cuda_conv_ring_mu_keepcat_enabled() && n_s > 1;
+    m.keep_concat = false;
     // a window: [d_conv-1, ch, n_seqs] view of the concat at column s_idx, read once
     auto window_col = [&](const ggml_tensor * v) -> int {
         if (v == nullptr || v->op != GGML_OP_VIEW || v->view_src != concat || v->type != GGML_TYPE_F32 ||
@@ -8064,6 +8092,9 @@ static bool ggml_cuda_conv_ring_match_at(const ggml_cgraph * cgraph, int conv_id
         const ggml_tensor * n = cgraph->nodes[j];
         if (n->op == GGML_OP_VIEW && n->view_src == concat) {
             if (window_col(n) < 0) {
+                if (keepcat) {
+                    continue;   // another reader of the computed CONCAT
+                }
                 return refuse("concat view is not a snapshot window");
             }
             n_views++;
@@ -8157,7 +8188,12 @@ static bool ggml_cuda_conv_ring_match_at(const ggml_cgraph * cgraph, int conv_id
     }
     // every reader of the concat is accounted for: the windows (each consumed above) and the ssm_conv
     if (ggml_cuda_gdn_state_read_uses(cgraph, concat) != n_views + 1 || n_views != m.n_win) {
-        return refuse("concat has other readers");
+        if (!keepcat || m.n_win < 1) {
+            return refuse("concat has other readers");
+        }
+        // [CONVRING4U] KEEPCAT: the CONCAT stays (skip[0] is its index), the matched windows fold
+        m.keep_concat = true;
+        m.skip.erase(m.skip.begin());
     }
     m.last_idx = conv_idx;
     if (conv_idx + 1 < cgraph->n_nodes) {
@@ -8381,12 +8417,26 @@ static void ggml_cuda_conv_ring_plan(ggml_backend_cuda_context * cuda_ctx, const
     }
 
     ggml_cuda_conv_ring_match m;
+    // [CONVRING4U] engagement report for multi-sequence graphs (only with a CONVRING4U flag on)
+    const bool mu_report = ggml_cuda_conv_ring_mu_enabled() || ggml_cuda_conv_ring_mu_keepcat_enabled();
+    int mu_ring = 0, mu_refused = 0, mu_seqs = 0;
+    const char * mu_why = nullptr;
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         const ggml_tensor * conv = cgraph->nodes[i];
         if (conv->op != GGML_OP_SSM_CONV || (conv->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
             continue;
         }
-        if (!ggml_cuda_conv_ring_match_at(cgraph, i, m) || !ggml_cuda_conv_ring_check(cgraph, i, m)) {
+        const bool ok = ggml_cuda_conv_ring_match_at(cgraph, i, m) && ggml_cuda_conv_ring_check(cgraph, i, m);
+        if (mu_report && conv->ne[2] > 1 && conv->ne[1] <= GGML_CUDA_CONV_RING_MAX_T) {
+            mu_seqs = (int) conv->ne[2];
+            if (ok) {
+                mu_ring++;
+            } else {
+                mu_refused++;
+                mu_why = mu_why ? mu_why : (m.why ? m.why : "?");
+            }
+        }
+        if (!ok) {
             static bool logged_refuse = false;
             if (!logged_refuse && ggml_cuda_conv_ring_prefill_enabled() && conv->ne[1] > GGML_CUDA_CONV_RING_MAX_T) {
                 logged_refuse = true;
@@ -8427,6 +8477,15 @@ static void ggml_cuda_conv_ring_plan(ggml_backend_cuda_context * cuda_ctx, const
         }
         for (int j : m.skip) {
             skip[j] = 1;
+        }
+    }
+    if (mu_ring + mu_refused > 0) {
+        // the first multi-sequence decode graph, then the 256th one (past warm-up)
+        static std::atomic<int> n_mu_graphs{0};
+        const int g = ++n_mu_graphs;
+        if (g == 1 || g == 256) {
+            GGML_LOG_WARN("%s: GGML_CUDA_CONV_RING_MU: multi-seq graph %d (n_seqs %d): %d ssm_conv on the ring, %d refused%s%s\n",
+                          __func__, g, mu_seqs, mu_ring, mu_refused, mu_why ? ", first refusal: " : "", mu_why ? mu_why : "");
         }
     }
 }
@@ -12667,7 +12726,9 @@ static int ggml_cuda_try_fuse_ink_rel(ggml_backend_cuda_context * ctx, ggml_cgra
 static int ggml_cuda_try_fuse_ink_conv_epi(ggml_backend_cuda_context * ctx, ggml_cgraph * cgraph, int i) {
     static const bool on = ggml_cuda_inkglue_on("GGML_CUDA_INKGLUE_CONV");
     ggml_tensor * conv = cgraph->nodes[i];
-    if (!on || conv->op != GGML_OP_SSM_CONV || conv->type != GGML_TYPE_F32 || conv->ne[2] != 1) {
+    // [CONVRING4U] n_seqs > 1 only with GGML_CUDA_CONV_RING_MU_EPI=1 (the ring kernel then indexes res per sequence)
+    if (!on || conv->op != GGML_OP_SSM_CONV || conv->type != GGML_TYPE_F32 ||
+            (conv->ne[2] != 1 && !ggml_cuda_conv_ring_mu_epi_enabled())) {
         return 0;
     }
     ggml_tensor * add = nullptr;
@@ -13870,8 +13931,19 @@ static int ggml_cuda_try_fuse_ink_router(ggml_backend_cuda_context * ctx, ggml_c
 // The unfused graph runs ~15 kernels per conv (concat, state cpy, ssm_conv, 4 x (cont, mul, add), epilogue). The run
 // starts at the k CONCAT and ends at the v SCALE; its compute nodes are exactly the nodes of the (one or two) units, plus
 // view/no-op nodes. GGML_CUDA_INKGLUE_DYN=0 = off
+// [INKDYNMU] GGML_CUDA_INKGLUE_DYN_MU=1 (default off): multi-sequence [INKGLUE DYN] (n_seqs <= INK_DYN_MAX_SEQS).
+// Unset / 0 keeps the shipped 1u matcher and launch untouched bit for bit.
+static bool ggml_cuda_inkglue_dyn_mu_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_INKGLUE_DYN_MU");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return on;
+}
+
 struct ink_dyn_unit {
     ggml_tensor *       concat = nullptr;
+    ggml_tensor *       conv   = nullptr;
     ggml_tensor *       sc     = nullptr;
     int                 sc_idx = -1;
     std::vector<ggml_tensor *> nodes;   // compute nodes of the unit
@@ -13879,7 +13951,9 @@ struct ink_dyn_unit {
     const ggml_tensor * keep = nullptr, * xnew = nullptr, * w = nullptr, * xop = nullptr;
     const ggml_tensor * storev[INK_DYN_MAX_STORE] = {};
     const ggml_tensor * tapv[INK_DYN_MAX_TERMS] = {};
+    bool                tap_4d[INK_DYN_MAX_TERMS] = {};
     int                 M = 0;
+    int                 n_seqs = 1;
 };
 
 static int ink_node_index(const ggml_cgraph * cgraph, const ggml_tensor * t, int from, int to) {
@@ -14109,23 +14183,255 @@ static bool ink_run_check_big(const ggml_cgraph * cgraph, int i, int last, const
     return (cgraph->nodes[last]->flags & GGML_TENSOR_FLAG_COMPUTE) != 0;
 }
 
-static int g_ink_fire_dyn = 0;
+// [INKDYNMU] multi-sequence dynamic short-conv unit (2 <= n_seqs <= INK_DYN_MAX_SEQS):
+// relaxes C->ne[2] == n_s, strided past (nb0=4, nb1>=12, nb2>=ch*nb1), strided 2-D/3-D state stores,
+// and both 3-D flattened taps ([1, nh, M*n_s, 1], inkling2.cpp) and 4-D taps ([1, nh, M, n_s]).
+static bool ink_dyn_unit_at_mu(const ggml_cgraph * cgraph, int ci, ink_dyn_unit & u) {
+    ggml_tensor * C = cgraph->nodes[ci];
+    if (C->op != GGML_OP_CONCAT || ggml_get_op_params_i32(C, 0) != 0 || C->type != GGML_TYPE_F32 || C->ne[0] < 4 ||
+            C->ne[0] > 3 + INK_DYN_MAX_M || C->ne[2] < 2 || C->ne[2] > INK_DYN_MAX_SEQS || C->ne[3] != 1 ||
+            !ggml_is_contiguous(C)) {
+        return false;
+    }
+    const int64_t M   = C->ne[0] - 3;
+    const int64_t ch  = C->ne[1];
+    const int64_t n_s = C->ne[2];
+    const ggml_tensor * keep = C->src[0];
+    const ggml_tensor * xnew = C->src[1];
+    if (ch <= 0 || ch > INT_MAX/(4*INK_DYN_MAX_M*INK_DYN_MAX_SEQS) || !keep || !xnew ||
+            keep->type != GGML_TYPE_F32 || keep->ne[0] != 3 || keep->ne[1] != ch || keep->ne[2] != n_s || keep->ne[3] != 1 ||
+            keep->nb[0] != sizeof(float) || keep->nb[1] % sizeof(float) != 0 || keep->nb[1] < 3*sizeof(float) ||
+            keep->nb[2] % sizeof(float) != 0 || keep->nb[2]/(size_t) ch < keep->nb[1] ||
+            xnew->type != GGML_TYPE_F32 || xnew->ne[0] != M || xnew->ne[1] != ch || xnew->ne[2] != n_s || xnew->ne[3] != 1 ||
+            xnew->nb[0] % sizeof(float) != 0 || xnew->nb[1] % sizeof(float) != 0 || xnew->nb[2] % sizeof(float) != 0) {
+        return false;
+    }
+    const int64_t n = ch*M*n_s;
+    const int lim = std::min(cgraph->n_nodes, ci + 256);
+    u = ink_dyn_unit();
+    u.concat = C;
+    u.keep   = keep;
+    u.xnew   = xnew;
+    u.nodes.push_back(C);
+    ggml_tensor * conv = nullptr;
+    int conv_idx = -1;
+    std::vector<ggml_tensor *> cpys;
+    for (int j = ci + 1; j < lim && !conv; ++j) {
+        ggml_tensor * t = cgraph->nodes[j];
+        if (t->op == GGML_OP_CPY && t->src[0] && t->src[1] && t->src[0]->op == GGML_OP_VIEW && t->src[0]->view_src == C) {
+            cpys.push_back(t);
+        } else if (t->op == GGML_OP_SSM_CONV && t->src[0] == C) {
+            conv = t;
+            conv_idx = j;
+        }
+    }
+    if (cpys.empty() || (int) cpys.size() > INK_DYN_MAX_STORE || !conv) {
+        return false;
+    }
+    u.a.n_store = (int) cpys.size();
+    for (size_t k = 0; k < cpys.size(); ++k) {
+        const ggml_tensor * wv = cpys[k]->src[0];
+        const ggml_tensor * sd = cpys[k]->src[1];
+        if (wv->ne[0] != 3 || wv->ne[1] != ch || wv->ne[2] != n_s || wv->ne[3] != 1 || wv->nb[0] != sizeof(float) ||
+                wv->nb[1] != C->nb[1] || wv->nb[2] != C->nb[2] || wv->view_offs % sizeof(float) != 0 ||
+                (int64_t) (wv->view_offs/sizeof(float)) > M || sd->type != GGML_TYPE_F32 || sd->nb[0] != sizeof(float)) {
+            return false;
+        }
+        size_t store_nb1_b = 0;
+        if (sd->ne[0] == 3*ch && sd->ne[1] == n_s && sd->ne[2] == 1 && sd->ne[3] == 1) {
+            store_nb1_b = sd->nb[1];
+        } else if (sd->ne[0] == 3 && sd->ne[1] == ch && sd->ne[2] == n_s && sd->ne[3] == 1 && sd->nb[1] == 3*sizeof(float)) {
+            store_nb1_b = sd->nb[2];
+        } else {
+            return false;
+        }
+        if (store_nb1_b % sizeof(float) != 0 || store_nb1_b < (size_t) 3*ch*sizeof(float)) {
+            return false;
+        }
+        u.nodes.push_back(cpys[k]);
+        u.storev[k]      = sd;
+        u.a.store_nb1[k] = (int64_t) (store_nb1_b/sizeof(float));
+        u.a.store_col[k] = (int) (wv->view_offs/sizeof(float));
+    }
+    const ggml_tensor * w = conv->src[1];
+    if (!w || conv->type != GGML_TYPE_F32 || conv->ne[0] != ch || conv->ne[1] != M || conv->ne[2] != n_s ||
+            conv->ne[3] != 1 || !ggml_is_contiguous(conv) ||
+            w->type != GGML_TYPE_F32 || w->ne[0] != 4 || w->ne[1] != ch || w->ne[2] != 1 || w->ne[3] != 1 ||
+            w->nb[0] != sizeof(float) || w->nb[1] % sizeof(float) != 0) {
+        return false;
+    }
+    u.conv = conv;
+    u.nodes.push_back(conv);
+    u.w = w;
+    // y = ADD(y, MUL(window, tap)) ..., then ADD(x, y), then SCALE
+    const ggml_tensor * xbase = ink_through_views(xnew);
+    const ggml_tensor * cur = conv;
+    int at = conv_idx;
+    ggml_tensor * addx = nullptr;
+    int n_terms = 0;
+    int hs = 0;
+    while (!addx) {
+        ggml_tensor * add = nullptr;
+        int add_idx = -1;
+        for (int j = at + 1; j < lim && !add; ++j) {
+            ggml_tensor * t = cgraph->nodes[j];
+            if (t->op == GGML_OP_ADD && (ink_through_views(t->src[0]) == cur || ink_through_views(t->src[1]) == cur)) {
+                add = t;
+                add_idx = j;
+            }
+        }
+        if (!add || add->type != GGML_TYPE_F32 || !ggml_is_contiguous(add) || ggml_nelements(add) != n) {
+            return false;
+        }
+        const bool cur0 = ink_through_views(add->src[0]) == cur;
+        const ggml_tensor * other = cur0 ? add->src[1] : add->src[0];
+        const ggml_tensor * ob = ink_through_views(other);
+        if (!other || ob == cur || !ink_dyn_flat(cur0 ? add->src[0] : add->src[1], cur, n) || !ink_dyn_flat(other, ob, n)) {
+            return false;
+        }
+        if (ob->op == GGML_OP_MUL) {
+            if (n_terms >= INK_DYN_MAX_TERMS) {
+                return false;
+            }
+            const ggml_tensor * mul  = ob;
+            const ggml_tensor * cont = ink_through_views(mul->src[0]);
+            const ggml_tensor * tap  = mul->src[1];
+            if (!cont || !tap || mul->type != GGML_TYPE_F32 || !ggml_is_contiguous(mul) || ggml_nelements(mul) != n ||
+                    !ggml_are_same_shape(mul, mul->src[0]) || !ink_dyn_flat(mul->src[0], cont, n) ||
+                    cont->op != GGML_OP_CONT || cont->type != GGML_TYPE_F32 || !ggml_is_contiguous(cont) ||
+                    ggml_nelements(cont) != n || tap->type != GGML_TYPE_F32 || tap->ne[0] != 1 ||
+                    tap->ne[1] != mul->ne[1] || tap->nb[1] % sizeof(float) != 0 || tap->nb[2] % sizeof(float) != 0 ||
+                    mul->ne[0]*mul->ne[1] != ch) {
+                return false;
+            }
+            const bool is_4d = mul->ne[2] == M && mul->ne[3] == n_s &&
+                               tap->ne[2] == M && tap->ne[3] == n_s &&
+                               tap->nb[3] % sizeof(float) == 0;
+            const bool is_3d = mul->ne[2] == M*n_s && mul->ne[3] == 1 &&
+                               tap->ne[2] == M*n_s && tap->ne[3] == 1;
+            if (!is_4d && !is_3d) {
+                return false;
+            }
+            const ggml_tensor * tr = cont->src[0];
+            if (!tr || tr->op != GGML_OP_TRANSPOSE || tr->ne[0] != ch || tr->ne[1] != M || tr->ne[2] != n_s || tr->ne[3] != 1) {
+                return false;
+            }
+            const ggml_tensor * vw = tr->src[0];
+            if (!vw || vw->op != GGML_OP_VIEW || vw->view_src != C || vw->ne[0] != M || vw->ne[1] != ch ||
+                    vw->ne[2] != n_s || vw->ne[3] != 1 || vw->nb[0] != sizeof(float) || vw->nb[1] != C->nb[1] ||
+                    vw->nb[2] != C->nb[2] || vw->view_offs % sizeof(float) != 0 || vw->view_offs/sizeof(float) > 3) {
+                return false;
+            }
+            if (hs != 0 && hs != mul->ne[0]) {
+                return false;
+            }
+            hs = (int) mul->ne[0];
+            u.a.col[n_terms]  = (int) (vw->view_offs/sizeof(float));
+            u.tapv[n_terms]   = tap;
+            u.tap_4d[n_terms] = is_4d;
+            n_terms++;
+            u.nodes.push_back(const_cast<ggml_tensor *>(cont));
+            u.nodes.push_back(const_cast<ggml_tensor *>(mul));
+            u.nodes.push_back(add);
+            cur = add;
+            at  = add_idx;
+        } else if (ob == xbase && n_terms > 0) {
+            addx = add;
+            u.xop = other;
+            u.nodes.push_back(add);
+            at = add_idx;
+        } else {
+            return false;
+        }
+    }
+    ggml_tensor * sc = nullptr;
+    for (int j = at + 1; j < lim && !sc; ++j) {
+        if (cgraph->nodes[j]->op == GGML_OP_SCALE && cgraph->nodes[j]->src[0] == addx) {
+            sc = cgraph->nodes[j];
+            u.sc_idx = j;
+        }
+    }
+    if (!sc || sc->type != GGML_TYPE_F32 || !ggml_is_contiguous(sc) || ggml_nelements(sc) != n) {
+        return false;
+    }
+    u.nodes.push_back(sc);
+    u.sc     = sc;
+    u.M      = (int) M;
+    u.n_seqs = (int) n_s;
+    u.a.n_terms = n_terms;
+    u.a.hs      = hs;
+    u.a.scale   = ggml_get_op_params_f32(sc, 0);
+    u.a.bias    = ggml_get_op_params_f32(sc, 1);
+    return true;
+}
+
+// exact per-sequence slice overlap check for multi-seq [INKGLUE DYN]: allows k and v stores occupying
+// disjoint channel slices of the same strided state rows while rejecting any true byte overlap or overflow
+static bool ink_dyn_slices_overlap(const void * ptr_a, size_t stride_a, size_t len_a, int n_s_a,
+        const void * ptr_b, size_t stride_b, size_t len_b, int n_s_b) {
+    if (!ptr_a || !ptr_b || len_a == 0 || len_b == 0 || n_s_a <= 0 || n_s_b <= 0) {
+        return true;
+    }
+    const uintptr_t base_a = (uintptr_t) ptr_a;
+    const uintptr_t base_b = (uintptr_t) ptr_b;
+    for (int sa = 0; sa < n_s_a; ++sa) {
+        if (sa > 0 && stride_a > (UINTPTR_MAX - base_a)/(size_t) sa) {
+            return true;
+        }
+        const uintptr_t a0 = base_a + (size_t) sa*stride_a;
+        if (len_a > UINTPTR_MAX - a0) {
+            return true;
+        }
+        const uintptr_t a1 = a0 + len_a;
+        for (int sb = 0; sb < n_s_b; ++sb) {
+            if (sb > 0 && stride_b > (UINTPTR_MAX - base_b)/(size_t) sb) {
+                return true;
+            }
+            const uintptr_t b0 = base_b + (size_t) sb*stride_b;
+            if (len_b > UINTPTR_MAX - b0) {
+                return true;
+            }
+            const uintptr_t b1 = b0 + len_b;
+            if (a0 < b1 && b0 < a1) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static std::atomic<int> g_ink_fire_dyn{0};
+static std::atomic<int> g_ink_fire_dyn_mu{0};
 
 static int ggml_cuda_try_fuse_ink_dyn(ggml_backend_cuda_context * ctx, ggml_cgraph * cgraph, int i) {
     static const bool on = ggml_cuda_inkglue_on("GGML_CUDA_INKGLUE_DYN");
     if (!on || cgraph->nodes[i]->op != GGML_OP_CONCAT) {
         return 0;
     }
+    const bool is_mu = ggml_cuda_inkglue_dyn_mu_enabled() && cgraph->nodes[i]->ne[2] > 1;
     ink_dyn_unit un[INK_DYN_MAX_UNITS];
-    if (!ink_dyn_unit_at(cgraph, i, un[0])) {
-        return 0;
+    if (is_mu) {
+        if (!ink_dyn_unit_at_mu(cgraph, i, un[0])) {
+            return 0;
+        }
+    } else {
+        if (!ink_dyn_unit_at(cgraph, i, un[0])) {
+            return 0;
+        }
     }
     int n_units = 1;
     // a second unit (v) whose CONCAT comes before the first unit's conv chain ends
     for (int j = i + 1; j < un[0].sc_idx && n_units < INK_DYN_MAX_UNITS; ++j) {
         if (cgraph->nodes[j]->op == GGML_OP_CONCAT) {
-            if (ink_dyn_unit_at(cgraph, j, un[1]) && un[1].concat->ne[1] == un[0].concat->ne[1] && un[1].M == un[0].M) {
-                n_units = 2;
+            if (is_mu) {
+                if (ink_dyn_unit_at_mu(cgraph, j, un[1]) && un[1].concat->ne[1] == un[0].concat->ne[1] &&
+                        un[1].M == un[0].M && un[1].n_seqs == un[0].n_seqs) {
+                    n_units = 2;
+                }
+            } else {
+                if (ink_dyn_unit_at(cgraph, j, un[1]) && un[1].concat->ne[1] == un[0].concat->ne[1] && un[1].M == un[0].M) {
+                    n_units = 2;
+                }
             }
             break;
         }
@@ -14152,53 +14458,146 @@ static int ggml_cuda_try_fuse_ink_dyn(ggml_backend_cuda_context * ctx, ggml_cgra
     }
     ink_dyn_args args = {};
     args.n_units = n_units;
-    args.ch = ch;
-    args.M  = un[0].M;
-    for (int k = 0; k < n_units; ++k) {
-        ink_dyn_unit & u = un[k];
-        // the new row read for the concat and for ADD(x, y) must be the same values
-        if (!u.xop->data || u.xop->data != u.xnew->data || !ggml_is_contiguous(u.xop) || u.xnew->nb[1] != sizeof(float) ||
-                (u.M > 1 && u.xnew->nb[0] != (size_t) ch*sizeof(float))) {
-            return 0;
-        }
-        ink_dyn_unit_args & a = u.a;
-        a.keep     = (const float *) u.keep->data;
-        a.keep_nb1 = (int64_t) (u.keep->nb[1]/sizeof(float));
-        a.x        = (const float *) u.xnew->data;
-        a.x_nb1    = (int64_t) (u.xnew->nb[1]/sizeof(float));
-        a.x_nb0    = (int64_t) (u.xnew->nb[0]/sizeof(float));
-        a.w        = (const float *) u.w->data;
-        a.w_nb1    = (int64_t) (u.w->nb[1]/sizeof(float));
-        for (int k2 = 0; k2 < a.n_store; ++k2) {
-            a.store[k2] = (float *) u.storev[k2]->data;
-        }
-        a.out      = (float *) u.sc->data;
-        for (int t = 0; t < a.n_terms; ++t) {
-            a.tap[t]     = (const float *) u.tapv[t]->data;
-            a.tap_nb1[t] = (int64_t) (u.tapv[t]->nb[1]/sizeof(float));
-            a.tap_nb2[t] = (int64_t) (u.tapv[t]->nb[2]/sizeof(float));
-        }
-        // no written tensor (outputs, state windows) may overlap any read operand of any unit, or another written one
-        std::vector<const ggml_tensor *> wrs = { u.sc };
-        wrs.insert(wrs.end(), u.storev, u.storev + a.n_store);
-        for (int m = 0; m < n_units; ++m) {
-            const ink_dyn_unit & r = un[m];
-            for (const ggml_tensor * wr : wrs) {
-                if (ink_overlap(wr, r.keep) || ink_overlap(wr, r.xnew) || ink_overlap(wr, r.w) || ink_overlap(wr, r.xop)) {
-                    return 0;
-                }
-                for (int t = 0; t < r.a.n_terms; ++t) {
-                    if (ink_overlap(wr, r.tapv[t])) {
+    args.ch     = ch;
+    args.M      = un[0].M;
+    args.n_seqs = is_mu ? un[0].n_seqs : 1;
+    if (!is_mu) {
+        for (int k = 0; k < n_units; ++k) {
+            ink_dyn_unit & u = un[k];
+            // the new row read for the concat and for ADD(x, y) must be the same values
+            if (!u.xop->data || u.xop->data != u.xnew->data || !ggml_is_contiguous(u.xop) || u.xnew->nb[1] != sizeof(float) ||
+                    (u.M > 1 && u.xnew->nb[0] != (size_t) ch*sizeof(float))) {
+                return 0;
+            }
+            ink_dyn_unit_args & a = u.a;
+            a.keep     = (const float *) u.keep->data;
+            a.keep_nb1 = (int64_t) (u.keep->nb[1]/sizeof(float));
+            a.x        = (const float *) u.xnew->data;
+            a.x_nb1    = (int64_t) (u.xnew->nb[1]/sizeof(float));
+            a.x_nb0    = (int64_t) (u.xnew->nb[0]/sizeof(float));
+            a.w        = (const float *) u.w->data;
+            a.w_nb1    = (int64_t) (u.w->nb[1]/sizeof(float));
+            for (int k2 = 0; k2 < a.n_store; ++k2) {
+                a.store[k2] = (float *) u.storev[k2]->data;
+            }
+            a.out      = (float *) u.sc->data;
+            for (int t = 0; t < a.n_terms; ++t) {
+                a.tap[t]     = (const float *) u.tapv[t]->data;
+                a.tap_nb1[t] = (int64_t) (u.tapv[t]->nb[1]/sizeof(float));
+                a.tap_nb2[t] = (int64_t) (u.tapv[t]->nb[2]/sizeof(float));
+            }
+            // no written tensor (outputs, state windows) may overlap any read operand of any unit, or another written one
+            std::vector<const ggml_tensor *> wrs = { u.sc };
+            wrs.insert(wrs.end(), u.storev, u.storev + a.n_store);
+            for (int m = 0; m < n_units; ++m) {
+                const ink_dyn_unit & r = un[m];
+                for (const ggml_tensor * wr : wrs) {
+                    if (ink_overlap(wr, r.keep) || ink_overlap(wr, r.xnew) || ink_overlap(wr, r.w) || ink_overlap(wr, r.xop)) {
                         return 0;
                     }
+                    for (int t = 0; t < r.a.n_terms; ++t) {
+                        if (ink_overlap(wr, r.tapv[t])) {
+                            return 0;
+                        }
+                    }
+                    const ggml_tensor * rw[1 + INK_DYN_MAX_STORE] = { r.sc };
+                    for (int k2 = 0; k2 < r.a.n_store; ++k2) {
+                        rw[1 + k2] = r.storev[k2];
+                    }
+                    for (int k2 = 0; k2 <= r.a.n_store; ++k2) {
+                        if (rw[k2] != wr && ink_overlap(wr, rw[k2])) {
+                            return 0;
+                        }
+                    }
                 }
-                const ggml_tensor * rw[1 + INK_DYN_MAX_STORE] = { r.sc };
-                for (int k2 = 0; k2 < r.a.n_store; ++k2) {
-                    rw[1 + k2] = r.storev[k2];
+            }
+        }
+    } else {
+        const int n_s = args.n_seqs;
+        const size_t out_bytes = (size_t) ch*(size_t) args.M*(size_t) n_s*sizeof(float);
+        const size_t st_row_bytes = (size_t) 3*(size_t) ch*sizeof(float);
+        for (int k = 0; k < n_units; ++k) {
+            ink_dyn_unit & u = un[k];
+            if (!u.keep->data || !u.xnew->data || !u.w->data || !u.xop->data || !u.sc->data ||
+                    u.xop->data != u.xnew->data || !ggml_is_contiguous(u.xop) || u.xnew->nb[1] != sizeof(float) ||
+                    (u.M > 1 && u.xnew->nb[0] != (size_t) ch*sizeof(float)) ||
+                    u.xnew->nb[2] != (size_t) u.M*(size_t) ch*sizeof(float)) {
+                return 0;
+            }
+            ink_dyn_unit_args & a = u.a;
+            a.keep     = (const float *) u.keep->data;
+            a.keep_nb1 = (int64_t) (u.keep->nb[1]/sizeof(float));
+            a.keep_nb2 = (int64_t) (u.keep->nb[2]/sizeof(float));
+            a.x        = (const float *) u.xnew->data;
+            a.x_nb0    = (int64_t) (u.xnew->nb[0]/sizeof(float));
+            a.x_nb1    = (int64_t) (u.xnew->nb[1]/sizeof(float));
+            a.x_nb2    = (int64_t) (u.xnew->nb[2]/sizeof(float));
+            a.w        = (const float *) u.w->data;
+            a.w_nb1    = (int64_t) (u.w->nb[1]/sizeof(float));
+            for (int k2 = 0; k2 < a.n_store; ++k2) {
+                if (!u.storev[k2]->data) {
+                    return 0;
                 }
-                for (int k2 = 0; k2 <= r.a.n_store; ++k2) {
-                    if (rw[k2] != wr && ink_overlap(wr, rw[k2])) {
+                a.store[k2] = (float *) u.storev[k2]->data;
+            }
+            a.out     = (float *) u.sc->data;
+            a.out_nb2 = (int64_t) u.M*ch;
+            for (int t = 0; t < a.n_terms; ++t) {
+                if (!u.tapv[t]->data) {
+                    return 0;
+                }
+                a.tap[t]     = (const float *) u.tapv[t]->data;
+                a.tap_nb1[t] = (int64_t) (u.tapv[t]->nb[1]/sizeof(float));
+                a.tap_nb2[t] = (int64_t) (u.tapv[t]->nb[2]/sizeof(float));
+                a.tap_nb3[t] = u.tap_4d[t] ? (int64_t) (u.tapv[t]->nb[3]/sizeof(float)) : (int64_t) u.M*a.tap_nb2[t];
+            }
+        }
+        // exact per-sequence slice overlap check across all written and read operands of all units
+        struct ink_dyn_slice {
+            const void * ptr;
+            size_t       stride;
+            size_t       len;
+            int          n_s;
+        };
+        for (int k = 0; k < n_units; ++k) {
+            const ink_dyn_unit & u = un[k];
+            ink_dyn_slice wrs[1 + INK_DYN_MAX_STORE];
+            wrs[0] = { u.sc->data, 0, out_bytes, 1 };
+            for (int k2 = 0; k2 < u.a.n_store; ++k2) {
+                wrs[1 + k2] = { u.storev[k2]->data, (size_t) u.a.store_nb1[k2]*sizeof(float), st_row_bytes, n_s };
+            }
+            const int n_wr = 1 + u.a.n_store;
+            for (int m = 0; m < n_units; ++m) {
+                const ink_dyn_unit & r = un[m];
+                const size_t keep_len = (size_t) (ch - 1)*r.keep->nb[1] + 3*sizeof(float);
+                uintptr_t w0 = 0, w1 = 0;
+                if (!ggml_cuda_gdn_conv_norm_span(r.w, w0, w1)) {
+                    return 0;
+                }
+                for (int wi = 0; wi < n_wr; ++wi) {
+                    const ink_dyn_slice & wr = wrs[wi];
+                    if (ink_dyn_slices_overlap(wr.ptr, wr.stride, wr.len, wr.n_s, r.keep->data, r.keep->nb[2], keep_len, n_s) ||
+                            ink_dyn_slices_overlap(wr.ptr, wr.stride, wr.len, wr.n_s, r.xnew->data, 0, out_bytes, 1) ||
+                            ink_dyn_slices_overlap(wr.ptr, wr.stride, wr.len, wr.n_s, (const void *) w0, 0, (size_t) (w1 - w0), 1)) {
                         return 0;
+                    }
+                    for (int t = 0; t < r.a.n_terms; ++t) {
+                        uintptr_t t0 = 0, t1 = 0;
+                        if (!ggml_cuda_gdn_conv_norm_span(r.tapv[t], t0, t1) ||
+                                ink_dyn_slices_overlap(wr.ptr, wr.stride, wr.len, wr.n_s, (const void *) t0, 0, (size_t) (t1 - t0), 1)) {
+                            return 0;
+                        }
+                    }
+                    for (int ri = 0; ri <= r.a.n_store; ++ri) {
+                        if (m == k && ri == wi) {
+                            continue;
+                        }
+                        const ink_dyn_slice rw = ri == 0
+                            ? ink_dyn_slice { r.sc->data, 0, out_bytes, 1 }
+                            : ink_dyn_slice { r.storev[ri - 1]->data, (size_t) r.a.store_nb1[ri - 1]*sizeof(float), st_row_bytes, n_s };
+                        if (ink_dyn_slices_overlap(wr.ptr, wr.stride, wr.len, wr.n_s, rw.ptr, rw.stride, rw.len, rw.n_s)) {
+                            return 0;
+                        }
                     }
                 }
             }
@@ -14209,7 +14608,23 @@ static int ggml_cuda_try_fuse_ink_dyn(ggml_backend_cuda_context * ctx, ggml_cgra
         args.u[1] = un[1].a;
     }
     ggml_cuda_ink_dyn_conv(*ctx, args);
-    g_ink_fire_dyn++;
+    if (is_mu) {
+        // if conv_ring_plan (GGML_CUDA_CONV_RING_MU_KEEPCAT=1) planned this ssm_conv, mark it consumed so conv_ring_finish accepts it
+        for (int k = 0; k < n_units; ++k) {
+            for (auto & e : ctx->conv_rings) {
+                if (e.conv == un[k].conv) {
+                    e.used = true;
+                }
+            }
+        }
+        g_ink_fire_dyn_mu.fetch_add(1, std::memory_order_relaxed);
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true, std::memory_order_relaxed)) {
+            GGML_LOG_INFO("[INKGLUE DYN MU] fused %d unit(s): n_seqs=%d, ch=%d, M=%d, stores=%d, terms=%d\n",
+                    n_units, args.n_seqs, ch, args.M, un[0].a.n_store, un[0].a.n_terms);
+        }
+    }
+    g_ink_fire_dyn.fetch_add(1, std::memory_order_relaxed);
     return last - i;
 }
 
@@ -16888,7 +17303,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             GGML_LOG_INFO("INKGLUE fired (eval-time, cumulative): situ %d wsum %d clip %d rel %d conv %d mixnorm %d mmg %d lgm %d normq %d prep %d wconv %d router %d nvfp4moe %d situq %d/%d (taken/made) dyn %d mixq %d; nodes %d\n",
                     g_ink_fire[3], g_ink_fire[4], g_ink_fire[5], g_ink_fire[6], g_ink_fire[7], g_ink_fire[8], g_ink_fire[9],
                     g_ink_fire[10], g_ink_fire[11], g_ink_fire[2], g_ink_fire[1], g_ink_fire[12], g_ink_fire[0], ggml_cuda_ink_situq_count(1),
-                    ggml_cuda_ink_situq_count(0), g_ink_fire_dyn, g_ink_fire_mixq, cgraph->n_nodes);
+                    ggml_cuda_ink_situq_count(0), g_ink_fire_dyn.load(), g_ink_fire_mixq, cgraph->n_nodes);
         }
         if (dump_path && !dumped && cgraph->n_nodes >= 1500) {
             ggml_tensor * n0 = cgraph->nodes[cgraph->n_nodes - 1];
@@ -19587,6 +20002,12 @@ int64_t ggml_backend_cuda_fusion_count(ggml_backend_t backend, const char * name
     }
     if (strcmp(name, "ink_kvstore") == 0) {
         return g_fuse_kvstore_count.load();
+    }
+    if (strcmp(name, "ink_dyn") == 0) {
+        return g_ink_fire_dyn.load();
+    }
+    if (strcmp(name, "ink_dyn_mu") == 0) {
+        return g_ink_fire_dyn_mu.load();
     }
     return -1;
 }
