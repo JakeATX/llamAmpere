@@ -1,5 +1,7 @@
 #include "common.cuh"
+#include "ggml-tree1seq.h"
 #include "ssm-conv.cuh"
+#include "ssm-conv-tree.cuh"
 #include "unary.cuh"
 
 // A block owns one complete 128-channel Q/K head (or one V segment).
@@ -484,6 +486,11 @@ static void ssm_conv_ring_prefill_f32_cuda(const ggml_cuda_conv_ring_args & args
 }
 
 void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * bias_add_node, ggml_tensor * silu_dst) {
+    if (ggml_ssm_conv_get_tree_parent(dst) != nullptr) {
+        ggml_cuda_op_ssm_conv_tree(ctx, dst, bias_add_node, silu_dst);
+        return;
+    }
+
     const struct ggml_tensor * src0 = dst->src[0];  // conv_x
     const struct ggml_tensor * src1 = dst->src[1];  // conv1d.weight
     const bool fuse_bias = bias_add_node != nullptr;
@@ -558,6 +565,9 @@ void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, g
 // [channels, n_t]); x must be the ring's new-row operand (the residual the ADD reads). false: not planned / not this shape
 bool ggml_cuda_op_ssm_conv_ring_epi(ggml_backend_cuda_context & ctx, ggml_tensor * conv, const ggml_tensor * x,
         ggml_tensor * out, float scale, float bias, const ggml_tensor * res) {
+    if (ggml_ssm_conv_get_tree_parent(conv) != nullptr) {
+        return false;
+    }
     const ggml_tensor * src0 = conv->src[0];
     const ggml_tensor * src1 = conv->src[1];
     const int64_t nc  = src1->ne[0];

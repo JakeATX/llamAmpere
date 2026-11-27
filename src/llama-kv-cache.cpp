@@ -1,8 +1,10 @@
 #include "llama-kv-cache.h"
+#include "llama-memory-hybrid.h"
 #include "llama-split-buft.h"
 #include "llama-inklsa.h"
 #include "llama-kq-mask-pack.h"
 #include "llama-kv-stream-plan.h"
+#include "ggml-tree1seq.h"
 
 #include "llama-impl.h"
 #include "llama-io.h"
@@ -8764,7 +8766,7 @@ const char * llama_kv_cache::tree1seq_unsupported() const {
 
 bool llama_kv_cache::tree1seq_arm(llama_seq_id seq, const int32_t * parent, int32_t n_cols) {
     tree1.erase(seq);
-    if (tree1seq_unsupported() || seq < 0 || n_cols < 1 || n_cols > 64 || parent == nullptr || parent[0] != -1) {
+    if (tree1seq_unsupported() || seq < 0 || n_cols < 1 || n_cols > GGML_TREE1SEQ_MAX_COLS || parent == nullptr || parent[0] != -1) {
         return false;
     }
     tree1seq_state t;
@@ -8777,6 +8779,9 @@ bool llama_kv_cache::tree1seq_arm(llama_seq_id seq, const int32_t * parent, int3
             return false;
         }
         t.depth[c] = t.depth[p] + 1;
+        if (t.depth[c] > GGML_TREE1SEQ_MAX_DEPTH) {
+            return false;
+        }
         t.anc[c]   = t.anc[p] | (uint64_t(1) << c);
     }
     while (t.n_chain < n_cols && parent[t.n_chain] == t.n_chain - 1) {
@@ -9245,8 +9250,13 @@ bool llama_kv_cache::tree1seq_commit(llama_seq_id seq, const int32_t * path_cols
 }
 
 bool llama_tree1seq_armed(const llama_memory_i * mem, llama_seq_id seq) {
-    const auto * kv = dynamic_cast<const llama_kv_cache *>(mem);
-    return kv != nullptr && kv->tree1seq_armed(seq);
+    if (const auto * kv = dynamic_cast<const llama_kv_cache *>(mem)) {
+        return kv->tree1seq_armed(seq);
+    }
+    if (const auto * hyb = dynamic_cast<const llama_memory_hybrid *>(mem)) {
+        return hyb->tree1seq_armed(seq);
+    }
+    return false;
 }
 
 void llama_tree1seq_check_batch(const llama_memory_i * mem, const llama_batch & batch) {

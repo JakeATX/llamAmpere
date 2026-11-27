@@ -1,6 +1,7 @@
 #include "ggml-backend.h"
 #include "ggml-backend-impl.h"
 #include "ggml-cpu.h"
+#include "ggml-tree1seq.h"
 #include "exl3.h"
 #include "repack.h"
 #include "traits.h"
@@ -519,6 +520,10 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
             return ggml_is_contiguous(op->src[0]);
         case GGML_OP_SSM_SCAN:
             return ggml_get_op_params_i32(op, 0) == 1 || op->src[3]->ne[0] == 1;
+        case GGML_OP_SSM_CONV:
+            return ggml_ssm_conv_tree_parent_valid(op);
+        case GGML_OP_GATED_DELTA_NET:
+            return ggml_gated_delta_net_tree_parent_valid(op);
         default:
             return true;
     }

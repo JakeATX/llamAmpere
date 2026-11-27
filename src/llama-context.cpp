@@ -2211,6 +2211,7 @@ llama_context::~llama_context() {
     }
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
+    tree_commit_sched.reset();
     if (mtp_hidden.consuming && mtp_hidden.consumed) {
         ggml_backend_event_synchronize(mtp_hidden.consumed.get());
     }
@@ -14640,25 +14641,52 @@ uint32_t llama_n_rs_seq(const llama_context * ctx) {
     return ctx->get_cparams().n_rs_seq;
 }
 
-// TREE1SEQ: a plain KV cache only (hybrid/recurrent memory needs the tree recurrence kernel, not written yet)
+// TREE1SEQ: plain KV cache or supported hybrid GDN + plain KV cache (N1/N2)
+ggml_backend_sched_t llama_context::get_tree_commit_sched(size_t min_nodes) {
+    if (tree_commit_sched && tree_commit_sched_max_nodes >= min_nodes) {
+        return tree_commit_sched.get();
+    }
+    const size_t cap = std::max<size_t>(min_nodes, 2048);
+    tree_commit_sched.reset(ggml_backend_sched_new(
+        backend_ptrs.data(),
+        backend_buft.data(),
+        backend_ptrs.size(),
+        cap,
+        /*parallel=*/ false,
+        /*op_offload=*/ cparams.op_offload));
+    tree_commit_sched_max_nodes = tree_commit_sched ? cap : 0;
+    return tree_commit_sched.get();
+}
+
 const char * llama_tree1seq_unsupported(llama_context * ctx) {
-    auto * kv = ctx ? dynamic_cast<llama_kv_cache *>(ctx->get_memory()) : nullptr;
-    if (kv == nullptr) {
-        return "the memory is not a plain KV cache (recurrent/hybrid layers need the tree recurrence kernel; iSWA not handled)";
+    llama_memory_t mem = ctx ? ctx->get_memory() : nullptr;
+    auto * kv  = dynamic_cast<llama_kv_cache *>(mem);
+    auto * hyb = kv == nullptr ? dynamic_cast<llama_memory_hybrid *>(mem) : nullptr;
+    if (kv == nullptr && hyb == nullptr) {
+        return "the memory is neither a plain KV cache nor a supported hybrid GDN+KV cache (iSWA not handled)";
     }
     if (ctx->get_cparams().fused_kv_rows) {
         return "kv_rows (LLAMA_KV_ROWS=1: the KQ mask holds selected rows, not cells)";
     }
-    return kv->tree1seq_unsupported();
+    return kv != nullptr ? kv->tree1seq_unsupported() : hyb->tree1seq_unsupported();
 }
 
 bool llama_tree1seq_set(llama_context * ctx, llama_seq_id seq, const int32_t * parent, int32_t n_cols) {
-    auto * kv = ctx ? dynamic_cast<llama_kv_cache *>(ctx->get_memory()) : nullptr;
-    if (kv != nullptr && ctx->get_cparams().fused_kv_rows) {
-        kv->tree1seq_arm(seq, nullptr, 0); // drops an earlier arm
-        return false;
+    llama_memory_t mem = ctx ? ctx->get_memory() : nullptr;
+    if (auto * kv = dynamic_cast<llama_kv_cache *>(mem)) {
+        if (ctx->get_cparams().fused_kv_rows) {
+            kv->tree1seq_arm(seq, nullptr, 0); // drops an earlier arm
+            return false;
+        }
+        return kv->tree1seq_arm(seq, parent, n_cols);
     }
-    return kv != nullptr && kv->tree1seq_arm(seq, parent, n_cols);
+    if (auto * hyb = dynamic_cast<llama_memory_hybrid *>(mem)) {
+        if (ctx->get_cparams().fused_kv_rows) {
+            return false; // kv_rows: see llama_tree1seq_unsupported
+        }
+        return hyb->tree1seq_arm(seq, parent, n_cols);
+    }
+    return false;
 }
 
 const char * llama_tree1seq_declined(llama_context * ctx, llama_seq_id seq) {
@@ -14667,8 +14695,14 @@ const char * llama_tree1seq_declined(llama_context * ctx, llama_seq_id seq) {
 }
 
 bool llama_tree1seq_commit(llama_context * ctx, llama_seq_id seq, const int32_t * path_cols, int32_t n) {
-    auto * kv = ctx ? dynamic_cast<llama_kv_cache *>(ctx->get_memory()) : nullptr;
-    return kv != nullptr && kv->tree1seq_commit(seq, path_cols, n, ctx);
+    llama_memory_t mem = ctx ? ctx->get_memory() : nullptr;
+    if (auto * kv = dynamic_cast<llama_kv_cache *>(mem)) {
+        return kv->tree1seq_commit(seq, path_cols, n, ctx);
+    }
+    if (auto * hyb = dynamic_cast<llama_memory_hybrid *>(mem)) {
+        return hyb->tree1seq_commit(ctx, seq, path_cols, n);
+    }
+    return false;
 }
 
 bool llama_gdn_replay_enabled(const llama_context * ctx) {

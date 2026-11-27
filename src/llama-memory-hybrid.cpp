@@ -102,9 +102,10 @@ llama_memory_context_ptr llama_memory_hybrid::init_batch(llama_batch_allocr & ba
                 // [TAG_RECURRENT_ROLLBACK_SPLITS]
                 // the trailing (1 + n_rs_seq) tokens of each seq must stay in the same ubatch
                 //   so that the rollback snapshots remain valid
-                const uint32_t n_rs_seq = mem_recr->n_rs_seq;
+                const uint32_t n_rs_seq    = mem_recr->n_rs_seq;
+                const uint32_t n_keep_tail = std::max<uint32_t>(n_rs_seq > 0 ? n_rs_seq + 1 : 0, mem_recr->tree1seq_armed_cols());
 
-                ubatch = balloc.split_equal(n_ubatch, !unified, n_rs_seq > 0 ? n_rs_seq + 1 : 0, rsplit.fn(),
+                ubatch = balloc.split_equal(n_ubatch, !unified, n_keep_tail, rsplit.fn(),
                         rsplit.strict_fn(), rsplit.n_mixed_min(), rsplit.set_fn());
             }
 
@@ -287,6 +288,38 @@ llama_memory_recurrent * llama_memory_hybrid::get_mem_recr() const {
     return mem_recr.get();
 }
 
+const char * llama_memory_hybrid::tree1seq_unsupported() const {
+    if (const char * why = mem_attn->tree1seq_unsupported()) {
+        return why;
+    }
+    return mem_recr->tree1seq_unsupported();
+}
+
+bool llama_memory_hybrid::tree1seq_arm(llama_seq_id seq, const int32_t * parent, int32_t n_cols) {
+    if (tree1seq_unsupported() != nullptr) {
+        return false;
+    }
+    if (!mem_attn->tree1seq_arm(seq, parent, n_cols)) {
+        return false;
+    }
+    if (!mem_recr->tree1seq_arm(seq, parent, n_cols)) {
+        mem_attn->tree1seq_disarm(seq);
+        return false;
+    }
+    return true;
+}
+
+bool llama_memory_hybrid::tree1seq_armed(llama_seq_id seq) const {
+    return mem_attn->tree1seq_armed(seq) && mem_recr->tree1seq_armed(seq);
+}
+
+bool llama_memory_hybrid::tree1seq_commit(llama_context * lctx, llama_seq_id seq, const int32_t * path_cols, int32_t n) {
+    if (!mem_recr->tree1seq_commit(lctx, seq, path_cols, n)) {
+        return false;
+    }
+    return mem_attn->tree1seq_commit(seq, path_cols, n);
+}
+
 llama_memory_hybrid_context::llama_memory_hybrid_context(llama_memory_status status) : status(status) {}
 
 llama_memory_hybrid_context::llama_memory_hybrid_context(llama_memory_hybrid * mem, bool single_seq) :
@@ -372,7 +405,7 @@ std::vector<uint32_t> llama_memory_hybrid_context::b1_ubatch_sizes() const {
 }
 
 bool llama_memory_hybrid_context::tree1seq_live(const llama_ubatch * ubatch) const {
-    return ctx_attn ? ctx_attn->tree1seq_live(ubatch) : false;
+    return (ctx_attn && ctx_attn->tree1seq_live(ubatch)) || (ctx_recr && ctx_recr->tree1seq_live(ubatch));
 }
 
 llama_memory_status llama_memory_hybrid_context::get_status() const {

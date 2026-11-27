@@ -480,6 +480,7 @@ public:
     // commit keeps a chain prefix only (llama_tree1seq_declined tells the caller to walk the chain).
     const char * tree1seq_unsupported() const; // nullptr = supported
     bool tree1seq_arm(llama_seq_id seq, const int32_t * parent, int32_t n_cols);
+    void tree1seq_disarm(llama_seq_id seq) { tree1.erase(seq); }
     bool tree1seq_armed(llama_seq_id seq) const { auto it = tree1.find(seq); return it != tree1.end() && it->second.armed; }
     const char * tree1seq_declined(llama_seq_id seq) const { auto it = tree1.find(seq); return it == tree1.end() ? nullptr : it->second.declined; }
     void tree1seq_check_batch(const llama_batch & batch);

@@ -16,6 +16,7 @@ static void ggml_cuda_q8p_to_blocks(const ggml_tensor * t) {
     }
 }
 #include "ggml-impl.h"
+#include "ggml-tree1seq.h"
 #include "ggml-backend-impl.h"
 #include "ggml-alloc-impl.h"
 
@@ -123,6 +124,7 @@ static void ggml_cuda_q8p_to_blocks(const ggml_tensor * t) {
 #include "ggml-cuda/wkv.cuh"
 #include "ggml-cuda/gla.cuh"
 #include "ggml-cuda/gated_delta_net.cuh"
+#include "ggml-cuda/gated-delta-net-tree.cuh"
 #include "ggml-cuda/dsv4-hc.cuh"
 #include "ggml-cuda/hc-fused.cuh"
 #include "ggml-cuda/set.cuh"
@@ -5700,9 +5702,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             break;
         case GGML_OP_GATED_DELTA_NET:
             if (ggml_cuda_gdn_rec_side_marked(dst)) {
-                ggml_cuda_op_gated_delta_net_rec_side(ctx, dst);  // [GDNREC]
-            } else {
-                ggml_cuda_op_gated_delta_net(ctx, dst);
+                ggml_cuda_op_gated_delta_net_rec_side(ctx, dst);  // [GDNREC] (never a TREE1SEQ node, see the mark pass)
+            } else if (!ggml_cuda_op_gated_delta_net(ctx, dst)) {
+                return false;
             }
             break;
         case GGML_OP_DSV4_HC_COMB:
@@ -5910,6 +5912,11 @@ static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
         CUDA_CHECK(status);
     } else {
         CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+    }
+
+    if (ggml_cuda_tree1seq_check_error(cuda_ctx->device)) {
+        GGML_LOG_ERROR("%s: gated_delta_net_tree_cuda flagged a tree slot overflow or invalid parent on device %d\n",
+                __func__, cuda_ctx->device);
     }
 
     GGML_UNUSED(backend);
@@ -7617,7 +7624,7 @@ static int ggml_cuda_try_gdn_cache_fusion(
     const ggml_tensor * gdn = cgraph->nodes[node_idx];
     // the kernel skips the snapshot tail, so the gdn output must not be a graph output
     if (gdn->op != GGML_OP_GATED_DELTA_NET || gdn->type != GGML_TYPE_F32 ||
-        (gdn->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        (gdn->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_gated_delta_net_get_tree_parent(gdn) != nullptr) {
         return 0;
     }
     // emit_mode 1/2 (ingredients) use a different output layout (ingredient slots plus a
@@ -7780,7 +7787,8 @@ static int32_t ggml_cuda_gdn_state_read_nonempty_uses(const ggml_cgraph * cgraph
 // structural match (no data pointers: also runs in graph_optimize before allocation): the GET_ROWS whose
 // output reaches gdn->src[5] and nothing else, or nullptr
 static const ggml_tensor * ggml_cuda_gdn_state_read_source(const ggml_cgraph * cgraph, const ggml_tensor * gdn) {
-    if (gdn->op != GGML_OP_GATED_DELTA_NET || gdn->type != GGML_TYPE_F32 || (gdn->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+    if (gdn->op != GGML_OP_GATED_DELTA_NET || gdn->type != GGML_TYPE_F32 ||
+        (gdn->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || ggml_gated_delta_net_get_tree_parent(gdn) != nullptr) {
         return nullptr;
     }
     const ggml_tensor * s = gdn->src[5];
@@ -8078,7 +8086,8 @@ static void ggml_cuda_gdn_replay_direct_plan(ggml_backend_cuda_context * cuda_ct
     for (int gi = 0; gi < cgraph->n_nodes; ++gi) {
         const ggml_tensor * gdn = cgraph->nodes[gi];
         if (gdn->op != GGML_OP_GATED_DELTA_NET || gdn->type != GGML_TYPE_F32 || gdn->data == nullptr ||
-            (gdn->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_get_op_params_i32(gdn, 1) == 0 || ggml_get_op_params_i32(gdn, 2) <= 0) {
+            (gdn->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_gated_delta_net_get_tree_parent(gdn) != nullptr ||
+            ggml_get_op_params_i32(gdn, 1) == 0 || ggml_get_op_params_i32(gdn, 2) <= 0) {
             if (gdn->op == GGML_OP_GATED_DELTA_NET && ggml_cuda_gdn_direct_debug_on()) {
                 ggml_cuda_gdn_direct_debug(gdn, "not a prefixed call");
             }
@@ -8472,6 +8481,9 @@ static bool ggml_cuda_conv_ring_match_at(const ggml_cgraph * cgraph, int conv_id
         m.why = why;
         return false;
     };
+    if (ggml_ssm_conv_get_tree_parent(conv) != nullptr) {
+        return refuse("tree1seq short-conv");
+    }
     if (concat->op != GGML_OP_CONCAT || ggml_get_op_params_i32(concat, 0) != 0) {
         return refuse("input not a dim-0 concat");
     }
@@ -8775,6 +8787,9 @@ static bool ggml_cuda_gdn_conv_norm_match(const ggml_cgraph * graph, int i, floa
         }
     }
     const ggml_tensor * conv = graph->nodes[i], * mixed = graph->nodes[i + 1];
+    if (ggml_ssm_conv_get_tree_parent(conv) != nullptr) {
+        return false;
+    }
     const int64_t ch = conv->ne[0], nt = conv->ne[1], ns = conv->ne[2];
     if (ch < 384 || ch % 128 || nt < 1 || (!any_width && nt > GGML_CUDA_CONV_RING_MAX_T) || ns < 1 ||
         ch > INT_MAX/(4*nt) || ns > INT_MAX/(4*nt*ch) || conv->ne[3] != 1 ||
@@ -13250,7 +13265,8 @@ static int ggml_cuda_try_fuse_ink_conv_epi(ggml_backend_cuda_context * ctx, ggml
     ggml_tensor * conv = cgraph->nodes[i];
     // [CONVRING4U] n_seqs > 1 only with GGML_CUDA_CONV_RING_MU_EPI=1 (the ring kernel then indexes res per sequence)
     if (!on || conv->op != GGML_OP_SSM_CONV || conv->type != GGML_TYPE_F32 ||
-            (conv->ne[2] != 1 && !ggml_cuda_conv_ring_mu_epi_enabled())) {
+            (conv->ne[2] != 1 && !ggml_cuda_conv_ring_mu_epi_enabled()) ||
+            ggml_ssm_conv_get_tree_parent(conv) != nullptr) {
         return 0;
     }
     ggml_tensor * add = nullptr;
@@ -14068,7 +14084,7 @@ static int ggml_cuda_try_fuse_ink_wconv(ggml_backend_cuda_context * ctx, ggml_cg
                     }
                 }
             }
-            if (t->op == GGML_OP_SSM_CONV && t->src[0] == cc) {
+            if (t->op == GGML_OP_SSM_CONV && t->src[0] == cc && ggml_ssm_conv_get_tree_parent(t) == nullptr) {
                 conv = t;
                 continue;
             }
@@ -14215,7 +14231,7 @@ static int ggml_cuda_try_fuse_q8tc_fwo(ggml_backend_cuda_context * ctx, ggml_cgr
                     }
                 }
             }
-            if (t->op == GGML_OP_SSM_CONV && t->src[0] == cc) {
+            if (t->op == GGML_OP_SSM_CONV && t->src[0] == cc && ggml_ssm_conv_get_tree_parent(t) == nullptr) {
                 conv = t;
                 continue;
             }
@@ -14532,7 +14548,7 @@ static bool ink_dyn_unit_at(const ggml_cgraph * cgraph, int ci, ink_dyn_unit & u
         ggml_tensor * t = cgraph->nodes[j];
         if (t->op == GGML_OP_CPY && t->src[0]->op == GGML_OP_VIEW && t->src[0]->view_src == C) {
             cpys.push_back(t);
-        } else if (t->op == GGML_OP_SSM_CONV && t->src[0] == C) {
+        } else if (t->op == GGML_OP_SSM_CONV && t->src[0] == C && ggml_ssm_conv_get_tree_parent(t) == nullptr) {
             conv = t;
             conv_idx = j;
         }
@@ -15626,7 +15642,7 @@ static int ggml_cuda_try_fuse_kvconv(ggml_backend_cuda_context * ctx, ggml_cgrap
         return 0;
     }
     ggml_tensor * c1 = cgraph->nodes[i];
-    if (c1->op != GGML_OP_SSM_CONV) {
+    if (c1->op != GGML_OP_SSM_CONV || ggml_ssm_conv_get_tree_parent(c1) != nullptr) {
         return 0;
     }
     const int n1 = ggml_cuda_try_fuse_ink_conv_epi(nullptr, cgraph, i);
@@ -15640,7 +15656,7 @@ static int ggml_cuda_try_fuse_kvconv(ggml_backend_cuda_context * ctx, ggml_cgrap
     }
     int j = -1;
     for (int k = last1 + 1; k < cgraph->n_nodes && k <= last1 + 48; ++k) {
-        if (cgraph->nodes[k]->op == GGML_OP_SSM_CONV) {
+        if (cgraph->nodes[k]->op == GGML_OP_SSM_CONV && ggml_ssm_conv_get_tree_parent(cgraph->nodes[k]) == nullptr) {
             j = k;
             break;
         }
@@ -17813,7 +17829,7 @@ static void ggml_cuda_gdn_rec_side_mark(ggml_cgraph * g) {
         }
         ++n_gdn;
         const ggml_tensor * v = t->src[2];
-        if (t->type != GGML_TYPE_F32 || ggml_get_op_params_i32(t, 1) == 0 || v == nullptr ||
+        if (t->type != GGML_TYPE_F32 || ggml_gated_delta_net_get_tree_parent(t) != nullptr || ggml_get_op_params_i32(t, 1) == 0 || v == nullptr ||
                 v->ne[2] * v->ne[3] > GGML_CUDA_GDN_SIDE_MAX_ROWS) {
             continue;
         }
@@ -18109,8 +18125,9 @@ static void ggml_cuda_launch_stats_add(int n_nodes, int64_t pre_us, int64_t laun
     }
 }
 
-static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, uint64_t graph_key) {
+static bool ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, uint64_t graph_key) {
     bool graph_evaluated_or_captured = false;
+    bool graph_failed = false;
 #ifdef USE_CUDA_GRAPH
     // [GLCHUNK] chunked capture state: chunk_next = node index of the next cut (INT_MAX = no cuts this capture)
     ggml_cuda_graph * chunk_graph = use_cuda_graph && ggml_cuda_graph_chunk_nodes() > 0 ? cuda_ctx->cuda_graph(graph_key) : nullptr;
@@ -18664,6 +18681,11 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 }
                 host_block.end("node", node);
                 if (!ok) {
+                    if (node->op == GGML_OP_GATED_DELTA_NET && ggml_gated_delta_net_get_tree_parent(node) != nullptr) {
+                        GGML_LOG_ERROR("%s: refused %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
+                        graph_failed = true;
+                        break;
+                    }
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
                 }
                 GGML_ASSERT(ok);
@@ -18696,7 +18718,11 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 op_times->finish(op_times_stream, cgraph);
             }
             // [HCPN] every queued hc_pre must have run: its xn was never written
-            GGML_ASSERT(g_hc_pre_xn_pending.empty() && "GGML_CUDA_HC_PRE_XN: a queued hc_pre was not reached");
+            if (graph_failed) {
+                g_hc_pre_xn_pending.clear();
+            } else {
+                GGML_ASSERT(g_hc_pre_xn_pending.empty() && "GGML_CUDA_HC_PRE_XN: a queued hc_pre was not reached");
+            }
             if (autofuse) {
                 ggml_cuda_autofuse_report(*cuda_ctx, *autofuse);
             }
@@ -18736,6 +18762,18 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 #ifdef USE_CUDA_GRAPH
         ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
         if (use_cuda_graph && cuda_graph_update_required) { // End CUDA graph capture
+            if (graph_failed) {
+                cudaGraph_t tmp_graph = nullptr;
+                (void) cudaStreamEndCapture(cuda_ctx->stream(), &tmp_graph);
+                if (tmp_graph != nullptr) {
+                    (void) cudaGraphDestroy(tmp_graph);
+                }
+                std::lock_guard<std::mutex> lock(ggml_cuda_lock);
+                if (ggml_cuda_lock_counter.fetch_sub(1, std::memory_order_relaxed) == 1) {
+                    ggml_cuda_lock_cv.notify_all();
+                }
+                return false;
+            }
             if (n_chunk_cut > 0) {
                 // [GLCHUNK] the last chunk: earlier chunks were launched at their cuts
                 ggml_cuda_graph_chunk_launch(cuda_ctx, graph, graph_key, n_chunk_cut);
@@ -18776,6 +18814,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 ggml_cuda_lock_cv.notify_all();
             }
         } else {
+            if (graph_failed) {
+                return false;
+            }
             graph_evaluated_or_captured = true; // ggml graph has been directly evaluated
         }
     }
@@ -18814,9 +18855,13 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         ggml_cuda_moe_cache_device_graph_record(cuda_ctx->device, cuda_graph_update_required, cgraph);
 #else
         GGML_UNUSED(graph_key);
+        if (graph_failed) {
+            return false;
+        }
         graph_evaluated_or_captured = true;
 #endif  // USE_CUDA_GRAPH
     }
+    return true;
 }
 
 #ifdef USE_CUDA_GRAPH
@@ -19172,10 +19217,10 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     }
 
     cuda_ctx->i8qk_mask_graph = cgraph;
-    ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph_key);
+    const bool ok = ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph_key);
     cuda_ctx->i8qk_mask_graph = nullptr;
 
-    return GGML_STATUS_SUCCESS;
+    return ok ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
 }
 
 static void ggml_backend_cuda_event_record(ggml_backend_t backend, ggml_backend_event_t event) {
@@ -20627,6 +20672,12 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             }
         }
         case GGML_OP_SSM_CONV: {
+            if (ggml_ssm_conv_get_tree_parent(op) != nullptr) {
+                return ggml_ssm_conv_tree_parent_valid(op) &&
+                       op->src[0]->type == GGML_TYPE_F32 &&
+                       op->src[1]->type == GGML_TYPE_F32 &&
+                       op->type         == GGML_TYPE_F32;
+            }
             // assumes d_inner % threads == 0
             return op->src[0]->ne[1] % 128 == 0;
         }
@@ -20704,6 +20755,11 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         case GGML_OP_GATED_DELTA_NET:
             // emit_mode==0 (full snapshots) and emit_mode 1/2 (replay ingredients, compact in 2)
             // implemented; upstream #29193 enabled the op on MUSA as well.
+            if (ggml_gated_delta_net_get_tree_parent(op) != nullptr) {
+                const int64_t S_v = op->src[2]->ne[0];
+                return ggml_gated_delta_net_tree_parent_valid(op) &&
+                       (S_v == 16 || S_v == 32 || S_v == 64 || S_v == 128);
+            }
             return true;
         case GGML_OP_DSV4_HC_COMB:
             return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&

@@ -1,4 +1,5 @@
 #include "models.h"
+#include "ggml-tree1seq.h"
 #include "llama-impl.h"
 #include "llama-lsa.h"
 #include "llama-kv-cache.h"
@@ -1055,6 +1056,9 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
     cb(state, "state_predelta", il);
 
     ggml_tensor * conv_output_proper = ggml_ssm_conv(ctx0, conv_input, conv_kernel);
+    if (inp->tree_parent != nullptr) {
+        ggml_ssm_conv_set_tree_parent(conv_output_proper, inp->tree_parent);
+    }
     cb(conv_output_proper, "conv_output_raw", il);
 
     ggml_tensor * conv_output_silu = ggml_silu(ctx0, conv_output_proper);

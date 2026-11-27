@@ -15,6 +15,7 @@
 #include "vec.h"
 #include "ops.h"
 #include "ggml.h"
+#include "ggml-tree1seq.h"
 #include "common.h"
 #include "ggml-ai4.h"
 #include "ggml-ai4-decode.h"
@@ -3999,11 +4000,13 @@ struct ggml_cplan ggml_graph_plan(
                     } break;
                 case GGML_OP_GATED_DELTA_NET:
                     {
-                        const int64_t S_v        = node->src[2]->ne[0];
-                        const int64_t K          = ggml_get_op_params_i32(node, 0);
-                        const int64_t emit_mode  = ggml_get_op_params_i32(node, 1);
-                        const bool    use_scratch = (K > 1) || (emit_mode != 0);
-                        const int64_t per_thread = S_v + (use_scratch ? S_v * S_v : 0);
+                        const int64_t S_v         = node->src[2]->ne[0];
+                        const int64_t K           = ggml_get_op_params_i32(node, 0);
+                        const int64_t emit_mode   = ggml_get_op_params_i32(node, 1);
+                        const bool    is_tree     = ggml_gated_delta_net_get_tree_parent(node) != NULL;
+                        const bool    use_scratch = (K > 1) || (emit_mode != 0) || is_tree;
+                        const int64_t state_bufs  = is_tree ? (1 + GGML_TREE1SEQ_MAX_LIVE) : (use_scratch ? 1 : 0);
+                        const int64_t per_thread  = S_v + state_bufs * S_v * S_v;
                         cur = per_thread * sizeof(float) * n_tasks;
                     } break;
                 case GGML_OP_TURBO_WHT:
