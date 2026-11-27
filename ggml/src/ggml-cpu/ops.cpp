@@ -5363,6 +5363,45 @@ static void ggml_compute_forward_get_rows_q(
     const int ir0 = dr*ith;
     const int ir1 = MIN(ir0 + dr, nr);
 
+    // Large mapped tables can fault on every random row. Visit source rows in
+    // file order within each worker, keeping the original destination and decoder.
+    static const bool sort_rows = [] {
+        const char * e = getenv("GGML_CPU_GET_ROWS_SORT");
+        return e != nullptr && strcmp(e, "1") == 0;
+    }();
+    if (sort_rows && nr >= 1024 && ne01 >= 1024 && ir0 < ir1) {
+        struct row_read { size_t src; int64_t out; };
+        std::vector<row_read> order;
+        order.reserve(ir1 - ir0);
+        for (int64_t i = ir0; i < ir1; ++i) {
+            const int64_t i12 = i/(ne11*ne10);
+            const int64_t i11 = (i - i12*ne11*ne10)/ne10;
+            const int64_t i10 = i % ne10;
+            const int64_t row = *(int32_t *) ((char *) src1->data + i10*nb10 + i11*nb11 + i12*nb12);
+            GGML_ASSERT(row >= 0 && row < ne01);
+            order.push_back({row*nb01 + i11*nb02 + i12*nb03, i});
+        }
+        std::sort(order.begin(), order.end(), [](const row_read & a, const row_read & b) {
+            return a.src < b.src;
+        });
+        for (const row_read & row : order) {
+            const int64_t i12 = row.out/(ne11*ne10);
+            const int64_t i11 = (row.out - i12*ne11*ne10)/ne10;
+            const int64_t i10 = row.out % ne10;
+            dequantize_row_q((const char *) src0->data + row.src,
+                    (float *) ((char *) dst->data + i10*nb1 + i11*nb2 + i12*nb3), nc);
+        }
+        static const bool trace = [] {
+            const char * e = getenv("GGML_CPU_GET_ROWS_SORT_TRACE");
+            return e != nullptr && strcmp(e, "1") == 0;
+        }();
+        if (trace && ith == 0) {
+            GGML_LOG_INFO("[get-rows-sort] type=%s width=%lld rows=%lld table_rows=%lld threads=%d worker_rows=%zu\n",
+                    ggml_type_name(type), (long long) nc, (long long) nr, (long long) ne01, nth, order.size());
+        }
+        return;
+    }
+
     for (int64_t i = ir0; i < ir1; ++i) {
         const int64_t i12 = i/(ne11*ne10);
         const int64_t i11 = (i - i12*ne11*ne10)/ne10;

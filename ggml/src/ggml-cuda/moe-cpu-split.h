@@ -8,6 +8,8 @@
 // moe-cpu-split.cpp, which the host compiler builds with the CPU flags (AVX2 on the Zen 3 build).
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 
 #define MOE_CS_MAX_EXPERTS 16   // CPU experts per layer
 #define MOE_CS_MAX_ROUTES  32   // CPU routes (token, expert slot) per layer
@@ -19,13 +21,45 @@ struct moe_cs_job {
     alignas(128) int32_t layer;
     int32_t n_exp;
     int32_t n_route;
-    int32_t pad;
+    int32_t timeout_abort;   // fork CPUSPLIT88: GGML_MOE_CPU_SPLIT_TIMEOUT_ABORT=1 (host sets once; 0 = old break-and-read)
     int32_t expert[MOE_CS_MAX_EXPERTS];
     int32_t first[MOE_CS_MAX_EXPERTS + 1];   // routes of expert i are [first[i], first[i+1]) in x / out row order
     int32_t input_row[MOE_CS_MAX_ROUTES];    // equal IDs mean identical input rows within this job
     alignas(128) volatile unsigned long long gpu_timeouts;
     alignas(128) volatile unsigned long long busy_ns;   // host time of the last card job, written before `done`
 };
+
+// fork CPUSPLIT88: true once the card should stop waiting for job `seq`. Past the 2 s deadline the old behaviour
+// counts a timeout and stops waiting (the join then reads stale rows); with *abort_late != 0 (read only past the
+// deadline) it aborts before any read.
+#if defined(__CUDACC__) || defined(__HIPCC__)
+__host__ __device__ __forceinline__
+#else
+inline
+#endif
+bool moe_cs_wait_over(unsigned long long done, unsigned long long seq, unsigned long long elapsed_ns,
+        volatile unsigned long long * timeouts, const volatile int32_t * abort_late) {
+    if (done >= seq) {
+        return true;
+    }
+    if (elapsed_ns <= 2000000000ULL) {
+        return false;
+    }
+    if (timeouts) {
+        *timeouts = *timeouts + 1;
+    }
+    // the flag is read only past the deadline: the flag-off wait never touches it
+    if (abort_late && *abort_late) {
+        printf("CPU split job timeout: seq=%llu done=%llu; aborting before result read\n", seq, done);
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+        __threadfence_system();
+        __trap();
+#else
+        std::abort();
+#endif
+    }
+    return true;
+}
 
 // One projection bank of one layer, as the host reads it.
 struct moe_cs_role {

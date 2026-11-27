@@ -3287,6 +3287,39 @@ struct test_get_rows : public test_case {
     }
 };
 
+struct test_get_rows_sorted : public test_get_rows {
+    using test_get_rows::test_get_rows;
+    ggml_tensor * result = nullptr;
+    int replay = 0;
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        // GET_ROWS alone caps the graph at one worker. Keep a parallel node in the whole graph.
+        ggml_tensor * workers = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 32, 7);
+        ggml_tensor * parallel = ggml_mul(ctx, workers, workers);
+        ggml_set_name(parallel, "get_rows_worker_probe");
+        ggml_build_forward_expand(gf, parallel);
+        result = test_get_rows::build_graph(ctx);
+        return result;
+    }
+    bool run_whole_graph() override { return true; }
+    int graph_replays() override { return 4; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return {result}; }
+    bool verify_backend_result(ggml_backend_t backend) override {
+        GGML_UNUSED(backend);
+        const char * dir = getenv("GGML_TEST_GET_ROWS_SORT_DUMP");
+        GGML_ASSERT(dir);   // rows come from rand(): same case list and order in both runs = same rows
+        std::vector<uint8_t> bytes(ggml_nbytes(result));
+        ggml_backend_tensor_get(result, bytes.data(), 0, bytes.size());
+        const std::string key = vars();
+        const std::string path = std::string(dir) + "/" + std::to_string(tbo_fnv1a(key.data(), key.size())) +
+                "-" + std::to_string(replay++) + ".bin";
+        FILE * f = fopen(path.c_str(), "wb");
+        GGML_ASSERT(f && fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size());
+        GGML_ASSERT(fclose(f) == 0);
+        return true;
+    }
+};
+
 struct test_get_rows_narrow : public test_get_rows {
     using test_get_rows::test_get_rows;
 
@@ -23408,6 +23441,19 @@ static void add_inkq8pf_cases(std::vector<std::unique_ptr<test_case>> & tc, bool
 
 static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+
+    // fork AIPFAST-PLE: GGML_TEST_GET_ROWS_SORT_CASES=1 limits the eval list to the sorted row-gather fixture
+    // (run with GGML_CPU_GET_ROWS_SORT unset and =1, GGML_TEST_GET_ROWS_SORT_DUMP=<dir>, then compare the dumps).
+    if (getenv("GGML_TEST_GET_ROWS_SORT_CASES")) {
+        for (ggml_type type : {GGML_TYPE_IQ4_NL, GGML_TYPE_Q8_0, GGML_TYPE_F32}) {
+            for (int rows : {1023, 1024, 8192}) {
+                test_cases.emplace_back(new test_get_rows_sorted(type, 160, 8192, rows));
+            }
+            test_cases.emplace_back(new test_get_rows_sorted(type, 160, 8192, 4096, 2, 3, true, true));
+            test_cases.emplace_back(new test_get_rows_sorted(type, 160, 17, 1024));
+        }
+        return test_cases;
+    }
     if (getenv("GGML_TEST_INK_Q8_0_MOE") != nullptr) {
         add_ink_q8_0_moe_cases(test_cases, false);
         return test_cases;
@@ -34912,7 +34958,18 @@ int main(int argc, char ** argv) {
         ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
         auto ggml_backend_set_n_threads_fn = (ggml_backend_set_n_threads_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_n_threads");
         if (ggml_backend_set_n_threads_fn) {
-            ggml_backend_set_n_threads_fn(backend.get(), std::max<int>(1, N_THREADS/2));
+            int n_threads = std::max<int>(1, N_THREADS/2);
+            if (getenv("GGML_TEST_GET_ROWS_SORT_CASES")) {
+                const char * e = getenv("GGML_TEST_GET_ROWS_SORT_THREADS");
+                if (e) {
+                    char * end = nullptr;
+                    const long requested = strtol(e, &end, 10);
+                    GGML_ASSERT(end != e && *end == '\0' && requested >= 1 && requested <= 256);
+                    n_threads = (int) requested;
+                }
+                fprintf(stderr, "[get-rows-sort-test] backend=%s threads=%d\n", ggml_backend_name(backend.get()), n_threads);
+            }
+            ggml_backend_set_n_threads_fn(backend.get(), n_threads);
         }
 
         size_t free, total;  // NOLINT

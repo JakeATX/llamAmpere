@@ -10330,6 +10330,11 @@ static void moe_cs_prepare(moe_cache_session & session) {
         void * p = nullptr;
         bool ok = cudaHostAlloc(&p, sizeof(moe_cs_job), cudaHostAllocMapped) == cudaSuccess;
         if (ok) { g_cs_job_h = (moe_cs_job *) p; memset(p, 0, sizeof(moe_cs_job)); ok = cudaHostGetDevicePointer((void **) &g_cs_job_d, p, 0) == cudaSuccess; }
+        if (ok) {
+            const char * ta = getenv("GGML_MOE_CPU_SPLIT_TIMEOUT_ABORT");   // fork CPUSPLIT88, default off
+            g_cs_job_h->timeout_abort = (ta && atoi(ta) != 0) ? 1 : 0;
+            if (g_cs_job_h->timeout_abort) { MOE_CACHE_LOG("[moe-cache] cpu split: TIMEOUT_ABORT ENGAGED\n"); }
+        }
         const size_t xb = MOE_CS_MAX_ROUTES * g_cs_x_stride * sizeof(float);
         const size_t ob = MOE_CS_MAX_ROUTES * g_cs_out_stride * sizeof(float);
         if (ok) { ok = cudaHostAlloc(&p, xb, cudaHostAllocMapped) == cudaSuccess; }
@@ -10447,8 +10452,23 @@ static void moe_cs_prepare(moe_cache_session & session) {
             }
         }
         const bool first = moe_cs_env_float("GGML_MOE_CPU_SPLIT_FIRST", 0.0f) != 0.0f;
+        // fork CPUSPLIT88: GGML_MOE_CPU_SPLIT_PARTIAL_AUTO=1 turns partial misses on when the probed link makes even the
+        // smallest projection copy dearer than one host job (default off). As in the original: any GGML_MOE_CPU_SPLIT_FIRST
+        // value (=0 included) skips the auto choice, and an explicit GGML_MOE_CPU_SPLIT_PARTIAL still wins.
+        const char * first_env = getenv("GGML_MOE_CPU_SPLIT_FIRST");
+        bool partial_auto = false;
+        if (moe_cs_env_float("GGML_MOE_CPU_SPLIT_PARTIAL_AUTO", 0.0f) != 0.0f && cpu_ok && !(first_env && *first_env) &&
+                timed_layer >= 0 && timed_layer < (int) session.mj_groups.size()) {
+            const auto & group = session.mj_groups[timed_layer];
+            if (group[0] && group[1] && group[2]) {
+                float bytes[3];
+                for (int k = 0; k < 3; ++k) { bytes[k] = (float) moe_missjoin_copy_bytes(*group[k]); }
+                partial_auto = moe_cs_auto_partial(g_cs_route_ns, g_cs_fixed_ns, g_cs_ns_per_byte, bytes);
+            }
+            MOE_CACHE_LOG("[moe-cache] cpu split: PARTIAL_AUTO ENGAGED -> partial experts %s\n", partial_auto ? "on" : "off");
+        }
         g_cs_adapt = moe_cs_env_float("GGML_MOE_CPU_SPLIT_ADAPT", first ? 1.0f : 0.0f) != 0.0f ? 1 : 0;
-        g_cs_partial = moe_cs_env_float("GGML_MOE_CPU_SPLIT_PARTIAL", first ? 1.0f : 0.0f) != 0.0f ? 1 : 0;
+        g_cs_partial = moe_cs_env_float("GGML_MOE_CPU_SPLIT_PARTIAL", first || partial_auto ? 1.0f : 0.0f) != 0.0f ? 1 : 0;
         if (g_cs_share >= 0.0f) { g_cs_partial = 1; }
         g_cs_floor_ns = std::max(0.0f, moe_cs_env_float("GGML_MOE_CPU_SPLIT_FLOOR_US", first ? 4.0f : 0.0f)) * 1000.0f;
         g_cs_link_w = std::max(0.05f, moe_cs_env_float("GGML_MOE_CPU_SPLIT_LINK_WEIGHT", 1.0f));
@@ -11235,12 +11255,9 @@ static __global__ void moe_cs_join_kernel(moe_cs_plan_dev * plan, moe_cs_job * j
     }
     if (threadIdx.x == 0) {
         const unsigned long long t0 = moe_cs_now_ns();
-        while (moe_cs_ld_sys(&job->done) < seq) {
+        while (!moe_cs_wait_over(moe_cs_ld_sys(&job->done), seq, moe_cs_now_ns() - t0,
+                blockIdx.x == 0 ? &job->gpu_timeouts : nullptr, &job->timeout_abort)) {
             __nanosleep(256);
-            if (moe_cs_now_ns() - t0 > 2000000000ULL) {
-                if (blockIdx.x == 0) { job->gpu_timeouts = job->gpu_timeouts + 1; }
-                break;
-            }
         }
         if (blockIdx.x == 0) {
             plan->stat_wait_ns += moe_cs_now_ns() - t0;

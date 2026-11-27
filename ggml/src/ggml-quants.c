@@ -843,6 +843,20 @@ static inline int nearest_int(float fval) {
     return (i & 0x007fffff) - 0x00400000;
 }
 
+// GGML_Q8K_NOFMA=1: Q8_K activation rounding without FMA contraction (same bytes on every compiler/ISA). Default off.
+int ggml_q8k_nofma(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char * e = getenv("GGML_Q8K_NOFMA");
+        cached = (e != NULL && atoi(e) != 0) ? 1 : 0;
+        if (cached) {
+            // engagement proof for gates: the first Q8_K row quantized with the flag set (one line per process)
+            fprintf(stderr, "ggml_q8k_nofma: Q8K_NOFMA ENGAGED (first Q8_K row rounded without FMA)\n");
+        }
+    }
+    return cached;
+}
+
 static float make_qx_quants(int n, int nmax, const float * GGML_RESTRICT x, int8_t * GGML_RESTRICT L, int rmse_type,
         const float * GGML_RESTRICT qw) {
     float max = 0;
@@ -3123,9 +3137,18 @@ void quantize_row_q8_K_ref(const float * GGML_RESTRICT x, block_q8_K * GGML_REST
         //const float iscale = -128.f/max;
         // We need this change for IQ2_XXS, else the AVX implementation becomes very awkward
         const float iscale = -127.f/max;
+        if (ggml_q8k_nofma()) {
+            for (int j = 0; j < QK_K; ++j) {
+                // Keep the float multiply separate from nearest_int's rounding addition (no FMA contraction).
+                const volatile float scaled = iscale*x[j];
+                int v = nearest_int(scaled);
+                y[i].qs[j] = MIN(127, v);
+            }
+        } else {
         for (int j = 0; j < QK_K; ++j) {
             int v = nearest_int(iscale*x[j]);
             y[i].qs[j] = MIN(127, v);
+        }
         }
         for (int j = 0; j < QK_K/16; ++j) {
             int sum = 0;
