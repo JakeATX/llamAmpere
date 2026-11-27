@@ -30,6 +30,7 @@ struct server_bookkeep_clock {
     std::array<const llama_context *, 2> contexts = {};
     bool armed = false;
     bool excluding = false;
+    bool draft_shared = false; // draft context shares the target bucket: no separate draft row
     context_times cursor = {}, excluded = {}, exclude_from = {};
     std::vector<context_times> by_width;
 
@@ -57,7 +58,10 @@ struct server_bookkeep_clock {
         if (!enabled()) {
             return;
         }
-        contexts  = { tgt, dft };
+        // a draft context in the target's counter bucket (any non-MTP drafter) would only repeat the
+        // target totals: drop it, so its work shows inside the target row (draft_shared says so)
+        draft_shared = tgt && dft && llama_perf_bookkeep_context(dft).bucket == llama_perf_bookkeep_context(tgt).bucket;
+        contexts  = { tgt, draft_shared ? nullptr : dft };
         armed     = true;
         excluding = false;
         cursor    = snapshot();

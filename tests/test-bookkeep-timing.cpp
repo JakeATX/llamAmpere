@@ -59,6 +59,7 @@ int main(int argc, char ** argv) {
     llama_perf_sampler_reset(chain);
     CHECK(llama_perf_sampler_children(chain).empty());
     CHECK(llama_perf_bookkeep_context(nullptr).sync_calls == 0);
+    CHECK(llama_perf_bookkeep_context(nullptr).bucket == -1);
 
     llama_sampler_free(clone);
     llama_sampler_free(chain);

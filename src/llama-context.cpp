@@ -14380,6 +14380,7 @@ llama_bookkeep_context_perf llama_perf_bookkeep_context(const llama_context * ct
     llama_bookkeep_context_perf result;
     auto * perf = ctx ? llama_bookkeep_context_bucket(ctx->get_cparams().ctx_type) : nullptr;
     if (perf) {
+        result.bucket          = ctx->get_cparams().ctx_type == LLAMA_CONTEXT_TYPE_MTP ? 1 : 0;
         result.sync_calls      = perf->sync_calls.load(std::memory_order_relaxed);
         result.sync_host_us    = perf->sync_host_us.load(std::memory_order_relaxed);
         result.copy_calls      = perf->copy_calls.load(std::memory_order_relaxed);

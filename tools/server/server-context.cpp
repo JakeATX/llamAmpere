@@ -2038,6 +2038,9 @@ struct server_slot {
                             SLT_INF(*this, " bookkeeping detail w%zu %s outside draft/verify: %s\n", w, who, spec_clock.context_detail_summary(w, c, r).c_str());
                         }
                     }
+                    if (spec_clock.draft_shared) {
+                        SLT_INF(*this, "%s", " bookkeeping draft: no separate row (the drafter is not an MTP context, so its counters are in the target row)\n");
+                    }
                     rounds_all = std::max<uint64_t>(rounds_all, 1);
                     for (const auto & p : llama_perf_sampler_children(common_sampler_get(smpl.get()))) {
                         SLT_INF(*this, " sampler detail %s: %" PRIu64 " calls, %.3f ms total, %.4f ms/round\n",

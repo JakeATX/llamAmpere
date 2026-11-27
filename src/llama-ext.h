@@ -59,6 +59,10 @@ struct llama_bookkeep_context_perf {
     // session, transition, input-copy, nested user-input-sync, CPU/GPU/other compute host time (us),
     // then CPU/GPU/other split counts (scheduler, during graph submission)
     uint64_t backend_submit[10] = {};
+    // counter bucket these totals came from: 0 = default (target and every non-MTP context, e.g. a
+    // separate draft model), 1 = MTP, -1 = disabled or null ctx. Two contexts with the same bucket share
+    // one set of totals. Totals are process-wide: with several slots each slot's deltas include the others.
+    int32_t bucket = -1;
 };
 LLAMA_API llama_bookkeep_context_perf llama_perf_bookkeep_context(const struct llama_context * ctx);
 
