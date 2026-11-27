@@ -592,7 +592,7 @@ struct case_rollback_exact : ctx_test {
         // token's logits. DSV4 folds every 4 tokens into a compressed entry on the dummy models, so a wrong partial
         // compressor state shows only once a probe token completes a block: 4 probes always cross one
         constexpr int n_probe = 4;
-        const auto probe = [&](llama_context * c, llama_pos p_new, llama_pos p0, std::vector<std::vector<float>> & out) {
+        const auto probe_run = [&](llama_context * c, llama_pos p_new, llama_pos p0, std::vector<std::vector<float>> & out) {
             out.assign(n_probe, {});
             for (int i = 0; i < n_probe; ++i) {
                 if (!decode_one(c, gen_token(n_vocab, 0, p_new + i), p0 + i)) {
@@ -645,8 +645,8 @@ struct case_rollback_exact : ctx_test {
                     CTX_REQUIRE(ref && ctrl, "the reference decode failed");
 
                     std::vector<std::vector<float>> a, b, c;
-                    CTX_REQUIRE(probe(ctx.get(), p_new, p_new, a) && probe(ref.get(), p_new, p_new, b) &&
-                            probe(ctrl.get(), p_new, p_new - 1, c), "the probe decode failed");
+                    CTX_REQUIRE(probe_run(ctx.get(), p_new, p_new, a) && probe_run(ref.get(), p_new, p_new, b) &&
+                            probe_run(ctrl.get(), p_new, p_new - 1, c), "the probe decode failed");
                     const logits_diff d  = worst(a, b);
                     const logits_diff dc = worst(a, c);
                     const bool ok      = d.n_nan == 0 && d.nmse() <= nmse_eps;
@@ -669,7 +669,7 @@ struct case_rollback_exact : ctx_test {
                             llama_memory_seq_rm(llama_get_memory(cc.get()), 0, p_new, -1)) {
                             n_composed++;
                             std::vector<std::vector<float>> e;
-                            CTX_REQUIRE(probe(cc.get(), p_new, p_new, e), "the composed probe decode failed");
+                            CTX_REQUIRE(probe_run(cc.get(), p_new, p_new, e), "the composed probe decode failed");
                             const logits_diff de = worst(e, b);
                             const bool cok = de.n_nan == 0 && de.nmse() <= nmse_eps;
                             nmse_max = std::max(nmse_max, (double) de.nmse());
