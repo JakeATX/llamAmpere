@@ -132,9 +132,12 @@ void ggml_cuda_flash_attn_ext_mma_sj_kvarn_case(ggml_backend_cuda_context & ctx,
         ++ctx.fusion_stats.sj_mask_kq;
     }
     // K/V stay in their ring storage format; only shared tiles are decoded. stream_k = true.
+    // sj_fill_kv_splits 1: GGML_CUDA_SJ_FILL=1 (default off) may set the stream-k blocks per output tile (route "tile")
     launch_fattn<DV, ncols1, ncols2>
         (ctx, dst, fattn_kernel, nwarps, nbytes_shared_total, nbatch_fa,
-         /*need_f16_K=*/false, /*need_f16_V=*/false, /*stream_k=*/true, /*use_sparse=*/false, warp_size_host);
+         /*need_f16_K=*/false, /*need_f16_V=*/false, /*stream_k=*/true, /*use_sparse=*/false, warp_size_host,
+         /*partial_dst=*/nullptr, /*partial_meta=*/nullptr, /*parallel_blocks_override=*/0, /*async_kv_preload=*/false,
+         /*sj_fill_kv_splits=*/1);
     if (mask_skip_mode == 2) {
         const int blocks = std::min<int64_t>((ggml_nelements(dst) + 255)/256, 1024);
         fattn_sj_masked_kq_check<<<blocks, 256, 0, ctx.stream()>>>(reference.get(), (const uint32_t *) dst->data, ggml_nelements(dst));
