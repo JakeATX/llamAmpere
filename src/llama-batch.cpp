@@ -1,4 +1,5 @@
 #include "llama-batch.h"
+#include "llama-verify-ragged.h"
 
 #include "llama-impl.h"
 #include "llama-vocab.h"
@@ -738,6 +739,42 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
         }
     }
 
+    // LLAMA_VERIFY_RAGGED: every set is one sequence and all of them fit with unequal row counts -> take every remaining
+    // row in one ragged ubatch (stream-major, increasing seq ids) instead of advancing all sets by the shortest one.
+    // Every set is emptied, so n_keep_tail holds; strict / set_ok must accept the whole list.
+    if (ragged_rows_max > 0 && sequential && split_pos_grid == 0 && n_seqs > 1) {
+        std::vector<uint32_t> rows(n_seqs);
+        std::vector<llama_seq_id> seqs;
+        bool ok = true;
+        for (uint32_t s = 0; s < n_seqs && ok; ++s) {
+            const auto & m = seq_set_map[cur_seq_set[s]];
+            ok = cur_seq_set[s].count() == 1 && batch.n_seq_id[m[cur_idx[s]]] == 1;
+            if (ok) {
+                const llama_seq_id seq = batch.seq_id[m[cur_idx[s]]][0];
+                ok = !strict || s == 0 || strict(first_seq_id, seq);
+                seqs.push_back(seq);
+            }
+            for (size_t k = cur_idx[s]; k < m.size(); ++k) {
+                rows[s] += used[m[k]] ? 0 : 1;
+            }
+        }
+        ok = ok && (!strict || !set_ok || set_ok(seqs));
+        if (ok && llama_verify_ragged_fits(rows, n_ubatch, ragged_rows_max, ragged_total_max)) {
+            std::vector<int32_t> idxs;
+            for (uint32_t s = 0; s < n_seqs; ++s) {
+                const auto & m = seq_set_map[cur_seq_set[s]];
+                for (size_t k = cur_idx[s]; k < m.size(); ++k) {
+                    if (!used[m[k]]) {
+                        idxs.push_back(m[k]);
+                        used[m[k]] = true;
+                        ++n_used;
+                    }
+                }
+            }
+            return ubatch_add(idxs, n_seqs, true, &rows);
+        }
+    }
+
     // the list of batch indices for each sequence set
     // at the end we will concat these to get the final ubatch
     std::vector<idx_vec_t> idxs_per_seq(n_seqs);
@@ -1011,10 +1048,10 @@ void llama_batch_allocr::clear() {
     std::fill(seq_idx.begin(), seq_idx.end(), -1);
 }
 
-llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, uint32_t n_seqs, bool equal_seqs) {
+llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, uint32_t n_seqs, bool equal_seqs, const std::vector<uint32_t> * seq_rows) {
     const uint32_t n_tokens = idxs.size();
 
-    assert(n_tokens%n_seqs == 0);
+    assert(seq_rows || n_tokens%n_seqs == 0);
 
     auto udata = std::make_shared<llama_ubatch::data_t>();
 
@@ -1118,10 +1155,18 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
         }
     }
 
+    uint32_t n_seq_tokens = n_tokens/n_seqs;
+    if (seq_rows) {
+        // ragged: one sequence per set, sets in increasing seq id order, so seq_id_unq[s] owns rows seq_rows[s]
+        GGML_ASSERT(udata->seq_id_unq.size() == seq_rows->size() && seq_rows->size() == n_seqs);
+        udata->seq_rows = *seq_rows;
+        n_seq_tokens = *std::max_element(seq_rows->begin(), seq_rows->end());
+    }
+
     llama_ubatch res {
         /*.b_equal_seqs =*/ equal_seqs,
         /*.n_tokens     =*/ n_tokens,
-        /*.n_seq_tokens =*/ n_tokens/n_seqs,
+        /*.n_seq_tokens =*/ n_seq_tokens,
         /*.n_seqs       =*/ n_seqs,
         /*.n_seqs_unq   =*/ (uint32_t) udata->seq_id_unq.size(),
         /*.n_pos        =*/ n_pos_per_embd,

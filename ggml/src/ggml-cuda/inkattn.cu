@@ -14,6 +14,7 @@
 #include "inkattn.cuh"
 #include "inkattn-fast.cuh"
 #include "inkattn-hc.cuh"
+#include "inkattn-sr.cuh"
 
 #include <cstdlib>
 #include <climits>
@@ -753,7 +754,8 @@ static bool inkattn_check(const int cc, const ggml_tensor * dst, const int mode,
 }
 
 bool ggml_cuda_inkattn_supported(int device, const ggml_tensor * dst) {
-    return inkattn_check(ggml_cuda_info().devices[device].cc, dst, inkattn_mode());
+    return inkattn_check(ggml_cuda_info().devices[device].cc, dst, inkattn_mode()) ||
+           ggml_cuda_inkattn_sr_supported(device, dst);
 }
 
 bool ggml_cuda_inkattn_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -761,18 +763,18 @@ bool ggml_cuda_inkattn_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     int mu_rows = 0; // [INKMU2] > 0: run the node as row groups of mu_rows rows
     if (!inkattn_check(cc, dst, inkattn_mode())) {
         if (!inkattn_mu_on() || ggml_flash_attn_ext_is_inkrel(dst)) {
-            return false;
+            return ggml_cuda_inkattn_sr_try(ctx, dst);
         }
         const ggml_tensor * q = dst->src[0];
         const ggml_tensor * k = dst->src[1];
         const ggml_tensor * m = dst->src[3];
         // verify widths only (a few users x a few draft rows): a prefill ubatch keeps the generic kernels
         if (q->ne[3] != 1 || q->ne[1] > 64 || k->ne[2] < 1 || q->ne[2] % k->ne[2] != 0 || !m || m->ne[3] != 1) {
-            return false;
+            return ggml_cuda_inkattn_sr_try(ctx, dst);
         }
         mu_rows = inkattn_mu_rows((int) q->ne[1], (int) (q->ne[2] / k->ne[2]));
         if (mu_rows == 0 || !inkattn_check(cc, dst, inkattn_mode(), mu_rows)) {
-            return false;
+            return ggml_cuda_inkattn_sr_try(ctx, dst);
         }
         static bool logged = false;
         if (!logged) {

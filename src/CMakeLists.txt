@@ -13,6 +13,7 @@ set(LLAMA_CORE_SOURCES
     llama-adapter.cpp
     llama-arch.cpp
     llama-batch.cpp
+    llama-verify-ragged.cpp
     llama-chat.cpp
     llama-context.cpp
     llama-host-pipe.cpp

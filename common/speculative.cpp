@@ -1155,6 +1155,16 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     std::unique_ptr<common_inkdepth> idp;
     int32_t      idp_legacy = 0;
     llama_seq_id idp_seq    = -1; // the single drafting seq of the round in flight (-1: none)
+    // LLAMA_INKDEPTH_MU=1 (default off): one INKDEPTH controller per sequence, so every drafting user walks and keeps his
+    // own depth in rounds several users draft together (off: those rounds draft at idp_legacy). Each controller times
+    // the shared round scaled by its share of the verify rows. LLAMA_INKDEPTH_MU_EQ=1: cut every kept draft of the round
+    // to the shortest one (equal rows per user = one verify pass). LLAMA_INKDEPTH_MU_ROWS=32: total verify rows cap.
+    std::vector<std::unique_ptr<common_inkdepth>> idp_mu; // [n_seq]; empty = off
+    std::vector<int32_t> idp_mu_walk; // [n_seq] walk of the round in flight (0 = the seq is not on its controller)
+    std::vector<int32_t> idp_mu_rows; // [n_seq] verify rows (kept + 1) of the last round, for the shares
+    bool      idp_mu_eq     = false;
+    int32_t   idp_mu_rowcap = 32;
+    long long idp_mu_rounds = 0, idp_mu_trims = 0, idp_mu_capped = 0, idp_mu_unequal = 0;
 
     const int32_t * target_layer_ids   = nullptr; // model_dft's extract layer indices
     uint32_t        target_layer_ids_n = 0;
@@ -1350,6 +1360,23 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 idp->legacy = idp_legacy;
                 LOG_INF("%s: INKDEPTH per-round DSpark depth on: walk <= %d, fixed %d when several seqs draft (LLAMA_INKDEPTH=0 = off)\n",
                         __func__, this->params.n_max, idp_legacy);
+                if (common_inkdepth::env_i("LLAMA_INKDEPTH_MU", 0) != 0) {
+                    idp_mu.resize(n_seq);
+                    for (uint32_t s = 0; s < n_seq; ++s) {
+                        idp_mu[s] = std::make_unique<common_inkdepth>();
+                        idp_mu[s]->legacy = idp_legacy;
+                        if (s > 0 && idp_mu[s]->ftrace) {
+                            fclose(idp_mu[s]->ftrace); // LLAMA_INKDEPTH_TRACE: seq 0's rounds only (one writer per file)
+                            idp_mu[s]->ftrace = nullptr;
+                        }
+                    }
+                    idp_mu_walk.assign(n_seq, 0);
+                    idp_mu_rows.assign(n_seq, 0);
+                    idp_mu_eq     = common_inkdepth::env_i("LLAMA_INKDEPTH_MU_EQ", 0) != 0;
+                    idp_mu_rowcap = std::max(1, common_inkdepth::env_i("LLAMA_INKDEPTH_MU_ROWS", 32));
+                    LOG_INF("%s: [INKDEPTH-MU] on: one depth controller per sequence (%u), walk <= %d, total verify rows <= %d, %s\n",
+                            __func__, n_seq, this->params.n_max, idp_mu_rowcap, idp_mu_eq ? "equal kept depth per round (EQ)" : "own kept depth per user");
+                }
             }
             LOG_INF("%s: DSpark draft depth %s %d..%d (LLAMA_DSPARK_MB_DEPTH=N, LLAMA_DSPARK_ADAPT=1)\n", __func__, ds_adaptive ? "adaptive" : "fixed",
                     ds_adaptive ? this->params.n_min_adaptive : this->params.n_max, this->params.n_max);
@@ -1682,6 +1709,11 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             idp->cancel(); // the gap before a new request is not a round
             idp_seq = -1;
         }
+        if (!idp_mu.empty()) {
+            idp_mu[seq_id]->cancel();
+            idp_mu_walk[seq_id] = 0;
+            idp_mu_rows[seq_id] = 0;
+        }
         // INKSPEC2: a new request restarts the adaptive depth at its floor (as the MTP controller, #196)
         if (ds_adaptive && seq_id < (llama_seq_id) ds_ctrl.size()) {
             ds_ctrl[seq_id].reset(params.n_max, params.n_min_adaptive);
@@ -2005,7 +2037,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         // INKDEPTH: one drafting seq on the sampled walk -> walk W (picked between rounds), keep n chosen after the walk
         int32_t idp_walk = 0;
         idp_seq = -1;
-        if (idp) {
+        if (!idp_mu.empty()) {
+            draft_inkdepth_mu_begin(dparams);
+        } else if (idp) {
             int nd = 0;
             llama_seq_id one = -1;
             for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
@@ -2066,7 +2100,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 // (the server's per-call bound dp.n_max is applied by the caller's truncation, as before, so the walk
                 // length, the noise stream and graph reuse do not follow it)
                 int32_t cap = ds_adaptive ? std::min(ds_ctrl[seq_id].n_cur, params.n_max) : params.n_max;
-                if (idp) {
+                if (!idp_mu.empty()) {
+                    cap = idp_mu_walk[seq_id] > 0 ? idp_mu_walk[seq_id] : idp_legacy;
+                } else if (idp) {
                     cap = seq_id == idp_seq ? idp_walk : idp_legacy;
                 }
                 n_ctx_seq[seq_id] = n;
@@ -2171,7 +2207,21 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     }
                 }
             }
-            if (idp && idp_seq >= 0 && dspark_sk == 0) {
+            bool idp_mu_any = false;
+            if (!idp_mu.empty() && dspark_sk == 0) {
+                // INKDEPTH_MU: an argmax round drafts at the old fixed depth (as the single-seq path below)
+                for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
+                    if (idp_mu_walk[s] > 0) {
+                        idp_mu_any = true;
+                        idp_mu[s]->cancel();
+                        idp_mu_walk[s] = 0;
+                        if (i_block_beg[s] >= 0) {
+                            ds_cap[s] = std::max(std::min(ds_cap[s], idp_legacy), std::min(params.n_min, params.n_max));
+                        }
+                    }
+                }
+            }
+            if (idp && (idp_seq >= 0 || idp_mu_any) && dspark_sk == 0) {
                 // INKDEPTH needs the sampled walk; an argmax round drafts at the old fixed depth
                 ds_cap[idp_seq] = std::max(std::min(ds_cap[idp_seq], idp_legacy), std::min(params.n_min, params.n_max));
                 idp->cancel();
@@ -2398,12 +2448,18 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                         auto & tm = tree_margs[seq_id];
                         tm.chain = tm.cand.size() == result.size() ? result : llama_tokens();
                     }
-                    if (idp && seq_id == idp_seq) {
+                    common_inkdepth * idc = !idp_mu.empty() ? (idp_mu_walk[seq_id] > 0 ? idp_mu[seq_id].get() : nullptr)
+                                                            : (idp && seq_id == idp_seq ? idp.get() : nullptr);
+                    if (idc) {
                         if (result.empty()) {
-                            idp->cancel();
-                            idp_seq = -1;
+                            idc->cancel();
+                            if (!idp_mu.empty()) {
+                                idp_mu_walk[seq_id] = 0;
+                            } else {
+                                idp_seq = -1;
+                            }
                         } else {
-                            const int keep = idp->choose(n_ctx_seq[seq_id], (int) result.size(), q_feat,
+                            const int keep = idc->choose(n_ctx_seq[seq_id], (int) result.size(), q_feat,
                                     std::max(1, params.n_min), ggml_time_us());
                             result.resize(keep);
                             dp.result_q->resize(keep);
@@ -2492,6 +2548,116 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 }
             }
         }
+
+        if (!idp_mu.empty()) {
+            draft_inkdepth_mu_end(dparams, i_block_beg);
+        }
+    }
+
+    // INKDEPTH_MU round start: shares of the last round, then one walk per sampled drafting seq (pre-draw only, so the
+    // kept count stays a stopping time of each seq's own walk); the walks are cut to the total verify rows cap
+    void draft_inkdepth_mu_begin(common_speculative_draft_params_vec & dparams) {
+        const int64_t now = ggml_time_us();
+        int32_t rows = 0;
+        for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
+            rows += idp_mu_rows[s];
+        }
+        for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
+            if (idp_mu_rows[s] > 0) {
+                idp_mu[s]->share = (float) idp_mu_rows[s] / (float) rows;
+            }
+            idp_mu_rows[s] = 0;
+            idp_mu_walk[s] = 0;
+            const auto & dp = dparams[s];
+            if (dp.drafting && dp.result_q && dp.sampling && dp.sampling->temp > 0.0f && dp.sampling->mirostat == 0) {
+                idp_mu[s]->begin_round(now);
+                idp_mu_walk[s] = std::max(1, std::min(idp_mu[s]->pick_walk(), params.n_max));
+            } else {
+                idp_mu[s]->cancel();
+            }
+        }
+        int32_t sum = 0;
+        for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
+            sum += idp_mu_walk[s] > 0 ? idp_mu_walk[s] + 1 : 0;
+        }
+        bool capped = false;
+        while (sum > idp_mu_rowcap) {
+            llama_seq_id w = -1;
+            for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
+                if (idp_mu_walk[s] > 1 && (w < 0 || idp_mu_walk[s] > idp_mu_walk[w])) {
+                    w = s;
+                }
+            }
+            if (w < 0) {
+                break;
+            }
+            idp_mu_walk[w]--;
+            sum--;
+            capped = true;
+        }
+        idp_mu_capped += capped ? 1 : 0;
+    }
+
+    // INKDEPTH_MU round end: EQ cut (the shortest kept draft of the round depends only on the other seqs' own draws,
+    // never on this seq's tokens, so the cut keeps p/q exact), then the verify rows of every drafting seq for the shares
+    void draft_inkdepth_mu_end(common_speculative_draft_params_vec & dparams, const std::vector<int32_t> & i_block_beg) {
+        int32_t n_eq = INT32_MAX, n_lo = INT32_MAX, n_hi = 0, n_on = 0;
+        for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
+            if (i_block_beg[s] < 0 || dparams[s].result->empty()) {
+                continue;
+            }
+            const int32_t n = (int32_t) dparams[s].result->size();
+            n_lo = std::min(n_lo, n);
+            n_hi = std::max(n_hi, n);
+            if (idp_mu_walk[s] > 0) {
+                n_eq = std::min(n_eq, n);
+                n_on++;
+            }
+        }
+        if (idp_mu_eq && n_on >= 2) {
+            for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
+                auto & dp = dparams[s];
+                if (i_block_beg[s] < 0 || idp_mu_walk[s] <= 0 || (int32_t) dp.result->size() <= n_eq) {
+                    continue;
+                }
+                dp.result->resize(n_eq);
+                if (dp.result_q && (int32_t) dp.result_q->size() > n_eq) {
+                    dp.result_q->resize(n_eq);
+                }
+                if (s < (llama_seq_id) tree_margs.size()) {
+                    auto & tm = tree_margs[s];
+                    if ((int32_t) tm.cand.size() > n_eq) {
+                        tm.cand.resize(n_eq);
+                    }
+                    tm.chain = tm.cand.size() == dp.result->size() ? *dp.result : llama_tokens();
+                }
+                ds_last[s] = n_eq;
+                idp_mu_trims++;
+            }
+        }
+        int32_t nd = 0;
+        for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
+            if (i_block_beg[s] >= 0) {
+                idp_mu_rows[s] = (int32_t) dparams[s].result->size() + 1;
+                nd++;
+            }
+        }
+        if (n_on > 0) {
+            idp_mu_rounds++;
+            if (!idp_mu_eq && n_hi > n_lo) {
+                idp_mu_unequal++;
+            }
+            if (idp_mu_rounds == 1 || idp_mu_rounds == 64 || idp_mu_rounds % 4096 == 0) {
+                std::string w;
+                for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
+                    if (i_block_beg[s] >= 0) {
+                        w += " " + std::to_string(idp_mu_walk[s]) + "/" + std::to_string(dparams[s].result->size());
+                    }
+                }
+                LOG_INF("[INKDEPTH-MU] ENGAGED: round %lld, %d drafting seqs (%d on a controller), walk/kept:%s | EQ cuts %lld, "
+                        "unequal rounds %lld, row-cap rounds %lld\n", idp_mu_rounds, nd, n_on, w.c_str(), idp_mu_trims, idp_mu_unequal, idp_mu_capped);
+            }
+        }
     }
 
     void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
@@ -2529,13 +2695,19 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             lattice_calib[seq_id].update(conf.data(), n_drafted, n_acc);
             conf.clear();
         }
-        if (idp && !is_other && seq_id >= 0 && seq_id == idp_seq) {
+        common_inkdepth * ida = nullptr;
+        if (!idp_mu.empty()) {
+            ida = !is_other && seq_id >= 0 && seq_id < (llama_seq_id) n_seq && idp_mu_walk[seq_id] > 0 ? idp_mu[seq_id].get() : nullptr;
+        } else if (idp && !is_other && seq_id >= 0 && seq_id == idp_seq) {
+            ida = idp.get();
+        }
+        if (ida) {
             // the kept count the verifier saw (the caller may cut the draft further near the context end)
             int drafted = seq_id < (llama_seq_id) ds_last.size() ? ds_last[seq_id] : 0;
             if (n_drafted_ctrl >= 0) {
                 drafted = std::min(drafted, (int) n_drafted_ctrl);
             }
-            idp->accept(drafted, (int) n_accepted);
+            ida->accept(drafted, (int) n_accepted);
         }
         // INKSPEC2: feed the adaptive depth controller with this seq's own draft; under mode-biased accept the
         // count is capped at the exact-rule count (the first rescue, [MBFIX]) so mb drafts at the depths exact would

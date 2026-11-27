@@ -1,4 +1,5 @@
 #include "llama-kv-cache-iswa.h"
+#include "llama-verify-ragged.h"
 
 #include "llama-impl.h"
 #include "llama-batch.h"
@@ -535,6 +536,8 @@ llama_memory_context_ptr llama_kv_cache_iswa::init_batch(llama_batch_allocr & ba
         balloc.split_reset();
 
         std::vector<llama_ubatch> ubatches;
+        // LLAMA_VERIFY_RAGGED: no iswa-only graph takes a ragged ubatch yet (the Inkling 2 hybrid memory does): rows max 0
+        balloc.set_split_ragged(0, 0);
         while (true) {
             auto ubatch = embd_all ? balloc.split_seq(n_ubatch) : balloc.split_equal(n_ubatch, !unified, 0, compat);
 
@@ -544,6 +547,7 @@ llama_memory_context_ptr llama_kv_cache_iswa::init_batch(llama_batch_allocr & ba
 
             ubatches.push_back(std::move(ubatch)); // NOLINT
         }
+        balloc.set_split_ragged(0, 0);
 
         if (balloc.get_n_used() < balloc.get_n_tokens()) {
             // failed to find a suitable split

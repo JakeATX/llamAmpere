@@ -431,8 +431,32 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
 
     ggml_tensor * past = ggml_view_3d(ctx0, history, n_conv - 1, n_channels, n_seqs, history->nb[1], history->nb[2], offset*history->nb[1]);
 
-    ggml_tensor * x = ggml_transpose(ctx0, ggml_reshape_3d(ctx0, cur, n_channels, n_seq_tokens, n_seqs));
-    x = ggml_concat(ctx0, past, x, 0);
+    ggml_tensor * x;
+    if (rag) {
+        // LLAMA_VERIFY_RAGGED: each stream's [past | rows] right-aligned in n_conv - 1 + n_seq_tokens (the widest) columns,
+        // so the state store below and the conv see the equal-split layout; rag->out picks each stream's kept outputs
+        GGML_ASSERT(rag->n_past == (uint32_t) (n_conv - 1) && (int64_t) rag->rows.size() == n_seqs);
+        // the CUDA conv-ring fusions (ring, FUSE-WO, kvconv, inkcomb) match only ssm_conv(concat(state, x)) with one width for
+        // every stream: the gather below is refused there ("input not a dim-0 concat") and runs as plain ssm_conv + get_rows
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            LLAMA_LOG_WARN("[VERIFY-RAGGED] short conv: gather layout on ragged ubatches, CUDA conv-ring fusions not used there\n");
+        }
+        ggml_tensor * src = ggml_cont(ctx0, ggml_permute(ctx0, past, 1, 0, 2, 3));              // [C, n_conv - 1, S]
+        src = ggml_concat(ctx0, ggml_reshape_2d(ctx0, src, n_channels, (n_conv - 1)*n_seqs), cur, 1);
+        x = ggml_get_rows(ctx0, src, rag->pad);                                                  // [C, S*(n_conv - 1 + T_max)]
+        x = ggml_reshape_3d(ctx0, x, n_channels, n_conv - 1 + n_seq_tokens, n_seqs);
+        x = ggml_cont(ctx0, ggml_transpose(ctx0, x));
+    } else {
+        x = ggml_transpose(ctx0, ggml_reshape_3d(ctx0, cur, n_channels, n_seq_tokens, n_seqs));
+        x = ggml_concat(ctx0, past, x, 0);
+    }
+    // [C, n_seq_tokens, S] conv columns -> [C, n_tokens] ubatch rows (ragged: the kept columns only)
+    auto rows_of = [&](ggml_tensor * t) {
+        return rag ? ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, t, n_channels, n_seq_tokens*n_seqs), rag->out) :
+                     ggml_reshape_2d(ctx0, t, n_channels, n_tokens);
+    };
 
     // [INKGLUE SLOTCPY] per-slot CPY stores at verify widths (the conv ring folds them); LLAMA_INKLING2_SLOT_CPY=0 = SET_ROWS
     static const bool slot_cpy = [] { const char * e = getenv("LLAMA_INKLING2_SLOT_CPY"); return !e || atoi(e) != 0; }();
@@ -444,7 +468,7 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
     build_conv_state_store(inp, state, x, n_conv - 1, offset*(n_conv - 1)*ggml_element_size(state), use_slot_cpy);
 
     ggml_tensor * out = ggml_ssm_conv(ctx0, x, weight);
-    out = ggml_reshape_2d(ctx0, out, n_channels, n_tokens);
+    out = rows_of(out);
 
     if (dynamic) {
         const int64_t n_heads = dynamic->ne[0]/n_conv;
@@ -455,7 +479,7 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
             ggml_tensor * tap    = ggml_view_3d(ctx0, dynamic, 1, n_heads, n_tokens, dynamic->nb[1], dynamic->nb[2], lag*dynamic->nb[0]);
             ggml_tensor * window = ggml_view_3d(ctx0, x, n_seq_tokens, n_channels, n_seqs, x->nb[1], x->nb[2], (n_conv - 1 - lag)*x->nb[0]);
 
-            window = ggml_cont(ctx0, ggml_transpose(ctx0, window));
+            window = rows_of(ggml_cont(ctx0, ggml_transpose(ctx0, window)));
             window = ggml_reshape_3d(ctx0, window, n_channels/n_heads, n_heads, n_tokens);
 
             ggml_tensor * term = ggml_reshape_2d(ctx0, ggml_mul(ctx0, window, tap), n_channels, n_tokens);
@@ -499,6 +523,7 @@ ggml_tensor * llama_model_inkling2::graph::build_inputs(bool embd, bool out_ids)
 
     ggml_tensor * inp_pos = build_inp_pos();
     inp_out_ids = out_ids ? build_inp_out_ids() : nullptr;
+    rag = build_inp_ragged((uint32_t) hparams.n_shortconv_l_cache - 1);
 
     // log-scaled positions: 1 + alpha*log(max(1, (pos + 1)/floor)), multiplies q and r of the full-attention layers
     tau = ggml_scale_bias(ctx0, ggml_cast(ctx0, inp_pos, GGML_TYPE_F32), 1.0f, 1.0f);

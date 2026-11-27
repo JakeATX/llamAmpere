@@ -10,6 +10,7 @@
 #include "llama-ext.h"
 #include "llama-mtp-chain-sample.h"
 #include "llama-draft-vocab-compact.h"
+#include "llama-verify-ragged.h"
 
 #include "llama-impl.h"
 #include "llama-model.h"
@@ -101,7 +102,8 @@ static ggml_tensor * build_attn_inp_kq_mask(
     const auto n_kv     = mctx->get_n_kv();
     const auto n_tokens = ubatch.n_tokens;
     // a unified cache (cparams, or INKKV's shared SWA pool beside a per-stream base) has one-stream masks
-    const auto n_stream = (cparams.kv_unified || mctx->get_n_stream_cache() == 1) ? 1 : ubatch.n_seqs_unq;
+    // LLAMA_VERIFY_RAGGED: a ragged ubatch has one mask of all rows, stream-major (each row masked on its own stream)
+    const auto n_stream = (cparams.kv_unified || mctx->get_n_stream_cache() == 1 || ubatch.is_ragged()) ? 1 : ubatch.n_seqs_unq;
 
     if (allow_packed && cparams.kq_mask_packed && cparams.flash_attn && !cparams.training) {
         // [#175] one-bit packed mask: 32 KV positions per I32 word (see ggml_flash_attn_ext); op_params[0] keeps n_kv
@@ -169,7 +171,9 @@ static bool inkkv_split_want(const llama_kv_cache_iswa_context * attn_ctx, const
             !cparams.causal_attn || cparams.training || !cparams.offload_kqv) {
         return false;
     }
-    if (ubatch.n_seqs_unq > 1 && (reserve || !llama_inkkv_multi_split_on() || cparams.kv_unified || ubatch.n_tokens % ubatch.n_seqs_unq != 0)) {
+    // LLAMA_VERIFY_RAGGED: a ragged ubatch has unequal rows per sequence (one-plane far mask, per-stream row views)
+    if (ubatch.n_seqs_unq > 1 && (reserve || !llama_inkkv_multi_split_on() || cparams.kv_unified ||
+            (!ubatch.is_ragged() && ubatch.n_tokens % ubatch.n_seqs_unq != 0))) {
         return false;
     }
     if (reserve) {
@@ -210,7 +214,8 @@ static bool can_reuse_kq_mask(
     const auto n_kv     = mctx->get_n_kv();
     const auto n_tokens = ubatch.n_tokens;
     // a unified cache (cparams, or INKKV's shared SWA pool beside a per-stream base) has one-stream masks
-    const auto n_stream = (cparams.kv_unified || mctx->get_n_stream_cache() == 1) ? 1 : ubatch.n_seqs_unq;
+    // LLAMA_VERIFY_RAGGED: a ragged ubatch has one mask of all rows, stream-major (each row masked on its own stream)
+    const auto n_stream = (cparams.kv_unified || mctx->get_n_stream_cache() == 1 || ubatch.is_ragged()) ? 1 : ubatch.n_seqs_unq;
 
     bool res = true;
 
@@ -597,6 +602,20 @@ bool llm_graph_input_out_ids::can_reuse(const llm_graph_params & params) {
     res &= n_outputs == params.n_outputs;
 
     return res;
+}
+
+void llm_graph_input_ragged::set_input(const llama_ubatch * ubatch) {
+    GGML_ASSERT(ubatch->is_ragged() && ubatch->data->seq_rows == rows);
+    std::vector<int32_t> p;
+    std::vector<int32_t> o;
+    llama_verify_ragged_conv_maps(rows, n_past, p, o);
+    GGML_ASSERT((int64_t) p.size() == ggml_nelements(pad) && (int64_t) o.size() == ggml_nelements(out));
+    ggml_backend_tensor_set(pad, p.data(), 0, ggml_nbytes(pad));
+    ggml_backend_tensor_set(out, o.data(), 0, ggml_nbytes(out));
+}
+
+bool llm_graph_input_ragged::can_reuse(const llm_graph_params & params) {
+    return params.ubatch.is_ragged() && params.ubatch.data->seq_rows == rows;
 }
 
 void llm_graph_input_mean::set_input(const llama_ubatch * ubatch) {
@@ -2120,7 +2139,7 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
         res &= split == (self_sj_far_mask != nullptr);
         if (self_sj_far_mask) {
             const int64_t n_kv_far = attn_ctx->get_base()->get_n_kv();
-            const int64_t ns_far   = std::max<int64_t>(1, params.ubatch.n_seqs_unq);
+            const int64_t ns_far   = params.ubatch.is_ragged() ? 1 : std::max<int64_t>(1, params.ubatch.n_seqs_unq);
             const bool    packed   = llama_inkkv_far_packed(params.ubatch.n_tokens/ns_far, params.cparams);
             res &= (self_sj_far_mask->type == GGML_TYPE_I32) == packed && self_sj_far_mask->ne[3] == ns_far &&
                 self_sj_far_mask->ne[1]*ns_far == params.ubatch.n_tokens &&
@@ -4531,6 +4550,26 @@ ggml_tensor * llm_graph_context::build_inp_out_ids() const {
     return cur;
 }
 
+llm_graph_input_ragged * llm_graph_context::build_inp_ragged(uint32_t n_past) const {
+    if (!ubatch.is_ragged()) {
+        return nullptr;
+    }
+    const auto & rows = ubatch.data->seq_rows;
+    const uint32_t t_max = *std::max_element(rows.begin(), rows.end());
+
+    auto inp = std::make_unique<llm_graph_input_ragged>(rows, n_past);
+
+    inp->pad = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, (int64_t) rows.size()*(n_past + t_max));
+    ggml_set_input(inp->pad);
+    ggml_set_name(inp->pad, "ragged_conv_pad");
+
+    inp->out = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, ubatch.n_tokens);
+    ggml_set_input(inp->out);
+    ggml_set_name(inp->out, "ragged_conv_out");
+
+    return (llm_graph_input_ragged *) res->add_input(std::move(inp));
+}
+
 ggml_tensor * llm_graph_context::build_inp_mean() const {
     auto inp = std::make_unique<llm_graph_input_mean>(cparams);
 
@@ -4693,6 +4732,42 @@ ggml_tensor * llm_graph_context::build_attn_turbo_v_out(
 
 static ggml_tensor * llm_graph_sj_wush_apply(ggml_context * ctx0, ggml_tensor * x, ggml_tensor * A); // EXPERIMENTAL WUSH-KV
 
+// LLAMA_VERIFY_RAGGED: does the device that holds K run the ragged attention node (the D2 form, GGML_CUDA_INKATTN_RAG)?
+// A probe node with the same sources and settings (not part of the graph), as llama_inkfa_device_ok. No buffer = the
+// memory-fit dry run: planned as the device run. A refused node would run on the CPU (ops.cpp reference), so the caller
+// builds one plain attention node per stream instead (row views of q and the mask, plane s of K/V).
+static bool llama_verify_ragged_dev_ok(ggml_context * ctx0, ggml_tensor * q, ggml_tensor * k, ggml_tensor * v,
+        ggml_tensor * mask, ggml_tensor * sinks, int64_t n_kv_max, float kq_scale, float max_bias, float softcap, bool lse,
+        uint32_t groups, int il) {
+    const ggml_tensor * ks = k->view_src ? k->view_src : k;
+    if (!ks->buffer) {
+        return true;
+    }
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(ks->buffer));
+    if (dev == nullptr || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+        return true; // a CPU cache: the CPU node is the planned run
+    }
+    ggml_tensor * fa = ggml_flash_attn_ext(ctx0, q, k, v, mask, kq_scale, max_bias, softcap);
+    ggml_flash_attn_ext_set_row_groups(fa, groups);
+    ggml_flash_attn_ext_add_sinks(fa, sinks);
+    ggml_flash_attn_ext_set_n_kv_max(fa, (int32_t) n_kv_max);
+    ggml_prec_set_acc(fa, GGML_PREC_F32);
+    if (lse) {
+        ggml_flash_attn_ext_set_lse(fa, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, q->ne[2], q->ne[1], 1));
+    }
+    const bool ok = ggml_backend_dev_supports_op(dev, fa);
+    if (!ok) {
+        static std::atomic<int> n_logged{0};
+        if (n_logged.fetch_add(1) == 0) {
+            LLAMA_LOG_WARN("[VERIFY-RAGGED] %s refuses the ragged attention node (layer %d: K %s/V %s, mask %s ne2 %lld, n_kv_max "
+                    "%lld, lse %d): one attention node per stream instead (logged once)\n", ggml_backend_dev_name(dev), il,
+                    ggml_type_name(k->type), ggml_type_name(v->type), ggml_type_name(mask->type), (long long) mask->ne[2],
+                    (long long) n_kv_max, (int) lse);
+        }
+    }
+    return ok;
+}
+
 ggml_tensor * llm_graph_context::build_attn_mha(
          ggml_tensor * q,
          ggml_tensor * k,
@@ -4713,7 +4788,12 @@ ggml_tensor * llm_graph_context::build_attn_mha(
     // the stream dim steps over one stream's worth of dim-2 (tokens): (ne[2]/n_stream) rows of stride nb[2].
     // q->nb[3]/n_stream only equals that for a contiguous q; nope-only MLA (glm5-next) passes a permuted
     // q_absorbed where nb[3] != ne[2]*nb[2], so using nb[3] read another head's queries for streams s >= 1.
-    q = ggml_view_4d(ctx0, q, q->ne[0], q->ne[1], q->ne[2]/n_stream, n_stream, q->nb[1], q->nb[2], q->nb[2]*(q->ne[2]/n_stream), 0);
+    // LLAMA_VERIFY_RAGGED: the rows of a ragged ubatch stay one plane (stream-major, one-plane mask): the node reads K/V
+    // plane s for row group s (ggml_flash_attn_ext_set_row_groups), the SJ-KVaRN stream nodes below take row views
+    const bool ragged = kv_rows == nullptr && n_stream > 1 && ubatch.is_ragged() && q->ne[2] == (int64_t) ubatch.n_tokens;
+    const int64_t n_stream_q = ragged ? 1 : n_stream;
+    GGML_ASSERT(!ragged || (kq_mask && kq_mask->ne[3] == 1 && kq_b == nullptr && cparams.flash_attn));
+    q = ggml_view_4d(ctx0, q, q->ne[0], q->ne[1], q->ne[2]/n_stream_q, n_stream_q, q->nb[1], q->nb[2], q->nb[2]*(q->ne[2]/n_stream_q), 0);
 
     q = ggml_permute(ctx0, q, 0, 2, 1, 3);
     k = ggml_permute(ctx0, k, 0, 2, 1, 3);
@@ -4765,7 +4845,8 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             const int64_t mask_width = kq_mask->ne[0]*(packed_mask ? 32 : 1);
             GGML_ASSERT(sj_kvarn_pending.n_kv_streams && (int64_t) sj_kvarn_pending.n_kv_streams->size() == ns);
             ggml_tensor * desc = sj_kvarn_pending.desc;
-            GGML_ASSERT(desc->ne[1] == ns && q->ne[3] == ns && v->ne[3] == ns && kq_mask->ne[3] == ns);
+            GGML_ASSERT(desc->ne[1] == ns && v->ne[3] == ns &&
+                    (ragged ? q->ne[3] == 1 && kq_mask->ne[3] == 1 : q->ne[3] == ns && kq_mask->ne[3] == ns));
             const int group = sj_kvarn_pending.body->op_params[7] == GGML_TYPE_TURBO4_0 ? 128 : 256;
             const bool fused_rot = sj_kvarn_pending.fused_rot;
             ggml_tensor * wush_ao = sj_kvarn_pending.wush_ao; // EXPERIMENTAL WUSH-KV layer (fused_rot is off then)
@@ -4779,7 +4860,11 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             for (int64_t s = 0; s < ns; ++s) {
                 const int32_t n_kv_s = (int32_t) (*sj_kvarn_pending.n_kv_streams)[s];
                 GGML_ASSERT(n_kv_s > 0 && n_kv_s % 64 == 0 && n_kv_s <= mask_width);
-                ggml_tensor * q_s = ggml_view_4d(ctx0, q, q->ne[0], q->ne[1], q->ne[2], 1, q->nb[1], q->nb[2], q->nb[3], s*q->nb[3]);
+                // ragged: stream s owns rows [r0, r0 + nr) of the one plane (q and mask)
+                const int64_t r0 = ragged ? (int64_t) ubatch.set_first((uint32_t) s) : 0;
+                const int64_t nr = ragged ? (int64_t) ubatch.set_rows((uint32_t) s) : q->ne[1];
+                ggml_tensor * q_s = ggml_view_4d(ctx0, q, q->ne[0], nr, q->ne[2], 1, q->nb[1], q->nb[2], q->nb[3],
+                        ragged ? r0*q->nb[1] : s*q->nb[3]);
                 ggml_tensor * k_s = ggml_view_4d(ctx0, k, k->ne[0], k->ne[1], k->ne[2], 1, k->nb[1], k->nb[2], k->nb[3], s*k->nb[3]);
                 ggml_tensor * v_s = ggml_view_4d(ctx0, v, v->ne[0], v->ne[1], v->ne[2], 1, v->nb[1], v->nb[2], v->nb[3], s*v->nb[3]);
                 if (sj_kvarn_mask_src != kq_mask) {
@@ -4790,8 +4875,8 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                 ggml_tensor * m_s = sj_kvarn_mask_s[s];
                 const int64_t mask_cols = packed_mask ? (n_kv_s + 31)/32 : n_kv_s;
                 if (m_s == nullptr || m_s->ne[0] != mask_cols) {
-                    m_s = ggml_view_4d(ctx0, kq_mask, mask_cols, kq_mask->ne[1], kq_mask->ne[2], 1,
-                            kq_mask->nb[1], kq_mask->nb[2], kq_mask->nb[3], s*kq_mask->nb[3]);
+                    m_s = ggml_view_4d(ctx0, kq_mask, mask_cols, ragged ? nr : kq_mask->ne[1], kq_mask->ne[2], 1,
+                            kq_mask->nb[1], kq_mask->nb[2], kq_mask->nb[3], ragged ? r0*kq_mask->nb[1] : s*kq_mask->nb[3]);
                     if (!ggml_is_contiguous(m_s)) {
                         m_s = ggml_cont(ctx0, m_s);
                     }
@@ -4816,10 +4901,10 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                     ggml_tensor * lse_s = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, q_s->ne[2], q_s->ne[1], 1);
                     ggml_format_name(lse_s, "lsa_lse-%d-s%d", il, (int) s);
                     ggml_flash_attn_ext_set_lse(c, lse_s);
-                    lse_all = lse_all ? ggml_concat(ctx0, lse_all, lse_s, 2) : lse_s;
+                    lse_all = lse_all ? ggml_concat(ctx0, lse_all, lse_s, ragged ? 1 : 2) : lse_s;
                 }
                 ggml_build_forward_expand(gf, c);
-                out = out ? ggml_concat(ctx0, out, c, 3) : c;
+                out = out ? ggml_concat(ctx0, out, c, ragged ? 2 : 3) : c;
             }
             sj_kvarn_pending = {};
             if (want_lse) {
@@ -4844,16 +4929,62 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             GGML_ASSERT(kq_mask->ne[0] >= (k->ne[1] + 31)/32);
         }
 
+        const float max_bias = hparams.f_max_alibi_bias;
+        const float softcap  = hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f;
+        GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);
+        // LLAMA_VERIFY_RAGGED: the D2 node when the device takes it, else one plain node per stream (never the CPU)
+        const uint32_t rag_groups = ragged ? llama_verify_ragged_row_groups(ubatch.data->seq_rows) : 0;
+        const bool rag_split = ragged && sj_kvarn_pending.body == nullptr && fa_sel_rows == nullptr &&
+            !llama_verify_ragged_dev_ok(ctx0, q, k, v, kq_mask, sinks, n_kv_max, kq_scale, max_bias, softcap, lsa_lse_req,
+                    rag_groups, il);
+        ggml_tensor * fa_node = nullptr;
+        if (rag_split) {
+            GGML_ASSERT(lsa_fa_sel == nullptr && lsa_spec_sel == nullptr);
+            ggml_tensor * out = nullptr;
+            ggml_tensor * lse_all = nullptr;
+            for (int64_t s = 0; s < n_stream; ++s) {
+                const int64_t r0 = ubatch.set_first((uint32_t) s);
+                const int64_t nr = ubatch.set_rows((uint32_t) s);
+                ggml_tensor * q_s = ggml_view_4d(ctx0, q, q->ne[0], nr, q->ne[2], 1, q->nb[1], q->nb[2], q->nb[3], r0*q->nb[1]);
+                ggml_tensor * k_s = ggml_view_4d(ctx0, k, k->ne[0], k->ne[1], k->ne[2], 1, k->nb[1], k->nb[2], k->nb[3], s*k->nb[3]);
+                ggml_tensor * v_s = ggml_view_4d(ctx0, v, v->ne[0], v->ne[1], v->ne[2], 1, v->nb[1], v->nb[2], v->nb[3], s*v->nb[3]);
+                ggml_tensor * m_s = ggml_view_4d(ctx0, kq_mask, kq_mask->ne[0], nr, kq_mask->ne[2], 1,
+                        kq_mask->nb[1], kq_mask->nb[2], kq_mask->nb[3], r0*kq_mask->nb[1]);
+                if (!ggml_is_contiguous(m_s)) {
+                    m_s = ggml_cont(ctx0, m_s);
+                }
+                ggml_tensor * c = ggml_flash_attn_ext(ctx0, q_s, k_s, v_s, m_s, kq_scale, max_bias, softcap);
+                res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN, c, il});
+                ggml_flash_attn_ext_add_sinks(c, sinks);
+                ggml_flash_attn_ext_set_n_kv_max(c, static_cast<int32_t>(n_kv_max));
+                ggml_prec_set_acc(c, GGML_PREC_F32);
+                if (lsa_lse_req) {
+                    ggml_tensor * lse_s = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, q_s->ne[2], nr, 1);
+                    ggml_format_name(lse_s, "lsa_lse-%d-s%d", il, (int) s);
+                    ggml_flash_attn_ext_set_lse(c, lse_s);
+                    lse_all = lse_all ? ggml_concat(ctx0, lse_all, lse_s, 1) : lse_s;
+                }
+                ggml_build_forward_expand(gf, c); // the LSE is written through src[9]: run the node before its readers
+                out = out ? ggml_concat(ctx0, out, c, 2) : c;
+            }
+            cur = out;
+            if (lsa_lse_req) {
+                lsa_lse = lse_all;
+            }
+            lsa_lse_req = false;
+        } else {
         if (kv_rows) {
             // kv_rows: src[9] here (upstream uses src[5], taken by SJ-KVaRN)
-            cur = ggml_flash_attn_ext_rows(ctx0, q, k, v, kq_mask, kv_rows, kq_scale, hparams.f_max_alibi_bias,
-                                           hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
+            cur = ggml_flash_attn_ext_rows(ctx0, q, k, v, kq_mask, kv_rows, kq_scale, max_bias, softcap);
         } else {
-            cur = ggml_flash_attn_ext(ctx0, q, k, v, kq_mask, kq_scale, hparams.f_max_alibi_bias,
-                                      hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
+            cur = ggml_flash_attn_ext(ctx0, q, k, v, kq_mask, kq_scale, max_bias, softcap);
         }
         res->add_fused_node({kv_rows ? LLM_FUSED_OP_FLASH_ATTN_KV_ROWS : LLM_FUSED_OP_FLASH_ATTN, cur, il});
-        ggml_tensor * fa_node = cur; // the pick below attaches after the SJ-KVaRN record pool (src[6]/src[7])
+        fa_node = cur; // the pick below attaches after the SJ-KVaRN record pool (src[6]/src[7])
+        if (ragged) {
+            // the D2 node form (GGML_CUDA_INKATTN_RAG): Q [d, T, H, 1], K/V [d, n_kv, Hkv, S], mask [n_kv, T, *, 1]
+            ggml_flash_attn_ext_set_row_groups(cur, rag_groups);
+        }
 
         ggml_flash_attn_ext_add_sinks(cur, sinks);
         if (fa_sel_rows != nullptr) {
@@ -4861,7 +4992,6 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             cur->src[8] = fa_sel_rows;
             fa_sel_rows = nullptr;
         }
-        GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);
         ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(n_kv_max));
         ggml_prec_set_acc(cur, GGML_PREC_F32);
         if (lsa_lse_req) { // LLAMA_LSA_COMP=2 (opt-in): row log-sum-exp output (plain and SJ-KVaRN FA)
@@ -4870,6 +5000,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             ggml_flash_attn_ext_set_lse(cur, lsa_lse);
         }
         lsa_lse_req = false;
+        }
 
         // SJ-KVaRN: attach the sealed record pool + region descriptor; Q/K/V are Hadamard-rotated, so un-rotate the output
         const bool is_sj_kvarn_attn = sj_kvarn_pending.body != nullptr;
@@ -9837,7 +9968,8 @@ llm_graph_input_mem_hybrid_iswa_rel * llm_graph_context::build_inp_mem_hybrid_is
         if (inkkv_split_want(attn_ctx, ubatch, cparams, extent, extent_swa, inp->sj_il_full, is_reserve)) {
             const int64_t n_kv_far = attn_ctx->get_base()->get_n_kv();
             // one stream per sequence (several only with LLAMA_INKKV_MULTI_SPLIT): rows i = s*T/ns + t, as the KQ mask
-            const int64_t ns_far = std::max<int64_t>(1, ubatch.n_seqs_unq);
+            // (LLAMA_VERIFY_RAGGED: one plane of all rows, stream-major, as the KQ mask)
+            const int64_t ns_far = ubatch.is_ragged() ? 1 : std::max<int64_t>(1, ubatch.n_seqs_unq);
             if (llama_inkkv_far_packed(ubatch.n_tokens/ns_far, cparams)) { // per-stream rows: the one-stream rule
                 inp->self_sj_far_mask = ggml_new_tensor_4d(ctx0, GGML_TYPE_I32, (n_kv_far + 31)/32, ubatch.n_tokens/ns_far, 1, ns_far);
                 inp->self_sj_far_mask->op_params[0] = (int32_t) n_kv_far;
@@ -10435,6 +10567,50 @@ static bool llama_inkfa_device_ok(ggml_context * ctx0, ggml_tensor * q_cur, ggml
     return ggml_backend_dev_supports_op(dev, fa);
 }
 
+// INKATTN-RAGREL (W-NEON-DW5): a ragged verify ubatch (LLAMA_VERIFY_RAGGED, S >= 2 streams of 1..8 rows, one-plane mask,
+// row t reads K/V plane s(t)) takes the INKATTN-rel node with the row groups set, instead of the dense path's gathered
+// [n_kv, T, n_head] bias mask + the ragged D2 node. GGML_CUDA_INKATTN_RAGREL=1 (the CUDA kernel's switch, default off):
+// unset = nothing is probed or built, the graph is unchanged.
+static bool llama_inkattn_ragrel_on() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_INKATTN_RAGREL");
+        return e && *e && atoi(e) != 0;
+    }();
+    return on;
+}
+
+// does the K/V device run the ragged INKATTN-rel node? A probe node with the graph node's sources and settings (not part of
+// the graph). No buffer = the memory-fit dry run: planned as the device run. A refusal (other backend, a shape outside the
+// kernel's contract) keeps the dense ragged path; logged once.
+static bool llama_inkattn_ragrel_dev_ok(ggml_context * ctx0, ggml_tensor * q_cur, ggml_tensor * kv, ggml_tensor * vv,
+        ggml_tensor * raw, ggml_tensor * table, ggml_tensor * rel_pos, ggml_tensor * sinks, ggml_tensor * g2, float kq_scale,
+        uint32_t groups, int il) {
+    const ggml_tensor * ks = kv->view_src ? kv->view_src : kv;
+    if (!ks->buffer) {
+        return true;
+    }
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(ks->buffer));
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    bool ok = false;
+    if (reg && std::strcmp(ggml_backend_reg_name(reg), "CUDA") == 0) {
+        ggml_tensor * fa = ggml_flash_attn_ext(ctx0, ggml_permute(ctx0, q_cur, 0, 2, 1, 3), ggml_permute(ctx0, kv, 0, 2, 1, 3),
+                ggml_permute(ctx0, vv, 0, 2, 1, 3), raw, kq_scale, 0.0f, 0.0f);
+        ggml_prec_set_acc(fa, GGML_PREC_F32);
+        ggml_flash_attn_ext_add_sinks(fa, sinks);
+        ggml_flash_attn_ext_set_inkrel(fa, table, rel_pos, g2);
+        ggml_flash_attn_ext_set_row_groups(fa, groups); // after set_inkrel (it asserts op_params[5..] == 0)
+        ok = ggml_backend_dev_supports_op(dev, fa);
+    }
+    // WARN: the server log drops INFO; the first acceptance and the first refusal are logged once each
+    static std::atomic<int> n_logged[2] = {{0}, {0}};
+    if (n_logged[ok ? 1 : 0].fetch_add(1) == 0) {
+        LLAMA_LOG_WARN("[INKATTN-RAGREL] ragged verify node %s (layer %d: S %lld, rows %lld, n_kv %lld, K %s; logged once)\n",
+                ok ? "ON" : "refused by the device: dense ragged path", il, (long long) kv->ne[3], (long long) q_cur->ne[2],
+                (long long) kv->ne[2], ggml_type_name(kv->type));
+    }
+    return ok;
+}
+
 // INKKV row chunks (build_attn_rel_base): rows per stream per chunk so that one chunk's F32 per-head bias
 // [n_kv, rows, n_head, n_stream] stays within LLAMA_INKKV_BIAS_MIB (0 = no chunks); a multiple of 64 rows
 // (default 1024 with one sequence: rc9 32K prefill at 512 was -3.5% vs rc8, 1024 +2.8%; 512 with several sequences,
@@ -10762,16 +10938,23 @@ ggml_tensor * llm_graph_context::build_attn_rel_base(
         const bool rot = is_swa_mid ? (inp_attn->self_k_rot_swa_mid[il] || inp_attn->self_v_rot_swa_mid[il]) :
                          (is_swa    ? (inp_attn->self_k_rot_swa[il]     || inp_attn->self_v_rot_swa[il]) :
                                       (inp_attn->self_k_rot[il]         || inp_attn->self_v_rot[il]));
+        // INKATTN-RAGREL: a ragged verify ubatch (S planes, one-plane mask, rows stream-major) with the flag set; the
+        // device probe below is the last check of the condition (the dense ragged path otherwise)
+        const bool rag = kv->ne[3] > 1 && llama_inkattn_ragrel_on() && ubatch.is_ragged() && n_tok == (int64_t) ubatch.n_tokens &&
+                n_tok <= (int64_t) LLAMA_VERIFY_RAGGED_TOTAL_MAX && kv->ne[3] == (int64_t) ubatch.data->seq_rows.size();
+        const uint32_t rag_groups = rag ? llama_verify_ragged_row_groups(ubatch.data->seq_rows) : 0;
+        ggml_tensor * g2_rag = rag && gate && ggml_is_contiguous(gate) ? ggml_reshape_2d(ctx0, gate, q_cur->ne[0]*n_head, n_tok) : nullptr;
         if (am.rows == nullptr && raw->type == GGML_TYPE_F16 && raw->ne[2] == 1 && raw->ne[3] == 1 &&
                 ((kv->type == GGML_TYPE_F16 && vv->type == GGML_TYPE_F16) || (is_swa && kv->type == GGML_TYPE_Q8_0 && vv->type == GGML_TYPE_Q8_0)) &&
-                kv->ne[3] == 1 && vv->nb[1] < vv->nb[2] &&
+                (kv->ne[3] == 1 || rag) && vv->nb[1] < vv->nb[2] &&
                 kv->ne[0] == 128 && vv->ne[0] == 128 && q_cur->ne[0] == 128 && n_head % n_head_kv == 0 &&
                 rel_pos->ne[0] == kv->ne[2] && rel_pos->ne[1] == n_tok &&
                 !rot && !mctx_l->get_k_scale(il) && !mctx_l->get_v_scale(il) &&
                 hparams.f_max_alibi_bias == 0.0f && !hparams.attn_soft_cap &&
                 sinks && sinks->type == GGML_TYPE_F32 && (!gate || gate->type == GGML_TYPE_F32) &&
+                (rag ? llama_inkattn_ragrel_dev_ok(ctx0, q_cur, kv, vv, raw, table, rel_pos, sinks, g2_rag, kq_scale, rag_groups, il) :
                 (((n_head/n_head_kv)*n_tok <= 16 && kv->ne[2] >= llama_inkattn_min_kv()) ||
-                 ((n_head/n_head_kv)*n_tok > 16 && is_swa && llama_inkfa_prefill_on() && llama_inkfa_device_ok(ctx0, q_cur, kv, vv, raw, table, rel_pos, sinks, gate, kq_scale)))) {
+                 ((n_head/n_head_kv)*n_tok > 16 && is_swa && llama_inkfa_prefill_on() && llama_inkfa_device_ok(ctx0, q_cur, kv, vv, raw, table, rel_pos, sinks, gate, kq_scale))))) {
             ggml_build_forward_expand(gf, q_cur);
             ggml_build_forward_expand(gf, k_cur);
             ggml_build_forward_expand(gf, v_cur);
@@ -10787,13 +10970,16 @@ ggml_tensor * llm_graph_context::build_attn_rel_base(
             ggml_tensor * g2 = gate && ggml_is_contiguous(gate) ? ggml_reshape_2d(ctx0, gate, q_cur->ne[0]*n_head, n_tok) : nullptr;
             ggml_tensor * rf = nullptr;
             ggml_tensor * rs = nullptr;
-            if ((n_head/n_head_kv)*n_tok > 16 && llama_inkfa_relf_on() &&
+            if (!rag && (n_head/n_head_kv)*n_tok > 16 && llama_inkfa_relf_on() &&
                     llama_inkfa_relf_inputs(ctx0, table, n_head, n_tok, rf, rs) &&
                     llama_inkfa_relf_device_ok(ctx0, q, k, v, raw, rf, rel_pos, rs, g2, kq_scale, kv)) {
                 ggml_flash_attn_ext_set_inkrel_factor(fa, rf, rel_pos, g2, rs); // [INKGQA-3] factor form: no bias table
             } else {
                 ggml_flash_attn_ext_add_sinks(fa, sinks);
                 ggml_flash_attn_ext_set_inkrel(fa, table, rel_pos, g2);
+                if (rag) {
+                    ggml_flash_attn_ext_set_row_groups(fa, rag_groups); // after set_inkrel, as the probe
+                }
             }
             gated = g2 != nullptr;
             res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN, fa, il}); // the auto-FA probe checks this node's device
@@ -10830,7 +11016,7 @@ ggml_tensor * llm_graph_context::build_attn_rel_base(
         const int64_t ns = am.raw->ne[3];
         const int64_t Ts = n_tokens/ns;
         const int64_t tc = llama_inkkv_bias_rows(am.raw->ne[0], n_head, ns, Ts, cparams.n_seq_max);
-        if (tc < Ts && am.rows == nullptr && am.raw->type != GGML_TYPE_I32 && q_cur->ne[3] == 1) {
+        if (tc < Ts && am.rows == nullptr && am.raw->type != GGML_TYPE_I32 && q_cur->ne[3] == 1 && !ubatch.is_ragged()) {
             return build_attn_rel_chunked(inp, q_cur, k_cur, v_cur, table, sinks, kq_scale, il, tc);
         }
     }

@@ -99,8 +99,40 @@ public:
         size_t size() const {
             GGML_ASSERT(idxs.size() == strm.size());
             GGML_ASSERT(!idxs.empty());
+            GGML_ASSERT(!ragged && "ragged slot: use size_s() / off_s()");
 
             return idxs[0].size();
+        }
+
+        // LLAMA_VERIFY_RAGGED: the streams hold different row counts (ubatch rows stream-major). Equal slots: the
+        // helpers below give size() and s*size(), the same values the equal-only code used.
+        bool ragged = false;
+
+        size_t size_s(size_t s) const {
+            return ragged ? idxs[s].size() : size();
+        }
+
+        size_t off_s(size_t s) const {
+            if (!ragged) {
+                return s*size();
+            }
+            size_t off = 0;
+            for (size_t k = 0; k < s; ++k) {
+                off += idxs[k].size();
+            }
+            return off;
+        }
+
+        size_t size_max() const {
+            size_t res = ragged ? 0 : size();
+            for (size_t s = 0; ragged && s < idxs.size(); ++s) {
+                res = std::max(res, idxs[s].size());
+            }
+            return res;
+        }
+
+        size_t n_tokens() const {
+            return ragged ? off_s(idxs.size()) : size()*n_stream();
         }
 
         size_t n_stream() const {
