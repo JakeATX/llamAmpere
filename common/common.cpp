@@ -1734,7 +1734,10 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
 
     if (rs_copy_want > 0) {
         const uint32_t base = cparams.n_rs_seq;
-        const size_t   per  = llama_model_rs_seq_bytes(model, cparams.type_s, cparams.gdn_replay) * std::max<uint32_t>(1, cparams.n_seq_max);
+        // priced as full-state snapshots even when gdn_replay is asked for (tensor split falls back to them): over-counts
+        // replay, never under-counts; x2 sequences when the context doubles n_seq_max below
+        const size_t   per  = llama_model_rs_seq_bytes(model, cparams.type_s, false) * std::max<uint32_t>(1, cparams.n_seq_max) *
+                              (llama_model_classifier_free_guidance(model) ? 2 : 1);
         // headroom 1 = verified, none left; keep a 256 MiB guard for compute-buffer growth with the wider batch rows
         const size_t   guard = (size_t) 256 << 20;
         const size_t   spare = fit_headroom > guard ? fit_headroom - guard : 0;

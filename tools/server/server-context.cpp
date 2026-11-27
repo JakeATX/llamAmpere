@@ -2678,8 +2678,7 @@ private:
             add("kv_unified", std::to_string(params_base.kv_unified));
         }
         add("swa_full", std::to_string(params_base.swa_full));
-        // the count in effect (the copy-first snapshot budget may allocate fewer than need_n_rs_seq() asks for)
-        add("n_rs_seq", std::to_string(ctx_tgt ? llama_n_rs_seq(ctx_tgt) : params_base.speculative.need_n_rs_seq()));
+        add("n_rs_seq", std::to_string(params_base.speculative.need_n_rs_seq()));
         {
             // the replay setting in effect: tensor split runs snapshot rollback (llama_context), a different state layout
             const char * env_sm = getenv("LLAMA_SM_TENSOR_GDN_REPLAY");
