@@ -525,8 +525,11 @@ struct case_rollback_exact : ctx_test {
         const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
 
         constexpr llama_pos n_prefix = 16;
-        // dummy models drift up to ~1.7e-5 between ubatch shapes (see replay); a wrong snapshot is orders larger
-        constexpr double nmse_eps = 1e-4;
+        // the reference uses the same ubatch split, so a right state matches to <= ~5e-12 on every dummy model (CPU);
+        // a state one token short (the negative control below) differs by >= ~3e-8 on the least sensitive dummies
+        // (hybrid / gated-delta models barely see one token), so the bar sits between the two: 1e-4 (the cross-shape
+        // bar used by replay) would let an off-by-one snapshot pass on those models
+        constexpr double nmse_eps = 5e-10;
 
         const auto make_ctx = [&]() {
             ctx_opts opts;
