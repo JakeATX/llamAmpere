@@ -18,6 +18,7 @@
 #include "speculative-inkdepth.h"
 #include "speculative-copy.h"
 #include "speculative-copy-ctl.h"
+#include "speculative-occdraft.h"
 
 #include "../src/llama-ext.h" // staging API: llama_set_embeddings_nextn / llama_get_embeddings_nextn_ith (used by MTP)
 #include "../src/llama-mtp-chain-sample.h" // [#69] sampled chain: host re-derivation
@@ -5381,6 +5382,13 @@ struct common_speculative {
 
     // [n_seq] the last accepted round verified a copy-first span (filled only while copy-first is on)
     std::vector<char> last_copy;
+
+    // occupancy-scaled draft counts (LLAMA_SPEC_OCCDRAFT, default off), see speculative-occdraft.h
+    common_spec_occdraft_params occ;
+    bool     occ_logged  = false;
+    uint64_t occ_rounds  = 0; // rounds the rule ran on (>= min_busy drafting sequences)
+    uint64_t occ_drafted = 0; // tokens drafted in those rounds
+    uint64_t occ_cut     = 0; // tokens the rule removed
 };
 
 void common_speculative_set_seq_muted(common_speculative * spec, llama_seq_id seq_id, bool muted) {
@@ -6346,6 +6354,13 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         /* .first_impl  = */ nullptr,
     });
 
+    result->occ = common_spec_occdraft_params::from_env();
+    if (result->occ.on) {
+        LOG_INF("%s: occupancy draft counts (LLAMA_SPEC_OCCDRAFT): on, theta = %.3f, floor = %.3f, min = %d, min busy = %d, %s lengths\n",
+                __func__, result->occ.theta, result->occ.floor_p, result->occ.min_keep, result->occ.min_busy,
+                result->occ.ragged ? "ragged" : "equal");
+    }
+
     if (params.copy_tail > 0 || params.copy_first > 0) {
         result->copy = common_speculative_copy_params::from_env(std::max(0, params.copy_tail));
         if (params.copy_first > 0) {
@@ -6650,6 +6665,79 @@ bool common_speculative_process_range(common_speculative * spec, const common_ba
     return true;
 }
 
+// LLAMA_SPEC_OCCDRAFT: cut each drafted sequence where the drafter's cumulative confidence falls below the occupancy
+// threshold (see speculative-occdraft.h). drafted[s] = the model drafters drafted for s in this call.
+static void common_speculative_occdraft_apply(common_speculative * spec, const std::vector<char> & drafted) {
+    auto & dparams = spec->dparams;
+    const int32_t n_slots = (int32_t) dparams.size();
+    std::vector<int32_t> len(n_slots, 0), keep(n_slots, 0);
+    int32_t busy = 0;
+    for (int32_t s = 0; s < n_slots; ++s) {
+        const auto & dp = dparams[s];
+        if (s < (int32_t) drafted.size() && drafted[s] && dp.result != nullptr && !dp.result->empty()) {
+            len[s] = (int32_t) dp.result->size();
+            busy++;
+        }
+    }
+    if (busy < spec->occ.min_busy) {
+        return;
+    }
+    const double thr = spec->occ.threshold(busy, n_slots);
+    for (int32_t s = 0; s < n_slots; ++s) {
+        if (len[s] == 0) {
+            continue;
+        }
+        const auto & dp = dparams[s];
+        const auto & res = *dp.result;
+        std::vector<double> q(res.size(), -1.0), qmax(res.size(), -1.0);
+        // the drafter's probability of each drafted token and its row's largest probability; no candidate rows (argmax
+        // drafts, id-match rows) = kept whole
+        if (dp.result_q != nullptr && dp.result_q->size() == res.size()) {
+            for (size_t j = 0; j < res.size(); ++j) {
+                const auto & row = (*dp.result_q)[j];
+                if (row.empty()) {
+                    continue;
+                }
+                double m = 0.0;
+                for (const auto & td : row) {
+                    m = std::max(m, (double) td.p);
+                    if (td.id == res[j]) {
+                        q[j] = td.p;
+                    }
+                }
+                qmax[j] = m;
+            }
+        }
+        keep[s] = common_spec_occdraft_keep(q, qmax, thr, spec->occ.min_keep);
+    }
+    const auto out = common_spec_occdraft_lengths(spec->occ, len, keep);
+    spec->occ_rounds++;
+    for (int32_t s = 0; s < n_slots; ++s) {
+        if (len[s] == 0) {
+            continue;
+        }
+        spec->occ_drafted += len[s];
+        if (out[s] < len[s]) {
+            auto & dp = dparams[s];
+            spec->occ_cut += len[s] - out[s];
+            // the drafter's #gen tokens stat counts what is verified
+            if (s < (int32_t) spec->impl_last.size() && spec->impl_last[s] != nullptr) {
+                auto * im = spec->impl_last[s];
+                im->n_gen_tokens -= std::min<size_t>(im->n_gen_tokens, (size_t) (len[s] - out[s]));
+            }
+            dp.result->resize(out[s]);
+            if (dp.result_q != nullptr && (int32_t) dp.result_q->size() > out[s]) {
+                dp.result_q->resize(out[s]);
+            }
+        }
+    }
+    if (!spec->occ_logged) {
+        spec->occ_logged = true;
+        LOG_INF("%s: occupancy draft counts (LLAMA_SPEC_OCCDRAFT): ENGAGED, busy %d of %d slots, threshold %.3f\n",
+                __func__, busy, n_slots, thr);
+    }
+}
+
 void common_speculative_draft(common_speculative * spec) {
     if (spec == nullptr) {
         return;
@@ -6741,6 +6829,14 @@ void common_speculative_draft(common_speculative * spec) {
         }
     }
 
+    std::vector<char> occ_seq; // sequences the model drafters draft for in this call (LLAMA_SPEC_OCCDRAFT only)
+    if (spec->occ.on) {
+        occ_seq.resize(dparams.size(), 0);
+        for (size_t i = 0; i < dparams.size(); ++i) {
+            occ_seq[i] = dparams[i].drafting;
+        }
+    }
+
     std::vector<char> copy_seq; // sequences drafting in this call (copy mode only)
     if (spec->copy.tail > 0) {
         copy_seq.resize(dparams.size(), 0);
@@ -6814,6 +6910,10 @@ void common_speculative_draft(common_speculative * spec) {
         if (dp.drafting) {
             dp.drafting = false;
         }
+    }
+
+    if (!occ_seq.empty()) {
+        common_speculative_occdraft_apply(spec, occ_seq);
     }
 
     // copy mode: append the context-lookup tail after the model drafter's block
@@ -6992,6 +7092,12 @@ bool common_speculative_restore_state(common_speculative * spec, llama_seq_id se
 void common_speculative_print_stats(const common_speculative * spec) {
     if (spec == nullptr) {
         return;
+    }
+
+    if (spec->occ.on && spec->occ_rounds > 0) {
+        LOG_INF("statistics occupancy draft counts: #rounds = %" PRIu64 ", #drafted = %" PRIu64 ", #cut = %" PRIu64 " (%.1f%%)\n",
+                spec->occ_rounds, spec->occ_drafted, spec->occ_cut,
+                spec->occ_drafted > 0 ? 100.0 * (double) spec->occ_cut / (double) spec->occ_drafted : 0.0);
     }
 
     for (size_t i = 0; i < spec->copy_state.size(); ++i) {
