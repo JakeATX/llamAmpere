@@ -10407,7 +10407,9 @@ ggml_tensor * llm_graph_context::build_attn_sj_pair(
                 continue;
             }
             if (t->op == GGML_OP_FLASH_ATTN_EXT) {
-                if (t->src[6] != nullptr && t->op_params[GGML_INK_SJ_D128_PARAM] == 0) {
+                if (t->src[6] != nullptr && t->src[0] != nullptr && t->src[0]->ne[3] == 1 &&
+                        ggml_flash_attn_ext_get_sj_kvarn_streams(t, nullptr, 0) == 0 &&
+                        t->op_params[GGML_INK_SJ_D128_PARAM] == 0) {
                     ggml_flash_attn_ext_set_ink_sj_d128(t);
                 }
             } else if (t->op == GGML_OP_CONCAT) {

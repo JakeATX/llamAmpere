@@ -6,6 +6,8 @@
 #include "fattn-sjkvarn-rot.cuh"
 #include "fattn-sjkvarn-v16.cuh"
 #include "fattn-sjkvarn-w8.cuh"
+#include "fattn-sjkvarn-ms.cuh"
+#include "fattn-sjkvarn-msf.cuh"
 #include "fattn-mma-turbo-d128-tq5t4.cuh"
 #include "fattn-sjkvarn-verify.cuh"
 #include "fattn-tile.cuh"
@@ -5172,6 +5174,10 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     if (ggml_cuda_fattn_mask_is_packed(dst)) {
         const int64_t n_kv = dst->src[6] ? ggml_get_op_params_i32(dst, 6) : dst->src[1]->ne[1];
         GGML_ASSERT(dst->src[3]->ne[0]*32 >= n_kv);
+        if (dst->src[6] != nullptr && ggml_flash_attn_ext_get_sj_kvarn_streams(dst, nullptr, 0) > 0) {
+            ggml_cuda_fattn_sj_kvarn_ms_fallback(ctx, dst, ggml_cuda_flash_attn_ext);
+            return;
+        }
         const bool native = ggml_cuda_fattn_mask_packed_native(dst);
         if (!native) {
             ggml_cuda_flash_attn_ext_mask_expanded(ctx, dst, ggml_cuda_flash_attn_ext);
@@ -5188,6 +5194,16 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 
     // SJ-KVaRN region-aware attention (sink/ring f16 rows + sealed 4-bit body records): dedicated MMA path.
     if (dst->src[6] != nullptr) {
+        if (ggml_flash_attn_ext_get_sj_kvarn_streams(dst, nullptr, 0) > 0) {
+            if (ggml_cuda_fattn_sj_kvarn_ms_try(ctx, dst)) {
+                return;
+            }
+            if (ggml_cuda_fattn_sj_kvarn_msf_try(ctx, dst)) {
+                return;
+            }
+            ggml_cuda_fattn_sj_kvarn_ms_fallback(ctx, dst, ggml_cuda_flash_attn_ext);
+            return;
+        }
         if (ggml_cuda_ink_sj_d128_try(ctx, dst)) { // [INKPREFILL] packed D128 heads at D 128 (inksjd128.cu, GGML_CUDA_INK_SJ_D128=0 off)
             return;
         }
@@ -5332,11 +5348,27 @@ bool ggml_cuda_flash_attn_ext_supported(int device, const ggml_tensor * dst) {
         ggml_cuda_fattn_mask_f16_desc(dst->src[3], m2);
         ggml_tensor d2 = *dst;
         d2.src[3] = &m2;
+        if (dst->src[6] != nullptr && ggml_flash_attn_ext_get_sj_kvarn_streams(dst, nullptr, 0) > 0) {
+            if (dst->src[3]->ne[0]*32 < ggml_get_op_params_i32(dst, 6) || m2.ne[1] > 65535) {
+                return false;
+            }
+            const int cc = ggml_cuda_info().devices[device].cc;
+            return ggml_cuda_fattn_sj_kvarn_ms_fallback_supported(cc, &d2, ggml_cuda_flash_attn_ext_sj_kvarn_supported);
+        }
         return ggml_cuda_flash_attn_ext_supported(device, &d2);
     }
     if (dst->src[6] != NULL) {
         // SJ-KVaRN region attention: only the dedicated MMA path (fattn-mma-sjkvarn.cuh) serves it
         const int cc = ggml_cuda_info().devices[device].cc;
+        if (ggml_flash_attn_ext_get_sj_kvarn_streams(dst, nullptr, 0) > 0) {
+            if (ggml_cuda_fattn_sj_kvarn_ms_supported(device, dst)) {
+                return true;
+            }
+            if (ggml_cuda_fattn_sj_kvarn_msf_supported(device, dst)) {
+                return true;
+            }
+            return ggml_cuda_fattn_sj_kvarn_ms_fallback_supported(cc, dst, ggml_cuda_flash_attn_ext_sj_kvarn_supported);
+        }
         return ggml_cuda_flash_attn_ext_sj_kvarn_supported(cc, dst);
     }
     return ggml_cuda_get_best_fattn_kernel(device, dst) != BEST_FATTN_KERNEL_NONE;

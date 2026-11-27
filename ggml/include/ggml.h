@@ -2646,6 +2646,25 @@ extern "C" {
 
     GGML_API bool ggml_flash_attn_ext_is_sj_kvarn(const struct ggml_tensor * a);
 
+    // Multi-stream SJ-KVaRN (fork-only, S in [2..GGML_SJKVARN_MAX_STREAMS]): attaches per-stream attended
+    // lengths n_kv_streams[0..n_streams-1] (each > 0, multiple of 64, <= n_kv_pad) to one FLASH_ATTN_EXT node
+    // whose Q/K/V/mask/dst carry S on dim 3 and desc carries [desc_len, S]. Packed as 16-bit multiples of 64
+    // interleaved across op_params[13, 9, 11, 14] (slots 13 and 9 are always non-zero for S >= 2, preventing
+    // D128/LSA overwrites; setter asserts all four slots are 0 before writing; leaves op_params[10] = 0 for
+    // LSE and op_params[12] untouched).
+#define GGML_SJKVARN_MAX_STREAMS 8
+    GGML_API void ggml_flash_attn_ext_set_sj_kvarn_streams(
+            struct ggml_tensor * a,
+            const int32_t      * n_kv_streams,
+            int32_t              n_streams);
+
+    // Returns S in [2..GGML_SJKVARN_MAX_STREAMS] and writes per-stream attended lengths into n_kv_streams
+    // (if non-NULL), or returns 0 if the node is not a multi-stream SJ-KVaRN node.
+    GGML_API int32_t ggml_flash_attn_ext_get_sj_kvarn_streams(
+            const struct ggml_tensor * a,
+            int32_t                  * n_kv_streams,
+            int32_t                    max_streams);
+
     // SJ-KVaRN fused rotation (fork-only): with group == 256 the node takes Q and returns its output in the unrotated
     // basis and applies the plain 256-point Hadamard H/16 to Q and to the output itself (op_params[8]), replacing the
     // two GGML_OP_TURBO_WHT nodes around it. Bit-identical to the unfused graph. Only for the plain-256 body bases.
