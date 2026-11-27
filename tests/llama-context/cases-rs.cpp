@@ -528,10 +528,12 @@ struct case_rollback_exact : ctx_test {
         const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
 
         constexpr llama_pos n_prefix = 16;
-        // the reference uses the same ubatch split, so a right state matches to <= ~5e-12 on every dummy model (CPU);
-        // a state one token short (the negative control below) differs by >= ~3e-8 on the least sensitive dummies
-        // (hybrid / gated-delta models barely see one token), so the bar sits between the two: 1e-4 (the cross-shape
-        // bar used by replay) would let an off-by-one snapshot pass on those models
+        // bar: bit-exact. The reference uses the same ubatch split, and a restored state then gives the very same
+        // logits on every dummy model (CPU). Only one row shape drifts: in mode "ub" with p_new = n_prefix + 1 the
+        // reference decodes a 1-token tail ubatch (vector kernels) where the rolled-back run had a multi-token one;
+        // measured <= ~1e-13 there, so those rows get nmse_eps. A tolerance does not work elsewhere: on the ring and
+        // some hybrid dummies (qwen35, clover_moe, nemotron_h) a restore index off by one moves the logits by only
+        // ~5e-14 .. 5e-10 (mutation run, lane notes), and the dummy weights are seeded at random per run
         constexpr double nmse_eps = 5e-10;
 
         const auto make_ctx = [&]() {
@@ -555,7 +557,7 @@ struct case_rollback_exact : ctx_test {
         // different ubatch lengths (replay allows ~1.7e-5 cross-shape drift there), so do not judge it with this bar
         for (ggml_backend_buffer_t buf : llama_memory_get_buffers(llama_get_memory(probe.get()))) {
             if (buf != nullptr && !ggml_backend_buffer_is_host(buf)) {
-                return case_result::skip("the 5e-10 bar is calibrated for host memory");
+                return case_result::skip("the bit-exact bar is calibrated for host memory");
             }
         }
         probe.reset();
@@ -626,6 +628,7 @@ struct case_rollback_exact : ctx_test {
         double nmse_max  = 0.0;
         double ctrl_min  = 1e30;
         int    n_ctrl_ok = 0; // controls that (wrongly) pass the bar
+        int    n_ctrl    = 0; // controls judged
         int    n_composed = 0;
         for (const bool single : { false, true }) {
             for (const uint32_t n : { 1u, 2u, n_rs_seq, n_rs_seq + 1, n_rs_seq + 2, 2*n_rs_seq + 3 }) {
@@ -649,10 +652,16 @@ struct case_rollback_exact : ctx_test {
                             probe_run(ctrl.get(), p_new, p_new - 1, c), "the probe decode failed");
                     const logits_diff d  = worst(a, b);
                     const logits_diff dc = worst(a, c);
-                    const bool ok      = d.n_nan == 0 && d.nmse() <= nmse_eps;
-                    const bool ctrl_ok = dc.n_nan == 0 && dc.nmse() <= nmse_eps;
+                    const bool   tail1   = !single && p_new == n_prefix + 1;
+                    const double bar     = tail1 ? nmse_eps : 0.0;
+                    const bool   ok      = d.n_nan == 0 && d.nmse() <= bar;
+                    // the control must fail the bit-exact bar (on tail1 rows it is reported, not required)
+                    const bool   ctrl_ok = !tail1 && dc.n_nan == 0 && dc.nmse() <= bar;
                     nmse_max = std::max(nmse_max, (double) d.nmse());
-                    ctrl_min = std::min(ctrl_min, (double) dc.nmse());
+                    if (!tail1) {
+                        ctrl_min = std::min(ctrl_min, (double) dc.nmse());
+                        n_ctrl++;
+                    }
                     n_ctrl_ok += ctrl_ok ? 1 : 0;
                     char buf[128];
                     snprintf(buf, sizeof(buf), " %s n=%u r=%u nmse=%.1e ctrl=%.1e%s%s;", single ? "1x" : "ub", n, r,
@@ -671,7 +680,7 @@ struct case_rollback_exact : ctx_test {
                             std::vector<std::vector<float>> e;
                             CTX_REQUIRE(probe_run(cc.get(), p_new, p_new, e), "the composed probe decode failed");
                             const logits_diff de = worst(e, b);
-                            const bool cok = de.n_nan == 0 && de.nmse() <= nmse_eps;
+                            const bool cok = de.n_nan == 0 && de.nmse() <= bar;
                             nmse_max = std::max(nmse_max, (double) de.nmse());
                             snprintf(buf, sizeof(buf), " %s n=%u r=%u-1+1 nmse=%.1e%s;", single ? "1x" : "ub", n, r - 1,
                                     de.nmse(), cok ? "" : " WRONG");
@@ -683,9 +692,10 @@ struct case_rollback_exact : ctx_test {
             }
         }
         TLOG_INF("%s: %d accepted rollbacks (+%d composed) checked, max nmse %.1e, min control nmse %.1e:%s\n", __func__,
-                n_accepted, n_composed, nmse_max, n_accepted ? ctrl_min : 0.0, report.c_str());
+                n_accepted, n_composed, nmse_max, n_ctrl ? ctrl_min : 0.0, report.c_str());
         CTX_REQUIRE(!bad, "an accepted rollback restored a wrong state:" + report);
-        CTX_REQUIRE(n_ctrl_ok == 0, "the nmse bar cannot see an off-by-one snapshot:" + report);
+        CTX_REQUIRE(n_accepted == 0 || n_ctrl > 0, "no control was judged:" + report);
+        CTX_REQUIRE(n_ctrl_ok == 0, "the bar cannot see an off-by-one snapshot:" + report);
         return case_result::pass();
     }
 };
