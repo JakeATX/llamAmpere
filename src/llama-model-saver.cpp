@@ -528,6 +528,14 @@ void llama_model_saver::add_tensors_from_model() {
     add_tensor(model->output_norm_b);
     add_tensor(model->output);
     add_tensor(model->output_b);
+    if (model->output == nullptr && model->output_tier[0] != nullptr) {
+        // [HEADTIERS] a tiered head (no output.weight): keep the tiers, the map and the separate token embeddings
+        add_tensor(model->tok_embd);
+        for (const ggml_tensor * t : model->output_tier) {
+            add_tensor(t);
+        }
+        add_tensor(model->output_tier_map);
+    }
     add_tensor(model->output_norm_enc);
     add_tensor(model->output_s);
     add_tensor(model->output_in_s);

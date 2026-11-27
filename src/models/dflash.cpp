@@ -3,6 +3,7 @@
 #include "llama-impl.h"
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
+#include "../llama-head-tiers.h"
 
 #include <atomic>
 #include <cstdlib>
@@ -616,6 +617,19 @@ llama_model_dflash::graph<true>::graph(const llm_graph_params & params) : llm_gr
 }
 
 // target features of an injection batch: host embd rows, or rows of the target's layer input device buffer
+// [HEADTIERS] the borrowed target head: the single head as before, or (frequency-tiered target, LLAMA_HEAD_TIERS=1) the
+// tiered logits zero-padded to the single head's padded width, so every view, trim and the fused DSpark head see the
+// same shape. Every reader takes only the first n_vocab_unpadded columns; the real columns are the same row dot products.
+static ggml_tensor * build_target_head(llm_graph_context & g, const llama_model & target, ggml_tensor * cur) {
+    if (target.output != nullptr) {
+        return g.build_lora_mm(target.output, cur, target.output_s);
+    }
+    GGML_ASSERT(target.output_tier[0] != nullptr && target.output_tier_map != nullptr && "draft model: the target has no output head");
+    const int n_tiers = target.output_tier[2] ? 3 : target.output_tier[1] ? 2 : 1;
+    return llama_head_tiers_logits_padded(g.ctx0, target.output_tier, n_tiers, target.output_tier_map, cur,
+            (int64_t) target.hparams.n_vocab_padded);
+}
+
 static ggml_tensor * build_inp_target_features(llm_graph_context & g, llm_graph_input_embd & inp, int64_t n_embd_inp) {
     if (g.ubatch.embd_row) {
         GGML_ASSERT(g.layer_inp_src != nullptr && g.layer_inp_src->ne[0] == n_embd_inp);
@@ -1800,22 +1814,29 @@ llama_model_dflash::graph<false>::graph(const llm_graph_params & params) : llm_g
     // lm_head from the target model (shared via ctx_other)
     auto * output   = model.output;
     auto * output_s = model.output_s;
+    const llama_model * head_tiers = nullptr; // [HEADTIERS] tiered target head (full-head scoring only)
     if (output == nullptr) {
         GGML_ASSERT(cparams.ctx_other != nullptr);
         const auto * model_other = llama_get_model(cparams.ctx_other);
-        GGML_ASSERT(model_other->output != nullptr && "DFlash decoder requires the target model's output projection");
+        if (model_other->output == nullptr && model_other->output_tier[0] != nullptr && !model.dspine_codebook) {
+            head_tiers = model_other;
+        } else {
+            GGML_ASSERT(model_other->output != nullptr && "DFlash decoder requires the target model's output projection");
+        }
         output   = model_other->output;
         output_s = model_other->output_s;
     }
 
     // [DSPINE2] DSpine with a draft vocabulary shortlist: every block row scores only the shortlisted rows (compact
     // raw-copy head, see llama_context::init_draft_vocab); the lattice maps the top-k back to token ids
-    const bool dspine_short = model.dspine_codebook && draft_vocab_ids && draft_vocab_compact &&
+    const bool dspine_short = output != nullptr && model.dspine_codebook && draft_vocab_ids && draft_vocab_compact &&
             draft_vocab_compact_src == output && !model.d2t && n_outputs == 0 &&
             !model.dflash_selector_hidden && !model.dspark_markov_w1 && !model.lilicorr_pass_hidden_proj; // lattice-only decode: no logits read back
     if (dspine_short) {
         cur = build_draft_vocab_compact(output, output_s, cur); // [n_sel, n_tokens]
         res->t_logits_ids = draft_vocab_ids;
+    } else if (head_tiers) {
+        cur = build_target_head(*this, *head_tiers, cur);
     } else {
         cur = build_lora_mm(output, cur, output_s);
     }
@@ -2565,7 +2586,7 @@ static ggml_tensor * build_inkling2_head(llm_graph_context & g, const llama_mode
         }
     } else {
         auto * correction = ggml_add(ctx0, g.build_lora_mm(model.dspark_hidden_out, latent), model.dspark_hidden_out_b);
-        bias = g.build_lora_mm(target.output, correction, target.output_s);
+        bias = build_target_head(g, target, correction);
         ggml_prec_set_acc(bias, GGML_PREC_F32);
     }
     if (bias->ne[0] != base->ne[0]) {
@@ -2688,7 +2709,7 @@ llama_model_dflash::graph_inkling2::graph_inkling2(const llm_graph_params & para
 
     GGML_ASSERT(cparams.ctx_other);
     const auto * target = llama_get_model(cparams.ctx_other);
-    GGML_ASSERT(target->tok_embd && target->tok_norm && target->output);
+    GGML_ASSERT(target->tok_embd && target->tok_norm && (target->output || target->output_tier[0]));
 
     const bool has_state = ubatch.embd_state != nullptr || (ubatch.data && !ubatch.data->embd_state_row.empty());
     auto inp = std::make_unique<llm_graph_input_inkling2_draft>(n_embd, has_state);
@@ -2775,7 +2796,7 @@ llama_model_dflash::graph_inkling2::graph_inkling2(const llm_graph_params & para
 
     if (!has_state || block > (int64_t) hparams.dflash_block_size) {
         // backbone logits only (warmup, graph reserve)
-        auto * base = build_lora_mm(target->output, cur, target->output_s);
+        auto * base = build_target_head(*this, *target, cur);
         ggml_prec_set_acc(base, GGML_PREC_F32);
         res->t_h_nextn = cur;
         res->t_logits = ggml_cont(ctx0, ggml_view_2d(ctx0, base, hparams.n_vocab_unpadded, n_tokens, base->nb[1], 0));
@@ -2817,7 +2838,9 @@ llama_model_dflash::graph_inkling2::graph_inkling2(const llm_graph_params & para
         auto * reg = ggml_backend_dev_backend_reg(dev);
         return reg != nullptr && std::strcmp(ggml_backend_reg_name(reg), "CUDA") == 0;
     };
-    const bool has_compact = draft_vocab_compact != nullptr && draft_vocab_compact_src == target->output &&
+    // [HEADTIERS] a tiered target's compact shortlist head is keyed on its first tier (llama_context::init_draft_vocab)
+    ggml_tensor * target_head = target->output ? target->output : target->output_tier[0];
+    const bool has_compact = draft_vocab_compact != nullptr && draft_vocab_compact_src == target_head &&
             tensor_on_cuda(draft_vocab_compact);
     const bool target_head_direct = !has_compact && tensor_on_cuda(target->output) &&
             ggml_is_quantized(target->output->type) &&
@@ -2835,6 +2858,21 @@ llama_model_dflash::graph_inkling2::graph_inkling2(const llm_graph_params & para
             (!target->output_s || ggml_nelements(target->output_s) == 1) &&
             (!loras || loras->empty()) &&
             (has_compact || target_head_direct);
+    // [DRAFTVOCAB] engagement: once per context, on a decode graph with a shortlist loaded, say how the draft scores it
+    if (draft_vocab_ids != nullptr && draft_vocab_warned != nullptr && !is_reserve) {
+        const uint32_t bit = use_shortlist ? (has_compact ? 1u << 31 : 1u << 30) : 1u << 29;
+        if ((draft_vocab_warned->fetch_or(bit) & bit) == 0) {
+            if (use_shortlist) {
+                LLAMA_LOG_WARN("%s: [DRAFTVOCAB] DSpark draft graph scores the shortlist: %s (n_sel %lld)\n", __func__,
+                        has_compact ? "compact head" : "head rows by id", (long long) draft_vocab_ids->ne[0]);
+            } else {
+                LLAMA_LOG_WARN("%s: draft vocabulary shortlist not applied (dspark_graph: %s), the draft scores the full head; "
+                        "logged once per context\n", __func__,
+                        !(has_compact || target_head_direct) ? "no compact head for this target head and no direct head path"
+                                                             : "graph conditions (env, head fold, batch shape, LoRA or head scale)");
+            }
+        }
+    }
 
     ggml_tensor * base = nullptr;
     ggml_tensor * fold_bias_sl = nullptr;
@@ -2843,7 +2881,7 @@ llama_model_dflash::graph_inkling2::graph_inkling2(const llm_graph_params & para
         const int64_t n_sel   = draft_vocab_ids->ne[0];
         const int64_t n_out_b = cur_base->ne[1];
         if (has_compact) {
-            base = build_draft_vocab_compact(target->output, target->output_s, cur_base);
+            base = build_draft_vocab_compact(target_head, target->output_s, cur_base);
         } else {
             ggml_tensor * rows = ggml_reshape_3d(ctx0, target->output, target->output->ne[0], 1, target->output->ne[1]);
             if (n_out_b >= 1 && n_out_b <= 8 && ggml_is_contiguous(cur_base)) {
@@ -2872,7 +2910,7 @@ llama_model_dflash::graph_inkling2::graph_inkling2(const llm_graph_params & para
                 n_sel);
         ids_2d = ggml_reshape_2d(ctx0, draft_vocab_ids, 1, n_sel);
     } else {
-        base = build_lora_mm(target->output, cur_base, target->output_s);
+        base = build_target_head(*this, *target, cur_base);
         ggml_prec_set_acc(base, GGML_PREC_F32);
     }
 

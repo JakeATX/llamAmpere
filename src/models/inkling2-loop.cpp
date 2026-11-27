@@ -116,6 +116,7 @@ void llama_model_inkling2_loop::load_arch_tensors_post(llama_model_loader & ml) 
 }
 
 void llama_model_inkling2_loop::load_arch_data_post() {
+    llama_model_inkling2::load_arch_data_post();
     const ggml_tensor * q0 = loop_layers[0].msg_query;
     for (const auto & l : loop_layers) {
         if (l.msg_query->type != GGML_TYPE_F32 || !ggml_is_contiguous(l.msg_query) || !l.msg_query->buffer ||

@@ -1,4 +1,5 @@
 #include "llama-context.h"
+#include "llama-head-tiers.h"
 #include "llama-split-buft.h"
 #include "llama-lsa.h"
 #include "llama-moe-arena.h"
@@ -578,6 +579,19 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                     model.arch_name() + " requires ctx_other to be set (this warning is normal during memory fitting)");
             }
             cparams.ctx_other = params.ctx_other;
+            // [HEADTIERS] a tiered target has no single output head to lend. DFlash / DSpark score the tiers directly
+            // (full head, see build_target_head); EAGLE3, QWEN4EXP and the DSpine lattice (row gathers) are not supported
+            if (model.output == nullptr && llama_get_model(params.ctx_other)->output == nullptr &&
+                    llama_get_model(params.ctx_other)->output_tier[0] != nullptr &&
+                    (model.arch != LLM_ARCH_DFLASH || model.dspine_codebook != nullptr ||
+                     // the Mistral Large 4 / DeepSeek-V4(.1) DSpark graphs read the single head (only Inkling targets are tiered)
+                     (model.hparams.dspark_markov_rank == 0 && (model.hparams.n_lora_kv > 0 || model.hparams.dsv4_hc_mult > 0)))) {
+                const char * kind = model.dspine_codebook ? " (DSpine)" : model.hparams.dspark_markov_rank > 0 ? "" :
+                        model.hparams.n_lora_kv > 0 ? " (Mistral Large 4 DSpark)" : model.hparams.dsv4_hc_mult > 0 ? " (DeepSeek-V4 DSpark)" : "";
+                throw std::runtime_error(model.arch_name() + std::string(kind) +
+                        " borrows the target's output head, but the target has a frequency-tiered head (LLAMA_HEAD_TIERS); "
+                        "use a single-head target file");
+            }
         } else if (model.arch == LLM_ARCH_DFLASH) {
             // used to read the target's layer input device buffer
             cparams.ctx_other = params.ctx_other;
@@ -2148,6 +2162,7 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot) {
     // the map lives next to the head it indexes (DSpark borrows the target model's output head via ctx_other)
     const ggml_tensor * head = model.output;
     const llama_model * head_model = &model;
+    const llama_model * tiered = nullptr; // [HEADTIERS] the target's head is frequency-tiered
     if (model.hparams.n_layer_nextn > 0 && model.hparams.n_layer() < model.layers.size()) {
         const auto & nextn = model.layers[model.hparams.n_layer()].nextn;
         if (nextn.shared_head_head) {
@@ -2161,6 +2176,10 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot) {
         if (model_other != nullptr) {
             head = model_other->output;
             head_model = model_other;
+            if (head == nullptr && model_other->output_tier[0] != nullptr) {
+                tiered = model_other;
+                head   = model_other->output_tier[0];
+            }
         }
     }
     if ((head == nullptr || head->buffer == nullptr) && model.arch == LLM_ARCH_DFLASH && model.dspine_codebook != nullptr) {
@@ -2176,6 +2195,73 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot) {
     if (n_hot < 0 || (int64_t) n_hot >= n_sel) {
         throw std::runtime_error(format("draft vocabulary hot tail of %d slots is not in [0, %lld)",
                     n_hot, (long long) n_sel));
+    }
+
+    // [HEADTIERS] a tiered target head: the compact shortlist head is assembled from the tiers through the map (same-type
+    // tiers: raw row copies, equal to the single head's rows); the DSpark graph scores it as a compact head.
+    // LLAMA_DRAFT_VOCAB_COMPACT=0 keeps no shortlist (the drafter scores the full tiered head).
+    if (tiered != nullptr) {
+        const char * cenv = getenv("LLAMA_DRAFT_VOCAB_COMPACT");
+        ggml_backend_buffer_type_t hb = ggml_backend_buffer_get_type(head->buffer);
+        ggml_backend_dev_t hd = ggml_backend_buft_get_device(hb);
+        if ((cenv && cenv[0] && atoi(cenv) == 0) || tiered->no_alloc() ||
+                (!ggml_backend_buft_is_host(hb) && (hd == nullptr || ggml_backend_dev_buffer_type(hd) != hb))) {
+            LLAMA_LOG_WARN("%s: draft vocabulary shortlist not applied over the frequency-tiered head, the drafter scores "
+                    "the full head\n", __func__);
+            return;
+        }
+        if (n_hot > 0) {
+            LLAMA_LOG_WARN("%s: the %d adaptive hot slots are disabled with the tiered compact head (static map)\n", __func__, n_hot);
+            n_hot = 0;
+        }
+        const int n_tiers = tiered->output_tier[2] ? 3 : tiered->output_tier[1] ? 2 : 1;
+        ggml_type types[3];
+        int64_t   rows_t[3];
+        for (int t = 0; t < n_tiers; ++t) {
+            types[t]  = tiered->output_tier[t]->type;
+            rows_t[t] = tiered->output_tier[t]->ne[1];
+        }
+        const ggml_type ct = llama_head_tiers_compact_type(types, n_tiers);
+        const int64_t   K  = head->ne[0];
+        std::vector<int32_t> tmap(ggml_nelements(tiered->output_tier_map));
+        ggml_backend_tensor_get(tiered->output_tier_map, tmap.data(), 0, tmap.size() * sizeof(int32_t));
+        ggml_init_params ip = { 2*ggml_tensor_overhead(), nullptr, true };
+        draft_vocab.ctx.reset(ggml_init(ip));
+        draft_vocab.ids = ggml_new_tensor_1d(draft_vocab.ctx.get(), GGML_TYPE_I32, n_sel);
+        ggml_set_name(draft_vocab.ids, "draft_vocab_ids");
+        draft_vocab.compact = ggml_new_tensor_2d(draft_vocab.ctx.get(), ct, K, n_sel);
+        ggml_set_name(draft_vocab.compact, "draft_vocab_compact");
+        draft_vocab.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(draft_vocab.ctx.get(), hb));
+        if (!draft_vocab.buf) {
+            throw std::runtime_error("draft vocabulary map: failed to allocate the tiered compact head");
+        }
+        ggml_backend_buffer_set_usage(draft_vocab.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        ggml_backend_tensor_set(draft_vocab.ids, map.ids.data(), 0, (size_t) n_sel * sizeof(int32_t));
+        std::vector<uint8_t> rows(ggml_nbytes(draft_vocab.compact));
+        const bool ok = llama_head_tiers_gather_rows(types, rows_t, n_tiers, tmap.data(), (int64_t) tmap.size(),
+                map.ids.data(), n_sel, K, ct, rows.data(), [&](int t, int64_t r, void * out) {
+                    const ggml_tensor * w = tiered->output_tier[t];
+                    ggml_backend_tensor_get(w, out, (size_t) r * w->nb[1], w->nb[1]);
+                });
+        if (!ok) {
+            throw std::runtime_error("draft vocabulary map: a shortlist id or tier map entry is out of range");
+        }
+        ggml_backend_tensor_set(draft_vocab.compact, rows.data(), 0, rows.size());
+        draft_vocab.compact_src = head;   // output_tier[0]: the DSpark graph matches it as the target's head
+        llama_fnv1a64 rh;
+        rh.add(rows.data(), rows.size());
+        bool all_same = true;
+        for (int t = 0; t < n_tiers; ++t) {
+            all_same = all_same && types[t] == ct;
+        }
+        draft_vocab.host  = std::move(map.ids);
+        draft_vocab.n_hot = 0;
+        LLAMA_LOG_WARN("%s: [HEADTIERS] draft vocabulary shortlist over the tiered head: %lld of %lld tokens from %s, "
+                "compact head %s %.1f MiB on %s (%s), rows fnv64 %016llx\n", __func__, (long long) n_sel, (long long) n_vocab,
+                source.c_str(), ggml_type_name(ct), ggml_nbytes(draft_vocab.compact) / 1024.0 / 1024.0, ggml_backend_buft_name(hb),
+                all_same ? "rows copied" : "rows of the compact type copied, other tier types requantized",
+                (unsigned long long) rh.h);
+        return;
     }
 
     // [DSPINE2] DSpine lattice drafter: all block rows score the shortlist through a compact head whose rows are raw
@@ -2348,11 +2434,13 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot) {
         }
         ggml_backend_tensor_set(draft_vocab.compact, rows.data(), 0, rows.size());
         draft_vocab.compact_src = head;
+        llama_fnv1a64 rh;
+        rh.add(rows.data(), rows.size());
         // WARN so it shows at the server's default verbosity: resident memory next to the model weights
-        LLAMA_LOG_WARN("%s: compact draft head: type %s, n_sel %lld, %.1f MiB on %s, from %s (%s) in %.2f s (%d threads)\n",
-                __func__, ggml_type_name(compact_type), (long long) n_sel,
+        LLAMA_LOG_WARN("%s: compact draft head: type %s, n_sel %lld, %.1f MiB on %s, from %s (%s) in %.2f s (%d threads), "
+                "rows fnv64 %016llx\n", __func__, ggml_type_name(compact_type), (long long) n_sel,
                 ggml_nbytes(draft_vocab.compact) / 1024.0 / 1024.0, ggml_backend_buft_name(buft),
-                ggml_get_name(head), ggml_type_name(head->type), (ggml_time_us() - t0) / 1e6, n_thr);
+                ggml_get_name(head), ggml_type_name(head->type), (ggml_time_us() - t0) / 1e6, n_thr, (unsigned long long) rh.h);
     }
     draft_vocab.host = std::move(map.ids);
 
