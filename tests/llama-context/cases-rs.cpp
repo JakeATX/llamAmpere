@@ -507,11 +507,14 @@ struct case_shared_seq_reserve : ctx_test {
 
 
 // every rollback seq_rm accepts must restore the exact state: after a 16-token prefix ubatch and then a ubatch of n
-// tokens (mode "ub") or n single-token ubatches (mode "1x"), roll back r = 1 .. n_rs_seq + 1 (also r > n, which reaches
-// back into the prefix ubatch's snapshots) and decode the token at the new end; compare its logits against a fresh
-// context that decoded the same tokens without the rollback (same ubatch split, cut at the new end). Negative control:
-// the same probe against the reference for r + 1 (one token short) must fail the bar, so the bar can see an
-// off-by-one snapshot
+// tokens (mode "ub") or n single-token ubatches (mode "1x"), roll back r = 1 .. max(n, n_rs_seq + 1) (also r > n, which
+// reaches back into the prefix ubatch's snapshots, and r = n, the whole last ubatch, which the keep-base layout takes)
+// and decode the token at the new end; compare its logits against a fresh context that decoded the same tokens without
+// the rollback (same ubatch split, cut at the new end). Every accepted r >= 2 is also tried as two pending seq_rm calls
+// (r - 1, then 1 more) before the decode, held to the same bar. Coarse negative control: the same probe against the
+// reference one token short must fail the bar. That control also moves the attention KV and the positions; a
+// recurrent-only wrong snapshot (restore index off by one, attention KV right) is shown to fail the bar on every dummy
+// model and layout by a throwaway mutation run (lane notes), not in this binary
 struct case_rollback_exact : ctx_test {
     test_group group() const override { return TEST_GROUP_RS; }
 
@@ -545,10 +548,17 @@ struct case_rollback_exact : ctx_test {
             return case_result::fail();
         }
         const uint32_t n_rs_seq = llama_n_rs_seq(probe.get());
-        probe.reset();
         if (n_rs_seq == 0) {
             return case_result::skip("n_rs_seq is disabled");
         }
+        // the bar is calibrated on host (CPU) memory; a device backend may pick other kernels for the reference's
+        // different ubatch lengths (replay allows ~1.7e-5 cross-shape drift there), so do not judge it with this bar
+        for (ggml_backend_buffer_t buf : llama_memory_get_buffers(llama_get_memory(probe.get()))) {
+            if (buf != nullptr && !ggml_backend_buffer_is_host(buf)) {
+                return case_result::skip("the 5e-10 bar is calibrated for host memory");
+            }
+        }
+        probe.reset();
 
         // decode positions [p0, p1) as one ubatch or one token at a time
         const auto run = [&](llama_context * ctx, bool single, llama_pos p0, llama_pos p1) {
@@ -584,10 +594,11 @@ struct case_rollback_exact : ctx_test {
         double nmse_max  = 0.0;
         double ctrl_min  = 1e30;
         int    n_ctrl_ok = 0; // controls that (wrongly) pass the bar
+        int    n_composed = 0;
         for (const bool single : { false, true }) {
             for (const uint32_t n : { 1u, 2u, n_rs_seq, n_rs_seq + 1, n_rs_seq + 2, 2*n_rs_seq + 3 }) {
                 const llama_pos pos_end = n_prefix + (llama_pos) n;
-                for (uint32_t r = n_rs_seq + 1; r >= 1; --r) {
+                for (uint32_t r = std::max(n, n_rs_seq + 1); r >= 1; --r) {
                     llama_context_ptr ctx = make_ctx();
                     CTX_REQUIRE(ctx && decode_gen(ctx.get(), n_vocab, 0, 0, n_prefix) && run(ctx.get(), single, n_prefix, pos_end),
                             "the prefix / ubatch decode failed");
@@ -620,11 +631,32 @@ struct case_rollback_exact : ctx_test {
                             d.nmse(), dc.nmse(), ok ? "" : " WRONG", ctrl_ok ? " CTRL-PASSED" : "");
                     report += buf;
                     bad = bad || !ok;
+
+                    // the same rollback as two pending seq_rm calls (r - 1, then 1 more) before the decode
+                    if (r >= 2) {
+                        llama_context_ptr cc = make_ctx();
+                        CTX_REQUIRE(cc && decode_gen(cc.get(), n_vocab, 0, 0, n_prefix) && run(cc.get(), single, n_prefix, pos_end),
+                                "the prefix / ubatch decode failed");
+                        if (llama_memory_seq_rm(llama_get_memory(cc.get()), 0, p_new + 1, -1) &&
+                            llama_memory_seq_rm(llama_get_memory(cc.get()), 0, p_new, -1)) {
+                            n_composed++;
+                            CTX_REQUIRE(decode_one(cc.get(), tok, p_new), "the composed probe decode failed");
+                            const float * e = llama_get_logits_ith(cc.get(), 0);
+                            CTX_REQUIRE(e, "missing composed probe logits");
+                            const logits_diff de = compare_logits(e, b, n_vocab);
+                            const bool cok = de.n_nan == 0 && de.nmse() <= nmse_eps;
+                            nmse_max = std::max(nmse_max, (double) de.nmse());
+                            snprintf(buf, sizeof(buf), " %s n=%u r=%u-1+1 nmse=%.1e%s;", single ? "1x" : "ub", n, r - 1,
+                                    de.nmse(), cok ? "" : " WRONG");
+                            report += buf;
+                            bad = bad || !cok;
+                        }
+                    }
                 }
             }
         }
-        TLOG_INF("%s: %d accepted rollbacks checked, max nmse %.1e, min control nmse %.1e:%s\n", __func__,
-                n_accepted, nmse_max, n_accepted ? ctrl_min : 0.0, report.c_str());
+        TLOG_INF("%s: %d accepted rollbacks (+%d composed) checked, max nmse %.1e, min control nmse %.1e:%s\n", __func__,
+                n_accepted, n_composed, nmse_max, n_accepted ? ctrl_min : 0.0, report.c_str());
         CTX_REQUIRE(!bad, "an accepted rollback restored a wrong state:" + report);
         CTX_REQUIRE(n_ctrl_ok == 0, "the nmse bar cannot see an off-by-one snapshot:" + report);
         return case_result::pass();
