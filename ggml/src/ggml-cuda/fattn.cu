@@ -10,6 +10,7 @@
 #include "fattn-sjkvarn-msf.cuh"
 #include "fattn-mma-turbo-d128-tq5t4.cuh"
 #include "fattn-sjkvarn-verify.cuh"
+#include "fattn-sjkvarn-wide.cuh"
 #include "fattn-tile.cuh"
 #include "fattn-vec.cuh"
 #include "fattn.cuh"
@@ -4754,7 +4755,8 @@ static bool ggml_cuda_fattn_sj_kvarn_rot_in_kernel(ggml_backend_cuda_context & c
     // the opt-in direct verify / PV16 stream paths (GGML_SJKVARN_DIRECT_VERIFY / GGML_SJKVARN_STREAM_PV16)
     if (ggml_cuda_flash_attn_ext_sj_kvarn_v16_supported(dst) || ggml_cuda_flash_attn_ext_sj_kvarn_w8_supported(dst) ||
         ggml_cuda_flash_attn_ext_sj_kvarn_direct_verify_applies(dst) ||
-        ggml_cuda_flash_attn_ext_sj_kvarn_stream_pv16_applies(dst)) {
+        ggml_cuda_flash_attn_ext_sj_kvarn_stream_pv16_applies(dst) ||
+        ggml_cuda_flash_attn_ext_sj_kvarn_wide_verify_applies(dst)) {
         return true;
     }
     // 4/4: the stream decode kernel (fattn-sjkvarn-stream.cuh) through ggml_cuda_flash_attn_ext_sj_kvarn_direct_impl
