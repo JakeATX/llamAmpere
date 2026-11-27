@@ -6024,11 +6024,22 @@ common_speculative_init_result::common_speculative_init_result(
             }
         }
     } else if (spec_dspark) {
-        // DSpark has no built-in shortlist for 'auto'; only forward an explicit shortlist file path so
-        // init_draft_vocab never logs a misleading 'auto' shortlist message when none exists.
+        // an explicit shortlist file is forwarded as it is. [VOCABDEF] With LLAMA_DSPARK_VOCAB_AUTO on, the default
+        // "auto" (no map / hot override) resolves to the ordered Inkling 2 list compiled into the binary (32,768 ids,
+        // the last 4,096 hot), matched on the target's tokenizer; a target with no such list drafts over the full head.
+        // Other 'auto:N' values are not forwarded, so init_draft_vocab never logs a shortlist that does not exist.
         const std::string & vmap = params.speculative.draft.vocab_map;
         const bool is_auto = vmap == "auto" || vmap.rfind("auto:", 0) == 0;
-        if (!vmap.empty() && vmap != "none" && !is_auto) {
+        // an operator's LLAMA_DSPARK_VOCAB_MAP file (read by the context when no map is passed) keeps its precedence
+        const char * env_map = getenv("LLAMA_DSPARK_VOCAB_MAP");
+        const bool ink_auto = common_speculative_dspark_vocab_auto() && (env_map == nullptr || env_map[0] == '\0') &&
+                !(params.speculative.user_set & (COMMON_PARAMS_SPECULATIVE_USER_DRAFT_VOCAB_MAP | COMMON_PARAMS_SPECULATIVE_USER_DRAFT_VOCAB_HOT)) &&
+                vmap == "auto" && params.speculative.draft.vocab_hot == 0;
+        if (ink_auto) {
+            cparams.draft_vocab_map = "auto:ink32k";
+            cparams.draft_vocab_hot = 0; // the built-in list brings its own hot tail
+            LOG_INF("%s: DSpark draft context: draft vocabulary shortlist 'auto:ink32k' (LLAMA_DSPARK_VOCAB_AUTO=0 turns it off)\n", __func__);
+        } else if (!vmap.empty() && vmap != "none" && !is_auto) {
             cparams.draft_vocab_map = vmap.c_str();
             cparams.draft_vocab_hot = params.speculative.draft.vocab_hot;
             LOG_INF("%s: DSpark draft context uses the draft-only vocabulary shortlist '%s'\n", __func__, cparams.draft_vocab_map);
@@ -6147,6 +6158,16 @@ llama_model * common_speculative_init_result::model() {
 
 llama_context * common_speculative_init_result::context() {
     return pimpl->context.get();
+}
+
+// [VOCABDEF] LLAMA_DSPARK_VOCAB_AUTO: 1 = a DSpark drafter resolves "auto" to the built-in Inkling 2 shortlist,
+// 0 = no shortlist unless a map file is named. Unset = off until the speed and identity gates pass.
+bool common_speculative_dspark_vocab_auto() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_DSPARK_VOCAB_AUTO");
+        return e != nullptr && e[0] != '\0' ? atoi(e) != 0 : false;
+    }();
+    return on;
 }
 
 void common_speculative_observe(common_speculative_init_result * spec, const llama_tokens & toks) {

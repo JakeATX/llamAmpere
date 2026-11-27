@@ -3,6 +3,7 @@
 #include "peg-parser.h"
 #include "log.h"
 #include "download.h"
+#include "speculative.h"
 
 #include <fstream>
 #include <sstream>
@@ -256,6 +257,11 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
         }
         for (auto & card : cards) {
             if (string_ends_with(card.name, "ink") || card.name == "24ink-mu4") {
+                // [VOCABDEF] the DSpark shortlist reads its 32,768 ids with one get_rows of 1-wide rows: the packed
+                // (exact) kernel takes it from ~112 us to ~2 us a round. Only with the built-in list on.
+                if (common_speculative_dspark_vocab_auto()) {
+                    card.env.push_back({"GGML_CUDA_GET_ROWS_NARROW", "1"});
+                }
                 continue; // fork (INKSMALL2): Inkling profiles keep their own version and the model's sampling defaults
             }
             // 8dense and 12dense: CUDA graphs back on (HOSTGAP08 gates, V07/HOSTGAP08/RESULT.md)

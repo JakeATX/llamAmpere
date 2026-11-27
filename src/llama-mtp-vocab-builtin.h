@@ -61,5 +61,9 @@ const llama_mtp_vocab_builtin * llama_mtp_vocab_builtin_find(uint64_t tok_fp, in
 // fork: ordered RM24H with 2048 hot slots for a matching model, otherwise the prior auto shortlist with no hot slots.
 const llama_mtp_vocab_builtin * llama_mtp_vocab_builtin_find_rm24h(uint64_t tok_fp, int64_t n_vocab, const char * arch, int32_t & n_hot);
 
+// fork (VOCABDEF): ordered Inkling 2 list (32,768 ids, the last 4,096 hot) for a matching tokenizer and an Inkling 2
+// architecture; nullptr and n_hot 0 otherwise. Selected with "auto:ink32k".
+const llama_mtp_vocab_builtin * llama_mtp_vocab_builtin_find_ink32k(uint64_t tok_fp, int64_t n_vocab, const char * arch, int32_t & n_hot);
+
 // Parse a `--spec-draft-vocab-map` value: "auto" or "auto:N" -> true with N (0 for "auto").
 bool llama_mtp_vocab_parse_auto(const char * value, int64_t & size);

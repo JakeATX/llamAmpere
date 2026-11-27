@@ -14,6 +14,13 @@ static const llama_mtp_vocab_builtin k_builtin_rm24h = {
     "qwen3.8-27b-24576-h2048", "Qwen3.8-27B", "qwen35", 0x4f951848e41f4b37ULL, 248320, 24576, nullptr, k_rm24h_ids,
 };
 
+// fork (VOCABDEF): ordered Inkling 2 list, 28,672 static ids then 4,096 hot slots.
+#include "llama-mtp-vocab-builtin-ink32k.inc"
+
+static const llama_mtp_vocab_builtin k_builtin_ink32k = {
+    "inkling2-32768-h4096", "Inkling-2", "inkling2", 0xde5babf8787c4599ULL, 200058, 32768, nullptr, k_ink32k_ids,
+};
+
 const llama_mtp_vocab_builtin * llama_mtp_vocab_builtins() {
     return k_builtins;
 }
@@ -104,6 +111,14 @@ const llama_mtp_vocab_builtin * llama_mtp_vocab_builtin_find_rm24h(uint64_t tok_
     const auto * b = llama_mtp_vocab_builtin_find(tok_fp, n_vocab, arch, 24576);
     n_hot = b != nullptr ? 2048 : 0;
     return b != nullptr ? b : llama_mtp_vocab_builtin_find(tok_fp, n_vocab, arch, 0);
+}
+
+const llama_mtp_vocab_builtin * llama_mtp_vocab_builtin_find_ink32k(uint64_t tok_fp, int64_t n_vocab, const char * arch, int32_t & n_hot) {
+    // both Inkling 2 graphs (inkling2, inkling2_loop) read the same tokenizer and output head rows
+    const bool ok = tok_fp == k_builtin_ink32k.tok_fp && n_vocab == k_builtin_ink32k.n_vocab && arch != nullptr &&
+            (std::strcmp(arch, "inkling2") == 0 || std::strcmp(arch, "inkling2_loop") == 0);
+    n_hot = ok ? 4096 : 0;
+    return ok ? &k_builtin_ink32k : nullptr;
 }
 
 bool llama_mtp_vocab_parse_auto(const char * value, int64_t & size) {
