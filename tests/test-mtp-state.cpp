@@ -63,6 +63,7 @@ static bool bookkeep_sequential = false;
 static size_t half_vocab_maps = 0;
 static size_t half_vocab_compact_heads = 0;
 static size_t pool_store_fills = 0;
+static size_t graph_reservations = 0;
 
 static void require(bool condition, const char * message) {
     if (!condition) {
@@ -1022,6 +1023,42 @@ static void run_qwen4exp_indexer_layout(bool cuda) {
         float restore_error = 0;
         for (size_t i = 0; i < resumed_full.size(); ++i) {
             restore_error = std::max(restore_error, std::abs(expected_full[i] - resumed_full[i]));
+        }
+        if (parallel > 1) {
+            // Borrow 0 into 1, then overwrite donor 0 before receiver decode, as queued slot restores can do.
+            // The reference donor stays intact; a deferred copy would read the replacement KV.
+            const auto replacement = save(compact.get(), 1);
+            for (auto * ctx : { full.get(), compact.get() }) {
+                require(llama_memory_seq_rm(llama_get_memory(ctx), 1, -1, -1), "clear borrowed receiver");
+                llama_memory_seq_cp(llama_get_memory(ctx), 0, 1, -1, -1);
+                const size_t reserves_before = graph_reservations;
+                if (ctx == full.get()) {
+                    require(ctx->memory_update(false), "legacy copy update runs");
+                    llama_synchronize(ctx);
+                    require(graph_reservations > reserves_before, "legacy copy update still reserves its graph");
+                } else {
+                    // LLAMA_MEMCP_NORESERVE=1 (default off): a copy-only update keeps the graph reserve
+                    const char * noreserve = std::getenv("LLAMA_MEMCP_NORESERVE");
+                    require(llama_memory_update(ctx), "finish borrowed KV copy before donor restore");
+                    if (noreserve && noreserve[0] == '1') {
+                        require(graph_reservations == reserves_before, "copy completion skips graph reservation");
+                    } else {
+                        require(graph_reservations > reserves_before, "copy completion reserves its graph by default");
+                    }
+                }
+                const auto copied = save(ctx, 1);
+                require(llama_memory_update(ctx), "empty memory update succeeds");
+                require(save(ctx, 1) == copied, "empty memory update preserves borrowed KV bytes");
+            }
+            require(save(compact.get(), 1) == save(full.get(), 1), "explicit and legacy copies preserve the same receiver KV bytes");
+            const auto borrowed_before = save(compact.get(), 1);
+            require(llama_state_seq_set_data_ext(compact.get(), replacement.data(), replacement.size(), 0,
+                        LLAMA_STATE_SEQ_FLAGS_KEEP_LAYOUT) == replacement.size(), "replace donor before borrowed decode");
+            require(llama_memory_seq_pos_max(llama_get_memory(compact.get()), 0) !=
+                    llama_memory_seq_pos_max(llama_get_memory(full.get()), 0), "donor really changed before receiver decode");
+            require(save(compact.get(), 1) == borrowed_before, "donor restore leaves borrowed KV bytes unchanged");
+            compare(decode(full.get(), 1, pos + 13, 3, 31), decode(compact.get(), 1, pos + 13, 3, 31));
+            printf("PASS borrowed prefix survives donor restore before decode: exact KV bytes and logits\n");
         }
         printf("PASS indexer layout %s streams=%u checks=%zu pools=%zu full_bytes=%zu compact_bytes=%zu baseline_restore_error=%.9g host_raw=%d: ragged prefill, rollback, restore and exact logits\n",
                 cuda ? "GPU" : "CPU", parallel, checked, pools_checked, full_bytes, compact_bytes, restore_error,
@@ -3877,6 +3914,7 @@ int main(int argc, char ** argv) {
     const bool reserve_probe = (argc == 4 || argc == 5) && std::strcmp(argv[1], "--reserve-probe") == 0;
     common_log_set_verbosity_thold(LOG_LEVEL_ERROR);
     llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+        if (std::strstr(text, "graph_reserve: reserving a graph for ubatch") != nullptr) { ++graph_reservations; }
         if (std::strstr(text, "draft vocabulary shortlist: 16 of 32 tokens ") != nullptr) { ++half_vocab_maps; }
         if (std::strstr(text, "compact draft head: type f32, n_sel 16,") != nullptr) { ++half_vocab_compact_heads; }
         if (std::strstr(text, "MTP pool store-only inputs validated (") != nullptr) { ++pool_store_fills; }

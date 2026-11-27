@@ -339,6 +339,11 @@ bool llama_memory_hybrid_context::apply() {
     return res;
 }
 
+bool llama_memory_hybrid_context::update_needs_reserve() const {
+    return (ctx_attn && ctx_attn->get_status() != LLAMA_MEMORY_STATUS_NO_UPDATE && ctx_attn->update_needs_reserve()) ||
+           (ctx_recr && ctx_recr->get_status() != LLAMA_MEMORY_STATUS_NO_UPDATE && ctx_recr->update_needs_reserve());
+}
+
 bool llama_memory_hybrid_context::b1_supported() const {
     return status == LLAMA_MEMORY_STATUS_SUCCESS && !ubatches.empty() && ctx_attn && ctx_recr &&
            ctx_attn->b1_supported() && ctx_recr->b1_supported();

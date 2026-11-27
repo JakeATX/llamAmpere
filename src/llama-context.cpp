@@ -145,6 +145,15 @@ static bool llama_ub_bound_enabled() {
     return on;
 }
 
+// fork: LLAMA_MEMCP_NORESERVE=1 (default off), see llama_context::memory_update
+static bool llama_memcp_noreserve_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_MEMCP_NORESERVE");
+        return e && e[0] == '1';
+    }();
+    return on;
+}
+
 // fork UBDEFAULT: rows of the boot reserve (and so of the memory fit) while the dynamic ub ladder is on.
 static uint32_t llama_ub_fit_rows_cfg() {
     static const uint32_t rows = [] {
@@ -3892,11 +3901,15 @@ enum ggml_type llama_context::get_kv_type_v() const {
     return llama_memory_get_kv_type(memory.get(), /* want_k */ false);
 }
 
-bool llama_context::memory_update(bool optimize) {
+bool llama_context::memory_update(bool optimize, bool * success) {
+    if (success) { *success = false; }
     if (!memory) {
+        if (success) { *success = true; }
         return false;
     }
 
+    bool update_ok = true;
+    bool reserve_needed = true;
     {
         const auto mctx = memory->init_update(this, optimize);
         switch (mctx->get_status()) {
@@ -3908,6 +3921,7 @@ bool llama_context::memory_update(bool optimize) {
             case LLAMA_MEMORY_STATUS_NO_UPDATE:
                 {
                     // no updates need to be performed
+                    if (success) { *success = true; }
                     return false;
                 }
             case LLAMA_MEMORY_STATUS_FAILED_PREPARE:
@@ -3929,7 +3943,17 @@ bool llama_context::memory_update(bool optimize) {
 
         if (!mctx->apply()) {
             LLAMA_LOG_ERROR("%s: failed to apply memory update\n", __func__);
+            update_ok = false;
         }
+        reserve_needed = mctx->update_needs_reserve();
+    }
+
+    // fork: LLAMA_MEMCP_NORESERVE=1 (default off): an explicit llama_memory_update() that only copied KV streams keeps
+    // the scheduler's graph reserve (the copy runs outside the graph and does not reset the scheduler). Decode callers
+    // (success == nullptr) always take the reserve below, as before.
+    if (success && update_ok && !reserve_needed && llama_memcp_noreserve_enabled()) {
+        *success = true;
+        return true;
     }
 
     // if the memory module did any computation, we have to reserve a new worst-case graph
@@ -3954,9 +3978,11 @@ bool llama_context::memory_update(bool optimize) {
         auto * gf = graph_reserve(n_tokens, n_seqs, n_outputs_max, mctx.get());
         if (!gf) {
             LLAMA_LOG_ERROR("%s: failed to reserve graph after the memory update\n", __func__);
+            update_ok = false;
         }
     }
 
+    if (success) { *success = update_ok; }
     return true;
 }
 
@@ -14681,6 +14707,21 @@ void llama_memory_seq_cp(llama_memory_t mem,
     }
 
     mem->seq_cp(seq_id_src, seq_id_dst, p0, p1);
+}
+
+// fork: finish the queued memory work (cross-stream KV copies, shifts) now instead of at the next decode, and wait for
+// the device, so the source sequence may change afterwards. Only called by opt-in server paths (LLAMA_CACHE_BORROW).
+bool llama_memory_update(llama_context * ctx) {
+    if (!ctx) { return false; }
+    bool success = false;
+    try {
+        ctx->memory_update(false, &success);
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: %s\n", __func__, err.what());
+        success = false;
+    }
+    ctx->synchronize();
+    return success;
 }
 
 void llama_memory_seq_keep(llama_memory_t mem, llama_seq_id seq_id) {

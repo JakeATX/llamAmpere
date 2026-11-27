@@ -901,6 +901,8 @@ public:
     bool next()  override;
     bool apply() override;
 
+    bool update_needs_reserve() const override { return do_shift || !ubatches.empty(); }
+
     llama_memory_status  get_status() const override;
     const llama_ubatch & get_ubatch() const override;
 

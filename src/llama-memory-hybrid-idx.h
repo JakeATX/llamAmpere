@@ -198,6 +198,8 @@ public:
     bool next()  override;
     bool apply() override;
 
+    bool update_needs_reserve() const override;
+
     // [B1] layer-major prefill: the base views plus the indexer cache, and a copy of the k-pool state and layout per
     // ubatch (the memory's own layout is already the last ubatch's, so a seek only points at the copies)
     bool b1_supported() const override;
