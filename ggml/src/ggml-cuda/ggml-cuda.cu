@@ -7132,7 +7132,8 @@ static bool ggml_cuda_should_fuse_rope_set_rows(const ggml_tensor * rope,
 
 static bool ggml_cuda_should_fuse_rms_norm_mul_rope(const ggml_tensor * rms_norm,
                                                     const ggml_tensor * mul,
-                                                    const ggml_tensor * rope) {
+                                                    const ggml_tensor * rope,
+                                                    const bool          with_set_rows = false) {
     if (rms_norm->op != GGML_OP_RMS_NORM || mul->op != GGML_OP_MUL || rope->op != GGML_OP_ROPE) {
         return false;
     }
@@ -7162,10 +7163,33 @@ static bool ggml_cuda_should_fuse_rms_norm_mul_rope(const ggml_tensor * rms_norm
         return false;
     }
 
-    // the fused kernel handles the norm/neox rope modes only
+    // the fused kernel handles the norm/neox rope modes, plus multi-axis rope on prompts when opted in
     const int mode = ((const int32_t *) rope->op_params)[2];
     if (mode != GGML_ROPE_TYPE_NORMAL && mode != GGML_ROPE_TYPE_NEOX) {
-        return false;
+        // GGML_CUDA_FUSE_NORM_MROPE=1 (default off): prompt-only multi-axis fusion; decode keeps its existing path
+        static const bool multi = [] {
+            const char * value = getenv("GGML_CUDA_FUSE_NORM_MROPE");
+            return value != nullptr && atoi(value) == 1;
+        }();
+        if (!multi || with_set_rows || (mode != GGML_ROPE_TYPE_MROPE && mode != GGML_ROPE_TYPE_IMROPE) || rope->ne[2] <= 8) {
+            return false;
+        }
+        int64_t section_sum = 0;
+        for (int i = 0; i < 4; ++i) {
+            const int section = ((const int32_t *) rope->op_params)[11 + i];
+            if (section < 0 || section > INT_MAX/3) {
+                return false;
+            }
+            section_sum += section;
+        }
+        if (section_sum == 0 || section_sum > INT_MAX || rope->ne[2] > INT_MAX/4 || rope->src[1]->type != GGML_TYPE_I32 ||
+                !ggml_is_contiguous(rope->src[1]) || rope->src[1]->ne[0]/4 < rope->ne[2]) {
+            return false;
+        }
+        const int n_dims_multi = ((const int32_t *) rope->op_params)[1];
+        if (n_dims_multi <= 0 || n_dims_multi > rope->ne[0]) {
+            return false;
+        }
     }
 
     const int n_dims = ((const int32_t *) rope->op_params)[1];
@@ -9308,7 +9332,7 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
         const ggml_tensor * set_rows = cgraph->nodes[node_idx + 4];
 
         if (ggml_check_edges(cgraph, node_idx, {{1, 0, 0}, {2, 0, 1}, {3, 0, 2}, {4, 0, 3}}) &&
-            ggml_cuda_should_fuse_rms_norm_mul_rope(rms_norm, mul, rope) &&
+            ggml_cuda_should_fuse_rms_norm_mul_rope(rms_norm, mul, rope, true) &&
             ggml_cuda_should_fuse_rope_set_rows(rope, view, set_rows)) {
             int out_nodes[] = { node_idx + 4 };
             return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1);
@@ -16763,12 +16787,30 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 //    to just after their input, and keeps them allocated until their first outside reader, so nothing the main
 //    stream allocates while they run can be placed over them.
 //  - graph_compute forks the second stream at the first moved node and joins it right after the layer's
-//    "ffn_moe_out-<il>" (or at the first outside reader). Only for small batches (<= 16 rows); larger ones run the
-//    moved nodes in order on the main stream.
+//    "ffn_moe_out-<il>" (or at the first outside reader). Only for small batches (<= 16 rows, or up to
+//    GGML_CUDA_SHEXP_SIDE_ROWS when that is set: BC-252); larger ones run the moved nodes in order on the main stream.
+//    Above 16 rows stream-0-only fusions decline on the side stream, so that range is not claimed bit-identical.
 // Same kernels on the same inputs in the same order within each stream: the output is bit-identical.
 static bool ggml_cuda_shexp_side_enabled() {
     static const bool on = [] { const char * e = getenv("GGML_CUDA_SHEXP_SIDE"); return e == nullptr || atoi(e) != 0; }();
     return on;
+}
+
+// [BC-252] GGML_CUDA_SHEXP_SIDE_ROWS=<n> (unset = 16, the base bound): largest batch whose shared-expert chain runs on
+// the side stream. A prompt value (e.g. 8192) overlaps the shared expert with the routed experts and their host-RAM
+// uploads on prompt ubatches. On the side stream the stream-0-only paths (prefill glue, act caches) decline for the
+// chain, so flag-on is checked by identity / KLD, not assumed bit-equal.
+static int64_t ggml_cuda_shexp_side_max_rows() {
+    static const int64_t rows = [] {
+        const char * e = getenv("GGML_CUDA_SHEXP_SIDE_ROWS");
+        const long long v = e ? atoll(e) : 0;
+        if (v > 16) {
+            GGML_LOG_INFO("%s: [BC-252] ENGAGED shared expert on the side stream up to %lld rows\n", __func__, v);
+            return (int64_t) v;
+        }
+        return (int64_t) 16;
+    }();
+    return rows;
 }
 
 struct ggml_cuda_shexp_chain {
@@ -17161,7 +17203,7 @@ static void ggml_cuda_shexp_side_plan(const ggml_cgraph * g, std::vector<ggml_cu
             continue;
         }
         ggml_cuda_shexp_chain c;
-        if (D->ne[1] > 16 || !ggml_cuda_shexp_chain_find(g, d, idx, n_use, c) ||
+        if (D->ne[1] > ggml_cuda_shexp_side_max_rows() || !ggml_cuda_shexp_chain_find(g, d, idx, n_use, c) ||
                 c.nodes.back() - c.nodes.front() + 1 != (int) c.nodes.size() || c.insert_at != c.nodes.front() ||
                 (!runs.empty() && runs.back().first_use >= c.nodes.front())) {
             continue;
@@ -17175,6 +17217,13 @@ static void ggml_cuda_shexp_side_plan(const ggml_cgraph * g, std::vector<ggml_cu
             if (strcmp(g->nodes[k]->name, want) == 0) {
                 r.join_at = k + 1;
                 break;
+            }
+        }
+        if (D->ne[1] > 16) {
+            static bool logged_prompt = false;
+            if (!logged_prompt) {
+                logged_prompt = true;
+                GGML_LOG_INFO("%s: [BC-252] side-stream shared-expert run at %lld rows (%s)\n", __func__, (long long) D->ne[1], D->name);
             }
         }
         runs.push_back(r);
@@ -19940,6 +19989,9 @@ int64_t ggml_backend_cuda_fusion_count(ggml_backend_t backend, const char * name
     }
     if (strcmp(name, "norm_pair_concat") == 0) {
         return ctx->fusion_stats.norm_pair_concat;
+    }
+    if (strcmp(name, "norm_mrope") == 0) {
+        return ggml_cuda_norm_mrope_count();
     }
     if (strcmp(name, "gdn_state_read") == 0) {
         return ctx->fusion_stats.gdn_state_read;

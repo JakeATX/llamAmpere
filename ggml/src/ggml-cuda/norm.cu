@@ -3,6 +3,7 @@
 #include "mmq.cuh"
 #include <cstdint>
 #include <climits>
+#include <type_traits>
 
 template <int block_size>
 static __global__ void norm_f32(
@@ -591,12 +592,13 @@ enum rms_rows_mode { RMS_ROWS_PLAIN = 0, RMS_ROWS_SCALE = 1, RMS_ROWS_MUL = 2, R
 #define RMS_ROWS_PER_BLOCK 8
 #define RMS_ROWS_MAX_COLS  256
 
-template <int mode>
+template <int mode, int fixed_cols = 0>
 static __global__ void __launch_bounds__(WARP_SIZE*RMS_ROWS_PER_BLOCK) rms_norm_rows_f32(
-        const float * x, float * dst, const int ncols, const uint32_t nrows_total, const uint3 nrows_packed,
+        const float * x, float * dst, const int dynamic_cols, const uint32_t nrows_total, const uint3 nrows_packed,
         const uint3 nchannels_packed, const int64_t stride_row, const int64_t stride_channel, const int64_t stride_sample,
         const float eps, const float scale_out, const float * mul, const float * gate, const int64_t gate_stride_row,
         const int64_t gate_stride_channel, const int64_t gate_stride_sample) {
+    const int ncols = fixed_cols ? fixed_cols : dynamic_cols;
     constexpr int nw = RMS_ROWS_MAX_COLS/WARP_SIZE;
     ggml_cuda_pdl_lc();
     const uint32_t r    = blockIdx.x*RMS_ROWS_PER_BLOCK + threadIdx.y;
@@ -693,6 +695,48 @@ static void rms_norm_rows_f32_cuda(
     const dim3 blocks_num((nrows_total + RMS_ROWS_PER_BLOCK - 1)/RMS_ROWS_PER_BLOCK, 1, 1);
     const dim3 block_dims(WARP_SIZE, RMS_ROWS_PER_BLOCK, 1);
     const ggml_cuda_kernel_launch_params launch_params = {blocks_num, block_dims, 0, stream};
+    // GGML_CUDA_NORM_ROWS_STATIC=1 (default off): prompt head widths are known, so drop the unused virtual warps and
+    // column predicates at compile time. The same eight-part reduction (zero parts included) keeps the bits; small
+    // batches keep the dynamic kernel.
+    static const bool fixed = [] { const char * e = getenv("GGML_CUDA_NORM_ROWS_STATIC"); return e && atoi(e) != 0; }();
+    if (fixed && nrows_total >= 4096 && (ncols == 128 || ncols == 256)) {
+        const auto launch = [&](auto width) {
+            constexpr int cols = decltype(width)::value;
+            static bool logged = false;
+            if (!logged) {
+                logged = true;
+                GGML_LOG_INFO("%s: [NORM-ROWS-STATIC] ENGAGED fixed-width prompt norm rows cols=%d mode=%d\n", __func__, cols, mode);
+            }
+            ggml_cuda_kernel_launch(rms_norm_rows_f32<mode, cols>, launch_params, x, dst, ncols, (uint32_t) nrows_total,
+                init_fastdiv_values(nrows), init_fastdiv_values(nchannels), stride_row, stride_channel, stride_sample, eps,
+                scale_out, mul, gate, gate_stride_row, gate_stride_channel, gate_stride_sample);
+        };
+        if (ncols == 128) {
+            launch(std::integral_constant<int, 128>{});
+        } else {
+            launch(std::integral_constant<int, 256>{});
+        }
+        // GGML_CUDA_NORM_ROWS_CHECK=1 with STATIC=1: also run the dynamic rows kernel and trap on any bit difference
+        // (out of place only: an in-place norm has already overwritten its input)
+        static const bool check = [] { const char * e = getenv("GGML_CUDA_NORM_ROWS_CHECK"); return e && atoi(e) != 0; }();
+        if (check && (const void *) x != (const void *) dst) {
+            const int64_t n = nrows_total*ncols;
+            float * ref = nullptr;
+            CUDA_CHECK(cudaMallocAsync((void **) &ref, n*sizeof(float), stream));
+            ggml_cuda_kernel_launch(rms_norm_rows_f32<mode>, launch_params, x, ref, ncols, (uint32_t) nrows_total,
+                init_fastdiv_values(nrows), init_fastdiv_values(nchannels), stride_row, stride_channel, stride_sample, eps,
+                scale_out, mul, gate, gate_stride_row, gate_stride_channel, gate_stride_sample);
+            rms_norm_rows_check<<<(n + 255)/256, 256, 0, stream>>>(dst, ref, n);
+            CUDA_CHECK(cudaGetLastError());
+            CUDA_CHECK(cudaFreeAsync(ref, stream));
+            static bool logged = false;
+            if (!logged) {
+                logged = true;
+                GGML_LOG_INFO("%s: [NORM-ROWS-STATIC] CHECK fixed vs dynamic rows kernel, trap on any bit difference\n", __func__);
+            }
+        }
+        return;
+    }
     ggml_cuda_kernel_launch(rms_norm_rows_f32<mode>, launch_params, x, dst, ncols, (uint32_t) nrows_total,
         init_fastdiv_values(nrows), init_fastdiv_values(nchannels), stride_row, stride_channel, stride_sample, eps,
         scale_out, mul, gate, gate_stride_row, gate_stride_channel, gate_stride_sample);
