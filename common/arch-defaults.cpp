@@ -90,7 +90,10 @@ static const char * k_arch_defaults_json = R"ARCHJSON(
         {"env": "LLAMA_HEAD2",                "why": "SURGE-HEAD: not a speedup on Inkling: keep off"},
         {"env": "LLAMA_ELASTIC_KV",           "why": "SURGE-cache: elastic KV, gate pending"},
         {"env": "LLAMA_MOE_KVTAIL",           "why": "ING-S1: expert slots give pages back to the KV tail (needs LLAMA_ELASTIC_KV=1), gate pending"},
-        {"env": "LLAMA_MOE_KVTAIL_D2D",       "why": "ING-S1: tail give-back moves hot experts on the device, gate pending"}
+        {"env": "LLAMA_MOE_KVTAIL_D2D",       "why": "ING-S1: tail give-back moves hot experts on the device, gate pending"},
+        {"env": "GGML_CUDA_GRAPH_SUPERSEDE",  "why": "8GB-RESTORE: erase older same-row-shape CUDA graphs (1, 2 = per split), gate pending"},
+        {"env": "LLAMA_PRESET_UB_CEILING",    "why": "PRESET-CEILINGS: raise the small presets' -ub ceiling, gate pending"},
+        {"env": "LLAMA_FIT_COUNT_SCRATCH",    "why": "FIT-SCRATCH: count the writing scratch in the fit (may lower ctx), gate pending"}
       ],
       "best": {
         "24g":   {"preset": "24ink", "args": "", "env": "", "file": "NQ",
@@ -126,7 +129,12 @@ static const char * k_arch_defaults_json = R"ARCHJSON(
       "env_on": [],
       "apply_env": [],
       "watch": [
-        {"env": "GGML_SJKVARN_TILE_SKIP", "why": "SJ-KVaRN tile skip: off in code; the small-card LSA presets set =1 (common/preset.cpp)"}
+        {"env": "GGML_SJKVARN_TILE_SKIP", "why": "SJ-KVaRN tile skip: off in code; the small-card LSA presets set =1 (common/preset.cpp)"},
+        {"env": "GGML_CUDA_GRAPH_SUPERSEDE", "why": "8GB-RESTORE: erase older same-row-shape CUDA graphs (1, 2 = per split), gate pending"},
+        {"env": "LLAMA_PRESET_UB_CEILING",   "why": "PRESET-CEILINGS: raise the dense presets' -ub ceiling, gate pending"},
+        {"env": "LLAMA_FIT_COUNT_SCRATCH",   "why": "FIT-SCRATCH: count the writing scratch in the fit (8dense may fall under 200K), gate pending"},
+        {"env": "LLAMA_LSA_COMP_DROP",       "why": "BC-LSASMALL fix A (COMP=1 only), KLD gate pending"},
+        {"env": "LLAMA_LSA_COMP_VAR",        "why": "BC-LSASMALL fix B (COMP=1 only), KLD gate pending"}
       ],
       "best": {
         "24g":   {"preset": "24dense", "args": "", "env": "", "file": "P76",

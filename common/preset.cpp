@@ -5,6 +5,7 @@
 #include "download.h"
 #include "speculative.h"
 
+#include <algorithm>
 #include <fstream>
 #include <sstream>
 #include <filesystem>
@@ -240,17 +241,25 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
         // SWA KV and attention scratch are sized by n_swa + n_ubatch, so there a higher ceiling takes VRAM from the
         // expert cache (see the INKSTREAM note above); 24ink and 24ink-mu4 keep their measured values. An explicit
         // -ub / -b still wins (arg.cpp), and one-slot 24dense keeps its own 2048 rule there.
+        std::vector<std::string> ceiled; // presets whose values the ceiling changed (their version says so below)
+        int ceil_rows = 0;
         if (const char * e = std::getenv("LLAMA_PRESET_UB_CEILING"); e && e[0]) {
             const int rows = std::atoi(e);
             if (rows >= 64 && rows <= 4096) {
+                ceil_rows = rows;
                 for (auto & card : cards) {
                     if (card.name == "24ink" || card.name == "24ink-mu4") {
                         continue;
                     }
+                    bool changed = false;
                     for (auto & [opt, val] : card.options) {
                         if ((opt == "--ubatch-size" || opt == "--batch-size") && std::atoi(val.c_str()) < rows) {
                             val = std::to_string(rows);
+                            changed = true;
                         }
+                    }
+                    if (changed) {
+                        ceiled.push_back(card.name);
                     }
                 }
             }
@@ -270,6 +279,12 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
             card.options.insert(card.options.end(), {
                 {"--temp", "1.0"}, {"--top-k", "20"}, {"--top-p", "0.95"}, {"--min-p", "0"}
             });
+        }
+        // a flagged run reports which table it ran: "<version>+ubceil<rows>" (unset = the table version, unchanged)
+        for (auto & card : cards) {
+            if (ceil_rows > 0 && std::find(ceiled.begin(), ceiled.end(), card.name) != ceiled.end()) {
+                card.version += "+ubceil" + std::to_string(ceil_rows);
+            }
         }
         return cards;
     }();
