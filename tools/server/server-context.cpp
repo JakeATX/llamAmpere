@@ -2742,6 +2742,7 @@ private:
             "GGML_TQ_NATIVE", "GGML_TQ_ROTCACHE", "LLAMA_GDN_REPLAY", "LLAMA_RS_RING", "LLAMA_RS_RING_ROWS",
             "LLAMA_MTP_UPDATE_KV_ONLY", "LLAMA_DRAFT_VOCAB_COMPACT", "LLAMA_DRAFT_VOCAB_COMPACT_TYPE",
             "LLAMA_SPEC_CHAIN", "LLAMA_SPEC_CHAIN_SUB", "LLAMA_SPEC_ADAPTIVE_CARRY", "LLAMA_SPEC_PQ", "LLAMA_SPEC_CHAIN_SAMPLED",
+            "LLAMA_MTP_CHAIN_MERGE", // [V08-M] merged catch-up + first chain row: the draft KV can differ by rounding
             "GGML_SJKVARN_TRELLIS_WORDS", "GGML_SJKVARN_TRELLIS_CB", "GGML_SJKVARN_TRELLIS_CB2",
             "GGML_SJKVARN_TRELLIS_CB3", "GGML_SJKVARN_TRELLIS_CB4",
             // SJ-KVaRN record encoding: trellis payload axis, fused write rotation, refit and scalar range clip

@@ -3676,6 +3676,139 @@ static void run_memoryless_state(llama_model * model, const char * path) {
     printf("PASS shared Gemma KV and memoryless sequence files: zero/two tokens, count probe, exact restore, malformed payload and capacity refusal\n");
 }
 
+// [V08-M] port of 82e8d4386: LLAMA_MTP_CHAIN_MERGE=1 keeps the chain's draft tokens, rows (within rounding) and the
+// stored K/V of a Qwen3.5 chain decode, engages only on exactly "1" with catch-up rows present, and survives graph reuse.
+static bool chain_merge_eval(ggml_tensor * tensor, bool ask, void * user_data) {
+    const bool merged = std::strncmp(tensor->name, "mtp_chain_merged_first", 22) == 0;
+    if (ask) { return merged; }
+    if (merged) { ++*static_cast<size_t *>(user_data); }
+    return true;
+}
+
+static void run_chain_merge(bool cuda) {
+    struct env_restore {
+        std::string merge = common_get_env("LLAMA_MTP_CHAIN_MERGE");
+        ~env_restore() { common_set_env("LLAMA_MTP_CHAIN_MERGE", merge); }
+    } env;
+    common_set_env("LLAMA_MTP_CHAIN_MERGE", "0");
+    auto * device = cuda ? ggml_backend_dev_by_name("CUDA0") : nullptr;
+    require(!cuda || (device && ggml_backend_dev_type(device) == GGML_BACKEND_DEVICE_TYPE_GPU), "merge CUDA0 is required");
+    llama_model_ptr model(make_model(false, {}, LLM_ARCH_QWEN35, device));
+    const cache_config configs[] = {
+        { "f16/f16", GGML_TYPE_F16, GGML_TYPE_F16 },
+        { "q8_0/q8_0", GGML_TYPE_Q8_0, GGML_TYPE_Q8_0 },
+    };
+    auto close_rows = [](const std::vector<float> & got, const std::vector<float> & expected) {
+        require(got.size() == expected.size(), "merge row shape");
+        for (size_t i = 0; i < got.size(); ++i) {
+            require(std::isfinite(got[i]) && std::isfinite(expected[i]) &&
+                    std::abs(got[i] - expected[i]) <= 1e-3f * (1.0f + std::abs(expected[i])), "merge preserves row math");
+        }
+    };
+    for (const auto & config : configs) {
+        size_t merged_nodes = 0, cases = 0;
+        contexts reference(model.get(), config, 16, COMMON_SPECULATIVE_TYPE_DRAFT_MTP, 16, 1, 512);
+        contexts candidate(model.get(), config, 16, COMMON_SPECULATIVE_TYPE_DRAFT_MTP, 16, 1, 512,
+                nullptr, nullptr, false, chain_merge_eval, &merged_nodes);
+        require(llama_set_sampler(reference.dft, 0, nullptr) && llama_set_sampler(candidate.dft, 0, nullptr), "detach direct merge samplers");
+        // The common MTP driver can defer prefill; seed the draft KV directly.
+        std::vector<float> prefix_hidden(7*n_embd);
+        for (int row = 0; row < 7; ++row) {
+            for (size_t col = 0; col < n_embd; ++col) { prefix_hidden[size_t(row)*n_embd + col] = float(row + 1) / float(col + 7); }
+        }
+        for (auto * ctx : { reference.dft, candidate.dft }) {
+            llama_set_mtp_chain(ctx, false);
+            common_batch batch(ctx);
+            for (int row = 0; row < 7; ++row) {
+                const int i = batch.add(token_at(row), row, 0, row == 6);
+                require(batch.set_embd(i, { prefix_hidden.data() + size_t(row)*n_embd, 1, n_embd }), "attach merge prefix input");
+            }
+            require(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, checked_embedding_batch(batch, prefix_hidden, n_embd)) == 0,
+                    "seed merge draft prefix");
+            require(llama_memory_seq_pos_max(llama_get_memory(ctx), 0) == 6, "merge prefix stores seven real draft rows");
+        }
+        const auto prefix_reference = save(reference.dft, 0), prefix_candidate = save(candidate.dft, 0);
+        const llama_pos begin = llama_memory_seq_pos_max(llama_get_memory(reference.dft), 0) + 1;
+        require(begin == 7 && llama_memory_seq_pos_max(llama_get_memory(candidate.dft), 0) + 1 == begin,
+                "merge draft prefixes agree");
+        auto restore_prefix = [begin](llama_context * ctx, const std::vector<uint8_t> & state) {
+            require(llama_state_seq_set_data_ext(ctx, state.data(), state.size(), 0,
+                    LLAMA_STATE_SEQ_FLAGS_KEEP_LAYOUT) == state.size(), "merge restores draft prefix");
+            require(llama_memory_seq_pos_max(llama_get_memory(ctx), 0) == begin - 1, "merge restore removes later draft rows");
+        };
+        for (int catchup : { 0, 1, 3 }) {
+            for (int depth : { 1, 3 }) {
+                for (int top_k : { 0, 4 }) {
+                    const float uniforms[] = { 0.173f, 0.619f, 0.937f };
+                    const size_t payload = top_k ? LLAMA_MTP_CHAIN_ROW(top_k) : 2;
+                    std::vector<float> hidden(size_t(catchup + depth) * n_embd, 1000.0f);
+                    for (int row = 0; row <= catchup; ++row) {
+                        for (size_t col = 0; col < n_embd; ++col) { hidden[size_t(row)*n_embd + col] = float(row + 1) / float(col + 7); }
+                    }
+                    auto decode = [&](llama_context * ctx) {
+                        common_batch batch(ctx);
+                        for (int row = 0; row < catchup + depth; ++row) {
+                            const int i = batch.add(row <= catchup ? token_at(begin + row) : 0, begin + row, 0, row >= catchup);
+                            require(batch.set_embd(i, { hidden.data() + size_t(row)*n_embd, 1, n_embd }), "attach merge input");
+                        }
+                        llama_set_mtp_chain_sampling(ctx, top_k, 1.0f, 0.95f, 0.0f, uniforms, depth);
+                        llama_set_mtp_chain(ctx, true);
+                        require(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, checked_embedding_batch(batch, hidden, n_embd)) == 0, "merge chain decode");
+                        const float * logits = llama_get_logits(ctx), * rows = llama_get_embeddings_nextn(ctx);
+                        require(logits && rows, "merge outputs exist");
+                        return std::make_pair(std::vector<float>(logits, logits + depth*payload),
+                                std::vector<float>(rows, rows + depth*n_embd));
+                    };
+                    restore_prefix(reference.dft, prefix_reference);
+                    common_set_env("LLAMA_MTP_CHAIN_MERGE", "0");
+                    const auto expected = decode(reference.dft);
+                    bool was_enabled = false;
+                    for (const char * mode : { "0", "1", "1", "0", "yes", "1" }) {
+                        restore_prefix(candidate.dft, prefix_candidate);
+                        const size_t before = merged_nodes;
+                        const auto reused = llama_perf_context(candidate.dft).n_reused;
+                        common_set_env("LLAMA_MTP_CHAIN_MERGE", mode);
+                        const auto got = decode(candidate.dft);
+                        const bool enabled = std::strcmp(mode, "1") == 0;
+                        require(candidate.dft->get_cparams().mtp_chain_merge == enabled, "merge requires exact opt-in");
+                        if (merged_nodes - before != size_t(enabled && catchup > 0)) {
+                            fprintf(stderr, "MTP_CHAIN_MERGE %s %s catchup=%d depth=%d top_k=%d mode=%s merged_blocks=%zu expected=%d reused=%lld\n",
+                                    cuda ? "CUDA0" : "CPU", config.name, catchup, depth, top_k, mode,
+                                    merged_nodes - before, int(enabled && catchup > 0),
+                                    (long long) (llama_perf_context(candidate.dft).n_reused - reused));
+                        }
+                        require(merged_nodes - before == size_t(enabled && catchup > 0), "merged block actually executes or falls back");
+                        require(!enabled || !was_enabled || llama_perf_context(candidate.dft).n_reused > reused, "merged graph is reused after restore");
+                        was_enabled = enabled;
+                        close_rows(got.first, expected.first);
+                        close_rows(got.second, expected.second);
+                        for (int row = 0; row < depth; ++row) { require(got.first[row*payload] == expected.first[row*payload], "merge chosen draft token"); }
+                    }
+                    // A scalar continuation reads the K/V written by the catch-up and chain rows.
+                    std::vector<float> continuation(n_embd, 0.25f);
+                    std::vector<float> expected_next;
+                    for (auto * ctx : { reference.dft, candidate.dft }) {
+                        llama_set_mtp_chain(ctx, false);
+                        llama_set_mtp_chain_sampling(ctx, 0, 1.0f, 1.0f, 0.0f, nullptr, 0);
+                        require(!ctx->get_cparams().mtp_chain_merge, "scalar decode clears merge");
+                        common_batch batch(ctx);
+                        const int row = batch.add(token_at(begin + catchup + depth), begin + catchup + depth, 0, true);
+                        require(batch.set_embd(row, { continuation.data(), 1, n_embd }), "attach merge continuation");
+                        require(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, checked_embedding_batch(batch, continuation, n_embd)) == 0, "merge scalar continuation");
+                        const float * logits = llama_get_logits(ctx);
+                        require(logits, "merge continuation output");
+                        const std::vector<float> next(logits, logits + n_vocab);
+                        if (expected_next.empty()) { expected_next = next; } else { close_rows(next, expected_next); }
+                    }
+                    ++cases;
+                }
+            }
+        }
+        require(cases == 12 && merged_nodes == 24, "all merge cases and actual combined blocks ran");
+        printf("MTP_CHAIN_MERGE %s %s cases=12/12 merged_blocks=24 greedy_sampled rounding_budget restore reuse optin_fallback continuation PASS\n", cuda ? "CUDA0" : "CPU", config.name);
+    }
+}
+
 int main(int argc, char ** argv) {
     const bool reserve_probe = (argc == 4 || argc == 5) && std::strcmp(argv[1], "--reserve-probe") == 0;
     common_log_set_verbosity_thold(LOG_LEVEL_ERROR);
@@ -3715,12 +3848,19 @@ int main(int argc, char ** argv) {
     const bool pool_cuda = argc == 2 && std::strcmp(argv[1], "--qwen4exp-pool-cuda-only") == 0;
     const bool compact_pool_cuda = argc == 2 && std::strcmp(argv[1], "--qwen4exp-compact-pool-cuda-only") == 0;
     const bool defer_math_cuda = argc == 3 && std::strcmp(argv[1], "--bookkeep-defer-math-cuda") == 0;
+    const bool chain_merge = argc == 2 && (std::strcmp(argv[1], "--chain-merge-only") == 0 || std::strcmp(argv[1], "--chain-merge-cuda-only") == 0);
+    const bool chain_merge_cuda = chain_merge && std::strcmp(argv[1], "--chain-merge-cuda-only") == 0;
     if (cuda_sharing || feedback_cuda || pipe_cuda || chain_cuda || compact_cuda || full_head_cuda || pool_store_cuda || pool_cuda ||
-            defer_math_cuda || indexer_layout_cuda || compact_pool_cuda) { ggml_backend_load_all(); }
+            defer_math_cuda || indexer_layout_cuda || compact_pool_cuda || chain_merge_cuda) { ggml_backend_load_all(); }
     llama_backend_init();
     int failed = 0;
     llama_model * model = nullptr;
     try {
+        if (chain_merge) {
+            run_chain_merge(chain_merge_cuda);
+            llama_backend_free();
+            return 0;
+        }
         if (argc >= 2 && std::strcmp(argv[1], "--tail-chunks") == 0) {
             ggml_backend_dev_t device = nullptr;
             if (argc == 4 && std::strcmp(argv[2], "--device") == 0) {

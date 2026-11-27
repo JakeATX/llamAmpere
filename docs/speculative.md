@@ -83,6 +83,10 @@ See:
 
 Chained MTP drafts N tokens in one GPU decode. It currently supports dense Qwen3.5-family models and requires flash attention. For recurrent models, batch and ubatch sizes below N + 2 are raised to N + 2.
 
+#### Merged catch-up and first chain row
+
+`LLAMA_MTP_CHAIN_MERGE=1` runs the leading catch-up rows and the first chain row of a Qwen3.5 chain decode as one causal block. It is off by default; only the value `1` enables it, and only while the chain is armed. Later chain steps and the target verifier are unchanged. The block's row width changes, so the draft head's numbers can move by rounding: this is the same math, not a byte-identity claim for the draft. The log prints `MTP chain merge ENGAGED` once when the first merged graph is built. The value is part of the prompt-cache key.
+
 #### Coalesced MTP prompt reads
 
 `GGML_MTP_PREFILL_OVERLAP=1` coalesces the target hidden-state reads used by MTP catch-up into one synchronized read per logical batch, with one host copy per sequence. It is off by default; only the value `1` enables it. This removes a backend synchronization per prompt token and lets the host submit the next target batch sooner. Generation catch-up uses the same coalesced reads.
