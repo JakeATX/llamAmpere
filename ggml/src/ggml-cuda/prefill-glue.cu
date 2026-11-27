@@ -13,6 +13,7 @@
 #include "mmvq.cuh"
 #include "quantize.cuh"
 #include "nvfp4pf.cuh"
+#include "nvfp4-pf-fast.cuh"
 #include "nvfp4pf-kern.cuh"
 
 #include <algorithm>
@@ -621,12 +622,13 @@ static pf_consumer_route pf_inspect_consumer(const ggml_backend_cuda_context & c
             return r;
         }
     }
-    // NVFP4PF (MoE >= 512 tokens on SM 8.0 / 8.6)
+    // NVFP4PF (MoE >= min_tok tokens on SM 8.0 / 8.6; min_tok = 64 when NVFP4_MOE_PF_FAST=1 else 512)
     if (is_id && src0->type == GGML_TYPE_NVFP4) {
         const ggml_tensor * ids = mm->src[2];
         const int KF = ggml_cuda_nvfp4pf_mode();
+        const int min_tok = ggml_cuda_nvfp4pf_min_tok();
         if (KF > 0 && ids && ids->type == GGML_TYPE_I32 && (cc == GGML_CUDA_CC_AMPERE || cc == 860) &&
-                M % 16 == 0 && src0->ne[2] <= NVFP4PF_MAX_EXPERTS && ids->ne[1] >= 512 &&
+                M % 16 == 0 && src0->ne[2] <= NVFP4PF_MAX_EXPERTS && ids->ne[1] >= min_tok &&
                 src1->ne[1] * src1->ne[2] <= 65535 && src1->ne[3] == 1 &&
                 src0->nb[0] == 36 && src0->nb[1] % 36 == 0 && src0->nb[1] >= (size_t) (K / 64) * 36 &&
                 src0->nb[2] % 4 == 0 && (uintptr_t) src0->data % 4 == 0) {
@@ -1240,5 +1242,37 @@ bool ggml_cuda_prefill_try_mix_norm_actq(ggml_backend_cuda_context & ctx, ggml_c
     kf = nv ? tgt.param : 0;
     *q = b.q;
     *s = b.s;
+    return true;
+}
+
+bool ggml_cuda_prefill_nvfp4_reserve_act(
+        ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int last_prod_idx,
+        const ggml_tensor * act, int kf, int8_t ** out_xq, float ** out_xs) {
+    *out_xq = nullptr;
+    *out_xs = nullptr;
+    if (!cgraph || last_prod_idx < 0 || !act || !ggml_cuda_prefill_fuse_glu_actq_on() || !pf_producer_ok(ctx)) {
+        return false;
+    }
+    const int K = (int) act->ne[0];
+    const int64_t n_rows = act->ne[1] * act->ne[2];
+    if (K < 128 || K % 128 != 0 || act->ne[3] != 1 || n_rows <= 0 || n_rows > 65535 ||
+            !ggml_is_contiguous(act) || ((uintptr_t) act->data & 15) != 0) {
+        return false;
+    }
+    pf_consumer_route tgt;
+    int uses = 0;
+    if (!pf_pick_target(ctx, cgraph, last_prod_idx, act, tgt, uses)) {
+        return false;
+    }
+    if (tgt.kind != ggml_backend_cuda_context::PREFILL_ACT_NVFP4PF || tgt.param != kf) {
+        return false;
+    }
+    pf_buffers b;
+    if (!pf_reserve_for(ctx, act, tgt, uses, n_rows, K, b)) {
+        return false;
+    }
+    *out_xq = b.q;
+    *out_xs = b.s;
+    ctx.fusion_stats.prefill_glu_actq++;
     return true;
 }

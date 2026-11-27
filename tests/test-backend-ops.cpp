@@ -20269,7 +20269,12 @@ struct test_gffn_p9 : public test_ink_nvfp4_moe {
         return !(e != nullptr && *e && atoi(e) == 0 && strcmp(e, "k32") != 0 && strcmp(e, "k64") != 0);
     }
     bool p9_expected() {
-        return scaled && switch_on("GGML_CUDA_GFFN_P9") && not_off("GGML_CUDA_NVFP4PF") &&
+        const char * p9 = getenv("GGML_CUDA_GFFN_P9");
+        const bool fast_on = not_off("GGML_CUDA_NVFP4_MOE_PF_FAST");
+        const bool p9_on = (p9 != nullptr && *p9) ? (atoi(p9) != 0)
+            : (fast_on && not_off("GGML_CUDA_NVFP4_MOE_PF_FAST_FUSE_SITU"));
+        const int64_t min_t = fast_on ? 64 : 512;
+        return scaled && p9_on && T >= min_t && not_off("GGML_CUDA_NVFP4PF") &&
             not_off("GGML_CUDA_INKGLUE") && not_off("GGML_CUDA_INKGLUE_SITU");
     }
     const char * required_fusion() override { return p9_expected() ? "gffn_p9" : nullptr; }
@@ -23987,6 +23992,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     add_ink_nvfp4_moe_cases(test_cases, false);
     // GFFN-P9: both NVFP4PF tile widths (bn 64: 128 experts, bn 128: 16 experts), strided ids, all-shared routing,
     // unscaled (no -1 id case: the scale's GET_ROWS takes the same ids, so the graph has none)
+    test_cases.emplace_back(new test_gffn_p9(128, 256,  true,  false, 0));
     test_cases.emplace_back(new test_gffn_p9(128, 512,  true,  false, 0));
     test_cases.emplace_back(new test_gffn_p9(16,  512,  true,  false, 0));
     test_cases.emplace_back(new test_gffn_p9(16,  1024, true,  true,  1));
@@ -30174,6 +30180,311 @@ static int run_nk_pf_mm_check() {
     return fails ? 1 : 0;
 }
 
+// GGML_TEST_NVFP4_PF_FAST=1: bit-exactness + same-job ABBA perf for NVFP4_PF_FAST vs NK_PF_MM (and MMQ at T<512) vs AIT4_U
+static int run_nvfp4_pf_fast_check() {
+    ggml_backend_load_all();
+    ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+    if (!dev) {
+        fprintf(stderr, "nvfp4_pf_fast: no GPU backend\n");
+        return 1;
+    }
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+    typedef bool (*nk_pf_mm_run_t)(ggml_backend_t, const ggml_tensor *, const ggml_tensor *,
+            const ggml_tensor *, ggml_tensor *, const ggml_tensor *, int);
+    typedef double (*nk_pf_mm_bench_kern_t)(ggml_backend_t, const ggml_tensor *, const ggml_tensor *,
+            const ggml_tensor *, ggml_tensor *, const ggml_tensor *, int, int, int);
+    typedef int64_t (*fusion_count_t)(ggml_backend_t, const char *);
+    auto run_fn = (nk_pf_mm_run_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_nk_pf_mm_run");
+    auto bench_kern_fn = (nk_pf_mm_bench_kern_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_nk_pf_mm_bench_kern");
+    auto count_fn = (fusion_count_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_fusion_count");
+    if (!run_fn || !bench_kern_fn || !count_fn) {
+        fprintf(stderr, "nvfp4_pf_fast: CUDA test proc addresses not available\n");
+        return 1;
+    }
+
+    ggml_backend_t be = ggml_backend_dev_init(dev, nullptr);
+    if (!be) {
+        fprintf(stderr, "nvfp4_pf_fast: failed to init GPU backend\n");
+        return 1;
+    }
+
+    enum route_kind { ROUTE_UNIFORM = 0, ROUTE_SKEWED = 1, ROUTE_INVALID = 2, ROUTE_SPARSE = 3 };
+    struct pf_case {
+        const char * name;
+        int64_t K;
+        int64_t M;
+        int64_t E;
+        int64_t ne11;
+        int64_t n_used;
+        int64_t n_tok;
+        route_kind route;
+        bool with_scale;
+        bool bench;
+    };
+
+    const std::vector<pf_case> cases = {
+        { "gu_t64_unif",      2304, 2304, 128, 1, 8,   64, ROUTE_UNIFORM, true,  true  },
+        { "dn_t64_unif",      1152, 2304, 128, 8, 8,   64, ROUTE_UNIFORM, true,  true  },
+        { "gu_t128_unif",     2304, 2304, 128, 1, 8,  128, ROUTE_UNIFORM, true,  true  },
+        { "dn_t128_unif",     1152, 2304, 128, 8, 8,  128, ROUTE_UNIFORM, true,  true  },
+        { "gu_t256_unif",     2304, 2304, 128, 1, 8,  256, ROUTE_UNIFORM, true,  true  },
+        { "dn_t256_unif",     1152, 2304, 128, 8, 8,  256, ROUTE_UNIFORM, true,  true  },
+        { "gu_t344_skew",     2304, 2304, 128, 1, 8,  344, ROUTE_SKEWED,  true,  true  },
+        { "dn_t344_skew",     1152, 2304, 128, 8, 8,  344, ROUTE_SKEWED,  true,  true  },
+        { "gu_t512_unif",     2304, 2304, 128, 1, 8,  512, ROUTE_UNIFORM, true,  true  },
+        { "gu_t512_skew",     2304, 2304, 128, 1, 8,  512, ROUTE_SKEWED,  true,  true  },
+        { "dn_t512_unif",     1152, 2304, 128, 8, 8,  512, ROUTE_UNIFORM, true,  true  },
+        { "dn_t512_skew",     1152, 2304, 128, 8, 8,  512, ROUTE_SKEWED,  true,  true  },
+        { "gu_t1024_unif",    2304, 2304, 128, 1, 8, 1024, ROUTE_UNIFORM, true,  true  },
+        { "gu_t1024_skew",    2304, 2304, 128, 1, 8, 1024, ROUTE_SKEWED,  true,  true  },
+        { "dn_t1024_unif",    1152, 2304, 128, 8, 8, 1024, ROUTE_UNIFORM, true,  true  },
+        { "dn_t1024_skew",    1152, 2304, 128, 8, 8, 1024, ROUTE_SKEWED,  true,  true  },
+        { "gu_t2048_unif",    2304, 2304, 128, 1, 8, 2048, ROUTE_UNIFORM, true,  true  },
+        { "gu_t2048_skew",    2304, 2304, 128, 1, 8, 2048, ROUTE_SKEWED,  true,  true  },
+        { "dn_t2048_unif",    1152, 2304, 128, 8, 8, 2048, ROUTE_UNIFORM, true,  true  },
+        { "dn_t2048_skew",    1152, 2304, 128, 8, 8, 2048, ROUTE_SKEWED,  true,  true  },
+        { "edge_odd_slab",    1280, 2320,  64, 1, 8,  512, ROUTE_UNIFORM, true,  false },
+        { "edge_small_m_k128", 128,   80,  32, 1, 4,  512, ROUTE_UNIFORM, true,  false },
+        { "edge_unscaled",    1152, 2304, 128, 8, 8,  512, ROUTE_UNIFORM, false, false },
+        { "edge_invalid_id",  1152, 2304, 128, 8, 8,  512, ROUTE_INVALID, true,  false },
+        { "edge_sparse_3pair",1152, 2304, 128, 8, 8,  512, ROUTE_SPARSE,  true,  false },
+        { "edge_t64_invalid", 1152, 2304, 128, 8, 8,   64, ROUTE_INVALID, true,  false },
+    };
+
+    int fails = 0;
+    int passed = 0;
+
+    for (size_t ci = 0; ci < cases.size(); ++ci) {
+        const pf_case & tc = cases[ci];
+        ggml_init_params ip = { 16 * ggml_tensor_overhead(), nullptr, true };
+        ggml_context * ctx = ggml_init(ip);
+        ggml_tensor * src0  = ggml_new_tensor_3d(ctx, GGML_TYPE_NVFP4, tc.K, tc.M, tc.E);
+        ggml_tensor * src1  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32,   tc.K, tc.ne11, tc.n_tok);
+        ggml_tensor * ids   = ggml_new_tensor_2d(ctx, GGML_TYPE_I32,   tc.n_used, tc.n_tok);
+        ggml_tensor * dst   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32,   tc.M, tc.n_used, tc.n_tok);
+        ggml_tensor * s_exp = tc.with_scale ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, tc.E) : nullptr;
+        ggml_tensor * w_ait = tc.bench ? ggml_new_tensor_3d(ctx, GGML_TYPE_AIT4_U, tc.K, tc.M, tc.E) : nullptr;
+        ggml_backend_buffer_t bb = ggml_backend_alloc_ctx_tensors(ctx, be);
+
+        std::mt19937 rng(20261127u + (uint32_t) ci * 997u);
+
+        const size_t n_wbytes = ggml_nbytes(src0);
+        const size_t n_blocks = n_wbytes / 36;
+        std::vector<uint8_t> wb(n_wbytes);
+        for (size_t b = 0; b < n_blocks; ++b) {
+            uint8_t * p = wb.data() + b * 36;
+            const uint32_t r = rng();
+            for (int s = 0; s < 4; ++s) {
+                const uint32_t rb = (r >> (8 * s)) & 0xFFu;
+                uint8_t u = (uint8_t) (0x20u + (rb & 0x3Fu));
+                if ((rb & 0xC0u) == 0xC0u) { u |= 0x80u; }
+                const size_t tag = (b + (size_t) s) & 63u;
+                if      (tag == 0u) u = 0x00u;
+                else if (tag == 1u) u = 0x03u;
+                else if (tag == 2u) u = 0x7Fu;
+                else if (tag == 3u) u = 0x80u;
+                else if (tag == 4u) u = 0x83u;
+                else if (tag == 5u) u = 0xFEu;
+                else if (tag == 6u) u = 0xFFu;
+                p[s] = u;
+            }
+            for (int j = 0; j < 8; ++j) {
+                ((uint32_t *) (p + 4))[j] = rng();
+            }
+        }
+        const size_t n_x = (size_t) tc.K * (size_t) tc.ne11 * (size_t) tc.n_tok;
+        std::vector<float> xb(n_x);
+        std::uniform_real_distribution<float> ux(-2.0f, 2.0f);
+        for (size_t i = 0; i < n_x; ++i) {
+            xb[i] = (i < (size_t) tc.K) ? 0.0f : ux(rng);
+        }
+        std::vector<int32_t> idb((size_t) tc.n_used * (size_t) tc.n_tok);
+        if (tc.route == ROUTE_UNIFORM) {
+            std::vector<int32_t> perm((size_t) tc.E);
+            std::iota(perm.begin(), perm.end(), 0);
+            for (int64_t t = 0; t < tc.n_tok; ++t) {
+                for (int64_t u = 0; u < tc.n_used; ++u) {
+                    const size_t j = (size_t) u + (rng() % (size_t) (tc.E - u));
+                    std::swap(perm[(size_t) u], perm[j]);
+                    idb[(size_t) t * (size_t) tc.n_used + (size_t) u] = perm[(size_t) u];
+                }
+            }
+        } else if (tc.route == ROUTE_SKEWED) {
+            std::vector<double> cdf((size_t) tc.E);
+            double tot = 0.0;
+            for (int64_t e = 0; e < tc.E; ++e) {
+                tot += 1.0 / std::pow((double) (e + 1), 0.75);
+                cdf[(size_t) e] = tot;
+            }
+            std::uniform_real_distribution<double> u01(0.0, tot);
+            for (int64_t t = 0; t < tc.n_tok; ++t) {
+                std::vector<int32_t> used;
+                used.reserve((size_t) tc.n_used);
+                for (int64_t u = 0; u < tc.n_used; ++u) {
+                    int32_t pick = 0;
+                    for (int tries = 0; tries < 64; ++tries) {
+                        const double v = u01(rng);
+                        pick = (int32_t) (std::lower_bound(cdf.begin(), cdf.end(), v) - cdf.begin());
+                        if (pick >= (int32_t) tc.E) { pick = (int32_t) tc.E - 1; }
+                        if (std::find(used.begin(), used.end(), pick) == used.end()) { break; }
+                    }
+                    while (std::find(used.begin(), used.end(), pick) != used.end()) {
+                        pick = (pick + 1) % (int32_t) tc.E;
+                    }
+                    used.push_back(pick);
+                    idb[(size_t) t * (size_t) tc.n_used + (size_t) u] = pick;
+                }
+            }
+        } else if (tc.route == ROUTE_INVALID) {
+            for (size_t i = 0; i < idb.size(); ++i) {
+                if ((i % 19u) == 0u)      idb[i] = -1;
+                else if ((i % 37u) == 0u) idb[i] = (int32_t) tc.E;
+                else                      idb[i] = (int32_t) (rng() % (uint32_t) tc.E);
+            }
+        } else {
+            std::fill(idb.begin(), idb.end(), -1);
+            idb[0] = 3;
+            idb[tc.n_used * 17 + 2] = 3;
+            idb[tc.n_used * 101 + 5] = 42;
+        }
+        std::vector<float> sb((size_t) tc.E);
+        std::uniform_real_distribution<float> us(0.1f, 2.5f);
+        for (size_t e = 0; e < (size_t) tc.E; ++e) sb[e] = us(rng);
+
+        ggml_backend_tensor_set(src0, wb.data(), 0, wb.size());
+        ggml_backend_tensor_set(src1, xb.data(), 0, xb.size() * sizeof(float));
+        ggml_backend_tensor_set(ids,  idb.data(), 0, idb.size() * sizeof(int32_t));
+        if (s_exp) ggml_backend_tensor_set(s_exp, sb.data(), 0, sb.size() * sizeof(float));
+        if (w_ait) {
+            std::vector<uint8_t> ab(ggml_nbytes(w_ait), 0x3Cu);
+            ggml_backend_tensor_set(w_ait, ab.data(), 0, ab.size());
+        }
+
+        const size_t n_y = (size_t) tc.M * (size_t) tc.n_used * (size_t) tc.n_tok;
+        std::vector<float> nan_fill(n_y, std::numeric_limits<float>::quiet_NaN());
+        std::vector<float> y_fast(n_y);
+
+        // Run NVFP4_PF_FAST (use_nk = 2)
+        ggml_backend_tensor_set(dst, nan_fill.data(), 0, n_y * sizeof(float));
+        const int64_t cf0 = count_fn(be, "nvfp4_pf_fast");
+        const bool ok_fast = run_fn(be, src0, src1, ids, dst, s_exp, 2);
+        ggml_backend_synchronize(be);
+        const int64_t cf1 = count_fn(be, "nvfp4_pf_fast");
+        ggml_backend_tensor_get(dst, y_fast.data(), 0, n_y * sizeof(float));
+
+        bool finite_ok = true;
+        for (size_t i = 0; i < n_y; ++i) {
+            if (!std::isfinite(y_fast[i])) { finite_ok = false; break; }
+        }
+        bool exact = true;
+        if (tc.n_tok >= 512) {
+            std::vector<float> y_nk(n_y);
+            ggml_backend_tensor_set(dst, nan_fill.data(), 0, n_y * sizeof(float));
+            const bool ok_nk = run_fn(be, src0, src1, ids, dst, s_exp, 1);
+            ggml_backend_synchronize(be);
+            ggml_backend_tensor_get(dst, y_nk.data(), 0, n_y * sizeof(float));
+            exact = ok_nk && (memcmp(y_nk.data(), y_fast.data(), n_y * sizeof(float)) == 0);
+            if (!exact) {
+                for (size_t i = 0; i < n_y; ++i) {
+                    uint32_t un = 0, uf = 0;
+                    memcpy(&un, &y_nk[i], 4);
+                    memcpy(&uf, &y_fast[i], 4);
+                    if (un != uf) {
+                        const int64_t r = (int64_t) (i % (size_t) tc.M);
+                        const int64_t col = (int64_t) (i / (size_t) tc.M);
+                        printf("  MISMATCH %s t=%lld u=%lld r=%lld id=%d: fast=%.9g (0x%08x) nk=%.9g (0x%08x)\n",
+                            tc.name, (long long)(col / tc.n_used), (long long)(col % tc.n_used), (long long)r,
+                            idb[(size_t)col], y_fast[i], uf, y_nk[i], un);
+                        break;
+                    }
+                }
+            }
+        } else if (tc.route == ROUTE_INVALID) {
+            // Verify invalid IDs produce exact +0.0f
+            for (size_t col = 0; col < idb.size(); ++col) {
+                if (idb[col] < 0 || idb[col] >= tc.E) {
+                    for (int64_t r = 0; r < tc.M; ++r) {
+                        if (y_fast[col * (size_t)tc.M + (size_t)r] != 0.0f) { exact = false; break; }
+                    }
+                    if (!exact) break;
+                }
+            }
+        }
+
+        const bool pass = ok_fast && finite_ok && exact && (cf1 == cf0 + 1);
+        if (!pass) {
+            ++fails;
+            printf("nvfp4_pf_fast %-18s FAIL (ok=%d fin=%d exact=%d cnt=%lld)\n",
+                tc.name, ok_fast, finite_ok, exact, (long long)(cf1 - cf0));
+        } else {
+            ++passed;
+            if (tc.bench) {
+                const int iters = tc.n_tok >= 2048 ? 8 : 14;
+                // Build AIT4_U graph for apples-to-apples whole-op timing
+                ggml_init_params gip = { 32 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+                ggml_context * gctx = ggml_init(gip);
+                ggml_tensor * ait_out = ggml_mul_mat_id(gctx, w_ait, src1, ids);
+                ggml_cgraph * gf_ait = ggml_new_graph(gctx);
+                ggml_build_forward_expand(gf_ait, ait_out);
+                ggml_backend_buffer_t gbb = ggml_backend_alloc_ctx_tensors(gctx, be);
+
+                auto bench_whole = [&](int mode, int warmup, int n_it) -> double {
+                    for (int i = 0; i < warmup; ++i) run_fn(be, src0, src1, ids, dst, s_exp, mode);
+                    ggml_backend_synchronize(be);
+                    const int64_t t0 = ggml_time_us();
+                    for (int i = 0; i < n_it; ++i) run_fn(be, src0, src1, ids, dst, s_exp, mode);
+                    ggml_backend_synchronize(be);
+                    return (double)(ggml_time_us() - t0) / (double)n_it;
+                };
+                auto bench_ait = [&](int warmup, int n_it) -> double {
+                    for (int i = 0; i < warmup; ++i) ggml_backend_graph_compute(be, gf_ait);
+                    ggml_backend_synchronize(be);
+                    const int64_t t0 = ggml_time_us();
+                    for (int i = 0; i < n_it; ++i) ggml_backend_graph_compute(be, gf_ait);
+                    ggml_backend_synchronize(be);
+                    return (double)(ggml_time_us() - t0) / (double)n_it;
+                };
+
+                // Settle clocks
+                for (int i = 0; i < 4; ++i) run_fn(be, src0, src1, ids, dst, s_exp, 2);
+                ggml_backend_synchronize(be);
+
+                const double ops = 2.0 * (double)tc.n_tok * (double)tc.n_used * (double)tc.M * (double)tc.K;
+                const double ait_us = bench_ait(3, iters);
+                if (tc.n_tok >= 512) {
+                    const double nk0 = bench_whole(1, 3, iters);
+                    const double fa0 = bench_whole(2, 3, iters);
+                    const double fa1 = bench_whole(2, 2, iters);
+                    const double nk1 = bench_whole(1, 2, iters);
+                    const double nk_us = 0.5 * (nk0 + nk1);
+                    const double fa_us = 0.5 * (fa0 + fa1);
+                    const double knk = bench_kern_fn(be, src0, src1, ids, dst, s_exp, 1, 3, iters);
+                    const double kfa = bench_kern_fn(be, src0, src1, ids, dst, s_exp, 2, 3, iters);
+                    printf("nvfp4_pf_fast %-15s PASS | whole: NK %6.1f -> FAST %6.1f (%+5.1f%%) vs AIT4_U %6.1f (%+5.1f%%) | kern: NK %6.1f -> FAST %6.1f (%+5.1f%%, %5.1f TOPS)\n",
+                        tc.name, nk_us, fa_us, 100.0 * (fa_us - nk_us) / nk_us,
+                        ait_us, 100.0 * (fa_us - ait_us) / ait_us,
+                        knk, kfa, 100.0 * (kfa - knk) / knk, ops / (kfa * 1e6));
+                } else {
+                    const double fa_us = bench_whole(2, 3, iters);
+                    const double kfa   = bench_kern_fn(be, src0, src1, ids, dst, s_exp, 2, 3, iters);
+                    printf("nvfp4_pf_fast %-15s PASS | whole: FAST %6.1f vs AIT4_U %6.1f (%+5.1f%%) | kern: FAST %6.1f (%5.1f TOPS)\n",
+                        tc.name, fa_us, ait_us, 100.0 * (fa_us - ait_us) / ait_us, kfa, ops / (kfa * 1e6));
+                }
+                ggml_backend_buffer_free(gbb);
+                ggml_free(gctx);
+            } else {
+                printf("nvfp4_pf_fast %-18s PASS exact\n", tc.name);
+            }
+        }
+        ggml_backend_buffer_free(bb);
+        ggml_free(ctx);
+    }
+
+    ggml_backend_free(be);
+    printf("nvfp4_pf_fast summary: %d/%zu PASS (%d fails)\n", passed, cases.size(), fails);
+    return fails ? 1 : 0;
+}
+
 int main(int argc, char ** argv) {
     // the expert-bank MUL_MAT_ID cases pass skipped (-1 / out-of-stack) ids without loading a bank model; the CUDA
     // backend zeroes their outputs only when told to (or when a hot-bank model is loaded)
@@ -30206,6 +30517,11 @@ int main(int argc, char ** argv) {
     if (const char * nk = getenv("GGML_TEST_NK_PF_MM")) {
         if (atoi(nk) != 0) {
             return run_nk_pf_mm_check();
+        }
+    }
+    if (const char * nf = getenv("GGML_TEST_NVFP4_PF_FAST")) {
+        if (atoi(nf) != 0) {
+            return run_nvfp4_pf_fast_check();
         }
     }
     test_mode mode = MODE_TEST;

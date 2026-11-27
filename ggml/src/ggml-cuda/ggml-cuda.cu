@@ -102,6 +102,7 @@ static void ggml_cuda_q8p_to_blocks(const ggml_tensor * t) {
 #include "ggml-cuda/nk-dspark-head.cuh"
 #include "ggml-cuda/nk-dense-tc.cuh"
 #include "ggml-cuda/nvfp4pf.cuh"
+#include "ggml-cuda/nvfp4-pf-fast.cuh"
 #include "ggml-cuda/gffn-p9.cuh"
 #include "ggml-cuda/nk-pf-mm.cuh"
 #include "ggml-cuda/aif25v3.cuh"
@@ -12118,7 +12119,7 @@ static int ggml_cuda_try_fuse_gffn_p9(ggml_backend_cuda_context * ctx, ggml_cgra
     static const bool situ_on = ggml_cuda_inkglue_on("GGML_CUDA_INKGLUE_SITU");   // also off with GGML_CUDA_INKGLUE=0
     ggml_tensor * gu = cgraph->nodes[i];
     if (!ggml_cuda_gffn_p9_on() || !situ_on || gu->op != GGML_OP_MUL_MAT_ID || gu->src[0]->type != GGML_TYPE_NVFP4 ||
-            gu->ne[2] < 512 || gu->type != GGML_TYPE_F32 || !ggml_is_contiguous(gu) || i + 5 >= cgraph->n_nodes) {
+            gu->ne[2] < ggml_cuda_nvfp4pf_min_tok() || gu->type != GGML_TYPE_F32 || !ggml_is_contiguous(gu) || i + 5 >= cgraph->n_nodes) {
         return 0;
     }
     const int device = ctx ? ctx->device : ggml_cuda_get_device();
@@ -12193,7 +12194,7 @@ static int ggml_cuda_try_fuse_gffn_p9(ggml_backend_cuda_context * ctx, ggml_cgra
             return 0;
         }
     }
-    if (!ggml_cuda_gffn_p9_launch(*ctx, gu, s_gu, act, sp)) {
+    if (!ggml_cuda_gffn_p9_launch(*ctx, gu, s_gu, act, sp, cgraph, last)) {
         return 0;
     }
     return last - i;
@@ -19581,6 +19582,9 @@ int64_t ggml_backend_cuda_fusion_count(ggml_backend_t backend, const char * name
     }
     if (strcmp(name, "gffn_p9") == 0) {
         return ggml_cuda_gffn_p9_count();
+    }
+    if (strcmp(name, "nvfp4_pf_fast") == 0) {
+        return ggml_cuda_nvfp4_pf_fast_count();
     }
     if (strcmp(name, "nk_q8_0_tc") == 0) {
         return ggml_cuda_nk_q8_0_tc_count();

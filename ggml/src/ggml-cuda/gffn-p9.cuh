@@ -16,9 +16,10 @@ bool ggml_cuda_gffn_p9_on();
 bool ggml_cuda_gffn_p9_supported(int cc, const ggml_tensor * gu, const ggml_tensor * s_gu, const ggml_tensor * act,
         const ink_situ_params & p);
 
-// route, x int8 (or the prefill producer's cached copy), fused GEMM into act. false = nothing launched
+// route, x int8 (or the prefill producer's cached copy), fused GEMM into act (and optional prefill-glue xq/xs when cgraph provided). false = nothing launched
 bool ggml_cuda_gffn_p9_launch(ggml_backend_cuda_context & ctx, const ggml_tensor * gu, const ggml_tensor * s_gu,
-        ggml_tensor * act, const ink_situ_params & p);
+        ggml_tensor * act, const ink_situ_params & p,
+        const ggml_cgraph * cgraph = nullptr, int last_prod_idx = -1);
 
 // launches so far (test-backend-ops required_fusion "gffn_p9")
 int64_t ggml_cuda_gffn_p9_count();

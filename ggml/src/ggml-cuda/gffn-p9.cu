@@ -1,6 +1,7 @@
 // [GFFN-P9] NVFP4 MoE prefill gate_up GEMM with the SITU epilogue (see gffn-p9.cuh; kernels in nvfp4pf-kern.cuh)
 #include "gffn-p9.cuh"
 #include "nvfp4pf.cuh"
+#include "nvfp4-pf-fast.cuh"
 #include "prefill-glue.cuh"
 
 #include <atomic>
@@ -13,7 +14,10 @@ static std::atomic<int64_t> g_gffn_p9_count{0};
 bool ggml_cuda_gffn_p9_on() {
     static const bool on = [] {
         const char * e = getenv("GGML_CUDA_GFFN_P9");
-        return e && *e && atoi(e) != 0;
+        if (e && *e) {
+            return atoi(e) != 0;
+        }
+        return ggml_cuda_nvfp4_moe_pf_fast_fuse_situ_enabled();
     }();
     return on;
 }
@@ -46,9 +50,10 @@ bool ggml_cuda_gffn_p9_supported(int cc, const ggml_tensor * gu, const ggml_tens
             src1->nb[0] != sizeof(float) || gu->nb[0] != sizeof(float)) {
         return false;
     }
+    const int min_tok = ggml_cuda_nvfp4pf_min_tok();
     if (src0->type != GGML_TYPE_NVFP4 || src1->type != GGML_TYPE_F32 || gu->type != GGML_TYPE_F32 ||
             ids->type != GGML_TYPE_I32 || K % 128 != 0 || M % 16 != 0 || K > INT_MAX || M > INT_MAX || n_expert <= 0 ||
-            n_expert > NVFP4PF_MAX_EXPERTS || n_tok < 512 || n_tok > INT_MAX || src0->ne[3] != 1 ||
+            n_expert > NVFP4PF_MAX_EXPERTS || n_tok < min_tok || n_tok > INT_MAX || src0->ne[3] != 1 ||
             src1->ne[2] != n_tok || src1->ne[3] != 1 || ids->ne[2] != 1 || ids->ne[3] != 1) {
         return false;
     }
@@ -61,7 +66,14 @@ bool ggml_cuda_gffn_p9_supported(int cc, const ggml_tensor * gu, const ggml_tens
         return false;
     }
     const int64_t n_rows = ne11*n_tok, n_pairs = n_used*n_tok;
-    const int bn = n_pairs < 64*n_expert ? 64 : 128;
+    const bool use_fast = ggml_cuda_nvfp4_moe_pf_fast_enabled();
+    int bn = ggml_cuda_nvfp4pf_pick_bn(n_expert, n_pairs, use_fast);
+    const int64_t stride_blk = src0->nb[1]/36;
+    if (!use_fast || (bn == 32 && ((stride_blk & 1) != 0 || (src0->nb[2] & 7) != 0))) {
+        if (bn == 32) {
+            bn = 64;
+        }
+    }
     if (n_rows > 65535 || n_pairs > INT_MAX || nvfp4pf_max_tiles((int) n_expert, n_pairs, bn) > 65535) {
         return false;
     }
@@ -89,7 +101,8 @@ static void gffn_p9_launch_mm(const char * w, int64_t stride_blk, const int8_t *
 }
 
 bool ggml_cuda_gffn_p9_launch(ggml_backend_cuda_context & ctx, const ggml_tensor * gu, const ggml_tensor * s_gu,
-        ggml_tensor * act, const ink_situ_params & p) {
+        ggml_tensor * act, const ink_situ_params & p,
+        const ggml_cgraph * cgraph, int last_prod_idx) {
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     if (!ggml_cuda_gffn_p9_supported(cc, gu, s_gu, act, p)) {
         return false;
@@ -105,14 +118,29 @@ bool ggml_cuda_gffn_p9_launch(ggml_backend_cuda_context & ctx, const ggml_tensor
     const int64_t K = src0->ne[0], M = src0->ne[1], n_expert = src0->ne[2];
     const int64_t ne11 = src1->ne[1], n_used = ids->ne[0], n_tok = ids->ne[1];
     const int64_t n_rows = ne11*n_tok, n_pairs = n_used*n_tok;
-    const int bn = n_pairs < 64*n_expert ? 64 : 128;
+    const int64_t stride_blk = src0->nb[1]/36;
+    const char * w = (const char *) src0->data;
+    const bool use_fast = ggml_cuda_nvfp4_moe_pf_fast_enabled();
+    int bn = ggml_cuda_nvfp4pf_pick_bn(n_expert, n_pairs, use_fast);
+    const bool run_fast = use_fast && ggml_cuda_nvfp4_pf_fast_can_run(bn, w, stride_blk, src0->nb[2]);
+    if (!run_fast && bn == 32) {
+        bn = 64;
+    }
     const int max_tiles = nvfp4pf_max_tiles((int) n_expert, n_pairs, bn);
-
     const bool use_nk = ggml_cuda_nk_pf_mm_enabled();   // ggml_cuda_nvfp4pf_try's kernel choice
+
+    // When running FAST KF=64 with M%128==0 and 8B-aligned act, reserve a prefill-glue slot so epilogue writes xq/xs for down
+    int8_t * emit_xq = nullptr;
+    float  * emit_xs = nullptr;
+    if (run_fast && KF == 64 && (M % 128 == 0) && (((uintptr_t) act->data & 7u) == 0u) && cgraph && last_prod_idx >= 0) {
+        ggml_cuda_prefill_nvfp4_reserve_act(ctx, cgraph, last_prod_idx, act, KF, &emit_xq, &emit_xs);
+    }
+
     static std::atomic<int> logged{0};
     if (logged.exchange(1) == 0) {
-        GGML_LOG_INFO("GFFN-P9: NVFP4PF k%d %s gate_up + SITU in one GEMM: %s K %lld F %lld experts %lld tokens %lld "
-            "(bn %d)\n", KF, use_nk ? "NK" : "base", act->name, (long long) K, (long long) (M/2), (long long) n_expert,
+        GGML_LOG_INFO("GFFN-P9: NVFP4PF k%d %s%s gate_up + SITU in one GEMM: %s K %lld F %lld experts %lld tokens %lld "
+            "(bn %d)\n", KF, run_fast ? "FAST" : (use_nk ? "NK" : "base"),
+            emit_xq ? "+XQ" : "", act->name, (long long) K, (long long) (M/2), (long long) n_expert,
             (long long) n_tok, bn);
     }
 
@@ -131,13 +159,16 @@ bool ggml_cuda_gffn_p9_launch(ggml_backend_cuda_context & ctx, const ggml_tensor
     const float  * xs_use = pre ? pre_xs : xs.get();
     ggml_cuda_pool_alloc<int> work(ctx.pool(), nvfp4pf_work_ints((int) n_expert, n_pairs, max_tiles));
     float * y = (float *) act->data;
-    const int64_t stride_blk = src0->nb[1]/36;
-    const char * w = (const char *) src0->data;
     const float * se = (const float *) s_gu->data;
 
     // invalid-id columns: F zeros (= SITU of the unfused run's zero gate / up rows, see the bias check)
-    k_nvfp4pf_route<<<1, 256, 0, stream>>>((const char *) ids->data, ids->nb[0], ids->nb[1], (int) n_used, (int) n_tok,
-        (int) ne11, (int) n_expert, bn, max_tiles, work.get(), y, (int) (M/2));
+    if (use_fast) {
+        ggml_cuda_nvfp4_pf_fast_route((const char *) ids->data, ids->nb[0], ids->nb[1], (int) n_used, (int) n_tok,
+            (int) ne11, (int) n_expert, bn, max_tiles, work.get(), y, (int) (M/2), emit_xq, emit_xs, stream);
+    } else {
+        k_nvfp4pf_route<<<1, 256, 0, stream>>>((const char *) ids->data, ids->nb[0], ids->nb[1], (int) n_used, (int) n_tok,
+            (int) ne11, (int) n_expert, bn, max_tiles, work.get(), y, (int) (M/2));
+    }
     CUDA_CHECK(cudaGetLastError());
     const nvfp4pf_map map = nvfp4pf_map_of(work.get(), (int) n_expert, n_pairs, src0->nb[2]);
     if (!pre) {
@@ -150,7 +181,11 @@ bool ggml_cuda_gffn_p9_launch(ggml_backend_cuda_context & ctx, const ggml_tensor
                 (int) n_rows);
         }
     }
-    if (use_nk) {
+    if (run_fast) {
+        const nk_pf_map nk_map = { map.hdr, map.exps, map.off, map.rows, map.cols, map.tiles, map.nb02 };
+        ggml_cuda_nvfp4_pf_fast_launch_situ(KF, bn, w, stride_blk, xq_use, xs_use, y, emit_xq, emit_xs,
+            (int) M, (int) K, nk_map, max_tiles, se, p, ctx.device, stream);
+    } else if (use_nk) {
         const nk_pf_map nk_map = { map.hdr, map.exps, map.off, map.rows, map.cols, map.tiles, map.nb02 };
         ggml_cuda_nk_pf_mm_launch_situ(KF, bn, w, stride_blk, xq_use, xs_use, y, (int) M, (int) K, nk_map, max_tiles,
             se, p, ctx.device, stream);
@@ -181,7 +216,7 @@ bool ggml_cuda_gffn_p9_supported(int, const ggml_tensor *, const ggml_tensor *, 
     return false;
 }
 bool ggml_cuda_gffn_p9_launch(ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, ggml_tensor *,
-        const ink_situ_params &) {
+        const ink_situ_params &, const ggml_cgraph *, int) {
     return false;
 }
 #endif
