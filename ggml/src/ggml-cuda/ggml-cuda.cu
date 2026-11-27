@@ -125,6 +125,7 @@ static void ggml_cuda_q8p_to_blocks(const ggml_tensor * t) {
 #include "ggml-cuda/set-rows.cuh"
 #include "ggml-cuda/turbo-wht.cuh"
 #include "ggml-cuda/lsa-select.cuh"
+#include "ggml-cuda/lsa-r2mass.cuh"
 #include "ggml-cuda/depth-mix.cuh"
 #include "ggml-cuda/loop-gate.cuh"
 #include "ggml-cuda/lsa-comp.cuh"
@@ -5233,6 +5234,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             break;
         case GGML_OP_LSA_UNIT_LSE:
             ggml_cuda_lsa_unit_lse(ctx, dst);
+            break;
+        case GGML_OP_LSA_R2_MASS:
+            ggml_cuda_lsa_r2_mass(ctx, dst);
             break;
         case GGML_OP_DEPTH_MIX:
             ggml_cuda_depth_mix(ctx, dst);
@@ -19196,6 +19200,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return ggml_cuda_lsa_comp_merge_supported(op);
         case GGML_OP_LSA_UNIT_LSE:
             return ggml_cuda_lsa_unit_lse_supported(op);
+        case GGML_OP_LSA_R2_MASS:
+            return ggml_cuda_lsa_r2_mass_supported(op, dev_ctx->device);
         case GGML_OP_DEPTH_MIX:
             return ggml_cuda_depth_mix_supported(op);
         case GGML_OP_LOOP_GATE:

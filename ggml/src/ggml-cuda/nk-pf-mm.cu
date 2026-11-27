@@ -203,13 +203,14 @@ static constexpr __host__ __device__ int nk_pf_smem_bytes() {
 // SITU = true ([GFFN-P9]): M = 2F gate_up rows; slab s computes gate rows 8s..8s+7 as its rows 0..7 and up rows
 // F+8s..F+8s+7 as its rows 8..15, so each lane holds the gate and up of one (row, column) and stores SITU(gate, up)
 // into the [F] output row (ldy = F). Per element the arithmetic is the SITU = false kernel's.
-template <int KF, int BN, bool SITU = false>
+template <int KF, int BN, bool SITU = false, bool EMIT_XQ = false>
 static __global__ void __launch_bounds__(256, 2) k_nk_pf_mm(
         const char * __restrict__ w_all, const int64_t stride_blk,
         const int8_t * __restrict__ xq, const float * __restrict__ xs,
         float * __restrict__ y, const int64_t ldy,
         const int M, const int K, const nk_pf_map map,
-        const float * __restrict__ s_exp, const float s_all, const ink_situ_params situ = {}) {
+        const float * __restrict__ s_exp, const float s_all, const ink_situ_params situ = {},
+        int8_t * __restrict__ y_xq = nullptr, float * __restrict__ y_xs = nullptr) {
     static_assert(KF == 32 || KF == 64, "NK_PF_MM: KF must be 32 or 64");
     static_assert(BN == 64 || BN == 128, "NK_PF_MM: BN must be 64 or 128");
     constexpr int WN = BN / 2;
@@ -510,6 +511,80 @@ static __global__ void __launch_bounds__(256, 2) k_nk_pf_mm(
         wcur     = wnxt;
     }
 
+    if constexpr (SITU && EMIT_XQ) {
+        // [GFFN-P9-XQ] Reuse dead K-loop smem_nk as s_situ[BN][68] (0 extra smem) so all 8 warps quantize
+        // this CTA's 64 output channels (kb = blockIdx.x) identically to k_nvfp4pf_xq<64>.
+        static_assert(KF == 64, "NK_PF_MM: EMIT_XQ requires KF=64");
+        static_assert(nk_pf_smem_bytes<KF, BN>() >= BN * 68 * (int) sizeof(float),
+            "NK_PF_MM: s_situ reuse exceeds K-loop shared memory");
+        __syncthreads();
+        float * s_situ = (float *) smem_nk;
+        if (slab_ok0 && nw * 16 < nt) {
+            const bool scaled = s_exp != nullptr || s_all != 1.0f;
+#pragma unroll
+            for (int pair_idx = 0; pair_idx < NPAIRS; ++pair_idx) {
+                const int c_base = (pair_idx * 2 + nw) * 16;
+                if (c_base >= nt) {
+                    continue;
+                }
+#pragma unroll
+                for (int u = 0; u < 2; ++u) {
+                    const int c  = c_base + u * 8 + 2 * t;
+                    const int ni = pair_idx * 2 + u;
+#pragma unroll
+                    for (int q = 0; q < 2; ++q) {
+                        if (c + q < nt) {
+                            float * yc = y + (int64_t) scol[c + q] * ldy;
+                            const float v0 = ink_situ_elem(
+                                scaled ? __fmul_rn(acc[0][ni][q], oscale) : acc[0][ni][q],
+                                scaled ? __fmul_rn(acc[0][ni][q + 2], oscale) : acc[0][ni][q + 2], situ);
+                            yc[r0_0] = v0;
+                            s_situ[(c + q) * 68 + (r0_0 & 63)] = v0;
+                            if (slab_ok1) {
+                                const float v1 = ink_situ_elem(
+                                    scaled ? __fmul_rn(acc[1][ni][q], oscale) : acc[1][ni][q],
+                                    scaled ? __fmul_rn(acc[1][ni][q + 2], oscale) : acc[1][ni][q + 2], situ);
+                                yc[r0_1] = v1;
+                                s_situ[(c + q) * 68 + (r0_1 & 63)] = v1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        const int kb = (int) blockIdx.x;
+        const int nb = (int) (ldy / 64);
+        if (kb < nb) {
+            for (int c = warp; c < nt; c += 8) {
+                const int col = scol[c];
+                const float * row = s_situ + c * 68 + 2 * lane;
+                float v0 = row[0];
+                float v1 = row[1];
+                bool bad = !isfinite(v0) || !isfinite(v1);
+                v0 = isfinite(v0) ? v0 : 0.0f;
+                v1 = isfinite(v1) ? v1 : 0.0f;
+                float amax = fmaxf(fabsf(v0), fabsf(v1));
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) {
+                    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o, 32));
+                }
+                bad = __any_sync(0xffffffffu, bad);
+                const bool  ok  = amax >= 1e-30f;
+                const float inv = ok ? 127.0f / amax : 0.0f;
+                int8_t * qdst = y_xq + (int64_t) col * ldy + (int64_t) kb * 64 + 2 * lane;
+                const int q0 = __float_as_int(__fadd_rn(__fmul_rn(v0, inv), 12582912.0f)) - 0x4B400000;
+                const int q1 = __float_as_int(__fadd_rn(__fmul_rn(v1, inv), 12582912.0f)) - 0x4B400000;
+                qdst[0] = (int8_t) max(-127, min(127, q0));
+                qdst[1] = (int8_t) max(-127, min(127, q1));
+                if (lane == 0) {
+                    y_xs[(int64_t) col * nb + kb] = bad ? __int_as_float(0x7fc00000) : ok ? amax * (1.0f / 127.0f) : 0.0f;
+                }
+            }
+        }
+        return;
+    }
+
     if (!slab_ok0 || nw * 16 >= nt) {
         return;
     }
@@ -552,13 +627,14 @@ static __global__ void __launch_bounds__(256, 2) k_nk_pf_mm(
     }
 }
 
-template <int KF, int BN, bool SITU = false>
+template <int KF, int BN, bool SITU = false, bool EMIT_XQ = false>
 static void nk_pf_launch_impl(
         const char * w, const int64_t stride_blk,
         const int8_t * xq, const float * xs,
         float * y, const int M, const int K,
         const nk_pf_map & map, const int max_tiles,
-        const float * s_exp, const int device, cudaStream_t stream, const ink_situ_params & situ = {}) {
+        const float * s_exp, const int device, cudaStream_t stream, const ink_situ_params & situ = {},
+        int8_t * y_xq = nullptr, float * y_xs = nullptr) {
     constexpr int smem = nk_pf_smem_bytes<KF, BN>();
     static_assert(smem + BN * (int) sizeof(int) <= 50 * 1024,
         "NK_PF_MM: per-CTA shared memory exceeds 2 CTAs/SM budget on 100 KB Ampere SMEM");
@@ -567,11 +643,11 @@ static void nk_pf_launch_impl(
     const uint64_t dev_bit = (device >= 0 && device < 64) ? (uint64_t(1) << device) : 0;
     if (dev_bit && (smem_cfg_set.load(std::memory_order_relaxed) & dev_bit) == 0) {
         const cudaError_t err1 = cudaFuncSetAttribute(
-            k_nk_pf_mm<KF, BN, SITU>,
+            k_nk_pf_mm<KF, BN, SITU, EMIT_XQ>,
             cudaFuncAttributeMaxDynamicSharedMemorySize,
             smem);
         const cudaError_t err2 = cudaFuncSetAttribute(
-            k_nk_pf_mm<KF, BN, SITU>,
+            k_nk_pf_mm<KF, BN, SITU, EMIT_XQ>,
             cudaFuncAttributePreferredSharedMemoryCarveout,
             cudaSharedmemCarveoutMaxShared);
         if (err1 == cudaSuccess && err2 == cudaSuccess) {
@@ -583,8 +659,8 @@ static void nk_pf_launch_impl(
 
     const dim3 grid((unsigned) ((M + 127) / 128), (unsigned) max_tiles);
     // SITU: the output row is [F] (ldy = M/2)
-    k_nk_pf_mm<KF, BN, SITU><<<grid, 256, smem, stream>>>(
-        w, stride_blk, xq, xs, y, SITU ? M / 2 : M, M, K, map, s_exp, 1.0f, situ);
+    k_nk_pf_mm<KF, BN, SITU, EMIT_XQ><<<grid, 256, smem, stream>>>(
+        w, stride_blk, xq, xs, y, SITU ? M / 2 : M, M, K, map, s_exp, 1.0f, situ, y_xq, y_xs);
 }
 
 void ggml_cuda_nk_pf_mm_launch(
@@ -645,6 +721,22 @@ void ggml_cuda_nk_pf_mm_launch_situ(
     }
 }
 
+void ggml_cuda_nk_pf_mm_launch_situ_xq(
+        const int bn,
+        const char * w, const int64_t stride_blk,
+        const int8_t * xq, const float * xs,
+        float * y, int8_t * y_xq, float * y_xs, const int M, const int K,
+        const nk_pf_map & map, const int max_tiles,
+        const float * s_exp, const ink_situ_params & situ, const int device, cudaStream_t stream) {
+    if (bn == 64) {
+        nk_pf_launch_impl<64, 64, true, true>(w, stride_blk, xq, xs, y, M, K, map, max_tiles, s_exp, device, stream,
+            situ, y_xq, y_xs);
+    } else {
+        nk_pf_launch_impl<64, 128, true, true>(w, stride_blk, xq, xs, y, M, K, map, max_tiles, s_exp, device, stream,
+            situ, y_xq, y_xs);
+    }
+}
+
 #else
 
 void ggml_cuda_nk_pf_mm_launch(
@@ -655,6 +747,12 @@ void ggml_cuda_nk_pf_mm_launch(
 void ggml_cuda_nk_pf_mm_launch_situ(
         int, int, const char *, int64_t, const int8_t *, const float *,
         float *, int, int, const nk_pf_map &, int, const float *, const ink_situ_params &, int, cudaStream_t) {
+}
+
+void ggml_cuda_nk_pf_mm_launch_situ_xq(
+        int, const char *, int64_t, const int8_t *, const float *,
+        float *, int8_t *, float *, int, int, const nk_pf_map &, int, const float *, const ink_situ_params &, int,
+        cudaStream_t) {
 }
 
 #endif

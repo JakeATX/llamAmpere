@@ -38,3 +38,13 @@ void ggml_cuda_nk_pf_mm_launch_situ(
         float * y, int M, int K,
         const nk_pf_map & map, int max_tiles,
         const float * s_exp, const ink_situ_params & situ, int device, cudaStream_t stream);
+
+// [GFFN-P9-XQ] KF=64 only: stores f32 SITU output into y [F] AND bit-identical k_nvfp4pf_xq<64>
+// int8 activation into y_xq [n_pairs, F] + y_xs [n_pairs, F/64] in the same launch.
+void ggml_cuda_nk_pf_mm_launch_situ_xq(
+        int bn,
+        const char * w, int64_t stride_blk,
+        const int8_t * xq, const float * xs,
+        float * y, int8_t * y_xq, float * y_xs, int M, int K,
+        const nk_pf_map & map, int max_tiles,
+        const float * s_exp, const ink_situ_params & situ, int device, cudaStream_t stream);

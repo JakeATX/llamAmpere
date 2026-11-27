@@ -3013,6 +3013,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_lsa_unit_lse(params, tensor);
             } break;
+        case GGML_OP_LSA_R2_MASS:
+            {
+                ggml_compute_forward_lsa_r2_mass(params, tensor);
+            } break;
         case GGML_OP_DEPTH_MIX:
             {
                 ggml_compute_forward_depth_mix(params, tensor);
@@ -3218,6 +3222,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_LSA_BLOCK_SELECT:
         case GGML_OP_LSA_COMP_MERGE:
         case GGML_OP_LSA_UNIT_LSE:
+        case GGML_OP_LSA_R2_MASS:
         case GGML_OP_DEPTH_MIX:
         case GGML_OP_LOOP_GATE:
             {
