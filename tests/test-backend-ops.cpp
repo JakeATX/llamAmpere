@@ -23665,6 +23665,9 @@ struct test_ink_nvfp4_moe : public test_case {
     const bool scaled;
     const bool strided_ids;
     const int route_mode; // 0 = distinct random, 1 = correlated (~24 unique at T=5), 2 = all tokens same 8 experts (N=T)
+    ggml_tensor * last_w_gu = nullptr;
+    ggml_tensor * last_w_dn = nullptr;
+    ggml_tensor * last_out  = nullptr;
 
     test_ink_nvfp4_moe(int n_expert, int n_used, int64_t K, int64_t F, int64_t T,
                        bool scaled = true, bool strided_ids = false, int route_mode = 0,
@@ -23681,6 +23684,14 @@ struct test_ink_nvfp4_moe : public test_case {
         return e != nullptr && atoi(e) != 0;
     }
 
+    static bool planar_on() {
+        const char * e_moe = getenv("GGML_CUDA_NVFP4MOE");
+        if (e_moe != nullptr && *e_moe && atoi(e_moe) == 0) {
+            return false;
+        }
+        return switch_on("GGML_CUDA_NVFP4_PLANAR");
+    }
+
     std::string op_desc(ggml_tensor *) override {
         return w_type == GGML_TYPE_Q8_0 ? "INK_Q8_0_MOE" : "INK_NVFP4_MOE";
     }
@@ -23693,13 +23704,19 @@ struct test_ink_nvfp4_moe : public test_case {
         if (w_type == GGML_TYPE_Q8_0) {
             return switch_on("GGML_CUDA_NK_Q8_0_TC") ? "nk_q8_0_tc" : nullptr;
         }
+        if (planar_on()) {
+            return "nvfp4_planar";
+        }
         return switch_on("GGML_CUDA_NK_NVFP4_TC") ? "nk_nvfp4_tc" : nullptr;
     }
     const char * forbidden_fusion() override {
         if (w_type == GGML_TYPE_Q8_0) {
             return switch_on("GGML_CUDA_NK_Q8_0_TC") ? nullptr : "nk_q8_0_tc";
         }
-        return switch_on("GGML_CUDA_NK_NVFP4_TC") ? nullptr : "nk_nvfp4_tc";
+        if (planar_on()) {
+            return "nk_nvfp4_tc";
+        }
+        return switch_on("GGML_CUDA_NK_NVFP4_TC") ? "nvfp4_planar" : "nk_nvfp4_tc";
     }
     uint64_t op_flops(ggml_tensor *) override {
         // gate_up (2*F x K) + down (K x F) = 3 * 2 * K * F * n_used * T
@@ -23715,6 +23732,8 @@ struct test_ink_nvfp4_moe : public test_case {
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * w_gu = ggml_new_tensor_3d(ctx, w_type, K, 2 * F, n_expert);
         ggml_tensor * w_dn = ggml_new_tensor_3d(ctx, w_dn_type, F, K, n_expert);
+        last_w_gu = w_gu;
+        last_w_dn = w_dn;
         ggml_tensor * x    = make_input(ctx);
         ggml_tensor * rw   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_used, T);
         ggml_set_name(w_gu, "w_gu");
@@ -23760,7 +23779,8 @@ struct test_ink_nvfp4_moe : public test_case {
         ggml_tensor * wmul = ggml_mul(ctx, dn, rw);
         ggml_tensor * pe   = ggml_cont(ctx, ggml_permute(ctx, wmul, 1, 0, 2, 3));
         ggml_tensor * sum  = ggml_sum_rows(ctx, pe);
-        return ggml_reshape_2d(ctx, sum, K, T);
+        last_out = ggml_reshape_2d(ctx, sum, K, T);
+        return last_out;
     }
 
     void fill_ids(ggml_tensor * t, uint32_t seed) const {
@@ -23821,6 +23841,235 @@ struct test_ink_nvfp4_moe : public test_case {
                 fill_ids(t, 99991u + iter * 1009u + (uint32_t) T * 17u);
             }
         }
+    }
+};
+
+// Post-repack view of a planar NVFP4 expert weight: creating a view after planar decode must synchronously
+// unpack the base back to native block_nvfp4, serve an unhooked 2-D MUL_MAT on the view cleanly, and keep
+// the denied pair on native block_nvfp4 on subsequent MoE replays.
+struct test_ink_nvfp4_moe_post_view : public test_ink_nvfp4_moe {
+    std::vector<uint8_t> orig_exp;
+
+    test_ink_nvfp4_moe_post_view()
+        : test_ink_nvfp4_moe(16, 8, 2304, 1152, 4, true, false, 0) {}
+
+    std::string op_desc(ggml_tensor *) override { return "INK_NVFP4_MOE_VIEW"; }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_ink_nvfp4_moe::initialize_tensors(ctx);
+        orig_exp.resize(last_w_gu->nb[2]);
+        ggml_backend_tensor_get(last_w_gu, orig_exp.data(), (size_t) 3 * last_w_gu->nb[2], orig_exp.size());
+    }
+
+    bool verify_backend_result(ggml_backend_t backend1) override {
+        if (!last_w_gu || !last_out || !last_w_gu->buffer) {
+            return false;
+        }
+        const std::vector<float> out_before = tensor_to_float(last_out);
+
+        typedef int64_t (*fusion_count_t)(ggml_backend_t, const char *);
+        fusion_count_t fcount = nullptr;
+        if (ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend1))) {
+            fcount = (fusion_count_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_fusion_count");
+        }
+
+        const int64_t e_pick  = 3;
+        const int64_t R_gu    = 2 * F;
+        const int64_t M_probe = 2;
+
+        ggml_init_params p = {
+            /* .mem_size = */ ggml_tensor_overhead() * 16 + ggml_graph_overhead(),
+            /* .mem_base = */ NULL,
+            /* .no_alloc = */ true,
+        };
+        ggml_context_ptr ctx_v(ggml_init(p));
+        if (!ctx_v) {
+            return false;
+        }
+        ggml_tensor * v_w = ggml_view_2d(ctx_v.get(), last_w_gu, K, R_gu, last_w_gu->nb[1], (size_t) e_pick * last_w_gu->nb[2]);
+        if (ggml_backend_view_init(v_w) != GGML_STATUS_SUCCESS) {
+            printf("[INK_NVFP4_MOE_VIEW] ggml_backend_view_init failed ");
+            return false;
+        }
+        ggml_tensor * x_probe = ::ggml_new_tensor_2d(ctx_v.get(), GGML_TYPE_F32, K, M_probe);
+        ggml_tensor * y_probe = ggml_mul_mat(ctx_v.get(), v_w, x_probe);
+        ggml_cgraph * gf_v = ggml_new_graph(ctx_v.get());
+        ggml_build_forward_expand(gf_v, y_probe);
+
+        ggml_backend_buffer_ptr buf_v(ggml_backend_alloc_ctx_tensors(ctx_v.get(), backend1));
+        if (!buf_v) {
+            printf("[INK_NVFP4_MOE_VIEW] buffer alloc failed ");
+            return false;
+        }
+        std::vector<float> hx((size_t) K * M_probe);
+        std::mt19937 rng(20261125u);
+        std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+        for (float & v : hx) {
+            v = dist(rng);
+        }
+        ggml_backend_tensor_set(x_probe, hx.data(), 0, hx.size() * sizeof(float));
+
+        if (ggml_backend_graph_compute(backend1, gf_v) != GGML_STATUS_SUCCESS) {
+            printf("[INK_NVFP4_MOE_VIEW] view MUL_MAT compute failed ");
+            return false;
+        }
+        const std::vector<float> y_gpu = tensor_to_float(y_probe);
+
+        const auto * tt = ggml_get_type_traits(GGML_TYPE_NVFP4);
+        std::vector<float> w_row((size_t) K);
+        std::vector<float> y_ref((size_t) R_gu * M_probe, 0.0f);
+        const size_t row_bytes = last_w_gu->nb[1];
+        for (int64_t r = 0; r < R_gu; ++r) {
+            tt->to_float(orig_exp.data() + (size_t) r * row_bytes, w_row.data(), K);
+            for (int64_t m = 0; m < M_probe; ++m) {
+                double acc = 0.0;
+                const float * xm = hx.data() + (size_t) m * K;
+                for (int64_t k = 0; k < K; ++k) {
+                    acc += (double) w_row[(size_t) k] * (double) xm[(size_t) k];
+                }
+                y_ref[(size_t) m * R_gu + (size_t) r] = (float) acc;
+            }
+        }
+        for (size_t idx = 0; idx < y_gpu.size(); ++idx) {
+            if (std::isnan(y_gpu[idx]) || std::isinf(y_gpu[idx])) {
+                printf("[INK_NVFP4_MOE_VIEW] non-finite output at %zu ", idx);
+                return false;
+            }
+        }
+        const double view_err = nmse(y_gpu.data(), y_ref.data(), y_ref.size());
+        if (view_err > 1e-3) {
+            printf("[INK_NVFP4_MOE_VIEW] view MUL_MAT NMSE=%.6f > 1e-3 ", view_err);
+            return false;
+        }
+
+        std::vector<uint8_t> exp_after(orig_exp.size());
+        ggml_backend_tensor_get(last_w_gu, exp_after.data(), (size_t) e_pick * last_w_gu->nb[2], exp_after.size());
+        if (memcmp(exp_after.data(), orig_exp.data(), orig_exp.size()) != 0) {
+            printf("[INK_NVFP4_MOE_VIEW] unpacked block_nvfp4 bytes mismatch ");
+            return false;
+        }
+
+        const int64_t planar_before = fcount ? fcount(backend1, "nvfp4_planar") : -1;
+        if (ggml_backend_graph_compute(backend1, gf) != GGML_STATUS_SUCCESS) {
+            printf("[INK_NVFP4_MOE_VIEW] post-view MoE replay failed ");
+            return false;
+        }
+        if (fcount && planar_before >= 0 && fcount(backend1, "nvfp4_planar") != planar_before) {
+            printf("[INK_NVFP4_MOE_VIEW] planar fired on denied base tensor ");
+            return false;
+        }
+        const std::vector<float> out_after = tensor_to_float(last_out);
+        const double replay_err = nmse(out_after.data(), out_before.data(), out_before.size());
+        if (replay_err > 2e-3) {
+            printf("[INK_NVFP4_MOE_VIEW] post-view replay NMSE=%.6f > 2e-3 ", replay_err);
+            return false;
+        }
+        return true;
+    }
+};
+
+// Partial write and partial read on a repacked planar NVFP4 expert weight: must unpack cleanly before
+// patching a non-zero offset slice, preserve surrounding rows bit-exact, re-pack cleanly on the next
+// MoE eval, and match CPU on the updated weights.
+struct test_ink_nvfp4_moe_partial_write : public test_ink_nvfp4_moe {
+    std::vector<uint8_t> orig_exp1;
+
+    test_ink_nvfp4_moe_partial_write()
+        : test_ink_nvfp4_moe(16, 8, 2304, 1152, 4, true, false, 2) {}
+
+    std::string op_desc(ggml_tensor *) override { return "INK_NVFP4_MOE_PARTIAL_WRITE"; }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_ink_nvfp4_moe::initialize_tensors(ctx);
+        orig_exp1.resize(last_w_gu->nb[2]);
+        ggml_backend_tensor_get(last_w_gu, orig_exp1.data(), last_w_gu->nb[2], orig_exp1.size());
+    }
+
+    bool verify_backend_result(ggml_backend_t backend1) override {
+        if (!last_w_gu || !last_out || !last_w_gu->buffer) {
+            return false;
+        }
+        const int64_t row0         = 32;
+        const int64_t n_patch_rows = 64;
+        const size_t  row_bytes    = last_w_gu->nb[1];
+        const size_t  off_in_exp   = (size_t) row0 * row_bytes;
+        const size_t  patch_off    = last_w_gu->nb[2] + off_in_exp;
+        const size_t  patch_bytes  = (size_t) n_patch_rows * row_bytes;
+
+        std::vector<float> patch_f32((size_t) n_patch_rows * K);
+        std::mt19937 rng(20261126u);
+        std::uniform_real_distribution<float> dist(-0.75f, 0.75f);
+        for (float & v : patch_f32) {
+            v = dist(rng);
+        }
+        std::vector<uint8_t> patch_nvfp4(patch_bytes);
+        ggml_quantize_chunk(GGML_TYPE_NVFP4, patch_f32.data(), patch_nvfp4.data(), 0, n_patch_rows, K, nullptr);
+
+        ggml_backend_tensor_set(last_w_gu, patch_nvfp4.data(), patch_off, patch_bytes);
+
+        std::vector<uint8_t> exp1_after(orig_exp1.size());
+        ggml_backend_tensor_get(last_w_gu, exp1_after.data(), last_w_gu->nb[2], exp1_after.size());
+        if (memcmp(exp1_after.data() + off_in_exp, patch_nvfp4.data(), patch_bytes) != 0) {
+            printf("[INK_NVFP4_MOE_PARTIAL_WRITE] patched slice mismatch ");
+            return false;
+        }
+        if (memcmp(exp1_after.data(), orig_exp1.data(), off_in_exp) != 0 ||
+                memcmp(exp1_after.data() + off_in_exp + patch_bytes,
+                       orig_exp1.data() + off_in_exp + patch_bytes,
+                       orig_exp1.size() - off_in_exp - patch_bytes) != 0) {
+            printf("[INK_NVFP4_MOE_PARTIAL_WRITE] untouched rows corrupted ");
+            return false;
+        }
+
+        ggml_backend_t cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+        if (!cpu) {
+            printf("[INK_NVFP4_MOE_PARTIAL_WRITE] failed to init CPU backend ");
+            return false;
+        }
+        typedef int64_t (*fusion_count_t)(ggml_backend_t, const char *);
+        fusion_count_t fcount = nullptr;
+        if (ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend1))) {
+            fcount = (fusion_count_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_fusion_count");
+        }
+        const bool fusion_off = getenv("GGML_CUDA_DISABLE_FUSION") != nullptr && atoi(getenv("GGML_CUDA_DISABLE_FUSION")) != 0;
+        const int64_t planar_before = fcount ? fcount(backend1, "nvfp4_planar") : -1;
+
+        struct cmp_state { bool ok = true; } st;
+        auto cmp_cb = [](int, ggml_tensor * t1, ggml_tensor * t2, void * ud) -> bool {
+            auto * s = (cmp_state *) ud;
+            const std::vector<float> f1 = tensor_to_float(t1);
+            const std::vector<float> f2 = tensor_to_float(t2);
+            for (size_t idx = 0; idx < f1.size(); ++idx) {
+                if (std::isnan(f1[idx]) || std::isnan(f2[idx]) || std::isinf(f1[idx]) || std::isinf(f2[idx])) {
+                    printf("[INK_NVFP4_MOE_PARTIAL_WRITE] non-finite output at %zu ", idx);
+                    s->ok = false;
+                    return true;
+                }
+            }
+            const double e = nmse(f1.data(), f2.data(), f1.size());
+            if (e > 1e-3) {
+                printf("[INK_NVFP4_MOE_PARTIAL_WRITE] post-patch NMSE=%.6f > 1e-3 ", e);
+                s->ok = false;
+            }
+            return true;
+        };
+        const bool cmp_ret = ggml_backend_compare_graph_backend(backend1, cpu, gf, cmp_cb, &st, &last_out, 1);
+        ggml_backend_free(cpu);
+        if (!cmp_ret || !st.ok) {
+            return false;
+        }
+        if (!fusion_off && planar_on() && fcount && planar_before >= 0 && fcount(backend1, "nvfp4_planar") <= planar_before) {
+            printf("[INK_NVFP4_MOE_PARTIAL_WRITE] planar did not re-engage after partial write ");
+            return false;
+        }
+
+        std::vector<uint8_t> partial_rb(patch_bytes);
+        ggml_backend_tensor_get(last_w_gu, partial_rb.data(), patch_off, patch_bytes);
+        if (memcmp(partial_rb.data(), patch_nvfp4.data(), patch_bytes) != 0) {
+            printf("[INK_NVFP4_MOE_PARTIAL_WRITE] partial readback mismatch ");
+            return false;
+        }
+        return true;
     }
 };
 
@@ -23989,6 +24238,8 @@ static void add_ink_nvfp4_moe_cases(std::vector<std::unique_ptr<test_case>> & ca
     }
     cases.emplace_back(new test_ink_nvfp4_moe(32, 8, 2304, 1152, 5, true, false, 1));
     cases.emplace_back(new test_ink_nvfp4_moe(32, 8, 2304, 1152, 8, true, true,  1));
+    cases.emplace_back(new test_ink_nvfp4_moe_post_view());
+    cases.emplace_back(new test_ink_nvfp4_moe_partial_write());
 }
 
 static void add_ink_q8_0_moe_cases(std::vector<std::unique_ptr<test_case>> & cases, bool perf) {
