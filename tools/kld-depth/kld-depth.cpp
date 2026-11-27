@@ -15,6 +15,9 @@
 //   KLD_MODE=write|read   write the base file (default read)
 //   KLD_BASE=<path>       base record file (required)
 //   KLD_STRIDE=<n>        score every n-th position (default 1); must match between write and read
+//   KLD_SCORE_BATCH=<w>   from the first scored position on, decode in batches of w tokens (default 0 = n_batch
+//                         throughout): the prefix prefills at -b/-ub, the scored region runs at a serving-like verify
+//                         width (e.g. 8 = drafter round, 33 = copy round), so width effects show at a deep prefix
 //   KLD_OUT=<csv>         per-position CSV (read mode)
 //   KLD_BINS=a,b,c,...    bin upper edges in tokens (default 10240,25600,51200,76800,102400,128000,153600)
 //   KLD_SJKVARN_IDLE_EVERY=n compress adaptive SJ-KVaRN after every n input tokens (default 0/off)
@@ -399,8 +402,31 @@ int main(int argc, char ** argv) {
     int32_t n_records = 0;
     const auto t_start = ggml_time_us();
 
-    for (int start = 0; start < n_tokens; start += n_batch) {
-        const int end = std::min(n_tokens, start + n_batch);
+    // KLD_SCORE_BATCH: the scored region decodes w tokens per batch (the prefix keeps n_batch)
+    const int score_batch = std::min(n_batch, integer_env("KLD_SCORE_BATCH", 0, 0));
+    int first_scored = n_tokens;
+    for (int i = 0; i < n_tokens; ++i) {
+        if (score_mask[i]) { first_scored = i; break; }
+    }
+    if (score_batch > 0 && score_batch > (int) params.n_ubatch) {
+        LOG_WRN("KLD_SCORE_BATCH=%d is wider than -ub %d: the scored batches split at -ub\n", score_batch, (int) params.n_ubatch);
+    }
+    if (score_batch > 0 && idle_every > 0) {
+        LOG_ERR("KLD_SCORE_BATCH and KLD_SJKVARN_IDLE_EVERY do not combine (batch ends no longer meet the idle grid)\n");
+        return 1;
+    }
+    if (score_batch > 0) {
+        LOG_INF("KLD_SCORE_BATCH=%d: prefix of %d tokens at -b %d, then batches of %d\n", score_batch, first_scored, n_batch, score_batch);
+    }
+
+    for (int start = 0, end = 0; start < n_tokens; start = end) {
+        if (score_batch > 0 && start >= first_scored) {
+            end = std::min(n_tokens, start + score_batch);
+        } else if (score_batch > 0) {
+            end = std::min({n_tokens, start + n_batch, first_scored});
+        } else {
+            end = std::min(n_tokens, start + n_batch);
+        }
         common_batch_clear(batch);
         std::vector<int> scored_idx;   // index within the batch
         for (int i = start; i < end; ++i) {
