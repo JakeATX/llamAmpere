@@ -6309,6 +6309,8 @@ void ggml_compute_forward_clamp(
             {
                 GGML_ABORT("fatal error");
             }
+        default: // the fork's quantized types (AI*, AIF*, EXL3*): no-op, as before they were unlisted
+            break;
     }
 }
 

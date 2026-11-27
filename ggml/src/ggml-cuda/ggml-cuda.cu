@@ -4545,6 +4545,9 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         GGML_ABORT("%s: planar NVFP4 tensor reached unhooked mul_mat (%s)", __func__, src0_->name);
     }
     if (ggml_cuda_q8p_is(src0_)) {
+        if (ggml_is_empty(dst) || ggml_is_empty(src1_)) {
+            return;   // nothing to write: no unpack, no launch
+        }
         // [INKDENSE Q8P] decode: planar matvec; larger batches: unpack to Q8_0 blocks in the pool and take the usual path
         if (dst->src[0] == src0_ && dst->src[1] == src1_ && ggml_cuda_q8p_mmv(ctx, &dst, 1)) {
             return;
@@ -12004,6 +12007,7 @@ static void ggml_cuda_q8p_prepare(ggml_backend_cuda_context & ctx, ggml_cgraph *
             base->flags |= GGML_CUDA_Q8P_FLAG_DENY;
         }
     }
+    int n_packed = 0;
     for (int i = 0; i < g->n_nodes; ++i) {
         const ggml_tensor * n = g->nodes[i];
         if (n->op != GGML_OP_MUL_MAT || n->src[0] == nullptr) {
@@ -12016,6 +12020,10 @@ static void ggml_cuda_q8p_prepare(ggml_backend_cuda_context & ctx, ggml_cgraph *
         }
         ggml_cuda_q8p_pack_inplace(w, ctx.stream());
         w->flags |= GGML_CUDA_Q8P_FLAG;
+        ++n_packed;
+    }
+    if (n_packed > 0) {
+        GGML_LOG_INFO("%s: [Q8P] %d Q8_0 weights repacked to planes (GGML_CUDA_Q8P=1)\n", __func__, n_packed);
     }
 }
 
@@ -13505,7 +13513,7 @@ static int ggml_cuda_try_fuse_ink_mmgroup(ggml_backend_cuda_context * ctx, ggml_
     }
     auto ok = [&](const ggml_tensor * mm) {
         const ggml_tensor * w = mm->src[0];
-        return mm->op == GGML_OP_MUL_MAT && mm->src[1] == src1 && w->type == GGML_TYPE_Q8_0 && mm->type == GGML_TYPE_F32 &&
+        return mm->op == GGML_OP_MUL_MAT && mm->src[1] == src1 && w->type == GGML_TYPE_Q8_0 && !ggml_cuda_q8p_is(w) && mm->type == GGML_TYPE_F32 &&
             src1->type == GGML_TYPE_F32 && src1->ne[2] == 1 && src1->ne[3] == 1 && ggml_is_contiguous(src1) &&
             mm->ne[1] == nc && mm->ne[2] == 1 && mm->ne[3] == 1 &&
             w->ne[0] == src1->ne[0] && w->ne[2] == 1 && w->ne[3] == 1 && ggml_is_contiguous(w) && ggml_is_contiguous(mm) &&
@@ -13704,7 +13712,7 @@ static int ggml_cuda_try_fuse_ink_normq(ggml_backend_cuda_context * ctx, ggml_cg
             k = mm->src[1] == outs[l] ? l : k;
         }
         const ggml_tensor * w = mm->src[0];
-        if (k < 0 || w->type != GGML_TYPE_Q8_0 || mm->type != GGML_TYPE_F32 || w->ne[0] != ncols || w->ne[2] != 1 || w->ne[3] != 1 ||
+        if (k < 0 || w->type != GGML_TYPE_Q8_0 || ggml_cuda_q8p_is(w) || mm->type != GGML_TYPE_F32 || w->ne[0] != ncols || w->ne[2] != 1 || w->ne[3] != 1 ||
                 mm->ne[1] != nr || mm->ne[2] != 1 || mm->ne[3] != 1 ||
                 !ggml_is_contiguous(w) || !ggml_is_contiguous(mm) || w->ne[1] > INT_MAX || !w->buffer ||
                 ggml_backend_buffer_get_usage(w->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE ||
@@ -18566,7 +18574,9 @@ static bool ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 }
 
                 if (!q8p_mark.empty() && q8p_mark[i]) {
-                    if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+                    // an empty product (zero columns or rows) is a no-op here as on the usual path (ggml_cuda_is_view_or_noop
+                    // below); launched, it reached the q8_1 quantize with a zero grid ("invalid configuration argument")
+                    if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || ggml_is_empty(node)) {
                         continue;
                     }
                     i += ggml_cuda_q8p_launch_run(*cuda_ctx, cgraph, i, fusion_graph.n_nodes, q8p_mark,

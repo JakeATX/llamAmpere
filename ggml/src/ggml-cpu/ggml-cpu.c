@@ -3093,6 +3093,9 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 // nop
             } break;
+        case GGML_OP_MOE_OG_SLOTS: // CUDA only (ONEGRAPH): nop here, as before this case was listed
+            {
+            } break;
         case GGML_OP_COUNT:
             {
                 GGML_ABORT("fatal error");

@@ -18,13 +18,13 @@ struct metrics { double kl10, ear10, ear; std::vector<int> top; };
 
 // p, q: probabilities over the same vocabulary (need not sum to 1 for q: the scorer works from log-probs).
 static metrics score(const std::vector<double> & p, const std::vector<double> & q) {
-    kld_topk::top_k top;
+    kld_topk::top_k top{};
     double ear = 0.0;
     for (size_t i = 0; i < p.size(); ++i) {
         top.push((int) i, (float) std::log(p[i]));
         ear += kld_topk::accept((float) std::log(p[i]), (float) std::log(q[i]));
     }
-    float lq[kld_topk::K];
+    float lq[kld_topk::K] = {};
     for (int k = 0; k < top.n; ++k) {
         lq[k] = (float) std::log(q[top.id[k]]);
     }

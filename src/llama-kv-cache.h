@@ -538,6 +538,8 @@ public:
 
     // attention sinks for a sliding-window cache: positions [0, n) are never SWA-masked or evicted
     void set_swa_sink(uint32_t n) { n_swa_sink = n; }
+    // INKKV debug (LLAMA_INKKV_SWA_CHECK=1): verify a sliding-window mask against the cell positions (llama-kv-cache-swacheck.cpp)
+    void check_swa_mask(const ggml_tensor * dst, const llama_ubatch * ubatch) const;
 
     // fork (SURGE-cache, elastic KV; LLAMA_ELASTIC_KV=1, off by default): a single-sequence SJ-KVaRN cache keeps its
     // sealed-record pools in a CUDA VMM buffer (all pages mapped at boot, so the fit and the boot sizes are unchanged).
@@ -1141,3 +1143,8 @@ private:
 bool llama_tree1seq_armed(const llama_memory_i * mem, llama_seq_id seq);
 // TREE1SEQ: drop the arms whose batch breaks the tree layout (see llama_kv_cache::tree1seq_check_batch)
 void llama_tree1seq_check_batch(const llama_memory_i * mem, const llama_batch & batch);
+
+// [PFDIAG] host-time hooks of llama-kv-cache.cpp, called by the hybrid_idx wrapper (LLAMA_DECODE_HOST_US=1)
+void llama_pfdiag_kv_begin(uint32_t n);
+void llama_pfdiag_kv_mark(int which);
+void llama_pfdiag_kv_report(const char * tag, size_t n_ub);

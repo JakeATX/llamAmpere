@@ -321,8 +321,9 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
 
     // INKKV shared SWA staging (several sequences, SJ-KVaRN base): one unified SWA cell pool of n_seq x window + one
     // ubatch instead of window + ubatch per stream (the base cache keeps its streams); the SWA masks then have one
-    // stream (build_attn_inp_kq_mask). Default OFF (held: mask holes, gate pending): LLAMA_INKKV_SWA_SHARED=1 turns it
-    // on; unset/0 = per-stream SWA caches.
+    // stream (build_attn_inp_kq_mask). Default OFF (gate pending): LLAMA_INKKV_SWA_SHARED=1 turns it on; unset/0 =
+    // per-stream SWA caches. The mask holes of the first build came from the prepare() dry run, which did not put back
+    // the cells a later ubatch purged (llama-kv-dryrun.h; LLAMA_INKKV_SWA_DRYRUN_KEEP=0 = that old dry run).
     bool swa_unified = unified;
     if (!unified && !swa_full && sj_kvarn.enabled() && n_seq_max > 1 && hparams.n_swa > 0) {
         const char * e = getenv("LLAMA_INKKV_SWA_SHARED");

@@ -5568,15 +5568,15 @@ struct common_speculative {
 
     // seqs whose target rows process() must not mirror into the draft (server: a prompt with media on a drafter
     // that cannot hold it); their rows stay in the batch, so row indices into the target outputs do not shift
-    std::vector<char> muted;
+    std::vector<char> muted {};
 
     // copy-first controller pieces (LLAMA_RTB_COPYCTL / _COPYCURSOR / _EDITCOPY, all default off; empty = off),
     // see speculative-copy-ctl.h
-    rtb::copy_flags            rtb_fl;
-    std::vector<rtb::copy_seq> rtb_seq; // [n_seq]
+    rtb::copy_flags            rtb_fl {};
+    std::vector<rtb::copy_seq> rtb_seq {}; // [n_seq]
 
     // [n_seq] the last accepted round verified a copy-first span (filled only while copy-first is on)
-    std::vector<char> last_copy;
+    std::vector<char> last_copy {};
 
     // occupancy-scaled draft counts (LLAMA_SPEC_OCCDRAFT, default off), see speculative-occdraft.h
     common_spec_occdraft_params occ;

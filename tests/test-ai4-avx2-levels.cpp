@@ -8,6 +8,7 @@
 #include <cstring>
 
 // 1: bit-identical, 0: mismatch, -1: not built with AVX2/FMA
+int ai4_avx2_pair_levels_check(unsigned seed);
 int ai4_avx2_pair_levels_check(unsigned seed) {
 #if GGML_AI4_PAIR_AVX2
     constexpr int64_t K = 2560;
