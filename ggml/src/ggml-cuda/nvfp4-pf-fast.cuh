@@ -13,6 +13,7 @@
 #include <cstdint>
 
 bool    ggml_cuda_nvfp4_moe_pf_fast_enabled();
+int     ggml_cuda_nvfp4_moe_pf_fast_mode(); // 0=OFF, 64=lossless KF=64, 128=KF=128 (default)
 bool    ggml_cuda_nvfp4_moe_pf_fast_fuse_situ_enabled();
 int     ggml_cuda_nvfp4_moe_pf_fast_bn_override();
 int     ggml_cuda_nvfp4pf_min_tok();
@@ -26,8 +27,8 @@ void ggml_cuda_nvfp4_pf_fast_route(
         int * work, float * y, int m,
         int8_t * out_xq, float * out_xs, cudaStream_t stream);
 
-// True if alignment / tile width allow k_nvfp4_pf_fast (4B/8B aligned W & nb02, bn in {64, 128})
-bool ggml_cuda_nvfp4_pf_fast_can_run(int bn, const void * w, int64_t stride_blk, int64_t nb02);
+// True if alignment / tile width allow k_nvfp4_pf_fast
+bool ggml_cuda_nvfp4_pf_fast_can_run(int bn, const void * w, int64_t stride_blk, int64_t nb02, int kf = 64);
 
 // Plain MoE prefill GEMM (SITU=false)
 void ggml_cuda_nvfp4_pf_fast_launch(

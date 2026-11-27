@@ -14,10 +14,7 @@ static std::atomic<int64_t> g_gffn_p9_count{0};
 bool ggml_cuda_gffn_p9_on() {
     static const bool on = [] {
         const char * e = getenv("GGML_CUDA_GFFN_P9");
-        if (e && *e) {
-            return atoi(e) != 0;
-        }
-        return ggml_cuda_nvfp4_moe_pf_fast_fuse_situ_enabled();
+        return e && *e && atoi(e) != 0;
     }();
     return on;
 }
@@ -34,7 +31,8 @@ bool ggml_cuda_gffn_p9_supported(int cc, const ggml_tensor * gu, const ggml_tens
         const ink_situ_params & p) {
     // the unfused run must be the NVFP4PF GEMM (ggml_cuda_nvfp4pf_try_mode) for the bytes to match; the launch takes
     // the kernel it would (NK_PF_MM when that is on, else the base kernel), each with the SITU epilogue
-    if (ggml_cuda_nvfp4pf_mode() == 0 || !GGML_CUDA_CC_IS_NVIDIA(cc) || (cc != GGML_CUDA_CC_AMPERE && cc != 860)) {
+    const int kf = ggml_cuda_nvfp4pf_mode();
+    if (kf == 0 || kf == 128 || !GGML_CUDA_CC_IS_NVIDIA(cc) || (cc != GGML_CUDA_CC_AMPERE && cc != 860)) {
         return false;
     }
     const ggml_tensor * src0 = gu->src[0];

@@ -1,5 +1,6 @@
 // INKNVFP4K NVFP4PF: NVFP4 MoE prefill launches (kernels in nvfp4pf-kern.cuh), called from the fused scale-MMQ site
 #include "nvfp4pf.cuh"
+#include "nvfp4-pf-fast.cuh"
 #include "prefill-glue.cuh"
 
 #include <atomic>
@@ -11,7 +12,10 @@ int ggml_cuda_nvfp4pf_mode() {
     static const int mode = [] {
         const char * e = getenv("GGML_CUDA_NVFP4PF");
         if (!e || !*e) {
-            return 64; // default ON (INKPREFILL nq1: NQ prefill +11-13%, KLD within noise of MMQ); GGML_CUDA_NVFP4PF=0 = MMQ
+            return ggml_cuda_nvfp4_moe_pf_fast_mode() == 128 ? 128 : 64;
+        }
+        if (!strcmp(e, "k128") || !strcmp(e, "128")) {
+            return 128;
         }
         if (!strcmp(e, "k64") || !strcmp(e, "1")) {
             return 64;
@@ -36,7 +40,7 @@ static void nvfp4pf_launch_mm(const char * w, int64_t stride_blk, const int8_t *
 
 bool ggml_cuda_nvfp4pf_try_mode(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
         const ggml_tensor * ids, ggml_tensor * dst, const ggml_tensor * s_exp, int nk_override) {
-    const int KF = ggml_cuda_nvfp4pf_mode();
+    int KF = ggml_cuda_nvfp4pf_mode();
     if (KF == 0 || !ids) {
         return false;
     }
@@ -53,6 +57,9 @@ bool ggml_cuda_nvfp4pf_try_mode(ggml_backend_cuda_context & ctx, const ggml_tens
     // nk_override: -1 = env default (FAST -> NK -> base), 0 = base, 1 = NK_PF_MM, 2 = NVFP4_PF_FAST
     const bool use_fast = (nk_override == 2) ||
                           (nk_override < 0 && ggml_cuda_nvfp4_moe_pf_fast_enabled());
+    if (!use_fast && KF == 128) {
+        KF = 64;
+    }
     const int min_tok = use_fast ? 64 : 512;
     if (src0->type != GGML_TYPE_NVFP4 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32 ||
             K % 128 != 0 || M % 16 != 0 || K > INT_MAX || M > INT_MAX || n_expert <= 0 || n_expert > NVFP4PF_MAX_EXPERTS ||
@@ -73,10 +80,12 @@ bool ggml_cuda_nvfp4pf_try_mode(ggml_backend_cuda_context & ctx, const ggml_tens
     const int64_t stride_blk = src0->nb[1]/36;
     const char * w = (const char *) src0->data;
     int bn = ggml_cuda_nvfp4pf_pick_bn(n_expert, n_pairs, use_fast);
-    const bool run_fast = use_fast && ggml_cuda_nvfp4_pf_fast_can_run(bn, w, stride_blk, src0->nb[2]);
-    if (!run_fast && bn == 32) {
-        // fallback kernels only support BN 64 or 128
-        bn = 64;
+    if (KF == 128 && bn != 128) {
+        KF = 64; // BN=64 uses 0-ULP KF=64 coop128 (faster and bit-exact for T=64..512)
+    }
+    const bool run_fast = use_fast && ggml_cuda_nvfp4_pf_fast_can_run(bn, w, stride_blk, src0->nb[2], KF);
+    if (!run_fast && KF == 128) {
+        KF = 64;
     }
     const int max_tiles = nvfp4pf_max_tiles((int) n_expert, n_pairs, bn);
     if (n_rows > 65535 || n_pairs > INT_MAX || max_tiles > 65535) {  // n_rows is the x quantize grid's y
@@ -120,7 +129,9 @@ bool ggml_cuda_nvfp4pf_try_mode(ggml_backend_cuda_context & ctx, const ggml_tens
     const bool use_nk = nk_override == 1 || (nk_override < 0 && ggml_cuda_nk_pf_mm_enabled());
     const dim3 gq((unsigned) ((K/KF + 3)/4), (unsigned) n_rows);
     if (!pre) {
-        if (KF == 64) {
+        if (KF == 128) {
+            k_nvfp4pf_xq<128><<<gq, 128, 0, stream>>>((const float *) src1->data, K, xq.get(), xs.get(), (int) K, (int) n_rows);
+        } else if (KF == 64) {
             k_nvfp4pf_xq<64><<<gq, 128, 0, stream>>>((const float *) src1->data, K, xq.get(), xs.get(), (int) K, (int) n_rows);
         } else {
             k_nvfp4pf_xq<32><<<gq, 128, 0, stream>>>((const float *) src1->data, K, xq.get(), xs.get(), (int) K, (int) n_rows);
@@ -158,7 +169,7 @@ bool ggml_cuda_nvfp4pf_try(ggml_backend_cuda_context & ctx, const ggml_tensor * 
 
 double ggml_cuda_nvfp4pf_bench_kern(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
         const ggml_tensor * ids, ggml_tensor * dst, const ggml_tensor * s_exp, int use_nk, int warmup, int iters) {
-    const int KF = ggml_cuda_nvfp4pf_mode();
+    int KF = ggml_cuda_nvfp4pf_mode();
     if (KF == 0 || !src0 || !src1 || !ids || !dst || !src0->data || !src1->data || !ids->data || !dst->data || iters <= 0) {
         return -1.0;
     }
@@ -169,6 +180,9 @@ double ggml_cuda_nvfp4pf_bench_kern(ggml_backend_cuda_context & ctx, const ggml_
     const int64_t K = src0->ne[0], M = src0->ne[1], n_expert = src0->ne[2];
     const int64_t ne11 = src1->ne[1], n_used = ids->ne[0], n_tok = ids->ne[1];
     const bool use_fast = (use_nk == 2);
+    if (!use_fast && KF == 128) {
+        KF = 64;
+    }
     const int min_tok = use_fast ? 64 : 512;
     if (K <= 0 || M <= 0 || K % 128 != 0 || M % 16 != 0 || n_expert <= 0 || n_expert > NVFP4PF_MAX_EXPERTS || n_tok < min_tok) {
         return -1.0;
@@ -177,9 +191,12 @@ double ggml_cuda_nvfp4pf_bench_kern(ggml_backend_cuda_context & ctx, const ggml_
     const int64_t stride_blk = src0->nb[1] / 36;
     const char * w = (const char *) src0->data;
     int bn = ggml_cuda_nvfp4pf_pick_bn(n_expert, n_pairs, use_fast);
-    const bool run_fast = use_fast && ggml_cuda_nvfp4_pf_fast_can_run(bn, w, stride_blk, src0->nb[2]);
-    if (!run_fast && bn == 32) {
-        bn = 64;
+    if (KF == 128 && bn != 128) {
+        KF = 64;
+    }
+    const bool run_fast = use_fast && ggml_cuda_nvfp4_pf_fast_can_run(bn, w, stride_blk, src0->nb[2], KF);
+    if (!run_fast && KF == 128) {
+        KF = 64;
     }
     const int max_tiles = nvfp4pf_max_tiles((int) n_expert, n_pairs, bn);
     if (n_rows > 65535 || n_pairs > INT_MAX || max_tiles > 65535) {
@@ -204,7 +221,9 @@ double ggml_cuda_nvfp4pf_bench_kern(ggml_backend_cuda_context & ctx, const ggml_
     const nvfp4pf_map map = nvfp4pf_map_of(work.get(), (int) n_expert, n_pairs, src0->nb[2]);
     const nk_pf_map nk_map = { map.hdr, map.exps, map.off, map.rows, map.cols, map.tiles, map.nb02 };
     const dim3 gq((unsigned) ((K / KF + 3) / 4), (unsigned) n_rows);
-    if (KF == 64) {
+    if (KF == 128) {
+        k_nvfp4pf_xq<128><<<gq, 128, 0, stream>>>((const float *) src1->data, K, xq.get(), xs.get(), (int) K, (int) n_rows);
+    } else if (KF == 64) {
         k_nvfp4pf_xq<64><<<gq, 128, 0, stream>>>((const float *) src1->data, K, xq.get(), xs.get(), (int) K, (int) n_rows);
     } else {
         k_nvfp4pf_xq<32><<<gq, 128, 0, stream>>>((const float *) src1->data, K, xq.get(), xs.get(), (int) K, (int) n_rows);

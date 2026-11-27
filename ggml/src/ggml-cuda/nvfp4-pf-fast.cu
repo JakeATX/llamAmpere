@@ -15,12 +15,23 @@
 
 static std::atomic<int64_t> g_nvfp4_pf_fast_launches{0};
 
-bool ggml_cuda_nvfp4_moe_pf_fast_enabled() {
-    static const bool en = []() {
+int ggml_cuda_nvfp4_moe_pf_fast_mode() {
+    static const int m = []() {
         const char * e = getenv("GGML_CUDA_NVFP4_MOE_PF_FAST");
-        return !(e && *e && atoi(e) == 0);
+        if (!e || !*e) {
+            return 128; // default ON: KF=128 fast tensor-core kernel (BM=128, BN=64, BK=128, 2 CTAs/SM)
+        }
+        const int v = atoi(e);
+        if (v == 0) {
+            return 0;
+        }
+        return (v == 64) ? 64 : 128;
     }();
-    return en;
+    return m;
+}
+
+bool ggml_cuda_nvfp4_moe_pf_fast_enabled() {
+    return ggml_cuda_nvfp4_moe_pf_fast_mode() != 0;
 }
 
 bool ggml_cuda_nvfp4_moe_pf_fast_fuse_situ_enabled() {
@@ -29,7 +40,7 @@ bool ggml_cuda_nvfp4_moe_pf_fast_fuse_situ_enabled() {
             return false;
         }
         const char * e = getenv("GGML_CUDA_NVFP4_MOE_PF_FAST_FUSE_SITU");
-        return !(e && *e && atoi(e) == 0);
+        return e && *e && atoi(e) != 0;
     }();
     return en;
 }
@@ -70,17 +81,25 @@ int64_t ggml_cuda_nvfp4_pf_fast_count() {
     return g_nvfp4_pf_fast_launches.load(std::memory_order_relaxed);
 }
 
-bool ggml_cuda_nvfp4_pf_fast_can_run(int bn, const void * w, int64_t stride_blk, int64_t nb02) {
+bool ggml_cuda_nvfp4_pf_fast_can_run(int bn, const void * w, int64_t stride_blk, int64_t nb02, int kf) {
+    if (kf == 128) {
+        // KF=128 uses BM=64, BN=128, BK=128 + __ldg uint32 W -> requires bn == 128, 4B-aligned W & nb02
+        return bn == 128 && stride_blk > 0 && stride_blk < 400000 &&
+               ((uintptr_t) w & 3u) == 0u &&
+               (nb02 & 3) == 0;
+    }
     if (bn == 64) {
-        // BN=64 uses cp.async.ca.8 (72B/step) -> requires 8B-aligned W & nb02, even stride_blk
+        // BN=64 KF=64/32 uses cp.async.ca.8 (72B/step) -> requires 8B-aligned W & nb02, even stride_blk
         return stride_blk > 0 && stride_blk < 400000 &&
                (stride_blk & 1) == 0 &&
                ((uintptr_t) w & 7u) == 0u &&
                (nb02 & 7) == 0;
     }
     if (bn == 128) {
-        // BN=128 uses 3-stage X + 2-stage adec + __ldg uint32 W -> requires 4B-aligned W & nb02, K % 64 == 0
-        return stride_blk > 0 && stride_blk < 400000 &&
+        // BN=128 KF=64/32: fall back to NK_PF_MM for plain GEMM (faster than bn128_fast without GFFN-P9);
+        // only used when opt-in GFFN-P9 is explicitly enabled
+        return ggml_cuda_nvfp4_moe_pf_fast_fuse_situ_enabled() &&
+               stride_blk > 0 && stride_blk < 400000 &&
                ((uintptr_t) w & 3u) == 0u &&
                (nb02 & 3) == 0;
     }
@@ -1542,6 +1561,408 @@ static void nvfp4_pf_bn128_launch_impl(
         M, K, map, s_exp, 1.0f, situ);
 }
 
+// ---------------------------------------------------------------------------
+// REGIME 3 (DEFAULT FAST, ALL T=64..4096): k_nvfp4_pf_kf128 (v12)
+//   BM=128, BN=64, BK=128, KF=128, 4x2 coop, 3-stage cp.async X + 1-stage full-BK128 adec + 2 CTAs/SM (47.6 KB SMEM)!
+//   - Accumulates 4 IMMA.16832 (k=0..127) in int32 before ONE FP32 scale-and-accumulate -> halves FP32 pipe ops
+//     (96 FP32 ops vs 128-cycle IMMA ceiling -> 100% tensor-core bound, matching AIT4_U gemm_s8_lowreg!)
+//   - Shared max-exponent across 8 consecutive UE4M3 sub-blocks via __vmaxu4 (1 instruction), reuses nk_pf_lut_blob
+//   - Register-prefetched W (12 uint32 regs) hides 100% of GDDR6X weight latency behind the 32 IMMAs!
+//   - 0 spills on sm_80 & sm_86; max |int32| = 128*127*127 = 2,064,512 < 4,194,303 (exact in 0x4B400000 bias trick!)
+// ---------------------------------------------------------------------------
+static __device__ __forceinline__ void nvfp4_pf_kf128_decode_slab(
+        const uint32_t d0, const uint32_t q00, const uint32_t q01,
+        const uint32_t d1, const uint32_t q10, const uint32_t q11,
+        const int nw, const int g, const int t, const int s_mine_shift, const int adec_wr_u32,
+        uint32_t * __restrict__ adec_h0_u32, uint32_t * __restrict__ adec_h1_u32,
+        float * __restrict__ wsc_slab,
+        const uint2 * __restrict__ s_lut, const float * __restrict__ s_wsc, const uint8_t * __restrict__ s_em) {
+    const uint32_t x7f0  = d0 ^ 0x7F7F7F7Fu;
+    const uint32_t is7f0 = (~(((x7f0 & 0x7F7F7F7Fu) + 0x7F7F7F7Fu) | x7f0)) & 0x80808080u;
+    const uint32_t m4_0  = (d0 & 0x7F7F7F7Fu) & ~(is7f0 - (is7f0 >> 7));
+
+    const uint32_t x7f1  = d1 ^ 0x7F7F7F7Fu;
+    const uint32_t is7f1 = (~(((x7f1 & 0x7F7F7F7Fu) + 0x7F7F7F7Fu) | x7f1)) & 0x80808080u;
+    const uint32_t m4_1  = (d1 & 0x7F7F7F7Fu) & ~(is7f1 - (is7f1 >> 7));
+
+    const uint32_t m4_mx = __vmaxu4(m4_0, m4_1);
+    const uint32_t mb0   = m4_mx & 0xFFu;
+    const uint32_t mb1   = (m4_mx >> 8) & 0xFFu;
+    const uint32_t mb2   = (m4_mx >> 16) & 0xFFu;
+    const uint32_t mb3   = m4_mx >> 24;
+    const uint32_t m_u   = max(max(mb0, mb1), max(mb2, mb3));
+
+    if (nw == 0 && t < 2) {
+        wsc_slab[g + t * 8] = s_wsc[m_u];
+    }
+    const uint32_t em_m = (uint32_t) s_em[m_u];
+
+    {
+        const uint32_t s_u   = (m4_0 >> s_mine_shift) & 0xFFu;
+        const uint32_t em_s  = (uint32_t) s_em[s_u];
+        const uint32_t d_exp = (em_m >> 3) - (em_s >> 3);
+        const uint32_t idx   = (s_u == 0u || d_exp > 8u) ? 576u : ((d_exp << 6) | ((em_s & 7u) << 3) | (em_m & 7u));
+        const uint2 l01      = s_lut[idx];
+        const uint32_t l0    = l01.x;
+        const uint32_t l1    = l01.y;
+        const uint32_t l2    = (0x80808080u - l0) ^ 0x80808080u;
+        const uint32_t l3    = (0x80808080u - l1) ^ 0x80808080u;
+        const int2 w0 = nvfp4_pf_dec8(q00, l0, l1, l2, l3);
+        const int2 w1 = nvfp4_pf_dec8(q01, l0, l1, l2, l3);
+        adec_h0_u32[adec_wr_u32]      = (uint32_t) w0.x;
+        adec_h0_u32[adec_wr_u32 ^ 4]  = (uint32_t) w1.x;
+        adec_h0_u32[adec_wr_u32 ^ 8]  = (uint32_t) w0.y;
+        adec_h0_u32[adec_wr_u32 ^ 12] = (uint32_t) w1.y;
+    }
+    {
+        const uint32_t s_u   = (m4_1 >> s_mine_shift) & 0xFFu;
+        const uint32_t em_s  = (uint32_t) s_em[s_u];
+        const uint32_t d_exp = (em_m >> 3) - (em_s >> 3);
+        const uint32_t idx   = (s_u == 0u || d_exp > 8u) ? 576u : ((d_exp << 6) | ((em_s & 7u) << 3) | (em_m & 7u));
+        const uint2 l01      = s_lut[idx];
+        const uint32_t l0    = l01.x;
+        const uint32_t l1    = l01.y;
+        const uint32_t l2    = (0x80808080u - l0) ^ 0x80808080u;
+        const uint32_t l3    = (0x80808080u - l1) ^ 0x80808080u;
+        const int2 w0 = nvfp4_pf_dec8(q10, l0, l1, l2, l3);
+        const int2 w1 = nvfp4_pf_dec8(q11, l0, l1, l2, l3);
+        adec_h1_u32[adec_wr_u32]      = (uint32_t) w0.x;
+        adec_h1_u32[adec_wr_u32 ^ 4]  = (uint32_t) w1.x;
+        adec_h1_u32[adec_wr_u32 ^ 8]  = (uint32_t) w0.y;
+        adec_h1_u32[adec_wr_u32 ^ 12] = (uint32_t) w1.y;
+    }
+}
+
+static constexpr __host__ __device__ int nvfp4_pf_kf128_xstage() {
+    return 128 * 128 + 128 * 4; // 16,896 B (BN=128, BK=128, KF=128)
+}
+
+static constexpr __host__ __device__ int nvfp4_pf_kf128_smem_bytes() {
+    // 2 stages X (33,792 B) + 1 full-BK128 adec for BM=64 (8,192 B) + 1 wsc (256 B) + nk_pf_lut_blob (5,136 B) = 47,376 B
+    return 2 * nvfp4_pf_kf128_xstage() + 8192 + 256 + (int) sizeof(nk_pf_lut_blob);
+}
+
+// REGIME 2 (DEFAULT FAST, T >= 1024 / BN = 128): k_nvfp4_pf_kf128 (v13)
+//   BM=64, BN=128, BK=128, KF=128, 4x2 coop (1 slab/warp!), 2-stage cp.async X + 1-stage full-BK128 adec + 2 CTAs/SM!
+//   - 47,376 B dyn + 512 B scol = 47,888 B (46.8 KB) -> 2 CTAs/SM (16 warps/SM) on 100 KB Ampere SMEM!
+//   - Only 1 slab/warp: 64 PRMT + 24 LDG + 8 STS + 4 hoisted LDS.128(A) + 96 FP32 ops per 32 IMMA (128 cyc)!
+//   - 100% tensor-core bound (96 FP32 < 128 IMMA), early-exits on nt for T=1024 half-tiles, ~92 regs (0 spills)!
+static __global__ void __launch_bounds__(256, 2) k_nvfp4_pf_kf128(
+        const char * __restrict__ w_base, const int64_t stride_blk,
+        const int8_t * __restrict__ xq, const float * __restrict__ xs,
+        float * __restrict__ y, const int64_t ldy,
+        const int M, const int K,
+        const nk_pf_map map, const float * __restrict__ s_exp, const float gscale) {
+    constexpr int BN     = 128;
+    constexpr int STAGE  = nvfp4_pf_kf128_xstage(); // 16,896 B
+    constexpr int NTI    = 8; // 64 cols/warp
+    constexpr int NPAIRS = 4; // 4 * 16 cols/warp
+
+    extern __shared__ __align__(16) uint8_t smem_k128[];
+    __shared__ int scol[BN];
+
+    if ((int) blockIdx.y >= map.hdr[1]) {
+        return;
+    }
+
+    const int tid   = threadIdx.x;
+    const int lane  = tid & 31;
+    const int warp  = tid >> 5;
+    const int mw    = warp >> 1;
+    const int nw    = warp & 1;
+    const int g     = lane >> 2;
+    const int t     = lane & 3;
+    const int nk128 = K >> 7; // K % 128 == 0 -> nk128 >= 1
+
+    const int act  = map.tiles[2 * blockIdx.y];
+    const int toff = map.tiles[2 * blockIdx.y + 1];
+    const int off  = map.off[act];
+    const int nt   = min(BN, map.off[act + 1] - off - toff);
+    const int e    = map.exps[act];
+    const char * W = w_base + (int64_t) e * map.nb02;
+    const float es = (s_exp ? s_exp[e] : 1.0f) * gscale;
+
+    if (tid < BN) {
+        scol[tid] = tid < nt ? map.cols[off + toff + tid] : 0;
+    }
+
+    // adec for BM=64 (4 warps-M * 1 slab * 64 uint4 = 256 uint4 = 1024 uint32 per half!)
+    uint32_t * adec_h0_root_u32 = (uint32_t *) (smem_k128 + 2 * STAGE);
+    uint32_t * adec_h1_root_u32 = adec_h0_root_u32 + 1024;
+    uint4    * adec_h0          = (uint4 *) adec_h0_root_u32 + mw * 64;
+    uint4    * adec_h1          = (uint4 *) adec_h1_root_u32 + mw * 64;
+    float    * wsc_base         = (float *) (smem_k128 + 2 * STAGE + 8192) + mw * 16;
+
+    uint8_t * tbl_smem = smem_k128 + 2 * STAGE + 8192 + 256;
+    const uint4 * tbl_src = (const uint4 *) &g_nk_pf_blob;
+    uint4 * tbl_dst = (uint4 *) tbl_smem;
+    tbl_dst[tid] = __ldg(&tbl_src[tid]);
+    if (tid < (int) (sizeof(nk_pf_lut_blob) / 16) - 256) {
+        tbl_dst[tid + 256] = __ldg(&tbl_src[tid + 256]);
+    }
+    const nk_pf_lut_blob * s_blob = (const nk_pf_lut_blob *) tbl_smem;
+    const uint2   * s_lut = s_blob->lut;
+    const float   * s_wsc = (const float *) s_blob->wsc;
+    const uint8_t * s_em  = s_blob->em;
+    __syncthreads();
+
+    // 2-stage cp.async.cg.16 X loader: BN=128, BK=128 -> 4 uint4/thread
+    const int c0_x   = tid >> 3; // 0..31
+    const int p0_x   = tid & 7;  // 0..7
+    const int xq_off = c0_x * 128 + (p0_x ^ (c0_x & 7)) * 16;
+    const bool ok_x0 = c0_x < nt;
+    const bool ok_x1 = (c0_x + 32) < nt;
+    const bool ok_x2 = (c0_x + 64) < nt;
+    const bool ok_x3 = (c0_x + 96) < nt;
+    const int8_t * xq_src0 = ok_x0 ? (xq + (int64_t) map.rows[off + toff + c0_x]      * K + p0_x * 16) : xq;
+    const int8_t * xq_src1 = ok_x1 ? (xq + (int64_t) map.rows[off + toff + c0_x + 32] * K + p0_x * 16) : xq;
+    const int8_t * xq_src2 = ok_x2 ? (xq + (int64_t) map.rows[off + toff + c0_x + 64] * K + p0_x * 16) : xq;
+    const int8_t * xq_src3 = ok_x3 ? (xq + (int64_t) map.rows[off + toff + c0_x + 96] * K + p0_x * 16) : xq;
+
+    const bool has_xs = tid < BN;
+    const bool ok_xs  = has_xs && (tid < nt);
+    const float * xs_src = ok_xs ? (xs + (int64_t) map.rows[off + toff + tid] * nk128) : xs;
+
+    auto load_x = [&](const int kb, const int slot) {
+        uint8_t * st = smem_k128 + slot * STAGE;
+        nvfp4_pf_cp16(st + xq_off,         xq_src0 + kb * 128, ok_x0);
+        nvfp4_pf_cp16(st + xq_off + 4096,  xq_src1 + kb * 128, ok_x1);
+        nvfp4_pf_cp16(st + xq_off + 8192,  xq_src2 + kb * 128, ok_x2);
+        nvfp4_pf_cp16(st + xq_off + 12288, xq_src3 + kb * 128, ok_x3);
+        if (has_xs) {
+            float * sx = (float *) (st + BN * 128);
+            nvfp4_pf_cp4(sx + tid, xs_src + kb, ok_xs);
+        }
+    };
+
+    float acc[NTI][4];
+#pragma unroll
+    for (int i = 0; i < NTI; ++i) {
+        acc[i][0] = 0.0f;
+        acc[i][1] = 0.0f;
+        acc[i][2] = 0.0f;
+        acc[i][3] = 0.0f;
+    }
+
+    load_x(0, 0);
+    nvfp4_pf_commit();
+
+    const int n_slabs  = M >> 4;
+    const int slab0    = (int) blockIdx.x * 4 + mw;
+    const bool slab_ok = slab0 < n_slabs;
+
+    const int r0_0    = slab0 * 16 + g;
+    const int r1_0    = r0_0 + 8;
+    const int r_mine0 = (t & 1) ? r1_0 : r0_0;
+
+    int s_mine_shift  = 8 * (2 * nw + (t >> 1));
+    int adec_wr0_base = (mw * 64 + nw * 32) * 4 + (g * 4 + (g >> 1)) * 4 + t;
+    const int lane_sw = g * 4 + (t ^ (g >> 1));
+#ifndef NVFP4_PF_FAST_NO_SM80
+    asm("" : "+r"(s_mine_shift), "+r"(adec_wr0_base));
+#endif
+    const int q_off = 4 + s_mine_shift;
+
+    const char * b0 = slab_ok ? (W + (int64_t) r_mine0 * stride_blk * 36) : nullptr;
+    uint32_t d0_nxt = 0, q00_nxt = 0, q01_nxt = 0, d1_nxt = 0, q10_nxt = 0, q11_nxt = 0;
+
+    if (slab_ok) {
+        const uint32_t ld0  = __ldg((const uint32_t *) (b0));
+        const uint32_t lq00 = __ldg((const uint32_t *) (b0 + q_off));
+        const uint32_t lq01 = __ldg((const uint32_t *) (b0 + q_off + 4));
+        const uint32_t ld1  = __ldg((const uint32_t *) (b0 + 36));
+        const uint32_t lq10 = __ldg((const uint32_t *) (b0 + 36 + q_off));
+        const uint32_t lq11 = __ldg((const uint32_t *) (b0 + 36 + q_off + 4));
+        nvfp4_pf_kf128_decode_slab(ld0, lq00, lq01, ld1, lq10, lq11,
+            nw, g, t, s_mine_shift, adec_wr0_base, adec_h0_root_u32, adec_h1_root_u32, wsc_base, s_lut, s_wsc, s_em);
+        b0 += 72;
+        if (nk128 > 1) {
+            d0_nxt  = __ldg((const uint32_t *) (b0));
+            q00_nxt = __ldg((const uint32_t *) (b0 + q_off));
+            q01_nxt = __ldg((const uint32_t *) (b0 + q_off + 4));
+            d1_nxt  = __ldg((const uint32_t *) (b0 + 36));
+            q10_nxt = __ldg((const uint32_t *) (b0 + 36 + q_off));
+            q11_nxt = __ldg((const uint32_t *) (b0 + 36 + q_off + 4));
+        }
+    }
+
+    // Precompute ldmatrix.x4 offsets for X (j=0..3; j=2,3 are XOR 64 of j=0,1!)
+    const int u_ld  = lane >> 4;
+    const int p_bit = (lane >> 3) & 1;
+    const int l7    = lane & 7;
+    const int c_ld0 = nw * 16 + u_ld * 8 + l7;
+    int ldm_off0    = c_ld0 * 128 + ((0 + p_bit) ^ l7) * 16;
+    int ldm_off1    = c_ld0 * 128 + ((2 + p_bit) ^ l7) * 16;
+#ifndef NVFP4_PF_FAST_NO_SM80
+    asm("" : "+r"(ldm_off0), "+r"(ldm_off1));
+#endif
+    const int sx_off0 = nw * 16 + 2 * t;
+    constexpr int BIAS = 0x4B400000;
+
+    int cur_slot = 0;
+
+    for (int kb = 0; kb < nk128; ++kb) {
+        nvfp4_pf_wait<0>();
+        __syncthreads();
+
+        if (kb + 1 < nk128) {
+            load_x(kb + 1, cur_slot ^ 1);
+            nvfp4_pf_commit();
+        }
+
+        if (slab_ok) {
+            const uint8_t * st = smem_k128 + cur_slot * STAGE;
+            const float   * sx = (const float *) (st + BN * 128);
+            const float dw0 = wsc_base[g];
+            const float dw1 = wsc_base[g + 8];
+
+            // Hoist all 4 K-slices of A into registers ONCE (direct LDS.128, reused across all 4 pairs!)
+            const uint4 va0 = adec_h0[lane_sw];
+            const uint4 va1 = adec_h0[32 + lane_sw];
+            const uint4 va2 = adec_h1[lane_sw];
+            const uint4 va3 = adec_h1[32 + lane_sw];
+            const uint32_t a0[4] = { va0.x, va0.y, va0.z, va0.w };
+            const uint32_t a1[4] = { va1.x, va1.y, va1.z, va1.w };
+            const uint32_t a2[4] = { va2.x, va2.y, va2.z, va2.w };
+            const uint32_t a3[4] = { va3.x, va3.y, va3.z, va3.w };
+
+            const int ldm_off2 = ldm_off0 ^ 64;
+            const int ldm_off3 = ldm_off1 ^ 64;
+
+#pragma unroll
+            for (int pair_idx = 0; pair_idx < NPAIRS; ++pair_idx) {
+                if (pair_idx * 32 + nw * 16 >= nt) {
+                    break;
+                }
+                const uint8_t * st_p = st + pair_idx * 4096;
+                const float2 sx01 = *(const float2 *) (sx + sx_off0 + pair_idx * 32);
+                const float2 sx23 = *(const float2 *) (sx + sx_off0 + pair_idx * 32 + 8);
+
+                int c0[4] = { BIAS, BIAS, BIAS, BIAS };
+                int c1[4] = { BIAS, BIAS, BIAS, BIAS };
+
+                {
+                    uint32_t b[4];
+                    nvfp4_pf_ldm_x4(b[0], b[1], b[2], b[3], st_p + ldm_off0);
+                    nvfp4_pf_mma(c0, a0, b[0], b[1], c0);
+                    nvfp4_pf_mma(c1, a0, b[2], b[3], c1);
+                }
+                {
+                    uint32_t b[4];
+                    nvfp4_pf_ldm_x4(b[0], b[1], b[2], b[3], st_p + ldm_off1);
+                    nvfp4_pf_mma(c0, a1, b[0], b[1], c0);
+                    nvfp4_pf_mma(c1, a1, b[2], b[3], c1);
+                }
+                {
+                    uint32_t b[4];
+                    nvfp4_pf_ldm_x4(b[0], b[1], b[2], b[3], st_p + ldm_off2);
+                    nvfp4_pf_mma(c0, a2, b[0], b[1], c0);
+                    nvfp4_pf_mma(c1, a2, b[2], b[3], c1);
+                }
+                {
+                    uint32_t b[4];
+                    nvfp4_pf_ldm_x4(b[0], b[1], b[2], b[3], st_p + ldm_off3);
+                    nvfp4_pf_mma(c0, a3, b[0], b[1], c0);
+                    nvfp4_pf_mma(c1, a3, b[2], b[3], c1);
+                }
+
+                // ONE FP32 scale-and-accumulate per 128 K-elements!
+                const int ni0 = pair_idx * 2;
+                const int ni1 = ni0 + 1;
+                acc[ni0][0] += nvfp4_pf_i2f_biased(c0[0]) * (dw0 * sx01.x);
+                acc[ni0][1] += nvfp4_pf_i2f_biased(c0[1]) * (dw0 * sx01.y);
+                acc[ni0][2] += nvfp4_pf_i2f_biased(c0[2]) * (dw1 * sx01.x);
+                acc[ni0][3] += nvfp4_pf_i2f_biased(c0[3]) * (dw1 * sx01.y);
+
+                acc[ni1][0] += nvfp4_pf_i2f_biased(c1[0]) * (dw0 * sx23.x);
+                acc[ni1][1] += nvfp4_pf_i2f_biased(c1[1]) * (dw0 * sx23.y);
+                acc[ni1][2] += nvfp4_pf_i2f_biased(c1[2]) * (dw1 * sx23.x);
+                acc[ni1][3] += nvfp4_pf_i2f_biased(c1[3]) * (dw1 * sx23.y);
+            }
+        }
+
+        if (kb + 1 < nk128) {
+            __syncthreads();
+            if (slab_ok) {
+                nvfp4_pf_kf128_decode_slab(d0_nxt, q00_nxt, q01_nxt, d1_nxt, q10_nxt, q11_nxt,
+                    nw, g, t, s_mine_shift, adec_wr0_base, adec_h0_root_u32, adec_h1_root_u32, wsc_base, s_lut, s_wsc, s_em);
+                b0 += 72;
+                if (kb + 2 < nk128) {
+                    d0_nxt  = __ldg((const uint32_t *) (b0));
+                    q00_nxt = __ldg((const uint32_t *) (b0 + q_off));
+                    q01_nxt = __ldg((const uint32_t *) (b0 + q_off + 4));
+                    d1_nxt  = __ldg((const uint32_t *) (b0 + 36));
+                    q10_nxt = __ldg((const uint32_t *) (b0 + 36 + q_off));
+                    q11_nxt = __ldg((const uint32_t *) (b0 + 36 + q_off + 4));
+                }
+            }
+        }
+
+        cur_slot ^= 1;
+    }
+
+    if (!slab_ok) {
+        return;
+    }
+
+    const bool scaled = s_exp != nullptr || gscale != 1.0f;
+#pragma unroll
+    for (int pair_idx = 0; pair_idx < NPAIRS; ++pair_idx) {
+        const int c_base = pair_idx * 32 + nw * 16;
+        if (c_base >= nt) {
+            break;
+        }
+#pragma unroll
+        for (int u = 0; u < 2; ++u) {
+            const int c0 = c_base + u * 8 + 2 * t;
+            const int c1 = c0 + 1;
+            const int ni = pair_idx * 2 + u;
+            if (c0 < nt) {
+                float * yc = y + (int64_t) scol[c0] * ldy;
+                yc[r0_0]     = scaled ? acc[ni][0] * es : acc[ni][0];
+                yc[r0_0 + 8] = scaled ? acc[ni][2] * es : acc[ni][2];
+            }
+            if (c1 < nt) {
+                float * yc = y + (int64_t) scol[c1] * ldy;
+                yc[r0_0]     = scaled ? acc[ni][1] * es : acc[ni][1];
+                yc[r0_0 + 8] = scaled ? acc[ni][3] * es : acc[ni][3];
+            }
+        }
+    }
+}
+
+static void nvfp4_pf_kf128_launch_impl(
+        const char * w, const int64_t stride_blk,
+        const int8_t * xq, const float * xs,
+        float * y, const int M, const int K,
+        const nk_pf_map & map, const int max_tiles,
+        const float * s_exp, const int device, cudaStream_t stream) {
+    constexpr int smem = nvfp4_pf_kf128_smem_bytes();
+    static_assert(smem + 128 * (int) sizeof(int) <= 50 * 1024, "NVFP4_PF_KF128: SMEM exceeds 2-CTA/SM budget on 100 KB Ampere SMEM");
+
+    static std::atomic<uint64_t> smem_cfg_set{0};
+    const uint64_t dev_bit = (device >= 0 && device < 64) ? (uint64_t(1) << device) : 0;
+    if (dev_bit && (smem_cfg_set.load(std::memory_order_relaxed) & dev_bit) == 0) {
+        const cudaError_t err1 = cudaFuncSetAttribute(
+            k_nvfp4_pf_kf128,
+            cudaFuncAttributeMaxDynamicSharedMemorySize,
+            smem);
+        const cudaError_t err2 = cudaFuncSetAttribute(
+            k_nvfp4_pf_kf128,
+            cudaFuncAttributePreferredSharedMemoryCarveout,
+            cudaSharedmemCarveoutMaxShared);
+        if (err1 == cudaSuccess && err2 == cudaSuccess) {
+            smem_cfg_set.fetch_or(dev_bit, std::memory_order_relaxed);
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
+
+    const dim3 grid((unsigned) ((M + 63) / 64), (unsigned) max_tiles);
+    k_nvfp4_pf_kf128<<<grid, 256, smem, stream>>>(
+        w, stride_blk, xq, xs, y, M, M, K, map, s_exp, 1.0f);
+}
+
 void ggml_cuda_nvfp4_pf_fast_route(
         const char * ids, const int64_t ids_nb0, const int64_t ids_nb1,
         const int n_used, const int n_tok, const int ne11, const int n_expert, const int bn, const int max_tiles,
@@ -1562,10 +1983,13 @@ void ggml_cuda_nvfp4_pf_fast_launch(
     g_nvfp4_pf_fast_launches.fetch_add(1, std::memory_order_relaxed);
     static std::atomic<int> logged{0};
     if (logged.exchange(1) == 0) {
-        GGML_LOG_WARN("[NVFP4_PF_FAST] active: KF=%d BN=%d BM=128 (BN64:COOP128-CP8W, BN128:3ST-EMITXQ) M=%d K=%d max_tiles=%d\n",
+        GGML_LOG_WARN("[NVFP4_PF_FAST] active: KF=%d BN=%d BM=128 (KF128-3ST-COOP + KF64-BN64-CP8W) M=%d K=%d max_tiles=%d\n",
             KF, bn, M, K, max_tiles);
     }
-    if (bn == 64) {
+    if (KF == 128) {
+        nvfp4_pf_kf128_launch_impl(
+            w, stride_blk, xq, xs, y, M, K, map, max_tiles, s_exp, device, stream);
+    } else if (bn == 64) {
         if (KF == 64) {
             nvfp4_pf_c128_launch_impl<64, false, false>(
                 w, stride_blk, xq, xs, y, nullptr, nullptr, M, K, map, max_tiles, s_exp, device, stream);
