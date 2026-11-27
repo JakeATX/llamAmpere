@@ -188,11 +188,15 @@ static inline float common_lattice_top_prob(const float * scores, int32_t k, flo
 
 // walk lattice rows 1..n_pos (row i at lattice + i * stride). Appends the drafted tokens to `out`; when sampling, one
 // q row per drafted token to *q_out; when planning, the drafted tokens' probabilities to *conf_out.
+// TREESRC (cand_out != nullptr): one candidate row per drafted token, the position's k candidates with
+// softmax(scores / temp) given the drafted predecessor (the q row when sampling). It reads the lattice only and
+// draws nothing, so the walk, q_out, conf_out and the rng stream are the same with and without it.
 static inline void common_lattice_walk(const float * lattice, size_t stride, int32_t n_pos,
         const common_lattice_walk_params & wp, std::mt19937 * rng,
         std::vector<llama_token> & out,
         std::vector<std::vector<llama_token_data>> * q_out,
-        std::vector<float> * conf_out) {
+        std::vector<float> * conf_out,
+        std::vector<std::vector<llama_token_data>> * cand_out = nullptr) {
     const int32_t top_k = wp.top_k;
     const float   temp  = wp.temp;
     const bool    plan  = wp.cost != nullptr;
@@ -228,7 +232,7 @@ static inline void common_lattice_walk(const float * lattice, size_t stride, int
         }
 
         predecessor = (int32_t) std::distance(scores, std::max_element(scores, scores + top_k));
-        if (wp.p_min > 0.0f || wp.sample || plan) {
+        if (wp.p_min > 0.0f || wp.sample || plan || cand_out) {
             // softmax(scores / temp) at the argmax, i.e. 1 / sum(exp((s_k - s_max) / temp))
             probs.resize(top_k);
             float sum = 0.0f;
@@ -267,6 +271,13 @@ static inline void common_lattice_walk(const float * lattice, size_t stride, int
                 for (int32_t k = 0; k < top_k; ++k) {
                     q.push_back({ (llama_token) row[k], scores[k], probs[k] });
                 }
+            }
+        }
+        if (cand_out) {
+            auto & c = cand_out->emplace_back();
+            c.reserve(top_k);
+            for (int32_t k = 0; k < top_k; ++k) {
+                c.push_back({ (llama_token) row[k], scores[k], probs[k] });
             }
         }
         if (plan) {

@@ -1150,6 +1150,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     // UZU-1T (LLAMA_SPEC_TREE): candidates of every walked slot of the last draft, per seq; greedy requests then take
     // the sampled layout with zero noise (the same argmax walk) so the K candidates reach the host
     std::vector<common_spec_tree_marg> tree_margs;
+    // TREESRC (LLAMA_SPEC_TREE_DSPINE=1, with LLAMA_SPEC_TREE): the DSpine (DFlash2) lattice walk fills tree_margs too,
+    // each drafted position's k lattice candidates given the drafted predecessor; off = no candidates, chains only
+    bool tree_dspine = false;
     // INKDEPTH: per-round kept depth from the sampled walk (speculative-inkdepth.h); idp_legacy = the fixed depth it
     // replaces, used when several sequences draft in one round or the walk is not sampled
     std::unique_ptr<common_inkdepth> idp;
@@ -1213,6 +1216,11 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         is_dflash2     = selector_top_k > 0;
         dflash2_rng.resize(n_seq);
         dflash2_seed.assign(n_seq, -1);
+        if (const char * env = getenv("LLAMA_SPEC_TREE_DSPINE"); is_dflash2 && env && atoi(env) != 0 && common_spec_tree_paths() > 0) {
+            tree_dspine = true;
+            tree_margs.resize(n_seq);
+            LOG_INF("%s: TREESRC: DSpine lattice candidates (top-k %d) feed the tree verify\n", __func__, selector_top_k);
+        }
         if (const char * env = getenv("LLAMA_SPEC_LATTICE_PLAN"); is_dflash2 && env && atoi(env) != 0) {
             lattice_plan = true;
             lattice_cost = common_lattice_cost::defaults();
@@ -2352,14 +2360,25 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     lattice_conf[seq_id].clear();
                 }
 
+                common_spec_tree_marg * tm = is_dflash2 && tree_dspine && seq_id < (llama_seq_id) tree_margs.size() ?
+                        &tree_margs[seq_id] : nullptr;
+                if (tm) {
+                    tm->cand.clear();
+                    tm->chain.clear();
+                }
+                const size_t n_res0 = result.size();
                 common_lattice_walk(lattice + (size_t) beg * n_embd_dec, (size_t) n_embd_dec, n_pos, wp,
                         sample ? &dflash2_rng[seq_id] : nullptr, result,
-                        sample ? dp.result_q : nullptr, plan ? &lattice_conf[seq_id] : nullptr);
+                        sample ? dp.result_q : nullptr, plan ? &lattice_conf[seq_id] : nullptr, tm ? &tm->cand : nullptr);
 
                 // a sampled draft must not be dropped because of its own tokens: the p_min stop at position i depends on
                 // the token drawn at i - 1, so discarding a short draft would bias the output (exact only when greedy)
                 if (!sample && result.size() < (size_t) params.n_min) {
                     result.clear();
+                }
+                if (tm) {
+                    // the candidates hold the drafted tokens only when the walk appended to an empty draft
+                    tm->chain = n_res0 == 0 && tm->cand.size() == result.size() ? result : llama_tokens();
                 }
                 if (plan) {
                     lattice_conf[seq_id].resize(result.size());
