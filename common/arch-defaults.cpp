@@ -85,7 +85,9 @@ static const char * k_arch_defaults_json = R"ARCHJSON(
       "watch": [
         {"env": "LLAMA_DSPARK_DRAFT_SJKVARN", "why": "measured slower (-3.0% at 100K): keep off"},
         {"env": "LLAMA_HEAD2",                "why": "SURGE-HEAD: not a speedup on Inkling: keep off"},
-        {"env": "LLAMA_ELASTIC_KV",           "why": "SURGE-cache: elastic KV, gate pending"}
+        {"env": "LLAMA_ELASTIC_KV",           "why": "SURGE-cache: elastic KV, gate pending"},
+        {"env": "LLAMA_MOE_KVTAIL",           "why": "ING-S1: expert slots give pages back to the KV tail (needs LLAMA_ELASTIC_KV=1), gate pending"},
+        {"env": "LLAMA_MOE_KVTAIL_D2D",       "why": "ING-S1: tail give-back moves hot experts on the device, gate pending"}
       ],
       "best": {
         "24g":   {"preset": "24ink", "args": "", "env": "", "file": "NQ",

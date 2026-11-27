@@ -6859,6 +6859,13 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
             LLAMA_LOG_ERROR("%s: [INKSTREAM] no VRAM to refill the MoE cache; decode runs its experts on the host until it fits\n", __func__);
             return true;
         }
+        // fork (ING-S1, LLAMA_MOE_KVTAIL=1, off by default): with elastic KV the grown part of the cache sits on VRAM the
+        // KV takes back as the context fills. Its slots become tail slots: the KV then gets them back slot by slot
+        // (elastic_kv_make_room) instead of through a rebuild of the whole cache. Armed before the reserve below, so every
+        // graph built from here keeps to the slots that survive a give-back. False (and nothing changes) with the flag unset.
+        if (grown && elastic_kv && elastic_kv->elastic_on()) {
+            moe_cache->kvtail_arm(ink_loan_boot);
+        }
         // the reserve above ran without the cache (its expert ops on the host): reserve again with it
         sched_need_reserve = true;
         if (grown) {

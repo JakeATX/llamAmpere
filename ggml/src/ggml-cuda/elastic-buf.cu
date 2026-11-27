@@ -66,7 +66,20 @@ static void elastic_unmap_page(ggml_cuda_elastic * e, size_t i) {
     e->n_mapped--;
 }
 
+// fork (ING-S1): the ranges the next create on this thread maps instead of the whole buffer
+static thread_local bool                t_first_set = false;
+static thread_local std::vector<size_t> t_first_off;
+static thread_local std::vector<size_t> t_first_len;
+
+void ggml_cuda_elastic_first_ranges(const size_t * off, const size_t * len, int n) {
+    t_first_set = n >= 0;
+    t_first_off.assign(off, off + (n > 0 ? n : 0));
+    t_first_len.assign(len, len + (n > 0 ? n : 0));
+}
+
 ggml_cuda_elastic * ggml_cuda_elastic_create(int device, int physical_device, size_t size, void ** base) {
+    const bool first = t_first_set;
+    t_first_set = false;
     CUmemAllocationProp prop = {};
     prop.type          = CU_MEM_ALLOCATION_TYPE_PINNED;
     prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
@@ -86,7 +99,10 @@ ggml_cuda_elastic * ggml_cuda_elastic_create(int device, int physical_device, si
     }
     e->mapped.assign(e->size/page, 0);
     ggml_cuda_set_device(device);
-    if (!elastic_map_run(e, 0, e->mapped.size())) {
+    // fork (ING-S1): a pending first-ranges request maps only those pages (a failed map leaves none mapped)
+    const bool ok = first ? ggml_cuda_elastic_set_ranges(e, t_first_off.data(), t_first_len.data(), (int) t_first_off.size()) :
+                            elastic_map_run(e, 0, e->mapped.size());
+    if (!ok) {
         ggml_cuda_elastic_destroy(e);
         return nullptr;
     }
@@ -199,6 +215,7 @@ size_t ggml_cuda_elastic_page(const ggml_cuda_elastic * e) {
 struct ggml_cuda_elastic {};
 
 ggml_cuda_elastic * ggml_cuda_elastic_create(int, int, size_t, void **) { return nullptr; }
+void   ggml_cuda_elastic_first_ranges(const size_t *, const size_t *, int) {}
 void   ggml_cuda_elastic_destroy(ggml_cuda_elastic *) {}
 void   ggml_cuda_elastic_clear(ggml_cuda_elastic *, uint8_t) {}
 bool   ggml_cuda_elastic_set_ranges(ggml_cuda_elastic *, const size_t *, const size_t *, int) { return false; }
