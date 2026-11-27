@@ -19894,6 +19894,16 @@ static void add_ink200_cases(std::vector<std::unique_ptr<test_case>> & cases) {
             cases.emplace_back(new test_mul_mat_id_ai4(t, 4, 3, false, 2304, n, 1152, true));
         }
     }
+    // Width edges of the default 9..32 token expert range (ampere_mmv ID, token tiles 16 and 32): 9, 17 and 32 run it,
+    // 33 is the first width back on the grouped table path (8 and 16 are covered above). Skipped ids only inside the range.
+    for (int n : {9, 17, 32, 33}) {
+        cases.emplace_back(new test_mul_mat_id_ai4(t, 128, 8, true,  2304, n, 2304));
+        cases.emplace_back(new test_mul_mat_id_ai4(t, 128, 8, false, 2304, n, 1152));
+        cases.emplace_back(new test_mul_mat_id_ai4(t, 4, 3, false, 2304, n, 1152, true));
+        if (n <= 32) {
+            cases.emplace_back(new test_mul_mat_id_ai4(t, 128, 8, false, 2304, n, 1152, false, false, 1));
+        }
+    }
     // [TURBO-IDS] AIT3_U (S34d experts) at the same expert shapes, decode / verify N 1-8, plain, skipped ids and repeats;
     // run unset and with GGML_CUDA_AI4_TURBO_IDS=8 (pin GGML_CUDA_AI23_FAST=1 GGML_CUDA_AI23_ID_REF=0 so AIT3_U cannot take
     // the reference path; the INFO line "direct-ids turbo expert matvec on" prints once per type when the kernel runs)
