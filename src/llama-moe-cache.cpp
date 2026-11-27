@@ -1603,6 +1603,39 @@ struct llama_moe_cache::impl {
         return it != bindings.end() ? it->second.cached : nullptr;
     }
 
+    // fork (GS12 cached-gap row): the run copy_experts would copy, without copying (no stats)
+    int64_t peek_experts(ggml_backend_t backend, const ggml_tensor * w, int64_t e, int64_t last) {
+        if (is_suspended) {
+            return 0;
+        }
+        nowait_drain();
+        if (prefetch) {
+            prefetch->wait();
+        }
+        const auto it = bindings.find(w);
+        if (it == bindings.end()) {
+            return 0;
+        }
+        const binding & b = it->second;
+        const group & g = groups[layers[b.il].ig];
+        if (backend != devices[g.id].backend) {
+            return 0;
+        }
+        std::unique_lock<std::mutex> og_lock;
+        if (og) {
+            og_lock = std::unique_lock<std::mutex>(og->mu);
+        }
+        const int32_t * slots = g.lru.slot_map[b.il];
+        if (slots == nullptr || slots[e] >= g.n_slots) {
+            return 0;
+        }
+        int64_t n = 1;
+        while (e + n <= last && slots[e + n] < g.n_slots && slots[e + n] == slots[e] + n) {
+            n++;
+        }
+        return n;
+    }
+
     int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last) {
         if (is_suspended) {
             return 0;
@@ -3280,6 +3313,10 @@ bool llama_moe_cache::copy(ggml_backend_t backend, const ggml_tensor * src, ggml
 
 int64_t llama_moe_cache::copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last) {
     return pimpl->copy_experts(backend, w, dst, e, last);
+}
+
+int64_t llama_moe_cache::peek_experts(ggml_backend_t backend, const ggml_tensor * w, int64_t e, int64_t last) {
+    return pimpl->peek_experts(backend, w, e, last);
 }
 
 size_t llama_moe_cache::suspend() {
