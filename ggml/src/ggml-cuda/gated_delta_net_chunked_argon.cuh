@@ -334,7 +334,7 @@ gdn_tc_prepare_kernel(
 #endif
 }
 
-template <bool keep_rs_t, bool emit_ingredients_t, typename state_t, int prec_t>
+template <bool keep_rs_t, bool emit_ingredients_t, typename state_t, int prec_t, bool record_ingr_t = true>
 __global__ void __launch_bounds__(WARP_SIZE * GDNA_WARPS, 3)
 gdn_tc_carry_kernel(
         const float * __restrict__ q,
@@ -415,6 +415,9 @@ gdn_tc_carry_kernel(
     const int64_t state_out_e     = emit_ingredients_t
         ? (sequence * H + h_idx) * (int64_t) ingr_w
         : (sequence * H + h_idx) * (GDNA_S_V * GDNA_S_V);
+    if constexpr (emit_ingredients_t && !record_ingr_t) {
+        GGML_UNUSED_VARS(state_out_e, state_slot_stride, ingr_w);
+    }
     float * const state_f = (float *) state;
 
     const float * s_in = curr_state + (state_src.rows != nullptr
@@ -974,37 +977,39 @@ gdn_tc_carry_kernel(
             }
 
             if constexpr (keep_rs_t) {
-                const int target_slot = emit_ingredients_t ? ((int) t - ((int) n_tokens - K)) : ((int) n_tokens - 1 - (int) t);
-                if (target_slot >= 0 && target_slot < K) {
-                    if constexpr (emit_ingredients_t) {
-                        float * ingr_slot = state_f + state_out_e + (int64_t) target_slot * state_slot_stride;
-                        const bool compact = ingr_w != 4 * GDNA_S_V;
-                        if (col_grp == 0) {
-                            ingr_slot[tid] = smem_k_tail[tid];
-                            if (!compact) {
-                                ingr_slot[2 * GDNA_S_V + tid] = g_raw_t;
-                                ingr_slot[3 * GDNA_S_V + tid] = beta_t;
-                            } else if (tid == 0) {
-                                ingr_slot[2 * GDNA_S_V]     = g_raw_t;
-                                ingr_slot[2 * GDNA_S_V + 1] = beta_t;
+                if constexpr (!emit_ingredients_t || record_ingr_t) {
+                    const int target_slot = emit_ingredients_t ? ((int) t - ((int) n_tokens - K)) : ((int) n_tokens - 1 - (int) t);
+                    if (target_slot >= 0 && target_slot < K) {
+                        if constexpr (emit_ingredients_t) {
+                            float * ingr_slot = state_f + state_out_e + (int64_t) target_slot * state_slot_stride;
+                            const bool compact = ingr_w != 4 * GDNA_S_V;
+                            if (col_grp == 0) {
+                                ingr_slot[tid] = smem_k_tail[tid];
+                                if (!compact) {
+                                    ingr_slot[2 * GDNA_S_V + tid] = g_raw_t;
+                                    ingr_slot[3 * GDNA_S_V + tid] = beta_t;
+                                } else if (tid == 0) {
+                                    ingr_slot[2 * GDNA_S_V]     = g_raw_t;
+                                    ingr_slot[2 * GDNA_S_V + 1] = beta_t;
+                                }
                             }
-                        }
-                        if (g_lane == 0) {
-                            ingr_slot[GDNA_S_V + col0 + 0] = v_pair.x;
-                            ingr_slot[GDNA_S_V + col0 + 1] = v_pair.y;
-                        }
-                    } else {
-                        const int64_t snap_e = slot_rows == nullptr
-                            ? state_out_e + (int64_t) target_slot * state_slot_stride
-                            : (int64_t) slot_rows[target_slot * n_seqs + sequence] * (H * GDNA_S_V * GDNA_S_V) + h_idx * (GDNA_S_V * GDNA_S_V);
+                            if (g_lane == 0) {
+                                ingr_slot[GDNA_S_V + col0 + 0] = v_pair.x;
+                                ingr_slot[GDNA_S_V + col0 + 1] = v_pair.y;
+                            }
+                        } else {
+                            const int64_t snap_e = slot_rows == nullptr
+                                ? state_out_e + (int64_t) target_slot * state_slot_stride
+                                : (int64_t) slot_rows[target_slot * n_seqs + sequence] * (H * GDNA_S_V * GDNA_S_V) + h_idx * (GDNA_S_V * GDNA_S_V);
 #pragma unroll
-                        for (int kd = 0; kd < 8; ++kd) {
-                            const int d0 = kd * 16 + g_lane;
-                            const int d1 = d0 + 8;
-                            gdn_store_state<state_t, WARP_SIZE>(state, snap_e + (col0 + 0) * GDNA_S_V + d0, s_frag[kd].x[0]);
-                            gdn_store_state<state_t, WARP_SIZE>(state, snap_e + (col0 + 1) * GDNA_S_V + d0, s_frag[kd].x[1]);
-                            gdn_store_state<state_t, WARP_SIZE>(state, snap_e + (col0 + 0) * GDNA_S_V + d1, s_frag[kd].x[2]);
-                            gdn_store_state<state_t, WARP_SIZE>(state, snap_e + (col0 + 1) * GDNA_S_V + d1, s_frag[kd].x[3]);
+                            for (int kd = 0; kd < 8; ++kd) {
+                                const int d0 = kd * 16 + g_lane;
+                                const int d1 = d0 + 8;
+                                gdn_store_state<state_t, WARP_SIZE>(state, snap_e + (col0 + 0) * GDNA_S_V + d0, s_frag[kd].x[0]);
+                                gdn_store_state<state_t, WARP_SIZE>(state, snap_e + (col0 + 1) * GDNA_S_V + d0, s_frag[kd].x[1]);
+                                gdn_store_state<state_t, WARP_SIZE>(state, snap_e + (col0 + 0) * GDNA_S_V + d1, s_frag[kd].x[2]);
+                                gdn_store_state<state_t, WARP_SIZE>(state, snap_e + (col0 + 1) * GDNA_S_V + d1, s_frag[kd].x[3]);
+                            }
                         }
                     }
                 }
@@ -1101,7 +1106,7 @@ static int ggml_cuda_gdn_chunked_prec() {
     return prec;
 }
 
-template <bool keep_rs_t, bool emit_ingredients_t, typename state_t, int prec_t>
+template <bool keep_rs_t, bool emit_ingredients_t, typename state_t, int prec_t, bool record_ingr_t = true>
 static void launch_gdn_chunked_prec(
         ggml_cuda_pool & pool, const dim3 & prep_grid, const dim3 & carry_grid, const dim3 & block_dims,
         const float * q_d, const float * k_d, const float * v_d,
@@ -1119,7 +1124,7 @@ static void launch_gdn_chunked_prec(
     ggml_cuda_kernel_launch(gdn_tc_prepare_kernel<prec_t>, prep_params,
         q_d, k_d, prep, lo_buf.get(), n_full_chunks, neqk1, sq1, sq2, sq3, rq3_magic);
     const ggml_cuda_kernel_launch_params carry_params = ggml_cuda_kernel_launch_params(carry_grid, block_dims, 0, stream);
-    ggml_cuda_kernel_launch(gdn_tc_carry_kernel<keep_rs_t, emit_ingredients_t, state_t, prec_t>, carry_params,
+    ggml_cuda_kernel_launch(gdn_tc_carry_kernel<keep_rs_t, emit_ingredients_t, state_t, prec_t, record_ingr_t>, carry_params,
         q_d, k_d, v_d, g_d, b_d, s_d, prep, (const half2 *) lo_buf.get(), dst_d, state_d,
         H, n_tokens, n_full_chunks, n_seqs, neqk1,
         sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3,
@@ -1127,7 +1132,7 @@ static void launch_gdn_chunked_prec(
         ggml_cuda_gdn_chunked_pipe());
 }
 
-template <bool keep_rs_t, bool emit_ingredients_t, typename state_t>
+template <bool keep_rs_t, bool emit_ingredients_t, typename state_t, bool record_ingr_t = true>
 static bool launch_gated_delta_net_chunked_tc(
         ggml_cuda_pool & pool,
         const float * q_d, const float * k_d, const float * v_d,
@@ -1181,7 +1186,7 @@ static bool launch_gated_delta_net_chunked_tc(
     const dim3 block_dims(WARP_SIZE, GDNA_WARPS, 1);
     const dim3 carry_grid(H, n_seqs, GDNA_S_V / GDNA_COLS_PER_BLOCK);
 
-#define GDNA_CHUNKED_LAUNCH(P_) launch_gdn_chunked_prec<keep_rs_t, emit_ingredients_t, state_t, P_>( \
+#define GDNA_CHUNKED_LAUNCH(P_) launch_gdn_chunked_prec<keep_rs_t, emit_ingredients_t, state_t, P_, record_ingr_t>( \
         pool, prep_grid, carry_grid, block_dims, q_d, k_d, v_d, g_d, b_d, s_d, prep_buf.get(), n_prep, dst_d, state_d, \
         H, n_tokens, n_full_chunks, n_seqs, neqk1, sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, \
         neqk1_magic, rq3_magic, scale, state_slot_stride, K, slot_rows, ingr_w, ingr_region, state_src, stream)
