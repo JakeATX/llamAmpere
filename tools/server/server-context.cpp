@@ -2862,8 +2862,12 @@ private:
             // turns copy-first on by default (span cap LLAMA_RTB_COPYCTL_CAP, 32) where auto would leave it off
             const int32_t first_def = server_rtb_copyctl(params)
                     ? rtb::copyctl_cap(common_speculative_copy_params::FIRST_MAX) : 0;
+            // LLAMA_RTB_COPYCTL_DFLASH=1 (COPYFIX item 2, default off): the controller default also serves a DFlash
+            // drafter with one slot (its n_rs_seq raise is budgeted in common_init, LLAMA_RTB_COPYCTL_RSBUDGET)
+            const bool dflash_ctl = first_def > 0 && rtb::env_on("LLAMA_RTB_COPYCTL_DFLASH") && params.speculative.has_dft() &&
+                    std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) != types.end();
             params.speculative.copy_first = common_speculative_copy_params::resolve_first(
-                    params.speculative.copy_first, dspark && params.n_parallel == 1, first_def);
+                    params.speculative.copy_first, (dspark || dflash_ctl) && params.n_parallel == 1, first_def);
             // INKCOPY gate (HOME 3090 Ti, 4/4, DSpark d4): edit/quote tasks +33% but normal chat not faster (3K +0.2%,
             // 100K -2.4% over 6 seeds), so auto stays off; opt in with --spec-copy-first 32 or LLAMA_SPEC_COPY_FIRST=32
             // an explicit N needs a drafter a span can stand in for, else it would only raise n_rs_seq / outputs

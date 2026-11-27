@@ -1375,7 +1375,11 @@ static void common_moe_cache_auto_reserve_set(const std::string & mib) {
     common_set_env("LLAMA_MOE_CACHE_AUTO_RESERVE_MIB", mib);
 }
 
-void common_fit_apply(common_params & params, llama_model_params & mparams, llama_context_params & cparams, bool * verify_compact_fit_safe) {
+void common_fit_apply(common_params & params, llama_model_params & mparams, llama_context_params & cparams, bool * verify_compact_fit_safe,
+        size_t * verified_free_min_out) {
+    if (verified_free_min_out != nullptr) {
+        *verified_free_min_out = 0; // 0 = the fit did not verify a margin (no headroom known)
+    }
     bool verify_compact_fit_safe_local = false;
     if (verify_compact_fit_safe == nullptr) {
         verify_compact_fit_safe = &verify_compact_fit_safe_local;
@@ -1525,6 +1529,12 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         }
         *verify_compact_fit_safe = common_fit_verify_compact_margins(fit_margins_verified, fit_targets,
             vram_floor, params.card_preset_fit_target, verified_free_min);
+        if (verified_free_min_out != nullptr && fit_status == COMMON_PARAMS_FIT_STATUS_SUCCESS && fit_margins_verified) {
+            // headroom left beyond the margin: the smallest (free - projected use) minus that device's margin
+            const size_t margin = fit_targets.empty() ? 0 : *std::max_element(fit_targets.begin(), fit_targets.end());
+            *verified_free_min_out = verified_free_min > margin ? verified_free_min - margin : 0;
+            *verified_free_min_out = std::max<size_t>(*verified_free_min_out, 1); // 1 = verified, no headroom
+        }
         if (fit_status == COMMON_PARAMS_FIT_STATUS_ERROR) {
             throw std::runtime_error(
                 "failed to fit parameters to device memory (hard error); retry with -fit off");
@@ -1655,7 +1665,31 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     auto cparams = common_context_params_to_llama(params);
     bool verify_compact_fit_safe = false;
 
-    common_fit_apply(params, mparams, cparams, &verify_compact_fit_safe);
+    // COPYFIX item 2 (LLAMA_RTB_COPYCTL_RSBUDGET, on unless 0): copy-first on a DFlash target raises n_rs_seq to the
+    // span cap (32), and on dense Qwen 27B each recurrent snapshot is a full GDN state (~144 MiB), so the raise
+    // (+2.7 GiB measured) did not fit the 24dense preset at 262K (model load OOM). With the budget the fit runs at the
+    // drafter's own n_rs_seq, and after the model loads only the snapshots that fit the fit's verified headroom are
+    // added (the server caps copy spans at n_rs_seq). DSpark (Inkling short-conv snapshots, a few KiB) is unchanged.
+    uint32_t rs_copy_want = 0; // n_rs_seq copy-first asked for, when the budget applies (0 = it does not)
+    {
+        const auto & types = params.speculative.types;
+        const bool dflash = std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) != types.end();
+        const char * env = std::getenv("LLAMA_RTB_COPYCTL_RSBUDGET");
+        const bool budget_on = env == nullptr || env[0] == '\0' || std::strcmp(env, "0") != 0;
+        if (budget_on && dflash && params.speculative.copy_first > 0 && params.speculative.n_rs_seq_override < 0 &&
+                params.fit_params) {
+            auto spec_base = params.speculative;
+            spec_base.copy_first = 0;
+            const uint32_t base = spec_base.need_n_rs_seq();
+            if (base > 0 && cparams.n_rs_seq > base) {
+                rs_copy_want     = cparams.n_rs_seq;
+                cparams.n_rs_seq = base;
+            }
+        }
+    }
+    size_t fit_headroom = 0; // bytes the fit verified free beyond its margin (0 = not verified)
+
+    common_fit_apply(params, mparams, cparams, &verify_compact_fit_safe, rs_copy_want > 0 ? &fit_headroom : nullptr);
     if (!params.card_preset.empty()) {
         const uint32_t n_ctx_asked = params.n_ctx;
         params.n_ctx = cparams.n_ctx;
@@ -1694,6 +1728,19 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     }
 
     pimpl->model.reset(model);
+
+    if (rs_copy_want > 0) {
+        const uint32_t base = cparams.n_rs_seq;
+        const size_t   per  = llama_model_rs_seq_bytes(model, cparams.type_s, cparams.gdn_replay) * std::max<uint32_t>(1, cparams.n_seq_max);
+        // headroom 1 = verified, none left; keep a 256 MiB guard for compute-buffer growth with the wider batch rows
+        const size_t   guard = (size_t) 256 << 20;
+        const size_t   spare = fit_headroom > guard ? fit_headroom - guard : 0;
+        const uint32_t add   = per > 0 ? (uint32_t) std::min<size_t>(rs_copy_want - base, spare / per) : rs_copy_want - base;
+        cparams.n_rs_seq = base + add;
+        LOG_INF("%s: copy-first snapshot budget: %.1f MiB per snapshot, fit headroom %.0f MiB (guard 256), n_rs_seq %u -> %u "
+                "(asked %u; copy spans capped at %u; LLAMA_RTB_COPYCTL_RSBUDGET=0 = old full raise)\n", __func__,
+                per / 1048576.0, fit_headroom / 1048576.0, base, cparams.n_rs_seq, rs_copy_want, cparams.n_rs_seq);
+    }
 
     if (!params.card_preset.empty() && !string_ends_with(params.card_preset, "ink") && params.card_preset != "24ink-mu4") {
         char arch[64] = {};
