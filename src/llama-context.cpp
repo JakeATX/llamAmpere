@@ -2018,6 +2018,7 @@ llama_context::~llama_context() {
                 (unsigned long long) mtp_pipe.n_steps, (unsigned long long) mtp_pipe.n_deferred,
                 (unsigned long long) mtp_pipe.n_cancel, mtp_pipe.failed ? ", stopped after a timeout" : "");
     }
+    perf_print_gdn_state_dst(__func__);
     ub_loan_end();
     if (auto * kv = llama_sj_kvarn_cache(memory.get())) {
         kv->scratch_cancel();
@@ -11427,6 +11428,7 @@ llm_graph_params llama_context::graph_params(llm_graph_result *             res,
     p.moe_peer = moe_peer.get();
     p.mtp_tok_row = mtp_pipe.active;
     p.moe_onepath_live = ggml_moe_bank_onepath_live();
+    p.gdn_state_dst = &gdn_state_dst_stats;
     if (b1_cur.active) {
         p.b1_il0   = b1_cur.il0;
         p.b1_il1   = b1_cur.il1;
@@ -11511,7 +11513,11 @@ bool llama_context::prompt_plan(const llama_ubatch & ubatch, const llama_memory_
     // the same ubatch, built at the depth the prompt reaches; only its tensor sizes are used
     const uint32_t ob = kb->set_n_kv_plan(tb);
     const uint32_t os = ks ? ks->set_n_kv_plan(ts) : 0;
-    ggml_cgraph * gs = model.build_graph(gparams);
+    // sizing-only graph, never executed: built from the same params as before LLAMA_GDN_STATE_DST (is_reserve untouched);
+    // only the per-context engage stats pointer is dropped, so this build neither logs nor counts as an engaged build
+    llm_graph_params gparams_plan = gparams;
+    gparams_plan.gdn_state_dst = nullptr;
+    ggml_cgraph * gs = model.build_graph(gparams_plan);
     if (gs && (mtp_hidden_source || mtp_feedback.active)) {
         mtp_prefill_place(*res); // the same backend placement as the real graph, so the split matches
     }
@@ -13218,8 +13224,25 @@ void llama_context::perf_reset() {
     t_eval_us = n_eval = 0;
     t_p_eval_us = n_p_eval = 0;
     n_reused    = 0;
+    gdn_state_dst_stats.builds_since_reset.store(0, std::memory_order_relaxed);
 
     // note: the reallocation counters are not reset - they track the lifetime totals for this context
+}
+
+void llama_context::perf_print_gdn_state_dst(const char * fn) const {
+    if (model.no_alloc()) {
+        return;
+    }
+    const uint64_t builds      = gdn_state_dst_stats.builds.load(std::memory_order_relaxed);
+    const uint64_t since_reset = gdn_state_dst_stats.builds_since_reset.load(std::memory_order_relaxed);
+    const uint64_t nodes       = gdn_state_dst_stats.nodes.load(std::memory_order_relaxed);
+    const char *   env         = getenv("LLAMA_GDN_STATE_DST");
+    const bool     env_on      = env != nullptr && atoi(env) != 0;
+    if (builds == 0 && !(env_on && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT)) {
+        return;
+    }
+    LLAMA_LOG_INFO("%s: [GDNSTATEDST] summary: engaged_builds=%" PRIu64 " since_reset=%" PRIu64 " nodes=%" PRIu64 "\n",
+            fn, builds, since_reset, nodes);
 }
 
 llama_memory_breakdown llama_context::memory_breakdown() const {
@@ -14703,6 +14726,7 @@ void llama_perf_context_print(const llama_context * ctx) {
                    (data.n_p_eval + data.n_eval));
     LLAMA_LOG_INFO("%s:    graphs reused = %10d\n", __func__, data.n_reused);
     LLAMA_LOG_INFO("%s:   graph reallocs = %10d    / %5d        (same size) / (changed size)\n", __func__, data.n_reallocs_same, data.n_reallocs_diff);
+    ctx->perf_print_gdn_state_dst(__func__);
 }
 
 void llama_perf_context_reset(llama_context * ctx) {

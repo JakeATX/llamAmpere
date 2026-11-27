@@ -7597,6 +7597,21 @@ void ggml_gated_delta_net_set_prefix(
     gdn->src[7] = w;
 }
 
+void ggml_gated_delta_net_set_state_dst(
+        struct ggml_tensor * gdn,
+        struct ggml_tensor * final_dst,
+        struct ggml_tensor * ckpt_dst) {
+    GGML_ASSERT(gdn->op == GGML_OP_GATED_DELTA_NET && ggml_get_op_params_i32(gdn, 1) != 0);
+    const struct ggml_tensor * v = gdn->src[2];
+    const int64_t D = v->ne[0] * v->ne[0] * v->ne[1] * v->ne[3];
+    GGML_ASSERT(final_dst != NULL && final_dst->type == GGML_TYPE_F32 && ggml_is_contiguous(final_dst) && ggml_nelements(final_dst) == D);
+    // the checkpoint block exists when n_tokens > K or with a prefix (ggml_gated_delta_net_set_prefix first)
+    GGML_ASSERT(ckpt_dst == NULL || (ckpt_dst->type == GGML_TYPE_F32 && ggml_is_contiguous(ckpt_dst) && ggml_nelements(ckpt_dst) == D &&
+        (v->ne[2] > ggml_get_op_params_i32(gdn, 0) || ggml_get_op_params_i32(gdn, 2) > 0)));
+    gdn->src[8] = final_dst;
+    gdn->src[9] = ckpt_dst;
+}
+
 int64_t ggml_gated_delta_net_ingr_width(int64_t S_v, int64_t g_width, int32_t emit_mode) {
     GGML_ASSERT(emit_mode == 1 || emit_mode == 2);
     return emit_mode == 1 ? 4 * S_v : 2 * S_v + g_width + 1;

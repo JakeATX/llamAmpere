@@ -7703,6 +7703,9 @@ static void ggml_cuda_gdn_replay_direct_plan(ggml_backend_cuda_context * cuda_ct
         auto srcs_clear = [&](const ggml_tensor * dst) {
             for (int si = 0; si < GGML_MAX_SRC; ++si) {
                 const ggml_tensor * src = gdn->src[si];
+                if (si >= 8) {
+                    continue; // [CPYNODE] the set_state_dst destinations themselves
+                }
                 if (src != nullptr && (src->data == nullptr || ggml_cuda_gdn_state_read_overlap(src, dst))) {
                     return false;
                 }
@@ -7715,8 +7718,22 @@ static void ggml_cuda_gdn_replay_direct_plan(ggml_backend_cuda_context * cuda_ct
         const size_t  fin_off = (S_v * H * n_tokens * n_seqs + region) * sizeof(float);
         // the final-state / checkpoint blocks hold n_seqs D-float states back to back, as do the cache rows
         // [kv_head, kv_head + n_seqs) they are copied to
-        const int fi = ggml_cuda_gdn_replay_direct_cpy(cgraph, gi, fin_off, D * n_seqs);
-        if (fi < 0 || (multi && !srcs_clear(cgraph->nodes[fi]->src[1]))) {
+        // [CPYNODE] ggml_gated_delta_net_set_state_dst: the destinations are srcs 8 / 9, there are no cpy nodes to skip;
+        // refused here, the launch copies the blocks from the op output (ggml_cuda_gdn_state_dst_copy)
+        const ggml_tensor * sd_fin  = gdn->src[8];
+        const ggml_tensor * sd_ckpt = gdn->src[9];
+        if (sd_fin != nullptr) {
+            if (sd_fin->data == nullptr || (sd_ckpt != nullptr && sd_ckpt->data == nullptr) ||
+                (sd_ckpt != nullptr && ggml_cuda_gdn_state_read_overlap(sd_fin, sd_ckpt)) ||
+                !srcs_clear(sd_fin) || (sd_ckpt != nullptr && !srcs_clear(sd_ckpt))) {
+                if (dbg) {
+                    ggml_cuda_gdn_direct_debug(gdn, "skip, set_state_dst destinations overlap");
+                }
+                continue;
+            }
+        }
+        const int fi = sd_fin ? INT_MAX : ggml_cuda_gdn_replay_direct_cpy(cgraph, gi, fin_off, D * n_seqs);
+        if (fi < 0 || (multi && !sd_fin && !srcs_clear(cgraph->nodes[fi]->src[1]))) {
             if (dbg) {
                 if (ggml_cuda_gdn_direct_debug(gdn, fi < 0 ? "skip, final cpy not matched" : "skip, final dst overlaps a src") && fi < 0) {
                     for (int k = gi + 1; k < cgraph->n_nodes && k < gi + 40; ++k) {
@@ -7732,8 +7749,8 @@ static void ggml_cuda_gdn_replay_direct_plan(ggml_backend_cuda_context * cuda_ct
             }
             continue;
         }
-        int ci = ggml_cuda_gdn_replay_direct_cpy(cgraph, gi, fin_off + D * n_seqs * sizeof(float), D * n_seqs);
-        if (ci >= 0 && multi && !srcs_clear(cgraph->nodes[ci]->src[1])) {
+        int ci = sd_fin ? (sd_ckpt ? INT_MAX : -1) : ggml_cuda_gdn_replay_direct_cpy(cgraph, gi, fin_off + D * n_seqs * sizeof(float), D * n_seqs);
+        if (ci >= 0 && multi && !sd_fin && !srcs_clear(cgraph->nodes[ci]->src[1])) {
             ci = -1;
         }
         // the K new ingredient slots, right after the attention output, -> the ring row (one cpy of all K slots,
@@ -7756,11 +7773,16 @@ static void ggml_cuda_gdn_replay_direct_plan(ggml_backend_cuda_context * cuda_ct
         }
         ggml_backend_cuda_context::gdn_replay_direct_entry e;
         e.gdn       = gdn;
-        e.final_dst = (float *) cgraph->nodes[fi]->src[1]->data;
-        skip[fi]    = 1;
-        if (ci >= 0) {
-            e.ckpt_dst = (float *) cgraph->nodes[ci]->src[1]->data;
-            skip[ci]   = 1;
+        if (sd_fin) {
+            e.final_dst = (float *) sd_fin->data;
+            e.ckpt_dst  = sd_ckpt ? (float *) sd_ckpt->data : nullptr;
+        } else {
+            e.final_dst = (float *) cgraph->nodes[fi]->src[1]->data;
+            skip[fi]    = 1;
+            if (ci >= 0) {
+                e.ckpt_dst = (float *) cgraph->nodes[ci]->src[1]->data;
+                skip[ci]   = 1;
+            }
         }
         if (ii >= 0) {
             e.ingr_dst = (float *) cgraph->nodes[ii]->src[1]->data;
@@ -18530,8 +18552,13 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
     stream_context.reset();
 
     // fork: weight decisions publish the layer masks before its first projection.
+    // [CPYNODE] GDN state_dst writes cache rows through src[8]/src[9], invisible to concurrent-stream dependency analysis.
     for (int i = 0; i < cgraph->n_nodes; ++i) {
-        if (ggml_cuda_moe_skipmass_supports(cgraph->nodes[i])) { return; }
+        const ggml_tensor * node = cgraph->nodes[i];
+        if (ggml_cuda_moe_skipmass_supports(node) ||
+                (node->op == GGML_OP_GATED_DELTA_NET && (node->src[8] != nullptr || node->src[9] != nullptr))) {
+            return;
+        }
     }
 
     if (!use_cuda_graph) {

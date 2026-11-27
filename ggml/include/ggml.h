@@ -2893,6 +2893,15 @@ extern "C" {
             struct ggml_tensor  * w,
             int32_t               ring_mode);
 
+    // [CPYNODE] emit_mode 1 or 2 only: the op also stores its trailing final-state block (n_seqs states of S_v*S_v*H
+    // floats) in final_dst and, when given, its checkpoint block in ckpt_dst (both F32, contiguous, the block's size:
+    // e.g. views of the recurrent cache rows), so the graph needs no copy nodes for them. The trailing blocks of the
+    // op's own output are then unspecified. Implemented by the CPU and CUDA backends.
+    GGML_API void ggml_gated_delta_net_set_state_dst(
+            struct ggml_tensor  * gdn,
+            struct ggml_tensor  * final_dst,
+            struct ggml_tensor  * ckpt_dst);
+
     // ggml_gated_delta_net emit_mode 1 and 2: floats per head in one ingredient slot (g_width = g->ne[0])
     GGML_API int64_t ggml_gated_delta_net_ingr_width(int64_t S_v, int64_t g_width, int32_t emit_mode);
 

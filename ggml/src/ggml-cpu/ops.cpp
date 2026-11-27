@@ -12324,6 +12324,25 @@ static void ggml_compute_forward_gated_delta_net_f32(
         ggml_compute_forward_gated_delta_net_one_chunk(params, dst, ir0, ir1);
         current_chunk = ggml_threadpool_chunk_add(params->threadpool, 1);
     }
+
+    // [CPYNODE] ggml_gated_delta_net_set_state_dst: the trailing final-state (and checkpoint) blocks -> their tensors
+    const ggml_tensor * fin_dst  = dst->src[8];
+    const ggml_tensor * ckpt_dst = dst->src[9];
+    if (fin_dst != nullptr) {
+        ggml_barrier(params->threadpool);
+        const int64_t S_v = V->ne[0], H = V->ne[1], n_tokens = V->ne[2], n_seqs = V->ne[3];
+        const int64_t D   = S_v * S_v * H * n_seqs;
+        const int64_t off = S_v * H * n_tokens * n_seqs + ggml_gated_delta_net_ingr_region(S_v, dst->src[3]->ne[0], H, n_seqs,
+            ggml_get_op_params_i32(dst, 0), ggml_get_op_params_i32(dst, 1));
+        GGML_ASSERT(off + (ckpt_dst ? 2 : 1) * D <= ggml_nelements(dst));
+        const float * src = (const float *) dst->data + off;
+        // threads split the bytes: thread i copies [i, i + 1) / nth of each block
+        for (int b = 0; b < (ckpt_dst ? 2 : 1); ++b) {
+            float * out = (float *) (b == 0 ? fin_dst : ckpt_dst)->data;
+            const int64_t i0 = D * ith / nth, i1 = D * (ith + 1) / nth;
+            memcpy(out + i0, src + b * D + i0, (i1 - i0) * sizeof(float));
+        }
+    }
 }
 
 void ggml_compute_forward_gated_delta_net(
