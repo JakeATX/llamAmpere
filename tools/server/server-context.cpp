@@ -11,6 +11,7 @@
 #include "server-par-sample.h"
 #include "server-common.h"
 #include "server-decision.h"
+#include "server-heat-gate.h"
 #include "server-http.h"
 #include "server-task.h"
 #include "server-queue.h"
@@ -3570,6 +3571,37 @@ private:
             batch.init(ctx_tgt, std::max(n_batch, params_base.n_parallel), n_embd);
         }
 
+        if (params_base.heat_gate_high > 0) { // --heat-gate (#236); off = NVML is never loaded
+            // --heat-gate-device N = the N-th GPU the server sees (CUDA order, after CUDA_VISIBLE_DEVICES), matched to
+            // NVML by its PCI bus id; NVML's own index N only when the backend reports no bus id
+            std::string err;
+            std::string bus_id;
+            std::string dev_name = "?";
+            for (size_t i = 0, n_gpu = 0; i < ggml_backend_dev_count(); i++) {
+                ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+                if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+                    continue;
+                }
+                if ((int) n_gpu++ == params_base.heat_gate_device) {
+                    ggml_backend_dev_props props;
+                    ggml_backend_dev_get_props(dev, &props);
+                    bus_id   = props.device_id ? props.device_id : "";
+                    dev_name = ggml_backend_dev_name(dev);
+                    break;
+                }
+            }
+            if (heat_nvml.open(params_base.heat_gate_device, bus_id, err)) {
+                heat_cfg.high_c = params_base.heat_gate_high;
+                heat_cfg.low_c  = params_base.heat_gate_low;
+                heat_cfg.device = params_base.heat_gate_device;
+                SRV_INF("heat gate on: pause prompt chunks at >= %d C until <= %d C (GPU %d %s, PCI %s, now %d C)\n",
+                        heat_cfg.high_c, heat_cfg.low_c, heat_cfg.device, dev_name.c_str(),
+                        bus_id.empty() ? "unknown: NVML index" : bus_id.c_str(), heat_nvml.read());
+            } else {
+                SRV_WRN("heat gate disabled: %s\n", err.c_str());
+            }
+        }
+
         if (params_base.kv_stream_arena_mib > 0 && params_base.cache_ram_mib != 0) {
             // a block-streamed KV cache cannot be serialized (llama_kv_cache::state_write refuses it)
             SRV_INF("%s", "prompt cache is disabled: block KV streaming (--kv-stream-arena-mib) state cannot be saved\n");
@@ -6870,6 +6902,10 @@ private:
     // @ngxson : for debugging only
     int64_t t_pre_decode  = 0;
     int64_t t_decode      = 0;
+    // --heat-gate (#236)
+    server_heat_gate_cfg   heat_cfg;
+    server_heat_gate_nvml  heat_nvml;
+    server_heat_gate_stats heat_stats;
     int64_t t_decode_pass = 0; // llama_decode + sync wall time (us) of the current update_slots pass, for the per-round split
     int64_t t_post_decode = 0;
     int64_t t_sampl       = 0;
@@ -7225,6 +7261,23 @@ private:
         t_decode_pass = 0;
         for (int32_t off = 0; off < batch.size(); off = off_next) {
             const int32_t n_tokens = std::min(n_batch, batch.size() - off);
+
+            // --heat-gate (#236): before a chunk that carries prompt tokens, wait while the GPU is too hot
+            // (outside the decode timer; nothing computed changes, only when the chunk runs)
+            if (heat_cfg.enabled()) {
+                bool has_prompt = false;
+                for (int32_t i = off; i < off + n_tokens && !has_prompt; i++) {
+                    has_prompt = batch.tokens[i].is_prompt;
+                }
+                if (has_prompt) {
+                    const int64_t waited = server_heat_gate_wait(heat_cfg, [this]() { return heat_nvml.read(); }, heat_stats);
+                    if (waited > 0) {
+                        SRV_INF("heat gate: waited %" PRId64 " ms before a prompt chunk (now %d C, gate %d/%d C; pauses %" PRIu64 ", timeouts %" PRIu64 ")\n",
+                                waited, heat_stats.last_c, heat_cfg.high_c, heat_cfg.low_c, heat_stats.n_pauses, heat_stats.n_timeout);
+                    }
+                }
+            }
+
             try {
                 scoped_timer t(t_decode, n_decode);
                 // TODO @ngxson : maybe handle n_batch == 1 here instead of inside decode()

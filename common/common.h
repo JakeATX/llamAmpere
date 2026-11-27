@@ -884,6 +884,9 @@ struct common_params {
     int32_t cache_disk_mib      = 16384; // disk tier size limit in MiB, -1 = no limit (free-space guard only), 0 = disable
     int32_t cache_disk_min_free_mib = -1; // [#187] free space the disk tier leaves on its filesystem in MiB (-1 = 5% of the filesystem in [8 GiB, 32 GiB])
     float   cache_disk_min_free_pct = -1.0f; // ... or as a percentage of the filesystem (-1 = unset; set by --cache-disk-min-free N%)
+    int32_t heat_gate_high   = 0; // [#236] --heat-gate: pause between prompt chunks while the GPU is at or above this temperature (C), 0 = off
+    int32_t heat_gate_low    = 0; // [#236] ... until it is at or below this temperature (C)
+    int32_t heat_gate_device = 0; // [#236] GPU read by the heat gate: index among the server's GPU devices (CUDA order), matched to NVML by PCI bus id
     int32_t cache_ram_ckpt      = 4;     // RAM tier: newest context checkpoints kept per entry (+ log-spaced older), 0 = all
     std::string eval_cache_path;          // --eval-cache DIR: read-mostly folder of pre-built prompt states (empty = off)
     bool        eval_cache_build = false; // --eval-cache-build: requests may add entries to the eval-cache folder

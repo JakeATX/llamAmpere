@@ -2407,6 +2407,50 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_DISK_MIN_FREE").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--heat-gate"}, "HIGH[,LOW]",
+        "pause between prompt chunks while the GPU temperature is at or above HIGH (C), resume at or below LOW "
+        "(default LOW = HIGH-5); reads NVML, loaded at run time. 0 = off (default: off)",
+        [](common_params & params, const std::string & value) {
+            // strict: whole decimal integers only ("80x", "80,-3", "80," are refused)
+            auto parse_c = [](const std::string & t, int & out) {
+                if (t.empty() || t.size() > 4 || t.find_first_not_of("0123456789") != std::string::npos) {
+                    return false;
+                }
+                out = std::stoi(t);
+                return true;
+            };
+            const size_t comma = value.find(',');
+            int hi = 0, lo = -1;
+            if (!parse_c(value.substr(0, comma), hi) || (comma != std::string::npos && !parse_c(value.substr(comma + 1), lo))) {
+                throw std::invalid_argument("--heat-gate: expected HIGH[,LOW] as whole degrees C (0 = off)");
+            }
+            if (hi == 0) { // kill switch: --heat-gate 0 / LLAMA_ARG_HEAT_GATE=0
+                params.heat_gate_high = 0;
+                params.heat_gate_low  = 0;
+                return;
+            }
+            if (lo < 0) {
+                lo = std::max(0, hi - 5);
+            }
+            if (hi > 150 || lo >= hi) {
+                throw std::invalid_argument("--heat-gate: need 0 <= LOW < HIGH <= 150 (HIGH 0 = off)");
+            }
+            params.heat_gate_high = hi;
+            params.heat_gate_low  = lo;
+        }
+    ).set_env("LLAMA_ARG_HEAT_GATE").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--heat-gate-device"}, "N",
+        "GPU read by --heat-gate: index among the GPUs the server sees, in CUDA order after CUDA_VISIBLE_DEVICES "
+        "(matched to NVML by PCI bus id; default: 0)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--heat-gate-device: need N >= 0");
+            }
+            params.heat_gate_device = value;
+        }
+    ).set_env("LLAMA_ARG_HEAT_GATE_DEVICE").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--cache-ram-checkpoints"}, "N",
         string_format("RAM prompt cache: context checkpoints (hybrid/recurrent models) kept per cached entry: the N newest "
             "plus one each time the distance from the end doubles; an edit between two kept checkpoints re-processes "
