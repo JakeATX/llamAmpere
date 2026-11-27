@@ -47,7 +47,7 @@ const common_speculative_family_default * common_speculative_apply_family_defaul
 // returns false if the resulting settings are invalid (explicit flags that contradict each other)
 bool common_speculative_apply_model_default(common_params & params);
 
-// a card preset's file drafter from the arch table (24dense: DSpine) in place of the preset's own drafter; `given`
+// a card preset's file drafter from the arch table (24dense: DSpine, opt-in) in place of the preset's own drafter; `given`
 // tells which flags the user set. Returns true when the drafter was swapped.
 bool common_speculative_apply_preset_file_default(common_params & params, const std::function<bool(const std::string &)> & given);
 

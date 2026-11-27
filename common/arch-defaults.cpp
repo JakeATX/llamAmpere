@@ -26,6 +26,8 @@ using json = nlohmann::ordered_json;
 //   kv              the proven trunk KV pair (report only: the engine's own arch default sets it)
 //   spec            drafter beside the model, applied by spec-defaults.cpp when no drafting was chosen
 //                   (model = the published file name, model_alt = older names of the same file, tried in order)
+//                   preset rows: kill_env=0 keeps the preset's own drafter; with "opt_in": true the row runs only
+//                   when kill_env=1 (unset = the preset's own drafter)
 //                   spec.env: values set when unset, only while this row's drafter is the one that runs
 //                   (spec.env_kill=0 skips them all; each one =0 is its own kill switch)
 //   env_on          engine switches that are ON by default (unset = on, "off" value = the kill switch); report only
@@ -34,7 +36,7 @@ using json = nlohmann::ordered_json;
 //   best            best config per card class for the gate: preset + extra args/env, the evidence and the file
 static const char * k_arch_defaults_json = R"ARCHJSON(
 {
-  "version": "2026-11-25.1",
+  "version": "2026-11-27.1",
   "protocol": {"chat": true, "temp": 1.0, "npred": 5120, "fill": 100000, "seeds": 6, "order": "ABBA",
                "fail_if_default_slower_pct": 1.0},
   "rows": [
@@ -102,7 +104,7 @@ static const char * k_arch_defaults_json = R"ARCHJSON(
       "lean_prompt": {"24g": "auto", "small": "auto", "why": "dense: the MoE-only rule never fires"},
       "kv": {"type_k": "sjkvarn4", "type_v": "sjkvarn4", "why": "24dense preset"},
       "spec": {"type": "draft-dflash", "model": "Qwen3.8-27B-DSpine-b16-Q4_K_M.gguf", "model_alt": [],
-               "preset": "24dense", "kill_env": "LLAMA_DSPINE_DEFAULT", "min_gpu_mib": 23552,
+               "preset": "24dense", "kill_env": "LLAMA_DSPINE_DEFAULT", "opt_in": true, "min_gpu_mib": 23552,
                "type_k": "tq5_0", "type_v": "turbo4", "sampling": "probabilistic",
                "n_max": 7, "n_min": 0, "p_min": 0.0, "mb_mtp": true, "fit": "off",
                "env_kill": "LLAMA_DSPINE_STACK",
@@ -114,7 +116,7 @@ static const char * k_arch_defaults_json = R"ARCHJSON(
                  {"env": "GGML_CUDA_MMQ_EXACT",        "value": "1",      "why": "exact few-row LM head"}
                ],
                "env_why": "DSpine decode stack, set only when this row's drafter runs: +3.19% tok/s vs plain DSpine, 6/6 seeds, same tokens and rounds (3090 Ti 350 W, P76, chat temp 1, 98.8K fill, 5,120 tok, ABBA); each value =0 turns that one off, LLAMA_DSPINE_STACK=0 turns all five off",
-               "why": "DSpine b16 beside the model, one slot: +8.7% tok/s vs the 0.7.5 MTP default at 98.8K fill (3090 Ti 350 W, P76, chat temp 1, 5,120 tok, 12 seed pairs, 9 faster); LLAMA_DSPINE_DEFAULT=0 keeps the MTP head"},
+               "why": "DSpine b16 beside the model, one slot, OPT-IN (LLAMA_DSPINE_DEFAULT=1); the MTP head stays the default: on fresh private text at 100K DSpine is -2.3% vs MTP (95% CI -5.9% .. +1.2%, 0/6 seeds faster; 3090 Ti 350 W, P76, chat temp 1, 5,120 tok), short of the 'considerably faster' bar (DSPEVID 11-27)"},
       "spec_note": "built-in MTP head: spec-defaults.cpp row qwen35 (draft-mtp-adaptive); draft KV left to the resolver on purpose (DSJ + RM24H need unset -ctkd/-ctvd; 11-19 loss came from overriding them); a prompt with images runs that request without the drafter (M-RoPE gap, 0.7.5 server fix)",
       "parallel": 1,
       "env_on": [],
@@ -124,7 +126,7 @@ static const char * k_arch_defaults_json = R"ARCHJSON(
       ],
       "best": {
         "24g":   {"preset": "24dense", "args": "", "env": "", "file": "P76",
-                  "evidence": "REL07x speed gates, P76 24dense one slot (ub 2048, DSJ + RM24H; MTP adaptive 3..7, or DSpine b16 n-max 7 when its file is beside the model)"},
+                  "evidence": "REL07x speed gates, P76 24dense one slot (ub 2048, DSJ + RM24H; MTP adaptive 3..7; DSpine b16 n-max 7 only with LLAMA_DSPINE_DEFAULT=1 and its file beside the model)"},
         "small": {"preset": "12dense", "args": "", "env": "", "file": "P76",
                   "evidence": "V07 small-card presets (LSA + MTP)"}
       }
@@ -368,6 +370,7 @@ bool common_arch_spec_default_get(const std::string & arch, common_arch_spec_def
     out.why         = s.value("why", "");
     out.preset      = s.value("preset", "");
     out.kill_env    = s.value("kill_env", "");
+    out.opt_in      = s.value("opt_in", false);
     out.sampling    = s.value("sampling", "");
     out.n_max       = s.value("n_max", -1);
     out.n_min       = s.value("n_min", -1);
@@ -379,11 +382,14 @@ bool common_arch_spec_default_get(const std::string & arch, common_arch_spec_def
 
 bool common_arch_spec_default_killed(const common_arch_spec_default & row) {
     const char * v = row.kill_env.empty() ? nullptr : getenv(row.kill_env.c_str());
+    if (row.opt_in) {
+        return !(v && strcmp(v, "1") == 0); // opt-in row: only <kill_env>=1 runs it
+    }
     return v && strcmp(v, "0") == 0;
 }
 
 // the spec row that is the table's pick for this run: a preset row counts only under its preset, at one slot, with its
-// kill switch unset and its file beside the model (else the arch's spec_note drafter is the pick)
+// kill switch unset (an opt-in row: set to 1) and its file beside the model (else the arch's spec_note drafter is the pick)
 static const json * spec_row_for_run(const json * row, const common_params & params) {
     if (!row || !row->contains("spec") || (*row)["spec"].is_null()) {
         return nullptr;
@@ -395,6 +401,7 @@ static const json * spec_row_for_run(const json * row, const common_params & par
         d.model     = s.value("model", "");
         d.model_alt = s.value("model_alt", std::vector<std::string>());
         d.kill_env  = s.value("kill_env", "");
+        d.opt_in    = s.value("opt_in", false);
         if (!common_arch_defaults_enabled() || preset != params.card_preset || params.n_parallel != 1 || common_arch_spec_default_killed(d) ||
                 common_arch_spec_default_file(d, params.model.path).empty()) {
             return nullptr;
