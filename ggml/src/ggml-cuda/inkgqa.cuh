@@ -17,7 +17,8 @@
 //                           run here: the relative bias r . E[d] is computed inside the kernel from its rank-16
 //                           factors (one m16n8k16 k-step per 8 distances), no [H, E+1, T] table.
 //   GGML_CUDA_INKGQA_DIRECT=1 (with _FAR) the packed D128 SJ-KVaRN route decodes 4/4 K/V tiles straight into
-//                           shared memory (no f16 expand scratch).
+//                           shared memory (no f16 expand scratch). Host side and dispatch hook only so far
+//                           (inkgqa-direct.cuh): until its kernel lands the flag keeps the expand route.
 //   GGML_CUDA_INKGQA_SPLIT=N forces N key splits; GGML_CUDA_INKGQA_RW=2/4 forces the row warps per head.
 
 bool ggml_cuda_inkgqa_far_enabled();

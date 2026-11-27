@@ -5401,8 +5401,14 @@ static void common_speculative_rtb_accept(common_speculative * spec, llama_seq_i
 
 // drafters a copy-first span may replace for a round: their state follows the target batches (process()) and their
 // accept() keeps nothing per draft, so a round they did not draft leaves them consistent
-static bool common_speculative_copy_first_ok(common_speculative_type type) {
-    return type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH || type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK;
+static bool common_speculative_copy_first_ok(common_speculative_type type, bool snap) {
+    if (type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH || type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) {
+        return true;
+    }
+    // snapshot form (params.copy_snap, LLAMA_RTB_GDNSNAP, default off): the MTP head too. Its catch-up decode follows
+    // every target batch (process_range) and accept(is_other) takes the hidden row of the accepted span position, so
+    // a round it did not draft leaves it consistent; its adaptive depth controller is not fed span rounds (is_other)
+    return snap && (type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP || type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE);
 }
 
 // drafters whose block the copy tail may follow; the n-gram drafters keep their own (narrow) width
@@ -6301,7 +6307,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         result->copy = common_speculative_copy_params::from_env(std::max(0, params.copy_tail));
         if (params.copy_first > 0) {
             for (auto & impl : result->impls) {
-                if (common_speculative_copy_first_ok(impl->type)) {
+                if (common_speculative_copy_first_ok(impl->type, params.copy_snap)) {
                     result->first_impl = impl.get();
                     break;
                 }
@@ -6343,6 +6349,11 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                 result->copy.first, result->copy.first_min, result->copy.first_start, result->copy.first_cool,
                 result->copy.first_src_all ? "all" : "prompt",
                 result->first_impl ? common_speculative_type_to_str(result->first_impl->type).c_str() : "none: off");
+        if (params.copy_snap) {
+            LOG_INF("%s: copy-first snapshot form: %s (n_rs_seq = %u, one pre-span snapshot, no per-token snapshots)\n", __func__,
+                    result->first_impl != nullptr ? "ENGAGED" : "not engaged (no drafter a span can stand in for)",
+                    params.need_n_rs_seq());
+        }
     }
 
     const int32_t n_max_configured = common_speculative_n_max(&params);

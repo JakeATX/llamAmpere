@@ -508,6 +508,11 @@ struct common_params_speculative {
     // (opt-in: edit/quote work); LLAMA_SPEC_COPY_FIRST=N turns it on for a DSpark drafter with one slot, 0 = off.
     int32_t copy_first = -1;
 
+    // LLAMA_RTB_GDNSNAP (server, default off; speculative-copy-snap.h): copy-first spans roll back with one pre-span
+    // state snapshot instead of one snapshot per span token, so copy_first does not raise need_n_rs_seq(), and a span
+    // may stand in for the built-in MTP head
+    bool    copy_snap  = false;
+
     // per-token recurrent-state snapshots the target context must keep so that a partial draft
     // acceptance can roll the GDN/SSM state back in place (COMMON_CONTEXT_SEQ_RM_TYPE_RS).
     // Without them a hybrid/recurrent target falls back to a full checkpoint restore + replay
@@ -559,7 +564,7 @@ struct common_params_speculative {
 
         // copy-first: one snapshot per span token, so every partial span accept rolls back in place (the server caps
         // the span at n_rs_seq); a recurrent snapshot of the targets it serves (Inkling2 short conv) is small
-        if (copy_first > 0 && n > 0) {
+        if (copy_first > 0 && n > 0 && !copy_snap) {
             n = std::max(n, (uint32_t) std::min(copy_first, 128)); // common_speculative_copy_params::FIRST_MAX
         }
 
