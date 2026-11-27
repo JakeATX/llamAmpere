@@ -12,7 +12,8 @@
 #define GGML_CUDA_WSTABLE_WIN_ATTN  (1u << 3) // 8: window / near attention (D = 128)
 #define GGML_CUDA_WSTABLE_FAR_ATTN  (1u << 4) // 16: far attention SJ-KVaRN 4/4 (D = 256)
 #define GGML_CUDA_WSTABLE_HEAD_MISC (1u << 5) // 32: output head, router, loop-gate / BF16 ctrl
-#define GGML_CUDA_WSTABLE_ALL_BITS  0x3Fu
+#define GGML_CUDA_WSTABLE_DENSE_AI  (1u << 6) // 64: AI+ dense MUL_MAT, unit + trellis types (wstable-ai.cu)
+#define GGML_CUDA_WSTABLE_ALL_BITS  0x7Fu
 
 #define GGML_CUDA_WSTABLE_MIN_T      9
 #define GGML_CUDA_WSTABLE_MAX_T      64

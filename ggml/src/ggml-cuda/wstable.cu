@@ -46,7 +46,7 @@ bool ggml_cuda_wstable_make_plan(int64_t T, int max_w, int min_w, ggml_cuda_wsta
 
 void ggml_cuda_wstable_log_once(uint32_t bit, const char * tag, int64_t T, const ggml_cuda_wstable_plan & plan) {
     int idx = -1;
-    for (int b = 0; b < 6; ++b) {
+    for (int b = 0; b < 7; ++b) {
         if (bit == (1u << b)) {
             idx = b;
             break;
@@ -55,7 +55,7 @@ void ggml_cuda_wstable_log_once(uint32_t bit, const char * tag, int64_t T, const
     if (idx < 0 || T < 1 || T > 64 || plan.n < 1) {
         return;
     }
-    static std::atomic<uint64_t> logged[6];
+    static std::atomic<uint64_t> logged[7];
     const uint64_t tbit = 1ull << (uint64_t) (T - 1);
     if ((logged[idx].fetch_or(tbit, std::memory_order_relaxed) & tbit) == 0ull) {
         const int w_max = plan.len[0];

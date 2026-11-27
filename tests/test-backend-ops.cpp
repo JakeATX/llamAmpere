@@ -9322,34 +9322,40 @@ struct test_ai_parw_pair : public test_mul_mat_ai4 {
 
 // [AIV2] AI+ tile types (AIT2/3/4): random trellis words and sane fp16 scales per 32 x 512 chunk (row scales 0.002..0.02,
 // column scales 0.5..2), for the gate-2 speed list (decode correctness is run_ait_check against the Python reference)
+// AI+ dense tile (trellis) weights: random trellis words, row scales 0.002..0.02, column scales 0.5..2
+static void init_tensor_ait_random(ggml_tensor * t) {
+    const int k = ggml_ait_rate(t->type);
+    GGML_ASSERT(k != 0);
+    std::mt19937 rng(1234 + k);
+    std::uniform_real_distribution<float> rs(0.002f, 0.02f), cs(0.5f, 2.0f);
+    std::vector<uint8_t> buf(ggml_nbytes(t));
+    const size_t cb = 32 * (64 * (size_t) k + 2);
+    for (size_t c = 0; c < buf.size() / cb; ++c) {
+        uint8_t * p = buf.data() + c * cb;
+        uint32_t * w = (uint32_t *) p;
+        for (size_t i = 0; i < 512 * (size_t) k; ++i) {
+            w[i] = (uint32_t) rng();
+        }
+        ggml_fp16_t * h = (ggml_fp16_t *) (p + 2048 * (size_t) k);
+        for (int i = 0; i < 16; ++i) {
+            h[i] = ggml_fp32_to_fp16(rs(rng));
+            h[16 + i] = ggml_fp32_to_fp16(cs(rng));
+        }
+    }
+    ggml_backend_tensor_set(t, buf.data(), 0, buf.size());
+}
+
 struct test_mul_mat_ait : public test_mul_mat {
     test_mul_mat_ait(ggml_type type, int64_t m, int64_t n, int64_t k)
         : test_mul_mat(type, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}) {}
 
     void initialize_tensors(ggml_context * ctx) override {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
-            const int k = ggml_ait_rate(t->type);
-            if (k == 0) {
+            if (ggml_ait_rate(t->type) == 0) {
                 init_tensor_uniform(t);
                 continue;
             }
-            std::mt19937 rng(1234 + k);
-            std::uniform_real_distribution<float> rs(0.002f, 0.02f), cs(0.5f, 2.0f);
-            std::vector<uint8_t> buf(ggml_nbytes(t));
-            const size_t cb = 32 * (64 * (size_t) k + 2);
-            for (size_t c = 0; c < buf.size() / cb; ++c) {
-                uint8_t * p = buf.data() + c * cb;
-                uint32_t * w = (uint32_t *) p;
-                for (size_t i = 0; i < 512 * (size_t) k; ++i) {
-                    w[i] = (uint32_t) rng();
-                }
-                ggml_fp16_t * h = (ggml_fp16_t *) (p + 2048 * (size_t) k);
-                for (int i = 0; i < 16; ++i) {
-                    h[i] = ggml_fp32_to_fp16(rs(rng));
-                    h[16 + i] = ggml_fp32_to_fp16(cs(rng));
-                }
-            }
-            ggml_backend_tensor_set(t, buf.data(), 0, buf.size());
+            init_tensor_ait_random(t);
         }
     }
 };
@@ -20304,11 +20310,16 @@ struct test_wstable_ink_moe : public test_ink_nvfp4_moe {
 struct test_wstable_identity : public test_case {
     const int kind; // 0: Q8_0 dense, 1: Q8_0 head, 2: BF16 dense, 3: NVFP4 mmid, 4: Q8_0 mmid, 5: win INKREL, 6: far 4/4,
                     // 7: far 4/4 as the INKKV v2 far node (fused rotation + LSE output, inksj marker; WSTABLEFIX)
+                    // 8: AI+ dense MUL_MAT, unit or trellis ai_type, K -> M (W-WSTABLE-AI, bit 64)
     const int64_t T_wide;
     const int64_t T_ref;
+    const ggml_type ai_type;
+    const int64_t ai_K;
+    const int64_t ai_M;
 
-    test_wstable_identity(int kind, int64_t T_wide = 32, int64_t T_ref = 8)
-        : kind(kind), T_wide(T_wide), T_ref(T_ref) {}
+    test_wstable_identity(int kind, int64_t T_wide = 32, int64_t T_ref = 8,
+                          ggml_type ai_type = GGML_TYPE_AIT5_U, int64_t ai_K = 5120, int64_t ai_M = 1024)
+        : kind(kind), T_wide(T_wide), T_ref(T_ref), ai_type(ai_type), ai_K(ai_K), ai_M(ai_M) {}
 
     static uint32_t wstable_env_mask() {
         const char * e = getenv("GGML_CUDA_WSTABLE");
@@ -20317,7 +20328,7 @@ struct test_wstable_identity : public test_case {
         }
         char * end = nullptr;
         unsigned long v = strtoul(e, &end, 0);
-        return (end == e || *end != '\0') ? 0u : (uint32_t) (v & 0x3Fu);
+        return (end == e || *end != '\0') ? 0u : (uint32_t) (v & 0x7Fu);
     }
 
     uint32_t req_bit() const {
@@ -20330,19 +20341,31 @@ struct test_wstable_identity : public test_case {
             case 5: return 1u << 3;
             case 6: return 1u << 4;
             case 7: return 1u << 4;
+            case 8: return 1u << 6;
             default: return 0u;
         }
     }
 
     std::string op_desc(ggml_tensor *) override { return "WSTABLE_IDENTITY"; }
-    std::string vars() override { return VARS_TO_STR3(kind, T_wide, T_ref); }
+    std::string vars() override {
+        return kind == 8 ? VARS_TO_STR6(kind, T_wide, T_ref, ai_type, ai_K, ai_M) : VARS_TO_STR3(kind, T_wide, T_ref);
+    }
     bool run_whole_graph() override { return true; }
     double max_nmse_err() override { return 1e-3; }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a_ws = nullptr;
         ggml_tensor * a_r  = nullptr;
-        if (kind == 0 || kind == 1 || kind == 2) {
+        if (kind == 8) {
+            ggml_tensor * w = ggml_new_tensor_2d(ctx, ai_type, ai_K, ai_M);
+            ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ai_K, T_wide);
+            ggml_set_name(w, "w");
+            ggml_set_name(x, "x");
+            ggml_tensor * x_r   = ggml_view_2d(ctx, x, ai_K, T_ref, x->nb[1], 0);
+            ggml_tensor * out_w = ggml_mul_mat(ctx, w, x);
+            a_ws = ggml_cont(ctx, ggml_view_2d(ctx, out_w, ai_M, T_ref, out_w->nb[1], 0));
+            a_r  = ggml_mul_mat(ctx, w, x_r);
+        } else if (kind == 0 || kind == 1 || kind == 2) {
             const ggml_type wt = kind == 2 ? GGML_TYPE_BF16 : GGML_TYPE_Q8_0;
             const int64_t rows = kind == 0 ? 2304 : (kind == 1 ? 16400 : 128);
             const int64_t K    = 2304;
@@ -20458,7 +20481,11 @@ struct test_wstable_identity : public test_case {
             if (t->view_src != nullptr || t->op != GGML_OP_NONE) {
                 continue;
             }
-            if (strcmp(t->name, "ids") == 0) {
+            if (is_ai4_family(t->type)) {
+                init_tensor_ai4_random(t);
+            } else if (ggml_ait_rate(t->type) != 0) {
+                init_tensor_ait_random(t);
+            } else if (strcmp(t->name, "ids") == 0) {
                 std::vector<int32_t> d(ggml_nelements(t));
                 std::vector<int32_t> perm(16);
                 std::iota(perm.begin(), perm.end(), 0);
@@ -20575,6 +20602,12 @@ static void add_wstable_cases(std::vector<std::unique_ptr<test_case>> & cases, b
             cases.emplace_back(new test_flash_attn_ext_inkrel(24, 8, 1536, T, 1025, true, 0, GGML_TYPE_F16));
             cases.emplace_back(new test_flash_attn_ext_sj_kvarn(T, 24, 4, 768, 384, false, false, GGML_TYPE_TQ6_0, 128, true, GGML_TYPE_F32, 4, 4, 1));
         }
+        // W-WSTABLE-AI (bit 64) cost: 24dense AI+ dense shapes at the drafter width (8) and the copy-first width (33)
+        for (int64_t T : {8, 33}) {
+            cases.emplace_back(new test_mul_mat_ai4(10240, T, 5120, GGML_TYPE_AIT5_U));
+            cases.emplace_back(new test_mul_mat_ait(GGML_TYPE_AIT3, 17408, T, 5120));
+            cases.emplace_back(new test_mul_mat_ait(GGML_TYPE_AIT4, 5120,  T, 17408));
+        }
         return;
     }
 
@@ -20688,6 +20721,18 @@ static void add_wstable_cases(std::vector<std::unique_ptr<test_case>> & cases, b
     cases.emplace_back(new test_wstable_identity(7, 33, 8));
     cases.emplace_back(new test_wstable_identity(7, 64, 8));
     cases.emplace_back(new test_wstable_identity(7, 16, 8));
+    // W-WSTABLE-AI (bit 64): 24dense P76 dense shapes (AIT5_U unit: attention / GDN projections; AIT3 / AIT4 trellis:
+    // FFN), plus one other unit type. T = 33 / 64 / 16 sliced into <= 8 columns vs a 5 / 8-token product.
+    cases.emplace_back(new test_wstable_identity(8, 33, 8, GGML_TYPE_AIT5_U, 5120, 10240));   // attn_qkv
+    cases.emplace_back(new test_wstable_identity(8, 33, 5, GGML_TYPE_AIT5_U, 5120, 10240));
+    cases.emplace_back(new test_wstable_identity(8, 64, 8, GGML_TYPE_AIT5_U, 5120, 6144));    // attn_gate
+    cases.emplace_back(new test_wstable_identity(8, 16, 8, GGML_TYPE_AIT5_U, 5120, 6144));
+    cases.emplace_back(new test_wstable_identity(8, 33, 8, GGML_TYPE_AIT3,   5120, 17408));   // ffn_gate / up
+    cases.emplace_back(new test_wstable_identity(8, 33, 5, GGML_TYPE_AIT3,   17408, 5120));   // ffn_down
+    cases.emplace_back(new test_wstable_identity(8, 64, 8, GGML_TYPE_AIT4,   5120, 17408));
+    cases.emplace_back(new test_wstable_identity(8, 33, 8, GGML_TYPE_AIT4,   17408, 5120));
+    cases.emplace_back(new test_wstable_identity(8, 16, 5, GGML_TYPE_AIT4,   17408, 5120));
+    cases.emplace_back(new test_wstable_identity(8, 33, 8, GGML_TYPE_AIT4_U, 6144, 5120));
 }
 
 // [V78] INT8 tensor-core K-scoring SJ-KVaRN 4/4 verify kernel cases (n_q = 7, 8, GQA 6, sm_80+).

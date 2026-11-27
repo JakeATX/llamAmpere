@@ -132,6 +132,7 @@ static void ggml_cuda_q8p_to_blocks(const ggml_tensor * t) {
 #include "ggml-cuda/wstable-nvfp4.cuh"
 #include "ggml-cuda/wstable-q8moe.cuh"
 #include "ggml-cuda/wstable-head.cuh"
+#include "ggml-cuda/wstable-ai.cuh"
 #include "ggml-cuda/sjkvarn-seal.cuh"
 #include "ggml-cuda/mmvq-tq.cuh"
 #include "ggml-cuda/ai4-mm.cuh"
@@ -4642,11 +4643,17 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     }
 
     if (ggml_ai4_rate(src0->type) != 0) {
+        if (ggml_cuda_wstable_ai_mul_mat(ctx, src0, src1, dst)) {   // GGML_CUDA_WSTABLE bit 64 (off): 9..64 tokens in <= 8-col slices
+            return;
+        }
         ggml_cuda_mul_mat_ai4(ctx, src0, src1, dst);
         return;
     }
 
     if (ggml_ait_rate(src0->type) != 0) {
+        if (ggml_cuda_wstable_ai_mul_mat(ctx, src0, src1, dst)) {   // GGML_CUDA_WSTABLE bit 64 (off), as for the unit types above
+            return;
+        }
         ggml_cuda_mul_mat_ait(ctx, src0, src1, dst);
         return;
     }
