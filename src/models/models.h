@@ -2424,7 +2424,17 @@ struct llama_model_inkling2 : public llama_model_base {
         ggml_tensor * ctrl_down[LOOP_CTRL_COUNT]   = {};
         ggml_tensor * ctrl_gain[LOOP_CTRL_COUNT]   = {};
         ggml_tensor * ctrl_forget[LOOP_CTRL_COUNT] = {};
+        // fork (LOOPSCALE): optional per-pass expert output row scales [m, n_expert, n_passes] (llama-pass-scale.h)
+        ggml_tensor * ffn_gate_up_pass_scale = nullptr;
+        ggml_tensor * ffn_down_pass_scale    = nullptr;
     };
+
+    // fork (LOOPSCALE): the pass-scale tensors of cache slot il of physical layer ip and the pass of that visit;
+    // false when the slot has none
+    virtual bool pass_scales(int il, int ip, ggml_tensor ** gate_up, ggml_tensor ** down, int * pass) const {
+        GGML_UNUSED(il); GGML_UNUSED(ip); GGML_UNUSED(gate_up); GGML_UNUSED(down); GGML_UNUSED(pass);
+        return false;
+    }
 
     struct graph : public llm_graph_context {
         graph(const llm_graph_params & params);
@@ -2483,6 +2493,7 @@ struct llama_model_inkling2_loop : public llama_model_inkling2 {
 
     int n_layer_phys() const override { return n_phys; }
     int layer_phys(int il) const;
+    bool pass_scales(int il, int ip, ggml_tensor ** gate_up, ggml_tensor ** down, int * pass) const override;
 
     int      n_phys     = 0;
     uint32_t core_start = 0;

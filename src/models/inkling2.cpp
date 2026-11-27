@@ -1,4 +1,6 @@
 #include "models.h"
+
+#include "../llama-pass-scale.h"
 #include "../llama-memory-hybrid-iswa.h"
 
 #include <cstdio>
@@ -675,6 +677,18 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         cur = control(cur, message(LOOP_CTRL_FFN), *loop, LOOP_CTRL_FFN);
     }
     cur = build_norm(cur, layer.ffn_norm, nullptr, LLM_NORM_RMS, il);
+
+    // fork (LOOPSCALE): the per-pass expert row scales of this visit, consumed by the next build_moe_ffn
+    {
+        const auto * im = dynamic_cast<const llama_model_inkling2 *>(&model);
+        ggml_tensor * ps_gate_up = nullptr;
+        ggml_tensor * ps_down    = nullptr;
+        int pass = 0;
+        if (im && im->pass_scales(il, ip, &ps_gate_up, &ps_down, &pass)) {
+            moe_pass_scale_gate_up = llama_pass_scale_plane(ctx0, ps_gate_up, pass);
+            moe_pass_scale_down    = llama_pass_scale_plane(ctx0, ps_down, pass);
+        }
+    }
 
     cur = build_moe_ffn(cur,
             layer.ffn_gate_inp,

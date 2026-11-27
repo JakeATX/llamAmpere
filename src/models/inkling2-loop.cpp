@@ -1,7 +1,23 @@
 #include "models.h"
 
+#include "../llama-pass-scale.h"
+
 int llama_model_inkling2_loop::layer_phys(int il) const {
     return il < n_phys ? il : core_start + (il - n_phys) % (core_end - core_start);
+}
+
+bool llama_model_inkling2_loop::pass_scales(int il, int ip, ggml_tensor ** gate_up, ggml_tensor ** down, int * pass) const {
+    if (ip < (int) core_start || ip >= (int) core_end || loop_layers.empty()) {
+        return false;
+    }
+    const auto & l = loop_layers[ip - core_start];
+    if (!l.ffn_gate_up_pass_scale && !l.ffn_down_pass_scale) {
+        return false;
+    }
+    *gate_up = l.ffn_gate_up_pass_scale;
+    *down    = l.ffn_down_pass_scale;
+    *pass    = il < n_phys ? 0 : 1 + (il - n_phys)/(int) (core_end - core_start);
+    return true;
 }
 
 void llama_model_inkling2_loop::load_arch_hparams(llama_model_loader & ml) {
@@ -61,6 +77,27 @@ void llama_model_inkling2_loop::load_arch_tensors(llama_model_loader & ml) {
             l.ctrl_gain[c]   = create_tensor(tn(gain[c],   "weight", il), {rank, n_embd}, 0);
             l.ctrl_forget[c] = create_tensor(tn(forget[c], "weight", il), {rank, n_embd}, 0);
         }
+        // fork (LOOPSCALE): optional per-pass expert output row scales, F32 or F16; skipped (not loaded) unless
+        // LLAMA_INKLING2_PASS_SCALE=1, so a file with them runs today's graph by default
+        const int pass_flags = TENSOR_NOT_REQUIRED | (llama_pass_scale_enabled() ? 0 : TENSOR_SKIP);
+        l.ffn_gate_up_pass_scale = create_tensor(tn(LLM_TENSOR_LOOP_FFN_GATE_UP_PASS_SCALE, "weight", il),
+                {2*(int64_t) hparams.n_ff_exp(il), (int64_t) hparams.n_expert, (int64_t) n_passes}, pass_flags);
+        l.ffn_down_pass_scale    = create_tensor(tn(LLM_TENSOR_LOOP_FFN_DOWN_PASS_SCALE, "weight", il),
+                {n_embd, (int64_t) hparams.n_expert, (int64_t) n_passes}, pass_flags);
+        for (ggml_tensor * t : { l.ffn_gate_up_pass_scale, l.ffn_down_pass_scale }) {
+            if (t && t->type != GGML_TYPE_F32 && t->type != GGML_TYPE_F16) {
+                throw std::runtime_error(format("inkling2_loop: pass scale %s must be F32 or F16", t->name));
+            }
+        }
+    }
+
+    if (llama_pass_scale_enabled()) {
+        int n_with = 0;
+        for (const auto & l : loop_layers) {
+            n_with += l.ffn_gate_up_pass_scale || l.ffn_down_pass_scale;
+        }
+        LLAMA_LOG_INFO("%s: [LOOPSCALE] pass scales on: %d of %zu core layers carry them, %u passes\n", __func__,
+                n_with, loop_layers.size(), n_passes);
     }
 
     // share the physical weights, each cache slot keeps its own KV and conv state
