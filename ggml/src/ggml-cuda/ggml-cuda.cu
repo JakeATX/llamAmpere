@@ -21,6 +21,7 @@ static void ggml_cuda_q8p_to_blocks(const ggml_tensor * t) {
 
 #include "ggml-cuda/allreduce.cuh"
 #include "ggml-cuda/common.cuh"
+#include "ggml-cuda/graph-share.h"
 #include "ggml-cuda/moe-cache.cuh"
 #include "ggml-cuda/moe-cpu-split.h"
 #include "ggml-cuda/acc.cuh"
@@ -5769,6 +5770,7 @@ static void ggml_backend_cuda_graph_reset_locked(ggml_backend_cuda_context * cud
     CUDA_CHECK(cudaDeviceSynchronize());
 #ifdef USE_CUDA_GRAPH
     cuda_ctx->cuda_graphs.clear();
+    cuda_ctx->graph_share.clear();  // [GRAPHSHARE] the shared executables went with their last graph
     cuda_ctx->last_graph_eviction_sweep = 0;
 #endif
     cuda_ctx->stream_context().reset();
@@ -6900,6 +6902,7 @@ static void ggml_cuda_graph_instantiate(ggml_cuda_graph * graph) {
 
 static void ggml_cuda_graph_update_executable(ggml_backend_cuda_context * cuda_ctx, uint64_t graph_key) {
     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
+    GGML_ASSERT(!graph->share); // [GRAPHSHARE] shared executables are updated by ggml_cuda_graph_share_load only
 
 #if CUDART_VERSION >= 12000
     cudaGraphExecUpdateResultInfo result_info;
@@ -7033,6 +7036,232 @@ static int ggml_cuda_graph_capture_cut_ok(cudaStream_t stream) {
 }
 
 // end the capture of chunk idx, create or update its executable and launch it; chunk 0 lives in graph->graph / instance
+// [GRAPHSHARE] GGML_CUDA_GRAPH_SHARE=1 (default off): cached graphs of one topology class (graph-share.h: node kinds,
+// kernel functions and edges) share one executable instead of one each, so the device memory of the executables grows
+// with the classes, not with the shapes. Before a launch the shared executable is updated in place to the launching
+// graph's own captured parameters (cudaGraphExecUpdate), so each launch runs the nodes that graph captured: outputs are
+// the same as with private executables. An update that fails falls back to a private executable for that graph. Off with
+// GGML_CUDA_GRAPH_CHUNK (chunked captures keep private executables). GGML_CUDA_GRAPH_LOG=1 logs binds and fallbacks.
+static bool ggml_cuda_graph_share_enabled() {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    return false;
+#else
+    static const bool on = [] {
+        const char * s = getenv("GGML_CUDA_GRAPH_SHARE");
+        const bool v = s != nullptr && atoi(s) > 0;
+        if (v && ggml_cuda_graph_chunk_nodes() > 0) {
+            GGML_LOG_WARN("%s: GGML_CUDA_GRAPH_SHARE is off with GGML_CUDA_GRAPH_CHUNK\n", __func__);
+            return false;
+        }
+        if (v) {
+            GGML_LOG_INFO("%s: [GRAPHSHARE] graphs of one topology class share one executable\n", __func__);
+        }
+        return v;
+    }();
+    return on;
+#endif
+}
+
+// 0 when the graph cannot be read (the graph then keeps a private executable)
+static uint64_t ggml_cuda_graph_topology_class(cudaGraph_t cuda_graph) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    GGML_UNUSED(cuda_graph);
+    return 0;  // never reached: ggml_cuda_graph_share_enabled() is false there
+#else
+    size_t n_nodes = 0, n_edges = 0;
+    if (cudaGraphGetNodes(cuda_graph, nullptr, &n_nodes) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return 0;
+    }
+    std::vector<cudaGraphNode_t> nodes(n_nodes);
+    if (n_nodes > 0 && cudaGraphGetNodes(cuda_graph, nodes.data(), &n_nodes) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return 0;
+    }
+    std::unordered_map<cudaGraphNode_t, uint32_t> index;
+    index.reserve(n_nodes);
+    std::vector<ggml_graph_share_node> kinds(n_nodes);
+    for (size_t i = 0; i < n_nodes; ++i) {
+        index[nodes[i]] = (uint32_t) i;
+        cudaGraphNodeType type;
+        if (cudaGraphNodeGetType(nodes[i], &type) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return 0;
+        }
+        kinds[i].kind = (int) type;
+        if (type == cudaGraphNodeTypeKernel) {
+            cudaKernelNodeParams p = {};
+            if (cudaGraphKernelNodeGetParams(nodes[i], &p) != cudaSuccess) {
+                // e.g. a library kernel without a runtime handle: the class is coarser there, and a graph it wrongly
+                // joins fails its update and falls back to a private executable
+                (void) cudaGetLastError();
+                p.func = nullptr;
+            }
+            kinds[i].func = (uint64_t) (uintptr_t) p.func;
+        }
+    }
+#if CUDART_VERSION >= 13000
+    cudaError_t err = cudaGraphGetEdges(cuda_graph, nullptr, nullptr, nullptr, &n_edges);
+#else
+    cudaError_t err = cudaGraphGetEdges(cuda_graph, nullptr, nullptr, &n_edges);
+#endif
+    if (err != cudaSuccess) {
+        (void) cudaGetLastError();
+        return 0;
+    }
+    std::vector<cudaGraphNode_t> from(n_edges), to(n_edges);
+    if (n_edges > 0) {
+#if CUDART_VERSION >= 13000
+        err = cudaGraphGetEdges(cuda_graph, from.data(), to.data(), nullptr, &n_edges);
+#else
+        err = cudaGraphGetEdges(cuda_graph, from.data(), to.data(), &n_edges);
+#endif
+        if (err != cudaSuccess) {
+            (void) cudaGetLastError();
+            return 0;
+        }
+    }
+    std::vector<uint64_t> edges(n_edges);
+    for (size_t i = 0; i < n_edges; ++i) {
+        edges[i] = ((uint64_t) index[from[i]] << 32) | index[to[i]];
+    }
+    const uint64_t cls = ggml_graph_share_class(kinds, std::move(edges));
+    return cls == 0 ? 1 : cls;
+#endif
+}
+
+struct ggml_cuda_graph_share_stats {
+    std::atomic<int64_t> execs{0}, attach{0}, loads{0}, fallback{0}, recreated{0};
+};
+static ggml_cuda_graph_share_stats g_graph_share_stats;
+
+static void ggml_cuda_graph_share_log(const char * what, uint64_t graph_key, uint64_t cls) {
+    if (!ggml_cuda_graph_log_on()) {
+        return;
+    }
+    static std::atomic<int64_t> n_logged{0};
+    if (n_logged.fetch_add(1) >= 256) {
+        return;
+    }
+    const auto & st = g_graph_share_stats;
+    GGML_LOG_INFO("cuda_graph: [GRAPHSHARE] %s key %016llx class %016llx (shared execs %lld, attaches %lld, updates %lld, "
+                  "fallbacks %lld, re-created %lld)\n", what, (unsigned long long) graph_key, (unsigned long long) cls,
+                  (long long) st.execs.load(), (long long) st.attach.load(), (long long) st.loads.load(),
+                  (long long) st.fallback.load(), (long long) st.recreated.load());
+}
+
+// drop the graph's executable: a shared one is only released, a private one destroyed
+static void ggml_cuda_graph_share_detach(ggml_cuda_graph * graph) {
+    if (graph->share) {
+        graph->share.reset();
+    } else if (graph->instance != nullptr) {
+        CUDA_CHECK(cudaGraphExecDestroy(graph->instance));
+    }
+    graph->instance = nullptr;
+    graph->share_class = 0;
+}
+
+// update the shared executable to this graph's parameters (graph->instance then points at it). An executable a failed
+// update destroyed is re-created here from this graph's own capture. When the update fails, the executable is destroyed
+// (its contents are unknown, as upstream treats a failed update; the next holder re-creates it) and false is returned.
+static bool ggml_cuda_graph_share_update(ggml_cuda_graph * graph) {
+    ggml_cuda_graph_shared_exec * sx = graph->share.get();
+    if (sx->exec == nullptr) {
+        ggml_cuda_graph_instantiate_exec(&sx->exec, graph->graph);
+        sx->loaded_id   = graph->share_id;
+        graph->instance = sx->exec;
+        g_graph_share_stats.recreated++;
+        return true;
+    }
+#if CUDART_VERSION >= 12000
+    cudaGraphExecUpdateResultInfo result_info;
+    cudaError_t stat = cudaGraphExecUpdate(sx->exec, graph->graph, &result_info);
+#else
+    cudaGraphNode_t errorNode;
+    cudaGraphExecUpdateResult result_info;
+    cudaError_t stat = cudaGraphExecUpdate(sx->exec, graph->graph, &errorNode, &result_info);
+#endif
+    if (stat == cudaSuccess) {
+        sx->loaded_id   = graph->share_id;
+        graph->instance = sx->exec;
+        g_graph_share_stats.loads++;
+        return true;
+    }
+    GGML_ASSERT(stat == cudaErrorGraphExecUpdateFailure);
+    (void) cudaGetLastError();
+    CUDA_CHECK(cudaGraphExecDestroy(sx->exec));  // no partly updated executable is ever launched
+    sx->exec        = nullptr;
+    sx->loaded_id   = 0;
+    graph->instance = nullptr;
+    return false;
+}
+
+// before a launch without a capture: make the shared executable hold this graph's parameters; when that fails the graph
+// gets a private executable
+static void ggml_cuda_graph_share_load(ggml_cuda_graph * graph, uint64_t graph_key) {
+    if (!graph->share) {
+        return;
+    }
+    if (graph->share->exec != nullptr && graph->share->loaded_id == graph->share_id) {
+        graph->instance = graph->share->exec; // another holder may have re-created it
+        return;
+    }
+    if (ggml_cuda_graph_share_update(graph)) {
+        return;
+    }
+    const uint64_t cls = graph->share_class;
+    ggml_cuda_graph_share_detach(graph);
+    ggml_cuda_graph_instantiate(graph);
+    g_graph_share_stats.fallback++;
+    ggml_cuda_graph_share_log("update failed, private executable for", graph_key, cls);
+}
+
+// after a capture (or the first launch): keep the class executable when the new capture updates into it (no node walk),
+// else join the executable of the graph's topology class, or start one
+static void ggml_cuda_graph_share_bind(ggml_backend_cuda_context * cuda_ctx, ggml_cuda_graph * graph, uint64_t graph_key) {
+    static std::atomic<uint64_t> next_id{1};
+    if (graph->share_id == 0) {
+        graph->share_id = next_id++;
+    }
+    if (graph->share && ggml_cuda_graph_share_update(graph)) {
+        return;
+    }
+    ggml_cuda_graph_share_detach(graph);
+    const uint64_t cls = ggml_cuda_graph_topology_class(graph->graph);
+    if (cls == 0) {
+        ggml_cuda_graph_instantiate(graph);
+        return;
+    }
+    std::weak_ptr<ggml_cuda_graph_shared_exec> & slot = cuda_ctx->graph_share[cls];
+    if (auto sx = slot.lock()) {
+        graph->share       = sx;
+        graph->instance    = sx->exec;
+        graph->share_class = cls;
+        g_graph_share_stats.attach++;
+        ggml_cuda_graph_share_log("attach", graph_key, cls);
+        if ((sx->exec == nullptr || sx->loaded_id != graph->share_id) && !ggml_cuda_graph_share_update(graph)) {
+            ggml_cuda_graph_share_detach(graph);   // same class but the update failed: private executable
+            ggml_cuda_graph_instantiate(graph);
+            g_graph_share_stats.fallback++;
+            ggml_cuda_graph_share_log("update failed, private executable for", graph_key, cls);
+        }
+        return;
+    }
+    // a new class: drop the entries whose executable went with its last graph (the map otherwise grows by one per class)
+    for (auto it = cuda_ctx->graph_share.begin(); it != cuda_ctx->graph_share.end();) {
+        it = (it->first != cls && it->second.expired()) ? cuda_ctx->graph_share.erase(it) : std::next(it);
+    }
+    ggml_cuda_graph_instantiate(graph);
+    auto sx = std::make_shared<ggml_cuda_graph_shared_exec>();
+    sx->exec      = graph->instance;
+    sx->loaded_id = graph->share_id;
+    slot               = sx;
+    graph->share       = std::move(sx);
+    graph->share_class = cls;
+    g_graph_share_stats.execs++;
+    ggml_cuda_graph_share_log("new executable for", graph_key, cls);
+}
+
 static void ggml_cuda_graph_chunk_launch(ggml_backend_cuda_context * cuda_ctx, ggml_cuda_graph * graph, uint64_t graph_key, size_t idx) {
     cudaGraph_t cuda_graph = nullptr;
     CUDA_CHECK(cudaStreamEndCapture(cuda_ctx->stream(), &cuda_graph));
@@ -17984,11 +18213,20 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
     if (use_cuda_graph) {
         ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
         if (n_chunk_cut == 0) {  // [GLCHUNK] a chunked capture launched its chunks as they were captured
-            if (graph->instance == nullptr) { // Create executable graph from captured graph.
-                ggml_cuda_graph_instantiate(graph);
-            }
-            if (cuda_graph_update_required) { // Update graph executable
-                ggml_cuda_graph_update_executable(cuda_ctx, graph_key);
+            if (ggml_cuda_graph_share_enabled()) {
+                // [GRAPHSHARE] bind after a capture; otherwise make the shared executable hold this graph's parameters
+                if (graph->instance == nullptr || cuda_graph_update_required) {
+                    ggml_cuda_graph_share_bind(cuda_ctx, graph, graph_key);
+                } else {
+                    ggml_cuda_graph_share_load(graph, graph_key);
+                }
+            } else {
+                if (graph->instance == nullptr) { // Create executable graph from captured graph.
+                    ggml_cuda_graph_instantiate(graph);
+                }
+                if (cuda_graph_update_required) { // Update graph executable
+                    ggml_cuda_graph_update_executable(cuda_ctx, graph_key);
+                }
             }
             // Launch graph (and, for a graph captured in chunks, the chunks after the first, in order)
             const int64_t t_launch = ggml_cuda_launch_stats_enabled() ? ggml_time_us() : 0;

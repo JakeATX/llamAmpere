@@ -30,6 +30,7 @@
 #pragma once
 
 #include "rq4.cuh"
+#include "l2-hints.cuh"
 #include "unary.cuh"
 #include "../ggml-ait.h"
 
@@ -100,6 +101,8 @@ struct idmap {
     // fork INKPF3: GEMM-ID token tiles narrower than BN skip the MMA groups of 32 columns that hold no token (those
     // columns are never stored, so the stored outputs are bit-identical). GGML_CUDA_AI4_TAIL_SKIP=0 = off.
     bool tail_skip = false;
+    // [L2HINT] mmv: weight tiles loaded with L2 evict-first (GGML_CUDA_L2_HINTS & 2); set by launch_mmv
+    bool l2_ef = false;
 };
 
 // fork AIPFIX D6: arrivals per (route column, 16-row slice) when both projections of a route are stored by the same
@@ -747,12 +750,26 @@ void launch_gemm(const uint8_t * W, const int8_t * Xq, const float * Xs, float *
 }
 
 // Split-K partials keep float accumulation; only the final sum order changes.
-static __global__ void split_k_reduce(const float * partial, float * Y, int64_t size, int splits) {
+// [L2HINT] discard (GGML_CUDA_L2_HINTS & 1): a full warp of 32 consecutive i reads exactly one 128 B line of each split
+// when partial is 128 B aligned and size % 32 == 0; lane 0 then drops those lines from L2 without write-back (the
+// partials are dead pool scratch). Any other warp, or another alignment, discards nothing.
+static __global__ void split_k_reduce(const float * partial, float * Y, int64_t size, int splits, bool discard = false) {
     const int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
     if (i < size) {
         float sum = partial[i];
         for (int s = 1; s < splits; ++s) sum += partial[(int64_t) s*size + i];
         Y[i] = sum;
+    }
+    if (discard) {
+        const int64_t i0 = i & ~(int64_t) 31;
+        if (((uintptr_t) partial & 127) == 0 && (size & 31) == 0 && i0 + 32 <= size) {
+            __syncwarp();
+            if ((threadIdx.x & 31) == 0) {
+                for (int s = 0; s < splits; ++s) {
+                    ggml_cuda_l2_discard_range(partial + (int64_t) s*size + i0, 128, 0, 1);
+                }
+            }
+        }
     }
 }
 
@@ -826,6 +843,8 @@ static __device__ __forceinline__ void mmv_body(
     const float * xsr = Xs + ((lane >= 16 && lane < 24 && lane - 16 < N) ? xrow(lane - 16) : 0)*XSN;
 
     const int nmy = (nk - warp + MMV_WARPS - 1)/MMV_WARPS;   // chunks of this warp (unequal when nk % 4 != 0, e.g. K = 640)
+    const bool     l2_ef  = idm.l2_ef;   // [L2HINT] uniform per launch
+    const uint64_t l2_pol = l2_ef ? ggml_cuda_l2_policy_evict_first() : 0;
 
     auto load = [&](int i) {
         const int kc = warp + i*MMV_WARPS;
@@ -836,7 +855,11 @@ static __device__ __forceinline__ void mmv_body(
 #pragma unroll
         for (int r = 0; r < (CHP + 31)/32; ++r) {
             if (CHP % 32 == 0 || lane + 32*r < CHP) {
-                cp_async16(st + r*512 + lane*16, tiles + r*512 + lane*16, true);
+                if (l2_ef) {
+                    ggml_cuda_cp_async16_policy(st + r*512 + lane*16, tiles + r*512 + lane*16, l2_pol);
+                } else {
+                    cp_async16(st + r*512 + lane*16, tiles + r*512 + lane*16, true);
+                }
             }
         }
         if constexpr (!XREG) {
@@ -975,6 +998,7 @@ struct mmv_group {
     int             M[MMV_GRP_MAX];
     int             s0[MMV_GRP_MAX + 1];   // first block of each member; s0[n] = total blocks
     int             n;
+    bool            l2_ef = false;         // [L2HINT] set by launch_mmv_grp
 };
 
 template <int STAGES, int MINB, bool XREG, int LAY, int XSH, int WARPS = MMV_WARPS>
@@ -988,7 +1012,9 @@ static __global__ void __launch_bounds__(WARPS*32, MINB) mmv_grp(
             s = j;
         }
     }
-    mmv_body<STAGES, MINB, XREG, LAY, XSH, false, WARPS>(grp.W[s], Xq, Xs, grp.Y[s], grp.M[s], grp.M[s], N, K, idmap{},
+    idmap idm{};
+    idm.l2_ef = grp.l2_ef;
+    mmv_body<STAGES, MINB, XREG, LAY, XSH, false, WARPS>(grp.W[s], Xq, Xs, grp.Y[s], grp.M[s], grp.M[s], N, K, idm,
                                                          b - grp.s0[s]);
 }
 
@@ -1001,6 +1027,13 @@ static void launch_mmv_grp(const mmv_group & grp, const int8_t * Xq, const float
     if (!attr_set[dev & 63]) {
         CUDA_CHECK_AI4K(cudaFuncSetAttribute(mmv_grp<STAGES, MINB, XREG, LAY, XSH, WARPS>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
         attr_set[dev & 63] = true;
+    }
+    if (ggml_cuda_l2_weight_ef_on()) {
+        ggml_cuda_l2_count(GGML_CUDA_L2S_MMV_GRP, N);
+        mmv_group g2 = grp;
+        g2.l2_ef = true;
+        mmv_grp<STAGES, MINB, XREG, LAY, XSH, WARPS><<<grp.s0[grp.n], WARPS*32, smem, stream>>>(g2, Xq, Xs, N, K);
+        return;
     }
     mmv_grp<STAGES, MINB, XREG, LAY, XSH, WARPS><<<grp.s0[grp.n], WARPS*32, smem, stream>>>(grp, Xq, Xs, N, K);
 }
@@ -1019,6 +1052,13 @@ void launch_mmv(const uint8_t * W, const int8_t * Xq, const float * Xs, float * 
         attr_set[dev & 63] = true;
     }
     const dim3 grid(M/16, ID ? max_experts : 1);
+    if (ggml_cuda_l2_weight_ef_on()) { // [L2HINT]
+        ggml_cuda_l2_count(GGML_CUDA_L2S_MMV, ID ? 1 : N); // ID: the routed decode GEMV (N unused)
+        idmap idm2 = idm;
+        idm2.l2_ef = true;
+        mmv<STAGES, MINB, XREG, LAY, XSH, ID, WARPS><<<grid, WARPS*32, smem, stream>>>(W, Xq, Xs, Y, ldy, M, N, K, idm2);
+        return;
+    }
     mmv<STAGES, MINB, XREG, LAY, XSH, ID, WARPS><<<grid, WARPS*32, smem, stream>>>(W, Xq, Xs, Y, ldy, M, N, K, idm);
 }
 

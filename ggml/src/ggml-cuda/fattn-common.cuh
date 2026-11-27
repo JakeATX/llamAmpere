@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.cuh"
+#include "l2-hints.cuh"
 #include "qsa-resident.cuh"
 #include "convert.cuh"
 #include "vecdotq.cuh"
@@ -1781,7 +1782,8 @@ static __global__ void flash_attn_combine_results(
         const float2 * __restrict__ VKQ_meta,
         float * __restrict__ dst,
         const int parallel_blocks,
-        float * __restrict__ lse = nullptr) {
+        float * __restrict__ lse = nullptr,
+        const bool l2_discard = false) {
     // Dimension 0: threadIdx.x
     // Dimension 1: blockIdx.x
     // Dimension 2: blockIdx.y
@@ -1834,6 +1836,11 @@ static __global__ void flash_attn_combine_results(
 
         VKQ_numerator   += KQ_max_scale * VKQ_parts[l*D + tid];
         VKQ_denominator += KQ_max_scale * meta[l].y;
+    }
+    if (l2_discard) { // [L2HINT] GGML_CUDA_L2_HINTS & 1: every read of this row's parts and meta is done; drop them from L2
+        __syncthreads();
+        ggml_cuda_l2_discard_range(VKQ_parts, (int64_t) parallel_blocks*D*sizeof(float), tid, D);
+        ggml_cuda_l2_discard_range(VKQ_meta, (int64_t) parallel_blocks*sizeof(float2), tid, D);
     }
     if (lse != nullptr && tid == 0) { // fork: [H, T, S] row log-sum-exp, same row order as dst
         lse[j_dst_unrolled] = VKQ_denominator > 0.0f ? kqmax + logf(VKQ_denominator) : -INFINITY;
@@ -2357,13 +2364,17 @@ void launch_fattn(
         const size_t nbytes_shared_combine = parallel_blocks*sizeof(float2);
 
         const bool bmerge = ggml_cuda_fa_bounded_merge();
+        if (ggml_cuda_l2_discard_on()) {
+            ggml_cuda_l2_count(GGML_CUDA_L2S_FA_COMBINE, Q->ne[1]);
+        }
         if (ggml_cuda_fattn_sj_kvarn_rot(KQV)) { // [#139] the SJ-KVaRN stream kernel rotated Q; the combine rotates the output
             if constexpr (DV == 256) {
                 auto combine = bmerge ? flash_attn_combine_results<DV, true, true> : flash_attn_combine_results<DV, true>;
                 combine
                     <<<blocks_num_combine, block_dim_combine, nbytes_shared_combine, main_stream>>>
                     (dst_tmp.ptr, dst_tmp_meta.ptr, (float *) KQV->data, parallel_blocks,
-                     ggml_flash_attn_ext_get_lse(KQV) ? (float *) ggml_flash_attn_ext_get_lse(KQV)->data : nullptr);
+                     ggml_flash_attn_ext_get_lse(KQV) ? (float *) ggml_flash_attn_ext_get_lse(KQV)->data : nullptr,
+                     ggml_cuda_l2_discard_on());
             } else {
                 GGML_ABORT("SJ-KVaRN fused rotation needs DV == 256");
             }
@@ -2372,7 +2383,8 @@ void launch_fattn(
         combine
             <<<blocks_num_combine, block_dim_combine, nbytes_shared_combine, main_stream>>>
             (dst_tmp.ptr, dst_tmp_meta.ptr, (float *) KQV->data, parallel_blocks,
-                     ggml_flash_attn_ext_get_lse(KQV) ? (float *) ggml_flash_attn_ext_get_lse(KQV)->data : nullptr);
+                     ggml_flash_attn_ext_get_lse(KQV) ? (float *) ggml_flash_attn_ext_get_lse(KQV)->data : nullptr,
+                     ggml_cuda_l2_discard_on());
         }
     }
     CUDA_CHECK(cudaGetLastError());
