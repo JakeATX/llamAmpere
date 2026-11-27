@@ -345,6 +345,32 @@ std::string common_card_preset_apply_env(const common_params & params) {
         }
         applied += " " + kv.first + "=" + value;
     }
+    // fork (SMALLFIT, row 45v): LLAMA_SMALLFIT=1 (default off) sizes the 8/10/12ink expert cache to the fit line, not the
+    // card total (src/llama-smallfit.h); the line margin comes from the preset (headed 1024, headless 500 MiB)
+    const char * smallfit = std::getenv("LLAMA_SMALLFIT");
+    if (smallfit && smallfit[0] && std::string(smallfit) != "0" &&
+            (card.name == "8ink" || card.name == "10ink" || card.name == "12ink")) {
+        const bool headless = params.card_preset_headless || string_ends_with(params.card_preset, "-headless");
+        if (!std::getenv("LLAMA_SMALLFIT_MARGIN_MIB")) {
+            common_set_env("LLAMA_SMALLFIT_MARGIN_MIB",
+                    std::to_string(headless ? card.fit_margin_headless_mib : card.fit_margin_mib));
+        }
+        const char * margin = std::getenv("LLAMA_SMALLFIT_MARGIN_MIB");
+        applied += std::string(" LLAMA_SMALLFIT=") + smallfit + " LLAMA_SMALLFIT_MARGIN_MIB=" + (margin ? margin : "?");
+        // fork (SMALLFIT 45v-2): LLAMA_SMALLFIT_KVLEND=1 (default off) also lends the VRAM nothing reads at decode to the
+        // cache: the SJ-KVaRN record pages past the live context (LLAMA_ELASTIC_KV=1) and the window cache's prompt cells
+        // (LLAMA_INK_SWA_GROW=1); an explicit value of either wins
+        const char * kvlend = std::getenv("LLAMA_SMALLFIT_KVLEND");
+        if (kvlend && kvlend[0] && std::string(kvlend) != "0") {
+            for (const char * name : { "LLAMA_ELASTIC_KV", "LLAMA_INK_SWA_GROW" }) {
+                if (!std::getenv(name)) {
+                    common_set_env(name, "1");
+                }
+                const char * v = std::getenv(name);
+                applied += std::string(" ") + name + "=" + (v ? v : "?");
+            }
+        }
+    }
     return applied;
 }
 
