@@ -107,6 +107,8 @@ add_library(${TARGET}
     nv-p0.h
     peg-parser.cpp
     peg-parser.h
+    preset-auto.cpp
+    preset-auto.h
     preset.cpp
     preset.h
     reasoning-budget.cpp
@@ -119,6 +121,7 @@ add_library(${TARGET}
     spec-tree.h
     speculative.cpp
     speculative.h
+    visspec.h
     subproc.cpp
     subproc.h
     trie.cpp

@@ -5,6 +5,7 @@
 #include "speculative.h"
 #include "spec-defaults.h"
 #include "preset.h"
+#include "preset-auto.h"
 #include "fit.h"
 
 #include <algorithm>
@@ -274,6 +275,92 @@ static void test(void) {
             args.insert(args.begin(), "test-arg-parser");
             return common_params_parse(args.size(), list_str_to_char(args).data(), out, ex);
         };
+        // --preset auto: size class and family -> preset name (pure part), and the errors of the resolver
+        assert(common_card_preset_auto_pick("ink", 24576) == "24ink");
+        assert(common_card_preset_auto_pick("ink", 23552) == "24ink");
+        assert(common_card_preset_auto_pick("ink", 16384) == "12ink"); // no 16ink: the next smaller class
+        assert(common_card_preset_auto_pick("ink", 12288) == "12ink");
+        assert(common_card_preset_auto_pick("ink", 10240) == "10ink");
+        assert(common_card_preset_auto_pick("ink", 8192) == "8ink");
+        assert(common_card_preset_auto_pick("dense", 24576) == "24dense");
+        assert(common_card_preset_auto_pick("dense", 16384) == "16dense");
+        assert(common_card_preset_auto_pick("dense", 12288) == "12dense");
+        assert(common_card_preset_auto_pick("dense", 10240) == "10dense");
+        assert(common_card_preset_auto_pick("dense", 8192) == "8dense");
+        assert(common_card_preset_auto_pick("dense", 6144).empty());
+        assert(common_card_preset_auto_pick("", 24576).empty());
+        assert(common_card_preset_auto_pick("nosuch", 24576).empty());
+        {
+            // the resolver's refusals, by message: it must never pick a preset for a model or a machine it cannot match
+            auto refuses = [](common_card_preset_auto_input in, const char * text) {
+                std::string why;
+                try {
+                    common_card_preset_auto_resolve(in, why);
+                } catch (const std::invalid_argument & e) {
+                    if (std::string(e.what()).find(text) != std::string::npos) {
+                        return true;
+                    }
+                    printf("--preset auto: wrong refusal: %s (wanted: %s)\n", e.what(), text);
+                }
+                return false;
+            };
+            common_card_preset_auto_input dense;
+            dense.model_path = "m.gguf"; dense.arch = "qwen35"; dense.n_layer = 64; dense.n_embd = 5120; dense.gpu_mib = {24576};
+            common_card_preset_auto_input ink = dense;
+            ink.arch = "inkling2_loop"; ink.n_layer = 24; ink.n_embd = 2304;
+            std::string why;
+            assert(common_card_preset_auto_resolve(dense, why) == "24dense" && why.find("smallest 24576 MiB") != std::string::npos);
+            assert(common_card_preset_auto_resolve(ink, why) == "24ink");
+            ink.arch = "inkling2";
+            assert(common_card_preset_auto_resolve(ink, why) == "24ink");
+
+            // another model under the same architecture name (a small dense model loads as qwen35 too)
+            auto other = dense; other.n_layer = 32; other.n_embd = 4096;
+            assert(refuses(other, "m.gguf is not Qwen3.8 27B (24dense) (32 layers, embedding 4096; the *dense presets were made for 64 layers, embedding 5120)"));
+            other = dense; other.n_layer = 65; // the MTP layer counted as a model layer
+            assert(refuses(other, "65 layers, embedding 5120"));
+            other = ink; other.n_embd = 5120;
+            assert(refuses(other, "is not Inkling 2 Mini (24 layers, embedding 5120; the *ink presets were made for 24 layers, embedding 2304)"));
+            other = dense; other.n_layer = 0; other.n_embd = 0; // header without the keys
+            assert(refuses(other, "0 layers, embedding 0"));
+            other = dense; other.arch = "qwen35moe"; // a table row without a card preset
+            assert(refuses(other, "no card preset for architecture 'qwen35moe'"));
+            other = dense; other.arch = "llama";
+            assert(refuses(other, "no card preset for architecture 'llama'"));
+            other = dense; other.arch = "";
+            assert(refuses(other, "no card preset for architecture ''"));
+            other = dense; other.table_on = false;
+            assert(refuses(other, "LLAMA_ARCH_DEFAULTS=0 turns off"));
+
+            // cards
+            other = dense; other.gpu_mib = {};
+            assert(refuses(other, "no GPU found"));
+            other = dense; other.gpu_mib = {24576, 8192};
+            assert(refuses(other, "the visible GPUs differ in size (8192 and 24576 MiB); name the card(s) to use with --device"));
+            other.device_given = true; // both named: the smallest named card counts
+            assert(common_card_preset_auto_resolve(other, why) == "8dense" && why.find("from --device") != std::string::npos);
+            other.gpu_mib = {24576}; // --device picked the 24 GB card of the pair
+            assert(common_card_preset_auto_resolve(other, why) == "24dense");
+            other = dense; other.gpu_mib = {24576, 24564}; // two 24 GB cards of different make: one class, no --device needed
+            assert(common_card_preset_auto_resolve(other, why) == "24dense");
+            other = dense; other.gpu_mib = {6144};
+            assert(refuses(other, "6144 MiB, below the 8 GB class"));
+
+            // file access: no -m, and a path that is not a file
+            for (const char * path : {"", "/nonexistent/x.gguf"}) {
+                bool ok = false;
+                try {
+                    common_card_preset_auto(path, "", why);
+                } catch (const std::invalid_argument & e) {
+                    ok = std::string(e.what()).find("needs a local model file (-m FILE)") != std::string::npos;
+                }
+                assert(ok);
+            }
+            common_params none;
+            assert(!parse_card({"--preset", "auto"}, none));
+            assert(!parse_card({"--preset", "auto-headless", "-m", "/nonexistent/x.gguf"}, none));
+            assert(!parse_card({"--preset", "auto", "headless", "-m", "/nonexistent/x.gguf"}, none));
+        }
         for (const std::string name : {"24dense", "12dense", "10dense", "8dense"}) {
             for (const auto & args : std::vector<std::vector<std::string>>{
                     {"--preset", name}, {name}, {"--preset", name, "headless"},

@@ -1,0 +1,37 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+// fork: --preset auto, one launch command for every card size. The card preset is picked from the model file (its
+// architecture AND its shape must be a row of the arch table, common/arch-defaults.cpp) and the memory of the GPU(s)
+// the run uses. Opt-in: only the values "auto" / "auto-headless" reach this code; every other --preset value and a run
+// without --preset are unchanged. It never guesses: anything it cannot match stops the launch with the reason.
+
+// The preset for a family ("ink", "dense") on a card with gpu_total_mib of memory: the largest listed size class the
+// card reaches (24, 16, 12, 10, 8 GB) that has a ready preset of that family. "" = none (card below the 8 GB class).
+std::string common_card_preset_auto_pick(const std::string & family, size_t gpu_total_mib);
+
+// What the resolver knows about the launch (filled by common_card_preset_auto; a test fills it by hand).
+struct common_card_preset_auto_input {
+    std::string         model_path;           // for messages only
+    std::string         arch;                 // general.architecture ("" = unreadable)
+    int32_t             n_layer = 0;          // block_count - nextn_predict_layers
+    int32_t             n_embd  = 0;          // embedding_length
+    std::vector<size_t> gpu_mib;              // total MiB of each GPU the run uses: the --device ones, else every GPU
+    bool                device_given = false; // --device / LLAMA_ARG_DEVICE named the cards
+    bool                table_on = true;      // false under LLAMA_ARCH_DEFAULTS=0
+};
+
+// The decision, without file or device access. Throws std::invalid_argument with the reason when:
+// the arch table is off; the architecture has no row or no card preset; the file's shape is not the row's (another
+// model under the same architecture name); no GPU; GPUs of different sizes and no --device; a card below 8 GB.
+// With --device the smallest named card counts. `why` gets one line for the log.
+std::string common_card_preset_auto_resolve(const common_card_preset_auto_input & in, std::string & why);
+
+// Resolve --preset auto for this launch: reads the model file's header and the GPU sizes (GGML_CUDA_VRAM_CAP_MIB, the
+// fit-test cap, counts as each card's size when set), then common_card_preset_auto_resolve. `devices` is the
+// --device value ("" = not given). Throws std::invalid_argument as above, and for a model that is not a local file.
+std::string common_card_preset_auto(const std::string & model_path, const std::string & devices, std::string & why);

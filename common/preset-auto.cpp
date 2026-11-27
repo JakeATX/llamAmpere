@@ -1,0 +1,140 @@
+#include "preset-auto.h"
+
+#include "arch-defaults.h"
+#include "common.h"
+#include "preset.h"
+
+#include "ggml-backend.h"
+#include "ggml-cpp.h"
+#include "gguf.h"
+
+#include <algorithm>
+#include <cstdlib>
+#include <filesystem>
+#include <stdexcept>
+
+std::string common_card_preset_auto_pick(const std::string & family, size_t gpu_total_mib) {
+    // class floors in MiB: 24 GB as the arch table's 24 GB class (23,552); the others 256 MiB under the nominal size,
+    // which covers the totals drivers report for 16, 12, 10 and 8 GB cards
+    static const struct { int gb; size_t floor_mib; } classes[] = {
+        {24, 23552}, {16, 16128}, {12, 12032}, {10, 9984}, {8, 7936},
+    };
+    if (family.empty()) {
+        return {};
+    }
+    for (const auto & c : classes) {
+        if (gpu_total_mib < c.floor_mib) {
+            continue;
+        }
+        const std::string name = std::to_string(c.gb) + family;
+        try {
+            if (common_card_preset_get(name).pending.empty()) {
+                return name;
+            }
+        } catch (const std::invalid_argument &) {
+            // this family has no preset of that size (for example 16ink): the next smaller class fits the card too
+        }
+    }
+    return {};
+}
+
+std::string common_card_preset_auto_resolve(const common_card_preset_auto_input & in, std::string & why) {
+    const std::string hint = "; name the card preset yourself (e.g. --preset 24dense) or run without --preset";
+    if (!in.table_on) {
+        throw std::invalid_argument("--preset auto reads the arch table, which LLAMA_ARCH_DEFAULTS=0 turns off" + hint);
+    }
+    // the table lists one preset per family and card class ("24ink", "12dense"): the family is the name without the size
+    std::string family = common_arch_best_preset(in.arch, true);
+    if (family.empty()) {
+        family = common_arch_best_preset(in.arch, false);
+    }
+    family.erase(0, std::min(family.find_first_not_of("0123456789"), family.size()));
+    if (family.empty()) {
+        throw std::invalid_argument("--preset auto: no card preset for architecture '" + in.arch + "' (" + in.model_path + ")" + hint);
+    }
+    // the architecture name alone is not the model: other models load under the same name. The file must have the
+    // shape of the model the presets were measured on.
+    int32_t want_layer = 0, want_embd = 0;
+    std::string row_name;
+    if (!common_arch_shape(in.arch, want_layer, want_embd, row_name)) {
+        throw std::invalid_argument("--preset auto: the arch table has no model shape for architecture '" + in.arch + "'" + hint);
+    }
+    if (in.n_layer != want_layer || in.n_embd != want_embd) {
+        throw std::invalid_argument("--preset auto: " + in.model_path + " is not " + row_name + " (" + std::to_string(in.n_layer) +
+                " layers, embedding " + std::to_string(in.n_embd) + "; the *" + family + " presets were made for " +
+                std::to_string(want_layer) + " layers, embedding " + std::to_string(want_embd) + ")" + hint);
+    }
+    if (in.gpu_mib.empty()) {
+        throw std::invalid_argument("--preset auto: no GPU found; the card presets need one");
+    }
+    const size_t lo = *std::min_element(in.gpu_mib.begin(), in.gpu_mib.end());
+    const size_t hi = *std::max_element(in.gpu_mib.begin(), in.gpu_mib.end());
+    if (!in.device_given && hi - lo > 1024) {
+        throw std::invalid_argument("--preset auto: the visible GPUs differ in size (" + std::to_string(lo) + " and " + std::to_string(hi) +
+                " MiB); name the card(s) to use with --device (see --list-devices), or name the card preset");
+    }
+    const std::string name = common_card_preset_auto_pick(family, lo);
+    if (name.empty()) {
+        throw std::invalid_argument("--preset auto: the smallest GPU in use has " + std::to_string(lo) +
+                                    " MiB, below the 8 GB class; no card preset fits");
+    }
+    why = row_name + " (architecture " + in.arch + "), " + std::to_string(in.gpu_mib.size()) + " GPU(s)" +
+          (in.device_given ? " from --device" : "") + ", smallest " + std::to_string(lo) + " MiB";
+    return name;
+}
+
+std::string common_card_preset_auto(const std::string & model_path, const std::string & devices, std::string & why) {
+    std::error_code ec;
+    if (model_path.empty() || !std::filesystem::is_regular_file(model_path, ec)) {
+        throw std::invalid_argument("--preset auto needs a local model file (-m FILE) to read its architecture; "
+                                    "with a download (-hf) name the card preset yourself, e.g. --preset 24dense");
+    }
+    common_card_preset_auto_input in;
+    in.model_path = model_path;
+    in.table_on   = common_arch_defaults_enabled();
+    {
+        struct gguf_init_params gp = { /* .no_alloc = */ true, /* .ctx = */ nullptr };
+        gguf_context_ptr g(gguf_init_from_file(model_path.c_str(), gp));
+        auto u32 = [&](const std::string & key) -> int32_t {
+            const int64_t id = g ? gguf_find_key(g.get(), key.c_str()) : -1;
+            return id >= 0 && gguf_get_kv_type(g.get(), id) == GGUF_TYPE_UINT32 ? (int32_t) gguf_get_val_u32(g.get(), id) : 0;
+        };
+        const int64_t arch_id = g ? gguf_find_key(g.get(), "general.architecture") : -1;
+        if (arch_id >= 0 && gguf_get_kv_type(g.get(), arch_id) == GGUF_TYPE_STRING) {
+            in.arch = gguf_get_val_str(g.get(), arch_id);
+        }
+        // as the model loader: the MTP layers at the end of the stack are not model layers
+        in.n_layer = u32(in.arch + ".block_count") - u32(in.arch + ".nextn_predict_layers");
+        in.n_embd  = u32(in.arch + ".embedding_length");
+    }
+    ggml_backend_load_all();
+    const char * cap_env = std::getenv("GGML_CUDA_VRAM_CAP_MIB");
+    const size_t cap = cap_env && std::atoll(cap_env) > 0 ? (size_t) std::atoll(cap_env) : 0;
+    auto add_dev = [&](ggml_backend_dev_t dev) {
+        if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+            return;
+        }
+        size_t free = 0, total = 0;
+        ggml_backend_dev_memory(dev, &free, &total);
+        const size_t mib = total >> 20;
+        in.gpu_mib.push_back(cap ? std::min(cap, mib) : mib);
+    };
+    in.device_given = !devices.empty();
+    if (in.device_given) {
+        for (const auto & name : string_split<std::string>(devices, ',')) {
+            if (name == "none") {
+                continue; // no GPU: the resolver says so
+            }
+            auto * dev = ggml_backend_dev_by_name(name.c_str());
+            if (!dev) {
+                throw std::invalid_argument("--preset auto: unknown device '" + name + "' in --device (see --list-devices)");
+            }
+            add_dev(dev);
+        }
+    } else {
+        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+            add_dev(ggml_backend_dev_get(i));
+        }
+    }
+    return common_card_preset_auto_resolve(in, why);
+}

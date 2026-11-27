@@ -1,4 +1,5 @@
 #include "speculative.h"
+#include "visspec.h"
 #include "spec-lattice.h"
 
 #include "common.h"
@@ -1088,6 +1089,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
     bool    is_dflash2     = false;
     bool    is_mrope       = false;
+    bool    skip_media_rows = false; // VISSPEC-DRAFT: flag on and an M-RoPE target (common/visspec.h)
     int32_t selector_top_k = 0;
 
     // DFlash2 probabilistic drafting: one generator per sequence and the seed it was last seeded with (-1: reseed)
@@ -1357,6 +1359,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
         // embd batches on an M-RoPE draft need 4 position rows per token
         is_mrope = llama_model_rope_type(model_dft) == LLAMA_ROPE_TYPE_MROPE;
+        {
+            const auto rt_tgt = llama_model_rope_type(llama_get_model(this->params.ctx_tgt));
+            skip_media_rows = common_visspec_draft_enabled() && (rt_tgt == LLAMA_ROPE_TYPE_MROPE || rt_tgt == LLAMA_ROPE_TYPE_IMROPE);
+        }
         if (is_mrope) {
             free(batch_inject.pos);
             batch_inject.pos = (llama_pos *) malloc(sizeof(llama_pos) * 4 * llama_n_batch(ctx_dft));
@@ -1698,10 +1704,19 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         }
 
         const llama_pos pos_max = llama_memory_seq_pos_max(llama_get_memory(params.ctx_dft), seq_id);
-        if (pos_max < N - 1) {
+        // VISSPEC-DRAFT: with images kept out of the draft cache the token count is not the position count (an image
+        // has more rows than positions), so the complete draft cache ends at the target's last position, below N - 1
+        llama_pos pos_need = N - 1;
+        if (skip_media_rows) {
+            const llama_pos pos_max_tgt = llama_memory_seq_pos_max(llama_get_memory(params.ctx_tgt), seq_id);
+            if (pos_max_tgt >= 0) {
+                pos_need = std::min(pos_need, pos_max_tgt);
+            }
+        }
+        if (pos_max < pos_need) {
             LOG_WRN("%s: ctx_dft pos_max=%d < N-1=%d - process() did not run on every prefill ubatch. "
                     "Drafts may degrade.\n",
-                    __func__, (int) pos_max, N - 1);
+                    __func__, (int) pos_max, (int) pos_need);
         }
     }
 
@@ -1747,6 +1762,11 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         const bool has_tokens     = batch_in.token != nullptr;
         const bool has_embeddings = batch_in.embd  != nullptr;
         if ((!has_tokens && !has_embeddings) || (has_embeddings && is_mrope)) {
+            return true;
+        }
+        // VISSPEC-DRAFT (LLAMA_VISSPEC_DRAFT=1, default off): on an M-RoPE target no image row is mirrored, also not
+        // a one-row image batch (the pinned-position test below needs two rows to see an image)
+        if (has_embeddings && skip_media_rows) {
             return true;
         }
 
@@ -5371,6 +5391,29 @@ void common_speculative_set_seq_muted(common_speculative * spec, llama_seq_id se
         spec->muted.resize(seq_id + 1, 0);
     }
     spec->muted[seq_id] = muted;
+}
+
+bool common_speculative_media_jump_ok(const common_speculative * spec) {
+    if (spec == nullptr) {
+        return false;
+    }
+    bool block = false;
+    for (const auto & impl : spec->impls) {
+        switch (impl->type) {
+            case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
+            case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
+                block = true;
+                break;
+            case COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE:
+            case COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3:
+            case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:
+            case COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE:
+                return false;
+            default:
+                break;
+        }
+    }
+    return block;
 }
 
 bool common_speculative_last_round_copy(const common_speculative * spec, llama_seq_id seq_id) {
