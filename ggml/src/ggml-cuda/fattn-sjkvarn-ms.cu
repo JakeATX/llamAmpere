@@ -1091,11 +1091,13 @@ static void ms_launch(
         if constexpr (rot) {
             auto combine = bmerge ? flash_attn_combine_results<D, true, true> : flash_attn_combine_results<D, true, false>;
             combine<<<blocks_num_combine, block_dim_combine, nbytes_shared_combine, main_stream>>>(
-                dst_tmp.ptr, dst_tmp_meta.ptr, (float *) dst->data, parallel_blocks, lse_ptr);
+                dst_tmp.ptr, dst_tmp_meta.ptr, (float *) dst->data, parallel_blocks, lse_ptr,
+                /*l2_discard=*/false);  // [L2HINT] not wired for the multi-stream path
         } else {
             auto combine = bmerge ? flash_attn_combine_results<D, false, true> : flash_attn_combine_results<D, false, false>;
             combine<<<blocks_num_combine, block_dim_combine, nbytes_shared_combine, main_stream>>>(
-                dst_tmp.ptr, dst_tmp_meta.ptr, (float *) dst->data, parallel_blocks, lse_ptr);
+                dst_tmp.ptr, dst_tmp_meta.ptr, (float *) dst->data, parallel_blocks, lse_ptr,
+                /*l2_discard=*/false);  // [L2HINT] not wired for the multi-stream path
         }
         CUDA_CHECK(cudaGetLastError());
     }
