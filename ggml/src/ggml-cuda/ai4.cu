@@ -1,5 +1,6 @@
 // AI+ unit types (AITk_U) CUDA backend entry: reference and fast-path matmul dispatch.
 #include "ai4-mm.cuh"
+#include "wstable.cuh"
 #include "inksituq.cuh"
 #include "ai4.cuh"
 #include "inkpreq.cuh"
@@ -1828,6 +1829,9 @@ static int ai4_mmv_group_spec(ggml_backend_cuda_context & ctx, ggml_tensor * con
     if (N < 9 || N > 32) {
         return -1;
     }
+    if (ggml_cuda_wstable_has(GGML_CUDA_WSTABLE_DENSE_AI)) {
+        return 0;   // W-WSTABLE-AI: single products, which wstable-ai.cu slices like a <= 8-token verify
+    }
     const ggml_type t = dsts[0]->src[0]->type;
     const int64_t K = dsts[0]->src[0]->ne[0];
     if (!ai4_is_type(t) || ai4_ref_only_type(t)) {
@@ -2030,6 +2034,9 @@ bool ggml_cuda_ai_rms_norm_mul_prep(ggml_backend_cuda_context & ctx, const ggml_
     if (norm == nullptr || mul == nullptr || norm->src[0] == nullptr) {
         return false;
     }
+    if (ggml_cuda_wstable_has(GGML_CUDA_WSTABLE_DENSE_AI)) {
+        return false;   // W-WSTABLE-AI: a sliced consumer quantizes its own activations, so no fused prep at any width
+    }
     const ggml_tensor * x     = norm->src[0];
     const ggml_tensor * gamma = mul->src[0] == norm ? mul->src[1] : mul->src[0];
     if (gamma == nullptr || x->type != GGML_TYPE_F32 || gamma->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 ||
@@ -2065,6 +2072,9 @@ bool ggml_cuda_ai_rms_norm_mul_prep(ggml_backend_cuda_context & ctx, const ggml_
 bool ggml_cuda_ai_glu_prep(ggml_backend_cuda_context & ctx, const ggml_tensor * glu, int variant) {
     if (glu == nullptr || glu->op != GGML_OP_GLU || glu->src[0] == nullptr || glu->type != GGML_TYPE_F32) {
         return false;
+    }
+    if (ggml_cuda_wstable_has(GGML_CUDA_WSTABLE_DENSE_AI)) {
+        return false;   // W-WSTABLE-AI: as ggml_cuda_ai_rms_norm_mul_prep
     }
     const int glu_tag = ai4_glu_op_tag(ggml_get_glu_op(glu));
     if (glu_tag < 0) {
@@ -2127,6 +2137,9 @@ bool ggml_cuda_mul_mat_ai4_dense_glu(ggml_backend_cuda_context & ctx, const ggml
                                      ggml_tensor * glu, const ggml_tensor * down_next) {
     if (gate == nullptr || up == nullptr || glu == nullptr || !ai4_fast_ok(ctx)) {
         return false;
+    }
+    if (ggml_cuda_wstable_has(GGML_CUDA_WSTABLE_DENSE_AI)) {
+        return false;   // W-WSTABLE-AI: gate / up stay single products at every width (sliced at 9..64 tokens)
     }
     if (gate->op != GGML_OP_MUL_MAT || up->op != GGML_OP_MUL_MAT || glu->op != GGML_OP_GLU) {
         return false;

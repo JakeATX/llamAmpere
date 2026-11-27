@@ -20310,7 +20310,7 @@ struct test_wstable_ink_moe : public test_ink_nvfp4_moe {
 struct test_wstable_identity : public test_case {
     const int kind; // 0: Q8_0 dense, 1: Q8_0 head, 2: BF16 dense, 3: NVFP4 mmid, 4: Q8_0 mmid, 5: win INKREL, 6: far 4/4,
                     // 7: far 4/4 as the INKKV v2 far node (fused rotation + LSE output, inksj marker; WSTABLEFIX)
-                    // 8: AI+ dense MUL_MAT, unit or trellis ai_type, K -> M (W-WSTABLE-AI, bit 64)
+                    // 8: AI+ unit-weight dense MUL_MAT, ai_type K -> M (W-WSTABLE-AI, bit 64)
     const int64_t T_wide;
     const int64_t T_ref;
     const ggml_type ai_type;
@@ -20721,17 +20721,13 @@ static void add_wstable_cases(std::vector<std::unique_ptr<test_case>> & cases, b
     cases.emplace_back(new test_wstable_identity(7, 33, 8));
     cases.emplace_back(new test_wstable_identity(7, 64, 8));
     cases.emplace_back(new test_wstable_identity(7, 16, 8));
-    // W-WSTABLE-AI (bit 64): 24dense P76 dense shapes (AIT5_U unit: attention / GDN projections; AIT3 / AIT4 trellis:
-    // FFN), plus one other unit type. T = 33 / 64 / 16 sliced into <= 8 columns vs a 5 / 8-token product.
+    // W-WSTABLE-AI (bit 64): 24dense P76 AIT5_U shapes (attention / GDN projections) plus one other unit type, prefix
+    // columns of T = 33 / 64 / 16 vs a 5 / 8-token product, CUDA vs CPU too. The trellis FFN types (AIT3 / AIT4: no CPU
+    // MUL_MAT, so this harness skips them) and every column of the wide product: GGML_TEST_WSTABLE_AI=1 (CUDA only).
     cases.emplace_back(new test_wstable_identity(8, 33, 8, GGML_TYPE_AIT5_U, 5120, 10240));   // attn_qkv
     cases.emplace_back(new test_wstable_identity(8, 33, 5, GGML_TYPE_AIT5_U, 5120, 10240));
     cases.emplace_back(new test_wstable_identity(8, 64, 8, GGML_TYPE_AIT5_U, 5120, 6144));    // attn_gate
     cases.emplace_back(new test_wstable_identity(8, 16, 8, GGML_TYPE_AIT5_U, 5120, 6144));
-    cases.emplace_back(new test_wstable_identity(8, 33, 8, GGML_TYPE_AIT3,   5120, 17408));   // ffn_gate / up
-    cases.emplace_back(new test_wstable_identity(8, 33, 5, GGML_TYPE_AIT3,   17408, 5120));   // ffn_down
-    cases.emplace_back(new test_wstable_identity(8, 64, 8, GGML_TYPE_AIT4,   5120, 17408));
-    cases.emplace_back(new test_wstable_identity(8, 33, 8, GGML_TYPE_AIT4,   17408, 5120));
-    cases.emplace_back(new test_wstable_identity(8, 16, 5, GGML_TYPE_AIT4,   17408, 5120));
     cases.emplace_back(new test_wstable_identity(8, 33, 8, GGML_TYPE_AIT4_U, 6144, 5120));
 }
 
@@ -28908,6 +28904,111 @@ static int run_u2_mmv_check(const char * dir) {
 // activations at the 27B shapes, N around the 9..64 window of GGML_CUDA_AIT_MIDT_SPLIT / GGML_CUDA_AIT_MIDT_MAX_T. Each case is
 // computed GGML_TEST_AIT_REPEAT times (default 8) and must repeat bitwise; the first output goes to <dir>/ait<k>_m<M>_k<K>_n<N>.f32,
 // so runs with different env (or bundles) can be compared offline (cmp for identity, NMSE for the split-K arm).
+// [W-WSTABLE-AI] GGML_TEST_WSTABLE_AI=1: CUDA-only width identity of AI+ dense products (the CPU backend has no trellis
+// MUL_MAT, so the shared test harness skips those cases). One graph per shape: the wide product at T_wide, and the same
+// columns as consecutive T_ref-column products (the copy-off verify). Every column of the wide product is compared with
+// its chunk; with GGML_CUDA_WSTABLE bit 64 set the max diff must be exactly 0. Bit off: diffs are reported only.
+// Unit weights follow GGML_TEST_SEED (default 1234 here), trellis weights a fixed seed.
+static int run_wstable_ai_check() {
+    ggml_backend_load_all();
+    ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+    if (!dev) { fprintf(stderr, "wsai: no GPU backend\n"); return 1; }
+    ggml_backend_t be = ggml_backend_dev_init(dev, nullptr);
+    if (getenv("GGML_TEST_SEED") == nullptr) {
+        setenv("GGML_TEST_SEED", "1234", 0);
+    }
+    const char * e = getenv("GGML_CUDA_WSTABLE");
+    const bool bit_on = e != nullptr && (strtoul(e, nullptr, 0) & 64u) != 0;
+    struct shape { ggml_type t; int64_t K, M; };
+    // P76 (24dense): AIT5_U attention / GDN projections, AIT3 / AIT4 trellis FFN; plus one other unit type
+    const shape shapes[] = {
+        { GGML_TYPE_AIT5_U, 5120, 10240 }, { GGML_TYPE_AIT5_U, 5120, 6144 },
+        { GGML_TYPE_AIT3, 5120, 17408 }, { GGML_TYPE_AIT3, 17408, 5120 },
+        { GGML_TYPE_AIT4, 5120, 17408 }, { GGML_TYPE_AIT4, 17408, 5120 },
+        { GGML_TYPE_AIT4_U, 6144, 5120 },
+    };
+    std::mt19937 rng(0x5A1u);
+    std::uniform_real_distribution<float> ux(-0.5f, 0.5f);
+    int fails = 0, cases = 0;
+    for (const shape & sh : shapes) {
+        for (auto wr : std::vector<std::pair<int64_t, int64_t>>{ { 33, 8 }, { 33, 5 }, { 64, 8 }, { 16, 8 }, { 9, 8 }, { 40, 7 } }) {
+            const int64_t Tw = wr.first, Tr = wr.second, nch = (Tw + Tr - 1) / Tr;
+            ggml_init_params ip = { (size_t) (nch + 8) * ggml_tensor_overhead() * 2 + ggml_graph_overhead(), nullptr, true };
+            ggml_context * ctx = ggml_init(ip);
+            ggml_tensor * a = ggml_new_tensor_2d(ctx, sh.t, sh.K, sh.M);
+            ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, sh.K, Tw);
+            ggml_tensor * yw = ggml_mul_mat(ctx, a, b);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, yw);
+            std::vector<ggml_tensor *> yr;
+            for (int64_t c = 0; c < nch; ++c) {
+                const int64_t len = std::min(Tr, Tw - c * Tr);
+                ggml_tensor * bv = ggml_view_2d(ctx, b, sh.K, len, b->nb[1], (size_t) (c * Tr) * b->nb[1]);
+                yr.push_back(ggml_mul_mat(ctx, a, bv));
+                ggml_build_forward_expand(gf, yr.back());
+            }
+            char nm[96];
+            snprintf(nm, sizeof(nm), "wsai %s K=%lld M=%lld T=%lld/%lld", ggml_type_name(sh.t), (long long) sh.K, (long long) sh.M,
+                     (long long) Tw, (long long) Tr);
+            if (!ggml_backend_supports_op(be, yw)) {
+                printf("%s: not supported FAIL\n", nm);
+                ++fails;
+                ggml_free(ctx);
+                continue;
+            }
+            ggml_backend_buffer_t bb = ggml_backend_alloc_ctx_tensors(ctx, be);
+            if (ggml_ai4_rate(sh.t) != 0) {
+                init_tensor_ai4_random(a);
+            } else {
+                init_tensor_ait_random(a);
+            }
+            std::vector<float> x((size_t) (Tw * sh.K));
+            for (auto & v : x) { v = ux(rng); }
+            ggml_backend_tensor_set(b, x.data(), 0, x.size() * sizeof(float));
+            ++cases;
+            if (ggml_backend_graph_compute(be, gf) != GGML_STATUS_SUCCESS) {
+                printf("%s: graph compute FAIL\n", nm);
+                ++fails;
+                ggml_backend_buffer_free(bb);
+                ggml_free(ctx);
+                continue;
+            }
+            std::vector<float> gw((size_t) (Tw * sh.M)), gr;
+            ggml_backend_tensor_get(yw, gw.data(), 0, gw.size() * sizeof(float));
+            double max_diff = 0.0, max_abs = 0.0;
+            int64_t n_diff = 0, first_col = -1;
+            bool finite = true;
+            for (int64_t c = 0; c < nch; ++c) {
+                const int64_t len = yr[c]->ne[1];
+                gr.resize((size_t) (len * sh.M));
+                ggml_backend_tensor_get(yr[c], gr.data(), 0, gr.size() * sizeof(float));
+                for (int64_t j = 0; j < len; ++j) {
+                    for (int64_t m = 0; m < sh.M; ++m) {
+                        const float w = gw[(size_t) ((c * Tr + j) * sh.M + m)], r = gr[(size_t) (j * sh.M + m)];
+                        finite = finite && std::isfinite(w) && std::isfinite(r);
+                        const double d = std::fabs((double) w - (double) r);
+                        max_abs = std::max(max_abs, std::fabs((double) r));
+                        if (d != 0.0) {
+                            ++n_diff;
+                            if (first_col < 0) { first_col = c * Tr + j; }
+                        }
+                        max_diff = std::max(max_diff, d);
+                    }
+                }
+            }
+            const bool ok = finite && (!bit_on || max_diff == 0.0);
+            printf("%s: max_diff=%.3g (scale %.3g) diff_elems=%lld first_col=%lld %s\n", nm, max_diff, max_abs, (long long) n_diff,
+                   (long long) first_col, ok ? "OK" : "FAIL");
+            fails += !ok;
+            ggml_backend_buffer_free(bb);
+            ggml_free(ctx);
+        }
+    }
+    printf("wsai: %d cases, %d FAIL, bit 64 %s\n", cases, fails, bit_on ? "on (exact)" : "off (report only)");
+    ggml_backend_free(be);
+    return fails == 0 ? 0 : 1;
+}
+
 static int run_ait_midt_check(const char * dir) {
     ggml_backend_load_all();
     ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
@@ -30571,6 +30672,9 @@ int main(int argc, char ** argv) {
     }
     if (const char * od = getenv("GGML_TEST_AIT_MIDT_OUT")) {
         return run_ait_midt_check(od);
+    }
+    if (getenv("GGML_TEST_WSTABLE_AI") != nullptr) {
+        return run_wstable_ai_check();
     }
     if (const char * nk = getenv("GGML_TEST_NK_PF_MM")) {
         if (atoi(nk) != 0) {

@@ -2915,8 +2915,9 @@ private:
         {
             // LLAMA_RTB_COPYCTL_WSTABLE (COPYFIX item 3, default off): with copy-first on, verify widths 9..64 (the
             // copy rounds; drafter rounds are <= 8 rows) run as width-stable slices, so a copy verify gives the same
-            // logits as a drafter-width one. 1 = all bits (63), any other number = the GGML_CUDA_WSTABLE mask. A set
-            // GGML_CUDA_WSTABLE wins. The mask is read at the first CUDA op, after this point.
+            // logits as a drafter-width one. 1 = bits 1..32 (63), any other number = the GGML_CUDA_WSTABLE mask. A set
+            // GGML_CUDA_WSTABLE wins. Bit 64 (AI+ dense products, W-WSTABLE-AI) is left out of 1 until its 24dense
+            // KLD and speed gate is in: pass 127 to include it. The mask is read at the first CUDA op, after this point.
             const char * ws = std::getenv("LLAMA_RTB_COPYCTL_WSTABLE");
             if (params.speculative.copy_first > 0 && ws != nullptr && ws[0] != '\0' && std::strcmp(ws, "0") != 0) {
                 const char * cur = std::getenv("GGML_CUDA_WSTABLE");

@@ -8,7 +8,9 @@
 // whole-model KLD 2.7e-4 between a 33-token and an 8-token verify). With the bit set, a 9..64-token product runs as
 // ceil(T/8) balanced slices of <= 8 columns through the same entry, so every column takes exactly the route and
 // summation order of a <= 8-token verify. Host code only: no device code changes. Costs speed (one weight pass, one
-// launch and one activation prep per slice).
+// launch and one activation prep per slice). With the bit set the opt-in AI+ fusions that would bypass the slicer
+// (GGML_CUDA_AI_AUTO / _FUSE_ACT / _FUSE_GLU / _MMV_GROUP_SPEC) decline in ai4.cu, at every width, so all widths run
+// single products on the same kernels.
 #include "wstable-ai.cuh"
 #include "wstable.cuh"
 #include "ai4-mm.cuh"
@@ -40,9 +42,12 @@ bool ggml_cuda_wstable_ai_mul_mat(ggml_backend_cuda_context & ctx, const ggml_te
     }
     ggml_cuda_wstable_log_once(GGML_CUDA_WSTABLE_DENSE_AI, unit ? "dense-ai unit" : "dense-ai trellis", T, plan);
 
-    // src1 and dst are contiguous, so token row r sits at r*nb[1] whatever ne[2] / ne[3] are: each slice is a flat
-    // [K, len] / [M, len] view. K % 128 == 0 (both entries assert it) keeps every slice start 16-B aligned (ait5a16 /
-    // quantize_act float4 loads).
+    // src1 and dst are contiguous, so token row r sits at r*K / r*M floats whatever ne[1..3] are (not r*nb[1]:
+    // ggml_is_contiguous skips the stride of a size-1 dim, e.g. a permuted [K, 1, T]): each slice is a dense [K, len] /
+    // [M, len] view. K % 128 == 0 (both entries assert it) keeps every slice start 16-B aligned (ait5a16 / quantize_act
+    // float4 loads).
+    const size_t xrow = (size_t) K*sizeof(float);
+    const size_t yrow = (size_t) M*sizeof(float);
     for (int s = 0; s < plan.n; ++s) {
         const int64_t off = plan.off[s];
         const int64_t len = plan.len[s];
@@ -51,17 +56,21 @@ bool ggml_cuda_wstable_ai_mul_mat(ggml_backend_cuda_context & ctx, const ggml_te
         x.ne[1] = len;
         x.ne[2] = 1;
         x.ne[3] = 1;
-        x.nb[2] = x.nb[1]*len;
+        x.nb[0] = sizeof(float);
+        x.nb[1] = xrow;
+        x.nb[2] = xrow*len;
         x.nb[3] = x.nb[2];
-        x.data  = (char *) src1->data + off*src1->nb[1];
+        x.data  = (char *) src1->data + off*xrow;
 
         ggml_tensor y = *dst;
         y.ne[1] = len;
         y.ne[2] = 1;
         y.ne[3] = 1;
-        y.nb[2] = y.nb[1]*len;
+        y.nb[0] = sizeof(float);
+        y.nb[1] = yrow;
+        y.nb[2] = yrow*len;
         y.nb[3] = y.nb[2];
-        y.data  = (char *) dst->data + off*dst->nb[1];
+        y.data  = (char *) dst->data + off*yrow;
         // no activation-prep cache key: ggml_cuda_mul_mat_ai4 keys ai_prep_cache on dst->src[1], and a stack copy's
         // address is reused by the next slice / product within the same graph epoch (a stale hit would be wrong data)
         y.src[1] = nullptr;
