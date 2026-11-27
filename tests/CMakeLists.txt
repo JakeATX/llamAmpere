@@ -173,6 +173,7 @@ llama_build(test-recurrent-state-rollback.cpp)
 llama_build(test-gdn-replay-lanes.cpp) # [TAG_GDN_REPLAY_LANES] joint vs split replay; needs a GDN model (-m)
 llama_build(test-dspine-rollback.cpp)
 llama_build(test-fit-recurrent-noalloc.cpp)
+llama_build(test-spec-grammar-draft.cpp) # --spec-grammar-forced: draft cut/fill checks; needs a model vocab (argv[1])
 llama_build(test-output-buffer-reuse.cpp)
 llama_build(test-peer-experts.cpp LINK ggml) # GGML_PEER_EXPERTS transport; needs a CUDA device (same device twice is fine)
 llama_build(test-inkmiss-cpu.cpp LINK ggml) # [INKMISS] CPU MUL_MAT_ID hashes: run flags off vs GGML_CPU_NVFP4_GROUPED=1 GGML_CPU_AI4_SCHEDULE=1, must match
@@ -749,6 +750,8 @@ if (NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64|i[3-6]86")
 endif()
 llama_build_and_test(test-moe-iq-signs.cpp)   # compile-time IQ sign bytes vs runtime ksigns_iq2xs
 llama_build_and_test(test-moe-cs-plan.cpp)   # fork AIPFIX: CPU-split planner greedy step + per-type probe cost table
+llama_build_and_test(test-moe-swap-async-gate.cpp)   # GGML_MOE_SWAP_ASYNC_AUTO: blocking/async planner gate
+llama_build_and_test(test-moe-swap-residency.cpp)    # GGML_MOE_SWAP_RESIDENCY_SCAN: scan == per-candidate lookup
 
 llama_build_and_test(test-backend-tensor.cpp LINK ggml)
 if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)

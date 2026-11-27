@@ -6246,6 +6246,10 @@ build_graph:
         ggml_backend_sched_synchronize(compute_peer->sched.get());
     }
 
+    // Window kind for the expert cache's decode-only host policies (GGML_MOE_SWAP_ASYNC_AUTO): every token an output,
+    // at most 8 tokens per sequence. A store into the session; nothing that is computed depends on it.
+    ggml_backend_sched_moe_cache_set_decode_window(sched.get(), !cparams.embeddings && n_outputs == (int32_t) ubatch.n_tokens &&
+            ubatch.n_tokens <= 8 * std::max<uint32_t>(1, cparams.n_seq_max));
     if (cparams.moe_skip_tail > 0 || cparams.moe_skip_mass) {
         // Lossy expert skipping only in one sequence's decode or verify window (every token an output, at most
         // 8 tokens); prompt processing and windows that mix requests stay exact. The scheduler only acts on a change.

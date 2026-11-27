@@ -1509,6 +1509,164 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
     return common_sampler_sample_and_accept_n(gsmpl, ctx, idxs, draft, grammar_first, is_stop);
 }
 
+// vocabulary lookups for common_sampler_grammar_draft; the caller owns the cache (no process-wide map keyed by a
+// vocab address that a later model could reuse)
+struct common_grammar_draft_vocab {
+    const llama_vocab *                          vocab   = nullptr;
+    int32_t                                      n_vocab = 0;
+    std::unordered_map<std::string, llama_token> by_piece; // text piece -> token (first token with that piece)
+    std::vector<std::pair<char, llama_token>>    bytes;    // single-byte pieces, used to probe the grammar one char at a time
+    std::vector<llama_token>                     eog;
+    size_t                                       max_piece = 0;
+};
+using grammar_draft_vocab = common_grammar_draft_vocab;
+
+static const grammar_draft_vocab & grammar_draft_vocab_get(const llama_vocab * vocab, common_grammar_draft_vocab_ptr & cache) {
+    const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+    if (cache && cache->vocab == vocab && cache->n_vocab == n_vocab) {
+        return *cache;
+    }
+    auto gv = std::make_shared<common_grammar_draft_vocab>();
+    gv->vocab   = vocab;
+    gv->n_vocab = n_vocab;
+    for (llama_token t = 0; t < n_vocab; t++) {
+        if (llama_vocab_is_eog(vocab, t)) {
+            gv->eog.push_back(t);
+            continue;
+        }
+        const std::string piece = common_token_to_piece(vocab, t, false); // control tokens render empty
+        if (piece.empty() || gv->by_piece.count(piece)) {
+            continue;
+        }
+        gv->by_piece.emplace(piece, t);
+        gv->max_piece = std::max(gv->max_piece, piece.size());
+        if (piece.size() == 1) {
+            gv->bytes.emplace_back(piece[0], t);
+        }
+    }
+    cache = std::move(gv);
+    return *cache;
+}
+
+static bool grammar_allows(llama_sampler * grmr, llama_token token) {
+    llama_token_data       td  = { token, 0.0f, 0.0f };
+    llama_token_data_array arr = { &td, 1, -1, false };
+    llama_sampler_apply(grmr, &arr);
+    return td.logit != -INFINITY;
+}
+
+// the text the grammar forces from its current state: one char at a time while exactly one byte (and no end of
+// generation) can follow; stops at a non-ASCII byte
+static std::string grammar_forced_text(llama_sampler * grmr, const grammar_draft_vocab & gv, size_t n_max) {
+    std::string out;
+    llama_sampler * probe = llama_sampler_clone(grmr);
+    while (out.size() < n_max) {
+        bool can_end = false;
+        for (const llama_token t : gv.eog) {
+            if (grammar_allows(probe, t)) {
+                can_end = true;
+                break;
+            }
+        }
+        if (can_end) {
+            break;
+        }
+        int         n_ok = 0;
+        char        c_ok = 0;
+        llama_token t_ok = LLAMA_TOKEN_NULL;
+        for (const auto & [c, t] : gv.bytes) {
+            if (grammar_allows(probe, t)) {
+                c_ok = c;
+                t_ok = t;
+                if (++n_ok > 1) {
+                    break;
+                }
+            }
+        }
+        if (n_ok != 1 || (unsigned char) c_ok >= 0x80) {
+            break;
+        }
+        out += c_ok;
+        llama_sampler_accept(probe, t_ok);
+    }
+    llama_sampler_free(probe);
+    return out;
+}
+
+common_sampler_grammar_draft_stats common_sampler_grammar_draft(struct common_sampler * gsmpl, const struct llama_vocab * vocab, llama_tokens & draft, std::vector<std::vector<llama_token_data>> & draft_q, int32_t n_max, common_grammar_draft_vocab_ptr & vocab_cache) {
+    common_sampler_grammar_draft_stats stats;
+    if (!gsmpl || draft.empty() || !grammar_should_apply(gsmpl)) {
+        return stats;
+    }
+    const int64_t t_start = ggml_time_us();
+    const auto &  gv      = grammar_draft_vocab_get(vocab, vocab_cache);
+
+    llama_sampler * grmr = llama_sampler_clone(gsmpl->grmr);
+    try {
+        // 1. keep the draft up to the first token the grammar rejects
+        size_t keep  = 0;
+        bool   ended = false; // no grammar state to continue from: an end-of-generation token or a rejected token
+        for (; keep < draft.size(); keep++) {
+            if (!grammar_allows(grmr, draft[keep])) {
+                break;
+            }
+            if (llama_vocab_is_eog(vocab, draft[keep])) {
+                keep++;
+                ended = true;
+                break;
+            }
+            llama_sampler_accept(grmr, draft[keep]);
+        }
+        if (keep == 0) {
+            keep  = 1; // the first token is rejected: keep it so the round still verifies, append nothing after it
+            ended = true;
+        }
+        if (keep < draft.size()) {
+            stats.n_cut = (int32_t) (draft.size() - keep);
+            draft.resize(keep);
+            if (!draft_q.empty()) {
+                draft_q.resize(keep);
+            }
+        }
+
+        // 2. fill up with forced text: the longest vocabulary token that is a prefix of it, repeatedly
+        std::string forced;
+        while (!ended && (int32_t) draft.size() < n_max) {
+            if (forced.empty()) {
+                forced = grammar_forced_text(grmr, gv, 4*gv.max_piece);
+                if (forced.empty()) {
+                    break;
+                }
+            }
+            llama_token tok = LLAMA_TOKEN_NULL;
+            size_t      len = std::min(forced.size(), gv.max_piece);
+            for (; len > 0; len--) {
+                const auto it = gv.by_piece.find(forced.substr(0, len));
+                if (it != gv.by_piece.end()) {
+                    tok = it->second;
+                    break;
+                }
+            }
+            if (tok == LLAMA_TOKEN_NULL || !grammar_allows(grmr, tok)) {
+                break;
+            }
+            llama_sampler_accept(grmr, tok);
+            draft.push_back(tok);
+            if (!draft_q.empty()) {
+                draft_q.push_back({ { tok, 0.0f, 1.0f } });
+            }
+            forced.erase(0, len);
+            stats.n_forced++;
+        }
+    } catch (const std::exception & e) {
+        LOG_WRN("%s: grammar check of the draft stopped: %s\n", __func__, e.what());
+    }
+    llama_sampler_free(grmr);
+
+    stats.t_us = std::max<int64_t>(1, ggml_time_us() - t_start); // > 0 marks "the grammar check ran"
+    return stats;
+}
+
 bool common_sampler_pq_supported(const struct common_sampler * gsmpl) {
     if (!gsmpl || gsmpl->grmr || gsmpl->rbudget) {
         return false;

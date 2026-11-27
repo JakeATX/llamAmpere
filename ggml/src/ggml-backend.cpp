@@ -3833,6 +3833,13 @@ void ggml_backend_sched_moe_cache_set_skip_tail(ggml_backend_sched_t sched, int 
     sched->moe_skip_tail_session = sched->moe_cache_session;
 }
 
+void ggml_backend_sched_moe_cache_set_decode_window(ggml_backend_sched_t sched, bool decode) {
+    if (!sched || !sched->moe_cache_session || !sched->moe_cache_api.set_decode_window) {
+        return;
+    }
+    sched->moe_cache_api.set_decode_window(sched->moe_cache_session, decode);
+}
+
 void ggml_backend_sched_set_moe_cache(
         ggml_backend_sched_t sched, enum ggml_moe_cache_mode mode, size_t budget_mib) {
     GGML_ASSERT(sched);

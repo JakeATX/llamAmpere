@@ -484,6 +484,8 @@ struct common_params_speculative {
 
     common_params_speculative_ngram_cache ngram_cache;
 
+    bool grammar_forced = false; // --spec-grammar-forced: cut drafts at the first grammar-rejected token, append forced tokens
+
     bool has_dft() const {
         return !draft.mparams.empty();
     }

@@ -174,6 +174,23 @@ json server_slot_stats::to_json() const {
         base["draft_n_accepted"] = n_draft_accepted;
     }
 
+    if (receipt) { // request asked for "receipt": true; the default timings JSON is unchanged
+        base["receipt"] = {
+            {"token_hash",  string_format("%016llx", (unsigned long long) receipt_hash)},
+            {"hash",        "fnv1a64-token-ids-int32le"},
+            {"n_tokens",    receipt_n},
+            {"cache_n",     n_prompt_cached},
+            {"cache_state", n_prompt_cached > 0 ? "reused" : "cold"},
+        };
+    }
+
+    if (t_grammar_us > 0) { // --spec-grammar-forced only: the default timings JSON is unchanged
+        base["draft_rounds"]         = n_draft_verif_steps;
+        base["draft_grammar_cut"]    = n_grammar_cut;
+        base["draft_grammar_forced"] = n_grammar_forced;
+        base["draft_grammar_ms"]     = t_grammar_us / 1000.0;
+    }
+
     return base;
 }
 

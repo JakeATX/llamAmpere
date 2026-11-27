@@ -49,6 +49,8 @@ static void moe_cache_register_stub(const void * owner) {
 #include "moe-cpu-split.h"
 #include "moe-cs-greedy.h"
 #include "moe-hf-copy.cuh"
+#include "moe-swap-async-gate.h"
+#include "moe-swap-residency.h"
 #include "unary.cuh"
 
 #include <algorithm>
@@ -1259,6 +1261,13 @@ struct moe_cache_session {
     std::unique_ptr<moe_cache_session> swap_snapshot;
     std::future<moe_swap_decision> swap_decision;
     double swap_async_ms_total = 0;
+    // GGML_MOE_SWAP_ASYNC_AUTO=1: measured blocking/async planner choice (moe-swap-async-gate.h)
+    moe_swap_async_gate swap_async_gate;
+    std::chrono::steady_clock::time_point swap_async_gate_last;
+    bool swap_async_gate_started = false;
+    double swap_async_gate_plan_ms = 0.0; // blocking planner time in the scope being measured
+    // window kind of the graph being computed (set_decode_window; true when no hint arrives)
+    std::atomic<bool> swap_window_decode{true};
     moe_swap_write * swap_writes_host[2] = {};
     cudaEvent_t swap_writes_event[2] = {};
     int swap_writes_cap = 0;
@@ -8763,6 +8772,15 @@ static std::vector<moe_swap_pair> moe_cache_swap_plan(moe_cache_session & sessio
     using pair = moe_swap_pair;
     std::unordered_map<moe_cache_pool *, std::vector<cand>> cands;
     n_cands = 0;
+    // GGML_MOE_SWAP_RESIDENCY_SCAN=1: snapshot pool membership once into a scratch indexed by the
+    // counter offsets (they index the experts uniquely) instead of one hash lookup per candidate;
+    // =2 also asserts the scan matches the lookup. Unset/0: the per-candidate lookup (base behaviour).
+    static const int residency_mode = [] {
+        const char * v = getenv("GGML_MOE_SWAP_RESIDENCY_SCAN");
+        return v && strcmp(v, "2") == 0 ? 2 : v && strcmp(v, "1") == 0 ? 1 : 0;
+    }();
+    std::vector<uint8_t> resident;
+    size_t residency_checks = 0;
     if (!session.swap_whole) {
         for (auto & entry : session.device_tables) {
             auto & table = entry.second;
@@ -8774,6 +8792,16 @@ static std::vector<moe_swap_pair> moe_cache_swap_plan(moe_cache_session & sessio
                     }
                 }
             }
+        }
+        if (residency_mode) {
+            resident.assign(n, 0);
+            for (const auto & pool : device.pools) {
+                const bool marked = moe_swap_residency_mark(resident, pool.get(), session.device_tables);
+                GGML_ASSERT(marked && "swap residency scan: count offsets out of range");
+            }
+        }
+        for (auto & entry : session.device_tables) {
+            auto & table = entry.second;
             if (!table.swap_pool) {
                 continue;
             }
@@ -8781,13 +8809,25 @@ static std::vector<moe_swap_pair> moe_cache_swap_plan(moe_cache_session & sessio
             auto & list = cands[&pool];
             for (int32_t e = 0; e < (int32_t)table.desc.n_expert; ++e) {
                 const float score = session.swap_score[table.count_offset + e];
-                if (score <= session.swap_margin || table.permanent[e] || pool.map.count({table.desc.data, e})) {
+                if (score <= session.swap_margin || table.permanent[e]) {
+                    continue;
+                }
+                const bool present = residency_mode ? resident[table.count_offset + e] != 0 :
+                    pool.map.count({table.desc.data, e}) != 0;
+                if (residency_mode == 2) { GGML_ASSERT(present == (pool.map.count({table.desc.data, e}) != 0)); }
+                residency_checks += residency_mode != 0;
+                if (present) {
                     continue;
                 }
                 list.push_back({score, &table, e});
                 ++n_cands;
             }
         }
+    }
+    // own counter: the async planner runs on a snapshot whose swap_updates stays 0
+    static std::atomic<uint64_t> residency_plans{0};
+    if (residency_mode && [] { const uint64_t k = residency_plans++; return k < 4 || k % 64 == 0; }()) {
+        GGML_LOG_WARN("[moe-cache] swap residency scan: mode=%d checks=%zu\n", residency_mode, residency_checks);
     }
     std::vector<pair> pairs;
     const size_t limit = (size_t)session.swap_max;
@@ -9235,6 +9275,31 @@ static void moe_cache_swap_step(moe_cache_session & session) {
         return;
     }
     const uint64_t scope = ++session.swap_scopes;
+    // GGML_MOE_SWAP_ASYNC_AUTO=1 (default off, ignored when GGML_MOE_SWAP_ASYNC is set non-zero): close the
+    // previous scope's measurement (wall time since its start, blocking planner time inside it).
+    static const bool async_forced = getenv("GGML_MOE_SWAP_ASYNC") && atoi(getenv("GGML_MOE_SWAP_ASYNC")) != 0;
+    static const bool async_auto = !async_forced && getenv("GGML_MOE_SWAP_ASYNC_AUTO") && atoi(getenv("GGML_MOE_SWAP_ASYNC_AUTO")) != 0;
+    if (async_auto) {
+        auto & gate = session.swap_async_gate;
+        const auto now = std::chrono::steady_clock::now();
+        // the scope that just ended ran the graph the last window hint was set for
+        if (session.swap_async_gate_started && gate.on_scope(
+                std::chrono::duration<double, std::milli>(now - session.swap_async_gate_last).count(),
+                session.swap_async_gate_plan_ms, session.swap_window_decode.load(std::memory_order_relaxed))) {
+            GGML_LOG_WARN("[moe-cache] swap async gate: phase=%s plan_share=%.4f blocking_mean_ms=%.3f async_mean_ms=%.3f decisions=%u scope=%llu (decode scopes)\n",
+                    gate.phase == moe_swap_async_gate_phase::trial_async ? "trial-async" :
+                    gate.phase == moe_swap_async_gate_phase::keep_async ? "keep-async" :
+                    gate.phase == moe_swap_async_gate_phase::keep_blocking ? "keep-blocking" : "measure-blocking",
+                    gate.plan_share, gate.blocking_mean_ms, gate.async_mean_ms, gate.n_decisions, (unsigned long long) scope);
+        }
+        if (!session.swap_async_gate_started) {
+            GGML_LOG_WARN("[moe-cache] swap async gate: engaged windows=%u min_share=%.3f max_slowdown=%.3f recheck=%u (starts blocking, decode scopes only)\n",
+                    gate.windows, gate.min_share, gate.max_slowdown, gate.recheck);
+        }
+        session.swap_async_gate_started = true;
+        session.swap_async_gate_last = now;
+        session.swap_async_gate_plan_ms = 0.0;
+    }
     // 1) Publish fills whose bytes landed (normally during the graph just enqueued).
     if (!session.swap_inflight.empty()) {
         const cudaError_t q = cudaEventQuery(session.swap_copy_event);
@@ -9275,7 +9340,7 @@ static void moe_cache_swap_step(moe_cache_session & session) {
             session.swap_counts_pending = false;
             if (q == cudaSuccess) {
                 moe_swap_fill_policy_counts(session);
-                static const bool async = getenv("GGML_MOE_SWAP_ASYNC") && atoi(getenv("GGML_MOE_SWAP_ASYNC")) != 0;
+                const bool async = async_forced || (async_auto && session.swap_async_gate.use_async());
                 if (async) {
                     try {
                         const auto start = std::chrono::steady_clock::now();
@@ -9291,6 +9356,7 @@ static void moe_cache_swap_step(moe_cache_session & session) {
                     }
                 } else {
                     auto result = moe_cache_swap_run_plan(session);
+                    session.swap_async_gate_plan_ms += result.ms;
                     moe_cache_swap_apply_decision(session, result.pairs, result.candidates, result.ms);
                 }
             } else {
@@ -14200,6 +14266,12 @@ static int moe_cache_device_prepare(void * opaque, const ggml_moe_cache_tensor_d
 #endif
 }
 
+static void moe_cache_set_decode_window(void * opaque, bool decode) {
+    if (auto * session = (moe_cache_session *) opaque) {
+        session->swap_window_decode.store(decode, std::memory_order_relaxed);
+    }
+}
+
 static void moe_cache_set_skip_tail(void * opaque, int rank, bool mass) {
     auto * session = (moe_cache_session *) opaque;
     if (!session || rank < 0 || rank > 9) {
@@ -14307,6 +14379,7 @@ static void moe_cache_register(const void * owner) {
     api.prompt_resume = moe_cache_prompt_resume;
     api.resident = moe_cache_resident;
     api.set_skip_tail = moe_cache_set_skip_tail;
+    api.set_decode_window = moe_cache_set_decode_window;
     ggml_moe_cache_register(&api);
 }
 

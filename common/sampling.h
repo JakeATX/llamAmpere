@@ -4,6 +4,7 @@
 
 #include "common.h"
 
+#include <memory>
 #include <functional>
 #include <random>
 #include <string>
@@ -217,6 +218,26 @@ const std::vector<float> & common_sampler_get_pq_trace(const struct common_sampl
 // [MBFIX] draft position where the last common_sampler_sample_and_accept_n_pq call first kept a draft token that the
 // exact rule had rejected (mode-biased MTP rescue); -1 when it made none. The exact rule would have accepted this many.
 int32_t common_sampler_get_first_rescue(const struct common_sampler * gsmpl);
+
+// Grammar-checked speculative draft (--spec-grammar-forced, default off). With an active grammar, walks the draft
+// on a copy of the grammar state (the sampler itself is not changed):
+//   1. cuts the draft at the first token the grammar rejects (keeping at least one token, so the round still verifies)
+//   2. while the draft is shorter than n_max, appends the longest vocabulary token that is a prefix of the text the
+//      grammar forces next (the text is forced when exactly one character, and no end-of-generation, can follow)
+// draft_q (if not empty) is kept one entry per draft token; an appended token gets a one-hot entry.
+// Verification is unchanged: every draft token is still checked against the target.
+struct common_sampler_grammar_draft_stats {
+    int32_t n_cut    = 0; // draft tokens removed because the grammar rejects them
+    int32_t n_forced = 0; // tokens appended from forced text
+    int64_t t_us     = 0; // time spent
+};
+
+// Vocabulary lookups the fill needs (piece -> token, single-byte pieces). Owned by the caller, whose lifetime must not
+// outlast the model (the server keeps one per loaded model); built on first use and rebuilt if the vocab differs.
+struct common_grammar_draft_vocab;
+using common_grammar_draft_vocab_ptr = std::shared_ptr<common_grammar_draft_vocab>;
+
+common_sampler_grammar_draft_stats common_sampler_grammar_draft(struct common_sampler * gsmpl, const struct llama_vocab * vocab, llama_tokens & draft, std::vector<std::vector<llama_token_data>> & draft_q, int32_t n_max, common_grammar_draft_vocab_ptr & vocab_cache);
 
 uint32_t common_sampler_get_seed(const struct common_sampler * gsmpl);
 

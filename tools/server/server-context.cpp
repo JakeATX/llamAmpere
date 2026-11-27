@@ -1171,6 +1171,7 @@ struct server_slot {
     uint64_t  spec_tree_won    = 0;  // rounds an extra path extended
     uint64_t  spec_tree_tokens = 0;  // tokens those extensions committed
     bool spec_is_replay = false;
+    int32_t spec_n_draft_req = 0; // this round's requested draft depth (adaptive / cost pick); 0 = none set
     bool spec_round_kb  = false; // copy mode: this wide round keeps its pre-round state plane on the card (no checkpoint)
     common_sampler_ptr spec_smpl_after_verify;
     llama_token spec_replay_token = LLAMA_TOKEN_NULL;
@@ -1503,6 +1504,7 @@ struct server_slot {
         SLT_DBG(*this, "%s", "\n");
 
         spec_is_replay = false;
+        spec_n_draft_req = 0;
         spec_smpl_after_verify.reset();
         spec_replay_token = LLAMA_TOKEN_NULL;
         spec_verify_width = 0;
@@ -2358,6 +2360,7 @@ public:
     // note: video_params.ffmpeg_bin_dir points into params_base, which outlives this struct
     mtmd_helper_init_opt init_opt = mtmd_helper_init_opt_default();
     const llama_vocab * vocab = nullptr;
+    common_grammar_draft_vocab_ptr grammar_draft_vocab; // --spec-grammar-forced lookups, dropped when a model loads
 
     // prompt of the "asr" chat template, for live ASR
     llama_tokens asr_prompt;
@@ -3208,6 +3211,7 @@ private:
         server_split_overlap_attach(params_base);
 
         vocab = llama_model_get_vocab(model_tgt);
+        grammar_draft_vocab.reset();
 
         try {
             decision.init(model_tgt);
@@ -4723,6 +4727,9 @@ private:
         }
 
         slot.generated.append(token_str, result.tok);
+        if (slot.task->params.receipt) {
+            slot.stats.receipt_add(result.tok);
+        }
         if (slot.task->params.return_tokens) {
             slot.generated_tokens.push_back(result.tok);
         }
@@ -5132,6 +5139,7 @@ private:
             res->tokens      = std::move(slot.generated_tokens);
         }
         res->stats           = slot.stats;
+        res->stats.receipt   = slot.task->params.receipt;
         res->prompt          = slot.task->tokens.detokenize(ctx_tgt, true);
         res->response_fields = std::move(slot.task->params.response_fields);
 
@@ -7620,6 +7628,7 @@ private:
                             n_draft_req = std::min(n_draft_req, dm);
                         }
 
+                        slot.spec_n_draft_req = n_draft_req;
                         common_speculative_get_draft_params(spec.get(), slot.id) = {
                             /* .drafting = */ true,
                             /* .n_max    = */ n_draft_req,
@@ -7693,6 +7702,39 @@ private:
             const int64_t t_draft = ggml_time_us() - t_draft_start;
             for (server_slot * s : drafting) {
                 s->spec_draft_us_pending = t_draft;
+            }
+
+            // --spec-grammar-forced (default off): cut drafts at the first grammar-rejected token and fill up with
+            // grammar-forced tokens. Replay rounds keep their draft as it is.
+            if (params_base.speculative.grammar_forced) {
+                const int32_t n_spec_max = common_speculative_n_max(spec.get());
+                for (server_slot * s : drafting) {
+                    if (s->spec_is_replay) {
+                        continue;
+                    }
+                    int32_t n_max = std::min(n_spec_max, s->get_n_draft_max());
+                    if (draft_budget[s->id] >= 0) {
+                        n_max = std::min(n_max, draft_budget[s->id]);
+                    }
+                    // the round's depth pick (adaptive / cost controllers) caps the fill like it caps the drafter
+                    if (s->spec_n_draft_req > 0) {
+                        n_max = std::min(n_max, s->spec_n_draft_req);
+                    }
+                    // recurrent / hybrid target or drafter: a fill past the snapshots would force a checkpoint per round
+                    if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS) {
+                        n_max = std::min(n_max, (int32_t) llama_n_rs_seq(ctx_tgt));
+                    }
+                    if (ctx_dft && ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS) {
+                        n_max = std::min(n_max, (int32_t) llama_n_rs_seq(ctx_dft));
+                    }
+                    const auto gs = common_sampler_grammar_draft(s->smpl.get(), vocab, s->spec_draft, s->spec_draft_q, n_max, grammar_draft_vocab);
+                    s->stats.n_grammar_cut    += gs.n_cut;
+                    s->stats.n_grammar_forced += gs.n_forced;
+                    s->stats.t_grammar_us     += gs.t_us;
+                    if (gs.t_us > 0 && s->stats.n_draft_verif_steps == 0) {
+                        SLT_WRN(*s, "spec grammar forced: engaged (cut %d, forced %d this round)\n", gs.n_cut, gs.n_forced);
+                    }
+                }
             }
         }
 

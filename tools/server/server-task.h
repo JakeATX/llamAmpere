@@ -83,6 +83,7 @@ struct task_params {
     bool include_usage   = false;
     bool cache_prompt    = true; // remember the prompt to avoid reprocessing all prompt
     bool return_tokens   = false;
+    bool receipt         = false; // [#230] add timings.receipt: hash of the generated token ids + cache state
     bool return_progress = false;
 
     // warm prefill (--warm-prefill): a background prompt-only task that fills the
