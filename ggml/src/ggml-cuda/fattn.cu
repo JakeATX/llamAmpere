@@ -16,6 +16,7 @@
 #include "convert.cuh"
 #include "kv-stream-span-tuner.h"
 #include "inkattn.cuh"
+#include "fattn-q8-tc.cuh"
 #include "inkfa.cuh"
 #include "inkgqa.cuh"
 #include "inksjd128.cuh"
@@ -5230,6 +5231,11 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 
     // fork (INKATTN): GQA-grouped tensor-core decode for D 128 F16 K/V, g*T <= 16 (GGML_CUDA_INKATTN=0 = off)
     if (ggml_cuda_inkattn_try(ctx, dst)) {
+        return;
+    }
+
+    // SM 8.6 Tensor Core Q8_0 / Q4_0 KV decode attention (D=128, g*T <= 32, GGML_CUDA_FATTN_Q8_TC=1)
+    if (ggml_cuda_fattn_q8_tc_try(ctx, dst)) {
         return;
     }
 

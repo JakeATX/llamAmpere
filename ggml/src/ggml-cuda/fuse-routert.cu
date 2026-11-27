@@ -1,4 +1,5 @@
 #include "fuse-routert.cuh"
+#include "routert-fast.cuh"
 #include "topk-moe-device.cuh"
 
 #include <mutex>
@@ -182,6 +183,10 @@ bool ggml_cuda_op_router_t(ggml_backend_cuda_context &     ctx,
     }
     GGML_ASSERT(ggml_nrows(logits) == n_rows && y->ne[1] == n_rows && ggml_is_contiguous(y));
     GGML_ASSERT(ids->nb[1] / ggml_type_size(ids->type) == (size_t) n_experts);
+
+    if (ggml_cuda_routert_fast_try(ctx, w, y, logits, weights, ids, clamp, scale, bias, args, slot)) {
+        return true;
+    }
 
     // ggml_cuda_op_topk_moe's arguments (topk-moe.cu)
     const bool norm_eps  = clamp != nullptr && clamp->op == GGML_OP_SCALE;
