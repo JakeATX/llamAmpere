@@ -2003,6 +2003,7 @@ void llama_context::ple_hint_add(const llama_token * window, int32_t n_window) {
 
 llama_context::~llama_context() {
     gdn_fold_wait(); // [FOLDAHEAD] no fold may still write into the memory freed below
+    gdn_fold_log_counts();
     if (gdn_fold.galloc) { ggml_gallocr_free(gdn_fold.galloc); gdn_fold.galloc = nullptr; }
     if (gdn_fold.backend) { ggml_backend_free(gdn_fold.backend); gdn_fold.backend = nullptr; }
     if (sched && (ckpt_async[0].pending || ckpt_async[1].pending)) { ggml_backend_sched_synchronize(sched.get()); } // [CKPTASYNC] no copy lands in freed staging
@@ -12688,7 +12689,9 @@ int32_t llama_context::gdn_fold_ahead(const llama_seq_id * seqs, int32_t n_seqs)
         ggml_backend_sched_synchronize(sched.get());
     }
 
-    const size_t max_nodes = 16384;
+    // per seq and GDN layer the fold adds about 13 tensors (4 conts of views, the q scale, the op, 2 views, the copy):
+    // size the context for every listed seq on every layer so many slots cannot overflow a fixed pool
+    const size_t max_nodes = std::max<size_t>(16384, 1024 + (size_t) n_seqs * (size_t) model.hparams.n_layer * 16);
     ggml_init_params ip = {
         /*.mem_size   =*/ ggml_tensor_overhead() * max_nodes + ggml_graph_overhead_custom(max_nodes, false),
         /*.mem_buffer =*/ nullptr,
@@ -12735,7 +12738,21 @@ int32_t llama_context::gdn_fold_ahead(const llama_seq_id * seqs, int32_t n_seqs)
         LLAMA_LOG_WARN("%s: LLAMA_GDN_FOLD_AHEAD=1: accepted-prefix GDN fold runs on a side stream during drafting "
                 "(first fold: %zu seqs, %d graph nodes on %s)\n", __func__, done.size(), ggml_graph_n_nodes(gf), ggml_backend_dev_name(dev));
     }
+    if ((gdn_fold.n_round & 1023) == 0) {
+        gdn_fold_log_counts();
+    }
     return (int32_t) done.size();
+}
+
+// [FOLDAHEAD] running totals (every 1024 fold graphs and at context teardown): launched fold graphs, folded seqs, and
+// verify ubatches that took the prefix-free form (the saving: no masked ring prefix in the verify op)
+void llama_context::gdn_fold_log_counts() const {
+    if (gdn_fold.n_round == 0) {
+        return;
+    }
+    LLAMA_LOG_INFO("%s: LLAMA_GDN_FOLD_AHEAD=1: %llu fold graphs, %llu seqs, %llu prefix-free verify ubatches\n", __func__,
+            (unsigned long long) gdn_fold.n_round, (unsigned long long) gdn_fold.n_seq,
+            (unsigned long long) llama_memory_recurrent::fold_ahead_noprefix_count());
 }
 
 void llama_context::gdn_fold_wait() {

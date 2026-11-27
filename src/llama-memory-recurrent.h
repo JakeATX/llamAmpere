@@ -212,6 +212,9 @@ public:
     // accepted slots, one layer's chains live at once, no reuse inside a chain) and the buffer type they live in;
     // {nullptr, 0} when fold-ahead cannot run on this memory (buffer type nullptr with bytes > 0 before allocation)
     std::pair<ggml_backend_buffer_type_t, size_t> fold_ahead_bytes(uint32_t n_seqs) const;
+    // [FOLDAHEAD] process-wide count of verify ubatches whose graph took the prefix-free form (logged by the context)
+    static void     fold_ahead_noprefix_bump();
+    static uint64_t fold_ahead_noprefix_count();
 
     // [TAG_GDN_REPLAY_SPLIT] the replay subtree of a ubatch is built from one (replay_len,
     // ckpt_span, s_stale) -- see llama_memory_recurrent_context::get_replay_len() -- so seqs that

@@ -820,6 +820,16 @@ std::pair<ggml_backend_buffer_type_t, size_t> llama_memory_recurrent::fold_ahead
     return {buft, worst}; // buft nullptr in the fit dry run (rows not allocated yet): the caller picks the device
 }
 
+static std::atomic<uint64_t> g_fold_ahead_noprefix{0};
+
+void llama_memory_recurrent::fold_ahead_noprefix_bump() {
+    g_fold_ahead_noprefix.fetch_add(1, std::memory_order_relaxed);
+}
+
+uint64_t llama_memory_recurrent::fold_ahead_noprefix_count() {
+    return g_fold_ahead_noprefix.load(std::memory_order_relaxed);
+}
+
 void llama_memory_recurrent::fold_ahead_commit(const std::vector<llama_seq_id> & seqs) {
     for (const llama_seq_id seq : seqs) {
         ckpt_span[seq] = replay_len[seq];

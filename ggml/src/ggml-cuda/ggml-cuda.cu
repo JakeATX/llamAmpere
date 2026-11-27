@@ -18725,11 +18725,26 @@ static ggml_backend_t ggml_backend_cuda_device_init_backend(ggml_backend_dev_t d
     const bool prio_high = params != nullptr && strstr(params, "stream_priority=high") != nullptr;
     if (backend != nullptr && (prio_low || prio_high)) {
         ggml_backend_cuda_context * cctx = (ggml_backend_cuda_context *) backend->context;
-        if (cctx->streams[ctx->device][0] == nullptr) {
-            ggml_cuda_set_device(ctx->device);
-            int least = 0, greatest = 0;
-            CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&least, &greatest));
-            CUDA_CHECK(cudaStreamCreateWithPriority(&cctx->streams[ctx->device][0], cudaStreamNonBlocking, prio_high ? greatest : least));
+        ggml_cuda_set_device(ctx->device);
+        int least = 0, greatest = 0;
+        CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&least, &greatest));
+        const int want = prio_high ? greatest : least;
+        cudaStream_t & s0 = cctx->streams[ctx->device][0];
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        if (s0 != nullptr) {
+            // ggml_backend_cuda_init may have pre-created the main stream (GGML_MOE_TABLE_PREFETCH: at the highest
+            // priority). Nothing has been queued on it yet, so a stream at another priority is replaced here; otherwise
+            // the low request would silently run at the highest priority.
+            int have = want;
+            CUDA_CHECK(cudaStreamGetPriority(s0, &have));
+            if (have != want) {
+                CUDA_CHECK(cudaStreamDestroy(s0));
+                s0 = nullptr;
+            }
+        }
+#endif
+        if (s0 == nullptr) {
+            CUDA_CHECK(cudaStreamCreateWithPriority(&s0, cudaStreamNonBlocking, want));
         }
     }
     return backend;

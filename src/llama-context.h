@@ -102,6 +102,7 @@ struct llama_context {
     // [FOLDAHEAD] see llama_gdn_fold_ahead / llama_gdn_fold_wait
     int32_t gdn_fold_ahead(const llama_seq_id * seqs, int32_t n_seqs);
     void    gdn_fold_wait();
+    void    gdn_fold_log_counts() const;
 
     uint32_t n_threads()       const;
     uint32_t n_threads_batch() const;

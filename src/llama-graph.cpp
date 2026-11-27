@@ -698,6 +698,10 @@ void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
 
     fill_s_copy(mctx);
 
+    if (replay_noprefix) {
+        llama_memory_recurrent::fold_ahead_noprefix_bump(); // [FOLDAHEAD] counter only (flag-on graphs)
+    }
+
     mctx->consume_replay(span_new);
 }
 
