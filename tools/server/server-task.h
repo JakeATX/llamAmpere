@@ -2,7 +2,9 @@
 
 #include "common.h"
 #include "llama.h"
+#include "prompt-cache-admission.h"
 
+#include <functional>
 #include <string>
 #include <unordered_set>
 #include <list>
@@ -772,7 +774,25 @@ struct server_prompt_cache {
     static void configure(std::unique_ptr<server_prompt_cache> & cache, int32_t limit_mib, size_t n_ctx, bool fit_ram);
 
     bool fit_ram = false;
+    bool   evict_value   = false; // --cache-evict value, see evict_front()
+    size_t n_evict_value = 0;     // entries evicted by value so far
+    // BC-65 LLAMA_SERVER_CACHE_EVICT_PENDING=1 (default off; only with evict_value): while pending_tokens is set (the save
+    // right before a load), the RAM entry load() would restore for those tokens over pending_base (the slot's prompt) is
+    // protected from value eviction, as the newest entry is
+    bool evict_pending = false;
+    const server_tokens * pending_tokens = nullptr;
+    const server_tokens * pending_base   = nullptr;
+    // text for the "removing ..." log lines: unchanged with lru, in value mode the entry picked by value is logged with its own size
+    const char * evict_label() const { return evict_value && states.size() > 1 ? "entry picked by value" : "oldest entry"; }
     std::function<uint64_t()> available_ram;
+    // 08:#9 entry admission (LLAMA_SERVER_ENTRY_ADMISSION=1; unset = off): load() restores only the RAM / staged / disk
+    // entries this returns ok for, checked before any context is mutated (a disk entry after its read; a refused disk
+    // entry falls back to the best RAM / staged pick and is not read again); prompt_save asks it before alloc().
+    // Arguments: the entry's prompt, its target / draft state bytes, whether it holds a speculative blob.
+    std::function<pc_admit::reason(const server_prompt & prompt, uint64_t bytes_tgt, uint64_t bytes_dft, bool spec_blob,
+            int32_t id_slot, common_speculative * spec)> admit;
+    size_t n_admit_refused = 0;
+    std::unordered_set<std::string> admit_refused_disk; // disk entry files refused once
     bool reserve_ram(size_t extra);
     size_t disk_read_budget() const;
     size_t live_ram_budget() const;
@@ -846,7 +866,14 @@ private:
     // move a RAM entry's state into the slot's contexts; clears the entry's data on success
     bool restore(server_prompt_cache_state & state, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, common_speculative * spec = nullptr);
 
+    // pick the entry to evict (states.begin() in lru mode; least value per byte when evict_value && states.size() > 1)
+    std::list<server_prompt_cache_state>::iterator pick_evict(int64_t * pick_idx = nullptr, double * pick_score = nullptr);
+
+    // drop a picked RAM entry, spilling it to disk first when the disk tier is enabled
+    void evict_entry(std::list<server_prompt_cache_state>::iterator it, int64_t pick_idx, double pick_score);
+
     // drop the oldest RAM entry, spilling it to disk first when the disk tier is enabled
+    // with evict_value (--cache-evict value): the entry with the least prompt work saved per resident byte instead
     void evict_front();
 
     bool disk_spill(const server_prompt_cache_state & state);

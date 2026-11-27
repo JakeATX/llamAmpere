@@ -7,6 +7,7 @@
 #include "server-eval-cache.h"
 #include "server-numerics-probe.h"
 #include "server-loop-guard.h"
+#include "server-warm-stagger.h"
 #include "server-par-sample.h"
 #include "server-common.h"
 #include "server-decision.h"
@@ -35,6 +36,8 @@
 #include "speculative-copy-snap.h"
 #include "speculative-cost-depth.h"
 #include "preset.h"
+#include "prompt-cache-admission.h"
+#include "server-prompt-cache-evict.h"
 #include "spec-tree.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
@@ -1243,6 +1246,13 @@ struct server_slot {
     // id of the last task this slot finished (used to reject stale warm-prefill tasks)
     int id_last_task = -1;
 
+    // bumped whenever this slot's prompt is cleared, restored, erased or replaced (read only when stagger is on)
+    uint64_t prompt_state = 0;
+
+    void bump_prompt_state() {
+        prompt_state = server_warm_stagger::next_slot_state(prompt_state);
+    }
+
     stop_type stop;
     server_loop_guard loop_guard;
 
@@ -1297,6 +1307,18 @@ struct server_slot {
         }
 
         const size_t spec_bytes = common_speculative_get_state_size(spec, id);
+        if (prompt_cache.admit) {
+            // 08:#9 entry admission: decided before reserve_ram() (auto --cache-ram) and alloc(), so a refused save
+            // evicts, erases and copies nothing. The blob's presence comes from its serialized size (SIZE_MAX =
+            // unsupported, which the rule refuses from the live size regardless).
+            const bool spec_blob = spec_bytes != SIZE_MAX && spec_bytes > 0;
+            const pc_admit::reason r = prompt_cache.admit(prompt, cur_size_tgt, cur_size_dft, spec_blob, id, spec);
+            if (r != pc_admit::reason::ok) {
+                prompt_cache.n_admit_refused++;
+                SLT_INF(*this, "cache admission: not storing prompt with %d tokens: %s\n", (int) prompt.tokens.size(), pc_admit::reason_str(r));
+                return nullptr;
+            }
+        }
         if (prompt_cache.fit_ram && (spec_bytes == SIZE_MAX || !prompt_cache.reserve_ram(spec_bytes))) {
             SRV_WRN("%s", "prompt cache save skipped before speculative state copy to leave 5 GiB free\n");
             return nullptr;
@@ -1385,6 +1407,7 @@ struct server_slot {
         if (!res) {
             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
         }
+        bump_prompt_state();
 
         return res;
     }
@@ -1398,6 +1421,7 @@ struct server_slot {
         mem.seq_rm(id, -1, -1);
 
         prompt.clear();
+        bump_prompt_state();
     }
 
     std::vector<common_adapter_lora_info> lora;
@@ -2137,6 +2161,7 @@ struct server_slot {
         mem.seq_cp(id, other.id, -1, -1);
 
         other.prompt = prompt.clone();
+        other.bump_prompt_state();
     }
 
     void copy_state_to(server_slot & other) const {
@@ -2150,6 +2175,7 @@ struct server_slot {
         other.stats = stats;
 
         other.prompt = prompt.clone();
+        other.bump_prompt_state();
         other.init_sampler();
     }
 };
@@ -2492,6 +2518,14 @@ private:
 
     std::unique_ptr<server_prompt_cache> prompt_cache;
 
+    // LLAMA_SERVER_WARM_STAGGER (default off): staggered warm prefill, see server-warm-stagger.h
+    struct warm_parked_task {
+        server_task task;
+        uint64_t    slot_state = 0;
+    };
+    server_warm_stagger           warm_stagger = server_warm_stagger::from_env();
+    std::vector<warm_parked_task> warm_parked; // warm tasks waiting for their turn, at most one per slot
+
     // --eval-cache [EVALFLAG]
     std::unique_ptr<server_eval_cache> eval_cache;
     uint64_t n_eval_cache_hits   = 0;
@@ -2780,6 +2814,7 @@ private:
     }
 
     void destroy() {
+        warm_parked.clear();
         spec.reset();
         spec_init.reset();
 
@@ -3576,6 +3611,23 @@ private:
         // it when RAM fit disables this optional cache.
         server_prompt_cache::configure(prompt_cache, cache_ram_mib, n_ctx,
                 params_base.fit_params && params_base.cache_ram_mib == COMMON_CACHE_RAM_AUTO);
+        if (prompt_cache && params_base.cache_evict_value) {
+            prompt_cache->evict_value = true;
+            SRV_INF("%s", "prompt cache: --cache-evict value\n");
+            const char * ep = getenv("LLAMA_SERVER_CACHE_EVICT_PENDING");
+            prompt_cache->evict_pending = ep && atoi(ep) != 0;
+            if (prompt_cache->evict_pending) {
+                SRV_INF("%s", "prompt cache: value eviction protects the entry the pending request loads (LLAMA_SERVER_CACHE_EVICT_PENDING=1)\n");
+            }
+        }
+        const char * entry_adm = getenv("LLAMA_SERVER_ENTRY_ADMISSION");
+        if (prompt_cache && entry_adm && atoi(entry_adm) != 0) {
+            prompt_cache->admit = [this](const server_prompt & entry, uint64_t bytes_tgt, uint64_t bytes_dft, bool spec_blob,
+                    int32_t id_slot, common_speculative * slot_spec) {
+                return prompt_entry_admission(entry, bytes_tgt, bytes_dft, spec_blob, id_slot, slot_spec);
+            };
+            SRV_INF("%s", "prompt cache: entry admission (LLAMA_SERVER_ENTRY_ADMISSION=1) checks RAM, staged and disk entries and saves\n");
+        }
         std::string disk_cache_key, eval_cache_key;
         bool disk_cache_enabled = params_base.cache_disk && params_base.cache_disk_mib != 0;
         if (prompt_cache && disk_cache_enabled) {
@@ -4120,7 +4172,12 @@ private:
 
                 const int64_t t_start = ggml_time_us();
 
+                if (prompt_cache->evict_pending) {
+                    prompt_cache->pending_tokens = &task.tokens;
+                    prompt_cache->pending_base   = &ret->prompt.tokens;
+                }
                 const auto * saved = ret->prompt_save(*prompt_cache, true);
+                prompt_cache->pending_tokens = prompt_cache->pending_base = nullptr;
 
                 if (!ret->prompt_load(*prompt_cache, task.tokens)) {
                     ret->prompt_clear();
@@ -4400,6 +4457,7 @@ private:
                 if (lora_should_clear_cache(slot.lora, task_loras)) {
                     SLT_TRC(slot, "clearing cache for lora change. %zu loras -> %zu loras\n", slot.lora.size(), task.params.lora.size());
                     slot.prompt.clear();
+                    slot.bump_prompt_state();
                 } else {
                     SLT_TRC(slot, "keeping cache for alora. %zu target loras\n", task_loras.size());
                 }
@@ -4592,6 +4650,9 @@ private:
         slot.sj_kvarn_accepted_end = -1;
         slot.sj_kvarn_idle_pending = false;
         slot.task = std::make_unique<const server_task>(std::move(task));
+        if (!slot.task->params.warm) {
+            slot.bump_prompt_state();
+        }
         slot.t_admit_us = ggml_time_us();
         slot.t_fill_us  = slot.t_admit_us;
 
@@ -5597,6 +5658,33 @@ private:
     // at that position and the drafts differ (8 GB 3/3t restore drift: 2145 vs 2304 drafter cells at 65280). It keeps
     // its ring in every checkpoint too.
     // LLAMA_CKPT_DFT_KV=1 keeps the drafter KV in every checkpoint (the earlier behaviour, for A/B).
+    // 08:#9 --cache-admission, prompt-cache entries (full sequence state, resumed at its end). The cand restores the
+    // speculative blob with common_speculative_restore_state (set, then read back and compare): there is no decoder that
+    // validates a blob without applying it, so "valid" here means present; a live implementation that holds state
+    // refuses an entry without a blob (restore_state would fail), SIZE_MAX = not serializable. The SJ-KVaRN cut check applies to checkpoints only (a full state carries its body).
+    pc_admit::reason prompt_entry_admission(const server_prompt & entry, uint64_t bytes_tgt, uint64_t bytes_dft, bool spec_blob,
+            int32_t id_slot, common_speculative * slot_spec) const {
+        pc_admit::admission_input in;
+        in.kind          = pc_admit::entry_kind::prompt_state;
+        in.multimodal    = entry.tokens.has_media();
+        in.n_tokens      = entry.n_tokens();
+        in.resume        = in.n_tokens;
+        in.bytes_tgt     = bytes_tgt;
+        in.bytes_dft     = bytes_dft;
+        in.has_draft_ctx = ctx_dft != nullptr;
+        const size_t live_spec = slot_spec ? common_speculative_get_state_size(slot_spec, id_slot) : 0;
+        if (live_spec == SIZE_MAX) {
+            in.spec = pc_admit::spec_kind::unsupported;
+        } else if (live_spec > 0 || spec_blob) {
+            in.spec               = pc_admit::spec_kind::impl_state;
+            in.spec_state_present = spec_blob;
+            in.spec_state_valid   = in.spec_state_present; // restore_state still verifies it after the set
+        } else {
+            in.spec = ctx_dft != nullptr ? pc_admit::spec_kind::draft_kv_only : pc_admit::spec_kind::none;
+        }
+        return pc_admit::check(in);
+    }
+
     bool ckpt_needs_dft() const {
         static const bool force = [] { const char * s = getenv("LLAMA_CKPT_DFT_KV"); return s && s[0] == '1'; }();
         return ctx_dft != nullptr && (force || ctx_dft_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_PART || dft_windowed());
@@ -5794,6 +5882,43 @@ private:
             ++it;
         }
 
+        // BC-65 LLAMA_SERVER_CKPT_EVICT_VALUE=1 (default off; port of 9f62fe068): make room by dropping the checkpoint that
+        // saves the fewest re-read tokens per resident byte (marginal tokens over the next checkpoint below it; one
+        // SJ-KVaRN seq_rm cannot reach saves nothing). The current task's checkpoints go only when nothing else is left.
+        // LLAMA_RTB_CKPTGAP or LLAMA_SERVER_CKPT_BRANCH, when set, keep their own eviction (this one stands aside).
+        static const bool ckpt_evict_value = [] { const char * s = getenv("LLAMA_SERVER_CKPT_EVICT_VALUE"); return s && atoi(s) != 0; }();
+        while (ckpt_evict_value && !server_rtb_ckptgap() && !ckpt_branch_on() &&
+                slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints && !slot.prompt.checkpoints.empty()) {
+            auto & cps = slot.prompt.checkpoints;
+            std::vector<int64_t> n_tok;
+            for (const auto & cur : cps) {
+                n_tok.push_back(cur.n_tokens);
+            }
+            const auto marginal = pc_evict::checkpoint_marginal_tokens(n_tok);
+            std::vector<pc_evict::evict_item> items;
+            uint64_t age = cps.size();
+            size_t i = 0;
+            for (const auto & cur : cps) {
+                pc_evict::evict_item item;
+                item.recompute = sj_kvarn_ckpt_reachable(slot.id, cur) ? (double) marginal[i] : 0.0;
+                item.bytes     = cur.size();
+                item.in_use    = cur.id_task == id_task;
+                item.age       = age--;
+                items.push_back(item);
+                ++i;
+            }
+            const int64_t pick = pc_evict::evict_pick(items);
+            auto it = cps.begin();
+            std::advance(it, pick);
+            // ENGAGED only when the pick differs from the base rule (the oldest checkpoint, list front)
+            SLT_INF(slot, "ckpt evict by value%s: n_tokens = %" PRId64 " saves %" PRId64 " tokens, %.3f MiB, %.3g tokens per MiB%s\n",
+                    pick != 0 ? " ENGAGED" : " (same pick as oldest-first)",
+                    it->n_tokens, marginal[pick], (float) it->size() / 1024 / 1024, pc_evict::evict_score(items[pick]) * 1024.0 * 1024.0,
+                    items[pick].in_use ? " (current task's, last resort)" : "");
+            slot.ckpt_recycle(*it);
+            cps.erase(it);
+        }
+
         // LLAMA_RTB_CKPTGAP and LLAMA_SERVER_CKPT_BRANCH both set: the CKPTDYN eviction below wins (it keeps the
         // message-boundary checkpoints); the CKPTGAP spacing (min_step above, ckpt_step at prefill) still applies
         if (server_rtb_ckptgap() && ckpt_branch_on()) {
@@ -5925,22 +6050,103 @@ private:
     // --warm-prefill: release every slot that is running a background warm task. The tokens
     // it already processed stay in the slot's cache (prompt tokens and memory agree at every
     // batch boundary), so a following request that extends them reuses them as usual.
-    void stop_warm_slots(const char * reason) {
+    void stop_warm_slots(const char * reason, server_warm_stagger::stop_reason why, int id_slot_action = -1) {
+        // a slot save / restore / erase also forgets what is parked for that slot (all slots if it is unknown)
+        if (why != server_warm_stagger::STOP_NEW_REQUEST && !warm_parked.empty()) {
+            std::vector<warm_parked_task> kept;
+            for (auto & parked : warm_parked) {
+                int  id   = parked.task.id_slot;
+                bool keep = false;
+                server_warm_stagger::drop_parked_for(&id, &keep, 1, id_slot_action);
+                if (keep) {
+                    kept.push_back(std::move(parked));
+                } else {
+                    SRV_INF("warm prefill: parked task for slot %d dropped (%s)\n", id, reason);
+                }
+            }
+            warm_parked = std::move(kept);
+        }
         for (auto & slot : slots) {
             if (slot.is_processing() && slot.task && slot.task->params.warm) {
                 SLT_INF(slot, "warm prefill stopped (%s) at n_tokens = %d of %d\n", reason, slot.prompt.n_tokens(), slot.task->n_tokens());
+                if (warm_stagger.park_on_stop(why)) {
+                    // staggered, stopped by a new request: keep the rest for later, launch_warm_task() drops it if
+                    // the slot moves on or its prompt state changes
+                    server_task rest(slot.task->type);
+                    rest.id      = slot.task->id;
+                    rest.index   = slot.task->index;
+                    rest.params  = slot.task->params;
+                    rest.tokens  = slot.task->tokens.clone();
+                    rest.id_slot = slot.id;
+                    const int id_last = slot.id_last_task;
+                    slot.release();
+                    slot.id_last_task = id_last; // the stopped warm task is not a new turn of the conversation
+                    slot.i_batch = -1;
+                    park_warm_task(std::move(rest), slot.prompt_state);
+                    continue;
+                }
                 slot.release();
                 slot.i_batch = -1;
             }
         }
     }
 
-    void launch_warm_task(server_task && task) {
+    // LLAMA_SERVER_WARM_STAGGER: a newer warm task for the same slot replaces the parked one
+    void park_warm_task(server_task && task, uint64_t slot_state) {
+        for (auto & parked : warm_parked) {
+            if (parked.task.id_slot == task.id_slot) {
+                parked.task       = std::move(task);
+                parked.slot_state = slot_state;
+                return;
+            }
+        }
+        warm_parked.push_back(warm_parked_task{ std::move(task), slot_state });
+    }
+
+    // LLAMA_SERVER_WARM_STAGGER: offer the parked warm tasks again (start of every round)
+    void retry_parked_warm() {
+        if (warm_parked.empty()) {
+            return;
+        }
+        std::vector<warm_parked_task> parked = std::move(warm_parked);
+        warm_parked.clear();
+        for (auto & entry : parked) {
+            launch_warm_task(std::move(entry.task), true, entry.slot_state);
+        }
+    }
+
+    void launch_warm_task(server_task && task, bool is_parked = false, uint64_t parked_state = 0) {
         server_slot * slot = task.id_slot >= 0 ? get_slot_by_id(task.id_slot) : nullptr;
         if (slot == nullptr) {
             SRV_INF("warm prefill dropped: no slot %d\n", task.id_slot);
             return;
         }
+        if (warm_stagger.on()) {
+            // staggered: the slot itself must be free; writers on other slots are fine, a prompt still being
+            // read is not (the task waits parked until that prompt is done)
+            if (slot->is_processing()) {
+                SLT_INF(*slot, "%s", "warm prefill dropped: slot busy\n");
+                return;
+            }
+            int n_other_prompt = 0, n_other_writers = 0;
+            for (auto & other : slots) {
+                if (other.is_processing()) {
+                    (other.state == SLOT_STATE_GENERATING ? n_other_writers : n_other_prompt)++;
+                }
+            }
+            const auto act = is_parked
+                ? warm_stagger.relaunch_rule(parked_state, slot->prompt_state, n_other_prompt, n_other_writers)
+                : warm_stagger.launch_rule(n_other_prompt, n_other_writers);
+            if (act == server_warm_stagger::DROP) {
+                SLT_INF(*slot, "warm prefill dropped: slot prompt changed after park (parked %llu, slot %llu)\n",
+                        (unsigned long long) parked_state, (unsigned long long) slot->prompt_state);
+                return;
+            }
+            if (slot->id_last_task == task.params.warm_src_task && act == server_warm_stagger::WAIT) {
+                park_warm_task(std::move(task), is_parked ? parked_state : slot->prompt_state);
+                return;
+            }
+        } else
         // run only when the whole server is idle: warm work must never compete with a request
         for (auto & other : slots) {
             if (other.is_processing()) {
@@ -6005,9 +6211,21 @@ private:
                         break;
                     }
 
+                    // LLAMA_SERVER_WARM_STAGGER: a request pinned to a slot busy with a foreground task is deferred
+                    // without stopping warm slots (it could not start anyway)
+                    if (warm_stagger.on() && task.id_slot >= 0) {
+                        server_slot * pinned = get_slot_by_id(task.id_slot);
+                        if (warm_stagger.defer_pinned_keep_warm(pinned != nullptr, pinned && pinned->is_processing(),
+                                                                pinned && pinned->task && pinned->task->params.warm)) {
+                            SRV_DBG("pinned slot %d busy, defer task, warm slots kept, id_task = %d\n", task.id_slot, id_task);
+                            queue_tasks.defer(std::move(task));
+                            break;
+                        }
+                    }
+
                     // any foreground request stops background warm prefill first, so it never waits
                     // for more than the ubatch that is already in flight
-                    stop_warm_slots("new request");
+                    stop_warm_slots("new request", server_warm_stagger::STOP_NEW_REQUEST);
 
                     server_slot * slot = get_available_slot(task);
 
@@ -6239,7 +6457,7 @@ private:
                 } break;
             case SERVER_TASK_TYPE_SLOT_SAVE:
                 {
-                    stop_warm_slots("slot save");
+                    stop_warm_slots("slot save", server_warm_stagger::STOP_SLOT_SAVE, task.slot_action.id_slot);
                     const int id_slot = task.slot_action.id_slot;
                     server_slot * slot = get_slot_by_id(id_slot);
                     if (slot == nullptr) {
@@ -6252,6 +6470,7 @@ private:
                         queue_tasks.defer(std::move(task));
                         break;
                     }
+                    slot->bump_prompt_state();
 
                     const int64_t t_start = ggml_time_us();
 
@@ -6308,7 +6527,7 @@ private:
                 } break;
             case SERVER_TASK_TYPE_SLOT_RESTORE:
                 {
-                    stop_warm_slots("slot restore");
+                    stop_warm_slots("slot restore", server_warm_stagger::STOP_SLOT_RESTORE, task.slot_action.id_slot);
                     const int id_slot = task.slot_action.id_slot;
                     server_slot * slot = get_slot_by_id(id_slot);
                     if (slot == nullptr) {
@@ -6358,6 +6577,7 @@ private:
 
                         slot->prompt.clear();
                         slot->prompt.tokens = std::move(restored);
+                        slot->bump_prompt_state();
                         slot->loop_guard = {};
                     } catch (const std::exception & err) {
                         slot->prompt_clear();
@@ -6434,7 +6654,7 @@ private:
                 } break;
             case SERVER_TASK_TYPE_SLOT_ERASE:
                 {
-                    stop_warm_slots("slot erase");
+                    stop_warm_slots("slot erase", server_warm_stagger::STOP_SLOT_ERASE, task.slot_action.id_slot);
                     const int id_slot = task.slot_action.id_slot;
                     server_slot * slot = get_slot_by_id(id_slot);
                     if (slot == nullptr) {
@@ -6853,6 +7073,7 @@ private:
 
     void update_slots() {
         LLAMA_HOSTPROF_SCOPE("srv.update_slots");
+        retry_parked_warm(); // no-op unless LLAMA_SERVER_WARM_STAGGER parked a task
         slot_ctx_share_update();
 
         llama_set_decode_phase(ctx_tgt, LLAMA_DECODE_PHASE_AUTOMATIC);
@@ -7210,6 +7431,7 @@ private:
 
                     slot.prompt.clear();
                     slot.prompt.tokens.insert(new_tokens);
+                    slot.bump_prompt_state();
                 }
 
                 slot.truncated = true;
@@ -7225,7 +7447,17 @@ private:
         std::vector<server_slot *> generating;
         std::vector<server_slot *> drafting;
 
-        const bool has_checkpoint_restored_prompt = std::any_of(slots.begin(), slots.end(), [](const server_slot & slot) {
+        // LLAMA_SERVER_WARM_STAGGER (off: warm_hold false, warm_piece = one ubatch): while writers are active the
+        // warm slots add one piece every K-th round and sit the other rounds out
+        const bool warm_writers = warm_stagger.on() && std::any_of(slots.begin(), slots.end(), [](const server_slot & slot) {
+            return slot.state == SLOT_STATE_GENERATING;
+        });
+        const bool warm_hold = warm_stagger.hold(warm_writers);
+
+        const bool has_checkpoint_restored_prompt = std::any_of(slots.begin(), slots.end(), [&](const server_slot & slot) {
+            if (warm_hold && slot.task && slot.task->params.warm) {
+                return false; // a held warm slot adds nothing this round, the writers need not sit out for it
+            }
             return slot.prompt_checkpoint_restored && slot.state == SLOT_STATE_PROCESSING_PROMPT;
         });
 
@@ -7571,6 +7803,7 @@ private:
         // process in chunks of params.n_batch
         int32_t n_batch  = llama_n_batch(ctx_tgt);
         int32_t n_ubatch = llama_n_ubatch(ctx_tgt);
+        const int32_t warm_piece = warm_stagger.piece_tokens(warm_writers, n_ubatch); // off: one ubatch, as before
 
         auto & alora_scale       = batch.alora_scale;
         auto & alora_disabled_id = batch.alora_disabled_id;
@@ -7608,6 +7841,11 @@ private:
                 }
 
                 if (!slot.is_processing() || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
+                    return;
+                }
+
+                // staggered warm prefill: not this round
+                if (warm_hold && slot.task->params.warm) {
                     return;
                 }
 
@@ -7936,6 +8174,8 @@ private:
                                     slot.loop_guard = {};
                                     SLT_INF(slot, "eval cache: continuing from the restored entry at n_past = %d (pos_min = %d)\n", n_past, pos_min);
                                 } else if (pos_min >= pos_min_thold || !live_ok) {
+                                    // --cache-admission (default off): count the position-eligible checkpoints refused
+                                    size_t n_ckpt_refused = 0;
                                     // search for a context checkpoint
                                     const auto it = std::find_if(
                                         slot.prompt.checkpoints.rbegin(),
@@ -7956,11 +8196,42 @@ private:
                                             if (!sj_kvarn_ckpt_reachable(slot.id, cur)) {
                                                 return false;
                                             }
-                                            return cur.pos_min < pos_min_thold || cur.pos_min == 0;
+                                            const bool eligible = cur.pos_min < pos_min_thold || cur.pos_min == 0;
+                                            if (eligible && params_base.cache_admission) {
+                                                // the rule only ever refuses: a refused checkpoint falls back to an
+                                                // earlier one or to a full re-process, as a missing one does
+                                                pc_admit::admission_input in;
+                                                in.kind             = pc_admit::entry_kind::checkpoint;
+                                                in.multimodal       = slot.prompt.tokens.has_media();
+                                                in.single_recurrent = llama_model_is_hybrid(model_tgt) || llama_model_is_recurrent(model_tgt);
+                                                in.n_tokens         = cur.n_tokens;
+                                                in.pos_min          = cur.pos_min;
+                                                in.pos_max          = cur.pos_max;
+                                                in.resume           = cur.n_tokens; // text-only: positions equal token indices
+                                                in.bytes_tgt        = cur.data_tgt.size();
+                                                in.bytes_dft        = cur.data_dft.size();
+                                                in.has_draft_ctx    = ckpt_needs_dft();
+                                                in.spec             = ckpt_needs_dft() ? pc_admit::spec_kind::draft_kv_only : pc_admit::spec_kind::none;
+                                                in.limit            = pos_next;
+                                                in.live_end         = (int64_t) llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id) + 1;
+                                                const pc_admit::reason r = pc_admit::check(in);
+                                                if (r != pc_admit::reason::ok) {
+                                                    n_ckpt_refused++;
+                                                    SLT_INF(slot, "cache admission: context checkpoint refused at restore (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", pos_next = %d): %s\n",
+                                                            cur.pos_min, cur.pos_max, cur.n_tokens, pos_next, pc_admit::reason_str(r));
+                                                    return false;
+                                                }
+                                            }
+                                            return eligible;
                                         }
                                     );
 
                                     bool do_reset = it == slot.prompt.checkpoints.rend();
+                                    if (params_base.cache_admission) {
+                                        // printed on every checkpoint search of the serving loop: the engage proof
+                                        SLT_INF(slot, "cache admission ENGAGED: %zu checkpoint(s) stored, %zu refused, %s at pos_next = %d\n",
+                                                slot.prompt.checkpoints.size(), n_ckpt_refused, do_reset ? "miss (full prompt re-processing)" : "hit", pos_next);
+                                    }
 
                                     if (!do_reset) {
                                         try {
@@ -8359,7 +8630,7 @@ private:
                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
                         // warm prefill adds at most one ubatch per iteration, so a request that
                         // arrives meanwhile waits for at most one ubatch
-                        if (slot.task->params.warm && batch.size() - n_tokens_prev >= n_ubatch) {
+                        if (slot.task->params.warm && batch.size() - n_tokens_prev >= warm_piece) {
                             break;
                         }
 
@@ -8460,6 +8731,14 @@ private:
                     const auto n_tokens_cur = batch.size() - n_tokens_prev;
                     if (n_tokens_cur > 0) {
                         slot.t_fill_us = ggml_time_us();
+                    }
+                    if (warm_writers && n_tokens_cur > 0 && slot.task->params.warm &&
+                            warm_stagger.piece_engaged(slot.task->id, (int) n_tokens_prev)) {
+                        // printed from the serving loop, once per warm task: its first piece that shares a batch with
+                        // writer rows (a warm task starts only when no other slot reads a prompt, so the rows before
+                        // it are writers')
+                        SLT_INF(slot, "warm stagger ENGAGED: task %d, period %d, piece %d tokens, first piece %d tokens with %d writer row(s) in the batch\n",
+                                slot.task->id, warm_stagger.period, warm_piece, (int) n_tokens_cur, (int) n_tokens_prev);
                     }
 
                     if (!batch.ckpt_spots.empty()) {
@@ -9375,6 +9654,9 @@ private:
                 if (slot.task->params.warm) {
                     // background warm prefill done: keep the cache, sample nothing, send nothing
                     SLT_INF(slot, "warm prefill done, n_tokens = %d\n", slot.prompt.n_tokens());
+                    if (warm_stagger.on()) {
+                        SLT_INF(slot, "warm stagger: %" PRIu64 " piece(s) batched with writers so far\n", warm_stagger.n_pieces);
+                    }
                     slot.release();
                     slot.i_batch = -1;
                     return;

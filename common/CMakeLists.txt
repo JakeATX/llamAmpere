@@ -111,6 +111,7 @@ add_library(${TARGET}
     preset-auto.h
     preset.cpp
     preset.h
+    prompt-cache-admission.h
     reasoning-budget.cpp
     reasoning-budget.h
     sampling.cpp
