@@ -115,7 +115,7 @@ static bool wstable_farattn_decline(const ggml_tensor * dst, int code, const cha
     const uint32_t bit = 1u << (code & 31);
     if ((told.fetch_or(bit, std::memory_order_relaxed) & bit) == 0u) {
         const ggml_tensor * mask = dst->src[3];
-        GGML_LOG_INFO("WSTABLE far_attn (bit 16): declined: %s (T=%d, op5 %x op7 %d op4 %d, src4 %d src9 %d lse %d, mask %s ne2 %d, rot %d)\n",
+        GGML_LOG_INFO("WSTABLE far-attn decline (bit 16): %s (T=%d, op5 %x op7 %d op4 %d, src4 %d src9 %d lse %d, mask %s ne2 %d, rot %d)\n",
             why, (int) dst->src[0]->ne[1], ggml_get_op_params_i32(dst, 5), ggml_get_op_params_i32(dst, 7),
             ggml_get_op_params_i32(dst, 4), dst->src[4] != nullptr, dst->src[9] != nullptr,
             ggml_flash_attn_ext_get_lse(dst) != nullptr, mask ? ggml_type_name(mask->type) : "none",
