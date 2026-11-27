@@ -5085,6 +5085,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         ggml_tensor * fa_node = nullptr;
         if (rag_split) {
             GGML_ASSERT(lsa_fa_sel == nullptr && lsa_spec_sel == nullptr);
+            GGML_ASSERT(!tree_mask); // TREE1SEQ refuses multi-stream caches; the per-stream nodes carry no tree flag
             ggml_tensor * out = nullptr;
             ggml_tensor * lse_all = nullptr;
             for (int64_t s = 0; s < n_stream; ++s) {
@@ -5125,7 +5126,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             cur = ggml_flash_attn_ext(ctx0, q, k, v, kq_mask, kq_scale, max_bias, softcap);
         }
         res->add_fused_node({kv_rows ? LLM_FUSED_OP_FLASH_ATTN_KV_ROWS : LLM_FUSED_OP_FLASH_ATTN, cur, il});
-        if (tree_mask && !rag_split) { // the per-stream rag_split nodes are built above; cur is their concat there
+        if (tree_mask) {
             ggml_flash_attn_ext_set_mask_arbitrary(cur);
         }
         fa_node = cur; // the pick below attaches after the SJ-KVaRN record pool (src[6]/src[7])

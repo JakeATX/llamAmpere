@@ -5246,6 +5246,11 @@ static bool ggml_cuda_gdn_rec_side_marked(const ggml_tensor * t) {
     if (!ggml_cuda_gdn_rec_side_enabled() || ggml_get_op_params_i32(t, 1) == 0 || !ggml_gated_delta_net_get_no_record(t)) {
         return false;
     }
+    // A TREE1SEQ node is never split off: its op_params[4] magic has bit 0 set (reads as the no-record bit) and its
+    // address may reuse a decode node marked by an earlier pass (st.marked keeps pointers across graphs).
+    if (ggml_gated_delta_net_get_tree_parent(t) != nullptr) {
+        return false;
+    }
     ggml_cuda_gdn_rec_side_state & st = ggml_cuda_gdn_rec_side_st();
     std::lock_guard<std::mutex> lock(st.mtx);
     return st.marked.count(t) != 0;
@@ -5706,7 +5711,7 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             break;
         case GGML_OP_GATED_DELTA_NET:
             if (ggml_cuda_gdn_rec_side_marked(dst)) {
-                ggml_cuda_op_gated_delta_net_rec_side(ctx, dst);  // [GDNREC] (never a TREE1SEQ node, see the mark pass)
+                ggml_cuda_op_gated_delta_net_rec_side(ctx, dst);  // [GDNREC] (never a TREE1SEQ node, see _marked)
             } else if (!ggml_cuda_op_gated_delta_net(ctx, dst)) {
                 return false;
             }
