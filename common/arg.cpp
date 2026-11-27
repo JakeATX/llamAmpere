@@ -1909,6 +1909,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         params.sampling.temp = 0.2; // lower temp by default for better quality
     } else if (ex == LLAMA_EXAMPLE_SERVER) {
         params.n_parallel = -1;     // auto by default
+        // fork: LLAMA_LAUNCHER_FIT_RAM=1 (unset = off; set by the Flash-Next launcher only with FLASH_NEXT_FIT_RAM=1):
+        // budget host RAM without device auto-fit. =0 turns both off. Applied before config, environment and CLI
+        // options, so an explicit --fit / LLAMA_ARG_FIT still wins.
+        const std::string fit_ram = common_get_env("LLAMA_LAUNCHER_FIT_RAM");
+        if (fit_ram == "0" || fit_ram == "1") {
+            params.fit_params   = false;
+            params.fit_ram_only = fit_ram == "1";
+        }
     } else if (ex == LLAMA_EXAMPLE_TOKENIZE) {
         params.parse_special = true; // parse special tokens by default, like the old tokenize tool
     } else if (ex == LLAMA_EXAMPLE_TTS) {
@@ -4073,6 +4081,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 throw std::runtime_error(
                     string_format("error: unknown value for --fit: '%s'\n", value.c_str()));
             }
+            params.fit_ram_only = false; // an explicit fit setting replaces the launcher RAM-only default
         }
     ).set_env("LLAMA_ARG_FIT"));
     add_opt(common_arg(

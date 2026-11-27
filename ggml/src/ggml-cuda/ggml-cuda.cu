@@ -327,7 +327,7 @@ static cudaError_t ggml_cuda_memcpy_h2d_locked(void * dst, const void * src, siz
     return cudaSuccess;
 }
 
-static cudaError_t ggml_cuda_memcpy_h2d_async(void * dst, const void * src, size_t bytes, cudaStream_t stream) {
+cudaError_t ggml_cuda_memcpy_h2d_async(void * dst, const void * src, size_t bytes, cudaStream_t stream) {
     std::lock_guard<std::mutex> lock(ggml_cuda_host_pin_mutex);
     return ggml_cuda_memcpy_h2d_locked(dst, src, bytes, stream);
 }

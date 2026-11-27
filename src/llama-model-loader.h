@@ -106,7 +106,8 @@ struct llama_model_loader {
     // [HCCOMPACT] LLAMA_QWEN_HC_Q8=1 and t is a Flash-Next HC projection weight
     bool hc_q8_wanted(llm_tensor t) const;
     std::set<const ggml_tensor *> arena_tensors;
-    std::unique_ptr<llama_moe_arena> load_moe_arena(llama_progress_callback callback, void * user_data, bool fit_ram = false);
+    std::unique_ptr<llama_moe_arena> load_moe_arena(llama_progress_callback callback, void * user_data, bool fit_ram = false,
+            bool fit_ram_full_arena = false);
 
     // handle TENSOR_READ_LAZY
     // use case: keep PLE / engrams embd tensors on disk, read them on demand

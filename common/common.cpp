@@ -2230,7 +2230,9 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.check_tensors   = params.check_tensors;
     mparams.use_extra_bufts = !params.no_extra_bufts;
     mparams.no_host         = params.no_host;
-    mparams.fit_ram         = params.fit_params;
+    // fork: the launcher can budget host RAM while keeping device auto-fit off (LLAMA_LAUNCHER_FIT_RAM=1)
+    mparams.fit_ram         = params.fit_params || params.fit_ram_only;
+    mparams.fit_ram_full_arena = params.fit_ram_only;
     mparams.sj_kvarn        = params.sj_kvarn_bits_k > 0 || params.sj_kvarn_bits_v > 0;
 
     if (params.kv_overrides.empty()) {
