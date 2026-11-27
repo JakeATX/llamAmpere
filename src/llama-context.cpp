@@ -5989,7 +5989,17 @@ build_graph:
         const char * v = getenv("LLAMA_SPEC_VGRAPH");
         return v != nullptr && atoi(v) != 0;
     }();
+    // DGRAPH (opt-in: LLAMA_DSPARK_DGRAPH=1): the DSpark drafter keeps one allocated graph per feature-inject row count
+    // (1..8 rows -> plan slots 8..15) and per draft walk depth (2..7 -> plan slots 2..7), next to its two slots (0 =
+    // inject, 1 = draft). Without it a round whose verify width or walk depth differs from the previous round's
+    // rebuilds, splits and allocates that drafter graph (the drafter's side of VGRAPH). Graphs and their allocation
+    // are the same as without the extra slots, so outputs are unchanged. Unset or 0 = off.
+    static const bool dgraph_env = [] {
+        const char * v = getenv("LLAMA_DSPARK_DGRAPH");
+        return v != nullptr && atoi(v) != 0;
+    }();
     int plan_slot = -1;
+    int dg_slot   = -1;
     vg_slot = -1;
     const bool use_vgraph = vgraph_env && cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP && model.arch != LLM_ARCH_DFLASH &&
         (gtype == LLM_GRAPH_TYPE_DEFAULT || gtype == LLM_GRAPH_TYPE_DECODER);   // target decode passes DEFAULT
@@ -6009,8 +6019,22 @@ build_graph:
         if (use_vgraph) {
             const bool verify = ubatch.n_tokens >= 2 && ubatch.n_tokens <= LLAMA_PLAN_SLOTS_MAX && n_outputs == (int32_t) ubatch.n_tokens;
             want = verify ? (int) ubatch.n_tokens - 1 : 0;
+        } else if (dgraph_env && model.arch == LLM_ARCH_DFLASH && !dflash_split_slots) {
+            if (want_slot == 0 && (ubatch.embd || ubatch.embd_row) && ubatch.n_tokens >= 1 && ubatch.n_tokens <= 8) {
+                want = 7 + (int) ubatch.n_tokens;
+            } else if (want_slot == 1 && ubatch.token && cparams.dspark_walk >= 2 && cparams.dspark_walk <= 7) {
+                want = cparams.dspark_walk;
+            }
         }
         if (ggml_backend_sched_plan_select(sched.get(), want)) {
+            dg_slot = want >= 2 && !use_vgraph ? want : -1;
+            if (dg_slot > 0) {
+                static bool dgraph_logged = false;
+                if (!dgraph_logged) {
+                    dgraph_logged = true;
+                    LLAMA_LOG_INFO("%s: DSpark DGRAPH ENGAGED (LLAMA_DSPARK_DGRAPH=1): one kept drafter graph per inject row count / walk depth\n", __func__);
+                }
+            }
             vg_slot = use_vgraph ? want : -1;
             plan_slot = want;
             const bool valid = plan_res[want] != nullptr &&
@@ -6021,7 +6045,9 @@ build_graph:
             plan_res.fill(nullptr);
         }
     }
-    auto * res = vg_slot > 0 ? get_gf_res_vg(vg_slot) : get_gf_res_prev(dflash_split_slots ? want_slot : -1);
+    auto * res = vg_slot > 0 ? get_gf_res_vg(vg_slot)
+               : dg_slot > 0 ? get_gf_res_vg(dg_slot) // DGRAPH: a drafter context never has VGRAPH results (see use_vgraph)
+               : get_gf_res_prev(dflash_split_slots ? want_slot : -1);
     auto * gf  = res->get_gf();
 
     // the new graph parameters
@@ -6201,6 +6227,12 @@ build_graph:
         }
 
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
+    }
+
+    if (verify_prestage_cb != nullptr) {
+        // VERIFY-PRESTAGE (armed by the drafter's caller under LLAMA_SPEC_VERIFY_PRESTAGE=1; never set otherwise)
+        LLAMA_HOSTPROF_SCOPE("ctx.verify_prestage");
+        verify_prestage_run(res, ubatch);
     }
 
     if (compute_is_shared() && compute_peer->sched) {

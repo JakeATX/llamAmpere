@@ -238,6 +238,12 @@ struct llama_context {
     bool mtp_handoff_row(float * dst, int32_t row) const;
     void mtp_handoff_release();
     void set_ubatch_rows_callback(void (*cb)(void * user, int32_t first, int32_t count), void * user);
+    // VERIFY-PRESTAGE (llama-verify-prestage.cpp): one-shot hook of the next verify ubatch, run between set_inputs and submit
+    bool set_verify_prestage(bool (*cb)(void * user, llama_seq_id seq_id, llama_pos pos0, int32_t n_tokens, llama_token * tokens), void * user);
+    void verify_prestage_run(llm_graph_result * res, const llama_ubatch & ubatch);
+    bool (*verify_prestage_cb)(void * user, llama_seq_id seq_id, llama_pos pos0, int32_t n_tokens, llama_token * tokens) = nullptr;
+    void * verify_prestage_cb_user = nullptr;
+    uint64_t n_verify_prestage = 0; // ubatches whose ids the hook replaced
     int mtp_handoff_decode(llama_context & target, llama_batch batch, int32_t first, const float * carry);
     void (*ubatch_rows_cb)(void * user, int32_t first, int32_t count) = nullptr;
     // checked before every ubatch of a decode but the first (ordinary path only); true = stop the decode as aborted

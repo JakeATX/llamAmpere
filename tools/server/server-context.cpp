@@ -1704,6 +1704,25 @@ struct server_slot {
         return n_draft_max;
     }
 
+    // VERIFY-PRESTAGE: the first n draft rows of this round's verify batch were placeholders that the target decode
+    // replaced with spec_draft[0..n): write them to the batch rows and to the token history (its last spec_draft.size()
+    // entries are this round's draft, see handle_last_sampled_token)
+    void spec_prestage_fix(server_batch & batch, int32_t n) {
+        const size_t k = spec_draft.size();
+        if (n <= 0 || (size_t) n > k || prompt.tokens.has_mtmd || prompt.tokens.size() < k || spec_i_batch.size() != k + 1) {
+            SLT_WRN(*this, "verify prestage: cannot mirror %d replaced draft tokens (draft %zu, rows %zu)\n", (int) n, k, spec_i_batch.size());
+            return;
+        }
+        const size_t base = prompt.tokens.size() - k;
+        for (int32_t i = 0; i < n; ++i) {
+            prompt.tokens.set_token((llama_pos) (base + i), spec_draft[i]);
+            const int32_t row = spec_i_batch[i + 1];
+            if (row >= 0 && row < (int32_t) batch.tokens.size()) {
+                batch.tokens[row].token = spec_draft[i];
+            }
+        }
+    }
+
     // add sampled token of this slot to the batch, optionally add the speculative draft tokens if any
     void handle_last_sampled_token(server_batch & batch) {
         bool add_ok = true;
@@ -7343,6 +7362,13 @@ private:
                             /* .temp     = */ slot.task->params.sampling.temp,
                             /* .seed     = */ slot.task->params.sampling.seed,
                         };
+                        // VERIFY-PRESTAGE (LLAMA_SPEC_VERIFY_PRESTAGE=1, default off): one text-only slot whose verify batch is
+                        // exactly [sampled, draft...]: the drafter may return placeholders that the verify decode replaces
+                        common_speculative_get_draft_params(spec.get(), slot.id).prestage =
+                            common_speculative_verify_prestage_enabled() && slots.size() == 1 && draft_budget[slot.id] < 0 &&
+                            spec_tree_n == 0 && slot.spec_replay_prefix.empty() && !slot.prompt.tokens.has_mtmd &&
+                            params_base.speculative.copy_tail <= 0 &&
+                            !params_base.speculative.draft.sj_kvarn; // plain drafter KV: its seq_rm during the draft is bookkeeping only
                         if (draft_budget[slot.id] >= 0) {
                             common_speculative_get_draft_params(spec.get(), slot.id).n_min =
                                 std::min(params_base.speculative.draft.n_min, n_draft_req);
@@ -8813,6 +8839,17 @@ private:
                 if (ovl_win) {
                     llama_split_overlap_set_window(ctx_tgt, 0);
                     n_split_ovl_rounds++;
+                }
+                if (spec && common_speculative_verify_prestage_enabled()) {
+                    // VERIFY-PRESTAGE: the decode replaced a slot's placeholder draft tokens (spec_draft / spec_draft_q
+                    // hold the real ones now): mirror them in the batch and in the slot's token history. Also after a
+                    // failed decode, so a retry of this batch sends the real ids.
+                    for (auto & slot : slots) {
+                        const int32_t n_fix = common_speculative_prestage_patched(spec.get(), slot.id);
+                        if (n_fix > 0) {
+                            slot.spec_prestage_fix(batch, n_fix);
+                        }
+                    }
                 }
                 if (ret == 0 && llama_dspine_pipe_mode() == 1 && spec && has_output && !ovl_win &&
                         batch_phase == LLAMA_DECODE_PHASE_GENERATION && !ckpt_armed && !handoff_on &&

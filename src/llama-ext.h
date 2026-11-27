@@ -42,6 +42,14 @@ LLAMA_API int llama_mtp_prefill_decode(struct llama_context * draft, struct llam
 LLAMA_API bool llama_mtp_handoff_init(struct llama_context * target);
 LLAMA_API void llama_set_ubatch_rows_callback(struct llama_context * target,
         void (*cb)(void * user, int32_t first, int32_t count), void * user);
+// VERIFY-PRESTAGE: one-shot hook of the target's next verify ubatch (2..16 token rows of one sequence, every row an
+// output). It runs after the ubatch's inputs are set and before its graph is submitted: cb(user, seq_id, pos0,
+// n_tokens, tokens) may replace tokens[1..n_tokens-1] with valid ids and return true, and the context then uploads
+// them (row 0 must stay). The caller of the decode must have built the batch with the same rows and positions.
+// The hook is cleared when it fires; cb == NULL clears it. Returns false when the context cannot take the hook
+// (only the Inkling 2 target graphs do), true otherwise.
+typedef bool (*llama_verify_prestage_cb)(void * user, llama_seq_id seq_id, llama_pos pos0, int32_t n_tokens, llama_token * tokens);
+LLAMA_API bool llama_set_verify_prestage(struct llama_context * target, llama_verify_prestage_cb cb, void * user);
 LLAMA_API bool llama_mtp_handoff_ready(struct llama_context * target, int32_t first, int32_t count);
 // copy one host row of the staged ubatch without reordering outputs (safe inside the target's decode call)
 LLAMA_API bool llama_mtp_handoff_row(struct llama_context * target, float * dst, int32_t row);
