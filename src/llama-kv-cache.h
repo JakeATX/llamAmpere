@@ -15,6 +15,10 @@ struct llama_hparams;
 struct llama_model;
 struct llama_context;
 
+// INKKV candidate A: LLAMA_INKKV_KUNROT=1 stores SJ-KVaRN K un-rotated (V rotated) on a q8_0 staging ring
+bool llama_inkkv_kunrot_switch();
+bool llama_inkkv_kunrot_tq6_ring(); // LLAMA_INKKV_KUNROT=2: keep the TQ6 ring, K coded raw (no WHT)
+
 // Auto-asymmetric turbo-K upgrade decision (see llama-kv-cache.cpp for the
 // full rationale: high-GQA-ratio models amplify turbo K's quantization
 // error, so symmetric turbo K+V gets K upgraded to q8_0). Exposed so
@@ -361,6 +365,8 @@ public:
     const llama_sj_kvarn_config & get_sj_kvarn() const { return sj_kvarn; }
     // SJ-KVaRN fused write rotation (#139): cpy_k/cpy_v rotate K/V inside the TQ6_0 cache write
     bool sj_kvarn_fused_rot() const { return sj_kvarn_fused_rot_on; }
+    // INKKV candidate A (LLAMA_INKKV_KUNROT): K stored un-rotated, V rotated; the FA node keeps Q un-rotated
+    bool sj_kvarn_kunrot() const { return sj_kvarn_kunrot_on; }
     // EXPERIMENTAL WUSH-KV (arXiv 2609.38121): per-layer transforms replacing the Hadamard; nullptr = Hadamard layer
     struct sj_wush_layer {
         ggml_tensor * aq = nullptr; // F32 [D, D, n_head_kv]: q' = AQ q   (row-major per head, ggml_mul_mat(A, x) = A x)
@@ -634,6 +640,7 @@ private:
     uint32_t sj_kvarn_n_groups      = 0; // records per head in the pool
     uint32_t sj_kvarn_n_groups_seal = 0; // static per-ubatch seal launch size
     bool     sj_kvarn_fused_rot_on  = false; // #139, see sj_kvarn_fused_rot()
+    bool     sj_kvarn_kunrot_on     = false; // INKKV candidate A, see sj_kvarn_kunrot()
     void sj_wush_upload(); // (re)upload sj_wush_host into the transform tensors
     std::map<int32_t, sj_wush_layer> sj_wush;  // EXPERIMENTAL WUSH-KV, see get_sj_wush()
     std::map<int32_t, std::vector<float>> sj_wush_host; // file contents per layer (AQ|AK|AV|AO), uploaded after the buffer clear
@@ -1036,6 +1043,7 @@ public:
     ggml_tensor * get_sj_kvarn_body(int32_t il) const;
     const llama_sj_kvarn_config & get_sj_kvarn() const;
     bool sj_kvarn_fused_rot() const; // #139: the cache write rotates K/V (graph skips its K/V WHT)
+    bool sj_kvarn_kunrot() const;    // INKKV candidate A: K un-rotated in the cache
     const llama_kv_cache::sj_wush_layer * get_sj_wush(int32_t il) const; // EXPERIMENTAL WUSH-KV
     ggml_tensor * build_input_sj_kvarn_desc(ggml_context * ctx, const llama_ubatch & ubatch) const;
     void set_input_sj_kvarn_desc(ggml_tensor * dst, const llama_ubatch * ubatch, int tier = 0) const;

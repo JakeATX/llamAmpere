@@ -62,16 +62,42 @@ bool ggml_cuda_fattn_i8qk_enabled() {
 
 bool ggml_cuda_fattn_i8qk_f16_enabled() {
     static const bool v = [] {
+        // [I8SJ] unset = follow GGML_CUDA_FA_I8QK_SJ (opt-in, default off), explicit value wins.
         const char * e = getenv("GGML_CUDA_FA_I8QK_F16");
-        return e != nullptr && e[0] == '1' && e[1] == '\0';
+        if (e == nullptr) {
+            return ggml_cuda_fattn_i8qk_sj_enabled();
+        }
+        return e[0] == '1' && e[1] == '\0';
+    }();
+    return v;
+}
+
+// [I8SJ] GGML_CUDA_FA_I8QK_SJ=1: the int8 Q.K route inside the SJ-KVaRN prefill only (its expanded f16 K/V scratch: the
+// expand-once and head-grouped call sites, and the Inkling D128 inksj route), with the EXT features (LSE / sinks / per-seq mask) it needs there.
+// Opt-in, DEFAULT OFF: unset or 0 = off (nothing sets it; the preserved tree set it at Inkling model load, this port
+// does not). GGML_CUDA_FA_I8QK=0 turns every i8qk route off. The generic switches GGML_CUDA_FA_I8QK_F16 /
+// GGML_CUDA_FA_I8QK_EXT follow SJ when unset (so SJ=1 gives the F16+EXT set, process-wide, which also covers a file
+// drafter); with SJ unset they stay 0 as before. An explicit 0/1 on either still wins.
+bool ggml_cuda_fattn_i8qk_sj_enabled() {
+    static const bool v = [] {
+        const char * e = getenv("GGML_CUDA_FA_I8QK_SJ");
+        const bool on = ggml_cuda_fattn_i8qk_enabled() && e != nullptr && e[0] == '1' && e[1] == '\0';
+        if (on) {
+            GGML_LOG_INFO("%s: [I8SJ] GGML_CUDA_FA_I8QK_SJ=1: int8 Q.K in the SJ-KVaRN prefill (F16/EXT follow it when unset)\n", __func__);
+        }
+        return on;
     }();
     return v;
 }
 
 bool ggml_cuda_fattn_i8qk_ext_enabled() {
     static const bool v = [] {
+        // [I8SJ] unset = follow GGML_CUDA_FA_I8QK_SJ (opt-in, default off), explicit value wins.
         const char * e = getenv("GGML_CUDA_FA_I8QK_EXT");
-        return e != nullptr && e[0] == '1' && e[1] == '\0';
+        if (e == nullptr) {
+            return ggml_cuda_fattn_i8qk_sj_enabled();
+        }
+        return e[0] == '1' && e[1] == '\0';
     }();
     return v;
 }
@@ -209,7 +235,7 @@ static bool i8qk_applies_impl(int cc, const ggml_tensor * dst, const bool f16_kv
         return false;
     }
     const bool f16_ok = f16_kv || ggml_cuda_fattn_i8qk_f16_enabled();
-    const bool ext    = ggml_cuda_fattn_i8qk_ext_enabled();
+    const bool ext    = ggml_cuda_fattn_i8qk_ext_enabled() || (f16_kv && ggml_cuda_fattn_i8qk_sj_enabled());
 
     const ggml_tensor * Q     = dst->src[0];
     const ggml_tensor * K     = dst->src[1];
@@ -332,7 +358,7 @@ bool ggml_cuda_fattn_i8qk_sj_kvarn_wanted(int cc, const ggml_tensor * dst) {
     GGML_UNUSED(dst);
     return false;
 #else
-    const bool ext = ggml_cuda_fattn_i8qk_ext_enabled();
+    const bool ext = ggml_cuda_fattn_i8qk_ext_enabled() || ggml_cuda_fattn_i8qk_sj_enabled();
     const ggml_tensor * Q     = dst->src[0];
     const ggml_tensor * mask  = dst->src[3];
     const ggml_tensor * sinks = dst->src[4];

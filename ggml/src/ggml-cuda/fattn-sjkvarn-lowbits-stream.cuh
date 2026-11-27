@@ -1,6 +1,7 @@
 #ifndef GGML_TQ6_PACKED_PREFETCH
 #define GGML_TQ6_PACKED_PREFETCH 0
 #endif
+#include "ggml-inksj.h" // ggml_flash_attn_ext_is_sj_kunrot (INKKV candidate A)
 #include <type_traits>
 // SJ-KVaRN and native Turbo4 body attention, half-MMA streaming variant (n_q <= 8).
 // Turbo4 stages native packed row blocks and decodes directly into MMA operands with a warp-register centroid table.
@@ -1101,8 +1102,11 @@ static void ggml_cuda_sj_kvarn_lowbits_width(ggml_backend_cuda_context & ctx, gg
     ggml_cuda_pool_alloc<float> q_rot;
     ggml_tensor q2, d2;
     if constexpr (rot) {
-        q_rot.alloc(ctx.pool(), ggml_nelements(dst->src[0]));
-        ggml_cuda_sj_kvarn_rot256_q_pass(ctx, dst->src[0], q_rot.ptr, &q2);
+        const bool kunrot = ggml_flash_attn_ext_is_sj_kunrot(dst);
+        if (!kunrot) {
+            q_rot.alloc(ctx.pool(), ggml_nelements(dst->src[0]));
+        }
+        ggml_cuda_sj_kvarn_rot256_q_pass(ctx, dst->src[0], q_rot.ptr, &q2, kunrot);
         d2 = *dst;
         d2.src[0] = &q2;
         dst = &d2;

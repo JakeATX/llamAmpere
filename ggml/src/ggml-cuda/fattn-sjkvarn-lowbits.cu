@@ -1,3 +1,4 @@
+#include "ggml-inksj.h" // ggml_flash_attn_ext_is_sj_kunrot (INKKV candidate A)
 #include "fattn-sjkvarn-lowbits-stream.cuh"
 #include "sjkvarn-seal.cuh"
 #include <atomic>
@@ -526,6 +527,9 @@ static void ggml_cuda_lowbits_case_rot(ggml_backend_cuda_context & ctx, ggml_ten
         (!trellis || sj_kvarn_trellis_words());
     if constexpr (bits_k == 4 && bits_v == 4) {
         in_kernel = false;
+    }
+    if (ggml_flash_attn_ext_is_sj_kunrot(dst)) {
+        in_kernel = false; // INKKV candidate A: the in-kernel builds rotate Q; the separate passes skip it
     }
     if (trellis && ggml_cuda_flash_attn_ext_sj_kvarn_prefill_applies(ggml_cuda_get_device(), dst)) {
         in_kernel = false; // [TRPF] the expand path runs plain f16 attention: separate rotation passes around it

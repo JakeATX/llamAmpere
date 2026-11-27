@@ -156,6 +156,26 @@ static bool llama_sj_kvarn_fused_rot_switch() {
     return e != nullptr ? atoi(e) != 0 : GGML_SJKVARN_FUSED_ROT != 0;
 }
 
+// INKKV candidate A (opt-in, LLAMA_INKKV_KUNROT=1): K is stored un-rotated (V stays rotated) on a q8_0/f16 staging ring.
+// The 4-bit body then quantizes K in its native per-channel basis (CPU attribution: body attention MSE -29%).
+bool llama_inkkv_kunrot_switch() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_INKKV_KUNROT");
+        return e != nullptr && *e != '\0' && atoi(e) != 0;
+    }();
+    return on;
+}
+
+// LLAMA_INKKV_KUNROT=2: candidate A on the production TQ6 ring. K goes through ggml_set_rows_tq6_rotated with no
+// WHT, so the TQ6 codebook codes raw K (the ring and seal decode it back un-rotated, no kernel change). Fused or unfused.
+bool llama_inkkv_kunrot_tq6_ring() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_INKKV_KUNROT");
+        return e != nullptr && atoi(e) == 2;
+    }();
+    return on;
+}
+
 //
 // llama_kv_cache
 //
@@ -1263,6 +1283,15 @@ llama_kv_cache::llama_kv_cache(
             }
         }
         LLAMA_LOG_INFO("%s: SJ-KVaRN K/V rotation %s the cache write (GGML_SJKVARN_FUSED_ROT)\n", __func__, sj_kvarn_fused_rot_on ? "fused into" : "NOT fused into");
+    }
+
+    if (sj_kvarn.enabled() && llama_inkkv_kunrot_switch() && (model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP)) {
+        const bool tq6_ok = llama_inkkv_kunrot_tq6_ring();
+        if ((!tq6_ok && (type_k == GGML_TYPE_TQ6_0 || type_v == GGML_TYPE_TQ6_0)) || !sj_wush.empty() || sj_kvarn.body_type == GGML_TYPE_TURBO4_0) {
+            throw std::runtime_error("LLAMA_INKKV_KUNROT needs a q8_0/f16 SJ-KVaRN staging ring (=2: TQ6 ring, K coded raw) and the plain Hadamard body");
+        }
+        sj_kvarn_kunrot_on = true;
+        LLAMA_LOG_INFO("%s: SJ-KVaRN K stored un-rotated, V rotated (LLAMA_INKKV_KUNROT, candidate A, %s ring)\n", __func__, ggml_type_name(type_k));
     }
 
     if (reuse) {
@@ -3926,7 +3955,8 @@ ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggm
     }
 
     // store the current K values into the cache
-    ggml_tensor * result = sj_kvarn_fused_rot_on ? ggml_set_rows_sj_kvarn_rot(ctx, k, k_cur, k_idxs, sj_kvarn_rot_group())
+    // INKKV candidate A on the TQ6 ring (LLAMA_INKKV_KUNROT=2): K is written raw (no WHT), V keeps the fused rotation
+    ggml_tensor * result = sj_kvarn_fused_rot_on && !sj_kvarn_kunrot_on ? ggml_set_rows_sj_kvarn_rot(ctx, k, k_cur, k_idxs, sj_kvarn_rot_group())
         : (sj_kvarn.enabled() && k->type == GGML_TYPE_TQ6_0)
         ? ggml_set_rows_tq6_rotated(ctx, k, k_cur, k_idxs) : ggml_set_rows(ctx, k, k_cur, k_idxs);
 
@@ -7050,6 +7080,9 @@ void llama_kv_cache::state_write_sj_kvarn(llama_io_write_i & io, llama_seq_id se
         lf.push_back({ "wush_layers", (int64_t) sj_wush.size() });
         lf.push_back({ "wush_hash",   (int64_t) sj_wush_hash });
     }
+    if (sj_kvarn_kunrot_on) { // INKKV candidate A: K rows in the un-rotated basis; absent = rotated (older states)
+        lf.push_back({ "k_domain_unrotated", 1 });
+    }
     const auto cfg = sj_kvarn_state_cfg(sj_kvarn, layers[0].k->type, layers[0].v->type, sj_kvarn_fused_rot_on,
             sj_kvarn_rec_bytes, sj_kvarn_n_layers_edge, lf);
     const uint32_t n_cfg = cfg.size();
@@ -7211,6 +7244,9 @@ uint32_t llama_kv_cache::state_read_sj_kvarn(llama_io_read_i & io, llama_seq_id 
         lf.push_back({ "wush_layers", (int64_t) sj_wush.size() });
         lf.push_back({ "wush_hash",   (int64_t) sj_wush_hash });
     }
+    if (sj_kvarn_kunrot_on) { // INKKV candidate A: K rows in the un-rotated basis; absent = rotated (older states)
+        lf.push_back({ "k_domain_unrotated", 1 });
+    }
     const auto cfg = sj_kvarn_state_cfg(sj_kvarn, layers[0].k->type, layers[0].v->type, sj_kvarn_fused_rot_on,
             sj_kvarn_rec_bytes, sj_kvarn_n_layers_edge, lf);
 
@@ -7222,6 +7258,12 @@ uint32_t llama_kv_cache::state_read_sj_kvarn(llama_io_read_i & io, llama_seq_id 
     std::vector<int64_t> saved(n_cfg);
     for (auto & v : saved) {
         io.read(&v, sizeof(v));
+    }
+    if (n_cfg != cfg.size() && (n_cfg == cfg.size() + 1 || n_cfg + 1 == cfg.size())) {
+        // one field apart: most likely the K basis (LLAMA_INKKV_KUNROT adds k_domain_unrotated)
+        throw std::runtime_error(std::string("SJ-KVaRN cache: state was saved with a different K basis or layer layout "
+                "(LLAMA_INKKV_KUNROT ") + (sj_kvarn_kunrot_on ? "on" : "off") + " here; " + std::to_string(n_cfg) +
+                " config fields in the state, " + std::to_string(cfg.size()) + " in this cache)");
     }
     if (n_cfg != cfg.size()) {
         throw std::runtime_error("SJ-KVaRN cache: state was saved from a cache with a different layer layout (" +
@@ -8584,6 +8626,10 @@ const llama_sj_kvarn_config & llama_kv_cache_context::get_sj_kvarn() const {
 
 bool llama_kv_cache_context::sj_kvarn_fused_rot() const {
     return kv->sj_kvarn_fused_rot();
+}
+
+bool llama_kv_cache_context::sj_kvarn_kunrot() const {
+    return kv->sj_kvarn_kunrot();
 }
 
 void llama_kv_cache::sj_wush_upload() {

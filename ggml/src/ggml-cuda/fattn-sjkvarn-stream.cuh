@@ -2246,9 +2246,13 @@ inline void ggml_cuda_flash_attn_ext_sj_kvarn_stream_impl(ggml_backend_cuda_cont
     }
     if constexpr (!turbo4_body && !rot) {
         if (ggml_cuda_fattn_sj_kvarn_rot(dst)) { // [#139] fused rotation: Q pre-pass here, output rotation in the kernel
-            ggml_cuda_pool_alloc<float> q_rot(ctx.pool(), ggml_nelements(dst->src[0]));
+            const bool kunrot = ggml_flash_attn_ext_is_sj_kunrot(dst);
+            ggml_cuda_pool_alloc<float> q_rot;
+            if (!kunrot) {
+                q_rot.alloc(ctx.pool(), ggml_nelements(dst->src[0]));
+            }
             ggml_tensor q2;
-            ggml_cuda_sj_kvarn_rot256_q_pass(ctx, dst->src[0], q_rot.ptr, &q2);
+            ggml_cuda_sj_kvarn_rot256_q_pass(ctx, dst->src[0], q_rot.ptr, &q2, kunrot);
             ggml_tensor d2 = *dst;
             d2.src[0] = &q2;
             ggml_cuda_flash_attn_ext_sj_kvarn_stream_impl<false, true>(ctx, &d2);
