@@ -1,5 +1,5 @@
 #pragma once
-// Width-stable verify bit 8 (GGML_CUDA_WSTABLE & 8): window / near attention (D = 128, T = 9..64).
+// Width-stable verify bit 8 (GGML_CUDA_WSTABLE & 8): window / near attention (D = 128, T = 9..64; GQA-3 INKREL 6..64).
 
 #include "common.cuh"
 

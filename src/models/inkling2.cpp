@@ -422,7 +422,12 @@ ggml_tensor * llama_model_inkling2::graph::control(ggml_tensor * cur, ggml_tenso
     // <= 64 (LGP_RMAX in ggml-cuda/inklg_pp.cu), without LoRA adapters (the graph below applies them). Opt-in (port, default
     // off): LLAMA_INKLING2_GATE_PP=1; unset or 0 = the graph below at prompt widths
     static const bool gate_pp = [] { const char * e = getenv("LLAMA_INKLING2_GATE_PP"); return e && atoi(e) != 0; }();
-    if (gate_fused && (n_tokens <= 8 || (gate_pp && (loras == nullptr || loras->empty()) && loop.ctrl_down[ctrl]->ne[1] <= 64)) &&
+    // W-WSTABLE-GRAPH: GGML_CUDA_WSTABLE 128 | 32 keeps the fused op at 9..64 tokens; ggml-cuda bit 32 then runs it as
+    // <= 8-token chunks (loop-gate.cu ggml_cuda_loop_gate_split), the same per-token math as a <= 8-token verify.
+    // Rank <= 64: the CUDA op support at > 8 tokens (inklg_pp.cu LGP_RMAX), else the op would leave the GPU.
+    const bool ws_gate = (llama_wstable_mask() & LLAMA_WSTABLE_HEAD_MISC) != 0u && loop.ctrl_down[ctrl]->ne[1] <= 64 &&
+        llama_wstable_graph(n_tokens, "loop gate (LOOP_GATE)");
+    if (gate_fused && (n_tokens <= 8 || ws_gate || (gate_pp && (loras == nullptr || loras->empty()) && loop.ctrl_down[ctrl]->ne[1] <= 64)) &&
             loop.ctrl_gain[ctrl]->type == loop.ctrl_forget[ctrl]->type &&
             loop.ctrl_down[ctrl]->type == loop.ctrl_gain[ctrl]->type && ggml_is_contiguous(loop.ctrl_down[ctrl]) &&
             (loop.ctrl_down[ctrl]->type == GGML_TYPE_F32 || loop.ctrl_down[ctrl]->type == GGML_TYPE_F16 ||

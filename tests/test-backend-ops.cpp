@@ -20342,6 +20342,7 @@ struct test_wstable_identity : public test_case {
             case 6: return 1u << 4;
             case 7: return 1u << 4;
             case 8: return 1u << 6;
+            case 9: return 1u << 5;
             default: return 0u;
         }
     }
@@ -20365,6 +20366,17 @@ struct test_wstable_identity : public test_case {
             ggml_tensor * out_w = ggml_mul_mat(ctx, w, x);
             a_ws = ggml_cont(ctx, ggml_view_2d(ctx, out_w, ai_M, T_ref, out_w->nb[1], 0));
             a_r  = ggml_mul_mat(ctx, w, x_r);
+        } else if (kind == 9) { // W-WSTABLE-GRAPH: Inkling loop gate (n 2304, rank 64, BF16) the graph keeps fused at 9..64
+            const int64_t n = 2304, R = 64;
+            ggml_tensor * x  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, T_wide);      ggml_set_name(x, "x");
+            ggml_tensor * m  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, T_wide);      ggml_set_name(m, "m2");
+            ggml_tensor * dn = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, 2*n, R);         ggml_set_name(dn, "down");
+            ggml_tensor * gn = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, R, n);           ggml_set_name(gn, "gain");
+            ggml_tensor * fg = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, R, n);           ggml_set_name(fg, "forget");
+            ggml_tensor * out_w = ggml_loop_gate(ctx, x, m, dn, gn, fg, 1e-6f);
+            a_ws = ggml_cont(ctx, ggml_view_2d(ctx, out_w, n, T_ref, out_w->nb[1], 0));
+            a_r  = ggml_loop_gate(ctx, ggml_view_2d(ctx, x, n, T_ref, x->nb[1], 0), ggml_view_2d(ctx, m, n, T_ref, m->nb[1], 0),
+                                  dn, gn, fg, 1e-6f);
         } else if (kind == 0 || kind == 1 || kind == 2) {
             const ggml_type wt = kind == 2 ? GGML_TYPE_BF16 : GGML_TYPE_Q8_0;
             const int64_t rows = kind == 0 ? 2304 : (kind == 1 ? 16400 : 128);
@@ -20556,6 +20568,10 @@ struct test_wstable_identity : public test_case {
                     }
                 }
                 ggml_backend_tensor_set(t, buf.data(), 0, buf.size());
+            } else if (kind == 9 && t->type == GGML_TYPE_BF16) {
+                init_tensor_uniform(t, -0.05f, 0.05f); // gate products of order 1 (test_loop_gate)
+            } else if (kind == 9) {
+                init_tensor_uniform(t, -4.0f, 4.0f);
             } else {
                 init_tensor_uniform(t, -0.5f, 0.5f);
             }
@@ -20607,6 +20623,7 @@ static void add_wstable_cases(std::vector<std::unique_ptr<test_case>> & cases, b
             cases.emplace_back(new test_mul_mat_ai4(10240, T, 5120, GGML_TYPE_AIT5_U));
             cases.emplace_back(new test_mul_mat_ait(GGML_TYPE_AIT3, 17408, T, 5120));
             cases.emplace_back(new test_mul_mat_ait(GGML_TYPE_AIT4, 5120,  T, 17408));
+            cases.emplace_back(new test_flash_attn_ext_inkrel(24, 8, 1536, T, 1025, true, 0, GGML_TYPE_F16)); // bit 8 at 8 (W-WSTABLE-WIN8)
         }
         return;
     }
@@ -20714,6 +20731,19 @@ static void add_wstable_cases(std::vector<std::unique_ptr<test_case>> & cases, b
     cases.emplace_back(new test_wstable_identity(3, 32, 8));
     cases.emplace_back(new test_wstable_identity(4, 32, 8));
     cases.emplace_back(new test_wstable_identity(5, 32, 5));
+    for (int64_t T : {33, 16, 9, 64}) { // W-WSTABLE-GRAPH: fused loop gate at 9..64 (bit 32 chunks) vs the drafter width
+        cases.emplace_back(new test_wstable_identity(9, T, 8));
+    }
+    cases.emplace_back(new test_wstable_identity(9, 33, 5));
+    // W-WSTABLE-WIN8: GQA-3 INKREL widths 6..8 (INKFA without bit 8) vs the drafter width 8 and decode width 5
+    cases.emplace_back(new test_wstable_identity(5, 33, 8)); // copy-first verify vs drafter-width verify
+    cases.emplace_back(new test_wstable_identity(5, 64, 8));
+    cases.emplace_back(new test_wstable_identity(5, 16, 8));
+    cases.emplace_back(new test_wstable_identity(5, 33, 5));
+    for (int64_t T : {6, 7, 8}) {
+        cases.emplace_back(new test_wstable_identity(5, T, 5));
+    }
+    cases.emplace_back(new test_wstable_identity(5, 7, 6));
     cases.emplace_back(new test_wstable_identity(6, 32, 5));
     cases.emplace_back(new test_wstable_identity(6, 32, 8));
     cases.emplace_back(new test_wstable_identity(6, 33, 8)); // WSTABLEFIX: the copy-first verify width

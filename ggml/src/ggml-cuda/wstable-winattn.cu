@@ -6,12 +6,24 @@
 #include <algorithm>
 #include <cstdlib>
 
+// Lowest width bit 8 slices. INKREL nodes with GQA 3 (Inkling window / near): T = 6..8 too. There g*T = 18..24 > 16
+// leaves INKATTN for the INKFA prefill kernel (f16 Q / P), so the drafter-width (8) verify and a copy-first (33)
+// verify ran different kernels (W-WSTABLE-WIN8). Slicing 6..8 as 3+3 / 4+3 / 4+4 keeps every width 3..64 on INKATTN
+// rows16, the kernel the 3..5-row slices of 9..64 use. Other nodes keep 9.
+static int64_t wstable_winattn_min_t(bool inkrel, int64_t g) {
+    return inkrel && g == 3 ? 16/g + 1 : GGML_CUDA_WSTABLE_MIN_T;
+}
+
 bool ggml_cuda_wstable_winattn_block_factor(const ggml_tensor * dst) {
     if (!ggml_cuda_wstable_has(GGML_CUDA_WSTABLE_WIN_ATTN) || !dst || !ggml_flash_attn_ext_is_inkrel_factor(dst)) {
         return false;
     }
     const ggml_tensor * Q = dst->src[0];
-    if (!Q || Q->ne[1] < GGML_CUDA_WSTABLE_MIN_T || Q->ne[1] > GGML_CUDA_WSTABLE_MAX_T ||
+    const ggml_tensor * K = dst->src[1];
+    if (!Q || !K || K->ne[2] < 1 || Q->ne[2] % K->ne[2] != 0) {
+        return false;
+    }
+    if (Q->ne[1] < wstable_winattn_min_t(true, Q->ne[2] / K->ne[2]) || Q->ne[1] > GGML_CUDA_WSTABLE_MAX_T ||
             Q->ne[3] != 1 || ggml_flash_attn_ext_get_row_groups(dst) != 0u) {
         return false;
     }
@@ -96,7 +108,7 @@ bool ggml_cuda_wstable_winattn_try(ggml_backend_cuda_context & ctx, ggml_tensor 
         return false;
     }
     const int64_t T = Q->ne[1];
-    if (T < GGML_CUDA_WSTABLE_MIN_T || T > GGML_CUDA_WSTABLE_MAX_T || dst->ne[2] != T) {
+    if (T < 2 || T > GGML_CUDA_WSTABLE_MAX_T || dst->ne[2] != T) {
         return false;
     }
     // Guard 3: single-sequence only; leave multi-user and INKATTN_MU routes alone.
@@ -127,7 +139,8 @@ bool ggml_cuda_wstable_winattn_try(ggml_backend_cuda_context & ctx, ggml_tensor 
         return false;
     }
     const int g = (int) (Q->ne[2] / K->ne[2]);
-    if (g < 1 || g > 16) {
+    const int64_t t_min = wstable_winattn_min_t(inkrel, g);
+    if (g < 1 || g > 16 || T < t_min) {
         return false;
     }
     const int max_w = std::min<int>(8, 16 / g);
@@ -135,7 +148,7 @@ bool ggml_cuda_wstable_winattn_try(ggml_backend_cuda_context & ctx, ggml_tensor 
     const int min_w = g == 3 ? 3 : std::min<int>(max_w, g <= 2 ? 4 : 1);
 
     ggml_cuda_wstable_plan plan{};
-    if (!ggml_cuda_wstable_make_plan(T, max_w, min_w, plan)) {
+    if (!ggml_cuda_wstable_make_plan(T, max_w, min_w, plan, t_min)) {
         return false;
     }
 

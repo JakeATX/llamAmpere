@@ -20,8 +20,8 @@ uint32_t ggml_cuda_wstable_mask() {
     return mask;
 }
 
-bool ggml_cuda_wstable_make_plan(int64_t T, int max_w, int min_w, ggml_cuda_wstable_plan & plan) {
-    if (T < GGML_CUDA_WSTABLE_MIN_T || T > GGML_CUDA_WSTABLE_MAX_T || max_w < 1 || max_w > 8 || min_w < 1 || min_w > max_w) {
+bool ggml_cuda_wstable_make_plan(int64_t T, int max_w, int min_w, ggml_cuda_wstable_plan & plan, int64_t t_min) {
+    if (t_min < 2 || T < t_min || T > GGML_CUDA_WSTABLE_MAX_T || max_w < 1 || max_w > 8 || min_w < 1 || min_w > max_w) {
         return false;
     }
     const int n = (int) ((T + max_w - 1) / max_w);

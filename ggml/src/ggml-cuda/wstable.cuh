@@ -14,6 +14,8 @@
 #define GGML_CUDA_WSTABLE_HEAD_MISC (1u << 5) // 32: output head, router, loop-gate / BF16 ctrl
 #define GGML_CUDA_WSTABLE_DENSE_AI  (1u << 6) // 64: AI+ dense MUL_MAT, unit + trellis types (wstable-ai.cu)
 #define GGML_CUDA_WSTABLE_ALL_BITS  0x7Fu
+// bit 128 (W-WSTABLE-GRAPH) is read by the model graph only (src/llama-graph.cpp llama_wstable_mask): the <= 8-token
+// graph form (fused LOOP_GATE, needs bit 32 here; SUM_ROWS expert sum) at 9..64 tokens. Not a ggml-cuda bit.
 
 #define GGML_CUDA_WSTABLE_MIN_T      9
 #define GGML_CUDA_WSTABLE_MAX_T      64
@@ -33,7 +35,9 @@ static inline bool ggml_cuda_wstable_has(uint32_t bit) {
 }
 
 // Plans ceil(T / max_w) near-equal slices covering [0, T), refusing if any slice < min_w.
-bool ggml_cuda_wstable_make_plan(int64_t T, int max_w, int min_w, ggml_cuda_wstable_plan & plan);
+// t_min: lowest T planned (default 9; bit 8 passes 6 for GQA-3 INKREL nodes, wstable-winattn.cu).
+bool ggml_cuda_wstable_make_plan(int64_t T, int max_w, int min_w, ggml_cuda_wstable_plan & plan,
+                                 int64_t t_min = GGML_CUDA_WSTABLE_MIN_T);
 
 // Logs engagement once per (bit, T) so gate runs can verify the route fired.
 void ggml_cuda_wstable_log_once(uint32_t bit, const char * tag, int64_t T, const ggml_cuda_wstable_plan & plan);
