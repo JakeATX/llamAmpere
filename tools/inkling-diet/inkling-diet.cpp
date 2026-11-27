@@ -12,7 +12,7 @@
 //   embd : token_embd.weight
 // The output head is not a role here (frequency-tiered head = separate row). Expert tensors are never touched.
 // Target types: standard ggml CPU-quantizable types only. The AI / AIT families are refused (their encoder is not a CPU
-// ggml_quantize_chunk, and types 114-121 need Jake's OK for any new use).
+// ggml_quantize_chunk; types 114-121 are out of scope for this tool).
 //
 // usage: llama-inkling-diet --base BASE.gguf --src SRC.gguf --out OUT.gguf [--imatrix IMAT.gguf]
 //            [--attn-type q5_K] [--embd-type q4_K] [--from q8_0|any] [--threads N] [--dry-run]
@@ -232,7 +232,7 @@ static int run_diet(const diet_args & a) {
     for (ggml_type t : { a.attn, a.embd }) {
         if (t != GGML_TYPE_COUNT && !target_ok(t)) {
             fprintf(stderr, "inkling-diet: target type %s refused (standard CPU-quantizable types only; AI/AIT types and "
-                            "types 114-121 need Jake's OK and a GPU encoder)\n", ggml_type_name(t));
+                            "types 114-121 are not available to this tool)\n", ggml_type_name(t));
             return 1;
         }
     }
@@ -368,6 +368,17 @@ static int run_verify(const diet_args & a) {
     }
     const int64_t n_t = gguf_get_n_tensors(base.gg);
     int fails = 0, n_same = 0, n_diet = 0;
+    for (int64_t k = 0; k < gguf_get_n_kv(base.gg); ++k) {
+        const char * key = gguf_get_key(base.gg, k);
+        const int64_t ok = gguf_find_key(o.gg, key);
+        if (ok < 0 || gguf_get_kv_type(o.gg, ok) != gguf_get_kv_type(base.gg, k)) {
+            fprintf(stderr, "VERIFY FAIL: metadata key %s missing or retyped in OUT\n", key); fails++;
+        }
+    }
+    if (gguf_get_n_kv(o.gg) != gguf_get_n_kv(base.gg) + (gguf_find_key(base.gg, KV_DIET) < 0 ? 1 : 0)) {
+        fprintf(stderr, "VERIFY FAIL: OUT has %lld metadata keys, BASE %lld (+1 expected for %s unless BASE has it)\n", (long long) gguf_get_n_kv(o.gg),
+                (long long) gguf_get_n_kv(base.gg), KV_DIET); fails++;
+    }
     double worst = 0.0;
     std::vector<uint8_t> bo, bb;
     std::vector<float> x, y;
@@ -386,6 +397,10 @@ static int run_verify(const diet_args & a) {
             } else {
                 n_same++;
             }
+            continue;
+        }
+        if (!std::regex_match(name, RX_ATTN) && !std::regex_match(name, RX_EMBD)) {
+            fprintf(stderr, "VERIFY FAIL: %s listed in %s but is not an attention / token_embd role\n", name, KV_DIET); fails++;
             continue;
         }
         const ggml_type ty = gguf_get_tensor_type(o.gg, oi);
