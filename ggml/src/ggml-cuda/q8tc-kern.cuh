@@ -71,14 +71,21 @@ static __device__ __forceinline__ uint32_t q8tc_h2(const float a, const float b)
 // expressions of ssm_conv_ring_f32<false, 4, n_t, epi = true>: windows, 4-tap conv, SCALE(ADD(x, conv)), residual ADD),
 // on the T columns the CTA just reduced, so the separate ring launch is gone. x is still stored (other readers).
 
-template <int NW, bool HILO, bool IA, bool EPI, bool PIPE = false>
-static __device__ __forceinline__ void q8tc3_dev(const q8a16_args & a, const int nb, const int T, const q8tc_epi * ep) {
+template <int NW, bool HILO, bool IA, bool EPI, bool PIPE = false, bool SK = false>
+static __device__ __forceinline__ void q8tc3_dev(const q8a16_args & a, const int nb, const int T, const q8tc_epi * ep,
+        const int nsplits = 1, float4 * part = nullptr) {
 #ifdef AMPERE_MMA_AVAILABLE
+    static_assert(!(SK && (PIPE || EPI || IA)), "Q8TC split-K does not combine with PIPE, EPI, or IA");
+    if constexpr (!SK) {
+        GGML_UNUSED_VARS(nsplits, part);
+    }
     extern __shared__ __align__(16) uint32_t sw3[];
     const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, gid = lane >> 2, tig = lane & 3;
     int k = 0;
-    while (k < a.n - 1 && blockIdx.x >= a.blk_end[k]) {
-        ++k;
+    if constexpr (!SK) {
+        while (k < a.n - 1 && blockIdx.x >= a.blk_end[k]) {
+            ++k;
+        }
     }
     const int tile = blockIdx.x - (k == 0 ? 0 : a.blk_end[k - 1]);
     const int nr = a.nrows[k];
@@ -86,6 +93,8 @@ static __device__ __forceinline__ void q8tc3_dev(const q8a16_args & a, const int
     const int64_t srow = a.srow[k];
     const int rmax = nr - 1 - tile*16;
     const int nch = nb/8;
+    const int ch_beg = SK ? ((int) blockIdx.y * nch) / nsplits : 0;
+    const int ch_end = SK ? (((int) blockIdx.y + 1) * nch) / nsplits : nch;
     const bool colok = gid < T;
     const float * xc = a.x[k] + (int64_t) (colok ? gid : 0)*a.sx[k] + 4*tig;
     static_assert(!(PIPE && EPI), "PIPE is not wired for the FUSE-WO epilogue launch");
@@ -107,7 +116,7 @@ static __device__ __forceinline__ void q8tc3_dev(const q8a16_args & a, const int
         issue(SB, w);
     }
     int buf = 0;
-    for (int ch = w; ch < nch; ch += NW) {
+    for (int ch = ch_beg + w; ch < ch_end; ch += NW) {
         uint32_t * S = SB + buf*16*68;
         const bool more = PIPE && ch + NW < nch;
         if constexpr (PIPE) {
@@ -203,6 +212,11 @@ static __device__ __forceinline__ void q8tc3_dev(const q8a16_args & a, const int
             }
         }
     }
+    if constexpr (SK) {
+        part[((size_t) tile * (size_t) nsplits + (size_t) blockIdx.y) * 32 + lane] =
+            make_float4(acc[0], acc[1], acc[2], acc[3]);
+        return;
+    }
     float * dst = a.dst[k];
     const int64_t sd = a.sd[k];
     const int r0 = tile*16 + gid, r1 = r0 + 8, c0 = 2*tig, c1 = 2*tig + 1;
@@ -283,7 +297,7 @@ static __device__ __forceinline__ void q8tc3_dev(const q8a16_args & a, const int
         }
     }
 #else
-    GGML_UNUSED_VARS(a, nb, T, ep);
+    GGML_UNUSED_VARS(a, nb, T, ep, nsplits, part);
     NO_DEVICE_CODE;
 #endif
 }

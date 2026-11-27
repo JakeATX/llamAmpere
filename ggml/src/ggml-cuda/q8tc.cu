@@ -1,6 +1,7 @@
 // INKNVFP4K Q8TC: host side (see q8tc-kern.cuh)
 #include "q8tc.cuh"
 #include "q8tc-db.cuh"
+#include "q8tc-sk.cuh"
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 #include "q8tc-kern.cuh"
 #endif
@@ -126,6 +127,7 @@ bool ggml_cuda_q8tc_try(ggml_backend_cuda_context & ctx, q8a16_args & a, int T, 
     if (ggml_cuda_q8tc_db_try(ctx, a, T, nb, q8tc_tensor_mode(ggml_cuda_q8tc_mode(), w, group))) {
         return true;
     }
+    if (ggml_cuda_q8tc_sk_try(ctx, a, T, nb, w, group)) { return true; }
     const int mode = ggml_cuda_q8tc_prep(ctx, a, T, nb, w, group);
     if (mode == 0) {
         return false;

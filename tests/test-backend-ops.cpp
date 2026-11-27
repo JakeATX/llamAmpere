@@ -9170,6 +9170,96 @@ static void add_mmf_split_k_cases(std::vector<std::unique_ptr<test_case>> & case
     }
 }
 
+struct test_q8tc_sk : public test_mul_mat {
+    test_q8tc_sk(int64_t m, int64_t n, int64_t k)
+        : test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1},
+                {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, /*weights=*/true) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "Q8TC_SK";
+    }
+};
+
+struct test_q8tc_sk_group : public test_case {
+    const std::vector<int64_t> ms;
+    const int64_t k, n;
+
+    test_q8tc_sk_group(std::vector<int64_t> ms, int64_t k, int64_t n) : ms(std::move(ms)), k(k), n(n) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "Q8TC_SK";
+    }
+    double max_nmse_err() override { return 5e-4; }
+    size_t max_tensors() override { return 6 * ms.size() + 12; }
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        std::string m;
+        for (int64_t v : ms) { m += (m.empty() ? "" : "+") + std::to_string(v); }
+        return "group=1," + VARS_TO_STR3(m, k, n);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        std::vector<ggml_tensor *> ys;
+        for (int64_t m : ms) {
+            ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, k, m);
+            ys.push_back(ggml_mul_mat(ctx, w, x));
+        }
+        ggml_tensor * out = ys.back();
+        for (int j = (int) ys.size() - 2; j >= 0; --j) {
+            out = ggml_concat(ctx, ys[j], out, 0);
+        }
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op == GGML_OP_NONE) {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
+static void add_q8tc_sk_cases(std::vector<std::unique_ptr<test_case>> & cases, bool perf) {
+    if (perf) {
+        // Step-1 kill-test shapes: ffn_down, attn_output, ffn_gate/up (filled ref), small-row ref.
+        for (const auto & mk : std::vector<std::array<int64_t, 2>>{
+                {2304, 9216}, {2304, 3072}, {9216, 2304}, {1024, 2304}}) {
+            for (int64_t n : {4, 5, 8}) {
+                cases.emplace_back(new test_q8tc_sk(mk[0], n, mk[1]));
+            }
+        }
+        return;
+    }
+    // Split-K engage shapes (including partial row tile 1000 and uneven 17-chunk K=4352).
+    for (int64_t k : {3072, 9216, 4352}) {
+        for (int64_t m : {2304, 1000, 16}) {
+            for (int64_t n : {4, 5, 8}) {
+                cases.emplace_back(new test_q8tc_sk(m, n, k));
+            }
+        }
+    }
+    // Remaining T = 1..8 widths on a partial row tile.
+    for (int64_t n : {1, 2, 6, 7}) {
+        cases.emplace_back(new test_q8tc_sk(1000, n, 3072));
+    }
+    // Decline cases: T=3, T=9, already-filled (9216 rows at K=2304), grouped launches, short K.
+    for (int64_t k : {3072, 9216}) {
+        cases.emplace_back(new test_q8tc_sk(2304, 3, k));
+        cases.emplace_back(new test_q8tc_sk(2304, 9, k));
+    }
+    for (int64_t n : {4, 5, 8}) {
+        cases.emplace_back(new test_q8tc_sk(9216, n, 2304));
+        cases.emplace_back(new test_q8tc_sk_group({3072, 1024, 1024}, 2304, n));
+        cases.emplace_back(new test_q8tc_sk_group({1024, 1024}, 3072, n));
+    }
+    cases.emplace_back(new test_q8tc_sk(1000, 5, 1280));
+}
+
 struct test_mul_mat_iq4xs_k4 : public test_mul_mat {
     using test_mul_mat::test_mul_mat;
 
@@ -22681,6 +22771,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
     add_mmf_split_k_cases(test_cases, false);
+    add_q8tc_sk_cases(test_cases, false);
     add_iq4xs_wide_cases(test_cases);
     add_kqrows_cases(test_cases, false);
     add_frows_cases(test_cases, false);
@@ -29524,6 +29615,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
             test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, mk[0], n, mk[1], {1, 1}, {1, 1}));
         }
     }
+    add_q8tc_sk_cases(test_cases, true);
 
     // [#41] EXL3 trellis GEMV at the Qwen3.8-27B EXL3 4.0 bpw projection shapes (m = N out, k = K in) with the
     // suh/svh glue: ffn_gate/up, ffn_down, attn_qkv, attn_gate, ssm_out, and the exl3_6 output head; decode width 1
