@@ -38,6 +38,7 @@
 #include "llama-ink-stream.h"
 #include "llama-ub-step.h"
 #include "llama-smallfit.h"
+#include "llama-spec-leaf.h"
 #include "llama-ink-headloan.h"
 #include "llama-ink-host.h"
 #include "llama-moe-copy-dense.h"
@@ -6213,13 +6214,26 @@ static bool pp_phase_on() {
     return on;
 }
 
-llm_graph_result * llama_context::process_ubatch(const llama_ubatch &     ubatch,
+llm_graph_result * llama_context::process_ubatch(const llama_ubatch &     ubatch_in,
                                                  llm_graph_type           gtype,
                                                  llama_memory_context_i * mctx,
                                                  ggml_status &            ret) {
     LLAMA_HOSTPROF_SCOPE(model.arch == LLM_ARCH_DFLASH ? "dft.ubatch" : "tgt.ubatch");
     auto * bookkeep_perf = llama_bookkeep_context_bucket(cparams.ctx_type);
     llama_bookkeep_stage_timer bookkeep_stage(bookkeep_perf ? &bookkeep_perf->memory_init_layout_host_us : nullptr);
+    // TREELITE-b: the ubatch that ends in the armed leaf row is run from a tagged copy (the memory context keeps its
+    // own, untagged ubatch: the leaf is stored like any other row). Not armed (always, unless llama_spec_leaf_set
+    // was called): the reference below is the caller's ubatch
+    llama_ubatch ubatch_leaf;
+    if (spec_leaf_skip > 0 && !b1_cur.active && mctx != nullptr && ubatch_in.n_seqs == 1 && ubatch_in.n_pos == 1 &&
+            ubatch_in.token != nullptr && !ubatch_in.is_mixed() &&
+            llama_spec_leaf_layout::valid((int32_t) ubatch_in.n_tokens, spec_leaf_skip) &&
+            ubatch_in.pos[ubatch_in.n_tokens - 1] == spec_leaf_pos) {
+        ubatch_leaf = ubatch_in;
+        ubatch_leaf.leaf_skip = spec_leaf_skip;
+        spec_leaf_hits++;
+    }
+    const llama_ubatch & ubatch = ubatch_leaf.leaf_skip > 0 ? ubatch_leaf : ubatch_in;
     // [B1] the layer-major prefill applied every ubatch up front and seeks between their saved views
     if (mctx && !b1_cur.active && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);

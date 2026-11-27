@@ -54,6 +54,9 @@ static constexpr uint32_t LLAMA_SJ_KVARN_CKPT_END_MAGIC = 0x45434a53u; // "SJCE"
 bool llama_kq_mask_device_enabled();
 bool llama_nk_dev_mask_enabled();
 bool llama_nk_dev_mask_check_enabled();
+// TREELITE-b: masks whose fill must stay on the host until the list is cleared (n = 0): a leaf ubatch patches single
+// entries after the fill, which a deferred device fill would overwrite. Per thread, at most 4 tensors.
+void llama_kq_mask_defer_block(const ggml_tensor * const * masks, size_t n);
 bool llama_kq_mask_deferred_set(const ggml_tensor * t, int64_t n_kv, std::vector<int32_t> && n_visible,
                                 const char * tag = "kq", bool has_host_ref = false);
 bool llama_kq_mask_deferred_get(const ggml_tensor * t, std::vector<int32_t> & n_visible, int64_t * n_kv,
@@ -1102,6 +1105,17 @@ private:
     size_t i_cur = 0;
 
     slot_info_vec_t sinfos;
+
+public:
+    // TREELITE-b: the cell that row i of the current ubatch was given in this cache (one stream), -1 if unknown
+    int64_t get_cell_idx(uint32_t i) const {
+        if (i_cur >= sinfos.size() || sinfos[i_cur].idxs.size() != 1 || i >= sinfos[i_cur].idxs[0].size()) {
+            return -1;
+        }
+        return (int64_t) sinfos[i_cur].idxs[0][i];
+    }
+
+private:
 
     std::vector<llama_ubatch> ubatches;
 

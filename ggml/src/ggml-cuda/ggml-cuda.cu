@@ -8503,6 +8503,10 @@ static bool ggml_cuda_conv_ring_match_at(const ggml_cgraph * cgraph, int conv_id
     if (n_t < 1 || (n_t <= GGML_CUDA_CONV_RING_MAX_T ? !ggml_cuda_conv_ring_enabled() : !ggml_cuda_conv_ring_prefill_enabled())) {
         return refuse("width");  // prefill ubatches without [CRP]: the unfused nodes
     }
+    const int32_t leaf_p1 = ggml_get_op_params_i32(conv, 0);
+    if (leaf_p1 != 0 && (n_s != 1 || n_t < 2 || n_t > GGML_CUDA_CONV_RING_MAX_T || leaf_p1 < 1 || leaf_p1 >= n_t)) {
+        return refuse("leaf_parent");
+    }
     // [#110 SF fold 2] Bound the byte strides passed as int to the conv kernels before multiplying dimensions.
     const int64_t max_bytes     = std::numeric_limits<int>::max();
     const int64_t channel_bytes = (d_conv - 1 + n_t) * sizeof(float);
@@ -8791,7 +8795,8 @@ static bool ggml_cuda_gdn_conv_norm_match(const ggml_cgraph * graph, int i, floa
         return false;
     }
     const int64_t ch = conv->ne[0], nt = conv->ne[1], ns = conv->ne[2];
-    if (ch < 384 || ch % 128 || nt < 1 || (!any_width && nt > GGML_CUDA_CONV_RING_MAX_T) || ns < 1 ||
+    if (ggml_get_op_params_i32(conv, 0) != 0 ||
+        ch < 384 || ch % 128 || nt < 1 || (!any_width && nt > GGML_CUDA_CONV_RING_MAX_T) || ns < 1 ||
         ch > INT_MAX/(4*nt) || ns > INT_MAX/(4*nt*ch) || conv->ne[3] != 1 ||
         conv->src[1]->ne[0] != 4 || conv->src[1]->nb[1] != 4*sizeof(float) ||
         !ggml_is_contiguous(conv->src[1]) || mixed->src[0] != conv ||
@@ -13269,6 +13274,10 @@ static int ggml_cuda_try_fuse_ink_conv_epi(ggml_backend_cuda_context * ctx, ggml
             ggml_ssm_conv_get_tree_parent(conv) != nullptr) {
         return 0;
     }
+    const int32_t leaf_p1 = ggml_get_op_params_i32(conv, 0);
+    if (leaf_p1 != 0 && (conv->ne[1] < 2 || conv->ne[1] > GGML_CUDA_CONV_RING_MAX_T || leaf_p1 < 1 || leaf_p1 >= conv->ne[1])) {
+        return 0;
+    }
     ggml_tensor * add = nullptr;
     for (int j = i + 1; j < cgraph->n_nodes && j < i + 4 && !add; ++j) {
         ggml_tensor * t = cgraph->nodes[j];
@@ -14123,6 +14132,10 @@ static int ggml_cuda_try_fuse_ink_wconv(ggml_backend_cuda_context * ctx, ggml_cg
             ggml_nelements(sc) != ne_tot) {
         return 0;
     }
+    const int32_t leaf_p1 = ggml_get_op_params_i32(conv, 0);
+    if (leaf_p1 != 0 && (!mt_on || n_t < 2 || n_t > GGML_CUDA_CONV_RING_MAX_T || leaf_p1 < 1 || leaf_p1 >= n_t)) {
+        return 0;
+    }
     const ggml_tensor * res = add2->src[0] == sc ? add2->src[1] : add2->src[0];
     if (res->type != GGML_TYPE_F32 || !ggml_is_contiguous(res) || ggml_nelements(res) != ne_tot) {
         return 0;
@@ -14262,7 +14275,8 @@ static int ggml_cuda_try_fuse_q8tc_fwo(ggml_backend_cuda_context * ctx, ggml_cgr
         break; // no residual here: the run ends at the SCALE
     }
     const int64_t ne_tot = mm->ne[0] * n_t;
-    if (!sc || conv->ne[0] != mm->ne[0] || conv->ne[1] != n_t || conv->ne[2] != 1 || conv->src[1]->ne[0] != 4 ||
+    if (!sc || ggml_get_op_params_i32(conv, 0) != 0 ||
+            conv->ne[0] != mm->ne[0] || conv->ne[1] != n_t || conv->ne[2] != 1 || conv->src[1]->ne[0] != 4 ||
             conv->src[1]->type != GGML_TYPE_F32 || conv->src[1]->nb[0] != sizeof(float) ||
             add->type != GGML_TYPE_F32 || sc->type != GGML_TYPE_F32 || ggml_nelements(add) != ne_tot ||
             !ggml_is_contiguous(sc) || ggml_nelements(sc) != ne_tot || mm->ne[0] % 16 != 0) {
@@ -14570,7 +14584,8 @@ static bool ink_dyn_unit_at(const ggml_cgraph * cgraph, int ci, ink_dyn_unit & u
         u.a.store_col[k]  = (int) (wv->view_offs/sizeof(float));
     }
     const ggml_tensor * w = conv->src[1];
-    if (conv->type != GGML_TYPE_F32 || conv->ne[0] != ch || conv->ne[1] != M || conv->ne[2] != 1 || !ggml_is_contiguous(conv) ||
+    if (ggml_get_op_params_i32(conv, 0) != 0 ||
+            conv->type != GGML_TYPE_F32 || conv->ne[0] != ch || conv->ne[1] != M || conv->ne[2] != 1 || !ggml_is_contiguous(conv) ||
             w->type != GGML_TYPE_F32 || w->ne[0] != 4 || w->ne[1] != ch || w->ne[2] != 1 || w->ne[3] != 1 ||
             w->nb[0] != sizeof(float) || w->nb[1] % sizeof(float) != 0) {
         return false;
@@ -20679,7 +20694,15 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                        op->type         == GGML_TYPE_F32;
             }
             // assumes d_inner % threads == 0
-            return op->src[0]->ne[1] % 128 == 0;
+            if (op->src[0]->ne[1] % 128 != 0) {
+                return false;
+            }
+            const int32_t leaf_p1 = ggml_get_op_params_i32(op, 0);
+            if (leaf_p1 != 0) {
+                return op->src[1]->ne[0] == 4 && op->ne[1] >= 2 && op->ne[1] <= 32 &&
+                       op->ne[2] == 1 && leaf_p1 >= 1 && leaf_p1 < op->ne[1];
+            }
+            return true;
         }
         case GGML_OP_CONT:
             return true;

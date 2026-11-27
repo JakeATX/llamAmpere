@@ -2366,6 +2366,10 @@ static bool inkpf3_timing_on() {
 }
 
 void llm_graph_result::set_inputs(const llama_ubatch * ubatch) {
+    if (ubatch->leaf_skip > 0) {
+        set_inputs_leaf(ubatch); // TREELITE-b: never set without llama_spec_leaf_set
+        return;
+    }
     if (inkpf3_timing_on()) {
         const int64_t t0 = ggml_time_us();
         for (auto & input : inputs) {

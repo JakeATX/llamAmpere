@@ -1033,6 +1033,12 @@ public:
     llm_graph_input_attn_kv_iswa * get_attn() const { return inp_attn.get(); }
     llm_graph_input_rs           * get_recr() const { return inp_rs.get(); }
 
+    // TREELITE-b (llama-spec-leaf.cpp): the dense near masks a leaf ubatch patches (their fill must stay on the host),
+    // and the patch itself, run after set_input() was given the leaf's own position. false = an input layout the
+    // patch does not cover (the caller stops: a leaf must never run unpatched)
+    void leaf_masks(std::vector<const ggml_tensor *> & out) const;
+    bool set_input_leaf_fix(const llama_ubatch * ubatch) const;
+
     // INKLSA (llama-inklsa.h, LLAMA_INKLSA=1 or per-layer LSA): sparse full-attention inputs, the visits' index caches
     // (with expected validity at build time) and the epochs a rebuild graph commits when it runs
     bool inklsa_on      = false;
@@ -1297,6 +1303,7 @@ struct llm_graph_params {
             ubatch.n_seq_tokens == other.ubatch.n_seq_tokens &&
             ubatch.n_seqs       == other.ubatch.n_seqs &&
             ubatch.n_seqs_unq   == other.ubatch.n_seqs_unq &&
+            ubatch.leaf_skip    == other.ubatch.leaf_skip && // TREELITE-b: the leaf's conv window is baked into the graph
             ubatch.is_mixed()   == other.ubatch.is_mixed() &&
             (
                 (!ubatch.token && !other.ubatch.token) ||
@@ -1434,6 +1441,8 @@ public:
     void reset();
 
     void set_inputs(const llama_ubatch * ubatch);
+    // TREELITE-b (llama-spec-leaf.cpp): the inputs of a ubatch whose last row is a tree leaf (ubatch->leaf_skip > 0)
+    void set_inputs_leaf(const llama_ubatch * ubatch);
     void set_outputs(const llm_graph_params & params);
 
     // try to update the existing graph result using the new graph parameters in order to reuse it

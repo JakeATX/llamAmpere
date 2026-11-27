@@ -3,6 +3,8 @@
 
 #include "../llama-pass-scale.h"
 #include "../llama-memory-hybrid-iswa.h"
+#include "../llama-spec-leaf.h"
+#include "../llama-impl.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -542,7 +544,24 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
     const bool use_slot_cpy = slot_cpy && (n_tokens <= 16 || (slot_cpy_mu && n_seqs > 1 && n_seq_tokens <= 8));
     build_conv_state_store(inp, state, x, n_conv - 1, offset*(n_conv - 1)*ggml_element_size(state), use_slot_cpy);
 
+    // GGML_CUDA_CONV_RING_LEAF=1 (default off): compute the leaf conv window in SSM_CONV via op_params[0]
+    static const bool conv_ring_leaf = [] { const char * e = getenv("GGML_CUDA_CONV_RING_LEAF"); return e != nullptr && atoi(e) != 0; }();
+    const bool use_ring_leaf = conv_ring_leaf && n_seq_tokens == n_tokens &&
+            ggml_is_contiguous(cur) && ggml_is_contiguous(weight) &&
+            llama_spec_leaf_conv_ring_eligible(n_conv, n_channels, n_tokens, n_seqs, ubatch.leaf_skip,
+                                               dynamic != nullptr, cur->type, history->type, weight->type);
+
     ggml_tensor * out = ggml_ssm_conv(ctx0, x, weight);
+    if (use_ring_leaf) {
+        const llama_spec_leaf_layout lay = { (int32_t) n_tokens, ubatch.leaf_skip };
+        out->op_params[0] = (int32_t) llama_spec_leaf_conv_param(lay);
+        static bool logged_leaf = false;
+        if (!logged_leaf) {
+            logged_leaf = true;
+            LLAMA_LOG_INFO("[CONV-RING-LEAF] leaf window in the ring kernel ENGAGED (T %d, parent %d)\n",
+                           (int) lay.n_tokens, (int) lay.parent());
+        }
+    }
     out = rows_of(out);
 
     if (dynamic) {
@@ -563,7 +582,27 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
         }
     }
 
-    return ggml_scale(ctx0, ggml_add(ctx0, cur, out), 1.0f/sqrtf((dynamic ? 2 : 1)*n_conv + 1));
+    ggml_tensor * res = ggml_scale(ctx0, ggml_add(ctx0, cur, out), 1.0f/sqrtf((dynamic ? 2 : 1)*n_conv + 1));
+    if (ubatch.leaf_skip > 0 && !use_ring_leaf) {
+        res = convolve_leaf(cur, weight, dynamic, history, offset, res); // TREELITE-b, never set on a chain ubatch
+    }
+    return res;
+}
+
+// TREELITE-b (llama-spec-leaf.h): the last row of the ubatch is a tree leaf, its conv window is its parent chain and
+// not the rows right before it. The chain rows keep the graph above (same nodes, same fused kernels); the leaf's
+// column of its result is replaced (llama_spec_leaf_conv). `dynamic` is the reshaped [n_conv, n_heads, n_tokens] tap
+// tensor or null.
+ggml_tensor * llama_model_inkling2::graph::convolve_leaf(
+        ggml_tensor * cur,
+        ggml_tensor * weight,
+        ggml_tensor * dynamic,
+        ggml_tensor * history,
+        int64_t offset,
+        ggml_tensor * res) {
+    const llama_spec_leaf_layout lay = { (int32_t) n_tokens, ubatch.leaf_skip };
+    GGML_ASSERT(ubatch.n_seqs == 1 && llama_spec_leaf_layout::valid(lay.n_tokens, lay.n_skip) && cur->ne[1] == n_tokens);
+    return llama_spec_leaf_conv(ctx0, cur, weight, dynamic, history, offset, res, hparams.n_shortconv_l_cache, lay);
 }
 
 // mix a cross-pass message into a looped layer input: (1 - forget)*cur + gain*message, both gated on cur and message

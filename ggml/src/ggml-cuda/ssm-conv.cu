@@ -2,6 +2,7 @@
 #include "ggml-tree1seq.h"
 #include "ssm-conv.cuh"
 #include "ssm-conv-tree.cuh"
+#include "ssm-conv-leaf.cuh"
 #include "unary.cuh"
 
 // A block owns one complete 128-channel Q/K head (or one V segment).
@@ -67,6 +68,9 @@ static __global__ void ssm_conv_norm_f32(
 
 bool ggml_cuda_op_ssm_conv_norm(ggml_backend_cuda_context & ctx, ggml_tensor * conv,
         ggml_tensor * mixed, ggml_tensor * q, ggml_tensor * k, float eps) {
+    if (ggml_get_op_params_i32(conv, 0) != 0) {
+        return false; // TREELITE-b leaf row: not this kernel
+    }
     for (auto & entry : ctx.conv_rings) {
         if (entry.conv != conv) { continue; }
         const ggml_cuda_kernel_launch_params params(
@@ -529,13 +533,19 @@ void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, g
         GGML_ASSERT(ggml_nelements(bias) == nr);
     }
 
+    // TREELITE-b (GGML_CUDA_CONV_RING_LEAF=1): op_params[0] = parent + 1 of a leaf last row; 0 = the chain kernels below
+    const int leaf_p1 = ggml_get_op_params_i32(dst, 0);
+
     // [#110] planned conv ring: src0 (the CONCAT) was not computed; read its operands instead
     for (auto & e : ctx.conv_rings) {
         if (e.conv != dst) {
             continue;
         }
         GGML_ASSERT(nc == 4 && n_t >= 1 && out->nb[0] == sizeof(float));
-        if (n_t > GGML_CUDA_CONV_RING_MAX_T) {
+        if (leaf_p1 != 0) {
+            ggml_cuda_ssm_conv_ring_leaf_f32(fuse_silu, false, e.args, src1_d, (int) src1->nb[1], bias_d, dst_d, (int) out->nb[1],
+                    (int) out->nb[2], nr, n_t, n_s, 1.0f, 0.0f, nullptr, leaf_p1, stream);
+        } else if (n_t > GGML_CUDA_CONV_RING_MAX_T) {
             // [CRP] prefill width
             if (fuse_silu) {
                 ssm_conv_ring_prefill_f32_cuda<true>(e.args, src1_d, src1->nb[1], bias_d, dst_d, out->nb[1], out->nb[2], nr, n_t, n_s, stream);
@@ -552,7 +562,11 @@ void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, g
         return;
     }
 
-    if (fuse_silu) {
+    if (leaf_p1 != 0) {
+        GGML_ASSERT(nc == 4);
+        ggml_cuda_ssm_conv_leaf_f32(fuse_silu, src0_d, src1_d, bias_d, (int) src0->nb[1], (int) src0->nb[2], (int) src1->nb[1], dst_d,
+                (int) out->nb[0], (int) out->nb[1], (int) out->nb[2], nr, n_t, n_s, leaf_p1, stream);
+    } else if (fuse_silu) {
         ssm_conv_f32_cuda<true>(src0_d, src1_d, bias_d, src0->nb[0], src0->nb[1], src0->nb[2], src1->nb[1], dst_d, out->nb[0], out->nb[1],
                           out->nb[2], nc, nr, n_t, n_s, stream);
     } else {
@@ -575,8 +589,10 @@ bool ggml_cuda_op_ssm_conv_ring_epi(ggml_backend_cuda_context & ctx, ggml_tensor
     const int64_t n_t = conv->ne[1];
     const int64_t n_s = conv->ne[2];
     // [CONVRING4U] n_s > 1 only with GGML_CUDA_CONV_RING_MU_EPI=1
+    const int leaf_p1 = ggml_get_op_params_i32(conv, 0); // TREELITE-b leaf (one sequence only)
     if (nc != 4 || n_s < 1 || (n_s != 1 && !ggml_cuda_conv_ring_mu_epi_enabled()) || n_t < 1 ||
             n_t > GGML_CUDA_CONV_RING_MAX_T || src1->type != GGML_TYPE_F32 ||
+            (leaf_p1 != 0 && (n_s != 1 || n_t < 2 || leaf_p1 < 1 || leaf_p1 >= n_t)) ||
             src1->nb[0] != sizeof(float) || out->type != GGML_TYPE_F32 || !ggml_is_contiguous(out) ||
             ggml_nelements(out) != nr*n_t*n_s || out->ne[0] != nr || nr % 128 != 0 ||
             x->type != GGML_TYPE_F32 || x->ne[0] != nr || ggml_nrows(x) != n_t*n_s || x->nb[0] != sizeof(float) ||
@@ -612,9 +628,15 @@ bool ggml_cuda_op_ssm_conv_ring_epi(ggml_backend_cuda_context & ctx, ggml_tensor
                 (n_s > 1 && e.args.x_nb2 != (int64_t) (n_t*x->nb[1]))) {
             return false;
         }
-        ssm_conv_ring_f32_cuda<false, true>(e.args, (const float *) src1->data, src1->nb[1], nullptr, (float *) out->data,
-                out->nb[1], (int) (n_t*out->nb[1]), nr, n_t, n_s, ctx.stream(), scale, bias,
-                res ? (const float *) res->data : nullptr);
+        if (leaf_p1 != 0) {
+            ggml_cuda_ssm_conv_ring_leaf_f32(false, true, e.args, (const float *) src1->data, (int) src1->nb[1], nullptr,
+                    (float *) out->data, (int) out->nb[1], (int) (n_t*out->nb[1]), nr, n_t, n_s, scale, bias,
+                    res ? (const float *) res->data : nullptr, leaf_p1, ctx.stream());
+        } else {
+            ssm_conv_ring_f32_cuda<false, true>(e.args, (const float *) src1->data, src1->nb[1], nullptr, (float *) out->data,
+                    out->nb[1], (int) (n_t*out->nb[1]), nr, n_t, n_s, ctx.stream(), scale, bias,
+                    res ? (const float *) res->data : nullptr);
+        }
         e.used = true;
         ctx.fusion_stats.conv_ring++;
         return true;

@@ -55,4 +55,5 @@ else()
     add_subdirectory(results)
     add_subdirectory(dsparktrain)
     add_subdirectory(ait-chunkscale)   # lab encoder/evaluator, EXCLUDE_FROM_ALL
+    add_subdirectory(draft-vocab-miss)
 endif()

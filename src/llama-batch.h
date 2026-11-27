@@ -105,6 +105,10 @@ struct llama_ubatch {
 
     // the llama_ubatch pointers above point to this data if set. otherwise - point to external non-owning data
     std::shared_ptr<data_t> data;
+
+    // TREELITE-b (llama-spec-leaf.h): > 0 = the last row is a tree leaf that does not see the leaf_skip rows before
+    // it. Only llama_context::process_ubatch sets it, on its own copy of the ubatch (llama_spec_leaf_set); 0 = a chain
+    int32_t leaf_skip = 0;
 };
 
 // crash if a mixed ubatch reaches code that expects only tokens or only embd

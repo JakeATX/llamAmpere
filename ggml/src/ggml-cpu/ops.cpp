@@ -11121,6 +11121,11 @@ static void ggml_compute_forward_ssm_conv_f32(
     GGML_ASSERT(src1->nb[0] == sizeof(float));
     GGML_ASSERT(src0->nb[1] == src0->ne[0]*sizeof(float));
 
+    const int leaf_p1 = ggml_get_op_params_i32(dst, 0);
+    if (leaf_p1 != 0) {
+        GGML_ASSERT(leaf_p1 >= 1 && leaf_p1 < n_t && n_s == 1 && nc >= 2);
+    }
+
     // rows per thread
     const int dr = (nr + nth - 1)/nth;
 
@@ -11136,6 +11141,21 @@ static void ggml_compute_forward_ssm_conv_f32(
             const float * s = (const float *) ((const char *) src0->data + ir0*(src0->nb[1]) + i2*(src0->nb[0]) + i3*(src0->nb[2])); // {d_conv, d_inner, n_s}
             const float * c = (const float *) ((const char *) src1->data + ir0*(src1->nb[1])); // {d_conv, d_inner}
             float * x = (float *) ((char *) dst->data + ir0*(dst->nb[0]) + i2*(dst->nb[1]) + i3*(dst->nb[2])); // {d_inner, n_t, n_s}
+
+            if (leaf_p1 > 0 && i2 == n_t - 1) {
+                // leaf row: taps 0..nc-2 from [leaf_p1 .. leaf_p1 + nc - 2], last tap from the leaf itself
+                const float * s0 = (const float *) ((const char *) src0->data + ir0*(src0->nb[1]) + i3*(src0->nb[2]));
+                const int leaf_col = nc - 1 + n_t - 1;
+                for (int i1 = 0; i1 < ir; ++i1) {
+                    float sumf = 0.0f;
+                    for (int i0 = 0; i0 < nc - 1; ++i0) {
+                        sumf += s0[leaf_p1 + i0 + i1*ncs] * c[i0 + i1*nc];
+                    }
+                    sumf += s0[leaf_col + i1*ncs] * c[(nc - 1) + i1*nc];
+                    x[i1] = sumf;
+                }
+                continue;
+            }
 
             // TODO: transpose the output for smaller strides for big batches?
             // d_inner

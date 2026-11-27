@@ -157,6 +157,9 @@ bool ggml_cuda_ink_wsum_conv_mt(ggml_backend_cuda_context & ctx, const ggml_tens
     if (!ggml_cuda_ink_wsum_conv_mt_enabled()) {
         return false;
     }
+    if (ggml_get_op_params_i32(conv, 0) != 0) {
+        return false; // TREELITE-b leaf row: chain-only kernel; the unfused nodes run the leaf conv kernels
+    }
     const ggml_tensor * cw = conv->src[1];
     const int64_t n_embd = e->ne[0];
     const int     n_used = (int) e->ne[1];

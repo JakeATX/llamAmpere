@@ -553,6 +553,14 @@ private:
 
     llama_memory_ptr memory;
 
+public:
+    // TREELITE-b (llama_spec_leaf_set / llama_spec_leaf_end, llama-spec-leaf.cpp): while spec_leaf_skip > 0, a
+    // one-sequence ubatch whose last row sits at spec_leaf_pos runs as a leaf ubatch; spec_leaf_hits counts them
+    int32_t   spec_leaf_skip = 0;
+    llama_pos spec_leaf_pos  = -1;
+    int32_t   spec_leaf_hits = 0;
+
+private:
     bool inkkv_dual_reserve_busy = false; // graph_reserve: INKKV v2 one- + several-sequence reserve in progress
     llama_moe_cache_ptr moe_cache;
     std::unique_ptr<llama_peer_experts> moe_peer; // [PEERX] GGML_PEER_EXPERTS second-card expert tier, or nullptr

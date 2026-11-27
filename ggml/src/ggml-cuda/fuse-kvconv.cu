@@ -106,6 +106,9 @@ static bool kvconv_unit_prep(ggml_backend_cuda_context & ctx, ggml_tensor * conv
     const int64_t nr  = src0->ne[1];
     const int64_t n_t = conv->ne[1];
     const int64_t n_s = conv->ne[2];
+    if (ggml_get_op_params_i32(conv, 0) != 0) {
+        return false; // TREELITE-b leaf row: the pair kernel is chain-only; each conv takes the ring epilogue path
+    }
     if (nc != 4 || n_s != 1 || n_t < 1 || n_t > GGML_CUDA_CONV_RING_MAX_T || src1->type != GGML_TYPE_F32 ||
             src1->nb[0] != sizeof(float) || out->type != GGML_TYPE_F32 || !ggml_is_contiguous(out) ||
             ggml_nelements(out) != nr*n_t || out->ne[0] != nr || nr % 128 != 0 ||

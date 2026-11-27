@@ -124,6 +124,8 @@ add_library(${TARGET}
     spec-tree.h
     spec-tree1seq.cpp
     spec-tree1seq.h
+    spec-tree-light.cpp
+    spec-tree-light.h
     speculative.cpp
     speculative.h
     visspec.h

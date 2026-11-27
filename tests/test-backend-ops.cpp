@@ -9900,6 +9900,7 @@ struct test_conv_ring : public test_case {
     // the ring kernel runs at n_s > 1 with GGML_CUDA_CONV_RING_MU_EPI=1 (otherwise the nodes run unfused)
     enum guard_mode { GM_NONE = 0, GM_PADDED_INPUT, GM_EXTRA_READER, GM_CACHE_BIAS, GM_SHIFTED_WINDOWS, GM_STRIDED_PAST,
                       GM_LATE_READER, GM_INK_EPI };
+    enum out_mode { OM_SILU = 0, OM_PLAIN = 1, OM_EPI = 2 };
 
     const int64_t channels;
     const int64_t n_t;
@@ -9912,6 +9913,8 @@ struct test_conv_ring : public test_case {
     const bool    reader_between;      // a GET_ROWS of the cache between the windows and the ssm_conv (must refuse)
     const bool    expect_fusion;
     const int     guard;
+    const int32_t leaf_p1;             // op_params[0] on SSM_CONV: 0 = chain, > 0 = parent + 1
+    const int     omode;               // out_mode
 
     static constexpr int64_t d_conv   = 4;
     static constexpr int64_t mem_size = 4;  // cache rows per plane
@@ -9930,16 +9933,25 @@ struct test_conv_ring : public test_case {
     }
 
     std::string vars() override {
-        return VARS_TO_STR8(channels, n_t, n_s, K, wmode, rollback, reader_between, expect_fusion) +
+        std::string s = VARS_TO_STR8(channels, n_t, n_s, K, wmode, rollback, reader_between, expect_fusion) +
                ",src_rows=" + rows_str(src_rows) + ",dst_rows=" + rows_str(dst_rows) + "," + VAR_TO_STR(guard);
+        if (leaf_p1 != 0) {
+            s += "," + VAR_TO_STR(leaf_p1);
+        }
+        if (omode != OM_SILU) {
+            s += "," + VAR_TO_STR(omode);
+        }
+        return s;
     }
 
     test_conv_ring(int64_t channels, int64_t n_t, int64_t n_s, int64_t K, int wmode, int64_t rollback,
                    std::vector<int32_t> src_rows, std::vector<int32_t> dst_rows,
-                   bool reader_between = false, bool expect_fusion = true, int guard = GM_NONE)
+                   bool reader_between = false, bool expect_fusion = true, int guard = GM_NONE,
+                   int32_t leaf_p1 = 0, int omode = OM_SILU)
         : channels(channels), n_t(n_t), n_s(n_s), K(K), wmode(wmode), rollback(rollback),
           src_rows(std::move(src_rows)), dst_rows(std::move(dst_rows)),
-          reader_between(reader_between), expect_fusion(expect_fusion), guard(guard) {}
+          reader_between(reader_between), expect_fusion(expect_fusion), guard(guard),
+          leaf_p1(leaf_p1), omode(omode) {}
 
     int64_t n_written() const { return std::min<int64_t>(n_t, K); }
 
@@ -10025,10 +10037,21 @@ struct test_conv_ring : public test_case {
             ggml_tensor * sc = ggml_scale_bias(ctx, ggml_add(ctx, ggml_reshape_2d(ctx, out, channels, n_t * n_s), x2), 0.5f, 0.25f);
             return ggml_add(ctx, epi_res, sc);
         }
+        if (leaf_p1 > 0) {
+            ggml_set_op_params_i32(out, 0, leaf_p1);
+        }
         if (bias != nullptr) {
             out = ggml_add(ctx, out, bias);
         }
-        return ggml_silu(ctx, out);
+        if (omode == OM_SILU) {
+            return ggml_silu(ctx, out);
+        }
+        if (omode == OM_EPI) {
+            ggml_tensor * cur2d = ggml_reshape_2d(ctx, qkv, channels, n_t);
+            ggml_tensor * out2d = ggml_reshape_2d(ctx, out, channels, n_t);
+            return ggml_scale(ctx, ggml_add(ctx, cur2d, out2d), 1.0f / sqrtf(5.0f));
+        }
+        return out;
     }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
@@ -10069,6 +10092,30 @@ struct test_conv_ring : public test_case {
             }
         }
 
+        // when leaf_p1 > 0, also compute the exact chain [0..parent, leaf] before cache_ref is overwritten
+        ggml_tensor * out_chain = nullptr;
+        int64_t Tc = 0;
+        if (leaf_p1 > 0) {
+            GGML_ASSERT(n_s == 1 && guard == GM_NONE && leaf_p1 >= 1 && leaf_p1 < n_t);
+            const int64_t parent = leaf_p1 - 1;
+            Tc = parent + 2;
+            ggml_tensor * qkv_head  = ggml_cont(ctx, ggml_view_3d(ctx, qkv, channels, parent + 1, 1, qkv->nb[1], qkv->nb[2], 0));
+            ggml_tensor * qkv_leaf  = ggml_cont(ctx, ggml_view_3d(ctx, qkv, channels, 1, 1, qkv->nb[1], qkv->nb[2], (size_t) (n_t - 1) * qkv->nb[1]));
+            ggml_tensor * qkv_chain = ggml_concat(ctx, qkv_head, qkv_leaf, 1);
+            ggml_tensor * src_chain = ggml_view_2d(ctx, cache_ref, row_count, mem_size, cache_ref->nb[1], (size_t) rollback * mem_size * cache_ref->nb[1]);
+            ggml_tensor * keep_chain = ggml_reshape_3d(ctx, ggml_get_rows(ctx, src_chain, s_copy), d_conv - 1, channels, 1);
+            ggml_tensor * concat_chain = ggml_concat(ctx, keep_chain, ggml_transpose(ctx, qkv_chain), 0);
+            ggml_set_output(concat_chain);
+            out_chain = ggml_ssm_conv(ctx, concat_chain, weight);
+            if (omode == OM_SILU) {
+                out_chain = ggml_silu(ctx, out_chain);
+            } else if (omode == OM_EPI) {
+                out_chain = ggml_scale(ctx, ggml_add(ctx, ggml_reshape_2d(ctx, qkv_chain, channels, Tc),
+                                                          ggml_reshape_2d(ctx, out_chain, channels, Tc)), 1.0f / sqrtf(5.0f));
+            }
+            ggml_build_forward_expand(gf, out_chain);
+        }
+
         // the unfused copy first: its windows land in cache_ref, its CONCAT is an output (the fold refuses it)
         ggml_tensor * concat_ref = nullptr;
         ggml_tensor * reader_ref = nullptr;
@@ -10092,6 +10139,14 @@ struct test_conv_ring : public test_case {
         check_nodes.push_back(d_out);
         check_nodes.push_back(d_cache);
         ggml_tensor * total = ggml_add(ctx, ggml_add(ctx, ggml_sum(ctx, out), ggml_sum(ctx, d_out)), ggml_sum(ctx, d_cache));
+        if (out_chain != nullptr) {
+            ggml_tensor * out_leaf   = ggml_cont(ctx, ggml_view_2d(ctx, out,       channels, 1, out->nb[1],       (size_t) (n_t - 1) * out->nb[1]));
+            ggml_tensor * chain_leaf = ggml_cont(ctx, ggml_view_2d(ctx, out_chain, channels, 1, out_chain->nb[1], (size_t) (Tc  - 1) * out_chain->nb[1]));
+            ggml_tensor * d_leaf     = ggml_sub(ctx, out_leaf, chain_leaf);
+            ggml_set_name(d_leaf, "diff_leaf");
+            check_nodes.push_back(d_leaf);
+            total = ggml_add(ctx, total, ggml_sum(ctx, d_leaf));
+        }
         if (reader != nullptr) {
             check_nodes.push_back(reader);
             total = ggml_add(ctx, total, ggml_sum(ctx, reader));
@@ -10141,6 +10196,10 @@ struct test_conv_ring : public test_case {
     const char * required_fusion() override { return expect_fusion && fusion_on() ? "conv_ring" : nullptr; }
     const char * forbidden_fusion() override { return expect_fusion && fusion_on() ? nullptr : "conv_ring"; }
 
+    double max_nmse_err() override {
+        return leaf_p1 > 0 && omode != OM_SILU ? 1e-11 : test_case::max_nmse_err();
+    }
+
     // the diff nodes are exactly zero on the reference backend: any nonzero (or NaN) element on the tested one
     // is a value mismatch between the fused and the unfused path and counts as an error
     double err(const float * a, const float * b, size_t n) override {
@@ -10149,6 +10208,15 @@ struct test_conv_ring : public test_case {
             ref_zero = b[i] == 0.0f;
         }
         if (!ref_zero) {
+#if !defined(_MSC_VER)
+            if (leaf_p1 > 0 && omode != OM_SILU) {
+                size_t n_diff = 0;
+                for (size_t i = 0; i < n; ++i) {
+                    n_diff += a[i] != b[i];
+                }
+                return (double) n_diff;
+            }
+#endif
             return nmse(a, b, n);
         }
         size_t n_diff = 0;
@@ -31367,6 +31435,28 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         // General fallback (d_conv != 4)
         test_cases.emplace_back(new t(256, 3, 0, 16, 1, 4, false, false));
         test_cases.emplace_back(new t(256, 5, 2, 12, 1, 3, true,  true));
+        // TREELITE-b leaf window in conv ring (op_params[0] = parent + 1): T in {2, 3, 5, 8}, n_skip in {1, T - 2}
+        // plus near-history parents (parent + 1 < 3), C in {256, 2304}, plain and Inkling epi fusion
+        struct leaf_cfg { int64_t n_t; int32_t leaf_p1; int64_t K; };
+        const leaf_cfg leaf_cfgs[] = {
+            { 2, 1, 5 }, // T=2, n_skip=0, parent=0 (mixes 2 history + row 0 + leaf)
+            { 3, 1, 5 }, // T=3, n_skip=1 (T-2), parent=0 (mixes 2 history + row 0 + leaf)
+            { 5, 3, 5 }, // T=5, n_skip=1, parent=2
+            { 5, 2, 5 }, // T=5, n_skip=2, parent=1 (mixes 1 history + rows 0..1 + leaf)
+            { 5, 1, 5 }, // T=5, n_skip=3 (T-2), parent=0 (mixes 2 history + row 0 + leaf)
+            { 8, 6, 8 }, // T=8, n_skip=1, parent=5
+            { 8, 2, 8 }, // T=8, n_skip=5, parent=1 (mixes 1 history + rows 0..1 + leaf)
+            { 8, 1, 8 }, // T=8, n_skip=6 (T-2), parent=0 (mixes 2 history + row 0 + leaf)
+        };
+        for (int64_t ch : { (int64_t) 256, (int64_t) 2304 }) {
+            for (const auto & lc : leaf_cfgs) {
+                test_cases.emplace_back(new t(ch, lc.n_t, 1, lc.K, t::WM_STATIC, 0, { 1 }, { 1 }, false, true, t::GM_NONE, lc.leaf_p1, t::OM_PLAIN));
+                test_cases.emplace_back(new t(ch, lc.n_t, 1, lc.K, t::WM_STATIC, 0, { 1 }, { 1 }, false, true, t::GM_NONE, lc.leaf_p1, t::OM_EPI));
+            }
+        }
+        // WM_RING (SET_ROWS windows) with leaf_p1 and T=9 guard (prefill ring must refuse leaf_p1, falls back to unfused ssm_conv)
+        test_cases.emplace_back(new t(256, 5, 1, 5, t::WM_RING, 0, { 1 }, { 1, 5, 9, 13, 17 }, false, true, t::GM_NONE, 2, t::OM_EPI));
+        test_cases.emplace_back(new t(256, 9, 1, 5, t::WM_STATIC, 0, { 1 }, { 1 }, false, false, t::GM_NONE, 2, t::OM_PLAIN));
     }
 
 #if 0
