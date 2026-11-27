@@ -16,6 +16,18 @@
 #include "ai4-mm.cuh"
 #include "ait-mm.cuh"
 
+#include <atomic>
+
+// once per (unit | trellis, T): ggml_cuda_wstable_log_once keys on (bit, T) only, so the second family would stay silent
+static void wstable_ai_log_once(bool unit, int64_t T, const ggml_cuda_wstable_plan & plan) {
+    static std::atomic<uint64_t> logged[2];
+    const uint64_t tbit = 1ull << (uint64_t) (T - 1);
+    if ((logged[unit ? 0 : 1].fetch_or(tbit, std::memory_order_relaxed) & tbit) == 0ull) {
+        GGML_LOG_INFO("WSTABLE dense-ai %s (bit 64): T=%d as %d slices (%d..%d cols)\n", unit ? "unit" : "trellis",
+            (int) T, plan.n, plan.len[plan.n - 1], plan.len[0]);
+    }
+}
+
 bool ggml_cuda_wstable_ai_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
                                   ggml_tensor * dst) {
     if (!ggml_cuda_wstable_has(GGML_CUDA_WSTABLE_DENSE_AI) || src0 == nullptr || src1 == nullptr || dst == nullptr) {
@@ -40,7 +52,7 @@ bool ggml_cuda_wstable_ai_mul_mat(ggml_backend_cuda_context & ctx, const ggml_te
     if (!ggml_cuda_wstable_make_plan(T, 8, 1, plan)) {
         return false;   // T outside 9..64
     }
-    ggml_cuda_wstable_log_once(GGML_CUDA_WSTABLE_DENSE_AI, unit ? "dense-ai unit" : "dense-ai trellis", T, plan);
+    wstable_ai_log_once(unit, T, plan);
 
     // src1 and dst are contiguous, so token row r sits at r*K / r*M floats whatever ne[1..3] are (not r*nb[1]:
     // ggml_is_contiguous skips the stride of a size-1 dim, e.g. a permuted [K, 1, T]): each slice is a dense [K, len] /
