@@ -37,6 +37,7 @@
 #include "speculative-copy.h"
 #include "speculative-copy-ctl.h"
 #include "speculative-copy-snap.h"
+#include "speculative-lookconf.h"
 #include "speculative-cost-depth.h"
 #include "preset.h"
 #include "prompt-cache-admission.h"
@@ -3162,8 +3163,11 @@ private:
                     std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) != types.end();
             // LLAMA_RTB_COPYCTL=1: the cost-model copy controller only copies when copying is measured to pay, so it
             // turns copy-first on by default (span cap LLAMA_RTB_COPYCTL_CAP, 32) where auto would leave it off
-            const int32_t first_def = server_rtb_copyctl(params)
-                    ? rtb::copyctl_cap(common_speculative_copy_params::FIRST_MAX) : 0;
+            // LLAMA_SPEC_LOOKCONF=1 (lookup confidence, see speculative-lookconf.h) does the same with its own cap
+            // (LLAMA_SPEC_LOOKCONF_CAP, 32); it takes over the copy-first decision from the controller
+            const int32_t first_def = common_spec_lookconf_params::enabled()
+                    ? common_spec_lookconf_params::from_env().cap
+                    : server_rtb_copyctl(params) ? rtb::copyctl_cap(common_speculative_copy_params::FIRST_MAX) : 0;
             // LLAMA_RTB_GDNSNAP=1 (default off, speculative-copy-snap.h): a span may also stand in for the built-in MTP
             // head (Qwen 27B, 24dense), rolled back with one pre-span snapshot: no n_rs_seq raise, no ingredient replay
             const bool dflash = params.speculative.has_dft() &&

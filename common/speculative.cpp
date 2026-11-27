@@ -20,6 +20,7 @@
 #include "speculative-copy.h"
 #include "speculative-copy-ctl.h"
 #include "speculative-occdraft.h"
+#include "speculative-lookconf.h"
 
 #include "../src/llama-ext.h" // staging API: llama_set_embeddings_nextn / llama_get_embeddings_nextn_ith (used by MTP)
 #include "../src/llama-mtp-chain-sample.h" // [#69] sampled chain: host re-derivation
@@ -5584,6 +5585,10 @@ struct common_speculative {
     uint64_t occ_rounds  = 0; // rounds the rule ran on (>= min_busy drafting sequences)
     uint64_t occ_drafted = 0; // tokens drafted in those rounds
     uint64_t occ_cut     = 0; // tokens the rule removed
+
+    // lookup confidence (LLAMA_SPEC_LOOKCONF, default off; empty = off), see speculative-lookconf.h
+    common_spec_lookconf_params           lookconf;
+    std::vector<common_spec_lookconf_seq> lookconf_seq; // [n_seq]
 };
 
 void common_speculative_set_seq_muted(common_speculative * spec, llama_seq_id seq_id, bool muted) {
@@ -6604,6 +6609,22 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         }
         if (result->first_impl != nullptr) {
             result->rtb_fl = rtb::copy_flags::from_env();
+            result->lookconf = common_spec_lookconf_params::from_env();
+            if (result->lookconf.on) {
+                if (result->rtb_fl.any()) {
+                    LOG_WRN("%s: lookup confidence decides copy-first rounds: LLAMA_RTB_COPYCTL / _COPYCURSOR / _EDITCOPY ignored\n", __func__);
+                    result->rtb_fl = rtb::copy_flags();
+                }
+                result->lookconf_seq.assign(n_seq, common_spec_lookconf_seq());
+                for (auto & ls : result->lookconf_seq) {
+                    ls.reset_request();
+                }
+                const auto & lc = result->lookconf;
+                LOG_INF("%s: lookup confidence (LLAMA_SPEC_LOOKCONF): ENGAGED, branch = %d, theta = %.3f, floor = %.2f, decay = %.3f, "
+                        "prior = %.2f/%.2f/%.2f x %.1f, bonus = %.2f, margin = %.2f, row_k = %.2f, branch max = %d, source = %s\n",
+                        __func__, lc.branch, lc.theta, lc.floor_p, lc.decay, lc.prior[0], lc.prior[1], lc.prior[2], lc.prior_n,
+                        lc.bonus, lc.margin, lc.row_k, lc.branch_max, lc.src_all ? "all" : "prompt");
+            }
             if (!result->rtb_fl.cursor) {
                 result->rtb_fl.cursor_src_all = result->copy.first_src_all;
             }
@@ -6691,6 +6712,9 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
     }
     if (seq_id >= 0 && seq_id < (llama_seq_id) spec->rtb_seq.size()) {
         spec->rtb_seq[seq_id].reset_request(); // the learned rates and costs stay
+    }
+    if (seq_id >= 0 && seq_id < (llama_seq_id) spec->lookconf_seq.size()) {
+        spec->lookconf_seq[seq_id].reset_request(); // the learned rates stay
     }
 }
 
@@ -6954,6 +6978,67 @@ static void common_speculative_occdraft_apply(common_speculative * spec, const s
     }
 }
 
+// lookup confidence, after the model drafter drafted for seq_id: note its block for calibration, then (LLAMA_SPEC_LOOKCONF_BRANCH)
+// replace the block's tail by the copy chain when the chain is expected to pay more (see speculative-lookconf.h)
+static void common_speculative_lookconf_branch_seq(common_speculative * spec, llama_seq_id seq_id) {
+    auto & dp = spec->dparams[seq_id];
+    auto & ls = spec->lookconf_seq[seq_id];
+    auto & cs = spec->copy_state[seq_id];
+    cs.on_draft(0, 0); // no stale split from an earlier branched round
+    if (dp.prompt == nullptr || dp.result == nullptr) {
+        return;
+    }
+    const int32_t n_hist = (int32_t) dp.prompt->size();
+    std::vector<llama_token> block = *dp.result;
+    std::vector<double> q(block.size(), -1.0);
+    if (dp.result_q != nullptr) {
+        for (size_t j = 0; j < block.size() && j < dp.result_q->size(); ++j) {
+            for (const auto & td : (*dp.result_q)[j]) {
+                if (td.id == block[j]) {
+                    q[j] = td.p;
+                    break;
+                }
+            }
+        }
+    }
+    const common_speculative_impl * impl = spec->impl_last[seq_id];
+    if (block.empty() || impl == nullptr) {
+        return; // no block: nothing to calibrate on or to branch from
+    }
+    ls.note_draft(spec->lookconf, n_hist, block, q);
+    // the copy tail (--spec-copy-tail) owns the block's tail when it is on; only the copy-first stand-in drafter branches
+    if (!spec->lookconf.branch || spec->copy.tail > 0 || impl != spec->first_impl || ls.chain.empty() || dp.n_first_max <= 0) {
+        return;
+    }
+    const int32_t n_block   = (int32_t) block.size();
+    const int32_t max_total = std::min(dp.n_first_max, std::max(n_block, spec->lookconf.branch_max));
+    int32_t k = 0;
+    const int32_t W = common_spec_lookconf_branch(spec->lookconf, block, q, ls.chain, ls.conf,
+            ls.drafter.value(0.6, spec->lookconf.prior_n), ls.kd(), max_total, &k);
+    if (W <= 0) {
+        return;
+    }
+    dp.result->assign(block.begin(), block.begin() + k);
+    dp.result->insert(dp.result->end(), ls.chain.begin() + k, ls.chain.begin() + k + W);
+    ls.n_branch++;
+    ls.n_branch_tok += W;
+    if (k == 0) {
+        // the chain replaces the block: a copy-first span (the stand-in drafter keeps nothing per draft)
+        if (dp.result_q) {
+            dp.result_q->clear();
+        }
+        cs.on_first_draft(W);
+        ls.n_branch_span++;
+        return;
+    }
+    // block prefix + lookup tail: the tail rows carry no candidates (id match), as the copy tail
+    if (dp.result_q && !dp.result_q->empty()) {
+        dp.result_q->resize(k);
+        dp.result_q->resize(k + W);
+    }
+    cs.on_draft(k, W);
+}
+
 void common_speculative_draft(common_speculative * spec) {
     if (spec == nullptr) {
         return;
@@ -6988,6 +7073,35 @@ void common_speculative_draft(common_speculative * spec) {
             }
             auto & cs = spec->copy_state[i];
             cs.first_n = 0;
+            if (i < spec->lookconf_seq.size()) {
+                // lookup confidence path (LLAMA_SPEC_LOOKCONF): score the last proposals, look up, copy when confident
+                auto & ls = spec->lookconf_seq[i];
+                ls.chain.clear();
+                ls.hit  = {};
+                ls.conf = 0.0;
+                const int32_t cap = dp.n_first_max > 0 && dp.prompt != nullptr ? dp.n_first_max : 0;
+                if (dp.prompt != nullptr) {
+                    ls.begin_round(spec->lookconf, dp.prompt->data(), (int32_t) dp.prompt->size(), dp.id_last,
+                            dp.n_first_src, cap);
+                }
+                const int32_t W = ls.hit.win >= 0 ? common_spec_lookconf_span(spec->lookconf, ls.conf, cap) : 0;
+                if (W > 0 && (int32_t) ls.chain.size() >= W) {
+                    dp.result->assign(ls.chain.begin(), ls.chain.begin() + W);
+                    if (dp.result_q) {
+                        dp.result_q->clear(); // id match (point mass) at every span position
+                    }
+                    dp.drafting = false;
+                    spec->impl_last[i] = spec->first_impl;
+                    cs.on_first_draft(W);
+                    cs.on_draft(0, 0);
+                    ls.n_first++;
+                    ls.n_first_tok += W;
+                    ls.chain.clear();
+                    continue;
+                }
+                n_drafting++;
+                continue;
+            }
             if (i < spec->rtb_seq.size()) {
                 // controller path (LLAMA_RTB_COPYCTL / _COPYCURSOR / _EDITCOPY)
                 auto & rs = spec->rtb_seq[i];
@@ -7050,6 +7164,14 @@ void common_speculative_draft(common_speculative * spec) {
         occ_seq.resize(dparams.size(), 0);
         for (size_t i = 0; i < dparams.size(); ++i) {
             occ_seq[i] = dparams[i].drafting;
+        }
+    }
+
+    std::vector<char> lc_seq; // sequences the model drafter drafts for in this call (lookup confidence only)
+    if (!spec->lookconf_seq.empty()) {
+        lc_seq.resize(dparams.size(), 0);
+        for (size_t i = 0; i < dparams.size() && i < spec->lookconf_seq.size(); ++i) {
+            lc_seq[i] = dparams[i].drafting;
         }
     }
 
@@ -7130,6 +7252,14 @@ void common_speculative_draft(common_speculative * spec) {
 
     if (!occ_seq.empty()) {
         common_speculative_occdraft_apply(spec, occ_seq);
+    }
+
+    // lookup confidence: calibrate on the drafter's block, then score the copy chain as a branch beside it
+    for (size_t i = 0; i < lc_seq.size(); ++i) {
+        if (!lc_seq[i]) {
+            continue;
+        }
+        common_speculative_lookconf_branch_seq(spec, (llama_seq_id) i);
     }
 
     // copy mode: append the context-lookup tail after the model drafter's block
@@ -7327,6 +7457,16 @@ void common_speculative_print_stats(const common_speculative * spec) {
             LOG_INF("statistics copy-first: seq = %zu, #rounds = %" PRIu64 ", #gen tokens = %" PRIu64 ", #acc tokens = %" PRIu64
                     ", #full spans = %" PRIu64 ", #poor spans = %" PRIu64 "\n",
                     i, cs.n_first_rounds, cs.n_first_gen, cs.n_first_acc, cs.n_first_full, cs.n_first_poor);
+        }
+        if (i < spec->lookconf_seq.size()) {
+            const auto & ls = spec->lookconf_seq[i];
+            const auto & lc = spec->lookconf;
+            LOG_INF("statistics lookup confidence: seq = %zu, #lookups = %" PRIu64 ", #hits = %" PRIu64 ", #scored = %" PRIu64
+                    ", #first rounds = %" PRIu64 " (%" PRIu64 " tokens), #branch rounds = %" PRIu64 " (%" PRIu64 " as spans, %" PRIu64
+                    " tokens), conf 8/4/2 = %.3f/%.3f/%.3f, drafter rate = %.3f, drafter calib = %.2f\n",
+                    i, ls.n_look, ls.n_hit, ls.n_scored, ls.n_first, ls.n_first_tok, ls.n_branch, ls.n_branch_span, ls.n_branch_tok,
+                    ls.rates[0].value(lc.prior[0], lc.prior_n), ls.rates[1].value(lc.prior[1], lc.prior_n),
+                    ls.rates[2].value(lc.prior[2], lc.prior_n), ls.drafter.value(0.6, lc.prior_n), ls.kd());
         }
         if (i < spec->rtb_seq.size()) {
             const auto & rs = spec->rtb_seq[i];
