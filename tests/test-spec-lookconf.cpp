@@ -26,9 +26,19 @@ static void test_find() {
     CHECK(m.win == 0);           // 8-token match at p = 7 wins over the newer 2-token one at p = 12
     CHECK(m.next == 8);
     CHECK(m.len == 8);
-    // only the newer short occurrence in the source bound: the 2-window
+    // bound 14 still holds p = 7: the 8-window wins
     m = find(h, 17, 14);
-    CHECK(m.win == 0);           // p = 7 is still inside the bound
+    CHECK(m.win == 0);
+    // bound check on a full index: the 8-token occurrence at p = 10 sits at/after the bound, only the 2-token one at p = 1 counts
+    {
+        toks h4 = { 16, 17, 60, 10, 11, 12, 13, 14, 15, 16, 17, 70, 10, 11, 12, 13, 14, 15, 16 };
+        common_spec_lookconf_index ix;
+        ix.extend(h4.data(), (int32_t) h4.size());
+        auto a = ix.find(h4.data(), (int32_t) h4.size(), 17, (int32_t) h4.size());
+        CHECK(a.win == 0 && a.next == 11 && a.len == 8);
+        auto b = ix.find(h4.data(), (int32_t) h4.size(), 17, 10);
+        CHECK(b.win == 2 && b.next == 2 && b.len == 2);
+    }
     toks h2 = { 5, 16, 17, 60, 1, 2, 3, 16 };
     m = find(h2, 17);
     CHECK(m.win == 2 && m.next == 3 && m.len == 2);
