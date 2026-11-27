@@ -26,7 +26,7 @@ void ggml_cuda_nvfp4_pf_fast_route(
         int * work, float * y, int m,
         int8_t * out_xq, float * out_xs, cudaStream_t stream);
 
-// True if alignment / tile width allow k_nvfp4_pf_fast (stride_blk even, 8-byte aligned W & nb02, bn in {32, 64})
+// True if alignment / tile width allow k_nvfp4_pf_fast (4B/8B aligned W & nb02, bn in {64, 128})
 bool ggml_cuda_nvfp4_pf_fast_can_run(int bn, const void * w, int64_t stride_blk, int64_t nb02);
 
 // Plain MoE prefill GEMM (SITU=false)

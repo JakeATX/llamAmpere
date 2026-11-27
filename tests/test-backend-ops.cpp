@@ -30377,29 +30377,43 @@ static int run_nvfp4_pf_fast_check() {
             if (!std::isfinite(y_fast[i])) { finite_ok = false; break; }
         }
         bool exact = true;
+        double rel_l2 = 0.0;
         if (tc.n_tok >= 512) {
             std::vector<float> y_nk(n_y);
             ggml_backend_tensor_set(dst, nan_fill.data(), 0, n_y * sizeof(float));
             const bool ok_nk = run_fn(be, src0, src1, ids, dst, s_exp, 1);
             ggml_backend_synchronize(be);
             ggml_backend_tensor_get(dst, y_nk.data(), 0, n_y * sizeof(float));
+            double num = 0.0, den = 0.0;
+            for (size_t i = 0; i < n_y; ++i) {
+                const double d = (double) y_fast[i] - (double) y_nk[i];
+                num += d * d;
+                den += (double) y_nk[i] * (double) y_nk[i];
+            }
+            rel_l2 = den > 0.0 ? std::sqrt(num / den) : std::sqrt(num);
             exact = ok_nk && (memcmp(y_nk.data(), y_fast.data(), n_y * sizeof(float)) == 0);
             if (!exact) {
+                double n_lo = 0, d_lo = 0, n_hi = 0, d_hi = 0;
                 for (size_t i = 0; i < n_y; ++i) {
-                    uint32_t un = 0, uf = 0;
-                    memcpy(&un, &y_nk[i], 4);
-                    memcpy(&uf, &y_fast[i], 4);
-                    if (un != uf) {
+                    const double d = (double) y_fast[i] - (double) y_nk[i];
+                    if (((i % (size_t) tc.M) & 15u) < 8u) { n_lo += d*d; d_lo += (double)y_nk[i]*y_nk[i]; }
+                    else                                   { n_hi += d*d; d_hi += (double)y_nk[i]*y_nk[i]; }
+                }
+                printf("  MISMATCH %s rel_l2=%.6e (r0..7=%.4e r8..15=%.4e)\n",
+                    tc.name, rel_l2, d_lo > 0 ? std::sqrt(n_lo/d_lo) : 0, d_hi > 0 ? std::sqrt(n_hi/d_hi) : 0);
+                int shown = 0;
+                for (size_t i = 0; i < n_y && shown < 4; ++i) {
+                    if (std::fabs(y_nk[i]) > 1e-2f) {
                         const int64_t r = (int64_t) (i % (size_t) tc.M);
                         const int64_t col = (int64_t) (i / (size_t) tc.M);
-                        printf("  MISMATCH %s t=%lld u=%lld r=%lld id=%d: fast=%.9g (0x%08x) nk=%.9g (0x%08x)\n",
-                            tc.name, (long long)(col / tc.n_used), (long long)(col % tc.n_used), (long long)r,
-                            idb[(size_t)col], y_fast[i], uf, y_nk[i], un);
-                        break;
+                        printf("    sample col=%lld r=%lld fast=%.6g nk=%.6g\n",
+                            (long long)col, (long long)r, y_fast[i], y_nk[i]);
+                        ++shown;
                     }
                 }
             }
-        } else if (tc.route == ROUTE_INVALID) {
+        }
+        if (tc.route == ROUTE_INVALID) {
             // Verify invalid IDs produce exact +0.0f
             for (size_t col = 0; col < idb.size(); ++col) {
                 if (idb[col] < 0 || idb[col] >= tc.E) {
@@ -30418,7 +30432,8 @@ static int run_nvfp4_pf_fast_check() {
                 tc.name, ok_fast, finite_ok, exact, (long long)(cf1 - cf0));
         } else {
             ++passed;
-            if (tc.bench) {
+        }
+        if (tc.bench && ok_fast) {
                 const int iters = tc.n_tok >= 2048 ? 8 : 14;
                 // Build AIT4_U graph for apples-to-apples whole-op timing
                 ggml_init_params gip = { 32 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
@@ -30472,9 +30487,8 @@ static int run_nvfp4_pf_fast_check() {
                 }
                 ggml_backend_buffer_free(gbb);
                 ggml_free(gctx);
-            } else {
-                printf("nvfp4_pf_fast %-18s PASS exact\n", tc.name);
-            }
+        } else if (pass) {
+            printf("nvfp4_pf_fast %-18s PASS (rel_l2=%.3e)\n", tc.name, rel_l2);
         }
         ggml_backend_buffer_free(bb);
         ggml_free(ctx);
