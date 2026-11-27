@@ -24045,6 +24045,53 @@ static void add_inkq8pf_cases(std::vector<std::unique_ptr<test_case>> & tc, bool
     }
 }
 
+// [UBSTEP] GGML_TEST_UBSTEP=1: only the 24ink prompt ops at the fine dynamic-ub rungs (LLAMA_UB_STEP_FINE=1 runs prompt
+// ubatches of 768 / 1536 / 3072 rows, not powers of two). Shapes from Inkling-2-Mini-NVFP4-native-q8d.gguf: Q8_0 dense
+// q / gate 3072x2304, k / v 1024x2304, rel 384x2304, o 2304x3072, BF16 router 128x2304; NVFP4 experts (128, top 8)
+// gate_up 2304x2304, down 2304x1152; SJ-KVaRN 4/4 full attention (24 q heads over 4 packed 256-wide KV heads, tq6_0 ring
+// + f16 sink) as the INKKV / INKPREFILL cases; SWA layers F16 KV (8 KV heads, 128 wide, 5120 cells).
+// Run: GGML_TEST_UBSTEP=1 test-backend-ops -o MUL_MAT,MUL_MAT_ID,FLASH_ATTN_EXT
+static void add_ubstep_cases(std::vector<std::unique_ptr<test_case>> & tc) {
+    for (int64_t n : { 768, 1536, 3072 }) {
+        struct mk { ggml_type t; int64_t m, k; };
+        for (const mk & d : { mk{GGML_TYPE_Q8_0, 3072, 2304}, mk{GGML_TYPE_Q8_0, 1024, 2304}, mk{GGML_TYPE_Q8_0, 384, 2304},
+                              mk{GGML_TYPE_Q8_0, 2304, 3072}, mk{GGML_TYPE_BF16, 128, 2304} }) {
+            tc.emplace_back(new test_mul_mat(d.t, GGML_TYPE_F32, d.m, n, d.k, {1, 1}, {1, 1}));
+        }
+        tc.emplace_back(new test_mul_mat_id(GGML_TYPE_NVFP4, GGML_TYPE_F32, 128, 8, false, 2304, n, 2304));
+        tc.emplace_back(new test_mul_mat_id(GGML_TYPE_NVFP4, GGML_TYPE_F32, 128, 8, false, 2304, n, 1152));
+        // full attention: the ring holds the prompt ubatch (n + 256 cells after 7 sealed records)
+        const int64_t ring = n + 256;
+        for (int mode : {0, 10}) {
+            auto * t = new test_flash_attn_ext_sj_kvarn(n, 24, 4, 7, ring, false, false, GGML_TYPE_TQ6_0, 128, true,
+                    GGML_TYPE_F32, 4, 4, 1, 0, mode);
+            t->inksj = true;
+            t->d128 = true;
+            t->lse_out = mode == 0;
+            t->sinks_only = mode == 10;
+            tc.emplace_back(t);
+        }
+        {
+            auto * t = new test_flash_attn_ext_sj_kvarn(n, 24, 4, 7, ring, false, false, GGML_TYPE_TQ6_0, 128, true,
+                    GGML_TYPE_F32, 4, 4, 1, 0, 0);
+            t->inksj = true;
+            t->d128 = true;
+            t->mask_bits = true;
+            t->lse_out = true;
+            tc.emplace_back(t);
+        }
+        {
+            auto * t = new test_flash_attn_ext_sj_kvarn(n, 24, 4, 7, ring, false, false, GGML_TYPE_TQ6_0, 128, true,
+                    GGML_TYPE_F32, 4, 4, 0, 0, 10);
+            t->sinks_only = true;
+            tc.emplace_back(t);
+        }
+        // SWA layers: F16 KV, GQA 3, window cache 5120 cells
+        tc.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, 5120, n, true, true, 0.0f, 0.0f, GGML_PREC_F32,
+                GGML_TYPE_F16, GGML_TYPE_F16));
+    }
+}
+
 static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     std::vector<std::unique_ptr<test_case>> test_cases;
 
@@ -24058,6 +24105,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_get_rows_sorted(type, 160, 8192, 4096, 2, 3, true, true));
             test_cases.emplace_back(new test_get_rows_sorted(type, 160, 17, 1024));
         }
+        return test_cases;
+    }
+    if (getenv("GGML_TEST_UBSTEP") != nullptr) {
+        add_ubstep_cases(test_cases);
         return test_cases;
     }
     if (getenv("GGML_TEST_INK_Q8_0_MOE") != nullptr) {

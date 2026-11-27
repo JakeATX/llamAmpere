@@ -3420,6 +3420,73 @@ std::vector<ggml_backend_buffer_ptr> llama_kv_cache::scratch_borrow(
     return result;
 }
 
+// fork (UBSTEP): the regions of scratch_borrow above, measured only (no state change)
+std::vector<size_t> llama_kv_cache::scratch_tails(ggml_backend_buffer_type_t buft, uint32_t guard_tokens, const char ** why) const {
+    std::vector<size_t> tails;
+    const char * reason = nullptr;
+    if (scratch.user) {
+        reason = "the KV tail is already lent";
+    } else if (other) {
+        reason = "KV cells shared with another cache";
+    } else if (kv_stream_runtime.runtime) {
+        reason = "block KV streaming";
+    } else if (n_swa) {
+        reason = "sliding-window cache";
+    } else if (get_has_shift() || !sc_info.empty()) {
+        reason = "a KV shift or copy is pending";
+    } else if (guard_tokens > UINT32_MAX - 512) {
+        reason = "guard too large";
+    }
+    if (reason) {
+        if (why) { *why = reason; }
+        return tails;
+    }
+    const size_t alignment = ggml_backend_buft_get_alignment(buft);
+    const uint64_t guard = (uint64_t) guard_tokens + 512;
+    auto add = [&](const ggml_tensor * tensor, size_t offset, size_t size) {
+        const size_t base = (const char *) tensor->data - (const char *) ggml_backend_buffer_get_base(tensor->buffer);
+        const size_t end = base + offset + size;
+        const size_t aligned_end = end - end % alignment;
+        tails.push_back(aligned_end > base + offset ? aligned_end - (base + offset) : 0);
+    };
+    if (sj_kvarn.enabled()) {
+        uint32_t group_first = sj_kvarn_n_groups;
+        if (sj_kvarn_paged) {
+            while (group_first && sj_kvarn_ref[group_first - 1] == 0) {
+                --group_first;
+            }
+        } else {
+            const uint64_t end = v_cells[0].used_max_p1() + guard;
+            const uint64_t groups = (end + sj_kvarn.group - 1) / sj_kvarn.group;
+            group_first = (uint32_t) std::min<uint64_t>(groups, sj_kvarn_n_groups);
+        }
+        for (const auto & layer : layers) {
+            const auto * tensor = layer.body;
+            if (!tensor || !tensor->buffer || ggml_backend_buffer_get_type(tensor->buffer) != buft) {
+                continue;
+            }
+            const size_t stride = (size_t) hparams.n_head_kv(layer.il) * layer.sj_kvarn_rec_bytes;
+            add(tensor, group_first * stride, (sj_kvarn_n_groups - group_first) * stride);
+        }
+    } else {
+        for (const auto & layer : layers) {
+            for (const auto * tensor : {layer.k, v_trans ? nullptr : layer.v}) {
+                if (!tensor || !tensor->buffer || ggml_backend_buffer_get_type(tensor->buffer) != buft) {
+                    continue;
+                }
+                for (uint32_t s = 0; s < n_stream; ++s) {
+                    const uint64_t first = std::min<uint64_t>(tensor->ne[1], v_cells[s].used_max_p1() + guard);
+                    add(tensor, s * tensor->nb[2] + first * tensor->nb[1], (tensor->ne[1] - first) * tensor->nb[1]);
+                }
+            }
+        }
+    }
+    if (tails.empty() && why) {
+        *why = "no KV layer in this buffer type";
+    }
+    return tails;
+}
+
 const llama_kv_cells & llama_kv_cache::get_cells(llama_seq_id seq_id) const {
     GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
 
