@@ -6,6 +6,7 @@
 #include "ggml-cpp.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cmath>
 #include <cstddef>
@@ -479,6 +480,8 @@ static ggml_backend_buffer_type_t ggml_backend_meta_device_get_host_buffer_type(
 // Container to hold the tensor slices per simple ggml backend buffer.
 struct ggml_backend_meta_simple_tensor_container {
     std::vector<ggml_context_ptr> ctxs;
+    // full contexts swapped out by ggml_backend_meta_stc_ctx_with_room; freed on the next reset of the container
+    std::vector<ggml_context_ptr> spill;
     std::map<const ggml_tensor *, std::vector<ggml_tensor *>> simple_tensors;
 
     ggml_backend_meta_simple_tensor_container(const ggml_init_params & params, const int n_simple) {
@@ -1423,6 +1426,29 @@ static void * ggml_backend_meta_buffer_get_base(ggml_backend_buffer_t buffer) {
     return (void *) 0x1000000000000000; // FIXME
 }
 
+// INKTSPLIT R18: a compute container that runs out of tensor slots (views made by graphs that never pass through the meta
+// graph_compute, so the container never rotates, e.g. a drafter context reading target tensors) used to abort in
+// ggml_new_tensor (GGML_ASSERT(obj_new)). Instead swap in a fresh context of the same size and keep the full one alive
+// until the container is reset. Paths that did not abort are unchanged. Capped, logged with a count so a leak shows.
+static ggml_context * ggml_backend_meta_stc_ctx_with_room(ggml_backend_meta_simple_tensor_container & stc, size_t j) {
+    ggml_context * ctx = stc.ctxs[j].get();
+    const size_t mem = ggml_get_mem_size(ctx);
+    if (ggml_used_mem(ctx) + 2*ggml_tensor_overhead() <= mem) {
+        return ctx;
+    }
+    static std::atomic<int> n_grow{0};
+    const int n = ++n_grow;
+    GGML_ASSERT(stc.spill.size() < 256 && "meta: compute view container keeps growing (view leak?)");
+    if (n <= 4 || (n & (n - 1)) == 0) {
+        GGML_LOG_WARN("%s: meta view container full (%zu bytes, %zu spilled): adding a context (grow #%d)\n",
+            __func__, mem, stc.spill.size(), n);
+    }
+    const ggml_init_params params = { mem, nullptr, true };
+    stc.spill.emplace_back(std::move(stc.ctxs[j]));
+    stc.ctxs[j].reset(ggml_init(params));
+    return stc.ctxs[j].get();
+}
+
 static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_meta_simple_tensor_container & stc, ggml_tensor * tensor) {
     GGML_ASSERT(ggml_backend_buffer_is_meta(tensor->buffer));
     ggml_backend_meta_buffer_context * buf_ctx = (ggml_backend_meta_buffer_context *) tensor->buffer->context;
@@ -1443,7 +1469,7 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
     std::vector<ggml_tensor *> simple_tensors;
     simple_tensors.reserve(n_simple_bufs);
     for (size_t j = 0; j < n_simple_bufs; j++) {
-        ggml_context          * simple_ctx = stc.ctxs[j].get();
+        ggml_context          * simple_ctx = ggml_backend_meta_stc_ctx_with_room(stc, j);
         ggml_backend_buffer_t   simple_buf = buf_ctx->bufs[j].get();
 
         if (split_dim >= 0 && split_dim < GGML_MAX_DIMS) {
@@ -1566,6 +1592,7 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor(ggml_backend_buffer
             ggml_reset(ctx.get());
         }
         stc.simple_tensors.clear();
+        stc.spill.clear();
         buf_ctx->stc_compute_dirty[buf_ctx->stc_compute_index] = false;
     }
     return ggml_backend_meta_buffer_init_tensor_impl(stc, tensor);
