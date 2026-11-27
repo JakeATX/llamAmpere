@@ -24487,6 +24487,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     // a selection of the indexer of sparse attention, with more ties at the threshold than slots
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {1088, 2048, 1, 1}, 512, true));
+    // [QSA tie] the shapes GGML_CUDA_TOPK_TIE_KEY=1 sends to the key paths (default off: these take the default paths):
+    // narrow rows with k >= 256 (one-tile radix select straight to dst) and rows of 2+ tiles with k >= 128 (key merge),
+    // including a last tile with fewer columns than k; with and without ties
+    for (bool ties : {false, true}) {
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {1000, 6, 1, 1}, 256, ties));
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {1024, 3, 1, 1}, 512, ties));
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {6144, 5, 1, 1}, 128, ties));
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {6144, 5, 1, 1}, 512, ties));
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {8193, 4, 1, 1}, 256, ties));
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {4096 + 100, 3, 1, 1}, 128, ties));
+    }
 
     for (int i = 0; i < 20; ++i) {
         for (int k : {1, 2, 3, 7, 15, 100, 500, 1023, 9999}) {

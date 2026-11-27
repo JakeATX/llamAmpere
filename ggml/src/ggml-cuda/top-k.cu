@@ -1,4 +1,6 @@
 #include "argsort.cuh"
+
+#include <atomic>
 #include "top-k.cuh"
 
 // Adjusted implementation thresholds from #28547, can be overridden at build time
@@ -149,11 +151,78 @@ static __global__ void topk_unmap(const int * cand_idx, const int * order, int *
     }
 }
 
+// [QSA tie] GGML_CUDA_TOPK_TIE_KEY=1 (default off; port of the AIPMERGE tie-break ship branch): large-k selections
+// (the pooled-block pick of cross-sequence pooled attention) break ties by the lowest column instead of by candidate
+// position, so the picked set and its order follow the values alone, not the column offset of a sequence's pools.
+// Unset / 0 = the selection is exactly the default one.
+static bool ggml_cuda_top_k_tie_key() {
+    static const bool on = [] { const char * e = getenv("GGML_CUDA_TOPK_TIE_KEY"); return e != nullptr && atoi(e) != 0; }();
+    return on;
+}
+
+// INFO line per key path on its 1st, 2nd, 4th, 8th ... call (gate proof that the flag engaged on a real shape, also
+// late in a run; log2 of the call count lines in all)
+static void ggml_cuda_top_k_tie_key_note(std::atomic<uint64_t> & calls, const char * path, int64_t ncols, int64_t nrows, int64_t k) {
+    const uint64_t n = ++calls;
+    if ((n & (n - 1)) == 0) {
+        ggml_log_internal(GGML_LOG_LEVEL_INFO, "top_k tie key: %s engaged (call %llu, ncols %lld, nrows %lld, k %lld)\n", path,
+                          (unsigned long long) n, (long long) ncols, (long long) nrows, (long long) k);
+    }
+}
+static std::atomic<uint64_t> g_topk_tie_note_narrow{0};
+static std::atomic<uint64_t> g_topk_tie_note_merge{0};
+
+// [PREFILLFAST] GGML_CUDA_TOPK_TILE_SELECT (default on): the per-tile candidate pick by radix select
+static bool ggml_cuda_top_k_tile_select() {
+    static const bool on = [] { const char * e = getenv("GGML_CUDA_TOPK_TILE_SELECT"); return e == nullptr || atoi(e) != 0; }();
+    return on;
+}
+
+// [QSA tie] rows of 2+ tiles with k >= 128 (GGML_CUDA_TOPK_TIE_KEY=1): rank the tiles' candidates by the tile select's
+// own 64-bit key (ordered value bits, then the lowest global column) instead of the float argsort, whose order among
+// equal values follows the candidate position. A tile's slots past its valid columns are padding (key 0, sorts last).
+// One block per row; n2 = ncand rounded up to a power of two (<= TOPK_CAND, checked by the caller).
+static __global__ void topk_merge_keys(const float * cand_val, const int * cand_idx, int * dst, const int ncols,
+                                       const int ntiles, const int k, const int tile, const int n2) {
+    __shared__ uint64_t s_keys[TOPK_CAND];
+    const size_t in = (size_t) blockIdx.x * ntiles * k;
+    for (int i = threadIdx.x; i < n2; i += blockDim.x) {
+        uint64_t key = 0;
+        if (i < ntiles * k && i % k < min(tile, ncols - (i / k) * tile)) {
+            uint32_t b = __float_as_uint(cand_val[in + i]);
+            b = (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+            key = ((uint64_t) b << 32) | (uint32_t) (ncols - 1 - cand_idx[in + i]);
+        }
+        s_keys[i] = key;
+    }
+    __syncthreads();
+    for (int kk = 2; kk <= n2; kk *= 2) {
+        for (int j = kk / 2; j > 0; j /= 2) {
+            for (int c = threadIdx.x; c < n2; c += blockDim.x) {
+                const int x = c ^ j;
+                if (x > c) {
+                    const uint64_t a = s_keys[c], b = s_keys[x];
+                    if ((c & kk) == 0 ? a < b : a > b) { s_keys[c] = b; s_keys[x] = a; }
+                }
+            }
+            __syncthreads();
+        }
+    }
+    for (int i = threadIdx.x; i < k; i += blockDim.x) {
+        dst[(size_t) blockIdx.x * k + i] = ncols - 1 - (int) (s_keys[i] & 0xFFFFFFFFu);
+    }
+}
+
 // true when ggml_cuda_top_k_tiled takes the row (narrow rows go to the bitonic sort, wide ones with a large k to the
-// sort fallback)
+// sort fallback). [QSA tie] with GGML_CUDA_TOPK_TIE_KEY=1 a narrow row with a large k (the pooled-block selection below
+// 1,025 pools) takes the one-tile key path too, so its ties break by the lowest column (the sort's tie order depends on
+// position). k < 256 (MoE routing, groups) keeps the sort.
 static bool ggml_cuda_top_k_tiled_fits(const int64_t ncols, const int64_t k) {
     const int64_t tile = ncols >= 65536 ? TOPK_TILE_WIDE : TOPK_TILE;
-    return ncols > TOPK_CAND && ((ncols + tile - 1) / tile) * k <= TOPK_CAND;
+    // (only with the radix tile select on: without it the narrow row would take topk_tile + argsort, slower and without
+    // the key order)
+    const bool narrow_key = ggml_cuda_top_k_tie_key() && ggml_cuda_top_k_tile_select() && k >= 256 && k < ncols;
+    return (ncols > TOPK_CAND || narrow_key) && ((ncols + tile - 1) / tile) * k <= TOPK_CAND;
 }
 
 // [PREFILLFAST] GGML_CUDA_TOPK_TILE_SELECT=1: the per-tile candidate pick by radix select (defined below)
@@ -171,13 +240,31 @@ static bool ggml_cuda_top_k_tiled(ggml_cuda_pool & pool, const float * src, int 
         return false;
     }
 
+    const bool tile_select = ggml_cuda_top_k_tile_select();
+    if (tile_select && ggml_cuda_top_k_tie_key() && ntiles == 1 && ncols <= TOPK_CAND) {
+        // [QSA tie] a narrow row (only those GGML_CUDA_TOPK_TIE_KEY newly admits above; wider one-tile rows keep the
+        // argsort, whose order a gather such as minimax-m3's follows): the radix select already writes the top k by
+        // (value, lowest column) in key order, one row of k per row, which is dst's layout
+        ggml_cuda_pool_alloc<float> one_val(pool, (size_t) nrows * k);
+        if (topk_tile_select_launch(src, one_val.get(), dst, ncols, nrows, 1, k, tile, stream)) {
+            ggml_cuda_top_k_tie_key_note(g_topk_tie_note_narrow, "narrow one-tile select", ncols, nrows, k);
+            return true;
+        }
+    }
     ggml_cuda_pool_alloc<float> cand_val(pool, (size_t) nrows * ncand);
     ggml_cuda_pool_alloc<int>   cand_idx(pool, (size_t) nrows * ncand);
     ggml_cuda_pool_alloc<int>   order   (pool, (size_t) nrows * ncand);
 
-    static const bool tile_select = [] { const char * e = getenv("GGML_CUDA_TOPK_TILE_SELECT"); return e == nullptr || atoi(e) != 0; }();
     if (tile_select && topk_tile_select_launch(src, cand_val.get(), cand_idx.get(), ncols, nrows, ntiles, k, tile, stream)) {
-        // same candidates in the same order as topk_tile
+        // same candidates in the same order as topk_tile; k < 128 (samplers, routing) keeps the argsort below
+        if (ggml_cuda_top_k_tie_key() && ntiles >= 2 && k >= 128) {
+            int n2 = 1;
+            while (n2 < ncand) { n2 *= 2; }
+            topk_merge_keys<<<nrows, TOPK_BLOCK, 0, stream>>>(cand_val.get(), cand_idx.get(), dst, ncols, ntiles, k, tile, n2);
+            CUDA_CHECK(cudaGetLastError());
+            ggml_cuda_top_k_tie_key_note(g_topk_tie_note_merge, "multi-tile key merge", ncols, nrows, k);
+            return true;
+        }
     } else if (tile == TOPK_TILE_WIDE) {
         topk_tile<TOPK_TILE_WIDE, TOPK_BLOCK><<<nrows * ntiles, TOPK_BLOCK, 0, stream>>>(
                 src, cand_val.get(), cand_idx.get(), ncols, ntiles, k);
