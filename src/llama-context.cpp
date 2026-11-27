@@ -12691,7 +12691,7 @@ int32_t llama_context::gdn_fold_ahead(const llama_seq_id * seqs, int32_t n_seqs)
 
     // per seq and GDN layer the fold adds about 13 tensors (4 conts of views, the q scale, the op, 2 views, the copy):
     // size the context for every listed seq on every layer so many slots cannot overflow a fixed pool
-    const size_t max_nodes = std::max<size_t>(16384, 1024 + (size_t) n_seqs * (size_t) model.hparams.n_layer * 16);
+    const size_t max_nodes = std::max<size_t>(16384, 1024 + (size_t) n_seqs * (size_t) model.hparams.n_layer() * 16);
     ggml_init_params ip = {
         /*.mem_size   =*/ ggml_tensor_overhead() * max_nodes + ggml_graph_overhead_custom(max_nodes, false),
         /*.mem_buffer =*/ nullptr,
