@@ -364,6 +364,15 @@ if (LLAMA_BUILD_TOOLS AND LLAMA_BUILD_COMMON)
     set_tests_properties(test-inkling-diet PROPERTIES LABELS main FIXTURES_REQUIRED generate-models)
 endif()
 
+# llama-kld-depth KLD_TOP10_AGREE arm on the generated inkling2 model: flag off = unchanged output (tools/kld-depth)
+if (LLAMA_BUILD_TOOLS AND LLAMA_BUILD_COMMON)
+    add_custom_target(test-kld-depth-agree DEPENDS llama-kld-depth test-llama-archs)
+    add_test(NAME test-kld-depth-agree
+        COMMAND ${CMAKE_COMMAND} -DKLD=$<TARGET_FILE:llama-kld-depth> -DMODEL=${MODEL_DIR}inkling2-moe.gguf
+                -DOUT=${CMAKE_CURRENT_BINARY_DIR}/kld-depth-agree-out -P ${CMAKE_CURRENT_SOURCE_DIR}/test-kld-depth-agree.cmake)
+    set_tests_properties(test-kld-depth-agree PROPERTIES LABELS main FIXTURES_REQUIRED generate-models)
+endif()
+
 # Target model for test-speculative-rejection-sampling
 set(SPEC_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-speculative-models/target")
 file(MAKE_DIRECTORY "${SPEC_TARGET_DIR}")
