@@ -13,6 +13,7 @@
 #include "ai4-turbo-ids.cuh"
 #include "ait5a16.cuh"
 #include "ai5-coop128.cuh"
+#include "ai5-verify-fast.cuh"
 #include "magic2-v2.cuh"
 #include "aif25-mmq.cuh"
 #include "aif25v3.cuh"
@@ -969,6 +970,18 @@ static void ai4_mm_kernels(const uint8_t * W, const int8_t * q, const float * s,
                 ai4_coop::dispatch_coop128_ait4(W, q, s, Y, M, M, N, K, XSH, false, ai4k::idmap{}, 0, stream);
                 return;
             }
+        } else if constexpr (LAY == ai4k::LAY_AIT5_U) {
+            // GGML_CUDA_AI5_COOP128_DENSE (default ON, kill switch =0): BM=64 2-warp cooperative decode
+            // halves k=5 unpack ALU and doubles M-wave occupancy on wave-starved prefill shapes
+            // (M <= 3072, K >= 2048, N in 256..512 or N <= 1024 with K <= 3072). Larger M/N stay on gemm<128>
+            // which achieves 2x better activation reuse once SMs are saturated.
+            static_assert(ai4k::lay_rate<LAY>() == 5, "coop128 dense reads the PLAIN activation prep");
+            const bool coop128_dense_shape = (M <= 3072 && K >= 2048 && N >= 256 &&
+                                              (N <= 512 || (N <= 1024 && K <= 3072)));
+            if (sms && coop128_dense_shape && ai5_coop::env_coop128_dense_enabled()) {
+                ai5_coop::dispatch_coop128_ait5_dense(W, q, s, Y, M, M, N, K, XSH, stream);
+                return;
+            }
         }
         ai23_launch_gemm<128, 3, 4, LAY, XSH>(W, q, s, Y, M, M, N, K, stream);
     } else {
@@ -1543,6 +1556,10 @@ static void ai4_mul_mat_fast(ggml_backend_cuda_context & ctx, ggml_type t, const
             return;
         }
     }
+    if (t == GGML_TYPE_AIT5_U && N <= 8 && !swap8 && !xperm &&
+            ggml_cuda_ai5_verify_fast_try(ctx, W, xq_p, xs_p, Y, M, N, K, xsh)) {
+        return;
+    }
     if (N <= 8 && !swap8 && !xperm &&
             ggml_cuda_ai4_decode_fast_unit_try(ctx, t, W, 0, nullptr, xq_p, xs_p, Y, M, N, K, 1, 1, 1, xsh, false)) {
         return;
@@ -1887,6 +1904,34 @@ bool ggml_cuda_mul_mat_ai4_group(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const int64_t K = dsts[0]->src[0]->ne[0];
     if (t != GGML_TYPE_AIT4_U && t != GGML_TYPE_AIT5_U && t != GGML_TYPE_AIT2_U && t != GGML_TYPE_AIT3_U) {
         return false;
+    }
+    if (t == GGML_TYPE_AIT5_U && !ggml_cuda_ait5a16_enabled() && ggml_cuda_ai5_verify_fast_enabled() && !ai4_ref_only_type(t)) {
+        const int64_t N = src1->ne[1]*src1->ne[2]*src1->ne[3];
+        if (n >= 2 && n <= 8 && N >= 1 && N <= 8 && src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) &&
+                src1->ne[0] == K && K % 128 == 0 && K <= INT32_MAX && ((uintptr_t) src1->data & 15) == 0) {
+            bool ok = true;
+            for (int j = 0; j < n; ++j) {
+                const ggml_tensor * d = dsts[j];
+                const ggml_tensor * w = d->src[0];
+                if (d->src[1] != src1 || w->type != t || w->ne[0] != K || w->ne[2] != 1 || w->ne[3] != 1 ||
+                        !ggml_is_contiguous(w) || !ggml_is_contiguous(d) || d->type != GGML_TYPE_F32 ||
+                        w->ne[1] <= 0 || w->ne[1] % 16 != 0 || d->ne[0] != w->ne[1] || ggml_nelements(d) != w->ne[1]*N) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) {
+                const int xsh = K % 256 == 0 ? 1 : 0;
+                ggml_cuda_pool_alloc<int8_t> qa(ctx.pool());
+                ggml_cuda_pool_alloc<float>  sa(ctx.pool());
+                int8_t * qp = nullptr;
+                float  * sp = nullptr;
+                ai4_prep(ctx, src1, (const float *) src1->data, N, (int) K, xsh, AI4_PREP_PLAIN, qa, sa, qp, sp);
+                if (ggml_cuda_ai5_verify_fast_group_try(ctx, dsts, n, qp, sp, (int) N, (int) K, xsh)) {
+                    return true;
+                }
+            }
+        }
     }
     // decode-fast (default ON) takes every member of a group on Ampere (same N <= 8, M % 16, K % 128 guards):
     // leave them to the single path so grouped layers get decode-fast too (GGML_CUDA_AI4_DECODE_FAST=0 restores grouping;

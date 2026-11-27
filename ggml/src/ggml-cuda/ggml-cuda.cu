@@ -106,6 +106,7 @@ static void ggml_cuda_q8p_to_blocks(const ggml_tensor * t) {
 #include "ggml-cuda/gffn-p9.cuh"
 #include "ggml-cuda/nk-pf-mm.cuh"
 #include "ggml-cuda/aif25v3.cuh"
+#include "ggml-cuda/ai5-verify-fast.cuh"
 #include "ggml-aif25v3.h"
 #include "ggml-cuda/nvfp4moe.cuh"
 #include "ggml-cuda/inkreltab.cuh"
@@ -4013,7 +4014,8 @@ static bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
             ffn_up->src[0]->type == GGML_TYPE_Q6_CR) {
         return false;
     }
-    if ((ffn_up->src[0]->type == GGML_TYPE_AI65NL || ggml_is_aif25_v3(ffn_up->src[0]->type)) &&
+    if ((ffn_up->src[0]->type == GGML_TYPE_AI65NL || ggml_is_aif25_v3(ffn_up->src[0]->type) ||
+            ffn_up->src[0]->type == GGML_TYPE_AIT5_U) &&
             (!is_mul_mat || has_bias || has_scale)) {
         return false;
     }
@@ -11558,7 +11560,8 @@ static bool ggml_cuda_ai_mmv_group_member(const ggml_tensor * n) {
     const bool is_ait = (t == GGML_TYPE_AIT4_U || t == GGML_TYPE_AIT5_U || t == GGML_TYPE_AIT2_U || t == GGML_TYPE_AIT3_U ||
             (ggml_cuda_ai_mmv_group_spec_enabled() && ggml_ai4_rate(t) != 0));
     const bool is_ai65nl = (t == GGML_TYPE_AI65NL) && (w->ne[0] % 128 == 0);
-    return (is_ait ? (w->ne[1] > 128) : (is_ai65nl && w->ne[1] >= 16)) &&
+    const bool is_ait5_vf = (t == GGML_TYPE_AIT5_U) && ggml_cuda_ai5_verify_fast_enabled();
+    return (is_ait ? (is_ait5_vf ? (w->ne[1] >= 16) : (w->ne[1] > 128)) : (is_ai65nl && w->ne[1] >= 16)) &&
            w->op == GGML_OP_NONE && w->ne[2] == 1 && w->ne[3] == 1 && w->ne[1] % 16 == 0 &&
            n->src[1]->type == GGML_TYPE_F32 && n->type == GGML_TYPE_F32 && ggml_get_op_params_i32(n, 1) == 0;
 }
@@ -11662,6 +11665,16 @@ static int ggml_cuda_try_ai_mmv_group(ggml_backend_cuda_context & ctx, ggml_cgra
             return n_a16 - 1;
         }
         return ggml_cuda_ai65nl_coop_group_try(ctx, dsts, n) ? n - 1 : 0;
+    }
+    if (a->src[0]->type == GGML_TYPE_AIT5_U && ggml_cuda_ai5_verify_glu_enabled()) {
+        // Never steal {gate, up, GLU} from fused dense AIT5_U GLU!
+        if (n == 2 && i + 2 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_GLU) {
+            const ggml_tensor * glu = cgraph->nodes[i + 2];
+            if ((glu->src[0] == dsts[0] && glu->src[1] == dsts[1]) ||
+                (glu->src[0] == dsts[1] && glu->src[1] == dsts[0])) {
+                return 0;
+            }
+        }
     }
     return ggml_cuda_mul_mat_ai4_group(ctx, dsts, n) ? n - 1 : 0;
 }
@@ -16080,6 +16093,16 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             if (ggml_is_aif25_v3(src0->type) && op == GGML_OP_MUL_MAT &&
                     cuda_ctx->stream_context().concurrent_events.empty() &&
                     ggml_cuda_aif25_v3_dense_glu_try(*cuda_ctx, gate, up, glu)) {
+                cuda_ctx->fusion_stats.mul_mat_glu++;
+                fused_mul_mat_vec = true;
+                fused_node_count  = 3;
+                break;
+            }
+
+            if (src0->type == GGML_TYPE_AIT5_U && op == GGML_OP_MUL_MAT &&
+                    ggml_cuda_ai5_verify_glu_enabled() &&
+                    cuda_ctx->stream_context().concurrent_events.empty() &&
+                    ggml_cuda_mul_mat_ai4_dense_glu(*cuda_ctx, gate, up, glu, nullptr)) {
                 cuda_ctx->fusion_stats.mul_mat_glu++;
                 fused_mul_mat_vec = true;
                 fused_node_count  = 3;

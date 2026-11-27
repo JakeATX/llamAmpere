@@ -7,10 +7,14 @@
 #include <string>
 #include <vector>
 
-// Unified Hardened Fast Encoder (v3 + Full/Intra-Block Hessian-LDLQ) for the locked zero-SMEM sm_86/sm_80 weekend formats:
+// Unified Hardened Fast Encoder (v3 + Full/Intra-Block Hessian-LDLQ) for the locked zero-SMEM sm_86/sm_80 ladder:
+//   - GGML_TYPE_AIT2_U2/512/U(2.025–2.125 bpw, H256/H128, L=16 1MAD C=0xC3CCD12D, ROLL=64)
 //   - GGML_TYPE_AIF25_V3     (2.5625 bpw, type 155, SPAN=256, H256, 46-lvl IH3, ROLL=31)
 //   - GGML_TYPE_AIF25_V3_128 (2.6250 bpw, type 156, SPAN=128, H128, 46-lvl IH3, ROLL=31)
-//   - GGML_TYPE_AI65NL       (6.6250 bpw, type 131, H256/H128, Base-45 NL mirrored 1696 B)
+//   - GGML_TYPE_AIT3_U2/512/U(3.025–3.125 bpw, H256/H128, L=16 1MAD C=0x87D8D12D, ROLL=64)
+//   - GGML_TYPE_AIT4_U2/512/U(4.025–4.125 bpw, H256/H128, L=16 1MAD C=0xAA73876B, ROLL=64)
+//   - GGML_TYPE_AIT5_U       (5.1250 bpw, type 114, H256/H128, L=16 1MAD C=0xAA73876B, ROLL=64)
+//   - GGML_TYPE_AI65NL       (6.6250 bpw, type 131, H256/H128, Base-45 NL mirrored 1696 B, intra-128 pairwise LDLQ)
 
 enum ai4_v3_ldlq_mode {
     AI4_V3_LDLQ_BLK128     = 0, // Exact inter-128 Block-LDLQ only (0 broken trellis boundaries)
@@ -68,6 +72,13 @@ struct ai4_v3_hess_plan {
     std::vector<float> G_sub16;
     std::vector<float> G_sub32;
 
+    // Precomputed intra-128 exact 2x2 pairwise reverse Cholesky for AI65NL (Sk = G_pair2 * S_2x2 * G_pair2^T):
+    //   - G_pair2 [(K/128) * 128 * 128] FP32 (upper-block-triangular with 2x2 identity on diag)
+    //   - D_pair2 [(K/128) * 128] FP32 (diagonal weights of the 64 2x2 Schur blocks)
+    bool               for_ai65nl = false;
+    std::vector<float> G_pair2;
+    std::vector<float> D_pair2;
+
     // Rotated Hessian blocks for exact Hessian-weighted scale polish:
     // - H_rot_blk [(K/rb) * rb * rb] FP32 (always populated)
     // - H_rot_full [K * K] FP32 (populated when !is_diag_only, for full-row simultaneous scale polish)
@@ -75,9 +86,13 @@ struct ai4_v3_hess_plan {
     std::vector<float> H_rot_full;
 };
 
-// Format string parser/formatter (accepts: aif25_v3, aif25_v3_128, ai65nl, q8_0, q6_k).
+// Format string parser/formatter (accepts: ait2/3/4_u2[_512], ait2/3/4/5_u, aif25_v3[_128], ai65nl, q8_0, q6_k).
 ggml_type ai4_v3_parse_type(const char * name);
 bool      ai4_v3_is_v3_type(ggml_type type);
+bool      ai4_v3_is_aitk_type(ggml_type type);
+int       ai4_v3_aitk_k(ggml_type type);
+int       ai4_v3_aitk_units(ggml_type type);
+uint32_t  ai4_v3_aitk_mul(ggml_type type);
 int       ai4_v3_rot_size(ggml_type type, int64_t K);
 size_t    ai4_v3_tensor_nbytes(ggml_type type, int64_t M, int64_t K);
 

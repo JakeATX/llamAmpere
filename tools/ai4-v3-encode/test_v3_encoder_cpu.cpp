@@ -59,15 +59,22 @@ static double diag_weighted_sqnr_db(
     return (err > 1e-30 && sig > 0.0) ? 10.0 * std::log10(sig / err) : 99.0;
 }
 
-static void test_all_formats_roundtrip() {
-    printf("[test-v3-encoder-cpu] 1. Roundtrip SQNR, cosine, byte-size, and libggml dequant parity across locked weekend formats...\n");
+static void test_all_4_formats_roundtrip() {
+    printf("[test-v3-encoder-cpu] 1. Roundtrip SQNR, cosine, byte-size, and libggml dequant parity across all 4 locked formats...\n");
     std::mt19937 rng(20261126u);
     std::normal_distribution<float> nd(0.0f, 0.04f);
 
     struct Case { ggml_type type; int64_t M; int64_t K; double min_sqnr_db; double min_cos; };
     const Case cases[] = {
-        { GGML_TYPE_AIF25_V3,     64, 1024, 14.4,  0.980 },
-        { GGML_TYPE_AIF25_V3_128, 32,  640, 14.4,  0.980 },
+        { GGML_TYPE_AIT2_U2,      16,  640, 11.4,  0.960 },
+        { GGML_TYPE_AIT2_U2_512,  16,  512, 11.4,  0.960 },
+        { GGML_TYPE_AIF25_V3,     64, 1024, 14.45, 0.980 },
+        { GGML_TYPE_AIF25_V3_128, 32,  640, 14.45, 0.980 },
+        { GGML_TYPE_AIT3_U2,      16,  640, 17.3,  0.990 },
+        { GGML_TYPE_AIT3_U,       16,  512, 17.5,  0.990 },
+        { GGML_TYPE_AIT4_U2,      16,  640, 23.2,  0.997 },
+        { GGML_TYPE_AIT5_U,       16,  512, 29.0,  0.9993 },
+        { GGML_TYPE_AIT5_U,       32, 1152, 29.0,  0.9993 },
         { GGML_TYPE_AI65NL,       32, 1152, 36.0,  0.9998 },
         { GGML_TYPE_AI65NL,       32, 1024, 36.0,  0.9998 },
         { GGML_TYPE_Q8_0,         32, 1024, 38.0,  0.9999 },
@@ -135,8 +142,8 @@ static void test_diag_imatrix_intra_block_ldlq() {
 }
 
 static void test_full_hess_ldlq_gain() {
-    printf("[test-v3-encoder-cpu] 3. Full-Hessian H=X^T X LDLQ + Sub-block/MM-Viterbi + Scale Polish on AIF25_V3 & AIF25_V3_128...\n");
-    const int64_t M = 16, K = 512;
+    printf("[test-v3-encoder-cpu] 3. Full-Hessian H=X^T X LDLQ + ROLL=64 + MM-Viterbi + Scale Polish across ALL 6 core rungs...\n");
+    const int64_t M = 16, K = 640; // divisible by 128 and 640 (tests AIT2/3/4_U2, AIT5_U, AIF25_V3_128, AI65NL!)
     std::mt19937 rng(777u);
     std::normal_distribution<float> nd(0.0f, 1.0f);
 
@@ -157,7 +164,11 @@ static void test_full_hess_ldlq_gain() {
     std::vector<float> W((size_t) M * (size_t) K);
     for (float & v : W) v = nd(rng) * 0.05f;
 
-    for (ggml_type t : { GGML_TYPE_AIF25_V3, GGML_TYPE_AIF25_V3_128 }) {
+    const ggml_type core6[] = {
+        GGML_TYPE_AIT2_U2, GGML_TYPE_AIF25_V3_128,
+        GGML_TYPE_AIT3_U2, GGML_TYPE_AIT4_U2, GGML_TYPE_AIT5_U, GGML_TYPE_AI65NL,
+    };
+    for (ggml_type t : core6) {
         const size_t nb = ai4_v3_tensor_nbytes(t, M, K);
         std::vector<uint8_t> enc_no(nb), enc_auto(nb);
         ai4_v3_encode_opts o;
@@ -165,8 +176,7 @@ static void test_full_hess_ldlq_gain() {
 
         CHECK(ai4_v3_cpu_encode_tensor(t, W.data(), M, K, nullptr, nullptr, enc_no.data(), nb), "no-ldlq encode failed");
 
-        // Exercise adaptive damping ladder (0.05 -> 0.10 -> 0.20 -> 0.40 -> 0.80) enforcing unweighted min_cos guard!
-        const double guard = 0.945;
+        const double guard = (t == GGML_TYPE_AIT2_U2) ? 0.945 : 0.955;
         ai4_v3_verify_stats st;
         double used_d = 0.05;
         for (double d_try : { 0.05, 0.10, 0.20, 0.40, 0.80 }) {
@@ -185,7 +195,7 @@ static void test_full_hess_ldlq_gain() {
 
         const double h_no = weighted_sqnr_db(W, deq_no, H, M, K);
         const double h_a  = weighted_sqnr_db(W, deq_a,  H, M, K);
-        printf("  %-10s full-H SQNR: unwt=%.2f dB -> fullH-LDLQ(AUTO d=%.2f)=%.2f dB (gain=%+.2f dB, min_cos=%.5f)\n",
+        printf("  %-13s full-H SQNR: unwt=%5.2f dB -> fullH-LDLQ(d=%.2f)=%5.2f dB (gain=%+.2f dB, min_cos=%.5f)\n",
                ggml_type_name(t), h_no, used_d, h_a, h_a - h_no, st.min_cos);
         CHECK(st.ok, "%s fullH verify failed (min_cos=%.5f)", ggml_type_name(t), st.min_cos);
         CHECK(h_a > h_no + 2.5, "%s fullH gain %.2f dB <= 2.5 dB", ggml_type_name(t), h_a - h_no);
@@ -239,6 +249,43 @@ static void test_pre_hadamard_pis() {
     printf("  AI65NL matvec SQNR: raw=%.2f dB -> Pre-Hadamard pis=%.2f dB (gain=%+.2f dB, gmean=%.6f)\n",
            sqnr_raw, sqnr_pis, sqnr_pis - sqnr_raw, gmean);
     CHECK(sqnr_pis > sqnr_raw + 0.5, "pis gain failed");
+
+    // Verify strict global-scale invariance (h_I scaled by 1e8 and W/h_O scaled by 1e3 must produce identical pis!)
+    std::vector<float> h_I_huge((size_t) K), h_O_var((size_t) M), h_O_huge((size_t) M);
+    for (int64_t c = 0; c < K; ++c) h_I_huge[(size_t) c] = h_I[(size_t) c] * 1e8f;
+    for (int64_t r = 0; r < M; ++r) {
+        h_O_var[(size_t) r] = (r < 4) ? 10.0f : 1.0f;
+        h_O_huge[(size_t) r] = h_O_var[(size_t) r] * 1e6f;
+    }
+    std::vector<float> pis_huge((size_t) K), pis_ho1((size_t) K), pis_ho2((size_t) K);
+    CHECK(ai4_v3_compute_pis(W.data(), M, K, h_I_huge.data(), nullptr, pis_huge.data()), "pis huge failed");
+    CHECK(ai4_v3_compute_pis(W.data(), M, K, h_I.data(),      h_O_var.data(),  pis_ho1.data()), "pis hO1 failed");
+    CHECK(ai4_v3_compute_pis(W.data(), M, K, h_I_huge.data(), h_O_huge.data(), pis_ho2.data()), "pis hO2 failed");
+    float max_diff_hi = 0.0f, max_diff_ho = 0.0f;
+    for (int64_t c = 0; c < K; ++c) {
+        max_diff_hi = std::max(max_diff_hi, std::abs(pis[(size_t) c] - pis_huge[(size_t) c]));
+        max_diff_ho = std::max(max_diff_ho, std::abs(pis_ho1[(size_t) c] - pis_ho2[(size_t) c]));
+    }
+    printf("  post_input_scale global-scale invariance: max_diff(h_I*1e8)=%.2e, max_diff(h_I*1e8,h_O*1e6)=%.2e\n",
+           max_diff_hi, max_diff_ho);
+    CHECK(max_diff_hi < 1e-5f, "pis not scale-invariant in h_I: %.2e", max_diff_hi);
+    CHECK(max_diff_ho < 1e-5f, "pis not scale-invariant in h_O: %.2e", max_diff_ho);
+
+    // Verify RMSNorm-fold exact algebraic identity: (W * diag(pis^-1)) @ (diag(pis) * x) == W @ x
+    double max_fold_err = 0.0;
+    std::vector<float> x0((size_t) K);
+    for (int64_t c = 0; c < K; ++c) x0[(size_t) c] = nd(rng) * std::sqrt(h_I[(size_t) c]);
+    for (int64_t r = 0; r < M; ++r) {
+        double y0 = 0.0, y1 = 0.0;
+        for (int64_t c = 0; c < K; ++c) {
+            const double w = (double) W[(size_t) r * (size_t) K + (size_t) c];
+            const double p = (double) pis[(size_t) c];
+            y0 += w * (double) x0[(size_t) c];
+            y1 += (w / p) * ((double) x0[(size_t) c] * p);
+        }
+        max_fold_err = std::max(max_fold_err, std::abs(y0 - y1));
+    }
+    CHECK(max_fold_err < 1e-10, "RMSNorm-fold algebraic identity drift: %.2e", max_fold_err);
 }
 
 static void test_qwen35_gdn_permutation() {
@@ -253,7 +300,7 @@ static void test_qwen35_gdn_permutation() {
 }
 
 int main() {
-    test_all_formats_roundtrip();
+    test_all_4_formats_roundtrip();
     test_diag_imatrix_intra_block_ldlq();
     test_full_hess_ldlq_gain();
     test_pre_hadamard_pis();

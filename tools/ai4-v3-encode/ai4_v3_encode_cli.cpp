@@ -123,7 +123,7 @@ int main(int argc, char ** argv) {
             W[i] = (((float) (x & 0xFFFFu) / 32768.0f) - 1.0f) * 0.08f;
         }
         const ggml_type fmts[] = {
-            GGML_TYPE_AIF25_V3, GGML_TYPE_AIF25_V3_128, GGML_TYPE_AI65NL,
+            GGML_TYPE_AIF25_V3, GGML_TYPE_AIF25_V3_128, GGML_TYPE_AIT4_U2, GGML_TYPE_AIT5_U, GGML_TYPE_AI65NL,
         };
         int failures = 0;
         for (ggml_type t : fmts) {
@@ -132,16 +132,62 @@ int main(int argc, char ** argv) {
                 printf("PARITY %-12s | SKIP (M=%lld, K=%lld)\n", ggml_type_name(t), (long long) M, (long long) K);
                 continue;
             }
-            std::vector<uint8_t> c_buf(nb), g_buf(nb);
+            std::vector<uint8_t> c_buf(nb), g_buf(nb), g_buf2(nb);
             if (!ai4_v3_cpu_encode_tensor(t, W.data(), M, K, nullptr, nullptr, c_buf.data(), nb)) { ++failures; continue; }
-            float ms = 0.0f;
+            float ms = 0.0f, ms2 = 0.0f;
             if (ai4_v3_cuda_encode_tensor(t, W.data(), M, K, nullptr, nullptr, g_buf.data(), nb, &ms) != 0) { ++failures; continue; }
+            if (ai4_v3_cuda_encode_tensor(t, W.data(), M, K, nullptr, nullptr, g_buf2.data(), nb, &ms2) != 0) { ++failures; continue; }
+            const bool det = (memcmp(g_buf.data(), g_buf2.data(), nb) == 0);
             const auto st_c = ai4_v3_verify_dequant_cpu(t, W.data(), c_buf.data(), nb, M, K, 0.93, true);
             const auto st_g = ai4_v3_verify_dequant_cpu(t, W.data(), g_buf.data(), nb, M, K, 0.93, true);
-            const bool ok = st_c.ok && st_g.ok && std::abs(st_c.sqnr_db - st_g.sqnr_db) < 0.25;
-            printf("PARITY %-12s (unwt) | CPU=%.2f dB (cos=%.5f) | GPU=%.2f dB (cos=%.5f, %.2f ms) | %s\n",
-                   ggml_type_name(t), st_c.sqnr_db, st_c.min_cos, st_g.sqnr_db, st_g.min_cos, ms, ok ? "PASS" : "FAIL");
+            const bool ok = det && st_c.ok && st_g.ok && std::abs(st_c.sqnr_db - st_g.sqnr_db) < 0.25;
+            printf("PARITY %-12s (unwt) | CPU=%.2f dB (cos=%.5f) | GPU=%.2f dB (cos=%.5f, %.2f ms) | det2x=%s | %s\n",
+                   ggml_type_name(t), st_c.sqnr_db, st_c.min_cos, st_g.sqnr_db, st_g.min_cos, ms,
+                   det ? "EXACT" : "DIFF", ok ? "PASS" : "FAIL");
             if (!ok) ++failures;
+        }
+        // Also verify Full-Hessian LDLQ GPU<->CPU parity & 2x GPU byte-determinism on AIT5_U and AI65NL!
+        {
+            const int64_t r_rank = 24;
+            std::vector<double> H_full((size_t) K * (size_t) K, 0.0);
+            for (int64_t i = 0; i < K; ++i) H_full[(size_t) i * (size_t) K + (size_t) i] = 1.0;
+            for (int64_t k = 0; k < r_rank; ++k) {
+                std::vector<double> v((size_t) K);
+                for (int64_t i = 0; i < K; ++i) {
+                    const uint32_t h = (uint32_t) ((k * 1315423911u + i * 2654435761u) ^ 0x9E3779B9u);
+                    v[(size_t) i] = (((double) (h & 0xFFFFu) / 32768.0) - 1.0) * (k < 4 ? 12.0 : 3.0);
+                }
+                for (int64_t i = 0; i < K; ++i) {
+                    const double vi = v[(size_t) i];
+                    double * Hi = H_full.data() + (size_t) i * (size_t) K;
+                    for (int64_t j = 0; j < K; ++j) Hi[j] += vi * v[(size_t) j];
+                }
+            }
+            for (ggml_type t : { GGML_TYPE_AIT5_U, GGML_TYPE_AI65NL }) {
+                const size_t nb = ai4_v3_tensor_nbytes(t, M, K);
+                if (nb == 0) continue;
+                ai4_v3_hess_plan plan;
+                if (!ai4_v3_build_hess_plan_fp64(H_full.data(), K, ai4_v3_rot_size(t, K), t, 0.05, nullptr, plan)) {
+                    ++failures; continue;
+                }
+                ai4_v3_encode_opts o;
+                o.ldlq_mode = AI4_V3_LDLQ_AUTO; o.mm_iters = 2; o.refine_passes = 2; o.hess_scale = true;
+                std::vector<uint8_t> c_buf(nb), g_buf(nb), g_buf2(nb);
+                float ms = 0.0f, ms2 = 0.0f;
+                if (!ai4_v3_cpu_encode_tensor_ex(t, W.data(), M, K, &plan, nullptr, o, c_buf.data(), nb) ||
+                    ai4_v3_cuda_encode_tensor_ex(t, W.data(), M, K, &plan, nullptr, o, g_buf.data(), nb, &ms) != 0 ||
+                    ai4_v3_cuda_encode_tensor_ex(t, W.data(), M, K, &plan, nullptr, o, g_buf2.data(), nb, &ms2) != 0) {
+                    ++failures; continue;
+                }
+                const bool det = (memcmp(g_buf.data(), g_buf2.data(), nb) == 0);
+                const auto st_c = ai4_v3_verify_dequant_cpu(t, W.data(), c_buf.data(), nb, M, K, 0.93, true);
+                const auto st_g = ai4_v3_verify_dequant_cpu(t, W.data(), g_buf.data(), nb, M, K, 0.93, true);
+                const bool ok = det && st_c.ok && st_g.ok && std::abs(st_c.sqnr_db - st_g.sqnr_db) < 0.25;
+                printf("PARITY %-12s (fullH)| CPU=%.2f dB (cos=%.5f) | GPU=%.2f dB (cos=%.5f, %.2f ms) | det2x=%s | %s\n",
+                       ggml_type_name(t), st_c.sqnr_db, st_c.min_cos, st_g.sqnr_db, st_g.min_cos, ms,
+                       det ? "EXACT" : "DIFF", ok ? "PASS" : "FAIL");
+                if (!ok) ++failures;
+            }
         }
         // Also verify Hessian-LDLQ GPU<->CPU parity on AIF25_V3 with realistic aperiodic outliers!
         std::vector<double> h_diag((size_t) K, 1.0);
