@@ -4009,11 +4009,11 @@ static bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
     // CR weights need their activations rotated first, not supported by the fused kernels
     if (ffn_up->src[0]->type == GGML_TYPE_Q8_CR ||
             ffn_up->src[0]->type == GGML_TYPE_Q5_CR ||
-            ffn_up->src[0]->type == GGML_TYPE_Q6_CR ||
-            ggml_is_aif25_v3(ffn_up->src[0]->type)) {
+            ffn_up->src[0]->type == GGML_TYPE_Q6_CR) {
         return false;
     }
-    if (ffn_up->src[0]->type == GGML_TYPE_AI65NL && (!is_mul_mat || has_bias || has_scale)) {
+    if ((ffn_up->src[0]->type == GGML_TYPE_AI65NL || ggml_is_aif25_v3(ffn_up->src[0]->type)) &&
+            (!is_mul_mat || has_bias || has_scale)) {
         return false;
     }
 
@@ -11768,7 +11768,8 @@ static int ggml_cuda_try_ai_dense_glu(ggml_backend_cuda_context & ctx, ggml_cgra
         return 0;
     }
     if (gate->src[0] == nullptr || up->src[0] == nullptr || gate->src[1] == nullptr ||
-            ggml_ai4_rate(gate->src[0]->type) == 0 || gate->src[0]->type != up->src[0]->type) {
+            (ggml_ai4_rate(gate->src[0]->type) == 0 && !ggml_is_aif25_v3(gate->src[0]->type)) ||
+            gate->src[0]->type != up->src[0]->type) {
         return 0;
     }
     for (const ggml_tensor * w : { gate->src[0], up->src[0] }) {
@@ -16073,6 +16074,15 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                     fused_node_count  = 3;
                     break;
                 }
+            }
+
+            if (ggml_is_aif25_v3(src0->type) && op == GGML_OP_MUL_MAT &&
+                    cuda_ctx->stream_context().concurrent_events.empty() &&
+                    ggml_cuda_aif25_v3_dense_glu_try(*cuda_ctx, gate, up, glu)) {
+                cuda_ctx->fusion_stats.mul_mat_glu++;
+                fused_mul_mat_vec = true;
+                fused_node_count  = 3;
+                break;
             }
 
             if (ggml_cuda_should_fuse_mul_mat_q(up, gate, glu)) {

@@ -1,6 +1,7 @@
 #include "common.cuh"
 #include "ai65-coop128.cuh"
 #include "ai65a16.cuh"
+#include "ai65-verify-fast.cuh"
 #include "nk-ai65-moe-tc.cuh"
 #include "ai4.cuh"
 #include "ai4-kern.cuh"
@@ -2118,6 +2119,11 @@ void ggml_cuda_mul_mat_ai65nl(
         return;
     }
 
+    if (ggml_cuda_ai65nl_verify_fast_try(ctx, src0, src1, dst)) {
+        g_ai65_coop_fires[3].fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     if (ai65nl_coop_prefill_on() && GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_AMPERE && M > 0 && T > 0) {
@@ -2173,6 +2179,10 @@ bool ggml_cuda_ai65nl_coop_group_try(
     const int64_t K = dsts[0]->src[0]->ne[0];
     if (K <= 0 || (K % 128) != 0) {
         return false;
+    }
+    if (T <= 8 && n <= 6 && ggml_cuda_ai65nl_verify_fast_group_try(ctx, dsts, n)) {
+        g_ai65_coop_fires[3].fetch_add(1, std::memory_order_relaxed);
+        return true;
     }
     for (int j = 0; j < n; ++j) {
         const ggml_tensor * w = dsts[j]->src[0];

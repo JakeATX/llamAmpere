@@ -59,12 +59,35 @@ static std::vector<uint8_t> make_random_weights(ggml_type wtype, int64_t K, int6
     std::mt19937 rng(seed);
     std::uniform_real_distribution<float> ud(0.002f, 0.02f);
 
+    if (wtype == GGML_TYPE_AI65NL) {
+        const size_t nk = (size_t) (K / 128);
+        const size_t nslabs = total_rows / 16u;
+        constexpr size_t UB = 1696u;
+        GGML_ASSERT(total_bytes == nslabs * nk * UB);
+        for (size_t s = 0; s < nslabs; ++s) {
+            for (size_t u = 0; u < nk; ++u) {
+                uint8_t * ptr = out.data() + (s * nk + u) * UB;
+                const size_t d_off = (u & 1u) ? 0u : 1664u;
+                const size_t w_off = (u & 1u) ? 32u : 0u;
+                ggml_fp16_t * d = (ggml_fp16_t *) (ptr + d_off);
+                for (int i = 0; i < 16; ++i) d[i] = ggml_fp32_to_fp16(ud(rng));
+                uint32_t * w = (uint32_t *) (ptr + w_off);
+                for (size_t i = 0; i < 1664u / 4u; ++i) w[i] = rng();
+            }
+        }
+        return out;
+    }
+
     const size_t unit =
         (wtype == GGML_TYPE_AIF25_V3)     ? 1312u :
         (wtype == GGML_TYPE_AIF25_V3_128) ?  672u :
         (wtype == GGML_TYPE_AIF25_U2)     ? 3232u :
         (wtype == GGML_TYPE_AIF25_U2_512) ? 2592u :
-        (wtype == GGML_TYPE_AIT3_U)       ?  800u : 0u;
+        (wtype == GGML_TYPE_AIT3_U)       ?  800u :
+        (wtype == GGML_TYPE_AIT3_U2)      ? 3872u :
+        (wtype == GGML_TYPE_AIT3_U2_512)  ? 3104u :
+        (wtype == GGML_TYPE_AIT4_U2)      ? 5152u :
+        (wtype == GGML_TYPE_AIT4_U2_512)  ? 4128u : 0u;
     GGML_ASSERT(unit != 0u && total_bytes % unit == 0u);
 
     for (size_t b = 0; b + unit <= total_bytes; b += unit) {
@@ -333,14 +356,268 @@ static BenchRes bench_moe_one(
     return res;
 }
 
+static bool run_dense_glu_check(
+        ggml_backend_t cpu, ggml_backend_t gpu,
+        ggml_type wtype, int M, int K, int N, ggml_glu_op glu_op, uint32_t seed, const char * label) {
+    auto wg_q = make_random_weights(wtype, K, M, 1, seed);
+    auto wu_q = make_random_weights(wtype, K, M, 1, seed + 17u);
+    std::vector<float> xf((size_t) N * (size_t) K);
+    fill_rand_normal(xf, seed + 33u, 0.5f, false);
+
+    auto run_on = [&](ggml_backend_t dev, bool check_fire) -> std::vector<float> {
+        ggml_init_params gp = { ggml_tensor_overhead() * 16 + ggml_graph_overhead() + 2048, nullptr, true };
+        ggml_context * ctx = ggml_init(gp);
+        ggml_tensor * wg = ggml_new_tensor_2d(ctx, wtype, K, M);
+        ggml_tensor * wu = ggml_new_tensor_2d(ctx, wtype, K, M);
+        ggml_tensor * x  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, N);
+        ggml_tensor * g  = ggml_mul_mat(ctx, wg, x);
+        ggml_tensor * u  = ggml_mul_mat(ctx, wu, x);
+        ggml_tensor * y  = nullptr;
+        if (glu_op == GGML_GLU_OP_SWIGLU) {
+            y = ggml_swiglu_split(ctx, g, u);
+        } else if (glu_op == GGML_GLU_OP_GEGLU) {
+            y = ggml_geglu_split(ctx, g, u);
+        } else if (glu_op == GGML_GLU_OP_SWIGLU_OAI) {
+            y = ggml_swiglu_oai(ctx, g, u, 1.702f, 7.0f);
+        } else {
+            y = ggml_swiglu_split(ctx, g, u);
+        }
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, dev);
+        ggml_backend_tensor_set(wg, wg_q.data(), 0, wg_q.size());
+        ggml_backend_tensor_set(wu, wu_q.data(), 0, wu_q.size());
+        ggml_backend_tensor_set(x,  xf.data(),   0, xf.size() * sizeof(float));
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, y);
+        if (check_fire) ggml_cuda_aif25_v3_reset_fire_count();
+        ggml_backend_graph_compute(dev, gf);
+        std::vector<float> out((size_t) M * (size_t) N);
+        ggml_backend_tensor_get(y, out.data(), 0, out.size() * sizeof(float));
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+        return out;
+    };
+
+    const auto ref = run_on(cpu, false);
+    const auto got = run_on(gpu, true);
+    const uint64_t f12 = ggml_cuda_aif25_v3_fire_count(12);
+    const double db = sqnr_db(ref, got);
+    const double md = max_abs_diff(ref, got);
+    const bool ok = (db > 30.0) && (f12 == 1);
+    std::printf("  [GLU %-16s] %dx%d T=%d SQNR=%5.2fdB maxDiff=%.3e fire[12]=%llu -> %s\n",
+                label, M, K, N, db, md, (unsigned long long) f12, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+static bool run_ai65_verify_check(
+        ggml_backend_t cpu, ggml_backend_t gpu,
+        int M, int K, int N, bool with_ait4_prefix, uint32_t seed, const char * label) {
+    auto w65 = make_random_weights(GGML_TYPE_AI65NL, K, M, 1, seed);
+    std::vector<uint8_t> w4;
+    if (with_ait4_prefix) {
+        w4 = make_random_weights(GGML_TYPE_AIT4_U2, K, 256, 1, seed + 55u);
+    }
+    std::vector<float> xf((size_t) N * (size_t) K);
+    fill_rand_normal(xf, seed + 11u, 0.5f, false);
+
+    auto run_on = [&](ggml_backend_t dev) -> std::vector<float> {
+        ggml_init_params gp = { ggml_tensor_overhead() * 16 + ggml_graph_overhead() + 2048, nullptr, true };
+        ggml_context * ctx = ggml_init(gp);
+        ggml_tensor * a  = ggml_new_tensor_2d(ctx, GGML_TYPE_AI65NL, K, M);
+        ggml_tensor * x  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, N);
+        ggml_tensor * q  = nullptr;
+        ggml_tensor * wq = nullptr;
+        if (with_ait4_prefix) {
+            wq = ggml_new_tensor_2d(ctx, GGML_TYPE_AIT4_U2, K, 256);
+            q  = ggml_mul_mat(ctx, wq, x);
+        }
+        ggml_tensor * y  = ggml_mul_mat(ctx, a, x);
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, dev);
+        ggml_backend_tensor_set(a, w65.data(), 0, w65.size());
+        if (with_ait4_prefix) ggml_backend_tensor_set(wq, w4.data(), 0, w4.size());
+        ggml_backend_tensor_set(x, xf.data(), 0, xf.size() * sizeof(float));
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        if (q) ggml_build_forward_expand(gf, q);
+        ggml_build_forward_expand(gf, y);
+        ggml_backend_graph_compute(dev, gf);
+        std::vector<float> out((size_t) M * (size_t) N);
+        ggml_backend_tensor_get(y, out.data(), 0, out.size() * sizeof(float));
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+        return out;
+    };
+
+    const auto ref = run_on(cpu);
+    const auto got = run_on(gpu);
+    const double db = sqnr_db(ref, got);
+    const double md = max_abs_diff(ref, got);
+    const bool ok = (db > 38.0);
+    std::printf("  [AI65 %-15s] %dx%d T=%d SQNR=%5.2fdB maxDiff=%.3e -> %s\n",
+                label, M, K, N, db, md, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+static bool run_ai65_group_check(ggml_backend_t cpu, ggml_backend_t gpu, int K, int N, uint32_t seed) {
+    const int Ms[5] = { 3072, 3072, 1024, 1024, 384 };
+    std::vector<std::vector<uint8_t>> ws(5);
+    for (int j = 0; j < 5; ++j) ws[j] = make_random_weights(GGML_TYPE_AI65NL, K, Ms[j], 1, seed + j * 13u);
+    std::vector<float> xf((size_t) N * (size_t) K);
+    fill_rand_normal(xf, seed + 99u, 0.5f, false);
+
+    auto run_on = [&](ggml_backend_t dev) -> std::vector<float> {
+        ggml_init_params gp = { ggml_tensor_overhead() * 32 + ggml_graph_overhead() + 4096, nullptr, true };
+        ggml_context * ctx = ggml_init(gp);
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, N);
+        ggml_tensor * w[5], * y[5];
+        for (int j = 0; j < 5; ++j) {
+            w[j] = ggml_new_tensor_2d(ctx, GGML_TYPE_AI65NL, K, Ms[j]);
+            y[j] = ggml_mul_mat(ctx, w[j], x);
+        }
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, dev);
+        ggml_backend_tensor_set(x, xf.data(), 0, xf.size() * sizeof(float));
+        for (int j = 0; j < 5; ++j) ggml_backend_tensor_set(w[j], ws[j].data(), 0, ws[j].size());
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        for (int j = 0; j < 5; ++j) ggml_build_forward_expand(gf, y[j]);
+        ggml_backend_graph_compute(dev, gf);
+        std::vector<float> all;
+        for (int j = 0; j < 5; ++j) {
+            std::vector<float> tmp((size_t) Ms[j] * (size_t) N);
+            ggml_backend_tensor_get(y[j], tmp.data(), 0, tmp.size() * sizeof(float));
+            all.insert(all.end(), tmp.begin(), tmp.end());
+        }
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+        return all;
+    };
+
+    const auto ref = run_on(cpu);
+    const auto got = run_on(gpu);
+    const double db = sqnr_db(ref, got);
+    const bool ok = (db > 38.0);
+    std::printf("  [AI65 grp-5proj    ] K=%d T=%d SQNR=%5.2fdB -> %s\n", K, N, db, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+static double bench_dense_glu_us(
+        ggml_backend_t gpu, bwref_ctx * bw, ggml_type wtype, int M, int K, int N, int warmup, int iters) {
+    ggml_init_params gp = { ggml_tensor_overhead() * 16 + ggml_graph_overhead() + 2048, nullptr, true };
+    ggml_context * ctx = ggml_init(gp);
+    ggml_tensor * wg = ggml_new_tensor_2d(ctx, wtype, K, M);
+    ggml_tensor * wu = ggml_new_tensor_2d(ctx, wtype, K, M);
+    ggml_tensor * x  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, N);
+    ggml_tensor * g  = ggml_mul_mat(ctx, wg, x);
+    ggml_tensor * u  = ggml_mul_mat(ctx, wu, x);
+    ggml_tensor * y  = ggml_swiglu_split(ctx, g, u);
+    auto wg_q = make_random_weights(wtype, K, M, 1, 7001u);
+    auto wu_q = make_random_weights(wtype, K, M, 1, 7002u);
+    std::vector<float> xf((size_t) N * (size_t) K);
+    fill_rand_normal(xf, 7003u, 0.5f, false);
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, gpu);
+    ggml_backend_tensor_set(wg, wg_q.data(), 0, wg_q.size());
+    ggml_backend_tensor_set(wu, wu_q.data(), 0, wu_q.size());
+    ggml_backend_tensor_set(x,  xf.data(),   0, xf.size() * sizeof(float));
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, y);
+    void * stream = ggml_cuda_aif25_v3_backend_stream(gpu);
+    for (int i = 0; i < warmup; ++i) { bwref_flush_l2(bw); ggml_backend_graph_compute(gpu, gf); }
+    std::vector<double> us;
+    us.reserve(iters);
+    for (int i = 0; i < iters; ++i) {
+        bwref_flush_l2(bw);
+        bwref_timer_start(bw, stream);
+        ggml_backend_graph_compute(gpu, gf);
+        us.push_back(bwref_timer_stop_us(bw, stream));
+    }
+    std::sort(us.begin(), us.end());
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    return us[us.size() / 2];
+}
+
+static double bench_ai65_ink_group_us(
+        ggml_backend_t gpu, bwref_ctx * bw, int K, int N, int warmup, int iters) {
+    const int Ms[5] = { 3072, 3072, 1024, 1024, 384 };
+    ggml_init_params gp = { ggml_tensor_overhead() * 32 + ggml_graph_overhead() + 4096, nullptr, true };
+    ggml_context * ctx = ggml_init(gp);
+    ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, N);
+    ggml_tensor * w[5], * y[5];
+    for (int j = 0; j < 5; ++j) {
+        w[j] = ggml_new_tensor_2d(ctx, GGML_TYPE_AI65NL, K, Ms[j]);
+        y[j] = ggml_mul_mat(ctx, w[j], x);
+    }
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, gpu);
+    std::vector<float> xf((size_t) N * (size_t) K);
+    fill_rand_normal(xf, 8001u, 0.5f, false);
+    ggml_backend_tensor_set(x, xf.data(), 0, xf.size() * sizeof(float));
+    for (int j = 0; j < 5; ++j) {
+        auto wq = make_random_weights(GGML_TYPE_AI65NL, K, Ms[j], 1, 8010u + j);
+        ggml_backend_tensor_set(w[j], wq.data(), 0, wq.size());
+    }
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    for (int j = 0; j < 5; ++j) ggml_build_forward_expand(gf, y[j]);
+    void * stream = ggml_cuda_aif25_v3_backend_stream(gpu);
+    for (int i = 0; i < warmup; ++i) { bwref_flush_l2(bw); ggml_backend_graph_compute(gpu, gf); }
+    std::vector<double> us;
+    us.reserve(iters);
+    for (int i = 0; i < iters; ++i) {
+        bwref_flush_l2(bw);
+        bwref_timer_start(bw, stream);
+        ggml_backend_graph_compute(gpu, gf);
+        us.push_back(bwref_timer_stop_us(bw, stream));
+    }
+    std::sort(us.begin(), us.end());
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    return us[us.size() / 2];
+}
+
+static double bench_qkv_mixed_us(
+        ggml_backend_t gpu, bwref_ctx * bw, int M_v, int K, int N, int warmup, int iters) {
+    // Models Qwen 27B blk.3..63: attn_q(AIT4_U2 12288) + attn_k(AIT3_U2 1024) + attn_v(AI65NL M_v)
+    // Measures attn_v AFTER attn_q+attn_k populated ai_prep_cache (and total Q+K+V time!)
+    ggml_init_params gp = { ggml_tensor_overhead() * 24 + ggml_graph_overhead() + 4096, nullptr, true };
+    ggml_context * ctx = ggml_init(gp);
+    ggml_tensor * wq = ggml_new_tensor_2d(ctx, GGML_TYPE_AIT4_U2, K, 256); // tiny prefix to warm ai_prep_cache
+    ggml_tensor * wv = ggml_new_tensor_2d(ctx, GGML_TYPE_AI65NL,  K, M_v);
+    ggml_tensor * x  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,     K, N);
+    ggml_tensor * yq = ggml_mul_mat(ctx, wq, x);
+    ggml_tensor * yv = ggml_mul_mat(ctx, wv, x);
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, gpu);
+    auto bq = make_random_weights(GGML_TYPE_AIT4_U2, K, 256, 1, 8101u);
+    auto bv = make_random_weights(GGML_TYPE_AI65NL,  K, M_v, 1, 8102u);
+    std::vector<float> xf((size_t) N * (size_t) K);
+    fill_rand_normal(xf, 8103u, 0.5f, false);
+    ggml_backend_tensor_set(wq, bq.data(), 0, bq.size());
+    ggml_backend_tensor_set(wv, bv.data(), 0, bv.size());
+    ggml_backend_tensor_set(x,  xf.data(), 0, xf.size() * sizeof(float));
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, yq);
+    ggml_build_forward_expand(gf, yv);
+    void * stream = ggml_cuda_aif25_v3_backend_stream(gpu);
+    for (int i = 0; i < warmup; ++i) { bwref_flush_l2(bw); ggml_backend_graph_compute(gpu, gf); }
+    std::vector<double> us;
+    us.reserve(iters);
+    for (int i = 0; i < iters; ++i) {
+        bwref_flush_l2(bw);
+        bwref_timer_start(bw, stream);
+        ggml_backend_graph_compute(gpu, gf);
+        us.push_back(bwref_timer_stop_us(bw, stream));
+    }
+    std::sort(us.begin(), us.end());
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    return us[us.size() / 2];
+}
+
 int main(int argc, char ** argv) {
     bool do_check = true;
     bool do_bench = true;
+    bool do_vfast = false;
     int device = 0;
     int base_iters = 15;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--check-only") == 0) do_bench = false;
         else if (std::strcmp(argv[i], "--bench-only") == 0) do_check = false;
+        else if (std::strcmp(argv[i], "--verify-fast") == 0) { do_vfast = true; do_check = false; do_bench = false; }
         else if (std::strcmp(argv[i], "--device") == 0 && i + 1 < argc) device = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--iters") == 0 && i + 1 < argc) base_iters = std::atoi(argv[++i]);
     }
@@ -525,6 +802,62 @@ int main(int argc, char ** argv) {
                 std::printf("%-26s | %-5d | %-18s | %-18s | %s\n",
                             s.name, T, b_v3, b_t3, spd);
             }
+        }
+    }
+
+    if (do_vfast) {
+        std::printf("=== VERIFY-FAST SELF-CHECKS (AIF25_V3 dense_glu + AI65NL dp4a/IMMA/SK2/group) ===\n");
+        for (int n : { 1, 2, 4, 5, 8, 12 }) {
+            if (!run_dense_glu_check(cpu, gpu, GGML_TYPE_AIF25_V3,     256, 5120, n, GGML_GLU_OP_SWIGLU,     300 + n, "V3 SWIGLU")) ++failures;
+            if (!run_dense_glu_check(cpu, gpu, GGML_TYPE_AIF25_V3_128, 256, 1152, n, GGML_GLU_OP_SWIGLU,     320 + n, "V3_128 SWIGLU")) ++failures;
+        }
+        if (!run_dense_glu_check(cpu, gpu, GGML_TYPE_AIF25_V3, 256, 5120, 5, GGML_GLU_OP_GEGLU,      340, "V3 GEGLU")) ++failures;
+        if (!run_dense_glu_check(cpu, gpu, GGML_TYPE_AIF25_V3, 256, 5120, 5, GGML_GLU_OP_SWIGLU_OAI, 341, "V3 OAI"))   ++failures;
+
+        for (int n : { 2, 3, 4, 5, 6, 7, 8 }) {
+            if (!run_ai65_verify_check(cpu, gpu, 1024, 5120, n, false, 400 + n, "1024x5120 miss")) ++failures;
+            if (!run_ai65_verify_check(cpu, gpu, 1024, 5120, n, true,  410 + n, "1024x5120 hit"))  ++failures;
+            if (!run_ai65_verify_check(cpu, gpu, 640,  1152, n, false, 420 + n, "H128 640x1152"))  ++failures;
+        }
+        if (!run_ai65_verify_check(cpu, gpu, 2048, 5120, 5, false, 430, "2048x5120 miss")) ++failures;
+        if (!run_ai65_verify_check(cpu, gpu, 384,  2304, 5, false, 431, "384x2304 miss"))  ++failures;
+        if (!run_ai65_verify_check(cpu, gpu, 2304, 3072, 5, false, 432, "2304x3072 miss")) ++failures;
+        for (int n : { 2, 4, 5, 8 }) {
+            if (!run_ai65_group_check(cpu, gpu, 2304, n, 450 + n)) ++failures;
+        }
+        std::printf("Verify-Fast Self-Check Status: %s (failures=%d)\n\n", failures == 0 ? "ALL PASS" : "FAILED", failures);
+
+        std::printf("=== VERIFY-FAST L2-FLUSHED MICROBENCHMARKS (T = 1, 2, 4, 5, 8) ===\n");
+        const std::vector<int> ts = { 1, 2, 4, 5, 8 };
+        std::printf("%-30s | %-3s | %-10s | %-10s\n", "Kernel / Shape", "T", "Med (us)", "Eff GB/s");
+        struct VShape { const char * name; ggml_type t; int M, K; };
+        const std::vector<VShape> shapes = {
+            { "Qwen attn_v  AI65NL 1024x5120",  GGML_TYPE_AI65NL,   1024,  5120  },
+            { "Qwen attn_v  AI65NL 2048x5120",  GGML_TYPE_AI65NL,   2048,  5120  },
+            { "Qwen attn_v  AIT4U2 1024x5120",  GGML_TYPE_AIT4_U2,  1024,  5120  },
+            { "Qwen ffn_gu  AIF25V3 17408x5120",GGML_TYPE_AIF25_V3, 17408, 5120  },
+            { "Qwen ffn_gu  AIT3U2 17408x5120", GGML_TYPE_AIT3_U2,  17408, 5120  },
+            { "Qwen ffn_dn  AIF25V3 5120x17408",GGML_TYPE_AIF25_V3, 5120,  17408 },
+            { "Qwen ffn_dn  AIT3U2_512 5120x17k",GGML_TYPE_AIT3_U2_512, 5120, 17408 },
+            { "Ink  attn_rel AI65NL 384x2304",  GGML_TYPE_AI65NL,   384,   2304  },
+            { "Ink  attn_kv  AI65NL 1024x2304", GGML_TYPE_AI65NL,   1024,  2304  },
+            { "Ink  attn_out AI65NL 2304x3072", GGML_TYPE_AI65NL,   2304,  3072  },
+            { "Ink  attn_qg  AI65NL 3072x2304", GGML_TYPE_AI65NL,   3072,  2304  },
+        };
+        for (const auto & s : shapes) {
+            for (int T : ts) {
+                auto r = bench_dense_one(gpu, bw, s.t, s.M, s.K, T, 5, base_iters);
+                std::printf("%-30s | %-3d | %8.2f us | %6.1f GB/s\n", s.name, T, r.med_us, r.gbps);
+            }
+        }
+        std::printf("\n--- Compound Verify Graphs (Fused GLU, Cached Q+V, Grouped Inkling) ---\n");
+        for (int T : ts) {
+            const double us_v3 = bench_dense_glu_us(gpu, bw, GGML_TYPE_AIF25_V3, 17408, 5120, T, 5, base_iters);
+            const double us_t3 = bench_dense_glu_us(gpu, bw, GGML_TYPE_AIT3_U2,  17408, 5120, T, 5, base_iters);
+            const double us_qv = bench_qkv_mixed_us(gpu, bw, 1024, 5120, T, 5, base_iters);
+            const double us_ig = bench_ai65_ink_group_us(gpu, bw, 2304, T, 5, base_iters);
+            std::printf("T=%d | Qwen GLU 17408x5120: AIF25V3=%7.2f us vs AIT3U2=%7.2f us (%.2fx) | AIT4+AI65(1024x5120)=%6.2f us | Ink5grp=%6.2f us\n",
+                        T, us_v3, us_t3, us_t3 / us_v3, us_qv, us_ig);
         }
     }
 

@@ -15,9 +15,11 @@
 #include "ai5-coop128.cuh"
 #include "magic2-v2.cuh"
 #include "aif25-mmq.cuh"
+#include "aif25v3.cuh"
 #include "aif-async-mmv.cuh"
 #include "aif-staged-gemm.cuh"
 #include "../ggml-aif25.h"
+#include "ggml-aif25v3.h"
 #include "../ggml-aif175.h"
 #include "rpb-knobs.h"
 #include "quantize.cuh"
@@ -2145,6 +2147,9 @@ bool ggml_cuda_mul_mat_ai4_dense_glu(ggml_backend_cuda_context & ctx, const ggml
         return false;
     }
     const ggml_type t = wg->type;
+    if (wu->type == t && ggml_is_aif25_v3(t)) {
+        return ggml_cuda_aif25_v3_dense_glu_try(ctx, gate, up, glu);
+    }
     if (wu->type != t || !ai4_is_type(t) || ai4_ref_only_type(t)) {
         return false;
     }
