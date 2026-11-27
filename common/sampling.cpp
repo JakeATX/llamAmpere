@@ -390,6 +390,15 @@ static bool common_sampler_output_enabled() {
     return enabled;
 }
 
+// fork HOSTCPU-2: LLAMA_BOOKKEEP_TIMING=1 counts candidate preparation (diagnostic; off = no clock reads)
+static bool common_sampler_bookkeep_timing() {
+    static const bool enabled = [] {
+        const char * e = getenv("LLAMA_BOOKKEEP_TIMING");
+        return e && atoi(e) != 0;
+    }();
+    return enabled;
+}
+
 struct common_sampler {
     common_params_sampling params;
 
@@ -414,6 +423,9 @@ struct common_sampler {
     }
 
     void set_logits(struct llama_context * ctx, int idx, const llama_sampler_output * output = nullptr) {
+        const bool timing = common_sampler_bookkeep_timing();
+        const auto prepare_timer = common_time_meas(prep_perf.prepare_us, !timing);
+        if (timing) { ++prep_perf.prepare_calls; }
         const float *       sampled_probs  = output ? output->probs      : llama_get_sampled_probs_ith     (ctx, idx);
         const float *       sampled_logits = output ? output->logits     : llama_get_sampled_logits_ith    (ctx, idx);
         const llama_token * sampled_ids    = output ? output->candidates : llama_get_sampled_candidates_ith(ctx, idx);
@@ -439,6 +451,8 @@ struct common_sampler {
             const auto * logits = output ? output->raw_logits : llama_get_logits_ith(ctx, idx);
             GGML_ASSERT(logits != nullptr);
             if (fused_top_k > 0 && fused_top_k < n_vocab && grmr == nullptr && rbudget == nullptr) {
+                const auto select_timer = common_time_meas(prep_perf.fused_topk_us, !timing);
+                if (timing) { ++prep_perf.fused_topk_calls; }
                 bool fused;
                 if (fused_topk_bias.empty()) {
                     common_sampler_topk_exact(logits, n_vocab, fused_top_k, cur);
@@ -467,6 +481,7 @@ struct common_sampler {
 
     // Status of the most recent sample, refreshed before the p/q acceptance check.
     bool sampled_backend = false;
+    common_sampler_prep_perf prep_perf;
 
 
     common_time_meas tm() {
@@ -914,6 +929,7 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
     result->fused_top_k = gsmpl->fused_top_k;
     result->fused_topk_bias = gsmpl->fused_topk_bias;
     result->sampled_backend = gsmpl->sampled_backend;
+    result->prep_perf = gsmpl->prep_perf;
     result->pq_seed    = gsmpl->pq_seed;
     result->pq_rng     = gsmpl->pq_rng;   // a restored clone must replay the same accept decisions
     result->pq_stats   = gsmpl->pq_stats;
@@ -949,6 +965,11 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
     dst->fused_top_k = src->fused_top_k;
     dst->fused_topk_bias = src->fused_topk_bias;
     dst->sampled_backend = src->sampled_backend;
+    dst->prep_perf = src->prep_perf;
+}
+
+common_sampler_prep_perf common_sampler_get_prep_perf(const common_sampler * gsmpl) {
+    return gsmpl ? gsmpl->prep_perf : common_sampler_prep_perf{};
 }
 
 void common_perf_print(const struct llama_context * ctx, const struct common_sampler * gsmpl) {

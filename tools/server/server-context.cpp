@@ -10,6 +10,7 @@
 #include "server-loop-guard.h"
 #include "server-warm-stagger.h"
 #include "server-par-sample.h"
+#include "server-bookkeep-clock.h"
 #include "server-common.h"
 #include "server-decision.h"
 #include "server-heat-gate.h"
@@ -1528,6 +1529,7 @@ struct server_slot {
     int64_t               spec_draft_us_pending = 0;
     std::vector<uint64_t> spec_draft_us_by_w;
     std::vector<uint64_t> spec_verify_us_by_w;
+    server_bookkeep_clock spec_clock; // fork HOSTCPU-2 (LLAMA_BOOKKEEP_TIMING=1)
     // LLAMA_SPEC_OTHER_SPLIT=1: splits "other" into the sampler call, the bookkeeping up to the accounting line,
     // and the rest (token emit, slot loop, next batch build); the sum of the first two is printed per round
     uint64_t              spec_sample_us = 0;
@@ -1618,6 +1620,7 @@ struct server_slot {
         spec_draft_us_pending = 0;
         spec_draft_us_by_w.clear();
         spec_verify_us_by_w.clear();
+        spec_clock = {};
         spec_sample_us = 0;
         spec_pre_us = 0;
         spec_sample_end_us = 0;
@@ -2126,6 +2129,37 @@ struct server_slot {
                 }
                 SLT_INF(*this,
                         " round cost by draft width = (%s)\n", per_width.c_str());
+                if (server_bookkeep_clock::enabled()) {
+                    uint64_t rounds_all = 0;
+                    for (size_t w = 0; w < spec_clock.by_width.size() && w < spec_rounds_by_w.size(); ++w) {
+                        const uint64_t r = spec_rounds_by_w[w];
+                        rounds_all += r;
+                        if (r == 0) {
+                            continue;
+                        }
+                        for (size_t c = 0; c < spec_clock.contexts.size(); ++c) {
+                            if (!spec_clock.contexts[c]) {
+                                continue;
+                            }
+                            const char * who = c == 0 ? "target" : "draft";
+                            SLT_INF(*this, " bookkeeping w%zu %s outside draft/verify: %s\n", w, who, spec_clock.context_summary(w, c, r).c_str());
+                            SLT_INF(*this, " bookkeeping detail w%zu %s outside draft/verify: %s\n", w, who, spec_clock.context_detail_summary(w, c, r).c_str());
+                        }
+                    }
+                    if (spec_clock.draft_shared) {
+                        SLT_INF(*this, "%s", " bookkeeping draft: no separate row (the drafter is not an MTP context, so its counters are in the target row)\n");
+                    }
+                    rounds_all = std::max<uint64_t>(rounds_all, 1);
+                    for (const auto & p : llama_perf_sampler_children(common_sampler_get(smpl.get()))) {
+                        SLT_INF(*this, " sampler detail %s: %" PRIu64 " calls, %.3f ms total, %.4f ms/round\n",
+                                p.name, p.calls, p.time_us / 1000.0, p.time_us / (1000.0 * rounds_all));
+                    }
+                    const auto prep = common_sampler_get_prep_perf(smpl.get());
+                    SLT_INF(*this, " sampler detail candidate-prepare(inclusive): %" PRIu64 " calls, %.3f ms total, %.4f ms/round\n",
+                            prep.prepare_calls, prep.prepare_us / 1000.0, prep.prepare_us / (1000.0 * rounds_all));
+                    SLT_INF(*this, " sampler detail fused-topk-select(nested): %" PRIu64 " calls, %.3f ms total, %.4f ms/round\n",
+                            prep.fused_topk_calls, prep.fused_topk_us / 1000.0, prep.fused_topk_us / (1000.0 * rounds_all));
+                }
                 static const bool other_split = getenv("LLAMA_SPEC_OTHER_SPLIT") != nullptr && strcmp(getenv("LLAMA_SPEC_OTHER_SPLIT"), "0") != 0;
                 uint64_t n_rounds = 0;
                 uint64_t us_round = 0, us_draft = 0, us_verify = 0;
@@ -8411,11 +8445,13 @@ private:
         if (!drafting.empty()) {
             // [#134 VOCABDEF] between rounds: the draft context follows the slots' bypass decisions
             draft_vocab_bypass_apply();
+            for (auto & s : slots) { s.spec_clock.exclude_begin(); }
             const int64_t t_draft_start = ggml_time_us();
             LLAMA_HOSTPROF_SCOPE("srv.draft");
             queue_tasks.yield_to_queue([&]() {
                 common_speculative_draft(spec.get());
             });
+            for (auto & s : slots) { s.spec_clock.exclude_end(); }
             const int64_t t_draft = ggml_time_us() - t_draft_start;
             for (server_slot * s : drafting) {
                 s->spec_draft_us_pending = t_draft;
@@ -9908,6 +9944,7 @@ private:
         bool spec_processed_early = false;
         bool spec_early_ok        = true;
         {
+            for (auto & s : slots) { s.spec_clock.exclude_begin(); }
             const int64_t t_decode_start = ggml_time_us();
             LLAMA_HOSTPROF_SCOPE("srv.verify");
             queue_tasks.yield_to_queue([&]() {
@@ -9974,6 +10011,7 @@ private:
                 }
             });
             t_decode_pass += ggml_time_us() - t_decode_start;
+            for (auto & s : slots) { s.spec_clock.exclude_end(); }
         }
         if (!prefill_cancel_ids.empty()) {
             llama_set_ubatch_abort_callback(ctx_tgt, nullptr, nullptr);
@@ -10501,6 +10539,7 @@ private:
                 fflush(rl);
             }
             slot.t_spec_round_last = t_now;
+            slot.spec_clock.start(slot.ctx_tgt, slot.ctx_dft);
 
             slot.stats.n_gen += 1;
             slot.draft_vocab_bypass_note(id, params_base.speculative.draft.vocab_bypass);
@@ -10797,6 +10836,7 @@ private:
                     slot.spec_committed_by_w[w] += (uint64_t) ids.size();
                     slot.spec_draft_us_by_w[w]  += (uint64_t) slot.spec_draft_us_pending;
                     slot.spec_verify_us_by_w[w] += (uint64_t) t_decode_pass;
+                    slot.spec_clock.finish(w);
                     if (slot.spec_sample_end_us > 0) {
                         slot.spec_pre_us += (uint64_t) (t_now - slot.spec_sample_end_us);
                     }
@@ -10816,6 +10856,7 @@ private:
                             slot.t_spec_round_last > 0 ? t_now - slot.t_spec_round_last : 0, (double) slot.prompt.tokens.pos_next());
                 }
                 slot.t_spec_round_last = t_now;
+                slot.spec_clock.start(slot.ctx_tgt, slot.ctx_dft);
                 slot.spec_draft_us_pending = 0;
             }
 

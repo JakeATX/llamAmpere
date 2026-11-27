@@ -10,6 +10,7 @@
 
 #include "../ggml/src/ggml-backend-moe-cache.h"
 #include "ggml.h"
+#include "ggml-backend-bookkeep.h"
 #include "llama-arch.h"
 #include "llama-batch.h"
 #include "llama-ext.h"
@@ -132,6 +133,85 @@ static std::atomic<uint64_t> g_pp_cache_copies{0};
 //
 
 static llama_kv_cache * llama_sj_kvarn_cache(llama_memory_i * memory);
+
+// fork HOSTCPU-2 (LLAMA_BOOKKEEP_TIMING=1, default off): diagnostics only. These process-wide buckets
+// aggregate default target and MTP contexts. Host times are inclusive and nested in server phases (and
+// release includes synchronize). Do not add them together or add them to native round "other" time.
+// Off: every bucket lookup returns null, no clock is read and no counter is touched.
+static const bool llama_bookkeep_timing_enabled = [] {
+    const char * e = std::getenv("LLAMA_BOOKKEEP_TIMING");
+    return e && std::atoi(e) != 0;
+}();
+
+struct llama_bookkeep_context_counters {
+    std::atomic<uint64_t> sync_calls{0};
+    std::atomic<uint64_t> sync_host_us{0};
+    std::atomic<uint64_t> copy_calls{0};
+    std::atomic<uint64_t> copy_bytes{0};
+    std::atomic<uint64_t> copy_host_us{0};
+    std::atomic<uint64_t> release_calls{0};
+    std::atomic<uint64_t> release_host_us{0};
+    std::atomic<uint64_t> memory_init_layout_host_us{0};
+    std::atomic<uint64_t> graph_prepare_host_us{0};
+    std::atomic<uint64_t> set_inputs_host_us{0};
+    std::atomic<uint64_t> peer_sync_host_us{0};
+    std::atomic<uint64_t> graph_submit_host_us{0};
+    std::atomic<uint64_t> graph_rebuild_calls{0};
+    std::atomic<uint64_t> graph_reuse_calls{0};
+    std::array<std::atomic<uint64_t>, 10> backend_submit{}; // ggml_backend_sched_bookkeep_perf deltas of graph_compute
+};
+
+static_assert(std::atomic<uint64_t>::is_always_lock_free, "bookkeeping counters must be lock-free");
+static llama_bookkeep_context_counters llama_bookkeep_context_totals[2];
+
+static llama_bookkeep_context_counters * llama_bookkeep_context_bucket(llama_context_type type) {
+    if (!llama_bookkeep_timing_enabled) {
+        return nullptr;
+    }
+    return &llama_bookkeep_context_totals[type == LLAMA_CONTEXT_TYPE_MTP ? 1 : 0];
+}
+
+struct llama_bookkeep_context_timer {
+    std::atomic<uint64_t> * calls;
+    std::atomic<uint64_t> * host_us;
+    const int64_t started;
+
+    llama_bookkeep_context_timer(std::atomic<uint64_t> * calls, std::atomic<uint64_t> * host_us) :
+        calls(calls), host_us(host_us), started(calls ? ggml_time_us() : 0) {}
+
+    ~llama_bookkeep_context_timer() {
+        if (calls) {
+            host_us->fetch_add(uint64_t(ggml_time_us() - started), std::memory_order_relaxed);
+            calls->fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+};
+
+// One active stage at a time; changing stages closes the old interval. Keeping this timer
+// outside build_graph lets retries remain in graph preparation without overlapping stages.
+struct llama_bookkeep_stage_timer {
+    std::atomic<uint64_t> * host_us;
+    int64_t started;
+
+    explicit llama_bookkeep_stage_timer(std::atomic<uint64_t> * host_us) :
+        host_us(host_us), started(host_us ? ggml_time_us() : 0) {}
+
+    void next(std::atomic<uint64_t> * next_host_us) {
+        if (host_us == next_host_us) {
+            return;
+        }
+        const int64_t now = ggml_time_us();
+        if (host_us) {
+            host_us->fetch_add(uint64_t(now - started), std::memory_order_relaxed);
+        }
+        host_us = next_host_us;
+        started = now;
+    }
+
+    ~llama_bookkeep_stage_timer() {
+        next(nullptr);
+    }
+};
 
 // fork UBDEFAULT: LLAMA_UB_KV_BOUND=1 sizes prompt reserves above the fit rows over the used cells of the main cache
 // plus the prompt guard instead of the whole cache (and memory_update re-reserves at the current ladder rows and
@@ -3587,6 +3667,9 @@ void llama_context::sched_reserve(bool suspend_prompt_cache) {
 }
 
 void llama_context::synchronize() {
+    auto * bookkeep_perf = llama_bookkeep_context_bucket(cparams.ctx_type);
+    const llama_bookkeep_context_timer bookkeep_timer(bookkeep_perf ? &bookkeep_perf->sync_calls : nullptr,
+                                                      bookkeep_perf ? &bookkeep_perf->sync_host_us : nullptr);
     if (d1) {
         d1->drain(); // [EXACTHEAD] async d1 rows: every reader and writer of the outputs synchronizes first
     }
@@ -4100,6 +4183,9 @@ float * llama_context::get_embeddings_nextn() {
 }
 
 bool llama_context::copy_embeddings_nextn(float * dst, int32_t first, int32_t count) {
+    auto * bookkeep_perf = llama_bookkeep_context_bucket(cparams.ctx_type);
+    const llama_bookkeep_context_timer bookkeep_timer(bookkeep_perf ? &bookkeep_perf->copy_calls : nullptr,
+                                                      bookkeep_perf ? &bookkeep_perf->copy_host_us : nullptr);
     const size_t width = model.hparams.n_embd_out();
     if (cparams.embeddings_nextn_masked || first < 0 || count < 0 || !width || !embd_nextn.data ||
             (count && !dst) || (size_t) first > embd_nextn.size / width ||
@@ -4128,6 +4214,9 @@ bool llama_context::copy_embeddings_nextn(float * dst, int32_t first, int32_t co
         } else {
             memcpy(dst, src, bytes);
         }
+        if (bookkeep_perf) {
+            bookkeep_perf->copy_bytes.fetch_add(bytes, std::memory_order_relaxed);
+        }
     }
     return true;
 }
@@ -4141,6 +4230,10 @@ bool llama_context::release_embeddings_nextn(int32_t first, int32_t count) {
         LLAMA_LOG_ERROR("%s: invalid unmasked output range\n", __func__);
         return false;
     }
+    // Count only the validated file-backed reclaim path, not disabled/invalid early returns.
+    auto * bookkeep_perf = llama_bookkeep_context_bucket(cparams.ctx_type);
+    const llama_bookkeep_context_timer bookkeep_timer(bookkeep_perf ? &bookkeep_perf->release_calls : nullptr,
+                                                      bookkeep_perf ? &bookkeep_perf->release_host_us : nullptr);
     synchronize();
     output_reorder();
     try {
@@ -6104,6 +6197,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch &     ubatch
                                                  llama_memory_context_i * mctx,
                                                  ggml_status &            ret) {
     LLAMA_HOSTPROF_SCOPE(model.arch == LLM_ARCH_DFLASH ? "dft.ubatch" : "tgt.ubatch");
+    auto * bookkeep_perf = llama_bookkeep_context_bucket(cparams.ctx_type);
+    llama_bookkeep_stage_timer bookkeep_stage(bookkeep_perf ? &bookkeep_perf->memory_init_layout_host_us : nullptr);
     // [B1] the layer-major prefill applied every ubatch up front and seeks between their saved views
     if (mctx && !b1_cur.active && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
@@ -6175,6 +6270,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch &     ubatch
     mtp_scratch_prepare(n_outputs == 0, mctx, &ubatch);
 
 build_graph:
+    bookkeep_stage.next(bookkeep_perf ? &bookkeep_perf->graph_prepare_host_us : nullptr);
     // fork ROUNDPREP: LLAMA_MTP_PLAN_SLOTS (default on, =0 off) gives the helper's two graph kinds their own scheduler plan.
     // Every site that makes the allocated graph stale sets gf_res_prev_active to null, so a null here drops both
     // slots; a slot is reused only when nothing was split into its plan since (serial) and the buffers are unchanged
@@ -6277,6 +6373,9 @@ build_graph:
         }
 
         n_reused++;
+        if (bookkeep_perf) {
+            bookkeep_perf->graph_reuse_calls.fetch_add(1, std::memory_order_relaxed);
+        }
         if (vg_slot > 0 && !(vg_logged_reuse & (1u << vg_slot))) {
             vg_logged_reuse |= 1u << vg_slot;
             vgraph_log_vram("first reuse", vg_slot);
@@ -6284,6 +6383,9 @@ build_graph:
         llama_hostprof::mark("ctx.graph_reused");
     } else {
         LLAMA_HOSTPROF_SCOPE("ctx.graph_build");
+        if (bookkeep_perf) {
+            bookkeep_perf->graph_rebuild_calls.fetch_add(1, std::memory_order_relaxed);
+        }
         gf_res_prev_active = nullptr;
         res->reset();
 
@@ -6391,6 +6493,7 @@ build_graph:
         }
     }
 
+    bookkeep_stage.next(bookkeep_perf ? &bookkeep_perf->set_inputs_host_us : nullptr);
     // set the input data for the input tensors
     {
         //const auto t_start_us = ggml_time_us();
@@ -6444,6 +6547,7 @@ build_graph:
         verify_prestage_run(res, ubatch);
     }
 
+    bookkeep_stage.next(bookkeep_perf ? &bookkeep_perf->peer_sync_host_us : nullptr);
     if (compute_is_shared() && compute_peer->sched) {
         // the peer's last graph may still be running on its own stream over the shared buffers
         ggml_backend_sched_synchronize(compute_peer->sched.get());
@@ -6453,6 +6557,29 @@ build_graph:
     // at most 8 tokens per sequence. A store into the session; nothing that is computed depends on it.
     ggml_backend_sched_moe_cache_set_decode_window(sched.get(), !cparams.embeddings && n_outputs == (int32_t) ubatch.n_tokens &&
             ubatch.n_tokens <= 8 * std::max<uint32_t>(1, cparams.n_seq_max));
+    bookkeep_stage.next(bookkeep_perf ? &bookkeep_perf->graph_submit_host_us : nullptr);
+    // fork HOSTCPU-2: LLAMA_BOOKKEEP_SPLIT_DUMP=1 prints the backend of every node of the first small MTP no-output
+    // graph once (diagnostic, read after allocation; no callback or extra device fence)
+    static const bool bookkeep_split_dump = [] {
+        const char * e = getenv("LLAMA_BOOKKEEP_SPLIT_DUMP");
+        return e && atoi(e) != 0;
+    }();
+    if (bookkeep_split_dump && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && n_outputs == 0 && ubatch.n_tokens <= 8) {
+        static std::atomic_flag dumped = ATOMIC_FLAG_INIT;
+        if (!dumped.test_and_set(std::memory_order_relaxed)) {
+            ggml_cgraph * dump_gf = res->get_gf();
+            fprintf(stderr, "BOOKKEEP_GRAPH nodes=%d tokens=%u outputs=%d\n", ggml_graph_n_nodes(dump_gf), ubatch.n_tokens, n_outputs);
+            for (int i = 0; i < ggml_graph_n_nodes(dump_gf); ++i) {
+                auto * node = ggml_graph_node(dump_gf, i);
+                if (node->op == GGML_OP_VIEW || node->op == GGML_OP_RESHAPE ||
+                        node->op == GGML_OP_PERMUTE || node->op == GGML_OP_TRANSPOSE) { continue; }
+                auto * backend = ggml_backend_sched_get_tensor_backend(sched.get(), node);
+                fprintf(stderr, "BOOKKEEP_GRAPH node=%d op=%s name=%s backend=%s shape=%lld,%lld,%lld,%lld\n",
+                        i, ggml_op_desc(node), node->name, backend ? ggml_backend_name(backend) : "none",
+                        (long long) node->ne[0], (long long) node->ne[1], (long long) node->ne[2], (long long) node->ne[3]);
+            }
+        }
+    }
     if (cparams.moe_skip_tail > 0 || cparams.moe_skip_mass) {
         // Lossy expert skipping only in one sequence's decode or verify window (every token an output, at most
         // 8 tokens); prompt processing and windows that mix requests stay exact. The scheduler only acts on a change.
@@ -6469,6 +6596,7 @@ build_graph:
         }
     }
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1, cpu_lite);
+    bookkeep_stage.next(nullptr);
     if (b1_cur.active) {
         b1_pp_submit_us += ggml_time_us() - pp_submit_t0;
     }
@@ -8844,6 +8972,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     mtp_scratch_prepare(n_outputs_all == 0);
     pp_dec.mark("sched_reserve");
 
+    auto * bookkeep_perf = llama_bookkeep_context_bucket(cparams.ctx_type);
+    llama_bookkeep_stage_timer bookkeep_memory(bookkeep_perf ? &bookkeep_perf->memory_init_layout_host_us : nullptr);
     bool did_optimize = false;
 
     // handle any pending shifts/copies
@@ -8907,6 +9037,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         break;
     }
 
+    bookkeep_memory.next(nullptr);
     pp_dec.mark("init_batch");
     // reserve output buffer
     if (output_reserve(n_outputs_all, n_tokens_all) < n_outputs_all) {
@@ -8985,6 +9116,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         // Eligibility and lending can fail after the memory context was prepared.
         // No views were applied on that path; rebuild them at the safe normal size.
         {
+            llama_bookkeep_stage_timer bookkeep_fallback(bookkeep_perf ? &bookkeep_perf->memory_init_layout_host_us : nullptr);
             mctx = memory->init_batch(*balloc, sched_reserve_tokens, embd_all);
         }
         if (!mctx || mctx->get_status() != LLAMA_MEMORY_STATUS_SUCCESS) {
@@ -11783,7 +11915,21 @@ ggml_status llama_context::graph_compute(ggml_cgraph * gf, bool batched, bool cp
     }
 
     LLAMA_HOSTPROF_SCOPE(model.arch == LLM_ARCH_DFLASH ? "dft.compute_submit" : "tgt.compute_submit");
+    auto * bookkeep_perf = llama_bookkeep_context_bucket(cparams.ctx_type);
+    const auto bookkeep_snapshot = [&]() -> std::array<uint64_t, 10> {
+        const auto p = ggml_backend_sched_get_bookkeep_perf(sched.get());
+        return { p.session_host_us, p.transition_host_us, p.input_copy_host_us,
+                 p.user_input_sync_host_us, p.cpu_compute_host_us, p.gpu_compute_host_us,
+                 p.other_compute_host_us, p.cpu_split_calls, p.gpu_split_calls, p.other_split_calls };
+    };
+    const auto bookkeep_before = bookkeep_perf ? bookkeep_snapshot() : std::array<uint64_t, 10>{};
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
+    if (bookkeep_perf) {
+        const auto after = bookkeep_snapshot();
+        for (size_t i = 0; i < after.size(); ++i) {
+            bookkeep_perf->backend_submit[i].fetch_add(after[i] - bookkeep_before[i], std::memory_order_relaxed);
+        }
+    }
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
     }
@@ -14631,6 +14777,32 @@ uint32_t llama_get_sampled_probs_count_ith(llama_context * ctx, int32_t i) {
     ctx->synchronize();
 
     return static_cast<uint32_t>(ctx->get_sampled_probs_count(i));
+}
+
+llama_bookkeep_context_perf llama_perf_bookkeep_context(const llama_context * ctx) {
+    llama_bookkeep_context_perf result;
+    auto * perf = ctx ? llama_bookkeep_context_bucket(ctx->get_cparams().ctx_type) : nullptr;
+    if (perf) {
+        result.bucket          = ctx->get_cparams().ctx_type == LLAMA_CONTEXT_TYPE_MTP ? 1 : 0;
+        result.sync_calls      = perf->sync_calls.load(std::memory_order_relaxed);
+        result.sync_host_us    = perf->sync_host_us.load(std::memory_order_relaxed);
+        result.copy_calls      = perf->copy_calls.load(std::memory_order_relaxed);
+        result.copy_bytes      = perf->copy_bytes.load(std::memory_order_relaxed);
+        result.copy_host_us    = perf->copy_host_us.load(std::memory_order_relaxed);
+        result.release_calls   = perf->release_calls.load(std::memory_order_relaxed);
+        result.release_host_us = perf->release_host_us.load(std::memory_order_relaxed);
+        result.memory_init_layout_host_us = perf->memory_init_layout_host_us.load(std::memory_order_relaxed);
+        result.graph_prepare_host_us      = perf->graph_prepare_host_us.load(std::memory_order_relaxed);
+        result.set_inputs_host_us         = perf->set_inputs_host_us.load(std::memory_order_relaxed);
+        result.peer_sync_host_us          = perf->peer_sync_host_us.load(std::memory_order_relaxed);
+        result.graph_submit_host_us       = perf->graph_submit_host_us.load(std::memory_order_relaxed);
+        result.graph_rebuild_calls        = perf->graph_rebuild_calls.load(std::memory_order_relaxed);
+        result.graph_reuse_calls          = perf->graph_reuse_calls.load(std::memory_order_relaxed);
+        for (size_t i = 0; i < perf->backend_submit.size(); ++i) {
+            result.backend_submit[i] = perf->backend_submit[i].load(std::memory_order_relaxed);
+        }
+    }
+    return result;
 }
 
 llama_sampler_output llama_get_sampler_output_ith(llama_context * ctx, int32_t idx) {

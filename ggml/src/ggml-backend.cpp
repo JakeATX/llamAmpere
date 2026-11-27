@@ -13,6 +13,7 @@
 #include "ggml-alloc.h"
 #include "ggml-impl.h"
 #include "ggml-backend-moe-cache.h"
+#include "ggml-backend-bookkeep.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1674,6 +1675,26 @@ struct ggml_backend_sched {
     int n_prefetched;
     int prefetch_split;     // the split that reads the prefetched inputs
     int prefetch_backend_id; // the backend that copies them
+
+    // fork HOSTCPU-2 (LLAMA_BOOKKEEP_TIMING=1): calloc zeroes it; execution and snapshots are externally serialized
+    struct ggml_backend_sched_bookkeep_perf bookkeep;
+};
+
+static bool ggml_backend_bookkeep_enabled() {
+    static const bool enabled = [] {
+        const char * value = getenv("LLAMA_BOOKKEEP_TIMING");
+        return value && atoi(value) != 0;
+    }();
+    return enabled;
+}
+
+struct ggml_backend_bookkeep_timer {
+    uint64_t * total;
+    int64_t start;
+    explicit ggml_backend_bookkeep_timer(uint64_t * total) : total(total), start(total ? ggml_time_us() : 0) {}
+    ~ggml_backend_bookkeep_timer() {
+        if (total) { *total += uint64_t(ggml_time_us() - start); }
+    }
 };
 
 // fork ROUNDPREP: everything ggml_backend_sched_split_graph and alloc_splits write for one graph. Two plans let a caller
@@ -3400,6 +3421,8 @@ static void ggml_sched_upload_flush(ggml_backend_t backend) {
 }
 
 static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, struct ggml_tensor * input) {
+    auto * perf = ggml_backend_bookkeep_enabled() ? &sched->bookkeep : nullptr;
+    const ggml_backend_bookkeep_timer copy_timer(perf ? &perf->input_copy_host_us : nullptr);
     const int split_backend_id = split->backend_id;
     ggml_backend_t split_backend = sched->backends[split_backend_id];
     ggml_backend_t input_backend = ggml_backend_sched_get_tensor_backend(sched, input);
@@ -3444,10 +3467,13 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
 
     if (input->flags & GGML_TENSOR_FLAG_INPUT) {
         // inputs from the user must be copied immediately to prevent the user overwriting the data before the copy is done
-        if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
-            ggml_backend_event_synchronize(sched->events[split_backend_id][sched->cur_copy]);
-        } else {
-            ggml_backend_synchronize(split_backend);
+        {
+            const ggml_backend_bookkeep_timer sync_timer(perf ? &perf->user_input_sync_host_us : nullptr);
+            if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
+                ggml_backend_event_synchronize(sched->events[split_backend_id][sched->cur_copy]);
+            } else {
+                ggml_backend_synchronize(split_backend);
+            }
         }
         ggml_backend_tensor_copy(input, input_cpy);
         return;
@@ -3550,19 +3576,23 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
     GGML_ASSERT(sched);
     struct ggml_backend_sched_split * splits = sched->splits;
     auto * cache = sched->moe_cache_donor ? sched->moe_cache_donor : sched;
+    auto * perf = ggml_backend_bookkeep_enabled() ? &sched->bookkeep : nullptr;
 
     struct moe_cache_scope {
         void * session;
         void (*leave)(void *);
         ggml_moe_cache_api previous_active;
         ggml_moe_expert_keep_policy previous_keep;
+        ggml_backend_sched_bookkeep_perf * perf;
 
         explicit moe_cache_scope(void * session, void (*enter)(void *),
                                  void (*leave_fn)(void *),
                                  const ggml_moe_cache_api & active_api,
-                                 const ggml_moe_expert_keep_policy & keep)
+                                 const ggml_moe_expert_keep_policy & keep,
+                                 ggml_backend_sched_bookkeep_perf * perf)
             : session(session), leave(leave_fn), previous_active(t_moe_cache_active),
-              previous_keep(t_moe_expert_keep) {
+              previous_keep(t_moe_expert_keep), perf(perf) {
+            const ggml_backend_bookkeep_timer timer(perf ? &perf->session_host_us : nullptr);
             t_moe_cache_active = active_api;
             t_moe_expert_keep = keep;
             if (enter && leave) {
@@ -3573,6 +3603,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         }
 
         ~moe_cache_scope() {
+            const ggml_backend_bookkeep_timer timer(perf ? &perf->session_host_us : nullptr);
             t_moe_cache_active = previous_active;
             t_moe_expert_keep = previous_keep;
             if (leave) {
@@ -3583,7 +3614,8 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                   cache->moe_cache_api.session_enter,
                   cache->moe_cache_api.session_leave,
                   cache->moe_cache_api,
-                  ggml_moe_expert_keep_policy{sched->moe_keep_default, sched->moe_keep_layer, sched->moe_keep_n_layer});
+                  ggml_moe_expert_keep_policy{sched->moe_keep_default, sched->moe_keep_layer, sched->moe_keep_n_layer},
+                  perf);
 
     if (sched->moe_cache_device_graph) {
         for (int i = 0; i < sched->n_splits; ++i) {
@@ -3616,6 +3648,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         // ensure the previous split's async work has completed before we start
         // this split, the allocator may have reused buffer regions across splits
         if (split->n_inputs == 0 && prev_backend_id >= 0 && prev_backend_id != split_backend_id) {
+            const ggml_backend_bookkeep_timer timer(perf ? &perf->transition_host_us : nullptr);
             if (sched->events[prev_backend_id][sched->cur_copy] != NULL) {
                 ggml_backend_event_synchronize(sched->events[prev_backend_id][sched->cur_copy]);
             } else {
@@ -3654,6 +3687,21 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         }
 
         {
+            uint64_t * compute_us = nullptr;
+            if (perf) {
+                const auto device_type = ggml_backend_dev_type(ggml_backend_get_device(split_backend));
+                if (device_type == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                    compute_us = &perf->cpu_compute_host_us;
+                    ++perf->cpu_split_calls;
+                } else if (device_type == GGML_BACKEND_DEVICE_TYPE_GPU || device_type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+                    compute_us = &perf->gpu_compute_host_us;
+                    ++perf->gpu_split_calls;
+                } else {
+                    compute_us = &perf->other_compute_host_us;
+                    ++perf->other_split_calls;
+                }
+            }
+            const ggml_backend_bookkeep_timer compute_timer(compute_us);
             if (!sched->callback_eval) {
                 enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
                 if (ec != GGML_STATUS_SUCCESS) {
@@ -4186,6 +4234,11 @@ enum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sch
     }
 
     return ggml_backend_sched_compute_splits(sched);
+}
+
+struct ggml_backend_sched_bookkeep_perf ggml_backend_sched_get_bookkeep_perf(ggml_backend_sched_t sched) {
+    GGML_ASSERT(sched);
+    return sched->bookkeep;
 }
 
 void ggml_backend_sched_synchronize(ggml_backend_sched_t sched) {
