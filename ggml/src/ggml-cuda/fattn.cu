@@ -5194,6 +5194,12 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         if (ggml_cuda_flash_attn_ext_sj_kvarn_inksj_prefill(ctx, dst)) {
             return;
         }
+        // [WSTABLEFIX] GGML_CUDA_WSTABLE bit 16 (off by default): width-stable far attention before the 9..64-row
+        // branches below and before the separate-pass rotation split, so a fused-rotation node (INKKV v2 far node, with
+        // its LSE output) runs as the <= 8-row decode launches a narrow verify runs; returns false at once with the flag off
+        if (ggml_cuda_wstable_farattn_try(ctx, dst, ggml_cuda_fattn_sj_kvarn_rot_in_kernel)) {
+            return;
+        }
         if (ggml_cuda_fattn_sj_kvarn_rot(dst) && !ggml_cuda_fattn_sj_kvarn_rot_in_kernel(ctx, dst)) {
             // separate passes around this same dispatch, on a copy of the node without the flag
             ggml_cuda_flash_attn_ext_sj_kvarn_rot_unfused(ctx, dst, ggml_cuda_flash_attn_ext);
@@ -5229,9 +5235,6 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         }
         if (ggml_cuda_flash_attn_ext_sj_kvarn_w8_supported(dst)) {
             ggml_cuda_flash_attn_ext_sj_kvarn_w8(ctx, dst);
-            return;
-        }
-        if (ggml_cuda_wstable_farattn_try(ctx, dst)) {
             return;
         }
         if (ggml_cuda_fattn_sj_kvarn_rowsplit(dst)) {
