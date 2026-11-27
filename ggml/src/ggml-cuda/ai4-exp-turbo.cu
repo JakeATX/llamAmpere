@@ -47,6 +47,22 @@ static int turbo_max_n() {
     return v;
 }
 
+// [MOEGROUP] GGML_CUDA_AI4_EXP_TURBO_GROUP_SMALL=1 (default 0 = off): verify widths 2..8 with n_pairs <= 64 take the grouped
+// path (one block per touched expert and token tile: each touched expert's weights are read once per visit for all its
+// rows) instead of exp_turbo_direct_s8 (one block per (row, expert) pair: an expert routed by r rows is read r times).
+// Same int8 products; the float sum over the split-K warps may be ordered differently (rounding only, KLD gate). The
+// gate's MOE_DISTINCT stage (GGML_CUDA_MOE_DISTINCT_STATS) says how many reads this saves at each width.
+static bool turbo_group_small() {
+    static const bool v = [] {
+        const bool on = env_int("GGML_CUDA_AI4_EXP_TURBO_GROUP_SMALL", 0) != 0;
+        if (on) {
+            GGML_LOG_INFO("%s: [MOEGROUP] verify widths 2..8 use the grouped expert kernel (one read per touched expert)\n", __func__);
+        }
+        return on;
+    }();
+    return v;
+}
+
 static bool turbo_idcache_enabled() {
     static const bool v = env_int("GGML_CUDA_AI4_EXP_TURBO_IDCACHE", 1) != 0;
     return v;
@@ -767,7 +783,7 @@ bool ggml_cuda_ai4_exp_turbo_try(
     const int64_t n_pairs = (int64_t) n_used * n_tok;
 
     // Regime 1: M = 2..8 AND n_pairs <= 64 -> ZERO ids_helper direct-grouped Split-K!
-    if (n_tok <= 8 && n_pairs <= 64) {
+    if (n_tok <= 8 && n_pairs <= 64 && !ai4_exp_turbo::turbo_group_small()) {
         ai4k::idmap idm{};
         idm.nb02            = src0->nb[2];
         idm.direct_ids      = (const char *) ids->data;

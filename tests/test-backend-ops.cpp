@@ -10870,6 +10870,245 @@ struct test_moe_onechain_fill : public test_case {
     }
 };
 
+// [HEADTOPK] Fused LM-head Q8_0 matmul + optional softcap + optional vocab trim + per-sequence top-K + value gather.
+// Mode 0 (unset/0) and mode 1 (diagnostic report only) must keep the unfused path (forbidden_fusion = "head_topk").
+// Mode 2 (GGML_CUDA_HEADTOPK=2) fuses all valid cases (required_fusion = "head_topk") and declines negative guard cases.
+struct test_head_topk_fused : public test_case {
+    enum neg_kind {
+        NEG_NONE         = 0,
+        NEG_L_OUTPUT     = 1,
+        NEG_EXTRA_READER = 2,
+    };
+
+    const int64_t m;
+    const int64_t n_cols;
+    const int64_t k_dim;
+    const int64_t n_rows;
+    const float   softcap;
+    const bool    use_view;
+    const int     view_row;
+    const std::vector<std::vector<int32_t>> seq_rows;
+    const std::vector<int>                  seq_k;
+    const neg_kind                          neg;
+    const int                               n_replays;
+
+    std::vector<ggml_tensor *> verify_nodes;
+    int                        init_round = 0;
+
+    test_head_topk_fused(
+            int64_t m, int64_t n_cols, int64_t k_dim, int64_t n_rows, float softcap,
+            bool use_view, int view_row,
+            std::vector<std::vector<int32_t>> seq_rows, std::vector<int> seq_k,
+            neg_kind neg = NEG_NONE, int n_replays = 1)
+        : m(m), n_cols(n_cols), k_dim(k_dim), n_rows(n_rows), softcap(softcap),
+          use_view(use_view), view_row(view_row),
+          seq_rows(std::move(seq_rows)), seq_k(std::move(seq_k)),
+          neg(neg), n_replays(n_replays) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "HEAD_TOPK_FUSED";
+    }
+
+    std::string vars() override {
+        const int n_seqs = use_view ? 1 : (int) seq_rows.size();
+        const int k0     = seq_k.empty() ? 0 : seq_k[0];
+        return VARS_TO_STR7(m, n_cols, k_dim, n_rows, softcap, n_seqs, k0) +
+               (use_view ? ",view=" + std::to_string(view_row) : "") +
+               (neg == NEG_L_OUTPUT ? ",neg=output" : neg == NEG_EXTRA_READER ? ",neg=argmax" : "");
+    }
+
+    bool use_weight_context() override { return true; }
+    bool run_whole_graph() override { return true; }
+    int  graph_replays() override { return n_replays; }
+    size_t max_tensors() override { return 256; }
+    double max_nmse_err() override { return 5e-4; }
+    bool deterministic(ggml_backend_t backend) override {
+        GGML_UNUSED(backend);
+        return true;
+    }
+
+    std::vector<ggml_tensor *> fusion_test_nodes() override {
+        return verify_nodes;
+    }
+
+    static int env_head_topk_mode() {
+        const char * e = getenv("GGML_CUDA_HEADTOPK");
+        return e != nullptr ? atoi(e) : 0;
+    }
+
+    const char * required_fusion() override {
+        if (neg != NEG_NONE) {
+            return nullptr;
+        }
+        return env_head_topk_mode() == 2 ? "head_topk" : nullptr;
+    }
+
+    const char * forbidden_fusion() override {
+        if (neg != NEG_NONE) {
+            return "head_topk";
+        }
+        return env_head_topk_mode() == 2 ? nullptr : "head_topk";
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        return build_graph(ctx, ctx);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        verify_nodes.clear();
+        ggml_context * ctx_w = ctx_weights ? ctx_weights : ctx;
+
+        ggml_tensor * w = ggml_new_tensor_2d(ctx_w, GGML_TYPE_Q8_0, k_dim, m);
+        ggml_set_name(w, "w_head");
+        ggml_tensor * h = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k_dim, n_rows);
+        ggml_set_name(h, "h_in");
+
+        ggml_tensor * l = ggml_mul_mat(ctx, w, h);
+        if (softcap > 0.0f) {
+            l = ggml_scale(ctx, l, 1.0f / softcap);
+            l = ggml_tanh(ctx, l);
+            l = ggml_scale(ctx, l, softcap);
+        }
+        if (n_cols < m) {
+            l = ggml_view_2d(ctx, l, n_cols, n_rows, l->nb[1], 0);
+            l = ggml_cont(ctx, l);
+        }
+        if (neg == NEG_L_OUTPUT) {
+            ggml_set_output(l);
+        }
+
+        if (use_view) {
+            const int k0 = seq_k[0];
+            ggml_tensor * rv = ggml_view_1d(ctx, l, n_cols, (size_t) view_row * l->nb[1]);
+            ggml_tensor * r2 = ggml_reshape_2d(ctx, rv, n_cols, 1);
+            ggml_tensor * tk = ggml_top_k(ctx, r2, k0);
+            ggml_tensor * r3 = ggml_reshape_3d(ctx, r2, 1, n_cols, 1);
+            ggml_tensor * vr = ggml_get_rows(ctx, r3, tk);
+            ggml_tensor * vs = ggml_reshape_2d(ctx, vr, k0, 1);
+            ggml_build_forward_expand(gf, tk);
+            ggml_build_forward_expand(gf, vs);
+            verify_nodes.push_back(tk);
+            verify_nodes.push_back(vs);
+        } else {
+            for (size_t s = 0; s < seq_rows.size(); ++s) {
+                const int64_t nr_s = (int64_t) seq_rows[s].size();
+                const int     k_s  = seq_k[s];
+                ggml_tensor * rows_t = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, nr_s);
+                ggml_format_name(rows_t, "rows_%zu", s);
+                ggml_tensor * rs = ggml_get_rows(ctx, l, rows_t);
+                ggml_tensor * r2 = ggml_reshape_2d(ctx, rs, n_cols, nr_s);
+                ggml_tensor * tk = ggml_top_k(ctx, r2, k_s);
+                ggml_tensor * r3 = ggml_reshape_3d(ctx, r2, 1, n_cols, nr_s);
+                ggml_tensor * vr = ggml_get_rows(ctx, r3, tk);
+                ggml_tensor * vs = ggml_reshape_2d(ctx, vr, k_s, nr_s);
+                ggml_build_forward_expand(gf, tk);
+                ggml_build_forward_expand(gf, vs);
+                verify_nodes.push_back(tk);
+                verify_nodes.push_back(vs);
+            }
+        }
+
+        if (neg == NEG_EXTRA_READER) {
+            ggml_tensor * am = ggml_argmax(ctx, l);
+            ggml_build_forward_expand(gf, am);
+        }
+
+        return verify_nodes.back();
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        int k_max = 1;
+        for (int k : seq_k) {
+            k_max = std::max(k_max, k);
+        }
+
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE) {
+                continue;
+            }
+            if (strcmp(t->name, "w_head") == 0) {
+                const size_t tsz      = ggml_type_size(GGML_TYPE_Q8_0);
+                const int    bsz      = (int) ggml_blck_size(GGML_TYPE_Q8_0);
+                const size_t row_size = ggml_row_size(GGML_TYPE_Q8_0, k_dim);
+                const size_t nblk     = (size_t) (k_dim / bsz);
+                std::vector<uint8_t> raw((size_t) m * row_size);
+                const ggml_fp16_t d_bg  = ggml_fp32_to_fp16(0.0005f);
+                const ggml_fp16_t d_sig = ggml_fp32_to_fp16(0.025f);
+
+                uint32_t st = 0x71a3c91du ^ (uint32_t) (m * 31 + k_dim);
+                auto next_u32 = [&]() -> uint32_t {
+                    st ^= st << 13; st ^= st >> 17; st ^= st << 5;
+                    return st;
+                };
+                for (int64_t r = 0; r < m; ++r) {
+                    uint8_t * rp = raw.data() + (size_t) r * row_size;
+                    for (size_t b = 0; b < nblk; ++b) {
+                        uint8_t * bp = rp + b * tsz;
+                        std::memcpy(bp, &d_bg, sizeof(d_bg));
+                        int8_t * qs = (int8_t *) (bp + sizeof(d_bg));
+                        uint32_t wv = next_u32();
+                        for (int q4 = 0; q4 < 8; ++q4) {
+                            wv = wv * 1664525u + 1013904223u;
+                            qs[q4 * 4 + 0] = (int8_t) ((int) ((wv >>  0) & 63u) - 32);
+                            qs[q4 * 4 + 1] = (int8_t) ((int) ((wv >>  8) & 63u) - 32);
+                            qs[q4 * 4 + 2] = (int8_t) ((int) ((wv >> 16) & 63u) - 32);
+                            qs[q4 * 4 + 3] = (int8_t) ((int) ((wv >> 24) & 63u) - 32);
+                        }
+                    }
+                }
+
+                // Plant well-separated top-K winners per row across tiles so GPU and CPU select identical indices.
+                const int64_t stride = std::max<int64_t>(1, (n_cols - 1) / std::max<int64_t>(1, n_rows * (int64_t) k_max + 1));
+                for (int64_t r = 0; r < n_rows; ++r) {
+                    const size_t blk = (size_t) ((r * 8) / bsz);
+                    const int    off = (int) ((r * 8) % bsz);
+                    for (int k = 0; k < k_max; ++k) {
+                        int64_t col = ((r * (int64_t) k_max + k) * stride + 13) % n_cols;
+                        if (k == k_max - 1 && r == n_rows - 1) {
+                            col = n_cols - 1; // also exercise the final column of the last partial tile
+                        }
+                        uint8_t * bp = raw.data() + (size_t) col * row_size + blk * tsz;
+                        std::memcpy(bp, &d_sig, sizeof(d_sig));
+                        int8_t * qs = (int8_t *) (bp + sizeof(d_sig));
+                        std::memset(qs, 0, (size_t) bsz);
+                        const int8_t val = (int8_t) (127 - k);
+                        for (int j = 0; j < 8; ++j) {
+                            qs[off + j] = val;
+                        }
+                    }
+                }
+                ggml_backend_tensor_set(t, raw.data(), 0, raw.size());
+            } else if (strcmp(t->name, "h_in") == 0) {
+                std::mt19937 rng(20261125u + (uint32_t) init_round * 977u + (uint32_t) n_rows * 13u);
+                std::uniform_real_distribution<float> dist(-0.04f, 0.04f);
+                std::vector<float> hx((size_t) n_rows * (size_t) k_dim);
+                const float sig_amp = 1.0f + 0.04f * (float) (init_round & 3);
+                for (int64_t r = 0; r < n_rows; ++r) {
+                    float * rp = hx.data() + (size_t) r * (size_t) k_dim;
+                    for (int64_t j = 0; j < k_dim; ++j) {
+                        rp[j] = dist(rng);
+                    }
+                    // Zero the signal slots of other rows and set this row's own 8-element slot to sig_amp.
+                    for (int64_t rr = 0; rr < n_rows; ++rr) {
+                        for (int j = 0; j < 8; ++j) {
+                            rp[rr * 8 + j] = (rr == r) ? sig_amp : 0.0f;
+                        }
+                    }
+                }
+                ++init_round;
+                ggml_backend_tensor_set(t, hx.data(), 0, hx.size() * sizeof(float));
+            } else if (strncmp(t->name, "rows_", 5) == 0) {
+                const size_t s = (size_t) atoi(t->name + 5);
+                GGML_ASSERT(s < seq_rows.size());
+                ggml_backend_tensor_set(t, seq_rows[s].data(), 0, seq_rows[s].size() * sizeof(int32_t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 struct test_mul_mat_id_ai4 : public test_mul_mat_id {
     const bool dup;
     const bool initialize_all;
@@ -28662,6 +28901,36 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // [HEADTOPK] Fused LM-head Q8_0 + softcap + vocab trim + per-row top-K + sequence scatter (GGML_CUDA_HEADTOPK=2).
+    // Covers Regime A (q8a16: T=1,3), Regime B (nk_head_grid_dp4a: T=4,5,8 incl. K%256==128 tail4),
+    // Regime C (MMQ MMA: T=9,16,20,32 incl. fallback=false/true), VIEW & multi-seq GET_ROWS scatter,
+    // softcap c=30 and c=0, vocab trim, CUDA graph replay, and negative non-fusable guards.
+    {
+        using ht = test_head_topk_fused;
+        // Regime A (q8a16): T=1 single-row VIEW (with replay) and T=3 multi-seq GET_ROWS
+        test_cases.emplace_back(new ht(20496, 20485, 256, 1, 30.0f, true,  0, {}, { 20 }, ht::NEG_NONE, 3));
+        test_cases.emplace_back(new ht(20496, 20496, 256, 3,  0.0f, false, 0, { { 2, 0 }, { 1 } }, { 20, 8 }));
+        test_cases.emplace_back(new ht(20496, 20485, 256, 3, 30.0f, true,  2, {}, { 64 }));
+        // Regime B (nk_head_grid_dp4a): T=4,5,8, K%256==0 and K%256==128 (tail4), c=30 and c=0
+        test_cases.emplace_back(new ht(20496, 20485, 256, 4, 30.0f, false, 0, { { 3, 1 }, { 0, 2 } }, { 20, 12 }));
+        test_cases.emplace_back(new ht(20496, 20485, 256, 5, 30.0f, false, 0, { { 4, 2, 0, 3, 1 } }, { 20 }, ht::NEG_NONE, 3));
+        test_cases.emplace_back(new ht(20496, 20485, 640, 5, 30.0f, false, 0, { { 0, 4, 1 }, { 3, 2 } }, { 20, 16 }));
+        test_cases.emplace_back(new ht(20496, 20496, 640, 8,  0.0f, false, 0, { { 7, 5, 3, 1 }, { 6, 4, 2, 0 } }, { 64, 20 }));
+        // Regime C (MMQ MMA): T=9,16,20,32 (M=131072 fallback=false and M=131136 fallback=true + trim)
+        test_cases.emplace_back(new ht(131072, 131072, 256,  9, 30.0f, false, 0, { { 8, 6, 4, 2, 0 }, { 7, 5, 3, 1 } }, { 20, 16 }));
+        test_cases.emplace_back(new ht(131136, 131100, 256, 16,  0.0f, false, 0, { { 0, 1, 2, 3, 4, 5, 6, 7 }, { 15, 14, 13, 12, 11, 10, 9, 8 } }, { 20, 20 }));
+        test_cases.emplace_back(new ht(131136, 131100, 256, 20, 30.0f, false, 0,
+            { { 0, 1, 2, 3, 4 }, { 9, 8, 7, 6, 5 }, { 10, 12, 14, 11, 13 }, { 19, 15, 18, 16, 17 } },
+            { 20, 20, 12, 20 }, ht::NEG_NONE, 3));
+        test_cases.emplace_back(new ht(131072, 131000, 256, 32, 30.0f, false, 0,
+            { { 0, 2, 4, 6, 8, 10, 12, 14 }, { 1, 3, 5, 7, 9, 11, 13, 15 },
+              { 31, 29, 27, 25, 23, 21, 19, 17 }, { 30, 28, 26, 24, 22, 20, 18, 16 } },
+            { 64, 20, 32, 16 }));
+        // Negative guard cases: L marked as graph output, or extra ARGMAX consumer of L (must refuse fusion)
+        test_cases.emplace_back(new ht(20496, 20485, 256, 5, 30.0f, false, 0, { { 0, 1, 2, 3, 4 } }, { 20 }, ht::NEG_L_OUTPUT));
+        test_cases.emplace_back(new ht(20496, 20485, 256, 5, 30.0f, false, 0, { { 0, 1, 2, 3, 4 } }, { 20 }, ht::NEG_EXTRA_READER));
+    }
+
     return test_cases;
 }
 #ifdef _MSC_VER
@@ -33298,6 +33567,546 @@ static int run_sjkvarn_ms_guards_check() {
     return fails ? 1 : 0;
 }
 
+// GGML_TEST_HEAD_TOPK_FUSED=1: bit-exact verification + CPU topk_split_key reference + full graph scatter +
+// cross-split guard + CUDA graph replay + optional ABBA perf for head_topk_fused (GGML_CUDA_HEADTOPK=2).
+static int run_head_topk_fused_check() {
+    ggml_backend_load_all();
+    ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+    if (!dev) {
+        fprintf(stderr, "head_topk_fused: no GPU backend\n");
+        return 1;
+    }
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+    typedef bool (*head_topk_run_t)(ggml_backend_t, const ggml_tensor *, const ggml_tensor *,
+            float, float, int, int, ggml_tensor *, ggml_tensor *);
+    typedef int64_t (*fusion_count_t)(ggml_backend_t, const char *);
+    auto run_fused = (head_topk_run_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_head_topk_run");
+    auto count_fn  = (fusion_count_t)  ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_fusion_count");
+    if (!run_fused || !count_fn) {
+        fprintf(stderr, "head_topk_fused: CUDA proc addresses not available\n");
+        return 1;
+    }
+
+    ggml_backend_t be = ggml_backend_dev_init(dev, nullptr);
+    if (!be) {
+        fprintf(stderr, "head_topk_fused: failed to init GPU backend\n");
+        return 1;
+    }
+
+    const char * env_ht = getenv("GGML_CUDA_HEADTOPK");
+    const int    ht_mode = env_ht ? atoi(env_ht) : 0;
+    const char * env_noperf = getenv("GGML_TEST_HEAD_TOPK_NO_PERF");
+    const bool   do_perf = !(env_noperf && atoi(env_noperf) != 0);
+    printf("head_topk_fused: GGML_CUDA_HEADTOPK=%d\n", ht_mode);
+
+    auto host_topk_key = [](float v, int col, int ncols) -> uint64_t {
+        uint32_t b = 0;
+        std::memcpy(&b, &v, sizeof(b));
+        b = b == 0x80000000u ? 0u : b;
+        b = (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+        return ((uint64_t) b << 32) | (uint32_t) (ncols - 1 - col);
+    };
+
+    auto host_topk_ref = [&](const float * logits, int n_cols, int n_rows, int k,
+                             std::vector<int32_t> & out_ids, std::vector<float> & out_vals) {
+        out_ids.resize((size_t) n_rows * k);
+        out_vals.resize((size_t) n_rows * k);
+        std::vector<uint64_t> keys((size_t) n_cols);
+        for (int r = 0; r < n_rows; ++r) {
+            const float * row = logits + (size_t) r * n_cols;
+            for (int c = 0; c < n_cols; ++c) {
+                keys[(size_t) c] = host_topk_key(row[c], c, n_cols);
+            }
+            std::partial_sort(keys.begin(), keys.begin() + k, keys.end(),
+                              [](uint64_t a, uint64_t b) { return a > b; });
+            for (int i = 0; i < k; ++i) {
+                const int col = n_cols - 1 - (int) (uint32_t) keys[(size_t) i];
+                out_ids[(size_t) r * k + i]  = col;
+                out_vals[(size_t) r * k + i] = row[col];
+            }
+        }
+    };
+
+    const size_t tsz = ggml_type_size(GGML_TYPE_Q8_0);
+    const int    bsz = (int) ggml_blck_size(GGML_TYPE_Q8_0);
+    const auto to_float = ggml_get_type_traits(GGML_TYPE_Q8_0)->to_float;
+    int fails = 0;
+
+    // 1. Direct bit-exact check across all 3 regimes (q8a16, nk_head_grid_dp4a + tail4, MMQ MMA fallback=false/true)
+    struct direct_case {
+        const char * name;
+        int64_t M;
+        int64_t n_cols;
+        int64_t K_dim;
+        int     T;
+        int     k_top;
+        float   softcap;
+        bool    check_cpu;
+    };
+    const std::vector<direct_case> cases = {
+        { "q8a16_T1_c30",       20496,  20485, 2304,  1, 20, 30.0f, true  },
+        { "q8a16_T2_c0",        20496,  20496, 2304,  2, 64,  0.0f, false },
+        { "q8a16_T3_c30",       20496,  20485, 2304,  3, 20, 30.0f, true  },
+        { "nk_grid_T4_c30",     20496,  20485, 2304,  4, 20, 30.0f, true  },
+        { "nk_grid_T5_c30",     20496,  20485, 2304,  5, 20, 30.0f, true  },
+        { "nk_grid_T6_c0",      20496,  20496, 2304,  6, 64,  0.0f, false },
+        { "nk_grid_T8_c30",     20496,  20485, 2304,  8, 20, 30.0f, false },
+        { "nk_tail4_T5_c30",    20496,  20485,  640,  5, 20, 30.0f, true  },
+        { "nk_tail4_T8_c0",     20496,  20496,  640,  8, 64,  0.0f, false },
+        { "mmq_J16_nofb_T9",   131072, 131072,  512,  9, 20, 30.0f, false },
+        { "mmq_J16_fb_T16",    131136, 131100,  512, 16, 64,  0.0f, false },
+        { "mmq_J24_nofb_T20",  131072, 131000,  512, 20, 20, 30.0f, false },
+        { "mmq_J32_fb_T20_ink",201024, 201016, 2304, 20, 20, 30.0f, false },
+        { "mmq_J32_nofb_T32",  131072, 131000,  512, 32, 64, 30.0f, false },
+    };
+
+    for (size_t ci = 0; ci < cases.size(); ++ci) {
+        const direct_case & dc = cases[ci];
+        const size_t row_bytes = ggml_row_size(GGML_TYPE_Q8_0, dc.K_dim);
+        const size_t nblk_row  = (size_t) (dc.K_dim / bsz);
+
+        ggml_init_params ip_w = { 8 * ggml_tensor_overhead(), nullptr, true };
+        ggml_context * ctx_w  = ggml_init(ip_w);
+        ggml_tensor  * t_w    = ggml_new_tensor_2d(ctx_w, GGML_TYPE_Q8_0, dc.K_dim, dc.M);
+        ggml_backend_buffer_t buf_w = ggml_backend_alloc_ctx_tensors(ctx_w, be);
+        ggml_backend_buffer_set_usage(buf_w, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+        ggml_init_params ip = { 64 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+        ggml_context * ctx  = ggml_init(ip);
+        ggml_tensor * t_h   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, dc.K_dim, dc.T);
+        ggml_tensor * ids_f = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, dc.k_top, dc.T);
+        ggml_tensor * val_f = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, dc.k_top, dc.T);
+
+        // Unfused reference graph: L is marked output so it always runs stock matmul + softcap + trim.
+        ggml_tensor * p = ggml_mul_mat(ctx, t_w, t_h);
+        ggml_tensor * l = p;
+        const float inv_c = dc.softcap > 0.0f ? (1.0f / dc.softcap) : 0.0f;
+        if (dc.softcap > 0.0f) {
+            l = ggml_scale(ctx, l, inv_c);
+            l = ggml_tanh(ctx, l);
+            l = ggml_scale(ctx, l, dc.softcap);
+        }
+        if (dc.n_cols < dc.M) {
+            l = ggml_view_2d(ctx, l, dc.n_cols, dc.T, l->nb[1], 0);
+            l = ggml_cont(ctx, l);
+        }
+        ggml_set_output(l);
+        ggml_tensor * tk_ref = ggml_top_k(ctx, l, dc.k_top);
+        ggml_tensor * r3_ref = ggml_reshape_3d(ctx, l, 1, dc.n_cols, dc.T);
+        ggml_tensor * vr_ref = ggml_get_rows(ctx, r3_ref, tk_ref);
+        ggml_cgraph * gf_ref = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf_ref, tk_ref);
+        ggml_build_forward_expand(gf_ref, vr_ref);
+
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+
+        std::vector<uint8_t> h_wq((size_t) dc.M * row_bytes);
+        uint32_t st = 0x3c6ef372u ^ ((uint32_t) ci * 0x9e3779b9u);
+        auto xorsh = [&]() -> uint32_t {
+            st ^= st << 13; st ^= st >> 17; st ^= st << 5;
+            return st;
+        };
+        const ggml_fp16_t d_val = ggml_fp32_to_fp16(0.017f);
+        for (int64_t r = 0; r < dc.M; ++r) {
+            uint8_t * rp = h_wq.data() + (size_t) r * row_bytes;
+            for (size_t b = 0; b < nblk_row; ++b) {
+                uint8_t * bp = rp + b * tsz;
+                std::memcpy(bp, &d_val, sizeof(d_val));
+                int8_t * qs = (int8_t *) (bp + sizeof(d_val));
+                uint32_t wv = xorsh() ^ 0xa5a55a5au;
+                for (int q4 = 0; q4 < 8; ++q4) {
+                    wv = wv * 1664525u + 1013904223u;
+                    qs[q4 * 4 + 0] = (int8_t) ((int) ((wv >>  0) & 255u) - 128);
+                    qs[q4 * 4 + 1] = (int8_t) ((int) ((wv >>  8) & 255u) - 128);
+                    qs[q4 * 4 + 2] = (int8_t) ((int) ((wv >> 16) & 255u) - 128);
+                    qs[q4 * 4 + 3] = (int8_t) ((int) ((wv >> 24) & 255u) - 128);
+                }
+            }
+        }
+        std::mt19937 rng(88101u + (uint32_t) ci * 131u);
+        std::normal_distribution<float> nd(0.0f, 0.75f);
+        std::vector<float> h_x((size_t) dc.T * dc.K_dim);
+        for (float & v : h_x) { v = nd(rng); }
+
+        ggml_backend_tensor_set(t_w, h_wq.data(), 0, h_wq.size());
+        ggml_backend_tensor_set(t_h, h_x.data(),  0, h_x.size() * sizeof(float));
+
+        const ggml_status st_ref = ggml_backend_graph_compute(be, gf_ref);
+        const bool ok_fused = run_fused(be, t_w, t_h, dc.softcap, inv_c, (int) dc.n_cols, dc.k_top, ids_f, val_f);
+        ggml_backend_synchronize(be);
+
+        std::vector<float>   h_l((size_t) dc.T * dc.n_cols);
+        std::vector<int32_t> h_ids_f((size_t) dc.T * dc.k_top);
+        std::vector<float>   h_val_f((size_t) dc.T * dc.k_top);
+        std::vector<int32_t> h_ids_g((size_t) dc.T * dc.k_top);
+        std::vector<float>   h_val_g((size_t) dc.T * dc.k_top);
+        ggml_backend_tensor_get(l,      h_l.data(),     0, h_l.size() * sizeof(float));
+        ggml_backend_tensor_get(ids_f,  h_ids_f.data(), 0, h_ids_f.size() * sizeof(int32_t));
+        ggml_backend_tensor_get(val_f,  h_val_f.data(), 0, h_val_f.size() * sizeof(float));
+        ggml_backend_tensor_get(tk_ref, h_ids_g.data(), 0, h_ids_g.size() * sizeof(int32_t));
+        ggml_backend_tensor_get(vr_ref, h_val_g.data(), 0, h_val_g.size() * sizeof(float));
+
+        std::vector<int32_t> ref_ids;
+        std::vector<float>   ref_vals;
+        host_topk_ref(h_l.data(), (int) dc.n_cols, dc.T, dc.k_top, ref_ids, ref_vals);
+
+        const bool bit_exact_l = (std::memcmp(h_ids_f.data(), ref_ids.data(), ref_ids.size() * sizeof(int32_t)) == 0) &&
+                                 (std::memcmp(h_val_f.data(), ref_vals.data(), ref_vals.size() * sizeof(float)) == 0);
+        const bool bit_exact_g = (std::memcmp(h_ids_f.data(), h_ids_g.data(), h_ids_g.size() * sizeof(int32_t)) == 0) &&
+                                 (std::memcmp(h_val_f.data(), h_val_g.data(), h_val_g.size() * sizeof(float)) == 0);
+
+        double cpu_nmse = 0.0;
+        if (dc.check_cpu) {
+            std::vector<float> w_row((size_t) dc.K_dim);
+            double num = 0.0, den = 0.0;
+            for (int r = 0; r < dc.T; ++r) {
+                const float * xt = h_x.data() + (size_t) r * dc.K_dim;
+                for (int i = 0; i < dc.k_top; ++i) {
+                    const int col = h_ids_f[(size_t) r * dc.k_top + i];
+                    to_float(h_wq.data() + (size_t) col * row_bytes, w_row.data(), dc.K_dim);
+                    double acc = 0.0;
+                    for (int64_t j = 0; j < dc.K_dim; ++j) {
+                        acc += (double) w_row[(size_t) j] * (double) xt[(size_t) j];
+                    }
+                    double v_cpu = dc.softcap > 0.0f ? (double) dc.softcap * std::tanh((double) inv_c * acc) : acc;
+                    double diff  = (double) h_val_f[(size_t) r * dc.k_top + i] - v_cpu;
+                    num += diff * diff;
+                    den += v_cpu * v_cpu;
+                }
+            }
+            cpu_nmse = den > 0.0 ? (num / den) : num;
+        }
+
+        const bool pass = (st_ref == GGML_STATUS_SUCCESS) && ok_fused && bit_exact_l && bit_exact_g &&
+                          (!dc.check_cpu || cpu_nmse < 5e-4);
+        if (!pass) {
+            ++fails;
+            printf("HEAD_TOPK_FUSED(%-20s): FAIL st=%d ok_fused=%d exact_L=%d exact_G=%d cpu_nmse=%.2e\n",
+                   dc.name, (int) st_ref, ok_fused, bit_exact_l, bit_exact_g, cpu_nmse);
+        } else {
+            printf("HEAD_TOPK_FUSED(%-20s): OK (bit-exact ids+vals, cpu_nmse=%.2e)\n", dc.name, cpu_nmse);
+        }
+
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+        ggml_backend_buffer_free(buf_w);
+        ggml_free(ctx_w);
+    }
+
+    // 2. Explicit tie-break across 256-col tiles + zero logits from -0.0f / +0.0f scaled rows (ranked by column).
+    // These rows do NOT produce a -0.0f logit: every head path starts its accumulator at +0, so a zero dot product sums to
+    // +0 whatever the sign of the scale. The key's -0 == +0 rule is therefore not exercised here (it cannot arise from
+    // this head); only cross-tile ties and zero-valued ties are.
+    {
+        const int64_t M = 20496, n_cols = 20485, K_dim = 256;
+        const int T = 4, k_top = 20;
+        const size_t row_bytes = ggml_row_size(GGML_TYPE_Q8_0, K_dim);
+        const size_t nblk_row  = (size_t) (K_dim / bsz);
+
+        ggml_init_params ip_w = { 8 * ggml_tensor_overhead(), nullptr, true };
+        ggml_context * ctx_w  = ggml_init(ip_w);
+        ggml_tensor  * t_w    = ggml_new_tensor_2d(ctx_w, GGML_TYPE_Q8_0, K_dim, M);
+        ggml_backend_buffer_t buf_w = ggml_backend_alloc_ctx_tensors(ctx_w, be);
+        ggml_backend_buffer_set_usage(buf_w, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+        ggml_init_params ip = { 32 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+        ggml_context * ctx  = ggml_init(ip);
+        ggml_tensor * t_h   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K_dim, T);
+        ggml_tensor * ids_f = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, k_top, T);
+        ggml_tensor * val_f = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k_top, T);
+
+        ggml_tensor * l = ggml_mul_mat(ctx, t_w, t_h);
+        l = ggml_view_2d(ctx, l, n_cols, T, l->nb[1], 0);
+        l = ggml_cont(ctx, l);
+        ggml_set_output(l);
+        ggml_cgraph * gf_l = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf_l, l);
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+
+        std::vector<uint8_t> h_wq((size_t) M * row_bytes, 0);
+        const ggml_fp16_t d_neg = ggml_fp32_to_fp16(-1.0f);
+        const ggml_fp16_t d_pos = ggml_fp32_to_fp16(1.0f);
+        // Set all rows to negative (-1.0) except specific tied rows across multiple tiles and -0.0f / +0.0f rows.
+        for (int64_t r = 0; r < M; ++r) {
+            uint8_t * bp = h_wq.data() + (size_t) r * row_bytes;
+            std::memcpy(bp, &d_neg, sizeof(d_neg));
+            int8_t * qs = (int8_t *) (bp + sizeof(d_neg));
+            qs[0] = 4;
+        }
+        // Plant exact ties across 256-col tiles (lower column must win) and zero-logit rows with -0.0f / +0.0f scales.
+        const int tie_cols[8]  = { 19, 256 + 19, 512 + 19, 1024 + 19, 4096 + 19, 8192 + 19, 16384 + 19, 20480 };
+        const int zero_cols[6] = { 7, 260, 520, 4100, 12000, 20484 };
+        for (int c : tie_cols) {
+            uint8_t * bp = h_wq.data() + (size_t) c * row_bytes;
+            std::memcpy(bp, &d_pos, sizeof(d_pos));
+            int8_t * qs = (int8_t *) (bp + sizeof(d_pos));
+            qs[0] = 8;
+        }
+        for (int i = 0; i < 6; ++i) {
+            uint8_t * bp = h_wq.data() + (size_t) zero_cols[i] * row_bytes;
+            const ggml_fp16_t d_z = (i % 2 == 0) ? ggml_fp32_to_fp16(-0.0f) : ggml_fp32_to_fp16(0.0f);
+            std::memcpy(bp, &d_z, sizeof(d_z));
+            int8_t * qs = (int8_t *) (bp + sizeof(d_z));
+            qs[0] = 0;
+        }
+        // Keep trailing blocks clean zeros.
+        GGML_UNUSED(nblk_row);
+
+        std::vector<float> h_x((size_t) T * K_dim, 0.0f);
+        for (int t = 0; t < T; ++t) {
+            h_x[(size_t) t * K_dim + 0] = 1.0f;
+        }
+        ggml_backend_tensor_set(t_w, h_wq.data(), 0, h_wq.size());
+        ggml_backend_tensor_set(t_h, h_x.data(),  0, h_x.size() * sizeof(float));
+
+        const ggml_status st_l = ggml_backend_graph_compute(be, gf_l);
+        const bool ok_t1 = run_fused(be, t_w, t_h, 0.0f, 0.0f, (int) n_cols, k_top, ids_f, val_f);
+        ggml_backend_synchronize(be);
+
+        std::vector<float>   h_l((size_t) T * n_cols);
+        std::vector<int32_t> h_ids_f((size_t) T * k_top);
+        std::vector<float>   h_val_f((size_t) T * k_top);
+        ggml_backend_tensor_get(l,     h_l.data(),     0, h_l.size() * sizeof(float));
+        ggml_backend_tensor_get(ids_f, h_ids_f.data(), 0, h_ids_f.size() * sizeof(int32_t));
+        ggml_backend_tensor_get(val_f, h_val_f.data(), 0, h_val_f.size() * sizeof(float));
+
+        std::vector<int32_t> ref_ids;
+        std::vector<float>   ref_vals;
+        host_topk_ref(h_l.data(), (int) n_cols, T, k_top, ref_ids, ref_vals);
+
+        const bool exact = (std::memcmp(h_ids_f.data(), ref_ids.data(), ref_ids.size() * sizeof(int32_t)) == 0) &&
+                           (std::memcmp(h_val_f.data(), ref_vals.data(), ref_vals.size() * sizeof(float)) == 0);
+        // Verify first 8 winners are tie_cols in strictly ascending column order, followed by zero_cols in ascending order.
+        bool order_ok = true;
+        for (int i = 0; i < 8; ++i) {
+            order_ok = order_ok && (h_ids_f[i] == tie_cols[i]);
+        }
+        for (int i = 0; i < 6; ++i) {
+            order_ok = order_ok && (h_ids_f[8 + i] == zero_cols[i]);
+        }
+        if (st_l != GGML_STATUS_SUCCESS || !ok_t1 || !exact || !order_ok) {
+            ++fails;
+            printf("HEAD_TOPK_FUSED(ties_and_zeros      ): FAIL st=%d ok=%d exact=%d order=%d\n",
+                   (int) st_l, ok_t1, exact, order_ok);
+        } else {
+            printf("HEAD_TOPK_FUSED(ties_and_zeros      ): OK (cross-tile ties + zero-logit ties bit-exact)\n");
+        }
+
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+        ggml_backend_buffer_free(buf_w);
+        ggml_free(ctx_w);
+    }
+
+    // 3. Full graph wiring: 4u x 5-row verify scatter (GET_ROWS + VIEW), CUDA graph replay, mode 0/1/2, cross-split guard
+    {
+        const int64_t M = 201024, n_cols = 201016, K_dim = 2304;
+        const int T = 20;
+        const float softcap = 30.0f;
+        const size_t row_bytes = ggml_row_size(GGML_TYPE_Q8_0, K_dim);
+        const size_t nblk_row  = (size_t) (K_dim / bsz);
+
+        ggml_init_params ip_w = { 8 * ggml_tensor_overhead(), nullptr, true };
+        ggml_context * ctx_w  = ggml_init(ip_w);
+        ggml_tensor  * t_w    = ggml_new_tensor_2d(ctx_w, GGML_TYPE_Q8_0, K_dim, M);
+        ggml_backend_buffer_t buf_w = ggml_backend_alloc_ctx_tensors(ctx_w, be);
+        ggml_backend_buffer_set_usage(buf_w, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+        {
+            std::vector<uint8_t> h_wq((size_t) M * row_bytes);
+            uint32_t st = 0x12345678u;
+            const ggml_fp16_t d_val = ggml_fp32_to_fp16(0.015f);
+            for (int64_t r = 0; r < M; ++r) {
+                uint8_t * rp = h_wq.data() + (size_t) r * row_bytes;
+                for (size_t b = 0; b < nblk_row; ++b) {
+                    uint8_t * bp = rp + b * tsz;
+                    std::memcpy(bp, &d_val, sizeof(d_val));
+                    int8_t * qs = (int8_t *) (bp + sizeof(d_val));
+                    st = st * 1664525u + 1013904223u;
+                    uint32_t wv = st;
+                    for (int q4 = 0; q4 < 8; ++q4) {
+                        wv = wv * 1664525u + 1013904223u;
+                        qs[q4 * 4 + 0] = (int8_t) ((int) ((wv >>  0) & 255u) - 128);
+                        qs[q4 * 4 + 1] = (int8_t) ((int) ((wv >>  8) & 255u) - 128);
+                        qs[q4 * 4 + 2] = (int8_t) ((int) ((wv >> 16) & 255u) - 128);
+                        qs[q4 * 4 + 3] = (int8_t) ((int) ((wv >> 24) & 255u) - 128);
+                    }
+                }
+            }
+            ggml_backend_tensor_set(t_w, h_wq.data(), 0, h_wq.size());
+        }
+
+        const int seq_k[5] = { 20, 12, 20, 8, 16 };
+        const int32_t seq_r[4][5] = {
+            { 0, 1, 2, 3, 4 },
+            { 9, 8, 7, 6, 5 },
+            { 10, 12, 14, 11, 13 },
+            { 19, 15, 18, 16, 17 },
+        };
+
+        auto build_4u_graph = [&](ggml_context * ctx, bool mark_l_output, bool add_tail_reader,
+                                  ggml_tensor * & h_out, ggml_tensor * rows_t[4],
+                                  ggml_tensor * tk_out[5], ggml_tensor * vs_out[5],
+                                  ggml_tensor * & extra_node_out) -> ggml_cgraph * {
+            h_out = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K_dim, T);
+            ggml_tensor * l = ggml_mul_mat(ctx, t_w, h_out);
+            l = ggml_scale(ctx, l, 1.0f / softcap);
+            l = ggml_tanh(ctx, l);
+            l = ggml_scale(ctx, l, softcap);
+            l = ggml_view_2d(ctx, l, n_cols, T, l->nb[1], 0);
+            l = ggml_cont(ctx, l);
+            if (mark_l_output) {
+                ggml_set_output(l);
+            }
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            for (int s = 0; s < 4; ++s) {
+                rows_t[s] = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 5);
+                ggml_tensor * rs = ggml_get_rows(ctx, l, rows_t[s]);
+                ggml_tensor * r2 = ggml_reshape_2d(ctx, rs, n_cols, 5);
+                tk_out[s] = ggml_top_k(ctx, r2, seq_k[s]);
+                ggml_tensor * r3 = ggml_reshape_3d(ctx, r2, 1, n_cols, 5);
+                ggml_tensor * vr = ggml_get_rows(ctx, r3, tk_out[s]);
+                vs_out[s] = ggml_reshape_2d(ctx, vr, seq_k[s], 5);
+                ggml_build_forward_expand(gf, tk_out[s]);
+                ggml_build_forward_expand(gf, vs_out[s]);
+            }
+            // 5th chain: single-row VIEW at row 3
+            ggml_tensor * rv = ggml_view_1d(ctx, l, n_cols, (size_t) 3 * l->nb[1]);
+            ggml_tensor * r2 = ggml_reshape_2d(ctx, rv, n_cols, 1);
+            tk_out[4] = ggml_top_k(ctx, r2, seq_k[4]);
+            ggml_tensor * r3 = ggml_reshape_3d(ctx, r2, 1, n_cols, 1);
+            ggml_tensor * vr = ggml_get_rows(ctx, r3, tk_out[4]);
+            vs_out[4] = ggml_reshape_2d(ctx, vr, seq_k[4], 1);
+            ggml_build_forward_expand(gf, tk_out[4]);
+            ggml_build_forward_expand(gf, vs_out[4]);
+            extra_node_out = nullptr;
+            if (add_tail_reader) {
+                extra_node_out = ggml_argmax(ctx, l);
+                ggml_build_forward_expand(gf, extra_node_out);
+            }
+            return gf;
+        };
+
+        ggml_init_params ip_a = { 128 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+        ggml_context * ctx_ref = ggml_init(ip_a);
+        ggml_context * ctx_fus = ggml_init(ip_a);
+        ggml_context * ctx_xsp = ggml_init(ip_a);
+        ggml_tensor * h_ref = nullptr, * h_fus = nullptr, * h_xsp = nullptr;
+        ggml_tensor * r_ref[4], * r_fus[4], * r_xsp[4];
+        ggml_tensor * tk_ref[5], * vs_ref[5], * tk_fus[5], * vs_fus[5], * tk_xsp[5], * vs_xsp[5];
+        ggml_tensor * ex_ref = nullptr, * ex_fus = nullptr, * ex_xsp = nullptr;
+        ggml_cgraph * gf_ref = build_4u_graph(ctx_ref, true,  false, h_ref, r_ref, tk_ref, vs_ref, ex_ref);
+        ggml_cgraph * gf_fus = build_4u_graph(ctx_fus, false, false, h_fus, r_fus, tk_fus, vs_fus, ex_fus);
+        ggml_cgraph * gf_xsp = build_4u_graph(ctx_xsp, false, true,  h_xsp, r_xsp, tk_xsp, vs_xsp, ex_xsp);
+
+        ggml_backend_buffer_t buf_ref = ggml_backend_alloc_ctx_tensors(ctx_ref, be);
+        ggml_backend_buffer_t buf_fus = ggml_backend_alloc_ctx_tensors(ctx_fus, be);
+        ggml_backend_buffer_t buf_xsp = ggml_backend_alloc_ctx_tensors(ctx_xsp, be);
+        for (int s = 0; s < 4; ++s) {
+            ggml_backend_tensor_set(r_ref[s], seq_r[s], 0, 5 * sizeof(int32_t));
+            ggml_backend_tensor_set(r_fus[s], seq_r[s], 0, 5 * sizeof(int32_t));
+            ggml_backend_tensor_set(r_xsp[s], seq_r[s], 0, 5 * sizeof(int32_t));
+        }
+
+        // Cross-split simulation: take a graph view excluding the trailing ARGMAX(L) node.
+        // The view alone looks fusable to scan_graph, but cgraph->use_counts still sees the external reader of L.
+        ggml_cgraph gf_xsp_view = ggml_graph_view(gf_xsp, 0, gf_xsp->n_nodes - 1);
+
+        bool graph_ok = true;
+        for (int round = 0; round < 4; ++round) {
+            std::mt19937 rng(99001u + (uint32_t) round * 733u);
+            std::normal_distribution<float> nd(0.0f, 0.8f);
+            std::vector<float> hx((size_t) T * K_dim);
+            for (float & v : hx) { v = nd(rng); }
+            ggml_backend_tensor_set(h_ref, hx.data(), 0, hx.size() * sizeof(float));
+            ggml_backend_tensor_set(h_fus, hx.data(), 0, hx.size() * sizeof(float));
+            ggml_backend_tensor_set(h_xsp, hx.data(), 0, hx.size() * sizeof(float));
+
+            const int64_t c0 = count_fn(be, "head_topk");
+            if (ggml_backend_graph_compute(be, gf_ref) != GGML_STATUS_SUCCESS) { graph_ok = false; }
+            const int64_t c1 = count_fn(be, "head_topk");
+            if (ggml_backend_graph_compute(be, gf_fus) != GGML_STATUS_SUCCESS) { graph_ok = false; }
+            const int64_t c2 = count_fn(be, "head_topk");
+            if (ggml_backend_graph_compute(be, &gf_xsp_view) != GGML_STATUS_SUCCESS) { graph_ok = false; }
+            const int64_t c3 = count_fn(be, "head_topk");
+            ggml_backend_synchronize(be);
+
+            // Reference graph (L output) and cross-split view must NEVER fire head_topk.
+            if (c1 != c0 || c3 != c2) {
+                graph_ok = false;
+                fprintf(stderr, "head_topk_fused: guard fired unexpectedly (round=%d dc_ref=%lld dc_xsplit=%lld)\n",
+                        round, (long long) (c1 - c0), (long long) (c3 - c2));
+            }
+            // Fusable graph fires under mode == 2 (at least on round 0 warmup/capture; replay may skip host counter).
+            if (ht_mode == 2 && round == 0 && c2 <= c1) {
+                graph_ok = false;
+                fprintf(stderr, "head_topk_fused: mode=2 did not fire on fusable 4u graph\n");
+            }
+            if (ht_mode != 2 && c2 != c1) {
+                graph_ok = false;
+                fprintf(stderr, "head_topk_fused: mode=%d fired unexpectedly\n", ht_mode);
+            }
+
+            for (int s = 0; s < 5; ++s) {
+                const size_t n_el = (s < 4 ? 5u : 1u) * (size_t) seq_k[s];
+                std::vector<int32_t> ia(n_el), ib(n_el);
+                std::vector<float>   va(n_el), vb(n_el);
+                ggml_backend_tensor_get(tk_ref[s], ia.data(), 0, n_el * sizeof(int32_t));
+                ggml_backend_tensor_get(tk_fus[s], ib.data(), 0, n_el * sizeof(int32_t));
+                ggml_backend_tensor_get(vs_ref[s], va.data(), 0, n_el * sizeof(float));
+                ggml_backend_tensor_get(vs_fus[s], vb.data(), 0, n_el * sizeof(float));
+                if (ia != ib || std::memcmp(va.data(), vb.data(), n_el * sizeof(float)) != 0) {
+                    graph_ok = false;
+                    fprintf(stderr, "head_topk_fused: 4u graph mismatch round=%d seq=%d\n", round, s);
+                }
+            }
+        }
+        if (!graph_ok) {
+            ++fails;
+            printf("HEAD_TOPK_FUSED(graph_4u_xsplit_rep ): FAIL\n");
+        } else {
+            printf("HEAD_TOPK_FUSED(graph_4u_xsplit_rep ): OK (4u scatter + VIEW + cross-split guard + 4 replays)\n");
+        }
+
+        // 4. Optional same-job ABBA perf on Inkling head (201024 x 2304, T=20, 4u x 5-row verify)
+        if (do_perf && ht_mode == 2) {
+            auto time_graph = [&](ggml_cgraph * gf, int warmup, int iters) -> double {
+                for (int i = 0; i < warmup; ++i) {
+                    ggml_backend_graph_compute(be, gf);
+                }
+                ggml_backend_synchronize(be);
+                const int64_t t0 = ggml_time_us();
+                for (int i = 0; i < iters; ++i) {
+                    ggml_backend_graph_compute(be, gf);
+                }
+                ggml_backend_synchronize(be);
+                return (double) (ggml_time_us() - t0) / (double) iters;
+            };
+            const double a0 = time_graph(gf_ref, 5, 30);
+            const double b0 = time_graph(gf_fus, 5, 30);
+            const double b1 = time_graph(gf_fus, 5, 30);
+            const double a1 = time_graph(gf_ref, 5, 30);
+            const double unfused_us = 0.5 * (a0 + a1);
+            const double fused_us   = 0.5 * (b0 + b1);
+            printf("HEAD_TOPK_FUSED perf (201024x2304, T=20, K=20, c=30): unfused=%6.1f us -> fused=%6.1f us | delta=%+6.1f us (%+5.1f%%)\n",
+                   unfused_us, fused_us, fused_us - unfused_us, 100.0 * (fused_us - unfused_us) / unfused_us);
+        }
+
+        ggml_backend_buffer_free(buf_xsp);
+        ggml_backend_buffer_free(buf_fus);
+        ggml_backend_buffer_free(buf_ref);
+        ggml_free(ctx_xsp);
+        ggml_free(ctx_fus);
+        ggml_free(ctx_ref);
+        ggml_backend_buffer_free(buf_w);
+        ggml_free(ctx_w);
+    }
+
+    ggml_backend_free(be);
+    printf("head_topk_fused: %s (%d fails)\n", fails ? "FAIL" : "PASS", fails);
+    return fails ? 1 : 0;
+}
+
 int main(int argc, char ** argv) {
     // the expert-bank MUL_MAT_ID cases pass skipped (-1 / out-of-stack) ids without loading a bank model; the CUDA
     // backend zeroes their outputs only when told to (or when a hot-bank model is loaded)
@@ -33314,6 +34123,11 @@ int main(int argc, char ** argv) {
     }
     if (getenv("GGML_TEST_NK_DENSE_TC") != nullptr) {
         return run_nk_dense_tc_check();
+    }
+    if (const char * ht = getenv("GGML_TEST_HEAD_TOPK_FUSED")) {
+        if (atoi(ht) != 0) {
+            return run_head_topk_fused_check();
+        }
     }
     if (const char * ad = getenv("GGML_TEST_AIT_DIR")) {
         return run_ait_check(ad);

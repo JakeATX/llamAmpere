@@ -1472,6 +1472,10 @@ public:
     // top-k row export (a row-block chain that only truncates): per sequence the K kept ids and logits of each row
     // ([K, n_rows] I32 and F32), sent to the host instead of the full logit rows
     std::map<llama_seq_id, std::pair<ggml_tensor *, ggml_tensor *>> t_topk_rows;
+    // [HEADTOPK] LLAMA_HEADTOPK=1 (default off): every output row of this graph goes to a top-k truncation chain (K ids +
+    // K logits leave the card, the host finishes top-p / temp / dist), so the host never reads t_logits; it is then not
+    // marked as a graph output and a backend may fuse the LM head with the top-k (ggml-cuda HEADTOPK matcher)
+    bool logits_internal = false;
     std::vector<llm_graph_fused_node> fused_nodes;
     std::map<llama_seq_id, ggml_tensor *> t_sampled_probs;
 

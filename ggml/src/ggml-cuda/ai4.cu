@@ -46,6 +46,8 @@ void dispatch_coop128_ait4(
 #include <mutex>
 #include <cstring>
 #include <vector>
+#include <cstdio>
+#include <map>
 #include "split-waves.cuh"
 
 // Kernel selection (read once per process), for A/B runs:
@@ -2386,6 +2388,117 @@ static void ai4_mm_id_kernels(const uint8_t * W, const int8_t * q, const float *
     }
 }
 
+// [MOE DISTINCT] GGML_CUDA_MOE_DISTINCT_STATS=1 (diagnostic, default off; batches run eagerly, no CUDA graph, see ai4-mm.cuh): per MoE
+// layer visit of at most 64 rows, how many distinct experts the routed ids [n_used, n_tok] name. One visit = one ids
+// tensor in one graph eval (gate_up and down share it and count once). Host only: the ids are read back after a stream
+// sync. Cumulative lines per (rows, n_expert, n_used) every GGML_CUDA_MOE_DISTINCT_STATS_EVERY visits (default 4096)
+// and at context free. Rows are not mapped to sequences here (the backend does not see sequence ids).
+namespace {
+struct moe_distinct_row {
+    int64_t calls = 0, slots = 0, distinct = 0;
+    int     max = 0;
+    std::vector<int64_t> hist;   // hist[d] = visits with d distinct experts
+};
+struct moe_distinct_state {
+    std::mutex mu;
+    std::map<std::array<int, 3>, moe_distinct_row> rows;   // key: n_tok, n_expert, n_used
+    int64_t calls = 0, printed_at = 0;
+    const void * last_ctx = nullptr;
+    const void * last_ids = nullptr;
+    uint64_t     last_epoch = 0;
+};
+moe_distinct_state & moe_distinct() {
+    static moe_distinct_state st;
+    return st;
+}
+// caller holds st.mu
+void moe_distinct_print(moe_distinct_state & st) {
+    if (st.calls == st.printed_at) {
+        return;
+    }
+    st.printed_at = st.calls;
+    for (const auto & kv : st.rows) {
+        const moe_distinct_row & r = kv.second;
+        if (r.calls == 0) {
+            continue;
+        }
+        int p50 = 0;
+        int64_t seen = 0;
+        for (size_t d = 0; d < r.hist.size(); ++d) {
+            seen += r.hist[d];
+            if (2*seen >= r.calls) {
+                p50 = (int) d;
+                break;
+            }
+        }
+        fprintf(stderr, "MOE_DISTINCT rows=%d calls=%lld slots_mean=%.2f distinct_mean=%.2f distinct_p50=%d distinct_max=%d "
+                        "dup_frac=%.4f n_expert=%d n_used=%d graphs=off\n",
+                kv.first[0], (long long) r.calls, (double) r.slots / (double) r.calls, (double) r.distinct / (double) r.calls,
+                p50, r.max, r.slots > 0 ? 1.0 - (double) r.distinct / (double) r.slots : 0.0, kv.first[1], kv.first[2]);
+    }
+    fflush(stderr);
+}
+void moe_distinct_record(ggml_backend_cuda_context & ctx, const ggml_tensor * ids, int n_used, int n_tok, int n_expert) {
+    static const int64_t every = [] {
+        const char * e = getenv("GGML_CUDA_MOE_DISTINCT_STATS_EVERY");
+        const int64_t v = e ? atoll(e) : 4096;
+        return v > 0 ? v : (int64_t) 4096;
+    }();
+    if (n_tok < 1 || n_tok > 64 || n_used < 1 || n_expert < 1 || ids->type != GGML_TYPE_I32 || ids->data == nullptr) {
+        return;
+    }
+    moe_distinct_state & st = moe_distinct();
+    std::lock_guard<std::mutex> lock(st.mu);
+    if (st.last_ctx == (const void *) &ctx && st.last_ids == (const void *) ids && st.last_epoch == ctx.graph_epoch) {
+        return;   // the second matmul of the same visit
+    }
+    st.last_ctx   = &ctx;
+    st.last_ids   = ids;
+    st.last_epoch = ctx.graph_epoch;
+
+    cudaStream_t stream = ctx.stream();
+    std::vector<int32_t> h((size_t) n_used*n_tok);
+    CUDA_CHECK(cudaMemcpy2DAsync(h.data(), n_used*sizeof(int32_t), ids->data, ids->nb[1], n_used*sizeof(int32_t), n_tok,
+                                 cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    std::vector<uint8_t> used((size_t) n_expert, 0);
+    int slots = 0, distinct = 0;
+    for (const int32_t id : h) {
+        if (id < 0 || id >= n_expert) {
+            continue;   // skipped pair
+        }
+        slots++;
+        if (!used[(size_t) id]) {
+            used[(size_t) id] = 1;
+            distinct++;
+        }
+    }
+    moe_distinct_row & r = st.rows[std::array<int, 3>{ n_tok, n_expert, n_used }];
+    if (r.hist.empty()) {
+        r.hist.assign((size_t) n_used*n_tok + 1, 0);
+    }
+    r.calls++;
+    r.slots    += slots;
+    r.distinct += distinct;
+    r.max       = std::max(r.max, distinct);
+    r.hist[(size_t) distinct]++;
+    st.calls++;
+    if (st.calls % every == 0) {
+        moe_distinct_print(st);
+    }
+}
+} // namespace
+
+void ggml_cuda_moe_distinct_stats_flush() {
+    if (!ggml_cuda_moe_distinct_stats_on()) {
+        return;
+    }
+    moe_distinct_state & st = moe_distinct();
+    std::lock_guard<std::mutex> lock(st.mu);
+    moe_distinct_print(st);
+}
+
 // MUL_MAT_ID: src0 [K, M, n_expert] AI+ unit expert stack, src1 [K, ne11 (1 or n_used), n_tok] f32, ids [n_used, n_tok],
 // dst [M, n_used, n_tok]. Fast path: all src1 rows quantized once, one routing CTA (ai4k::ids_helper) builds the per-expert
 // token lists on the device (no host sync, graph-capturable), then mmv-ID (n_tok <= 8) or GEMM-ID over (active expert, token
@@ -2408,6 +2521,10 @@ void ggml_cuda_mul_mat_id_ai4(ggml_backend_cuda_context & ctx, const ggml_tensor
     cudaStream_t stream = ctx.stream();
     // fork AIPFIX ONECHAIN: y_into keeps whatever the skipped pairs hold there (the caller's regular-route values)
     float * const y_out = y_into ? y_into : (float *) dst->data;
+
+    if (ggml_cuda_moe_distinct_stats_on()) {
+        moe_distinct_record(ctx, ids, n_used, n_tok, n_expert);
+    }
 
     // skipped pairs (id outside [0, n_expert)) get zero columns; the kernels below never write them. Small batches on the
     // routed fast path zero them inside the routing helper (no extra launch per decode step).
