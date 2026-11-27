@@ -1,5 +1,6 @@
 #pragma once
 
+#include "llama-expmix.h"
 #include "llama-arch.h"
 #include "llama-batch.h"
 #include "llama-inklsa.h"
@@ -1695,6 +1696,9 @@ struct llm_graph_context {
     // the model, consumed by the call): gate_up rows before the activation, down rows before the router weights
     mutable ggml_tensor * moe_pass_scale_gate_up = nullptr;
     mutable ggml_tensor * moe_pass_scale_down    = nullptr;
+    // fork (EXPMIX): the hot/cold expert banks of the next build_moe_ffn call (set by the model, consumed by the call;
+    // llama-expmix.h); the call's own expert tensors are unused (null in a split file)
+    mutable llama_expmix_bank moe_split;
     mutable bool          moe_defer_reduce     = false;
     mutable bool          moe_b1_bypass        = false; // [B1] hot bank call inside the routing phase: compute it now
     mutable ggml_tensor * moe_route_skip       = nullptr; // per-route value >= 0: the cold MUL_MAT_IDs may skip the route
@@ -1809,6 +1813,9 @@ struct llm_graph_context {
          llm_ffn_op_type   type_op,
        llm_ffn_gate_type   type_gate,
                      int   il) const;
+
+    // the router weighting and the route sum of build_moe_ffn (weights null: already applied)
+    ggml_tensor * build_moe_reduce(ggml_tensor * experts, ggml_tensor * weights, int64_t n_expert_used, int il) const;
 
     // build MoE FFN without bias tensors
     ggml_tensor * build_moe_ffn(

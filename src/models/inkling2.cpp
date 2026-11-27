@@ -335,8 +335,83 @@ void llama_model_inkling2::load_arch_tensors(llama_model_loader & ml) {
         layer.ffn_norm         = create_tensor(tn(LLM_TENSOR_FFN_NORM,         "weight", i), {n_embd}, 0);
         layer.ffn_gate_inp     = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,     "weight", i), {n_embd, n_expert}, 0);
         layer.ffn_exp_probs_b  = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B,  "bias",   i), {n_expert}, TENSOR_NOT_REQUIRED);
+        // fork (EXPMIX): a split layer stores its experts as a hot and a cold bank plus the expert maps (llama-expmix.h)
+        if (ml->get_tensor_meta(tn(LLM_TENSOR_FFN_EXPS_COLD_SLOT, "weight", i).str().c_str())) {
+            if (!llama_expmix_enabled()) {
+                throw std::runtime_error(format("inkling2: layer %d has hot/cold expert banks; run it with LLAMA_INK_EXPMIX=1", i));
+            }
+            if ((int) expmix.size() < n_layer_phys()) {
+                expmix.resize(n_layer_phys());
+            }
+            auto & b = expmix[i];
+            const llm_tensor gu[2] = { LLM_TENSOR_FFN_GATE_UP_EXPS_HOT, LLM_TENSOR_FFN_GATE_UP_EXPS_COLD };
+            const llm_tensor dn[2] = { LLM_TENSOR_FFN_DOWN_EXPS_HOT,    LLM_TENSOR_FFN_DOWN_EXPS_COLD    };
+            const llm_tensor mp[2] = { LLM_TENSOR_FFN_EXPS_HOT_MAP,     LLM_TENSOR_FFN_EXPS_COLD_SLOT    };
+            for (int s = 0; s < 2; ++s) {
+                const ggml_tensor * meta = ml->get_tensor_meta(tn(dn[s], "weight", i).str().c_str());
+                if (!meta) {
+                    throw std::runtime_error(format("inkling2: layer %d: missing %s", i, tn(dn[s], "weight", i).str().c_str()));
+                }
+                const int64_t n_bank = meta->ne[2];
+                b.gate_up[s]   = create_tensor(tn(gu[s], "weight", i), {n_embd, 2*n_ff_exp, n_bank}, 0);
+                b.down[s]      = create_tensor(tn(dn[s], "weight", i), {n_ff_exp, n_embd, n_bank}, 0);
+                b.gate_up_s[s] = create_tensor(tn(gu[s], "scale",  i), {n_bank}, TENSOR_NOT_REQUIRED);
+                b.down_s[s]    = create_tensor(tn(dn[s], "scale",  i), {n_bank}, TENSOR_NOT_REQUIRED);
+                b.map[s]       = create_tensor(tn(mp[s], "weight", i), {n_expert}, 0);
+                if (b.map[s]->type != GGML_TYPE_F32 || n_bank < 2*(int64_t) hparams.n_expert_used(i)) {
+                    throw std::runtime_error(format("inkling2: layer %d: bank %d needs an F32 map and >= 2*n_expert_used experts (has %lld)",
+                            i, s, (long long) n_bank));
+                }
+            }
+            if (b.down[0]->ne[2] + b.down[1]->ne[2] != n_expert || !b.gate_up_s[0] != !b.gate_up_s[1] || !b.down_s[0] != !b.down_s[1]) {
+                throw std::runtime_error(format("inkling2: layer %d: the banks hold %lld + %lld experts of %lld, or one bank lacks scales",
+                        i, (long long) b.down[0]->ne[2], (long long) b.down[1]->ne[2], (long long) n_expert));
+            }
+            continue;
+        }
         layer.ffn_gate_up_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_UP_EXPS, "weight", i), {n_embd, 2*n_ff_exp, n_expert}, 0);
         layer.ffn_down_exps    = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS,    "weight", i), {n_ff_exp, n_embd, n_expert}, 0);
+    }
+}
+
+// fork (EXPMIX): every expert in exactly one bank, at a slot inside it, each slot used once
+void llama_model_inkling2::load_arch_data_post() {
+    int n_split = 0;
+    for (size_t i = 0; i < expmix.size(); ++i) {
+        const auto & b = expmix[i];
+        if (!b.on()) {
+            continue;
+        }
+        n_split++;
+        const int64_t n_expert = b.map[0]->ne[0];
+        std::vector<float> m[2];
+        std::vector<int> seen[2];
+        for (int s = 0; s < 2; ++s) {
+            m[s].resize(n_expert);
+            ggml_backend_tensor_get(b.map[s], m[s].data(), 0, n_expert*sizeof(float));
+            seen[s].assign(b.down[s]->ne[2], 0);
+        }
+        for (int64_t e = 0; e < n_expert; ++e) {
+            int n_in = 0;
+            for (int s = 0; s < 2; ++s) {
+                const float v = m[s][e];
+                if (v == -1.0f) {
+                    continue;
+                }
+                const int64_t k = (int64_t) v;
+                if ((float) k != v || k < 0 || k >= (int64_t) seen[s].size() || seen[s][k]++) {
+                    throw std::runtime_error(format("inkling2: layer %zu: expert %lld has a bad or repeated slot %g in bank %d",
+                            i, (long long) e, v, s));
+                }
+                n_in++;
+            }
+            if (n_in != 1) {
+                throw std::runtime_error(format("inkling2: layer %zu: expert %lld is in %d banks", i, (long long) e, n_in));
+            }
+        }
+    }
+    if (n_split > 0 || llama_expmix_selftest() > 0) {
+        LLAMA_LOG_INFO("%s: [EXPMIX] split layers %d, selftest hot experts %lld\n", __func__, n_split, (long long) llama_expmix_selftest());
     }
 }
 
@@ -759,6 +834,17 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         if (im && im->pass_scales(il, ip, &ps_gate_up, &ps_down, &pass)) {
             moe_pass_scale_gate_up = llama_pass_scale_plane(ctx0, ps_gate_up, pass);
             moe_pass_scale_down    = llama_pass_scale_plane(ctx0, ps_down, pass);
+        }
+    }
+
+    // fork (EXPMIX): the hot/cold banks of a split layer, or the selftest views of a one-bank layer
+    {
+        const auto * im = dynamic_cast<const llama_model_inkling2 *>(&model);
+        if (im && ip < (int) im->expmix.size() && im->expmix[ip].on()) {
+            moe_split = im->expmix[ip];
+        } else if (llama_expmix_selftest() > 0 && layer.ffn_gate_up_exps && layer.ffn_down_exps) {
+            moe_split = llama_expmix_self_bank(ctx0, layer.ffn_gate_up_exps, layer.ffn_down_exps,
+                    layer.ffn_up_exps_s, layer.ffn_down_exps_s, llama_expmix_selftest());
         }
     }
 
