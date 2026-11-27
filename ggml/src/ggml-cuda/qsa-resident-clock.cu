@@ -2,6 +2,7 @@
 #include "ggml-backend-impl.h"
 #include "../ggml-sjkvarn.h"
 #include "../ggml-lsa-recall.h"
+#include "ggml-h2d-budget.h"
 #include "sjkvarn-lowbits.cuh"
 #include "sjkvarn-seal.cuh"
 
@@ -58,6 +59,11 @@ struct qsa_clock_tensor {
     cudaEvent_t mirror_done = nullptr;
     cudaEvent_t applied_used = nullptr;
     bool mirror_valid = false;          // a mirror write was queued since the last reset
+    // GGML_CUDA_LSA_AHEAD_GRAPHS: launches (captures and replays) of this layer's captured stage reset; the reset counts
+    // itself in ahead_host[2*(stage_n + 1) + 1] when it ends, so equal numbers mean none is still queued or running
+    uint32_t g_launched = 0;
+    bool g_eager = false;    // an eager (not captured) stage reset of this layer was queued and is not known to be done
+    bool g_replayed = false; // a replay launched this layer's resolve since the last KV clear
     // GGML_CUDA_LSA_PREFETCH (opt-in, record pages): the previous LSA layer's pick fills this layer's slots on a side
     // stream; pf_done joins it back before this layer's seal refresh or resolve touches the map.
     cudaEvent_t pf_done = nullptr;
@@ -215,6 +221,26 @@ static bool lsa_stage_ahead_dma() {
     }();
     return on;
 }
+// V08-C2: GGML_CUDA_LSA_AHEAD_GRAPHS=1 (default off). Today a captured or replayed CUDA graph never gets an ahead copy:
+// the copy is queued by host code after each record-page attention, and a replay runs no host code, so with CUDA graphs
+// on (the 8dense profile) the stage ahead only works on the few eager calls. With the flag, a graph with record-page
+// decode attentions is captured in chunks with a cut before each of them (ggml_cuda_lsa_ahead_cut_at), and on every
+// replay the host runs ggml_cuda_lsa_ahead_replay_cut at each cut: it joins the copy of the layer about to run and
+// queues the copy of the next one, as the eager path does. The stage reset of a captured graph cannot take the host's
+// apply decision as a kernel argument (it is fixed at capture), so it reads an "armed" word in the layer's mapped host
+// block instead and clears it. Needs the copy-engine ahead (GGML_CUDA_LSA_STAGE_AHEAD_DMA, the default).
+// =2: a second cut right after each of those attentions; the next layer's copy is queued there (it then overlaps only the
+// layers in between, as on the eager path) instead of before the attention's own chunk (=1, half as many chunks).
+static int lsa_ahead_graphs_env() {
+    static const int mode = [] {
+        const char * v = getenv("GGML_CUDA_LSA_AHEAD_GRAPHS");
+        return v != nullptr ? std::min(std::max(atoi(v), 0), 2) : 0;
+    }();
+    return mode;
+}
+bool ggml_cuda_lsa_ahead_graphs() {
+    return lsa_ahead_graphs_env() > 0 && lsa_stage_ahead_env() && lsa_stage_ahead_dma() && !ggml_cuda_graphs_disabled_by_env();
+}
 static int lsa_prefetch_cap();
 static bool lsa_stage_ahead_on(const ggml_cuda_qsa_clock_map & m) {
     return lsa_stage_ahead_env() && m.cells == GGML_LSA_PAGE_CELLS && m.stage_n > 0 && !m.stage_all && !m.stage_stride &&
@@ -262,6 +288,14 @@ static uint64_t lsa_ahead_first_issued = 0; // HOSTKV08: ahead copies queued at 
 static uint64_t lsa_ahead_issued = 0;       // HOSTKV08: ahead copies queued (log)
 static uint64_t lsa_ahead_skipped = 0;      // HOSTKV08 DMA: mirror or applied list not ready, no copy (log)
 static uint64_t lsa_ahead_dma_copies = 0;   // HOSTKV08 DMA: cudaMemcpyAsync calls (log)
+// GGML_CUDA_LSA_AHEAD_GRAPHS (V08-C2): counters for the log
+static uint64_t lsa_ahead_g_replays = 0;    // replays of a chunked graph with record-page decode attentions
+static uint64_t lsa_ahead_g_issued = 0;     // ahead copies queued at a replay cut (or at the replay's start)
+static uint64_t lsa_ahead_g_not_idle = 0;   // the layer's previous captured reset had not finished: no ahead copy
+static uint64_t lsa_ahead_g_no_cut = 0;     // next layer has no cut before it (or shares the stage): no ahead copy
+static bool lsa_ahead_g_logged = false;
+// recorded on the compute stream after each eager stage reset of a layer that takes graph ahead copies (never in a capture)
+static cudaEvent_t lsa_ahead_g_eager_ev[GGML_CUDA_MAX_DEVICES] = {};
 
 static void lsa_ahead_join(cudaStream_t stream, int device) {
     if (device >= 0 && lsa_ahead_pending[device]) {
@@ -368,6 +402,15 @@ static void qsa_clock_reset(ggml_backend_buffer_t buffer) {
         ++lsa_ahead_seq[device];           // and none is applied after the reset
         for (const auto & entry : static_cast<qsa_clock_buffer *>(buffer->context)->tensors) {
             entry->mirror_valid = false;   // HOSTKV08 DMA: no list from before the reset is copied
+            if (entry->ahead_host && lsa_ahead_graphs_env() > 0) {
+                // GGML_CUDA_LSA_AHEAD_GRAPHS (the device is idle): not armed, no captured reset in flight
+                entry->ahead_host[2*(size_t(entry->map.stage_n) + 1)] = 0;
+                entry->ahead_host[2*(size_t(entry->map.stage_n) + 1) + 1] = 0;
+                entry->g_launched = 0;
+                entry->g_eager = false;
+                entry->g_replayed = false;
+                entry->ahead_host[0] = 0; // empty mirror: no list from before the clear is read by a replay
+            }
         }
     }
     for (const auto & entry : static_cast<qsa_clock_buffer *>(buffer->context)->tensors) {
@@ -414,6 +457,12 @@ static void qsa_clock_free(ggml_backend_buffer_t buffer) {
             (unsigned long long) lsa_ahead_issued, (unsigned long long) lsa_ahead_first_issued,
             lsa_stage_ahead_dma() ? "dma" : "kernel", (unsigned long long) lsa_ahead_dma_copies,
             (unsigned long long) lsa_ahead_skipped);
+    }
+    if (lsa_ahead_g_replays) {
+        GGML_LOG_WARN("LSA STAGE AHEAD GRAPHS: replays=%llu, ahead copies queued=%llu, previous reset still queued=%llu, "
+            "no cut before the next layer=%llu\n", (unsigned long long) lsa_ahead_g_replays,
+            (unsigned long long) lsa_ahead_g_issued, (unsigned long long) lsa_ahead_g_not_idle,
+            (unsigned long long) lsa_ahead_g_no_cut);
     }
     {
         std::lock_guard<std::mutex> lock(lsa_pf_mutex);
@@ -681,7 +730,8 @@ static ggml_status qsa_clock_init(ggml_backend_buffer_t buffer, ggml_tensor * te
         }
         entry->owner = buffer->context;
         if (lsa_stage_ahead_dma()) {
-            const size_t bytes = 2*(size_t(m.stage_n) + 1)*sizeof(int32_t);
+            // + 2 ints after the two lists (GGML_CUDA_LSA_AHEAD_GRAPHS): the armed word and the count of finished captured resets
+            const size_t bytes = (2*(size_t(m.stage_n) + 1) + 2)*sizeof(int32_t);
             CUDA_CHECK(cudaHostAlloc((void **) &entry->ahead_host, bytes, cudaHostAllocMapped));
             memset(entry->ahead_host, 0, bytes);
             CUDA_CHECK(cudaHostGetDevicePointer((void **) &entry->ahead_host_dev, entry->ahead_host, 0));
@@ -1088,7 +1138,15 @@ static __device__ void lsa_stage_or_master(const ggml_cuda_qsa_clock_map & m, in
 // mark drops an entry whose record this ubatch seals (and the resolve copies it again).
 // applied (HOSTKV08 DMA ahead, nullptr otherwise): mapped [count, records...] the host copied to stage indices 0..; it
 // replaces the device's own offer list as what the reset applies.
-static __global__ void lsa_stage_reset(ggml_cuda_qsa_clock_map m, int apply, const int32_t * applied) {
+// armed (GGML_CUDA_LSA_AHEAD_GRAPHS, nullptr otherwise): mapped host word the host sets when it queued (and joined) this
+// layer's ahead copy for this launch; it replaces the apply argument, which a captured graph cannot change, and is
+// cleared here so a later replay without a copy applies nothing. Every thread reads it before the first barrier and
+// thread 0 clears it after the last one, then counts this reset in armed[1] (the host arms only when every launched
+// reset of the layer has been counted, so no reset ever sees a word or a list meant for a later launch).
+static __global__ void lsa_stage_reset(ggml_cuda_qsa_clock_map m, int apply, const int32_t * applied, int32_t * armed) {
+    if (armed) {
+        apply = *reinterpret_cast<const volatile int32_t *>(armed) != 0 ? 1 : 0;
+    }
     const uint32_t n = m.stage_ctl[0];
     const uint32_t used = min(n, m.stage_n);
     const uint32_t first = min(m.stage_ctl[1], used);
@@ -1128,6 +1186,10 @@ static __global__ void lsa_stage_reset(ggml_cuda_qsa_clock_map m, int apply, con
         }
         m.stage_ctl[0] = keep;
         m.stage_ctl[1] = keep;
+        if (armed) {
+            armed[0] = 0;
+            armed[1] += 1;
+        }
     }
 }
 
@@ -2257,13 +2319,38 @@ void ggml_cuda_lsa_page_prepare(ggml_backend_cuda_context & ctx, const ggml_tens
         dst->src[0]->ne[1] <= 8;
     e->ahead_seq = 0;
     e->prep_seq = seq;
+    // GGML_CUDA_LSA_AHEAD_GRAPHS: in a capture the reset reads the layer's armed word (set per replay by
+    // ggml_cuda_lsa_ahead_replay_cut); apply is false here (nothing is queued while capturing)
+    bool armed = false;
+    bool g_eager_reset = false;
+    if (ggml_cuda_lsa_ahead_graphs() && e->map.stage_n && e->map.ahead_list && e->ahead_host && e->device >= 0) {
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &cap));
+        const bool capturing = cap != cudaStreamCaptureStatusNone;
+        armed = capturing && !lsa_ahead_blocked && dst->src[0]->ne[1] <= 8 && !apply;
+        e->g_launched += armed ? 1 : 0; // every capture is launched once as it is made
+        // an eager reset may read this layer's applied list (apply) and must finish before a replay's host step
+        // rewrites the list; a captured reset queued after it covers it (the launch count), an eager one is tracked
+        g_eager_reset = !capturing;
+        if (capturing) {
+            e->g_replayed = false; // host code ran: mirror_valid is set below as before
+        }
+    }
     if (e->map.stage_n) {
         // before anything reads this layer's table again
         lsa_stage_reset<<<1, 256, 0, ctx.stream()>>>(e->map, apply ? 1 : 0,
-            apply && e->ahead_host ? e->ahead_host_dev + (e->map.stage_n + 1) : nullptr);
+            (apply || armed) && e->ahead_host ? e->ahead_host_dev + (e->map.stage_n + 1) : nullptr,
+            armed ? e->ahead_host_dev + 2*(size_t(e->map.stage_n) + 1) : nullptr);
         CUDA_CHECK(cudaGetLastError());
         if (e->applied_used) {
             CUDA_CHECK(cudaEventRecord(e->applied_used, ctx.stream())); // the host may rewrite the applied list after this
+        }
+        if (g_eager_reset) {
+            if (!lsa_ahead_g_eager_ev[e->device]) {
+                CUDA_CHECK(cudaEventCreateWithFlags(&lsa_ahead_g_eager_ev[e->device], cudaEventDisableTiming));
+            }
+            CUDA_CHECK(cudaEventRecord(lsa_ahead_g_eager_ev[e->device], ctx.stream()));
+            e->g_eager = true;
         }
     }
     if (dst->src[0]->ne[1] > 8) return; // prefill reads every record: slots as they are, the rest from the master
@@ -2342,6 +2429,15 @@ void ggml_cuda_lsa_page_prepare(ggml_backend_cuda_context & ctx, const ggml_tens
     }
 }
 
+// HOSTKV08-INK (GGML_H2D_BUDGET_MIB, default off): the records of a copy-engine ahead copy the round's shared
+// host-to-device budget grants (ggml-h2d-budget.h); the list is cut to that many, the rest take the resolve's own copy
+static uint32_t lsa_ahead_budget(uint32_t records, size_t stride) {
+    if (records == 0 || stride == 0 || !ggml_h2d_budget_on()) {
+        return records;
+    }
+    return uint32_t(ggml_h2d_budget_take(GGML_H2D_CLASS_LSA_AHEAD, size_t(records)*stride, stride)/stride);
+}
+
 // GGML_CUDA_LSA_STAGE_AHEAD: queue the ahead copy of `next` (its last staged pick into its stage) on the side stream,
 // after everything queued on the compute stream so far; next's prepare joins it and applies it only if that prepare is
 // the device's very next one (ahead_seq + 1). from = issuing layer for the log (-1: graph begin).
@@ -2378,6 +2474,7 @@ static void lsa_ahead_issue(ggml_backend_cuda_context & ctx, qsa_clock_tensor * 
         }
         std::sort(applied + 1, applied + 1 + k);
         k = uint32_t(std::unique(applied + 1, applied + 1 + k) - (applied + 1));
+        k = lsa_ahead_budget(k, next->map.stride); // HOSTKV08-INK: no-op unless GGML_H2D_BUDGET_MIB is set
         applied[0] = int32_t(k);
         if (k == 0) {
             return;
@@ -2472,4 +2569,197 @@ void ggml_cuda_lsa_ahead_graph_begin(ggml_backend_cuda_context & ctx, const ggml
         lsa_ahead_issue(ctx, e, -1);
         return;
     }
+}
+
+// ---- V08-C2: GGML_CUDA_LSA_AHEAD_GRAPHS (see lsa_ahead_graphs_env) ----
+
+// the entry of a decode attention on a record-page body whose layer takes copy-engine ahead copies, else nullptr
+static qsa_clock_tensor * lsa_ahead_g_entry(const ggml_tensor * node, int dev) {
+    if (!node || node->op != GGML_OP_FLASH_ATTN_EXT || !node->src[0] || !node->src[5] || !node->src[6] ||
+            node->src[0]->ne[1] > 8) {
+        return nullptr;
+    }
+    auto * e = qsa_clock_entry(node->src[5]);
+    if (!e || e->map.cells != GGML_LSA_PAGE_CELLS || !e->map.stage_n || !e->map.ahead_list || !e->ahead_host ||
+            e->device < 0 || (dev >= 0 && e->device != dev)) {
+        return nullptr;
+    }
+    return e;
+}
+
+bool ggml_cuda_lsa_ahead_cut_at(const ggml_cgraph * cgraph, int i) {
+    if (lsa_ahead_blocked || !cgraph || i <= 0 || i >= cgraph->n_nodes) {
+        return false;
+    }
+    return lsa_ahead_g_entry(cgraph->nodes[i], -1) != nullptr ||
+        (lsa_ahead_graphs_env() == 2 && lsa_ahead_g_entry(cgraph->nodes[i - 1], -1) != nullptr);
+}
+
+bool ggml_cuda_lsa_ahead_graph_has_cut(const ggml_cgraph * cgraph) {
+    for (int i = 1; cgraph && i < cgraph->n_nodes; ++i) {
+        if (cgraph->nodes[i]->op == GGML_OP_FLASH_ATTN_EXT && ggml_cuda_lsa_ahead_cut_at(cgraph, i)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+struct lsa_ahead_g_node {
+    int index;
+    qsa_clock_tensor * e;
+    bool ready; // when this replay began, every earlier launch of e's captured reset had finished
+};
+struct lsa_ahead_g_state {
+    std::vector<lsa_ahead_g_node> nodes; // the replayed graph's record-page decode attentions, in node order
+    bool ok = false;                     // no body is read by two of them
+};
+static lsa_ahead_g_state lsa_ahead_g[GGML_CUDA_MAX_DEVICES];
+
+// Queue the copy of e's last offered pick (its mirror) into its stage on the side stream, after everything queued on the
+// compute stream so far, and arm e's stage reset. The caller has checked that: every earlier launch of e's captured
+// reset has finished and this replay's has not been launched yet (so no kernel reads the applied list or the armed
+// word before this replay's reset does); nothing launched from here to e's prepare touches e's stage; a later cut
+// joins the copy before e's chunk is launched. The mirror may be read while an earlier kernel still writes it: every
+// id is range-checked and the reset applies exactly the list copied here, so any mix of old and new ids is a valid
+// (if less useful) list; a record this ubatch seals is dropped by the mark as for every ahead copy.
+static void lsa_ahead_g_issue(ggml_backend_cuda_context & ctx, qsa_clock_tensor * e) {
+    const int dev = e->device;
+    if (!e->mirror_valid || lsa_ahead_pending[dev]) {
+        return;
+    }
+    if (e->g_eager) {
+        // the device's last eager stage reset (it is after this layer's) must have run before the list is rewritten
+        const cudaError_t q = lsa_ahead_g_eager_ev[dev] ? cudaEventQuery(lsa_ahead_g_eager_ev[dev]) : cudaSuccess;
+        if (q != cudaSuccess) {
+            if (cudaPeekAtLastError() == q) (void) cudaGetLastError(); // only the error this query reported
+            ++lsa_ahead_g_not_idle;
+            return;
+        }
+        e->g_eager = false;
+    }
+    const uint32_t sn = e->map.stage_n;
+    const int32_t * mirror = e->ahead_host;
+    int32_t * applied = e->ahead_host + (sn + 1);
+    const int32_t mirror_n = reinterpret_cast<const volatile int32_t *>(mirror)[0];
+    const uint32_t n = std::min<uint32_t>(uint32_t(std::max<int32_t>(mirror_n, 0)), sn);
+    uint32_t k = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        const int32_t r = reinterpret_cast<const volatile int32_t *>(mirror)[1 + i];
+        if (r >= 0 && uint32_t(r) < e->map.records) applied[1 + k++] = r;
+    }
+    std::sort(applied + 1, applied + 1 + k);
+    k = uint32_t(std::unique(applied + 1, applied + 1 + k) - (applied + 1));
+    k = lsa_ahead_budget(k, e->map.stride); // HOSTKV08-INK: no-op unless GGML_H2D_BUDGET_MIB is set
+    applied[0] = int32_t(k);
+    if (k == 0) {
+        return;
+    }
+    if (!lsa_ahead_g_logged) {
+        lsa_ahead_g_logged = true;
+        GGML_LOG_WARN("LSA STAGE AHEAD GRAPHS: first ahead copy in a replayed CUDA graph, layer %d (%u records); "
+            "GGML_CUDA_LSA_AHEAD_GRAPHS=0 turns it off\n", e->map.layer, k);
+    }
+    cudaStream_t side = lsa_ahead_stream[dev];
+    CUDA_CHECK(cudaEventRecord(lsa_ahead_fork[dev], ctx.stream()));
+    CUDA_CHECK(cudaStreamWaitEvent(side, lsa_ahead_fork[dev], 0));
+    const size_t stride = e->map.stride;
+    for (uint32_t j = 0; j < k;) {
+        uint32_t run = 1;
+        while (j + run < k && applied[1 + j + run] == applied[1 + j] + int32_t(run)) ++run;
+        CUDA_CHECK(cudaMemcpyAsync(e->map.stage + size_t(j)*stride, e->host + size_t(applied[1 + j])*stride,
+            size_t(run)*stride, cudaMemcpyHostToDevice, side));
+        ++lsa_ahead_dma_copies;
+        j += run;
+    }
+    CUDA_CHECK(cudaEventRecord(lsa_ahead_done[dev], side));
+    lsa_ahead_pending[dev] = true;
+    e->ahead_host[2*(size_t(sn) + 1)] = 1; // armed: e's reset in this launch applies the list and clears the word
+    ++lsa_ahead_g_issued;
+}
+
+// GGML_CUDA_LSA_AHEAD_GRAPHS: host step of a replay of a graph captured in chunks. cuts[k] = index of the node the
+// (k+1)-th chunk starts with. c = -1: before the first chunk is launched; c >= 0: before the chunk that starts at
+// cuts[c] is launched. Never called while a stream is capturing.
+// The layer about to run (the attention at cuts[c]) first gets its copy joined (the compute stream waits for it), then
+// the next record-page decode attention of the graph gets its copy queued, if it uses the other stage and a later cut
+// sits right before it (that cut joins it). The copy starts after every chunk launched so far, so it overlaps the
+// chunk launched next. With =2 the queueing moves to the cut right after the attention (see lsa_ahead_graphs_env).
+void ggml_cuda_lsa_ahead_replay_cut(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int * cuts,
+        int n_cuts, int c) {
+    const int dev = ctx.device;
+    if (dev < 0 || dev >= GGML_CUDA_MAX_DEVICES || !lsa_ahead_stream[dev] || lsa_ahead_blocked) {
+        return;
+    }
+    lsa_ahead_g_state & st = lsa_ahead_g[dev];
+    qsa_clock_tensor * cur = nullptr;
+    size_t t = 0;
+    if (c < 0) {
+        // called for every replay with the flag on (cuts or not): each captured reset this launch runs is counted
+        st.nodes.clear();
+        st.ok = false;
+        if (!cgraph) {
+            return;
+        }
+        bool twice = false;
+        for (int i = 0; i < cgraph->n_nodes; ++i) {
+            qsa_clock_tensor * e = lsa_ahead_g_entry(cgraph->nodes[i], dev);
+            if (!e) {
+                continue;
+            }
+            for (const auto & seen : st.nodes) {
+                twice = twice || seen.e == e;
+            }
+            const int32_t done_word = reinterpret_cast<const volatile int32_t *>(e->ahead_host)[2*(size_t(e->map.stage_n) + 1) + 1];
+            const uint32_t done = uint32_t(done_word);
+            st.nodes.push_back({ i, e, done == e->g_launched });
+            ++e->g_launched;
+            // the captured resolve writes the mirror on every launch: from the second replay after a KV clear the list
+            // is this layer's again (the clear empties it), so a replay-only run gets its ahead copies back
+            if (e->g_replayed) {
+                e->mirror_valid = true;
+            }
+            e->g_replayed = true;
+        }
+        if (st.nodes.empty() || twice || !cuts || n_cuts <= 0) { // twice: a body read by two attentions of one graph
+            return;
+        }
+        ++lsa_ahead_g_replays;
+        st.ok = true;
+    } else {
+        if (!st.ok || !cuts || c >= n_cuts) {
+            return;
+        }
+        const bool after = lsa_ahead_graphs_env() == 2;
+        size_t j = 0;
+        while (j < st.nodes.size() && st.nodes[j].index != cuts[c] && !(after && st.nodes[j].index + 1 == cuts[c])) ++j;
+        if (j == st.nodes.size()) {
+            return; // a cut that is not at a record-page decode attention (GGML_CUDA_GRAPH_CHUNK)
+        }
+        cur = st.nodes[j].e;
+        if (st.nodes[j].index == cuts[c]) {
+            lsa_ahead_join(ctx.stream(), dev); // cur's copy, if one was queued: it lands before cur's chunk starts
+            if (after) {
+                return; // the cut after cur's attention queues the next copy
+            }
+        }
+        t = j + 1;
+    }
+    if (t >= st.nodes.size()) {
+        return;
+    }
+    const lsa_ahead_g_node & next = st.nodes[t];
+    bool cut_before_next = false;
+    for (int k = c + 1; k < n_cuts; ++k) {
+        cut_before_next = cut_before_next || cuts[k] == next.index;
+    }
+    if (!cut_before_next || (cur && (next.e->map.stage == cur->map.stage || next.e->owner != cur->owner ||
+            next.e->map.records != cur->map.records))) {
+        ++lsa_ahead_g_no_cut;
+        return;
+    }
+    if (!next.ready) {
+        ++lsa_ahead_g_not_idle;
+        return;
+    }
+    lsa_ahead_g_issue(ctx, next.e);
 }

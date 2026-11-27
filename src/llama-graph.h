@@ -1558,6 +1558,21 @@ struct llm_graph_context {
     // LLAMA_LSA_MULTI=1: the LSA builders read lsa_ubatch(), the stream's own rows while a per-stream LSA layer is built
     mutable const llama_ubatch * lsa_ub = nullptr;
     const llama_ubatch & lsa_ubatch() const { return lsa_ub ? *lsa_ub : ubatch; }
+    // LLAMA_LSA_MULTI_BATCH=1: while stream lsa_mb_u of lsa_mb_ns is built, the un-rotated K and Q rows of every stream
+    // (lsa_mb_k, lsa_mb_q; rows stream-major) and that stream's own views of them (lsa_mb_k_u, lsa_mb_q_u). The first
+    // stream of a layer that needs a batched node builds it (keys, summed query, index query); the others take columns.
+    mutable ggml_tensor *       lsa_mb_k   = nullptr;
+    mutable ggml_tensor *       lsa_mb_q   = nullptr;
+    mutable const ggml_tensor * lsa_mb_k_u = nullptr;
+    mutable const ggml_tensor * lsa_mb_q_u = nullptr;
+    mutable int64_t             lsa_mb_u   = 0;
+    mutable int64_t             lsa_mb_ns  = 0;
+    mutable ggml_tensor *       lsa_mb_pn  = nullptr; // [d_idx, T] index keys of every row
+    mutable const ggml_tensor * lsa_mb_wk  = nullptr;
+    mutable ggml_tensor *       lsa_mb_qs  = nullptr; // [d_kv, T] GQA-summed query of every row
+    mutable ggml_tensor *       lsa_mb_qi  = nullptr; // [d_idx, T] index query of every row
+    mutable const ggml_tensor * lsa_mb_wq  = nullptr;
+    mutable bool                lsa_mb_counted = false; // this graph is in the batched-chain graph count
 
     const int64_t n_embd;
     const int64_t n_layer;

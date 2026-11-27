@@ -134,6 +134,8 @@ const llama_lsa_config & llama_lsa_cfg() {
         c.j3_first  = (int) std::max<int64_t>(0, lsa_env_i64("LLAMA_LSA_J3_FIRST", 3));
         c.j3_lead   = lsa_env_i64("LLAMA_LSA_J3_LEAD",  0) != 0;
         c.multi     = lsa_env_i64("LLAMA_LSA_MULTI",    0) != 0;
+        c.multi_batch = c.multi && lsa_env_i64("LLAMA_LSA_MULTI_BATCH", 0) != 0;
+        c.multi_reuse = c.multi ? (int) std::min<int64_t>(2, std::max<int64_t>(0, lsa_env_i64("LLAMA_LSA_MULTI_REUSE", 0))) : 0;
         c.resident_first = (int) std::max<int64_t>(0, lsa_env_i64("LLAMA_LSA_RESIDENT_FIRST", 0));
         c.recall    = lsa_env_i64("LLAMA_LSA_RECALL",    0) != 0;
         c.block     = lsa_env_i64("LLAMA_LSA_BLOCK",     0);
@@ -261,6 +263,8 @@ const llama_lsa_config & llama_lsa_cfg() {
             c.j3 = false;
             c.j3_lead = false;
             c.multi = false;
+            c.multi_batch = false;
+            c.multi_reuse = 0;
         }
         if (c.mode != llama_lsa_config::OFF && c.map_path.empty() && !c.mapless_probe()) {
             LLAMA_LOG_WARN("%s: LLAMA_LSA_MODE set but LLAMA_LSA_MAP is empty, LSA stays off\n", __func__);
@@ -290,7 +294,7 @@ static std::string llama_lsa_describe_cfg(const llama_lsa_config & c) {
        << " topp=" << c.topp << " topp_tau=" << c.topp_tau << " topp_min=" << c.topp_min << " stats=" << (c.stats ? 1 : 0) << " recall=" << (c.recall ? 1 : 0)
        << " spec_recall=" << (c.spec_recall ? 1 : 0)
        << " j3=" << (c.j3 ? 1 : 0) << " j3_a3=" << c.j3_a3 << " j3_a1=" << c.j3_a1 << " j3_prev=" << (c.j3_prev ? 1 : 0)
-       << " j3_first=" << c.j3_first << (c.j3 && c.j3_lead ? " j3_lead=1 j3_ahead=" + std::to_string(c.j3_ahead) : std::string()) << (c.gather ? " gather=1" : "") << (c.multi ? " multi=1" : "") << (c.resident_first > 0 ? " resident_first=" + std::to_string(c.resident_first) : std::string()) << (c.r2_fused ? " r2_fused=1" : "") << (c.r2_sj ? " r2_sj=1" : "") << (c.r2_mult > 0.0 ? " r2_mult=" + std::to_string(c.r2_mult) : std::string()) << " map=" << c.map_path;
+       << " j3_first=" << c.j3_first << (c.j3 && c.j3_lead ? " j3_lead=1 j3_ahead=" + std::to_string(c.j3_ahead) : std::string()) << (c.gather ? " gather=1" : "") << (c.multi ? " multi=1" : "") << (c.multi_batch ? " multi_batch=1" : "") << (c.multi_reuse ? " multi_reuse=" + std::to_string(c.multi_reuse) : std::string()) << (c.resident_first > 0 ? " resident_first=" + std::to_string(c.resident_first) : std::string()) << (c.r2_fused ? " r2_fused=1" : "") << (c.r2_sj ? " r2_sj=1" : "") << (c.r2_mult > 0.0 ? " r2_mult=" + std::to_string(c.r2_mult) : std::string()) << " map=" << c.map_path;
     return os.str();
 }
 
@@ -432,6 +436,49 @@ bool llama_lsa_graph_reuse_on() {
                 c.score_log.empty() && c.resident <= 0.0 && !c.resident_auto;
     }();
     return on;
+}
+
+bool llama_lsa_multi_reuse_on() {
+    static const bool on = [] {
+        const auto & c = llama_lsa_cfg();
+        return c.multi && c.multi_reuse > 0 && c.idx_cache && c.pick_every <= 1 && !c.pick_check && c.min_pos <= 0 &&
+                c.dump.empty() && c.score_log.empty() && !c.j3 &&
+                (c.multi_reuse >= 2 || (c.resident <= 0.0 && !c.resident_auto));
+    }();
+    return on;
+}
+
+void llama_lsa_multi_reuse_note(int what) {
+    static thread_local bool accepted = false;
+    if (what == 1) {
+        accepted = true;
+        return;
+    }
+    if (!accepted) {
+        return;
+    }
+    accepted = false;
+    if (what == 2) {
+        static std::atomic<uint64_t> n_kept{0};
+        const uint64_t n = n_kept.fetch_add(1, std::memory_order_relaxed) + 1;
+        if ((n & (n - 1)) == 0) {
+            LLAMA_LOG_WARN("%s: LSA multi-stream graph reuse: %llu graphs reused (LLAMA_LSA_MULTI_REUSE=%d)\n", __func__,
+                    (unsigned long long) n, llama_lsa_cfg().multi_reuse);
+        }
+    }
+}
+
+bool llama_lsa_chunk_is_stream(const int32_t * pos, const int32_t * n_seq_id, int32_t * const * seq_id, uint32_t o, uint32_t n,
+        int32_t strm) {
+    if (pos == nullptr || n_seq_id == nullptr || seq_id == nullptr || n == 0 || strm < 0 || pos[o] == 0) {
+        return false;
+    }
+    for (uint32_t i = o; i < o + n; ++i) {
+        if (n_seq_id[i] != 1 || seq_id[i] == nullptr || llama_lsa_stream_of(seq_id[i][0]) != strm) {
+            return false;
+        }
+    }
+    return true;
 }
 
 std::string llama_lsa_check_cache(uint32_t bits_k, uint32_t bits_v, ggml_type body, ggml_type type_k, ggml_type type_v) {

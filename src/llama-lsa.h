@@ -186,6 +186,17 @@ struct llama_lsa_config {
     // LSA side caches (index, block means, staging ring, pick, owner) per stream and builds the LSA mask per stream, so
     // every slot runs LSA at once. Off: one set, one owner (unchanged). Refused with LLAMA_LSA_PACKED, _J3 and _GATHER.
     bool        multi     = false;
+    // LLAMA_LSA_MULTI_BATCH=1 (opt-in, needs LLAMA_LSA_MULTI=1): the part of the per-stream chain that only reads the
+    // ubatch's own rows runs once for all streams: the index keys rms_norm(Wk^T k) and the index query Wq^T sum_g(q)
+    // are one node each over every row, and each stream takes its columns. Same math per row; the matmul sees more
+    // columns at once, so the last bits may differ from the per-stream nodes. Off: one chain per stream (unchanged).
+    bool        multi_batch = false;
+    // LLAMA_LSA_MULTI_REUSE=1|2 (opt-in, needs LLAMA_LSA_MULTI=1): a graph built under LLAMA_LSA_MULTI may be kept for
+    // the next ubatch (default: rebuilt every ubatch) when each stream chunk is still the same sequence, no chunk starts
+    // at position 0, every stream's attended length is unchanged, its caches are settled (nothing to commit) and no LSA
+    // cache changed since the build (llama_lsa_graph_gen). 1 = under the settings LLAMA_LSA_GRAPH_REUSE accepts (no
+    // resident slots); 2 = also with resident slots (LLAMA_LSA_RESIDENT / _MIB; never J3). See llama_lsa_multi_reuse_on.
+    int         multi_reuse = 0;
     // LLAMA_LSA_RESIDENT_FIRST=N (opt-in, MULTI4LSA W4): with LLAMA_LSA_RESIDENT the first N mapped LSA layers keep their
     // whole body on the card (no slots, no fetch), independent of J3; 0 = off (J3 keeps its own _J3_FIRST rule)
     int         resident_first = 0;
@@ -257,6 +268,16 @@ ggml_tensor * llama_lsa_build_recall_pick(ggml_context * ctx, ggml_tensor * scor
 // LLAMA_LSA_GRAPH_REUSE=1 and no setting whose graph depends on more than (n_tokens, n_kv, settled caches): pick reuse,
 // min_pos, dumps/score logs and the resident paths keep rebuilding per ubatch
 bool llama_lsa_graph_reuse_on();
+// LLAMA_LSA_MULTI_REUSE and a configuration it serves (the rules of llama_lsa_graph_reuse_on; level 2 lifts the
+// resident-slot rule); LLAMA_LSA_GRAPH_REUSE itself is not needed
+bool llama_lsa_multi_reuse_on();
+// gate count of LLAMA_LSA_MULTI_REUSE (this thread). 1: an attention input of the graph being checked accepts the kept
+// graph. 2 / 0: llama_context kept / rebuilt that graph; a kept graph with an accepting input is counted and logged at
+// powers of two ("LSA multi-stream graph reuse: N graphs reused"). No-op unless llama_lsa_multi_reuse_on().
+void llama_lsa_multi_reuse_note(int what);
+// rows [o, o + n) of a ubatch are one sequence each, all of the stream strm, and the first is not position 0
+bool llama_lsa_chunk_is_stream(const int32_t * pos, const int32_t * n_seq_id, int32_t * const * seq_id, uint32_t o, uint32_t n,
+        int32_t strm);
 // bumped whenever a built LSA graph may have gone stale: a cache entry was created, invalidated, forgotten or restored
 uint64_t llama_lsa_graph_gen();
 

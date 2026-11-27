@@ -18145,7 +18145,10 @@ static bool ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
     bool graph_failed = false;
 #ifdef USE_CUDA_GRAPH
     // [GLCHUNK] chunked capture state: chunk_next = node index of the next cut (INT_MAX = no cuts this capture)
-    ggml_cuda_graph * chunk_graph = use_cuda_graph && ggml_cuda_graph_chunk_nodes() > 0 ? cuda_ctx->cuda_graph(graph_key) : nullptr;
+    // (V08-C2, GGML_CUDA_LSA_AHEAD_GRAPHS: also cuts at record-page decode attentions, with or without GGML_CUDA_GRAPH_CHUNK)
+    bool lsa_cut = use_cuda_graph && cuda_graph_update_required && ggml_cuda_lsa_ahead_graphs();
+    ggml_cuda_graph * chunk_graph = use_cuda_graph && (ggml_cuda_graph_chunk_nodes() > 0 || ggml_cuda_lsa_ahead_graphs()) ?
+        cuda_ctx->cuda_graph(graph_key) : nullptr;
     int    chunk_next  = INT_MAX;
     size_t n_chunk_cut = 0;
 #endif
@@ -18433,19 +18436,25 @@ static bool ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             if (use_cuda_graph && cuda_graph_update_required && chunk_graph != nullptr && chunk_graph->chunk_state == 1 &&
                     shexp_runs.empty() && stream_ctx.concurrent_events.empty() && !should_launch_concurrent_events &&
                     kv_stream_runtimes.empty() && cuda_ctx->curr_stream_no == 0) {
-                chunk_next = ggml_cuda_graph_chunk_first();
+                chunk_next = ggml_cuda_graph_chunk_nodes() > 0 ? ggml_cuda_graph_chunk_first() : INT_MAX;
+            } else {
+                lsa_cut = false;
+            }
+            if (use_cuda_graph && cuda_graph_update_required && chunk_graph != nullptr) {
+                chunk_graph->chunk_cut_node.clear();
             }
 #endif
 
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
 #ifdef USE_CUDA_GRAPH
-                if (i >= chunk_next && i + 32 <= cgraph->n_nodes && !is_concurrent_event_active && shexp_state == 0 &&
-                        cuda_ctx->curr_stream_no == 0) {
+                if (((i >= chunk_next && i + 32 <= cgraph->n_nodes) || (lsa_cut && ggml_cuda_lsa_ahead_cut_at(cgraph, i))) &&
+                        !is_concurrent_event_active && shexp_state == 0 && cuda_ctx->curr_stream_no == 0) {
                     const int cut = ggml_cuda_graph_capture_cut_ok(cuda_ctx->stream());
                     if (cut < 0) {
                         chunk_graph->chunk_state = -1;  // a side stream is open here: this graph stays whole from now on
                         chunk_next = INT_MAX;
+                        lsa_cut = false;
                         static std::atomic<int> n_logged{0};
                         if (n_logged.fetch_add(1) < 4) {
                             GGML_LOG_INFO("%s: [GLCHUNK] graph %016llx: no safe cut at node %d (side-stream work open), "
@@ -18454,7 +18463,11 @@ static bool ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     } else if (cut > 0) {
                         ggml_cuda_graph_chunk_launch(cuda_ctx, chunk_graph, graph_key, n_chunk_cut++);
                         CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
-                        chunk_next = chunk_graph->chunk_state == 1 ? i + ggml_cuda_graph_chunk_nodes() : INT_MAX;
+                        chunk_next = chunk_graph->chunk_state == 1 && ggml_cuda_graph_chunk_nodes() > 0 ? i + ggml_cuda_graph_chunk_nodes() : INT_MAX;
+                        lsa_cut = lsa_cut && chunk_graph->chunk_state == 1;
+                        if (ggml_cuda_lsa_ahead_graphs()) {
+                            chunk_graph->chunk_cut_node.push_back(i);
+                        }
                     }
                 }
 #endif
@@ -18856,9 +18869,20 @@ static bool ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             }
             // Launch graph (and, for a graph captured in chunks, the chunks after the first, in order)
             const int64_t t_launch = ggml_cuda_launch_stats_enabled() ? ggml_time_us() : 0;
+            // V08-C2 (GGML_CUDA_LSA_AHEAD_GRAPHS): a replay runs the stage-ahead host step at its start and at every cut
+            const bool lsa_replay = !cuda_graph_update_required && ggml_cuda_lsa_ahead_graphs();
+            const bool lsa_cuts_ok = lsa_replay && graph->chunk_cut_node.size() == graph->chunk_tail.size();
+            const int * lsa_cuts = lsa_cuts_ok ? graph->chunk_cut_node.data() : nullptr;
+            const int n_lsa_cuts = lsa_cuts_ok ? (int) graph->chunk_cut_node.size() : 0;
+            if (lsa_replay) {
+                ggml_cuda_lsa_ahead_replay_cut(*cuda_ctx, cgraph, lsa_cuts, n_lsa_cuts, -1);
+            }
             CUDA_CHECK(cudaGraphLaunch(graph->instance, cuda_ctx->stream()));
-            for (cudaGraphExec_t exec : graph->chunk_tail) {
-                CUDA_CHECK(cudaGraphLaunch(exec, cuda_ctx->stream()));
+            for (size_t k = 0; k < graph->chunk_tail.size(); ++k) {
+                if (n_lsa_cuts > 0) {
+                    ggml_cuda_lsa_ahead_replay_cut(*cuda_ctx, cgraph, lsa_cuts, n_lsa_cuts, (int) k);
+                }
+                CUDA_CHECK(cudaGraphLaunch(graph->chunk_tail[k], cuda_ctx->stream()));
             }
             if (ggml_cuda_launch_stats_enabled()) {
                 ggml_cuda_launch_stats_add(cgraph->n_nodes, t_launch - g_cuda_graph_compute_t_entry, ggml_time_us() - t_launch);
@@ -19202,10 +19226,11 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         }
     }
     // [GLCHUNK] a replayed graph that passed the chain check is captured once more, in chunks
-    if (use_cuda_graph && !cuda_graph_update_required && ggml_cuda_graph_chunk_nodes() > 0) {
+    if (use_cuda_graph && !cuda_graph_update_required && (ggml_cuda_graph_chunk_nodes() > 0 || ggml_cuda_lsa_ahead_graphs())) {
         ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
         if (graph->chunk_state == 1 && !graph->chunk_tried && graph->instance != nullptr &&
-                cgraph->n_nodes > ggml_cuda_graph_chunk_first() + 32) {
+                ((ggml_cuda_graph_chunk_nodes() > 0 && cgraph->n_nodes > ggml_cuda_graph_chunk_first() + 32) ||
+                 (ggml_cuda_lsa_ahead_graphs() && ggml_cuda_lsa_ahead_graph_has_cut(cgraph)))) {
             cuda_graph_update_required = true;
         }
     }

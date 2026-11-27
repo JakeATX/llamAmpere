@@ -11,6 +11,7 @@
 #include "../ggml/src/ggml-backend-moe-cache.h"
 #include "ggml.h"
 #include "ggml-backend-bookkeep.h"
+#include "ggml-h2d-budget.h"
 #include "llama-arch.h"
 #include "llama-batch.h"
 #include "llama-ext.h"
@@ -6411,6 +6412,7 @@ build_graph:
         if (bookkeep_perf) {
             bookkeep_perf->graph_reuse_calls.fetch_add(1, std::memory_order_relaxed);
         }
+        llama_lsa_multi_reuse_note(2); // LLAMA_LSA_MULTI_REUSE gate count (no-op unless an LSA multi input accepted)
         if (vg_slot > 0 && !(vg_logged_reuse & (1u << vg_slot))) {
             vg_logged_reuse |= 1u << vg_slot;
             vgraph_log_vram("first reuse", vg_slot);
@@ -6421,6 +6423,7 @@ build_graph:
         if (bookkeep_perf) {
             bookkeep_perf->graph_rebuild_calls.fetch_add(1, std::memory_order_relaxed);
         }
+        llama_lsa_multi_reuse_note(0); // an accepting LSA multi input whose graph is rebuilt after all is not counted
         gf_res_prev_active = nullptr;
         res->reset();
 
@@ -12151,6 +12154,7 @@ ggml_status llama_context::graph_compute(ggml_cgraph * gf, bool batched, bool cp
     if (moe_cache) {
         moe_cache->og_prepare(); // fork (ONEGRAPH): no-op unless LLAMA_MOE_ONEGRAPH=1
     }
+    ggml_h2d_budget_round(); // HOSTKV08-INK: no-op unless GGML_H2D_BUDGET_MIB is set
 
     LLAMA_HOSTPROF_SCOPE(model.arch == LLM_ARCH_DFLASH ? "dft.compute_submit" : "tgt.compute_submit");
     auto * bookkeep_perf = llama_bookkeep_context_bucket(cparams.ctx_type);

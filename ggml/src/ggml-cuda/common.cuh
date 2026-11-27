@@ -1480,6 +1480,7 @@ struct ggml_cuda_graph {
     uint64_t uid = 0;
     uint64_t moe_cache_generation = 0;
     uint64_t lsa_j3_generation = 0; // GGML_CUDA_LSA_J3_GRAPHS: see ggml_cuda_lsa_j3_generation
+    std::vector<int> chunk_cut_node; // GGML_CUDA_LSA_AHEAD_GRAPHS: first node of each tail chunk (empty unless the flag is on)
     int64_t last_used_time = 0;
     int stable_calls = 0; // warmup: calls in a row with no property change (GGML_CUDA_GRAPH_WARMUP)
     uint64_t row_sig = 0; // GGML_CUDA_GRAPH_SUPERSEDE: first/last node op + shape at warmup (0 = not set)
