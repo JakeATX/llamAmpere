@@ -476,7 +476,10 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     ms.add_kv(LLM_KV_ATTENTION_Q_LORA_RANK,            (arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41) ? uint32_t(64) : uint32_t(512));
     ms.add_kv(LLM_KV_ATTENTION_KV_LORA_RANK,           uint32_t(512));
     ms.add_kv(LLM_KV_ATTENTION_RELATIVE_BUCKETS_COUNT, uint32_t(8));
-    ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW,         n_ctx/8);
+    // Inkling 2: the window equals the relative-bias extent as in every released file (1024 / 1024). The dummy also gets
+    // the optional shared attn_norm on its full-attention layers, which then size their bias table by the window
+    // (models/inkling2.cpp n_extent); a window != extent gives those layers a table the INKREL split does not take
+    ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW,         (arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) ? uint32_t(16) : n_ctx/8);
 
     if (arch == LLM_ARCH_MAION_CODER) {
         ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, std::vector<uint32_t>{1, 1, 0, 0});
