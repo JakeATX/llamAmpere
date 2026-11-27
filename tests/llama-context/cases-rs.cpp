@@ -512,9 +512,9 @@ struct case_shared_seq_reserve : ctx_test {
 // and decode 4 tokens from the new end; compare their logits against a fresh context that decoded the same tokens without
 // the rollback (same ubatch split, cut at the new end). Every accepted r >= 2 is also tried as two pending seq_rm calls
 // (r - 1, then 1 more) before the decode, held to the same bar. Coarse negative control: the same probe against the
-// reference one token short must fail the bar. That control also moves the attention KV and the positions; a
-// recurrent-only wrong snapshot (restore index off by one, attention KV right) is shown to fail the bar on every dummy
-// model and layout by a throwaway mutation run (lane notes), not in this binary
+// reference one token short must fail the bar. That control also moves the attention KV and the positions; that a
+// recurrent-only wrong snapshot (restore index off by one, attention KV right) fails the bar on every dummy model was
+// shown by a throwaway mutation build (lane notes), not in this binary
 struct case_rollback_exact : ctx_test {
     test_group group() const override { return TEST_GROUP_RS; }
 
