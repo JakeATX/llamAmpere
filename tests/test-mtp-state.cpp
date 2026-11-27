@@ -3612,6 +3612,70 @@ static void run_tail_chunks(llama_model * model, const cache_config & config, ui
             config.name, ub, boundary / ub, remainder, cold_error, cache_error);
 }
 
+// LLAMA_KV_EMPTY_RESTORE_CLEAR is read on every restore, so the test can switch it
+static void empty_restore_flag(bool on) {
+#ifdef _WIN32
+    _putenv_s("LLAMA_KV_EMPTY_RESTORE_CLEAR", on ? "1" : "");
+#else
+    if (on) {
+        setenv("LLAMA_KV_EMPTY_RESTORE_CLEAR", "1", 1);
+    } else {
+        unsetenv("LLAMA_KV_EMPTY_RESTORE_CLEAR");
+    }
+#endif
+}
+
+static void run_empty_seq_restore() {
+    llama_model_ptr model(make_model(false, {}, LLM_ARCH_LLAMA));
+    size_t cases = 0;
+    for (auto type : { GGML_TYPE_F16, GGML_TYPE_Q8_0 }) {
+        for (bool unified : { false, true }) {
+            auto cp = llama_context_default_params();
+            cp.n_ctx = 768;
+            cp.n_batch = cp.n_ubatch = 8;
+            cp.n_seq_max = 3;
+            cp.n_threads = cp.n_threads_batch = 2;
+            cp.offload_kqv = false;
+            cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+            cp.kv_unified = unified;
+            cp.type_k = cp.type_v = type;
+            llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+            require(ctx != nullptr, "create empty restore context");
+            auto snapshot = [&](llama_seq_id seq) {
+                std::vector<uint8_t> bytes(llama_state_seq_get_size(ctx.get(), seq));
+                require(!bytes.empty() && llama_state_seq_get_data(ctx.get(), bytes.data(), bytes.size(), seq) == bytes.size(), "save empty restore fixture");
+                return bytes;
+            };
+            const auto empty = snapshot(0);
+            common_batch batch(ctx.get());
+            for (llama_seq_id seq : { 0, 2 }) {
+                for (llama_pos pos = 0; pos < 3; ++pos) { batch.add(token_at(pos + seq), pos, seq, true); }
+            }
+            require(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0, "populate both restore sequences");
+            const auto populated = snapshot(0);
+            const auto other = snapshot(2);
+            for (auto flags : { llama_state_seq_flags(0), llama_state_seq_flags(LLAMA_STATE_SEQ_FLAGS_KEEP_LAYOUT) }) {
+                require(llama_memory_seq_pos_max(llama_get_memory(ctx.get()), 0) == 2, "destination has live rows before empty restore");
+                // flag off: the base behaviour, the destination keeps its cells
+                empty_restore_flag(false);
+                require(llama_state_seq_set_data_ext(ctx.get(), empty.data(), empty.size(), 0, flags) == empty.size(), "load empty sequence, flag off");
+                require(snapshot(0) == populated && snapshot(2) == other, "flag off: empty restore leaves the cache as it was");
+                empty_restore_flag(true);
+                require(llama_state_seq_set_data_ext(ctx.get(), empty.data(), empty.size(), 0, flags) == empty.size(), "load empty sequence over live destination");
+                require(llama_memory_seq_pos_min(llama_get_memory(ctx.get()), 0) == -1 &&
+                        llama_memory_seq_pos_max(llama_get_memory(ctx.get()), 0) == -1, "empty restore removes destination KV");
+                require(snapshot(0) == empty && snapshot(2) == other, "empty restore preserves other sequence bytes");
+                require(llama_state_seq_set_data(ctx.get(), populated.data(), populated.size(), 0) == populated.size(), "restore populated sequence with empty file streams");
+                require(snapshot(0) == populated && snapshot(2) == other, "empty file streams preserve populated restore and other sequence");
+                empty_restore_flag(false);
+                ++cases;
+            }
+        }
+    }
+    require(cases == 8, "all empty restore cases ran");
+    printf("EMPTY_SEQ_RESTORE CPU cases=8/8 f16 q8_0 unified split flag_off_keep empty_clear populated_restore other_sequence_bytes PASS\n");
+}
+
 static void run_memoryless_state(llama_model * model, const char * path) {
     auto cp = llama_context_default_params();
     cp.n_ctx = 512;
@@ -3861,6 +3925,11 @@ int main(int argc, char ** argv) {
             llama_backend_free();
             return 0;
         }
+        if (argc == 2 && std::strcmp(argv[1], "--empty-seq-restore-only") == 0) {
+            run_empty_seq_restore();
+            llama_backend_free();
+            return 0;
+        }
         if (argc >= 2 && std::strcmp(argv[1], "--tail-chunks") == 0) {
             ggml_backend_dev_t device = nullptr;
             if (argc == 4 && std::strcmp(argv[2], "--device") == 0) {
@@ -4012,6 +4081,7 @@ int main(int argc, char ** argv) {
             llama_backend_free();
             return 0;
         }
+        run_empty_seq_restore();
         run_failed_helper(model);
         const cache_config configs[] = {
             { "q8_0/q8_0", GGML_TYPE_Q8_0, GGML_TYPE_Q8_0 },
