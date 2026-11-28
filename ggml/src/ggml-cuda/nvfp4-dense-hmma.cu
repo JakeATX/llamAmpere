@@ -27,7 +27,9 @@ bool ggml_cuda_nvfp4_dense_hmma_enabled() {
 static bool nvfp4_dense_t1_enabled() {
     static const bool on = [] {
         const char * e = getenv("GGML_CUDA_NVFP4_DENSE_T1");
-        return !e || !*e || atoi(e) != 0;
+        // Default OFF: legacy MMVQ already saturates ~878 GB/s (94% of RTX 3090 GDDR6X peak) at T=1;
+        // set GGML_CUDA_NVFP4_DENSE_T1=1 to opt into direct-FP32 T=1 ring (~1e-7 rel_l2).
+        return e && *e && atoi(e) != 0;
     }();
     return on;
 }
@@ -786,9 +788,13 @@ static int dense_hmma_pick_bn(const int M, const int N) {
     if (N <= 32) {
         return 32;
     }
-    if (N <= 96) {
-        // Keep >= 80 CTAs active on 82-SM sm_86 when M is moderate (4096..6144)
-        return (M <= 6144 && N >= 48) ? 32 : 64;
+    if (N <= 64) {
+        // Keep >= 128 CTAs active on 82-SM sm_86 when M is moderate (4096..6144)
+        return (M <= 6144) ? 32 : 64;
+    }
+    // BN=64 (BM=64, STAGES=3, 3 CTAs/SM = 24 warps/SM, 227.5 FLOP/B > 152 ridge) hides long-K DRAM latency
+    if ((N + 63) / 64 <= 65535) {
+        return 64;
     }
     return 128;
 }
@@ -857,9 +863,9 @@ bool ggml_cuda_nvfp4_dense_hmma_try(
     } else if (bn == 16) {
         dense_hmma_launch_cfg<64, 16, 3, 128, 4>(w_ptr, stride_blk, x_f16, x_sc, y_ptr, M, N, K, s_ptr, ctx.device, stream);
     } else if (bn == 32) {
-        dense_hmma_launch_cfg<128, 32, 3, 256, 3>(w_ptr, stride_blk, x_f16, x_sc, y_ptr, M, N, K, s_ptr, ctx.device, stream);
+        dense_hmma_launch_cfg<64, 32, 3, 128, 4>(w_ptr, stride_blk, x_f16, x_sc, y_ptr, M, N, K, s_ptr, ctx.device, stream);
     } else if (bn == 64) {
-        dense_hmma_launch_cfg<128, 64, 3, 256, 2>(w_ptr, stride_blk, x_f16, x_sc, y_ptr, M, N, K, s_ptr, ctx.device, stream);
+        dense_hmma_launch_cfg<64, 64, 3, 256, 3>(w_ptr, stride_blk, x_f16, x_sc, y_ptr, M, N, K, s_ptr, ctx.device, stream);
     } else {
         dense_hmma_launch_cfg<64, 128, 2, 256, 2>(w_ptr, stride_blk, x_f16, x_sc, y_ptr, M, N, K, s_ptr, ctx.device, stream);
     }

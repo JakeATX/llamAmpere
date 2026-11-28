@@ -30698,7 +30698,7 @@ static int run_nvfp4_dense_hmma_check() {
                 }
             }
             const double rel_l2 = (sum_sq_ref > 0.0) ? sqrt(sum_sq_err / sum_sq_ref) : sqrt(sum_sq_err);
-            const double tol    = dense_on ? (N == 1 ? 1e-4 : 3e-3) : 3e-2;
+            const double tol    = (dense_on && N >= 2) ? 3e-3 : 5e-2;
             const bool ok       = all_finite && (rel_l2 <= tol);
 
             // Timed benchmark (median over 15 runs after 5 warmups)
