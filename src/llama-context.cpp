@@ -10,6 +10,7 @@
 #define LLAMA_OUTPUT_RESERVE_MIN 8
 
 #include "../ggml/src/ggml-backend-moe-cache.h"
+#include "../ggml/src/ggml-backend-impl.h" // [TSPLITBS] ggml_backend_is_meta, ggml_backend_meta_simple_backend
 #include "ggml.h"
 #include "ggml-backend-bookkeep.h"
 #include "ggml-h2d-budget.h"
@@ -598,6 +599,31 @@ static const llm_fused_op_probe llm_fused_op_top_k_mask_probe = {
     /*.n_tokens_per_seq =*/ 1,
 };
 
+// [TSPLITBS] LLAMA_TSPLIT_BACKEND_SAMPLER: "1" = backend sampler chains run on one card under -sm tensor in MTP draft
+// contexts only; "2" = in every context (also the target, where the server then turns on GPU top-K verification);
+// unset or anything else = off (the chains fall back to CPU sampling there).
+// Why "1" skips the target: the gather to one card is host-staged (no peer access between the cards on our boards),
+// so GPU verification moves the (w+1) x n_vocab verify rows D2H and back H2D, where CPU verification reads them once.
+// GH #143 gate r4 (Taichi 2x3090, 27B): verify +0.7 ms/round with the target included.
+static bool llama_tsplit_backend_sampler_wanted(llama_context_type ctx_type) {
+    const char * env = getenv("LLAMA_TSPLIT_BACKEND_SAMPLER");
+    if (env == nullptr) {
+        return false;
+    }
+    if (strcmp(env, "2") == 0) {
+        return true;
+    }
+    return strcmp(env, "1") == 0 && ctx_type == LLAMA_CONTEXT_TYPE_MTP;
+}
+
+// [TSPLITVOCAB] LLAMA_TSPLIT_DRAFT_VOCAB: "1" = under -sm tensor the MTP draft context keeps its vocabulary shortlist as a
+// non-split copy of the shortlisted head rows on the sampler card (needs LLAMA_TSPLIT_BACKEND_SAMPLER=1); unset or
+// anything else = off (the draft scores the full sharded head, as before)
+static bool llama_tsplit_draft_vocab_wanted() {
+    const char * env = getenv("LLAMA_TSPLIT_DRAFT_VOCAB");
+    return env != nullptr && strcmp(env, "1") == 0;
+}
+
 llama_context::llama_context(const llama_model & model, llama_context_params params) :
     model(model),
     cvec(std::make_unique<llama_adapter_cvec>()),
@@ -824,7 +850,12 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
             path = nullptr;
         }
         if (path != nullptr && path[0] != '\0') {
-            if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && (cparams.output_dev == nullptr || model.dspine_codebook == nullptr)) {
+            if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
+                    llama_tsplit_draft_vocab_wanted()) {
+                // [TSPLITVOCAB] LLAMA_TSPLIT_DRAFT_VOCAB=1: built after the backends exist, on the sampler card
+                draft_vocab_tsplit_path = path;
+                draft_vocab_tsplit_hot  = params.draft_vocab_hot;
+            } else if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && (cparams.output_dev == nullptr || model.dspine_codebook == nullptr)) {
                 // the head is sharded across the Meta device and backend sampling is unavailable there:
                 // the draft scores the full head, so the map tensor is not created (see draft_vocab_direct)
                 LLAMA_LOG_WARN("%s: --spec-draft-vocab-map is not used with SPLIT_MODE_TENSOR, the draft scores the full head\n", __func__);
@@ -1349,6 +1380,71 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                     throw std::runtime_error(format("failed to initialize %s backend", ggml_backend_dev_name(dev_other.dev)));
                 }
                 backends.emplace_back(backend);
+            }
+        }
+
+        // [TSPLITBS] LLAMA_TSPLIT_BACKEND_SAMPLER=1: under tensor split the backend sampler chains (draft top-k, -bs)
+        // run on the meta device's first card instead of falling back to CPU sampling; build_sampling() gathers the
+        // vocab-split logits rows onto it. Unset or 0 = off (CPU sampling, as before).
+        // Scope: the extra card must only ever run the sampler nodes. The scheduler offers every op whose weight sits
+        // in host memory to each higher-priority backend (op offload), and this card would accept prompt matmuls, so
+        // the flag is refused (CPU sampling, as with the flag off) when any weight other than the token embedding is in
+        // host memory (-ngl below all layers, -ot / CPU-MoE overrides, host expert buffers).
+        const char * tsplitbs_host_weight = nullptr;
+        if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && llama_tsplit_backend_sampler_wanted(cparams.ctx_type)) {
+            if (model.has_tensor_overrides()) {
+                tsplitbs_host_weight = "tensor buffer overrides (-ot / CPU-MoE)";
+            } else if (model.n_gpu_layers() <= model.hparams.n_layer_all) {
+                tsplitbs_host_weight = "-ngl below all layers";
+            } else {
+                for (const auto & [name, t] : model.tensors_by_name) {
+                    if (t == model.tok_embd || t->buffer == nullptr) {
+                        continue;
+                    }
+                    if (ggml_backend_buffer_is_host(t->buffer)) {
+                        tsplitbs_host_weight = name.c_str();
+                        break;
+                    }
+                }
+            }
+            if (tsplitbs_host_weight) {
+                LLAMA_LOG_WARN("%s: [TSPLITBS] LLAMA_TSPLIT_BACKEND_SAMPLER=1 ignored: weights in host memory (%s); "
+                        "using CPU sampling\n", __func__, tsplitbs_host_weight);
+            }
+        }
+        if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && llama_tsplit_backend_sampler_wanted(cparams.ctx_type) && !tsplitbs_host_weight) {
+            for (auto & backend : backends) {
+                if (!ggml_backend_is_meta(backend.get()) || ggml_backend_meta_n_backends(backend.get()) == 0) {
+                    continue;
+                }
+                ggml_backend_dev_t dev0 = ggml_backend_get_device(ggml_backend_meta_simple_backend(backend.get(), 0));
+                ggml_backend_t bs = dev0 ? ggml_backend_dev_init(dev0, nullptr) : nullptr;
+                if (bs == nullptr) {
+                    LLAMA_LOG_WARN("%s: [TSPLITBS] cannot start a %s backend for the samplers; using CPU sampling\n",
+                            __func__, dev0 ? ggml_backend_dev_name(dev0) : "first-card");
+                    break;
+                }
+                backend_tsplit_sampler = bs;
+                // WARN, not INFO: the server's default verbosity drops library INFO lines, and the gate greps this line
+                LLAMA_LOG_WARN("%s: [TSPLITBS] backend samplers run on %s (LLAMA_TSPLIT_BACKEND_SAMPLER=%s, %s context)\n",
+                        __func__, ggml_backend_dev_name(dev0), getenv("LLAMA_TSPLIT_BACKEND_SAMPLER"),
+                        cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP ? "MTP draft" : "non-MTP");
+                break;
+            }
+            if (backend_tsplit_sampler) {
+                backends.emplace_back(backend_tsplit_sampler);
+            }
+        }
+
+        // [TSPLITVOCAB] the draft shortlist head is a plain (non-split) copy of the shortlisted rows on the sampler card:
+        // the shortlist logits are then computed where the sampler chain runs, no logits gather
+        if (!draft_vocab_tsplit_path.empty()) {
+            if (backend_tsplit_sampler) {
+                draft_vocab_tsplit_backend = backend_tsplit_sampler;
+                init_draft_vocab(draft_vocab_tsplit_path.c_str(), draft_vocab_tsplit_hot);
+            } else {
+                LLAMA_LOG_WARN("%s: [TSPLITVOCAB] LLAMA_TSPLIT_DRAFT_VOCAB=1 ignored: needs the sampler card "
+                        "(LLAMA_TSPLIT_BACKEND_SAMPLER=1); the draft scores the full head\n", __func__);
             }
         }
 
@@ -1998,6 +2094,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
         if (cparams.moe_cache_size > 0 && !model.no_alloc()) {
             // fork (INKMISS): LLAMA_INK_HOST_ARENA / LLAMA_INK_HOST_PIN move or page-lock the host experts (no-op unset)
             for (ggml_backend_t backend : backend_ptrs) {
+                if (backend == backend_tsplit_sampler) { continue; } // [TSPLITBS] sampler-only card
                 ggml_backend_dev_t dev = ggml_backend_get_device(backend);
                 if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
                     llama_ink_host_prepare(model, ggml_backend_dev_buffer_type(dev));
@@ -2029,6 +2126,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
             // without the streamer, prompt ubatches stay at 512 rows (the MoE cache batch cap), as with -ub 512
             if (llama_ink_stream::wanted(model) && !model.no_alloc()) {
                 for (ggml_backend_t backend : backend_ptrs) {
+                    if (backend == backend_tsplit_sampler) { continue; } // [TSPLITBS] sampler-only card
                     ggml_backend_dev_t dev = ggml_backend_get_device(backend);
                     if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
                         ink_stream = std::make_unique<llama_ink_stream>(model, backend);
@@ -2510,6 +2608,71 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot) {
                 source.c_str(), ggml_type_name(ct), ggml_nbytes(draft_vocab.compact) / 1024.0 / 1024.0, ggml_backend_buft_name(hb),
                 all_same ? "rows copied" : "rows of the compact type copied, other tier types requantized",
                 (unsigned long long) rh.h);
+        return;
+    }
+
+    // [TSPLITVOCAB] tensor split (LLAMA_TSPLIT_DRAFT_VOCAB=1, MTP context): the head is sharded by vocab rows across the
+    // cards, so the one-row-expert path over it does not exist. The shortlist head is a plain copy of the shortlisted
+    // head rows (same type, raw bytes: each score is the same row dot product as on the full head) on the sampler card,
+    // with the id map beside it; the draft graph scores it there and the backend sampler chain reads the logits on the
+    // same card. The hot tail stays live: draft_vocab_apply copies replaced rows out of the sharded head (row reads).
+    if (draft_vocab_tsplit_backend != nullptr) {
+        ggml_backend_buffer_type_t hb = ggml_backend_buffer_get_type(head->buffer);
+        ggml_backend_buffer_type_t tb = ggml_backend_get_default_buffer_type(draft_vocab_tsplit_backend);
+        const char * why = nullptr;
+        if (!ggml_backend_buft_is_meta(hb)) {
+            why = "head is not on the tensor-split device";
+        } else if (n_sel >= head->ne[1]) {
+            why = "the map has as many rows as the head";
+        } else if (!ggml_is_contiguous(head) || ggml_n_dims(head) != 2) {
+            why = "head is not a contiguous matrix";
+        } else if (ggml_get_type_traits(head->type)->to_float == nullptr || ggml_exl3_bits(head->type) != 0 ||
+                ggml_ai4_rate(head->type) != 0 || ggml_ait_rate(head->type) != 0 || llama_draft_vocab_aif_head(head->type)) {
+            why = "head type has no plain rows (EXL3 / AI+ slabs)";
+        } else if (head_model->hadamard_rotations.count(head) || head_model->hadamard_inverses.count(head)) {
+            why = "the output head is Hadamard-rotated";
+        } else if (head == head_model->output && head_model->output_s != nullptr) {
+            why = "the output head has a scale tensor (it stays on the tensor-split device)";
+        }
+        if (why != nullptr) {
+            LLAMA_LOG_WARN("%s: [TSPLITVOCAB] draft vocabulary shortlist not applied (%s: %s %s), the draft scores the full head\n",
+                    __func__, why, ggml_get_name(head), ggml_type_name(head->type));
+            return;
+        }
+        ggml_init_params ip = { 2*ggml_tensor_overhead(), nullptr, true };
+        draft_vocab.ctx.reset(ggml_init(ip));
+        draft_vocab.ids = ggml_new_tensor_1d(draft_vocab.ctx.get(), GGML_TYPE_I32, n_sel);
+        ggml_set_name(draft_vocab.ids, "draft_vocab_ids");
+        draft_vocab.compact = ggml_new_tensor_2d(draft_vocab.ctx.get(), head->type, head->ne[0], n_sel);
+        ggml_set_name(draft_vocab.compact, "draft_vocab_compact");
+        draft_vocab.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(draft_vocab.ctx.get(), tb));
+        if (!draft_vocab.buf) {
+            throw std::runtime_error("draft vocabulary map: failed to allocate the tensor-split shortlist head");
+        }
+        ggml_backend_buffer_set_usage(draft_vocab.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        ggml_backend_tensor_set(draft_vocab.ids, map.ids.data(), 0, (size_t) n_sel * sizeof(int32_t));
+        const size_t row = head->nb[1];
+        GGML_ASSERT(row == draft_vocab.compact->nb[1]);
+        const int64_t t0 = ggml_time_us();
+        std::vector<uint8_t> rows((size_t) n_sel * row);
+        for (int64_t i = 0; i < n_sel; ++i) {
+            GGML_ASSERT(map.ids[i] >= 0 && map.ids[i] < head->ne[1]);
+            ggml_backend_tensor_get(head, rows.data() + (size_t) i * row, (size_t) map.ids[i] * row, row);
+        }
+        ggml_backend_tensor_set(draft_vocab.compact, rows.data(), 0, rows.size());
+        draft_vocab.compact_src = head;
+        draft_vocab.compact_raw = true;
+        draft_vocab.host  = std::move(map.ids);
+        draft_vocab.n_hot = n_hot;
+        if (n_hot > 0) {
+            draft_vocab.hot.init(draft_vocab.host, n_vocab, n_hot);
+        }
+        // WARN so it shows at the server's default verbosity (engagement proof + resident memory on that card)
+        LLAMA_LOG_WARN("%s: [TSPLITVOCAB] draft shortlist head on %s: %lld of %lld tokens from %s, %d hot slots, "
+                "%s %.1f MiB + map %.1f KiB (row copies of %s, %.2f s)\n", __func__, ggml_backend_buft_name(tb),
+                (long long) n_sel, (long long) n_vocab, source.c_str(), n_hot, ggml_type_name(head->type),
+                ggml_nbytes(draft_vocab.compact) / 1024.0 / 1024.0, (double) n_sel * sizeof(int32_t) / 1024.0,
+                ggml_get_name(head), (ggml_time_us() - t0) / 1e6);
         return;
     }
 
@@ -3597,6 +3760,7 @@ void llama_context::sched_reserve(bool suspend_prompt_cache) {
         }
         size_t trim = 0;
         for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+            if (backend_ptrs[i] == backend_tsplit_sampler) { continue; } // [TSPLITBS] sampler-only card
             auto dev = ggml_backend_get_device(backend_ptrs[i]);
             if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
                 continue;
@@ -4687,6 +4851,7 @@ void llama_context::pp_warm_start() {
     using epoch_fn = uint64_t (*)(void);
     epoch_fn epoch = nullptr;
     for (ggml_backend_t backend : backend_ptrs) {
+        if (backend == backend_tsplit_sampler) { continue; } // [TSPLITBS] sampler-only card
         auto * dev = ggml_backend_get_device(backend);
         if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
             epoch = (epoch_fn) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev),
@@ -6197,7 +6362,7 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
         return false;
     }
 
-    if (sampler && model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+    if (sampler && model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && !backend_tsplit_sampler) {
         static bool warned = false;
         if (!warned) {
             LLAMA_LOG_WARN("%s: backend sampling not supported with SPLIT_MODE_TENSOR; using CPU\n", __func__);
@@ -6214,9 +6379,20 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
         sampler && sampler->iface->backend_init && sampler->iface->backend_apply && llama_sampler_chain_n(sampler) > 0;
 
     if (sampler && can_offload) {
-        auto * buft = ggml_backend_dev_buffer_type(model.dev_output());
+        // [TSPLITBS] the sampler state lives on the card its nodes run on
+        auto * buft = backend_tsplit_sampler ? ggml_backend_get_default_buffer_type(backend_tsplit_sampler)
+                                             : ggml_backend_dev_buffer_type(model.dev_output());
 
         sampler->iface->backend_init(sampler, buft, cparams.n_outputs_max_per_seq);
+
+        if (backend_tsplit_sampler) {
+            static bool told = false; // [TSPLITBS] proof the chain really attached (gate ENGAGED line)
+            if (!told) {
+                LLAMA_LOG_WARN("%s: [TSPLITBS] sampler chain attached on %s (seq_id = %d)\n", __func__,
+                        ggml_backend_name(backend_tsplit_sampler), seq_id);
+                told = true;
+            }
+        }
 
         sampling.samplers[seq_id] = sampler;
 
@@ -7245,6 +7421,7 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
         auto gpu_free = [&]() {
             size_t free = 0, total = 0;
             for (ggml_backend_t backend : backend_ptrs) {
+                if (backend == backend_tsplit_sampler) { continue; } // [TSPLITBS] sampler-only card
                 auto dev = ggml_backend_get_device(backend);
                 if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
                     ggml_backend_dev_memory(dev, &free, &total);
@@ -7651,6 +7828,7 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
                 dynamic_ubatch_pp_bytes.assign(backend_ptrs.size(), 0);
             }
             for (size_t bi = 0; bi < backend_ptrs.size(); ++bi) {
+                if (backend_ptrs[bi] == backend_tsplit_sampler) { continue; } // [TSPLITBS] sampler-only card
                 auto backend = backend_ptrs[bi];
                 auto dev = ggml_backend_get_device(backend);
                 if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) { continue; }
@@ -7723,6 +7901,7 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
                 for (uint32_t r = std::min(cparams.n_ubatch, 4096u); r > 512; r = rung_hi ? next_of(r) : r / 2) {
                     bool fits = true, fits_bare = true;
                     for (auto backend : backend_ptrs) {
+                        if (backend == backend_tsplit_sampler) { continue; } // [TSPLITBS] sampler-only card
                         auto dev = ggml_backend_get_device(backend);
                         if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) { continue; }
                         size_t free = 0, total = 0;
@@ -7969,6 +8148,7 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
         // taken at compute time outside it: with the kept banks short of them (plus the small-card ceiling margin),
         // lend the banks too
         for (ggml_backend_t backend : backend_ptrs) {
+            if (backend == backend_tsplit_sampler) { continue; } // [TSPLITBS] sampler-only card
             auto dev = ggml_backend_get_device(backend);
             if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
                 continue;
@@ -8049,6 +8229,7 @@ size_t llama_context::ink_ploan_b1_bytes(uint32_t rows, uint32_t n_tokens, llama
     }
     ggml_backend_buffer_type_t buft = nullptr;
     for (ggml_backend_t be : backend_ptrs) {
+        if (be == backend_tsplit_sampler) { continue; } // [TSPLITBS] sampler-only card
         auto * dev = ggml_backend_get_device(be);
         if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
             buft = ggml_backend_get_default_buffer_type(be);
@@ -8095,6 +8276,7 @@ bool llama_context::ink_stream_take(uint32_t n_tokens, llama_seq_id seq) {
         static const long force = [] { const char * e = getenv("LLAMA_INK_PLOAN_KEEP_MIB"); return e && e[0] ? strtol(e, nullptr, 10) : -1l; }();
         ggml_backend_t gpu = nullptr;
         for (ggml_backend_t be : backend_ptrs) {
+            if (be == backend_tsplit_sampler) { continue; } // [TSPLITBS] sampler-only card
             auto * dev = ggml_backend_get_device(be);
             if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
                 gpu = be;
@@ -8302,6 +8484,7 @@ int llama_context::ink_b1_prepare(llama_memory_context_i * mctx, const llama_bat
     ggml_backend_t gpu = nullptr;
     int n_gpu = 0;
     for (ggml_backend_t be : backend_ptrs) {
+        if (be == backend_tsplit_sampler) { continue; } // [TSPLITBS] sampler-only card
         auto * dev = ggml_backend_get_device(be);
         if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
             gpu = be;
@@ -8759,6 +8942,7 @@ uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_to
         bool head_ok = true;
         size_t loan_avail = 0, loan_headroom = 0; // fork (UBSTEP): the GPU's numbers, for the owned top-up budget
         for (size_t i = 0; gf && i < backend_ptrs.size(); ++i) {
+            if (backend_ptrs[i] == backend_tsplit_sampler) { continue; } // [TSPLITBS] sampler-only card
             auto dev = ggml_backend_get_device(backend_ptrs[i]);
             if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
                 continue;
@@ -9575,6 +9759,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 int n_gpu = 0;
                 ggml_backend_dev_t only_gpu = nullptr;
                 for (const auto & b : backends) {
+                    if (b.get() == backend_tsplit_sampler) {
+                        continue; // [TSPLITBS] sampler-only card, not a compute GPU
+                    }
                     ggml_backend_dev_t d = ggml_backend_get_device(b.get());
                     if (d && ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_GPU) {
                         n_gpu++;
@@ -10927,6 +11114,7 @@ bool llama_context::b1_kv_scratch_bind(int32_t l0, int32_t l1, bool preflight) {
     if (!b1_kv_scratch_release()) { return false; }
     size_t gpu = backend_ptrs.size();
     for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+        if (backend_ptrs[i] == backend_tsplit_sampler) { continue; } // [TSPLITBS] sampler-only card
         auto * dev = ggml_backend_get_device(backend_ptrs[i]);
         if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) { gpu = i; }
     }
@@ -11050,6 +11238,7 @@ bool llama_context::b1_reserve_legacy_layers(const std::vector<uint32_t> & sizes
         synchronize();
         size_t gpu_index = backend_ptrs.size();
         for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+            if (backend_ptrs[i] == backend_tsplit_sampler) { continue; } // [TSPLITBS] sampler-only card
             const auto dev = ggml_backend_get_device(backend_ptrs[i]);
             if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) { continue; }
             if (gpu_index != backend_ptrs.size()) { return false; }
@@ -11184,6 +11373,9 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
             ggml_backend_t gpu = nullptr;
             int n_gpu = 0;
             for (auto & be : backends) {
+                if (be.get() == backend_tsplit_sampler) {
+                    continue; // [TSPLITBS] sampler-only card, not a compute GPU
+                }
                 ggml_backend_dev_t d = ggml_backend_get_device(be.get());
                 if (d && ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_GPU) {
                     ++n_gpu;
@@ -11341,6 +11533,7 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
         synchronize();
         ggml_backend_dev_t loan_device = nullptr;
         for (ggml_backend_t backend : backend_ptrs) {
+            if (backend == backend_tsplit_sampler) { continue; } // [TSPLITBS] sampler-only card
             auto dev = ggml_backend_get_device(backend);
             if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
                 continue;
@@ -11711,6 +11904,7 @@ void llama_context::b1_cache_profile_load() {
             tensors.push_back({tensor->name, tensor->data, tensor->nb[2], tensor->ne[0], tensor->ne[1], tensor->ne[2], (int32_t) tensor->type});
         }
         for (ggml_backend_t backend : backend_ptrs) {
+            if (backend == backend_tsplit_sampler) { continue; } // [TSPLITBS] sampler-only card
             auto * device = ggml_backend_get_device(backend);
             if (device && ggml_backend_dev_type(device) == GGML_BACKEND_DEVICE_TYPE_GPU) {
                 model.moe_resident_init(device, tensors.data(), (int) tensors.size());
@@ -12103,6 +12297,8 @@ llm_graph_params llama_context::graph_params(llm_graph_result *             res,
     p.ple_pf = ple_pf.get();
     p.moe_stream = ink_stream && ink_stream->armed() ? ink_stream.get() : nullptr;
     p.moe_peer = moe_peer.get();
+    p.backend_sampler = backend_tsplit_sampler;
+    p.draft_vocab_backend = draft_vocab.ids ? draft_vocab_tsplit_backend : nullptr;
     p.mtp_tok_row = mtp_pipe.active;
     p.moe_onepath_live = ggml_moe_bank_onepath_live();
     p.gdn_state_dst = &gdn_state_dst_stats;
@@ -13318,6 +13514,7 @@ size_t llama_context::state_seq_get_data_async(llama_seq_id seq_id, uint8_t * ds
     }
     ggml_backend_dev_t gpu = nullptr;
     for (const auto & be : backends) {
+        if (be.get() == backend_tsplit_sampler) { continue; } // [TSPLITBS] sampler-only card
         auto * dev = ggml_backend_get_device(be.get());
         if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) { gpu = dev; break; }
     }

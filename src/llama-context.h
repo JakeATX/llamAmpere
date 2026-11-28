@@ -630,6 +630,11 @@ private:
     };
 
     draft_vocab_info draft_vocab;
+    // [TSPLITVOCAB] LLAMA_TSPLIT_DRAFT_VOCAB=1 under -sm tensor: the map is built after the backends exist (path kept
+    // here), and its head copy lives on this backend's card (the sampler card), or nullptr
+    std::string    draft_vocab_tsplit_path;
+    int32_t        draft_vocab_tsplit_hot     = 0;
+    ggml_backend_t draft_vocab_tsplit_backend = nullptr;
 
     // [CPYNODE] per-context engagement state and build counts for LLAMA_GDN_STATE_DST
     mutable llm_gdn_state_dst_stats gdn_state_dst_stats;
@@ -888,6 +893,9 @@ private:
     uint32_t pp_plan_count = 0;
 
     ggml_backend_t backend_cpu = nullptr;
+    // [TSPLITBS] tensor split: a single-card backend (the meta device's first card) for the backend sampler chains,
+    // owned by backends; nullptr unless LLAMA_TSPLIT_BACKEND_SAMPLER=1
+    ggml_backend_t backend_tsplit_sampler = nullptr;
     std::vector<ggml_backend_ptr> backends;
 
     // training

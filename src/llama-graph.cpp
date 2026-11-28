@@ -2577,6 +2577,8 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     moe_cache        (params.moe_cache),
     moe_stream       (params.moe_stream),
     moe_peer         (params.moe_peer),
+    backend_sampler  (params.backend_sampler),
+    draft_vocab_backend(params.draft_vocab_backend),
     prec_policy      (params.prec_policy),
     hdmd             (params.hdmd),
     layer_inp_dev    (params.layer_inp_dev),
@@ -11794,9 +11796,19 @@ void llm_graph_context::build_sampling() const {
     // [HEADTOPK] stays true only while every output row is covered by a top-k truncation chain and nothing else reads
     // the logit rows (no shortlist id map, no shared argmax, no inactive single-row sampler)
     bool all_topk = llm_graph_head_topk_enabled() && res->t_logits_ids == nullptr && res->t_logits->ne[1] > 0;
+    // [TSPLITBS] tensor split: the head's logits are split by vocab rows across the cards, while the sampler ops (argmax,
+    // top-k, softmax) need whole rows. Gather the logits rows into one contiguous tensor on backend_sampler (a single
+    // card; the scheduler copies the rows there as plain FP32 bytes, no reduce, so the values are the ones the host
+    // would read) and run every sampler node on that card.
+    ggml_tensor * t_logits = res->t_logits;
+    const int n_nodes_pre = ggml_graph_n_nodes(gf);
+    if (backend_sampler) {
+        t_logits = ggml_cont(ctx0, t_logits);
+        ggml_set_name(t_logits, "tsplit_sampler_logits");
+    }
 
     std::array<ggml_tensor *, 2> outs;
-    outs[0] = res->t_logits;
+    outs[0] = t_logits;
 
     auto inp_sampling = std::make_unique<llm_graph_input_sampling>(samplers);
     auto * sampling_input = inp_sampling.get();
@@ -11838,11 +11850,11 @@ void llm_graph_context::build_sampling() const {
     }
 
     // res->t_logits will contain logits for all tokens that want the logits calculated (logits=1 or output=1)
-    GGML_ASSERT(res->t_logits != nullptr && "missing t_logits tensor");
+    GGML_ASSERT(t_logits != nullptr && "missing t_logits tensor");
 
     if (!res->greedy_rows.empty()) {
         all_topk = false;
-        res->t_greedy_rows = ggml_argmax(ctx0, res->t_logits);
+        res->t_greedy_rows = ggml_argmax(ctx0, t_logits);
         if (ids_map) {
             ggml_tensor * rows = ggml_reshape_2d(ctx0, ids_map, 1, ids_map->ne[0]);
             res->t_greedy_rows = ggml_reshape_1d(ctx0, ggml_get_rows(ctx0, rows, res->t_greedy_rows), res->t_greedy_rows->ne[0]);
@@ -11855,10 +11867,10 @@ void llm_graph_context::build_sampling() const {
     // this trick makes the graph static, regardless of which samplers are activated
     // this is important in order to minimize graph reallocations
     // The single-row samplers below read row 0 at most when no row is an output, so the pad is only
-    // needed when there are no logit rows; otherwise they view res->t_logits directly (same row
+    // needed when there are no logit rows; otherwise they view t_logits directly (same row
     // stride, same bytes) and the copy is not run. Graph reuse already compares n_outputs.
-    ggml_tensor * logits_t = res->t_logits->ne[1] > 0 && ggml_is_contiguous(res->t_logits)
-            ? res->t_logits : ggml_pad(ctx0, res->t_logits, 0, 1, 0, 0);
+    ggml_tensor * logits_t = t_logits->ne[1] > 0 && ggml_is_contiguous(t_logits)
+            ? t_logits : ggml_pad(ctx0, t_logits, 0, 1, 0, 0);
 
     // upstream: give stateful backend sampler chains a chance to reset before the graph is rebuilt
     for (const auto & entry : samplers) {
@@ -11897,7 +11909,7 @@ void llm_graph_context::build_sampling() const {
             ggml_set_input(t_rows);
             sampling_input->row_inputs[seq_id] = { t_rows, rows };
 
-            ggml_tensor * logits_rows = ggml_get_rows(ctx0, res->t_logits, t_rows); // [n_vocab, n_rows]
+            ggml_tensor * logits_rows = ggml_get_rows(ctx0, t_logits, t_rows); // [n_vocab, n_rows]
             ggml_format_name(logits_rows, "logits_rows_%d", seq_id);
 
             struct llama_sampler_data data = {
@@ -12000,6 +12012,12 @@ void llm_graph_context::build_sampling() const {
         }
     }
 
+    // [TSPLITBS] every node added above reads the gathered copy (or the sampler's own state on that card)
+    if (backend_sampler) {
+        for (int i = n_nodes_pre; i < ggml_graph_n_nodes(gf); ++i) {
+            ggml_backend_sched_set_tensor_backend(sched, ggml_graph_node(gf, i), backend_sampler);
+        }
+    }
     res->logits_internal = all_topk;
 
     // TODO: Call llama_sampler_accept_ggml after all samplers have been applied.
@@ -12179,6 +12197,20 @@ ggml_tensor * llm_graph_context::build_draft_vocab_logits(
         ggml_tensor * logits = build_draft_vocab_compact(head_w, head_s, cur); // [n_sel, n_outputs]
         cb(logits, "draft_vocab_logits", -1);
         res->t_logits_ids = draft_vocab_ids;
+        if (draft_vocab_backend) {
+            // [TSPLITVOCAB] the shortlist head and its map sit on the sampler card: score there (the scheduler copies the
+            // n_embd-wide input rows over), so build_sampling reads whole logits rows on the card it runs on
+            for (ggml_tensor * t = logits; t != nullptr && t != draft_vocab_compact; t = t->src[0]) {
+                ggml_backend_sched_set_tensor_backend(sched, t, draft_vocab_backend);
+            }
+            static std::atomic<bool> told{false};
+            if (!is_reserve && !told.exchange(true)) {
+                // WARN, not INFO: the server drops library INFO lines and the gate greps this one
+                LLAMA_LOG_WARN("%s: [TSPLITVOCAB] draft scores the %lld-row shortlist head on %s (n_outputs = %d)\n",
+                        __func__, (long long) draft_vocab_compact->ne[1], ggml_backend_name(draft_vocab_backend),
+                        (int) n_outputs);
+            }
+        }
         return logits;
     }
 
@@ -12225,6 +12257,10 @@ ggml_tensor * llm_graph_context::build_draft_vocab_logits_chain(
         ggml_tensor * cur) const {
     if (draft_vocab_ids == nullptr || head_w == nullptr) {
         return nullptr;
+    }
+    if (draft_vocab_backend) {
+        // [TSPLITVOCAB] the in-graph chain samples on the meta device; the shortlist head lives on the sampler card
+        return draft_vocab_fallback(DRAFT_VOCAB_FALLBACK_HEAD_LAYOUT, "tensor split: the in-graph MTP chain keeps the full head");
     }
     const bool compact = draft_vocab_compact != nullptr && draft_vocab_compact_src == head_w;
     const bool full_head = !compact && llama_draft_vocab_full_head(head_w);
