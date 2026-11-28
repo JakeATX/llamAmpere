@@ -594,6 +594,12 @@ struct llama_hparams {
 
     uint32_t n_pos_per_embd() const;
 
+    // true if a DFLASH model routes to llama_model_dflash::graph<false> (DSpine / plain DFlash)
+    // rather than graph_inkling2 (DSpark), graph_mistral_large4, or graph_dsv4/dsv41.
+    bool dflash_uses_generic_graph() const {
+        return dspark_markov_rank == 0 && n_lora_kv == 0 && dsv4_hc_mult == 0;
+    }
+
     // note: currently only support if either all or none of the layers are MLA
     bool is_mla() const;
 

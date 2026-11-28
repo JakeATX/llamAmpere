@@ -649,10 +649,17 @@ static SuiteSummary run_suite(
 // Regression test for Bug (a): stock multi-chunk chunked path (> 1 MiB with
 // COPY_THRESHOLD=0) wraps the 2-slot pool across chunks 0 -> 2 and across
 // back-to-back un-synced multi-chunk calls.
+// When neg_control == true (--neg-control / GGML_TEST_AR_NEG_CONTROL=1),
+// intentionally omits cross-stream synchronization in the 4 x 2.5 MiB chained
+// wrap (injecting a side-stream overwrite racing the in-flight multi-chunk AR
+// without waiting on the stream fence) so the verifier MUST fail with bitdiff > 0.
 static uint64_t test_stock_multichunk_wrap(
         ggml_backend_t be[2],
         cudaStream_t   streams[2],
-        HangWatchdog & watchdog) {
+        HangWatchdog & watchdog,
+        bool           neg_control = false,
+        const uint64_t cycles_per_us[2] = nullptr,
+        uint64_t     * d_skew_sink[2]   = nullptr) {
     set_env_var("GGML_CUDA_AR_LOCKSTEP", "0");
     set_env_var("GGML_CUDA_AR_BF16_THRESHOLD", "0");
     set_env_var("GGML_CUDA_AR_COPY_THRESHOLD", "0");
@@ -666,7 +673,7 @@ static uint64_t test_stock_multichunk_wrap(
     // 2.5 MiB = 655,360 floats -> 3 chunks (1 MiB + 1 MiB + 0.5 MiB), wrapping 2 slots.
     const int count = 655360;
     uint64_t diffs = 0;
-    {
+    if (!neg_control) {
         ChainBuffers cb(be, 1, count);
         std::vector<float> expected(count), out[2];
         for (int it = 0; it < 10; ++it) {
@@ -699,17 +706,33 @@ static uint64_t test_stock_multichunk_wrap(
         const int n_chain = 4;
         ChainBuffers cb(be, n_chain, count);
         std::vector<float> expected((size_t) n_chain * count), out[2];
-        for (int it = 0; it < 5; ++it) {
+        cudaStream_t neg_side_stream = nullptr;
+        if (neg_control) {
+            CUDA_CK(cudaSetDevice(0));
+            CUDA_CK(cudaStreamCreateWithFlags(&neg_side_stream, cudaStreamNonBlocking));
+        }
+        const int n_iters = neg_control ? 3 : 5;
+        for (int it = 0; it < n_iters; ++it) {
             fill_stress_batch(cb, streams, 0x88880000u + (uint32_t) it);
             const float * h0 = cb.h_init_f32(0);
             const float * h1 = cb.h_init_f32(1);
             for (size_t i = 0; i < expected.size(); ++i) {
                 expected[i] = h0[i] + h1[i];
             }
-            watchdog.begin("A_multichunk_chain4", "2560KiB", n_chain);
+            watchdog.begin(neg_control ? "A_multichunk_neg_control" : "A_multichunk_chain4", "2560KiB", n_chain);
             cb.reset_work(streams);
             sync_both(streams);
             for (int k = 0; k < n_chain; ++k) {
+                if (neg_control && k == 2) {
+                    // Simulate a missing slot-wrap / cross-stream fence: delay streams[0]
+                    // briefly while an un-fenced side stream clobbers tensor k on GPU0
+                    // (reproducing a wrap-around race where the next chunk overwrites live data).
+                    CUDA_CK(cudaSetDevice(0));
+                    if (cycles_per_us != nullptr && d_skew_sink != nullptr && d_skew_sink[0] != nullptr) {
+                        k_skew_delay<<<1, 1, 0, streams[0]>>>(cycles_per_us[0] * 400u, d_skew_sink[0]);
+                    }
+                    CUDA_CK(cudaMemsetAsync(cb.t[0][k]->data, 0, (size_t) count * sizeof(float), neg_side_stream));
+                }
                 ggml_tensor * pair[2] = { cb.t[0][k], cb.t[1][k] };
                 if (!ggml_cuda_ar_allreduce(p_mc, be, pair)) {
                     std::fprintf(stderr, "FAIL: stock multichunk chain allreduce returned false\n");
@@ -717,17 +740,30 @@ static uint64_t test_stock_multichunk_wrap(
                     break;
                 }
             }
+            if (neg_side_stream) {
+                CUDA_CK(cudaSetDevice(0));
+                CUDA_CK(cudaStreamSynchronize(neg_side_stream));
+            }
             sync_both(streams);
             watchdog.end();
             cb.download_work(out, streams);
-            diffs += count_bitdiffs(out[0], expected, "multichunk_chain4_dev0", it == 0);
-            diffs += count_bitdiffs(out[1], expected, "multichunk_chain4_dev1", it == 0);
+            diffs += count_bitdiffs(out[0], expected, neg_control ? "neg_control_dev0" : "multichunk_chain4_dev0", it == 0);
+            diffs += count_bitdiffs(out[1], expected, neg_control ? "neg_control_dev1" : "multichunk_chain4_dev1", it == 0);
+        }
+        if (neg_side_stream) {
+            CUDA_CK(cudaSetDevice(0));
+            CUDA_CK(cudaStreamDestroy(neg_side_stream));
         }
     }
 
     ggml_cuda_ar_pipeline_free(p_mc);
-    std::printf("UNIT stock_multichunk_wrap_2560KiB iters 10 chain4 5 bitdiff %llu\n",
-                (unsigned long long) diffs);
+    if (neg_control) {
+        std::printf("NEG_CONTROL stock_multichunk_wrap_2560KiB chain4 3 bitdiff %llu (%s)\n",
+                    (unsigned long long) diffs, diffs > 0 ? "DETECTED_AS_EXPECTED" : "MISSED_BUG");
+    } else {
+        std::printf("UNIT stock_multichunk_wrap_2560KiB iters 10 chain4 5 bitdiff %llu\n",
+                    (unsigned long long) diffs);
+    }
     std::fflush(stdout);
     return diffs;
 }
@@ -926,6 +962,10 @@ int main(int argc, char ** argv) {
     int  timing_iters = 50;
     int  timeout_s    = 60;
     bool check_gate   = false;
+    bool neg_control  = false;
+    if (const char * e = std::getenv("GGML_TEST_AR_NEG_CONTROL"); e != nullptr && std::atoi(e) != 0) {
+        neg_control = true;
+    }
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--replays") == 0 && i + 1 < argc) {
@@ -936,8 +976,10 @@ int main(int argc, char ** argv) {
             timeout_s = std::max(5, std::atoi(argv[++i]));
         } else if (std::strcmp(argv[i], "--check-gate") == 0) {
             check_gate = true;
+        } else if (std::strcmp(argv[i], "--neg-control") == 0) {
+            neg_control = true;
         } else {
-            std::fprintf(stderr, "Usage: %s [--replays N] [--iters N] [--timeout SEC] [--check-gate]\n", argv[0]);
+            std::fprintf(stderr, "Usage: %s [--replays N] [--iters N] [--timeout SEC] [--check-gate] [--neg-control]\n", argv[0]);
             return 1;
         }
     }
@@ -1006,6 +1048,24 @@ int main(int argc, char ** argv) {
 
     HangWatchdog watchdog(timeout_s);
     uint64_t total_bitdiff = 0;
+
+    if (neg_control) {
+        // Negative-control mode: intentionally omits the cross-stream fence in the
+        // 4 x 2.5 MiB chained wrap test; MUST exit non-zero (bitdiff > 0).
+        const uint64_t nc_diffs = test_stock_multichunk_wrap(be, streams, watchdog, true, cycles_per_us, d_skew_sink);
+        for (int d = 0; d < 2; ++d) {
+            CUDA_CK(cudaSetDevice(d));
+            CUDA_CK(cudaFree(d_skew_sink[d]));
+        }
+        ggml_cuda_ar_pipeline_free(p_ls);
+        ggml_cuda_ar_pipeline_free(p_stock);
+        set_env_var("GGML_CUDA_AR_LOCKSTEP", nullptr);
+        set_env_var("GGML_CUDA_AR_BF16_THRESHOLD", nullptr);
+        set_env_var("GGML_CUDA_AR_COPY_THRESHOLD", nullptr);
+        ggml_backend_free(be[0]);
+        ggml_backend_free(be[1]);
+        return nc_diffs != 0 ? 1 : 0;
+    }
 
     // Primary benchmark shapes: 120 x 20 KiB (5120 floats) and 112 x 80 KiB (20480 floats).
     const SuiteSummary s_20k = run_suite(

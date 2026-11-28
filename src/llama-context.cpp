@@ -753,9 +753,10 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                 embd_dev_ctx, embd_dev_buf);
     }
 
-    // DFlash/DSpine drafters that borrow a Meta-split (-sm tensor) target output head cannot run
-    // per-row top-k or get_rows on an AXIS_1-split head; materialize a mirrored copy on the drafter's output device.
-    if (model.arch == LLM_ARCH_DFLASH && model.output == nullptr && model.hparams.dsv4_hc_mult == 0 && cparams.ctx_other != nullptr) {
+    // DFlash/DSpine drafters routed to graph<false> that borrow a Meta-split (-sm tensor) target output head
+    // cannot run per-row top-k or get_rows on an AXIS_1-split head; materialize a mirrored copy on the drafter's
+    // output device. DSpark (graph_inkling2), Mistral-Large-4, and DSV4 do not read cparams.output_dev.
+    if (model.arch == LLM_ARCH_DFLASH && model.output == nullptr && model.hparams.dflash_uses_generic_graph() && cparams.ctx_other != nullptr) {
         const llama_model * model_other = llama_get_model(cparams.ctx_other);
         const ggml_tensor * src = model_other != nullptr ? model_other->output : nullptr;
         ggml_backend_buffer_type_t src_buft = (src != nullptr && src->buffer != nullptr) ? ggml_backend_buffer_get_type(src->buffer) : nullptr;
@@ -827,7 +828,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                 // the head is sharded across the Meta device and backend sampling is unavailable there:
                 // the draft scores the full head, so the map tensor is not created (see draft_vocab_direct)
                 LLAMA_LOG_WARN("%s: --spec-draft-vocab-map is not used with SPLIT_MODE_TENSOR, the draft scores the full head\n", __func__);
-            } else if (!model.no_alloc()) {
+            } else if (!(cparams.output_dev != nullptr && model.no_alloc())) {
                 init_draft_vocab(path, params.draft_vocab_hot);
             }
         }
@@ -14115,6 +14116,14 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
             !(ink_headloan && ink_headloan->is_lent())) {
         ggml_backend_buffer_type_t dbuft = ggml_backend_dev_buffer_type(model.dev_output());
         ret[dbuft].model += ink_headloan ? ink_headloan->bytes() : ggml_backend_buft_get_alloc_size(dbuft, model.output);
+    }
+    // Mirrored copy of a Meta-split target output head for DSpine / plain DFlash drafters:
+    // count its real per-card bytes in both the no_alloc fit dry run (0-byte placeholder buffer)
+    // and live contexts so --fit (-c 0) subtracts it before sizing context against the VRAM cap.
+    if (cparams.output_dev != nullptr && output_dev_buf != nullptr) {
+        ggml_backend_buffer_type_t dbuft = ggml_backend_buffer_get_type(output_dev_buf.get());
+        const size_t live_bytes = ggml_backend_buffer_get_size(output_dev_buf.get());
+        ret[dbuft].model += live_bytes > 0 ? live_bytes : ggml_backend_buft_get_alloc_size(dbuft, cparams.output_dev);
     }
     // [FOLDAHEAD] LLAMA_GDN_FOLD_AHEAD=1: the fold graph's buffer (live size once allocated, else the worst case) plus a
     // fixed allowance for the extra backend instance (its stream and pool scratch; 32 MiB, an ESTIMATE: the gate's

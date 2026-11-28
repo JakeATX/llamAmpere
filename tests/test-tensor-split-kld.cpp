@@ -4,8 +4,8 @@
 //   2) AIT4 multi-segment AXIS_1 + AXIS_0 (attn_gate + ssm_out, {{2048, 3}}) at T=512
 //   3) AIT4_U AXIS_0 K-split (17408 -> 8192 + 9216) and full FFN at T=512 and T=1
 //   4) Q8_0, Q6_K, F16, BF16 AXIS_0 K-split (17408 -> 8192 + 9216, M=5120) at T=512
-//   5) 64-layer synthetic 27B FFN stack (AIT4 and AIT4_U) + Q6_K LM head -> logit KLD
-//   6) GDN conv/norm/segmented-out block (SSM_CONV + SILU + L2_NORM + AIT4 ssm_out) at T=512
+//   5) 64-layer synthetic 27B FFN stack (AIT4 and AIT4_U) + scaled Q6_K LM head (sigma ~ 4) -> logit KLD + rel_rms
+//   6) GDN conv/norm/segmented-out block (SSM_CONV + SILU + V RMS_NORM + AIT4 ssm_out) at T=512
 //
 // Exits 77 if fewer than 2 GPU devices are available.
 // Uses only public ggml/ggml-backend APIs so it builds cleanly on all CUDA configurations.
@@ -462,11 +462,12 @@ static bool test_ffn_stack_64l(
             ggml_tensor * up   = ggml_mul_mat(ctx_g, wu[l], nrm);
             ggml_tensor * act  = ggml_swiglu_split(ctx_g, gate, up);
             ggml_tensor * down = ggml_mul_mat(ctx_g, wd[l], act);
-            // Scale residual contribution to realistic transformer variance before adding.
-            h = ggml_add(ctx_g, ggml_scale(ctx_g, down, 0.1f), h);
+            // Scale residual contribution so 64 layers have realistic growth without damping drift.
+            h = ggml_add(ctx_g, ggml_scale(ctx_g, down, 0.25f), h);
         }
         ggml_tensor * h_norm = ggml_mul(ctx_g, ggml_rms_norm(ctx_g, h, 1e-6f), out_n);
-        ggml_tensor * logits = ggml_mul_mat(ctx_g, head_w, h_norm);
+        // Scale logits to realistic LLM spread (sigma ~ 4) so a 27B-size logit drift fails KLD loudly.
+        ggml_tensor * logits = ggml_scale(ctx_g, ggml_mul_mat(ctx_g, head_w, h_norm), 4.0f);
         ggml_set_output(logits);
         ggml_build_forward_expand(gf, logits);
 
@@ -481,14 +482,19 @@ static bool test_ffn_stack_64l(
     const std::vector<float> l2 = run_one(be_2);
     const DiffStats st = compare_f32(l1, l2);
     const KldStats  ks = compute_kld(l1, l2, V, T);
-    std::printf("STACK64 %-21s type=%-6s T=%lld V=%lld | max_abs=%.3e rms=%.3e | mean_kld=%.7f max_kld=%.7f same_top=%.3f%%\n",
-                label, ggml_type_name(w_type), (long long) T, (long long) V,
-                st.max_abs, st.rms, ks.mean_kld, ks.max_kld, ks.same_top);
+    double sum_sq = 0.0;
+    for (float v : l1) {
+        sum_sq += (double) v * (double) v;
+    }
+    const double logit_std = std::sqrt(sum_sq / (double) std::max<size_t>(1, l1.size()));
+    std::printf("STACK64 %-21s type=%-6s T=%lld V=%lld std=%.2f | max_abs=%.3e rms=%.3e rel_rms=%.3e | mean_kld=%.7f max_kld=%.7f same_top=%.3f%%\n",
+                label, ggml_type_name(w_type), (long long) T, (long long) V, logit_std,
+                st.max_abs, st.rms, st.rel_rms, ks.mean_kld, ks.max_kld, ks.same_top);
     std::fflush(stdout);
-    return ks.mean_kld < 1e-4;
+    return st.rel_rms < 1e-4 && ks.mean_kld < 1e-4;
 }
 
-// Test 6: GDN conv + silu + view Q/K/V + Q/K L2 norm + segmented AIT4 ssm_out (T=512).
+// Test 6: GDN conv + silu + view Q/K/V + V RMS_NORM + segmented AIT4 ssm_out (T=512).
 // Exercises qwen35.cpp:1058-1160 view_offs scaling and {{2048,5}}/{{2048,3}} segmenting.
 static bool test_gdn_conv_segmented(
         int64_t T,
@@ -507,7 +513,7 @@ static bool test_gdn_conv_segmented(
     const std::vector<uint8_t> wout_b = synth_quant_weight(GGML_TYPE_AIT4, val_dim, n_embd, seed + 2u);
     const std::vector<float>   cw_b   = synth_f32((size_t) d_conv * (size_t) conv_dim, 0.25f, seed + 3u);
     const std::vector<float>   x_b    = synth_f32((size_t) n_embd * (size_t) T, 1.0f, seed + 4u);
-    const std::vector<float>   rs_b((size_t) (d_conv - 1) * (size_t) conv_dim, 0.0f);
+    const std::vector<float>   rs_b   = synth_f32((size_t) (d_conv - 1) * (size_t) conv_dim, 0.5f, seed + 5u);
     const std::vector<float>   z_b((size_t) n_embd * (size_t) T, 0.0f);
 
     auto run_one = [&](ggml_backend_t be) -> std::vector<float> {
@@ -515,7 +521,7 @@ static bool test_gdn_conv_segmented(
         sm.entries["x"]    = make_mirrored();
         sm.entries["wqkv"] = make_split_rep(GGML_BACKEND_SPLIT_AXIS_1, key_dim / 2, key_dim / 2, 5);
         sm.entries["cw"]   = make_split_rep(GGML_BACKEND_SPLIT_AXIS_1, key_dim / 2, key_dim / 2, 5);
-        sm.entries["rs"]   = make_split_1seg(GGML_BACKEND_SPLIT_AXIS_1, conv_dim / 2, conv_dim / 2);
+        sm.entries["rs"]   = make_split_rep(GGML_BACKEND_SPLIT_AXIS_1, key_dim / 2, key_dim / 2, 5);
         sm.entries["wout"] = make_split_rep(GGML_BACKEND_SPLIT_AXIS_0, key_dim / 2, key_dim / 2, 3);
         sm.entries["z"]    = make_mirrored();
 
