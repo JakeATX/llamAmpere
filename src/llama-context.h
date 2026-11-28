@@ -600,6 +600,11 @@ private:
     };
 
     draft_vocab_info draft_vocab;
+    // [TSPLITVOCAB] LLAMA_TSPLIT_DRAFT_VOCAB=1 under -sm tensor: the map is built after the backends exist (path kept
+    // here), and its head copy lives on this backend's card (the sampler card), or nullptr
+    std::string    draft_vocab_tsplit_path;
+    int32_t        draft_vocab_tsplit_hot     = 0;
+    ggml_backend_t draft_vocab_tsplit_backend = nullptr;
 
     // [#69] sampled MTP chain inputs: the packed sampling params, then one uniform per chain step
     std::vector<float> dspark_noise; // INKSPEC: fixed capacity, so the graph input pointer stays valid
