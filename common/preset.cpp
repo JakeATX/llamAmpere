@@ -279,7 +279,7 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
                 continue; // fork (INKSMALL2): Inkling profiles keep their own version and the model's sampling defaults
             }
             // 8dense and 12dense: CUDA graphs back on (HOSTGAP08 gates, V07/HOSTGAP08/RESULT.md)
-            card.version = card.name == "16dense" ? "2026-11-24.1" :
+            card.version = card.name == "16dense" ? "2026-11-28.1" :
                 card.name == "8dense" || card.name == "12dense" ? "2026-11-21.1" : "2026-11-17.6";
             card.options.insert(card.options.end(), {
                 {"--temp", "1.0"}, {"--top-k", "20"}, {"--top-p", "0.95"}, {"--min-p", "0"}
