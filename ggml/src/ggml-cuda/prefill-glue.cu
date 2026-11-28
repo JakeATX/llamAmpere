@@ -665,10 +665,14 @@ static pf_consumer_route pf_inspect_consumer(const ggml_backend_cuda_context & c
 // The first predicted layout among the matmuls that read prod_out as src1 (directly or through a view), and how many
 // of them want that same layout. Other readers need nothing: the f32 output is always written.
 static bool pf_pick_target(const ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int prod_idx,
-        const ggml_tensor * prod_out, pf_consumer_route & tgt, int & uses, bool allow_wide_id = false) {
+        const ggml_tensor * prod_out, pf_consumer_route & tgt, int & uses, bool allow_wide_id = false,
+        int skip_begin = -1, int skip_end = -1) {
     uses = 0;
     tgt  = pf_consumer_route{};
     for (int j = prod_idx + 1; j < cgraph->n_nodes; ++j) {
+        if (j >= skip_begin && j <= skip_end) {
+            continue;
+        }
         const ggml_tensor * node = cgraph->nodes[j];
         if (node->op != GGML_OP_MUL_MAT && node->op != GGML_OP_MUL_MAT_ID) {
             continue;
@@ -1158,7 +1162,8 @@ bool ggml_cuda_try_fuse_prefill_glu(ggml_backend_cuda_context * ctx, ggml_cgraph
 // Fused RMS_NORM(+ADD) * w -> f32 outputs + quantized activation
 // =================================================================================================
 
-int ggml_cuda_try_fuse_prefill_norm(ggml_backend_cuda_context * ctx, ggml_cgraph * cgraph, int i) {
+int ggml_cuda_try_fuse_prefill_norm(ggml_backend_cuda_context * ctx, ggml_cgraph * cgraph, int i,
+        const ggml_cgraph * look_graph, int look_skip_begin, int look_skip_end) {
     if (!ctx || !ggml_cuda_prefill_fuse_norm_actq_on() || i + 1 >= cgraph->n_nodes || !pf_producer_ok(*ctx)) {
         return 0;
     }
@@ -1212,7 +1217,7 @@ int ggml_cuda_try_fuse_prefill_norm(ggml_backend_cuda_context * ctx, ggml_cgraph
 
     pf_consumer_route tgt;
     int uses = 0;
-    if (!pf_pick_target(*ctx, cgraph, mul_idx, mul_node, tgt, uses)) {
+    if (!pf_pick_target(*ctx, look_graph ? look_graph : cgraph, mul_idx, mul_node, tgt, uses, /*allow_wide_id=*/false, look_skip_begin, look_skip_end)) {
         return 0;
     }
     if (tgt.kind == ggml_backend_cuda_context::PREFILL_ACT_MMQ && mul_node->ne[2] != 1) {
