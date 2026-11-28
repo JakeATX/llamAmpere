@@ -150,7 +150,14 @@ static __global__ void ggml_cuda_ar_lockstep_kernel(
         int spins = 0;
         while (ggml_cuda_ar_ls_load_relaxed_sys(other_slot) != next_tok) {
 #ifdef GGML_USE_HIP
-            __builtin_amdgcn_s_sleep(spins < 32 ? 4 : (spins < 128 ? 16 : 40));
+            // s_sleep needs a constant argument
+            if (spins < 32) {
+                __builtin_amdgcn_s_sleep(4);
+            } else if (spins < 128) {
+                __builtin_amdgcn_s_sleep(16);
+            } else {
+                __builtin_amdgcn_s_sleep(40);
+            }
             ++spins;
 #elif __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
             __nanosleep(spins < 32 ? 100u : (spins < 128 ? 400u : 1000u));
