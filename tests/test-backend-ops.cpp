@@ -31611,6 +31611,28 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new t(256, 1, 4, 5, t::WM_STATIC, 0, { 1, 3, 0, 2 }, { 0 }, false, true, t::GM_INK_EPI));
         test_cases.emplace_back(new t(256, 3, 2, 5, t::WM_STATIC, 0, { 3, 2 }, { 2 }, false, true, t::GM_INK_EPI));
         test_cases.emplace_back(new t(256, 1, 1, 5, t::WM_STATIC, 0, { 1 }, { 1 }, false, true, t::GM_INK_EPI));
+        // TREELITE-b leaf window in conv ring (op_params[0] = parent + 1): T in {2, 3, 5, 8}, n_skip in {1, T - 2}
+        // plus near-history parents (parent + 1 < 3), C in {256, 2304}, plain and Inkling epi fusion
+        struct leaf_cfg { int64_t n_t; int32_t leaf_p1; int64_t K; };
+        const leaf_cfg leaf_cfgs[] = {
+            { 2, 1, 5 }, // T=2, n_skip=0, parent=0 (mixes 2 history + row 0 + leaf)
+            { 3, 1, 5 }, // T=3, n_skip=1 (T-2), parent=0 (mixes 2 history + row 0 + leaf)
+            { 5, 3, 5 }, // T=5, n_skip=1, parent=2
+            { 5, 2, 5 }, // T=5, n_skip=2, parent=1 (mixes 1 history + rows 0..1 + leaf)
+            { 5, 1, 5 }, // T=5, n_skip=3 (T-2), parent=0 (mixes 2 history + row 0 + leaf)
+            { 8, 6, 8 }, // T=8, n_skip=1, parent=5
+            { 8, 2, 8 }, // T=8, n_skip=5, parent=1 (mixes 1 history + rows 0..1 + leaf)
+            { 8, 1, 8 }, // T=8, n_skip=6 (T-2), parent=0 (mixes 2 history + row 0 + leaf)
+        };
+        for (int64_t ch : { (int64_t) 256, (int64_t) 2304 }) {
+            for (const auto & lc : leaf_cfgs) {
+                test_cases.emplace_back(new t(ch, lc.n_t, 1, lc.K, t::WM_STATIC, 0, { 1 }, { 1 }, false, true, t::GM_NONE, lc.leaf_p1, t::OM_PLAIN));
+                test_cases.emplace_back(new t(ch, lc.n_t, 1, lc.K, t::WM_STATIC, 0, { 1 }, { 1 }, false, true, t::GM_NONE, lc.leaf_p1, t::OM_EPI));
+            }
+        }
+        // WM_RING (SET_ROWS windows) with leaf_p1 and T=9 guard (prefill ring must refuse leaf_p1, falls back to unfused ssm_conv)
+        test_cases.emplace_back(new t(256, 5, 1, 5, t::WM_RING, 0, { 1 }, { 1, 5, 9, 13, 17 }, false, true, t::GM_NONE, 2, t::OM_EPI));
+        test_cases.emplace_back(new t(256, 9, 1, 5, t::WM_STATIC, 0, { 1 }, { 1 }, false, false, t::GM_NONE, 2, t::OM_PLAIN));
     }
 
     // [INKDYNMU] multi-sequence [INKGLUE DYN] (GGML_CUDA_INKGLUE_DYN_MU=1, default off):
@@ -31690,28 +31712,6 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         // General fallback (d_conv != 4)
         test_cases.emplace_back(new t(256, 3, 0, 16, 1, 4, false, false));
         test_cases.emplace_back(new t(256, 5, 2, 12, 1, 3, true,  true));
-        // TREELITE-b leaf window in conv ring (op_params[0] = parent + 1): T in {2, 3, 5, 8}, n_skip in {1, T - 2}
-        // plus near-history parents (parent + 1 < 3), C in {256, 2304}, plain and Inkling epi fusion
-        struct leaf_cfg { int64_t n_t; int32_t leaf_p1; int64_t K; };
-        const leaf_cfg leaf_cfgs[] = {
-            { 2, 1, 5 }, // T=2, n_skip=0, parent=0 (mixes 2 history + row 0 + leaf)
-            { 3, 1, 5 }, // T=3, n_skip=1 (T-2), parent=0 (mixes 2 history + row 0 + leaf)
-            { 5, 3, 5 }, // T=5, n_skip=1, parent=2
-            { 5, 2, 5 }, // T=5, n_skip=2, parent=1 (mixes 1 history + rows 0..1 + leaf)
-            { 5, 1, 5 }, // T=5, n_skip=3 (T-2), parent=0 (mixes 2 history + row 0 + leaf)
-            { 8, 6, 8 }, // T=8, n_skip=1, parent=5
-            { 8, 2, 8 }, // T=8, n_skip=5, parent=1 (mixes 1 history + rows 0..1 + leaf)
-            { 8, 1, 8 }, // T=8, n_skip=6 (T-2), parent=0 (mixes 2 history + row 0 + leaf)
-        };
-        for (int64_t ch : { (int64_t) 256, (int64_t) 2304 }) {
-            for (const auto & lc : leaf_cfgs) {
-                test_cases.emplace_back(new t(ch, lc.n_t, 1, lc.K, t::WM_STATIC, 0, { 1 }, { 1 }, false, true, t::GM_NONE, lc.leaf_p1, t::OM_PLAIN));
-                test_cases.emplace_back(new t(ch, lc.n_t, 1, lc.K, t::WM_STATIC, 0, { 1 }, { 1 }, false, true, t::GM_NONE, lc.leaf_p1, t::OM_EPI));
-            }
-        }
-        // WM_RING (SET_ROWS windows) with leaf_p1 and T=9 guard (prefill ring must refuse leaf_p1, falls back to unfused ssm_conv)
-        test_cases.emplace_back(new t(256, 5, 1, 5, t::WM_RING, 0, { 1 }, { 1, 5, 9, 13, 17 }, false, true, t::GM_NONE, 2, t::OM_EPI));
-        test_cases.emplace_back(new t(256, 9, 1, 5, t::WM_STATIC, 0, { 1 }, { 1 }, false, false, t::GM_NONE, 2, t::OM_PLAIN));
     }
 
 #if 0

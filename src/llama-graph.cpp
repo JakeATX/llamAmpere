@@ -7026,6 +7026,8 @@ ggml_tensor * llm_graph_context::build_attn_lsa_mask(
                 sl_r2 = ggml_view_4d(ctx0, sl_r2, 1, n_kv, T, 1, sl_r2->nb[0], sl_r2->nb[1], sl_r2->nb[1]*T, 0);
                 sl_r2 = ggml_set_rows(ctx0, sl_r2, ggml_fill(ctx0, ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, 1, k_sl, T, 1), 0.0f), tk_r2);
                 sl_r2 = ggml_add(ctx0, ggml_view_2d(ctx0, sl_r2, n_kv, T, sl_r2->nb[2], 0), mk_r2);
+                // qc moved into the non-mode-bias branch above (LSA mb merge); rebuild it here as the R2 branch had it
+                ggml_tensor * qc     = ggml_is_contiguous(q) ? q : ggml_cont(ctx0, q);
                 ggml_tensor * q_r2   = qc->type == GGML_TYPE_F32 ? qc : ggml_cast(ctx0, qc, GGML_TYPE_F32);
                 if (sj) {
                     ggml_tensor * k_sj = ggml_permute(ctx0, k, 0, 2, 1, 3); // [D, rows, H_kv, 1]
