@@ -73,7 +73,16 @@ bool ggml_cuda_nvfp4_pf_bm128w_can_run(
     if (K <= 0 || (K & 127) != 0 || stride_blk <= 0 || stride_blk >= 400000 || (stride_blk & 1) != 0) {
         return false;
     }
-    return (((uintptr_t) w & 7u) == 0u) && ((nb02 & 7) == 0);
+    if ((((uintptr_t) w & 7u) != 0u) || ((nb02 & 7) != 0)) {
+        return false;
+    }
+    // For BN < 128 (T < 1024), only run BM128W when 16B cp.async.cg.16 is aligned (K%256==0, e.g. gate_up);
+    // K%256==128 (e.g. down) cleanly falls back to shipped FAST coop128 (2-stage 8B W).
+    if (bn < 128) {
+        return ((K & 255) == 0) && ((stride_blk & 3) == 0) &&
+               (((uintptr_t) w & 15u) == 0u) && ((nb02 & 15) == 0);
+    }
+    return true;
 }
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
@@ -745,17 +754,10 @@ void ggml_cuda_nvfp4_pf_bm128w_launch(
                       (((uintptr_t) w & 15u) == 0u) && ((map.nb02 & 15) == 0);
 
     if (bn == 32) {
-        if (cp16) {
-            nvfp4_pf_bm128w_launch_cfg<32, 3, true,  2>(w, stride_blk, xq, xs, y, M, K, map, max_tiles, s_exp, device, stream);
-        } else {
-            nvfp4_pf_bm128w_launch_cfg<32, 3, false, 2>(w, stride_blk, xq, xs, y, M, K, map, max_tiles, s_exp, device, stream);
-        }
+        // can_run guarantees cp16 == true for bn < 128
+        nvfp4_pf_bm128w_launch_cfg<32, 3, true, 2>(w, stride_blk, xq, xs, y, M, K, map, max_tiles, s_exp, device, stream);
     } else if (bn == 64) {
-        if (cp16) {
-            nvfp4_pf_bm128w_launch_cfg<64, 3, true,  2>(w, stride_blk, xq, xs, y, M, K, map, max_tiles, s_exp, device, stream);
-        } else {
-            nvfp4_pf_bm128w_launch_cfg<64, 3, false, 2>(w, stride_blk, xq, xs, y, M, K, map, max_tiles, s_exp, device, stream);
-        }
+        nvfp4_pf_bm128w_launch_cfg<64, 3, true, 2>(w, stride_blk, xq, xs, y, M, K, map, max_tiles, s_exp, device, stream);
     } else {
         if (cp16) {
             nvfp4_pf_bm128w_launch_cfg<128, 2, true,  2>(w, stride_blk, xq, xs, y, M, K, map, max_tiles, s_exp, device, stream);

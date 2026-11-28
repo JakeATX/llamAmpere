@@ -30386,8 +30386,14 @@ static int run_nvfp4_pf_fast_check(const bool test_bm128w = false) {
         double rel_l2 = 0.0;
 
         if (test_bm128w) {
-            // Candidate (mode 3) must increment bm128w counter by +1 and NOT increment fast counter
-            cnt_ok = (cb1 == cb0 + 1) && (cf1 == cf0);
+            // For BN < 128, BM128W only runs when K % 256 == 0 (16B cp.async.cg.16); K % 256 == 128 falls back to FAST coop128.
+            const char * e_bn = getenv("GGML_CUDA_NVFP4_PF_BM128W_BN");
+            const int ov_bn = (e_bn && *e_bn) ? atoi(e_bn) : 0;
+            const int64_t n_pairs = tc.n_used * tc.n_tok;
+            const int eff_bn = (ov_bn == 32 || ov_bn == 64 || ov_bn == 128) ? ov_bn
+                : ((n_pairs < 20 * tc.E) ? 32 : ((n_pairs < 64 * tc.E) ? 64 : 128));
+            const bool expect_bm = (eff_bn == 128) || ((tc.K & 255) == 0);
+            cnt_ok = expect_bm ? ((cb1 == cb0 + 1) && (cf1 == cf0)) : ((cb1 == cb0) && (cf1 == cf0 + 1));
 
             // Compare against real shipped BM128W=0 baseline (mode 2: FAST coop128 @ T<1024, NK_PF_MM @ T>=1024) on ALL T=64..2048!
             std::vector<float> y_ship(n_y);
