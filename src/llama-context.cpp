@@ -1773,8 +1773,9 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
             }
         }
         if (cparams.moe_cache_size > 0) {
-            // fork (PLOAN): the banks go in a VMM buffer only when the prompt streamer below will lend them
-            const bool ploan = llama_ink_ploan_on() && ink_rows_cap && !kv_stream_phase_arena.configured &&
+            // fork (PLOAN / ING-S1): true when the prompt streamer below will lend this cache
+            // (VMM banks are only enabled inside llama_moe_cache when LLAMA_INK_PLOAN=1 or LLAMA_MOE_KVTAIL=1)
+            const bool ploan = ink_rows_cap && !kv_stream_phase_arena.configured &&
                     llama_ink_stream::wanted(model);
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size,
                     cparams.moe_cache_cpu_share, ploan);
