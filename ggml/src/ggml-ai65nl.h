@@ -10,9 +10,10 @@
 //       * u11 in [2025..2035]: (127, BONUS11[u11 - 2025])
 //       * u11 in [2036..2046]: (BONUS11[u11 - 2036], 127)
 //       * u11 == 2047        : (127, 127)
-//   - 16-row x 128-K slab unit = 1,696 bytes (106 x 16B = 106 bytes/row equiv = 6.625 bpw):
-//       * bytes    0..  31: half d[16]               (FP16 row scales, r = 0..15)
-//       * bytes   32..1695: uint32_t words[2][13][16] (h=0..1 half-chunk, wi=0..12 word, r=0..15 row)
+//   - 16-row x 128-K slab unit = 1,696 bytes (106 x 16B = 106 bytes/row equiv = 6.625 bpw),
+//     mirrored across even/odd unit index u so words are always 64B-aligned and d_even+d_odd share one 64B line:
+//       * even u: bytes    0..1663: uint32_t words[2][13][16], bytes 1664..1695: half d[16]
+//       * odd  u: bytes    0..  31: half d[16],                bytes   32..1695: uint32_t words[2][13][16]
 //     Each half-chunk (64 weights = 32 pairs) packs 32 x 13-bit codes into 13 x uint32_t (416 bits, 0 wasted):
 //       code = (s1 << 12) | (s0 << 11) | u11, u11 in [0..2047], s0/s1 in {0, 1}.
 //       Decoded value: w'[r][k] = (s ? -1.0f : +1.0f) * d[r] * mag_u11.

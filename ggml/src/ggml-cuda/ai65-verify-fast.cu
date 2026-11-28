@@ -103,28 +103,36 @@ static __device__ __align__(16) const uint16_t d_pair_lut_u16[2048] = AI65NL_PAI
 struct SkWorkspace {
     float   * part = nullptr; // [AI65_SK_MAX_SLABS][2][8][16] = 256 KiB
     int32_t * cnt  = nullptr; // [AI65_SK_MAX_SLABS] = 1 KiB (zeroed once at alloc; reset by last CTA)
-    bool      init = false;
+    std::atomic<bool> init{false};
 };
 
 static std::mutex  g_sk_mu;
 static SkWorkspace g_sk_ws[GGML_CUDA_MAX_DEVICES];
 
-static SkWorkspace * get_sk_workspace(int device) {
+static SkWorkspace * get_sk_workspace(int device, cudaStream_t stream) {
     if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
         return nullptr;
     }
     SkWorkspace & ws = g_sk_ws[device];
-    if (ws.init) {
+    if (ws.init.load(std::memory_order_acquire)) {
         return &ws;
     }
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess && cap_st != cudaStreamCaptureStatusNone) {
+        return nullptr;
+    }
+#else
+    (void) stream;
+#endif
     std::lock_guard<std::mutex> lk(g_sk_mu);
-    if (!ws.init) {
+    if (!ws.init.load(std::memory_order_relaxed)) {
         const size_t part_bytes = (size_t) AI65_SK_MAX_SLABS * 2u * 128u * sizeof(float);
         const size_t cnt_bytes  = (size_t) AI65_SK_MAX_SLABS * sizeof(int32_t);
         CUDA_CHECK(ggml_cuda_device_malloc((void **) &ws.part, part_bytes, device));
         CUDA_CHECK(ggml_cuda_device_malloc((void **) &ws.cnt,  cnt_bytes,  device));
         CUDA_CHECK(cudaMemset(ws.cnt, 0, cnt_bytes));
-        ws.init = true;
+        ws.init.store(true, std::memory_order_release);
     }
     return &ws;
 }
@@ -1801,11 +1809,11 @@ bool ggml_cuda_ai65nl_verify_fast_try(
     const bool can_sk    = (sk_cfg > 0) && (M <= sk_m_cap || sk_long_k) &&
                            nslabs <= ai65vf::AI65_SK_MAX_SLABS &&
                            nk >= 16 && !ctx.scratch_borrowed && ctx.curr_stream_no == 0;
-    ai65vf::SkWorkspace * ws = can_sk ? ai65vf::get_sk_workspace(ctx.device) : nullptr;
+    cudaStream_t stream = ctx.stream();
+    ai65vf::SkWorkspace * ws = can_sk ? ai65vf::get_sk_workspace(ctx.device, stream) : nullptr;
     const bool use_sk = (ws != nullptr);
     const bool use_max_shm = (!use_sk) && (nslabs > nsm * 3 && nslabs <= nsm * 5);
 
-    cudaStream_t stream = ctx.stream();
     const int device    = ctx.device;
     const uint8_t * W   = reinterpret_cast<const uint8_t *>(src0->data);
     const float   * X   = reinterpret_cast<const float *>(src1->data);

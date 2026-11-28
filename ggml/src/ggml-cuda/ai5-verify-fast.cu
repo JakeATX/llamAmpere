@@ -82,28 +82,37 @@ static_assert(ai4k::u_bytes<ai4k::LAY_AIT5_U>() == UB && UB % 16 == 0, "AIT5_U u
 struct SkWorkspace {
     float   * part = nullptr; // [SK_MAX_SLAB][2][8][16] = 256 KiB
     int32_t * cnt  = nullptr; // [SK_MAX_SLAB] = 1 KiB (zeroed once at alloc; reset by finishing CTA)
-    bool      init = false;
+    std::atomic<bool> init{false};
 };
 
 static std::mutex  g_sk_mu;
 static SkWorkspace g_sk_ws[GGML_CUDA_MAX_DEVICES];
 
-static SkWorkspace * get_sk_workspace(int device) {
+static SkWorkspace * get_sk_workspace(int device, cudaStream_t stream) {
     if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
         return nullptr;
     }
     SkWorkspace & ws = g_sk_ws[device];
-    if (ws.init) {
+    if (ws.init.load(std::memory_order_acquire)) {
         return &ws;
     }
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess && cap_st != cudaStreamCaptureStatusNone) {
+        // Avoid synchronous malloc/memset during CUDA graph capture; fall back cleanly to non-split-K.
+        return nullptr;
+    }
+#else
+    (void) stream;
+#endif
     std::lock_guard<std::mutex> lk(g_sk_mu);
-    if (!ws.init) {
+    if (!ws.init.load(std::memory_order_relaxed)) {
         const size_t part_bytes = (size_t) SK_MAX_SLAB * 2u * 128u * sizeof(float);
         const size_t cnt_bytes  = (size_t) SK_MAX_SLAB * sizeof(int32_t);
         CUDA_CHECK(ggml_cuda_device_malloc((void **) &ws.part, part_bytes, device));
         CUDA_CHECK(ggml_cuda_device_malloc((void **) &ws.cnt,  cnt_bytes,  device));
         CUDA_CHECK(cudaMemset(ws.cnt, 0, cnt_bytes));
-        ws.init = true;
+        ws.init.store(true, std::memory_order_release);
     }
     return &ws;
 }
@@ -597,6 +606,7 @@ bool ggml_cuda_ai5_verify_fast_try(
     const int nsm    = ggml_cuda_info().devices[ctx.device].nsm;
     const int sk_m   = ai5vf_sk_mode();
     const bool want_sk = ai5vf_sk_mode_enabled() && (nk >= 8) && (nslabs <= ai5vf::SK_MAX_SLAB) &&
+                         !ctx.scratch_borrowed && ctx.curr_stream_no == 0 &&
                          ((sk_m >= 2 && nslabs <= 256) || (sk_m == 1 && nslabs <= nsm));
 
     // Only replace ai4-decode-fast on single ops when we strictly beat it on RTX 3090:
@@ -608,13 +618,15 @@ bool ggml_cuda_ai5_verify_fast_try(
         return false;
     }
 
-    ai5vf::SkWorkspace * ws = want_sk ? ai5vf::get_sk_workspace(ctx.device) : nullptr;
+    cudaStream_t stream = ctx.stream();
+    ai5vf::SkWorkspace * ws = want_sk ? ai5vf::get_sk_workspace(ctx.device, stream) : nullptr;
     const bool use_sk = (ws != nullptr);
+    if (!use_sk && !large_l2_bypass) {
+        return false;
+    }
 
     const int eff_nk = use_sk ? (nk >> 1) : nk;
     const bool use_w3 = (eff_nk % 3 == 0 && eff_nk % 4 != 0);
-
-    cudaStream_t stream = ctx.stream();
     if (use_sk) {
         const dim3 grid((unsigned) nslabs, 2u);
         if (use_w3) {

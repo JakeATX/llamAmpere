@@ -337,19 +337,18 @@ k_aif25v3_prep_q8_1(
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     const int lane = threadIdx.x & 31;
     const int blk  = (int) blockIdx.x;
-    const int row  = (int) blockIdx.y;
     const int nblk = K / RB;
-    if (blk >= nblk || row >= N_rows) {
+    if (blk >= nblk) {
         return;
     }
-
+    const int nch = K >> 7;
+    for (int row = (int) blockIdx.y; row < N_rows; row += (int) gridDim.y) {
     const int i11 = row % ne11;
     const int rem = row / ne11;
     const int i12 = rem % ne12;
     const int i13 = rem / ne12;
     const float * xp = X_f32 + (int64_t) i11 * s11 + (int64_t) i12 * s12 + (int64_t) i13 * s13 + (int64_t) blk * RB;
     const bool aligned16 = ((((uintptr_t) xp) & 15u) == 0u);
-    const int nch = K >> 7;
 
     if constexpr (RB == 128) {
         const uint32_t sw = c_sign_bits[lane >> 3] >> ((lane & 7) * 4);
@@ -450,6 +449,7 @@ k_aif25v3_prep_q8_1(
             X_ds[(int64_t) row * nch + ch] = make_float2(dx, (float) sum_q * dx);
         }
     }
+    } // for row
 #else
     (void) X_f32; (void) X_q8; (void) X_ds; (void) K; (void) ne11; (void) ne12; (void) N_rows;
     (void) s11; (void) s12; (void) s13;
@@ -1925,7 +1925,11 @@ static void launch_prep_q8_1(
         int64_t s11, int64_t s12, int64_t s13,
         cudaStream_t stream) {
     const int nblk = K / SPAN;
-    const dim3 grid(nblk, N_rows);
+    if (nblk <= 0 || N_rows <= 0) {
+        return;
+    }
+    const int grid_y = (N_rows < 65535) ? N_rows : 65535;
+    const dim3 grid(nblk, grid_y);
     k_aif25v3_prep_q8_1<SPAN><<<grid, 32, 0, stream>>>(X_f32, X_q8, X_ds, K, ne11, ne12, N_rows, s11, s12, s13);
 }
 

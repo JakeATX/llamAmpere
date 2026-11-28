@@ -2307,44 +2307,44 @@ void ggml_cuda_mul_mat_id_ai65nl(
             : ((n_tok <= 64 || n_pairs < static_cast<int64_t>(64) * n_expert) ? 64 : 128);
         const int stages = (env_st == 2 || env_st == 3) ? env_st : ((bn == 64) ? 2 : 3);
         const int max_tiles = ai4k::ids_max_tiles(n_expert, n_pairs, bn);
-        GGML_ASSERT(max_tiles <= 65535);
+        if (max_tiles <= 65535) {
+            ggml_cuda_pool_alloc<int> routing(ctx.pool(), static_cast<size_t>(ai4k::ids_helper_ints(n_expert, n_pairs, max_tiles)));
+            const ai4k::idmap idm = ai4k::launch_ids_helper(
+                ids->data, ids->nb[0], ids->nb[1], n_used, n_tok, ne11, n_expert, bn,
+                max_tiles, src0->nb[2], routing.get(), stream,
+                y_into ? nullptr : y_out, M, false, false);
 
-        ggml_cuda_pool_alloc<int> routing(ctx.pool(), static_cast<size_t>(ai4k::ids_helper_ints(n_expert, n_pairs, max_tiles)));
-        const ai4k::idmap idm = ai4k::launch_ids_helper(
-            ids->data, ids->nb[0], ids->nb[1], n_used, n_tok, ne11, n_expert, bn,
-            max_tiles, src0->nb[2], routing.get(), stream,
-            y_into ? nullptr : y_out, M, false, false);
+            ggml_cuda_pool_alloc<int8_t> q_buf(ctx.pool(), static_cast<size_t>(n_rows) * K);
+            ggml_cuda_pool_alloc<float>  s_buf(ctx.pool(), static_cast<size_t>(n_rows) * (K >> 7));
+            launch_ai65nl_act_s128(
+                reinterpret_cast<const float *>(src1->data), q_buf.get(), s_buf.get(),
+                K, static_cast<int>(n_rows), stream);
 
-        ggml_cuda_pool_alloc<int8_t> q_buf(ctx.pool(), static_cast<size_t>(n_rows) * K);
-        ggml_cuda_pool_alloc<float>  s_buf(ctx.pool(), static_cast<size_t>(n_rows) * (K >> 7));
-        launch_ai65nl_act_s128(
-            reinterpret_cast<const float *>(src1->data), q_buf.get(), s_buf.get(),
-            K, static_cast<int>(n_rows), stream);
-
-        if (bn == 64) {
-            if (stages == 2) {
-                launch_ai65nl_gemm_v2<64, true, 2>(
-                    reinterpret_cast<const uint8_t *>(src0->data), q_buf.get(), s_buf.get(), y_out,
-                    M, M, 0, K, idm, max_tiles, lut_mode, device, stream);
+            if (bn == 64) {
+                if (stages == 2) {
+                    launch_ai65nl_gemm_v2<64, true, 2>(
+                        reinterpret_cast<const uint8_t *>(src0->data), q_buf.get(), s_buf.get(), y_out,
+                        M, M, 0, K, idm, max_tiles, lut_mode, device, stream);
+                } else {
+                    launch_ai65nl_gemm_v2<64, true, 3>(
+                        reinterpret_cast<const uint8_t *>(src0->data), q_buf.get(), s_buf.get(), y_out,
+                        M, M, 0, K, idm, max_tiles, lut_mode, device, stream);
+                }
             } else {
-                launch_ai65nl_gemm_v2<64, true, 3>(
-                    reinterpret_cast<const uint8_t *>(src0->data), q_buf.get(), s_buf.get(), y_out,
-                    M, M, 0, K, idm, max_tiles, lut_mode, device, stream);
+                if (stages == 2) {
+                    launch_ai65nl_gemm_v2<128, true, 2>(
+                        reinterpret_cast<const uint8_t *>(src0->data), q_buf.get(), s_buf.get(), y_out,
+                        M, M, 0, K, idm, max_tiles, lut_mode, device, stream);
+                } else {
+                    launch_ai65nl_gemm_v2<128, true, 3>(
+                        reinterpret_cast<const uint8_t *>(src0->data), q_buf.get(), s_buf.get(), y_out,
+                        M, M, 0, K, idm, max_tiles, lut_mode, device, stream);
+                }
             }
-        } else {
-            if (stages == 2) {
-                launch_ai65nl_gemm_v2<128, true, 2>(
-                    reinterpret_cast<const uint8_t *>(src0->data), q_buf.get(), s_buf.get(), y_out,
-                    M, M, 0, K, idm, max_tiles, lut_mode, device, stream);
-            } else {
-                launch_ai65nl_gemm_v2<128, true, 3>(
-                    reinterpret_cast<const uint8_t *>(src0->data), q_buf.get(), s_buf.get(), y_out,
-                    M, M, 0, K, idm, max_tiles, lut_mode, device, stream);
-            }
+            CUDA_CHECK(cudaGetLastError());
+            g_ai65_coop_fires[1].fetch_add(1, std::memory_order_relaxed);
+            return;
         }
-        CUDA_CHECK(cudaGetLastError());
-        g_ai65_coop_fires[1].fetch_add(1, std::memory_order_relaxed);
-        return;
     }
 #endif
 
