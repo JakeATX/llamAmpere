@@ -701,8 +701,14 @@ static __global__ void flash_attn_ext_sj_kvarn_stream(
                 printf("[dbg] bias p0s=%g z0s=%g acc0=%g acc2=%g\n", p0s, z0s, acc[0].x[0], acc[0].x[2]);
             }
 #endif
-            const float lo0 = z0s - 1024.0f*p0s, lo1 = z1s - 1024.0f*p1s;
-            const float hi0 = 16.0f*z0s - 1024.0f*p0s, hi1 = 16.0f*z1s - 1024.0f*p1s;
+            float lo0, lo1, hi0, hi1;
+            if constexpr (kqx >= 2) {
+                lo0 = z0s + 8.0f*p0s; lo1 = z1s + 8.0f*p1s;
+                hi0 = lo0;            hi1 = lo1;
+            } else {
+                lo0 = z0s - 1024.0f*p0s;      lo1 = z1s - 1024.0f*p1s;
+                hi0 = 16.0f*z0s - 1024.0f*p0s; hi1 = 16.0f*z1s - 1024.0f*p1s;
+            }
 #pragma unroll
             for (int c = 0; c < NTC; ++c) {
                 acc[c].x[0] += lo0; acc[c].x[1] += lo1; acc[c].x[2] += hi0; acc[c].x[3] += hi1;
@@ -717,11 +723,11 @@ static __global__ void flash_attn_ext_sj_kvarn_stream(
             float r_lo = 1.0f, r_hi = 1.0f;
             if (vo != nullptr) {
                 const float2 v = __half22float2(fattn_sj_kvarn_u32_as_half2(vo[c])); // Vch[lo channel], Vch[hi channel]
-                r_lo = v.x; r_hi = 0.0625f*v.y;
+                r_lo = v.x; r_hi = kqx >= 2 ? v.y : 0.0625f*v.y;
             }
             if (vn != nullptr) {
                 const float2 v = __half22float2(fattn_sj_kvarn_u32_as_half2(vn[c]));
-                r_lo = __fdividef(r_lo, v.x); r_hi = __fdividef(r_hi, 0.0625f*v.y);
+                r_lo = __fdividef(r_lo, v.x); r_hi = __fdividef(r_hi, kqx >= 2 ? v.y : 0.0625f*v.y);
             }
 #ifdef SJKVARN_DBG
             if (c == 0 && blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0 && warp == 0 && lane == 0) {
@@ -1105,25 +1111,18 @@ static __global__ void flash_attn_ext_sj_kvarn_stream(
             const float2 vz_c = make_float2(__half2float(vzh[lane >> 2]), __half2float(vzh[(lane >> 2) + 8]));
             const float2 pe0 = __half22float2(__hmul2(make_half2(kq.x[0], kq.x[2]), vs_c));
             const float2 pe1 = __half22float2(__hmul2(make_half2(kq.x[1], kq.x[3]), vs_c));
-            if constexpr (kqx < 2) { // [DSPINE4 KQX] centred V codes carry no 1024 bias, so ps stays 0
             ps[0] += pe0.x + pe0.y;
             ps[1] += pe1.x + pe1.y;
-            }
             pz[0] += kq.x[0]*vz_c.x + kq.x[2]*vz_c.y;
             pz[1] += kq.x[1]*vz_c.x + kq.x[3]*vz_c.y;
 
-            // acc += raw V codes . P' (units Vch*s)
+            // acc += V codes . P' (units Vch*s; s = 1 for kqx >= 2, else 1 lo / 16 hi)
             if constexpr (kqx >= 2) {
-                // [DSPINE4 KQX] centred codes (v, 16 v: exact in fp16), one fp16-accumulating MMA per channel tile, added to O
-                const half2 m1024 = make_half2(1024.0f, 1024.0f);
+                // [DSPINE4 KQX] centred codes (v - 8 in [-8, 7], exact in fp16), one fp16-accumulating MMA per channel tile, added to O
 #pragma unroll
                 for (int c = 0; c < NTC; ++c) {
                     T_A a;
-                    raw_pairs(vwp[c*WARP_SIZE], magic, a.x);
-#pragma unroll
-                    for (int l = 0; l < 4; ++l) {
-                        a.x[l] = __hsub2(a.x[l], m1024);
-                    }
+                    decode_pairs_c8(vwp[c*WARP_SIZE], magic, a.x);
                     T_CH t;
                     mma(t, a, P);
                     const float2 t01 = __half22float2(t.x[0]);
@@ -2147,9 +2146,9 @@ static void ggml_cuda_fattn_sj_kvarn_stream_compact16(ggml_backend_cuda_context 
 bool ggml_cuda_flash_attn_ext_sj_kvarn_compact16_ok(const ggml_tensor * dst);
 bool ggml_cuda_flash_attn_ext_sj_kvarn_compact8w_ok(const ggml_tensor * dst);
 void ggml_cuda_flash_attn_ext_sj_kvarn_compact16_run(ggml_backend_cuda_context & ctx, ggml_tensor * dst, bool turbo4_body, bool rot, int nstage_env);
-// exported from template-instances/fattn-mma-sjkvarn-kqx-instance.cu ([DSPINE4 KQX]); false = not taken, run the compact tile
-// nst: the ring depth the compact tile would use (an explicit GGML_SJKVARN_DIRECT_NSTAGE, else the [DSPINE3 B1] rule)
-bool ggml_cuda_flash_attn_ext_sj_kvarn_kqx_run(ggml_backend_cuda_context & ctx, ggml_tensor * dst, bool turbo4_body, bool rot, int nst);
+// exported from template-instances/fattn-mma-sjkvarn-kqx-instance.cu ([DSPINE4 KQX]); false = not taken, run fallback
+// nst: the resolved ring depth (2/4/6) the compact tile would use (0 when cmode != 2)
+bool ggml_cuda_flash_attn_ext_sj_kvarn_kqx_run(ggml_backend_cuda_context & ctx, ggml_tensor * dst, bool turbo4_body, bool rot, int cmode, int nst);
 
 template <bool turbo4_body = false, bool rot = false>
 inline void ggml_cuda_flash_attn_ext_sj_kvarn_stream_impl(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -2350,9 +2349,12 @@ inline void ggml_cuda_flash_attn_ext_sj_kvarn_stream_impl(ggml_backend_cuda_cont
             ggml_cuda_flash_attn_ext_sj_kvarn_compact16_run(ctx, dst, turbo4_body, rot, nstage_env); // [DSPINE4 VERIFY8W]
             return;
         }
-        if (cmode == 2 && NT >= 7 && ggml_cuda_flash_attn_ext_sj_kvarn_kqx_run(ctx, dst, turbo4_body, rot,
-                nstage_env != 0 ? nstage_env : ggml_cuda_fattn_sj_kvarn_compact_nstage<turbo4_body, rot>(6))) {
-            return; // [DSPINE4 KQX] GGML_SJKVARN_KQX=1..3 (default off)
+        if (NT >= 7) {
+            const int kqx_nst = cmode == 2 ? ggml_cuda_fattn_sj_kvarn_stream_nstage<6, turbo4_body, rot, sj_kvarn_tile::compact>(
+                    6, 1, nstage_env != 0 ? nstage_env : ggml_cuda_fattn_sj_kvarn_compact_nstage<turbo4_body, rot>(6)) : 0;
+            if (ggml_cuda_flash_attn_ext_sj_kvarn_kqx_run(ctx, dst, turbo4_body, rot, cmode, kqx_nst)) {
+                return; // [DSPINE4 KQX] GGML_SJKVARN_KQX=1..3 (default off)
+            }
         }
         if (cmode != 0) {
             ggml_cuda_fattn_sj_kvarn_stream_compact<turbo4_body, rot>(ctx, dst, nstage_env, cmode, NT == 4 ? 4 : NT == 6 && nt6_occ ? 6 : 8);

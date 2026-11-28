@@ -20,23 +20,25 @@ static int ggml_cuda_fattn_sj_kvarn_kqx() {
     return v;
 }
 
-// The stream kernel asks on a mode-2 compact node (its contract: GQA 6, no LSA list, plain mask). Only the unrotated
-// SJ-KVaRN 4/4 body at the 2-strip ring has a KQX instance (the DSpine 8-row verify build: rot 0, nstage 2); anything
-// else returns false and keeps the compact tile.
+// The stream kernel asks on width 7/8 nodes. Only mode-2 compact on the unrotated SJ-KVaRN 4/4 body at the 2-strip
+// ring has a KQX instance (the DSpine 8-row verify build: rot 0, nstage 2); anything else returns false with a warning.
 bool ggml_cuda_flash_attn_ext_sj_kvarn_kqx_run(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const bool turbo4_body,
-        const bool rot, const int nst) {
+        const bool rot, const int cmode, const int nst) {
     const int k = ggml_cuda_fattn_sj_kvarn_kqx();
     if (k == 0) {
         return false;
     }
     const int n_q = (int) dst->src[0]->ne[1];
-    // the stream select maps ring depths 1..3 (and 0 = occupancy pick, resolved by the caller) to 2 strips
+    // nst is already resolved to 2/4/6 by ggml_cuda_fattn_sj_kvarn_stream_nstage when cmode == 2
     const char * why = turbo4_body ? "turbo4 body" : rot ? "rotated build" : n_q < 7 || n_q > 8 ? "width not 7/8"
-                     : dst->src[0]->ne[2] != 6*dst->src[1]->ne[2] ? "GQA not 6" : nst >= 4 ? "ring depth not 2" : nullptr;
+                     : dst->src[0]->ne[2] != 6*dst->src[1]->ne[2] ? "GQA not 6"
+                     : cmode != 2 ? "not mode-2 compact (needs GGML_SJKVARN_COMPACT_W78=1 or COMPACT_OCC=1)"
+                     : nst != 2 ? "ring depth not 2" : nullptr;
     if (why != nullptr) {
         static std::atomic_flag warned = ATOMIC_FLAG_INIT;
         if (!warned.test_and_set()) {
-            GGML_LOG_WARN("%s: GGML_SJKVARN_KQX=%d set but not taken on a node (%s): compact tile\n", __func__, k, why);
+            GGML_LOG_WARN("%s: GGML_SJKVARN_KQX=%d set but not taken on a node (%s): %s\n", __func__, k, why,
+                cmode == 2 ? "compact tile" : "rows kernel");
         }
         return false;
     }
