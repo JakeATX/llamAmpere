@@ -30,23 +30,27 @@ static int64_t dense_tc_min() {
 // time n_iter GEMMs of n x n x n with the given input type and compute type; < 0 on failure
 static float dense_tc_time(cublasHandle_t h, cudaStream_t s, void * a, void * b, void * c, int n,
         cudaDataType_t in_t, cudaDataType_t out_t, cublasComputeType_t ct, const void * alpha, const void * beta) {
-    cudaEvent_t e0, e1;
+    cudaEvent_t e0 = nullptr, e1 = nullptr;
     if (cudaEventCreate(&e0) != cudaSuccess || cudaEventCreate(&e1) != cudaSuccess) {
+        if (e0) { cudaEventDestroy(e0); }
+        if (e1) { cudaEventDestroy(e1); }
         return -1.0f;
     }
     float ms = -1.0f;
     bool ok = true;
     for (int it = 0; it < 13 && ok; ++it) { // 3 warm-up + 10 timed
         if (it == 3) {
-            cudaEventRecord(e0, s);
+            ok = cudaEventRecord(e0, s) == cudaSuccess;
         }
-        ok = cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, n, n, n, alpha, a, in_t, n, b, in_t, n, beta, c, out_t, n, ct,
-                CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS;
+        if (ok) {
+            ok = cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, n, n, n, alpha, a, in_t, n, b, in_t, n, beta, c, out_t, n, ct,
+                    CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS;
+        }
     }
     if (ok) {
-        cudaEventRecord(e1, s);
-        cudaEventSynchronize(e1);
-        cudaEventElapsedTime(&ms, e0, e1);
+        ok = cudaEventRecord(e1, s) == cudaSuccess &&
+             cudaEventSynchronize(e1) == cudaSuccess &&
+             cudaEventElapsedTime(&ms, e0, e1) == cudaSuccess;
     }
     cudaEventDestroy(e0);
     cudaEventDestroy(e1);
@@ -63,11 +67,18 @@ struct dense_tc_probe_cfg {
 // The probe runs in a throwaway context so the library code it loads is unloaded with it; otherwise that code
 // stays resident and shrinks the memory left for other buffers planned after backend start.
 static void dense_tc_probe(int device, const dense_tc_probe_cfg * cfg, int n_cfg, float * out_ms) {
+    for (int i = 0; i < n_cfg; ++i) {
+        out_ms[i] = -1.0f;
+    }
+    if (n_cfg <= 0) {
+        return;
+    }
 #if defined(GGML_USE_VMM) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    const int phys_dev = ggml_cuda_info().devices[device].physical_device;
     CUcontext prev_ctx = nullptr, probe_ctx = nullptr;
     CUdevice  cu_dev;
     cuCtxGetCurrent(&prev_ctx);
-    bool own_ctx = cuDeviceGet(&cu_dev, device) == CUDA_SUCCESS;
+    bool own_ctx = cuDeviceGet(&cu_dev, phys_dev) == CUDA_SUCCESS;
 #if CUDA_VERSION >= 13000
     own_ctx = own_ctx && cuCtxCreate(&probe_ctx, nullptr, 0, cu_dev) == CUDA_SUCCESS;
 #else
@@ -85,22 +96,38 @@ static void dense_tc_probe(int device, const dense_tc_probe_cfg * cfg, int n_cfg
     void * a = nullptr, * b = nullptr, * c = nullptr;
     cublasHandle_t h = nullptr;
     cudaStream_t   s = nullptr;
-    for (int i = 0; i < n_cfg; ++i) {
-        out_ms[i] = -1.0f;
-    }
-    if (cudaMalloc(&a, (size_t) n*n*2) == cudaSuccess && cudaMalloc(&b, (size_t) n*n*2) == cudaSuccess &&
-            cudaMalloc(&c, (size_t) n*n*4) == cudaSuccess && cudaMemset(a, 0, (size_t) n*n*2) == cudaSuccess &&
-            cudaMemset(b, 0, (size_t) n*n*2) == cudaSuccess &&
-            cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) == cudaSuccess &&
+    if (cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) == cudaSuccess &&
+            cudaMalloc(&a, (size_t) n*n*2) == cudaSuccess && cudaMalloc(&b, (size_t) n*n*2) == cudaSuccess &&
+            cudaMalloc(&c, (size_t) n*n*4) == cudaSuccess &&
+            cudaMemsetAsync(a, 0, (size_t) n*n*2, s) == cudaSuccess &&
+            cudaMemsetAsync(b, 0, (size_t) n*n*2, s) == cudaSuccess &&
             cublasCreate(&h) == CUBLAS_STATUS_SUCCESS && cublasSetStream(h, s) == CUBLAS_STATUS_SUCCESS) {
         const float  one_f = 1.0f, zero_f = 0.0f;
         const half   one_h = 1.0f, zero_h = 0.0f;
+        auto run_cfg = [&](int idx) -> float {
+            const bool acc16 = cfg[idx].ct == CUBLAS_COMPUTE_16F;
+            return dense_tc_time(h, s, a, b, c, n, cfg[idx].in_t, cfg[idx].out_t, cfg[idx].ct,
+                    acc16 ? (const void *) &one_h : (const void *) &one_f,
+                    acc16 ? (const void *) &zero_h : (const void *) &zero_f);
+        };
+        // Wake idle P-state clocks before timing so cfg[0] does not pay the ramp alone.
+        float warm_ms = 0.0f;
+        for (int w = 0; w < 32 && warm_ms < 50.0f; ++w) {
+            const float t = run_cfg(n_cfg - 1);
+            if (!(t > 0.0f)) {
+                break;
+            }
+            warm_ms += t;
+        }
         for (int i = 0; i < n_cfg; ++i) {
-            const bool acc16 = cfg[i].ct == CUBLAS_COMPUTE_16F;
-            out_ms[i] = dense_tc_time(h, s, a, b, c, n, cfg[i].in_t, cfg[i].out_t, cfg[i].ct,
-                    acc16 ? (const void *) &one_h : (const void *) &one_f, acc16 ? (const void *) &zero_h : (const void *) &zero_f);
+            out_ms[i] = run_cfg(i);
+        }
+        for (int i = n_cfg - 1; i >= 0; --i) {
+            const float rev = run_cfg(i);
+            out_ms[i] = (out_ms[i] > 0.0f && rev > 0.0f) ? 0.5f * (out_ms[i] + rev) : -1.0f;
         }
     }
+    if (s) { cudaStreamSynchronize(s); }
     if (h) { cublasDestroy(h); }
     if (s) { cudaStreamDestroy(s); }
     if (a) { cudaFree(a); }
@@ -112,7 +139,7 @@ static void dense_tc_probe(int device, const dense_tc_probe_cfg * cfg, int n_cfg
         cuCtxDestroy(probe_ctx);
         cuCtxSetCurrent(prev_ctx);
         if (!prev_ctx) {
-            cudaSetDevice(device);
+            cudaSetDevice(phys_dev);
         }
     }
 #endif
