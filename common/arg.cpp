@@ -3282,10 +3282,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             }
             params.sj_kvarn_staging_type = kv_cache_type_from_str(value);
             params.sj_kvarn_staging_type_set = true;
+            // a card preset's f16 sink is not the user's choice either: re-derive it, so 10dense + q8_0 staging is not
+            // rejected as q8_0 staging + f16 sink (llama-context.cpp)
+            const bool sink_from_preset = params.sj_kvarn_tail_from_preset;
             params.sj_kvarn_tail_from_preset = false; // a card preset sets it back after its own apply
             // the default F16 sink exists only beside TQ6 staging; other staging types inherit unless --sjkvarn-sink-type was given
-            if (!params.sj_kvarn_sink_type_set) {
+            if (!params.sj_kvarn_sink_type_set || sink_from_preset) {
                 params.sj_kvarn_sink_type = params.sj_kvarn_staging_type == GGML_TYPE_TQ6_0 ? GGML_TYPE_F16 : GGML_TYPE_COUNT;
+                params.sj_kvarn_sink_type_set = false;
             }
         }
     ).set_env("LLAMA_ARG_SJKVARN_STAGING_TYPE"));
