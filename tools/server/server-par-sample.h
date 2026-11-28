@@ -11,7 +11,9 @@
 // N = worker threads (the server thread is one of them); N <= 1 or unset = the sequential loop. Jobs smaller than
 // two slots run inline.
 
+#include <algorithm>
 #include <condition_variable>
+#include <cstdint>
 #include <cstdlib>
 #include <functional>
 #include <mutex>
@@ -60,16 +62,17 @@ struct server_par_sample_pool {
             }
             return;
         }
+        uint64_t ep = 0;
         {
             std::lock_guard<std::mutex> lk(mtx);
             job      = &fn;
             n_jobs   = n;
-            next     = 0;
+            next     = 1;
             n_done   = 0;
-            ++epoch;
+            ep       = ++epoch;
         }
         cv_work.notify_all();
-        drain(fn, epoch_now());
+        drain(fn, ep, 0);
         std::unique_lock<std::mutex> lk(mtx);
         cv_done.wait(lk, [&] { return n_done == n_jobs; });
         job = nullptr;
@@ -78,31 +81,28 @@ struct server_par_sample_pool {
     int n_threads() const { return (int) workers.size() + 1; }
 
 private:
-    uint64_t epoch_now() {
-        std::lock_guard<std::mutex> lk(mtx);
-        return epoch;
-    }
-
-    // take jobs of run `ep` until none are left (each index handed out once under the lock); a worker that wakes late
-    // never takes an index of a later run with this run's function
-    void drain(const std::function<void(int)> & fn, uint64_t ep) {
+    // run claimed job `first` of run `ep`, then keep claiming remaining jobs until none are left;
+    // the caller holds a claimed job until ++n_done, so `fn` stays alive for the whole drain
+    void drain(const std::function<void(int)> & fn, uint64_t ep, int first) {
+        int i = first;
         for (;;) {
-            int i;
-            {
-                std::lock_guard<std::mutex> lk(mtx);
-                if (epoch != ep || next >= n_jobs) {
-                    return;
-                }
-                i = next++;
-            }
             fn(i);
-            bool last;
+            bool last = false;
             {
                 std::lock_guard<std::mutex> lk(mtx);
                 last = ++n_done == n_jobs;
+                if (last || epoch != ep || next >= n_jobs) {
+                    i = -1;
+                } else {
+                    i = next++;
+                }
             }
             if (last) {
                 cv_done.notify_all();
+                return;
+            }
+            if (i < 0) {
+                return;
             }
         }
     }
@@ -111,16 +111,18 @@ private:
         uint64_t seen = 0;
         for (;;) {
             const std::function<void(int)> * fn = nullptr;
+            int first = -1;
             {
                 std::unique_lock<std::mutex> lk(mtx);
-                cv_work.wait(lk, [&] { return stop || (epoch != seen && job != nullptr); });
+                cv_work.wait(lk, [&] { return stop || (epoch != seen && job != nullptr && next < n_jobs); });
                 if (stop) {
                     return;
                 }
-                seen = epoch;
-                fn   = job;
+                seen  = epoch;
+                fn    = job;
+                first = next++;
             }
-            drain(*fn, seen);
+            drain(*fn, seen, first);
         }
     }
 

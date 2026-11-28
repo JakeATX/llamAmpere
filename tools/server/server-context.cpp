@@ -771,6 +771,7 @@ struct server_batch {
     // decode copies the state at each spot and the checkpoints are made after it. No other slot joins such a batch.
     int32_t                ckpt_slot = -1;
     std::vector<llama_pos> ckpt_spots;
+    std::vector<bool>      ckpt_branch;
 
     void init(llama_context * ctx, int32_t n_tokens_alloc, int32_t n_embd) {
         this->n_tokens_alloc = n_tokens_alloc;
@@ -830,6 +831,7 @@ struct server_batch {
         alora_disabled_id = 0;
         ckpt_slot         = -1;
         ckpt_spots.clear();
+        ckpt_branch.clear();
     }
 
     int32_t size() const {
@@ -8037,7 +8039,8 @@ private:
     // some other idle slot B could hand a request for A's content without a re-read (the common prefix when B can cut
     // there, else B's newest checkpoint inside it: the same rule as eval_cache_slot_reuse). Victim = the idle shared
     // slot with the fewest unique tokens (n_tokens - covered); ties go to the least recently used, so with no overlap
-    // between slots the pick is the plain LRU one. Reserved slots are never cleared (they may cover a shared one).
+    // between slots the pick is the plain LRU one. Reserved slots are never cleared, and cannot cover a shared slot
+    // because slot_ctx_allowed never routes shared-size requests to reserved slots.
     static bool slot_ctx_share_dedup_on() {
         static const bool on = [] {
             const char * e = getenv("LLAMA_SLOT_CTX_SHARE_DEDUP");
@@ -8059,7 +8062,7 @@ private:
             }
             int64_t cov = 0;
             for (const auto & b : slots) {
-                if (b.id == a.id || busy_of(b) || b.prompt.n_tokens() <= 0) {
+                if (b.id == a.id || !b.ctx_shared || busy_of(b) || b.prompt.n_tokens() <= 0 || !are_lora_equal(a.lora, b.lora)) {
                     continue;
                 }
                 cov = std::max<int64_t>(cov, (int64_t) eval_cache_slot_reuse(b, a.prompt.tokens));
@@ -9852,6 +9855,7 @@ private:
                                     break;
                                 }
                                 batch.ckpt_spots.push_back((llama_pos) slot.prompt.n_tokens());
+                                batch.ckpt_branch.push_back(!branch_spots.empty() && sj_branch_target(slot.prompt.n_tokens()));
                             }
                         } else
                         // break at the last user message, or at user messages at least min step past the last checkpoint
@@ -10162,6 +10166,7 @@ private:
                 SRV_WRN("dropping %zu in-call checkpoint(s): the batch is decoded in parts\n", batch.ckpt_spots.size());
                 batch.ckpt_slot = -1;
                 batch.ckpt_spots.clear();
+                batch.ckpt_branch.clear();
             }
         }
 
@@ -10397,6 +10402,7 @@ private:
                     llama_state_seq_capture_arm(ctx_tgt, -1, nullptr, 0);
                     batch.ckpt_slot = -1;
                     batch.ckpt_spots.clear();
+                    batch.ckpt_branch.clear();
                 }
                 prefill_cancel_stopped = true;
                 return true;
@@ -10427,6 +10433,7 @@ private:
             llama_state_seq_capture_arm(ctx_tgt, -1, nullptr, 0);
             batch.ckpt_slot = -1;
             batch.ckpt_spots.clear();
+            batch.ckpt_branch.clear();
         }
 
         if (ret != 0) {
@@ -10567,11 +10574,18 @@ private:
                 if (spot_handed && !cslot->prompt.checkpoints.empty()) {
                     cslot->prompt.checkpoints.back().data_spec = handoff.spot_state[k];
                 }
+                if (k < batch.ckpt_branch.size() && batch.ckpt_branch[k] && !cslot->prompt.checkpoints.empty() &&
+                        cslot->prompt.checkpoints.back().n_tokens == batch.ckpt_spots[k]) {
+                    cslot->prompt.checkpoints.back().branch = true; // [CKPTDYN]
+                    SLT_INF(*cslot, "context checkpoint at n_tokens = %" PRId64 " marked as a message boundary (LLAMA_SERVER_CKPT_BRANCH)\n",
+                            cslot->prompt.checkpoints.back().n_tokens);
+                }
                 llama_state_seq_capture_select(ctx_tgt, -1, nullptr, nullptr);
             }
             llama_state_seq_capture_arm(ctx_tgt, -1, nullptr, 0);
             batch.ckpt_slot = -1;
             batch.ckpt_spots.clear();
+            batch.ckpt_branch.clear();
         }
 
         // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
@@ -10723,7 +10737,7 @@ private:
         llama_synchronize(ctx_tgt);
         {
             const job & j0 = jobs.front();
-            (void) llama_get_logits_ith(ctx_tgt, j0.kind == 1 ? j0.tok_idx : j0.slot->spec_i_batch.front());
+            (void) llama_get_sampled_token_ith(ctx_tgt, j0.kind == 1 ? j0.tok_idx : j0.slot->spec_i_batch.front());
         }
         par_pool->run((int) jobs.size(), [&](int i) {
             job & j = jobs[i];
