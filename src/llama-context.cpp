@@ -1999,8 +1999,9 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                 ink_loan = ink_stream && moe_cache && !(loan_env && strcmp(loan_env, "0") == 0);
                 if (ink_loan) {
                     const char * rows_env = getenv("LLAMA_INK_DECODE_ROWS");
-                    const long v = rows_env && rows_env[0] ? strtol(rows_env, nullptr, 10) : 32;
-                    ink_loan_rows = v >= 1 && v <= 512 ? (uint32_t) v : 32u;
+                    const uint32_t def_rows = cparams.n_rs_seq > 32 ? std::min<uint32_t>(512u, cparams.n_rs_seq + 2) : 32u;
+                    const long v = rows_env && rows_env[0] ? strtol(rows_env, nullptr, 10) : (long) def_rows;
+                    ink_loan_rows = v >= 1 && v <= 512 ? (uint32_t) v : def_rows;
                     ink_loan_boot = moe_cache->size();
                     LLAMA_LOG_WARN("%s: [CACHELOAN] on: after a streamed prompt decode reserves %u rows and the MoE cache grows "
                             "from %.0f MiB into the rest (LLAMA_INK_CACHE_LOAN=0 = off)\n", __func__, ink_loan_rows, ink_loan_boot/1048576.0);
@@ -7131,8 +7132,11 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
         return loan_alone;
     };
     auto ink_loan_stays = [&](bool grown) {
-        return ink_loan_alone() && (n_tokens <= ink_loan_rows || phase == LLAMA_DECODE_PHASE_GENERATION ||
-                (grown && n_tokens <= loan_cross && phase != LLAMA_DECODE_PHASE_GENERATION));
+        // a batch above the reserve runs in reserve-sized ubatches, which a recurrent rollback ring (last n_rs_seq + 1
+        // rows in one ubatch) only allows when the reserve is larger than that; otherwise give the loan back
+        const bool can_chunk = cparams.n_rs_seq == 0 || ink_loan_rows > cparams.n_rs_seq + 1;
+        return ink_loan_alone() && (n_tokens <= ink_loan_rows || (can_chunk && (phase == LLAMA_DECODE_PHASE_GENERATION ||
+                (grown && n_tokens <= loan_cross && phase != LLAMA_DECODE_PHASE_GENERATION))));
     };
     // refill the hot experts once the prompt scratch is back to its boot size
     auto ink_cache_refill = [&]() {
@@ -7506,7 +7510,8 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
             }
             ink_loan_regrown = false;
             if (ink_loan_grown) {
-                ink_loan_shrink(loan_alone ? "prompt above the crossover, streamer off" : "shared slots");
+                ink_loan_shrink(loan_alone ? (phase == LLAMA_DECODE_PHASE_GENERATION ? "verify batch above decode reserve" :
+                        "prompt above the crossover, streamer off") : "shared slots");
             }
         }
     }
