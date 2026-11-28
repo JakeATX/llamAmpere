@@ -444,10 +444,13 @@ static ggml_cuda_ar_slot_info ggml_cuda_ar_acquire_slot(ggml_cuda_ar_pipeline * 
 static int ggml_cuda_ar_lockstep_next_slot(ggml_cuda_ar_pipeline * p) {
     int slot = 0;
     if (p->lockstep_capture_n > 0) {
+        GGML_ASSERT(p->lockstep_capture_idx < p->lockstep_capture_n);
         slot = ggml_cuda_ar_lockstep_graph_slot(p->lockstep_capture_idx, p->lockstep_capture_n);
         p->lockstep_capture_idx++;
     } else {
-        slot = (p->lockstep_last_slot + 1) % p->pool_size;
+        // Keep eager lockstep ARs in slots {1, 2} so they never end on slot 0
+        // (every captured graph starts on slot 0) and never reuse the prior slot.
+        slot = (p->lockstep_last_slot == 1) ? 2 : 1;
     }
     p->lockstep_last_slot = slot;
     return slot;
@@ -635,14 +638,21 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
     if (p->lockstep) {
         static std::atomic<bool> logged_lockstep{false};
         if (!logged_lockstep.exchange(true, std::memory_order_relaxed)) {
-            GGML_LOG_INFO("%s: AR_LOCKSTEP engaged: slots %d, blocks 1 (auto up to %d)\n",
+            GGML_LOG_WARN("%s: AR_LOCKSTEP engaged: slots %d, blocks 1 (auto up to %d)\n",
                           __func__, p->pool_size, GGML_CUDA_AR_LOCKSTEP_MAX_BLOCKS);
         }
     }
 
-    GGML_LOG_INFO("%s: initialized AllReduce pipeline: %zu GPUs, "
-                  "%zu KB chunked kernel staging + %zu MB copy-engine staging per GPU\n",
-                  __func__, n_devices, p->buf_bytes >> 10, p->copy_bytes >> 20);
+    {
+        static std::atomic<bool> logged_init{false};
+        if (!logged_init.exchange(true, std::memory_order_relaxed)) {
+            GGML_LOG_WARN("%s: initialized AllReduce pipeline: %zu GPUs, "
+                          "%zu KB chunked kernel staging + %zu MB copy-engine staging per GPU, "
+                          "copy_threshold=%zu KB, bf16_threshold=%zu B, lockstep=%d\n",
+                          __func__, n_devices, p->buf_bytes >> 10, p->copy_bytes >> 20,
+                          p->copy_threshold >> 10, p->bf16_threshold, p->lockstep ? 1 : 0);
+        }
+    }
 
     return p;
 }
@@ -1113,8 +1123,10 @@ void ggml_cuda_ar_lockstep_capture_begin(ggml_cuda_ar_pipeline * p, int n_ar) {
     if (!p || !p->lockstep) {
         return;
     }
+    GGML_ASSERT(p->lockstep_capture_n == 0);
+    GGML_ASSERT(n_ar >= 2);
     p->lockstep_saved_last_slot = p->lockstep_last_slot;
-    p->lockstep_capture_n       = n_ar > 0 ? n_ar : 0;
+    p->lockstep_capture_n       = n_ar;
     p->lockstep_capture_idx     = 0;
 }
 
@@ -1122,16 +1134,25 @@ void ggml_cuda_ar_lockstep_capture_end(ggml_cuda_ar_pipeline * p) {
     if (!p || !p->lockstep) {
         return;
     }
+    GGML_ASSERT(p->lockstep_capture_n >= 2);
+    GGML_ASSERT(p->lockstep_capture_idx == p->lockstep_capture_n);
     p->lockstep_capture_n   = 0;
     p->lockstep_capture_idx = 0;
     p->lockstep_last_slot   = p->lockstep_saved_last_slot;
 }
 
 void ggml_cuda_ar_lockstep_note_graph_replay(ggml_cuda_ar_pipeline * p, int n_ar) {
-    if (!p || !p->lockstep || n_ar <= 0) {
+    if (!p || !p->lockstep) {
         return;
     }
+    GGML_ASSERT(n_ar >= 2);
     p->lockstep_last_slot = ggml_cuda_ar_lockstep_graph_slot(n_ar - 1, n_ar);
+}
+
+cudaStream_t ggml_cuda_ar_backend_stream(ggml_backend_t backend) {
+    GGML_ASSERT(backend != nullptr && backend->context != nullptr);
+    auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
+    return cuda_ctx->stream();
 }
 
 #else // defined(GGML_USE_MUSA)
@@ -1158,6 +1179,9 @@ void ggml_cuda_ar_lockstep_capture_begin(ggml_cuda_ar_pipeline *, int) {
 void ggml_cuda_ar_lockstep_capture_end(ggml_cuda_ar_pipeline *) {
 }
 void ggml_cuda_ar_lockstep_note_graph_replay(ggml_cuda_ar_pipeline *, int) {
+}
+cudaStream_t ggml_cuda_ar_backend_stream(ggml_backend_t) {
+    return nullptr;
 }
 
 #endif // !defined(GGML_USE_MUSA)

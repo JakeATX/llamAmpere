@@ -106,6 +106,9 @@ struct llama_cparams {
     // (its lookup then runs on the card instead of a CPU split); nullptr = use the target's tensor
     struct ggml_tensor * tok_embd_dev = nullptr;
 
+    // Mirrored copy of ctx_other's Meta-split output head for DFlash/DSpine drafters under -sm tensor.
+    struct ggml_tensor * output_dev = nullptr;
+
     // context whose h_nextn device buffer holds the state rows of a batch, see llama_set_ctx_state_src()
     llama_context * ctx_state_src;
 };

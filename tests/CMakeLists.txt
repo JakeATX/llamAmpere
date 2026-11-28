@@ -989,6 +989,12 @@ endif()
 
 llama_build_and_test(test-gdn-conv-norm.cpp)
 set_tests_properties(test-gdn-conv-norm PROPERTIES SKIP_RETURN_CODE 77)
+
+add_executable(test-tensor-split-kld test-tensor-split-kld.cpp)
+target_link_libraries(test-tensor-split-kld PRIVATE ggml ggml-base)
+target_include_directories(test-tensor-split-kld PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+llama_test(test-tensor-split-kld LABEL "cuda")
+set_tests_properties(test-tensor-split-kld PROPERTIES SKIP_RETURN_CODE 77)
 llama_build_and_test(test-ait-format.cpp)
 llama_build_and_test(test-ai4-u2.cpp)
 llama_build_and_test(test-ai4-turbo-ids-route.cpp)   # [TURBO-IDS] direct-ids routing math vs the ids_helper contract (CPU only)

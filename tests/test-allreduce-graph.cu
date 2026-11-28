@@ -6,7 +6,8 @@
 //
 // Tests 120 x 20 KiB and 112 x 80 KiB FP32, odd AR counts (3, 113), bit-exactness
 // vs Arm A across many un-synced back-to-back replays, injected ~500 us random skew
-// on GPU1 every 7th AR, and stock multi-chunk wraparound regression.
+// on both GPU0 and GPU1, zero-sync eager <-> graph mixing, F32->BF16 / F16 / BF16
+// wire types, and stock multi-chunk wraparound regression.
 // Exits 77 when fewer than 2 CUDA GPUs are present; exits non-zero on any bitdiff or hang.
 
 #include "allreduce.cuh"
@@ -51,7 +52,14 @@ static void set_env_var(const char * name, const char * val) {
 #endif
 }
 
-// Busy-wait kernel on GPU1 to inject controlled inter-GPU arrival skew inside both
+static void sync_both(cudaStream_t streams[2]) {
+    CUDA_CK(cudaSetDevice(0));
+    CUDA_CK(cudaStreamSynchronize(streams[0]));
+    CUDA_CK(cudaSetDevice(1));
+    CUDA_CK(cudaStreamSynchronize(streams[1]));
+}
+
+// Busy-wait kernel to inject controlled inter-GPU arrival skew inside both
 // eager chains and captured CUDA graphs.
 static __global__ void k_skew_delay(uint64_t delay_cycles, uint64_t * sink) {
     const uint64_t t0 = clock64();
@@ -124,17 +132,19 @@ struct HangWatchdog {
 struct ChainBuffers {
     int                   n_ar  = 0;
     int                   count = 0;
+    ggml_type             type  = GGML_TYPE_F32;
+    size_t                elem_bytes = sizeof(float);
     ggml_context        * ctx[2] = {};
     ggml_backend_buffer_t buf[2] = {};
     std::vector<ggml_tensor *> t[2];
-    float               * d_init[2] = {};
-    std::vector<float>    h_init[2];
+    uint8_t             * d_init[2] = {};
+    std::vector<uint8_t>  h_init[2];
 
-    ChainBuffers(ggml_backend_t be[2], int n_ar_, int count_) : n_ar(n_ar_), count(count_) {
-        const size_t total_elems = (size_t) n_ar * (size_t) count;
-        const size_t total_bytes = total_elems * sizeof(float);
+    ChainBuffers(ggml_backend_t be[2], int n_ar_, int count_, ggml_type type_ = GGML_TYPE_F32)
+        : n_ar(n_ar_), count(count_), type(type_), elem_bytes(ggml_type_size(type_)) {
+        const size_t total_bytes = (size_t) n_ar * (size_t) count * elem_bytes;
         for (int d = 0; d < 2; ++d) {
-            h_init[d].resize(total_elems);
+            h_init[d].resize(total_bytes);
             t[d].resize(n_ar, nullptr);
             ggml_init_params ip = { (size_t) (n_ar + 8) * ggml_tensor_overhead(), nullptr, true };
             ctx[d] = ggml_init(ip);
@@ -143,7 +153,7 @@ struct ChainBuffers {
                 std::_Exit(1);
             }
             for (int k = 0; k < n_ar; ++k) {
-                t[d][k] = ggml_new_tensor_1d(ctx[d], GGML_TYPE_F32, count);
+                t[d][k] = ggml_new_tensor_1d(ctx[d], type, count);
                 t[d][k]->flags |= GGML_TENSOR_FLAG_COMPUTE;
             }
             buf[d] = ggml_backend_alloc_ctx_tensors(ctx[d], be[d]);
@@ -171,81 +181,142 @@ struct ChainBuffers {
         }
     }
 
-    void upload_init() {
-        const size_t total_bytes = (size_t) n_ar * (size_t) count * sizeof(float);
+    float * h_init_f32(int d) {
+        return reinterpret_cast<float *>(h_init[d].data());
+    }
+
+    // Async H2D on the backend compute streams (non-blocking) followed by sync so
+    // subsequent D2D resets on streams[d] never race against stream-0 DMA.
+    void upload_init(cudaStream_t streams[2]) {
+        const size_t total_bytes = (size_t) n_ar * (size_t) count * elem_bytes;
         for (int d = 0; d < 2; ++d) {
             CUDA_CK(cudaSetDevice(d));
-            CUDA_CK(cudaMemcpy(d_init[d], h_init[d].data(), total_bytes, cudaMemcpyHostToDevice));
+            CUDA_CK(cudaMemcpyAsync(d_init[d], h_init[d].data(), total_bytes,
+                                    cudaMemcpyHostToDevice, streams[d]));
         }
+        sync_both(streams);
     }
 
     void reset_work(cudaStream_t streams[2]) {
-        const size_t elem_bytes = (size_t) count * sizeof(float);
+        const size_t tensor_bytes = (size_t) count * elem_bytes;
         for (int d = 0; d < 2; ++d) {
             CUDA_CK(cudaSetDevice(d));
             for (int k = 0; k < n_ar; ++k) {
                 CUDA_CK(cudaMemcpyAsync(
                     t[d][k]->data,
-                    d_init[d] + (size_t) k * (size_t) count,
-                    elem_bytes,
+                    d_init[d] + (size_t) k * tensor_bytes,
+                    tensor_bytes,
                     cudaMemcpyDeviceToDevice,
                     streams[d]));
             }
         }
     }
 
-    void download_work(std::vector<float> out[2]) {
-        const size_t total_elems = (size_t) n_ar * (size_t) count;
-        const size_t elem_bytes  = (size_t) count * sizeof(float);
+    void download_work_bytes(std::vector<uint8_t> out[2], cudaStream_t streams[2]) {
+        const size_t tensor_bytes = (size_t) count * elem_bytes;
+        const size_t total_bytes  = (size_t) n_ar * tensor_bytes;
+        for (int d = 0; d < 2; ++d) {
+            out[d].resize(total_bytes);
+            CUDA_CK(cudaSetDevice(d));
+            for (int k = 0; k < n_ar; ++k) {
+                CUDA_CK(cudaMemcpyAsync(
+                    out[d].data() + (size_t) k * tensor_bytes,
+                    t[d][k]->data,
+                    tensor_bytes,
+                    cudaMemcpyDeviceToHost,
+                    streams[d]));
+            }
+        }
+        sync_both(streams);
+    }
+
+    void download_work(std::vector<float> out[2], cudaStream_t streams[2]) {
+        const size_t total_elems  = (size_t) n_ar * (size_t) count;
+        const size_t tensor_bytes = (size_t) count * sizeof(float);
         for (int d = 0; d < 2; ++d) {
             out[d].resize(total_elems);
             CUDA_CK(cudaSetDevice(d));
             for (int k = 0; k < n_ar; ++k) {
-                CUDA_CK(cudaMemcpy(
+                CUDA_CK(cudaMemcpyAsync(
                     out[d].data() + (size_t) k * (size_t) count,
                     t[d][k]->data,
-                    elem_bytes,
-                    cudaMemcpyDeviceToHost));
+                    tensor_bytes,
+                    cudaMemcpyDeviceToHost,
+                    streams[d]));
             }
         }
+        sync_both(streams);
     }
 };
 
-static void fill_full_range(ChainBuffers & cb, uint32_t seed) {
+static void fill_full_range(ChainBuffers & cb, cudaStream_t streams[2], uint32_t seed) {
     std::mt19937 rng(seed);
     std::uniform_real_distribution<float> dist(-8.0f, 8.0f);
     const size_t total = (size_t) cb.n_ar * (size_t) cb.count;
+    float * h0 = cb.h_init_f32(0);
+    float * h1 = cb.h_init_f32(1);
     for (size_t i = 0; i < total; ++i) {
         if (i % 31 == 0) {
-            cb.h_init[0][i] = 16777216.0f;
-            cb.h_init[1][i] = 0.75f;
+            h0[i] = 16777216.0f;
+            h1[i] = 0.75f;
         } else if (i % 31 == 1) {
-            cb.h_init[0][i] = -0.0f;
-            cb.h_init[1][i] = -0.0f;
+            h0[i] = -0.0f;
+            h1[i] = -0.0f;
         } else if (i % 31 == 2) {
-            cb.h_init[0][i] = 1.0e-38f;
-            cb.h_init[1][i] = 3.0e-39f;
+            h0[i] = 1.0e-38f;
+            h1[i] = 3.0e-39f;
         } else {
-            cb.h_init[0][i] = dist(rng);
-            cb.h_init[1][i] = dist(rng);
+            h0[i] = dist(rng);
+            h1[i] = dist(rng);
         }
     }
-    cb.upload_init();
+    cb.upload_init(streams);
 }
 
 // Same-sign normal FP32 values scaled by 2^-80 so 80 consecutive in-place AR
 // doublings stay strictly normal (no cancellation, no FTZ, no overflow) and
 // match ldexpf(step0, 79) bit-for-bit.
-static void fill_stress_batch(ChainBuffers & cb, uint32_t seed) {
+static void fill_stress_batch(ChainBuffers & cb, cudaStream_t streams[2], uint32_t seed) {
     std::mt19937 rng(seed);
     std::uniform_real_distribution<float> mag(0.5f, 1.25f);
     const size_t total = (size_t) cb.n_ar * (size_t) cb.count;
+    float * h0 = cb.h_init_f32(0);
+    float * h1 = cb.h_init_f32(1);
     for (size_t i = 0; i < total; ++i) {
         const float sgn = (rng() & 1u) ? 1.0f : -1.0f;
-        cb.h_init[0][i] = std::ldexp(sgn * mag(rng), -80);
-        cb.h_init[1][i] = std::ldexp(sgn * mag(rng), -80);
+        h0[i] = std::ldexp(sgn * mag(rng), -80);
+        h1[i] = std::ldexp(sgn * mag(rng), -80);
     }
-    cb.upload_init();
+    cb.upload_init(streams);
+}
+
+static void fill_typed_batch(ChainBuffers & cb, cudaStream_t streams[2], uint32_t seed) {
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+    const size_t total = (size_t) cb.n_ar * (size_t) cb.count;
+    if (cb.type == GGML_TYPE_F32) {
+        float * h0 = cb.h_init_f32(0);
+        float * h1 = cb.h_init_f32(1);
+        for (size_t i = 0; i < total; ++i) {
+            h0[i] = dist(rng);
+            h1[i] = dist(rng);
+        }
+    } else if (cb.type == GGML_TYPE_F16) {
+        auto * h0 = reinterpret_cast<ggml_fp16_t *>(cb.h_init[0].data());
+        auto * h1 = reinterpret_cast<ggml_fp16_t *>(cb.h_init[1].data());
+        for (size_t i = 0; i < total; ++i) {
+            h0[i] = ggml_fp32_to_fp16(dist(rng));
+            h1[i] = ggml_fp32_to_fp16(dist(rng));
+        }
+    } else if (cb.type == GGML_TYPE_BF16) {
+        auto * h0 = reinterpret_cast<ggml_bf16_t *>(cb.h_init[0].data());
+        auto * h1 = reinterpret_cast<ggml_bf16_t *>(cb.h_init[1].data());
+        for (size_t i = 0; i < total; ++i) {
+            h0[i] = ggml_fp32_to_bf16(dist(rng));
+            h1[i] = ggml_fp32_to_bf16(dist(rng));
+        }
+    }
+    cb.upload_init(streams);
 }
 
 static uint64_t count_bitdiffs(
@@ -277,11 +348,34 @@ static uint64_t count_bitdiffs(
     return diffs;
 }
 
-static void sync_both(cudaStream_t streams[2]) {
-    CUDA_CK(cudaSetDevice(0));
-    CUDA_CK(cudaStreamSynchronize(streams[0]));
-    CUDA_CK(cudaSetDevice(1));
-    CUDA_CK(cudaStreamSynchronize(streams[1]));
+static uint64_t count_byte_elem_diffs(
+        const std::vector<uint8_t> & got,
+        const std::vector<uint8_t> & ref,
+        size_t elem_bytes,
+        const char * tag,
+        bool log_first) {
+    if (got.size() != ref.size()) {
+        return std::max(got.size(), ref.size()) / std::max<size_t>(1, elem_bytes);
+    }
+    if (std::memcmp(got.data(), ref.data(), got.size()) == 0) {
+        return 0;
+    }
+    const size_t n = got.size() / elem_bytes;
+    uint64_t diffs = 0;
+    bool logged = false;
+    for (size_t i = 0; i < n; ++i) {
+        if (std::memcmp(got.data() + i * elem_bytes, ref.data() + i * elem_bytes, elem_bytes) != 0) {
+            ++diffs;
+            if (log_first && !logged) {
+                logged = true;
+                uint32_t ug = 0, ur = 0;
+                std::memcpy(&ug, got.data() + i * elem_bytes, std::min<size_t>(4, elem_bytes));
+                std::memcpy(&ur, ref.data() + i * elem_bytes, std::min<size_t>(4, elem_bytes));
+                std::fprintf(stderr, "BITDIFF %s at elem %zu: got 0x%08x vs ref 0x%08x\n", tag, i, ug, ur);
+            }
+        }
+    }
+    return diffs;
 }
 
 static void run_eager_chain(
@@ -289,12 +383,13 @@ static void run_eager_chain(
         ggml_backend_t          be[2],
         ChainBuffers          & cb,
         cudaStream_t            streams[2],
+        int                     skew_dev,
         const std::vector<uint64_t> * skew_cycles,
-        uint64_t              * d_skew_sink) {
+        uint64_t              * d_skew_sink[2]) {
     for (int k = 0; k < cb.n_ar; ++k) {
-        if (skew_cycles != nullptr && (*skew_cycles)[k] > 0) {
-            CUDA_CK(cudaSetDevice(1));
-            k_skew_delay<<<1, 1, 0, streams[1]>>>((*skew_cycles)[k], d_skew_sink);
+        if (skew_dev >= 0 && skew_cycles != nullptr && (*skew_cycles)[k] > 0) {
+            CUDA_CK(cudaSetDevice(skew_dev));
+            k_skew_delay<<<1, 1, 0, streams[skew_dev]>>>((*skew_cycles)[k], d_skew_sink[skew_dev]);
             CUDA_CK(cudaGetLastError());
         }
         ggml_tensor * pair[2] = { cb.t[0][k], cb.t[1][k] };
@@ -310,8 +405,9 @@ static void capture_graph_chain(
         ggml_backend_t          be[2],
         ChainBuffers          & cb,
         cudaStream_t            streams[2],
+        int                     skew_dev,
         const std::vector<uint64_t> * skew_cycles,
-        uint64_t              * d_skew_sink,
+        uint64_t              * d_skew_sink[2],
         cudaGraph_t             graphs[2],
         cudaGraphExec_t         execs[2]) {
     sync_both(streams);
@@ -321,7 +417,7 @@ static void capture_graph_chain(
         CUDA_CK(cudaStreamBeginCapture(streams[d], cudaStreamCaptureModeRelaxed));
     }
 
-    run_eager_chain(p_ls, be, cb, streams, skew_cycles, d_skew_sink);
+    run_eager_chain(p_ls, be, cb, streams, skew_dev, skew_cycles, d_skew_sink);
 
     for (int d = 0; d < 2; ++d) {
         CUDA_CK(cudaSetDevice(d));
@@ -359,9 +455,9 @@ static SuiteSummary run_suite(
         int                     n_ar,
         int                     replays,
         int                     timing_iters,
-        bool                    inject_skew,
-        uint64_t                cycles_per_us,
-        uint64_t              * d_skew_sink,
+        int                     skew_dev,
+        const uint64_t          cycles_per_us[2],
+        uint64_t              * d_skew_sink[2],
         ggml_cuda_ar_pipeline * p_stock,
         ggml_cuda_ar_pipeline * p_ls,
         ggml_backend_t          be[2],
@@ -370,80 +466,82 @@ static SuiteSummary run_suite(
         uint32_t                base_seed) {
     SuiteSummary sum{};
     ChainBuffers cb(be, n_ar, count);
+    const bool inject_skew = skew_dev >= 0;
 
     std::vector<uint64_t> skew_cycles(n_ar, 0);
     if (inject_skew) {
-        std::mt19937 srng(base_seed ^ 0x51e7u);
+        std::mt19937 srng(base_seed ^ 0x51e7u ^ (uint32_t) skew_dev);
         std::uniform_int_distribution<int> us_dist(350, 650);
         for (int k = 0; k < n_ar; ++k) {
             if (k % 7 == 0) {
-                skew_cycles[k] = (uint64_t) us_dist(srng) * cycles_per_us;
+                skew_cycles[k] = (uint64_t) us_dist(srng) * cycles_per_us[skew_dev];
             }
         }
     }
     const std::vector<uint64_t> * skew_ptr = inject_skew ? &skew_cycles : nullptr;
+    const char * arm_b_name = !inject_skew ? "B" : (skew_dev == 0 ? "B_skew0" : "B_skew1");
+    const char * arm_c_name = !inject_skew ? "C" : (skew_dev == 0 ? "C_skew0" : "C_skew1");
 
-    // Capture Arm C graph once for this (payload, n_ar, skew).
     cudaGraph_t     graphs[2] = {};
     cudaGraphExec_t execs[2]  = {};
-    capture_graph_chain(p_ls, be, cb, streams, skew_ptr, d_skew_sink, graphs, execs);
+    capture_graph_chain(p_ls, be, cb, streams, skew_dev, skew_ptr, d_skew_sink, graphs, execs);
 
     uint64_t diff_a = 0, diff_b = 0, diff_c = 0;
 
     // 1) Full-range 1-replay bit-exactness check vs Arm A (both cards).
     {
-        fill_full_range(cb, base_seed + 1u);
+        fill_full_range(cb, streams, base_seed + 1u);
         std::vector<float> ref_a[2], out_b[2], out_c[2];
 
         watchdog.begin("A", payload_label, n_ar);
         cb.reset_work(streams);
         sync_both(streams);
-        run_eager_chain(p_stock, be, cb, streams, nullptr, nullptr);
+        run_eager_chain(p_stock, be, cb, streams, -1, nullptr, d_skew_sink);
         sync_both(streams);
         watchdog.end();
-        cb.download_work(ref_a);
+        cb.download_work(ref_a, streams);
         diff_a += count_bitdiffs(ref_a[0], ref_a[1], "A_card0_vs_card1", true);
 
-        watchdog.begin(inject_skew ? "B_skew" : "B", payload_label, n_ar);
+        watchdog.begin(arm_b_name, payload_label, n_ar);
         cb.reset_work(streams);
         sync_both(streams);
-        run_eager_chain(p_ls, be, cb, streams, skew_ptr, d_skew_sink);
+        run_eager_chain(p_ls, be, cb, streams, skew_dev, skew_ptr, d_skew_sink);
         sync_both(streams);
         watchdog.end();
-        cb.download_work(out_b);
+        cb.download_work(out_b, streams);
         diff_b += count_bitdiffs(out_b[0], ref_a[0], "B_dev0_vs_A", true);
         diff_b += count_bitdiffs(out_b[1], ref_a[0], "B_dev1_vs_A", true);
 
-        watchdog.begin(inject_skew ? "C_skew" : "C", payload_label, n_ar);
+        watchdog.begin(arm_c_name, payload_label, n_ar);
         cb.reset_work(streams);
         sync_both(streams);
         launch_graph_pair(execs, streams);
         sync_both(streams);
         ggml_cuda_ar_lockstep_note_graph_replay(p_ls, n_ar);
         watchdog.end();
-        cb.download_work(out_c);
+        cb.download_work(out_c, streams);
         diff_c += count_bitdiffs(out_c[0], ref_a[0], "C_dev0_vs_A", true);
         diff_c += count_bitdiffs(out_c[1], ref_a[0], "C_dev1_vs_A", true);
     }
 
     // 2) Multi-replay zero-gap wraparound stress check (bit-exact vs Arm A).
     {
-        const int batch_reps = inject_skew ? 5 : 80;
-        const int total_reps = inject_skew ? 5 : std::max(batch_reps, replays);
+        const int batch_reps = inject_skew ? std::min(20, replays) : 80;
+        const int total_reps = inject_skew ? replays : std::max(batch_reps, replays);
         const int n_batches  = (total_reps + batch_reps - 1) / batch_reps;
 
         std::vector<float> ref_a[2], expected, out_chk[2];
         for (int b = 0; b < n_batches; ++b) {
             const int reps_this = std::min(batch_reps, total_reps - b * batch_reps);
-            fill_stress_batch(cb, base_seed + 1000u + (uint32_t) b);
+            fill_stress_batch(cb, streams, base_seed + 1000u + (uint32_t) b);
 
             watchdog.begin("A", payload_label, n_ar);
             cb.reset_work(streams);
             sync_both(streams);
-            run_eager_chain(p_stock, be, cb, streams, nullptr, nullptr);
+            run_eager_chain(p_stock, be, cb, streams, -1, nullptr, d_skew_sink);
             sync_both(streams);
             watchdog.end();
-            cb.download_work(ref_a);
+            cb.download_work(ref_a, streams);
             diff_a += count_bitdiffs(ref_a[0], ref_a[1], "A_stress_sym", b == 0);
 
             expected.resize(ref_a[0].size());
@@ -451,23 +549,21 @@ static SuiteSummary run_suite(
                 expected[i] = std::ldexp(ref_a[0][i], reps_this - 1);
             }
 
-            // Stress Arm B eager on the first two batches (no host sync between chains).
             if (b < 2) {
-                watchdog.begin(inject_skew ? "B_skew" : "B", payload_label, n_ar);
+                watchdog.begin(arm_b_name, payload_label, n_ar);
                 cb.reset_work(streams);
                 sync_both(streams);
                 for (int r = 0; r < reps_this; ++r) {
-                    run_eager_chain(p_ls, be, cb, streams, skew_ptr, d_skew_sink);
+                    run_eager_chain(p_ls, be, cb, streams, skew_dev, skew_ptr, d_skew_sink);
                 }
                 sync_both(streams);
                 watchdog.end();
-                cb.download_work(out_chk);
+                cb.download_work(out_chk, streams);
                 diff_b += count_bitdiffs(out_chk[0], expected, "B_stress_dev0", b == 0);
                 diff_b += count_bitdiffs(out_chk[1], expected, "B_stress_dev1", b == 0);
             }
 
-            // Stress Arm C captured graph across all batches with zero host sync between replays.
-            watchdog.begin(inject_skew ? "C_skew" : "C", payload_label, n_ar);
+            watchdog.begin(arm_c_name, payload_label, n_ar);
             cb.reset_work(streams);
             sync_both(streams);
             for (int r = 0; r < reps_this; ++r) {
@@ -476,7 +572,7 @@ static SuiteSummary run_suite(
             sync_both(streams);
             ggml_cuda_ar_lockstep_note_graph_replay(p_ls, n_ar);
             watchdog.end();
-            cb.download_work(out_chk);
+            cb.download_work(out_chk, streams);
             diff_c += count_bitdiffs(out_chk[0], expected, "C_stress_dev0", b == 0);
             diff_c += count_bitdiffs(out_chk[1], expected, "C_stress_dev1", b == 0);
         }
@@ -484,7 +580,7 @@ static SuiteSummary run_suite(
 
     // 3) Timing (median wall-clock microseconds per full n_ar chain).
     auto time_arm = [&](const char * arm_name, auto && fn, int warmup, int iters) -> double {
-        fill_stress_batch(cb, base_seed + 9999u);
+        fill_stress_batch(cb, streams, base_seed + 9999u);
         for (int w = 0; w < warmup; ++w) {
             watchdog.begin(arm_name, payload_label, n_ar);
             cb.reset_work(streams);
@@ -515,7 +611,7 @@ static SuiteSummary run_suite(
 
     if (!inject_skew) {
         sum.a_us = time_arm("A", [&]() {
-            run_eager_chain(p_stock, be, cb, streams, nullptr, nullptr);
+            run_eager_chain(p_stock, be, cb, streams, -1, nullptr, d_skew_sink);
         }, warmup, iters);
         std::printf("ARBENCH A %s n %d total_us %.2f per_ar_us %.2f bitdiff %llu hangs 0\n",
                     payload_label, n_ar, sum.a_us, sum.a_us / (double) n_ar,
@@ -523,20 +619,20 @@ static SuiteSummary run_suite(
         std::fflush(stdout);
     }
 
-    sum.b_us = time_arm(inject_skew ? "B_skew" : "B", [&]() {
-        run_eager_chain(p_ls, be, cb, streams, skew_ptr, d_skew_sink);
+    sum.b_us = time_arm(arm_b_name, [&]() {
+        run_eager_chain(p_ls, be, cb, streams, skew_dev, skew_ptr, d_skew_sink);
     }, warmup, iters);
     std::printf("ARBENCH %s %s n %d total_us %.2f per_ar_us %.2f bitdiff %llu hangs 0\n",
-                inject_skew ? "B_skew" : "B", payload_label, n_ar, sum.b_us, sum.b_us / (double) n_ar,
+                arm_b_name, payload_label, n_ar, sum.b_us, sum.b_us / (double) n_ar,
                 (unsigned long long) diff_b);
     std::fflush(stdout);
 
-    sum.c_us = time_arm(inject_skew ? "C_skew" : "C", [&]() {
+    sum.c_us = time_arm(arm_c_name, [&]() {
         launch_graph_pair(execs, streams);
     }, warmup, iters);
     ggml_cuda_ar_lockstep_note_graph_replay(p_ls, n_ar);
     std::printf("ARBENCH %s %s n %d total_us %.2f per_ar_us %.2f bitdiff %llu hangs 0\n",
-                inject_skew ? "C_skew" : "C", payload_label, n_ar, sum.c_us, sum.c_us / (double) n_ar,
+                arm_c_name, payload_label, n_ar, sum.c_us, sum.c_us / (double) n_ar,
                 (unsigned long long) diff_c);
     std::fflush(stdout);
 
@@ -551,7 +647,8 @@ static SuiteSummary run_suite(
 }
 
 // Regression test for Bug (a): stock multi-chunk chunked path (> 1 MiB with
-// COPY_THRESHOLD=0) wraps the 2-slot pool across chunks 0 -> 2.
+// COPY_THRESHOLD=0) wraps the 2-slot pool across chunks 0 -> 2 and across
+// back-to-back un-synced multi-chunk calls.
 static uint64_t test_stock_multichunk_wrap(
         ggml_backend_t be[2],
         cudaStream_t   streams[2],
@@ -568,37 +665,260 @@ static uint64_t test_stock_multichunk_wrap(
 
     // 2.5 MiB = 655,360 floats -> 3 chunks (1 MiB + 1 MiB + 0.5 MiB), wrapping 2 slots.
     const int count = 655360;
-    ChainBuffers cb(be, 1, count);
     uint64_t diffs = 0;
-    std::vector<float> expected(count), out[2];
-
-    for (int it = 0; it < 10; ++it) {
-        fill_stress_batch(cb, 0x77770000u + (uint32_t) it);
-        for (int i = 0; i < count; ++i) {
-            expected[i] = cb.h_init[0][i] + cb.h_init[1][i];
-        }
-        watchdog.begin("A_multichunk", "2560KiB", 1);
-        cb.reset_work(streams);
-        sync_both(streams);
-        ggml_tensor * pair[2] = { cb.t[0][0], cb.t[1][0] };
-        if (!ggml_cuda_ar_allreduce(p_mc, be, pair)) {
-            std::fprintf(stderr, "FAIL: stock multichunk allreduce returned false\n");
-            diffs += 1;
+    {
+        ChainBuffers cb(be, 1, count);
+        std::vector<float> expected(count), out[2];
+        for (int it = 0; it < 10; ++it) {
+            fill_stress_batch(cb, streams, 0x77770000u + (uint32_t) it);
+            const float * h0 = cb.h_init_f32(0);
+            const float * h1 = cb.h_init_f32(1);
+            for (int i = 0; i < count; ++i) {
+                expected[i] = h0[i] + h1[i];
+            }
+            watchdog.begin("A_multichunk", "2560KiB", 1);
+            cb.reset_work(streams);
+            sync_both(streams);
+            ggml_tensor * pair[2] = { cb.t[0][0], cb.t[1][0] };
+            if (!ggml_cuda_ar_allreduce(p_mc, be, pair)) {
+                std::fprintf(stderr, "FAIL: stock multichunk allreduce returned false\n");
+                diffs += 1;
+                watchdog.end();
+                break;
+            }
+            sync_both(streams);
             watchdog.end();
-            break;
+            cb.download_work(out, streams);
+            diffs += count_bitdiffs(out[0], expected, "multichunk_dev0", it == 0);
+            diffs += count_bitdiffs(out[1], expected, "multichunk_dev1", it == 0);
         }
-        sync_both(streams);
-        watchdog.end();
-        cb.download_work(out);
-        diffs += count_bitdiffs(out[0], expected, "multichunk_dev0", it == 0);
-        diffs += count_bitdiffs(out[1], expected, "multichunk_dev1", it == 0);
+    }
+
+    // Back-to-back un-synced 4 x 2.5 MiB chain (12 chunks wrapping 2 slots continuously).
+    {
+        const int n_chain = 4;
+        ChainBuffers cb(be, n_chain, count);
+        std::vector<float> expected((size_t) n_chain * count), out[2];
+        for (int it = 0; it < 5; ++it) {
+            fill_stress_batch(cb, streams, 0x88880000u + (uint32_t) it);
+            const float * h0 = cb.h_init_f32(0);
+            const float * h1 = cb.h_init_f32(1);
+            for (size_t i = 0; i < expected.size(); ++i) {
+                expected[i] = h0[i] + h1[i];
+            }
+            watchdog.begin("A_multichunk_chain4", "2560KiB", n_chain);
+            cb.reset_work(streams);
+            sync_both(streams);
+            for (int k = 0; k < n_chain; ++k) {
+                ggml_tensor * pair[2] = { cb.t[0][k], cb.t[1][k] };
+                if (!ggml_cuda_ar_allreduce(p_mc, be, pair)) {
+                    std::fprintf(stderr, "FAIL: stock multichunk chain allreduce returned false\n");
+                    diffs += 1;
+                    break;
+                }
+            }
+            sync_both(streams);
+            watchdog.end();
+            cb.download_work(out, streams);
+            diffs += count_bitdiffs(out[0], expected, "multichunk_chain4_dev0", it == 0);
+            diffs += count_bitdiffs(out[1], expected, "multichunk_chain4_dev1", it == 0);
+        }
     }
 
     ggml_cuda_ar_pipeline_free(p_mc);
-    std::printf("UNIT stock_multichunk_wrap_2560KiB iters 10 bitdiff %llu\n",
+    std::printf("UNIT stock_multichunk_wrap_2560KiB iters 10 chain4 5 bitdiff %llu\n",
                 (unsigned long long) diffs);
     std::fflush(stdout);
     return diffs;
+}
+
+// Q4: verify F32->BF16 wire (default BF16_THRESHOLD=1), F16, and BF16 across
+// stock (A), lockstep eager (B), and lockstep captured graph (C) on even and odd chains.
+static uint64_t test_wire_types(
+        ggml_backend_t be[2],
+        cudaStream_t   streams[2],
+        HangWatchdog & watchdog) {
+    struct WireCase {
+        const char * name;
+        ggml_type    type;
+        const char * bf16_thresh;
+        int          count;
+    };
+    const WireCase cases[] = {
+        { "F32_bf16wire", GGML_TYPE_F32,  "1", 5120 },
+        { "F16_native",   GGML_TYPE_F16,  "0", 5120 },
+        { "BF16_native",  GGML_TYPE_BF16, "0", 5120 },
+    };
+    const int chain_lens[2] = { 8, 3 };
+    const int devs[2] = { 0, 1 };
+    uint64_t total_diffs = 0;
+    uint64_t * no_sink[2] = { nullptr, nullptr };
+
+    for (const auto & wc : cases) {
+        set_env_var("GGML_CUDA_AR_COPY_THRESHOLD", "1048576");
+        set_env_var("GGML_CUDA_AR_BF16_THRESHOLD", wc.bf16_thresh);
+        set_env_var("GGML_CUDA_AR_LOCKSTEP", "0");
+        ggml_cuda_ar_pipeline * p_a = ggml_cuda_ar_pipeline_init(devs, 2);
+        set_env_var("GGML_CUDA_AR_LOCKSTEP", "1");
+        ggml_cuda_ar_pipeline * p_l = ggml_cuda_ar_pipeline_init(devs, 2);
+        if (!p_a || !p_l) {
+            std::fprintf(stderr, "FAIL: wire test %s pipeline init failed\n", wc.name);
+            ggml_cuda_ar_pipeline_free(p_a);
+            ggml_cuda_ar_pipeline_free(p_l);
+            return 1;
+        }
+
+        uint64_t diffs = 0;
+        for (int n_ar : chain_lens) {
+            ChainBuffers cb(be, n_ar, wc.count, wc.type);
+            cudaGraph_t graphs[2] = {};
+            cudaGraphExec_t execs[2] = {};
+            capture_graph_chain(p_l, be, cb, streams, -1, nullptr, no_sink, graphs, execs);
+
+            fill_typed_batch(cb, streams, 0x55550000u ^ (uint32_t) (wc.type * 97 + n_ar));
+            std::vector<uint8_t> ref_a[2], out_b[2], out_c[2];
+
+            watchdog.begin("A_wire", wc.name, n_ar);
+            cb.reset_work(streams);
+            sync_both(streams);
+            run_eager_chain(p_a, be, cb, streams, -1, nullptr, no_sink);
+            sync_both(streams);
+            watchdog.end();
+            cb.download_work_bytes(ref_a, streams);
+            diffs += count_byte_elem_diffs(ref_a[0], ref_a[1], cb.elem_bytes, "wire_A_sym", true);
+
+            watchdog.begin("B_wire", wc.name, n_ar);
+            cb.reset_work(streams);
+            sync_both(streams);
+            run_eager_chain(p_l, be, cb, streams, -1, nullptr, no_sink);
+            sync_both(streams);
+            watchdog.end();
+            cb.download_work_bytes(out_b, streams);
+            diffs += count_byte_elem_diffs(out_b[0], ref_a[0], cb.elem_bytes, "wire_B_dev0", true);
+            diffs += count_byte_elem_diffs(out_b[1], ref_a[0], cb.elem_bytes, "wire_B_dev1", true);
+
+            watchdog.begin("C_wire", wc.name, n_ar);
+            cb.reset_work(streams);
+            sync_both(streams);
+            launch_graph_pair(execs, streams);
+            sync_both(streams);
+            ggml_cuda_ar_lockstep_note_graph_replay(p_l, n_ar);
+            watchdog.end();
+            cb.download_work_bytes(out_c, streams);
+            diffs += count_byte_elem_diffs(out_c[0], ref_a[0], cb.elem_bytes, "wire_C_dev0", true);
+            diffs += count_byte_elem_diffs(out_c[1], ref_a[0], cb.elem_bytes, "wire_C_dev1", true);
+
+            for (int d = 0; d < 2; ++d) {
+                CUDA_CK(cudaSetDevice(d));
+                CUDA_CK(cudaGraphExecDestroy(execs[d]));
+                CUDA_CK(cudaGraphDestroy(graphs[d]));
+            }
+        }
+
+        ggml_cuda_ar_pipeline_free(p_l);
+        ggml_cuda_ar_pipeline_free(p_a);
+        std::printf("UNIT wire_%s chains 8,3 bitdiff %llu\n", wc.name, (unsigned long long) diffs);
+        std::fflush(stdout);
+        total_diffs += diffs;
+    }
+    return total_diffs;
+}
+
+// Q4: test eager <-> graph replay transitions with ZERO host sync between calls.
+// Exercises 1, 2, and 3 eager ARs between consecutive graph launches for both
+// even (last_slot=1) and odd (last_slot=2) captured chains.
+static uint64_t test_eager_graph_mix(
+        ggml_cuda_ar_pipeline * p_stock,
+        ggml_cuda_ar_pipeline * p_ls,
+        ggml_backend_t          be[2],
+        cudaStream_t            streams[2],
+        HangWatchdog          & watchdog) {
+    const int graph_lens[3] = { 120, 113, 3 };
+    const int eager_counts[4] = { 1, 2, 3, 1 };
+    const int count = 5120;
+    uint64_t total_diffs = 0;
+    uint64_t * no_sink[2] = { nullptr, nullptr };
+
+    for (int n_ar : graph_lens) {
+        ChainBuffers cb_g(be, n_ar, count);
+        ChainBuffers cb_e(be, 3, count);
+        cudaGraph_t graphs[2] = {};
+        cudaGraphExec_t execs[2] = {};
+        capture_graph_chain(p_ls, be, cb_g, streams, -1, nullptr, no_sink, graphs, execs);
+
+        fill_stress_batch(cb_g, streams, 0x91000000u + (uint32_t) n_ar);
+        fill_stress_batch(cb_e, streams, 0x92000000u + (uint32_t) n_ar);
+
+        // Compute 1-step stock references for both graph and eager tensors.
+        std::vector<float> ref_g[2], ref_e[2];
+        cb_g.reset_work(streams);
+        cb_e.reset_work(streams);
+        sync_both(streams);
+        run_eager_chain(p_stock, be, cb_g, streams, -1, nullptr, no_sink);
+        run_eager_chain(p_stock, be, cb_e, streams, -1, nullptr, no_sink);
+        sync_both(streams);
+        cb_g.download_work(ref_g, streams);
+        cb_e.download_work(ref_e, streams);
+
+        // 8 rounds x (4 graph launches = 32 graph doublings; eager slot 0 = 32, slot 1 = 16, slot 2 = 8).
+        const int rounds = 8;
+        const int g_reps = rounds * 4;
+        const int e_reps[3] = { rounds * 4, rounds * 2, rounds * 1 };
+
+        watchdog.begin("C_eager_mix", "20KiB", n_ar);
+        cb_g.reset_work(streams);
+        cb_e.reset_work(streams);
+        sync_both(streams);
+
+        for (int r = 0; r < rounds; ++r) {
+            for (int p = 0; p < 4; ++p) {
+                for (int e = 0; e < eager_counts[p]; ++e) {
+                    ggml_tensor * epair[2] = { cb_e.t[0][e], cb_e.t[1][e] };
+                    if (!ggml_cuda_ar_allreduce(p_ls, be, epair)) {
+                        std::fprintf(stderr, "FAIL: eager_mix eager AR returned false\n");
+                        std::_Exit(1);
+                    }
+                }
+                launch_graph_pair(execs, streams);
+                ggml_cuda_ar_lockstep_note_graph_replay(p_ls, n_ar);
+            }
+        }
+        sync_both(streams);
+        watchdog.end();
+
+        std::vector<float> out_g[2], out_e[2];
+        cb_g.download_work(out_g, streams);
+        cb_e.download_work(out_e, streams);
+
+        std::vector<float> exp_g(ref_g[0].size()), exp_e(ref_e[0].size());
+        for (size_t i = 0; i < ref_g[0].size(); ++i) {
+            exp_g[i] = std::ldexp(ref_g[0][i], g_reps - 1);
+        }
+        for (int e = 0; e < 3; ++e) {
+            for (int i = 0; i < count; ++i) {
+                const size_t idx = (size_t) e * count + i;
+                exp_e[idx] = std::ldexp(ref_e[0][idx], e_reps[e] - 1);
+            }
+        }
+
+        uint64_t diffs = 0;
+        diffs += count_bitdiffs(out_g[0], exp_g, "mix_graph_dev0", true);
+        diffs += count_bitdiffs(out_g[1], exp_g, "mix_graph_dev1", true);
+        diffs += count_bitdiffs(out_e[0], exp_e, "mix_eager_dev0", true);
+        diffs += count_bitdiffs(out_e[1], exp_e, "mix_eager_dev1", true);
+        total_diffs += diffs;
+
+        std::printf("UNIT eager_graph_mix_n%d rounds %d bitdiff %llu hangs 0\n",
+                    n_ar, rounds, (unsigned long long) diffs);
+        std::fflush(stdout);
+
+        for (int d = 0; d < 2; ++d) {
+            CUDA_CK(cudaSetDevice(d));
+            CUDA_CK(cudaGraphExecDestroy(execs[d]));
+            CUDA_CK(cudaGraphDestroy(graphs[d]));
+        }
+    }
+    return total_diffs;
 }
 
 int main(int argc, char ** argv) {
@@ -632,14 +952,17 @@ int main(int argc, char ** argv) {
     CUDA_CK(cudaDeviceCanAccessPeer(&can_p2p_01, 0, 1));
     CUDA_CK(cudaDeviceCanAccessPeer(&can_p2p_10, 1, 0));
 
-    int clock_khz = 0;
-    if (cudaDeviceGetAttribute(&clock_khz, cudaDevAttrClockRate, 1) != cudaSuccess || clock_khz <= 0) {
-        clock_khz = 1500000;
+    int clock_khz[2] = { 0, 0 };
+    uint64_t cycles_per_us[2] = { 1500, 1500 };
+    for (int d = 0; d < 2; ++d) {
+        if (cudaDeviceGetAttribute(&clock_khz[d], cudaDevAttrClockRate, d) != cudaSuccess || clock_khz[d] <= 0) {
+            clock_khz[d] = 1500000;
+        }
+        cycles_per_us[d] = (uint64_t) std::max(1, clock_khz[d] / 1000);
     }
-    const uint64_t cycles_per_us = (uint64_t) std::max(1, clock_khz / 1000);
 
-    std::printf("INFO devices=%d p2p=%d/%d gpu1_clock_khz=%d replays=%d iters=%d\n",
-                n_dev, can_p2p_01, can_p2p_10, clock_khz, replays, timing_iters);
+    std::printf("INFO devices=%d p2p=%d/%d gpu0_clock_khz=%d gpu1_clock_khz=%d replays=%d iters=%d\n",
+                n_dev, can_p2p_01, can_p2p_10, clock_khz[0], clock_khz[1], replays, timing_iters);
     std::fflush(stdout);
 
     ggml_backend_t be[2] = { ggml_backend_cuda_init(0), ggml_backend_cuda_init(1) };
@@ -648,9 +971,10 @@ int main(int argc, char ** argv) {
         return 1;
     }
 
-    auto * ctx0 = static_cast<ggml_backend_cuda_context *>(be[0]->context);
-    auto * ctx1 = static_cast<ggml_backend_cuda_context *>(be[1]->context);
-    cudaStream_t streams[2] = { ctx0->stream(), ctx1->stream() };
+    cudaStream_t streams[2] = {
+        ggml_cuda_ar_backend_stream(be[0]),
+        ggml_cuda_ar_backend_stream(be[1]),
+    };
 
     const int devs[2] = { 0, 1 };
 
@@ -674,48 +998,66 @@ int main(int argc, char ** argv) {
         return 1;
     }
 
-    uint64_t * d_skew_sink = nullptr;
-    CUDA_CK(cudaSetDevice(1));
-    CUDA_CK(cudaMalloc(&d_skew_sink, sizeof(uint64_t)));
+    uint64_t * d_skew_sink[2] = { nullptr, nullptr };
+    for (int d = 0; d < 2; ++d) {
+        CUDA_CK(cudaSetDevice(d));
+        CUDA_CK(cudaMalloc(&d_skew_sink[d], sizeof(uint64_t)));
+    }
 
     HangWatchdog watchdog(timeout_s);
     uint64_t total_bitdiff = 0;
 
     // Primary benchmark shapes: 120 x 20 KiB (5120 floats) and 112 x 80 KiB (20480 floats).
     const SuiteSummary s_20k = run_suite(
-        "20KiB", 5120, 120, replays, timing_iters, false,
+        "20KiB", 5120, 120, replays, timing_iters, -1,
         cycles_per_us, d_skew_sink, p_stock, p_ls, be, streams, watchdog, 20261128u);
     total_bitdiff += s_20k.total_bitdiff;
 
     const SuiteSummary s_80k = run_suite(
-        "80KiB", 20480, 112, replays, timing_iters, false,
+        "80KiB", 20480, 112, replays, timing_iters, -1,
         cycles_per_us, d_skew_sink, p_stock, p_ls, be, streams, watchdog, 20261129u);
     total_bitdiff += s_80k.total_bitdiff;
 
     // Odd AR counts: n = 3 and n = 113 (exercises slot 2 wraparound).
     const int odd_replays = std::min(replays, 1600);
     const SuiteSummary s_odd3 = run_suite(
-        "20KiB", 5120, 3, odd_replays, timing_iters, false,
+        "20KiB", 5120, 3, odd_replays, timing_iters, -1,
         cycles_per_us, d_skew_sink, p_stock, p_ls, be, streams, watchdog, 20261130u);
     total_bitdiff += s_odd3.total_bitdiff;
 
     const SuiteSummary s_odd113 = run_suite(
-        "20KiB", 5120, 113, odd_replays, timing_iters, false,
+        "20KiB", 5120, 113, odd_replays, timing_iters, -1,
         cycles_per_us, d_skew_sink, p_stock, p_ls, be, streams, watchdog, 20261131u);
     total_bitdiff += s_odd113.total_bitdiff;
 
-    // Injected ~500 us random skew on GPU1 every 7th AR (both even 120 and odd 113).
-    const SuiteSummary s_skew120 = run_suite(
-        "20KiB", 5120, 120, 5, 5, true,
+    // Injected ~500 us random skew on both GPU0 and GPU1 every 7th AR (20 replays each).
+    const SuiteSummary s_skew0_120 = run_suite(
+        "20KiB", 5120, 120, 20, 5, 0,
         cycles_per_us, d_skew_sink, p_stock, p_ls, be, streams, watchdog, 20261132u);
-    total_bitdiff += s_skew120.total_bitdiff;
+    total_bitdiff += s_skew0_120.total_bitdiff;
 
-    const SuiteSummary s_skew113 = run_suite(
-        "20KiB", 5120, 113, 5, 5, true,
+    const SuiteSummary s_skew1_120 = run_suite(
+        "20KiB", 5120, 120, 20, 5, 1,
         cycles_per_us, d_skew_sink, p_stock, p_ls, be, streams, watchdog, 20261133u);
-    total_bitdiff += s_skew113.total_bitdiff;
+    total_bitdiff += s_skew1_120.total_bitdiff;
 
-    // Stock multi-chunk wraparound check (Bug a).
+    const SuiteSummary s_skew0_113 = run_suite(
+        "20KiB", 5120, 113, 20, 5, 0,
+        cycles_per_us, d_skew_sink, p_stock, p_ls, be, streams, watchdog, 20261134u);
+    total_bitdiff += s_skew0_113.total_bitdiff;
+
+    const SuiteSummary s_skew1_113 = run_suite(
+        "20KiB", 5120, 113, 20, 5, 1,
+        cycles_per_us, d_skew_sink, p_stock, p_ls, be, streams, watchdog, 20261135u);
+    total_bitdiff += s_skew1_113.total_bitdiff;
+
+    // Q4: zero-sync eager <-> graph mixing on even and odd graphs.
+    total_bitdiff += test_eager_graph_mix(p_stock, p_ls, be, streams, watchdog);
+
+    // Q4: F32->BF16 wire (default BF16_THRESHOLD=1), F16, and BF16 coverage.
+    total_bitdiff += test_wire_types(be, streams, watchdog);
+
+    // Stock multi-chunk wraparound regression check (TSPMAX-B3 / Bug a).
     total_bitdiff += test_stock_multichunk_wrap(be, streams, watchdog);
 
     const double speedup_20k = s_20k.c_us > 0.0 ? (s_20k.a_us / s_20k.c_us) : 0.0;
@@ -729,8 +1071,10 @@ int main(int argc, char ** argv) {
                 (unsigned long long) total_bitdiff);
     std::fflush(stdout);
 
-    CUDA_CK(cudaSetDevice(1));
-    CUDA_CK(cudaFree(d_skew_sink));
+    for (int d = 0; d < 2; ++d) {
+        CUDA_CK(cudaSetDevice(d));
+        CUDA_CK(cudaFree(d_skew_sink[d]));
+    }
     ggml_cuda_ar_pipeline_free(p_ls);
     ggml_cuda_ar_pipeline_free(p_stock);
     set_env_var("GGML_CUDA_AR_LOCKSTEP", nullptr);

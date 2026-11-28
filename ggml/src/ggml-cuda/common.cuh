@@ -1995,14 +1995,29 @@ struct ggml_backend_cuda_context {
     // [GRAPHSHARE] topology class -> the executable its graphs share (GGML_CUDA_GRAPH_SHARE=1; empty when off)
     std::unordered_map<uint64_t, std::weak_ptr<ggml_cuda_graph_shared_exec>> graph_share;
 
-    // GGML_CUDA_GRAPH_MAX=N (default 64): most graphs kept; the least recently used is evicted (and logged) past it
-    static size_t max_cuda_graphs() {
+    // Minimum CUDA graph cache size (raised automatically for multi-subgraph tensor-split runs).
+    size_t graph_cache_min = 64;
+
+    // GGML_CUDA_GRAPH_MAX=N (default 64): explicit env override; 0 means unset
+    static size_t env_max_cuda_graphs() {
         static const size_t v = [] {
             const char * s = getenv("GGML_CUDA_GRAPH_MAX");
-            const int n = s ? atoi(s) : 64;
-            return (size_t) (n > 0 ? n : 64);
+            const int n = s ? atoi(s) : 0;
+            return (size_t) (n > 0 ? n : 0);
         }();
         return v;
+    }
+
+    // GGML_CUDA_GRAPH_MAX=N (default 64): most graphs kept; the least recently used is evicted (and logged) past it
+    static size_t max_cuda_graphs() {
+        const size_t env_v = env_max_cuda_graphs();
+        return env_v > 0 ? env_v : 64;
+    }
+
+    // Effective per-context graph cap: explicit GGML_CUDA_GRAPH_MAX wins, else max(64, graph_cache_min).
+    size_t effective_max_cuda_graphs() const {
+        const size_t env_v = env_max_cuda_graphs();
+        return env_v > 0 ? env_v : std::max<size_t>(64, graph_cache_min);
     }
 
     int64_t last_graph_eviction_sweep = 0;
@@ -2055,7 +2070,8 @@ struct ggml_backend_cuda_context {
 
         auto it = cuda_graphs.find(graph_key);
         if (it == cuda_graphs.end()) {
-            while (cuda_graphs.size() >= max_cuda_graphs()) {
+            const size_t cap = effective_max_cuda_graphs();
+            while (cuda_graphs.size() >= cap) {
                 auto lru = cuda_graphs.begin();
                 for (auto c = cuda_graphs.begin(); c != cuda_graphs.end(); ++c) {
                     if (c->second->last_used_time < lru->second->last_used_time) {
@@ -2067,7 +2083,7 @@ struct ggml_backend_cuda_context {
                 ++n_lru_evictions;
                 if (ggml_cuda_graph_log_on() && (n_lru_evictions <= 256 || n_lru_evictions % 1024 == 0)) {
                     GGML_LOG_INFO("cuda_graph: evict lru key %016llx (cap %zu, eviction %llu), unused %lld ms, instance %d\n",
-                        (unsigned long long) lru->first, max_cuda_graphs(), (unsigned long long) n_lru_evictions,
+                        (unsigned long long) lru->first, cap, (unsigned long long) n_lru_evictions,
                         (long long) ((time_now - lru->second->last_used_time) / 1000), (int) (lru->second->instance != nullptr));
                 }
                 cuda_graphs.erase(lru);

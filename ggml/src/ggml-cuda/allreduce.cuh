@@ -29,12 +29,15 @@ GGML_BACKEND_API bool ggml_cuda_ar_allreduce(
 
 // Lockstep capture-safe mode helpers (GGML_CUDA_AR_LOCKSTEP=1).
 // Capture schedule requires n_ar >= 2 chunked ARs per graph so first_slot (0)
-// never equals last_slot (1 or 2). If transitioning from eager to graph replay
-// without an intervening sync, ensure the preceding eager AR did not end on
-// slot 0. No-ops when lockstep mode is off.
+// never equals last_slot (1 or 2). Eager lockstep ARs stay in slots {1, 2}, so
+// eager <-> graph replay transitions need no host sync. No-ops when lockstep is off.
 GGML_BACKEND_API bool ggml_cuda_ar_pipeline_is_lockstep(const ggml_cuda_ar_pipeline * pipeline);
 GGML_BACKEND_API void ggml_cuda_ar_lockstep_capture_begin(ggml_cuda_ar_pipeline * pipeline, int n_ar);
 GGML_BACKEND_API void ggml_cuda_ar_lockstep_capture_end(ggml_cuda_ar_pipeline * pipeline);
 GGML_BACKEND_API void ggml_cuda_ar_lockstep_note_graph_replay(ggml_cuda_ar_pipeline * pipeline, int n_ar);
+
+// Return the compute stream owned by a CUDA/HIP backend without accessing internal
+// ggml_backend_cuda_context methods from external test binaries.
+GGML_BACKEND_API cudaStream_t ggml_cuda_ar_backend_stream(ggml_backend_t backend);
 
 

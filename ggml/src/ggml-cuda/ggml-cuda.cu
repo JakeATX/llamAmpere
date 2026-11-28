@@ -21641,6 +21641,25 @@ static bool ggml_backend_cuda_head_topk_run(
     return ggml_cuda_head_topk_direct(*ctx, w, h, softcap, inv_softcap, n_cols, k_max, ids_out, vals_out);
 }
 
+static void ggml_backend_cuda_set_graph_cache_min(ggml_backend_t backend, size_t min_graphs) {
+    if (!backend || !ggml_backend_is_cuda(backend)) {
+        return;
+    }
+#ifdef USE_CUDA_GRAPH
+    auto * ctx = (ggml_backend_cuda_context *) backend->context;
+    if (min_graphs > ctx->graph_cache_min) {
+        ctx->graph_cache_min = min_graphs;
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true, std::memory_order_relaxed)) {
+            GGML_LOG_WARN("%s: tensor-split CUDA graph cache floor raised to %zu (effective max %zu; override with GGML_CUDA_GRAPH_MAX)\n",
+                          __func__, ctx->graph_cache_min, ctx->effective_max_cuda_graphs());
+        }
+    }
+#else
+    GGML_UNUSED(min_graphs);
+#endif
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
@@ -21651,6 +21670,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_comm_allreduce_tensor") == 0) {
         return (void *)ggml_backend_cuda_comm_allreduce_tensor;
+    }
+    if (strcmp(name, "ggml_backend_cuda_set_graph_cache_min") == 0) {
+        return (void *) ggml_backend_cuda_set_graph_cache_min;
     }
     if (strcmp(name, "ggml_backend_cuda_qsa_resident_device_bytes") == 0) {
         return (void *) ggml_backend_cuda_qsa_resident_device_bytes;
