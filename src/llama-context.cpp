@@ -15536,7 +15536,9 @@ size_t llama_state_seq_set_data_upto(llama_context *       ctx,
                                      llama_pos             pos_end) {
     ctx->synchronize();
 
-    llama_kv_state_read_pos_end_scope scope(seq_id >= 0 ? pos_end : 0);
+    // only a plain top-level KV cache can drop the tail without desynchronizing a paired SWA/recurrent/indexer cache
+    const bool plain_kv = dynamic_cast<const llama_kv_cache *>(ctx->get_memory()) != nullptr;
+    llama_kv_state_read_pos_end_scope scope(seq_id >= 0 && plain_kv && (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == 0 ? pos_end : 0);
     return ctx->state_seq_set_data(seq_id, src, size, flags);
 }
 

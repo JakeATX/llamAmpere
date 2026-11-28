@@ -5081,6 +5081,7 @@ private:
         const int64_t t_start  = ggml_time_us();
         const size_t  n_entry  = entry->prompt.tokens.size();
         const size_t  n_bytes  = entry->data.size();
+        const bool    has_dft  = !entry->data.drft.empty();
         try {
             server_prompt shared;
             shared.tokens      = entry->prompt.tokens.clone();
@@ -5094,7 +5095,7 @@ private:
             // [RADIX-PFX] LLAMA_CACHE_RADIX_SHARE_PREFIX=1: a share that resumes by a cut places only the cells below
             // the resume point. The slot keeps the entry's whole token list unless BOTH contexts really stopped there
             // (an SJ-KVaRN, recurrent or mirrored cache restores whole; then the usual cut follows, as without the flag)
-            const llama_pos pos_end = server_prefix_radix_share_prefix() && checkpoint == nullptr ? (llama_pos) depth : 0;
+            const llama_pos pos_end = server_prefix_radix_share_prefix() && checkpoint == nullptr && depth < n_entry ? (llama_pos) depth : 0;
             receiver.eval_cache_restored = false;
             receiver.prompt_clear();
             if (!receiver.prompt_share(*prompt_cache, entry, pos_end)) {
@@ -5110,7 +5111,7 @@ private:
             }
             if (pos_end > 0) {
                 const bool lim_tgt = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), receiver.id) < pos_end;
-                const bool lim_dft = ctx_dft ? llama_memory_seq_pos_max(llama_get_memory(ctx_dft), receiver.id) < pos_end : lim_tgt;
+                const bool lim_dft = (ctx_dft && has_dft) ? llama_memory_seq_pos_max(llama_get_memory(ctx_dft), receiver.id) < pos_end : lim_tgt;
                 if (lim_tgt != lim_dft) {
                     // the slot's tokens would no longer describe both contexts: give up (full read)
                     throw std::runtime_error("only one context stopped at the resume point");

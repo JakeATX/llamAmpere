@@ -7691,7 +7691,12 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
 
     if (dest_seq_id != -1) {
         // single sequence
-        if (cell_count > cells.size()) {
+        const llama_pos pos_end = llama_kv_state_read_pos_end();
+        const bool may_trim = pos_end > 0 && swa_type == LLAMA_SWA_TYPE_NONE &&
+                sinfo_in == nullptr && layout == nullptr && dropped != nullptr;
+        const size_t meta_min = sizeof(llama_pos) + sizeof(uint32_t) +
+                (has_cell_ext() ? sizeof(llama_kv_cell_ext) : 0) + sizeof(llama_seq_id);
+        if (cell_count > cells.size() && (!may_trim || io.n_left() / meta_min < cell_count)) {
             LLAMA_LOG_ERROR("%s: not enough cells in kv cache\n", __func__);
             return false;
         }
@@ -7848,9 +7853,8 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
                     }
                 }
                 // [RADIX-PFX] llama_state_seq_set_data_upto: cells at or past the read end are not placed (their rows
-                // are read and discarded). Only for a plain single-sequence read that no other cache mirrors.
-                const llama_pos pos_end = llama_kv_state_read_pos_end();
-                if (pos_end > 0 && layout == nullptr && dropped != nullptr && dropped->empty()) {
+                // are read and discarded). Only for a plain non-SWA single-sequence read that no other cache mirrors.
+                if (may_trim && dropped->empty()) {
                     dropped->assign(cell_count, false);
                     uint32_t n_keep = 0;
                     for (uint32_t i = 0; i < cell_count; ++i) {
@@ -7864,6 +7868,10 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
                         LLAMA_LOG_DEBUG("%s: %u of %u saved cells are at or past the read end %d and are not restored\n",
                                 __func__, cell_count - n_keep, cell_count, (int) pos_end);
                     }
+                }
+                if (ubatch.n_tokens > cells.size()) {
+                    LLAMA_LOG_ERROR("%s: not enough cells in kv cache\n", __func__);
+                    return false;
                 }
                 sinfo = find_slot(ubatch, false);
             }
@@ -8078,8 +8086,9 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
         return false;
     }
 
-    if (cell_count > cells.size()) {
-        LLAMA_LOG_ERROR("%s: not enough cells in kv cache to restore state (%u > %u)\n", __func__, cell_count, cells.size());
+    const uint32_t n_placed = dropped.empty() ? cell_count : (uint32_t) sinfo.idxs[0].size();
+    if (n_placed > cells.size()) {
+        LLAMA_LOG_ERROR("%s: not enough cells in kv cache to restore state (%u > %u)\n", __func__, n_placed, cells.size());
         return false;
     }
 
