@@ -2248,6 +2248,10 @@ struct ggml_backend_meta_context {
     struct cgraph_config {
         ggml_cgraph * cgraph_main = nullptr;
         int           offset      = 0; // Node offset vs. original graph
+        // INKTSPLIT R10 (GGML_CUDA_AR_FUSE_ADD=1): the same subgraph without its first node, run when the reduce at the end of
+        // the previous subgraph already computed that node (ADD(residual, partial)) in the fused all-reduce epilogue
+        ggml_cgraph * cgraph_tail = nullptr;
+        bool          fuse_add    = false; // the reduce at the end of this subgraph may be fused with the first node of the next
 
         std::vector<ggml_cgraph *> cgraphs_aux;
     };
@@ -2276,6 +2280,8 @@ struct ggml_backend_meta_context {
 
     void *                               comm_ctx       = nullptr;
     ggml_backend_comm_allreduce_tensor_t comm_allreduce = nullptr;
+    // INKTSPLIT R10: fused all-reduce + residual add, looked up only with GGML_CUDA_AR_FUSE_ADD=1 (default off)
+    ggml_backend_comm_allreduce_add_tensor_t comm_allreduce_add = nullptr;
 
     ggml_backend_meta_context(ggml_backend_dev_t meta_dev, const char * params) {
         const size_t n_devs = ggml_backend_meta_dev_n_devs(meta_dev);
@@ -2307,6 +2313,14 @@ struct ggml_backend_meta_context {
                 ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(
                     ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_allreduce_tensor");
             GGML_ASSERT(comm_allreduce != nullptr);
+            const char * fa = getenv("GGML_CUDA_AR_FUSE_ADD");
+            if (n_devs == 2 && fa != nullptr && atoi(fa) != 0) {
+                comm_allreduce_add = (ggml_backend_comm_allreduce_add_tensor_t)
+                    ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(
+                        ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_allreduce_add_tensor");
+                GGML_LOG_INFO("%s: [INKTSPLIT] R10 fused reduce + residual hook %s\n", __func__,
+                    comm_allreduce_add ? "armed" : "not offered by the backend");
+            }
         }
     }
 
@@ -2733,7 +2747,8 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
             backend_ctx->max_subgraphs = std::max(backend_ctx->max_subgraphs, n_subgraphs);
             const size_t n_nodes_per_device = 3 * backend_ctx->n_reduce_steps; // tmp + ADD (+zeroing) graph per step and device
             const size_t n_cgraphs_per_device = 2 * backend_ctx->n_reduce_steps; // ADD ( + zeroing) graph per step and device
-            const size_t mem_per_device_graphs_main = backend_ctx->max_subgraphs*ggml_graph_overhead_custom(backend_ctx->max_nnodes, cgraph->grads);
+            const size_t n_main_graphs = backend_ctx->comm_allreduce_add ? 2 : 1; // INKTSPLIT R10: + cgraph_tail per subgraph
+            const size_t mem_per_device_graphs_main = n_main_graphs*backend_ctx->max_subgraphs*ggml_graph_overhead_custom(backend_ctx->max_nnodes, cgraph->grads);
             const size_t mem_per_device_graphs_aux = n_cgraphs_per_device*backend_ctx->max_subgraphs*ggml_graph_overhead_custom(1, cgraph->grads);
             const size_t mem_per_device_nodes_aux = n_nodes_per_device*backend_ctx->max_subgraphs*ggml_tensor_overhead();
             const ggml_init_params params = {
@@ -2746,6 +2761,8 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                 auto & bcj = backend_ctx->backend_configs[j];
                 for (size_t i = 0; i < backend_ctx->max_subgraphs; i++) {
                     bcj.cgraphs[i].cgraph_main = ggml_new_graph_custom(backend_ctx->ctx.get(), backend_ctx->max_nnodes, /*grads =*/ false);
+                    bcj.cgraphs[i].cgraph_tail = backend_ctx->comm_allreduce_add ?
+                        ggml_new_graph_custom(backend_ctx->ctx.get(), backend_ctx->max_nnodes, /*grads =*/ false) : nullptr;
                 }
             }
             backend_ctx->cgraphs_aux.resize(n_backends*n_cgraphs_per_device*backend_ctx->max_subgraphs);
@@ -2774,6 +2791,62 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                     cgraph_ij->use_counts[hash_pos_ij] = cgraph->use_counts[hash_pos_orig];
                 }
                 cgraph_ij->uid = ggml_graph_next_uid();
+            }
+        }
+
+        // INKTSPLIT R10: mark the subgraph boundaries where the reduced partial P (last node of subgraph i) feeds only the
+        // first node of subgraph i+1 and that node is ADD(X, P) or ADD(P, X) with X replicated: the backend may then compute
+        // R = X + (P_0 + P_1) in the all-reduce epilogue and subgraph i+1 runs from its second node (cgraph_tail).
+        if (backend_ctx->comm_allreduce_add) {
+            int n_fusable = 0;
+            for (size_t i_graph = 0; i_graph < n_subgraphs; i_graph++) {
+                bool fuse = i_graph + 1 < n_subgraphs;
+                if (fuse) {
+                    const int i_first = backend_ctx->backend_configs[0].cgraphs[i_graph + 1].offset;
+                    const int i_last  = i_first - 1;
+                    ggml_tensor * p   = cgraph->nodes[i_last];
+                    ggml_tensor * add = cgraph->nodes[i_first];
+                    const int k_p = add->op == GGML_OP_ADD ? (add->src[0] == p ? 0 : add->src[1] == p ? 1 : -1) : -1;
+                    fuse = k_p >= 0 && add->src[k_p ^ 1] != p &&
+                        ggml_backend_buffer_is_meta(add->buffer) && ggml_backend_buffer_is_meta(p->buffer) &&
+                        ggml_node_get_use_count(cgraph, i_last) == 1 && (p->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                        ggml_backend_meta_get_split_state(p, false).axis == GGML_BACKEND_SPLIT_AXIS_PARTIAL &&
+                        ggml_backend_meta_get_split_state(add->src[k_p ^ 1], false).axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED &&
+                        ggml_backend_meta_get_split_state(add, false).axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED;
+                    for (size_t j = 0; fuse && j < n_backends; j++) {
+                        auto & bcj = backend_ctx->backend_configs[j];
+                        fuse = bcj.nodes[i_first]->src[k_p] == bcj.nodes[i_last];
+                    }
+                }
+                for (size_t j = 0; j < n_backends; j++) {
+                    auto & bcj = backend_ctx->backend_configs[j];
+                    bcj.cgraphs[i_graph].fuse_add = fuse;
+                    if (i_graph == 0) {
+                        continue;
+                    }
+                    ggml_cgraph * cgraph_main = bcj.cgraphs[i_graph].cgraph_main;
+                    ggml_cgraph * cgraph_tail = bcj.cgraphs[i_graph].cgraph_tail;
+                    cgraph_tail->n_nodes = 0;
+                    ggml_hash_set_reset(&cgraph_tail->visited_hash_set);
+                    if (!bcj.cgraphs[i_graph - 1].fuse_add) {
+                        continue;
+                    }
+                    for (int k = 1; k < cgraph_main->n_nodes; k++) {
+                        ggml_tensor * node_ij = cgraph_main->nodes[k];
+                        cgraph_tail->nodes[cgraph_tail->n_nodes++] = node_ij;
+                        const size_t hash_pos_main = ggml_hash_find(&cgraph_main->visited_hash_set, node_ij);
+                        const size_t hash_pos_tail = ggml_hash_insert(&cgraph_tail->visited_hash_set, node_ij);
+                        cgraph_tail->use_counts[hash_pos_tail] = cgraph_main->use_counts[hash_pos_main];
+                    }
+                    cgraph_tail->uid = ggml_graph_next_uid();
+                }
+                n_fusable += fuse;
+            }
+            static std::atomic<int> n_log{0};
+            const int nl = ++n_log;
+            if (nl <= 4 || (nl & (nl - 1)) == 0) {
+                GGML_LOG_INFO("%s: [INKTSPLIT] R10 fusable reduce + residual boundaries: %d of %zu (rebuild #%d)\n",
+                    __func__, n_fusable, n_subgraphs > 0 ? n_subgraphs - 1 : 0, nl);
             }
         }
     }
@@ -2926,17 +2999,45 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
     };
 
 
+    bool skip_first = false; // INKTSPLIT R10: the first node of subgraph i was computed by the fused reduce
     for (size_t i = 0; i < backend_ctx->n_subgraphs; i++) {
         for (size_t j = 0; j < n_backends; j++) {
             auto & bcj = backend_ctx->backend_configs[j];
-            const ggml_status status = ggml_backend_graph_compute_async(bcj.backend, bcj.cgraphs[i].cgraph_main);
+            ggml_cgraph * cgraph_run = skip_first ? bcj.cgraphs[i].cgraph_tail : bcj.cgraphs[i].cgraph_main;
+            if (cgraph_run->n_nodes == 0) {
+                continue;
+            }
+            const ggml_status status = ggml_backend_graph_compute_async(bcj.backend, cgraph_run);
             if (status != GGML_STATUS_SUCCESS) {
                 return status;
             }
         }
+        skip_first = false;
 
         if (n_backends > 1 && i < backend_ctx->n_subgraphs - 1) {
             bool backend_allreduce_success = false;
+            if (backend_ctx->comm_allreduce_add && backend_ctx->backend_configs[0].cgraphs[i].fuse_add) {
+                ggml_tensor * partials[2];
+                ggml_tensor * residuals[2];
+                ggml_tensor * dsts[2];
+                for (size_t j = 0; j < 2; j++) {
+                    auto & bcj = backend_ctx->backend_configs[j];
+                    ggml_cgraph * cgraph_ij = bcj.cgraphs[i].cgraph_main;
+                    ggml_tensor * add = bcj.cgraphs[i + 1].cgraph_main->nodes[0];
+                    partials[j]  = cgraph_ij->nodes[cgraph_ij->n_nodes-1];
+                    residuals[j] = add->src[0] == partials[j] ? add->src[1] : add->src[0];
+                    dsts[j]      = add;
+                }
+                // on false nothing was enqueued: the stock reduce below and the full next subgraph run instead
+                if (backend_ctx->comm_allreduce_add(backend_ctx->comm_ctx, partials, residuals, dsts)) {
+                    static std::atomic<bool> logged{false};
+                    if (!logged.exchange(true)) {
+                        GGML_LOG_INFO("%s: [INKTSPLIT] R10 fused reduce + residual engaged\n", __func__);
+                    }
+                    skip_first = true;
+                    continue;
+                }
+            }
             if (backend_ctx->comm_ctx) {
                 std::vector<ggml_tensor *> nodes;
                 nodes.reserve(n_backends);
