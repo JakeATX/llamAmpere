@@ -1302,8 +1302,8 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         // (which also makes the SJ-KVaRN draft cache + RM24H list eligible) and rolls back without replay; explicit
         // flags and environment still win. V07/SPEEDREG.
         if (params.card_preset == "24dense" && params.n_parallel == 1) {
-            // DSpine beside the model replaces the MTP head at one slot (arch table "spec" row; LLAMA_DSPINE_DEFAULT=0
-            // keeps the MTP head as in 0.7.5)
+            // the MTP head is the default drafter (as in 0.7.5); LLAMA_DSPINE_DEFAULT=1 opts in to DSpine beside the
+            // model in its place at one slot (arch table "spec" row, opt-in: DSPEVID 11-27, not considerably faster)
             // (server and cli only: the other tools do not draft and keep the preset's fit)
             const bool file_drafter = (ctx_arg.ex == LLAMA_EXAMPLE_SERVER || ctx_arg.ex == LLAMA_EXAMPLE_CLI) &&
                     common_speculative_apply_preset_file_default(params, explicit_or_env);

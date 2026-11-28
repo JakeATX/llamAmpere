@@ -65,6 +65,7 @@ struct common_arch_spec_default {
     // preset rows (applied by arg.cpp for that card preset at one slot, in place of the preset's own drafter):
     std::string preset;     // "" = arch row for any run; else only under this --preset
     std::string kill_env;   // <env>=0 keeps the preset's own drafter
+    bool        opt_in = false; // true: the row runs only with <kill_env>=1 (unset = the preset's own drafter)
     std::string sampling;   // --spec-draft-sampling ("" = keep)
     int32_t     n_max = -1; // --spec-draft-n-max (-1 = keep)
     int32_t     n_min = -1; // --spec-draft-n-min (-1 = keep)
@@ -74,7 +75,7 @@ struct common_arch_spec_default {
     std::string why;
 };
 bool common_arch_spec_default_get(const std::string & arch, common_arch_spec_default & out);
-// true when the row's kill switch env is set to 0
+// true when the row must not run: kill switch env set to 0, or (opt-in row) not set to 1
 bool common_arch_spec_default_killed(const common_arch_spec_default & row);
 // the row's drafter file beside the model: `model` first, then each of `model_alt`; "" = none of them is there
 std::string common_arch_spec_default_file(const common_arch_spec_default & row, const std::string & model_path);

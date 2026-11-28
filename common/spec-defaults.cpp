@@ -292,9 +292,9 @@ static void common_speculative_apply_file_default(common_params & params, const 
             spec.draft.cache_type_v == GGML_TYPE_COUNT ? "trunk" : ggml_type_name(spec.draft.cache_type_v), spec.draft.n_max);
 }
 
-// A card preset whose arch row names a file drafter (24dense: DSpine b16 beside the model) swaps the preset's own
-// drafter (the built-in MTP head) for it at one slot. Called by arg.cpp after the preset values are in place; `given`
-// tells which flags the user set (flag or env). Any explicit drafter choice, <kill_env>=0, LLAMA_ARCH_DEFAULTS=0, a
+// A card preset whose arch row names a file drafter (24dense: DSpine b16 beside the model, opt-in with
+// LLAMA_DSPINE_DEFAULT=1) swaps the preset's own drafter (the built-in MTP head) for it at one slot. Called by arg.cpp after the preset values are in place; `given`
+// tells which flags the user set (flag or env). Any explicit drafter choice, <kill_env>=0 (opt-in row: unless =1), LLAMA_ARCH_DEFAULTS=0, a
 // missing file or a card below the row's line keeps the preset's drafter. Explicit --fit, -ctkd/-ctvd and
 // --[no-]spec-mb-mtp are kept.
 bool common_speculative_apply_preset_file_default(common_params & params, const std::function<bool(const std::string &)> & given) {
@@ -326,17 +326,17 @@ bool common_speculative_apply_preset_file_default(common_params & params, const 
         return false;
     }
     const std::string file = common_arch_spec_default_file(row, params.model.path);
-    const char * why_not = nullptr;
+    std::string why_not;
     if (common_arch_spec_default_killed(row)) {
-        why_not = "turned off by env";
+        why_not = row.opt_in ? "opt-in, " + row.kill_env + "=1 turns it on" : "turned off by env";
     } else if (file.empty()) {
         why_not = "the drafter file is not beside the model";
     } else if (common_arch_min_gpu_total_mib(params) < row.min_gpu_mib) {
         why_not = "the card is below the drafter's card line";
     }
-    if (why_not) {
+    if (!why_not.empty()) {
         LOG_INF("card preset %s: drafter %s not applied: %s; the preset's own drafter is used\n",
-                params.card_preset.c_str(), row.model.c_str(), why_not);
+                params.card_preset.c_str(), row.model.c_str(), why_not.c_str());
         return false;
     }
     spec.types                 = { type };
@@ -370,12 +370,12 @@ bool common_speculative_apply_preset_file_default(common_params & params, const 
         params.fit_params = row.fit != "off";
     }
     LOG_INF("card preset %s: %s on by default (arch table): %s, n-max %d, n-min %d, p-min %g, sampling %s, mb %s, "
-            "draft KV %s/%s, fit %s; %s=0 keeps the MTP head\n", params.card_preset.c_str(), file.c_str(), row.type.c_str(),
+            "draft KV %s/%s, fit %s; %s=%s\n", params.card_preset.c_str(), file.c_str(), row.type.c_str(),
             spec.draft.n_max, spec.draft.n_min, (double) spec.draft.p_min, spec.draft.probabilistic ? "probabilistic" : "greedy",
             params.sampling.spec_lossy ? "on" : "off",
             spec.draft.cache_type_k == GGML_TYPE_COUNT ? "trunk" : ggml_type_name(spec.draft.cache_type_k),
             spec.draft.cache_type_v == GGML_TYPE_COUNT ? "trunk" : ggml_type_name(spec.draft.cache_type_v),
-            params.fit_params ? "on" : "off", row.kill_env.c_str());
+            params.fit_params ? "on" : "off", row.kill_env.c_str(), row.opt_in ? "1 (opt-in; unset keeps the MTP head)" : "0 keeps the MTP head");
     return true;
 }
 
