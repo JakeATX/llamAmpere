@@ -3272,12 +3272,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_CACHE_TYPE_S"));
     add_opt(common_arg(
         {"--sjkvarn-staging-type"}, "TYPE",
-        "SJ-KVaRN tail (and sink) storage: tq6_0, q8_0 or f16 (default: tq6_0 with a separate f16 sink; q8_0 stores the sink in q8_0 too)",
+        "SJ-KVaRN tail (and sink) storage: tq6_0, q8_0 or f16 (default: tq6_0 with a separate f16 sink, q8_0 on Gemma 4 (LLAMA_SJKVARN_GEMMA_Q8TAIL=0 = tq6_0); q8_0 stores the sink in q8_0 too)",
         [](common_params & params, const std::string & value) {
             if (value != "f16" && value != "q8_0" && value != "tq6_0") {
                 throw std::invalid_argument("SJ-KVaRN staging type must be f16, q8_0 or tq6_0");
             }
             params.sj_kvarn_staging_type = kv_cache_type_from_str(value);
+            params.sj_kvarn_staging_type_set = true;
             // the default F16 sink exists only beside TQ6 staging; other staging types inherit unless --sjkvarn-sink-type was given
             if (!params.sj_kvarn_sink_type_set) {
                 params.sj_kvarn_sink_type = params.sj_kvarn_staging_type == GGML_TYPE_TQ6_0 ? GGML_TYPE_F16 : GGML_TYPE_COUNT;
@@ -3313,6 +3314,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.sj_kvarn_bits_k = params.sj_kvarn_bits_v = 4;
             params.sj_kvarn_body_type = GGML_TYPE_TURBO4_0;
             params.sj_kvarn_staging_type = GGML_TYPE_TQ6_0;
+            params.sj_kvarn_staging_type_set = true;
             params.sj_kvarn_sink_type = GGML_TYPE_F16;
             params.sj_kvarn_sink = 128;
             params.sj_kvarn_tail = 8192;

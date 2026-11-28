@@ -811,9 +811,10 @@ struct common_params {
     uint32_t sj_kvarn_bits_v = 0;
     uint32_t sj_kvarn_tail   = 4096;
     uint32_t sj_kvarn_sink   = 128;
-    ggml_type sj_kvarn_staging_type = GGML_TYPE_TQ6_0; // intermediate tail precision; f16 is opt-in only
+    ggml_type sj_kvarn_staging_type = GGML_TYPE_TQ6_0; // intermediate tail precision; f16 is opt-in only; Gemma 4 defaults to q8_0 (common_init_result)
     ggml_type sj_kvarn_sink_type = GGML_TYPE_F16;      // separate F16 sink (TQ6 staging); q8_0 staging inherits
     bool      sj_kvarn_sink_type_set = false;          // --sjkvarn-sink-type given explicitly
+    bool      sj_kvarn_staging_type_set = false;       // --sjkvarn-staging-type (or --tiered-tq) given explicitly
     ggml_type sj_kvarn_body_type = GGML_TYPE_F32; // F32 sentinel selects scalar SJ-KVaRN records; I16 = trellis body; COUNT = auto (see llama.h)
     uint32_t sj_kvarn_tail_max = 8192;   // adaptive tail by default; 0 = fixed tail
     bool     sj_kvarn_tail_max_set = false; // --sjkvarn-tail-max given explicitly
