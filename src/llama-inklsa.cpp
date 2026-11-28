@@ -41,6 +41,7 @@ const llama_inklsa_config & llama_inklsa_cfg() {
         c.stats         = inklsa_env("LLAMA_INKLSA_STATS", 0) != 0;
         c.pick          = (int) inklsa_env("LLAMA_INKLSA_PICK", 0);
         c.comp          = inklsa_env("LLAMA_INKLSA_COMP", 0) != 0;
+        c.host          = c.on && inklsa_env("LLAMA_INKLSA_HOST", 0) != 0;
         if (const char * f = getenv("LLAMA_INKLSA_KEEP_FRAC"); f && *f) {
             c.keep_frac = std::clamp(atof(f), 0.0, 1.0);
         }
