@@ -78,6 +78,12 @@ ggml_tensor * llama_dspark_embd_dev_copy(const ggml_tensor * src, ggml_backend_d
             ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
         return nullptr;
     }
+    if (src->data == nullptr) {
+        // memory-fit pass: the target model is loaded without weight data, so there is nothing to copy yet
+        // (the copy used to pass a null host pointer to cudaMemcpy here and abort the boot)
+        LLAMA_LOG_DEBUG("%s: LLAMA_DSPARK_EMBD_DEV: target embeddings have no data (memory-fit pass), skipped\n", __func__);
+        return nullptr;
+    }
     {
         // the copy only helps if the device can run the row lookup on this weight type
         ggml_init_params pp = { 3 * ggml_tensor_overhead(), nullptr, true };
