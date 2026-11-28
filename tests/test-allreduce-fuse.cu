@@ -11,7 +11,9 @@
 //
 // Multi-GPU checks (also run automatically when >= 2 CUDA GPUs are present):
 //   - Live 2-GPU ggml_backend_comm_allreduce_add_tensor (chunked, copy-engine, >32 MB outer chunk),
-//     bit-exact parity across both devices, aliasing modes, and full guard-parity decline matrix.
+//     bit-exact parity against the live unfused library path (comm_allreduce + stock GGML_OP_ADD)
+//     and an sm_86 FTZ CPU reference (matching ggml-cuda -use_fast_math), cross-card parity,
+//     aliasing modes, and full guard-parity decline matrix.
 
 #include "allreduce-fuse.cuh"
 #include "ggml.h"
@@ -110,7 +112,8 @@ static void fill_test_inputs(std::vector<float> & p0, std::vector<float> & p1, s
         } else if (i % 17 == 2) {
             x[i] = -0.0f; p0[i] = 0.0f; p1[i] = -0.0f;
         } else if (i % 17 == 3) {
-            // Subnormal check: IEEE-754 RN without FTZ must match CPU exactly.
+            // Subnormal check: IEEE-754 RN without FTZ (UNIT TU) -> 1.60000006e-38 (0x00ae397e);
+            // sm_86 FTZ (ggml-cuda -use_fast_math, both unfused and fused) -> +0.0f (0x00000000).
             x[i] = 1.0e-38f; p0[i] = 3.0e-39f; p1[i] = 3.0e-39f;
         } else {
             x[i]  = dist(rng) * 4.0f;
@@ -127,6 +130,34 @@ static void compute_cpu_ref(const std::vector<float> & x, const std::vector<floa
     for (size_t i = 0; i < n; ++i) {
         const volatile float s = p0[i] + p1[i];
         out[i] = x[i] + s;
+    }
+}
+
+static inline float ftz_f32(float v) {
+    uint32_t u = 0;
+    std::memcpy(&u, &v, 4);
+    if ((u & 0x7f800000u) == 0u && (u & 0x007fffffu) != 0u) {
+        u &= 0x80000000u;
+        std::memcpy(&v, &u, 4);
+    }
+    return v;
+}
+
+// Matches sm_86 add.rn.ftz.f32: flush subnormal inputs and subnormal output to signed zero.
+static inline float fadd_rn_ftz_cpu(float a, float b) {
+    const volatile float fa = ftz_f32(a);
+    const volatile float fb = ftz_f32(b);
+    const float s = fa + fb;
+    return ftz_f32(s);
+}
+
+static void compute_cpu_ref_ftz(const std::vector<float> & x, const std::vector<float> & p0,
+                                const std::vector<float> & p1, std::vector<float> & out) {
+    const size_t n = x.size();
+    out.resize(n);
+    for (size_t i = 0; i < n; ++i) {
+        const float s = fadd_rn_ftz_cpu(p0[i], p1[i]);
+        out[i] = fadd_rn_ftz_cpu(x[i], s);
     }
 }
 
@@ -397,16 +428,92 @@ static bool run_microbench(int nsm, bool check_bar) {
     return bar_ok;
 }
 
+// Unfused library reference: stock comm_allreduce followed by stock GGML_OP_ADD on both GPUs.
+static bool run_unfused_2gpu_ref(
+        ggml_backend_comm_allreduce_tensor_t comm_ar,
+        void * comm_ctx,
+        ggml_backend_t be[2],
+        const std::vector<float> & hp0,
+        const std::vector<float> & hp1,
+        const std::vector<float> & hx,
+        std::vector<float> & ref0,
+        std::vector<float> & ref1) {
+    const int count = (int) hp0.size();
+    const size_t nbytes = (size_t) count * sizeof(float);
+    ggml_context * ctx[2] = {};
+    ggml_backend_buffer_t buf[2] = {};
+    ggml_tensor * p[2] = {}, * x[2] = {}, * add_out[2] = {};
+    ggml_cgraph * gf[2] = {};
+
+    bool alloc_ok = true;
+    for (int d = 0; d < 2; ++d) {
+        ggml_init_params ip = { 16 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+        ctx[d] = ggml_init(ip);
+        if (!ctx[d]) {
+            alloc_ok = false;
+            break;
+        }
+        p[d]       = ggml_new_tensor_1d(ctx[d], GGML_TYPE_F32, count);
+        x[d]       = ggml_new_tensor_1d(ctx[d], GGML_TYPE_F32, count);
+        add_out[d] = ggml_add(ctx[d], x[d], p[d]);
+        gf[d]      = ggml_new_graph(ctx[d]);
+        ggml_build_forward_expand(gf[d], add_out[d]);
+        p[d]->flags |= GGML_TENSOR_FLAG_COMPUTE;
+        buf[d] = ggml_backend_alloc_ctx_tensors(ctx[d], be[d]);
+        if (!buf[d]) {
+            alloc_ok = false;
+            break;
+        }
+    }
+
+    bool ok = alloc_ok;
+    if (ok) {
+        ggml_backend_tensor_set(p[0], hp0.data(), 0, nbytes);
+        ggml_backend_tensor_set(p[1], hp1.data(), 0, nbytes);
+        ggml_backend_tensor_set(x[0], hx.data(),  0, nbytes);
+        ggml_backend_tensor_set(x[1], hx.data(),  0, nbytes);
+        ggml_backend_synchronize(be[0]);
+        ggml_backend_synchronize(be[1]);
+
+        ok = comm_ar(comm_ctx, p);
+        if (ok) {
+            ggml_backend_synchronize(be[0]);
+            ggml_backend_synchronize(be[1]);
+            for (int d = 0; d < 2; ++d) {
+                if (ggml_backend_graph_compute(be[d], gf[d]) != GGML_STATUS_SUCCESS) {
+                    ok = false;
+                }
+            }
+            ggml_backend_synchronize(be[0]);
+            ggml_backend_synchronize(be[1]);
+            if (ok) {
+                ref0.resize(count);
+                ref1.resize(count);
+                ggml_backend_tensor_get(add_out[0], ref0.data(), 0, nbytes);
+                ggml_backend_tensor_get(add_out[1], ref1.data(), 0, nbytes);
+            }
+        }
+    }
+
+    for (int d = 0; d < 2; ++d) {
+        if (buf[d]) { ggml_backend_buffer_free(buf[d]); }
+        if (ctx[d]) { ggml_free(ctx[d]); }
+    }
+    return ok;
+}
+
 static bool test_comm_api_and_guards(int n_dev, std::mt19937 & rng) {
     ggml_backend_reg_t reg = ggml_backend_cuda_reg();
     auto comm_init = (ggml_backend_comm_init_t)
         ggml_backend_reg_get_proc_address(reg, "ggml_backend_comm_init");
     auto comm_free = (ggml_backend_comm_free_t)
         ggml_backend_reg_get_proc_address(reg, "ggml_backend_comm_free");
+    auto comm_ar   = (ggml_backend_comm_allreduce_tensor_t)
+        ggml_backend_reg_get_proc_address(reg, "ggml_backend_comm_allreduce_tensor");
     auto comm_add  = (ggml_backend_comm_allreduce_add_tensor_t)
         ggml_backend_reg_get_proc_address(reg, "ggml_backend_comm_allreduce_add_tensor");
 
-    if (!comm_init || !comm_free || !comm_add) {
+    if (!comm_init || !comm_free || !comm_ar || !comm_add) {
         std::fprintf(stderr, "FAIL: comm proc addresses missing\n");
         return false;
     }
@@ -446,9 +553,8 @@ static bool test_comm_api_and_guards(int n_dev, std::mt19937 & rng) {
             buf[d] = ggml_backend_alloc_ctx_tensors(ctx[d], be[d]);
         }
 
-        std::vector<float> hp0(count), hp1(count), hx(count), hcpu;
+        std::vector<float> hp0(count), hp1(count), hx(count);
         fill_test_inputs(hp0, hp1, hx, rng);
-        compute_cpu_ref(hx, hp0, hp1, hcpu);
 
         ggml_backend_tensor_set(p[0], hp0.data(), 0, nbytes);
         ggml_backend_tensor_set(p[1], hp1.data(), 0, nbytes);
@@ -463,23 +569,56 @@ static bool test_comm_api_and_guards(int n_dev, std::mt19937 & rng) {
         };
 
         const bool got = comm_add(comm_ctx, p, x, dsts);
+        std::vector<float> out0, out1;
         if (got != expect_ok) {
             std::fprintf(stderr, "FAIL %s: expected %d got %d\n", tag, (int) expect_ok, (int) got);
             ok = false;
         } else if (got) {
             ggml_backend_synchronize(be[0]);
             ggml_backend_synchronize(be[1]);
-            std::vector<float> out0(count), out1(count);
+            out0.resize(count);
+            out1.resize(count);
             ggml_backend_tensor_get(dsts[0], out0.data(), 0, nbytes);
             ggml_backend_tensor_get(dsts[1], out1.data(), 0, nbytes);
-            ok &= bit_equal(out0, hcpu, tag, count);
-            ok &= bit_equal(out1, hcpu, tag, count);
-            ok &= bit_equal(out0, out1, "2gpu-card0-vs-card1", count);
         }
 
         for (int d = 0; d < 2; ++d) {
             ggml_backend_buffer_free(buf[d]);
             ggml_free(ctx[d]);
+        }
+
+        if (got && got == expect_ok) {
+            // Library ggml-cuda compiles with -use_fast_math (FTZ): verify bit-exact parity
+            // against both the live unfused library path (comm_allreduce + stock GGML_OP_ADD)
+            // and an sm_86 FTZ CPU reference. Index 3 (subnormal) must flush to +0.0f (0x00000000).
+            std::vector<float> hcpu_ftz, ref0, ref1;
+            compute_cpu_ref_ftz(hx, hp0, hp1, hcpu_ftz);
+
+            if (count > 3) {
+                uint32_t u3 = 0;
+                std::memcpy(&u3, &hcpu_ftz[3], 4);
+                if (u3 != 0x00000000u) {
+                    std::fprintf(stderr, "FAIL %s count=%d: FTZ subnormal ref at 3 is 0x%08x, expected 0x00000000\n",
+                                 tag, count, u3);
+                    ok = false;
+                }
+            }
+
+            if (!run_unfused_2gpu_ref(comm_ar, comm_ctx, be, hp0, hp1, hx, ref0, ref1)) {
+                std::fprintf(stderr, "FAIL %s count=%d: unfused 2-GPU library reference failed\n", tag, count);
+                ok = false;
+            } else {
+                char subtag[128];
+                std::snprintf(subtag, sizeof(subtag), "%s-unfused-vs-ftz-c0", tag);
+                ok &= bit_equal(ref0, hcpu_ftz, subtag, count);
+                std::snprintf(subtag, sizeof(subtag), "%s-unfused-vs-ftz-c1", tag);
+                ok &= bit_equal(ref1, hcpu_ftz, subtag, count);
+                std::snprintf(subtag, sizeof(subtag), "%s-fused-vs-unfused-c0", tag);
+                ok &= bit_equal(out0, ref0, subtag, count);
+                std::snprintf(subtag, sizeof(subtag), "%s-fused-vs-unfused-c1", tag);
+                ok &= bit_equal(out1, ref1, subtag, count);
+            }
+            ok &= bit_equal(out0, out1, "2gpu-card0-vs-card1", count);
         }
     };
 
