@@ -81,10 +81,6 @@ int64_t ggml_cuda_nvfp4_pf_fast_count() {
     return g_nvfp4_pf_fast_launches.load(std::memory_order_relaxed);
 }
 
-void ggml_cuda_nvfp4_pf_fast_inc_count() {
-    g_nvfp4_pf_fast_launches.fetch_add(1, std::memory_order_relaxed);
-}
-
 bool ggml_cuda_nvfp4_pf_fast_can_run(int bn, const void * w, int64_t stride_blk, int64_t nb02, int kf) {
     if (kf == 128) {
         // KF=128 uses BM=64, BN=128, BK=128 + __ldg uint32 W -> requires bn == 128, 4B-aligned W & nb02

@@ -55,8 +55,9 @@ bool ggml_cuda_nvfp4pf_try_mode(ggml_backend_cuda_context & ctx, const ggml_tens
             dst->ne[2] != n_tok || src1->nb[0] != sizeof(float) || dst->nb[0] != sizeof(float)) {
         return false;
     }
-    // nk_override: -1 = env default (FAST -> NK -> base), 0 = base, 1 = NK_PF_MM, 2 = NVFP4_PF_FAST
-    const bool use_fast = (nk_override == 2) ||
+    // nk_override: -1 = env default (BM128W opt-in -> FAST -> NK -> base), 0 = base, 1 = NK_PF_MM,
+    //              2 = shipped BM128W=0 (FAST coop128 for BN=64, NK_PF_MM for BN=128), 3 = explicit BM128W
+    const bool use_fast = (nk_override == 2 || nk_override == 3) ||
                           (nk_override < 0 && ggml_cuda_nvfp4_moe_pf_fast_enabled());
     if (!use_fast && KF == 128) {
         KF = 64;
@@ -80,7 +81,7 @@ bool ggml_cuda_nvfp4pf_try_mode(ggml_backend_cuda_context & ctx, const ggml_tens
     const int64_t n_rows = ne11*n_tok, n_pairs = n_used*n_tok;
     const int64_t stride_blk = src0->nb[1]/36;
     const char * w = (const char *) src0->data;
-    const bool try_bm128w = use_fast && ggml_cuda_nvfp4_pf_bm128w_enabled() && KF == 64;
+    const bool try_bm128w = ((nk_override == 3) || (nk_override < 0 && use_fast && ggml_cuda_nvfp4_pf_bm128w_enabled())) && KF == 64;
     int bn = try_bm128w
         ? ggml_cuda_nvfp4_pf_bm128w_pick_bn(n_expert, n_pairs)
         : ggml_cuda_nvfp4pf_pick_bn(n_expert, n_pairs, use_fast);
@@ -134,7 +135,7 @@ bool ggml_cuda_nvfp4pf_try_mode(ggml_backend_cuda_context & ctx, const ggml_tens
     }
     CUDA_CHECK(cudaGetLastError());
     const nvfp4pf_map map = nvfp4pf_map_of(work.get(), (int) n_expert, n_pairs, src0->nb[2]);
-    const bool use_nk = nk_override == 1 || (nk_override < 0 && ggml_cuda_nk_pf_mm_enabled());
+    const bool use_nk = nk_override == 1 || ((nk_override < 0 || nk_override == 2) && ggml_cuda_nk_pf_mm_enabled());
     const dim3 gq((unsigned) ((K/KF + 3)/4), (unsigned) n_rows);
     if (!pre) {
         if (KF == 128) {
@@ -191,7 +192,7 @@ double ggml_cuda_nvfp4pf_bench_kern(ggml_backend_cuda_context & ctx, const ggml_
     }
     const int64_t K = src0->ne[0], M = src0->ne[1], n_expert = src0->ne[2];
     const int64_t ne11 = src1->ne[1], n_used = ids->ne[0], n_tok = ids->ne[1];
-    const bool use_fast = (use_nk == 2);
+    const bool use_fast = (use_nk == 2 || use_nk == 3);
     if (!use_fast && KF == 128) {
         KF = 64;
     }
@@ -202,7 +203,7 @@ double ggml_cuda_nvfp4pf_bench_kern(ggml_backend_cuda_context & ctx, const ggml_
     const int64_t n_rows = ne11 * n_tok, n_pairs = n_used * n_tok;
     const int64_t stride_blk = src0->nb[1] / 36;
     const char * w = (const char *) src0->data;
-    const bool try_bm128w = use_fast && ggml_cuda_nvfp4_pf_bm128w_enabled() && KF == 64;
+    const bool try_bm128w = (use_nk == 3) && KF == 64;
     int bn = try_bm128w
         ? ggml_cuda_nvfp4_pf_bm128w_pick_bn(n_expert, n_pairs)
         : ggml_cuda_nvfp4pf_pick_bn(n_expert, n_pairs, use_fast);
