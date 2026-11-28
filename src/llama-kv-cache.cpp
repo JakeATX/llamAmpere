@@ -3676,7 +3676,7 @@ uint32_t llama_kv_cache::get_n_kv_bound(const slot_info_vec_t & sinfos, size_t i
 }
 
 uint32_t llama_kv_cache::get_n_kv_slices(const llama_ubatch & ubatch) {
-    if (ubatch.n_seqs_unq == 1) {
+    if (ubatch.n_seqs_unq == 1 || ubatch.is_ragged()) {
         return 1;
     }
 

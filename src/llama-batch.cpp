@@ -1023,7 +1023,9 @@ llama_ubatch llama_batch_allocr::split_seq(uint32_t n_ubatch) {
 void llama_batch_allocr::clear() {
     n_outputs = 0;
 
-    split_pos_grid = 0;
+    split_pos_grid   = 0;
+    ragged_rows_max  = 0;
+    ragged_total_max = 0;
 
     batch = {};
 
