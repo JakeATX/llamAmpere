@@ -1195,7 +1195,8 @@ llama_kv_cache::llama_kv_cache(
             }
             // INKLSA-SJ P2 (LLAMA_INKLSA=1 LLAMA_INKLSA_HOST=1, opt-in): Inkling full-attention record body in mapped
             // pinned host RAM; the sparse far leg reads only the picked records through the host pointer
-            if (body_ctx == ctx && llama_inklsa_cfg().host && offload && n_stream == 1 && !sj_kvarn_paged && !other &&
+            if (body_ctx == ctx && llama_inklsa_cfg().host && offload && n_stream == 1 && n_seq_max == 1 && !sj_kvarn_paged && !other &&
+                    layer_new.sj_kvarn_bits_k == 4 && layer_new.sj_kvarn_bits_v == 4 &&
                     (model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP) && !hparams.is_swa(il) &&
                     (!hparams.is_lsa_any() || hparams.is_lsa_layer(il)) &&
                     ggml_backend_dev_type(model.dev_layer(il)) == GGML_BACKEND_DEVICE_TYPE_GPU) {
@@ -1205,7 +1206,7 @@ llama_kv_cache::llama_kv_cache(
                     ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_inklsa_host_buffer_type"));
                 if (auto * hbuft = get_type ? get_type(dev) : nullptr) {
                     body_ctx = ctx_for_buft(hbuft);
-                    LLAMA_LOG_WARN("%s: INKLSA_HOST layer %u: SJ-KVaRN body %.2f MiB in pinned host RAM (%s), off the card\n",
+                    LLAMA_LOG_WARN("%s: INKLSA_HOST layer %u: SJ-KVaRN body %.2f MiB in pinned host RAM (%s), off the card (sparse decode needs an unrotated F16/Q8_0/Q4_0 SWA window copy, else every step reads the whole body over PCIe)\n",
                         __func__, il, (double) rb*hparams.n_head_kv(il)*sj_kvarn_n_groups/(1024.0*1024.0), ggml_backend_buft_name(hbuft));
                 } else {
                     LLAMA_LOG_WARN("%s: LLAMA_INKLSA_HOST: this backend has no INKLSA host buffer type; layer %u body stays on the card\n",
