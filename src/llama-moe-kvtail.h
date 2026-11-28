@@ -28,6 +28,8 @@ struct llama_moe_kvtail_group {
     int32_t n_live  = 0;
     // each bank of the group: offset in the device buffer and bytes of one slot
     std::vector<std::pair<size_t, size_t>> banks;
+    // optional extra padding bytes past the bank (e.g. MATRIX_ROW_PADDING) that kernels or init_tensor may touch
+    std::vector<size_t> bank_pad;
 };
 
 struct llama_moe_kvtail {
@@ -52,14 +54,16 @@ struct llama_moe_kvtail {
         len.clear();
         for (size_t ig = 0; ig < groups.size(); ++ig) {
             const llama_moe_kvtail_group & g = groups[ig];
-            for (const auto & b : g.banks) {
+            for (size_t ib = 0; ib < g.banks.size(); ++ib) {
+                const auto & b = g.banks[ib];
+                const size_t pad = ib < g.bank_pad.size() ? g.bank_pad[ib] : 0;
                 if (live[ig] > 0) {
                     off.push_back(b.first);
-                    len.push_back((size_t) live[ig]*b.second);
+                    len.push_back((size_t) live[ig]*b.second + std::min(pad, b.second));
                 }
                 if (g.n_pad > 0) {
                     off.push_back(b.first + (size_t) g.n_slots*b.second);
-                    len.push_back((size_t) g.n_pad*b.second);
+                    len.push_back((size_t) g.n_pad*b.second + pad);
                 }
             }
         }
