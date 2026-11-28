@@ -533,16 +533,17 @@ static void test(void) {
         }
         {
             // MULTI08-WIN0: LLAMA_PRESET_MU_WIN0=N (default off) gives 24dense with N or more slots draft window 0
-            const char * win0_env = std::getenv("LLAMA_PRESET_MU_WIN0");
-            const std::string win0_saved = win0_env ? win0_env : "";
+            const std::string win0_saved = common_get_env("LLAMA_PRESET_MU_WIN0");
             auto window = [&](std::vector<std::string> args) {
                 common_params p;
                 assert(parse_card(args, p));
                 return p;
             };
-            setenv("LLAMA_PRESET_MU_WIN0", "0", 1);
+            common_set_env("LLAMA_PRESET_MU_WIN0", "");
             assert(window({"-np", "4", "--preset", "24dense"}).speculative.draft.attn_window == 4096);
-            setenv("LLAMA_PRESET_MU_WIN0", "4", 1);
+            common_set_env("LLAMA_PRESET_MU_WIN0", "0");
+            assert(window({"-np", "4", "--preset", "24dense"}).speculative.draft.attn_window == 4096);
+            common_set_env("LLAMA_PRESET_MU_WIN0", "4");
             for (int slots : {2, 3}) {
                 assert(window({"-np", std::to_string(slots), "--preset", "24dense"}).speculative.draft.attn_window == 4096);
             }
@@ -553,15 +554,11 @@ static void test(void) {
             assert(window({"-np", "4", "--preset", "24dense", "--spec-draft-window", "4096"}).speculative.draft.attn_window == 4096);
             assert(window({"--preset", "24dense"}).speculative.draft.attn_window == 0);
             assert(window({"--preset", "10dense"}).speculative.draft.attn_window == 2048);
-            setenv("LLAMA_PRESET_MU_WIN0", "1", 1);
+            common_set_env("LLAMA_PRESET_MU_WIN0", "1");
             for (int slots : {2, 3, 4}) {
                 assert(window({"-np", std::to_string(slots), "--preset", "24dense"}).speculative.draft.attn_window == 0);
             }
-            if (win0_env) {
-                setenv("LLAMA_PRESET_MU_WIN0", win0_saved.c_str(), 1);
-            } else {
-                unsetenv("LLAMA_PRESET_MU_WIN0");
-            }
+            common_set_env("LLAMA_PRESET_MU_WIN0", win0_saved);
         }
         {
             common_params one;
