@@ -1,0 +1,17 @@
+# Gemma 4 draft vocabulary (MTP assistant)
+
+`gemma4_enzh_65536.txt` is the ordered llama-mtp-vocab-v1 list for the Gemma 4 tokenizer (262,144 tokens, fingerprint
+`dd8a595767885117`, shared by the 31B target and its `gemma4-assistant` MTP drafter). It holds 65,536 ids, most
+frequent first: every control, user-defined and byte-fallback token first, then English, Chinese (Traditional and
+Simplified) and code ranked by frequency. The `<unusedN>` placeholders are left out. The binary carries the same ids
+(`src/llama-mtp-vocab-builtin-gemma4.inc`, written by `scripts/gen-mtp-vocab-builtin.py --ordered`, selected as
+`auto:enzh`). The last 4,096 entries are adaptive hot slots, repointed at the tokens of recent requests, so text in
+other languages gains coverage at run time.
+
+`--spec-draft-vocab-map auto:enzh` turns it on. With `LLAMA_TAGGED_VOCAB_AUTO=1`, the default `auto` also resolves to
+it; unset, the drafter scores the full head as before. The list only narrows what the drafter may propose. The target
+model's output is unchanged.
+
+Size: the drafter's tied head is 1024 x 262,144 Q8_0 (285 MiB), more than half of the bytes it reads per draft step.
+The list scores 65,536 rows (71 MiB). On held-out text, a 32,768 list covered 96.1% of English tokens; 65,536 covers
+99.1% of English and 99.2% or more of Chinese and code.
