@@ -16,3 +16,4 @@ static inline bool ggml_cuda_conv_ring_mu_epi_enabled() {
 // [INKGLUE] planned conv ring + SCALE(ADD(x, conv)) epilogue into out; res: then ADD(res, that) (the residual)
 bool ggml_cuda_op_ssm_conv_ring_epi(ggml_backend_cuda_context & ctx, ggml_tensor * conv, const ggml_tensor * x,
         ggml_tensor * out, float scale, float bias, const ggml_tensor * res = nullptr);
+int64_t ggml_cuda_conv_ring_epi_count();

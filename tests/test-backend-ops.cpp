@@ -10197,8 +10197,26 @@ struct test_conv_ring : public test_case {
         }
         return conv_ring_on() && (wmode != WM_CONT3 || conv_ring_prefill_on());
     }
-    const char * required_fusion() override { return expect_fusion && fusion_on() ? "conv_ring" : nullptr; }
-    const char * forbidden_fusion() override { return expect_fusion && fusion_on() ? nullptr : "conv_ring"; }
+    bool epi_on() const {
+        if (!fusion_on() || (n_s > 1 && !env_on("GGML_CUDA_CONV_RING_MU_EPI"))) {
+            return false;
+        }
+        const char * g = getenv("GGML_CUDA_INKGLUE");
+        const char * c = getenv("GGML_CUDA_INKGLUE_CONV");
+        return (g == nullptr || atoi(g) != 0) && (c == nullptr || atoi(c) != 0);
+    }
+    const char * required_fusion() override {
+        if (!expect_fusion || !fusion_on()) {
+            return nullptr;
+        }
+        return guard == GM_INK_EPI && epi_on() ? "conv_ring_epi" : "conv_ring";
+    }
+    const char * forbidden_fusion() override {
+        if (!expect_fusion || !fusion_on()) {
+            return "conv_ring";
+        }
+        return guard == GM_INK_EPI && !epi_on() ? "conv_ring_epi" : nullptr;
+    }
 
     double max_nmse_err() override {
         return leaf_p1 > 0 && omode != OM_SILU ? 1e-11 : test_case::max_nmse_err();

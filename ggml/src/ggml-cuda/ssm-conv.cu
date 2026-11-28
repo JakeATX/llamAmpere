@@ -5,6 +5,14 @@
 #include "ssm-conv-leaf.cuh"
 #include "unary.cuh"
 
+#include <atomic>
+
+static std::atomic<int64_t> g_conv_ring_epi_count{0};
+
+int64_t ggml_cuda_conv_ring_epi_count() {
+    return g_conv_ring_epi_count.load(std::memory_order_relaxed);
+}
+
 // A block owns one complete 128-channel Q/K head (or one V segment).
 // Each channel keeps its history in registers and publishes the same snapshots
 // as the ordinary ring convolution. Only Q/K segments need a block reduction.
@@ -639,6 +647,7 @@ bool ggml_cuda_op_ssm_conv_ring_epi(ggml_backend_cuda_context & ctx, ggml_tensor
         }
         e.used = true;
         ctx.fusion_stats.conv_ring++;
+        g_conv_ring_epi_count.fetch_add(1, std::memory_order_relaxed);
         return true;
     }
     return false;

@@ -8738,9 +8738,32 @@ static bool ggml_cuda_conv_ring_check(const ggml_cgraph * cgraph, int conv_idx, 
             reads.push_back(m.win[k].rows);
         }
     }
-    auto any_overlap = [](const ggml_tensor * t, const std::vector<const ggml_tensor *> & set) {
+    // [CONVRING4U] two 2D F32 views with the same row stride occupy disjoint columns when their offsets stay apart mod stride
+    // (e.g. K and V conv cache stores sharing one wide state row across n_seqs > 1 sequences)
+    const bool mu_strided = ggml_cuda_conv_ring_mu_enabled() && conv->ne[2] > 1;
+    auto disjoint_2d = [&](const ggml_tensor * a, const ggml_tensor * b) {
+        if (!mu_strided || a->type != GGML_TYPE_F32 || b->type != GGML_TYPE_F32 ||
+            a->ne[2] != 1 || a->ne[3] != 1 || b->ne[2] != 1 || b->ne[3] != 1 ||
+            a->nb[0] != sizeof(float) || b->nb[0] != sizeof(float) ||
+            a->nb[1] == 0 || a->nb[1] != b->nb[1]) {
+            return false;
+        }
+        const size_t stride = a->nb[1];
+        const size_t aw     = (size_t) a->ne[0] * sizeof(float);
+        const size_t bw     = (size_t) b->ne[0] * sizeof(float);
+        if (aw > stride || bw > stride) {
+            return false;
+        }
+        const uintptr_t a0   = (uintptr_t) a->data;
+        const uintptr_t b0   = (uintptr_t) b->data;
+        const size_t    lo_w = a0 >= b0 ? bw : aw;
+        const size_t    hi_w = a0 >= b0 ? aw : bw;
+        const size_t    rem  = (size_t) ((a0 >= b0 ? a0 - b0 : b0 - a0) % stride);
+        return lo_w <= rem && hi_w <= stride - rem;
+    };
+    auto any_overlap = [&](const ggml_tensor * t, const std::vector<const ggml_tensor *> & set) {
         for (const ggml_tensor * u : set) {
-            if (ggml_cuda_gdn_state_read_overlap(t, u)) {
+            if (ggml_cuda_gdn_state_read_overlap(t, u) && !disjoint_2d(t, u)) {
                 return true;
             }
         }
@@ -19774,7 +19797,9 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
             // later prefill ubatch (its KQ mask one ubatch wider) reallocates again, each with a full sync
             float eps;
             const bool fused = m.last_idx == i + 1 && ggml_cuda_gdn_conv_norm_match(cgraph, i, eps, /*any_width =*/ true);
-            ggml_tensor * until = cgraph->nodes[fused ? i + 7 : m.last_idx];
+            const int  epi   = !fused && cgraph->nodes[i]->ne[2] > 1 && ggml_cuda_conv_ring_mu_epi_enabled()
+                ? ggml_cuda_try_fuse_ink_conv_epi(nullptr, cgraph, i) : 0;
+            ggml_tensor * until = cgraph->nodes[fused ? i + 7 : epi > 0 ? i + epi : m.last_idx];
             if (fused) {
                 params->add_alloc_dep(params->user_data, cgraph->nodes[i]->src[1], until);
                 params->add_alloc_dep(params->user_data, cgraph->nodes[i + 1], until);
@@ -21311,6 +21336,9 @@ int64_t ggml_backend_cuda_fusion_count(ggml_backend_t backend, const char * name
     }
     if (strcmp(name, "conv_ring") == 0) {
         return ctx->fusion_stats.conv_ring;
+    }
+    if (strcmp(name, "conv_ring_epi") == 0) {
+        return ggml_cuda_conv_ring_epi_count();
     }
     if (strcmp(name, "nemotron_ssm") == 0) {
         return ctx->fusion_stats.nemotron_ssm;
