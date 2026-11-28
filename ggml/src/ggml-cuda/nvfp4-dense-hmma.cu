@@ -788,13 +788,10 @@ static int dense_hmma_pick_bn(const int M, const int N) {
     if (N <= 32) {
         return 32;
     }
-    if (N <= 64) {
-        // Keep >= 128 CTAs active on 82-SM sm_86 when M is moderate (4096..6144)
-        return (M <= 6144) ? 32 : 64;
-    }
-    // BN=64 (BM=64, STAGES=3, 3 CTAs/SM = 24 warps/SM, 227.5 FLOP/B > 152 ridge) hides long-K DRAM latency
-    if ((N + 63) / 64 <= 65535) {
-        return 64;
+    if (N <= 96) {
+        // Keep >= 128 CTAs active on 82-SM sm_86 when M is moderate (4096..6144) via <64, 32, 3>;
+        // use <128, 64, 3> when M > 6144 for higher arithmetic intensity (up to 1.31x on 262144x5120 T=64).
+        return (M <= 6144 && N >= 48) ? 32 : 64;
     }
     return 128;
 }
@@ -865,7 +862,7 @@ bool ggml_cuda_nvfp4_dense_hmma_try(
     } else if (bn == 32) {
         dense_hmma_launch_cfg<64, 32, 3, 128, 4>(w_ptr, stride_blk, x_f16, x_sc, y_ptr, M, N, K, s_ptr, ctx.device, stream);
     } else if (bn == 64) {
-        dense_hmma_launch_cfg<64, 64, 3, 256, 3>(w_ptr, stride_blk, x_f16, x_sc, y_ptr, M, N, K, s_ptr, ctx.device, stream);
+        dense_hmma_launch_cfg<128, 64, 3, 256, 2>(w_ptr, stride_blk, x_f16, x_sc, y_ptr, M, N, K, s_ptr, ctx.device, stream);
     } else {
         dense_hmma_launch_cfg<64, 128, 2, 256, 2>(w_ptr, stride_blk, x_f16, x_sc, y_ptr, M, N, K, s_ptr, ctx.device, stream);
     }
