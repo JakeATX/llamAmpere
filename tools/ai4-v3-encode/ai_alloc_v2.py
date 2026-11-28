@@ -19,17 +19,21 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-# Exact bytes-per-weight (bpw) for the unified sm_80/sm_86 format ladder
+# Exact bits-per-weight (bpw) for the unified sm_80/sm_86 format ladder (aligned with encode_v3_driver.V3_CLI_FMT)
 FMT_BPW: Dict[str, float] = {
     "AIF175_V3":    1.8125,
     "AIT2_U2":      2.0250,
     "AIT2_U2_512":  2.03125,
+    "AIT2_U":       2.1250,
     "AIF25_V3":     2.5625,
     "AIF25_V3_128": 2.6250,
     "AIT3_U2":      3.0250,
     "AIT3_U2_512":  3.03125,
+    "AIT3_U":       3.1250,
     "AIT4_U2":      4.0250,
     "AIT4_U2_512":  4.03125,
+    "AIT4_U":       4.1250,
+    "AIT5_U":       5.1250,
     "Q6_K":         6.5625,
     "AI65NL":       6.6250,
     "AI8H":         8.1250,
@@ -41,17 +45,23 @@ FMT_PREFILL_COST: Dict[str, float] = {
     "AIF175_V3":    1.00,
     "AIT2_U2":      1.00,
     "AIT2_U2_512":  1.00,
+    "AIT2_U":       1.00,
     "AIF25_V3":     1.05,  # Locked IH3: 109-117 TOPS (2.2x faster than legacy AIF25_U2!)
     "AIF25_V3_128": 1.08,
     "AIT3_U2":      1.00,
     "AIT3_U2_512":  1.00,
+    "AIT3_U":       1.00,
     "AIT4_U2":      1.00,
     "AIT4_U2_512":  1.00,
+    "AIT4_U":       1.00,
+    "AIT5_U":       1.02,
     "Q6_K":         1.18,
     "AI65NL":       1.00,  # +27.9% pp128 / +13.6% pp2048 vs Q6_K
     "AI8H":         0.95,  # +18.7% pp128 vs Q8_0
     "Q8_0":         1.12,
 }
+
+DEFAULT_ROLE_FLOORS = "ssm_out:3.0,attn_output:3.0,attn_k:4.0,attn_v:4.0,ssm_alpha:4.0,ssm_beta:4.0,ssm_beta_alpha_cat:4.0"
 
 
 def depth_band(layer_idx: int, n_layers: int) -> str:
@@ -179,11 +189,19 @@ def fit_depth_band_eb_multipliers(
     return mults
 
 
-def robust_domain_score(fisher_domains: Dict[str, float], lambda_disp: float = 0.25) -> float:
-    """Mean + lambda_disp * std across normalized domains (EB-FRCO dispersion penalty)."""
-    vals = [max(0.0, float(v)) for v in fisher_domains.values()]
+def robust_domain_score(fisher_domains: Dict[str, float], lambda_disp: float = 0.25, tensor_name: str = "") -> float:
+    """Mean + lambda_disp * std across normalized domains (EB-FRCO dispersion penalty). Rejects NaN/Inf loudly."""
+    vals: List[float] = []
+    for dom, raw_v in fisher_domains.items():
+        v = float(raw_v)
+        if not math.isfinite(v) or v < 0.0:
+            raise ValueError(
+                f"INVALID FISHER SCORE on {tensor_name or '<tensor>'} domain '{dom}': {raw_v!r} "
+                "(refusing to coerce NaN/Inf/negative score to 0.0)"
+            )
+        vals.append(v)
     if not vals:
-        return 1.0
+        raise ValueError(f"EMPTY FISHER SCORES on {tensor_name or '<tensor>'}")
     mean = sum(vals) / len(vals)
     if len(vals) == 1:
         return mean
@@ -204,10 +222,21 @@ def solve_mckp_budget(
     filtered: List[Tuple[TensorItem, List[Tuple[TensorCand, float]]]] = []
     for it in items:
         floor_bpw = role_min_bpw.get(it.role, 0.0)
-        base_f = robust_domain_score(it.fisher_domains, lambda_disp) * eb_mults.get((it.role, it.band), 1.0)
+        base_f = robust_domain_score(it.fisher_domains, lambda_disp, it.name) * eb_mults.get((it.role, it.band), 1.0)
+        if not math.isfinite(base_f) or base_f < 0.0:
+            raise ValueError(f"INVALID EFFECTIVE FISHER WEIGHT on {it.name}: {base_f!r}")
         opts = []
         for c in it.cands:
-            if FMT_BPW.get(c.fmt, 0.0) + 1e-6 < floor_bpw:
+            if c.fmt not in FMT_BPW:
+                raise ValueError(f"UNKNOWN FORMAT '{c.fmt}' on {it.name}; supported: {sorted(FMT_BPW)}")
+            if not math.isfinite(c.err_rescued) or c.err_rescued < 0.0:
+                raise ValueError(
+                    f"INVALID err_rescued on {it.name} ({c.fmt}): {c.err_rescued!r} "
+                    "(refusing NaN/Inf/negative candidate error)"
+                )
+            if c.nbytes <= 0:
+                raise ValueError(f"INVALID nbytes on {it.name} ({c.fmt}): {c.nbytes}")
+            if FMT_BPW[c.fmt] + 1e-6 < floor_bpw:
                 continue
             dmg = base_f * c.err_rescued
             opts.append((c, dmg))
@@ -351,6 +380,32 @@ def run_self_test() -> int:
     assert ssm_min_bpw >= 3.0, f"ssm_out floor violated: {ssm_min_bpw}"
     print(f"  3. Rescued MCKP allocation: early attn_gate={early_gate_bpw:.2f} bpw < mid ffn_down={mid_ffn_bpw:.2f} bpw, "
           f"min ssm_out={ssm_min_bpw:.2f} bpw, avg={summary['avg_bpw']:.3f} bpw, pf_cost={summary['weighted_prefill_cost']:.3f}: PASS")
+    # 4. NaN/Inf rejection + tiny-layer floors (attn_k, attn_v, ssm_alpha, ssm_beta >= 4.0 bpw) + AIT5_U/AIT4_U alignment
+    try:
+        robust_domain_score({"code": float("nan"), "web": 1.0}, tensor_name="bad.nan")
+        raise AssertionError("Failed to reject NaN fisher score!")
+    except ValueError:
+        pass
+    tiny_items = [
+        TensorItem(
+            name=f"blk.3.{r}.weight", role=r, layer=3, band="early", n_params=5120 * 1024,
+            fisher_domains={"code": 1.0, "web": 1.0},
+            cands=[
+                TensorCand("AIF25_V3", int(5120 * 1024 * FMT_BPW["AIF25_V3"] / 8), 5120 * 1024 * 0.04),
+                TensorCand("AIT3_U",   int(5120 * 1024 * FMT_BPW["AIT3_U"]   / 8), 5120 * 1024 * 0.018),
+                TensorCand("AIT4_U",   int(5120 * 1024 * FMT_BPW["AIT4_U"]   / 8), 5120 * 1024 * 0.005),
+                TensorCand("AIT5_U",   int(5120 * 1024 * FMT_BPW["AIT5_U"]   / 8), 5120 * 1024 * 0.0012),
+            ],
+            probe_ratios={},
+        )
+        for r in ("attn_k", "attn_v", "ssm_alpha", "ssm_beta")
+    ]
+    default_floors = {kv.split(":")[0]: float(kv.split(":")[1]) for kv in DEFAULT_ROLE_FLOORS.split(",")}
+    t_rec, _ = solve_mckp_budget(tiny_items, {}, max_bytes=100_000_000, role_min_bpw=default_floors)
+    for r in ("attn_k", "attn_v", "ssm_alpha", "ssm_beta"):
+        assert FMT_BPW[t_rec[f"blk.3.{r}.weight"]] >= 4.0, f"Tiny-layer floor violated on {r}: {t_rec}"
+    print("  4. NaN rejection + tiny-layer floors (attn_k/v, ssm_alpha/beta >= 4.0 bpw) + AIT4_U/AIT5_U: PASS")
+
     print("[ai_alloc_v2] ALL SELF-TESTS PASSED")
     return 0
 
@@ -361,7 +416,7 @@ def main() -> int:
     ap.add_argument("--stats-json", help="Input calibrated tensor stats JSON (must contain rescued errors + hygiene meta)")
     ap.add_argument("--max-bytes", type=int, help="Hard maximum payload bytes across allocatable tensors")
     ap.add_argument("--out-recipe", help="Output recipe JSON path for encode_v3_driver.py")
-    ap.add_argument("--min-bpw-role", default="ssm_out:3.0,attn_output:3.0", help="Comma-separated role:min_bpw floors")
+    ap.add_argument("--min-bpw-role", default=DEFAULT_ROLE_FLOORS, help="Comma-separated role:min_bpw floors")
     ap.add_argument("--lambda-disp", type=float, default=0.25, help="Multi-domain dispersion penalty")
     ap.add_argument("--allow-short-ctx", action="store_true", help="Override seq_len >= 2048 check (diagnostic replay only)")
     args = ap.parse_args()
@@ -382,7 +437,19 @@ def main() -> int:
         role = t.get("role") or infer_role(name)
         layer = int(t.get("layer", infer_layer(name)))
         band = depth_band(layer, n_layers)
-        cands = [TensorCand(c["fmt"], int(c["nbytes"]), float(c["err_rescued"])) for c in t["candidates"]]
+        K_dim = int(t.get("K", 0))
+        cands = []
+        for c in t["candidates"]:
+            cfmt = str(c["fmt"]).upper()
+            cnbytes = int(c["nbytes"])
+            # Mirror encode_v3_driver's AIF25_V3 -> AIF25_V3_128 fallback so budget sees the exact +2.4% bytes!
+            if cfmt == "AIF25_V3" and K_dim > 0 and (K_dim % 256 != 0) and (K_dim % 128 == 0):
+                cfmt = "AIF25_V3_128"
+                n_params = int(t["n_params"])
+                M_dim = n_params // K_dim
+                if M_dim % 16 == 0:
+                    cnbytes = (M_dim // 16) * (K_dim // 128) * 672
+            cands.append(TensorCand(cfmt, cnbytes, float(c["err_rescued"])))
         items.append(TensorItem(
             name=name, role=role, layer=layer, band=band,
             n_params=int(t["n_params"]),

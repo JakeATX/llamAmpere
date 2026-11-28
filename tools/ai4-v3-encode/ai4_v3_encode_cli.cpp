@@ -340,6 +340,7 @@ int main(int argc, char ** argv) {
     const int rb = ai4_v3_rot_size(type, K);
     float gpu_ms = 0.0f;
     double used_damp = -1.0;
+    bool did_encode = false;
     ai4_v3_verify_stats st;
 
     for (size_t attempt = 0; attempt < damp_ladder.size(); ++attempt) {
@@ -387,6 +388,7 @@ int main(int argc, char ** argv) {
             }
         }
 
+        did_encode = true;
         used_damp = cur_damp;
         if (!opts.verify_cpu) { st.ok = true; break; }
 
@@ -400,6 +402,11 @@ int main(int argc, char ** argv) {
             fprintf(stderr, "[ai4-v3-encode] ADAPTIVE_DAMP: damp=%.3f gave min_cos=%.5f < guard=%.3f -> retrying next damp...\n",
                     cur_damp, st.min_cos, guard);
         }
+    }
+
+    if (!did_encode) {
+        fprintf(stderr, "ERROR: all encode attempts failed (Hessian plan failed for every damping step); refusing to write zero weights\n");
+        return 3;
     }
 
     if (opts.verify_cpu) {
