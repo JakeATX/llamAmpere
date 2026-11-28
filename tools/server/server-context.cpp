@@ -9816,7 +9816,7 @@ private:
                         slot.prompt_checkpoint_restored = false;
 
                         slot.init_sampler();
-                    } else if (!sj_align) {
+                    } else if (!sj_align && !server_rtb_ckptgap()) {
                         // skip ordinary mid-prompt checkpoints, unless the batch starts a user
                         // message or we are near the end of the prompt
                         if (!is_user_start && !near_prompt_end && !is_branch(n_tokens_start)) {

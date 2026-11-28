@@ -389,11 +389,10 @@ struct copy_ctl {
             alt_rows     = rows;
             return;
         }
-        if (ms > 3.0 * alt_round_ms) {
-            return; // a graph being recorded or a stall
-        }
-        alt_tok_ms   += BETA_ALT * (per - alt_tok_ms);
-        alt_round_ms += BETA_ALT * (ms - alt_round_ms);
+        const double ms_c  = std::min(ms, 2.0 * alt_round_ms); // a stall counts as twice the usual; a slower context still adapts
+        const double per_c = ms_c / tokens;
+        alt_tok_ms   += BETA_ALT * (per_c - alt_tok_ms);
+        alt_round_ms += BETA_ALT * (ms_c - alt_round_ms);
         alt_rows     += BETA_ALT * (rows - alt_rows);
     }
 };
@@ -942,6 +941,7 @@ inline std::vector<llama_token> copy_round(const copy_flags & fl, copy_seq & cs,
                 cs.kind = copy_seq::ROUND_EDIT;
                 cs.rows = n_e + 1;
                 cs.n_edit++;
+                cs.n_copy_tok += n_e;
                 return eprop;
             }
         }
@@ -965,6 +965,7 @@ inline std::vector<llama_token> copy_round(const copy_flags & fl, copy_seq & cs,
         cs.kind = copy_seq::ROUND_EDIT;
         cs.rows = (int32_t) eprop.size() + 1;
         cs.n_edit++;
+        cs.n_copy_tok += eprop.size();
         return eprop;
     }
     cs.edits.prop_rule = cs.edits.prop_first = cs.edits.prop_place = -1;
