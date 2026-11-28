@@ -2392,6 +2392,18 @@ struct server_slot {
                     SLT_INF(*this,
                             "spec pq: n=%zu match=%zu extra=%zu rej=%zu mb_kept=%zu mean_p_d=%.4f mean_summin=%.4f\n",
                             pq.n_pos, pq.n_match, pq.n_extra, pq.n_rej, pq.n_lossy, pq.sum_p_d / pq.n_pos, pq.sum_min / pq.n_pos);
+                    const auto & ptask = task ? task : task_prev;
+                    const auto * sp = ptask ? &ptask->params.sampling : nullptr;
+                    if (pq.n_mb_weighted > 0 || pq.n_mb_no_consec > 0 ||
+                            (sp && (sp->spec_mb_kappa > 1.0f || sp->spec_mb_alpha != 1.0f || sp->spec_mb_no_consec))) {
+                        SLT_INF(*this,
+                                "spec pq mb: weighted=%zu no_consec_skip=%zu kappa=%.4g alpha=%.4g pos_weight=%d no_consec=%d\n",
+                                pq.n_mb_weighted, pq.n_mb_no_consec,
+                                sp ? (double) sp->spec_mb_kappa : 0.0,
+                                sp ? (double) sp->spec_mb_alpha : 1.0,
+                                sp && sp->spec_mb_pos_weight ? 1 : 0,
+                                sp && sp->spec_mb_no_consec ? 1 : 0);
+                    }
                 }
             }
         }

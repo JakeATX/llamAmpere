@@ -1910,6 +1910,9 @@ static common_sampler_pq_result common_sampler_verify_pq_impl(const llama_token_
         sum_min += std::min((double) c.p, qk);
     }
     stats.n_pos++;
+    if constexpr (weighted) {
+        stats.n_mb_weighted++;
+    }
     stats.sum_p_d += p_d;
     stats.sum_min += sum_min;
 
@@ -2085,7 +2088,11 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_pq(struct common_sam
         common_sampler_pq_result res{x};
         if (have_q && cpu_p) {
             // --spec-mb-no-consec: exact verification right after a rescue (unset: beat_i == spec_lossy)
-            const bool beat_i = gsmpl->params.spec_lossy && !(mb_base.no_consec && prev_rescued);
+            const bool no_consec_skip = gsmpl->params.spec_lossy && mb_base.no_consec && prev_rescued;
+            const bool beat_i = gsmpl->params.spec_lossy && !no_consec_skip;
+            if (no_consec_skip) {
+                gsmpl->pq_stats.n_mb_no_consec++;
+            }
             common_sampler_mb_params mb_i = mb_base;
             if (beat_i && mb_i.kappa > 1.0 && mb_i.pos_weight) {
                 mb_i.kappa = common_sampler_mb_effective_kappa(mb_base, i, draft.size());

@@ -265,6 +265,7 @@ static void test_verifier_identity() {
                     assert(a.accepted == r.accepted && a.rescued == r.rescued && actual == reference);
                     assert(as.n_pos == rs.n_pos && as.n_match == rs.n_match && as.n_extra == rs.n_extra);
                     assert(as.n_rej == rs.n_rej && as.n_lossy == rs.n_lossy);
+                    assert(as.n_mb_weighted == 0 && as.n_mb_no_consec == 0);
                     assert(as.sum_p_d == rs.sum_p_d && as.sum_min == rs.sum_min);
                     ++checked;
                 }
@@ -668,6 +669,7 @@ static void test_mb_weighted() {
                 for (size_t k = 0; k < p.size(); ++k) {
                     assert(std::abs((double) counts[k] / N - law[k]) < 0.004);
                 }
+                assert(stats.n_mb_weighted == (size_t) N);
             }
         }
     }
@@ -711,6 +713,7 @@ static void test_mb_weighted() {
             assert(std::abs((double) counts[k] / N - law[k]) < 0.004);
             assert(law[k] >= p[k].p / mb.kappa - 1e-7 && law[k] <= p[k].p * mb.kappa + 1e-7);
         }
+        assert(stats.n_mb_weighted == (size_t) N);
     }
 
     // 3. ratio bound, no support wipeout and KL <= classic over 500 random (p, q) pairs
