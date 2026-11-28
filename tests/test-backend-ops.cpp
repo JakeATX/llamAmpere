@@ -30249,6 +30249,11 @@ static int run_nvfp4_pf_fast_check(const bool test_bm128w = false) {
         { "edge_invalid_id",  1152, 2304, 128, 8, 8,  512, ROUTE_INVALID, true,  false },
         { "edge_sparse_3pair",1152, 2304, 128, 8, 8,  512, ROUTE_SPARSE,  true,  false },
         { "edge_t64_invalid", 1152, 2304, 128, 8, 8,   64, ROUTE_INVALID, true,  false },
+        // K%256==0 (16B cp16) edge cases exercised directly inside BM128W
+        { "edge_bm_unscaled",  256,  256,  64, 1, 8,  512, ROUTE_UNIFORM, false, false },
+        { "edge_bm_invalid",   256,  256,  64, 1, 8,  512, ROUTE_INVALID, true,  false },
+        { "edge_bm_sparse",    256,  256,  64, 1, 8,  512, ROUTE_SPARSE,  true,  false },
+        { "edge_bm_t64_inv",   256,  256,  64, 1, 8,   64, ROUTE_INVALID, true,  false },
     };
 
     int fails = 0;
@@ -30387,25 +30392,12 @@ static int run_nvfp4_pf_fast_check(const bool test_bm128w = false) {
 
         bool expect_bm = false;
         if (test_bm128w) {
-            // Match ggml_cuda_nvfp4_pf_bm128w_pick_bn + can_run exactly:
-            //   - BN < 128 requires 16B cp16 (K % 256 == 0)
-            //   - BN == 128 without cp16 (K % 256 == 128) runs up to n_pairs <= 64 * E
-            const char * e_bn   = getenv("GGML_CUDA_NVFP4_PF_BM128W_BN");
+            // BM128W is strictly 16B cp16 (K % 256 == 0) across all BN=32/64/128; K % 256 == 128 falls back to FAST/NK.
             const char * e_fbn  = getenv("GGML_CUDA_NVFP4_MOE_PF_FAST_BN");
-            const int ov_bn     = (e_bn && *e_bn) ? atoi(e_bn) : 0;
             const int ov_fbn    = (e_fbn && *e_fbn) ? atoi(e_fbn) : 0;
             const int64_t n_pairs = tc.n_used * tc.n_tok;
             auto fits_bn = [&](int b) -> bool { return (tc.E + (n_pairs + b - 1) / b) <= 65535; };
-            int eff_bn = 128;
-            if (ov_bn == 32 && fits_bn(32))       { eff_bn = 32; }
-            else if (ov_bn == 64 && fits_bn(64))  { eff_bn = 64; }
-            else if (ov_bn == 128)                { eff_bn = 128; }
-            else if (ov_fbn == 64 && fits_bn(64)) { eff_bn = 64; }
-            else if (ov_fbn == 128)               { eff_bn = 128; }
-            else if (n_pairs < 20 * tc.E && fits_bn(32)) { eff_bn = 32; }
-            else if (n_pairs < 64 * tc.E && fits_bn(64)) { eff_bn = 64; }
-            const bool is_cp16 = ((tc.K & 255) == 0);
-            expect_bm = is_cp16 || (eff_bn == 128 && n_pairs <= 64 * tc.E);
+            expect_bm = ((tc.K & 255) == 0);
             if (expect_bm) {
                 cnt_ok = (cb1 == cb0 + 1) && (cf1 == cf0);
             } else {
