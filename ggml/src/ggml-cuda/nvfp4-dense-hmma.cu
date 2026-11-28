@@ -6,6 +6,7 @@
 
 #include "nvfp4-dense-hmma.cuh"
 #include "nvfp4-pf-hmma.cuh"
+#include "unary.cuh"
 
 #include <cuda_fp16.h>
 #include <atomic>
@@ -257,21 +258,10 @@ static __device__ __forceinline__ float dense_t1_subblock_dot(
     return s;
 }
 
-static __global__ void __launch_bounds__(128, 4) k_nvfp4_dense_t1(
+static __device__ __forceinline__ float dense_t1_row_dot(
         const char * __restrict__ w_base, const int64_t stride_blk,
-        const float * __restrict__ x, float * __restrict__ y,
-        const int M, const int K, const float * __restrict__ s_tensor) {
-    const int warp = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const int row  = (int) blockIdx.x * 4 + warp;
-    if (row >= M) {
-        return;
-    }
-
-    __shared__ __align__(16) uint8_t s_ring[4][2][304];
-    uint8_t * s0 = s_ring[warp][0];
-    uint8_t * s1 = s_ring[warp][1];
-
+        const float * __restrict__ x, const int row, const int M, const int K,
+        const int lane, uint8_t * s0, uint8_t * s1) {
     const int nk = K >> 6; // K % 64 == 0
     const int64_t row_bytes = stride_blk * 36;
     const char * W_row = w_base + (int64_t) row * row_bytes;
@@ -352,10 +342,72 @@ static __global__ void __launch_bounds__(128, 4) k_nvfp4_dense_t1(
     for (int o = 16; o > 0; o >>= 1) {
         acc += __shfl_xor_sync(0xffffffffu, acc, o, 32);
     }
+    return acc;
+}
+
+static __global__ void __launch_bounds__(128, 4) k_nvfp4_dense_t1(
+        const char * __restrict__ w_base, const int64_t stride_blk,
+        const float * __restrict__ x, float * __restrict__ y,
+        const int M, const int K,
+        const float * __restrict__ s_tensor, const float * __restrict__ b_tensor) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row  = (int) blockIdx.x * 4 + warp;
+    if (row >= M) {
+        return;
+    }
+
+    __shared__ __align__(16) uint8_t s_ring[4][2][304];
+    const float acc = dense_t1_row_dot(w_base, stride_blk, x, row, M, K, lane, s_ring[warp][0], s_ring[warp][1]);
 
     if (lane == 0) {
         const float es = s_tensor ? __ldg(s_tensor) : 1.0f;
-        y[row] = acc * (128.0f * es);
+        const float bv = b_tensor ? __ldg(b_tensor + row) : 0.0f;
+        y[row] = acc * (128.0f * es) + bv;
+    }
+}
+
+static __global__ void __launch_bounds__(128, 4) k_nvfp4_dense_t1_glu(
+        const char * __restrict__ w_up, const int64_t stride_up,
+        const char * __restrict__ w_gate, const int64_t stride_gate,
+        const float * __restrict__ x, float * __restrict__ y,
+        const int M, const int K,
+        const float * __restrict__ s_up, const float * __restrict__ s_gate,
+        const float * __restrict__ b_up, const float * __restrict__ b_gate,
+        const int glu_op, const float glu_limit) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row  = (int) blockIdx.x * 4 + warp;
+    if (row >= M) {
+        return;
+    }
+
+    __shared__ __align__(16) uint8_t s_ring[4][2][304];
+    const float acc_up = dense_t1_row_dot(w_up, stride_up, x, row, M, K, lane, s_ring[warp][0], s_ring[warp][1]);
+    __syncwarp();
+    const float acc_gt = dense_t1_row_dot(w_gate, stride_gate, x, row, M, K, lane, s_ring[warp][0], s_ring[warp][1]);
+
+    if (lane == 0) {
+        float res = acc_up * (128.0f * (s_up   ? __ldg(s_up)   : 1.0f)) + (b_up   ? __ldg(b_up   + row) : 0.0f);
+        float gt  = acc_gt * (128.0f * (s_gate ? __ldg(s_gate) : 1.0f)) + (b_gate ? __ldg(b_gate + row) : 0.0f);
+        switch (glu_op) {
+            case GGML_GLU_OP_SWIGLU:
+                res *= ggml_cuda_op_silu_single(gt);
+                break;
+            case GGML_GLU_OP_GEGLU:
+                res *= ggml_cuda_op_gelu_single(gt);
+                break;
+            case GGML_GLU_OP_SWIGLU_OAI:
+                res = ggml_cuda_op_swiglu_oai_single(gt, res);
+                break;
+            case GGML_GLU_OP_SWIGLU_CLAMP:
+                res = ggml_cuda_op_swiglu_clamp_single(gt, res, glu_limit);
+                break;
+            default:
+                res *= gt;
+                break;
+        }
+        y[row] = res;
     }
 }
 
@@ -744,7 +796,7 @@ static int dense_hmma_pick_bn(const int M, const int N) {
 bool ggml_cuda_nvfp4_dense_hmma_try(
         ggml_backend_cuda_context & ctx,
         const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
-        const ggml_tensor * scale) {
+        const ggml_tensor * scale, const ggml_tensor * bias) {
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     if (!ggml_cuda_nvfp4_dense_hmma_can_run(src0, src1, dst, cc)) {
         return false;
@@ -756,6 +808,11 @@ bool ggml_cuda_nvfp4_dense_hmma_try(
     const int K = (int) src0->ne[0];
     const int M = (int) src0->ne[1];
     const int N = (int) (src1->ne[1] * src1->ne[2] * src1->ne[3]);
+    if (bias != nullptr) {
+        if (N != 1 || bias->type != GGML_TYPE_F32 || !ggml_is_contiguous(bias) || ggml_nelements(bias) != M) {
+            return false;
+        }
+    }
     const int64_t stride_blk = (int64_t) (src0->nb[1] / sizeof(block_nvfp4));
     if (stride_blk <= 0 || (int64_t) src0->nb[1] != stride_blk * (int64_t) sizeof(block_nvfp4)) {
         return false;
@@ -765,6 +822,7 @@ bool ggml_cuda_nvfp4_dense_hmma_try(
     const float * x_ptr = (const float *) src1->data;
     float * y_ptr = (float *) dst->data;
     const float * s_ptr = scale ? (const float *) scale->data : nullptr;
+    const float * b_ptr = bias  ? (const float *) bias->data  : nullptr;
     cudaStream_t stream = ctx.stream();
 
     if (N == 1) {
@@ -773,7 +831,7 @@ bool ggml_cuda_nvfp4_dense_hmma_try(
             GGML_LOG_WARN("[NVFP4_DENSE_HMMA] T=1 active: zero-LUT cp.async.cg.16 ring + FP32 act (M=%d K=%d)\n", M, K);
         }
         const unsigned grid_x = (unsigned) ((M + 3) / 4);
-        k_nvfp4_dense_t1<<<grid_x, 128, 0, stream>>>(w_ptr, stride_blk, x_ptr, y_ptr, M, K, s_ptr);
+        k_nvfp4_dense_t1<<<grid_x, 128, 0, stream>>>(w_ptr, stride_blk, x_ptr, y_ptr, M, K, s_ptr, b_ptr);
         CUDA_CHECK(cudaGetLastError());
         return true;
     }
@@ -809,10 +867,70 @@ bool ggml_cuda_nvfp4_dense_hmma_try(
     return true;
 }
 
+bool ggml_cuda_nvfp4_dense_t1_glu_try(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * w_up, const ggml_tensor * w_gate,
+        const ggml_tensor * src1, ggml_tensor * dst,
+        const ggml_tensor * s_up, const ggml_tensor * s_gate,
+        const ggml_tensor * b_up, const ggml_tensor * b_gate,
+        const ggml_glu_op glu_op, const float glu_limit) {
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    if (!w_up || !w_gate || !src1 || !dst) {
+        return false;
+    }
+    if (src1->ne[1] * src1->ne[2] * src1->ne[3] != 1) {
+        return false;
+    }
+    if (!ggml_cuda_nvfp4_dense_hmma_can_run(w_up, src1, dst, cc) ||
+        !ggml_cuda_nvfp4_dense_hmma_can_run(w_gate, src1, dst, cc)) {
+        return false;
+    }
+    if (glu_op != GGML_GLU_OP_SWIGLU && glu_op != GGML_GLU_OP_GEGLU &&
+        glu_op != GGML_GLU_OP_SWIGLU_OAI && glu_op != GGML_GLU_OP_SWIGLU_CLAMP) {
+        return false;
+    }
+    if (s_up   && (s_up->type   != GGML_TYPE_F32 || !ggml_is_contiguous(s_up)   || ggml_nelements(s_up)   != 1)) { return false; }
+    if (s_gate && (s_gate->type != GGML_TYPE_F32 || !ggml_is_contiguous(s_gate) || ggml_nelements(s_gate) != 1)) { return false; }
+    const int K = (int) w_up->ne[0];
+    const int M = (int) w_up->ne[1];
+    if (w_gate->ne[0] != K || w_gate->ne[1] != M) {
+        return false;
+    }
+    if (b_up   && (b_up->type   != GGML_TYPE_F32 || !ggml_is_contiguous(b_up)   || ggml_nelements(b_up)   != M)) { return false; }
+    if (b_gate && (b_gate->type != GGML_TYPE_F32 || !ggml_is_contiguous(b_gate) || ggml_nelements(b_gate) != M)) { return false; }
+    const int64_t stride_up   = (int64_t) (w_up->nb[1]   / sizeof(block_nvfp4));
+    const int64_t stride_gate = (int64_t) (w_gate->nb[1] / sizeof(block_nvfp4));
+    if (stride_up <= 0 || stride_gate <= 0 ||
+        (int64_t) w_up->nb[1]   != stride_up   * (int64_t) sizeof(block_nvfp4) ||
+        (int64_t) w_gate->nb[1] != stride_gate * (int64_t) sizeof(block_nvfp4)) {
+        return false;
+    }
+
+    const unsigned grid_x = (unsigned) ((M + 3) / 4);
+    k_nvfp4_dense_t1_glu<<<grid_x, 128, 0, ctx.stream()>>>(
+        (const char *) w_up->data, stride_up,
+        (const char *) w_gate->data, stride_gate,
+        (const float *) src1->data, (float *) dst->data,
+        M, K,
+        s_up   ? (const float *) s_up->data   : nullptr,
+        s_gate ? (const float *) s_gate->data : nullptr,
+        b_up   ? (const float *) b_up->data   : nullptr,
+        b_gate ? (const float *) b_gate->data : nullptr,
+        (int) glu_op, glu_limit);
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
 #else
 
 bool ggml_cuda_nvfp4_dense_hmma_try(
-        ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, ggml_tensor *, const ggml_tensor *) {
+        ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, ggml_tensor *, const ggml_tensor *, const ggml_tensor *) {
+    return false;
+}
+
+bool ggml_cuda_nvfp4_dense_t1_glu_try(
+        ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, ggml_tensor *,
+        const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, ggml_glu_op, float) {
     return false;
 }
 

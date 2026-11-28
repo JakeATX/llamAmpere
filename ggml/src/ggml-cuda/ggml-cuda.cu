@@ -15855,6 +15855,17 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                     break;
                 }
 
+                if (src0->type == GGML_TYPE_NVFP4 && op == GGML_OP_MUL_MAT &&
+                        (fusion_data.glu_op != GGML_GLU_OP_SWIGLU_OAI ||
+                         (ggml_get_op_params_f32(glu, 2) == 1.702f && ggml_get_op_params_f32(glu, 3) == 7.0f)) &&
+                        ggml_cuda_nvfp4_dense_t1_glu_try(*cuda_ctx, src0, gate_n->src[0], src1, cgraph->nodes[glu_idx],
+                            up_scale, gate_scale, up_bias, gate_bias, fusion_data.glu_op, fusion_data.glu_limit)) {
+                    cuda_ctx->fusion_stats.mul_mat_glu++;
+                    fused_mul_mat_vec = true;
+                    fused_node_count  = n_ops;
+                    break;
+                }
+
                 if (ggml_cuda_should_fuse_mul_mat_vec_q(up_n)) {
                     cuda_ctx->fusion_stats.mul_mat_glu++;
                     ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0, src1, ids, cgraph->nodes[glu_idx], &fusion_data);
@@ -16039,6 +16050,19 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 break;
             }
 
+            if (src0->type == GGML_TYPE_NVFP4 && op == GGML_OP_MUL_MAT) {
+                const ggml_glu_op gop = ggml_get_glu_op(glu);
+                const bool oai_ok = (gop != GGML_GLU_OP_SWIGLU_OAI) ||
+                    (ggml_get_op_params_f32(glu, 2) == 1.702f && ggml_get_op_params_f32(glu, 3) == 7.0f);
+                if (oai_ok && ggml_cuda_nvfp4_dense_t1_glu_try(*cuda_ctx, src0, gate_n->src[0], src1, glu,
+                        nullptr, nullptr, up_bias_tensor, gate_bias_tensor, gop, ggml_get_op_params_f32(glu, 3))) {
+                    cuda_ctx->fusion_stats.mul_mat_glu++;
+                    fused_mul_mat_vec = true;
+                    fused_node_count  = 5;
+                    break;
+                }
+            }
+
             if (ggml_cuda_should_fuse_mul_mat_vec_q(up_n)) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate      = gate_n->src[0];
@@ -16080,6 +16104,19 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 fused_mul_mat_vec = true;
                 fused_node_count  = 3;
                 break;
+            }
+
+            if (src0->type == GGML_TYPE_NVFP4 && op == GGML_OP_MUL_MAT) {
+                const ggml_glu_op gop = ggml_get_glu_op(glu);
+                const bool oai_ok = (gop != GGML_GLU_OP_SWIGLU_OAI) ||
+                    (ggml_get_op_params_f32(glu, 2) == 1.702f && ggml_get_op_params_f32(glu, 3) == 7.0f);
+                if (oai_ok && ggml_cuda_nvfp4_dense_t1_glu_try(*cuda_ctx, src0, gate->src[0], src1, glu,
+                        nullptr, nullptr, nullptr, nullptr, gop, ggml_get_op_params_f32(glu, 3))) {
+                    cuda_ctx->fusion_stats.mul_mat_glu++;
+                    fused_mul_mat_vec = true;
+                    fused_node_count  = 3;
+                    break;
+                }
             }
 
             if (ggml_cuda_should_fuse_mul_mat_vec_q(up, true)) {
@@ -16237,14 +16274,20 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 return 1;
             }
 
+            if (op == GGML_OP_MUL_MAT && src0->type == GGML_TYPE_NVFP4 && src1->type == GGML_TYPE_F32 && mm_node->type == GGML_TYPE_F32 &&
+                    ggml_get_op_params_i32(mm_node, 1) == GGML_HINT_NONE &&
+                    (src1->ne[1] == 1 || (!with_bias && ggml_prec_get_src(mm_node, 1) != GGML_PREC_F32)) &&
+                    bias != mm_node &&
+                    ggml_cuda_nvfp4_dense_hmma_try(*cuda_ctx, src0, src1, out_node, scale, bias)) {
+                if (bias != nullptr) {
+                    cuda_ctx->fusion_stats.mul_mat_bias++;
+                }
+                return n_ops - 1;
+            }
+
             if (!with_bias && src0->type == GGML_TYPE_NVFP4 && src1->type == GGML_TYPE_F32 && mm_node->type == GGML_TYPE_F32) {
                 const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
                 const bool is_id = op == GGML_OP_MUL_MAT_ID;
-                if (!is_id && ggml_get_op_params_i32(mm_node, 1) == GGML_HINT_NONE &&
-                        (src1->ne[1] == 1 || ggml_prec_get_src(mm_node, 1) != GGML_PREC_F32) &&
-                        ggml_cuda_nvfp4_dense_hmma_try(*cuda_ctx, src0, src1, out_node, scale)) {
-                    return n_ops - 1;
-                }
                 const int64_t ncols = is_id ? src1->ne[2] : src1->ne[1];
                 const bool use_mmvq = is_id ? ncols <= get_mmvq_mmid_max_batch(src0->type, cc) :
                                             ggml_cuda_should_use_mmvq(src0->type, cc, ncols);
@@ -16329,6 +16372,15 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         if (ggml_cuda_should_fuse_mul_mat_vec_f(mm_node)) {
             cuda_ctx->fusion_stats.mul_mat_bias++;
             ggml_cuda_mul_mat_vec_f(*cuda_ctx, src0, src1, ids, bias_node, &fusion_data);
+            fused_mul_mat_vec = true;
+            fused_node_count  = 2;
+            break;
+        }
+
+        if (op == GGML_OP_MUL_MAT && src0->type == GGML_TYPE_NVFP4 && bias_tensor != mm_node &&
+                ggml_get_op_params_i32(mm_node, 1) == GGML_HINT_NONE &&
+                ggml_cuda_nvfp4_dense_hmma_try(*cuda_ctx, src0, src1, bias_node, nullptr, bias_tensor)) {
+            cuda_ctx->fusion_stats.mul_mat_bias++;
             fused_mul_mat_vec = true;
             fused_node_count  = 2;
             break;

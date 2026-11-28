@@ -15,9 +15,19 @@ bool ggml_cuda_nvfp4_dense_hmma_enabled();
 bool ggml_cuda_nvfp4_dense_hmma_can_run(
         const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, int cc);
 
-// Try executing dense MUL_MAT (optionally with fused scalar F32 tensor scale) on Ampere sm_80/sm_86.
+// Try executing dense MUL_MAT (optionally with fused scalar F32 tensor scale, and optional T=1 F32 bias) on Ampere sm_80/sm_86.
 // Returns true if executed, false to fall back to standard MMVQ/MMQ/cuBLAS path.
 bool ggml_cuda_nvfp4_dense_hmma_try(
         ggml_backend_cuda_context & ctx,
         const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
-        const ggml_tensor * scale = nullptr);
+        const ggml_tensor * scale = nullptr,
+        const ggml_tensor * bias  = nullptr);
+
+// Try executing fused T=1 dense NVFP4 up[+scale][+bias] + gate[+scale][+bias] + GLU in a single launch.
+bool ggml_cuda_nvfp4_dense_t1_glu_try(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * w_up, const ggml_tensor * w_gate,
+        const ggml_tensor * src1, ggml_tensor * dst,
+        const ggml_tensor * s_up, const ggml_tensor * s_gate,
+        const ggml_tensor * b_up, const ggml_tensor * b_gate,
+        ggml_glu_op glu_op, float glu_limit);
