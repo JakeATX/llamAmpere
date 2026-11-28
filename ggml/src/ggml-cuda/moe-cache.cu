@@ -1851,9 +1851,30 @@ static bool moe_cache_type_supported(ggml_type type) {
         case GGML_TYPE_AIT2_U2:
         case GGML_TYPE_AIT3_U2:
         case GGML_TYPE_AIT4_U2:
-        case GGML_TYPE_AIF25_V3:
-        case GGML_TYPE_AIF25_V3_128:
             return getenv("GGML_MOE_CACHE_AI") == nullptr || atoi(getenv("GGML_MOE_CACHE_AI")) != 0;
+        case GGML_TYPE_AIF25_V3:
+        case GGML_TYPE_AIF25_V3_128: {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+            return false;
+#else
+            if (getenv("GGML_MOE_CACHE_AI") != nullptr && atoi(getenv("GGML_MOE_CACHE_AI")) == 0) {
+                return false;
+            }
+            if (getenv("GGML_MOE_CACHE_AIF25") != nullptr && atoi(getenv("GGML_MOE_CACHE_AIF25")) == 0) {
+                return false;
+            }
+            if (getenv("GGML_CUDA_AIF25_V3") != nullptr && atoi(getenv("GGML_CUDA_AIF25_V3")) == 0) {
+                return false;
+            }
+            const auto & info = ggml_cuda_info();
+            for (int d = 0; d < info.device_count; ++d) {
+                if (GGML_CUDA_CC_IS_NVIDIA(info.devices[d].cc) && info.devices[d].cc >= GGML_CUDA_CC_AMPERE) {
+                    return true;
+                }
+            }
+            return false;
+#endif
+        }
         default:
             return false;
     }
@@ -4391,6 +4412,17 @@ static void * moe_cache_begin(
         const int span = ggml_aif25_v3_span((ggml_type) wtype);
         if (span == 0 || n_in < span || (n_in % span) != 0 || (n_out % AIF25_V3_SLAB_ROWS) != 0 ||
             (((uintptr_t) host_base) & 15u) != 0u) {
+            return nullptr;
+        }
+        bool all_ampere = !session->devices.empty();
+        for (const auto & dev : session->devices) {
+            const int cc = ggml_cuda_info().devices[dev->logical].cc;
+            if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_AMPERE) {
+                all_ampere = false;
+                break;
+            }
+        }
+        if (!all_ampere) {
             return nullptr;
         }
     }
@@ -12536,14 +12568,17 @@ static char * moe_quantize_act(ggml_backend_cuda_context & ctx, const ggml_tenso
         GGML_ASSERT(!bank && ggml_is_contiguous(a));
         const int64_t rows = a->ne[1] * a->ne[2];
         const size_t aif_bytes = ggml_cuda_moe_aif25_v3_act_bytes(rows, a->ne[0]);
+        // Distinct negative tag encoding weight type (256-WHT vs 128-WHT) + K so AIF25_V3 (155),
+        // AIF25_V3_128 (156), AI4 (-K), and Q8_1 (+K_pad) can never share an incompatible q8_cache entry.
+        const int64_t cache_tag = -((int64_t) type << 32) - a->ne[0];
         if (share && moe_q8_share_mode() && a->type == GGML_TYPE_F32 && a->ne[3] == 1 &&
                 ggml_cuda_q8_cacheable(ctx, aif_bytes)) {
-            char * hit = ggml_cuda_q8_cache_lookup(ctx, a, type, aif_bytes, -a->ne[0]);
+            char * hit = ggml_cuda_q8_cache_lookup(ctx, a, type, aif_bytes, cache_tag);
             if (hit) {
                 g_st_q8hit.fetch_add(1, std::memory_order_relaxed);
                 return hit;
             }
-            char * buf = ggml_cuda_q8_cache_claim(ctx, a, type, aif_bytes, -a->ne[0]);
+            char * buf = ggml_cuda_q8_cache_claim(ctx, a, type, aif_bytes, cache_tag);
             g_st_q8claim.fetch_add(1, std::memory_order_relaxed);
             ggml_cuda_moe_aif25_v3_quantize(type, (const float *) a->data, rows, a->ne[0], buf, ctx.stream());
             return buf;
@@ -13416,6 +13451,31 @@ static __global__ void moe_ai_swiglu(const float * gate, const float * up, float
     }
 }
 
+// Guarded SwiGLU for CPU-split / tail-skipped layers: skips routes where either projection was skipped in both passes
+// (so unwritten pool memory in gate_out/up_out is never read and host-computed dst routes are never clobbered).
+static __global__ void moe_ai_swiglu_filtered(
+        const float * gate, const float * up, float * dst, int64_t n, int64_t n_out,
+        const int32_t * ids, int64_t n_ids, int64_t ids_stride, int n_exp,
+        const uint8_t * up_hot, const uint8_t * gate_hot,
+        const uint8_t * skip_up, const uint8_t * skip_gate) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) {
+        return;
+    }
+    const int64_t route = i / n_out;
+    const int64_t ss    = route % n_ids;
+    const int64_t tt    = route / n_ids;
+    const int32_t exp   = ids[tt * ids_stride + ss];
+    if (exp >= 0 && exp < n_exp) {
+        const bool up_skipped   = (up_hot[exp] == 0) && (skip_up[exp] != 0);
+        const bool gate_skipped = (gate_hot[exp] == 0) && (skip_gate[exp] != 0);
+        if (up_skipped || gate_skipped) {
+            return;
+        }
+    }
+    dst[i] = ggml_cuda_op_silu_single(gate[i]) * up[i];
+}
+
 // fork: one activation quantization and one MMV retain both exact expert projections.
 bool ggml_cuda_moe_cache_device_fused_compute(ggml_backend_cuda_context & ctx,
         ggml_tensor * up, ggml_tensor * gate, ggml_tensor * glu) {
@@ -13432,7 +13492,8 @@ bool ggml_cuda_moe_cache_device_fused_compute(ggml_backend_cuda_context & ctx,
             up->src[0]->type != gate->src[0]->type || up->src[1] != gate->src[1] || up->src[2] != gate->src[2] ||
             !ggml_are_same_shape(up, gate) || !ggml_are_same_shape(up, glu) ||
             glu->type != GGML_TYPE_F32 || !ggml_is_contiguous(glu) ||
-            (ggml_ai4_is_unit(up->src[0]->type) && (!hitg || !moe_ai_pair_enabled()))) {
+            (ggml_ai4_is_unit(up->src[0]->type) && (!hitg || !moe_ai_pair_enabled())) ||
+            (ggml_is_aif25_v3(up->src[0]->type) && !legacy_fused && !moe_ai_pair_enabled())) {
         return false;
     }
     const bool ai = ggml_ai4_is_unit(up->src[0]->type);
@@ -13519,8 +13580,16 @@ bool ggml_cuda_moe_cache_device_fused_compute(ggml_backend_cuda_context & ctx,
                             tail ? g_tail_mask + (size_t) gate_table.mj_kind * g_hf_experts : gate_table.hot;
                     pair(up_eff, gate_eff, skip_up, skip_gate, 0, up_table.hot, gate_table.hot);
                     if (!fglu) {
-                        moe_ai_swiglu<<<(n + 255)/256, 256, 0, ctx.stream()>>>(gate_out.get(), up_out.get(),
-                                (float *) glu->data, n);
+                        if (cs || tail) {
+                            moe_ai_swiglu_filtered<<<(n + 255)/256, 256, 0, ctx.stream()>>>(
+                                    gate_out.get(), up_out.get(), (float *) glu->data, n, glu->ne[0],
+                                    (const int32_t *) ids->data, ids->ne[0], ids_stride,
+                                    (int) up_table.desc.n_expert, up_table.hot, gate_table.hot,
+                                    skip_up, skip_gate);
+                        } else {
+                            moe_ai_swiglu<<<(n + 255)/256, 256, 0, ctx.stream()>>>(gate_out.get(), up_out.get(),
+                                    (float *) glu->data, n);
+                        }
                     }
                     CUDA_CHECK(cudaGetLastError());
                     if (tail) {

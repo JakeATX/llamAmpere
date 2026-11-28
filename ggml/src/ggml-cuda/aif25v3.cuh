@@ -47,6 +47,7 @@ extern "C" {
 GGML_BACKEND_API uint64_t ggml_cuda_aif25_v3_fire_count(int which);
 GGML_BACKEND_API void     ggml_cuda_aif25_v3_reset_fire_count(void);
 GGML_BACKEND_API void *   ggml_cuda_aif25_v3_backend_stream(ggml_backend_t backend);
+GGML_BACKEND_API bool     ggml_cuda_moe_aif25_v3_selftest(int device);
 #ifdef __cplusplus
 }
 #endif
