@@ -799,8 +799,9 @@ struct llama_moe_cache::impl {
             round_on = round_mode == 2;                 // fork (INKMISS): the old CPU-computed design
             stage_on = round_mode != 0 && round_mode != 2; // 1 (any other non-zero value too)
             if (tsplit && stage_on) {
-                // [INKTSPLIT] R14: round admission is forced off under tensor split, so its staging slots would be dead VRAM
-                LLAMA_LOG_INFO("%s: [INKTSPLIT] LLAMA_MOE_CACHE_ROUND=%d ignored under tensor split: no staging slots\n", __func__, round_mode);
+                // [INKTSPLIT] R14: staged admission (stage_on, separate from the mode-2 CPU round) is untested under tensor split
+                // (banks cut per card, one host slot table): disabled there until a gate covers it
+                LLAMA_LOG_INFO("%s: [INKTSPLIT] LLAMA_MOE_CACHE_ROUND=%d staged admission disabled under tensor split (untested)\n", __func__, round_mode);
                 stage_on = false;
             }
             const char * d = getenv("LLAMA_MOE_CACHE_DET");
