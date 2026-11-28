@@ -1941,14 +1941,16 @@ static __global__ void flash_attn_combine_results(
 
     __syncthreads();
 
-    float kqmax = meta[0].x;
-    for (int l = 1; l < parallel_blocks; ++l) {
-        kqmax = max(kqmax, meta[l].x);
-    }
+    float kqmax;
     if constexpr (bounded) { // [FA-BMERGE] the max over the blocks that saw a key (an empty block's max is a sentinel)
         kqmax = -INFINITY;
         for (int l = 0; l < parallel_blocks; ++l) {
             kqmax = meta[l].y == 0.0f ? kqmax : max(kqmax, meta[l].x);
+        }
+    } else {
+        kqmax = meta[0].x;
+        for (int l = 1; l < parallel_blocks; ++l) {
+            kqmax = max(kqmax, meta[l].x);
         }
     }
 
@@ -1976,8 +1978,8 @@ static __global__ void flash_attn_combine_results(
     }
 
     if constexpr (bounded) {
-        if (!(VKQ_denominator > 0.0f)) {
-            VKQ_numerator   = 0.0f; // [FA-BMERGE] no visible key: output 0 (after the LSE, which stays -inf)
+        if (VKQ_denominator == 0.0f) {
+            VKQ_numerator   = 0.0f; // [FA-BMERGE] no visible key: output 0 (after the LSE, which stays -inf; preserve NaN)
             VKQ_denominator = 1.0f;
         }
     }
@@ -1999,8 +2001,16 @@ inline thread_local const int * ggml_cuda_fattn_sj_live_tiles = nullptr;
 #ifndef GGML_CUDA_FA_BMERGE_HELPER
 #define GGML_CUDA_FA_BMERGE_HELPER
 // [FA-BMERGE] GGML_CUDA_FA_BOUNDED_MERGE=1 (default off): the parallel-block combine takes its bounded build
-static inline bool ggml_cuda_fa_bounded_merge() {
-    static const bool on = [] { const char * e = getenv("GGML_CUDA_FA_BOUNDED_MERGE"); return e && atoi(e) != 0; }();
+inline bool ggml_cuda_fa_bounded_merge_init() {
+    const char * e = getenv("GGML_CUDA_FA_BOUNDED_MERGE");
+    const bool v = e && atoi(e) != 0;
+    if (v) {
+        GGML_LOG_INFO("GGML_CUDA_FA_BOUNDED_MERGE=1: bounded parallel-block FA combine engaged\n");
+    }
+    return v;
+}
+inline bool ggml_cuda_fa_bounded_merge() {
+    static const bool on = ggml_cuda_fa_bounded_merge_init();
     return on;
 }
 #endif
