@@ -10146,11 +10146,23 @@ private:
             llama_set_ubatch_rows_callback(ctx_tgt, &ubatch_handoff::cb, &handoff);
         }
 
-        // LLAMA_SERVER_PREFILL_CANCEL: a prompt-only view (no handoff) may stop between ubatches once every request
-        // in it was cancelled
+        // LLAMA_SERVER_PREFILL_CANCEL: a prompt-only remaining batch (no handoff) may stop between ubatches once every
+        // remaining request in it was cancelled
         prefill_cancel_ids.clear();
+        struct prefill_cancel_guard {
+            llama_context * ctx = nullptr;
+            std::vector<int> * ids = nullptr;
+            ~prefill_cancel_guard() {
+                if (ctx) {
+                    llama_set_ubatch_abort_callback(ctx, nullptr, nullptr);
+                }
+                if (ids) {
+                    ids->clear();
+                }
+            }
+        } cancel_guard;
         if (server_prefill_cancel() && !handoff_on && batch.view.size() > 0) {
-            for (int32_t i = off; i < off + batch.view.size(); ++i) {
+            for (int32_t i = off; i < batch.size(); ++i) {
                 const auto & t = batch.tokens[i];
                 if (!t.is_prompt || t.id_slot < 0 || t.id_slot >= (int32_t) slots.size() || !slots[t.id_slot].task) {
                     prefill_cancel_ids.clear();
@@ -10163,6 +10175,8 @@ private:
             }
             if (!prefill_cancel_ids.empty()) {
                 llama_set_ubatch_abort_callback(ctx_tgt, &server_context_impl::prefill_cancel_cb, this);
+                cancel_guard.ctx = ctx_tgt;
+                cancel_guard.ids = &prefill_cancel_ids;
             }
         }
 
@@ -10246,6 +10260,7 @@ private:
         }
         if (!prefill_cancel_ids.empty()) {
             llama_set_ubatch_abort_callback(ctx_tgt, nullptr, nullptr);
+            cancel_guard.ctx = nullptr;
             if (ret == 2) {
                 // stopped between ubatches: the memory holds part of the view, so the slots drop their prompt
                 for (auto & slot : slots) {
@@ -10253,6 +10268,7 @@ private:
                         SLT_INF(slot, "prompt read stopped between ubatches: the request was cancelled, n_tokens = %d\n", slot.prompt.n_tokens());
                         slot.release();
                         slot.prompt_clear();
+                        slot.i_batch = -1;
                     }
                 }
                 prefill_cancel_ids.clear();

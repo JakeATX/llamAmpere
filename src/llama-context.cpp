@@ -9641,6 +9641,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         const bool ubatch_abort = b1_mode == 0 && ubatch_abort_cb && n_tokens_prev > 0 &&
                 ubatch_abort_cb(ubatch_abort_cb_user);
         if (ubatch_abort) {
+            // earlier ubatches may still be running asynchronously on the backend stream
+            synchronize();
             status = GGML_STATUS_ABORTED;
         }
         const auto * res = ubatch_abort ? nullptr :
