@@ -24,7 +24,7 @@
 #include <memory>
 
 struct llama_moe_nvme_stripe_stats {
-    uint64_t bytes0         = 0; // bytes read from the model file by striped requests (fallback bytes included)
+    uint64_t bytes0         = 0; // bytes read from the model file (fallback bytes included)
     uint64_t bytes1         = 0; // bytes read from the copy and returned
     uint64_t requests       = 0; // requests that read from the copy
     uint64_t fallbacks      = 0; // stripes of the copy that failed and were read from the model file
