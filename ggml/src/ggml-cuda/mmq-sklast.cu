@@ -1,7 +1,12 @@
 #include "mmq-sklast.cuh"
 #include "mmq.cuh"
 
+#include <atomic>
 #include <cstdlib>
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+
+static std::atomic<bool> g_sklast_logged{false};
 
 static bool sklast_enabled() {
     static const bool v = [] { const char * e = getenv("GGML_CUDA_MMQ_SK_LASTCTA"); return e && atoi(e) != 0; }();
@@ -248,6 +253,12 @@ static bool sklast_launch(ggml_backend_cuda_context & ctx, const mmq_args & args
     ggml_cuda_pool_alloc<unsigned int> counters(pool, ntiles_dst);
     CUDA_CHECK(cudaMemsetAsync(counters.ptr, 0, size_t(ntiles_dst)*sizeof(unsigned int), stream));
 
+    if (!g_sklast_logged.exchange(true, std::memory_order_relaxed)) {
+        GGML_LOG_INFO("%s: GGML_CUDA_MMQ_SK_LASTCTA ENGAGED (m=%lld n=%lld k=%lld J=%d nblocks=%d ntiles=%d)\n",
+                      __func__, (long long) args.nrows_x, (long long) args.ncols_dst, (long long) args.ncols_x,
+                      J, nblocks, ntiles_dst);
+    }
+
     mul_mat_q_sklast<type, J, fallback><<<dim3(nblocks, 1, 1), dim3(warp_size, nwarps, 1), nbytes_shared, stream>>>
         (args.x, args.y, args.dst, tmp_fixup.ptr, counters.ptr, blocks_per_ne00_fd, args.nrows_x, args.ncols_dst,
          args.stride_row_x, args.ncols_y, args.nrows_dst, init_fastdiv_values(args.ntj));
@@ -265,7 +276,10 @@ static bool sklast_switch_J(ggml_backend_cuda_context & ctx, const mmq_args & ar
     }
 }
 
+#endif // !GGML_USE_HIP && !GGML_USE_MUSA
+
 bool ggml_cuda_mmq_sklast(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     if (!sklast_enabled() || args.type_x != GGML_TYPE_Q8_0 || args.ids_dst || args.tile_spec || args.y_scale ||
             args.fusion.gate || args.fusion.x_scale || args.fusion.x_bias || args.fusion.shared_up ||
             args.nchannels_y != 1 || args.nsamples_y != 1 || args.nchannels_x != 1 || args.nsamples_x != 1) {
@@ -277,4 +291,8 @@ bool ggml_cuda_mmq_sklast(ggml_backend_cuda_context & ctx, const mmq_args & args
     }
     return ggml_cuda_mmq_needs_fallback(args.nrows_x) ? sklast_switch_J<true>(ctx, args, stream)
                                                       : sklast_switch_J<false>(ctx, args, stream);
+#else
+    GGML_UNUSED_VARS(ctx, args, stream);
+    return false;
+#endif
 }

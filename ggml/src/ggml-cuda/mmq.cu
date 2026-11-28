@@ -498,9 +498,6 @@ static void ggml_cuda_mul_mat_q_impl(
             ggml_cuda_prefill_mmq_take(ctx, src1, ne11, ne10, ne10_padded, (int) mmq_get_q8_1_ds_layout(src0->type),
                                        use_mmq_prefill, prequantized);
         }
-        // fork PFG-4 (GGML_CUDA_MMQ_Q8PF=1, default off): dense Q8_0 prompt GEMM (mmq-q8pf.cu) on the default q8_1 activation
-        const bool use_q8pf = !use_mmq_prefill && !convrot && !use_native_fp4 && !paired_src0 && !gate &&
-                              ggml_cuda_should_use_mmq_q8pf(args);
         if (prequantized == nullptr) {
             src1_q8_1.alloc(nbytes_src1_q8_1);
         }
@@ -539,6 +536,9 @@ static void ggml_cuda_mul_mat_q_impl(
             CUDA_CHECK(cudaGetLastError());
         }
 
+        // fork PFG-4 (GGML_CUDA_MMQ_Q8PF=1, default off): dense Q8_0 prompt GEMM (mmq-q8pf.cu) on the default q8_1 activation
+        const bool use_q8pf = !use_mmq_prefill && !convrot && !use_native_fp4 && !paired_src0 && !gate &&
+                              ggml_cuda_should_use_mmq_q8pf(args);
         if (use_mmq_prefill) {
             ggml_cuda_mul_mat_q_prefill(args, stream);
             ctx.fusion_stats.mmq_prefill++;
