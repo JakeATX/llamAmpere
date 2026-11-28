@@ -5578,7 +5578,7 @@ private:
         slot.n_predict_max = task.params.n_predict != -1 ? task.params.n_predict : params_base.n_predict;
         slot.answer_reserve = -1;
         slot.think_tracker.reset(slot.smpl
-                ? common_reasoning_tracker_init(model_tgt, task.params.sampling, server_think_loop_close() > 0 || server_think_loop_period() > 0)
+                ? common_reasoning_tracker_init(model_tgt, task.params.sampling, server_think_loop_period() > 0)
                 : nullptr);
 
         slot.sj_kvarn_accepted_end = -1;
@@ -5724,7 +5724,10 @@ private:
                                 period, result.tok, (int) slot.stats.n_gen);
                         slot.stats.think_loop_closed = true;
                         slot.stats.think_loop_period = period;
-                        slot.loop_guard = {};
+                        if (period >= 2) {
+                            // period-guard close only: the default CLOSE (period 1) path keeps its loop_guard state
+                            slot.loop_guard = {};
+                        }
                     }
                     slot.think_tracker.reset(tracker);
                     slot.think_loop_reset();
