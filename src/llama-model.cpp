@@ -563,8 +563,12 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     };
 
     auto get_tensor_config = [&]() -> tensor_config {
-        if (ud->model->arch == LLM_ARCH_HRM_TEXT || ud->model->arch == LLM_ARCH_METIS16) {
-            // aliased cache slots cannot satisfy the meta-split invariants, so replicate all tensors
+        if (ud->model->arch == LLM_ARCH_HRM_TEXT || ud->model->arch == LLM_ARCH_METIS16 ||
+                (ud->model->arch == LLM_ARCH_DFLASH &&
+                 (hparams.dflash_uses_generic_graph() || hparams.dspark_markov_rank > 0))) {
+            // aliased cache slots, DSpine lattice/top-k draft ops, and DSpark attn_k_ctx/attn_v_ctx
+            // (unmatched by pattern_kv_weight -> SET_ROWS mismatch against split cache_k/v) plus
+            // Markov argmax/top-k cannot satisfy meta-split invariants, so replicate all tensors
             return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, tensor, 0, 0};
         }
         if (is_dsv4) {

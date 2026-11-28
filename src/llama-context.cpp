@@ -753,6 +753,53 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                 embd_dev_ctx, embd_dev_buf);
     }
 
+    // DFlash/DSpine drafters routed to graph<false> that borrow a Meta-split (-sm tensor) target output head
+    // cannot run per-row top-k or get_rows on an AXIS_1-split head; materialize a mirrored copy on the drafter's
+    // output device. DSpark (graph_inkling2), Mistral-Large-4, and DSV4 do not read cparams.output_dev.
+    if (model.arch == LLM_ARCH_DFLASH && model.output == nullptr && model.hparams.dflash_uses_generic_graph() && cparams.ctx_other != nullptr) {
+        const llama_model * model_other = llama_get_model(cparams.ctx_other);
+        const ggml_tensor * src = model_other != nullptr ? model_other->output : nullptr;
+        ggml_backend_buffer_type_t src_buft = (src != nullptr && src->buffer != nullptr) ? ggml_backend_buffer_get_type(src->buffer) : nullptr;
+        ggml_backend_dev_t src_dev = src_buft != nullptr ? ggml_backend_buft_get_device(src_buft) : nullptr;
+        if (src_dev != nullptr && ggml_backend_dev_type(src_dev) == GGML_BACKEND_DEVICE_TYPE_META) {
+            output_dev_ctx.reset();
+            output_dev_buf.reset();
+            ggml_backend_dev_t dst_dev = model.dev_output();
+            ggml_backend_buffer_type_t dst_buft = dst_dev != nullptr ? ggml_backend_dev_buffer_type(dst_dev) : ggml_backend_cpu_buffer_type();
+            ggml_init_params ip = { /*.mem_size =*/ 2 * ggml_tensor_overhead(), /*.mem_buffer =*/ nullptr, /*.no_alloc =*/ true };
+            output_dev_ctx.reset(ggml_init(ip));
+            if (!output_dev_ctx) {
+                throw std::runtime_error("failed to create context for mirrored draft output head");
+            }
+            ggml_tensor * dst = ggml_dup_tensor(output_dev_ctx.get(), src);
+            ggml_set_name(dst, "output.weight.draft_mirrored");
+            if (model.no_alloc() || model_other->no_alloc()) {
+                output_dev_buf.reset(ggml_backend_buft_alloc_buffer(dst_buft, /*size =*/ 0));
+                if (!output_dev_buf) {
+                    throw std::runtime_error("failed to allocate placeholder buffer for mirrored draft output head");
+                }
+                dst->buffer = output_dev_buf.get();
+            } else {
+                output_dev_buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(output_dev_ctx.get(), dst_buft));
+                if (!output_dev_buf) {
+                    throw std::runtime_error(format("failed to allocate mirrored draft output head (%.1f MiB on %s)",
+                            ggml_nbytes(src) / 1048576.0, ggml_backend_buft_name(dst_buft)));
+                }
+                ggml_backend_buffer_set_usage(output_dev_buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+                std::vector<uint8_t> raw(ggml_nbytes(src));
+                ggml_backend_tensor_get(src, raw.data(), 0, raw.size());
+                ggml_backend_tensor_set(dst, raw.data(), 0, raw.size());
+                static std::atomic<bool> logged_output_dev{false};
+                if (!logged_output_dev.exchange(true, std::memory_order_relaxed)) {
+                    LLAMA_LOG_WARN("%s: mirrored Meta-split target output head (%s %lldx%lld, %.1f MiB) onto %s for %s drafter\n",
+                            __func__, ggml_type_name(src->type), (long long) src->ne[0], (long long) src->ne[1],
+                            ggml_nbytes(src) / 1048576.0, ggml_backend_buft_name(dst_buft), model.arch_name().c_str());
+                }
+            }
+            cparams.output_dev = dst;
+        }
+    }
+
     if (cparams.rope_scaling_type == LLAMA_ROPE_SCALING_TYPE_UNSPECIFIED) {
         cparams.rope_scaling_type = hparams.rope_scaling_type_train;
     }
@@ -777,11 +824,11 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
             path = nullptr;
         }
         if (path != nullptr && path[0] != '\0') {
-            if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+            if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && (cparams.output_dev == nullptr || model.dspine_codebook == nullptr)) {
                 // the head is sharded across the Meta device and backend sampling is unavailable there:
                 // the draft scores the full head, so the map tensor is not created (see draft_vocab_direct)
                 LLAMA_LOG_WARN("%s: --spec-draft-vocab-map is not used with SPLIT_MODE_TENSOR, the draft scores the full head\n", __func__);
-            } else {
+            } else if (!(cparams.output_dev != nullptr && model.no_alloc())) {
                 init_draft_vocab(path, params.draft_vocab_hot);
             }
         }
@@ -2352,7 +2399,7 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot) {
     if ((head == nullptr || head->buffer == nullptr) && model.arch == LLM_ARCH_DFLASH && cparams.ctx_other != nullptr) {
         const llama_model * model_other = llama_get_model(cparams.ctx_other);
         if (model_other != nullptr) {
-            head = model_other->output;
+            head = cparams.output_dev ? cparams.output_dev : model_other->output;
             head_model = model_other;
             if (head == nullptr && model_other->output_tier[0] != nullptr) {
                 tiered = model_other;
@@ -2452,6 +2499,7 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot) {
         // (rebuilt by llama_draft_compact_build), no AI+ slab layouts
         if (n_sel >= head->ne[1] || !ggml_is_contiguous(head) || ggml_get_type_traits(head->type)->to_float == nullptr ||
                 head_model->hadamard_rotations.count(head) || head_model->hadamard_inverses.count(head) ||
+                (cparams.output_dev != nullptr && (head_model->hadamard_rotations.count(head_model->output) || head_model->hadamard_inverses.count(head_model->output))) ||
                 ggml_exl3_bits(head->type) != 0 || ggml_ai4_rate(head->type) != 0 || ggml_ait_rate(head->type) != 0 ||
                 (!ggml_backend_buft_is_host(hb) && (hd == nullptr || ggml_backend_dev_buffer_type(hd) != hb))) {
             LLAMA_LOG_WARN("%s: DSpine draft vocabulary shortlist not applied (head %s %s), the lattice scores the full head\n",
@@ -14068,6 +14116,14 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
             !(ink_headloan && ink_headloan->is_lent())) {
         ggml_backend_buffer_type_t dbuft = ggml_backend_dev_buffer_type(model.dev_output());
         ret[dbuft].model += ink_headloan ? ink_headloan->bytes() : ggml_backend_buft_get_alloc_size(dbuft, model.output);
+    }
+    // Mirrored copy of a Meta-split target output head for DSpine / plain DFlash drafters:
+    // count its real per-card bytes in both the no_alloc fit dry run (0-byte placeholder buffer)
+    // and live contexts so --fit (-c 0) subtracts it before sizing context against the VRAM cap.
+    if (cparams.output_dev != nullptr && output_dev_buf != nullptr) {
+        ggml_backend_buffer_type_t dbuft = ggml_backend_buffer_get_type(output_dev_buf.get());
+        const size_t live_bytes = ggml_backend_buffer_get_size(output_dev_buf.get());
+        ret[dbuft].model += live_bytes > 0 ? live_bytes : ggml_backend_buft_get_alloc_size(dbuft, cparams.output_dev);
     }
     // [FOLDAHEAD] LLAMA_GDN_FOLD_AHEAD=1: the fold graph's buffer (live size once allocated, else the worst case) plus a
     // fixed allowance for the extra backend instance (its stream and pool scratch; 32 MiB, an ESTIMATE: the gate's

@@ -1209,6 +1209,9 @@ private:
     // HOSTOVL LLAMA_DSPARK_EMBD_DEV: the device copy of the target's token embeddings (cparams.tok_embd_dev)
     ggml_context_ptr        embd_dev_ctx;
     ggml_backend_buffer_ptr embd_dev_buf;
+    // Mirrored copy of ctx_other's Meta-split output head (cparams.output_dev) for DFlash/DSpine under -sm tensor.
+    ggml_context_ptr        output_dev_ctx;
+    ggml_backend_buffer_ptr output_dev_buf;
 
     // TREE1SEQ: dedicated lightweight scheduler for recurrent commit replay (declared after backends
     // so it is destroyed first; lazily created on first commit so off/chain runs allocate 0 bytes)

@@ -2083,6 +2083,22 @@ void ggml_backend_meta_buffer_set_usage(ggml_backend_buffer_t buffer, enum ggml_
     }
 }
 
+bool ggml_backend_meta_get_tensor_split_state(
+        const struct ggml_tensor * tensor,
+        struct ggml_backend_meta_split_state * out_state,
+        size_t * out_n_devs) {
+    if (tensor == nullptr || tensor->buffer == nullptr || !ggml_backend_buffer_is_meta(tensor->buffer)) {
+        return false;
+    }
+    if (out_state != nullptr) {
+        *out_state = ggml_backend_meta_get_split_state(tensor, /*assume_sync =*/ false);
+    }
+    if (out_n_devs != nullptr) {
+        *out_n_devs = ggml_backend_meta_buffer_n_bufs(tensor->buffer);
+    }
+    return true;
+}
+
 static ggml_backend_buffer_t ggml_backend_meta_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
     const size_t n_simple_bufts = ggml_backend_meta_buft_n_bufts(buft);
 
@@ -2201,6 +2217,7 @@ struct ggml_backend_meta_context {
     size_t                      max_tmp_size  = 0;
     size_t                      max_subgraphs = 0;
     size_t                      n_subgraphs   = 0;
+    size_t                      graph_cache_min_sent = 0;
     uint64_t                    uid           = 0;
 
     void *                               comm_ctx       = nullptr;
@@ -2628,6 +2645,29 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
 
         backend_ctx->uid         = cgraph->uid;
         backend_ctx->n_subgraphs = n_subgraphs;
+
+        if (n_subgraphs > 1) {
+            // Under -sm tensor each token executes ~n_subgraphs subgraphs per GPU across decode/verify
+            // shapes (27B has 226 distinct graphs vs the default 64). Raise the CUDA graph cache floor
+            // automatically so all per-token subgraphs fit (explicit GGML_CUDA_GRAPH_MAX still overrides).
+            const size_t want_graphs = std::min<size_t>(2048, std::max<size_t>(1024, 4 * n_subgraphs));
+            if (want_graphs > backend_ctx->graph_cache_min_sent) {
+                typedef void (*set_graph_cache_min_t)(ggml_backend_t, size_t);
+                for (size_t j = 0; j < n_backends; j++) {
+                    ggml_backend_t simple_be = backend_ctx->backend_configs[j].backend;
+                    ggml_backend_dev_t simple_dev = ggml_backend_get_device(simple_be);
+                    ggml_backend_reg_t simple_reg = simple_dev ? ggml_backend_dev_backend_reg(simple_dev) : nullptr;
+                    if (simple_reg != nullptr) {
+                        auto fn = (set_graph_cache_min_t) ggml_backend_reg_get_proc_address(
+                            simple_reg, "ggml_backend_cuda_set_graph_cache_min");
+                        if (fn != nullptr) {
+                            fn(simple_be, want_graphs);
+                        }
+                    }
+                }
+                backend_ctx->graph_cache_min_sent = want_graphs;
+            }
+        }
 
         if (max_tmp_size > backend_ctx->max_tmp_size) {
             for (size_t j = 0; j < n_backends; j++) {

@@ -989,6 +989,15 @@ endif()
 
 llama_build_and_test(test-gdn-conv-norm.cpp)
 set_tests_properties(test-gdn-conv-norm PROPERTIES SKIP_RETURN_CODE 77)
+
+add_executable(test-tensor-split-kld test-tensor-split-kld.cpp)
+target_link_libraries(test-tensor-split-kld PRIVATE ggml ggml-base)
+target_include_directories(test-tensor-split-kld PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+llama_test(test-tensor-split-kld LABEL "cuda")
+set_tests_properties(test-tensor-split-kld PROPERTIES SKIP_RETURN_CODE 77)
+
+llama_build(test-tensor-split-opdiff.cpp) # [TSPMAX-B2] per-op 1-card vs -sm tensor diff tool (needs -m MODEL [-f WIKI])
+target_include_directories(test-tensor-split-opdiff PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
 llama_build_and_test(test-ait-format.cpp)
 llama_build_and_test(test-ai4-u2.cpp)
 llama_build_and_test(test-ai4-turbo-ids-route.cpp)   # [TURBO-IDS] direct-ids routing math vs the ids_helper contract (CPU only)
@@ -1027,6 +1036,17 @@ if (GGML_CUDA AND NOT GGML_BACKEND_DL) # test-magic2-v2 links ggml-cuda directly
     target_link_libraries(bench-sjkvarn-verify PRIVATE ggml ggml-base ggml-cuda ggml-cpu)
     target_include_directories(bench-sjkvarn-verify PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/include)
     set_target_properties(bench-sjkvarn-verify PROPERTIES CUDA_STANDARD 17 CUDA_ARCHITECTURES 86)
+
+    add_executable(test-allreduce-graph test-allreduce-graph.cu)
+    target_link_libraries(test-allreduce-graph PRIVATE ggml ggml-base ggml-cuda)
+    target_include_directories(test-allreduce-graph PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda ${PROJECT_SOURCE_DIR}/ggml/src)
+    if (DEFINED CMAKE_CUDA_ARCHITECTURES AND NOT CMAKE_CUDA_ARCHITECTURES STREQUAL "")
+        set_target_properties(test-allreduce-graph PROPERTIES CUDA_STANDARD 17)
+    else()
+        set_target_properties(test-allreduce-graph PROPERTIES CUDA_STANDARD 17 CUDA_ARCHITECTURES 86)
+    endif()
+    llama_test(test-allreduce-graph LABEL "cuda" ARGS --replays 320)
+    set_tests_properties(test-allreduce-graph PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
 # Pure-CPU verification harness for prefill-glue numerics (zero CUDA runtime / GPU device usage)

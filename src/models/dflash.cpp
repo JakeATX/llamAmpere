@@ -1818,12 +1818,13 @@ llama_model_dflash::graph<false>::graph(const llm_graph_params & params) : llm_g
     if (output == nullptr) {
         GGML_ASSERT(cparams.ctx_other != nullptr);
         const auto * model_other = llama_get_model(cparams.ctx_other);
-        if (model_other->output == nullptr && model_other->output_tier[0] != nullptr && !model.dspine_codebook) {
+        if (cparams.output_dev == nullptr && model_other->output == nullptr && model_other->output_tier[0] != nullptr && !model.dspine_codebook) {
             head_tiers = model_other;
         } else {
-            GGML_ASSERT(model_other->output != nullptr && "DFlash decoder requires the target model's output projection");
+            GGML_ASSERT((cparams.output_dev != nullptr || model_other->output != nullptr) &&
+                    "DFlash decoder requires the target model's output projection");
         }
-        output   = model_other->output;
+        output   = cparams.output_dev ? cparams.output_dev : model_other->output;
         output_s = model_other->output_s;
     }
 
@@ -3031,6 +3032,9 @@ std::unique_ptr<llm_graph_context> llama_model_dflash::build_arch_graph(const ll
             return std::make_unique<graph<true>>(params);
         case LLM_GRAPH_TYPE_DEFAULT:
         case LLM_GRAPH_TYPE_DECODER:
+            if (hparams.dflash_uses_generic_graph()) {
+                return std::make_unique<graph<false>>(params);
+            }
             if (hparams.dspark_markov_rank > 0) {
                 return std::make_unique<graph_inkling2>(params);
             }
@@ -3040,10 +3044,8 @@ std::unique_ptr<llm_graph_context> llama_model_dflash::build_arch_graph(const ll
             if (hparams.dsv4_hc_mult > 0 && hparams.dsv4_hc_single_pass) {
                 return std::make_unique<graph_dsv41>(params);
             }
-            if (hparams.dsv4_hc_mult > 0) {
-                return std::make_unique<graph_dsv4>(params);
-            }
-            return std::make_unique<graph<false>>(params);
+            GGML_ASSERT(hparams.dsv4_hc_mult > 0);
+            return std::make_unique<graph_dsv4>(params);
         default:
             GGML_ABORT("invalid graph type");
     };
