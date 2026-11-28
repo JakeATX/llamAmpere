@@ -79,42 +79,63 @@ static constexpr uint32_t MULT   = ai4k::lay_mul<ai4k::LAY_AIT5_U>(); // 0xAA738
 
 static_assert(ai4k::u_bytes<ai4k::LAY_AIT5_U>() == UB && UB % 16 == 0, "AIT5_U unit bytes");
 
+static constexpr int SK_MAX_STREAMS = 16;
+
 struct SkWorkspace {
+    std::atomic<void *> stream_key{nullptr};
     float   * part = nullptr; // [SK_MAX_SLAB][2][8][16] = 256 KiB
     int32_t * cnt  = nullptr; // [SK_MAX_SLAB] = 1 KiB (zeroed once at alloc; reset by finishing CTA)
     std::atomic<bool> init{false};
 };
 
 static std::mutex  g_sk_mu;
-static SkWorkspace g_sk_ws[GGML_CUDA_MAX_DEVICES];
+static SkWorkspace g_sk_ws[GGML_CUDA_MAX_DEVICES][SK_MAX_STREAMS];
 
 static SkWorkspace * get_sk_workspace(int device, cudaStream_t stream) {
-    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES || stream == nullptr) {
         return nullptr;
     }
-    SkWorkspace & ws = g_sk_ws[device];
-    if (ws.init.load(std::memory_order_acquire)) {
-        return &ws;
+    void * const skey = reinterpret_cast<void *>(stream);
+    for (int i = 0; i < SK_MAX_STREAMS; ++i) {
+        SkWorkspace & ws = g_sk_ws[device][i];
+        if (ws.init.load(std::memory_order_acquire) &&
+            ws.stream_key.load(std::memory_order_relaxed) == skey) {
+            return &ws;
+        }
     }
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
-    if (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess && cap_st != cudaStreamCaptureStatusNone) {
-        // Avoid synchronous malloc/memset during CUDA graph capture; fall back cleanly to non-split-K.
+    const cudaError_t cap_err = cudaStreamIsCapturing(stream, &cap_st);
+    if (cap_err != cudaSuccess) {
+        (void) cudaGetLastError();
         return nullptr;
     }
-#else
-    (void) stream;
+    if (cap_st != cudaStreamCaptureStatusNone) {
+        // Avoid synchronous malloc/memset/sync during CUDA graph capture; fall back cleanly to non-split-K.
+        return nullptr;
+    }
 #endif
     std::lock_guard<std::mutex> lk(g_sk_mu);
-    if (!ws.init.load(std::memory_order_relaxed)) {
+    for (int i = 0; i < SK_MAX_STREAMS; ++i) {
+        SkWorkspace & ws = g_sk_ws[device][i];
+        if (ws.init.load(std::memory_order_relaxed)) {
+            if (ws.stream_key.load(std::memory_order_relaxed) == skey) {
+                return &ws;
+            }
+            continue;
+        }
         const size_t part_bytes = (size_t) SK_MAX_SLAB * 2u * 128u * sizeof(float);
         const size_t cnt_bytes  = (size_t) SK_MAX_SLAB * sizeof(int32_t);
         CUDA_CHECK(ggml_cuda_device_malloc((void **) &ws.part, part_bytes, device));
         CUDA_CHECK(ggml_cuda_device_malloc((void **) &ws.cnt,  cnt_bytes,  device));
         CUDA_CHECK(cudaMemset(ws.cnt, 0, cnt_bytes));
+        // Ensure legacy-stream cudaMemset is visible to non-blocking ctx.stream() before first split-K launch.
+        CUDA_CHECK(cudaDeviceSynchronize());
+        ws.stream_key.store(skey, std::memory_order_relaxed);
         ws.init.store(true, std::memory_order_release);
+        return &ws;
     }
-    return &ws;
+    return nullptr;
 }
 
 struct GrpDesc {

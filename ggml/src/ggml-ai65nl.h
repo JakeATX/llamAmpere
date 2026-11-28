@@ -11,7 +11,8 @@
 //       * u11 in [2036..2046]: (BONUS11[u11 - 2036], 127)
 //       * u11 == 2047        : (127, 127)
 //   - 16-row x 128-K slab unit = 1,696 bytes (106 x 16B = 106 bytes/row equiv = 6.625 bpw),
-//     mirrored across even/odd unit index u so words are always 64B-aligned and d_even+d_odd share one 64B line:
+//     mirrored across even/odd unit index u so words are 64B-aligned relative to slab start (16B-aligned globally)
+//     and d_even+d_odd share one 64B line:
 //       * even u: bytes    0..1663: uint32_t words[2][13][16], bytes 1664..1695: half d[16]
 //       * odd  u: bytes    0..  31: half d[16],                bytes   32..1695: uint32_t words[2][13][16]
 //     Each half-chunk (64 weights = 32 pairs) packs 32 x 13-bit codes into 13 x uint32_t (416 bits, 0 wasted):

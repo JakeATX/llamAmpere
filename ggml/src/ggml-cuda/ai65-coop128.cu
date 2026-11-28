@@ -2345,6 +2345,11 @@ void ggml_cuda_mul_mat_id_ai65nl(
             g_ai65_coop_fires[1].fetch_add(1, std::memory_order_relaxed);
             return;
         }
+        static std::atomic<bool> logged_tile_fb{false};
+        if (!logged_tile_fb.exchange(true, std::memory_order_relaxed)) {
+            GGML_LOG_WARN("[AI65NL-COOP128] max_tiles=%d > 65535 (bn=%d, n_expert=%d, n_pairs=%lld); falling back to ref\n",
+                max_tiles, bn, n_expert, (long long) n_pairs);
+        }
     }
 #endif
 

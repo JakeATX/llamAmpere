@@ -100,41 +100,62 @@ static constexpr size_t AI65_PREP_CACHE_BYTES = 256u << 10;
 
 static __device__ __align__(16) const uint16_t d_pair_lut_u16[2048] = AI65NL_PAIR_LUT_U16_INIT;
 
+static constexpr int AI65_SK_MAX_STREAMS = 16;
+
 struct SkWorkspace {
+    std::atomic<void *> stream_key{nullptr};
     float   * part = nullptr; // [AI65_SK_MAX_SLABS][2][8][16] = 256 KiB
     int32_t * cnt  = nullptr; // [AI65_SK_MAX_SLABS] = 1 KiB (zeroed once at alloc; reset by last CTA)
     std::atomic<bool> init{false};
 };
 
 static std::mutex  g_sk_mu;
-static SkWorkspace g_sk_ws[GGML_CUDA_MAX_DEVICES];
+static SkWorkspace g_sk_ws[GGML_CUDA_MAX_DEVICES][AI65_SK_MAX_STREAMS];
 
 static SkWorkspace * get_sk_workspace(int device, cudaStream_t stream) {
-    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES || stream == nullptr) {
         return nullptr;
     }
-    SkWorkspace & ws = g_sk_ws[device];
-    if (ws.init.load(std::memory_order_acquire)) {
-        return &ws;
+    void * const skey = reinterpret_cast<void *>(stream);
+    for (int i = 0; i < AI65_SK_MAX_STREAMS; ++i) {
+        SkWorkspace & ws = g_sk_ws[device][i];
+        if (ws.init.load(std::memory_order_acquire) &&
+            ws.stream_key.load(std::memory_order_relaxed) == skey) {
+            return &ws;
+        }
     }
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
-    if (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess && cap_st != cudaStreamCaptureStatusNone) {
+    const cudaError_t cap_err = cudaStreamIsCapturing(stream, &cap_st);
+    if (cap_err != cudaSuccess) {
+        (void) cudaGetLastError();
         return nullptr;
     }
-#else
-    (void) stream;
+    if (cap_st != cudaStreamCaptureStatusNone) {
+        return nullptr;
+    }
 #endif
     std::lock_guard<std::mutex> lk(g_sk_mu);
-    if (!ws.init.load(std::memory_order_relaxed)) {
+    for (int i = 0; i < AI65_SK_MAX_STREAMS; ++i) {
+        SkWorkspace & ws = g_sk_ws[device][i];
+        if (ws.init.load(std::memory_order_relaxed)) {
+            if (ws.stream_key.load(std::memory_order_relaxed) == skey) {
+                return &ws;
+            }
+            continue;
+        }
         const size_t part_bytes = (size_t) AI65_SK_MAX_SLABS * 2u * 128u * sizeof(float);
         const size_t cnt_bytes  = (size_t) AI65_SK_MAX_SLABS * sizeof(int32_t);
         CUDA_CHECK(ggml_cuda_device_malloc((void **) &ws.part, part_bytes, device));
         CUDA_CHECK(ggml_cuda_device_malloc((void **) &ws.cnt,  cnt_bytes,  device));
         CUDA_CHECK(cudaMemset(ws.cnt, 0, cnt_bytes));
+        // Ensure legacy-stream cudaMemset is visible to non-blocking ctx.stream() before first split-K launch.
+        CUDA_CHECK(cudaDeviceSynchronize());
+        ws.stream_key.store(skey, std::memory_order_relaxed);
         ws.init.store(true, std::memory_order_release);
+        return &ws;
     }
-    return &ws;
+    return nullptr;
 }
 
 static void set_carveout_once(std::atomic<uint32_t> & mask, int device, const void * fn, int carveout) {
