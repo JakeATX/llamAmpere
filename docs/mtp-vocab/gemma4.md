@@ -13,7 +13,8 @@ it; unset, the drafter scores the full head as before. The list only narrows wha
 model's output is unchanged.
 
 Size: the drafter's tied head is 1024 x 262,144 Q8_0 (285 MiB), more than half of the bytes it reads per draft step.
-The list scores 65,536 rows (71 MiB). Ranking: 0.7 x on-policy Gemma 4 31B output (temp 1, 178K tokens) + 0.3 x
-supplement text (`rank.py 0.7`). On held-out 31B output it covers en 98.5%, zh-Hant 99.4%, zh-Hans 98.9%, code 99.2%
+The list scores 65,536 rows (71 MiB). Ranking: 0.7 x on-policy Gemma 4 31B IQ4_XS output (temp 1, ~146K en/zh/code
+training tokens) + 0.3 x supplement text (lane script rank.py, alpha 0.7; not in the repo). On held-out 31B output (small
+set, 4-15 responses per category, numbers are rough) it covers en 98.5%, zh-Hant 99.4%, zh-Hans 98.9%, code 99.2%
 (supplement-only ranking: 97.5 / 98.6 / 97.6 / 98.1); on held-out supplement text 99.1% English, 99.2% or more of
 Chinese and code.
