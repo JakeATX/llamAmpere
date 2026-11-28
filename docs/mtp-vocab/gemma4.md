@@ -18,3 +18,10 @@ training tokens) + 0.3 x supplement text (lane script rank.py, alpha 0.7; not in
 set, 4-15 responses per category, numbers are rough) it covers en 98.5%, zh-Hant 99.4%, zh-Hans 98.9%, code 99.2%
 (supplement-only ranking: 97.5 / 98.6 / 97.6 / 98.1); on held-out supplement text 99.1% English, 99.2% or more of
 Chinese and code.
+
+v2 (written Cantonese): the enzh mix adds a zh-yue category at weight 0.005 (other weights x 0.995), from public
+zh-yue Wikipedia and yue-alpaca answers (no on-policy Cantonese output). 506 ids change. The Cantonese particles
+(e.g. 嘅 咗 冇 喺 啲 佢 唔 哋) were all off-list in v1. They now sit in the static part, outside the 4,096 hot slots.
+Held-out coverage v1 -> v2: zh-yue Wikipedia 92.0 -> 98.7, yue-alpaca answers 90.1 -> 99.5, Cantonese-Dialogue
+(mixed script) 93.6 -> 98.9; 31B output en 98.47 -> 98.41, zh-Hant 99.35 -> 99.39, zh-Hans 98.91 -> 98.87,
+code 99.19 -> 99.17; supplement text within 0.03 points.
