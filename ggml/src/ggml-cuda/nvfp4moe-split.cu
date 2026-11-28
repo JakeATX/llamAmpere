@@ -472,7 +472,10 @@ void ggml_cuda_nvfp4moe_split_launch(ggml_backend_cuda_context & ctx, const nvfp
     if (out_alias_inputs) {
         CUDA_CHECK(cudaMemcpyAsync(P.out, out_dst, (size_t) P.K * P.T * sizeof(float), cudaMemcpyDeviceToDevice, stream));
     }
-    g_nvfp4moe_split_launches.fetch_add(1, std::memory_order_relaxed);
+    if (g_nvfp4moe_split_launches.fetch_add(1, std::memory_order_relaxed) == 0) {
+        GGML_LOG_WARN("%s: [INKTSPLIT] A1 nvfp4moe_split engaged (K=%d, F=%d, n_used=%d, T=%d, dev=%d)\n",
+                __func__, P.K, P.F, P.n_used, P.T, ctx.device);
+    }
 }
 #else
 void ggml_cuda_nvfp4moe_split_launch(ggml_backend_cuda_context &, const nvfp4moe_params &, bool) {

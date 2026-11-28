@@ -1690,6 +1690,17 @@ bool llm_arch_supports_sm_tensor(const llm_arch & arch) {
             setenv("GGML_META_DELAY_SUM_ROWS", "1", 0);
 #endif
         }
+        // R10 (GGML_CUDA_AR_FUSE_ADD): gated off for Inkling 2 because every MoE output goes through convolve()
+        // before the residual ADD (src/models/inkling2.cpp:674-696). convolve() stores the reduced vector into
+        // mirrored recurrent state and mixes mirrored past history, so delaying the reduce past convolve() would
+        // diverge conv state across cards and double-count mirrored history; post-conv ADD is already mirrored.
+        if (getenv("GGML_META_DISABLE_AR_FUSE_ADD") == nullptr) {
+#ifdef _WIN32
+            _putenv_s("GGML_META_DISABLE_AR_FUSE_ADD", "1");
+#else
+            setenv("GGML_META_DISABLE_AR_FUSE_ADD", "1", 0);
+#endif
+        }
         return true;
     }
     switch (arch) {

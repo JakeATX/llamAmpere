@@ -2282,6 +2282,8 @@ struct ggml_backend_meta_context {
     ggml_backend_comm_allreduce_tensor_t comm_allreduce = nullptr;
     // INKTSPLIT R10: fused all-reduce + residual add, looked up only with GGML_CUDA_AR_FUSE_ADD=1 (default off)
     ggml_backend_comm_allreduce_add_tensor_t comm_allreduce_add = nullptr;
+    bool ar_fuse_add_requested = false;
+    bool ar_fuse_add_disabled  = false;
 
     ggml_backend_meta_context(ggml_backend_dev_t meta_dev, const char * params) {
         const size_t n_devs = ggml_backend_meta_dev_n_devs(meta_dev);
@@ -2315,11 +2317,17 @@ struct ggml_backend_meta_context {
             GGML_ASSERT(comm_allreduce != nullptr);
             const char * fa = getenv("GGML_CUDA_AR_FUSE_ADD");
             if (n_devs == 2 && fa != nullptr && atoi(fa) != 0) {
-                comm_allreduce_add = (ggml_backend_comm_allreduce_add_tensor_t)
-                    ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(
-                        ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_allreduce_add_tensor");
+                ar_fuse_add_requested = true;
+                const char * dis = getenv("GGML_META_DISABLE_AR_FUSE_ADD");
+                ar_fuse_add_disabled = dis != nullptr && atoi(dis) != 0;
+                if (!ar_fuse_add_disabled) {
+                    comm_allreduce_add = (ggml_backend_comm_allreduce_add_tensor_t)
+                        ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(
+                            ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_allreduce_add_tensor");
+                }
                 GGML_LOG_INFO("%s: [INKTSPLIT] R10 fused reduce + residual hook %s\n", __func__,
-                    comm_allreduce_add ? "armed" : "not offered by the backend");
+                    ar_fuse_add_disabled ? "disabled for arch" :
+                    comm_allreduce_add   ? "armed" : "not offered by the backend");
             }
         }
     }
@@ -2842,11 +2850,22 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                 }
                 n_fusable += fuse;
             }
+            static std::atomic<bool> logged_r10_warn{false};
+            if (n_subgraphs > 1 && !logged_r10_warn.exchange(true, std::memory_order_relaxed)) {
+                GGML_LOG_WARN("%s: [INKTSPLIT] R10 fusable %d of %zu boundaries\n",
+                    __func__, n_fusable, n_subgraphs - 1);
+            }
             static std::atomic<int> n_log{0};
             const int nl = ++n_log;
             if (nl <= 4 || (nl & (nl - 1)) == 0) {
                 GGML_LOG_INFO("%s: [INKTSPLIT] R10 fusable reduce + residual boundaries: %d of %zu (rebuild #%d)\n",
                     __func__, n_fusable, n_subgraphs > 0 ? n_subgraphs - 1 : 0, nl);
+            }
+        } else if (backend_ctx->ar_fuse_add_requested && backend_ctx->ar_fuse_add_disabled && n_subgraphs > 1) {
+            static std::atomic<bool> logged_r10_disabled{false};
+            if (!logged_r10_disabled.exchange(true, std::memory_order_relaxed)) {
+                GGML_LOG_WARN("%s: [INKTSPLIT] R10 fusable 0 of %zu boundaries (gated off for Inkling: MoE output feeds convolve() state before residual ADD)\n",
+                    __func__, n_subgraphs - 1);
             }
         }
     }
@@ -3032,7 +3051,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                 if (backend_ctx->comm_allreduce_add(backend_ctx->comm_ctx, partials, residuals, dsts)) {
                     static std::atomic<bool> logged{false};
                     if (!logged.exchange(true)) {
-                        GGML_LOG_INFO("%s: [INKTSPLIT] R10 fused reduce + residual engaged\n", __func__);
+                        GGML_LOG_WARN("%s: [INKTSPLIT] R10 fused reduce + residual engaged\n", __func__);
                     }
                     skip_first = true;
                     continue;

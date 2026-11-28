@@ -1091,7 +1091,17 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                 std::regex_match(tensor_name, pattern_ffn_up_shexp_weight) ||
                 std::regex_match(tensor_name, pattern_ffn_gate_shexp_weight) ||
                 std::regex_match(tensor_name, pattern_ffn_down_shexp_weight)) {
-            const int64_t blck_size_perf = std::lcm(std::lcm(blck_size, int64_t(128)), ai_layer_req(il,
+            // [INKTSPLIT] R9: Inkling 2 Mini has n_ff_exp = 1152 = 2 x 576 (NVFP4 blck_size = 64).
+            // The generic 128-col perf floor forces an uneven 512 | 640 cut (making the 512 card wait at every
+            // AllReduce and sizing MoE cache slots for 640). Every NVFP4 kernel on the Inkling path (A1 fused
+            // decode/verify, A2 prefill nk-pf-mm with GGML_CUDA_NVFP4PF_SPLIT=1, stock MMVQ, stock MMQ) accepts
+            // K = 576 (% 64 == 0), so use 64-col granularity for Inkling NVFP4 routed experts to get a balanced
+            // 576 | 576 split; AI+/EXL3/other formats still enforce 128 via blck_size / ai_layer_req.
+            const ggml_tensor * ink_dn = is_inkling2 ? ud->model->get_tensor(("blk." + std::to_string(il) + ".ffn_down_exps.weight").c_str()) : nullptr;
+            const ggml_tensor * ink_gu = is_inkling2 ? ud->model->get_tensor(("blk." + std::to_string(il) + ".ffn_gate_up_exps.weight").c_str()) : nullptr;
+            const bool ink_nvfp4_64 = is_inkling2 && ink_dn != nullptr && ink_dn->type == GGML_TYPE_NVFP4 &&
+                (ink_gu == nullptr || ink_gu->type == GGML_TYPE_NVFP4);
+            const int64_t blck_size_perf = std::lcm(std::lcm(blck_size, ink_nvfp4_64 ? int64_t(64) : int64_t(128)), ai_layer_req(il,
                 {{"ffn_gate.weight", 1}, {"ffn_up.weight", 1}, {"ffn_gate_up.weight", 1}, {"ffn_down.weight", 0},
                  {"ffn_gate_exps.weight", 1}, {"ffn_up_exps.weight", 1}, {"ffn_gate_up_exps.weight", 1}, {"ffn_down_exps.weight", 0},
                  {"ffn_gate_shexp.weight", 1}, {"ffn_up_shexp.weight", 1}, {"ffn_down_shexp.weight", 0}}));
@@ -1260,7 +1270,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                 }
                 cut += " x" + std::to_string(split_state.nr[is]);
             }
-            LLAMA_LOG_INFO("%s: [INKTSPLIT] R9 cut %s (%s, axis %d): %s\n", __func__, tensor_name.c_str(),
+            LLAMA_LOG_WARN("%s: [INKTSPLIT] R9 cut %s (%s, axis %d): %s\n", __func__, tensor_name.c_str(),
                 ggml_type_name(tensor->type), (int) split_state.axis, cut.c_str());
         }
     }
