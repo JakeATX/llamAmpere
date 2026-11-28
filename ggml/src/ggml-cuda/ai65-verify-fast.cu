@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <unordered_map>
 
 // =================================================================================================
 // GGML_TYPE_AI65NL Dense T=2..8 Speculative-Verify Fast Path (Ampere SM >= 8.0)
@@ -100,28 +101,29 @@ static constexpr size_t AI65_PREP_CACHE_BYTES = 256u << 10;
 
 static __device__ __align__(16) const uint16_t d_pair_lut_u16[2048] = AI65NL_PAIR_LUT_U16_INIT;
 
-static constexpr int AI65_SK_MAX_STREAMS = 16;
-
 struct SkWorkspace {
-    std::atomic<void *> stream_key{nullptr};
-    float   * part = nullptr; // [AI65_SK_MAX_SLABS][2][8][16] = 256 KiB
-    int32_t * cnt  = nullptr; // [AI65_SK_MAX_SLABS] = 1 KiB (zeroed once at alloc; reset by last CTA)
-    std::atomic<bool> init{false};
+    int          dev    = -1;
+    cudaStream_t stream = nullptr;
+    float      * part   = nullptr; // [AI65_SK_MAX_SLABS][2][8][16] = 256 KiB
+    int32_t    * cnt    = nullptr; // [AI65_SK_MAX_SLABS] = 1 KiB (zeroed once on ctx stream; reset by last CTA)
 };
 
-static std::mutex  g_sk_mu;
-static SkWorkspace g_sk_ws[GGML_CUDA_MAX_DEVICES][AI65_SK_MAX_STREAMS];
+static std::mutex g_sk_mu;
+static std::unordered_map<const ggml_backend_cuda_context *, SkWorkspace> g_sk_ws;
 
-static SkWorkspace * get_sk_workspace(int device, cudaStream_t stream) {
+static SkWorkspace get_sk_workspace(const ggml_backend_cuda_context & ctx, cudaStream_t stream) {
+    const int device = ctx.device;
     if (device < 0 || device >= GGML_CUDA_MAX_DEVICES || stream == nullptr) {
-        return nullptr;
+        return {};
     }
-    void * const skey = reinterpret_cast<void *>(stream);
-    for (int i = 0; i < AI65_SK_MAX_STREAMS; ++i) {
-        SkWorkspace & ws = g_sk_ws[device][i];
-        if (ws.init.load(std::memory_order_acquire) &&
-            ws.stream_key.load(std::memory_order_relaxed) == skey) {
-            return &ws;
+    {
+        std::lock_guard<std::mutex> lk(g_sk_mu);
+        auto it = g_sk_ws.find(&ctx);
+        if (it != g_sk_ws.end()) {
+            if (it->second.dev == device && it->second.stream == stream) {
+                return it->second;
+            }
+            return {};
         }
     }
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
@@ -129,33 +131,42 @@ static SkWorkspace * get_sk_workspace(int device, cudaStream_t stream) {
     const cudaError_t cap_err = cudaStreamIsCapturing(stream, &cap_st);
     if (cap_err != cudaSuccess) {
         (void) cudaGetLastError();
-        return nullptr;
+        return {};
     }
     if (cap_st != cudaStreamCaptureStatusNone) {
-        return nullptr;
+        // Avoid synchronous malloc during CUDA graph capture; fall back cleanly to non-split-K.
+        return {};
     }
 #endif
     std::lock_guard<std::mutex> lk(g_sk_mu);
-    for (int i = 0; i < AI65_SK_MAX_STREAMS; ++i) {
-        SkWorkspace & ws = g_sk_ws[device][i];
-        if (ws.init.load(std::memory_order_relaxed)) {
-            if (ws.stream_key.load(std::memory_order_relaxed) == skey) {
-                return &ws;
-            }
-            continue;
-        }
-        const size_t part_bytes = (size_t) AI65_SK_MAX_SLABS * 2u * 128u * sizeof(float);
-        const size_t cnt_bytes  = (size_t) AI65_SK_MAX_SLABS * sizeof(int32_t);
-        CUDA_CHECK(ggml_cuda_device_malloc((void **) &ws.part, part_bytes, device));
-        CUDA_CHECK(ggml_cuda_device_malloc((void **) &ws.cnt,  cnt_bytes,  device));
-        CUDA_CHECK(cudaMemset(ws.cnt, 0, cnt_bytes));
-        // Ensure legacy-stream cudaMemset is visible to non-blocking ctx.stream() before first split-K launch.
-        CUDA_CHECK(cudaDeviceSynchronize());
-        ws.stream_key.store(skey, std::memory_order_relaxed);
-        ws.init.store(true, std::memory_order_release);
-        return &ws;
+    auto it = g_sk_ws.find(&ctx);
+    if (it != g_sk_ws.end()) {
+        return (it->second.dev == device && it->second.stream == stream) ? it->second : SkWorkspace{};
     }
-    return nullptr;
+    const size_t part_bytes = (size_t) AI65_SK_MAX_SLABS * 2u * 128u * sizeof(float);
+    const size_t cnt_bytes  = (size_t) AI65_SK_MAX_SLABS * sizeof(int32_t);
+    float   * part = nullptr;
+    int32_t * cnt  = nullptr;
+    if (ggml_cuda_device_malloc((void **) &part, part_bytes, device) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return {};
+    }
+    if (ggml_cuda_device_malloc((void **) &cnt, cnt_bytes, device) != cudaSuccess) {
+        (void) cudaFree(part);
+        (void) cudaGetLastError();
+        return {};
+    }
+    // Zero counter on ctx's own stream: stream order guarantees visibility before any split-K launch on this ctx
+    // without a device-wide sync (safe even if a peer context is capturing a CUDA graph).
+    if (cudaMemsetAsync(cnt, 0, cnt_bytes, stream) != cudaSuccess) {
+        (void) cudaFree(cnt);
+        (void) cudaFree(part);
+        (void) cudaGetLastError();
+        return {};
+    }
+    const SkWorkspace ws{ device, stream, part, cnt };
+    g_sk_ws.emplace(&ctx, ws);
+    return ws;
 }
 
 static void set_carveout_once(std::atomic<uint32_t> & mask, int device, const void * fn, int carveout) {
@@ -1786,6 +1797,27 @@ static void launch_t1_prequant_glu_impl(
 
 } // namespace ai65vf
 
+void ggml_cuda_ai65_sk_free_ctx(const ggml_backend_cuda_context * ctx) {
+    if (ctx == nullptr) {
+        return;
+    }
+    ai65vf::SkWorkspace ws{};
+    {
+        std::lock_guard<std::mutex> lk(ai65vf::g_sk_mu);
+        auto it = ai65vf::g_sk_ws.find(ctx);
+        if (it == ai65vf::g_sk_ws.end()) {
+            return;
+        }
+        ws = it->second;
+        ai65vf::g_sk_ws.erase(it);
+    }
+    if (ws.dev >= 0 && (ws.part != nullptr || ws.cnt != nullptr)) {
+        ggml_cuda_set_device(ws.dev);
+        if (ws.cnt  != nullptr) { (void) cudaFree(ws.cnt);  }
+        if (ws.part != nullptr) { (void) cudaFree(ws.part); }
+    }
+}
+
 bool ggml_cuda_ai65nl_verify_fast_try(
         ggml_backend_cuda_context & ctx,
         const ggml_tensor * src0,
@@ -1814,6 +1846,9 @@ bool ggml_cuda_ai65nl_verify_fast_try(
     if (M <= 0 || K <= 0 || (M & 15) != 0 || (K & 127) != 0) {
         return false;
     }
+    if (T == 1 && (!ai65vf_t1_prequant_on() || (int64_t) M * (int64_t) K < ai65vf_t1_min_mk())) {
+        return false;
+    }
 
     const int nk       = K >> 7;
     const int nslabs   = M >> 4;
@@ -1831,8 +1866,8 @@ bool ggml_cuda_ai65nl_verify_fast_try(
                            nslabs <= ai65vf::AI65_SK_MAX_SLABS &&
                            nk >= 16 && !ctx.scratch_borrowed && ctx.curr_stream_no == 0;
     cudaStream_t stream = ctx.stream();
-    ai65vf::SkWorkspace * ws = can_sk ? ai65vf::get_sk_workspace(ctx.device, stream) : nullptr;
-    const bool use_sk = (ws != nullptr);
+    const ai65vf::SkWorkspace ws = can_sk ? ai65vf::get_sk_workspace(ctx, stream) : ai65vf::SkWorkspace{};
+    const bool use_sk = (ws.part != nullptr && ws.cnt != nullptr);
     const bool use_max_shm = (!use_sk) && (nslabs > nsm * 3 && nslabs <= nsm * 5);
 
     const int device    = ctx.device;
@@ -1843,9 +1878,6 @@ bool ggml_cuda_ai65nl_verify_fast_try(
     // 0. Large dense T=1 pre-quantized dp4a + L2::evict_first + ai_prep_cache path (M*K >= 32M).
     //    Small T=1 shapes (M*K < 32M, e.g. Inkling 2304x2304) return false to stay on ai65a16.
     if (T == 1) {
-        if (!ai65vf_t1_prequant_on() || (int64_t) M * (int64_t) K < ai65vf_t1_min_mk()) {
-            return false;
-        }
         ggml_cuda_pool_alloc<int8_t> qa(ctx.pool());
         ggml_cuda_pool_alloc<float>  sa(ctx.pool());
         int8_t * q_ptr = nullptr;
@@ -1855,11 +1887,11 @@ bool ggml_cuda_ai65nl_verify_fast_try(
 
         if (is_s256) {
             ai65vf::launch_t1_prequant_dispatch<true >(
-                W, q_ptr, s_ptr, Y, use_sk ? ws->part : nullptr, use_sk ? ws->cnt : nullptr,
+                W, q_ptr, s_ptr, Y, use_sk ? ws.part : nullptr, use_sk ? ws.cnt : nullptr,
                 nslabs, K, use_sk, device, stream);
         } else {
             ai65vf::launch_t1_prequant_dispatch<false>(
-                W, q_ptr, s_ptr, Y, use_sk ? ws->part : nullptr, use_sk ? ws->cnt : nullptr,
+                W, q_ptr, s_ptr, Y, use_sk ? ws.part : nullptr, use_sk ? ws.cnt : nullptr,
                 nslabs, K, use_sk, device, stream);
         }
         CUDA_CHECK(cudaGetLastError());
@@ -1870,11 +1902,11 @@ bool ggml_cuda_ai65nl_verify_fast_try(
         const bool use3 = ((nk % 4) != 0 && (nk % 3) == 0);
         if (use_sk) {
             if (s256) {
-                if (use3) ai65vf::launch_imma_impl<3, true,  true,  false>(W, qp, sp, Y, ws->part, ws->cnt, M, T, K, device, stream);
-                else      ai65vf::launch_imma_impl<4, true,  true,  false>(W, qp, sp, Y, ws->part, ws->cnt, M, T, K, device, stream);
+                if (use3) ai65vf::launch_imma_impl<3, true,  true,  false>(W, qp, sp, Y, ws.part, ws.cnt, M, T, K, device, stream);
+                else      ai65vf::launch_imma_impl<4, true,  true,  false>(W, qp, sp, Y, ws.part, ws.cnt, M, T, K, device, stream);
             } else {
-                if (use3) ai65vf::launch_imma_impl<3, false, true,  false>(W, qp, sp, Y, ws->part, ws->cnt, M, T, K, device, stream);
-                else      ai65vf::launch_imma_impl<4, false, true,  false>(W, qp, sp, Y, ws->part, ws->cnt, M, T, K, device, stream);
+                if (use3) ai65vf::launch_imma_impl<3, false, true,  false>(W, qp, sp, Y, ws.part, ws.cnt, M, T, K, device, stream);
+                else      ai65vf::launch_imma_impl<4, false, true,  false>(W, qp, sp, Y, ws.part, ws.cnt, M, T, K, device, stream);
             }
         } else if (use_max_shm) {
             if (s256) {
@@ -1923,16 +1955,16 @@ bool ggml_cuda_ai65nl_verify_fast_try(
         const bool use3   = ((eff_rot % 4) != 0 && (eff_rot % 3) == 0);
         if (is_256) {
             if (dp4a_sk) {
-                if (use3) ai65vf::launch_dp4a_t<3, 256, true >(W, X, Y, ws->part, ws->cnt, M, T, K, device, stream);
-                else      ai65vf::launch_dp4a_t<4, 256, true >(W, X, Y, ws->part, ws->cnt, M, T, K, device, stream);
+                if (use3) ai65vf::launch_dp4a_t<3, 256, true >(W, X, Y, ws.part, ws.cnt, M, T, K, device, stream);
+                else      ai65vf::launch_dp4a_t<4, 256, true >(W, X, Y, ws.part, ws.cnt, M, T, K, device, stream);
             } else {
                 if (use3) ai65vf::launch_dp4a_t<3, 256, false>(W, X, Y, nullptr, nullptr, M, T, K, device, stream);
                 else      ai65vf::launch_dp4a_t<4, 256, false>(W, X, Y, nullptr, nullptr, M, T, K, device, stream);
             }
         } else {
             if (dp4a_sk) {
-                if (use3) ai65vf::launch_dp4a_t<3, 128, true >(W, X, Y, ws->part, ws->cnt, M, T, K, device, stream);
-                else      ai65vf::launch_dp4a_t<4, 128, true >(W, X, Y, ws->part, ws->cnt, M, T, K, device, stream);
+                if (use3) ai65vf::launch_dp4a_t<3, 128, true >(W, X, Y, ws.part, ws.cnt, M, T, K, device, stream);
+                else      ai65vf::launch_dp4a_t<4, 128, true >(W, X, Y, ws.part, ws.cnt, M, T, K, device, stream);
             } else {
                 if (use3) ai65vf::launch_dp4a_t<3, 128, false>(W, X, Y, nullptr, nullptr, M, T, K, device, stream);
                 else      ai65vf::launch_dp4a_t<4, 128, false>(W, X, Y, nullptr, nullptr, M, T, K, device, stream);
@@ -2122,5 +2154,7 @@ bool ggml_cuda_ai65nl_verify_fast_group_try(ggml_backend_cuda_context &, ggml_te
 bool ggml_cuda_ai65nl_verify_fast_glu_try(ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, ggml_tensor *, enum ggml_glu_op, float) {
     return false;
 }
+
+void ggml_cuda_ai65_sk_free_ctx(const ggml_backend_cuda_context *) {}
 
 #endif

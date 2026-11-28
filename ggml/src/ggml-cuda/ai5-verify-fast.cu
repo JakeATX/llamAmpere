@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <mutex>
+#include <unordered_map>
 
 namespace {
 
@@ -67,6 +68,8 @@ bool ggml_cuda_ai5_verify_fast_group_try(
     return false;
 }
 
+void ggml_cuda_ai5_sk_free_ctx(const ggml_backend_cuda_context *) {}
+
 #else
 
 namespace ai5vf {
@@ -79,28 +82,29 @@ static constexpr uint32_t MULT   = ai4k::lay_mul<ai4k::LAY_AIT5_U>(); // 0xAA738
 
 static_assert(ai4k::u_bytes<ai4k::LAY_AIT5_U>() == UB && UB % 16 == 0, "AIT5_U unit bytes");
 
-static constexpr int SK_MAX_STREAMS = 16;
-
 struct SkWorkspace {
-    std::atomic<void *> stream_key{nullptr};
-    float   * part = nullptr; // [SK_MAX_SLAB][2][8][16] = 256 KiB
-    int32_t * cnt  = nullptr; // [SK_MAX_SLAB] = 1 KiB (zeroed once at alloc; reset by finishing CTA)
-    std::atomic<bool> init{false};
+    int          dev    = -1;
+    cudaStream_t stream = nullptr;
+    float      * part   = nullptr; // [SK_MAX_SLAB][2][8][16] = 256 KiB
+    int32_t    * cnt    = nullptr; // [SK_MAX_SLAB] = 1 KiB (zeroed once on ctx stream; reset by finishing CTA)
 };
 
-static std::mutex  g_sk_mu;
-static SkWorkspace g_sk_ws[GGML_CUDA_MAX_DEVICES][SK_MAX_STREAMS];
+static std::mutex g_sk_mu;
+static std::unordered_map<const ggml_backend_cuda_context *, SkWorkspace> g_sk_ws;
 
-static SkWorkspace * get_sk_workspace(int device, cudaStream_t stream) {
+static SkWorkspace get_sk_workspace(const ggml_backend_cuda_context & ctx, cudaStream_t stream) {
+    const int device = ctx.device;
     if (device < 0 || device >= GGML_CUDA_MAX_DEVICES || stream == nullptr) {
-        return nullptr;
+        return {};
     }
-    void * const skey = reinterpret_cast<void *>(stream);
-    for (int i = 0; i < SK_MAX_STREAMS; ++i) {
-        SkWorkspace & ws = g_sk_ws[device][i];
-        if (ws.init.load(std::memory_order_acquire) &&
-            ws.stream_key.load(std::memory_order_relaxed) == skey) {
-            return &ws;
+    {
+        std::lock_guard<std::mutex> lk(g_sk_mu);
+        auto it = g_sk_ws.find(&ctx);
+        if (it != g_sk_ws.end()) {
+            if (it->second.dev == device && it->second.stream == stream) {
+                return it->second;
+            }
+            return {};
         }
     }
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
@@ -108,34 +112,42 @@ static SkWorkspace * get_sk_workspace(int device, cudaStream_t stream) {
     const cudaError_t cap_err = cudaStreamIsCapturing(stream, &cap_st);
     if (cap_err != cudaSuccess) {
         (void) cudaGetLastError();
-        return nullptr;
+        return {};
     }
     if (cap_st != cudaStreamCaptureStatusNone) {
-        // Avoid synchronous malloc/memset/sync during CUDA graph capture; fall back cleanly to non-split-K.
-        return nullptr;
+        // Avoid synchronous malloc during CUDA graph capture; fall back cleanly to non-split-K.
+        return {};
     }
 #endif
     std::lock_guard<std::mutex> lk(g_sk_mu);
-    for (int i = 0; i < SK_MAX_STREAMS; ++i) {
-        SkWorkspace & ws = g_sk_ws[device][i];
-        if (ws.init.load(std::memory_order_relaxed)) {
-            if (ws.stream_key.load(std::memory_order_relaxed) == skey) {
-                return &ws;
-            }
-            continue;
-        }
-        const size_t part_bytes = (size_t) SK_MAX_SLAB * 2u * 128u * sizeof(float);
-        const size_t cnt_bytes  = (size_t) SK_MAX_SLAB * sizeof(int32_t);
-        CUDA_CHECK(ggml_cuda_device_malloc((void **) &ws.part, part_bytes, device));
-        CUDA_CHECK(ggml_cuda_device_malloc((void **) &ws.cnt,  cnt_bytes,  device));
-        CUDA_CHECK(cudaMemset(ws.cnt, 0, cnt_bytes));
-        // Ensure legacy-stream cudaMemset is visible to non-blocking ctx.stream() before first split-K launch.
-        CUDA_CHECK(cudaDeviceSynchronize());
-        ws.stream_key.store(skey, std::memory_order_relaxed);
-        ws.init.store(true, std::memory_order_release);
-        return &ws;
+    auto it = g_sk_ws.find(&ctx);
+    if (it != g_sk_ws.end()) {
+        return (it->second.dev == device && it->second.stream == stream) ? it->second : SkWorkspace{};
     }
-    return nullptr;
+    const size_t part_bytes = (size_t) SK_MAX_SLAB * 2u * 128u * sizeof(float);
+    const size_t cnt_bytes  = (size_t) SK_MAX_SLAB * sizeof(int32_t);
+    float   * part = nullptr;
+    int32_t * cnt  = nullptr;
+    if (ggml_cuda_device_malloc((void **) &part, part_bytes, device) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return {};
+    }
+    if (ggml_cuda_device_malloc((void **) &cnt, cnt_bytes, device) != cudaSuccess) {
+        (void) cudaFree(part);
+        (void) cudaGetLastError();
+        return {};
+    }
+    // Zero counter on ctx's own stream: stream order guarantees visibility before any split-K launch on this ctx
+    // without a device-wide sync (safe even if a peer context is capturing a CUDA graph).
+    if (cudaMemsetAsync(cnt, 0, cnt_bytes, stream) != cudaSuccess) {
+        (void) cudaFree(cnt);
+        (void) cudaFree(part);
+        (void) cudaGetLastError();
+        return {};
+    }
+    const SkWorkspace ws{ device, stream, part, cnt };
+    g_sk_ws.emplace(&ctx, ws);
+    return ws;
 }
 
 struct GrpDesc {
@@ -598,6 +610,27 @@ k_ai5_verify_imma_group(
 
 } // namespace ai5vf
 
+void ggml_cuda_ai5_sk_free_ctx(const ggml_backend_cuda_context * ctx) {
+    if (ctx == nullptr) {
+        return;
+    }
+    ai5vf::SkWorkspace ws{};
+    {
+        std::lock_guard<std::mutex> lk(ai5vf::g_sk_mu);
+        auto it = ai5vf::g_sk_ws.find(ctx);
+        if (it == ai5vf::g_sk_ws.end()) {
+            return;
+        }
+        ws = it->second;
+        ai5vf::g_sk_ws.erase(it);
+    }
+    if (ws.dev >= 0 && (ws.part != nullptr || ws.cnt != nullptr)) {
+        ggml_cuda_set_device(ws.dev);
+        if (ws.cnt  != nullptr) { (void) cudaFree(ws.cnt);  }
+        if (ws.part != nullptr) { (void) cudaFree(ws.part); }
+    }
+}
+
 bool ggml_cuda_ai5_verify_fast_try(
         ggml_backend_cuda_context & ctx,
         const uint8_t * W,
@@ -640,8 +673,8 @@ bool ggml_cuda_ai5_verify_fast_try(
     }
 
     cudaStream_t stream = ctx.stream();
-    ai5vf::SkWorkspace * ws = want_sk ? ai5vf::get_sk_workspace(ctx.device, stream) : nullptr;
-    const bool use_sk = (ws != nullptr);
+    const ai5vf::SkWorkspace ws = want_sk ? ai5vf::get_sk_workspace(ctx, stream) : ai5vf::SkWorkspace{};
+    const bool use_sk = (ws.part != nullptr && ws.cnt != nullptr);
     if (!use_sk && !large_l2_bypass) {
         return false;
     }
@@ -652,12 +685,12 @@ bool ggml_cuda_ai5_verify_fast_try(
         const dim3 grid((unsigned) nslabs, 2u);
         if (use_w3) {
             constexpr int smem = ai5vf::verify_smem_bytes<3>();
-            if (xsh) ai5vf::k_ai5_verify_imma<1, 3, true><<<grid, 96, smem, stream>>>(W, Xq, Xs, Y, ws->part, ws->cnt, M, N, K);
-            else     ai5vf::k_ai5_verify_imma<0, 3, true><<<grid, 96, smem, stream>>>(W, Xq, Xs, Y, ws->part, ws->cnt, M, N, K);
+            if (xsh) ai5vf::k_ai5_verify_imma<1, 3, true><<<grid, 96, smem, stream>>>(W, Xq, Xs, Y, ws.part, ws.cnt, M, N, K);
+            else     ai5vf::k_ai5_verify_imma<0, 3, true><<<grid, 96, smem, stream>>>(W, Xq, Xs, Y, ws.part, ws.cnt, M, N, K);
         } else {
             constexpr int smem = ai5vf::verify_smem_bytes<4>();
-            if (xsh) ai5vf::k_ai5_verify_imma<1, 4, true><<<grid, 128, smem, stream>>>(W, Xq, Xs, Y, ws->part, ws->cnt, M, N, K);
-            else     ai5vf::k_ai5_verify_imma<0, 4, true><<<grid, 128, smem, stream>>>(W, Xq, Xs, Y, ws->part, ws->cnt, M, N, K);
+            if (xsh) ai5vf::k_ai5_verify_imma<1, 4, true><<<grid, 128, smem, stream>>>(W, Xq, Xs, Y, ws.part, ws.cnt, M, N, K);
+            else     ai5vf::k_ai5_verify_imma<0, 4, true><<<grid, 128, smem, stream>>>(W, Xq, Xs, Y, ws.part, ws.cnt, M, N, K);
         }
         g_ai5vf_fires[1].fetch_add(1, std::memory_order_relaxed);
     } else {

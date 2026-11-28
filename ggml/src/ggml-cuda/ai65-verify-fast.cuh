@@ -32,3 +32,5 @@ bool ggml_cuda_ai65nl_verify_fast_glu_try(
         ggml_tensor * dst,
         enum ggml_glu_op glu_op,
         float glu_limit);
+
+void ggml_cuda_ai65_sk_free_ctx(const ggml_backend_cuda_context * ctx);
