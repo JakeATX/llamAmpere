@@ -11098,23 +11098,46 @@ static int64_t llama_inkkv_bias_rows(int64_t n_kv, int64_t n_head, int64_t n_str
     // Same per-row ops (the chunked path below); the FA kernels see fewer rows per launch.
     static const int64_t pbuf_rows = [] {
         const char * e = getenv("LLAMA_INKLING2_PBUF_CHUNK");
-        const long long v = e && *e ? atoll(e) : 0;
-        return v >= 64 && v % 64 == 0 ? (int64_t) v : (int64_t) 0;
+        if (!e || !*e) {
+            return (int64_t) 0;
+        }
+        char * end = nullptr;
+        const long long v = strtoll(e, &end, 10);
+        if (*end == '\0' && v == 0) {
+            return (int64_t) 0;
+        }
+        if (*end != '\0' || v < 64 || v % 64 != 0) {
+            LLAMA_LOG_WARN("%s: ignoring invalid LLAMA_INKLING2_PBUF_CHUNK='%s' (need multiple of 64, >= 64)\n", __func__, e);
+            return (int64_t) 0;
+        }
+        return (int64_t) v;
     }();
     const int64_t mib = mib_env >= 0 ? mib_env : (n_seq_max > 1 ? 512 : 1024);
+    int64_t tc;
     if (mib <= 0) {
-        return pbuf_rows > 0 ? std::min(pbuf_rows, T_stream) : T_stream;
+        tc = pbuf_rows > 0 ? std::min(pbuf_rows, T_stream) : T_stream;
+    } else {
+        const int64_t row = std::max<int64_t>(1, n_kv*n_head*n_stream*(int64_t) sizeof(float));
+        tc = (mib << 20)/row;
+        if (tc >= 64) {
+            tc -= tc % 64;
+        }
+        if (pbuf_rows > 0) {
+            tc = std::min(tc, pbuf_rows);
+        }
+        // >= 16 rows: bounds the chunk count (graph nodes) of the dense fallback at a deep n_kv
+        tc = std::max<int64_t>(16, tc);
     }
-    const int64_t row = std::max<int64_t>(1, n_kv*n_head*n_stream*(int64_t) sizeof(float));
-    int64_t tc = (mib << 20)/row;
-    if (tc >= 64) {
-        tc -= tc % 64;
+    if (pbuf_rows > 0 && tc < T_stream) {
+        static std::atomic<int64_t> logged_ts{0};
+        int64_t prev = logged_ts.load(std::memory_order_relaxed);
+        while (T_stream > prev && !logged_ts.compare_exchange_weak(prev, T_stream, std::memory_order_relaxed)) {}
+        if (T_stream > prev) {
+            LLAMA_LOG_INFO("[PBUF-2048] LLAMA_INKLING2_PBUF_CHUNK=%lld engaged (tc=%lld, T_stream=%lld, n_kv=%lld)\n",
+                    (long long) pbuf_rows, (long long) tc, (long long) T_stream, (long long) n_kv);
+        }
     }
-    if (pbuf_rows > 0) {
-        tc = std::min(tc, pbuf_rows);
-    }
-    // >= 16 rows: bounds the chunk count (graph nodes) of the dense fallback at a deep n_kv
-    return std::max<int64_t>(16, tc);
+    return tc;
 }
 
 ggml_tensor * llm_graph_context::build_attn_rel_chunked(
@@ -11279,6 +11302,7 @@ ggml_tensor * llm_graph_context::build_attn_rel_chunked(
         }
         cur = ggml_reshape_3d(ctx0, cur, cur->ne[0], n, ns);
         out = out ? ggml_concat(ctx0, out, cur, 1) : cur;
+        ggml_build_forward_expand(gf, out);
     }
     out = ggml_reshape_2d(ctx0, out, out->ne[0], n_tokens);
     cb(out, "kqv_out", il);

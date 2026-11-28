@@ -5626,31 +5626,7 @@ bool llama_kq_mask_deferred_set(const ggml_tensor * t, int64_t n_kv, std::vector
     return true;
 }
 
-bool llama_kq_mask_deferred_get(const ggml_tensor * t, std::vector<int32_t> & n_visible, int64_t * n_kv,
-                                const char ** tag, bool * has_host_ref) {
-    std::lock_guard<std::mutex> lock(g_kq_deferred_mu);
-    auto * d = kq_mask_deferred_find(t);
-    if (!d) {
-        return false;
-    }
-    d->copied = true;
-    n_visible = d->n_visible;  // a copy: another context may replace the record after the lock is released
-    *n_kv     = d->n_kv;
-    if (tag) {
-        *tag = d->tag;
-    }
-    if (has_host_ref) {
-        *has_host_ref = d->has_host_ref;
-    }
-    return true;
-}
-
-void llama_kq_mask_deferred_fill_host(const ggml_tensor * t) {
-    std::lock_guard<std::mutex> lock(g_kq_deferred_mu);
-    auto * d = kq_mask_deferred_find(t);
-    if (!d) {
-        return;
-    }
+static void kq_mask_deferred_fill_host_locked(kq_mask_deferred * d) {
     const ggml_fp16_t keep = ggml_fp32_to_fp16(0.0f), drop = ggml_fp32_to_fp16(-INFINITY);
     for (size_t i = 0; i < d->n_visible.size(); ++i) {
         ggml_fp16_t * row = (ggml_fp16_t *) d->data + (uint64_t) d->n_kv*i;
@@ -5663,6 +5639,53 @@ void llama_kq_mask_deferred_fill_host(const ggml_tensor * t) {
         g_kq_deferred[index] = std::move(g_kq_deferred.back());
     }
     g_kq_deferred.pop_back();
+}
+
+bool llama_kq_mask_deferred_get(const ggml_tensor * t, std::vector<int32_t> & n_visible, int64_t * n_kv,
+                                const char ** tag, bool * has_host_ref) {
+    std::lock_guard<std::mutex> lock(g_kq_deferred_mu);
+    auto * d = kq_mask_deferred_find(t);
+    int64_t row0 = 0;
+    int64_t n_rows = d ? (int64_t) d->n_visible.size() : 0;
+    if (!d && t && t->view_src) {
+        d = kq_mask_deferred_find(t->view_src);
+        if (!d) {
+            return false;
+        }
+        const size_t row_bytes = (size_t) d->n_kv * sizeof(ggml_fp16_t);
+        const bool ok = t->type == GGML_TYPE_F16 && ggml_is_contiguous(t) && t->ne[0] == d->n_kv &&
+                t->nb[1] == row_bytes && t->view_offs % row_bytes == 0 &&
+                (const char *) t->data == (const char *) d->data + t->view_offs;
+        row0 = ok ? (int64_t) (t->view_offs / row_bytes) : -1;
+        n_rows = ok ? ggml_nrows(t) : 0;
+        if (!ok || row0 < 0 || n_rows <= 0 || row0 + n_rows > (int64_t) d->n_visible.size()) {
+            kq_mask_deferred_fill_host_locked(d);
+            return false;
+        }
+    }
+    if (!d) {
+        return false;
+    }
+    if (row0 + n_rows == (int64_t) d->n_visible.size()) {
+        d->copied = true;
+    }
+    n_visible.assign(d->n_visible.begin() + row0, d->n_visible.begin() + row0 + n_rows);  // a copy: another context may replace the record after the lock is released
+    *n_kv     = d->n_kv;
+    if (tag) {
+        *tag = d->tag;
+    }
+    if (has_host_ref) {
+        *has_host_ref = d->has_host_ref;
+    }
+    return true;
+}
+
+void llama_kq_mask_deferred_fill_host(const ggml_tensor * t) {
+    std::lock_guard<std::mutex> lock(g_kq_deferred_mu);
+    auto * d = kq_mask_deferred_find(t && t->view_src ? t->view_src : t);
+    if (d) {
+        kq_mask_deferred_fill_host_locked(d);
+    }
 }
 
 // the visible-cell count of each row, if the used cells are contiguous from 0 and ascending in position (no M-RoPE)
