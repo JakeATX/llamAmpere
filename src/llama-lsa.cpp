@@ -1621,8 +1621,13 @@ void llama_lsa_set_mean_inputs(ggml_tensor * u_blk, ggml_tensor * u_rblk, ggml_t
         blks.resize(n_u);
         auto & s = lsa_idx();
         std::lock_guard<std::mutex> lock(s.mtx);
+        bool was_on = false;
         for (auto & en : lsa_means()) {
+            was_on = was_on || en.second.built != UINT64_MAX;
             en.second.built = UINT64_MAX;
+        }
+        if (was_on) {
+            g_lsa_graph_gen.fetch_add(1, std::memory_order_relaxed);
         }
     }
     if (n_ring > 0) {
@@ -1650,6 +1655,7 @@ void llama_lsa_set_mean_inputs(ggml_tensor * u_blk, ggml_tensor * u_rblk, ggml_t
                 en.second.built = UINT64_MAX;
             }
             if (was_on) { // once per loss, not once per process: a later sequence that loses it says so too
+                g_lsa_graph_gen.fetch_add(1, std::memory_order_relaxed);
                 LLAMA_LOG_WARN("%s: ubatch at position %lld is outside the LSA staging ring [%lld, %lld) and not at a "
                         "block start; compensation off until a sequence restarts at position 0\n", __func__, (long long) p0,
                         (long long) std::max<int64_t>(lo, 0), (long long) s.ring_hi);

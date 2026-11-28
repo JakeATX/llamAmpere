@@ -1278,7 +1278,7 @@ static bool lsa_graph_reusable_multi(const llm_graph_input_attn_kv & inp, const 
                     lsa_graph_reusable_set(x, ubatch, (uint32_t) s*T, T, x.lsa_n_kv_s);
         }
     }
-    if (ok) {
+    if (ok && ns > 1) {
         llama_lsa_multi_reuse_note(1); // this input accepts; llama_context counts the graph if it is really kept
     }
     return ok;
