@@ -1,8 +1,11 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 // [WREAD08] Wave-efficient K-split count for the mid-T (9..64 rows) GEMM launches.
 // units: CTAs of one K slice; nsm: SM count; occ: resident CTAs per SM; smax: upper split bound.
@@ -33,16 +36,46 @@ static inline int ggml_cuda_split_for_waves(int units, int nsm, int occ, int sma
 
 // GGML_CUDA_SPLIT_WAVES=1: the wave rule above at the three mid-T split sites (ait k_ait_mmq mid-T, AIT5_U
 // ai5_midt_splits, FEWPORT port 3 ai4_midt_u_splits). Default 0 = the old nsm / units rule (release behaviour) until
-// the 4-user speed gate passes. It changes float summation order only (split count), not the math.
+// the 4-user speed gate passes. Strictly 0 or 1 (unset = 0); any other value aborts so a typo cannot pass as an arm.
+// It changes float summation order only (split count), not the math.
 static inline bool ggml_cuda_split_waves_on() {
     static const bool v = [] {
         const char * e = getenv("GGML_CUDA_SPLIT_WAVES");
-        return e != nullptr && *e != '\0' && atoi(e) != 0;
+        if (e == nullptr || *e == '\0' || strcmp(e, "0") == 0) {
+            return false;
+        }
+        if (strcmp(e, "1") != 0) {
+#ifdef GGML_ABORT
+            GGML_ABORT("GGML_CUDA_SPLIT_WAVES must be 0 or 1 (got '%s')", e);
+#else
+            fprintf(stderr, "GGML_CUDA_SPLIT_WAVES must be 0 or 1 (got '%s')\n", e);
+            abort();
+#endif
+        }
+        return true;
     }();
     return v;
 }
 
 // units = CTAs per K slice at occupancy 1 (the three mid-T kernels run one CTA per SM at these shapes)
 static inline int ggml_cuda_midt_splits(int units, int nsm, int smax) {
-    return ggml_cuda_split_waves_on() ? ggml_cuda_split_for_waves(units, nsm, 1, smax) : (units > 0 ? nsm / units : 1);
+    if (!ggml_cuda_split_waves_on()) {
+        return units > 0 ? nsm / units : 1;
+    }
+    const int sp = ggml_cuda_split_for_waves(units, nsm, 1, smax);
+    const int eff_sp = std::max(1, std::min(sp, smax));
+    const int eff_old = std::max(1, std::min(units > 0 ? nsm / units : 1, smax));
+    if (eff_sp != eff_old) {
+        static std::atomic<bool> logged{false};
+        if (!logged.load(std::memory_order_relaxed) && !logged.exchange(true)) {
+#ifdef GGML_LOG_INFO
+            GGML_LOG_INFO("[split-waves] engaged: units=%d nsm=%d smax=%d splits %d -> %d\n",
+                    units, nsm, smax, eff_old, eff_sp);
+#else
+            fprintf(stderr, "[split-waves] engaged: units=%d nsm=%d smax=%d splits %d -> %d\n",
+                    units, nsm, smax, eff_old, eff_sp);
+#endif
+        }
+    }
+    return sp;
 }
