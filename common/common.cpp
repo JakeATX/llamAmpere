@@ -1582,6 +1582,17 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     }
     // fork DEFPATH: the arch table's env values (LLAMA_LEAN_PROMPT per card class, ...) before anything reads them
     common_arch_defaults_apply(params);
+    // SJTAIL (Jake 11-28): Gemma 4 keeps its 50 SWA layers wholly in the SJ-KVaRN tail, so it defaults to a q8_0 tail
+    // (sink inherits) instead of tq6_0. An explicit --sjkvarn-staging-type wins; LLAMA_SJKVARN_GEMMA_Q8TAIL=0 is the kill switch.
+    if ((params.sj_kvarn_bits_k > 0 || params.sj_kvarn_bits_v > 0) && !params.sj_kvarn_staging_type_set &&
+            !params.sj_kvarn_sink_type_set && params.sj_kvarn_staging_type == GGML_TYPE_TQ6_0) {
+        const char * q8tail = getenv("LLAMA_SJKVARN_GEMMA_Q8TAIL");
+        if (!(q8tail && std::string(q8tail) == "0") && common_arch_of_model(params.model.path) == "gemma4") {
+            params.sj_kvarn_staging_type = GGML_TYPE_Q8_0;
+            params.sj_kvarn_sink_type    = GGML_TYPE_COUNT;
+            LOG_INF("SJ-KVaRN tail q8_0 (Gemma default)\n");
+        }
+    }
     // fork UBDEFAULT (Jake 11-22): no -ub/-b given -> the dynamic ub ladder's ceiling follows the card. A 24 GB-class
     // card (smallest used GPU total >= 23,552 MiB) gets -ub 4096 -b >= 4096; smaller cards keep the default (512) and
     // their presets' values. The boot reserve and the memory fit stay at LLAMA_UB_FIT_ROWS (512) rows, so the ceiling
