@@ -705,6 +705,20 @@ void llm_graph_input_rs::fill_s_copy(const llama_memory_recurrent_context * m) {
     // a layer-range graph (LLAMA_B1) without a recurrent layer leaves s_copy unallocated. It still consumes the pending
     // rollback groups, as any graph of its ubatch does in the normal order (B1 restores them before each layer range)
     if (!s_copy || !s_copy->buffer) {
+        if (m->get_conv_span() && ((s_copy_all && s_copy_all->buffer) || (rs_col_off && rs_col_off->buffer))) {
+            // [CONVGATHER] every layer took build_rs_all so s_copy was unused; fill s_copy_all, rs_col_off and rs_off
+            std::vector<int32_t> tmp(m->get_n_rs());
+            int32_t * col_off   = nullptr;
+            uint32_t  n_col_off = 0;
+            if (rs_col_off != nullptr && rs_col_off->buffer) {
+                GGML_ASSERT(ggml_backend_buffer_is_host(rs_col_off->buffer));
+                col_off   = (int32_t *) rs_col_off->data;
+                n_col_off = (uint32_t) rs_col_off->ne[0];
+            }
+            m->fill_conv_span(tmp.data(), col_off, n_col_off);
+            fill_s_copy_all(tmp.data());
+            return;
+        }
         if (s_copy && m->b1_has_views()) {
             if (m->get_conv_span()) {
                 m->fill_conv_span(nullptr, nullptr);

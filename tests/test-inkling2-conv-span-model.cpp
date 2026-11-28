@@ -50,6 +50,22 @@ static void log_cb(ggml_log_level level, const char * text, void *) {
 
 static int g_n_vocab = 0;
 
+static void set_env(const char * key, const char * val) {
+#ifdef _WIN32
+    _putenv_s(key, val);
+#else
+    setenv(key, val, 1);
+#endif
+}
+
+static void unset_env(const char * key) {
+#ifdef _WIN32
+    _putenv_s(key, "");
+#else
+    unsetenv(key);
+#endif
+}
+
 struct script_out {
     std::vector<std::vector<float>> logits; // every output row, in order
     std::vector<int>                accepted; // seq_rm results, in order
@@ -58,9 +74,9 @@ struct script_out {
 
 static llama_context * make_ctx(const common_params & params, llama_model * model, uint32_t n_seq_max, bool span) {
     if (span) {
-        setenv("LLAMA_INKLING2_CONV_SPAN", "1", 1);
+        set_env("LLAMA_INKLING2_CONV_SPAN", "1");
     } else {
-        unsetenv("LLAMA_INKLING2_CONV_SPAN");
+        unset_env("LLAMA_INKLING2_CONV_SPAN");
     }
     auto cparams = common_context_params_to_llama(params);
     cparams.n_seq_max = n_seq_max;
@@ -279,10 +295,10 @@ static bool same(const script_out & a, const script_out & b, const char * what) 
 
 int main(int argc, char ** argv) {
     std::setlocale(LC_NUMERIC, "C");
-    setenv("LLAMA_INK_KV44", "0", 1); // F16 KV: the dummy model's heads are 32 channels (SJ-KVaRN needs 256)
+    set_env("LLAMA_INK_KV44", "0"); // F16 KV: the dummy model's heads are 32 channels (SJ-KVaRN needs 256)
     // INKREL (wide-ubatch far/near attention split) asserts on the dummy model's F16 cache (build_attn_inkrel shape check,
     // flag-independent); it does not touch the conv state, so it is off here for both arms
-    setenv("LLAMA_INKREL", "0", 1);
+    set_env("LLAMA_INKREL", "0");
     common_params params;
     common_init();
     if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_COMMON)) {
@@ -293,7 +309,7 @@ int main(int argc, char ** argv) {
         g_tol = (float) std::atof(e);
     }
     ggml_backend_load_all();
-    unsetenv("LLAMA_INKLING2_CONV_SPAN");
+    unset_env("LLAMA_INKLING2_CONV_SPAN");
     common_init_result_ptr init = common_init_from_params(params);
     llama_model * model = init->model();
     if (model == nullptr) {
@@ -320,7 +336,7 @@ int main(int argc, char ** argv) {
     } else {
         fails += !same(c1.u_rb, c1.r_rb, "C flag on: rollback right after restore vs uninterrupted");
     }
-    unsetenv("LLAMA_INKLING2_CONV_SPAN");
+    unset_env("LLAMA_INKLING2_CONV_SPAN");
     fprintf(stderr, "SPANLOG fused %d refused %d\n", g_span_fused, g_span_refused);
     if (fails == 0) {
         fprintf(stderr, "OK: conv-span model tests passed\n");
