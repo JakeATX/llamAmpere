@@ -45,6 +45,7 @@
 #include <regex>
 #include <sstream>
 #include <stdexcept>
+#include <set>
 #include <string>
 #include <vector>
 #include <mutex>
@@ -1242,6 +1243,25 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                     split_state.ne[j] += source_split_state.ne[is*ud->n_devices + j] * source_split_state.nr[is];
                 }
             }
+        }
+    }
+    if (is_inkling2 && split_state.axis >= 0 && split_state.axis < GGML_MAX_DIMS && (tc.il == 0 || tc.il == 1) &&
+            (std::regex_match(tensor_name, pattern_ffn_gate_up_weight) || std::regex_match(tensor_name, pattern_ffn_down_weight))) {
+        // [INKTSPLIT] R9: print the real hidden-axis cut of the routed experts once per tensor of layers 0 and 1 (the two
+        // rotations), so a run shows whether the shard is 576 | 576 or 512 | 640 (128-column units) and which card has which
+        static std::mutex mtx;
+        static std::set<std::string> seen;
+        std::lock_guard<std::mutex> lock(mtx);
+        if (seen.insert(tensor_name).second) {
+            std::string cut;
+            for (uint32_t is = 0; is < split_state.n_segments; is++) {
+                for (size_t j = 0; j < ud->n_devices; j++) {
+                    cut += (j == 0 ? (is == 0 ? "" : " ; ") : " | ") + std::to_string(split_state.ne[is*ud->n_devices + j]);
+                }
+                cut += " x" + std::to_string(split_state.nr[is]);
+            }
+            LLAMA_LOG_INFO("%s: [INKTSPLIT] R9 cut %s (%s, axis %d): %s\n", __func__, tensor_name.c_str(),
+                ggml_type_name(tensor->type), (int) split_state.axis, cut.c_str());
         }
     }
     return split_state;
