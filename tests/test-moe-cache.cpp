@@ -985,6 +985,31 @@ static bool run_capability_queries(
             printf("cache-capabilities type=%s: %s\n", ggml_type_name(type), type_ok ? "OK" : "FAIL");
             ok &= type_ok;
         }
+        // Flash-Next exact shapes for AIF25_V3 (155: K=2560, M=640, 524,800 B/exp) and AIF25_V3_128 (156: K=640, M=2560, 537,600 B/exp)
+        {
+            const struct { ggml_type type; int64_t k; int64_t m; size_t expected_bytes; int64_t bad_k; } aif_cases[] = {
+                { GGML_TYPE_AIF25_V3,     2560,  640, 524800u, 640 },
+                { GGML_TYPE_AIF25_V3_128,  640, 2560, 537600u, 192 },
+            };
+            for (const auto & tc : aif_cases) {
+                bool type_ok = true;
+                const size_t bytes = ggml_row_size(tc.type, tc.k) * (size_t) tc.m;
+                type_ok &= bytes == tc.expected_bytes;
+                set_env("GGML_MOE_CACHE_AI", nullptr);
+                type_ok &= api.query_shape(tc.type, tc.k, tc.m, 512, bytes, &shape) == 1;
+                type_ok &= shape.pool_bytes == bytes * 64;
+                type_ok &= shape.minimum_bytes == shape.scratch_bytes + shape.pool_bytes;
+                // Invalid K (not multiple of span) or M (not multiple of 16) must be cleanly rejected
+                type_ok &= api.query_shape(tc.type, tc.bad_k, tc.m, 512, bytes, &shape) == 0;
+                type_ok &= api.query_shape(tc.type, tc.k, tc.m - 8, 512, ggml_row_size(tc.type, tc.k) * (size_t) (tc.m - 8), &shape) == 0;
+                // Kill switch GGML_MOE_CACHE_AI=0 must disable caching cleanly
+                set_env("GGML_MOE_CACHE_AI", "0");
+                type_ok &= api.query_shape(tc.type, tc.k, tc.m, 512, bytes, &shape) == 0;
+                printf("cache-capabilities type=%s (K=%lld M=%lld bytes=%zu): %s\n",
+                        ggml_type_name(tc.type), (long long) tc.k, (long long) tc.m, bytes, type_ok ? "OK" : "FAIL");
+                ok &= type_ok;
+            }
+        }
         set_env("GGML_MOE_CACHE_AI", nullptr);
     }
 
@@ -6317,6 +6342,226 @@ static bool run_device_argsort_view(ggml_backend_t gpu, ggml_backend_t cpu,
     return ok;
 }
 
+// Flash-Next exact-shape AIF25_V3 (155: K=2560, M=640) + AIF25_V3_128 (156: K=640, M=2560) end-to-end cache test:
+// exercises device-table compute (hit/miss split, paired up+gate+SwiGLU, down projection, skipped IDs) AND
+// host-dispatched slot compute against exact CPU ggml_cpu_aif25v3_mul_mat_id.
+static bool run_device_aif25_v3_flashnext(ggml_backend_t gpu, ggml_backend_t cpu, log_capture & capture) {
+    bool all_ok = true;
+    constexpr int64_t fn_k_ug  = 2560;
+    constexpr int64_t fn_m_ug  = 640;
+    constexpr int64_t fn_k_dn  = 640;
+    constexpr int64_t fn_m_dn  = 2560;
+    constexpr int64_t fn_exp   = 64; // >= moe_cache_pool_slots_min
+    constexpr int64_t fn_used  = 8;
+
+    ggml_init_params wp = { 8 * ggml_tensor_overhead(), nullptr, true };
+    ggml_context * wctx = ggml_init(wp);
+    ggml_tensor * w_up   = ggml_new_tensor_3d(wctx, GGML_TYPE_AIF25_V3,     fn_k_ug, fn_m_ug, fn_exp);
+    ggml_tensor * w_gate = ggml_new_tensor_3d(wctx, GGML_TYPE_AIF25_V3,     fn_k_ug, fn_m_ug, fn_exp);
+    ggml_tensor * w_down = ggml_new_tensor_3d(wctx, GGML_TYPE_AIF25_V3_128, fn_k_dn, fn_m_dn, fn_exp);
+    ggml_set_name(w_up,   "blk.0.ffn_up_exps.weight");
+    ggml_set_name(w_gate, "blk.0.ffn_gate_exps.weight");
+    ggml_set_name(w_down, "blk.0.ffn_down_exps.weight");
+    ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx, cpu);
+    ggml_backend_buffer_set_usage(wbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+    auto fill_aif = [&](ggml_tensor * t, float phase) {
+        const int64_t K = t->ne[0], M = t->ne[1], E = t->ne[2];
+        const size_t exp_b = ggml_row_size(t->type, K) * (size_t) M;
+        std::vector<float> f32((size_t) K * (size_t) M);
+        std::vector<uint8_t> q(ggml_nbytes(t));
+        // Quantize 8 distinct expert patterns and tile across fn_exp for fast deterministic setup
+        for (int64_t e = 0; e < 8; ++e) {
+            for (size_t i = 0; i < f32.size(); ++i) {
+                f32[i] = 0.14f * std::sin((float)((i + (size_t) e * 131) % 1009) * (0.017f + phase));
+            }
+            const size_t wrote = ggml_quantize_chunk(t->type, f32.data(), q.data() + (size_t) e * exp_b, 0, M, K, nullptr);
+            all_ok &= (wrote == exp_b);
+        }
+        for (int64_t e = 8; e < E; ++e) {
+            memcpy(q.data() + (size_t) e * exp_b, q.data() + (size_t) (e & 7) * exp_b, exp_b);
+        }
+        ggml_backend_tensor_set(t, q.data(), 0, q.size());
+    };
+    fill_aif(w_up,   0.000f);
+    fill_aif(w_gate, 0.011f);
+    fill_aif(w_down, 0.023f);
+
+    // 1. Device-table compute: paired up+gate+SwiGLU + down projection across T=1, 5, 10 with hot+cold mix,
+    //    >8 matching routes per expert (multi-chunk streaming loop), and skipped ID (-1) zeroing
+    for (int tokens : {1, 5, 10}) {
+        configure_cache(nullptr, "64");
+        set_env("GGML_CUDA_MOE_CACHE_BUDGET_MB", "96"); // 2 distinct pools * 64 min slots (~65 MiB) + scratch
+        set_env("GGML_MOE_CACHE_AI", "1");
+        set_env("GGML_MOE_CACHE_DEVICE", "1");
+        set_env("GGML_MOE_CACHE_DEVICE_STATS", "1");
+        set_env("GGML_MOE_CACHE_DEVICE_FUSED", "1");
+        set_env("GGML_MOE_HIT_FUSED", "1");
+        capture.clear();
+
+        ggml_init_params ip = { 16 * ggml_tensor_overhead(), nullptr, true };
+        ggml_context * ictx[2] = { ggml_init(ip), ggml_init(ip) };
+        ggml_backend_t bes[2]  = { cpu, gpu };
+        ggml_tensor * a_ug[2], * a_dn[2], * ids[2];
+        ggml_backend_buffer_t ibuf[2];
+
+        std::vector<float> h_ug((size_t) fn_k_ug * (size_t) tokens);
+        for (size_t i = 0; i < h_ug.size(); ++i) { h_ug[i] = 0.22f * std::cos((float) i * 0.019f); }
+        std::vector<float> h_dn((size_t) fn_k_dn * (size_t) fn_used * (size_t) tokens);
+        for (size_t i = 0; i < h_dn.size(); ++i) { h_dn[i] = 0.19f * std::sin((float) i * 0.023f); }
+        std::vector<int32_t> h_ids((size_t) fn_used * (size_t) tokens);
+        for (int t = 0; t < tokens; ++t) {
+            for (int u = 0; u < fn_used; ++u) {
+                // Mix hot (0..15) and cold (40..63); u==0 always hits hot expert 0 (>8 routes at T=10)
+                if (u == 0) {
+                    h_ids[(size_t) t * fn_used + u] = 0;
+                } else if (tokens == 10 && t == 9 && u == fn_used - 1) {
+                    h_ids[(size_t) t * fn_used + u] = -1; // skipped/invalid route zeroing
+                } else {
+                    h_ids[(size_t) t * fn_used + u] = (u < 4) ? (1 + ((t + u * 3) % 15)) : (40 + ((t + u * 5) % 24));
+                }
+            }
+        }
+        for (int b = 0; b < 2; ++b) {
+            a_ug[b] = ggml_new_tensor_3d(ictx[b], GGML_TYPE_F32, fn_k_ug, 1, tokens);
+            a_dn[b] = ggml_new_tensor_3d(ictx[b], GGML_TYPE_F32, fn_k_dn, fn_used, tokens);
+            ids[b]  = ggml_new_tensor_2d(ictx[b], GGML_TYPE_I32, fn_used, tokens);
+            ibuf[b] = ggml_backend_alloc_ctx_tensors(ictx[b], bes[b]);
+            ggml_backend_tensor_set(a_ug[b], h_ug.data(), 0, h_ug.size() * sizeof(float));
+            ggml_backend_tensor_set(a_dn[b], h_dn.data(), 0, h_dn.size() * sizeof(float));
+            ggml_backend_tensor_set(ids[b],  h_ids.data(), 0, h_ids.size() * sizeof(int32_t));
+        }
+
+        test_graph ref_ug = make_fused_graph(cpu, w_up, w_gate, a_ug[0], ids[0]);
+        test_graph gpu_ug = make_fused_graph(gpu, w_up, w_gate, a_ug[1], ids[1]);
+        test_graph ref_dn = make_graph(cpu, w_down, a_dn[0], ids[0]);
+        test_graph gpu_dn = make_graph(gpu, w_down, a_dn[1], ids[1]);
+
+        bool ok = ggml_backend_graph_compute(cpu, ref_ug.graph) == GGML_STATUS_SUCCESS &&
+                  ggml_backend_graph_compute(cpu, ref_dn.graph) == GGML_STATUS_SUCCESS;
+        std::vector<float> exp_ug(ggml_nelements(ref_ug.out)), got_ug(exp_ug.size());
+        std::vector<float> exp_dn(ggml_nelements(ref_dn.out)), got_dn(exp_dn.size());
+        ggml_backend_tensor_get(ref_ug.out, exp_ug.data(), 0, exp_ug.size() * sizeof(float));
+        ggml_backend_tensor_get(ref_dn.out, exp_dn.data(), 0, exp_dn.size() * sizeof(float));
+
+        const auto api = active_api();
+        void * session = create_direct_session(gpu, cpu);
+        ggml_moe_cache_tensor_desc descs[3] = {
+            { w_up->name,   w_up->data,   w_up->nb[2],   fn_k_ug, fn_m_ug, fn_exp, (int32_t) GGML_TYPE_AIF25_V3     },
+            { w_gate->name, w_gate->data, w_gate->nb[2], fn_k_ug, fn_m_ug, fn_exp, (int32_t) GGML_TYPE_AIF25_V3     },
+            { w_down->name, w_down->data, w_down->nb[2], fn_k_dn, fn_m_dn, fn_exp, (int32_t) GGML_TYPE_AIF25_V3_128 },
+        };
+        std::vector<uint64_t> usage(fn_exp, 0);
+        for (int e = 0; e < 16; ++e) { usage[e] = 100; }
+        const uint64_t * counts[3] = { usage.data(), usage.data(), usage.data() };
+        const bool prepared = session && api.warm(session, descs, counts, 3) > 0 &&
+                api.device_prepare(session, descs, 3) == 1;
+        ok &= prepared;
+        if (prepared) {
+            api.session_enter(session);
+            ok &= ggml_backend_graph_compute(gpu, gpu_ug.graph) == GGML_STATUS_SUCCESS;
+            ok &= ggml_backend_graph_compute(gpu, gpu_dn.graph) == GGML_STATUS_SUCCESS;
+            api.session_leave(session);
+            ggml_backend_tensor_get(gpu_ug.out, got_ug.data(), 0, got_ug.size() * sizeof(float));
+            ggml_backend_tensor_get(gpu_dn.out, got_dn.data(), 0, got_dn.size() * sizeof(float));
+            ok &= compare_output(exp_ug, got_ug, 5e-4);
+            ok &= compare_output(exp_dn, got_dn, 5e-4);
+        }
+        if (session) { api.session_destroy(session); }
+        const std::string log = capture.get();
+        ok &= max_field_value(log, "dispatches=") == 3;
+        ok &= max_field_value(log, "hits=") > 0;
+        ok &= max_field_value(log, "misses=") > 0;
+        if (!ok) {
+            fprintf(stderr, "cache-aif25v3-flashnext T=%d log:\n%s", tokens, log.c_str());
+        }
+        printf("cache-aif25v3-flashnext device T=%d (155 up+gate+SwiGLU + 156 down): %s\n", tokens, ok ? "OK" : "FAIL");
+        all_ok &= ok;
+
+        free_graph(ref_ug); free_graph(gpu_ug);
+        free_graph(ref_dn); free_graph(gpu_dn);
+        for (int b = 0; b < 2; ++b) {
+            ggml_backend_buffer_free(ibuf[b]);
+            ggml_free(ictx[b]);
+        }
+    }
+
+    // 2. Host-dispatched slot compute (api.begin/plan/dispatch/collect/end -> k_aif25v3_moe_cache_slot_mmv)
+    {
+        configure_cache(nullptr, "64");
+        set_env("GGML_CUDA_MOE_CACHE_BUDGET_MB", "64"); // 64 min slots * 537,600 B (~33 MiB) + scratch
+        set_env("GGML_MOE_CACHE_AI", "1");
+        set_env("GGML_MOE_CACHE_DEVICE", "0");
+        capture.clear();
+        const auto api = active_api();
+        void * session = create_direct_session(gpu, cpu);
+        bool ok = session != nullptr;
+        if (session) {
+            constexpr int n_tok_host = 2;
+            constexpr int n_rows_host = (int) fn_used * n_tok_host;
+            ggml_moe_cache_tensor_desc desc = {
+                w_down->name, w_down->data, w_down->nb[2], fn_k_dn, fn_m_dn, fn_exp, (int32_t) GGML_TYPE_AIF25_V3_128
+            };
+            std::vector<uint64_t> usage(fn_exp, 0);
+            for (int e = 0; e < 16; ++e) { usage[e] = 100; }
+            const uint64_t * counts[1] = { usage.data() };
+            ok &= api.warm(session, &desc, counts, 1) > 0;
+
+            ggml_init_params ip = { 8 * ggml_tensor_overhead(), nullptr, true };
+            ggml_context * ictx = ggml_init(ip);
+            ggml_tensor * a = ggml_new_tensor_3d(ictx, GGML_TYPE_F32, fn_k_dn, fn_used, n_tok_host);
+            ggml_tensor * ids = ggml_new_tensor_2d(ictx, GGML_TYPE_I32, fn_used, n_tok_host);
+            ggml_backend_buffer_t ibuf = ggml_backend_alloc_ctx_tensors(ictx, cpu);
+            std::vector<float> h_a((size_t) fn_k_dn * n_rows_host);
+            for (size_t i = 0; i < h_a.size(); ++i) { h_a[i] = 0.17f * std::cos((float) i * 0.031f); }
+            std::vector<int32_t> h_ids(n_rows_host);
+            for (int i = 0; i < n_rows_host; ++i) { h_ids[i] = (i * 3) % 8; }
+            ggml_backend_tensor_set(a, h_a.data(), 0, h_a.size() * sizeof(float));
+            ggml_backend_tensor_set(ids, h_ids.data(), 0, h_ids.size() * sizeof(int32_t));
+            test_graph ref = make_graph(cpu, w_down, a, ids);
+            ok &= ggml_backend_graph_compute(cpu, ref.graph) == GGML_STATUS_SUCCESS;
+            std::vector<float> expected(ggml_nelements(ref.out));
+            ggml_backend_tensor_get(ref.out, expected.data(), 0, expected.size() * sizeof(float));
+
+            std::vector<float> got(expected.size(), -999.0f);
+            std::vector<int32_t> slots(n_rows_host, -1);
+            std::vector<const float *> act_ptrs(n_rows_host);
+            std::vector<float *> dst_ptrs(n_rows_host);
+            for (int i = 0; i < n_rows_host; ++i) {
+                act_ptrs[i] = h_a.data() + (size_t) i * fn_k_dn;
+                dst_ptrs[i] = got.data() + (size_t) i * fn_m_dn;
+            }
+            api.session_enter(session);
+            void * node = api.begin(w_down->name, w_down->data, w_down->nb[2], fn_k_dn, fn_m_dn,
+                    (int) GGML_TYPE_AIF25_V3_128, fn_exp, n_tok_host, n_rows_host);
+            ok &= node != nullptr;
+            if (node) {
+                const int n_hits = api.plan(node, h_ids.data(), n_rows_host, slots.data());
+                ok &= (n_hits == n_rows_host);
+                if (n_hits == n_rows_host) {
+                    ok &= api.dispatch(node, (int) GGML_TYPE_AIF25_V3_128, fn_k_dn, fn_m_dn,
+                            n_hits, slots.data(), act_ptrs.data()) == 1;
+                    ok &= api.collect(node, n_hits, dst_ptrs.data(), fn_m_dn) == 1;
+                }
+                api.end(node);
+            }
+            api.session_leave(session);
+            ok &= compare_output(expected, got, 5e-4);
+
+            free_graph(ref);
+            ggml_backend_buffer_free(ibuf);
+            ggml_free(ictx);
+            api.session_destroy(session);
+        }
+        printf("cache-aif25v3-flashnext host-slot T=2 (156 down): %s\n", ok ? "OK" : "FAIL");
+        all_ok &= ok;
+    }
+
+    ggml_backend_buffer_free(wbuf);
+    ggml_free(wctx);
+    return all_ok;
+}
+
 // fork: exercise independent hot/cold gate and up tables through actual CUDA graph replay.
 static bool run_device_fused_tables(ggml_backend_t gpu, ggml_backend_t cpu, log_capture & capture) {
     auto fusion_count = (int64_t (*)(ggml_backend_t, const char *)) ggml_backend_reg_get_proc_address(
@@ -8293,6 +8538,12 @@ int main(int argc, char ** argv) {
 #endif
     if (argc == 2 && strcmp(argv[1], "--device-fused-tables-only") == 0) {
         const bool ok = provider_is_cuda && run_device_fused_tables(gpu, cpu, capture);
+        ggml_backend_free(gpu);
+        ggml_backend_free(cpu);
+        return !provider_is_cuda ? 77 : ok ? 0 : 1;
+    }
+    if (argc == 2 && strcmp(argv[1], "--aif25-v3-only") == 0) {
+        const bool ok = provider_is_cuda && run_capability_queries(provider_device, cpu) && run_device_aif25_v3_flashnext(gpu, cpu, capture);
         ggml_backend_free(gpu);
         ggml_backend_free(cpu);
         return !provider_is_cuda ? 77 : ok ? 0 : 1;
