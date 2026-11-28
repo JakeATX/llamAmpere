@@ -1501,8 +1501,9 @@ static bool compute_imatrix(llama_context * ctx, const common_params & params, c
             LOG_ERR("%s: LLAMA_IMATRIX_TOKEN_WEIGHTS has %zu weights for %zu tokens\n", __func__, tok_w.size(), tokens.size());
             return false;
         }
-        if (params.n_ubatch < params.n_batch || params.n_batch > n_ctx || nextn != nullptr) {
-            LOG_ERR("%s: LLAMA_IMATRIX_TOKEN_WEIGHTS needs -ub >= -b, -b <= -c (one sequence per batch) and no --nextn\n", __func__);
+        if ((int32_t) llama_n_ubatch(ctx) < params.n_batch || params.n_batch > n_ctx || nextn != nullptr) {
+            LOG_ERR("%s: LLAMA_IMATRIX_TOKEN_WEIGHTS needs -ub >= -b (effective ubatch=%u, batch=%d), -b <= -c (one sequence per batch) and no --nextn\n",
+                    __func__, llama_n_ubatch(ctx), params.n_batch);
             return false;
         }
         double sw = 0.0;

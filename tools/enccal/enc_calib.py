@@ -25,7 +25,7 @@ import numpy as np
 
 # ------------------------------------------------------------------------------------------------------------ gen
 def _post(base, path, body, t=3000):
-    r = urllib.request.Request(base + path, data=json.dumps(body).encode(), headers={'Content-Type': 'application/json'})
+    r = urllib.request.Request(base.rstrip('/') + path, data=json.dumps(body).encode(), headers={'Content-Type': 'application/json'})
     return json.loads(urllib.request.urlopen(r, timeout=t).read().decode())
 
 
@@ -45,12 +45,14 @@ def _one(a, item, k):
     ids = np.array(pids + g, np.int32)
     m = np.zeros(len(ids), np.uint8); m[len(pids):] = 1
     ids.tofile(fp + '.i32'); m.tofile(fp + '.u8')
-    json.dump(dict(id=item.get('id', k), prompt_tokens=len(pids), generated=len(g), stop_type=res.get('stop_type')),
-              open(fp + '.json', 'w'))
+    with open(fp + '.json.tmp', 'w') as fo:
+        json.dump(dict(id=item.get('id', k), prompt_tokens=len(pids), generated=len(g), stop_type=res.get('stop_type')), fo)
+    os.replace(fp + '.json.tmp', fp + '.json')
 
 
 def cmd_gen(a):
-    items = [json.loads(l) for l in open(a.prompts) if l.strip()]
+    with open(a.prompts) as fi:
+        items = [json.loads(l) for l in fi if l.strip()]
     os.makedirs(a.out + '.parts', exist_ok=True)
     todo = list(enumerate(items)); lock = threading.Lock(); err = []
     def worker():
@@ -61,21 +63,27 @@ def cmd_gen(a):
                 k, it = todo.pop(0)
             try:
                 _one(a, it, k)
-            except Exception as e:  # keep going on the other samples; report at the end
+            except Exception as e:
                 with lock:
                     err.append((k, repr(e)))
     th = [threading.Thread(target=worker) for _ in range(a.parallel)]
     [t.start() for t in th]; [t.join() for t in th]
     pdir = a.out + '.parts'
     ks = sorted(int(f[:-5]) for f in os.listdir(pdir) if f.endswith('.json'))
-    ids = np.concatenate([np.fromfile(os.path.join(pdir, f'{k:05d}.i32'), np.int32) for k in ks])
-    msk = np.concatenate([np.fromfile(os.path.join(pdir, f'{k:05d}.u8'), np.uint8) for k in ks])
-    meta = [json.load(open(os.path.join(pdir, f'{k:05d}.json'))) for k in ks]
+    ids = np.concatenate([np.fromfile(os.path.join(pdir, f'{k:05d}.i32'), np.int32) for k in ks]) if ks else np.empty(0, np.int32)
+    msk = np.concatenate([np.fromfile(os.path.join(pdir, f'{k:05d}.u8'), np.uint8) for k in ks]) if ks else np.empty(0, np.uint8)
+    meta = []
+    for k in ks:
+        with open(os.path.join(pdir, f'{k:05d}.json')) as fi:
+            meta.append(json.load(fi))
     ids.tofile(a.out + '.i32'); msk.tofile(a.out + '.u8')
-    json.dump(dict(samples=meta, tokens=int(ids.size), generated=int(msk.sum()), temp=a.temp, seed=a.seed,
-                   n_predict=a.n_predict, reasoning=a.reasoning, errors=err), open(a.out + '.json', 'w'), indent=1)
+    with open(a.out + '.json', 'w') as fo:
+        json.dump(dict(samples=meta, tokens=int(ids.size), generated=int(msk.sum()), temp=a.temp, seed=a.seed,
+                       n_predict=a.n_predict, reasoning=a.reasoning, errors=err), fo, indent=1)
     print(f'GEN samples={len(ks)}/{len(items)} tokens={ids.size} generated={int(msk.sum())} errors={len(err)}')
     if err:
+        for k, msg in err[:5]:
+            print(f'ERROR sample {k}: {msg}', file=sys.stderr)
         sys.exit(1)
 
 

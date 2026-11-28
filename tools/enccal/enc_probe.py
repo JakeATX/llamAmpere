@@ -203,8 +203,11 @@ def cmd_relmse(a):
     R, C = gguf.GGUFReader(a.ref), gguf.GGUFReader(a.cand)
     tr, tc = _tensor(R, a.tensor), _tensor(C, a.tensor)
     def scale(rd):
+        if not a.tensor.endswith('.weight'):
+            return None
+        sn = a.tensor[:-len('.weight')] + '.scale'
         for u in rd.tensors:
-            if u.name == a.tensor[:-len('.weight')] + '.scale':
+            if u.name == sn:
                 return np.asarray(u.data, np.float32).reshape(-1)
     sr, scn = scale(R), scale(C)
     n = tr.data.shape[0] if tr.data.ndim == 3 else 1
@@ -216,7 +219,7 @@ def cmd_relmse(a):
         if sr is not None: wr = wr * sr[e % sr.size]
         if scn is not None: wc = wc * scn[e % scn.size]
         num += ((wc - wr) ** 2).sum(); den += (wr ** 2).sum()
-    print(f'RELMSE {a.tensor} experts={list(idx)} relmse={num / den:.5f}')
+    print(f'RELMSE {a.tensor} experts={list(idx)} relmse={num / max(den, 1e-30):.5f}')
 
 
 # ----------------------------------------------------------------------------------------------------------- rank
@@ -278,7 +281,7 @@ def cmd_rank(a):
     for fmt, _ in anchors:
         pool = [(r['role'], r[f'meas_{fmt}'] / r['probe']) for r in rows
                 if r['probe'] and r['probe'] > 0 and r[f'meas_{fmt}'] is not None]
-        allr = [q for _, q in pool]
+        allr = [q for ro, q in pool if ro in ('gu', 'dn')]
         for role in {r['role'] for r in rows}:
             rr = [q for ro, q in pool if ro == role]
             src = rr if len(rr) >= a.min_pairs else (allr if role in ('gu', 'dn') and len(allr) >= a.min_pairs else [])
@@ -325,24 +328,27 @@ def cmd_alloc(a):
             bpw = mb[fm] * 8e6 / S['elements'][role]
             if role in ('gu', 'dn') and bpw < a.floor_bits:
                 continue
-            val = r.get(f'meas_{fm}') if a.prefer_measured and r.get(f'meas_{fm}') else r.get(f'pred_{fm}')
+            val = r.get(f'meas_{fm}') if a.prefer_measured and r.get(f'meas_{fm}') else (r.get(f'pred_{fm}') or r.get(f'meas_{fm}'))
             if not val:
                 continue
             opts.append((fm, mb[fm] - mb[base], float(val)))
         groups.append((tid, opts))
     base_mb = a.base_bytes / 1e6
+    # shift savings relative to each group's largest option so size upgrades (dmb > 0) stay non-negative in DP indexing
+    his = [max(o[1] for o in g) for _, g in groups]
+    max_mb = base_mb + sum(his)
     for bud in a.budget_gb:
-        cap = int(math.ceil(base_mb - bud * 1e3))
-        if cap <= 0:
+        cap = max(0, int(math.ceil(max_mb - bud * 1e3)))
+        if cap == 0 and base_mb <= bud * 1e3 and all(all(o[2] >= 0.0 for o in g) for _, g in groups):
             print(f'budget {bud} GB: base already fits'); continue
         INF = float('inf'); dp = [0.0] + [INF] * cap; back = []
-        for _, g in groups:
+        for hi, (_, g) in zip(his, groups):
             nd = [INF] * (cap + 1); nb = [None] * (cap + 1)
             for s in range(cap + 1):
                 if dp[s] == INF:
                     continue
                 for i, (_, dmb, k) in enumerate(g):
-                    t = min(cap, s + int(round(-dmb)))
+                    t = min(cap, s + int(round(hi - dmb)))
                     if dp[s] + k < nd[t]:
                         nd[t] = dp[s] + k; nb[t] = (s, i)
             dp = nd; back.append(nb)
@@ -354,7 +360,7 @@ def cmd_alloc(a):
         sel.reverse()
         saved = -sum(o[1] for _, o in sel)
         print(f'budget {bud} GB: predicted summed delta {dp[cap]:+.6f}, est size {(base_mb - saved) / 1e3:.3f} GB')
-        print('  ' + ' '.join(f'{t}={o[0]}' for t, o in sel if o[1] != 0.0))
+        print('  ' + ' '.join(f'{t}={o[0]}' for (_, g), (t, o) in zip(groups, sel) if o[0] != g[0][0]))
 
 
 def main():
