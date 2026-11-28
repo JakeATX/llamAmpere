@@ -17,6 +17,7 @@
 #include "unicode.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cinttypes>
 #include <climits>
 #include <cmath>
@@ -1565,6 +1566,39 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
     }
 }
 
+// SJTAIL (Jake 11-28): Gemma 4 keeps its 50 SWA layers wholly in the SJ-KVaRN tail, so it defaults to a q8_0 tail
+// (sink inherits) instead of tq6_0. LLAMA_SJKVARN_GEMMA_Q8TAIL=0/false/off is the kill switch.
+bool common_sjkvarn_gemma_q8tail(const std::string & model_path) {
+    const char * v = getenv("LLAMA_SJKVARN_GEMMA_Q8TAIL");
+    if (v) {
+        std::string s(v);
+        std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return (char) std::tolower(c); });
+        if (s == "0" || s == "false" || s == "off" || s == "no") {
+            return false;
+        }
+    }
+    return common_arch_of_model(model_path) == "gemma4";
+}
+
+// One place for every common_params path (common_init_result, common_measure_memory, batched-bench, fit-params):
+// an explicit --sjkvarn-staging-type / --sjkvarn-sink-type / --tiered-tq (CLI or env) wins; a card preset's values do not.
+void common_sjkvarn_tail_default_apply(common_params & params) {
+    if (params.sj_kvarn_bits_k == 0 && params.sj_kvarn_bits_v == 0) {
+        return;
+    }
+    if (params.sj_kvarn_staging_type != GGML_TYPE_TQ6_0) {
+        return;
+    }
+    const bool user_set = !params.sj_kvarn_tail_from_preset &&
+            (params.sj_kvarn_staging_type_set || params.sj_kvarn_sink_type_set);
+    if (user_set || !common_sjkvarn_gemma_q8tail(params.model.path)) {
+        return;
+    }
+    params.sj_kvarn_staging_type = GGML_TYPE_Q8_0;
+    params.sj_kvarn_sink_type    = GGML_TYPE_COUNT;
+    LOG_INF("SJ-KVaRN tail q8_0 (Gemma default%s)\n", params.sj_kvarn_tail_from_preset ? ", over the card preset's tq6_0" : "");
+}
+
 common_init_result::common_init_result(common_params & params, bool model_only) :
     pimpl(new impl{}) {
     // [EXACTHEAD] LLAMA_D1_HEAD=@model/<file>: the exact-head add-on file beside the model (off when unset)
@@ -1582,17 +1616,7 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     }
     // fork DEFPATH: the arch table's env values (LLAMA_LEAN_PROMPT per card class, ...) before anything reads them
     common_arch_defaults_apply(params);
-    // SJTAIL (Jake 11-28): Gemma 4 keeps its 50 SWA layers wholly in the SJ-KVaRN tail, so it defaults to a q8_0 tail
-    // (sink inherits) instead of tq6_0. An explicit --sjkvarn-staging-type wins; LLAMA_SJKVARN_GEMMA_Q8TAIL=0 is the kill switch.
-    if ((params.sj_kvarn_bits_k > 0 || params.sj_kvarn_bits_v > 0) && !params.sj_kvarn_staging_type_set &&
-            !params.sj_kvarn_sink_type_set && params.sj_kvarn_staging_type == GGML_TYPE_TQ6_0) {
-        const char * q8tail = getenv("LLAMA_SJKVARN_GEMMA_Q8TAIL");
-        if (!(q8tail && std::string(q8tail) == "0") && common_arch_of_model(params.model.path) == "gemma4") {
-            params.sj_kvarn_staging_type = GGML_TYPE_Q8_0;
-            params.sj_kvarn_sink_type    = GGML_TYPE_COUNT;
-            LOG_INF("SJ-KVaRN tail q8_0 (Gemma default)\n");
-        }
-    }
+    common_sjkvarn_tail_default_apply(params); // SJTAIL: Gemma 4 q8_0 tail default
     // fork UBDEFAULT (Jake 11-22): no -ub/-b given -> the dynamic ub ladder's ceiling follows the card. A 24 GB-class
     // card (smallest used GPU total >= 23,552 MiB) gets -ub 4096 -b >= 4096; smaller cards keep the default (512) and
     // their presets' values. The boot reserve and the memory fit stay at LLAMA_UB_FIT_ROWS (512) rows, so the ceiling

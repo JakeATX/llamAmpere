@@ -1087,6 +1087,9 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
             }
         }
         defaults.apply_to_params(params);
+        // SJTAIL: the preset's --sjkvarn-staging-type/--sjkvarn-sink-type are not the user's choice; the Gemma q8_0 tail
+        // default may replace them (an env or CLI value parsed after this clears the flag again)
+        params.sj_kvarn_tail_from_preset = params.sj_kvarn_staging_type_set || params.sj_kvarn_sink_type_set;
         params.card_preset_fit_target = !is_explicit("--fit-target");
     }
 
@@ -3279,6 +3282,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             }
             params.sj_kvarn_staging_type = kv_cache_type_from_str(value);
             params.sj_kvarn_staging_type_set = true;
+            params.sj_kvarn_tail_from_preset = false; // a card preset sets it back after its own apply
             // the default F16 sink exists only beside TQ6 staging; other staging types inherit unless --sjkvarn-sink-type was given
             if (!params.sj_kvarn_sink_type_set) {
                 params.sj_kvarn_sink_type = params.sj_kvarn_staging_type == GGML_TYPE_TQ6_0 ? GGML_TYPE_F16 : GGML_TYPE_COUNT;
@@ -3294,6 +3298,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             }
             params.sj_kvarn_sink_type = value == "f16" ? GGML_TYPE_F16 : GGML_TYPE_COUNT;
             params.sj_kvarn_sink_type_set = true;
+            params.sj_kvarn_tail_from_preset = false;
         }
     ).set_env("LLAMA_ARG_SJKVARN_SINK_TYPE"));
     add_opt(common_arg(
@@ -3315,6 +3320,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.sj_kvarn_body_type = GGML_TYPE_TURBO4_0;
             params.sj_kvarn_staging_type = GGML_TYPE_TQ6_0;
             params.sj_kvarn_staging_type_set = true;
+            params.sj_kvarn_tail_from_preset = false;
             params.sj_kvarn_sink_type = GGML_TYPE_F16;
             params.sj_kvarn_sink = 128;
             params.sj_kvarn_tail = 8192;
