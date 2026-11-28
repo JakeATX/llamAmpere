@@ -118,6 +118,7 @@ static __global__ void __launch_bounds__(WARPS * 32, MINB) turbo_ids_mmv(
     };
 
     uint4 nx[2];
+    (void) nx;
     auto prefetch_x = [&](int i) {
         if constexpr (PREFETCH_X) {
             const int kc = warp + i * WARPS;
@@ -155,7 +156,6 @@ static __global__ void __launch_bounds__(WARPS * 32, MINB) turbo_ids_mmv(
         if (i + 1 < nmy) load_stage(i + 1, 1 - slot);
         cp_async_commit();
 
-        const int kc = warp + i * WARPS;
         const uint8_t * st = ring + slot * ST;
         const uint32_t * tw = (const uint32_t *) st;
         const half * sd = (const half *) (st + CHB);
@@ -168,6 +168,7 @@ static __global__ void __launch_bounds__(WARPS * 32, MINB) turbo_ids_mmv(
             prefetch_x(i + 1);
         } else if (live_c) {
             // exact PERM B-fragment remap for whole-row tiles (4j + t) on standard un-reordered Xq
+            const int kc = warp + i * WARPS;
             const int8_t * x = Xq + xr * K + kc * 128 + 64 * (t & 1) + 4 * (t >> 1);
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
