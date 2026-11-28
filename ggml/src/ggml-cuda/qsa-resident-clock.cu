@@ -2398,8 +2398,8 @@ void ggml_cuda_lsa_page_prepare(ggml_backend_cuda_context & ctx, const ggml_tens
         lsa_page_prefetch(ctx, e, static_cast<const int32_t *>(dst->src[6]->data), m16, pitch, nrows);
     }
     const int per_block = 8;
-    // HOSTKV-RECLAIM: stage_ctl was sized for it at layout time (lsa_stage_reclaim_on), ahead still live
-    const int reclaim = e->map.ahead_list && !lsa_ahead_blocked && lsa_stage_reclaim_on(e->map) ? 1 : 0;
+    // HOSTKV-RECLAIM: stage_ctl was sized for it at layout time (lsa_stage_reclaim_on); only when ahead applied (first > 0)
+    const int reclaim = apply && lsa_stage_reclaim_on(e->map) ? 1 : 0;
     lsa_page_mark<<<(e->map.records + per_block - 1)/per_block, per_block*WARP_SIZE, 0, ctx.stream()>>>(
         e->map, static_cast<const int32_t *>(dst->src[6]->data), m16, pitch, nrows, lsa_fetch_cap(e->map.slots), 0, reclaim);
     CUDA_CHECK(cudaGetLastError());
