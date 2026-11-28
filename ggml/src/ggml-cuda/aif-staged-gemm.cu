@@ -214,9 +214,30 @@ static __global__ void __launch_bounds__(MS*NW*32) gemm(const uint8_t * __restri
     }
 }
 
+static int staged_cfg() {
+    static const int cfg = [] {
+        const char * e = getenv("GGML_CUDA_AIF_STAGED_CFG");
+        const int v = e ? atoi(e) : 0;
+        return (v == 1 || v == 2) ? v : 0;
+    }();
+    return cfg;
+}
+
+static void log_engaged_once(ggml_type type, int cfg, int M, int K, int64_t N) {
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true)) {
+        GGML_LOG_INFO("[AIF_STAGED] engaged: GGML_CUDA_AIF_STAGED_GEMM=1 cfg=%d (first launch: %s M=%d K=%d N=%lld)\n",
+                      cfg, ggml_type_name(type), M, K, (long long) N);
+    }
+}
+
 template <int B, int V, uint32_t C, int XSH, bool RS, int SC, int MS, int NW, int BN, int STAGES>
-static bool launch(const uint8_t * w, const int8_t * q, const float * scales, float * y, int M, int K, int64_t N,
-                   cudaStream_t stream) {
+static bool launch(ggml_type type, int cfg, const uint8_t * w, const int8_t * q, const float * scales, float * y,
+                   int M, int K, int64_t N, cudaStream_t stream) {
+    const int64_t gy = (N + BN - 1)/BN;
+    if (gy > 65535) {
+        return false;
+    }
     constexpr int smem = smem_bytes<B, V, MS, NW, BN, STAGES>();
     auto kern = gemm<B, V, C, XSH, RS, SC, MS, NW, BN, STAGES>;
     static std::atomic<bool> attr_set[GGML_CUDA_MAX_DEVICES] = {};
@@ -225,10 +246,7 @@ static bool launch(const uint8_t * w, const int8_t * q, const float * scales, fl
         CUDA_CHECK(cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
         attr_set[dev].store(true);
     }
-    const int64_t gy = (N + BN - 1)/BN;
-    if (gy > 65535) {
-        return false;
-    }
+    log_engaged_once(type, cfg, M, K, N);
     const dim3 grid((unsigned) ((M/16 + MS - 1)/MS), (unsigned) gy);
     kern<<<grid, MS*NW*32, smem, stream>>>(w, q, scales, y, M, K, (int) N);
     CUDA_CHECK(cudaGetLastError());
@@ -236,13 +254,13 @@ static bool launch(const uint8_t * w, const int8_t * q, const float * scales, fl
 }
 
 template <int B, int V, uint32_t C, int XSH, bool RS, int SC>
-static bool launch_cfg(const uint8_t * w, const int8_t * q, const float * scales, float * y, int M, int K, int64_t N,
-                       cudaStream_t stream) {
-    static const int cfg = [] { const char * e = getenv("GGML_CUDA_AIF_STAGED_CFG"); return e ? atoi(e) : 0; }();
+static bool launch_cfg(ggml_type type, const uint8_t * w, const int8_t * q, const float * scales, float * y,
+                       int M, int K, int64_t N, cudaStream_t stream) {
+    const int cfg = staged_cfg();
     switch (cfg) {
-        case 1:  return launch<B, V, C, XSH, RS, SC, 8, 2,  64, 3>(w, q, scales, y, M, K, N, stream);
-        case 2:  return launch<B, V, C, XSH, RS, SC, 4, 4, 128, 3>(w, q, scales, y, M, K, N, stream);
-        default: return launch<B, V, C, XSH, RS, SC, 4, 2,  64, 4>(w, q, scales, y, M, K, N, stream);
+        case 1:  return launch<B, V, C, XSH, RS, SC, 8, 2,  64, 3>(type, cfg, w, q, scales, y, M, K, N, stream);
+        case 2:  return launch<B, V, C, XSH, RS, SC, 4, 4, 128, 3>(type, cfg, w, q, scales, y, M, K, N, stream);
+        default: return launch<B, V, C, XSH, RS, SC, 4, 2,  64, 4>(type, cfg, w, q, scales, y, M, K, N, stream);
     }
 }
 
@@ -251,11 +269,7 @@ static bool launch_cfg(const uint8_t * w, const int8_t * q, const float * scales
 bool ggml_cuda_aif_staged_gemm_enabled() {
     static const bool on = [] {
         const char * e = getenv("GGML_CUDA_AIF_STAGED_GEMM");
-        const bool v = e != nullptr && atoi(e) != 0;
-        if (v) {
-            GGML_LOG_INFO("[AIF_STAGED] GGML_CUDA_AIF_STAGED_GEMM=1: fractional AI+ prompt widths take the staged GEMM\n");
-        }
-        return v;
+        return e != nullptr && atoi(e) != 0;
     }();
     return on;
 }
@@ -264,19 +278,19 @@ bool ggml_cuda_aif_staged_gemm(ggml_type type, int xsh, const uint8_t * w, const
                                int M, int K, int64_t N, cudaStream_t stream) {
     // the unit loop is unrolled by the four mmv phases: K % 512 == 0 (every 27B dense shape)
     // (so xsh == 1: one activation scale per 256 columns)
-    if (K % 512 != 0 || M % 16 != 0 || N < 1 || N > INT32_MAX || !xsh) {
+    if (K < 512 || K % 512 != 0 || M < 16 || M % 16 != 0 || N < 1 || N > INT32_MAX || xsh != 1) {
         return false;
     }
     // same template arguments as each type's magic2::mmv call in ggml_cuda_mul_mat_aif25
     switch (type) {
         case GGML_TYPE_AIF25_U:
-            return aifsg::launch_cfg<5, 2, AIF25_MUL, 1, false, 5>(w, q, scales, y, M, K, N, stream);
+            return aifsg::launch_cfg<5, 2, AIF25_MUL, 1, false, 5>(type, w, q, scales, y, M, K, N, stream);
         case GGML_TYPE_AIF25_U2:
-            return K % 640 == 0 && aifsg::launch_cfg<5, 2, AIF25_MUL, 1, true, 5>(w, q, scales, y, M, K, N, stream);
+            return K % 640 == 0 && aifsg::launch_cfg<5, 2, AIF25_MUL, 1, true, 5>(type, w, q, scales, y, M, K, N, stream);
         case GGML_TYPE_AIF25_U2_512:
-            return aifsg::launch_cfg<5, 2, AIF25_MUL, 1, true, 4>(w, q, scales, y, M, K, N, stream);
+            return aifsg::launch_cfg<5, 2, AIF25_MUL, 1, true, 4>(type, w, q, scales, y, M, K, N, stream);
         case GGML_TYPE_AIF175_U2:
-            return aifsg::launch_cfg<7, 4, AIF175_MUL, 1, true, 4>(w, q, scales, y, M, K, N, stream);
+            return aifsg::launch_cfg<7, 4, AIF175_MUL, 1, true, 4>(type, w, q, scales, y, M, K, N, stream);
         default:
             return false;
     }
