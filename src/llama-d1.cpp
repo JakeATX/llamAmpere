@@ -339,29 +339,6 @@ std::shared_ptr<llama_d1_head> llama_d1_head_open(const char * path, const llama
     close(fd);
     if (base == MAP_FAILED) { err = format("cannot mmap %s", path); return nullptr; }
     head->map_base = base;
-    {
-        // [EXACTHEAD] pre-fault the add-on at load (LLAMA_D1_PREFAULT=0 skips): a row the sampler waits on must not
-        // come from disk. LLAMA_D1_MLOCK=1 (opt-in) also pins it.
-        const char * pf = getenv("LLAMA_D1_PREFAULT");
-        if (!(pf && pf[0] == '0')) {
-            const auto t0 = std::chrono::steady_clock::now();
-            madvise(base, head->map_size, MADV_WILLNEED);
-            volatile uint8_t sink = 0;
-            const uint8_t * b = (const uint8_t *) base;
-            for (size_t o = 0; o < head->map_size; o += 4096) { sink ^= b[o]; }
-            (void) sink;
-            LLAMA_LOG_WARN("d1: pre-faulted %s (%.1f MiB) in %.0f ms\n", path, head->map_size / 1048576.0,
-                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
-        }
-        const char * ml = getenv("LLAMA_D1_MLOCK");
-        if (ml && ml[0] == '1') {
-            if (mlock(base, head->map_size) != 0) {
-                LLAMA_LOG_WARN("d1: LLAMA_D1_MLOCK=1: mlock of %s failed (%s); continuing unlocked\n", path, strerror(errno));
-            } else {
-                LLAMA_LOG_WARN("d1: LLAMA_D1_MLOCK=1: %s locked in RAM\n", path);
-            }
-        }
-    }
 #endif
     if (offs + nbytes > head->map_size) {
         err = "sidecar tensor data is outside the file";
@@ -409,13 +386,42 @@ std::shared_ptr<llama_d1_head> llama_d1_head_open(const char * path, const llama
     }
 
 #ifndef _WIN32
-    // rows are read at random token ids: no read-around; optional async read-ahead of the whole tensor (default on)
+    // rows are read at random token ids: no read-around
     madvise((void *) ((uintptr_t) head->rows & ~(uintptr_t) 4095), nbytes + ((uintptr_t) head->rows & 4095), MADV_RANDOM);
-    const char * pf = getenv("LLAMA_D1_PREFETCH");
-    if (!pf || std::strcmp(pf, "0") != 0) {
-        madvise((void *) ((uintptr_t) head->rows & ~(uintptr_t) 4095), nbytes + ((uintptr_t) head->rows & 4095), MADV_WILLNEED);
-    }
 #endif
+    {
+        // [EXACTHEAD] pre-fault the add-on at load (LLAMA_D1_PREFAULT=0 skips): a row the sampler waits on must not
+        // come from disk. LLAMA_D1_MLOCK=1 (opt-in, non-Windows) also pins it.
+        const char * pf = getenv("LLAMA_D1_PREFAULT");
+        if (!(pf && pf[0] == '0')) {
+            const auto t0 = std::chrono::steady_clock::now();
+#ifndef _WIN32
+            madvise(head->map_base, head->map_size, MADV_WILLNEED);
+#endif
+            volatile uint8_t sink = 0;
+            const uint8_t * b = (const uint8_t *) head->map_base;
+            for (size_t o = 0; o < head->map_size; o += 4096) { sink ^= b[o]; }
+            (void) sink;
+            LLAMA_LOG_WARN("d1: pre-faulted %s (%.1f MiB) in %.0f ms\n", path, head->map_size / 1048576.0,
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+        }
+#ifndef _WIN32
+        else {
+            const char * pfh = getenv("LLAMA_D1_PREFETCH");
+            if (pfh && std::strcmp(pfh, "0") != 0) {
+                madvise((void *) ((uintptr_t) head->rows & ~(uintptr_t) 4095), nbytes + ((uintptr_t) head->rows & 4095), MADV_WILLNEED);
+            }
+        }
+        const char * ml = getenv("LLAMA_D1_MLOCK");
+        if (ml && ml[0] == '1') {
+            if (mlock(head->map_base, head->map_size) != 0) {
+                LLAMA_LOG_WARN("d1: LLAMA_D1_MLOCK=1: mlock of %s failed (%s); continuing unlocked\n", path, strerror(errno));
+            } else {
+                LLAMA_LOG_WARN("d1: LLAMA_D1_MLOCK=1: %s locked in RAM\n", path);
+            }
+        }
+#endif
+    }
 
     LLAMA_LOG_INFO("d1: fingerprint ok src=%016" PRIx64 " self=%016" PRIx64 " rows=%s (%.2f MiB, %s)%s\n",
                    src_fnv, head->self_fnv, rows_type.c_str(), nbytes / 1048576.0, path,
@@ -524,6 +530,9 @@ void llama_d1_select_top(const float * row, int64_t n_vocab, int n, std::vector<
 
 void llama_d1_scan_chunk(const float * row, int64_t i0, int64_t i1, int n, std::vector<llama_d1_cand> & heap) {
     heap.clear();
+    if (n <= 0 || i1 <= i0) {
+        return;
+    }
     const int64_t m = std::min<int64_t>(n, i1 - i0);
     for (int64_t i = i0; i < i0 + m; ++i) {
         heap.push_back({ row[i], (int32_t) i });
@@ -586,6 +595,7 @@ llama_d1_ctx::~llama_d1_ctx() {
 }
 
 std::string llama_d1_ctx::summary_delta() {
+    drain();
     const uint64_t v[14] = { n_calls.load(), n_rescored.load(), ns_rescore.load(), ns_select.load(), ns_dot.load(), ns_wait.load(),
                              n_minflt.load(), n_majflt.load(), n_read_coarse.load(), n_nvcsw.load(), n_nivcsw.load(),
                              n_cert_rows.load(), n_cert_sigma.load(), n_cert_forced.load() };

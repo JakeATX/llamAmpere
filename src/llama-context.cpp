@@ -1290,7 +1290,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                 {
                     // [EXACTHEAD] the 8 GB AIF25 head needs only the top 64 (study: sampled TV 0 at R=64)
                     const bool aif25 = din.out_type == (int) GGML_TYPE_AIF25_U2;
-                    const int n_top = (int) std::max(0L, env_int("LLAMA_D1_N", aif25 ? 64 : 256));
+                    int n_top = (int) std::max(0L, env_int("LLAMA_D1_N", aif25 ? 64 : 256));
                     const int eager = (int) std::max(0L, env_int("LLAMA_D1_EAGER_MAX", std::max<long>(64, 8L * cparams.n_seq_max)));
                     const int n_thr = (int) std::max(1L, env_int("LLAMA_D1_THREADS", std::min<long>(cparams.n_threads, 8)));
                     // [EXACTHEAD] the sigma certificate: statistically exact (Jake 11-21), so on by default whenever the
@@ -1310,6 +1310,11 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                         cert.k      = (int) std::max(1L, env_int("LLAMA_D1_CERT_K", 20));
                         cert.sigma  = std::max(0.0f, env_float("LLAMA_D1_CERT_SIGMA", 6.0f));
                         cert.margin = std::max(0.0f, env_float("LLAMA_D1_CERT_MARGIN", 0.1f));
+                        if (n_top > 0 && n_top < cert.k) {
+                            LLAMA_LOG_WARN("d1: raising LLAMA_D1_N from %d to LLAMA_D1_CERT_K=%d (certificate needs at least k exact candidates)\n",
+                                    n_top, cert.k);
+                            n_top = cert.k;
+                        }
                     }
                     d1 = std::make_unique<llama_d1_ctx>(d1_head, n_top, eager, n_thr, cert);
                     d1->fused       = env_int("LLAMA_D1_FUSED", 0) != 0; // [EXACTHEAD] r3 fused pick: OFF (f100 11-22: 4x slower on real rows)
@@ -10909,8 +10914,8 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
 }
 
 void llama_context::output_reorder() {
-    if (d1) {
-        d1->drain(); // [EXACTHEAD] no swap while the d1 pool still writes rows (callers synchronize first anyway)
+    if (d1 && !output_swaps.empty()) {
+        d1->drain(); // [EXACTHEAD] no swap while the d1 pool still writes rows
     }
     const uint64_t n_vocab    = model.vocab.n_tokens();
     const uint64_t n_embd     = model.hparams.n_embd;
