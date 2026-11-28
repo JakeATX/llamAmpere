@@ -13864,14 +13864,14 @@ static int ggml_cuda_try_fuse_ink_lgmulti(ggml_backend_cuda_context * ctx, ggml_
 
 // diagnostic (GGML_CUDA_INKGLUE_DUMP): the source line of the last RELMERGE / NORMQ refusal, written next to the node in
 // the dump; eval-time refusals (after the plan matched) are also logged, at most 16 times
-static int g_why_rm = 0;
-static int g_why_nq = 0;
+static thread_local int g_why_rm = 0;
+static thread_local int g_why_nq = 0;
 static int ink_why(int & v, const int line, const bool eval) {
     v = line;
     static const bool dump = getenv("GGML_CUDA_INKGLUE_DUMP") != nullptr;
-    static int n_log = 0;
-    if (eval && dump && n_log < 16) {
-        n_log++;
+    static std::atomic<int> n_log{0};
+    if (eval && dump && n_log.load(std::memory_order_relaxed) < 16 &&
+            n_log.fetch_add(1, std::memory_order_relaxed) < 16) {
         GGML_LOG_WARN("INKGLUE eval-time refusal at ggml-cuda.cu:%d\n", line);
     }
     return 0;
@@ -16016,6 +16016,9 @@ static int ggml_cuda_try_fuse_kvconv(ggml_backend_cuda_context * ctx, ggml_cgrap
     for (int u = 0; u < 2; ++u) {
         const int o = 1 - u;
         for (int a = 0; a < nwr[u]; ++a) {
+            if (a > 0 && ink_overlap(os[u], wr[u][a])) {
+                return 0;
+            }
             for (int b = 0; b < nrd[o]; ++b) {
                 if (ink_overlap(wr[u][a], rd[o][b])) {
                     return 0;
@@ -16025,6 +16028,11 @@ static int ggml_cuda_try_fuse_kvconv(ggml_backend_cuda_context * ctx, ggml_cgrap
                 if (ink_overlap(wr[u][a], wr[o][b])) {
                     return 0;
                 }
+            }
+        }
+        for (int k = 0; k < ms[u]->n_win; ++k) {
+            if (ms[u]->win[k].rows && ink_overlap(os[u], ms[u]->win[k].rows)) {
+                return 0;
             }
         }
     }
@@ -16234,24 +16242,34 @@ static int ggml_cuda_try_fuse_relmerge(ggml_backend_cuda_context * ctx, ggml_cgr
     }
     const int64_t H = sm->ne[1];
     const int64_t T = sm->ne[2];
+    if (H < 1 || T < 1 || T > 65535) {
+        return ink_why(g_why_rm, __LINE__, false);
+    }
+    auto through_id = [](const ggml_tensor * t) {
+        while (t && (t->op == GGML_OP_RESHAPE || (t->op == GGML_OP_VIEW && t->view_offs == 0 && ggml_is_contiguous(t))) &&
+                t->src[0] && ggml_nelements(t) == ggml_nelements(t->src[0])) {
+            t = t->src[0];
+        }
+        return t;
+    };
     ggml_tensor * c2 = sm->src[0];
     if (!c2 || c2->op != GGML_OP_CONCAT || ggml_get_op_params_i32(c2, 0) != 0 || !fuse_rm_f32c(c2)) {
         return ink_why(g_why_rm, __LINE__, false);
     }
-    ggml_tensor * c1 = (ggml_tensor *) ink_through_views(c2->src[0]);
-    ggml_tensor * f0 = (ggml_tensor *) ink_through_views(c2->src[1]);
+    ggml_tensor * c1 = (ggml_tensor *) through_id(c2->src[0]);
+    ggml_tensor * f0 = (ggml_tensor *) through_id(c2->src[1]);
     if (!c1 || c1->op != GGML_OP_CONCAT || ggml_get_op_params_i32(c1, 0) != 0 || !fuse_rm_f32c(c1) || c1->ne[0] != 2 ||
             !f0 || f0->op != GGML_OP_FILL || ggml_get_op_params_f32(f0, 0) != 0.0f || ggml_nelements(f0) != H*T) {
         return ink_why(g_why_rm, __LINE__, false);
     }
-    ggml_tensor * la = (ggml_tensor *) ink_through_views(c1->src[0]);
+    ggml_tensor * la = (ggml_tensor *) through_id(c1->src[0]);
     const ggml_tensor * lbv = c1->src[1];
     if (!la || la->op != GGML_OP_ADD || !fuse_rm_f32c(la) || ggml_nelements(la) != H*T || !fuse_rm_f32c(lbv) || ggml_nelements(lbv) != H*T) {
         return ink_why(g_why_rm, __LINE__, false);
     }
     const ggml_tensor * lf = la->src[0];
     const ggml_tensor * cf = la->src[1];
-    if (!fuse_rm_f32c(lf) || !ggml_are_same_shape(lf, la) || lf->ne[0] != H || !cf || cf->type != GGML_TYPE_F32 ||
+    if (!fuse_rm_f32c(lf) || !ggml_are_same_shape(lf, la) || lf->ne[0] != H || lf->ne[1] != T || !cf || cf->type != GGML_TYPE_F32 ||
             !ggml_are_same_shape(cf, la) || cf->nb[0] % sizeof(float) != 0 || cf->nb[1] % sizeof(float) != 0) {
         return ink_why(g_why_rm, __LINE__, false);
     }
@@ -16261,6 +16279,8 @@ static int ggml_cuda_try_fuse_relmerge(ggml_backend_cuda_context * ctx, ggml_cgr
     for (int j = ism + 1; j < cgraph->n_nodes && j < ism + 12 && !fadd; ++j) {
         ggml_tensor * t = cgraph->nodes[j];
         if (t->op == GGML_OP_CONT && t->src[0] && t->src[0]->op == GGML_OP_VIEW && t->src[0]->src[0] == sm &&
+                t->src[0]->ne[0] == 1 && t->src[0]->ne[1] == H && t->src[0]->ne[2] == T && t->src[0]->ne[3] == 1 &&
+                t->src[0]->nb[1] == sm->nb[1] && t->src[0]->nb[2] == sm->nb[2] &&
                 ggml_nelements(t) == H*T && t->type == GGML_TYPE_F32) {
             const size_t offs = t->src[0]->view_offs;
             if (offs == 0 && !ca) {
@@ -16291,8 +16311,8 @@ static int ggml_cuda_try_fuse_relmerge(ggml_backend_cuda_context * ctx, ggml_cgr
         ggml_tensor * t = cgraph->nodes[j];
         if (ink_is_unary(t, GGML_UNARY_OP_SIGMOID) && !sig) {
             sig = t;
-        } else if (t->op == GGML_OP_MUL && sig && ((ink_through_views(t->src[0]) == fadd && t->src[1] == sig) ||
-                                                    (ink_through_views(t->src[1]) == fadd && t->src[0] == sig))) {
+        } else if (t->op == GGML_OP_MUL && sig && ((through_id(t->src[0]) == fadd && t->src[1] == sig) ||
+                                                    (through_id(t->src[1]) == fadd && t->src[0] == sig))) {
             gm = t;
         } else if (!ggml_cuda_is_view_or_noop(t)) {
             break;
@@ -16363,7 +16383,7 @@ static int ggml_cuda_try_fuse_relmerge(ggml_backend_cuda_context * ctx, ggml_cgr
             ink_overlap(out, unpack->src[1]))) || (ink_overlap(out, obv) && obv->data != out->data) ||
             (!unpack && ink_overlap(out, oav) && oav->data != out->data) ||
             (gate && ink_overlap(out, gate) && gate->data != out->data)) {
-        return ink_why(g_why_rm, __LINE__, false);
+        return ink_why(g_why_rm, __LINE__, ctx != nullptr);
     }
     if (!ctx) {
         return last - i;
@@ -18431,7 +18451,7 @@ static bool ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
     // first graph with >= 1,500 nodes and a 1-row ubatch (decode) to <file>, to map kernels to graph nodes.
     {
         static const char * dump_path = getenv("GGML_CUDA_INKGLUE_DUMP");
-        static bool dumped = false;
+        static std::atomic<bool> dumped{false};
         static int n_stat = 0;
         if (dump_path && cgraph->n_nodes >= 1500 && n_stat < 64) {
             n_stat++;
@@ -18440,14 +18460,15 @@ static bool ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     g_ink_fire[10], g_ink_fire[11], g_ink_fire[2], g_ink_fire[1], g_ink_fire[12], g_ink_fire[0], ggml_cuda_ink_situq_count(1),
                     ggml_cuda_ink_situq_count(0), g_ink_fire_dyn.load(), g_ink_fire_mixq, cgraph->n_nodes);
         }
-        if (dump_path && !dumped && cgraph->n_nodes >= 1500) {
+        if (dump_path && !dumped.load(std::memory_order_relaxed) && cgraph->n_nodes >= 1500) {
             ggml_tensor * n0 = cgraph->nodes[cgraph->n_nodes - 1];
             static const int dump_m = getenv("GGML_CUDA_INKGLUE_DUMP_M") ? atoi(getenv("GGML_CUDA_INKGLUE_DUMP_M")) : 1;
             // GGML_CUDA_INKGLUE_DUMP_N=<n>: the n-th such graph (default 1; a server's first one is its warmup)
             static const int dump_n = getenv("GGML_CUDA_INKGLUE_DUMP_N") ? atoi(getenv("GGML_CUDA_INKGLUE_DUMP_N")) : 1;
-            static int n_seen = 0;
-            if ((dump_m == 1 ? (n0->ne[1] == 1 || ggml_nrows(n0) == 1) : n0->ne[1] == dump_m) && ++n_seen >= dump_n) {
-                dumped = true;
+            static std::atomic<int> n_seen{0};
+            if ((dump_m == 1 ? (n0->ne[1] == 1 || ggml_nrows(n0) == 1) : n0->ne[1] == dump_m) &&
+                    n_seen.fetch_add(1, std::memory_order_relaxed) + 1 >= dump_n &&
+                    !dumped.exchange(true, std::memory_order_acq_rel)) {
                 FILE * f = fopen(dump_path, "w");
                 if (f) {
                     const ggml_tensor * situq_down = nullptr;
