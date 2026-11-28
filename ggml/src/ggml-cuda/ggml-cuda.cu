@@ -103,6 +103,7 @@ static void ggml_cuda_q8p_to_blocks(const ggml_tensor * t) {
 #include "ggml-cuda/nk-dense-tc.cuh"
 #include "ggml-cuda/nvfp4pf.cuh"
 #include "ggml-cuda/nvfp4-pf-fast.cuh"
+#include "ggml-cuda/nvfp4-dense-hmma.cuh"
 #include "ggml-cuda/gffn-p9.cuh"
 #include "ggml-cuda/nk-pf-mm.cuh"
 #include "ggml-cuda/aif25v3.cuh"
@@ -4099,6 +4100,11 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor, bool
     if (cc <= GGML_CUDA_CC_PASCAL) {
         return false;
     }
+    // Dense NVFP4 fast suite (T=1 cp.async.cg.16 ring + T=2..8 HMMA.16816) replaces legacy MMVQ.
+    if (tensor->op == GGML_OP_MUL_MAT && src0->type == GGML_TYPE_NVFP4 &&
+            ggml_cuda_nvfp4_dense_hmma_can_run(src0, src1, dst, cc)) {
+        return false;
+    }
     // fork: batch fusion is limited to plain GLU and the shared-expert formats.
     if (tensor->op == GGML_OP_MUL_MAT && dst->ne[1] != 1) {
         static const bool batch_glu = [] {
@@ -4283,6 +4289,11 @@ static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_t
     const bool    use_mmvq  = is_id ? ncols <= get_mmvq_mmid_max_batch(x_up->type, cc) : ggml_cuda_should_use_mmvq(x_up->type, cc, ncols);
     // [MMQFEW] do not fuse the matmuls that few-row MMQ takes in ggml_cuda_mul_mat
     if (!is_id && ggml_cuda_mmq_few_takes(x_up, y, up, cc)) {
+        return false;
+    }
+    // Dense NVFP4 HMMA suite handles unfused MUL_MAT (and MUL_MAT+scale) directly without legacy Q8_1 MMQ.
+    if (!is_id && x_up->type == GGML_TYPE_NVFP4 &&
+            ggml_cuda_nvfp4_dense_hmma_can_run(x_up, y, up, cc)) {
         return false;
     }
     if (use_mmvq || !ggml_cuda_should_use_mmq(x_up->type, cc, ncols, /*n_experts =*/ is_id ? x_up->ne[2] : 0)) {
@@ -4669,6 +4680,10 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
 
     if (ggml_ait_rate(src0->type) != 0) {
         ggml_cuda_mul_mat_ait(ctx, src0, src1, dst);
+        return;
+    }
+
+    if (src0->type == GGML_TYPE_NVFP4 && ggml_cuda_nvfp4_dense_hmma_try(ctx, src0, src1, dst, nullptr)) {
         return;
     }
 
@@ -10373,6 +10388,9 @@ static ggml_type ggml_cuda_add_rms_q8_consumer_type(const ggml_backend_cuda_cont
         if (w->type == GGML_TYPE_Q8_0 &&
                 (ggml_cuda_nk_dense_tc_takes_rows(w->ne[1]) || ggml_cuda_q8a16_enabled())) {
             return GGML_TYPE_COUNT; // NK_DENSE_TC / Q8A16 reads the f32 activation directly
+        }
+        if (w->type == GGML_TYPE_NVFP4 && ggml_cuda_nvfp4_dense_hmma_can_run(w, act, node, cc)) {
+            return GGML_TYPE_COUNT; // NVFP4_DENSE_HMMA reads f32 activations directly
         }
         return w->type;
     }
@@ -16222,6 +16240,11 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             if (!with_bias && src0->type == GGML_TYPE_NVFP4 && src1->type == GGML_TYPE_F32 && mm_node->type == GGML_TYPE_F32) {
                 const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
                 const bool is_id = op == GGML_OP_MUL_MAT_ID;
+                if (!is_id && ggml_get_op_params_i32(mm_node, 1) == GGML_HINT_NONE &&
+                        (src1->ne[1] == 1 || ggml_prec_get_src(mm_node, 1) != GGML_PREC_F32) &&
+                        ggml_cuda_nvfp4_dense_hmma_try(*cuda_ctx, src0, src1, out_node, scale)) {
+                    return n_ops - 1;
+                }
                 const int64_t ncols = is_id ? src1->ne[2] : src1->ne[1];
                 const bool use_mmvq = is_id ? ncols <= get_mmvq_mmid_max_batch(src0->type, cc) :
                                             ggml_cuda_should_use_mmvq(src0->type, cc, ncols);
