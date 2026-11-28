@@ -6777,6 +6777,11 @@ void llama_kv_cache::state_mirror_cell_ext(const llama_kv_cache & source, const 
     }
 }
 
+static bool kv_empty_restore_clear_enabled() {
+    const char * env = getenv("LLAMA_KV_EMPTY_RESTORE_CLEAR");
+    return env != nullptr && atoi(env) != 0;
+}
+
 void llama_kv_cache::state_read_sinfo(
         llama_io_read_i & io,
            llama_seq_id   seq_id,
@@ -6926,11 +6931,8 @@ const slot_info_vec_t *   sinfos_in) {
     // LLAMA_KV_EMPTY_RESTORE_CLEAR=1 (default off): a single-sequence state with no cells empties the destination
     // sequence, like a state with cells replaces it. Off: the destination keeps its old cells (the base behaviour).
     // Only when no stream of the file held cells: an empty stream must not clear cells restored from an earlier one.
-    if (seq_id != -1 && !mirror_used) {
-        const char * env = getenv("LLAMA_KV_EMPTY_RESTORE_CLEAR");
-        if (env != nullptr && atoi(env) != 0) {
-            seq_rm(seq_id, -1, -1);
-        }
+    if (seq_id != -1 && !mirror_used && kv_empty_restore_clear_enabled()) {
+        seq_rm(seq_id, -1, -1);
     }
 }
 
@@ -7175,6 +7177,9 @@ uint32_t llama_kv_cache::state_read_sj_kvarn(llama_io_read_i & io, llama_seq_id 
     if (n == 0) {
         if (seq_id == -1) {
             clear(true);
+        } else if (kv_empty_restore_clear_enabled()) {
+            check_free();
+            seq_rm(seq_id, -1, -1);
         }
         return 0;
     }
