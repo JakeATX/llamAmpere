@@ -114,6 +114,37 @@ static void check_ordered() {
         GGML_ASSERT(llama_mtp_vocab_builtin_find(ink_fp, 200058, "inkling2_loop", 32768) == nullptr);
     }
 
+    // [GEMMA-VOCAB] tagged ordered Gemma 4 list: default for the family, the assistant drafter maps to gemma4
+    {
+        const uint64_t g_fp = 0xdd8a595767885117ULL;
+        const auto * g = llama_mtp_vocab_builtin_find_tagged(g_fp, 262144, "gemma4", nullptr, n_hot);
+        GGML_ASSERT(g != nullptr && g->n_sel == 65536 && n_hot == 4096 && g->ordered_ids != nullptr);
+        GGML_ASSERT(llama_mtp_vocab_builtin_find_tagged(g_fp, 262144, "gemma4-assistant", "", n_hot) == g && n_hot == 4096);
+        GGML_ASSERT(llama_mtp_vocab_builtin_find_tagged(g_fp, 262144, "gemma4", "enzh", n_hot) == g && n_hot == 4096);
+        const auto g_ids = llama_mtp_vocab_builtin_ids(*g); // throws on a duplicate or out-of-range id
+        GGML_ASSERT(g_ids.size() == 65536 && g_ids[0] == 0 && g_ids[1] == 1 && g_ids[2] == 2);
+        GGML_ASSERT(llama_mtp_vocab_builtin_find_tagged(g_fp, 262144, "gemma4", "ENZH", n_hot) == nullptr && n_hot == 0);
+        GGML_ASSERT(llama_mtp_vocab_builtin_find_tagged(g_fp, 262144, "gemma4", "xx", n_hot) == nullptr && n_hot == 0);
+        GGML_ASSERT(llama_mtp_vocab_builtin_find_tagged(g_fp ^ 1, 262144, "gemma4", nullptr, n_hot) == nullptr && n_hot == 0);
+        GGML_ASSERT(llama_mtp_vocab_builtin_find_tagged(g_fp, 262145, "gemma4", nullptr, n_hot) == nullptr && n_hot == 0);
+        GGML_ASSERT(llama_mtp_vocab_builtin_find_tagged(g_fp, 262144, "gemma3", nullptr, n_hot) == nullptr && n_hot == 0);
+        GGML_ASSERT(llama_mtp_vocab_builtin_find_tagged(g_fp, 262144, nullptr, nullptr, n_hot) == nullptr && n_hot == 0);
+        // the Qwen tokenizer has no tagged list, and the generic lookups never return the Gemma list
+        GGML_ASSERT(llama_mtp_vocab_builtin_find_tagged(fp, 248320, "qwen35", nullptr, n_hot) == nullptr && n_hot == 0);
+        GGML_ASSERT(llama_mtp_vocab_builtin_find(g_fp, 262144, "gemma4", 0) == nullptr);
+        GGML_ASSERT(llama_mtp_vocab_builtin_find_rm24h(g_fp, 262144, "gemma4", n_hot) == nullptr && n_hot == 0);
+        // tag parsing
+        GGML_ASSERT(std::strcmp(llama_mtp_vocab_parse_auto_tag("auto:enzh"), "enzh") == 0);
+        GGML_ASSERT(std::strcmp(llama_mtp_vocab_parse_auto_tag("auto:zh_2"), "zh_2") == 0);
+        GGML_ASSERT(llama_mtp_vocab_parse_auto_tag("auto") == nullptr);
+        GGML_ASSERT(llama_mtp_vocab_parse_auto_tag("auto:") == nullptr);
+        GGML_ASSERT(llama_mtp_vocab_parse_auto_tag("auto:32768") == nullptr);
+        GGML_ASSERT(llama_mtp_vocab_parse_auto_tag("auto:rm24h") == nullptr);
+        GGML_ASSERT(llama_mtp_vocab_parse_auto_tag("auto:ink32k") == nullptr);
+        GGML_ASSERT(llama_mtp_vocab_parse_auto_tag("auto:a/b") == nullptr);
+        GGML_ASSERT(llama_mtp_vocab_parse_auto_tag("map.txt") == nullptr);
+    }
+
     for (const auto & bad_ids : { std::vector<int32_t>{ 1, 1, 2 }, std::vector<int32_t>{ 0, -1, 2 }, std::vector<int32_t>{ 0, 1, 8 } }) {
         auto bad = *b;
         bad.n_vocab = 8;

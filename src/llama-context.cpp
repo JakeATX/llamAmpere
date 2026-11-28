@@ -2353,16 +2353,40 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot) {
     int64_t auto_size = 0;
     const bool rm24h = std::strcmp(path, "auto:rm24h") == 0;
     const bool ink32k = std::strcmp(path, "auto:ink32k") == 0;
-    if (rm24h || ink32k || llama_mtp_vocab_parse_auto(path, auto_size)) {
+    // fork (GEMMA-VOCAB): "auto:<tag>" names a tagged ordered list (Gemma 4: auto:enzh)
+    const char * tag = llama_mtp_vocab_parse_auto_tag(path);
+    if (rm24h || ink32k || tag != nullptr || llama_mtp_vocab_parse_auto(path, auto_size)) {
         // pick the list compiled into the binary for this tokenizer + architecture, if there is one
         // [DSPINE2] a DFlash drafter shares the target's tokenizer: look its list up under the target's architecture
         const llama_model & m_key = model.arch == LLM_ARCH_DFLASH && cparams.ctx_other != nullptr ?
                 *llama_get_model(cparams.ctx_other) : model;
         const uint64_t fp   = llama_model_tokenizer_fingerprint(&m_key);
         const char *   arch = llm_arch_name(m_key.arch);
-        const llama_mtp_vocab_builtin * b = rm24h  ? llama_mtp_vocab_builtin_find_rm24h(fp, n_vocab, arch, n_hot) :
+        const int32_t n_hot_user = n_hot;
+        const llama_mtp_vocab_builtin * b = tag    ? llama_mtp_vocab_builtin_find_tagged(fp, n_vocab, arch, tag, n_hot) :
+                                            rm24h  ? llama_mtp_vocab_builtin_find_rm24h(fp, n_vocab, arch, n_hot) :
                                             ink32k ? llama_mtp_vocab_builtin_find_ink32k(fp, n_vocab, arch, n_hot) :
                                                      llama_mtp_vocab_builtin_find(fp, n_vocab, arch, auto_size);
+        // fork (GEMMA-VOCAB): "auto" (and its DSJ resolution auto:rm24h) takes the family's default tagged list, with
+        // its own hot tail, when no other built-in list matches this tokenizer. Opt-in with LLAMA_TAGGED_VOCAB_AUTO=1
+        // until the speed gate passes (unset = the full head as before); an explicit "auto:<tag>" always applies.
+        static const bool tagged_auto = [] {
+            const char * e = getenv("LLAMA_TAGGED_VOCAB_AUTO");
+            return e != nullptr && atoi(e) == 1;
+        }();
+        if (b == nullptr && tagged_auto && tag == nullptr && !ink32k && auto_size == 0) {
+            b = llama_mtp_vocab_builtin_find_tagged(fp, n_vocab, arch, nullptr, n_hot);
+        }
+        if (b == nullptr && tag != nullptr) {
+            LLAMA_LOG_WARN("%s: draft vocabulary '%s': no built-in list tagged '%s' for this tokenizer (fingerprint %016" PRIx64
+                    ", %lld tokens, arch %s; tags are case-sensitive), the draft scores the full head\n",
+                    __func__, path, tag, fp, (long long) n_vocab, arch);
+            return;
+        }
+        if (b != nullptr && b->ordered_ids != nullptr && n_hot_user > 0 && n_hot != n_hot_user) {
+            LLAMA_LOG_WARN("%s: draft vocabulary '%s': the built-in list brings %d hot slots, --spec-draft-vocab-hot %d is not used\n",
+                    __func__, path, n_hot, n_hot_user);
+        }
         if (b == nullptr) {
             LLAMA_LOG_INFO("%s: draft vocabulary '%s': no built-in shortlist for this tokenizer (fingerprint %016" PRIx64
                     ", %lld tokens, arch %s), the draft scores the full head\n",
@@ -2533,7 +2557,7 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot) {
         if (n_hot > 0) {
             draft_vocab.hot.init(draft_vocab.host, n_vocab, n_hot);
         }
-        LLAMA_LOG_INFO("%s: draft vocabulary shortlist (DSpine lattice): %lld of %lld tokens from %s, %d hot slots, "
+        LLAMA_LOG_WARN("%s: draft vocabulary shortlist (DSpine lattice): %lld of %lld tokens from %s, %d hot slots, "
                 "compact head %s %.1f MiB on %s (row copies of %s)\n", __func__, (long long) n_sel, (long long) n_vocab,
                 source.c_str(), n_hot, ggml_type_name(head->type), ggml_nbytes(draft_vocab.compact) / 1024.0 / 1024.0,
                 ggml_backend_buft_name(hb), ggml_get_name(head));
@@ -2675,7 +2699,8 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot) {
         draft_vocab.hot.init(draft_vocab.host, n_vocab, n_hot);
     }
 
-    LLAMA_LOG_INFO("%s: draft vocabulary shortlist: %lld of %lld tokens from %s, map on %s (%.1f KiB), head %s (%s)\n",
+    // GEMMA-VOCAB: WARN, not INFO: the server hides libllama INFO, and this line is the shortlist's ENGAGED proof
+    LLAMA_LOG_WARN("%s: draft vocabulary shortlist: %lld of %lld tokens from %s, map on %s (%.1f KiB), head %s (%s)\n",
             __func__, (long long) n_sel, (long long) n_vocab, source.c_str(), ggml_backend_buft_name(buft),
             (double) n_sel * sizeof(int32_t) / 1024.0, ggml_get_name(head), ggml_type_name(head->type));
     if (n_hot > 0) {

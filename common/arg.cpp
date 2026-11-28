@@ -5762,11 +5762,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPEC_GRAMMAR_FORCED"));
     add_opt(common_arg(
-        {"--spec-draft-vocab-map"}, "{auto,auto:N,none,FNAME}",
+        {"--spec-draft-vocab-map"}, "{auto,auto:N,auto:TAG,none,FNAME}",
         "draft-only vocabulary shortlist for the MTP draft head; the target is unaffected. 'auto' uses the list compiled in for this "
         "model's tokenizer and architecture (every quant of a supported base model, e.g. Qwen3.8-27B), 'auto:N' the one of size N, "
         "FNAME a llama-mtp-vocab-v1 map, 'none' the full vocabulary (default: auto; a model with no built-in list "
-        "drafts over the full vocabulary). With eligible DSJ and no map/hot overrides, compatible models use ordered RM24H with 2048 hot slots; explicit auto and hot 0 keep the prior shortlist",
+        "drafts over the full vocabulary). With eligible DSJ and no map/hot overrides, compatible models use ordered RM24H with 2048 hot slots; explicit auto and hot 0 keep the prior shortlist. "
+        "'auto:TAG' picks a tagged list with its own hot slots (Gemma 4: auto:enzh, English + Chinese + code, 65,536 ids, 4,096 hot); "
+        "Gemma 4 'auto' uses auto:enzh only with LLAMA_TAGGED_VOCAB_AUTO=1",
         [](common_params & params, const std::string & value) {
             params.speculative.draft.vocab_map = value;
             params.speculative.user_set |= COMMON_PARAMS_SPECULATIVE_USER_DRAFT_VOCAB_MAP;
