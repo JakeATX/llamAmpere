@@ -328,7 +328,7 @@ def cmd_alloc(a):
             bpw = mb[fm] * 8e6 / S['elements'][role]
             if role in ('gu', 'dn') and bpw < a.floor_bits:
                 continue
-            val = r.get(f'meas_{fm}') if a.prefer_measured and r.get(f'meas_{fm}') else (r.get(f'pred_{fm}') or r.get(f'meas_{fm}'))
+            val = r.get(f'meas_{fm}') if a.prefer_measured and r.get(f'meas_{fm}') else (r.get(f'pred_{fm}') or (r.get(f'meas_{fm}') if role not in ('gu', 'dn') else None))
             if not val:
                 continue
             opts.append((fm, mb[fm] - mb[base], float(val)))
