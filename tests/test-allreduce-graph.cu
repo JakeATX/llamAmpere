@@ -661,6 +661,7 @@ static uint64_t test_stock_multichunk_wrap(
         const uint64_t cycles_per_us[2] = nullptr,
         uint64_t     * d_skew_sink[2]   = nullptr) {
     set_env_var("GGML_CUDA_AR_LOCKSTEP", "0");
+    set_env_var("GGML_CUDA_TS_AR_POOL", nullptr);
     set_env_var("GGML_CUDA_AR_BF16_THRESHOLD", "0");
     set_env_var("GGML_CUDA_AR_COPY_THRESHOLD", "0");
     const int devs[2] = { 0, 1 };
@@ -793,6 +794,7 @@ static uint64_t test_wire_types(
     for (const auto & wc : cases) {
         set_env_var("GGML_CUDA_AR_COPY_THRESHOLD", "1048576");
         set_env_var("GGML_CUDA_AR_BF16_THRESHOLD", wc.bf16_thresh);
+        set_env_var("GGML_CUDA_TS_AR_POOL", nullptr);
         set_env_var("GGML_CUDA_AR_LOCKSTEP", "0");
         ggml_cuda_ar_pipeline * p_a = ggml_cuda_ar_pipeline_init(devs, 2);
         set_env_var("GGML_CUDA_AR_LOCKSTEP", "1");
@@ -957,6 +959,369 @@ static uint64_t test_eager_graph_mix(
     return total_diffs;
 }
 
+// L1: verify GGML_CUDA_TS_AR_POOL (larger slot pool + event-driven cudaStreamWaitEvent):
+//   1) pool=16 on 120 x 20 KiB: full-range + 80 un-synced chains (9,600 ARs = 600 wraps) + timing
+//   2) pool=16 on 120 x 20 KiB with ~500 us random skew on GPU0 and GPU1 (10 un-synced chains each)
+//   3) pool=64 cap-clamp (-> 32) on 48 x 20 KiB x 5 un-synced chains + GPU1 skew
+//   4) pool=16 multi-chunk wrap (COPY_THRESHOLD=0, 4 x 2.5 MiB x 3 = 36 chunks)
+//   5) interleaved copy-engine (1.5 MiB) <-> chunked (20 KiB) wrapping 16 slots:
+//      - lockstep=0 + TS_AR_POOL=16 (L1)
+//      - lockstep=1 + TS_AR_POOL=16 (L01 stacked, with GPU0 skew)
+//      - lockstep=1 + TS_AR_POOL=2 (floor-clamp to 3, odd 3-AR eager + graph)
+static uint64_t test_large_pool(
+        ggml_cuda_ar_pipeline * p_stock,
+        ggml_backend_t          be[2],
+        cudaStream_t            streams[2],
+        int                     timing_iters,
+        const uint64_t          cycles_per_us[2],
+        uint64_t              * d_skew_sink[2],
+        HangWatchdog          & watchdog) {
+    const int devs[2] = { 0, 1 };
+    uint64_t total_diffs = 0;
+
+    // 1) + 2) pool=16, lockstep=0, 120 x 20 KiB: full-range, 600-wrap stress, skew0/skew1, timing.
+    set_env_var("GGML_CUDA_AR_LOCKSTEP", "0");
+    set_env_var("GGML_CUDA_TS_AR_POOL", "16");
+    set_env_var("GGML_CUDA_AR_BF16_THRESHOLD", "0");
+    set_env_var("GGML_CUDA_AR_COPY_THRESHOLD", "1048576");
+    ggml_cuda_ar_pipeline * p_pool16 = ggml_cuda_ar_pipeline_init(devs, 2);
+    if (!p_pool16 || ggml_cuda_ar_pipeline_is_lockstep(p_pool16)) {
+        std::fprintf(stderr, "FAIL: large_pool(16) pipeline init failed\n");
+        set_env_var("GGML_CUDA_TS_AR_POOL", nullptr);
+        return 1;
+    }
+
+    uint64_t diff_p16 = 0;
+    {
+        const int n_ar = 120;
+        const int count = 5120;
+        ChainBuffers cb(be, n_ar, count);
+        std::vector<float> ref_a[2], out[2], expected;
+
+        // 1a) Full-range 1-replay bit-exactness vs stock Arm A.
+        fill_full_range(cb, streams, 0xA1160001u);
+        watchdog.begin("A_ref_p16", "20KiB", n_ar);
+        cb.reset_work(streams);
+        sync_both(streams);
+        run_eager_chain(p_stock, be, cb, streams, -1, nullptr, d_skew_sink);
+        sync_both(streams);
+        watchdog.end();
+        cb.download_work(ref_a, streams);
+
+        watchdog.begin("P16_full", "20KiB", n_ar);
+        cb.reset_work(streams);
+        sync_both(streams);
+        run_eager_chain(p_pool16, be, cb, streams, -1, nullptr, d_skew_sink);
+        sync_both(streams);
+        watchdog.end();
+        cb.download_work(out, streams);
+        diff_p16 += count_bitdiffs(out[0], ref_a[0], "P16_full_dev0", true);
+        diff_p16 += count_bitdiffs(out[1], ref_a[0], "P16_full_dev1", true);
+
+        // 1b) 80 back-to-back un-synced chains = 9,600 ARs = 600 full wraps of pool=16.
+        const int stress_reps = 80;
+        fill_stress_batch(cb, streams, 0xA1160002u);
+        cb.reset_work(streams);
+        sync_both(streams);
+        run_eager_chain(p_stock, be, cb, streams, -1, nullptr, d_skew_sink);
+        sync_both(streams);
+        cb.download_work(ref_a, streams);
+        expected.resize(ref_a[0].size());
+        for (size_t i = 0; i < ref_a[0].size(); ++i) {
+            expected[i] = std::ldexp(ref_a[0][i], stress_reps - 1);
+        }
+
+        watchdog.begin("P16_wrap600", "20KiB", n_ar);
+        cb.reset_work(streams);
+        sync_both(streams);
+        for (int r = 0; r < stress_reps; ++r) {
+            run_eager_chain(p_pool16, be, cb, streams, -1, nullptr, d_skew_sink);
+        }
+        sync_both(streams);
+        watchdog.end();
+        cb.download_work(out, streams);
+        diff_p16 += count_bitdiffs(out[0], expected, "P16_wrap600_dev0", true);
+        diff_p16 += count_bitdiffs(out[1], expected, "P16_wrap600_dev1", true);
+
+        // 1c) Timing median across timing_iters iterations (comparable to ARBENCH A/B/C).
+        const int warmup = 10;
+        for (int w = 0; w < warmup; ++w) {
+            watchdog.begin("P16_warm", "20KiB", n_ar);
+            cb.reset_work(streams);
+            sync_both(streams);
+            run_eager_chain(p_pool16, be, cb, streams, -1, nullptr, d_skew_sink);
+            sync_both(streams);
+            watchdog.end();
+        }
+        std::vector<double> samples;
+        samples.reserve(timing_iters);
+        for (int it = 0; it < timing_iters; ++it) {
+            watchdog.begin("P16_time", "20KiB", n_ar);
+            cb.reset_work(streams);
+            sync_both(streams);
+            const auto t0 = std::chrono::steady_clock::now();
+            run_eager_chain(p_pool16, be, cb, streams, -1, nullptr, d_skew_sink);
+            sync_both(streams);
+            const auto t1 = std::chrono::steady_clock::now();
+            watchdog.end();
+            samples.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+        }
+        std::sort(samples.begin(), samples.end());
+        const double p16_us = samples[samples.size() / 2];
+        std::printf("ARBENCH P16 20KiB n %d total_us %.2f per_ar_us %.2f bitdiff %llu hangs 0\n",
+                    n_ar, p16_us, p16_us / (double) n_ar, (unsigned long long) diff_p16);
+        std::fflush(stdout);
+
+        // 2) Injected ~500 us random skew on GPU0 and GPU1 (10 un-synced chains = 75 wraps each).
+        const int skew_reps = 10;
+        for (int sdev = 0; sdev < 2; ++sdev) {
+            std::vector<uint64_t> skew_cycles(n_ar, 0);
+            std::mt19937 srng(0xA1160010u ^ (uint32_t) sdev);
+            std::uniform_int_distribution<int> us_dist(350, 650);
+            for (int k = 0; k < n_ar; ++k) {
+                if (k % 7 == 0) {
+                    skew_cycles[k] = (uint64_t) us_dist(srng) * cycles_per_us[sdev];
+                }
+            }
+            for (size_t i = 0; i < ref_a[0].size(); ++i) {
+                expected[i] = std::ldexp(ref_a[0][i], skew_reps - 1);
+            }
+            watchdog.begin(sdev == 0 ? "P16_skew0" : "P16_skew1", "20KiB", n_ar);
+            cb.reset_work(streams);
+            sync_both(streams);
+            for (int r = 0; r < skew_reps; ++r) {
+                run_eager_chain(p_pool16, be, cb, streams, sdev, &skew_cycles, d_skew_sink);
+            }
+            sync_both(streams);
+            watchdog.end();
+            cb.download_work(out, streams);
+            diff_p16 += count_bitdiffs(out[0], expected, sdev == 0 ? "P16_skew0_dev0" : "P16_skew1_dev0", true);
+            diff_p16 += count_bitdiffs(out[1], expected, sdev == 0 ? "P16_skew0_dev1" : "P16_skew1_dev1", true);
+        }
+    }
+    total_diffs += diff_p16;
+
+    // 5a) Interleaved copy-engine (1.5 MiB) <-> chunked (20 KiB) on pool=16, lockstep=0 (20 rounds = 40 ARs).
+    {
+        const int rounds = 20;
+        ChainBuffers cb_big(be, 1, 393216); // 1.5 MiB (> 1 MiB COPY_THRESHOLD)
+        ChainBuffers cb_sml(be, 1, 5120);   // 20 KiB (< 1 MiB COPY_THRESHOLD)
+        fill_stress_batch(cb_big, streams, 0xA1160020u);
+        fill_stress_batch(cb_sml, streams, 0xA1160021u);
+
+        std::vector<float> exp_big(cb_big.count), exp_sml(cb_sml.count), out_big[2], out_sml[2];
+        for (int i = 0; i < cb_big.count; ++i) {
+            exp_big[i] = std::ldexp(cb_big.h_init_f32(0)[i] + cb_big.h_init_f32(1)[i], rounds - 1);
+        }
+        for (int i = 0; i < cb_sml.count; ++i) {
+            exp_sml[i] = std::ldexp(cb_sml.h_init_f32(0)[i] + cb_sml.h_init_f32(1)[i], rounds - 1);
+        }
+
+        watchdog.begin("P16_ce_chunk_mix", "1536KiB+20KiB", rounds * 2);
+        cb_big.reset_work(streams);
+        cb_sml.reset_work(streams);
+        sync_both(streams);
+        for (int r = 0; r < rounds; ++r) {
+            ggml_tensor * p_big[2] = { cb_big.t[0][0], cb_big.t[1][0] };
+            ggml_tensor * p_sml[2] = { cb_sml.t[0][0], cb_sml.t[1][0] };
+            if (!ggml_cuda_ar_allreduce(p_pool16, be, p_big) ||
+                !ggml_cuda_ar_allreduce(p_pool16, be, p_sml)) {
+                std::fprintf(stderr, "FAIL: P16_ce_chunk_mix allreduce returned false\n");
+                total_diffs += 1;
+                break;
+            }
+        }
+        sync_both(streams);
+        watchdog.end();
+        cb_big.download_work(out_big, streams);
+        cb_sml.download_work(out_sml, streams);
+        total_diffs += count_bitdiffs(out_big[0], exp_big, "P16_mix_big_dev0", true);
+        total_diffs += count_bitdiffs(out_big[1], exp_big, "P16_mix_big_dev1", true);
+        total_diffs += count_bitdiffs(out_sml[0], exp_sml, "P16_mix_sml_dev0", true);
+        total_diffs += count_bitdiffs(out_sml[1], exp_sml, "P16_mix_sml_dev1", true);
+    }
+    ggml_cuda_ar_pipeline_free(p_pool16);
+
+    // 3) Oversized env cap-clamp (GGML_CUDA_TS_AR_POOL=64 -> capped to 32) + wrap + GPU1 skew.
+    set_env_var("GGML_CUDA_AR_LOCKSTEP", "0");
+    set_env_var("GGML_CUDA_TS_AR_POOL", "64");
+    set_env_var("GGML_CUDA_AR_BF16_THRESHOLD", "0");
+    set_env_var("GGML_CUDA_AR_COPY_THRESHOLD", "1048576");
+    ggml_cuda_ar_pipeline * p_cap32 = ggml_cuda_ar_pipeline_init(devs, 2);
+    if (!p_cap32) {
+        std::fprintf(stderr, "FAIL: large_pool(64->32) pipeline init failed\n");
+        set_env_var("GGML_CUDA_TS_AR_POOL", nullptr);
+        return total_diffs + 1;
+    }
+    {
+        const int n_ar = 48;
+        const int reps = 5;
+        ChainBuffers cb(be, n_ar, 5120);
+        fill_stress_batch(cb, streams, 0xA1160030u);
+        std::vector<float> expected((size_t) n_ar * 5120), out[2];
+        for (size_t i = 0; i < expected.size(); ++i) {
+            expected[i] = std::ldexp(cb.h_init_f32(0)[i] + cb.h_init_f32(1)[i], reps - 1);
+        }
+        std::vector<uint64_t> skew_cycles(n_ar, 0);
+        for (int k = 0; k < n_ar; k += 7) {
+            skew_cycles[k] = 450u * cycles_per_us[1];
+        }
+        watchdog.begin("P32_cap_skew1", "20KiB", n_ar);
+        cb.reset_work(streams);
+        sync_both(streams);
+        for (int r = 0; r < reps; ++r) {
+            run_eager_chain(p_cap32, be, cb, streams, 1, &skew_cycles, d_skew_sink);
+        }
+        sync_both(streams);
+        watchdog.end();
+        cb.download_work(out, streams);
+        total_diffs += count_bitdiffs(out[0], expected, "P32_cap_dev0", true);
+        total_diffs += count_bitdiffs(out[1], expected, "P32_cap_dev1", true);
+    }
+    ggml_cuda_ar_pipeline_free(p_cap32);
+
+    // 4) Multi-chunk wrap with pool=16 (COPY_THRESHOLD=0, 4 x 2.5 MiB x 3 = 36 chunks).
+    set_env_var("GGML_CUDA_AR_LOCKSTEP", "0");
+    set_env_var("GGML_CUDA_TS_AR_POOL", "16");
+    set_env_var("GGML_CUDA_AR_BF16_THRESHOLD", "0");
+    set_env_var("GGML_CUDA_AR_COPY_THRESHOLD", "0");
+    ggml_cuda_ar_pipeline * p_mc16 = ggml_cuda_ar_pipeline_init(devs, 2);
+    if (!p_mc16) {
+        std::fprintf(stderr, "FAIL: large_pool multichunk pipeline init failed\n");
+        set_env_var("GGML_CUDA_TS_AR_POOL", nullptr);
+        return total_diffs + 1;
+    }
+    {
+        const int n_chain = 4;
+        const int count = 655360; // 2.5 MiB = 3 chunks
+        const int reps = 3;       // 36 chunks > 2 x 16 slots
+        ChainBuffers cb(be, n_chain, count);
+        fill_stress_batch(cb, streams, 0xA1160040u);
+        std::vector<float> expected((size_t) n_chain * count), out[2];
+        for (size_t i = 0; i < expected.size(); ++i) {
+            expected[i] = std::ldexp(cb.h_init_f32(0)[i] + cb.h_init_f32(1)[i], reps - 1);
+        }
+        watchdog.begin("P16_multichunk", "2560KiB", n_chain);
+        cb.reset_work(streams);
+        sync_both(streams);
+        for (int r = 0; r < reps; ++r) {
+            run_eager_chain(p_mc16, be, cb, streams, -1, nullptr, d_skew_sink);
+        }
+        sync_both(streams);
+        watchdog.end();
+        cb.download_work(out, streams);
+        total_diffs += count_bitdiffs(out[0], expected, "P16_mc_dev0", true);
+        total_diffs += count_bitdiffs(out[1], expected, "P16_mc_dev1", true);
+    }
+    ggml_cuda_ar_pipeline_free(p_mc16);
+
+    // 5b) L01 stacked composition: GGML_CUDA_AR_LOCKSTEP=1 + GGML_CUDA_TS_AR_POOL=16
+    //     interleaving copy-engine (1.5 MiB, wraps 16-slot event pool) and lockstep chunked (20 KiB) with GPU0 skew.
+    set_env_var("GGML_CUDA_AR_LOCKSTEP", "1");
+    set_env_var("GGML_CUDA_TS_AR_POOL", "16");
+    set_env_var("GGML_CUDA_AR_BF16_THRESHOLD", "0");
+    set_env_var("GGML_CUDA_AR_COPY_THRESHOLD", "1048576");
+    ggml_cuda_ar_pipeline * p_l01 = ggml_cuda_ar_pipeline_init(devs, 2);
+    if (!p_l01 || !ggml_cuda_ar_pipeline_is_lockstep(p_l01)) {
+        std::fprintf(stderr, "FAIL: L01(lockstep+pool16) pipeline init failed\n");
+        set_env_var("GGML_CUDA_TS_AR_POOL", nullptr);
+        return total_diffs + 1;
+    }
+    {
+        const int rounds = 20;
+        ChainBuffers cb_big(be, 1, 393216);
+        ChainBuffers cb_sml(be, 1, 5120);
+        fill_stress_batch(cb_big, streams, 0xA1160050u);
+        fill_stress_batch(cb_sml, streams, 0xA1160051u);
+        std::vector<float> exp_big(cb_big.count), exp_sml(cb_sml.count), out_big[2], out_sml[2];
+        for (int i = 0; i < cb_big.count; ++i) {
+            exp_big[i] = std::ldexp(cb_big.h_init_f32(0)[i] + cb_big.h_init_f32(1)[i], rounds - 1);
+        }
+        for (int i = 0; i < cb_sml.count; ++i) {
+            exp_sml[i] = std::ldexp(cb_sml.h_init_f32(0)[i] + cb_sml.h_init_f32(1)[i], rounds - 1);
+        }
+
+        watchdog.begin("L01_ce_ls_mix", "1536KiB+20KiB", rounds * 2);
+        cb_big.reset_work(streams);
+        cb_sml.reset_work(streams);
+        sync_both(streams);
+        for (int r = 0; r < rounds; ++r) {
+            if (r % 5 == 0) {
+                CUDA_CK(cudaSetDevice(0));
+                k_skew_delay<<<1, 1, 0, streams[0]>>>(400u * cycles_per_us[0], d_skew_sink[0]);
+                CUDA_CK(cudaGetLastError());
+            }
+            ggml_tensor * p_big[2] = { cb_big.t[0][0], cb_big.t[1][0] };
+            ggml_tensor * p_sml[2] = { cb_sml.t[0][0], cb_sml.t[1][0] };
+            if (!ggml_cuda_ar_allreduce(p_l01, be, p_big) ||
+                !ggml_cuda_ar_allreduce(p_l01, be, p_sml)) {
+                std::fprintf(stderr, "FAIL: L01_ce_ls_mix allreduce returned false\n");
+                total_diffs += 1;
+                break;
+            }
+        }
+        sync_both(streams);
+        watchdog.end();
+        cb_big.download_work(out_big, streams);
+        cb_sml.download_work(out_sml, streams);
+        total_diffs += count_bitdiffs(out_big[0], exp_big, "L01_mix_big_dev0", true);
+        total_diffs += count_bitdiffs(out_big[1], exp_big, "L01_mix_big_dev1", true);
+        total_diffs += count_bitdiffs(out_sml[0], exp_sml, "L01_mix_sml_dev0", true);
+        total_diffs += count_bitdiffs(out_sml[1], exp_sml, "L01_mix_sml_dev1", true);
+    }
+    ggml_cuda_ar_pipeline_free(p_l01);
+
+    // 5c) Floor-clamp check: GGML_CUDA_AR_LOCKSTEP=1 + GGML_CUDA_TS_AR_POOL=2 -> clamps to 3
+    //     so lockstep's odd 3-AR graph capture/replay (slot 2) remains safe and bit-exact.
+    set_env_var("GGML_CUDA_AR_LOCKSTEP", "1");
+    set_env_var("GGML_CUDA_TS_AR_POOL", "2");
+    set_env_var("GGML_CUDA_AR_BF16_THRESHOLD", "0");
+    set_env_var("GGML_CUDA_AR_COPY_THRESHOLD", "1048576");
+    ggml_cuda_ar_pipeline * p_l01_floor = ggml_cuda_ar_pipeline_init(devs, 2);
+    if (!p_l01_floor || !ggml_cuda_ar_pipeline_is_lockstep(p_l01_floor)) {
+        std::fprintf(stderr, "FAIL: L01_floor(lockstep+pool2->3) pipeline init failed\n");
+        set_env_var("GGML_CUDA_TS_AR_POOL", nullptr);
+        return total_diffs + 1;
+    }
+    {
+        const int n_ar = 3;
+        const int reps = 8;
+        ChainBuffers cb(be, n_ar, 5120);
+        cudaGraph_t graphs[2] = {};
+        cudaGraphExec_t execs[2] = {};
+        capture_graph_chain(p_l01_floor, be, cb, streams, -1, nullptr, d_skew_sink, graphs, execs);
+        fill_stress_batch(cb, streams, 0xA1160060u);
+        std::vector<float> expected((size_t) n_ar * 5120), out[2];
+        for (size_t i = 0; i < expected.size(); ++i) {
+            expected[i] = std::ldexp(cb.h_init_f32(0)[i] + cb.h_init_f32(1)[i], reps - 1);
+        }
+        watchdog.begin("L01_floor3_odd", "20KiB", n_ar);
+        cb.reset_work(streams);
+        sync_both(streams);
+        for (int r = 0; r < reps; ++r) {
+            launch_graph_pair(execs, streams);
+        }
+        sync_both(streams);
+        ggml_cuda_ar_lockstep_note_graph_replay(p_l01_floor, n_ar);
+        watchdog.end();
+        cb.download_work(out, streams);
+        total_diffs += count_bitdiffs(out[0], expected, "L01_floor3_dev0", true);
+        total_diffs += count_bitdiffs(out[1], expected, "L01_floor3_dev1", true);
+        for (int d = 0; d < 2; ++d) {
+            CUDA_CK(cudaSetDevice(d));
+            CUDA_CK(cudaGraphExecDestroy(execs[d]));
+            CUDA_CK(cudaGraphDestroy(graphs[d]));
+        }
+    }
+    ggml_cuda_ar_pipeline_free(p_l01_floor);
+
+    set_env_var("GGML_CUDA_TS_AR_POOL", nullptr);
+    std::printf("UNIT large_pool_wrap_skew pool16_600w_skew_cap32_mc_mix_l01 bitdiff %llu hangs 0\n",
+                (unsigned long long) total_diffs);
+    std::fflush(stdout);
+    return total_diffs;
+}
+
 int main(int argc, char ** argv) {
     int  replays      = 10000;
     int  timing_iters = 50;
@@ -1020,8 +1385,9 @@ int main(int argc, char ** argv) {
 
     const int devs[2] = { 0, 1 };
 
-    // Arm A pipeline: stock (GGML_CUDA_AR_LOCKSTEP=0), FP32 wire, chunked < 1 MiB.
+    // Arm A pipeline: stock (GGML_CUDA_AR_LOCKSTEP=0, GGML_CUDA_TS_AR_POOL unset), FP32 wire, chunked < 1 MiB.
     set_env_var("GGML_CUDA_AR_LOCKSTEP", "0");
+    set_env_var("GGML_CUDA_TS_AR_POOL", nullptr);
     set_env_var("GGML_CUDA_AR_BF16_THRESHOLD", "0");
     set_env_var("GGML_CUDA_AR_COPY_THRESHOLD", "1048576");
     ggml_cuda_ar_pipeline * p_stock = ggml_cuda_ar_pipeline_init(devs, 2);
@@ -1030,8 +1396,9 @@ int main(int argc, char ** argv) {
         return 1;
     }
 
-    // Arm B / C pipeline: lockstep (GGML_CUDA_AR_LOCKSTEP=1), FP32 wire, chunked < 1 MiB.
+    // Arm B / C pipeline: lockstep (GGML_CUDA_AR_LOCKSTEP=1, GGML_CUDA_TS_AR_POOL unset), FP32 wire, chunked < 1 MiB.
     set_env_var("GGML_CUDA_AR_LOCKSTEP", "1");
+    set_env_var("GGML_CUDA_TS_AR_POOL", nullptr);
     set_env_var("GGML_CUDA_AR_BF16_THRESHOLD", "0");
     set_env_var("GGML_CUDA_AR_COPY_THRESHOLD", "1048576");
     ggml_cuda_ar_pipeline * p_ls = ggml_cuda_ar_pipeline_init(devs, 2);
@@ -1060,6 +1427,7 @@ int main(int argc, char ** argv) {
         ggml_cuda_ar_pipeline_free(p_ls);
         ggml_cuda_ar_pipeline_free(p_stock);
         set_env_var("GGML_CUDA_AR_LOCKSTEP", nullptr);
+        set_env_var("GGML_CUDA_TS_AR_POOL", nullptr);
         set_env_var("GGML_CUDA_AR_BF16_THRESHOLD", nullptr);
         set_env_var("GGML_CUDA_AR_COPY_THRESHOLD", nullptr);
         ggml_backend_free(be[0]);
@@ -1120,6 +1488,9 @@ int main(int argc, char ** argv) {
     // Stock multi-chunk wraparound regression check (TSPMAX-B3 / Bug a).
     total_bitdiff += test_stock_multichunk_wrap(be, streams, watchdog);
 
+    // L1: larger AR slot pool + event-driven cudaStreamWaitEvent (wrap + skew + cap + mix + L01).
+    total_bitdiff += test_large_pool(p_stock, be, streams, timing_iters, cycles_per_us, d_skew_sink, watchdog);
+
     const double speedup_20k = s_20k.c_us > 0.0 ? (s_20k.a_us / s_20k.c_us) : 0.0;
     const double speedup_80k = s_80k.c_us > 0.0 ? (s_80k.a_us / s_80k.c_us) : 0.0;
     const bool gate_abs_ok   = s_20k.c_us < 1800.0;
@@ -1138,6 +1509,7 @@ int main(int argc, char ** argv) {
     ggml_cuda_ar_pipeline_free(p_ls);
     ggml_cuda_ar_pipeline_free(p_stock);
     set_env_var("GGML_CUDA_AR_LOCKSTEP", nullptr);
+    set_env_var("GGML_CUDA_TS_AR_POOL", nullptr);
     set_env_var("GGML_CUDA_AR_BF16_THRESHOLD", nullptr);
     set_env_var("GGML_CUDA_AR_COPY_THRESHOLD", nullptr);
     ggml_backend_free(be[0]);

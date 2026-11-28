@@ -280,16 +280,22 @@ static __global__ void ggml_cuda_ar_add_kernel(
 // Pipeline structure
 // ---------------------------------------------------------------------------
 
-// Number of slots in the event / arrival ring: 2 in stock mode, 3 when
-// GGML_CUDA_AR_LOCKSTEP=1 (captures odd AR counts without slot reuse across
-// graph-to-graph replay boundaries).
-static constexpr int GGML_CUDA_AR_POOL_SIZE_STOCK = 2;
-static constexpr int GGML_CUDA_AR_POOL_SIZE_MAX   = GGML_CUDA_AR_LOCKSTEP_POOL_SIZE;
-static_assert(GGML_CUDA_AR_POOL_SIZE_MAX >= GGML_CUDA_AR_POOL_SIZE_STOCK, "pool size");
-
 // Maximum chunk size (bytes per GPU) handled by one chunked kernel launch.
 // Larger tensors are reduced by issuing multiple chunked launches.
 static constexpr size_t GGML_CUDA_AR_MAX_BYTES = 1024 * 1024; // 1 MB
+
+// Cap chunked staging at 32 MiB per device (matching COPY_MAX_BYTES) -> max 32 slots.
+static constexpr size_t GGML_CUDA_AR_POOL_MAX_BYTES_PER_DEV = 32 * 1024 * 1024;
+
+// Number of slots in the event / arrival ring: 2 in stock mode, 3 when
+// GGML_CUDA_AR_LOCKSTEP=1 (captures odd AR counts without slot reuse across
+// graph-to-graph replay boundaries), or env-sized up to POOL_SIZE_MAX via
+// GGML_CUDA_TS_AR_POOL=<n> (default off).
+static constexpr int GGML_CUDA_AR_POOL_SIZE_STOCK = 2;
+static constexpr int GGML_CUDA_AR_POOL_SIZE_MAX   =
+    static_cast<int>(GGML_CUDA_AR_POOL_MAX_BYTES_PER_DEV / GGML_CUDA_AR_MAX_BYTES);
+static_assert(GGML_CUDA_AR_POOL_SIZE_MAX >= GGML_CUDA_AR_POOL_SIZE_STOCK, "pool size");
+static_assert(GGML_CUDA_AR_POOL_SIZE_MAX >= GGML_CUDA_AR_LOCKSTEP_POOL_SIZE, "pool size");
 
 // Copy-engine path: largest tensor accepted on this path; sets host_large /
 // dev_tmp allocation size.
@@ -358,6 +364,7 @@ struct ggml_cuda_ar_pipeline {
     int      n_devices;
     int      devices[GGML_CUDA_MAX_DEVICES];
     int      pool_size;
+    bool     async_slot_wait; // GGML_CUDA_TS_AR_POOL>0: guard slot reuse with cudaStreamWaitEvent (no host sync)
     bool     lockstep;
     int      lockstep_last_slot;
     int      lockstep_saved_last_slot;
@@ -421,9 +428,21 @@ static uint64_t ggml_cuda_ar_env_u64(const char * name, uint64_t default_value) 
     return end != value ? (uint64_t) parsed : default_value;
 }
 
+static int64_t ggml_cuda_ar_env_i64(const char * name, int64_t default_value) {
+    const char * value = getenv(name);
+    if (value == nullptr || value[0] == '\0') {
+        return default_value;
+    }
+
+    char * end = nullptr;
+    const long long parsed = strtoll(value, &end, 10);
+    return end != value ? (int64_t) parsed : default_value;
+}
+
 struct ggml_cuda_ar_slot_info {
-    int slot;
-    int token;
+    int  slot;
+    int  token;
+    bool pool_lapped;
 };
 
 static ggml_cuda_ar_slot_info ggml_cuda_ar_acquire_slot(ggml_cuda_ar_pipeline * p) {
@@ -431,14 +450,29 @@ static ggml_cuda_ar_slot_info ggml_cuda_ar_acquire_slot(ggml_cuda_ar_pipeline * 
     const bool pool_lapped = p->call_count >= (uint64_t) p->pool_size;
     p->call_count++;
 
-    if (pool_lapped) {
+    if (pool_lapped && !p->async_slot_wait) {
         for (int i = 0; i < p->n_devices; ++i) {
             ggml_cuda_set_device(p->devices[i]);
             CUDA_CHECK(cudaEventSynchronize(p->ev_pool[i][slot].ker));
         }
     }
 
-    return { slot, (int) p->call_count };
+    return { slot, (int) p->call_count, pool_lapped };
+}
+
+// Device-side guard for slot reuse when async_slot_wait is enabled: enqueue
+// waits on both devices' prior ev_pool[*][slot].ker before either device reuses
+// slot or re-records ev_pool[*][slot].ker.
+static void ggml_cuda_ar_wait_slot_async(
+        ggml_cuda_ar_pipeline * p,
+        cudaStream_t            streams[GGML_CUDA_MAX_DEVICES],
+        int                     slot) {
+    for (int i = 0; i < p->n_devices; ++i) {
+        ggml_cuda_set_device(p->devices[i]);
+        for (int j = 0; j < p->n_devices; ++j) {
+            CUDA_CHECK(cudaStreamWaitEvent(streams[i], p->ev_pool[j][slot].ker));
+        }
+    }
 }
 
 static int ggml_cuda_ar_lockstep_next_slot(ggml_cuda_ar_pipeline * p) {
@@ -500,7 +534,12 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
     auto * p = new ggml_cuda_ar_pipeline{};
     p->n_devices        = n_devices;
     p->lockstep         = ggml_cuda_ar_env_u64("GGML_CUDA_AR_LOCKSTEP", 0) != 0;
-    p->pool_size        = p->lockstep ? GGML_CUDA_AR_LOCKSTEP_POOL_SIZE : GGML_CUDA_AR_POOL_SIZE_STOCK;
+    const int     min_pool = p->lockstep ? GGML_CUDA_AR_LOCKSTEP_POOL_SIZE : GGML_CUDA_AR_POOL_SIZE_STOCK;
+    const int64_t req_pool = ggml_cuda_ar_env_i64("GGML_CUDA_TS_AR_POOL", 0);
+    p->async_slot_wait     = req_pool > 0;
+    p->pool_size           = p->async_slot_wait
+        ? static_cast<int>(std::min<int64_t>(GGML_CUDA_AR_POOL_SIZE_MAX, std::max<int64_t>(min_pool, req_pool)))
+        : min_pool;
     p->lockstep_last_slot       = -1;
     p->lockstep_saved_last_slot = -1;
     p->lockstep_capture_n       = 0;
@@ -605,7 +644,8 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
     // kernel can write the next slot's data while the peer is still reading
     // the previous slot's. Indexed by (slot * buf_bytes) at the call site.
     p->buf_bytes = GGML_CUDA_AR_MAX_BYTES;
-    const size_t host_buf_total = (size_t) p->pool_size * p->buf_bytes;
+    const int    host_buf_slots = p->lockstep ? GGML_CUDA_AR_LOCKSTEP_POOL_SIZE : p->pool_size;
+    const size_t host_buf_total = (size_t) host_buf_slots * p->buf_bytes;
     for (size_t i = 0; i < n_devices; ++i) {
         if (p->host_buf[i].alloc(host_buf_total) != cudaSuccess) {
             GGML_LOG_ERROR("%s: alloc for staging failed (%zu bytes)\n",
@@ -633,6 +673,14 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
             ggml_cuda_ar_pipeline_free(p);
             return nullptr;
         }
+    }
+
+    if (p->async_slot_wait) {
+        GGML_LOG_WARN("%s: TS_AR_POOL engaged: pool_size=%d (requested=%lld, cap=%d), "
+                      "sync=cudaStreamWaitEvent, chunked_staging=%zu MiB/GPU, lockstep=%d%s\n",
+                      __func__, p->pool_size, (long long) req_pool, GGML_CUDA_AR_POOL_SIZE_MAX,
+                      host_buf_total >> 20, p->lockstep ? 1 : 0,
+                      p->lockstep ? " (lockstep 3-slot ring handles chunked ARs; pool+event-wait applies to copy-engine)" : "");
     }
 
     if (p->lockstep) {
@@ -664,7 +712,7 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
 
     // Drain all in-flight kernels before tearing down resources.
     for (int i = 0; i < p->n_devices; ++i) {
-        if (p->lockstep) {
+        if (p->lockstep || p->async_slot_wait) {
             ggml_cuda_set_device(p->devices[i]);
             CUDA_CHECK(cudaDeviceSynchronize());
         } else if (p->streams[i]) {
@@ -736,9 +784,14 @@ static bool ggml_cuda_ar_allreduce_copy_impl(
     const size_t chunk_bytes = ggml_cuda_ar_chunk_bytes(p, nbytes);
     GGML_ASSERT(chunk_bytes > 0);
 
-    const int slot = ggml_cuda_ar_acquire_slot(p).slot;
+    const auto   slot_info   = ggml_cuda_ar_acquire_slot(p);
+    const int    slot        = slot_info.slot;
     const size_t copy_chunks = (nbytes + chunk_bytes - 1) / chunk_bytes;
     GGML_ASSERT(copy_chunks <= GGML_CUDA_AR_COPY_MAX_CHUNKS);
+
+    if (p->async_slot_wait && slot_info.pool_lapped) {
+        ggml_cuda_ar_wait_slot_async(p, p->streams, slot);
+    }
 
     ggml_backend_cuda_context * cuda_ctx[2] = {};
 
@@ -1059,14 +1112,24 @@ bool ggml_cuda_ar_allreduce(
                         stream);
                 }
             } else {
-                const auto [slot, token] = ggml_cuda_ar_acquire_slot(p);
+                const auto slot_info = ggml_cuda_ar_acquire_slot(p);
+                const int  slot      = slot_info.slot;
+                const int  token     = slot_info.token;
+
+                cudaStream_t compute_streams[GGML_CUDA_MAX_DEVICES] = {};
+                for (int i = 0; i < n; ++i) {
+                    auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
+                    GGML_ASSERT(cuda_ctx->device == p->devices[i]);
+                    compute_streams[i] = cuda_ctx->stream();
+                }
+                if (p->async_slot_wait && slot_info.pool_lapped) {
+                    ggml_cuda_ar_wait_slot_async(p, compute_streams, slot);
+                }
 
                 for (int i = 0; i < n; ++i) {
                     const int peer = 1 - i;  // valid for n == 2 only
                     ggml_cuda_set_device(p->devices[i]);
-                    auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
-                    GGML_ASSERT(cuda_ctx->device == p->devices[i]);
-                    cudaStream_t stream = cuda_ctx->stream();
+                    cudaStream_t stream = compute_streams[i];
 
                     char * data = static_cast<char *>(tensors[i]->data) + chunk_start * (int64_t) input_type_size;
 
