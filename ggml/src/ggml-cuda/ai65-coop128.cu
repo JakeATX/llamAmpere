@@ -2115,12 +2115,12 @@ void ggml_cuda_mul_mat_ai65nl(
         return;
     }
 
-    if (ggml_cuda_ai65nl_a16_try(ctx, src0, src1, dst)) {
+    if (ggml_cuda_ai65nl_verify_fast_try(ctx, src0, src1, dst)) {
+        g_ai65_coop_fires[3].fetch_add(1, std::memory_order_relaxed);
         return;
     }
 
-    if (ggml_cuda_ai65nl_verify_fast_try(ctx, src0, src1, dst)) {
-        g_ai65_coop_fires[3].fetch_add(1, std::memory_order_relaxed);
+    if (ggml_cuda_ai65nl_a16_try(ctx, src0, src1, dst)) {
         return;
     }
 

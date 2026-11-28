@@ -1,6 +1,7 @@
 #include "common.cuh"
 #include "ai65-verify-fast.cuh"
 #include "ai4.cuh"
+#include "unary.cuh"
 #include "../ggml-ai65nl.h"
 
 #include <algorithm>
@@ -64,6 +65,20 @@ static int ai65vf_sk_mode() {
 static bool ai65vf_cross_plain_on() {
     static const bool on = ai65vf_env_int("GGML_CUDA_AI65NL_CROSS_PLAIN", 1) != 0;
     return on;
+}
+
+static bool ai65vf_t1_prequant_on() {
+    static const bool on = ai65vf_env_int("GGML_CUDA_AI65NL_T1_PREQUANT", 1) != 0;
+    return on;
+}
+
+static int64_t ai65vf_t1_min_mk() {
+    static const int64_t v = []() -> int64_t {
+        const char * e = std::getenv("GGML_CUDA_AI65NL_T1_MIN_MK");
+        if (!e || !*e) return (int64_t) (32LL * 1024 * 1024);
+        return std::max<int64_t>(0, (int64_t) std::atoll(e));
+    }();
+    return v;
 }
 
 } // namespace
@@ -163,6 +178,49 @@ static __device__ __forceinline__ uint64_t l2_evict_first() {
     return p;
 }
 
+static __device__ __forceinline__ uint16_t ld_na_ef_u16(const uint16_t * p, uint64_t policy) {
+    uint16_t v;
+    asm volatile("ld.global.L1::no_allocate.L2::cache_hint.u16 %0, [%1], %2;"
+        : "=h"(v) : "l"(p), "l"(policy));
+    return v;
+}
+
+static __device__ __forceinline__ uint32_t ld_na_ef_u32(const uint32_t * p, uint64_t policy) {
+    uint32_t v;
+    asm volatile("ld.global.L1::no_allocate.L2::cache_hint.b32 %0, [%1], %2;"
+        : "=r"(v) : "l"(p), "l"(policy));
+    return v;
+}
+
+// Unpack 64 int8 elements (half h in {0,1} -> 16 linear uint32 quads Q=0..15) from IMMA-permuted Xq[u*128].
+// k_act_s128_rot256/128 stores linear quad q in [0..31] at out_u32[((q & 3) << 3) | (q >> 2)].
+// Thus the 4 uint4 vectors at (Xq_u + h*16 + {0,32,64,96}) contain ALL 16 quads for half h!
+static __device__ __forceinline__ void load_xq_perm64(
+        const int8_t * __restrict__ Xq_u,
+        int h,
+        uint32_t (&xq)[16]) {
+    const uint4 * const p = reinterpret_cast<const uint4 *>(Xq_u) + h;
+    const uint4 v0 = __ldg(p + 0);
+    const uint4 v1 = __ldg(p + 2);
+    const uint4 v2 = __ldg(p + 4);
+    const uint4 v3 = __ldg(p + 6);
+    xq[ 0] = v0.x; xq[ 1] = v1.x; xq[ 2] = v2.x; xq[ 3] = v3.x;
+    xq[ 4] = v0.y; xq[ 5] = v1.y; xq[ 6] = v2.y; xq[ 7] = v3.y;
+    xq[ 8] = v0.z; xq[ 9] = v1.z; xq[10] = v2.z; xq[11] = v3.z;
+    xq[12] = v0.w; xq[13] = v1.w; xq[14] = v2.w; xq[15] = v3.w;
+}
+
+static __device__ __forceinline__ float apply_glu_single(
+        float g, float u, enum ggml_glu_op glu_op, float glu_limit) {
+    switch (glu_op) {
+        case GGML_GLU_OP_SWIGLU:       return u * ggml_cuda_op_silu_single(g);
+        case GGML_GLU_OP_GEGLU:        return u * ggml_cuda_op_gelu_single(g);
+        case GGML_GLU_OP_SWIGLU_OAI:   return ggml_cuda_op_swiglu_oai_single(g, u);
+        case GGML_GLU_OP_SWIGLU_CLAMP: return ggml_cuda_op_swiglu_clamp_single(g, u, glu_limit);
+        default:                       return u * g;
+    }
+}
+
 static __device__ __forceinline__ void cp_async16_ef(void * smem, const void * gmem, uint64_t policy) {
     const uint32_t dst = (uint32_t) __cvta_generic_to_shared(smem);
     asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;"
@@ -253,6 +311,56 @@ static __device__ __forceinline__ uint32_t apply_sign_4x_s8(uint32_t p0123, uint
     const uint32_t s4   = ((bits26 >> 11) & 0x3u) | ((bits26 >> 22) & 0xCu);
     const uint32_t add4 = (s4 * 0x00204081u) & 0x01010101u;
     return (p0123 ^ (add4 * 255u)) + add4;
+}
+
+template <int Q>
+static __device__ __forceinline__ void dp4a_quad_step_1(
+        const uint32_t (&w)[13],
+        const uint16_t * __restrict__ s_lut_u16,
+        const uint32_t (&xq)[16],
+        int & acc_i) {
+    const uint32_t bits26 = extract_reg26<Q>(w);
+    const uint32_t p01    = (uint32_t) s_lut_u16[bits26 & 0x7FFu];
+    const uint32_t p23    = (uint32_t) s_lut_u16[(bits26 >> 13) & 0x7FFu];
+    const uint32_t p0123  = __byte_perm(p01, p23, 0x5410u);
+    const uint32_t w0123  = apply_sign_4x_s8(p0123, bits26);
+    acc_i = __dp4a((int) w0123, (int) xq[Q], acc_i);
+}
+
+template <size_t... Qs>
+static __device__ __forceinline__ void dp4a_quads_1(
+        const uint32_t (&w)[13],
+        const uint16_t * __restrict__ s_lut_u16,
+        const uint32_t (&xq)[16],
+        int & acc_i,
+        std::index_sequence<Qs...>) {
+    (dp4a_quad_step_1<(int) Qs>(w, s_lut_u16, xq, acc_i), ...);
+}
+
+static __device__ __forceinline__ float unit_dot_dp4a_ef(
+        const uint8_t  * __restrict__ unit_ptr,
+        const uint16_t * __restrict__ s_lut_u16,
+        const uint32_t (&xq)[16],
+        float dx,
+        int h,
+        int m,
+        int unit_odd,
+        uint64_t pol) {
+    const size_t d_off = unit_odd ? 0u  : 1664u;
+    const size_t w_off = unit_odd ? 32u : 0u;
+
+    const uint16_t d_bits = ld_na_ef_u16(reinterpret_cast<const uint16_t *>(unit_ptr + d_off) + m, pol);
+    const uint32_t * const words_hm = reinterpret_cast<const uint32_t *>(unit_ptr + w_off) + h * (13 * 16) + m;
+
+    uint32_t w[13];
+#pragma unroll
+    for (int i = 0; i < 13; ++i) {
+        w[i] = ld_na_ef_u32(words_hm + i * 16, pol);
+    }
+
+    int acc_i = 0;
+    dp4a_quads_1(w, s_lut_u16, xq, acc_i, std::make_index_sequence<16>{});
+    return __int2float_rn(acc_i) * (__half2float(__ushort_as_half(d_bits)) * dx);
 }
 
 template <int Q, int T>
@@ -573,7 +681,7 @@ k_ai65nl_verify_dp4a(
 // KERNEL 2: Pre-Quantized IMMA.16832.S8 Dense Verify Kernel (T = 2..8, 4 KB SMEM LUT, S256, SK=2)
 //   Reuses ai_prep_cache (either AI65 S128 or cross-format AI4_PREP_PLAIN!), zero-memset SK=2!
 // =================================================================================================
-template <int WARPS, bool S256, bool SPLIT_K>
+template <int WARPS, bool S256, bool SPLIT_K, bool MAX_SHM = false>
 static __global__ void __launch_bounds__(WARPS * 32, (WARPS == 3) ? 4 : 3)
 k_ai65nl_verify_imma(
         const uint8_t * __restrict__ W,
@@ -1269,15 +1377,21 @@ static void launch_dp4a_t(
     }
 }
 
-template <int WARPS, bool S256, bool SPLIT_K>
+template <int WARPS, bool S256, bool SPLIT_K, bool MAX_SHM = false>
 static void launch_imma_impl(
         const uint8_t * W, const int8_t * Xq, const float * Xs, float * Y,
         float * sk_part, int32_t * sk_cnt, int M, int N, int K, int device, cudaStream_t stream) {
     constexpr int smem_bytes = AI65_LUT_BYTES + WARPS * 2 * AI65_UNIT_BYTES;
     const dim3 grid((unsigned) (M / 16), SPLIT_K ? 2u : 1u);
     static std::atomic<uint32_t> done{0};
-    set_carveout_once(done, device, reinterpret_cast<const void *>(k_ai65nl_verify_imma<WARPS, S256, SPLIT_K>), 50);
-    k_ai65nl_verify_imma<WARPS, S256, SPLIT_K><<<grid, WARPS * 32, smem_bytes, stream>>>(
+    // 17.7 KB SMEM/CTA:
+    //   - MAX_SHM=true (MaxShared = 100 KB on sm_86 -> 5 CTAs/SM = 410 CTAs/wave) fits medium-M
+    //     shapes (nslabs in (3*nsm, 5*nsm], e.g. 4096x14336 & 5120x17408) in a single wave!
+    //   - MAX_SHM=false (50% = 64 KB SMEM + 64 KB L1) keeps Xq hot in L1 for 8192x8192 / 14k / 17k!
+    constexpr int carveout = MAX_SHM ? (int) cudaSharedmemCarveoutMaxShared : 50;
+    set_carveout_once(done, device, reinterpret_cast<const void *>(k_ai65nl_verify_imma<WARPS, S256, SPLIT_K, MAX_SHM>),
+                      carveout);
+    k_ai65nl_verify_imma<WARPS, S256, SPLIT_K, MAX_SHM><<<grid, WARPS * 32, smem_bytes, stream>>>(
         W, Xq, Xs, Y, sk_part, sk_cnt, M, N, K);
 }
 
@@ -1290,6 +1404,355 @@ static void launch_imma_group_impl(
     set_carveout_once(done, device, reinterpret_cast<const void *>(k_ai65nl_verify_imma_group<WARPS, S256>), 50);
     k_ai65nl_verify_imma_group<WARPS, S256><<<total_slabs, WARPS * 32, smem_bytes, stream>>>(
         desc, Xq, Xs, N, K);
+}
+
+// =================================================================================================
+// KERNEL 4: Pre-Quantized T=1 dp4a + L2::evict_first + ai_prep_cache Dense Kernels (4 KB SMEM LUT)
+//   Eliminates per-CTA redundant WHT+Q8 quant on large dense matrices (M*K >= 32M), pins Xq in L2
+//   via L2::evict_first weight loads, supports SLABS={1,2,4}, zero-memset SPLIT_K=2, Group, & GLU.
+// =================================================================================================
+template <int WARPS>
+static __host__ __device__ constexpr int t1_prequant_minb() {
+    if constexpr (WARPS == 3) return 10;
+    if constexpr (WARPS == 4) return 8;
+    return 4; // WARPS == 8
+}
+
+template <int WARPS, bool S256, bool SPLIT_K, int SLABS>
+static __global__ void __launch_bounds__(WARPS * 32, t1_prequant_minb<WARPS>())
+k_ai65nl_t1_prequant_dp4a(
+        const uint8_t * __restrict__ W,
+        const int8_t  * __restrict__ Xq,
+        const float   * __restrict__ Xs,
+        float         * __restrict__ Y,
+        float         * __restrict__ sk_part,
+        int32_t       * __restrict__ sk_cnt,
+        int nslabs,
+        int K) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    static_assert(!SPLIT_K || SLABS == 1, "SPLIT_K requires SLABS == 1");
+    extern __shared__ __align__(16) uint8_t smem[];
+    uint16_t * const s_lut_u16 = reinterpret_cast<uint16_t *>(smem);
+
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int h    = lane >> 4;
+    const int m    = lane & 15;
+
+    for (int i = tid; i < 256; i += WARPS * 32) {
+        reinterpret_cast<uint4 *>(s_lut_u16)[i] = reinterpret_cast<const uint4 *>(d_pair_lut_u16)[i];
+    }
+    __syncthreads();
+
+    const int slab0 = (int) blockIdx.x * SLABS;
+    const int nk    = K >> 7;
+    const int sk    = SPLIT_K ? (int) blockIdx.y : 0;
+    const int u_mid = nk >> 1;
+    const int u_beg = SPLIT_K ? (sk == 0 ? 0 : u_mid) : 0;
+    const int u_end = SPLIT_K ? (sk == 0 ? u_mid : nk) : nk;
+    const int64_t slab_bytes = (int64_t) nk * AI65_UNIT_BYTES;
+    const uint64_t pol = l2_evict_first();
+
+    float total[SLABS];
+#pragma unroll
+    for (int s = 0; s < SLABS; ++s) {
+        total[s] = 0.0f;
+    }
+
+    for (int u = u_beg + warp; u < u_end; u += WARPS) {
+        uint32_t xq[16];
+        load_xq_perm64(Xq + (int64_t) u * 128, h, xq);
+        const float dx = __ldg(Xs + (S256 ? (u >> 1) : u));
+        const int u_odd = u & 1;
+#pragma unroll
+        for (int s = 0; s < SLABS; ++s) {
+            if (SLABS == 1 || (slab0 + s) < nslabs) {
+                const uint8_t * const W_u = W + (int64_t) (slab0 + s) * slab_bytes +
+                                            (int64_t) u * AI65_UNIT_BYTES;
+                total[s] += unit_dot_dp4a_ef(W_u, s_lut_u16, xq, dx, h, m, u_odd, pol);
+            }
+        }
+    }
+
+#pragma unroll
+    for (int s = 0; s < SLABS; ++s) {
+        total[s] += __shfl_xor_sync(0xffffffffu, total[s], 16);
+    }
+    __syncthreads();
+
+    float * const s_red = reinterpret_cast<float *>(smem);
+    if (h == 0) {
+#pragma unroll
+        for (int s = 0; s < SLABS; ++s) {
+            s_red[(warp * SLABS + s) * 16 + m] = total[s];
+        }
+    }
+    __syncthreads();
+
+    if constexpr (!SPLIT_K) {
+        if (warp == 0 && lane < 16) {
+#pragma unroll
+            for (int s = 0; s < SLABS; ++s) {
+                if (SLABS == 1 || (slab0 + s) < nslabs) {
+                    float sum = s_red[s * 16 + lane];
+#pragma unroll
+                    for (int w = 1; w < WARPS; ++w) {
+                        sum += s_red[(w * SLABS + s) * 16 + lane];
+                    }
+                    Y[(slab0 + s) * 16 + lane] = sum;
+                }
+            }
+        }
+    } else {
+        if (warp == 0) {
+            if (lane < 16) {
+                float sum = s_red[lane];
+#pragma unroll
+                for (int w = 1; w < WARPS; ++w) {
+                    sum += s_red[w * 16 + lane];
+                }
+                float * const my_part = sk_part + ((int64_t) slab0 * 2 + sk) * 16;
+                st_cg_f32(&my_part[lane], sum);
+            }
+            __threadfence();
+            __syncwarp();
+            int prev = 0;
+            if (lane == 0) {
+                prev = atomicAdd(&sk_cnt[slab0], 1);
+            }
+            prev = __shfl_sync(0xffffffffu, prev, 0);
+            if (prev == 1) {
+                if (lane == 0) {
+                    sk_cnt[slab0] = 0;
+                }
+                if (lane < 16) {
+                    const float * const p0 = sk_part + ((int64_t) slab0 * 2 + 0) * 16;
+                    const float * const p1 = sk_part + ((int64_t) slab0 * 2 + 1) * 16;
+                    Y[slab0 * 16 + lane] = ld_cg_f32(&p0[lane]) + ld_cg_f32(&p1[lane]);
+                }
+            }
+        }
+    }
+#else
+    (void) W; (void) Xq; (void) Xs; (void) Y; (void) sk_part; (void) sk_cnt; (void) nslabs; (void) K;
+#endif
+}
+
+template <int WARPS, bool S256>
+static __global__ void __launch_bounds__(WARPS * 32, t1_prequant_minb<WARPS>())
+k_ai65nl_t1_prequant_dp4a_group(
+        GrpDesc desc,
+        const int8_t * __restrict__ Xq,
+        const float  * __restrict__ Xs,
+        int K) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    extern __shared__ __align__(16) uint8_t smem[];
+    uint16_t * const s_lut_u16 = reinterpret_cast<uint16_t *>(smem);
+
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int h    = lane >> 4;
+    const int m    = lane & 15;
+
+    for (int i = tid; i < 256; i += WARPS * 32) {
+        reinterpret_cast<uint4 *>(s_lut_u16)[i] = reinterpret_cast<const uint4 *>(d_pair_lut_u16)[i];
+    }
+    __syncthreads();
+
+    const int g_slab = (int) blockIdx.x;
+    int grp = 0;
+    int prev_end = 0;
+#pragma unroll
+    for (int j = 0; j < 6; ++j) {
+        if (j < desc.n_grp && g_slab >= desc.slab_end[j]) {
+            grp = j + 1;
+            prev_end = desc.slab_end[j];
+        }
+    }
+    const int slab = g_slab - prev_end;
+    const int nk   = K >> 7;
+    const uint8_t * const W_slab = desc.W[grp] + (int64_t) slab * nk * AI65_UNIT_BYTES;
+    float         * const Y_out  = desc.Y[grp];
+    const uint64_t pol = l2_evict_first();
+
+    float total = 0.0f;
+    for (int u = warp; u < nk; u += WARPS) {
+        uint32_t xq[16];
+        load_xq_perm64(Xq + (int64_t) u * 128, h, xq);
+        const float dx = __ldg(Xs + (S256 ? (u >> 1) : u));
+        total += unit_dot_dp4a_ef(W_slab + (int64_t) u * AI65_UNIT_BYTES, s_lut_u16, xq, dx, h, m, u & 1, pol);
+    }
+
+    total += __shfl_xor_sync(0xffffffffu, total, 16);
+    __syncthreads();
+
+    float * const s_red = reinterpret_cast<float *>(smem);
+    if (h == 0) {
+        s_red[warp * 16 + m] = total;
+    }
+    __syncthreads();
+
+    if (warp == 0 && lane < 16) {
+        float sum = s_red[lane];
+#pragma unroll
+        for (int w = 1; w < WARPS; ++w) {
+            sum += s_red[w * 16 + lane];
+        }
+        Y_out[slab * 16 + lane] = sum;
+    }
+#else
+    (void) desc; (void) Xq; (void) Xs; (void) K;
+#endif
+}
+
+template <int WARPS, bool S256>
+static __global__ void __launch_bounds__(WARPS * 32, t1_prequant_minb<WARPS>())
+k_ai65nl_t1_prequant_dp4a_glu(
+        const uint8_t * __restrict__ W_up,
+        const uint8_t * __restrict__ W_gate,
+        const int8_t  * __restrict__ Xq,
+        const float   * __restrict__ Xs,
+        float         * __restrict__ Y,
+        int K,
+        enum ggml_glu_op glu_op,
+        float glu_limit) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    extern __shared__ __align__(16) uint8_t smem[];
+    uint16_t * const s_lut_u16 = reinterpret_cast<uint16_t *>(smem);
+
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int h    = lane >> 4;
+    const int m    = lane & 15;
+
+    for (int i = tid; i < 256; i += WARPS * 32) {
+        reinterpret_cast<uint4 *>(s_lut_u16)[i] = reinterpret_cast<const uint4 *>(d_pair_lut_u16)[i];
+    }
+    __syncthreads();
+
+    const int slab = (int) blockIdx.x;
+    const int nk   = K >> 7;
+    const int64_t slab_off = (int64_t) slab * nk * AI65_UNIT_BYTES;
+    const uint64_t pol = l2_evict_first();
+
+    float tot_g = 0.0f;
+    float tot_u = 0.0f;
+    for (int u = warp; u < nk; u += WARPS) {
+        uint32_t xq[16];
+        load_xq_perm64(Xq + (int64_t) u * 128, h, xq);
+        const float dx = __ldg(Xs + (S256 ? (u >> 1) : u));
+        const int64_t off = slab_off + (int64_t) u * AI65_UNIT_BYTES;
+        const int u_odd = u & 1;
+#pragma unroll 1
+        for (int gu = 0; gu < 2; ++gu) {
+            const uint8_t * const W_cur = (gu == 0) ? W_gate : W_up;
+            const float v = unit_dot_dp4a_ef(W_cur + off, s_lut_u16, xq, dx, h, m, u_odd, pol);
+            if (gu == 0) tot_g += v;
+            else         tot_u += v;
+        }
+    }
+
+    tot_g += __shfl_xor_sync(0xffffffffu, tot_g, 16);
+    tot_u += __shfl_xor_sync(0xffffffffu, tot_u, 16);
+    __syncthreads();
+
+    float * const s_red = reinterpret_cast<float *>(smem);
+    if (h == 0) {
+        s_red[(warp * 2 + 0) * 16 + m] = tot_g;
+        s_red[(warp * 2 + 1) * 16 + m] = tot_u;
+    }
+    __syncthreads();
+
+    if (warp == 0 && lane < 16) {
+        float sg = s_red[lane];
+        float su = s_red[16 + lane];
+#pragma unroll
+        for (int w = 1; w < WARPS; ++w) {
+            sg += s_red[(w * 2 + 0) * 16 + lane];
+            su += s_red[(w * 2 + 1) * 16 + lane];
+        }
+        Y[slab * 16 + lane] = apply_glu_single(sg, su, glu_op, glu_limit);
+    }
+#else
+    (void) W_up; (void) W_gate; (void) Xq; (void) Xs; (void) Y; (void) K; (void) glu_op; (void) glu_limit;
+#endif
+}
+
+template <int WARPS, bool S256, bool SPLIT_K, int SLABS>
+static void launch_t1_prequant_impl(
+        const uint8_t * W, const int8_t * Xq, const float * Xs, float * Y,
+        float * sk_part, int32_t * sk_cnt, int nslabs, int K, int device, cudaStream_t stream) {
+    const int blocks = (nslabs + SLABS - 1) / SLABS;
+    const dim3 grid((unsigned) blocks, SPLIT_K ? 2u : 1u);
+    static std::atomic<uint32_t> done{0};
+    // 50% carveout = 64 KB SMEM + 64 KB L1 on sm_86 -> 16 CTAs/SM SMEM capacity (zero SMEM limit;
+    // register-limited at 8 CTAs/SM = 32 warps/SM for WARPS=4) while keeping 64 KB L1 hot for Xq!
+    // (Note: MaxL1 on sm_86 shrinks SMEM to 8 KB, capping a 4 KB-LUT kernel to 2 CTAs/SM!)
+    set_carveout_once(done, device,
+                      reinterpret_cast<const void *>(k_ai65nl_t1_prequant_dp4a<WARPS, S256, SPLIT_K, SLABS>),
+                      50);
+    k_ai65nl_t1_prequant_dp4a<WARPS, S256, SPLIT_K, SLABS><<<grid, WARPS * 32, AI65_LUT_BYTES, stream>>>(
+        W, Xq, Xs, Y, sk_part, sk_cnt, nslabs, K);
+}
+
+template <bool S256>
+static void launch_t1_prequant_dispatch(
+        const uint8_t * W, const int8_t * Xq, const float * Xs, float * Y,
+        float * sk_part, int32_t * sk_cnt, int nslabs, int K, bool use_sk, int device, cudaStream_t stream) {
+    const int nk = K >> 7;
+    if (nslabs >= 2048) {
+        const bool use3 = ((nk % 4) != 0 && (nk % 3) == 0);
+        if (use3) launch_t1_prequant_impl<3, S256, false, 4>(W, Xq, Xs, Y, nullptr, nullptr, nslabs, K, device, stream);
+        else      launch_t1_prequant_impl<4, S256, false, 4>(W, Xq, Xs, Y, nullptr, nullptr, nslabs, K, device, stream);
+        return;
+    }
+    if (nslabs >= 1024) {
+        const bool use3 = ((nk % 4) != 0 && (nk % 3) == 0);
+        if (use3) launch_t1_prequant_impl<3, S256, false, 2>(W, Xq, Xs, Y, nullptr, nullptr, nslabs, K, device, stream);
+        else      launch_t1_prequant_impl<4, S256, false, 2>(W, Xq, Xs, Y, nullptr, nullptr, nslabs, K, device, stream);
+        return;
+    }
+    if (use_sk) {
+        const int eff_nk = nk >> 1;
+        const bool use3 = ((eff_nk % 4) != 0 && (eff_nk % 3) == 0);
+        if (use3) launch_t1_prequant_impl<3, S256, true, 1>(W, Xq, Xs, Y, sk_part, sk_cnt, nslabs, K, device, stream);
+        else      launch_t1_prequant_impl<4, S256, true, 1>(W, Xq, Xs, Y, sk_part, sk_cnt, nslabs, K, device, stream);
+        return;
+    }
+    if (nslabs < 410 && nk >= 32 && (nk % 8) == 0) {
+        launch_t1_prequant_impl<8, S256, false, 1>(W, Xq, Xs, Y, nullptr, nullptr, nslabs, K, device, stream);
+        return;
+    }
+    const bool use3 = ((nk % 4) != 0 && (nk % 3) == 0);
+    if (use3) launch_t1_prequant_impl<3, S256, false, 1>(W, Xq, Xs, Y, nullptr, nullptr, nslabs, K, device, stream);
+    else      launch_t1_prequant_impl<4, S256, false, 1>(W, Xq, Xs, Y, nullptr, nullptr, nslabs, K, device, stream);
+}
+
+template <int WARPS, bool S256>
+static void launch_t1_prequant_group_impl(
+        const GrpDesc & desc, int total_slabs, const int8_t * Xq, const float * Xs,
+        int K, int device, cudaStream_t stream) {
+    static std::atomic<uint32_t> done{0};
+    set_carveout_once(done, device,
+                      reinterpret_cast<const void *>(k_ai65nl_t1_prequant_dp4a_group<WARPS, S256>),
+                      50);
+    k_ai65nl_t1_prequant_dp4a_group<WARPS, S256><<<total_slabs, WARPS * 32, AI65_LUT_BYTES, stream>>>(
+        desc, Xq, Xs, K);
+}
+
+template <int WARPS, bool S256>
+static void launch_t1_prequant_glu_impl(
+        const uint8_t * W_up, const uint8_t * W_gate, const int8_t * Xq, const float * Xs,
+        float * Y, int nslabs, int K, enum ggml_glu_op glu_op, float glu_limit, int device, cudaStream_t stream) {
+    static std::atomic<uint32_t> done{0};
+    set_carveout_once(done, device,
+                      reinterpret_cast<const void *>(k_ai65nl_t1_prequant_dp4a_glu<WARPS, S256>),
+                      50);
+    k_ai65nl_t1_prequant_dp4a_glu<WARPS, S256><<<nslabs, WARPS * 32, AI65_LUT_BYTES, stream>>>(
+        W_up, W_gate, Xq, Xs, Y, K, glu_op, glu_limit);
 }
 
 } // namespace ai65vf
@@ -1313,7 +1776,7 @@ bool ggml_cuda_ai65nl_verify_fast_try(
         return false;
     }
     const int64_t T64 = src1->ne[1] * src1->ne[2] * src1->ne[3];
-    if (T64 < 2 || T64 > 8) {
+    if (T64 < 1 || T64 > 8) {
         return false;
     }
     const int T = (int) T64;
@@ -1327,19 +1790,81 @@ bool ggml_cuda_ai65nl_verify_fast_try(
     const int nslabs   = M >> 4;
     const int nsm      = ggml_cuda_info().devices[ctx.device].nsm;
     const int sk_cfg   = ai65vf_sk_mode();
-    // SPLIT_K=2 only when nslabs <= nsm (e.g. M <= 1312 on 82-SM RTX 3090, M <= 1728 on 108-SM A100);
-    // at M >= 2048 (128+ CTAs) SMs are already filled and SPLIT_K=2 adds sk_part overhead.
-    const int sk_m_cap = (sk_cfg >= 2) ? 4096 : (nsm * 16);
-    const bool can_sk  = (sk_cfg > 0) && M <= sk_m_cap && nslabs <= ai65vf::AI65_SK_MAX_SLABS &&
-                         nk >= 16 && !ctx.scratch_borrowed && ctx.curr_stream_no == 0;
+    // SPLIT_K=2 rules:
+    //   - T=1 pre-quantized dp4a: narrow M <= nsm*16 OR long-K wave-tail (M <= 4096 && K >= 8192,
+    //     e.g. 4096x14336 -> 512 CTAs fits in 1 wave at 8 CTAs/SM -> +14% over ai65a16).
+    //   - T=2..8 IMMA: narrow M <= nsm*16 (e.g. M <= 1312 on RTX 3090); medium-M shapes with
+    //     nslabs in (3*nsm, 5*nsm] (e.g. 4096x14336 & 5120x17408) instead use MaxShared (5 CTAs/SM)
+    //     to fit in a single wave with zero split-K overhead (+26% faster than SK=2!).
+    const int  sk_m_cap  = (sk_cfg >= 2) ? 4096 : (nsm * 16);
+    const bool sk_long_k = (T == 1 && M <= 4096 && K >= 8192);
+    const bool can_sk    = (sk_cfg > 0) && (M <= sk_m_cap || sk_long_k) &&
+                           nslabs <= ai65vf::AI65_SK_MAX_SLABS &&
+                           nk >= 16 && !ctx.scratch_borrowed && ctx.curr_stream_no == 0;
     ai65vf::SkWorkspace * ws = can_sk ? ai65vf::get_sk_workspace(ctx.device) : nullptr;
     const bool use_sk = (ws != nullptr);
+    const bool use_max_shm = (!use_sk) && (nslabs > nsm * 3 && nslabs <= nsm * 5);
 
     cudaStream_t stream = ctx.stream();
     const int device    = ctx.device;
     const uint8_t * W   = reinterpret_cast<const uint8_t *>(src0->data);
     const float   * X   = reinterpret_cast<const float *>(src1->data);
     float         * Y   = reinterpret_cast<float *>(dst->data);
+
+    // 0. Large dense T=1 pre-quantized dp4a + L2::evict_first + ai_prep_cache path (M*K >= 32M).
+    //    Small T=1 shapes (M*K < 32M, e.g. Inkling 2304x2304) return false to stay on ai65a16.
+    if (T == 1) {
+        if (!ai65vf_t1_prequant_on() || (int64_t) M * (int64_t) K < ai65vf_t1_min_mk()) {
+            return false;
+        }
+        ggml_cuda_pool_alloc<int8_t> qa(ctx.pool());
+        ggml_cuda_pool_alloc<float>  sa(ctx.pool());
+        int8_t * q_ptr = nullptr;
+        float  * s_ptr = nullptr;
+        bool is_s256   = false;
+        ai65vf::prep_or_cache(ctx, src1, X, 1, K, qa, sa, q_ptr, s_ptr, is_s256);
+
+        if (is_s256) {
+            ai65vf::launch_t1_prequant_dispatch<true >(
+                W, q_ptr, s_ptr, Y, use_sk ? ws->part : nullptr, use_sk ? ws->cnt : nullptr,
+                nslabs, K, use_sk, device, stream);
+        } else {
+            ai65vf::launch_t1_prequant_dispatch<false>(
+                W, q_ptr, s_ptr, Y, use_sk ? ws->part : nullptr, use_sk ? ws->cnt : nullptr,
+                nslabs, K, use_sk, device, stream);
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return true;
+    }
+
+    auto dispatch_imma = [&](const int8_t * qp, const float * sp, bool s256) {
+        const bool use3 = ((nk % 4) != 0 && (nk % 3) == 0);
+        if (use_sk) {
+            if (s256) {
+                if (use3) ai65vf::launch_imma_impl<3, true,  true,  false>(W, qp, sp, Y, ws->part, ws->cnt, M, T, K, device, stream);
+                else      ai65vf::launch_imma_impl<4, true,  true,  false>(W, qp, sp, Y, ws->part, ws->cnt, M, T, K, device, stream);
+            } else {
+                if (use3) ai65vf::launch_imma_impl<3, false, true,  false>(W, qp, sp, Y, ws->part, ws->cnt, M, T, K, device, stream);
+                else      ai65vf::launch_imma_impl<4, false, true,  false>(W, qp, sp, Y, ws->part, ws->cnt, M, T, K, device, stream);
+            }
+        } else if (use_max_shm) {
+            if (s256) {
+                if (use3) ai65vf::launch_imma_impl<3, true,  false, true >(W, qp, sp, Y, nullptr, nullptr, M, T, K, device, stream);
+                else      ai65vf::launch_imma_impl<4, true,  false, true >(W, qp, sp, Y, nullptr, nullptr, M, T, K, device, stream);
+            } else {
+                if (use3) ai65vf::launch_imma_impl<3, false, false, true >(W, qp, sp, Y, nullptr, nullptr, M, T, K, device, stream);
+                else      ai65vf::launch_imma_impl<4, false, false, true >(W, qp, sp, Y, nullptr, nullptr, M, T, K, device, stream);
+            }
+        } else {
+            if (s256) {
+                if (use3) ai65vf::launch_imma_impl<3, true,  false, false>(W, qp, sp, Y, nullptr, nullptr, M, T, K, device, stream);
+                else      ai65vf::launch_imma_impl<4, true,  false, false>(W, qp, sp, Y, nullptr, nullptr, M, T, K, device, stream);
+            } else {
+                if (use3) ai65vf::launch_imma_impl<3, false, false, false>(W, qp, sp, Y, nullptr, nullptr, M, T, K, device, stream);
+                else      ai65vf::launch_imma_impl<4, false, false, false>(W, qp, sp, Y, nullptr, nullptr, M, T, K, device, stream);
+            }
+        }
+    };
 
     const int mode = ai65vf_mode();
 
@@ -1350,24 +1875,7 @@ bool ggml_cuda_ai65nl_verify_fast_try(
     const bool cache_hit = (mode != 1) && ai65vf::prep_cache_lookup(ctx, src1, (const void *) X, T, K, q_ptr, s_ptr, is_s256);
 
     if (cache_hit) {
-        const bool use3 = ((nk % 4) != 0 && (nk % 3) == 0);
-        if (use_sk) {
-            if (is_s256) {
-                if (use3) ai65vf::launch_imma_impl<3, true,  true >(W, q_ptr, s_ptr, Y, ws->part, ws->cnt, M, T, K, device, stream);
-                else      ai65vf::launch_imma_impl<4, true,  true >(W, q_ptr, s_ptr, Y, ws->part, ws->cnt, M, T, K, device, stream);
-            } else {
-                if (use3) ai65vf::launch_imma_impl<3, false, true >(W, q_ptr, s_ptr, Y, ws->part, ws->cnt, M, T, K, device, stream);
-                else      ai65vf::launch_imma_impl<4, false, true >(W, q_ptr, s_ptr, Y, ws->part, ws->cnt, M, T, K, device, stream);
-            }
-        } else {
-            if (is_s256) {
-                if (use3) ai65vf::launch_imma_impl<3, true,  false>(W, q_ptr, s_ptr, Y, nullptr, nullptr, M, T, K, device, stream);
-                else      ai65vf::launch_imma_impl<4, true,  false>(W, q_ptr, s_ptr, Y, nullptr, nullptr, M, T, K, device, stream);
-            } else {
-                if (use3) ai65vf::launch_imma_impl<3, false, false>(W, q_ptr, s_ptr, Y, nullptr, nullptr, M, T, K, device, stream);
-                else      ai65vf::launch_imma_impl<4, false, false>(W, q_ptr, s_ptr, Y, nullptr, nullptr, M, T, K, device, stream);
-            }
-        }
+        dispatch_imma(q_ptr, s_ptr, is_s256);
         CUDA_CHECK(cudaGetLastError());
         return true;
     }
@@ -1410,24 +1918,7 @@ bool ggml_cuda_ai65nl_verify_fast_try(
     ggml_cuda_pool_alloc<float>  sa(ctx.pool());
     ai65vf::prep_or_cache(ctx, src1, X, T, K, qa, sa, q_ptr, s_ptr, is_s256);
 
-    const bool use3 = ((nk % 4) != 0 && (nk % 3) == 0);
-    if (use_sk) {
-        if (is_s256) {
-            if (use3) ai65vf::launch_imma_impl<3, true,  true >(W, q_ptr, s_ptr, Y, ws->part, ws->cnt, M, T, K, device, stream);
-            else      ai65vf::launch_imma_impl<4, true,  true >(W, q_ptr, s_ptr, Y, ws->part, ws->cnt, M, T, K, device, stream);
-        } else {
-            if (use3) ai65vf::launch_imma_impl<3, false, true >(W, q_ptr, s_ptr, Y, ws->part, ws->cnt, M, T, K, device, stream);
-            else      ai65vf::launch_imma_impl<4, false, true >(W, q_ptr, s_ptr, Y, ws->part, ws->cnt, M, T, K, device, stream);
-        }
-    } else {
-        if (is_s256) {
-            if (use3) ai65vf::launch_imma_impl<3, true,  false>(W, q_ptr, s_ptr, Y, nullptr, nullptr, M, T, K, device, stream);
-            else      ai65vf::launch_imma_impl<4, true,  false>(W, q_ptr, s_ptr, Y, nullptr, nullptr, M, T, K, device, stream);
-        } else {
-            if (use3) ai65vf::launch_imma_impl<3, false, false>(W, q_ptr, s_ptr, Y, nullptr, nullptr, M, T, K, device, stream);
-            else      ai65vf::launch_imma_impl<4, false, false>(W, q_ptr, s_ptr, Y, nullptr, nullptr, M, T, K, device, stream);
-        }
-    }
+    dispatch_imma(q_ptr, s_ptr, is_s256);
     CUDA_CHECK(cudaGetLastError());
     return true;
 }
@@ -1448,7 +1939,7 @@ bool ggml_cuda_ai65nl_verify_fast_group_try(
         return false;
     }
     const int64_t T64 = src1->ne[1] * src1->ne[2] * src1->ne[3];
-    if (T64 < 2 || T64 > 8) {
+    if (T64 < 1 || T64 > 8) {
         return false;
     }
     const int T = (int) T64;
@@ -1477,6 +1968,11 @@ bool ggml_cuda_ai65nl_verify_fast_group_try(
     if (total_slabs <= 0) {
         return false;
     }
+    if (T == 1) {
+        if (!ai65vf_t1_prequant_on() || (int64_t) total_slabs * 16LL * (int64_t) K < ai65vf_t1_min_mk()) {
+            return false;
+        }
+    }
 
     ggml_cuda_pool_alloc<int8_t> qa(ctx.pool());
     ggml_cuda_pool_alloc<float>  sa(ctx.pool());
@@ -1490,12 +1986,95 @@ bool ggml_cuda_ai65nl_verify_fast_group_try(
     const int nk        = K >> 7;
     const bool use3     = ((nk % 4) != 0 && (nk % 3) == 0);
 
+    if (T == 1) {
+        const bool use8 = (total_slabs < 410 && nk >= 32 && (nk % 8) == 0);
+        if (is_s256) {
+            if (use8)      ai65vf::launch_t1_prequant_group_impl<8, true >(desc, total_slabs, q_ptr, s_ptr, K, device, stream);
+            else if (use3) ai65vf::launch_t1_prequant_group_impl<3, true >(desc, total_slabs, q_ptr, s_ptr, K, device, stream);
+            else           ai65vf::launch_t1_prequant_group_impl<4, true >(desc, total_slabs, q_ptr, s_ptr, K, device, stream);
+        } else {
+            if (use8)      ai65vf::launch_t1_prequant_group_impl<8, false>(desc, total_slabs, q_ptr, s_ptr, K, device, stream);
+            else if (use3) ai65vf::launch_t1_prequant_group_impl<3, false>(desc, total_slabs, q_ptr, s_ptr, K, device, stream);
+            else           ai65vf::launch_t1_prequant_group_impl<4, false>(desc, total_slabs, q_ptr, s_ptr, K, device, stream);
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return true;
+    }
+
     if (is_s256) {
         if (use3) ai65vf::launch_imma_group_impl<3, true >(desc, total_slabs, q_ptr, s_ptr, T, K, device, stream);
         else      ai65vf::launch_imma_group_impl<4, true >(desc, total_slabs, q_ptr, s_ptr, T, K, device, stream);
     } else {
         if (use3) ai65vf::launch_imma_group_impl<3, false>(desc, total_slabs, q_ptr, s_ptr, T, K, device, stream);
         else      ai65vf::launch_imma_group_impl<4, false>(desc, total_slabs, q_ptr, s_ptr, T, K, device, stream);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
+bool ggml_cuda_ai65nl_verify_fast_glu_try(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * up_w,
+        const ggml_tensor * gate_w,
+        const ggml_tensor * src1,
+        ggml_tensor * dst,
+        enum ggml_glu_op glu_op,
+        float glu_limit) {
+    if (!ai65vf_master_on() || !ai65vf_t1_prequant_on()) {
+        return false;
+    }
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_AMPERE) {
+        return false;
+    }
+    if (!up_w || !gate_w || !src1 || !dst ||
+            up_w->type != GGML_TYPE_AI65NL || gate_w->type != GGML_TYPE_AI65NL ||
+            src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
+            !ggml_is_contiguous(up_w) || !ggml_is_contiguous(gate_w) ||
+            !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst) ||
+            up_w->ne[2] != 1 || up_w->ne[3] != 1 || gate_w->ne[2] != 1 || gate_w->ne[3] != 1) {
+        return false;
+    }
+    const int64_t T64 = src1->ne[1] * src1->ne[2] * src1->ne[3];
+    if (T64 != 1) {
+        return false;
+    }
+    const int K = (int) up_w->ne[0];
+    const int M = (int) up_w->ne[1];
+    if (M <= 0 || K <= 0 || (M & 15) != 0 || (K & 127) != 0 ||
+            gate_w->ne[0] != K || gate_w->ne[1] != M) {
+        return false;
+    }
+    if (2LL * (int64_t) M * (int64_t) K < ai65vf_t1_min_mk()) {
+        return false;
+    }
+
+    ggml_cuda_pool_alloc<int8_t> qa(ctx.pool());
+    ggml_cuda_pool_alloc<float>  sa(ctx.pool());
+    int8_t * q_ptr = nullptr;
+    float  * s_ptr = nullptr;
+    bool is_s256   = false;
+    ai65vf::prep_or_cache(ctx, src1, reinterpret_cast<const float *>(src1->data), 1, K, qa, sa, q_ptr, s_ptr, is_s256);
+
+    cudaStream_t stream = ctx.stream();
+    const int device    = ctx.device;
+    const int nslabs    = M >> 4;
+    const int nk        = K >> 7;
+    const bool use8     = (nslabs < 410 && nk >= 32 && (nk % 8) == 0);
+    const bool use3     = ((nk % 4) != 0 && (nk % 3) == 0);
+
+    const uint8_t * Wu = reinterpret_cast<const uint8_t *>(up_w->data);
+    const uint8_t * Wg = reinterpret_cast<const uint8_t *>(gate_w->data);
+    float         * Y  = reinterpret_cast<float *>(dst->data);
+
+    if (is_s256) {
+        if (use8)      ai65vf::launch_t1_prequant_glu_impl<8, true >(Wu, Wg, q_ptr, s_ptr, Y, nslabs, K, glu_op, glu_limit, device, stream);
+        else if (use3) ai65vf::launch_t1_prequant_glu_impl<3, true >(Wu, Wg, q_ptr, s_ptr, Y, nslabs, K, glu_op, glu_limit, device, stream);
+        else           ai65vf::launch_t1_prequant_glu_impl<4, true >(Wu, Wg, q_ptr, s_ptr, Y, nslabs, K, glu_op, glu_limit, device, stream);
+    } else {
+        if (use8)      ai65vf::launch_t1_prequant_glu_impl<8, false>(Wu, Wg, q_ptr, s_ptr, Y, nslabs, K, glu_op, glu_limit, device, stream);
+        else if (use3) ai65vf::launch_t1_prequant_glu_impl<3, false>(Wu, Wg, q_ptr, s_ptr, Y, nslabs, K, glu_op, glu_limit, device, stream);
+        else           ai65vf::launch_t1_prequant_glu_impl<4, false>(Wu, Wg, q_ptr, s_ptr, Y, nslabs, K, glu_op, glu_limit, device, stream);
     }
     CUDA_CHECK(cudaGetLastError());
     return true;
@@ -1508,6 +2087,10 @@ bool ggml_cuda_ai65nl_verify_fast_try(ggml_backend_cuda_context &, const ggml_te
 }
 
 bool ggml_cuda_ai65nl_verify_fast_group_try(ggml_backend_cuda_context &, ggml_tensor * const *, int) {
+    return false;
+}
+
+bool ggml_cuda_ai65nl_verify_fast_glu_try(ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, ggml_tensor *, enum ggml_glu_op, float) {
     return false;
 }
 

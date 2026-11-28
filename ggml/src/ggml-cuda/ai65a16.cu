@@ -1,5 +1,6 @@
 #include "common.cuh"
 #include "ai65a16.cuh"
+#include "ai65-verify-fast.cuh"
 #include "ai4.cuh"
 #include "unary.cuh"
 #include "../ggml-ai65nl.h"
@@ -2804,6 +2805,10 @@ bool ggml_cuda_ai65nl_a16_group_try(
         return false;
     }
 
+    if (ggml_cuda_ai65nl_verify_fast_group_try(ctx, dsts, n)) {
+        return true;
+    }
+
     cudaStream_t stream = ctx.stream();
     const int device    = ctx.device;
     const bool is_256   = (K & 255) == 0;
@@ -2858,6 +2863,11 @@ bool ggml_cuda_ai65nl_a16_glu_try(
             gate_w->ne[0] != K || gate_w->ne[1] != M) {
         return false;
     }
+
+    if (ggml_cuda_ai65nl_verify_fast_glu_try(ctx, up_w, gate_w, src1, dst, glu_op, glu_limit)) {
+        return true;
+    }
+
     const bool aligned16 = ((reinterpret_cast<uintptr_t>(src1->data) & 15u) == 0u);
     if (!aligned16) {
         return false;
