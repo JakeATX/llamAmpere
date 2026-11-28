@@ -20047,12 +20047,21 @@ struct test_ink_nvfp4_moe : public test_case {
         const char * e = getenv(name);
         return !(e != nullptr && *e && atoi(e) == 0);
     }
+    static int split_max_tok() {
+        const bool mt_split = switch_on("GGML_CUDA_NVFP4MT_SPLIT") && not_off("GGML_CUDA_NVFP4MT") &&
+            not_off("GGML_CUDA_NVFP4MOE_GORD") && not_off("GGML_CUDA_NVFP4MOE_EXACT");
+        const int cap = mt_split ? 32 : 16;
+        const char * e = getenv("GGML_CUDA_NVFP4MOE_MAXT");
+        const int v = e ? atoi(e) : (mt_split ? 32 : 8);
+        return v < 1 ? 1 : (v > cap ? cap : v);
+    }
     bool split_expected() const {
         const char * act = getenv("GGML_CUDA_NVFP4MOE_ACT");
         const bool f32act = act != nullptr && (strcmp(act, "f32") == 0 || strcmp(act, "f16") == 0);
         return w_type == GGML_TYPE_NVFP4 && switch_on("GGML_CUDA_NVFP4MOE_SPLIT") &&
             not_off("GGML_CUDA_NVFP4MOE") && not_off("GGML_CUDA_INKGLUE") && not_off("GGML_CUDA_INKGLUE_WSUM") &&
-            !f32act && K == 2304 && n_used == 8 && F >= 64 && F < 1152 && (F % 64 == 0) && T >= 1 && T <= 8;
+            !f32act && K == 2304 && n_used == 8 && F >= 64 && F < 1152 && (F % 64 == 0) &&
+            T >= 1 && T <= split_max_tok();
     }
     const char * required_fusion() override {
         if (w_type == GGML_TYPE_Q8_0) {
@@ -20279,6 +20288,11 @@ static void add_ink_nvfp4_moe_cases(std::vector<std::unique_ptr<test_case>> & ca
     }
     cases.emplace_back(new test_ink_nvfp4_moe(16, 8, 2304, 192, 1, false, false, 0));
     cases.emplace_back(new test_ink_nvfp4_moe(16, 8, 2304, 192, 5, true,  false, 2));
+    // INKTSPLIT A1 MTSPLIT chunk path (T = 9..32): fires when GGML_CUDA_NVFP4MT_SPLIT=1, declined otherwise
+    for (int64_t T : {9, 16, 17, 32}) {
+        cases.emplace_back(new test_ink_nvfp4_moe(16, 8, 2304, 576, T, true, false,   0));
+        cases.emplace_back(new test_ink_nvfp4_moe(32, 8, 2304, 576, T, true, T >= 17, 1));
+    }
     // Guard-parity decline checks (K != 2304, n_used != 8): must decline nvfp4moe_split and match CPU reference
     cases.emplace_back(new test_ink_nvfp4_moe(16, 8, 2240, 576, 1, true, false, 0));
     cases.emplace_back(new test_ink_nvfp4_moe(16, 8, 2240, 576, 5, true, false, 1));
@@ -20331,11 +20345,16 @@ struct test_nvfp4pf_split : public test_case {
     }
     const char * required_fusion() override { return pf_split_expected() ? "nk_pf_mm" : nullptr; }
     const char * forbidden_fusion() override { return (!pf_split_expected() && (K % 128 != 0)) ? "nk_pf_mm" : nullptr; }
+    bool use_weight_context() override { return true; }
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * w   = ggml_new_tensor_3d(ctx, GGML_TYPE_NVFP4, K, M, n_expert);
-        ggml_tensor * x   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32,   K, ne11, T);
-        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32,   n_used, T);
-        ggml_tensor * sc  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32,   n_expert);
+        return build_graph(ctx, ctx);
+    }
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_context * wctx = ctx_weights ? ctx_weights : ctx;
+        ggml_tensor * w   = ggml_new_tensor_3d(wctx, GGML_TYPE_NVFP4, K, M, n_expert);
+        ggml_tensor * x   = ggml_new_tensor_3d(ctx,  GGML_TYPE_F32,   K, ne11, T);
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx,  GGML_TYPE_I32,   n_used, T);
+        ggml_tensor * sc  = ggml_new_tensor_1d(wctx, GGML_TYPE_F32,   n_expert);
         ggml_set_name(w, "w"); ggml_set_name(x, "x"); ggml_set_name(ids, "ids"); ggml_set_name(sc, "s_dn");
         ggml_tensor * mm = ggml_mul_mat_id(ctx, w, x, ids);
         ggml_tensor * s  = ggml_reshape_3d(ctx, sc, 1, n_expert, 1);
@@ -27858,6 +27877,26 @@ static bool run_fa_vec_slice(ggml_backend_t backend, ggml_backend_t backend_cpu,
     return n_fail == 0;
 }
 
+static void print_nvfp4moe_split_count(ggml_backend_t backend, const char * op_names_filter) {
+    const char * sp = getenv("GGML_CUDA_NVFP4MOE_SPLIT");
+    if (sp == nullptr || atoi(sp) == 0) {
+        return;
+    }
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+    if (reg == nullptr) {
+        return;
+    }
+    using fusion_count_t = int64_t (*)(ggml_backend_t, const char *);
+    auto * fc = (fusion_count_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_fusion_count");
+    if (fc == nullptr) {
+        return;
+    }
+    const int64_t n = fc(backend, "nvfp4moe_split");
+    if (n >= 0 && (n > 0 || op_names_filter_selects(op_names_filter, "INK_NVFP4_MOE"))) {
+        printf("  nvfp4moe_split fired=%lld\n", (long long) n);
+    }
+}
+
 static bool test_backend(ggml_backend_t backend, ggml_backend_dev_t dev, test_mode mode, const char * op_names_filter, const char * params_filter,
                          printer * output_printer, const char * test_file_path, int parallel_workers) {
     auto filter_test_cases = [](std::vector<std::unique_ptr<test_case>> & test_cases, const char * params_filter) {
@@ -28023,6 +28062,7 @@ static bool test_backend(ggml_backend_t backend, ggml_backend_dev_t dev, test_mo
         }
 
         const bool slice_ok = run_fa_vec_slice(backend, backend_cpu.get(), op_names_filter);
+        print_nvfp4moe_split_count(backend, op_names_filter);
 
         return n_ok == tests_run && slice_ok;
     }
@@ -28054,6 +28094,7 @@ static bool test_backend(ggml_backend_t backend, ggml_backend_dev_t dev, test_mo
         for (auto & test : test_cases) {
             test->eval_perf(backend, op_names_filter, output_printer);
         }
+        print_nvfp4moe_split_count(backend, op_names_filter);
         return true;
     }
 
