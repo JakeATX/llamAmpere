@@ -18,7 +18,8 @@ bool    ggml_cuda_nvfp4_pf_bm128w_enabled();
 int64_t ggml_cuda_nvfp4_pf_bm128w_count();
 int     ggml_cuda_nvfp4_pf_bm128w_pick_bn(int64_t n_expert, int64_t n_pairs);
 bool    ggml_cuda_nvfp4_pf_bm128w_can_run(
-        int KF, int bn, const void * w, int64_t stride_blk, int64_t nb02, int K);
+        int KF, int bn, const void * w, int64_t stride_blk, int64_t nb02, int K,
+        int64_t n_expert, int64_t n_pairs);
 
 void ggml_cuda_nvfp4_pf_bm128w_launch(
         int bn,

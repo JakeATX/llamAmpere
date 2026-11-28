@@ -85,7 +85,7 @@ bool ggml_cuda_nvfp4pf_try_mode(ggml_backend_cuda_context & ctx, const ggml_tens
     int bn = try_bm128w
         ? ggml_cuda_nvfp4_pf_bm128w_pick_bn(n_expert, n_pairs)
         : ggml_cuda_nvfp4pf_pick_bn(n_expert, n_pairs, use_fast);
-    const bool run_bm128w = try_bm128w && ggml_cuda_nvfp4_pf_bm128w_can_run(KF, bn, w, stride_blk, src0->nb[2], (int) K);
+    const bool run_bm128w = try_bm128w && ggml_cuda_nvfp4_pf_bm128w_can_run(KF, bn, w, stride_blk, src0->nb[2], (int) K, n_expert, n_pairs);
     if (!run_bm128w && try_bm128w) {
         bn = ggml_cuda_nvfp4pf_pick_bn(n_expert, n_pairs, use_fast);
     }
@@ -135,7 +135,7 @@ bool ggml_cuda_nvfp4pf_try_mode(ggml_backend_cuda_context & ctx, const ggml_tens
     }
     CUDA_CHECK(cudaGetLastError());
     const nvfp4pf_map map = nvfp4pf_map_of(work.get(), (int) n_expert, n_pairs, src0->nb[2]);
-    const bool use_nk = nk_override == 1 || ((nk_override < 0 || nk_override == 2) && ggml_cuda_nk_pf_mm_enabled());
+    const bool use_nk = nk_override == 1 || ((nk_override < 0 || nk_override == 2 || nk_override == 3) && ggml_cuda_nk_pf_mm_enabled());
     const dim3 gq((unsigned) ((K/KF + 3)/4), (unsigned) n_rows);
     if (!pre) {
         if (KF == 128) {
@@ -207,7 +207,7 @@ double ggml_cuda_nvfp4pf_bench_kern(ggml_backend_cuda_context & ctx, const ggml_
     int bn = try_bm128w
         ? ggml_cuda_nvfp4_pf_bm128w_pick_bn(n_expert, n_pairs)
         : ggml_cuda_nvfp4pf_pick_bn(n_expert, n_pairs, use_fast);
-    const bool run_bm128w = try_bm128w && ggml_cuda_nvfp4_pf_bm128w_can_run(KF, bn, w, stride_blk, src0->nb[2], (int) K);
+    const bool run_bm128w = try_bm128w && ggml_cuda_nvfp4_pf_bm128w_can_run(KF, bn, w, stride_blk, src0->nb[2], (int) K, n_expert, n_pairs);
     if (!run_bm128w && try_bm128w) {
         bn = ggml_cuda_nvfp4pf_pick_bn(n_expert, n_pairs, use_fast);
     }

@@ -66,7 +66,8 @@ int ggml_cuda_nvfp4_pf_bm128w_pick_bn(const int64_t n_expert, const int64_t n_pa
 }
 
 bool ggml_cuda_nvfp4_pf_bm128w_can_run(
-        const int KF, const int bn, const void * w, const int64_t stride_blk, const int64_t nb02, const int K) {
+        const int KF, const int bn, const void * w, const int64_t stride_blk, const int64_t nb02, const int K,
+        const int64_t n_expert, const int64_t n_pairs) {
     if (KF != 64 || (bn != 32 && bn != 64 && bn != 128)) {
         return false;
     }
@@ -76,11 +77,17 @@ bool ggml_cuda_nvfp4_pf_bm128w_can_run(
     if ((((uintptr_t) w & 7u) != 0u) || ((nb02 & 7) != 0)) {
         return false;
     }
-    // For BN < 128 (T < 1024), only run BM128W when 16B cp.async.cg.16 is aligned (K%256==0, e.g. gate_up);
-    // K%256==128 (e.g. down) cleanly falls back to shipped FAST coop128 (2-stage 8B W).
+    const bool cp16 = ((K & 255) == 0) && ((stride_blk & 3) == 0) &&
+                      (((uintptr_t) w & 15u) == 0u) && ((nb02 & 15) == 0);
+    // For BN < 128 (T < 1024), require 16B cp.async.cg.16 alignment (K%256==0, e.g. gate_up);
+    // K%256==128 (e.g. down) stays on shipped FAST coop128 (2-stage 8B W).
     if (bn < 128) {
-        return ((K & 255) == 0) && ((stride_blk & 3) == 0) &&
-               (((uintptr_t) w & 15u) == 0u) && ((nb02 & 15) == 0);
+        return cp16;
+    }
+    // For BN == 128 without 16B alignment (down, K%256==128), only run up to T<=1024 (n_pairs <= 64*n_expert)
+    // where BM128W beats NK_PF_MM (-1.3%..-4.4%); larger T>=2048 cleanly stays on NK_PF_MM.
+    if (!cp16 && n_pairs > 64 * n_expert) {
+        return false;
     }
     return true;
 }
@@ -754,9 +761,10 @@ void ggml_cuda_nvfp4_pf_bm128w_launch(
                       (((uintptr_t) w & 15u) == 0u) && ((map.nb02 & 15) == 0);
 
     if (bn == 32) {
-        // can_run guarantees cp16 == true for bn < 128
+        GGML_ASSERT(cp16);
         nvfp4_pf_bm128w_launch_cfg<32, 3, true, 2>(w, stride_blk, xq, xs, y, M, K, map, max_tiles, s_exp, device, stream);
     } else if (bn == 64) {
+        GGML_ASSERT(cp16);
         nvfp4_pf_bm128w_launch_cfg<64, 3, true, 2>(w, stride_blk, xq, xs, y, M, K, map, max_tiles, s_exp, device, stream);
     } else {
         if (cp16) {

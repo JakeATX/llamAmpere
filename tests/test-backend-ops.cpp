@@ -30385,15 +30385,35 @@ static int run_nvfp4_pf_fast_check(const bool test_bm128w = false) {
         bool cnt_ok = true;
         double rel_l2 = 0.0;
 
+        bool expect_bm = false;
         if (test_bm128w) {
-            // For BN < 128, BM128W only runs when K % 256 == 0 (16B cp.async.cg.16); K % 256 == 128 falls back to FAST coop128.
-            const char * e_bn = getenv("GGML_CUDA_NVFP4_PF_BM128W_BN");
-            const int ov_bn = (e_bn && *e_bn) ? atoi(e_bn) : 0;
+            // Match ggml_cuda_nvfp4_pf_bm128w_pick_bn + can_run exactly:
+            //   - BN < 128 requires 16B cp16 (K % 256 == 0)
+            //   - BN == 128 without cp16 (K % 256 == 128) runs up to n_pairs <= 64 * E
+            const char * e_bn   = getenv("GGML_CUDA_NVFP4_PF_BM128W_BN");
+            const char * e_fbn  = getenv("GGML_CUDA_NVFP4_MOE_PF_FAST_BN");
+            const int ov_bn     = (e_bn && *e_bn) ? atoi(e_bn) : 0;
+            const int ov_fbn    = (e_fbn && *e_fbn) ? atoi(e_fbn) : 0;
             const int64_t n_pairs = tc.n_used * tc.n_tok;
-            const int eff_bn = (ov_bn == 32 || ov_bn == 64 || ov_bn == 128) ? ov_bn
-                : ((n_pairs < 20 * tc.E) ? 32 : ((n_pairs < 64 * tc.E) ? 64 : 128));
-            const bool expect_bm = (eff_bn == 128) || ((tc.K & 255) == 0);
-            cnt_ok = expect_bm ? ((cb1 == cb0 + 1) && (cf1 == cf0)) : ((cb1 == cb0) && (cf1 == cf0 + 1));
+            auto fits_bn = [&](int b) -> bool { return (tc.E + (n_pairs + b - 1) / b) <= 65535; };
+            int eff_bn = 128;
+            if (ov_bn == 32 && fits_bn(32))       { eff_bn = 32; }
+            else if (ov_bn == 64 && fits_bn(64))  { eff_bn = 64; }
+            else if (ov_bn == 128)                { eff_bn = 128; }
+            else if (ov_fbn == 64 && fits_bn(64)) { eff_bn = 64; }
+            else if (ov_fbn == 128)               { eff_bn = 128; }
+            else if (n_pairs < 20 * tc.E && fits_bn(32)) { eff_bn = 32; }
+            else if (n_pairs < 64 * tc.E && fits_bn(64)) { eff_bn = 64; }
+            const bool is_cp16 = ((tc.K & 255) == 0);
+            expect_bm = is_cp16 || (eff_bn == 128 && n_pairs <= 64 * tc.E);
+            if (expect_bm) {
+                cnt_ok = (cb1 == cb0 + 1) && (cf1 == cf0);
+            } else {
+                // Fallback re-picks BN via shipped pick_bn: FAST coop128 if bn==64, else NK_PF_MM (bn==128)
+                const int fb_bn = (ov_fbn == 64 && fits_bn(64)) ? 64
+                    : ((ov_fbn == 128) ? 128 : ((n_pairs < 64 * tc.E && fits_bn(64)) ? 64 : 128));
+                cnt_ok = (cb1 == cb0) && (fb_bn == 64 ? (cf1 == cf0 + 1) : (cf1 == cf0));
+            }
 
             // Compare against real shipped BM128W=0 baseline (mode 2: FAST coop128 @ T<1024, NK_PF_MM @ T>=1024) on ALL T=64..2048!
             std::vector<float> y_ship(n_y);
@@ -30533,23 +30553,44 @@ static int run_nvfp4_pf_fast_check(const bool test_bm128w = false) {
                     const double b1 = bench_whole(base_mode, 2, iters);
                     const double base_us = 0.5 * (b0 + b1);
                     const double cand_us = 0.5 * (c0 + c1);
-                    const double kb0 = bench_kern_fn(be, src0, src1, ids, dst, s_exp, base_mode, 3, iters);
-                    const double kc0 = bench_kern_fn(be, src0, src1, ids, dst, s_exp, cand_mode, 3, iters);
-                    const double kc1 = bench_kern_fn(be, src0, src1, ids, dst, s_exp, cand_mode, 2, iters);
-                    const double kb1 = bench_kern_fn(be, src0, src1, ids, dst, s_exp, base_mode, 2, iters);
-                    const double kbase = 0.5 * (kb0 + kb1);
-                    const double kcand = 0.5 * (kc0 + kc1);
+                    const int k_reps = (test_bm128w && expect_bm) ? 5 : 1;
+                    std::vector<double> kb_v(k_reps), kc_v(k_reps), kd_v(k_reps);
+                    for (int rep = 0; rep < k_reps; ++rep) {
+                        const int w_r = (rep == 0) ? 3 : 1;
+                        double kb_a, kc_a, kc_b, kb_b;
+                        if ((rep & 1) == 0) {
+                            kb_a = bench_kern_fn(be, src0, src1, ids, dst, s_exp, base_mode, w_r, iters);
+                            kc_a = bench_kern_fn(be, src0, src1, ids, dst, s_exp, cand_mode, w_r, iters);
+                            kc_b = bench_kern_fn(be, src0, src1, ids, dst, s_exp, cand_mode, 1, iters);
+                            kb_b = bench_kern_fn(be, src0, src1, ids, dst, s_exp, base_mode, 1, iters);
+                        } else {
+                            kc_a = bench_kern_fn(be, src0, src1, ids, dst, s_exp, cand_mode, w_r, iters);
+                            kb_a = bench_kern_fn(be, src0, src1, ids, dst, s_exp, base_mode, w_r, iters);
+                            kb_b = bench_kern_fn(be, src0, src1, ids, dst, s_exp, base_mode, 1, iters);
+                            kc_b = bench_kern_fn(be, src0, src1, ids, dst, s_exp, cand_mode, 1, iters);
+                        }
+                        kb_v[rep] = 0.5 * (kb_a + kb_b);
+                        kc_v[rep] = 0.5 * (kc_a + kc_b);
+                        kd_v[rep] = 100.0 * (kc_v[rep] - kb_v[rep]) / kb_v[rep];
+                    }
+                    std::vector<int> ord(k_reps);
+                    std::iota(ord.begin(), ord.end(), 0);
+                    std::sort(ord.begin(), ord.end(), [&](int i, int j) { return kd_v[i] < kd_v[j]; });
+                    const int mid = ord[k_reps / 2];
+                    const double kbase = kb_v[mid];
+                    const double kcand = kc_v[mid];
+                    const double kdpct = kd_v[mid];
                     const char * blbl = test_bm128w ? "SHIP" : "NK";
-                    const char * clbl = test_bm128w ? "BM128W" : "FAST";
-                    printf("%s %-15s PASS | whole: %s %6.1f -> %s %6.1f (%+5.1f%%) vs AIT4_U %6.1f (%+5.1f%%) | kern: %s %6.1f -> %s %6.1f (%+5.1f%%, %5.1f TOPS)\n",
-                        tag, tc.name, blbl, base_us, clbl, cand_us, 100.0 * (cand_us - base_us) / base_us,
+                    const char * clbl = test_bm128w ? (expect_bm ? "BM128W" : "FALLBK") : "FAST";
+                    printf("%s %-15s %s | whole: %s %6.1f -> %s %6.1f (%+5.1f%%) vs AIT4_U %6.1f (%+5.1f%%) | kern(med%d): %s %6.1f -> %s %6.1f (%+5.1f%%, %5.1f TOPS)\n",
+                        tag, tc.name, pass ? "PASS" : "FAIL", blbl, base_us, clbl, cand_us, 100.0 * (cand_us - base_us) / base_us,
                         ait_us, 100.0 * (cand_us - ait_us) / ait_us,
-                        blbl, kbase, clbl, kcand, 100.0 * (kcand - kbase) / kbase, ops / (kcand * 1e6));
+                        k_reps, blbl, kbase, clbl, kcand, kdpct, ops / (kcand * 1e6));
                 } else {
                     const double fa_us = bench_whole(cand_mode, 3, iters);
                     const double kfa   = bench_kern_fn(be, src0, src1, ids, dst, s_exp, cand_mode, 3, iters);
-                    printf("%s %-15s PASS | whole: FAST %6.1f vs AIT4_U %6.1f (%+5.1f%%) | kern: FAST %6.1f (%5.1f TOPS)\n",
-                        tag, tc.name, fa_us, ait_us, 100.0 * (fa_us - ait_us) / ait_us, kfa, ops / (kfa * 1e6));
+                    printf("%s %-15s %s | whole: FAST %6.1f vs AIT4_U %6.1f (%+5.1f%%) | kern: FAST %6.1f (%5.1f TOPS)\n",
+                        tag, tc.name, pass ? "PASS" : "FAIL", fa_us, ait_us, 100.0 * (fa_us - ait_us) / ait_us, kfa, ops / (kfa * 1e6));
                 }
                 ggml_backend_buffer_free(gbb);
                 ggml_free(gctx);
