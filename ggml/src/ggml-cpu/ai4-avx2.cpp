@@ -10,6 +10,7 @@
 #include "../ggml-cuda/moe-ai-rows.h"
 #include "../ggml-ai4-avx2.h"
 
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 
@@ -82,6 +83,25 @@ static void ai4_avx2_slab(const ggml_tensor * w0, const char * w, int64_t g, int
     moe_ai::slab_rows(w, w0->nb[1], ggml_ai4_rate(w0->type), C, g*AI4_TR, (g + 1)*AI4_TR, K, nt, xs, os);
 }
 
+static void ai4_avx2_log_once(const ggml_tensor * dst) {
+    static std::atomic<bool> logged{false};
+    if (logged.exchange(true, std::memory_order_relaxed)) {
+        return;
+    }
+#if defined(__AVX2__) && defined(__FMA__)
+    const char * mad_isa =
+#if defined(__GNUC__)
+        (moe_ai::has_avx512() && moe_ai::has_vbmi()) ? "avx512-vbmi" :
+#endif
+        moe_ai::use_rowwin() ? "avx2-rowwin" : "avx2-shuf";
+#else
+    const char * mad_isa = "scalar";
+#endif
+    const char * pair_isa = GGML_AI4_PAIR_AVX2 ? "avx2-pair" : "scalar";
+    GGML_LOG_INFO("ggml-cpu: GGML_CPU_AI4_AVX2=1 engaged (op=%s type=%s mad=%s pair=%s)\n",
+                  ggml_op_name(dst->op), ggml_type_name(dst->src[0]->type), mad_isa, pair_isa);
+}
+
 static bool ai4_avx2_ready(const ggml_compute_params * params, const ggml_tensor * dst) {
     // all threads see the same flag, tensors and wsize, so they all take the same path
     return !params->use_ref && ggml_cpu_ai4_avx2_use(dst) && params->wsize >= ggml_cpu_ai4_avx2_work_size(dst, params->nth);
@@ -90,6 +110,9 @@ static bool ai4_avx2_ready(const ggml_compute_params * params, const ggml_tensor
 bool ggml_cpu_ai4_avx2_mul_mat(const ggml_compute_params * params, ggml_tensor * dst) {
     if (!ai4_avx2_ready(params, dst)) {
         return false;
+    }
+    if (params->ith == 0) {
+        ai4_avx2_log_once(dst);
     }
     const ggml_tensor * w = dst->src[0];
     const ggml_tensor * x = dst->src[1];
@@ -117,6 +140,9 @@ bool ggml_cpu_ai4_avx2_mul_mat(const ggml_compute_params * params, ggml_tensor *
 bool ggml_cpu_ai4_avx2_mul_mat_id(const ggml_compute_params * params, ggml_tensor * dst) {
     if (!ai4_avx2_ready(params, dst)) {
         return false;
+    }
+    if (params->ith == 0) {
+        ai4_avx2_log_once(dst);
     }
     const ggml_tensor * w   = dst->src[0];
     const ggml_tensor * x   = dst->src[1];
