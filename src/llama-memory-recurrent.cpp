@@ -776,6 +776,9 @@ std::vector<llama_seq_id> llama_memory_recurrent::fold_ahead_build(ggml_context 
         if (c < 0 || cells[c].src != c || cells[c].seq_id.size() != 1) {
             continue;
         }
+        if (std::any_of(todo.begin(), todo.end(), [seq](const auto & p) { return p.first == seq; })) {
+            continue;
+        }
         todo.emplace_back(seq, (uint32_t) c);
     }
     if (todo.empty()) {

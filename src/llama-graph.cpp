@@ -826,8 +826,10 @@ void llm_graph_input_rs::fill_s_copy(const llama_memory_recurrent_context * m) {
     }
     fill_s_copy_all(data);
 
-    // [TAG_GDN_REPLAY_LANES] per-lane replay: lane i reads its own (r, S, stale) through lane_seq(i)
-    if (replay_w != nullptr && replay_w->buffer && replay_w->ne[1] > 1) {
+    // [TAG_GDN_REPLAY_LANES] per-lane replay: lane i reads its own (r, S, stale) through lane_seq(i).
+    // With replay_noprefix the graph drops replay_w (replay_w->buffer == nullptr) while still reading s_copy_conv and s_copy_pair.
+    if (replay_w != nullptr && replay_w->ne[1] > 1 &&
+            (replay_w->buffer || (s_copy_conv != nullptr && s_copy_conv->buffer) || (s_copy_pair != nullptr && s_copy_pair->buffer))) {
         fill_replay_lanes(m, data, n_rs);
         set_input_shift(m);
         return;
@@ -841,9 +843,7 @@ void llm_graph_input_rs::fill_s_copy(const llama_memory_recurrent_context * m) {
             conv[i] = (int32_t) (data[i] + off);
         }
     }
-    if (replay_w != nullptr && replay_w->buffer) {
-        GGML_ASSERT(ggml_backend_buffer_is_host(replay_w->buffer));
-        float *        w = (float *) replay_w->data;
+    if (replay_w != nullptr && (replay_w->buffer || (s_copy_pair != nullptr && s_copy_pair->buffer))) {
         const uint32_t K = m->get_n_rs_seq();
         const uint32_t r = m->get_replay_len();
         const uint32_t S = m->get_ckpt_span();
@@ -851,8 +851,12 @@ void llm_graph_input_rs::fill_s_copy(const llama_memory_recurrent_context * m) {
         // need_base: replay the accepted prefix from the checkpoint; else the replay base is the
         // state row itself and every slot is masked (the replay then returns it bit-exact)
         const bool need_base = r > 0 || m->get_s_stale();
-        for (uint32_t j = 0; j < K; ++j) {
-            w[j] = need_base && j < S - r ? 1.0f : 0.0f;
+        if (replay_w->buffer) {
+            GGML_ASSERT(ggml_backend_buffer_is_host(replay_w->buffer));
+            float * w = (float *) replay_w->data;
+            for (uint32_t j = 0; j < K; ++j) {
+                w[j] = need_base && j < S - r ? 1.0f : 0.0f;
+            }
         }
         if (s_copy_pair != nullptr && s_copy_pair->buffer) {
             GGML_ASSERT(ggml_backend_buffer_is_host(s_copy_pair->buffer));
@@ -868,7 +872,11 @@ void llm_graph_input_rs::fill_s_copy(const llama_memory_recurrent_context * m) {
 }
 
 void llm_graph_input_rs::fill_replay_lanes(const llama_memory_recurrent_context * m, const int32_t * data, int64_t n_rs) {
-    GGML_ASSERT(ggml_backend_buffer_is_host(replay_w->buffer));
+    float * w = nullptr;
+    if (replay_w->buffer != nullptr) {
+        GGML_ASSERT(ggml_backend_buffer_is_host(replay_w->buffer));
+        w = (float *) replay_w->data;
+    }
     // conv / pair are optional, as in the 1-D form
     auto host_data = [](ggml_tensor * t) -> int32_t * {
         if (t == nullptr || t->buffer == nullptr) {
@@ -877,7 +885,6 @@ void llm_graph_input_rs::fill_replay_lanes(const llama_memory_recurrent_context 
         GGML_ASSERT(ggml_backend_buffer_is_host(t->buffer));
         return (int32_t *) t->data;
     };
-    float *        w    = (float *) replay_w->data;
     int32_t *      conv = host_data(s_copy_conv);
     int32_t *      pair = host_data(s_copy_pair);
     const uint32_t K    = m->get_n_rs_seq();
@@ -892,8 +899,10 @@ void llm_graph_input_rs::fill_replay_lanes(const llama_memory_recurrent_context 
         const bool     z = m->s_stale_seq(seq);
         GGML_ASSERT(r <= S && S <= K);
         const bool need_base = r > 0 || z;
-        for (uint32_t j = 0; j < K; ++j) {
-            w[s * K + j] = need_base && j < S - r ? 1.0f : 0.0f;
+        if (w) {
+            for (uint32_t j = 0; j < K; ++j) {
+                w[s * K + j] = need_base && j < S - r ? 1.0f : 0.0f;
+            }
         }
         if (conv) {
             conv[s] = (int32_t) (data[s] + (int64_t) r * mem_size);

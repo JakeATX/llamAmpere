@@ -14315,6 +14315,7 @@ bool llama_context::state_load_file(const char *  filepath,
                                     llama_token * tokens_out,
                                     size_t        n_token_capacity,
                                     size_t *      n_token_count_out) {
+    gdn_fold_wait(); // [FOLDAHEAD]
     llama_file file(filepath, "rb");
 
     // sanity checks
@@ -14360,6 +14361,7 @@ bool llama_context::state_load_file(const char *  filepath,
 }
 
 bool llama_context::state_save_file(const char * filepath, const llama_token * tokens, size_t n_token_count) {
+    gdn_fold_wait(); // [FOLDAHEAD]
     llama_file file(filepath, "wb");
 
     file.write_u32(LLAMA_SESSION_MAGIC);
@@ -14382,6 +14384,7 @@ size_t llama_context::state_seq_load_file(llama_seq_id  seq_id,
                                           size_t        n_token_capacity,
                                           size_t *      n_token_count_out,
                                    llama_state_seq_flags flags) {
+    gdn_fold_wait(); // [FOLDAHEAD]
     llama_file file(filepath, "rb");
 
     // version checks
@@ -14445,6 +14448,7 @@ size_t llama_context::state_seq_save_file(llama_seq_id        seq_id,
                                           const llama_token * tokens,
                                           size_t              n_token_count,
                                           llama_state_seq_flags flags) {
+    gdn_fold_wait(); // [FOLDAHEAD]
     llama_file file(filepath, "wb");
 
     file.write_u32(LLAMA_STATE_SEQ_MAGIC);
