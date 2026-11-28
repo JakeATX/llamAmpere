@@ -54,28 +54,24 @@ def main():
         cold = [e for e in range(n_expert) if e not in set(hot)]
         split[L] = (hot, cold, n_expert)
 
-    need = sum(t.n_bytes for t in r.tensors) + sum(2*4*s[2] for s in split.values())
-    free = os.statvfs(Path(a.dst).resolve().parent).f_bavail*os.statvfs(Path(a.dst).resolve().parent).f_frsize
-    if free - need < a.min_free_gib*2**30:
-        sys.exit(f'refused: {need/2**30:.1f} GiB to write, {free/2**30:.1f} GiB free, floor {a.min_free_gib} GiB')
-
-    w = gguf.GGUFWriter(a.dst, arch=arch, endianess=r.endianess)
-    for f in r.fields.values():
-        if f.name == gguf.Keys.General.ARCHITECTURE or f.name.startswith('GGUF.'):
-            continue
-        vt = f.types[0]
-        w.add_key_value(f.name, f.contents(), vt, sub_type=f.types[-1] if vt == gguf.GGUFValueType.ARRAY else None)
-
     out = []  # (name, source tensor, expert index list or None, raw type)
     for t in r.tensors:
         m = re.match(r'blk\.(\d+)\.(\w+)\.(weight|scale)$', t.name)
         if m and int(m.group(1)) in split and m.group(2) in PARTS:
-            L = int(m.group(1)); hot, cold, _ = split[L]
+            L = int(m.group(1)); hot, cold, n_expert = split[L]
+            if m.group(3) == 'scale':
+                out.append((f'blk.{L}.{m.group(2)}_cold.scale', t, cold, t.tensor_type))
+                continue
             for side, idx in (('hot', hot), ('cold', cold)):
                 src = H.get(t.name) if side == 'hot' else t
                 if src is None or [int(x) for x in src.shape] != [int(x) for x in t.shape]:
                     sys.exit(f'{t.name}: missing or of another shape in --hot-from')
-                out.append((f'blk.{L}.{m.group(2)}_{side}.{m.group(3)}', src, idx, src.tensor_type))
+                out.append((f'blk.{L}.{m.group(2)}_{side}.weight', src, idx, src.tensor_type))
+            hs = H.get(f'blk.{L}.{m.group(2)}.scale')
+            if hs is not None:
+                if [int(x) for x in hs.shape] != [n_expert]:
+                    sys.exit(f'blk.{L}.{m.group(2)}.scale: bad shape in --hot-from')
+                out.append((f'blk.{L}.{m.group(2)}_hot.scale', hs, hot, hs.tensor_type))
         else:
             out.append((t.name, t, None, t.tensor_type))
     maps = {}
@@ -86,6 +82,20 @@ def main():
             mn = f'blk.{L}.ffn_exps_hot_map.weight' if side == 'hot' else f'blk.{L}.ffn_exps_cold_slot.weight'
             maps[mn] = mp
             out.append((mn, None, None, gguf.GGMLQuantizationType.F32))
+
+    need = sum(maps[n].nbytes if t is None else (t.data.nbytes // t.data.shape[0] * len(idx) if idx is not None else t.data.nbytes)
+               for n, t, idx, _ in out)
+    st = os.statvfs(Path(a.dst).resolve().parent)
+    free = st.f_bavail * st.f_frsize
+    if free - need < a.min_free_gib*2**30:
+        sys.exit(f'refused: {need/2**30:.1f} GiB to write, {free/2**30:.1f} GiB free, floor {a.min_free_gib} GiB')
+
+    w = gguf.GGUFWriter(a.dst, arch=arch, endianess=r.endianess)
+    for f in r.fields.values():
+        if f.name == gguf.Keys.General.ARCHITECTURE or f.name.startswith('GGUF.'):
+            continue
+        vt = f.types[0]
+        w.add_key_value(f.name, f.contents(), vt, sub_type=f.types[-1] if vt == gguf.GGUFValueType.ARRAY else None)
 
     def data(name, t, idx):
         if t is None:
