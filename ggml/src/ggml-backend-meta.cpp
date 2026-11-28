@@ -480,8 +480,12 @@ static ggml_backend_buffer_type_t ggml_backend_meta_device_get_host_buffer_type(
 // Container to hold the tensor slices per simple ggml backend buffer.
 struct ggml_backend_meta_simple_tensor_container {
     std::vector<ggml_context_ptr> ctxs;
-    // full contexts swapped out by ggml_backend_meta_stc_ctx_with_room; freed on the next reset of the container
+    // INKTSPLIT R18, compute containers only (growable): full contexts swapped out by ggml_backend_meta_stc_ctx_with_room.
+    // On a reset they are ggml_reset and kept in spare for reuse (never freed before the buffer), so a slice pointer
+    // held past a reset reads stale memory exactly as with the stock contexts, not freed memory.
+    bool growable = false;
     std::vector<ggml_context_ptr> spill;
+    std::vector<ggml_context_ptr> spare;
     std::map<const ggml_tensor *, std::vector<ggml_tensor *>> simple_tensors;
 
     ggml_backend_meta_simple_tensor_container(const ggml_init_params & params, const int n_simple) {
@@ -1428,23 +1432,33 @@ static void * ggml_backend_meta_buffer_get_base(ggml_backend_buffer_t buffer) {
 
 // INKTSPLIT R18: a compute container that runs out of tensor slots (views made by graphs that never pass through the meta
 // graph_compute, so the container never rotates, e.g. a drafter context reading target tensors) used to abort in
-// ggml_new_tensor (GGML_ASSERT(obj_new)). Instead swap in a fresh context of the same size and keep the full one alive
-// until the container is reset. Paths that did not abort are unchanged. Capped, logged with a count so a leak shows.
+// ggml_new_tensor (GGML_ASSERT(obj_new)). Compute containers only (stc_static is sized exactly and never grows): when the
+// next slice does not fit, swap in a fresh (or reset spare) context of the same size and keep the full one until the
+// container resets. A context that still has room for one more tensor is returned unchanged, so paths that did not
+// abort see the same context. Capped, logged with a count of new contexts so a leak shows as a steady climb.
 static ggml_context * ggml_backend_meta_stc_ctx_with_room(ggml_backend_meta_simple_tensor_container & stc, size_t j) {
     ggml_context * ctx = stc.ctxs[j].get();
-    const size_t mem = ggml_get_mem_size(ctx);
-    if (ggml_used_mem(ctx) + 2*ggml_tensor_overhead() <= mem) {
+    if (!stc.growable) {
         return ctx;
+    }
+    const size_t mem = ggml_get_mem_size(ctx);
+    if (ggml_used_mem(ctx) + ggml_tensor_overhead() <= mem) {
+        return ctx;
+    }
+    GGML_ASSERT(stc.spill.size() + stc.spare.size() < 256 && "meta: compute view container keeps growing (view leak?)");
+    stc.spill.emplace_back(std::move(stc.ctxs[j]));
+    if (!stc.spare.empty()) {
+        stc.ctxs[j] = std::move(stc.spare.back());
+        stc.spare.pop_back();
+        return stc.ctxs[j].get();
     }
     static std::atomic<int> n_grow{0};
     const int n = ++n_grow;
-    GGML_ASSERT(stc.spill.size() < 256 && "meta: compute view container keeps growing (view leak?)");
     if (n <= 4 || (n & (n - 1)) == 0) {
         GGML_LOG_WARN("%s: meta view container full (%zu bytes, %zu spilled): adding a context (grow #%d)\n",
             __func__, mem, stc.spill.size(), n);
     }
     const ggml_init_params params = { mem, nullptr, true };
-    stc.spill.emplace_back(std::move(stc.ctxs[j]));
     stc.ctxs[j].reset(ggml_init(params));
     return stc.ctxs[j].get();
 }
@@ -1592,6 +1606,10 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor(ggml_backend_buffer
             ggml_reset(ctx.get());
         }
         stc.simple_tensors.clear();
+        for (ggml_context_ptr & ctx : stc.spill) {
+            ggml_reset(ctx.get());
+            stc.spare.emplace_back(std::move(ctx));
+        }
         stc.spill.clear();
         buf_ctx->stc_compute_dirty[buf_ctx->stc_compute_index] = false;
     }
@@ -2145,6 +2163,7 @@ static ggml_backend_buffer_t ggml_backend_meta_buffer_type_alloc_buffer(ggml_bac
     ggml_backend_meta_simple_tensor_container stc_static;
     ggml_backend_meta_simple_tensor_container stc_compute_0(params, n_simple_bufts);
     ggml_backend_meta_simple_tensor_container stc_compute_1(params, n_simple_bufts);
+    stc_compute_0.growable = stc_compute_1.growable = true; // INKTSPLIT R18
 
     size_t max_size = 0;
     std::vector<ggml_backend_buffer_t> bufs;
@@ -2177,6 +2196,7 @@ static ggml_backend_buffer_t ggml_backend_meta_buffer_type_alloc_buffer_n(ggml_b
     ggml_backend_meta_simple_tensor_container stc_static   (params_static,  n_simple_bufts);
     ggml_backend_meta_simple_tensor_container stc_compute_0(params_compute, n_simple_bufts);
     ggml_backend_meta_simple_tensor_container stc_compute_1(params_compute, n_simple_bufts);
+    stc_compute_0.growable = stc_compute_1.growable = true; // INKTSPLIT R18
 
     std::vector<ggml_backend_buffer_t> bufs(n_simple_bufts, nullptr);
     ggml_backend_meta_buffer_context * meta_buf_ctx = new ggml_backend_meta_buffer_context(stc_static, stc_compute_0, stc_compute_1, bufs);
