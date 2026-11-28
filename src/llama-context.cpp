@@ -2509,7 +2509,7 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot) {
         if (n_hot > 0) {
             draft_vocab.hot.init(draft_vocab.host, n_vocab, n_hot);
         }
-        LLAMA_LOG_INFO("%s: draft vocabulary shortlist (DSpine lattice): %lld of %lld tokens from %s, %d hot slots, "
+        LLAMA_LOG_WARN("%s: draft vocabulary shortlist (DSpine lattice): %lld of %lld tokens from %s, %d hot slots, "
                 "compact head %s %.1f MiB on %s (row copies of %s)\n", __func__, (long long) n_sel, (long long) n_vocab,
                 source.c_str(), n_hot, ggml_type_name(head->type), ggml_nbytes(draft_vocab.compact) / 1024.0 / 1024.0,
                 ggml_backend_buft_name(hb), ggml_get_name(head));
@@ -2651,7 +2651,8 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot) {
         draft_vocab.hot.init(draft_vocab.host, n_vocab, n_hot);
     }
 
-    LLAMA_LOG_INFO("%s: draft vocabulary shortlist: %lld of %lld tokens from %s, map on %s (%.1f KiB), head %s (%s)\n",
+    // GEMMA-VOCAB: WARN, not INFO: the server hides libllama INFO, and this line is the shortlist's ENGAGED proof
+    LLAMA_LOG_WARN("%s: draft vocabulary shortlist: %lld of %lld tokens from %s, map on %s (%.1f KiB), head %s (%s)\n",
             __func__, (long long) n_sel, (long long) n_vocab, source.c_str(), ggml_backend_buft_name(buft),
             (double) n_sel * sizeof(int32_t) / 1024.0, ggml_get_name(head), ggml_type_name(head->type));
     if (n_hot > 0) {
