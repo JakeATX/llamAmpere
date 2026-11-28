@@ -2083,6 +2083,22 @@ void ggml_backend_meta_buffer_set_usage(ggml_backend_buffer_t buffer, enum ggml_
     }
 }
 
+bool ggml_backend_meta_get_tensor_split_state(
+        const struct ggml_tensor * tensor,
+        struct ggml_backend_meta_split_state * out_state,
+        size_t * out_n_devs) {
+    if (tensor == nullptr || tensor->buffer == nullptr || !ggml_backend_buffer_is_meta(tensor->buffer)) {
+        return false;
+    }
+    if (out_state != nullptr) {
+        *out_state = ggml_backend_meta_get_split_state(tensor, /*assume_sync =*/ false);
+    }
+    if (out_n_devs != nullptr) {
+        *out_n_devs = ggml_backend_meta_buffer_n_bufs(tensor->buffer);
+    }
+    return true;
+}
+
 static ggml_backend_buffer_t ggml_backend_meta_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
     const size_t n_simple_bufts = ggml_backend_meta_buft_n_bufts(buft);
 

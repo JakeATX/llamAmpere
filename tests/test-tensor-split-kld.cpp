@@ -32,8 +32,9 @@ struct SplitMap {
 
 static ggml_backend_meta_split_state make_mirrored() {
     ggml_backend_meta_split_state ss{};
-    ss.axis = GGML_BACKEND_SPLIT_AXIS_MIRRORED;
-    ss.n_segments = 0;
+    ss.axis       = GGML_BACKEND_SPLIT_AXIS_MIRRORED;
+    ss.n_segments = 1;
+    ss.nr[0]      = 1;
     return ss;
 }
 

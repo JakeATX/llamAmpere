@@ -112,6 +112,10 @@ extern "C" {
 
     GGML_API size_t         ggml_backend_meta_n_backends    (ggml_backend_t meta_backend);
     GGML_API ggml_backend_t ggml_backend_meta_simple_backend(ggml_backend_t meta_backend, size_t index);
+    GGML_API bool           ggml_backend_meta_get_tensor_split_state(
+            const struct ggml_tensor * tensor,
+            struct ggml_backend_meta_split_state * out_state,
+            size_t * out_n_devs);
 
     //
     // Backend (stream)

@@ -32,6 +32,7 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <map>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -181,6 +182,11 @@ static bool is_partial_mul_mat(const ggml_tensor * t) {
     if (t->op != GGML_OP_MUL_MAT && t->op != GGML_OP_MUL_MAT_ID) {
         return false;
     }
+    ggml_backend_meta_split_state t_ss{};
+    if (ggml_backend_meta_get_tensor_split_state(t, &t_ss, nullptr) &&
+            t_ss.axis == GGML_BACKEND_SPLIT_AXIS_PARTIAL) {
+        return true;
+    }
     if (t->src[0] != nullptr && is_axis0_weight_name(t->src[0]->name)) {
         return true;
     }
@@ -191,12 +197,358 @@ static bool is_partial_mul_mat(const ggml_tensor * t) {
            starts_with(nm, "ffn_par_out-");
 }
 
+// Describes how Meta packs a segmented/repeated AXIS_1 weight's MUL_MAT AXIS_0 output
+// into device-contiguous spans when handle_mul_mat flattens n_segments=1, nr[0]=1.
+struct Axis0SegLayout {
+    bool     valid      = false;
+    size_t   n_devs     = 0;
+    uint32_t n_segments = 0;
+    uint32_t nr[16]     = {};
+    int64_t  ne[16 * GGML_BACKEND_META_MAX_DEVICES] = {};
+    int64_t  dev_len[GGML_BACKEND_META_MAX_DEVICES] = {};
+    int64_t  total_ne0  = 0;
+};
+
+static bool validate_axis0_layout(Axis0SegLayout & lay, int64_t expected_ne0) {
+    lay.valid = false;
+    lay.total_ne0 = 0;
+    if (lay.n_devs == 0 || lay.n_devs > GGML_BACKEND_META_MAX_DEVICES ||
+            lay.n_segments == 0 || lay.n_segments > 16 || expected_ne0 <= 0) {
+        return false;
+    }
+    for (size_t j = 0; j < lay.n_devs; ++j) {
+        lay.dev_len[j] = 0;
+    }
+    for (uint32_t s = 0; s < lay.n_segments; ++s) {
+        if (lay.nr[s] == 0) {
+            return false;
+        }
+        for (size_t j = 0; j < lay.n_devs; ++j) {
+            const int64_t len = lay.ne[s * lay.n_devs + j];
+            if (len < 0) {
+                return false;
+            }
+            const int64_t add = len * (int64_t) lay.nr[s];
+            lay.dev_len[j] += add;
+            lay.total_ne0  += add;
+        }
+    }
+    lay.valid = (lay.total_ne0 == expected_ne0);
+    return lay.valid;
+}
+
+// Forward permutation: 1-card logical order -> Meta flat AXIS_0 get_tensor device-packed order.
+static std::vector<float> pack_meta_axis0_layout(
+        const std::vector<float> & logical, const Axis0SegLayout & lay, size_t ne0, size_t nrows) {
+    std::vector<float> packed(logical.size());
+    size_t dev_base[GGML_BACKEND_META_MAX_DEVICES] = {};
+    size_t acc = 0;
+    for (size_t j = 0; j < lay.n_devs; ++j) {
+        dev_base[j] = acc;
+        acc += (size_t) lay.dev_len[j];
+    }
+    for (size_t row = 0; row < nrows; ++row) {
+        const float * src_row = logical.data() + row * ne0;
+        float       * dst_row = packed.data()  + row * ne0;
+        size_t dev_off[GGML_BACKEND_META_MAX_DEVICES];
+        for (size_t j = 0; j < lay.n_devs; ++j) {
+            dev_off[j] = dev_base[j];
+        }
+        size_t src_off = 0;
+        for (uint32_t s = 0; s < lay.n_segments; ++s) {
+            for (uint32_t r = 0; r < lay.nr[s]; ++r) {
+                for (size_t j = 0; j < lay.n_devs; ++j) {
+                    const size_t len = (size_t) lay.ne[s * lay.n_devs + j];
+                    if (len > 0) {
+                        std::memcpy(dst_row + dev_off[j], src_row + src_off, len * sizeof(float));
+                        src_off    += len;
+                        dev_off[j] += len;
+                    }
+                }
+            }
+        }
+    }
+    return packed;
+}
+
+// Inverse permutation: Meta flat AXIS_0 get_tensor device-packed order -> 1-card logical order.
+static std::vector<float> uninterleave_axis0_layout(
+        const std::vector<float> & packed, const Axis0SegLayout & lay, size_t ne0, size_t nrows) {
+    std::vector<float> logical(packed.size());
+    size_t dev_base[GGML_BACKEND_META_MAX_DEVICES] = {};
+    size_t acc = 0;
+    for (size_t j = 0; j < lay.n_devs; ++j) {
+        dev_base[j] = acc;
+        acc += (size_t) lay.dev_len[j];
+    }
+    for (size_t row = 0; row < nrows; ++row) {
+        const float * src_row = packed.data()  + row * ne0;
+        float       * dst_row = logical.data() + row * ne0;
+        size_t dev_off[GGML_BACKEND_META_MAX_DEVICES];
+        for (size_t j = 0; j < lay.n_devs; ++j) {
+            dev_off[j] = dev_base[j];
+        }
+        size_t dst_off = 0;
+        for (uint32_t s = 0; s < lay.n_segments; ++s) {
+            for (uint32_t r = 0; r < lay.nr[s]; ++r) {
+                for (size_t j = 0; j < lay.n_devs; ++j) {
+                    const size_t len = (size_t) lay.ne[s * lay.n_devs + j];
+                    if (len > 0) {
+                        std::memcpy(dst_row + dst_off, src_row + dev_off[j], len * sizeof(float));
+                        dst_off    += len;
+                        dev_off[j] += len;
+                    }
+                }
+            }
+        }
+    }
+    return logical;
+}
+
+static bool is_axis0_preserving_op(enum ggml_op op) {
+    switch (op) {
+        case GGML_OP_UNARY:
+        case GGML_OP_SCALE:
+        case GGML_OP_CLAMP:
+        case GGML_OP_GLU:
+        case GGML_OP_ADD:
+        case GGML_OP_SUB:
+        case GGML_OP_MUL:
+        case GGML_OP_DIV:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// Query live Meta split state to detect AXIS_0 outputs whose producing AXIS_1 weight had
+// n_segments != 1 || nr[0] != 1, flattened by handle_mul_mat so get_tensor read device-packed rows.
+static bool resolve_packed_axis0_layout(const ggml_tensor * t, Axis0SegLayout & out) {
+    out = {};
+    if (t == nullptr) {
+        return false;
+    }
+    ggml_backend_meta_split_state t_ss{};
+    size_t n_devs = 0;
+    if (!ggml_backend_meta_get_tensor_split_state(t, &t_ss, &n_devs)) {
+        return false;
+    }
+    // Only un-interleave when get_tensor took its flat branch (n_segments==1 && nr[0]==1).
+    if (t_ss.axis != GGML_BACKEND_SPLIT_AXIS_0 || t_ss.n_segments != 1 || t_ss.nr[0] != 1 || n_devs < 2) {
+        return false;
+    }
+
+    const ggml_tensor * cur = t;
+    for (int depth = 0; depth < 4 && cur != nullptr; ++depth) {
+        if (cur->op == GGML_OP_MUL_MAT || cur->op == GGML_OP_MUL_MAT_ID) {
+            const ggml_tensor * w = cur->src[0];
+            if (w == nullptr) {
+                return false;
+            }
+            ggml_backend_meta_split_state w_ss{};
+            size_t w_ndevs = 0;
+            if (!ggml_backend_meta_get_tensor_split_state(w, &w_ss, &w_ndevs) || w_ndevs != n_devs) {
+                return false;
+            }
+            if (w_ss.axis != GGML_BACKEND_SPLIT_AXIS_1 || (w_ss.n_segments == 1 && w_ss.nr[0] == 1)) {
+                return false;
+            }
+            Axis0SegLayout lay{};
+            lay.n_devs     = n_devs;
+            lay.n_segments = w_ss.n_segments;
+            for (uint32_t s = 0; s < w_ss.n_segments && s < 16; ++s) {
+                lay.nr[s] = w_ss.nr[s];
+                for (size_t j = 0; j < n_devs && j < GGML_BACKEND_META_MAX_DEVICES; ++j) {
+                    lay.ne[s * n_devs + j] = w_ss.ne[s * n_devs + j];
+                }
+            }
+            if (!validate_axis0_layout(lay, t->ne[0])) {
+                return false;
+            }
+            for (size_t j = 0; j < n_devs; ++j) {
+                if (lay.dev_len[j] != t_ss.ne[j]) {
+                    return false;
+                }
+            }
+            out = lay;
+            return true;
+        }
+        if (is_axis0_preserving_op(cur->op) && cur->src[0] != nullptr && cur->src[0]->ne[0] == cur->ne[0]) {
+            cur = cur->src[0];
+            continue;
+        }
+        break;
+    }
+    return false;
+}
+
+static std::string live_layout_kind_name(const ggml_tensor * t, const Axis0SegLayout & lay) {
+    if (t != nullptr && (t->op == GGML_OP_MUL_MAT || t->op == GGML_OP_MUL_MAT_ID) && t->src[0] != nullptr) {
+        const std::string w(t->src[0]->name);
+        if (ends_with(w, ".attn_qkv.weight") && lay.n_segments == 1) {
+            return "axis0_seg_1x" + std::to_string(lay.nr[0]) + "_qkv";
+        }
+        if ((ends_with(w, ".ssm_alpha.weight") || ends_with(w, ".ssm_beta.weight")) && lay.n_segments == 1) {
+            return "axis0_seg_1x" + std::to_string(lay.nr[0]) + "_alpha_beta";
+        }
+        if (ends_with(w, ".attn_gate.weight") && lay.n_segments == 1) {
+            return "axis0_seg_1x" + std::to_string(lay.nr[0]) + "_gate";
+        }
+        if (ends_with(w, ".ffn_gate_up.weight") && lay.n_segments == 1) {
+            return "axis0_seg_1x" + std::to_string(lay.nr[0]) + "_gate_up";
+        }
+    }
+    if (lay.n_segments == 1) {
+        return "axis0_seg_1x" + std::to_string(lay.nr[0]) + "_ne" + std::to_string(lay.total_ne0);
+    }
+    return "axis0_seg_" + std::to_string(lay.n_segments) + "s_ne" + std::to_string(lay.total_ne0);
+}
+
+// Classify a 1-card tensor's simulated 2-card split layout for --self-check-1card.
+static std::string classify_1card_sim_layout(const ggml_tensor * t, Axis0SegLayout & lay) {
+    lay = {};
+    if (t == nullptr) {
+        return "other";
+    }
+    if (is_partial_mul_mat(t)) {
+        return "partial_post_ar";
+    }
+    if (t->op == GGML_OP_GET_ROWS) {
+        return "single";
+    }
+    if (t->op == GGML_OP_MUL_MAT || t->op == GGML_OP_MUL_MAT_ID) {
+        const int64_t ne0 = t->ne[0];
+        if (t->src[0] != nullptr && t->src[0]->name[0] != '\0') {
+            const std::string w(t->src[0]->name);
+            auto make_rep = [&](uint32_t nr) -> bool {
+                if (ne0 <= 0 || ne0 % (int64_t) (2 * nr) != 0) {
+                    return false;
+                }
+                lay.n_devs     = 2;
+                lay.n_segments = 1;
+                lay.nr[0]      = nr;
+                lay.ne[0]      = ne0 / (int64_t) (2 * nr);
+                lay.ne[1]      = ne0 / (int64_t) (2 * nr);
+                return validate_axis0_layout(lay, ne0);
+            };
+            if (ends_with(w, ".attn_qkv.weight") && make_rep(5)) {
+                return "axis0_seg_1x5_qkv";
+            }
+            if ((ends_with(w, ".ssm_alpha.weight") || ends_with(w, ".ssm_beta.weight")) && make_rep(3)) {
+                return "axis0_seg_1x3_alpha_beta";
+            }
+            if (ends_with(w, ".attn_gate.weight") && make_rep(3)) {
+                return "axis0_seg_1x3_gate";
+            }
+            if (ends_with(w, ".ffn_gate_up.weight") && make_rep(2)) {
+                return "axis0_seg_1x2_gate_up";
+            }
+            if (w == "output.weight" || ends_with(w, ".attn_q.weight") || ends_with(w, ".attn_k.weight") ||
+                    ends_with(w, ".attn_v.weight") || ends_with(w, ".ffn_gate.weight") ||
+                    ends_with(w, ".ffn_up.weight") || ends_with(w, ".ssm_ba.weight") ||
+                    ends_with(w, ".ffn_gate_exps.weight") || ends_with(w, ".ffn_up_exps.weight") ||
+                    ends_with(w, ".ffn_gate_shexp.weight") || ends_with(w, ".ffn_up_shexp.weight")) {
+                lay.n_devs     = 2;
+                lay.n_segments = 1;
+                lay.nr[0]      = 1;
+                lay.ne[0]      = ne0 / 2;
+                lay.ne[1]      = ne0 - ne0 / 2;
+                validate_axis0_layout(lay, ne0);
+                return "axis0_plain";
+            }
+        }
+        return "mirrored";
+    }
+    return "mirrored";
+}
+
+// Startup deterministic synthetic proof for pack -> uninterleave across all split kinds.
+static bool run_synthetic_layout_checks() {
+    struct Case {
+        const char * name;
+        size_t       n_devs;
+        uint32_t     n_segments;
+        uint32_t     nr[4];
+        int64_t      ne[8];
+        bool         expect_scrambled;
+    };
+    const Case cases[] = {
+        { "axis0_plain",              2, 1, { 1, 0, 0, 0 }, { 8192, 9216,   0,   0, 0, 0, 0, 0 }, false },
+        { "axis0_seg_1x5_qkv",        2, 1, { 5, 0, 0, 0 }, { 1024, 1024,   0,   0, 0, 0, 0, 0 }, true  },
+        { "axis0_seg_1x3_alpha_beta", 2, 1, { 3, 0, 0, 0 }, {    8,    8,   0,   0, 0, 0, 0, 0 }, true  },
+        { "axis0_seg_1x3_gate",       2, 1, { 3, 0, 0, 0 }, { 1024, 1024,   0,   0, 0, 0, 0, 0 }, true  },
+        { "axis0_multiseg_2",         2, 2, { 1, 2, 0, 0 }, { 1024, 1024, 512, 512, 0, 0, 0, 0 }, true  },
+        { "axis0_seg_asym_rot",       2, 2, { 2, 1, 0, 0 }, {  640,  384, 256, 768, 0, 0, 0, 0 }, true  },
+    };
+
+    const size_t nrows = 4;
+    bool all_ok = true;
+    for (const Case & c : cases) {
+        Axis0SegLayout lay{};
+        lay.n_devs     = c.n_devs;
+        lay.n_segments = c.n_segments;
+        int64_t expected_ne0 = 0;
+        for (uint32_t s = 0; s < c.n_segments; ++s) {
+            lay.nr[s] = c.nr[s];
+            for (size_t j = 0; j < c.n_devs; ++j) {
+                lay.ne[s * c.n_devs + j] = c.ne[s * c.n_devs + j];
+                expected_ne0 += c.ne[s * c.n_devs + j] * (int64_t) c.nr[s];
+            }
+        }
+        const bool valid = validate_axis0_layout(lay, expected_ne0);
+        const size_t ne0 = (size_t) expected_ne0;
+        std::vector<float> logical(nrows * ne0);
+        for (size_t i = 0; i < logical.size(); ++i) {
+            logical[i] = (float) (i + 1);
+        }
+        const std::vector<float> packed   = pack_meta_axis0_layout(logical, lay, ne0, nrows);
+        const std::vector<float> restored = uninterleave_axis0_layout(packed, lay, ne0, nrows);
+        const DiffStats raw_st = compare_f32(logical, packed);
+        const DiffStats res_st = compare_f32(logical, restored);
+        const bool scramble_ok = c.expect_scrambled ? (raw_st.bitdiff > 0) : (raw_st.bitdiff == 0);
+        const bool ok = valid && scramble_ok && res_st.bitdiff == 0 && res_st.rel_rms == 0.0;
+        all_ok &= ok;
+        std::printf("LAYOUT_CHECK kind=%-24s ne0=%-5zu rows=%zu raw_bitdiff=%-7llu restored_bitdiff=%llu rel_rms=%.3e status=%s\n",
+                    c.name, ne0, nrows,
+                    (unsigned long long) raw_st.bitdiff,
+                    (unsigned long long) res_st.bitdiff,
+                    res_st.rel_rms, ok ? "PASS" : "FAIL");
+    }
+    std::fflush(stdout);
+    return all_ok;
+}
+
 static std::string describe_split_axis(const ggml_tensor * t, bool is_meta) {
     if (!is_meta) {
         return "SINGLE";
     }
     if (is_partial_mul_mat(t)) {
         return "PARTIAL(post-AR)";
+    }
+    Axis0SegLayout lay{};
+    if (resolve_packed_axis0_layout(t, lay)) {
+        if (lay.n_segments == 1) {
+            return "AXIS_0(seg 1x" + std::to_string(lay.nr[0]) + ")";
+        }
+        return "AXIS_0(seg " + std::to_string(lay.n_segments) + "s)";
+    }
+    ggml_backend_meta_split_state t_ss{};
+    if (ggml_backend_meta_get_tensor_split_state(t, &t_ss, nullptr)) {
+        if (t_ss.axis == GGML_BACKEND_SPLIT_AXIS_PARTIAL) {
+            return "PARTIAL(post-AR)";
+        }
+        if (t_ss.axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
+            return "MIRRORED";
+        }
+        if (t_ss.axis == GGML_BACKEND_SPLIT_AXIS_0) {
+            if (t_ss.n_segments != 1 || t_ss.nr[0] != 1) {
+                return "AXIS_0(seg-nat)";
+            }
+            return "AXIS_0";
+        }
+        if (t_ss.axis >= 1 && t_ss.axis < GGML_MAX_DIMS) {
+            return "AXIS_" + std::to_string((int) t_ss.axis);
+        }
     }
     if (t->op == GGML_OP_MUL_MAT || t->op == GGML_OP_MUL_MAT_ID) {
         if (t->src[0] != nullptr && t->src[0]->name[0] != '\0') {
@@ -278,18 +630,32 @@ struct FirstDivergence {
     DiffStats   stats;
 };
 
+struct LayoutCheckAcc {
+    size_t   tensors         = 0;
+    uint64_t max_raw_bitdiff = 0;
+    double   max_raw_rel_rms = 0.0;
+    uint64_t max_bitdiff     = 0;
+    double   max_rel_rms     = 0.0;
+};
+
 struct EvalCapture {
-    CaptureMode mode       = MODE_OFF;
-    bool        is_2card   = false;
-    int         max_layers = -1;
-    double      rel_thresh = 1e-4;
+    CaptureMode mode            = MODE_OFF;
+    bool        is_2card        = false;
+    bool        self_check_1card = false;
+    int         max_layers      = -1;
+    double      rel_thresh      = 1e-4;
 
     // 1-card reference storage (populated during 1-card run, read during 2-card streaming compare).
     std::vector<CapturedRecord> * ref_records = nullptr;
 
-    // Streaming comparison state during 2-card run.
-    size_t          rec_idx   = 0;
+    // Streaming comparison state during 2-card or 1-card self-check run.
+    size_t          rec_idx        = 0;
+    size_t          no_ref_matches = 0;
     FirstDivergence first_div;
+
+    // Per-split-kind self-check accumulators.
+    std::map<std::string, LayoutCheckAcc> sim_layout_stats;
+    std::map<std::string, LayoutCheckAcc> live_layout_stats;
 
     // Pending PARTIAL MUL_MAT nodes awaiting their consuming residual ADD (never intercepted directly).
     std::unordered_map<const ggml_tensor *, PendingPartial> pending_partials;
@@ -305,7 +671,10 @@ struct EvalCapture {
     void reset_pass(CaptureMode m) {
         mode             = m;
         rec_idx          = 0;
+        no_ref_matches   = 0;
         first_div        = {};
+        sim_layout_stats.clear();
+        live_layout_stats.clear();
         pending_partials.clear();
         recent_residuals.clear();
         recent_order.clear();
@@ -332,7 +701,8 @@ struct EvalCapture {
         m.src0_type  = t->src[0] ? ggml_type_name(t->src[0]->type) : "-";
         m.src1_type  = t->src[1] ? ggml_type_name(t->src[1]->type) : "-";
         m.src0_name  = (t->src[0] && t->src[0]->name[0]) ? t->src[0]->name : "-";
-        const bool is_meta = is_2card && t->buffer != nullptr && ggml_backend_buffer_is_meta(t->buffer);
+        const bool is_meta = is_2card && !self_check_1card &&
+                t->buffer != nullptr && ggml_backend_buffer_is_meta(t->buffer);
         m.split_axis = describe_split_axis(t, is_meta);
         for (int d = 0; d < 4; ++d) {
             m.ne[d] = t->ne[d];
@@ -341,14 +711,15 @@ struct EvalCapture {
         return m;
     }
 
-    void record_or_compare(const TensorMeta & meta, const std::vector<float> & vals) {
+    DiffStats record_or_compare(const TensorMeta & meta, const std::vector<float> & vals) {
+        DiffStats st{};
         if (!is_2card) {
             CapturedRecord rec;
             rec.meta = meta;
             rec.data = vals;
             ref_records->push_back(std::move(rec));
             rec_idx++;
-            return;
+            return st;
         }
 
         // Match against 1-card reference record (prefer exact index match, fallback to name scan near rec_idx).
@@ -365,16 +736,17 @@ struct EvalCapture {
             }
         }
         if (ref == nullptr) {
+            no_ref_matches++;
             std::printf("OPDIFF %4zu %-26s op=%-10s shape=[%lld,%lld] src0=%-6s src1=%-6s axis=%-16s | NO_REF_MATCH\n",
                         rec_idx, meta.name.c_str(), meta.op.c_str(),
                         (long long) meta.ne[0], (long long) meta.ne[1],
                         meta.src0_type.c_str(), meta.src1_type.c_str(), meta.split_axis.c_str());
             std::fflush(stdout);
             rec_idx++;
-            return;
+            return st;
         }
 
-        const DiffStats st = compare_f32(ref->data, vals);
+        st = compare_f32(ref->data, vals);
         const bool over = st.rel_rms > rel_thresh || !std::isfinite(st.rel_rms);
         if (over && !first_div.found) {
             first_div.found = true;
@@ -392,6 +764,47 @@ struct EvalCapture {
                     over ? "  <-- OVER" : "");
         std::fflush(stdout);
         rec_idx++;
+        return st;
+    }
+
+    bool print_layout_summaries() const {
+        bool ok = (no_ref_matches == 0);
+        if (self_check_1card) {
+            size_t total_tensors = 0;
+            uint64_t global_max_bitdiff = 0;
+            double global_max_rel_rms = 0.0;
+            for (const auto & kv : sim_layout_stats) {
+                const LayoutCheckAcc & a = kv.second;
+                const bool kind_ok = (a.max_bitdiff == 0 && a.max_rel_rms == 0.0);
+                ok &= kind_ok;
+                total_tensors += a.tensors;
+                global_max_bitdiff = std::max(global_max_bitdiff, a.max_bitdiff);
+                global_max_rel_rms = std::max(global_max_rel_rms, a.max_rel_rms);
+                std::printf("LAYOUT_CHECK_1CARD split_kind=%-24s tensors=%-4zu max_raw_rel_rms=%.3e max_bitdiff=%llu max_rel_rms=%.3e status=%s\n",
+                            kv.first.c_str(), a.tensors, a.max_raw_rel_rms,
+                            (unsigned long long) a.max_bitdiff, a.max_rel_rms,
+                            kind_ok ? "PASS" : "FAIL");
+            }
+            if (total_tensors == 0) {
+                ok = false;
+            }
+            std::printf("SELF_CHECK_1CARD status=%s total_tensors=%zu no_ref=%zu max_bitdiff=%llu max_rel_rms=%.3e\n",
+                        ok ? "PASS" : "FAIL", total_tensors, no_ref_matches,
+                        (unsigned long long) global_max_bitdiff, global_max_rel_rms);
+            std::fflush(stdout);
+            return ok;
+        }
+        for (const auto & kv : live_layout_stats) {
+            const LayoutCheckAcc & a = kv.second;
+            const bool kind_ok = (a.max_bitdiff == 0 && a.max_rel_rms == 0.0);
+            ok &= kind_ok;
+            std::printf("LAYOUT_CHECK_LIVE split_kind=%-24s tensors=%-4zu raw_scramble_rel_rms=%.3e rt_bitdiff=%llu rt_rel_rms=%.3e status=%s\n",
+                        kv.first.c_str(), a.tensors, a.max_raw_rel_rms,
+                        (unsigned long long) a.max_bitdiff, a.max_rel_rms,
+                        kind_ok ? "PASS" : "FAIL");
+        }
+        std::fflush(stdout);
+        return ok;
     }
 };
 
@@ -505,7 +918,13 @@ static bool opdiff_eval_cb(struct ggml_tensor * t, bool ask, void * user_data) {
                 for (size_t i = 0; i < n_elems; ++i) {
                     partial_post_ar[i] = host_vals[i] - (*res_ptr)[i];
                 }
-                cap->record_or_compare(pp.meta, partial_post_ar);
+                const DiffStats pst = cap->record_or_compare(pp.meta, partial_post_ar);
+                if (cap->is_2card && cap->self_check_1card) {
+                    auto & pacc = cap->sim_layout_stats["partial_post_ar"];
+                    pacc.tensors++;
+                    pacc.max_bitdiff = std::max(pacc.max_bitdiff, pst.bitdiff);
+                    pacc.max_rel_rms = std::max(pacc.max_rel_rms, pst.rel_rms);
+                }
             }
         }
     }
@@ -518,7 +937,49 @@ static bool opdiff_eval_cb(struct ggml_tensor * t, bool ask, void * user_data) {
     }
 
     const TensorMeta meta = cap->make_meta(t);
-    cap->record_or_compare(meta, host_vals);
+    if (cap->is_2card && cap->self_check_1card) {
+        Axis0SegLayout sim_lay{};
+        const std::string kind = classify_1card_sim_layout(t, sim_lay);
+        auto & acc = cap->sim_layout_stats[kind];
+        if (sim_lay.valid) {
+            const size_t ne0   = (size_t) t->ne[0];
+            const size_t nrows = (size_t) ggml_nrows(t);
+            const std::vector<float> packed = pack_meta_axis0_layout(host_vals, sim_lay, ne0, nrows);
+            if (acc.tensors == 0) {
+                const DiffStats raw_st = compare_f32(host_vals, packed);
+                acc.max_raw_bitdiff = std::max(acc.max_raw_bitdiff, raw_st.bitdiff);
+                acc.max_raw_rel_rms = std::max(acc.max_raw_rel_rms, raw_st.rel_rms);
+            }
+            host_vals = uninterleave_axis0_layout(packed, sim_lay, ne0, nrows);
+        }
+        const DiffStats st = cap->record_or_compare(meta, host_vals);
+        acc.tensors++;
+        acc.max_bitdiff = std::max(acc.max_bitdiff, st.bitdiff);
+        acc.max_rel_rms = std::max(acc.max_rel_rms, st.rel_rms);
+    } else {
+        if (cap->is_2card) {
+            Axis0SegLayout live_lay{};
+            if (resolve_packed_axis0_layout(t, live_lay)) {
+                const size_t ne0   = (size_t) t->ne[0];
+                const size_t nrows = (size_t) ggml_nrows(t);
+                const std::string kind = live_layout_kind_name(t, live_lay);
+                auto & acc = cap->live_layout_stats[kind];
+                std::vector<float> unmapped = uninterleave_axis0_layout(host_vals, live_lay, ne0, nrows);
+                if (acc.tensors == 0) {
+                    const std::vector<float> repacked = pack_meta_axis0_layout(unmapped, live_lay, ne0, nrows);
+                    const DiffStats rt_st  = compare_f32(host_vals, repacked);
+                    const DiffStats scr_st = compare_f32(unmapped, host_vals);
+                    acc.max_raw_bitdiff = std::max(acc.max_raw_bitdiff, scr_st.bitdiff);
+                    acc.max_raw_rel_rms = std::max(acc.max_raw_rel_rms, scr_st.rel_rms);
+                    acc.max_bitdiff     = std::max(acc.max_bitdiff, rt_st.bitdiff);
+                    acc.max_rel_rms     = std::max(acc.max_rel_rms, rt_st.rel_rms);
+                }
+                acc.tensors++;
+                host_vals = std::move(unmapped);
+            }
+        }
+        (void) cap->record_or_compare(meta, host_vals);
+    }
     return true;
 }
 
@@ -605,7 +1066,7 @@ static void print_usage(const char * prog) {
     std::fprintf(stderr,
         "Usage: %s -m MODEL [-f WIKI_FILE] [-c 2048] [-b 2048] [-ub 512] [--tokens 512]\n"
         "          [-fa on|off|auto] [--mode auto|full|named|layer] [--max-layers N]\n"
-        "          [--rel-thresh 1e-4] [--gpus 0,1] [--fail-on-diff]\n",
+        "          [--rel-thresh 1e-4] [--gpus 0,1] [--self-check-1card] [--fail-on-diff]\n",
         prog);
 }
 
@@ -614,16 +1075,17 @@ static void print_usage(const char * prog) {
 int main(int argc, char ** argv) {
     std::string model_path;
     std::string text_path;
-    uint32_t n_ctx      = 2048;
-    uint32_t n_batch    = 2048;
-    uint32_t n_ubatch   = 512;
-    int      n_tokens   = 512;
-    int      max_layers = -1;
-    double   rel_thresh = 1e-4;
-    int      gpu_a      = 0;
-    int      gpu_b      = 1;
-    bool     fail_on_diff = false;
-    std::string mode_str  = "auto";
+    uint32_t n_ctx           = 2048;
+    uint32_t n_batch         = 2048;
+    uint32_t n_ubatch        = 512;
+    int      n_tokens        = 512;
+    int      max_layers      = -1;
+    double   rel_thresh      = 1e-4;
+    int      gpu_a           = 0;
+    int      gpu_b           = 1;
+    bool     self_check_1card = false;
+    bool     fail_on_diff    = false;
+    std::string mode_str     = "auto";
     llama_flash_attn_type fa_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
 
     for (int i = 1; i < argc; ++i) {
@@ -659,6 +1121,8 @@ int main(int argc, char ** argv) {
                 std::fprintf(stderr, "ERROR: --gpus expects A,B\n");
                 return 2;
             }
+        } else if (std::strcmp(argv[i], "--self-check-1card") == 0) {
+            self_check_1card = true;
         } else if (std::strcmp(argv[i], "--fail-on-diff") == 0) {
             fail_on_diff = true;
         } else {
@@ -689,6 +1153,11 @@ int main(int argc, char ** argv) {
         return 2;
     }
 
+    if (!run_synthetic_layout_checks()) {
+        std::fprintf(stderr, "ERROR: synthetic LAYOUT_CHECK failed\n");
+        return 1;
+    }
+
     llama_backend_init();
 
     std::vector<ggml_backend_dev_t> gpus;
@@ -698,18 +1167,25 @@ int main(int argc, char ** argv) {
             gpus.push_back(dev);
         }
     }
-    if (gpus.size() < 2 || gpu_a < 0 || gpu_b < 0 ||
+    if (self_check_1card) {
+        if (gpus.empty() || gpu_a < 0 || (size_t) gpu_a >= gpus.size()) {
+            std::fprintf(stderr, "SKIP: need >= 1 GPU device for --self-check-1card (found %zu)\n", gpus.size());
+            llama_backend_free();
+            return 77;
+        }
+    } else if (gpus.size() < 2 || gpu_a < 0 || gpu_b < 0 ||
             (size_t) gpu_a >= gpus.size() || (size_t) gpu_b >= gpus.size() || gpu_a == gpu_b) {
         std::fprintf(stderr, "SKIP: need >= 2 distinct GPU devices (found %zu)\n", gpus.size());
         llama_backend_free();
         return 77;
     }
 
-    std::printf("INFO model=%s file=%s T=%d c=%u b=%u ub=%u fa=%d mode=%s thresh=%.1e gpus=%s,%s\n",
+    std::printf("INFO model=%s file=%s T=%d c=%u b=%u ub=%u fa=%d mode=%s thresh=%.1e self_check_1card=%d gpus=%s,%s\n",
                 model_path.c_str(), text_path.empty() ? "(builtin)" : text_path.c_str(),
                 n_tokens, n_ctx, n_batch, n_ubatch, (int) fa_type, mode_str.c_str(), rel_thresh,
+                self_check_1card ? 1 : 0,
                 ggml_backend_dev_name(gpus[(size_t) gpu_a]),
-                ggml_backend_dev_name(gpus[(size_t) gpu_b]));
+                self_check_1card ? ggml_backend_dev_name(gpus[(size_t) gpu_a]) : ggml_backend_dev_name(gpus[(size_t) gpu_b]));
     std::printf("ENV bf16_thresh=%s prefill_glu=%s prefill_norm=%s ait_mmq=%s ai4_ref=%s ar_lockstep=%s\n",
                 env_or_default("GGML_CUDA_AR_BF16_THRESHOLD"),
                 env_or_default("GGML_CUDA_PREFILL_FUSE_GLU_ACTQ"),
@@ -774,7 +1250,7 @@ int main(int argc, char ** argv) {
         ref_logits_nocb = decode_one_ubatch(ctx1, toks, n_vocab);
 
         // 1B: Layer-only reference (kept ready for auto fallback if full-cb masks a fusion bug).
-        if (auto_mode) {
+        if (auto_mode && !self_check_1card) {
             cap1.ref_records = &ref_layer;
             cap1.reset_pass(MODE_LAYER);
             (void) decode_one_ubatch(ctx1, toks, n_vocab);
@@ -794,7 +1270,7 @@ int main(int argc, char ** argv) {
     }
 
     // -------------------------------------------------------------------------
-    // Phase 2: 2-card -sm tensor on Meta(GPU a, GPU b), streaming comparison
+    // Phase 2: 2-card -sm tensor on Meta(GPU a, GPU b), or 1-card self-check on GPU a
     // -------------------------------------------------------------------------
     KldStats        base_kld{};
     DiffStats       base_diff{};
@@ -802,27 +1278,33 @@ int main(int argc, char ** argv) {
     FirstDivergence first_primary{};
     FirstDivergence first_layer{};
     bool            ran_layer_fallback = false;
+    bool            layout_ok          = true;
 
     {
-        ggml_backend_dev_t devs_2[3] = { gpus[(size_t) gpu_a], gpus[(size_t) gpu_b], nullptr };
+        ggml_backend_dev_t devs_2[3] = {
+            gpus[(size_t) gpu_a],
+            self_check_1card ? nullptr : gpus[(size_t) gpu_b],
+            nullptr
+        };
         llama_model_params mp = llama_model_default_params();
         mp.devices      = devs_2;
         mp.n_gpu_layers = 999;
-        mp.split_mode   = LLAMA_SPLIT_MODE_TENSOR;
+        mp.split_mode   = self_check_1card ? LLAMA_SPLIT_MODE_NONE : LLAMA_SPLIT_MODE_TENSOR;
         mp.main_gpu     = 0;
 
         llama_model * model2 = llama_model_load_from_file(model_path.c_str(), mp);
         if (!model2) {
-            std::fprintf(stderr, "ERROR: failed to load 2-card -sm tensor model\n");
+            std::fprintf(stderr, "ERROR: failed to load phase-2 model\n");
             llama_backend_free();
             return 1;
         }
 
         EvalCapture cap2;
-        cap2.is_2card   = true;
-        cap2.max_layers = max_layers;
-        cap2.rel_thresh = rel_thresh;
-        cap2.mode       = MODE_OFF;
+        cap2.is_2card         = true;
+        cap2.self_check_1card = self_check_1card;
+        cap2.max_layers       = max_layers;
+        cap2.rel_thresh       = rel_thresh;
+        cap2.mode             = MODE_OFF;
 
         llama_context_params cp = llama_context_default_params();
         cp.n_ctx              = n_ctx;
@@ -835,13 +1317,13 @@ int main(int argc, char ** argv) {
 
         llama_context * ctx2 = llama_init_from_model(model2, cp);
         if (!ctx2) {
-            std::fprintf(stderr, "ERROR: failed to init 2-card -sm tensor context\n");
+            std::fprintf(stderr, "ERROR: failed to init phase-2 context\n");
             llama_model_free(model2);
             llama_backend_free();
             return 1;
         }
 
-        // 2A: Uncut no-callback 2-card baseline.
+        // 2A: Uncut no-callback phase-2 baseline.
         cap2.reset_pass(MODE_OFF);
         const std::vector<float> logits_2_nocb = decode_one_ubatch(ctx2, toks, n_vocab);
         base_diff = compare_f32(ref_logits_nocb, logits_2_nocb);
@@ -852,21 +1334,23 @@ int main(int argc, char ** argv) {
         std::fflush(stdout);
 
         // 2B: Primary callback pass.
-        std::printf("--- PASS primary (mode=%s) ---\n",
-                    primary_mode == MODE_FULL ? "full" : primary_mode == MODE_NAMED ? "named" : "layer");
+        std::printf("--- PASS primary (mode=%s%s) ---\n",
+                    primary_mode == MODE_FULL ? "full" : primary_mode == MODE_NAMED ? "named" : "layer",
+                    self_check_1card ? ", self_check_1card=1" : "");
         std::fflush(stdout);
         cap2.ref_records = &ref_primary;
         cap2.reset_pass(primary_mode);
         const std::vector<float> logits_2_cb = decode_one_ubatch(ctx2, toks, n_vocab);
         cb_kld        = compute_kld(ref_logits_nocb, logits_2_cb, n_vocab, n_tokens);
         first_primary = cap2.first_div;
+        layout_ok     = cap2.print_layout_summaries();
         std::printf("PRIMARY_LOGITS T=%d V=%d | mean_kld=%.7f max_kld=%.7f same_top=%.3f%%\n",
                     n_tokens, n_vocab, cb_kld.mean_kld, cb_kld.max_kld, cb_kld.same_top);
         std::fflush(stdout);
 
         // 2C: If full callback graph-cutting masked a cross-op fusion bug (>5x KLD drop vs uncut baseline),
         // re-run at layer granularity (l_out-N only) so intra-layer fusions stay intact.
-        if (auto_mode && base_kld.mean_kld >= 1e-4 && cb_kld.mean_kld < 0.2 * base_kld.mean_kld) {
+        if (auto_mode && !self_check_1card && base_kld.mean_kld >= 1e-4 && cb_kld.mean_kld < 0.2 * base_kld.mean_kld) {
             ran_layer_fallback = true;
             std::printf("WARN: full-op callback masked baseline drift (baseline_kld=%.7f -> primary_kld=%.7f); "
                         "re-running layer-only pass to preserve intra-layer fusions (e.g. prefill-glue)\n",
@@ -899,10 +1383,13 @@ int main(int argc, char ** argv) {
     } else {
         std::printf("FIRST_DIVERGENCE NONE (all compared tensors <= %.1e)\n", rel_thresh);
     }
-    const bool pass = !report.found && base_kld.mean_kld < 1e-4;
-    std::printf("VERDICT %s baseline_kld=%.7f primary_kld=%.7f layer_fallback=%d\n",
+    const bool pass = layout_ok && !report.found && base_kld.mean_kld < 1e-4;
+    std::printf("VERDICT %s baseline_kld=%.7f primary_kld=%.7f layer_fallback=%d layout_ok=%d\n",
                 pass ? "PASS" : "DIVERGENT",
-                base_kld.mean_kld, cb_kld.mean_kld, ran_layer_fallback ? 1 : 0);
+                base_kld.mean_kld, cb_kld.mean_kld, ran_layer_fallback ? 1 : 0, layout_ok ? 1 : 0);
     std::fflush(stdout);
+    if (!layout_ok) {
+        return 1;
+    }
     return (fail_on_diff && !pass) ? 1 : 0;
 }
