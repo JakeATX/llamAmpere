@@ -25,16 +25,16 @@ namespace {
 std::atomic<uint64_t> g_ait5a16_fires[2] = { {0}, {0} };
 }
 
-extern "C" GGML_BACKEND_API uint64_t ggml_cuda_ait5a16_fire_count(int which) {
+uint64_t ggml_cuda_ait5a16_fire_count(int which) {
     return g_ait5a16_fires[which & 1].load(std::memory_order_relaxed);
 }
 
-extern "C" GGML_BACKEND_API void ggml_cuda_ait5a16_reset_fire_count(void) {
+void ggml_cuda_ait5a16_reset_fire_count(void) {
     g_ait5a16_fires[0].store(0, std::memory_order_relaxed);
     g_ait5a16_fires[1].store(0, std::memory_order_relaxed);
 }
 
-extern "C" GGML_BACKEND_API void * ggml_cuda_ait5_backend_stream(ggml_backend_t backend) {
+void * ggml_cuda_ait5_backend_stream(ggml_backend_t backend) {
     if (!backend || !backend->context) {
         return nullptr;
     }

@@ -387,10 +387,14 @@ static bool ai5_lowreg_id(int n_tok) {
     static const int mx = ai4_env_int("GGML_CUDA_AI5_LOWREG_ID_MAX_N", nullptr, 1024);
     return v && n_tok >= mn && n_tok <= mx;
 }
-extern "C" GGML_BACKEND_API uint64_t ggml_cuda_ai5_lowreg_id_fire_count(void) {
+extern "C" {
+GGML_BACKEND_API uint64_t ggml_cuda_ai5_lowreg_id_fire_count(void);
+GGML_BACKEND_API void     ggml_cuda_ai5_lowreg_id_reset_fire_count(void);
+}
+uint64_t ggml_cuda_ai5_lowreg_id_fire_count(void) {
     return g_ai5_lowreg_id_fires.load(std::memory_order_relaxed);
 }
-extern "C" GGML_BACKEND_API void ggml_cuda_ai5_lowreg_id_reset_fire_count(void) {
+void ggml_cuda_ai5_lowreg_id_reset_fire_count(void) {
     g_ai5_lowreg_id_fires.store(0, std::memory_order_relaxed);
 }
 // Opt-in AIT3_U expert prefill lowreg, GGML_CUDA_AI3_LOWREG_ID=1 (default 0); follows the AIT4_U lowreg token range

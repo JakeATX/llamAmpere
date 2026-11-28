@@ -10,11 +10,11 @@ namespace {
 std::atomic<uint64_t> g_ai5_coop128_fires{0};
 }
 
-extern "C" GGML_BACKEND_API uint64_t ggml_cuda_ai5_coop128_fire_count(void) {
+uint64_t ggml_cuda_ai5_coop128_fire_count(void) {
     return g_ai5_coop128_fires.load(std::memory_order_relaxed);
 }
 
-extern "C" GGML_BACKEND_API void ggml_cuda_ai5_coop128_reset_fire_count(void) {
+void ggml_cuda_ai5_coop128_reset_fire_count(void) {
     g_ai5_coop128_fires.store(0, std::memory_order_relaxed);
 }
 
