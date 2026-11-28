@@ -19,6 +19,7 @@ int     ggml_cuda_nvfp4_moe_pf_fast_bn_override();
 int     ggml_cuda_nvfp4pf_min_tok();
 int     ggml_cuda_nvfp4pf_pick_bn(int64_t n_expert, int64_t n_pairs, bool use_fast);
 int64_t ggml_cuda_nvfp4_pf_fast_count();
+void    ggml_cuda_nvfp4_pf_fast_inc_count();
 
 // Parallel warp-scan device routing (drop-in replacement for k_nvfp4pf_route; optionally zeroes out_xq/out_xs on invalid ids)
 void ggml_cuda_nvfp4_pf_fast_route(
