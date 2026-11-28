@@ -16276,7 +16276,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
             if (op == GGML_OP_MUL_MAT && src0->type == GGML_TYPE_NVFP4 && src1->type == GGML_TYPE_F32 && mm_node->type == GGML_TYPE_F32 &&
                     ggml_get_op_params_i32(mm_node, 1) == GGML_HINT_NONE &&
-                    (src1->ne[1] == 1 || (!with_bias && ggml_prec_get_src(mm_node, 1) != GGML_PREC_F32)) &&
+                    ((src1->ne[1] * src1->ne[2] * src1->ne[3] == 1) || (!with_bias && ggml_prec_get_src(mm_node, 1) != GGML_PREC_F32)) &&
                     bias != mm_node &&
                     ggml_cuda_nvfp4_dense_hmma_try(*cuda_ctx, src0, src1, out_node, scale, bias)) {
                 if (bias != nullptr) {

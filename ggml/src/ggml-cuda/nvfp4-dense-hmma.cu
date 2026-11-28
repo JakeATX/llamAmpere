@@ -1,11 +1,14 @@
 // Ampere (sm_80 / sm_86) Dense NVFP4 (MUL_MAT) Acceleration Suite:
-//   - T=1 decode: 2-stage per-warp cp.async.cg.16 ring, direct FP32 activations, zero LUT, zero ldexpf
+//   - T=1 decode (opt-in GGML_CUDA_NVFP4_DENSE_T1=1): 2-stage per-warp cp.async.cg.16 ring, direct FP32 activations
 //   - T=2..8 speculative verify: BM=64, BN=8, STAGES=3, ldmatrix.x2, HMMA.16816.F16.F16 (drain every K=64)
-//   - T=9..4096 prefill: BM/BN auto-selected in {(64,16), (128,32), (128,64), (64,128)}, 8-tile L2 swizzle
+//   - T=9..4096 prefill: BM/BN auto-selected in {(64,16), (64,32), (128,64), (64,128)}, 8-tile L2 swizzle
+//   - Dynamic per-row BK=64 power-of-2 exponent boost (2^S, S in [0..14]) eliminates FP16 subnormal underflow
+//     on ggml-quantized small block scales (~0.008) and UE4M3 subnormals even under 1000x activation outliers
+//   - Tall-K prefill shapes (N >= 33 && K >= 2*M, e.g. ffn_down 5120x17408 / 4096x14336) stay on legacy MMQ
 // Kill switch: GGML_CUDA_NVFP4_DENSE_HMMA=0 restores legacy MMVQ/MMQ.
 
 #include "nvfp4-dense-hmma.cuh"
-#include "nvfp4-pf-hmma.cuh"
+#include "nvfp4-x-f16.cuh"
 #include "unary.cuh"
 
 #include <cuda_fp16.h>
@@ -62,6 +65,9 @@ bool ggml_cuda_nvfp4_dense_hmma_can_run(
     if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_AMPERE || cc >= GGML_CUDA_CC_BLACKWELL) {
         return false;
     }
+    if (ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_AMPERE) {
+        return false;
+    }
     if (!src0 || !src1 || !dst || src0->type != GGML_TYPE_NVFP4 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
         return false;
     }
@@ -84,6 +90,11 @@ bool ggml_cuda_nvfp4_dense_hmma_can_run(
         return false;
     }
     if (N >= 2 && N <= 8 && !nvfp4_dense_verify_enabled()) {
+        return false;
+    }
+    // Route tall-K prefill shapes (K >= 2*M at N >= 33, e.g. ffn_down 5120x17408 / 4096x14336)
+    // back to legacy MMQ until split-K is added, eliminating the 0.71x-0.86x ffn_down regression.
+    if (N >= 33 && K >= 2 * M) {
         return false;
     }
     if (dst->op == GGML_OP_MUL_MAT && ggml_get_op_params_i32(dst, 1) != GGML_HINT_NONE) {
@@ -178,17 +189,34 @@ static __device__ __forceinline__ void dense_mma_m16n8k16_f16(
 #endif
 }
 
-// Bit-exact branchless UE4M3 byte -> half2(UE4M3 * 2^7, UE4M3 * 2^7) (0x7F NaN -> 0, bit 7 masked)
-static __device__ __forceinline__ uint32_t dense_ue4m3_to_h2_x128(const uint32_t d_u8) {
+// Compute max safe power-of-2 shift S in [0..14] for 4 packed UE4M3 scales (d4) so max |w_f16| <= 22.5
+// and 64 * 22.5 * 32.0 = 46,080 < 65,504 (guaranteed 0 FP16 overflow), while boosting small ggml-quantized
+// block scales (~0.008) & UE4M3 subnormals by up to 2^14 = 16384x to eliminate FP16 subnormal underflow.
+static __device__ __forceinline__ uint32_t dense_ue4m3_max_shift(const uint32_t d4) {
+    const uint32_t b0 =  d4        & 0x7Fu;
+    const uint32_t b1 = (d4 >>  8) & 0x7Fu;
+    const uint32_t b2 = (d4 >> 16) & 0x7Fu;
+    const uint32_t b3 = (d4 >> 24) & 0x7Fu;
+    const uint32_t e0 = (b0 == 0x7Fu) ? 0u : (b0 >> 3);
+    const uint32_t e1 = (b1 == 0x7Fu) ? 0u : (b1 >> 3);
+    const uint32_t e2 = (b2 == 0x7Fu) ? 0u : (b2 >> 3);
+    const uint32_t e3 = (b3 == 0x7Fu) ? 0u : (b3 >> 3);
+    const uint32_t emax = max(max(e0, e1), max(e2, e3));
+    return (emax == 0u) ? 14u : (15u - emax);
+}
+
+// Bit-exact branchless UE4M3 byte -> half2(UE4M3 * 2^(7 + S), UE4M3 * 2^(7 + S)) where shift_bits = S << 10
+// (0x00 zero & 0x7F NaN -> 0, bit 7 masked; guaranteed no FP16 overflow for S <= dense_ue4m3_max_shift).
+static __device__ __forceinline__ uint32_t dense_ue4m3_to_h2_shift(const uint32_t d_u8, const uint32_t shift_bits) {
     const uint32_t d7     = d_u8 & 0x7Fu;
     const uint32_t h_norm = (d7 << 7) + 0x3C00u;
     const uint32_t h_sub  = (__byte_perm(0x3A383400u, 0x3F3E3D3Cu, d7) & 0xFFu) << 8;
     uint32_t h = (d7 < 8u) ? h_sub : h_norm;
-    h = (d7 == 0x7Fu) ? 0u : h;
+    h = (d7 == 0u || d7 == 0x7Fu) ? 0u : (h + shift_bits);
     return __byte_perm(h, h, 0x1010u);
 }
 
-// Bit-exact in-register decode of 2 packed NVFP4 bytes (4 weights) into two FP16*2^-7 half2 words
+// Bit-exact in-register decode of 2 packed NVFP4 bytes (4 weights) into two FP16 * 2^(S - 7) half2 words
 static __device__ __forceinline__ void dense_dec_q2_f16(
         const uint32_t q2, const uint32_t d_h2, uint32_t & out_lo, uint32_t & out_hi) {
     const uint32_t p    = __byte_perm(q2, 0u, 0x4140u);
@@ -210,8 +238,12 @@ static __device__ __forceinline__ void dense_dec_q2_f16(
 // ---------------------------------------------------------------------------
 static __device__ __forceinline__ float dense_t1_subblock_dot(
         const uint8_t * __restrict__ bp, const int sb, const float * __restrict__ xp) {
-    const uint32_t d_h2 = dense_ue4m3_to_h2_x128((uint32_t) bp[sb]);
-    const uint8_t * qs  = bp + 4 + sb * 8;
+    const uint32_t d_u8  = (uint32_t) bp[sb];
+    const uint32_t d7    = d_u8 & 0x7Fu;
+    const uint32_t de    = (d7 == 0x7Fu) ? 0u : (d7 >> 3);
+    const uint32_t s_exp = (de == 0u) ? 14u : (15u - de);
+    const uint32_t d_h2  = dense_ue4m3_to_h2_shift(d_u8, s_exp << 10);
+    const uint8_t * qs   = bp + 4 + sb * 8;
 
     const float4 x0 = __ldg((const float4 *) (xp + 0));
     const float4 x1 = __ldg((const float4 *) (xp + 4));
@@ -257,7 +289,7 @@ static __device__ __forceinline__ float dense_t1_subblock_dot(
         s = fmaf(wh.x, x3.z, s);
         s = fmaf(wh.y, x3.w, s);
     }
-    return s;
+    return s * __uint_as_float((127u - s_exp) << 23);
 }
 
 static __device__ __forceinline__ float dense_t1_row_dot(
@@ -352,6 +384,7 @@ static __global__ void __launch_bounds__(128, 4) k_nvfp4_dense_t1(
         const float * __restrict__ x, float * __restrict__ y,
         const int M, const int K,
         const float * __restrict__ s_tensor, const float * __restrict__ b_tensor) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int row  = (int) blockIdx.x * 4 + warp;
@@ -367,6 +400,10 @@ static __global__ void __launch_bounds__(128, 4) k_nvfp4_dense_t1(
         const float bv = b_tensor ? __ldg(b_tensor + row) : 0.0f;
         y[row] = acc * (128.0f * es) + bv;
     }
+#else
+    (void) w_base; (void) stride_blk; (void) x; (void) y; (void) M; (void) K; (void) s_tensor; (void) b_tensor;
+    NO_DEVICE_CODE;
+#endif
 }
 
 static __global__ void __launch_bounds__(128, 4) k_nvfp4_dense_t1_glu(
@@ -377,6 +414,7 @@ static __global__ void __launch_bounds__(128, 4) k_nvfp4_dense_t1_glu(
         const float * __restrict__ s_up, const float * __restrict__ s_gate,
         const float * __restrict__ b_up, const float * __restrict__ b_gate,
         const int glu_op, const float glu_limit) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int row  = (int) blockIdx.x * 4 + warp;
@@ -411,17 +449,22 @@ static __global__ void __launch_bounds__(128, 4) k_nvfp4_dense_t1_glu(
         }
         y[row] = res;
     }
+#else
+    (void) w_up; (void) stride_up; (void) w_gate; (void) stride_gate; (void) x; (void) y; (void) M; (void) K;
+    (void) s_up; (void) s_gate; (void) b_up; (void) b_gate; (void) glu_op; (void) glu_limit;
+    NO_DEVICE_CODE;
+#endif
 }
 
 // ---------------------------------------------------------------------------
 // REGIMES 2 & 3 (T = 2..8 Verify & T = 9..4096 Prefill): k_nvfp4_dense_hmma
 //   - Zero indirection (direct contiguous X_f16 & Y), 0 srow/scol SMEM
-//   - Bit-exact in-register NVFP4 -> FP16*2^-7 + Ampere HMMA.16816.F16.F16
-//   - FP32 drain every K=64 (~30-40x more accurate than Q8_1 MMVQ/MMQ)
+//   - Bit-exact in-register NVFP4 -> FP16 * 2^(S-7) + Ampere HMMA.16816.F16.F16
+//   - Per-row BK=64 dynamic power-of-2 boost S in [0..14] undone via exact fmaf(..., 2^-S, ...) on FP32 drain
 //   - Configs:
 //       (BM=64,  BN=8,   STAGES=3, NTHR=128, MINB=4): 12.0 KB dyn SMEM, ldmatrix.x2 (T=2..8 verify)
 //       (BM=64,  BN=16,  STAGES=3, NTHR=128, MINB=4): 15.0 KB dyn SMEM, ldmatrix.x4 (T=9..16)
-//       (BM=128, BN=32,  STAGES=3, NTHR=256, MINB=3): 30.0 KB dyn SMEM, ldmatrix.x4 (T=17..32)
+//       (BM=64,  BN=32,  STAGES=3, NTHR=128, MINB=4): 21.0 KB dyn SMEM, ldmatrix.x4 (T=17..32 & moderate-M T=48..96)
 //       (BM=128, BN=64,  STAGES=3, NTHR=256, MINB=2): 42.0 KB dyn SMEM, ldmatrix.x4 (T=33..96)
 //       (BM=64,  BN=128, STAGES=2, NTHR=256, MINB=2): 38.0 KB dyn SMEM, ldmatrix.x4 (T>=97 prefill)
 // ---------------------------------------------------------------------------
@@ -436,6 +479,7 @@ static __global__ void __launch_bounds__(NTHR, MINB) k_nvfp4_dense_hmma(
         const uint16_t * __restrict__ x_f16, const float * __restrict__ x_sc,
         float * __restrict__ y, const int M, const int N, const int K,
         const float * __restrict__ s_tensor) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     static_assert(NTHR == 128 || NTHR == 256, "NTHR must be 128 or 256");
     static_assert(STAGES == 2 || STAGES == 3, "STAGES must be 2 or 3");
     static_assert(BN == 8 || BN == 16 || BN == 32 || BN == 64 || BN == 128, "supported BN");
@@ -640,6 +684,10 @@ static __global__ void __launch_bounds__(NTHR, MINB) k_nvfp4_dense_hmma(
 
             const uint32_t d4_0 = (g_r0 < M) ? (*(const uint32_t *) rw0) : 0u;
             const uint32_t d4_1 = (g_r1 < M) ? (*(const uint32_t *) rw1) : 0u;
+            const uint32_t s0_exp  = dense_ue4m3_max_shift(d4_0);
+            const uint32_t s1_exp  = dense_ue4m3_max_shift(d4_1);
+            const uint32_t s0_bits = s0_exp << 10;
+            const uint32_t s1_bits = s1_exp << 10;
             const uint8_t * qs0 = rw0 + 4 + 2 * t;
             const uint8_t * qs1 = rw1 + 4 + 2 * t;
 
@@ -647,8 +695,8 @@ static __global__ void __launch_bounds__(NTHR, MINB) k_nvfp4_dense_hmma(
 
 #pragma unroll
             for (int sb = 0; sb < 4; ++sb) {
-                const uint32_t d0_h2 = dense_ue4m3_to_h2_x128(d4_0 >> (sb * 8));
-                const uint32_t d1_h2 = dense_ue4m3_to_h2_x128(d4_1 >> (sb * 8));
+                const uint32_t d0_h2 = dense_ue4m3_to_h2_shift(d4_0 >> (sb * 8), s0_bits);
+                const uint32_t d1_h2 = dense_ue4m3_to_h2_shift(d4_1 >> (sb * 8), s1_bits);
                 const uint32_t q2_0  = (g_r0 < M) ? (uint32_t) (*(const uint16_t *) (qs0 + sb * 8)) : 0u;
                 const uint32_t q2_1  = (g_r1 < M) ? (uint32_t) (*(const uint16_t *) (qs1 + sb * 8)) : 0u;
 
@@ -686,13 +734,15 @@ static __global__ void __launch_bounds__(NTHR, MINB) k_nvfp4_dense_hmma(
                 }
             }
 
+            const float inv_s0 = __uint_as_float((127u - s0_exp) << 23);
+            const float inv_s1 = __uint_as_float((127u - s1_exp) << 23);
             if constexpr (BN == 8) {
                 const float2 f0 = __half22float2(*reinterpret_cast<const __half2 *>(&hacc[0][0]));
                 const float2 f1 = __half22float2(*reinterpret_cast<const __half2 *>(&hacc[0][1]));
-                acc[0][0] += f0.x;
-                acc[0][1] += f0.y;
-                acc[0][2] += f1.x;
-                acc[0][3] += f1.y;
+                acc[0][0] = fmaf(f0.x, inv_s0, acc[0][0]);
+                acc[0][1] = fmaf(f0.y, inv_s0, acc[0][1]);
+                acc[0][2] = fmaf(f1.x, inv_s1, acc[0][2]);
+                acc[0][3] = fmaf(f1.y, inv_s1, acc[0][3]);
             } else {
 #pragma unroll
                 for (int pr = 0; pr < NPAIRS; ++pr) {
@@ -705,10 +755,10 @@ static __global__ void __launch_bounds__(NTHR, MINB) k_nvfp4_dense_hmma(
                         const int ni = pr * 2 + u;
                         const float2 f0 = __half22float2(*reinterpret_cast<const __half2 *>(&hacc[ni][0]));
                         const float2 f1 = __half22float2(*reinterpret_cast<const __half2 *>(&hacc[ni][1]));
-                        acc[ni][0] += f0.x;
-                        acc[ni][1] += f0.y;
-                        acc[ni][2] += f1.x;
-                        acc[ni][3] += f1.y;
+                        acc[ni][0] = fmaf(f0.x, inv_s0, acc[ni][0]);
+                        acc[ni][1] = fmaf(f0.y, inv_s0, acc[ni][1]);
+                        acc[ni][2] = fmaf(f1.x, inv_s1, acc[ni][2]);
+                        acc[ni][3] = fmaf(f1.y, inv_s1, acc[ni][3]);
                     }
                 }
             }
@@ -738,6 +788,11 @@ static __global__ void __launch_bounds__(NTHR, MINB) k_nvfp4_dense_hmma(
             if (g_r1 < M) { yc[g_r1] = acc[ni][3] * sc1; }
         }
     }
+#else
+    (void) w_base; (void) stride_blk; (void) x_f16; (void) x_sc; (void) y;
+    (void) M; (void) N; (void) K; (void) s_tensor;
+    NO_DEVICE_CODE;
+#endif
 }
 
 template <int BM, int BN, int STAGES, int NTHR, int MINB>
@@ -852,7 +907,7 @@ bool ggml_cuda_nvfp4_dense_hmma_try(
     uint16_t * x_f16 = (uint16_t *) scratch.get();
     float    * x_sc  = (float *) (scratch.get() + x_sc_off);
 
-    ggml_cuda_nvfp4_pf_hmma_x_to_f16(x_ptr, N, K, x_f16, x_sc, stream);
+    ggml_cuda_nvfp4_x_to_f16(x_ptr, N, K, x_f16, x_sc, stream);
     CUDA_CHECK(cudaGetLastError());
 
     if (bn == 8) {

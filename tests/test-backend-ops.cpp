@@ -30529,8 +30529,12 @@ static int run_nvfp4_dense_hmma_check() {
 
     const char * env_on = getenv("GGML_CUDA_NVFP4_DENSE_HMMA");
     const bool dense_on = !env_on || !*env_on || atoi(env_on) != 0;
+    const char * env_t1 = getenv("GGML_CUDA_NVFP4_DENSE_T1");
+    const bool t1_on    = env_t1 && *env_t1 && atoi(env_t1) != 0;
     const bool quick    = getenv("GGML_TEST_NVFP4_DENSE_QUICK") != nullptr &&
                           atoi(getenv("GGML_TEST_NVFP4_DENSE_QUICK")) != 0;
+    const bool bench_only = getenv("GGML_TEST_NVFP4_DENSE_BENCH_ONLY") != nullptr &&
+                            atoi(getenv("GGML_TEST_NVFP4_DENSE_BENCH_ONLY")) != 0;
 
     struct dense_shape {
         const char * name;
@@ -30539,22 +30543,36 @@ static int run_nvfp4_dense_hmma_check() {
         std::vector<int64_t> Ns;
         bool with_scale;
         bool bench;
+        float w_scale;
+        float outlier_mult;
+        bool force_subnorm_d;
     };
 
     std::vector<dense_shape> shapes = {
-        { "edge_m1_k64",       1,    64, { 1, 3, 17 },                      false, false },
-        { "edge_m137_k576",  137,   576, { 1, 5, 8, 64, 130 },              false, false },
-        { "edge_scale_4k",  4096,  4096, { 1, 5, 64, 512 },                 true,  false },
-        { "k576_2304x576",  2304,   576, { 1, 5, 8, 64, 512, 1024 },        false, true  },
-        { "l8b_4096x4096",  4096,  4096, { 1, 5, 8, 64, 512, 1024 },        false, true  },
-        { "q27_5120x5120",  5120,  5120, { 1, 5, 8, 64, 512, 1024 },        false, true  },
-        { "l70_8192x8192",  8192,  8192, { 1, 5, 8, 64, 512, 1024 },        false, true  },
-        { "l8b_14336x4096",14336,  4096, { 1, 5, 8, 64, 512, 1024 },        false, true  },
-        { "l8b_4096x14336", 4096, 14336, { 1, 5, 8, 64, 512, 1024 },        false, true  },
-        { "q27_17408x5120",17408,  5120, { 1, 5, 8, 64, 512, 1024 },        false, true  },
-        { "q27_5120x17408", 5120, 17408, { 1, 5, 8, 64, 512, 1024 },        false, true  },
-        { "lmh_262144x5120",262144,5120, { 1, 5, 8, 64, 512 },              false, true  },
+        { "edge_m1_k64",       1,    64, { 1, 3, 17 },                      false, false, 1.00f,    0.0f, false },
+        { "edge_m137_k576",  137,   576, { 1, 5, 8, 64, 130 },              false, false, 1.00f,    0.0f, false },
+        { "edge_scale_4k",  4096,  4096, { 1, 5, 64, 512 },                 true,  false, 1.00f,    0.0f, false },
+        // M1 stress tests: realistic ggml-quantized small weights (d ~ 0.008) & UE4M3 subnormals (d=1..7)
+        // with adversarial 1000x activation outliers on zero-weight channels
+        { "ggml_out1k_4k",   512,  4096, { 1, 5, 8, 64 },                   false, false, 0.02f, 1000.0f, false },
+        { "subn_out1k_4k",   512,  4096, { 1, 5, 8, 64 },                   false, false, 0.02f, 1000.0f, true  },
+        // M4 small-M attn_k/v shapes
+        { "attn_1024x4096", 1024,  4096, { 1, 2, 4, 5, 8, 64, 512 },        false, true,  0.05f,    0.0f, false },
+        { "attn_1024x5120", 1024,  5120, { 1, 2, 4, 5, 8, 64, 512 },        false, true,  0.05f,    0.0f, false },
+        { "k576_2304x576",  2304,   576, { 1, 5, 8, 64, 512, 1024 },        false, true,  0.05f,    0.0f, false },
+        { "l8b_4096x4096",  4096,  4096, { 1, 5, 8, 64, 512, 1024 },        false, true,  0.05f,    0.0f, false },
+        { "q27_5120x5120",  5120,  5120, { 1, 5, 8, 64, 512, 1024 },        false, true,  0.05f,    0.0f, false },
+        { "l70_8192x8192",  8192,  8192, { 1, 5, 8, 64, 512, 1024 },        false, true,  0.05f,    0.0f, false },
+        { "l8b_14336x4096",14336,  4096, { 1, 5, 8, 64, 512, 1024 },        false, true,  0.05f,    0.0f, false },
+        { "l8b_4096x14336", 4096, 14336, { 1, 5, 8, 64, 512, 1024 },        false, true,  0.05f,    0.0f, false },
+        { "q27_17408x5120",17408,  5120, { 1, 5, 8, 64, 512, 1024 },        false, true,  0.05f,    0.0f, false },
+        { "q27_5120x17408", 5120, 17408, { 1, 5, 8, 64, 512, 1024 },        false, true,  0.05f,    0.0f, false },
+        { "lmh_262144x5120",262144,5120, { 1, 5, 8, 64, 512 },              false, true,  0.05f,    0.0f, false },
     };
+    if (bench_only) {
+        shapes.erase(std::remove_if(shapes.begin(), shapes.end(),
+            [](const dense_shape & s) { return !s.bench; }), shapes.end());
+    }
     if (quick) {
         for (auto & s : shapes) {
             if (s.Ns.size() > 3) {
@@ -30585,16 +30603,30 @@ static int run_nvfp4_dense_hmma_check() {
         const int64_t row_bytes = (K / qk) * (int64_t) blk_sz;
         std::vector<uint8_t> h_w((size_t) M * (size_t) row_bytes);
 
-        // Fill quantized NVFP4 weights deterministically (fast: quantize 64 base rows and tile with slight byte mixing for huge M)
+        // Fill quantized NVFP4 weights deterministically with realistic per-shape scale (including ggml ~0.02 & UE4M3 subnormals)
         {
             const int64_t base_rows = std::min<int64_t>(M, 512);
             std::vector<float> tmp_f32((size_t) K);
             for (int64_t r = 0; r < base_rows; ++r) {
-                const float row_scale = 0.25f + 0.75f * (float) ((r * 37) % 100) / 100.0f;
+                const float row_scale = sh.w_scale * (0.25f + 0.75f * (float) ((r * 37) % 100) / 100.0f);
                 for (int64_t k = 0; k < K; ++k) {
                     tmp_f32[(size_t) k] = dist(rng) * row_scale;
                 }
-                tt->from_float_ref(tmp_f32.data(), h_w.data() + (size_t) r * (size_t) row_bytes, K);
+                if (sh.outlier_mult > 0.0f) {
+                    if (K > 17)   { tmp_f32[17]   = 0.0f; }
+                    if (K > 1029) { tmp_f32[1029] = 0.0f; }
+                }
+                uint8_t * dst_row = h_w.data() + (size_t) r * (size_t) row_bytes;
+                tt->from_float_ref(tmp_f32.data(), dst_row, K);
+                if (sh.force_subnorm_d) {
+                    const int64_t nb = K / qk;
+                    for (int64_t b = 0; b < nb; ++b) {
+                        uint8_t * bp = dst_row + (size_t) b * blk_sz;
+                        for (int sb = 0; sb < 4; ++sb) {
+                            bp[sb] = (uint8_t) (1 + ((r + b + sb) % 7)); // UE4M3 subnormals 1..7
+                        }
+                    }
+                }
             }
             for (int64_t r = base_rows; r < M; ++r) {
                 const int64_t src_r = r % base_rows;
@@ -30654,10 +30686,16 @@ static int run_nvfp4_dense_hmma_check() {
                 for (int64_t k = 0; k < K; ++k) {
                     h_x[(size_t) c * (size_t) K + (size_t) k] = dist(rng) * col_amp;
                 }
+                if (sh.outlier_mult > 0.0f) {
+                    if (K > 17)   { h_x[(size_t) c * (size_t) K + 17]   =  sh.outlier_mult; }
+                    if (K > 1029) { h_x[(size_t) c * (size_t) K + 1029] = -sh.outlier_mult * 0.7f; }
+                }
             }
 
+            std::vector<float> h_y((size_t) N * (size_t) M, std::numeric_limits<float>::quiet_NaN());
             ggml_backend_tensor_set(t_w, h_w.data(), 0, h_w.size());
             ggml_backend_tensor_set(t_x, h_x.data(), 0, h_x.size() * sizeof(float));
+            ggml_backend_tensor_set(t_out, h_y.data(), 0, h_y.size() * sizeof(float));
             if (t_sc) {
                 ggml_backend_tensor_set(t_sc, &scale_val, 0, sizeof(float));
             }
@@ -30666,7 +30704,6 @@ static int run_nvfp4_dense_hmma_check() {
             ggml_backend_graph_compute(be, gf);
             ggml_backend_synchronize(be);
 
-            std::vector<float> h_y((size_t) N * (size_t) M);
             ggml_backend_tensor_get(t_out, h_y.data(), 0, h_y.size() * sizeof(float));
 
             bool all_finite = true;
@@ -30698,7 +30735,11 @@ static int run_nvfp4_dense_hmma_check() {
                 }
             }
             const double rel_l2 = (sum_sq_ref > 0.0) ? sqrt(sum_sq_err / sum_sq_ref) : sqrt(sum_sq_err);
-            const double tol    = (dense_on && N >= 2) ? 3e-3 : 5e-2;
+            const bool hmma_active = dense_on && ((N == 1 && t1_on) || (N >= 2 && !(N >= 33 && K >= 2 * M)));
+            const double tol = (dense_on && N == 1 && t1_on) ? 1e-4
+                             : hmma_active                   ? 3e-3
+                             : (sh.outlier_mult > 0.0f)      ? 0.25
+                                                             : 5e-2;
             const bool ok       = all_finite && (rel_l2 <= tol);
 
             // Timed benchmark (median over 15 runs after 5 warmups)
