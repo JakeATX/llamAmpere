@@ -1326,6 +1326,11 @@ struct ggml_threadpool_params ggml_threadpool_params_from_cpu_params(const commo
 // apply the MTP drafter attention-window options (--spec-draft-window, --spec-draft-window-sink)
 // to the llama_context_params of an MTP draft context; no-op when they are off
 void common_speculative_mtp_cparams(const common_params & params, llama_context_params & cparams);
+// [LAYERDRAFT] a separate-file MTP drafter under multi-device -sm layer is loaded on the device of the target's last layer
+// (no --device-draft, LLAMA_MTP_DRAFT_PIN != 0); _fit points the fit's drafter params at that device (devs/split own the arrays)
+bool common_speculative_mtp_pin_wanted(const common_params & params);
+void common_speculative_mtp_pin_fit(const common_params & params, llama_model_params & mparams,
+                                    std::vector<ggml_backend_dev_t> & devs, std::vector<float> & split);
 
 // fork (DSPARKWIN): apply --spec-dspark-window / --spec-dspark-window-sink to the llama_context_params of a DSpark
 // draft context (the ring replaces the drafter's full-context full-attention KV); no-op when off
