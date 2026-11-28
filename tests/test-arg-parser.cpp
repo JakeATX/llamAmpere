@@ -394,7 +394,7 @@ static void test(void) {
             assert(!parse_card({"--preset", "auto-headless", "-m", "/nonexistent/x.gguf"}, none));
             assert(!parse_card({"--preset", "auto", "headless", "-m", "/nonexistent/x.gguf"}, none));
         }
-        for (const std::string name : {"24dense", "12dense", "10dense", "8dense"}) {
+        for (const std::string name : {"24dense", "16dense", "12dense", "10dense", "8dense"}) {
             for (const auto & args : std::vector<std::vector<std::string>>{
                     {"--preset", name}, {name}, {"--preset", name, "headless"},
                     {name, "headless"}, {name + "-headless"}, {"--preset", name + "-headless"},
@@ -484,7 +484,7 @@ static void test(void) {
             assert(ink_ubd.speculative.draft.n_ubatch == 256);
         }
         assert(full_context.n_ctx == 0 && !full_context.card_preset_ctx_default);
-        for (const auto & name : {"24dense", "12dense", "10dense", "8dense"}) {
+        for (const auto & name : {"24dense", "16dense", "12dense", "10dense", "8dense"}) {
             common_params selected;
             assert(parse_card({"--preset", name}, selected));
             common_params bare;
@@ -515,7 +515,7 @@ static void test(void) {
                                  COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE) == overrides.speculative.types.end());
             }
         }
-        for (const auto & name : {"12dense", "10dense", "8dense"}) {
+        for (const auto & name : {"16dense", "12dense", "10dense", "8dense"}) {
             for (int slots : {2, 3, 4, -1}) {
                 common_params invalid;
                 assert(!parse_card({"-np", std::to_string(slots), "--preset", name}, invalid));
@@ -611,7 +611,7 @@ static void test(void) {
         common_params large_batch;
         assert(parse_card({"-b", "8192", "--preset", "24dense"}, large_batch));
         assert(large_batch.n_batch == 8192 && large_batch.n_ubatch == 2048);
-        for (const auto & name : {"10dense", "12dense"}) {
+        for (const auto & name : {"10dense", "12dense", "16dense"}) {
             common_params plain_mtp;
             assert(parse_card({"--preset", name, "--spec-draft-n-min-adaptive", "6"}, plain_mtp));
             assert(plain_mtp.speculative.draft.n_max == 4 && plain_mtp.speculative.draft.n_min_adaptive == 6);
@@ -682,7 +682,7 @@ static void test(void) {
 
         std::set<std::string> env_keys;
         std::map<std::string, std::string> saved_env;
-        for (const auto & name : {"24dense", "12dense", "10dense", "8dense"}) {
+        for (const auto & name : {"24dense", "16dense", "12dense", "10dense", "8dense"}) {
             for (const auto & entry : common_card_preset_get(name).env) {
                 env_keys.insert(entry.first);
             }
@@ -703,17 +703,23 @@ static void test(void) {
         const std::string tiny_overlay = (tiny_dir / "mtp-dm.gguf").string();
         std::ofstream(tiny_model).put('x');
         std::ofstream(tiny_overlay).put('x');
-        for (bool headless : {false, true}) {
-            common_params medium_env;
-            assert(parse_card({"12dense", headless ? "headless" : "headed"}, medium_env));
-            common_card_preset_apply_env(medium_env);
-            assert(std::getenv("GGML_CUDA_DISABLE_GRAPHS") == nullptr);
-            assert(std::string(std::getenv("GGML_CUDA_GRAPH_MAX_ROWS")) == "16");
-            for (const auto & key : env_keys) {
-                unsetenv(key.c_str());
+        for (const std::string name : {"12dense", "16dense"}) {
+            for (bool headless : {false, true}) {
+                common_params medium_env;
+                assert(parse_card({name, headless ? "headless" : "headed"}, medium_env));
+                common_card_preset_apply_env(medium_env);
+                assert(std::getenv("GGML_CUDA_DISABLE_GRAPHS") == nullptr);
+                assert(std::string(std::getenv("GGML_CUDA_GRAPH_MAX_ROWS")) == "16");
+                if (name == "16dense") {
+                    assert(std::getenv("LLAMA_LSA_RESIDENT_MIB") == nullptr);
+                    assert(std::getenv("GGML_CUDA_LSA_RESIDENT_STAGE") == nullptr);
+                }
+                for (const auto & key : env_keys) {
+                    unsetenv(key.c_str());
+                }
             }
         }
-        for (const auto & name : {"24dense", "12dense", "10dense", "8dense"}) {
+        for (const auto & name : {"24dense", "16dense", "12dense", "10dense", "8dense"}) {
             common_params dynamic;
             assert(parse_card({"--preset", name, "-m", tiny_model}, dynamic));
             const auto enabled = common_card_preset_apply_env(dynamic);
