@@ -73,6 +73,22 @@ static bool llm_sj_swa_plain_enabled() {
     return on;
 }
 
+// SJSWAPLAIN4: the plain node is limited to q8_0 SWA staging. With tq6_0 staging (fused write rotation) the plain arm
+// measured 0.000362 mean KLD worse than the stream arm vs an f16-KV reference (Gemma 4 31B, b512; q8_0 bit-identical),
+// over the 0.0001 lossless bar, so tq6_0 keeps the SJ stream kernel. One log line per process when it stays off.
+static bool llm_sj_swa_plain_type_ok(ggml_type tk, ggml_type tv) {
+    if (tk == GGML_TYPE_Q8_0 && tv == GGML_TYPE_Q8_0) {
+        return true;
+    }
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        LLAMA_LOG_INFO("%s: SJSWAPLAIN off: SWA staging %s/%s is not q8_0/q8_0 (plain node is q8_0-only); "
+                "the sliding-window layers keep the SJ stream kernel\n", __func__, ggml_type_name(tk), ggml_type_name(tv));
+    }
+    return false;
+}
+
 // SJSWAPLAIN: the first n rows of an SJ sink + ring K/V view [head, n_head_kv, n_rows, ns] (identity slot mapping)
 static ggml_tensor * llm_sj_swa_plain_rows(ggml_context * ctx, ggml_tensor * t, int64_t n) {
     GGML_ASSERT(n > 0 && n <= t->ne[2]);
@@ -8765,7 +8781,8 @@ ggml_tensor * llm_graph_context::build_attn(
     const bool sj_swa_plain = is_sj_kvarn && sj_wush == nullptr && mctx_cur->is_sj_kvarn_swa() &&
         mctx_cur->get_sj_kvarn().body_type != GGML_TYPE_TURBO4_0 && inp->sj_kvarn_n_kv_streams.size() <= 1 &&
         inp->lsa_cell_pos == nullptr && inp->lsa_streams.empty() && inp->lsa_kq_mask == nullptr &&
-        !cparams.training && cparams.flash_attn && kq_b == nullptr && llm_sj_swa_plain_enabled();
+        !cparams.training && cparams.flash_attn && kq_b == nullptr && llm_sj_swa_plain_enabled() &&
+        llm_sj_swa_plain_type_ok(mctx_cur->type_k(), mctx_cur->type_v());
     const bool sj_kvarn_fused_rot = is_sj_kvarn && !sj_swa_plain && sj_wush == nullptr &&
         mctx_cur->get_sj_kvarn().body_type != GGML_TYPE_TURBO4_0 && ggml_sj_kvarn_fused_rot_enabled();
     if (is_sj_kvarn) {
@@ -9425,7 +9442,8 @@ static ggml_tensor * build_attn_iswa_impl(
         GGML_ASSERT(desc != nullptr && (q_cur->ne[0] == 256 || q_cur->ne[0] == 512));
         // SJSWAPLAIN: the sliding-window half reads the main SWA rows as a plain FA node too (same rule as the main model)
         const bool swa_plain = is_swa && sj_src->is_sj_kvarn_swa() && sj_src->get_sj_kvarn().body_type != GGML_TYPE_TURBO4_0 &&
-                kq_mask && kq_mask->type == GGML_TYPE_F16 && gctx.cparams.flash_attn && llm_sj_swa_plain_enabled();
+                kq_mask && kq_mask->type == GGML_TYPE_F16 && gctx.cparams.flash_attn && llm_sj_swa_plain_enabled() &&
+                llm_sj_swa_plain_type_ok(sj_src->type_k(), sj_src->type_v());
         const bool fused_rot = !swa_plain && sj_src->get_sj_kvarn().body_type != GGML_TYPE_TURBO4_0 &&
                 ggml_sj_kvarn_fused_rot_enabled();
         if (!fused_rot) {
