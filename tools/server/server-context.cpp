@@ -3489,6 +3489,7 @@ private:
 
         // Drop the old RAM tier before the wake-up snapshot and size it afresh.
         prompt_cache.reset();
+        const uint64_t unpinned_host = llama_model_moe_unpinned_size(model_tgt);
         int32_t cache_ram_mib = params_base.cache_ram_mib;
         if (cache_ram_mib != 0) {
             // Snapshot after the target/draft contexts, speculative state and batch
@@ -3500,7 +3501,6 @@ private:
             // expert pages and send decode back to disk. Explicit --cache-ram N is left as asked.
             // The 11 GiB headroom branch below must keep firing when unpinned_host > 0: with avail_host cut to 0 the
             // non-fit auto tier skips its half-of-available clamp, and that branch is what brings it to 0.
-            const uint64_t unpinned_host = llama_model_moe_unpinned_size(model_tgt);
             std::string unpinned_why;
             if (unpinned_host > 0 && cache_ram_mib == COMMON_CACHE_RAM_AUTO) {
                 avail_host -= std::min(avail_host, unpinned_host);
@@ -3531,6 +3531,16 @@ private:
         // it when RAM fit disables this optional cache.
         server_prompt_cache::configure(prompt_cache, cache_ram_mib, n_ctx,
                 params_base.fit_params && params_base.cache_ram_mib == COMMON_CACHE_RAM_AUTO);
+        if (prompt_cache && prompt_cache->fit_ram && unpinned_host > 0) {
+            // Keep the runtime 5 GiB floor consistent with startup: do not count unpinned expert file pages as free.
+            prompt_cache->available_ram = [unpinned_host]() -> uint64_t {
+                uint64_t total = 0, available = 0;
+                if (!common_host_memory(total, available)) {
+                    return 0;
+                }
+                return available > unpinned_host ? available - unpinned_host : 0;
+            };
+        }
         std::string disk_cache_key, eval_cache_key;
         bool disk_cache_enabled = params_base.cache_disk && params_base.cache_disk_mib != 0;
         if (prompt_cache && disk_cache_enabled) {
