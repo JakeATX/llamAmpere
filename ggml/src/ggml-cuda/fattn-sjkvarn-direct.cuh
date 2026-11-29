@@ -929,7 +929,7 @@ inline bool ggml_cuda_flash_attn_ext_sj_kvarn_direct_supported_impl(const ggml_t
             return false;
         }
     }
-    if (sinks != nullptr || mask == nullptr || Q->ne[1] < 1 || Q->ne[1] > 8 || Q->ne[3] != 1) {
+    if (Q->ne[0] != 256 || sinks != nullptr || mask == nullptr || Q->ne[1] < 1 || Q->ne[1] > 8 || Q->ne[3] != 1) {
         return false;
     }
     if (ggml_get_op_params_i32(dst, 7) == GGML_TYPE_I16) { // trellis body: tile-loader path only for now

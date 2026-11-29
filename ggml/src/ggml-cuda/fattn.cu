@@ -1,3 +1,4 @@
+#include "fattn-sjkvarn-prefill512.cuh"
 #include "common.cuh"
 #include "fattn-common.cuh"
 #include "fattn-mma-f16.cuh"
@@ -4722,7 +4723,8 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
     const size_t size_bounded = bounded.offset + bounded.reserve;
     // SJ-KVaRN 4/4 prefill expand (fattn-sjkvarn-prefill.cu): its f16 K/V scratch lives behind dst in the compute buffer
     // (0 when the expand does not apply); the bounded plan above never applies to SJ-KVaRN ops.
-    const size_t size_sj_kvarn   = dst->src[6] != nullptr ? ggml_cuda_flash_attn_ext_sj_kvarn_prefill_alloc_size(device, dst) : 0;
+    const size_t size_sj_kvarn   = dst->src[6] != nullptr ? std::max(ggml_cuda_flash_attn_ext_sj_kvarn_prefill_alloc_size(device, dst),
+                                   ggml_cuda_flash_attn_ext_sj_pf512_alloc_size(device, dst)) : 0; // [SJPF512] D 512 expand
     const size_t size         = std::max(size_sj_kvarn, fused && ggml_cuda_fattn_alloc_route() ? size_fused :
                                 bounded.heads > 0 ? size_bounded : size_generic);
 
@@ -5234,6 +5236,13 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         }
         if (ggml_cuda_fattn_sj_kvarn_q5g6_set() && !ggml_cuda_flash_attn_ext_sj_kvarn_direct_supported(dst)) {
             ggml_cuda_fattn_sj_kvarn_q5g6_refuse(dst, "the 4/4 tile loader");
+        }
+        if (dst->src[0]->ne[0] == 512) {
+            if (ggml_cuda_flash_attn_ext_sj_pf512(ctx, dst)) {
+                return; // [SJPF512] LLAMA_SJ_PF512=1: expand once per ubatch, then the plain f16 D 512 route
+            }
+            ggml_cuda_flash_attn_ext_mma_sj_kvarn_switch_ncols2<512, 512>(ctx, dst);
+            return;
         }
         // fork: compact only the main model's sparse scalar4/4 verify rows; default dispatch stays unchanged.
         if (ggml_cuda_flash_attn_ext_sj_kvarn_compact(ctx, dst, ggml_cuda_flash_attn_ext_mma_sj_kvarn_switch_ncols2<256, 256>)) {

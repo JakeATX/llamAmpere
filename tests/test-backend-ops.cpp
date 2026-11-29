@@ -17656,6 +17656,7 @@ struct test_flash_attn_ext_sj_kvarn : public test_case {
 
     std::string vars() override {
         std::string result = VARS_TO_STR9(n_q, nh, hkv, n_groups, n_ring, row_mask, attn_options, staging_type, S) + ",f16_sink=" + std::to_string(f16_sink) + ",body_type=" + ggml_type_name(body_type);
+        if (D != 256) { result += ",D=" + std::to_string(D); }
         if (bits_k != 4 || bits_v != 4) {
             result += ",bits_k=" + std::to_string(bits_k) + ",bits_v=" + std::to_string(bits_v);
         }
@@ -25507,6 +25508,22 @@ static void add_ubstep_cases(std::vector<std::unique_ptr<test_case>> & tc) {
 static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     std::vector<std::unique_ptr<test_case>> test_cases;
 
+    // [SJPF512] GGML_TEST_SJPF512=1 limits the eval list to D 512 SJ-KVaRN 4/4 prefill cases (Gemma 4 global shape, GQA 8);
+    // run with LLAMA_SJ_PF512 unset (mma_sj_kvarn<512>) and =1 (expand once + plain f16 route), and GGML_SJ_PF512_MIB=1
+    // (one KV head per group: grouped output + scatter)
+    if (getenv("GGML_TEST_SJPF512") != nullptr) {
+        for (int64_t n_q : {128, 384}) {
+            test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(n_q, 32, 4, 6, 640, false, false, GGML_TYPE_Q8_0, 128, false,
+                GGML_TYPE_F32, 4, 4, 0, 0, 0, 0, 0, 128, 512));
+            test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(n_q, 32, 4, 6, 640, false, false, GGML_TYPE_TQ6_0, 128, true,
+                GGML_TYPE_F32, 4, 4, 0, 0, 0, 0, 0, 128, 512));
+        }
+        // [review r1] attn options (sinks + softcap) on the expanded node and the grouped sink slicing
+        test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(384, 32, 4, 6, 640, false, true, GGML_TYPE_Q8_0, 128, false,
+            GGML_TYPE_F32, 4, 4, 0, 0, 0, 0, 0, 128, 512));
+        return test_cases;
+    }
+
     // fork AIPFAST-PLE: GGML_TEST_GET_ROWS_SORT_CASES=1 limits the eval list to the sorted row-gather fixture
     // (run with GGML_CPU_GET_ROWS_SORT unset and =1, GGML_TEST_GET_ROWS_SORT_DUMP=<dir>, then compare the dumps).
     if (getenv("GGML_TEST_GET_ROWS_SORT_CASES")) {
@@ -30752,6 +30769,37 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(5, 24, 4, 255, 128, true, false, GGML_TYPE_TQ6_0, 128, true, GGML_TYPE_I16, 4, 4));
     test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(64, 24, 4, 3, 301, true, true, GGML_TYPE_F16, 128, false, GGML_TYPE_I16, 4, 4));
     test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(4, 24, 4, 3, 1024, true, false, GGML_TYPE_Q8_0, 256, false, GGML_TYPE_I16, 4, 4));
+    // fork: wide scalar records: all GQA dispatch classes, rotation modes and prompt tiles.
+    for (ggml_type staging : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_TQ6_0}) {
+        // More than 128 K/V tiles must reuse each wide CTA's scratch and metadata.
+        test_cases.emplace_back(new test_sj_kvarn_seal(512, 128, 2, 33, 4, 4, 16, true, staging));
+        test_cases.emplace_back(new test_sj_kvarn_seal_dyn(512, 128, 4, 128, 20*128,
+            128 + 5*128, 128 + 6*128, 40, 40, 4, 4, 16, staging, GGML_TYPE_F32, true));
+        for (int groups : {0, 17}) {
+            test_cases.emplace_back(new test_sj_kvarn_seal_dyn(512, 128, 4, 128, 20*128,
+                128 + 5*128, 128 + (5 + groups)*128, 40, 40, 4, 4, 16, staging, GGML_TYPE_F32, true));
+        }
+        for (bool strided : {false, true}) {
+            test_cases.emplace_back(new test_sj_kvarn_seal(512, 128, 4, 2, 4, 4, 16, strided, staging));
+        }
+        for (bool paged : {false, true}) {
+            test_cases.emplace_back(new test_sj_kvarn_seal_dyn(512, 128, 4, 128, 384,
+                128 + 5*128, 128 + 7*128, 9, 3, 4, 4, 16, staging, GGML_TYPE_F32, paged));
+            test_cases.emplace_back(new test_sj_kvarn_seal_dyn(512, 128, 4, 128, 384,
+                128 + 5*128, 128 + 5*128, 9, 3, 4, 4, 16, staging, GGML_TYPE_F32, paged));
+        }
+        for (int64_t gqa : {1, 2, 4, 8}) {
+            for (int64_t n_q : {1, 2, 4, 5, 8, 129}) {
+                for (int rot : {0, 1, 2}) {
+                    test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(n_q, gqa*4, 4, 3, 301,
+                        true, false, staging, 128, staging == GGML_TYPE_TQ6_0, GGML_TYPE_F32,
+                        4, 4, rot, 0, 0, 0, 0, 128, 512));
+                }
+            }
+        }
+        test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(8, 32, 4, 3, 301,
+            true, true, staging, 128, false, GGML_TYPE_F32, 4, 4, 1, 0, 0, 0, 0, 128, 512));
+    }
     // [#139] fused Q/output rotation: rot=1 vs the CPU reference, rot=2 bit-exact vs the separate WHT nodes on the same
     // backend. 4/4 scalar (stream decode widths 1-8, combine across blocks, prefill fallback), trellis 3/3 and 3/2
     // (low-bit tile kernel, stream-k fixups), scalar low-bit widths, f16 / q8_0 / tq6_0 staging, f16 sink.
@@ -32083,6 +32131,19 @@ static void add_inkdense_cases(std::vector<std::unique_ptr<test_case>> & tc) {
 
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+    // [SJPF512] GGML_TEST_SJPF512_PERF=1: Gemma 4 31B global-layer prefill attention (32 q heads, 4 KV heads, ub 4096, ~32K KV)
+    // at D 512 and D 256 (control: the expand-once route), SJ-KVaRN 4/4 (q8_0 staging) vs plain q8_0 and f16 KV.
+    if (getenv("GGML_TEST_SJPF512_PERF") != nullptr) {
+        for (int64_t d : {256, 512}) {
+            // sink 128 + 224 records x 128 + ring 4096 = 32,896 KV positions, the last 4096 are the ubatch
+            test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(4096, 32, 4, 224, 4096, false, false, GGML_TYPE_Q8_0, 128, false,
+                GGML_TYPE_F32, 4, 4, 0, 0, 0, 0, 0, 128, d));
+            for (ggml_type t : {GGML_TYPE_Q8_0, GGML_TYPE_F16}) {
+                test_cases.emplace_back(new test_flash_attn_ext(d, d, 4, {8, 1}, 32768, 4096, true, false, 0.0f, 0.0f, GGML_PREC_F32, t, t));
+            }
+        }
+        return test_cases;
+    }
     // INK_Q8_0_MOE: GGML_TEST_INK_Q8_0_MOE=1 with -o INK_Q8_0_MOE (perf mode = 12 timing cases, test mode = 18 correctness cases)
     if (getenv("GGML_TEST_INK_Q8_0_MOE") != nullptr) {
         add_ink_q8_0_moe_cases(test_cases, true);

@@ -811,9 +811,11 @@ struct common_params {
     uint32_t sj_kvarn_bits_v = 0;
     uint32_t sj_kvarn_tail   = 4096;
     uint32_t sj_kvarn_sink   = 128;
-    ggml_type sj_kvarn_staging_type = GGML_TYPE_TQ6_0; // intermediate tail precision; f16 is opt-in only
+    ggml_type sj_kvarn_staging_type = GGML_TYPE_TQ6_0; // intermediate tail precision; f16 is opt-in only; Gemma 4 defaults to q8_0 (common_init_result)
     ggml_type sj_kvarn_sink_type = GGML_TYPE_F16;      // separate F16 sink (TQ6 staging); q8_0 staging inherits
     bool      sj_kvarn_sink_type_set = false;          // --sjkvarn-sink-type given explicitly
+    bool      sj_kvarn_staging_type_set = false;       // --sjkvarn-staging-type (or --tiered-tq) given explicitly
+    bool      sj_kvarn_tail_from_preset = false;       // staging/sink type came from a card preset (not explicit; Gemma default wins)
     ggml_type sj_kvarn_body_type = GGML_TYPE_F32; // F32 sentinel selects scalar SJ-KVaRN records; I16 = trellis body; COUNT = auto (see llama.h)
     uint32_t sj_kvarn_tail_max = 8192;   // adaptive tail by default; 0 = fixed tail
     bool     sj_kvarn_tail_max_set = false; // --sjkvarn-tail-max given explicitly
@@ -1293,6 +1295,10 @@ private:
 using common_init_result_ptr = std::unique_ptr<common_init_result>;
 
 common_init_result_ptr common_init_from_params(common_params & params, bool model_only = false);
+
+// SJTAIL: Gemma 4 SJ-KVaRN tail default (q8_0, sink inherits); every path that turns common_params into a context calls it
+bool common_sjkvarn_gemma_q8tail(const std::string & model_path); // arch gemma4 and LLAMA_SJKVARN_GEMMA_Q8TAIL not 0/false/off
+void common_sjkvarn_tail_default_apply(common_params & params);
 
 struct llama_model_params   common_model_params_to_llama  (      common_params & params);
 struct llama_context_params common_context_params_to_llama(const common_params & params);

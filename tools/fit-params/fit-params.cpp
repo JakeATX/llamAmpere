@@ -30,6 +30,7 @@ int llama_fit_params(int argc, char ** argv) {
     // fork DEFSYNC: the arch defaults table's env values before the fit (they change the graph: LLAMA_INKFA_RELF, ...),
     // so the fit here matches the fit inside common_init
     common_arch_defaults_apply(params);
+    common_sjkvarn_tail_default_apply(params); // SJTAIL: Gemma 4 q8_0 tail, as common_init_result
 
     auto mparams = common_model_params_to_llama(params);
     auto cparams = common_context_params_to_llama(params);

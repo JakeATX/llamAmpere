@@ -511,6 +511,8 @@ public:
 
     bool can_reuse(const llm_graph_params & params) override;
 
+    bool can_reuse_impl(const llm_graph_params & params);
+
     ggml_tensor * get_k_idxs() const { return self_k_idxs; }
     ggml_tensor * get_v_idxs() const { return self_v_idxs; }
 
@@ -759,6 +761,12 @@ public:
     void set_input(const llama_ubatch * ubatch) override;
 
     bool can_reuse(const llm_graph_params & params) override;
+
+    // SJ-KVaRN on both halves: per-half inputs (shared: model graphs copy this input, e.g. Gemma 4)
+    std::shared_ptr<llm_graph_input_attn_kv> sj_base;
+    std::shared_ptr<llm_graph_input_attn_kv> sj_swa;
+    // SJMTP: a shared-cell drafter over an SJ-KVaRN main cache: the main cache's descriptor per half [base, swa] and tier
+    ggml_tensor * sj_src_desc[2][2] = {};
 
     ggml_tensor * get_k_idxs()         const { return self_k_idxs; }
     ggml_tensor * get_v_idxs()         const { return self_v_idxs; }
@@ -1686,6 +1694,7 @@ struct llm_graph_context {
         ggml_tensor * wush_ao = nullptr; // EXPERIMENTAL WUSH-KV: output transform replacing the inverse Hadamard
         bool inksj = false; // INKKV: Inkling pair-packed heads (ggml-inksj.h marker on the node)
         bool kunrot = false; // INKKV candidate A: K un-rotated in the cache, the node keeps Q un-rotated (ggml-inksj.h)
+        bool swa_plain = false; // SJSWAPLAIN: body == nullptr, a plain FA node in the rotated basis; un-rotate its output
     } sj_kvarn_pending;
     // QSA prompt (LLAMA_QSA_DIRECT_LISTS): final selected-cell rows [n_sel, n_tokens] for the next flash attention node's
     // src[8], so the CUDA sparse path builds its per-tile cell lists from them instead of scanning the n_kv-wide mask

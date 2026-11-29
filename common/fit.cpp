@@ -800,6 +800,7 @@ std::vector<common_memory_breakdown_row> common_fit_measure(
 }
 
 common_memory_reports common_measure_memory(common_params & params) {
+    common_sjkvarn_tail_default_apply(params); // SJTAIL: router memory probe sees the Gemma q8_0 tail too
     const ggml_log_level log_level = params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR;
     const std::vector<std::string> paths_model = params.model.get_paths();
 

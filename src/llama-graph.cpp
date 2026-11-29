@@ -61,6 +61,40 @@
 // large SwiGLU outliers. Apply per-column L2 rescale only when a Metal
 // backend is actually scheduled.
 //
+// SJSWAPLAIN (default ON, kill switch LLAMA_SJ_SWA_PLAIN=0): an SJ-KVaRN sliding-window layer holds plain q8_0 rows
+// in the 256-pt Hadamard basis with identity slots and no sealed body, so its attention is a plain FA node over the
+// first n_kv rows (the mask width) with Q rotated before it and the output un-rotated after it (V is rotated too);
+// that node takes the ordinary dead-tile-skipping FA kernels instead of the SJ stream kernel, which walks every slot.
+static bool llm_sj_swa_plain_enabled() {
+    static const bool on = [] {
+        const char * e = std::getenv("LLAMA_SJ_SWA_PLAIN");
+        return !(e && e[0] == '0' && e[1] == '\0');
+    }();
+    return on;
+}
+
+// SJSWAPLAIN4: the plain node is limited to q8_0 SWA staging. With tq6_0 staging (fused write rotation) the plain arm
+// measured 0.000362 mean KLD worse than the stream arm vs an f16-KV reference (Gemma 4 31B, b512; q8_0 bit-identical),
+// over the 0.0001 lossless bar, so tq6_0 keeps the SJ stream kernel. One log line per process when it stays off.
+static bool llm_sj_swa_plain_type_ok(ggml_type tk, ggml_type tv) {
+    if (tk == GGML_TYPE_Q8_0 && tv == GGML_TYPE_Q8_0) {
+        return true;
+    }
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        LLAMA_LOG_INFO("%s: SJSWAPLAIN off: SWA staging %s/%s is not q8_0/q8_0 (plain node is q8_0-only); "
+                "the sliding-window layers keep the SJ stream kernel\n", __func__, ggml_type_name(tk), ggml_type_name(tv));
+    }
+    return false;
+}
+
+// SJSWAPLAIN: the first n rows of an SJ sink + ring K/V view [head, n_head_kv, n_rows, ns] (identity slot mapping)
+static ggml_tensor * llm_sj_swa_plain_rows(ggml_context * ctx, ggml_tensor * t, int64_t n) {
+    GGML_ASSERT(n > 0 && n <= t->ne[2]);
+    return ggml_view_4d(ctx, t, t->ne[0], t->ne[1], n, t->ne[3], t->nb[1], t->nb[2], t->nb[3], 0);
+}
+
 // A/B override: LLAMA_MOE_F16_ACT_GUARD=0|1
 static bool llm_sched_needs_moe_f16_act_guard(ggml_backend_sched_t sched) {
     if (const char * env = std::getenv("LLAMA_MOE_F16_ACT_GUARD")) {
@@ -1267,10 +1301,12 @@ static bool lsa_graph_reusable(const llm_graph_input_attn_kv & inp, const llama_
 }
 
 bool llm_graph_input_attn_kv::can_reuse(const llm_graph_params & params) {
-    const auto * mctx = static_cast<const llama_kv_cache_context *>(params.mctx);
+    mctx = static_cast<const llama_kv_cache_context *>(params.mctx);
 
-    this->mctx = mctx;
+    return can_reuse_impl(params);
+}
 
+bool llm_graph_input_attn_kv::can_reuse_impl(const llm_graph_params & params) {
     bool res = true;
 
     res &= self_k_idxs->ne[0] == params.ubatch.n_tokens;
@@ -1399,6 +1435,12 @@ bool llm_graph_input_attn_k_dsa_iswa::can_reuse(const llm_graph_params & params)
 }
 
 void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
+    if (sj_base) {
+        sj_base->set_input(ubatch);
+        sj_swa->set_input(ubatch);
+        return;
+    }
+
     // base tensors may not be allocated if there are no non-SWA attention layers
     if (self_k_idxs && self_k_idxs->buffer) {
         mctx->get_base()->set_input_k_idxs(self_k_idxs, ubatch);
@@ -1433,12 +1475,29 @@ void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
     if (self_sj_kvarn_desc && self_sj_kvarn_desc->buffer) {
         mctx->get_base()->set_input_sj_kvarn_desc(self_sj_kvarn_desc, ubatch, 0);
     }
+
+    for (int h = 0; h < 2; ++h) {
+        for (int tier = 0; tier < 2; ++tier) {
+            ggml_tensor * d = sj_src_desc[h][tier];
+            if (d && d->buffer) {
+                (h ? mctx->get_swa() : mctx->get_base())->set_input_sj_src_desc(d, ubatch, tier);
+            }
+        }
+    }
 }
 
 bool llm_graph_input_attn_kv_iswa::can_reuse(const llm_graph_params & params) {
     const auto * mctx = static_cast<const llama_kv_cache_iswa_context *>(params.mctx);
 
     this->mctx = mctx;
+
+    if (sj_base) {
+        sj_base->mctx = mctx->get_base();
+        sj_swa->mctx = mctx->get_swa();
+        bool res = sj_base->can_reuse_impl(params);
+        res &= sj_swa->can_reuse_impl(params);
+        return res;
+    }
 
     bool res = true;
 
@@ -5155,6 +5214,9 @@ ggml_tensor * llm_graph_context::build_attn_mha(
 
         // SJ-KVaRN: attach the sealed record pool + region descriptor; Q/K/V are Hadamard-rotated, so un-rotate the output
         const bool is_sj_kvarn_attn = sj_kvarn_pending.body != nullptr;
+        // SJSWAPLAIN: kept past the clear below so the TurboQuant inverse further down skips this node (with tq6_0
+        // staging V is a tq6_0 view in the SJ 256-pt basis; the output is un-rotated exactly once, right here)
+        const bool sj_swa_plain_attn = !is_sj_kvarn_attn && sj_kvarn_pending.swa_plain;
         if (is_sj_kvarn_attn) {
             // the attended position count: the mask width, or n_kv for the packed mask (op_params[0] of the input;
             // a row view's op_params hold its offset, so read the source tensor's)
@@ -5201,6 +5263,11 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                 if (!ggml_is_contiguous(cur)) { cur = ggml_cont(ctx0, cur); }
                 cur = ggml_turbo_wht(ctx0, cur, 1, group, nullptr);
             }
+        } else if (sj_swa_plain_attn) {
+            // SJSWAPLAIN: a plain FA node over rotated q8_0 rows; V is rotated, so un-rotate the output
+            sj_kvarn_pending = {};
+            if (!ggml_is_contiguous(cur)) { cur = ggml_cont(ctx0, cur); }
+            cur = ggml_turbo_wht(ctx0, cur, 1, 256, nullptr);
         }
 
         if (lsa_fa_sel != nullptr && kq_mask == lsa_fa_m3) {
@@ -5236,7 +5303,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         // TurboQuant: inverse WHT on FA output when V values are WHT-rotated.
         // For MLA, V is a view of K with different ne[0] (e.g. V=512, K=576).
         // Group size must come from K (which determines the WHT rotation), not V.
-        if (!is_sj_kvarn_attn && (v->type == GGML_TYPE_TURBO3_0 || v->type == GGML_TYPE_TURBO4_0 || v->type == GGML_TYPE_TURBO2_0 || v->type == GGML_TYPE_TQ6_0 || v->type == GGML_TYPE_TQ5_0)) {
+        if (!is_sj_kvarn_attn && !sj_swa_plain_attn && (v->type == GGML_TYPE_TURBO3_0 || v->type == GGML_TYPE_TURBO4_0 || v->type == GGML_TYPE_TURBO2_0 || v->type == GGML_TYPE_TQ6_0 || v->type == GGML_TYPE_TQ5_0)) {
             const bool k_is_turbo = (k->type == GGML_TYPE_TURBO3_0 || k->type == GGML_TYPE_TURBO4_0 || k->type == GGML_TYPE_TURBO2_0 || k->type == GGML_TYPE_TQ6_0 || k->type == GGML_TYPE_TQ5_0);
             const ggml_tensor * group_src = k_is_turbo ? k : v;
             const int turbo_group = (group_src->ne[0] % 128 == 0) ? 128 : 64;
@@ -5439,18 +5506,19 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
     const llama_hparams & hparams,
     const llama_cparams & cparams,
     const llama_kv_cache_context * mctx_cur,
-    bool is_reserve) {
+    bool is_reserve,
+    bool is_iswa = false) {
 
     auto inp = std::make_unique<llm_graph_input_attn_kv>(hparams, cparams, mctx_cur);
     inp->tree1seq_live = mctx_cur->tree1seq_live(&ubatch);
 
     {
-        GGML_ASSERT(hparams.swa_type == LLAMA_SWA_TYPE_NONE && "Use llama_kv_cache_iswa for SWA");
+        GGML_ASSERT((is_iswa || hparams.swa_type == LLAMA_SWA_TYPE_NONE) && "Use llama_kv_cache_iswa for SWA");
 
         inp->self_k_idxs = mctx_cur->build_input_k_idxs(ctx0, ubatch);
         inp->self_v_idxs = mctx_cur->build_input_v_idxs(ctx0, ubatch);
 
-        inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, mctx_cur, ubatch, cparams, /*allow_packed=*/true);
+        inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, mctx_cur, ubatch, cparams, /*allow_packed=*/!is_iswa);
     }
 
     inp->self_k_rot = mctx_cur->get_k_rot();
@@ -5655,7 +5723,8 @@ void llm_graph_context::build_attn_store(
 
     if (inp->self_sj_kvarn_desc != nullptr) {
         GGML_ASSERT(!mctx_cur->sj_kvarn_kunrot() && "LLAMA_INKKV_KUNROT: Inkling pair path only");
-        GGML_ASSERT(k_cur->ne[0] == 256 && v_cur->ne[0] == 256);
+        GGML_ASSERT((k_cur->ne[0] == 256 || k_cur->ne[0] == 512) &&
+                v_cur->ne[0] == k_cur->ne[0]);
         if (!ggml_is_contiguous(k_cur)) { k_cur = ggml_cont(ctx0, k_cur); }
         if (!ggml_is_contiguous(v_cur)) { v_cur = ggml_cont(ctx0, v_cur); }
         const int group = mctx_cur->get_sj_kvarn().body_type == GGML_TYPE_TURBO4_0 ? 128 : 256;
@@ -5697,7 +5766,8 @@ bool llm_graph_context::build_attn_sj_kvarn_rot(
     const auto * sj_wush = mctx_cur->get_sj_wush(il); // EXPERIMENTAL WUSH-KV layer
     const bool fused_rot = sj_wush == nullptr && mctx_cur->get_sj_kvarn().body_type != GGML_TYPE_TURBO4_0 &&
         ggml_sj_kvarn_fused_rot_enabled();
-    GGML_ASSERT(q_cur->ne[0] == 256 && k_cur->ne[0] == 256 && v_cur->ne[0] == 256);
+    GGML_ASSERT((q_cur->ne[0] == 256 || q_cur->ne[0] == 512) &&
+            k_cur->ne[0] == q_cur->ne[0] && v_cur->ne[0] == q_cur->ne[0]);
     if (!fused_rot && !ggml_is_contiguous(q_cur)) { q_cur = ggml_cont(ctx0, q_cur); }
     if (!ggml_is_contiguous(k_cur)) { k_cur = ggml_cont(ctx0, k_cur); }
     if (!ggml_is_contiguous(v_cur)) { v_cur = ggml_cont(ctx0, v_cur); }
@@ -8709,11 +8779,18 @@ ggml_tensor * llm_graph_context::build_attn(
     // involution, so the same op serves both directions.
     // With the fused rotation (plain-256 bodies only) the FA node rotates Q and un-rotates its output itself.
     const auto * sj_wush = is_sj_kvarn ? mctx_cur->get_sj_wush(il) : nullptr; // EXPERIMENTAL WUSH-KV layer
-    const bool sj_kvarn_fused_rot = is_sj_kvarn && sj_wush == nullptr && mctx_cur->get_sj_kvarn().body_type != GGML_TYPE_TURBO4_0 &&
-        ggml_sj_kvarn_fused_rot_enabled();
+    // SJSWAPLAIN: a sliding-window SJ layer (one stream, no LSA side inputs) attends as a plain FA node (see top)
+    const bool sj_swa_plain = is_sj_kvarn && sj_wush == nullptr && mctx_cur->is_sj_kvarn_swa() &&
+        mctx_cur->get_sj_kvarn().body_type != GGML_TYPE_TURBO4_0 && inp->sj_kvarn_n_kv_streams.size() <= 1 &&
+        inp->lsa_cell_pos == nullptr && inp->lsa_streams.empty() && inp->lsa_kq_mask == nullptr &&
+        !cparams.training && cparams.flash_attn && kq_b == nullptr && llm_sj_swa_plain_enabled() &&
+        llm_sj_swa_plain_type_ok(mctx_cur->type_k(), mctx_cur->type_v());
+    const bool sj_kvarn_fused_rot = is_sj_kvarn && !sj_swa_plain && sj_wush == nullptr &&
+        mctx_cur->get_sj_kvarn().body_type != GGML_TYPE_TURBO4_0 && ggml_sj_kvarn_fused_rot_enabled();
     if (is_sj_kvarn) {
         GGML_ASSERT(!mctx_cur->sj_kvarn_kunrot() && "LLAMA_INKKV_KUNROT: Inkling pair path only");
-        GGML_ASSERT(q_cur->ne[0] == 256 && k_cur->ne[0] == 256 && v_cur->ne[0] == 256);
+        GGML_ASSERT((q_cur->ne[0] == 256 || q_cur->ne[0] == 512) &&
+                k_cur->ne[0] == q_cur->ne[0] && v_cur->ne[0] == q_cur->ne[0]);
         if (!sj_kvarn_fused_rot && !ggml_is_contiguous(q_cur)) { q_cur = ggml_cont(ctx0, q_cur); }
         if (!ggml_is_contiguous(k_cur)) { k_cur = ggml_cont(ctx0, k_cur); }
         if (!ggml_is_contiguous(v_cur)) { v_cur = ggml_cont(ctx0, v_cur); }
@@ -8801,6 +8878,22 @@ ggml_tensor * llm_graph_context::build_attn(
 
         k = mctx_cur->get_k(ctx0, il);
         v = mctx_cur->get_v(ctx0, il);
+
+        if (sj_swa_plain) {
+            GGML_ASSERT(k->ne[3] == 1 && inp->self_attn_mask.raw && inp->self_attn_mask.rows == nullptr);
+            const int64_t n_kv = inp->self_attn_mask.raw->type == GGML_TYPE_I32 ?
+                    inp->self_attn_mask.raw->op_params[0] : inp->self_attn_mask.raw->ne[0];
+            const int64_t n_slots = k->ne[2];
+            k = llm_sj_swa_plain_rows(ctx0, k, n_kv);
+            v = llm_sj_swa_plain_rows(ctx0, v, n_kv);
+            sj_kvarn_pending = {};
+            sj_kvarn_pending.swa_plain = true;
+            if (mctx_cur->sj_swa_plain_first_use(0)) {
+                LLAMA_LOG_INFO("%s: SJSWAPLAIN engaged: SJ-KVaRN sliding-window layers attend as plain FA nodes "
+                        "(Q rotated, output un-rotated, n_kv %lld of %lld slots now; LLAMA_SJ_SWA_PLAIN=0 to disable)\n",
+                        __func__, (long long) n_kv, (long long) n_slots);
+            }
+        }
     }
 
     // LLAMA_LSA_MULTI=1 (opt-in): a ubatch over several SJ-KVaRN streams with per-stream LSA input sets runs the
@@ -9338,6 +9431,63 @@ static ggml_tensor * build_attn_iswa_impl(
         return cur;
     }
 
+    // SJMTP: a shared-cell drafter (no K/V of its own) over an SJ-KVaRN main cache reads the main cache as its own
+    // attention does: Q in the 256-pt Hadamard basis, the sink + ring view, the sealed records and the main cache's
+    // descriptor; build_attn_mha un-rotates the output. The drafter's KQ mask covers the same cells (cell == position).
+    if (const auto * sj_src = mctx_cur->get_sj_src()) {
+        GGML_ASSERT(!is_swa_mid && k_cur == nullptr && v_cur == nullptr && kq_b == nullptr && kv_rows == nullptr &&
+                v_mla == nullptr && !k_rot && !v_rot && "SJMTP: read-only shared-cell attention only");
+        GGML_ASSERT(!sj_src->sj_kvarn_kunrot() && !sj_src->has_sj_wush() && "SJMTP: no K-unrotated or WUSH-KV main cache");
+        uint32_t bits_k = 0, bits_v = 0;
+        const int tier = mctx_cur->get_sj_kvarn_layer_tier(il, bits_k, bits_v);
+        ggml_tensor * desc = inp->sj_src_desc[is_swa ? 1 : 0][tier];
+        GGML_ASSERT(desc != nullptr && (q_cur->ne[0] == 256 || q_cur->ne[0] == 512));
+        // SJSWAPLAIN: the sliding-window half reads the main SWA rows as a plain FA node too (same rule as the main model)
+        const bool swa_plain = is_swa && sj_src->is_sj_kvarn_swa() && sj_src->get_sj_kvarn().body_type != GGML_TYPE_TURBO4_0 &&
+                kq_mask && kq_mask->type == GGML_TYPE_F16 && gctx.cparams.flash_attn && llm_sj_swa_plain_enabled() &&
+                llm_sj_swa_plain_type_ok(sj_src->type_k(), sj_src->type_v());
+        const bool fused_rot = !swa_plain && sj_src->get_sj_kvarn().body_type != GGML_TYPE_TURBO4_0 &&
+                ggml_sj_kvarn_fused_rot_enabled();
+        if (!fused_rot) {
+            if (!ggml_is_contiguous(q_cur)) { q_cur = ggml_cont(ctx0, q_cur); }
+            q_cur = ggml_turbo_wht(ctx0, q_cur, 0, sj_src->get_sj_kvarn().body_type == GGML_TYPE_TURBO4_0 ? 128 : 256, nullptr);
+            gctx.cb(q_cur, "q_sj_kvarn_rot", il);
+        }
+        ggml_build_forward_expand(gf, q_cur);
+        gctx.sj_kvarn_pending = {};
+        gctx.sj_kvarn_pending.body      = mctx_cur->get_sj_kvarn_body(il);
+        gctx.sj_kvarn_pending.desc      = desc;
+        gctx.sj_kvarn_pending.bits_k    = (int32_t) bits_k;
+        gctx.sj_kvarn_pending.bits_v    = (int32_t) bits_v;
+        gctx.sj_kvarn_pending.fused_rot = fused_rot;
+        GGML_ASSERT(gctx.sj_kvarn_pending.body != nullptr);
+        ggml_tensor * k_sj = mctx_cur->get_k(ctx0, il);
+        ggml_tensor * v_sj = mctx_cur->get_v(ctx0, il);
+        if (swa_plain) {
+            GGML_ASSERT(k_sj->ne[3] == 1);
+            const int64_t n_slots = k_sj->ne[2];
+            k_sj = llm_sj_swa_plain_rows(ctx0, k_sj, kq_mask->ne[0]);
+            v_sj = llm_sj_swa_plain_rows(ctx0, v_sj, kq_mask->ne[0]);
+            gctx.sj_kvarn_pending = {};
+            gctx.sj_kvarn_pending.swa_plain = true;
+            if (sj_src->sj_swa_plain_first_use(1)) {
+                LLAMA_LOG_INFO("%s: SJSWAPLAIN engaged (drafter): the SJMTP drafter's sliding-window half reads the main "
+                        "SJ-KVaRN SWA rows as plain FA nodes (n_kv %lld of %lld slots now; LLAMA_SJ_SWA_PLAIN=0 to disable)\n",
+                        __func__, (long long) kq_mask->ne[0], (long long) n_slots);
+            }
+        }
+        ggml_tensor * cur = gctx.build_attn_mha(q_cur, k_sj, v_sj,
+                nullptr, kq_mask, nullptr, sinks, nullptr, 0, kq_scale, il);
+        gctx.cb(cur, "kqv_out", il);
+        if (wo) {
+            cur = gctx.build_lora_mm(wo, cur, wo_s);
+        }
+        if (wo_b) {
+            cur = ggml_add(ctx0, cur, wo_b);
+        }
+        return cur;
+    }
+
     build_attn_scale_kv_inputs(ctx0, mctx_cur, q_cur, k_cur, v_cur, il);
 
     // these nodes are added to the graph together so that they are not reordered
@@ -9419,6 +9569,11 @@ ggml_tensor * llm_graph_context::build_attn(
             float     kq_scale,
             int       il) const {
     const bool is_swa = hparams.is_swa(il);
+
+    if (inp->sj_base) {
+        auto * sj_inp = is_swa ? inp->sj_swa.get() : inp->sj_base.get();
+        return build_attn(sj_inp, wo, wo_b, wo_s, q_cur, k_cur, v_cur, kq_b, sinks, v_mla, kq_scale, il);
+    }
 
     const auto & kq_mask = is_swa ? inp->self_attn_mask_swa.raw  : inp->self_attn_mask.raw;
     const auto & kv_rows = is_swa ? inp->self_attn_mask_swa.rows : inp->self_attn_mask.rows;
@@ -9642,6 +9797,15 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
 
     auto inp = std::make_unique<llm_graph_input_attn_kv_iswa>(hparams, cparams, mctx_cur);
 
+    // SJ-KVaRN on both halves (sliding-window SJ caches): each half gets its own full SJ input set. A base-only SJ
+    // cache (INKKV: the Inkling DSpark drafter) keeps the shared iSWA inputs below.
+    if (mctx_cur->get_base()->is_sj_kvarn() && mctx_cur->get_swa()->is_sj_kvarn()) {
+        GGML_ASSERT(mctx_cur->get_swa_mid() == nullptr && "SJ-KVaRN sliding-window caches: no mid sliding tier");
+        inp->sj_base = build_attn_inp_kv_impl(ctx0, ubatch, hparams, cparams, mctx_cur->get_base(), is_reserve, true);
+        inp->sj_swa  = build_attn_inp_kv_impl(ctx0, ubatch, hparams, cparams, mctx_cur->get_swa(),  is_reserve, true);
+        return (llm_graph_input_attn_kv_iswa *) res->add_input(std::move(inp));
+    }
+
     {
         inp->self_k_idxs = mctx_cur->get_base()->build_input_k_idxs(ctx0, ubatch);
         inp->self_v_idxs = mctx_cur->get_base()->build_input_v_idxs(ctx0, ubatch);
@@ -9680,6 +9844,17 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
         GGML_ASSERT(!mctx_cur->get_base()->has_sj_kvarn_edge_tier() && "INKKV: SJ-KVaRN edge tiers are not supported");
         inp->self_sj_kvarn_desc = mctx_cur->get_base()->build_input_sj_kvarn_desc(ctx0, ubatch);
         inp->sj_kvarn_n_kv_streams = mctx_cur->get_base()->get_sj_kvarn_n_kv_streams();
+    }
+
+    // SJMTP: a shared-cell drafter over an SJ-KVaRN main cache gets the main cache's descriptor (see build_attn_iswa_impl)
+    for (int h = 0; h < 2; ++h) {
+        if (const auto * src = (h ? mctx_cur->get_swa() : mctx_cur->get_base())->get_sj_src()) {
+            GGML_ASSERT(cparams.flash_attn && "SJMTP: SJ-KVaRN needs flash attention");
+            inp->sj_src_desc[h][0] = src->build_input_sj_kvarn_desc(ctx0, ubatch);
+            if (src->has_sj_kvarn_edge_tier()) {
+                inp->sj_src_desc[h][1] = src->build_input_sj_kvarn_desc(ctx0, ubatch);
+            }
+        }
     }
 
     return (llm_graph_input_attn_kv_iswa *) res->add_input(std::move(inp));

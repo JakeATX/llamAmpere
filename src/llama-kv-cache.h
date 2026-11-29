@@ -250,6 +250,8 @@ public:
     bool has_kv_stream_targets() const override;
     std::vector<llama_kv_stream_target> get_kv_stream_targets() const override;
 
+    bool sj_kvarn_swa_can_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) const;
+
     // state write/load
 
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
@@ -267,6 +269,9 @@ public:
     // INKKV shared SWA staging: search free cells from cell 0 on every ubatch (first fit), so the used cells of a
     // pool sized for n_seq_max windows stay packed at the front and n_kv follows the cells in use, not the pool
     void set_first_fit(bool on) { first_fit = on; }
+
+    // SJ-KVaRN on both iSWA halves: restoring an empty sequence clears it here as well (llama_kv_cache_iswa)
+    void set_sj_kvarn_empty_restore_clear(bool on) { sj_kvarn_empty_restore_clear = on; }
     ggml_tensor * get_k_storage(int32_t il) const;
     ggml_tensor * get_v_storage(int32_t il) const;
     bool get_v_transposed() const;
@@ -362,7 +367,16 @@ public:
     // SJ-KVaRN region-aware cache (sink + ring rows exact fp16, body sealed into low-bit records)
     //
     bool is_sj_kvarn() const { return sj_kvarn.enabled(); }
+    // SJMTP: a shared-cell cache (Gemma 4 assistant drafter) over an SJ-KVaRN cache: the source cache, else null
+    const llama_kv_cache * get_sj_src() const { return other && other->is_sj_kvarn() ? other : nullptr; }
     const llama_sj_kvarn_config & get_sj_kvarn() const { return sj_kvarn; }
+    // SJSWAPLAIN: the bounded SJ-KVaRN sliding-window cache (identity slots, plain rotated rows, no sealed body)
+    bool is_sj_kvarn_swa() const { return sj_kvarn.enabled() && sj_kvarn_swa; }
+    // SJSWAPLAIN: true on the first call per cache (the per-context "engaged" log line, printed after --fit)
+    // (which: 0 = this model's own graph, 1 = an SJMTP drafter graph reading these rows)
+    bool sj_swa_plain_first_use(int which) const {
+        const bool f = !sj_swa_plain_logged[which]; sj_swa_plain_logged[which] = true; return f;
+    }
     // SJ-KVaRN fused write rotation (#139): cpy_k/cpy_v rotate K/V inside the TQ6_0 cache write
     bool sj_kvarn_fused_rot() const { return sj_kvarn_fused_rot_on; }
     // INKKV candidate A (LLAMA_INKKV_KUNROT): K stored un-rotated, V rotated; the FA node keeps Q un-rotated
@@ -378,6 +392,7 @@ public:
         auto it = sj_wush.find(il);
         return it == sj_wush.end() ? nullptr : &it->second;
     }
+    bool has_sj_wush() const { return !sj_wush.empty(); }
     int  sj_kvarn_rot_group() const { return sj_kvarn.body_type == GGML_TYPE_TURBO4_0 ? 128 : 256; }
     ggml_tensor * get_sj_kvarn_body(int32_t il) const;
     bool maintain_sj_kvarn(llama_context * lctx);
@@ -647,6 +662,10 @@ private:
     uint64_t sj_wush_hash = 0;                 // FNV-1a 64 of the transform file (0 = off)
     size_t   sj_kvarn_rec_bytes[2]  = {0, 0}; // per tier (0 interior, 1 edge)
     uint32_t sj_kvarn_n_layers_edge = 0;      // cache layers on tier 1 (first + last edge_layers)
+    bool sj_kvarn_swa = false; // bounded, unsealed staging slots with the ordinary SWA mask
+    mutable bool sj_swa_plain_logged[2] = {false, false}; // SJSWAPLAIN, see sj_swa_plain_first_use()
+    bool sj_kvarn_empty_restore_clear = false; // see set_sj_kvarn_empty_restore_clear
+
     // [NOSEAL] investigation switch LLAMA_SJKVARN_NOSEAL=<model layers>: those layers never seal (tier 1 with the
     // interior codec; their descriptor keeps the sealed end at the sink, so every position past the sink is read from the
     // ring), and the ring is sized to the whole context so no ring row is ever overwritten. Off (unset) by default.
@@ -931,6 +950,8 @@ private:
     llama_pos sj_kvarn_pos_of(uint32_t s, uint32_t c) const;
     uint32_t  sj_kvarn_rm_floor_cell(uint32_t s, uint32_t c) const;
 
+    std::vector<int64_t> sj_kvarn_swa_state_config() const;
+
     // SJ-KVaRN sequence state (format: see the comment above state_write_sj_kvarn in llama-kv-cache.cpp)
     void state_write_sj_kvarn(llama_io_write_i & io, llama_seq_id seq_id) const;
     uint32_t state_read_sj_kvarn (llama_io_read_i  & io, llama_seq_id seq_id); // returns the cells restored
@@ -1043,10 +1064,15 @@ public:
     ggml_tensor * get_sj_kvarn_body(int32_t il) const;
     const llama_sj_kvarn_config & get_sj_kvarn() const;
     bool sj_kvarn_fused_rot() const; // #139: the cache write rotates K/V (graph skips its K/V WHT)
+    bool is_sj_kvarn_swa() const;    // SJSWAPLAIN (see llama_kv_cache)
+    bool sj_swa_plain_first_use(int which) const;
     bool sj_kvarn_kunrot() const;    // INKKV candidate A: K un-rotated in the cache
     const llama_kv_cache::sj_wush_layer * get_sj_wush(int32_t il) const; // EXPERIMENTAL WUSH-KV
     ggml_tensor * build_input_sj_kvarn_desc(ggml_context * ctx, const llama_ubatch & ubatch) const;
     void set_input_sj_kvarn_desc(ggml_tensor * dst, const llama_ubatch * ubatch, int tier = 0) const;
+    // SJMTP: the source SJ-KVaRN cache of a shared-cell drafter cache (null otherwise), and its descriptor for this ubatch
+    const llama_kv_cache * get_sj_src() const;
+    void set_input_sj_src_desc(ggml_tensor * dst, const llama_ubatch * ubatch, int tier) const;
     // multi-stream caches: padded attended position count of each stream of the current ubatch (empty otherwise)
     std::vector<uint32_t> get_sj_kvarn_n_kv_streams() const;
     int get_sj_kvarn_layer_tier(int32_t il, uint32_t & bits_k, uint32_t & bits_v) const;

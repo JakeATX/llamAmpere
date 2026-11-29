@@ -6697,7 +6697,7 @@ uint32_t ggml_flash_attn_ext_get_row_groups(const struct ggml_tensor * a) {
 
 void ggml_flash_attn_ext_set_sj_kvarn_rot(struct ggml_tensor * a, int32_t group) {
     GGML_ASSERT(ggml_flash_attn_ext_is_sj_kvarn(a));
-    GGML_ASSERT(group == 0 || (group == 256 && a->src[0]->ne[0] == 256 && a->src[2]->ne[0] == 256));
+    GGML_ASSERT(group == 0 || (group == 256 && (a->src[0]->ne[0] == 256 || a->src[0]->ne[0] == 512) && a->src[2]->ne[0] == a->src[0]->ne[0]));
     GGML_ASSERT(group == 0 || ggml_get_op_params_i32(a, 7) != GGML_TYPE_TURBO4_0); // grouped signed basis: unfused only
     ggml_set_op_params_i32(a, GGML_SJKVARN_ROT_PARAM, group);
 }

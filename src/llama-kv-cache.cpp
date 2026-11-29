@@ -305,7 +305,11 @@ llama_kv_cache::llama_kv_cache(
         GGML_ASSERT(type_k == type_v && (type_k == GGML_TYPE_F16 || type_k == GGML_TYPE_Q8_0 || type_k == GGML_TYPE_TQ6_0));
         GGML_ASSERT(!v_trans && "SJ-KVaRN cache requires flash attention");
         // one stream per sequence: --kv-unified keeps per-sequence sink/ring streams and shares the record pool
-        GGML_ASSERT(n_swa == 0 && swa_type == LLAMA_SWA_TYPE_NONE);
+        sj_kvarn_swa = n_swa > 0 && swa_type == LLAMA_SWA_TYPE_STANDARD;
+        GGML_ASSERT(sj_kvarn_swa || (n_swa == 0 && swa_type == LLAMA_SWA_TYPE_NONE));
+        if (sj_kvarn_swa && (sj_kvarn.sink_type == GGML_TYPE_F16 || !sj_kvarn.transform.empty())) {
+            throw std::runtime_error("SJ-KVaRN SWA requires staging-format slots and the standard rotation");
+        }
         GGML_ASSERT(sj_kvarn.group == 128 && sj_kvarn.sink % 64 == 0 && sj_kvarn.tail % sj_kvarn.group == 0);
         GGML_ASSERT(kv_size % 256 == 0 && "SJ-KVaRN cache: the attention kernel needs n_kv padded to 256");
         // [#197/PCR1] restore grid (n_ubatch positions). The server puts SJ-KVaRN prompt checkpoints on it, so a cold
@@ -366,6 +370,16 @@ llama_kv_cache::llama_kv_cache(
             // every position stays in its own ring row: [sink, kv_size) never wraps
             sj_kvarn_cap = GGML_PAD(std::max(sj_kvarn_cap, kv_size), 128);
         }
+        if (sj_kvarn_swa) {
+            // Slot indices stay below kv_size, so the SJ ring mapping is the identity. Normal SWA
+            // eviction bounds storage; no old window is sealed or retained in the body.
+            if (sj_kvarn_noseal) {
+                throw std::runtime_error("SJ-KVaRN SWA cannot use LLAMA_SJKVARN_NOSEAL");
+            }
+            // The first sink slots already live before the ring. Only the remaining slots need ring rows.
+            sj_kvarn_cap = GGML_PAD(kv_size > sj_kvarn.sink ? kv_size - sj_kvarn.sink : 1u, 128);
+            sj_kvarn_grid = sj_kvarn_split_grid = 0;
+        }
         // Records the pool can ever hold: every seal target is sink + group*floor((end - tail - sink)/group) with
         // end <= kv_size (apply_ubatch: end = pos0 < kv_size; compress_sj_kvarn_idle: end = accepted_end <= kv_size),
         // so the newest `tail` positions never reach the body. Sizing for kv_size - sink kept `tail` positions'
@@ -377,6 +391,10 @@ llama_kv_cache::llama_kv_cache(
         }
         // multi-stream: page the pool. Per-stream contexts get every stream's full-length share; --kv-unified
         // (kv_size = the whole context per stream) shares one full-length pool between all streams.
+        if (sj_kvarn_swa) {
+            sj_kvarn_n_groups = 1; // unused body tensor keeps the common attention signature
+            sj_kvarn_n_groups_seal = 1;
+        }
         sj_kvarn_n_groups_seq = sj_kvarn_n_groups;
         sj_kvarn_paged        = n_stream > 1;
         sj_kvarn_shared_pool  = sj_kvarn_paged && (unified || sj_kvarn.shared_pool);
@@ -398,6 +416,10 @@ llama_kv_cache::llama_kv_cache(
         }
         LLAMA_LOG_INFO("%s: %s cache: K%u/V%u records, sink %u (%s), tail %u, group %u, ring %u rows (%s), pool %u groups/head\n",
                 __func__, sj_kvarn.body_type == GGML_TYPE_TURBO4_0 ? "Tiered TQ" : sj_kvarn.body_type == GGML_TYPE_I16 ? "SJ-KVaRN (trellis body)" : "SJ-KVaRN", sj_kvarn.bits_k, sj_kvarn.bits_v, sj_kvarn.sink, ggml_type_name(sj_kvarn.sink_type == GGML_TYPE_COUNT ? type_k : sj_kvarn.sink_type), sj_kvarn.tail, sj_kvarn.group, sj_kvarn_cap, ggml_type_name(type_k), sj_kvarn_n_groups);
+        if (sj_kvarn_swa) {
+            LLAMA_LOG_INFO("%s: SJ-KVaRN SWA: %u-token window, %u staging slots; no sealed history\n",
+                    __func__, n_swa, kv_size);
+        }
         if (sj_kvarn_noseal) {
             std::string l;
             for (int32_t il : sj_kvarn_noseal_il) {
@@ -1214,6 +1236,9 @@ llama_kv_cache::llama_kv_cache(
             body->op_params[7] = layer_new.sj_kvarn_body_type;
             ggml_format_name(body, "cache_%ssj_kvarn_l%d", name_tag, il);
             layer_new.body = body;
+            LLAMA_LOG_INFO("%s: SJ-KVaRN layer %u: D=%u, KV heads=%u, K%u/V%u, %s, staging=%u rows/stream, record=%zu bytes\n",
+                    __func__, il, D, hparams.n_head_kv(il), layer_new.sj_kvarn_bits_k, layer_new.sj_kvarn_bits_v,
+                    sj_kvarn_swa ? "sliding window" : "sealed body", kv_rows, rb);
 
             auto wit = sj_wush_host.find((int32_t) il);
             if (wit != sj_wush_host.end()) {
@@ -1806,9 +1831,29 @@ bool llama_kv_cache::sj_kvarn_rm_plan(llama_seq_id seq_id, llama_pos p0, llama_p
     return true;
 }
 
+bool llama_kv_cache::sj_kvarn_swa_can_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) const {
+    if (!sj_kvarn_swa || p0 <= 0) { return true; }
+    GGML_ASSERT(seq_id == -1 || (seq_id >= 0 && (size_t) seq_id < seq_to_stream.size()));
+    const uint32_t first = seq_id >= 0 ? seq_to_stream[seq_id] : 0;
+    const uint32_t last = seq_id >= 0 ? first + 1 : n_stream;
+    for (uint32_t strm = first; strm < last; ++strm) {
+        const llama_seq_id id = seq_id >= 0 ? seq_id : (llama_seq_id) strm;
+        const auto & cells = v_cells[strm];
+        const llama_pos end = cells.seq_pos_max(id);
+        if (p0 <= end && (p1 < 0 || p1 > end) &&
+            cells.seq_pos_min(id) > std::max<llama_pos>(0, p0 - (int64_t) n_swa + 1)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool llama_kv_cache::sj_kvarn_can_seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) const {
     if (other || !sj_kvarn.enabled()) {
         return true;
+    }
+    if (sj_kvarn_swa) {
+        return sj_kvarn_swa_can_rm(seq_id, p0, p1); // bounded SJ sliding window: no sealed body, ring rules do not apply
     }
     GGML_ASSERT(seq_id == -1 || (seq_id >= 0 && (size_t) seq_id < seq_to_stream.size()));
     if (p0 < 0) {
@@ -1845,7 +1890,11 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
         p1 = std::numeric_limits<llama_pos>::max();
     }
 
-    if (sj_kvarn.enabled() && p1 > p0) {
+    if (!sj_kvarn_swa_can_rm(seq_id, p0, p1)) {
+        return false;
+    }
+
+    if (sj_kvarn.enabled() && !sj_kvarn_swa && p1 > p0) {
         // Cells sit at their positions (cell index == position), so besides a full clear only a suffix [p0, end) can
         // go: a hole or a prefix would let the next ubatch land in a freed cell below the frontier. A suffix at or
         // above the sealed end B leaves B, B_prev, B_pending and draining valid. A suffix below B goes through
@@ -1896,8 +1945,8 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
             }
         } else {
             // fork: SJ-KVaRN positions never decrease along the cells, so only the cells [cell_of(p0), cell_of(p1)) can match
-            const uint32_t i_beg = sj_kvarn.enabled() ? sj_kvarn_cell_of(seq_to_stream[seq_id], p0) : 0;
-            const uint32_t i_end = sj_kvarn.enabled() ? sj_kvarn_cell_of(seq_to_stream[seq_id], p1) : cells.size();
+            const uint32_t i_beg = sj_kvarn.enabled() && !sj_kvarn_swa ? sj_kvarn_cell_of(seq_to_stream[seq_id], p0) : 0;
+            const uint32_t i_end = sj_kvarn.enabled() && !sj_kvarn_swa ? sj_kvarn_cell_of(seq_to_stream[seq_id], p1) : cells.size();
             for (uint32_t i = i_beg; i < i_end; ++i) {
                 if (!cells.pos_in(i, p0, p1)) {
                     continue;
@@ -1923,8 +1972,8 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
 
             uint32_t new_head = cells.size();
 
-            const uint32_t i_beg = sj_kvarn.enabled() ? sj_kvarn_cell_of(s, p0) : 0; // fork: SJ-KVaRN, see above
-            const uint32_t i_end = sj_kvarn.enabled() ? sj_kvarn_cell_of(s, p1) : cells.size();
+            const uint32_t i_beg = sj_kvarn.enabled() && !sj_kvarn_swa ? sj_kvarn_cell_of(s, p0) : 0; // fork: SJ-KVaRN, see above
+            const uint32_t i_end = sj_kvarn.enabled() && !sj_kvarn_swa ? sj_kvarn_cell_of(s, p1) : cells.size();
             for (uint32_t i = i_beg; i < i_end; ++i) {
                 if (!cells.pos_in(i, p0, p1)) {
                     continue;
@@ -2704,7 +2753,7 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
 
         const auto & cells = v_cells[seq_to_stream[seq_id]];
 
-        if (sj_kvarn.enabled()) {
+        if (sj_kvarn.enabled() && !sj_kvarn_swa) {
             // SJ-KVaRN: ring rows and sealed records are addressed by cell, and a sequence only grows at its end, so the ubatch takes the cells after the last one.
             // The positions must continue the sequence: +1 per text token; M-RoPE image tokens share a position, and the token after an image jumps ahead.
             // A ubatch that does not continue its sequence (for example tokens of a slot the server purged after building the batch) fails the slot search (decode returns 1).
@@ -2950,7 +2999,7 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
         head = sinfo.idxs[s].back() + 1;
     }
 
-    if (sj_kvarn.enabled()) {
+    if (sj_kvarn.enabled() && !sj_kvarn_swa) {
         for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
             const uint32_t strm = sinfo.strm[s];
             const uint32_t nt   = sinfo.size_s(s); // tokens of this stream (a multi-stream ubatch is stream-major)
@@ -3741,7 +3790,7 @@ static std::vector<llama_kv_rows_slice> get_kv_rows_slices(const llama_ubatch & 
 bool llama_kv_cache::kv_rows_supported() const {
     // the fork's KV paths have no kv_rows support: the SJ-KVaRN sealed body/ring layout, the block-streamed KV buffer
     // and the TurboQuant/TQ K/V types (whose FA paths take n_kv contiguous cells); 0 rows keeps the dense mask
-    if (sj_kvarn.enabled() || kv_stream_runtime.runtime != nullptr) {
+    if (sj_kvarn.enabled() || get_sj_src() != nullptr || kv_stream_runtime.runtime != nullptr) {
         return false;
     }
     auto is_turbo = [](ggml_type t) {
@@ -3800,7 +3849,7 @@ ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_k
     const uint64_t kv_size      = get_size();
     const uint64_t n_embd_k_gqa = k->ne[0];
 
-    if (sj_kvarn.enabled()) {
+    if (sj_kvarn.enabled() || get_sj_src() != nullptr) { // SJMTP: a drafter reads the shared SJ rows the same way
         // the attention op walks positions itself (op_params n_kv_pad); hand it the whole sink + ring
         // (one stream per sequence: the streams s0..s1 of the ubatch, build_attn_mha runs one FA node per stream)
         const uint32_t head_k = hparams.n_embd_head_k(il);
@@ -3845,7 +3894,7 @@ ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_k
     const uint64_t kv_size      = get_size();
     const uint64_t n_embd_v_gqa = v->ne[0];
 
-    if (sj_kvarn.enabled()) {
+    if (sj_kvarn.enabled() || get_sj_src() != nullptr) { // SJMTP: a drafter reads the shared SJ rows the same way
         const uint32_t head_v = hparams.n_embd_head_v(il);
         const uint64_t n_rows = v->ne[1];
         const uint32_t ns     = sinfo.s1 - sinfo.s0 + 1;
@@ -4225,7 +4274,8 @@ void llama_kv_cache::set_input_sj_kvarn_desc(ggml_tensor * dst, const llama_ubat
     GGML_ASSERT(n_stream == 1 || (dst->ne[1] == (int64_t) sinfo.n_stream() && row == GGML_SJKVARN_DESC_N_ENTRIES + (int64_t) sj_kvarn_n_groups_seq));
 
     for (uint32_t s = 0; s < (n_stream == 1 ? 1u : sinfo.n_stream()); ++s) {
-        const auto & st = sj_kvarn_st[n_stream == 1 ? 0 : sinfo.strm[s]];
+        const uint32_t strm = n_stream == 1 ? 0 : sinfo.strm[s];
+        const auto & st = sj_kvarn_st[strm];
         int32_t * d = (int32_t *) dst->data + s*row;
         for (int i = 0; i < GGML_SJKVARN_DESC_N_ENTRIES; ++i) {
             d[i] = 0;
@@ -4233,7 +4283,7 @@ void llama_kv_cache::set_input_sj_kvarn_desc(ggml_tensor * dst, const llama_ubat
         d[GGML_SJKVARN_DESC_S]        = (int32_t) sj_kvarn.sink;
         d[GGML_SJKVARN_DESC_CAP]      = (int32_t) sj_kvarn_cap;
         d[GGML_SJKVARN_DESC_B]        = (int32_t) st.B;
-        d[GGML_SJKVARN_DESC_N]        = (int32_t) st.N;
+        d[GGML_SJKVARN_DESC_N]        = (int32_t) (sj_kvarn_swa ? v_cells[strm].used_max_p1() : st.N);
         d[GGML_SJKVARN_DESC_QPOS0]    = (int32_t) sinfo.idxs[s][0]; // cell of the first query row
         d[GGML_SJKVARN_DESC_G]        = (int32_t) sj_kvarn.group;
         d[GGML_SJKVARN_DESC_D]        = (int32_t) hparams.n_embd_head_k(layers[0].il);
@@ -6634,7 +6684,7 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
     // between tasks, after llama_synchronize, so no in-flight GPU write can race
     // the read. So the flat read sees the real, complete KV content.
 
-    if (sj_kvarn.enabled()) {
+    if (sj_kvarn.enabled() && !sj_kvarn_swa) {
         if (flags & LLAMA_STATE_SEQ_FLAGS_SJ_EXACT) {
             state_write_sj_ckpt(io, seq_id); // [#240] the exact checkpoint section alone
             return;
@@ -6648,10 +6698,18 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
         return;
     }
 
+    if (sj_kvarn_swa) {
+        const auto cfg = sj_kvarn_swa_state_config();
+        const uint32_t magic = 0x57534a53u, n_cfg = cfg.size(); // "SJSW"
+        io.write(&magic, sizeof(magic));
+        io.write(&n_cfg, sizeof(n_cfg));
+        io.write(cfg.data(), cfg.size()*sizeof(int64_t));
+    }
+
     // [EVALFLAG] keep the cell layout of the sequence: masked SWA cells are saved too, and each cell's index and the
     // stream head follow the cell count, so the load puts every cell back where it was and attention sums over the
     // cells in the same order as before the save
-    const bool keep_layout = (flags & LLAMA_STATE_SEQ_FLAGS_KEEP_LAYOUT) && seq_id != -1;
+    const bool keep_layout = sj_kvarn_swa || ((flags & LLAMA_STATE_SEQ_FLAGS_KEEP_LAYOUT) && seq_id != -1);
 
     io.write(&n_stream, sizeof(n_stream));
 
@@ -6731,7 +6789,7 @@ void llama_kv_cache::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama
     // restored K bypasses the graph: LSA index cache rebuilds on the next graph. LLAMA_LSA_MULTI=1: only the restored
     // sequence's stream (its caches are keyed by the sequence id; the other slots keep theirs)
     lsa_idx_invalidate("state_read", llama_lsa_stream_of(seq_id)); // -1 (every stream) unless LLAMA_LSA_MULTI
-    if (sj_kvarn.enabled() && !other) {
+    if (sj_kvarn.enabled() && !sj_kvarn_swa && !other) {
         // see the matching refusal in state_read_sinfo (block KV streaming is refused at construction anyway)
         if (kv_stream_runtime.runtime != nullptr) {
             throw std::runtime_error(
@@ -6797,7 +6855,7 @@ const slot_info_vec_t *   sinfos_in) {
     // dirty-row bookkeeping, layer maps) plus bumps the generation counter that
     // keys the graph cache, so a restored state is consistent for the runtime.
 
-    if (sj_kvarn.enabled()) {
+    if (sj_kvarn.enabled() && !sj_kvarn_swa) {
         if (sinfos_in) {
             throw std::runtime_error("SJ-KVaRN cache: an SJ-KVaRN cache cannot mirror another cache's restored layout");
         }
@@ -6826,6 +6884,23 @@ const slot_info_vec_t *   sinfos_in) {
     // checkpoints the server takes on plain models too; the hybrid wrappers keep SJ-KVaRN attention out of them)
     if ((flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) && swa_type == LLAMA_SWA_TYPE_NONE) {
         return;
+    }
+
+    if (sj_kvarn_swa) {
+        const auto cfg = sj_kvarn_swa_state_config();
+        uint32_t magic, n_cfg;
+        io.read(&magic, sizeof(magic));
+        io.read(&n_cfg, sizeof(n_cfg));
+        if (magic != 0x57534a53u || n_cfg != cfg.size()) {
+            throw std::runtime_error("SJ-KVaRN SWA: incompatible saved-state header");
+        }
+        for (int64_t value : cfg) {
+            int64_t saved;
+            io.read(&saved, sizeof(saved));
+            if (saved != value) {
+                throw std::runtime_error("SJ-KVaRN SWA: saved-state configuration differs");
+            }
+        }
     }
 
     // TODO: fix incosistent handling of `seq_id < 0` and `seq_id == -1` in the codebase [TAG_LLAMA_SEQ_ID_NEG]
@@ -6880,16 +6955,34 @@ const slot_info_vec_t *   sinfos_in) {
             continue;
         }
 
+        if (sj_kvarn_swa && cell_count > v_cells[strm].size()) {
+            throw std::runtime_error("SJ-KVaRN SWA: saved cell count exceeds cache capacity");
+        }
+        if (sj_kvarn_swa && single_seq && mirror_used) {
+            throw std::runtime_error("SJ-KVaRN SWA: a saved sequence has multiple populated streams");
+        }
+
         slot_info sinfo;
 
         // [EVALFLAG] the saved cell layout (see state_write)
         std::vector<uint32_t> layout;
         uint32_t layout_head = 0;
-        if ((flags & LLAMA_STATE_SEQ_FLAGS_KEEP_LAYOUT) && seq_id != -1) {
+        if (sj_kvarn_swa || ((flags & LLAMA_STATE_SEQ_FLAGS_KEEP_LAYOUT) && seq_id != -1)) {
             io.read(&layout_head, sizeof(layout_head));
             layout.resize(cell_count);
             for (uint32_t i = 0; i < cell_count; ++i) {
                 io.read(&layout[i], sizeof(layout[i]));
+            }
+        }
+
+        if (sj_kvarn_swa) {
+            if (layout_head > v_cells[strm].size()) {
+                throw std::runtime_error("SJ-KVaRN SWA: saved stream head exceeds cache capacity");
+            }
+            for (uint32_t i = 0; i < cell_count; ++i) {
+                if (layout[i] >= v_cells[strm].size() || (i > 0 && layout[i] <= layout[i - 1])) {
+                    throw std::runtime_error("SJ-KVaRN SWA: invalid saved cell layout");
+                }
             }
         }
 
@@ -6926,7 +7019,11 @@ const slot_info_vec_t *   sinfos_in) {
     // LLAMA_KV_EMPTY_RESTORE_CLEAR=1 (default off): a single-sequence state with no cells empties the destination
     // sequence, like a state with cells replaces it. Off: the destination keeps its old cells (the base behaviour).
     // Only when no stream of the file held cells: an empty stream must not clear cells restored from an earlier one.
-    if (seq_id != -1 && !mirror_used) {
+    // SJ-KVaRN sliding-window half: always (the full-attention SJ half clears its sequence too, see
+    // state_read_sj_kvarn), so both halves of the iSWA pair stay consistent.
+    if (sj_kvarn_swa && seq_id != -1 && !mirror_used) {
+        seq_rm(seq_id, -1, -1);
+    } else if (seq_id != -1 && !mirror_used) {
         const char * env = getenv("LLAMA_KV_EMPTY_RESTORE_CLEAR");
         if (env != nullptr && atoi(env) != 0) {
             seq_rm(seq_id, -1, -1);
@@ -7006,6 +7103,18 @@ static const char * sj_kvarn_body_name(int64_t body_type) {
         case GGML_TYPE_TURBO4_0: return "turbo4 (tiered TQ)";
         default:                 return "?";
     }
+}
+
+std::vector<int64_t> llama_kv_cache::sj_kvarn_swa_state_config() const {
+    const auto cfg = sj_kvarn_state_cfg(sj_kvarn, type_k(), type_v(), sj_kvarn_fused_rot_on,
+            sj_kvarn_rec_bytes, sj_kvarn_n_layers_edge, {});
+    std::vector<int64_t> values = { 1, n_swa, swa_type, get_size(), (int64_t) layers.size() };
+    for (const auto & field : cfg) { values.push_back(field.value); }
+    for (const auto & layer : layers) {
+        values.insert(values.end(), { layer.il, hparams.n_head_kv(layer.il),
+                (int64_t) layer.k->nb[1], (int64_t) layer.v->nb[1] });
+    }
+    return values;
 }
 
 void llama_kv_cache::state_write_sj_kvarn(llama_io_write_i & io, llama_seq_id seq_id) const {
@@ -7175,6 +7284,8 @@ uint32_t llama_kv_cache::state_read_sj_kvarn(llama_io_read_i & io, llama_seq_id 
     if (n == 0) {
         if (seq_id == -1) {
             clear(true);
+        } else if (sj_kvarn_empty_restore_clear) {
+            seq_rm(seq_id, -1, -1); // full-attention half of an iSWA pair with an SJ-KVaRN sliding-window half
         }
         return 0;
     }
@@ -7916,19 +8027,26 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
             return false;
         }
 
+        if (layout) {
+            if (layout->size() != cell_count || layout_head > cells.size()) { return false; }
+            for (uint32_t i = 0; i < cell_count; ++i) {
+                if ((*layout)[i] >= cells.size() || (i > 0 && (*layout)[i] <= (*layout)[i - 1])) { return false; }
+            }
+        }
         for (uint32_t i = 0; i < cell_count; ++i) {
+            const uint32_t idx = layout ? (*layout)[i] : i;
             llama_pos pos;
             uint32_t  n_seq_id;
 
             io.read(&pos,      sizeof(pos));
             io.read(&n_seq_id, sizeof(n_seq_id));
 
-            cells.pos_set(i, pos);
+            cells.pos_set(idx, pos);
 
             if (has_cell_ext()) {
                 llama_kv_cell_ext ext;
                 io.read(&ext, sizeof(ext));
-                cells.ext_set(i, ext);
+                cells.ext_set(idx, ext);
             }
 
             for (uint32_t j = 0; j < n_seq_id; ++j) {
@@ -7940,21 +8058,21 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
                     return false;
                 }
 
-                cells.seq_add(i, seq_id);
+                cells.seq_add(idx, seq_id);
             }
         }
 
-        // Create contiguous slot_info for whole cache restore
+        // Preserve saved slot order when present, otherwise use contiguous slots
         sinfo.s0 = strm;
         sinfo.s1 = strm;
         sinfo.resize(1);
         sinfo.strm[0] = strm;
         sinfo.idxs[0].resize(cell_count);
         for (uint32_t i = 0; i < cell_count; ++i) {
-            sinfo.idxs[0][i] = i;
+            sinfo.idxs[0][i] = layout ? (*layout)[i] : i;
         }
 
-        head = 0;
+        head = layout ? layout_head : 0;
     }
 
     return true;
@@ -8656,6 +8774,23 @@ ggml_tensor * llama_kv_cache_context::build_input_sj_kvarn_desc(ggml_context * c
 
 void llama_kv_cache_context::set_input_sj_kvarn_desc(ggml_tensor * dst, const llama_ubatch * ubatch, int tier) const {
     kv->set_input_sj_kvarn_desc(dst, ubatch, sinfos[i_cur], tier);
+}
+
+bool llama_kv_cache_context::is_sj_kvarn_swa() const {
+    return kv->is_sj_kvarn_swa();
+}
+
+bool llama_kv_cache_context::sj_swa_plain_first_use(int which) const {
+    return kv->sj_swa_plain_first_use(which);
+}
+
+const llama_kv_cache * llama_kv_cache_context::get_sj_src() const {
+    return kv->get_sj_src();
+}
+
+void llama_kv_cache_context::set_input_sj_src_desc(ggml_tensor * dst, const llama_ubatch * ubatch, int tier) const {
+    // one stream (the iswa ctor refuses more): the drafter's slot (its query cells) addresses the source's stream 0
+    kv->get_sj_src()->set_input_sj_kvarn_desc(dst, ubatch, sinfos[i_cur], tier);
 }
 
 std::vector<uint32_t> llama_kv_cache_context::get_sj_kvarn_n_kv_streams() const {
