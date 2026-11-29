@@ -1774,7 +1774,7 @@ struct llama_moe_cache::impl {
         // (round admission: all decode misses, ubatches of <= 8 rows; larger ones upload as before)
         const uint32_t share_full = round_on ? (sel->src[0]->ne[1] <= 8 ? 65536u : 0u) : det_on ? 0u : cpu_share_q;
         const uint32_t share_q = has_cpu && g.lru.n_filled == g.lru.n_slots - g.lru.n_dead ? share_full : 0;
-        const bool split_on = split.active() && share_q > 0 && !round_on; // fork (INKCACHEUX) #249/GS9
+        const bool split_on = split.active() && share_q > 0 && !round_on && sel->src[0]->ne[1] <= 8; // fork (INKCACHEUX) #249/GS9: decode rows only (the fit's samples)
         auto n_cpu = [&](size_t n_miss) {
             if (split_on) {
                 return split.n_cpu(n_miss, l.cpu_acc);
@@ -2598,7 +2598,8 @@ struct llama_moe_cache::impl {
     bool resize(size_t size) {
         // fork (SURGE-cache): zero slots (CPU misses) are fine under round admission: the banks are cleared on resume
         // the few-row tier keeps its zero slots through a resize: resume() clears the new banks, so they read zero again
-        if (!is_suspended || (n_zero > 0 && !round_on && !(fewrow_r > 0 && cpu_share == 0.0f)) || trace != nullptr || groups.empty()) {
+        if (!is_suspended || (n_zero > 0 && !round_on && !(fewrow_r > 0 && cpu_share == 0.0f)) || trace != nullptr || groups.empty() ||
+                ux.slots > 0 || !ux.dev_mib.empty()) { // fork (INKCACHEUX) GS1: an explicit slot count / MiB list stays
             return false;
         }
         nowait_drain();
@@ -3018,7 +3019,7 @@ struct llama_moe_cache::impl {
         if (fewrow_auto && no_alloc) {
             fewrow_use = fewrow_r; // dry run (fit): reserve the graph with the CPU part, calibrate() runs on the real load
         }
-        if (!getenv("LLAMA_MOE_CACHE_HEAT") || groups.empty()) {
+        if (const char * h = getenv("LLAMA_MOE_CACHE_HEAT"); !h || !h[0] || groups.empty()) {
             return;
         }
         llama_moe_cache_fp fp;
@@ -3053,7 +3054,7 @@ struct llama_moe_cache::impl {
                     const int32_t key = lru.make_key(il, e);
                     if (rate[key] > 0.0f) {
                         lru.crf[key]      = std::max(1.0f, rate[key]*crf_per_rate);
-                        lru.last_use[key] = 0;
+                        lru.last_use[key] = -1; // age 1 at clock 0: the class orders the first evictions, not the layer
                         rank.push_back({ rate[key], key });
                     }
                 }
