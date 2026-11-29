@@ -85,6 +85,8 @@ static int q8tc_tensor_mode(int mode, const ggml_tensor * w, bool group) {
     return mode;
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+
 // tuned on a 3090 (300 W) at the NQ shapes: K = 2304 (9 chunks) -> 3 warps, 4 CTAs/SM; K = 3072 (12 chunks) -> 6 warps, 2 CTAs/SM
 // GGML_CUDA_Q8TC_IA=1 (Q8TC-HLF): mode 2 sums its hi / lo and k-step mmas in independent accumulators (no dependent
 // mma chain; closer to the f32 path, not bit-exact vs IA=0). Default 0 until gated.
