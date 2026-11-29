@@ -16205,6 +16205,22 @@ static int ggml_cuda_try_fuse_kvstore(ggml_backend_cuda_context * ctx, ggml_cgra
         return 0;
     }
     ++g_fuse_kvstore_count;
+    {
+        // engage proof for A/B rows (HOLDFIX 11-29, replaces the nsys k_kvstore probe): WARN once per CUDA context, so the
+        // fit pass's context cannot use up the line before the serving context logs it
+        static std::mutex mu;
+        static std::unordered_set<const ggml_backend_cuda_context *> logged;
+        bool first = false;
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            first = logged.size() < 64 && logged.insert(ctx).second;
+        }
+        if (first) {
+            GGML_LOG_WARN("FUSE_KVSTORE_ENGAGED: ctx=%p launches=%lld q=%lldx%lldx%lld k=%s v=%s\n", (const void *) ctx,
+                          (long long) g_fuse_kvstore_count.load(), (long long) wht->ne[0], (long long) wht->ne[1], (long long) wht->ne[2],
+                          ggml_type_name(st[0]->type), ggml_type_name(st[1]->type));
+        }
+    }
     return last - i;
 }
 
