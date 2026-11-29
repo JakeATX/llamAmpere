@@ -20,15 +20,22 @@
 namespace ai5_coop {
 
 bool env_coop128_enabled();
+bool env_coop128_dense_enabled();
 
 void dispatch_coop128_ait5_id(
         const uint8_t * W, const int8_t * Xq, const float * Xs,
         float * Y, int64_t ldy, int M, int N, int K, int xsh,
         const ai4k::idmap & idm, int max_tiles, cudaStream_t stream);
 
+void dispatch_coop128_ait5_dense(
+        const uint8_t * W, const int8_t * Xq, const float * Xs,
+        float * Y, int64_t ldy, int M, int N, int K, int xsh,
+        cudaStream_t stream);
+
 } // namespace ai5_coop
 
 extern "C" {
 GGML_BACKEND_API uint64_t ggml_cuda_ai5_coop128_fire_count(void);
+GGML_BACKEND_API uint64_t ggml_cuda_ai5_coop128_dense_fire_count(void);
 GGML_BACKEND_API void     ggml_cuda_ai5_coop128_reset_fire_count(void);
 }

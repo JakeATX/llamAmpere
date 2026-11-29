@@ -259,6 +259,9 @@ static const enum ggml_type ggml_moe_cache_types[] = {
     GGML_TYPE_AIT2_U2,
     GGML_TYPE_AIT3_U2,
     GGML_TYPE_AIT4_U2,
+    // AIF25_V3 / AIF25_V3_128 (CUDA SM >= 8.0 slot-table IMMA GEMV via ggml_cuda_moe_aif25_v3_table_mmv)
+    GGML_TYPE_AIF25_V3,
+    GGML_TYPE_AIF25_V3_128,
 };
 
 static inline int ggml_moe_cache_wtype_count(void) {

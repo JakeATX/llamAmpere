@@ -697,6 +697,7 @@ bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
             case GGML_TYPE_Q4_K:
             case GGML_TYPE_Q5_K:
             case GGML_TYPE_Q6_K:
+            case GGML_TYPE_NVFP4: // RTX 3090 3-way ABCCBA: MMQ beats NVFP4 MMVQ by 1.73x-5.70x at widths 5..8 (GGML_MMVQ_NMAX=nvfp4=8 restores)
                 return ne11 <= 4; // [KQROWS] widths 5..8 can still reach MMVQ through ggml_cuda_kqrows_wants (route)
             default:
                 return ne11 <= MMVQ_MAX_BATCH_SIZE;

@@ -110,14 +110,17 @@ static void generate_realistic_weights(ggml_type type, std::vector<uint8_t> & qb
 
 static bool run_accuracy_checks(ggml_backend_t cuda_be, ggml_backend_t cpu_be) {
     std::printf("\n=== GPU Accuracy & Fire-Counter Self-Check ===\n");
+    const char * e_dp4a = std::getenv("GGML_CUDA_AI65NL_T1_DP4A");
+    const bool t1_dp4a  = (e_dp4a == nullptr || e_dp4a[0] == '\0' || std::atoi(e_dp4a) != 0);
 
     struct DenseCheck { int64_t M, N, K; bool outl; const char * expect_kern; };
     const DenseCheck dense_checks[] = {
-        {   64,   1, 1152, true,  "a16"  }, // T=1 half-slab, rb=128, KW=3
-        {   64,   1, 2304, true,  "a16"  }, // T=1 half-slab, rb=256, KW=3
-        {   64,   1, 2560, true,  "a16"  }, // T=1 half-slab, rb=256, KW=5 (q35_4b!)
-        { 4096,   1, 2560, true,  "a16"  }, // T=1 full-slab SLABS=2, KW=5 (q35_4b!)
-        { 4096,   1, 4096, true,  "a16"  }, // T=1 full-slab SLABS=2, KW=8!
+        {   64,   1, 1152, true,  "a16"  }, // T=1 dp4a full-slab, rb=128, KW=9
+        {   64,   1, 2304, true,  "a16"  }, // T=1 dp4a full-slab, rb=256, KW=9
+        {   64,   1, 2560, true,  "a16"  }, // T=1 dp4a full-slab, rb=256, KW=10
+        { 4096,   1, 2560, true,  "a16"  }, // T=1 dp4a full-slab, rb=256, KW=5 (q35_4b!)
+        { 4096,   1, 4096, true,  "a16"  }, // T=1 dp4a full-slab, rb=256, KW=8!
+        {32768,   1,  768, true,  "a16"  }, // T=1 dp4a SLABS=4, rb=256, KW=3 (lmhead path!)
         {   64,   2, 1152, true,  "mmv"  },
         {   64,   3, 1152, true,  "mmv"  }, // DSpine odd
         {   64,   5, 1152, true,  "mmv"  }, // MTP4
@@ -140,10 +143,18 @@ static bool run_accuracy_checks(ggml_backend_t cuda_be, ggml_backend_t cpu_be) {
         { 4096,  64, 1152, true,  "coop" }, // M>=4096 N=64 (BM64 BN64!)
         { 4096,  96, 1152, true,  "coop" }, // M>=4096 N=96 (BM64 BN128!)
         { 4096, 128, 1152, true,  "coop" }, // M>=4096 N=128 (BM64 BN128!)
-        { 8192, 256, 1024, true,  "coop" }, // M>=4096 N=256 (BM128 BN128 STAGES=3 91.4KB SMEM!)
-        {  128, 129, 2304, true,  "coop" }, // BM32
-        {  128, 256, 2304, true,  "coop" }, // BM32
-        {  128, 512, 2304, true,  "coop" }, // BM128
+        { 2560,   1, 4096, true,  "a16"  }, // T=1 Xrot Split-K (ssm_out / attn_output)
+        { 2560,   1, 9216, true,  "a16"  }, // T=1 Xrot Split-K (ffn_down)
+        {  256,  48, 4096, true,  "coop" }, // BM64 BN64 Split-K (K>2560, nk=32)
+        {  256,  96, 4096, true,  "coop" }, // BM64 BN128 Split-K (K>2560, nk=32)
+        {  256, 256, 4096, true,  "coop" }, // BM64 BN128 Split-K (N=256)
+        { 8192,  48, 6144, true,  "coop" }, // BM64 BN64 Split-K sk=3 (base_cta=128, nk=48)
+        { 8192, 256, 1024, true,  "coop" }, // BM64/BM128 N=256
+        {32768,  80,  128, true,  "coop" }, // BM128 BN128 NTB=2 tail_skip (N=80)
+        {32768,  96,  128, true,  "coop" }, // BM128 BN128 NTB=2 tail_skip (N=96)
+        {  128, 129, 2304, true,  "coop" }, // BM64 Split-K (N=129)
+        {  128, 256, 2304, true,  "coop" }, // BM64 Split-K (N=256)
+        {  128, 512, 2304, true,  "coop" }, // BM64 (N=512)
     };
 
     for (const auto & tc : dense_checks) {
@@ -222,7 +233,7 @@ static bool run_accuracy_checks(ggml_backend_t cuda_be, ggml_backend_t cpu_be) {
         const bool is_mmv = (std::strcmp(tc.expect_kern, "mmv") == 0);
         const bool fire_ok = (f_ref == 0) && (f_a16 + f_mmv + f_coop == 1) &&
             (is_a16 ? (f_a16 == 1) : (is_mmv ? (f_mmv == 1 || f_a16 == 1 || f_coop == 1) : (f_coop == 1)));
-        const bool acc_ok = (f_a16 == 1)
+        const bool acc_ok = (f_a16 == 1 && !t1_dp4a)
             ? (max_rel < 1e-4 && nmse < 1e-11 && db_vs_orig >= 33.5)
             : (nmse < 5e-4 && db_vs_orig >= 33.0);
 
@@ -335,7 +346,7 @@ static bool run_accuracy_checks(ggml_backend_t cuda_be, ggml_backend_t cpu_be) {
         const bool is_mmv = (std::strcmp(tc.expect_kern, "mmv_id") == 0);
         const bool fire_ok = (f_ref == 0) && (f_a16 + f_mmv + f_coop == 1) &&
             (is_a16 ? (f_a16 == 1) : (is_mmv ? (f_mmv == 1 || f_a16 == 1) : (f_coop == 1)));
-        const bool acc_ok = skip_zero_ok && ((f_a16 == 1) ? (nmse < 1e-11) : (nmse < 5e-4));
+        const bool acc_ok = skip_zero_ok && ((f_a16 == 1 && !t1_dp4a) ? (nmse < 1e-11) : (nmse < 5e-4));
 
         std::printf("  [MoE_ID %7s K=%4lld ne11=%lld T=%3lld] fires(a16=%llu mmv=%llu coop=%llu ref=%llu) skip0=%d nmse=%.2e  %s\n",
                     tc.expect_kern, (long long) tc.K, (long long) tc.ne11, (long long) tc.n_tok,
@@ -441,7 +452,7 @@ static bool run_accuracy_checks(ggml_backend_t cuda_be, ggml_backend_t cpu_be) {
         std::vector<float> y_gpu, y_cpu;
         if (!run_glu(cuda_be, y_gpu) || !run_glu(cpu_be, y_cpu)) return false;
         const double nmse = calc_nmse(y_gpu.data(), y_cpu.data(), y_gpu.size());
-        const bool ok = (T == 1) ? (nmse < 1e-11) : (nmse < 1e-3);
+        const bool ok = (T == 1 && !t1_dp4a) ? (nmse < 1e-11) : (nmse < 1e-3);
         std::printf("  [Dense SwiGLU M=%3lld K=%4lld T=%2lld] nmse=%.2e  %s\n",
                     (long long) M, (long long) K, (long long) T, nmse, ok ? "PASS" : "FAIL");
         if (!ok) return false;
@@ -494,7 +505,7 @@ static bool run_accuracy_checks(ggml_backend_t cuda_be, ggml_backend_t cpu_be) {
         std::vector<float> y_gpu, y_cpu;
         if (!run_moe_glu(cuda_be, y_gpu) || !run_moe_glu(cpu_be, y_cpu)) return false;
         const double nmse = calc_nmse(y_gpu.data(), y_cpu.data(), y_gpu.size());
-        const bool ok = (T == 1) ? (nmse < 1e-11) : (nmse < 1e-3);
+        const bool ok = (T == 1 && !t1_dp4a) ? (nmse < 1e-11) : (nmse < 1e-3);
         std::printf("  [MoE SwiGLU   M=%3lld K=%4lld T=%2lld] nmse=%.2e  %s\n",
                     (long long) M, (long long) K, (long long) T, nmse, ok ? "PASS" : "FAIL");
         if (!ok) return false;
@@ -559,7 +570,7 @@ static bool run_accuracy_checks(ggml_backend_t cuda_be, ggml_backend_t cpu_be) {
         if (!run_grp(cuda_be, true, y_gpu) || !run_grp(cpu_be, false, y_cpu)) return false;
         const uint64_t f_a16 = ggml_cuda_ai65a16_fire_count(0);
         const double nmse = calc_nmse(y_gpu.data(), y_cpu.data(), y_gpu.size());
-        const bool ok = (nmse < 1e-11) && (f_a16 >= 1 && f_a16 <= 3);
+        const bool ok = ((!t1_dp4a) ? (nmse < 1e-11) : (nmse < 5e-4)) && (f_a16 >= 1 && f_a16 <= 3);
         std::printf("  [Grouped T=1  M=4096+1024+1024 K=%4lld] a16_fires=%llu nmse=%.2e  %s\n",
                     (long long) K, (unsigned long long) f_a16, nmse, ok ? "PASS" : "FAIL");
         if (!ok) return false;
@@ -687,6 +698,7 @@ int main(int argc, char ** argv) {
     int warmup = 5;
     bool run_check = true;
     bool check_only = false;
+    bool inkling_only = false;
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--device") == 0 && i + 1 < argc) device = std::atoi(argv[++i]);
@@ -694,6 +706,7 @@ int main(int argc, char ** argv) {
         else if (std::strcmp(argv[i], "--warmup") == 0 && i + 1 < argc) warmup = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--no-check") == 0) run_check = false;
         else if (std::strcmp(argv[i], "--check-only") == 0) check_only = true;
+        else if (std::strcmp(argv[i], "--inkling") == 0) inkling_only = true;
     }
 
     bwref_print_device(device);
@@ -723,12 +736,86 @@ int main(int argc, char ** argv) {
         return 0;
     }
 
+    if (inkling_only) {
+        // 1. Inkling 2 Mini MoE MUL_MAT_ID (128x top-8, gate_up 2304x2304 ne11=1 & down 2304x1152 ne11=8): AI65NL vs Q8_0
+        struct InkMoeShape { const char * name; int64_t M, K; int ne11; };
+        const InkMoeShape ink_moe[] = {
+            { "ink_moe_gu_128x8_2304x2304", 2304, 2304, 1 },
+            { "ink_moe_dn_128x8_2304x1152", 2304, 1152, 8 },
+        };
+        const int ink_moe_ts[] = { 1, 4, 5, 8, 64, 512, 1024 };
+        for (const auto & ms : ink_moe) {
+            std::vector<uint8_t> w_ai65, w_q8;
+            generate_realistic_weights(GGML_TYPE_AI65NL, w_ai65, ms.M, ms.K, 128, 7777);
+            generate_realistic_weights(GGML_TYPE_Q8_0,   w_q8,   ms.M, ms.K, 128, 7777);
+            std::printf("\n=== %s (M=%lld, K=%lld, E=128, top=8, ne11=%d | AI65NL vs Q8_0) ===\n",
+                        ms.name, (long long) ms.M, (long long) ms.K, ms.ne11);
+            std::printf("  %5s | %10s %8s | %10s %8s | %8s | %s\n",
+                        "T", "AI65_us", "GB/s", "Q8_0_us", "GB/s", "Speedup", "Fires(a16/mmv/coop/ref)");
+            for (int T : ink_moe_ts) {
+                uint64_t f_a16 = 0, f_mmv = 0, f_coop = 0, f_ref = 0, dummy = 0;
+                const double us_ai65 = bench_moe_id_one(cuda_be, bw, stream, GGML_TYPE_AI65NL, w_ai65, ms.M, ms.K, 128, 8, ms.ne11, T, warmup, iters, f_a16, f_mmv, f_coop, f_ref);
+                const double us_q8   = bench_moe_id_one(cuda_be, bw, stream, GGML_TYPE_Q8_0,   w_q8,   ms.M, ms.K, 128, 8, ms.ne11, T, warmup, iters, dummy, dummy, dummy, dummy);
+                const double active_exp = std::min<double>(128.0, (double) T * 8.0);
+                const double wb_ai65 = active_exp * ms.M * ggml_row_size(GGML_TYPE_AI65NL, ms.K);
+                const double wb_q8   = active_exp * ms.M * ggml_row_size(GGML_TYPE_Q8_0,   ms.K);
+                std::printf("  %5d | %10.1f %8.1f | %10.1f %8.1f | %7.2fx | %llu/%llu/%llu/%llu\n",
+                            T, us_ai65, wb_ai65 / (us_ai65 * 1e3), us_q8, wb_q8 / (us_q8 * 1e3),
+                            us_q8 / us_ai65,
+                            (unsigned long long) f_a16, (unsigned long long) f_mmv,
+                            (unsigned long long) f_coop, (unsigned long long) f_ref);
+            }
+        }
+
+        // 2. Inkling 2 Mini Dense shapes (L18-L23 attention + output.weight): AI65NL vs Q8_0 vs Q6_K
+        struct InkDenseShape { const char * name; int64_t M, K; };
+        const InkDenseShape ink_dense[] = {
+            { "ink_dense_q_3072x2304",      3072,   2304 },
+            { "ink_dense_kv_1024x2304",     1024,   2304 },
+            { "ink_dense_rel_384x2304",      384,   2304 },
+            { "ink_dense_o_2304x3072",      2304,   3072 },
+            { "ink_dense_2304x2304",        2304,   2304 },
+            { "ink_lmhead_201024x2304",   201024,   2304 },
+        };
+        const int ink_dense_ts[] = { 1, 5, 512, 1024, 2048 };
+        for (const auto & ds : ink_dense) {
+            std::vector<uint8_t> w_ai65, w_q8, w_q6k;
+            generate_realistic_weights(GGML_TYPE_AI65NL, w_ai65, ds.M, ds.K, 1, 1234);
+            generate_realistic_weights(GGML_TYPE_Q8_0,   w_q8,   ds.M, ds.K, 1, 1234);
+            generate_realistic_weights(GGML_TYPE_Q6_K,   w_q6k,  ds.M, ds.K, 1, 1234);
+            std::printf("\n=== %s (M=%lld, K=%lld | AI65NL=%.1f MiB, Q8_0=%.1f MiB, Q6_K=%.1f MiB) ===\n",
+                        ds.name, (long long) ds.M, (long long) ds.K,
+                        w_ai65.size() / 1048576.0, w_q8.size() / 1048576.0, w_q6k.size() / 1048576.0);
+            std::printf("  %5s | %9s %7s | %9s %7s | %9s %7s | %7s %7s\n",
+                        "T", "AI65_us", "GB/s", "Q8_0_us", "GB/s", "Q6K_us", "GB/s", "vsQ8", "vsQ6K");
+            for (int T : ink_dense_ts) {
+                if (ds.M > 100000 && T > 5) continue;
+                uint64_t f_a16 = 0, f_mmv = 0, f_coop = 0, f_ref = 0, dummy = 0;
+                const double us_ai65 = bench_dense_one(cuda_be, bw, stream, GGML_TYPE_AI65NL, w_ai65, ds.M, T, ds.K, warmup, iters, f_a16, f_mmv, f_coop, f_ref);
+                const double us_q8   = bench_dense_one(cuda_be, bw, stream, GGML_TYPE_Q8_0,   w_q8,   ds.M, T, ds.K, warmup, iters, dummy, dummy, dummy, dummy);
+                const double us_q6k  = bench_dense_one(cuda_be, bw, stream, GGML_TYPE_Q6_K,   w_q6k,  ds.M, T, ds.K, warmup, iters, dummy, dummy, dummy, dummy);
+                const double act_b = static_cast<double>(T) * (ds.K + ds.M) * sizeof(float);
+                std::printf("  %5d | %9.1f %7.1f | %9.1f %7.1f | %9.1f %7.1f | %6.2fx %6.2fx\n",
+                            T,
+                            us_ai65, (w_ai65.size() + act_b) / (us_ai65 * 1e3),
+                            us_q8,   (w_q8.size()   + act_b) / (us_q8   * 1e3),
+                            us_q6k,  (w_q6k.size()  + act_b) / (us_q6k  * 1e3),
+                            us_q8 / us_ai65, us_q6k / us_ai65);
+            }
+        }
+        ggml_backend_free(cpu_be);
+        ggml_backend_free(cuda_be);
+        bwref_free(bw);
+        return 0;
+    }
+
     // Dense benchmarks: AI65NL vs Q6_K (including exact Qwen3.5-4B shapes!)
     struct DenseShape { const char * name; int64_t M, K; };
     const DenseShape dense_shapes[] = {
         { "dense_8192x8192",    8192, 8192 },
         { "dense_2304x2304",    2304, 2304 },
         { "dense_2560x2560",    2560, 2560 },
+        { "dense_2560x4096",    2560, 4096 },
         { "dense_2560x9216",    2560, 9216 },
         { "dense_9216x2560",    9216, 2560 },
         { "lmhead_248320x2304", 248320, 2304 },

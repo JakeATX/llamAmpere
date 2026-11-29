@@ -240,6 +240,10 @@ if (CUDAToolkit_FOUND)
         # - balance
         # - size
         list(APPEND CUDA_FLAGS -compress-mode=${GGML_CUDA_COMPRESSION_MODE})
+    elseif (NOT GGML_CUDA_COMPRESSION_MODE STREQUAL "none")
+        # CUDA < 12.8 only compresses PTX by default, leaving cubin images uncompressed;
+        # multi-arch builds (e.g. sm_80;sm_86) can exceed the 2 GiB x86_64 PC32 relocation limit.
+        list(APPEND CUDA_FLAGS -Xfatbin=-compress-all)
     endif()
 
     if (GGML_FATAL_WARNINGS)

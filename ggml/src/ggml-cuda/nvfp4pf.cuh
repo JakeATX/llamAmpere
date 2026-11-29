@@ -10,8 +10,9 @@
 // 0 off, 32 or 64: the int8 block width
 int ggml_cuda_nvfp4pf_mode();
 
-// Minimum token count for NVFP4PF dispatch (GGML_CUDA_NVFP4PF_MIN_T, default 512; 64 is the opt-in lower floor)
-int ggml_cuda_nvfp4pf_min_t();
+// Minimum token count for NVFP4PF dispatch (GGML_CUDA_NVFP4PF_MIN_T overrides, not gated; default per kernel)
+int ggml_cuda_nvfp4pf_min_t();                     // GGML_CUDA_NVFP4PF_MIN_T, else ggml_cuda_nvfp4pf_min_tok() (64 FAST, 512 base)
+int ggml_cuda_nvfp4pf_min_t_for(bool use_fast);    // GGML_CUDA_NVFP4PF_MIN_T, else 64 (FAST / BM128W) or 512 (base / NK)
 
 // dst = MUL_MAT_ID(src0 NVFP4 [K, M, E], src1 f32 [K, ne11, T], ids [n_used, T]) [* s_exp[e]] when the shape fits
 // (T >= ggml_cuda_nvfp4pf_min_t(), sm_80 / sm_86, K % 128 == 0, M % 16 == 0, contiguous src1 / dst); false = nothing done

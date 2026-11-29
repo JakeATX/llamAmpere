@@ -1,6 +1,8 @@
 #include "common.cuh"
 #include "ai65-coop128.cuh"
 #include "ai65a16.cuh"
+#include "ai65-verify-fast.cuh"
+#include "nk-ai65-moe-tc.cuh"
 #include "ai4.cuh"
 #include "ai4-kern.cuh"
 #include "../ggml-ai65nl.h"
@@ -91,6 +93,21 @@ static bool ai65nl_coop_bm64_on() {
     return on;
 }
 
+static bool ai65nl_coop_bm64_sk_on() {
+    static const bool on = ai65nl_coop_env_int("GGML_CUDA_AI65NL_BM64_SK", 1) != 0;
+    return on;
+}
+
+static bool ai65nl_coop_group_on() {
+    static const bool on = ai65nl_coop_env_int("GGML_CUDA_AI65NL_COOP_GROUP", 1) != 0;
+    return on;
+}
+
+static bool ai65nl_moe_tc_t1_on() {
+    static const bool on = ai65nl_coop_env_int("GGML_CUDA_AI65NL_MOE_TC_T1", 0) != 0;
+    return on;
+}
+
 // 0 = in-register div45 + SHFL.IDX (0 SMEM, 0 L1, 0 bank conflicts)
 // 1 = read-only L1/TEX __ldg (0 SMEM, 4 KB L1, lowest insn count — default)
 // 2 = legacy 4 KB SMEM LUT (A/B comparison only)
@@ -170,17 +187,12 @@ static __device__ __align__(16) const uint16_t d_ai65_rmag_s8[32] = {
 // Reference GPU dequantize/reconstruct kernel (for GGML_CUDA_AI65NL=0 / pre-Ampere)
 // -----------------------------------------------------------------------------
 
-// Exact branchless FP32 conversion of 4-bit unsigned v4 in {0..15} -> float(v4 + 1) in {1.0f..16.0f} (0 I2F!).
-static __device__ __forceinline__ float ai65_u4_p1_to_f(uint32_t v4) {
-    return __uint_as_float(0x4B000001u + v4) - 8388608.0f;
-}
-
 template <int RB, bool UNROT>
 static __global__ void __launch_bounds__(512) k_ai65nl_reconstruct(
         const uint8_t * __restrict__ src,
         float         * __restrict__ W,
         const int64_t K) {
-    constexpr int UNIT_BYTES = 1728;
+    constexpr int UNIT_BYTES = 1696;
     const int r = threadIdx.x >> 5;
     const int l = threadIdx.x & 31;
     const int64_t nu = K / 128;
@@ -190,14 +202,13 @@ static __global__ void __launch_bounds__(512) k_ai65nl_reconstruct(
     float v[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
     if (live) {
         const uint8_t * unit = src + (static_cast<int64_t>(blockIdx.y) * nu + u) * UNIT_BYTES;
+        const size_t d_off   = (u & 1) ? 0u  : 1664u;
+        const size_t w_off   = (u & 1) ? 32u : 0u;
+        const float d = __half2float(reinterpret_cast<const half *>(unit + d_off)[r]);
         const int col_grp = (l & 15);
-        const int sub_j   = col_grp >> 2; // 0..3 (32-weight sub-block)
-        const uint32_t ds = reinterpret_cast<const uint32_t *>(unit)[r];
-        const float d_top = __half2float(__ushort_as_half(static_cast<uint16_t>(ds)));
-        const float d     = d_top * (ai65_u4_p1_to_f((ds >> (16 + sub_j * 4)) & 0xFu) * 0.0625f);
         const int h       = col_grp >> 3;
         const int p_base  = (col_grp & 7) * 4;
-        const uint32_t * words_hr = reinterpret_cast<const uint32_t *>(unit + 64) + h * (13 * 16) + r;
+        const uint32_t * words_hr = reinterpret_cast<const uint32_t *>(unit + w_off) + h * (13 * 16) + r;
 
 #pragma unroll
         for (int pair_off = 0; pair_off < 4; ++pair_off) {
@@ -467,8 +478,7 @@ static __global__ void __launch_bounds__(256) k_ai65nl_act_s128_rot256(
     const int hl  = lane & 15;
     const int u   = blk * 2 + (lane >> 4);
     if (hl == 0) {
-        // Fold 1/16 sub-scale divisor into Xs at 0 extra instructions: 1/(127*16) = 1/2032.
-        Xs[static_cast<int64_t>(tok) * (K >> 7) + u] = amax * (1.0f / 2032.0f);
+        Xs[static_cast<int64_t>(tok) * (K >> 7) + u] = amax * (1.0f / 127.0f);
     }
 
     const float inv_s = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
@@ -562,8 +572,7 @@ static __global__ void __launch_bounds__(256) k_ai65nl_act_s128_rot128(
     amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 8));
 
     if (hl == 0) {
-        // Fold 1/16 sub-scale divisor into Xs at 0 extra instructions: 1/(127*16) = 1/2032.
-        Xs[static_cast<int64_t>(tok) * nblocks + blk] = amax * (1.0f / 2032.0f);
+        Xs[static_cast<int64_t>(tok) * nblocks + blk] = amax * (1.0f / 127.0f);
     }
 
     const float inv_s = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
@@ -724,11 +733,55 @@ static __device__ __forceinline__ void ai65_mma_s8_magic(
 #endif
 }
 
+static __device__ __forceinline__ void ai65_mma_s8_acc(
+        int (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#ifdef RQ4_PRE_AMPERE
+    __trap(); (void) d; (void) a; (void) b0; (void) b1;
+#else
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+        : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
+}
+
 // -----------------------------------------------------------------------------
 // Few-token Tensor-Core MMV / MMV_CG kernel (T=2..8 dense & MoE ID, T=9..32 dense)
 // Block = 1 slab (16 rows), WARPS=3 or 4 split K units (128 K each), 2-stage per-warp
 // cp.async.cg weight ring, XREG=true (__ldg uint4 B-fragments + __ldg Xs), 0 SMEM LUT.
 // -----------------------------------------------------------------------------
+
+struct ai65_mmv_id_args {
+    const int * hdr;
+    const int * exps;
+    const int * off;
+    const int * rows;
+    const int * cols;
+    const int * tiles;
+    int64_t     nb02;
+};
+
+static __device__ __forceinline__ uint64_t ai65c_l2_evict_first() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint64_t p;
+    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p));
+    return p;
+#else
+    return 0ull;
+#endif
+}
+
+static __device__ __forceinline__ void ai65c_cp_async16_ef(void * smem, const void * gmem, uint64_t policy) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const uint32_t dst = (uint32_t) __cvta_generic_to_shared(smem);
+    asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;"
+        :: "r"(dst), "l"(gmem), "l"(policy) : "memory");
+#else
+    GGML_UNUSED_VARS(smem, gmem, policy);
+    __trap();
+#endif
+}
 
 template <int WARPS, int CG, bool ID, int LUT_MODE>
 static __global__ void __launch_bounds__(WARPS * 32) k_ai65nl_mmv(
@@ -739,9 +792,9 @@ static __global__ void __launch_bounds__(WARPS * 32) k_ai65nl_mmv(
         int64_t ldy,
         int N,
         int K,
-        const ai4k::idmap idm) {
+        const ai65_mmv_id_args idm) {
     static_assert(!ID || CG == 1, "mmv ID uses CG=1 (bn=8)");
-    constexpr int UNIT_BYTES = 1728;
+    constexpr int UNIT_BYTES = 1696;
     constexpr int LUT_BYTES  = (LUT_MODE == 2) ? 4096 : 0;
 
     extern __shared__ __align__(16) uint8_t smem[];
@@ -789,7 +842,7 @@ static __global__ void __launch_bounds__(WARPS * 32) k_ai65nl_mmv(
         }
     };
 
-    constexpr bool CACHE_PTRS = (CG <= 4);
+    constexpr bool CACHE_PTRS = (CG <= 2);
     const int8_t * xr[CACHE_PTRS ? CG : 1];
     const float  * xs_p0[CACHE_PTRS ? CG : 1];
     const float  * xs_p1[CACHE_PTRS ? CG : 1];
@@ -812,13 +865,14 @@ static __global__ void __launch_bounds__(WARPS * 32) k_ai65nl_mmv(
 
     uint8_t * const warp_ring = ring_base + warp * (2 * UNIT_BYTES);
     auto load_unit = [&](int u, int stage) {
+        const uint64_t l2_policy = ai65c_l2_evict_first();
         uint8_t       * dst = warp_ring + stage * UNIT_BYTES;
         const uint8_t * src = W_slab + static_cast<int64_t>(u) * UNIT_BYTES;
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const int idx = i * 32 + lane;
-            if (idx < 108) {
-                ai4k::cp_async16(dst + idx * 16, src + idx * 16, true);
+            if (idx < 106) {
+                ai65c_cp_async16_ef(dst + idx * 16, src + idx * 16, l2_policy);
             }
         }
         ai4k::cp_async_commit();
@@ -876,12 +930,13 @@ static __global__ void __launch_bounds__(WARPS * 32) k_ai65nl_mmv(
         __syncwarp();
 
         const uint8_t  * unit_s = warp_ring + stage * UNIT_BYTES;
-        const uint32_t * sds    = reinterpret_cast<const uint32_t *>(unit_s);
-        const uint32_t * sw_h0  = reinterpret_cast<const uint32_t *>(unit_s + 64);
+        const int        u_odd  = ((WARPS & 1) == 0) ? (warp & 1) : (u & 1);
+        const half     * sd     = reinterpret_cast<const half *>(unit_s + (u_odd ? 0 : 1664));
+        const uint32_t * sw_h0  = reinterpret_cast<const uint32_t *>(unit_s + (u_odd ? 32 : 0));
         const uint32_t * sw_h1  = sw_h0 + 13 * 16;
 
-        const uint32_t ds0 = sds[g];
-        const uint32_t ds1 = sds[g + 8];
+        const float d0 = __half2float(sd[g]);
+        const float d1 = __half2float(sd[g + 8]);
 
         if constexpr (CACHE_PTRS) {
             uint4 x0[CG], x1[CG];
@@ -906,96 +961,49 @@ static __global__ void __launch_bounds__(WARPS * 32) k_ai65nl_mmv(
                 }
             }
 
-            float s[CG][4];
+            int p[CG][4];
             uint32_t a[4];
 
-            {
-                ai65_decode_a_frag<LUT_MODE>(sw_h0, s_lut, r_mag, jo0, a);
-                const float m0 = ai65_u4_p1_to_f((ds0 >> 16) & 0xFu);
-                const float m1 = ai65_u4_p1_to_f((ds1 >> 16) & 0xFu);
+            ai65_decode_a_frag<LUT_MODE>(sw_h0, s_lut, r_mag, jo0, a);
 #pragma unroll
-                for (int cg = 0; cg < CG; ++cg) {
-                    int p[4];
-                    ai65_mma_s8_magic(p, a, x0[cg].x, x0[cg].y, MAGIC_I2F);
-                    s[cg][0] = (__int_as_float(p[0]) - MAGIC_SUB) * m0;
-                    s[cg][1] = (__int_as_float(p[1]) - MAGIC_SUB) * m0;
-                    s[cg][2] = (__int_as_float(p[2]) - MAGIC_SUB) * m1;
-                    s[cg][3] = (__int_as_float(p[3]) - MAGIC_SUB) * m1;
-                }
-            }
-            {
-                ai65_decode_a_frag<LUT_MODE>(sw_h0, s_lut, r_mag, jo1, a);
-                const float m0 = ai65_u4_p1_to_f((ds0 >> 20) & 0xFu);
-                const float m1 = ai65_u4_p1_to_f((ds1 >> 20) & 0xFu);
-#pragma unroll
-                for (int cg = 0; cg < CG; ++cg) {
-                    int p[4];
-                    ai65_mma_s8_magic(p, a, x0[cg].z, x0[cg].w, MAGIC_I2F);
-                    s[cg][0] = __fmaf_rn(__int_as_float(p[0]) - MAGIC_SUB, m0, s[cg][0]);
-                    s[cg][1] = __fmaf_rn(__int_as_float(p[1]) - MAGIC_SUB, m0, s[cg][1]);
-                    s[cg][2] = __fmaf_rn(__int_as_float(p[2]) - MAGIC_SUB, m1, s[cg][2]);
-                    s[cg][3] = __fmaf_rn(__int_as_float(p[3]) - MAGIC_SUB, m1, s[cg][3]);
-                }
-            }
-            {
-                ai65_decode_a_frag<LUT_MODE>(sw_h1, s_lut, r_mag, jo0, a);
-                const float m0 = ai65_u4_p1_to_f((ds0 >> 24) & 0xFu);
-                const float m1 = ai65_u4_p1_to_f((ds1 >> 24) & 0xFu);
-#pragma unroll
-                for (int cg = 0; cg < CG; ++cg) {
-                    int p[4];
-                    ai65_mma_s8_magic(p, a, x1[cg].x, x1[cg].y, MAGIC_I2F);
-                    s[cg][0] = __fmaf_rn(__int_as_float(p[0]) - MAGIC_SUB, m0, s[cg][0]);
-                    s[cg][1] = __fmaf_rn(__int_as_float(p[1]) - MAGIC_SUB, m0, s[cg][1]);
-                    s[cg][2] = __fmaf_rn(__int_as_float(p[2]) - MAGIC_SUB, m1, s[cg][2]);
-                    s[cg][3] = __fmaf_rn(__int_as_float(p[3]) - MAGIC_SUB, m1, s[cg][3]);
-                }
-            }
-            {
-                ai65_decode_a_frag<LUT_MODE>(sw_h1, s_lut, r_mag, jo1, a);
-                const float m0 = ai65_u4_p1_to_f((ds0 >> 28) & 0xFu);
-                const float m1 = ai65_u4_p1_to_f((ds1 >> 28) & 0xFu);
-#pragma unroll
-                for (int cg = 0; cg < CG; ++cg) {
-                    int p[4];
-                    ai65_mma_s8_magic(p, a, x1[cg].z, x1[cg].w, MAGIC_I2F);
-                    s[cg][0] = __fmaf_rn(__int_as_float(p[0]) - MAGIC_SUB, m0, s[cg][0]);
-                    s[cg][1] = __fmaf_rn(__int_as_float(p[1]) - MAGIC_SUB, m0, s[cg][1]);
-                    s[cg][2] = __fmaf_rn(__int_as_float(p[2]) - MAGIC_SUB, m1, s[cg][2]);
-                    s[cg][3] = __fmaf_rn(__int_as_float(p[3]) - MAGIC_SUB, m1, s[cg][3]);
-                }
+            for (int cg = 0; cg < CG; ++cg) {
+                ai65_mma_s8_magic(p[cg], a, x0[cg].x, x0[cg].y, MAGIC_I2F);
             }
 
-            const float d0 = __half2float(__ushort_as_half(static_cast<uint16_t>(ds0)));
-            const float d1 = __half2float(__ushort_as_half(static_cast<uint16_t>(ds1)));
+            ai65_decode_a_frag<LUT_MODE>(sw_h0, s_lut, r_mag, jo1, a);
+#pragma unroll
+            for (int cg = 0; cg < CG; ++cg) {
+                ai65_mma_s8_acc(p[cg], a, x0[cg].z, x0[cg].w);
+            }
+
+            ai65_decode_a_frag<LUT_MODE>(sw_h1, s_lut, r_mag, jo0, a);
+#pragma unroll
+            for (int cg = 0; cg < CG; ++cg) {
+                ai65_mma_s8_acc(p[cg], a, x1[cg].x, x1[cg].y);
+            }
+
+            ai65_decode_a_frag<LUT_MODE>(sw_h1, s_lut, r_mag, jo1, a);
+#pragma unroll
+            for (int cg = 0; cg < CG; ++cg) {
+                ai65_mma_s8_acc(p[cg], a, x1[cg].z, x1[cg].w);
+            }
+
 #pragma unroll
             for (int cg = 0; cg < CG; ++cg) {
                 const float dx0 = xs_p0[cg] ? __ldg(xs_p0[cg] + u) : 0.0f;
                 const float dx1 = xs_p1[cg] ? __ldg(xs_p1[cg] + u) : 0.0f;
-                acc[cg][0] = __fmaf_rn(s[cg][0], d0 * dx0, acc[cg][0]);
-                acc[cg][1] = __fmaf_rn(s[cg][1], d0 * dx1, acc[cg][1]);
-                acc[cg][2] = __fmaf_rn(s[cg][2], d1 * dx0, acc[cg][2]);
-                acc[cg][3] = __fmaf_rn(s[cg][3], d1 * dx1, acc[cg][3]);
+                acc[cg][0] = __fmaf_rn(__int_as_float(p[cg][0]) - MAGIC_SUB, d0 * dx0, acc[cg][0]);
+                acc[cg][1] = __fmaf_rn(__int_as_float(p[cg][1]) - MAGIC_SUB, d0 * dx1, acc[cg][1]);
+                acc[cg][2] = __fmaf_rn(__int_as_float(p[cg][2]) - MAGIC_SUB, d1 * dx0, acc[cg][2]);
+                acc[cg][3] = __fmaf_rn(__int_as_float(p[cg][3]) - MAGIC_SUB, d1 * dx1, acc[cg][3]);
             }
         } else {
-            // Wide MMV (CG=6, 8 -> N=33..64 or 2-tile N=65..128): decode W ONCE, stream X per cg to keep regs low (0 spills!).
+            // Wide MMV (CG=6, 8 -> N=33..64 or 2-tile N=65..128): decode W ONCE, stream X per cg to keep regs <= 96 (0 spills!).
             uint32_t a[4][4];
             ai65_decode_a_frag<LUT_MODE>(sw_h0, s_lut, r_mag, jo0, a[0]);
             ai65_decode_a_frag<LUT_MODE>(sw_h0, s_lut, r_mag, jo1, a[1]);
             ai65_decode_a_frag<LUT_MODE>(sw_h1, s_lut, r_mag, jo0, a[2]);
             ai65_decode_a_frag<LUT_MODE>(sw_h1, s_lut, r_mag, jo1, a[3]);
-
-            const float d0 = __half2float(__ushort_as_half(static_cast<uint16_t>(ds0)));
-            const float d1 = __half2float(__ushort_as_half(static_cast<uint16_t>(ds1)));
-
-            const float m0_0 = ai65_u4_p1_to_f((ds0 >> 16) & 0xFu);
-            const float m0_1 = ai65_u4_p1_to_f((ds0 >> 20) & 0xFu);
-            const float m0_2 = ai65_u4_p1_to_f((ds0 >> 24) & 0xFu);
-            const float m0_3 = ai65_u4_p1_to_f((ds0 >> 28) & 0xFu);
-            const float m1_0 = ai65_u4_p1_to_f((ds1 >> 16) & 0xFu);
-            const float m1_1 = ai65_u4_p1_to_f((ds1 >> 20) & 0xFu);
-            const float m1_2 = ai65_u4_p1_to_f((ds1 >> 24) & 0xFu);
-            const float m1_3 = ai65_u4_p1_to_f((ds1 >> 28) & 0xFu);
 
 #pragma unroll
             for (int cg = 0; cg < CG; ++cg) {
@@ -1014,37 +1022,18 @@ static __global__ void __launch_bounds__(WARPS * 32) k_ai65nl_mmv(
                 }
                 int p[4];
                 ai65_mma_s8_magic(p, a[0], xv0.x, xv0.y, MAGIC_I2F);
-                float s0 = (__int_as_float(p[0]) - MAGIC_SUB) * m0_0;
-                float s1 = (__int_as_float(p[1]) - MAGIC_SUB) * m0_0;
-                float s2 = (__int_as_float(p[2]) - MAGIC_SUB) * m1_0;
-                float s3 = (__int_as_float(p[3]) - MAGIC_SUB) * m1_0;
-
-                ai65_mma_s8_magic(p, a[1], xv0.z, xv0.w, MAGIC_I2F);
-                s0 = __fmaf_rn(__int_as_float(p[0]) - MAGIC_SUB, m0_1, s0);
-                s1 = __fmaf_rn(__int_as_float(p[1]) - MAGIC_SUB, m0_1, s1);
-                s2 = __fmaf_rn(__int_as_float(p[2]) - MAGIC_SUB, m1_1, s2);
-                s3 = __fmaf_rn(__int_as_float(p[3]) - MAGIC_SUB, m1_1, s3);
-
-                ai65_mma_s8_magic(p, a[2], xv1.x, xv1.y, MAGIC_I2F);
-                s0 = __fmaf_rn(__int_as_float(p[0]) - MAGIC_SUB, m0_2, s0);
-                s1 = __fmaf_rn(__int_as_float(p[1]) - MAGIC_SUB, m0_2, s1);
-                s2 = __fmaf_rn(__int_as_float(p[2]) - MAGIC_SUB, m1_2, s2);
-                s3 = __fmaf_rn(__int_as_float(p[3]) - MAGIC_SUB, m1_2, s3);
-
-                ai65_mma_s8_magic(p, a[3], xv1.z, xv1.w, MAGIC_I2F);
-                s0 = __fmaf_rn(__int_as_float(p[0]) - MAGIC_SUB, m0_3, s0);
-                s1 = __fmaf_rn(__int_as_float(p[1]) - MAGIC_SUB, m0_3, s1);
-                s2 = __fmaf_rn(__int_as_float(p[2]) - MAGIC_SUB, m1_3, s2);
-                s3 = __fmaf_rn(__int_as_float(p[3]) - MAGIC_SUB, m1_3, s3);
+                ai65_mma_s8_acc(p,   a[1], xv0.z, xv0.w);
+                ai65_mma_s8_acc(p,   a[2], xv1.x, xv1.y);
+                ai65_mma_s8_acc(p,   a[3], xv1.z, xv1.w);
 
                 const int c0 = cg_col0 + 2 * t;
                 const int c1 = c0 + 1;
                 const float dx0 = (c0 < N) ? __ldg(Xs + static_cast<int64_t>(c0) * nk + u) : 0.0f;
                 const float dx1 = (c1 < N) ? __ldg(Xs + static_cast<int64_t>(c1) * nk + u) : 0.0f;
-                acc[cg][0] = __fmaf_rn(s0, d0 * dx0, acc[cg][0]);
-                acc[cg][1] = __fmaf_rn(s1, d0 * dx1, acc[cg][1]);
-                acc[cg][2] = __fmaf_rn(s2, d1 * dx0, acc[cg][2]);
-                acc[cg][3] = __fmaf_rn(s3, d1 * dx1, acc[cg][3]);
+                acc[cg][0] = __fmaf_rn(__int_as_float(p[0]) - MAGIC_SUB, d0 * dx0, acc[cg][0]);
+                acc[cg][1] = __fmaf_rn(__int_as_float(p[1]) - MAGIC_SUB, d0 * dx1, acc[cg][1]);
+                acc[cg][2] = __fmaf_rn(__int_as_float(p[2]) - MAGIC_SUB, d1 * dx0, acc[cg][2]);
+                acc[cg][3] = __fmaf_rn(__int_as_float(p[3]) - MAGIC_SUB, d1 * dx1, acc[cg][3]);
             }
         }
 
@@ -1126,10 +1115,10 @@ static __global__ void __launch_bounds__(256, MINB) gemm_s8_ai65nl_v2(
     constexpr int M_SLABS       = 8;
     constexpr int THREADS       = 256;
     constexpr int NTI           = BN / 8;             // 16 for BN=128, 8 for BN=64
-    constexpr int NTB           = (BN == 64) ? 1 : 4; // BN=64 steps by 8 cols (tight MoE tail_skip + <=120 regs, 2 CTAs/SM)
-    constexpr int UNIT_BYTES    = 1728;
-    constexpr int W_CHUNKS      = M_SLABS * 108;      // 864 x 16B
-    constexpr int W_ITERS       = 4;                  // ceil(864 / 256)
+    constexpr int NTB           = (BN == 64) ? 1 : 2; // BN=64 steps by 8 cols; BN=128 steps by 16 cols (exact tail_skip for N=80/96!)
+    constexpr int UNIT_BYTES    = 1696;
+    constexpr int W_CHUNKS      = M_SLABS * 106;      // 848 x 16B
+    constexpr int W_ITERS       = 4;                  // ceil(848 / 256)
     constexpr int W_STAGE_BYTES = M_SLABS * UNIT_BYTES; // 13,568 B
     constexpr int X_STAGE_BYTES = BN * 128;           // 16,384 B (BN=128) or 8,192 B (BN=64)
     constexpr int XS_STAGE_BYTES = BN * 4;            // 512 B or 256 B
@@ -1191,8 +1180,8 @@ static __global__ void __launch_bounds__(256, MINB) gemm_s8_ai65nl_v2(
         for (int r = 0; r < W_ITERS; ++r) {
             const int i = r * THREADS + tid;
             if (i < W_CHUNKS) {
-                const int ms  = i / 108;
-                const int chk = i - ms * 108;
+                const int ms  = i / 106;
+                const int chk = i - ms * 106;
                 w_ok[r]        = (slab0 + ms) < nslab;
                 w_base_ptrs[r] = w_ok[r] ? (W + static_cast<int64_t>(slab0 + ms) * unit_stride + chk * 16) : W;
                 w_smem_offs[r] = ms * UNIT_BYTES + chk * 16;
@@ -1204,27 +1193,25 @@ static __global__ void __launch_bounds__(256, MINB) gemm_s8_ai65nl_v2(
         }
     }
 
-    const int8_t * x_base_ptrs[(BN == 128) ? X_ITERS : 1];
-    int  x_smem_offs[(BN == 128) ? X_ITERS : 1];
-    bool x_ok[(BN == 128) ? X_ITERS : 1];
-    if constexpr (BN == 128) {
+    const int8_t * x_base_ptrs[X_ITERS];
+    int  x_smem_offs[X_ITERS];
+    bool x_ok[X_ITERS];
 #pragma unroll
-        for (int it = 0; it < X_ITERS; ++it) {
-            const int i   = it * THREADS + tid;
-            const int col = i >> 3;
-            const int p   = i & 7;
-            const int xp  = p ^ (col & 7); // XOR swizzle -> 0 LDS.128 bank conflicts!
-            x_ok[it]        = (col < N);
-            const int xrow  = x_ok[it] ? (ID ? srow[col] : (n0 + col)) : 0;
-            x_base_ptrs[it] = Xq + static_cast<int64_t>(xrow) * K + p * 16;
-            x_smem_offs[it] = col * 128 + xp * 16;
-        }
+    for (int it = 0; it < X_ITERS; ++it) {
+        const int i   = it * THREADS + tid;
+        const int col = i >> 3;
+        const int p   = i & 7;
+        const int xp  = p ^ (col & 7); // XOR swizzle -> 0 LDS.128 bank conflicts!
+        x_ok[it]        = (col < N);
+        const int xrow  = x_ok[it] ? (ID ? srow[col] : (n0 + col)) : 0;
+        x_base_ptrs[it] = Xq + static_cast<int64_t>(xrow) * K + p * 16;
+        x_smem_offs[it] = col * 128 + xp * 16;
     }
 
     const bool xs_active = (tid < BN);
     const bool xs_ok     = (tid < N);
     const int  xs_row    = (xs_active && xs_ok) ? (ID ? srow[tid] : (n0 + tid)) : 0;
-    const float * const xs_base_ptr = (BN == 128) ? (Xs + static_cast<int64_t>(xs_row) * nk) : nullptr;
+    const float * const xs_base_ptr = Xs + static_cast<int64_t>(xs_row) * nk;
 
     auto issue_stage = [&](int kc, int st_off) {
         if (kc >= nk) {
@@ -1243,8 +1230,8 @@ static __global__ void __launch_bounds__(256, MINB) gemm_s8_ai65nl_v2(
             for (int r = 0; r < W_ITERS; ++r) {
                 const int i = r * THREADS + tid;
                 if (r < 3 || tid < (W_CHUNKS - 3 * THREADS)) {
-                    const int ms  = i / 108;
-                    const int chk = i - ms * 108;
+                    const int ms  = i / 106;
+                    const int chk = i - ms * 106;
                     const bool ok = (slab0 + ms) < nslab;
                     const uint8_t * const src_w = ok
                         ? (W + static_cast<int64_t>(slab0 + ms) * unit_stride + static_cast<int64_t>(kc) * UNIT_BYTES + chk * 16)
@@ -1254,29 +1241,12 @@ static __global__ void __launch_bounds__(256, MINB) gemm_s8_ai65nl_v2(
             }
         }
         uint8_t * const sx = st + W_STAGE_BYTES;
-        if constexpr (BN == 128) {
 #pragma unroll
-            for (int it = 0; it < X_ITERS; ++it) {
-                ai4k::cp_async16(sx + x_smem_offs[it], x_base_ptrs[it] + static_cast<int64_t>(kc) * 128, x_ok[it]);
-            }
-            if (xs_active) {
-                ai4k::cp_async4(sx + X_STAGE_BYTES + tid * 4, xs_base_ptr + kc, xs_ok);
-            }
-        } else {
-#pragma unroll
-            for (int it = 0; it < X_ITERS; ++it) {
-                const int i   = it * THREADS + tid;
-                const int col = i >> 3;
-                const int p   = i & 7;
-                const int xp  = p ^ (col & 7);
-                const bool ok = (col < N);
-                const int xrow = ok ? (ID ? srow[col] : (n0 + col)) : 0;
-                const int8_t * const src_x = Xq + static_cast<int64_t>(xrow) * K + static_cast<int64_t>(kc) * 128 + p * 16;
-                ai4k::cp_async16(sx + col * 128 + xp * 16, src_x, ok);
-            }
-            if (xs_active) {
-                ai4k::cp_async4(sx + X_STAGE_BYTES + tid * 4, Xs + static_cast<int64_t>(xs_row) * nk + kc, xs_ok);
-            }
+        for (int it = 0; it < X_ITERS; ++it) {
+            ai4k::cp_async16(sx + x_smem_offs[it], x_base_ptrs[it] + static_cast<int64_t>(kc) * 128, x_ok[it]);
+        }
+        if (xs_active) {
+            ai4k::cp_async4(sx + X_STAGE_BYTES + tid * 4, xs_base_ptr + kc, xs_ok);
         }
     };
 
@@ -1317,8 +1287,8 @@ static __global__ void __launch_bounds__(256, MINB) gemm_s8_ai65nl_v2(
 
         const uint8_t  * const st    = stage_mem + st_cur_off;
         const uint8_t  * const swb   = st + warp * UNIT_BYTES;
-        const uint32_t * const sds   = reinterpret_cast<const uint32_t *>(swb);
-        const uint32_t * const sw_h0 = reinterpret_cast<const uint32_t *>(swb + 64);
+        const half     * const sd    = reinterpret_cast<const half *>(swb + ((kc & 1) ? 0 : 1664));
+        const uint32_t * const sw_h0 = reinterpret_cast<const uint32_t *>(swb + ((kc & 1) ? 32 : 0));
         const uint32_t * const sw_h1 = sw_h0 + 13 * 16;
         const uint8_t  * const sx    = st + W_STAGE_BYTES;
         const float    * const sxs   = reinterpret_cast<const float *>(sx + X_STAGE_BYTES);
@@ -1330,93 +1300,53 @@ static __global__ void __launch_bounds__(256, MINB) gemm_s8_ai65nl_v2(
         ai65_decode_a_frag<LUT_MODE>(sw_h1, s_lut, r_mag, jo0, a[2]);
         ai65_decode_a_frag<LUT_MODE>(sw_h1, s_lut, r_mag, jo1, a[3]);
 
-        const uint32_t ds0 = sds[g];
-        const uint32_t ds1 = sds[g + 8];
-        const float d0 = __half2float(__ushort_as_half(static_cast<uint16_t>(ds0)));
-        const float d1 = __half2float(__ushort_as_half(static_cast<uint16_t>(ds1)));
+        const float d0 = __half2float(sd[g]);
+        const float d1 = __half2float(sd[g + 8]);
 
 #pragma unroll
         for (int nb = 0; nb < NTI; nb += NTB) {
-            if constexpr (ID || BN == 64) {
-                if (nb * 8 >= N) {
-                    continue; // tail_skip for narrow MoE & BN=64 dense tiles (also keeps MINB=2 <=128 regs, 0 spills!)
-                }
+            if (nb * 8 >= N) {
+                break; // exact tail_skip for ALL BN=64/128 dense & MoE (cuts lmhead T=80 by 37.5%, T=96 by 25%!)
             }
             uint4 xf[NTB][2];
+            float dx[NTB][2];
 #pragma unroll
             for (int u = 0; u < NTB; ++u) {
                 const int c = (nb + u) * 8 + g;
                 xf[u][0] = *reinterpret_cast<const uint4 *>(sx + c * 128 + xp0 * 16);
                 xf[u][1] = *reinterpret_cast<const uint4 *>(sx + c * 128 + xp1 * 16);
+                dx[u][0] = sxs[(nb + u) * 8 + 2 * t];
+                dx[u][1] = sxs[(nb + u) * 8 + 2 * t + 1];
             }
 
-            // Streaming per-j mma_s8_magic -> FP32 sub-scale accumulation (s32_facc: 0 I2FP, 0 IMAD, 0 spills!)
-            float fs[NTB][4];
-            {
-                const float m0 = ai65_u4_p1_to_f((ds0 >> 16) & 0xFu);
-                const float m1 = ai65_u4_p1_to_f((ds1 >> 16) & 0xFu);
+            int p[NTB][4];
 #pragma unroll
-                for (int u = 0; u < NTB; ++u) {
-                    int p[4];
-                    ai65_mma_s8_magic(p, a[0], xf[u][0].x, xf[u][0].y, MAGIC_I2F);
-                    fs[u][0] = (__int_as_float(p[0]) - MAGIC_SUB) * m0;
-                    fs[u][1] = (__int_as_float(p[1]) - MAGIC_SUB) * m0;
-                    fs[u][2] = (__int_as_float(p[2]) - MAGIC_SUB) * m1;
-                    fs[u][3] = (__int_as_float(p[3]) - MAGIC_SUB) * m1;
-                }
+            for (int u = 0; u < NTB; ++u) {
+                ai65_mma_s8_magic(p[u], a[0], xf[u][0].x, xf[u][0].y, MAGIC_I2F);
             }
-            {
-                const float m0 = ai65_u4_p1_to_f((ds0 >> 20) & 0xFu);
-                const float m1 = ai65_u4_p1_to_f((ds1 >> 20) & 0xFu);
 #pragma unroll
-                for (int u = 0; u < NTB; ++u) {
-                    int p[4];
-                    ai65_mma_s8_magic(p, a[1], xf[u][0].z, xf[u][0].w, MAGIC_I2F);
-                    fs[u][0] = __fmaf_rn(__int_as_float(p[0]) - MAGIC_SUB, m0, fs[u][0]);
-                    fs[u][1] = __fmaf_rn(__int_as_float(p[1]) - MAGIC_SUB, m0, fs[u][1]);
-                    fs[u][2] = __fmaf_rn(__int_as_float(p[2]) - MAGIC_SUB, m1, fs[u][2]);
-                    fs[u][3] = __fmaf_rn(__int_as_float(p[3]) - MAGIC_SUB, m1, fs[u][3]);
-                }
+            for (int u = 0; u < NTB; ++u) {
+                ai65_mma_s8_acc(p[u], a[1], xf[u][0].z, xf[u][0].w);
             }
-            {
-                const float m0 = ai65_u4_p1_to_f((ds0 >> 24) & 0xFu);
-                const float m1 = ai65_u4_p1_to_f((ds1 >> 24) & 0xFu);
 #pragma unroll
-                for (int u = 0; u < NTB; ++u) {
-                    int p[4];
-                    ai65_mma_s8_magic(p, a[2], xf[u][1].x, xf[u][1].y, MAGIC_I2F);
-                    fs[u][0] = __fmaf_rn(__int_as_float(p[0]) - MAGIC_SUB, m0, fs[u][0]);
-                    fs[u][1] = __fmaf_rn(__int_as_float(p[1]) - MAGIC_SUB, m0, fs[u][1]);
-                    fs[u][2] = __fmaf_rn(__int_as_float(p[2]) - MAGIC_SUB, m1, fs[u][2]);
-                    fs[u][3] = __fmaf_rn(__int_as_float(p[3]) - MAGIC_SUB, m1, fs[u][3]);
-                }
+            for (int u = 0; u < NTB; ++u) {
+                ai65_mma_s8_acc(p[u], a[2], xf[u][1].x, xf[u][1].y);
             }
-            {
-                const float m0 = ai65_u4_p1_to_f((ds0 >> 28) & 0xFu);
-                const float m1 = ai65_u4_p1_to_f((ds1 >> 28) & 0xFu);
 #pragma unroll
-                for (int u = 0; u < NTB; ++u) {
-                    int p[4];
-                    ai65_mma_s8_magic(p, a[3], xf[u][1].z, xf[u][1].w, MAGIC_I2F);
-                    fs[u][0] = __fmaf_rn(__int_as_float(p[0]) - MAGIC_SUB, m0, fs[u][0]);
-                    fs[u][1] = __fmaf_rn(__int_as_float(p[1]) - MAGIC_SUB, m0, fs[u][1]);
-                    fs[u][2] = __fmaf_rn(__int_as_float(p[2]) - MAGIC_SUB, m1, fs[u][2]);
-                    fs[u][3] = __fmaf_rn(__int_as_float(p[3]) - MAGIC_SUB, m1, fs[u][3]);
-                }
+            for (int u = 0; u < NTB; ++u) {
+                ai65_mma_s8_acc(p[u], a[3], xf[u][1].z, xf[u][1].w);
             }
 
 #pragma unroll
             for (int u = 0; u < NTB; ++u) {
-                const float dx0 = sxs[(nb + u) * 8 + 2 * t];
-                const float dx1 = sxs[(nb + u) * 8 + 2 * t + 1];
-                const float s00 = d0 * dx0;
-                const float s01 = d0 * dx1;
-                const float s10 = d1 * dx0;
-                const float s11 = d1 * dx1;
-                acc[nb + u][0] = __fmaf_rn(fs[u][0], s00, acc[nb + u][0]);
-                acc[nb + u][1] = __fmaf_rn(fs[u][1], s01, acc[nb + u][1]);
-                acc[nb + u][2] = __fmaf_rn(fs[u][2], s10, acc[nb + u][2]);
-                acc[nb + u][3] = __fmaf_rn(fs[u][3], s11, acc[nb + u][3]);
+                const float s00 = d0 * dx[u][0];
+                const float s01 = d0 * dx[u][1];
+                const float s10 = d1 * dx[u][0];
+                const float s11 = d1 * dx[u][1];
+                acc[nb + u][0] = __fmaf_rn(__int_as_float(p[u][0]) - MAGIC_SUB, s00, acc[nb + u][0]);
+                acc[nb + u][1] = __fmaf_rn(__int_as_float(p[u][1]) - MAGIC_SUB, s01, acc[nb + u][1]);
+                acc[nb + u][2] = __fmaf_rn(__int_as_float(p[u][2]) - MAGIC_SUB, s10, acc[nb + u][2]);
+                acc[nb + u][3] = __fmaf_rn(__int_as_float(p[u][3]) - MAGIC_SUB, s11, acc[nb + u][3]);
             }
         }
 
@@ -1471,9 +1401,9 @@ static __global__ void __launch_bounds__(128, (STAGES == 2) ? 4 : 2) gemm_s8_ai6
     constexpr int BN             = 64;
     constexpr int THREADS        = 128;
     constexpr int NTI_W          = 4; // 32 cols per warp (2 N-halves)
-    constexpr int UNIT_BYTES     = 1728;
-    constexpr int W_CHUNKS       = M_SLABS * 108; // 216 x 16B
-    constexpr int W_ITERS        = 2;             // ceil(216 / 128)
+    constexpr int UNIT_BYTES     = 1696;
+    constexpr int W_CHUNKS       = M_SLABS * 106; // 212 x 16B
+    constexpr int W_ITERS        = 2;             // ceil(212 / 128)
     constexpr int W_STAGE_BYTES  = M_SLABS * UNIT_BYTES; // 3,392 B
     constexpr int X_STAGE_BYTES  = BN * 128;             // 8,192 B
     constexpr int XS_STAGE_BYTES = BN * 4;               //   256 B
@@ -1516,8 +1446,8 @@ static __global__ void __launch_bounds__(128, (STAGES == 2) ? 4 : 2) gemm_s8_ai6
     for (int r = 0; r < W_ITERS; ++r) {
         const int i = r * THREADS + tid;
         if (i < W_CHUNKS) {
-            const int sm_s = i / 108;
-            const int chk  = i - sm_s * 108;
+            const int sm_s = i / 106;
+            const int chk  = i - sm_s * 106;
             w_ok[r]        = (slab0 + sm_s) < nslab;
             w_base_ptrs[r] = w_ok[r] ? (W + static_cast<int64_t>(slab0 + sm_s) * unit_stride + chk * 16) : W;
             w_smem_offs[r] = sm_s * UNIT_BYTES + chk * 16;
@@ -1606,8 +1536,8 @@ static __global__ void __launch_bounds__(128, (STAGES == 2) ? 4 : 2) gemm_s8_ai6
 
         const uint8_t  * const st    = stage_mem + st_cur_off;
         const uint8_t  * const swb   = st + ms * UNIT_BYTES;
-        const uint32_t * const sds   = reinterpret_cast<const uint32_t *>(swb);
-        const uint32_t * const sw_h0 = reinterpret_cast<const uint32_t *>(swb + 64);
+        const half     * const sd    = reinterpret_cast<const half *>(swb + ((kc & 1) ? 0 : 1664));
+        const uint32_t * const sw_h0 = reinterpret_cast<const uint32_t *>(swb + ((kc & 1) ? 32 : 0));
         const uint32_t * const sw_h1 = sw_h0 + 13 * 16;
         const uint8_t  * const sx    = st + W_STAGE_BYTES;
         const float    * const sxs   = reinterpret_cast<const float *>(sx + X_STAGE_BYTES);
@@ -1618,18 +1548,8 @@ static __global__ void __launch_bounds__(128, (STAGES == 2) ? 4 : 2) gemm_s8_ai6
         ai65_decode_a_frag<LUT_MODE>(sw_h1, s_lut, r_mag, jo0, a[2]);
         ai65_decode_a_frag<LUT_MODE>(sw_h1, s_lut, r_mag, jo1, a[3]);
 
-        const uint32_t ds0 = sds[g];
-        const uint32_t ds1 = sds[g + 8];
-        const float d0 = __half2float(__ushort_as_half(static_cast<uint16_t>(ds0)));
-        const float d1 = __half2float(__ushort_as_half(static_cast<uint16_t>(ds1)));
-        const float m0_0 = ai65_u4_p1_to_f((ds0 >> 16) & 0xFu);
-        const float m0_1 = ai65_u4_p1_to_f((ds0 >> 20) & 0xFu);
-        const float m0_2 = ai65_u4_p1_to_f((ds0 >> 24) & 0xFu);
-        const float m0_3 = ai65_u4_p1_to_f((ds0 >> 28) & 0xFu);
-        const float m1_0 = ai65_u4_p1_to_f((ds1 >> 16) & 0xFu);
-        const float m1_1 = ai65_u4_p1_to_f((ds1 >> 20) & 0xFu);
-        const float m1_2 = ai65_u4_p1_to_f((ds1 >> 24) & 0xFu);
-        const float m1_3 = ai65_u4_p1_to_f((ds1 >> 28) & 0xFu);
+        const float d0 = __half2float(sd[g]);
+        const float d1 = __half2float(sd[g + 8]);
 
 #pragma unroll
         for (int u = 0; u < NTI_W; ++u) {
@@ -1645,33 +1565,14 @@ static __global__ void __launch_bounds__(128, (STAGES == 2) ? 4 : 2) gemm_s8_ai6
 
             int p[4];
             ai65_mma_s8_magic(p, a[0], xf0.x, xf0.y, MAGIC_I2F);
-            float s0 = (__int_as_float(p[0]) - MAGIC_SUB) * m0_0;
-            float s1 = (__int_as_float(p[1]) - MAGIC_SUB) * m0_0;
-            float s2 = (__int_as_float(p[2]) - MAGIC_SUB) * m1_0;
-            float s3 = (__int_as_float(p[3]) - MAGIC_SUB) * m1_0;
+            ai65_mma_s8_acc(p,   a[1], xf0.z, xf0.w);
+            ai65_mma_s8_acc(p,   a[2], xf1.x, xf1.y);
+            ai65_mma_s8_acc(p,   a[3], xf1.z, xf1.w);
 
-            ai65_mma_s8_magic(p, a[1], xf0.z, xf0.w, MAGIC_I2F);
-            s0 = __fmaf_rn(__int_as_float(p[0]) - MAGIC_SUB, m0_1, s0);
-            s1 = __fmaf_rn(__int_as_float(p[1]) - MAGIC_SUB, m0_1, s1);
-            s2 = __fmaf_rn(__int_as_float(p[2]) - MAGIC_SUB, m1_1, s2);
-            s3 = __fmaf_rn(__int_as_float(p[3]) - MAGIC_SUB, m1_1, s3);
-
-            ai65_mma_s8_magic(p, a[2], xf1.x, xf1.y, MAGIC_I2F);
-            s0 = __fmaf_rn(__int_as_float(p[0]) - MAGIC_SUB, m0_2, s0);
-            s1 = __fmaf_rn(__int_as_float(p[1]) - MAGIC_SUB, m0_2, s1);
-            s2 = __fmaf_rn(__int_as_float(p[2]) - MAGIC_SUB, m1_2, s2);
-            s3 = __fmaf_rn(__int_as_float(p[3]) - MAGIC_SUB, m1_2, s3);
-
-            ai65_mma_s8_magic(p, a[3], xf1.z, xf1.w, MAGIC_I2F);
-            s0 = __fmaf_rn(__int_as_float(p[0]) - MAGIC_SUB, m0_3, s0);
-            s1 = __fmaf_rn(__int_as_float(p[1]) - MAGIC_SUB, m0_3, s1);
-            s2 = __fmaf_rn(__int_as_float(p[2]) - MAGIC_SUB, m1_3, s2);
-            s3 = __fmaf_rn(__int_as_float(p[3]) - MAGIC_SUB, m1_3, s3);
-
-            acc[u][0] = __fmaf_rn(s0, d0 * dx0, acc[u][0]);
-            acc[u][1] = __fmaf_rn(s1, d0 * dx1, acc[u][1]);
-            acc[u][2] = __fmaf_rn(s2, d1 * dx0, acc[u][2]);
-            acc[u][3] = __fmaf_rn(s3, d1 * dx1, acc[u][3]);
+            acc[u][0] = __fmaf_rn(__int_as_float(p[0]) - MAGIC_SUB, d0 * dx0, acc[u][0]);
+            acc[u][1] = __fmaf_rn(__int_as_float(p[1]) - MAGIC_SUB, d0 * dx1, acc[u][1]);
+            acc[u][2] = __fmaf_rn(__int_as_float(p[2]) - MAGIC_SUB, d1 * dx0, acc[u][2]);
+            acc[u][3] = __fmaf_rn(__int_as_float(p[3]) - MAGIC_SUB, d1 * dx1, acc[u][3]);
         }
 
         st_cur_off += STAGE_BYTES;
@@ -1728,7 +1629,7 @@ template <int STAGES, int LUT_MODE>
 static void launch_ai65nl_gemm_v2_bm32_impl(
         const uint8_t * W, const int8_t * Xq, const float * Xs, float * Y,
         int64_t ldy, int M, int N, int K, int y_blocks, int device, cudaStream_t stream) {
-    constexpr int STAGE_BYTES = 2 * 1728 + 64 * 128 + 64 * 4;
+    constexpr int STAGE_BYTES = 2 * 1696 + 64 * 128 + 64 * 4;
     constexpr int smem_bytes  = ((LUT_MODE == 2) ? 4096 : 0) + STAGES * STAGE_BYTES;
     const int x_blocks = (M + 31) / 32;
     const dim3 grid(static_cast<unsigned>(x_blocks), static_cast<unsigned>(y_blocks));
@@ -1756,7 +1657,7 @@ static void launch_ai65nl_gemm_v2_bm32(
 // Wide Multi-User Dense GEMM v2 (N = 33..128 on medium/large M = 4096..32767, e.g. 8192x8192, 9216x2560):
 //   BM=64 (4 slabs, 1 slab/warp -> 0 redundant weight decode), BN=64 (N=33..64, 30.5 KB -> 3 CTAs/SM) or
 //   BN=128 (N=65..128, 47.4 KB -> 2 CTAs/SM), reading W ONLY ONCE across the entire N=33..128 range!
-template <int BN, int STAGES, int LUT_MODE>
+template <int BN, int STAGES, int LUT_MODE, bool SPLITK>
 static __global__ void __launch_bounds__(128, (BN == 64 && STAGES == 2) ? 3 : ((STAGES == 2) ? 2 : 1)) gemm_s8_ai65nl_v2_bm64(
         const uint8_t * __restrict__ W,
         const int8_t  * __restrict__ Xq,
@@ -1765,19 +1666,30 @@ static __global__ void __launch_bounds__(128, (BN == 64 && STAGES == 2) ? 3 : ((
         int64_t ldy,
         int M,
         int N,
-        int K) {
+        int K,
+        int split_k) {
     constexpr int M_SLABS        = 4;
     constexpr int THREADS        = 128;
     constexpr int NTI            = BN / 8;               // 8 (BN=64) or 16 (BN=128) N-tiles of 8 cols
-    constexpr int UNIT_BYTES     = 1728;
-    constexpr int W_CHUNKS       = M_SLABS * 108;        // 432 x 16B
-    constexpr int W_ITERS        = 4;                    // ceil(432 / 128)
+    constexpr int UNIT_BYTES     = 1696;
+    constexpr int W_CHUNKS       = M_SLABS * 106;        // 424 x 16B
+    constexpr int W_ITERS        = 4;                    // ceil(424 / 128)
     constexpr int W_STAGE_BYTES  = M_SLABS * UNIT_BYTES; //  6,784 B
     constexpr int X_STAGE_BYTES  = BN * 128;             //  8,192 B (BN=64) or 16,384 B (BN=128)
     constexpr int XS_STAGE_BYTES = BN * 4;               //    256 B (BN=64) or    512 B (BN=128)
     constexpr int STAGE_BYTES    = W_STAGE_BYTES + X_STAGE_BYTES + XS_STAGE_BYTES;
     constexpr int X_ITERS        = (BN * 8) / THREADS;   // 4 (BN=64) or 8 (BN=128)
     constexpr int LUT_BYTES      = (LUT_MODE == 2) ? 4096 : 0;
+
+    const int nk  = K >> 7;
+    const int sk  = SPLITK ? static_cast<int>(blockIdx.z) : 0;
+    const int kc0 = SPLITK ? ((sk * nk) / split_k) : 0;
+    const int kc1 = SPLITK ? (((sk + 1) * nk) / split_k) : nk;
+    if constexpr (SPLITK) {
+        if (kc0 >= kc1) {
+            return;
+        }
+    }
 
     extern __shared__ __align__(16) uint8_t smem[];
     uint16_t * const s_lut     = reinterpret_cast<uint16_t *>(smem);
@@ -1791,7 +1703,6 @@ static __global__ void __launch_bounds__(128, (BN == 64 && STAGES == 2) ? 3 : ((
 
     const int slab0 = static_cast<int>(blockIdx.x) * M_SLABS;
     const int nslab = M / 16;
-    const int nk    = K >> 7;
     const int64_t unit_stride = static_cast<int64_t>(nk) * UNIT_BYTES;
 
     const int n0 = static_cast<int>(blockIdx.y) * BN;
@@ -1806,7 +1717,7 @@ static __global__ void __launch_bounds__(128, (BN == 64 && STAGES == 2) ? 3 : ((
     }
 
     auto issue_stage = [&](int kc, int st_off) {
-        if (kc >= nk) {
+        if (kc >= kc1) {
             return;
         }
         uint8_t * const st = stage_mem + st_off;
@@ -1814,8 +1725,8 @@ static __global__ void __launch_bounds__(128, (BN == 64 && STAGES == 2) ? 3 : ((
         for (int r = 0; r < W_ITERS; ++r) {
             const int i = r * THREADS + tid;
             if (r < 3 || tid < (W_CHUNKS - 3 * THREADS)) {
-                const int ms  = i / 108;
-                const int chk = i - ms * 108;
+                const int ms  = i / 106;
+                const int chk = i - ms * 106;
                 const bool ok = (slab0 + ms) < nslab;
                 const uint8_t * const src_w = ok
                     ? (W + static_cast<int64_t>(slab0 + ms) * unit_stride + static_cast<int64_t>(kc) * UNIT_BYTES + chk * 16)
@@ -1844,7 +1755,7 @@ static __global__ void __launch_bounds__(128, (BN == 64 && STAGES == 2) ? 3 : ((
 
 #pragma unroll
     for (int s = 0; s < STAGES - 1; ++s) {
-        issue_stage(s, s * STAGE_BYTES);
+        issue_stage(kc0 + s, s * STAGE_BYTES);
         ai4k::cp_async_commit();
     }
 
@@ -1868,19 +1779,19 @@ static __global__ void __launch_bounds__(128, (BN == 64 && STAGES == 2) ? 3 : ((
     int st_cur_off = 0;
     int st_nxt_off = (STAGES - 1) * STAGE_BYTES;
 
-    for (int kc = 0; kc < nk; ++kc) {
+    for (int kc = kc0; kc < kc1; ++kc) {
         ai4k::cp_async_wait<STAGES - 2>();
         __syncthreads();
 
-        if (kc + STAGES - 1 < nk) {
+        if (kc + STAGES - 1 < kc1) {
             issue_stage(kc + STAGES - 1, st_nxt_off);
         }
         ai4k::cp_async_commit();
 
         const uint8_t  * const st    = stage_mem + st_cur_off;
         const uint8_t  * const swb   = st + warp * UNIT_BYTES;
-        const uint32_t * const sds   = reinterpret_cast<const uint32_t *>(swb);
-        const uint32_t * const sw_h0 = reinterpret_cast<const uint32_t *>(swb + 64);
+        const half     * const sd    = reinterpret_cast<const half *>(swb + ((kc & 1) ? 0 : 1664));
+        const uint32_t * const sw_h0 = reinterpret_cast<const uint32_t *>(swb + ((kc & 1) ? 32 : 0));
         const uint32_t * const sw_h1 = sw_h0 + 13 * 16;
         const uint8_t  * const sx    = st + W_STAGE_BYTES;
         const float    * const sxs   = reinterpret_cast<const float *>(sx + X_STAGE_BYTES);
@@ -1891,23 +1802,13 @@ static __global__ void __launch_bounds__(128, (BN == 64 && STAGES == 2) ? 3 : ((
         ai65_decode_a_frag<LUT_MODE>(sw_h1, s_lut, r_mag, jo0, a[2]);
         ai65_decode_a_frag<LUT_MODE>(sw_h1, s_lut, r_mag, jo1, a[3]);
 
-        const uint32_t ds0 = sds[g];
-        const uint32_t ds1 = sds[g + 8];
-        const float d0 = __half2float(__ushort_as_half(static_cast<uint16_t>(ds0)));
-        const float d1 = __half2float(__ushort_as_half(static_cast<uint16_t>(ds1)));
-        const float m0_0 = ai65_u4_p1_to_f((ds0 >> 16) & 0xFu);
-        const float m0_1 = ai65_u4_p1_to_f((ds0 >> 20) & 0xFu);
-        const float m0_2 = ai65_u4_p1_to_f((ds0 >> 24) & 0xFu);
-        const float m0_3 = ai65_u4_p1_to_f((ds0 >> 28) & 0xFu);
-        const float m1_0 = ai65_u4_p1_to_f((ds1 >> 16) & 0xFu);
-        const float m1_1 = ai65_u4_p1_to_f((ds1 >> 20) & 0xFu);
-        const float m1_2 = ai65_u4_p1_to_f((ds1 >> 24) & 0xFu);
-        const float m1_3 = ai65_u4_p1_to_f((ds1 >> 28) & 0xFu);
+        const float d0 = __half2float(sd[g]);
+        const float d1 = __half2float(sd[g + 8]);
 
 #pragma unroll
         for (int nt = 0; nt < NTI; ++nt) {
             if (nt * 8 >= N) {
-                continue;
+                break;
             }
             const int c = nt * 8 + g;
             const uint4 xf0 = *reinterpret_cast<const uint4 *>(sx + c * 128 + xp0 * 16);
@@ -1917,33 +1818,14 @@ static __global__ void __launch_bounds__(128, (BN == 64 && STAGES == 2) ? 3 : ((
 
             int p[4];
             ai65_mma_s8_magic(p, a[0], xf0.x, xf0.y, MAGIC_I2F);
-            float s0 = (__int_as_float(p[0]) - MAGIC_SUB) * m0_0;
-            float s1 = (__int_as_float(p[1]) - MAGIC_SUB) * m0_0;
-            float s2 = (__int_as_float(p[2]) - MAGIC_SUB) * m1_0;
-            float s3 = (__int_as_float(p[3]) - MAGIC_SUB) * m1_0;
+            ai65_mma_s8_acc(p,   a[1], xf0.z, xf0.w);
+            ai65_mma_s8_acc(p,   a[2], xf1.x, xf1.y);
+            ai65_mma_s8_acc(p,   a[3], xf1.z, xf1.w);
 
-            ai65_mma_s8_magic(p, a[1], xf0.z, xf0.w, MAGIC_I2F);
-            s0 = __fmaf_rn(__int_as_float(p[0]) - MAGIC_SUB, m0_1, s0);
-            s1 = __fmaf_rn(__int_as_float(p[1]) - MAGIC_SUB, m0_1, s1);
-            s2 = __fmaf_rn(__int_as_float(p[2]) - MAGIC_SUB, m1_1, s2);
-            s3 = __fmaf_rn(__int_as_float(p[3]) - MAGIC_SUB, m1_1, s3);
-
-            ai65_mma_s8_magic(p, a[2], xf1.x, xf1.y, MAGIC_I2F);
-            s0 = __fmaf_rn(__int_as_float(p[0]) - MAGIC_SUB, m0_2, s0);
-            s1 = __fmaf_rn(__int_as_float(p[1]) - MAGIC_SUB, m0_2, s1);
-            s2 = __fmaf_rn(__int_as_float(p[2]) - MAGIC_SUB, m1_2, s2);
-            s3 = __fmaf_rn(__int_as_float(p[3]) - MAGIC_SUB, m1_2, s3);
-
-            ai65_mma_s8_magic(p, a[3], xf1.z, xf1.w, MAGIC_I2F);
-            s0 = __fmaf_rn(__int_as_float(p[0]) - MAGIC_SUB, m0_3, s0);
-            s1 = __fmaf_rn(__int_as_float(p[1]) - MAGIC_SUB, m0_3, s1);
-            s2 = __fmaf_rn(__int_as_float(p[2]) - MAGIC_SUB, m1_3, s2);
-            s3 = __fmaf_rn(__int_as_float(p[3]) - MAGIC_SUB, m1_3, s3);
-
-            acc[nt][0] = __fmaf_rn(s0, d0 * dx0, acc[nt][0]);
-            acc[nt][1] = __fmaf_rn(s1, d0 * dx1, acc[nt][1]);
-            acc[nt][2] = __fmaf_rn(s2, d1 * dx0, acc[nt][2]);
-            acc[nt][3] = __fmaf_rn(s3, d1 * dx1, acc[nt][3]);
+            acc[nt][0] = __fmaf_rn(__int_as_float(p[0]) - MAGIC_SUB, d0 * dx0, acc[nt][0]);
+            acc[nt][1] = __fmaf_rn(__int_as_float(p[1]) - MAGIC_SUB, d0 * dx1, acc[nt][1]);
+            acc[nt][2] = __fmaf_rn(__int_as_float(p[2]) - MAGIC_SUB, d1 * dx0, acc[nt][2]);
+            acc[nt][3] = __fmaf_rn(__int_as_float(p[3]) - MAGIC_SUB, d1 * dx1, acc[nt][3]);
         }
 
         st_cur_off += STAGE_BYTES;
@@ -1967,44 +1849,66 @@ static __global__ void __launch_bounds__(128, (BN == 64 && STAGES == 2) ? 3 : ((
             const int c1 = c0 + 1;
             if (c0 < N) {
                 const int64_t yc0 = static_cast<int64_t>(n0 + c0);
-                Y[yc0 * ldy + r0] = acc[nt][0];
-                Y[yc0 * ldy + r1] = acc[nt][2];
+                if constexpr (SPLITK) {
+                    atomicAdd(&Y[yc0 * ldy + r0], acc[nt][0]);
+                    atomicAdd(&Y[yc0 * ldy + r1], acc[nt][2]);
+                } else {
+                    Y[yc0 * ldy + r0] = acc[nt][0];
+                    Y[yc0 * ldy + r1] = acc[nt][2];
+                }
             }
             if (c1 < N) {
                 const int64_t yc1 = static_cast<int64_t>(n0 + c1);
-                Y[yc1 * ldy + r0] = acc[nt][1];
-                Y[yc1 * ldy + r1] = acc[nt][3];
+                if constexpr (SPLITK) {
+                    atomicAdd(&Y[yc1 * ldy + r0], acc[nt][1]);
+                    atomicAdd(&Y[yc1 * ldy + r1], acc[nt][3]);
+                } else {
+                    Y[yc1 * ldy + r0] = acc[nt][1];
+                    Y[yc1 * ldy + r1] = acc[nt][3];
+                }
             }
         }
     }
 }
 
-template <int BN, int STAGES, int LUT_MODE>
+template <int BN, int STAGES, int LUT_MODE, bool SPLITK>
 static void launch_ai65nl_gemm_v2_bm64_impl(
         const uint8_t * W, const int8_t * Xq, const float * Xs, float * Y,
-        int64_t ldy, int M, int N, int K, int y_blocks, int device, cudaStream_t stream) {
-    constexpr int STAGE_BYTES = 4 * 1728 + BN * 128 + BN * 4;
+        int64_t ldy, int M, int N, int K, int y_blocks, int split_k, int device, cudaStream_t stream) {
+    constexpr int STAGE_BYTES = 4 * 1696 + BN * 128 + BN * 4;
     constexpr int smem_bytes  = ((LUT_MODE == 2) ? 4096 : 0) + STAGES * STAGE_BYTES;
     const int x_blocks = (M + 63) / 64;
-    const dim3 grid(static_cast<unsigned>(x_blocks), static_cast<unsigned>(y_blocks));
+    const dim3 grid(static_cast<unsigned>(x_blocks), static_cast<unsigned>(y_blocks),
+                    static_cast<unsigned>(SPLITK ? split_k : 1));
     static std::atomic<uint32_t> smem_done{0};
     ai65nl_coop_set_smem_once(
-        smem_done, device, reinterpret_cast<const void *>(gemm_s8_ai65nl_v2_bm64<BN, STAGES, LUT_MODE>),
+        smem_done, device, reinterpret_cast<const void *>(gemm_s8_ai65nl_v2_bm64<BN, STAGES, LUT_MODE, SPLITK>),
         smem_bytes, static_cast<int>(cudaSharedmemCarveoutMaxShared));
-    gemm_s8_ai65nl_v2_bm64<BN, STAGES, LUT_MODE><<<grid, 128, smem_bytes, stream>>>(
-        W, Xq, Xs, Y, ldy, M, N, K);
+    gemm_s8_ai65nl_v2_bm64<BN, STAGES, LUT_MODE, SPLITK><<<grid, 128, smem_bytes, stream>>>(
+        W, Xq, Xs, Y, ldy, M, N, K, split_k);
 }
 
 template <int BN, int STAGES>
 static void launch_ai65nl_gemm_v2_bm64(
         const uint8_t * W, const int8_t * Xq, const float * Xs, float * Y,
-        int64_t ldy, int M, int N, int K, int y_blocks, int lut_mode, int device, cudaStream_t stream) {
-    if (lut_mode == 0) {
-        launch_ai65nl_gemm_v2_bm64_impl<BN, STAGES, 0>(W, Xq, Xs, Y, ldy, M, N, K, y_blocks, device, stream);
-    } else if (lut_mode == 2) {
-        launch_ai65nl_gemm_v2_bm64_impl<BN, STAGES, 2>(W, Xq, Xs, Y, ldy, M, N, K, y_blocks, device, stream);
+        int64_t ldy, int M, int N, int K, int y_blocks, int split_k, int lut_mode, int device, cudaStream_t stream) {
+    if (split_k > 1) {
+        CUDA_CHECK(cudaMemsetAsync(Y, 0, static_cast<size_t>(M) * static_cast<size_t>(N) * sizeof(float), stream));
+        if (lut_mode == 0) {
+            launch_ai65nl_gemm_v2_bm64_impl<BN, STAGES, 0, true>(W, Xq, Xs, Y, ldy, M, N, K, y_blocks, split_k, device, stream);
+        } else if (lut_mode == 2) {
+            launch_ai65nl_gemm_v2_bm64_impl<BN, STAGES, 2, true>(W, Xq, Xs, Y, ldy, M, N, K, y_blocks, split_k, device, stream);
+        } else {
+            launch_ai65nl_gemm_v2_bm64_impl<BN, STAGES, 1, true>(W, Xq, Xs, Y, ldy, M, N, K, y_blocks, split_k, device, stream);
+        }
     } else {
-        launch_ai65nl_gemm_v2_bm64_impl<BN, STAGES, 1>(W, Xq, Xs, Y, ldy, M, N, K, y_blocks, device, stream);
+        if (lut_mode == 0) {
+            launch_ai65nl_gemm_v2_bm64_impl<BN, STAGES, 0, false>(W, Xq, Xs, Y, ldy, M, N, K, y_blocks, 1, device, stream);
+        } else if (lut_mode == 2) {
+            launch_ai65nl_gemm_v2_bm64_impl<BN, STAGES, 2, false>(W, Xq, Xs, Y, ldy, M, N, K, y_blocks, 1, device, stream);
+        } else {
+            launch_ai65nl_gemm_v2_bm64_impl<BN, STAGES, 1, false>(W, Xq, Xs, Y, ldy, M, N, K, y_blocks, 1, device, stream);
+        }
     }
 }
 
@@ -2012,15 +1916,16 @@ template <int WARPS, int CG, bool ID, int LUT_MODE>
 static void launch_ai65nl_mmv_impl(
         const uint8_t * W, const int8_t * Xq, const float * Xs, float * Y,
         int64_t ldy, int M, int N, int K, const ai4k::idmap & idm, int y_blocks, int device, cudaStream_t stream) {
-    constexpr int smem_bytes = ((LUT_MODE == 2) ? 4096 : 0) + WARPS * 2 * 1728;
+    constexpr int smem_bytes = ((LUT_MODE == 2) ? 4096 : 0) + WARPS * 2 * 1696;
     const dim3 grid(static_cast<unsigned>(M / 16), static_cast<unsigned>(y_blocks));
     // 50% carveout = 64 KB SMEM + 64 KB L1 -> 4-6 CTAs/SM occupancy + 64 KB L1 for Xq/LUT!
     static std::atomic<uint32_t> smem_done{0};
     ai65nl_coop_set_smem_once(
         smem_done, device, reinterpret_cast<const void *>(k_ai65nl_mmv<WARPS, CG, ID, LUT_MODE>),
         smem_bytes, 50);
+    const ai65_mmv_id_args id_a = { idm.hdr, idm.exps, idm.off, idm.rows, idm.cols, idm.tiles, idm.nb02 };
     k_ai65nl_mmv<WARPS, CG, ID, LUT_MODE><<<grid, WARPS * 32, smem_bytes, stream>>>(
-        W, Xq, Xs, Y, ldy, N, K, idm);
+        W, Xq, Xs, Y, ldy, N, K, id_a);
 }
 
 template <int WARPS, int CG, bool ID>
@@ -2040,7 +1945,7 @@ template <int BN, bool ID, int STAGES, int LUT_MODE>
 static void launch_ai65nl_gemm_v2_impl(
         const uint8_t * W, const int8_t * Xq, const float * Xs, float * Y,
         int64_t ldy, int M, int N, int K, const ai4k::idmap & idm, int y_blocks, int device, cudaStream_t stream) {
-    constexpr int STAGE_BYTES = 8 * 1728 + BN * 128 + BN * 4;
+    constexpr int STAGE_BYTES = 8 * 1696 + BN * 128 + BN * 4;
     constexpr int smem_bytes  = ((LUT_MODE == 2) ? 4096 : 0) + STAGES * STAGE_BYTES;
     constexpr int MINB = (BN == 64 && STAGES == 2) ? 2 : 1;
     const int x_blocks = (M + 127) / 128;
@@ -2068,6 +1973,127 @@ static void launch_ai65nl_gemm_v2(
 
 #endif // !HIP && !MUSA
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+static void ai65nl_dense_dispatch_prequant(
+        const uint8_t * Wp, const int8_t * q_buf, const float * s_buf, float * Yp,
+        int64_t M, int nt, int64_t K, int lut_mode, int device, cudaStream_t stream) {
+    const ai4k::idmap dummy{};
+    const int mmv_env = ai65nl_mmv_dense_max_t();
+    const bool small_m_short_k = (M < 4096 && K <= 2560);
+    const int mmv_cap = (M >= 32768) ? std::min(32, mmv_env)
+                      : ((small_m_short_k && mmv_env >= 32) ? 128 : mmv_env);
+    if (ai65nl_mmv_few_on() && nt <= mmv_cap) {
+        const int nk = static_cast<int>(K >> 7);
+        const bool use3 = ((nk % 4) != 0 && (nk % 3) == 0);
+        int cg = 1;
+        int y_blocks = 1;
+        if (nt <= 32) {
+            cg = (nt + 7) >> 3;
+        } else if (nt <= 48) {
+            cg = 6;
+        } else if (nt <= 64) {
+            cg = 8;
+        } else if (nt <= 96) {
+            cg = 6;
+            y_blocks = 2;
+        } else {
+            cg = 8;
+            y_blocks = 2;
+        }
+        if (use3) {
+            switch (cg) {
+                case 1: launch_ai65nl_mmv_lut<3, 1, false>(Wp, q_buf, s_buf, Yp, M, static_cast<int>(M), nt, static_cast<int>(K), dummy, y_blocks, lut_mode, device, stream); break;
+                case 2: launch_ai65nl_mmv_lut<3, 2, false>(Wp, q_buf, s_buf, Yp, M, static_cast<int>(M), nt, static_cast<int>(K), dummy, y_blocks, lut_mode, device, stream); break;
+                case 3: launch_ai65nl_mmv_lut<3, 3, false>(Wp, q_buf, s_buf, Yp, M, static_cast<int>(M), nt, static_cast<int>(K), dummy, y_blocks, lut_mode, device, stream); break;
+                case 4: launch_ai65nl_mmv_lut<3, 4, false>(Wp, q_buf, s_buf, Yp, M, static_cast<int>(M), nt, static_cast<int>(K), dummy, y_blocks, lut_mode, device, stream); break;
+                case 6: launch_ai65nl_mmv_lut<3, 6, false>(Wp, q_buf, s_buf, Yp, M, static_cast<int>(M), nt, static_cast<int>(K), dummy, y_blocks, lut_mode, device, stream); break;
+                default: launch_ai65nl_mmv_lut<3, 8, false>(Wp, q_buf, s_buf, Yp, M, static_cast<int>(M), nt, static_cast<int>(K), dummy, y_blocks, lut_mode, device, stream); break;
+            }
+        } else {
+            switch (cg) {
+                case 1: launch_ai65nl_mmv_lut<4, 1, false>(Wp, q_buf, s_buf, Yp, M, static_cast<int>(M), nt, static_cast<int>(K), dummy, y_blocks, lut_mode, device, stream); break;
+                case 2: launch_ai65nl_mmv_lut<4, 2, false>(Wp, q_buf, s_buf, Yp, M, static_cast<int>(M), nt, static_cast<int>(K), dummy, y_blocks, lut_mode, device, stream); break;
+                case 3: launch_ai65nl_mmv_lut<4, 3, false>(Wp, q_buf, s_buf, Yp, M, static_cast<int>(M), nt, static_cast<int>(K), dummy, y_blocks, lut_mode, device, stream); break;
+                case 4: launch_ai65nl_mmv_lut<4, 4, false>(Wp, q_buf, s_buf, Yp, M, static_cast<int>(M), nt, static_cast<int>(K), dummy, y_blocks, lut_mode, device, stream); break;
+                case 6: launch_ai65nl_mmv_lut<4, 6, false>(Wp, q_buf, s_buf, Yp, M, static_cast<int>(M), nt, static_cast<int>(K), dummy, y_blocks, lut_mode, device, stream); break;
+                default: launch_ai65nl_mmv_lut<4, 8, false>(Wp, q_buf, s_buf, Yp, M, static_cast<int>(M), nt, static_cast<int>(K), dummy, y_blocks, lut_mode, device, stream); break;
+            }
+        }
+        CUDA_CHECK(cudaGetLastError());
+        g_ai65_coop_fires[3].fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+
+    const int env_bn       = ai65nl_coop_bn_override();
+    const int env_st       = ai65nl_coop_stages_override();
+    const int nk           = static_cast<int>(K >> 7);
+    const int x_blocks_128 = (static_cast<int>(M) + 127) / 128;
+    const int x_blocks_64  = (static_cast<int>(M) + 63) / 64;
+    const int y_blocks_128 = (nt + 127) / 128;
+    const int y_blocks_64  = (nt + 63) / 64;
+    const int ctas_128     = x_blocks_128 * y_blocks_128;
+    const bool use_bm64 = ai65nl_coop_bm64_on() && env_bn == 0 && M < 32768 && (
+                              nt <= 128 ||
+                              ctas_128 < 120 ||
+                              (M <= 8192 && nt <= 512 && ctas_128 <= 256));
+    const bool use_bm32 = !use_bm64 && ai65nl_coop_bm32_on() && env_bn == 0 &&
+                          M < 4096 && nt <= 256 && (x_blocks_128 * y_blocks_64 < 164);
+
+    if (use_bm64) {
+        const int stages   = (env_st == 2 || env_st == 3) ? env_st : 2;
+        const int bm64_bn  = (nt <= 64) ? 64 : 128;
+        const int bm64_yb  = (bm64_bn == 64) ? y_blocks_64 : y_blocks_128;
+        const int base_cta = x_blocks_64 * bm64_yb;
+        int split_k = 1;
+        if (ai65nl_coop_bm64_sk_on() && nk >= 16 &&
+                (static_cast<int64_t>(M) * nt * 4 <= 8 * 1024 * 1024)) {
+            if (base_cta < 160) {
+                if (base_cta == 128 && nk >= 48) {
+                    split_k = 3;
+                } else if (base_cta < 128) {
+                    for (int sk = 2; sk <= 4; ++sk) {
+                        if ((nk / sk) >= 8) {
+                            split_k = sk;
+                            if (base_cta * sk >= 160) {
+                                break;
+                            }
+                        }
+                    }
+                }
+            } else if (base_cta == 256 && nk >= 48 && M <= 8192) {
+                split_k = 2;
+            }
+        }
+        if (bm64_bn == 64) {
+            if (stages == 2) launch_ai65nl_gemm_v2_bm64<64, 2>(Wp, q_buf, s_buf, Yp, M, static_cast<int>(M), nt, static_cast<int>(K), bm64_yb, split_k, lut_mode, device, stream);
+            else             launch_ai65nl_gemm_v2_bm64<64, 3>(Wp, q_buf, s_buf, Yp, M, static_cast<int>(M), nt, static_cast<int>(K), bm64_yb, split_k, lut_mode, device, stream);
+        } else {
+            if (stages == 2) launch_ai65nl_gemm_v2_bm64<128, 2>(Wp, q_buf, s_buf, Yp, M, static_cast<int>(M), nt, static_cast<int>(K), bm64_yb, split_k, lut_mode, device, stream);
+            else             launch_ai65nl_gemm_v2_bm64<128, 3>(Wp, q_buf, s_buf, Yp, M, static_cast<int>(M), nt, static_cast<int>(K), bm64_yb, split_k, lut_mode, device, stream);
+        }
+    } else if (use_bm32) {
+        const int stages = (env_st == 2 || env_st == 3) ? env_st : 2;
+        if (stages == 2) launch_ai65nl_gemm_v2_bm32<2>(Wp, q_buf, s_buf, Yp, M, static_cast<int>(M), nt, static_cast<int>(K), y_blocks_64, lut_mode, device, stream);
+        else             launch_ai65nl_gemm_v2_bm32<3>(Wp, q_buf, s_buf, Yp, M, static_cast<int>(M), nt, static_cast<int>(K), y_blocks_64, lut_mode, device, stream);
+    } else {
+        const int bn = (env_bn == 64 || env_bn == 128)
+            ? env_bn
+            : ((nt <= 64 || (x_blocks_128 * y_blocks_128 < 82)) ? 64 : 128);
+        const int stages = (env_st == 2 || env_st == 3) ? env_st : ((bn == 64) ? 2 : 3);
+        const int y_blocks = (nt + bn - 1) / bn;
+        if (bn == 64) {
+            if (stages == 2) launch_ai65nl_gemm_v2<64, false, 2>(Wp, q_buf, s_buf, Yp, M, static_cast<int>(M), nt, static_cast<int>(K), dummy, y_blocks, lut_mode, device, stream);
+            else             launch_ai65nl_gemm_v2<64, false, 3>(Wp, q_buf, s_buf, Yp, M, static_cast<int>(M), nt, static_cast<int>(K), dummy, y_blocks, lut_mode, device, stream);
+        } else {
+            if (stages == 2) launch_ai65nl_gemm_v2<128, false, 2>(Wp, q_buf, s_buf, Yp, M, static_cast<int>(M), nt, static_cast<int>(K), dummy, y_blocks, lut_mode, device, stream);
+            else             launch_ai65nl_gemm_v2<128, false, 3>(Wp, q_buf, s_buf, Yp, M, static_cast<int>(M), nt, static_cast<int>(K), dummy, y_blocks, lut_mode, device, stream);
+        }
+    }
+    CUDA_CHECK(cudaGetLastError());
+    g_ai65_coop_fires[0].fetch_add(1, std::memory_order_relaxed);
+}
+#endif // !HIP && !MUSA
+
 void ggml_cuda_mul_mat_ai65nl(
         ggml_backend_cuda_context & ctx,
         const ggml_tensor * src0,
@@ -2089,6 +2115,11 @@ void ggml_cuda_mul_mat_ai65nl(
         return;
     }
 
+    if (ggml_cuda_ai65nl_verify_fast_try(ctx, src0, src1, dst)) {
+        g_ai65_coop_fires[3].fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+
     if (ggml_cuda_ai65nl_a16_try(ctx, src0, src1, dst)) {
         return;
     }
@@ -2099,71 +2130,6 @@ void ggml_cuda_mul_mat_ai65nl(
         cudaStream_t stream = ctx.stream();
         const int device = ctx.device;
         const int lut_mode = ai65nl_coop_lut_mode();
-        const ai4k::idmap dummy{};
-
-        // Few/mid-token Tensor-Core MMV path:
-        //   - Large/huge M >= 4096: T <= MMV_MAXT (default 32, CG=1..4, y_blocks=1).
-        //     For 4096 <= M < 32768 at N=33..128, BM64 (BN=64 for 33..64, BN=128 for 65..128) wins cleanly!
-        //     For huge M >= 32768 (lm_head), N > 32 goes to BM=128 (1.07-1.44x vs Q6_K).
-        //   - Small M < 4096 (2304, 2560): T <= 128 via MMV (CG=6/8, y_blocks=1..2 -> 144-320 CTAs!).
-        const int mmv_env = ai65nl_mmv_dense_max_t();
-        const int mmv_cap = (M >= 32768) ? std::min(32, mmv_env)
-                          : ((M < 4096 && mmv_env >= 32) ? 128 : mmv_env);
-        if (ai65nl_mmv_few_on() && T <= mmv_cap) {
-            const int nt = static_cast<int>(T);
-            ggml_cuda_pool_alloc<int8_t> q_buf(ctx.pool(), static_cast<size_t>(nt) * K);
-            ggml_cuda_pool_alloc<float>  s_buf(ctx.pool(), static_cast<size_t>(nt) * (K >> 7));
-            launch_ai65nl_act_s128(
-                reinterpret_cast<const float *>(src1->data), q_buf.get(), s_buf.get(),
-                static_cast<int>(K), nt, stream);
-
-            const int nk = static_cast<int>(K >> 7);
-            const bool use3 = ((nk % 4) != 0 && (nk % 3) == 0);
-            int cg = 1;
-            int y_blocks = 1;
-            if (nt <= 32) {
-                cg = (nt + 7) >> 3; // 1..4
-            } else if (nt <= 48) {
-                cg = 6;
-            } else if (nt <= 64) {
-                cg = 8;
-            } else if (nt <= 96) {
-                cg = 6;
-                y_blocks = 2; // 48 cols/CTA x 2
-            } else {
-                cg = 8;
-                y_blocks = 2; // 64 cols/CTA x 2
-            }
-            const uint8_t * Wp = reinterpret_cast<const uint8_t *>(src0->data);
-            float * Yp = reinterpret_cast<float *>(dst->data);
-
-            if (use3) {
-                switch (cg) {
-                    case 1: launch_ai65nl_mmv_lut<3, 1, false>(Wp, q_buf.get(), s_buf.get(), Yp, M, static_cast<int>(M), nt, static_cast<int>(K), dummy, y_blocks, lut_mode, device, stream); break;
-                    case 2: launch_ai65nl_mmv_lut<3, 2, false>(Wp, q_buf.get(), s_buf.get(), Yp, M, static_cast<int>(M), nt, static_cast<int>(K), dummy, y_blocks, lut_mode, device, stream); break;
-                    case 3: launch_ai65nl_mmv_lut<3, 3, false>(Wp, q_buf.get(), s_buf.get(), Yp, M, static_cast<int>(M), nt, static_cast<int>(K), dummy, y_blocks, lut_mode, device, stream); break;
-                    case 4: launch_ai65nl_mmv_lut<3, 4, false>(Wp, q_buf.get(), s_buf.get(), Yp, M, static_cast<int>(M), nt, static_cast<int>(K), dummy, y_blocks, lut_mode, device, stream); break;
-                    case 6: launch_ai65nl_mmv_lut<3, 6, false>(Wp, q_buf.get(), s_buf.get(), Yp, M, static_cast<int>(M), nt, static_cast<int>(K), dummy, y_blocks, lut_mode, device, stream); break;
-                    default: launch_ai65nl_mmv_lut<3, 8, false>(Wp, q_buf.get(), s_buf.get(), Yp, M, static_cast<int>(M), nt, static_cast<int>(K), dummy, y_blocks, lut_mode, device, stream); break;
-                }
-            } else {
-                switch (cg) {
-                    case 1: launch_ai65nl_mmv_lut<4, 1, false>(Wp, q_buf.get(), s_buf.get(), Yp, M, static_cast<int>(M), nt, static_cast<int>(K), dummy, y_blocks, lut_mode, device, stream); break;
-                    case 2: launch_ai65nl_mmv_lut<4, 2, false>(Wp, q_buf.get(), s_buf.get(), Yp, M, static_cast<int>(M), nt, static_cast<int>(K), dummy, y_blocks, lut_mode, device, stream); break;
-                    case 3: launch_ai65nl_mmv_lut<4, 3, false>(Wp, q_buf.get(), s_buf.get(), Yp, M, static_cast<int>(M), nt, static_cast<int>(K), dummy, y_blocks, lut_mode, device, stream); break;
-                    case 4: launch_ai65nl_mmv_lut<4, 4, false>(Wp, q_buf.get(), s_buf.get(), Yp, M, static_cast<int>(M), nt, static_cast<int>(K), dummy, y_blocks, lut_mode, device, stream); break;
-                    case 6: launch_ai65nl_mmv_lut<4, 6, false>(Wp, q_buf.get(), s_buf.get(), Yp, M, static_cast<int>(M), nt, static_cast<int>(K), dummy, y_blocks, lut_mode, device, stream); break;
-                    default: launch_ai65nl_mmv_lut<4, 8, false>(Wp, q_buf.get(), s_buf.get(), Yp, M, static_cast<int>(M), nt, static_cast<int>(K), dummy, y_blocks, lut_mode, device, stream); break;
-                }
-            }
-            CUDA_CHECK(cudaGetLastError());
-            g_ai65_coop_fires[3].fetch_add(1, std::memory_order_relaxed);
-            return;
-        }
-
-        // Large-batch / prefill GEMM v2 (BM=64/128, BN=64/128, BK=128)
-        const int env_bn = ai65nl_coop_bn_override();
-        const int env_st = ai65nl_coop_stages_override();
 
         for (int64_t t0 = 0; t0 < T; t0 += 65535) {
             const int nt = static_cast<int>(std::min<int64_t>(65535, T - t0));
@@ -2173,80 +2139,9 @@ void ggml_cuda_mul_mat_ai65nl(
             float       * Y_chunk = reinterpret_cast<float *>(dst->data) + t0 * M;
 
             launch_ai65nl_act_s128(X_chunk, q_buf.get(), s_buf.get(), static_cast<int>(K), nt, stream);
-
-            const int x_blocks_128 = (static_cast<int>(M) + 127) / 128;
-            const int y_blocks_128 = (nt + 127) / 128;
-            const int y_blocks_64  = (nt + 63) / 64;
-            const bool use_bm64 = ai65nl_coop_bm64_on() && env_bn == 0 &&
-                                  M >= 4096 && M < 32768 && nt <= 128;
-            const bool use_bm32 = !use_bm64 && ai65nl_coop_bm32_on() && env_bn == 0 &&
-                                  M < 4096 && nt <= 256 && (x_blocks_128 * y_blocks_64 < 164);
-
-            if (use_bm64) {
-                const int stages = (env_st == 2 || env_st == 3) ? env_st : 2;
-                if (nt <= 64) {
-                    if (stages == 2) {
-                        launch_ai65nl_gemm_v2_bm64<64, 2>(
-                            reinterpret_cast<const uint8_t *>(src0->data), q_buf.get(), s_buf.get(), Y_chunk,
-                            M, static_cast<int>(M), nt, static_cast<int>(K), y_blocks_64, lut_mode, device, stream);
-                    } else {
-                        launch_ai65nl_gemm_v2_bm64<64, 3>(
-                            reinterpret_cast<const uint8_t *>(src0->data), q_buf.get(), s_buf.get(), Y_chunk,
-                            M, static_cast<int>(M), nt, static_cast<int>(K), y_blocks_64, lut_mode, device, stream);
-                    }
-                } else {
-                    if (stages == 2) {
-                        launch_ai65nl_gemm_v2_bm64<128, 2>(
-                            reinterpret_cast<const uint8_t *>(src0->data), q_buf.get(), s_buf.get(), Y_chunk,
-                            M, static_cast<int>(M), nt, static_cast<int>(K), y_blocks_128, lut_mode, device, stream);
-                    } else {
-                        launch_ai65nl_gemm_v2_bm64<128, 3>(
-                            reinterpret_cast<const uint8_t *>(src0->data), q_buf.get(), s_buf.get(), Y_chunk,
-                            M, static_cast<int>(M), nt, static_cast<int>(K), y_blocks_128, lut_mode, device, stream);
-                    }
-                }
-            } else if (use_bm32) {
-                const int stages = (env_st == 2 || env_st == 3) ? env_st : 2;
-                if (stages == 2) {
-                    launch_ai65nl_gemm_v2_bm32<2>(
-                        reinterpret_cast<const uint8_t *>(src0->data), q_buf.get(), s_buf.get(), Y_chunk,
-                        M, static_cast<int>(M), nt, static_cast<int>(K), y_blocks_64, lut_mode, device, stream);
-                } else {
-                    launch_ai65nl_gemm_v2_bm32<3>(
-                        reinterpret_cast<const uint8_t *>(src0->data), q_buf.get(), s_buf.get(), Y_chunk,
-                        M, static_cast<int>(M), nt, static_cast<int>(K), y_blocks_64, lut_mode, device, stream);
-                }
-            } else {
-                const int bn = (env_bn == 64 || env_bn == 128)
-                    ? env_bn
-                    : ((nt <= 64 || (x_blocks_128 * y_blocks_128 < 82)) ? 64 : 128);
-                const int stages = (env_st == 2 || env_st == 3) ? env_st : ((bn == 64) ? 2 : 3);
-                const int y_blocks = (nt + bn - 1) / bn;
-
-                if (bn == 64) {
-                    if (stages == 2) {
-                        launch_ai65nl_gemm_v2<64, false, 2>(
-                            reinterpret_cast<const uint8_t *>(src0->data), q_buf.get(), s_buf.get(), Y_chunk,
-                            M, static_cast<int>(M), nt, static_cast<int>(K), dummy, y_blocks, lut_mode, device, stream);
-                    } else {
-                        launch_ai65nl_gemm_v2<64, false, 3>(
-                            reinterpret_cast<const uint8_t *>(src0->data), q_buf.get(), s_buf.get(), Y_chunk,
-                            M, static_cast<int>(M), nt, static_cast<int>(K), dummy, y_blocks, lut_mode, device, stream);
-                    }
-                } else {
-                    if (stages == 2) {
-                        launch_ai65nl_gemm_v2<128, false, 2>(
-                            reinterpret_cast<const uint8_t *>(src0->data), q_buf.get(), s_buf.get(), Y_chunk,
-                            M, static_cast<int>(M), nt, static_cast<int>(K), dummy, y_blocks, lut_mode, device, stream);
-                    } else {
-                        launch_ai65nl_gemm_v2<128, false, 3>(
-                            reinterpret_cast<const uint8_t *>(src0->data), q_buf.get(), s_buf.get(), Y_chunk,
-                            M, static_cast<int>(M), nt, static_cast<int>(K), dummy, y_blocks, lut_mode, device, stream);
-                    }
-                }
-            }
-            CUDA_CHECK(cudaGetLastError());
-            g_ai65_coop_fires[0].fetch_add(1, std::memory_order_relaxed);
+            ai65nl_dense_dispatch_prequant(
+                reinterpret_cast<const uint8_t *>(src0->data), q_buf.get(), s_buf.get(), Y_chunk,
+                M, nt, K, lut_mode, device, stream);
         }
         return;
     }
@@ -2254,6 +2149,77 @@ void ggml_cuda_mul_mat_ai65nl(
 
     ai65nl_ref_gemm(ctx, src0, reinterpret_cast<const float *>(src1->data),
                     reinterpret_cast<float *>(dst->data), M, T, K);
+}
+
+bool ggml_cuda_ai65nl_coop_group_try(
+        ggml_backend_cuda_context & ctx,
+        ggml_tensor * const * dsts,
+        int n) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (!ai65nl_coop_master_on() || !ai65nl_coop_prefill_on() || !ai65nl_coop_group_on() || n < 2) {
+        return false;
+    }
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_AMPERE) {
+        return false;
+    }
+    const ggml_tensor * src1 = dsts[0]->src[1];
+    if (!src1 || src1->type != GGML_TYPE_F32 || !ggml_is_contiguous(src1)) {
+        return false;
+    }
+    const int64_t T = src1->ne[1] * src1->ne[2] * src1->ne[3];
+    if (T < 2) {
+        return false;
+    }
+    // Defer to a16 if user forced GGML_CUDA_AI65NL_A16_MAXT >= T or MMV_FEW=0 at T <= 8
+    const int a16_maxt = ai65nl_coop_env_int("GGML_CUDA_AI65NL_A16_MAXT", ai65nl_mmv_few_on() ? 1 : 8);
+    if (T <= a16_maxt && ai65nl_coop_env_int("GGML_CUDA_AI65NL_DECODE", 1) != 0) {
+        return false;
+    }
+    const int64_t K = dsts[0]->src[0]->ne[0];
+    if (K <= 0 || (K % 128) != 0) {
+        return false;
+    }
+    if (T <= 8 && n <= 6 && ggml_cuda_ai65nl_verify_fast_group_try(ctx, dsts, n)) {
+        g_ai65_coop_fires[3].fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+    for (int j = 0; j < n; ++j) {
+        const ggml_tensor * w = dsts[j]->src[0];
+        const ggml_tensor * d = dsts[j];
+        if (!w || w->type != GGML_TYPE_AI65NL || d->type != GGML_TYPE_F32 ||
+                dsts[j]->src[1] != src1 || !ggml_is_contiguous(w) || !ggml_is_contiguous(d) ||
+                w->ne[0] != K || w->ne[2] != 1 || w->ne[3] != 1 || w->ne[1] <= 0 || (w->ne[1] % 16) != 0) {
+            return false;
+        }
+    }
+
+    cudaStream_t stream = ctx.stream();
+    const int device    = ctx.device;
+    const int lut_mode  = ai65nl_coop_lut_mode();
+
+    for (int64_t t0 = 0; t0 < T; t0 += 65535) {
+        const int nt = static_cast<int>(std::min<int64_t>(65535, T - t0));
+        ggml_cuda_pool_alloc<int8_t> q_buf(ctx.pool(), static_cast<size_t>(nt) * K);
+        ggml_cuda_pool_alloc<float>  s_buf(ctx.pool(), static_cast<size_t>(nt) * (K >> 7));
+        const float * X_chunk = reinterpret_cast<const float *>(src1->data) + t0 * K;
+
+        // Quantize shared activations ONCE for all n projections!
+        launch_ai65nl_act_s128(X_chunk, q_buf.get(), s_buf.get(), static_cast<int>(K), nt, stream);
+        for (int j = 0; j < n; ++j) {
+            const ggml_tensor * w = dsts[j]->src[0];
+            const int64_t M = w->ne[1];
+            float * Y_chunk = reinterpret_cast<float *>(dsts[j]->data) + t0 * M;
+            ai65nl_dense_dispatch_prequant(
+                reinterpret_cast<const uint8_t *>(w->data), q_buf.get(), s_buf.get(), Y_chunk,
+                M, nt, K, lut_mode, device, stream);
+        }
+    }
+    return true;
+#else
+    GGML_UNUSED_VARS(ctx, dsts, n);
+    return false;
+#endif
 }
 
 void ggml_cuda_mul_mat_id_ai65nl(
@@ -2270,7 +2236,17 @@ void ggml_cuda_mul_mat_id_ai65nl(
         return;
     }
 
+    if (ai65nl_moe_tc_t1_on() && ids->ne[1] == 1 && ggml_cuda_nk_ai65_id_tc_try(ctx, dst, y_into)) {
+        g_ai65_coop_fires[4].fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+
     if (ggml_cuda_ai65nl_a16_id_try(ctx, dst, y_into)) {
+        return;
+    }
+
+    if (ggml_cuda_nk_ai65_id_tc_try(ctx, dst, y_into)) {
+        g_ai65_coop_fires[4].fetch_add(1, std::memory_order_relaxed);
         return;
     }
 
@@ -2331,44 +2307,49 @@ void ggml_cuda_mul_mat_id_ai65nl(
             : ((n_tok <= 64 || n_pairs < static_cast<int64_t>(64) * n_expert) ? 64 : 128);
         const int stages = (env_st == 2 || env_st == 3) ? env_st : ((bn == 64) ? 2 : 3);
         const int max_tiles = ai4k::ids_max_tiles(n_expert, n_pairs, bn);
-        GGML_ASSERT(max_tiles <= 65535);
+        if (max_tiles <= 65535) {
+            ggml_cuda_pool_alloc<int> routing(ctx.pool(), static_cast<size_t>(ai4k::ids_helper_ints(n_expert, n_pairs, max_tiles)));
+            const ai4k::idmap idm = ai4k::launch_ids_helper(
+                ids->data, ids->nb[0], ids->nb[1], n_used, n_tok, ne11, n_expert, bn,
+                max_tiles, src0->nb[2], routing.get(), stream,
+                y_into ? nullptr : y_out, M, false, false);
 
-        ggml_cuda_pool_alloc<int> routing(ctx.pool(), static_cast<size_t>(ai4k::ids_helper_ints(n_expert, n_pairs, max_tiles)));
-        const ai4k::idmap idm = ai4k::launch_ids_helper(
-            ids->data, ids->nb[0], ids->nb[1], n_used, n_tok, ne11, n_expert, bn,
-            max_tiles, src0->nb[2], routing.get(), stream,
-            y_into ? nullptr : y_out, M, false, false);
+            ggml_cuda_pool_alloc<int8_t> q_buf(ctx.pool(), static_cast<size_t>(n_rows) * K);
+            ggml_cuda_pool_alloc<float>  s_buf(ctx.pool(), static_cast<size_t>(n_rows) * (K >> 7));
+            launch_ai65nl_act_s128(
+                reinterpret_cast<const float *>(src1->data), q_buf.get(), s_buf.get(),
+                K, static_cast<int>(n_rows), stream);
 
-        ggml_cuda_pool_alloc<int8_t> q_buf(ctx.pool(), static_cast<size_t>(n_rows) * K);
-        ggml_cuda_pool_alloc<float>  s_buf(ctx.pool(), static_cast<size_t>(n_rows) * (K >> 7));
-        launch_ai65nl_act_s128(
-            reinterpret_cast<const float *>(src1->data), q_buf.get(), s_buf.get(),
-            K, static_cast<int>(n_rows), stream);
-
-        if (bn == 64) {
-            if (stages == 2) {
-                launch_ai65nl_gemm_v2<64, true, 2>(
-                    reinterpret_cast<const uint8_t *>(src0->data), q_buf.get(), s_buf.get(), y_out,
-                    M, M, 0, K, idm, max_tiles, lut_mode, device, stream);
+            if (bn == 64) {
+                if (stages == 2) {
+                    launch_ai65nl_gemm_v2<64, true, 2>(
+                        reinterpret_cast<const uint8_t *>(src0->data), q_buf.get(), s_buf.get(), y_out,
+                        M, M, 0, K, idm, max_tiles, lut_mode, device, stream);
+                } else {
+                    launch_ai65nl_gemm_v2<64, true, 3>(
+                        reinterpret_cast<const uint8_t *>(src0->data), q_buf.get(), s_buf.get(), y_out,
+                        M, M, 0, K, idm, max_tiles, lut_mode, device, stream);
+                }
             } else {
-                launch_ai65nl_gemm_v2<64, true, 3>(
-                    reinterpret_cast<const uint8_t *>(src0->data), q_buf.get(), s_buf.get(), y_out,
-                    M, M, 0, K, idm, max_tiles, lut_mode, device, stream);
+                if (stages == 2) {
+                    launch_ai65nl_gemm_v2<128, true, 2>(
+                        reinterpret_cast<const uint8_t *>(src0->data), q_buf.get(), s_buf.get(), y_out,
+                        M, M, 0, K, idm, max_tiles, lut_mode, device, stream);
+                } else {
+                    launch_ai65nl_gemm_v2<128, true, 3>(
+                        reinterpret_cast<const uint8_t *>(src0->data), q_buf.get(), s_buf.get(), y_out,
+                        M, M, 0, K, idm, max_tiles, lut_mode, device, stream);
+                }
             }
-        } else {
-            if (stages == 2) {
-                launch_ai65nl_gemm_v2<128, true, 2>(
-                    reinterpret_cast<const uint8_t *>(src0->data), q_buf.get(), s_buf.get(), y_out,
-                    M, M, 0, K, idm, max_tiles, lut_mode, device, stream);
-            } else {
-                launch_ai65nl_gemm_v2<128, true, 3>(
-                    reinterpret_cast<const uint8_t *>(src0->data), q_buf.get(), s_buf.get(), y_out,
-                    M, M, 0, K, idm, max_tiles, lut_mode, device, stream);
-            }
+            CUDA_CHECK(cudaGetLastError());
+            g_ai65_coop_fires[1].fetch_add(1, std::memory_order_relaxed);
+            return;
         }
-        CUDA_CHECK(cudaGetLastError());
-        g_ai65_coop_fires[1].fetch_add(1, std::memory_order_relaxed);
-        return;
+        static std::atomic<bool> logged_tile_fb{false};
+        if (!logged_tile_fb.exchange(true, std::memory_order_relaxed)) {
+            GGML_LOG_WARN("[AI65NL-COOP128] max_tiles=%d > 65535 (bn=%d, n_expert=%d, n_pairs=%lld); falling back to ref\n",
+                max_tiles, bn, n_expert, (long long) n_pairs);
+        }
     }
 #endif
 

@@ -53,7 +53,7 @@ template <int KF>
 static __device__ __forceinline__ void pf_quantize_row_nvfp4pf_from_ptr(
         const float * __restrict__ row_src, int8_t * __restrict__ xq, float * __restrict__ xs,
         int K, int tok, int nwarps) {
-    static_assert(KF == 32 || KF == 64, "NVFP4PF: KF 32 or 64");
+    static_assert(KF == 32 || KF == 64 || KF == 128, "NVFP4PF: KF 32, 64, or 128");
     constexpr int V = KF / 32;
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;

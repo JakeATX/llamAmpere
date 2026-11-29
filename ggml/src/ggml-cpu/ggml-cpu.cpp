@@ -2,6 +2,7 @@
 #include "ggml-backend-impl.h"
 #include "ggml-cpu.h"
 #include "ggml-tree1seq.h"
+#include "ggml-aif25v3.h"
 #include "exl3.h"
 #include "repack.h"
 #include "traits.h"
@@ -441,6 +442,18 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
         }
     }
 
+    // AIF25_V3 / AIF25_V3_128: 16-row slabs supporting MUL_MAT (2D/3D/4D) and MUL_MAT_ID only.
+    if (ggml_is_aif25_v3(op->type)) {
+        return false;
+    }
+    for (int i = 0; i < GGML_MAX_SRC; ++i) {
+        if (op->src[i] && ggml_is_aif25_v3(op->src[i]->type)) {
+            if (i != 0 || (op->op != GGML_OP_MUL_MAT && op->op != GGML_OP_MUL_MAT_ID)) {
+                return false;
+            }
+        }
+    }
+
     // check extra buffer types
     // note: only the first sources are checked for extra buffer types to reduce overhead, increase if necessary
     for (int i = 0; i < 4; i++) {
@@ -463,6 +476,17 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
                 op->type != GGML_TYPE_IQ1_S   &&
                 op->type != GGML_TYPE_IQ1_M; // missing type_traits.from_float
         case GGML_OP_MUL_MAT:
+            if (ggml_is_aif25_v3(src0->type)) {
+                const int span = ggml_aif25_v3_span(src0->type);
+                return src1->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+                       src0->ne[0] > 0 && src0->ne[0] % span == 0 &&
+                       src0->ne[1] > 0 && src0->ne[1] % AIF25_V3_SLAB_ROWS == 0 &&
+                       src0->nb[0] == ggml_type_size(src0->type) &&
+                       src0->nb[1] == ggml_row_size(src0->type, src0->ne[0]) &&
+                       src1->nb[0] == sizeof(float) && op->nb[0] == sizeof(float) &&
+                       src0->ne[2] > 0 && src0->ne[3] > 0 &&
+                       src1->ne[2] % src0->ne[2] == 0 && src1->ne[3] % src0->ne[3] == 0;
+            }
             if (ggml_ait_rate(src0->type) != 0) {
                 return false;   // AI+ tile layout: CUDA only
             }
@@ -483,6 +507,18 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
                    ((src1->type == GGML_TYPE_F16 || src1->type == GGML_TYPE_BF16) &&
                     ggml_get_type_traits_cpu(src0->type)->vec_dot_type == GGML_TYPE_F32);
         case GGML_OP_MUL_MAT_ID:
+            if (ggml_is_aif25_v3(src0->type)) {
+                const int span = ggml_aif25_v3_span(src0->type);
+                const struct ggml_tensor * ids = op->src[2];
+                return src1->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+                       ids && ids->type == GGML_TYPE_I32 &&
+                       src0->ne[3] == 1 && src1->ne[3] == 1 &&
+                       src0->ne[0] > 0 && src0->ne[0] % span == 0 &&
+                       src0->ne[1] > 0 && src0->ne[1] % AIF25_V3_SLAB_ROWS == 0 &&
+                       src0->nb[0] == ggml_type_size(src0->type) &&
+                       src0->nb[1] == ggml_row_size(src0->type, src0->ne[0]) &&
+                       src1->nb[0] == sizeof(float) && op->nb[0] == sizeof(float);
+            }
             if (ggml_ait_rate(src0->type) != 0) {
                 return false;
             }

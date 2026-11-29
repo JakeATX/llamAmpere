@@ -7132,6 +7132,11 @@ class GGMLQuantizationType(IntEnum):
     AIT2_U2_512 = 128
     AIT3_U2_512 = 129
     AIT4_U2_512 = 130
+    AI65NL      = 131
+    AI8H        = 144
+    AIF175_V3   = 152
+    AIF25_V3    = 155
+    AIF25_V3_128 = 156
 
 
 class ExpertGatingFuncType(IntEnum):
@@ -7199,6 +7204,10 @@ class LlamaFileType(IntEnum):
     MOSTLY_Q6_CR         = 46  # except 1d tensors, ConvRot-rotated Q6_K
     MOSTLY_AI4           = 52  # AI+ trellis weights, except 1d tensors
     MOSTLY_F8_E4M3       = 53  # except 1d tensors; local ID (upstream ggml uses 42 = our MOSTLY_Q8_CR)
+    MOSTLY_AI65NL        = 54  # AI6.5NL Base-45 paired INT8 weights, except 1d tensors
+    MOSTLY_AI8H          = 55  # Hadamard-rotated 8-bit integer slabs, except 1d/embd tensors
+    MOSTLY_AIF25_V3      = 59  # 2.5-bit zero-SMEM Irwin-Hall slabs (SPAN=256/128), except 1d/embd tensors
+    MOSTLY_AIF175_V3     = 152 # 1.75-bit zero-SMEM slabs (1.8125 bpw), except 1d/embd/output tensors
 
     GUESSED              = 1024  # not specified in the model file
 
@@ -7416,6 +7425,11 @@ GGML_QUANT_SIZES: dict[GGMLQuantizationType, tuple[int, int]] = {
     GGMLQuantizationType.AIT2_U2_512: (512, 130),   # 2 + 64k bytes per row per 512 K (one fp16 row scale)
     GGMLQuantizationType.AIT3_U2_512: (512, 194),
     GGMLQuantizationType.AIT4_U2_512: (512, 258),
+    GGMLQuantizationType.AI65NL:      (128, 106),   # 1,696 B per 16x128 slab (6.625 bpw)
+    GGMLQuantizationType.AI8H:        (128, 130),   # 2,080 B per 16x128 slab (8.125 bpw)
+    GGMLQuantizationType.AIF175_V3:   (128, 29),    #   464 B per 16x128 slab (1.8125 bpw)
+    GGMLQuantizationType.AIF25_V3:    (256, 82),    # 1,312 B per 16x256 slab (2.5625 bpw)
+    GGMLQuantizationType.AIF25_V3_128: (128, 42),   #   672 B per 16x128 slab (2.6250 bpw)
 }
 
 

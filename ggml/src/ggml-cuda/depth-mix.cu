@@ -259,7 +259,7 @@ bool ggml_cuda_depth_mix_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     if (!ggml_cuda_depth_mix_supported(dst) || dst->src[1]->ne[1] != 1) {
         return false;
     }
-    if ((aq == nullptr) != (as == nullptr) || (nvfp4_kf != 0 && (aq == nullptr || (nvfp4_kf != 32 && nvfp4_kf != 64)))) {
+    if ((aq == nullptr) != (as == nullptr) || (nvfp4_kf != 0 && (aq == nullptr || (nvfp4_kf != 32 && nvfp4_kf != 64 && nvfp4_kf != 128)))) {
         return false;
     }
     if (aq && (dst->src[0]->ne[0] % (nvfp4_kf ? nvfp4_kf : 256) != 0 || dst->src[0]->ne[0] > 32*256 || !ggml_is_contiguous(ndst) ||
@@ -300,11 +300,17 @@ bool ggml_cuda_depth_mix_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             (const char *) cur->data, cur->nb[1], (const char *) query->data, query->nb[1], (float *) dst->data, n, 1, eps, scale, \
             (const float *) w->data, (float *) ndst->data, neps, aq, as)
         if (vec && use_smem) {
-            if (nvfp4_kf == 32) { DEPTH_MIX_NORM_KF(4, true, 32); } else { DEPTH_MIX_NORM_KF(4, true, 64); }
+            if (nvfp4_kf == 128) { DEPTH_MIX_NORM_KF(4, true, 128); }
+            else if (nvfp4_kf == 32) { DEPTH_MIX_NORM_KF(4, true, 32); }
+            else { DEPTH_MIX_NORM_KF(4, true, 64); }
         } else if (vec) {
-            if (nvfp4_kf == 32) { DEPTH_MIX_NORM_KF(4, false, 32); } else { DEPTH_MIX_NORM_KF(4, false, 64); }
+            if (nvfp4_kf == 128) { DEPTH_MIX_NORM_KF(4, false, 128); }
+            else if (nvfp4_kf == 32) { DEPTH_MIX_NORM_KF(4, false, 32); }
+            else { DEPTH_MIX_NORM_KF(4, false, 64); }
         } else {
-            if (nvfp4_kf == 32) { DEPTH_MIX_NORM_KF(1, false, 32); } else { DEPTH_MIX_NORM_KF(1, false, 64); }
+            if (nvfp4_kf == 128) { DEPTH_MIX_NORM_KF(1, false, 128); }
+            else if (nvfp4_kf == 32) { DEPTH_MIX_NORM_KF(1, false, 32); }
+            else { DEPTH_MIX_NORM_KF(1, false, 64); }
         }
 #undef DEPTH_MIX_NORM_KF
         CUDA_CHECK(cudaGetLastError());

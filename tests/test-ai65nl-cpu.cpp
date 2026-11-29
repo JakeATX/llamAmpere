@@ -52,26 +52,18 @@ static uint32_t ref_apply_sign_4x_s8(uint32_t p0123, uint32_t bits26) {
 }
 
 static void test_format_metadata(void) {
-    require((int) GGML_TYPE_AI65NL == 150, "GGML_TYPE_AI65NL == 150 (test number)");
+    require((int) GGML_TYPE_AI65NL == 131, "GGML_TYPE_AI65NL == 131");
     require(std::strcmp(ggml_type_name(GGML_TYPE_AI65NL), "ai65nl") == 0, "type_name == ai65nl");
     require(ggml_blck_size(GGML_TYPE_AI65NL) == 128, "blck_size == 128");
-    require(ggml_type_size(GGML_TYPE_AI65NL) == 108, "type_size == 108 (s32i4 6.750 bpw)");
+    require(ggml_type_size(GGML_TYPE_AI65NL) == 106, "type_size == 106");
     require(ggml_is_quantized(GGML_TYPE_AI65NL), "is_quantized");
-    require(ggml_row_size(GGML_TYPE_AI65NL, 128) == 108, "row_size(128) == 108");
-    require(ggml_row_size(GGML_TYPE_AI65NL, 1152) == 9 * 108, "row_size(1152) == 9*108");
-    require(ai65nl_slab_bytes(128) == 1728, "slab_bytes(128) == 1728 (27 x 64B)");
-    require(ggml_ai4_slab_nbytes(GGML_TYPE_AI65NL, 1152) == 9 * 1728, "ai4_slab_nbytes(1152)");
+    require(ggml_row_size(GGML_TYPE_AI65NL, 128) == 106, "row_size(128) == 106");
+    require(ggml_row_size(GGML_TYPE_AI65NL, 1152) == 9 * 106, "row_size(1152) == 9*106");
+    require(ai65nl_slab_bytes(128) == 1696, "slab_bytes(128) == 1696");
+    require(ggml_ai4_slab_nbytes(GGML_TYPE_AI65NL, 1152) == 9 * 1696, "ai4_slab_nbytes(1152)");
     require(ggml_ai4_rate(GGML_TYPE_AI65NL) == 0, "ggml_ai4_rate(AI65NL) == 0");
-    require(std::strstr(llama_ftype_name(LLAMA_FTYPE_MOSTLY_AI65NL), "6.750") != nullptr,
-            "llama_ftype_name(AI65NL) == 6.750 bpw");
-
-    // Verify exact GPU 4-bit magic conversion u4_p1_to_f(v4) == float(v4 + 1) for all v4 in 0..15
-    for (uint32_t v4 = 0; v4 < 16u; ++v4) {
-        const uint32_t bits = 0x4B000001u + v4;
-        float f;
-        std::memcpy(&f, &bits, sizeof(f));
-        require((f - 8388608.0f) == (float) (v4 + 1u), "u4_p1_to_f magic exact 1..16");
-    }
+    require(std::strstr(llama_ftype_name(LLAMA_FTYPE_MOSTLY_AI65NL), "AI6.5NL") != nullptr,
+            "llama_ftype_name(AI65NL)");
 }
 
 static void test_fp16_and_luts(void) {
@@ -154,34 +146,19 @@ static void test_bit_packing_roundtrip(void) {
 
     const int K = 1152; // non-256 multiple, 9 units of 128
     const int units = K / 128;
-    std::vector<uint8_t> slab((size_t) units * 1728, 0);
+    std::vector<uint8_t> slab((size_t) units * 1696, 0);
     std::vector<float> expected((size_t) 16 * K, 0.0f);
 
     for (int u = 0; u < units; ++u) {
-        uint8_t * unit = slab.data() + (size_t) u * 1728;
-        uint32_t * ds = (uint32_t *) unit;
-        uint32_t * words = (uint32_t *) (unit + 64);
+        uint8_t * unit = slab.data() + (size_t) u * 1696;
+        uint16_t * dh = (uint16_t *) (unit + ai65nl_unit_d_off(u));
+        uint32_t * words = (uint32_t *) (unit + ai65nl_unit_words_off(u));
         std::memset(words, 0, 2 * 13 * 16 * sizeof(uint32_t));
 
         for (int row = 0; row < 16; ++row) {
             const uint16_t d16 = ai65nl_fp32_to_fp16(d_dist(rng));
-            // Exercise ALL 16 sub-scale values m in {1..16} across rows & sub-blocks
-            const int mj[4] = {
-                ((row + u * 3 + 0) & 15) + 1,
-                ((row + u * 5 + 4) & 15) + 1,
-                ((row + u * 7 + 8) & 15) + 1,
-                ((row + u * 11 + 12) & 15) + 1,
-            };
-            ds[row] = ai65nl_pack_ds(d16, mj[0], mj[1], mj[2], mj[3]);
-            require(ai65nl_unpack_d_top(ds[row]) == GGML_FP16_TO_FP32(d16), "ds d_top roundtrip");
-            for (int j = 0; j < 4; ++j) {
-                require(ai65nl_unpack_m(ds[row], j) == mj[j], "ds sub-scale m_j roundtrip");
-            }
-            const float d_top = GGML_FP16_TO_FP32(d16);
-            float dj[4];
-            for (int j = 0; j < 4; ++j) {
-                dj[j] = d_top * ((float) mj[j] * 0.0625f);
-            }
+            dh[row] = d16;
+            const float d32 = GGML_FP16_TO_FP32(d16);
 
             for (int h = 0; h < 2; ++h) {
                 for (int p = 0; p < 32; ++p) {
@@ -206,9 +183,8 @@ static void test_bit_packing_roundtrip(void) {
 
                     int q0 = 0, q1 = 0;
                     ai65nl_decode_pair_i(code, &q0, &q1);
-                    const float dr = dj[h * 2 + (p >> 4)];
-                    expected[(size_t) row * K + u * 128 + h * 64 + 2 * p + 0] = (float) q0 * dr;
-                    expected[(size_t) row * K + u * 128 + h * 64 + 2 * p + 1] = (float) q1 * dr;
+                    expected[(size_t) row * K + u * 128 + h * 64 + 2 * p + 0] = (float) q0 * d32;
+                    expected[(size_t) row * K + u * 128 + h * 64 + 2 * p + 1] = (float) q1 * d32;
                 }
             }
 
@@ -216,7 +192,6 @@ static void test_bit_packing_roundtrip(void) {
             for (int h = 0; h < 2; ++h) {
                 const uint32_t * sw = words + h * 13 * 16;
                 for (int nw = 0; nw < 2; ++nw) {
-                    const float dr = dj[h * 2 + nw];
                     for (int t = 0; t < 4; ++t) {
                         const int p_arr[2] = { nw * 16 + 2 * t, nw * 16 + 8 + 2 * t };
                         for (int idx = 0; idx < 2; ++idx) {
@@ -233,10 +208,11 @@ static void test_bit_packing_roundtrip(void) {
                             int q0 = 0, q1 = 0, q2 = 0, q3 = 0;
                             ai65nl_decode_pair_i(c0, &q0, &q1);
                             ai65nl_decode_pair_i(c1, &q2, &q3);
-                            require((float) q0 * dr == expected[(size_t) row * K + u * 128 + h * 64 + 2 * p0 + 0], "coop pair c0[0]");
-                            require((float) q1 * dr == expected[(size_t) row * K + u * 128 + h * 64 + 2 * p0 + 1], "coop pair c0[1]");
-                            require((float) q2 * dr == expected[(size_t) row * K + u * 128 + h * 64 + 2 * p0 + 2], "coop pair c1[0]");
-                            require((float) q3 * dr == expected[(size_t) row * K + u * 128 + h * 64 + 2 * p0 + 3], "coop pair c1[1]");
+                            const float d32 = GGML_FP16_TO_FP32(dh[row]);
+                            require((float) q0 * d32 == expected[(size_t) row * K + u * 128 + h * 64 + 2 * p0 + 0], "coop pair c0[0]");
+                            require((float) q1 * d32 == expected[(size_t) row * K + u * 128 + h * 64 + 2 * p0 + 1], "coop pair c0[1]");
+                            require((float) q2 * d32 == expected[(size_t) row * K + u * 128 + h * 64 + 2 * p0 + 2], "coop pair c1[0]");
+                            require((float) q3 * d32 == expected[(size_t) row * K + u * 128 + h * 64 + 2 * p0 + 3], "coop pair c1[1]");
                         }
                     }
                 }
@@ -278,22 +254,8 @@ static void test_wht_and_quant_quality(void) {
             ai65nl_dequantize_slab(qbuf.data() + (size_t) s * sb, dq.data() + (size_t) s * 16 * K, K);
         }
         const double sqnr = calc_sqnr_db(w.data(), dq.data(), w.size());
-        std::printf("  [CPU N(0,1)] K=%4d  AI65NL-s32i4 weight SQNR = %.2f dB\n", K, sqnr);
-        require(sqnr >= 37.2, "N(0,1) AI65NL-s32i4 weight SQNR >= 37.2 dB");
-    }
-
-    // Verify D_top FP16 subnormal-safety on tiny weights (std = 3e-3 -> d_top ~ 7e-5 > FP16 normal min 6.1e-5!)
-    {
-        const int K = 256, M = 16;
-        std::vector<float> w((size_t) M * K);
-        for (float & v : w) v = nd(rng) * 3e-3f;
-        std::vector<uint8_t> qbuf(ai65nl_slab_bytes(K));
-        ai65nl_quantize_slab(w.data(), K, qbuf.data());
-        std::vector<float> dq((size_t) M * K);
-        ai65nl_dequantize_slab(qbuf.data(), dq.data(), K);
-        const double sqnr = calc_sqnr_db(w.data(), dq.data(), w.size());
-        std::printf("  [CPU tiny-scale D_top safety std=3e-3] K=256 SQNR = %.2f dB\n", sqnr);
-        require(sqnr >= 37.0, "tiny-scale D_top avoids FP16 subnormal collapse");
+        std::printf("  [CPU N(0,1)] K=%4d  AI65NL weight SQNR = %.2f dB\n", K, sqnr);
+        require(sqnr >= 35.5, "N(0,1) weight SQNR >= 35.5 dB");
     }
 
     // Check Outl100x weight & activation dot product accuracy
@@ -722,7 +684,7 @@ static void test_shfl_and_s128_imma_ref(void) {
             for (int u = 0; u < nk; ++u) {
                 float amax = 0.0f;
                 for (int k = 0; k < 128; ++k) amax = std::max(amax, std::fabs(Xr[u * 128 + k]));
-                const float sc = amax * (1.0f / 2032.0f); // 1/16 folded into Xs!
+                const float sc = amax / 127.0f;
                 Xs[(size_t) n * nk + u] = sc;
                 const float inv_s = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
                 uint32_t * out_u32 = reinterpret_cast<uint32_t *>(Xq.data() + (size_t) n * K + u * 128);
@@ -763,21 +725,19 @@ static void test_shfl_and_s128_imma_ref(void) {
                 for (int r = 0; r < 16; ++r) {
                     float acc = 0.0f;
                     for (int u = 0; u < nk; ++u) {
-                        const uint8_t * unit = slab + (size_t) u * 1728;
-                        const uint32_t dsr = reinterpret_cast<const uint32_t *>(unit)[r];
-                        const float d = ai65nl_unpack_d_top(dsr);
+                        const uint8_t * unit = slab + (size_t) u * 1696;
+                        const float d = ai4_fp16_to_fp32(reinterpret_cast<const uint16_t *>(unit + ai65nl_unit_d_off(u))[r]);
                         // Swizzle Xq[n, u] into 128 B buffer via xp = p ^ (n & 7), then read back
                         uint8_t sx[128];
                         for (int p = 0; p < 8; ++p) {
                             const int xp = p ^ (n & 7);
                             std::memcpy(sx + xp * 16, Xq.data() + (size_t) n * K + u * 128 + p * 16, 16);
                         }
-                        float fdot = 0.0f;
+                        int32_t dot_i32 = 0x4B400000;
                         for (int j = 0; j < 4; ++j) {
                             const int h  = j >> 1;
                             const int jh = j & 1;
-                            const uint32_t * sw = reinterpret_cast<const uint32_t *>(unit + 64) + h * 208;
-                            int32_t dot_i32 = 0x4B400000;
+                            const uint32_t * sw = reinterpret_cast<const uint32_t *>(unit + ai65nl_unit_words_off(u)) + h * 208;
                             for (int t = 0; t < 4; ++t) {
                                 const int xp = (2 * t + (j >> 1)) ^ (n & 7);
                                 const uint32_t * xv = reinterpret_cast<const uint32_t *>(sx + xp * 16);
@@ -801,11 +761,10 @@ static void test_shfl_and_s128_imma_ref(void) {
                                     dot_i32 += (int) (int8_t) ((a2 >> (bb * 8)) & 0xFFu) * (int) (int8_t) ((b1 >> (bb * 8)) & 0xFFu);
                                 }
                             }
-                            float fj;
-                            std::memcpy(&fj, &dot_i32, sizeof(fj));
-                            fj -= 12582912.0f;
-                            fdot = std::fmaf(fj, (float) ai65nl_unpack_m(dsr, j), fdot);
                         }
+                        float fdot;
+                        std::memcpy(&fdot, &dot_i32, sizeof(fdot));
+                        fdot -= 12582912.0f;
                         acc += fdot * (d * Xs[(size_t) n * nk + u]);
                     }
                     Y_imma[(size_t) n * M + s * 16 + r] = acc;
@@ -987,13 +946,12 @@ static void test_t1_v2_inline_wht_and_halfslab(void) {
             for (int m = 0; m < 16; ++m) {
                 float total = 0.0f;
                 for (int u = 0; u < nk; ++u) {
-                    const uint8_t * unit = slab + (size_t) u * 1728;
-                    const uint32_t dsm = reinterpret_cast<const uint32_t *>(unit)[m];
-                    const float d_top = ai65nl_unpack_d_top(dsm);
+                    const uint8_t * unit = slab + (size_t) u * 1696;
+                    const float dm = ai4_fp16_to_fp32(reinterpret_cast<const uint16_t *>(unit + ai65nl_unit_d_off(u))[m]);
                     const float * sx_u = Xrot_inline.data() + u * 128;
                     for (int q = 0; q < 4; ++q) {
                         const int h = q >> 1, hi_q = q & 1;
-                        const uint32_t * words_hm = reinterpret_cast<const uint32_t *>(unit + 64) + (h * 13 + hi_q * 6) * 16 + m;
+                        const uint32_t * words_hm = reinterpret_cast<const uint32_t *>(unit + ai65nl_unit_words_off(u)) + (h * 13 + hi_q * 6) * 16 + m;
                         uint32_t w[7];
                         for (int i = 0; i < 7; ++i) w[i] = words_hm[i * 16];
                         const uint32_t sh = (uint32_t) (hi_q << 4);
@@ -1011,11 +969,10 @@ static void test_t1_v2_inline_wht_and_halfslab(void) {
                             mh2 ^= (sm & 0x80008000u);
                             const float w0 = GGML_FP16_TO_FP32((uint16_t) (mh2 & 0xFFFFu));
                             const float w1 = GGML_FP16_TO_FP32((uint16_t) (mh2 >> 16));
-                            acc = std::fmaf(w0, sx_u[q * 32 + 2 * p] * 0.0625f, acc);
-                            acc = std::fmaf(w1, sx_u[q * 32 + 2 * p + 1] * 0.0625f, acc);
+                            acc = std::fmaf(w0, sx_u[q * 32 + 2 * p], acc);
+                            acc = std::fmaf(w1, sx_u[q * 32 + 2 * p + 1], acc);
                         }
-                        const float fm_q = (float) ai65nl_unpack_m(dsm, q);
-                        total += acc * (d_top * fm_q);
+                        total += acc * dm;
                     }
                 }
                 y_half[s * 16 + m] = total;

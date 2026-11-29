@@ -10,6 +10,7 @@
 
 // FIXME: required here for quantization functions
 #include "ggml-quants.h"
+#include "ggml-aif25v3.h"
 #include "ggml-ai65nl.h"
 
 #ifdef GGML_USE_CPU_HBM
@@ -966,6 +967,22 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .to_float                 = NULL, // whole 16-row blocks
         .from_float_ref           = NULL,
     },
+    [GGML_TYPE_AIF25_V3] = {
+        .type_name                = "aif25_v3",
+        .blck_size                = 256,
+        .type_size                = 82,   // 16 x 256 slab = 1,312 B (2.5625 bpw)
+        .is_quantized             = true,
+        .to_float                 = NULL, // 16-row slabs; use ggml_aif25_v3_dequantize_slab
+        .from_float_ref           = NULL,
+    },
+    [GGML_TYPE_AIF25_V3_128] = {
+        .type_name                = "aif25_v3_128",
+        .blck_size                = 128,
+        .type_size                = 42,   // 16 x 128 slab = 672 B (2.6250 bpw)
+        .is_quantized             = true,
+        .to_float                 = NULL, // 16-row slabs; use ggml_aif25_v3_dequantize_slab
+        .from_float_ref           = NULL,
+    },
     [GGML_TYPE_AIT4_U] = {
         .type_name                = "ait4_u",
         .blck_size                = 128,
@@ -985,7 +1002,7 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
     [GGML_TYPE_AI65NL] = {
         .type_name                = "ai65nl",
         .blck_size                = 128,
-        .type_size                = 108, // per row and 128 K (1728 B per 16-row slab, 6.750 bpw, s32i4)
+        .type_size                = 106, // per row and 128 K (1696 B per 16-row slab, 6.625 bpw)
         .is_quantized             = true,
         .to_float                 = NULL, // 16-row units, not row-addressable
         .from_float_ref           = NULL,
@@ -1930,6 +1947,7 @@ enum ggml_type ggml_ftype_to_ggml_type(enum ggml_ftype ftype) {
         case GGML_FTYPE_MOSTLY_NVFP4:         wtype = GGML_TYPE_NVFP4; break;
         case GGML_FTYPE_MOSTLY_F8_E4M3:       wtype = GGML_TYPE_F8_E4M3; break;
         case GGML_FTYPE_MOSTLY_AI8H:          wtype = GGML_TYPE_AI8H;    break;
+        case GGML_FTYPE_MOSTLY_AIF25_V3:      wtype = GGML_TYPE_AIF25_V3; break;
         case GGML_FTYPE_MOSTLY_Q2_K:          wtype = GGML_TYPE_Q2_K;  break;
         case GGML_FTYPE_MOSTLY_Q3_K:          wtype = GGML_TYPE_Q3_K;  break;
         case GGML_FTYPE_MOSTLY_Q4_K:          wtype = GGML_TYPE_Q4_K;  break;
@@ -9584,6 +9602,8 @@ size_t ggml_quantize_chunk(
         case GGML_TYPE_TQ5_0:   result = quantize_tq5_0  (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_TQ3_1S:  result = quantize_tq3_1s(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_TQ4_1S:  result = quantize_tq4_1s(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
+        case GGML_TYPE_AIF25_V3:     result = quantize_aif25_v3    (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
+        case GGML_TYPE_AIF25_V3_128: result = quantize_aif25_v3_128(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_AI65NL:
             {
                 GGML_ASSERT(nrows % AI65NL_SLAB_ROWS == 0 && n_per_row % AI65NL_SPAN == 0);

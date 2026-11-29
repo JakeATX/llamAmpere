@@ -217,7 +217,7 @@ static __global__ void __launch_bounds__(256) k_nvfp4pf_route(const char * __res
 template <int KF>
 static __global__ void __launch_bounds__(128) k_nvfp4pf_xq(const float * __restrict__ x, const int64_t ldx,
         int8_t * __restrict__ xq, float * __restrict__ xs, const int K, const int n_rows) {
-    static_assert(KF == 32 || KF == 64, "NVFP4PF: KF 32 or 64");
+    static_assert(KF == 32 || KF == 64 || KF == 128, "NVFP4PF: KF 32, 64, or 128");
     constexpr int V = KF/32;  // values per lane
     const int lane = threadIdx.x & 31;
     const int kb = blockIdx.x*4 + (threadIdx.x >> 5), r = blockIdx.y, nb = K/KF;
@@ -228,9 +228,17 @@ static __global__ void __launch_bounds__(128) k_nvfp4pf_xq(const float * __restr
     float v[V];
     bool bad = false;
     float amax = 0.0f;
+    if constexpr (V == 4) {
+        const float4 vf = *(const float4 *) xp;
+        v[0] = vf.x; v[1] = vf.y; v[2] = vf.z; v[3] = vf.w;
+    } else {
+#pragma unroll
+        for (int i = 0; i < V; ++i) {
+            v[i] = xp[i];
+        }
+    }
 #pragma unroll
     for (int i = 0; i < V; ++i) {
-        v[i] = xp[i];
         bad = bad || !isfinite(v[i]);
         v[i] = isfinite(v[i]) ? v[i] : 0.0f;
         amax = fmaxf(amax, fabsf(v[i]));
@@ -243,9 +251,17 @@ static __global__ void __launch_bounds__(128) k_nvfp4pf_xq(const float * __restr
     const bool  ok  = amax >= NVFP4PF_MIN_SCALE;
     const float inv = ok ? 127.0f/amax : 0.0f;
     int8_t * q = xq + (int64_t) r*K + (int64_t) kb*KF + V*lane;
+    if constexpr (V == 4) {
+        const uint8_t q0 = (uint8_t) (int8_t) max(-127, min(127, nvfp4pf_f2i(v[0]*inv)));
+        const uint8_t q1 = (uint8_t) (int8_t) max(-127, min(127, nvfp4pf_f2i(v[1]*inv)));
+        const uint8_t q2 = (uint8_t) (int8_t) max(-127, min(127, nvfp4pf_f2i(v[2]*inv)));
+        const uint8_t q3 = (uint8_t) (int8_t) max(-127, min(127, nvfp4pf_f2i(v[3]*inv)));
+        *(uint32_t *) q = (uint32_t) q0 | ((uint32_t) q1 << 8) | ((uint32_t) q2 << 16) | ((uint32_t) q3 << 24);
+    } else {
 #pragma unroll
-    for (int i = 0; i < V; ++i) {
-        q[i] = (int8_t) max(-127, min(127, nvfp4pf_f2i(v[i]*inv)));
+        for (int i = 0; i < V; ++i) {
+            q[i] = (int8_t) max(-127, min(127, nvfp4pf_f2i(v[i]*inv)));
+        }
     }
     if (lane == 0) {
         xs[(int64_t) r*nb + kb] = bad ? __int_as_float(0x7fc00000) : ok ? amax*(1.0f/127.0f) : 0.0f;
@@ -274,7 +290,7 @@ static __global__ void __launch_bounds__(256, 2) k_nvfp4pf_mm(const char * __res
         const int8_t * __restrict__ xq, const float * __restrict__ xs, float * __restrict__ y, const int64_t ldy,
         const int M, const int K, const nvfp4pf_map map, const float * __restrict__ s_exp, const float s_all,
         const ink_situ_params situ = {}) {
-    static_assert(KF == 32 || KF == 64, "NVFP4PF: KF 32 or 64");
+    static_assert(KF == 32 || KF == 64 || KF == 128, "NVFP4PF: KF 32, 64, or 128");
     static_assert(BN == 64 || BN == 128, "NVFP4PF: BN 64 or 128");
     constexpr int WN = BN/2, NTI = WN/8, SUBS = 128/KF, JPS = KF/32, STAGE = nvfp4pf_stage_bytes<KF, BN>();
     extern __shared__ __align__(16) uint8_t smem_pf[];

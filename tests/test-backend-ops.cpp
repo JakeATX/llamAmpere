@@ -24,11 +24,15 @@
 #include "ggml-inkrel.h"
 #include "ggml-inksj.h"
 #include "ggml-inksjd128.h"
+#include "ggml-ai4-decode.h"
 #include "nmse-masked-inf.h"
 #include "../ggml/src/ggml-impl.h"
 #include "../ggml/src/ggml-ai4.h"
 #include "../ggml/src/ggml-ait.h"
 #include "../src/llama-lsa-gather.h"
+#if defined(__linux__)
+#include <dlfcn.h>
+#endif
 
 #include <algorithm>
 #include <numeric>
@@ -11240,16 +11244,74 @@ static bool is_ai4_family(ggml_type t) {
     return ggml_ai4_rate(t) != 0 || t == GGML_TYPE_AI65NL;
 }
 
+static bool is_aif25_v3_family(ggml_type t) {
+    return t == GGML_TYPE_AIF25_V3 || t == GGML_TYPE_AIF25_V3_128;
+}
+
+static void init_tensor_aif25_v3_random(ggml_tensor * t, const std::vector<bool> * used = nullptr) {
+    GGML_ASSERT(is_aif25_v3_family(t->type) && ggml_is_contiguous(t));
+    const int64_t span = (t->type == GGML_TYPE_AIF25_V3) ? 256 : 128;
+    const size_t  bb   = (t->type == GGML_TYPE_AIF25_V3) ? 1312 : 672;
+    GGML_ASSERT(t->ne[0] % span == 0 && t->ne[1] % 16 == 0);
+    const char * seed_env = getenv("GGML_TEST_SEED");
+    std::mt19937 rng(seed_env ? (unsigned) strtoul(seed_env, nullptr, 10) : 20261125u);
+    std::uniform_real_distribution<float> ud(0.002f, 0.02f);
+    std::vector<uint8_t> buf(ggml_nbytes(t));
+    const size_t nblk = buf.size() / bb;
+    for (size_t b = 0; b < nblk; ++b) {
+        uint8_t * blk = buf.data() + b * bb;
+        if (used && !(*used)[(b * bb) / t->nb[2]]) {
+            memset(blk, 0xFF, bb);
+            continue;
+        }
+        ggml_fp16_t * d = (ggml_fp16_t *) blk;
+        for (size_t i = 0; i < 16; ++i) {
+            d[i] = ggml_fp32_to_fp16(ud(rng));
+        }
+        uint32_t * w = (uint32_t *) (blk + 32);
+        for (size_t i = 0; i < (bb - 32) / 4; ++i) {
+            w[i] = (uint32_t) rng();
+        }
+    }
+    ggml_backend_tensor_set(t, buf.data(), 0, buf.size());
+}
+
 static void init_tensor_ai4_random(ggml_tensor * t, const std::vector<bool> * used = nullptr) {
-    const int v2 = (t->type == GGML_TYPE_AI65NL) ? 0 : ggml_ai4v2_chunks(t->type);   // row-scale block = 16 rows x 640 K (5 chunks) or 512 K (4 chunks): [d[16]][chunks x 16k-byte tiles]; 0 = unit layout
+    const bool is_ai65nl = (t->type == GGML_TYPE_AI65NL);
+    const int v2 = is_ai65nl ? 0 : ggml_ai4v2_chunks(t->type);   // row-scale block = 16 rows x 640 K (5 chunks) or 512 K (4 chunks): [d[16]][chunks x 16k-byte tiles]; 0 = unit layout
     GGML_ASSERT(is_ai4_family(t->type) && ggml_is_contiguous(t) && t->ne[0] % (v2 ? 128*v2 : 128) == 0 && t->ne[1] % 16 == 0);
     std::random_device rd;
     const char * seed_env = getenv("GGML_TEST_SEED");
     std::mt19937 rng(seed_env ? (unsigned) strtoul(seed_env, nullptr, 10) : rd());
-    std::uniform_real_distribution<float> ud(0.002f, 0.02f);
     std::vector<uint8_t> buf(ggml_nbytes(t));
-    // one unit = 16 rows x 128 K: [fp16 row scales d[16] or ai65nl ds[16]][packed payload]
-    const size_t bb  = (t->type == GGML_TYPE_AI65NL) ? (size_t) 1728 : (size_t) (32 + (v2 ? v2 : 1)*256*ggml_ai4_rate(t->type));
+    if (is_ai65nl) {
+        const int64_t K = t->ne[0];
+        const int64_t M = t->ne[1];
+        const int64_t n_exp = t->ne[2] * t->ne[3];
+        const int64_t n_slabs = M / 16;
+        const size_t sb = ggml_ai4_slab_nbytes(GGML_TYPE_AI65NL, K);
+        std::normal_distribution<float> nd(0.0f, 0.25f);
+        std::vector<float> slab_f32((size_t) 16 * (size_t) K);
+        for (int64_t e = 0; e < n_exp; ++e) {
+            uint8_t * eptr = buf.data() + (size_t) e * (size_t) n_slabs * sb;
+            if (used && !(*used)[(size_t) e]) {
+                memset(eptr, 0xFF, (size_t) n_slabs * sb);
+                continue;
+            }
+            for (int64_t g = 0; g < n_slabs; ++g) {
+                for (float & v : slab_f32) {
+                    v = nd(rng);
+                }
+                const bool ok = ggml_ai65nl_quantize_slab(slab_f32.data(), K, eptr + (size_t) g * sb, sb);
+                GGML_ASSERT(ok);
+            }
+        }
+        ggml_backend_tensor_set(t, buf.data(), 0, buf.size());
+        return;
+    }
+    std::uniform_real_distribution<float> ud(0.002f, 0.02f);
+    // one unit = 16 rows x 128 K: [fp16 row scales d[16]][16k-byte trellis tiles]
+    const size_t bb  = (size_t) (32 + (v2 ? v2 : 1)*256*ggml_ai4_rate(t->type));
     const size_t nsc = 16;
     const size_t nblk = buf.size() / bb;
     for (size_t b = 0; b < nblk; ++b) {
@@ -11287,7 +11349,9 @@ struct test_mul_mat_ai4 : public test_mul_mat {
 
     void initialize_tensors(ggml_context * ctx) override {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
-            if (is_ai4_family(t->type)) {
+            if (is_aif25_v3_family(t->type)) {
+                init_tensor_aif25_v3_random(t);
+            } else if (is_ai4_family(t->type)) {
                 init_tensor_ai4_random(t);
             } else {
                 init_tensor_uniform(t);
@@ -12637,7 +12701,9 @@ struct test_mul_mat_id_ai4 : public test_mul_mat_id {
         }
         if (initialize_all) { std::fill(used.begin(), used.end(), true); }
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
-            if (is_ai4_family(t->type)) {
+            if (is_aif25_v3_family(t->type)) {
+                init_tensor_aif25_v3_random(t, &used);
+            } else if (is_ai4_family(t->type)) {
                 init_tensor_ai4_random(t, &used);
             } else if (t->type != GGML_TYPE_I32) {
                 init_tensor_uniform(t);
@@ -24845,6 +24911,13 @@ struct test_ink_nvfp4_moe : public test_case {
         if (strcmp(name, "GGML_CUDA_NK_Q8_0_TC") == 0) { // default ON, =0 disables
             return !(e != nullptr && *e && atoi(e) == 0);
         }
+        if (strcmp(name, "GGML_CUDA_AI65NL_MOE_TC") == 0) { // default ON, =0 or GGML_CUDA_AI65NL=0 disables
+            const char * m = getenv("GGML_CUDA_AI65NL");
+            if (m != nullptr && *m && atoi(m) == 0) {
+                return false;
+            }
+            return !(e != nullptr && *e && atoi(e) == 0);
+        }
         return e != nullptr && atoi(e) != 0;
     }
 
@@ -24857,13 +24930,14 @@ struct test_ink_nvfp4_moe : public test_case {
     }
 
     std::string op_desc(ggml_tensor *) override {
-        return w_type == GGML_TYPE_Q8_0 ? "INK_Q8_0_MOE" : "INK_NVFP4_MOE";
+        return w_type == GGML_TYPE_Q8_0 ? "INK_Q8_0_MOE"
+             : w_type == GGML_TYPE_AI65NL ? "INK_AI65_MOE" : "INK_NVFP4_MOE";
     }
     std::string vars() override {
         return VARS_TO_STR8(n_expert, n_used, K, F, T, scaled, strided_ids, route_mode);
     }
     bool run_whole_graph() override { return true; }
-    double max_nmse_err() override { return 1e-3; }
+    double max_nmse_err() override { return w_type == GGML_TYPE_AI65NL ? 2e-3 : 1e-3; }
     static bool not_off(const char * name) {
         const char * e = getenv(name);
         return !(e != nullptr && *e && atoi(e) == 0);
@@ -24889,6 +24963,9 @@ struct test_ink_nvfp4_moe : public test_case {
         if (w_type == GGML_TYPE_Q8_0) {
             return switch_on("GGML_CUDA_NK_Q8_0_TC") ? "nk_q8_0_tc" : nullptr;
         }
+        if (w_type == GGML_TYPE_AI65NL) {
+            return switch_on("GGML_CUDA_AI65NL_MOE_TC") ? "nk_ai65_tc" : nullptr;
+        }
         if (split_expected()) {
             return "nvfp4moe_split";
         }
@@ -24903,6 +24980,9 @@ struct test_ink_nvfp4_moe : public test_case {
     const char * forbidden_fusion() override {
         if (w_type == GGML_TYPE_Q8_0) {
             return switch_on("GGML_CUDA_NK_Q8_0_TC") ? nullptr : "nk_q8_0_tc";
+        }
+        if (w_type == GGML_TYPE_AI65NL) {
+            return switch_on("GGML_CUDA_AI65NL_MOE_TC") ? nullptr : "nk_ai65_tc";
         }
         if (split_expected()) {
             return "nk_nvfp4_tc";
@@ -25020,6 +25100,8 @@ struct test_ink_nvfp4_moe : public test_case {
             }
             if (t->type == GGML_TYPE_I32) {
                 fill_ids(t, 12345u + (uint32_t) T * 17u + (uint32_t) route_mode * 3u);
+            } else if (is_ai4_family(t->type)) {
+                init_tensor_ai4_random(t);
             } else if (strcmp(t->name, "s_gu") == 0 || strcmp(t->name, "s_dn") == 0 || strcmp(t->name, "w_norm") == 0) {
                 init_tensor_uniform(t, 0.5f, 1.5f);
             } else if (strcmp(t->name, "rw") == 0) {
@@ -25300,7 +25382,8 @@ struct test_gffn_p9 : public test_ink_nvfp4_moe {
     // (unset or atoi != 0); the card (sm_80 / sm_86) is the job's to pick
     static bool nvfp4pf_on() {
         const char * e = getenv("GGML_CUDA_NVFP4PF");
-        return !e || !*e || strcmp(e, "1") == 0 || strcmp(e, "k64") == 0 || strcmp(e, "k32") == 0;
+        return !e || !*e || strcmp(e, "1") == 0 || strcmp(e, "k64") == 0 || strcmp(e, "k32") == 0 ||
+            strcmp(e, "k128") == 0 || strcmp(e, "128") == 0;
     }
     static bool inkglue_on(const char * name) {
         const char * e = getenv(name);
@@ -25315,7 +25398,14 @@ struct test_gffn_p9 : public test_ink_nvfp4_moe {
         return !e || !*e || strcmp(e, "k64") == 0 || strcmp(e, "1") == 0;
     }
     bool p9_expected() {
-        return scaled && T >= 512 && switch_on("GGML_CUDA_GFFN_P9") && nvfp4pf_on() &&
+        // main: GFFN_P9 default follows NVFP4_MOE_PF_FAST (+ _FUSE_SITU); token floor 64 FAST / 512 base, or GGML_CUDA_NVFP4PF_MIN_T
+        const char * p9 = getenv("GGML_CUDA_GFFN_P9");
+        const bool fast_on = not_off("GGML_CUDA_NVFP4_MOE_PF_FAST");
+        const bool p9_on = (p9 != nullptr && *p9) ? (atoi(p9) != 0)
+            : (fast_on && not_off("GGML_CUDA_NVFP4_MOE_PF_FAST_FUSE_SITU"));
+        const char * mt = getenv("GGML_CUDA_NVFP4PF_MIN_T");
+        const int64_t min_t = (mt && atoi(mt) > 0) ? (int64_t) atoi(mt) : (fast_on ? 64 : 512);
+        return scaled && p9_on && T >= min_t && nvfp4pf_on() &&
             inkglue_on("GGML_CUDA_INKGLUE") && inkglue_on("GGML_CUDA_INKGLUE_SITU");
     }
     bool xq_expected() {
@@ -25826,6 +25916,27 @@ static void add_nvfp4pf_split_cases(std::vector<std::unique_ptr<test_case>> & ca
     cases.emplace_back(new test_nvfp4pf_split( 16, 8, 2304, 576, 8, 517)); // BN=128 ragged token tail
     cases.emplace_back(new test_nvfp4pf_split( 16, 8,   80, 192, 1, 512)); // partial M tile + odd K=3*64
     cases.emplace_back(new test_nvfp4pf_split( 16, 8, 2304,  64, 8, 512)); // K < 128: declined to MMQ
+}
+
+static void add_ink_ai65_moe_cases(std::vector<std::unique_ptr<test_case>> & cases, bool perf) {
+    if (perf) {
+        // Full 128-expert Inkling 2 Mini L20-23 AI65NL MoE visit: correlated (~24 unique at T=5), uniform random, and all-shared.
+        for (int64_t T : {1, 2, 3, 4, 5, 6, 7, 8}) {
+            cases.emplace_back(new test_ink_nvfp4_moe(128, 8, 2304, 1152, T, false, false, 1, GGML_TYPE_AI65NL));
+        }
+        for (int64_t T : {1, 5, 8}) {
+            cases.emplace_back(new test_ink_nvfp4_moe(128, 8, 2304, 1152, T, false, false, 0, GGML_TYPE_AI65NL));
+        }
+        cases.emplace_back(new test_ink_nvfp4_moe(128, 8, 2304, 1152, 5, false, false, 2, GGML_TYPE_AI65NL));
+        return;
+    }
+    // Correctness: T=1..8, contiguous & strided ids, distinct/correlated/all-shared (N=T) routing.
+    for (int64_t T : {1, 2, 3, 4, 5, 6, 7, 8}) {
+        cases.emplace_back(new test_ink_nvfp4_moe(16, 8, 2304, 1152, T, false, false, 0, GGML_TYPE_AI65NL));
+        cases.emplace_back(new test_ink_nvfp4_moe(16, 8, 2304, 1152, T, false, true,  2, GGML_TYPE_AI65NL));
+    }
+    cases.emplace_back(new test_ink_nvfp4_moe(32, 8, 2304, 1152, 5, false, false, 1, GGML_TYPE_AI65NL));
+    cases.emplace_back(new test_ink_nvfp4_moe(32, 8, 2304, 1152, 8, false, true,  1, GGML_TYPE_AI65NL));
 }
 
 // PFG-4 (GGML_CUDA_MMQ_Q8PF): dense Q8_0 prompt GEMMs at the Inkling 2 Mini shapes plus tile-edge cases.
@@ -26476,6 +26587,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         add_nvfp4pf_split_cases(test_cases, false);
         return test_cases;
     }
+    if (getenv("GGML_TEST_INK_AI65_MOE") != nullptr) {
+        add_ink_ai65_moe_cases(test_cases, false);
+        return test_cases;
+    }
     if (getenv("GGML_TEST_INKQ8PF") != nullptr) {
         add_inkq8pf_cases(test_cases, false);
         return test_cases;
@@ -26670,6 +26785,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
         test_cases.emplace_back(new test_mul_mat_id_ai4(GGML_TYPE_AI65NL, 8, 4, false, 32, n, 1152, true, true, 1));
     }
+    // Inkling-exact AI65NL MoE verify shapes (top-8, K=2304/1152, T=1,5,8, dup & skip parity).
+    for (int n : {1, 5, 8}) {
+        for (bool dup : {false, true}) {
+            test_cases.emplace_back(new test_mul_mat_id_ai4(GGML_TYPE_AI65NL, 32, 8, true,  256, n, 2304, dup));
+            test_cases.emplace_back(new test_mul_mat_id_ai4(GGML_TYPE_AI65NL, 32, 8, false, 256, n, 1152, dup));
+        }
+        test_cases.emplace_back(new test_mul_mat_id_ai4(GGML_TYPE_AI65NL, 16, 8, true,  128, n, 2304, true, true, 1));
+        test_cases.emplace_back(new test_mul_mat_id_ai4(GGML_TYPE_AI65NL, 16, 8, false, 128, n, 1152, true, true, 1));
+    }
     for (ggml_type type : {GGML_TYPE_AIT4_U, GGML_TYPE_AIT5_U}) {
         test_cases.emplace_back(new test_mul_mat_ai4(48, 5, 384, type));
     }
@@ -26719,6 +26843,32 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_mul_mat_ai4(1024, n, 2560, type));
             test_cases.emplace_back(new test_mul_mat_ai4(48, n, 5120, type));
         }
+    }
+
+    // AIF25_V3 (SPAN=256, H256) and AIF25_V3_128 (SPAN=128, H128): dense & MoE across all batch regimes
+    for (int n : {1, 2, 4, 5, 8, 9, 16, 32, 64, 128}) {
+        test_cases.emplace_back(new test_mul_mat_ai4(48, n, 512,  GGML_TYPE_AIF25_V3));
+        test_cases.emplace_back(new test_mul_mat_ai4(64, n, 2560, GGML_TYPE_AIF25_V3));
+        test_cases.emplace_back(new test_mul_mat_ai4(48, n, 640,  GGML_TYPE_AIF25_V3_128));
+        test_cases.emplace_back(new test_mul_mat_ai4(64, n, 1152, GGML_TYPE_AIF25_V3_128));
+    }
+    test_cases.emplace_back(new test_mul_mat_ai4(80,  1, 512,  GGML_TYPE_AIF25_V3));
+    test_cases.emplace_back(new test_mul_mat_ai4(16,  1, 256,  GGML_TYPE_AIF25_V3));
+    test_cases.emplace_back(new test_mul_mat_ai4(112, 4, 512,  GGML_TYPE_AIF25_V3));
+    test_cases.emplace_back(new test_mul_mat_ai4(128, 1, 5120, GGML_TYPE_AIF25_V3));     // SPLIT_K=2 T=1
+    test_cases.emplace_back(new test_mul_mat_ai4(128, 8, 5120, GGML_TYPE_AIF25_V3));     // SPLIT_K=2 T=8
+    for (int n : {1, 4, 8, 16, 64}) {
+        test_cases.emplace_back(new test_mul_mat_id_ai4(GGML_TYPE_AIF25_V3,     16, 4, false, 64, n, 512,  false, false, 0));
+        test_cases.emplace_back(new test_mul_mat_id_ai4(GGML_TYPE_AIF25_V3,     16, 4, true,  64, n, 512,  true,  false, 1));
+        test_cases.emplace_back(new test_mul_mat_id_ai4(GGML_TYPE_AIF25_V3_128, 16, 4, false, 64, n, 1152, false, false, 0));
+        test_cases.emplace_back(new test_mul_mat_id_ai4(GGML_TYPE_AIF25_V3_128, 16, 4, true,  48, n, 640,  true,  false, 1));
+    }
+    // Flash-Next exact MoE dimensions: gate/up K=2560 M=640 (AIF25_V3=155) and down K=640 M=2560 (AIF25_V3_128=156)
+    for (int n : {1, 5, 8}) {
+        test_cases.emplace_back(new test_mul_mat_id_ai4(GGML_TYPE_AIF25_V3,     16, 8, true,  640,  n, 2560, false, false, 0));
+        test_cases.emplace_back(new test_mul_mat_id_ai4(GGML_TYPE_AIF25_V3,     16, 8, true,  640,  n, 2560, true,  false, 1));
+        test_cases.emplace_back(new test_mul_mat_id_ai4(GGML_TYPE_AIF25_V3_128, 16, 8, false, 2560, n, 640,  false, false, 0));
+        test_cases.emplace_back(new test_mul_mat_id_ai4(GGML_TYPE_AIF25_V3_128, 16, 8, false, 2560, n, 640,  true,  false, 1));
     }
 
     add_sj_fill_cases(test_cases, false);
@@ -28388,6 +28538,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_w4a8(GGML_TYPE_NVFP4, GGML_TYPE_F32, 64, 16, 512));
     test_cases.emplace_back(new test_mul_mat_w4a4(GGML_TYPE_NVFP4, GGML_TYPE_F32, 32,  1, 256));
     test_cases.emplace_back(new test_mul_mat_w4a4(GGML_TYPE_NVFP4, GGML_TYPE_F32, 32, 32, 256));
+    // Dense NVFP4 (Ampere HMMA + T=1 ring): explicit bs={1,1}, nr={1,1} (src0->ne[2]==1 -> reaches HMMA!),
+    // plus one 3D-src1 case nr={4,1} (N = 2 * 4 = 8) at M=1027 (non-16-multiple M-tail, >= 1024).
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32, 1027,  1,  576, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32, 1027,  5,  576, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32, 1027,  8,  576, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32, 1027, 64,  576, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32, 1027,  2,  576, {1, 1}, {4, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32, 4096,  1, 4096, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32, 4096,  5, 4096, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32, 4096,  8, 4096, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32, 4096, 64, 4096, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32, 5120,  5, 5120, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat_id_w4a8(GGML_TYPE_NVFP4, GGML_TYPE_F32, 8, 2, false, 32, 32, 256));
     test_cases.emplace_back(new test_mul_mat_id_w4a8(GGML_TYPE_NVFP4, GGML_TYPE_F32, 4, 2, true,  64, 16, 256));
     test_cases.emplace_back(new test_mul_mat_id_w4a4(GGML_TYPE_NVFP4, GGML_TYPE_F32, 8, 2, false, 32, 32, 256));
@@ -30196,6 +30358,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     add_ink_nvfp4_moe_cases(test_cases, false);
     // GFFN-P9: both NVFP4PF tile widths (bn 64: 128 experts, bn 128: 16 experts), strided ids, all-shared routing,
     // unscaled (no -1 id case: the scale's GET_ROWS takes the same ids, so the graph has none)
+    test_cases.emplace_back(new test_gffn_p9(128, 256,  true,  false, 0));
     test_cases.emplace_back(new test_gffn_p9(128, 512,  true,  false, 0));
     test_cases.emplace_back(new test_gffn_p9(16,  512,  true,  false, 0));
     test_cases.emplace_back(new test_gffn_p9(16,  1024, true,  true,  1));
@@ -30214,6 +30377,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_gffn_p9(128, 1024, true, false, 1, 1152, GGML_TYPE_NVFP4, false, true));
     add_ink_q8_0_moe_cases(test_cases, false);
     add_nvfp4pf_split_cases(test_cases, false);
+    add_ink_ai65_moe_cases(test_cases, false);
     for (bool packed : {false, true}) {
         for (bool gated : {false, true}) {
             for (int64_t T : {1, 2, 5, 8}) {
@@ -33159,8 +33323,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         return test_cases;
     }
     // INK_Q8_0_MOE: GGML_TEST_INK_Q8_0_MOE=1 with -o INK_Q8_0_MOE (perf mode = 12 timing cases, test mode = 18 correctness cases)
-    if (getenv("GGML_TEST_INK_Q8_0_MOE") != nullptr) {
+    if (getenv("GGML_TEST_INK_Q8_0_MOE") != nullptr && getenv("GGML_TEST_INK_AI65_MOE") == nullptr) {
         add_ink_q8_0_moe_cases(test_cases, true);
+        return test_cases;
+    }
+    if (getenv("GGML_TEST_INK_AI65_MOE") != nullptr && getenv("GGML_TEST_INK_Q8_0_MOE") == nullptr) {
+        add_ink_ai65_moe_cases(test_cases, true);
         return test_cases;
     }
     if (getenv("GGML_TEST_INKQ8PF") != nullptr) {
@@ -33210,12 +33378,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     }
     const bool test_nvfp4_moe = getenv("GGML_TEST_INK_NVFP4_MOE") != nullptr;
     const bool test_q8_0_moe  = getenv("GGML_TEST_INK_Q8_0_MOE")  != nullptr;
-    if (test_nvfp4_moe || test_q8_0_moe) {
+    const bool test_ai65_moe  = getenv("GGML_TEST_INK_AI65_MOE")  != nullptr;
+    if (test_nvfp4_moe || test_q8_0_moe || test_ai65_moe) {
         if (test_nvfp4_moe) {
             add_ink_nvfp4_moe_cases(test_cases, true);
         }
         if (test_q8_0_moe) {
             add_ink_q8_0_moe_cases(test_cases, true);
+        }
+        if (test_ai65_moe) {
+            add_ink_ai65_moe_cases(test_cases, true);
         }
         return test_cases;
     }
@@ -39534,6 +39706,750 @@ static int run_nk_q6k_head_check() {
     return fails ? 1 : 0;
 }
 
+// GGML_TEST_NVFP4_PF_FAST=1 / GGML_TEST_NVFP4_PF_BM128W=1: bit-exactness (memcmp==0) + same-job ABBA perf
+static int run_nvfp4_pf_fast_check(const bool test_bm128w = false) {
+    ggml_backend_load_all();
+    ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+    if (!dev) {
+        fprintf(stderr, "nvfp4_pf_fast: no GPU backend\n");
+        return 1;
+    }
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+    typedef bool (*nk_pf_mm_run_t)(ggml_backend_t, const ggml_tensor *, const ggml_tensor *,
+            const ggml_tensor *, ggml_tensor *, const ggml_tensor *, int);
+    typedef double (*nk_pf_mm_bench_kern_t)(ggml_backend_t, const ggml_tensor *, const ggml_tensor *,
+            const ggml_tensor *, ggml_tensor *, const ggml_tensor *, int, int, int);
+    typedef int64_t (*fusion_count_t)(ggml_backend_t, const char *);
+    auto run_fn = (nk_pf_mm_run_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_nk_pf_mm_run");
+    auto bench_kern_fn = (nk_pf_mm_bench_kern_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_nk_pf_mm_bench_kern");
+    auto count_fn = (fusion_count_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_fusion_count");
+    if (!run_fn || !bench_kern_fn || !count_fn) {
+        fprintf(stderr, "nvfp4_pf_fast: CUDA test proc addresses not available\n");
+        return 1;
+    }
+
+    ggml_backend_t be = ggml_backend_dev_init(dev, nullptr);
+    if (!be) {
+        fprintf(stderr, "nvfp4_pf_fast: failed to init GPU backend\n");
+        return 1;
+    }
+
+    enum route_kind { ROUTE_UNIFORM = 0, ROUTE_SKEWED = 1, ROUTE_INVALID = 2, ROUTE_SPARSE = 3 };
+    struct pf_case {
+        const char * name;
+        int64_t K;
+        int64_t M;
+        int64_t E;
+        int64_t ne11;
+        int64_t n_used;
+        int64_t n_tok;
+        route_kind route;
+        bool with_scale;
+        bool bench;
+    };
+
+    const std::vector<pf_case> cases = {
+        { "gu_t64_unif",      2304, 2304, 128, 1, 8,   64, ROUTE_UNIFORM, true,  true  },
+        { "dn_t64_unif",      1152, 2304, 128, 8, 8,   64, ROUTE_UNIFORM, true,  true  },
+        { "gu_t128_unif",     2304, 2304, 128, 1, 8,  128, ROUTE_UNIFORM, true,  true  },
+        { "dn_t128_unif",     1152, 2304, 128, 8, 8,  128, ROUTE_UNIFORM, true,  true  },
+        { "gu_t256_unif",     2304, 2304, 128, 1, 8,  256, ROUTE_UNIFORM, true,  true  },
+        { "dn_t256_unif",     1152, 2304, 128, 8, 8,  256, ROUTE_UNIFORM, true,  true  },
+        { "gu_t344_skew",     2304, 2304, 128, 1, 8,  344, ROUTE_SKEWED,  true,  true  },
+        { "dn_t344_skew",     1152, 2304, 128, 8, 8,  344, ROUTE_SKEWED,  true,  true  },
+        { "gu_t512_unif",     2304, 2304, 128, 1, 8,  512, ROUTE_UNIFORM, true,  true  },
+        { "gu_t512_skew",     2304, 2304, 128, 1, 8,  512, ROUTE_SKEWED,  true,  true  },
+        { "dn_t512_unif",     1152, 2304, 128, 8, 8,  512, ROUTE_UNIFORM, true,  true  },
+        { "dn_t512_skew",     1152, 2304, 128, 8, 8,  512, ROUTE_SKEWED,  true,  true  },
+        { "gu_t1024_unif",    2304, 2304, 128, 1, 8, 1024, ROUTE_UNIFORM, true,  true  },
+        { "gu_t1024_skew",    2304, 2304, 128, 1, 8, 1024, ROUTE_SKEWED,  true,  true  },
+        { "dn_t1024_unif",    1152, 2304, 128, 8, 8, 1024, ROUTE_UNIFORM, true,  true  },
+        { "dn_t1024_skew",    1152, 2304, 128, 8, 8, 1024, ROUTE_SKEWED,  true,  true  },
+        { "gu_t2048_unif",    2304, 2304, 128, 1, 8, 2048, ROUTE_UNIFORM, true,  true  },
+        { "gu_t2048_skew",    2304, 2304, 128, 1, 8, 2048, ROUTE_SKEWED,  true,  true  },
+        { "dn_t2048_unif",    1152, 2304, 128, 8, 8, 2048, ROUTE_UNIFORM, true,  true  },
+        { "dn_t2048_skew",    1152, 2304, 128, 8, 8, 2048, ROUTE_SKEWED,  true,  true  },
+        { "edge_odd_slab",    1280, 2320,  64, 1, 8,  512, ROUTE_UNIFORM, true,  false },
+        { "edge_small_m_k128", 128,   80,  32, 1, 4,  512, ROUTE_UNIFORM, true,  false },
+        { "edge_unscaled",    1152, 2304, 128, 8, 8,  512, ROUTE_UNIFORM, false, false },
+        { "edge_invalid_id",  1152, 2304, 128, 8, 8,  512, ROUTE_INVALID, true,  false },
+        { "edge_sparse_3pair",1152, 2304, 128, 8, 8,  512, ROUTE_SPARSE,  true,  false },
+        { "edge_t64_invalid", 1152, 2304, 128, 8, 8,   64, ROUTE_INVALID, true,  false },
+        // K%256==0 (16B cp16) edge cases exercised directly inside BM128W
+        { "edge_bm_unscaled",  256,  256,  64, 1, 8,  512, ROUTE_UNIFORM, false, false },
+        { "edge_bm_invalid",   256,  256,  64, 1, 8,  512, ROUTE_INVALID, true,  false },
+        { "edge_bm_sparse",    256,  256,  64, 1, 8,  512, ROUTE_SPARSE,  true,  false },
+        { "edge_bm_t64_inv",   256,  256,  64, 1, 8,   64, ROUTE_INVALID, true,  false },
+    };
+
+    int fails = 0;
+    int passed = 0;
+
+    for (size_t ci = 0; ci < cases.size(); ++ci) {
+        const pf_case & tc = cases[ci];
+        ggml_init_params ip = { 16 * ggml_tensor_overhead(), nullptr, true };
+        ggml_context * ctx = ggml_init(ip);
+        ggml_tensor * src0  = ggml_new_tensor_3d(ctx, GGML_TYPE_NVFP4, tc.K, tc.M, tc.E);
+        ggml_tensor * src1  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32,   tc.K, tc.ne11, tc.n_tok);
+        ggml_tensor * ids   = ggml_new_tensor_2d(ctx, GGML_TYPE_I32,   tc.n_used, tc.n_tok);
+        ggml_tensor * dst   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32,   tc.M, tc.n_used, tc.n_tok);
+        ggml_tensor * s_exp = tc.with_scale ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, tc.E) : nullptr;
+        ggml_tensor * w_ait = tc.bench ? ggml_new_tensor_3d(ctx, GGML_TYPE_AIT4_U, tc.K, tc.M, tc.E) : nullptr;
+        ggml_backend_buffer_t bb = ggml_backend_alloc_ctx_tensors(ctx, be);
+
+        std::mt19937 rng(20261127u + (uint32_t) ci * 997u);
+
+        const size_t n_wbytes = ggml_nbytes(src0);
+        const size_t n_blocks = n_wbytes / 36;
+        std::vector<uint8_t> wb(n_wbytes);
+        for (size_t b = 0; b < n_blocks; ++b) {
+            uint8_t * p = wb.data() + b * 36;
+            const uint32_t r = rng();
+            for (int s = 0; s < 4; ++s) {
+                const uint32_t rb = (r >> (8 * s)) & 0xFFu;
+                uint8_t u = (uint8_t) (0x20u + (rb & 0x3Fu));
+                if ((rb & 0xC0u) == 0xC0u) { u |= 0x80u; }
+                const size_t tag = (b + (size_t) s) & 63u;
+                if      (tag == 0u) u = 0x00u;
+                else if (tag == 1u) u = 0x03u;
+                else if (tag == 2u) u = 0x7Fu;
+                else if (tag == 3u) u = 0x80u;
+                else if (tag == 4u) u = 0x83u;
+                else if (tag == 5u) u = 0xFEu;
+                else if (tag == 6u) u = 0xFFu;
+                p[s] = u;
+            }
+            for (int j = 0; j < 8; ++j) {
+                ((uint32_t *) (p + 4))[j] = rng();
+            }
+        }
+        const size_t n_x = (size_t) tc.K * (size_t) tc.ne11 * (size_t) tc.n_tok;
+        std::vector<float> xb(n_x);
+        std::uniform_real_distribution<float> ux(-2.0f, 2.0f);
+        for (size_t i = 0; i < n_x; ++i) {
+            xb[i] = (i < (size_t) tc.K) ? 0.0f : ux(rng);
+        }
+        std::vector<int32_t> idb((size_t) tc.n_used * (size_t) tc.n_tok);
+        if (tc.route == ROUTE_UNIFORM) {
+            std::vector<int32_t> perm((size_t) tc.E);
+            std::iota(perm.begin(), perm.end(), 0);
+            for (int64_t t = 0; t < tc.n_tok; ++t) {
+                for (int64_t u = 0; u < tc.n_used; ++u) {
+                    const size_t j = (size_t) u + (rng() % (size_t) (tc.E - u));
+                    std::swap(perm[(size_t) u], perm[j]);
+                    idb[(size_t) t * (size_t) tc.n_used + (size_t) u] = perm[(size_t) u];
+                }
+            }
+        } else if (tc.route == ROUTE_SKEWED) {
+            std::vector<double> cdf((size_t) tc.E);
+            double tot = 0.0;
+            for (int64_t e = 0; e < tc.E; ++e) {
+                tot += 1.0 / std::pow((double) (e + 1), 0.75);
+                cdf[(size_t) e] = tot;
+            }
+            std::uniform_real_distribution<double> u01(0.0, tot);
+            for (int64_t t = 0; t < tc.n_tok; ++t) {
+                std::vector<int32_t> used;
+                used.reserve((size_t) tc.n_used);
+                for (int64_t u = 0; u < tc.n_used; ++u) {
+                    int32_t pick = 0;
+                    for (int tries = 0; tries < 64; ++tries) {
+                        const double v = u01(rng);
+                        pick = (int32_t) (std::lower_bound(cdf.begin(), cdf.end(), v) - cdf.begin());
+                        if (pick >= (int32_t) tc.E) { pick = (int32_t) tc.E - 1; }
+                        if (std::find(used.begin(), used.end(), pick) == used.end()) { break; }
+                    }
+                    while (std::find(used.begin(), used.end(), pick) != used.end()) {
+                        pick = (pick + 1) % (int32_t) tc.E;
+                    }
+                    used.push_back(pick);
+                    idb[(size_t) t * (size_t) tc.n_used + (size_t) u] = pick;
+                }
+            }
+        } else if (tc.route == ROUTE_INVALID) {
+            for (size_t i = 0; i < idb.size(); ++i) {
+                if ((i % 19u) == 0u)      idb[i] = -1;
+                else if ((i % 37u) == 0u) idb[i] = (int32_t) tc.E;
+                else                      idb[i] = (int32_t) (rng() % (uint32_t) tc.E);
+            }
+        } else {
+            std::fill(idb.begin(), idb.end(), -1);
+            idb[0] = 3;
+            idb[tc.n_used * 17 + 2] = 3;
+            idb[tc.n_used * 101 + 5] = 42;
+        }
+        std::vector<float> sb((size_t) tc.E);
+        std::uniform_real_distribution<float> us(0.1f, 2.5f);
+        for (size_t e = 0; e < (size_t) tc.E; ++e) sb[e] = us(rng);
+
+        ggml_backend_tensor_set(src0, wb.data(), 0, wb.size());
+        ggml_backend_tensor_set(src1, xb.data(), 0, xb.size() * sizeof(float));
+        ggml_backend_tensor_set(ids,  idb.data(), 0, idb.size() * sizeof(int32_t));
+        if (s_exp) ggml_backend_tensor_set(s_exp, sb.data(), 0, sb.size() * sizeof(float));
+        if (w_ait) {
+            std::vector<uint8_t> ab(ggml_nbytes(w_ait), 0x3Cu);
+            ggml_backend_tensor_set(w_ait, ab.data(), 0, ab.size());
+        }
+
+        const size_t n_y = (size_t) tc.M * (size_t) tc.n_used * (size_t) tc.n_tok;
+        std::vector<float> nan_fill(n_y, std::numeric_limits<float>::quiet_NaN());
+        std::vector<float> y_cand(n_y);
+
+        const int cand_mode = test_bm128w ? 3 : 2;
+        const int base_mode = test_bm128w ? 2 : 1; // test_bm128w compares against shipped BM128W=0 (FAST @ T<1024, NK @ T>=1024)
+        const char * tag = test_bm128w ? "nvfp4_pf_bm128w" : "nvfp4_pf_fast";
+
+        ggml_backend_tensor_set(dst, nan_fill.data(), 0, n_y * sizeof(float));
+        const int64_t cf0 = count_fn(be, "nvfp4_pf_fast");
+        const int64_t cb0 = count_fn(be, "nvfp4_pf_bm128w");
+        const bool ok_cand = run_fn(be, src0, src1, ids, dst, s_exp, cand_mode);
+        ggml_backend_synchronize(be);
+        const int64_t cf1 = count_fn(be, "nvfp4_pf_fast");
+        const int64_t cb1 = count_fn(be, "nvfp4_pf_bm128w");
+        ggml_backend_tensor_get(dst, y_cand.data(), 0, n_y * sizeof(float));
+
+        bool finite_ok = true;
+        for (size_t i = 0; i < n_y; ++i) {
+            if (!std::isfinite(y_cand[i])) { finite_ok = false; break; }
+        }
+        bool exact = true;
+        bool cnt_ok = true;
+        double rel_l2 = 0.0;
+
+        bool expect_bm = false;
+        if (test_bm128w) {
+            // BM128W is strictly 16B cp16 (K % 256 == 0) across all BN=32/64/128; K % 256 == 128 falls back to FAST/NK.
+            const char * e_fbn  = getenv("GGML_CUDA_NVFP4_MOE_PF_FAST_BN");
+            const int ov_fbn    = (e_fbn && *e_fbn) ? atoi(e_fbn) : 0;
+            const int64_t n_pairs = tc.n_used * tc.n_tok;
+            auto fits_bn = [&](int b) -> bool { return (tc.E + (n_pairs + b - 1) / b) <= 65535; };
+            expect_bm = ((tc.K & 255) == 0);
+            if (expect_bm) {
+                cnt_ok = (cb1 == cb0 + 1) && (cf1 == cf0);
+            } else {
+                // Fallback re-picks BN via shipped pick_bn: FAST coop128 if bn==64, else NK_PF_MM (bn==128)
+                const int fb_bn = (ov_fbn == 64 && fits_bn(64)) ? 64
+                    : ((ov_fbn == 128) ? 128 : ((n_pairs < 64 * tc.E && fits_bn(64)) ? 64 : 128));
+                cnt_ok = (cb1 == cb0) && (fb_bn == 64 ? (cf1 == cf0 + 1) : (cf1 == cf0));
+            }
+
+            // Compare against real shipped BM128W=0 baseline (mode 2: FAST coop128 @ T<1024, NK_PF_MM @ T>=1024) on ALL T=64..2048!
+            std::vector<float> y_ship(n_y);
+            ggml_backend_tensor_set(dst, nan_fill.data(), 0, n_y * sizeof(float));
+            const int64_t cb_b0 = count_fn(be, "nvfp4_pf_bm128w");
+            const bool ok_ship = run_fn(be, src0, src1, ids, dst, s_exp, 2);
+            ggml_backend_synchronize(be);
+            const int64_t cb_b1 = count_fn(be, "nvfp4_pf_bm128w");
+            ggml_backend_tensor_get(dst, y_ship.data(), 0, n_y * sizeof(float));
+            if (cb_b1 != cb_b0) { cnt_ok = false; }
+
+            double num = 0.0, den = 0.0;
+            for (size_t i = 0; i < n_y; ++i) {
+                const double d = (double) y_cand[i] - (double) y_ship[i];
+                num += d * d;
+                den += (double) y_ship[i] * (double) y_ship[i];
+            }
+            rel_l2 = den > 0.0 ? std::sqrt(num / den) : std::sqrt(num);
+            exact = ok_ship && (memcmp(y_ship.data(), y_cand.data(), n_y * sizeof(float)) == 0);
+            if (!exact) {
+                printf("  MISMATCH(vs shipped BM128W=0) %s rel_l2=%.6e\n", tc.name, rel_l2);
+            }
+
+            // Also verify direct memcmp == 0 vs NK_PF_MM (mode 1) for all n_tok >= 512
+            if (exact && tc.n_tok >= 512) {
+                std::vector<float> y_nk(n_y);
+                ggml_backend_tensor_set(dst, nan_fill.data(), 0, n_y * sizeof(float));
+                const bool ok_nk = run_fn(be, src0, src1, ids, dst, s_exp, 1);
+                ggml_backend_synchronize(be);
+                ggml_backend_tensor_get(dst, y_nk.data(), 0, n_y * sizeof(float));
+                if (!ok_nk || memcmp(y_nk.data(), y_cand.data(), n_y * sizeof(float)) != 0) {
+                    exact = false;
+                    printf("  MISMATCH(vs NK_PF_MM) %s\n", tc.name);
+                }
+            }
+
+            // Real env-dispatch kill-switch & default-ON verification on T=512 and T=1024 (mode -1)
+            if (strcmp(tc.name, "gu_t512_unif") == 0 || strcmp(tc.name, "gu_t1024_unif") == 0) {
+                const char * e_bm   = getenv("GGML_CUDA_NVFP4_PF_BM128W");
+                const char * e_fast = getenv("GGML_CUDA_NVFP4_MOE_PF_FAST");
+                const bool fast_on  = !(e_fast && *e_fast && atoi(e_fast) == 0);
+                const bool bm_on    = fast_on && !(e_bm && *e_bm && atoi(e_bm) == 0);
+                const int64_t eb0 = count_fn(be, "nvfp4_pf_bm128w");
+                const int64_t ef0 = count_fn(be, "nvfp4_pf_fast");
+                const bool ok_env = run_fn(be, src0, src1, ids, dst, s_exp, -1);
+                ggml_backend_synchronize(be);
+                const int64_t eb1 = count_fn(be, "nvfp4_pf_bm128w");
+                const int64_t ef1 = count_fn(be, "nvfp4_pf_fast");
+                if (!ok_env || (eb1 - eb0) != (bm_on ? 1 : 0) || (!fast_on && (ef1 - ef0) != 0)) {
+                    cnt_ok = false;
+                    printf("  ENV_DISPATCH_FAIL %s bm_on=%d fast_on=%d d_bm=%lld d_fast=%lld ok=%d\n",
+                        tc.name, (int)bm_on, (int)fast_on, (long long)(eb1 - eb0), (long long)(ef1 - ef0), (int)ok_env);
+                }
+            }
+        } else {
+            // Original GGML_TEST_NVFP4_PF_FAST=1: mode 2 runs FAST coop128 @ BN=64, NK_PF_MM @ BN=128 (never BM128W)
+            const bool expect_fast_cnt = (tc.n_used * tc.n_tok) < (64 * tc.E);
+            cnt_ok = (cb1 == cb0) && (!expect_fast_cnt || cf1 == cf0 + 1);
+            if (tc.n_tok >= 512) {
+                std::vector<float> y_nk(n_y);
+                ggml_backend_tensor_set(dst, nan_fill.data(), 0, n_y * sizeof(float));
+                const bool ok_nk = run_fn(be, src0, src1, ids, dst, s_exp, 1);
+                ggml_backend_synchronize(be);
+                ggml_backend_tensor_get(dst, y_nk.data(), 0, n_y * sizeof(float));
+                double num = 0.0, den = 0.0;
+                for (size_t i = 0; i < n_y; ++i) {
+                    const double d = (double) y_cand[i] - (double) y_nk[i];
+                    num += d * d;
+                    den += (double) y_nk[i] * (double) y_nk[i];
+                }
+                rel_l2 = den > 0.0 ? std::sqrt(num / den) : std::sqrt(num);
+                const char * fast_env = getenv("GGML_CUDA_NVFP4_MOE_PF_FAST");
+                const bool is_kf64 = !(fast_env && atoi(fast_env) == 128);
+                exact = ok_nk && (is_kf64 ? (memcmp(y_nk.data(), y_cand.data(), n_y * sizeof(float)) == 0) : (rel_l2 < 5.0e-2));
+                if (!exact) {
+                    printf("  MISMATCH %s rel_l2=%.6e\n", tc.name, rel_l2);
+                }
+            }
+        }
+        if (tc.route == ROUTE_INVALID) {
+            // Verify invalid IDs produce exact +0.0f
+            for (size_t col = 0; col < idb.size(); ++col) {
+                if (idb[col] < 0 || idb[col] >= tc.E) {
+                    for (int64_t r = 0; r < tc.M; ++r) {
+                        if (y_cand[col * (size_t)tc.M + (size_t)r] != 0.0f) { exact = false; break; }
+                    }
+                    if (!exact) break;
+                }
+            }
+        }
+
+        const bool pass = ok_cand && finite_ok && exact && cnt_ok;
+        if (!pass) {
+            ++fails;
+            printf("%s %-18s FAIL (ok=%d fin=%d exact=%d cnt_ok=%d d_bm=%lld d_fast=%lld)\n",
+                tag, tc.name, ok_cand, finite_ok, exact, cnt_ok, (long long)(cb1 - cb0), (long long)(cf1 - cf0));
+        } else {
+            ++passed;
+        }
+        if (tc.bench && ok_cand) {
+                const int iters = tc.n_tok >= 2048 ? 8 : 14;
+                // Build AIT4_U graph for apples-to-apples whole-op timing
+                ggml_init_params gip = { 32 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+                ggml_context * gctx = ggml_init(gip);
+                ggml_tensor * ait_out = ggml_mul_mat_id(gctx, w_ait, src1, ids);
+                ggml_cgraph * gf_ait = ggml_new_graph(gctx);
+                ggml_build_forward_expand(gf_ait, ait_out);
+                ggml_backend_buffer_t gbb = ggml_backend_alloc_ctx_tensors(gctx, be);
+
+                auto bench_whole = [&](int mode, int warmup, int n_it) -> double {
+                    for (int i = 0; i < warmup; ++i) run_fn(be, src0, src1, ids, dst, s_exp, mode);
+                    ggml_backend_synchronize(be);
+                    const int64_t t0 = ggml_time_us();
+                    for (int i = 0; i < n_it; ++i) run_fn(be, src0, src1, ids, dst, s_exp, mode);
+                    ggml_backend_synchronize(be);
+                    return (double)(ggml_time_us() - t0) / (double)n_it;
+                };
+                auto bench_ait = [&](int warmup, int n_it) -> double {
+                    for (int i = 0; i < warmup; ++i) ggml_backend_graph_compute(be, gf_ait);
+                    ggml_backend_synchronize(be);
+                    const int64_t t0 = ggml_time_us();
+                    for (int i = 0; i < n_it; ++i) ggml_backend_graph_compute(be, gf_ait);
+                    ggml_backend_synchronize(be);
+                    return (double)(ggml_time_us() - t0) / (double)n_it;
+                };
+
+                // Settle clocks
+                for (int i = 0; i < 4; ++i) run_fn(be, src0, src1, ids, dst, s_exp, cand_mode);
+                ggml_backend_synchronize(be);
+
+                const double ops = 2.0 * (double)tc.n_tok * (double)tc.n_used * (double)tc.M * (double)tc.K;
+                const double ait_us = bench_ait(3, iters);
+                if (test_bm128w || tc.n_tok >= 512) {
+                    const double b0 = bench_whole(base_mode, 3, iters);
+                    const double c0 = bench_whole(cand_mode, 3, iters);
+                    const double c1 = bench_whole(cand_mode, 2, iters);
+                    const double b1 = bench_whole(base_mode, 2, iters);
+                    const double base_us = 0.5 * (b0 + b1);
+                    const double cand_us = 0.5 * (c0 + c1);
+                    const int k_reps = (test_bm128w && expect_bm) ? 5 : 1;
+                    std::vector<double> kb_v(k_reps), kc_v(k_reps), kd_v(k_reps);
+                    for (int rep = 0; rep < k_reps; ++rep) {
+                        const int w_r = (rep == 0) ? 3 : 1;
+                        double kb_a, kc_a, kc_b, kb_b;
+                        if ((rep & 1) == 0) {
+                            kb_a = bench_kern_fn(be, src0, src1, ids, dst, s_exp, base_mode, w_r, iters);
+                            kc_a = bench_kern_fn(be, src0, src1, ids, dst, s_exp, cand_mode, w_r, iters);
+                            kc_b = bench_kern_fn(be, src0, src1, ids, dst, s_exp, cand_mode, 1, iters);
+                            kb_b = bench_kern_fn(be, src0, src1, ids, dst, s_exp, base_mode, 1, iters);
+                        } else {
+                            kc_a = bench_kern_fn(be, src0, src1, ids, dst, s_exp, cand_mode, w_r, iters);
+                            kb_a = bench_kern_fn(be, src0, src1, ids, dst, s_exp, base_mode, w_r, iters);
+                            kb_b = bench_kern_fn(be, src0, src1, ids, dst, s_exp, base_mode, 1, iters);
+                            kc_b = bench_kern_fn(be, src0, src1, ids, dst, s_exp, cand_mode, 1, iters);
+                        }
+                        kb_v[rep] = 0.5 * (kb_a + kb_b);
+                        kc_v[rep] = 0.5 * (kc_a + kc_b);
+                        kd_v[rep] = 100.0 * (kc_v[rep] - kb_v[rep]) / kb_v[rep];
+                    }
+                    std::vector<int> ord(k_reps);
+                    std::iota(ord.begin(), ord.end(), 0);
+                    std::sort(ord.begin(), ord.end(), [&](int i, int j) { return kd_v[i] < kd_v[j]; });
+                    const int mid = ord[k_reps / 2];
+                    const double kbase = kb_v[mid];
+                    const double kcand = kc_v[mid];
+                    const double kdpct = kd_v[mid];
+                    const char * blbl = test_bm128w ? "SHIP" : "NK";
+                    const char * clbl = test_bm128w ? (expect_bm ? "BM128W" : "FALLBK") : "FAST";
+                    printf("%s %-15s %s | whole: %s %6.1f -> %s %6.1f (%+5.1f%%) vs AIT4_U %6.1f (%+5.1f%%) | kern(med%d): %s %6.1f -> %s %6.1f (%+5.1f%%, %5.1f TOPS)\n",
+                        tag, tc.name, pass ? "PASS" : "FAIL", blbl, base_us, clbl, cand_us, 100.0 * (cand_us - base_us) / base_us,
+                        ait_us, 100.0 * (cand_us - ait_us) / ait_us,
+                        k_reps, blbl, kbase, clbl, kcand, kdpct, ops / (kcand * 1e6));
+                } else {
+                    const double fa_us = bench_whole(cand_mode, 3, iters);
+                    const double kfa   = bench_kern_fn(be, src0, src1, ids, dst, s_exp, cand_mode, 3, iters);
+                    printf("%s %-15s %s | whole: FAST %6.1f vs AIT4_U %6.1f (%+5.1f%%) | kern: FAST %6.1f (%5.1f TOPS)\n",
+                        tag, tc.name, pass ? "PASS" : "FAIL", fa_us, ait_us, 100.0 * (fa_us - ait_us) / ait_us, kfa, ops / (kfa * 1e6));
+                }
+                ggml_backend_buffer_free(gbb);
+                ggml_free(gctx);
+        } else if (pass) {
+            printf("%s %-18s PASS (rel_l2=%.3e)\n", tag, tc.name, rel_l2);
+        }
+        ggml_backend_buffer_free(bb);
+        ggml_free(ctx);
+    }
+
+    ggml_backend_free(be);
+    printf("%s summary: %d/%zu PASS (%d fails)\n", test_bm128w ? "nvfp4_pf_bm128w" : "nvfp4_pf_fast", passed, cases.size(), fails);
+    return fails ? 1 : 0;
+}
+
+// GGML_TEST_NVFP4_DENSE_HMMA=1: accuracy + latency/bandwidth/TFLOPS benchmark for dense NVFP4 MUL_MAT
+// across 9 real Llama/Qwen/Gemma shapes + edge cases (non-16-multiple M, K=576, fused scalar scale).
+// Run once default ON and once with GGML_CUDA_NVFP4_DENSE_HMMA=0 to measure ON vs legacy MMVQ/MMQ.
+static int run_nvfp4_dense_hmma_check() {
+    ggml_backend_load_all();
+    ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+    if (!dev) {
+        fprintf(stderr, "nvfp4_dense_hmma: no GPU backend\n");
+        return 1;
+    }
+    ggml_backend_t be = ggml_backend_dev_init(dev, nullptr);
+    if (!be) {
+        fprintf(stderr, "nvfp4_dense_hmma: failed to init GPU backend\n");
+        return 1;
+    }
+
+    const char * env_on = getenv("GGML_CUDA_NVFP4_DENSE_HMMA");
+    const bool dense_on = !env_on || !*env_on || atoi(env_on) != 0;
+    const char * env_t1 = getenv("GGML_CUDA_NVFP4_DENSE_T1");
+    const bool t1_on    = env_t1 && *env_t1 && atoi(env_t1) != 0;
+    const char * env_vf = getenv("GGML_CUDA_NVFP4_DENSE_VERIFY");
+    const bool verify_on = !env_vf || !*env_vf || atoi(env_vf) != 0;
+    const bool quick    = getenv("GGML_TEST_NVFP4_DENSE_QUICK") != nullptr &&
+                          atoi(getenv("GGML_TEST_NVFP4_DENSE_QUICK")) != 0;
+    const bool bench_only = getenv("GGML_TEST_NVFP4_DENSE_BENCH_ONLY") != nullptr &&
+                            atoi(getenv("GGML_TEST_NVFP4_DENSE_BENCH_ONLY")) != 0;
+
+    using ev_start_fn = void * (*)(ggml_backend_t);
+    using ev_stop_fn  = double (*)(ggml_backend_t, void *);
+    ev_start_fn ev_start = nullptr;
+    ev_stop_fn  ev_stop  = nullptr;
+#if defined(__linux__)
+    ev_start = reinterpret_cast<ev_start_fn>(dlsym(RTLD_DEFAULT, "ggml_cuda_nvfp4_event_start"));
+    ev_stop  = reinterpret_cast<ev_stop_fn>(dlsym(RTLD_DEFAULT,  "ggml_cuda_nvfp4_event_stop_us"));
+#endif
+    const bool use_cuda_events = (ev_start != nullptr && ev_stop != nullptr);
+
+    struct dense_shape {
+        const char * name;
+        int64_t M;
+        int64_t K;
+        std::vector<int64_t> Ns;
+        bool with_scale;
+        bool bench;
+        float w_scale;
+        float outlier_mult;
+        bool force_subnorm_d;
+        bool zero_outlier_w;
+    };
+
+    std::vector<dense_shape> shapes = {
+        { "edge_m1_k64",       1,    64, { 1, 3, 17 },                              false, false, 1.00f,    0.0f, false, true  },
+        // Non-16-multiple M-tail (M>=1024, K<1024) hitting ALL 5 BN tile configs (BN=8/16/32/64/128) naturally (bench=true -> m2)
+        { "edge_m1027_k576",1027,   576, { 1, 5, 8, 16, 32, 40, 64, 130 },          false, true,  1.00f,    0.0f, false, true  },
+        // BM=128 M-tail (M > 6144, non-128-multiple, K<1024) for BN=64 config
+        { "edge_m6150_k576",6150,   576, { 40, 64 },                                false, false, 0.05f,    0.0f, false, true  },
+        // K=6144 (v[5] in k_nvfp4_x_to_f16_1pass) at N=5, 8 (hits HMMA spec-decode verify)
+        { "edge_m3200_k6k", 3200,  6144, { 5, 8 },                                  false, false, 0.05f,    0.0f, false, true  },
+        { "edge_scale_4k",  4096,  4096, { 1, 5, 8, 64 },                           true,  false, 1.00f,    0.0f, false, true  },
+        // M1 stress tests hitting HMMA across ALL 5 BN regimes (K=576 < 1024, M=1024 >= 1024):
+        //   - ggml_out1k_576: small weights (d~0.008) + 1000x outlier on zero-weight channel
+        //   - subn_out1k_576: UE4M3 subnormal scales (d=1..7) + 1000x outlier on zero-weight channel
+        //   - ggml_nzout_576: small weights + 1000x outlier on NONZERO-weight channel (large-term accum check)
+        //   - ggml_out2k_1k:  K=1024 small weights + 1000x outlier at N=5, 8
+        { "ggml_out1k_576", 1024,   576, { 1, 5, 8, 16, 32, 40, 64, 130, 512 },     false, false, 0.02f, 1000.0f, false, true  },
+        { "subn_out1k_576", 1024,   576, { 1, 5, 8, 16, 32, 40, 64, 130, 512 },     false, false, 0.02f, 1000.0f, true,  true  },
+        { "ggml_nzout_576", 1024,   576, { 1, 5, 8, 16, 32, 40, 64, 130, 512 },     false, false, 0.02f, 1000.0f, false, false },
+        { "ggml_out2k_1k",  2048,  1024, { 1, 5, 8 },                               false, false, 0.02f, 1000.0f, false, true  },
+        // M4 small-M attn_k/v + M3 kv_2048 boundary (T=5,6,7,8) + MJ3 T=16/24/32 4-user verify coverage
+        { "attn_1024x4096", 1024,  4096, { 1, 2, 4, 5, 8, 16, 24, 32, 64, 512 },    false, true,  0.05f,    0.0f, false, true  },
+        { "attn_1024x5120", 1024,  5120, { 1, 2, 3, 4, 5, 8, 16, 24, 32, 64, 512 }, false, true,  0.05f,    0.0f, false, true  },
+        { "kv_2048x5120",   2048,  5120, { 1, 5, 6, 7, 8 },                         false, true,  0.05f,    0.0f, false, true  },
+        { "k576_2304x576",  2304,   576, { 1, 5, 8, 16, 32, 64, 512, 1024 },        false, true,  0.05f,    0.0f, false, true  },
+        { "l8b_4096x4096",  4096,  4096, { 1, 5, 8, 16, 24, 32, 64, 512, 1024 },    false, true,  0.05f,    0.0f, false, true  },
+        { "q27_5120x5120",  5120,  5120, { 1, 3, 4, 5, 8, 16, 24, 32, 64, 512, 1024 }, false, true, 0.05f,  0.0f, false, true  },
+        { "l70_8192x8192",  8192,  8192, { 1, 5, 8, 16, 24, 32, 64, 512, 1024 },    false, true,  0.05f,    0.0f, false, true  },
+        { "l8b_14336x4096",14336,  4096, { 1, 5, 8, 16, 24, 32, 64, 512, 1024 },    false, true,  0.05f,    0.0f, false, true  },
+        { "l8b_4096x14336", 4096, 14336, { 1, 5, 8, 16, 24, 32, 64, 512, 1024 },    false, true,  0.05f,    0.0f, false, true  },
+        { "q27_17408x5120",17408,  5120, { 1, 5, 8, 16, 24, 32, 64, 512, 1024 },    false, true,  0.05f,    0.0f, false, true  },
+        { "q27_5120x17408", 5120, 17408, { 1, 5, 8, 16, 24, 32, 64, 512, 1024 },    false, true,  0.05f,    0.0f, false, true  },
+        { "lmh_262144x5120",262144,5120, { 1, 5, 8, 64, 512 },                      false, true,  0.05f,    0.0f, false, true  },
+    };
+    if (bench_only) {
+        shapes.erase(std::remove_if(shapes.begin(), shapes.end(),
+            [](const dense_shape & s) { return !s.bench; }), shapes.end());
+    }
+    if (quick) {
+        for (auto & s : shapes) {
+            if (s.Ns.size() > 4) {
+                s.Ns = { 1, 5, 8, 64 };
+            }
+        }
+    }
+
+    const auto * tt = ggml_get_type_traits(GGML_TYPE_NVFP4);
+    const size_t blk_sz = ggml_type_size(GGML_TYPE_NVFP4);
+    const int64_t qk = ggml_blck_size(GGML_TYPE_NVFP4);
+
+    printf("nvfp4_dense_hmma mode=%s (GGML_CUDA_NVFP4_DENSE_HMMA=%d T1=%d timing=%s)\n",
+            dense_on ? "ON" : "OFF_LEGACY", dense_on ? 1 : 0, t1_on ? 1 : 0,
+            use_cuda_events ? "cudaEvent" : "batched_clock");
+    printf("%-16s %7s %6s %5s %3s | %10s %10s | %9s %8s %7s | %s\n",
+            "shape", "M", "K", "T", "sc", "rel_l2", "col_maxL2", "med_us", "GB/s", "TFLOPS", "status");
+
+    int total = 0;
+    int passed = 0;
+    int fails = 0;
+
+    std::mt19937 rng(20261128u);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+
+    for (const auto & sh : shapes) {
+        const int64_t M = sh.M;
+        const int64_t K = sh.K;
+        const int64_t row_bytes = (K / qk) * (int64_t) blk_sz;
+        std::vector<uint8_t> h_w((size_t) M * (size_t) row_bytes);
+
+        // Fill quantized NVFP4 weights deterministically with realistic per-shape scale (including ggml ~0.02 & UE4M3 subnormals)
+        {
+            const int64_t base_rows = std::min<int64_t>(M, 512);
+            std::vector<float> tmp_f32((size_t) K);
+            for (int64_t r = 0; r < base_rows; ++r) {
+                const float row_scale = sh.w_scale * (0.25f + 0.75f * (float) ((r * 37) % 100) / 100.0f);
+                for (int64_t k = 0; k < K; ++k) {
+                    tmp_f32[(size_t) k] = dist(rng) * row_scale;
+                }
+                if (sh.outlier_mult > 0.0f && sh.zero_outlier_w) {
+                    if (K > 17)   { tmp_f32[17]   = 0.0f; }
+                    if (K > 529)  { tmp_f32[529]  = 0.0f; }
+                }
+                uint8_t * dst_row = h_w.data() + (size_t) r * (size_t) row_bytes;
+                tt->from_float_ref(tmp_f32.data(), dst_row, K);
+                if (sh.force_subnorm_d) {
+                    const int64_t nb = K / qk;
+                    for (int64_t b = 0; b < nb; ++b) {
+                        uint8_t * bp = dst_row + (size_t) b * blk_sz;
+                        for (int sb = 0; sb < 4; ++sb) {
+                            bp[sb] = (uint8_t) (1 + ((r + b + sb) % 7)); // UE4M3 subnormals 1..7
+                        }
+                    }
+                }
+            }
+            for (int64_t r = base_rows; r < M; ++r) {
+                const int64_t src_r = r % base_rows;
+                memcpy(h_w.data() + (size_t) r * (size_t) row_bytes,
+                       h_w.data() + (size_t) src_r * (size_t) row_bytes,
+                       (size_t) row_bytes);
+            }
+        }
+
+        // Select deterministic rows for exact FP32 reference check (100% if small, else first 64 + mid 64 + last 128 including M-1)
+        std::vector<int64_t> check_rows;
+        if (M <= 256) {
+            check_rows.reserve((size_t) M);
+            for (int64_t r = 0; r < M; ++r) { check_rows.push_back(r); }
+        } else {
+            for (int64_t r = 0; r < 64; ++r) { check_rows.push_back(r); }
+            const int64_t mid = M / 2;
+            for (int64_t r = mid - 32; r < mid + 32; ++r) { check_rows.push_back(r); }
+            for (int64_t r = M - 128; r < M; ++r) { check_rows.push_back(r); }
+        }
+        std::vector<float> ref_w_f32(check_rows.size() * (size_t) K);
+        for (size_t ri = 0; ri < check_rows.size(); ++ri) {
+            const int64_t r = check_rows[ri];
+            tt->to_float(h_w.data() + (size_t) r * (size_t) row_bytes,
+                         ref_w_f32.data() + ri * (size_t) K, K);
+        }
+
+        const float scale_val = sh.with_scale ? 1.375f : 1.0f;
+
+        for (const int64_t N : sh.Ns) {
+            ++total;
+            ggml_init_params ip = { 32 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+            ggml_context * ctx = ggml_init(ip);
+            ggml_tensor * t_w = ggml_new_tensor_2d(ctx, GGML_TYPE_NVFP4, K, M);
+            ggml_tensor * t_x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,   K, N);
+            ggml_tensor * t_mm = ggml_mul_mat(ctx, t_w, t_x);
+            ggml_tensor * t_sc = nullptr;
+            ggml_tensor * t_out = t_mm;
+            if (sh.with_scale) {
+                t_sc  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+                t_out = ggml_mul(ctx, t_mm, t_sc);
+            }
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, t_out);
+
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+            if (!buf) {
+                fprintf(stderr, "nvfp4_dense_hmma: alloc failed for %s T=%lld\n", sh.name, (long long) N);
+                ggml_free(ctx);
+                ++fails;
+                continue;
+            }
+
+            std::vector<float> h_x((size_t) N * (size_t) K);
+            for (int64_t c = 0; c < N; ++c) {
+                const float col_amp = (c % 5 == 0) ? 4.0f : ((c % 5 == 1) ? 0.15f : 1.0f);
+                for (int64_t k = 0; k < K; ++k) {
+                    h_x[(size_t) c * (size_t) K + (size_t) k] = dist(rng) * col_amp;
+                }
+                if (sh.outlier_mult > 0.0f) {
+                    if (K > 17)   { h_x[(size_t) c * (size_t) K + 17]   =  sh.outlier_mult; }
+                    if (K > 529)  { h_x[(size_t) c * (size_t) K + 529]  = -sh.outlier_mult * 0.7f; }
+                }
+            }
+
+            std::vector<float> h_y((size_t) N * (size_t) M, std::numeric_limits<float>::quiet_NaN());
+            ggml_backend_tensor_set(t_w, h_w.data(), 0, h_w.size());
+            ggml_backend_tensor_set(t_x, h_x.data(), 0, h_x.size() * sizeof(float));
+            ggml_backend_tensor_set(t_out, h_y.data(), 0, h_y.size() * sizeof(float));
+            if (t_sc) {
+                ggml_backend_tensor_set(t_sc, &scale_val, 0, sizeof(float));
+            }
+
+            // Accuracy run
+            ggml_backend_graph_compute(be, gf);
+            ggml_backend_synchronize(be);
+
+            ggml_backend_tensor_get(t_out, h_y.data(), 0, h_y.size() * sizeof(float));
+
+            bool all_finite = true;
+            for (float v : h_y) {
+                if (!std::isfinite(v)) {
+                    all_finite = false;
+                    break;
+                }
+            }
+
+            double sum_sq_err = 0.0;
+            double sum_sq_ref = 0.0;
+            double col_max_l2 = 0.0;
+            for (int64_t c = 0; c < N; ++c) {
+                const float * xc = h_x.data() + (size_t) c * (size_t) K;
+                const float * yc = h_y.data() + (size_t) c * (size_t) M;
+                double c_err2 = 0.0, c_ref2 = 0.0;
+                for (size_t ri = 0; ri < check_rows.size(); ++ri) {
+                    const float * wr = ref_w_f32.data() + ri * (size_t) K;
+                    double acc = 0.0;
+                    for (int64_t k = 0; k < K; ++k) {
+                        acc += (double) wr[k] * (double) xc[k];
+                    }
+                    const double ref = acc * (double) scale_val;
+                    const double got = (double) yc[check_rows[ri]];
+                    const double err = fabs(got - ref);
+                    c_err2 += err * err;
+                    c_ref2 += ref * ref;
+                }
+                sum_sq_err += c_err2;
+                sum_sq_ref += c_ref2;
+                const double col_l2 = (c_ref2 > 0.0) ? sqrt(c_err2 / c_ref2) : sqrt(c_err2);
+                if (col_l2 > col_max_l2) { col_max_l2 = col_l2; }
+            }
+            const double rel_l2 = (sum_sq_ref > 0.0) ? sqrt(sum_sq_err / sum_sq_ref) : sqrt(sum_sq_err);
+            const bool hmma_active = dense_on && (
+                (N == 1 && t1_on) ||
+                (N >= 5 && K < 1024 && M >= 1024 && (N > 8 || verify_on)));
+            const double legacy_out_tol = 1.35 * sqrt(64.0 / (double) K); // Q8_1 block-32 wipes 62/K terms (~0.45 at K=576, ~0.34 at K=1024)
+            const double tol = (dense_on && N == 1 && t1_on) ? 1e-4
+                             : hmma_active                   ? 3e-3
+                             : (sh.outlier_mult > 0.0f)      ? legacy_out_tol
+                                                             : 5e-2;
+            const bool col_ok   = (check_rows.size() < 64) || (col_max_l2 <= tol * 1.5);
+            const bool ok       = all_finite && (rel_l2 <= tol) && col_ok;
+
+            // GPU-side cudaEvent batched timing across >= 100 back-to-back async launches (eliminates ~9 us host sync floor)
+            double med_us = 0.0;
+            double gbps   = 0.0;
+            double tflops = 0.0;
+            if (sh.bench) {
+                const int64_t ops_est = M * K * N;
+                const int n_warm  = 10;
+                const int n_batch = (ops_est <= 20000000000LL) ? 100
+                                  : (ops_est <= 100000000000LL) ? 30 : 10;
+                const int n_trials = 5;
+                for (int it = 0; it < n_warm; ++it) {
+                    ggml_backend_graph_compute_async(be, gf);
+                }
+                ggml_backend_synchronize(be);
+                std::vector<double> us_list;
+                us_list.reserve((size_t) n_trials);
+                for (int tr = 0; tr < n_trials; ++tr) {
+                    double batch_us = -1.0;
+                    if (use_cuda_events) {
+                        void * ev = ev_start(be);
+                        for (int b = 0; b < n_batch; ++b) {
+                            ggml_backend_graph_compute_async(be, gf);
+                        }
+                        batch_us = ev_stop(be, ev);
+                    }
+                    if (batch_us <= 0.0) {
+                        const auto t0 = std::chrono::steady_clock::now();
+                        for (int b = 0; b < n_batch; ++b) {
+                            ggml_backend_graph_compute_async(be, gf);
+                        }
+                        ggml_backend_synchronize(be);
+                        const auto t1 = std::chrono::steady_clock::now();
+                        batch_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
+                    }
+                    us_list.push_back(batch_us / (double) n_batch);
+                }
+                std::sort(us_list.begin(), us_list.end());
+                med_us = us_list[us_list.size() / 2];
+                const double bytes = (double) M * (double) row_bytes
+                                   + (double) N * (double) K * 4.0
+                                   + (double) N * (double) M * 4.0;
+                const double flops = 2.0 * (double) M * (double) N * (double) K;
+                gbps   = (med_us > 0.0) ? (bytes / (med_us * 1e3)) : 0.0;
+                tflops = (med_us > 0.0) ? (flops / (med_us * 1e6)) : 0.0;
+            }
+
+            printf("%-16s %7lld %6lld %5lld %3s | %10.3e %10.3e | %9.1f %8.1f %7.2f | %s\n",
+                    sh.name, (long long) M, (long long) K, (long long) N, sh.with_scale ? "yes" : "no",
+                    rel_l2, col_max_l2, med_us, gbps, tflops, ok ? "PASS" : "FAIL");
+            fflush(stdout);
+
+            if (ok) { ++passed; } else { ++fails; }
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx);
+        }
+    }
+
+    ggml_backend_free(be);
+    printf("nvfp4_dense_hmma summary: %d/%d PASS (%d fails)\n", passed, total, fails);
+    return fails ? 1 : 0;
+}
+
 int main(int argc, char ** argv) {
     // the expert-bank MUL_MAT_ID cases pass skipped (-1 / out-of-stack) ids without loading a bank model; the CUDA
     // backend zeroes their outputs only when told to (or when a hot-bank model is loaded)
@@ -39593,6 +40509,21 @@ int main(int argc, char ** argv) {
     if (const char * ms = getenv("GGML_TEST_SJKVARN_MS_GUARDS")) {
         if (atoi(ms) != 0) {
             return run_sjkvarn_ms_guards_check();
+        }
+    }
+    if (const char * nf = getenv("GGML_TEST_NVFP4_PF_FAST")) {
+        if (atoi(nf) != 0) {
+            return run_nvfp4_pf_fast_check(false);
+        }
+    }
+    if (const char * nb = getenv("GGML_TEST_NVFP4_PF_BM128W")) {
+        if (atoi(nb) != 0) {
+            return run_nvfp4_pf_fast_check(true);
+        }
+    }
+    if (const char * nd = getenv("GGML_TEST_NVFP4_DENSE_HMMA")) {
+        if (atoi(nd) != 0) {
+            return run_nvfp4_dense_hmma_check();
         }
     }
     test_mode mode = MODE_TEST;
