@@ -3525,6 +3525,17 @@ static bool moe_cache_build_global_profile(moe_cache_session & session, moe_cach
     if (stage_reserve && !session.prefetch_enabled && !moe_prefetch_release_staging(device)) {
         return true;
     }
+    // advrev bc-cpusplit88 fix: hold the plan while a staging slot is in use (STAGE_RESERVE only, off = cand base)
+    if (stage_reserve && session.prefetch_enabled && resize) {
+        for (const auto & pool : device.pools) {
+            for (const auto & slot : pool->slots) {
+                if (slot.staging && (slot.readers || slot.state != moe_cache_slot_state::free)) {
+                    MOE_CACHE_LOG("[moe-cache] CUDA%d prefetch on plan held: staging still in use\n", device.physical);
+                    return true;
+                }
+            }
+        }
+    }
     if (plan_refresh && whole_only && resize && !(stage_reserve && session.prefetch_enabled)) {
         bool same_capacity = true;
         for (size_t p = 0; p < pending.size(); ++p) {
@@ -11050,8 +11061,10 @@ static void moe_cs_prepare(moe_cache_session & session) {
         // smallest projection copy dearer than one host job (default off). As in the original: any GGML_MOE_CPU_SPLIT_FIRST
         // value (=0 included) skips the auto choice, and an explicit GGML_MOE_CPU_SPLIT_PARTIAL still wins.
         const char * first_env = getenv("GGML_MOE_CPU_SPLIT_FIRST");
+        const char * gbps_env = getenv("GGML_MOE_CPU_SPLIT_GBPS");
+        const bool link_ok = link > 0.0 || (gbps_env && *gbps_env);
         bool partial_auto = false;
-        if (moe_cs_env_float("GGML_MOE_CPU_SPLIT_PARTIAL_AUTO", 0.0f) != 0.0f && cpu_ok && !(first_env && *first_env) &&
+        if (moe_cs_env_float("GGML_MOE_CPU_SPLIT_PARTIAL_AUTO", 0.0f) != 0.0f && cpu_ok && link_ok && !(first_env && *first_env) &&
                 timed_layer >= 0 && timed_layer < (int) session.mj_groups.size()) {
             const auto & group = session.mj_groups[timed_layer];
             if (group[0] && group[1] && group[2]) {

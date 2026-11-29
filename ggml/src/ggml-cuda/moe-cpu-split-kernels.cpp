@@ -12,7 +12,7 @@
 #include <cstring>
 #include <type_traits>
 #include <utility>
-#if defined(__x86_64__) || defined(_M_X64)
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
 #include <immintrin.h>
 #endif
 #if defined(_MSC_VER) && !defined(__clang__)
