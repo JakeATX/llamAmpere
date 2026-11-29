@@ -420,7 +420,8 @@ public:
 
     // parse a `llama-mtp-vocab-v1` map and upload it to the head's device (throws on error)
     // the last `n_hot` entries become adaptive slots, see llama_draft_vocab_observe/refresh
-    void init_draft_vocab(const char * path, int32_t n_hot);
+    // dry_bytes != nullptr: size the id map + compact head only (no_alloc fit pass of a single-card MTP drafter), no allocation
+    void init_draft_vocab(const char * path, int32_t n_hot, size_t * dry_bytes = nullptr);
 
     // adaptive draft-vocabulary tail (request granularity, must not race with a graph)
     void    draft_vocab_observe(const llama_token * toks, size_t n);
@@ -1218,6 +1219,7 @@ private:
     ggml_context_ptr                                       draft_one_card_ctx;
     ggml_backend_buffer_ptr                                draft_one_card_buf;
     size_t                                                 draft_one_card_mirrored_bytes = 0;
+    size_t                                                 draft_one_card_vocab_est_bytes = 0; // fit pass: shortlist bytes on that GPU
     size_t                                                 draft_one_card_aliased_count  = 0;
     std::unordered_map<const ggml_tensor *, ggml_tensor *> draft_one_card_weights;
 
