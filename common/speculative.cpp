@@ -5414,6 +5414,8 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
     common_ngram_cache ngram_cache_dynamic;
     common_ngram_cache ngram_cache_static;
     common_ngram_cache_limits limits_dynamic;
+    common_ngram_cache_cold cold_dynamic;
+    common_ngram_cache_cold cold_static;
 
     // adaptive draft depth (--spec-ngram-cache-adaptive), per sequence
     bool adaptive = false;
@@ -5542,12 +5544,25 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
         vocab_id.n_tokens = this->params.vocab_n_tokens;
         vocab_id.hash     = this->params.vocab_hash;
 
+        const bool hot_list = this->params.hot_frac > 0.0f;
+        if (hot_list && this->params.save_dynamic) {
+            SPC_INF("%s", "ngram-cache hot list: writable dynamic cache stays fully resident\n");
+        }
+        auto load_readonly = [&](const std::string & path, common_ngram_cache & cache, common_ngram_cache_cold & cold,
+                                 uint64_t max_entries, uint64_t max_continuations, bool use_hot, std::string & err) {
+            if (use_hot) {
+                return common_ngram_cache_load_file_hot(path, cache, cold, this->params.hot_frac, 0,
+                        vocab_id, err, max_entries, max_continuations);
+            }
+            return common_ngram_cache_load_file(path, cache, vocab_id, err, max_entries, max_continuations);
+        };
+
         // a cache file that cannot be used is skipped, never fatal: the drafter then starts cold, as without the file
         if (!path_static.empty()) {
             std::string err;
-            if (common_ngram_cache_load_file(path_static, ngram_cache_static, vocab_id, err,
-                    this->params.load_max_entries_static, this->params.load_max_continuations_static) == COMMON_NGRAM_CACHE_LOAD_OK) {
-                SPC_INF("static lookup cache loaded: %s (%zu n-grams)\n", path_static.c_str(), ngram_cache_static.size());
+            if (load_readonly(path_static, ngram_cache_static, cold_static,
+                    this->params.load_max_entries_static, this->params.load_max_continuations_static, hot_list, err) == COMMON_NGRAM_CACHE_LOAD_OK) {
+                SPC_INF("static lookup cache loaded: %s (%zu resident, %zu cold n-grams)\n", path_static.c_str(), ngram_cache_static.size(), cold_static.size());
             } else {
                 SPC_WRN("static lookup cache ignored: %s\n", err.c_str());
             }
@@ -5556,10 +5571,10 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
         auto status_dynamic = COMMON_NGRAM_CACHE_LOAD_MISSING;
         if (!path_dynamic.empty()) {
             std::string err;
-            status_dynamic = common_ngram_cache_load_file(path_dynamic, ngram_cache_dynamic, vocab_id, err,
-                    this->params.load_max_entries_dynamic, this->params.load_max_continuations_dynamic);
+            status_dynamic = load_readonly(path_dynamic, ngram_cache_dynamic, cold_dynamic,
+                    this->params.load_max_entries_dynamic, this->params.load_max_continuations_dynamic, hot_list && !this->params.save_dynamic, err);
             if (status_dynamic == COMMON_NGRAM_CACHE_LOAD_OK) {
-                SPC_INF("dynamic lookup cache loaded: %s (%zu n-grams)\n", path_dynamic.c_str(), ngram_cache_dynamic.size());
+                SPC_INF("dynamic lookup cache loaded: %s (%zu resident, %zu cold n-grams)\n", path_dynamic.c_str(), ngram_cache_dynamic.size(), cold_dynamic.size());
                 file_present = true;
             } else {
                 SPC_WRN("dynamic lookup cache ignored, starting cold: %s\n", err.c_str());
@@ -5900,7 +5915,7 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
                 inp, result, n_cap, LLAMA_NGRAM_MIN, LLAMA_NGRAM_MAX,
                 sinfo.ngram_cache_context,
                 ngram_cache_dynamic,
-                ngram_cache_static);
+                ngram_cache_static, &cold_dynamic, &cold_static);
 
         if (result.size() > 0) {
             // delete first token in result (which is the id_last token)

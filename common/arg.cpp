@@ -6081,6 +6081,19 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
+        {"--spec-ngram-cache-hot-frac"}, "F",
+        string_format("ngram-cache hot list: fraction of static and read-only dynamic lookup cache files kept resident in RAM, highest-utility n-grams first; "
+            "the rest stays on disk (only a 16-byte index entry each) and is read on first use; reduces steady-state RAM; writable dynamic caches stay fully resident; 0 = load the whole file (default: %.2f)",
+            (double) params.speculative.ngram_cache.hot_frac),
+        [](common_params & params, const std::string & value) {
+            const float f = std::stof(value);
+            if (!(f >= 0.0f && f <= 1.0f)) {
+                throw std::invalid_argument("ngram-cache hot fraction must be between 0 and 1 inclusive");
+            }
+            params.speculative.ngram_cache.hot_frac = f;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
         {"--spec-ngram-cache-n-min"}, "N",
         "minimum number of draft tokens for ngram-cache speculative decoding, shorter drafts are discarded so the next --spec-type drafts instead, 0 = keep every draft (default: 0)",
         [](common_params & params, int value) {

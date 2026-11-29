@@ -451,6 +451,8 @@ struct common_params_speculative_ngram_cache {
     int32_t n_max = 0; // maximum number of tokens to draft (0 = the built-in default of the ngram-cache drafter)
     int32_t n_min = 0; // shorter drafts are discarded, the next implementation then drafts (0 = keep every draft)
 
+    float   hot_frac = 0.0f; // read-only cache fraction kept in RAM; zero loads the whole file
+
     bool    save_dynamic          = false;   // write the dynamic cache back to lookup_cache_dynamic (checkpoints and shutdown)
     int32_t save_dynamic_interval = 300;     // seconds between checkpoints of the dynamic cache (0 = only at shutdown)
     int32_t max_ngrams_dynamic    = 1000000; // live dynamic n-gram key limit; saves also prune by utility (0 = unlimited)

@@ -1572,6 +1572,17 @@ static void test(void) {
         }
     }
 
+    assert(common_params().speculative.ngram_cache.hot_frac == 0.0f);
+    argv = {"binary_name", "-m", "model_file.gguf", "--spec-ngram-cache-hot-frac", "0.25"};
+    common_params hot_params;
+    assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), hot_params, LLAMA_EXAMPLE_SERVER));
+    assert(hot_params.speculative.ngram_cache.hot_frac == 0.25f);
+    for (const auto * bad_frac : {"-0.1", "1.1", "nan", "inf"}) {
+        argv = {"binary_name", "-m", "model_file.gguf", "--spec-ngram-cache-hot-frac", bad_frac};
+        common_params invalid_hot;
+        assert(!common_params_parse(argv.size(), list_str_to_char(argv).data(), invalid_hot, LLAMA_EXAMPLE_SERVER));
+    }
+
     // n-gram drafters request recurrent-state snapshots for in-place rollback (draft width, capped at 8);
     // --spec-n-rs-seq overrides, 0 = checkpoint restore on every partial acceptance
     argv = {"binary_name", "-m", "model_file.gguf", "--spec-type", "ngram-cache", "--spec-ngram-cache-n-max", "7"};
