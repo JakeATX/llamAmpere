@@ -578,11 +578,15 @@ static int ai4_fd_mode() {
 // Counters: launches that took FD / that the limit sent back to the plain kernel.
 static std::atomic<uint64_t> g_ai4_fd_fires{0};
 static std::atomic<uint64_t> g_ai4_fd_wide_skips{0};
+static int ai4_fd_max_n() {
+    static const int v = ai4_env_int("GGML_CUDA_AI4_FD_MAX_N", nullptr, 6);
+    return v;
+}
 static bool ai4_fd_take(const ai4k::idmap & idm, int max_tiles, int N) {
     if (ai4_fd_mode() == 0) {
         return false;
     }
-    static const int max_n = ai4_env_int("GGML_CUDA_AI4_FD_MAX_N", nullptr, 6);
+    const int max_n = ai4_fd_max_n();
     const int n_tok = idm.direct_n_used > 0 ? max_tiles/idm.direct_n_used : N;
     const bool wide = max_n > 0 && n_tok > max_n;
     // one line per routed-token width (1-32) at its first real launch: the proof of where the limit cut
@@ -600,6 +604,22 @@ static bool ai4_fd_take(const ai4k::idmap & idm, int max_tiles, int N) {
     }
     return true;
 }
+// FD first: with GGML_CUDA_AI4_FD on, rate-4 expert launches within GGML_CUDA_AI4_FD_MAX_N skip the default-ON Ampere
+// routes that run ahead of the FD kernel (turbo-ids, exp-turbo, decode-fast, Ampere grouped, table grouped), so FD=1 is
+// measured against them. Flag off: false, routes unchanged.
+static bool ai4_fd_first(ggml_type type, int n_tok) {
+    if (ai4_fd_mode() == 0 || ggml_ai4_rate(type) != 4) {
+        return false;
+    }
+    const int max_n = ai4_fd_max_n();
+    const bool on = max_n <= 0 || n_tok <= max_n;
+    static std::atomic<bool> said{false};
+    if (on && !said.exchange(true)) {
+        fprintf(stderr, "AI4FD route-first: turbo-ids, exp-turbo, decode-fast and grouped routes yield to FD at n_tok <= %d\n", max_n);
+    }
+    return on;
+}
+
 // GGML_CUDA_AI4_FD=2 bitwise check: test-backend-ops only, refused while the stream is under CUDA graph capture.
 static bool ai4_fd_check(const ai4k::idmap & idm, cudaStream_t stream) {
     if (ai4_fd_mode() != 2 || idm.glu != nullptr || idm.table2 != nullptr) {
@@ -728,9 +748,7 @@ static bool ai4_spw_try(const uint8_t * W, const int8_t * q, const float * s, fl
         if (!ai4_spw_enabled(M, K, idm, max_tiles)) {
             return false;
         }
-        if (ai4_table_grouped_try<LAY, XSH, KT>(W, q, s, Y, M, K, stream, idm, max_tiles)) {
-            return true;
-        }
+        // FD before the grouped table (which has no FD8 variant); ai4_fd_take is false with the flag off
         if constexpr (ai4k::lay_rate<LAY>() == 4 && !ai4k::lay_pair<LAY>()) {
             if (ai4_fd_take(idm, max_tiles, 1)) {
                 const bool check = ai4_fd_check(idm, stream);
@@ -740,6 +758,9 @@ static bool ai4_spw_try(const uint8_t * W, const int8_t * q, const float * s, fl
                     "spw", LAY, M, K, max_tiles);
                 return true;
             }
+        }
+        if (ai4_table_grouped_try<LAY, XSH, KT>(W, q, s, Y, M, K, stream, idm, max_tiles)) {
+            return true;
         }
         ai4k::launch_mmvr<LAY, XSH, ID, KT, 2, 4, 6, true, false, 1, 1, false, true>(W, q, s, Y, M, M, 1, K, stream, idm, max_tiles);
         return true;
@@ -2805,7 +2826,8 @@ void ggml_cuda_mul_mat_id_ai4(ggml_backend_cuda_context & ctx, const ggml_tensor
     // The Ampere kernel consumes grouped routing, including when sparse IDs qualify for direct routing.
     // [MU-GROUPS] a 9..32-row batch that the expert turbo call below will run as 2..8-row groups skips the Ampere kernel
     // (false unless GGML_CUDA_MU_GROUPS is set; only when that call is sure to accept, so nothing falls through)
-    const bool ampere_grouped = sms && src0->type == GGML_TYPE_AIT4_U && ai4_ampere_mmv_id(n_tok) &&
+    const bool fd_first = ai4_fd_first(src0->type, n_tok); // GGML_CUDA_AI4_FD only; false = routes below unchanged
+    const bool ampere_grouped = !fd_first && sms && src0->type == GGML_TYPE_AIT4_U && ai4_ampere_mmv_id(n_tok) &&
                                 !ggml_cuda_ai4_exp_turbo_mu_groups(ctx, src0->type, M, K, n_tok, n_used, ne11, n_expert);
     static const int aikern_direct_max = ai4_env_int("GGML_CUDA_AIKERN_DIRECT", nullptr, 64);
     const bool aikern_direct = !ampere_grouped && ai4_aikern() && rate >= 2 && rate <= 4 && (rate == 4 || ai4_mmvr_on_id());
@@ -2911,7 +2933,7 @@ void ggml_cuda_mul_mat_id_ai4(ggml_backend_cuda_context & ctx, const ggml_tensor
 
     // [TURBO-IDS] opt-in GGML_CUDA_AI4_TURBO_IDS=n (default 0 = never taken): AIT4_U / AIT3_U at n_tok 1..n on the turbo
     // split-K matvec with direct routing ids (ai4-turbo-ids.cu), ahead of T1 and decode-fast.
-    if (!ampere_grouped && !fused && sms &&
+    if (!fd_first && !ampere_grouped && !fused && sms &&
             ggml_cuda_ai4_turbo_ids_try(src0->type, (const uint8_t *) src0->data, (int64_t) src0->nb[2], ids, xq, xs, y_out,
                                         M, K, n_tok, n_used, ne11, n_expert, xsh, y_into != nullptr, stream)) {
         CUDA_CHECK(cudaGetLastError());
@@ -2920,7 +2942,7 @@ void ggml_cuda_mul_mat_id_ai4(ggml_backend_cuda_context & ctx, const ggml_tensor
     // [INK200 T1] Ampere SM 8.0+ SpecDecode grouped expert turbo (M = 2..32; M = 1 stays untouched on mmvr).
     // M = 2..8 (n_pairs <= 64): zero-ids_helper direct-grouped Split-K; M = 9..32: zero-static-SMEM grouped Split-K
     // with per-visit ids_helper cache shared across gate_up & down. Kill switch: GGML_CUDA_AI4_EXP_TURBO=0.
-    if (!ampere_grouped && !fused && sms &&
+    if (!fd_first && !ampere_grouped && !fused && sms &&
             ggml_cuda_ai4_exp_turbo_try(ctx, src0, ids, xq, xs, y_out, M, K, n_tok, n_used, ne11,
                                         n_expert, xsh, y_into != nullptr, ai4_id_skip_on())) {
         CUDA_CHECK(cudaGetLastError());
@@ -2928,7 +2950,7 @@ void ggml_cuda_mul_mat_id_ai4(ggml_backend_cuda_context & ctx, const ggml_tensor
     }
     // AI+ decode-fast (6-rate, N <= 8) for what T1 declines: N == 1, AIT5_U/AIT2P_U at N 2..8, everything when EXP_TURBO=0.
     // It rejects n_pairs > 64 and non-Ampere itself. Kill switch GGML_CUDA_AI4_DECODE_FAST=0.
-    if (!fused && n_tok <= 8 && ggml_cuda_ai4_decode_fast_unit_try(
+    if (!fd_first && !fused && n_tok <= 8 && ggml_cuda_ai4_decode_fast_unit_try(
             ctx, src0->type, (const uint8_t *) src0->data, (int64_t) src0->nb[2], ids,
             xq, xs, y_out, M, n_tok, K, n_used, ne11, n_expert, xsh, y_into != nullptr)) {
         return;
