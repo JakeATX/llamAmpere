@@ -126,11 +126,18 @@ static nvfp4moe_params nvfp4moe_chunk(const nvfp4moe_params & P, int t0, int tc)
 // <= 8-token batch (GORD), so every token gets the same result it gets there. The weights of an expert that two chunks
 // share are read twice (one user's 5 tokens per chunk: about one decode visit each).
 static bool nvfp4mt_split_launch(const nvfp4moe_params & P, cudaStream_t stream) {
-    if (!ggml_cuda_nvfp4mt_split_enabled() || P.T <= 8 || P.T > NVFP4MT_SPLIT_MAX_TOK || P.f32act || !P.xq) {
+    if (!ggml_cuda_nvfp4mt_split_enabled() || P.T <= 8 || P.T > NVFP4MT_SPLIT_MAX_TOK) {
         return false;
     }
-    // engage check (ADVREV F3): one line the first time a 9..32-token batch is split, one the first time it is refused
+    // engage check (ADVREV F3): one line the first time a 9..32-token batch is split, one the first time it is refused.
+    // WARN, not INFO: llama-perplexity (default verbosity) drops ggml INFO lines, so INFO hid the engage proof (MU2SLOT4)
     static std::atomic<bool> said_on{false}, said_ref{false};
+    if (P.f32act || !P.xq) {
+        if (!said_ref.exchange(true)) {
+            GGML_LOG_WARN("%s: MTSPLIT refused T=%d: no PREQ xq slot or f32 activations (older 16-token kernel runs)\n", __func__, P.T);
+        }
+        return false;
+    }
     const int nc = (P.T + 7)/8;
     nvfp4moe_params C[NVFP4MT_SPLIT_MAX_TOK/8];
     for (int c = 0, t0 = 0; c < nc; ++c) {
@@ -138,7 +145,7 @@ static bool nvfp4mt_split_launch(const nvfp4moe_params & P, cudaStream_t stream)
         C[c] = nvfp4moe_chunk(P, t0, tc);
         if (tc < 2 || !ggml_cuda_nvfp4mt_accepts(C[c])) {
             if (!said_ref.exchange(true)) {
-                GGML_LOG_INFO("%s: MTSPLIT refused T=%d (chunk %d of %d, %d tokens): NVFP4MT does not accept it\n", __func__, P.T, c, nc, tc);
+                GGML_LOG_WARN("%s: MTSPLIT refused T=%d (chunk %d of %d, %d tokens): NVFP4MT does not accept it\n", __func__, P.T, c, nc, tc);
             }
             return false;
         }
@@ -148,7 +155,7 @@ static bool nvfp4mt_split_launch(const nvfp4moe_params & P, cudaStream_t stream)
         ggml_cuda_nvfp4mt_launch(C[c], stream);
     }
     if (!said_on.exchange(true)) {
-        GGML_LOG_INFO("%s: MTSPLIT engaged: T=%d NVFP4 MoE rows as %d NVFP4MT launches of <= 8 tokens\n", __func__, P.T, nc);
+        GGML_LOG_WARN("%s: MTSPLIT engaged: T=%d NVFP4 MoE rows as %d NVFP4MT launches of <= 8 tokens\n", __func__, P.T, nc);
     }
     return true;
 }
