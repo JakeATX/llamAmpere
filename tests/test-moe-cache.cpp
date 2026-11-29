@@ -6842,7 +6842,8 @@ static bool run_device_fused_tables(ggml_backend_t gpu, ggml_backend_t cpu, log_
     constexpr int64_t n_expert = 512;
     std::vector<float> importance(n_in, 1.0f);
     for (const auto type : ggml_moe_cache_types) {
-        if (type == GGML_TYPE_IQ1_M || n_in % ggml_blck_size(type) != 0) {
+        if (type == GGML_TYPE_IQ1_M || ggml_ai4_rate(type) != 0 || n_in % ggml_blck_size(type) != 0) {
+            printf("cache-device-fused-tables %s: SKIP (no generic quantizer or unaligned block)\n", ggml_type_name(type));
             continue;
         }
         bool ok = true;
@@ -8143,7 +8144,8 @@ static bool run_device_tables(ggml_backend_t gpu, ggml_backend_t cpu,
     }
     std::vector<float> importance(n_in, 1.0f);
     for (const auto type : ggml_moe_cache_types) {
-        if (n_in % ggml_blck_size(type) != 0) {
+        if (ggml_ai4_rate(type) != 0 || n_in % ggml_blck_size(type) != 0) {
+            printf("cache-device-tables %s: SKIP (no generic quantizer or unaligned block)\n", ggml_type_name(type));
             continue;
         }
         ggml_init_params params = {ggml_tensor_overhead(), nullptr, true};
