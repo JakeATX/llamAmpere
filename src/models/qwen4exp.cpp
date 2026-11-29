@@ -1973,6 +1973,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     const int direct_lists = [] { const char * e = getenv("LLAMA_QSA_DIRECT_LISTS"); if (e) return atoi(e); const char * l = getenv("LLAMA_LEAN_PROMPT"); return l && atoi(l) != 0 ? 1 : 0; }();
     const bool use_rows = direct_lists > 0 && sel_direct && n_tokens > 1 && kq_mask->ne[2] == 1 && kq_mask->ne[3] == 1;
     if (use_rows) {
+        static std::atomic<bool> logged{false};  // engagement line for gates (LEANAUTO)
+        if (!logged.exchange(true)) {
+            LLAMA_LOG_INFO("%s: lean prompt engaged: QSA direct lists (%d-token batch)\n", __func__, (int) n_tokens);
+        }
         GGML_ASSERT(fa_sel_rows == nullptr);
         fa_sel_rows = sel_idx;
     }
