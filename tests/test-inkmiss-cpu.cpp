@@ -20,7 +20,9 @@
 #include <random>
 #include <vector>
 
-extern "C" GGML_BACKEND_API bool ggml_vec_dot_iq_grouped(enum ggml_type type, int n, const void * vx, const void * const * vy, float * s, int nr);
+extern "C" {
+GGML_BACKEND_API bool ggml_vec_dot_iq_grouped(enum ggml_type type, int n, const void * vx, const void * const * vy, float * s, int nr);
+}
 
 static uint64_t fnv1a(const void * p, size_t n) {
     uint64_t h = 1469598103934665603ull;
