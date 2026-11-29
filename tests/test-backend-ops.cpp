@@ -20657,6 +20657,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_id_ai4(GGML_TYPE_AIF25_V3_128, 16, 4, false, 64, n, 1152, false, false, 0));
         test_cases.emplace_back(new test_mul_mat_id_ai4(GGML_TYPE_AIF25_V3_128, 16, 4, true,  48, n, 640,  true,  false, 1));
     }
+    // Flash-Next exact MoE dimensions: gate/up K=2560 M=640 (AIF25_V3=155) and down K=640 M=2560 (AIF25_V3_128=156)
+    for (int n : {1, 5, 8}) {
+        test_cases.emplace_back(new test_mul_mat_id_ai4(GGML_TYPE_AIF25_V3,     16, 8, true,  640,  n, 2560, false, false, 0));
+        test_cases.emplace_back(new test_mul_mat_id_ai4(GGML_TYPE_AIF25_V3,     16, 8, true,  640,  n, 2560, true,  false, 1));
+        test_cases.emplace_back(new test_mul_mat_id_ai4(GGML_TYPE_AIF25_V3_128, 16, 8, false, 2560, n, 640,  false, false, 0));
+        test_cases.emplace_back(new test_mul_mat_id_ai4(GGML_TYPE_AIF25_V3_128, 16, 8, false, 2560, n, 640,  true,  false, 1));
+    }
 
     add_sj_fill_cases(test_cases, false);
     add_exl3_cpu_cases(test_cases, false);

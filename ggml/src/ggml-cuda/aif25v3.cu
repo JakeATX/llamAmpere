@@ -16,8 +16,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <limits>
+#include <vector>
 
 namespace {
 
@@ -68,6 +72,33 @@ bool ggml_cuda_aif25_v3_id_needs_sync(int, enum ggml_type) {
 }
 
 bool ggml_cuda_aif25_v3_dense_glu_try(ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, ggml_tensor *) {
+    return false;
+}
+
+size_t ggml_cuda_moe_aif25_v3_act_bytes(int64_t, int64_t) {
+    return 0;
+}
+
+void ggml_cuda_moe_aif25_v3_quantize(ggml_type, const float *, int64_t, int64_t, char *, cudaStream_t) {
+    GGML_ABORT("GGML_TYPE_AIF25_V3 CUDA kernels require NVIDIA SM >= 8.0");
+}
+
+bool ggml_cuda_moe_aif25_v3_table_supported(ggml_type, int64_t, int64_t, int64_t, int) {
+    return false;
+}
+
+bool ggml_cuda_moe_aif25_v3_table_mmv(
+        const void * const *, ggml_type, const char *, const int32_t *,
+        float *, int64_t, int64_t, int64_t, int64_t, int64_t,
+        int64_t, int, const uint8_t *, int, cudaStream_t,
+        const void * const *, float *, const uint8_t *) {
+    return false;
+}
+
+bool ggml_cuda_moe_aif25_v3_slot_mmv(
+        const void *, ggml_type, const char *, const int32_t *,
+        const int32_t *, float *, int64_t, int64_t, int64_t,
+        int, int, cudaStream_t) {
     return false;
 }
 
@@ -1620,6 +1651,413 @@ k_aif25v3_moe_ballot_dedup(
 }
 
 // =================================================================================================
+// KERNEL 3B0: MoE Expert-Cache Slot-Table T=1 Fast Decode Kernel (dp4a, single or paired up+gate)
+//   - Matches tuned k_aif25v3_decode_t1 inner loop (no 7/8 empty Tensor Core columns at T=1)
+//   - Supports paired table2 in upper half of grid.x, hit/miss filter, null-table & invalid-id zeroing
+// =================================================================================================
+template <int SPAN, int WARPS>
+__global__ void __launch_bounds__(WARPS * 32, 8)
+k_aif25v3_moe_table_t1(
+        const void * const * __restrict__ table,
+        const int8_t       * __restrict__ X_q8,
+        const float2       * __restrict__ X_ds,
+        const int32_t      * __restrict__ ids,
+        float              * __restrict__ Y,
+        int M, int K, int n_used, int ne11, int n_exp,
+        const uint8_t      * __restrict__ filter, int filter_val,
+        const void * const * __restrict__ table2,
+        float              * __restrict__ Y2,
+        const uint8_t      * __restrict__ filter2) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const int ng       = M >> 4;
+    const bool second  = (table2 != nullptr) && ((int) blockIdx.x >= ng);
+    const int slab_idx = second ? ((int) blockIdx.x - ng) : (int) blockIdx.x;
+    const int mbase    = slab_idx * 16;
+    const int s        = (int) blockIdx.y;
+    if (slab_idx >= ng || s >= n_used) return;
+
+    const void * const * cur_table  = second ? table2  : table;
+    float              * cur_Y      = second ? Y2      : Y;
+    const uint8_t      * cur_filter = second ? filter2 : filter;
+
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g    = lane >> 2;
+    const int t    = lane & 3;
+
+    const int32_t exp = __ldg(&ids[s]);
+    float * y_ptr     = cur_Y + (int64_t) s * M;
+    if (exp < 0 || exp >= n_exp) {
+        if (!cur_filter || filter_val == 0) {
+            if (tid < 16 && (mbase + tid) < M) {
+                y_ptr[mbase + tid] = 0.0f;
+            }
+        }
+        return;
+    }
+    if (cur_filter && ((int) __ldg(&cur_filter[exp]) != filter_val)) {
+        return;
+    }
+
+    const uint8_t * exp_base = (const uint8_t *) cur_table[exp];
+    if (!exp_base) {
+        if (tid < 16 && (mbase + tid) < M) {
+            y_ptr[mbase + tid] = 0.0f;
+        }
+        return;
+    }
+
+    const int nch = K >> 7;
+    const int64_t slab_stride = (int64_t) (nch / chunks_per_span<SPAN>()) * span_bytes<SPAN>();
+    const uint8_t * my_slab   = exp_base + (int64_t) slab_idx * slab_stride;
+
+    const int slt = s % ne11;
+    const int8_t * xq_cur  = X_q8 + (int64_t) slt * K + (int64_t) warp * 128 + t * 32;
+    const float2 * xds_cur = X_ds + (int64_t) slt * nch + warp;
+
+    __shared__ __align__(16) union {
+        uint32_t pay[WARPS][2][16][10];
+        float    red[WARPS][16][4];
+    } smem;
+
+    constexpr uint32_t SB = 640u;
+    const uint32_t sh0    = (uint32_t) (t & 1) << 4;
+    const int w_base      = (t * 5) >> 1;
+    const int w3_idx      = (w_base + 3 == 10) ? 0 : (w_base + 3);
+
+    const uint32_t sm_cp0 = __cvta_generic_to_shared(&smem.pay[warp][0][0][0]) + lane * 16u;
+    const uint32_t sm_cp1 = __cvta_generic_to_shared(&smem.pay[warp][0][0][0]) + 512u + lane * 16u;
+    const uint32_t sm_wa  = __cvta_generic_to_shared(&smem.pay[warp][0][g][w_base]);
+    const uint32_t sm_wd  = __cvta_generic_to_shared(&smem.pay[warp][0][g][w3_idx]);
+
+    const int nmy = (nch > warp) ? ((nch - warp + WARPS - 1) / WARPS) : 0;
+
+    SpanStepper<SPAN, WARPS> st_cp, st_sc;
+    st_cp.init(my_slab, warp);
+    st_sc.init(my_slab, warp);
+
+    const bool is_lane8 = (lane < 8);
+    const float bias_t  = (t == 0) ? NEG_BIAS : 0.0f;
+
+    if (nmy > 0) {
+        const uint8_t * pp = st_cp.pay_ptr();
+        cp_async_ca16(sm_cp0, pp + lane * 16);
+        if (is_lane8) cp_async_ca16(sm_cp1, pp + 512 + lane * 16);
+        cp_async_commit();
+        st_cp.advance();
+    }
+
+    float acc0 = 0.0f, acc1 = 0.0f;
+
+    auto eval_row = [&](uint32_t wa, uint32_t wb, uint32_t wc, uint32_t wd, int4 x_lo, int4 x_hi) -> int {
+        const uint32_t u0 = __funnelshift_r(wa, wb, sh0);
+        const uint32_t u1 = __funnelshift_r(wb, wc, sh0);
+        const uint32_t u2 = __funnelshift_r(wc, wd, sh0);
+        uint32_t q01, q23;
+        int dp = 0;
+
+        decode_window_2q(u0, q01, q23);
+        dp = __dp4a((int) q01, x_lo.x, dp);
+        dp = __dp4a((int) q23, x_lo.y, dp);
+
+        decode_window_2q(__funnelshift_r(u0, u1, 20u), q01, q23);
+        dp = __dp4a((int) q01, x_lo.z, dp);
+        dp = __dp4a((int) q23, x_lo.w, dp);
+
+        decode_window_2q(__funnelshift_r(u1, u2, 8u), q01, q23);
+        dp = __dp4a((int) q01, x_hi.x, dp);
+        dp = __dp4a((int) q23, x_hi.y, dp);
+
+        decode_window_2q(__funnelshift_r(u1, u2, 28u), q01, q23);
+        dp = __dp4a((int) q01, x_hi.z, dp);
+        dp = __dp4a((int) q23, x_hi.w, dp);
+
+        return dp;
+    };
+
+    auto step = [&](int slot, bool issue_next) {
+        const uint32_t off = (uint32_t) slot * SB;
+        const uint32_t nxt = (uint32_t) (slot ^ 1) * SB;
+
+        const int4   x_lo = __ldg(reinterpret_cast<const int4 *>(xq_cur +  0));
+        const int4   x_hi = __ldg(reinterpret_cast<const int4 *>(xq_cur + 16));
+        const float2 ds   = __ldg(xds_cur);
+        const half * sp   = st_sc.sc_ptr();
+        const float  wsc0 = __half2float(__ldg(&sp[g]));
+        const float  wsc1 = __half2float(__ldg(&sp[g + 8]));
+
+        cp_async_wait<0>();
+        warpsync_all();
+
+        if (issue_next) {
+            const uint8_t * pp = st_cp.pay_ptr();
+            cp_async_ca16(sm_cp0 + nxt, pp + lane * 16);
+            if (is_lane8) cp_async_ca16(sm_cp1 + nxt, pp + 512 + lane * 16);
+            cp_async_commit();
+            st_cp.advance();
+        }
+
+        xq_cur  += (int64_t) WARPS * 128;
+        xds_cur += WARPS;
+        st_sc.advance();
+
+        const int dp0 = eval_row(lds_u32(sm_wa + off), lds_u32(sm_wa + off + 4u),
+                                 lds_u32(sm_wa + off + 8u), lds_u32(sm_wd + off), x_lo, x_hi);
+        const int dp1 = eval_row(lds_u32(sm_wa + off + 320u), lds_u32(sm_wa + off + 324u),
+                                 lds_u32(sm_wa + off + 328u), lds_u32(sm_wd + off + 320u), x_lo, x_hi);
+
+        acc0 += wsc0 * __fmaf_rn(ds.y, bias_t, (float) dp0 * ds.x);
+        acc1 += wsc1 * __fmaf_rn(ds.y, bias_t, (float) dp1 * ds.x);
+    };
+
+    int i = 0;
+#pragma unroll 1
+    for (; i + 1 < nmy; i += 2) {
+        step(0, true);
+        step(1, (i + 2) < nmy);
+    }
+    if (i < nmy) {
+        step(0, false);
+    }
+
+    __syncthreads();
+    smem.red[warp][g][t]     = acc0;
+    smem.red[warp][g + 8][t] = acc1;
+    __syncthreads();
+
+    if (tid < 16 && (mbase + tid) < M) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int w = 0; w < WARPS; ++w) {
+            sum += smem.red[w][tid][0] + smem.red[w][tid][1] + smem.red[w][tid][2] + smem.red[w][tid][3];
+        }
+        y_ptr[mbase + tid] = sum;
+    }
+#else
+    (void) table; (void) X_q8; (void) X_ds; (void) ids; (void) Y;
+    (void) M; (void) K; (void) n_used; (void) ne11; (void) n_exp;
+    (void) filter; (void) filter_val; (void) table2; (void) Y2; (void) filter2;
+#endif
+}
+
+// =================================================================================================
+// KERNEL 3B: MoE Expert-Cache Slot-Table IMMA Kernel (T >= 2 device-table compute, single or paired)
+//   - Reads per-expert device/mapped pointers from table[e] (and optional table2[e] in upper half of grid.x)
+//   - Optional hit/miss/cpu-split expert filter: skips experts with filter[e] != filter_val without touching dst
+//   - Null table[e] entries (bank placeholders) and invalid ids write 0.0f cleanly
+//   - Parallel warp-ballot route collection (32 routes/step) in chunks of <= 32 (0 SMEM overflow for any n_routes)
+// =================================================================================================
+template <int SPAN, int WARPS>
+__global__ void __launch_bounds__(WARPS * 32, 8)
+k_aif25v3_moe_table_mmv(
+        const void * const * __restrict__ table,
+        const int8_t       * __restrict__ X_q8,
+        const float2       * __restrict__ X_ds,
+        const int32_t      * __restrict__ ids,
+        float              * __restrict__ Y,
+        int M, int K, int n_used, int n_tok, int ne11, int64_t ids_stride, int n_exp,
+        const uint8_t      * __restrict__ filter, int filter_val,
+        const void * const * __restrict__ table2,
+        float              * __restrict__ Y2,
+        const uint8_t      * __restrict__ filter2) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const int ng       = M >> 4;
+    const bool second  = (table2 != nullptr) && ((int) blockIdx.x >= ng);
+    const int slab_idx = second ? ((int) blockIdx.x - ng) : (int) blockIdx.x;
+    const int mbase    = slab_idx * 16;
+    const int r0       = (int) blockIdx.y;
+    const int n_routes = n_used * n_tok;
+    if (slab_idx >= ng || r0 >= n_routes) return;
+
+    const void * const * cur_table  = second ? table2  : table;
+    float              * cur_Y      = second ? Y2      : Y;
+    const uint8_t      * cur_filter = second ? filter2 : filter;
+
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    auto read_exp = [&](int route_idx) -> int32_t {
+        const int ss = route_idx % n_used;
+        const int tt = route_idx / n_used;
+        return __ldg(&ids[(int64_t) tt * ids_stride + ss]);
+    };
+
+    const int32_t exp = read_exp(r0);
+    if (exp < 0 || exp >= n_exp) {
+        if (!cur_filter || filter_val == 0) {
+            if (tid < 16 && (mbase + tid) < M) {
+                cur_Y[(int64_t) r0 * M + mbase + tid] = 0.0f;
+            }
+        }
+        return;
+    }
+
+    if (cur_filter && ((int) __ldg(&cur_filter[exp]) != filter_val)) {
+        return;
+    }
+
+    const uint8_t * exp_base = (const uint8_t *) cur_table[exp];
+    if (!exp_base) {
+        if (tid < 16 && (mbase + tid) < M) {
+            cur_Y[(int64_t) r0 * M + mbase + tid] = 0.0f;
+        }
+        return;
+    }
+
+    // Deduplicate: only the first route referencing exp evaluates all matching routes for exp
+    for (int base = 0; base < r0; base += 32) {
+        const int j = base + lane;
+        const bool dup = (j < r0) && (read_exp(j) == exp);
+        if (__any_sync(0xffffffffu, dup)) {
+            return;
+        }
+    }
+
+    __shared__ __align__(16) MoeEvalSmem<WARPS> smem; // 3,840 B at WARPS=3
+    __shared__ int32_t s_act[32];                     //   128 B
+    __shared__ int64_t s_y[32];                       //   256 B
+    __shared__ int32_t s_cnt;
+    __shared__ int32_t s_next;                        // total 4,232 B (8 blocks/SM)
+
+    const int nch = K >> 7;
+    const int64_t slab_stride = (int64_t) (nch / chunks_per_span<SPAN>()) * span_bytes<SPAN>();
+    const uint8_t * my_slab   = exp_base + (int64_t) slab_idx * slab_stride;
+
+    int scan = r0;
+    while (scan < n_routes) {
+        if (warp == 0) {
+            int acc_m = 0;
+            int cur   = scan;
+            while (cur < n_routes) {
+                const int j = cur + lane;
+                const bool hit = (j < n_routes) && (read_exp(j) == exp);
+                const uint32_t mask = __ballot_sync(0xffffffffu, hit);
+                const int k = __popc(mask);
+                if (acc_m > 0 && acc_m + k > 32) {
+                    break;
+                }
+                if (hit) {
+                    const int pos = acc_m + __popc(mask & ((1u << lane) - 1u));
+                    const int ss  = j % n_used;
+                    const int tt  = j / n_used;
+                    s_act[pos] = tt * ne11 + (ss % ne11);
+                    s_y[pos]   = (int64_t) j * M;
+                }
+                acc_m += k;
+                cur += 32;
+            }
+            if (lane == 0) {
+                s_cnt  = acc_m;
+                s_next = cur;
+            }
+        }
+        __syncthreads();
+        const int cnt = s_cnt;
+        scan = s_next;
+        for (int done = 0; done < cnt; done += 8) {
+            const int sub = min(8, cnt - done);
+            aif25v3_moe_eval_imma8<SPAN, WARPS>(my_slab, X_q8, X_ds, s_act, s_y, cur_Y, smem, done, sub, mbase, M, K, nch);
+        }
+    }
+#else
+    (void) table; (void) X_q8; (void) X_ds; (void) ids; (void) Y;
+    (void) M; (void) K; (void) n_used; (void) n_tok; (void) ne11; (void) ids_stride; (void) n_exp;
+    (void) filter; (void) filter_val; (void) table2; (void) Y2; (void) filter2;
+#endif
+}
+
+// =================================================================================================
+// KERNEL 3C: MoE Expert-Cache Host-Dispatched Slot IMMA Kernel (pool.slab + slot_ids[n_hits])
+//   - Parallel warp-ballot route collection (32 routes/step, 0 SMEM overflow for any n_hits)
+// =================================================================================================
+template <int SPAN, int WARPS>
+__global__ void __launch_bounds__(WARPS * 32, 8)
+k_aif25v3_moe_cache_slot_mmv(
+        const uint8_t * __restrict__ pool_slab,
+        const int8_t  * __restrict__ X_q8,
+        const float2  * __restrict__ X_ds,
+        const int32_t * __restrict__ slot_ids,
+        const int32_t * __restrict__ act_map,
+        float         * __restrict__ Y,
+        int M, int K, int64_t expert_stride, int n_hits, int act_rows) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const int ng   = M >> 4;
+    const int mbase = (int) blockIdx.x * 16;
+    const int r0    = (int) blockIdx.y;
+    if ((int) blockIdx.x >= ng || r0 >= n_hits) return;
+
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int32_t slot = __ldg(&slot_ids[r0]);
+    if (slot < 0) {
+        if (tid < 16 && (mbase + tid) < M) {
+            Y[(int64_t) r0 * M + mbase + tid] = 0.0f;
+        }
+        return;
+    }
+
+    for (int base = 0; base < r0; base += 32) {
+        const int j = base + lane;
+        const bool dup = (j < r0) && (__ldg(&slot_ids[j]) == slot);
+        if (__any_sync(0xffffffffu, dup)) {
+            return;
+        }
+    }
+
+    __shared__ __align__(16) MoeEvalSmem<WARPS> smem;
+    __shared__ int32_t s_act[32];
+    __shared__ int64_t s_y[32];
+    __shared__ int32_t s_cnt;
+    __shared__ int32_t s_next;
+
+    const int nch = K >> 7;
+    const int64_t slab_stride = (int64_t) (nch / chunks_per_span<SPAN>()) * span_bytes<SPAN>();
+    const uint8_t * my_slab   = pool_slab + (int64_t) slot * expert_stride + (int64_t) blockIdx.x * slab_stride;
+
+    int scan = r0;
+    while (scan < n_hits) {
+        if (warp == 0) {
+            int acc_m = 0;
+            int cur   = scan;
+            while (cur < n_hits) {
+                const int j = cur + lane;
+                const bool hit = (j < n_hits) && (__ldg(&slot_ids[j]) == slot);
+                const uint32_t mask = __ballot_sync(0xffffffffu, hit);
+                const int k = __popc(mask);
+                if (acc_m > 0 && acc_m + k > 32) {
+                    break;
+                }
+                if (hit) {
+                    const int pos = acc_m + __popc(mask & ((1u << lane) - 1u));
+                    s_act[pos] = act_map ? __ldg(&act_map[j]) : (j % act_rows);
+                    s_y[pos]   = (int64_t) j * M;
+                }
+                acc_m += k;
+                cur += 32;
+            }
+            if (lane == 0) {
+                s_cnt  = acc_m;
+                s_next = cur;
+            }
+        }
+        __syncthreads();
+        const int cnt = s_cnt;
+        scan = s_next;
+        for (int done = 0; done < cnt; done += 8) {
+            const int sub = min(8, cnt - done);
+            aif25v3_moe_eval_imma8<SPAN, WARPS>(my_slab, X_q8, X_ds, s_act, s_y, Y, smem, done, sub, mbase, M, K, nch);
+        }
+    }
+#else
+    (void) pool_slab; (void) X_q8; (void) X_ds; (void) slot_ids; (void) act_map; (void) Y;
+    (void) M; (void) K; (void) expert_stride; (void) n_hits; (void) act_rows;
+#endif
+}
+
+// =================================================================================================
 // KERNEL 4: Unified Indirect MoE Tile IMMA Kernel (T=6..64 / avg_tok <= 6.0)
 //   Single 8-route IMMA pass per tile, 2x LDG.128 X, union SMEM, handles skipped buckets (eid < 0)!
 // =================================================================================================
@@ -2524,6 +2962,144 @@ void ggml_cuda_op_mul_mat_id_aif25_v3(
     }
 }
 
+static size_t aif25v3_moe_ds_bytes(int64_t rows, int64_t K) {
+    const int64_t nch = K >> 7;
+    return GGML_PAD((size_t) rows * (size_t) nch * sizeof(float2), (size_t) 256);
+}
+
+size_t ggml_cuda_moe_aif25_v3_act_bytes(int64_t rows, int64_t K) {
+    if (rows <= 0 || K < 128 || (K & 127) != 0) {
+        return 0;
+    }
+    return aif25v3_moe_ds_bytes(rows, K) + (size_t) rows * (size_t) K * sizeof(int8_t);
+}
+
+void ggml_cuda_moe_aif25_v3_quantize(
+        ggml_type type, const float * x, int64_t rows, int64_t K, char * out, cudaStream_t stream) {
+    const int span = ggml_aif25_v3_span(type);
+    GGML_ASSERT(span == 256 || span == 128);
+    GGML_ASSERT(rows > 0 && K >= span && (K % span) == 0 && x != nullptr && out != nullptr);
+    const size_t ds_b = aif25v3_moe_ds_bytes(rows, K);
+    float2 * ds_out   = reinterpret_cast<float2 *>(out);
+    int8_t * q_out    = reinterpret_cast<int8_t *>(out + ds_b);
+    if (span == 256) {
+        aif25v3::launch_prep_q8_1<256>(x, q_out, ds_out, (int) K, (int) rows, 1, (int) rows, K, rows * K, rows * K, stream);
+    } else {
+        aif25v3::launch_prep_q8_1<128>(x, q_out, ds_out, (int) K, (int) rows, 1, (int) rows, K, rows * K, rows * K, stream);
+    }
+}
+
+static bool aif25v3_cuda_enabled() {
+    static const bool enabled = aif25v3_env_on("GGML_CUDA_AIF25_V3", true);
+    return enabled;
+}
+
+bool ggml_cuda_moe_aif25_v3_table_supported(ggml_type type, int64_t K, int64_t M, int64_t n_tok, int cc) {
+    if (!aif25v3_cuda_enabled()) {
+        return false;
+    }
+    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_AMPERE) {
+        return false;
+    }
+    const int span = ggml_aif25_v3_span(type);
+    return span != 0 && K >= span && (K % span) == 0 &&
+           M > 0 && (M % AIF25_V3_SLAB_ROWS) == 0 && (M / AIF25_V3_SLAB_ROWS) <= 32767 &&
+           n_tok >= 1 && n_tok <= 64;
+}
+
+bool ggml_cuda_moe_aif25_v3_table_mmv(
+        const void * const * table, ggml_type type, const char * act, const int32_t * ids,
+        float * dst, int64_t K, int64_t M, int64_t n_used, int64_t n_tok, int64_t ne11,
+        int64_t ids_stride, int n_expert, const uint8_t * filter, int filter_val, cudaStream_t stream,
+        const void * const * table2, float * dst2, const uint8_t * filter2) {
+    if (!table || !act || !ids || !dst || !aif25v3_cuda_enabled()) {
+        return false;
+    }
+    const int span = ggml_aif25_v3_span(type);
+    if (span == 0 || K < span || (K % span) != 0 || M <= 0 || (M % AIF25_V3_SLAB_ROWS) != 0) {
+        return false;
+    }
+    if ((table2 != nullptr) != (dst2 != nullptr)) {
+        return false;
+    }
+    if (n_used < 1 || n_used > 64 || n_tok < 1 || n_tok > 64 || ne11 < 1 || ne11 > n_used ||
+        ids_stride < n_used || n_expert < 1) {
+        return false;
+    }
+    const int64_t ng       = M >> 4;
+    const int64_t gx       = table2 ? (2 * ng) : ng;
+    const int64_t n_routes = n_used * n_tok;
+    if (gx > 65535 || n_routes > 65535) {
+        return false;
+    }
+
+    const int64_t act_rows = ne11 * n_tok;
+    const size_t  ds_b     = aif25v3_moe_ds_bytes(act_rows, K);
+    const float2 * x_ds    = reinterpret_cast<const float2 *>(act);
+    const int8_t * x_q8    = reinterpret_cast<const int8_t *>(act + ds_b);
+
+    if (n_tok == 1) {
+        const dim3 grid((unsigned) gx, (unsigned) n_used);
+        if (span == 256) {
+            aif25v3::k_aif25v3_moe_table_t1<256, 4><<<grid, 128, 0, stream>>>(
+                table, x_q8, x_ds, ids, dst, (int) M, (int) K, (int) n_used, (int) ne11, n_expert,
+                filter, filter_val, table2, dst2, filter2);
+        } else {
+            aif25v3::k_aif25v3_moe_table_t1<128, 4><<<grid, 128, 0, stream>>>(
+                table, x_q8, x_ds, ids, dst, (int) M, (int) K, (int) n_used, (int) ne11, n_expert,
+                filter, filter_val, table2, dst2, filter2);
+        }
+    } else {
+        const dim3 grid((unsigned) gx, (unsigned) n_routes);
+        if (span == 256) {
+            aif25v3::k_aif25v3_moe_table_mmv<256, 3><<<grid, 96, 0, stream>>>(
+                table, x_q8, x_ds, ids, dst, (int) M, (int) K, (int) n_used, (int) n_tok, (int) ne11,
+                ids_stride, n_expert, filter, filter_val, table2, dst2, filter2);
+        } else {
+            aif25v3::k_aif25v3_moe_table_mmv<128, 3><<<grid, 96, 0, stream>>>(
+                table, x_q8, x_ds, ids, dst, (int) M, (int) K, (int) n_used, (int) n_tok, (int) ne11,
+                ids_stride, n_expert, filter, filter_val, table2, dst2, filter2);
+        }
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
+bool ggml_cuda_moe_aif25_v3_slot_mmv(
+        const void * pool_slab, ggml_type type, const char * act, const int32_t * slot_ids,
+        const int32_t * act_map, float * dst, int64_t K, int64_t M, int64_t expert_stride,
+        int n_hits, int act_rows, cudaStream_t stream) {
+    if (!pool_slab || !act || !slot_ids || !dst || !aif25v3_cuda_enabled()) {
+        return false;
+    }
+    const int span = ggml_aif25_v3_span(type);
+    if (span == 0 || K < span || (K % span) != 0 || M <= 0 || (M % AIF25_V3_SLAB_ROWS) != 0 ||
+        n_hits < 1 || n_hits > 65535 || act_rows < 1 || expert_stride < (int64_t) (ggml_row_size(type, K) * (size_t) M)) {
+        return false;
+    }
+    const int64_t ng = M >> 4;
+    if (ng > 65535) {
+        return false;
+    }
+
+    const size_t  ds_b  = aif25v3_moe_ds_bytes(act_rows, K);
+    const float2 * x_ds = reinterpret_cast<const float2 *>(act);
+    const int8_t * x_q8 = reinterpret_cast<const int8_t *>(act + ds_b);
+
+    const dim3 grid((unsigned) ng, (unsigned) n_hits);
+    if (span == 256) {
+        aif25v3::k_aif25v3_moe_cache_slot_mmv<256, 3><<<grid, 96, 0, stream>>>(
+            (const uint8_t *) pool_slab, x_q8, x_ds, slot_ids, act_map, dst,
+            (int) M, (int) K, expert_stride, n_hits, act_rows);
+    } else {
+        aif25v3::k_aif25v3_moe_cache_slot_mmv<128, 3><<<grid, 96, 0, stream>>>(
+            (const uint8_t *) pool_slab, x_q8, x_ds, slot_ids, act_map, dst,
+            (int) M, (int) K, expert_stride, n_hits, act_rows);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
 #endif // !GGML_USE_HIP && !GGML_USE_MUSA
 
 extern "C" {
@@ -2551,6 +3127,289 @@ void * ggml_cuda_aif25_v3_backend_stream(ggml_backend_t backend) {
     }
     ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
     return (void *) ctx->stream();
+#endif
+}
+
+bool ggml_cuda_moe_aif25_v3_selftest(int device) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    (void) device;
+    return false;
+#else
+    if (device < 0 || device >= ggml_cuda_info().device_count) {
+        return false;
+    }
+    const int cc = ggml_cuda_info().devices[device].cc;
+    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_AMPERE) {
+        return false;
+    }
+    CUDA_CHECK(cudaSetDevice(device));
+
+    auto check_routes = [](const std::vector<float> & ref, const std::vector<float> & got,
+                           const std::vector<bool> & expect_zero, int64_t M, int64_t n_routes,
+                           const char * tag) -> bool {
+        for (int64_t r = 0; r < n_routes; ++r) {
+            double err2 = 0.0, ref2 = 0.0;
+            for (int64_t m = 0; m < M; ++m) {
+                const float g = got[(size_t) r * M + m];
+                const float e = ref[(size_t) r * M + m];
+                if (!std::isfinite(g)) {
+                    fprintf(stderr, "[aif25v3-selftest] %s FAIL: non-finite output at route=%lld row=%lld\n",
+                            tag, (long long) r, (long long) m);
+                    return false;
+                }
+                if (expect_zero[(size_t) r] && g != 0.0f) {
+                    fprintf(stderr, "[aif25v3-selftest] %s FAIL: expected exact 0.0f at route=%lld row=%lld got=%g\n",
+                            tag, (long long) r, (long long) m, (double) g);
+                    return false;
+                }
+                const double d = (double) g - (double) e;
+                err2 += d * d;
+                ref2 += (double) e * (double) e;
+            }
+            if (!expect_zero[(size_t) r]) {
+                const double rel = std::sqrt(err2 / std::max(ref2, 1e-12));
+                if (rel > 2e-2) {
+                    fprintf(stderr, "[aif25v3-selftest] %s FAIL: route=%lld rel_l2=%.5f > 0.02\n",
+                            tag, (long long) r, rel);
+                    return false;
+                }
+            }
+        }
+        return true;
+    };
+
+    const float nan_v = std::numeric_limits<float>::quiet_NaN();
+    for (ggml_type wtype : { GGML_TYPE_AIF25_V3, GGML_TYPE_AIF25_V3_128 }) {
+        const int64_t K      = (wtype == GGML_TYPE_AIF25_V3) ? 512 : 384;
+        const int64_t M      = 48; // 3 slabs
+        const int     n_exp  = 8;
+        const size_t  exp_b  = ggml_row_size(wtype, K) * (size_t) M;
+        const size_t  n_slab = (size_t) (M / 16);
+
+        // Generate 8 distinct valid AIF25_V3 experts directly (<1 ms, avoiding 65536-state Viterbi) + exact F32 dequant
+        std::vector<uint8_t> h_w((size_t) n_exp * exp_b);
+        std::vector<float>   h_w_deq((size_t) n_exp * (size_t) M * (size_t) K);
+        const size_t bb = (wtype == GGML_TYPE_AIF25_V3) ? AIF25_V3_SPAN256_BYTES : AIF25_V3_SPAN128_BYTES;
+        uint64_t st = (uint64_t) wtype * 0x9E3779B97F4A7C15ULL ^ 0xA1F253ULL;
+        auto next_u64 = [&]() -> uint64_t {
+            st += 0x9E3779B97F4A7C15ULL;
+            uint64_t z = st;
+            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+            z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+            return z ^ (z >> 31);
+        };
+        const size_t nblk = h_w.size() / bb;
+        for (size_t b = 0; b < nblk; ++b) {
+            uint8_t * blk = h_w.data() + b * bb;
+            ggml_fp16_t * d = reinterpret_cast<ggml_fp16_t *>(blk);
+            for (int i = 0; i < 16; ++i) {
+                d[i] = ggml_fp32_to_fp16(0.004f + 0.016f * (float)(next_u64() & 0xFFFFu) / 65535.0f);
+            }
+            uint64_t * pay = reinterpret_cast<uint64_t *>(blk + AIF25_V3_SCALE_BYTES);
+            const size_t n64 = (bb - AIF25_V3_SCALE_BYTES) / sizeof(uint64_t);
+            for (size_t w = 0; w < n64; ++w) { pay[w] = next_u64(); }
+        }
+        if (!ggml_aif25_v3_validate_data(wtype, h_w.data(), h_w.size())) { return false; }
+        for (int e = 0; e < n_exp; ++e) {
+            for (size_t g = 0; g < n_slab; ++g) {
+                if (!ggml_aif25_v3_dequantize_slab(wtype, h_w.data() + (size_t) e * exp_b, K, (int64_t) g,
+                        h_w_deq.data() + ((size_t) e * M + g * 16) * K)) {
+                    return false;
+                }
+            }
+        }
+
+        uint8_t * d_w = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_w, h_w.size()));
+        CUDA_CHECK(cudaMemcpy(d_w, h_w.data(), h_w.size(), cudaMemcpyHostToDevice));
+
+        // Build two tables with independent NULL entries: table1[3]=nullptr, table2[5]=nullptr
+        std::vector<const void *> h_t1(n_exp), h_t2(n_exp);
+        for (int e = 0; e < n_exp; ++e) {
+            h_t1[e] = (e == 3) ? nullptr : (const void *) (d_w + (size_t) e * exp_b);
+            h_t2[e] = (e == 5) ? nullptr : (const void *) (d_w + (size_t) ((e + 1) % n_exp) * exp_b);
+        }
+        const void ** d_t1 = nullptr;
+        const void ** d_t2 = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_t1, (size_t) n_exp * sizeof(void *)));
+        CUDA_CHECK(cudaMalloc(&d_t2, (size_t) n_exp * sizeof(void *)));
+        CUDA_CHECK(cudaMemcpy(d_t1, h_t1.data(), (size_t) n_exp * sizeof(void *), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_t2, h_t2.data(), (size_t) n_exp * sizeof(void *), cudaMemcpyHostToDevice));
+
+        auto ref_dot = [&](int e_idx, const float * x_row, float * out_row) {
+            const float * wr = h_w_deq.data() + (size_t) e_idx * (size_t) M * (size_t) K;
+            for (int64_t m = 0; m < M; ++m) {
+                double acc = 0.0;
+                const float * row = wr + (size_t) m * (size_t) K;
+                for (int64_t k = 0; k < K; ++k) { acc += (double) row[k] * (double) x_row[k]; }
+                out_row[m] = (float) acc;
+            }
+        };
+
+        // --- Test A: T=1 fast dp4a table path (paired table1+table2, null entries, -1, and OOB >= n_exp) ---
+        {
+            const int n_used = 8;
+            const std::vector<int32_t> h_ids = { 0, 3, 5, -1, n_exp, n_exp + 4, 2, 7 };
+            std::vector<float> h_x((size_t) K);
+            for (int64_t k = 0; k < K; ++k) { h_x[(size_t) k] = 0.21f * std::cos((float) k * 0.029f); }
+
+            float * d_x = nullptr;
+            char  * d_act = nullptr;
+            int32_t * d_ids = nullptr;
+            float * d_y1 = nullptr, * d_y2 = nullptr;
+            const size_t act_b = ggml_cuda_moe_aif25_v3_act_bytes(1, K);
+            CUDA_CHECK(cudaMalloc(&d_x, h_x.size() * sizeof(float)));
+            CUDA_CHECK(cudaMalloc(&d_act, act_b));
+            CUDA_CHECK(cudaMalloc(&d_ids, h_ids.size() * sizeof(int32_t)));
+            CUDA_CHECK(cudaMalloc(&d_y1, (size_t) n_used * M * sizeof(float)));
+            CUDA_CHECK(cudaMalloc(&d_y2, (size_t) n_used * M * sizeof(float)));
+            std::vector<float> h_nan((size_t) n_used * M, nan_v);
+            CUDA_CHECK(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_ids, h_ids.data(), h_ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_y1, h_nan.data(), h_nan.size() * sizeof(float), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_y2, h_nan.data(), h_nan.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+            ggml_cuda_moe_aif25_v3_quantize(wtype, d_x, 1, K, d_act, nullptr);
+            const bool ok = ggml_cuda_moe_aif25_v3_table_mmv(
+                d_t1, wtype, d_act, d_ids, d_y1, K, M, n_used, 1, 1, n_used, n_exp,
+                nullptr, 0, nullptr, d_t2, d_y2, nullptr);
+            CUDA_CHECK(cudaDeviceSynchronize());
+
+            std::vector<float> got1(h_nan.size()), got2(h_nan.size());
+            CUDA_CHECK(cudaMemcpy(got1.data(), d_y1, got1.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(got2.data(), d_y2, got2.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
+            std::vector<float> ref1(h_nan.size(), 0.0f), ref2(h_nan.size(), 0.0f);
+            std::vector<bool> z1(n_used, false), z2(n_used, false);
+            for (int r = 0; r < n_used; ++r) {
+                const int e = h_ids[r];
+                if (e < 0 || e >= n_exp || h_t1[e] == nullptr) { z1[r] = true; }
+                else { ref_dot(e, h_x.data(), ref1.data() + (size_t) r * M); }
+                if (e < 0 || e >= n_exp || h_t2[e] == nullptr) { z2[r] = true; }
+                else { ref_dot((e + 1) % n_exp, h_x.data(), ref2.data() + (size_t) r * M); }
+            }
+            CUDA_CHECK(cudaFree(d_x)); CUDA_CHECK(cudaFree(d_act)); CUDA_CHECK(cudaFree(d_ids));
+            CUDA_CHECK(cudaFree(d_y1)); CUDA_CHECK(cudaFree(d_y2));
+            if (!ok ||
+                !check_routes(ref1, got1, z1, M, n_used, "table-T1-y1") ||
+                !check_routes(ref2, got2, z2, M, n_used, "table-T1-y2")) {
+                CUDA_CHECK(cudaFree(d_t1)); CUDA_CHECK(cudaFree(d_t2)); CUDA_CHECK(cudaFree(d_w));
+                return false;
+            }
+        }
+
+        // --- Test B: T=12, n_used=8 -> 96 > 64 routes with 40 > 32 hits on expert 0, null entry, -1, OOB ---
+        {
+            const int n_used = 8, n_tok = 12, n_routes = n_used * n_tok; // 96 > 64
+            std::vector<int32_t> h_ids(n_routes);
+            for (int t = 0; t < n_tok; ++t) {
+                for (int u = 0; u < n_used; ++u) {
+                    const int r = t * n_used + u;
+                    if (u < 3 || (u == 3 && t < 4)) {
+                        h_ids[r] = 0;          // 40 > 32 hits on expert 0 (multi-wave ballot + >8 IMMA chunks)
+                    } else if (u == 4 && t == 5) {
+                        h_ids[r] = 3;          // table1[3] == nullptr
+                    } else if (u == 5 && t == 7) {
+                        h_ids[r] = -1;         // negative id
+                    } else if (u == 6 && t == 9) {
+                        h_ids[r] = n_exp + 2;  // OOB id >= n_exp
+                    } else {
+                        h_ids[r] = (t + u) % n_exp;
+                    }
+                }
+            }
+            std::vector<float> h_x((size_t) n_tok * (size_t) K);
+            for (size_t i = 0; i < h_x.size(); ++i) { h_x[i] = 0.18f * std::sin((float) i * 0.017f + 0.3f); }
+
+            float * d_x = nullptr;
+            char  * d_act = nullptr;
+            int32_t * d_ids = nullptr;
+            float * d_y = nullptr;
+            const size_t act_b = ggml_cuda_moe_aif25_v3_act_bytes(n_tok, K);
+            CUDA_CHECK(cudaMalloc(&d_x, h_x.size() * sizeof(float)));
+            CUDA_CHECK(cudaMalloc(&d_act, act_b));
+            CUDA_CHECK(cudaMalloc(&d_ids, h_ids.size() * sizeof(int32_t)));
+            CUDA_CHECK(cudaMalloc(&d_y, (size_t) n_routes * M * sizeof(float)));
+            std::vector<float> h_nan((size_t) n_routes * M, nan_v);
+            CUDA_CHECK(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_ids, h_ids.data(), h_ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_y, h_nan.data(), h_nan.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+            ggml_cuda_moe_aif25_v3_quantize(wtype, d_x, n_tok, K, d_act, nullptr);
+            const bool ok = ggml_cuda_moe_aif25_v3_table_mmv(
+                d_t1, wtype, d_act, d_ids, d_y, K, M, n_used, n_tok, 1, n_used, n_exp,
+                nullptr, 0, nullptr);
+            CUDA_CHECK(cudaDeviceSynchronize());
+
+            std::vector<float> got(h_nan.size());
+            CUDA_CHECK(cudaMemcpy(got.data(), d_y, got.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            std::vector<float> ref(h_nan.size(), 0.0f);
+            std::vector<bool> z(n_routes, false);
+            for (int r = 0; r < n_routes; ++r) {
+                const int e = h_ids[r];
+                const int tt = r / n_used;
+                if (e < 0 || e >= n_exp || h_t1[e] == nullptr) { z[r] = true; }
+                else { ref_dot(e, h_x.data() + (size_t) tt * K, ref.data() + (size_t) r * M); }
+            }
+            CUDA_CHECK(cudaFree(d_x)); CUDA_CHECK(cudaFree(d_act)); CUDA_CHECK(cudaFree(d_ids)); CUDA_CHECK(cudaFree(d_y));
+            if (!ok || !check_routes(ref, got, z, M, n_routes, "table-T12-96routes")) {
+                CUDA_CHECK(cudaFree(d_t1)); CUDA_CHECK(cudaFree(d_t2)); CUDA_CHECK(cudaFree(d_w));
+                return false;
+            }
+        }
+
+        // --- Test C: Host-slot kernel with act_map == nullptr (j % act_rows), slot=-1, and 72 > 64 hits (40 > 32 on slot 0) ---
+        {
+            const int n_hits = 72, act_rows = 12;
+            std::vector<int32_t> h_slots(n_hits);
+            for (int j = 0; j < n_hits; ++j) {
+                if (j < 40) { h_slots[j] = 0; }
+                else if (j == 45 || j == 71) { h_slots[j] = -1; }
+                else { h_slots[j] = j % n_exp; }
+            }
+            std::vector<float> h_x((size_t) act_rows * (size_t) K);
+            for (size_t i = 0; i < h_x.size(); ++i) { h_x[i] = 0.23f * std::cos((float) i * 0.021f); }
+
+            float * d_x = nullptr;
+            char  * d_act = nullptr;
+            int32_t * d_slots = nullptr;
+            float * d_y = nullptr;
+            const size_t act_b = ggml_cuda_moe_aif25_v3_act_bytes(act_rows, K);
+            CUDA_CHECK(cudaMalloc(&d_x, h_x.size() * sizeof(float)));
+            CUDA_CHECK(cudaMalloc(&d_act, act_b));
+            CUDA_CHECK(cudaMalloc(&d_slots, h_slots.size() * sizeof(int32_t)));
+            CUDA_CHECK(cudaMalloc(&d_y, (size_t) n_hits * M * sizeof(float)));
+            std::vector<float> h_nan((size_t) n_hits * M, nan_v);
+            CUDA_CHECK(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_slots, h_slots.data(), h_slots.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_y, h_nan.data(), h_nan.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+            ggml_cuda_moe_aif25_v3_quantize(wtype, d_x, act_rows, K, d_act, nullptr);
+            const bool ok = ggml_cuda_moe_aif25_v3_slot_mmv(
+                d_w, wtype, d_act, d_slots, nullptr, d_y, K, M, (int64_t) exp_b, n_hits, act_rows, nullptr);
+            CUDA_CHECK(cudaDeviceSynchronize());
+
+            std::vector<float> got(h_nan.size());
+            CUDA_CHECK(cudaMemcpy(got.data(), d_y, got.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            std::vector<float> ref(h_nan.size(), 0.0f);
+            std::vector<bool> z(n_hits, false);
+            for (int j = 0; j < n_hits; ++j) {
+                const int s = h_slots[j];
+                if (s < 0) { z[j] = true; }
+                else { ref_dot(s, h_x.data() + (size_t) (j % act_rows) * K, ref.data() + (size_t) j * M); }
+            }
+            CUDA_CHECK(cudaFree(d_x)); CUDA_CHECK(cudaFree(d_act)); CUDA_CHECK(cudaFree(d_slots)); CUDA_CHECK(cudaFree(d_y));
+            if (!ok || !check_routes(ref, got, z, M, n_hits, "slot-noactmap-72hits")) {
+                CUDA_CHECK(cudaFree(d_t1)); CUDA_CHECK(cudaFree(d_t2)); CUDA_CHECK(cudaFree(d_w));
+                return false;
+            }
+        }
+
+        CUDA_CHECK(cudaFree(d_t1));
+        CUDA_CHECK(cudaFree(d_t2));
+        CUDA_CHECK(cudaFree(d_w));
+    }
+    return true;
 #endif
 }
 
