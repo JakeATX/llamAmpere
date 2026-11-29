@@ -8061,6 +8061,14 @@ void llama_kv_cache_context::set_input_sj_kvarn_desc(ggml_tensor * dst, const ll
     kv->set_input_sj_kvarn_desc(dst, ubatch, sinfos[i_cur], tier);
 }
 
+bool llama_kv_cache_context::is_sj_kvarn_swa() const {
+    return kv->is_sj_kvarn_swa();
+}
+
+bool llama_kv_cache_context::sj_swa_plain_first_use(int which) const {
+    return kv->sj_swa_plain_first_use(which);
+}
+
 const llama_kv_cache * llama_kv_cache_context::get_sj_src() const {
     return kv->get_sj_src();
 }
