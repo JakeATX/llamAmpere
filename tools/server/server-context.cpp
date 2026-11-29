@@ -5054,6 +5054,18 @@ private:
         if (entry == nullptr) {
             return;
         }
+        if (checkpoint == nullptr && (params_base.sj_kvarn_bits_k > 0 || params_base.sj_kvarn_bits_v > 0)) {
+            // [W-REC-5 F2] SJ-KVaRN: a cut further below the entry's end than the staging ring reaches reopens only what
+            // the ring still holds, so the re-prefill would not be bit-identical to a cold one (identink KLD 0.001-0.005).
+            // Skip the share there (lossless; such a share would re-prefill most of the prompt anyway).
+            const size_t ring = std::max<size_t>(params_base.sj_kvarn_tail, params_base.sj_kvarn_tail_max);
+            const size_t n_ent = entry->prompt.tokens.size();
+            if (n_ent > depth && n_ent - depth > ring) {
+                SLT_INF(receiver, "prefix share skipped: SJ-KVaRN cut %zu tokens below the entry end (> ring %zu), not exact\n",
+                        n_ent - depth, ring);
+                return;
+            }
+        }
         const auto requested_lora = task.params.lora.empty() ? params_base.lora_adapters : construct_lora_list(task.params.lora);
         const auto & scales = entry->prompt.lora_scales;
         bool lora_ok = scales.size() == requested_lora.size();
