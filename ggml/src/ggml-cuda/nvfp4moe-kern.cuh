@@ -653,13 +653,19 @@ static __global__ void __launch_bounds__(256) k_nvfp4moe_dn1f(const nvfp4moe_par
 #define NVFP4MOE_H_PRE 0.0625f
 
 static __device__ __forceinline__ void nvfp4moe_fill_lut2(__half2 * lut2) {
+#if defined(FP16_AVAILABLE)
     const int b = threadIdx.x;  // 256 threads
     lut2[b] = __halves2half2(__int2half_rn(kvalues_mxfp4[b & 15]), __int2half_rn(kvalues_mxfp4[b >> 4]));
+#else
+    (void) lut2;
+    __trap();
+#endif
 }
 // one half-block (2 sub-blocks) against its 16 activation pairs xp[0..15] (sub-block s: pairs 8s .. 8s + 7)
 template <bool CK = false>
 static __device__ __forceinline__ float nvfp4moe_hb_doth(const uint4 c, const uint32_t sc, const __half2 * xp,
         const __half2 * lut2, const float * ue = nullptr) {
+#if defined(FP16_AVAILABLE)
     const uint32_t w[4] = { c.x, c.y, c.z, c.w };
     float sum = 0.0f;
 #pragma unroll
@@ -674,12 +680,18 @@ static __device__ __forceinline__ float nvfp4moe_hb_doth(const uint4 c, const ui
         sum = fmaf(d, f.x + f.y, sum);
     }
     return sum;
+#else
+    (void) c; (void) sc; (void) xp; (void) lut2; (void) ue;
+    __trap();
+    return 0.0f;
+#endif
 }
 
 // register decode variant: the int8 table gives (value + 128) bytes, paired with 0x64 into f16 1024 + 128 + value, minus 1152
 template <bool CK = false>
 static __device__ __forceinline__ float nvfp4moe_hb_dothr(const uint4 c, const uint32_t sc, const __half2 * xp,
         const float * ue = nullptr) {
+#if defined(FP16_AVAILABLE)
     const uint32_t t0 = 0x83828180, t1 = 0x8C888684, t2 = 0x7D7E7F80, t3 = 0x74787A7C; // kvalues_mxfp4 + 128
     const uint32_t C = 0x64646464;
     const __half2 off = __float2half2_rn(1152.0f);
@@ -708,6 +720,11 @@ static __device__ __forceinline__ float nvfp4moe_hb_dothr(const uint4 c, const u
         sum = fmaf(d, f.x + f.y, sum);
     }
     return sum;
+#else
+    (void) c; (void) sc; (void) xp; (void) ue;
+    __trap();
+    return 0.0f;
+#endif
 }
 #ifdef NVFP4MOE_H_LUT
 #define NVFP4MOE_HDOT(c, sc, xp) nvfp4moe_hb_doth<CK>(c, sc, xp, lut2, ue)
