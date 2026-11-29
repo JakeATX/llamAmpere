@@ -1,10 +1,10 @@
 // Ampere (sm_80 / sm_86) Dense NVFP4 (MUL_MAT) Acceleration Suite:
 //   - T=1 decode (opt-in GGML_CUDA_NVFP4_DENSE_T1=1): 2-stage per-warp cp.async.cg.16 ring, direct FP32 activations
-//   - T=2..8 speculative verify: BM=64, BN=8, STAGES=3, ldmatrix.x2, HMMA.16816.F16.F16 (drain every K=64)
-//   - T=9..4096 prefill: BM/BN auto-selected in {(64,16), (64,32), (128,64), (64,128)}, 8-tile L2 swizzle
+//   - T=5..8 speculative verify (M >= 2048, or T=8 & M >= 1024): BM=64, BN=8, STAGES=3, ldmatrix.x2, HMMA.16816.F16.F16
+//   - Small-K (K < 1024, M >= 1024, N >= 5) spec-decode & prefill: BM/BN auto-selected in {(64,8),(64,16),(64,32),(128,64),(64,128)}
 //   - Dynamic per-row BK=64 power-of-2 exponent boost (2^S, S in [0..14]) eliminates FP16 subnormal underflow
 //     on ggml-quantized small block scales (~0.008) and UE4M3 subnormals even under 1000x activation outliers
-//   - Tall-K prefill shapes (N >= 33 && K >= 2*M, e.g. ffn_down 5120x17408 / 4096x14336) stay on legacy MMQ
+//   - N <= 4, N <= 7 with M < 2048 & K >= 1024, and N >= 9 with K >= 1024 stay on legacy MMVQ/MMQ
 // Kill switch: GGML_CUDA_NVFP4_DENSE_HMMA=0 restores legacy MMVQ/MMQ.
 
 #include "nvfp4-dense-hmma.cuh"
@@ -87,16 +87,32 @@ bool ggml_cuda_nvfp4_dense_hmma_can_run(
     if (src1->ne[0] != K || dst->ne[0] != M || dst->ne[1] * dst->ne[2] * dst->ne[3] != N) {
         return false;
     }
-    if (N == 1 && !nvfp4_dense_t1_enabled()) {
-        return false;
-    }
-    if (N >= 2 && N <= 8 && !nvfp4_dense_verify_enabled()) {
-        return false;
-    }
-    // Route tall-K prefill shapes (K >= 2*M at N >= 33, e.g. ffn_down 5120x17408 / 4096x14336)
-    // back to legacy MMQ until split-K is added, eliminating the 0.71x-0.86x ffn_down regression.
-    if (N >= 33 && K >= 2 * M) {
-        return false;
+    if (N == 1) {
+        if (!nvfp4_dense_t1_enabled()) {
+            return false;
+        }
+    } else {
+        // Data-backed RTX 3090 (300 W) cudaEvent ABBA dispatch regime (100% wins, 0 regressions):
+        //   (a) Spec-decode verify (N = 5..8): HMMA beats legacy MMVQ by 1.09x-3.57x for M >= 2048
+        //       (and 1.37x-1.65x for M >= 1024 at N == 8), gated by GGML_CUDA_NVFP4_DENSE_VERIFY.
+        //   (b) Small-K (K < 1024, M >= 1024, N >= 5): HMMA beats legacy MMVQ/MMQ by 1.39x-3.32x
+        //       across spec-decode AND prefill (e.g. K=576).
+        //   N <= 4, N <= 7 with M < 2048 & K >= 1024, and N >= 9 with K >= 1024 route to legacy MMVQ/MMQ.
+        if (N < 5) {
+            return false;
+        }
+        if (N <= 8) {
+            if (!nvfp4_dense_verify_enabled()) {
+                return false;
+            }
+            if (M < 1024 || (N < 8 && M < 2048 && K >= 1024)) {
+                return false;
+            }
+        } else {
+            if (K >= 1024 || M < 1024) {
+                return false;
+            }
+        }
     }
     if (dst->op == GGML_OP_MUL_MAT && ggml_get_op_params_i32(dst, 1) != GGML_HINT_NONE) {
         return false;

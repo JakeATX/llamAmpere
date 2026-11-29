@@ -22264,12 +22264,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_w4a4(GGML_TYPE_NVFP4, GGML_TYPE_F32, 32,  1, 256));
     test_cases.emplace_back(new test_mul_mat_w4a4(GGML_TYPE_NVFP4, GGML_TYPE_F32, 32, 32, 256));
     // Dense NVFP4 (Ampere HMMA + T=1 ring): explicit bs={1,1}, nr={1,1} (src0->ne[2]==1 -> reaches HMMA!),
-    // plus one 3D-src1 case nr={4,1} (N = 2 * 4 = 8) to exercise N = ne[1]*ne[2]*ne[3].
-    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32,  137,  1,  576, {1, 1}, {1, 1}));
-    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32,  137,  5,  576, {1, 1}, {1, 1}));
-    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32,  137,  8,  576, {1, 1}, {1, 1}));
-    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32,  137, 64,  576, {1, 1}, {1, 1}));
-    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32,  137,  2,  576, {1, 1}, {4, 1}));
+    // plus one 3D-src1 case nr={4,1} (N = 2 * 4 = 8) at M=1027 (non-16-multiple M-tail, >= 1024).
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32, 1027,  1,  576, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32, 1027,  5,  576, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32, 1027,  8,  576, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32, 1027, 64,  576, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32, 1027,  2,  576, {1, 1}, {4, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32, 4096,  1, 4096, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32, 4096,  5, 4096, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32, 4096,  8, 4096, {1, 1}, {1, 1}));
@@ -30568,21 +30568,22 @@ static int run_nvfp4_dense_hmma_check() {
 
     std::vector<dense_shape> shapes = {
         { "edge_m1_k64",       1,    64, { 1, 3, 17 },                              false, false, 1.00f,    0.0f, false, true  },
-        // Non-16-multiple M-tail that stays on HMMA across ALL tile configs (BN=8/16/32/64/128; K=256 < 2*137)
-        { "edge_m137_k256",  137,   256, { 1, 5, 8, 16, 32, 40, 64, 130 },          false, false, 1.00f,    0.0f, false, true  },
-        { "edge_m137_k576",  137,   576, { 1, 5, 8, 64, 130 },                      false, false, 1.00f,    0.0f, false, true  },
-        // BM=128 M-tail (M > 6144, non-128-multiple) for BN=64 config
-        { "edge_m6150_k4k", 6150,  4096, { 40, 64 },                                false, false, 0.05f,    0.0f, false, true  },
-        // K=6144 (v[5] in k_nvfp4_x_to_f16_1pass); M=3200 ensures K < 2*M so both N=8 and N=64 hit HMMA
-        { "edge_m3200_k6k", 3200,  6144, { 8, 64 },                                 false, false, 0.05f,    0.0f, false, true  },
-        { "edge_scale_4k",  4096,  4096, { 1, 5, 64, 512 },                         true,  false, 1.00f,    0.0f, false, true  },
-        // M1 stress tests on HMMA across ALL BN regimes (K=1024 < 2*1024 -> stays on HMMA even for N>=33!):
-        //   - ggml_out1k_1k: small weights (d~0.008) + 1000x outlier on zero-weight channel
-        //   - subn_out1k_1k: UE4M3 subnormal scales (d=1..7) + 1000x outlier on zero-weight channel
-        //   - ggml_nzout_1k: small weights + 1000x outlier on NONZERO-weight channel (large-term accum check)
-        { "ggml_out1k_1k",  1024,  1024, { 1, 5, 8, 16, 32, 64, 130, 512 },         false, false, 0.02f, 1000.0f, false, true  },
-        { "subn_out1k_1k",  1024,  1024, { 1, 5, 8, 16, 32, 64, 130, 512 },         false, false, 0.02f, 1000.0f, true,  true  },
-        { "ggml_nzout_1k",  1024,  1024, { 1, 5, 8, 16, 32, 64, 130, 512 },         false, false, 0.02f, 1000.0f, false, false },
+        // Non-16-multiple M-tail (M>=1024, K<1024) hitting ALL 5 BN tile configs (BN=8/16/32/64/128) naturally
+        { "edge_m1027_k576",1027,   576, { 1, 5, 8, 16, 32, 40, 64, 130 },          false, false, 1.00f,    0.0f, false, true  },
+        // BM=128 M-tail (M > 6144, non-128-multiple, K<1024) for BN=64 config
+        { "edge_m6150_k576",6150,   576, { 40, 64 },                                false, false, 0.05f,    0.0f, false, true  },
+        // K=6144 (v[5] in k_nvfp4_x_to_f16_1pass) at N=5, 8 (hits HMMA spec-decode verify)
+        { "edge_m3200_k6k", 3200,  6144, { 5, 8 },                                  false, false, 0.05f,    0.0f, false, true  },
+        { "edge_scale_4k",  4096,  4096, { 1, 5, 8, 64 },                           true,  false, 1.00f,    0.0f, false, true  },
+        // M1 stress tests hitting HMMA across ALL 5 BN regimes (K=576 < 1024, M=1024 >= 1024):
+        //   - ggml_out1k_576: small weights (d~0.008) + 1000x outlier on zero-weight channel
+        //   - subn_out1k_576: UE4M3 subnormal scales (d=1..7) + 1000x outlier on zero-weight channel
+        //   - ggml_nzout_576: small weights + 1000x outlier on NONZERO-weight channel (large-term accum check)
+        //   - ggml_out2k_1k:  K=1024 small weights + 1000x outlier at N=5, 8
+        { "ggml_out1k_576", 1024,   576, { 1, 5, 8, 16, 32, 64, 130, 512 },         false, false, 0.02f, 1000.0f, false, true  },
+        { "subn_out1k_576", 1024,   576, { 1, 5, 8, 16, 32, 64, 130, 512 },         false, false, 0.02f, 1000.0f, true,  true  },
+        { "ggml_nzout_576", 1024,   576, { 1, 5, 8, 16, 32, 64, 130, 512 },         false, false, 0.02f, 1000.0f, false, false },
+        { "ggml_out2k_1k",  2048,  1024, { 1, 5, 8 },                               false, false, 0.02f, 1000.0f, false, true  },
         // M4 small-M attn_k/v + MJ3 T=16/24/32 4-user verify coverage
         { "attn_1024x4096", 1024,  4096, { 1, 2, 4, 5, 8, 16, 24, 32, 64, 512 },    false, true,  0.05f,    0.0f, false, true  },
         { "attn_1024x5120", 1024,  5120, { 1, 2, 4, 5, 8, 16, 24, 32, 64, 512 },    false, true,  0.05f,    0.0f, false, true  },
@@ -30769,8 +30770,8 @@ static int run_nvfp4_dense_hmma_check() {
             const double rel_l2 = (sum_sq_ref > 0.0) ? sqrt(sum_sq_err / sum_sq_ref) : sqrt(sum_sq_err);
             const bool hmma_active = dense_on && (
                 (N == 1 && t1_on) ||
-                (N >= 2 && N <= 8 && verify_on) ||
-                (N >= 9 && !(N >= 33 && K >= 2 * M)));
+                (N >= 5 && N <= 8 && verify_on && M >= 1024 && !(N < 8 && M < 2048 && K >= 1024)) ||
+                (N >= 9 && K < 1024 && M >= 1024));
             const double tol = (dense_on && N == 1 && t1_on) ? 1e-4
                              : hmma_active                   ? 3e-3
                              : (sh.outlier_mult > 0.0f)      ? 0.25
