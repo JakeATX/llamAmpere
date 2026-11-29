@@ -434,7 +434,8 @@ bool ggml_cuda_nk_q6k_head_mul_mat(
             !nk_q6k_head_device_ok(ctx)) {
         return false;
     }
-    if (!src0 || !src1 || !dst || src0->type != GGML_TYPE_Q6_K || !src0->buffer ||
+    if (!src0 || !src1 || !dst || !src0->data || !src1->data || !dst->data ||
+            src0->type != GGML_TYPE_Q6_K || !src0->buffer ||
             ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
         return false;
     }
@@ -447,7 +448,7 @@ bool ggml_cuda_nk_q6k_head_mul_mat(
             ne10 / QK_K > INT_MAX / 256) {
         return false;
     }
-    if (src0->nb[0] != sizeof(block_q6_K) || src0->ne[1] < min_rows || src0->ne[1] > INT_MAX ||
+    if (src0->nb[0] != sizeof(block_q6_K) || src0->ne[1] <= 0 || src0->ne[1] < min_rows || src0->ne[1] > INT_MAX ||
             src0->ne[2] != 1 || src0->ne[3] != 1 ||
             src0->nb[1] != (size_t) (ne10 / QK_K) * sizeof(block_q6_K) ||
             (uintptr_t) src0->data % 16 != 0) {
