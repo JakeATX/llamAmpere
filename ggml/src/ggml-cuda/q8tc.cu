@@ -104,6 +104,12 @@ static void q8tc_launch(const q8a16_args & a, int T, int nb, cudaStream_t st) {
 
 int ggml_cuda_q8tc_prep(ggml_backend_cuda_context & ctx, q8a16_args & a, int T, int nb, const ggml_tensor * w, bool group) {
     const int mode = q8tc_tensor_mode(ggml_cuda_q8tc_mode(), w, group);
+    if (mode != 2 && ggml_cuda_q8tc_ia()) {
+        static std::atomic<bool> warned_ia{false};
+        if (!warned_ia.exchange(true, std::memory_order_relaxed)) {
+            GGML_LOG_WARN("[Q8TC] GGML_CUDA_Q8TC_IA=1 requires GGML_CUDA_Q8TC=2 (got %d); IA inactive\n", mode);
+        }
+    }
     if (mode == 0 || T < ggml_cuda_q8tc_min_t() || T > 8 || nb < 8 || nb % 8 != 0 || a.ids != nullptr || a.n < 1 ||
             !ampere_mma_available(ggml_cuda_info().devices[ctx.device].cc)) { // compiled sm_80+ code, not only the card
         return 0;
@@ -119,6 +125,11 @@ int ggml_cuda_q8tc_prep(ggml_backend_cuda_context & ctx, q8a16_args & a, int T, 
     for (int k = 0; k < a.n; ++k) {
         blk += (uint32_t) ((a.nrows[k] + 15) / 16);
         a.blk_end[k] = blk;
+    }
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true, std::memory_order_relaxed)) {
+        GGML_LOG_INFO("[Q8TC] engaged (mode=%d, ia=%d, min_t=%d, T=%d, nb=%d)\n",
+                mode, (mode == 2 && ggml_cuda_q8tc_ia()) ? 1 : 0, ggml_cuda_q8tc_min_t(), T, nb);
     }
     return mode;
 }
