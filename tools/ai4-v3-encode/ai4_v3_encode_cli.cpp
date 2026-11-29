@@ -168,7 +168,7 @@ int main(int argc, char ** argv) {
             W[i] = (((float) (x & 0xFFFFu) / 32768.0f) - 1.0f) * 0.08f;
         }
         const ggml_type fmts[] = {
-            GGML_TYPE_AIF25_V3, GGML_TYPE_AIF25_V3_128, GGML_TYPE_AIT4_U2, GGML_TYPE_AIT5_U, GGML_TYPE_AI65NL,
+            GGML_TYPE_AIF25_V3, GGML_TYPE_AIF25_V3_128, GGML_TYPE_AIT4_U, GGML_TYPE_AIT4_U2, GGML_TYPE_AIT4_U2_512, GGML_TYPE_AIT5_U, GGML_TYPE_AI65NL,
         };
         int failures = 0;
         for (ggml_type t : fmts) {
@@ -201,7 +201,7 @@ int main(int argc, char ** argv) {
                 std::vector<ggml_type> types;
             };
             const std::vector<parity_suite> suites = {
-                { 1280, 640, { GGML_TYPE_AIT2_U2, GGML_TYPE_AIT3_U2, GGML_TYPE_AIT4_U2, GGML_TYPE_AIT3_U, GGML_TYPE_AIT5_U, GGML_TYPE_AI65NL, GGML_TYPE_AIF25_V3_128 } },
+                { 1280, 640, { GGML_TYPE_AIT2_U2, GGML_TYPE_AIT3_U2, GGML_TYPE_AIT4_U2, GGML_TYPE_AIT3_U, GGML_TYPE_AIT4_U, GGML_TYPE_AIT5_U, GGML_TYPE_AI65NL, GGML_TYPE_AIF25_V3_128 } },
                 { 1024, 512, { GGML_TYPE_AIT2_U2_512, GGML_TYPE_AIT3_U2_512, GGML_TYPE_AIT4_U2_512, GGML_TYPE_AIF25_V3 } },
             };
             for (const auto & su : suites) {
