@@ -28,6 +28,9 @@
 #include "../ggml/src/ggml-ai4.h"
 #include "../ggml/src/ggml-ait.h"
 #include "../src/llama-lsa-gather.h"
+#if defined(__linux__)
+#include <dlfcn.h>
+#endif
 
 #include <algorithm>
 #include <numeric>
@@ -22267,6 +22270,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_w4a8(GGML_TYPE_NVFP4, GGML_TYPE_F32, 64, 16, 512));
     test_cases.emplace_back(new test_mul_mat_w4a4(GGML_TYPE_NVFP4, GGML_TYPE_F32, 32,  1, 256));
     test_cases.emplace_back(new test_mul_mat_w4a4(GGML_TYPE_NVFP4, GGML_TYPE_F32, 32, 32, 256));
+    // Dense NVFP4 (Ampere HMMA + T=1 ring): explicit bs={1,1}, nr={1,1} (src0->ne[2]==1 -> reaches HMMA!),
+    // plus one 3D-src1 case nr={4,1} (N = 2 * 4 = 8) at M=1027 (non-16-multiple M-tail, >= 1024).
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32, 1027,  1,  576, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32, 1027,  5,  576, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32, 1027,  8,  576, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32, 1027, 64,  576, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32, 1027,  2,  576, {1, 1}, {4, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32, 4096,  1, 4096, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32, 4096,  5, 4096, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32, 4096,  8, 4096, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32, 4096, 64, 4096, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32, 5120,  5, 5120, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat_id_w4a8(GGML_TYPE_NVFP4, GGML_TYPE_F32, 8, 2, false, 32, 32, 256));
     test_cases.emplace_back(new test_mul_mat_id_w4a8(GGML_TYPE_NVFP4, GGML_TYPE_F32, 4, 2, true,  64, 16, 256));
     test_cases.emplace_back(new test_mul_mat_id_w4a4(GGML_TYPE_NVFP4, GGML_TYPE_F32, 8, 2, false, 32, 32, 256));
@@ -30605,6 +30620,332 @@ static int run_nvfp4_pf_fast_check(const bool test_bm128w = false) {
     return fails ? 1 : 0;
 }
 
+// GGML_TEST_NVFP4_DENSE_HMMA=1: accuracy + latency/bandwidth/TFLOPS benchmark for dense NVFP4 MUL_MAT
+// across 9 real Llama/Qwen/Gemma shapes + edge cases (non-16-multiple M, K=576, fused scalar scale).
+// Run once default ON and once with GGML_CUDA_NVFP4_DENSE_HMMA=0 to measure ON vs legacy MMVQ/MMQ.
+static int run_nvfp4_dense_hmma_check() {
+    ggml_backend_load_all();
+    ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+    if (!dev) {
+        fprintf(stderr, "nvfp4_dense_hmma: no GPU backend\n");
+        return 1;
+    }
+    ggml_backend_t be = ggml_backend_dev_init(dev, nullptr);
+    if (!be) {
+        fprintf(stderr, "nvfp4_dense_hmma: failed to init GPU backend\n");
+        return 1;
+    }
+
+    const char * env_on = getenv("GGML_CUDA_NVFP4_DENSE_HMMA");
+    const bool dense_on = !env_on || !*env_on || atoi(env_on) != 0;
+    const char * env_t1 = getenv("GGML_CUDA_NVFP4_DENSE_T1");
+    const bool t1_on    = env_t1 && *env_t1 && atoi(env_t1) != 0;
+    const char * env_vf = getenv("GGML_CUDA_NVFP4_DENSE_VERIFY");
+    const bool verify_on = !env_vf || !*env_vf || atoi(env_vf) != 0;
+    const bool quick    = getenv("GGML_TEST_NVFP4_DENSE_QUICK") != nullptr &&
+                          atoi(getenv("GGML_TEST_NVFP4_DENSE_QUICK")) != 0;
+    const bool bench_only = getenv("GGML_TEST_NVFP4_DENSE_BENCH_ONLY") != nullptr &&
+                            atoi(getenv("GGML_TEST_NVFP4_DENSE_BENCH_ONLY")) != 0;
+
+    using ev_start_fn = void * (*)(ggml_backend_t);
+    using ev_stop_fn  = double (*)(ggml_backend_t, void *);
+    ev_start_fn ev_start = nullptr;
+    ev_stop_fn  ev_stop  = nullptr;
+#if defined(__linux__)
+    ev_start = reinterpret_cast<ev_start_fn>(dlsym(RTLD_DEFAULT, "ggml_cuda_nvfp4_event_start"));
+    ev_stop  = reinterpret_cast<ev_stop_fn>(dlsym(RTLD_DEFAULT,  "ggml_cuda_nvfp4_event_stop_us"));
+#endif
+    const bool use_cuda_events = (ev_start != nullptr && ev_stop != nullptr);
+
+    struct dense_shape {
+        const char * name;
+        int64_t M;
+        int64_t K;
+        std::vector<int64_t> Ns;
+        bool with_scale;
+        bool bench;
+        float w_scale;
+        float outlier_mult;
+        bool force_subnorm_d;
+        bool zero_outlier_w;
+    };
+
+    std::vector<dense_shape> shapes = {
+        { "edge_m1_k64",       1,    64, { 1, 3, 17 },                              false, false, 1.00f,    0.0f, false, true  },
+        // Non-16-multiple M-tail (M>=1024, K<1024) hitting ALL 5 BN tile configs (BN=8/16/32/64/128) naturally (bench=true -> m2)
+        { "edge_m1027_k576",1027,   576, { 1, 5, 8, 16, 32, 40, 64, 130 },          false, true,  1.00f,    0.0f, false, true  },
+        // BM=128 M-tail (M > 6144, non-128-multiple, K<1024) for BN=64 config
+        { "edge_m6150_k576",6150,   576, { 40, 64 },                                false, false, 0.05f,    0.0f, false, true  },
+        // K=6144 (v[5] in k_nvfp4_x_to_f16_1pass) at N=5, 8 (hits HMMA spec-decode verify)
+        { "edge_m3200_k6k", 3200,  6144, { 5, 8 },                                  false, false, 0.05f,    0.0f, false, true  },
+        { "edge_scale_4k",  4096,  4096, { 1, 5, 8, 64 },                           true,  false, 1.00f,    0.0f, false, true  },
+        // M1 stress tests hitting HMMA across ALL 5 BN regimes (K=576 < 1024, M=1024 >= 1024):
+        //   - ggml_out1k_576: small weights (d~0.008) + 1000x outlier on zero-weight channel
+        //   - subn_out1k_576: UE4M3 subnormal scales (d=1..7) + 1000x outlier on zero-weight channel
+        //   - ggml_nzout_576: small weights + 1000x outlier on NONZERO-weight channel (large-term accum check)
+        //   - ggml_out2k_1k:  K=1024 small weights + 1000x outlier at N=5, 8
+        { "ggml_out1k_576", 1024,   576, { 1, 5, 8, 16, 32, 40, 64, 130, 512 },     false, false, 0.02f, 1000.0f, false, true  },
+        { "subn_out1k_576", 1024,   576, { 1, 5, 8, 16, 32, 40, 64, 130, 512 },     false, false, 0.02f, 1000.0f, true,  true  },
+        { "ggml_nzout_576", 1024,   576, { 1, 5, 8, 16, 32, 40, 64, 130, 512 },     false, false, 0.02f, 1000.0f, false, false },
+        { "ggml_out2k_1k",  2048,  1024, { 1, 5, 8 },                               false, false, 0.02f, 1000.0f, false, true  },
+        // M4 small-M attn_k/v + M3 kv_2048 boundary (T=5,6,7,8) + MJ3 T=16/24/32 4-user verify coverage
+        { "attn_1024x4096", 1024,  4096, { 1, 2, 4, 5, 8, 16, 24, 32, 64, 512 },    false, true,  0.05f,    0.0f, false, true  },
+        { "attn_1024x5120", 1024,  5120, { 1, 2, 3, 4, 5, 8, 16, 24, 32, 64, 512 }, false, true,  0.05f,    0.0f, false, true  },
+        { "kv_2048x5120",   2048,  5120, { 1, 5, 6, 7, 8 },                         false, true,  0.05f,    0.0f, false, true  },
+        { "k576_2304x576",  2304,   576, { 1, 5, 8, 16, 32, 64, 512, 1024 },        false, true,  0.05f,    0.0f, false, true  },
+        { "l8b_4096x4096",  4096,  4096, { 1, 5, 8, 16, 24, 32, 64, 512, 1024 },    false, true,  0.05f,    0.0f, false, true  },
+        { "q27_5120x5120",  5120,  5120, { 1, 3, 4, 5, 8, 16, 24, 32, 64, 512, 1024 }, false, true, 0.05f,  0.0f, false, true  },
+        { "l70_8192x8192",  8192,  8192, { 1, 5, 8, 16, 24, 32, 64, 512, 1024 },    false, true,  0.05f,    0.0f, false, true  },
+        { "l8b_14336x4096",14336,  4096, { 1, 5, 8, 16, 24, 32, 64, 512, 1024 },    false, true,  0.05f,    0.0f, false, true  },
+        { "l8b_4096x14336", 4096, 14336, { 1, 5, 8, 16, 24, 32, 64, 512, 1024 },    false, true,  0.05f,    0.0f, false, true  },
+        { "q27_17408x5120",17408,  5120, { 1, 5, 8, 16, 24, 32, 64, 512, 1024 },    false, true,  0.05f,    0.0f, false, true  },
+        { "q27_5120x17408", 5120, 17408, { 1, 5, 8, 16, 24, 32, 64, 512, 1024 },    false, true,  0.05f,    0.0f, false, true  },
+        { "lmh_262144x5120",262144,5120, { 1, 5, 8, 64, 512 },                      false, true,  0.05f,    0.0f, false, true  },
+    };
+    if (bench_only) {
+        shapes.erase(std::remove_if(shapes.begin(), shapes.end(),
+            [](const dense_shape & s) { return !s.bench; }), shapes.end());
+    }
+    if (quick) {
+        for (auto & s : shapes) {
+            if (s.Ns.size() > 4) {
+                s.Ns = { 1, 5, 8, 64 };
+            }
+        }
+    }
+
+    const auto * tt = ggml_get_type_traits(GGML_TYPE_NVFP4);
+    const size_t blk_sz = ggml_type_size(GGML_TYPE_NVFP4);
+    const int64_t qk = ggml_blck_size(GGML_TYPE_NVFP4);
+
+    printf("nvfp4_dense_hmma mode=%s (GGML_CUDA_NVFP4_DENSE_HMMA=%d T1=%d timing=%s)\n",
+            dense_on ? "ON" : "OFF_LEGACY", dense_on ? 1 : 0, t1_on ? 1 : 0,
+            use_cuda_events ? "cudaEvent" : "batched_clock");
+    printf("%-16s %7s %6s %5s %3s | %10s %10s | %9s %8s %7s | %s\n",
+            "shape", "M", "K", "T", "sc", "rel_l2", "col_maxL2", "med_us", "GB/s", "TFLOPS", "status");
+
+    int total = 0;
+    int passed = 0;
+    int fails = 0;
+
+    std::mt19937 rng(20261128u);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+
+    for (const auto & sh : shapes) {
+        const int64_t M = sh.M;
+        const int64_t K = sh.K;
+        const int64_t row_bytes = (K / qk) * (int64_t) blk_sz;
+        std::vector<uint8_t> h_w((size_t) M * (size_t) row_bytes);
+
+        // Fill quantized NVFP4 weights deterministically with realistic per-shape scale (including ggml ~0.02 & UE4M3 subnormals)
+        {
+            const int64_t base_rows = std::min<int64_t>(M, 512);
+            std::vector<float> tmp_f32((size_t) K);
+            for (int64_t r = 0; r < base_rows; ++r) {
+                const float row_scale = sh.w_scale * (0.25f + 0.75f * (float) ((r * 37) % 100) / 100.0f);
+                for (int64_t k = 0; k < K; ++k) {
+                    tmp_f32[(size_t) k] = dist(rng) * row_scale;
+                }
+                if (sh.outlier_mult > 0.0f && sh.zero_outlier_w) {
+                    if (K > 17)   { tmp_f32[17]   = 0.0f; }
+                    if (K > 529)  { tmp_f32[529]  = 0.0f; }
+                }
+                uint8_t * dst_row = h_w.data() + (size_t) r * (size_t) row_bytes;
+                tt->from_float_ref(tmp_f32.data(), dst_row, K);
+                if (sh.force_subnorm_d) {
+                    const int64_t nb = K / qk;
+                    for (int64_t b = 0; b < nb; ++b) {
+                        uint8_t * bp = dst_row + (size_t) b * blk_sz;
+                        for (int sb = 0; sb < 4; ++sb) {
+                            bp[sb] = (uint8_t) (1 + ((r + b + sb) % 7)); // UE4M3 subnormals 1..7
+                        }
+                    }
+                }
+            }
+            for (int64_t r = base_rows; r < M; ++r) {
+                const int64_t src_r = r % base_rows;
+                memcpy(h_w.data() + (size_t) r * (size_t) row_bytes,
+                       h_w.data() + (size_t) src_r * (size_t) row_bytes,
+                       (size_t) row_bytes);
+            }
+        }
+
+        // Select deterministic rows for exact FP32 reference check (100% if small, else first 64 + mid 64 + last 128 including M-1)
+        std::vector<int64_t> check_rows;
+        if (M <= 256) {
+            check_rows.reserve((size_t) M);
+            for (int64_t r = 0; r < M; ++r) { check_rows.push_back(r); }
+        } else {
+            for (int64_t r = 0; r < 64; ++r) { check_rows.push_back(r); }
+            const int64_t mid = M / 2;
+            for (int64_t r = mid - 32; r < mid + 32; ++r) { check_rows.push_back(r); }
+            for (int64_t r = M - 128; r < M; ++r) { check_rows.push_back(r); }
+        }
+        std::vector<float> ref_w_f32(check_rows.size() * (size_t) K);
+        for (size_t ri = 0; ri < check_rows.size(); ++ri) {
+            const int64_t r = check_rows[ri];
+            tt->to_float(h_w.data() + (size_t) r * (size_t) row_bytes,
+                         ref_w_f32.data() + ri * (size_t) K, K);
+        }
+
+        const float scale_val = sh.with_scale ? 1.375f : 1.0f;
+
+        for (const int64_t N : sh.Ns) {
+            ++total;
+            ggml_init_params ip = { 32 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+            ggml_context * ctx = ggml_init(ip);
+            ggml_tensor * t_w = ggml_new_tensor_2d(ctx, GGML_TYPE_NVFP4, K, M);
+            ggml_tensor * t_x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,   K, N);
+            ggml_tensor * t_mm = ggml_mul_mat(ctx, t_w, t_x);
+            ggml_tensor * t_sc = nullptr;
+            ggml_tensor * t_out = t_mm;
+            if (sh.with_scale) {
+                t_sc  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+                t_out = ggml_mul(ctx, t_mm, t_sc);
+            }
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, t_out);
+
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+            if (!buf) {
+                fprintf(stderr, "nvfp4_dense_hmma: alloc failed for %s T=%lld\n", sh.name, (long long) N);
+                ggml_free(ctx);
+                ++fails;
+                continue;
+            }
+
+            std::vector<float> h_x((size_t) N * (size_t) K);
+            for (int64_t c = 0; c < N; ++c) {
+                const float col_amp = (c % 5 == 0) ? 4.0f : ((c % 5 == 1) ? 0.15f : 1.0f);
+                for (int64_t k = 0; k < K; ++k) {
+                    h_x[(size_t) c * (size_t) K + (size_t) k] = dist(rng) * col_amp;
+                }
+                if (sh.outlier_mult > 0.0f) {
+                    if (K > 17)   { h_x[(size_t) c * (size_t) K + 17]   =  sh.outlier_mult; }
+                    if (K > 529)  { h_x[(size_t) c * (size_t) K + 529]  = -sh.outlier_mult * 0.7f; }
+                }
+            }
+
+            std::vector<float> h_y((size_t) N * (size_t) M, std::numeric_limits<float>::quiet_NaN());
+            ggml_backend_tensor_set(t_w, h_w.data(), 0, h_w.size());
+            ggml_backend_tensor_set(t_x, h_x.data(), 0, h_x.size() * sizeof(float));
+            ggml_backend_tensor_set(t_out, h_y.data(), 0, h_y.size() * sizeof(float));
+            if (t_sc) {
+                ggml_backend_tensor_set(t_sc, &scale_val, 0, sizeof(float));
+            }
+
+            // Accuracy run
+            ggml_backend_graph_compute(be, gf);
+            ggml_backend_synchronize(be);
+
+            ggml_backend_tensor_get(t_out, h_y.data(), 0, h_y.size() * sizeof(float));
+
+            bool all_finite = true;
+            for (float v : h_y) {
+                if (!std::isfinite(v)) {
+                    all_finite = false;
+                    break;
+                }
+            }
+
+            double sum_sq_err = 0.0;
+            double sum_sq_ref = 0.0;
+            double col_max_l2 = 0.0;
+            for (int64_t c = 0; c < N; ++c) {
+                const float * xc = h_x.data() + (size_t) c * (size_t) K;
+                const float * yc = h_y.data() + (size_t) c * (size_t) M;
+                double c_err2 = 0.0, c_ref2 = 0.0;
+                for (size_t ri = 0; ri < check_rows.size(); ++ri) {
+                    const float * wr = ref_w_f32.data() + ri * (size_t) K;
+                    double acc = 0.0;
+                    for (int64_t k = 0; k < K; ++k) {
+                        acc += (double) wr[k] * (double) xc[k];
+                    }
+                    const double ref = acc * (double) scale_val;
+                    const double got = (double) yc[check_rows[ri]];
+                    const double err = fabs(got - ref);
+                    c_err2 += err * err;
+                    c_ref2 += ref * ref;
+                }
+                sum_sq_err += c_err2;
+                sum_sq_ref += c_ref2;
+                const double col_l2 = (c_ref2 > 0.0) ? sqrt(c_err2 / c_ref2) : sqrt(c_err2);
+                if (col_l2 > col_max_l2) { col_max_l2 = col_l2; }
+            }
+            const double rel_l2 = (sum_sq_ref > 0.0) ? sqrt(sum_sq_err / sum_sq_ref) : sqrt(sum_sq_err);
+            const bool hmma_active = dense_on && (
+                (N == 1 && t1_on) ||
+                (N >= 5 && K < 1024 && M >= 1024 && (N > 8 || verify_on)));
+            const double legacy_out_tol = 1.35 * sqrt(64.0 / (double) K); // Q8_1 block-32 wipes 62/K terms (~0.45 at K=576, ~0.34 at K=1024)
+            const double tol = (dense_on && N == 1 && t1_on) ? 1e-4
+                             : hmma_active                   ? 3e-3
+                             : (sh.outlier_mult > 0.0f)      ? legacy_out_tol
+                                                             : 5e-2;
+            const bool col_ok   = (check_rows.size() < 64) || (col_max_l2 <= tol * 1.5);
+            const bool ok       = all_finite && (rel_l2 <= tol) && col_ok;
+
+            // GPU-side cudaEvent batched timing across >= 100 back-to-back async launches (eliminates ~9 us host sync floor)
+            double med_us = 0.0;
+            double gbps   = 0.0;
+            double tflops = 0.0;
+            if (sh.bench) {
+                const int64_t ops_est = M * K * N;
+                const int n_warm  = 10;
+                const int n_batch = (ops_est <= 20000000000LL) ? 100
+                                  : (ops_est <= 100000000000LL) ? 30 : 10;
+                const int n_trials = 5;
+                for (int it = 0; it < n_warm; ++it) {
+                    ggml_backend_graph_compute_async(be, gf);
+                }
+                ggml_backend_synchronize(be);
+                std::vector<double> us_list;
+                us_list.reserve((size_t) n_trials);
+                for (int tr = 0; tr < n_trials; ++tr) {
+                    double batch_us = -1.0;
+                    if (use_cuda_events) {
+                        void * ev = ev_start(be);
+                        for (int b = 0; b < n_batch; ++b) {
+                            ggml_backend_graph_compute_async(be, gf);
+                        }
+                        batch_us = ev_stop(be, ev);
+                    }
+                    if (batch_us <= 0.0) {
+                        const auto t0 = std::chrono::steady_clock::now();
+                        for (int b = 0; b < n_batch; ++b) {
+                            ggml_backend_graph_compute_async(be, gf);
+                        }
+                        ggml_backend_synchronize(be);
+                        const auto t1 = std::chrono::steady_clock::now();
+                        batch_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
+                    }
+                    us_list.push_back(batch_us / (double) n_batch);
+                }
+                std::sort(us_list.begin(), us_list.end());
+                med_us = us_list[us_list.size() / 2];
+                const double bytes = (double) M * (double) row_bytes
+                                   + (double) N * (double) K * 4.0
+                                   + (double) N * (double) M * 4.0;
+                const double flops = 2.0 * (double) M * (double) N * (double) K;
+                gbps   = (med_us > 0.0) ? (bytes / (med_us * 1e3)) : 0.0;
+                tflops = (med_us > 0.0) ? (flops / (med_us * 1e6)) : 0.0;
+            }
+
+            printf("%-16s %7lld %6lld %5lld %3s | %10.3e %10.3e | %9.1f %8.1f %7.2f | %s\n",
+                    sh.name, (long long) M, (long long) K, (long long) N, sh.with_scale ? "yes" : "no",
+                    rel_l2, col_max_l2, med_us, gbps, tflops, ok ? "PASS" : "FAIL");
+            fflush(stdout);
+
+            if (ok) { ++passed; } else { ++fails; }
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx);
+        }
+    }
+
+    ggml_backend_free(be);
+    printf("nvfp4_dense_hmma summary: %d/%d PASS (%d fails)\n", passed, total, fails);
+    return fails ? 1 : 0;
+}
+
 int main(int argc, char ** argv) {
     // the expert-bank MUL_MAT_ID cases pass skipped (-1 / out-of-stack) ids without loading a bank model; the CUDA
     // backend zeroes their outputs only when told to (or when a hot-bank model is loaded)
@@ -30647,6 +30988,11 @@ int main(int argc, char ** argv) {
     if (const char * nb = getenv("GGML_TEST_NVFP4_PF_BM128W")) {
         if (atoi(nb) != 0) {
             return run_nvfp4_pf_fast_check(true);
+        }
+    }
+    if (const char * nd = getenv("GGML_TEST_NVFP4_DENSE_HMMA")) {
+        if (atoi(nd) != 0) {
+            return run_nvfp4_dense_hmma_check();
         }
     }
     test_mode mode = MODE_TEST;
