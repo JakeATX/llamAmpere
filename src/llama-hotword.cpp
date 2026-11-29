@@ -66,11 +66,11 @@ void llama_model::load_head_hotword(int head2_state) {
     const int64_t n_embd = output->ne[0];
     const int64_t n_head_rows = std::min<int64_t>(output->ne[1], (int64_t) vocab.n_tokens());
     if (w == nullptr || ids == nullptr || w->type != GGML_TYPE_Q8_0 || ids->type != GGML_TYPE_I32 ||
-            ggml_n_dims(w) != 2 || w->ne[0] != n_embd || ids->ne[0] != w->ne[1] || ggml_nelements(ids) != w->ne[1]) {
+            !ggml_is_matrix(w) || w->ne[1] < 1 || w->ne[0] != n_embd || ids->ne[0] != w->ne[1] || ggml_nelements(ids) != w->ne[1]) {
         throw std::runtime_error(format("LLAMA_HEAD_HOTWORD: %s is not a hot-row file for a head of width %lld", path, (long long) n_embd));
     }
     const int64_t kid = gguf_find_key(g, "hotword.n_rows");
-    if (kid >= 0 && (int64_t) gguf_get_val_u32(g, kid) != output->ne[1]) {
+    if (kid >= 0 && gguf_get_kv_type(g, kid) == GGUF_TYPE_UINT32 && (int64_t) gguf_get_val_u32(g, kid) != output->ne[1]) {
         throw std::runtime_error(format("LLAMA_HEAD_HOTWORD: %s was built for a %u-row head, this head has %lld rows",
                 path, gguf_get_val_u32(g, kid), (long long) output->ne[1]));
     }
@@ -152,13 +152,15 @@ void llama_model::load_head_hotword(int head2_state) {
 
     const int64_t kmode = gguf_find_key(g, "hotword.mode");
     const int64_t kcov  = gguf_find_key(g, "hotword.coverage");
+    const char * mode_str = (kmode >= 0 && gguf_get_kv_type(g, kmode) == GGUF_TYPE_STRING) ? gguf_get_val_str(g, kmode) : "?";
+    const float  cov_val  = (kcov  >= 0 && gguf_get_kv_type(g, kcov)  == GGUF_TYPE_FLOAT32) ? gguf_get_val_f32(g, kcov) : -1.0f;
     char cos_str[64];
     snprintf(cos_str, sizeof(cos_str), "skipped (%s)", skip_why);
     if (cos_min <= 1.5f) {
         snprintf(cos_str, sizeof(cos_str), "min %.4f", cos_min);
     }
     LLAMA_LOG_INFO("%s: LLAMA_HEAD_HOTWORD: %lld %s hot rows (coverage %.4f) as Q8_0 over the %s head, %.2f MiB on %s%s, row check %s\n",
-            __func__, (long long) k, kmode >= 0 ? gguf_get_val_str(g, kmode) : "?", kcov >= 0 ? gguf_get_val_f32(g, kcov) : -1.0f,
+            __func__, (long long) k, mode_str, cov_val,
             ggml_type_name(output->type), (ggml_nbytes(w) + ggml_nbytes(ids)) / 1048576.0, ggml_backend_buft_name(buft),
             dry ? " (no_alloc placeholder)" : "", cos_str);
 }

@@ -181,7 +181,13 @@ int main(int argc, char ** argv) {
     std::vector<uint8_t> raw(src_row);
     std::vector<float> f32(n_embd);
     for (int64_t r = 0; r < k; ++r) {
-        if (fseeko(fs, (off_t) (base + (size_t) sel[r]*src_row), SEEK_SET) != 0 || fread(raw.data(), 1, src_row, fs) != src_row) {
+        const uint64_t off = (uint64_t) base + (uint64_t) sel[r] * src_row;
+#ifdef _WIN32
+        const bool seek_ok = _fseeki64(fs, (long long) off, SEEK_SET) == 0;
+#else
+        const bool seek_ok = fseeko(fs, (off_t) off, SEEK_SET) == 0;
+#endif
+        if (!seek_ok || fread(raw.data(), 1, src_row, fs) != src_row) {
             fprintf(stderr, "error: short read of row %d\n", sel[r]);
             return 1;
         }
@@ -190,7 +196,7 @@ int main(int argc, char ** argv) {
         } else {
             tr->to_float(raw.data(), f32.data(), n_embd);
         }
-        ggml_quantize_chunk(GGML_TYPE_Q8_0, f32.data(), w->data, r*n_embd, 1, n_embd, nullptr);
+        ggml_quantize_chunk(GGML_TYPE_Q8_0, f32.data(), (char *) w->data + (size_t) r * q8_row, 0, 1, n_embd, nullptr);
     }
     fclose(fs);
 
@@ -214,7 +220,14 @@ int main(int argc, char ** argv) {
     gguf_add_tensor(go, w);
     gguf_add_tensor(go, ids);
     const std::string tmp = out + ".tmp";
-    if (!gguf_write_to_file(go, tmp.c_str(), false) || rename(tmp.c_str(), out.c_str()) != 0) {
+    if (!gguf_write_to_file(go, tmp.c_str(), false)) {
+        fprintf(stderr, "error: cannot write %s\n", out.c_str());
+        return 1;
+    }
+#ifdef _WIN32
+    remove(out.c_str());
+#endif
+    if (rename(tmp.c_str(), out.c_str()) != 0) {
         fprintf(stderr, "error: cannot write %s\n", out.c_str());
         return 1;
     }
