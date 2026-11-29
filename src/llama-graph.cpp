@@ -3571,6 +3571,15 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     moe_pass_scale_down    = nullptr;
 
     ggml_tensor * logits = nullptr;
+    ggml_tensor * selected_experts = selected_experts_in;
+    ggml_tensor * weights = nullptr;
+
+    // fork (EXPMIX): deferred-reduce bank calls already have bank ids and skip the router/weights chain
+    // so logits keeps a single consumer (preserving router fusion) and dead router ops are not emitted
+    const bool skip_router = moe_defer_reduce && selected_experts_in != nullptr && !weight_before_ffn &&
+            moe_weights_override == nullptr && res->get_b1_ffn_phase() == 0 && !moe_split.on() &&
+            moe_hot.hot_map == nullptr;
+    if (!skip_router) {
 
     if (probs_in == nullptr) {
         logits = build_lora_mm(gate_inp, cur); // [n_expert, n_tokens]
@@ -3658,7 +3667,6 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     }
 
     // select experts
-    ggml_tensor * selected_experts = selected_experts_in;
     if (selected_experts == nullptr) {
         selected_experts = ggml_argsort_top_k(ctx0, selection_probs, n_expert_used); // [n_expert_used, n_tokens]
         cb(selected_experts->src[0], "ffn_moe_argsort", il);
@@ -3674,7 +3682,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         probs = ggml_reshape_3d(ctx0, probs, 1, n_expert, n_tokens);
     }
 
-    ggml_tensor * weights = ggml_get_rows(ctx0, probs, selected_experts); // [1, n_expert_used, n_tokens]
+    weights = ggml_get_rows(ctx0, probs, selected_experts); // [1, n_expert_used, n_tokens]
     cb(weights, "ffn_moe_weights", il);
 
 
@@ -3726,6 +3734,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     //call early so that topk-moe can be used
     ggml_build_forward_expand(gf, weights);
+    }
 
     // warmup routes every expert (n_expert_used == n_expert): too many for the bank's filler slots, so it
     // runs on the cold bank alone, which holds every expert
@@ -3781,6 +3790,13 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(mask, "ffn_moe_split_mask", il);
         ggml_tensor * bank_out[2] = {};
         for (int s = 0; s < 2; ++s) {
+            // emit selftest scale views before MUL_MAT_ID so scale-fusion patterns stay contiguous
+            if (bank.gate_up_s[s]) {
+                ggml_build_forward_expand(gf, bank.gate_up_s[s]);
+            }
+            if (bank.down_s[s]) {
+                ggml_build_forward_expand(gf, bank.down_s[s]);
+            }
             ggml_tensor * ids = llama_expmix_bank_ids(ctx0, slot[s], s == 0 ? mask : ggml_scale_bias(ctx0, mask, -1.0f, 1.0f),
                     bank.down[s]->ne[2]);
             cb(ids, s == 0 ? "ffn_moe_split_hot_ids" : "ffn_moe_split_cold_ids", il);
@@ -3788,7 +3804,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             bank_out[s] = build_moe_ffn(cur, gate_inp, nullptr,
                     nullptr, nullptr, nullptr, nullptr, bank.down[s], nullptr, exp_probs_b,
                     n_expert, n_expert_used, type_op, norm_w, w_scale, gating_op, il,
-                    logits, bank.gate_up[s], nullptr, bank.gate_up_s[s], nullptr, bank.down_s[s], ids,
+                    nullptr, bank.gate_up[s], nullptr, bank.gate_up_s[s], nullptr, bank.down_s[s], ids,
                     post_exp_norm, post_exp_norm_eps);
             moe_defer_reduce = false;
         }

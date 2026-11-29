@@ -6,6 +6,7 @@
 #include "../llama-spec-leaf.h"
 #include "../llama-impl.h"
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -362,13 +363,15 @@ void llama_model_inkling2::load_arch_tensors(llama_model_loader & ml) {
                 b.gate_up_s[s] = create_tensor(tn(gu[s], "scale",  i), {n_bank}, TENSOR_NOT_REQUIRED);
                 b.down_s[s]    = create_tensor(tn(dn[s], "scale",  i), {n_bank}, TENSOR_NOT_REQUIRED);
                 b.map[s]       = create_tensor(tn(mp[s], "weight", i), {n_expert}, 0);
-                if (b.map[s]->type != GGML_TYPE_F32 || n_bank < 2*(int64_t) hparams.n_expert_used(i)) {
-                    throw std::runtime_error(format("inkling2: layer %d: bank %d needs an F32 map and >= 2*n_expert_used experts (has %lld)",
+                if (b.map[s]->type != GGML_TYPE_F32 || n_bank < 2*(int64_t) hparams.n_expert_used(i) ||
+                        (b.gate_up_s[s] && b.gate_up_s[s]->type != GGML_TYPE_F32) ||
+                        (b.down_s[s] && b.down_s[s]->type != GGML_TYPE_F32)) {
+                    throw std::runtime_error(format("inkling2: layer %d: bank %d needs an F32 map/scales and >= 2*n_expert_used experts (has %lld)",
                             i, s, (long long) n_bank));
                 }
             }
-            if (b.down[0]->ne[2] + b.down[1]->ne[2] != n_expert || !b.gate_up_s[0] != !b.gate_up_s[1] || !b.down_s[0] != !b.down_s[1]) {
-                throw std::runtime_error(format("inkling2: layer %d: the banks hold %lld + %lld experts of %lld, or one bank lacks scales",
+            if (b.down[0]->ne[2] + b.down[1]->ne[2] != n_expert) {
+                throw std::runtime_error(format("inkling2: layer %d: the banks hold %lld + %lld experts of %lld",
                         i, (long long) b.down[0]->ne[2], (long long) b.down[1]->ne[2], (long long) n_expert));
             }
             continue;
@@ -403,8 +406,12 @@ void llama_model_inkling2::load_arch_data_post() {
                 if (v == -1.0f) {
                     continue;
                 }
+                if (!std::isfinite(v) || v < 0.0f || v >= (float) seen[s].size()) {
+                    throw std::runtime_error(format("inkling2: layer %zu: expert %lld has a bad or repeated slot %g in bank %d",
+                            i, (long long) e, v, s));
+                }
                 const int64_t k = (int64_t) v;
-                if ((float) k != v || k < 0 || k >= (int64_t) seen[s].size() || seen[s][k]++) {
+                if ((float) k != v || seen[s][k]++) {
                     throw std::runtime_error(format("inkling2: layer %zu: expert %lld has a bad or repeated slot %g in bank %d",
                             i, (long long) e, v, s));
                 }
