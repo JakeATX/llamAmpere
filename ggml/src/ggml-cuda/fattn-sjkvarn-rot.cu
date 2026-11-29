@@ -46,6 +46,9 @@ static void sj_kvarn_rot256_launch(const char * src, float * dst, const int64_t 
     const dim3 grid((unsigned) ((nrows + warps - 1)/warps), 1, 1);
     if (D == 512) {
         k_sj_kvarn_rot256_rows<2><<<grid, block, 0, stream>>>(src, dst, nrows, ngroups, (int) ne1, (int) ne2, nb1, nb2, nb3);
+    } else if (D == 256) {
+        // one group per row at compile time: the same indexing as the 256-only kernel
+        k_sj_kvarn_rot256_rows<1><<<grid, block, 0, stream>>>(src, dst, nrows, ngroups, (int) ne1, (int) ne2, nb1, nb2, nb3);
     } else {
         k_sj_kvarn_rot256_rows<><<<grid, block, 0, stream>>>(src, dst, nrows, ngroups, (int) ne1, (int) ne2, nb1, nb2, nb3);
     }

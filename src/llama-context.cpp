@@ -3992,10 +3992,12 @@ llama_pos llama_sj_kvarn_group_floor(llama_context * ctx, llama_pos pos) {
 bool llama_sj_kvarn_prefill_cut(llama_context * ctx, llama_seq_id seq_id, llama_pos pos) {
     auto * kv = ctx ? llama_sj_kvarn_cache(ctx->get_memory()) : nullptr;
     if (!kv || !kv->is_sj_kvarn() || pos <= 0) { return false; }
-    if (seq_id < 0 || (uint32_t) seq_id >= kv->get_n_stream()) {
-        return false;
-    }
-    if (auto * sw = dynamic_cast<llama_kv_cache_iswa *>(ctx->get_memory())) {
+    auto * sw = dynamic_cast<llama_kv_cache_iswa *>(ctx->get_memory());
+    if (sw && sw->get_swa()->is_sj_kvarn()) {
+        // SJ-KVaRN sliding-window half: the window must still hold the history the cut keeps
+        if (seq_id < 0 || (uint32_t) seq_id >= kv->get_n_stream()) {
+            return false;
+        }
         if (!sw->get_swa()->sj_kvarn_swa_can_rm(seq_id, pos, -1)) { return false; }
     }
     return kv->sj_kvarn_prefill_cut(seq_id, pos);
