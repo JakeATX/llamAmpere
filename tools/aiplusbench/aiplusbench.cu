@@ -1,4 +1,4 @@
-// AIPLUSBENCH: correctness + per-call speed of Gemini's ampere_mmv_turbo (ai4-turbo.cuh, exp/aiplus-turbo 15d7b1cd7)
+// AIPLUSBENCH: correctness + per-call speed of ampere_mmv_turbo (ai4-turbo.cuh, exp/aiplus-turbo 15d7b1cd7)
 // against the kernels the rc/v0.7.3 dispatch (ai4.cu) picks by default on an 82-SM sm_86 card.
 //
 // rc default (no env), traced from ai4.cu:
@@ -9,7 +9,7 @@
 //     ai4k::launch_mmvr<LAY, XSH, ID=1, KT=0, 2, 4, 6, DIRECT=1, 0, 1, 1, 0, SPW=1>, direct_zero = 1 (ai4_spw_try)
 //     N < 4 -> launch_mmvr<..., 2, 4, 6, DIRECT=1> (not benched here)
 // off-by-default comparator (GGML_CUDA_AI4_AMPERE_MMV=1): ai4k::launch_ampere_mmv<BN, LAY, XSH, ID, WARPS>
-//   (this tree's ai4-ampere.cuh = Gemini's zero-static-smem patch), BN = 8/16/32, WARPS = 8 if BN == 8 && K >= 1024, else 4;
+//   (this tree's ai4-ampere.cuh with zero-static-smem reduction), BN = 8/16/32, WARPS = 8 if BN == 8 && K >= 1024, else 4;
 //   ID uses ids_helper routing with bn = BN.
 // turbo: ai4_turbo::ampere_mmv_turbo<BN, MODE, XSH, ID, 4, MINB>, grid (M/16, tiles), smem turbo_mmv_smem_bytes;
 //   ID uses ids_helper routing with bn = BN (timed together with the kernel).

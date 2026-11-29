@@ -1,5 +1,5 @@
 // AIPLUSBENCH v3 (3bf3b902a): v2 harness minus s8 l2tiled, plus launch_gemm_s8_lowreg auto (2-stage guard + STAGES=3).
-// was AIPLUSBENCH v2: Gemini AI+ Turbo v2 (exp/aiplus-turbo 32f730e5d): ampere_mmv_turbo via its own launch_ampere_mmv_turbo,
+// was AIPLUSBENCH v2: AI+ Turbo v2 (exp/aiplus-turbo 32f730e5d): ampere_mmv_turbo via its own launch_ampere_mmv_turbo,
 // AIT3 WROW drop-in (XPERM=false on plain activations) and XPERM=true, launch_prefill_l2_tiled, gemm_s8_lowreg (dense + ID).
 // Base: AIPLUSBENCH v1 harness (correctness + per-call speed of ampere_mmv_turbo, 15d7b1cd7)
 // against the kernels the rc/v0.7.3 dispatch (ai4.cu) picks by default on an 82-SM sm_86 card.
@@ -12,7 +12,7 @@
 //     ai4k::launch_mmvr<LAY, XSH, ID=1, KT=0, 2, 4, 6, DIRECT=1, 0, 1, 1, 0, SPW=1>, direct_zero = 1 (ai4_spw_try)
 //     N < 4 -> launch_mmvr<..., 2, 4, 6, DIRECT=1> (not benched here)
 // off-by-default comparator (GGML_CUDA_AI4_AMPERE_MMV=1): ai4k::launch_ampere_mmv<BN, LAY, XSH, ID, WARPS>
-//   (this tree's ai4-ampere.cuh = Gemini's zero-static-smem patch), BN = 8/16/32, WARPS = 8 if BN == 8 && K >= 1024, else 4;
+//   (this tree's ai4-ampere.cuh with zero-static-smem reduction), BN = 8/16/32, WARPS = 8 if BN == 8 && K >= 1024, else 4;
 //   ID uses ids_helper routing with bn = BN.
 // turbo: ai4_turbo::ampere_mmv_turbo<BN, MODE, XSH, ID, 4, MINB>, grid (M/16, tiles), smem turbo_mmv_smem_bytes;
 //   ID uses ids_helper routing with bn = BN (timed together with the kernel).
@@ -152,7 +152,7 @@ static __global__ void __launch_bounds__(128, 6) ai4_table_grouped(const uint8_t
             K, m, &group, bx);
 }
 
-// ---------------------------------------------------------------- turbo launchers (v2: Gemini's own launcher picks BN/WARPS/MINB)
+// ---------------------------------------------------------------- turbo launchers (v2: launch_ampere_mmv_turbo picks BN/WARPS/MINB)
 template <int MODE, int XSH, bool ID, bool XPERM = false>
 static void turbo_any(int bn, const uint8_t * W, const int8_t * q, const float * s, float * Y, int M, int N, int K,
                       const idmap & idm, int max_tiles, cudaStream_t st) {
