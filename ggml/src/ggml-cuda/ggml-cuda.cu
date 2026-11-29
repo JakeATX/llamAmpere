@@ -17975,11 +17975,16 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                 ggml_tensor * gate = glu->src[0];
                 ggml_tensor * up   = glu->src[1];
                 const bool ok = (gate == cgraph->nodes[i] && up == cgraph->nodes[i + 1]) || (gate == cgraph->nodes[i + 1] && up == cgraph->nodes[i]);
-                // [OPT9] GGML_CUDA_AI_FUSE_GLU: the dense AI+ gate + up + GLU launch reads them while it writes the GLU too
-                const bool ai4_glu = ok && ggml_cuda_ai_fuse_glu_enabled() && gate->op == GGML_OP_MUL_MAT &&
-                                     up->op == GGML_OP_MUL_MAT && gate->src[0] != nullptr && up->src[0] != nullptr &&
-                                     ggml_ai4_rate(gate->src[0]->type) != 0 && gate->src[0]->type == up->src[0]->type;
-                if (ok && (ggml_cuda_mul_mat_q_fusion_matches(up, gate, glu, cuda_ctx->device) || ai4_glu)) {
+                // [OPT9] / v08 fused dense gate+up+GLU kernels (AI+, AIT5_U, AI65NL, AIF25_V3):
+                // the fused launch reads gate/up inputs while writing the GLU output, so keep them alive.
+                const bool ai_dense_glu = ok && gate->op == GGML_OP_MUL_MAT && up->op == GGML_OP_MUL_MAT &&
+                                          gate->src[0] != nullptr && up->src[0] != nullptr &&
+                                          gate->src[0]->type == up->src[0]->type &&
+                                          ((ggml_cuda_ai_fuse_glu_enabled() && ggml_ai4_rate(gate->src[0]->type) != 0) ||
+                                           (gate->src[0]->type == GGML_TYPE_AIT5_U && ggml_cuda_ai5_verify_glu_enabled()) ||
+                                           gate->src[0]->type == GGML_TYPE_AI65NL ||
+                                           ggml_is_aif25_v3(gate->src[0]->type));
+                if (ok && (ggml_cuda_mul_mat_q_fusion_matches(up, gate, glu, cuda_ctx->device) || ai_dense_glu)) {
                     add_alloc_deps(i, i + 2);
                     i += 2;
                     continue;
