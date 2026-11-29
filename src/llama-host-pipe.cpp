@@ -74,8 +74,12 @@ bool llama_dspark_embd_dev_enabled() {
 
 ggml_tensor * llama_dspark_embd_dev_copy(const ggml_tensor * src, ggml_backend_dev_t dev, ggml_context_ptr & ctx_out,
         ggml_backend_buffer_ptr & buf_out) {
-    if (src == nullptr || src->buffer == nullptr || dev == nullptr || !ggml_backend_buffer_is_host(src->buffer) ||
-            ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+    if (src == nullptr || src->buffer == nullptr || src->data == nullptr || !ggml_is_contiguous(src) ||
+            dev == nullptr || !ggml_backend_buffer_is_host(src->buffer)) {
+        return nullptr;
+    }
+    const auto dev_type = ggml_backend_dev_type(dev);
+    if (dev_type != GGML_BACKEND_DEVICE_TYPE_GPU && dev_type != GGML_BACKEND_DEVICE_TYPE_IGPU) {
         return nullptr;
     }
     if (src->data == nullptr) {

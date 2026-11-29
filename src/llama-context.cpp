@@ -775,7 +775,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
         llama_get_model(cparams.ctx_other)->output_borrowed = true;
     }
 
-    if (model.arch == LLM_ARCH_DFLASH && model.tok_embd == nullptr && cparams.ctx_other != nullptr && llama_dspark_embd_dev_enabled()) {
+    if (!model.no_alloc() && model.arch == LLM_ARCH_DFLASH && model.tok_embd == nullptr && cparams.ctx_other != nullptr && llama_dspark_embd_dev_enabled()) {
         embd_dev_ctx.reset();
         embd_dev_buf.reset();
         cparams.tok_embd_dev = llama_dspark_embd_dev_copy(llama_get_model(cparams.ctx_other)->tok_embd, model.dev_output(),
@@ -6775,16 +6775,16 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch &     ubatch
     // fork INKPF3: LLAMA_INKPF3_TIMING=1 logs host time of the SJ-KVaRN maintain step and of build+alloc (diagnostic)
     static const bool ipt_on = [] { const char * e = getenv("LLAMA_INKPF3_TIMING"); return e && atoi(e) != 0; }();
     const int64_t ipt0 = ipt_on ? ggml_time_us() : 0;
-    llama_hostprof::push("ctx.maintain_kv");
-    // [INKB1] a one-visit graph seals the visit's cache slot (graph positions are not slots in a looped model)
-    const int32_t seal_il0 = b1_cur.seal_il >= 0 ? b1_cur.seal_il     : b1_cur.il0;
-    const int32_t seal_il1 = b1_cur.seal_il >= 0 ? b1_cur.seal_il + 1 : b1_cur.il1;
-    if (b1_cur.active ? (b1_cur.ffn_phase <= 1 && !b1_seal_sj_kvarn(seal_il0, seal_il1)) : !maintain_sj_kvarn()) {
-        llama_hostprof::pop();
-        ret = GGML_STATUS_FAILED;
-        return nullptr;
+    {
+        LLAMA_HOSTPROF_SCOPE("ctx.maintain_kv");
+        // [INKB1] a one-visit graph seals the visit's cache slot (graph positions are not slots in a looped model)
+        const int32_t seal_il0 = b1_cur.seal_il >= 0 ? b1_cur.seal_il     : b1_cur.il0;
+        const int32_t seal_il1 = b1_cur.seal_il >= 0 ? b1_cur.seal_il + 1 : b1_cur.il1;
+        if (b1_cur.active ? (b1_cur.ffn_phase <= 1 && !b1_seal_sj_kvarn(seal_il0, seal_il1)) : !maintain_sj_kvarn()) {
+            ret = GGML_STATUS_FAILED;
+            return nullptr;
+        }
     }
-    llama_hostprof::pop();
     if (ipt_on) {
         LLAMA_LOG_INFO("INKPF3 maintain_sj_kvarn: %.1f ms (n_tokens %u)\n", (ggml_time_us() - ipt0)/1000.0, ubatch.n_tokens);
     }
@@ -7029,8 +7029,8 @@ build_graph:
                 if (e.first == res) { e.second = lite; found = true; break; }
             }
             if (!found) {
-                // results are reallocated on reserve / ub changes: keep the table small (a miss means the normal thread count)
-                if (host_lite_res.size() >= 16) { host_lite_res.clear(); }
+                // results are reallocated on reserve / ub changes: keep the table bounded (headroom above VGRAPH slots)
+                if (host_lite_res.size() >= 64) { host_lite_res.clear(); }
                 host_lite_res.emplace_back(res, lite);
             }
         }
@@ -7161,6 +7161,12 @@ build_graph:
     if (llama_host_lite1_enabled()) {
         for (const auto & e : host_lite_res) {
             if (e.first == res) { cpu_lite = e.second; break; }
+        }
+        if (cpu_lite && !host_lite_logged) {
+            host_lite_logged = true;
+            LLAMA_LOG_INFO("%s: LLAMA_HOST_LITE1=1 engaged (%s, max_rows=%lld, n_tokens=%u)\n",
+                    __func__, model.arch == LLM_ARCH_DFLASH ? "draft" : "target",
+                    (long long) llama_host_lite1_rows(), ubatch.n_tokens);
         }
     }
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1, cpu_lite);
@@ -10027,71 +10033,72 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     llama_context * inject_src     = has_embd_row ? cparams.ctx_other : nullptr;
     ggml_backend_t  inject_backend = nullptr;
     bool            async_dev_inject = false;
-    llama_hostprof::push("ctx.inject_wait");
-    if (inject_src) {
-        inject_backend = inject_src->ev_layer_inp_written ? backend_from_dev(inject_src->layer_inp_dev_dev) : nullptr;
-        if (inject_backend) {
-            // Only use device-side stream wait in PIPE=1 on decode-sized injects (<= 64 rows) and a single CUDA GPU
-            // matching layer_inp_dev; prompt prefill chunks keep the exact PIPE=0 path without inter-chunk syncs.
-            bool single_matching_cuda_gpu = false;
-            if (llama_dspine_pipe_mode() == 1 && n_tokens_all <= 64 && !compute_is_shared() &&
-                    std::strncmp(ggml_backend_name(inject_backend), "CUDA", 4) == 0) {
-                int n_gpu = 0;
-                ggml_backend_dev_t only_gpu = nullptr;
-                for (const auto & b : backends) {
-                    if (b.get() == backend_tsplit_sampler) {
-                        continue; // [TSPLITBS] sampler-only card, not a compute GPU
-                    }
-                    ggml_backend_dev_t d = ggml_backend_get_device(b.get());
-                    if (d && ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_GPU) {
-                        n_gpu++;
-                        only_gpu = d;
-                    }
-                }
-                single_matching_cuda_gpu = (n_gpu == 1 && only_gpu == inject_src->layer_inp_dev_dev);
-            }
-            // DEVWAIT (port, default off): LLAMA_INJECT_DEVICE_WAIT=1 also puts the wait on our stream for any CUDA
-            // inject (the host can queue the target's next batch while this one finishes); unset or 0 waits on the host.
-            static const bool dev_wait_env = [] { const char * e = getenv("LLAMA_INJECT_DEVICE_WAIT"); return e && atoi(e) != 0; }();
-            ggml_backend_dev_t idev = ggml_backend_get_device(inject_backend);
-            ggml_backend_reg_t ireg = idev ? ggml_backend_dev_backend_reg(idev) : nullptr;
-            if (single_matching_cuda_gpu) {
-                ggml_backend_event_wait(inject_backend, inject_src->ev_layer_inp_written.get());
-                async_dev_inject = true;
-            } else if (dev_wait_env && compute_peer == nullptr && ireg && strcmp(ggml_backend_reg_name(ireg), "CUDA") == 0) {
-                ggml_backend_event_wait(inject_backend, inject_src->ev_layer_inp_written.get());
-            } else {
-                // wait on the host: a device-side wait would stall our queue for the whole target batch,
-                // which trips the Metal command buffer timeout on long prompts
-                ggml_backend_event_synchronize(inject_src->ev_layer_inp_written.get());
-            }
-        } else {
-            inject_src->synchronize();
-        }
-    }
-    if (layer_inp_dev_call && ev_layer_inp_read && ev_layer_inp_read_recorded) {
-        // do not overwrite rows the reader has not consumed yet
-        ggml_backend_event_wait(layer_inp_backend, ev_layer_inp_read.get());
-    }
-
-    // ordering for the h_nextn device buffer, as for the layer input buffer
     llama_context * state_src     = has_state_row ? cparams.ctx_state_src : nullptr;
     ggml_backend_t  state_backend = nullptr;
-    if (state_src && state_src != this) {
-        state_backend = backend_from_dev(state_src->h_nextn_dev_dev);
-        if (state_src->ev_h_nextn_written_recorded) {
-            ggml_backend_event_synchronize(state_src->ev_h_nextn_written.get());
-        } else {
-            state_src->synchronize();
-        }
-    }
     const bool is_dspark_draft = model.arch == LLM_ARCH_DFLASH && model.hparams.dspark_markov_rank > 0 &&
             batch_inp.n_embd == 0 && !has_embd_row;
-    const bool write_h_nextn = cparams.embeddings_nextn_dev && h_nextn_dev != nullptr && !is_dspark_draft;
-    if (write_h_nextn && ev_h_nextn_read_recorded) {
-        ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
+    const bool      write_h_nextn = cparams.embeddings_nextn_dev && h_nextn_dev != nullptr && !is_dspark_draft;
+    {
+        LLAMA_HOSTPROF_SCOPE("ctx.inject_wait");
+        if (inject_src) {
+            inject_backend = inject_src->ev_layer_inp_written ? backend_from_dev(inject_src->layer_inp_dev_dev) : nullptr;
+            if (inject_backend) {
+                // Only use device-side stream wait in PIPE=1 on decode-sized injects (<= 64 rows) and a single CUDA GPU
+                // matching layer_inp_dev; prompt prefill chunks keep the exact PIPE=0 path without inter-chunk syncs.
+                bool single_matching_cuda_gpu = false;
+                if (llama_dspine_pipe_mode() == 1 && n_tokens_all <= 64 && !compute_is_shared() &&
+                        std::strncmp(ggml_backend_name(inject_backend), "CUDA", 4) == 0) {
+                    int n_gpu = 0;
+                    ggml_backend_dev_t only_gpu = nullptr;
+                    for (const auto & b : backends) {
+                        if (b.get() == backend_tsplit_sampler) {
+                            continue; // [TSPLITBS] sampler-only card, not a compute GPU
+                        }
+                        ggml_backend_dev_t d = ggml_backend_get_device(b.get());
+                        if (d && ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                            n_gpu++;
+                            only_gpu = d;
+                        }
+                    }
+                    single_matching_cuda_gpu = (n_gpu == 1 && only_gpu == inject_src->layer_inp_dev_dev);
+                }
+                // DEVWAIT (port, default off): LLAMA_INJECT_DEVICE_WAIT=1 also puts the wait on our stream for any CUDA
+                // inject (the host can queue the target's next batch while this one finishes); unset or 0 waits on the host.
+                static const bool dev_wait_env = [] { const char * e = getenv("LLAMA_INJECT_DEVICE_WAIT"); return e && atoi(e) != 0; }();
+                ggml_backend_dev_t idev = ggml_backend_get_device(inject_backend);
+                ggml_backend_reg_t ireg = idev ? ggml_backend_dev_backend_reg(idev) : nullptr;
+                if (single_matching_cuda_gpu) {
+                    ggml_backend_event_wait(inject_backend, inject_src->ev_layer_inp_written.get());
+                    async_dev_inject = true;
+                } else if (dev_wait_env && compute_peer == nullptr && ireg && strcmp(ggml_backend_reg_name(ireg), "CUDA") == 0) {
+                    ggml_backend_event_wait(inject_backend, inject_src->ev_layer_inp_written.get());
+                } else {
+                    // wait on the host: a device-side wait would stall our queue for the whole target batch,
+                    // which trips the Metal command buffer timeout on long prompts
+                    ggml_backend_event_synchronize(inject_src->ev_layer_inp_written.get());
+                }
+            } else {
+                inject_src->synchronize();
+            }
+        }
+        if (layer_inp_dev_call && ev_layer_inp_read && ev_layer_inp_read_recorded) {
+            // do not overwrite rows the reader has not consumed yet
+            ggml_backend_event_wait(layer_inp_backend, ev_layer_inp_read.get());
+        }
+
+        // ordering for the h_nextn device buffer, as for the layer input buffer
+        if (state_src && state_src != this) {
+            state_backend = backend_from_dev(state_src->h_nextn_dev_dev);
+            if (state_src->ev_h_nextn_written_recorded) {
+                ggml_backend_event_synchronize(state_src->ev_h_nextn_written.get());
+            } else {
+                state_src->synchronize();
+            }
+        }
+        if (write_h_nextn && ev_h_nextn_read_recorded) {
+            ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
+        }
     }
-    llama_hostprof::pop();
 
     do {
         if (b1_mode == 1) {
@@ -14681,6 +14688,9 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
     }
     if (buf_h_nextn_dev) {
         ret[ggml_backend_buffer_get_type(buf_h_nextn_dev.get())].context += ggml_backend_buffer_get_size(buf_h_nextn_dev.get());
+    }
+    if (embd_dev_buf) {
+        ret[ggml_backend_buffer_get_type(embd_dev_buf.get())].model += ggml_backend_buffer_get_size(embd_dev_buf.get());
     }
     if (model.no_alloc()) {
         for (size_t i = 0; i < backends.size(); ++i) {

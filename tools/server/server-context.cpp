@@ -8896,8 +8896,9 @@ private:
 
 
         // make checkpoints if needed
-        llama_hostprof::push("srv.ckpt");
-        iterate(drafting, [&](server_slot & slot) {
+        {
+            LLAMA_HOSTPROF_SCOPE("srv.ckpt");
+            iterate(drafting, [&](server_slot & slot) {
             auto & draft = slot.spec_draft;
             auto & ckpt  = slot.spec_ckpt;
 
@@ -8984,17 +8985,16 @@ private:
             if (spec_leaf_on) {
                 spec_leaf_prepare(slot);
             }
-        });
-
-
-        llama_hostprof::pop();
+            });
+        }
 
         // update the batch with the sampled/drafted tokens
-        llama_hostprof::push("srv.batch_fill");
-        iterate(generating, [&](server_slot & slot) {
-            slot.handle_last_sampled_token(batch);
-        });
-        llama_hostprof::pop();
+        {
+            LLAMA_HOSTPROF_SCOPE("srv.batch_fill");
+            iterate(generating, [&](server_slot & slot) {
+                slot.handle_last_sampled_token(batch);
+            });
+        }
 
         if (verify_capacity > 0 && batch.size() > verify_capacity && generating.size() > 1) {
             SRV_ERR("concurrent verify row budget exceeded: %d > %d\n", batch.size(), verify_capacity);
@@ -11068,37 +11068,37 @@ private:
                 const auto is_stop = spec_is_stop(slot);
                 llama_tokens accepted;
                 const int64_t t_sample0 = ggml_time_us();
-                llama_hostprof::push("srv.sample_accept");
                 const bool replayed_verify = bool(slot.spec_smpl_after_verify);
-                if (slot.spec_smpl_after_verify) {
-                    accepted = slot.spec_draft;
-                    accepted.push_back(slot.spec_replay_token);
-                    common_sampler_copy(slot.spec_smpl_after_verify.get(), slot.smpl.get());
-                    slot.spec_smpl_after_verify.reset();
-                } else if (par_done) {
-                    slot.par_kind = 0;
-                    if (slot.par_err) {
-                        std::rethrow_exception(std::exchange(slot.par_err, nullptr));
+                {
+                    LLAMA_HOSTPROF_SCOPE("srv.sample_accept");
+                    if (slot.spec_smpl_after_verify) {
+                        accepted = slot.spec_draft;
+                        accepted.push_back(slot.spec_replay_token);
+                        common_sampler_copy(slot.spec_smpl_after_verify.get(), slot.smpl.get());
+                        slot.spec_smpl_after_verify.reset();
+                    } else if (par_done) {
+                        slot.par_kind = 0;
+                        if (slot.par_err) {
+                            std::rethrow_exception(std::exchange(slot.par_err, nullptr));
+                        }
+                        accepted = std::move(slot.par_accepted);
+                        // as the sequential branch below: natural accept count, then the forced-token override (DSPINE-FU S4)
+                        slot.spec_n_nat = accepted.size();
+                        slot.spec_forced = server_spec_force::get().apply(slot.task->id, slot.stats.n_gen, slot.spec_draft, accepted);
+                    } else {
+                        accepted = !synth_probs.empty()
+                            ? server_sample_and_accept_synth(
+                                    slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft,
+                                    synth_probs, slot.spec_synth_rng, slot.spec_is_replay)
+                            : ((slot.spec_draft_q.empty() || common_sampler_rtb_hash_enabled())
+                                ? common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, false, is_stop)
+                                : common_sampler_sample_and_accept_n_pq(slot.smpl.get(), slot.ctx_tgt, spec_i_batch,
+                                        slot.spec_draft, slot.spec_draft_q, false, slot.spec_is_replay, slot.id, slot.stats.n_gen, is_stop));
+                        slot.spec_n_nat = accepted.size();
+                        slot.spec_forced = server_spec_force::get().apply(slot.task->id, slot.stats.n_gen, slot.spec_draft, accepted);
                     }
-                    accepted = std::move(slot.par_accepted);
-                    // as the sequential branch below: natural accept count, then the forced-token override (DSPINE-FU S4)
-                    slot.spec_n_nat = accepted.size();
-                    slot.spec_forced = server_spec_force::get().apply(slot.task->id, slot.stats.n_gen, slot.spec_draft, accepted);
-                } else {
-                    accepted = !synth_probs.empty()
-                        ? server_sample_and_accept_synth(
-                                slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft,
-                                synth_probs, slot.spec_synth_rng, slot.spec_is_replay)
-                        : ((slot.spec_draft_q.empty() || common_sampler_rtb_hash_enabled())
-                            ? common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, false, is_stop)
-                            : common_sampler_sample_and_accept_n_pq(slot.smpl.get(), slot.ctx_tgt, spec_i_batch,
-                                    slot.spec_draft, slot.spec_draft_q, false, slot.spec_is_replay, slot.id, slot.stats.n_gen, is_stop));
-                    slot.spec_n_nat = accepted.size();
-                    slot.spec_forced = server_spec_force::get().apply(slot.task->id, slot.stats.n_gen, slot.spec_draft, accepted);
+                    slot.spec_round_restored = replayed_verify;
                 }
-                slot.spec_round_restored = replayed_verify;
-
-                llama_hostprof::pop();
                 slot.spec_sample_end_us = ggml_time_us();
                 slot.spec_sample_us += par_done ? (uint64_t) (slot.par_t1_us - slot.par_t0_us)
                                                 : (uint64_t) (slot.spec_sample_end_us - t_sample0);
@@ -11366,9 +11366,10 @@ private:
                 if (slot.spec_forced) {  // the controller sees what the real rule accepted (n_ctrl only caps it)
                     common_speculative_set_accepted_real(spec.get(), slot.id, (int32_t) slot.spec_n_nat - 1);
                 }
-                llama_hostprof::push("srv.spec_accept");
-                common_speculative_accept(spec.get(), slot.id, accepted.size() - 1, n_ctrl, verify_width);
-                llama_hostprof::pop();
+                {
+                    LLAMA_HOSTPROF_SCOPE("srv.spec_accept");
+                    common_speculative_accept(spec.get(), slot.id, accepted.size() - 1, n_ctrl, verify_width);
+                }
 
                 slot.spec_draft = std::move(accepted);
                 slot.spec_draft_q.clear();
