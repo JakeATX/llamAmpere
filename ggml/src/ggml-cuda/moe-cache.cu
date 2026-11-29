@@ -223,9 +223,8 @@ static bool moe_fill_split() {
     return on;
 }
 
-// FILL_SPLIT proof counters (process-wide, logged on the 'fill paths:' line): split_mixed = fills whose source mixes
-// registered and unregistered bytes (one end inside a registration, the whole range not) copied by the split path;
-// split_bounced = split fills that were still refused and bounced (expected 0).
+// FILL_SPLIT proof counters (process-wide, logged on the 'fill paths:' line): split_mixed = fills split across two or
+// more fragments at host registration boundaries; split_bounced = split fills still refused and bounced (expected 0).
 static std::atomic<uint64_t> g_fill_split_mixed{0};
 static std::atomic<uint64_t> g_fill_split_bounced{0};
 
@@ -233,9 +232,8 @@ static cudaError_t moe_h2d_fill(void * dst, const void * src, size_t bytes, cuda
     if (!moe_fill_split()) {
         return moe_h2d_async(dst, src, bytes, cudaMemcpyHostToDevice, stream);
     }
-    const bool mixed = src && bytes && !ggml_cuda_host_pin_contains(src, bytes) &&
-            (ggml_cuda_host_pin_contains(src, 1) || ggml_cuda_host_pin_contains((const char *) src + bytes - 1, 1));
-    const cudaError_t err = ggml_cuda_memcpy_h2d_async(dst, src, bytes, stream);
+    bool mixed = false;
+    const cudaError_t err = ggml_cuda_memcpy_h2d_async(dst, src, bytes, stream, &mixed);
     if (err != cudaErrorInvalidValue || !dst || !src || !bytes) {
         if (err == cudaSuccess && mixed) { g_fill_split_mixed.fetch_add(1, std::memory_order_relaxed); }
         return err;
@@ -3541,7 +3539,17 @@ static bool moe_cache_build_global_profile(moe_cache_session & session, moe_cach
             return true;
         }
     }
+    decltype(device.profile_global_ranks) prior_ranks;
+    decltype(device.profile_global_selected) prior_selected;
+    decltype(device.profile_global_slots) prior_slots;
+    size_t prior_bytes = 0;
     if (whole_only) {
+        if (stage_reserve && session.prefetch_enabled) {
+            prior_ranks = std::move(device.profile_global_ranks);
+            prior_selected = std::move(device.profile_global_selected);
+            prior_slots = std::move(device.profile_global_slots);
+            prior_bytes = device.profile_global_bytes;
+        }
         device.profile_global_ranks.clear();
         device.profile_global_selected.clear();
         device.profile_global_slots.clear();
@@ -3647,7 +3655,8 @@ static bool moe_cache_build_global_profile(moe_cache_session & session, moe_cach
             auto stage_caps = caps;
             for (size_t p = 0; p < pending.size(); ++p) {
                 if (pending[p]->pool >= 0 && device.pools[pending[p]->pool]->n_slots >= stage_pool_min) {
-                    stage_caps[p] -= std::min<size_t>(stage_caps[p], stage_slots);
+                    const size_t max_residents = (size_t)(device.pools[pending[p]->pool]->n_slots - stage_slots);
+                    stage_caps[p] = std::min(stage_caps[p], max_residents);
                 }
             }
             ggml_cuda_moe_profile_plan stage_plan;
@@ -3713,7 +3722,15 @@ static bool moe_cache_build_global_profile(moe_cache_session & session, moe_cach
                 plan = std::move(stage_plan);
             } else {
                 MOE_CACHE_LOG("[moe-cache] CUDA%d prefetch staging declined: minimum complete plan and four idle slots per pool do not fit\n", device.physical);
-                if (held_staging) { return true; }
+                if (held_staging) {
+                    if (!prior_ranks.empty()) {
+                        device.profile_global_ranks = std::move(prior_ranks);
+                        device.profile_global_selected = std::move(prior_selected);
+                        device.profile_global_slots = std::move(prior_slots);
+                        device.profile_global_bytes = prior_bytes;
+                    }
+                    return true;
+                }
             }
         }
         publish_plan();

@@ -330,7 +330,8 @@ static void ggml_cuda_host_unpin(void * ptr) {
 // Caller holds the registry lock through enqueue, excluding concurrent changes
 // to the source's registration boundaries. The owner's usual async source
 // lifetime (including completion before unpin) is unchanged.
-static cudaError_t ggml_cuda_memcpy_h2d_locked(void * dst, const void * src, size_t bytes, cudaStream_t stream) {
+static cudaError_t ggml_cuda_memcpy_h2d_locked(void * dst, const void * src, size_t bytes, cudaStream_t stream, bool * split = nullptr) {
+    if (split) { *split = false; }
     uintptr_t begin = (uintptr_t)src;
     if (bytes > UINTPTR_MAX - begin || bytes > UINTPTR_MAX - (uintptr_t)dst) { return cudaErrorInvalidValue; }
     const uintptr_t end = begin + bytes;
@@ -339,6 +340,7 @@ static cudaError_t ggml_cuda_memcpy_h2d_locked(void * dst, const void * src, siz
         auto previous = std::prev(next);
         if (begin - previous->first < previous->second) { next = previous; }
     }
+    int parts = 0;
     while (begin < end) {
         uintptr_t stop = end;
         if (next != ggml_cuda_host_pins.end()) {
@@ -352,15 +354,17 @@ static cudaError_t ggml_cuda_memcpy_h2d_locked(void * dst, const void * src, siz
                     __func__, (const void *)begin, dst, part, cudaGetErrorString(err));
             return err;
         }
+        ++parts;
         dst = (char *)dst + part;
         begin = stop;
     }
+    if (split) { *split = parts > 1; }
     return cudaSuccess;
 }
 
-cudaError_t ggml_cuda_memcpy_h2d_async(void * dst, const void * src, size_t bytes, cudaStream_t stream) {
+cudaError_t ggml_cuda_memcpy_h2d_async(void * dst, const void * src, size_t bytes, cudaStream_t stream, bool * split) {
     std::lock_guard<std::mutex> lock(ggml_cuda_host_pin_mutex);
-    return ggml_cuda_memcpy_h2d_locked(dst, src, bytes, stream);
+    return ggml_cuda_memcpy_h2d_locked(dst, src, bytes, stream, split);
 }
 
 static cudaError_t ggml_cuda_memcpy_h2d_2d_async(void * dst, size_t dst_pitch, const void * src, size_t src_pitch,

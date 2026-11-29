@@ -3186,7 +3186,14 @@ std::unique_ptr<llama_moe_arena> llama_model_loader::load_moe_arena(llama_progre
         // experts plus the headroom, or under --fit the RAM whose automatic share (half of 80% above 5 GiB) holds them.
         size_t need = total + reserve;
         if (!quota_ok) {
-            need = std::max<size_t>(need, (size_t(5) << 30) + total / 2 * 5);
+            size_t quota_need = (size_t(5) << 30) + total / 2 * 5;
+            if (fit_ram && fit_ram_full_arena && !explicit_arena) {
+                const size_t floor_bytes = size_t(5) << 30;
+                if (need <= SIZE_MAX - floor_bytes) {
+                    quota_need = std::min(quota_need, need + floor_bytes);
+                }
+            }
+            need = std::max<size_t>(need, quota_need);
         }
         moe_unpinned_bytes = total;
         moe_unpinned_need  = pin_ok ? need : 0; // 0: not a RAM shortfall, this system cannot pin

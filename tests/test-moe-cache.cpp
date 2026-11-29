@@ -7912,17 +7912,19 @@ static bool run_arena_stride(ggml_backend_t gpu, ggml_backend_t cpu,
     if (const long page_size = sysconf(_SC_PAGESIZE); pin && unpin && page_size > 0 && getenv("GGML_MOE_CACHE_FILL_SPLIT") &&
             strcmp(getenv("GGML_MOE_CACHE_FILL_SPLIT"), "1") == 0) {
         const size_t page = (size_t)page_size;
-        const uintptr_t prefix = (uintptr_t)arena / page * page;
-        bool mixed_ok = prefix + page > (uintptr_t)arena && prefix + page < (uintptr_t)arena + bytes;
+        const uintptr_t prefix = ((uintptr_t)arena + page - 1) / page * page;
+        bool mixed_ok = prefix + page < (uintptr_t)arena + bytes;
         const bool mixed_pinned = mixed_ok && pin((void *)prefix, page);
         mixed_ok &= mixed_pinned;
         if (mixed_pinned) {
             mixed_ok &= run_prompt_warm(gpu, cpu, weights, graph, reference, capture);
             const char * batch_env = getenv("GGML_MOE_CACHE_FILL_BATCH");
             const bool worker_batch = !batch_env || atoi(batch_env) > 1;
-            const char * path = worker_batch ? "batch-filled=" : "direct-filled=";
+            const char * direct_env = getenv("GGML_MOE_CACHE_FILL_DIRECT");
+            const bool worker_direct = direct_env && atoi(direct_env) != 0;
+            const char * path = worker_batch ? "batch-filled=" : (worker_direct ? "direct-filled=" : nullptr);
             mixed_ok &= run_scenario("cache-arena-mixed-pin", nullptr, gpu, cpu, graph, reference, capture, "1", path);
-            mixed_ok &= max_field_value(capture.get(), path) == 2 && max_field_value(capture.get(), "fill-fail=") == 0;
+            mixed_ok &= (!path || max_field_value(capture.get(), path) == 2) && max_field_value(capture.get(), "fill-fail=") == 0;
             // Proof the split path copied the mixed source in place: split-mixed > 0, nothing bounced after a split attempt.
             mixed_ok &= capture.get().find("fill paths:") != std::string::npos &&
                     max_field_value(capture.get(), "split-mixed=") > 0 && max_field_value(capture.get(), "split-bounced=") == 0;

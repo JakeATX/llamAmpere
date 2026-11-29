@@ -3889,13 +3889,14 @@ private:
                     const auto vocab_id = common_ngram_cache_get_vocab_id(vocab);
                     params_base.speculative.ngram_cache.vocab_n_tokens = vocab_id.n_tokens;
                     params_base.speculative.ngram_cache.vocab_hash     = vocab_id.hash;
+                    const bool fit_ram = params_base.fit_params || params_base.fit_ram_only;
                     uint64_t total_ram = 0, available_ram = 0;
-                    if (params_base.fit_params) {
+                    if (fit_ram) {
                         common_host_memory(total_ram, available_ram);
                     }
                     auto & cache_params = params_base.speculative.ngram_cache;
-                    common_fit_ngram_cache_load_limits(available_ram, params_base.fit_params, cache_params, params_base.n_parallel);
-                    if (params_base.fit_params) {
+                    common_fit_ngram_cache_load_limits(available_ram, fit_ram, cache_params, params_base.n_parallel);
+                    if (fit_ram) {
                         SRV_INF("%s", available_ram <= (5ull << 30) ?
                             "available RAM is low or unknown; automatic lookup caches cannot add entries to retain system headroom\n" :
                             "automatic lookup caches share RAM count limits across files and slots; files over the limits are skipped\n");
@@ -4079,10 +4080,11 @@ private:
                     ggml_backend_dev_memory(cpu_dev, &explicit_free, &explicit_total);
                 }
             }
+            const bool fit_ram = params_base.fit_params || params_base.fit_ram_only;
             std::string why;
             cache_ram_mib = common_fit_prompt_cache_ram_mib(total_host, avail_host,
-                    cache_ram_mib, params_base.fit_params, why, explicit_free);
-            if (!params_base.fit_params && params_base.cache_ram_mib == COMMON_CACHE_RAM_AUTO &&
+                    cache_ram_mib, fit_ram, why, explicit_free);
+            if (!fit_ram && params_base.cache_ram_mib == COMMON_CACHE_RAM_AUTO &&
                     (llama_model_moe_arena_size(model_tgt) > 0 || llama_model_moe_unpinned_size(model_tgt) > 0)) {
                 const uint64_t reserve = 11ull << 30;
                 const uint64_t spare = avail_host > reserve ? avail_host - reserve : 0;
@@ -4097,7 +4099,7 @@ private:
         // server_prompt_cache(0) means unlimited internally, so never construct
         // it when RAM fit disables this optional cache.
         server_prompt_cache::configure(prompt_cache, cache_ram_mib, n_ctx,
-                params_base.fit_params && params_base.cache_ram_mib == COMMON_CACHE_RAM_AUTO);
+                (params_base.fit_params || params_base.fit_ram_only) && params_base.cache_ram_mib == COMMON_CACHE_RAM_AUTO);
         if (prompt_cache && params_base.cache_evict_value) {
             prompt_cache->evict_value = true;
             SRV_INF("%s", "prompt cache: --cache-evict value\n");
@@ -4203,11 +4205,12 @@ private:
         if (!params_base.eval_cache_path.empty()) {
             eval_cache = std::make_unique<server_eval_cache>();
             std::string err;
+            const bool fit_ram = params_base.fit_params || params_base.fit_ram_only;
             uint64_t total_ram = 0, available_ram = 0;
-            if (params_base.fit_params) {
+            if (fit_ram) {
                 common_host_memory(total_ram, available_ram);
             }
-            const uint64_t index_budget = common_fit_eval_cache_ram_bytes(available_ram, params_base.fit_params);
+            const uint64_t index_budget = common_fit_eval_cache_ram_bytes(available_ram, fit_ram);
             if (!eval_cache->open(params_base.eval_cache_path, eval_cache_key, params_base.eval_cache_build, err, index_budget)) {
                 SRV_ERR("eval cache: refusing to start: %s\n", err.c_str());
                 eval_cache.reset();
@@ -5304,11 +5307,12 @@ private:
     // covers more than the slot can already reuse. The slot's previous content goes to the prompt cache first.
     void eval_cache_load(server_slot & slot, const server_task & task) {
         const size_t have = eval_cache_slot_reuse(slot, task.tokens);
+        const bool fit_ram = params_base.fit_params || params_base.fit_ram_only;
         uint64_t total_ram = 0, available_ram = 0;
-        if (params_base.fit_params) {
+        if (fit_ram) {
             common_host_memory(total_ram, available_ram);
         }
-        const uint64_t record_budget = common_fit_eval_cache_load_bytes(available_ram, params_base.fit_params, task.tokens.size());
+        const uint64_t record_budget = common_fit_eval_cache_load_bytes(available_ram, fit_ram, task.tokens.size());
         if (record_budget == 0) {
             SRV_WRN("slot %d: eval cache: restore token buffer exceeds the current RAM fit budget; using fresh prefill\n", slot.id);
             return;
@@ -5388,12 +5392,13 @@ private:
         const int64_t t_start = ggml_time_us();
 
         const size_t spec_bytes = common_speculative_get_state_size(spec.get(), slot.id);
+        const bool fit_ram = params_base.fit_params || params_base.fit_ram_only;
         uint64_t total_ram = 0, available_ram = 0;
-        if (params_base.fit_params) {
+        if (fit_ram) {
             common_host_memory(total_ram, available_ram);
         }
         if (n_tokens < 0 || uint64_t(n_tokens) > slot.prompt.tokens.size() || spec_bytes == SIZE_MAX ||
-                !common_fit_eval_cache_save_fits(available_ram, params_base.fit_params, uint64_t(n_tokens), spec_bytes)) {
+                !common_fit_eval_cache_save_fits(available_ram, fit_ram, uint64_t(n_tokens), spec_bytes)) {
             SLT_ERR(slot, "%s", "eval cache: entry was not saved because its temporary copies exceed the current RAM fit budget or its size is invalid\n");
             return false;
         }
@@ -5413,10 +5418,10 @@ private:
             SLT_ERR(slot, "%s", "eval cache: speculative state size changed during save\n");
             return false;
         }
-        if (params_base.fit_params) {
+        if (fit_ram) {
             common_host_memory(total_ram, available_ram);
         }
-        const uint64_t index_budget = common_fit_eval_cache_ram_bytes(available_ram, params_base.fit_params);
+        const uint64_t index_budget = common_fit_eval_cache_ram_bytes(available_ram, fit_ram);
         std::string err;
         if (!eval_cache->can_add(tokens, slot.prompt.checkpoints, spec_state.size(), err, n_tokens, index_budget)) {
             SLT_ERR(slot, "eval cache: failed to add entry: %s\n", err.c_str());
