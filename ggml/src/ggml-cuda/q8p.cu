@@ -267,7 +267,7 @@ bool ggml_cuda_q8p_mmv(ggml_backend_cuda_context & ctx, ggml_tensor * const * ds
     CUDA_CHECK(cudaGetLastError());
     static std::atomic<int64_t> n_launch{0};
     const int64_t nl = n_launch.fetch_add(1, std::memory_order_relaxed) + 1;
-    if ((nl & (nl - 1)) == 0 && nl >= 1024) {   // 1024, 2048, 4096, ...: a gate reads the last line
+    if (nl == 1 || ((nl & (nl - 1)) == 0 && nl >= 1024)) {   // first launch + 1024, 2048, ...: CUDA graphs replay without re-entering here
         GGML_LOG_INFO("%s: [Q8P] planar matvec launches %lld (last: %d weights, %lld columns)\n", __func__, (long long) nl, n, (long long) N);
     }
     return true;

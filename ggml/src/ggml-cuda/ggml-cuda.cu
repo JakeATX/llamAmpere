@@ -6886,6 +6886,28 @@ static uint64_t ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
     return key;
 }
 
+static bool ggml_cuda_q8p_graph_matches(const void * graph, bool update) {
+    static std::unordered_map<const void *, uint64_t> q8p_seen;
+    static std::mutex q8p_seen_mutex;
+    std::lock_guard<std::mutex> q8p_lock(q8p_seen_mutex);
+    const uint64_t gen = ggml_cuda_q8p_generation();
+    auto it = q8p_seen.find(graph);
+    if (it == q8p_seen.end()) {
+        if (update) {
+            q8p_seen.emplace(graph, gen);
+            return true;
+        }
+        return false;
+    }
+    if (it->second != gen) {
+        if (update) {
+            it->second = gen;
+        }
+        return false;
+    }
+    return true;
+}
+
 static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph) {
     bool res = false;
 
@@ -6902,19 +6924,9 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
     }
     // [INKDENSE Q8P] a weight changed layout (pack / unpack in place): every graph re-captures, including one reused by uid
     bool q8p_changed = false;
-    if (ggml_cuda_q8p_enabled()) {   // port: no map/mutex work with the flag off
-        static std::unordered_map<const void *, uint64_t> q8p_seen;
-        static std::mutex q8p_seen_mutex;
-        std::lock_guard<std::mutex> q8p_lock(q8p_seen_mutex);
-        const uint64_t gen = ggml_cuda_q8p_generation();
-        auto it = q8p_seen.find(graph);
-        if (it == q8p_seen.end()) {
-            q8p_seen.emplace(graph, gen);
-        } else if (it->second != gen) {
-            it->second = gen;
-            q8p_changed = true;
-            res = true;
-        }
+    if (ggml_cuda_q8p_enabled() && !ggml_cuda_q8p_graph_matches(graph, true)) {   // port: no map/mutex work with the flag off
+        q8p_changed = true;
+        res = true;
     }
     bool nvfp4p_changed = false;
     if (ggml_cuda_nvfp4_planar_enabled()) {
@@ -19260,6 +19272,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
                     cgraph->uid != 0 && cgraph->uid == graph->uid &&
                     g_kv_stream_runtime_count.load(std::memory_order_acquire) == 0 &&
                     graph->moe_cache_generation == ggml_cuda_moe_cache_device_capture_generation(cuda_ctx->device) &&
+                    (!ggml_cuda_q8p_enabled() || ggml_cuda_q8p_graph_matches(graph, false)) &&
                     (!ggml_cuda_lsa_j3_graphs() || graph->lsa_j3_generation == ggml_cuda_lsa_j3_generation()) &&
                     (!ggml_cuda_nvfp4_planar_enabled() || graph->nvfp4p_generation == ggml_cuda_nvfp4_planar_generation())) {
                 graph->recaptured_last = false;
