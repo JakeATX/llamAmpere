@@ -35,6 +35,7 @@
 #include "ait.cuh"
 #include <atomic>
 #include <cstdio>
+#include "ait-v8.cuh"
 #include <set>
 #include <tuple>
 #include "ait-mm.cuh"
@@ -939,6 +940,33 @@ static bool ait_cta_ok(int M, int K, int nsm, int warps) {
     return lmin >= 1 && lmin + 1 <= S && warps * lmin >= S + 1;
 }
 
+struct ait_v8_stock_args {
+    dim3 grid;
+    dim3 block;
+    size_t cta_smem;
+    cudaStream_t stream;
+    const char * w;
+    const int8_t * xq;
+    const float * sa;
+    float * Y;
+    int M;
+    int K;
+    int k;
+    float * partial;
+    unsigned int * tcnt;
+    int det;
+};
+
+template <int NT>
+static void ait_v8_launch_stock(void * p) {
+    const ait_v8_stock_args & s = *static_cast<const ait_v8_stock_args *>(p);
+    if (s.k == 3) {
+        k_ait_mmv<3, NT, true><<<s.grid, s.block, s.cta_smem, s.stream>>>(s.w, s.xq, s.sa, s.Y, s.M, s.K, nullptr, 0, s.partial, s.tcnt, s.det);
+    } else {
+        k_ait_mmv<4, NT, true><<<s.grid, s.block, s.cta_smem, s.stream>>>(s.w, s.xq, s.sa, s.Y, s.M, s.K, nullptr, 0, s.partial, s.tcnt, s.det);
+    }
+}
+
 template <int NT>
 static void ait_fast_nt(ggml_backend_cuda_context & ctx, const uint8_t * W, const float * X, float * Y, int M, int K, int k, int warps,
         int code) {
@@ -1048,6 +1076,28 @@ static void ait_fast_nt(ggml_backend_cuda_context & ctx, const uint8_t * W, cons
         }
     }
     k_ait_actq<NT><<<NT * S, 64, 0, stream>>>(X, W, xq.get(), sa.get(), actq_zero, M, K, k);
+    if constexpr (NT == 7 || NT == 8) {
+        const bool v8_eligible = (k == 3 || k == 4) && code == 0 && full && ordered &&
+            !fuse && !use_v && occ == 0 && !ait_kernel_exp && !neighbor4 && warps == 12;
+        const int v8_det = cta ? cta_mode : 0;
+        if (v8_eligible && ggml_cuda_ait_v8_enabled()) {
+            const int kern_iters = ggml_cuda_ait_v8_kern_abba_iters(stream);
+            if (kern_iters > 0) {
+                ait_v8_stock_args sargs = { grid, block, cta_smem, stream, w, xq.get(), sa.get(), Y, M, K, k, partial, tcnt, v8_det };
+                if (ggml_cuda_ait_v8_kern_abba(ctx, w, xq.get(), sa.get(), Y, M, K, k, NT, partial, v8_det, kern_iters, ait_v8_launch_stock<NT>, &sargs)) {
+                    finish();
+                    return;
+                }
+            }
+            if (ggml_cuda_ait_v8_try(ctx, w, xq.get(), sa.get(), Y, M, K, k, NT, partial, v8_det)) {
+                finish();
+                return;
+            }
+        }
+        if (v8_eligible && ggml_cuda_ait_v8_log_enabled()) {
+            ggml_cuda_ait_v8_log_stock(M, K, k, NT, v8_det);
+        }
+    }
     static const bool bounds4 = ait_env_int("GGML_CUDA_AIT4_BOUNDS", 0) == 1;
     if (bounds4 && k == 4 && code == 0 && full && warps <= 12 && occ == 0) {
         k_ait_mmv<4, NT, true, 0, 0, 4, false, false, false, false, false, false, false, true><<<grid, block, 0, stream>>>(w, xq.get(), sa.get(), Y, M, K, nullptr, 0, partial);
