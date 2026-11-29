@@ -35,32 +35,43 @@ def create_server():
 
 def _post_raw(path: str, data: dict, timeout: float = 120) -> tuple[int, str, str]:
     conn = http.client.HTTPConnection(server.server_host, server.server_port, timeout=timeout)
-    conn.request("POST", path, body=json.dumps(data), headers={"Content-Type": "application/json"})
-    resp = conn.getresponse()
-    body = resp.read().decode()
-    conn.close()
-    return resp.status, resp.getheader("Content-Type") or "", body
+    try:
+        conn.request("POST", path, body=json.dumps(data), headers={"Content-Type": "application/json"})
+        resp = conn.getresponse()
+        body = resp.read().decode()
+        return resp.status, resp.getheader("Content-Type") or "", body
+    finally:
+        conn.close()
 
 
-def _queued_nonstream_body() -> tuple[int, str, str]:
+def _queued_nonstream_body(timeout: float = 120, wait_s: float = 3.5) -> tuple[int, str, str]:
     """occupy the only slot with a long stream, then send a non-streaming request that has to wait for it"""
     conn = http.client.HTTPConnection(server.server_host, server.server_port, timeout=120)
-    conn.request("POST", "/completion", body=json.dumps({
-        "prompt": "Once upon a time", "n_predict": BUSY_N_PREDICT, "ignore_eos": True, "stream": True,
-    }), headers={"Content-Type": "application/json"})
-    busy = conn.getresponse()
-    assert busy.status == 200
-    busy.readline()
-
     import threading
     out = {}
-    def run():
-        out["r"] = _post_raw("/completion", {"prompt": "The cat", "n_predict": 8, "temperature": 0})
-    t = threading.Thread(target=run)
-    t.start()
-    time.sleep(3.5)
-    conn.close()  # disconnect frees the slot, the queued request then runs
-    t.join(60)
+    t = None
+    try:
+        conn.request("POST", "/completion", body=json.dumps({
+            "prompt": "Once upon a time", "n_predict": BUSY_N_PREDICT, "ignore_eos": True, "stream": True,
+        }), headers={"Content-Type": "application/json"})
+        busy = conn.getresponse()
+        assert busy.status == 200
+        busy.readline()
+
+        def run():
+            try:
+                out["r"] = _post_raw("/completion", {"prompt": "The cat", "n_predict": 8, "temperature": 0}, timeout=timeout)
+            except Exception as e:
+                out["err"] = e
+        t = threading.Thread(target=run)
+        t.start()
+        time.sleep(wait_s)
+    finally:
+        conn.close()  # disconnect frees the slot, the queued request then runs
+        if t is not None:
+            t.join(60)
+    if "err" in out:
+        raise out["err"]
     assert "r" in out
     return out["r"]
 
@@ -82,6 +93,22 @@ def test_json_keepalive_queued_nonstream(monkeypatch):
     assert n_spaces >= 1, "no keep-alive spaces before the body"
     res = json.loads(body)
     assert res["content"]
+
+
+@pytest.mark.parametrize("keepalive_s", [None, 1])
+def test_json_keepalive_client_timeout(monkeypatch, keepalive_s):
+    if keepalive_s is not None:
+        monkeypatch.setenv("LLAMA_SERVER_JSON_KEEPALIVE", str(keepalive_s))
+    server.start()
+    if keepalive_s is None:
+        with pytest.raises((TimeoutError, OSError)):
+            _queued_nonstream_body(timeout=2.2, wait_s=3.5)
+    else:
+        status, ctype, body = _queued_nonstream_body(timeout=2.2, wait_s=3.5)
+        assert status == 200
+        assert "application/json" in ctype
+        assert len(body) - len(body.lstrip(" ")) >= 2
+        assert json.loads(body)["content"]
 
 
 def test_json_keepalive_fast_reply_unchanged(monkeypatch):

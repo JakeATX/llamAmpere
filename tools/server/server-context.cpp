@@ -12186,11 +12186,11 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         bool first_timeout = false;
         const int64_t t_first = ggml_time_ms();
         server_task_result_ptr first_err;
-        const int first_rc = collect(rd, [&req, &first_timeout, t_first, keepalive_s]() {
+        const int first_rc = collect(rd, [&req, &rd, &first_timeout, t_first, keepalive_s]() {
             if (req.should_stop()) {
                 return true;
             }
-            if (ggml_time_ms() - t_first > (int64_t) keepalive_s * 1000) {
+            if (!rd.queue_tasks.is_terminated() && ggml_time_ms() - t_first >= (int64_t) keepalive_s * 1000) {
                 first_timeout = true;
                 return true;
             }
@@ -12213,9 +12213,9 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         res->status       = 200;
         res->content_type = "application/json; charset=utf-8";
         res->data         = " ";
-        res->set_next([res_this = res.get(), collected, collect, build_final, keepalive_s](std::string & output) -> bool {
+        res->next = [res_this = res.get(), collected, collect, build_final, keepalive_s](std::string & output) -> bool {
             try {
-                if (res_this->should_stop()) {
+                if (!res_this->conn_alive()) {
                     return false;
                 }
                 if (!res_this->data.empty()) {
@@ -12227,10 +12227,10 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                 const int64_t t_start = ggml_time_ms();
                 server_task_result_ptr err;
                 const int rc = collect(res_this->rd, [res_this, &timeout, t_start, keepalive_s]() {
-                    if (res_this->should_stop()) {
+                    if (!res_this->conn_alive()) {
                         return true;
                     }
-                    if (ggml_time_ms() - t_start > (int64_t) keepalive_s * 1000) {
+                    if (!res_this->rd.queue_tasks.is_terminated() && ggml_time_ms() - t_start >= (int64_t) keepalive_s * 1000) {
                         timeout = true;
                         return true;
                     }
@@ -12253,7 +12253,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                 output = safe_json_to_str({{ "error", format_error_response(e.what(), ERROR_TYPE_SERVER) }});
                 return false;
             }
-        });
+        };
     } else {
         // in streaming mode, the first error must be treated as non-stream response
         // this is to match the OAI API behavior
