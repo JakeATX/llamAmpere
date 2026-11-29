@@ -1706,6 +1706,9 @@ struct server_slot {
         spec_tree1 = common_tree1seq();
         spec_tree1_b0 = -1;
         spec_tree1_cols.clear();
+        if (ctx_tgt && common_tree1seq_on()) {
+            llama_tree1seq_set(ctx_tgt, id, nullptr, 0);
+        }
         if (common_spec_tree_any()) {
             spec_replay_prefix.clear();
         }
@@ -2042,11 +2045,22 @@ struct server_slot {
                 spec_tree1 = common_tree1seq();
             }
             if (spec_tree1.size() > spec_draft.size() + 1) {
-                const int32_t b0 = spec_i_batch[0];
-                spec_tree1_b0 = b0;
-                for (size_t c = spec_draft.size() + 1; c < spec_tree1.size(); ++c) {
-                    add_ok &= batch.add(id, spec_tree1.tok[c], spec_tree_pos0 + spec_tree1.depth[c], true, false);
-                    batch.tokens.back().tree_hidden = true;
+                const int32_t b0     = spec_i_batch[0];
+                const int32_t n_cols = (int32_t) spec_tree1.size();
+                const int32_t n_ub   = (int32_t) llama_n_ubatch(ctx_tgt);
+                const int32_t n_b    = (int32_t) llama_n_batch(ctx_tgt);
+                if (b0 + n_cols <= batch.n_tokens_alloc &&
+                        n_ub > 0 && b0 / n_ub == (b0 + n_cols - 1) / n_ub &&
+                        n_b  > 0 && b0 / n_b  == (b0 + n_cols - 1) / n_b) {
+                    spec_tree1_b0 = b0;
+                    for (size_t c = spec_draft.size() + 1; c < spec_tree1.size(); ++c) {
+                        add_ok &= batch.add(id, spec_tree1.tok[c], spec_tree_pos0 + spec_tree1.depth[c], true, false);
+                        batch.tokens.back().tree_hidden = true;
+                    }
+                    GGML_ASSERT(llama_tree1seq_set(ctx_tgt, id, spec_tree1.parent.data(), n_cols));
+                } else {
+                    spec_tree1 = common_tree1seq();
+                    spec_tree1_b0 = -1;
                 }
             }
 
@@ -3790,7 +3804,8 @@ private:
 
         ctx_tgt_seq_rm_type = common_context_can_seq_rm(ctx_tgt);
         if (spec_tree1seq) {
-            if (const char * why = llama_tree1seq_unsupported(ctx_tgt)) {
+            const char * why = split_ovl_window > 0 ? "split overlap chain-ahead (LLAMA_SPLIT_OVERLAP)" : llama_tree1seq_unsupported(ctx_tgt);
+            if (why) {
                 SRV_WRN("[TREE1SEQ] refused: %s; drafts stay chains\n", why);
                 spec_tree1seq = false;
                 spec_tree_n   = 0;
@@ -8958,7 +8973,7 @@ private:
                 }
             }
 
-            if (spec_tree_n > 0) {
+            if (spec_tree_n > 0 && !(spec_tree1seq && verify_capacity > 0 && generating.size() > 1)) {
                 spec_tree_prepare(slot);
             }
             if (spec_leaf_on) {
@@ -10822,6 +10837,11 @@ private:
                     throw std::runtime_error(string_format("speculative batch index %d is not inside the current sub-batch [%d, %d)", i, off, off + n_batch_tokens));
                 }
             }
+            if (slot.spec_tree1_b0 >= 0 && (!is_inside_view(slot.spec_tree1_b0) ||
+                    !is_inside_view(slot.spec_tree1_b0 + (int32_t) slot.spec_tree1.size() - 1))) {
+                throw std::runtime_error(string_format("tree1seq batch range [%d, %d) is not inside the current sub-batch [%d, %d)",
+                        slot.spec_tree1_b0, slot.spec_tree1_b0 + (int32_t) slot.spec_tree1.size(), off, off + n_batch_tokens));
+            }
         });
 
         auto accept_special_token = [&](server_slot & slot, llama_token token) {
@@ -11103,7 +11123,7 @@ private:
                             llama_tokens pre = before;
                             const auto w = common_tree1seq_walk(slot.spec_tree1, (int32_t) n0, x,
                                     [&](int32_t col) {
-                                        const llama_token y = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, slot.spec_tree1_b0 + col);
+                                        const llama_token y = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, slot.spec_tree1_b0 - off + col);
                                         common_sampler_accept(slot.smpl.get(), y, true);
                                         return y;
                                     },
@@ -11444,14 +11464,14 @@ private:
                     tree_k     = -1;
                 }
                 if (tree_k >= 0) {
-                    if (!spec_tree1seq_commit_dft(slot, n_accepted + 1)) {
+                    if (!spec_tree1seq_commit_dft(slot, n_accepted + 1, off)) {
                         SLT_WRN(slot, "%s", "[TREE1SEQ] drafter feature commit failed\n");
                     }
                     if (slot.task->params.sampling.n_probs > 0 && !slot.task->params.post_sampling_probs) {
                         for (size_t j = 0; j < tree_ext.size(); ++j) {
                             completion_token_output r;
                             r.tok = tree_ext[j];
-                            populate_token_probs(slot, r, false, params_base.special, slot.spec_tree1_b0 + slot.spec_tree1_cols[j]);
+                            populate_token_probs(slot, r, false, params_base.special, slot.spec_tree1_b0 - off + slot.spec_tree1_cols[j]);
                             pre_sample_probs.push_back(std::move(r));
                         }
                     }
@@ -11603,19 +11623,22 @@ private:
     // sequence (handle_last_sampled_token), so no in-place recurrent rollback is needed either (plain KV only).
     void spec_tree1seq_prepare(server_slot & slot) {
         const auto & draft = slot.spec_draft;
+        const int32_t max_cols = std::min<int32_t>({
+            common_tree1seq_cols(),
+            (int32_t) llama_n_ubatch(ctx_tgt),
+            (int32_t) llama_n_batch(ctx_tgt),
+            (int32_t) std::max<int64_t>(0, (int64_t) slot.n_ctx - (int64_t) slot.prompt.n_tokens()),
+        });
         if (draft.empty() || slot.spec_smpl_after_verify || slot.spec_is_replay || slot.prompt.tokens.has_mtmd ||
-                !slot.spec_replay_prefix.empty() || (int32_t) draft.size() + 1 >= common_tree1seq_cols()) {
+                !slot.spec_replay_prefix.empty() || (int32_t) draft.size() + 1 >= max_cols) {
             return;
         }
         const common_spec_tree_marg * marg = common_speculative_get_tree_marg(spec.get(), slot.id);
         if (!marg || marg->chain.size() < draft.size() || !std::equal(draft.begin(), draft.end(), marg->chain.begin())) {
             return; // not a block draft with candidates (copy span, other drafter, failed walk)
         }
-        if (common_tree1seq_cols() > (int32_t) llama_n_ubatch(ctx_tgt)) {
-            return;
-        }
         const auto paths = common_spec_tree_build(*marg, draft.size(), spec_tree_n, common_spec_tree_branch());
-        auto tree = common_tree1seq_build(slot.sampled, draft, paths, common_tree1seq_cols());
+        auto tree = common_tree1seq_build(slot.sampled, draft, paths, max_cols);
         if (tree.size() <= draft.size() + 1) {
             return; // no extra column fits
         }
@@ -11664,19 +11687,39 @@ private:
 
     // TREE1SEQ: the drafter takes the target features of the branch the walk took (columns spec_tree1_cols, depths
     // d0, d0 + 1, ...) as the slot's committed rows, in place of the chain's rows it got during the verify decode
-    bool spec_tree1seq_commit_dft(const server_slot & slot, size_t d0) {
+    bool spec_tree1seq_commit_dft(const server_slot & slot, size_t d0, int32_t off) {
         const auto & cols = slot.spec_tree1_cols;
-        const int32_t end = slot.spec_tree1_b0 + cols.back();
-        common_batch b(ctx_tgt);
-        size_t k = 0;
-        for (int32_t i = 0; i <= end; ++i) {
-            // rows that are not on the branch: a sequence id past the drafter's skips them
-            const bool mine = k < cols.size() && i == slot.spec_tree1_b0 + cols[k];
-            b.add(0, mine ? slot.spec_tree_pos0 + (llama_pos) (d0 + k) : 0,
-                  mine ? (llama_seq_id) slot.id : (llama_seq_id) params_base.n_parallel, false);
-            k += mine ? 1 : 0;
+        if (cols.empty()) {
+            return true;
         }
-        return common_speculative_process(spec.get(), b);
+        // trim the rejected chain rows from the draft context before feeding the winning branch's rows at depths d0..
+        if (ctx_dft != nullptr) {
+            llama_synchronize(ctx_dft);
+            if (!llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, slot.spec_tree_pos0 + (llama_pos) d0, -1)) {
+                return false;
+            }
+        }
+        const int32_t b0 = slot.spec_tree1_b0 - off;
+        // common_speculative_process assumes one contiguous span per sequence, so send each contiguous run of cols
+        for (size_t k0 = 0; k0 < cols.size(); ) {
+            size_t k1 = k0 + 1;
+            while (k1 < cols.size() && cols[k1] == cols[k1 - 1] + 1) {
+                ++k1;
+            }
+            const int32_t beg = b0 + cols[k0];
+            const int32_t end = b0 + cols[k1 - 1];
+            common_batch b(ctx_tgt);
+            for (int32_t i = 0; i <= end; ++i) {
+                const bool mine = i >= beg;
+                b.add(0, mine ? slot.spec_tree_pos0 + (llama_pos) (d0 + k0 + (size_t) (i - beg)) : 0,
+                      mine ? (llama_seq_id) slot.id : (llama_seq_id) params_base.n_parallel, false);
+            }
+            if (!common_speculative_process(spec.get(), b)) {
+                return false;
+            }
+            k0 = k1;
+        }
+        return true;
     }
 
     // TREELITE-b: pick this round's leaf from the drafter's per-depth candidates (handle_last_sampled_token adds it)

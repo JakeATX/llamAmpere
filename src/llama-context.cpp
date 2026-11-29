@@ -15475,6 +15475,9 @@ const char * llama_tree1seq_declined(llama_context * ctx, llama_seq_id seq) {
 
 bool llama_tree1seq_commit(llama_context * ctx, llama_seq_id seq, const int32_t * path_cols, int32_t n) {
     llama_memory_t mem = ctx ? ctx->get_memory() : nullptr;
+    if (ctx && mem) {
+        ctx->synchronize(); // the verify graph is done before its rows move
+    }
     if (auto * kv = dynamic_cast<llama_kv_cache *>(mem)) {
         return kv->tree1seq_commit(seq, path_cols, n, ctx);
     }

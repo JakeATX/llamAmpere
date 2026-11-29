@@ -519,6 +519,7 @@ public:
     void tree1seq_check_batch(const llama_batch & batch);
     void tree1seq_plan(const std::vector<llama_ubatch> & ubatches, const slot_info_vec_t & sinfos);
     void tree1seq_sj_capture_pre(const slot_info & sinfo, const llama_ubatch & ubatch);
+    bool tree1seq_has_any() const { return !tree1.empty(); }
     void tree1seq_record(const slot_info & sinfo, const llama_ubatch & ubatch);
     void tree1seq_end(const std::vector<llama_ubatch> & ubatches); // the decode context of these ubatches is gone
     void tree1seq_b1_decline(); // INKB1 replay applies every ubatch up front: chain fallback
