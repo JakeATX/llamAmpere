@@ -313,7 +313,19 @@ void llama_model_inkling2::load_arch_tensors(llama_model_loader & ml) {
 
         // relative-position bias
         layer.attn_rel      = create_tensor(tn(LLM_TENSOR_ATTN_REL,      "weight", i), {n_embd, n_rel*n_head}, 0);
-        layer.attn_rel_bias = create_tensor(tn(LLM_TENSOR_ATTN_REL_BIAS, "weight", i), {n_rel, n_extent}, 0);
+        // [FARBIASQD] LLAMA_INK_FARBIAS_QD=1 (default off): an LSA layer may carry a (n_rel, n_extent + 1) bias table whose
+        // last column is a learned query-dependent far-bias row (it replaces the zero pad row); off = the plain table only
+        static const bool far_qd = [] { const char * e = getenv("LLAMA_INK_FARBIAS_QD"); return e && atoi(e) != 0; }();
+        const auto rel_bias_tn = tn(LLM_TENSOR_ATTN_REL_BIAS, "weight", i);
+        int64_t n_rel_extent = n_extent;
+        if (far_qd && hparams.is_lsa_layer(i)) {
+            if (const ggml_tensor * rb_meta = ml.get_tensor_meta(rel_bias_tn.str().c_str())) {
+                if (rb_meta->ne[1] == n_extent + 1) {
+                    n_rel_extent = n_extent + 1;
+                }
+            }
+        }
+        layer.attn_rel_bias = create_tensor(rel_bias_tn, {n_rel, n_rel_extent}, 0);
         layer.attn_rel_clip = create_tensor(tn(LLM_TENSOR_ATTN_REL_CLIP, "weight", i), {n_rel, n_head}, 0);
 
         // short convolutions
@@ -822,7 +834,12 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         }
 
         // project r on the bias table first, then gather by distance: only the gathered bias is n_kv x n_tokens x n_head
-        ggml_tensor * table = ggml_mul_mat(ctx0, ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0), Rcur);
+        // [FARBIASQD] a table loaded with the far column (LLAMA_INK_FARBIAS_QD=1 only) is used as is instead of padded
+        static const bool far_qd_g = [] { const char * e = getenv("LLAMA_INK_FARBIAS_QD"); return e && atoi(e) != 0; }();
+        ggml_tensor * rel_bias_pad = (far_qd_g && hparams.is_lsa_layer(il) && layer.attn_rel_bias->ne[1] == (int64_t) hparams.n_relative_extent + 1)
+            ? layer.attn_rel_bias
+            : ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0);
+        ggml_tensor * table = ggml_mul_mat(ctx0, rel_bias_pad, Rcur);
 
         // the sink logit t is per query: exp(s - t)/(1 + sum(exp(s - t))) = exp(s)/(exp(t) + sum(exp(s))), with a zero sink
         table = ggml_sub(ctx0, table, sinks_3d);
