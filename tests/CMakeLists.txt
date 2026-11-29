@@ -366,7 +366,7 @@ set_tests_properties(test-generate-models PROPERTIES
 )
 
 # FMTBEAT-DIET encode tool on the generated inkling2 model (tools/inkling-diet; needs the tools tree)
-if (LLAMA_BUILD_TOOLS AND LLAMA_BUILD_COMMON)
+if (LLAMA_BUILD_TOOLS AND LLAMA_BUILD_COMMON AND NOT EMSCRIPTEN)
     add_custom_target(test-inkling-diet DEPENDS llama-inkling-diet test-llama-archs)
     add_test(NAME test-inkling-diet
         COMMAND ${CMAKE_COMMAND} -DDIET=$<TARGET_FILE:llama-inkling-diet> -DMODEL=${MODEL_DIR}inkling2-moe.gguf

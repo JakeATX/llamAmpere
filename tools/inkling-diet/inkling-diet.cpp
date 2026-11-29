@@ -124,7 +124,7 @@ struct gguf_file {
         path = p;
         gguf_init_params ip = { /*no_alloc =*/ true, /*ctx =*/ &ctx };
         gg = gguf_init_from_file(p.c_str(), ip);
-        f  = fopen(p.c_str(), "rb");
+        f  = ggml_fopen(p.c_str(), "rb");
         if (gg == nullptr || f == nullptr) {
             fprintf(stderr, "inkling-diet: cannot open %s\n", p.c_str());
             return false;
@@ -183,14 +183,14 @@ static bool src_f32(const gguf_file & src, const ggml_tensor * like, std::vector
 
 static bool quantize_tensor(const diet_args & a, ggml_type ty, const std::vector<float> & x, int64_t n_per_row,
         int64_t nrows, const float * imat, std::vector<uint8_t> & q) {
-    const size_t row_size = ggml_row_size(ty, n_per_row);
-    q.resize(row_size*nrows);
     if (n_per_row % ggml_blck_size(ty) != 0) {
         return false;
     }
     if (ggml_quantize_requires_imatrix(ty) && imat == nullptr) {
         return false;
     }
+    const size_t row_size = ggml_row_size(ty, n_per_row);
+    q.resize(row_size*nrows);
     ggml_quantize_init(ty);
     const int nt = std::max(1, std::min<int>(a.threads, (int) nrows));
     const int64_t per = (nrows + nt - 1)/nt;
@@ -212,7 +212,7 @@ static bool quantize_tensor(const diet_args & a, ggml_type ty, const std::vector
     for (size_t g : got) {
         total += g;
     }
-    return total == q.size();
+    return total == q.size() && ggml_validate_row_data(ty, q.data(), q.size());
 }
 
 static double rel_rmse(const std::vector<float> & ref, const std::vector<float> & y) {
@@ -244,22 +244,36 @@ static int run_diet(const diet_args & a) {
             return 1;
         }
         for (const auto & [name, e] : im.entries) {
-            const int64_t nc = std::max<int64_t>(1, (int64_t) e.counts.size());
-            const int64_t ne0 = (int64_t) e.sums.size()/nc;
-            if (im.is_legacy || nc != 1) {
+            if (e.counts.size() != 1 || e.sums.empty()) {
                 continue; // non-expert roles only: one matrix per entry
             }
+            const int64_t ne0 = (int64_t) e.sums.size();
             std::vector<float> v(ne0, 1.0f);
-            const float c = e.counts.empty() ? 0.0f : (float) e.counts[0];
-            for (int64_t i = 0; i < ne0 && c > 0.0f; ++i) {
-                v[i] = e.sums[i]/c;
+            const float c = (float) e.counts[0];
+            for (int64_t i = 0; i < ne0; ++i) {
+                if (c > 0.0f) {
+                    v[i] = e.sums[i]/c;
+                } else if (im.is_legacy) {
+                    v[i] = e.sums[i];
+                }
+                if (!std::isfinite(v[i])) {
+                    fprintf(stderr, "inkling-diet: non-finite imatrix value in %s\n", name.c_str());
+                    return 1;
+                }
             }
             imat[name] = std::move(v);
+        }
+        if (imat.empty()) {
+            fprintf(stderr, "inkling-diet: imatrix %s has no usable single-matrix entries\n", a.imatrix.c_str());
+            return 1;
         }
     }
 
     gguf_context * out = gguf_init_empty();
     gguf_set_kv(out, base.gg);
+    if (gguf_get_alignment(base.gg) != gguf_get_alignment(out)) {
+        gguf_set_val_u32(out, GGUF_KEY_GENERAL_ALIGNMENT, (uint32_t) gguf_get_alignment(out));
+    }
     const int64_t n_t = gguf_get_n_tensors(base.gg);
     std::vector<ggml_type> tgt(n_t, GGML_TYPE_COUNT);
     std::string recipe;
@@ -298,7 +312,7 @@ static int run_diet(const diet_args & a) {
         return 0;
     }
 
-    FILE * fo = fopen((a.out + ".tmp").c_str(), "wb");
+    FILE * fo = ggml_fopen((a.out + ".tmp").c_str(), "wb");
     if (fo == nullptr) {
         fprintf(stderr, "inkling-diet: cannot write %s.tmp\n", a.out.c_str());
         gguf_free(out);
@@ -335,7 +349,15 @@ static int run_diet(const diet_args & a) {
     }
     ok = fclose(fo) == 0 && ok;
     gguf_free(out);
-    if (!ok || rename((a.out + ".tmp").c_str(), a.out.c_str()) != 0) {
+    if (!ok) {
+        remove((a.out + ".tmp").c_str());
+        return 1;
+    }
+#ifdef _WIN32
+    remove(a.out.c_str());
+#endif
+    if (rename((a.out + ".tmp").c_str(), a.out.c_str()) != 0) {
+        fprintf(stderr, "inkling-diet: cannot rename %s.tmp to %s\n", a.out.c_str(), a.out.c_str());
         remove((a.out + ".tmp").c_str());
         return 1;
     }
@@ -349,10 +371,11 @@ static int run_verify(const diet_args & a) {
         return 1;
     }
     const int64_t kid = gguf_find_key(o.gg, KV_DIET);
-    if (kid < 0) {
-        fprintf(stderr, "VERIFY FAIL: no %s key\n", KV_DIET);
+    if (kid < 0 || gguf_get_kv_type(o.gg, kid) != GGUF_TYPE_STRING) {
+        fprintf(stderr, "VERIFY FAIL: no string %s key\n", KV_DIET);
         return 1;
     }
+    int fails = 0, n_same = 0, n_diet = 0;
     std::map<std::string, std::string> recipe;
     {
         const std::string r = gguf_get_val_str(o.gg, kid);
@@ -362,12 +385,15 @@ static int run_verify(const diet_args & a) {
             if (c == std::string::npos) { c = r.size(); }
             const std::string item = r.substr(p, c - p);
             const size_t eq = item.find('=');
-            if (eq != std::string::npos) { recipe[item.substr(0, eq)] = item.substr(eq + 1); }
+            if (eq == std::string::npos || eq == 0 || eq + 1 >= item.size()) {
+                fprintf(stderr, "VERIFY FAIL: malformed %s entry '%s'\n", KV_DIET, item.c_str()); fails++;
+            } else {
+                recipe[item.substr(0, eq)] = item.substr(eq + 1);
+            }
             p = c + 1;
         }
     }
     const int64_t n_t = gguf_get_n_tensors(base.gg);
-    int fails = 0, n_same = 0, n_diet = 0;
     for (int64_t k = 0; k < gguf_get_n_kv(base.gg); ++k) {
         const char * key = gguf_get_key(base.gg, k);
         const int64_t ok = gguf_find_key(o.gg, key);
@@ -390,6 +416,12 @@ static int run_verify(const diet_args & a) {
         const char * name = gguf_get_tensor_name(base.gg, i);
         const int64_t oi = gguf_find_tensor(o.gg, name);
         if (oi < 0) { fprintf(stderr, "VERIFY FAIL: %s missing\n", name); fails++; continue; }
+        const ggml_tensor * t  = ggml_get_tensor(base.ctx, name);
+        const ggml_tensor * to = ggml_get_tensor(o.ctx, name);
+        if (t == nullptr || to == nullptr || !ggml_are_same_shape(to, t)) {
+            fprintf(stderr, "VERIFY FAIL: %s shape differs from BASE\n", name); fails++;
+            continue;
+        }
         const auto it = recipe.find(name);
         if (it == recipe.end()) {
             if (!o.read(oi, bo) || !base.read(i, bb) || bo != bb || gguf_get_tensor_type(o.gg, oi) != gguf_get_tensor_type(base.gg, i)) {
@@ -404,18 +436,23 @@ static int run_verify(const diet_args & a) {
             continue;
         }
         const ggml_type ty = gguf_get_tensor_type(o.gg, oi);
-        const ggml_tensor * t = ggml_get_tensor(base.ctx, name);
-        if (!same_ci(ggml_type_name(ty), it->second.c_str()) || !o.read(oi, bo) || !src_f32(src, t, x)) {
+        const ggml_type_traits * tr = ggml_get_type_traits(ty);
+        if (!target_ok(ty) || tr->to_float == nullptr || !same_ci(ggml_type_name(ty), it->second.c_str()) || !o.read(oi, bo) || !src_f32(src, t, x)) {
             fprintf(stderr, "VERIFY FAIL: %s type %s (recipe %s) or read\n", name, ggml_type_name(ty), it->second.c_str()); fails++;
             continue;
         }
         y.resize(x.size());
-        ggml_get_type_traits(ty)->to_float(bo.data(), y.data(), (int64_t) y.size());
+        tr->to_float(bo.data(), y.data(), (int64_t) y.size());
         const double e = rel_rmse(x, y);
         worst = std::max(worst, e);
         n_diet++;
         if (!(e <= a.max_rel_rmse)) {
             fprintf(stderr, "VERIFY FAIL: %s rel RMSE %.4f > %.4f\n", name, e, a.max_rel_rmse); fails++;
+        }
+    }
+    for (const auto & kv : recipe) {
+        if (gguf_find_tensor(base.gg, kv.first.c_str()) < 0) {
+            fprintf(stderr, "VERIFY FAIL: %s in %s does not exist in BASE\n", kv.first.c_str(), KV_DIET); fails++;
         }
     }
     printf("VERIFY %s: %d byte-identical, %d re-quantized (worst rel RMSE %.4f), %d failures\n", fails ? "FAIL" : "OK", n_same,
@@ -441,10 +478,11 @@ int main(int argc, char ** argv) {
         else if (k == "--dry-run") { a.dry_run = true; }
         else if (k == "--attn-type" || k == "--embd-type" || k == "--from") {
             const std::string v = val();
-            if (k == "--from" && v == "any") { a.from_any = true; continue; }
+            if (k == "--from" && same_ci(v.c_str(), "any")) { a.from_any = true; continue; }
             const ggml_type t = type_by_name(v);
             if (t == GGML_TYPE_COUNT) { fprintf(stderr, "inkling-diet: unknown type %s\n", v.c_str()); return 2; }
-            (k == "--attn-type" ? a.attn : k == "--embd-type" ? a.embd : a.from) = t;
+            if (k == "--from") { a.from_any = false; a.from = t; }
+            else { (k == "--attn-type" ? a.attn : a.embd) = t; }
         } else {
             usage(argv[0]);
             return 2;
