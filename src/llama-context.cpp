@@ -1515,10 +1515,12 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                 ggml_backend_dev_t other_embd_dev = (model_other->tok_embd && model_other->tok_embd->buffer)
                         ? ggml_backend_buft_get_device(ggml_backend_buffer_get_type(model_other->tok_embd->buffer))
                         : nullptr;
+                // only the Gemma 4 assistant drops the target's Meta backend (its shared KV is mirrored onto its own GPU).
+                // A DFlash/DSpine drafter keeps it: device-side layer-input injection reads the target's Meta buffer
+                // through that backend (supports_embd_row), so it must stay as in the flag-off -devd path.
                 const bool local_single_card_draft = llama_ts_draft_one_card_env() &&
                         model.split_mode() != LLAMA_SPLIT_MODE_TENSOR &&
-                        (model.arch == LLM_ARCH_GEMMA4_ASSISTANT ||
-                         (model.arch == LLM_ARCH_DFLASH && (model.output != nullptr || cparams.output_dev != nullptr)));
+                        model.arch == LLM_ARCH_GEMMA4_ASSISTANT;
                 for (const auto & dev_other : model_other->devices) {
                     if (local_single_card_draft &&
                             ggml_backend_dev_type(dev_other.dev) == GGML_BACKEND_DEVICE_TYPE_META &&
