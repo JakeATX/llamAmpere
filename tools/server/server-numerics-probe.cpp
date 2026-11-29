@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cinttypes>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -46,6 +47,7 @@ static bool probe_once(llama_context * ctx, const llama_tokens & toks, int n_voc
     const int rc = llama_decode(ctx, batch);
     llama_batch_free(batch);
     if (rc != 0) {
+        llama_synchronize(ctx);
         llama_memory_seq_rm(mem, 0, -1, -1);
         err = "probe decode failed (rc " + std::to_string(rc) + ")";
         return false;
@@ -59,6 +61,15 @@ static bool probe_once(llama_context * ctx, const llama_tokens & toks, int n_voc
     logits.assign(l, l + n_vocab);
     llama_memory_seq_rm(mem, 0, -1, -1);
     return true;
+}
+
+static bool has_nonfinite(const std::vector<float> & logits) {
+    for (float v : logits) {
+        if (!std::isfinite(v)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 static uint64_t rank_hash(const std::vector<float> & logits) {
@@ -78,7 +89,15 @@ bool server_numerics_probe(llama_context * ctx, std::string & out, std::string &
         err = "pooled (embedding) context";
         return false;
     }
+    if (!llama_model_has_decoder(model) || llama_model_has_encoder(model)) {
+        err = "non-decoder or encoder-decoder model";
+        return false;
+    }
     const int n_vocab = llama_vocab_n_tokens(vocab);
+    if (n_vocab <= 0) {
+        err = "empty vocab";
+        return false;
+    }
 
     // fixed text: words, digits and punctuation, so the probe crosses several embedding rows and positions
     static const char * probe_text = "Numerics probe: The quick brown fox jumps over the lazy dog, 0123456789 times.";
@@ -93,8 +112,16 @@ bool server_numerics_probe(llama_context * ctx, std::string & out, std::string &
     }
 
     std::vector<float> a, b;
-    if (!probe_once(ctx, toks, n_vocab, a, err) || !probe_once(ctx, toks, n_vocab, b, err)) {
+    const bool ok = probe_once(ctx, toks, n_vocab, a, err) && probe_once(ctx, toks, n_vocab, b, err);
+    llama_perf_context_reset(ctx);
+    if (!ok) {
         return false;
+    }
+
+    if (has_nonfinite(a) || has_nonfinite(b)) {
+        LOG_WRN("%s", "prompt cache numerics probe: non-finite logits; disk entries from other processes will not be restored\n");
+        out = string_format("unstable:%lld", (long long) std::chrono::steady_clock::now().time_since_epoch().count());
+        return true;
     }
 
     const uint64_t tok_h = fnv1a(FNV_OFFSET, toks.data(), toks.size()*sizeof(llama_token));
