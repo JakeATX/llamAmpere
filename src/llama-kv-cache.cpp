@@ -667,7 +667,8 @@ llama_kv_cache::llama_kv_cache(
                 ggml_backend_dev_t src_dev = (layer_share.k && layer_share.k->buffer)
                         ? ggml_backend_buft_get_device(ggml_backend_buffer_get_type(layer_share.k->buffer))
                         : nullptr;
-                const bool need_meta_mirror = src_dev != nullptr &&
+                const bool need_meta_mirror = llama_ts_draft_one_card_env() &&
+                        src_dev != nullptr &&
                         ggml_backend_dev_type(src_dev) == GGML_BACKEND_DEVICE_TYPE_META &&
                         dst_dev != nullptr &&
                         ggml_backend_dev_type(dst_dev) != GGML_BACKEND_DEVICE_TYPE_META &&

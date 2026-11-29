@@ -3,6 +3,7 @@
 #include "llama-graph.h"
 #include "llama.h"
 
+#include <cstdlib>
 #include <functional>
 #include <map>
 #include <memory>
@@ -17,6 +18,13 @@ class llama_io_write_i;
 class llama_io_read_i;
 
 class llama_kv_cache;
+
+// GGML_TS_DRAFT_ONE_CARD=<dev index> (default off): set and non-empty = the single-card drafter paths may engage.
+// Every L3-only path (shared KV mirror, Meta backend skip, fit matching) checks this so flag-off runs are unchanged.
+static inline bool llama_ts_draft_one_card_env() {
+    const char * e = std::getenv("GGML_TS_DRAFT_ONE_CARD");
+    return e != nullptr && e[0] != '\0';
+}
 
 // A sub-cache eligible for the shared CUDA phase-arena streaming runtime
 // (block KV streaming - see llama-context.cpp's kv_stream_switch_phase and

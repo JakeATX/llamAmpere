@@ -1515,7 +1515,8 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                 ggml_backend_dev_t other_embd_dev = (model_other->tok_embd && model_other->tok_embd->buffer)
                         ? ggml_backend_buft_get_device(ggml_backend_buffer_get_type(model_other->tok_embd->buffer))
                         : nullptr;
-                const bool local_single_card_draft = model.split_mode() != LLAMA_SPLIT_MODE_TENSOR &&
+                const bool local_single_card_draft = llama_ts_draft_one_card_env() &&
+                        model.split_mode() != LLAMA_SPLIT_MODE_TENSOR &&
                         (model.arch == LLM_ARCH_GEMMA4_ASSISTANT ||
                          (model.arch == LLM_ARCH_DFLASH && (model.output != nullptr || cparams.output_dev != nullptr)));
                 for (const auto & dev_other : model_other->devices) {
