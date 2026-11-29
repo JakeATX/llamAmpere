@@ -76,7 +76,7 @@ llama_memory_hybrid_iswa::llama_memory_hybrid_iswa(
             [&](int32_t il) { return hparams.is_recr(il); }
             : filter_recr
     )),
-    ragged_arch(model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP) {} // the loop graph = the inkling2 graph per visit
+    ragged_arch((model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP) && !v_trans) {} // the loop graph = the inkling2 graph per visit; -fa off (v_trans) has no ragged attention
 
 llama_memory_context_ptr llama_memory_hybrid_iswa::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
     do {
