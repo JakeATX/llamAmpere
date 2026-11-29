@@ -13,6 +13,8 @@
 
 #include <cstdlib>
 
+bool ggml_cuda_sj_kvarn_gqa12_enabled();
+
 #ifndef GGML_SJKVARN_TRELLIS_PREFILL_MIB_DEFAULT
 #define GGML_SJKVARN_TRELLIS_PREFILL_MIB_DEFAULT 64
 #endif
@@ -284,7 +286,8 @@ static fattn_sj_kvarn_prefill_plan fattn_sj_kvarn_prefill_make_plan(const int cc
     }();
     // partial launch uses ncols2 = 8 (early_v = false); padded GQA heads read sinks past dst->src[4]
     const bool chunk_ok = !lse && kv_chunks && dst->src[3] != nullptr && dst->src[3]->ne[2] == 1 && dst->src[3]->ne[3] == 1 &&
-            Q->ne[2] % K->ne[2] == 0 && gqa <= 8 && (dst->src[4] == nullptr || gqa == 8) && ggml_is_contiguous(dst);
+            Q->ne[2] % K->ne[2] == 0 && (gqa <= 8 || (trellis && gqa == 12 && ggml_cuda_sj_kvarn_gqa12_enabled())) &&
+            (dst->src[4] == nullptr || gqa == 8) && ggml_is_contiguous(dst);
     // [TRPF] KV chunks: K/V chunk (all heads) + one launch's partials + metas + the running (max, sum) per row
     auto make_chunked = [&]() {
         const size_t n_head = Q->ne[2];
@@ -515,7 +518,11 @@ bool ggml_cuda_flash_attn_ext_sj_kvarn_prefill(ggml_backend_cuda_context & ctx, 
                 out.view_src = nullptr;
                 out.view_offs = 0;
                 ggml_cuda_flash_attn_ext_set_rows_window(q0, c0); // src[8] rows hold node cells for all queries
-                ggml_cuda_sj_kvarn_prefill_partial(ctx, &out, parts, meta);
+                if (trellis && gqa == 12 && ggml_cuda_sj_kvarn_gqa12_enabled()) {
+                    ggml_cuda_flash_attn_ext_mma_f16_partial_case<256, 256, 16, 4>(ctx, &out, parts, meta);
+                } else {
+                    ggml_cuda_sj_kvarn_prefill_partial(ctx, &out, parts, meta);
+                }
                 ggml_cuda_flash_attn_ext_set_rows_window(0, 0);
                 const size_t row0 = size_t(q0)*n_head;
                 ggml_cuda_sj_kvarn_prefill_accumulate(parts, meta, acc + row0*256, acc_meta + row0,
@@ -633,6 +640,8 @@ bool ggml_cuda_flash_attn_ext_sj_kvarn_prefill(ggml_backend_cuda_context & ctx, 
             ggml_cuda_flash_attn_ext_mma_f16_case<256, 256, 32, 2>(ctx, &out);
         } else if (hq4 == 1) {
             ggml_cuda_flash_attn_ext_mma_f16_case<256, 256, 64, 1>(ctx, &out);
+        } else if (trellis && gqa == 12 && ggml_cuda_sj_kvarn_gqa12_enabled()) {
+            ggml_cuda_flash_attn_ext_mma_f16_case<256, 256, 16, 4>(ctx, &out);
         } else if (gqa > 4) {
             ggml_cuda_flash_attn_ext_mma_f16_case<256, 256, 8, 8>(ctx, &out);
         } else if (gqa > 2) {

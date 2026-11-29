@@ -425,7 +425,12 @@ llama_model_qwen4exp::graph::build_hc_mix(
     if (lo_mm != nullptr) {
         static const bool hc_fused = [] { const char * e = getenv("LLAMA_HC_FUSED"); return !e || atoi(e) != 0; }();
         // [HCQ8] Q8_0 HC weights take the fused path only with LLAMA_HC_FUSED=1 set explicitly (default: unfused, as before HCQ8).
-        static const bool hc_fused_q8 = [] { const char * e = getenv("LLAMA_HC_FUSED"); return e && atoi(e) != 0; }();
+        // W-FN-3's GGML_CUDA_HC_Q8W=1 is an alias: the same cand HCQ8 kernels (cand9 merge: one Q8_0 HC implementation).
+        static const bool hc_fused_q8 = [] {
+            const char * e = getenv("LLAMA_HC_FUSED");
+            const char * w = getenv("GGML_CUDA_HC_Q8W");
+            return (e && atoi(e) != 0) || (w && atoi(w) != 0);
+        }();
         const auto plain_hc_mm = [](const ggml_tensor * t, const ggml_tensor * w, const ggml_tensor * src) {
             if (t->op != GGML_OP_MUL_MAT || t->src[0] != w || t->src[1] != src ||
                     (w->type != GGML_TYPE_BF16 && !(w->type == GGML_TYPE_Q8_0 && hc_fused_q8)) ||
@@ -455,16 +460,27 @@ llama_model_qwen4exp::graph::build_hc_mix(
             ggml_tensor * wn = ggml_reshape_2d(ctx0, w_norm, n_embd, hc);
             ggml_tensor * dn = ggml_dsv4_hc_down(ctx0, x3, wn, w_down, w_inject,
                     hparams.f_norm_rms_eps, 1.0f / (float) hc, 1.0f / (float) hc);
-            cb(dn, "hc_fused_down", il);
-            ggml_tensor * inj = nullptr;
-            if (w_inject) {
-                // already 2*sigmoid(inject/hc): build_hc_combine sees the HC_DOWN view and skips its activation
-                inj = ggml_view_2d(ctx0, dn, hc, nt, hc*sizeof(float), R*nt*sizeof(float));
-                cb(inj, "hc_inject", il);
+            // [BC-245] Q8_0 weights: the layer's device decides (its supports check owns the LLAMA_HC_DOWN_* variant
+            // parse, so the graph cannot drift from it). Declined = the unfused graph below on the same device, never a
+            // CPU run of the fused ops. BF16 weights skip the check and build exactly as before.
+            ggml_tensor * mixed_q8 = nullptr;
+            if (w_down->type == GGML_TYPE_Q8_0) {
+                ggml_backend_dev_t dev = il >= 0 ? model.dev_layer(il) : model.dev_output();
+                mixed_q8 = ggml_dsv4_hc_up(ctx0, x3, wn, dn, w_up, 1.0f / (float) hc);
+                ok = ggml_backend_dev_supports_op(dev, dn) && ggml_backend_dev_supports_op(dev, mixed_q8);
             }
-            ggml_tensor * mixed = ggml_dsv4_hc_up(ctx0, x3, wn, dn, w_up, 1.0f / (float) hc);
-            cb(mixed, "hc_mixed", il);
-            return { mixed, inj };
+            if (ok) {
+                cb(dn, "hc_fused_down", il);
+                ggml_tensor * inj = nullptr;
+                if (w_inject) {
+                    // already 2*sigmoid(inject/hc): build_hc_combine sees the HC_DOWN view and skips its activation
+                    inj = ggml_view_2d(ctx0, dn, hc, nt, hc*sizeof(float), R*nt*sizeof(float));
+                    cb(inj, "hc_inject", il);
+                }
+                ggml_tensor * mixed = mixed_q8 ? mixed_q8 : ggml_dsv4_hc_up(ctx0, x3, wn, dn, w_up, 1.0f / (float) hc);
+                cb(mixed, "hc_mixed", il);
+                return { mixed, inj };
+            }
         }
     }
 

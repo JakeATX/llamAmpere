@@ -311,6 +311,9 @@ static void ggml_cuda_flash_attn_ext_mma_sj_kvarn_switch_ncols2(ggml_backend_cud
     ggml_cuda_flash_attn_ext_mma_sj_kvarn_case<DKQ, DV, 8, 1>(ctx, dst);
 }
 
+// Defined in fattn-sjkvarn-lowbits-gqa12.cu (env GGML_SJKVARN_GQA12=1, default OFF).
+bool ggml_cuda_sj_kvarn_gqa12_enabled();
+
 // gate mirrored by ggml_cuda_flash_attn_ext_supported: widths the switch above can serve
 static inline bool ggml_cuda_flash_attn_ext_sj_kvarn_supported(const int cc, const ggml_tensor * dst) {
     const ggml_tensor * Q    = dst->src[0];
@@ -339,7 +342,8 @@ static inline bool ggml_cuda_flash_attn_ext_sj_kvarn_supported(const int cc, con
         memcpy(&softcap, (const float *) dst->op_params + 2, sizeof(float));
         const int body_type = ggml_get_op_params_i32(dst,7);
         const bool trellis3 = body_type == GGML_TYPE_I16 && (bits == ((3 << 8) | 3) || bits == ((3 << 8) | 2) || bits == ((2 << 8) | 2)); // 3-bit and 2-bit trellis stream payloads
-        if (gqa <= 4 || gqa > 8 || dst->src[4] != nullptr || softcap != 0 || !cp_async_available(cc) || (body_type != 0 && !trellis3)) {
+        const bool gqa_ok = (gqa > 4 && gqa <= 8) || (gqa == 12 && Q->ne[2] % K->ne[2] == 0 && ggml_cuda_sj_kvarn_gqa12_enabled());
+        if (!gqa_ok || dst->src[4] != nullptr || softcap != 0 || !cp_async_available(cc) || (body_type != 0 && !trellis3)) {
             return false;
         }
     }

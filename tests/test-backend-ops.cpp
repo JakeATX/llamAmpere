@@ -6536,22 +6536,35 @@ struct test_dsv4_hc_alignment : public test_dsv4_hc_fused {
     const bool up;
     const int weight_input;
     const int weight_offset;
+    const int row_stride_pad;
 
-    test_dsv4_hc_alignment(int x_offset, int norm_offset, bool up, int weight_input = -1, int weight_offset = 0)
-        : test_dsv4_hc_fused(512, 64, 1), x_offset(x_offset), norm_offset(norm_offset), up(up), weight_input(weight_input), weight_offset(weight_offset) {}
+    test_dsv4_hc_alignment(int x_offset, int norm_offset, bool up, int weight_input = -1, int weight_offset = 0,
+                           ggml_type wtype = GGML_TYPE_BF16, int row_stride_pad = 0)
+        : test_dsv4_hc_fused(512, 64, 1, true, true, 1, wtype),
+          x_offset(x_offset), norm_offset(norm_offset), up(up), weight_input(weight_input),
+          weight_offset(weight_offset), row_stride_pad(row_stride_pad) {}
 
     std::string op_desc(ggml_tensor *) override { return "HC_ALIGNMENT"; }
     std::string vars() override {
-        return VARS_TO_STR3(x_offset, norm_offset, up) + (weight_input < 0 ? "" : "," + VARS_TO_STR2(weight_input, weight_offset));
+        return VARS_TO_STR3(x_offset, norm_offset, up) +
+            (weight_input < 0 ? "" : "," + VARS_TO_STR2(weight_input, weight_offset)) +
+            (w_type == GGML_TYPE_BF16 ? "" : "," + VARS_TO_STR1(w_type)) +
+            (row_stride_pad == 0 ? "" : "," + VARS_TO_STR1(row_stride_pad));
     }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         auto weight = [&](int64_t cols, int64_t rows, int input) {
             if (weight_input != input) {
-                return ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, cols, rows);
+                return ggml_new_tensor_2d(ctx, w_type, cols, rows);
             }
-            ggml_tensor * base = ggml_new_tensor_1d(ctx, GGML_TYPE_BF16, cols*rows + weight_offset/sizeof(ggml_bf16_t));
-            return ggml_view_2d(ctx, base, cols, rows, cols*sizeof(ggml_bf16_t), weight_offset);
+            const size_t  row_bytes  = ggml_row_size(w_type, cols);
+            const size_t  nb1        = row_bytes + (size_t) row_stride_pad;
+            const size_t  ts         = ggml_type_size(w_type);
+            const int64_t bs         = ggml_blck_size(w_type);
+            const size_t  need_bytes = (size_t) weight_offset + (size_t) rows*nb1;
+            const int64_t n_blocks   = (int64_t) ((need_bytes + ts - 1)/ts);
+            ggml_tensor * base = ggml_new_tensor_1d(ctx, w_type, n_blocks*bs);
+            return ggml_view_2d(ctx, base, cols, rows, nb1, weight_offset);
         };
         ggml_tensor * x_base = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 4*n_embd + x_offset/sizeof(float));
         ggml_tensor * norm_base = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 4*n_embd + norm_offset/sizeof(float));
@@ -26433,6 +26446,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         for (int weight_offset : {0, 2, 8, 16}) {
             test_cases.emplace_back(new test_dsv4_hc_alignment(0, 0, weight_input == 2, weight_input, weight_offset));
         }
+        // [BC-245] Q8_0 block-aligned (0, 34 B) vs unaligned view offsets (2, 16 B) and odd row stride (nb1 % 2 != 0)
+        for (int weight_offset : {0, 2, 16, 34}) {
+            test_cases.emplace_back(new test_dsv4_hc_alignment(0, 0, weight_input == 2, weight_input, weight_offset, GGML_TYPE_Q8_0));
+        }
+        test_cases.emplace_back(new test_dsv4_hc_alignment(0, 0, weight_input == 2, weight_input, 0, GGML_TYPE_Q8_0, 1));
     }
     // [HCFUSED] real Flash-Next shapes, every token count the kernels specialize, with and without the injection rows
     for (int64_t nt = 1; nt <= 8; ++nt) {
@@ -26513,6 +26531,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
         test_cases.emplace_back(new test_dsv4_hc_q8_up_q8(512, 64,  3, ctype));
         test_cases.emplace_back(new test_dsv4_hc_q8_up_q8(512, 512, 5, ctype));
+    }
+    // W-FN-3 extra Q8_0 HC cases (512/64 at T 1..8, fold off)
+    for (int64_t nt = 1; nt <= 8; ++nt) {
+        test_cases.emplace_back(new test_dsv4_hc_fused(512, 64, nt, true,  true, 1, GGML_TYPE_Q8_0));
+        test_cases.emplace_back(new test_dsv4_hc_fused(512, 64, nt, false, true, 1, GGML_TYPE_Q8_0));
+    }
+    for (int64_t nt : { 1, 5 }) {
+        test_cases.emplace_back(new test_dsv4_hc_fused(512,  64,  nt, true, true,  2, GGML_TYPE_Q8_0));
+        test_cases.emplace_back(new test_dsv4_hc_fused(2560, 320, nt, true, false, 1, GGML_TYPE_Q8_0));
     }
     // [GDNGATES] Flash-Next linear-attention gates at every token count the kernel specializes, both graph orders
     for (int64_t nt = 1; nt <= 8; ++nt) {
@@ -30438,6 +30465,49 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int64_t n_q : {1, 5, 257}) {
         test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(n_q, 24, 2, 5, 400, true, false, GGML_TYPE_TQ6_0, 128, true, GGML_TYPE_F32, 4, 4, 0, 2));
     }
+    // [BC-238] Flash-Next GQA 12 low-bit SJ-KVaRN (GGML_SJKVARN_GQA12=1): trellis I16 (3/3, 3/2, 2/2) and scalar
+    // F32 (4/3, 4/2, 2/4, 2/2) across decode/MTP/tile/prefill widths, rot 0/1 (and rot 2 bit-exact), and ns 2.
+    if (const char * gqa12 = getenv("GGML_SJKVARN_GQA12"); gqa12 != nullptr && atoi(gqa12) != 0) {
+        for (auto [bk, bv] : std::vector<std::pair<int, int>>{{3, 3}, {3, 2}, {2, 2}}) {
+            for (int rot : {0, 1}) {
+                for (int64_t n_q : {1, 2, 4, 5, 8, 64, 257, 1024}) {
+                    const int64_t n_ring = n_q >= 256 ? n_q + 128 : 400;
+                    test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(n_q, 24, 2, 5, n_ring, true, false,
+                        GGML_TYPE_TQ6_0, 128, true, GGML_TYPE_I16, bk, bv, rot));
+                }
+            }
+            for (int64_t n_q : {1, 5, 64, 257}) {
+                test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(n_q, 24, 2, 5, 400, true, false,
+                    GGML_TYPE_TQ6_0, 128, true, GGML_TYPE_I16, bk, bv, 2));
+            }
+            for (int64_t n_q : {1, 5, 257}) {
+                test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(n_q, 24, 2, 5, 400, true, false,
+                    GGML_TYPE_TQ6_0, 128, true, GGML_TYPE_I16, bk, bv, 0, 2));
+            }
+        }
+        // Longer trellis body for chunked [TRPF] prefill (e.g. GGML_SJKVARN_PREFILL_CHUNK_KV=512).
+        for (auto [bk, bv] : std::vector<std::pair<int, int>>{{3, 3}, {3, 2}}) {
+            test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(257, 24, 2, 40, 300, true, false,
+                GGML_TYPE_TQ6_0, 128, true, GGML_TYPE_I16, bk, bv, 0));
+        }
+        for (auto [bk, bv] : std::vector<std::pair<int, int>>{{4, 3}, {4, 2}, {2, 4}, {2, 2}}) {
+            for (int rot : {0, 1}) {
+                for (int64_t n_q : {1, 2, 4, 5, 8, 64, 257, 1024}) {
+                    const int64_t n_ring = n_q >= 256 ? n_q + 128 : 400;
+                    test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(n_q, 24, 2, 5, n_ring, true, false,
+                        GGML_TYPE_TQ6_0, 128, true, GGML_TYPE_F32, bk, bv, rot));
+                }
+            }
+            for (int64_t n_q : {1, 5, 257}) {
+                test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(n_q, 24, 2, 5, 400, true, false,
+                    GGML_TYPE_TQ6_0, 128, true, GGML_TYPE_F32, bk, bv, 0, 2));
+            }
+        }
+        for (int64_t n_q : {1, 5, 64}) {
+            test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(n_q, 24, 2, 5, 400, true, false,
+                GGML_TYPE_TQ6_0, 128, true, GGML_TYPE_F32, 4, 3, 2));
+        }
+    }
     // fragment-direct decode kernel: MTP widths, long body (many 128-position units per warp, several blocks per head)
     for (int64_t n_q : {3, 5, 6, 7}) {
         test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(n_q, 24, 4));
@@ -33212,6 +33282,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_dsv4_hc_fused(2560, 320, nt, true, true,  16, GGML_TYPE_Q8_0));
         test_cases.emplace_back(new test_dsv4_hc_fused(2560, 320, nt, true, false, 16, GGML_TYPE_Q8_0));
     }
+    // [BC-245] Q8_0 HC weights perf at Flash-Next shape (T = 1, 5; compare against BF16 above under GGML_CUDA_HC_Q8W=1)
+    for (int64_t nt : { 1, 5 }) {
+        test_cases.emplace_back(new test_dsv4_hc_fused(2560, 320, nt, true, true,  16, GGML_TYPE_Q8_0));
+        test_cases.emplace_back(new test_dsv4_hc_fused(2560, 320, nt, true, false, 16, GGML_TYPE_Q8_0));
+    }
 
     // [GDNGATES] gates at verify widths (compare GGML_CUDA_GDN_GATES=0/1)
     for (int64_t nt : { 1, 4, 5, 8 }) {
@@ -33697,6 +33772,28 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     // and prefill): the staged codebook and the shuffle-decoded tq6 ring.
     for (auto [bk, bv] : std::vector<std::pair<int,int>>{{3, 3}, {3, 2}}) {
         test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(1024, 24, 4, 792, 1024, false, false, GGML_TYPE_TQ6_0, 128, true, GGML_TYPE_I16, bk, bv));
+    }
+    // [BC-238] Flash-Next GQA 12 low-bit perf at 32K (255 groups) and 100K (792 groups), n_q 1 / 5 / 1024, plus
+    // GQA 6 comparators for the pairs/depths not already listed above.
+    if (const char * gqa12 = getenv("GGML_SJKVARN_GQA12"); gqa12 != nullptr && atoi(gqa12) != 0) {
+        for (int64_t n_groups : {255, 792}) {
+            for (int64_t n_q : {1, 5, 1024}) {
+                for (auto [bk, bv] : std::vector<std::pair<int, int>>{{3, 3}, {3, 2}}) {
+                    test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(n_q, 24, 2, n_groups, 1024, false, false,
+                        GGML_TYPE_TQ6_0, 128, true, GGML_TYPE_I16, bk, bv));
+                    if (n_groups == 255 && n_q == 1024) {
+                        test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(n_q, 24, 4, n_groups, 1024, false, false,
+                            GGML_TYPE_TQ6_0, 128, true, GGML_TYPE_I16, bk, bv));
+                    }
+                }
+                for (auto [bk, bv] : std::vector<std::pair<int, int>>{{4, 3}, {4, 2}, {2, 4}, {2, 2}}) {
+                    test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(n_q, 24, 2, n_groups, 1024, false, false,
+                        GGML_TYPE_TQ6_0, 128, true, GGML_TYPE_F32, bk, bv));
+                    test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(n_q, 24, 4, n_groups, 1024, false, false,
+                        GGML_TYPE_TQ6_0, 128, true, GGML_TYPE_F32, bk, bv));
+                }
+            }
+        }
     }
     for (int64_t n_q : {1, 5, 1024}) {
         test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(n_q, 24, 4, 792, 8192, false, false, GGML_TYPE_TQ6_0, 128, true));
