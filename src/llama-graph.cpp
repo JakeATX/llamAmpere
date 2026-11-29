@@ -4304,8 +4304,15 @@ ggml_tensor * llm_graph_context::build_moe_reduce(ggml_tensor * experts, ggml_te
         // LLAMA_MOE_WEIGHT_INPLACE=1 (opt-in): prompt batches scale the expert outputs in place, so the weighted copy
         // (n_embd x n_expert_used x n_tokens f32, 400 MiB at 4,096 tokens) does not sit next to the unweighted one in the
         // layer graph. Same values; only valid while nothing else reads ffn_moe_down after this node.
-        static const bool w_inplace = [] { const char * e = getenv("LLAMA_MOE_WEIGHT_INPLACE"); if (e) return atoi(e) != 0; const char * l = getenv("LLAMA_LEAN_PROMPT"); return l && atoi(l) != 0; }(); // LLAMA_LEAN_PROMPT (unset = off; llama_context sets it on small cards)
+        // read per graph build: a no_alloc fit context runs before the real llama_context sets LLAMA_LEAN_PROMPT
+        const bool w_inplace = [] { const char * e = getenv("LLAMA_MOE_WEIGHT_INPLACE"); if (e) return atoi(e) != 0; const char * l = getenv("LLAMA_LEAN_PROMPT"); return l && atoi(l) != 0; }(); // LLAMA_LEAN_PROMPT (unset = off; llama_context sets it on small cards)
         experts = w_inplace && n_tokens > 8 ? ggml_mul_inplace(ctx0, experts, weights) : ggml_mul(ctx0, experts, weights);
+        if (w_inplace && n_tokens > 8) {
+            static std::atomic<bool> logged{false};  // engagement line for gates (LEANAUTO): first graph of a real context (reserve or prompt) that weights in place;
+            if (!model.no_alloc() && !logged.exchange(true)) {  // the muted -fit no_alloc trial pass must not use up the one-shot
+                LLAMA_LOG_WARN("%s: lean prompt engaged: in-place expert weighting (%d-token batch)\n", __func__, (int) n_tokens);
+            }
+        }
         cb(experts, "ffn_moe_weighted", il);
     }
 
