@@ -935,6 +935,10 @@ static __device__ __forceinline__ float ggml_cuda_ue4m3_to_fp32_packed(uint32_t 
 #endif
 }
 
+// GGML_CUDA_LOWBIT_INK=0 (runtime kill switch): the NVFP4 MoE kernels (nvfp4moe / nvfp4mt) and k_ait_mmq launch their
+// int/v0.8-cand variants. Unset or 1 = the in-kernel lowbit swaps (default). Defined in nvfp4moe.cu.
+bool ggml_cuda_lowbit_ink();
+
 static __host__ __device__ __forceinline__ float ggml_cuda_f8_e4m3_to_fp32(uint8_t x) {
 #if defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     __nv_fp8_e4m3 xf;

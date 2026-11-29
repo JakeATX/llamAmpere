@@ -9,8 +9,22 @@
 #include "nk-nvfp4-tc.cuh"
 
 #include <atomic>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+
+bool ggml_cuda_lowbit_ink() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_LOWBIT_INK");
+        const bool v = !e || atoi(e) != 0;
+        if (!v) {
+            fprintf(stderr, "[lowbit-ink-off] GGML_CUDA_LOWBIT_INK=0: NVFP4 MoE kernels use the shared UE4M3 scale table and "
+                            "k_ait_mmq the cand staging (the int/v0.8-cand kernel paths)\n");
+        }
+        return v;
+    }();
+    return on;
+}
 
 bool ggml_cuda_nvfp4moe_enabled() {
     static const bool on = [] { const char * e = getenv("GGML_CUDA_NVFP4MOE"); return !e || atoi(e) != 0; }();
@@ -73,36 +87,64 @@ bool ggml_cuda_nvfp4moe_supported(int cc, int64_t K, int64_t F, int64_t n_used) 
 }
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-template <int MAXM, bool GO>
+template <int MAXM, bool GO, bool CK>
 static void nvfp4moe_launch_mg(const nvfp4moe_params & P, cudaStream_t stream) {
     const dim3 grid_gu(P.F/32, P.T*P.n_used);
     const size_t smem_gu = MAXM*(P.K/QK8_1)*sizeof(block_q8_1);
     if constexpr (MAXM == 1) {
-        k_nvfp4moe_gu1w<8><<<dim3(P.F/64, P.T*P.n_used), 256, 0, stream>>>(P);
+        k_nvfp4moe_gu1w<8, CK><<<dim3(P.F/64, P.T*P.n_used), 256, 0, stream>>>(P);
     } else if (P.xq) {
         k_nvfp4moe_xq<<<(P.T*(P.K/QK8_1) + 7)/8, 256, 0, stream>>>(P);
         CUDA_CHECK(cudaGetLastError());
-        k_nvfp4moe_gu<MAXM, 9, true, GO><<<grid_gu, 256, smem_gu, stream>>>(P);
+        k_nvfp4moe_gu<MAXM, 9, true, GO, CK><<<grid_gu, 256, smem_gu, stream>>>(P);
     } else {
-        k_nvfp4moe_gu<MAXM, 9, false, GO><<<grid_gu, 256, smem_gu, stream>>>(P);
+        k_nvfp4moe_gu<MAXM, 9, false, GO, CK><<<grid_gu, 256, smem_gu, stream>>>(P);
     }
     CUDA_CHECK(cudaGetLastError());
     if constexpr (MAXM == 1) {
-        k_nvfp4moe_dn1<<<P.K/8, 256, 0, stream>>>(P);
+        k_nvfp4moe_dn1<CK><<<P.K/8, 256, 0, stream>>>(P);
     } else {
         const dim3 grid_dn(P.K/64, P.T*P.n_used);
-        k_nvfp4moe_dnm<MAXM, GO><<<grid_dn, 256, MAXM*(P.F/QK8_1)*sizeof(block_q8_1), stream>>>(P);
+        k_nvfp4moe_dnm<MAXM, GO, CK><<<grid_dn, 256, MAXM*(P.F/QK8_1)*sizeof(block_q8_1), stream>>>(P);
     }
     CUDA_CHECK(cudaGetLastError());
 }
 
+template <int MAXM, bool CK>
+static void nvfp4moe_launch_mk(const nvfp4moe_params & P, cudaStream_t stream) {
+    if (MAXM > 1 && ggml_cuda_nvfp4moe_gord()) {
+        nvfp4moe_launch_mg<MAXM, true, CK>(P, stream);
+    } else {
+        nvfp4moe_launch_mg<MAXM, false, CK>(P, stream);
+    }
+}
+
+// GGML_CUDA_LOWBIT_INK=0: the cand kernels (CK = true)
 template <int MAXM>
 static void nvfp4moe_launch_m(const nvfp4moe_params & P, cudaStream_t stream) {
-    if (MAXM > 1 && ggml_cuda_nvfp4moe_gord()) {
-        nvfp4moe_launch_mg<MAXM, true>(P, stream);
-    } else {
-        nvfp4moe_launch_mg<MAXM, false>(P, stream);
+    if (!ggml_cuda_lowbit_ink()) {
+        nvfp4moe_launch_mk<MAXM, true>(P, stream);
+        return;
     }
+    nvfp4moe_launch_mk<MAXM, false>(P, stream);
+}
+
+// T = 1 f16 / f32 activation kernels
+template <bool CK>
+static void nvfp4moe_launch_act(const nvfp4moe_params & P, cudaStream_t stream) {
+    if (P.f32act == 2) {
+        GGML_ASSERT(P.T == 1 && P.acth);
+        k_nvfp4moe_gu1h<8, CK><<<dim3(P.F/64, P.n_used), 256, 0, stream>>>(P);
+        CUDA_CHECK(cudaGetLastError());
+        k_nvfp4moe_dn1h<CK><<<P.K/8, 256, 0, stream>>>(P);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+    GGML_ASSERT(P.T == 1 && P.actf);
+    k_nvfp4moe_gu1f<8, CK><<<dim3(P.F/64, P.n_used), 256, 0, stream>>>(P);
+    CUDA_CHECK(cudaGetLastError());
+    k_nvfp4moe_dn1f<CK><<<P.K/8, 256, 0, stream>>>(P);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 // rows [t0, t0 + tc) of a T-token call: x, ids, act, xq, e_out and out advance by t0 tokens; e_out only (the caller sums)
@@ -163,20 +205,12 @@ static bool nvfp4mt_split_launch(const nvfp4moe_params & P, cudaStream_t stream)
 
 void ggml_cuda_nvfp4moe_launch(const nvfp4moe_params & P, cudaStream_t stream) {
     GGML_ASSERT(P.T >= 1 && P.T <= NVFP4MT_SPLIT_MAX_TOK && P.n_used == 8 && P.K == 2304 && P.F == 1152);
-    if (P.f32act == 2) {
-        GGML_ASSERT(P.T == 1 && P.acth);
-        k_nvfp4moe_gu1h<8><<<dim3(P.F/64, P.n_used), 256, 0, stream>>>(P);
-        CUDA_CHECK(cudaGetLastError());
-        k_nvfp4moe_dn1h<<<P.K/8, 256, 0, stream>>>(P);
-        CUDA_CHECK(cudaGetLastError());
-        return;
-    }
     if (P.f32act) {
-        GGML_ASSERT(P.T == 1 && P.actf);
-        k_nvfp4moe_gu1f<8><<<dim3(P.F/64, P.n_used), 256, 0, stream>>>(P);
-        CUDA_CHECK(cudaGetLastError());
-        k_nvfp4moe_dn1f<<<P.K/8, 256, 0, stream>>>(P);
-        CUDA_CHECK(cudaGetLastError());
+        if (!ggml_cuda_lowbit_ink()) {
+            nvfp4moe_launch_act<true>(P, stream);
+        } else {
+            nvfp4moe_launch_act<false>(P, stream);
+        }
         return;
     }
     if (ggml_cuda_nk_nvfp4_tc_launch(P, stream)) {
