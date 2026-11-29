@@ -1693,7 +1693,36 @@ bool llm_arch_supports_mixed_batch(const llm_arch & arch) {
     }
 }
 
+// [INKTSPLIT] LLAMA_INK_TSPLIT=1 (default off): Inkling 2 under -sm tensor. Unset or 0 keeps the refusal below.
+bool llm_ink_tsplit_on() {
+    static const bool on = [] { const char * e = getenv("LLAMA_INK_TSPLIT"); return e && atoi(e) != 0; }();
+    return on;
+}
+
 bool llm_arch_supports_sm_tensor(const llm_arch & arch) {
+    if ((arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) && llm_ink_tsplit_on()) {
+        // the split rules are in llama_meta_device_get_split_state: attention replicated, routed experts split on the hidden axis
+        // R15: the meta backend's delayed reduce behind the expert SUM_ROWS is armed for Inkling only (it reads this variable)
+        if (getenv("GGML_META_DELAY_SUM_ROWS") == nullptr) {
+#ifdef _WIN32
+            _putenv_s("GGML_META_DELAY_SUM_ROWS", "1");
+#else
+            setenv("GGML_META_DELAY_SUM_ROWS", "1", 0);
+#endif
+        }
+        // R10 (GGML_CUDA_AR_FUSE_ADD): gated off for Inkling 2 because every MoE output goes through convolve()
+        // before the residual ADD (src/models/inkling2.cpp:674-696). convolve() stores the reduced vector into
+        // mirrored recurrent state and mixes mirrored past history, so delaying the reduce past convolve() would
+        // diverge conv state across cards and double-count mirrored history; post-conv ADD is already mirrored.
+        if (getenv("GGML_META_DISABLE_AR_FUSE_ADD") == nullptr) {
+#ifdef _WIN32
+            _putenv_s("GGML_META_DISABLE_AR_FUSE_ADD", "1");
+#else
+            setenv("GGML_META_DISABLE_AR_FUSE_ADD", "1", 0);
+#endif
+        }
+        return true;
+    }
     switch (arch) {
         case LLM_ARCH_CLOVER_MOE:
         case LLM_ARCH_GROK:

@@ -461,6 +461,7 @@ struct llama_moe_cache::impl {
         std::vector<int32_t> layers;
         int32_t n_canon = 0;              // layers that own their experts (looped layers reuse a canonical layer's)
         std::vector<ggml_tensor *> banks; // device storage of all slots, one per expert tensor
+        std::vector<size_t> slot_bytes;   // [INKTSPLIT] per ref tensor: bytes of one slot on a device (dev_expert_bytes)
         size_t host_bytes = 0;
         int32_t n_slots = 0;
         int32_t nw_busy = 0;
@@ -699,6 +700,43 @@ struct llama_moe_cache::impl {
     }
     // fork (ONEGRAPH, LLAMA_MOE_ONEGRAPH=1, off by default): decode lookups on the GPU, misses served by a host worker
     // (llama-moe-onegraph.h). Declared last: it stops its worker before the rest of the cache goes away.
+    // [INKTSPLIT] -sm tensor with LLAMA_INK_TSPLIT=1: the one device is the meta device and the banks are allocated in
+    // its buffer type, so each bank is cut like the expert weight it caches (llama_meta_device_get_split_state) and
+    // every card holds its slice of every cached expert. The slot table, the LRU and the hit / miss counts stay single
+    // and on the host: all cards hold the same slots, so the routing is the same on all of them. Sizes are per card
+    // (the largest slice). Uploads are synchronous whole-expert writes (the meta buffer cuts them per card; its async
+    // write takes offset 0 and one segment only). Off under the split, follow-ups:
+    //   - ONEGRAPH / MOE_OG_SLOTS (device-side lookup, one consumer of the host records)
+    //   - PLOAN and the elastic (VMM) banks, resize() (CACHELOAN, elastic KV, SWA grow)
+    //   - CPU share, round admission on the CPU, the few-row CPU tier, SPLITCAL (CPU part next to a split bank)
+    //   - NOWAIT and NEXTPF (uploads on a copy stream / ahead of the lookup: async offset writes)
+    //   - bank-to-device copies for large batches (copy_experts: a split source into a replicated copy)
+    //   - REFILLPIPE uploader on resume (async); peer experts and the prompt streamer are refused by their owners
+    bool tsplit = false;
+    bool tsplit_resize_logged = false;
+    // bytes one cached expert of the host tensor t takes on a device: the whole expert, or under the split the
+    // largest per-card slice of it
+    size_t dev_expert_bytes(const llama_model & model, const ggml_tensor * t) const {
+        const size_t full = t->nb[1]*t->ne[1];
+        if (!tsplit) {
+            return full;
+        }
+        const llama_meta_device_get_split_state_userdata & ud = model.get_split_state_ud;
+        const ggml_backend_meta_split_state ss = llama_meta_device_get_split_state(t, const_cast<void *>((const void *) &ud));
+        if (ss.axis < 0 || ss.axis >= GGML_MAX_DIMS || t->ne[ss.axis] == 0) {
+            return full; // replicated
+        }
+        int64_t ne_max = 0;
+        for (size_t j = 0; j < ud.n_devices; ++j) {
+            int64_t ne_j = 0;
+            for (size_t s = 0; s < ss.n_segments; ++s) {
+                ne_j += ss.ne[s*ud.n_devices + j]*ss.nr[s];
+            }
+            ne_max = std::max(ne_max, ne_j);
+        }
+        return full*(size_t) ne_max/(size_t) t->ne[ss.axis];
+    }
+
     int32_t og_n_expert = 0;
     std::vector<int32_t> og_ids;
     std::vector<moe_cache_lru::fill> og_fills, og_cpu;
@@ -707,9 +745,11 @@ struct llama_moe_cache::impl {
 
     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, bool ploan) :
             n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)) {
+        tsplit = model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && llm_ink_tsplit_on(); // [INKTSPLIT]
         for (size_t i = 0; i < backends.size(); ++i) {
             const auto dev_type = ggml_backend_dev_type(ggml_backend_get_device(backends[i]));
-            if (dev_type == GGML_BACKEND_DEVICE_TYPE_GPU || dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            if (dev_type == GGML_BACKEND_DEVICE_TYPE_GPU || dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU ||
+                    (tsplit && dev_type == GGML_BACKEND_DEVICE_TYPE_META)) {
                 auto & d = devices.emplace_back();
                 d.backend = backends[i];
                 d.buft    = bufts[i];
@@ -718,7 +758,7 @@ struct llama_moe_cache::impl {
         if (devices.empty()) {
             throw std::runtime_error("MoE cache requires a GPU backend");
         }
-        if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+        if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && !tsplit) {
             throw std::runtime_error("MoE cache does not support tensor parallelism");
         }
         if (model.hparams.n_expert == 0 || n_expert_used == 0) {
@@ -765,6 +805,9 @@ struct llama_moe_cache::impl {
                 it = groups.end() - 1;
                 it->id  = id;
                 it->ref = experts;
+                for (const ggml_tensor * t : experts) {
+                    it->slot_bytes.push_back(dev_expert_bytes(model, t));
+                }
             }
             it->layers.push_back(il);
             if (canon[il] != (int32_t) il) {
@@ -800,6 +843,12 @@ struct llama_moe_cache::impl {
             const int round_mode = e ? atoi(e) : 0;
             round_on = round_mode == 2;                 // fork (INKMISS): the old CPU-computed design
             stage_on = round_mode != 0 && round_mode != 2; // 1 (any other non-zero value too)
+            if (tsplit && stage_on) {
+                // [INKTSPLIT] R14: staged admission (stage_on, separate from the mode-2 CPU round) is untested under tensor split
+                // (banks cut per card, one host slot table): disabled there until a gate covers it
+                LLAMA_LOG_INFO("%s: [INKTSPLIT] LLAMA_MOE_CACHE_ROUND=%d staged admission disabled under tensor split (untested)\n", __func__, round_mode);
+                stage_on = false;
+            }
             const char * d = getenv("LLAMA_MOE_CACHE_DET");
             det_on = d && atoi(d) != 0;
             if (det_on) {
@@ -832,7 +881,20 @@ struct llama_moe_cache::impl {
                 round_boost = std::max(1, atoi(b));
             }
         }
-        n_zero = (cpu_share > 0.0f && !det_on) || round_on || fewrow_r > 0 ? std::min<int32_t>(n_expert_used, 64) : 0; // merge: cache + prompt zero-slot users
+        if (tsplit) {
+            // [INKTSPLIT] no CPU part and no copy stream next to a split bank (see tsplit)
+            if (cpu_share > 0.0f || round_on || fewrow_r > 0) {
+                LLAMA_LOG_INFO("%s: [INKTSPLIT] CPU share, CPU round admission and the few-row CPU tier are off under tensor split: every miss is uploaded\n", __func__);
+            }
+            if (nowait_on) {
+                LLAMA_LOG_INFO("%s: [INKTSPLIT] LLAMA_MOE_CACHE_NOWAIT is off under tensor split: uploads are synchronous\n", __func__);
+            }
+            cpu_share   = this->cpu_share = 0.0f;
+            round_on    = false;
+            nowait_on   = false;
+            fewrow_use  = 0;
+        }
+        n_zero = !tsplit && ((cpu_share > 0.0f && !det_on) || round_on || fewrow_r > 0) ? std::min<int32_t>(n_expert_used, 64) : 0; // merge: cache + prompt zero-slot users
         if (stage_on) {
             LLAMA_LOG_WARN("%s: [MCROUND] staged admission on: %d staging slots per group, %d admissions per window (x%d after "
                     "a window that ran out), pair margin %.2f%s\n", __func__, n_stage, round_swaps, round_boost, pair_margin,
@@ -848,8 +910,8 @@ struct llama_moe_cache::impl {
         auto alloc_size = [&](const group & g, int32_t n_slots) {
             const size_t alignment = ggml_backend_buft_get_alignment(devices[g.id].buft);
             size_t res = 0;
-            for (const ggml_tensor * t : g.ref) {
-                res += GGML_PAD((t->nb[1]*t->ne[1])*(n_slots + n_zero + n_stage + 1), alignment);
+            for (size_t ip = 0; ip < g.ref.size(); ++ip) {
+                res += GGML_PAD(g.slot_bytes[ip]*(n_slots + n_zero + n_stage + 1), alignment); // [INKTSPLIT] per card under the split
             }
             return res;
         };
@@ -997,7 +1059,9 @@ struct llama_moe_cache::impl {
             stage_first_il = layers[il].ig >= 0 ? (int32_t) il : -1; // fork (INKMISS, R3): window start
         }
 
-        if (ploan_on && ploan && !no_alloc) {
+        if (ploan_on && ploan && !no_alloc && tsplit) {
+            LLAMA_LOG_INFO("%s: [INKTSPLIT] PLOAN (elastic banks) is off under tensor split\n", __func__);
+        } else if (ploan_on && ploan && !no_alloc) {
             ploan_init(); // fork (PLOAN): only with a prompt streamer (the context says so)
         }
         if (kvtail_on && ploan && !no_alloc) {
@@ -1057,6 +1121,10 @@ struct llama_moe_cache::impl {
                 ramlock->start();
             }
             prefetch = llama_moe_prefetch::from_env((int32_t) layers.size());
+            if (prefetch && tsplit) {
+                LLAMA_LOG_INFO("%s: [INKTSPLIT] NEXTPF (uploads ahead of the lookup) is off under tensor split\n", __func__);
+                prefetch.reset();
+            }
             if (prefetch && (round_on || det_on)) {
                 LLAMA_LOG_WARN("%s: [NEXTPF] off: not with LLAMA_MOE_CACHE_ROUND / LLAMA_MOE_CACHE_DET\n", __func__);
                 prefetch.reset();
@@ -1085,7 +1153,11 @@ struct llama_moe_cache::impl {
             }
             LLAMA_LOG_INFO("%s: %10s MoE cache size = %8.2f MiB for %.2f MiB of host experts, %.0f%% of the misses on the CPU\n", __func__,
                 ggml_backend_buft_name(d.buft), d.buf_size/1024.0/1024.0, d.host_bytes/1024.0/1024.0, 100.0*cpu_share);
-            if (fewrow_r > 0) {
+            if (tsplit) {
+                LLAMA_LOG_INFO("%s: [INKTSPLIT] tensor split: the banks are cut like the experts they cache (the size above is per card), "
+                        "one host slot table for all cards, synchronous uploads\n", __func__);
+            }
+            if (fewrow_r > 0 && !tsplit) {
                 LLAMA_LOG_WARN("%s: [FEWROW] misses routed to <= %d%s rows of a ubatch of >= %lld rows are computed on the CPU "
                         "(LLAMA_MOE_CACHE_FEWROW_CPU), %d zero slots per group\n", __func__, fewrow_r, fewrow_auto ? " (auto: set by [SPLITCAL])" : "",
                         (long long) fewrow_min, n_zero);
@@ -1107,6 +1179,12 @@ struct llama_moe_cache::impl {
 
     // fork (ONEGRAPH): one device, every group sized, no zero slots (CPU share, round admission, few-row tier) and no trace
     void og_init(const llama_model & model, bool no_alloc) {
+        if (tsplit) {
+            if (llama_moe_og::requested() && !no_alloc) {
+                LLAMA_LOG_INFO("%s: [INKTSPLIT] ONEGRAPH is off under tensor split: lookups go through the host slot table\n", __func__);
+            }
+            return;
+        }
         if (!llama_moe_og::requested() || no_alloc || n_zero > 0 || round_on || fewrow_r > 0 || trace != nullptr) {
             if (llama_moe_og::requested() && !no_alloc) {
                 LLAMA_LOG_WARN("%s: [ONEGRAPH] off: needs no CPU share, round admission, few-row tier or trace\n", __func__);
@@ -1679,7 +1757,7 @@ struct llama_moe_cache::impl {
     }
 
     int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last) {
-        if (is_suspended) {
+        if (is_suspended || tsplit) { // [INKTSPLIT] dst is replicated, the banks are split: the caller uploads from the host
             return 0;
         }
         nowait_drain(); // fork (INKMISS): a large batch reads the banks without the lookup's event wait
@@ -1900,7 +1978,13 @@ struct llama_moe_cache::impl {
                     n++;
                 }
                 const uint8_t * src = nvme ? host_src(w, fills[i].expert*w->nb[2], n*expert_size) : (const uint8_t *) w->data + fills[i].expert*w->nb[2];
-                ggml_backend_tensor_set_async(backend, bank, src, fills[i].slot*expert_size, n*expert_size);
+                if (tsplit) {
+                    // [INKTSPLIT] whole experts at a slot offset: the meta buffer cuts the write per card. Synchronous:
+                    // the backend was synchronized after the ids were read and nothing was queued on it since.
+                    ggml_backend_tensor_set(bank, src, fills[i].slot*expert_size, n*expert_size);
+                } else {
+                    ggml_backend_tensor_set_async(backend, bank, src, fills[i].slot*expert_size, n*expert_size);
+                }
                 bytes += n*expert_size;
                 i += n;
             }
@@ -2620,8 +2704,8 @@ struct llama_moe_cache::impl {
     size_t group_bytes(const group & g, int32_t n) const {
         const size_t alignment = ggml_backend_buft_get_alignment(devices[g.id].buft);
         size_t res = 0;
-        for (const ggml_tensor * t : g.ref) {
-            res += GGML_PAD((t->nb[1]*t->ne[1])*(n + n_zero + n_stage + 1), alignment);
+        for (size_t ip = 0; ip < g.ref.size(); ++ip) {
+            res += GGML_PAD(g.slot_bytes[ip]*(n + n_zero + n_stage + 1), alignment); // [INKTSPLIT] per card under the split
         }
         return res;
     }
@@ -2640,6 +2724,13 @@ struct llama_moe_cache::impl {
     bool resize(size_t size) {
         // fork (SURGE-cache): zero slots (CPU misses) are fine under round admission: the banks are cleared on resume
         // the few-row tier keeps its zero slots through a resize: resume() clears the new banks, so they read zero again
+        if (tsplit) {
+            if (!tsplit_resize_logged) {
+                LLAMA_LOG_INFO("%s: [INKTSPLIT] the MoE cache keeps its boot size under tensor split (no resize)\n", __func__);
+                tsplit_resize_logged = true;
+            }
+            return false;
+        }
         if (!is_suspended || (n_zero > 0 && !round_on && !(fewrow_r > 0 && cpu_share == 0.0f)) || trace != nullptr || groups.empty() ||
                 ux.slots > 0 || !ux.dev_mib.empty()) { // fork (INKCACHEUX) GS1: an explicit slot count / MiB list stays
             return false;
@@ -2893,7 +2984,7 @@ struct llama_moe_cache::impl {
         // the experts the slots held, consecutive slots of consecutive experts of one layer in one upload; with an
         // uploader (REFILLPIPE) the runs go to it as one list, else (or when it declines) one synchronous copy each
         std::vector<llama_moe_cache::copy_op> ops;
-        bool use_up = (bool) up;
+        bool use_up = (bool) up && !tsplit; // [INKTSPLIT] the uploader's copy stream writes at offsets: synchronous copies
         auto put = [&](ggml_tensor * bank, const ggml_tensor * w, const void * src, size_t offs, size_t len) {
             if (use_up && w->buffer && ggml_backend_buffer_is_host(w->buffer)) {
                 ops.push_back({ bank, offs, src, len });
@@ -3156,7 +3247,7 @@ struct llama_moe_cache::impl {
     void calibrate(int32_t n_threads, int32_t n_threads_batch) {
         const bool want_split = split.active() && split.cal_want;
         const bool time_split = want_split && !(split.cal_c > 0.0);
-        if ((!want_split && !fewrow_auto) || !cal_alloc || is_suspended || groups.empty()) {
+        if ((!want_split && !fewrow_auto) || !cal_alloc || is_suspended || groups.empty() || tsplit) { // [INKTSPLIT] no CPU part
             return;
         }
         if (want_split && !time_split && !fewrow_auto) {

@@ -45,6 +45,7 @@
 #include <regex>
 #include <sstream>
 #include <stdexcept>
+#include <set>
 #include <string>
 #include <vector>
 #include <mutex>
@@ -435,6 +436,19 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     const llama_hparams & hparams = ud->model->hparams;
     std::string tensor_name = tensor->name;
 
+    // [INKTSPLIT] MoE cache banks ("moe_cache.<group>.<weight>", llama-moe-cache.cpp; their views "moe_cache.<weight>"
+    // follow the bank through the view rule of the meta backend) hold slots of the experts of <weight>
+    // {ne0, ne1, n_slots}: the rules below see the weight's name, so a bank gets the axis, segments and granularity of
+    // the experts it caches and every card holds its slice of every cached expert. The split axes are 0 / 1 and the
+    // bank itself stays the reference for ne and type, so the slot count on the last dim does not enter.
+    // Only reached with LLAMA_INK_TSPLIT=1: the cache refuses -sm tensor otherwise.
+    if (tensor_name.compare(0, 10, "moe_cache.") == 0) {
+        const size_t pos_blk = tensor_name.find("blk.", 10);
+        if (pos_blk != std::string::npos) {
+            tensor_name = tensor_name.substr(pos_blk);
+        }
+    }
+
     // EXL3 side vectors: .suh [K] scales the input of the weight W[K, N], .svh [N] its output (see build_lora_mm).
     // Every rule below is written for the weight, so a side vector takes its weight's name and reference tensor
     // and its axis is mapped afterwards: split on its only axis where it follows the weight's split axis, mirrored
@@ -455,6 +469,8 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     const bool is_dsv4 = ud->model->arch == LLM_ARCH_DEEPSEEK4 || ud->model->arch == LLM_ARCH_DEEPSEEK41 ||
         (ud->model->arch == LLM_ARCH_DFLASH && hparams.dsv4_hc_mult > 0);
     const bool is_glm5_next = ud->model->arch == LLM_ARCH_GLM5_NEXT;
+    // [INKTSPLIT] only reached with LLAMA_INK_TSPLIT=1 (llm_arch_supports_sm_tensor refuses the load otherwise)
+    const bool is_inkling2 = ud->model->arch == LLM_ARCH_INKLING2 || ud->model->arch == LLM_ARCH_INKLING2_LOOP;
 
     static const std::regex pattern_q_weight        ("blk\\.\\d*\\.attn_q.weight");
     static const std::regex pattern_kv_weight       ("blk\\.\\d*\\.attn_(k|v).weight");
@@ -570,6 +586,22 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             // (unmatched by pattern_kv_weight -> SET_ROWS mismatch against split cache_k/v) plus
             // Markov argmax/top-k cannot satisfy meta-split invariants, so replicate all tensors
             return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, tensor, 0, 0};
+        }
+        if (is_inkling2) {
+            // [INKTSPLIT] Inkling 2 split map. Only the routed experts are cut, on the hidden axis:
+            //   ffn_gate_up_exps {n_embd, 2*n_ff_exp, n_expert}: AXIS_1 in two segments (gate | up), exact slices, no reduce
+            //   ffn_down_exps    {n_ff_exp, n_embd, n_expert}:   AXIS_0, per-card partial sums + one reduce per layer visit
+            // (the generic FFN rules below, with their block / 128 granularity). Everything else is replicated:
+            //   - attention (Q/K/V/O, output gate, q clip, sink proj, rel-pos projection + bias table + clip, the K/V and
+            //     post convs, the conv taps) and its caches: SJ-KVaRN seals whole KV heads into a mirrored body, and the
+            //     rel-pos table and the sink logits are indexed from head 0;
+            //   - the conv state (cache_r: K, V, attention-out and FFN-out channels of the replicated stream);
+            //   - the router (ffn_gate_inp, F32 logits) so every card picks the same experts;
+            //   - norms, depth-mix queries, loop control tensors, token embedding;
+            //   - the output head: the graph reads a row view of it (unpadded vocabulary), which a row split cannot follow.
+            if (!std::regex_match(tensor_name, pattern_ffn_gate_up_weight) && !std::regex_match(tensor_name, pattern_ffn_down_weight)) {
+                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+            }
         }
         if (is_dsv4) {
             if (std::regex_match(tensor_name, pattern_kv_cache) ||
@@ -1063,7 +1095,17 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                 std::regex_match(tensor_name, pattern_ffn_up_shexp_weight) ||
                 std::regex_match(tensor_name, pattern_ffn_gate_shexp_weight) ||
                 std::regex_match(tensor_name, pattern_ffn_down_shexp_weight)) {
-            const int64_t blck_size_perf = std::lcm(std::lcm(blck_size, int64_t(128)), ai_layer_req(il,
+            // [INKTSPLIT] R9: Inkling 2 Mini has n_ff_exp = 1152 = 2 x 576 (NVFP4 blck_size = 64).
+            // The generic 128-col perf floor forces an uneven 512 | 640 cut (making the 512 card wait at every
+            // AllReduce and sizing MoE cache slots for 640). Every NVFP4 kernel on the Inkling path (A1 fused
+            // decode/verify, A2 prefill nk-pf-mm with GGML_CUDA_NVFP4PF_SPLIT=1, stock MMVQ, stock MMQ) accepts
+            // K = 576 (% 64 == 0), so use 64-col granularity for Inkling NVFP4 routed experts to get a balanced
+            // 576 | 576 split; AI+/EXL3/other formats still enforce 128 via blck_size / ai_layer_req.
+            const ggml_tensor * ink_dn = is_inkling2 ? ud->model->get_tensor(("blk." + std::to_string(il) + ".ffn_down_exps.weight").c_str()) : nullptr;
+            const ggml_tensor * ink_gu = is_inkling2 ? ud->model->get_tensor(("blk." + std::to_string(il) + ".ffn_gate_up_exps.weight").c_str()) : nullptr;
+            const bool ink_nvfp4_64 = is_inkling2 && ink_dn != nullptr && ink_dn->type == GGML_TYPE_NVFP4 &&
+                (ink_gu == nullptr || ink_gu->type == GGML_TYPE_NVFP4);
+            const int64_t blck_size_perf = std::lcm(std::lcm(blck_size, ink_nvfp4_64 ? int64_t(64) : int64_t(128)), ai_layer_req(il,
                 {{"ffn_gate.weight", 1}, {"ffn_up.weight", 1}, {"ffn_gate_up.weight", 1}, {"ffn_down.weight", 0},
                  {"ffn_gate_exps.weight", 1}, {"ffn_up_exps.weight", 1}, {"ffn_gate_up_exps.weight", 1}, {"ffn_down_exps.weight", 0},
                  {"ffn_gate_shexp.weight", 1}, {"ffn_up_shexp.weight", 1}, {"ffn_down_shexp.weight", 0}}));
@@ -1215,6 +1257,25 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                     split_state.ne[j] += source_split_state.ne[is*ud->n_devices + j] * source_split_state.nr[is];
                 }
             }
+        }
+    }
+    if (is_inkling2 && split_state.axis >= 0 && split_state.axis < GGML_MAX_DIMS && (tc.il == 0 || tc.il == 1) &&
+            (std::regex_match(tensor_name, pattern_ffn_gate_up_weight) || std::regex_match(tensor_name, pattern_ffn_down_weight))) {
+        // [INKTSPLIT] R9: print the real hidden-axis cut of the routed experts once per tensor of layers 0 and 1 (the two
+        // rotations), so a run shows whether the shard is 576 | 576 or 512 | 640 (128-column units) and which card has which
+        static std::mutex mtx;
+        static std::set<std::string> seen;
+        std::lock_guard<std::mutex> lock(mtx);
+        if (seen.insert(tensor_name).second) {
+            std::string cut;
+            for (uint32_t is = 0; is < split_state.n_segments; is++) {
+                for (size_t j = 0; j < ud->n_devices; j++) {
+                    cut += (j == 0 ? (is == 0 ? "" : " ; ") : " | ") + std::to_string(split_state.ne[is*ud->n_devices + j]);
+                }
+                cut += " x" + std::to_string(split_state.nr[is]);
+            }
+            LLAMA_LOG_WARN("%s: [INKTSPLIT] R9 cut %s (%s, axis %d): %s\n", __func__, tensor_name.c_str(),
+                ggml_type_name(tensor->type), (int) split_state.axis, cut.c_str());
         }
     }
     return split_state;

@@ -1057,6 +1057,13 @@ if (GGML_CUDA AND NOT GGML_BACKEND_DL) # test-magic2-v2 links ggml-cuda directly
     endif()
     llama_test(test-allreduce-graph LABEL "cuda" ARGS --replays 320)
     set_tests_properties(test-allreduce-graph PROPERTIES SKIP_RETURN_CODE 77)
+
+    add_executable(test-allreduce-fuse test-allreduce-fuse.cu)
+    target_link_libraries(test-allreduce-fuse PRIVATE ggml ggml-base ggml-cuda)
+    target_include_directories(test-allreduce-fuse PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda ${PROJECT_SOURCE_DIR}/ggml/src)
+    set_target_properties(test-allreduce-fuse PROPERTIES CUDA_STANDARD 17 CUDA_ARCHITECTURES 86)
+    llama_test(test-allreduce-fuse LABEL "cuda")
+    set_tests_properties(test-allreduce-fuse PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
 # Pure-CPU verification harness for prefill-glue numerics (zero CUDA runtime / GPU device usage)

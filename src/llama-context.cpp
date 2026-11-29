@@ -2153,21 +2153,30 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
         ink_rows_cap = (model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP) && !cparams.op_offload &&
                 dynamic_ubatch && cparams.n_ubatch > 512 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
                 cparams.causal_attn && !cparams.embeddings && !cparams.training;
+        // [INKTSPLIT] under -sm tensor with LLAMA_INK_TSPLIT=1 the one device is the meta device and the cache size is
+        // per card: each card holds its slice of every cached expert, so the budget is the free memory of the smallest
+        // card (the reserve below is the one-card calibration, not re-measured for two cards)
+        const bool ink_tsplit = model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && llm_ink_tsplit_on();
         if (cparams.moe_cache_auto && cparams.moe_cache_size == 0 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !model.no_alloc() &&
-                model.split_mode() != LLAMA_SPLIT_MODE_TENSOR) {
+                (model.split_mode() != LLAMA_SPLIT_MODE_TENSOR || ink_tsplit)) {
             const char * auto_env = getenv("LLAMA_MOE_CACHE_AUTO");
             const size_t host_bytes = (auto_env && strcmp(auto_env, "0") == 0) ? 0 : llama_moe_cache_host_expert_bytes(model);
             int n_gpu = 0;
             ggml_backend_dev_t gpu = nullptr;
             for (const auto & d : model.devices) {
-                if (ggml_backend_dev_type(d.dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                if (ggml_backend_dev_type(d.dev) == GGML_BACKEND_DEVICE_TYPE_GPU ||
+                        (ink_tsplit && ggml_backend_dev_type(d.dev) == GGML_BACKEND_DEVICE_TYPE_META)) {
                     n_gpu++;
                     gpu = d.dev;
                 }
             }
             if (host_bytes > 0 && n_gpu == 1) {
                 size_t free = 0, total = 0;
-                ggml_backend_dev_memory(gpu, &free, &total);
+                if (ink_tsplit && ggml_backend_dev_type(gpu) == GGML_BACKEND_DEVICE_TYPE_META) {
+                    ggml_backend_meta_device_get_memory_min(gpu, &free, &total);
+                } else {
+                    ggml_backend_dev_memory(gpu, &free, &total);
+                }
                 const char * extra_env = getenv("LLAMA_MOE_CACHE_AUTO_RESERVE_MIB");
                 // fork (INKVIS): the server loads an mmproj after this context; its GPU weights + compute stay out of
                 // the cache as well (the server sets LLAMA_MOE_CACHE_AUTO_MMPROJ_MIB from mtmd_get_memory_usage)
@@ -12910,6 +12919,19 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         return true;
     }
 
+    // [INKTSPLIT] under -sm tensor the host experts of a batch the cache does not serve are copied whole to every card
+    // (dst is replicated). The meta backend's async write takes offset 0 only, so the per-expert writes below go
+    // through the synchronous one; the scheduler synchronized the backend before this callback.
+    const bool ink_tsplit = lctx->model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && llm_ink_tsplit_on();
+    const auto upload = [&](const void * data, size_t offset, size_t size) {
+        if (ink_tsplit) {
+            ggml_backend_synchronize(backend);
+            ggml_backend_tensor_set(dst, data, offset, size);
+        } else {
+            ggml_backend_tensor_set_async(backend, dst, data, offset, size);
+        }
+    };
+
     // fork: pack arena expert planes without copying the intervening roles.
     const size_t expert_bytes = src->nb[1] * src->ne[1];
     if (src->ne[3] == 1 && src->nb[2] != dst->nb[2] && dst->nb[2] == expert_bytes &&
@@ -12933,13 +12955,11 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         }
         for (int64_t e = 0; e < src->ne[2]; ++e) {
             if (used[e]) {
-                ggml_backend_tensor_set_async(backend, dst, (const char *)src->data + e * src->nb[2],
-                        e * dst->nb[2], expert_bytes);
+                upload((const char *)src->data + e * src->nb[2], e * dst->nb[2], expert_bytes);
                 g_pp_upload_bytes.fetch_add(expert_bytes, std::memory_order_relaxed);
                 if (e + 1 < src->ne[2]) {
                     static const uint8_t padding[512] = {};
-                    ggml_backend_tensor_set_async(backend, dst, padding, (e + 1) * dst->nb[2],
-                            std::min(expert_bytes, sizeof(padding)));
+                    upload(padding, (e + 1) * dst->nb[2], std::min(expert_bytes, sizeof(padding)));
                 }
             }
         }
@@ -13078,7 +13098,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
                 continue;
             }
             if (next < e) {
-                ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + next*expert_size, next*expert_size, (e - next)*expert_size);
+                upload((const uint8_t *) src->data + next*expert_size, next*expert_size, (e - next)*expert_size);
                 g_pp_upload_bytes.fetch_add((e - next)*expert_size, std::memory_order_relaxed);
             }
             e   += n;
@@ -13090,7 +13110,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         const size_t padding = last < n_expert - 1 ? std::min<size_t>(expert_size, 512) : 0;
         const size_t size    = (last + 1 - next)*expert_size + padding;
         if (size > 0) {
-            ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + offset, offset, size);
+            upload((const uint8_t *) src->data + offset, offset, size);
             g_pp_upload_bytes.fetch_add(size, std::memory_order_relaxed);
         }
 

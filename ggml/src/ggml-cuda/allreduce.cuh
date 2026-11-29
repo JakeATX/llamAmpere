@@ -41,3 +41,17 @@ GGML_BACKEND_API void ggml_cuda_ar_lockstep_note_graph_replay(ggml_cuda_ar_pipel
 GGML_BACKEND_API cudaStream_t ggml_cuda_ar_backend_stream(ggml_backend_t backend);
 
 
+// Execute a fused AllReduce (sum) + replicated residual ADD epilogue across 2 devices:
+//   dsts[i] = fl(residuals[i] + fl(partials[0] + partials[1]))
+// Active only when GGML_CUDA_AR_FUSE_ADD=1; returns false to decline so the caller
+// runs the stock allreduce + separate ADD.
+// Caller precondition: partials[i] has no consumer other than this ADD.
+// Aliasing: dsts[i] may alias partials[i] or residuals[i] (exact base match) or be disjoint;
+// partial overlap and partials[i] == residuals[i] are declined.
+bool ggml_cuda_ar_allreduce_add(
+    ggml_cuda_ar_pipeline * pipeline,
+    ggml_backend_t        * backends,
+    ggml_tensor           ** partials,
+    ggml_tensor           ** residuals,
+    ggml_tensor           ** dsts);
+
