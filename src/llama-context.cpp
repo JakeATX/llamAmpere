@@ -6762,6 +6762,21 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch &     ubatch
         spec_leaf_hits++;
     }
     const llama_ubatch & ubatch = ubatch_leaf.leaf_skip > 0 ? ubatch_leaf : ubatch_in;
+    // [MU-GROUPS] GGML_CUDA_MU_GROUPS=1 / GGML_CUDA_MU_GROUPS_DRAFT=1 (default off): tell the CUDA backend how many equal-length sequences this ubatch
+    // holds (their rows are contiguous per sequence), so a 9..32-row op is cut into one row group per sequence
+    {
+        static const auto mu_set_seqs = [] () -> void (*)(int) {
+            const char * e = getenv("GGML_CUDA_MU_GROUPS");
+            const char * d = getenv("GGML_CUDA_MU_GROUPS_DRAFT");
+            ggml_backend_reg_t reg = (e && atoi(e) == 1) || (d && atoi(d) == 1) ? ggml_backend_reg_by_name("CUDA") : nullptr;
+            return reg ? (void (*)(int)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_mu_set_seqs") : nullptr;
+        }();
+        if (mu_set_seqs) {
+            const bool equal = ubatch.n_seqs >= 2 && ubatch.n_seqs == ubatch.n_seqs_unq && ubatch.n_seq_tokens >= 2 &&
+                               ubatch.n_seq_tokens * ubatch.n_seqs == ubatch.n_tokens;
+            mu_set_seqs(equal ? (int) ubatch.n_seqs : 0);
+        }
+    }
     // [B1] the layer-major prefill applied every ubatch up front and seeks between their saved views
     if (mctx && !b1_cur.active && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);

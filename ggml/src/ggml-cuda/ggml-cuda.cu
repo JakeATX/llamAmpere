@@ -24,6 +24,7 @@ static void ggml_cuda_q8p_to_blocks(const ggml_tensor * t) {
 #include "ggml-cuda/common.cuh"
 #include "ggml-cuda/graph-share.h"
 #include "ggml-cuda/moe-cache.cuh"
+#include "ggml-cuda/mu-groups.cuh"
 #include "ggml-cuda/moe-cpu-split.h"
 #include "ggml-cuda/head-topk.h"
 #include "ggml-cuda/head-topk.cuh"
@@ -4477,6 +4478,97 @@ struct ggml_cuda_draft_graph_scope {
     }
 };
 
+// [MU-GROUPS] see mu-groups.cuh. The sequence hint is process-wide: the llama context sets it ahead of every graph it
+// computes, and it only picks group widths, never whether an op is grouped.
+static int ggml_cuda_mu_env_mode(const char * name) {
+    const char * e = getenv(name);
+    const int v = e ? atoi(e) : 0;
+    return v == 1 || v == 2 ? v : 0;
+}
+static int ggml_cuda_mu_groups_mode() { // target-model graphs
+    static const int mode = ggml_cuda_mu_env_mode("GGML_CUDA_MU_GROUPS");
+    return mode;
+}
+static int ggml_cuda_mu_groups_draft_mode() { // draft-model graphs (draft decode and feature write)
+    static const int mode = ggml_cuda_mu_env_mode("GGML_CUDA_MU_GROUPS_DRAFT");
+    return mode;
+}
+static std::atomic<int> g_cuda_mu_seqs{0};
+static thread_local int g_cuda_mu_graph_mode = 0;
+
+// a draft-model graph: the DFlash / DSpine tags, or a DSpark node (its graphs name their layer outputs "dspark_...")
+static bool ggml_cuda_mu_cgraph_is_draft(const ggml_cgraph * cgraph) {
+    if (ggml_cuda_cgraph_is_draft(cgraph)) {
+        return true;
+    }
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        if (strncmp(cgraph->nodes[i]->name, "dspark_", 7) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+struct ggml_cuda_mu_graph_scope {
+    int prev;
+    explicit ggml_cuda_mu_graph_scope(const ggml_cgraph * cgraph) : prev(g_cuda_mu_graph_mode) {
+        if (ggml_cuda_mu_groups_mode() != 0 || ggml_cuda_mu_groups_draft_mode() != 0) {
+            g_cuda_mu_graph_mode = ggml_cuda_mu_cgraph_is_draft(cgraph) ? ggml_cuda_mu_groups_draft_mode() : ggml_cuda_mu_groups_mode();
+        }
+    }
+    ~ggml_cuda_mu_graph_scope() {
+        g_cuda_mu_graph_mode = prev;
+    }
+};
+
+int ggml_cuda_mu_group_count(const int64_t T) {
+    if (g_cuda_mu_graph_mode == 0 || T <= 8 || T > GGML_CUDA_MU_GROUPS_MAX_ROWS) {
+        return 0;
+    }
+    const int S = g_cuda_mu_seqs.load(std::memory_order_relaxed);
+    if (g_cuda_mu_graph_mode == 1 && S >= 2 && T % S == 0 && T / S >= 2 && T / S <= 8) {
+        return S;
+    }
+    return (int) ((T + 7) / 8);
+}
+
+static void ggml_backend_cuda_mu_set_seqs(const int n_seqs) {
+    g_cuda_mu_seqs.store(n_seqs, std::memory_order_relaxed);
+}
+
+// [MU-GROUPS] a plain Q8_0 x f32 product of 9..32 columns (dense projections and the LM head of a several-slot verify
+// batch) as one launch per column group on the kernels a 2..8-column product takes (ggml_cuda_mul_mat_vec_q's first
+// two tries). false = nothing usable was launched and the caller runs the whole product on its own route; a group
+// refused after an earlier one ran is the same answer (the caller's route rewrites every column).
+static bool ggml_cuda_mu_groups_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    const int64_t T = src1->ne[1];
+    const int     n = ggml_cuda_mu_group_count(T);
+    if (n == 0 || src0->type != GGML_TYPE_Q8_0 || !src0->buffer ||
+            ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE ||
+            src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1 || dst->ne[1] != T ||
+            dst->ne[2] != 1 || dst->ne[3] != 1 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
+            !ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst)) {
+        return false;
+    }
+    int64_t c0 = 0;
+    for (int s = 0; s < n; ++s) {
+        const int w = ggml_cuda_mu_group_width(T, n, s);
+        ggml_tensor x = *src1;
+        ggml_tensor y = *dst;
+        x.ne[1] = w;
+        x.nb[2] = x.nb[3] = x.nb[1] * w;
+        x.data  = (char *) src1->data + c0 * src1->nb[1];
+        y.ne[1] = w;
+        y.nb[2] = y.nb[3] = y.nb[1] * w;
+        y.data  = (char *) dst->data + c0 * dst->nb[1];
+        if (!ggml_cuda_nk_dense_tc_mul_mat(ctx, src0, &x, &y) && !ggml_cuda_q8a16_mul_mat(ctx, src0, &x, &y)) {
+            return false;
+        }
+        c0 += w;
+    }
+    return true;
+}
+
 static int ggml_cuda_mmq_few_mode() {
     static const int mode = [] {
         const char * e = getenv("GGML_CUDA_MMQ_FEW");
@@ -4843,6 +4935,10 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         ggml_cuda_kqrows_wants(src0->type, cc, src0->ne[0], src0->ne[1], src1->ne[1]);
     if (!kqrows_claims && (route == GGML_CUDA_MM_ROUTE_MMVQ || route == GGML_CUDA_MM_ROUTE_MMQ) &&
             ggml_cuda_mul_mat_kq_tc_try(ctx, src0, src1, dst)) {
+        return;
+    }
+    // [MU-GROUPS] Q8_0 several-slot verify widths (9..32) as 2..8-column groups on the decode kernels (GGML_CUDA_MU_GROUPS, default off)
+    if ((route == GGML_CUDA_MM_ROUTE_MMQ_FEW || route == GGML_CUDA_MM_ROUTE_MMQ) && ggml_cuda_mu_groups_mul_mat(ctx, src0, src1, dst)) {
         return;
     }
     // [Q8TC-MU] Q8_0 multi-slot verify widths (9..32) as <= 8-column f16 tensor-core launches (GGML_CUDA_Q8TC_MU, default off)
@@ -14671,7 +14767,9 @@ static int ggml_cuda_try_fuse_ink_router(ggml_backend_cuda_context * ctx, ggml_c
     // [FUSE ROUTERT] (fuse-routert.cuh, default on): also 2..8 rows
     const int64_t n_rows = y->ne[1];
     const bool    multi  = n_rows > 1;
-    if (multi && (!ggml_cuda_fuse_routert_on() || n_rows > GGML_CUDA_ROUTERT_MAX_ROWS)) {
+    // [MU-GROUPS] 9..32 rows: one router launch per row group (fuse-routert.cu)
+    if (multi && (!ggml_cuda_fuse_routert_on() ||
+                (n_rows > GGML_CUDA_ROUTERT_MAX_ROWS && ggml_cuda_mu_group_count(n_rows) == 0))) {
         return 0;
     }
     if (w->type != GGML_TYPE_BF16 || y->type != GGML_TYPE_F32 || mm->type != GGML_TYPE_F32 ||
@@ -14750,6 +14848,10 @@ static int ggml_cuda_try_fuse_ink_router(ggml_backend_cuda_context * ctx, ggml_c
         // logit before it stores (as topk_moe_cuda with one row per block)
         if (!ggml_cuda_check_fusion_memory_ranges(cgraph, i, ops.size(), out_nodes, 2) ||
                 ink_overlap(mm, y) || (bias && ink_overlap(mm, bias)) || ink_overlap(ids, weights)) {
+            return 0;
+        }
+        // [MU-GROUPS] a later row group writes its logits after an earlier group stored ids / weights: no aliasing at all
+        if (n_rows > GGML_CUDA_ROUTERT_MAX_ROWS && (ink_overlap(mm, ids) || ink_overlap(mm, weights))) {
             return 0;
         }
         if (multi ? !ggml_cuda_op_router_t(*ctx, w, y, mm, weights, ids, clamp, scale, bias, args)
@@ -19420,6 +19522,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         ggml_cuda_head_topk_report(cgraph);
     }
     const ggml_cuda_draft_graph_scope draft_scope(ggml_cuda_mmq_few_draft_scoped() && ggml_cuda_cgraph_is_draft(cgraph));
+    const ggml_cuda_mu_graph_scope mu_scope(cgraph);
     if (ggml_cuda_launch_stats_enabled()) {
         g_cuda_graph_compute_t_entry = ggml_time_us();
     }
@@ -19652,6 +19755,7 @@ static void ggml_backend_cuda_event_wait(ggml_backend_t backend, ggml_backend_ev
 static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     const ggml_cuda_draft_graph_scope draft_scope(ggml_cuda_mmq_few_draft_scoped() && ggml_cuda_cgraph_is_draft(cgraph));
+    const ggml_cuda_mu_graph_scope mu_scope(cgraph);
 
     const bool disable_fusion = ggml_cuda_fusion_disabled();
 
@@ -22314,6 +22418,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_fusion_count") == 0) {
         return (void *)ggml_backend_cuda_fusion_count;
+    }
+    if (strcmp(name, "ggml_backend_cuda_mu_set_seqs") == 0) {
+        return (void *)ggml_backend_cuda_mu_set_seqs;
     }
     if (strcmp(name, "ggml_backend_cuda_nk_dense_tc_run") == 0) {
         return (void *)ggml_backend_cuda_nk_dense_tc_run;

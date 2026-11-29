@@ -2790,7 +2790,10 @@ void ggml_cuda_mul_mat_id_ai4(ggml_backend_cuda_context & ctx, const ggml_tensor
     const int rate = ggml_ai4_rate(src0->type);
     const int sms = ai4_ampere_sms(ctx);
     // The Ampere kernel consumes grouped routing, including when sparse IDs qualify for direct routing.
-    const bool ampere_grouped = sms && src0->type == GGML_TYPE_AIT4_U && ai4_ampere_mmv_id(n_tok);
+    // [MU-GROUPS] a 9..32-row batch that the expert turbo call below will run as 2..8-row groups skips the Ampere kernel
+    // (false unless GGML_CUDA_MU_GROUPS is set; only when that call is sure to accept, so nothing falls through)
+    const bool ampere_grouped = sms && src0->type == GGML_TYPE_AIT4_U && ai4_ampere_mmv_id(n_tok) &&
+                                !ggml_cuda_ai4_exp_turbo_mu_groups(ctx, src0->type, M, K, n_tok, n_used, ne11, n_expert);
     static const int aikern_direct_max = ai4_env_int("GGML_CUDA_AIKERN_DIRECT", nullptr, 64);
     const bool aikern_direct = !ampere_grouped && ai4_aikern() && rate >= 2 && rate <= 4 && (rate == 4 || ai4_mmvr_on_id());
     const bool direct = aikern_direct ?
