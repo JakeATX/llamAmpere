@@ -20,24 +20,32 @@ static void print_usage(const char * prog) {
            "  %s --bench [--M <rows>] [--K <cols>] [--iters <n>]\n"
            "  %s --parity-check [--M <rows>] [--K <cols>]\n"
            "\n"
-           "Formats: aif25_v3, aif25_v3_128, ai65nl, q8_0, q6_k\n",
+           "Formats: ait2_u, ait3_u, ait4_u, ait5_u, ait2_u2, ait3_u2, ait4_u2,\n"
+           "         ait2_u2_512, ait3_u2_512, ait4_u2_512, aif25_v3, aif25_v3_128, ai65nl, q8_0, q6_k\n",
            prog, prog, prog);
 }
 
+static size_t get_file_size(const std::string & path) {
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    return f ? (size_t) f.tellg() : 0u;
+}
+
 static bool read_file_exact(const std::string & path, void * dst, size_t nbytes) {
-    std::ifstream f(path, std::ios::binary);
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
     if (!f) { fprintf(stderr, "ERROR: cannot open %s for reading\n", path.c_str()); return false; }
+    const std::streamoff fsz_off = f.tellg();
+    if (fsz_off < 0 || (size_t) fsz_off != nbytes) {
+        fprintf(stderr, "ERROR: size mismatch on %s (file=%lld B, expected=%zu B)\n",
+                path.c_str(), (long long) fsz_off, nbytes);
+        return false;
+    }
+    f.seekg(0, std::ios::beg);
     f.read(reinterpret_cast<char *>(dst), (std::streamsize) nbytes);
     if ((size_t) f.gcount() != nbytes) {
         fprintf(stderr, "ERROR: short read on %s (got %zu, expected %zu)\n", path.c_str(), (size_t) f.gcount(), nbytes);
         return false;
     }
     return true;
-}
-
-static size_t get_file_size(const std::string & path) {
-    std::ifstream f(path, std::ios::binary | std::ios::ate);
-    return f ? (size_t) f.tellg() : 0u;
 }
 
 static bool write_file_exact(const std::string & path, const void * src, size_t nbytes) {
@@ -340,6 +348,7 @@ int main(int argc, char ** argv) {
     const int rb = ai4_v3_rot_size(type, K);
     float gpu_ms = 0.0f;
     double used_damp = -1.0;
+    bool did_encode = false;
     ai4_v3_verify_stats st;
 
     for (size_t attempt = 0; attempt < damp_ladder.size(); ++attempt) {
@@ -387,6 +396,7 @@ int main(int argc, char ** argv) {
             }
         }
 
+        did_encode = true;
         used_damp = cur_damp;
         if (!opts.verify_cpu) { st.ok = true; break; }
 
@@ -400,6 +410,11 @@ int main(int argc, char ** argv) {
             fprintf(stderr, "[ai4-v3-encode] ADAPTIVE_DAMP: damp=%.3f gave min_cos=%.5f < guard=%.3f -> retrying next damp...\n",
                     cur_damp, st.min_cos, guard);
         }
+    }
+
+    if (!did_encode) {
+        fprintf(stderr, "ERROR: all encode attempts failed (Hessian plan failed for every damping step); refusing to write zero weights\n");
+        return 3;
     }
 
     if (opts.verify_cpu) {
