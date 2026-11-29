@@ -7707,8 +7707,8 @@ static bool ggml_cuda_should_fuse_rms_norm_mul_rope(const ggml_tensor * rms_norm
             }
             section_sum += section;
         }
-        if (section_sum == 0 || section_sum > INT_MAX || rope->ne[2] > INT_MAX/4 || rope->src[1]->type != GGML_TYPE_I32 ||
-                !ggml_is_contiguous(rope->src[1]) || rope->src[1]->ne[0]/4 < rope->ne[2]) {
+        if (section_sum == 0 || section_sum > INT_MAX || rope->ne[1] > INT_MAX || rope->ne[2] > 65535 || rope->ne[3] > 65535 ||
+                rope->src[1]->type != GGML_TYPE_I32 || !ggml_is_contiguous(rope->src[1]) || rope->src[1]->ne[0]/4 < rope->ne[2]) {
             return false;
         }
         const int n_dims_multi = ((const int32_t *) rope->op_params)[1];
