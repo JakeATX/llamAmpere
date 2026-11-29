@@ -19434,21 +19434,22 @@ static void ggml_cuda_nvfp4p_prepare(ggml_backend_cuda_context & ctx, ggml_cgrap
                     (t->flags & GGML_TENSOR_FLAG_COMPUTE) != 0;
             }
         }
-        if (n_mmid_all > 0) {
+        {
             int n_planar_pairs = 0;
             for (const auto & p : cand_pairs) {
                 n_planar_pairs += ggml_cuda_nvfp4_planar_is(p.first) && ggml_cuda_nvfp4_planar_is(p.second);
             }
+            // outcome key: every field printed except the node count (review r1: a set, so alternating target / draft
+            // graphs cannot use up the cap, and all four fusion-off reasons are part of the key)
             const int64_t sig = ((int64_t) fusion_ok << 62) | ((int64_t) why_shexp << 61) | ((int64_t) why_concurrent << 60) |
+                ((int64_t) why_fusion_off << 59) | ((int64_t) why_scratch << 58) |
                 ((int64_t) (n_mmid_all & 0xfff) << 36) | ((int64_t) (cand_pairs.size() & 0xfff) << 24) |
                 ((int64_t) (n_planar_pairs & 0xfff) << 12) | (int64_t) ((n_skip_head2 + n_skip_p9) & 0xfff);
             static std::mutex mu;
-            static int64_t last_sig = -1;
-            static int n_logged = 0;
+            static std::unordered_set<int64_t> seen;
             std::lock_guard<std::mutex> lock(mu);
-            if (sig != last_sig && n_logged < 24) {
-                last_sig = sig;
-                ++n_logged;
+            if (seen.size() < 24 && seen.insert(sig).second) {
+                // nvfp4_mmid counts MUL_MAT_ID nodes visited: with fusion on, a matched pair's down node is skipped
                 GGML_LOG_WARN("NVFP4_PLANAR_PREPARE: nodes=%d nvfp4_mmid=%d matched_pairs=%zu planar_pairs=%d skip_head2=%d skip_p9=%d "
                               "fusion_ok=%d (fusion_off=%d scratch=%d concurrent=%d shexp_side=%d)\n",
                               cgraph->n_nodes, n_mmid_all, cand_pairs.size(), n_planar_pairs, n_skip_head2, n_skip_p9,
