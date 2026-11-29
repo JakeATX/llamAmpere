@@ -2837,10 +2837,22 @@ void llama_context::sched_reserve(bool suspend_prompt_cache) {
     // prompt time (free memory or the unused KV tail) and given back before writing, so the ceiling never takes
     // KV, expert cache or context from the fit.
     const uint32_t ub_fit_rows_env = llama_ub_fit_rows_cfg();
-    if (!sched && sched_reserve_tokens == 0 && ((rotate && rotate[0] == '1') ||
-                (ubdefault && dynamic_ubatch && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT)) &&
-            cparams.causal_attn && !cparams.training && !cparams.embeddings && !compute_peer && !kv_stream_phase_arena.configured) {
-        sched_reserve_tokens = std::min(cparams.n_ubatch, (rotate && rotate[0] == '1') ? 512u : ub_fit_rows_env);
+    if (!sched && sched_reserve_tokens == 0 && cparams.causal_attn && !cparams.training && !cparams.embeddings &&
+            !kv_stream_phase_arena.configured) {
+        const bool is_rotate = rotate && rotate[0] == '1';
+        if ((is_rotate || (ubdefault && dynamic_ubatch && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT)) &&
+                !compute_peer) {
+            sched_reserve_tokens = std::min(cparams.n_ubatch, is_rotate ? 512u : ub_fit_rows_env);
+            if (!is_rotate) {
+                sched_reserve_ubfit = true;
+            }
+        } else if (ubdefault && dynamic_ubatch && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
+                compute_peer != nullptr && compute_peer->sched_reserve_ubfit &&
+                compute_peer->sched_reserve_tokens > 0) {
+            // Match the donor's dynamic-ub boot reserve so MTP shares donor_arena instead of allocating a
+            // full n_ubatch private compute buffer on top of a tight auto-fit budget (e.g. 24dense).
+            sched_reserve_tokens = std::min(cparams.n_ubatch, compute_peer->sched_reserve_tokens);
+        }
     }
     const uint32_t n_seqs   = cparams.n_seq_max;
     const uint32_t reserve_tokens = sched_reserve_tokens ? std::min(cparams.n_ubatch, sched_reserve_tokens) : cparams.n_ubatch;
@@ -6992,6 +7004,14 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
         rows = std::min(cparams.n_ubatch, std::max(GGML_PAD(n_tokens, 512u), sched_reserve_tokens));
     }
     rows = std::min(rows, cparams.n_ubatch);
+    if (ubdefault && dynamic_ubatch && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
+            !g_pp_overlap_prompt.load() && compute_peer != nullptr &&
+            compute_peer->sched_reserve_ubfit && compute_peer->sched_reserve_tokens >= 256 &&
+            compute_peer->decode_phase != LLAMA_DECODE_PHASE_GENERATION) {
+        // Stay within the donor's fitted prompt rung so MTP reuses donor_arena instead of
+        // allocating a larger private compute buffer when ub_fit_rows stepped the target down.
+        rows = std::min(rows, compute_peer->sched_reserve_tokens);
+    }
     if (ink_rows_cap && !ink_armed) {
         rows = std::min(rows, 512u);
     }
