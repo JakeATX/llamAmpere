@@ -14,6 +14,7 @@
 #include "quantize.cuh"
 #include "nvfp4pf.cuh"
 #include "nvfp4pf-kern.cuh"
+#include "q8tc.cuh"
 
 #include <algorithm>
 #include <cstdlib>
@@ -644,6 +645,7 @@ static pf_consumer_route pf_inspect_consumer(const ggml_backend_cuda_context & c
             src1->ne[2] == 1 && src1->ne[3] == 1) {
         const int64_t ncols = src1->ne[1];
         if (ncols > 8 && !ggml_cuda_should_use_mmvq(src0->type, cc, ncols) && ggml_cuda_should_use_mmq(src0->type, cc, ncols, 0) &&
+                !ggml_cuda_q8tc_wide_takes(src0, src1, mm, cc) &&
                 ggml_cuda_mmq_has_config(src0->type, M, cc, ggml_cuda_info().devices[dev].smpbo)) {
             mmq_args a{};
             a.x = (const char *) src0->data; a.type_x = src0->type;
