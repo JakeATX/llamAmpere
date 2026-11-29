@@ -14640,6 +14640,11 @@ llama_context * llama_init_from_model(llama_model * model, llama_context_params 
                 why = "edge tier: " + why;
             }
         }
+        if (why.empty() && sj && llama_lsa_cfg().mode != llama_lsa_config::OFF && model->hparams.swa_type != LLAMA_SWA_TYPE_NONE &&
+                model->arch != LLM_ARCH_INKLING2 && model->arch != LLM_ARCH_INKLING2_LOOP && model->arch != LLM_ARCH_DFLASH) {
+            // SJ on both iSWA halves: the SWA half is a bounded ring, and LSA-SJ assumes one cell per position
+            why = "SJ-KVaRN on a sliding-window (iSWA) model";
+        }
         if (why.empty()) {
             why = llama_lsa_check_streams(params.n_seq_max); // LLAMA_LSA_MULTI: stream = sequence id < 64
         }
@@ -14652,6 +14657,14 @@ llama_context * llama_init_from_model(llama_model * model, llama_context_params 
     if (params.sj_kvarn_bits_k > 0 || params.sj_kvarn_bits_v > 0) {
         const bool inkling = model->arch == LLM_ARCH_INKLING2 || model->arch == LLM_ARCH_INKLING2_LOOP ||
                 (model->arch == LLM_ARCH_DFLASH && model->hparams.dspark_markov_rank > 0 && model->hparams.swa_type != LLAMA_SWA_TYPE_NONE);
+        if (!inkling && model->hparams.n_layer_kv_from_start >= 0 &&
+                (uint32_t) model->hparams.n_layer_kv_from_start < model->hparams.n_layer_all) {
+            // KV-shared layers (Gemma 3n, Gemma 4 with shared_kv_layers > 0) reach the SJ-KVaRN attention path with no
+            // K/V of their own; that path needs the layer's K/V
+            LLAMA_LOG_ERROR("%s: SJ-KVaRN cache does not support KV-shared layers (%u of %u layers share KV)\n", __func__,
+                    model->hparams.n_layer_all - (uint32_t) model->hparams.n_layer_kv_from_start, model->hparams.n_layer_all);
+            return nullptr;
+        }
         for (uint32_t il = 0; il < model->hparams.n_layer(); ++il) {
             if (!model->hparams.has_kv(il) || model->hparams.is_recr(il)) {
                 continue;

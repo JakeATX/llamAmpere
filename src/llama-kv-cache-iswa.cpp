@@ -136,6 +136,17 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
        llama_sj_kvarn_config sj_kvarn,
                      uint32_t base_window,
                      uint32_t base_sink) : unified(unified) {
+    if (mem_other) {
+        // fork: a cache that reads another context's cells (Gemma 4 assistant drafter) must use the same SJ-KVaRN
+        // setting as that context; a plain drafter cannot read SJ records (and an SJ drafter expects them)
+        const auto * o = dynamic_cast<const llama_kv_cache_iswa *>(mem_other);
+        const bool other_sj = o && (o->get_base()->is_sj_kvarn() || o->get_swa()->is_sj_kvarn());
+        if (other_sj != sj_kvarn.enabled()) {
+            throw std::runtime_error(std::string("SJ-KVaRN: the drafter shares the main model's KV cache but ") +
+                    (other_sj ? "the main cache is SJ-KVaRN and the drafter's is not" : "the drafter's cache is SJ-KVaRN and the main cache is not") +
+                    " (use -np 1 without a separate draft model, or a plain KV cache)");
+        }
+    }
 
     // INKKV v2: with SJ-KVaRN the SWA cache also holds an F16 window copy of the full-attention layers (the near part of
     // the far/near relative-bias split, llm_graph_context::build_attn_rel); set below, read by filter_swa
@@ -635,6 +646,12 @@ void llama_kv_cache_iswa::state_write(llama_io_write_i & io, llama_seq_id seq_id
         // halves; INKKV keeps the order below).
         kv_swa->state_write(io, seq_id, flags);
         kv_base->state_write(io, seq_id, flags);
+        return;
+    }
+    if ((flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) && kv_base->is_sj_kvarn() && kv_swa->is_sj_kvarn()) {
+        // fork: a partial (non-exact) checkpoint holds only the SWA half; state_read restores the full-attention
+        // half only when a suffix follows (as on fn/sj512). INKKV and plain caches keep cand's order below.
+        kv_swa->state_write(io, seq_id, flags);
         return;
     }
 
