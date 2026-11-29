@@ -2234,7 +2234,7 @@ struct llama_moe_cache::impl {
         el_mapped = reg ? (elastic_mapped_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_elastic_mapped") : nullptr;
         el_page   = reg ? (elastic_page_fn)   ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_elastic_page") : nullptr;
         el_first  = reg ? (elastic_first_fn)  ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_elastic_first_ranges") : nullptr;
-        const bool ok = n_dev == 1 && get_buft && el_set && el_mapped && el_page && el_first && !og && trace == nullptr;
+        const bool ok = n_dev == 1 && get_buft && el_set && el_mapped && el_page && el_first && !llama_moe_og::requested() && trace == nullptr;
         // fork (ING-S1c): with PLOAN on (LLAMA_MOE_KVTAIL_PLOAN) a refusal here keeps PLOAN's own VMM banks
         buft_elastic = ok ? get_buft(dev) : ploan_on ? buft_elastic : nullptr;
         kvtail_ok    = ok && buft_elastic != nullptr;
@@ -2403,7 +2403,10 @@ struct llama_moe_cache::impl {
                 }
                 tg.n_floor = n;
                 for (const ggml_tensor * bank : g.banks) {
+                    const size_t nbytes = ggml_nbytes(bank);
+                    const size_t alloc  = ggml_backend_buffer_get_alloc_size(one->buf.get(), bank);
                     tg.banks.push_back({ (size_t) ((const char *) bank->data - base), (size_t) bank->nb[2] });
+                    tg.bank_pad.push_back(alloc > nbytes ? alloc - nbytes : 0);
                 }
                 any = any || n < g.n_slots;
             }
