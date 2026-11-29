@@ -24,6 +24,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -276,15 +277,17 @@ static double median_us(std::vector<double> & v) {
     return v[v.size() / 2];
 }
 
-// Compute FP64 CPU reference for first `m_check` rows of dense AIT5_U MUL_MAT: Y[t*M + r]
+// Compute FP64 CPU reference for rows `[m_start, m_start + m_check)` of dense AIT5_U MUL_MAT: Y[t*M + r]
 static std::vector<double> cpu_ref_dense(
-        const uint8_t * w_host, const float * x_host, int64_t M, int64_t K, int64_t T, int64_t m_check) {
+        const uint8_t * w_host, const float * x_host, int64_t M, int64_t K, int64_t T, int64_t m_check, int64_t m_start = 0) {
+    (void) M;
+    const int64_t s0    = m_start / 16;
     const int64_t slabs = m_check / 16;
     const int64_t sb = ai4x_slab_bytes_k(K, 5);
     std::vector<float> slab_f32((size_t) (16 * K));
     std::vector<double> ref((size_t) (T * m_check), 0.0);
     for (int64_t s = 0; s < slabs; ++s) {
-        aik_dequantize_slab_c(5, 0xAA73876Bu, w_host + s * sb, slab_f32.data(), K);
+        aik_dequantize_slab_c(5, 0xAA73876Bu, w_host + (s0 + s) * sb, slab_f32.data(), K);
         for (int64_t r = 0; r < 16; ++r) {
             const float * wr = slab_f32.data() + r * K;
             for (int64_t t = 0; t < T; ++t) {
@@ -780,10 +783,14 @@ static void verify_ait5_glu_case(
     ggml_build_forward_expand(gf, out);
 
     ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    if (!buf) {
+        fprintf(stderr, "FATAL: ggml_backend_alloc_ctx_tensors failed on GLU %s T=%lld\n", label, (long long) T);
+        exit(1);
+    }
     const size_t w_bytes = ggml_nbytes(Wg);
     std::vector<uint8_t> h_wg(w_bytes), h_wu(w_bytes);
     std::vector<float>   h_x((size_t) (T * K));
-    std::vector<float>   h_out((size_t) (T * M), 12345.0f);
+    std::vector<float>   h_out((size_t) (T * M), std::numeric_limits<float>::quiet_NaN());
     fill_ait5_random(h_wg.data(), M / 16, K, 0xC37001ULL ^ (uint64_t) (M * 19 + K));
     fill_ait5_random(h_wu.data(), M / 16, K, 0xC37002ULL ^ (uint64_t) (M * 23 + K));
     fill_act_with_outliers(h_x.data(), T, K, 0xD48000ULL ^ (uint64_t) (T * 97 + K));
@@ -793,11 +800,21 @@ static void verify_ait5_glu_case(
     ggml_backend_tensor_set(X,   h_x.data(),   0, h_x.size() * sizeof(float));
     ggml_backend_tensor_set(out, h_out.data(), 0, h_out.size() * sizeof(float));
 
+    const int64_t glu_before = ggml_backend_cuda_fusion_count(backend, "ai_fuse_dense_glu");
     if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) {
         fprintf(stderr, "FATAL: AIT5_U GLU graph compute failed on %s T=%lld\n", label, (long long) T);
         exit(1);
     }
     ggml_backend_synchronize(backend);
+    const int64_t glu_fires = ggml_backend_cuda_fusion_count(backend, "ai_fuse_dense_glu") - glu_before;
+    const bool expect_glu = (T >= 1 && T <= 32 &&
+                             env_int("GGML_CUDA_AI5_VERIFY_FAST", 1) != 0 &&
+                             env_int("GGML_CUDA_AI5_VERIFY_GLU", 1) != 0);
+    if (expect_glu && glu_fires <= 0) {
+        fprintf(stderr, "FATAL: expected k_dense_gate_up_glu (ai_fuse_dense_glu) to fire on %s T=%lld, got delta=%lld!\n",
+                label, (long long) T, (long long) glu_fires);
+        exit(2);
+    }
     ggml_backend_tensor_get(out, h_out.data(), 0, h_out.size() * sizeof(float));
 
     size_t non_finite = 0;
@@ -805,37 +822,46 @@ static void verify_ait5_glu_case(
         if (!std::isfinite(v)) ++non_finite;
     }
     if (non_finite != 0) {
-        fprintf(stderr, "FATAL: AIT5_U GLU %s T=%lld produced %zu non-finite outputs!\n", label, (long long) T, non_finite);
+        fprintf(stderr, "FATAL: AIT5_U GLU %s T=%lld produced %zu non-finite/unwritten outputs!\n", label, (long long) T, non_finite);
         exit(2);
     }
 
     std::string acc_str = "ref=skipped";
     if (check_ref) {
         const int64_t m_chk = std::min<int64_t>(M, 128);
-        std::vector<double> ref_g = cpu_ref_dense(h_wg.data(), h_x.data(), M, K, T, m_chk);
-        std::vector<double> ref_u = cpu_ref_dense(h_wu.data(), h_x.data(), M, K, T, m_chk);
-        std::vector<double> ref_glu(ref_g.size());
-        for (size_t i = 0; i < ref_g.size(); ++i) {
-            const double gv = ref_g[i];
-            const double silu = gv / (1.0 + std::exp(-gv));
-            ref_glu[i] = silu * ref_u[i];
+        const int64_t starts[2] = { 0, M - m_chk };
+        const int n_ranges = (M > m_chk) ? 2 : 1;
+        double worst_rmse = 0.0, worst_abs = 0.0, min_cos = 1.0;
+        for (int ri = 0; ri < n_ranges; ++ri) {
+            const int64_t m0 = starts[ri];
+            std::vector<double> ref_g = cpu_ref_dense(h_wg.data(), h_x.data(), M, K, T, m_chk, m0);
+            std::vector<double> ref_u = cpu_ref_dense(h_wu.data(), h_x.data(), M, K, T, m_chk, m0);
+            std::vector<double> ref_glu(ref_g.size());
+            for (size_t i = 0; i < ref_g.size(); ++i) {
+                const double gv = ref_g[i];
+                const double silu = gv / (1.0 + std::exp(-gv));
+                ref_glu[i] = silu * ref_u[i];
+            }
+            std::vector<float> got_sub((size_t) (T * m_chk));
+            for (int64_t t = 0; t < T; ++t) {
+                std::memcpy(got_sub.data() + t * m_chk, h_out.data() + t * M + m0, (size_t) m_chk * sizeof(float));
+            }
+            const acc_metrics am = compare_fp64_ref(got_sub.data(), ref_glu.data(), ref_glu.size());
+            worst_rmse = std::max(worst_rmse, am.rel_rmse);
+            worst_abs  = std::max(worst_abs,  am.max_abs);
+            min_cos    = std::min(min_cos,    am.cos_sim);
+            if (am.cos_sim < 0.9990 || am.rel_rmse > 5.0e-2) {
+                fprintf(stderr, "FATAL: AIT5_U GLU accuracy failure on %s M=%lld K=%lld T=%lld m0=%lld: rel_rmse=%.2e max_abs=%.2e cos=%.7f\n",
+                        label, (long long) M, (long long) K, (long long) T, (long long) m0, am.rel_rmse, am.max_abs, am.cos_sim);
+                exit(2);
+            }
         }
-        std::vector<float> got_sub((size_t) (T * m_chk));
-        for (int64_t t = 0; t < T; ++t) {
-            std::memcpy(got_sub.data() + t * m_chk, h_out.data() + t * M, (size_t) m_chk * sizeof(float));
-        }
-        const acc_metrics am = compare_fp64_ref(got_sub.data(), ref_glu.data(), ref_glu.size());
         char buf_s[128];
-        snprintf(buf_s, sizeof(buf_s), "rel_rmse=%.2e max_abs=%.2e cos=%.7f", am.rel_rmse, am.max_abs, am.cos_sim);
+        snprintf(buf_s, sizeof(buf_s), "rel_rmse=%.2e max_abs=%.2e cos=%.7f", worst_rmse, worst_abs, min_cos);
         acc_str = buf_s;
-        if (am.cos_sim < 0.9990 || am.rel_rmse > 5.0e-2) {
-            fprintf(stderr, "FATAL: AIT5_U GLU accuracy failure on %s M=%lld K=%lld T=%lld: %s\n",
-                    label, (long long) M, (long long) K, (long long) T, acc_str.c_str());
-            exit(2);
-        }
     }
-    printf("  [VERIFY GLU  ] %-22s M=%5lld K=%5lld T=%lld | finite=OK | %s\n",
-           label, (long long) M, (long long) K, (long long) T, acc_str.c_str());
+    printf("  [VERIFY GLU  ] %-22s M=%5lld K=%5lld T=%lld | glu_fire=%lld | finite=OK | %s\n",
+           label, (long long) M, (long long) K, (long long) T, (long long) glu_fires, acc_str.c_str());
 
     char rec_name[128];
     snprintf(rec_name, sizeof(rec_name), "glu_%s_M%lld_K%lld_T%lld", label, (long long) M, (long long) K, (long long) T);
@@ -862,6 +888,10 @@ static void verify_ait5_group_case(
     }
 
     ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    if (!buf) {
+        fprintf(stderr, "FATAL: ggml_backend_alloc_ctx_tensors failed on GROUP %s T=%lld\n", label, (long long) T);
+        exit(1);
+    }
     std::vector<std::vector<uint8_t>> h_ws(Ms.size());
     for (size_t i = 0; i < Ms.size(); ++i) {
         h_ws[i].resize(ggml_nbytes(Ws[i]));
@@ -873,7 +903,7 @@ static void verify_ait5_group_case(
     ggml_backend_tensor_set(X, h_x.data(), 0, h_x.size() * sizeof(float));
 
     for (size_t i = 0; i < Ms.size(); ++i) {
-        std::vector<float> sent((size_t) (T * Ms[i]), 12345.0f);
+        std::vector<float> sent((size_t) (T * Ms[i]), std::numeric_limits<float>::quiet_NaN());
         ggml_backend_tensor_set(Ys[i], sent.data(), 0, sent.size() * sizeof(float));
     }
 
@@ -886,6 +916,8 @@ static void verify_ait5_group_case(
 
     const uint64_t group_fires = ggml_cuda_ai5_verify_fast_fire_count(2);
     const bool expect_group = (T >= 2 && T <= 8 && Ms.size() >= 2 &&
+                               env_int("GGML_CUDA_AI_MMV_GROUP", 1) != 0 &&
+                               env_int("GGML_CUDA_AIT5_A16", 0) == 0 &&
                                env_int("GGML_CUDA_AI5_VERIFY_FAST", 1) != 0 &&
                                env_int("GGML_CUDA_AI5_VERIFY_GROUP", 1) != 0);
     if (expect_group && group_fires == 0) {
@@ -900,26 +932,31 @@ static void verify_ait5_group_case(
         ggml_backend_tensor_get(Ys[i], h_y.data(), 0, h_y.size() * sizeof(float));
         for (float v : h_y) {
             if (!std::isfinite(v)) {
-                fprintf(stderr, "FATAL: AIT5_U GROUP %s[%zu] T=%lld produced non-finite output!\n",
+                fprintf(stderr, "FATAL: AIT5_U GROUP %s[%zu] T=%lld produced non-finite/unwritten output!\n",
                         label, i, (long long) T);
                 exit(2);
             }
         }
         if (check_ref) {
             const int64_t m_chk = std::min<int64_t>(Ms[i], 128);
-            std::vector<double> ref = cpu_ref_dense(h_ws[i].data(), h_x.data(), Ms[i], K, T, m_chk);
-            std::vector<float> got_sub((size_t) (T * m_chk));
-            for (int64_t t = 0; t < T; ++t) {
-                std::memcpy(got_sub.data() + t * m_chk, h_y.data() + t * Ms[i], (size_t) m_chk * sizeof(float));
-            }
-            const acc_metrics am = compare_fp64_ref(got_sub.data(), ref.data(), ref.size());
-            worst_rmse = std::max(worst_rmse, am.rel_rmse);
-            worst_abs  = std::max(worst_abs,  am.max_abs);
-            min_cos    = std::min(min_cos,    am.cos_sim);
-            if (am.cos_sim < 0.9990 || am.rel_rmse > 5.0e-2) {
-                fprintf(stderr, "FATAL: AIT5_U GROUP accuracy failure on %s[%zu] M=%lld K=%lld T=%lld: rel_rmse=%.2e max_abs=%.2e cos=%.7f\n",
-                        label, i, (long long) Ms[i], (long long) K, (long long) T, am.rel_rmse, am.max_abs, am.cos_sim);
-                exit(2);
+            const int64_t starts[2] = { 0, Ms[i] - m_chk };
+            const int n_ranges = (Ms[i] > m_chk) ? 2 : 1;
+            for (int ri = 0; ri < n_ranges; ++ri) {
+                const int64_t m0 = starts[ri];
+                std::vector<double> ref = cpu_ref_dense(h_ws[i].data(), h_x.data(), Ms[i], K, T, m_chk, m0);
+                std::vector<float> got_sub((size_t) (T * m_chk));
+                for (int64_t t = 0; t < T; ++t) {
+                    std::memcpy(got_sub.data() + t * m_chk, h_y.data() + t * Ms[i] + m0, (size_t) m_chk * sizeof(float));
+                }
+                const acc_metrics am = compare_fp64_ref(got_sub.data(), ref.data(), ref.size());
+                worst_rmse = std::max(worst_rmse, am.rel_rmse);
+                worst_abs  = std::max(worst_abs,  am.max_abs);
+                min_cos    = std::min(min_cos,    am.cos_sim);
+                if (am.cos_sim < 0.9990 || am.rel_rmse > 5.0e-2) {
+                    fprintf(stderr, "FATAL: AIT5_U GROUP accuracy failure on %s[%zu] M=%lld K=%lld T=%lld m0=%lld: rel_rmse=%.2e max_abs=%.2e cos=%.7f\n",
+                            label, i, (long long) Ms[i], (long long) K, (long long) T, (long long) m0, am.rel_rmse, am.max_abs, am.cos_sim);
+                    exit(2);
+                }
             }
         }
         char rec_name[128];

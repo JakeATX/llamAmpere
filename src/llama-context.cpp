@@ -2843,8 +2843,8 @@ void llama_context::sched_reserve(bool suspend_prompt_cache) {
                     (ubdefault && dynamic_ubatch && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT)) &&
                 !compute_peer) {
             sched_reserve_tokens = std::min(cparams.n_ubatch, (rotate && rotate[0] == '1') ? 512u : ub_fit_rows_env);
-        } else if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && compute_peer != nullptr &&
-                compute_peer->sched_reserve_tokens > 0) {
+        } else if (ubdefault && dynamic_ubatch && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
+                compute_peer != nullptr && compute_peer->sched_reserve_tokens > 0) {
             // Match the donor's boot reserve so MTP shares donor_arena instead of allocating a
             // full n_ubatch private compute buffer on top of a tight auto-fit budget (e.g. 24dense).
             sched_reserve_tokens = std::min(cparams.n_ubatch, compute_peer->sched_reserve_tokens);
