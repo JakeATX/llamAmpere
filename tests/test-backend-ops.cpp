@@ -32115,6 +32115,19 @@ static void add_inkdense_cases(std::vector<std::unique_ptr<test_case>> & tc) {
 
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+    // [SJPF512] GGML_TEST_SJPF512_PERF=1: Gemma 4 31B global-layer prefill attention (32 q heads, 4 KV heads, ub 4096, ~32K KV)
+    // at D 512 and D 256 (control: the expand-once route), SJ-KVaRN 4/4 (q8_0 staging) vs plain q8_0 and f16 KV.
+    if (getenv("GGML_TEST_SJPF512_PERF") != nullptr) {
+        for (int64_t d : {256, 512}) {
+            // sink 128 + 224 records x 128 + ring 4096 = 32,896 KV positions, the last 4096 are the ubatch
+            test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(4096, 32, 4, 224, 4096, false, false, GGML_TYPE_Q8_0, 128, false,
+                GGML_TYPE_F32, 4, 4, 0, 0, 0, 0, 0, 128, d));
+            for (ggml_type t : {GGML_TYPE_Q8_0, GGML_TYPE_F16}) {
+                test_cases.emplace_back(new test_flash_attn_ext(d, d, 4, {8, 1}, 32896, 4096, true, false, 0.0f, 0.0f, GGML_PREC_F32, t, t));
+            }
+        }
+        return test_cases;
+    }
     // INK_Q8_0_MOE: GGML_TEST_INK_Q8_0_MOE=1 with -o INK_Q8_0_MOE (perf mode = 12 timing cases, test mode = 18 correctness cases)
     if (getenv("GGML_TEST_INK_Q8_0_MOE") != nullptr) {
         add_ink_q8_0_moe_cases(test_cases, true);
