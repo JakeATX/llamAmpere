@@ -2466,6 +2466,9 @@ static int mmq_few_mode_env() {
     if (strcmp(e, "draft") == 0) {
         return 3;
     }
+    if (strcmp(e, "draftx") == 0) {
+        return 4;
+    }
     return 0;
 }
 
@@ -2774,6 +2777,9 @@ struct test_dspine_draft_mmq_few : public test_case {
         const int mode = mmq_few_mode_env();
         if (mode == 1 || mode == 2) {
             return true;
+        }
+        if (mode == 4) {
+            return draft_tag > 0 && n >= 5;
         }
         return mode == 3 && draft_tag > 0;
     }

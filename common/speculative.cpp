@@ -2995,13 +2995,14 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             }
             aw_drafted[seq_id] = 0;
         }
+        const int32_t n_acc_base = n_accepted_real >= 0 ? n_accepted_real : (int32_t) n_accepted;
         if (lattice_plan && !is_other && seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
             auto & conf = lattice_conf[seq_id];
             // n_drafted_ctrl: the width the server verified (it can be shorter than the draft); -1 = the whole draft
             const int32_t n_drafted = n_drafted_ctrl >= 0 ? std::min<int32_t>(n_drafted_ctrl, (int32_t) conf.size()) : (int32_t) conf.size();
             // [DSPINE2] with mb (mode biasing) the server passes the exact-rule count (first rescue) as n_accepted_ctrl, as it
             // does for the adaptive MTP depth controller (LLAMA_SPEC_MB_CTRL=beat passes the kept count instead)
-            const int32_t n_acc = n_accepted_ctrl >= 0 ? std::min<int32_t>(n_accepted_ctrl, n_accepted) : n_accepted;
+            const int32_t n_acc = n_accepted_ctrl >= 0 ? std::min<int32_t>(n_accepted_ctrl, n_acc_base) : n_acc_base;
             lattice_calib[seq_id].update(conf.data(), n_drafted, n_acc);
             conf.clear();
         }
@@ -3029,7 +3030,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         if (dspine_adapt && !is_other && seq_id >= 0 && seq_id < (llama_seq_id) dspine_adapt_ctrl.size()) {
             const int32_t last_w    = dspine_adapt_last[seq_id];
             const int32_t n_drafted = n_drafted_ctrl >= 0 ? std::min<int32_t>(n_drafted_ctrl, last_w) : last_w;
-            const int32_t n_acc     = n_accepted_ctrl >= 0 ? std::min<int32_t>(n_accepted_ctrl, n_accepted) : (int32_t) n_accepted;
+            const int32_t n_acc     = n_accepted_ctrl >= 0 ? std::min<int32_t>(n_accepted_ctrl, n_acc_base) : n_acc_base;
             const int32_t before    = dspine_adapt_ctrl[seq_id].cur;
             if (n_drafted > 0) {
                 dspine_adapt_ctrl[seq_id].update(dspine_adapt_cfg, n_drafted, n_acc);
@@ -3053,7 +3054,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         if (own <= 0) {
             return;
         }
-        int n_acc = std::min((int) n_accepted, own);
+        int n_acc = std::min((int) n_acc_base, own);
         if (n_accepted_ctrl >= 0) {
             n_acc = std::min(n_acc, (int) n_accepted_ctrl);
         }

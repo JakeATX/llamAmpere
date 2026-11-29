@@ -771,6 +771,17 @@ bool ggml_cuda_flash_attn_ext_sj_kvarn_v16_supported(const ggml_tensor * dst) {
     if (mode == 0 || dst->src[6] == nullptr) {
         return false;
     }
+    static const bool blocked_by_stream_env = [] {
+        auto on = [](const char * name) {
+            const char * e = getenv(name);
+            return e != nullptr && atoi(e) != 0;
+        };
+        return on("GGML_SJKVARN_TILE_SKIP") || on("GGML_SJKVARN_LIVE_STRIPS") ||
+               on("GGML_SJKVARN_LIVE_RECORDS") || on("GGML_SJKVARN_DIRECT_STABLE");
+    }();
+    if (blocked_by_stream_env) {
+        return false;
+    }
     if (ggml_get_op_params_i32(dst, 5) != ((4 << 8) | 4) || ggml_get_op_params_i32(dst, 7) != GGML_TYPE_F32) {
         return false;
     }
@@ -796,7 +807,9 @@ bool ggml_cuda_flash_attn_ext_sj_kvarn_v16_supported(const ggml_tensor * dst) {
     if (n_q < min_nq || n_q > MAX_NQ || dst->ne[2] != n_q) {
         return false;
     }
-    if (Q->ne[0] != D || K->ne[0] != D || V->ne[0] != D ||
+    if (Q->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst) ||
+            Q->ne[0] != D || K->ne[0] != D || V->ne[0] != D || Q->nb[0] != sizeof(float) ||
+            dst->ne[0] != D || dst->ne[1] != Q->ne[2] ||
             Q->ne[3] != 1 || K->ne[3] != 1 || V->ne[3] != 1 || dst->ne[3] != 1) {
         return false;
     }
@@ -835,8 +848,10 @@ bool ggml_cuda_flash_attn_ext_sj_kvarn_v16_supported(const ggml_tensor * dst) {
     if (max_bias != 0.0f || logit_softcap != 0.0f) {
         return false;
     }
-    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
-    return cp_async_available(cc) && turing_mma_available(cc);
+    const int dev = ggml_cuda_get_device();
+    const int cc  = ggml_cuda_info().devices[dev].cc;
+    return cp_async_available(cc) && turing_mma_available(cc) &&
+           v16_shared_bytes(2) <= ggml_cuda_info().devices[dev].smpbo;
 }
 
 void ggml_cuda_flash_attn_ext_sj_kvarn_v16(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
