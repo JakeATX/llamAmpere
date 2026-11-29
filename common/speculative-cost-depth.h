@@ -47,6 +47,7 @@ struct cost_depth {
     int    floor_d = 1;
 
     std::vector<double> acc, reach; // [n_max]
+    std::vector<uint8_t> width_seen; // [n_max + 1] first timed round of a width may record a CUDA graph
     double S[3][3] = {};             // decayed sum of x x^T
     double R[3]    = {};             // decayed sum of x y
     double theta[3] = { 0.0, 0.0, 0.0 };
@@ -66,6 +67,7 @@ struct cost_depth {
         n_max = std::max(0, n_max_);
         acc.assign(n_max, 0.0);
         reach.assign(n_max, 0.0);
+        width_seen.assign(n_max + 1, 0);
         for (int i = 0; i < 3; ++i) {
             theta[i] = 0.0;
             R[i] = 0.0;
@@ -183,6 +185,10 @@ struct cost_depth {
         rounds++;
         if (round_us <= 0) {
             return;
+        }
+        if (n_draft < (int) width_seen.size() && width_seen[n_draft] == 0) {
+            width_seen[n_draft] = 1;
+            return; // first timed round of a width may record a CUDA graph
         }
         const double y = (double) round_us;
         if (n_obs >= 4) {

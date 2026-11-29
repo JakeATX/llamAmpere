@@ -968,7 +968,13 @@ struct spec_adapt_ctrl {
             p[n_accepted] += a * (0.0 - p[n_accepted]);
         }
         if (round_us > 0 && n_draft < (int) t_us.size()) {
-            t_us[n_draft] = t_n[n_draft] == 0 ? (double) round_us : t_us[n_draft] + a * ((double) round_us - t_us[n_draft]);
+            // skip the first timed round of each width (may record a CUDA graph)
+            if (t_n[n_draft] == 1) {
+                t_us[n_draft] = (double) round_us;
+            } else if (t_n[n_draft] >= 2) {
+                const double clamped = std::min((double) round_us, 2.0 * t_us[n_draft]);
+                t_us[n_draft] += a * (clamped - t_us[n_draft]);
+            }
             t_n[n_draft]++;
         }
         rounds++;
@@ -994,7 +1000,7 @@ struct spec_adapt_ctrl {
 
         // bootstrap: an unmeasured width next to the current one is tried before any comparison
         for (int d : { cur - 1, cur + 1 }) {
-            if (d >= lo && d <= n_max && t_n[d] == 0 && t_n[cur] >= 4) {
+            if (d >= lo && d <= n_max && t_n[d] < 2 && t_n[cur] >= 5) {
                 return d;
             }
         }
@@ -1010,11 +1016,11 @@ struct spec_adapt_ctrl {
                 return cand;
             }
         }
-        const double cur_score = t_n[cur] > 0 ? expected_tokens(cur) / t_us[cur] : 0.0;
+        const double cur_score = t_n[cur] >= 2 && t_us[cur] > 0.0 ? expected_tokens(cur) / t_us[cur] : 0.0;
         int    best       = cur;
         double best_score = cur_score;
         for (int d = lo; d <= n_max; ++d) {
-            if (d == cur || t_n[d] == 0) {
+            if (d == cur || t_n[d] < 2 || t_us[d] <= 0.0) {
                 continue;
             }
             const double sc = expected_tokens(d) / t_us[d];
@@ -1742,6 +1748,8 @@ struct server_slot {
         spec_adapt = {};
         if (server_rtb_reqdepth()) {
             rtb_depth.begin_request(rtb::env_num("LLAMA_RTB_REQDEPTH_CARRY", 0.25, 0.0, 1.0));
+        } else {
+            rtb_depth = {}; // COSTDEPTH: each request starts its own fit (inactive struct when the flag is off)
         }
         verify_budget_accept.clear();
 
@@ -2677,6 +2685,29 @@ public:
     }
 
 private:
+    // cost-model depth for the slot's next draft (LLAMA_RTB_COSTDEPTH / LLAMA_RTB_REQDEPTH); 0 = no pick
+    int rtb_depth_pick(server_slot & slot) {
+        if (!slot.rtb_depth.active()) {
+            slot.rtb_depth.reset(common_speculative_n_max(spec.get()));
+            slot.rtb_depth.decay = server_rtb_reqdepth()
+                    ? rtb::env_num("LLAMA_RTB_REQDEPTH_DECAY", 0.995, 0.5, 1.0)
+                    : rtb::env_num("LLAMA_RTB_COSTDEPTH_DECAY", 0.97, 0.5, 1.0);
+            // REQDEPTH caps the streak window [n_min_adaptive, n_max] from above, so its floor is
+            // the window floor (LLAMA_RTB_REQDEPTH_FLOOR overrides); COSTDEPTH keeps floor 1
+            slot.rtb_depth.floor_d = server_rtb_reqdepth()
+                    ? (int) rtb::env_num("LLAMA_RTB_REQDEPTH_FLOOR",
+                            std::max(1, params_base.speculative.draft.n_min_adaptive), 1, 64)
+                    : (int) rtb::env_num("LLAMA_RTB_COSTDEPTH_FLOOR", 1, 1, 64);
+            slot.rtb_depth.hyst = server_rtb_reqdepth() ? rtb::env_num("LLAMA_RTB_REQDEPTH_HYST", 0.02, 0.0, 1.0) : 0.0;
+            slot.rtb_depth.prior_flat = server_rtb_reqdepth();
+        }
+        const int d = slot.rtb_depth.pick((double) slot.prompt.tokens.pos_next());
+        if (server_rtb_reqdepth()) {
+            slot.rtb_depth.note_pick(d);
+        }
+        return d;
+    }
+
     // note: accessing these fields outside of this class is not thread-safe
     // use server_context methods instead
 
@@ -8532,6 +8563,11 @@ private:
                             slot->spec_adapt.reset(common_speculative_n_max(spec.get()));
                         }
                         wish = std::min(wish, slot->spec_adapt.pick());
+                    } else if (server_rtb_costdepth()) {
+                        const int d = rtb_depth_pick(*slot);
+                        if (d > 0) {
+                            wish = std::min(wish, d);
+                        }
                     }
                     if (const int dm = spec_depth_mix::get().pick(); dm > 0) {
                         wish = std::min(wish, dm);
@@ -8626,24 +8662,7 @@ private:
                             }
                         }
                         else if (draft_budget[slot.id] < 0 && server_rtb_costdepth()) {
-                            if (!slot.rtb_depth.active()) {
-                                slot.rtb_depth.reset(common_speculative_n_max(spec.get()));
-                                slot.rtb_depth.decay = server_rtb_reqdepth()
-                                        ? rtb::env_num("LLAMA_RTB_REQDEPTH_DECAY", 0.995, 0.5, 1.0)
-                                        : rtb::env_num("LLAMA_RTB_COSTDEPTH_DECAY", 0.97, 0.5, 1.0);
-                                // REQDEPTH caps the streak window [n_min_adaptive, n_max] from above, so its floor is
-                                // the window floor (LLAMA_RTB_REQDEPTH_FLOOR overrides); COSTDEPTH keeps floor 1
-                                slot.rtb_depth.floor_d = server_rtb_reqdepth()
-                                        ? (int) rtb::env_num("LLAMA_RTB_REQDEPTH_FLOOR",
-                                                std::max(1, params_base.speculative.draft.n_min_adaptive), 1, 64)
-                                        : (int) rtb::env_num("LLAMA_RTB_COSTDEPTH_FLOOR", 1, 1, 64);
-                                slot.rtb_depth.hyst = server_rtb_reqdepth() ? rtb::env_num("LLAMA_RTB_REQDEPTH_HYST", 0.02, 0.0, 1.0) : 0.0;
-                                slot.rtb_depth.prior_flat = server_rtb_reqdepth();
-                            }
-                            const int d = slot.rtb_depth.pick((double) slot.prompt.tokens.pos_next());
-                            if (server_rtb_reqdepth()) {
-                                slot.rtb_depth.note_pick(d);
-                            }
+                            const int d = rtb_depth_pick(slot);
                             if (d > 0) {
                                 n_draft_req = std::min(n_draft_req, d);
                             }
@@ -11277,7 +11296,7 @@ private:
                         slot.spec_pre_us += (uint64_t) (t_now - slot.spec_sample_end_us);
                     }
                 }
-                if (slot.spec_adapt.active()) {
+                if (slot.spec_adapt.active() && !common_speculative_last_round_copy(spec.get(), slot.id)) {
                     slot.spec_adapt.observe((int) verify_width, (int) n_acc_ctl, slot.t_spec_round_last > 0 ? t_now - slot.t_spec_round_last : 0);
                 }
                 if (FILE * rl = server_spec_round_log()) {
