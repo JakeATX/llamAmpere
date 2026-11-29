@@ -168,7 +168,7 @@ int main(int argc, char ** argv) {
             W[i] = (((float) (x & 0xFFFFu) / 32768.0f) - 1.0f) * 0.08f;
         }
         const ggml_type fmts[] = {
-            GGML_TYPE_AIF25_V3, GGML_TYPE_AIF25_V3_128, GGML_TYPE_AIT4_U2, GGML_TYPE_AIT5_U, GGML_TYPE_AI65NL,
+            GGML_TYPE_AIF25_V3, GGML_TYPE_AIF25_V3_128, GGML_TYPE_AIT4_U, GGML_TYPE_AIT4_U2, GGML_TYPE_AIT4_U2_512, GGML_TYPE_AIT5_U, GGML_TYPE_AI65NL,
         };
         int failures = 0;
         for (ggml_type t : fmts) {
@@ -201,7 +201,7 @@ int main(int argc, char ** argv) {
                 std::vector<ggml_type> types;
             };
             const std::vector<parity_suite> suites = {
-                { 1280, 640, { GGML_TYPE_AIT2_U2, GGML_TYPE_AIT3_U2, GGML_TYPE_AIT4_U2, GGML_TYPE_AIT3_U, GGML_TYPE_AIT5_U, GGML_TYPE_AI65NL, GGML_TYPE_AIF25_V3_128 } },
+                { 1280, 640, { GGML_TYPE_AIT2_U2, GGML_TYPE_AIT3_U2, GGML_TYPE_AIT4_U2, GGML_TYPE_AIT3_U, GGML_TYPE_AIT4_U, GGML_TYPE_AIT5_U, GGML_TYPE_AI65NL, GGML_TYPE_AIF25_V3_128 } },
                 { 1024, 512, { GGML_TYPE_AIT2_U2_512, GGML_TYPE_AIT3_U2_512, GGML_TYPE_AIT4_U2_512, GGML_TYPE_AIF25_V3 } },
             };
             for (const auto & su : suites) {
@@ -233,6 +233,8 @@ int main(int argc, char ** argv) {
                 H_full[(size_t) c0 * (size_t) Kp + (size_t) c1] += 200.0;
                 H_full[(size_t) c1 * (size_t) Kp + (size_t) c0] += 200.0;
                 H_full[(size_t) c1 * (size_t) Kp + (size_t) c1] += 10.0;
+                // Quantize H_full through float32 to match exact production --hess-triu (.triu.f32) input precision.
+                for (double & hv : H_full) hv = (double) (float) hv;
 
                 for (ggml_type t : su.types) {
                     const size_t nb = ai4_v3_tensor_nbytes(t, M_p, Kp);
@@ -247,8 +249,8 @@ int main(int argc, char ** argv) {
                         !ai4_v3_build_hess_plan_gpu_fp64(H_full.data(), Kp, ai4_v3_rot_size(t, Kp), t, 0.05, nullptr, plan_gpu)) {
                         ++failures; continue;
                     }
-                    // Verify GPU FP64 plan builder matches CPU FP64 plan builder on U_rot and G_sub8!
-                    float max_u_diff = 0.0f, max_g8_diff = 0.0f;
+                    // Verify GPU FP64 plan builder matches CPU FP64 plan builder on U_rot, G_sub8, and S_ch!
+                    float max_u_diff = 0.0f, max_g8_diff = 0.0f, max_s_rel = 0.0f;
                     if (plan.U_rot.size() == plan_gpu.U_rot.size()) {
                         for (size_t ui = 0; ui < plan.U_rot.size(); ++ui)
                             max_u_diff = std::max(max_u_diff, std::abs(plan.U_rot[ui] - plan_gpu.U_rot[ui]));
@@ -257,9 +259,15 @@ int main(int argc, char ** argv) {
                         for (size_t gi = 0; gi < plan.G_sub8.size(); ++gi)
                             max_g8_diff = std::max(max_g8_diff, std::abs(plan.G_sub8[gi] - plan_gpu.G_sub8[gi]));
                     } else { max_g8_diff = 1e9f; }
-                    if (max_u_diff > 1e-3f || max_g8_diff > 1e-3f) {
-                        fprintf(stderr, "FAIL: GPU vs CPU plan mismatch on %s K=%lld (max_U=%.3e max_Gsub8=%.3e)\n",
-                                ggml_type_name(t), (long long) Kp, max_u_diff, max_g8_diff);
+                    if (plan.S_ch.size() == plan_gpu.S_ch.size()) {
+                        for (size_t si = 0; si < plan.S_ch.size(); ++si) {
+                            const float denom = std::max(1.0f, std::abs(plan.S_ch[si]));
+                            max_s_rel = std::max(max_s_rel, std::abs(plan.S_ch[si] - plan_gpu.S_ch[si]) / denom);
+                        }
+                    } else { max_s_rel = 1e9f; }
+                    if (max_u_diff > 1e-3f || max_g8_diff > 1e-3f || max_s_rel > 1e-3f) {
+                        fprintf(stderr, "FAIL: GPU vs CPU plan mismatch on %s K=%lld (max_U=%.3e max_Gsub8=%.3e max_S_rel=%.3e)\n",
+                                ggml_type_name(t), (long long) Kp, max_u_diff, max_g8_diff, max_s_rel);
                         ++failures;
                     }
                     struct mode_cfg { const char * tag; ai4_v3_ldlq_mode md; int mm; };

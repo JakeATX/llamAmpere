@@ -72,7 +72,9 @@ static void test_all_4_formats_roundtrip() {
         { GGML_TYPE_AIF25_V3_128, 32,  640, 14.45, 0.980 },
         { GGML_TYPE_AIT3_U2,      16,  640, 17.3,  0.990 },
         { GGML_TYPE_AIT3_U,       16,  512, 17.5,  0.990 },
+        { GGML_TYPE_AIT4_U,       16,  512, 23.2,  0.997 },
         { GGML_TYPE_AIT4_U2,      16,  640, 23.2,  0.997 },
+        { GGML_TYPE_AIT4_U2_512,  16,  512, 23.2,  0.997 },
         { GGML_TYPE_AIT5_U,       16,  512, 29.0,  0.9993 },
         { GGML_TYPE_AIT5_U,       32, 1152, 29.0,  0.9993 },
         { GGML_TYPE_AI65NL,       32, 1152, 36.0,  0.9998 },
@@ -309,7 +311,9 @@ static void test_aitk_blk8_extreme_outlier_and_u2_span() {
         { GGML_TYPE_AIT2_U2,     16, 1280, 0.945, "ait2_u2(2span)" },
         { GGML_TYPE_AIT3_U2,     16, 1280, 0.97,  "ait3_u2(2span)" },
         { GGML_TYPE_AIT4_U2,     16, 1280, 0.99,  "ait4_u2(2span)" },
+        { GGML_TYPE_AIT4_U,      16,  512, 0.99,  "ait4_u"         },
         { GGML_TYPE_AIT3_U2_512, 16, 1024, 0.97,  "ait3_u2_512"    },
+        { GGML_TYPE_AIT4_U2_512, 16, 1024, 0.99,  "ait4_u2_512"    },
         { GGML_TYPE_AIT5_U,      16,  512, 0.995, "ait5_u"         },
     };
 
