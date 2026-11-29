@@ -59,16 +59,20 @@ FMT_PREFILL_COST: Dict[str, float] = {
 }
 
 # Exact GGUF role names (llama-arch.cpp:834 maps LLM_TENSOR_SSM_BETA_ALPHA_CAT -> "blk.%d.ssm_beta_alpha").
-# Includes Inkling tiny sensitive projections (attn_k_conv_proj, attn_v_conv_proj, attn_sink_proj, attn_rel at 4.0;
-# MoE router ffn_gate_inp at 8.0 so top-8/128 routing stays Q8_0 — only ~3.8 MB total!).
+# Includes Inkling tiny sensitive projections (attn_k_conv_proj, attn_v_conv_proj, attn_rel at 4.0;
+# attn_sink_proj at 8.0 because real Inkling has 24 rows (24 % 16 != 0 -> Q8_0 only, ~1.4 MB total);
+# MoE router ffn_gate_inp at 8.0 so top-8/128 routing stays Q8_0 (~3.8 MB total, also compatible with --enable-pis)).
 # Note: Qwen3.5 GDN attn_qkv / attn_qkv_gate are intentionally NOT hard-floored at 4.0 because they carry a
 # large share of GDN body bytes under 12 GB L0-class budgets; pass --min-bpw-role attn_qkv:4.0 to merge floors on 24 GB+.
 DEFAULT_ROLE_FLOORS = (
     "ssm_out:3.0,attn_output:3.0,"
     "attn_k:4.0,attn_v:4.0,attn_rel:4.0,"
-    "attn_k_conv_proj:4.0,attn_v_conv_proj:4.0,attn_sink_proj:4.0,ffn_gate_inp:8.0,"
+    "attn_k_conv_proj:4.0,attn_v_conv_proj:4.0,attn_sink_proj:8.0,ffn_gate_inp:8.0,"
     "ssm_alpha:4.0,ssm_beta:4.0,ssm_beta_alpha:4.0,ssm_ba:4.0"
 )
+
+# 16-row-slab formats require total rows M % 16 == 0 (Q8_0 and Q6_K are per-row formats and allow any M)
+SLAB16_FMTS = frozenset(k for k in FMT_BPW if k not in ("Q8_0", "Q6_K"))
 
 
 def parse_role_floors(spec: str) -> Dict[str, float]:
@@ -82,7 +86,13 @@ def parse_role_floors(spec: str) -> Dict[str, float]:
         if ":" not in tok:
             raise ValueError(f"Invalid role floor token '{tok}' (expected role:min_bpw)")
         r, b = tok.split(":", 1)
-        out[r.strip()] = float(b)
+        role = r.strip()
+        if not role:
+            raise ValueError(f"Empty role name in role floor token '{tok}'")
+        val = float(b)
+        if not math.isfinite(val) or val <= 0.0:
+            raise ValueError(f"Invalid role floor value '{b}' for role '{role}' (must be finite and > 0)")
+        out[role] = val
     return out
 
 
@@ -419,7 +429,7 @@ def run_self_test() -> int:
         pass
     tiny_roles_4 = (
         "attn_k", "attn_v", "attn_rel",
-        "attn_k_conv_proj", "attn_v_conv_proj", "attn_sink_proj",
+        "attn_k_conv_proj", "attn_v_conv_proj",
         "ssm_alpha", "ssm_beta", "ssm_beta_alpha",
     )
     tiny_items = [
@@ -435,16 +445,31 @@ def run_self_test() -> int:
             ],
             probe_ratios={},
         )
-        for r in (*tiny_roles_4, "ffn_gate_inp")
+        for r in (*tiny_roles_4, "attn_sink_proj", "ffn_gate_inp")
     ]
     default_floors = build_role_floors("")
-    t_rec, _ = solve_mckp_budget(tiny_items, {}, max_bytes=120_000_000, role_min_bpw=default_floors)
+    t_rec, _ = solve_mckp_budget(tiny_items, {}, max_bytes=150_000_000, role_min_bpw=default_floors)
     for r in tiny_roles_4:
         assert FMT_BPW[t_rec[f"blk.3.{r}.weight"]] >= 4.0, f"Tiny-layer floor violated on {r}: {t_rec}"
+    assert FMT_BPW[t_rec["blk.3.attn_sink_proj.weight"]] >= 8.0, f"Sink floor violated: {t_rec}"
     assert FMT_BPW[t_rec["blk.3.ffn_gate_inp.weight"]] >= 8.0, f"Router floor violated: {t_rec}"
+    # Verify 24-row tensor (24 % 16 != 0, like real Inkling attn_sink_proj) drops all 16-row slab formats!
+    cands_24 = filter_candidates_for_geometry(
+        "blk.0.attn_sink_proj.weight",
+        [TensorCand("AIT4_U", 28000, 1.0), TensorCand("AI65NL", 45000, 0.2), TensorCand("Q8_0", 58752, 0.01)],
+        n_params=24 * 2304, K_dim=2304, M_dim=24,
+    )
+    assert [c.fmt for c in cands_24] == ["Q8_0"], f"24-row tensor kept slab16 candidates: {cands_24}"
+    # Verify parse_role_floors rejects NaN, Inf, <=0, and empty role names
+    for bad_spec in ("attn_k:nan", "attn_k:inf", "attn_k:-1.0", "attn_k:0", ":4.0"):
+        try:
+            parse_role_floors(bad_spec)
+            raise AssertionError(f"parse_role_floors failed to reject {bad_spec!r}")
+        except ValueError:
+            pass
     # Verify --min-bpw-role MERGES over DEFAULT_ROLE_FLOORS instead of wiping them out
     merged_floors = build_role_floors("attn_qkv:4.0")
-    assert merged_floors["attn_qkv"] == 4.0 and merged_floors["ffn_gate_inp"] == 8.0 and merged_floors["attn_k"] == 4.0
+    assert merged_floors["attn_qkv"] == 4.0 and merged_floors["ffn_gate_inp"] == 8.0 and merged_floors["attn_sink_proj"] == 8.0 and merged_floors["attn_k"] == 4.0
     cleared_floors = build_role_floors("attn_qkv:4.0", use_defaults=False)
     assert cleared_floors == {"attn_qkv": 4.0}
     # Verify fail-fast when role floor exceeds all candidates
@@ -470,6 +495,28 @@ def run_self_test() -> int:
 
     print("[ai_alloc_v2] ALL SELF-TESTS PASSED")
     return 0
+
+
+def filter_candidates_for_geometry(
+    name: str,
+    cands: List[TensorCand],
+    n_params: int,
+    K_dim: int,
+    M_dim: int = 0,
+) -> List[TensorCand]:
+    """Drop 16-row-slab formats when a tensor's row count M is not a multiple of 16 (e.g. 24-row attn_sink_proj)."""
+    rows = int(M_dim)
+    if rows <= 0 and K_dim > 0 and n_params > 0 and (n_params % K_dim == 0):
+        rows = n_params // K_dim
+    if rows > 0 and (rows % 16 != 0):
+        kept = [c for c in cands if c.fmt not in SLAB16_FMTS]
+        if not kept:
+            raise ValueError(
+                f"NO VALID CANDIDATES on {name} (rows={rows}, rows % 16 != 0): "
+                f"all candidates {[c.fmt for c in cands]} require 16-row slabs; supply Q8_0 or Q6_K."
+            )
+        return kept
+    return cands
 
 
 def resolve_candidate_for_k(name: str, raw_fmt: str, raw_nbytes: int, n_params: int, K_dim: int) -> Tuple[str, int]:
@@ -521,10 +568,12 @@ def main() -> int:
         band = depth_band(layer, n_layers)
         n_params = int(t["n_params"])
         K_dim = int(t.get("K", 0))
+        M_dim = int(t.get("M", t.get("rows", 0)))
         cands = []
         for c in t["candidates"]:
             cfmt, cnbytes = resolve_candidate_for_k(name, c["fmt"], int(c["nbytes"]), n_params, K_dim)
             cands.append(TensorCand(cfmt, cnbytes, float(c["err_rescued"])))
+        cands = filter_candidates_for_geometry(name, cands, n_params, K_dim, M_dim)
         items.append(TensorItem(
             name=name, role=role, layer=layer, band=band,
             n_params=n_params,

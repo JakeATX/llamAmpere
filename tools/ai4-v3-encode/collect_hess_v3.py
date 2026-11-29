@@ -891,16 +891,21 @@ def collect_inkling2_hessians(args, halves: Dict[str, Dict[str, List[Tuple[np.nd
     dup_kv_layers = sorted(attn_in_layers - distinct_kv_layers)
     d_model = int(model.layers[0].attn.d_model)
     n_attn_slots = len(attn_in_layers) + 2 * len(distinct_kv_layers)
-    est_ram_gb = (
+    h_acc_gb = (
         (n_attn_slots + len(ffn_in_layers)) * (d_model * d_model * 8 * 8)
         + len(attn_out_layers) * ((model.layers[0].attn.n_head * model.layers[0].attn.head_dim) ** 2 * 8 * 8)
         + len(ffn_down_layers) * (1152 * 1152 * 8 * 8)
     ) / 1e9
+    # Add full-size finalized copies retained in layer_H_pool (~1/8 of H_acc) + optional per-expert accumulators
+    pool_gb = h_acc_gb / 8.0
+    per_exp_gb = (len(ffn_down_layers) * 128 * 1152 * 1152 * 8) / 1e9 if args.ink_per_expert else 0.0
+    est_ram_gb = h_acc_gb + pool_gb + per_exp_gb
     saved_ram_gb = (2 * len(dup_kv_layers) * d_model * d_model * 8 * 8) / 1e9
     print(
         f"[inkling2] Distinct K/V attn_in layers={len(distinct_kv_layers)}/{len(attn_in_layers)} "
         f"(skipping {len(dup_kv_layers)} non-looped shared-norm duplicate layers -> saving {saved_ram_gb:.1f} GB RAM; "
-        f"estimated peak H_acc host RAM ~{est_ram_gb:.1f} GB)",
+        f"estimated peak host RAM ~{est_ram_gb:.1f} GB [H_acc={h_acc_gb:.1f} + pool={pool_gb:.1f}"
+        f"{f' + per_exp={per_exp_gb:.1f}' if per_exp_gb > 0 else ''} GB])",
         flush=True,
     )
 
@@ -1120,7 +1125,10 @@ def collect_inkling2_hessians(args, halves: Dict[str, Dict[str, List[Tuple[np.nd
             for ext in (".triu.f32", ".val.triu.f32", ".diag.f64"):
                 sp = out_dir / f"{src_tag}{ext}"
                 if sp.exists():
-                    shutil.copy2(sp, out_dir / f"{dst_tag}{ext}")
+                    dp = out_dir / f"{dst_tag}{ext}"
+                    dp_tmp = out_dir / f"{dst_tag}{ext}.tmp"
+                    shutil.copy2(sp, dp_tmp)
+                    os.replace(dp_tmp, dp)
             summary[dst_tag] = dict(summary[src_tag], copied_from=src_tag)
             pillar_diags[dst_tag] = pillar_diags[src_tag]
 

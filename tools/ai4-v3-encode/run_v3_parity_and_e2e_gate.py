@@ -108,12 +108,14 @@ def write_spd_hess_triu(path_triu: Path, K: int, rng: np.random.Generator) -> No
 def assert_fails_with(cmd: List[str], expected_substrings: List[str], tag: str) -> None:
     r = subprocess.run(cmd, capture_output=True, text=True)
     combined = (r.stdout or "") + "\n" + (r.stderr or "")
-    assert r.returncode != 0, f"Negative test '{tag}' unexpectedly SUCCEEDED!\n{combined}"
+    if r.returncode == 0:
+        raise RuntimeError(f"Negative test '{tag}' unexpectedly SUCCEEDED!\n{combined}")
     for sub in expected_substrings:
-        assert sub in combined, (
-            f"Negative test '{tag}' failed with rc={r.returncode}, but expected substring {sub!r} "
-            f"not found in output:\n{combined[:1200]}"
-        )
+        if sub not in combined:
+            raise RuntimeError(
+                f"Negative test '{tag}' failed with rc={r.returncode}, but expected substring {sub!r} "
+                f"not found in output:\n{combined[:1200]}"
+            )
 
 
 def check_gguf_py_constants() -> None:
@@ -571,7 +573,7 @@ def check_inkling_3d_experts_e2e(enc_bin: str, lib_ggml: str, run_dir: Path, cpu
         ("blk.0.attn_v.weight",           w((32, 256)),    30),
         ("blk.0.attn_gate.weight",        w((32, 256)),    30),
         ("blk.0.attn_rel.weight",         w((32, 256)),    30),
-        ("blk.0.attn_sink_proj.weight",   w((16, 256)),    30),
+        ("blk.0.attn_sink_proj.weight",   w((24, 256)),    30),  # real Inkling has 24 rows (24 % 16 != 0 -> Q8_0!)
         ("blk.0.attn_output.weight",      w((32, 256)),    30),
         ("blk.0.attn_q_clip.weight",      w((24, 128)),    0),
         ("blk.0.attn_rel_bias.weight",    w((1024, 16)),   0),
@@ -606,7 +608,7 @@ def check_inkling_3d_experts_e2e(enc_bin: str, lib_ggml: str, run_dir: Path, cpu
         ("blk.5.attn_v.weight",           w((32, 256)),    30),
         ("blk.5.attn_gate.weight",        w((32, 256)),    30),
         ("blk.5.attn_rel.weight",         w((32, 256)),    30),
-        ("blk.5.attn_sink_proj.weight",   w((16, 256)),    30),
+        ("blk.5.attn_sink_proj.weight",   w((24, 256)),    30),  # real Inkling has 24 rows (24 % 16 != 0 -> Q8_0!)
         ("blk.5.attn_k_conv_proj.weight", w((16, 256)),    30),
         ("blk.5.attn_v_conv_proj.weight", w((16, 256)),    30),
         ("blk.5.attn_output.weight",      w((32, 256)),    30),
@@ -650,7 +652,7 @@ def check_inkling_3d_experts_e2e(enc_bin: str, lib_ggml: str, run_dir: Path, cpu
         "blk.0.attn_v.weight":           "AIT4_U",
         "blk.0.attn_gate.weight":        "AIT4_U",
         "blk.0.attn_rel.weight":         "AIT4_U",
-        "blk.0.attn_sink_proj.weight":   "AI65NL",
+        "blk.0.attn_sink_proj.weight":   "Q8_0",
         "blk.0.attn_output.weight":      "AIT4_U",
         "blk.0.ffn_gate_inp.weight":     "Q8_0",
         "blk.0.ffn_gate_up_exps.weight": "AIT4_U",
@@ -661,7 +663,7 @@ def check_inkling_3d_experts_e2e(enc_bin: str, lib_ggml: str, run_dir: Path, cpu
         "blk.5.attn_v.weight":           "AIT4_U",
         "blk.5.attn_gate.weight":        "AIT4_U",
         "blk.5.attn_rel.weight":         "AIT4_U",
-        "blk.5.attn_sink_proj.weight":   "AI65NL",
+        "blk.5.attn_sink_proj.weight":   "Q8_0",
         "blk.5.attn_k_conv_proj.weight": "AI65NL",
         "blk.5.attn_v_conv_proj.weight": "AI65NL",
         "blk.5.attn_output.weight":      "AIT4_U",
@@ -865,12 +867,15 @@ def check_cli_guards_chunk32k_and_parity(
 
 
 def main() -> int:
+    if not __debug__:
+        raise RuntimeError("REFUSING to run M10 gate under python -O (assert statements are stripped!)")
     ap = argparse.ArgumentParser(description="M10 Format Finalization Parity & E2E Gate")
     ap.add_argument("--enc-bin", required=True, help="Path to ai4-v3-encode binary")
     ap.add_argument("--lib-ggml", required=True, help="Path to libggml-base.so")
     ap.add_argument("--work-dir", required=True, help="Existing parent directory (owned temp subdir created inside; parent NEVER deleted)")
     ap.add_argument("--gpu", action="store_true", help="Enable GPU parity-check (run ONLY on dedicated GPU job!)")
     args = ap.parse_args()
+    print(f"[M10_GATE_CMD] {' '.join(sys.argv)}", flush=True)
 
     work_parent = Path(args.work_dir).resolve()
     work_parent.mkdir(parents=True, exist_ok=True)
