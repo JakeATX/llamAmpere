@@ -482,8 +482,8 @@ size_t llama_moe_arena::available_memory() {
     const ram_view view = read_ram_view("/proc/meminfo", "/sys/fs/cgroup", arena_cgroup_rel());
     // Say it once, the first time the group limit is the tighter figure: from then on every RAM gate may decide
     // differently from what MemAvailable alone would give.
-    static std::atomic<bool> said { false };
-    if (!view.group.empty() && !said.exchange(true)) {
+    static std::atomic<int> said{-1};
+    if (!view.group.empty() && llama_log_once(said)) {
         LLAMA_LOG_WARN("%s: [RAM] usable RAM is %.1f GiB, not MemAvailable %.1f GiB: cgroup limit in %s "
                 "(LLAMA_RAM_AVAIL_SOURCE=meminfo ignores the group)\n", __func__,
                 view.available / double(1ull << 30), view.meminfo / double(1ull << 30), view.group.c_str());

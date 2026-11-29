@@ -2766,9 +2766,8 @@ ggml_tensor * llm_graph_context::build_head_hotword(
     if (logits->type != GGML_TYPE_F32 || !ggml_is_contiguous(logits) || logits->ne[2] != 1 || logits->ne[3] != 1 ||
             logits->ne[0] <= model.output_hot_max || embd->ne[0] != w->ne[0] || embd->ne[1] != logits->ne[1] ||
             embd->ne[2] != 1 || embd->ne[3] != 1) {
-        static bool warned = false;
-        if (!warned) {
-            warned = true;
+        static std::atomic<int> warned{-1};
+        if (llama_log_once(warned)) {
             LLAMA_LOG_WARN("%s: LLAMA_HEAD_HOTWORD: logits [%lld, %lld] do not fit the hot rows, file head only\n",
                     __func__, (long long) logits->ne[0], (long long) logits->ne[1]);
         }
@@ -2779,9 +2778,8 @@ ggml_tensor * llm_graph_context::build_head_hotword(
     if (loras != nullptr && model.output != nullptr) {
         for (const auto & lora : *loras) {
             if (lora.first->get_weight(model.output) != nullptr) {
-                static bool warned_lora = false;
-                if (!warned_lora) {
-                    warned_lora = true;
+                static std::atomic<int> warned_lora{-1};
+                if (llama_log_once(warned_lora)) {
                     LLAMA_LOG_WARN("%s: LLAMA_HEAD_HOTWORD: a LoRA adapter changes the output head, hot rows not applied\n", __func__);
                 }
                 return logits;
@@ -3754,9 +3752,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     }
     // fork (LOOPSCALE): the hot/cold bank paths do not apply pass scales; such a layer runs without them (warned once)
     if (moe_hot.hot_map != nullptr && (pass_scale_gate_up || pass_scale_down)) {
-        static bool warned = false;
-        if (!warned) {
-            warned = true;
+        static std::atomic<int> warned{-1};
+        if (llama_log_once(warned)) {
             LLAMA_LOG_WARN("%s: pass scales are not applied on hot-bank MoE layers (first: layer %d)\n", __func__, il);
         }
         pass_scale_gate_up = nullptr;
@@ -4409,9 +4406,8 @@ void llm_graph_context::build_moe_peer_pin(ggml_tensor * out, const std::vector<
     // views follow their source; all or nothing: if the peer cannot run a node the scheduler places the chain itself
     for (ggml_tensor * t : nodes) {
         if (t->view_src == nullptr && !ggml_backend_supports_op(peer, t)) {
-            static bool warned = false;
-            if (!warned) {
-                warned = true;
+            static std::atomic<int> warned{-1};
+            if (llama_log_once(warned)) {
                 LLAMA_LOG_WARN("%s: [PEERX] layer %d: %s (%s) not supported on the peer; chain left to the scheduler\n",
                         __func__, il, t->name, ggml_op_desc(t));
             }
@@ -4953,8 +4949,8 @@ static bool llama_verify_ragged_dev_ok(ggml_context * ctx0, ggml_tensor * q, ggm
     }
     const bool ok = ggml_backend_dev_supports_op(dev, fa);
     if (!ok) {
-        static std::atomic<int> n_logged{0};
-        if (n_logged.fetch_add(1) == 0) {
+        static std::atomic<int> n_logged{-1};
+        if (llama_log_once(n_logged)) {
             LLAMA_LOG_WARN("[VERIFY-RAGGED] %s refuses the ragged attention node (layer %d: K %s/V %s, mask %s ne2 %lld, n_kv_max "
                     "%lld, lse %d): one attention node per stream instead (logged once)\n", ggml_backend_dev_name(dev), il,
                     ggml_type_name(k->type), ggml_type_name(v->type), ggml_type_name(mask->type), (long long) mask->ne[2],
@@ -6141,9 +6137,8 @@ static bool lsa_one_seq(const llama_ubatch & ub, int il = -1) {
     if (ub.n_seqs_unq <= 1) {
         return true;
     }
-    static bool warned = false;
-    if (!warned && il >= 0) {
-        warned = true;
+    static std::atomic<int> warned{-1};
+    if (il >= 0 && llama_log_once(warned)) {
         LLAMA_LOG_WARN("%s: LSA ubatch holds %u sequences: shared pick off for it, every row picks its own blocks\n",
             __func__, (unsigned) ub.n_seqs_unq);
     }
@@ -7968,9 +7963,8 @@ void llm_graph_context::build_attn_lsa_j3(
         }
     }
     if (!owner) {
-        static bool warned = false;
-        if (!warned) {
-            warned = true;
+        static std::atomic<int> warned{-1};
+        if (llama_log_once(warned)) {
             LLAMA_LOG_WARN("%s: LLAMA_LSA_J3: no GPU backend owns the body of layer %d; prefetch op not built\n", __func__, il);
         }
         return;
@@ -8173,9 +8167,8 @@ bool llm_graph_context::lsa_blist_ok(int64_t T, int64_t B, const ggml_tensor * k
     const ggml_backend_buffer_t body_buf = sj_kvarn_pending.body ? sj_kvarn_pending.body->buffer : nullptr;
     const char * body_bn = body_buf ? ggml_backend_buft_name(ggml_backend_buffer_get_type(body_buf)) : "";
     if (strncmp(body_bn, "CUDA_LSA_", 9) == 0 && !(strip_stream && strncmp(body_bn, "CUDA_LSA_Strip_", 15) == 0)) {
-        static bool warned = false;
-        if (!warned && cfg.blk_list) {
-            warned = true;
+        static std::atomic<int> warned{-1};
+        if (cfg.blk_list && llama_log_once(warned)) {
             LLAMA_LOG_WARN("%s: LLAMA_LSA_RESIDENT layers use the F16 selection mask, not LLAMA_LSA_BLKLIST\n", __func__);
         }
         return false;
@@ -10421,9 +10414,8 @@ llm_graph_input_mem_hybrid_iswa_rel * llm_graph_context::build_inp_mem_hybrid_is
             inp->self_sj_far_desc = attn_ctx->get_base()->build_input_sj_kvarn_desc(ctx0, ubatch);
             ggml_set_name(inp->self_sj_far_desc, "attn_inp_sj_far_desc");
         } else if (!is_reserve && attn_ctx->get_base()->get_n_kv() > extent + ubatch.n_tokens) {
-            static bool warned = false;
-            if (!warned) {
-                warned = true;
+            static std::atomic<int> warned{-1};
+            if (llama_log_once(warned)) {
                 LLAMA_LOG_WARN("%s: INKKV: dense SJ-KVaRN rel-bias path at n_kv = %u (no far/near split: a gap in the SWA "
                         "window copy, or several sequences with LLAMA_INKKV_MULTI_SPLIT=0 or one not deep enough); its per-head bias is [n_kv, T, n_head] and may need far more memory\n",
                         __func__, attn_ctx->get_base()->get_n_kv());
@@ -11361,8 +11353,8 @@ ggml_tensor * llm_graph_context::build_attn_rel_base(
         ggml_tensor * index = ggml_set_rows(ctx0, idx.t, ub, in.u_blk64);
         ggml_build_forward_expand(gf, index);
         if (!idx.valid) {
-            static std::atomic<int> n_warned{0};
-            if (n_warned.fetch_add(1) == 0) {
+            static std::atomic<int> n_warned{-1};
+            if (llama_log_once(n_warned)) {
                 LLAMA_LOG_WARN("%s: INKLSA-SJ index invalidated (e.g. state_read) on layer %d - attending dense until cache clear\n", __func__, il);
             }
             return nullptr;
@@ -11524,8 +11516,8 @@ ggml_tensor * llm_graph_context::build_attn_rel_base(
             if (sj_idx != nullptr && inp->inklsa.sparse && inp->inklsa.sj_m3 != nullptr && sj_is_cuda) {
                 const auto & in = inp->inklsa;
                 {
-                    static std::atomic<int> n_logged_sj{0};
-                    if (!is_reserve && n_logged_sj.fetch_add(1) == 0) {
+                    static std::atomic<int> n_logged_sj{-1};
+                    if (!is_reserve && llama_log_once(n_logged_sj)) {
                         LLAMA_LOG_WARN("%s: INKLSA-SJ sparse attention active (layer %d: n_kv %lld, T %lld, keep_total %lld, nk_far %lld x B %lld, sinks %lld, window %lld)\n",
                                 __func__, il, (long long) (in.n_blk*in.B), (long long) T, (long long) in.n_keep,
                                 (long long) in.nk_far, (long long) in.B, (long long) in.sinks, (long long) in.window);
@@ -11669,8 +11661,8 @@ ggml_tensor * llm_graph_context::build_attn_rel_base(
     }
 
     {
-        static std::atomic<int> n_logged{0};
-        if (n_logged.fetch_add(1) == 0) {
+        static std::atomic<int> n_logged{-1};
+        if (llama_log_once(n_logged)) {
             LLAMA_LOG_WARN("%s: INKLSA sparse attention active (first sparse graph: n_kv %lld, T %lld, keep %lld, fixed %lld)\n",
                     __func__, (long long) (in.n_blk*B), (long long) n_tokens, (long long) in.n_keep, (long long) in.n_fix);
         }
@@ -11954,12 +11946,12 @@ void llm_graph_context::build_h_nextn_dev() const {
 static bool llm_graph_head_topk_enabled() {
     static const bool on = [] {
         const char * e = getenv("LLAMA_HEADTOPK");
-        const bool v = e != nullptr && atoi(e) == 1;
-        if (v) {
-            LLAMA_LOG_INFO("%s: [HEADTOPK] logits stay on the card when every output row takes the top-k download\n", __func__);
-        }
-        return v;
+        return e != nullptr && atoi(e) == 1;
     }();
+    static std::atomic<int> logged{-1}; // outside the static init: the muted --fit pass must not use it up
+    if (on && llama_log_once(logged)) {
+        LLAMA_LOG_INFO("%s: [HEADTOPK] logits stay on the card when every output row takes the top-k download\n", __func__);
+    }
     return on;
 }
 
@@ -12378,8 +12370,8 @@ ggml_tensor * llm_graph_context::build_draft_vocab_logits(
             for (ggml_tensor * t = logits; t != nullptr && t != draft_vocab_compact; t = t->src[0]) {
                 ggml_backend_sched_set_tensor_backend(sched, t, draft_vocab_backend);
             }
-            static std::atomic<bool> told{false};
-            if (!is_reserve && !told.exchange(true)) {
+            static std::atomic<int> told{-1};
+            if (!is_reserve && llama_log_once(told)) {
                 // WARN, not INFO: the server drops library INFO lines and the gate greps this one
                 LLAMA_LOG_WARN("%s: [TSPLITVOCAB] draft scores the %lld-row shortlist head on %s (n_outputs = %d)\n",
                         __func__, (long long) draft_vocab_compact->ne[1], ggml_backend_name(draft_vocab_backend),

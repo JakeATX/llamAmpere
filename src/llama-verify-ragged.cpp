@@ -21,15 +21,18 @@ uint32_t llama_verify_ragged_rows_max() {
     }
     static const uint32_t rows = [] {
         const char * e = getenv("GGML_CUDA_INKATTN_RAG");
-        if (e == nullptr || atoi(e) == 0) {
+        return e == nullptr || atoi(e) == 0 ? 0u : (uint32_t) LLAMA_VERIFY_RAGGED_ROWS_MAX;
+    }();
+    static std::atomic<int> logged{-1}; // outside the static init: the muted --fit pass must not use it up
+    if (llama_log_once(logged)) {
+        if (rows == 0) {
             LLAMA_LOG_WARN("%s: LLAMA_VERIFY_RAGGED=1 needs GGML_CUDA_INKATTN_RAG=1 (the ragged window-attention node): "
                     "equal splits kept\n", __func__);
-            return 0u;
+        } else {
+            LLAMA_LOG_WARN("%s: [VERIFY-RAGGED] on: unequal verify widths of several users in one ubatch (<= %u rows per user, "
+                    "<= %u per ubatch)\n", __func__, LLAMA_VERIFY_RAGGED_ROWS_MAX, LLAMA_VERIFY_RAGGED_TOTAL_MAX);
         }
-        LLAMA_LOG_WARN("%s: [VERIFY-RAGGED] on: unequal verify widths of several users in one ubatch (<= %u rows per user, "
-                "<= %u per ubatch)\n", __func__, LLAMA_VERIFY_RAGGED_ROWS_MAX, LLAMA_VERIFY_RAGGED_TOTAL_MAX);
-        return LLAMA_VERIFY_RAGGED_ROWS_MAX;
-    }();
+    }
     return rows;
 }
 

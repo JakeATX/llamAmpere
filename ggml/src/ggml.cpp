@@ -1,7 +1,18 @@
 #include "ggml-impl.h"
 
+#include <atomic>
 #include <cstdlib>
 #include <exception>
+
+static std::atomic<int> ggml_log_once_epoch_cur{0};
+
+int ggml_log_once_epoch(void) {
+    return ggml_log_once_epoch_cur.load(std::memory_order_relaxed);
+}
+
+void ggml_log_once_new_epoch(void) {
+    ggml_log_once_epoch_cur.fetch_add(1, std::memory_order_relaxed);
+}
 
 static std::terminate_handler previous_terminate_handler;
 

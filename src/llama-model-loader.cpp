@@ -2149,10 +2149,10 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                             buft = select_weight_buft(hparams, t_meta, op, buft_list_cpu);
                         }
                         if (use_mmap) {
-                            static std::once_flag once;
-                            std::call_once(once, [] {
+                            static std::atomic<int> once{-1};
+                            if (llama_log_once(once)) {
                                 LLAMA_LOG_WARN("llama_model_loader: tensor overrides to CPU are used with mmap enabled - consider using --load-mode none for better performance\n");
-                            });
+                            }
                         }
                     } else {
                         buft = overrides->buft;

@@ -19452,8 +19452,8 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
         }
     }
     if (ggml_cuda_gdn_rec_side_enabled() && !ggml_cuda_gdn_side_enabled()) {
-        static std::atomic<bool> logged{false};
-        if (!logged.exchange(true)) {
+        static std::atomic<int> logged{-1};
+        if (ggml_log_once(logged)) {
             GGML_LOG_WARN("%s: GGML_CUDA_GDN_REC_SIDE=1 ignored: needs GGML_CUDA_GDN_SIDE=1\n", __func__);
         }
     }
@@ -21027,9 +21027,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     !ggml_cuda_flash_attn_ext_supported(dev_ctx->device, op)) {
                 // a resident (pinned-master) body the card can not read here: the scheduler would run this attention on
                 // the CPU, copying the body every step; say so once instead of failing silently slow
-                static bool warned = false;
-                if (!warned) {
-                    warned = true;
+                static std::atomic<int> warned{-1};
+                if (ggml_log_once(warned)) {
                     GGML_LOG_WARN("%s: %s on a resident KV body is not supported by CUDA (rows %lld, LSA blocks %d); it will run on the CPU\n",
                         __func__, op->name, (long long) op->src[0]->ne[1], ggml_flash_attn_ext_get_lsa_block(op));
                 }
@@ -21649,8 +21648,8 @@ static void ggml_backend_cuda_set_graph_cache_min(ggml_backend_t backend, size_t
     auto * ctx = (ggml_backend_cuda_context *) backend->context;
     if (min_graphs > ctx->graph_cache_min) {
         ctx->graph_cache_min = min_graphs;
-        static std::atomic<bool> logged{false};
-        if (!logged.exchange(true, std::memory_order_relaxed)) {
+        static std::atomic<int> logged{-1};
+        if (ggml_log_once(logged)) {
             GGML_LOG_WARN("%s: tensor-split CUDA graph cache floor raised to %zu (effective max %zu; override with GGML_CUDA_GRAPH_MAX)\n",
                           __func__, ctx->graph_cache_min, ctx->effective_max_cuda_graphs());
         }

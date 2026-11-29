@@ -815,8 +815,8 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                 std::vector<uint8_t> raw(ggml_nbytes(src));
                 ggml_backend_tensor_get(src, raw.data(), 0, raw.size());
                 ggml_backend_tensor_set(dst, raw.data(), 0, raw.size());
-                static std::atomic<bool> logged_output_dev{false};
-                if (!logged_output_dev.exchange(true, std::memory_order_relaxed)) {
+                static std::atomic<int> logged_output_dev{-1};
+                if (llama_log_once(logged_output_dev)) {
                     LLAMA_LOG_WARN("%s: mirrored Meta-split target output head (%s %lldx%lld, %.1f MiB) onto %s for %s drafter\n",
                             __func__, ggml_type_name(src->type), (long long) src->ne[0], (long long) src->ne[1],
                             ggml_nbytes(src) / 1048576.0, ggml_backend_buft_name(dst_buft), model.arch_name().c_str());
@@ -1219,8 +1219,8 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
         // process, before the chain below (an SJ-KVaRN / kv-stream / TQ line there would otherwise hide the LSA reason)
         const bool kv_rows_lsa = llama_lsa_cfg().mode != llama_lsa_config::OFF;
         if (kv_rows_opt_in && kv_rows_lsa && !LLAMA_KV_ROWS_DISABLE) {
-            static std::atomic<bool> kv_rows_lsa_warned{false};
-            if (!kv_rows_lsa_warned.exchange(true)) {
+            static std::atomic<int> kv_rows_lsa_warned{-1};
+            if (llama_log_once(kv_rows_lsa_warned)) {
                 LLAMA_LOG_WARN("%s: LLAMA_KV_ROWS=1 ignored: kv_rows cannot be combined with LSA (LLAMA_LSA); "
                         "this warning is printed once\n", __func__);
             }
@@ -6366,11 +6366,10 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
 
     if (sampler && d1) {
         // [D1] backend sampling (-bs, GPU greedy/sampled verify, top-K verify) would sample coarse logits on the card
-        static bool warned = false;
-        if (!warned) {
+        static std::atomic<int> warned{-1};
+        if (llama_log_once(warned)) {
             LLAMA_LOG_WARN("d1: backend sampling refused (-bs, LLAMA_MTP_GPU_VERIFY, LLAMA_MTP_TOPK_VERIFY would sample the "
                     "coarse card head), using CPU sampling\n");
-            warned = true;
         }
         if (sampling.samplers.count(seq_id) > 0) {
             sampler_changed();
@@ -6380,10 +6379,9 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
     }
 
     if (sampler && model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && !backend_tsplit_sampler) {
-        static bool warned = false;
-        if (!warned) {
+        static std::atomic<int> warned{-1};
+        if (llama_log_once(warned)) {
             LLAMA_LOG_WARN("%s: backend sampling not supported with SPLIT_MODE_TENSOR; using CPU\n", __func__);
-            warned = true;
         }
         if (sampling.samplers.count(seq_id) > 0) {
             sampler_changed();
@@ -6403,11 +6401,10 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
         sampler->iface->backend_init(sampler, buft, cparams.n_outputs_max_per_seq);
 
         if (backend_tsplit_sampler) {
-            static bool told = false; // [TSPLITBS] proof the chain really attached (gate ENGAGED line)
-            if (!told) {
+            static std::atomic<int> told{-1}; // [TSPLITBS] proof the chain really attached (gate ENGAGED line)
+            if (llama_log_once(told)) {
                 LLAMA_LOG_WARN("%s: [TSPLITBS] sampler chain attached on %s (seq_id = %d)\n", __func__,
                         ggml_backend_name(backend_tsplit_sampler), seq_id);
-                told = true;
             }
         }
 
@@ -6656,9 +6653,8 @@ build_graph:
         if (ggml_backend_sched_plan_select(sched.get(), want)) {
             dg_slot = want >= 2 && !use_vgraph ? want : -1;
             if (dg_slot > 0) {
-                static bool dgraph_logged = false;
-                if (!dgraph_logged) {
-                    dgraph_logged = true;
+                static std::atomic<int> dgraph_logged{-1};
+                if (llama_log_once(dgraph_logged)) {
                     LLAMA_LOG_INFO("%s: DSpark DGRAPH ENGAGED (LLAMA_DSPARK_DGRAPH=1): one kept drafter graph per inject row count / walk depth\n", __func__);
                 }
             }
@@ -7653,9 +7649,8 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
             cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && phase != LLAMA_DECODE_PHASE_GENERATION &&
             (model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP) &&
             sched_reserve_tokens <= decode_rows && n_tokens > decode_rows && n_tokens <= ink_small_rows;
-    static bool ink_small_logged = false;
-    if (ink_small_prompt && !ink_small_logged) {
-        ink_small_logged = true;
+    static std::atomic<int> ink_small_logged{-1};
+    if (ink_small_prompt && llama_log_once(ink_small_logged)) {
         LLAMA_LOG_WARN("%s: [INKSMALLPROMPT] follow-ups of %u..%u rows keep the %u-row writing scratch (LLAMA_INK_SMALL_PROMPT_ROWS)\n",
                 __func__, decode_rows + 1, ink_small_rows, decode_rows);
     }
@@ -7666,9 +7661,8 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
              (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && compute_peer && compute_peer->b1_cache_device_active &&
               !compute_peer->b1_cache_device_pending && compute_peer->sched_reserve_tokens <=
                     std::max(decode_rows, compute_peer->ink_loan_grown ? compute_peer->ink_loan_rows : 0u))));
-    static bool small_logged = false;
-    if (!small_logged && decode_rows && small_rows && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT) {
-        small_logged = true;
+    static std::atomic<int> small_logged{-1};
+    if (decode_rows && small_rows && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && llama_log_once(small_logged)) {
         LLAMA_LOG_INFO("%s: short prompts of %u..%u rows keep the %u-row writing scratch (LLAMA_SMALL_PROMPT_ROWS)\n",
                 __func__, decode_rows + 1, small_rows, decode_rows);
     }
@@ -8032,9 +8026,8 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
             !b1_ffn_scratch_active && !b1_layer_scratch_active && !ub_loan_active && !sched_need_reserve &&
             rows < sched_reserve_tokens && (alone || n_tokens <= std::max(decode_rows, cparams.n_seq_max))) {
         // shared-slot prompt batches keep their own split (512 rows), so it does not depend on the previous request
-        static bool keep_logged = false;
-        if (!keep_logged) {
-            keep_logged = true;
+        static std::atomic<int> keep_logged{-1};
+        if (llama_log_once(keep_logged)) {
             LLAMA_LOG_INFO("%s: dynamic ub keeps the owned %u-row prompt reserve through decode (no expert cache; "
                     "LLAMA_UB_KEEP=1 on)\n", __func__, sched_reserve_tokens);
         }
@@ -12712,8 +12705,8 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         dense_gap    = dense.on ? dense_gap : 0;
         dense_cached = dense.cached && lctx->moe_cache ? dense_cached : 0;
         // engagement proof of the path itself (a row may bridge nothing on a model): once per process
-        static std::atomic<bool> shown{false};
-        if (!shown.exchange(true)) {
+        static std::atomic<int> shown{-1};
+        if (llama_log_once(shown)) {
             LLAMA_LOG_INFO("%s: [COPYDENSE] ACTIVE: gap row %zu KiB (%s), cached row %zu KiB (%s), calibration %s, expert %.1f KiB\n",
                     __func__, dense_gap >> 10, dense.on ? "on" : "off", dense_cached >> 10,
                     dense.cached ? (lctx->moe_cache ? "on" : "on, no MoE cache") : "off", dense.cal ? "on" : "off", expert_size/1024.0);

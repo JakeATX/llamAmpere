@@ -179,8 +179,8 @@ static void llama_token_data_array_partial_sort(const llama_token_data_array & c
         if (mode != 0) {
             std::vector<llama_token_data> kept;
             if (llama_presort_cull(cur, npartial, kept)) {
-                static std::atomic<bool> logged{false};
-                if (!logged.exchange(true) || mode == 2) {
+                static std::atomic<int> logged{-1};
+                if (llama_log_once(logged) || mode == 2) {
                     LLAMA_LOG_INFO("%s: LLAMA_SAMPLER_PRESORT_CULL ENGAGED: sorting %zu of %zu candidates (npartial %d)\n",
                                    __func__, kept.size(), cur.size, npartial);
                 }
