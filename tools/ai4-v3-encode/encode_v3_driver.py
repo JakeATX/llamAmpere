@@ -9,28 +9,37 @@ according to a mixed-precision recipe JSON across the locked sm_86 format ladder
   - Standard fallbacks:  Q8_0 (8), Q6_K (14)
 
 Built-in non-negotiable hardening:
-  1. Upfront recipe preflight validation (format support, slab_nbytes > 0, K/M divisibility,
-     forbid slab types on token_embd, optional --require-hess check) BEFORE encoding tensor #1.
-  2. Automatic AIT format-2 GGUF metadata emission: writes ait.format_version = 2 (u32) and
+  1. Upfront recipe preflight validation (format support, slab_nbytes > 0, K/M & 3D per-expert
+     divisibility, forbid slab16 on token_embd, forbid U2 on 3D MoE experts, require Hessians by
+     default whenever --hess-dir is given unless --allow-unweighted is passed) BEFORE tensor #1.
+  2. Shared canonical Hessian naming (hess_naming.py) matching collect_hess_v3.py across both
+     Qwen 3.5 (including ssm_alpha/ssm_beta/ssm_beta_alpha/attn_qkv_gate -> attn_in) and
+     Inkling 2 Mini (ffn_gate_up_exps, ffn_down_exps, optional per-expert .e###).
+  3. Decoupled CLI damping guard (--cos-guard / --cli-damp-min-cos) vs post-assembly per-format
+     corruption floors, plus explicit check refusing silent Hessian->unwt fallback unless
+     --allow-hess-fallback is passed.
+  4. Automatic AIT format-2 GGUF metadata emission: writes ait.format_version = 2 (u32) and
      ait.multiplier.<type> (u32) for every AIT type 110-117 present (in-place KV update, zero duplicates),
      plus accurate general.file_type update.
-  3. Strict architecture-complete --enable-pis guard: refuses Pre-Hadamard RMSNorm absorption unless
-     EVERY consumer of the shared norm for that architecture is explicitly accounted for AND present
-     in the recipe (preventing silent ssm_alpha/beta or router/shexp corruption).
-  4. Disk-spooled per-tensor shards under --work-dir (never RAM-only, never /tmp by default) with
-     SHA256 + config-fingerprint atomic resume and streamed GGUF assembly.
-  5. Mandatory post-assembly per-tensor CPU dequantization roundtrip check via libggml-base.so
-     with per-format cosine floors + per-row slab checks executed on the .tmp GGUF BEFORE
-     atomic os.replace into the final --out-gguf path.
+  5. Strict architecture-complete --enable-pis guard with exact per-architecture norm ownership
+     (Qwen3.5 post_attention_norm for FFN, Inkling attn_gate/conv_proj/res_query, etc.) and direct
+     post-assembly norm & norm*W invariance verification.
+  6. Marker-owned, flock-locked disk spool directory under --work-dir (never deletes user work_dir
+     directly, never /tmp by default), full source-model + source-tensor-bytes + enc-bin SHA256
+     resume fingerprint, streamed GGUF assembly, and 100% ALL-SLAB parallel CPU dequantization
+     roundtrip check on <out-gguf>.tmp BEFORE atomic os.replace into --out-gguf.
 """
 from __future__ import annotations
 
 import argparse
 import collections
+import concurrent.futures
 import ctypes
+import fcntl
 import hashlib
 import json
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -40,6 +49,8 @@ from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
 import numpy as np
+
+from hess_naming import resolve_hessian_in_dir
 
 # Exact collision-free GGML type IDs
 TYPE_ID: Dict[str, int] = {
@@ -92,6 +103,9 @@ SLAB16_TYPES: Set[int] = {
     114, 115, 116, 117, 118, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 144, 152, 155, 156,
 }
 
+# U2 formats (no 3D MoE expert runtime kernels — 2D dense matrices only)
+U2_TYPES: Set[int] = {122, 123, 124, 125, 126, 127, 128, 129, 130}
+
 # Exact required K divisibility for every CLI format
 FMT_K_DIV: Dict[str, int] = {
     "AIT2_U":       128,
@@ -111,7 +125,7 @@ FMT_K_DIV: Dict[str, int] = {
     "Q6_K":         256,
 }
 
-# Per-format unweighted cosine verification floors (replaces weak global 0.93)
+# Post-assembly per-format unweighted cosine corruption floors (for unweighted encodes)
 PER_FORMAT_MIN_COS: Dict[str, float] = {
     "Q8_0":         0.9995,
     "AI8H":         0.9995,
@@ -132,6 +146,28 @@ PER_FORMAT_MIN_COS: Dict[str, float] = {
     "AIF175_V3":    0.9350,
 }
 
+# Post-assembly per-format corruption floors for Hessian-weighted encodes
+# (catches any broken/corrupted slab while allowing heavy-Hessian unweighted tradeoff without false failure)
+PER_FORMAT_HESS_MIN_COS: Dict[str, float] = {
+    "Q8_0":         0.9990,
+    "AI8H":         0.9990,
+    "AI65NL":       0.9980,
+    "Q6_K":         0.9960,
+    "AIT5_U":       0.9920,
+    "AIT4_U":       0.9800,
+    "AIT4_U2":      0.9800,
+    "AIT4_U2_512":  0.9800,
+    "AIT3_U":       0.9550,
+    "AIT3_U2":      0.9550,
+    "AIT3_U2_512":  0.9550,
+    "AIF25_V3":     0.9450,
+    "AIF25_V3_128": 0.9450,
+    "AIT2_U":       0.9150,
+    "AIT2_U2":      0.9150,
+    "AIT2_U2_512":  0.9150,
+    "AIF175_V3":    0.9050,
+}
+
 TYPE_ID_TO_NAME: Dict[int, str] = {v: k for k, v in TYPE_ID.items()}
 
 # Exact format-2 AIT tier multipliers (ggml/src/ggml-ait.h:29-36, src/llama-ait-format.h:41-55)
@@ -147,20 +183,23 @@ AIT_MUL_FOR_TYPE: Dict[int, int] = {
 }
 
 # Architecture-complete norm consumer tables for --enable-pis.
-# post_attention_norm is intentionally excluded (different semantics across architectures).
+# Verified directly against src/models/qwen35.cpp, src/models/inkling2.cpp, and src/llama-arch.cpp.
 PIS_ARCH_CONSUMERS: Dict[str, Dict[str, Tuple[str, ...]]] = {
     "qwen35": {
         "attn_norm.weight": (
             "attn_qkv.weight",
+            "attn_qkv_gate.weight",
             "attn_gate.weight",
             "ssm_alpha.weight",
             "ssm_beta.weight",
-            "ssm_beta_alpha_cat.weight",
+            "ssm_beta_alpha.weight",
+            "ssm_ba.weight",
             "attn_q.weight",
             "attn_k.weight",
             "attn_v.weight",
         ),
-        "ffn_norm.weight": (
+        # Qwen 3.5 FFN reads attn_post_norm = blk.%d.post_attention_norm.weight (qwen35.cpp:573, llama-arch.cpp:600)
+        "post_attention_norm.weight": (
             "ffn_gate.weight",
             "ffn_up.weight",
             "ffn_gate_up.weight",
@@ -178,6 +217,9 @@ PIS_ARCH_CONSUMERS: Dict[str, Dict[str, Tuple[str, ...]]] = {
             "attn_v.weight",
             "attn_rel.weight",
             "attn_sink_proj.weight",
+            "attn_gate.weight",
+            "attn_k_conv_proj.weight",
+            "attn_v_conv_proj.weight",
         ),
         "ffn_norm.weight": (
             "ffn_gate_inp.weight",
@@ -203,7 +245,7 @@ PIS_ARCH_CONSUMERS: Dict[str, Dict[str, Tuple[str, ...]]] = {
     },
 }
 
-# Layer tensor suffixes known NOT to read attn_norm or ffn_norm output directly
+# Layer tensor suffixes known NOT to read attn_norm / ffn_norm / post_attention_norm output directly
 PIS_NON_NORM_ROLES: Set[str] = {
     "attn_output.weight",
     "ssm_out.weight",
@@ -217,7 +259,21 @@ PIS_NON_NORM_ROLES: Set[str] = {
     "attn_norm.weight",
     "ffn_norm.weight",
     "post_attention_norm.weight",
+    "attn_res_query.weight",
+    "ffn_res_query.weight",
+    "attn_k_conv.weight",
+    "attn_v_conv.weight",
+    "ffn_sconv.weight",
+    "attn_q_inp_norm.weight",
+    "attn_k_inp_norm.weight",
+    "attn_v_inp_norm.weight",
 }
+
+OWNED_MARKER_NAME = ".ai4_v3_enc_owned.marker"
+CLI_SUMMARY_RE = re.compile(
+    r"\[ai4-v3-encode\]\s+\S+\s+\d+x\d+\s+\((\S+)\s+d=([0-9.eE+-]+)\s+m=(\S+)\).*?"
+    r"SQNR=([0-9.eE+-]+)\s+dB\s*\|\s*rel_rmse=([0-9.eE+-]+)\s*\|\s*min_cos=([0-9.eE+-]+)"
+)
 
 
 def bf16_u16_to_f32(arr_u16: np.ndarray) -> np.ndarray:
@@ -375,6 +431,32 @@ def load_gguf_tensor_f32(hdr: dict, name: str, dims: List[int], ttype: int, off:
     raise ValueError(f"Unsupported source tensor dtype {ttype} for {name} (expected BF16/F16/F32)")
 
 
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(4 * 1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def sha256_file_slice(path: str, offset: int, nbytes: int) -> str:
+    """Compute exact SHA256 of a tensor's raw bytes inside a GGUF file without allocating full-tensor RAM."""
+    h = hashlib.sha256()
+    rem = int(nbytes)
+    with open(path, "rb") as f:
+        f.seek(offset)
+        while rem > 0:
+            chunk = f.read(min(rem, 4 * 1024 * 1024))
+            if not chunk:
+                raise EOFError(f"Unexpected EOF hashing {path} at off={offset} (rem={rem})")
+            h.update(chunk)
+            rem -= len(chunk)
+    return h.hexdigest()
+
+
 def setup_ggml_lib(lib_path: str) -> ctypes.CDLL:
     lib = ctypes.CDLL(lib_path)
     lib.ggml_ai4_slab_nbytes.argtypes = [ctypes.c_int, ctypes.c_int64]
@@ -402,51 +484,53 @@ def setup_ggml_lib(lib_path: str) -> ctypes.CDLL:
     return lib
 
 
-def resolve_hessian_for_tensor(name: str, hess_dir: Optional[str]) -> Tuple[str, Optional[str]]:
-    """Resolve exact Hessian source for a GGUF tensor name. Returns (kind, path_or_None)."""
-    if not hess_dir:
-        return ("unwt", None)
-    hd = Path(hess_dir)
-    cand_stems = [name.replace("/", "_")]
-    if name.startswith("blk."):
-        parts = name.split(".")
-        pfx_l = f"blk.{parts[1]}."
-        role = ".".join(parts[2:]).replace(".weight", "")
-        if role in ("ffn_gate", "ffn_up", "ffn_gate_up", "ffn_gate_exps", "ffn_up_exps", "ffn_gate_up_exps",
-                    "ffn_gate_shexp", "ffn_up_shexp"):
-            cand_stems.append(pfx_l + "ffn_in")
-        elif role in ("ffn_down", "ffn_down_exps", "ffn_down_shexp"):
-            cand_stems.append(pfx_l + "ffn_down")
-        elif role in ("attn_qkv", "attn_gate", "attn_q", "attn_k", "attn_v", "attn_rel", "attn_sink_proj"):
-            cand_stems.append(pfx_l + "attn_in")
-        else:
-            cand_stems.append(pfx_l + role)
-
-    for stem in cand_stems:
-        p = hd / (stem + ".triu.f32")
-        if p.exists():
-            return ("hess_triu", str(p))
-        p = hd / (stem + ".f64.bin")
-        if p.exists():
-            return ("hess_f64", str(p))
-    for stem in cand_stems:
-        p = hd / (stem + ".diag.f64")
-        if p.exists():
-            return ("diag_f64", str(p))
-    return ("unwt", None)
+def resolve_hessian_for_tensor(
+    name: str,
+    hess_dir: Optional[str],
+    expert_idx: Optional[int] = None,
+) -> Tuple[str, Optional[str]]:
+    return resolve_hessian_in_dir(name, hess_dir, expert_idx=expert_idx)
 
 
-def effective_min_cos(fmt: str, cli_min_cos: float, cli_override: Optional[float]) -> float:
+def effective_verify_min_cos(
+    fmt: str,
+    hess_used: bool,
+    cli_min_cos: float,
+    cli_override: Optional[float],
+) -> float:
     if cli_override is not None:
         return float(cli_override)
-    return max(float(cli_min_cos), PER_FORMAT_MIN_COS.get(fmt, 0.95))
+    tbl = PER_FORMAT_HESS_MIN_COS if hess_used else PER_FORMAT_MIN_COS
+    return max(float(cli_min_cos), tbl.get(fmt, 0.94))
+
+
+def parse_cli_encode_summary(stdout_text: str) -> dict:
+    """Parse [ai4-v3-encode] summary line for actual htag, used_damp, sqnr_db, rel_rmse, min_cos."""
+    m = None
+    for line in stdout_text.splitlines():
+        mm = CLI_SUMMARY_RE.search(line)
+        if mm:
+            m = mm
+    if not m:
+        return {}
+    return {
+        "actual_htag": m.group(1),
+        "used_damp": float(m.group(2)),
+        "mode": m.group(3),
+        "sqnr_db": float(m.group(4)),
+        "rel_rmse": float(m.group(5)),
+        "cli_min_cos": float(m.group(6)),
+    }
 
 
 def validate_and_build_pis(
     src_hdr: dict,
     recipe: Dict[str, str],
-) -> Tuple[Dict[str, np.ndarray], Dict[str, bytes], Dict[str, str]]:
-    """Architecture-complete Pre-Hadamard RMSNorm absorption with strict zero-corruption checks."""
+) -> Tuple[Dict[str, np.ndarray], Dict[str, bytes], Dict[str, str], Dict[str, np.ndarray]]:
+    """Architecture-complete Pre-Hadamard RMSNorm absorption with strict zero-corruption checks.
+
+    Returns (pis_by_tensor, norm_overrides_raw, tensor_to_norm, norm_pis_by_name).
+    """
     arch = (src_hdr.get("arch") or "").strip().lower()
     if arch not in PIS_ARCH_CONSUMERS:
         raise ValueError(
@@ -471,6 +555,7 @@ def validate_and_build_pis(
     pis_by_tensor: Dict[str, np.ndarray] = {}
     norm_overrides: Dict[str, bytes] = {}
     tensor_to_norm: Dict[str, str] = {}
+    norm_pis_by_name: Dict[str, np.ndarray] = {}
 
     for pfx in layer_prefixes:
         # Check for any unknown 2D/3D weight tensor in this layer with input dim matching a shared norm
@@ -531,6 +616,7 @@ def validate_and_build_pis(
             for pn in present_consumers:
                 pis_by_tensor[pn] = pis
                 tensor_to_norm[pn] = norm_name
+            norm_pis_by_name[norm_name] = pis
 
             norm_f32 = load_gguf_tensor_f32(src_hdr, norm_name, n_dims, n_tt, n_off) * pis
             if n_tt == 0:
@@ -542,7 +628,7 @@ def validate_and_build_pis(
             else:
                 raise ValueError(f"REFUSING --enable-pis: unsupported norm dtype {n_tt} on {norm_name}")
 
-    return pis_by_tensor, norm_overrides, tensor_to_norm
+    return pis_by_tensor, norm_overrides, tensor_to_norm, norm_pis_by_name
 
 
 def preflight_validate_recipe(
@@ -558,6 +644,10 @@ def preflight_validate_recipe(
         raise FileNotFoundError(f"Encoder binary missing or not executable: {enc_bin}")
     if not recipe:
         raise ValueError("PREFLIGHT VALIDATION FAILED: recipe JSON is empty")
+
+    align = src_hdr["align"]
+    if align < 32 or (align & (align - 1)) != 0:
+        raise ValueError(f"PREFLIGHT VALIDATION FAILED: invalid GGUF alignment {align} (expected power of 2 >= 32)")
 
     src_by_name = {t[0]: t for t in src_hdr["tensors"]}
     errors: List[str] = []
@@ -596,6 +686,22 @@ def preflight_validate_recipe(
             errors.append(f"FORBIDDEN: slab16 format '{fmt}' on embedding lookup tensor '{name}' (use Q8_0/Q6_K/BF16)")
             continue
 
+        # 3D MoE expert tensor geometry & runtime kernel support checks
+        if len(dims) >= 3:
+            m_per_exp = int(dims[1])
+            if dst_tt in U2_TYPES:
+                errors.append(
+                    f"FORBIDDEN: U2 format '{fmt}' on 3D expert tensor '{name}' (dims={dims}); "
+                    "use AIT*_U, AIF25_V3*, or AI65NL for MoE experts"
+                )
+                continue
+            if dst_tt in SLAB16_TYPES and (m_per_exp % 16 != 0):
+                errors.append(
+                    f"Geometry mismatch on 3D expert tensor {name}: slab16 format {fmt} requires "
+                    f"rows-per-expert dims[1]={m_per_exp} % 16 == 0"
+                )
+                continue
+
         k_div = FMT_K_DIV[fmt]
         if K % k_div != 0:
             errors.append(f"Geometry mismatch on {name}: format {fmt} requires K % {k_div} == 0, got K={K}")
@@ -617,7 +723,10 @@ def preflight_validate_recipe(
 
         h_kind, h_path = resolve_hessian_for_tensor(name, hess_dir)
         if require_hess and h_kind == "unwt":
-            errors.append(f"--require-hess set, but no Hessian found in '{hess_dir}' for {name}")
+            errors.append(
+                f"MISSING HESSIAN for {name} in '{hess_dir}' "
+                "(--hess-dir requires 100% Hessian coverage by default; pass --allow-unweighted to opt out)"
+            )
             continue
 
         resolved_fmts[name] = fmt
@@ -632,7 +741,6 @@ def preflight_validate_recipe(
         raise ValueError(msg)
 
     # Compute exact projected output payload bytes
-    align = src_hdr["align"]
     cur_off = 0
     for name, dims, tt, _ in src_hdr["tensors"]:
         if name in resolved_fmts:
@@ -651,7 +759,7 @@ def preflight_validate_recipe(
     if hess_dir and hess_counts.get("unwt", 0) > 0:
         print(
             f"[encode_v3_driver] WARN: {hess_counts['unwt']} recipe tensor(s) had NO Hessian in {hess_dir} "
-            "and will fall back to unweighted encoding (pass --require-hess to forbid this).",
+            "and will encode unweighted (--allow-unweighted enabled).",
             flush=True,
         )
     return resolved_fmts, hess_map, proj_bytes
@@ -673,15 +781,73 @@ def choose_output_file_type(resolved_fmts: Dict[str, str]) -> int:
     return 52      # MOSTLY_AI4 (unified AI+/AIT mixed ladder)
 
 
-def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        while True:
-            chunk = f.read(4 * 1024 * 1024)
-            if not chunk:
-                break
-            h.update(chunk)
-    return h.hexdigest()
+def _verify_slab_batch(
+    lib: ctypes.CDLL,
+    tt: int,
+    K: int,
+    sb: int,
+    raw_bytes: bytes,
+    W_ref_2d: np.ndarray,
+    W_ref_orig_2d: np.ndarray,
+    g_start: int,
+    g_end: int,
+    fmt: str,
+    name: str,
+    fmt_floor: float,
+    row_floor: float,
+    norm_pair: Optional[Tuple[np.ndarray, np.ndarray]],
+) -> List[Tuple[float, float, float]]:
+    """Decode and verify EVERY slab in [g_start, g_end) with per-row cosine checks."""
+    out = np.empty((16, K), dtype=np.float32)
+    out_ptr = out.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+    results: List[Tuple[float, float, float]] = []
+    raw_u8 = np.frombuffer(raw_bytes, dtype=np.uint8)
+    base_ptr = int(raw_u8.ctypes.data)
+    for g in range(g_start, g_end):
+        ok = lib.ggml_ai4_dequantize_slab(tt, ctypes.c_void_p(base_ptr + g * sb), K, 0, out_ptr)
+        if not ok:
+            raise AssertionError(f"dequant failed on {name} type={tt} slab={g}")
+        if not np.isfinite(out).all():
+            raise AssertionError(f"NaN/Inf detected in {name} type={tt} slab={g}")
+        ref = W_ref_2d[g * 16 : (g + 1) * 16]
+        n_ref = float(np.linalg.norm(ref)) + 1e-12
+        n_out = float(np.linalg.norm(out)) + 1e-12
+        rmse = float(np.linalg.norm(out - ref) / n_ref)
+        slab_cos = float(np.sum(out * ref) / (n_ref * n_out))
+        if slab_cos < fmt_floor:
+            raise AssertionError(
+                f"CORRUPTED TENSOR {name} ({fmt}, type={tt}) slab={g}: "
+                f"slab_cos={slab_cos:.5f} < floor={fmt_floor:.4f}"
+            )
+        row_norms_ref = np.linalg.norm(ref, axis=1)
+        row_norms_out = np.linalg.norm(out, axis=1)
+        dots = np.einsum("ij,ij->i", out, ref)
+        min_row_cos = 1.0
+        for r_i in range(16):
+            nr = float(row_norms_ref[r_i])
+            if nr < 1e-7:
+                continue
+            rc = float(dots[r_i]) / (nr * max(float(row_norms_out[r_i]), 1e-12))
+            if rc < min_row_cos:
+                min_row_cos = rc
+            if rc < row_floor:
+                raise AssertionError(
+                    f"CORRUPTED ROW in {name} ({fmt}, type={tt}) slab={g} row={g*16+r_i}: "
+                    f"row_cos={rc:.5f} < row_floor={row_floor:.4f}"
+                )
+        if norm_pair is not None:
+            n_src, n_out_v = norm_pair
+            eff_ref = W_ref_orig_2d[g * 16 : (g + 1) * 16] * n_src[None, :]
+            eff_out = out * n_out_v[None, :]
+            en_r = float(np.linalg.norm(eff_ref)) + 1e-12
+            en_o = float(np.linalg.norm(eff_out)) + 1e-12
+            eff_cos = float(np.sum(eff_out * eff_ref) / (en_r * en_o))
+            if eff_cos < fmt_floor:
+                raise AssertionError(
+                    f"PIS INVARIANCE FAILED on {name} slab={g}: eff_cos={eff_cos:.5f} < {fmt_floor:.4f}"
+                )
+        results.append((rmse, slab_cos, min_row_cos))
+    return results
 
 
 def verify_assembled_gguf_cpu(
@@ -689,20 +855,26 @@ def verify_assembled_gguf_cpu(
     src_hdr: dict,
     lib: ctypes.CDLL,
     resolved_fmts: Dict[str, str],
+    hess_used_by_tensor: Dict[str, bool],
     pis_by_tensor: Dict[str, np.ndarray],
     tensor_to_norm: Dict[str, str],
+    norm_pis_by_name: Dict[str, np.ndarray],
     cli_min_cos: float,
     cli_min_cos_override: Optional[float],
-    max_sample_slabs: int = 16,
+    verify_workers: int = 8,
 ) -> None:
-    """Mandatory per-tensor CPU dequantization roundtrip check (per-format floors + per-row checks + PIS invariance)."""
+    """Mandatory 100% ALL-SLAB / ALL-ROW CPU dequantization roundtrip check on <out-gguf>.tmp."""
     out_hdr = read_gguf_header(out_gguf)
     src_map = {t[0]: t for t in src_hdr["tensors"]}
     out_map = {t[0]: t for t in out_hdr["tensors"]}
-    assert out_hdr["align"] == 32, f"Expected 32-byte alignment, got {out_hdr['align']}"
+    align = src_hdr["align"]
+    assert out_hdr["align"] == align, f"Alignment mismatch: out={out_hdr['align']} vs src={align}"
+    assert align >= 32 and (align & (align - 1)) == 0, f"Invalid alignment {align}"
 
-    # Verify required AIT format-2 metadata keys are present if any AIT type 110..117 exists
-    out_kv_keys = {k for k, _ in out_hdr["kv_entries"]}
+    # Verify required AIT format-2 metadata keys are present & non-duplicated if any AIT type 110..117 exists
+    kv_keys = [k for k, _ in out_hdr["kv_entries"]]
+    assert len(kv_keys) == len(set(kv_keys)), "Duplicate KV keys detected in output GGUF!"
+    out_kv_keys = set(kv_keys)
     ait_used = sorted({tt for _, _, tt, _ in out_hdr["tensors"] if tt in AIT_MUL_FOR_TYPE})
     if ait_used:
         assert "ait.format_version" in out_kv_keys, "Missing required ait.format_version metadata in output GGUF!"
@@ -710,32 +882,50 @@ def verify_assembled_gguf_cpu(
             mk = f"ait.multiplier.{tt}"
             assert mk in out_kv_keys, f"Missing required {mk} metadata in output GGUF!"
 
-    # Preload any rescaled norms from output GGUF to verify exact PIS product invariance (norm_out * W_deq == norm_src * W_src)
-    norm_ratio_cache: Dict[str, np.ndarray] = {}
+    # Directly verify every rescaled PIS norm tensor equals cast_to_dtype(norm_src * pis)
+    norm_pair_cache: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}
     for norm_name in sorted(set(tensor_to_norm.values())):
         _, s_dims, s_tt, s_off = src_map[norm_name]
         _, o_dims, o_tt, o_off = out_map[norm_name]
         assert o_dims == s_dims and o_tt == s_tt, f"Norm shape/type mismatch on {norm_name}"
         n_src = load_gguf_tensor_f32(src_hdr, norm_name, s_dims, s_tt, s_off)
         n_out = load_gguf_tensor_f32(out_hdr, norm_name, o_dims, o_tt, o_off)
-        # Check n_out / n_src matches expected pis where |n_src| > 1e-6
-        norm_ratio_cache[norm_name] = (n_src, n_out)
+        exp_f32 = n_src * norm_pis_by_name[norm_name]
+        if s_tt == 30:
+            exp_cast = bf16_u16_to_f32(f32_to_bf16_u16(exp_f32))
+            tol = 1e-6
+        elif s_tt == 1:
+            exp_cast = exp_f32.astype(np.float16).astype(np.float32)
+            tol = 1e-6
+        else:
+            exp_cast = exp_f32.astype(np.float32)
+            tol = 1e-6
+        max_diff = float(np.max(np.abs(n_out - exp_cast)))
+        assert max_diff <= tol, f"PIS norm mismatch on {norm_name}: max_abs_diff={max_diff:.3e} > {tol}"
+        norm_pair_cache[norm_name] = (n_src, n_out)
 
     t0 = time.time()
     by_type: Dict[int, List[Tuple[float, float, float]]] = {}
-    with open(out_gguf, "rb") as f:
+    total_slabs_checked = 0
+    total_rows_checked = 0
+    n_workers = max(1, min(int(verify_workers), os.cpu_count() or 1))
+
+    with open(out_gguf, "rb") as f, concurrent.futures.ThreadPoolExecutor(max_workers=n_workers) as pool:
         for name, dims, tt, off in out_hdr["tensors"]:
-            assert (off % out_hdr["align"]) == 0, f"Unaligned tensor {name}: off={off}"
+            assert (off % align) == 0, f"Unaligned tensor {name}: off={off} (align={align})"
             if name not in resolved_fmts:
                 continue
             fmt = resolved_fmts[name]
-            fmt_floor = effective_min_cos(fmt, cli_min_cos, cli_min_cos_override)
+            hess_used = bool(hess_used_by_tensor.get(name, False))
+            fmt_floor = effective_verify_min_cos(fmt, hess_used, cli_min_cos, cli_min_cos_override)
             row_floor = max(0.85, fmt_floor - 0.025)
 
             _, s_dims, s_tt, s_off = src_map[name]
             assert dims == s_dims, f"Shape mismatch on {name}: {dims} vs {s_dims}"
             expected_nb = tensor_nbytes_exact(lib, tt, dims)
-            assert out_hdr["spans"][name] >= expected_nb, f"Truncated tensor {name}: {out_hdr['spans'][name]} < {expected_nb}"
+            assert out_hdr["spans"][name] >= expected_nb, (
+                f"Truncated tensor {name}: {out_hdr['spans'][name]} < {expected_nb}"
+            )
 
             W_ref = load_gguf_tensor_f32(src_hdr, name, s_dims, s_tt, s_off)
             K = int(dims[0])
@@ -743,90 +933,125 @@ def verify_assembled_gguf_cpu(
             W_ref_orig_2d = W_ref.reshape(M_total, K)
             has_pis = name in pis_by_tensor
             W_ref_2d = (W_ref_orig_2d / pis_by_tensor[name][None, :]) if has_pis else W_ref_orig_2d
+            norm_pair = norm_pair_cache[tensor_to_norm[name]] if has_pis else None
+
+            f.seek(out_hdr["data_start"] + off)
+            raw_tensor = f.read(expected_nb)
+            assert len(raw_tensor) == expected_nb, f"Short read on {name}: {len(raw_tensor)} != {expected_nb}"
 
             if tt in SLAB16_TYPES:
                 sb = int(lib.ggml_ai4_slab_nbytes(tt, K))
                 n_slabs = M_total // 16
-                if n_slabs <= max_sample_slabs:
-                    check_slabs = list(range(n_slabs))
+                total_slabs_checked += n_slabs
+                total_rows_checked += M_total
+                if n_workers == 1 or n_slabs < 16:
+                    res = _verify_slab_batch(
+                        lib, tt, K, sb, raw_tensor, W_ref_2d, W_ref_orig_2d,
+                        0, n_slabs, fmt, name, fmt_floor, row_floor, norm_pair,
+                    )
+                    by_type.setdefault(tt, []).extend(res)
                 else:
-                    check_slabs = sorted({int(x) for x in np.linspace(0, n_slabs - 1, max_sample_slabs)})
-                for g in check_slabs:
-                    f.seek(out_hdr["data_start"] + off + g * sb)
-                    raw = f.read(sb)
-                    out = np.empty((16, K), dtype=np.float32)
-                    ok = lib.ggml_ai4_dequantize_slab(
-                        tt, ctypes.c_char_p(raw), K, 0, out.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
-                    )
-                    assert ok, f"dequant failed on {name} type={tt} slab={g}"
-                    assert np.isfinite(out).all(), f"NaN/Inf detected in {name} type={tt} slab={g}"
-                    ref = W_ref_2d[g * 16 : (g + 1) * 16]
-                    n_ref = float(np.linalg.norm(ref)) + 1e-12
-                    n_out = float(np.linalg.norm(out)) + 1e-12
-                    rmse = float(np.linalg.norm(out - ref) / n_ref)
-                    slab_cos = float(np.sum(out * ref) / (n_ref * n_out))
-                    assert slab_cos >= fmt_floor, (
-                        f"CORRUPTED TENSOR {name} ({fmt}, type={tt}) slab={g}: slab_cos={slab_cos:.5f} < floor={fmt_floor:.4f}"
-                    )
-                    # Per-row check inside slab so 1 corrupted row out of 16 CANNOT hide behind slab average!
-                    row_norms_ref = np.linalg.norm(ref, axis=1)
-                    row_norms_out = np.linalg.norm(out, axis=1)
-                    min_row_cos = 1.0
-                    for r_i in range(16):
-                        if row_norms_ref[r_i] < 1e-7:
-                            continue
-                        rc = float(np.dot(out[r_i], ref[r_i]) / (row_norms_ref[r_i] * max(float(row_norms_out[r_i]), 1e-12)))
-                        if rc < min_row_cos:
-                            min_row_cos = rc
-                        assert rc >= row_floor, (
-                            f"CORRUPTED ROW in {name} ({fmt}, type={tt}) slab={g} row={g*16+r_i}: "
-                            f"row_cos={rc:.5f} < row_floor={row_floor:.4f}"
-                        )
-                    # If PIS enabled, verify end-to-end norm_out * W_deq == norm_src * W_orig!
-                    if has_pis:
-                        n_src, n_out_v = norm_ratio_cache[tensor_to_norm[name]]
-                        eff_ref = W_ref_orig_2d[g * 16 : (g + 1) * 16] * n_src[None, :]
-                        eff_out = out * n_out_v[None, :]
-                        en_r = float(np.linalg.norm(eff_ref)) + 1e-12
-                        en_o = float(np.linalg.norm(eff_out)) + 1e-12
-                        eff_cos = float(np.sum(eff_out * eff_ref) / (en_r * en_o))
-                        assert eff_cos >= fmt_floor, (
-                            f"PIS INVARIANCE FAILED on {name} slab={g}: eff_cos={eff_cos:.5f} < {fmt_floor:.4f}"
-                        )
-                    by_type.setdefault(tt, []).append((rmse, slab_cos, min_row_cos))
+                    step = (n_slabs + n_workers - 1) // n_workers
+                    futs = []
+                    for g0 in range(0, n_slabs, step):
+                        g1 = min(n_slabs, g0 + step)
+                        futs.append(pool.submit(
+                            _verify_slab_batch,
+                            lib, tt, K, sb, raw_tensor, W_ref_2d, W_ref_orig_2d,
+                            g0, g1, fmt, name, fmt_floor, row_floor, norm_pair,
+                        ))
+                    for fut in futs:
+                        by_type.setdefault(tt, []).extend(fut.result())
             else:
                 tr = lib.ggml_get_type_traits(tt).contents
                 row_b = int(lib.ggml_row_size(tt, K))
-                n_chk = min(M_total, max(3, max_sample_slabs))
-                check_rows = sorted({int(x) for x in np.linspace(0, M_total - 1, n_chk)})
-                for r in check_rows:
-                    f.seek(out_hdr["data_start"] + off + r * row_b)
-                    raw = f.read(row_b)
-                    out = np.empty(K, dtype=np.float32)
-                    tr.to_float(ctypes.c_char_p(raw), out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), K)
-                    assert np.isfinite(out).all(), f"NaN/Inf detected in {name} type={tt} row={r}"
+                out = np.empty(K, dtype=np.float32)
+                out_ptr = out.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+                mv = memoryview(raw_tensor)
+                total_rows_checked += M_total
+                for r in range(M_total):
+                    raw_r = bytes(mv[r * row_b : (r + 1) * row_b])
+                    tr.to_float(ctypes.c_char_p(raw_r), out_ptr, K)
+                    if not np.isfinite(out).all():
+                        raise AssertionError(f"NaN/Inf detected in {name} type={tt} row={r}")
                     ref = W_ref_2d[r]
                     n_ref = float(np.linalg.norm(ref)) + 1e-12
                     n_out = float(np.linalg.norm(out)) + 1e-12
                     rmse = float(np.linalg.norm(out - ref) / n_ref)
-                    cos = float(np.sum(out * ref) / (n_ref * n_out))
-                    assert cos >= fmt_floor, (
-                        f"CORRUPTED TENSOR {name} ({fmt}, type={tt}) row={r}: cos={cos:.5f} < floor={fmt_floor:.4f}"
-                    )
+                    cos = float(np.dot(out, ref) / (n_ref * n_out))
+                    if n_ref >= 1e-7 and cos < fmt_floor:
+                        raise AssertionError(
+                            f"CORRUPTED TENSOR {name} ({fmt}, type={tt}) row={r}: "
+                            f"cos={cos:.5f} < floor={fmt_floor:.4f}"
+                        )
+                    if norm_pair is not None:
+                        n_src, n_out_v = norm_pair
+                        eff_ref = W_ref_orig_2d[r] * n_src
+                        eff_out = out * n_out_v
+                        en_r = float(np.linalg.norm(eff_ref)) + 1e-12
+                        en_o = float(np.linalg.norm(eff_out)) + 1e-12
+                        eff_cos = float(np.dot(eff_out, eff_ref) / (en_r * en_o))
+                        if en_r >= 1e-7 and eff_cos < fmt_floor:
+                            raise AssertionError(
+                                f"PIS INVARIANCE FAILED on {name} row={r}: eff_cos={eff_cos:.5f} < {fmt_floor:.4f}"
+                            )
                     by_type.setdefault(tt, []).append((rmse, cos, cos))
 
     dt = time.time() - t0
-    print(f"[encode_v3_driver] CPU_DEQUANT_ROUNDTRIP_PASS ({len(resolved_fmts)} tensors verified in {dt:.1f}s):", flush=True)
+    print(
+        f"[encode_v3_driver] CPU_DEQUANT_ROUNDTRIP_PASS "
+        f"({len(resolved_fmts)} tensors, 100% coverage: {total_slabs_checked:,} slabs / {total_rows_checked:,} rows verified in {dt:.2f}s):",
+        flush=True,
+    )
     for tt, vals in sorted(by_type.items()):
         rs = [v[0] for v in vals]
         cs = [v[1] for v in vals]
         rcs = [v[2] for v in vals]
         tname = TYPE_ID_TO_NAME.get(tt, str(tt))
         print(
-            f"  type {tt:3d} ({tname:12s}): checked={len(vals):4d}  med_rmse={np.median(rs):.4f}  "
+            f"  type {tt:3d} ({tname:12s}): checked={len(vals):6d}  med_rmse={np.median(rs):.4f}  "
             f"max_rmse={max(rs):.4f}  min_slab_cos={min(cs):.5f}  min_row_cos={min(rcs):.5f}",
             flush=True,
         )
+
+
+def open_owned_work_dir(work_parent: Path, out_path: Path) -> Tuple[Path, object]:
+    """Create/open a marker-owned, flock-locked run subdir inside work_parent.
+
+    NEVER deletes work_parent itself (even when --clean-work is set).
+    """
+    work_parent.mkdir(parents=True, exist_ok=True)
+    run_key = hashlib.sha256(os.path.realpath(str(out_path)).encode("utf-8")).hexdigest()[:12]
+    owned_dir = work_parent / f".ai4_v3_enc_run_{run_key}"
+    owned_dir.mkdir(parents=True, exist_ok=True)
+    marker = owned_dir / OWNED_MARKER_NAME
+    if not marker.exists():
+        marker.write_text(json.dumps({
+            "owner": "encode_v3_driver.py",
+            "out_gguf": os.path.realpath(str(out_path)),
+            "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }, indent=2) + "\n")
+    lock_path = owned_dir / ".lock"
+    lock_f = open(lock_path, "w")
+    try:
+        fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        lock_f.close()
+        raise RuntimeError(
+            f"WORK DIRECTORY LOCKED: another encode_v3_driver process is already using {owned_dir} "
+            "(refusing concurrent shared work-dir access)"
+        )
+    lock_f.write(f"pid={os.getpid()}\n")
+    lock_f.flush()
+    return owned_dir, lock_f
+
+
+def safe_remove_owned_work_dir(owned_dir: Path) -> None:
+    """Only delete owned_dir after verifying the driver ownership marker exists."""
+    marker = owned_dir / OWNED_MARKER_NAME
+    if not marker.is_file():
+        raise RuntimeError(f"REFUSING to delete {owned_dir}: missing ownership marker {OWNED_MARKER_NAME}")
+    shutil.rmtree(owned_dir)
 
 
 def main() -> int:
@@ -836,30 +1061,36 @@ def main() -> int:
     ap.add_argument("--out-gguf", required=True, help="Output verified mixed-precision GGUF path")
     ap.add_argument("--enc-bin", required=True, help="Path to ai4-v3-encode binary")
     ap.add_argument("--lib-ggml", required=True, help="Path to libggml-base.so for CPU dequant verification")
-    ap.add_argument("--work-dir", default=None, help="Persistent disk spool & resume dir (default: <out-gguf>.work; never /tmp)")
+    ap.add_argument("--work-dir", default=None, help="Parent directory for owned spool/resume subdir (default: <out-gguf>.work; never /tmp)")
     ap.add_argument("--allow-tmp-work", action="store_true", help="Allow /tmp or /dev/shm --work-dir (tiny unit tests only)")
-    ap.add_argument("--clean-work", action="store_true", help="Remove --work-dir after verified GGUF is atomically moved into place")
+    ap.add_argument("--clean-work", action="store_true", help="Remove only the marker-owned run subdir after verified GGUF is moved into place")
     ap.add_argument("--hess-dir", default=None, help="Directory containing full (.triu.f32 / .f64.bin) or diagonal (.diag.f64) Hessians")
-    ap.add_argument("--require-hess", action="store_true", help="Fail preflight if ANY recipe tensor has no matching Hessian (zero unweighted fallback)")
+    ap.add_argument("--require-hess", action="store_true", help="Require Hessian for every recipe tensor (default ON whenever --hess-dir is given)")
+    ap.add_argument("--allow-unweighted", action="store_true", help="Allow tensors with no matching Hessian in --hess-dir to encode unweighted")
+    ap.add_argument("--allow-hess-fallback", action="store_true", help="Allow CLI adaptive damping to fall back from Hessian to unweighted (default: FAIL)")
     ap.add_argument("--ldlq-mode", default="auto", choices=["auto", "blk128", "mm", "sub16", "sub32"], help="Intra-128 Hessian-LDLQ mode (default: auto)")
     ap.add_argument("--mm-iters", type=int, default=2, help="Intra-128 MM-Viterbi proximal iterations")
     ap.add_argument("--refine-passes", type=int, default=2, help="Span scale + Viterbi refinement passes (1 or 2)")
-    ap.add_argument("--cos-guard", type=float, default=0.945, help="Unweighted min_cos guard for adaptive damping")
+    ap.add_argument("--cos-guard", type=float, default=0.945, help="CLI adaptive-damping unweighted min_cos guard (decoupled from post-assembly floors)")
+    ap.add_argument("--cli-damp-min-cos", type=float, default=0.93, help="CLI --min-cos floor for Hessian-weighted runs (decoupled from post-assembly floors)")
     ap.add_argument("--enable-pis", action="store_true", help="Enable Pre-Hadamard Fisher diagonal balancing absorbed into RMSNorm (strict arch-complete guard)")
     ap.add_argument("--cpu-only", action="store_true", help="Force pure-CPU encoding (no CUDA)")
-    ap.add_argument("--min-cos", type=float, default=0.93, help="Base minimum cosine floor (raised per-format via PER_FORMAT_MIN_COS)")
-    ap.add_argument("--min-cos-override", type=float, default=None, help="Explicitly override per-format cosine floors (diagnostics only)")
+    ap.add_argument("--min-cos", type=float, default=0.93, help="Base minimum post-assembly cosine floor (raised per-format via PER_FORMAT_MIN_COS)")
+    ap.add_argument("--min-cos-override", type=float, default=None, help="Explicitly override per-format post-assembly cosine floors (diagnostics only)")
     ap.add_argument("--damp", type=float, default=0.05, help="Relative diagonal damping for FP64 Hessian-LDLQ")
     ap.add_argument("--max-chunk-rows", type=int, default=32768, help="Max rows per encoder call (rounded down to 16-row slab boundary)")
+    ap.add_argument("--verify-workers", type=int, default=8, help="CPU threads for 100%% post-assembly slab verification")
     ap.add_argument("--preflight-only", action="store_true", help="Run upfront validation & PIS check only, then exit 0 without encoding")
     args = ap.parse_args()
 
     out_path = Path(args.out_gguf).resolve()
-    if out_path == Path(args.bf16_gguf).resolve():
+    src_path_real = os.path.realpath(args.bf16_gguf)
+    if str(out_path) == src_path_real:
         raise ValueError(f"REFUSING in-place overwrite: --out-gguf ({out_path}) == --bf16-gguf")
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    work_dir = Path(args.work_dir).resolve() if args.work_dir else Path(str(out_path) + ".work")
-    wd_real = os.path.realpath(str(work_dir))
+
+    work_parent = Path(args.work_dir).resolve() if args.work_dir else Path(str(out_path) + ".work")
+    wd_real = os.path.realpath(str(work_parent))
     if not args.allow_tmp_work and (
         wd_real == "/tmp" or wd_real.startswith("/tmp/") or wd_real == "/dev/shm" or wd_real.startswith("/dev/shm/")
     ):
@@ -868,21 +1099,27 @@ def main() -> int:
             "pass a /mnt/data path or --allow-tmp-work for tiny unit tests)"
         )
 
+    # Default --require-hess ON whenever --hess-dir is provided (unless --allow-unweighted is explicitly passed)
+    effective_require_hess = bool(args.require_hess or (args.hess_dir is not None and not args.allow_unweighted))
+    if args.require_hess and args.allow_unweighted:
+        raise ValueError("Conflicting flags: cannot combine --require-hess with --allow-unweighted")
+
     recipe: Dict[str, str] = json.loads(Path(args.recipe_json).read_text())
     src_hdr = read_gguf_header(args.bf16_gguf)
     lib = setup_ggml_lib(args.lib_ggml)
 
     # 1. Upfront recipe preflight validation (BEFORE encoding tensor #1)
     resolved_fmts, hess_map, _ = preflight_validate_recipe(
-        src_hdr, recipe, lib, args.enc_bin, args.hess_dir, args.require_hess
+        src_hdr, recipe, lib, args.enc_bin, args.hess_dir, effective_require_hess
     )
 
     # 2. Optional Pre-Hadamard PIS validation & computation (strict architecture-complete check)
     pis_by_tensor: Dict[str, np.ndarray] = {}
     norm_overrides: Dict[str, bytes] = {}
     tensor_to_norm: Dict[str, str] = {}
+    norm_pis_by_name: Dict[str, np.ndarray] = {}
     if args.enable_pis:
-        pis_by_tensor, norm_overrides, tensor_to_norm = validate_and_build_pis(src_hdr, resolved_fmts)
+        pis_by_tensor, norm_overrides, tensor_to_norm, norm_pis_by_name = validate_and_build_pis(src_hdr, resolved_fmts)
         print(
             f"[encode_v3_driver] Computed & absorbed Pre-Hadamard pis into {len(norm_overrides)} RMSNorms "
             f"({len(pis_by_tensor)} projections, arch='{src_hdr['arch']}')",
@@ -893,251 +1130,309 @@ def main() -> int:
         print("[encode_v3_driver] PREFLIGHT_ONLY_PASS", flush=True)
         return 0
 
-    shards_dir = work_dir / "shards"
-    scratch_dir = work_dir / "_scratch"
+    # Source model + encoder binary identity for bulletproof resume fingerprinting
+    st_src = os.stat(src_path_real)
+    enc_bin_real = os.path.realpath(args.enc_bin)
+    enc_bin_sha = sha256_file(Path(enc_bin_real))
+
+    owned_dir, lock_f = open_owned_work_dir(work_parent, out_path)
+    shards_dir = owned_dir / "shards"
+    scratch_dir = owned_dir / "_scratch"
     shards_dir.mkdir(parents=True, exist_ok=True)
     scratch_dir.mkdir(parents=True, exist_ok=True)
 
-    # Ensure child process can resolve libggml-base.so if needed
     env = os.environ.copy()
     lib_dir = str(Path(args.lib_ggml).resolve().parent)
     env["LD_LIBRARY_PATH"] = lib_dir + (":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
 
     encoded_shards: Dict[str, Tuple[int, Path, int]] = {}
+    hess_used_by_tensor: Dict[str, bool] = {}
     n_resumed = 0
     n_encoded = 0
 
     try:
-        for name, dims, tt, off in src_hdr["tensors"]:
-            if name not in resolved_fmts:
-                continue
-            fmt = resolved_fmts[name]
-            dst_tt = TYPE_ID[fmt]
-            K = int(dims[0])
-            M_total = 1
-            for d in dims[1:]:
-                M_total *= int(d)
-            exp_nb = tensor_nbytes_exact(lib, dst_tt, dims)
-            fmt_min_cos = effective_min_cos(fmt, args.min_cos, args.min_cos_override)
+        try:
+            for name, dims, tt, off in src_hdr["tensors"]:
+                if name not in resolved_fmts:
+                    continue
+                fmt = resolved_fmts[name]
+                dst_tt = TYPE_ID[fmt]
+                K = int(dims[0])
+                M_total = 1
+                for d in dims[1:]:
+                    M_total *= int(d)
+                exp_nb = tensor_nbytes_exact(lib, dst_tt, dims)
+                src_nb = tensor_nbytes_exact(lib, tt, dims)
 
-            h_kind, h_path = hess_map[name]
-            h_stat = ""
-            if h_path:
-                st_h = os.stat(h_path)
-                h_stat = f"{h_path}:{st_h.st_size}:{int(st_h.st_mtime)}"
-            pis_sha = hashlib.sha256(pis_by_tensor[name].tobytes()).hexdigest()[:16] if name in pis_by_tensor else "none"
+                h_kind, h_path = hess_map[name]
+                has_hess = (h_kind != "unwt")
+                h_stat = ""
+                if h_path:
+                    st_h = os.stat(h_path)
+                    h_stat = f"{os.path.realpath(h_path)}:{st_h.st_size}:{st_h.st_mtime_ns}"
+                pis_sha = hashlib.sha256(pis_by_tensor[name].tobytes()).hexdigest()[:16] if name in pis_by_tensor else "none"
 
-            safe_name = name.replace("/", "__")
-            shard_bin = shards_dir / f"{safe_name}.bin"
-            shard_meta = shards_dir / f"{safe_name}.meta.json"
+                # Decoupled CLI min_cos: low guard for Hessian-weighted runs so damping ladder NEVER drops Hessian!
+                if has_hess:
+                    cli_min_cos = float(args.cli_damp_min_cos)
+                else:
+                    cli_min_cos = effective_verify_min_cos(fmt, False, args.min_cos, args.min_cos_override)
 
-            expected_fp = {
-                "name": name,
-                "fmt": fmt,
-                "ttype": dst_tt,
-                "dims": dims,
-                "nbytes": exp_nb,
-                "hess_kind": h_kind,
-                "hess_stat": h_stat,
-                "pis_sha": pis_sha,
-                "ldlq_mode": args.ldlq_mode if h_kind != "unwt" else "unwt",
-                "mm_iters": args.mm_iters if h_kind != "unwt" else 0,
-                "refine_passes": args.refine_passes,
-                "damp": args.damp if h_kind != "unwt" else 0.0,
-                "cos_guard": args.cos_guard,
-                "min_cos": fmt_min_cos,
-            }
+                src_tensor_sha = sha256_file_slice(src_path_real, src_hdr["data_start"] + off, src_nb)
 
-            # Resume check: verify metadata fingerprint + exact byte size + SHA256
-            resumed = False
-            if shard_bin.exists() and shard_meta.exists():
-                try:
-                    meta = json.loads(shard_meta.read_text())
-                    fp_match = all(meta.get(k) == v for k, v in expected_fp.items())
-                    if fp_match and shard_bin.stat().st_size == exp_nb and sha256_file(shard_bin) == meta.get("sha256"):
-                        resumed = True
-                except Exception:
-                    resumed = False
+                safe_name = name.replace("/", "__")
+                shard_bin = shards_dir / f"{safe_name}.bin"
+                shard_meta = shards_dir / f"{safe_name}.meta.json"
 
-            if resumed:
+                expected_fp = {
+                    "name": name,
+                    "fmt": fmt,
+                    "ttype": dst_tt,
+                    "dims": dims,
+                    "nbytes": exp_nb,
+                    "src_path_real": src_path_real,
+                    "src_size": st_src.st_size,
+                    "src_mtime_ns": st_src.st_mtime_ns,
+                    "src_ttype": tt,
+                    "src_offset": off,
+                    "src_tensor_sha256": src_tensor_sha,
+                    "enc_bin_real": enc_bin_real,
+                    "enc_bin_sha256": enc_bin_sha,
+                    "hess_kind": h_kind,
+                    "hess_stat": h_stat,
+                    "pis_sha": pis_sha,
+                    "ldlq_mode": args.ldlq_mode if has_hess else "unwt",
+                    "mm_iters": args.mm_iters if has_hess else 0,
+                    "refine_passes": args.refine_passes,
+                    "damp": args.damp if has_hess else 0.0,
+                    "cos_guard": args.cos_guard if has_hess else 0.0,
+                    "cli_min_cos": cli_min_cos,
+                    "allow_hess_fallback": bool(args.allow_hess_fallback),
+                }
+
+                # Resume check: verify complete source/encoder/config fingerprint + exact byte size + SHA256
+                resumed = False
+                resumed_htag = "unwt"
+                if shard_bin.exists() and shard_meta.exists():
+                    try:
+                        meta = json.loads(shard_meta.read_text())
+                        fp_match = all(meta.get(k) == v for k, v in expected_fp.items())
+                        if fp_match and shard_bin.stat().st_size == exp_nb and sha256_file(shard_bin) == meta.get("sha256"):
+                            resumed = True
+                            resumed_htag = str(meta.get("actual_htag", "fullH" if has_hess else "unwt"))
+                    except Exception:
+                        resumed = False
+
+                if resumed:
+                    if has_hess and resumed_htag == "unwt" and not args.allow_hess_fallback:
+                        raise RuntimeError(
+                            f"Refusing resumed shard {name}: recorded actual_htag='unwt' despite Hessian {h_path}"
+                        )
+                    encoded_shards[name] = (dst_tt, shard_bin, exp_nb)
+                    hess_used_by_tensor[name] = (resumed_htag != "unwt")
+                    n_resumed += 1
+                    print(
+                        f"  [{len(encoded_shards)}/{len(resolved_fmts)}] RESUME {name} "
+                        f"({fmt}, {exp_nb:,} B, hess={resumed_htag})",
+                        flush=True,
+                    )
+                    continue
+
+                W = load_gguf_tensor_f32(src_hdr, name, dims, tt, off).reshape(M_total, K)
+                in_bin = scratch_dir / "in.f32"
+                out_bin = scratch_dir / "out.bin"
+                base_extra: List[str] = []
+                if args.cpu_only:
+                    base_extra.append("--cpu-only")
+                if name in pis_by_tensor:
+                    pis_bin = scratch_dir / "pis.f32"
+                    pis_by_tensor[name].tofile(pis_bin)
+                    base_extra += ["--pis", str(pis_bin)]
+                if h_kind == "hess_triu" and h_path:
+                    base_extra += ["--hess-triu", h_path]
+                elif h_kind == "hess_f64" and h_path:
+                    base_extra += ["--hess", h_path]
+                elif h_kind == "diag_f64" and h_path:
+                    base_extra += ["--imatrix-diag", h_path]
+
+                if has_hess:
+                    base_extra += [
+                        "--ldlq-mode", args.ldlq_mode,
+                        "--mm-iters", str(args.mm_iters),
+                        "--refine-passes", str(args.refine_passes),
+                        "--cos-guard", str(args.cos_guard),
+                    ]
+                else:
+                    base_extra += ["--refine-passes", str(args.refine_passes)]
+
+                chunk_rows = max(16, (int(args.max_chunk_rows) // 16) * 16)
+                n_chunks = (M_total + chunk_rows - 1) // chunk_rows
+                shard_tmp = shards_dir / f"{safe_name}.bin.tmp"
+                h_sha = hashlib.sha256()
+                written_bytes = 0
+                last_stdout = ""
+                chunk_htags: List[str] = []
+                chunk_damps: List[float] = []
+
+                with open(shard_tmp, "wb") as fsh:
+                    for row0 in range(0, M_total, chunk_rows):
+                        m_cur = min(chunk_rows, M_total - row0)
+                        np.ascontiguousarray(W[row0 : row0 + m_cur], dtype=np.float32).tofile(in_bin)
+                        cmd = [
+                            args.enc_bin,
+                            "--in", str(in_bin),
+                            "--out", str(out_bin),
+                            "--M", str(m_cur),
+                            "--K", str(K),
+                            "--fmt", V3_CLI_FMT[fmt],
+                            "--damp", str(args.damp),
+                            "--min-cos", str(cli_min_cos),
+                        ] + base_extra
+                        proc = subprocess.run(cmd, capture_output=True, text=True, env=env)
+                        if proc.returncode != 0:
+                            print(proc.stdout, flush=True)
+                            print(proc.stderr, file=sys.stderr, flush=True)
+                            raise RuntimeError(
+                                f"ai4-v3-encode failed on {name} ({fmt}, chunk row0={row0} m={m_cur}/{M_total} K={K}) rc={proc.returncode}"
+                            )
+                        parsed = parse_cli_encode_summary(proc.stdout)
+                        actual_htag = parsed.get("actual_htag", "unwt")
+                        used_damp = float(parsed.get("used_damp", 0.0))
+                        if has_hess and actual_htag == "unwt" and not args.allow_hess_fallback:
+                            raise RuntimeError(
+                                f"HESSIAN DROPPED on {name} ({fmt}, chunk row0={row0}): supplied {h_kind} "
+                                f"({h_path}) but CLI fell back to unweighted (actual_htag='unwt', cos_guard={args.cos_guard}). "
+                                "Pass --allow-hess-fallback only if intentionally permitting unweighted fallback."
+                            )
+                        chunk_htags.append(actual_htag)
+                        chunk_damps.append(used_damp)
+                        chunk_bytes = out_bin.read_bytes()
+                        fsh.write(chunk_bytes)
+                        h_sha.update(chunk_bytes)
+                        written_bytes += len(chunk_bytes)
+                        last_stdout = proc.stdout.strip()
+                    fsh.flush()
+                    os.fsync(fsh.fileno())
+
+                assert written_bytes == exp_nb, f"Byte size mismatch on {name}: got {written_bytes}, expected {exp_nb}"
+                os.replace(shard_tmp, shard_bin)
+
+                final_htag = "unwt" if any(h == "unwt" for h in chunk_htags) else (chunk_htags[-1] if chunk_htags else "unwt")
+                meta_out = dict(expected_fp)
+                meta_out["sha256"] = h_sha.hexdigest()
+                meta_out["actual_htag"] = final_htag
+                meta_out["used_damp_max"] = max(chunk_damps) if chunk_damps else 0.0
+                meta_out["n_chunks"] = n_chunks
+                meta_tmp = shards_dir / f"{safe_name}.meta.json.tmp"
+                meta_tmp.write_text(json.dumps(meta_out, indent=2) + "\n")
+                os.replace(meta_tmp, shard_meta)
+
                 encoded_shards[name] = (dst_tt, shard_bin, exp_nb)
-                n_resumed += 1
+                hess_used_by_tensor[name] = (final_htag != "unwt")
+                n_encoded += 1
+                h_desc = f"{final_htag}:{Path(h_path).name}" if h_path else "UNWT"
+                chunk_note = f" ({n_chunks}x16-slab chunks)" if n_chunks > 1 else ""
                 print(
-                    f"  [{len(encoded_shards)}/{len(resolved_fmts)}] RESUME {name} ({fmt}, {exp_nb:,} B, hess={h_kind})",
+                    f"  [{len(encoded_shards)}/{len(resolved_fmts)}]{chunk_note} [{h_desc}] {last_stdout}",
                     flush=True,
                 )
-                continue
+        finally:
+            shutil.rmtree(scratch_dir, ignore_errors=True)
 
-            W = load_gguf_tensor_f32(src_hdr, name, dims, tt, off).reshape(M_total, K)
-            in_bin = scratch_dir / "in.f32"
-            out_bin = scratch_dir / "out.bin"
-            base_extra: List[str] = []
-            if args.cpu_only:
-                base_extra.append("--cpu-only")
-            if name in pis_by_tensor:
-                pis_bin = scratch_dir / "pis.f32"
-                pis_by_tensor[name].tofile(pis_bin)
-                base_extra += ["--pis", str(pis_bin)]
-            if h_kind == "hess_triu" and h_path:
-                base_extra += ["--hess-triu", h_path]
-            elif h_kind == "hess_f64" and h_path:
-                base_extra += ["--hess", h_path]
-            elif h_kind == "diag_f64" and h_path:
-                base_extra += ["--imatrix-diag", h_path]
-
-            if h_kind != "unwt":
-                base_extra += [
-                    "--ldlq-mode", args.ldlq_mode,
-                    "--mm-iters", str(args.mm_iters),
-                    "--refine-passes", str(args.refine_passes),
-                    "--cos-guard", str(args.cos_guard),
-                ]
+        # 3. Assemble aligned GGUF streamed from disk shards into .tmp
+        align = src_hdr["align"]
+        entries = []
+        cur_off = 0
+        present_types: Set[int] = set()
+        for name, dims, tt, src_off in src_hdr["tensors"]:
+            if name in encoded_shards:
+                ntt, shard_p, nb = encoded_shards[name]
+                src_kind = ("shard", shard_p)
+            elif name in norm_overrides:
+                ntt = tt
+                payload = norm_overrides[name]
+                nb = len(payload)
+                src_kind = ("mem", payload)
             else:
-                base_extra += ["--refine-passes", str(args.refine_passes)]
+                ntt = tt
+                nb = tensor_nbytes_exact(lib, tt, dims)
+                src_kind = ("src", src_off)
+            present_types.add(ntt)
+            entries.append((name, dims, ntt, cur_off, nb, src_kind))
+            cur_off += (nb + align - 1) // align * align
 
-            chunk_rows = max(16, (int(args.max_chunk_rows) // 16) * 16)
-            n_chunks = (M_total + chunk_rows - 1) // chunk_rows
-            shard_tmp = shards_dir / f"{safe_name}.bin.tmp"
-            h_sha = hashlib.sha256()
-            written_bytes = 0
-            last_stdout = ""
+        # Build updated KV metadata (replace in-place, never duplicate keys!)
+        kv_updates: Dict[str, bytes] = {}
+        kv_updates["general.file_type"] = pack_gguf_kv_u32("general.file_type", choose_output_file_type(resolved_fmts))
+        ait_types_present = sorted(t for t in present_types if t in AIT_MUL_FOR_TYPE)
+        if ait_types_present:
+            kv_updates["ait.format_version"] = pack_gguf_kv_u32("ait.format_version", AIT_FORMAT_VERSION)
+            for t in ait_types_present:
+                k_mul = f"ait.multiplier.{t}"
+                kv_updates[k_mul] = pack_gguf_kv_u32(k_mul, AIT_MUL_FOR_TYPE[t])
 
-            with open(shard_tmp, "wb") as fsh:
-                for row0 in range(0, M_total, chunk_rows):
-                    m_cur = min(chunk_rows, M_total - row0)
-                    np.ascontiguousarray(W[row0 : row0 + m_cur], dtype=np.float32).tofile(in_bin)
-                    cmd = [
-                        args.enc_bin,
-                        "--in", str(in_bin),
-                        "--out", str(out_bin),
-                        "--M", str(m_cur),
-                        "--K", str(K),
-                        "--fmt", V3_CLI_FMT[fmt],
-                        "--damp", str(args.damp),
-                        "--min-cos", str(fmt_min_cos),
-                    ] + base_extra
-                    proc = subprocess.run(cmd, capture_output=True, text=True, env=env)
-                    if proc.returncode != 0:
-                        print(proc.stdout, flush=True)
-                        print(proc.stderr, file=sys.stderr, flush=True)
-                        raise RuntimeError(
-                            f"ai4-v3-encode failed on {name} ({fmt}, chunk row0={row0} m={m_cur}/{M_total} K={K}) rc={proc.returncode}"
-                        )
-                    chunk_bytes = out_bin.read_bytes()
-                    fsh.write(chunk_bytes)
-                    h_sha.update(chunk_bytes)
-                    written_bytes += len(chunk_bytes)
-                    last_stdout = proc.stdout.strip()
-                fsh.flush()
-                os.fsync(fsh.fileno())
+        final_kv_blobs: List[bytes] = []
+        replaced_keys: Set[str] = set()
+        for k, raw_blob in src_hdr["kv_entries"]:
+            if k in kv_updates:
+                final_kv_blobs.append(kv_updates[k])
+                replaced_keys.add(k)
+            else:
+                final_kv_blobs.append(raw_blob)
+        for k in sorted(kv_updates):
+            if k not in replaced_keys:
+                final_kv_blobs.append(kv_updates[k])
 
-            assert written_bytes == exp_nb, f"Byte size mismatch on {name}: got {written_bytes}, expected {exp_nb}"
-            os.replace(shard_tmp, shard_bin)
-
-            meta_out = dict(expected_fp)
-            meta_out["sha256"] = h_sha.hexdigest()
-            meta_tmp = shards_dir / f"{safe_name}.meta.json.tmp"
-            meta_tmp.write_text(json.dumps(meta_out, indent=2) + "\n")
-            os.replace(meta_tmp, shard_meta)
-
-            encoded_shards[name] = (dst_tt, shard_bin, exp_nb)
-            n_encoded += 1
-            h_desc = f"{h_kind}:{Path(h_path).name}" if h_path else "UNWT"
-            chunk_note = f" ({n_chunks}x16-slab chunks)" if n_chunks > 1 else ""
-            print(
-                f"  [{len(encoded_shards)}/{len(resolved_fmts)}]{chunk_note} [{h_desc}] {last_stdout}",
-                flush=True,
-            )
-    finally:
-        shutil.rmtree(scratch_dir, ignore_errors=True)
-
-    # 3. Assemble 32-byte-aligned GGUF streamed from disk shards into .tmp
-    align = src_hdr["align"]
-    entries = []
-    cur_off = 0
-    present_types: Set[int] = set()
-    for name, dims, tt, src_off in src_hdr["tensors"]:
-        if name in encoded_shards:
-            ntt, shard_p, nb = encoded_shards[name]
-            src_kind = ("shard", shard_p)
-        elif name in norm_overrides:
-            ntt = tt
-            payload = norm_overrides[name]
-            nb = len(payload)
-            src_kind = ("mem", payload)
-        else:
-            ntt = tt
-            nb = tensor_nbytes_exact(lib, tt, dims)
-            src_kind = ("src", src_off)
-        present_types.add(ntt)
-        entries.append((name, dims, ntt, cur_off, nb, src_kind))
-        cur_off += (nb + align - 1) // align * align
-
-    # Build updated KV metadata (replace in-place, never duplicate keys!)
-    kv_updates: Dict[str, bytes] = {}
-    kv_updates["general.file_type"] = pack_gguf_kv_u32("general.file_type", choose_output_file_type(resolved_fmts))
-    ait_types_present = sorted(t for t in present_types if t in AIT_MUL_FOR_TYPE)
-    if ait_types_present:
-        kv_updates["ait.format_version"] = pack_gguf_kv_u32("ait.format_version", AIT_FORMAT_VERSION)
-        for t in ait_types_present:
-            k_mul = f"ait.multiplier.{t}"
-            kv_updates[k_mul] = pack_gguf_kv_u32(k_mul, AIT_MUL_FOR_TYPE[t])
-
-    final_kv_blobs: List[bytes] = []
-    replaced_keys: Set[str] = set()
-    for k, raw_blob in src_hdr["kv_entries"]:
-        if k in kv_updates:
-            final_kv_blobs.append(kv_updates[k])
-            replaced_keys.add(k)
-        else:
-            final_kv_blobs.append(raw_blob)
-    for k in sorted(kv_updates):
-        if k not in replaced_keys:
-            final_kv_blobs.append(kv_updates[k])
-
-    tmp_out = str(out_path) + ".tmp"
-    with open(args.bf16_gguf, "rb") as fsrc, open(tmp_out, "wb") as fdst:
-        fdst.write(b"GGUF" + struct.pack("<IQQ", 3, len(entries), len(final_kv_blobs)))
-        for blob in final_kv_blobs:
-            fdst.write(blob)
-        for name, dims, ntt, off, _, _ in entries:
-            nb_name = name.encode("utf-8")
-            fdst.write(struct.pack("<Q", len(nb_name)) + nb_name)
-            fdst.write(struct.pack("<I", len(dims)) + struct.pack(f"<{len(dims)}Q", *dims))
-            fdst.write(struct.pack("<IQ", ntt, off))
-        fdst.write(b"\0" * ((-fdst.tell()) % align))
-        for name, dims, ntt, off, nb, (kind, ref) in entries:
-            if kind == "mem":
-                fdst.write(ref)
-            elif kind == "shard":
-                rem = nb
-                with open(ref, "rb") as fsh:
+        tmp_out = str(out_path) + ".tmp"
+        with open(args.bf16_gguf, "rb") as fsrc, open(tmp_out, "wb") as fdst:
+            fdst.write(b"GGUF" + struct.pack("<IQQ", 3, len(entries), len(final_kv_blobs)))
+            for blob in final_kv_blobs:
+                fdst.write(blob)
+            for name, dims, ntt, off, _, _ in entries:
+                nb_name = name.encode("utf-8")
+                fdst.write(struct.pack("<Q", len(nb_name)) + nb_name)
+                fdst.write(struct.pack("<I", len(dims)) + struct.pack(f"<{len(dims)}Q", *dims))
+                fdst.write(struct.pack("<IQ", ntt, off))
+            fdst.write(b"\0" * ((-fdst.tell()) % align))
+            for name, dims, ntt, off, nb, (kind, ref) in entries:
+                if kind == "mem":
+                    fdst.write(ref)
+                elif kind == "shard":
+                    rem = nb
+                    with open(ref, "rb") as fsh:
+                        while rem > 0:
+                            chunk = fsh.read(min(rem, 16 * 1024 * 1024))
+                            assert chunk, f"Unexpected EOF reading shard {ref} for {name}"
+                            fdst.write(chunk)
+                            rem -= len(chunk)
+                else:
+                    fsrc.seek(src_hdr["data_start"] + ref)
+                    rem = nb
                     while rem > 0:
-                        chunk = fsh.read(min(rem, 16 * 1024 * 1024))
-                        assert chunk, f"Unexpected EOF reading shard {ref} for {name}"
+                        chunk = fsrc.read(min(rem, 16 * 1024 * 1024))
+                        assert chunk, f"Unexpected EOF copying {name}"
                         fdst.write(chunk)
                         rem -= len(chunk)
-            else:
-                fsrc.seek(src_hdr["data_start"] + ref)
-                rem = nb
-                while rem > 0:
-                    chunk = fsrc.read(min(rem, 16 * 1024 * 1024))
-                    assert chunk, f"Unexpected EOF copying {name}"
-                    fdst.write(chunk)
-                    rem -= len(chunk)
-            fdst.write(b"\0" * ((-nb) % align))
-        fdst.flush()
-        os.fsync(fdst.fileno())
+                fdst.write(b"\0" * ((-nb) % align))
+            fdst.flush()
+            os.fsync(fdst.fileno())
 
-    # 4. Mandatory post-assembly CPU dequantization verification ON .tmp BEFORE atomic os.replace!
-    verify_assembled_gguf_cpu(
-        tmp_out, src_hdr, lib, resolved_fmts, pis_by_tensor, tensor_to_norm,
-        args.min_cos, args.min_cos_override,
-    )
-    os.replace(tmp_out, out_path)
+        # 4. Mandatory 100% ALL-SLAB CPU dequantization verification ON .tmp BEFORE atomic os.replace!
+        verify_assembled_gguf_cpu(
+            tmp_out, src_hdr, lib, resolved_fmts, hess_used_by_tensor,
+            pis_by_tensor, tensor_to_norm, norm_pis_by_name,
+            args.min_cos, args.min_cos_override,
+            verify_workers=args.verify_workers,
+        )
+        os.replace(tmp_out, out_path)
+    finally:
+        try:
+            fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
+        finally:
+            lock_f.close()
 
     if args.clean_work:
-        shutil.rmtree(work_dir, ignore_errors=True)
+        safe_remove_owned_work_dir(owned_dir)
 
     print(
         f"[encode_v3_driver] SUCCESS: wrote verified GGUF -> {out_path} ({out_path.stat().st_size / 1e9:.3f} GB) "

@@ -42,6 +42,8 @@ faulthandler.enable()
 
 import numpy as np
 
+from hess_naming import collector_stem
+
 PILLARS_4 = ("knowledge", "coding", "agentic", "rag")
 
 
@@ -252,15 +254,33 @@ def save_hess_triu_f32(
     compute_theo: bool = True,
 ) -> dict:
     K = H_f64.shape[0]
+    if H_f64.ndim != 2 or H_f64.shape[1] != K:
+        raise ValueError(f"Expected square Hessian matrix, got shape {H_f64.shape} for {path_triu}")
     diag = np.diag(H_f64).astype(np.float64, copy=True)
-    if path_diag is not None:
-        diag.tofile(path_diag)
+    if not np.isfinite(diag).all():
+        raise ValueError(f"REFUSING to save Hessian {path_triu}: NaN/Inf detected on diagonal!")
 
-    # Row-streamed upper-triangle write: zero temp memory (avoids 4.8 GB H_sym + triu_indices at K=17408!)
-    with open(path_triu, "wb") as f:
-        for r in range(K):
-            row = 0.5 * (H_f64[r, r:] + H_f64[r:, r])
-            row.astype(np.float32).tofile(f)
+    # Row-streamed upper-triangle write with per-row finite check & atomic rename
+    tmp_triu = Path(str(path_triu) + ".tmp")
+    try:
+        with open(tmp_triu, "wb") as f:
+            for r in range(K):
+                row = 0.5 * (H_f64[r, r:] + H_f64[r:, r])
+                if not np.isfinite(row).all():
+                    raise ValueError(f"REFUSING to save Hessian {path_triu}: NaN/Inf detected at row {r}!")
+                row_f32 = row.astype(np.float32)
+                if not np.isfinite(row_f32).all():
+                    raise ValueError(f"REFUSING to save Hessian {path_triu}: FP32 overflow at row {r}!")
+                row_f32.tofile(f)
+        os.replace(tmp_triu, path_triu)
+    except Exception:
+        tmp_triu.unlink(missing_ok=True)
+        raise
+
+    if path_diag is not None:
+        tmp_diag = Path(str(path_diag) + ".tmp")
+        diag.tofile(tmp_diag)
+        os.replace(tmp_diag, path_diag)
 
     mean_d = float(np.mean(diag))
     theo_db = 0.0
@@ -756,10 +776,10 @@ def collect_qwen27b_hessians(args, halves: Dict[str, Dict[str, List[Tuple[np.nda
 
             log_parts = []
             for slot, tag_name, flag in [
-                ("attn_in", f"blk.{li}.attn_in", need_ai),
-                ("attn_out", f"blk.{li}.ssm_out" if is_gdn else f"blk.{li}.attn_output", need_ao),
-                ("ffn_in", f"blk.{li}.ffn_in", need_fi),
-                ("ffn_down", f"blk.{li}.ffn_down", need_fd),
+                ("attn_in",  collector_stem("qwen35", li, "attn_in"), need_ai),
+                ("attn_out", collector_stem("qwen35", li, "ssm_out" if is_gdn else "attn_output"), need_ao),
+                ("ffn_in",   collector_stem("qwen35", li, "ffn_in"), need_fi),
+                ("ffn_down", collector_stem("qwen35", li, "ffn_down"), need_fd),
             ]:
                 if not flag:
                     continue
@@ -890,7 +910,7 @@ def collect_inkling2_hessians(args, halves: Dict[str, Dict[str, List[Tuple[np.nd
 
         if ip in attn_in_layers:
             x_in = rms_norm(inputs[0], layer.attn.attn_norm) if layer.attn.shared_norm else rms_norm(inputs[0], layer.attn.q_input_norm)
-            add_gram(f"blk.{ip}.attn_in", key, x_in, mask_t)
+            add_gram(collector_stem("inkling2", ip, "attn_in"), key, x_in, mask_t)
 
         # Note: InklingAttentionBlock.forward_attn already tiles queries in q_blk=256 blocks
         # (O(T * q_blk) peak attention VRAM, fitting 16K-32K cleanly in <10 GB!)
@@ -900,7 +920,7 @@ def collect_inkling2_hessians(args, halves: Dict[str, Dict[str, List[Tuple[np.nd
 
             def _hooked_linear(inp_t, weight_t, bias_t=None):
                 if tuple(weight_t.shape) == wo_shape:
-                    add_gram(f"blk.{ip}.attn_output", key, inp_t, mask_t)
+                    add_gram(collector_stem("inkling2", ip, "attn_output"), key, inp_t, mask_t)
                 return orig_linear(inp_t, weight_t, bias_t)
 
             F.linear = _hooked_linear
@@ -938,7 +958,7 @@ def collect_inkling2_hessians(args, halves: Dict[str, Dict[str, List[Tuple[np.nd
             exp_route_counts[ip][key[1]] += torch.bincount(top_idx.reshape(-1), minlength=128).cpu().numpy()
 
         if ip in ffn_in_layers:
-            add_gram(f"blk.{ip}.ffn_gate_up_exps", key, h, mask_t)
+            add_gram(collector_stem("inkling2", ip, "ffn_in"), key, h, mask_t)
 
         if ip in ffn_down_layers:
             exps = layer.experts
@@ -976,7 +996,7 @@ def collect_inkling2_hessians(args, halves: Dict[str, Dict[str, List[Tuple[np.nd
                 gu_all = torch.cat(gu_parts, dim=0)
                 g, u = gu_all[:, 0::2], gu_all[:, 1::2]
                 act_all = (exps.situ_beta * torch.tanh(g / exps.situ_beta) * torch.sigmoid(g)) * (exps.situ_linear_beta * torch.tanh(u / exps.situ_linear_beta))
-                add_gram(f"blk.{ip}.ffn_down_exps", key, act_all, cmask)
+                add_gram(collector_stem("inkling2", ip, "ffn_down"), key, act_all, cmask)
                 y_parts, p0 = [], 0
                 for li_e, n_e in enumerate(lens):
                     if args.ink_per_expert:
@@ -1055,7 +1075,7 @@ def collect_inkling2_hessians(args, halves: Dict[str, Dict[str, List[Tuple[np.nd
     if args.ink_per_expert:
         tau = float(args.ink_expert_shrink)
         for li in sorted(ffn_down_layers):
-            H_layer = layer_H_pool.get(f"blk.{li}.ffn_down_exps")
+            H_layer = layer_H_pool.get(collector_stem("inkling2", li, "ffn_down"))
             if H_layer is None:
                 continue
             for ei in range(128):
@@ -1066,7 +1086,7 @@ def collect_inkling2_hessians(args, halves: Dict[str, Dict[str, List[Tuple[np.nd
                 else:
                     He = H_layer
                 H_shrunk = shrink_expert_hessian_eb(He, n_e, H_layer, tau=tau)
-                tag_e = f"blk.{li}.ffn_down_exps.e{ei:03d}"
+                tag_e = collector_stem("inkling2", li, "ffn_down", expert_idx=ei)
                 st_e = save_hess_triu_f32(H_shrunk, out_dir / f"{tag_e}.triu.f32", out_dir / f"{tag_e}.diag.f64")
                 st_e["n_routed_tokens"] = n_e
                 st_e["eb_shrink_weight_self"] = round(n_e / (n_e + tau), 4)
