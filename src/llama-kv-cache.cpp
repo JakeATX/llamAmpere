@@ -646,6 +646,7 @@ llama_kv_cache::llama_kv_cache(
 
     bool sj_kvarn_gqa_warned = false;
     std::map<int32_t, kv_layer> shared_mirrored_layers;
+    uint32_t n_sjkv_layers = 0, n_sjkv_split = 0; // LLAMA_TSPLIT_SJKV_HEADS: one descriptor serves every layer: all or none
     for (uint32_t il = 0; il < n_layer; il++) {
         if (!hparams.has_kv(il)) {
             LLAMA_LOG_DEBUG("%s: layer %3d: does not have KV cache\n", __func__, il);
@@ -1035,6 +1036,43 @@ llama_kv_cache::llama_kv_cache(
             }
         }
 
+        // LLAMA_TSPLIT_SJKV_HEADS (opt-in, -sm tensor): the model's split rule (llama-model.cpp sjkv_heads) splits this
+        // layer's attention and its cache_k/v by whole KV heads on axis 0; read the per-device head counts off that rule
+        uint32_t sjkv_hkv_local = 0;
+        if (sj_kvarn.enabled() && llama_tsplit_sjkv_heads_enabled() &&
+                ggml_backend_meta_device_n_devs(ggml_backend_buft_get_device(buft)) > 1) {
+            const size_t n_dev = ggml_backend_meta_device_n_devs(ggml_backend_buft_get_device(buft));
+            ggml_init_params pp = { ggml_tensor_overhead(), nullptr, true };
+            ggml_context_ptr pctx { ggml_init(pp) };
+            ggml_tensor * probe = ggml_new_tensor_3d(pctx.get(), layer_type_k, n_embd_k_gqa_eff, 1, n_stream);
+            ggml_format_name(probe, "cache_%sk_l%d", name_tag, il);
+            const ggml_backend_meta_split_state ss = llama_meta_device_get_split_state(probe,
+                    const_cast<llama_meta_device_get_split_state_userdata *>(&model.get_split_state_ud));
+            if (ss.axis == GGML_BACKEND_SPLIT_AXIS_0) {
+                const int64_t D = hparams.n_embd_head_k(il);
+                GGML_ASSERT(ss.n_segments == 1 && ss.nr[0] == 1);
+                for (size_t j = 0; j < n_dev; ++j) {
+                    if (ss.ne[j] % D != 0 || ss.ne[j] != ss.ne[0]) {
+                        throw std::runtime_error(format("LLAMA_TSPLIT_SJKV_HEADS: layer %u K/V split is not whole, equal KV heads per device", il));
+                    }
+                }
+                sjkv_hkv_local = (uint32_t) (ss.ne[0] / D);
+                const char * why = sj_kvarn.edge_layers > 0 ? "--sjkvarn-edge-layers" :
+                    sj_wush_host.count((int32_t) il) ? "--sjkvarn-transform (WUSH)" :
+                    llama_lsa_cfg().mode != llama_lsa_config::OFF ? "LSA (LLAMA_LSA_MODE)" :
+                    sj_kvarn.resident_cells ? "--kv-gpu-tokens" : nullptr;
+                if (why) {
+                    throw std::runtime_error(format("LLAMA_TSPLIT_SJKV_HEADS=1 does not support %s yet; unset it to run this attention replicated", why));
+                }
+                if (sj_kvarn_hkv_local != 0 && sj_kvarn_hkv_local != sjkv_hkv_local) {
+                    throw std::runtime_error("LLAMA_TSPLIT_SJKV_HEADS: head-split layers need the same KV heads per device");
+                }
+                sj_kvarn_hkv_local = sjkv_hkv_local;
+                n_sjkv_split++;
+            }
+        }
+        n_sjkv_layers += sj_kvarn.enabled() ? 1 : 0;
+
         // SJ-KVaRN: the K/V tensors hold only the unsealed rows (sink + ring); the body is a separate record pool
         uint32_t kv_rows = sj_kvarn.enabled() ? sj_kvarn.sink + sj_kvarn_cap : kv_size;
         if (sj_kvarn.enabled() && sj_kvarn.sink_type == GGML_TYPE_F16) {
@@ -1049,7 +1087,9 @@ llama_kv_cache::llama_kv_cache(
             // n_head_kv*196-byte tq6_0 rows gave 8 mod 16 -> misaligned global read, Xid 13).
             // Single-stream caches keep the release layout (state and identity unchanged).
             const size_t row_bytes = ggml_row_size(layer_type_k, n_embd_k_gqa_eff);
-            while (((size_t) kv_rows*row_bytes) % 256 != 0) {
+            // LLAMA_TSPLIT_SJKV_HEADS: each device's stream stride is kv_rows times its own (head-slice) row
+            const size_t row_bytes_dev = sjkv_hkv_local ? ggml_row_size(layer_type_k, (int64_t) sjkv_hkv_local*hparams.n_embd_head_k(il)) : row_bytes;
+            while (((size_t) kv_rows*row_bytes) % 256 != 0 || ((size_t) kv_rows*row_bytes_dev) % 256 != 0) {
                 kv_rows++;
             }
         }
@@ -1323,7 +1363,16 @@ llama_kv_cache::llama_kv_cache(
                     }
                 }
             }
-            body = ggml_new_tensor_1d(body_ctx, GGML_TYPE_I8, (int64_t) rb * hparams.n_head_kv(il) * sj_kvarn_n_groups);
+            if (sjkv_hkv_local) {
+                if (body_ctx != ctx) {
+                    throw std::runtime_error("LLAMA_TSPLIT_SJKV_HEADS=1 does not support a resident, paged or elastic SJ-KVaRN body yet");
+                }
+                // one row per group, (group, head) records along it: an axis-0 head split leaves every device a
+                // contiguous (group, local head) pool and keeps the host offsets (state, record table) in whole rows
+                body = ggml_new_tensor_2d(body_ctx, GGML_TYPE_I8, (int64_t) rb * hparams.n_head_kv(il), sj_kvarn_n_groups);
+            } else {
+                body = ggml_new_tensor_1d(body_ctx, GGML_TYPE_I8, (int64_t) rb * hparams.n_head_kv(il) * sj_kvarn_n_groups);
+            }
             if (!lsa_auto.empty() && lsa_auto.back().il == il && lsa_auto.back().body == nullptr) {
                 lsa_auto.back().body = body;
             }
@@ -1370,6 +1419,15 @@ llama_kv_cache::llama_kv_cache(
             turbo_innerq_scale_inv = ggml_new_tensor_1d(turbo_ctx, GGML_TYPE_F32, INNERQ_MAX_CHANNELS);
             ggml_format_name(turbo_innerq_scale_inv, "turbo_innerq_scale_inv");
         }
+    }
+
+    if (n_sjkv_split > 0) {
+        if (n_sjkv_split != n_sjkv_layers) {
+            throw std::runtime_error(format("LLAMA_TSPLIT_SJKV_HEADS: %u of %u SJ-KVaRN layers are head-split; the shared descriptor "
+                    "needs all or none", n_sjkv_split, n_sjkv_layers));
+        }
+        LLAMA_LOG_INFO("%s: LLAMA_TSPLIT_SJKV_HEADS: %u SJ-KVaRN layers split by KV heads, %u of %u KV heads per device\n",
+                __func__, n_sjkv_split, sj_kvarn_hkv_local, hparams.n_head_kv(layers[0].il));
     }
 
     // SJ-KVaRN fused write rotation (#139, GGML_SJKVARN_FUSED_ROT): the TQ6_0 ring/sink write applies the SJ-KVaRN
@@ -4386,7 +4444,7 @@ void llama_kv_cache::set_input_sj_kvarn_desc(ggml_tensor * dst, const llama_ubat
         d[GGML_SJKVARN_DESC_G]        = (int32_t) sj_kvarn.group;
         d[GGML_SJKVARN_DESC_D]        = (int32_t) hparams.n_embd_head_k(layers[0].il);
         d[GGML_SJKVARN_DESC_RECBYTES] = (int32_t) sj_kvarn_rec_bytes[tier];
-        d[GGML_SJKVARN_DESC_HKV]      = (int32_t) hparams.n_head_kv(layers[0].il);
+        d[GGML_SJKVARN_DESC_HKV]      = (int32_t) sj_kvarn_desc_hkv();
         d[GGML_SJKVARN_DESC_B_OLD]    = (int32_t) st.B_prev;
         d[GGML_SJKVARN_DESC_BODY_TYPE] = tier == 1 ? sj_kvarn.edge_body_type : sj_kvarn.body_type;
         d[GGML_SJKVARN_DESC_TYPE_K]   = (int32_t) layers[0].k->type;
@@ -4508,6 +4566,15 @@ int llama_kv_cache::get_sj_kvarn_layer_tier(int32_t il, uint32_t & bits_k, uint3
     bits_k = layer.sj_kvarn_bits_k;
     bits_v = layer.sj_kvarn_bits_v;
     return layer.sj_kvarn_tier;
+}
+
+size_t llama_kv_cache::sj_kvarn_sink_io_bytes(uint32_t n_sink, const ggml_tensor * t) const {
+    const size_t bytes = (size_t) n_sink*t->ne[0]*sizeof(ggml_fp16_t);
+    return sj_kvarn_hkv_local ? (bytes + t->nb[1] - 1)/t->nb[1]*t->nb[1] : bytes;
+}
+
+uint32_t llama_kv_cache::sj_kvarn_desc_hkv() const {
+    return sj_kvarn_hkv_local ? sj_kvarn_hkv_local : hparams.n_head_kv(layers[0].il);
 }
 
 ggml_tensor * llama_kv_cache::get_sj_kvarn_body(int32_t il) const {
@@ -4647,7 +4714,7 @@ bool llama_kv_cache::maintain_sj_kvarn_stream(llama_context * lctx, uint32_t str
         d[GGML_SJKVARN_DESC_N] = st.N;
         d[GGML_SJKVARN_DESC_G] = sj_kvarn.group;
         d[GGML_SJKVARN_DESC_D] = hparams.n_embd_head_k(layers[0].il);
-        d[GGML_SJKVARN_DESC_HKV] = hparams.n_head_kv(layers[0].il);
+        d[GGML_SJKVARN_DESC_HKV] = sj_kvarn_desc_hkv();
         d[GGML_SJKVARN_DESC_TYPE_K] = layers[0].k->type;
         d[GGML_SJKVARN_DESC_TYPE_V] = layers[0].v->type;
         bool success = true;
@@ -4872,7 +4939,7 @@ bool llama_kv_cache::b1_sj_seal(llama_context * lctx, int32_t il0, int32_t il1) 
             d[GGML_SJKVARN_DESC_N]         = v.N;
             d[GGML_SJKVARN_DESC_G]         = sj_kvarn.group;
             d[GGML_SJKVARN_DESC_D]         = hparams.n_embd_head_k(layers[0].il);
-            d[GGML_SJKVARN_DESC_HKV]       = hparams.n_head_kv(layers[0].il);
+            d[GGML_SJKVARN_DESC_HKV]       = sj_kvarn_desc_hkv();
             d[GGML_SJKVARN_DESC_TYPE_K]    = layers[0].k->type;
             d[GGML_SJKVARN_DESC_TYPE_V]    = layers[0].v->type;
             d[GGML_SJKVARN_DESC_RECBYTES]  = sj_kvarn_rec_bytes[tier];
@@ -7231,6 +7298,9 @@ void llama_kv_cache::state_write_sj_kvarn(llama_io_write_i & io, llama_seq_id se
     if (sj_kvarn_kunrot_on) { // INKKV candidate A: K rows in the un-rotated basis; absent = rotated (older states)
         lf.push_back({ "k_domain_unrotated", 1 });
     }
+    if (sj_kvarn_hkv_local) { // LLAMA_TSPLIT_SJKV_HEADS: F16 sink rows are stored per device (head slice per row)
+        lf.push_back({ "tsplit_sjkv_heads_local", (int64_t) sj_kvarn_hkv_local });
+    }
     const auto cfg = sj_kvarn_state_cfg(sj_kvarn, layers[0].k->type, layers[0].v->type, sj_kvarn_fused_rot_on,
             sj_kvarn_rec_bytes, sj_kvarn_n_layers_edge, lf);
     const uint32_t n_cfg = cfg.size();
@@ -7262,8 +7332,9 @@ void llama_kv_cache::state_write_sj_kvarn(llama_io_write_i & io, llama_seq_id se
         io.write_tensor(tv, ov, (size_t) n_sink*rv);
         if (sj_kvarn.sink_type == GGML_TYPE_F16) {
             // appended fp16 sink storage: position p at (S + cap)*row + p*n_embd*2 (see the sj_kvarn attention)
-            io.write_tensor(tk, ok + (size_t) (S + sj_kvarn_cap)*rk, (size_t) n_sink*tk->ne[0]*sizeof(ggml_fp16_t));
-            io.write_tensor(tv, ov + (size_t) (S + sj_kvarn_cap)*rv, (size_t) n_sink*tv->ne[0]*sizeof(ggml_fp16_t));
+            // LLAMA_TSPLIT_SJKV_HEADS: every device packs its own heads' sinks, so whole rows move
+            io.write_tensor(tk, ok + (size_t) (S + sj_kvarn_cap)*rk, sj_kvarn_sink_io_bytes(n_sink, tk));
+            io.write_tensor(tv, ov + (size_t) (S + sj_kvarn_cap)*rv, sj_kvarn_sink_io_bytes(n_sink, tv));
         }
         for (int is_v = 0; is_v < 2; ++is_v) {
             ggml_tensor * t = is_v ? tv : tk;
@@ -7395,6 +7466,9 @@ uint32_t llama_kv_cache::state_read_sj_kvarn(llama_io_read_i & io, llama_seq_id 
     if (sj_kvarn_kunrot_on) { // INKKV candidate A: K rows in the un-rotated basis; absent = rotated (older states)
         lf.push_back({ "k_domain_unrotated", 1 });
     }
+    if (sj_kvarn_hkv_local) { // LLAMA_TSPLIT_SJKV_HEADS: F16 sink rows are stored per device (head slice per row)
+        lf.push_back({ "tsplit_sjkv_heads_local", (int64_t) sj_kvarn_hkv_local });
+    }
     const auto cfg = sj_kvarn_state_cfg(sj_kvarn, layers[0].k->type, layers[0].v->type, sj_kvarn_fused_rot_on,
             sj_kvarn_rec_bytes, sj_kvarn_n_layers_edge, lf);
 
@@ -7507,8 +7581,8 @@ uint32_t llama_kv_cache::state_read_sj_kvarn(llama_io_read_i & io, llama_seq_id 
             io.read_tensor(tk, ok, (size_t) n_sink*rk);
             io.read_tensor(tv, ov, (size_t) n_sink*rv);
             if (sj_kvarn.sink_type == GGML_TYPE_F16) {
-                io.read_tensor(tk, ok + (size_t) (S + sj_kvarn_cap)*rk, (size_t) n_sink*tk->ne[0]*sizeof(ggml_fp16_t));
-                io.read_tensor(tv, ov + (size_t) (S + sj_kvarn_cap)*rv, (size_t) n_sink*tv->ne[0]*sizeof(ggml_fp16_t));
+                io.read_tensor(tk, ok + (size_t) (S + sj_kvarn_cap)*rk, sj_kvarn_sink_io_bytes(n_sink, tk));
+                io.read_tensor(tv, ov + (size_t) (S + sj_kvarn_cap)*rv, sj_kvarn_sink_io_bytes(n_sink, tv));
             }
             for (int is_v = 0; is_v < 2; ++is_v) {
                 ggml_tensor * t = is_v ? tv : tk;
@@ -9405,6 +9479,9 @@ void llama_kv_cache::tree1seq_compact_rows(
             g.base_offs.push_back(0);
             g.row_bytes.push_back(x->nb[1]);
             if (move_f16_sink) {
+                if (sj_kvarn_hkv_local) {
+                    GGML_ABORT("LLAMA_TSPLIT_SJKV_HEADS=1: tree commit inside the F16 sink is not supported (per-device sink rows)");
+                }
                 // when cell0 + n_cols <= sink, sj_kvarn_ring_row(cell) == cell for both staging and F16 sink
                 g.tensors.push_back(x);
                 g.base_offs.push_back((size_t) (sj_kvarn.sink + sj_kvarn_cap) * x->nb[1]);

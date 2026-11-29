@@ -657,6 +657,11 @@ private:
     uint32_t sj_kvarn_n_groups_seal = 0; // static per-ubatch seal launch size
     bool     sj_kvarn_fused_rot_on  = false; // #139, see sj_kvarn_fused_rot()
     bool     sj_kvarn_kunrot_on     = false; // INKKV candidate A, see sj_kvarn_kunrot()
+    // LLAMA_TSPLIT_SJKV_HEADS (-sm tensor): KV heads per device when the attention layers and their ring/body are split by
+    // heads (0 = not split); the descriptor then carries this count, records are (group, local head) on each device
+    uint32_t sj_kvarn_hkv_local     = 0;
+    uint32_t sj_kvarn_desc_hkv() const;
+    size_t   sj_kvarn_sink_io_bytes(uint32_t n_sink, const ggml_tensor * t) const; // F16 sink state bytes (whole rows when head-split)
     void sj_wush_upload(); // (re)upload sj_wush_host into the transform tensors
     std::map<int32_t, sj_wush_layer> sj_wush;  // EXPERIMENTAL WUSH-KV, see get_sj_wush()
     std::map<int32_t, std::vector<float>> sj_wush_host; // file contents per layer (AQ|AK|AV|AO), uploaded after the buffer clear
