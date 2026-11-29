@@ -5196,6 +5196,9 @@ ggml_tensor * llm_graph_context::build_attn_mha(
 
         // SJ-KVaRN: attach the sealed record pool + region descriptor; Q/K/V are Hadamard-rotated, so un-rotate the output
         const bool is_sj_kvarn_attn = sj_kvarn_pending.body != nullptr;
+        // SJSWAPLAIN: kept past the clear below so the TurboQuant inverse further down skips this node (with tq6_0
+        // staging V is a tq6_0 view in the SJ 256-pt basis; the output is un-rotated exactly once, right here)
+        const bool sj_swa_plain_attn = !is_sj_kvarn_attn && sj_kvarn_pending.swa_plain;
         if (is_sj_kvarn_attn) {
             // the attended position count: the mask width, or n_kv for the packed mask (op_params[0] of the input;
             // a row view's op_params hold its offset, so read the source tensor's)
@@ -5242,7 +5245,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                 if (!ggml_is_contiguous(cur)) { cur = ggml_cont(ctx0, cur); }
                 cur = ggml_turbo_wht(ctx0, cur, 1, group, nullptr);
             }
-        } else if (sj_kvarn_pending.swa_plain) {
+        } else if (sj_swa_plain_attn) {
             // SJSWAPLAIN: a plain FA node over rotated q8_0 rows; V is rotated, so un-rotate the output
             sj_kvarn_pending = {};
             if (!ggml_is_contiguous(cur)) { cur = ggml_cont(ctx0, cur); }
@@ -5282,7 +5285,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         // TurboQuant: inverse WHT on FA output when V values are WHT-rotated.
         // For MLA, V is a view of K with different ne[0] (e.g. V=512, K=576).
         // Group size must come from K (which determines the WHT rotation), not V.
-        if (!is_sj_kvarn_attn && (v->type == GGML_TYPE_TURBO3_0 || v->type == GGML_TYPE_TURBO4_0 || v->type == GGML_TYPE_TURBO2_0 || v->type == GGML_TYPE_TQ6_0 || v->type == GGML_TYPE_TQ5_0)) {
+        if (!is_sj_kvarn_attn && !sj_swa_plain_attn && (v->type == GGML_TYPE_TURBO3_0 || v->type == GGML_TYPE_TURBO4_0 || v->type == GGML_TYPE_TURBO2_0 || v->type == GGML_TYPE_TQ6_0 || v->type == GGML_TYPE_TQ5_0)) {
             const bool k_is_turbo = (k->type == GGML_TYPE_TURBO3_0 || k->type == GGML_TYPE_TURBO4_0 || k->type == GGML_TYPE_TURBO2_0 || k->type == GGML_TYPE_TQ6_0 || k->type == GGML_TYPE_TQ5_0);
             const ggml_tensor * group_src = k_is_turbo ? k : v;
             const int turbo_group = (group_src->ne[0] % 128 == 0) ? 128 : 64;
@@ -8866,7 +8869,7 @@ ggml_tensor * llm_graph_context::build_attn(
             v = llm_sj_swa_plain_rows(ctx0, v, n_kv);
             sj_kvarn_pending = {};
             sj_kvarn_pending.swa_plain = true;
-            if (mctx_cur->sj_swa_plain_first_use()) {
+            if (mctx_cur->sj_swa_plain_first_use(0)) {
                 LLAMA_LOG_INFO("%s: SJSWAPLAIN engaged: SJ-KVaRN sliding-window layers attend as plain FA nodes "
                         "(Q rotated, output un-rotated, n_kv %lld of %lld slots now; LLAMA_SJ_SWA_PLAIN=0 to disable)\n",
                         __func__, (long long) n_kv, (long long) n_slots);
@@ -9442,10 +9445,16 @@ static ggml_tensor * build_attn_iswa_impl(
         ggml_tensor * v_sj = mctx_cur->get_v(ctx0, il);
         if (swa_plain) {
             GGML_ASSERT(k_sj->ne[3] == 1);
+            const int64_t n_slots = k_sj->ne[2];
             k_sj = llm_sj_swa_plain_rows(ctx0, k_sj, kq_mask->ne[0]);
             v_sj = llm_sj_swa_plain_rows(ctx0, v_sj, kq_mask->ne[0]);
             gctx.sj_kvarn_pending = {};
             gctx.sj_kvarn_pending.swa_plain = true;
+            if (sj_src->sj_swa_plain_first_use(1)) {
+                LLAMA_LOG_INFO("%s: SJSWAPLAIN engaged (drafter): the SJMTP drafter's sliding-window half reads the main "
+                        "SJ-KVaRN SWA rows as plain FA nodes (n_kv %lld of %lld slots now; LLAMA_SJ_SWA_PLAIN=0 to disable)\n",
+                        __func__, (long long) kq_mask->ne[0], (long long) n_slots);
+            }
         }
         ggml_tensor * cur = gctx.build_attn_mha(q_cur, k_sj, v_sj,
                 nullptr, kq_mask, nullptr, sinks, nullptr, 0, kq_scale, il);

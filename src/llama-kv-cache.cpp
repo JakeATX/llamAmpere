@@ -8780,8 +8780,8 @@ bool llama_kv_cache_context::is_sj_kvarn_swa() const {
     return kv->is_sj_kvarn_swa();
 }
 
-bool llama_kv_cache_context::sj_swa_plain_first_use() const {
-    return kv->sj_swa_plain_first_use();
+bool llama_kv_cache_context::sj_swa_plain_first_use(int which) const {
+    return kv->sj_swa_plain_first_use(which);
 }
 
 const llama_kv_cache * llama_kv_cache_context::get_sj_src() const {
