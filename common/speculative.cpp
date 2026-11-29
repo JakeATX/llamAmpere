@@ -6327,22 +6327,29 @@ common_speculative_init_result::common_speculative_init_result(
         // Other 'auto:N' values are not forwarded, so init_draft_vocab never logs a shortlist that does not exist.
         const std::string & vmap = params.speculative.draft.vocab_map;
         const bool is_auto = vmap == "auto" || vmap.rfind("auto:", 0) == 0;
+        const bool explicit_ink32k = vmap == "auto:ink32k";
         // an operator's LLAMA_DSPARK_VOCAB_MAP file (read by the context when no map is passed) keeps its precedence
         const char * env_map = getenv("LLAMA_DSPARK_VOCAB_MAP");
-        const bool ink_auto = common_speculative_dspark_vocab_auto() && (env_map == nullptr || env_map[0] == '\0') &&
+        const bool has_env_map = env_map != nullptr && env_map[0] != '\0';
+        const bool ink_auto = common_speculative_dspark_vocab_auto() && !has_env_map &&
                 !(params.speculative.user_set & (COMMON_PARAMS_SPECULATIVE_USER_DRAFT_VOCAB_MAP | COMMON_PARAMS_SPECULATIVE_USER_DRAFT_VOCAB_HOT)) &&
                 vmap == "auto" && params.speculative.draft.vocab_hot == 0;
         if (ink_auto) {
             cparams.draft_vocab_map = "auto:ink32k";
             cparams.draft_vocab_hot = 0; // the built-in list brings its own hot tail
             LOG_INF("%s: DSpark draft context: draft vocabulary shortlist 'auto:ink32k' (LLAMA_DSPARK_VOCAB_AUTO=0 turns it off)\n", __func__);
-        } else if (!vmap.empty() && vmap != "none" && !is_auto) {
+        } else if (vmap == "none") {
+            // pass "none" through so llama_context does not fall back to LLAMA_DSPARK_VOCAB_MAP
+            cparams.draft_vocab_map = "none";
+        } else if (!vmap.empty() && (!is_auto || explicit_ink32k)) {
             cparams.draft_vocab_map = vmap.c_str();
             cparams.draft_vocab_hot = params.speculative.draft.vocab_hot;
             LOG_INF("%s: DSpark draft context uses the draft-only vocabulary shortlist '%s'\n", __func__, cparams.draft_vocab_map);
             if (cparams.draft_vocab_hot > 0) {
                 LOG_INF("%s: the last %d entries of the shortlist are adaptive hot slots\n", __func__, cparams.draft_vocab_hot);
             }
+        } else if (has_env_map) {
+            cparams.draft_vocab_hot = params.speculative.draft.vocab_hot;
         }
     } else if (has_draft && (params.speculative.draft.dflash || std::find(params.speculative.types.begin(), params.speculative.types.end(),
                     COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) != params.speculative.types.end()) &&

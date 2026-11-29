@@ -2478,6 +2478,8 @@ struct server_slot {
         llama_state_seq_flush(ctx_tgt); // [CKPTASYNC] checkpoint bytes must land before cloning
         other.prompt = prompt.clone();
         other.bump_prompt_state();
+        other.draft_vocab_bypass = draft_vocab_bypass;
+        other.draft_vocab_recent.clear();
         other.init_sampler();
     }
 };
