@@ -52,11 +52,18 @@ static __device__ __forceinline__ void lgtc_mma_bf16(float (&c)[4],
 }
 
 static __device__ __forceinline__ void lgtc_f2_hilo(const float2 v, uint32_t & hi, uint32_t & lo) {
+#ifdef AMPERE_MMA_AVAILABLE
     const __nv_bfloat162 bh = __float22bfloat162_rn(v);
     const float2 fh = __bfloat1622float2(bh);
     const __nv_bfloat162 bl = __floats2bfloat162_rn(v.x - fh.x, v.y - fh.y);
     hi = *reinterpret_cast<const uint32_t *>(&bh);
     lo = *reinterpret_cast<const uint32_t *>(&bl);
+#else
+    GGML_UNUSED_VARS(v);
+    hi = 0u;
+    lo = 0u;
+    NO_DEVICE_CODE;
+#endif
 }
 
 // Grid: (R / 16, 2 * LGTC_CHUNKS / DWARPS, G), Block: 32 * DWARPS.
@@ -288,7 +295,9 @@ static bool lgtc_launch_common(ggml_backend_cuda_context & ctx, ggml_tensor * co
     lgtc_args a{};
     for (int k = 0; k < G; ++k) {
         const ggml_tensor * d = gates[k];
-        if (d->src[0]->ne[0] != n || d->src[0]->ne[1] != T || d->src[2]->ne[1] != R ||
+        if (d->op != GGML_OP_LOOP_GATE || d->type != GGML_TYPE_F32 || !ggml_is_contiguous(d) ||
+                d->src[0]->type != GGML_TYPE_F32 || d->src[1]->type != GGML_TYPE_F32 ||
+                d->src[0]->ne[0] != n || d->src[0]->ne[1] != T || d->src[2]->ne[1] != R ||
                 d->src[2]->type != GGML_TYPE_BF16 || d->src[3]->type != GGML_TYPE_BF16 || d->src[4]->type != GGML_TYPE_BF16) {
             return false;
         }
@@ -326,8 +335,13 @@ static bool lgtc_launch_common(ggml_backend_cuda_context & ctx, ggml_tensor * co
         GGML_LOG_INFO("ENGAGED GGML_CUDA_INK_LG_TC: k_ink_lg_tc first launch T=%d G=%d n=%d R=%d\n",
             T, G, n, R);
     }
-    k_ink_lg_tc_down<4><<<dim3(R / 16, 2 * LGTC_CHUNKS / 4, G), 4 * WARP_SIZE, 0, stream>>>(a, part.get(), n, R, T);
-    k_ink_lg_tc_apply<4><<<dim3((n + 63) / 64, G, 1), 4 * WARP_SIZE, 0, stream>>>(a, part.get(), n, R, T);
+    if (G == 1) {
+        k_ink_lg_tc_down<2><<<dim3(R / 16, 2 * LGTC_CHUNKS / 2, 1), 2 * WARP_SIZE, 0, stream>>>(a, part.get(), n, R, T);
+        k_ink_lg_tc_apply<2><<<dim3((n + 31) / 32, 1, 1), 2 * WARP_SIZE, 0, stream>>>(a, part.get(), n, R, T);
+    } else {
+        k_ink_lg_tc_down<4><<<dim3(R / 16, 2 * LGTC_CHUNKS / 4, G), 4 * WARP_SIZE, 0, stream>>>(a, part.get(), n, R, T);
+        k_ink_lg_tc_apply<4><<<dim3((n + 63) / 64, G, 1), 4 * WARP_SIZE, 0, stream>>>(a, part.get(), n, R, T);
+    }
     CUDA_CHECK(cudaGetLastError());
     return true;
 }
