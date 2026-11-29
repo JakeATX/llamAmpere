@@ -1339,7 +1339,7 @@ static void i8qk_launch_attn(const ggml_tensor * dst, const char * Qp, const int
 }
 
 #include "fattn-i8qk-pp.cuh" // [#210] GGML_CUDA_FA_I8QK_PP (default on, =0 off)
-#include "fattn-i8qk-i8v.cuh" // [I8V] opt-in variants (GGML_CUDA_FA_I8QK_VDEC)
+#include "fattn-i8qk-i8v.cuh" // [I8V] opt-in variants (GGML_CUDA_FA_I8QK_VDEC, GGML_CUDA_FA_I8QK_PV8)
 
 template <int D>
 static void ggml_cuda_flash_attn_ext_i8qk_impl(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const int first,
@@ -1477,6 +1477,27 @@ static void ggml_cuda_flash_attn_ext_i8qk_impl(ggml_backend_cuda_context & ctx, 
         v_nb2 = V->nb[2];
     }
 
+    // [#211] 4b. PV8 (opt-in): smoothed int8 V, transposed per KV tile, from the f16 V above (pool VRAM, flag on only)
+    const bool pv8 = i8qk_pv8_applies(ns, md.q2l, kbf);
+    ggml_cuda_pool_alloc<float>  vmean_part(pool);
+    ggml_cuda_pool_alloc<float>  vmean(pool);
+    ggml_cuda_pool_alloc<float>  vsc(pool);
+    ggml_cuda_pool_alloc<int8_t> vq(pool);
+    if (pv8) {
+        vmean_part.alloc((size_t) nchunks*heads*D);
+        vmean.alloc((size_t) heads*D);
+        vsc.alloc((size_t) heads*n_ktiles*2*I8QK_BN);
+        vq.alloc((size_t) heads*n_kv_pad*D);
+        const int64_t s_tok  = v_nb1/(int64_t) sizeof(half);
+        const int64_t s_head = v_nb2/(int64_t) sizeof(half);
+        i8qk_k_mean_partial<D><<<dim3(nchunks, heads), D/2, 0, stream>>>((const half *) Vp, s_tok, s_head, n_kv, chunk,
+                                                                         vmean_part.ptr);
+        i8qk_k_mean_final<D><<<heads, D, 0, stream>>>(vmean_part.ptr, nchunks, n_kv, vmean.ptr);
+        i8qk_v_quant<D><<<dim3(n_ktiles, heads), i8qk_nthreads, 0, stream>>>((const half *) Vp, s_tok, s_head, vmean.ptr,
+                                                                             n_kv, n_ktiles, vq.ptr, vsc.ptr);
+        CUDA_CHECK(cudaGetLastError());
+    }
+
     // 5. mask classes per (mask plane, query tile, KV tile); more than one mask plane (GGML_CUDA_FA_I8QK_EXT=1) or a
     // partial last KV tile bypasses the FLAGCACHE (its key holds neither)
     const size_t n_flags = (size_t) mask_ne2*n_qtiles*n_ktiles;
@@ -1557,14 +1578,22 @@ static void ggml_cuda_flash_attn_ext_i8qk_impl(ggml_backend_cuda_context & ctx, 
     // [#210] ping-pong kernel (default on, GGML_CUDA_FA_I8QK_PP=0 off); false = out of its scope or not built in
 #define I8QK_PP(PV16, NS) i8qk_pp_try_launch<D, PV16, NS>(dst, Qp, Kq, ksc.ptr, Vp, v_nb1, v_nb2, flags_ptr, n_qtiles, \
         n_ktiles, dstp, sinksp, lsep, lse_s_q, head0, heads, gqa, n_q, n_kv, n_kv_pad, scale_log2, kmean_attn, stream)
+    if (pv8) { // [#211] opt-in, in place of the PP / v2 kernels for this op (f32 O)
+        i8qk_i8v_launch<D, false, false, true>(dst, Qp, Kq, ksc.ptr, (const char *) vq.ptr, v_nb1, v_nb2, flags_ptr,
+            n_qtiles, n_ktiles, dstp, sinksp, lsep, lse_s_q, head0, heads, gqa, n_q, n_kv, n_kv_pad, scale_log2,
+            kmean_attn, vsc.ptr, vmean.ptr, stream);
+        return;
+    }
     if constexpr (D % (2*QK_TURBO4) == 0) {
         if (vdec) { // [#208] opt-in, in place of the PP / v2 kernels for this op
             if (md.pv16) {
-                i8qk_i8v_launch<D, true,  true>(dst, Qp, Kq, ksc.ptr, Vp, v_nb1, v_nb2, flags_ptr, n_qtiles, n_ktiles, dstp,
-                    sinksp, lsep, lse_s_q, head0, heads, gqa, n_q, n_kv, n_kv_pad, scale_log2, kmean_attn, stream);
+                i8qk_i8v_launch<D, true,  true, false>(dst, Qp, Kq, ksc.ptr, Vp, v_nb1, v_nb2, flags_ptr, n_qtiles, n_ktiles,
+                    dstp, sinksp, lsep, lse_s_q, head0, heads, gqa, n_q, n_kv, n_kv_pad, scale_log2, kmean_attn,
+                    nullptr, nullptr, stream);
             } else {
-                i8qk_i8v_launch<D, false, true>(dst, Qp, Kq, ksc.ptr, Vp, v_nb1, v_nb2, flags_ptr, n_qtiles, n_ktiles, dstp,
-                    sinksp, lsep, lse_s_q, head0, heads, gqa, n_q, n_kv, n_kv_pad, scale_log2, kmean_attn, stream);
+                i8qk_i8v_launch<D, false, true, false>(dst, Qp, Kq, ksc.ptr, Vp, v_nb1, v_nb2, flags_ptr, n_qtiles, n_ktiles,
+                    dstp, sinksp, lsep, lse_s_q, head0, heads, gqa, n_q, n_kv, n_kv_pad, scale_log2, kmean_attn,
+                    nullptr, nullptr, stream);
             }
             return;
         }
