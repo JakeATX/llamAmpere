@@ -25508,6 +25508,19 @@ static void add_ubstep_cases(std::vector<std::unique_ptr<test_case>> & tc) {
 static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     std::vector<std::unique_ptr<test_case>> test_cases;
 
+    // [SJPF512] GGML_TEST_SJPF512=1 limits the eval list to D 512 SJ-KVaRN 4/4 prefill cases (Gemma 4 global shape, GQA 8);
+    // run with LLAMA_SJ_PF512 unset (mma_sj_kvarn<512>) and =1 (expand once + plain f16 route), and GGML_SJ_PF512_MIB=1
+    // (one KV head per group: grouped output + scatter)
+    if (getenv("GGML_TEST_SJPF512") != nullptr) {
+        for (int64_t n_q : {128, 384}) {
+            test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(n_q, 32, 4, 6, 640, false, false, GGML_TYPE_Q8_0, 128, false,
+                GGML_TYPE_F32, 4, 4, 0, 0, 0, 0, 0, 128, 512));
+            test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(n_q, 32, 4, 6, 640, false, false, GGML_TYPE_TQ6_0, 128, true,
+                GGML_TYPE_F32, 4, 4, 0, 0, 0, 0, 0, 128, 512));
+        }
+        return test_cases;
+    }
+
     // fork AIPFAST-PLE: GGML_TEST_GET_ROWS_SORT_CASES=1 limits the eval list to the sorted row-gather fixture
     // (run with GGML_CPU_GET_ROWS_SORT unset and =1, GGML_TEST_GET_ROWS_SORT_DUMP=<dir>, then compare the dumps).
     if (getenv("GGML_TEST_GET_ROWS_SORT_CASES")) {
@@ -32123,7 +32136,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
             test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(4096, 32, 4, 224, 4096, false, false, GGML_TYPE_Q8_0, 128, false,
                 GGML_TYPE_F32, 4, 4, 0, 0, 0, 0, 0, 128, d));
             for (ggml_type t : {GGML_TYPE_Q8_0, GGML_TYPE_F16}) {
-                test_cases.emplace_back(new test_flash_attn_ext(d, d, 4, {8, 1}, 32896, 4096, true, false, 0.0f, 0.0f, GGML_PREC_F32, t, t));
+                test_cases.emplace_back(new test_flash_attn_ext(d, d, 4, {8, 1}, 32768, 4096, true, false, 0.0f, 0.0f, GGML_PREC_F32, t, t));
             }
         }
         return test_cases;
