@@ -1579,7 +1579,7 @@ static void test(void) {
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), ngram_rs_params, LLAMA_EXAMPLE_SPECULATIVE));
     assert(ngram_rs_params.speculative.need_n_rs_seq() == 7);
     assert(!ngram_rs_params.speculative.ngram_cache.adaptive);
-    argv = {"binary_name", "--spec-type", "ngram-cache", "--spec-ngram-cache-adaptive",
+    argv = {"binary_name", "-m", "model_file.gguf", "--spec-type", "ngram-cache", "--spec-ngram-cache-adaptive",
             "--spec-ngram-cache-n-max", "7", "--spec-ngram-cache-n-min-adaptive", "4"};
     common_params ngram_depth_params;
     assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), ngram_depth_params, LLAMA_EXAMPLE_SPECULATIVE));
@@ -1587,7 +1587,7 @@ static void test(void) {
     assert(ngram_depth_params.speculative.ngram_cache.n_min_adaptive == 4);
     assert(ngram_depth_params.speculative.need_n_rs_seq() == 7);
     for (const char * floor : {"0", "1025"}) {
-        argv = {"binary_name", "--spec-ngram-cache-n-min-adaptive", floor};
+        argv = {"binary_name", "-m", "model_file.gguf", "--spec-ngram-cache-n-min-adaptive", floor};
         common_params invalid_ngram_depth;
         assert(!common_params_parse(argv.size(), list_str_to_char(argv).data(), invalid_ngram_depth, LLAMA_EXAMPLE_SPECULATIVE));
     }
