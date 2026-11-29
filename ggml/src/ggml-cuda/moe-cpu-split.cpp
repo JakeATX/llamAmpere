@@ -1111,18 +1111,30 @@ static void moe_cs_no_power_throttling() {
 #endif
 }
 
-// First logical CPU of each physical core, in core order (Linux sysfs); empty when unknown.
-std::vector<int> core_leaders() {
+#if defined(__linux__)
+bool cpu_phys_core(int c, int * pkg, int * core) {
+    *pkg = 0; *core = -1;
+    const std::string base = "/sys/devices/system/cpu/cpu" + std::to_string(c) + "/topology/";
+    if (FILE * f = fopen((base + "core_id").c_str(), "r")) { if (fscanf(f, "%d", core) != 1) { *core = -1; } fclose(f); }
+    if (FILE * f = fopen((base + "physical_package_id").c_str(), "r")) { if (fscanf(f, "%d", pkg) != 1) { *pkg = 0; } fclose(f); }
+    return *core >= 0;
+}
+#endif
+
+// First (allowed, when given) logical CPU of each physical core, in core order (Linux sysfs); empty when unknown.
+std::vector<int> core_leaders(
+#if defined(__linux__)
+        const cpu_set_t * allowed = nullptr
+#endif
+        ) {
     std::vector<int> out;
 #if defined(__linux__)
     std::set<std::pair<int, int>> seen;
     const int n = (int) std::thread::hardware_concurrency();
     for (int c = 0; c < n; ++c) {
+        if (allowed && (c >= CPU_SETSIZE || !CPU_ISSET(c, allowed))) { continue; }
         int pkg = 0, core = -1;
-        const std::string base = "/sys/devices/system/cpu/cpu" + std::to_string(c) + "/topology/";
-        if (FILE * f = fopen((base + "core_id").c_str(), "r")) { if (fscanf(f, "%d", &core) != 1) { core = -1; } fclose(f); }
-        if (FILE * f = fopen((base + "physical_package_id").c_str(), "r")) { if (fscanf(f, "%d", &pkg) != 1) { pkg = 0; } fclose(f); }
-        if (core < 0) { return {}; }
+        if (!cpu_phys_core(c, &pkg, &core)) { return {}; }
         if (seen.insert({pkg, core}).second) { out.push_back(c); }
     }
 #elif defined(_WIN32)
@@ -1391,9 +1403,7 @@ bool moe_cs_start(moe_cs_job * job, const float * x, size_t x_stride, float * ou
     const std::vector<int> leaders_all = cores;   // before ALLOWED_ONLY: the core-0 / EXPERT_PIN skips name these cores
 #if defined(__linux__)
     if (allowed_only && have_allowed) {
-        cores.erase(std::remove_if(cores.begin(), cores.end(), [&](int c) {
-            return c < 0 || c >= CPU_SETSIZE || !CPU_ISSET(c, &card_allowed);
-        }), cores.end());
+        cores = core_leaders(&card_allowed);
         fprintf(stderr, "[moe-cpu-split] ALLOWED_ONLY ENGAGED: %zu allowed physical cores\n", cores.size());
     }
 #endif
@@ -1403,9 +1413,20 @@ bool moe_cs_start(moe_cs_job * job, const float * x, size_t x_stride, float * ou
         // The cooperative host occupies the reserved core instead of competing with a pool worker.
         if (s.host_help) { s.host_cpu = cores[0]; pin_thread(s.host_cpu); }
         std::vector<char> skip(cores.size(), 0);
-        // skip by core identity (machine leader k), not list position: equal unless ALLOWED_ONLY dropped cores
+        // skip by physical core identity (machine leader k), not list position: equal unless ALLOWED_ONLY dropped cores
         auto skip_leader = [&](size_t k) {
-            for (size_t i = 0; k < leaders_all.size() && i < cores.size(); ++i) { if (cores[i] == leaders_all[k]) { skip[i] = 1; } }
+            if (k >= leaders_all.size()) { return; }
+#if defined(__linux__)
+            int pk = 0, ck = -1;
+            const bool have_k = allowed_only && cpu_phys_core(leaders_all[k], &pk, &ck);
+#endif
+            for (size_t i = 0; i < cores.size(); ++i) {
+                if (cores[i] == leaders_all[k]) { skip[i] = 1; continue; }
+#if defined(__linux__)
+                int pi = 0, ci = -1;
+                if (have_k && cpu_phys_core(cores[i], &pi, &ci) && pi == pk && ci == ck) { skip[i] = 1; }
+#endif
+            }
         };
         if (!max_threads) { skip_leader(0); }
         // GGML_MOE_CPU_SPLIT_CORE0=0 keeps the pool off core 0 even with MAX_THREADS: the card queue fences every

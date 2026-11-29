@@ -17,6 +17,9 @@
 #include <float.h>
 #include <stdlib.h> // for qsort
 #include <stdio.h>  // for GGML_ASSERT
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
 
 #include "ggml-aif175-trellis.h"
 
@@ -845,16 +848,34 @@ static inline int nearest_int(float fval) {
 
 // GGML_Q8K_NOFMA=1: Q8_K activation rounding without FMA contraction (same bytes on every compiler/ISA). Default off.
 int ggml_q8k_nofma(void) {
-    static int cached = -1;
-    if (cached < 0) {
+#if defined(_MSC_VER)
+    static volatile long cached = -1;
+    long v = cached;
+    if (v < 0) {
         const char * e = getenv("GGML_Q8K_NOFMA");
-        cached = (e != NULL && atoi(e) != 0) ? 1 : 0;
-        if (cached) {
+        const long want = (e != NULL && atoi(e) != 0) ? 1 : 0;
+        if (_InterlockedCompareExchange(&cached, want, -1) == -1 && want) {
             // engagement proof for gates: the first Q8_K row quantized with the flag set (one line per process)
             fprintf(stderr, "ggml_q8k_nofma: Q8K_NOFMA ENGAGED (first Q8_K row rounded without FMA)\n");
         }
+        v = want;
     }
-    return cached;
+    return (int) v;
+#else
+    static int cached = -1;
+    int v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (v < 0) {
+        const char * e = getenv("GGML_Q8K_NOFMA");
+        const int want = (e != NULL && atoi(e) != 0) ? 1 : 0;
+        int expected = -1;
+        if (__atomic_compare_exchange_n(&cached, &expected, want, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED) && want) {
+            // engagement proof for gates: the first Q8_K row quantized with the flag set (one line per process)
+            fprintf(stderr, "ggml_q8k_nofma: Q8K_NOFMA ENGAGED (first Q8_K row rounded without FMA)\n");
+        }
+        v = want;
+    }
+    return v;
+#endif
 }
 
 static float make_qx_quants(int n, int nmax, const float * GGML_RESTRICT x, int8_t * GGML_RESTRICT L, int rmse_type,
