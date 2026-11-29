@@ -8,7 +8,7 @@
 //   - 3-stage X ring (BN=32/64) and 2-stage X (BN=128); full nk_pf_lut_blob (lut + wsc + em) in SMEM (0 __ldg in K-loop)
 //   - Guaranteed 2 CTAs/SM on sm_86: 2 * (ceil_1KB(smem) + 1024) <= 102400 (BN=32: 38,928 B, BN=64: 45,456 B, BN=128: 49,808 B)
 //   - 100% bit-exact (0 ULP, memcmp==0) to k_nk_pf_mm<KF=64> and k_nvfp4_pf_fast<KF=64>
-//   - Default OFF (GGML_CUDA_NVFP4_PF_BM128W=1 enables; opt-in until verified faster on 6-seed ABBA gate)
+//   - Default ON (kill switch: GGML_CUDA_NVFP4_PF_BM128W=0 or GGML_CUDA_NVFP4_MOE_PF_FAST=0)
 
 #include "nk-pf-mm.cuh"
 

@@ -55,7 +55,7 @@ bool ggml_cuda_nvfp4pf_try_mode(ggml_backend_cuda_context & ctx, const ggml_tens
             dst->ne[2] != n_tok || src1->nb[0] != sizeof(float) || dst->nb[0] != sizeof(float)) {
         return false;
     }
-    // nk_override: -1 = env default (BM128W opt-in -> FAST -> NK -> base), 0 = base, 1 = NK_PF_MM,
+    // nk_override: -1 = env default (BM128W default-ON -> FAST -> NK -> base), 0 = base, 1 = NK_PF_MM,
     //              2 = shipped BM128W=0 (FAST coop128 for BN=64, NK_PF_MM for BN=128), 3 = explicit BM128W
     const bool use_fast = (nk_override == 2 || nk_override == 3) ||
                           (nk_override < 0 && ggml_cuda_nvfp4_moe_pf_fast_enabled());

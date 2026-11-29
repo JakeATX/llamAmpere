@@ -30442,12 +30442,12 @@ static int run_nvfp4_pf_fast_check(const bool test_bm128w = false) {
                 }
             }
 
-            // Real env-dispatch kill-switch & default-OFF verification on T=512 and T=1024 (mode -1)
+            // Real env-dispatch kill-switch & default-ON verification on T=512 and T=1024 (mode -1)
             if (strcmp(tc.name, "gu_t512_unif") == 0 || strcmp(tc.name, "gu_t1024_unif") == 0) {
                 const char * e_bm   = getenv("GGML_CUDA_NVFP4_PF_BM128W");
                 const char * e_fast = getenv("GGML_CUDA_NVFP4_MOE_PF_FAST");
                 const bool fast_on  = !(e_fast && *e_fast && atoi(e_fast) == 0);
-                const bool bm_on    = fast_on && (e_bm && *e_bm && atoi(e_bm) != 0);
+                const bool bm_on    = fast_on && !(e_bm && *e_bm && atoi(e_bm) == 0);
                 const int64_t eb0 = count_fn(be, "nvfp4_pf_bm128w");
                 const int64_t ef0 = count_fn(be, "nvfp4_pf_fast");
                 const bool ok_env = run_fn(be, src0, src1, ids, dst, s_exp, -1);

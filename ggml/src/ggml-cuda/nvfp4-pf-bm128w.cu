@@ -12,9 +12,10 @@ bool ggml_cuda_nvfp4_pf_bm128w_enabled() {
         if (!ggml_cuda_nvfp4_moe_pf_fast_enabled()) {
             return false;
         }
-        // Default OFF until verified strictly faster / not-slower against shipped BM128W=0 on 6-seed ABBA gate.
+        // Default ON (verified 0-ULP memcmp==0 +2.30% 100K ABBA=6 on 4.4-Bit v5d, 300 W RTX 3090);
+        // kill switch: GGML_CUDA_NVFP4_PF_BM128W=0 (or GGML_CUDA_NVFP4_MOE_PF_FAST=0).
         const char * e = getenv("GGML_CUDA_NVFP4_PF_BM128W");
-        return e && *e && atoi(e) != 0;
+        return !(e && *e && atoi(e) == 0);
     }();
     return on;
 }
