@@ -6050,6 +6050,24 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
+        {"--spec-ngram-cache-adaptive"},
+        "ngram-cache adaptive draft depth: the per-round draft cap moves between --spec-ngram-cache-n-min-adaptive and "
+        "--spec-ngram-cache-n-max with the acceptance history (the draft-mtp-adaptive controller) (default: off)",
+        [](common_params & params) {
+            params.speculative.ngram_cache.adaptive = true;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--spec-ngram-cache-n-min-adaptive"}, "N",
+        string_format("ngram-cache adaptive draft depth: lowest depth and starting depth (default: %d)", params.speculative.ngram_cache.n_min_adaptive),
+        [](common_params & params, int value) {
+            if (value < 1 || value > 1024) {
+                throw std::invalid_argument("ngram-cache n-min-adaptive must be between 1 and 1024 inclusive");
+            }
+            params.speculative.ngram_cache.n_min_adaptive = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
         {"--spec-n-rs-seq"}, "N",
         "recurrent-state snapshots per sequence kept by the target context for in-place rollback of partial draft "
         "acceptances on GDN/SSM (hybrid) models, -1 = derive from the drafters: draft n-max for MTP/EAGLE3/DFlash/DSpark, "

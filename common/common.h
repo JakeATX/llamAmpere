@@ -464,6 +464,11 @@ struct common_params_speculative_ngram_cache {
     uint64_t max_entries_context            = UINT64_MAX;
     uint64_t max_continuations_context      = UINT64_MAX;
 
+    // adaptive draft depth: the per-round draft cap moves in [n_min_adaptive, n_max] with the acceptance history
+    // (the draft-mtp-adaptive controller, common/speculative-adaptive.h)
+    bool    adaptive       = false;
+    int32_t n_min_adaptive = 3;
+
     // identity of the target vocab, stored in saved cache files and checked at load (0 = unknown, no check)
     uint32_t vocab_n_tokens = 0;
     uint64_t vocab_hash     = 0;
