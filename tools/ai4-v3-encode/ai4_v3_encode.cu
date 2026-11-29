@@ -1619,23 +1619,23 @@ static __global__ void __launch_bounds__(256, 1) k_v3_aitk_encode_chunk128_blk8(
 static __global__ void __launch_bounds__(128, 4) k_v3_aitk_init_span_scale(
         const float * __restrict__ Y, float * __restrict__ d_row,
         int64_t M, int64_t K, int64_t sp, int span, float smul) {
-    __shared__ double s_red[4];
+    __shared__ float s_red[4];
     const int tid = threadIdx.x;
     const int64_t row = (int64_t) blockIdx.x;
     if (row >= M) return;
     const float * ysp = Y + row * K + sp * (int64_t) span;
-    double s2 = 0.0;
+    float s2 = 0.0f;
     for (int i = tid; i < span; i += 128) {
-        const double v = (double) ysp[i];
-        s2 += v * v;
+        const float v = ysp[i];
+        s2 = fmaf(v, v, s2);
     }
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) s2 += __shfl_xor_sync(0xffffffffu, s2, off);
     if ((tid & 31) == 0) s_red[tid >> 5] = s2;
     __syncthreads();
     if (tid == 0) {
-        const double tot = s_red[0] + s_red[1] + s_red[2] + s_red[3];
-        const float rms = (float) sqrt(tot / (double) span);
+        const float tot = s_red[0] + s_red[1] + s_red[2] + s_red[3];
+        const float rms = sqrtf(tot / (float) span);
         const uint16_t du = (rms > 1e-12f) ? __half_as_ushort(__float2half_rn((rms * smul) / 37.018f)) : 0u;
         d_row[row] = __half2float(__ushort_as_half(du));
     }
@@ -1647,16 +1647,16 @@ static __global__ void __launch_bounds__(256, 2) k_v3_aitk_mm_accept_slab(
         const float * __restrict__ q_cand, const uint32_t * __restrict__ wd_cand,
         float * __restrict__ q_best, uint32_t * __restrict__ wd_best,
         int64_t n_slabs, int tw) {
-    __shared__ double s_red[16];
+    __shared__ float s_red[16];
     const int tid = threadIdx.x;
     const int64_t g = (int64_t) blockIdx.x;
     if (g >= n_slabs) return;
 
     const int64_t base = g * 16 * 128;
-    double lb = 0.0, lc = 0.0;
+    float lb = 0.0f, lc = 0.0f;
     for (int i = tid; i < 2048; i += 256) {
-        lb += (double) E_best[base + i] * (double) G_best[base + i];
-        lc += (double) E_cand[base + i] * (double) G_cand[base + i];
+        lb = fmaf(E_best[base + i], G_best[base + i], lb);
+        lc = fmaf(E_cand[base + i], G_cand[base + i], lc);
     }
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
@@ -1666,12 +1666,12 @@ static __global__ void __launch_bounds__(256, 2) k_v3_aitk_mm_accept_slab(
     if ((tid & 31) == 0) { s_red[tid >> 5] = lb; s_red[8 + (tid >> 5)] = lc; }
     __syncthreads();
     if (tid == 0) {
-        double tb = 0.0, tc = 0.0;
+        float tb = 0.0f, tc = 0.0f;
         for (int w = 0; w < 8; ++w) { tb += s_red[w]; tc += s_red[8 + w]; }
-        s_red[0] = (tc < tb) ? 1.0 : 0.0;
+        s_red[0] = (tc < tb) ? 1.0f : 0.0f;
     }
     __syncthreads();
-    if (s_red[0] > 0.5) {
+    if (s_red[0] > 0.5f) {
         for (int i = tid; i < 2048; i += 256) q_best[base + i] = q_cand[base + i];
         const int n_words = 16 * tw;
         const int64_t wbase = g * (int64_t) n_words;
@@ -1706,47 +1706,23 @@ static __global__ void __launch_bounds__(256, 2) k_v3_aitk_store_chunk(
 
 static __global__ void __launch_bounds__(128, 4) k_v3_aitk_refit_span_scale_hess(
         const float * __restrict__ qf_all,
-        const float * __restrict__ Y_all,
-        const float * __restrict__ S_all, // nullptr -> unweighted; else [nch, 128, 128] symmetric Schur
+        const float * __restrict__ SQ_span, // [units][M * 128]
+        const float * __restrict__ SY_span, // [units][M * 128]
         float * __restrict__ d_row,
         uint8_t * __restrict__ dst_slabs,
         int64_t M, int64_t K, int64_t sp, int kbits, int units) {
-    __shared__ float  s_q[128];
-    __shared__ float  s_y[128];
-    __shared__ double s_red[8];
+    __shared__ float s_red[8];
     const int tid = threadIdx.x;
     const int64_t row = (int64_t) blockIdx.x;
     if (row >= M) return;
 
     const float * qsp = qf_all + row * K + sp * (int64_t) units * 128;
-    const float * ysp = Y_all  + row * K + sp * (int64_t) units * 128;
-    double num = 0.0, den = 0.0;
-    if (S_all != nullptr) {
-        for (int u = 0; u < units; ++u) {
-            const float qv = qsp[u * 128 + tid];
-            const float yv = ysp[u * 128 + tid];
-            s_q[tid] = qv;
-            s_y[tid] = yv;
-            __syncthreads();
-            const float * S128 = S_all + (size_t) (sp * (int64_t) units + (int64_t) u) * 128u * 128u;
-            double sy = 0.0, sq = 0.0;
-            for (int j = 0; j < 128; ++j) {
-                // S128 is symmetric; S128[j * 128 + tid] is coalesced across tid=0..127 and == S128[tid * 128 + j]
-                const double sij = (double) S128[j * 128 + tid];
-                sy += sij * (double) s_y[j];
-                sq += sij * (double) s_q[j];
-            }
-            num += (double) qv * sy;
-            den += (double) qv * sq;
-            __syncthreads();
-        }
-    } else {
-        for (int u = 0; u < units; ++u) {
-            const double qv = (double) qsp[u * 128 + tid];
-            const double yv = (double) ysp[u * 128 + tid];
-            num += qv * yv;
-            den += qv * qv;
-        }
+    float num = 0.0f, den = 0.0f;
+    for (int u = 0; u < units; ++u) {
+        const float qv = qsp[u * 128 + tid];
+        const size_t off = (size_t) u * (size_t) M * 128u + (size_t) row * 128u + (size_t) tid;
+        num = fmaf(qv, SY_span[off], num);
+        den = fmaf(qv, SQ_span[off], den);
     }
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
@@ -1756,16 +1732,13 @@ static __global__ void __launch_bounds__(128, 4) k_v3_aitk_refit_span_scale_hess
     if ((tid & 31) == 0) { s_red[tid >> 5] = num; s_red[4 + (tid >> 5)] = den; }
     __syncthreads();
     if (tid == 0) {
-        uint16_t du = 0u;
-        if (d_row[row] > 0.0f) {
-            const double tnum = s_red[0] + s_red[1] + s_red[2] + s_red[3];
-            const double tden = s_red[4] + s_red[5] + s_red[6] + s_red[7];
-            float df = (tden > 1e-18 && tnum > 0.0) ? (float) (tnum / tden) : d_row[row];
-            if (!isfinite(df)) df = 0.0f;
-            du = __half_as_ushort(__float2half_rn(df));
-            if ((du & 0x7FFFu) >= 0x7C00u) du = (uint16_t) ((du & 0x8000u) | 0x7BFFu);
-            d_row[row] = __half2float(__ushort_as_half(du));
-        }
+        const float tnum = s_red[0] + s_red[1] + s_red[2] + s_red[3];
+        const float tden = s_red[4] + s_red[5] + s_red[6] + s_red[7];
+        float df = (tden > 1e-18f && tnum > 0.0f) ? (tnum / tden) : d_row[row];
+        if (!isfinite(df)) df = 0.0f;
+        uint16_t du = __half_as_ushort(__float2half_rn(df));
+        if ((du & 0x7FFFu) >= 0x7C00u) du = (uint16_t) ((du & 0x8000u) | 0x7BFFu);
+        d_row[row] = __half2float(__ushort_as_half(du));
 
         const int64_t g = row >> 4;
         const int r = (int) (row & 15);
@@ -1816,7 +1789,7 @@ static int gpu_encode_impl(
     float * d_qbest = nullptr, * d_qcand = nullptr, * d_Ebest = nullptr, * d_Gbest = nullptr;
     float * d_Ecand = nullptr, * d_Gcand = nullptr, * d_SG = nullptr, * d_Z = nullptr;
     float * d_SQ0 = nullptr, * d_SY0 = nullptr, * d_SQ1 = nullptr, * d_SY1 = nullptr;
-    float * d_aitk_mscr = nullptr;
+    float * d_SQ_span = nullptr, * d_SY_span = nullptr, * d_aitk_mscr = nullptr;
     uint32_t * d_w10best = nullptr, * d_w10cand = nullptr;
     uint32_t * d_wdbest = nullptr, * d_wdcand = nullptr;
     uint8_t * d_dst = nullptr, * d_arg = nullptr;
@@ -1915,6 +1888,8 @@ static int gpu_encode_impl(
         V3_CU_CHECK(cudaMalloc(&d_Yspan_save, (size_t) M_chunk * (size_t) span * sizeof(float)));
         V3_CU_CHECK(cudaMalloc(&d_qbest, (size_t) M_chunk * 128u * sizeof(float)));
         V3_CU_CHECK(cudaMalloc(&d_wdbest, (size_t) M_chunk * (size_t) tw * sizeof(uint32_t)));
+        V3_CU_CHECK(cudaMalloc(&d_SQ_span, (size_t) units * (size_t) M_chunk * 128u * sizeof(float)));
+        V3_CU_CHECK(cudaMalloc(&d_SY_span, (size_t) units * (size_t) M_chunk * 128u * sizeof(float)));
         if (use_ldlq) {
             V3_CU_CHECK(cudaMalloc(&d_qcand, (size_t) M_chunk * 128u * sizeof(float)));
             V3_CU_CHECK(cudaMalloc(&d_wdcand, (size_t) M_chunk * (size_t) tw * sizeof(uint32_t)));
@@ -2242,10 +2217,25 @@ static int gpu_encode_impl(
                         }
                     }
 
-                    // Refit span scale dh[r] across all `units` chunks via exact FP64 Schur-weighted or unweighted formula
-                    const float * d_S_refit = (use_ldlq && plan && d_S_all && opts.hess_scale) ? d_S_all : nullptr;
+                    // Refit span scale dh[r] across all `units` chunks via Schur-weighted or unweighted formula
+                    for (int u = 0; u < units && rc == 0; ++u) {
+                        const int64_t ch = sp * units + u;
+                        float * sq_u = d_SQ_span + (size_t) u * (size_t) M_cur * 128u;
+                        float * sy_u = d_SY_span + (size_t) u * (size_t) M_cur * 128u;
+                        if (use_ldlq && plan && d_S_all && opts.hess_scale) {
+                            V3_CUBLAS_CHECK(cublasSgemm(cublas, CUBLAS_OP_N, CUBLAS_OP_N, 128, (int) M_cur, 128,
+                                                        &one, d_S_all + (size_t) ch * 128u * 128u, 128,
+                                                        d_qf + (size_t) ch * 128u, (int) K, &zero, sq_u, 128));
+                            V3_CUBLAS_CHECK(cublasSgemm(cublas, CUBLAS_OP_N, CUBLAS_OP_N, 128, (int) M_cur, 128,
+                                                        &one, d_S_all + (size_t) ch * 128u * 128u, 128,
+                                                        d_Y + (size_t) ch * 128u, (int) K, &zero, sy_u, 128));
+                        } else {
+                            V3_CU_CHECK(cudaMemcpy2D(sq_u, 128u * sizeof(float), d_qf + (size_t) ch * 128u, (size_t) K * sizeof(float), 128u * sizeof(float), (size_t) M_cur, cudaMemcpyDeviceToDevice));
+                            V3_CU_CHECK(cudaMemcpy2D(sy_u, 128u * sizeof(float), d_Y  + (size_t) ch * 128u, (size_t) K * sizeof(float), 128u * sizeof(float), (size_t) M_cur, cudaMemcpyDeviceToDevice));
+                        }
+                    }
                     k_v3_aitk_refit_span_scale_hess<<<(unsigned) M_cur, 128>>>(
-                        d_qf, d_Y, d_S_refit, d_drow, d_dst, M_cur, K, sp, kbits, units);
+                        d_qf, d_SQ_span, d_SY_span, d_drow, d_dst, M_cur, K, sp, kbits, units);
                     V3_CU_CHECK(cudaGetLastError());
                 }
 
@@ -2324,6 +2314,8 @@ static int gpu_encode_impl(
     if (d_SY0)       cudaFree(d_SY0);
     if (d_SQ1)       cudaFree(d_SQ1);
     if (d_SY1)       cudaFree(d_SY1);
+    if (d_SQ_span)   cudaFree(d_SQ_span);
+    if (d_SY_span)   cudaFree(d_SY_span);
     if (d_aitk_mscr) cudaFree(d_aitk_mscr);
     if (d_w10best)   cudaFree(d_w10best);
     if (d_w10cand)   cudaFree(d_w10cand);
