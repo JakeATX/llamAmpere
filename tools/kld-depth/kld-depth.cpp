@@ -189,7 +189,7 @@ static pos_result score_record(const float * logits, int n_vocab, const sparse_r
             ear += exp(lp < lq ? lp : lq);
             top.push(i, (float) lp);
             if (want_agree) {
-                qtop.push(i, logits[i]);
+                qtop.push(i, (float) lq);
             }
         }
         if (want_agree) {

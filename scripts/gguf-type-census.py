@@ -20,7 +20,9 @@ GGMLQuantizationType = _mod.GGMLQuantizationType
 
 # IDs whose meaning differs from upstream ggml or that a model file must not carry (src/llama-model-loader.cpp)
 LOADER_REJECTS = {43: "TURBO2_0 here; upstream F8_E4M3 (local F8_E4M3 = 60)",
-                  44: "TURBO3_0 (KV-cache only)", 47: "TURBO4_0 (KV-cache only)"}
+                  44: "TURBO3_0 (KV-cache only)", 47: "TURBO4_0 (KV-cache only)",
+                  58: "TQ6_0 (KV-cache only)", 59: "TQ5_0 (KV-cache only)"}
+KNOWN_TYPES = {int(t) for t in GGMLQuantizationType}
 VT_SIZES = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}  # GGUF value types -> scalar size
 
 
@@ -97,15 +99,21 @@ def main():
     print(f"{'type':>10} {'id':>3} {'role':>9} {'tensors':>8} {'bytes':>15} {'bpw':>7}")
     for (t, r), (c, nb, n) in sorted(hist.items(), key=lambda x: -x[1][1]):
         print(f"{type_name(t):>10} {t:>3} {r:>9} {c:>8} {nb:>15} {8.0 * nb / max(n, 1):7.3f}")
-    bad = sorted({t for _, _, t, _, _ in tens if t in LOADER_REJECTS})
+    bad = sorted({t for _, _, t, _, _ in tens if t in LOADER_REJECTS or t not in KNOWN_TYPES})
     for t in bad:
-        print(f"LOADER-REJECTS type {t}: {LOADER_REJECTS[t]}; first tensor "
+        reason = LOADER_REJECTS.get(t, "unknown, removed, or retired GGML type ID (not loadable by this build)")
+        print(f"LOADER-REJECTS type {t}: {reason}; first tensor "
               f"{next(x[0] for x in tens if x[2] == t)}, {sum(1 for x in tens if x[2] == t)} tensors")
+    bad_ftype = (kv.get("general.file_type") == 42 and kv.get("split.count", 1) <= 1 and bool(tens)
+                 and not any(t == int(GGMLQuantizationType.Q8_CR) for _, _, t, _, _ in tens))
+    if bad_ftype:
+        print("LOADER-REJECTS file_type 42: MOSTLY_Q8_CR here (upstream MOSTLY_F8_E4M3) with no Q8_CR tensor")
+    reject = bool(bad) or bad_ftype
     if "--tensors" in sys.argv:
         for name, dims, t, off, nb in tens:
             print(f"T {name} {type_name(t)} {t} {'x'.join(map(str, dims))} {nb}")
-    print(f"CENSUS {'REJECT' if bad else 'LOADABLE-TYPES'}")
-    return 1 if bad else 0
+    print(f"CENSUS {'REJECT' if reject else 'LOADABLE-TYPES'}")
+    return 1 if reject else 0
 
 
 if __name__ == "__main__":
