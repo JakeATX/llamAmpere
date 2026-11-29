@@ -12646,10 +12646,11 @@ static void ggml_cuda_ai_mmv_group_optimize(ggml_cgraph * g) {
             if (!taken[j] && (a->src[0]->type == GGML_TYPE_AI8H ? kb : k->view_src) == base && !pure_view) {
                 break;   // writes the shared activations in place: no later member may move above it
             }
-            // preserve {gate, up, GLU} adjacency for the fused GLU kernels (AI65NL, AIF25_V3, AIT5_U verify GLU);
-            // the other group types reorder as before
+            // preserve {gate, up, GLU} adjacency for the fused GLU kernels (AI65NL, AIF25_V3, AIT5_U verify GLU, and every
+            // group type when the opt-in dense AI+ GLU fusion is on: GGML_CUDA_AI_FUSE_GLU=1 or GGML_CUDA_AI_AUTO=1, as main);
+            // with those off the other group types reorder as in cand11
             const bool glu_fused_type = a->src[0]->type == GGML_TYPE_AI65NL || ggml_is_aif25_v3(a->src[0]->type) ||
-                    (a->src[0]->type == GGML_TYPE_AIT5_U && ggml_cuda_ai5_verify_glu_enabled());
+                    (a->src[0]->type == GGML_TYPE_AIT5_U && ggml_cuda_ai5_verify_glu_enabled()) || ggml_cuda_ai_fuse_glu_enabled();
             if (!taken[j] && glu_fused_type && k->op == GGML_OP_GLU && (k->src[0] == a || k->src[1] == a)) {
                 break;
             }
