@@ -1,6 +1,9 @@
 // Pure-CPU verification harness for clean-room runtime activation & prefill optimizations:
 //   1. Graph-safe dead FP32 store elimination analyzer (ai-prefill-fuse-graph.h)
-//   2. Online 6-sigma INT8 activation outlier splitting + AI65NL sparse FP32 epilogue (ai-act-outlier-ref.h)
+//      using real ggml_cgraph visited_hash_set + use_counts, ggml_graph_view slices,
+//      and a real AI65NL-only consumer matcher.
+//   2. Online 6-sigma INT8 activation outlier splitting + AI65NL sparse FP32 epilogue
+//      (ai-act-outlier-ref.h), including genuine sigma=3.5 10-spike tightening verification.
 // Zero CUDA runtime calls — runs strictly on CPU.
 
 #include "ggml.h"
@@ -24,258 +27,451 @@ static int g_failures = 0;
     } \
 } while (0)
 
-// Helper to construct a minimal fake tensor on the stack with backing address & shape
-static ggml_tensor make_fake_tensor(
-        enum ggml_op op,
-        void * data,
-        int64_t ne0,
-        int64_t ne1,
-        int64_t ne2 = 1,
-        enum ggml_type type = GGML_TYPE_F32) {
-    ggml_tensor t{};
-    t.type = type;
-    t.op   = op;
-    t.data = data;
-    t.ne[0] = ne0;
-    t.ne[1] = ne1;
-    t.ne[2] = ne2;
-    t.ne[3] = 1;
-    const size_t ts = ggml_type_size(type);
-    const int64_t blck = ggml_blck_size(type);
-    t.nb[0] = ts;
-    t.nb[1] = (size_t) (ne0 / blck) * ts;
-    t.nb[2] = t.nb[1] * (size_t) ne1;
-    t.nb[3] = t.nb[2] * (size_t) ne2;
-    return t;
+// Mirrors pf_can_skip_f32_for_target's real consumer guarantee: strictly AI65NL dense prefill (T > 8).
+static bool real_ai65nl_consumer_matches(const ggml_tensor * mm) {
+    if (!mm || mm->op != GGML_OP_MUL_MAT || !mm->src[0] || !mm->src[1]) {
+        return false;
+    }
+    const ggml_tensor * src0 = mm->src[0];
+    const ggml_tensor * src1 = mm->src[1];
+    const int64_t n_rows = src1->ne[1] * src1->ne[2] * src1->ne[3];
+    return src0->type == GGML_TYPE_AI65NL &&
+           src0->ne[0] >= 128 && (src0->ne[0] % 128) == 0 &&
+           src0->ne[1] > 0 && (src0->ne[1] % 16) == 0 &&
+           src0->ne[2] == 1 && src0->ne[3] == 1 &&
+           n_rows > 8 && n_rows <= 65535;
 }
 
+// Helper to create a ggml_context with real tensor metadata & real backing buffers,
+// plus real ggml_build_forward_expand (populates visited_hash_set + use_counts).
+struct GraphFixture {
+    ggml_context * ctx = nullptr;
+    ggml_cgraph  * cg  = nullptr;
+    std::vector<std::vector<uint8_t>> bufs;
+
+    GraphFixture() {
+        ggml_init_params p{};
+        p.mem_size   = 8 * 1024 * 1024;
+        p.mem_buffer = nullptr;
+        p.no_alloc   = true;
+        ctx = ggml_init(p);
+        cg  = ggml_new_graph_custom(ctx, 256, false);
+    }
+
+    ~GraphFixture() {
+        if (ctx) {
+            ggml_free(ctx);
+        }
+    }
+
+    void alloc_tensor(ggml_tensor * t) {
+        if (t->view_src != nullptr) {
+            t->data = static_cast<uint8_t *>(t->view_src->data) + t->view_offs;
+            return;
+        }
+        bufs.emplace_back(std::max<size_t>(ggml_nbytes(t), 64), 0);
+        t->data = bufs.back().data();
+    }
+
+    int find_node(const ggml_cgraph * g, const ggml_tensor * t) const {
+        for (int i = 0; i < g->n_nodes; ++i) {
+            if (g->nodes[i] == t) {
+                return i;
+            }
+        }
+        return -1;
+    }
+};
+
 static void test_prefill_f32_skip_graph_safety() {
-    std::printf("[test-ai-act-opt-cpu] 1. Graph-safe dead FP32 store elimination analyzer...\n");
+    std::printf("[test-ai-act-opt-cpu] 1. Graph-safe dead FP32 store elimination analyzer (real ggml_cgraph)...\n");
 
-    alignas(64) uint8_t buf_a[4096 * 4];
-    alignas(64) uint8_t buf_b[4096 * 4];
-    alignas(64) uint8_t buf_c[4096 * 4];
-    alignas(64) uint8_t buf_w[4096 * 4];
-    alignas(64) uint8_t buf_o1[4096 * 4];
-    alignas(64) uint8_t buf_o2[4096 * 4];
-    alignas(64) uint8_t buf_o3[4096 * 4];
-
-    // Case 1: Safe single consumer GLU -> MUL_MAT(W_down, glu)
+    // Case 1: Safe single AI65NL consumer GLU -> MUL_MAT(W_ai65nl, glu) -> trailing ADD
     {
-        ggml_tensor glu  = make_fake_tensor(GGML_OP_GLU, buf_a, 128, 32);
-        ggml_tensor w    = make_fake_tensor(GGML_OP_NONE, buf_w, 128, 64);
-        ggml_tensor down = make_fake_tensor(GGML_OP_MUL_MAT, buf_o1, 64, 32);
-        down.src[0] = &w;
-        down.src[1] = &glu;
+        GraphFixture fx;
+        ggml_tensor * gate  = ggml_new_tensor_2d(fx.ctx, GGML_TYPE_F32, 128, 32);
+        ggml_tensor * up    = ggml_new_tensor_2d(fx.ctx, GGML_TYPE_F32, 128, 32);
+        ggml_tensor * w     = ggml_new_tensor_2d(fx.ctx, GGML_TYPE_AI65NL, 128, 64);
+        ggml_tensor * res   = ggml_new_tensor_2d(fx.ctx, GGML_TYPE_F32, 64, 32);
+        ggml_tensor * glu   = ggml_swiglu_split(fx.ctx, gate, up);
+        ggml_tensor * down  = ggml_mul_mat(fx.ctx, w, glu);
+        ggml_tensor * out   = ggml_add(fx.ctx, down, res);
+        for (ggml_tensor * t : { gate, up, w, res, glu, down, out }) fx.alloc_tensor(t);
+        ggml_build_forward_expand(fx.cg, out);
 
-        ggml_tensor * nodes[2] = { &glu, &down };
-        ggml_cgraph cg{};
-        cg.nodes   = nodes;
-        cg.n_nodes = 2;
-
-        const auto r = ai_analyze_skip_f32_store(&cg, 0, &glu, 1, [](const ggml_tensor *) { return true; });
-        CHECK(r.can_skip && r.matched_uses == 1 && r.last_use_idx == 1, "Case 1 safe single consumer");
+        const int pidx = fx.find_node(fx.cg, glu);
+        const auto r = ai_analyze_skip_f32_store(fx.cg, pidx, glu, 1, /*eval_cb_active=*/false, real_ai65nl_consumer_matches);
+        CHECK(r.can_skip && r.matched_uses == 1, "Case 1 safe single AI65NL consumer");
     }
 
-    // Case 2: Safe multi-consumer RMSNorm*w -> Q, K, V
+    // Case 2: Safe multi-consumer RMSNorm*w -> Q, K, V (all AI65NL, T=32) -> trailing ADD
     {
-        ggml_tensor mul = make_fake_tensor(GGML_OP_MUL, buf_a, 128, 32);
-        ggml_tensor wq  = make_fake_tensor(GGML_OP_NONE, buf_w, 128, 64);
-        ggml_tensor q   = make_fake_tensor(GGML_OP_MUL_MAT, buf_o1, 64, 32);
-        ggml_tensor k   = make_fake_tensor(GGML_OP_MUL_MAT, buf_o2, 64, 32);
-        ggml_tensor v   = make_fake_tensor(GGML_OP_MUL_MAT, buf_o3, 64, 32);
-        q.src[0] = &wq; q.src[1] = &mul;
-        k.src[0] = &wq; k.src[1] = &mul;
-        v.src[0] = &wq; v.src[1] = &mul;
+        GraphFixture fx;
+        ggml_tensor * x   = ggml_new_tensor_2d(fx.ctx, GGML_TYPE_F32, 128, 32);
+        ggml_tensor * gw  = ggml_new_tensor_1d(fx.ctx, GGML_TYPE_F32, 128);
+        ggml_tensor * wq  = ggml_new_tensor_2d(fx.ctx, GGML_TYPE_AI65NL, 128, 64);
+        ggml_tensor * wk  = ggml_new_tensor_2d(fx.ctx, GGML_TYPE_AI65NL, 128, 64);
+        ggml_tensor * wv  = ggml_new_tensor_2d(fx.ctx, GGML_TYPE_AI65NL, 128, 64);
+        ggml_tensor * nrm = ggml_rms_norm(fx.ctx, x, 1e-5f);
+        ggml_tensor * mul = ggml_mul(fx.ctx, nrm, gw);
+        ggml_tensor * q   = ggml_mul_mat(fx.ctx, wq, mul);
+        ggml_tensor * k   = ggml_mul_mat(fx.ctx, wk, mul);
+        ggml_tensor * v   = ggml_mul_mat(fx.ctx, wv, mul);
+        ggml_tensor * s1  = ggml_add(fx.ctx, q, k);
+        ggml_tensor * s2  = ggml_add(fx.ctx, s1, v);
+        for (ggml_tensor * t : { x, gw, wq, wk, wv, nrm, mul, q, k, v, s1, s2 }) fx.alloc_tensor(t);
+        ggml_build_forward_expand(fx.cg, q);
+        ggml_build_forward_expand(fx.cg, k);
+        ggml_build_forward_expand(fx.cg, v);
+        ggml_build_forward_expand(fx.cg, s2);
 
-        ggml_tensor * nodes[4] = { &mul, &q, &k, &v };
-        ggml_cgraph cg{};
-        cg.nodes   = nodes;
-        cg.n_nodes = 4;
-
-        const auto r = ai_analyze_skip_f32_store(&cg, 0, &mul, 3, [](const ggml_tensor *) { return true; });
-        CHECK(r.can_skip && r.matched_uses == 3 && r.last_use_idx == 3, "Case 2 safe QKV multi-consumer");
+        const int pidx = fx.find_node(fx.cg, mul);
+        const auto r = ai_analyze_skip_f32_store(fx.cg, pidx, mul, 3, /*eval_cb_active=*/false, real_ai65nl_consumer_matches);
+        CHECK(r.can_skip && r.matched_uses == 3, "Case 2 safe AI65NL T=32 QKV multi-consumer");
     }
 
-    // Case 3: Safe contiguous zero-offset RESHAPE into MUL_MAT_ID
+    // Case 3: Safe contiguous zero-offset RESHAPE into AI65NL MUL_MAT -> trailing ADD
     {
-        ggml_tensor mul = make_fake_tensor(GGML_OP_MUL, buf_a, 128, 32);
-        ggml_tensor rsh = make_fake_tensor(GGML_OP_RESHAPE, buf_a, 128, 1, 32);
-        rsh.src[0]   = &mul;
-        rsh.view_src = &mul;
-        ggml_tensor w  = make_fake_tensor(GGML_OP_NONE, buf_w, 128, 64);
-        ggml_tensor mm = make_fake_tensor(GGML_OP_MUL_MAT_ID, buf_o1, 64, 1, 32);
-        mm.src[0] = &w;
-        mm.src[1] = &rsh;
+        GraphFixture fx;
+        ggml_tensor * x   = ggml_new_tensor_2d(fx.ctx, GGML_TYPE_F32, 128, 32);
+        ggml_tensor * gw  = ggml_new_tensor_1d(fx.ctx, GGML_TYPE_F32, 128);
+        ggml_tensor * w   = ggml_new_tensor_2d(fx.ctx, GGML_TYPE_AI65NL, 128, 64);
+        ggml_tensor * res = ggml_new_tensor_3d(fx.ctx, GGML_TYPE_F32, 64, 16, 2);
+        ggml_tensor * nrm = ggml_rms_norm(fx.ctx, x, 1e-5f);
+        ggml_tensor * mul = ggml_mul(fx.ctx, nrm, gw);
+        ggml_tensor * rsh = ggml_reshape_3d(fx.ctx, mul, 128, 16, 2);
+        ggml_tensor * mm  = ggml_mul_mat(fx.ctx, w, rsh);
+        ggml_tensor * out = ggml_add(fx.ctx, mm, res);
+        for (ggml_tensor * t : { x, gw, w, res, nrm, mul, rsh, mm, out }) fx.alloc_tensor(t);
+        ggml_build_forward_expand(fx.cg, out);
 
-        ggml_tensor * nodes[3] = { &mul, &rsh, &mm };
-        ggml_cgraph cg{};
-        cg.nodes   = nodes;
-        cg.n_nodes = 3;
-
-        const auto r = ai_analyze_skip_f32_store(&cg, 0, &mul, 1, [](const ggml_tensor *) { return true; });
-        CHECK(r.can_skip && r.matched_uses == 1, "Case 3 safe zero-offset reshape -> MUL_MAT_ID");
+        const int pidx = fx.find_node(fx.cg, mul);
+        const auto r = ai_analyze_skip_f32_store(fx.cg, pidx, mul, 1, /*eval_cb_active=*/false, real_ai65nl_consumer_matches);
+        CHECK(r.can_skip && r.matched_uses == 1, "Case 3 safe zero-offset reshape -> AI65NL MUL_MAT");
     }
 
-    // Case 4: Safe full-buffer overwrite AFTER all consumers finish
+    // Case 4: Safe full-buffer reuse AFTER all consumers finish
     {
-        ggml_tensor mul = make_fake_tensor(GGML_OP_MUL, buf_a, 128, 32);
-        ggml_tensor w   = make_fake_tensor(GGML_OP_NONE, buf_w, 128, 64);
-        ggml_tensor q   = make_fake_tensor(GGML_OP_MUL_MAT, buf_o1, 64, 32);
-        q.src[0] = &w; q.src[1] = &mul;
-        ggml_tensor k   = make_fake_tensor(GGML_OP_MUL_MAT, buf_o2, 64, 32);
-        k.src[0] = &w; k.src[1] = &mul;
-        // Later unrelated node reuses buf_a completely, then another op reads buf_a
-        ggml_tensor other_in = make_fake_tensor(GGML_OP_NONE, buf_b, 128, 32);
-        ggml_tensor reuse    = make_fake_tensor(GGML_OP_SCALE, buf_a, 128, 32);
-        reuse.src[0] = &other_in;
-        ggml_tensor later_rd = make_fake_tensor(GGML_OP_ADD, buf_c, 128, 32);
-        later_rd.src[0] = &reuse;
-        later_rd.src[1] = &other_in;
+        GraphFixture fx;
+        ggml_tensor * x     = ggml_new_tensor_2d(fx.ctx, GGML_TYPE_F32, 128, 32);
+        ggml_tensor * gw    = ggml_new_tensor_1d(fx.ctx, GGML_TYPE_F32, 128);
+        ggml_tensor * w     = ggml_new_tensor_2d(fx.ctx, GGML_TYPE_AI65NL, 128, 64);
+        ggml_tensor * other = ggml_new_tensor_2d(fx.ctx, GGML_TYPE_F32, 128, 32);
+        ggml_tensor * nrm   = ggml_rms_norm(fx.ctx, x, 1e-5f);
+        ggml_tensor * mul   = ggml_mul(fx.ctx, nrm, gw);
+        ggml_tensor * q     = ggml_mul_mat(fx.ctx, w, mul);
+        ggml_tensor * reuse = ggml_scale(fx.ctx, other, 2.0f);
+        ggml_tensor * out   = ggml_add(fx.ctx, reuse, other);
+        for (ggml_tensor * t : { x, gw, w, other, nrm, mul, q, reuse, out }) fx.alloc_tensor(t);
+        // Simulate gallocr reusing mul->data for reuse AFTER q completes
+        reuse->data = mul->data;
+        ggml_build_forward_expand(fx.cg, q);
+        ggml_build_forward_expand(fx.cg, out);
 
-        ggml_tensor * nodes[5] = { &mul, &q, &k, &reuse, &later_rd };
-        ggml_cgraph cg{};
-        cg.nodes   = nodes;
-        cg.n_nodes = 5;
-
-        const auto r = ai_analyze_skip_f32_store(&cg, 0, &mul, 2, [](const ggml_tensor *) { return true; });
-        CHECK(r.can_skip && r.matched_uses == 2, "Case 4 safe full-buffer reuse after last use");
+        const int pidx = fx.find_node(fx.cg, mul);
+        const auto r = ai_analyze_skip_f32_store(fx.cg, pidx, mul, 1, /*eval_cb_active=*/false, real_ai65nl_consumer_matches);
+        CHECK(r.can_skip && r.matched_uses == 1, "Case 4 safe full-buffer reuse after all uses");
     }
 
-    // Case 5: Unsafe GGML_TENSOR_FLAG_OUTPUT
+    // Case 5 (B1): eval_cb_active == true MUST reject
     {
-        ggml_tensor mul = make_fake_tensor(GGML_OP_MUL, buf_a, 128, 32);
-        mul.flags |= GGML_TENSOR_FLAG_OUTPUT;
-        ggml_tensor w   = make_fake_tensor(GGML_OP_NONE, buf_w, 128, 64);
-        ggml_tensor q   = make_fake_tensor(GGML_OP_MUL_MAT, buf_o1, 64, 32);
-        q.src[0] = &w; q.src[1] = &mul;
+        GraphFixture fx;
+        ggml_tensor * gate = ggml_new_tensor_2d(fx.ctx, GGML_TYPE_F32, 128, 32);
+        ggml_tensor * up   = ggml_new_tensor_2d(fx.ctx, GGML_TYPE_F32, 128, 32);
+        ggml_tensor * w    = ggml_new_tensor_2d(fx.ctx, GGML_TYPE_AI65NL, 128, 64);
+        ggml_tensor * res  = ggml_new_tensor_2d(fx.ctx, GGML_TYPE_F32, 64, 32);
+        ggml_tensor * glu  = ggml_swiglu_split(fx.ctx, gate, up);
+        ggml_tensor * down = ggml_mul_mat(fx.ctx, w, glu);
+        ggml_tensor * out  = ggml_add(fx.ctx, down, res);
+        for (ggml_tensor * t : { gate, up, w, res, glu, down, out }) fx.alloc_tensor(t);
+        ggml_build_forward_expand(fx.cg, out);
 
-        ggml_tensor * nodes[2] = { &mul, &q };
-        ggml_cgraph cg{};
-        cg.nodes   = nodes;
-        cg.n_nodes = 2;
-
-        const auto r = ai_analyze_skip_f32_store(&cg, 0, &mul, 1, [](const ggml_tensor *) { return true; });
-        CHECK(!r.can_skip, "Case 5 rejects GGML_TENSOR_FLAG_OUTPUT");
+        const int pidx = fx.find_node(fx.cg, glu);
+        const auto r = ai_analyze_skip_f32_store(fx.cg, pidx, glu, 1, /*eval_cb_active=*/true, real_ai65nl_consumer_matches);
+        CHECK(!r.can_skip && std::strcmp(r.reject_reason, "eval_cb_active") == 0,
+              "Case 5 (B1) rejects when eval_cb_active is true");
     }
 
-    // Case 6: Unsafe residual ADD reading prod_out alongside MUL_MAT
+    // Case 6 (B1): Out-of-slice consumer via ggml_graph_view MUST reject!
     {
-        ggml_tensor mul = make_fake_tensor(GGML_OP_MUL, buf_a, 128, 32);
-        ggml_tensor w   = make_fake_tensor(GGML_OP_NONE, buf_w, 128, 64);
-        ggml_tensor q   = make_fake_tensor(GGML_OP_MUL_MAT, buf_o1, 64, 32);
-        q.src[0] = &w; q.src[1] = &mul;
-        ggml_tensor add = make_fake_tensor(GGML_OP_ADD, buf_c, 128, 32);
-        add.src[0] = &mul;
-        add.src[1] = &mul;
+        GraphFixture fx;
+        ggml_tensor * x   = ggml_new_tensor_2d(fx.ctx, GGML_TYPE_F32, 128, 32);
+        ggml_tensor * gw  = ggml_new_tensor_1d(fx.ctx, GGML_TYPE_F32, 128);
+        ggml_tensor * wq  = ggml_new_tensor_2d(fx.ctx, GGML_TYPE_AI65NL, 128, 64);
+        ggml_tensor * wk  = ggml_new_tensor_2d(fx.ctx, GGML_TYPE_AI65NL, 128, 64);
+        ggml_tensor * aux = ggml_new_tensor_2d(fx.ctx, GGML_TYPE_F32, 64, 32);
+        ggml_tensor * nrm = ggml_rms_norm(fx.ctx, x, 1e-5f);
+        ggml_tensor * mul = ggml_mul(fx.ctx, nrm, gw);
+        ggml_tensor * q   = ggml_mul_mat(fx.ctx, wq, mul);
+        ggml_tensor * q2  = ggml_add(fx.ctx, q, aux);
+        ggml_tensor * k   = ggml_mul_mat(fx.ctx, wk, mul); // lives in next backend slice!
+        for (ggml_tensor * t : { x, gw, wq, wk, aux, nrm, mul, q, q2, k }) fx.alloc_tensor(t);
+        ggml_build_forward_expand(fx.cg, q2);
+        ggml_build_forward_expand(fx.cg, k);
 
-        ggml_tensor * nodes[3] = { &mul, &q, &add };
-        ggml_cgraph cg{};
-        cg.nodes   = nodes;
-        cg.n_nodes = 3;
-
-        const auto r = ai_analyze_skip_f32_store(&cg, 0, &mul, 1, [](const ggml_tensor *) { return true; });
-        CHECK(!r.can_skip, "Case 6 rejects residual ADD reader");
+        // Slice ends right after q2, BEFORE k (so mul has 2 total uses in full graph, only 1 in slice!)
+        const int k_idx = fx.find_node(fx.cg, k);
+        ggml_cgraph slice = ggml_graph_view(fx.cg, 0, k_idx);
+        const int pidx = fx.find_node(&slice, mul);
+        const auto r = ai_analyze_skip_f32_store(&slice, pidx, mul, 1, /*eval_cb_active=*/false, real_ai65nl_consumer_matches);
+        CHECK(!r.can_skip && std::strcmp(r.reject_reason, "external_slice_consumer") == 0,
+              "Case 6 (B1) rejects out-of-slice consumer via use_count check");
     }
 
-    // Case 7: Unsafe non-matching consumer (e.g. one of Q/K/V uses a different format / FP32 path)
+    // Case 7 (B1): Out-of-slice consumer of a trivial VIEW/RESHAPE MUST reject!
     {
-        ggml_tensor mul = make_fake_tensor(GGML_OP_MUL, buf_a, 128, 32);
-        ggml_tensor w   = make_fake_tensor(GGML_OP_NONE, buf_w, 128, 64);
-        ggml_tensor q   = make_fake_tensor(GGML_OP_MUL_MAT, buf_o1, 64, 32);
-        ggml_tensor k   = make_fake_tensor(GGML_OP_MUL_MAT, buf_o2, 64, 32);
-        q.src[0] = &w; q.src[1] = &mul;
-        k.src[0] = &w; k.src[1] = &mul;
+        GraphFixture fx;
+        ggml_tensor * x   = ggml_new_tensor_2d(fx.ctx, GGML_TYPE_F32, 128, 32);
+        ggml_tensor * gw  = ggml_new_tensor_1d(fx.ctx, GGML_TYPE_F32, 128);
+        ggml_tensor * wq  = ggml_new_tensor_2d(fx.ctx, GGML_TYPE_AI65NL, 128, 64);
+        ggml_tensor * wk  = ggml_new_tensor_2d(fx.ctx, GGML_TYPE_AI65NL, 128, 64);
+        ggml_tensor * aux = ggml_new_tensor_3d(fx.ctx, GGML_TYPE_F32, 64, 16, 2);
+        ggml_tensor * nrm = ggml_rms_norm(fx.ctx, x, 1e-5f);
+        ggml_tensor * mul = ggml_mul(fx.ctx, nrm, gw);
+        ggml_tensor * rsh = ggml_reshape_3d(fx.ctx, mul, 128, 16, 2);
+        ggml_tensor * q   = ggml_mul_mat(fx.ctx, wq, rsh);
+        ggml_tensor * q2  = ggml_add(fx.ctx, q, aux);
+        ggml_tensor * k   = ggml_mul_mat(fx.ctx, wk, rsh); // external consumer of view rsh!
+        for (ggml_tensor * t : { x, gw, wq, wk, aux, nrm, mul, rsh, q, q2, k }) fx.alloc_tensor(t);
+        ggml_build_forward_expand(fx.cg, q2);
+        ggml_build_forward_expand(fx.cg, k);
 
-        ggml_tensor * nodes[3] = { &mul, &q, &k };
-        ggml_cgraph cg{};
-        cg.nodes   = nodes;
-        cg.n_nodes = 3;
-
-        const auto r = ai_analyze_skip_f32_store(&cg, 0, &mul, 1, [&](const ggml_tensor * n) { return n == &q; });
-        CHECK(!r.can_skip, "Case 7 rejects non-guaranteed sibling consumer");
+        const int k_idx = fx.find_node(fx.cg, k);
+        ggml_cgraph slice = ggml_graph_view(fx.cg, 0, k_idx);
+        const int pidx = fx.find_node(&slice, mul);
+        const auto r = ai_analyze_skip_f32_store(&slice, pidx, mul, 1, /*eval_cb_active=*/false, real_ai65nl_consumer_matches);
+        CHECK(!r.can_skip && std::strcmp(r.reject_reason, "external_slice_consumer") == 0,
+              "Case 7 (B1) rejects out-of-slice consumer of trivial view");
     }
 
-    // Case 8: Unsafe VIEW into ADD reader
+    // Case 8 (B1): Slice ending right on last consumer (last_use_idx == n_nodes - 1) MUST reject
     {
-        ggml_tensor mul = make_fake_tensor(GGML_OP_MUL, buf_a, 128, 32);
-        ggml_tensor vw  = make_fake_tensor(GGML_OP_VIEW, buf_a, 128, 32);
-        vw.src[0]   = &mul;
-        vw.view_src = &mul;
-        ggml_tensor w   = make_fake_tensor(GGML_OP_NONE, buf_w, 128, 64);
-        ggml_tensor q   = make_fake_tensor(GGML_OP_MUL_MAT, buf_o1, 64, 32);
-        q.src[0] = &w; q.src[1] = &mul;
-        ggml_tensor add = make_fake_tensor(GGML_OP_ADD, buf_c, 128, 32);
-        add.src[0] = &vw;
-        add.src[1] = &vw;
+        GraphFixture fx;
+        ggml_tensor * gate = ggml_new_tensor_2d(fx.ctx, GGML_TYPE_F32, 128, 32);
+        ggml_tensor * up   = ggml_new_tensor_2d(fx.ctx, GGML_TYPE_F32, 128, 32);
+        ggml_tensor * w    = ggml_new_tensor_2d(fx.ctx, GGML_TYPE_AI65NL, 128, 64);
+        ggml_tensor * glu  = ggml_swiglu_split(fx.ctx, gate, up);
+        ggml_tensor * down = ggml_mul_mat(fx.ctx, w, glu);
+        for (ggml_tensor * t : { gate, up, w, glu, down }) fx.alloc_tensor(t);
+        ggml_build_forward_expand(fx.cg, down);
 
-        ggml_tensor * nodes[4] = { &mul, &vw, &q, &add };
-        ggml_cgraph cg{};
-        cg.nodes   = nodes;
-        cg.n_nodes = 4;
-
-        const auto r = ai_analyze_skip_f32_store(&cg, 0, &mul, 1, [](const ggml_tensor *) { return true; });
-        CHECK(!r.can_skip, "Case 8 rejects VIEW feeding ADD");
+        const int pidx = fx.find_node(fx.cg, glu);
+        const auto r = ai_analyze_skip_f32_store(fx.cg, pidx, glu, 1, /*eval_cb_active=*/false, real_ai65nl_consumer_matches);
+        CHECK(!r.can_skip && std::strcmp(r.reject_reason, "consumer_at_slice_end") == 0,
+              "Case 8 (B1) rejects consumer at slice end");
     }
 
-    // Case 9: Unsafe partial buffer overwrite hazard
+    // Case 9 (B2): MMQ / Q4_K consumer (e.g. fused gate/up/GLU) MUST reject!
     {
-        ggml_tensor mul = make_fake_tensor(GGML_OP_MUL, buf_a, 128, 32);
-        ggml_tensor w   = make_fake_tensor(GGML_OP_NONE, buf_w, 128, 64);
-        ggml_tensor q   = make_fake_tensor(GGML_OP_MUL_MAT, buf_o1, 64, 32);
-        q.src[0] = &w; q.src[1] = &mul;
-        ggml_tensor other = make_fake_tensor(GGML_OP_NONE, buf_b, 128, 8);
-        ggml_tensor part  = make_fake_tensor(GGML_OP_SCALE, buf_a + 128 * 4, 128, 8);
-        part.src[0] = &other;
+        GraphFixture fx;
+        ggml_tensor * x   = ggml_new_tensor_2d(fx.ctx, GGML_TYPE_F32, 256, 32);
+        ggml_tensor * gw  = ggml_new_tensor_1d(fx.ctx, GGML_TYPE_F32, 256);
+        ggml_tensor * wg  = ggml_new_tensor_2d(fx.ctx, GGML_TYPE_Q4_K, 256, 256);
+        ggml_tensor * wu  = ggml_new_tensor_2d(fx.ctx, GGML_TYPE_Q4_K, 256, 256);
+        ggml_tensor * nrm = ggml_rms_norm(fx.ctx, x, 1e-5f);
+        ggml_tensor * mul = ggml_mul(fx.ctx, nrm, gw);
+        ggml_tensor * g   = ggml_mul_mat(fx.ctx, wg, mul);
+        ggml_tensor * u   = ggml_mul_mat(fx.ctx, wu, mul);
+        ggml_tensor * glu = ggml_swiglu_split(fx.ctx, g, u);
+        for (ggml_tensor * t : { x, gw, wg, wu, nrm, mul, g, u, glu }) fx.alloc_tensor(t);
+        ggml_build_forward_expand(fx.cg, glu);
 
-        ggml_tensor * nodes[3] = { &mul, &q, &part };
-        ggml_cgraph cg{};
-        cg.nodes   = nodes;
-        cg.n_nodes = 3;
-
-        const auto r = ai_analyze_skip_f32_store(&cg, 0, &mul, 1, [](const ggml_tensor *) { return true; });
-        CHECK(!r.can_skip, "Case 9 rejects partial buffer overwrite");
+        const int pidx = fx.find_node(fx.cg, mul);
+        const auto r = ai_analyze_skip_f32_store(fx.cg, pidx, mul, 2, /*eval_cb_active=*/false, real_ai65nl_consumer_matches);
+        CHECK(!r.can_skip && std::strcmp(r.reject_reason, "consumer_not_guaranteed") == 0,
+              "Case 9 (B2) rejects MMQ/Q4_K fused gate/up/GLU consumer");
     }
 
-    // Case 10: Unsafe intervening RMS_NORM producer between Q and K (eviction hazard)
+    // Case 10 (B2): T = 8 AI65NL consumer (runs a16/verify_fast decode path) MUST reject!
     {
-        ggml_tensor mul   = make_fake_tensor(GGML_OP_MUL, buf_a, 128, 32);
-        ggml_tensor w     = make_fake_tensor(GGML_OP_NONE, buf_w, 128, 64);
-        ggml_tensor q     = make_fake_tensor(GGML_OP_MUL_MAT, buf_o1, 64, 32);
-        ggml_tensor other = make_fake_tensor(GGML_OP_NONE, buf_b, 128, 32);
-        ggml_tensor mid   = make_fake_tensor(GGML_OP_RMS_NORM, buf_c, 128, 32);
-        mid.src[0] = &other;
-        ggml_tensor k     = make_fake_tensor(GGML_OP_MUL_MAT, buf_o2, 64, 32);
-        q.src[0] = &w; q.src[1] = &mul;
-        k.src[0] = &w; k.src[1] = &mul;
+        GraphFixture fx;
+        ggml_tensor * gate = ggml_new_tensor_2d(fx.ctx, GGML_TYPE_F32, 128, 8);
+        ggml_tensor * up   = ggml_new_tensor_2d(fx.ctx, GGML_TYPE_F32, 128, 8);
+        ggml_tensor * w    = ggml_new_tensor_2d(fx.ctx, GGML_TYPE_AI65NL, 128, 64);
+        ggml_tensor * res  = ggml_new_tensor_2d(fx.ctx, GGML_TYPE_F32, 64, 8);
+        ggml_tensor * glu  = ggml_swiglu_split(fx.ctx, gate, up);
+        ggml_tensor * down = ggml_mul_mat(fx.ctx, w, glu);
+        ggml_tensor * out  = ggml_add(fx.ctx, down, res);
+        for (ggml_tensor * t : { gate, up, w, res, glu, down, out }) fx.alloc_tensor(t);
+        ggml_build_forward_expand(fx.cg, out);
 
-        ggml_tensor * nodes[4] = { &mul, &q, &mid, &k };
-        ggml_cgraph cg{};
-        cg.nodes   = nodes;
-        cg.n_nodes = 4;
-
-        const auto r = ai_analyze_skip_f32_store(&cg, 0, &mul, 2, [](const ggml_tensor *) { return true; });
-        CHECK(!r.can_skip, "Case 10 rejects intervening producer between consumers");
+        const int pidx = fx.find_node(fx.cg, glu);
+        const auto r = ai_analyze_skip_f32_store(fx.cg, pidx, glu, 1, /*eval_cb_active=*/false, real_ai65nl_consumer_matches);
+        CHECK(!r.can_skip && std::strcmp(r.reject_reason, "consumer_not_guaranteed") == 0,
+              "Case 10 (B2) rejects T <= 8 AI65NL consumer");
     }
 
-    // Case 11: Unsafe prod_out passed as src[0] instead of src[1]
+    // Case 11 (M1): Intervening unrelated MUL_MAT between Q and K MUST reject!
     {
-        ggml_tensor mul = make_fake_tensor(GGML_OP_MUL, buf_a, 128, 32);
-        ggml_tensor x   = make_fake_tensor(GGML_OP_NONE, buf_b, 128, 16);
-        ggml_tensor mm  = make_fake_tensor(GGML_OP_MUL_MAT, buf_o1, 32, 16);
-        mm.src[0] = &mul;
-        mm.src[1] = &x;
+        GraphFixture fx;
+        ggml_tensor * x   = ggml_new_tensor_2d(fx.ctx, GGML_TYPE_F32, 128, 32);
+        ggml_tensor * gw  = ggml_new_tensor_1d(fx.ctx, GGML_TYPE_F32, 128);
+        ggml_tensor * wq  = ggml_new_tensor_2d(fx.ctx, GGML_TYPE_AI65NL, 128, 64);
+        ggml_tensor * wk  = ggml_new_tensor_2d(fx.ctx, GGML_TYPE_AI65NL, 128, 64);
+        ggml_tensor * wo  = ggml_new_tensor_2d(fx.ctx, GGML_TYPE_AI65NL, 128, 64);
+        ggml_tensor * z   = ggml_new_tensor_2d(fx.ctx, GGML_TYPE_F32, 128, 32);
+        ggml_tensor * nrm = ggml_rms_norm(fx.ctx, x, 1e-5f);
+        ggml_tensor * mul = ggml_mul(fx.ctx, nrm, gw);
+        ggml_tensor * q   = ggml_mul_mat(fx.ctx, wq, mul);
+        ggml_tensor * mid = ggml_mul_mat(fx.ctx, wo, z); // intervening unrelated MUL_MAT
+        ggml_tensor * k   = ggml_mul_mat(fx.ctx, wk, mul);
+        ggml_tensor * s1  = ggml_add(fx.ctx, q, mid);
+        ggml_tensor * s2  = ggml_add(fx.ctx, s1, k);
+        for (ggml_tensor * t : { x, gw, wq, wk, wo, z, nrm, mul, q, mid, k, s1, s2 }) fx.alloc_tensor(t);
+        ggml_build_forward_expand(fx.cg, q);
+        ggml_build_forward_expand(fx.cg, mid);
+        ggml_build_forward_expand(fx.cg, k);
+        ggml_build_forward_expand(fx.cg, s2);
 
-        ggml_tensor * nodes[2] = { &mul, &mm };
-        ggml_cgraph cg{};
-        cg.nodes   = nodes;
-        cg.n_nodes = 2;
-
-        const auto r = ai_analyze_skip_f32_store(&cg, 0, &mul, 1, [](const ggml_tensor *) { return true; });
-        CHECK(!r.can_skip, "Case 11 rejects prod_out used as src[0]");
+        const int pidx = fx.find_node(fx.cg, mul);
+        const auto r = ai_analyze_skip_f32_store(fx.cg, pidx, mul, 2, /*eval_cb_active=*/false, real_ai65nl_consumer_matches);
+        CHECK(!r.can_skip && std::strcmp(r.reject_reason, "intervening_op") == 0,
+              "Case 11 (M1) rejects intervening unrelated MUL_MAT between consumers");
     }
 
-    std::printf("  11/11 graph safety cases checked.\n");
+    // Case 12 (M1): Intervening RMS_NORM between Q and K MUST reject!
+    {
+        GraphFixture fx;
+        ggml_tensor * x   = ggml_new_tensor_2d(fx.ctx, GGML_TYPE_F32, 128, 32);
+        ggml_tensor * gw  = ggml_new_tensor_1d(fx.ctx, GGML_TYPE_F32, 128);
+        ggml_tensor * wq  = ggml_new_tensor_2d(fx.ctx, GGML_TYPE_AI65NL, 128, 64);
+        ggml_tensor * wk  = ggml_new_tensor_2d(fx.ctx, GGML_TYPE_AI65NL, 128, 64);
+        ggml_tensor * z   = ggml_new_tensor_2d(fx.ctx, GGML_TYPE_F32, 128, 32);
+        ggml_tensor * nrm = ggml_rms_norm(fx.ctx, x, 1e-5f);
+        ggml_tensor * mul = ggml_mul(fx.ctx, nrm, gw);
+        ggml_tensor * q   = ggml_mul_mat(fx.ctx, wq, mul);
+        ggml_tensor * mid = ggml_rms_norm(fx.ctx, z, 1e-5f);
+        ggml_tensor * k   = ggml_mul_mat(fx.ctx, wk, mul);
+        ggml_tensor * out = ggml_add(fx.ctx, q, k);
+        for (ggml_tensor * t : { x, gw, wq, wk, z, nrm, mul, q, mid, k, out }) fx.alloc_tensor(t);
+        ggml_build_forward_expand(fx.cg, q);
+        ggml_build_forward_expand(fx.cg, mid);
+        ggml_build_forward_expand(fx.cg, k);
+        ggml_build_forward_expand(fx.cg, out);
+
+        const int pidx = fx.find_node(fx.cg, mul);
+        const auto r = ai_analyze_skip_f32_store(fx.cg, pidx, mul, 2, /*eval_cb_active=*/false, real_ai65nl_consumer_matches);
+        CHECK(!r.can_skip && std::strcmp(r.reject_reason, "intervening_op") == 0,
+              "Case 12 (M1) rejects intervening RMS_NORM between consumers");
+    }
+
+    // Case 13: Unsafe GGML_TENSOR_FLAG_OUTPUT on producer
+    {
+        GraphFixture fx;
+        ggml_tensor * gate = ggml_new_tensor_2d(fx.ctx, GGML_TYPE_F32, 128, 32);
+        ggml_tensor * up   = ggml_new_tensor_2d(fx.ctx, GGML_TYPE_F32, 128, 32);
+        ggml_tensor * w    = ggml_new_tensor_2d(fx.ctx, GGML_TYPE_AI65NL, 128, 64);
+        ggml_tensor * res  = ggml_new_tensor_2d(fx.ctx, GGML_TYPE_F32, 64, 32);
+        ggml_tensor * glu  = ggml_swiglu_split(fx.ctx, gate, up);
+        glu->flags |= GGML_TENSOR_FLAG_OUTPUT;
+        ggml_tensor * down = ggml_mul_mat(fx.ctx, w, glu);
+        ggml_tensor * out  = ggml_add(fx.ctx, down, res);
+        for (ggml_tensor * t : { gate, up, w, res, glu, down, out }) fx.alloc_tensor(t);
+        ggml_build_forward_expand(fx.cg, out);
+
+        const int pidx = fx.find_node(fx.cg, glu);
+        const auto r = ai_analyze_skip_f32_store(fx.cg, pidx, glu, 1, /*eval_cb_active=*/false, real_ai65nl_consumer_matches);
+        CHECK(!r.can_skip && std::strcmp(r.reject_reason, "prod_flagged") == 0,
+              "Case 13 rejects GGML_TENSOR_FLAG_OUTPUT");
+    }
+
+    // Case 14: Unsafe residual ADD reading prod_out alongside MUL_MAT
+    {
+        GraphFixture fx;
+        ggml_tensor * x   = ggml_new_tensor_2d(fx.ctx, GGML_TYPE_F32, 128, 32);
+        ggml_tensor * gw  = ggml_new_tensor_1d(fx.ctx, GGML_TYPE_F32, 128);
+        ggml_tensor * wq  = ggml_new_tensor_2d(fx.ctx, GGML_TYPE_AI65NL, 128, 64);
+        ggml_tensor * nrm = ggml_rms_norm(fx.ctx, x, 1e-5f);
+        ggml_tensor * mul = ggml_mul(fx.ctx, nrm, gw);
+        ggml_tensor * q   = ggml_mul_mat(fx.ctx, wq, mul);
+        ggml_tensor * add = ggml_add(fx.ctx, mul, x);
+        for (ggml_tensor * t : { x, gw, wq, nrm, mul, q, add }) fx.alloc_tensor(t);
+        ggml_build_forward_expand(fx.cg, q);
+        ggml_build_forward_expand(fx.cg, add);
+
+        const int pidx = fx.find_node(fx.cg, mul);
+        const auto r = ai_analyze_skip_f32_store(fx.cg, pidx, mul, 1, /*eval_cb_active=*/false, real_ai65nl_consumer_matches);
+        CHECK(!r.can_skip && std::strcmp(r.reject_reason, "non_matching_reader") == 0,
+              "Case 14 rejects residual ADD reader");
+    }
+
+    // Case 15: Unsafe VIEW feeding ADD
+    {
+        GraphFixture fx;
+        ggml_tensor * x   = ggml_new_tensor_2d(fx.ctx, GGML_TYPE_F32, 128, 32);
+        ggml_tensor * gw  = ggml_new_tensor_1d(fx.ctx, GGML_TYPE_F32, 128);
+        ggml_tensor * wq  = ggml_new_tensor_2d(fx.ctx, GGML_TYPE_AI65NL, 128, 64);
+        ggml_tensor * nrm = ggml_rms_norm(fx.ctx, x, 1e-5f);
+        ggml_tensor * mul = ggml_mul(fx.ctx, nrm, gw);
+        ggml_tensor * vw  = ggml_view_2d(fx.ctx, mul, 128, 32, mul->nb[1], 0);
+        ggml_tensor * q   = ggml_mul_mat(fx.ctx, wq, mul);
+        ggml_tensor * add = ggml_add(fx.ctx, vw, x);
+        for (ggml_tensor * t : { x, gw, wq, nrm, mul, vw, q, add }) fx.alloc_tensor(t);
+        ggml_build_forward_expand(fx.cg, q);
+        ggml_build_forward_expand(fx.cg, add);
+
+        const int pidx = fx.find_node(fx.cg, mul);
+        const auto r = ai_analyze_skip_f32_store(fx.cg, pidx, mul, 1, /*eval_cb_active=*/false, real_ai65nl_consumer_matches);
+        CHECK(!r.can_skip && std::strcmp(r.reject_reason, "non_matching_reader") == 0,
+              "Case 15 rejects VIEW feeding ADD");
+    }
+
+    // Case 16: Unsafe partial buffer overwrite hazard
+    {
+        GraphFixture fx;
+        ggml_tensor * x     = ggml_new_tensor_2d(fx.ctx, GGML_TYPE_F32, 128, 32);
+        ggml_tensor * gw    = ggml_new_tensor_1d(fx.ctx, GGML_TYPE_F32, 128);
+        ggml_tensor * wq    = ggml_new_tensor_2d(fx.ctx, GGML_TYPE_AI65NL, 128, 64);
+        ggml_tensor * other = ggml_new_tensor_2d(fx.ctx, GGML_TYPE_F32, 128, 8);
+        ggml_tensor * nrm   = ggml_rms_norm(fx.ctx, x, 1e-5f);
+        ggml_tensor * mul   = ggml_mul(fx.ctx, nrm, gw);
+        ggml_tensor * q     = ggml_mul_mat(fx.ctx, wq, mul);
+        ggml_tensor * part  = ggml_scale(fx.ctx, other, 1.5f);
+        for (ggml_tensor * t : { x, gw, wq, other, nrm, mul, q, part }) fx.alloc_tensor(t);
+        part->data = static_cast<uint8_t *>(mul->data) + 128 * sizeof(float);
+        ggml_build_forward_expand(fx.cg, q);
+        ggml_build_forward_expand(fx.cg, part);
+
+        const int pidx = fx.find_node(fx.cg, mul);
+        const auto r = ai_analyze_skip_f32_store(fx.cg, pidx, mul, 1, /*eval_cb_active=*/false, real_ai65nl_consumer_matches);
+        CHECK(!r.can_skip && std::strcmp(r.reject_reason, "buffer_overwrite_hazard") == 0,
+              "Case 16 rejects partial buffer overwrite hazard");
+    }
+
+    // Case 17: Unsafe prod_out passed as src[0] of MUL_MAT
+    {
+        GraphFixture fx;
+        ggml_tensor * x   = ggml_new_tensor_2d(fx.ctx, GGML_TYPE_F32, 128, 32);
+        ggml_tensor * gw  = ggml_new_tensor_1d(fx.ctx, GGML_TYPE_F32, 128);
+        ggml_tensor * y   = ggml_new_tensor_2d(fx.ctx, GGML_TYPE_F32, 128, 16);
+        ggml_tensor * res = ggml_new_tensor_2d(fx.ctx, GGML_TYPE_F32, 32, 16);
+        ggml_tensor * nrm = ggml_rms_norm(fx.ctx, x, 1e-5f);
+        ggml_tensor * mul = ggml_mul(fx.ctx, nrm, gw);
+        ggml_tensor * mm  = ggml_mul_mat(fx.ctx, mul, y);
+        ggml_tensor * out = ggml_add(fx.ctx, mm, res);
+        for (ggml_tensor * t : { x, gw, y, res, nrm, mul, mm, out }) fx.alloc_tensor(t);
+        ggml_build_forward_expand(fx.cg, out);
+
+        const int pidx = fx.find_node(fx.cg, mul);
+        const auto r = ai_analyze_skip_f32_store(fx.cg, pidx, mul, 1, /*eval_cb_active=*/false, real_ai65nl_consumer_matches);
+        CHECK(!r.can_skip && std::strcmp(r.reject_reason, "non_matching_reader") == 0,
+              "Case 17 rejects prod_out used as src[0]");
+    }
+
+    // Case 18: Graph without visited_hash_set / use_counts MUST reject
+    {
+        ggml_cgraph empty_cg{};
+        ggml_tensor dummy{};
+        ggml_tensor * nodes[1] = { &dummy };
+        empty_cg.nodes   = nodes;
+        empty_cg.n_nodes = 1;
+        dummy.data = nodes;
+        const auto r = ai_analyze_skip_f32_store(&empty_cg, 0, &dummy, 1, /*eval_cb_active=*/false, real_ai65nl_consumer_matches);
+        CHECK(!r.can_skip && std::strcmp(r.reject_reason, "no_use_counts") == 0,
+              "Case 18 rejects graph without use_counts");
+    }
+
+    std::printf("  18/18 real-cgraph safety cases checked.\n");
 }
 
 static void eval_ai65nl_matvec_both(
@@ -422,7 +618,6 @@ static void test_outlier_split_accuracy() {
             for (int k = 0; k < K; ++k) {
                 x_mode[k] = norm(rng);
             }
-            // Add a coherent mode aligned with sign_bits[0..255] so rotated index 0 gets +200.0
             for (int i = 0; i < 256; ++i) {
                 const uint32_t sw = ai4_sign_bits[i >> 5];
                 const bool neg = ((sw >> (i & 31)) & 1u) != 0;
@@ -439,25 +634,68 @@ static void test_outlier_split_accuracy() {
         }
     }
 
-    // 2c. Stress test: sigma=3.5 with 10 equal spikes (exceeding MAX_PER_128=8) -> adaptive tightening
+    // 2c (M3). Genuine sigma=3.5 stress test where raw_cnt == 10 > AI_ACT_OUTLIER_MAX_PER_128 (4)!
+    // 7 elements at 10.0 + 3 graded top spikes at {10.5, 10.6, 10.7} + 118 zeros:
+    // rms = sqrt(1037.1 / 128) = 2.8465 -> 3.5*rms = 9.963 < 10.0 -> raw_cnt = 10 > 4!
+    // 1 step of thr *= 1.05f -> 10.461 -> tightens cleanly to final_cnt = 3 in [1..4]!
     {
         const int K = 128;
-        std::vector<float> xr(K, 0.01f);
+        std::vector<float> xr(K, 0.0f);
+        for (int i = 0; i < 7; ++i) {
+            xr[i * 3] = 10.0f;
+        }
+        xr[50]  = 10.5f;
+        xr[80]  = -10.6f;
+        xr[110] = 10.7f;
+
+        float sum_sq = 0.0f;
+        for (float v : xr) sum_sq += v * v;
+        const float rms = std::sqrt(sum_sq * (1.0f / 128.0f));
+        const float raw_thr = 3.5f * rms;
+        int raw_cnt = 0;
+        for (float v : xr) {
+            if (std::fabs(v) > raw_thr) raw_cnt++;
+        }
+        CHECK(raw_cnt == 10 && raw_cnt > AI_ACT_OUTLIER_MAX_PER_128,
+              "2c precondition: genuine 10 raw outliers exceed 3.5*rms > MAX_PER_128=4");
+
+        std::vector<int8_t> q(K);
+        std::vector<float>  s(1);
+        std::vector<ai_act_outlier_entry> out;
+        ai_act_s128_split_row_cpu(xr.data(), K, 3.5f, true, q.data(), s.data(), out);
+        CHECK(out.size() == 3 && out.size() <= (size_t) AI_ACT_OUTLIER_MAX_PER_128,
+              "2c adaptive tightening isolates top 3 spikes (1 <= final <= 4)");
+        for (size_t i = 0; i < out.size(); ++i) {
+            CHECK(q[out[i].k_col] == 0, "2c marked outlier lane zeroed in INT8 vector");
+            CHECK(out[i].val == xr[out[i].k_col], "2c outlier value preserved exactly");
+            if (i > 0) {
+                CHECK(out[i - 1].k_col < out[i].k_col, "2c strict ascending k_col deterministic ordering");
+            }
+        }
+        // Verify non-extracted spikes (at 10.0) were NOT zeroed!
+        CHECK(q[0] == 127, "2c unextracted 10.0 lane preserved at full INT8 range (0 dropped outliers)");
+        std::printf("  sigma=3.5 tightening stress: raw_cnt=%d -> final_cnt=%zu (MAX_PER_128=%d, ascending k_col)\n",
+            raw_cnt, out.size(), AI_ACT_OUTLIER_MAX_PER_128);
+    }
+
+    // 2d. 10 equal spikes at sigma=3.5 -> tightens past all 10 cleanly with 0 dropped lanes
+    {
+        const int K = 128;
+        std::vector<float> xr(K, 0.0f);
         for (int i = 0; i < 10; ++i) {
-            xr[i] = 10.0f + (float) i * 1.5f; // 10 large elements, graded so tightening isolates top <= 8
+            xr[i] = 10.0f;
         }
         std::vector<int8_t> q(K);
         std::vector<float>  s(1);
         std::vector<ai_act_outlier_entry> out;
         ai_act_s128_split_row_cpu(xr.data(), K, 3.5f, true, q.data(), s.data(), out);
-        CHECK(out.size() <= (size_t) AI_ACT_OUTLIER_MAX_PER_128, "adaptive tightening respects MAX_PER_128=8");
-        // Verify zero marked lanes left non-zero in q
-        for (const auto & e : out) {
-            CHECK(q[e.k_col] == 0, "marked outlier lane zeroed in INT8 vector");
+        CHECK(out.empty(), "2d 10 equal spikes tighten cleanly to 0 extracted");
+        for (int i = 0; i < 10; ++i) {
+            CHECK(q[i] == 127, "2d all 10 equal lanes intact in INT8 when none extracted");
         }
     }
 
-    // 2d. Zero & tiny subnormal vectors -> 0 outliers, 0 NaNs
+    // 2e. Zero & tiny subnormal vectors -> 0 outliers, 0 NaNs
     {
         const int K = 256;
         for (float val : { 0.0f, 1e-20f }) {

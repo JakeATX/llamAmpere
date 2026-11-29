@@ -305,6 +305,10 @@ extern "C" {
 #    define GGML_BACKEND_DL_SCORE_IMPL(score_fn)
 #endif
 
+    // True on the calling thread while ggml_backend_sched is running with an eval callback
+    // (or backend comparison) that may inspect intermediate tensor buffers outside normal graph edges.
+    GGML_API bool ggml_backend_sched_eval_cb_active(void);
+
 #ifdef  __cplusplus
 }
 #endif

@@ -10,11 +10,14 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <cstdlib>
 
 namespace {
 
 static std::atomic<uint64_t> g_ai_prefill_f32_skips{ 0 };
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
 static __device__ __forceinline__ float aipf_eval_glu_dev(
         int glu_kind, float gate, float up, const ink_situ_params & situ,
@@ -292,6 +295,8 @@ static __global__ void __launch_bounds__(BS) k_ai_prefill_norm_ai65_s128(
     }
 }
 
+#endif // !GGML_USE_HIP && !GGML_USE_MUSA
+
 } // namespace
 
 bool ggml_cuda_ai_prefill_fuse_on() {
@@ -314,12 +319,22 @@ void ggml_cuda_ai_prefill_f32_skip_note() {
     g_ai_prefill_f32_skips.fetch_add(1, std::memory_order_relaxed);
 }
 
+void ggml_cuda_ai_prefill_log_stats() {
+    if (!ggml_cuda_ai_prefill_fuse_on()) {
+        return;
+    }
+    const uint64_t skips = g_ai_prefill_f32_skips.load(std::memory_order_relaxed);
+    std::fprintf(stderr, "[ai-prefill-fuse] GGML_CUDA_AI_PREFILL_FUSE=1 prefill_f32_skips=%llu\n",
+        static_cast<unsigned long long>(skips));
+}
+
 void ggml_cuda_ai_prefill_launch_glu_ai65_s128(
         int glu_kind, const void * g, const void * u, float * out,
         int8_t * q, float * s, int K, int64_t rows, int64_t ne1,
         int64_t g_nb1, int64_t g_nb2, int64_t u_nb1, int64_t u_nb2,
         bool write_f32, const ink_situ_params & situ,
         float glu_limit, float oai_alpha, float oai_limit, cudaStream_t stream) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     const int xsh = ((K & 255) == 0) ? 1 : 0;
     const unsigned gx = xsh ? static_cast<unsigned>(((K / 256) + 3) / 4)
                             : static_cast<unsigned>(((K / 128) + 7) / 8);
@@ -345,8 +360,14 @@ void ggml_cuda_ai_prefill_launch_glu_ai65_s128(
         }
     }
     CUDA_CHECK(cudaGetLastError());
+#else
+    GGML_UNUSED_VARS(glu_kind, g, u, out, q, s, K, rows, ne1, g_nb1, g_nb2, u_nb1, u_nb2,
+        write_f32, situ, glu_limit, oai_alpha, oai_limit, stream);
+    GGML_ABORT("ai-prefill-fuse AI65NL S128 kernel is NVIDIA CUDA only");
+#endif
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 template <int BS, int XSH, bool HAS_ADD, bool WRITE_F32>
 static void aipf_launch_norm_ai65_one(
         const float * x, const float * r, float * add_dst, const float * w, float * mul_dst,
@@ -385,11 +406,13 @@ static void aipf_launch_norm_ai65_bs(
         else         aipf_launch_norm_ai65_wf<BS, 0, false>(x, r, add_dst, w, mul_dst, q, s, n_rows, K, eps, write_f32, grid, smem, stream);
     }
 }
+#endif
 
 void ggml_cuda_ai_prefill_launch_norm_ai65_s128(
         const float * x, const float * r, float * add_dst, const float * w, float * mul_dst,
         int8_t * q, float * s, int64_t n_rows, int K, float eps,
         bool write_f32, cudaStream_t stream) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     const int xsh = ((K & 255) == 0) ? 1 : 0;
     const size_t smem = static_cast<size_t>(K) * sizeof(float);
     const unsigned grid = static_cast<unsigned>(std::min<int64_t>(n_rows, 65535));
@@ -400,4 +423,8 @@ void ggml_cuda_ai_prefill_launch_norm_ai65_s128(
         aipf_launch_norm_ai65_bs<1024>(x, r, add_dst, w, mul_dst, q, s, n_rows, K, eps, xsh, has_add, write_f32, grid, smem, stream);
     }
     CUDA_CHECK(cudaGetLastError());
+#else
+    GGML_UNUSED_VARS(x, r, add_dst, w, mul_dst, q, s, n_rows, K, eps, write_f32, stream);
+    GGML_ABORT("ai-prefill-fuse AI65NL S128 kernel is NVIDIA CUDA only");
+#endif
 }

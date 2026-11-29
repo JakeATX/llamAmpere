@@ -6,9 +6,10 @@
 // Mathematical bound (Chebyshev / Markov inequality):
 //   For any real 128-vector v with rms = sqrt((1/128) sum_i v_i^2) > 0, the number of
 //   elements satisfying |v_i| > sigma * rms is strictly bounded by floor(128 / sigma^2).
-//   At sigma = 6.0, count <= 3 always; at sigma = 4.0, count <= 7 < 8 always.
-//   For user-supplied sigma < 4.0, iterative tightening (thr *= 1.25f) guarantees
-//   count <= AI_ACT_OUTLIER_MAX_PER_128 (8) with zero dropped marked outliers.
+//   At sigma = 6.0, count <= 3 < 4 always.
+//   For user-supplied sigma < 5.7, iterative tightening (thr *= 1.05f, up to 16 steps;
+//   3.5 * 1.05^16 = 7.64 > 6.0) guarantees count <= AI_ACT_OUTLIER_MAX_PER_128 (4)
+//   with zero dropped marked outliers.
 
 #include "../ggml-ai4.h"
 #include "../ggml-ai65nl.h"
@@ -19,7 +20,7 @@
 #include <cstring>
 #include <vector>
 
-static constexpr int   AI_ACT_OUTLIER_MAX_PER_128 = 8;
+static constexpr int   AI_ACT_OUTLIER_MAX_PER_128 = 4;
 static constexpr float AI_ACT_OUTLIER_MIN_RMS     = 1e-12f;
 
 struct ai_act_outlier_entry {
@@ -88,10 +89,10 @@ static inline void ai_act_s128_split_row_cpu(
                     }
                 }
                 if (cnt > 0) {
-                    // Chebyshev-safe tightening guarantees cnt <= 8 in at most 4 steps
-                    // without dropping any element above the final threshold.
-                    for (int iter = 0; iter < 8 && cnt > AI_ACT_OUTLIER_MAX_PER_128; ++iter) {
-                        thr *= 1.25f;
+                    // Chebyshev-safe tightening guarantees cnt <= 4 in at most 16 steps
+                    // (3.5 * 1.05^16 = 7.64 > 6.0) without dropping any element above the final threshold.
+                    for (int iter = 0; iter < 16 && cnt > AI_ACT_OUTLIER_MAX_PER_128; ++iter) {
+                        thr *= 1.05f;
                         cnt = 0;
                         for (int i = 0; i < 128; ++i) {
                             if (std::fabs(clean[i]) > thr) {

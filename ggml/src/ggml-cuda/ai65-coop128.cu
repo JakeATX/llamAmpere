@@ -2118,7 +2118,9 @@ void ggml_cuda_mul_mat_ai65nl(
         return;
     }
 
-    const bool outlier_split = ggml_cuda_ai_act_outlier_split_on();
+    // Outlier split strictly applies to prefill/batch (T > 8) so T = 1..8 decode/verify
+    // fast paths (a16 / verify_fast) stay 100% pure and unconfounded.
+    const bool outlier_split = (T > 8) && ggml_cuda_ai_act_outlier_split_on();
     if (!outlier_split) {
         if (ggml_cuda_ai65nl_verify_fast_try(ctx, src0, src1, dst)) {
             g_ai65_coop_fires[3].fetch_add(1, std::memory_order_relaxed);
@@ -2148,16 +2150,17 @@ void ggml_cuda_mul_mat_ai65nl(
                 ggml_cuda_pool_alloc<float>                s_buf(ctx.pool(), static_cast<size_t>(nt) * (K >> 7));
                 const uint32_t max_per_tok = ggml_cuda_ai_act_outlier_max_per_tok(static_cast<int>(K));
                 ggml_cuda_pool_alloc<ai_act_outlier_entry> out_buf(ctx.pool(), static_cast<size_t>(nt) * max_per_tok);
-                ggml_cuda_pool_alloc<uint32_t>             cnt_buf(ctx.pool(), static_cast<size_t>(nt));
+                ggml_cuda_pool_alloc<uint8_t>              gcnt_buf(ctx.pool(), static_cast<size_t>(nt) * (K >> 7));
+                ggml_cuda_pool_alloc<uint32_t>             tany_buf(ctx.pool(), static_cast<size_t>(nt));
 
                 ggml_cuda_ai65nl_launch_act_s128_outlier_split(
-                    X_chunk, q_buf.get(), s_buf.get(), out_buf.get(), cnt_buf.get(),
+                    X_chunk, q_buf.get(), s_buf.get(), out_buf.get(), gcnt_buf.get(), tany_buf.get(),
                     static_cast<int>(K), nt, ggml_cuda_ai_act_outlier_sigma(), stream);
                 ai65nl_dense_dispatch_prequant(
                     reinterpret_cast<const uint8_t *>(src0->data), q_buf.get(), s_buf.get(), Y_chunk,
                     M, nt, K, lut_mode, device, stream);
                 ggml_cuda_ai65nl_launch_outlier_epilogue(
-                    reinterpret_cast<const uint8_t *>(src0->data), out_buf.get(), cnt_buf.get(), Y_chunk,
+                    reinterpret_cast<const uint8_t *>(src0->data), out_buf.get(), gcnt_buf.get(), tany_buf.get(), Y_chunk,
                     static_cast<int>(M), nt, static_cast<int>(K), stream);
                 continue;
             }
@@ -2165,11 +2168,14 @@ void ggml_cuda_mul_mat_ai65nl(
             const int8_t * pre_q = nullptr;
             const float  * pre_s = nullptr;
             if (t0 == 0 && nt == T && ggml_cuda_ai_prefill_fuse_on() &&
-                    ggml_cuda_prefill_ai4_take(ctx, src1, nt, static_cast<int>(K), xsh, AI_PREFILL_VARIANT_AI65_S128, pre_q, pre_s)) {
+                    ggml_cuda_prefill_ai4_take(ctx, src1, nt, static_cast<int>(K), xsh, AI_PREFILL_VARIANT_AI65_S128, pre_q, pre_s, 1)) {
                 ai65nl_dense_dispatch_prequant(
                     reinterpret_cast<const uint8_t *>(src0->data), pre_q, pre_s, Y_chunk,
                     M, nt, K, lut_mode, device, stream);
                 continue;
+            }
+            if (ggml_cuda_ai_prefill_fuse_on()) {
+                ggml_cuda_prefill_assert_not_skipped(ctx, src1);
             }
 
             ggml_cuda_pool_alloc<int8_t> q_buf(ctx.pool(), static_cast<size_t>(nt) * K);
@@ -2207,7 +2213,7 @@ bool ggml_cuda_ai65nl_coop_group_try(
     if (T < 2) {
         return false;
     }
-    const bool outlier_split = ggml_cuda_ai_act_outlier_split_on();
+    const bool outlier_split = (T > 8) && ggml_cuda_ai_act_outlier_split_on();
     // Defer to a16 if user forced GGML_CUDA_AI65NL_A16_MAXT >= T or MMV_FEW=0 at T <= 8
     if (!outlier_split) {
         const int a16_maxt = ai65nl_coop_env_int("GGML_CUDA_AI65NL_A16_MAXT", ai65nl_mmv_few_on() ? 1 : 8);
@@ -2247,11 +2253,12 @@ bool ggml_cuda_ai65nl_coop_group_try(
             ggml_cuda_pool_alloc<float>                s_buf(ctx.pool(), static_cast<size_t>(nt) * (K >> 7));
             const uint32_t max_per_tok = ggml_cuda_ai_act_outlier_max_per_tok(static_cast<int>(K));
             ggml_cuda_pool_alloc<ai_act_outlier_entry> out_buf(ctx.pool(), static_cast<size_t>(nt) * max_per_tok);
-            ggml_cuda_pool_alloc<uint32_t>             cnt_buf(ctx.pool(), static_cast<size_t>(nt));
+            ggml_cuda_pool_alloc<uint8_t>              gcnt_buf(ctx.pool(), static_cast<size_t>(nt) * (K >> 7));
+            ggml_cuda_pool_alloc<uint32_t>             tany_buf(ctx.pool(), static_cast<size_t>(nt));
 
             // Quantize & extract outliers ONCE for all n projections in the group!
             ggml_cuda_ai65nl_launch_act_s128_outlier_split(
-                X_chunk, q_buf.get(), s_buf.get(), out_buf.get(), cnt_buf.get(),
+                X_chunk, q_buf.get(), s_buf.get(), out_buf.get(), gcnt_buf.get(), tany_buf.get(),
                 static_cast<int>(K), nt, ggml_cuda_ai_act_outlier_sigma(), stream);
             for (int j = 0; j < n; ++j) {
                 const ggml_tensor * w = dsts[j]->src[0];
@@ -2261,7 +2268,7 @@ bool ggml_cuda_ai65nl_coop_group_try(
                     reinterpret_cast<const uint8_t *>(w->data), q_buf.get(), s_buf.get(), Y_chunk,
                     M, nt, K, lut_mode, device, stream);
                 ggml_cuda_ai65nl_launch_outlier_epilogue(
-                    reinterpret_cast<const uint8_t *>(w->data), out_buf.get(), cnt_buf.get(), Y_chunk,
+                    reinterpret_cast<const uint8_t *>(w->data), out_buf.get(), gcnt_buf.get(), tany_buf.get(), Y_chunk,
                     static_cast<int>(M), nt, static_cast<int>(K), stream);
             }
             continue;
@@ -2270,7 +2277,7 @@ bool ggml_cuda_ai65nl_coop_group_try(
         const int8_t * pre_q = nullptr;
         const float  * pre_s = nullptr;
         if (t0 == 0 && nt == T && ggml_cuda_ai_prefill_fuse_on() &&
-                ggml_cuda_prefill_ai4_take(ctx, src1, nt, static_cast<int>(K), xsh, AI_PREFILL_VARIANT_AI65_S128, pre_q, pre_s)) {
+                ggml_cuda_prefill_ai4_take(ctx, src1, nt, static_cast<int>(K), xsh, AI_PREFILL_VARIANT_AI65_S128, pre_q, pre_s, n)) {
             for (int j = 0; j < n; ++j) {
                 const ggml_tensor * w = dsts[j]->src[0];
                 const int64_t M = w->ne[1];
@@ -2280,6 +2287,9 @@ bool ggml_cuda_ai65nl_coop_group_try(
                     M, nt, K, lut_mode, device, stream);
             }
             continue;
+        }
+        if (ggml_cuda_ai_prefill_fuse_on()) {
+            ggml_cuda_prefill_assert_not_skipped(ctx, src1);
         }
 
         ggml_cuda_pool_alloc<int8_t> q_buf(ctx.pool(), static_cast<size_t>(nt) * K);

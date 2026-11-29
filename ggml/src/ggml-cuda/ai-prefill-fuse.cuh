@@ -19,6 +19,7 @@ bool     ggml_cuda_ai_prefill_fuse_on();
 uint64_t ggml_cuda_ai_prefill_f32_skip_count();
 void     ggml_cuda_ai_prefill_f32_skip_reset();
 void     ggml_cuda_ai_prefill_f32_skip_note();
+void     ggml_cuda_ai_prefill_log_stats();
 
 // Fused GLU / SITU -> AI65NL S128 quantized activation (optional FP32 output write).
 void ggml_cuda_ai_prefill_launch_glu_ai65_s128(

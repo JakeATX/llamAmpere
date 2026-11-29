@@ -1,19 +1,24 @@
 // Clean-room online 6-sigma INT8 activation outlier splitting + sparse FP32 sidecar epilogue
 // for rotated S128 activations (AI65NL).
 //
-// Zero spills on SM 8.6, zero host syncs (CUDA-graph safe), zero-cost __any_sync fast skip
-// when a 128-element rotated group has no elements exceeding sigma * rms.
+// Zero spills on SM 8.6, zero host syncs (CUDA-graph safe), zero atomicAdd (100% bit-deterministic
+// ascending k_col ordering), zero-cost __any_sync fast skip when a 128-element rotated group has
+// no elements exceeding sigma * rms.
 
 #include "ai-act-outlier.cuh"
 #include "ai4.cuh"
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
+#include <cstdio>
 #include <cstdlib>
 
 namespace {
 
 static std::atomic<uint64_t> g_ai_act_outlier_fires{ 0 };
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
 __constant__ uint8_t d_ai_out_mag45[45] = {
      1,  3,  5,  7,  8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28,
@@ -44,7 +49,8 @@ static __device__ __forceinline__ uint32_t ai_out_pack4_s8(const float (&v)[8], 
 }
 
 // Per-128 half-warp (16 lanes x 8 floats = 128 elements) online sigma-RMS outlier extraction
-// and AI65NL S128 quantization. Uses explicit 16-lane hw_mask for full ITS warp convergence.
+// and AI65NL S128 quantization. Uses explicit 16-lane hw_mask for full ITS warp convergence
+// and deterministic fixed per-group slots (ZERO atomicAdd).
 static __device__ __forceinline__ void ai_out_split_and_quantize_128(
         float (&v)[8],
         int hl,
@@ -56,8 +62,11 @@ static __device__ __forceinline__ void ai_out_split_and_quantize_128(
         int8_t * __restrict__ Xq,
         float  * __restrict__ Xs,
         ai_act_outlier_entry * __restrict__ out_entries,
-        uint32_t * __restrict__ tok_cnt,
-        uint32_t max_per_tok) {
+        uint8_t  * __restrict__ grp_cnt,
+        uint32_t * __restrict__ tok_any) {
+    const int64_t nk = static_cast<int64_t>(K >> 7);
+    uint8_t written_cnt = 0u;
+
     // 1. Half-warp sum-of-squares -> RMS
     float sum_sq = 0.0f;
 #pragma unroll
@@ -90,10 +99,10 @@ static __device__ __forceinline__ void ai_out_split_and_quantize_128(
             total_cnt += __shfl_xor_sync(hw_mask, total_cnt, 4, 16);
             total_cnt += __shfl_xor_sync(hw_mask, total_cnt, 8, 16);
 
-            // Chebyshev-safe tightening: for sigma >= 4.0, total_cnt <= 7 < 8 always.
-            // Only runs if a caller lowered sigma < 4.0 and raw count exceeded 8.
-            for (int iter = 0; iter < 8 && total_cnt > AI_ACT_OUTLIER_MAX_PER_128; ++iter) {
-                thr *= 1.25f;
+            // Chebyshev-safe tightening: for sigma >= 6.0, total_cnt <= 3 < 4 always.
+            // Only runs if a caller lowered sigma and raw count exceeded 4 (3.5 * 1.05^16 = 7.64 > 6.0).
+            for (int iter = 0; iter < 16 && total_cnt > AI_ACT_OUTLIER_MAX_PER_128; ++iter) {
+                thr *= 1.05f;
                 mark_mask = 0u;
                 local_cnt = 0;
 #pragma unroll
@@ -111,7 +120,7 @@ static __device__ __forceinline__ void ai_out_split_and_quantize_128(
             }
 
             if (total_cnt > 0 && total_cnt <= AI_ACT_OUTLIER_MAX_PER_128) {
-                // Exclusive prefix sum across 16 lanes in the half-warp
+                // Exclusive prefix sum across 16 lanes in the half-warp -> strict ascending k_col order
                 int excl = local_cnt;
 #pragma unroll
                 for (int d = 1; d < 16; d <<= 1) {
@@ -122,31 +131,30 @@ static __device__ __forceinline__ void ai_out_split_and_quantize_128(
                 }
                 const int lane_off = excl - local_cnt;
 
-                uint32_t grp_base = 0u;
-                if (hl == 0) {
-                    grp_base = atomicAdd(tok_cnt + tok, static_cast<uint32_t>(total_cnt));
-                }
-                grp_base = __shfl_sync(hw_mask, grp_base, 0, 16);
-
-                ai_act_outlier_entry * const tok_out =
-                    out_entries + static_cast<int64_t>(tok) * max_per_tok;
+                ai_act_outlier_entry * const grp_out =
+                    out_entries + (static_cast<int64_t>(tok) * nk + u) * AI_ACT_OUTLIER_MAX_PER_128;
                 int wr = lane_off;
 #pragma unroll
                 for (int q = 0; q < 8; ++q) {
                     if ((mark_mask >> q) & 1u) {
-                        const uint32_t dst_idx = grp_base + static_cast<uint32_t>(wr);
-                        if (dst_idx < max_per_tok) {
-                            tok_out[dst_idx] = {
-                                static_cast<uint32_t>(u * 128 + hl * 8 + q),
-                                v[q]
-                            };
-                        }
+                        grp_out[wr] = {
+                            static_cast<uint32_t>(u * 128 + hl * 8 + q),
+                            v[q]
+                        };
                         v[q] = 0.0f;
                         wr++;
                     }
                 }
+                written_cnt = static_cast<uint8_t>(total_cnt);
+                if (hl == 0) {
+                    tok_any[tok] = 1u; // race-free constant store
+                }
             }
         }
+    }
+
+    if (hl == 0) {
+        grp_cnt[static_cast<int64_t>(tok) * nk + u] = written_cnt;
     }
 
     // 2. Quantize clean 128-element group with tight absmax/127 scale into AI65NL S128 layout.
@@ -161,7 +169,7 @@ static __device__ __forceinline__ void ai_out_split_and_quantize_128(
     amax = fmaxf(amax, __shfl_xor_sync(hw_mask, amax, 8, 16));
 
     if (hl == 0) {
-        Xs[static_cast<int64_t>(tok) * (K >> 7) + u] = amax * (1.0f / 127.0f);
+        Xs[static_cast<int64_t>(tok) * nk + u] = amax * (1.0f / 127.0f);
     }
     const float inv_s = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
     const uint32_t w0 = ai_out_pack4_s8(v, 0, inv_s);
@@ -181,11 +189,11 @@ static __global__ void __launch_bounds__(256) k_ai_act_s128_outlier_split_rot256
         int8_t               * __restrict__ Xq,
         float                * __restrict__ Xs,
         ai_act_outlier_entry * __restrict__ out_entries,
-        uint32_t             * __restrict__ tok_cnt,
+        uint8_t              * __restrict__ grp_cnt,
+        uint32_t             * __restrict__ tok_any,
         int K,
         int T,
-        float sigma,
-        uint32_t max_per_tok) {
+        float sigma) {
     const int nblocks = K >> 8;
     const int tid     = threadIdx.x;
     const int lane    = tid & 31;
@@ -220,7 +228,7 @@ static __global__ void __launch_bounds__(256) k_ai_act_s128_outlier_split_rot256
     const int u  = blk * 2 + (lane >> 4);
     const uint32_t hw_mask = (lane < 16) ? 0x0000FFFFu : 0xFFFF0000u;
 
-    ai_out_split_and_quantize_128(v, hl, hw_mask, tok, u, K, sigma, Xq, Xs, out_entries, tok_cnt, max_per_tok);
+    ai_out_split_and_quantize_128(v, hl, hw_mask, tok, u, K, sigma, Xq, Xs, out_entries, grp_cnt, tok_any);
 }
 
 template <bool ALIGNED16>
@@ -229,11 +237,11 @@ static __global__ void __launch_bounds__(256) k_ai_act_s128_outlier_split_rot128
         int8_t               * __restrict__ Xq,
         float                * __restrict__ Xs,
         ai_act_outlier_entry * __restrict__ out_entries,
-        uint32_t             * __restrict__ tok_cnt,
+        uint8_t              * __restrict__ grp_cnt,
+        uint32_t             * __restrict__ tok_any,
         int K,
         int T,
-        float sigma,
-        uint32_t max_per_tok) {
+        float sigma) {
     const int nblocks = K >> 7;
     const int tid     = threadIdx.x;
     const int lane    = tid & 31;
@@ -285,52 +293,78 @@ static __global__ void __launch_bounds__(256) k_ai_act_s128_outlier_split_rot128
         }
     }
 
-    ai_out_split_and_quantize_128(v, hl, hw_mask, tok, blk, K, sigma, Xq, Xs, out_entries, tok_cnt, max_per_tok);
+    ai_out_split_and_quantize_128(v, hl, hw_mask, tok, blk, K, sigma, Xq, Xs, out_entries, grp_cnt, tok_any);
 }
 
 // Sparse FP32 outlier correction epilogue for AI65NL dense weights W[M, K].
-// 128 threads = 8 slabs (128 output rows) per CTA; immediate early exit when tok_cnt[tok] == 0.
+// 128 threads = 8 slabs (128 output rows) per CTA; immediate early exit when tok_any[tok] == 0.
+// Scans 32 groups per iteration (32 * 4 = 128 max entries) in strictly ascending k_col order
+// for 100% bit-deterministic accumulation across runs.
 static __global__ void __launch_bounds__(128) k_ai65nl_outlier_epilogue(
         const uint8_t              * __restrict__ W,
         const ai_act_outlier_entry * __restrict__ out_entries,
-        const uint32_t             * __restrict__ tok_cnt,
+        const uint8_t              * __restrict__ grp_cnt,
+        const uint32_t             * __restrict__ tok_any,
         float                      * __restrict__ Y,
         int M,
-        int K,
-        uint32_t max_per_tok) {
+        int K) {
     const int tok = static_cast<int>(blockIdx.y);
-    const uint32_t raw_cnt = tok_cnt[tok];
-    if (raw_cnt == 0u) {
+    if (tok_any[tok] == 0u) {
         return;
     }
-    const uint32_t cnt = (raw_cnt < max_per_tok) ? raw_cnt : max_per_tok;
 
     const int tid = threadIdx.x;
     const int m   = static_cast<int>(blockIdx.x) * 128 + tid;
     const bool live_row = (m < M);
-    const int64_t nk    = K >> 7;
+    const int     nk    = K >> 7;
+    const int64_t nk64  = static_cast<int64_t>(nk);
     const int64_t slab  = m >> 4;
     const int     r     = m & 15;
-    const uint8_t * const W_slab = live_row ? (W + slab * nk * AI65NL_UNIT_BYTES) : nullptr;
+    const uint8_t * const W_slab = live_row ? (W + slab * nk64 * AI65NL_UNIT_BYTES) : nullptr;
 
     __shared__ uint32_t s_kcol[128];
     __shared__ float    s_val[128];
+    __shared__ uint32_t s_chunk_n;
 
+    const uint8_t * const tok_gcnt = grp_cnt + static_cast<int64_t>(tok) * nk64;
     const ai_act_outlier_entry * const tok_out =
-        out_entries + static_cast<int64_t>(tok) * max_per_tok;
+        out_entries + static_cast<int64_t>(tok) * nk64 * AI_ACT_OUTLIER_MAX_PER_128;
 
     float acc = 0.0f;
-    for (uint32_t base = 0u; base < cnt; base += 128u) {
-        const uint32_t tile_n = ((cnt - base) < 128u) ? (cnt - base) : 128u;
-        if (static_cast<uint32_t>(tid) < tile_n) {
-            const ai_act_outlier_entry e = tok_out[base + static_cast<uint32_t>(tid)];
-            s_kcol[tid] = e.k_col;
-            s_val[tid]  = e.val;
+    for (int u_base = 0; u_base < nk; u_base += 32) {
+        if (tid < 32) {
+            const int u = u_base + tid;
+            uint32_t c = (u < nk) ? static_cast<uint32_t>(tok_gcnt[u]) : 0u;
+            if (c > static_cast<uint32_t>(AI_ACT_OUTLIER_MAX_PER_128)) {
+                c = static_cast<uint32_t>(AI_ACT_OUTLIER_MAX_PER_128);
+            }
+            uint32_t excl = c;
+#pragma unroll
+            for (int d = 1; d < 32; d <<= 1) {
+                const uint32_t up = __shfl_up_sync(0xffffffffu, excl, d);
+                if (tid >= d) {
+                    excl += up;
+                }
+            }
+            const uint32_t lane_off = excl - c;
+            if (tid == 31) {
+                s_chunk_n = excl;
+            }
+            if (c > 0u) {
+                const ai_act_outlier_entry * const g_out =
+                    tok_out + static_cast<int64_t>(u) * AI_ACT_OUTLIER_MAX_PER_128;
+                for (uint32_t s = 0u; s < c; ++s) {
+                    const ai_act_outlier_entry e = g_out[s];
+                    s_kcol[lane_off + s] = e.k_col;
+                    s_val[lane_off + s]  = e.val;
+                }
+            }
         }
         __syncthreads();
 
-        if (live_row) {
-            for (uint32_t idx = 0u; idx < tile_n; ++idx) {
+        const uint32_t chunk_n = s_chunk_n;
+        if (chunk_n > 0u && live_row) {
+            for (uint32_t idx = 0u; idx < chunk_n; ++idx) {
                 const uint32_t k_col = s_kcol[idx];
                 const float    val   = s_val[idx];
                 const int64_t  u     = static_cast<int64_t>(k_col >> 7);
@@ -390,6 +424,8 @@ static __global__ void __launch_bounds__(128) k_ai65nl_outlier_epilogue(
     }
 }
 
+#endif // !GGML_USE_HIP && !GGML_USE_MUSA
+
 } // namespace
 
 bool ggml_cuda_ai_act_outlier_split_on() {
@@ -403,8 +439,15 @@ bool ggml_cuda_ai_act_outlier_split_on() {
 float ggml_cuda_ai_act_outlier_sigma() {
     static const float s = []() {
         const char * e = std::getenv("GGML_CUDA_AI_ACT_OUTLIER_SIGMA");
-        float v = (e != nullptr && e[0] != '\0') ? static_cast<float>(std::atof(e)) : 6.0f;
-        if (!(v >= 3.5f)) {
+        float v = 6.0f;
+        if (e != nullptr && e[0] != '\0') {
+            char * end = nullptr;
+            const float parsed = std::strtof(e, &end);
+            if (end != e && std::isfinite(parsed) && parsed > 0.0f) {
+                v = parsed;
+            }
+        }
+        if (v < 3.5f) {
             v = 3.5f;
         }
         if (v > 20.0f) {
@@ -423,21 +466,32 @@ void ggml_cuda_ai_act_outlier_fire_reset() {
     g_ai_act_outlier_fires.store(0, std::memory_order_relaxed);
 }
 
+void ggml_cuda_ai_act_outlier_log_stats() {
+    if (!ggml_cuda_ai_act_outlier_split_on()) {
+        return;
+    }
+    const uint64_t fires = g_ai_act_outlier_fires.load(std::memory_order_relaxed);
+    std::fprintf(stderr, "[ai-act-outlier] GGML_CUDA_AI_ACT_OUTLIER_SPLIT=1 sigma=%.2f fires=%llu\n",
+        static_cast<double>(ggml_cuda_ai_act_outlier_sigma()),
+        static_cast<unsigned long long>(fires));
+}
+
 void ggml_cuda_ai65nl_launch_act_s128_outlier_split(
         const float          * X,
         int8_t               * Xq,
         float                * Xs,
         ai_act_outlier_entry * out_entries,
-        uint32_t             * tok_cnt,
+        uint8_t              * grp_cnt,
+        uint32_t             * tok_any,
         int K,
         int T,
         float sigma,
         cudaStream_t stream) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     if (T <= 0 || K <= 0) {
         return;
     }
-    const uint32_t max_per_tok = ggml_cuda_ai_act_outlier_max_per_tok(K);
-    CUDA_CHECK(cudaMemsetAsync(tok_cnt, 0, static_cast<size_t>(T) * sizeof(uint32_t), stream));
+    CUDA_CHECK(cudaMemsetAsync(tok_any, 0, static_cast<size_t>(T) * sizeof(uint32_t), stream));
 
     const bool aligned16 = ((reinterpret_cast<uintptr_t>(X) & 15u) == 0u);
     if ((K & 255) == 0) {
@@ -447,10 +501,10 @@ void ggml_cuda_ai65nl_launch_act_s128_outlier_split(
         const int blocks    = (tot_warps + w_cta - 1) / w_cta;
         if (aligned16) {
             k_ai_act_s128_outlier_split_rot256<true ><<<blocks, nthr, 0, stream>>>(
-                X, Xq, Xs, out_entries, tok_cnt, K, T, sigma, max_per_tok);
+                X, Xq, Xs, out_entries, grp_cnt, tok_any, K, T, sigma);
         } else {
             k_ai_act_s128_outlier_split_rot256<false><<<blocks, nthr, 0, stream>>>(
-                X, Xq, Xs, out_entries, tok_cnt, K, T, sigma, max_per_tok);
+                X, Xq, Xs, out_entries, grp_cnt, tok_any, K, T, sigma);
         }
     } else {
         const int tot_hw = T * (K >> 7);
@@ -459,31 +513,40 @@ void ggml_cuda_ai65nl_launch_act_s128_outlier_split(
         const int blocks = (tot_hw + hw_cta - 1) / hw_cta;
         if (aligned16) {
             k_ai_act_s128_outlier_split_rot128<true ><<<blocks, nthr, 0, stream>>>(
-                X, Xq, Xs, out_entries, tok_cnt, K, T, sigma, max_per_tok);
+                X, Xq, Xs, out_entries, grp_cnt, tok_any, K, T, sigma);
         } else {
             k_ai_act_s128_outlier_split_rot128<false><<<blocks, nthr, 0, stream>>>(
-                X, Xq, Xs, out_entries, tok_cnt, K, T, sigma, max_per_tok);
+                X, Xq, Xs, out_entries, grp_cnt, tok_any, K, T, sigma);
         }
     }
     CUDA_CHECK(cudaGetLastError());
     g_ai_act_outlier_fires.fetch_add(1, std::memory_order_relaxed);
+#else
+    GGML_UNUSED_VARS(X, Xq, Xs, out_entries, grp_cnt, tok_any, K, T, sigma, stream);
+    GGML_ABORT("ai-act-outlier AI65NL kernel is NVIDIA CUDA only");
+#endif
 }
 
 void ggml_cuda_ai65nl_launch_outlier_epilogue(
         const uint8_t              * W,
         const ai_act_outlier_entry * out_entries,
-        const uint32_t             * tok_cnt,
+        const uint8_t              * grp_cnt,
+        const uint32_t             * tok_any,
         float                      * Y,
         int M,
         int T,
         int K,
         cudaStream_t stream) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     if (M <= 0 || T <= 0 || K <= 0) {
         return;
     }
-    const uint32_t max_per_tok = ggml_cuda_ai_act_outlier_max_per_tok(K);
     const dim3 grid(static_cast<unsigned>((M + 127) / 128), static_cast<unsigned>(T), 1u);
     k_ai65nl_outlier_epilogue<<<grid, 128, 0, stream>>>(
-        W, out_entries, tok_cnt, Y, M, K, max_per_tok);
+        W, out_entries, grp_cnt, tok_any, Y, M, K);
     CUDA_CHECK(cudaGetLastError());
+#else
+    GGML_UNUSED_VARS(W, out_entries, grp_cnt, tok_any, Y, M, T, K, stream);
+    GGML_ABORT("ai-act-outlier AI65NL epilogue is NVIDIA CUDA only");
+#endif
 }
