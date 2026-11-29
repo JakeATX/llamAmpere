@@ -92,6 +92,7 @@ struct common_inkdepth {
     // walk
     int   walk = 0;
     float hit  = 0.15f;
+    int   probe_d = 0; // second round of a 2-round neighbor probe (0 = none)
     // round in flight
     bool    pend = false;
     int64_t t_round = -1;
@@ -123,7 +124,7 @@ struct common_inkdepth {
     common_inkdepth & operator=(const common_inkdepth &) = delete;
 
     static int bucket(int ctx) { return ctx < 16384 ? 0 : ctx < 65536 ? 1 : 2; }
-    static int qbin(float q)   { return std::max(0, std::min(NQB - 1, (int) (q * NQB))); }
+    static int qbin(float q)   { return !(q >= 0.0f) ? 0 : std::max(0, std::min(NQB - 1, (int) (q * NQB))); }
 
     float rate(int k, float q) const {
         const config & c = cfg();
@@ -226,7 +227,7 @@ struct common_inkdepth {
     int choose(int ctx, int w, const float * q, int floor_n, int64_t now_us) {
         const config & c = cfg();
         w = std::max(1, std::min(MAXD - 1, w));
-        floor_n = std::max(1, std::min(floor_n, w));
+        floor_n = std::min(w, std::max(c.min_depth, std::max(1, floor_n)));
         r_ctx = ctx;
         r_b   = bucket(ctx);
         r_sw  = false;
@@ -240,10 +241,15 @@ struct common_inkdepth {
             r_q[k] = q[k];
         }
         int n = w;
+        const int pd = probe_d;
+        probe_d = 0;
         if (c.sweep) {
             n = w; // the walk is the sweep depth
+        } else if (pd >= floor_n && pd <= w) {
+            n = pd; // second round of a probe: same width again, so its rest time is recorded (the first round switched)
         } else if (c.probe > 0 && rounds % c.probe == c.probe - 1 && probe_n(floor_n, w) > 0) {
             n = probe_n(floor_n, w); // fixed by history only (an unmeasured neighbor of the last pick)
+            probe_d = n;
         } else {
             // a stopping time: slot k is kept or the walk stops using only the slots before it (their kept tokens and
             // slot k's own pre-draw feature qmax_k), never the token drawn at k or any later slot, and a stop is final
@@ -328,6 +334,7 @@ struct common_inkdepth {
         pend    = false;
         r_acc   = -1;
         t_round = -1;
+        probe_d = 0;
     }
 
     void log_state(const char * why) const {
