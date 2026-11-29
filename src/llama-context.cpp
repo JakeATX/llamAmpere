@@ -2140,8 +2140,6 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
             ink_headloan = std::make_unique<llama_ink_headloan>(model.output, ggml_backend_dev_buffer_type(model.dev_output()));
             if (!ink_headloan->ok()) {
                 ink_headloan.reset();
-            } else {
-                model.output_loaned = true; // one owner per model: a second context keeps the head where it is
             }
         }
         // fork (INKSMALL2): auto-size the MoE expert cache when the experts live in host memory (-cmoe / -ot ...=CPU) and
@@ -2444,6 +2442,9 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
     if (compute_peer) {
         compute_peer->compute_peer = this;
     }
+    if (ink_headloan) {
+        model.output_loaned = true; // one owner per model: a second context keeps the head where it is
+    }
 }
 
 // [RTPORT] early PLE page reads (LLAMA_PLE_HINT=1, opt-in). The qwen4exp per-layer n-gram table is a 27 GB lazily
@@ -2556,10 +2557,6 @@ llama_context::~llama_context() {
     if (gdn_fold.backend) { ggml_backend_free(gdn_fold.backend); gdn_fold.backend = nullptr; }
     if (sched && (ckpt_async[0].pending || ckpt_async[1].pending)) { ggml_backend_sched_synchronize(sched.get()); } // [CKPTASYNC] no copy lands in freed staging
     for (auto & c : ckpt_async) { if (c.buf) { ggml_backend_buffer_free(c.buf); } if (c.ev) { ggml_backend_event_free(c.ev); } }
-    if (ink_headloan) { // [HEADLOAN] the head points at its host copy again; the VRAM copy goes
-        ink_headloan.reset();
-        model.output_loaned = false;
-    }
     if (ink_stream) {
         ink_stream->disarm(); // its copy stream and events go before the backends
         ink_stream.reset();
@@ -2619,6 +2616,10 @@ llama_context::~llama_context() {
     // [B1] give lent expert layers back to the model before the backends go away
     b1.reset();
     ple_pf.reset();
+    if (ink_headloan) { // [HEADLOAN] after synchronize: the head points at its host copy again; the VRAM copy goes
+        ink_headloan.reset();
+        model.output_loaned = false;
+    }
 
     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
     if (!model.no_alloc() && !opt_ctx) {
@@ -7620,12 +7621,6 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
         ink_refill = ink_refill || (!ink_stream->armed() && moe_cache && moe_cache->suspended() && (n_tokens == 0 || ++ink_retry % 64 == 0));
     }
     const bool ink_armed = ink_stream && ink_stream->armed();
-    // [HEADLOAN] an upload that failed at the release is retried (rate-limited like the cache refill above)
-    if (!ink_armed && ink_headloan && ink_headloan->is_lent() && (n_tokens == 0 || ++ink_head_retry % 64 == 0) &&
-            ink_headloan->restore()) {
-        LLAMA_LOG_WARN("%s: [HEADLOAN] head uploaded again (retry)\n", __func__);
-        sched_need_reserve = true;
-    }
     // fork (CACHELOAN): one sequence (the switch to generation comes without a batch: alone when at most one sequence
     // has cells), and whether this call runs at the small reserve while the cache holds the loan (`grown`)
     auto ink_loan_alone = [&]() {
@@ -7646,10 +7641,16 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
         return ink_loan_alone() && (n_tokens <= ink_loan_rows || (can_chunk && (phase == LLAMA_DECODE_PHASE_GENERATION ||
                 (grown && n_tokens <= loan_cross && phase != LLAMA_DECODE_PHASE_GENERATION))));
     };
-    // refill the hot experts once the prompt scratch is back to its boot size
+    // refill the head (HEADLOAN) and hot experts once the prompt scratch is back to its boot size and pool is trimmed
     auto ink_cache_refill = [&]() {
-        if (!ink_refill || !moe_cache) {
+        const bool want_head = !ink_armed && ink_headloan && ink_headloan->is_lent() &&
+                (ink_refill || n_tokens == 0 || ++ink_head_retry % 64 == 0);
+        const bool want_cache = ink_refill && moe_cache != nullptr;
+        if (!want_head && !want_cache) {
             return true;
+        }
+        if (want_head) {
+            synchronize();
         }
         const int64_t t0 = ggml_time_us();
         for (ggml_backend_t backend : backend_ptrs) {
@@ -7662,7 +7663,7 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
             auto reg   = ggml_backend_dev_backend_reg(dev);
             auto trim  = (trim_fn)  ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_pool_trim");
             auto reset = (reset_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_graph_reset");
-            // the temporary pool grew with the prompt ubatches: give it back before the banks are allocated
+            // the temporary pool grew with the prompt ubatches: give it back before the head and banks are allocated
             if (trim && reset && reset(backend)) {
                 trim(backend);
             }
@@ -7671,6 +7672,18 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
             res.reset();
         }
         gf_res_prev_active = nullptr;
+        // [HEADLOAN] restore the head after prompt scratch shrink and pool trim, before CACHELOAN sizes itself
+        if (want_head) {
+            const int64_t t_head0 = ggml_time_us();
+            if (ink_headloan->restore()) {
+                LLAMA_LOG_WARN("%s: [HEADLOAN] head uploaded again in %.1f ms%s\n", __func__,
+                        (ggml_time_us() - t_head0)/1000.0, ink_refill ? "" : " (retry)");
+                sched_need_reserve = true;
+            }
+        }
+        if (!want_cache) {
+            return true;
+        }
         // fork (CACHELOAN): at the small reserve the cache takes the free VRAM less a decode margin
         // (LLAMA_INK_LOAN_MARGIN_MIB, default 256: the CUDA pool of decode and short-prompt chunks)
         static const size_t loan_margin_base = [] {
@@ -8673,13 +8686,6 @@ bool llama_context::ink_stream_take(uint32_t n_tokens, llama_seq_id seq) {
 bool llama_context::ink_stream_release(const char * why) {
     synchronize();
     ink_stream->disarm();
-    // [HEADLOAN] the head back in VRAM before the cache refill sizes itself from free memory
-    if (ink_headloan && ink_headloan->is_lent()) {
-        const int64_t t_head0 = ggml_time_us();
-        if (ink_headloan->restore()) {
-            LLAMA_LOG_WARN("%s: [HEADLOAN] head uploaded again in %.1f ms\n", __func__, (ggml_time_us() - t_head0)/1000.0);
-        }
-    }
     const llama_ink_stream_stats st = ink_stream->take_stats();
     sched_need_reserve = true; // the graph reads the MoE cache again
     const double t = (ggml_time_us() - ink_stream_t0_us)/1e6;

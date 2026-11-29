@@ -3233,7 +3233,7 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
     }
     // [HEADLOAN] (#247) LLAMA_INK_HEAD_LOAN=1: the head goes to host memory (no CPU repack); the context uploads
     // it into a VRAM buffer of its own and lends that buffer to streamed prompts (llama-ink-headloan.h)
-    if (tn.tensor == LLM_TENSOR_OUTPUT && tn.bid == -1 && llama_ink_headloan_wanted(arch) && pimpl->dev_output.dev &&
+    if (tn.tensor == LLM_TENSOR_OUTPUT && tn.bid == -1 && !no_alloc() && llama_ink_headloan_wanted(arch) && pimpl->dev_output.dev &&
             ggml_backend_dev_type(pimpl->dev_output.dev) == GGML_BACKEND_DEVICE_TYPE_GPU && n_devices() == 1 &&
             split_mode() != LLAMA_SPLIT_MODE_TENSOR && ggml_backend_dev_host_buffer_type(pimpl->dev_output.dev)) {
         // the CPU runs a matmul from a host buffer (the GPU device rejects a weight in it); with mmap the loader keeps

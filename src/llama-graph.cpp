@@ -789,6 +789,19 @@ void llm_graph_input_rs::fill_s_copy(const llama_memory_recurrent_context * m) {
     // a layer-range graph (LLAMA_B1) without a recurrent layer leaves s_copy unallocated. It still consumes the pending
     // rollback groups, as any graph of its ubatch does in the normal order (B1 restores them before each layer range)
     if (!s_copy || !s_copy->buffer) {
+        if (s_copy_all && s_copy_all->buffer && !m->get_rs_ring()) { // [CONVGATHER] all layers used build_rs_all
+            GGML_ASSERT(ggml_backend_buffer_is_host(s_copy_all->buffer));
+            const int64_t n_rs = m->get_n_rs();
+            GGML_ASSERT(s_copy_all->ne[0] == n_rs);
+            int32_t * all = (int32_t *) s_copy_all->data;
+            for (int64_t i = 0; i < n_rs; ++i) {
+                all[i] = m->s_copy((int) i);
+            }
+            for (int64_t l = 1; l < s_copy_all->ne[1]; ++l) {
+                memcpy(all + l*n_rs, all, (size_t) n_rs*sizeof(int32_t));
+            }
+            return;
+        }
         if (s_copy && m->b1_has_views() && !m->get_rs_ring()) {
             for (uint32_t i = 0; i < m->get_n_rs(); ++i) {
                 (void) m->s_copy((int) i);
@@ -2229,7 +2242,7 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
 
     const int64_t n_rs = mctx->get_recr()->get_n_rs();
 
-    if (inp_rs->s_copy) {
+    if (inp_rs->s_copy && inp_rs->s_copy->buffer) {
         GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));
         int32_t * data = (int32_t *) inp_rs->s_copy->data;
 
@@ -2238,6 +2251,16 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
             data[i] = mctx->get_recr()->s_copy(i);
         }
         inp_rs->fill_s_copy_all(data); // [CONVGATHER]
+    } else if (inp_rs->s_copy_all && inp_rs->s_copy_all->buffer) { // [CONVGATHER] all layers used build_rs_all
+        GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy_all->buffer));
+        GGML_ASSERT(inp_rs->s_copy_all->ne[0] == n_rs);
+        int32_t * all = (int32_t *) inp_rs->s_copy_all->data;
+        for (uint32_t i = 0; i < n_rs; ++i) {
+            all[i] = mctx->get_recr()->s_copy(i);
+        }
+        for (int64_t l = 1; l < inp_rs->s_copy_all->ne[1]; ++l) {
+            memcpy(all + l*n_rs, all, (size_t) n_rs*sizeof(int32_t));
+        }
     }
 }
 

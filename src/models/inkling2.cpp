@@ -2,6 +2,7 @@
 #include "models.h"
 
 #include "../llama-pass-scale.h"
+#include "../llama-ink-headloan.h"
 #include "../llama-memory-hybrid-iswa.h"
 #include "../llama-spec-leaf.h"
 #include "../llama-impl.h"
@@ -967,7 +968,10 @@ void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vec
     // and skipped when a LoRA or a Hadamard rotation is keyed on the full head tensor.
     static const bool head_full = [] { const char * e = getenv("LLAMA_INK_HEAD_FULL"); return e && atoi(e) != 0; }();
     ggml_tensor * head = model.output;
-    if (!head_full && hparams.n_vocab_unpadded > 0 && hparams.n_vocab_unpadded < head->ne[1] &&
+    // [HEADLOAN] keep model.output unwrapped while lent in host memory so the scheduler sees its weights buffer
+    // directly and runs the head on CPU instead of copying a view back to CUDA compute memory
+    const bool head_host_lent = llama_ink_headloan_wanted(model.arch) && head->buffer && ggml_backend_buffer_is_host(head->buffer);
+    if (!head_full && !head_host_lent && hparams.n_vocab_unpadded > 0 && hparams.n_vocab_unpadded < head->ne[1] &&
             (loras == nullptr || loras->empty()) &&
             (hadamard_rotations == nullptr || hadamard_rotations->find(head) == hadamard_rotations->end())) {
         int64_t n_rows = hparams.n_vocab_unpadded;
