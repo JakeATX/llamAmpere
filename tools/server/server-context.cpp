@@ -11003,6 +11003,8 @@ private:
                 id = slot.par_id;
             } else {
                 scoped_timer timer(t_sampl, n_sampl);
+                const bool is_thinking = common_sampler_is_thinking(slot.smpl.get(), slot.think_tracker.get());
+                llama_loopcd_apply_ith(slot.ctx_tgt, tok_idx, is_thinking);
                 id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
             }
             if (llama_tokens f; server_spec_force::get().apply(slot.task->id, slot.stats.n_gen, {}, f)) {
@@ -11124,6 +11126,20 @@ private:
                         slot.spec_n_nat = accepted.size();
                         slot.spec_forced = server_spec_force::get().apply(slot.task->id, slot.stats.n_gen, slot.spec_draft, accepted);
                     } else {
+                        // [LOOPCD] opt-in LoopCD-Logits (incl. NON_THINK=1) on every verified row, with a temporary think-state copy
+                        if (llama_loopcd_is_active(slot.ctx_tgt)) {
+                            llama_sampler_ptr tmp_think;
+                            if (slot.think_tracker) {
+                                tmp_think.reset(llama_sampler_clone(slot.think_tracker.get()));
+                            }
+                            for (size_t j = 0; j < spec_i_batch.size(); ++j) {
+                                const bool is_thinking_j = common_sampler_is_thinking(slot.smpl.get(), tmp_think.get());
+                                llama_loopcd_apply_ith(slot.ctx_tgt, spec_i_batch[j], is_thinking_j);
+                                if (tmp_think && j < slot.spec_draft.size()) {
+                                    llama_sampler_accept(tmp_think.get(), slot.spec_draft[j]);
+                                }
+                            }
+                        }
                         accepted = !synth_probs.empty()
                             ? server_sample_and_accept_synth(
                                     slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft,

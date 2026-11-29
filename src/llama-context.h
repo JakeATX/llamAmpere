@@ -128,6 +128,7 @@ struct llama_context {
 
     float * get_logits();
     float * get_logits_ith(int32_t i);
+    void    apply_loopcd_ith(int32_t i, bool is_thinking);
 
     float * get_embeddings();
     float * get_embeddings_ith(int32_t i);
@@ -571,6 +572,11 @@ private:
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     buffer_view<float> logits = {nullptr, 0};
+
+    // opt-in LoopCD-Logits reference output buffer (empty when disabled)
+    std::vector<float>   logits_ref;
+    std::vector<uint8_t> logits_ref_applied;
+    void apply_loopcd_row(int64_t j, bool is_thinking);
 
     // [D1] exact rescore of the coarse head (LLAMA_D1_HEAD); nullptr when off for this context
     std::unique_ptr<llama_d1_ctx> d1;

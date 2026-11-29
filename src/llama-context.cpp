@@ -4623,11 +4623,229 @@ enum llama_pooling_type llama_context::pooling_type() const {
     return cparams.pooling_type;
 }
 
+struct llama_loopcd_logits_cfg_t {
+    float w_max         = 0.0f;
+    float alpha         = 0.0f;  // adaptive plausibility threshold: mask p_final < alpha * max(p_final)
+    bool  active        = false;
+    bool  coda_mode     = false;
+    bool  force_compute = false; // run full read-only coda pass even with W=0 (Gate 1 zero-side-effect proof)
+    bool  adaptive      = true;
+    bool  non_think     = false;
+    int   debug         = 0;
+};
+
+static const llama_loopcd_logits_cfg_t & llama_loopcd_logits_cfg() {
+    static const llama_loopcd_logits_cfg_t cfg = [] {
+        llama_loopcd_logits_cfg_t c;
+        if (const char * ew = getenv("LLAMA_INK_LOOPCD_W"); ew && *ew) {
+            const float v = (float) atof(ew);
+            if (std::isfinite(v)) {
+                c.w_max = v;
+            }
+        }
+        if (const char * ef = getenv("LLAMA_INK_LOOPCD_FORCE_COMPUTE"); ef && *ef) {
+            c.force_compute = atoi(ef) != 0;
+        }
+        const char * em = getenv("LLAMA_INK_LOOPCD_MODE");
+        const char * ep = getenv("LLAMA_INK_LOOPCD_POS");
+        c.coda_mode = em && strcmp(em, "coda") == 0;
+        if (c.w_max != 0.0f || (c.coda_mode && c.force_compute)) {
+            const bool hidden_mode =
+                (em && (strcmp(em, "hidden") == 0 || strcmp(em, "hidden_head") == 0)) ||
+                (!em && ep && (strcmp(ep, "pre_coda") == 0 || strcmp(ep, "pre_head") == 0));
+            c.active   = !hidden_mode;
+            c.adaptive = !c.coda_mode; // coda mode defaults to exact omega=w_max; legacy logits defaults to margin-adaptive
+            c.alpha    = c.coda_mode ? 0.1f : 0.0f;
+            if (const char * ea = getenv("LLAMA_INK_LOOPCD_ADAPTIVE"); ea && *ea) {
+                c.adaptive = atoi(ea) != 0;
+            }
+            if (const char * eal = getenv("LLAMA_INK_LOOPCD_ALPHA"); eal && *eal) {
+                const float a = (float) atof(eal);
+                if (std::isfinite(a)) {
+                    c.alpha = std::clamp(a, 0.0f, 0.999999f);
+                }
+            }
+            if (const char * en = getenv("LLAMA_INK_LOOPCD_NON_THINK"); en && *en) {
+                c.non_think = atoi(en) != 0;
+            }
+            if (const char * ed = getenv("LLAMA_INK_LOOPCD_DBG"); ed && *ed) {
+                c.debug = atoi(ed);
+            } else if (const char * ed2 = getenv("LLAMA_INK_LOOPCD_DEBUG"); ed2 && *ed2) {
+                c.debug = atoi(ed2);
+            }
+            if (c.active) {
+                LLAMA_LOG_WARN("loopcd-logits: active (mode=%s, w_max=%.3f, alpha=%.3f, adaptive=%d, non_think=%d, force_compute=%d, dbg=%d)\n",
+                        c.coda_mode ? "coda" : "logits", c.w_max, c.alpha, (int) c.adaptive, (int) c.non_think, (int) c.force_compute, c.debug);
+            }
+        }
+        return c;
+    }();
+    return cfg;
+}
+
+void llama_context::apply_loopcd_row(int64_t j, bool is_thinking) {
+    const auto & cfg = llama_loopcd_logits_cfg();
+    const uint32_t n_vocab = model.vocab.n_tokens();
+    if (!cfg.active || logits.data == nullptr || j < 0 || j >= n_outputs ||
+            (size_t) j >= logits_ref_applied.size() || logits_ref_applied[(size_t) j] != 0 ||
+            logits_ref.size() < (size_t) (j + 1) * n_vocab) {
+        return;
+    }
+    logits_ref_applied[(size_t) j] = 1;
+    static std::atomic<int> dbg_seen{0};
+    const bool skip_modify = (cfg.w_max == 0.0f) || (cfg.non_think && is_thinking);
+    const bool want_dbg    = cfg.debug > 0 && dbg_seen.load(std::memory_order_relaxed) < cfg.debug;
+    if (skip_modify && !want_dbg) {
+        return;
+    }
+    const bool do_dbg = want_dbg && dbg_seen.fetch_add(1, std::memory_order_relaxed) < cfg.debug;
+    if (skip_modify && !do_dbg) {
+        return;
+    }
+
+    float *       z_r   = logits.data + (size_t) j * n_vocab;
+    const float * z_ref = logits_ref.data() + (size_t) j * n_vocab;
+
+    float max_r   = -INFINITY;
+    float max_ref = -INFINITY;
+    for (uint32_t v = 0; v < n_vocab; ++v) {
+        if (std::isfinite(z_r[v]) && z_r[v] > max_r) {
+            max_r = z_r[v];
+        }
+        if (std::isfinite(z_ref[v]) && z_ref[v] > max_ref) {
+            max_ref = z_ref[v];
+        }
+    }
+    if (!std::isfinite(max_r) || !std::isfinite(max_ref)) {
+        return;
+    }
+
+    double sum_exp_r   = 0.0;
+    double sum_exp_ref = 0.0;
+    float  top1_z      = -INFINITY;
+    float  top2_z      = -INFINITY;
+    int    top1_id     = 0;
+    int    ref_top1_id = 0;
+    float  ref_top1_z  = -INFINITY;
+    for (uint32_t v = 0; v < n_vocab; ++v) {
+        const float zr = z_r[v];
+        if (std::isfinite(zr)) {
+            sum_exp_r += std::exp((double) (zr - max_r));
+            if (zr > top1_z) {
+                top2_z  = top1_z;
+                top1_z  = zr;
+                top1_id = (int) v;
+            } else if (zr > top2_z) {
+                top2_z = zr;
+            }
+        }
+        const float zf = z_ref[v];
+        if (std::isfinite(zf)) {
+            sum_exp_ref += std::exp((double) (zf - max_ref));
+            if (zf > ref_top1_z) {
+                ref_top1_z  = zf;
+                ref_top1_id = (int) v;
+            }
+        }
+    }
+    if (!(sum_exp_r > 0.0) || !(sum_exp_ref > 0.0)) {
+        return;
+    }
+
+    const float lse_r     = max_r   + (float) std::log(sum_exp_r);
+    const float lse_ref   = max_ref + (float) std::log(sum_exp_ref);
+    const float p1        = (float) (std::exp((double) (top1_z - max_r)) / sum_exp_r);
+    const float p2        = std::isfinite(top2_z) ? (float) (std::exp((double) (top2_z - max_r)) / sum_exp_r) : 0.0f;
+    const float margin    = std::clamp(p1 - p2, 0.0f, 1.0f);
+    const float omega     = cfg.adaptive ? (cfg.w_max * (1.0f - margin)) : cfg.w_max;
+    const float lse_shift = lse_ref - lse_r;
+
+    double kl_fin_ref = 0.0;
+    if (do_dbg) {
+        for (uint32_t v = 0; v < n_vocab; ++v) {
+            const float zr = z_r[v];
+            const float zf = z_ref[v];
+            if (std::isfinite(zr) && std::isfinite(zf)) {
+                const double pv = std::exp((double) (zr - max_r)) / sum_exp_r;
+                if (pv > 1e-12) {
+                    kl_fin_ref += pv * (((double) zr - (double) lse_r) - ((double) zf - (double) lse_ref));
+                }
+            }
+        }
+    }
+
+    uint32_t n_plaus = 0;
+    if (!skip_modify) {
+        // Adaptive plausibility threshold: mask non-control tokens with p_final(v) < alpha * max_w p_final(w)
+        const bool  use_alpha    = cfg.alpha > 0.0f;
+        const float plaus_thresh = use_alpha ? (max_r + std::log(cfg.alpha)) : -INFINITY;
+
+        // Shift-invariant log-prob centering: z_cd = z_final + omega * ((z_final - z_ref) + (lse_ref - lse_final))
+        // Keeps control/EOG tokens calibrated on the exact same logit scale as adjusted tokens
+        for (uint32_t v = 0; v < n_vocab; ++v) {
+            const llama_token tok = (llama_token) v;
+            const auto attr = model.vocab.token_get_attr(tok);
+            if (model.vocab.is_control(tok) || model.vocab.is_eog(tok) ||
+                    (attr & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED))) {
+                continue;
+            }
+            if (use_alpha && (!std::isfinite(z_r[v]) || z_r[v] < plaus_thresh)) {
+                z_r[v] = -INFINITY;
+                continue;
+            }
+            if (std::isfinite(z_r[v]) && std::isfinite(z_ref[v])) {
+                z_r[v] += omega * ((z_r[v] - z_ref[v]) + lse_shift);
+                ++n_plaus;
+            }
+        }
+    }
+
+    if (do_dbg) {
+        int new_top1_id = 0;
+        float new_top1_z = -INFINITY;
+        for (uint32_t v = 0; v < n_vocab; ++v) {
+            if (std::isfinite(z_r[v]) && z_r[v] > new_top1_z) {
+                new_top1_z  = z_r[v];
+                new_top1_id = (int) v;
+            }
+        }
+        LLAMA_LOG_WARN("loopcd-dbg: think=%d p1=%.3f p2=%.3f omega=%.3f alpha=%.3f n_plaus=%u lse_shift=%.3f kl=%.4f top1_agree=%d zFin_top1=%d('%s') zRef_top1=%d('%s') zCD_top1=%d('%s')\n",
+                (int) is_thinking, p1, p2, omega, cfg.alpha, n_plaus, lse_shift, kl_fin_ref,
+                (int) (top1_id == ref_top1_id),
+                top1_id, model.vocab.token_to_piece(top1_id).c_str(),
+                ref_top1_id, model.vocab.token_to_piece(ref_top1_id).c_str(),
+                new_top1_id, model.vocab.token_to_piece(new_top1_id).c_str());
+    }
+}
+
+void llama_context::apply_loopcd_ith(int32_t i, bool is_thinking) {
+    if (!llama_loopcd_logits_cfg().active) {
+        return;
+    }
+    output_reorder();
+    if (logits.data == nullptr) {
+        return;
+    }
+    try {
+        const int64_t j = output_resolve_row(i);
+        if (d1) {
+            d1->on_read_row(logits.data, model.vocab.n_tokens(), j, n_outputs);
+        }
+        apply_loopcd_row(j, is_thinking);
+    } catch (...) {
+    }
+}
+
 float * llama_context::get_logits() {
     output_reorder();
 
     if (d1 && logits.data) {
         d1->on_read_all(logits.data, model.vocab.n_tokens(), n_outputs); // [D1] callers synchronize first
+    }
+    if (llama_loopcd_logits_cfg().active && !llama_loopcd_logits_cfg().non_think && logits.data) {
+        for (int64_t j = 0; j < n_outputs; ++j) {
+            apply_loopcd_row(j, false);
+        }
     }
 
     return logits.data;
@@ -4673,6 +4891,9 @@ float * llama_context::get_logits_ith(int32_t i) {
         const int64_t j = output_resolve_row(i);
         if (d1) {
             d1->on_read_row(logits.data, model.vocab.n_tokens(), j, n_outputs); // [D1] callers synchronize first
+        }
+        if (llama_loopcd_logits_cfg().active && !llama_loopcd_logits_cfg().non_think) {
+            apply_loopcd_row(j, false);
         }
         return logits.data + j * model.vocab.n_tokens();
     } catch (const std::exception & err) {
@@ -6617,11 +6838,12 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
 
     LLAMA_LOG_DEBUG("%s: seq_id = %d, sampler = %p\n", __func__, (int) seq_id, (void *) sampler);
 
-    if (sampler && d1) {
+    if (sampler && (d1 || (model.arch == LLM_ARCH_INKLING2_LOOP && llama_loopcd_logits_cfg().active))) {
+        // [LOOPCD] LoopCD-Logits adjusts logits on the CPU, so backend sampling is refused the same way
         // [D1] backend sampling (-bs, GPU greedy/sampled verify, top-K verify) would sample coarse logits on the card
         static std::atomic<int> warned{-1};
         if (llama_log_once(warned)) {
-            LLAMA_LOG_WARN("d1: backend sampling refused (-bs, LLAMA_MTP_GPU_VERIFY, LLAMA_MTP_TOPK_VERIFY would sample the "
+            LLAMA_LOG_WARN("d1/loopcd: backend sampling refused (-bs, LLAMA_MTP_GPU_VERIFY, LLAMA_MTP_TOPK_VERIFY would sample the "
                     "coarse card head), using CPU sampling\n");
         }
         if (sampling.samplers.count(seq_id) > 0) {
@@ -10353,6 +10575,25 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             }
         }
 
+        // opt-in LoopCD-Logits: copy reference-pass logits into pre-reserved buffer (no DMA realloc)
+        auto * t_logits_ref = res->get_logits_ref();
+        if (raw_logits_copied && t_logits_ref && !cparams.mtp_chain &&
+                t_logits_ref->ne[0] == (int64_t) n_vocab && t_logits_ref->ne[1] == n_outputs &&
+                logits_ref.size() >= (size_t) (n_outputs_prev + n_outputs) * n_vocab &&
+                logits_ref_applied.size() >= (size_t) (n_outputs_prev + n_outputs)) {
+            ggml_backend_t backend_ref = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits_ref);
+            GGML_ASSERT(backend_ref != nullptr);
+            ggml_backend_tensor_get_async(backend_ref, t_logits_ref, logits_ref.data() + (size_t) n_outputs_prev * n_vocab, 0,
+                    (size_t) n_outputs * n_vocab * sizeof(float));
+            for (int32_t k = 0; k < n_outputs; ++k) {
+                logits_ref_applied[(size_t) (n_outputs_prev + k)] = 0;
+            }
+        } else if (raw_logits_copied && !logits_ref_applied.empty()) {
+            for (int32_t k = 0; k < n_outputs && (size_t) (n_outputs_prev + k) < logits_ref_applied.size(); ++k) {
+                logits_ref_applied[(size_t) (n_outputs_prev + k)] = 1;
+            }
+        }
+
         // [D1] full-vocab rows of this ubatch: copy their post-norm hidden rows (res->t_embd, before any pooled swap)
         if (d1 && raw_logits_copied && !cparams.mtp_chain && res->t_logits_ids == nullptr) {
             ggml_tensor * th = res->get_embd();
@@ -10929,6 +11170,14 @@ uint32_t llama_context::output_reserve(int32_t n_outputs, int32_t n_tokens) {
     if (d1) {
         d1->reset(n_outputs_max); // [D1] like the logits, every row of the previous call is invalid now
     }
+    if (model.arch == LLM_ARCH_INKLING2_LOOP && llama_loopcd_logits_cfg().active) {
+        const size_t need = (size_t) n_outputs_max * model.vocab.n_tokens();
+        if (logits_ref.size() < need) {
+            synchronize(); // drain any in-flight async DMA before reallocating host buffer
+            logits_ref.resize(need);
+        }
+        logits_ref_applied.assign(n_outputs_max, 1);
+    }
     return n_outputs_max;
 }
 
@@ -10988,6 +11237,15 @@ void llama_context::output_reorder() {
 
         if (d1) {
             d1->swap_rows((int64_t) i0, (int64_t) i1); // [D1] h, row state and read flag follow their logits row
+        }
+
+        if (logits_ref.size() >= (std::max(i0, i1) + 1) * n_vocab) {
+            for (uint64_t k = 0; k < n_vocab; k++) {
+                std::swap(logits_ref[i0 * n_vocab + k], logits_ref[i1 * n_vocab + k]);
+            }
+        }
+        if (logits_ref_applied.size() > std::max(i0, i1)) {
+            std::swap(logits_ref_applied[i0], logits_ref_applied[i1]);
         }
 
         if (embd.size > 0) {
@@ -15711,6 +15969,18 @@ float * llama_get_logits_ith(llama_context * ctx, int32_t i) {
     }
 
     return res;
+}
+
+bool llama_loopcd_is_active(const llama_context * ctx) {
+    return ctx != nullptr && ctx->get_model().arch == LLM_ARCH_INKLING2_LOOP && llama_loopcd_logits_cfg().active;
+}
+
+void llama_loopcd_apply_ith(llama_context * ctx, int32_t i, bool is_thinking) {
+    if (!llama_loopcd_is_active(ctx)) {
+        return;
+    }
+    ctx->synchronize();
+    ctx->apply_loopcd_ith(i, is_thinking);
 }
 
 float * llama_get_embeddings(llama_context * ctx) {

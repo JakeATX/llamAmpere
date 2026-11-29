@@ -2459,6 +2459,12 @@ struct llama_model_inkling2 : public llama_model_base {
                 ggml_tensor * history,
                 int64_t offset,
                 ggml_tensor * res);
+        ggml_tensor * convolve_readonly(
+                ggml_tensor * cur,
+                ggml_tensor * weight,
+                ggml_tensor * dynamic,
+                ggml_tensor * history,
+                int64_t offset);
         ggml_tensor * control(ggml_tensor * cur, ggml_tensor * message, const loop_layer & loop, int ctrl);
 
         // fork (INKFLAGS): rms-normed block stacks [n_embd, n_blocks, n_tokens] keyed by the block list, built once per graph
@@ -2471,12 +2477,23 @@ struct llama_model_inkling2 : public llama_model_base {
         graph(const llm_graph_params & params, no_build) : llm_graph_context(params) {}
 
         // the inputs and the token embeddings (embd = false: no token input, returns null; out_ids = false: no output
-        // rows; both for the one-visit graphs of a layer-major prompt, which read neither)
-        ggml_tensor * build_inputs(bool embd = true, bool out_ids = true);
+        // rows; both for the one-visit graphs of a layer-major prompt, which read neither); want_loopcd_coda = the
+        // opt-in LoopCD read-only Coda inputs ([LOOPCD], off by default)
+        ggml_tensor * build_inputs(bool embd = true, bool out_ids = true, bool want_loopcd_coda = false);
         // cache slot il of physical layer ip; messages [n_embd, LOOP_CTRL_COUNT, n_tokens] are mixed into its inputs
         ggml_tensor * build_layer(int il, int ip, ggml_tensor * cur, std::vector<ggml_tensor *> & blocks,
-                ggml_tensor * messages = nullptr, const loop_layer * loop = nullptr);
-        void build_output(ggml_tensor * cur, const std::vector<ggml_tensor *> & blocks);
+                ggml_tensor * messages = nullptr, const loop_layer * loop = nullptr,
+                ggml_tensor ** history_out = nullptr, ggml_tensor ** sj_idx_out = nullptr, bool * sj_is_cuda_out = nullptr);
+        // pure read-only layer pass for LoopCD Coda (blk.18..23): zero KV/SJ-KVaRN/INKLSA/conv-state writes
+        ggml_tensor * build_layer_readonly(int il, int ip, ggml_tensor * cur, std::vector<ggml_tensor *> & blocks,
+                ggml_tensor * history, ggml_tensor * sj_idx_readonly, bool sj_is_cuda);
+        ggml_tensor * project_lm_head(ggml_tensor * cur);
+        // loopcd_mode: 0 = off, 1 = pre_head hidden contrastive, 2 = logits contrastive (emits res->t_logits_ref)
+        void build_output(ggml_tensor * cur, const std::vector<ggml_tensor *> & blocks,
+                ggml_tensor * h_ref = nullptr, const std::vector<ggml_tensor *> * blocks_ref = nullptr,
+                int loopcd_mode = 0, float loopcd_w = 0.0f, bool loopcd_head_raw = false);
+        // project post-coda reference hidden state through the exact same output_res_query -> output_norm -> lm_head
+        void build_output_ref(ggml_tensor * cur_ref, const std::vector<ggml_tensor *> & blocks_ref);
 
         llm_graph_input_mem_hybrid_iswa_rel * inp  = nullptr;
         llm_graph_input_attn_kv_iswa        * attn = nullptr;

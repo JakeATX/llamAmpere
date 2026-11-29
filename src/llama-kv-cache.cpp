@@ -6126,6 +6126,62 @@ void llama_kv_cache::set_input_relative_pos(ggml_tensor * dst, const llama_ubatc
     ggml_backend_tensor_set(dst, data.data(), 0, ggml_nbytes(dst));
 }
 
+void llama_kv_cache::set_input_past_mask(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const {
+    GGML_ASSERT(dst->type == GGML_TYPE_F16 || dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
+    const int64_t n_kv     = dst->ne[0];
+    const int64_t n_tps    = dst->ne[1];
+    const int64_t n_stream = dst->ne[3];
+    const uint32_t n_tok   = ubatch->n_tokens;
+
+    llama_pos seq_pos_min[LLAMA_MAX_SEQ];
+    std::fill(seq_pos_min, seq_pos_min + LLAMA_MAX_SEQ, INT32_MAX);
+    for (uint32_t i = 0; i < n_tok; ++i) {
+        const llama_seq_id seq_id = ubatch->seq_id[i][0];
+        seq_pos_min[seq_id] = std::min(seq_pos_min[seq_id], ubatch->pos[i]);
+    }
+
+    auto fill_past = [&](auto * data, auto mask_keep, auto mask_drop) {
+        for (int64_t s = 0; s < n_stream; ++s) {
+            for (int64_t ii = 0; ii < n_tps; ++ii) {
+                const uint32_t i = (uint32_t) (s * n_tps + ii);
+                const uint64_t idst = (uint64_t) n_kv * i;
+                if (i >= n_tok) {
+                    std::fill(data + idst, data + idst + n_kv, mask_drop);
+                    continue;
+                }
+                const llama_seq_id seq_id = ubatch->seq_id[i][0];
+                const auto & cells        = v_cells.at(seq_to_stream.at(seq_id));
+                const llama_pos p1        = ubatch->pos[i];
+                const llama_pos p_min     = seq_pos_min[seq_id];
+                for (int64_t j = 0; j < n_kv; ++j) {
+                    if (cells.is_empty(j) || !cells.seq_has(j, seq_id)) {
+                        data[idst + j] = mask_drop;
+                        continue;
+                    }
+                    const llama_pos p0 = cells.pos_get(j);
+                    if (p0 >= p_min || (causal_attn && p0 > p1)) {
+                        data[idst + j] = mask_drop;
+                        continue;
+                    }
+                    if (swa_type != LLAMA_SWA_TYPE_NONE && p0 >= (llama_pos) n_swa_sink &&
+                            llama_hparams::is_masked_swa(n_swa, swa_type, p0, p1)) {
+                        data[idst + j] = mask_drop;
+                        continue;
+                    }
+                    data[idst + j] = mask_keep;
+                }
+            }
+        }
+    };
+
+    if (dst->type == GGML_TYPE_F16) {
+        fill_past((ggml_fp16_t *) dst->data, ggml_fp32_to_fp16(0.0f), ggml_fp32_to_fp16(-INFINITY));
+    } else {
+        fill_past((float *) dst->data, 0.0f, -INFINITY);
+    }
+}
+
 // INKKV v2: far mask of the SJ-KVaRN base: cells hold one sequence at their positions with no holes, so the cells at
 // distance >= extent from row i are the prefix [0, cell_of(pos_i - extent + 1)) of the occupied cells
 int64_t llama_kv_cache::set_input_sj_far_mask(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const {
@@ -9206,6 +9262,10 @@ llama_pos llama_kv_cache_context::get_seq_pos_min(llama_seq_id seq_id) const {
 
 void llama_kv_cache_context::set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const {
     kv->set_input_relative_pos(dst, ubatch, extent);
+}
+
+void llama_kv_cache_context::set_input_past_mask(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const {
+    kv->set_input_past_mask(dst, ubatch, causal_attn);
 }
 
 void llama_kv_cache_context::set_input_inklsa(const llama_inklsa_inputs & in, const llama_ubatch * ubatch, uint32_t extent) const {

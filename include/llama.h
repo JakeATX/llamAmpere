@@ -1420,6 +1420,11 @@ extern "C" {
     // returns NULL for invalid ids.
     LLAMA_API float * llama_get_logits_ith(struct llama_context * ctx, int32_t i);
 
+    // Apply opt-in LoopCD-Logits contrastive adjustment to the ith output row when enabled.
+    // No-op when LoopCD-Logits is off or already applied to this row.
+    LLAMA_API bool llama_loopcd_is_active(const struct llama_context * ctx);
+    LLAMA_API void llama_loopcd_apply_ith(struct llama_context * ctx, int32_t i, bool is_thinking);
+
     // Get all output token embeddings.
     // when pooling_type == LLAMA_POOLING_TYPE_NONE or when using a generative model,
     // the embeddings for which llama_batch.logits[i] != 0 are stored contiguously

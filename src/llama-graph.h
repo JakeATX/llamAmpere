@@ -1108,6 +1108,16 @@ public:
         }
     }
 
+    // opt-in LoopCD read-only Coda pass (null when off or T > 8)
+    bool          loopcd_coda            = false;
+    bool          loopcd_mswa_covers_all = false;
+    bool          loopcd_straddle_skip   = false; // true only on the 1-round T>1 verify straddling pos==extent under SJ-KVaRN
+    ggml_tensor * self_past_mask         = nullptr; // F16/F32 [n_kv,         T/ns, 1, ns] (plain non-SJ base only)
+    ggml_tensor * self_past_mask_swa     = nullptr; // F16/F32 [n_kv_swa,     T/ns, 1, ns]
+    ggml_tensor * self_past_mask_swa_mid = nullptr; // F16/F32 [n_kv_swa_mid, T/ns, 1, ns]
+    ggml_tensor * self_causal_rel        = nullptr; // I32     [Ts, T] (only when Ts > 1)
+    ggml_tensor * self_causal_mask       = nullptr; // F32     [Ts, Ts, 1, 1] (only when Ts > 1)
+
     const uint32_t extent;
     const uint32_t extent_swa;
     const uint32_t extent_swa_mid;
@@ -1453,6 +1463,7 @@ public:
 
     ggml_tensor * get_inp_tokens()  const { return t_inp_tokens; }
     ggml_tensor * get_logits()      const { return t_logits; }
+    ggml_tensor * get_logits_ref()  const { return t_logits_ref; }
     ggml_tensor * get_embd()        const { return t_embd; }
     ggml_tensor * get_embd_pooled() const { return t_embd_pooled; }
     ggml_tensor * get_h_nextn()     const { return t_h_nextn; }
@@ -1499,6 +1510,7 @@ public:
     ggml_tensor * t_inp_tokens  = nullptr;
     ggml_tensor * t_inp_embd    = nullptr; // [n_embd_inp, n_tokens]
     ggml_tensor * t_logits      = nullptr;
+    ggml_tensor * t_logits_ref  = nullptr; // opt-in LoopCD-Logits reference pass logits
     ggml_tensor * t_embd        = nullptr;
     ggml_tensor * t_embd_pooled = nullptr;
     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
@@ -2416,7 +2428,8 @@ struct llm_graph_context {
     llm_graph_input_mem_hybrid_iswa_rel * build_inp_mem_hybrid_iswa_rel(
             uint32_t extent,
             uint32_t extent_swa,
-            uint32_t extent_swa_mid = 0) const;
+            uint32_t extent_swa_mid = 0,
+            bool     want_loopcd_coda = false) const;
 
     // Inkling 2 attention: kq_b is gathered here from the per-query bias table [n_head_q, extent + 1, n_tokens]
     // (row extent = the zero pad row minus the sink, used for every cell at distance >= extent); the full-attention
@@ -2430,7 +2443,24 @@ struct llm_graph_context {
             ggml_tensor * sinks, // [n_head_q]
                   float   kq_scale,
                     int   il,
-            ggml_tensor * gate = nullptr) const; // [n_embd_head_v*n_head_q, n_tokens]: returns out * sigmoid(gate)
+            ggml_tensor * gate = nullptr, // [n_embd_head_v*n_head_q, n_tokens]: returns out * sigmoid(gate)
+            ggml_tensor ** sj_idx_out = nullptr,
+                   bool *  sj_is_cuda_out = nullptr) const;
+
+    // Read-only Inkling 2 attention for LoopCD Coda (blk.18..23): attends to strictly-past KV cache cells
+    // merged with exact self-attention on (q_cur, k_cur, v_cur) with ZERO writes to any KV/SJ-KVaRN/INKLSA cache
+    ggml_tensor * build_attn_rel_readonly(
+            llm_graph_input_mem_hybrid_iswa_rel * inp,
+            ggml_tensor * q_cur,
+            ggml_tensor * k_cur,
+            ggml_tensor * v_cur,
+            ggml_tensor * table,
+            ggml_tensor * sinks,
+                  float   kq_scale,
+                    int   il,
+            ggml_tensor * gate,
+            ggml_tensor * sj_idx_readonly,
+                   bool   sj_is_cuda) const;
 
     // the body of build_attn_rel; sets gated when the gate was applied inside the attention (INKATTN)
     // INKKV: the dense / near per-head bias path in row chunks of tc rows per stream
@@ -2455,7 +2485,9 @@ struct llm_graph_context {
                   float   kq_scale,
                     int   il,
             ggml_tensor * gate,
-                   bool & gated) const;
+                   bool & gated,
+            ggml_tensor ** sj_idx_out = nullptr,
+                   bool *  sj_is_cuda_out = nullptr) const;
 
     // INKKV: full-attention visit over an SJ-KVaRN base cache. The 128-wide K/V heads are stored in pairs as 256-wide
     // heads and Q is packed into the matching half; kq_mask is the dense per-head mask [n_kv, n_tokens, n_head_q] F16

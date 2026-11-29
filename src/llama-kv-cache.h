@@ -552,6 +552,8 @@ public:
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
     void set_input_lsa_pos   (ggml_tensor * cell_pos, ggml_tensor * q_pos, const llama_ubatch * ubatch) const; // LSA probe
     void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
+    // strictly-past mask for read-only LoopCD coda pass (masks out current ubatch cells: pos >= seq_pos_min)
+    void set_input_past_mask(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const;
     void set_input_inklsa(const struct llama_inklsa_inputs & in, const llama_ubatch * ubatch, uint32_t extent) const;
     int64_t set_input_inklsa_sj(const struct llama_inklsa_inputs & in, const llama_kv_cache * kv_swa, const llama_ubatch * ubatch, uint32_t extent) const;
     void set_input_inkrel(const struct llama_inkrel_inputs & in, const llama_ubatch * ubatch, uint32_t extent) const;
@@ -1138,6 +1140,8 @@ public:
     bool has_layer(int32_t il) const;
     llama_pos get_seq_pos_min(llama_seq_id seq_id) const;
     void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
+    // strictly-past mask for read-only LoopCD coda pass (masks out current ubatch cells: pos >= seq_pos_min)
+    void set_input_past_mask(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const;
     void set_input_inklsa(const struct llama_inklsa_inputs & in, const llama_ubatch * ubatch, uint32_t extent) const;
     int64_t set_input_inklsa_sj(const struct llama_inklsa_inputs & in, const llama_kv_cache_context * mswa, const llama_ubatch * ubatch, uint32_t extent) const;
     void set_input_inkrel(const struct llama_inkrel_inputs & in, const llama_ubatch * ubatch, uint32_t extent) const;

@@ -2262,6 +2262,54 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
             memcpy(all + l*n_rs, all, (size_t) n_rs*sizeof(int32_t));
         }
     }
+
+    if (loopcd_coda) {
+        if (self_past_mask && self_past_mask->buffer) {
+            attn_ctx->get_base()->set_input_past_mask(self_past_mask, ubatch, cparams.causal_attn);
+        }
+        if (self_past_mask_swa && self_past_mask_swa->buffer) {
+            attn_ctx->get_swa()->set_input_past_mask(self_past_mask_swa, ubatch, cparams.causal_attn);
+        }
+        if (const auto * mswa_mid = attn_ctx->get_swa_mid()) {
+            if (self_past_mask_swa_mid && self_past_mask_swa_mid->buffer) {
+                mswa_mid->set_input_past_mask(self_past_mask_swa_mid, ubatch, cparams.causal_attn);
+            }
+        }
+        if (self_causal_rel && self_causal_rel->buffer) {
+            const int64_t Ts = self_causal_rel->ne[0];
+            const int64_t T  = self_causal_rel->ne[1];
+            const int64_t ns = Ts > 0 ? T / Ts : 0;
+            const int64_t ext_max = (int64_t) std::min(extent, extent_swa);
+            std::vector<int32_t> rel((size_t) (Ts * T), 0);
+            for (int64_t s = 0; s < ns; ++s) {
+                for (int64_t t = 0; t < Ts; ++t) {
+                    const int64_t it = s * Ts + t;
+                    for (int64_t u = 0; u < Ts; ++u) {
+                        const int64_t iu = s * Ts + u;
+                        int64_t d = 0;
+                        if (u <= t) {
+                            d = (ubatch->pos && it < (int64_t) ubatch->n_tokens && iu < (int64_t) ubatch->n_tokens)
+                                ? (int64_t) ubatch->pos[it] - (int64_t) ubatch->pos[iu]
+                                : (t - u);
+                            d = std::clamp<int64_t>(d, 0, ext_max);
+                        }
+                        rel[(size_t) (it * Ts + u)] = (int32_t) d;
+                    }
+                }
+            }
+            ggml_backend_tensor_set(self_causal_rel, rel.data(), 0, ggml_nbytes(self_causal_rel));
+        }
+        if (self_causal_mask && self_causal_mask->buffer) {
+            const int64_t Ts = self_causal_mask->ne[0];
+            std::vector<float> cm((size_t) (Ts * Ts), -INFINITY);
+            for (int64_t t = 0; t < Ts; ++t) {
+                for (int64_t u = 0; u <= t; ++u) {
+                    cm[(size_t) (t * Ts + u)] = 0.0f;
+                }
+            }
+            ggml_backend_tensor_set(self_causal_mask, cm.data(), 0, ggml_nbytes(self_causal_mask));
+        }
+    }
 }
 
 bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & params) {
@@ -2363,6 +2411,50 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
 
+    if (loopcd_coda) {
+        const auto * mswa = attn_ctx->get_swa();
+        res &= self_past_mask_swa != nullptr &&
+               self_past_mask_swa->ne[0] == mswa->get_n_kv() &&
+               self_past_mask_swa->ne[1] == inp_attn->self_attn_mask_swa.raw->ne[1] &&
+               self_past_mask_swa->ne[3] == inp_attn->self_attn_mask_swa.raw->ne[3];
+        if (const auto * mswa_mid = attn_ctx->get_swa_mid()) {
+            res &= self_past_mask_swa_mid != nullptr &&
+                   self_past_mask_swa_mid->ne[0] == mswa_mid->get_n_kv() &&
+                   self_past_mask_swa_mid->ne[1] == inp_attn->self_attn_mask_swa_mid.raw->ne[1] &&
+                   self_past_mask_swa_mid->ne[3] == inp_attn->self_attn_mask_swa_mid.raw->ne[3];
+        }
+        bool want_mswa_all = false;
+        if (self_sj_far_mask == nullptr && self_sj_kvarn_desc != nullptr && mswa != nullptr &&
+                params.ubatch.pos != nullptr && params.ubatch.n_tokens > 0) {
+            llama_pos p_max = params.ubatch.pos[0];
+            for (uint32_t i = 1; i < params.ubatch.n_tokens; ++i) {
+                p_max = std::max(p_max, params.ubatch.pos[i]);
+            }
+            want_mswa_all = p_max < (llama_pos) extent;
+        }
+        res &= want_mswa_all == loopcd_mswa_covers_all;
+        const bool want_straddle_skip = (self_sj_far_mask == nullptr && self_sj_kvarn_desc != nullptr && !want_mswa_all);
+        res &= want_straddle_skip == loopcd_straddle_skip;
+        const bool want_base_past = (self_sj_kvarn_desc == nullptr);
+        res &= (self_past_mask != nullptr) == want_base_past;
+        if (self_past_mask != nullptr) {
+            res &= self_past_mask->ne[0] == attn_ctx->get_base()->get_n_kv() &&
+                   self_past_mask->ne[1] == inp_attn->self_attn_mask.raw->ne[1] &&
+                   self_past_mask->ne[3] == inp_attn->self_attn_mask.raw->ne[3];
+        }
+        const bool want_causal_rel = params.ubatch.n_seq_tokens > 1;
+        res &= (self_causal_rel != nullptr) == want_causal_rel;
+        res &= (self_causal_mask != nullptr) == want_causal_rel;
+        if (self_causal_rel != nullptr) {
+            res &= self_causal_rel->ne[0] == (int64_t) params.ubatch.n_seq_tokens &&
+                   self_causal_rel->ne[1] == (int64_t) params.ubatch.n_tokens;
+        }
+        if (self_causal_mask != nullptr) {
+            res &= self_causal_mask->ne[0] == (int64_t) params.ubatch.n_seq_tokens &&
+                   self_causal_mask->ne[1] == (int64_t) params.ubatch.n_seq_tokens;
+        }
+    }
+
     return res;
 }
 
@@ -2454,6 +2546,7 @@ void llm_graph_result::reset() {
     t_inp_tokens  = nullptr;
     t_inp_embd    = nullptr;
     t_logits      = nullptr;
+    t_logits_ref  = nullptr;
     t_embd        = nullptr;
     t_embd_pooled = nullptr;
     t_h_nextn     = nullptr;
@@ -2543,6 +2636,9 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
     }
     if (t_logits != nullptr && !logits_internal) {
         ggml_set_output(t_logits);
+    }
+    if (t_logits_ref != nullptr) {
+        ggml_set_output(t_logits_ref);
     }
     if (t_embd != nullptr) {
         ggml_set_output(t_embd);
@@ -10410,7 +10506,8 @@ llm_graph_input_mem_hybrid_iswa * llm_graph_context::build_inp_mem_hybrid_iswa()
 llm_graph_input_mem_hybrid_iswa_rel * llm_graph_context::build_inp_mem_hybrid_iswa_rel(
         uint32_t extent,
         uint32_t extent_swa,
-        uint32_t extent_swa_mid) const {
+        uint32_t extent_swa_mid,
+        bool     want_loopcd_coda) const {
     const auto * mctx_cur = static_cast<const llama_memory_hybrid_iswa_context *>(mctx);
 
     auto inp_rs = build_rs_inp_impl(ctx0, ubatch, mctx_cur->get_recr());
@@ -10632,6 +10729,52 @@ llm_graph_input_mem_hybrid_iswa_rel * llm_graph_context::build_inp_mem_hybrid_is
         }
     }
 
+    if (want_loopcd_coda) {
+        inp->loopcd_coda = true;
+        const ggml_type mask_type = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
+        const auto * mswa = attn_ctx->get_swa();
+        bool mswa_covers_all = false;
+        if (inp->self_sj_far_mask == nullptr && inp->self_sj_kvarn_desc != nullptr && mswa != nullptr) {
+            if (is_reserve) {
+                mswa_covers_all = attn_ctx->get_base()->get_n_kv() <= extent;
+            } else if (ubatch.pos != nullptr && ubatch.n_tokens > 0) {
+                llama_pos p_max = ubatch.pos[0];
+                for (uint32_t i = 1; i < ubatch.n_tokens; ++i) {
+                    p_max = std::max(p_max, ubatch.pos[i]);
+                }
+                mswa_covers_all = p_max < (llama_pos) extent;
+            }
+        }
+        inp->loopcd_mswa_covers_all = mswa_covers_all;
+        inp->loopcd_straddle_skip   = (inp->self_sj_far_mask == nullptr && inp->self_sj_kvarn_desc != nullptr && !mswa_covers_all);
+        {
+            const auto * raw_swa = inp->get_attn()->self_attn_mask_swa.raw;
+            inp->self_past_mask_swa = ggml_new_tensor_4d(ctx0, mask_type, mswa->get_n_kv(), raw_swa->ne[1], 1, raw_swa->ne[3]);
+            ggml_set_input(inp->self_past_mask_swa);
+            ggml_set_name(inp->self_past_mask_swa, "loopcd_past_mask_swa");
+        }
+        if (const auto * mswa_mid = attn_ctx->get_swa_mid()) {
+            const auto * raw_mid = inp->get_attn()->self_attn_mask_swa_mid.raw;
+            inp->self_past_mask_swa_mid = ggml_new_tensor_4d(ctx0, mask_type, mswa_mid->get_n_kv(), raw_mid->ne[1], 1, raw_mid->ne[3]);
+            ggml_set_input(inp->self_past_mask_swa_mid);
+            ggml_set_name(inp->self_past_mask_swa_mid, "loopcd_past_mask_swa_mid");
+        }
+        if (inp->self_sj_kvarn_desc == nullptr) {
+            const auto * raw_base = inp->get_attn()->self_attn_mask.raw;
+            inp->self_past_mask = ggml_new_tensor_4d(ctx0, mask_type, attn_ctx->get_base()->get_n_kv(), raw_base->ne[1], 1, raw_base->ne[3]);
+            ggml_set_input(inp->self_past_mask);
+            ggml_set_name(inp->self_past_mask, "loopcd_past_mask");
+        }
+        if (ubatch.n_seq_tokens > 1) {
+            inp->self_causal_rel = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, ubatch.n_seq_tokens, ubatch.n_tokens);
+            ggml_set_input(inp->self_causal_rel);
+            ggml_set_name(inp->self_causal_rel, "loopcd_causal_rel");
+            inp->self_causal_mask = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, ubatch.n_seq_tokens, ubatch.n_seq_tokens, 1, 1);
+            ggml_set_input(inp->self_causal_mask);
+            ggml_set_name(inp->self_causal_mask, "loopcd_causal_mask");
+        }
+    }
+
     return (llm_graph_input_mem_hybrid_iswa_rel *) res->add_input(std::move(inp));
 }
 
@@ -10729,6 +10872,39 @@ static ggml_tensor * inkrel_merge(ggml_context * ctx0, ggml_tensor * o_a, ggml_t
     ggml_tensor * cur = ggml_add(ctx0,
             ggml_mul(ctx0, ggml_reshape_3d(ctx0, o_a, dv, n_head, T), ggml_cont(ctx0, w_a)),
             ggml_mul(ctx0, ggml_reshape_3d(ctx0, o_b, dv, n_head, T), ggml_cont(ctx0, w_b)));
+    return ggml_reshape_2d(ctx0, cur, dv*n_head, T);
+}
+
+// two attention outputs [dv*n_head, T] with their LSE [n_head, T] (o_a/l_a already include the zero-logit sink)
+static ggml_tensor * inkrel_merge2(ggml_context * ctx0, ggml_tensor * o_a, ggml_tensor * l_a, ggml_tensor * o_b,
+        ggml_tensor * l_b, int64_t n_head, int64_t T) {
+    ggml_tensor * l2 = ggml_concat(ctx0, ggml_reshape_3d(ctx0, l_a, 1, n_head, T),
+            ggml_reshape_3d(ctx0, l_b, 1, n_head, T), 0); // [2, n_head, T]
+    ggml_tensor * w   = ggml_soft_max(ctx0, l2);
+    ggml_tensor * w_a = ggml_view_3d(ctx0, w, 1, n_head, T, w->nb[1], w->nb[2], 0);
+    ggml_tensor * w_b = ggml_view_3d(ctx0, w, 1, n_head, T, w->nb[1], w->nb[2], w->nb[0]);
+    const int64_t dv  = o_a->ne[0]/n_head;
+    ggml_tensor * cur = ggml_add(ctx0,
+            ggml_mul(ctx0, ggml_reshape_3d(ctx0, o_a, dv, n_head, T), ggml_cont(ctx0, w_a)),
+            ggml_mul(ctx0, ggml_reshape_3d(ctx0, o_b, dv, n_head, T), ggml_cont(ctx0, w_b)));
+    return ggml_reshape_2d(ctx0, cur, dv*n_head, T);
+}
+
+// three attention outputs [dv*n_head, T] with their LSE [n_head, T] (o_b/l_b already include the zero-logit sink)
+static ggml_tensor * inkrel_merge3(ggml_context * ctx0, ggml_tensor * o_a, ggml_tensor * l_a, ggml_tensor * o_b,
+        ggml_tensor * l_b, ggml_tensor * o_c, ggml_tensor * l_c, int64_t n_head, int64_t T) {
+    ggml_tensor * l3 = ggml_concat(ctx0, ggml_concat(ctx0, ggml_reshape_3d(ctx0, l_a, 1, n_head, T),
+            ggml_reshape_3d(ctx0, l_b, 1, n_head, T), 0), ggml_reshape_3d(ctx0, l_c, 1, n_head, T), 0); // [3, n_head, T]
+    ggml_tensor * w   = ggml_soft_max(ctx0, l3);
+    ggml_tensor * w_a = ggml_view_3d(ctx0, w, 1, n_head, T, w->nb[1], w->nb[2], 0);
+    ggml_tensor * w_b = ggml_view_3d(ctx0, w, 1, n_head, T, w->nb[1], w->nb[2], w->nb[0]);
+    ggml_tensor * w_c = ggml_view_3d(ctx0, w, 1, n_head, T, w->nb[1], w->nb[2], 2*w->nb[0]);
+    const int64_t dv  = o_a->ne[0]/n_head;
+    ggml_tensor * cur = ggml_add(ctx0,
+            ggml_add(ctx0,
+                ggml_mul(ctx0, ggml_reshape_3d(ctx0, o_a, dv, n_head, T), ggml_cont(ctx0, w_a)),
+                ggml_mul(ctx0, ggml_reshape_3d(ctx0, o_b, dv, n_head, T), ggml_cont(ctx0, w_b))),
+            ggml_mul(ctx0, ggml_reshape_3d(ctx0, o_c, dv, n_head, T), ggml_cont(ctx0, w_c)));
     return ggml_reshape_2d(ctx0, cur, dv*n_head, T);
 }
 
@@ -10969,10 +11145,183 @@ ggml_tensor * llm_graph_context::build_attn_rel(
         ggml_tensor * sinks,
               float   kq_scale,
                 int   il,
-        ggml_tensor * gate) const {
+        ggml_tensor * gate,
+        ggml_tensor ** sj_idx_out,
+               bool *  sj_is_cuda_out) const {
     bool gated = false;
-    ggml_tensor * cur = build_attn_rel_base(inp, q_cur, k_cur, v_cur, table, sinks, kq_scale, il, gate, gated);
+    ggml_tensor * cur = build_attn_rel_base(inp, q_cur, k_cur, v_cur, table, sinks, kq_scale, il, gate, gated, sj_idx_out, sj_is_cuda_out);
     if (gate && !gated) {
+        cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, gate));
+    }
+    return cur;
+}
+
+ggml_tensor * llm_graph_context::build_attn_rel_readonly(
+        llm_graph_input_mem_hybrid_iswa_rel * inp,
+        ggml_tensor * q_cur,
+        ggml_tensor * k_cur,
+        ggml_tensor * v_cur,
+        ggml_tensor * table,
+        ggml_tensor * sinks,
+              float   kq_scale,
+                int   il,
+        ggml_tensor * gate,
+        ggml_tensor * sj_idx_readonly,
+               bool   sj_is_cuda) const {
+    GGML_ASSERT(inp->loopcd_coda && cparams.flash_attn && !cparams.training);
+    const bool    is_swa     = hparams.is_swa(il);
+    const bool    is_swa_mid = hparams.is_swa_mid(il);
+    auto *        inp_attn   = inp->get_attn();
+    const int64_t dh         = q_cur->ne[0];
+    const int64_t n_head     = table->ne[0];
+    const int64_t Hkv        = k_cur->ne[1];
+    const int64_t T          = q_cur->ne[2];
+    const int64_t Ts         = ubatch.n_seq_tokens;
+    const int64_t ns         = ubatch.n_seqs;
+    const int64_t g          = n_head / Hkv;
+    GGML_ASSERT(Ts * ns == T && n_head % Hkv == 0);
+
+    // 1. Exact current-ubatch causal self-attention on (q_cur, k_cur, v_cur) in scratch memory (zero cache writes)
+    ggml_tensor * o_self = nullptr; // [dh*n_head, T]
+    ggml_tensor * l_self = nullptr; // [n_head, T]
+    if (Ts == 1) {
+        ggml_tensor * q_c = ggml_is_contiguous(q_cur) ? q_cur : ggml_cont(ctx0, q_cur);
+        ggml_tensor * k_c = ggml_is_contiguous(k_cur) ? k_cur : ggml_cont(ctx0, k_cur);
+        ggml_tensor * v_c = ggml_is_contiguous(v_cur) ? v_cur : ggml_cont(ctx0, v_cur);
+        ggml_tensor * q4  = ggml_reshape_4d(ctx0, q_c, dh, g, Hkv, T);
+        ggml_tensor * k4  = ggml_reshape_4d(ctx0, k_c, dh, 1, Hkv, T);
+        ggml_tensor * dot = ggml_mul_mat(ctx0, k4, q4); // [1, g, Hkv, T]
+        ggml_tensor * s0  = ggml_scale(ctx0, ggml_reshape_2d(ctx0, dot, n_head, T), kq_scale);
+        ggml_tensor * b0  = ggml_cont(ctx0, ggml_view_2d(ctx0, table, n_head, T, table->nb[2], 0));
+        l_self = ggml_add(ctx0, s0, b0);
+        ggml_tensor * v4  = ggml_reshape_4d(ctx0, v_c, dh, 1, Hkv, T);
+        o_self = ggml_reshape_2d(ctx0, ggml_repeat_4d(ctx0, v4, dh, g, Hkv, T), dh * n_head, T);
+    } else {
+        GGML_ASSERT(inp->self_causal_rel != nullptr && inp->self_causal_mask != nullptr);
+        ggml_tensor * q_c = ggml_is_contiguous(q_cur) ? q_cur : ggml_cont(ctx0, q_cur);
+        ggml_tensor * k_c = ggml_is_contiguous(k_cur) ? k_cur : ggml_cont(ctx0, k_cur);
+        ggml_tensor * v_c = ggml_is_contiguous(v_cur) ? v_cur : ggml_cont(ctx0, v_cur);
+        ggml_tensor * q_s = ggml_permute(ctx0, ggml_reshape_4d(ctx0, q_c, dh, n_head, Ts, ns), 0, 2, 1, 3); // [dh, Ts, H, ns]
+        ggml_tensor * k_s = ggml_permute(ctx0, ggml_reshape_4d(ctx0, k_c, dh, Hkv,    Ts, ns), 0, 2, 1, 3); // [dh, Ts, Hkv, ns]
+        ggml_tensor * sc  = ggml_scale(ctx0, ggml_mul_mat(ctx0, k_s, q_s), kq_scale);                        // [Ts, Ts, H, ns]
+        ggml_tensor * b_s = ggml_get_rows(ctx0, table, inp->self_causal_rel);                                // [H, Ts, T]
+        b_s = ggml_reshape_4d(ctx0, b_s, n_head, Ts, Ts, ns);
+        b_s = ggml_cont(ctx0, ggml_permute(ctx0, b_s, 2, 0, 1, 3));                                          // [Ts, Ts, H, ns]
+        sc  = ggml_add(ctx0, ggml_add(ctx0, sc, b_s), inp->self_causal_mask);
+        ggml_tensor * p_s = ggml_soft_max(ctx0, sc);                                                         // [Ts, Ts, H, ns]
+        // exact causal row LSE without overflow/underflow (u=0 is always causal/finite)
+        ggml_tensor * m = ggml_cont(ctx0, ggml_view_4d(ctx0, sc, 1, Ts, n_head, ns, sc->nb[1], sc->nb[2], sc->nb[3], 0));
+        for (int64_t u = 1; u < Ts; ++u) {
+            ggml_tensor * su = ggml_cont(ctx0, ggml_view_4d(ctx0, sc, 1, Ts, n_head, ns, sc->nb[1], sc->nb[2], sc->nb[3], u * sc->nb[0]));
+            m = ggml_add(ctx0, m, ggml_relu(ctx0, ggml_sub(ctx0, su, m)));
+        }
+        ggml_tensor * ex = ggml_exp(ctx0, ggml_sub(ctx0, sc, ggml_repeat(ctx0, m, sc)));
+        ggml_tensor * l4 = ggml_add(ctx0, m, ggml_log(ctx0, ggml_sum_rows(ctx0, ex)));                       // [1, Ts, H, ns]
+        l_self = ggml_reshape_2d(ctx0, ggml_cont(ctx0, ggml_permute(ctx0, l4, 2, 1, 0, 3)), n_head, T);      // [H, T]
+        ggml_tensor * v_t = ggml_cont(ctx0, ggml_permute(ctx0, ggml_reshape_4d(ctx0, v_c, dh, Hkv, Ts, ns), 1, 2, 0, 3)); // [Ts, dh, Hkv, ns]
+        ggml_tensor * o4  = ggml_mul_mat(ctx0, v_t, p_s);                                                    // [dh, Ts, H, ns]
+        o_self = ggml_reshape_2d(ctx0, ggml_cont(ctx0, ggml_permute(ctx0, o4, 0, 2, 1, 3)), dh * n_head, T); // [dh*H, T]
+    }
+
+    auto build_past_head_mask = [&](ggml_tensor * rel_pos, ggml_tensor * past_mask) -> ggml_tensor * {
+        const int64_t n_stream = past_mask->ne[3];
+        const int64_t n_kv     = rel_pos->ne[0];
+        ggml_tensor * mn = ggml_get_rows(ctx0, table, rel_pos); // [n_head, n_kv, T]
+        mn = ggml_reshape_4d(ctx0, mn, n_head, n_kv, T / n_stream, n_stream);
+        mn = ggml_cont(ctx0, ggml_permute(ctx0, mn, 2, 0, 1, 3)); // [n_kv, T/ns, n_head, ns]
+        ggml_tensor * ms = past_mask->type == GGML_TYPE_F32 ? past_mask : ggml_cast(ctx0, past_mask, GGML_TYPE_F32);
+        return ggml_cast(ctx0, ggml_add(ctx0, mn, ms), GGML_TYPE_F16);
+    };
+
+    ggml_tensor * cur = nullptr;
+    if (!is_swa && inp->self_sj_far_mask != nullptr) {
+        // Case A: SJ-KVaRN 4/4 far/near split (pos >= extent), read-only!
+        const auto * mswa = inp_attn->mctx->get_swa();
+        GGML_ASSERT(mswa->has_layer(il) && inp->self_past_mask_swa != nullptr);
+        const int64_t E = table->ne[1] - 1;
+        ggml_build_forward_expand(gf, q_cur);
+
+        // Near-past leg (reads F16 mswa cache, zero writes; zero-sink included so l_n is always finite)
+        ggml_tensor * mn = build_past_head_mask(inp->self_rel_pos_swa, inp->self_past_mask_swa);
+        lsa_lse_req = true;
+        ggml_tensor * o_n = build_attn_mha(q_cur, mswa->get_k(ctx0, il), mswa->get_v(ctx0, il), nullptr, mn, nullptr, sinks,
+                nullptr, 0, kq_scale, il);
+        ggml_tensor * l_n = lsa_lse;
+        lsa_lse = nullptr;
+        GGML_ASSERT(l_n != nullptr);
+        l_n = ggml_reshape_2d(ctx0, l_n, n_head, T);
+
+        // Far leg (reads SJ-KVaRN 4/4 base cache with k_cur=v_cur=nullptr -> zero writes; far cells have d >= extent)
+        ggml_tensor * far_mask_use = inp->self_sj_far_mask;
+        if (sj_idx_readonly != nullptr && inp->inklsa.sparse && inp->inklsa.sj_m3 != nullptr && sj_is_cuda) {
+            const auto & in = inp->inklsa;
+            const int64_t D = dh * Hkv;
+            ggml_tensor * qbd = ggml_reshape_4d(ctx0, q_cur, dh, 1, n_head, T);
+            qbd = ggml_mul(ctx0, ggml_repeat_4d(ctx0, qbd, dh, Hkv, n_head, T), in.onehot);
+            qbd = ggml_reshape_2d(ctx0, qbd, D, n_head * T);
+            ggml_tensor * iview = ggml_view_2d(ctx0, sj_idx_readonly, D, in.n_blk, sj_idx_readonly->nb[1], 0);
+            ggml_tensor * sc    = ggml_mul_mat(ctx0, iview, qbd);
+            sc = ggml_soft_max(ctx0, ggml_add(ctx0, ggml_scale(ctx0, sc, kq_scale), in.elig));
+            ggml_tensor * votes = ggml_sum_rows(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, sc)));
+            votes = ggml_add(ctx0, ggml_reshape_2d(ctx0, votes, in.n_blk, 1), in.elig);
+            ggml_tensor * pick  = ggml_top_k(ctx0, votes, (int) in.nk_far);
+            pick = ggml_reshape_1d(ctx0, pick, in.nk_far);
+            ggml_tensor * pe    = ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, in.elig, 1, in.n_blk), pick);
+            pe = ggml_exp(ctx0, pe);
+            ggml_tensor * sel   = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, in.n_blk), 0.0f);
+            sel = ggml_set_rows(ctx0, sel, pe, pick);
+            sel = ggml_reshape_1d(ctx0, sel, in.n_blk);
+            lsa_fa_sel   = sel;
+            lsa_fa_blk   = (int32_t) in.B;
+            lsa_fa_m3    = in.sj_m3;
+            lsa_fa_vk    = false;
+            lsa_fa_vk_n  = 0;
+            far_mask_use = in.sj_m3;
+        }
+
+        ggml_tensor * l_f = nullptr;
+        ggml_tensor * o_f = build_attn_rel_sj(inp, q_cur, nullptr, nullptr, far_mask_use, nullptr, kq_scale, il, &l_f);
+        ggml_tensor * c_far = ggml_view_2d(ctx0, table, n_head, T, table->nb[2], E * table->nb[1]);
+        l_f = ggml_add(ctx0, l_f, c_far);
+
+        cur = inkrel_merge3(ctx0, o_f, l_f, o_n, l_n, o_self, l_self, n_head, T);
+    } else if (!is_swa && inp->self_sj_kvarn_desc != nullptr) {
+        // Case B: SJ-KVaRN 4/4 without far/near split (short prompts pos < extent; straddle ubatches skip read-only Coda)
+        const auto * mswa = inp_attn->mctx->get_swa();
+        GGML_ASSERT(!inp->loopcd_straddle_skip && inp->loopcd_mswa_covers_all && mswa->has_layer(il) && inp->self_past_mask_swa != nullptr);
+        ggml_build_forward_expand(gf, q_cur);
+        ggml_tensor * mn = build_past_head_mask(inp->self_rel_pos_swa, inp->self_past_mask_swa);
+        lsa_lse_req = true;
+        ggml_tensor * o_n = build_attn_mha(q_cur, mswa->get_k(ctx0, il), mswa->get_v(ctx0, il), nullptr, mn, nullptr, sinks,
+                nullptr, 0, kq_scale, il);
+        ggml_tensor * l_n = lsa_lse;
+        lsa_lse = nullptr;
+        GGML_ASSERT(l_n != nullptr);
+        l_n = ggml_reshape_2d(ctx0, l_n, n_head, T);
+        cur = inkrel_merge2(ctx0, o_n, l_n, o_self, l_self, n_head, T);
+    } else {
+        // Case C: SWA (1024), SWA_MID (4096), or plain F16 base cache — read-only with exact past + self merge
+        const auto * mctx_l = is_swa_mid ? inp_attn->mctx->get_swa_mid() : (is_swa ? inp_attn->mctx->get_swa() : inp_attn->mctx->get_base());
+        ggml_tensor * rel_pos   = is_swa_mid ? inp->self_rel_pos_swa_mid : (is_swa ? inp->self_rel_pos_swa : inp->self_rel_pos);
+        ggml_tensor * past_mask = is_swa_mid ? inp->self_past_mask_swa_mid : (is_swa ? inp->self_past_mask_swa : inp->self_past_mask);
+        GGML_ASSERT(mctx_l != nullptr && rel_pos != nullptr && past_mask != nullptr);
+        const bool rot = is_swa_mid ? (inp_attn->self_k_rot_swa_mid[il] || inp_attn->self_v_rot_swa_mid[il]) :
+                         (is_swa    ? (inp_attn->self_k_rot_swa[il]     || inp_attn->self_v_rot_swa[il]) :
+                                      (inp_attn->self_k_rot[il]         || inp_attn->self_v_rot[il]));
+        GGML_ASSERT(!rot && !mctx_l->get_k_scale(il) && !mctx_l->get_v_scale(il));
+        ggml_build_forward_expand(gf, q_cur);
+        ggml_tensor * mn = build_past_head_mask(rel_pos, past_mask);
+        lsa_lse_req = true;
+        ggml_tensor * o_p = build_attn_mha(q_cur, mctx_l->get_k(ctx0, il), mctx_l->get_v(ctx0, il), nullptr, mn, nullptr, sinks,
+                nullptr, 0, kq_scale, il);
+        ggml_tensor * l_p = lsa_lse;
+        lsa_lse = nullptr;
+        GGML_ASSERT(l_p != nullptr);
+        l_p = ggml_reshape_2d(ctx0, l_p, n_head, T);
+        cur = inkrel_merge2(ctx0, o_p, l_p, o_self, l_self, n_head, T);
+    }
+
+    if (gate) {
         cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, gate));
     }
     return cur;
@@ -11403,8 +11752,16 @@ ggml_tensor * llm_graph_context::build_attn_rel_base(
               float   kq_scale,
                 int   il,
         ggml_tensor * gate,
-               bool & gated) const {
+               bool & gated,
+        ggml_tensor ** sj_idx_out,
+               bool *  sj_is_cuda_out) const {
     gated = false;
+    if (sj_idx_out) {
+        *sj_idx_out = nullptr;
+    }
+    if (sj_is_cuda_out) {
+        *sj_is_cuda_out = false;
+    }
     const bool is_swa       = hparams.is_swa(il);
     const bool is_swa_mid   = hparams.is_swa_mid(il);
     GGML_ASSERT(!is_swa_mid || table->ne[1] == (int64_t) inp->extent_swa_mid + 1);
@@ -11636,6 +11993,12 @@ ggml_tensor * llm_graph_context::build_attn_rel_base(
 
             bool sj_is_cuda = false;
             ggml_tensor * sj_idx = sj_inklsa_refresh(mswa, sj_is_cuda);
+            if (sj_idx_out) {
+                *sj_idx_out = sj_idx;
+            }
+            if (sj_is_cuda_out) {
+                *sj_is_cuda_out = sj_is_cuda;
+            }
 
             const int64_t n_kv_n = mask_swa->ne[0];
             const int64_t T      = n_tokens;
@@ -12025,12 +12388,16 @@ void llm_graph_context::build_pooling(
 void llm_graph_context::build_logits() const {
     // a pooled embeddings context outputs one vector per sequence, so its graph skips the LM head
     if (cparams.embeddings && pooling_type != LLAMA_POOLING_TYPE_NONE) {
-        res->t_logits = nullptr;
+        res->t_logits     = nullptr;
+        res->t_logits_ref = nullptr;
     }
 
     // the models declare t_logits without expanding it, so the LM head is computed only when it is expanded here
     if (res->t_logits != nullptr) {
         ggml_build_forward_expand(gf, res->t_logits);
+    }
+    if (res->t_logits_ref != nullptr) {
+        ggml_build_forward_expand(gf, res->t_logits_ref);
     }
 }
 

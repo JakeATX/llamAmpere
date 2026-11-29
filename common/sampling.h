@@ -276,6 +276,8 @@ bool common_sampler_reasoning_block_reopen(struct common_sampler * gsmpl);
 // block instead (same rules as common_sampler_reasoning_close) and return the token to emit in its place, which the
 // chain has accepted; LLAMA_TOKEN_NULL when the think block is not open
 llama_token common_sampler_reasoning_rescue_eog(struct common_sampler * gsmpl, llama_sampler ** tracker);
+// true while the sampler's reasoning budget (or external think tracker) is inside an open think block
+bool common_sampler_is_thinking(const struct common_sampler * gsmpl, const struct llama_sampler * tracker);
 
 // helpers
 

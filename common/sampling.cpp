@@ -2192,7 +2192,12 @@ int32_t common_answer_reserve(int32_t limit, int32_t reserve) {
 }
 
 llama_sampler * common_reasoning_tracker_init(const struct llama_model * model, const common_params_sampling & params, bool force) {
-    if ((!force && params.reasoning_answer_reserve == 0) || params.reasoning_budget_start.empty() ||
+    // [LOOPCD] LLAMA_INK_LOOPCD_NON_THINK=1 with a nonzero LLAMA_INK_LOOPCD_W needs the think tracker even without a reserve
+    const char * non_think_env = getenv("LLAMA_INK_LOOPCD_NON_THINK");
+    const char * w_env         = getenv("LLAMA_INK_LOOPCD_W");
+    const float  w_val         = (w_env && *w_env) ? (float) atof(w_env) : 0.0f;
+    const bool need_for_loopcd = non_think_env && atoi(non_think_env) != 0 && std::isfinite(w_val) && w_val != 0.0f;
+    if ((!force && params.reasoning_answer_reserve == 0 && !need_for_loopcd) || params.reasoning_budget_start.empty() ||
             params.reasoning_budget_end.empty() || params.reasoning_budget_forced.empty()) {
         return nullptr;
     }
@@ -2240,6 +2245,15 @@ bool common_sampler_reasoning_in_think(const struct common_sampler * gsmpl, cons
 
 bool common_sampler_reasoning_block_reopen(struct common_sampler * gsmpl) {
     return gsmpl && common_reasoning_budget_block_reopen(gsmpl->rbudget);
+}
+
+bool common_sampler_is_thinking(const struct common_sampler * gsmpl, const struct llama_sampler * tracker) {
+    const llama_sampler * think = (gsmpl && gsmpl->rbudget) ? gsmpl->rbudget : tracker;
+    if (!think) {
+        return false;
+    }
+    const auto st = common_reasoning_budget_get_state(think);
+    return st == REASONING_BUDGET_COUNTING || st == REASONING_BUDGET_FORCING || st == REASONING_BUDGET_WAITING_UTF8;
 }
 
 llama_token common_sampler_reasoning_rescue_eog(struct common_sampler * gsmpl, llama_sampler ** tracker) {
