@@ -292,6 +292,126 @@ static __global__ void ggml_cuda_ar_add_kernel(
 }
 
 // ---------------------------------------------------------------------------
+// Tagged-word kernel AllReduce (GGML_CUDA_AR_TAGGED=1, default off) -- 2 GPUs,
+// F32 data on the BF16 wire only, stock (non-lockstep) chunked path only.
+//
+// Each 64-bit word on the wire carries two BF16 values (low 32 bits) and the
+// call's 32-bit token (high 32 bits).  An aligned 8-byte store is single-copy
+// atomic, so a reader that sees the expected token in a word also sees that
+// word's payload: the token is its own valid flag.  This drops the stock
+// kernel's per-block arrival int, its release store / acquire fence and the
+// __syncthreads() hops around them.  Every thread writes its own words, then
+// spins on the peer's words at the same indices and sums them.  The wire
+// bytes equal FP32 bytes (2 x 16 bit payload + 32 bit tag per 2 values), so
+// this only pays on small (decode) reductions where latency, not bytes, rules.
+//
+// Arithmetic is the stock BF16 path's: recv = float(bf16(mine)) +
+// float(bf16(peer)), so results are bit-identical to GGML_CUDA_AR_TAGGED=0 at
+// the same wire (both cards compute the same sum, IEEE add is commutative).
+//
+// Slot reuse: tokens increase per call and the 2+ slot ring is reused only
+// after both cards finished the call that last used the slot (host
+// cudaEventSynchronize or the async slot wait), and a card cannot start call
+// N+1 before its peer wrote call N+1's words, which the peer does only after
+// finishing call N.  Words from an older call carry an older token, never the
+// current one.  host_buf is zeroed at init and tokens start at 1.
+// ---------------------------------------------------------------------------
+static __device__ __forceinline__ uint64_t ggml_cuda_ar_tag_word(float a, float b, uint32_t tag) {
+    const nv_bfloat16 ha = __float2bfloat16(a);
+    const nv_bfloat16 hb = __float2bfloat16(b);
+    const uint32_t lo = (uint32_t) __bfloat16_as_ushort(ha) | ((uint32_t) __bfloat16_as_ushort(hb) << 16);
+    return ((uint64_t) tag << 32) | lo;
+}
+
+static __device__ __forceinline__ float ggml_cuda_ar_tag_lo(uint64_t w) {
+    return __bfloat162float(__ushort_as_bfloat16((unsigned short) (w & 0xffffu)));
+}
+static __device__ __forceinline__ float ggml_cuda_ar_tag_hi(uint64_t w) {
+    return __bfloat162float(__ushort_as_bfloat16((unsigned short) ((w >> 16) & 0xffffu)));
+}
+
+static __global__ void ggml_cuda_ar_tagged_kernel(
+        const float *    sendbuf,
+        float *          recvbuf,
+        uint64_t *       host_mine,
+        const uint64_t * host_other,
+        int              count,
+        uint32_t         token,
+        uint64_t         timeout_ns,
+        uint32_t *       err_mine) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+    const int gtid    = blockIdx.x * blockDim.x + threadIdx.x;
+    const int gnt     = gridDim.x * blockDim.x;
+    const int n_words = (count + 1) / 2;   // 2 values per word, last value padded with 0
+    const int n_vec   = count / 4;         // whole 2-word vectors (16 B, 4 values); the 1-2 words after them are tail words
+    const uint64_t tag = (uint64_t) token << 32;
+
+    // One thread owns words [2i, 2i+1] (values 4i..4i+3), block 0 thread 0 also the tail
+    // words, in both phases, so a thread only ever waits for the peer's copy of its own words.
+    for (int i = gtid; i < n_vec; i += gnt) {
+        const float4 v = *reinterpret_cast<const float4 *>(sendbuf + 4 * i);
+        const uint64_t w0 = ggml_cuda_ar_tag_word(v.x, v.y, token);
+        const uint64_t w1 = ggml_cuda_ar_tag_word(v.z, v.w, token);
+        asm volatile("st.volatile.global.v2.u64 [%0], {%1, %2};" :: "l"(host_mine + 2 * i), "l"(w0), "l"(w1) : "memory");
+    }
+    const bool tail_owner = gtid == 0;
+    if (tail_owner) {
+        for (int k = 2 * n_vec; k < n_words; ++k) {
+            const int e = 2 * k;
+            const float b = e + 1 < count ? sendbuf[e + 1] : 0.0f;
+            const uint64_t w = ggml_cuda_ar_tag_word(sendbuf[e], b, token);
+            asm volatile("st.volatile.global.u64 [%0], %1;" :: "l"(host_mine + k), "l"(w) : "memory");
+        }
+    }
+
+    const uint64_t t0 = timeout_ns != 0 ? ggml_cuda_ar_wall_ns() : 0;
+    for (int i = gtid; i < n_vec; i += gnt) {
+        uint64_t w0, w1;
+        for (;;) {
+            asm volatile("ld.volatile.global.v2.u64 {%0, %1}, [%2];" : "=l"(w0), "=l"(w1) : "l"(host_other + 2 * i) : "memory");
+            if ((w0 & 0xffffffff00000000ull) == tag && (w1 & 0xffffffff00000000ull) == tag) {
+                break;
+            }
+            if (ggml_cuda_ar_wait_expired(t0, timeout_ns, err_mine, GGML_CUDA_AR_ERR_CHUNKED)) {
+                return; // peer never arrived: recvbuf keeps the local partial, host aborts on the error word
+            }
+            __nanosleep(64);
+        }
+        const float4 v = *reinterpret_cast<const float4 *>(sendbuf + 4 * i);
+        float4 r;
+        r.x = __bfloat162float(__float2bfloat16(v.x)) + ggml_cuda_ar_tag_lo(w0);
+        r.y = __bfloat162float(__float2bfloat16(v.y)) + ggml_cuda_ar_tag_hi(w0);
+        r.z = __bfloat162float(__float2bfloat16(v.z)) + ggml_cuda_ar_tag_lo(w1);
+        r.w = __bfloat162float(__float2bfloat16(v.w)) + ggml_cuda_ar_tag_hi(w1);
+        *reinterpret_cast<float4 *>(recvbuf + 4 * i) = r;
+    }
+    for (int k = 2 * n_vec; tail_owner && k < n_words; ++k) {
+        const int e = 2 * k;
+        uint64_t w;
+        for (;;) {
+            asm volatile("ld.volatile.global.u64 %0, [%1];" : "=l"(w) : "l"(host_other + k) : "memory");
+            if ((w & 0xffffffff00000000ull) == tag) {
+                break;
+            }
+            if (ggml_cuda_ar_wait_expired(t0, timeout_ns, err_mine, GGML_CUDA_AR_ERR_CHUNKED)) {
+                return;
+            }
+            __nanosleep(64);
+        }
+        const float a = sendbuf[e];
+        const float b = e + 1 < count ? sendbuf[e + 1] : 0.0f;
+        recvbuf[e] = __bfloat162float(__float2bfloat16(a)) + ggml_cuda_ar_tag_lo(w);
+        if (e + 1 < count) {
+            recvbuf[e + 1] = __bfloat162float(__float2bfloat16(b)) + ggml_cuda_ar_tag_hi(w);
+        }
+    }
+#else
+    GGML_UNUSED_VARS(sendbuf, recvbuf, host_mine, host_other, count, token, timeout_ns, err_mine);
+    NO_DEVICE_CODE;
+#endif
+}
+
+// ---------------------------------------------------------------------------
 // Pipeline structure
 // ---------------------------------------------------------------------------
 
@@ -392,6 +512,7 @@ struct ggml_cuda_ar_pipeline {
     size_t   bf16_threshold; // tensors >= this size (bytes) are reduced via FP32->BF16 round-trip; 0 disables
     uint64_t call_count;
     uint64_t timeout_ns;   // GGML_CUDA_AR_TIMEOUT_MS * 1e6; 0 = unbounded peer wait (default)
+    bool     tagged;       // GGML_CUDA_AR_TAGGED=1: BF16-wire chunked ARs use tagged words (no arrival int / fence)
 
     // Per-device resources.
     ggml_cuda_ar_host_mapping host_buf[GGML_CUDA_MAX_DEVICES];   // pinned staging (chunked kernel)
@@ -585,7 +706,12 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
     // byte threshold to opt out for small tensors.
     p->bf16_threshold   = ggml_cuda_ar_env_u64("GGML_CUDA_AR_BF16_THRESHOLD", 1);
     p->timeout_ns       = std::min<uint64_t>(ggml_cuda_ar_env_u64("GGML_CUDA_AR_TIMEOUT_MS", 0), 86400000ull) * 1000000ull; // cap 1 day
+    p->tagged           = ggml_cuda_ar_env_u64("GGML_CUDA_AR_TAGGED", 0) != 0;
 #if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    if (p->tagged) {
+        GGML_LOG_WARN("%s: GGML_CUDA_AR_TAGGED is CUDA only; ignored on HIP/MUSA\n", __func__);
+        p->tagged = false;
+    }
     if (p->timeout_ns) {
         GGML_LOG_WARN("%s: GGML_CUDA_AR_TIMEOUT_MS is CUDA only; ignored on HIP/MUSA\n", __func__);
         p->timeout_ns = 0;
@@ -698,6 +824,9 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
             ggml_cuda_ar_pipeline_free(p);
             return nullptr;
         }
+        if (p->tagged) {
+            memset(p->host_buf[i].host, 0, host_buf_total); // tag 0 never matches a token (tokens start at 1)
+        }
     }
 
     // Copy-engine path: pinned host staging + device scratch, sized for the
@@ -726,6 +855,11 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
                       __func__, p->pool_size, (long long) req_pool, GGML_CUDA_AR_POOL_SIZE_MAX,
                       host_buf_total >> 20, p->lockstep ? 1 : 0,
                       p->lockstep ? " (lockstep 3-slot ring handles chunked ARs; pool+event-wait applies to copy-engine)" : "");
+    }
+
+    if (p->tagged) {
+        GGML_LOG_WARN("%s: AR_TAGGED engaged: BF16-wire chunked ARs use tagged 64-bit words%s\n",
+                      __func__, p->lockstep ? " (inactive: GGML_CUDA_AR_LOCKSTEP=1 keeps its own kernel)" : "");
     }
 
     if (p->lockstep) {
@@ -1120,7 +1254,13 @@ bool ggml_cuda_ar_allreduce(
     } else {
         // host_buf carries T_wire-typed data; max_chunk_elems is the count that
         // fits in one host_buf at the wire size.
-        const size_t max_chunk_elems = p->buf_bytes / type_size;
+        // Tagged words (stock path, BF16 wire): 8 bytes per 2 values = 4 bytes per value on the wire;
+        // keep chunks a multiple of 4 values so each float4 / 16-byte word pair stays aligned.
+        // The kernel moves values as float4: needs 16-byte aligned data on both cards (the backend entry point
+        // already requires it; a direct caller with unaligned data keeps the stock kernel).
+        const bool   use_tagged      = p->tagged && use_bf16 && !p->lockstep &&
+                                       ((uintptr_t) tensors[0]->data & 0xF) == 0 && ((uintptr_t) tensors[1]->data & 0xF) == 0;
+        const size_t max_chunk_elems = use_tagged ? (p->buf_bytes / 4) & ~(size_t) 3 : p->buf_bytes / type_size;
         const size_t input_type_size = ggml_type_size(input_type);
 
         // Chunked kernel path runs entirely on the caller's compute stream:
@@ -1209,7 +1349,18 @@ bool ggml_cuda_ar_allreduce(
                         p->timeout_ns, \
                         ggml_cuda_ar_err_ptr(p, i))
 
-                    if (use_bf16) {
+                    if (use_tagged) {
+                        GGML_ASSERT(input_type == GGML_TYPE_F32);
+                        ggml_cuda_ar_tagged_kernel<<<dim3(GGML_CUDA_AR_KERNEL_BLOCKS), dim3(256), 0, stream>>>(
+                            reinterpret_cast<const float *>(data),
+                            reinterpret_cast<float *>(data),
+                            reinterpret_cast<uint64_t *>(p->host_buf[i].dev + (size_t) slot * p->buf_bytes),
+                            reinterpret_cast<const uint64_t *>(p->host_buf[peer].dev + (size_t) slot * p->buf_bytes),
+                            static_cast<int>(chunk_elems),
+                            (uint32_t) token,
+                            p->timeout_ns,
+                            ggml_cuda_ar_err_ptr(p, i));
+                    } else if (use_bf16) {
                         GGML_ASSERT(input_type == GGML_TYPE_F32);
                         LAUNCH_AR_KERNEL(float, nv_bfloat16);
                     } else {

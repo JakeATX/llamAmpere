@@ -7,7 +7,7 @@
 // Tests 120 x 20 KiB and 112 x 80 KiB FP32, odd AR counts (3, 113), bit-exactness
 // vs Arm A across many un-synced back-to-back replays, injected ~500 us random skew
 // on both GPU0 and GPU1, zero-sync eager <-> graph mixing, F32->BF16 / F16 / BF16
-// wire types, and stock multi-chunk wraparound regression.
+// wire types, stock multi-chunk wraparound regression, and (T5) GGML_CUDA_AR_TAGGED=1 tagged words vs stock BF16 wire.
 // Exits 77 when fewer than 2 CUDA GPUs are present; exits non-zero on any bitdiff or hang.
 
 #include "allreduce.cuh"
@@ -1332,6 +1332,106 @@ static uint64_t test_large_pool(
 //     starts; GPU0's AR must finish within a few bounds (no hang) with its
 //     error bit set; after the gate opens GPU1 completes and reports no error.
 // ---------------------------------------------------------------------------
+// T5: GGML_CUDA_AR_TAGGED=1 (tagged 64-bit words on the BF16 wire, stock chunked path) vs the stock BF16-wire kernel.
+// Bit-exact on both cards for decode sizes (20/80 KiB), odd tails (count % 4 = 1, 2, 3), a multi-chunk size (> 1 MiB of
+// tagged wire: copy threshold raised so it stays on the chunked path) and ~500 us random skew on either card; then
+// per-AR wall time of both pipelines on back-to-back chains of 120 x 20 KiB and 112 x 80 KiB (the microbench).
+static uint64_t test_tagged(
+        ggml_backend_t be[2],
+        cudaStream_t   streams[2],
+        HangWatchdog & watchdog,
+        int            timing_iters,
+        const uint64_t cycles_per_us[2],
+        uint64_t     * d_skew_sink[2]) {
+    const int devs[2] = { 0, 1 };
+    set_env_var("GGML_CUDA_AR_COPY_THRESHOLD", "8388608");
+    set_env_var("GGML_CUDA_AR_BF16_THRESHOLD", "1");
+    set_env_var("GGML_CUDA_TS_AR_POOL", nullptr);
+    set_env_var("GGML_CUDA_AR_LOCKSTEP", "0");
+    set_env_var("GGML_CUDA_AR_TAGGED", "0");
+    ggml_cuda_ar_pipeline * p_s = ggml_cuda_ar_pipeline_init(devs, 2);
+    set_env_var("GGML_CUDA_AR_TAGGED", "1");
+    ggml_cuda_ar_pipeline * p_t = ggml_cuda_ar_pipeline_init(devs, 2);
+    set_env_var("GGML_CUDA_AR_TAGGED", nullptr);
+    if (!p_s || !p_t) {
+        std::fprintf(stderr, "FAIL: tagged test pipeline init failed\n");
+        ggml_cuda_ar_pipeline_free(p_s);
+        ggml_cuda_ar_pipeline_free(p_t);
+        return 1;
+    }
+    std::mt19937_64 rng(20261129u);
+    uint64_t total = 0;
+    const int counts[] = { 5120, 20480, 5, 6, 7, 4099, 600000 };
+    for (const int count : counts) {
+        uint64_t diffs = 0;
+        for (const int n_ar : { 8, 3 }) {
+            for (int skew_dev = -1; skew_dev < 2; ++skew_dev) {
+                ChainBuffers cb(be, n_ar, count, GGML_TYPE_F32);
+                fill_typed_batch(cb, streams, 0x7a660000u ^ (uint32_t) (count * 31 + n_ar * 7 + skew_dev + 1));
+                std::vector<uint64_t> skew((size_t) n_ar, 0);
+                for (auto & c : skew) {
+                    c = (rng() % 500) * cycles_per_us[skew_dev > 0 ? 1 : 0];
+                }
+                std::vector<uint8_t> ref[2], out[2];
+                watchdog.begin("S_tagged_ref", "F32_bf16wire", n_ar);
+                cb.reset_work(streams);
+                sync_both(streams);
+                run_eager_chain(p_s, be, cb, streams, -1, nullptr, d_skew_sink);
+                sync_both(streams);
+                watchdog.end();
+                cb.download_work_bytes(ref, streams);
+                diffs += count_byte_elem_diffs(ref[0], ref[1], cb.elem_bytes, "tagged_ref_sym", true);
+
+                watchdog.begin("T_tagged", "F32_bf16wire", n_ar);
+                cb.reset_work(streams);
+                sync_both(streams);
+                run_eager_chain(p_t, be, cb, streams, skew_dev, skew_dev >= 0 ? &skew : nullptr, d_skew_sink);
+                sync_both(streams);
+                watchdog.end();
+                cb.download_work_bytes(out, streams);
+                diffs += count_byte_elem_diffs(out[0], ref[0], cb.elem_bytes, "tagged_dev0_vs_stock", true);
+                diffs += count_byte_elem_diffs(out[1], ref[0], cb.elem_bytes, "tagged_dev1_vs_stock", true);
+            }
+        }
+        std::printf("UNIT tagged count %d chains 8,3 skew none,dev0,dev1 bitdiff %llu\n", count, (unsigned long long) diffs);
+        std::fflush(stdout);
+        total += diffs;
+    }
+    struct BenchCase { const char * name; int count; int n_ar; };
+    const BenchCase bc[] = { { "20KiB", 5120, 120 }, { "80KiB", 20480, 112 } };
+    for (const auto & b : bc) {
+        ChainBuffers cb(be, b.n_ar, b.count, GGML_TYPE_F32);
+        fill_typed_batch(cb, streams, 0x7a670000u ^ (uint32_t) b.count);
+        double us[2] = { 0.0, 0.0 };
+        for (int it = 0; it < timing_iters + 1; ++it) {
+            for (int arm = 0; arm < 2; ++arm) {   // alternate S T per iteration; iteration 0 = warm-up
+                ggml_cuda_ar_pipeline * p = arm == 0 ? p_s : p_t;
+                cb.reset_work(streams);
+                sync_both(streams);
+                watchdog.begin(arm == 0 ? "S_bench" : "T_bench", b.name, b.n_ar);
+                const auto t0 = std::chrono::steady_clock::now();
+                run_eager_chain(p, be, cb, streams, -1, nullptr, d_skew_sink);
+                sync_both(streams);
+                const auto t1 = std::chrono::steady_clock::now();
+                watchdog.end();
+                if (it > 0) {
+                    us[arm] += std::chrono::duration<double, std::micro>(t1 - t0).count();
+                }
+            }
+        }
+        const double s_us = us[0] / timing_iters / b.n_ar, t_us = us[1] / timing_iters / b.n_ar;
+        std::printf("ARBENCH TAGGED %s n %d stock_per_ar_us %.2f tagged_per_ar_us %.2f tagged_vs_stock %.3fx iters %d\n",
+                    b.name, b.n_ar, s_us, t_us, t_us > 0.0 ? s_us / t_us : 0.0, timing_iters);
+        std::fflush(stdout);
+    }
+    ggml_cuda_ar_pipeline_free(p_t);
+    ggml_cuda_ar_pipeline_free(p_s);
+    set_env_var("GGML_CUDA_AR_COPY_THRESHOLD", nullptr);
+    set_env_var("GGML_CUDA_AR_BF16_THRESHOLD", nullptr);
+    set_env_var("GGML_CUDA_AR_LOCKSTEP", nullptr);
+    return total;
+}
+
 static __global__ void k_gate(const volatile uint32_t * open_flag, uint64_t max_ns) {
     uint64_t t0 = 0, t = 0;
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
@@ -1454,6 +1554,7 @@ int main(int argc, char ** argv) {
     bool check_gate   = false;
     bool neg_control  = false;
     bool to_control   = false;
+    bool tagged_only  = false;
     if (const char * e = std::getenv("GGML_TEST_AR_NEG_CONTROL"); e != nullptr && std::atoi(e) != 0) {
         neg_control = true;
     }
@@ -1471,8 +1572,10 @@ int main(int argc, char ** argv) {
             neg_control = true;
         } else if (std::strcmp(argv[i], "--timeout-control") == 0) {
             to_control = true;
+        } else if (std::strcmp(argv[i], "--tagged") == 0) {
+            tagged_only = true;
         } else {
-            std::fprintf(stderr, "Usage: %s [--replays N] [--iters N] [--timeout SEC] [--check-gate] [--neg-control] [--timeout-control]\n", argv[0]);
+            std::fprintf(stderr, "Usage: %s [--replays N] [--iters N] [--timeout SEC] [--check-gate] [--neg-control] [--timeout-control] [--tagged]\n", argv[0]);
             return 1;
         }
     }
@@ -1543,6 +1646,21 @@ int main(int argc, char ** argv) {
 
     HangWatchdog watchdog(timeout_s);
     uint64_t total_bitdiff = 0;
+
+    if (tagged_only) {
+        // T5 mode: tagged words bit-exact vs stock BF16 wire + per-AR microbench.
+        const uint64_t tg = test_tagged(be, streams, watchdog, timing_iters, cycles_per_us, d_skew_sink);
+        std::printf("TAGGED %s (bitdiff %llu)\n", tg == 0 ? "PASS" : "FAIL", (unsigned long long) tg);
+        for (int d = 0; d < 2; ++d) {
+            CUDA_CK(cudaSetDevice(d));
+            CUDA_CK(cudaFree(d_skew_sink[d]));
+        }
+        ggml_cuda_ar_pipeline_free(p_ls);
+        ggml_cuda_ar_pipeline_free(p_stock);
+        ggml_backend_free(be[0]);
+        ggml_backend_free(be[1]);
+        return tg != 0 ? 1 : 0;
+    }
 
     if (to_control) {
         // T4 mode: bounded peer wait positive arm + never-arriving-peer negative control.
@@ -1630,6 +1748,9 @@ int main(int argc, char ** argv) {
 
     // Stock multi-chunk wraparound regression check (TSPMAX-B3 / Bug a).
     total_bitdiff += test_stock_multichunk_wrap(be, streams, watchdog);
+
+    // T5: tagged words (GGML_CUDA_AR_TAGGED=1) bit-exact vs stock BF16 wire.
+    total_bitdiff += test_tagged(be, streams, watchdog, timing_iters, cycles_per_us, d_skew_sink);
 
     // L1: larger AR slot pool + event-driven cudaStreamWaitEvent (wrap + skew + cap + mix + L01).
     total_bitdiff += test_large_pool(p_stock, be, streams, timing_iters, cycles_per_us, d_skew_sink, watchdog);
