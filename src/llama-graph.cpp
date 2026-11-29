@@ -2537,6 +2537,10 @@ void llm_graph_result::set_inputs(const llama_ubatch * ubatch) {
 }
 
 void llm_graph_result::set_outputs(const llm_graph_params & params) {
+    if (params.gtype == LLM_GRAPH_TYPE_ENCODER) {
+        // encode() always copies t_logits back to the host without consulting samplers
+        logits_internal = false;
+    }
     if (t_logits != nullptr && !logits_internal) {
         ggml_set_output(t_logits);
     }
@@ -2589,6 +2593,18 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
 bool llm_graph_result::can_reuse(const llm_graph_params & params) {
     if (!this->params.allow_reuse(params)) {
         return false;
+    }
+
+    if (logits_internal) {
+        // allow_reuse checks seq_id[i][0] only; coupled sequences (n_seq_id > 1) can require raw logits on the host
+        if (!params.ubatch.output || !params.ubatch.n_seq_id) {
+            return false;
+        }
+        for (uint32_t i = 0; i < params.ubatch.n_tokens; ++i) {
+            if (params.ubatch.output[i] && params.ubatch.n_seq_id[i] != 1) {
+                return false;
+            }
+        }
     }
 
     bool res = true;
@@ -12050,8 +12066,9 @@ void llm_graph_context::build_sampling() const {
     }
 
     // [HEADTOPK] stays true only while every output row is covered by a top-k truncation chain and nothing else reads
-    // the logit rows (no shortlist id map, no shared argmax, no inactive single-row sampler)
-    bool all_topk = llm_graph_head_topk_enabled() && res->t_logits_ids == nullptr && res->t_logits->ne[1] > 0;
+    // the logit rows (no shortlist id map, no MTP chain, no shared argmax, no inactive single-row sampler)
+    bool all_topk = llm_graph_head_topk_enabled() && !cparams.mtp_chain && res->t_logits_ids == nullptr && res->t_logits->ne[1] > 0;
+    bool any_topk = false;
     // [TSPLITBS] tensor split: the head's logits are split by vocab rows across the cards, while the sampler ops (argmax,
     // top-k, softmax) need whole rows. Gather the logits rows into one contiguous tensor on backend_sampler (a single
     // card; the scheduler copies the rows there as plain FP32 bytes, no reduce, so the values are the ones the host
@@ -12186,6 +12203,7 @@ void llm_graph_context::build_sampling() const {
 
             if (data.sampled == nullptr && !ids_map && data.candidates != nullptr && data.logits != nullptr && data.candidates->ne[1] == n_rows) {
                 all_topk = all_topk && data.candidates->ne[0] <= 64;
+                any_topk = true;
                 // truncation-only chain: export the kept ids and logits of every row, the host finishes the sampling
                 ggml_format_name(data.candidates, "topk_ids_rows_%d", seq_id);
                 ggml_format_name(data.logits, "topk_logits_rows_%d", seq_id);
@@ -12241,6 +12259,8 @@ void llm_graph_context::build_sampling() const {
         if (data.sampled != nullptr || data.probs != nullptr || data.candidates == nullptr || data.logits == nullptr ||
                 data.candidates->ne[0] > 64 || logits_t != res->t_logits) {
             all_topk = false;
+        } else {
+            any_topk = true;
         }
 
         if (data.sampled != nullptr) {
@@ -12274,7 +12294,7 @@ void llm_graph_context::build_sampling() const {
             ggml_backend_sched_set_tensor_backend(sched, ggml_graph_node(gf, i), backend_sampler);
         }
     }
-    res->logits_internal = all_topk;
+    res->logits_internal = all_topk && any_topk && logit_row_idx > 0 && logit_row_idx == res->t_logits->ne[1];
 
     // TODO: Call llama_sampler_accept_ggml after all samplers have been applied.
     /*

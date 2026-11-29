@@ -84,12 +84,14 @@ static inline ggml_head_topk_scan ggml_head_topk_scan_graph(const ggml_cgraph * 
         L = s;
         first_on_l = i;
     }
+    std::unordered_set<const ggml_tensor *> topks; // the TOP_K nodes on L (their value gathers are paired below)
     for (int i = 0; L && i < n; ++i) {
         const ggml_tensor * t = ggml_graph_node(const_cast<ggml_cgraph *>(cgraph), i);
         if (t->op != GGML_OP_TOP_K) {
             continue;
         }
         if (topk_src(t) == L) {
+            topks.insert(t);
             r.n_topk++;
             r.k_max = t->ne[0] > r.k_max ? t->ne[0] : r.k_max;
         } else if (i > first_on_l) {
@@ -171,6 +173,7 @@ static inline ggml_head_topk_scan ggml_head_topk_scan_graph(const ggml_cgraph * 
 
     // 2. every reader of L or of a row view of it must be a view, a row select, a TOP_K or a value gather
     std::unordered_set<const ggml_tensor *> chain{ L };
+    std::unordered_set<const ggml_tensor *> vals_seen;
     for (int i = 0; i < n; ++i) {
         const ggml_tensor * t = ggml_graph_node(const_cast<ggml_cgraph *>(cgraph), i);
         bool reads = false;
@@ -180,11 +183,13 @@ static inline ggml_head_topk_scan ggml_head_topk_scan_graph(const ggml_cgraph * 
         if (!reads || t == L) {
             continue;
         }
-        if (t->op == GGML_OP_TOP_K) {
+        if (t->op == GGML_OP_TOP_K && topks.count(t) && t->src[0]->ne[0] == L->ne[0]) {
             continue;   // counted above
         }
-        if (t->op == GGML_OP_GET_ROWS && t->src[1] && t->src[1]->op == GGML_OP_TOP_K && chain.count(t->src[0])) {
+        if (t->op == GGML_OP_GET_ROWS && t->src[1] && topks.count(t->src[1]) && chain.count(t->src[0]) &&
+                t->src[0]->ne[0] == 1 && t->src[0]->ne[1] == L->ne[0] && t->src[0]->ne[2] == t->src[1]->ne[1]) {
             r.n_vals++;   // the kept logits: the fused kernel writes them directly
+            vals_seen.insert(t->src[1]);
             continue;
         }
         if ((t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE) && chain.count(t->src[0])) {
@@ -192,18 +197,25 @@ static inline ggml_head_topk_scan ggml_head_topk_scan_graph(const ggml_cgraph * 
                 r.why = "a view of the logits is a graph output";
                 return r;
             }
+            if (t->op == GGML_OP_VIEW &&
+                    (t->ne[0] != L->ne[0] || L->nb[1] == 0 || (t->view_offs % L->nb[1]) != 0 ||
+                     (t->ne[1] > 1 && t->nb[1] != L->nb[1]))) {
+                r.why = "a view slices the vocab axis";
+                return r;
+            }
             chain.insert(t);
             continue;
         }
-        if (t->op == GGML_OP_GET_ROWS && chain.count(t->src[0]) && !chain.count(t->src[1]) &&
-                t->src[1]->type == GGML_TYPE_I32 && !(t->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        if (t->op == GGML_OP_GET_ROWS && t->src[1] && chain.count(t->src[0]) && !chain.count(t->src[1]) &&
+                t->src[0]->ne[0] == L->ne[0] && t->src[1]->type == GGML_TYPE_I32 &&
+                !(t->flags & GGML_TENSOR_FLAG_OUTPUT)) {
             chain.insert(t);   // a sequence's output rows
             continue;
         }
         r.why = ggml_op_name(t->op);   // any other reader (argmax, add, soft_max, cpy, ...) needs the full rows
         return r;
     }
-    if (r.n_vals != r.n_topk) {
+    if ((int) vals_seen.size() != r.n_topk || r.n_vals != r.n_topk) {
         r.why = "a top_k without its value gather";
         return r;
     }
