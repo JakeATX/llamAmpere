@@ -780,6 +780,11 @@ static void test(void) {
         assert(tiny_applied.find("D1_HEAD") == std::string::npos);
         assert(tiny_env.sampling.spec_lossy);
         assert(std::string(std::getenv("LLAMA_LSA_MAP")) == (tiny_dir / "lsa-qwen38-27b-d2048.gguf").string());
+        // FIT8: the preset's LSA map is not in tiny_dir -> named as missing; present -> empty
+        assert(common_card_preset_lsa_map_missing() == (tiny_dir / "lsa-qwen38-27b-d2048.gguf").string());
+        std::ofstream((tiny_dir / "lsa-qwen38-27b-d2048.gguf").string()).put('x');
+        assert(common_card_preset_lsa_map_missing().empty());
+        std::filesystem::remove(tiny_dir / "lsa-qwen38-27b-d2048.gguf");
         assert(std::string(std::getenv("LLAMA_LSA_MEAN_CHUNKS")) == "1");
         assert(std::string(std::getenv("LLAMA_RESERVE_VERIFY_ROWS")) == "7");
         assert(!std::getenv("GGML_CUDA_DISABLE_GRAPHS"));
