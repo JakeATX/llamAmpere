@@ -6,6 +6,7 @@
 #include "q8tc-kern.cuh"
 #endif
 
+#include <atomic>
 #include <climits>
 #include <cstdlib>
 #include <cstring>
@@ -150,28 +151,48 @@ static bool q8tc_mu() {
     return p;
 }
 
-bool ggml_cuda_q8tc_wide(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+bool ggml_cuda_q8tc_wide_takes(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, int cc) {
     if (!q8tc_mu() || ggml_cuda_q8tc_mode() == 0 || src0->type != GGML_TYPE_Q8_0) {
         return false;
     }
     const int64_t T = src1->ne[1];
     if (T < 9 || T > 32 || !src0->buffer || ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE ||
-            src0->nb[0] != ggml_type_size(GGML_TYPE_Q8_0) || src0->ne[0] % QK8_0 != 0 || src0->ne[2] != 1 || src0->ne[3] != 1 ||
-            src0->nb[1] != (size_t) (src0->ne[0]/QK8_0)*sizeof(block_q8_0) || src0->ne[1] > INT_MAX ||
+            src0->nb[0] != ggml_type_size(GGML_TYPE_Q8_0) || src0->ne[0] < 8*QK8_0 || src0->ne[0] % (8*QK8_0) != 0 ||
+            src0->ne[2] != 1 || src0->ne[3] != 1 || src0->nb[1] != (size_t) (src0->ne[0]/QK8_0)*sizeof(block_q8_0) ||
+            src0->ne[1] < 1 || src0->ne[1] > Q8TC_MAX_ROWS ||
             src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || src1->ne[0] != src0->ne[0] ||
             src1->ne[2] != 1 || src1->ne[3] != 1 || dst->ne[0] != src0->ne[1] || dst->ne[1] != T || dst->ne[2] != 1 || dst->ne[3] != 1 ||
             src1->nb[0] != sizeof(float) || dst->nb[0] != sizeof(float) || src1->nb[1] % 16 != 0 || dst->nb[1] % sizeof(float) != 0 ||
-            (uintptr_t) src1->data % 16 != 0) {
+            !src0->data || !src1->data || (uintptr_t) src0->data % 16 != 0 || (uintptr_t) src1->data % 16 != 0 ||
+            !ampere_mma_available(cc)) {
         return false;
     }
     const int ns = (int) ((T + 7)/8);
-    const int64_t sx = (int64_t) (src1->nb[1]/sizeof(float)), sd = (int64_t) (dst->nb[1]/sizeof(float));
-    const int nb = (int) (src0->ne[0]/QK8_0);
     // slices differ only in the column offset (sx % 4 == 0 keeps x 16-byte aligned), so the narrowest one is the only
     // extra condition: when it is below MINT nothing is launched and the MMQ route runs the whole product
-    if ((int) (T/ns) < ggml_cuda_q8tc_min_t()) {
+    return (int) (T/ns) >= ggml_cuda_q8tc_min_t();
+}
+
+bool ggml_cuda_q8tc_wide(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    if (!q8tc_mu()) {
         return false;
     }
+    if (ggml_cuda_q8tc_mode() == 0) {
+        if (src0->type == GGML_TYPE_Q8_0 && src1->ne[1] >= 9 && src1->ne[1] <= 32) {
+            static std::atomic<bool> warned{false};
+            if (!warned.exchange(true, std::memory_order_relaxed)) {
+                GGML_LOG_WARN("%s: [Q8TC-MU] GGML_CUDA_Q8TC_MU=1 ignored because GGML_CUDA_Q8TC is 0 (set GGML_CUDA_Q8TC=2 to engage)\n", __func__);
+            }
+        }
+        return false;
+    }
+    if (!ggml_cuda_q8tc_wide_takes(src0, src1, dst, ggml_cuda_info().devices[ctx.device].cc)) {
+        return false;
+    }
+    const int64_t T = src1->ne[1];
+    const int ns = (int) ((T + 7)/8);
+    const int64_t sx = (int64_t) (src1->nb[1]/sizeof(float)), sd = (int64_t) (dst->nb[1]/sizeof(float));
+    const int nb = (int) (src0->ne[0]/QK8_0);
     for (int s = 0, c0 = 0; s < ns; ++s) {
         const int w = (int) (T/ns) + (s < T % ns ? 1 : 0);
         q8a16_args a{};
@@ -189,12 +210,18 @@ bool ggml_cuda_q8tc_wide(ggml_backend_cuda_context & ctx, const ggml_tensor * sr
         }
         c0 += w;
     }
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true, std::memory_order_relaxed)) {
+        GGML_LOG_INFO("%s: [Q8TC-MU] engaged (mode=%d, T=%lld -> %d slices, M=%lld, K=%lld)\n",
+                      __func__, ggml_cuda_q8tc_mode(), (long long) T, ns, (long long) src0->ne[1], (long long) src0->ne[0]);
+    }
     return true;
 }
 
 #else
 
 bool ggml_cuda_q8tc_try(ggml_backend_cuda_context &, q8a16_args &, int, int, const ggml_tensor *, bool) { return false; }
+bool ggml_cuda_q8tc_wide_takes(const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, int) { return false; }
 bool ggml_cuda_q8tc_wide(ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, ggml_tensor *) { return false; }
 bool ggml_cuda_q8tc_ia() { return false; }
 bool ggml_cuda_q8tc_pipe() { return false; }

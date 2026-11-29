@@ -13,6 +13,7 @@ int ggml_cuda_q8tc_mode();
 bool ggml_cuda_q8tc_try(ggml_backend_cuda_context & ctx, q8a16_args & a, int T, int nb, const ggml_tensor * w, bool group);
 
 // Q8TC-MU (GGML_CUDA_Q8TC_MU=1): plain Q8_0 mul_mat with 9..32 columns as <= 8-column Q8TC launches; false = not taken.
+bool ggml_cuda_q8tc_wide_takes(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, int cc);
 bool ggml_cuda_q8tc_wide(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
 // Q8TC-HLF: GGML_CUDA_Q8TC_IA=1 (mode 2 independent accumulators), GGML_CUDA_Q8TC_MINT, GGML_CUDA_Q8TC_PIPE
 bool ggml_cuda_q8tc_ia();

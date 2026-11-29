@@ -4329,6 +4329,10 @@ static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_t
     if (!is_id && ggml_cuda_mmq_few_takes(x_up, y, up, cc)) {
         return false;
     }
+    // [Q8TC-MU] do not fuse Q8_0 matmuls that ggml_cuda_q8tc_wide takes in ggml_cuda_mul_mat
+    if (!is_id && (ggml_cuda_q8tc_wide_takes(x_up, y, up, cc) || ggml_cuda_q8tc_wide_takes(gate->src[0], y, gate, cc))) {
+        return false;
+    }
     if (use_mmvq || !ggml_cuda_should_use_mmq(x_up->type, cc, ncols, /*n_experts =*/ is_id ? x_up->ne[2] : 0)) {
         return false;
     }
