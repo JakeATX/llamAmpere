@@ -943,6 +943,11 @@ extern "C" {
     // Returns pos when the context has no SJ-KVaRN cache.
     LLAMA_API llama_pos llama_sj_kvarn_rm_floor(struct llama_context * ctx, llama_seq_id seq_id, llama_pos pos);
 
+    // Same floor for a cut that follows a prompt-checkpoint restore: only the full-attention cache is checked. On an
+    // iSWA model with SJ-KVaRN on both halves the checkpoint brings the sliding-window half back, so the live window
+    // (which llama_sj_kvarn_rm_floor checks and answers 0 for) does not limit the cut.
+    LLAMA_API llama_pos llama_sj_kvarn_ckpt_rm_floor(struct llama_context * ctx, llama_seq_id seq_id, llama_pos pos);
+
     // The SJ-KVaRN group boundary at or below pos (pos itself when pos <= sink or the context has no SJ-KVaRN cache).
     // A checkpoint taken at a boundary stays reachable by seq_rm after the rows behind it are sealed.
     LLAMA_API llama_pos llama_sj_kvarn_group_floor(struct llama_context * ctx, llama_pos pos);

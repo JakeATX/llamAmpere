@@ -4915,7 +4915,14 @@ private:
             // a drafter cache that is not in the checkpoint is cut back live
             return llama_sj_kvarn_rm_floor(ctx_dft, seq_id, p) == p;
         }
-        return sj_kvarn_rm_floor(seq_id, p) == p;
+        // SHIP0753: the restore brings back the sliding-window half of an iSWA cache, so only the full-attention
+        // body limits the cut (sj_kvarn_rm_floor also checks the live window and dropped every grid checkpoint
+        // below it: Gemma 4 SJ re-processed the whole prompt on each chat turn)
+        if (params_base.sj_kvarn_bits_k == 0 && !params_base.speculative.draft.sj_kvarn) {
+            return true;
+        }
+        const llama_pos f = llama_sj_kvarn_ckpt_rm_floor(ctx_tgt, seq_id, p);
+        return f == p && (!ctx_dft || llama_sj_kvarn_ckpt_rm_floor(ctx_dft, seq_id, p) == p);
     }
 
     // [#240] LLAMA_SJKVARN_EXACT_CKPT=1: SJ-KVaRN prompt checkpoints carry the seal state and the open staging rows
