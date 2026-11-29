@@ -5040,7 +5040,7 @@ private:
                 !params_base.slot_ctx.empty()) { // --slot-ctx: a slot's room is sized to its task, not to a whole cached chat (as the borrow)
             return;
         }
-        const bool   cut_anywhere = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART;
+        const bool   cut_anywhere = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART && n_swa == 0;
         const size_t have         = eval_cache_slot_reuse(receiver, task.tokens);
         // [CKPTASYNC] checkpoint bytes of an async save must have landed before they are copied
         llama_state_seq_flush(ctx_tgt);
@@ -5053,6 +5053,24 @@ private:
                 cut_anywhere, ckpt_needs_dft(), receiver.n_ctx_cap, checkpoint, depth);
         if (entry == nullptr) {
             return;
+        }
+        if (params_base.sj_kvarn_bits_k > 0 || params_base.sj_kvarn_bits_v > 0 || params_base.speculative.draft.sj_kvarn) {
+            // [W-REC-5 F2] SJ-KVaRN: a cut further below the entry's end than the staging ring still holds reopens only
+            // what the ring has, so the re-prefill would not be bit-identical to a cold one (identink KLD 0.001-0.005).
+            // This holds with or without a checkpoint: on hybrid / iSWA models (Inkling) share_pick always returns one,
+            // but it carries only the recurrent / SWA state and the SJ-KVaRN attention cache is still cut to `depth`.
+            // Whether a cut below the end is still exact depends on the ring cap, group size, adaptive tail and each
+            // context's n_ubatch (kv-cache side), which the server cannot see, and a picked checkpoint does not say
+            // whether it is an exact one, so any cut below the entry end is skipped.
+            // Skipping is lossless: the slot reads the prompt from its own content instead.
+            const size_t allow = 0;
+            const size_t n_ent = entry->prompt.tokens.size();
+            const size_t dist  = n_ent > depth ? n_ent - depth : 0;
+            if (dist > allow) {
+                SLT_INF(receiver, "prefix share skipped: SJ-KVaRN cut %zu tokens below the entry end (> %zu allowed), not exact\n",
+                        dist, allow);
+                return;
+            }
         }
         const auto requested_lora = task.params.lora.empty() ? params_base.lora_adapters : construct_lora_list(task.params.lora);
         const auto & scales = entry->prompt.lora_scales;

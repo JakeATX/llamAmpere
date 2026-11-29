@@ -779,6 +779,12 @@ bool llama_kv_cache_iswa_context::apply() {
     return res;
 }
 
+bool llama_kv_cache_iswa_context::update_needs_reserve() const {
+    return (ctx_base    && ctx_base   ->get_status() != LLAMA_MEMORY_STATUS_NO_UPDATE && ctx_base   ->update_needs_reserve()) ||
+           (ctx_swa     && ctx_swa    ->get_status() != LLAMA_MEMORY_STATUS_NO_UPDATE && ctx_swa    ->update_needs_reserve()) ||
+           (ctx_swa_mid && ctx_swa_mid->get_status() != LLAMA_MEMORY_STATUS_NO_UPDATE && ctx_swa_mid->update_needs_reserve());
+}
+
 llama_memory_status llama_kv_cache_iswa_context::get_status() const {
     return status;
 }

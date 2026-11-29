@@ -378,6 +378,11 @@ bool llama_memory_hybrid_iswa_context::apply() {
     return res;
 }
 
+bool llama_memory_hybrid_iswa_context::update_needs_reserve() const {
+    return (ctx_attn && ctx_attn->get_status() != LLAMA_MEMORY_STATUS_NO_UPDATE && ctx_attn->update_needs_reserve()) ||
+           (ctx_recr && ctx_recr->get_status() != LLAMA_MEMORY_STATUS_NO_UPDATE && ctx_recr->update_needs_reserve());
+}
+
 llama_memory_status llama_memory_hybrid_iswa_context::get_status() const {
     return status;
 }
