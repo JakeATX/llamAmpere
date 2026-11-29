@@ -264,15 +264,23 @@ std::shared_ptr<llama_moe_nvme_stripe> llama_moe_nvme_stripe::open(int fd0, cons
 int64_t llama_moe_nvme_stripe::read_at(int fd0, void * buf, size_t n, int64_t off) {
     impl & P = *pimpl;
     const size_t o0 = (size_t) off;
-    if (n == 0 || off < 0 || o0 >= P.size || P.dropped.load(std::memory_order_relaxed)) {
-        return pread(fd0, buf, n, (off_t) off);
+    auto plain0 = [&]() -> int64_t {
+        const ssize_t r = pread(fd0, buf, n, (off_t) off);
+        if (r > 0) {
+            P.bytes0 += (uint64_t) r;
+            g_bytes0 += (uint64_t) r;
+        }
+        return (int64_t) r;
+    };
+    if (n == 0 || off < 0 || o0 >= P.size || n > SIZE_MAX - o0 || o0 + n > SIZE_MAX - P.stripe || P.dropped.load(std::memory_order_relaxed)) {
+        return plain0();
     }
     const size_t end = o0 + n;
     if (o0 / P.stripe == (end - 1) / P.stripe && (o0 / P.stripe) % 2 == 0) {
-        return pread(fd0, buf, n, (off_t) off); // inside one stripe of the model file
+        return plain0(); // inside one stripe of the model file
     }
     if (P.direct1 && ((((uintptr_t) buf) | o0 | n) & (stripe_align - 1)) != 0) {
-        return pread(fd0, buf, n, (off_t) off); // not an O_DIRECT shaped request: the copy cannot serve it
+        return plain0(); // not an O_DIRECT shaped request: the copy cannot serve it
     }
     struct piece { size_t o, len, need, got; int err; bool d1; };
     std::vector<piece> pieces;
