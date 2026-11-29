@@ -45,7 +45,7 @@ static common_ngram_cache::iterator common_ngram_cache_find(
 }
 
 common_ngram_cache_limits::common_ngram_cache_limits(const common_ngram_cache & cache, uint64_t entries, uint64_t continuations)
-    : max_entries(entries), continuations_left(continuations) {
+    : max_entries(entries), max_continuations(continuations), continuations_left(continuations) {
     if (continuations != UINT64_MAX) {
         for (const auto & entry : cache) {
             continuations_left -= std::min(continuations_left, uint64_t(entry.second.size()));
@@ -931,7 +931,8 @@ bool common_ngram_cache_sync_file(
     if (!loaded && !fallback_to_delta && cold) {
         fallback_cold = ngram_cache;
         common_ngram_cache_limits fallback_limits(fallback_cold, max_entries, max_continuations);
-        cold->materialize_into(fallback_cold, n_max, &fallback_limits);
+        // Rank the full fallback below, before applying n_max.
+        cold->materialize_into(fallback_cold, 0, &fallback_limits);
     }
     common_ngram_cache & fallback = fallback_to_delta ? ngram_cache_delta : cold ? fallback_cold : ngram_cache;
     if (max_entries != UINT64_MAX || max_continuations != UINT64_MAX) {
@@ -1284,6 +1285,10 @@ bool common_ngram_cache_cold::find(const common_ngram & ngram, common_ngram_cach
 }
 
 void common_ngram_cache_cold::materialize_into(common_ngram_cache & ngram_cache, size_t n_max, common_ngram_cache_limits * limits) const {
+    if (limits) {
+        // Draft lookups may have promoted entries since the last bounded update.
+        *limits = common_ngram_cache_limits(ngram_cache, limits->max_entries, limits->max_continuations);
+    }
     for (size_t i = 0; i < keys.size(); ++i) {
         common_ngram            ngram;
         common_ngram_cache_part part;

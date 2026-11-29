@@ -622,6 +622,65 @@ static void test_load_quotas(const common_ngram_cache & full, const std::string 
     printf("  hot loader quotas: entries, pairs, duplicates, pruning and input bytes: OK\n");
 }
 
+static void test_promoted_quota() {
+    const auto path = tmp_path("promoted-quota.bin");
+    const llama_token a[] = {1, 2}, b[] = {3, 4}, c[] = {5};
+    common_ngram_cache full;
+    full[common_ngram(a, 2)][7] = 100;
+    full[common_ngram(b, 2)][8] = 90;
+    std::string err;
+    assert(common_ngram_cache_save_file(full, path, VOCAB, err));
+    for (bool merge : {false, true}) {
+        common_ngram_cache hot, context, dynamic;
+        common_ngram_cache_cold cold;
+        assert(common_ngram_cache_load_file_hot(path, hot, cold, 0.5, 0, VOCAB, err, 3, 2) == COMMON_NGRAM_CACHE_LOAD_OK);
+        common_ngram_cache_limits limits(hot, 3, 2);
+        assert(hot.size() == 1 && limits.continuations_left == 1);
+        std::vector<llama_token> inp = {3, 4}, draft = {4};
+        common_ngram_cache_draft(inp, draft, 1, 1, 2, context, dynamic, hot, nullptr, &cold);
+        assert(hot.size() == 2 && cold.n_hits == 1);
+        if (merge) {
+            common_ngram_cache extra;
+            extra[common_ngram(c, 1)][6] = 1;
+            extra[common_ngram(a, 2)][9] = 1;
+            common_ngram_cache_merge(hot, extra, 0, &limits, &cold);
+        } else {
+            inp = {5, 6};
+            common_ngram_cache_update(hot, 1, 1, inp, 1, false, 0, nullptr, &limits, &cold);
+        }
+        assert(limits.continuations_left == 0);
+        assert(same_cache(hot, full));
+    }
+    printf("  draft promotions count toward update and merge quotas: OK\n");
+}
+
+static void test_bounded_missing_sync() {
+    const llama_token a[] = {1}, b[] = {2}, c[] = {3};
+    std::string err;
+    for (bool reverse : {false, true}) {
+        const auto path = tmp_path(reverse ? "bounded-sync-b.bin" : "bounded-sync-a.bin");
+        common_ngram_cache full;
+        full[common_ngram(a, 1)][7] = 100;
+        full[common_ngram(b, 1)][8] = reverse ? 90 : 1;
+        full[common_ngram(c, 1)][9] = reverse ? 1 : 90;
+        assert(common_ngram_cache_save_file(full, path, VOCAB, err));
+        common_ngram_cache hot, delta;
+        common_ngram_cache_cold cold;
+        assert(common_ngram_cache_load_file_hot(path, hot, cold, 0.25, 0, VOCAB, err, 3, 3) == COMMON_NGRAM_CACHE_LOAD_OK);
+        assert(hot.size() == 1 && cold.size() == 2);
+        fs::remove(path);
+        bool from_disk = true;
+        assert(common_ngram_cache_sync_file(path, hot, delta, 2, VOCAB, err, &from_disk, 3, 3, false, &cold));
+        assert(!from_disk && delta.empty());
+        common_ngram_cache_prune(full, 2);
+        assert(same_cache(hot, full));
+        common_ngram_cache reread;
+        assert(common_ngram_cache_load_file(path, reread, VOCAB, err, 3, 3) == COMMON_NGRAM_CACHE_LOAD_OK);
+        assert(same_cache(reread, full));
+    }
+    printf("  bounded missing-file sync ranks all cold entries before pruning: OK\n");
+}
+
 int main(void) {
     g_dir = fs::temp_directory_path() / ("test-ngram-cache-hot-" + std::to_string((long long) std::random_device{}()));
     fs::create_directories(g_dir);
@@ -643,6 +702,8 @@ int main(void) {
     test_status_parity(path_dyn);
     test_duplicates();
     test_load_quotas(full_dyn, path_dyn);
+    test_promoted_quota();
+    test_bounded_missing_sync();
     test_sync_and_lifetime(full_dyn, path_dyn);
     test_checkpoint_cycle(full_dyn, path_dyn);
     test_in_place_rewrite(full_dyn, path_dyn);

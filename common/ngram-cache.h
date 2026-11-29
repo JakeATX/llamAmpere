@@ -65,6 +65,7 @@ struct common_ngram_cache_cold;
 
 struct common_ngram_cache_limits {
     uint64_t max_entries = UINT64_MAX;
+    uint64_t max_continuations = UINT64_MAX;
     uint64_t continuations_left = UINT64_MAX;
 
     common_ngram_cache_limits() = default;
