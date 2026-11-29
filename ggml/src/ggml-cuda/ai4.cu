@@ -605,10 +605,11 @@ static bool ai4_fd_take(const ai4k::idmap & idm, int max_tiles, int N) {
     return true;
 }
 // FD first: with GGML_CUDA_AI4_FD on, rate-4 expert launches within GGML_CUDA_AI4_FD_MAX_N skip the default-ON Ampere
-// routes that run ahead of the FD kernel (turbo-ids, exp-turbo, decode-fast, Ampere grouped, table grouped), so FD=1 is
+// routes that run ahead of the FD kernel (turbo-ids, exp-turbo, decode-fast, table grouped), so FD=1 is
 // measured against them. Flag off: false, routes unchanged.
 static bool ai4_fd_first(ggml_type type, int n_tok) {
-    if (ai4_fd_mode() == 0 || ggml_ai4_rate(type) != 4) {
+    // never in the Ampere grouped width range: ai4_mm_id_kernels re-checks ai4_ampere_mmv_id and needs grouped routing
+    if (ai4_fd_mode() == 0 || ggml_ai4_rate(type) != 4 || ai4_ampere_mmv_id(n_tok)) {
         return false;
     }
     const int max_n = ai4_fd_max_n();
