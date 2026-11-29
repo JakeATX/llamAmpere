@@ -1196,7 +1196,31 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
     // hparams.n_layer includes both main model layers and MTP layers. The MTP
     // layer is stored immediately after the main layers in model.layers[].
     const int il = hparams.n_layer();
-    const auto & layer = model.layers[il];
+    llama_layer layer = model.layers[il];
+    if (weight_remap != nullptr && !weight_remap->empty()) {
+        auto rm = [&](ggml_tensor *& t) { t = remap_weight(t); };
+        rm(layer.attn_norm);
+        rm(layer.attn_post_norm);
+        rm(layer.attn_q_norm);
+        rm(layer.attn_k_norm);
+        rm(layer.wqkv);   rm(layer.wqkv_s);   rm(layer.wqkv_b);
+        rm(layer.wq);     rm(layer.wq_s);     rm(layer.wq_b);
+        rm(layer.wk);     rm(layer.wk_s);     rm(layer.wk_b);
+        rm(layer.wv);     rm(layer.wv_s);     rm(layer.wv_b);
+        rm(layer.wo);     rm(layer.wo_s);     rm(layer.wo_b);
+        rm(layer.ffn_gate); rm(layer.ffn_gate_s);
+        rm(layer.ffn_up);   rm(layer.ffn_up_s);
+        rm(layer.ffn_down); rm(layer.ffn_down_s);
+        rm(layer.nextn.eh_proj);          rm(layer.nextn.eh_proj_s);
+        rm(layer.nextn.enorm);
+        rm(layer.nextn.hnorm);
+        rm(layer.nextn.embed_tokens);
+        rm(layer.nextn.shared_head_norm);
+        rm(layer.nextn.shared_head_head); rm(layer.nextn.shared_head_head_s);
+    }
+    ggml_tensor * output_norm_w = remap_weight(model.output_norm);
+    ggml_tensor * output_w      = remap_weight(model.output);
+    ggml_tensor * output_s_w    = remap_weight(model.output_s);
     const int64_t n_embd_head = hparams.n_embd_head_v(il);
     const int64_t n_head = hparams.n_head(il);
     const int64_t n_head_kv = hparams.n_head_kv(il);
@@ -1446,11 +1470,11 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
 
             ggml_tensor * head_norm_w2 = layer.nextn.shared_head_norm
                     ? layer.nextn.shared_head_norm
-                    : model.output_norm;
+                    : output_norm_w;
             ggml_tensor * h_next_j = build_norm(cur_j, head_norm_w2, nullptr, LLM_NORM_RMS, -1);
 
-            ggml_tensor * head_w2 = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : model.output;
-            ggml_tensor * head_s2 = layer.nextn.shared_head_head ? layer.nextn.shared_head_head_s : model.output_s;
+            ggml_tensor * head_w2 = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : output_w;
+            ggml_tensor * head_s2 = layer.nextn.shared_head_head ? layer.nextn.shared_head_head_s : output_s_w;
 
             static const int64_t n_sub_env = [] {
                 const char * env = getenv("LLAMA_SPEC_CHAIN_SUB");
@@ -1606,7 +1630,7 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
 
     ggml_tensor * head_norm_w = layer.nextn.shared_head_norm
             ? layer.nextn.shared_head_norm
-            : model.output_norm;
+            : output_norm_w;
     GGML_ASSERT(head_norm_w && "QWEN35 MTP: missing both nextn.shared_head_norm and output_norm");
     cur = build_norm(cur, head_norm_w, nullptr, LLM_NORM_RMS, -1);
 
@@ -1622,8 +1646,8 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
     }
     cb(cur, "mtp_shared_head_norm", -1);
 
-    ggml_tensor * head_w = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : model.output;
-    ggml_tensor * head_s = layer.nextn.shared_head_head ? layer.nextn.shared_head_head_s : model.output_s;
+    ggml_tensor * head_w = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : output_w;
+    ggml_tensor * head_s = layer.nextn.shared_head_head ? layer.nextn.shared_head_head_s : output_s_w;
     GGML_ASSERT(head_w && "QWEN35 MTP: missing LM head (nextn.shared_head_head or model.output)");
     // draft-only vocabulary shortlist (when the context carries a map): score only the
     // shortlisted head rows; the backend sampler maps its picks back to token ids

@@ -477,6 +477,23 @@ std::vector<llama_kv_stream_target> llama_kv_cache_iswa::get_kv_stream_targets()
     return targets;
 }
 
+bool llama_kv_cache_iswa::sync_shared_mirrors(llama_context * ctx_other) {
+    bool synced = kv_base->sync_shared_mirrors(ctx_other);
+    synced |= kv_swa->sync_shared_mirrors(ctx_other);
+    if (kv_swa_mid) {
+        synced |= kv_swa_mid->sync_shared_mirrors(ctx_other);
+    }
+    return synced;
+}
+
+size_t llama_kv_cache_iswa::shared_mirror_bytes() const {
+    size_t bytes = kv_base->shared_mirror_bytes() + kv_swa->shared_mirror_bytes();
+    if (kv_swa_mid) {
+        bytes += kv_swa_mid->shared_mirror_bytes();
+    }
+    return bytes;
+}
+
 llama_memory_context_ptr llama_kv_cache_iswa::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
     // first try simple split
     do {

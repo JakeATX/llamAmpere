@@ -635,12 +635,37 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         if (!dev) {
             continue;
         }
+        bool matched = false;
         for (size_t i = 0; i < nd; i++) {
             if (dev == llama_model_get_device(model.get(), i)) {
                 ret[i].mb.model   += mb.model;
                 ret[i].mb.context += mb.context;
                 ret[i].mb.compute += mb.compute;
+                matched = true;
                 break;
+            }
+        }
+        if (!matched) {
+            // single-card drafter buffers (GGML_TS_DRAFT_ONE_CARD) live on a simple GPU behind a Meta device:
+            // fold context-owned mirrored weights (mb.model) into fixed compute so shares_model does not zero
+            // them and n_ctx scaling does not distort them
+            for (size_t i = 0; i < nd; i++) {
+                ggml_backend_dev_t mdev = llama_model_get_device(model.get(), i);
+                if (ggml_backend_dev_type(mdev) != GGML_BACKEND_DEVICE_TYPE_META) {
+                    continue;
+                }
+                const size_t n_sub = ggml_backend_meta_device_n_devs(mdev);
+                for (size_t j = 0; j < n_sub; ++j) {
+                    if (ggml_backend_meta_device_simple_dev(mdev, j) == dev) {
+                        ret[i].mb.context += mb.context;
+                        ret[i].mb.compute += mb.compute + mb.model;
+                        matched = true;
+                        break;
+                    }
+                }
+                if (matched) {
+                    break;
+                }
             }
         }
     }
@@ -950,10 +975,24 @@ static void common_params_fit_impl(
     // (common_get_device_memory_data_impl), so the single-device context fit applies. LLAMA_FIT_SM_TENSOR=0: old refusal.
     const bool sm_tensor = mparams->split_mode == LLAMA_SPLIT_MODE_TENSOR;
     // under tensor split every model load (the measurement loads, the drafter) makes its own meta device: match those by
-    // type, the physical cards behind them are the same --device list
+    // type, and also match a single-card drafter device (GGML_TS_DRAFT_ONE_CARD / -devd) against its parent meta device
+    auto meta_contains = [](ggml_backend_dev_t meta_dev, ggml_backend_dev_t simple_dev) {
+        if (ggml_backend_dev_type(meta_dev) != GGML_BACKEND_DEVICE_TYPE_META) {
+            return false;
+        }
+        const size_t n_sub = ggml_backend_meta_device_n_devs(meta_dev);
+        for (size_t j = 0; j < n_sub; ++j) {
+            if (ggml_backend_meta_device_simple_dev(meta_dev, j) == simple_dev) {
+                return true;
+            }
+        }
+        return false;
+    };
     auto same_dev = [&](ggml_backend_dev_t a, ggml_backend_dev_t b) {
-        return a == b || (sm_tensor && ggml_backend_dev_type(a) == GGML_BACKEND_DEVICE_TYPE_META &&
-                          ggml_backend_dev_type(b) == GGML_BACKEND_DEVICE_TYPE_META);
+        return a == b || (sm_tensor && (
+                (ggml_backend_dev_type(a) == GGML_BACKEND_DEVICE_TYPE_META &&
+                 ggml_backend_dev_type(b) == GGML_BACKEND_DEVICE_TYPE_META) ||
+                meta_contains(b, a) || meta_contains(a, b)));
     };
     if (sm_tensor && common_get_env("LLAMA_FIT_SM_TENSOR") == "0") {
         throw common_params_fit_exception("llama_params_fit is not implemented for SPLIT_MODE_TENSOR, abort");

@@ -281,7 +281,8 @@ llama_kv_cache::llama_kv_cache(
                      size_t kv_stream_maximum_pool_bytes,
        llama_sj_kvarn_config   sj_kvarn,
                      bool   k_host_mapped,
-                     bool   is_indexer) :
+                     bool   is_indexer,
+       ggml_backend_dev_t   dev_override) :
     model(model), hparams(hparams), v_trans(v_trans),
     sj_kvarn(sj_kvarn), n_seq_max(n_seq_max), n_stream((unified && !sj_kvarn.enabled()) ? 1 : n_seq_max), n_swa(n_swa), is_indexer(is_indexer),
     attn_rot_bufs(no_alloc), swa_type(swa_type), ctxs_bufs(no_alloc),
@@ -644,6 +645,7 @@ llama_kv_cache::llama_kv_cache(
     }
 
     bool sj_kvarn_gqa_warned = false;
+    std::map<int32_t, kv_layer> shared_mirrored_layers;
     for (uint32_t il = 0; il < n_layer; il++) {
         if (!hparams.has_kv(il)) {
             LLAMA_LOG_DEBUG("%s: layer %3d: does not have KV cache\n", __func__, il);
@@ -660,6 +662,109 @@ llama_kv_cache::llama_kv_cache(
 
             if (il_share >= 0) {
                 const auto & layer_share = other->layers[other->map_layer_ids[il_share]];
+
+                ggml_backend_dev_t dst_dev = offload ? (dev_override ? dev_override : model.dev_layer(il)) : nullptr;
+                ggml_backend_dev_t src_dev = (layer_share.k && layer_share.k->buffer)
+                        ? ggml_backend_buft_get_device(ggml_backend_buffer_get_type(layer_share.k->buffer))
+                        : nullptr;
+                const bool need_meta_mirror = src_dev != nullptr &&
+                        ggml_backend_dev_type(src_dev) == GGML_BACKEND_DEVICE_TYPE_META &&
+                        dst_dev != nullptr &&
+                        ggml_backend_dev_type(dst_dev) != GGML_BACKEND_DEVICE_TYPE_META &&
+                        layer_share.body == nullptr &&
+                        layer_share.k_scale == nullptr &&
+                        layer_share.v_scale == nullptr;
+
+                if (need_meta_mirror) {
+                    auto mit = shared_mirrored_layers.find(il_share);
+                    if (mit != shared_mirrored_layers.end()) {
+                        map_layer_ids[il] = layers.size();
+                        layers.push_back(mit->second);
+                        layers.back().il = il;
+                        continue;
+                    }
+
+                    // if the parent layer is already MIRRORED on Meta, alias this card's copy with 0 extra VRAM
+                    ggml_tensor * alias_k = nullptr;
+                    ggml_tensor * alias_v = nullptr;
+                    if (!no_alloc) {
+                        const size_t n_sub = ggml_backend_meta_device_n_devs(src_dev);
+                        for (size_t j = 0; j < n_sub; ++j) {
+                            if (ggml_backend_meta_device_simple_dev(src_dev, j) == dst_dev) {
+                                alias_k = ggml_backend_meta_buffer_get_simple_tensor(layer_share.k, j, /*mirrored_only =*/ true);
+                                alias_v = layer_share.v
+                                        ? ggml_backend_meta_buffer_get_simple_tensor(layer_share.v, j, /*mirrored_only =*/ true)
+                                        : nullptr;
+                                if (layer_share.v && !alias_v) {
+                                    alias_k = nullptr;
+                                }
+                                break;
+                            }
+                        }
+                    }
+
+                    if (alias_k != nullptr) {
+                        kv_layer layer_alias = layer_share;
+                        layer_alias.il = il;
+                        layer_alias.k = alias_k;
+                        layer_alias.v = alias_v;
+                        layer_alias.k_stream.clear();
+                        layer_alias.v_stream.clear();
+                        layer_alias.k_rot = nullptr;
+                        layer_alias.v_rot = nullptr;
+                        layer_alias.shared = true;
+                        shared_mirrored_layers[il_share] = layer_alias;
+                        map_layer_ids[il] = layers.size();
+                        layers.push_back(layer_alias);
+                        continue;
+                    }
+
+                    // parent shared KV layer is split across Meta devices: allocate one local mirror on dst_dev
+                    // (deduplicated per il_share) and sync only dirty rows before draft compute
+                    ggml_backend_buffer_type_t dst_buft = ggml_backend_dev_buffer_type(dst_dev);
+                    ggml_context * mctx = ctx_for_buft(dst_buft);
+                    if (!mctx) {
+                        throw std::runtime_error("failed to create ggml context for mirrored shared KV cache");
+                    }
+
+                    ggml_tensor * dst_k = ggml_new_tensor_3d(mctx, layer_share.k->type,
+                            layer_share.k->ne[0], layer_share.k->ne[1], layer_share.k->ne[2]);
+                    ggml_format_name(dst_k, "cache_%sk_l%d_mirror", name_tag, il_share);
+
+                    ggml_tensor * dst_v = layer_share.v
+                            ? ggml_new_tensor_3d(mctx, layer_share.v->type,
+                                    layer_share.v->ne[0], layer_share.v->ne[1], layer_share.v->ne[2])
+                            : nullptr;
+                    if (dst_v) {
+                        ggml_format_name(dst_v, "cache_%sv_l%d_mirror", name_tag, il_share);
+                    }
+
+                    std::vector<ggml_tensor *> k_stream;
+                    std::vector<ggml_tensor *> v_stream;
+                    const uint32_t ns = (uint32_t) dst_k->ne[2];
+                    for (uint32_t s = 0; s < ns; ++s) {
+                        k_stream.push_back(ggml_view_2d(mctx, dst_k, dst_k->ne[0], dst_k->ne[1], dst_k->nb[1], s*dst_k->nb[2]));
+                        v_stream.push_back(dst_v ? ggml_view_2d(mctx, dst_v, dst_v->ne[0], dst_v->ne[1], dst_v->nb[1], s*dst_v->nb[2]) : nullptr);
+                    }
+
+                    kv_layer layer_mirror = layer_share;
+                    layer_mirror.il = il;
+                    layer_mirror.k = dst_k;
+                    layer_mirror.v = dst_v;
+                    layer_mirror.k_stream = std::move(k_stream);
+                    layer_mirror.v_stream = std::move(v_stream);
+                    layer_mirror.k_rot = nullptr;
+                    layer_mirror.v_rot = nullptr;
+                    layer_mirror.shared = false;
+
+                    shared_kv_mirrors.push_back({ layer_share.k, layer_share.v, dst_k, dst_v, (uint32_t) il_share });
+                    shared_kv_mirror_bytes += ggml_nbytes(dst_k) + (dst_v ? ggml_nbytes(dst_v) : 0);
+                    shared_mirrored_layers[il_share] = layer_mirror;
+
+                    map_layer_ids[il] = layers.size();
+                    layers.push_back(layer_mirror);
+                    continue;
+                }
 
                 LLAMA_LOG_WARN("%s: layer %3d: sharing with layer %d. k = %p, v = %p\n", __func__, il, il_share,
                         layer_share.k->data, layer_share.v->data);
@@ -702,7 +807,7 @@ llama_kv_cache::llama_kv_cache(
         ggml_backend_buffer_type_t buft = ggml_backend_cpu_buffer_type();
 
         if (offload) {
-            auto * dev = model.dev_layer(il);
+            auto * dev = dev_override ? dev_override : model.dev_layer(il);
             buft = ggml_backend_dev_buffer_type(dev);
 
             dev_name = ggml_backend_dev_name(dev);
@@ -944,7 +1049,7 @@ llama_kv_cache::llama_kv_cache(
         }
 
         if (offload) {
-            ggml_backend_dev_t dev = model.dev_layer(il);
+            ggml_backend_dev_t dev = dev_override ? dev_override : model.dev_layer(il);
             if (has_k) {
                 check_set_rows_support(dev, layer_type_k, n_embd_k_gqa_eff, kv_rows, "K");
             }
@@ -1194,11 +1299,12 @@ llama_kv_cache::llama_kv_cache(
                 }
             }
             // fork (SURGE-cache, elastic KV): LLAMA_ELASTIC_KV=1 puts the pools of a single-sequence cache in a VMM buffer
+            ggml_backend_dev_t dev_il_elastic = dev_override ? dev_override : model.dev_layer(il);
             if (body_ctx == ctx && offload && n_stream == 1 && n_seq_max == 1 && !sj_kvarn_paged && !other &&
-                    ggml_backend_dev_type(model.dev_layer(il)) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                    ggml_backend_dev_type(dev_il_elastic) == GGML_BACKEND_DEVICE_TYPE_GPU) {
                 static const bool elastic = [] { const char * e = getenv("LLAMA_ELASTIC_KV"); return e && atoi(e) != 0; }();
                 if (elastic) {
-                    auto * dev = model.dev_layer(il);
+                    auto * dev = dev_il_elastic;
                     using elastic_type_fn = ggml_backend_buffer_type_t (*)(ggml_backend_dev_t);
                     auto * get_type = reinterpret_cast<elastic_type_fn>(ggml_backend_reg_get_proc_address(
                         ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_elastic_buffer_type"));
@@ -1269,7 +1375,7 @@ llama_kv_cache::llama_kv_cache(
             const int64_t ne0 = layer.k->ne[0];
             if (ne0 % group != 0) { sj_kvarn_fused_rot_on = false; break; }
             if (!offload) { continue; }
-            ggml_backend_dev_t dev = model.dev_layer(layer.il);
+            ggml_backend_dev_t dev = dev_override ? dev_override : model.dev_layer(layer.il);
             if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) { continue; }
             ggml_init_params params = { 4*ggml_tensor_overhead(), NULL, true };
             ggml_context_ptr tctx { ggml_init(params) };
@@ -1525,6 +1631,12 @@ llama_kv_cache::llama_kv_cache(
         n_rot_v = other->n_rot_v;
 
         attn_rot_k_full = other->attn_rot_k_full;
+
+        if (!shared_kv_mirrors.empty()) {
+            other->shared_mirror_refs++;
+            other->shared_dirty_all = true;
+            other->shared_dirty_rows.clear();
+        }
     } else {
         // TurboQuant: master's #21038 attention rotation is OFF by default on this
         // fork. Enable per-side via LLAMA_ATTN_ROT_K_OVERRIDE=1 and/or
@@ -1739,6 +1851,15 @@ void llama_kv_cache::clear(bool data) {
         if (!ks.empty()) {
             llama_inklsa_reset_valid(ks.data(), ks.size());
         }
+    }
+
+    if (shared_mirror_refs > 0) {
+        shared_dirty_all = true;
+        shared_dirty_rows.clear();
+    }
+    if (other && !shared_kv_mirrors.empty()) {
+        other->shared_dirty_all = true;
+        other->shared_dirty_rows.clear();
     }
 
     if (data) {
@@ -2408,6 +2529,7 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
     }
 
     bool success = true;
+    in_prepare = true;
 
     for (const auto & ubatch : ubatches) {
         // only find a suitable slot for the ubatch. don't modify the cells yet
@@ -2460,6 +2582,7 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
             break;
         }
     }
+    in_prepare = false;
 
     GGML_ASSERT(!states.empty() || !success);
     g_kv_host_us.add(g_kv_host_us.apply);
@@ -2498,6 +2621,10 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
     }
 
     if (!sc_info.empty() || do_shift) {
+        if (shared_mirror_refs > 0) {
+            shared_dirty_all = true;
+            shared_dirty_rows.clear();
+        }
         // K changes outside the graph: LSA index cache rebuilds on the next graph. LLAMA_LSA_MULTI=1 (stream = sequence):
         // only the shifted streams and the copy destinations, so one user's shift leaves the others' LSA on
         if (llama_lsa_cfg().multi && n_stream > 1) {
@@ -2948,6 +3075,15 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
         auto & head = v_heads[sinfo.strm[s]];
 
         head = sinfo.idxs[s].back() + 1;
+    }
+
+    if (shared_mirror_refs > 0 && !in_prepare) {
+        for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
+            const uint32_t strm = sinfo.strm[s];
+            for (const uint32_t idx : sinfo.idxs[s]) {
+                shared_dirty_rows.emplace_back(strm, idx);
+            }
+        }
     }
 
     if (sj_kvarn.enabled()) {
@@ -8211,6 +8347,11 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
         }
     }
 
+    if (shared_mirror_refs > 0) {
+        shared_dirty_all = true;
+        shared_dirty_rows.clear();
+    }
+
     return true;
 }
 
@@ -8322,6 +8463,92 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
             }
         }
     }
+
+    if (shared_mirror_refs > 0) {
+        shared_dirty_all = true;
+        shared_dirty_rows.clear();
+    }
+}
+
+bool llama_kv_cache::sync_shared_mirrors(llama_context * ctx_other) {
+    if (shared_kv_mirrors.empty() || other == nullptr || ctxs_bufs.no_alloc) {
+        return false;
+    }
+    if (!other->shared_dirty_all && other->shared_dirty_rows.empty()) {
+        return false;
+    }
+    if (ctx_other != nullptr) {
+        ctx_other->synchronize();
+    }
+
+    auto copy_range = [&](ggml_tensor * src, ggml_tensor * dst, size_t off, size_t sz) {
+        if (src == nullptr || dst == nullptr || sz == 0) {
+            return;
+        }
+        if (shared_mirror_tmp.size() < sz) {
+            shared_mirror_tmp.resize(sz);
+        }
+        ggml_backend_tensor_get(src, shared_mirror_tmp.data(), off, sz);
+        ggml_backend_tensor_set(dst, shared_mirror_tmp.data(), off, sz);
+    };
+
+    const bool full_sync = other->shared_dirty_all || other->v_trans;
+    if (full_sync) {
+        for (const auto & m : shared_kv_mirrors) {
+            if (m.src_k && m.dst_k) {
+                for (uint32_t strm = 0; strm < other->n_stream && strm < (uint32_t) m.src_k->ne[2]; ++strm) {
+                    const uint32_t used = std::min<uint32_t>(other->v_cells[strm].used_max_p1(), (uint32_t) m.src_k->ne[1]);
+                    if (used > 0) {
+                        copy_range(m.src_k, m.dst_k, (size_t) strm * m.src_k->nb[2], (size_t) used * m.src_k->nb[1]);
+                    }
+                }
+            }
+            if (m.src_v && m.dst_v) {
+                if (other->v_trans) {
+                    copy_range(m.src_v, m.dst_v, 0, ggml_nbytes(m.src_v));
+                } else {
+                    for (uint32_t strm = 0; strm < other->n_stream && strm < (uint32_t) m.src_v->ne[2]; ++strm) {
+                        const uint32_t used = std::min<uint32_t>(other->v_cells[strm].used_max_p1(), (uint32_t) m.src_v->ne[1]);
+                        if (used > 0) {
+                            copy_range(m.src_v, m.dst_v, (size_t) strm * m.src_v->nb[2], (size_t) used * m.src_v->nb[1]);
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        auto & dirty = other->shared_dirty_rows;
+        std::sort(dirty.begin(), dirty.end());
+        dirty.erase(std::unique(dirty.begin(), dirty.end()), dirty.end());
+
+        size_t i = 0;
+        while (i < dirty.size()) {
+            const uint32_t strm  = dirty[i].first;
+            const uint32_t cell0 = dirty[i].second;
+            size_t j = i + 1;
+            while (j < dirty.size() && dirty[j].first == strm && dirty[j].second == dirty[j - 1].second + 1) {
+                ++j;
+            }
+            const uint32_t count = (uint32_t) (j - i);
+            for (const auto & m : shared_kv_mirrors) {
+                if (m.src_k && m.dst_k && strm < (uint32_t) m.src_k->ne[2] && cell0 + count <= (uint32_t) m.src_k->ne[1]) {
+                    copy_range(m.src_k, m.dst_k,
+                            (size_t) strm * m.src_k->nb[2] + (size_t) cell0 * m.src_k->nb[1],
+                            (size_t) count * m.src_k->nb[1]);
+                }
+                if (m.src_v && m.dst_v && strm < (uint32_t) m.src_v->ne[2] && cell0 + count <= (uint32_t) m.src_v->ne[1]) {
+                    copy_range(m.src_v, m.dst_v,
+                            (size_t) strm * m.src_v->nb[2] + (size_t) cell0 * m.src_v->nb[1],
+                            (size_t) count * m.src_v->nb[1]);
+                }
+            }
+            i = j;
+        }
+    }
+
+    other->shared_dirty_all = false;
+    other->shared_dirty_rows.clear();
+    return true;
 }
 
 //

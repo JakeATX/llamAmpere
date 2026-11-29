@@ -2596,6 +2596,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     ple_pf           (params.ple_pf),
     mtp_tok_row      (params.mtp_tok_row),
     gdn_state_dst    (params.gdn_state_dst),
+    weight_remap     (params.weight_remap),
     cb_func          (params.cb),
     res              (params.res),
     model_ref        (params.model),

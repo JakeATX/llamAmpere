@@ -84,6 +84,9 @@ struct llama_memory_params {
 
     // only simulate the memory allocations
     bool no_alloc;
+
+    // optional single-device override for KV cache allocation (GGML_TS_DRAFT_ONE_CARD)
+    ggml_backend_dev_t dev_override = nullptr;
 };
 
 // the tensor contexts and backend buffers of a memory instance
@@ -266,6 +269,10 @@ struct llama_memory_i {
     virtual bool has_kv_stream_targets() const { return false; }
 
     virtual std::vector<llama_kv_stream_target> get_kv_stream_targets() const { return {}; }
+
+    // single-card drafter over a Meta-split target (GGML_TS_DRAFT_ONE_CARD): sync mirrored shared KV rows
+    virtual bool sync_shared_mirrors(llama_context * ctx_other) { GGML_UNUSED(ctx_other); return false; }
+    virtual size_t shared_mirror_bytes() const { return 0; }
 };
 
 using llama_memory_ptr = std::unique_ptr<llama_memory_i>;

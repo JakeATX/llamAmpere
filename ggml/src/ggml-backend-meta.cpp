@@ -128,6 +128,22 @@ void ggml_backend_meta_device_get_memory_min(ggml_backend_dev_t dev, size_t * fr
     }
 }
 
+size_t ggml_backend_meta_device_n_devs(ggml_backend_dev_t dev) {
+    if (dev == nullptr || !ggml_backend_dev_is_meta(dev)) {
+        return 0;
+    }
+    const ggml_backend_meta_device_context * meta_dev_ctx = (const ggml_backend_meta_device_context *) dev->context;
+    return meta_dev_ctx->simple_devs.size();
+}
+
+ggml_backend_dev_t ggml_backend_meta_device_simple_dev(ggml_backend_dev_t dev, size_t index) {
+    if (dev == nullptr || !ggml_backend_dev_is_meta(dev)) {
+        return nullptr;
+    }
+    const ggml_backend_meta_device_context * meta_dev_ctx = (const ggml_backend_meta_device_context *) dev->context;
+    return index < meta_dev_ctx->simple_devs.size() ? meta_dev_ctx->simple_devs[index] : nullptr;
+}
+
 static enum ggml_backend_dev_type ggml_backend_meta_device_get_type(ggml_backend_dev_t dev) {
     return GGML_BACKEND_DEVICE_TYPE_META;
 
@@ -2042,6 +2058,24 @@ static void ggml_backend_meta_buffer_clear(ggml_backend_buffer_t buffer, uint8_t
     for (size_t i = 0; i < n_buffers; i++) {
         ggml_backend_buffer_clear(ggml_backend_meta_buffer_simple_buffer(buffer, i), value);
     }
+}
+
+struct ggml_tensor * ggml_backend_meta_buffer_get_simple_tensor(const struct ggml_tensor * tensor, size_t index, bool mirrored_only) {
+    if (tensor == nullptr || tensor->buffer == nullptr || !ggml_backend_buffer_is_meta(tensor->buffer)) {
+        return nullptr;
+    }
+    const ggml_backend_meta_buffer_context * buf_ctx = (const ggml_backend_meta_buffer_context *) tensor->buffer->context;
+    auto it = buf_ctx->stc_static.simple_tensors.find(tensor);
+    if (it == buf_ctx->stc_static.simple_tensors.end() || index >= it->second.size()) {
+        return nullptr;
+    }
+    if (mirrored_only) {
+        const ggml_backend_meta_split_state ss = ggml_backend_meta_get_split_state(tensor, /*assume_sync =*/ false);
+        if (ss.axis != GGML_BACKEND_SPLIT_AXIS_MIRRORED || ss.n_segments != 1 || ss.nr[0] != 1) {
+            return nullptr;
+        }
+    }
+    return it->second[index];
 }
 
 static void ggml_backend_meta_buffer_reset(ggml_backend_buffer_t buffer) {
