@@ -1308,6 +1308,8 @@ struct llm_graph_params {
     const llm_b1_ffn * b1_ffn = nullptr;
     int b1_ffn_phase = 0; // 1: attention/router, 2: packed experts, 3: residual combine
     llm_gdn_state_dst_stats * gdn_state_dst = nullptr;
+    // single-card MTP drafter under -sm tensor (GGML_TS_DRAFT_ONE_CARD): model weight -> single-GPU tensor
+    const std::unordered_map<const ggml_tensor *, ggml_tensor *> * weight_remap = nullptr;
 
 
     // return true if the "other" params would result in a graph with the same topology as with the current params
@@ -1424,6 +1426,7 @@ struct llm_graph_params {
             layer_inp_src == other.layer_inp_src &&
             h_nextn_dev   == other.h_nextn_dev   &&
             h_nextn_src   == other.h_nextn_src   &&
+            weight_remap  == other.weight_remap  &&
             model == other.model &&
             gtype == other.gtype &&
             cvec  == other.cvec  &&
@@ -1662,6 +1665,15 @@ struct llm_graph_context {
     llama_ple_prefetch * const ple_pf; // see llm_graph_params
     const bool mtp_tok_row; // see llm_graph_params
     llm_gdn_state_dst_stats * const gdn_state_dst; // see llm_graph_params
+    const std::unordered_map<const ggml_tensor *, ggml_tensor *> * const weight_remap; // see llm_graph_params
+
+    ggml_tensor * remap_weight(ggml_tensor * t) const {
+        if (weight_remap == nullptr || t == nullptr) {
+            return t;
+        }
+        auto it = weight_remap->find(t);
+        return it != weight_remap->end() ? it->second : t;
+    }
 
     // [#81] logits of the compact draft head for `cur` [n_embd, n], [n_sel, n]: plain mul_mat on the activation the
     // head consumes (EXL3: x_rot = H128(suh * cur), the fused kernel's input glue built from generic ops)

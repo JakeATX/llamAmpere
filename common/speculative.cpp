@@ -6017,6 +6017,40 @@ common_params common_base_params_to_speculative(const common_params & params) {
         // default to global devices value
         if (!params_spec.devices.empty()) {
             result.devices           = params_spec.devices;
+        } else if (params.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
+            // GGML_TS_DRAFT_ONE_CARD=<dev index> (default off): pin a separate draft model to one GPU
+            // under -sm tensor so the drafter avoids cross-card all-reduces while the target stays split
+            const char * env_dev = std::getenv("GGML_TS_DRAFT_ONE_CARD");
+            if (env_dev != nullptr && env_dev[0] != '\0') {
+                char * end = nullptr;
+                const long idx = std::strtol(env_dev, &end, 10);
+                std::vector<ggml_backend_dev_t> cand;
+                if (!params.devices.empty()) {
+                    for (ggml_backend_dev_t d : params.devices) {
+                        if (d != nullptr) {
+                            cand.push_back(d);
+                        }
+                    }
+                } else {
+                    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+                        ggml_backend_dev_t d = ggml_backend_dev_get(i);
+                        if (ggml_backend_dev_buffer_type(d) != ggml_backend_cpu_buffer_type()) {
+                            cand.push_back(d);
+                        }
+                    }
+                }
+                if (end != env_dev && *end == '\0' && idx >= 0 && (size_t) idx < cand.size()) {
+                    result.devices    = { cand[(size_t) idx], nullptr };
+                    result.split_mode = LLAMA_SPLIT_MODE_LAYER;
+                } else {
+                    static bool warned = false;
+                    if (!warned) {
+                        warned = true;
+                        LOG_WRN("%s: GGML_TS_DRAFT_ONE_CARD=%s is out of range for %zu tensor-split devices; ignoring\n",
+                                __func__, env_dev, cand.size());
+                    }
+                }
+            }
         }
         result.model                 = params_spec.mparams;
         result.n_gpu_layers          = params_spec.n_gpu_layers;

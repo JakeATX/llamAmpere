@@ -1220,6 +1220,14 @@ private:
     // Mirrored copy of ctx_other's Meta-split output head (cparams.output_dev) for DFlash/DSpine under -sm tensor.
     ggml_context_ptr        output_dev_ctx;
     ggml_backend_buffer_ptr output_dev_buf;
+    // Single-card in-model MTP drafter under -sm tensor (GGML_TS_DRAFT_ONE_CARD=<dev index>):
+    // reassembled split MTP weights + zero-copy aliases of MIRRORED Meta weights on one GPU.
+    ggml_backend_dev_t                                     draft_one_card_dev = nullptr;
+    ggml_context_ptr                                       draft_one_card_ctx;
+    ggml_backend_buffer_ptr                                draft_one_card_buf;
+    size_t                                                 draft_one_card_mirrored_bytes = 0;
+    size_t                                                 draft_one_card_aliased_count  = 0;
+    std::unordered_map<const ggml_tensor *, ggml_tensor *> draft_one_card_weights;
 
     // TREE1SEQ: dedicated lightweight scheduler for recurrent commit replay (declared after backends
     // so it is destroyed first; lazily created on first commit so off/chain runs allocate 0 bytes)

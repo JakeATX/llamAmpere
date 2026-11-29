@@ -4362,7 +4362,10 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                                 params.kv_stream_stage_bytes,
                                 params.kv_stream_phase_arena,
                                 params.kv_stream_maximum_pool_bytes,
-                                params.sj_kvarn);
+                                params.sj_kvarn,
+                                /* k_host_mapped = */ false,
+                                /* is_indexer    = */ false,
+                                params.dev_override);
 
                         if (draft_window) {
                             kv->set_swa_sink(cparams.draft_attn_sink);

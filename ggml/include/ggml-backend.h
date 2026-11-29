@@ -471,6 +471,11 @@ extern "C" {
         ggml_backend_dev_t * devs, size_t n_devs, ggml_backend_meta_get_split_state_t get_split_state, void * get_split_state_ud);
     // smallest free/total memory of the devices of a meta device (GGML_BACKEND_DEVICE_TYPE_META)
     GGML_API void ggml_backend_meta_device_get_memory_min(ggml_backend_dev_t dev, size_t * free, size_t * total);
+    // query constituent simple devices of a meta device (returns 0 / NULL for non-meta devices)
+    GGML_API size_t             ggml_backend_meta_device_n_devs(ggml_backend_dev_t dev);
+    GGML_API ggml_backend_dev_t ggml_backend_meta_device_simple_dev(ggml_backend_dev_t dev, size_t index);
+    // static sub-device tensor of a meta-buffered tensor (if mirrored_only, requires GGML_BACKEND_SPLIT_AXIS_MIRRORED)
+    GGML_API struct ggml_tensor * ggml_backend_meta_buffer_get_simple_tensor(const struct ggml_tensor * tensor, size_t index, bool mirrored_only);
 
     //
     // Utils

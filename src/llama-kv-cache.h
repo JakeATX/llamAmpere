@@ -214,9 +214,16 @@ public:
                             bool   k_host_mapped = false,
         // lightning indexer keys are rotated with the indexer RoPE parameters
         // (fork: last, after the fork's tail - upstream passes it right after name_tag)
-                            bool   is_indexer = false);
+                            bool   is_indexer = false,
+              ggml_backend_dev_t   dev_override = nullptr);
 
-    ~llama_kv_cache() { scratch_cancel(); lsa_idx_forget(); }
+    ~llama_kv_cache() {
+        if (other && !shared_kv_mirrors.empty() && other->shared_mirror_refs > 0) {
+            other->shared_mirror_refs--;
+        }
+        scratch_cancel();
+        lsa_idx_forget();
+    }
 
     //
     // llama_memory_i
@@ -251,6 +258,8 @@ public:
     std::vector<llama_kv_stream_target> get_kv_stream_targets() const override;
 
     bool sj_kvarn_swa_can_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) const;
+    bool sync_shared_mirrors(llama_context * ctx_other) override;
+    size_t shared_mirror_bytes() const override { return shared_kv_mirror_bytes; }
 
     // state write/load
 
@@ -872,6 +881,22 @@ private:
 
     // TODO: temporary until we refactor to be able to share the same cells between 2 kv caches [TAG_KV_CACHE_SHARE_CELLS]
     llama_kv_cache * other;
+
+    // single-card drafter mirroring shared target KV layers off a Meta (-sm tensor) parent cache
+    struct shared_kv_mirror {
+        ggml_tensor * src_k = nullptr;
+        ggml_tensor * src_v = nullptr;
+        ggml_tensor * dst_k = nullptr;
+        ggml_tensor * dst_v = nullptr;
+        uint32_t      il_share = 0;
+    };
+    std::vector<shared_kv_mirror>              shared_kv_mirrors;
+    size_t                                     shared_kv_mirror_bytes = 0;
+    std::vector<uint8_t>                       shared_mirror_tmp;
+    int                                        shared_mirror_refs = 0;
+    bool                                       shared_dirty_all = false;
+    bool                                       in_prepare = false;
+    std::vector<std::pair<uint32_t, uint32_t>> shared_dirty_rows; // (stream, cell)
 
     std::shared_ptr<llama_kv_cells_vec> v_cells_impl;
 

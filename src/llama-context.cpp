@@ -787,10 +787,17 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
         const ggml_tensor * src = model_other != nullptr ? model_other->output : nullptr;
         ggml_backend_buffer_type_t src_buft = (src != nullptr && src->buffer != nullptr) ? ggml_backend_buffer_get_type(src->buffer) : nullptr;
         ggml_backend_dev_t src_dev = src_buft != nullptr ? ggml_backend_buft_get_device(src_buft) : nullptr;
-        if (src_dev != nullptr && ggml_backend_dev_type(src_dev) == GGML_BACKEND_DEVICE_TYPE_META) {
+        ggml_backend_dev_t dst_dev = model.dev_output();
+        ggml_backend_meta_split_state src_ss {};
+        const bool src_is_meta = src_dev != nullptr && ggml_backend_dev_type(src_dev) == GGML_BACKEND_DEVICE_TYPE_META;
+        const bool src_mirrored_compatible = src_is_meta && dst_dev != nullptr &&
+                ggml_backend_dev_type(dst_dev) == GGML_BACKEND_DEVICE_TYPE_META &&
+                ggml_backend_dev_supports_buft(dst_dev, src_buft) &&
+                ggml_backend_meta_get_tensor_split_state(src, &src_ss, nullptr) &&
+                src_ss.axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED;
+        if (src_is_meta && !src_mirrored_compatible) {
             output_dev_ctx.reset();
             output_dev_buf.reset();
-            ggml_backend_dev_t dst_dev = model.dev_output();
             ggml_backend_buffer_type_t dst_buft = dst_dev != nullptr ? ggml_backend_dev_buffer_type(dst_dev) : ggml_backend_cpu_buffer_type();
             ggml_init_params ip = { /*.mem_size =*/ 2 * ggml_tensor_overhead(), /*.mem_buffer =*/ nullptr, /*.no_alloc =*/ true };
             output_dev_ctx.reset(ggml_init(ip));
@@ -826,6 +833,162 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
         }
     }
 
+    // GGML_TS_DRAFT_ONE_CARD=<dev index> (default off): run an in-model MTP head (e.g. Qwen3.5/3.8 27B)
+    // on one GPU while the target stays -sm tensor. MIRRORED Meta weights alias that GPU's existing copy
+    // (0 extra VRAM); split MTP weights and the output head are reassembled once onto that GPU.
+    if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
+            model.split_mode() == LLAMA_SPLIT_MODE_TENSOR &&
+            model.arch == LLM_ARCH_QWEN35 &&
+            model.hparams.n_layer_nextn == 1 &&
+            model.hparams.n_layer() < model.layers.size() &&
+            model.hadamard_rotations.empty() && model.hadamard_inverses.empty()) {
+        const char * env_dev = getenv("GGML_TS_DRAFT_ONE_CARD");
+        if (env_dev != nullptr && env_dev[0] != '\0') {
+            char * end = nullptr;
+            const long idx = strtol(env_dev, &end, 10);
+            ggml_backend_dev_t meta_dev = model.dev_output();
+            const size_t n_sub = meta_dev ? ggml_backend_meta_device_n_devs(meta_dev) : 0;
+            if (end == env_dev || *end != '\0' || idx < 0 || (size_t) idx >= n_sub) {
+                if (!model.no_alloc()) {
+                    LLAMA_LOG_WARN("%s: GGML_TS_DRAFT_ONE_CARD=%s is out of range for %zu Meta devices; keeping -sm tensor MTP\n",
+                            __func__, env_dev, n_sub);
+                }
+            } else {
+                ggml_backend_dev_t single_dev = ggml_backend_meta_device_simple_dev(meta_dev, (size_t) idx);
+                const auto & layer = model.layers[model.hparams.n_layer()];
+                std::vector<ggml_tensor *> mtp_tensors = {
+                    layer.attn_norm, layer.attn_post_norm, layer.attn_q_norm, layer.attn_k_norm,
+                    layer.wqkv, layer.wqkv_s, layer.wqkv_b,
+                    layer.wq, layer.wq_s, layer.wq_b,
+                    layer.wk, layer.wk_s, layer.wk_b,
+                    layer.wv, layer.wv_s, layer.wv_b,
+                    layer.wo, layer.wo_s, layer.wo_b,
+                    layer.ffn_gate, layer.ffn_gate_s,
+                    layer.ffn_up, layer.ffn_up_s,
+                    layer.ffn_down, layer.ffn_down_s,
+                    layer.nextn.eh_proj, layer.nextn.eh_proj_s,
+                    layer.nextn.enorm, layer.nextn.hnorm,
+                    layer.nextn.embed_tokens,
+                    layer.nextn.shared_head_norm,
+                    layer.nextn.shared_head_head, layer.nextn.shared_head_head_s,
+                };
+                if (layer.nextn.shared_head_norm == nullptr) {
+                    mtp_tensors.push_back(model.output_norm);
+                }
+                if (layer.nextn.shared_head_head == nullptr) {
+                    mtp_tensors.push_back(model.output);
+                    mtp_tensors.push_back(model.output_s);
+                }
+
+                std::vector<ggml_tensor *> split_list;
+                std::vector<ggml_tensor *> mirrored_noalloc_list;
+                std::vector<std::pair<const ggml_tensor *, ggml_tensor *>> alias_list;
+                std::set<const ggml_tensor *> seen;
+                bool unsupported = false;
+                for (ggml_tensor * t : mtp_tensors) {
+                    if (t == nullptr || !seen.insert(t).second) {
+                        continue;
+                    }
+                    if (model.exl3_side_of(t) != nullptr) {
+                        unsupported = true;
+                        break;
+                    }
+                    if (t->buffer == nullptr) {
+                        continue;
+                    }
+                    ggml_backend_dev_t tdev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer));
+                    if (tdev == nullptr || ggml_backend_dev_type(tdev) != GGML_BACKEND_DEVICE_TYPE_META) {
+                        continue;
+                    }
+                    ggml_backend_meta_split_state ss {};
+                    const bool is_mirrored = ggml_backend_meta_get_tensor_split_state(t, &ss, nullptr) &&
+                            ss.axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED && ss.n_segments == 1 && ss.nr[0] == 1;
+                    if (is_mirrored) {
+                        if (!model.no_alloc()) {
+                            ggml_tensor * st = ggml_backend_meta_buffer_get_simple_tensor(t, (size_t) idx, /*mirrored_only =*/ true);
+                            if (st != nullptr) {
+                                alias_list.emplace_back(t, st);
+                                continue;
+                            }
+                        } else {
+                            // no_alloc dry run: create a 0-cost single-device stub so graph reserve stays on single_dev
+                            mirrored_noalloc_list.push_back(t);
+                            continue;
+                        }
+                    }
+                    split_list.push_back(t);
+                }
+
+                if (unsupported) {
+                    if (!model.no_alloc()) {
+                        LLAMA_LOG_WARN("%s: GGML_TS_DRAFT_ONE_CARD=%ld skipped (EXL3 MTP weight side tensors); keeping -sm tensor MTP\n",
+                                __func__, idx);
+                    }
+                } else if (single_dev != nullptr) {
+                    ggml_backend_buffer_type_t dst_buft = ggml_backend_dev_buffer_type(single_dev);
+                    const size_t n_create = split_list.size() + mirrored_noalloc_list.size();
+                    if (n_create > 0) {
+                        ggml_init_params ip = { /*.mem_size =*/ (n_create + 2) * ggml_tensor_overhead(), /*.mem_buffer =*/ nullptr, /*.no_alloc =*/ true };
+                        draft_one_card_ctx.reset(ggml_init(ip));
+                        if (!draft_one_card_ctx) {
+                            throw std::runtime_error("failed to create context for single-card MTP weights");
+                        }
+                    }
+                    std::vector<std::pair<const ggml_tensor *, ggml_tensor *>> copy_pairs;
+                    copy_pairs.reserve(split_list.size());
+                    size_t est_bytes = 0;
+                    const size_t align = ggml_backend_buft_get_alignment(dst_buft);
+                    for (ggml_tensor * src : split_list) {
+                        ggml_tensor * dst = ggml_dup_tensor(draft_one_card_ctx.get(), src);
+                        ggml_set_name(dst, src->name);
+                        copy_pairs.emplace_back(src, dst);
+                        draft_one_card_weights[src] = dst;
+                        const size_t sz = ggml_backend_buft_get_alloc_size(dst_buft, dst);
+                        est_bytes += align > 1 ? GGML_PAD(sz, align) : sz;
+                    }
+                    for (ggml_tensor * src : mirrored_noalloc_list) {
+                        ggml_tensor * dst = ggml_dup_tensor(draft_one_card_ctx.get(), src);
+                        ggml_set_name(dst, src->name);
+                        draft_one_card_weights[src] = dst;
+                    }
+                    for (const auto & [src, st] : alias_list) {
+                        draft_one_card_weights[src] = st;
+                    }
+                    draft_one_card_aliased_count = alias_list.size();
+
+                    if (n_create > 0) {
+                        if (model.no_alloc()) {
+                            draft_one_card_buf.reset(ggml_backend_buft_alloc_buffer(dst_buft, /*size =*/ 0));
+                            if (!draft_one_card_buf) {
+                                throw std::runtime_error("failed to allocate placeholder buffer for single-card MTP weights");
+                            }
+                            for (const auto & [src, dst] : draft_one_card_weights) {
+                                dst->buffer = draft_one_card_buf.get();
+                            }
+                            draft_one_card_mirrored_bytes = est_bytes;
+                        } else {
+                            draft_one_card_buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(draft_one_card_ctx.get(), dst_buft));
+                            if (!draft_one_card_buf) {
+                                throw std::runtime_error(format("failed to allocate single-card MTP weights (%.1f MiB on %s)",
+                                        est_bytes / 1048576.0, ggml_backend_buft_name(dst_buft)));
+                            }
+                            ggml_backend_buffer_set_usage(draft_one_card_buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+                            std::vector<uint8_t> raw;
+                            for (const auto & [src, dst] : copy_pairs) {
+                                const size_t nb = ggml_nbytes(src);
+                                raw.resize(nb);
+                                ggml_backend_tensor_get(src, raw.data(), 0, nb);
+                                ggml_backend_tensor_set(dst, raw.data(), 0, nb);
+                            }
+                            draft_one_card_mirrored_bytes = ggml_backend_buffer_get_size(draft_one_card_buf.get());
+                        }
+                    }
+                    draft_one_card_dev = single_dev;
+                }
+            }
+        }
+    }
+
     if (cparams.rope_scaling_type == LLAMA_ROPE_SCALING_TYPE_UNSPECIFIED) {
         cparams.rope_scaling_type = hparams.rope_scaling_type_train;
     }
@@ -855,11 +1018,13 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                 // [TSPLITVOCAB] LLAMA_TSPLIT_DRAFT_VOCAB=1: built after the backends exist, on the sampler card
                 draft_vocab_tsplit_path = path;
                 draft_vocab_tsplit_hot  = params.draft_vocab_hot;
-            } else if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && (cparams.output_dev == nullptr || model.dspine_codebook == nullptr)) {
+            } else if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && draft_one_card_dev == nullptr && (cparams.output_dev == nullptr || model.dspine_codebook == nullptr)) {
                 // the head is sharded across the Meta device and backend sampling is unavailable there:
                 // the draft scores the full head, so the map tensor is not created (see draft_vocab_direct)
                 LLAMA_LOG_WARN("%s: --spec-draft-vocab-map is not used with SPLIT_MODE_TENSOR, the draft scores the full head\n", __func__);
-            } else if (!(cparams.output_dev != nullptr && model.no_alloc())) {
+            } else if (!(draft_one_card_dev != nullptr && model.no_alloc()) &&
+                    !(cparams.output_dev != nullptr && (model.no_alloc() ||
+                    (output_dev_buf != nullptr && ggml_backend_buffer_get_size(output_dev_buf.get()) == 0)))) {
                 init_draft_vocab(path, params.draft_vocab_hot);
             }
         }
@@ -1358,28 +1523,56 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
             LLAMA_LOG_WARN("%s: LLAMA_SPEC_DRAFT_PRIO=high: drafter context GPU streams at the highest priority\n", __func__);
         }
         // GPU backends
-        for (const auto & dev : model.devices) {
-            ggml_backend_t backend = ggml_backend_dev_init(dev.dev,
-                    ggml_backend_dev_type(dev.dev) == GGML_BACKEND_DEVICE_TYPE_GPU ? gpu_params : nullptr);
+        if (draft_one_card_dev != nullptr) {
+            ggml_backend_t backend = ggml_backend_dev_init(draft_one_card_dev,
+                    ggml_backend_dev_type(draft_one_card_dev) == GGML_BACKEND_DEVICE_TYPE_GPU ? gpu_params : nullptr);
             if (backend == nullptr) {
-                throw std::runtime_error(format("failed to initialize %s backend", ggml_backend_dev_name(dev.dev)));
+                throw std::runtime_error(format("failed to initialize %s backend", ggml_backend_dev_name(draft_one_card_dev)));
             }
             backends.emplace_back(backend);
+        } else {
+            for (const auto & dev : model.devices) {
+                ggml_backend_t backend = ggml_backend_dev_init(dev.dev,
+                        ggml_backend_dev_type(dev.dev) == GGML_BACKEND_DEVICE_TYPE_GPU ? gpu_params : nullptr);
+                if (backend == nullptr) {
+                    throw std::runtime_error(format("failed to initialize %s backend", ggml_backend_dev_name(dev.dev)));
+                }
+                backends.emplace_back(backend);
+            }
         }
 
         // tensors of ctx_other (e.g. a shared KV cache) can be on devices that this model does not use
-        if (cparams.ctx_other) {
-            for (const auto & dev_other : llama_get_model(cparams.ctx_other)->devices) {
-                const bool found = std::any_of(model.devices.begin(), model.devices.end(),
-                        [&](const llama_device & dev) { return dev.dev == dev_other.dev; });
-                if (found) {
-                    continue;
+        if (cparams.ctx_other && draft_one_card_dev == nullptr) {
+            const llama_model * model_other = llama_get_model(cparams.ctx_other);
+            if (model_other != nullptr) {
+                ggml_backend_dev_t other_embd_dev = (model_other->tok_embd && model_other->tok_embd->buffer)
+                        ? ggml_backend_buft_get_device(ggml_backend_buffer_get_type(model_other->tok_embd->buffer))
+                        : nullptr;
+                const bool local_single_card_draft = model.split_mode() != LLAMA_SPLIT_MODE_TENSOR &&
+                        (model.arch == LLM_ARCH_GEMMA4_ASSISTANT ||
+                         (model.arch == LLM_ARCH_DFLASH && (model.output != nullptr || cparams.output_dev != nullptr)));
+                for (const auto & dev_other : model_other->devices) {
+                    if (local_single_card_draft &&
+                            ggml_backend_dev_type(dev_other.dev) == GGML_BACKEND_DEVICE_TYPE_META &&
+                            other_embd_dev != dev_other.dev) {
+                        continue;
+                    }
+                    const bool found = std::any_of(model.devices.begin(), model.devices.end(),
+                            [&](const llama_device & dev) {
+                                return dev.dev == dev_other.dev ||
+                                       (ggml_backend_dev_type(dev.dev) == GGML_BACKEND_DEVICE_TYPE_META &&
+                                        ggml_backend_dev_type(dev_other.dev) == GGML_BACKEND_DEVICE_TYPE_META &&
+                                        ggml_backend_dev_supports_buft(dev.dev, ggml_backend_dev_buffer_type(dev_other.dev)));
+                            });
+                    if (found) {
+                        continue;
+                    }
+                    ggml_backend_t backend = ggml_backend_dev_init(dev_other.dev, nullptr);
+                    if (backend == nullptr) {
+                        throw std::runtime_error(format("failed to initialize %s backend", ggml_backend_dev_name(dev_other.dev)));
+                    }
+                    backends.emplace_back(backend);
                 }
-                ggml_backend_t backend = ggml_backend_dev_init(dev_other.dev, nullptr);
-                if (backend == nullptr) {
-                    throw std::runtime_error(format("failed to initialize %s backend", ggml_backend_dev_name(dev_other.dev)));
-                }
-                backends.emplace_back(backend);
             }
         }
 
@@ -1873,9 +2066,34 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                 /*.transform   =*/ params.sj_kvarn_transform ? params.sj_kvarn_transform : "",
             },
             /*.no_alloc              =*/model.no_alloc(),
+            /*.dev_override          =*/draft_one_card_dev,
         };
 
         memory.reset(model.create_memory(params_mem, cparams));
+
+        if (!model.no_alloc()) {
+            if (draft_one_card_dev != nullptr) {
+                LLAMA_LOG_WARN("%s: [L3] GGML_TS_DRAFT_ONE_CARD engaged (in-model MTP %s): device=%s, mirrored_weights=%.1f MiB (%zu B), aliased_mirrored=%zu tensors\n",
+                        __func__, model.arch_name().c_str(), ggml_backend_dev_name(draft_one_card_dev),
+                        draft_one_card_mirrored_bytes / 1048576.0, draft_one_card_mirrored_bytes,
+                        draft_one_card_aliased_count);
+            } else if (cparams.ctx_other != nullptr &&
+                    llama_get_model(cparams.ctx_other)->split_mode() == LLAMA_SPLIT_MODE_TENSOR &&
+                    model.split_mode() != LLAMA_SPLIT_MODE_TENSOR) {
+                const char * env_dev = getenv("GGML_TS_DRAFT_ONE_CARD");
+                if (env_dev != nullptr && env_dev[0] != '\0') {
+                    const size_t head_bytes = (cparams.output_dev != nullptr && output_dev_buf != nullptr)
+                            ? ggml_backend_buffer_get_size(output_dev_buf.get()) : 0;
+                    const size_t kv_bytes = memory ? memory->shared_mirror_bytes() : 0;
+                    const size_t total_mirrored = head_bytes + kv_bytes;
+                    ggml_backend_dev_t ddev = model.dev_output();
+                    LLAMA_LOG_WARN("%s: [L3] GGML_TS_DRAFT_ONE_CARD engaged (separate draft %s): device=%s, mirrored=%.1f MiB (%zu B: head=%.1f MiB, shared_kv=%.1f MiB)\n",
+                            __func__, model.arch_name().c_str(), ddev ? ggml_backend_dev_name(ddev) : "CPU",
+                            total_mirrored / 1048576.0, total_mirrored,
+                            head_bytes / 1048576.0, kv_bytes / 1048576.0);
+                }
+            }
+        }
     }
 
     // init backends
@@ -1890,10 +2108,10 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
             auto * buft         = ggml_backend_get_default_buffer_type(backend.get());
             auto   backend_type = ggml_backend_dev_type(ggml_backend_get_device(backend.get()));
 
-            if (backend_type == GGML_BACKEND_DEVICE_TYPE_CPU && !model.devices.empty()) {
+            if (backend_type == GGML_BACKEND_DEVICE_TYPE_CPU && (draft_one_card_dev != nullptr || !model.devices.empty())) {
                 // use the host buffer of the first device CPU for faster transfer of the intermediate state
-                const auto & dev       = model.devices[0];
-                auto *       host_buft = ggml_backend_dev_host_buffer_type(dev.dev);
+                ggml_backend_dev_t dev = draft_one_card_dev ? draft_one_card_dev : model.devices[0].dev;
+                auto *       host_buft = ggml_backend_dev_host_buffer_type(dev);
                 if (host_buft) {
                     buft = host_buft;
                 }
@@ -2517,6 +2735,12 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot) {
             head = nextn.shared_head_head;
         }
     }
+    if (head != nullptr && !draft_one_card_weights.empty()) {
+        auto it = draft_one_card_weights.find(head);
+        if (it != draft_one_card_weights.end() && it->second != nullptr) {
+            head = it->second;
+        }
+    }
     // [DSPINE2] a DFlash drafter without its own head (DSpine, DSpark) scores the target's head via ctx_other:
     // the shortlist rows are copied from that head
     if ((head == nullptr || head->buffer == nullptr) && model.arch == LLM_ARCH_DFLASH && cparams.ctx_other != nullptr) {
@@ -2989,7 +3213,7 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
 
             // TODO: make this descriptor-specific; model.dev_layer() preserves the current behavior,
             // but is still wrong for cases like --no-kv-offload.
-            ggml_backend_dev_t device_layer = model.dev_layer(node.il);
+            ggml_backend_dev_t device_layer = draft_one_card_dev ? draft_one_card_dev : model.dev_layer(node.il);
 
             if (device_fused != device_layer) {
                 LLAMA_LOG_WARN(
@@ -6379,7 +6603,7 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
         return false;
     }
 
-    if (sampler && model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && !backend_tsplit_sampler) {
+    if (sampler && model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && !backend_tsplit_sampler && draft_one_card_dev == nullptr) {
         static std::atomic<int> warned{-1};
         if (llama_log_once(warned)) {
             LLAMA_LOG_WARN("%s: backend sampling not supported with SPLIT_MODE_TENSOR; using CPU\n", __func__);
@@ -6395,9 +6619,9 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
         sampler && sampler->iface->backend_init && sampler->iface->backend_apply && llama_sampler_chain_n(sampler) > 0;
 
     if (sampler && can_offload) {
-        // [TSPLITBS] the sampler state lives on the card its nodes run on
+        // [TSPLITBS] the sampler state lives on the card its nodes run on; [TSPMAX] a one-card drafter samples on its card
         auto * buft = backend_tsplit_sampler ? ggml_backend_get_default_buffer_type(backend_tsplit_sampler)
-                                             : ggml_backend_dev_buffer_type(model.dev_output());
+                                             : ggml_backend_dev_buffer_type(draft_one_card_dev ? draft_one_card_dev : model.dev_output());
 
         sampler->iface->backend_init(sampler, buft, cparams.n_outputs_max_per_seq);
 
@@ -6549,6 +6773,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch &     ubatch
         LLAMA_LOG_INFO("INKPF3 maintain_sj_kvarn: %.1f ms (n_tokens %u)\n", (ggml_time_us() - ipt0)/1000.0, ubatch.n_tokens);
     }
     pp_mark(0);
+
+    // single-card drafter over a Meta-split target (GGML_TS_DRAFT_ONE_CARD): sync any dirty shared KV rows
+    if (cparams.ctx_other != nullptr && memory != nullptr) {
+        memory->sync_shared_mirrors(cparams.ctx_other);
+    }
 
     // Consume feedback from the previous completed decode before building the
     // next graph. Repartition itself synchronizes only when hysteresis selects
@@ -10482,7 +10711,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs, int32_t n_tokens) {
 
     auto * buft = ggml_backend_cpu_buffer_type();
     // try to use the host buffer of the device where the output tensor is allocated for faster transfer to system memory
-    auto * output_dev = model.dev_output();
+    auto * output_dev = draft_one_card_dev ? draft_one_card_dev : model.dev_output();
     auto * output_dev_host_buft = output_dev ? ggml_backend_dev_host_buffer_type(output_dev) : nullptr;
     if (output_dev_host_buft) {
         buft = output_dev_host_buft;
@@ -12330,6 +12559,7 @@ llm_graph_params llama_context::graph_params(llm_graph_result *             res,
     p.mtp_tok_row = mtp_pipe.active;
     p.moe_onepath_live = ggml_moe_bank_onepath_live();
     p.gdn_state_dst = &gdn_state_dst_stats;
+    p.weight_remap = draft_one_card_weights.empty() ? nullptr : &draft_one_card_weights;
     if (b1_cur.active) {
         p.b1_il0   = b1_cur.il0;
         p.b1_il1   = b1_cur.il1;
@@ -14384,6 +14614,12 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
         ggml_backend_buffer_type_t dbuft = ggml_backend_buffer_get_type(output_dev_buf.get());
         const size_t live_bytes = ggml_backend_buffer_get_size(output_dev_buf.get());
         ret[dbuft].model += live_bytes > 0 ? live_bytes : ggml_backend_buft_get_alloc_size(dbuft, cparams.output_dev);
+    }
+    // Single-card in-model MTP mirrored weights (GGML_TS_DRAFT_ONE_CARD): report exact bytes on the target GPU
+    // in both no_alloc dry runs (0-byte placeholder buffer) and live contexts.
+    if (draft_one_card_buf != nullptr && draft_one_card_mirrored_bytes > 0) {
+        ggml_backend_buffer_type_t dbuft = ggml_backend_buffer_get_type(draft_one_card_buf.get());
+        ret[dbuft].model += draft_one_card_mirrored_bytes;
     }
     // [FOLDAHEAD] LLAMA_GDN_FOLD_AHEAD=1: the fold graph's buffer (live size once allocated, else the worst case) plus a
     // fixed allowance for the extra backend instance (its stream and pool scratch; 32 MiB, an ESTIMATE: the gate's
