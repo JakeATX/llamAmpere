@@ -5040,7 +5040,7 @@ private:
                 !params_base.slot_ctx.empty()) { // --slot-ctx: a slot's room is sized to its task, not to a whole cached chat (as the borrow)
             return;
         }
-        const bool   cut_anywhere = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART;
+        const bool   cut_anywhere = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART && n_swa == 0;
         const size_t have         = eval_cache_slot_reuse(receiver, task.tokens);
         // [CKPTASYNC] checkpoint bytes of an async save must have landed before they are copied
         llama_state_seq_flush(ctx_tgt);
