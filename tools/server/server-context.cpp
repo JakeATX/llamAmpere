@@ -8766,7 +8766,11 @@ private:
                             common_speculative_get_draft_params(spec.get(), slot.id).n_tail_max = tail_cap;
                             // copy-first: a span up to what the context and the request allow (none under a shared budget)
                             // and, on a recurrent/hybrid target, at its snapshots: every span miss rolls back in place
+                            const int32_t out_per_slot = generating.size() > 1
+                                ? params_base.n_outputs_max / (int32_t) generating.size()
+                                : params_base.n_outputs_max_per_seq;
                             int32_t first_cap = std::min(n_draft_max, params_base.speculative.copy_first);
+                            first_cap = std::min(first_cap, std::max(0, out_per_slot - 1));
                             if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS) {
                                 // (snapshot form: up to the batch that keeps its pre-span plane, see spec_copy_wide())
                                 first_cap = std::min(first_cap, !params_base.speculative.copy_snap

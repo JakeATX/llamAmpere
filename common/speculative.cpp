@@ -1279,7 +1279,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             if ((int32_t) llama_n_ubatch(ctx_dft) < block_size) {
                 throw std::runtime_error("Inkling2 DSpark needs a draft ubatch of at least the block size");
             }
-            lilicorr_rows = (size_t) block_size + 1;
+            // keep enough anchor context rows for the longest copy-first verification span
+            const int32_t copy_first_cap = std::max(0, std::min(params.copy_first, common_speculative_copy_params::FIRST_MAX));
+            lilicorr_rows = (size_t) std::max(block_size, copy_first_cap) + 1;
             const size_t slots = (size_t) n_seq * lilicorr_rows;
             lilicorr_embd.resize(slots * (size_t) n_embd_dec);
             lilicorr_pos.assign(slots, -1);
@@ -1663,7 +1665,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         if (ctx_dft && !pending_rnn_pos.empty()) {
             const int32_t n_chunk = (int32_t) pending_rnn_pos.size();
             const size_t seq_offset = (size_t) pending_rnn_seq * lilicorr_rows;
-            const llama_pos pos_min = std::max<llama_pos>(0, pending_rnn_pos[n_chunk - 1] - block_size);
+            const llama_pos pos_min = std::max<llama_pos>(0, pending_rnn_pos[n_chunk - 1] - (llama_pos) (lilicorr_rows - 1));
             if (use_dev_frnn) {
                 int32_t row0 = n_chunk;
                 for (int32_t i = 0; i < n_chunk; ++i) {
@@ -1960,7 +1962,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                         const float * projected = rewritten ? nullptr : llama_get_embeddings_nextn(ctx_dft);
                         if (projected) {
                             const size_t seq_offset = (size_t) seq_id * lilicorr_rows;
-                            const llama_pos pos_min = std::max<llama_pos>(0, batch_in.pos[i_batch_beg[seq_id] + offset + n_chunk - 1] - block_size);
+                            const llama_pos pos_min = std::max<llama_pos>(0, batch_in.pos[i_batch_beg[seq_id] + offset + n_chunk - 1] - (llama_pos) (lilicorr_rows - 1));
                             for (int32_t i = 0; i < n_chunk; ++i) {
                                 const llama_pos pos = batch_in.pos[i_batch_beg[seq_id] + offset + i];
                                 if (pos < pos_min) {
@@ -7445,12 +7447,8 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
         }
         if (seq_id >= 0 && seq_id < (llama_seq_id) spec->copy_state.size() && spec->copy_state[seq_id].first_n > 0) {
             spec->copy_state[seq_id].on_first_accept(n_accepted);
-            impl->accept(seq_id, n_accepted, true);
-            impl->n_call_accept++;
             for (auto & impl_other : spec->impls) {
-                if (impl_other.get() != impl) {
-                    impl_other->accept(seq_id, n_accepted, true);
-                }
+                impl_other->accept(seq_id, n_accepted, true);
             }
             return;
         }
