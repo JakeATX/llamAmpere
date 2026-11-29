@@ -1176,7 +1176,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
         for (const auto & layer : model.layers) {
             for (const auto * weight : {layer.ffn_gate_exps, layer.ffn_up_exps, layer.ffn_down_exps,
                                        layer.ffn_gate_up_exps}) {
-                if (weight && (ggml_ai4_rate(weight->type) != 0 || ggml_ait_rate(weight->type) != 0)) {
+                if (weight && (ggml_ai4_rate(weight->type) != 0 || ggml_ait_rate(weight->type) != 0 || weight->type == GGML_TYPE_AI65NL)) {
                     return true;
                 }
             }
@@ -2980,7 +2980,7 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot) {
         const char * env = getenv("LLAMA_DRAFT_VOCAB_COMPACT");
         const int force = env != nullptr && env[0] != '\0' ? atoi(env) : -1;
         const bool is_exl3 = ggml_exl3_bits(head->type) != 0;
-        const bool is_ai   = ggml_ai4_rate(head->type) != 0 || ggml_ait_rate(head->type) != 0; // AI+ tiles too
+        const bool is_ai   = ggml_ai4_rate(head->type) != 0 || ggml_ait_rate(head->type) != 0 || head->type == GGML_TYPE_AI65NL; // AI+ tiles too
         const bool full_head = llama_draft_vocab_full_head(head);
         const bool want = !head_model->no_alloc() && !head_model->hadamard_rotations.count(head) &&
                 !full_head && n_sel < head->ne[1] && (force == 1 || (force != 0 && (is_exl3 || is_ai)));

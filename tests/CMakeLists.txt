@@ -1014,6 +1014,7 @@ llama_build_and_test(test-graph-share-class.cpp)   # [GRAPHSHARE] topology class
 target_include_directories(test-graph-share-class PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
 llama_build_and_test(test-head-topk-match.cpp)   # [HEADTOPK] LM-head -> top-k graph matcher (CPU only)
 target_include_directories(test-head-topk-match PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
+llama_build_and_test(test-ai65nl-cpu.cpp)
 llama_build_and_test(test-gguf-deprecated-ai.cpp)
 
 llama_build_and_test(test-i8qk-ext-cpu.cpp LABEL "cpu" LINK ggml-base)

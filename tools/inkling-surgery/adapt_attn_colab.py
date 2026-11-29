@@ -291,6 +291,44 @@ class InklingAttentionBlock(nn.Module):
         self.attn_sconv = nn.Parameter(torch.empty(d_model, 1, sconv_k, dtype=torch.bfloat16))
         # Scalar far-distance bias applied to d >= rel_extent on LSA layers (0.0 for stock/SWA_MID)
         self.lsa_far_bias = nn.Parameter(torch.zeros(1, dtype=torch.float32), requires_grad=False)
+        # Optional zero-init LoRA adapters on (wq, wk, wv, wo) so step 0 is bit-identical to pretrained
+        self.lora_rank = 0
+        self.lora_scale = 1.0
+        self.lora_active = False
+        self.lora_A = nn.ParameterDict()
+        self.lora_B = nn.ParameterDict()
+
+    def enable_lora(self, rank: int = 16, alpha: float = 16.0) -> None:
+        if rank <= 0:
+            return
+        self.lora_rank = rank
+        self.lora_scale = float(alpha) / float(rank)
+        self.lora_active = True
+        device = self.wq.device
+        for name in ("wq", "wk", "wv", "wo"):
+            w = getattr(self, name)
+            out_f, in_f = w.shape
+            a = torch.empty((rank, in_f), dtype=torch.float32, device=device)
+            nn.init.kaiming_uniform_(a, a=math.sqrt(5))
+            b = torch.zeros((out_f, rank), dtype=torch.float32, device=device)
+            self.lora_A[name] = nn.Parameter(a, requires_grad=True)
+            self.lora_B[name] = nn.Parameter(b, requires_grad=True)
+
+    def _proj(self, x: torch.Tensor, name: str) -> torch.Tensor:
+        w = getattr(self, name)
+        y = F.linear(x, w.to(x.dtype))
+        if self.lora_active and name in self.lora_A:
+            a = self.lora_A[name].to(x.dtype)
+            b = self.lora_B[name].to(x.dtype)
+            y = y + F.linear(F.linear(x, a), b) * self.lora_scale
+        return y
+
+    def merged_weight_cpu(self, name: str, dtype: torch.dtype) -> torch.Tensor:
+        w = getattr(self, name).detach().float()
+        if self.lora_rank > 0 and name in self.lora_A:
+            delta = (self.lora_B[name].detach().float() @ self.lora_A[name].detach().float()) * self.lora_scale
+            w = w + delta
+        return w.to("cpu", dtype=dtype)
 
     def extend_rel_bias(self, new_extent: int, init_mode: str = "tail", init_scale: float = 1.0, far_offset: float = 0.0) -> None:
         old = self.rel_bias.detach().float()  # [16, old_E]
@@ -348,12 +386,12 @@ class InklingAttentionBlock(nn.Module):
         t_len = x0.shape[0]
         dtype = x0.dtype
 
-        q = F.linear(x0, self.wq.to(dtype))
+        q = self._proj(x0, "wq")
         r = F.linear(x0, self.w_rel.to(dtype))
         sinks = F.linear(x0, self.w_sink.to(dtype))  # [T, H]
         gate = F.linear(x0, self.w_gate.to(dtype))
-        k = F.linear(x1, self.wk.to(dtype))
-        v = F.linear(x2, self.wv.to(dtype))
+        k = self._proj(x1, "wk")
+        v = self._proj(x2, "wv")
 
         if self.shared_norm:
             k = causal_static_sconv(k, self.k_sconv)
@@ -374,8 +412,9 @@ class InklingAttentionBlock(nn.Module):
 
         # Pad relative bias table once: [16, E+1] (compute per-tile [H, Bq, E+1] to avoid 3+ GiB peak at T=8K)
         b_pad = F.pad(self.rel_bias.float(), (0, 1), value=0.0)  # [16, E+1]
-        use_fb = (mode == MODE_LSA) or (mode == MODE_SWA_MID and self.lsa_far_bias.item() != 0.0)
+        use_fb = (mode == MODE_LSA) or (mode == MODE_SWA_MID and (self.lsa_far_bias.requires_grad or self.lsa_far_bias.item() != 0.0))
         fb_val = self.lsa_far_bias.float() if use_fb else None
+        e_near = min(swa_window, b_pad.shape[1] - 1)
 
         if stats_out is not None and "_diag_rel1023" in stats_out:
             with torch.no_grad():
@@ -424,7 +463,7 @@ class InklingAttentionBlock(nn.Module):
         ) -> torch.Tensor:
             rt_a = torch.einsum("bhd,de->hbe", r_tile_a.float(), b_pad_a) - s_tile_a.float().transpose(0, 1).unsqueeze(-1)
             if fb_a is not None:
-                rt_a = torch.cat([rt_a[:, :, :-1], rt_a[:, :, -1:] + fb_a], dim=-1)
+                rt_a = torch.cat([rt_a[:, :, :e_near], rt_a[:, :, e_near:] + fb_a], dim=-1)
             scores_a = torch.bmm(qt_a.float(), kt_a.float().transpose(1, 2)) * scale
             d_exp_a = d_idx_a.unsqueeze(0).expand(self.n_head, -1, -1)
             bias_a = torch.gather(rt_a, 2, d_exp_a)
@@ -501,7 +540,7 @@ class InklingAttentionBlock(nn.Module):
                     if n_eq > 0:
                         rt_d = torch.einsum("bhd,de->hbe", r_tile.float(), b_pad) - s_tile.float().transpose(0, 1).unsqueeze(-1)
                         if fb_val is not None:
-                            rt_d = torch.cat([rt_d[:, :, :-1], rt_d[:, :, -1:] + fb_val], dim=-1)
+                            rt_d = torch.cat([rt_d[:, :, :e_near], rt_d[:, :, e_near:] + fb_val], dim=-1)
                         sc_d = torch.bmm(qt.float(), kt.float().transpose(1, 2)) * scale
                         sc_d = (sc_d + torch.gather(rt_d, 2, d_idx.unsqueeze(0).expand(self.n_head, -1, -1))).masked_fill(~valid.unsqueeze(0), -1e9)
                         m_d = torch.maximum(sc_d.max(dim=-1, keepdim=True).values, torch.zeros_like(sc_d[..., :1]))
@@ -532,7 +571,7 @@ class InklingAttentionBlock(nn.Module):
 
         fa_out = torch.cat(out_chunks, dim=0)  # [T, H*D]
         gated = fa_out * torch.sigmoid(gate.float()).to(fa_out.dtype)
-        proj = F.linear(gated, self.wo.to(gated.dtype))
+        proj = self._proj(gated, "wo")
         return causal_static_sconv(proj, self.attn_sconv)
 
 
@@ -909,85 +948,329 @@ def train_surgery(args: argparse.Namespace) -> None:
 
     pack = torch.load(args.train_pack, map_location="cpu", weights_only=True)
     kl_seqs: List[torch.Tensor] = pack["kl_seqs"]
+    val_kl_seqs: List[torch.Tensor] = pack.get("val_kl_seqs", kl_seqs[-4:])
+    val_long_seqs: List[torch.Tensor] = pack.get("val_long_seqs", [])
+    val_long_domains: List[str] = pack.get("val_long_domains", ["long"] * len(val_long_seqs))
     ce_items: List[Dict[str, object]] = pack["ce_items"]
-    print(f"[data] loaded {len(kl_seqs)} KL seqs and {len(ce_items)} CE long-retrieval items", flush=True)
+    print(
+        f"[data] loaded {len(kl_seqs)} KL seqs, {len(val_kl_seqs)} val KL seqs, "
+        f"{len(val_long_seqs)} held-out long seqs, and {len(ce_items)} CE items",
+        flush=True,
+    )
 
     stock_modes = pattern_stock_modes(model.n_phys)
     pat_a_modes = pattern_a_modes(model.n_phys, mid_slot=args.mid_slot, lsa_slot=args.lsa_slot)
     mod_layers = [i for i in range(model.n_phys) if pat_a_modes[i] in (MODE_SWA_MID, MODE_LSA)]
-    print(f"[surgery] modified physical layers: {mod_layers}", flush=True)
+    print(f"[surgery] mode={args.train_mode} modified physical layers: {mod_layers}", flush=True)
 
-    # 1. Precompute exact self-teacher targets on CPU RAM (~3.5 GiB for 48 seqs x 4K) BEFORE modifying weights!
-    #    Eliminates per-step teacher forward + weight swaps (~35% faster, zero extra VRAM).
+    @torch.no_grad()
+    def compute_long_ce_dual(
+        seq_ids: torch.Tensor,
+        modes: List[int],
+        stats_out: Optional[Dict[str, float]] = None,
+    ) -> Tuple[float, float]:
+        """Compute ground-truth CE on pos>=2048 AND pos>=4096 in a single forward pass."""
+        sh, _ = model.forward_sequence(seq_ids, modes, use_checkpoint=False, q_blk=args.q_blk, tap_visits=(), stats_out=stats_out)
+        t_len = seq_ids.shape[0]
+        s2k = max(0, min(2048, t_len - 256))
+        s4k = max(0, min(4096, t_len - 256))
+        ce2k_sum = 0.0
+        n2k = 0
+        ce4k_sum = 0.0
+        n4k = 0
+        for c0 in range(s2k, t_len - 1, 256):
+            c1 = min(c0 + 256, t_len - 1)
+            logits_c = model.lm_head_logits(sh[c0:c1])
+            per_tok = F.cross_entropy(logits_c, seq_ids[c0 + 1 : c1 + 1], reduction="none")
+            ce2k_sum += float(per_tok.sum().item())
+            n2k += (c1 - c0)
+            if c1 > s4k:
+                off4 = max(0, s4k - c0)
+                ce4k_sum += float(per_tok[off4:].sum().item())
+                n4k += (c1 - c0 - off4)
+            del logits_c, per_tok
+        del sh
+        return ce2k_sum / float(max(1, n2k)), ce4k_sum / float(max(1, n4k))
+
+    # 1. Precompute exact self-teacher targets + stock held-out long-context CE BEFORE modifying weights!
     n_kl_use = min(len(kl_seqs), args.cache_teacher_seqs)
     teacher_cache: List[Tuple[torch.Tensor, Dict[int, torch.Tensor]]] = []
+    val_teacher_cache: List[Tuple[torch.Tensor, Dict[int, torch.Tensor]]] = []
+    stock_val_long_ce_2k = 0.0
+    stock_val_long_ce_4k = 0.0
+    stock_val_dom_2k: Dict[str, List[float]] = {}
     t_cache0 = time.time()
-    print(f"[teacher] precomputing exact stock 5:1 hidden & DSpark taps for {n_kl_use} KL seqs (len={args.kl_len})...", flush=True)
+    print(
+        f"[teacher] precomputing exact stock 5:1 targets for {n_kl_use} train + {len(val_kl_seqs)} val KL + {len(val_long_seqs)} held-out long seqs...",
+        flush=True,
+    )
     with torch.no_grad():
         for i in range(n_kl_use):
             seq_i = kl_seqs[i][: args.kl_len].to(device=device, dtype=torch.long)
             th, tt = model.forward_sequence(seq_i, stock_modes, use_checkpoint=False, q_blk=args.q_blk)
             teacher_cache.append((th.detach().to("cpu", dtype=torch.bfloat16), {k: v.detach().to("cpu", dtype=torch.bfloat16) for k, v in tt.items()}))
             del th, tt, seq_i
+        for v_seq in val_kl_seqs:
+            seq_i = v_seq[: args.kl_len].to(device=device, dtype=torch.long)
+            th, tt = model.forward_sequence(seq_i, stock_modes, use_checkpoint=False, q_blk=args.q_blk)
+            val_teacher_cache.append((th.detach().to("cpu", dtype=torch.bfloat16), {k: v.detach().to("cpu", dtype=torch.bfloat16) for k, v in tt.items()}))
+            del th, tt, seq_i
+        if val_long_seqs:
+            ces2, ces4 = [], []
+            for idx_vl, vl_seq in enumerate(val_long_seqs):
+                seq_i = vl_seq[: args.ce_len].to(device=device, dtype=torch.long)
+                c2, c4 = compute_long_ce_dual(seq_i, stock_modes)
+                ces2.append(c2)
+                ces4.append(c4)
+                dom = val_long_domains[idx_vl] if idx_vl < len(val_long_domains) else "long"
+                stock_val_dom_2k.setdefault(dom, []).append(c2)
+                del seq_i
+            stock_val_long_ce_2k = sum(ces2) / len(ces2)
+            stock_val_long_ce_4k = sum(ces4) / len(ces4)
     torch.cuda.empty_cache()
-    print(f"[teacher] cached {len(teacher_cache)} seqs to CPU RAM in {time.time() - t_cache0:.1f}s", flush=True)
+    stock_dom_avg = {d: round(sum(v) / len(v), 5) for d, v in stock_val_dom_2k.items()}
+    print(
+        f"[teacher] cached {len(teacher_cache)} train + {len(val_teacher_cache)} val seqs in {time.time() - t_cache0:.1f}s "
+        f"| stock held-out long CE >=2K={stock_val_long_ce_2k:.5f} >=4K={stock_val_long_ce_4k:.5f} | per-dom={stock_dom_avg}",
+        flush=True,
+    )
 
-    # 2. Extend r=2 SWA_MID relative bias to (16, 4096) and enable learnable lsa_far_bias on r=4 LSA
+    # 2. Extend r=2 SWA_MID relative bias to (16, 4096) and initialize far-distance suppression (-4.0) on BOTH r=2 & r=4
     for il in mod_layers:
         attn = model.layers[il].attn
         if pat_a_modes[il] == MODE_SWA_MID:
-            attn.extend_rel_bias(4096, init_mode=args.mid_bias_init, init_scale=args.mid_bias_scale, far_offset=0.0)
+            attn.extend_rel_bias(4096, init_mode=args.mid_bias_init, init_scale=args.mid_bias_scale, far_offset=args.mid_far_bias_init)
+            attn.lsa_far_bias = nn.Parameter(
+                torch.tensor([args.mid_far_bias_init], dtype=torch.float32, device=device), requires_grad=True
+            )
         elif pat_a_modes[il] == MODE_LSA:
             attn.lsa_far_bias = nn.Parameter(
                 torch.tensor([args.lsa_far_bias_init], dtype=torch.float32, device=device), requires_grad=True
             )
 
-    # Unfreeze ONLY the 8 modified attention blocks (FP32 master params for stable BF16/FP32 updates)
-    param_groups = []
-    bias_params = []
-    weight_params = []
+    # Optional resume from a previously saved surgery overlay (loads adapted weights + far biases before fresh zero-init LoRA)
+    if args.resume_overlay:
+        ov = torch.load(args.resume_overlay, map_location="cpu", weights_only=False)
+        ov_layers = ov["layers"]
+        ov_fb = ov.get("lsa_far_bias", [0.0] * model.n_phys)
+        for il in mod_layers:
+            if il not in ov_layers and str(il) not in ov_layers:
+                raise KeyError(f"Resume overlay missing layer {il}")
+            ld = ov_layers[il] if il in ov_layers else ov_layers[str(il)]
+            attn = model.layers[il].attn
+            for k in ("wq", "wk", "wv", "wo"):
+                getattr(attn, k).data.copy_(ld[k].to(device=device, dtype=getattr(attn, k).dtype))
+            attn.rel_bias.data = ld["rel_bias"].to(device=device, dtype=torch.float32)
+            attn.lsa_far_bias.data.fill_(float(ov_fb[il]))
+        print(f"[resume] loaded adapted weights & far biases from {args.resume_overlay} (start_step={args.start_step})", flush=True)
+
+    # Configure trainable parameters according to --train-mode
+    bias_params: List[nn.Parameter] = []
+    scalar_bias_params: List[nn.Parameter] = []
+    weight_params: List[nn.Parameter] = []
+    lora_params: List[nn.Parameter] = []
     for il in mod_layers:
         attn = model.layers[il].attn
-        for name, p in attn.named_parameters():
-            if name == "lsa_far_bias" and pat_a_modes[il] != MODE_LSA:
-                p.requires_grad_(False)
-                continue
-            p.data = p.data.float()
-            p.requires_grad_(True)
-            if name in ("rel_bias", "lsa_far_bias"):
-                bias_params.append(p)
-            else:
-                weight_params.append(p)
+        if args.train_mode in ("bias_only", "bias_lora"):
+            # Pretrained attention projections AND near-range 0..1023 biases stay 100% frozen on BOTH r=2 & r=4!
+            for name, p in attn.named_parameters():
+                if name == "rel_bias" and pat_a_modes[il] == MODE_SWA_MID:
+                    p.data = p.data.float()
+                    p.requires_grad_(True)
+                    if args.freeze_near_bias:
+                        def _mask_near(grad: torch.Tensor) -> torch.Tensor:
+                            g = grad.clone()
+                            g[:, :1024] = 0.0
+                            return g
+                        p.register_hook(_mask_near)
+                    bias_params.append(p)
+                elif name == "rel_bias" and pat_a_modes[il] == MODE_LSA:
+                    # Freeze all 0..1023 near bias on LSA too (prevents Stage-1 near-bias drift!)
+                    if args.freeze_near_bias:
+                        p.requires_grad_(False)
+                    else:
+                        p.data = p.data.float()
+                        p.requires_grad_(True)
+                        bias_params.append(p)
+                elif name == "lsa_far_bias":
+                    p.requires_grad_(True)
+                    scalar_bias_params.append(p)
+                else:
+                    p.requires_grad_(False)
+            if args.train_mode == "bias_lora" and args.lora_rank > 0:
+                attn.enable_lora(rank=args.lora_rank, alpha=args.lora_alpha)
+                for p in list(attn.lora_A.values()) + list(attn.lora_B.values()):
+                    lora_params.append(p)
+        else:
+            for name, p in attn.named_parameters():
+                if name == "lsa_far_bias" and pat_a_modes[il] not in (MODE_LSA, MODE_SWA_MID):
+                    p.requires_grad_(False)
+                    continue
+                p.data = p.data.float()
+                p.requires_grad_(True)
+                if name in ("rel_bias", "lsa_far_bias"):
+                    bias_params.append(p)
+                else:
+                    weight_params.append(p)
 
-    n_trainable = sum(p.numel() for p in weight_params) + sum(p.numel() for p in bias_params)
+    all_trainable = weight_params + lora_params + bias_params + scalar_bias_params
+    n_trainable = sum(p.numel() for p in all_trainable)
     print(
-        f"[params] trainable={n_trainable/1e6:.2f}M (weights={sum(p.numel() for p in weight_params)/1e6:.2f}M, "
-        f"rel_bias+far_bias={sum(p.numel() for p in bias_params)/1e6:.3f}M) | "
-        f"VRAM={torch.cuda.memory_allocated(device)/(1024**3):.2f} GiB",
+        f"[params] trainable={n_trainable/1e6:.3f}M (weights={sum(p.numel() for p in weight_params)/1e6:.2f}M, "
+        f"lora={sum(p.numel() for p in lora_params)/1e6:.3f}M, far_rel_bias={sum(p.numel() for p in bias_params)/1e6:.3f}M, "
+        f"scalar_fb={len(scalar_bias_params)}) | VRAM={torch.cuda.memory_allocated(device)/(1024**3):.2f} GiB",
         flush=True,
     )
 
-    param_groups = [
-        {"params": weight_params, "lr": args.lr, "weight_decay": 0.01},
-        {"params": bias_params, "lr": args.bias_lr, "weight_decay": 0.0},
-    ]
+    param_groups = []
+    if weight_params:
+        param_groups.append({"params": weight_params, "lr": args.lr, "weight_decay": args.weight_decay, "name": "weights"})
+    if lora_params:
+        param_groups.append({"params": lora_params, "lr": args.lora_lr, "weight_decay": 0.0, "name": "lora"})
+    if bias_params:
+        param_groups.append({"params": bias_params, "lr": args.bias_lr, "weight_decay": 0.0, "name": "bias"})
+    if scalar_bias_params:
+        param_groups.append({"params": scalar_bias_params, "lr": args.scalar_bias_lr, "weight_decay": 0.0, "name": "scalar_bias"})
     optimizer = torch.optim.AdamW(param_groups, betas=(0.9, 0.95), eps=1e-8)
 
-    def lr_lambda(step: int) -> float:
-        if step < args.warmup_steps:
-            return float(step + 1) / float(max(1, args.warmup_steps))
-        prog = float(step - args.warmup_steps) / float(max(1, args.steps - args.warmup_steps))
-        return 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, prog)))
+    def lr_lambda_group(g_name: str):
+        def _fn(step: int) -> float:
+            if g_name == "lora" and step < args.stage1_steps:
+                return 0.0
+            s_eff = step - args.stage1_steps if g_name == "lora" else step
+            tot_eff = max(1, args.steps - (args.stage1_steps if g_name == "lora" else 0))
+            wu = max(1, min(args.warmup_steps, tot_eff // 3))
+            if s_eff < wu:
+                return float(s_eff + 1) / float(wu)
+            prog = float(s_eff - wu) / float(max(1, tot_eff - wu))
+            return 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, prog)))
+        return _fn
 
-    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, [lr_lambda_group(g["name"]) for g in param_groups])
+    if args.start_step > 0:
+        scheduler.last_epoch = args.start_step
+        for pg, lam in zip(optimizer.param_groups, scheduler.lr_lambdas):
+            pg["lr"] = pg["initial_lr"] * lam(args.start_step)
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     metrics_log = []
     t_start = time.time()
 
-    for step in range(1, args.steps + 1):
+    @torch.no_grad()
+    def eval_val_kl_and_mass() -> Dict[str, object]:
+        val_kls = []
+        val_hids = []
+        for v_idx, v_seq in enumerate(val_kl_seqs):
+            seq_t = v_seq[: args.kl_len].to(device=device, dtype=torch.long)
+            th_v_cpu, tt_v_cpu = val_teacher_cache[v_idx]
+            th_v = th_v_cpu.to(device=device)
+            sh_v, st_v = model.forward_sequence(seq_t, pat_a_modes, use_checkpoint=False, q_blk=args.q_blk)
+            kl_start_v = 128 if seq_t.shape[0] > 256 else 0
+            n_tok_v = seq_t.shape[0] - kl_start_v
+            kv_sum = 0.0
+            for c0 in range(kl_start_v, seq_t.shape[0], 256):
+                c1 = min(c0 + 256, seq_t.shape[0])
+                tp_c = F.softmax(model.lm_head_logits(th_v[c0:c1]), dim=-1)
+                slp_c = F.log_softmax(model.lm_head_logits(sh_v[c0:c1]), dim=-1)
+                kv_sum += float(F.kl_div(slp_c, tp_c, reduction="sum", log_target=False).item()) / float(n_tok_v)
+                del tp_c, slp_c
+            val_kls.append(kv_sum)
+            vh = 0.0
+            for tid in (5, 23, 41):
+                tt_d = tt_v_cpu[tid][kl_start_v:].to(device=device, dtype=torch.float32)
+                diff = st_v[tid][kl_start_v:].float() - tt_d
+                denom = tt_d.pow(2).mean().clamp_min(1e-4)
+                vh += float((diff.pow(2).mean() / denom).item()) / 3.0
+                del tt_d
+            val_hids.append(vh)
+            del seq_t, th_v, sh_v, st_v
+        # Held-out long-context ground-truth CE (pos>=2048 & pos>=4096) AND d>1K mass across all domains
+        m_stats: Dict[str, float] = {}
+        val_long_ce_2k = 0.0
+        val_long_ce_4k = 0.0
+        dom_ce2k: Dict[str, List[float]] = {}
+        if val_long_seqs:
+            ces2, ces4 = [], []
+            # Measure attention mass on 1 doc per domain (first occurrence of each domain)
+            seen_mass_doms = set()
+            for idx_vl, vl_seq in enumerate(val_long_seqs):
+                seq_i = vl_seq[: args.ce_len].to(device=device, dtype=torch.long)
+                dom = val_long_domains[idx_vl] if idx_vl < len(val_long_domains) else "long"
+                collect_m = dom not in seen_mass_doms
+                if collect_m:
+                    seen_mass_doms.add(dom)
+                c2, c4 = compute_long_ce_dual(seq_i, pat_a_modes, stats_out=(m_stats if collect_m else None))
+                ces2.append(c2)
+                ces4.append(c4)
+                dom_ce2k.setdefault(dom, []).append(c2)
+                del seq_i
+            val_long_ce_2k = sum(ces2) / len(ces2)
+            val_long_ce_4k = sum(ces4) / len(ces4)
+        else:
+            ce0 = ce_items[0]["ids"][: args.ce_len].to(device=device, dtype=torch.long)
+            _, _ = model.forward_sequence(ce0, pat_a_modes, use_checkpoint=False, q_blk=args.q_blk, tap_visits=(), stats_out=m_stats)
+            del ce0
+        torch.cuda.empty_cache()
+        sm_q = m_stats.get("swa_mid_q_cnt", 0.0)
+        ls_q = m_stats.get("lsa_q_cnt", 0.0)
+        dom_deltas = {}
+        for dom, vals in dom_ce2k.items():
+            if dom in stock_val_dom_2k:
+                s_avg = sum(stock_val_dom_2k[dom]) / len(stock_val_dom_2k[dom])
+                dom_deltas[dom] = round((sum(vals) / len(vals)) - s_avg, 5)
+        return {
+            "val_kl": round(sum(val_kls) / max(1, len(val_kls)), 6),
+            "val_hid_mse": round(sum(val_hids) / max(1, len(val_hids)), 5),
+            "val_long_ce": round(val_long_ce_2k, 5),
+            "val_long_ce_delta_vs_stock": round(val_long_ce_2k - stock_val_long_ce_2k, 5) if val_long_seqs else 0.0,
+            "val_long_ce_4k": round(val_long_ce_4k, 5),
+            "val_long_ce_4k_delta_vs_stock": round(val_long_ce_4k - stock_val_long_ce_4k, 5) if val_long_seqs else 0.0,
+            "val_dom_delta_2k": dom_deltas,
+            "val_swa4k_gt1k": round((m_stats.get("swa_mid_far_sum", 0.0) / sm_q) if sm_q > 0 else 0.0, 5),
+            "val_lsa_gt1k": round((m_stats.get("lsa_far_sum", 0.0) / ls_q) if ls_q > 0 else 0.0, 5),
+            "val_lsa_1k_4k": round((m_stats.get("lsa_mid_sum", 0.0) / ls_q) if ls_q > 0 else 0.0, 5),
+            "val_lsa_ge4k": round((m_stats.get("lsa_f4k_sum", 0.0) / ls_q) if ls_q > 0 else 0.0, 5),
+        }
+
+    # Evaluate Step 0 baseline on Colab before any update
+    v0 = eval_val_kl_and_mass()
+    best_score = float("inf")
+    best_intel_delta = float("inf")
+    best_val_kl = float(v0["val_kl"])
+    best_step = 0
+    best_intel_step = 0
+    save_overlay(model, mod_layers, pat_a_modes, out_dir / "best_adapted_attn.pt", args)
+    print(
+        f"step    0/{args.steps} | VAL kl={v0['val_kl']:.5f} hid={v0['val_hid_mse']:.4f} "
+        f"ce2k={v0['val_long_ce']:.5f}({v0['val_long_ce_delta_vs_stock']:+.5f}) "
+        f"ce4k={v0['val_long_ce_4k']:.5f}({v0['val_long_ce_4k_delta_vs_stock']:+.5f}) "
+        f"dom={v0['val_dom_delta_2k']} mass>1K: swa4k={v0['val_swa4k_gt1k']:.4f} "
+        f"lsa={v0['val_lsa_gt1k']:.4f} (1-4K={v0['val_lsa_1k_4k']:.4f}, >=4K={v0['val_lsa_ge4k']:.4f})",
+        flush=True,
+    )
+    metrics_log.append({"step": 0, **v0})
+
+    aborted_reason = None
+    last_step = args.start_step
+    for step in range(args.start_step + 1, args.steps + 1):
+        if args.max_wall_sec > 0 and (time.time() - t_start) >= args.max_wall_sec:
+            aborted_reason = f"wall_budget_reached: elapsed={time.time() - t_start:.1f}s >= {args.max_wall_sec}s before step {step}"
+            print(f"[budget] {aborted_reason}", flush=True)
+            break
+        last_step = step
         t_step = time.time()
+        in_stage1 = (step <= args.stage1_steps)
+        if lora_params:
+            for p in lora_params:
+                p.requires_grad_(not in_stage1)
+
+        if in_stage1 or args.lambda_ce <= 0.0:
+            cur_lambda_ce = 0.0
+        else:
+            ramp = max(1, args.ce_ramp_steps)
+            cur_lambda_ce = args.lambda_ce * min(1.0, float(step - args.stage1_steps) / float(ramp))
+
         optimizer.zero_grad(set_to_none=True)
         collect_stats = (step == 1) or (step % args.log_every == 0) or (step == args.steps)
         step_stats: Optional[Dict[str, float]] = {} if collect_stats else None
@@ -1000,11 +1283,14 @@ def train_surgery(args: argparse.Namespace) -> None:
         t_taps_det = {k: v.to(device=device, dtype=torch.float32) for k, v in t_taps_cpu.items()}
 
         s_hidden, s_taps = model.forward_sequence(
-            kl_seq, pat_a_modes, use_checkpoint=True, q_blk=args.q_blk, stats_out=None
+            kl_seq, pat_a_modes, use_checkpoint=True, q_blk=args.q_blk, stats_out=(step_stats if cur_lambda_ce == 0.0 else None)
         )
-        # Chunked LM-head KL(teacher || student) over positions >= 128 (avoids 3+ GiB full-vocab logits)
         kl_start = 128 if kl_seq.shape[0] > 256 else 0
-        n_kl_toks = kl_seq.shape[0] - kl_start
+        pos_w = torch.ones(kl_seq.shape[0], device=device, dtype=torch.float32)
+        if args.kl_far_weight < 1.0 and kl_seq.shape[0] > 1024:
+            pos_w[1024:] = args.kl_far_weight
+        pos_w[:kl_start] = 0.0
+        w_kl_denom = float(pos_w.sum().item())
         kl_chunk = 256
         grad_s_hidden = torch.zeros_like(s_hidden, dtype=torch.float32)
         kl_val_sum = 0.0
@@ -1014,11 +1300,12 @@ def train_surgery(args: argparse.Namespace) -> None:
                 t_probs_c = F.softmax(model.lm_head_logits(t_hidden[c0:c1]), dim=-1)
             s_hc = s_hidden[c0:c1].detach().float().requires_grad_(True)
             s_logp_c = F.log_softmax(model.lm_head_logits(s_hc), dim=-1)
-            chunk_kl = F.kl_div(s_logp_c, t_probs_c, reduction="sum", log_target=False) / float(n_kl_toks)
+            tok_kl = F.kl_div(s_logp_c, t_probs_c, reduction="none", log_target=False).sum(dim=-1)
+            chunk_kl = (tok_kl * pos_w[c0:c1]).sum() / max(1.0, w_kl_denom)
             kl_val_sum += float(chunk_kl.item())
             (g_hc,) = torch.autograd.grad(args.lambda_kl * chunk_kl, s_hc)
             grad_s_hidden[c0:c1] = g_hc
-            del t_probs_c, s_hc, s_logp_c, chunk_kl, g_hc
+            del t_probs_c, s_hc, s_logp_c, tok_kl, chunk_kl, g_hc
 
         kl_pos = slice(kl_start, None)
         loss_hid = torch.zeros((), device=device, dtype=torch.float32)
@@ -1027,7 +1314,6 @@ def train_surgery(args: argparse.Namespace) -> None:
             denom = t_taps_det[tid][kl_pos].pow(2).mean().clamp_min(1e-4)
             loss_hid = loss_hid + (diff.pow(2).mean() / denom) / 3.0
 
-        # Combined backward through student graph once (exact sum of KL + tap MSE gradients)
         surrogate_1 = (s_hidden.float() * grad_s_hidden).sum() + args.lambda_hid * loss_hid
         surrogate_1.backward()
         kl_val = kl_val_sum
@@ -1035,88 +1321,131 @@ def train_surgery(args: argparse.Namespace) -> None:
         del s_hidden, grad_s_hidden, s_taps, t_hidden, t_taps_det, loss_hid, surrogate_1
         torch.cuda.empty_cache()
 
-        # --- Sub-batch 2: Long-context multi-needle / cross-file retrieval CE (8K..12K) ---
-        ce_item = ce_items[(step - 1) % len(ce_items)]
-        ce_ids = ce_item["ids"][: args.ce_len].to(device=device, dtype=torch.long)
-        ce_mask = ce_item["loss_mask"][: args.ce_len].to(device=device, dtype=torch.bool)
-        s_ce_hidden, _ = model.forward_sequence(
-            ce_ids, pat_a_modes, use_checkpoint=True, q_blk=args.q_blk, tap_visits=(), stats_out=step_stats
-        )
-        shift_mask = ce_mask[1:]
-        if int(shift_mask.sum().item()) > 0:
-            sel_h = s_ce_hidden[:-1][shift_mask]
-            sel_y = ce_ids[1:][shift_mask]
-        else:
-            sel_h = s_ce_hidden[-257:-1]
-            sel_y = ce_ids[-256:]
-        sel_logits = model.lm_head_logits(sel_h)
-        loss_ce = F.cross_entropy(sel_logits, sel_y)
-        loss_2 = args.lambda_ce * loss_ce
-        loss_2.backward()
-        ce_val = float(loss_ce.item())
-        del s_ce_hidden, sel_h, sel_logits, loss_ce, loss_2
+        # --- Sub-batch 2: Chunked FP32 LM-head real long-context + multi-needle CE (8K, Stage 2) ---
+        ce_val = 0.0
+        if cur_lambda_ce > 0.0:
+            ce_item = ce_items[(step - 1) % len(ce_items)]
+            ce_ids = ce_item["ids"][: args.ce_len].to(device=device, dtype=torch.long)
+            ce_mask = ce_item["loss_mask"][: args.ce_len].to(device=device, dtype=torch.bool)
+            s_ce_hidden, _ = model.forward_sequence(
+                ce_ids, pat_a_modes, use_checkpoint=True, q_blk=args.q_blk, tap_visits=(), stats_out=step_stats
+            )
+            shift_mask = ce_mask[1:]
+            sel_idx = torch.nonzero(shift_mask, as_tuple=False).squeeze(-1)
+            if sel_idx.numel() == 0:
+                sel_idx = torch.arange(ce_ids.shape[0] - 257, ce_ids.shape[0] - 1, device=device)
+            n_ce_tok = int(sel_idx.numel())
+            grad_ce_h = torch.zeros_like(s_ce_hidden, dtype=torch.float32)
+            ce_sum_val = 0.0
+            for i0 in range(0, n_ce_tok, 256):
+                idx_c = sel_idx[i0 : i0 + 256]
+                h_c = s_ce_hidden.index_select(0, idx_c).detach().float().requires_grad_(True)
+                y_c = ce_ids.index_select(0, idx_c + 1)
+                logits_c = model.lm_head_logits(h_c)
+                loss_c = F.cross_entropy(logits_c, y_c, reduction="sum") / float(n_ce_tok)
+                ce_sum_val += float(loss_c.item())
+                (g_c,) = torch.autograd.grad(cur_lambda_ce * loss_c, h_c)
+                grad_ce_h.index_copy_(0, idx_c, g_c)
+                del h_c, y_c, logits_c, loss_c, g_c
+            ((s_ce_hidden.float() * grad_ce_h).sum()).backward()
+            ce_val = ce_sum_val
+            del s_ce_hidden, grad_ce_h, sel_idx
+            torch.cuda.empty_cache()
 
-        grad_norm = float(torch.nn.utils.clip_grad_norm_(weight_params + bias_params, args.grad_clip).item())
+        grad_norm = float(torch.nn.utils.clip_grad_norm_(all_trainable, args.grad_clip).item())
         optimizer.step()
+        if args.far_bias_min is not None or args.far_bias_max is not None:
+            with torch.no_grad():
+                for p_fb in scalar_bias_params:
+                    p_fb.clamp_(min=args.far_bias_min, max=args.far_bias_max)
         scheduler.step()
 
-        total_val = args.lambda_kl * kl_val + args.lambda_hid * hid_val + args.lambda_ce * ce_val
+        total_val = args.lambda_kl * kl_val + args.lambda_hid * hid_val + cur_lambda_ce * ce_val
         if not math.isfinite(total_val):
             raise RuntimeError(f"Non-finite loss at step {step}: total={total_val} kl={kl_val} ce={ce_val} hid={hid_val}")
 
-        if collect_stats:
-            fb_vals = {
-                str(il): round(float(model.layers[il].attn.lsa_far_bias.item()), 4)
-                for il in mod_layers
-                if pat_a_modes[il] == MODE_LSA
-            }
-            swa_mid_q = step_stats.get("swa_mid_q_cnt", 0.0) if step_stats else 0.0
-            lsa_q = step_stats.get("lsa_q_cnt", 0.0) if step_stats else 0.0
-            swa_mid_far = (step_stats.get("swa_mid_far_sum", 0.0) / swa_mid_q) if swa_mid_q > 0 else 0.0
-            lsa_far = (step_stats.get("lsa_far_sum", 0.0) / lsa_q) if lsa_q > 0 else 0.0
-            lsa_mid = (step_stats.get("lsa_mid_sum", 0.0) / lsa_q) if lsa_q > 0 else 0.0
-            lsa_f4k = (step_stats.get("lsa_f4k_sum", 0.0) / lsa_q) if lsa_q > 0 else 0.0
+        if step == args.stage1_steps:
+            save_overlay(model, mod_layers, pat_a_modes, out_dir / "stage1_bias_only.pt", args)
+        if args.save_every > 0 and step % args.save_every == 0:
+            save_overlay(model, mod_layers, pat_a_modes, out_dir / f"ckpt_step{step:04d}.pt", args)
+
+        do_eval = (step % args.eval_every == 0) or (step == args.stage1_steps) or (step == args.steps)
+        val_info: Dict[str, object] = {}
+        if do_eval:
+            val_info = eval_val_kl_and_mass()
+            mass_ok = (float(val_info["val_swa4k_gt1k"]) >= args.min_swa4k_mass) and (float(val_info["val_lsa_gt1k"]) >= args.min_lsa_mass)
+            mean_ce_delta = 0.5 * float(val_info["val_long_ce_delta_vs_stock"]) + 0.5 * float(val_info["val_long_ce_4k_delta_vs_stock"])
+            # Combined selection score: prioritize real long-context intelligence gains over stock while guarding val_kl
+            sel_score = float(val_info["val_kl"]) + args.ce_select_weight * mean_ce_delta
+            if mass_ok and float(val_info["val_kl"]) <= args.max_best_val_kl and sel_score < best_score:
+                best_score = sel_score
+                best_val_kl = float(val_info["val_kl"])
+                best_step = step
+                save_overlay(model, mod_layers, pat_a_modes, out_dir / "best_adapted_attn.pt", args)
+            if mass_ok and float(val_info["val_kl"]) <= (args.max_best_val_kl + 0.0015) and mean_ce_delta < best_intel_delta:
+                best_intel_delta = mean_ce_delta
+                best_intel_step = step
+                save_overlay(model, mod_layers, pat_a_modes, out_dir / "best_intel_attn.pt", args)
+
+        if collect_stats or do_eval:
+            fb_mid = {str(il): round(float(model.layers[il].attn.lsa_far_bias.item()), 3) for il in mod_layers if pat_a_modes[il] == MODE_SWA_MID}
+            fb_lsa = {str(il): round(float(model.layers[il].attn.lsa_far_bias.item()), 3) for il in mod_layers if pat_a_modes[il] == MODE_LSA}
             row = {
                 "step": step,
+                "stage": 1 if in_stage1 else 2,
                 "loss": round(total_val, 5),
                 "kl": round(kl_val, 5),
                 "ce_long": round(ce_val, 5),
+                "cur_lambda_ce": round(cur_lambda_ce, 5),
                 "hid_mse": round(hid_val, 5),
                 "grad_norm": round(grad_norm, 3),
-                "lr": round(scheduler.get_last_lr()[0], 7),
-                "bias_lr": round(scheduler.get_last_lr()[1], 7),
-                "swa_mid_far_mass_gt1k": round(swa_mid_far, 5),
-                "lsa_far_mass_gt1k": round(lsa_far, 5),
-                "lsa_mass_1k_4k": round(lsa_mid, 5),
-                "lsa_mass_ge4k": round(lsa_f4k, 5),
-                "lsa_far_bias": fb_vals,
+                "fb_swa4k": fb_mid,
+                "fb_lsa": fb_lsa,
                 "step_sec": round(time.time() - t_step, 2),
                 "vram_peak_gib": round(torch.cuda.max_memory_allocated(device) / (1024**3), 2),
+                **val_info,
             }
             metrics_log.append(row)
+            val_str = (
+                f" | VAL kl={val_info['val_kl']:.5f} hid={val_info['val_hid_mse']:.4f} "
+                f"ce2k={val_info['val_long_ce']:.5f}({val_info['val_long_ce_delta_vs_stock']:+.5f}) "
+                f"ce4k={val_info['val_long_ce_4k']:.5f}({val_info['val_long_ce_4k_delta_vs_stock']:+.5f}) "
+                f"swa4k={val_info['val_swa4k_gt1k']:.4f} lsa={val_info['val_lsa_gt1k']:.4f} "
+                f"(best@s{best_step}, intel@s{best_intel_step})"
+                if val_info
+                else ""
+            )
             print(
-                f"step {step:4d}/{args.steps} | loss={row['loss']:.4f} kl={row['kl']:.4f} "
-                f"ce={row['ce_long']:.4f} hid={row['hid_mse']:.4f} gnorm={row['grad_norm']:.2f} | "
-                f"mass>1K: swa4k={row['swa_mid_far_mass_gt1k']:.4f} lsa={row['lsa_far_mass_gt1k']:.4f} "
-                f"(1-4K={row['lsa_mass_1k_4k']:.4f}, >=4K={row['lsa_mass_ge4k']:.4f}) | "
-                f"fb={fb_vals} | {row['step_sec']:.1f}s peak={row['vram_peak_gib']:.1f}G",
+                f"step {step:4d}/{args.steps} [S{row['stage']}] | kl={row['kl']:.5f} ce={row['ce_long']:.4f}(w={cur_lambda_ce:.3f}) "
+                f"hid={row['hid_mse']:.4f} gn={row['grad_norm']:.2f} | fb4k={list(fb_mid.values())} fbl={list(fb_lsa.values())}{val_str} | "
+                f"{row['step_sec']:.1f}s pk={row['vram_peak_gib']:.1f}G",
                 flush=True,
             )
             (out_dir / "train_metrics.json").write_text(json.dumps(metrics_log, indent=2) + "\n")
 
-        if args.save_every > 0 and step % args.save_every == 0 and step < args.steps:
-            save_overlay(model, mod_layers, pat_a_modes, out_dir / f"adapted_attn_step{step}.pt", args)
+        if args.max_train_kl > 0.0 and kl_val > args.max_train_kl:
+            aborted_reason = f"early_abort: train_kl={kl_val:.5f} > max_train_kl={args.max_train_kl:.5f} at step {step}"
+            print(f"[abort] {aborted_reason}", flush=True)
+            break
 
     save_overlay(model, mod_layers, pat_a_modes, out_dir / "adapted_attn.pt", args)
     summary = {
-        "steps": args.steps,
+        "steps_run": last_step,
+        "best_step": best_step,
+        "best_val_kl": best_val_kl,
+        "best_intel_step": best_intel_step,
+        "best_intel_delta": round(best_intel_delta, 5) if math.isfinite(best_intel_delta) else None,
+        "stock_val_long_ce_2k": round(stock_val_long_ce_2k, 5),
+        "stock_val_long_ce_4k": round(stock_val_long_ce_4k, 5),
+        "stock_val_dom_2k": stock_dom_avg,
+        "aborted_reason": aborted_reason,
         "elapsed_sec": round(time.time() - t_start, 1),
         "mod_layers": mod_layers,
         "layer_modes": pat_a_modes,
         "final": metrics_log[-1] if metrics_log else {},
     }
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
-    print(f"[done] saved overlay to {out_dir / 'adapted_attn.pt'} in {summary['elapsed_sec']}s", flush=True)
+    print(f"[done] saved overlays to {out_dir} in {summary['elapsed_sec']}s (best_step={best_step}, best_intel_step={best_intel_step}, best_val_kl={best_val_kl:.5f})", flush=True)
 
 
 def save_overlay(
@@ -1131,16 +1460,14 @@ def save_overlay(
     for il in mod_layers:
         attn = model.layers[il].attn
         d: Dict[str, torch.Tensor] = {}
-        for k, p in attn.named_parameters():
-            if k == "lsa_far_bias":
-                if layer_modes[il] == MODE_LSA:
-                    lsa_far_bias[il] = float(p.detach().item())
-                continue
-            # Save rel_bias/norms/clips/convs in F32, 2D weights in BF16 (compact ~432 MB)
-            if k in ("attn_norm", "q_clip", "rel_clip", "rel_bias", "k_sconv", "v_sconv", "attn_sconv"):
-                d[k] = p.detach().to("cpu", dtype=torch.float32)
-            else:
-                d[k] = p.detach().to("cpu", dtype=torch.bfloat16)
+        for k in ("wq", "wk", "wv", "wo"):
+            d[k] = attn.merged_weight_cpu(k, torch.bfloat16)
+        for k in ("w_gate", "w_rel", "w_sink"):
+            d[k] = getattr(attn, k).detach().to("cpu", dtype=torch.bfloat16)
+        for k in ("attn_norm", "q_clip", "rel_clip", "rel_bias", "k_sconv", "v_sconv", "attn_sconv"):
+            d[k] = getattr(attn, k).detach().to("cpu", dtype=torch.float32)
+        if layer_modes[il] in (MODE_LSA, MODE_SWA_MID):
+            lsa_far_bias[il] = float(attn.lsa_far_bias.detach().item())
         layers_dict[il] = d
 
     payload = {
@@ -1172,29 +1499,52 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--verify-logits", action="store_true")
     ap.add_argument("--verify-tokens", type=str, default="9906,11,1268,527,499,30")
     ap.add_argument("--verify-out", type=str, default=None)
-    ap.add_argument("--train-pack", type=str, default="/content/train_pack.pt")
-    ap.add_argument("--out-dir", type=str, default="/content/out_p13a")
-    ap.add_argument("--steps", type=int, default=200)
-    ap.add_argument("--warmup-steps", type=int, default=20)
-    ap.add_argument("--log-every", type=int, default=25)
-    ap.add_argument("--save-every", type=int, default=100)
-    ap.add_argument("--lr", type=float, default=1.5e-4)
+    ap.add_argument("--train-pack", type=str, default="/content/train_pack_v3.pt")
+    ap.add_argument("--out-dir", type=str, default="/content/out_p13a_v3")
+    ap.add_argument("--train-mode", type=str, default="bias_lora", choices=["bias_only", "bias_lora", "full"])
+    ap.add_argument("--freeze-near-bias", action="store_true", default=True)
+    ap.add_argument("--no-freeze-near-bias", dest="freeze_near_bias", action="store_false")
+    ap.add_argument("--lora-rank", type=int, default=16)
+    ap.add_argument("--lora-alpha", type=float, default=16.0)
+    ap.add_argument("--steps", type=int, default=42)
+    ap.add_argument("--start-step", type=int, default=0)
+    ap.add_argument("--resume-overlay", type=str, default=None)
+    ap.add_argument("--stage1-steps", type=int, default=8)
+    ap.add_argument("--warmup-steps", type=int, default=4)
+    ap.add_argument("--log-every", type=int, default=6)
+    ap.add_argument("--eval-every", type=int, default=6)
+    ap.add_argument("--save-every", type=int, default=0)
+    ap.add_argument("--lr", type=float, default=1.0e-5)
+    ap.add_argument("--lora-lr", type=float, default=3.0e-4)
     ap.add_argument("--bias-lr", type=float, default=2.0e-3)
+    ap.add_argument("--scalar-bias-lr", type=float, default=3.0e-2)
+    ap.add_argument("--weight-decay", type=float, default=0.0)
     ap.add_argument("--grad-clip", type=float, default=1.0)
     ap.add_argument("--lambda-kl", type=float, default=1.0)
-    ap.add_argument("--lambda-ce", type=float, default=0.5)
-    ap.add_argument("--lambda-hid", type=float, default=0.25)
+    ap.add_argument("--kl-far-weight", type=float, default=0.35, help="Relative KL-to-stock weight for pos >= 1024")
+    ap.add_argument("--far-bias-min", type=float, default=-4.0, help="Lower clamp for scalar lsa_far_bias (prevents gate closing)")
+    ap.add_argument("--far-bias-max", type=float, default=0.5, help="Upper clamp for scalar lsa_far_bias")
+    ap.add_argument("--lambda-ce", type=float, default=0.05)
+    ap.add_argument("--ce-ramp-steps", type=int, default=50)
+    ap.add_argument("--lambda-hid", type=float, default=0.30)
+    ap.add_argument("--max-train-kl", type=float, default=0.025)
+    ap.add_argument("--max-best-val-kl", type=float, default=0.0055)
+    ap.add_argument("--ce-select-weight", type=float, default=1.0)
+    ap.add_argument("--max-wall-sec", type=float, default=22200.0)
+    ap.add_argument("--min-swa4k-mass", type=float, default=0.02)
+    ap.add_argument("--min-lsa-mass", type=float, default=0.01)
     ap.add_argument("--kl-len", type=int, default=4096)
-    ap.add_argument("--ce-len", type=int, default=8192)
-    ap.add_argument("--cache-teacher-seqs", type=int, default=64)
+    ap.add_argument("--ce-len", type=int, default=16384)
+    ap.add_argument("--cache-teacher-seqs", type=int, default=32)
     ap.add_argument("--q-blk", type=int, default=512)
-    ap.add_argument("--chunk-experts", type=int, default=16)
+    ap.add_argument("--chunk-experts", type=int, default=32)
     ap.add_argument("--mid-slot", type=int, default=2)
     ap.add_argument("--lsa-slot", type=int, default=4)
-    ap.add_argument("--mid-bias-init", type=str, default="tail", choices=["tail", "zero"])
+    ap.add_argument("--mid-bias-init", type=str, default="zero", choices=["tail", "zero"])
     ap.add_argument("--mid-bias-scale", type=float, default=1.0)
+    ap.add_argument("--mid-far-bias-init", type=float, default=-4.0)
     ap.add_argument("--lsa-far-bias-init", type=float, default=-4.0)
-    ap.add_argument("--seed", type=int, default=20261124)
+    ap.add_argument("--seed", type=int, default=20261125)
     return ap.parse_args()
 
 

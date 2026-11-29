@@ -20,6 +20,7 @@
 #include "ggml-ai4.h"
 #include "ggml-ai4-decode.h"
 #include "ai4-avx2.h"
+#include "ggml-ai8h.h"
 #include "tiled/tiled.h"
 #include "exl3.h"
 
@@ -453,6 +454,18 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
     [GGML_TYPE_AIT4_U] = {
         .from_float               = NULL,
         .vec_dot                  = NULL, // whole-operation unit reference path
+        .vec_dot_type             = GGML_TYPE_F32,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_AI8H] = {
+        .from_float               = NULL,
+        .vec_dot                  = NULL, // whole-operation unit reference path
+        .vec_dot_type             = GGML_TYPE_F32,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_AI65NL] = {
+        .from_float               = NULL,
+        .vec_dot                  = NULL, // whole-operation slab reference path
         .vec_dot_type             = GGML_TYPE_F32,
         .nrows                    = 1,
     },
@@ -1653,8 +1666,17 @@ static void ggml_compute_forward_mul_mat_exl3(
     }
 }
 
-// AI+ unit types (AITk_U, 16-row unit slabs, ggml-ai4.h): reference path, one slab at a time dequantized to f32 in the
-// original basis (the CUDA backend's reconstruct reference), then f32 dot products. Same scratch as EXL3 (16 x K).
+// AI+ unit types (AITk_U, 16-row unit slabs, ggml-ai4.h) and AI8H (16-row unit slabs, ggml-ai8h.h):
+// reference path, one slab at a time dequantized to f32 in the original basis, then f32 dot products.
+static inline void ggml_slab_dequantize_f32(enum ggml_type type, const void * data, int64_t K, int64_t g, float * wbuf) {
+    if (type == GGML_TYPE_AI8H) {
+        const bool ok = ggml_ai8h_dequantize_slab(data, K, g, wbuf);
+        GGML_ASSERT(ok);
+    } else {
+        ggml_ai4_dequantize_slab(type, data, K, g, wbuf);
+    }
+}
+
 static void ggml_compute_forward_mul_mat_ai4(
         const struct ggml_compute_params * params,
               struct ggml_tensor * dst) {
@@ -1682,7 +1704,7 @@ static void ggml_compute_forward_mul_mat_ai4(
     float * wbuf = (float *) params->wdata + (size_t) ith * 16 * K;
 
     for (int64_t g = ith; g < ng; g += nth) {
-        ggml_ai4_dequantize_slab(src0->type, src0->data, K, g, wbuf); (void) aimul;
+        ggml_slab_dequantize_f32(src0->type, src0->data, K, g, wbuf); (void) aimul;
         for (int64_t i13 = 0; i13 < ne13; ++i13) {
             for (int64_t i12 = 0; i12 < ne12; ++i12) {
                 for (int64_t i11 = 0; i11 < ne11; ++i11) {
@@ -1811,7 +1833,7 @@ static void ggml_compute_forward_mul_mat_id_ai4(
         }
         const uint8_t * w = (const uint8_t *) src0->data + e*nb02;
         for (int64_t g = ith; g < ng; g += nth) {
-            ggml_ai4_dequantize_slab(src0->type, w, K, g, wbuf); (void) aimul;
+            ggml_slab_dequantize_f32(src0->type, w, K, g, wbuf); (void) aimul;
             for (int64_t t = 0; t < n_tok; ++t) {
                 for (int64_t s = 0; s < n_ids; ++s) {
                     if (*(const int32_t *) ((const char *) ids->data + s*ids->nb[0] + t*ids->nb[1]) != e) {
@@ -1853,7 +1875,7 @@ void ggml_compute_forward_mul_mat(
         ggml_compute_forward_mul_mat_exl3(params, dst);
         return;
     }
-    if (ggml_ai4_rate(src0->type) != 0) {
+    if (ggml_ai4_rate(src0->type) != 0 || src0->type == GGML_TYPE_AI8H || src0->type == GGML_TYPE_AI65NL) {
         ggml_compute_forward_mul_mat_ai4(params, dst);
         return;
     }
@@ -2597,7 +2619,7 @@ collect_cache:
 static void ggml_compute_forward_mul_mat_id(
         const struct ggml_compute_params * params,
               struct ggml_tensor * dst) {
-    if (ggml_ai4_rate(dst->src[0]->type) != 0) {
+    if (ggml_ai4_rate(dst->src[0]->type) != 0 || dst->src[0]->type == GGML_TYPE_AI8H || dst->src[0]->type == GGML_TYPE_AI65NL) {
         ggml_compute_forward_mul_mat_id_ai4(params, dst);
         return;
     }
@@ -3832,7 +3854,7 @@ struct ggml_cplan ggml_graph_plan(
                     {
                         const enum ggml_type vec_dot_type = type_traits_cpu[node->src[0]->type].vec_dot_type;
 
-                        if (ggml_ai4_rate(node->src[0]->type) != 0) {
+                        if (ggml_ai4_rate(node->src[0]->type) != 0 || node->src[0]->type == GGML_TYPE_AI8H || node->src[0]->type == GGML_TYPE_AI65NL) {
                             cur = (size_t) n_tasks * 16 * node->src[0]->ne[0] * sizeof(float);
                             if (ggml_cpu_ai4_avx2_use(node)) {   // opt-in GGML_CPU_AI4_AVX2=1: + rotated activations
                                 cur = ggml_cpu_ai4_avx2_work_size(node, n_tasks);
@@ -3861,7 +3883,7 @@ struct ggml_cplan ggml_graph_plan(
                             break;
                         }
                         cur = 0;
-                        if (ggml_ai4_rate(node->src[0]->type) != 0) {
+                        if (ggml_ai4_rate(node->src[0]->type) != 0 || node->src[0]->type == GGML_TYPE_AI8H || node->src[0]->type == GGML_TYPE_AI65NL) {
                             cur = (size_t) n_tasks * 16 * node->src[0]->ne[0] * sizeof(float);
                             if (ggml_cpu_ai4_avx2_use(node)) {   // opt-in GGML_CPU_AI4_AVX2=1: + rotated activations
                                 cur = ggml_cpu_ai4_avx2_work_size(node, n_tasks);
@@ -4091,7 +4113,8 @@ static bool ggml_moe_cache_can_fuse(
         return false;
     }
 
-    if (cgraph->nodes[node_n]->src[0] && ggml_ai4_rate(cgraph->nodes[node_n]->src[0]->type) != 0) {
+    if (cgraph->nodes[node_n]->src[0] &&
+            (ggml_ai4_rate(cgraph->nodes[node_n]->src[0]->type) != 0 || cgraph->nodes[node_n]->src[0]->type == GGML_TYPE_AI8H || cgraph->nodes[node_n]->src[0]->type == GGML_TYPE_AI65NL)) {
         return false;
     }
 

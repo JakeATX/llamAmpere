@@ -11224,19 +11224,19 @@ static void add_mmq_prefill_cases(std::vector<std::unique_ptr<test_case>> & case
 }
 
 static bool is_ai4_family(ggml_type t) {
-    return ggml_ai4_rate(t) != 0;
+    return ggml_ai4_rate(t) != 0 || t == GGML_TYPE_AI65NL;
 }
 
 static void init_tensor_ai4_random(ggml_tensor * t, const std::vector<bool> * used = nullptr) {
-    const int v2 = ggml_ai4v2_chunks(t->type);   // row-scale block = 16 rows x 640 K (5 chunks) or 512 K (4 chunks): [d[16]][chunks x 16k-byte tiles]; 0 = unit layout
+    const int v2 = (t->type == GGML_TYPE_AI65NL) ? 0 : ggml_ai4v2_chunks(t->type);   // row-scale block = 16 rows x 640 K (5 chunks) or 512 K (4 chunks): [d[16]][chunks x 16k-byte tiles]; 0 = unit layout
     GGML_ASSERT(is_ai4_family(t->type) && ggml_is_contiguous(t) && t->ne[0] % (v2 ? 128*v2 : 128) == 0 && t->ne[1] % 16 == 0);
     std::random_device rd;
     const char * seed_env = getenv("GGML_TEST_SEED");
     std::mt19937 rng(seed_env ? (unsigned) strtoul(seed_env, nullptr, 10) : rd());
     std::uniform_real_distribution<float> ud(0.002f, 0.02f);
     std::vector<uint8_t> buf(ggml_nbytes(t));
-    // one unit = 16 rows x 128 K: [fp16 row scales d[16]][16k-byte trellis tiles]
-    const size_t bb  = (size_t) (32 + (v2 ? v2 : 1)*256*ggml_ai4_rate(t->type));
+    // one unit = 16 rows x 128 K: [fp16 row scales d[16] or ai65nl ds[16]][packed payload]
+    const size_t bb  = (t->type == GGML_TYPE_AI65NL) ? (size_t) 1728 : (size_t) (32 + (v2 ? v2 : 1)*256*ggml_ai4_rate(t->type));
     const size_t nsc = 16;
     const size_t nblk = buf.size() / bb;
     for (size_t b = 0; b < nblk; ++b) {
@@ -11245,13 +11245,24 @@ static void init_tensor_ai4_random(ggml_tensor * t, const std::vector<bool> * us
             memset(blk, 0xFF, bb);
             continue;
         }
-        ggml_fp16_t * d = (ggml_fp16_t *) blk;
-        for (size_t i = 0; i < nsc; ++i) {
-            d[i] = ggml_fp32_to_fp16(ud(rng));
-        }
-        uint32_t * w = (uint32_t *) (blk + 2 * nsc);
-        for (size_t i = 0; i < (bb - 2 * nsc) / 4; ++i) {
-            w[i] = (uint32_t) rng();
+        if (t->type == GGML_TYPE_AI65NL) {
+            uint32_t * ds = (uint32_t *) blk;
+            for (size_t i = 0; i < nsc; ++i) {
+                ds[i] = (uint32_t) ggml_fp32_to_fp16(ud(rng)) | (((uint32_t) rng() & 0xFFFFu) << 16);
+            }
+            uint32_t * w = (uint32_t *) (blk + 4 * nsc);
+            for (size_t i = 0; i < (bb - 4 * nsc) / 4; ++i) {
+                w[i] = (uint32_t) rng();
+            }
+        } else {
+            ggml_fp16_t * d = (ggml_fp16_t *) blk;
+            for (size_t i = 0; i < nsc; ++i) {
+                d[i] = ggml_fp32_to_fp16(ud(rng));
+            }
+            uint32_t * w = (uint32_t *) (blk + 2 * nsc);
+            for (size_t i = 0; i < (bb - 2 * nsc) / 4; ++i) {
+                w[i] = (uint32_t) rng();
+            }
         }
     }
     ggml_backend_tensor_set(t, buf.data(), 0, buf.size());
@@ -25943,6 +25954,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         for (int64_t n : {1, 9, 512}) {
             test_cases.emplace_back(new test_mul_mat_ai4(48, n, 1024, type));
         }
+    }
+    // AI65NL (Base-45 Sign-Magnitude Paired Non-Linear INT8, universal K % 128 == 0): decode, batch, MoE, H128 tails.
+    for (int64_t n : {1, 4, 5, 8, 9, 16, 64, 129, 512}) {
+        test_cases.emplace_back(new test_mul_mat_ai4(48,  n, 1024, GGML_TYPE_AI65NL));
+        test_cases.emplace_back(new test_mul_mat_ai4(640, n, 1152, GGML_TYPE_AI65NL));
+        test_cases.emplace_back(new test_mul_mat_ai4(640, n, 2560, GGML_TYPE_AI65NL));
+    }
+    for (int n : {1, 5, 8, 9, 32, 129}) {
+        for (bool dup : {false, true}) {
+            test_cases.emplace_back(new test_mul_mat_id_ai4(GGML_TYPE_AI65NL, 16, 4, true,  64, n, 1152, dup));
+            test_cases.emplace_back(new test_mul_mat_id_ai4(GGML_TYPE_AI65NL, 16, 4, false, 64, n, 2560, dup));
+        }
+        test_cases.emplace_back(new test_mul_mat_id_ai4(GGML_TYPE_AI65NL, 8, 4, false, 32, n, 1152, true, true, 1));
     }
     for (ggml_type type : {GGML_TYPE_AIT4_U, GGML_TYPE_AIT5_U}) {
         test_cases.emplace_back(new test_mul_mat_ai4(48, 5, 384, type));

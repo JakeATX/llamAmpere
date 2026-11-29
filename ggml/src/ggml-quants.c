@@ -6,9 +6,12 @@
 #include "ggml-cpu/ggml-cpu-impl.h"
 #include "ggml-cpu.h"
 #include "ggml-ai4.h"
+#include "ggml-ai65nl.h"
 #include "ggml-aif25.h"
 #include "ggml-aif175.h"
 #include "ggml-ai4-decode.h"
+#include "ggml-ai8h.h"
+#include "ggml-ai8h-impl.h"
 #include "ggml-ait.h"
 
 #include <math.h>
@@ -2478,6 +2481,21 @@ size_t quantize_ptq1_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst
         qrow += row_size;
     }
     return nrow * row_size;
+}
+
+size_t quantize_ai8h(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    (void) quant_weights;
+    GGML_ASSERT(nrow >= 0 && (nrow % AI8H_SLAB_ROWS) == 0);
+    GGML_ASSERT(n_per_row > 0 && (n_per_row % AI8H_SPAN) == 0);
+    const size_t slab_bytes = ai8h_slab_nbytes(n_per_row);
+    const int64_t ng = nrow / AI8H_SLAB_ROWS;
+    char * qslab = (char *) dst;
+    for (int64_t g = 0; g < ng; ++g) {
+        const bool ok = ai8h_quantize_slab_f32(src + (size_t) g * AI8H_SLAB_ROWS * (size_t) n_per_row, n_per_row, qslab);
+        GGML_ASSERT(ok);
+        qslab += slab_bytes;
+    }
+    return (size_t) ng * slab_bytes;
 }
 
 size_t quantize_q4_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
@@ -6057,6 +6075,13 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
                     }
                 }
             } break;
+        case GGML_TYPE_AI8H:
+            {
+                if (!ai8h_validate_data(data, nbytes)) {
+                    fprintf(stderr, "%s: invalid AI8H slab data (nbytes=%zu)\n", __func__, nbytes);
+                    return false;
+                }
+            } break;
         case GGML_TYPE_TQ3_1S:
         case GGML_TYPE_TQ4_1S:
         case GGML_TYPE_TURBO3_0:
@@ -6079,6 +6104,7 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
         case GGML_TYPE_AIT3:
         case GGML_TYPE_AIT4:
         case GGML_TYPE_AIT2P:
+        case GGML_TYPE_AI65NL:
             // WHT-rotated / TurboQuant types: no scalar-domain validation.
             break;
         default:
@@ -6106,11 +6132,75 @@ static inline float ggml_exl3_mul1_decode(uint32_t code) {
 }
 
 // ---- AI+ host slab decoder (ggml-ai4-decode.h) ----
+size_t ggml_ai8h_slab_nbytes(int64_t K) {
+    return ai8h_slab_nbytes(K);
+}
+
+bool ggml_ai8h_quantize_slab(const float * x, int64_t K, void * dst_slab, size_t nbytes) {
+    const size_t sb = ai8h_slab_nbytes(K);
+    if (sb == 0 || nbytes != sb) {
+        return false;
+    }
+    return ai8h_quantize_slab_f32(x, K, dst_slab);
+}
+
+bool ggml_ai8h_dequantize_slab(const void * data, int64_t K, int64_t g, float * y) {
+    const size_t sb = ai8h_slab_nbytes(K);
+    if (sb == 0 || data == NULL || y == NULL || g < 0) {
+        return false;
+    }
+    if ((uint64_t) g > (SIZE_MAX - sb) / sb || (uint64_t) K > SIZE_MAX / (16 * sizeof(float))) {
+        return false;
+    }
+    const uint8_t * slab = (const uint8_t *) data + (size_t) g * sb;
+    if (!ai8h_validate_data(slab, sb)) {
+        return false;
+    }
+    return ai8h_dequantize_slab_f32(slab, K, y);
+}
+
+bool ggml_ai8h_dequantize_slab_rotated(const void * data, int64_t K, int64_t g, float * y_rot) {
+    const size_t sb = ai8h_slab_nbytes(K);
+    if (sb == 0 || data == NULL || y_rot == NULL || g < 0) {
+        return false;
+    }
+    if ((uint64_t) g > (SIZE_MAX - sb) / sb || (uint64_t) K > SIZE_MAX / (16 * sizeof(float))) {
+        return false;
+    }
+    const uint8_t * slab = (const uint8_t *) data + (size_t) g * sb;
+    if (!ai8h_validate_data(slab, sb)) {
+        return false;
+    }
+    return ai8h_dequantize_slab_rotated(slab, K, y_rot);
+}
+
+bool ggml_ai8h_vec_dot_slab_rot(const void * data, int64_t K, int64_t g, const float * x_rot, float * y16) {
+    const size_t sb = ai8h_slab_nbytes(K);
+    if (sb == 0 || data == NULL || x_rot == NULL || y16 == NULL || g < 0) {
+        return false;
+    }
+    const uint8_t * slab = (const uint8_t *) data + (size_t) g * sb;
+    return ai8h_vec_dot_slab_rot(K, slab, x_rot, y16);
+}
+
+bool ggml_ai8h_vec_dot_slab_f32(const void * data, int64_t K, int64_t g, const float * x, float * x_rot_scratch, float * y16) {
+    const size_t sb = ai8h_slab_nbytes(K);
+    if (sb == 0 || data == NULL || x == NULL || x_rot_scratch == NULL || y16 == NULL || g < 0) {
+        return false;
+    }
+    const uint8_t * slab = (const uint8_t *) data + (size_t) g * sb;
+    return ai8h_vec_dot_slab_f32(K, slab, x, x_rot_scratch, y16);
+}
+
 bool ggml_aif175_quantize_slab(const float * x, int64_t K, void * data, size_t nbytes) {
     return aif175_quantize_slab_impl(x, K, data, nbytes, malloc, free);
 }
 
 size_t ggml_ai4_slab_nbytes(enum ggml_type type, int64_t K) {
+    if (type == GGML_TYPE_AI65NL) {
+        return K > 0 && K % AI65NL_SPAN == 0 && (uint64_t) (K / AI65NL_SPAN) <= SIZE_MAX / AI65NL_UNIT_BYTES ?
+            ai65nl_slab_bytes(K) : 0;
+    }
     if (type == GGML_TYPE_AIF175_U2) {
         return K > 0 && K % 512 == 0 && (uint64_t)(K/512) <= SIZE_MAX/AIF175_BLOCK_BYTES ?
             (size_t)(K/512)*AIF175_BLOCK_BYTES : 0;
@@ -6142,6 +6232,13 @@ bool ggml_ai4_dequantize_slab(enum ggml_type type, const void * data, int64_t K,
     const size_t sb = ggml_ai4_slab_nbytes(type, K);
     if (sb == 0 || data == NULL || y == NULL || g < 0) {
         return false;
+    }
+    if (type == GGML_TYPE_AI65NL) {
+        if ((uint64_t) g > (SIZE_MAX - sb) / sb || (uint64_t) K > SIZE_MAX / (AI65NL_SLAB_ROWS * sizeof(float))) {
+            return false;
+        }
+        ai65nl_dequantize_slab((const uint8_t *) data + (size_t) g * sb, y, K);
+        return true;
     }
     if (type == GGML_TYPE_AIF175_U2 || type == GGML_TYPE_AIF25_U2 || type == GGML_TYPE_AIF25_U2_512) {
         if ((uint64_t)g > (SIZE_MAX - sb)/sb || (uint64_t)K > SIZE_MAX/(16*sizeof(float))) {
@@ -6180,6 +6277,63 @@ bool ggml_ai4_dequantize_slab(enum ggml_type type, const void * data, int64_t K,
     }
     aik_dequantize_slab_c(ggml_ai4_rate(type), ggml_ai4_trellis_mul(type), (const uint8_t *) data + (size_t) g * sb, y, K);
     return true;
+}
+
+bool ggml_ai65nl_quantize_slab(const float * x, int64_t K, void * data, size_t nbytes) {
+    const size_t sb = ai65nl_slab_bytes(K);
+    if (sb == 0 || nbytes != sb) {
+        return false;
+    }
+    return ai65nl_quantize_slab(x, K, data);
+}
+
+bool ggml_ai65nl_quantize_tensor(const float * x, int64_t M, int64_t K, void * data, size_t nbytes) {
+    const size_t sb = ai65nl_slab_bytes(K);
+    if (!x || !data || M <= 0 || M % AI65NL_SLAB_ROWS != 0 || sb == 0) {
+        return false;
+    }
+    const int64_t n_slabs = M / AI65NL_SLAB_ROWS;
+    if ((uint64_t) n_slabs > SIZE_MAX / sb || nbytes != (size_t) n_slabs * sb) {
+        return false;
+    }
+    uint8_t * dst = (uint8_t *) data;
+    for (int64_t g = 0; g < n_slabs; ++g) {
+        if (!ai65nl_quantize_slab(x + g * AI65NL_SLAB_ROWS * K, K, dst + (size_t) g * sb)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool ggml_ai65nl_dequantize_slab_rot(const void * data, int64_t K, int64_t g, float * y_rot) {
+    const size_t sb = ai65nl_slab_bytes(K);
+    if (sb == 0 || !data || !y_rot || g < 0) {
+        return false;
+    }
+    ai65nl_dequantize_slab_rotated((const uint8_t *) data + (size_t) g * sb, y_rot, K);
+    return true;
+}
+
+bool ggml_ai65nl_vec_dot_slab(const void * slab, int64_t K, const float * x_orig, float * y16) {
+    return ai65nl_vec_dot_slab(slab, K, x_orig, y16);
+}
+
+void ggml_ai65nl_rotate_f32(const float * x, float * y, int64_t K) {
+    if (x && y && K > 0 && K % AI65NL_SPAN == 0) {
+        ai65nl_rotate_row(x, y, K);
+    }
+}
+
+void ggml_ai65nl_unrotate_f32(const float * x, float * y, int64_t K) {
+    if (x && y && K > 0 && K % AI65NL_SPAN == 0) {
+        if (y != x) {
+            memcpy(y, x, (size_t) K * sizeof(float));
+        }
+        const int rb = ai4u_rot_size(K);
+        for (int64_t b = 0; b < K; b += rb) {
+            ai4_unrotate_n(y + b, rb);
+        }
+    }
 }
 
 void ggml_exl3_dequantize_row_group(const void * GGML_RESTRICT data, int64_t K, int64_t N, int bits, int64_t g, float * GGML_RESTRICT y) {

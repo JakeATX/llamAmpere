@@ -61,7 +61,7 @@ inline bool llama_draft_vocab_full_head(const ggml_tensor * head) {
     }
     const char * env = std::getenv("LLAMA_DRAFT_VOCAB_FULL_HEAD");
     return env && std::atoi(env) == 1 && head &&
-        (ggml_ai4_rate(head->type) != 0 || ggml_ait_rate(head->type) != 0);
+        (ggml_ai4_rate(head->type) != 0 || ggml_ait_rate(head->type) != 0 || head->type == GGML_TYPE_AI65NL);
 }
 
 inline ggml_tensor * llama_draft_vocab_gather_logits(
@@ -99,7 +99,7 @@ inline bool llama_draft_compact_build(
     if (bits != 0 && (src.svh == nullptr || src.had == nullptr || K % 16 != 0 || N % 128 != 0)) {
         return false;
     }
-    const bool is_ai = ggml_ai4_rate(src.type) != 0 || ggml_ait_rate(src.type) != 0; // AIT: same slab decoder
+    const bool is_ai = ggml_ai4_rate(src.type) != 0 || ggml_ait_rate(src.type) != 0 || src.type == GGML_TYPE_AI65NL; // AIT: same slab decoder
     if (is_ai && (N % 16 != 0 || ggml_ai4_slab_nbytes(src.type, K) == 0)) {
         return false;
     }
