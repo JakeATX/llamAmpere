@@ -701,6 +701,22 @@ static __global__ void i8qk_k_codebook(const char * __restrict__ K, const int64_
 }
 
 // A negative row stride tags packed words; positive strides retain the f16 reader.
+// Unbounded pair reader for the #210 PP kernel (fattn-i8qk-pp.cuh; its tiles never straddle n_kv). The cand8 form,
+// plus a scalar fallback for a 2-byte-aligned f16 row (the i8x review relaxed the mask alignment to sizeof(half)):
+// same values either way (cand9 build fix after 5d817da9d removed it).
+static __device__ __forceinline__ float2 i8qk_mask_pair(const half * mask, const int64_t stride, const int q, const int k) {
+    if (stride < 0) {
+        const uint32_t * row = (const uint32_t *) mask + int64_t(q)*(-stride);
+        const uint32_t bits = row[k >> 5] >> (k & 31);
+        return make_float2((bits & 1u) ? 0.0f : -INFINITY, (bits & 2u) ? 0.0f : -INFINITY);
+    }
+    const half * p = mask + int64_t(q)*stride + k;
+    if (((uintptr_t) p & 3) == 0) {
+        return __half22float2(*(const half2 *) p);
+    }
+    return make_float2(__half2float(p[0]), __half2float(p[1]));
+}
+
 static __device__ __forceinline__ float2 i8qk_mask_pair_safe(const half * mask, const int64_t stride, const int q, const int k,
                                                              const int n_kv) {
     if (stride < 0) {
