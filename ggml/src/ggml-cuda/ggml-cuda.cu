@@ -18212,7 +18212,9 @@ struct ggml_cuda_shexp_side_run {
 
 // graph_compute: the chains in their final (moved) place, for batches the side stream applies to
 static void ggml_cuda_shexp_side_plan(const ggml_cgraph * g, std::vector<ggml_cuda_shexp_side_run> & runs,
-                                      const bool gdn_side = false) {
+                                      const bool gdn_side = false, const bool scratch_borrowed = false) {
+    // a borrowed pool scratch (W-FN-4W) is small: keep side runs to 16 rows so the side stream does not grow it
+    const int64_t max_rows = scratch_borrowed ? 16 : ggml_cuda_shexp_side_max_rows();
     runs.clear();
     bool any = false;
     for (int d = 0; d < g->n_nodes && !any; ++d) {
@@ -18230,7 +18232,7 @@ static void ggml_cuda_shexp_side_plan(const ggml_cgraph * g, std::vector<ggml_cu
             continue;
         }
         ggml_cuda_shexp_chain c;
-        if (D->ne[1] > ggml_cuda_shexp_side_max_rows() || !ggml_cuda_shexp_chain_find(g, d, idx, n_use, c) ||
+        if (D->ne[1] > max_rows || !ggml_cuda_shexp_chain_find(g, d, idx, n_use, c) ||
                 c.nodes.back() - c.nodes.front() + 1 != (int) c.nodes.size() || c.insert_at != c.nodes.front() ||
                 (!runs.empty() && runs.back().first_use >= c.nodes.front())) {
             continue;
@@ -18622,7 +18624,7 @@ static bool ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             std::vector<ggml_cuda_shexp_side_run> shexp_runs;
             if (gdn_side_on && !should_launch_concurrent_events &&
                     stream_ctx.concurrent_events.empty() && cuda_ctx->curr_stream_no == 0) {
-                ggml_cuda_shexp_side_plan(cgraph, shexp_runs, true);
+                ggml_cuda_shexp_side_plan(cgraph, shexp_runs, true, cuda_ctx->scratch_borrowed);
             }
 
             // [INKDENSE Q8P] planar MUL_MATs read as GGML_OP_NONE for every plan and fusion below (none of them knows the
@@ -18667,7 +18669,7 @@ static bool ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             // [VSHX] shared-expert chains that run on the side stream (ggml_cuda_shexp_side_plan)
             if (!gdn_side_on && ggml_cuda_shexp_side_enabled() && !should_launch_concurrent_events &&
                     stream_ctx.concurrent_events.empty() && cuda_ctx->curr_stream_no == 0) {
-                ggml_cuda_shexp_side_plan(cgraph, shexp_runs, false);
+                ggml_cuda_shexp_side_plan(cgraph, shexp_runs, false, cuda_ctx->scratch_borrowed);
             }
             size_t shexp_next  = 0;
             int    shexp_state = 0;  // 0: main stream, 1: launching a chain on the side stream, 2: waiting to join

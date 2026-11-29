@@ -4460,7 +4460,9 @@ struct test_norm_mrope_fuse : public test_case {
         if (fusion_off != nullptr && atoi(fusion_off) != 0) {
             return true;
         }
-        if (fused_expected() && getenv("GGML_CUDA_DISABLE_GRAPHS") != nullptr) {
+        const char * graphs_off = getenv("GGML_CUDA_DISABLE_GRAPHS");
+        const bool graphs_disabled = graphs_off != nullptr && graphs_off[0] != '\0' && strcmp(graphs_off, "0") != 0;
+        if (fused_expected() && graphs_disabled) {
             const int64_t now = count(backend, "norm_mrope");
             if (last_count >= 0 && now <= last_count) {
                 printf("fusion 'norm_mrope' did not fire on a later evaluation ");
@@ -4468,7 +4470,8 @@ struct test_norm_mrope_fuse : public test_case {
             }
             last_count = now;
         }
-        if (!fused_expected() || !getenv("GGML_TEST_NORM_MROPE_COMPARE")) {
+        const char * compare_env = getenv("GGML_TEST_NORM_MROPE_COMPARE");
+        if (!fused_expected() || compare_env == nullptr || atoi(compare_env) == 0) {
             return ok;
         }
         std::vector<float> actual(ggml_nelements(result)), reference(actual.size());
