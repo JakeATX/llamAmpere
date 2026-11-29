@@ -7085,13 +7085,20 @@ static void ggml_cuda_graph_instantiate(ggml_cuda_graph * graph) {
     CUDA_CHECK(cudaMemGetInfo(&free0, &total));
     ggml_cuda_graph_instantiate_impl(graph);
     CUDA_CHECK(cudaMemGetInfo(&free1, &total));
+    size_t free1_log = free1;
+    int phys_dev = 0;
+    if (cudaGetDevice(&phys_dev) == cudaSuccess) {
+        ggml_cuda_vram_cap_adjust(phys_dev, &free1_log, nullptr);
+    } else {
+        (void) cudaGetLastError();
+    }
     size_t n_nodes = 0;
     CUDA_CHECK(cudaGraphGetNodes(graph->graph, nullptr, &n_nodes));
     const int64_t kib = ((int64_t) free0 - (int64_t) free1) / 1024;
     const int64_t n   = ++n_inst;
     const int64_t sum = total_kib += kib;
     GGML_LOG_INFO("cuda_graph: instantiate %lld: %zu nodes, device memory %+lld KiB (sum over instantiates %lld KiB), free %zu MiB\n",
-        (long long) n, n_nodes, (long long) kib, (long long) sum, free1 >> 20);
+        (long long) n, n_nodes, (long long) kib, (long long) sum, free1_log >> 20);
 }
 
 static void ggml_cuda_graph_update_executable(ggml_backend_cuda_context * cuda_ctx, uint64_t graph_key) {
@@ -19266,6 +19273,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
                 use_cuda_graph = true;
                 cuda_graph_update_required = false;
             } else if (ggml_cuda_graph_check_compability(cgraph)) {
+                const uint64_t prev_moe_gen = graph->moe_cache_generation;
                 const bool properties_changed = ggml_cuda_graph_update_required(cuda_ctx, cgraph);
 
                 if (!graph->warmup_complete) {
@@ -19316,9 +19324,15 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
                         const char * e = getenv("GGML_CUDA_GRAPH_FAST_RECAPTURE_MIN_FREE_MIB");
                         return (size_t) (e ? std::max(0, atoi(e)) : 256) << 20;
                     }();
+                    // KV-stream resident caches populate loaded[] on the first call of a new page or reshape
+                    // (fattn.cu), and MoE cache generation changes reset hf_order (moe-cache.cu); both need the
+                    // eager call before capture so one-time uploads or fallback copy orders are not baked in.
+                    const bool moe_cache_changed = graph->moe_cache_generation != prev_moe_gen;
+                    const bool kv_stream_active  = g_kv_stream_runtime_count.load(std::memory_order_acquire) != 0;
                     bool headroom = false;
-                    if (properties_changed && fast_recapture && graph->instance != nullptr && !graph->recaptured_last) {
-                        size_t free_b = 0, total_b = 0;
+                    size_t free_b = 0, total_b = 0;
+                    if (properties_changed && fast_recapture && !moe_cache_changed && !kv_stream_active &&
+                            graph->instance != nullptr && !graph->recaptured_last) {
                         const cudaError_t err = ggml_cuda_mem_get_info_capped(&free_b, &total_b);
                         if (err != cudaSuccess) {
                             (void) cudaGetLastError();  // only this query's error
@@ -19329,7 +19343,29 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
                         graph->recaptured_last = true;
                         use_cuda_graph = true;
                         cuda_graph_update_required = true;
+                        GGML_LOG_DEBUG("%s: CUDA graph fast recapture\n", __func__);
+                        if (ggml_cuda_graph_log_on()) {
+                            static std::atomic<int64_t> n_fast{0};
+                            const int64_t n = ++n_fast;
+                            if (n <= 64 || n % 64 == 0) {
+                                GGML_LOG_INFO("cuda_graph: fast_recapture %lld key %016llx free %zu MiB\n",
+                                    (long long) n, (unsigned long long) graph_key, free_b >> 20);
+                            }
+                        }
                     } else if (properties_changed) {
+                        if (fast_recapture && graph->instance != nullptr && !graph->recaptured_last && ggml_cuda_graph_log_on()) {
+                            static std::atomic<int64_t> n_skip{0};
+                            const int64_t n = ++n_skip;
+                            if (n <= 64 || n % 64 == 0) {
+                                if (kv_stream_active || moe_cache_changed) {
+                                    GGML_LOG_INFO("cuda_graph: fast_recapture_skip %lld key %016llx reason %s\n",
+                                        (long long) n, (unsigned long long) graph_key, kv_stream_active ? "kv_stream" : "moe_cache");
+                                } else {
+                                    GGML_LOG_INFO("cuda_graph: fast_recapture_skip %lld key %016llx reason headroom free %zu MiB min %zu MiB\n",
+                                        (long long) n, (unsigned long long) graph_key, free_b >> 20, fast_recapture_min_free >> 20);
+                                }
+                            }
+                        }
                         // Properties changed - reset warmup, execute directly until stable again
                         graph->warmup_complete = false;
                         graph->stable_calls    = 0;
