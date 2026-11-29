@@ -12,6 +12,7 @@
 // --qwen4exp-indexer-layout[-cuda]-only compares compact and full indexer storage with identical target inputs.
 // --qwen4exp-full-head[-cuda]-only checks batched full-head proposals and exact sequential suffix repair.
 // --tail-chunks checks ragged prefill and restoration; add --device CUDA0 to run that matrix on CUDA.
+// --empty-seq-restore-only checks empty single-sequence restores on CPU; add --device CUDA0 to run the SJ-KVaRN 4/4 case on CUDA.
 
 #include "common.h"
 #include "log.h"
@@ -3662,6 +3663,59 @@ static void empty_restore_flag(bool on) {
 #endif
 }
 
+// SJ-KVaRN 4/4 hybrid (Qwen35): an empty single-sequence state over a live sequence; device != nullptr runs it on that GPU.
+static void run_empty_seq_restore_sj(ggml_backend_dev_t device) {
+    llama_model_ptr sj_model(make_model(false, {}, LLM_ARCH_QWEN35, device));
+    auto cp = llama_context_default_params();
+    cp.n_ctx = 512 * 3;
+    cp.n_batch = cp.n_ubatch = 8;
+    cp.n_seq_max = 3;
+    cp.n_threads = cp.n_threads_batch = 2;
+    cp.offload_kqv = device != nullptr;
+    cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    cp.kv_unified = false;
+    cp.type_k = cp.type_v = GGML_TYPE_F16;
+    cp.sj_kvarn_bits_k = cp.sj_kvarn_bits_v = 4;
+    cp.sj_kvarn_body_type = GGML_TYPE_F32;
+    cp.sj_kvarn_staging_type = GGML_TYPE_TQ6_0;
+    cp.sj_kvarn_sink_type = GGML_TYPE_F16;
+    cp.sj_kvarn_sink = 128;
+    cp.sj_kvarn_tail = 128;
+    cp.sj_kvarn_tail_max = 256;
+    llama_context_ptr ctx(llama_init_from_model(sj_model.get(), cp));
+    require(ctx != nullptr, "create SJ-KVaRN empty restore context");
+    auto * hyb = dynamic_cast<llama_memory_hybrid *>(llama_get_memory(ctx.get()));
+    require(hyb != nullptr && hyb->get_mem_attn()->is_sj_kvarn(), "hybrid SJ-KVaRN memory");
+    auto snapshot = [&](llama_seq_id seq) {
+        std::vector<uint8_t> bytes(llama_state_seq_get_size(ctx.get(), seq));
+        require(!bytes.empty() && llama_state_seq_get_data(ctx.get(), bytes.data(), bytes.size(), seq) == bytes.size(), "save SJ-KVaRN empty restore fixture");
+        return bytes;
+    };
+    const auto empty = snapshot(0);
+    for (llama_seq_id seq : { 0, 2 }) {
+        common_batch batch(ctx.get());
+        for (llama_pos pos = 0; pos < 3; ++pos) { batch.add(token_at(pos + seq), pos, seq, true); }
+        require(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0, "populate SJ-KVaRN restore sequence");
+    }
+    const auto populated = snapshot(0);
+    const auto other = snapshot(2);
+    empty_restore_flag(false);
+    require(llama_state_seq_set_data(ctx.get(), empty.data(), empty.size(), 0) == empty.size(), "SJ-KVaRN load empty sequence, flag off");
+    require(hyb->get_mem_attn()->seq_pos_max(0) == 2 && snapshot(2) == other, "SJ-KVaRN flag off: empty restore leaves attn KV as it was");
+    require(llama_state_seq_set_data(ctx.get(), populated.data(), populated.size(), 0) == populated.size(), "SJ-KVaRN restore populated sequence");
+    empty_restore_flag(true);
+    require(llama_state_seq_set_data(ctx.get(), empty.data(), empty.size(), 0) == empty.size(), "SJ-KVaRN load empty sequence over live destination");
+    require(hyb->get_mem_attn()->seq_pos_min(0) == -1 && hyb->get_mem_attn()->seq_pos_max(0) == -1 &&
+            llama_memory_seq_pos_max(llama_get_memory(ctx.get()), 0) == -1, "SJ-KVaRN empty restore removes destination KV");
+    require(snapshot(0) == empty && snapshot(2) == other, "SJ-KVaRN empty restore preserves other sequence bytes");
+    common_batch fresh(ctx.get());
+    fresh.add(token_at(0), 0, 0, true);
+    require(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, fresh.get()) == 0, "SJ-KVaRN decode from pos 0 after empty restore");
+    require(llama_state_seq_set_data(ctx.get(), populated.data(), populated.size(), 0) == populated.size(), "SJ-KVaRN restore populated sequence, flag on");
+    require(snapshot(0) == populated && snapshot(2) == other, "SJ-KVaRN populated restore preserves other sequence");
+    empty_restore_flag(false);
+}
+
 static void run_empty_seq_restore() {
     llama_model_ptr model(make_model(false, {}, LLM_ARCH_LLAMA));
     size_t cases = 0;
@@ -3709,8 +3763,10 @@ static void run_empty_seq_restore() {
             }
         }
     }
-    require(cases == 8, "all empty restore cases ran");
-    printf("EMPTY_SEQ_RESTORE CPU cases=8/8 f16 q8_0 unified split flag_off_keep empty_clear populated_restore other_sequence_bytes PASS\n");
+    run_empty_seq_restore_sj(nullptr);
+    ++cases;
+    require(cases == 9, "all empty restore cases ran");
+    printf("EMPTY_SEQ_RESTORE CPU cases=9/9 f16 q8_0 sjkvarn4 unified split flag_off_keep empty_clear populated_restore other_sequence_bytes PASS\n");
 }
 
 static void run_memoryless_state(llama_model * model, const char * path) {
@@ -3965,6 +4021,15 @@ int main(int argc, char ** argv) {
         }
         if (argc == 2 && std::strcmp(argv[1], "--empty-seq-restore-only") == 0) {
             run_empty_seq_restore();
+            llama_backend_free();
+            return 0;
+        }
+        if (argc == 4 && std::strcmp(argv[1], "--empty-seq-restore-only") == 0 && std::strcmp(argv[2], "--device") == 0) {
+            ggml_backend_load_all();
+            ggml_backend_dev_t device = ggml_backend_dev_by_name(argv[3]);
+            require(device != nullptr && ggml_backend_dev_type(device) == GGML_BACKEND_DEVICE_TYPE_GPU, "requested GPU device exists");
+            run_empty_seq_restore_sj(device);
+            printf("EMPTY_SEQ_RESTORE %s sjkvarn4 flag_off_keep empty_clear decode_pos0 other_sequence_bytes PASS\n", argv[3]);
             llama_backend_free();
             return 0;
         }
