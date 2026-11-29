@@ -1549,7 +1549,10 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
                 "not enough device memory for these settings, even with every layer in system memory (see the fit message above)");
         }
         if (!params.card_preset.empty() && (fit_status != COMMON_PARAMS_FIT_STATUS_SUCCESS || !fit_margins_verified)) {
-            throw std::runtime_error("card preset fit could not prove the memory margin; adjust -c/-ub or use -fit off");
+            const std::string lsa_missing = common_card_preset_lsa_map_missing();
+            throw std::runtime_error("card preset fit could not prove the memory margin; adjust -c/-ub or use -fit off" +
+                (lsa_missing.empty() ? std::string() : "; LSA map " + lsa_missing + " is missing, so LSA is off and the "
+                 "preset context needs the full-attention KV: put it beside the model (it ships with the release)"));
         }
         if (fit_status != COMMON_PARAMS_FIT_STATUS_SUCCESS) {
             COM_ERR("%s", "fit could not prove a viable placement; restoring the pre-fit parameters\n");
@@ -1627,6 +1630,13 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
         LOG_INF("card preset %s v%s [%s]; applied defaults:%s; effective -c %d -np %d -b %d -ub %d; profile env:%s\n",
                 card.name.c_str(), card.version.c_str(), card.status.c_str(), params.card_preset_flags.c_str(),
                 params.n_ctx, params.n_parallel, params.n_batch, params.n_ubatch, preset_env.c_str());
+        // FIT8: a preset LSA map not beside the model turns LSA off; say so here, not only as a later fit failure
+        const std::string lsa_missing = common_card_preset_lsa_map_missing();
+        if (!lsa_missing.empty()) {
+            LOG_WRN("card preset %s: LSA map %s is missing; LSA stays off and -c %d needs the full-attention KV "
+                    "(the preset fit may fail); put it beside the model, or set LLAMA_LSA_MAP= (empty) with a smaller -c\n",
+                    card.name.c_str(), lsa_missing.c_str(), params.n_ctx);
+        }
     }
     // fork DEFPATH: the arch table's env values (LLAMA_LEAN_PROMPT per card class, ...) before anything reads them
     common_arch_defaults_apply(params);

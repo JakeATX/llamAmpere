@@ -27,6 +27,7 @@ struct common_card_preset {
 
 const common_card_preset & common_card_preset_get(const std::string & name, bool headless = false);
 std::string common_card_preset_apply_env(const common_params & params);
+std::string common_card_preset_lsa_map_missing();
 
 struct common_preset_context;
 
