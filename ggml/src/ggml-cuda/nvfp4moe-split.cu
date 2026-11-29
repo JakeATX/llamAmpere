@@ -88,7 +88,7 @@ static __global__ void __launch_bounds__(256, MIN_BLOCKS) k_nvfp4split_dn1(const
             for (int l = 0; l < 8; ++l) {
                 qv[l] = q[l];
             }
-            p[m] = nvfp4moe_hb_dot(c[m], sc[m], qv, __low2float(yb->ds), ue4m3, t0, t1, t2, t3);
+            p[m] = nvfp4moe_hb_dot(c[m], sc[m], qv, __low2float(yb->ds), t0, t1, t2, t3, ue4m3); // CK=false: branchless UE4M3 (cand default)
         } else {
             p[m] = 0.0f;
         }
@@ -184,7 +184,7 @@ static __device__ __forceinline__ void nvfp4split_dn_body(
                 uint4 wc;
                 uint32_t wsc;
                 nvfp4moe_load_hb(row_ptr, hb, wc, wsc);
-                w = nvfp4moe_decode(wc, wsc, ue, t0, t1, t2, t3);
+                w = nvfp4moe_decode(wc, wsc, t0, t1, t2, t3, ue); // CK=false like nvfp4mt_hb above (ue unused)
             }
 #pragma unroll
             for (int m = 0; m < NT; ++m) {
