@@ -119,6 +119,7 @@ static void ggml_cuda_q8p_to_blocks(const ggml_tensor * t) {
 #include "ggml-cuda/ai4-exp-turbo.cuh"
 #include "ggml-cuda/ai65a16.cuh"
 #include "ggml-cuda/ai65-coop128.cuh"
+#include "ggml-cuda/ai65-verify-fast.cuh"
 #include "ggml-cuda/dspark-head.cuh"
 #include "ggml-cuda/unary.cuh"
 #include "ggml-cuda/upscale.cuh"
@@ -1460,6 +1461,8 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     ggml_cuda_ink_ai4_preq_free(this);
     ggml_cuda_ai4_exp_turbo_free(this);
     ggml_cuda_prefill_glue_free(this);
+    ggml_cuda_ai5_sk_free_ctx(this);
+    ggml_cuda_ai65_sk_free_ctx(this);
 
     // [OPT9] which AI+ drop-in fusions ran (graph builds/captures, not replays); only with one of the switches on
     if (ggml_cuda_ai_fuse_act_enabled() || ggml_cuda_ai_fuse_glu_enabled() || ggml_cuda_ai_mmv_group_spec_enabled()) {

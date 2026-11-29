@@ -34,3 +34,5 @@ bool ggml_cuda_ai5_verify_fast_group_try(
 
 extern "C" GGML_BACKEND_API uint64_t ggml_cuda_ai5_verify_fast_fire_count(int which);
 extern "C" GGML_BACKEND_API void     ggml_cuda_ai5_verify_fast_reset_fire_count(void);
+
+void ggml_cuda_ai5_sk_free_ctx(const ggml_backend_cuda_context * ctx);
