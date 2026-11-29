@@ -13,7 +13,7 @@
 #define NVFP4MG_MAX_TOK 32  // = NVFP4MT_SPLIT_MAX_TOK; 256 slots = 8 ballot words
 
 // warp-uniform: e = expert of slot blockIdx.y; returns 0 if an earlier slot routes to e (the CTA exits), else the number
-// n of rows (slots) routed to e. Warp 0 writes their slot indices in ascending order to sl[0..n). The caller syncs
+// n of rows (slots) routed to e (traps if n > T: a token routed twice). Warp 0 writes their slot indices in ascending order to sl[0..n). The caller syncs
 // before reading sl.
 static __device__ __forceinline__ int nvfp4mg_members(const nvfp4moe_params & P, int & e, uint8_t * sl) {
     const int lane = threadIdx.x & 31, ns = P.T*8, s0 = blockIdx.y;
@@ -39,13 +39,21 @@ static __device__ __forceinline__ int nvfp4mg_members(const nvfp4moe_params & P,
         return 0;
     }
     int n = 0;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        n += __popc(m[k]);
+    }
+    if (n > P.T) {
+        __trap();  // a token routed twice to one expert (checked before sl[NVFP4MG_MAX_TOK] is written)
+    }
     const bool w0r = (threadIdx.x >> 5) == 0;
+    int base = 0;
 #pragma unroll
     for (int k = 0; k < 8; ++k) {
         if (w0r && (m[k] >> lane & 1u)) {
-            sl[n + __popc(m[k] & ((1u << lane) - 1u))] = (uint8_t) (32*k + lane);
+            sl[base + __popc(m[k] & ((1u << lane) - 1u))] = (uint8_t) (32*k + lane);
         }
-        n += __popc(m[k]);
+        base += __popc(m[k]);
     }
     return n;
 }
@@ -152,9 +160,6 @@ static __global__ void __launch_bounds__(NW*32) k_nvfp4mg_gu(const nvfp4moe_para
     if (!n) {
         return;  // CTA-uniform, before any barrier
     }
-    if (n > P.T) {
-        __trap();  // a token routed twice to one expert
-    }
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, h = lane >> 4;
     const int fl0 = warp*FPW, fb = blockIdx.x*FC + fl0;
     const char * wg = P.w_gu + e*P.gu_nb2;
@@ -244,9 +249,6 @@ static __global__ void __launch_bounds__(NW*32) k_nvfp4mg_dn(const nvfp4moe_para
     const int n = nvfp4mg_members(P, e, sl);
     if (!n) {
         return;
-    }
-    if (n > P.T) {
-        __trap();
     }
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, rq = lane >> 3;
     const int r0 = (blockIdx.x*NW + warp)*SPW*4;
