@@ -1418,6 +1418,10 @@ void ggml_backend_cuda_context::release_scratch(bool preserve_blas) {
         free_buf(r.ptr, r.dev);
     }
     free_buf(i8qk_flags.ptr, i8qk_flags.dev);
+    for (const auto & r : i8qk_flags_retired) {
+        free_buf(r.ptr, r.dev);
+    }
+    i8qk_flags_retired.clear();
     free_buf(mmq_prefill_cache.ptr, mmq_prefill_cache.dev);
     for (const auto & r : mmq_prefill_cache.retired) {
         free_buf(r.ptr, r.dev);

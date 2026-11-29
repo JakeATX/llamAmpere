@@ -1722,6 +1722,7 @@ struct ggml_backend_cuda_context {
         int n_qtiles = 0;
         int n_ktiles = 0;
     } i8qk_flags;
+    std::vector<retired_buf> i8qk_flags_retired; // outgrown i8qk_flags buffers, freed in release_scratch
     const ggml_cgraph * i8qk_mask_graph = nullptr;
 
     // Two entries: a layer can quantize one activation in both layouts (IQ4_XS swizzled and plain)

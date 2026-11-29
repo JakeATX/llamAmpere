@@ -29,17 +29,11 @@ static bool i8qk_mask_is_read_only(const ggml_cgraph * graph, const ggml_tensor 
     // Internal expanded/view descriptors can live on the stack and reuse pool
     // storage for different masks. Only cache the graph's actual mask tensor.
     bool graph_mask = false;
-    for (int i = 0; i < graph->n_nodes; ++i) {
-        const ggml_tensor * node = graph->nodes[i];
-        graph_mask |= node->op == GGML_OP_FLASH_ATTN_EXT && node->src[3] == mask;
-    }
-    if (!graph_mask) {
-        return false;
-    }
     const uintptr_t begin = (uintptr_t) mask->data;
     const size_t bytes = ggml_nbytes(mask);
     for (int i = 0; i < graph->n_nodes; ++i) {
         const ggml_tensor * node = graph->nodes[i];
+        graph_mask |= node->op == GGML_OP_FLASH_ATTN_EXT && node->src[3] == mask;
         if (node->op == GGML_OP_NONE || node->op == GGML_OP_VIEW || node->op == GGML_OP_RESHAPE ||
                 node->op == GGML_OP_PERMUTE || node->op == GGML_OP_TRANSPOSE || node->data == nullptr) {
             continue;
@@ -49,7 +43,7 @@ static bool i8qk_mask_is_read_only(const ggml_cgraph * graph, const ggml_tensor 
             return false;
         }
     }
-    return true;
+    return graph_mask;
 }
 
 bool ggml_cuda_fattn_i8qk_enabled() {
@@ -1383,11 +1377,8 @@ static void ggml_cuda_flash_attn_ext_i8qk_impl(ggml_backend_cuda_context & ctx, 
     if (kblk < 0 || !kcb) {
         kmean.alloc((size_t) heads*nblk*D);
     }
-    // flag unset: allocate at the same point as before the cache existed (same pool order and footprint)
-    ggml_cuda_pool_alloc<uint8_t> flags(pool);
-    if (!ggml_cuda_fattn_i8qk_flagcache()) {
-        flags.alloc((size_t) mask_ne2*n_qtiles*n_ktiles);
-    }
+    // always allocated (flag on too): warmup and CUDA graph capture keep the same pool high-water mark
+    ggml_cuda_pool_alloc<uint8_t> flags(pool, (size_t) mask_ne2*n_qtiles*n_ktiles);
 
     if (kcb) {
         // codebook-direct int8 K straight from the cache codes (#152): mean pass + one quant pass, no f16 staging
@@ -1470,7 +1461,7 @@ static void ggml_cuda_flash_attn_ext_i8qk_impl(ggml_backend_cuda_context & ctx, 
     // 5. mask classes per (mask plane, query tile, KV tile); more than one mask plane (GGML_CUDA_FA_I8QK_EXT=1) or a
     // partial last KV tile bypasses the FLAGCACHE (its key holds neither)
     const size_t n_flags = (size_t) mask_ne2*n_qtiles*n_ktiles;
-    uint8_t * flags_ptr = nullptr;
+    uint8_t * flags_ptr = flags.ptr;
     if (mask != nullptr) {
         const int64_t mask_stride = mask->type == GGML_TYPE_I32 ? -int64_t(mask->nb[1]/sizeof(uint32_t)) : int64_t(mask->nb[1]/sizeof(half));
         cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
@@ -1480,37 +1471,47 @@ static void ggml_cuda_flash_attn_ext_i8qk_impl(ggml_backend_cuda_context & ctx, 
             CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
         }
         auto & fc = ctx.i8qk_flags;
-        const bool use_cache = enabled && capture == cudaStreamCaptureStatusNone && n_flags <= 32*1024*1024 &&
-                i8qk_mask_is_read_only(ctx.i8qk_mask_graph, mask);
-        const bool hit = use_cache && fc.ptr && fc.epoch == ctx.graph_epoch && fc.mask == mask && fc.data == mask->data &&
-                fc.type == mask->type && fc.stride == mask_stride && fc.n_q == n_q &&
+        const bool can_cache = enabled && capture == cudaStreamCaptureStatusNone && n_flags <= 32*1024*1024;
+        // fc is filled only after the read-only check passed in this graph epoch, so a hit needs no graph scan
+        const bool hit = can_cache && fc.ptr && fc.dev == ctx.device && fc.epoch == ctx.graph_epoch && fc.mask == mask &&
+                fc.data == mask->data && fc.type == mask->type && fc.stride == mask_stride && fc.n_q == n_q &&
                 fc.n_qtiles == n_qtiles && fc.n_ktiles == n_ktiles;
         if (hit) {
             flags_ptr = (uint8_t *) fc.ptr;
+            static bool logged = false;
+            if (!logged) {
+                logged = true;
+                GGML_LOG_INFO("%s: GGML_CUDA_FA_I8QK_FLAGCACHE=1 engaged (n_q=%d n_ktiles=%d)\n", __func__, n_q, n_ktiles);
+            }
         } else {
-            if (use_cache) {
-                if (fc.cap < n_flags) {
-                    if (fc.ptr) {
-                        CUDA_CHECK(cudaFree(fc.ptr));
+            if (can_cache && i8qk_mask_is_read_only(ctx.i8qk_mask_graph, mask)) {
+                if (!(fc.ptr && fc.dev == ctx.device && fc.cap >= n_flags)) {
+                    // grow by doubling; the outgrown buffer is retired (freed in release_scratch): no cudaFree mid-graph
+                    const size_t cap = std::min<size_t>(32*1024*1024, std::max<size_t>(GGML_PAD(n_flags, 4096),
+                                                                                    fc.dev == ctx.device ? 2*fc.cap : 0));
+                    char * next = nullptr;
+                    if (ggml_cuda_device_malloc((void **) &next, cap, ctx.device) == cudaSuccess) {
+                        if (fc.ptr) {
+                            ctx.i8qk_flags_retired.push_back({ fc.ptr, fc.cap, fc.dev });
+                        }
+                        fc = {};
+                        fc.ptr = next; fc.cap = cap; fc.dev = ctx.device;
+                    } else {
+                        (void) cudaGetLastError(); // no room: this call uses the pool buffer
                     }
-                    fc = {};
-                    fc.cap = GGML_PAD(n_flags, 4096);
-                    CUDA_CHECK(cudaMalloc(&fc.ptr, fc.cap));
-                    fc.dev = ctx.device;
                 }
-                fc.epoch = ctx.graph_epoch;
-                fc.mask = mask; fc.data = mask->data; fc.type = mask->type; fc.stride = mask_stride;
-                fc.n_q = n_q; fc.n_qtiles = n_qtiles; fc.n_ktiles = n_ktiles;
-                flags_ptr = (uint8_t *) fc.ptr;
-            } else {
-                flags_ptr = flags.ptr ? flags.ptr : flags.alloc(n_flags);
+                if (fc.ptr && fc.dev == ctx.device && fc.cap >= n_flags) {
+                    fc.epoch = ctx.graph_epoch;
+                    fc.mask = mask; fc.data = mask->data; fc.type = mask->type; fc.stride = mask_stride;
+                    fc.n_q = n_q; fc.n_qtiles = n_qtiles; fc.n_ktiles = n_ktiles;
+                    flags_ptr = (uint8_t *) fc.ptr;
+                }
             }
             i8qk_tile_flags<<<dim3(n_ktiles, n_qtiles, mask_ne2), 256, 0, stream>>>(
                 (const half *) mask->data, mask->nb[2], mask_stride, n_q, n_kv, flags_ptr);
             CUDA_CHECK(cudaGetLastError());
         }
     } else {
-        flags_ptr = flags.ptr ? flags.ptr : flags.alloc(n_flags);
         CUDA_CHECK(cudaMemsetAsync(flags_ptr, 1, n_flags, stream));
     }
 
