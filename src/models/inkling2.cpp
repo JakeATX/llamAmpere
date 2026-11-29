@@ -552,7 +552,11 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
     // (4 x 5 = 20 tokens) keeps the form the ring folds. Same cache bytes as the SET_ROWS form.
     static const bool slot_cpy_mu = [] { const char * e = getenv("LLAMA_INKLING2_SLOT_CPY_MU"); return e && atoi(e) != 0; }();
     const bool use_slot_cpy = slot_cpy && (n_tokens <= 16 || (slot_cpy_mu && n_seqs > 1 && n_seq_tokens <= 8));
-    build_conv_state_store(inp, state, x, n_conv - 1, offset*(n_conv - 1)*ggml_element_size(state), use_slot_cpy);
+    if (inp->conv_span) { // [CONVSPAN] LLAMA_INKLING2_CONV_SPAN=1: one span store per conv slice
+        build_conv_state_span_store(inp, state, x, n_conv - 1, offset);
+    } else {
+        build_conv_state_store(inp, state, x, n_conv - 1, offset*(n_conv - 1)*ggml_element_size(state), use_slot_cpy);
+    }
 
     // GGML_CUDA_CONV_RING_LEAF=1 (default off): compute the leaf conv window in SSM_CONV via op_params[0]
     static const bool conv_ring_leaf = [] { const char * e = getenv("GGML_CUDA_CONV_RING_LEAF"); return e != nullptr && atoi(e) != 0; }();
@@ -697,12 +701,17 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     };
 
     ggml_tensor * state   = recr->mctx->get_r_l(il);
-    // [CONVGATHER] LLAMA_INKLING2_CONV_GATHER=1: one gather of every layer's conv history per graph (a view of it here)
-    ggml_tensor * history = build_rs_all(recr, state, hparams.n_embd_r(), ubatch.n_seqs);
-    if (!history) {
-        history = build_rs(recr, state, hparams.n_embd_r(), ubatch.n_seqs);
+    ggml_tensor * history = nullptr;
+    if (recr->conv_span) {
+        history = build_rs_conv_span(recr, state, hparams.n_sconv_channels, hparams.n_shortconv_l_cache - 1, ubatch.n_seqs);
+    } else {
+        // [CONVGATHER] LLAMA_INKLING2_CONV_GATHER=1: one gather of every layer's conv history per graph (a view of it here)
+        history = build_rs_all(recr, state, hparams.n_embd_r(), ubatch.n_seqs);
+        if (!history) {
+            history = build_rs(recr, state, hparams.n_embd_r(), ubatch.n_seqs);
+        }
+        history = ggml_reshape_3d(ctx0, history, hparams.n_shortconv_l_cache - 1, hparams.n_sconv_channels, ubatch.n_seqs);
     }
-    history = ggml_reshape_3d(ctx0, history, hparams.n_shortconv_l_cache - 1, hparams.n_sconv_channels, ubatch.n_seqs);
 
     res->t_layer_inp[n_visit++] = cur;
 

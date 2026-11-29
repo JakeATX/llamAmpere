@@ -181,6 +181,7 @@ if (NOT GGML_BACKEND_DL)
 endif()
 
 llama_build_and_test(test-gdn-ingredient-replay.cpp LABEL "turbo")
+llama_build_and_test(test-inkling2-conv-span.cpp LABEL "turbo")
 llama_build_and_test(test-kq-mask-pack.cpp)
 llama_build_and_test(test-kld-topk.cpp)
 target_include_directories(test-kld-topk PRIVATE ${PROJECT_SOURCE_DIR}/tools/perplexity)
@@ -487,6 +488,17 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         ARGS -m "${MODEL_DIR}/deepseek4-moe.gguf"
     )
     set_tests_properties(test-fit-recurrent-noalloc-dsv4 PROPERTIES
+        FIXTURES_REQUIRED generate-models
+    )
+
+    llama_build(test-inkling2-conv-span-model.cpp)
+    add_dependencies(test-inkling2-conv-span-model test-llama-archs) # the generate-models fixture runs it
+    llama_test(
+        test-inkling2-conv-span-model
+        LABEL main
+        ARGS -m "${MODEL_DIR}/inkling2-moe.gguf" -ngl 0
+    )
+    set_tests_properties(test-inkling2-conv-span-model PROPERTIES
         FIXTURES_REQUIRED generate-models
     )
 

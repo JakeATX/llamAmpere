@@ -29,7 +29,7 @@ static __device__ __forceinline__ float wsum_butterfly_reduce(float (&r)[N_USED_
 
 // Multi-token fused MoE weighted sum + d_conv=4 ring conv + epilogue + residual add.
 // 1 thread per channel c (100% coalesced reads of e[t, k, c] and coalesced stores of sum/dst, float4 load of cw[c]).
-template <int N_T, int N_USED_MAX>
+template <int N_T, int N_USED_MAX, bool SPAN = false>
 static __global__ void __launch_bounds__(128) k_ink_wsum_conv_mt(
         const char * __restrict__ e, const int64_t e_nb1, const int64_t e_nb2,
         const char * __restrict__ wt, const int64_t w_nb1, const int64_t w_nb2,
@@ -54,7 +54,8 @@ static __global__ void __launch_bounds__(128) k_ink_wsum_conv_mt(
 
     constexpr int d_conv = 4;
     constexpr int n_keep = d_conv - 1;
-    float x[n_keep + N_T];
+    constexpr int n_col  = n_keep + N_T;
+    float x[n_col];
 
     // Read kept state columns [0..2]
     const float * xs = (const float *) ((const char *) args.state + (int64_t) c * args.state_nb1);
@@ -101,13 +102,28 @@ static __global__ void __launch_bounds__(128) k_ink_wsum_conv_mt(
         if (k < args.n_win) {
             const ggml_cuda_conv_ring_window & win = args.win[k];
             const int64_t row = win.rows != nullptr ? (int64_t) win.rows[0] : 0;
-            float * o = win.dst + row * win.row_stride + (int64_t) c * n_keep;
+            if constexpr (SPAN) {
+                float * o = win.dst + row * win.row_stride + (int64_t) c * win.ch_stride;
 #pragma unroll
-            for (int q = 0; q <= N_T; ++q) {
-                if (q == win.s_idx) {
+                for (int q = 0; q <= N_T; ++q) {
+                    if (q == win.s_idx) {
 #pragma unroll
-                    for (int j = 0; j < n_keep; ++j) {
-                        o[j] = x[q + j];
+                        for (int j = 0; j < n_col - q; ++j) {
+                            if (j < win.n_cols) {
+                                o[j] = x[q + j];
+                            }
+                        }
+                    }
+                }
+            } else {
+                float * o = win.dst + row * win.row_stride + (int64_t) c * n_keep;
+#pragma unroll
+                for (int q = 0; q <= N_T; ++q) {
+                    if (q == win.s_idx) {
+#pragma unroll
+                        for (int j = 0; j < n_keep; ++j) {
+                            o[j] = x[q + j];
+                        }
                     }
                 }
             }
@@ -133,7 +149,7 @@ static __global__ void __launch_bounds__(128) k_ink_wsum_conv_mt(
     }
 }
 
-template <int N_T>
+template <int N_T, bool SPAN = false>
 static void launch_wsum_conv_mt(
         const char * e, int64_t e_nb1, int64_t e_nb2,
         const char * wt, int64_t w_nb1, int64_t w_nb2,
@@ -144,11 +160,32 @@ static void launch_wsum_conv_mt(
     const int bs = 128;
     const dim3 grid((unsigned) ((n_embd + bs - 1) / bs));
     if (n_used <= 8) {
-        k_ink_wsum_conv_mt<N_T, 8><<<grid, bs, 0, stream>>>(
+        k_ink_wsum_conv_mt<N_T, 8, SPAN><<<grid, bs, 0, stream>>>(
             e, e_nb1, e_nb2, wt, w_nb1, w_nb2, n_used, sum_out, args, cw, cw_nb1, dst, dst_nb1, epi_scale, epi_bias, res, n_embd);
     } else {
-        k_ink_wsum_conv_mt<N_T, WARP_SIZE><<<grid, bs, 0, stream>>>(
+        k_ink_wsum_conv_mt<N_T, WARP_SIZE, SPAN><<<grid, bs, 0, stream>>>(
             e, e_nb1, e_nb2, wt, w_nb1, w_nb2, n_used, sum_out, args, cw, cw_nb1, dst, dst_nb1, epi_scale, epi_bias, res, n_embd);
+    }
+}
+
+template <bool SPAN>
+static bool dispatch_wsum_conv_mt(
+        const int n_t, const char * ep, int64_t e_nb1, int64_t e_nb2,
+        const char * wp, int64_t w_nb1, int64_t w_nb2,
+        int n_used, float * sum_out,
+        const ggml_cuda_conv_ring_args & args, const float * cw, int cw_nb1,
+        float * dst, int dst_nb1, float scale, float bias, const float * rp, int n_embd,
+        cudaStream_t stream) {
+    switch (n_t) {
+        case 1: launch_wsum_conv_mt<1, SPAN>(ep, e_nb1, e_nb2, wp, w_nb1, w_nb2, n_used, sum_out, args, cw, cw_nb1, dst, dst_nb1, scale, bias, rp, n_embd, stream); return true;
+        case 2: launch_wsum_conv_mt<2, SPAN>(ep, e_nb1, e_nb2, wp, w_nb1, w_nb2, n_used, sum_out, args, cw, cw_nb1, dst, dst_nb1, scale, bias, rp, n_embd, stream); return true;
+        case 3: launch_wsum_conv_mt<3, SPAN>(ep, e_nb1, e_nb2, wp, w_nb1, w_nb2, n_used, sum_out, args, cw, cw_nb1, dst, dst_nb1, scale, bias, rp, n_embd, stream); return true;
+        case 4: launch_wsum_conv_mt<4, SPAN>(ep, e_nb1, e_nb2, wp, w_nb1, w_nb2, n_used, sum_out, args, cw, cw_nb1, dst, dst_nb1, scale, bias, rp, n_embd, stream); return true;
+        case 5: launch_wsum_conv_mt<5, SPAN>(ep, e_nb1, e_nb2, wp, w_nb1, w_nb2, n_used, sum_out, args, cw, cw_nb1, dst, dst_nb1, scale, bias, rp, n_embd, stream); return true;
+        case 6: launch_wsum_conv_mt<6, SPAN>(ep, e_nb1, e_nb2, wp, w_nb1, w_nb2, n_used, sum_out, args, cw, cw_nb1, dst, dst_nb1, scale, bias, rp, n_embd, stream); return true;
+        case 7: launch_wsum_conv_mt<7, SPAN>(ep, e_nb1, e_nb2, wp, w_nb1, w_nb2, n_used, sum_out, args, cw, cw_nb1, dst, dst_nb1, scale, bias, rp, n_embd, stream); return true;
+        case 8: launch_wsum_conv_mt<8, SPAN>(ep, e_nb1, e_nb2, wp, w_nb1, w_nb2, n_used, sum_out, args, cw, cw_nb1, dst, dst_nb1, scale, bias, rp, n_embd, stream); return true;
+        default: return false;
     }
 }
 
@@ -189,16 +226,11 @@ bool ggml_cuda_ink_wsum_conv_mt(ggml_backend_cuda_context & ctx, const ggml_tens
         const char * ep = (const char *) e->data;
         const char * wp = (const char *) w->data;
         const float * rp = res ? (const float *) res->data : nullptr;
-        switch (n_t) {
-            case 1: launch_wsum_conv_mt<1>(ep, e->nb[1], e->nb[2], wp, w->nb[1], w->nb[2], n_used, (float *) sum->data, r.args, (const float *) cw->data, (int) cw->nb[1], (float *) out->data, dst_nb1, scale, bias, rp, (int) n_embd, stream); break;
-            case 2: launch_wsum_conv_mt<2>(ep, e->nb[1], e->nb[2], wp, w->nb[1], w->nb[2], n_used, (float *) sum->data, r.args, (const float *) cw->data, (int) cw->nb[1], (float *) out->data, dst_nb1, scale, bias, rp, (int) n_embd, stream); break;
-            case 3: launch_wsum_conv_mt<3>(ep, e->nb[1], e->nb[2], wp, w->nb[1], w->nb[2], n_used, (float *) sum->data, r.args, (const float *) cw->data, (int) cw->nb[1], (float *) out->data, dst_nb1, scale, bias, rp, (int) n_embd, stream); break;
-            case 4: launch_wsum_conv_mt<4>(ep, e->nb[1], e->nb[2], wp, w->nb[1], w->nb[2], n_used, (float *) sum->data, r.args, (const float *) cw->data, (int) cw->nb[1], (float *) out->data, dst_nb1, scale, bias, rp, (int) n_embd, stream); break;
-            case 5: launch_wsum_conv_mt<5>(ep, e->nb[1], e->nb[2], wp, w->nb[1], w->nb[2], n_used, (float *) sum->data, r.args, (const float *) cw->data, (int) cw->nb[1], (float *) out->data, dst_nb1, scale, bias, rp, (int) n_embd, stream); break;
-            case 6: launch_wsum_conv_mt<6>(ep, e->nb[1], e->nb[2], wp, w->nb[1], w->nb[2], n_used, (float *) sum->data, r.args, (const float *) cw->data, (int) cw->nb[1], (float *) out->data, dst_nb1, scale, bias, rp, (int) n_embd, stream); break;
-            case 7: launch_wsum_conv_mt<7>(ep, e->nb[1], e->nb[2], wp, w->nb[1], w->nb[2], n_used, (float *) sum->data, r.args, (const float *) cw->data, (int) cw->nb[1], (float *) out->data, dst_nb1, scale, bias, rp, (int) n_embd, stream); break;
-            case 8: launch_wsum_conv_mt<8>(ep, e->nb[1], e->nb[2], wp, w->nb[1], w->nb[2], n_used, (float *) sum->data, r.args, (const float *) cw->data, (int) cw->nb[1], (float *) out->data, dst_nb1, scale, bias, rp, (int) n_embd, stream); break;
-            default: return false;
+        const bool ok = (r.args.has_span && ggml_cuda_conv_span_enabled())
+            ? dispatch_wsum_conv_mt<true>(n_t, ep, e->nb[1], e->nb[2], wp, w->nb[1], w->nb[2], n_used, (float *) sum->data, r.args, (const float *) cw->data, (int) cw->nb[1], (float *) out->data, dst_nb1, scale, bias, rp, (int) n_embd, stream)
+            : dispatch_wsum_conv_mt<false>(n_t, ep, e->nb[1], e->nb[2], wp, w->nb[1], w->nb[2], n_used, (float *) sum->data, r.args, (const float *) cw->data, (int) cw->nb[1], (float *) out->data, dst_nb1, scale, bias, rp, (int) n_embd, stream);
+        if (!ok) {
+            return false;
         }
         CUDA_CHECK(cudaGetLastError());
         r.used = true;

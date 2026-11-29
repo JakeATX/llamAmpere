@@ -8781,9 +8781,12 @@ struct ggml_cuda_conv_ring_match {
     const ggml_tensor * concat     = nullptr;
     int                 n_win      = 0;
     struct {
-        const ggml_tensor * dst  = nullptr; // CPY: its destination view; SET_ROWS: the cache matrix
-        const ggml_tensor * rows = nullptr; // SET_ROWS indices, nullptr for a CPY
-        int                 s_idx = 0;
+        const ggml_tensor * dst       = nullptr; // CPY: its destination view; SET_ROWS: the cache matrix
+        const ggml_tensor * rows      = nullptr; // SET_ROWS indices, nullptr for a CPY
+        int                 s_idx     = 0;
+        int                 n_cols    = 0;       // floats copied per channel (n_keep for legacy; span_cols for conv_span)
+        int64_t             ch_stride = 0;       // floats between channels in dst (n_keep for legacy; span_w for conv_span)
+        bool                is_span   = false;   // true: 3D span destination [n_cols, ch, n_s]
     } win[GGML_CUDA_CONV_RING_MAX_WIN];
     std::vector<int>    skip;              // CONCAT, CPY, CONT and SET_ROWS nodes the launch replaces
     std::vector<int>    between;           // other computed nodes between the CONCAT and the ssm_conv
@@ -8871,20 +8874,27 @@ static bool ggml_cuda_conv_ring_match_at(const ggml_cgraph * cgraph, int conv_id
         return refuse("concat not in this graph");
     }
 
+    const bool conv_span_on = ggml_cuda_conv_span_enabled();
     const int64_t row_count = n_keep * ch;
     const bool    keepcat   = ggml_cuda_conv_ring_mu_keepcat_enabled() && n_s > 1;
     m.keep_concat = false;
-    // a window: [d_conv-1, ch, n_seqs] view of the concat at column s_idx, read once
-    auto window_col = [&](const ggml_tensor * v) -> int {
+    // a window: [n_keep, ch, n_seqs] view of the concat at column s_idx, read once (or [n_keep..n_keep+n_t] when conv_span is on)
+    auto window_view = [&](const ggml_tensor * v, int & v_cols) -> int {
+        v_cols = 0;
         if (v == nullptr || v->op != GGML_OP_VIEW || v->view_src != concat || v->type != GGML_TYPE_F32 ||
-            v->ne[0] != n_keep || v->ne[1] != ch || v->ne[2] != n_s || v->ne[3] != 1 ||
+            (conv_span_on ? (v->ne[0] < n_keep || v->ne[0] > n_keep + n_t) : (v->ne[0] != n_keep)) ||
+            v->ne[1] != ch || v->ne[2] != n_s || v->ne[3] != 1 ||
             v->nb[0] != sizeof(float) || v->nb[1] != concat->nb[1] || v->nb[2] != concat->nb[2] ||
             v->view_offs % sizeof(float) != 0 || (v->flags & GGML_TENSOR_FLAG_OUTPUT) ||
             ggml_cuda_gdn_state_read_uses(cgraph, v) != 1) {
             return -1;
         }
         const int64_t col = (int64_t) (v->view_offs / sizeof(float));
-        return col <= n_t ? (int) col : -1;
+        if (col < 0 || col + v->ne[0] > n_keep + n_t) {
+            return -1;
+        }
+        v_cols = (int) v->ne[0];
+        return (int) col;
     };
     auto sink = [&](const ggml_tensor * t) {
         return !(t->flags & GGML_TENSOR_FLAG_OUTPUT) && ggml_cuda_gdn_state_read_uses(cgraph, t) == 0;
@@ -8900,7 +8910,8 @@ static bool ggml_cuda_conv_ring_match_at(const ggml_cgraph * cgraph, int conv_id
     for (int j = m.concat_idx + 1; j < conv_idx; ++j) {
         const ggml_tensor * n = cgraph->nodes[j];
         if (n->op == GGML_OP_VIEW && n->view_src == concat) {
-            if (window_col(n) < 0) {
+            int vc = 0;
+            if (window_view(n, vc) < 0) {
                 if (keepcat) {
                     continue;   // another reader of the computed CONCAT
                 }
@@ -8912,8 +8923,9 @@ static bool ggml_cuda_conv_ring_match_at(const ggml_cgraph * cgraph, int conv_id
         if (ggml_cuda_is_view_or_noop(n) || (n->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
             continue;
         }
-        const int col = n->op == GGML_OP_CPY || n->op == GGML_OP_CONT ? window_col(n->src[0]) : -1;
-        if (n->op == GGML_OP_CONT && col >= 0 && ggml_cuda_conv_ring_prefill_enabled() &&
+        int v_cols = 0;
+        const int col = n->op == GGML_OP_CPY || n->op == GGML_OP_CONT ? window_view(n->src[0], v_cols) : -1;
+        if (n->op == GGML_OP_CONT && col >= 0 && v_cols == n_keep && ggml_cuda_conv_ring_prefill_enabled() &&
             n->ne[0] == n_keep && n->ne[1] == ch && n->ne[2] == n_s && n->ne[3] == 1) {
             // [CRP] the window in its own [n_keep, ch, n_s] layout, copied whole into the cache row by one CPY
             if (n->type != GGML_TYPE_F32 || !ggml_is_contiguous(n) || (n->flags & GGML_TENSOR_FLAG_OUTPUT) ||
@@ -8936,7 +8948,7 @@ static bool ggml_cuda_conv_ring_match_at(const ggml_cgraph * cgraph, int conv_id
                 if (m.n_win == GGML_CUDA_CONV_RING_MAX_WIN) {
                     return refuse("too many windows");
                 }
-                m.win[m.n_win++] = { d, nullptr, it->second };
+                m.win[m.n_win++] = { d, nullptr, it->second, (int) n_keep, n_keep, false };
                 conts3.erase(it);
                 m.skip.push_back(j);
                 continue;
@@ -8944,19 +8956,28 @@ static bool ggml_cuda_conv_ring_match_at(const ggml_cgraph * cgraph, int conv_id
         }
         if (n->op == GGML_OP_CPY && col >= 0) {
             const ggml_tensor * d = n->src[1];
-            if (d->type != GGML_TYPE_F32 || d->ne[0] != row_count || d->ne[1] != n_s || d->ne[2] != 1 ||
-                d->ne[3] != 1 || d->nb[0] != sizeof(float) || d->nb[1] < row_count * sizeof(float) ||
-                d->nb[1] % sizeof(float) != 0 || !sink(n)) {
+            const bool legacy_ok = v_cols == n_keep && d->type == GGML_TYPE_F32 && d->ne[0] == row_count &&
+                d->ne[1] == n_s && d->ne[2] == 1 && d->ne[3] == 1 && d->nb[0] == sizeof(float) &&
+                d->nb[1] >= row_count * sizeof(float) && d->nb[1] % sizeof(float) == 0 && sink(n);
+            const bool span_ok = !legacy_ok && conv_span_on && d->type == GGML_TYPE_F32 && d->ne[0] == v_cols && d->ne[1] == ch &&
+                d->ne[2] == n_s && d->ne[3] == 1 && d->nb[0] == sizeof(float) &&
+                d->nb[1] >= (size_t) v_cols * sizeof(float) && d->nb[1] % sizeof(float) == 0 &&
+                d->nb[2] >= (size_t) ch * d->nb[1] && d->nb[2] % sizeof(float) == 0 && sink(n);
+            if (!legacy_ok && !span_ok) {
                 return refuse("window copy layout");
             }
             if (m.n_win == GGML_CUDA_CONV_RING_MAX_WIN) {
                 return refuse("too many windows");
             }
-            m.win[m.n_win++] = { d, nullptr, col };
+            if (legacy_ok) {
+                m.win[m.n_win++] = { d, nullptr, col, (int) n_keep, n_keep, false };
+            } else {
+                m.win[m.n_win++] = { d, nullptr, col, v_cols, (int64_t) (d->nb[1] / sizeof(float)), true };
+            }
             m.skip.push_back(j);
             continue;
         }
-        if (n->op == GGML_OP_CONT && col >= 0) {
+        if (n->op == GGML_OP_CONT && col >= 0 && v_cols == n_keep) {
             if (n->type != GGML_TYPE_F32 || n->ne[0] != row_count || n->ne[1] != n_s || n->ne[2] != 1 ||
                 n->ne[3] != 1 || !ggml_is_contiguous(n) || (n->flags & GGML_TENSOR_FLAG_OUTPUT) ||
                 ggml_cuda_gdn_state_read_uses(cgraph, n) != 1) {
@@ -8981,7 +9002,7 @@ static bool ggml_cuda_conv_ring_match_at(const ggml_cgraph * cgraph, int conv_id
                 if (m.n_win == GGML_CUDA_CONV_RING_MAX_WIN) {
                     return refuse("too many windows");
                 }
-                m.win[m.n_win++] = { a, rows, it->second };
+                m.win[m.n_win++] = { a, rows, it->second, (int) n_keep, n_keep, false };
                 conts.erase(it);
                 m.skip.push_back(j);
                 continue;
@@ -9003,6 +9024,13 @@ static bool ggml_cuda_conv_ring_match_at(const ggml_cgraph * cgraph, int conv_id
         // [CONVRING4U] KEEPCAT: the CONCAT stays (skip[0] is its index), the matched windows fold
         m.keep_concat = true;
         m.skip.erase(m.skip.begin());
+    }
+    if (conv_span_on && ggml_get_op_params_i32(cgraph->nodes[conv_idx], 0) != 0) {
+        for (int k = 0; k < m.n_win; ++k) {
+            if (m.win[k].is_span) {
+                return refuse("conv_span window on a leaf conv"); // [CONVSPAN] the TREELITE-b ring leaf writes legacy windows
+            }
+        }
     }
     m.last_idx = conv_idx;
     if (conv_idx + 1 < cgraph->n_nodes) {
@@ -9229,6 +9257,11 @@ static bool ggml_cuda_try_gdn_conv_norm(ggml_backend_cuda_context & ctx, ggml_cg
         !ggml_cuda_conv_ring_check(graph, i, m) || !ggml_cuda_gdn_conv_norm_ranges(graph, i, m)) {
         return false;
     }
+    for (int k = 0; k < m.n_win; ++k) {
+        if (m.win[k].is_span) {
+            return false;
+        }
+    }
     if (!ggml_cuda_op_ssm_conv_norm(ctx, graph->nodes[i], graph->nodes[i + 1],
                                        graph->nodes[i + 4], graph->nodes[i + 7], eps)) {
         return false;
@@ -9242,6 +9275,30 @@ static bool ggml_cuda_try_gdn_conv_norm(ggml_backend_cuda_context & ctx, ggml_cg
 }
 
 // fills cuda_ctx->conv_rings and marks the nodes the planned ssm_conv launches replace
+// [CONVSPAN] diagnostics, only with LLAMA_INKLING2_CONV_SPAN set (flag off: no output): the first conv ring refusal and the
+// first fused launch with a span window, each once for one sequence (n_s == 1) and once for several, at WARN (the server log
+// drops INFO). A refusal is not an error: the graph's own CONCAT / span CPY nodes then run unfused.
+static void ggml_cuda_conv_span_diag(const ggml_tensor * conv, const ggml_cuda_conv_ring_match & m, bool fused) {
+    if (!ggml_cuda_conv_span_enabled()) {
+        return;
+    }
+    bool span = false;
+    for (int k = 0; fused && k < m.n_win; ++k) {
+        span = span || m.win[k].is_span;
+    }
+    if (fused && !span) {
+        return;
+    }
+    static std::atomic<uint64_t> logged_mask[2] = {{0}, {0}};
+    const int64_t n_s = conv->ne[2];
+    const uint64_t bit = uint64_t(1) << (n_s < 1 ? 0 : (n_s >= 63 ? 63 : n_s));
+    if ((logged_mask[fused ? 1 : 0].fetch_or(bit, std::memory_order_relaxed) & bit) == 0) {
+        GGML_LOG_WARN("[CONVSPAN] conv ring %s: %s n_t %lld n_s %lld (%s; logged once per n_s)\n",
+                fused ? "fused span store" : "refused", conv->name, (long long) conv->ne[1], (long long) n_s,
+                fused ? "span window" : (m.why ? m.why : "?"));
+    }
+}
+
 static void ggml_cuda_conv_ring_plan(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph,
                                      std::vector<uint8_t> & skip) {
     cuda_ctx->conv_rings.clear();
@@ -9274,6 +9331,7 @@ static void ggml_cuda_conv_ring_plan(ggml_backend_cuda_context * cuda_ctx, const
             }
         }
         if (!ok) {
+            ggml_cuda_conv_span_diag(conv, m, false);
             static bool logged_refuse = false;
             if (!logged_refuse && ggml_cuda_conv_ring_prefill_enabled() && conv->ne[1] > GGML_CUDA_CONV_RING_MAX_T) {
                 logged_refuse = true;
@@ -9290,6 +9348,7 @@ static void ggml_cuda_conv_ring_plan(ggml_backend_cuda_context * cuda_ctx, const
             }
         }
 
+        ggml_cuda_conv_span_diag(conv, m, true);
         ggml_backend_cuda_context::conv_ring_entry e;
         e.conv           = conv;
         e.args.state     = (const float *) m.concat->src[0]->data;
@@ -9300,12 +9359,18 @@ static void ggml_cuda_conv_ring_plan(ggml_backend_cuda_context * cuda_ctx, const
         e.args.x_nb1     = (int64_t) m.concat->src[1]->nb[1];
         e.args.x_nb2     = (int64_t) m.concat->src[1]->nb[2];
         e.args.n_win     = m.n_win;
+        e.args.has_span  = false;
         for (int k = 0; k < m.n_win; ++k) {
             ggml_cuda_conv_ring_window & w = e.args.win[k];
             w.dst        = (float *) m.win[k].dst->data;
             w.rows       = m.win[k].rows != nullptr ? (const int32_t *) m.win[k].rows->data : nullptr;
-            w.row_stride = (int64_t) (m.win[k].dst->nb[1] / sizeof(float));
+            w.row_stride = (int64_t) ((m.win[k].is_span ? m.win[k].dst->nb[2] : m.win[k].dst->nb[1]) / sizeof(float));
             w.s_idx      = m.win[k].s_idx;
+            w.n_cols     = m.win[k].n_cols;
+            w.ch_stride  = m.win[k].ch_stride;
+            if (m.win[k].is_span) {
+                e.args.has_span = true;
+            }
         }
         cuda_ctx->conv_rings.push_back(e);
 
@@ -15327,6 +15392,7 @@ struct ink_dyn_unit {
     bool                tap_4d[INK_DYN_MAX_TERMS] = {};
     int                 M = 0;
     int                 n_seqs = 1;
+    bool                has_span = false; // [CONVSPAN] single-sequence matcher only (the multi-seq matcher is legacy-only)
 };
 
 static int ink_node_index(const ggml_cgraph * cgraph, const ggml_tensor * t, int from, int to) {
@@ -15391,18 +15457,35 @@ static bool ink_dyn_unit_at(const ggml_cgraph * cgraph, int ci, ink_dyn_unit & u
     if (cpys.empty() || (int) cpys.size() > INK_DYN_MAX_STORE || !conv) {
         return false;
     }
+    const bool conv_span_on = ggml_cuda_conv_span_enabled();
     u.a.n_store = (int) cpys.size();
+    u.has_span  = false;
     for (size_t k = 0; k < cpys.size(); ++k) {
         const ggml_tensor * wv = cpys[k]->src[0];
         const ggml_tensor * sd = cpys[k]->src[1];
-        if (wv->ne[0] != 3 || wv->ne[1] != ch || wv->ne[2] != 1 || wv->ne[3] != 1 || wv->nb[0] != sizeof(float) ||
-                wv->nb[1] != C->nb[1] || wv->view_offs % sizeof(float) != 0 || (int64_t) (wv->view_offs/sizeof(float)) > M ||
-                sd->type != GGML_TYPE_F32 || !ggml_is_contiguous(sd) || ggml_nelements(sd) != 3*ch) {
+        if ((conv_span_on ? (wv->ne[0] < 3 || wv->ne[0] > 3 + M) : (wv->ne[0] != 3)) ||
+                wv->ne[1] != ch || wv->ne[2] != 1 || wv->ne[3] != 1 ||
+                wv->nb[0] != sizeof(float) || wv->nb[1] != C->nb[1] || wv->view_offs % sizeof(float) != 0 ||
+                (int64_t) (wv->view_offs/sizeof(float)) + wv->ne[0] > 3 + M) {
+            return false;
+        }
+        const bool legacy_sd = wv->ne[0] == 3 && sd->type == GGML_TYPE_F32 &&
+                ggml_is_contiguous(sd) && ggml_nelements(sd) == 3*ch;
+        const bool span_sd   = !legacy_sd && conv_span_on && sd->type == GGML_TYPE_F32 &&
+                sd->ne[0] == wv->ne[0] && sd->ne[1] == ch && sd->ne[2] == 1 && sd->ne[3] == 1 &&
+                sd->nb[0] == sizeof(float) && sd->nb[1] >= (size_t) wv->ne[0]*sizeof(float) &&
+                sd->nb[1] % sizeof(float) == 0;
+        if (!legacy_sd && !span_sd) {
             return false;
         }
         u.nodes.push_back(cpys[k]);
         u.storev[k]       = sd;
         u.a.store_col[k]  = (int) (wv->view_offs/sizeof(float));
+        u.a.store_cols[k] = (int) wv->ne[0];
+        u.a.store_ch_nb[k] = legacy_sd ? 3 : (int64_t) (sd->nb[1]/sizeof(float)); // [CONVSPAN] channel stride
+        if (span_sd) {
+            u.has_span = true;
+        }
     }
     const ggml_tensor * w = conv->src[1];
     if (ggml_get_op_params_i32(conv, 0) != 0 ||
@@ -15835,6 +15918,7 @@ static int ggml_cuda_try_fuse_ink_dyn(ggml_backend_cuda_context * ctx, ggml_cgra
     args.ch     = ch;
     args.M      = un[0].M;
     args.n_seqs = is_mu ? un[0].n_seqs : 1;
+    args.has_span = !is_mu && (un[0].has_span || (n_units == 2 && un[1].has_span)); // [CONVSPAN]
     if (!is_mu) {
         for (int k = 0; k < n_units; ++k) {
             ink_dyn_unit & u = un[k];

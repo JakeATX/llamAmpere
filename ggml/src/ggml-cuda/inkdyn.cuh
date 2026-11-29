@@ -27,9 +27,11 @@ struct ink_dyn_unit_args {
     const float * w;         // conv weight [4, ch], channel stride w_nb1 (floats)
     int64_t       w_nb1;
     int           n_store;
-    float *       store[INK_DYN_MAX_STORE];     // state windows, [3*ch, n_seqs] with seq stride store_nb1 (floats)
+    float *       store[INK_DYN_MAX_STORE];     // state windows, [3*ch, n_seqs] with seq stride store_nb1 (floats); or spans
     int64_t       store_nb1[INK_DYN_MAX_STORE]; // per-sequence row stride (floats)
     int           store_col[INK_DYN_MAX_STORE]; // first concat column each window copies (0 .. M)
+    int           store_cols[INK_DYN_MAX_STORE];  // [CONVSPAN] columns copied per channel (3 legacy; span_cols for conv_span)
+    int64_t       store_ch_nb[INK_DYN_MAX_STORE]; // [CONVSPAN] floats between channels in store[k] (3 legacy; span_w)
     int           n_terms;
     int           col[INK_DYN_MAX_TERMS];
     const float * tap[INK_DYN_MAX_TERMS];   // tap of head h, token i, seq s at tap[t][h*tap_nb1[t] + i*tap_nb2[t] + s*tap_nb3[t]]
@@ -48,6 +50,7 @@ struct ink_dyn_args {
     int               ch;
     int               M;
     int               n_seqs;
+    bool              has_span; // [CONVSPAN] single-sequence launches only
     ink_dyn_unit_args u[INK_DYN_MAX_UNITS];
 };
 

@@ -15,7 +15,7 @@ struct kvconv_unit {
 
 // ssm_conv_ring_f32<apply_silu = false, d_conv = 4, n_t, epi = true> with no conv bias and no residual, for block row
 // by of unit u (one thread per channel, sequence 0)
-template <int n_t>
+template <int n_t, bool SPAN = false>
 static __device__ __forceinline__ void kvconv_body(const kvconv_unit & u, const int by) {
     constexpr int d_conv = 4;
     constexpr int n_keep = d_conv - 1;
@@ -56,13 +56,28 @@ static __device__ __forceinline__ void kvconv_body(const kvconv_unit & u, const 
         if (k < u.args.n_win) {
             const ggml_cuda_conv_ring_window & win = u.args.win[k];
             const int64_t row = win.rows != nullptr ? (int64_t) win.rows[s] : (int64_t) s;
-            float * out = win.dst + row * win.row_stride + c * n_keep;
+            if constexpr (SPAN) {
+                float * out = win.dst + row * win.row_stride + c * win.ch_stride;
 #pragma unroll
-            for (int q = 0; q <= n_t; ++q) {
-                if (q == win.s_idx) {
+                for (int q = 0; q <= n_t; ++q) {
+                    if (q == win.s_idx) {
 #pragma unroll
-                    for (int j = 0; j < n_keep; ++j) {
-                        out[j] = x[q + j];
+                        for (int j = 0; j < n_col - q; ++j) {
+                            if (j < win.n_cols) {
+                                out[j] = x[q + j];
+                            }
+                        }
+                    }
+                }
+            } else {
+                float * out = win.dst + row * win.row_stride + c * n_keep;
+#pragma unroll
+                for (int q = 0; q <= n_t; ++q) {
+                    if (q == win.s_idx) {
+#pragma unroll
+                        for (int j = 0; j < n_keep; ++j) {
+                            out[j] = x[q + j];
+                        }
                     }
                 }
             }
@@ -86,14 +101,14 @@ static __device__ __forceinline__ void kvconv_body(const kvconv_unit & u, const 
     }
 }
 
-template <int n_t>
+template <int n_t, bool SPAN = false>
 static __global__ void k_fuse_kvconv(const kvconv_unit u0, const kvconv_unit u1) {
     ggml_cuda_pdl_lc();
     ggml_cuda_pdl_sync();
     if ((int) blockIdx.y < u0.n_blk) {
-        kvconv_body<n_t>(u0, blockIdx.y);
+        kvconv_body<n_t, SPAN>(u0, blockIdx.y);
     } else {
-        kvconv_body<n_t>(u1, blockIdx.y - u0.n_blk);
+        kvconv_body<n_t, SPAN>(u1, blockIdx.y - u0.n_blk);
     }
 }
 
@@ -156,6 +171,22 @@ static bool kvconv_unit_prep(ggml_backend_cuda_context & ctx, ggml_tensor * conv
     return false;
 }
 
+template <bool SPAN>
+static void launch_kvconv_pair(const int n_t, const ggml_cuda_kernel_launch_params & lp,
+        const kvconv_unit & u0, const kvconv_unit & u1) {
+    switch (n_t) {
+        case 1: ggml_cuda_kernel_launch(k_fuse_kvconv<1, SPAN>, lp, u0, u1); break;
+        case 2: ggml_cuda_kernel_launch(k_fuse_kvconv<2, SPAN>, lp, u0, u1); break;
+        case 3: ggml_cuda_kernel_launch(k_fuse_kvconv<3, SPAN>, lp, u0, u1); break;
+        case 4: ggml_cuda_kernel_launch(k_fuse_kvconv<4, SPAN>, lp, u0, u1); break;
+        case 5: ggml_cuda_kernel_launch(k_fuse_kvconv<5, SPAN>, lp, u0, u1); break;
+        case 6: ggml_cuda_kernel_launch(k_fuse_kvconv<6, SPAN>, lp, u0, u1); break;
+        case 7: ggml_cuda_kernel_launch(k_fuse_kvconv<7, SPAN>, lp, u0, u1); break;
+        case 8: ggml_cuda_kernel_launch(k_fuse_kvconv<8, SPAN>, lp, u0, u1); break;
+        default: GGML_ABORT("kvconv: n_t %d outside 1..8", n_t);
+    }
+}
+
 bool ggml_cuda_op_kvconv_pair(ggml_backend_cuda_context & ctx,
         ggml_tensor * conv1, const ggml_tensor * x1, ggml_tensor * out1, float scale1, float bias1,
         ggml_tensor * conv2, const ggml_tensor * x2, ggml_tensor * out2, float scale2, float bias2) {
@@ -167,16 +198,10 @@ bool ggml_cuda_op_kvconv_pair(ggml_backend_cuda_context & ctx,
     }
     const int n_t = (int) conv1->ne[1];
     const ggml_cuda_kernel_launch_params lp(dim3(1, u0.n_blk + u1.n_blk, 1), dim3(128, 1, 1), 0, ctx.stream());
-    switch (n_t) {
-        case 1: ggml_cuda_kernel_launch(k_fuse_kvconv<1>, lp, u0, u1); break;
-        case 2: ggml_cuda_kernel_launch(k_fuse_kvconv<2>, lp, u0, u1); break;
-        case 3: ggml_cuda_kernel_launch(k_fuse_kvconv<3>, lp, u0, u1); break;
-        case 4: ggml_cuda_kernel_launch(k_fuse_kvconv<4>, lp, u0, u1); break;
-        case 5: ggml_cuda_kernel_launch(k_fuse_kvconv<5>, lp, u0, u1); break;
-        case 6: ggml_cuda_kernel_launch(k_fuse_kvconv<6>, lp, u0, u1); break;
-        case 7: ggml_cuda_kernel_launch(k_fuse_kvconv<7>, lp, u0, u1); break;
-        case 8: ggml_cuda_kernel_launch(k_fuse_kvconv<8>, lp, u0, u1); break;
-        default: GGML_ABORT("kvconv: n_t %d outside 1..8", n_t);
+    if ((u0.args.has_span || u1.args.has_span) && ggml_cuda_conv_span_enabled()) {
+        launch_kvconv_pair<true>(n_t, lp, u0, u1);
+    } else {
+        launch_kvconv_pair<false>(n_t, lp, u0, u1);
     }
     e0->used = true;
     e1->used = true;

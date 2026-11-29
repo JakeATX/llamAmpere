@@ -1694,11 +1694,20 @@ struct ggml_cuda_stream_context {
 #define GGML_CUDA_CONV_RING_MAX_T   8  // widest ubatch (tokens per sequence) the fused kernel takes
 #define GGML_CUDA_CONV_RING_MAX_WIN 8  // snapshot windows per ssm_conv
 
+// [CONVSPAN] LLAMA_INKLING2_CONV_SPAN=1 (default off): single-plane wide conv-state span layout.
+// Read dynamically so in-process tests can toggle the flag; hot flag-off paths guard on shape or has_span first.
+static inline bool ggml_cuda_conv_span_enabled() {
+    const char * e = getenv("LLAMA_INKLING2_CONV_SPAN");
+    return e != nullptr && *e != '\0' && atoi(e) != 0;
+}
+
 struct ggml_cuda_conv_ring_window {
     float *         dst        = nullptr; // static copy: sequence 0's row; ring: row 0 of the cache matrix
     const int32_t * rows       = nullptr; // ring: cache row of each sequence (set_rows indices); nullptr: static
     int64_t         row_stride = 0;       // floats: static, between sequences; ring, between cache rows
     int             s_idx      = 0;       // first conv-input column of the window
+    int             n_cols     = 3;       // floats written per channel (d_conv - 1 for legacy; span_cols for conv_span)
+    int64_t         ch_stride  = 3;       // floats between channels in dst (d_conv - 1 for legacy; span_w for conv_span)
 };
 
 struct ggml_cuda_conv_ring_args {
@@ -1710,6 +1719,7 @@ struct ggml_cuda_conv_ring_args {
     int64_t       x_nb1    = 0;
     int64_t       x_nb2    = 0;
     int           n_win    = 0;
+    bool          has_span = false;       // true only when LLAMA_INKLING2_CONV_SPAN is on and a window uses the 3D span layout
     ggml_cuda_conv_ring_window win[GGML_CUDA_CONV_RING_MAX_WIN]; // in graph order: a later window wins a shared address
 };
 

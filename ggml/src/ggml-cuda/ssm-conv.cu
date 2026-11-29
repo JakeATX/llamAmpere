@@ -273,7 +273,7 @@ static void ssm_conv_f32_cuda(const float * src0, const float * src1, const floa
 // value it needs before it writes anything, and it is the only writer of that channel's window columns.
 // [INKGLUE] epi: the Inkling short-conv epilogue SCALE(ADD(x, conv)) on the same registers (x = the new row the conv
 // already read): v = (x + y), then scale*v + bias, the expressions of binbcast ADD and scale_f32
-template <bool apply_silu, int d_conv, int n_t, bool epi = false>
+template <bool apply_silu, int d_conv, int n_t, bool epi = false, bool SPAN = false>
 static __global__ void ssm_conv_ring_f32(const ggml_cuda_conv_ring_args args, const float * __restrict__ w_ptr,
                                          const int w_nb1, const float * __restrict__ bias,
                                          float * __restrict__ dst, const int dst_nb1, const int dst_nb2,
@@ -325,13 +325,28 @@ static __global__ void ssm_conv_ring_f32(const ggml_cuda_conv_ring_args args, co
         if (k < args.n_win) {
             const ggml_cuda_conv_ring_window & win = args.win[k];
             const int64_t row = win.rows != nullptr ? (int64_t) win.rows[s] : (int64_t) s;
-            float * out = win.dst + row * win.row_stride + c * n_keep;
+            if constexpr (SPAN) {
+                float * out = win.dst + row * win.row_stride + c * win.ch_stride;
 #pragma unroll
-            for (int q = 0; q <= n_t; ++q) {
-                if (q == win.s_idx) {
+                for (int q = 0; q <= n_t; ++q) {
+                    if (q == win.s_idx) {
 #pragma unroll
-                    for (int j = 0; j < n_keep; ++j) {
-                        out[j] = x[q + j];
+                        for (int j = 0; j < n_col - q; ++j) {
+                            if (j < win.n_cols) {
+                                out[j] = x[q + j];
+                            }
+                        }
+                    }
+                }
+            } else {
+                float * out = win.dst + row * win.row_stride + c * n_keep;
+#pragma unroll
+                for (int q = 0; q <= n_t; ++q) {
+                    if (q == win.s_idx) {
+#pragma unroll
+                        for (int j = 0; j < n_keep; ++j) {
+                            out[j] = x[q + j];
+                        }
                     }
                 }
             }
@@ -361,7 +376,7 @@ static __global__ void ssm_conv_ring_f32(const ggml_cuda_conv_ring_args args, co
     }
 }
 
-template <bool apply_silu, bool epi = false>
+template <bool apply_silu, bool epi = false, bool SPAN = false>
 static void ssm_conv_ring_f32_cuda(const ggml_cuda_conv_ring_args & args, const float * w, const int w_nb1,
                                    const float * bias, float * dst, const int dst_nb1, const int dst_nb2,
                                    const int64_t nr, const int64_t n_t, const int64_t n_s, cudaStream_t stream,
@@ -373,7 +388,7 @@ static void ssm_conv_ring_f32_cuda(const ggml_cuda_conv_ring_args & args, const 
 
     auto launch = [&](auto NT) {
         constexpr int kNT = decltype(NT)::value;
-        ggml_cuda_kernel_launch(ssm_conv_ring_f32<apply_silu, 4, kNT, epi>, launch_params, args, w, w_nb1, bias,
+        ggml_cuda_kernel_launch(ssm_conv_ring_f32<apply_silu, 4, kNT, epi, SPAN>, launch_params, args, w, w_nb1, bias,
                                 dst, dst_nb1, dst_nb2, epi_scale, epi_bias, epi_res);
     };
     // the plan (ggml_cuda_conv_ring_match) only accepts d_conv 4 and 1 <= n_t <= GGML_CUDA_CONV_RING_MAX_T
@@ -398,7 +413,7 @@ static void ssm_conv_ring_f32_cuda(const ggml_cuda_conv_ring_args & args, const 
 // (n_keep columns each, at most GGML_CUDA_CONV_RING_MAX_WIN) are bit copies written by the token-tile-0 blocks, each
 // thread for its own channel and in graph order. The windows never overlap the operands (checked by the plan), so
 // the blocks still reading them are not affected.
-template <bool apply_silu, int TT>
+template <bool apply_silu, int TT, bool SPAN = false>
 static __global__ void ssm_conv_ring_prefill_f32(const ggml_cuda_conv_ring_args args, const float * __restrict__ w_ptr,
                                                  const int w_nb1, const float * __restrict__ bias,
                                                  float * __restrict__ dst, const int dst_nb1, const int dst_nb2,
@@ -424,10 +439,17 @@ static __global__ void ssm_conv_ring_prefill_f32(const ggml_cuda_conv_ring_args 
             if (k < args.n_win) {
                 const ggml_cuda_conv_ring_window & win = args.win[k];
                 const int64_t row = win.rows != nullptr ? (int64_t) win.rows[s] : (int64_t) s;
-                float * out = win.dst + row * win.row_stride + c * n_keep;
+                if constexpr (SPAN) {
+                    float * out = win.dst + row * win.row_stride + c * win.ch_stride;
+                    for (int j = 0; j < win.n_cols; ++j) {
+                        out[j] = in((int64_t) win.s_idx + j);
+                    }
+                } else {
+                    float * out = win.dst + row * win.row_stride + c * n_keep;
 #pragma unroll
-                for (int j = 0; j < n_keep; ++j) {
-                    out[j] = in((int64_t) win.s_idx + j);
+                    for (int j = 0; j < n_keep; ++j) {
+                        out[j] = in((int64_t) win.s_idx + j);
+                    }
                 }
             }
         }
@@ -485,7 +507,7 @@ static __global__ void ssm_conv_ring_prefill_f32(const ggml_cuda_conv_ring_args 
     }
 }
 
-template <bool apply_silu>
+template <bool apply_silu, bool SPAN = false>
 static void ssm_conv_ring_prefill_f32_cuda(const ggml_cuda_conv_ring_args & args, const float * w, const int w_nb1,
                                            const float * bias, float * dst, const int dst_nb1, const int dst_nb2,
                                            const int64_t nr, const int64_t n_t, const int64_t n_s, cudaStream_t stream) {
@@ -493,7 +515,7 @@ static void ssm_conv_ring_prefill_f32_cuda(const ggml_cuda_conv_ring_args & args
     constexpr int TT = 32;
     GGML_ASSERT(nr % threads == 0);
     const dim3 blocks(n_s, nr / threads, (n_t + TT - 1) / TT);
-    ssm_conv_ring_prefill_f32<apply_silu, TT><<<blocks, threads, 0, stream>>>(args, w, w_nb1, bias, dst, dst_nb1, dst_nb2, n_t);
+    ssm_conv_ring_prefill_f32<apply_silu, TT, SPAN><<<blocks, threads, 0, stream>>>(args, w, w_nb1, bias, dst, dst_nb1, dst_nb2, n_t);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -550,20 +572,33 @@ void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, g
             continue;
         }
         GGML_ASSERT(nc == 4 && n_t >= 1 && out->nb[0] == sizeof(float));
-        if (leaf_p1 != 0) {
+        const bool use_span = e.args.has_span && ggml_cuda_conv_span_enabled();
+        if (leaf_p1 != 0) { // (the conv ring matcher refuses conv_span windows on a leaf conv)
             ggml_cuda_ssm_conv_ring_leaf_f32(fuse_silu, false, e.args, src1_d, (int) src1->nb[1], bias_d, dst_d, (int) out->nb[1],
                     (int) out->nb[2], nr, n_t, n_s, 1.0f, 0.0f, nullptr, leaf_p1, stream);
         } else if (n_t > GGML_CUDA_CONV_RING_MAX_T) {
             // [CRP] prefill width
-            if (fuse_silu) {
-                ssm_conv_ring_prefill_f32_cuda<true>(e.args, src1_d, src1->nb[1], bias_d, dst_d, out->nb[1], out->nb[2], nr, n_t, n_s, stream);
+            if (use_span) {
+                if (fuse_silu) {
+                    ssm_conv_ring_prefill_f32_cuda<true, true>(e.args, src1_d, src1->nb[1], bias_d, dst_d, out->nb[1], out->nb[2], nr, n_t, n_s, stream);
+                } else {
+                    ssm_conv_ring_prefill_f32_cuda<false, true>(e.args, src1_d, src1->nb[1], bias_d, dst_d, out->nb[1], out->nb[2], nr, n_t, n_s, stream);
+                }
+            } else if (fuse_silu) {
+                ssm_conv_ring_prefill_f32_cuda<true, false>(e.args, src1_d, src1->nb[1], bias_d, dst_d, out->nb[1], out->nb[2], nr, n_t, n_s, stream);
             } else {
-                ssm_conv_ring_prefill_f32_cuda<false>(e.args, src1_d, src1->nb[1], bias_d, dst_d, out->nb[1], out->nb[2], nr, n_t, n_s, stream);
+                ssm_conv_ring_prefill_f32_cuda<false, false>(e.args, src1_d, src1->nb[1], bias_d, dst_d, out->nb[1], out->nb[2], nr, n_t, n_s, stream);
+            }
+        } else if (use_span) {
+            if (fuse_silu) {
+                ssm_conv_ring_f32_cuda<true, false, true>(e.args, src1_d, src1->nb[1], bias_d, dst_d, out->nb[1], out->nb[2], nr, n_t, n_s, stream);
+            } else {
+                ssm_conv_ring_f32_cuda<false, false, true>(e.args, src1_d, src1->nb[1], bias_d, dst_d, out->nb[1], out->nb[2], nr, n_t, n_s, stream);
             }
         } else if (fuse_silu) {
-            ssm_conv_ring_f32_cuda<true>(e.args, src1_d, src1->nb[1], bias_d, dst_d, out->nb[1], out->nb[2], nr, n_t, n_s, stream);
+            ssm_conv_ring_f32_cuda<true, false, false>(e.args, src1_d, src1->nb[1], bias_d, dst_d, out->nb[1], out->nb[2], nr, n_t, n_s, stream);
         } else {
-            ssm_conv_ring_f32_cuda<false>(e.args, src1_d, src1->nb[1], bias_d, dst_d, out->nb[1], out->nb[2], nr, n_t, n_s, stream);
+            ssm_conv_ring_f32_cuda<false, false, false>(e.args, src1_d, src1->nb[1], bias_d, dst_d, out->nb[1], out->nb[2], nr, n_t, n_s, stream);
         }
         e.used = true;
         ctx.fusion_stats.conv_ring++;
@@ -640,6 +675,10 @@ bool ggml_cuda_op_ssm_conv_ring_epi(ggml_backend_cuda_context & ctx, ggml_tensor
             ggml_cuda_ssm_conv_ring_leaf_f32(false, true, e.args, (const float *) src1->data, (int) src1->nb[1], nullptr,
                     (float *) out->data, (int) out->nb[1], (int) (n_t*out->nb[1]), nr, n_t, n_s, scale, bias,
                     res ? (const float *) res->data : nullptr, leaf_p1, ctx.stream());
+        } else if (e.args.has_span && ggml_cuda_conv_span_enabled()) { // [CONVSPAN]
+            ssm_conv_ring_f32_cuda<false, true, true>(e.args, (const float *) src1->data, src1->nb[1], nullptr, (float *) out->data,
+                    out->nb[1], (int) (n_t*out->nb[1]), nr, n_t, n_s, ctx.stream(), scale, bias,
+                    res ? (const float *) res->data : nullptr);
         } else {
             ssm_conv_ring_f32_cuda<false, true>(e.args, (const float *) src1->data, src1->nb[1], nullptr, (float *) out->data,
                     out->nb[1], (int) (n_t*out->nb[1]), nr, n_t, n_s, ctx.stream(), scale, bias,
