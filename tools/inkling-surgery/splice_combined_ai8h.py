@@ -93,15 +93,31 @@ def quantize_ai8h(lib: ctypes.CDLL, arr_f32: np.ndarray) -> bytes:
 
 def build_inkmod_replacements(
     overlay: Dict[str, Any],
-    lib: ctypes.CDLL,
+    lib: Optional[ctypes.CDLL],
     base_types: Dict[str, GGMLQuantizationType],
+    bias_only: bool = False,
 ) -> Dict[str, Tuple[List[int], int, bytes]]:
-    """Build encoded tensor bytes for the 8 adapted attention blocks."""
+    """Build encoded tensor bytes for the adapted attention blocks.
+
+    When bias_only=True, only attn_rel_bias.weight is emitted so untouched donor/base
+    weight tensors pass through byte-for-byte without re-encoding.
+    """
     encoded: Dict[str, Tuple[List[int], int, bytes]] = {}
     layers_dict = overlay["layers"]
     for il_key, tensors in layers_dict.items():
         il = int(il_key)
-        # 2D attention projections -> AI8H (132), matching AGY-AI68's winning NQ-AI658-H8 recipe
+        if bias_only:
+            arr = np.ascontiguousarray(tensors["rel_bias"].detach().float().cpu().numpy().T, dtype=np.float32)
+            gguf_dims = [int(d) for d in reversed(arr.shape)]
+            encoded[f"blk.{il}.attn_rel_bias.weight"] = (
+                gguf_dims,
+                int(GGMLQuantizationType.F32),
+                arr.astype("<f4", copy=False).tobytes(),
+            )
+            continue
+
+        assert lib is not None, "libggml-base.so is required when bias_only=False"
+        # 2D attention projections -> AI8H (132)
         for src_k, gguf_suffix in (
             ("wq", "attn_q.weight"),
             ("wk", "attn_k.weight"),
@@ -205,23 +221,32 @@ def read_donor_overlay(path: Path) -> List[Tuple[str, List[int], int, int, int]]
 def splice_combined(
     base_path: Path,
     donor_paths: List[Path],
-    attn_overlay_path: Path,
-    libggml_base: Path,
+    attn_overlay_path: Optional[Path],
+    libggml_base: Optional[Path],
     dst_path: Path,
     dry_run: bool = False,
+    bias_only: bool = False,
+    expected_layout: Optional[str] = None,
 ) -> None:
     t0 = time.time()
-    lib = ctypes.CDLL(str(libggml_base))
-    lib.ggml_quantize_chunk.argtypes = [
-        ctypes.c_int,
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        ctypes.c_int64,
-        ctypes.c_int64,
-        ctypes.c_int64,
-        ctypes.c_void_p,
-    ]
-    lib.ggml_quantize_chunk.restype = ctypes.c_size_t
+    lib: Optional[ctypes.CDLL] = None
+    if attn_overlay_path is not None and not bias_only:
+        if libggml_base is None or not libggml_base.is_file():
+            raise FileNotFoundError(
+                f"--libggml-base is required for full AI8H weight re-encoding (got {libggml_base!r}); "
+                "use --bias-only or export_public_gguf_overlay.py to splice without libggml-base.so"
+            )
+        lib = ctypes.CDLL(str(libggml_base))
+        lib.ggml_quantize_chunk.argtypes = [
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.c_void_p,
+        ]
+        lib.ggml_quantize_chunk.restype = ctypes.c_size_t
 
     base_reader = GGUFReader(str(base_path))
     arch_field = base_reader.fields.get("general.architecture")
@@ -238,9 +263,22 @@ def splice_combined(
             if tname in base_types:
                 donor_map[tname] = (dp, dims, qtype, abs_off, nbytes)
 
-    # Build InkMod adapted attention replacements (highest precedence for the 8 modified layers)
-    overlay = torch.load(attn_overlay_path, map_location="cpu", weights_only=False)
-    inkmod_map = build_inkmod_replacements(overlay, lib, base_types)
+    # Build adapted attention replacements (highest precedence for modified layers; optional for donor-only splice)
+    overlay: Optional[Dict[str, Any]] = None
+    inkmod_map: Dict[str, Tuple[List[int], int, bytes]] = {}
+    if attn_overlay_path is not None:
+        overlay = torch.load(attn_overlay_path, map_location="cpu", weights_only=False)
+        if overlay.get("bias_only") and not bias_only:
+            raise ValueError(f"Overlay {attn_overlay_path} is a compact bias-only checkpoint; re-run with --bias-only")
+        if expected_layout is not None:
+            exp_modes = (
+                [1, 1, 2, 1, 3, 0] * 4 if expected_layout == "opt1"
+                else [1, 2, 3, 1, 3, 0] * 4
+            )
+            got_modes = [int(x) for x in overlay["layer_modes"]]
+            if got_modes != exp_modes:
+                raise ValueError(f"Layout mismatch for --layout {expected_layout}: got {got_modes}, expected {exp_modes}")
+        inkmod_map = build_inkmod_replacements(overlay, lib, base_types, bias_only=bias_only)
 
     # Verify all InkMod tensors exist in base GGUF and match shapes (except rel_bias ne1)
     for t in base_reader.tensors:
@@ -258,18 +296,20 @@ def splice_combined(
             if d_dims != old_dims:
                 raise ValueError(f"Donor shape mismatch for {t.name}: old={old_dims} donor={d_dims}")
 
-    # Inject Option 1A+1B + lsa_far_bias GGUF metadata keys
-    new_kvs: Dict[str, bytes] = {
-        f"{arch}.attention.layer_modes": pack_kv_u32_arr(f"{arch}.attention.layer_modes", [int(x) for x in overlay["layer_modes"]]),
-        f"{arch}.attention.sliding_window_mid": pack_kv_u32(f"{arch}.attention.sliding_window_mid", int(overlay["swa_mid"])),
-        f"{arch}.attention.relative_extent_mid": pack_kv_u32(f"{arch}.attention.relative_extent_mid", int(overlay["relative_extent_mid"])),
-        f"{arch}.attention.lsa_keep_min": pack_kv_u32(f"{arch}.attention.lsa_keep_min", int(overlay["lsa_keep_min"])),
-        f"{arch}.attention.lsa_keep_frac": pack_kv_f32(f"{arch}.attention.lsa_keep_frac", float(overlay["lsa_keep_frac"])),
-        f"{arch}.attention.lsa_keep_max": pack_kv_u32(f"{arch}.attention.lsa_keep_max", int(overlay["lsa_keep_max"])),
-        f"{arch}.attention.lsa_block": pack_kv_u32(f"{arch}.attention.lsa_block", int(overlay["lsa_block"])),
-        f"{arch}.attention.lsa_sinks": pack_kv_u32(f"{arch}.attention.lsa_sinks", int(overlay["lsa_sinks"])),
-        f"{arch}.attention.lsa_far_bias": pack_kv_f32_arr(f"{arch}.attention.lsa_far_bias", [float(x) for x in overlay["lsa_far_bias"]]),
-    }
+    # Inject Option 1A+1B + lsa_far_bias GGUF metadata keys (when an attention overlay is supplied)
+    new_kvs: Dict[str, bytes] = {}
+    if overlay is not None:
+        new_kvs = {
+            f"{arch}.attention.layer_modes": pack_kv_u32_arr(f"{arch}.attention.layer_modes", [int(x) for x in overlay["layer_modes"]]),
+            f"{arch}.attention.sliding_window_mid": pack_kv_u32(f"{arch}.attention.sliding_window_mid", int(overlay["swa_mid"])),
+            f"{arch}.attention.relative_extent_mid": pack_kv_u32(f"{arch}.attention.relative_extent_mid", int(overlay["relative_extent_mid"])),
+            f"{arch}.attention.lsa_keep_min": pack_kv_u32(f"{arch}.attention.lsa_keep_min", int(overlay["lsa_keep_min"])),
+            f"{arch}.attention.lsa_keep_frac": pack_kv_f32(f"{arch}.attention.lsa_keep_frac", float(overlay["lsa_keep_frac"])),
+            f"{arch}.attention.lsa_keep_max": pack_kv_u32(f"{arch}.attention.lsa_keep_max", int(overlay["lsa_keep_max"])),
+            f"{arch}.attention.lsa_block": pack_kv_u32(f"{arch}.attention.lsa_block", int(overlay["lsa_block"])),
+            f"{arch}.attention.lsa_sinks": pack_kv_u32(f"{arch}.attention.lsa_sinks", int(overlay["lsa_sinks"])),
+            f"{arch}.attention.lsa_far_bias": pack_kv_f32_arr(f"{arch}.attention.lsa_far_bias", [float(x) for x in overlay["lsa_far_bias"]]),
+        }
 
     kv_blobs: List[bytes] = []
     skip_fields = {"GGUF.version", "GGUF.tensor_count", "GGUF.kv_count"} | set(new_kvs.keys())
@@ -374,23 +414,40 @@ def splice_combined(
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--base-gguf", required=True)
-    ap.add_argument("--donor-overlays", default="", help="Comma-separated AGY-AI68 .gguf donor overlays")
-    ap.add_argument("--attn-overlay", required=True, help="Step 320 adapted_attn.pt overlay")
-    ap.add_argument("--libggml-base", default="/home/jakek/agy-inkmod/build-combined/bin/libggml-base.so.1")
-    ap.add_argument("--dst-gguf", required=True)
+    default_lib = SCRIPT_DIR.parent.parent / "build" / "bin" / "libggml-base.so.1"
+    ap = argparse.ArgumentParser(
+        description="Stream-splice AI6.5NL/AI8H donor overlays and/or InkMod attention overlays into an Inkling 2 Mini GGUF."
+    )
+    ap.add_argument("--base-gguf", required=True, help="Source Inkling 2 Mini GGUF")
+    ap.add_argument("--donor-overlays", default="", help="Comma-separated GGUF donor overlays (optional)")
+    ap.add_argument("--attn-overlay", default="", help="Adapted attention overlay .pt (optional for donor-only splice)")
+    ap.add_argument(
+        "--libggml-base",
+        default=str(default_lib) if default_lib.is_file() else "",
+        help="Path to libggml-base.so.1 (required only for full AI8H weight re-encoding when --bias-only is not set)",
+    )
+    ap.add_argument("--dst-gguf", required=True, help="Destination GGUF path")
+    ap.add_argument(
+        "--bias-only",
+        action="store_true",
+        help="Only write attn_rel_bias + metadata KVs; keep donor/base weights untouched byte-for-byte (no libggml-base.so needed)",
+    )
+    ap.add_argument("--layout", choices=["opt1", "opt2"], default=None, help="Optional layout assertion on overlay layer_modes")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
 
     donors = [Path(p.strip()) for p in args.donor_overlays.split(",") if p.strip()]
+    attn_ov = Path(args.attn_overlay) if args.attn_overlay else None
+    lib_path = Path(args.libggml_base) if args.libggml_base else None
     splice_combined(
         Path(args.base_gguf),
         donors,
-        Path(args.attn_overlay),
-        Path(args.libggml_base),
+        attn_ov,
+        lib_path,
         Path(args.dst_gguf),
         dry_run=args.dry_run,
+        bias_only=args.bias_only,
+        expected_layout=args.layout,
     )
 
 

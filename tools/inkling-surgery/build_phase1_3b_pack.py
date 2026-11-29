@@ -8,13 +8,13 @@ Sources (all public, non-gated HF Datasets Server API, zero credentials):
   4. Long-form narrative books: emozilla/pg19 (train=test split, heldout=validation split)
 
 Guarantees:
-  - Strict zero overlap with /home/jakek/inke21/ prompts (verified by 100-char fingerprinting).
+  - Strict zero overlap with optional eval exclusion prompts (--e21-dir, verified by 100-char fingerprinting).
   - Strict zero overlap between train and held-out validation/eval splits (disjoint splits/offsets
     plus SHA-256 document hash assertion).
   - Mixed 8K (60%) and 16K (40%) real long-context documents + hard multi-hop cross-distance
     reasoning items (2-hop relational chains & cross-section numeric aggregation).
   - Exports 4 domain-separated held-out raw text files (code, docs, math, prose) for local
-    Taichi llama-perplexity 8K/16K/32K head-to-head evaluation against stock 5:1.
+    llama-perplexity 8K/16K/32K head-to-head evaluation against stock 5:1.
 """
 from __future__ import annotations
 
@@ -33,9 +33,9 @@ from tokenizers import Tokenizer
 HF_ROWS_API = "https://datasets-server.huggingface.co/rows"
 
 
-def load_e21_fingerprints(e21_dir: Path, fp_len: int = 100) -> Set[str]:
+def load_e21_fingerprints(e21_dir: Optional[Path], fp_len: int = 100) -> Set[str]:
     fps: Set[str] = set()
-    if not e21_dir.is_dir():
+    if e21_dir is None or not e21_dir.is_dir():
         return fps
     for p in sorted(e21_dir.rglob("*.txt")):
         try:
@@ -373,10 +373,10 @@ def write_heldout_file(path: Path, docs: List[str], max_chars: int = 240_000) ->
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--tokenizer", type=str, default="/mnt/data/inkling2/hf-full/tokenizer.json")
-    ap.add_argument("--e21-dir", type=str, default="/home/jakek/inke21/prompts")
-    ap.add_argument("--out", type=str, default="/home/jakek/agy-inkmod/out/phase1_3b/train_pack_1_3b.pt")
-    ap.add_argument("--heldout-dir", type=str, default="/home/jakek/agy-inkmod/out/phase1_3b/eval_heldout")
+    ap.add_argument("--tokenizer", type=str, required=True, help="Path to Inkling-2-Mini tokenizer.json")
+    ap.add_argument("--e21-dir", type=str, default="", help="Optional eval prompts directory to exclude via fingerprinting")
+    ap.add_argument("--out", type=str, default="./out/phase1_3b/train_pack_1_3b.pt")
+    ap.add_argument("--heldout-dir", type=str, default="./out/phase1_3b/eval_heldout")
     ap.add_argument("--n-kl", type=int, default=128)
     ap.add_argument("--n-val-kl", type=int, default=8)
     ap.add_argument("--n-val-long", type=int, default=8)
@@ -388,8 +388,9 @@ def main() -> None:
 
     t0 = time.time()
     tok = Tokenizer.from_file(args.tokenizer)
-    e21_fps = load_e21_fingerprints(Path(args.e21_dir))
-    print(f"[pack1.3b] loaded {len(e21_fps)} E21 exclusion fingerprints from {args.e21_dir}", flush=True)
+    e21_dir = Path(args.e21_dir) if args.e21_dir.strip() else None
+    e21_fps = load_e21_fingerprints(e21_dir)
+    print(f"[pack1.3b] loaded {len(e21_fps)} E21 exclusion fingerprints from {e21_dir or 'none'}", flush=True)
 
     sess = requests.Session()
     sess.headers.update({"User-Agent": "llamampere-data-builder/1.0"})

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build a clean, leak-free tokenized training pack for Inkling 2 Mini Phase 1.3a surgery.
 
-Strictly excludes /home/jakek/inke21/ (E21 eval corpus). Uses:
+Excludes eval benchmarks. Uses:
   1. Real local C++/Python/docs source files from the repo (packed into 4K..8K KL sequences).
   2. Diverse synthetic long-context multi-needle / cross-file retrieval tasks at 8K..12K
      with ground-truth answer spans placed at distances d in [1500, 10500] so both
@@ -236,10 +236,10 @@ def build_real_long_continuation_items(
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--repo-root", type=str, default="/home/jakek/agy-inkmod/wt")
-    ap.add_argument("--tokenizer", type=str, default="/mnt/data/inkling2/hf-full/tokenizer.json")
-    ap.add_argument("--out", type=str, default="/home/jakek/agy-inkmod/out/phase1_3a_v3/train_pack_v3.pt")
-    ap.add_argument("--heldout-txt", type=str, default="/home/jakek/agy-inkmod/out/phase1_3a_v3/heldout_long_eval.txt")
+    ap.add_argument("--repo-root", type=str, default=str(Path(__file__).resolve().parents[2]))
+    ap.add_argument("--tokenizer", type=str, required=True, help="Path to Inkling-2-Mini tokenizer.json")
+    ap.add_argument("--out", type=str, default="./out/phase1_3a_v3/train_pack_v3.pt")
+    ap.add_argument("--heldout-txt", type=str, default="./out/phase1_3a_v3/heldout_long_eval.txt")
     ap.add_argument("--n-kl", type=int, default=48)
     ap.add_argument("--n-val-kl", type=int, default=4)
     ap.add_argument("--n-val-long", type=int, default=4)
