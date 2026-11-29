@@ -93,12 +93,12 @@ struct nvfp4mt_red<N, 0> {
 };
 
 // decoded half-block h of a row in shared memory (36-byte blocks: scales at 36*(h/2) + 2*(h%2), codes at + 4 + 16*(h%2))
-static __device__ __forceinline__ nvfp4moe_hbd nvfp4mt_hb(const char * row, const int h, const float * ue) {
+static __device__ __forceinline__ nvfp4moe_hbd nvfp4mt_hb(const char * row, const int h) {
     const char * blk = row + 36*(h >> 1);
     const uint32_t * cp = (const uint32_t *) (blk + 4 + 16*(h & 1));
     const uint4 c = make_uint4(cp[0], cp[1], cp[2], cp[3]);
     const uint32_t sc = *(const uint16_t *) (blk + 2*(h & 1));
-    return nvfp4moe_decode(c, sc, ue, 0x03020100, 0x0C080604, 0xFDFEFF00, 0xF4F8FAFC);  // kvalues_mxfp4
+    return nvfp4moe_decode(c, sc, 0x03020100, 0x0C080604, 0xFDFEFF00, 0xF4F8FAFC);  // kvalues_mxfp4
 }
 
 // nvfp4moe_hbd_dot with the q8_1 block split in shared memory: qs[0..3] = lo, qs[4..7] = hi, d8
@@ -135,7 +135,7 @@ static __device__ __forceinline__ void nvfp4mt_load_q8(int4 * lo, int4 * hi, flo
 // gate row, 16..31 the up row; lane j of a half = generic lanes j and j + 16 (half-blocks j + 16q). Writes SITU to act_s.
 template <int T, int NW, int FPW, int D, int NT>
 static __device__ __forceinline__ void nvfp4mt_gu_body(const nvfp4moe_params & P, char * myring, const int4 * xlo,
-        const int4 * xhi, const float * xd, float * act_s, const float * ue, const float scale, const int fl0,
+        const int4 * xhi, const float * xd, float * act_s, const float scale, const int fl0,
         const char * wg, const int fb) {
     constexpr int ROW = NVFP4MT_ROW_GU, NBK = 72, FC = NW*FPW;
     const int lane = threadIdx.x & 31, h = lane >> 4, j = lane & 15;
@@ -161,7 +161,7 @@ static __device__ __forceinline__ void nvfp4mt_gu_body(const nvfp4moe_params & P
         for (int q = 0; q < 5; ++q) {
             const int hb = j + 16*q;
             if (q < 4 || j < 8) {
-                const nvfp4moe_hbd w = nvfp4mt_hb(row, hb, ue);
+                const nvfp4moe_hbd w = nvfp4mt_hb(row, hb);
 #pragma unroll
                 for (int m = 0; m < NT; ++m) {
                     const float p = nvfp4mt_dot(w, xlo[m*NBK + hb], xhi[m*NBK + hb], xd[m*NBK + hb]);
@@ -194,7 +194,7 @@ static __device__ __forceinline__ void nvfp4mt_gu_body(const nvfp4moe_params & P
 }
 
 // grid (F/(NW*FPW), T*8), NW*32 threads. Dynamic shared: xlo, xhi [T][72] int4, ring [NW][D][2592], xd [T][72],
-// act_s [T][NW*FPW], ue4m3 [256]. Reads P.xq (x of the T tokens as q8_1, k_nvfp4moe_xq), writes P.act.
+// act_s [T][NW*FPW]. Reads P.xq (x of the T tokens as q8_1, k_nvfp4moe_xq), writes P.act.
 template <int T, int NW, int FPW, int D>
 static __global__ void __launch_bounds__(NW*32) k_nvfp4mt_gu(const nvfp4moe_params P) {
     constexpr int NBK = 72, FC = NW*FPW;
@@ -205,7 +205,6 @@ static __global__ void __launch_bounds__(NW*32) k_nvfp4mt_gu(const nvfp4moe_para
     char  * ring  = (char *) (xhi + T*NBK);
     float * xd    = (float *) (ring + NW*D*NVFP4MT_STEP);
     float * act_s = xd + T*NBK;
-    float * ue    = act_s + T*FC;
 
     int e;
     const uint64_t mem = nvfp4mt_members(P, e);
@@ -234,18 +233,17 @@ static __global__ void __launch_bounds__(NW*32) k_nvfp4mt_gu(const nvfp4moe_para
         nvfp4mt_commit();
     }
     const float scale = P.s_gu ? P.s_gu[e] : 1.0f;
-    nvfp4moe_fill_ue4m3(ue);
     nvfp4mt_load_q8(xlo, xhi, xd, n, NBK, [&](const int r) { return P.xq + (nvfp4mt_slot(mem, r) >> 3)*NBK; });
     __syncthreads();
     switch (n) {
-        case 1: nvfp4mt_gu_body<T, NW, FPW, D, 1>(P, myring, xlo, xhi, xd, act_s, ue, scale, fl0, wg, fb); break;
-        case 2: if constexpr (T >= 2) nvfp4mt_gu_body<T, NW, FPW, D, 2>(P, myring, xlo, xhi, xd, act_s, ue, scale, fl0, wg, fb); break;
-        case 3: if constexpr (T >= 3) nvfp4mt_gu_body<T, NW, FPW, D, 3>(P, myring, xlo, xhi, xd, act_s, ue, scale, fl0, wg, fb); break;
-        case 4: if constexpr (T >= 4) nvfp4mt_gu_body<T, NW, FPW, D, 4>(P, myring, xlo, xhi, xd, act_s, ue, scale, fl0, wg, fb); break;
-        case 5: if constexpr (T >= 5) nvfp4mt_gu_body<T, NW, FPW, D, 5>(P, myring, xlo, xhi, xd, act_s, ue, scale, fl0, wg, fb); break;
-        case 6: if constexpr (T >= 6) nvfp4mt_gu_body<T, NW, FPW, D, 6>(P, myring, xlo, xhi, xd, act_s, ue, scale, fl0, wg, fb); break;
-        case 7: if constexpr (T >= 7) nvfp4mt_gu_body<T, NW, FPW, D, 7>(P, myring, xlo, xhi, xd, act_s, ue, scale, fl0, wg, fb); break;
-        default: if constexpr (T >= 8) nvfp4mt_gu_body<T, NW, FPW, D, 8>(P, myring, xlo, xhi, xd, act_s, ue, scale, fl0, wg, fb); break;
+        case 1: nvfp4mt_gu_body<T, NW, FPW, D, 1>(P, myring, xlo, xhi, xd, act_s, scale, fl0, wg, fb); break;
+        case 2: if constexpr (T >= 2) nvfp4mt_gu_body<T, NW, FPW, D, 2>(P, myring, xlo, xhi, xd, act_s, scale, fl0, wg, fb); break;
+        case 3: if constexpr (T >= 3) nvfp4mt_gu_body<T, NW, FPW, D, 3>(P, myring, xlo, xhi, xd, act_s, scale, fl0, wg, fb); break;
+        case 4: if constexpr (T >= 4) nvfp4mt_gu_body<T, NW, FPW, D, 4>(P, myring, xlo, xhi, xd, act_s, scale, fl0, wg, fb); break;
+        case 5: if constexpr (T >= 5) nvfp4mt_gu_body<T, NW, FPW, D, 5>(P, myring, xlo, xhi, xd, act_s, scale, fl0, wg, fb); break;
+        case 6: if constexpr (T >= 6) nvfp4mt_gu_body<T, NW, FPW, D, 6>(P, myring, xlo, xhi, xd, act_s, scale, fl0, wg, fb); break;
+        case 7: if constexpr (T >= 7) nvfp4mt_gu_body<T, NW, FPW, D, 7>(P, myring, xlo, xhi, xd, act_s, scale, fl0, wg, fb); break;
+        default: if constexpr (T >= 8) nvfp4mt_gu_body<T, NW, FPW, D, 8>(P, myring, xlo, xhi, xd, act_s, scale, fl0, wg, fb); break;
     }
     nvfp4mt_wait<0>();
     __syncthreads();
@@ -262,14 +260,25 @@ static __global__ void __launch_bounds__(NW*32) k_nvfp4mt_gu(const nvfp4moe_para
 // 8 lanes per row, lane j = generic lanes j + 8a (a < 4): half-blocks j + 8a, and j + 32 for j < 4. Writes e_out.
 template <int T, int NW, int SPW, int D, int NT>
 static __device__ __forceinline__ void nvfp4mt_dn_body(const nvfp4moe_params & P, char * myring, const int4 * alo,
-        const int4 * ahi, const float * ad, const float * ue, const float scale, const char * wd, const int r0,
+        const int4 * ahi, const float * ad, const float scale, const char * wd, const int r0,
         const uint64_t mem) {
     constexpr int ROW = NVFP4MT_ROW_DN, NBF = 36;
     const int lane = threadIdx.x & 31, rq = lane >> 3, j = lane & 7;
-    int sl[NT];
+    // Pack the NT (<= 8) member slot indices (0..63) into two uint32_t registers (1 byte/slot) so
+    // id[q] lookup uses a single PRMT instruction with zero local-stack spills (avoids sl[NT] on stack).
+    uint32_t sl_lo = 0, sl_hi = 0;
+    {
+        uint64_t tmp = mem;
 #pragma unroll
-    for (int m = 0; m < NT; ++m) {
-        sl[m] = nvfp4mt_slot(mem, m);
+        for (int m = 0; m < NT; ++m) {
+            const uint32_t slot = (uint32_t) (__ffsll((long long) tmp) - 1);
+            tmp &= tmp - 1;
+            if (m < 4) {
+                sl_lo |= slot << (8 * m);
+            } else {
+                sl_hi |= slot << (8 * (m - 4));
+            }
+        }
     }
     for (int i = 0; i < SPW; ++i) {
         nvfp4mt_wait<D - 2>();
@@ -291,7 +300,7 @@ static __device__ __forceinline__ void nvfp4mt_dn_body(const nvfp4moe_params & P
         for (int q = 0; q < 5; ++q) {
             const int hb = q < 4 ? j + 8*q : j + 32;
             if (q < 4 || j < 4) {
-                const nvfp4moe_hbd w = nvfp4mt_hb(row, hb, ue);
+                const nvfp4moe_hbd w = nvfp4mt_hb(row, hb);
 #pragma unroll
                 for (int m = 0; m < NT; ++m) {
                     const float p = nvfp4mt_dot(w, alo[m*NBF + hb], ahi[m*NBF + hb], ad[m*NBF + hb]);
@@ -315,18 +324,14 @@ static __device__ __forceinline__ void nvfp4mt_dn_body(const nvfp4moe_params & P
         const int r = r0 + 4*i + rq;
 #pragma unroll
         for (int q = 0; q < NF; ++q) {
-            int s = sl[0];
-#pragma unroll
-            for (int m = 1; m < NT; ++m) {
-                s = id[q] == m ? sl[m] : s;
-            }
+            const int s = (int) (__byte_perm(sl_lo, sl_hi, (uint32_t) id[q]) & 0xFFu);
             P.e_out[(int64_t) ((s >> 3)*P.n_used + (s & 7))*P.K + r] = P.s_dn ? v[q]*scale : v[q];
         }
     }
 }
 
-// grid (K/(NW*SPW*4), T*8), NW*32 threads. Dynamic shared: alo, ahi [T][36] int4, ring [NW][D][2592], ad [T][36],
-// ue4m3 [256]. Reads P.act (SITU output of the member slots), writes P.e_out. Rows contiguous (dn_nb1 == 648).
+// grid (K/(NW*SPW*4), T*8), NW*32 threads. Dynamic shared: alo, ahi [T][36] int4, ring [NW][D][2592], ad [T][36].
+// Reads P.act (SITU output of the member slots), writes P.e_out. Rows contiguous (dn_nb1 == 648).
 template <int T, int NW, int SPW, int D>
 static __global__ void __launch_bounds__(NW*32) k_nvfp4mt_dn(const nvfp4moe_params P) {
     constexpr int NBF = 36;
@@ -336,7 +341,6 @@ static __global__ void __launch_bounds__(NW*32) k_nvfp4mt_dn(const nvfp4moe_para
     int4  * ahi  = alo + T*NBF;
     char  * ring = (char *) (ahi + T*NBF);
     float * ad   = (float *) (ring + NW*D*NVFP4MT_STEP);
-    float * ue   = ad + T*NBF;
 
     int e;
     const uint64_t mem = nvfp4mt_members(P, e);
@@ -363,30 +367,29 @@ static __global__ void __launch_bounds__(NW*32) k_nvfp4mt_dn(const nvfp4moe_para
         nvfp4mt_commit();
     }
     const float scale = P.s_dn ? P.s_dn[e] : 1.0f;
-    nvfp4moe_fill_ue4m3(ue);
     nvfp4mt_load_q8(alo, ahi, ad, n, NBF, [&](const int r) {
         const int s = nvfp4mt_slot(mem, r);
         return P.act + (int64_t) ((s >> 3)*P.n_used + (s & 7))*NBF;
     });
     __syncthreads();
     switch (n) {
-        case 1: nvfp4mt_dn_body<T, NW, SPW, D, 1>(P, myring, alo, ahi, ad, ue, scale, wd, r0, mem); break;
-        case 2: if constexpr (T >= 2) nvfp4mt_dn_body<T, NW, SPW, D, 2>(P, myring, alo, ahi, ad, ue, scale, wd, r0, mem); break;
-        case 3: if constexpr (T >= 3) nvfp4mt_dn_body<T, NW, SPW, D, 3>(P, myring, alo, ahi, ad, ue, scale, wd, r0, mem); break;
-        case 4: if constexpr (T >= 4) nvfp4mt_dn_body<T, NW, SPW, D, 4>(P, myring, alo, ahi, ad, ue, scale, wd, r0, mem); break;
-        case 5: if constexpr (T >= 5) nvfp4mt_dn_body<T, NW, SPW, D, 5>(P, myring, alo, ahi, ad, ue, scale, wd, r0, mem); break;
-        case 6: if constexpr (T >= 6) nvfp4mt_dn_body<T, NW, SPW, D, 6>(P, myring, alo, ahi, ad, ue, scale, wd, r0, mem); break;
-        case 7: if constexpr (T >= 7) nvfp4mt_dn_body<T, NW, SPW, D, 7>(P, myring, alo, ahi, ad, ue, scale, wd, r0, mem); break;
-        default: if constexpr (T >= 8) nvfp4mt_dn_body<T, NW, SPW, D, 8>(P, myring, alo, ahi, ad, ue, scale, wd, r0, mem); break;
+        case 1: nvfp4mt_dn_body<T, NW, SPW, D, 1>(P, myring, alo, ahi, ad, scale, wd, r0, mem); break;
+        case 2: if constexpr (T >= 2) nvfp4mt_dn_body<T, NW, SPW, D, 2>(P, myring, alo, ahi, ad, scale, wd, r0, mem); break;
+        case 3: if constexpr (T >= 3) nvfp4mt_dn_body<T, NW, SPW, D, 3>(P, myring, alo, ahi, ad, scale, wd, r0, mem); break;
+        case 4: if constexpr (T >= 4) nvfp4mt_dn_body<T, NW, SPW, D, 4>(P, myring, alo, ahi, ad, scale, wd, r0, mem); break;
+        case 5: if constexpr (T >= 5) nvfp4mt_dn_body<T, NW, SPW, D, 5>(P, myring, alo, ahi, ad, scale, wd, r0, mem); break;
+        case 6: if constexpr (T >= 6) nvfp4mt_dn_body<T, NW, SPW, D, 6>(P, myring, alo, ahi, ad, scale, wd, r0, mem); break;
+        case 7: if constexpr (T >= 7) nvfp4mt_dn_body<T, NW, SPW, D, 7>(P, myring, alo, ahi, ad, scale, wd, r0, mem); break;
+        default: if constexpr (T >= 8) nvfp4mt_dn_body<T, NW, SPW, D, 8>(P, myring, alo, ahi, ad, scale, wd, r0, mem); break;
     }
     nvfp4mt_wait<0>();
 }
 
 template <int T, int NW, int FPW, int D>
 static constexpr size_t nvfp4mt_gu_smem() {
-    return (size_t) T*72*32 + (size_t) NW*D*NVFP4MT_STEP + (size_t) T*72*4 + (size_t) T*NW*FPW*4 + 256*4;
+    return (size_t) T*72*32 + (size_t) NW*D*NVFP4MT_STEP + (size_t) T*72*4 + (size_t) T*NW*FPW*4;
 }
 template <int T, int NW, int SPW, int D>
 static constexpr size_t nvfp4mt_dn_smem() {
-    return (size_t) T*36*32 + (size_t) NW*D*NVFP4MT_STEP + (size_t) T*36*4 + 256*4;
+    return (size_t) T*36*32 + (size_t) NW*D*NVFP4MT_STEP + (size_t) T*36*4;
 }

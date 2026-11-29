@@ -367,8 +367,9 @@ static void ai4_ampere_width(const uint8_t * W, const int8_t * q, const float * 
     }
 }
 
-// AI+ Turbo v3 gemm_s8_lowreg (ID=true: 128 regs, 2 CTAs/SM, bitwise = rc ai23 ID GEMM) for AIT4_U expert prefill,
-// GGML_CUDA_AI4_LOWREG_ID_MIN_N (64) <= n_tok <= GGML_CUDA_AI4_LOWREG_ID_MAX_N (1024). Kill switch GGML_CUDA_AI4_LOWREG_ID=0. Needs 64-route tiles (forces bn 64).
+// AI+ Turbo v3 gemm_s8_lowreg (ID=true: 128 regs, 2 CTAs/SM, bitwise = rc ai23 ID GEMM) for AIT4_U & AIT3_U expert prefill,
+// GGML_CUDA_AI4_LOWREG_ID_MIN_N (64) <= n_tok <= GGML_CUDA_AI4_LOWREG_ID_MAX_N (1024). Kill switches: GGML_CUDA_AI4_LOWREG_ID=0 (all),
+// GGML_CUDA_AI3_LOWREG_ID=0 (AIT3_U only). Needs 64-route tiles (forces bn 64).
 static bool ai4_lowreg_id(int n_tok) {
     static const bool v = ai4_env_int("GGML_CUDA_AI4_LOWREG_ID", nullptr, 1) != 0;
     static const int mn = ai4_env_int("GGML_CUDA_AI4_LOWREG_ID_MIN_N", nullptr, 64);
@@ -391,6 +392,11 @@ extern "C" GGML_BACKEND_API uint64_t ggml_cuda_ai5_lowreg_id_fire_count(void) {
 }
 extern "C" GGML_BACKEND_API void ggml_cuda_ai5_lowreg_id_reset_fire_count(void) {
     g_ai5_lowreg_id_fires.store(0, std::memory_order_relaxed);
+}
+// Opt-in AIT3_U expert prefill lowreg, GGML_CUDA_AI3_LOWREG_ID=1 (default 0); follows the AIT4_U lowreg token range
+static bool ai3_lowreg_id(int n_tok) {
+    static const bool v = ai4_env_int("GGML_CUDA_AI3_LOWREG_ID", nullptr, 0) != 0;
+    return v && ai4_lowreg_id(n_tok);
 }
 static int ai4_bn128_min() {
     static const int v = ai4_env_int("GGML_CUDA_AI4_BN128_MIN", nullptr, 512);
@@ -2439,8 +2445,16 @@ static void ai4_mm_id_kernels(const uint8_t * W, const int8_t * q, const float *
         }
         ai23_launch_id_gemm<128, LAY, XSH>(W, q, s, Y, M, K, stream, idm, max_tiles);
     } else {
-        if constexpr (LAY == ai4k::LAY_AIT4_U) {
-            if (sms && ai4_lowreg_id(n_tok)) {
+        if constexpr (LAY == ai4k::LAY_AIT4_U || LAY == ai4k::LAY_AIT3_U) {
+            // AIT3_U: an explicit GGML_CUDA_AI23_ID_BN wins here too (same rule as the host tile choice below)
+            const bool use_lowreg = (LAY == ai4k::LAY_AIT4_U) ? ai4_lowreg_id(n_tok) : (ai23_id_bn() == 0 && ai3_lowreg_id(n_tok));
+            if (sms && use_lowreg) {
+                if constexpr (LAY == ai4k::LAY_AIT3_U) {
+                    static std::atomic<bool> said{false};
+                    if (!said.exchange(true)) {
+                        fprintf(stderr, "[ai3-lowreg-id] first launch: tokens=%d M=%d K=%d\n", n_tok, M, K);
+                    }
+                }
                 ai4_turbo::launch_gemm_s8_lowreg<LAY, XSH, true>(W, q, s, Y, M, M, 0, K, stream, idm, max_tiles, sms);
                 return;
             }
@@ -2860,7 +2874,9 @@ void ggml_cuda_mul_mat_id_ai4(ggml_backend_cuda_context & ctx, const ggml_tensor
     }
     if (ampere_grouped) {
         bn = ai4_ampere_bn(n_tok);
-    } else if (sms && src0->type == GGML_TYPE_AIT4_U && bn != ai4k::MMV_ID_BN && !direct && ai4_lowreg_id(n_tok)) {
+    } else if (sms && bn != ai4k::MMV_ID_BN && !direct &&
+            ((src0->type == GGML_TYPE_AIT4_U && ai4_lowreg_id(n_tok)) ||
+             (src0->type == GGML_TYPE_AIT3_U && ai23_id_bn() == 0 && ai3_lowreg_id(n_tok)))) {
         bn = 64;   // gemm_s8_lowreg consumes 64-route tiles
     } else if (sms && src0->type == GGML_TYPE_AIT5_U && bn != ai4k::MMV_ID_BN && !direct && ai5_lowreg_id(n_tok)) {
         bn = 64;   // opt-in GGML_CUDA_AI5_LOWREG_ID=1: gemm_s8_lowreg for AIT5_U, same 64-route tiles
@@ -4336,7 +4352,8 @@ bool ggml_cuda_aif25_supported(const ggml_tensor * op) {
 }
 
 // [PP27] Exact prompt path for AIF25_U. GGML_CUDA_AIF25_MMQ = token tile of magic2::mmq (64, the default; 32 or 128;
-// 0 = off, the old mmv loop), used at N >= GGML_CUDA_AIF25_MMQ_MIN tokens (default 64); GGML_CUDA_AIF25_MMQ_STRIPS =
+// 0 = off, the old mmv loop), used at N >= GGML_CUDA_AIF25_MMQ_MIN tokens (default 64; 33 closes the 33..63
+// gap where aif_narrow stops at 32, opt-in until gated); GGML_CUDA_AIF25_MMQ_STRIPS =
 // 16-row strips per block (1, the default, or 2; tile 128 takes 1). The output is bit-identical to magic2::mmv, which
 // decodes the weights once per 8 tokens. GGML_CUDA_AIF25_MMQ_CHECK=1 (debug; synchronizes, so run it with CUDA graphs
 // off) also runs mmv into a scratch buffer and aborts on the first call whose outputs differ in any bit (logs calls 1-4
@@ -4489,6 +4506,12 @@ void ggml_cuda_mul_mat_aif25(ggml_backend_cuda_context & ctx, const ggml_tensor 
     // [KAIMULTI] the narrow kernel obeys the same kill switches (GGML_CUDA_AIF25_MMQ=0, GGML_CUDA_AIF_RS_MMQ=0) plus its own
     const bool mmq_ok = (!row_scale || aif_rs_mmq()) && tile > 0;
     const bool wide = mmq_ok && N >= aif25_mmq_min();
+    if (wide && N < 64) {   // only reachable with GGML_CUDA_AIF25_MMQ_MIN below the default 64: one line as engagement proof
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true)) {
+            fprintf(stderr, "[aif-mmq-min] first wide prompt launch below 64 tokens: N=%d\n", (int) N);
+        }
+    }
     // [OPT10] GGML_CUDA_AIF_ASYNC=1 (default off): the verify-width tile and the mmv tiling of the widths between 8 and
     // the prompt threshold take the cp.async kernel of aif-async-mmv.cu (bit-identical to mmv; also covered by
     // GGML_CUDA_AIF25_MMQ_CHECK). The mmq kill switches (GGML_CUDA_AIF25_MMQ=0, GGML_CUDA_AIF_RS_MMQ=0) still give mmv.

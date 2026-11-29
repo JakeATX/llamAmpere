@@ -12794,7 +12794,7 @@ static int ggml_cuda_try_fuse_gffn_p9(ggml_backend_cuda_context * ctx, ggml_cgra
     static const bool situ_on = ggml_cuda_inkglue_on("GGML_CUDA_INKGLUE_SITU");   // also off with GGML_CUDA_INKGLUE=0
     ggml_tensor * gu = cgraph->nodes[i];
     if (!ggml_cuda_gffn_p9_on() || !situ_on || gu->op != GGML_OP_MUL_MAT_ID || gu->src[0]->type != GGML_TYPE_NVFP4 ||
-            gu->ne[2] < 512 || gu->type != GGML_TYPE_F32 || !ggml_is_contiguous(gu) || i + 5 >= cgraph->n_nodes) {
+            gu->ne[2] < ggml_cuda_nvfp4pf_min_t() || gu->type != GGML_TYPE_F32 || !ggml_is_contiguous(gu) || i + 5 >= cgraph->n_nodes) {
         return 0;
     }
     const int device = ctx ? ctx->device : ggml_cuda_get_device();

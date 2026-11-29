@@ -519,19 +519,18 @@ static inline float ggml_e8m0_to_fp32_half(uint8_t x) {
 // UE4M3: unsigned, 4 exp bits (bias=7), 3 mantissa bits
 // Returns value * 0.5 to match kvalues_mxfp4 convention (kvalues = 2 * E2M1_float)
 static inline float ggml_ue4m3_to_fp32(uint8_t x) {
-    // TODO: reject invalid unsigned E4M3 scales instead of decoding NaN as zero or ignoring the sign bit.
-    if (x == 0 || x == 0x7F) {
-        return 0.0f;
-    }
-    int   exp = (x >> 3) & 0xF;
-    int   man = x & 0x7;
-    float raw;
-    if (exp == 0) {
-        raw = ldexpf((float) man, -9);
-    } else {
-        raw = ldexpf(1.0f + (float) man / 8.0f, exp - 7);
-    }
-    return raw * 0.5f;
+    // Branchless, bit-exact IEEE-754 decode across all 256 uint8_t values (zero ldexpf, FTZ-safe):
+    //   x == 0x7F -> 0.0f (NaN mapped to 0)
+    //   u = x & 0x7F:
+    //     subnormal (u < 8): (0x3C000000 + (u << 20)) - 2^-7 = u * 2^-10
+    //     normal    (u >= 8): 0x3B800000 + (u << 20)         = (1 + man/8) * 2^(exp - 8)
+    const uint32_t ux     = (uint32_t) x;
+    const uint32_t u      = (ux == 0x7Fu) ? 0u : (ux & 0x7Fu);
+    const uint32_t is_sub = (u < 8u);
+    const uint32_t bits   = (u << 20) + (is_sub ? 0x3C000000u : 0x3B800000u);
+    float val;
+    memcpy(&val, &bits, sizeof(val));
+    return val - (is_sub ? 0.0078125f : 0.0f);
 }
 
 static inline uint8_t ggml_fp32_to_ue4m3(float x) {

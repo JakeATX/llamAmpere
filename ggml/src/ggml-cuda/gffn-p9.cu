@@ -49,7 +49,7 @@ bool ggml_cuda_gffn_p9_supported(int cc, const ggml_tensor * gu, const ggml_tens
     }
     if (src0->type != GGML_TYPE_NVFP4 || src1->type != GGML_TYPE_F32 || gu->type != GGML_TYPE_F32 ||
             ids->type != GGML_TYPE_I32 || K % 128 != 0 || M % 16 != 0 || K > INT_MAX || M > INT_MAX || n_expert <= 0 ||
-            n_expert > NVFP4PF_MAX_EXPERTS || n_tok < 512 || n_tok > INT_MAX || src0->ne[3] != 1 ||
+            n_expert > NVFP4PF_MAX_EXPERTS || n_tok < ggml_cuda_nvfp4pf_min_t() || n_tok > INT_MAX || src0->ne[3] != 1 ||
             src1->ne[2] != n_tok || src1->ne[3] != 1 || ids->ne[2] != 1 || ids->ne[3] != 1) {
         return false;
     }
