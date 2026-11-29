@@ -370,6 +370,10 @@ public:
     // SJMTP: a shared-cell cache (Gemma 4 assistant drafter) over an SJ-KVaRN cache: the source cache, else null
     const llama_kv_cache * get_sj_src() const { return other && other->is_sj_kvarn() ? other : nullptr; }
     const llama_sj_kvarn_config & get_sj_kvarn() const { return sj_kvarn; }
+    // SJSWAPLAIN: the bounded SJ-KVaRN sliding-window cache (identity slots, plain rotated rows, no sealed body)
+    bool is_sj_kvarn_swa() const { return sj_kvarn.enabled() && sj_kvarn_swa; }
+    // SJSWAPLAIN: true on the first call per cache (the per-context "engaged" log line, printed after --fit)
+    bool sj_swa_plain_first_use() const { const bool f = !sj_swa_plain_logged; sj_swa_plain_logged = true; return f; }
     // SJ-KVaRN fused write rotation (#139): cpy_k/cpy_v rotate K/V inside the TQ6_0 cache write
     bool sj_kvarn_fused_rot() const { return sj_kvarn_fused_rot_on; }
     // INKKV candidate A (LLAMA_INKKV_KUNROT): K stored un-rotated, V rotated; the FA node keeps Q un-rotated
@@ -656,6 +660,7 @@ private:
     size_t   sj_kvarn_rec_bytes[2]  = {0, 0}; // per tier (0 interior, 1 edge)
     uint32_t sj_kvarn_n_layers_edge = 0;      // cache layers on tier 1 (first + last edge_layers)
     bool sj_kvarn_swa = false; // bounded, unsealed staging slots with the ordinary SWA mask
+    mutable bool sj_swa_plain_logged = false; // SJSWAPLAIN, see sj_swa_plain_first_use()
     bool sj_kvarn_empty_restore_clear = false; // see set_sj_kvarn_empty_restore_clear
 
     // [NOSEAL] investigation switch LLAMA_SJKVARN_NOSEAL=<model layers>: those layers never seal (tier 1 with the
@@ -1056,6 +1061,8 @@ public:
     ggml_tensor * get_sj_kvarn_body(int32_t il) const;
     const llama_sj_kvarn_config & get_sj_kvarn() const;
     bool sj_kvarn_fused_rot() const; // #139: the cache write rotates K/V (graph skips its K/V WHT)
+    bool is_sj_kvarn_swa() const;    // SJSWAPLAIN (see llama_kv_cache)
+    bool sj_swa_plain_first_use() const;
     bool sj_kvarn_kunrot() const;    // INKKV candidate A: K un-rotated in the cache
     const llama_kv_cache::sj_wush_layer * get_sj_wush(int32_t il) const; // EXPERIMENTAL WUSH-KV
     ggml_tensor * build_input_sj_kvarn_desc(ggml_context * ctx, const llama_ubatch & ubatch) const;
