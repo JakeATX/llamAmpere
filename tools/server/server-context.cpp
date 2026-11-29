@@ -1393,6 +1393,8 @@ struct server_slot {
 
     // bumped whenever this slot's prompt is cleared, restored, erased or replaced (read only when stagger is on)
     uint64_t prompt_state = 0;
+    // prompt_state at the moment id_last_task finished (read only when stagger is on)
+    uint64_t prompt_state_last_task = 0;
 
     void bump_prompt_state() {
         prompt_state = server_warm_stagger::next_slot_state(prompt_state);
@@ -2138,6 +2140,7 @@ struct server_slot {
             ckpt_prefault_end(false);
 
             id_last_task = task->id;
+            prompt_state_last_task = prompt_state;
 
             // do not keep context of the child slots - the parent's context is enough
             // nor of the stateless slots - no task ever reuses it
@@ -7169,8 +7172,10 @@ private:
                     rest.tokens  = slot.task->tokens.clone();
                     rest.id_slot = slot.id;
                     const int id_last = slot.id_last_task;
+                    const uint64_t ps_last = slot.prompt_state_last_task;
                     slot.release();
                     slot.id_last_task = id_last; // the stopped warm task is not a new turn of the conversation
+                    slot.prompt_state_last_task = ps_last;
                     slot.i_batch = -1;
                     park_warm_task(std::move(rest), slot.prompt_state);
                     continue;
@@ -7224,16 +7229,16 @@ private:
                     (other.state == SLOT_STATE_GENERATING ? n_other_writers : n_other_prompt)++;
                 }
             }
-            const auto act = is_parked
-                ? warm_stagger.relaunch_rule(parked_state, slot->prompt_state, n_other_prompt, n_other_writers)
-                : warm_stagger.launch_rule(n_other_prompt, n_other_writers);
+            const uint64_t expected_state = is_parked ? parked_state : slot->prompt_state_last_task;
+            const auto act = warm_stagger.relaunch_rule(expected_state, slot->prompt_state, n_other_prompt, n_other_writers);
             if (act == server_warm_stagger::DROP) {
-                SLT_INF(*slot, "warm prefill dropped: slot prompt changed after park (parked %llu, slot %llu)\n",
-                        (unsigned long long) parked_state, (unsigned long long) slot->prompt_state);
+                SLT_INF(*slot, "warm prefill dropped: slot prompt changed %s (expected %llu, slot %llu)\n",
+                        is_parked ? "after park" : "before warm launch",
+                        (unsigned long long) expected_state, (unsigned long long) slot->prompt_state);
                 return;
             }
             if (slot->id_last_task == task.params.warm_src_task && act == server_warm_stagger::WAIT) {
-                park_warm_task(std::move(task), is_parked ? parked_state : slot->prompt_state);
+                park_warm_task(std::move(task), expected_state);
                 return;
             }
         } else
