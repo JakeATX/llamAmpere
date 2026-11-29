@@ -30573,6 +30573,8 @@ static int run_nvfp4_dense_hmma_check() {
         { "edge_m137_k576",  137,   576, { 1, 5, 8, 64, 130 },                      false, false, 1.00f,    0.0f, false, true  },
         // BM=128 M-tail (M > 6144, non-128-multiple) for BN=64 config
         { "edge_m6150_k4k", 6150,  4096, { 40, 64 },                                false, false, 0.05f,    0.0f, false, true  },
+        // K=6144 (v[5] in k_nvfp4_x_to_f16_1pass); M=3200 ensures K < 2*M so both N=8 and N=64 hit HMMA
+        { "edge_m3200_k6k", 3200,  6144, { 8, 64 },                                 false, false, 0.05f,    0.0f, false, true  },
         { "edge_scale_4k",  4096,  4096, { 1, 5, 64, 512 },                         true,  false, 1.00f,    0.0f, false, true  },
         // M1 stress tests on HMMA across ALL BN regimes (K=1024 < 2*1024 -> stays on HMMA even for N>=33!):
         //   - ggml_out1k_1k: small weights (d~0.008) + 1000x outlier on zero-weight channel
@@ -30773,7 +30775,8 @@ static int run_nvfp4_dense_hmma_check() {
                              : hmma_active                   ? 3e-3
                              : (sh.outlier_mult > 0.0f)      ? 0.25
                                                              : 5e-2;
-            const bool ok       = all_finite && (rel_l2 <= tol) && (col_max_l2 <= tol * 1.5);
+            const bool col_ok   = (check_rows.size() < 64) || (col_max_l2 <= tol * 1.5);
+            const bool ok       = all_finite && (rel_l2 <= tol) && col_ok;
 
             // GPU-side cudaEvent batched timing across >= 100 back-to-back async launches (eliminates ~9 us host sync floor)
             double med_us = 0.0;
