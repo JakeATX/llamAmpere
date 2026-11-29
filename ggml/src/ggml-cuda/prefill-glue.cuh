@@ -31,7 +31,8 @@ bool ggml_cuda_prefill_mmq_take(ggml_backend_cuda_context & ctx, const ggml_tens
 bool ggml_cuda_prefill_situ_launch(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int last,
         const ggml_tensor * g, const ggml_tensor * u, ggml_tensor * out, const ink_situ_params & p);
 bool ggml_cuda_try_fuse_prefill_glu(ggml_backend_cuda_context * ctx, ggml_cgraph * cgraph, int i);
-int  ggml_cuda_try_fuse_prefill_norm(ggml_backend_cuda_context * ctx, ggml_cgraph * cgraph, int i);
+int  ggml_cuda_try_fuse_prefill_norm(ggml_backend_cuda_context * ctx, ggml_cgraph * cgraph, int i,
+        const ggml_cgraph * look_graph = nullptr, int look_skip_begin = -1, int look_skip_end = -1);
 // depth mix + norm: true = an entry for mul was created; quantize into q / s (kf = 0: AI+ H256, 32 / 64: NVFP4PF)
 bool ggml_cuda_prefill_try_mix_norm_actq(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int last,
         const ggml_tensor * mul, int & kf, int8_t ** q, float ** s);
