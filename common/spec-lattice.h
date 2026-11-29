@@ -290,3 +290,47 @@ static inline void common_lattice_walk(const float * lattice, size_t stride, int
         out.push_back((llama_token) row[predecessor]);
     }
 }
+
+// Lossless two-tier acceptance-EMA width switch for lattice drafters (LLAMA_DSPINE_ADAPT_B=1).
+// Uses only past verified acceptance counts so the draft length never depends on current draws.
+struct common_dspine_adapt_params {
+    int32_t lo       = 7;
+    int32_t hi       = 15;
+    float   alpha    = 0.20f;
+    float   up       = 4.0f;
+    float   dn       = 3.2f;
+    bool    start_hi = false;
+};
+
+struct common_dspine_adapt {
+    int32_t cur       = 7;
+    float   ema       = 3.6f;
+    int64_t n_updates = 0;
+    int64_t n_switches = 0;
+
+    void reset(const common_dspine_adapt_params & cfg) {
+        cur        = cfg.start_hi ? cfg.hi : cfg.lo;
+        ema        = cfg.start_hi ? cfg.up : 0.5f * (cfg.up + cfg.dn);
+        n_updates  = 0;
+        n_switches = 0;
+    }
+
+    int32_t update(const common_dspine_adapt_params & cfg, int32_t n_drafted, int32_t n_accepted) {
+        if (n_drafted <= 0) {
+            return cur;
+        }
+        const int32_t acc = std::max<int32_t>(0, std::min(n_accepted, n_drafted));
+        ema += cfg.alpha * ((float) acc - ema);
+        n_updates++;
+        const int32_t prev = cur;
+        if (cur == cfg.lo && ema >= cfg.up) {
+            cur = cfg.hi;
+        } else if (cur == cfg.hi && ema < cfg.dn) {
+            cur = cfg.lo;
+        }
+        if (cur != prev) {
+            n_switches++;
+        }
+        return cur;
+    }
+};

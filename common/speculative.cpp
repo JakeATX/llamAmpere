@@ -1143,6 +1143,14 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     uint64_t             aw_rounds[2] = { 0, 0 }; // rounds drafted at lo / hi
     uint64_t             aw_switch    = 0;
 
+    // [DSPINE-ADAPT-B] two-tier EMA width controller (LLAMA_DSPINE_ADAPT_B=1, default off, never with aw_on): picks lo or hi draft width before drafting
+    // using only past verified acceptance, keeping two CUDA graph shapes and exact output distribution.
+    bool                              dspine_adapt = false;
+    common_dspine_adapt_params        dspine_adapt_cfg;
+    std::vector<common_dspine_adapt>  dspine_adapt_ctrl;
+    std::vector<int32_t>              dspine_adapt_last;
+    std::vector<uint64_t>             dspine_adapt_rounds;
+
     // draft-dspark: the draft carries a Markov head and uses an anchor-first block layout
     const bool is_dspark;
 
@@ -1381,6 +1389,57 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             }
         }
 
+        // [DSPINE-ADAPT-B] second implementation of the DSpine adaptive width (neonspine-e14 9e2bb5727), next to [DSPINE4] aw_*;
+        // LLAMA_DSPINE_ADAPT_B=1 (default off), ignored while LLAMA_DSPINE_ADAPT (aw_on) is set
+        if (const char * env = getenv("LLAMA_DSPINE_ADAPT_B"); is_dflash2 && !has_rnn_context && !aw_on && env && atoi(env) != 0) {
+            dspine_adapt = true;
+            dspine_adapt_cfg.hi = this->params.n_max;
+            if (const char * e = getenv("LLAMA_DSPINE_ADAPT_B_HI"); e && *e) {
+                dspine_adapt_cfg.hi = std::max<int32_t>(1, std::min<int32_t>(atoi(e), this->params.n_max));
+            }
+            const int32_t lo_floor = std::max<int32_t>(1, std::min(this->params.n_min, dspine_adapt_cfg.hi));
+            dspine_adapt_cfg.lo = std::min<int32_t>(7, dspine_adapt_cfg.hi);
+            if (const char * e = getenv("LLAMA_DSPINE_ADAPT_B_LO"); e && *e) {
+                dspine_adapt_cfg.lo = atoi(e);
+            }
+            dspine_adapt_cfg.lo = std::max(lo_floor, std::min(dspine_adapt_cfg.lo, dspine_adapt_cfg.hi));
+            if (const char * e = getenv("LLAMA_DSPINE_ADAPT_B_UP"); e && *e) {
+                const float v = (float) atof(e);
+                if (std::isfinite(v) && v >= 0.0f) {
+                    dspine_adapt_cfg.up = v;
+                }
+            }
+            if (const char * e = getenv("LLAMA_DSPINE_ADAPT_B_DN"); e && *e) {
+                const float v = (float) atof(e);
+                if (std::isfinite(v) && v >= 0.0f) {
+                    dspine_adapt_cfg.dn = v;
+                }
+            }
+            dspine_adapt_cfg.dn = std::min(dspine_adapt_cfg.dn, dspine_adapt_cfg.up);
+            if (const char * e = getenv("LLAMA_DSPINE_ADAPT_B_ALPHA"); e && *e) {
+                const float v = (float) atof(e);
+                if (std::isfinite(v) && v > 0.0f && v <= 1.0f) {
+                    dspine_adapt_cfg.alpha = v;
+                }
+            }
+            if (const char * e = getenv("LLAMA_DSPINE_ADAPT_B_START_HI"); e && atoi(e) != 0) {
+                dspine_adapt_cfg.start_hi = true;
+            }
+            dspine_adapt_ctrl.assign(n_seq, common_dspine_adapt{});
+            for (auto & c : dspine_adapt_ctrl) {
+                c.reset(dspine_adapt_cfg);
+            }
+            dspine_adapt_last.assign(n_seq, 0);
+            dspine_adapt_rounds.assign((size_t) this->params.n_max + 1, 0);
+            LOG_INF("%s: DSpine adaptive width B on (LLAMA_DSPINE_ADAPT_B): lo=%d hi=%d up=%.2f dn=%.2f alpha=%.3f start=%s\n",
+                    __func__, dspine_adapt_cfg.lo, dspine_adapt_cfg.hi, dspine_adapt_cfg.up, dspine_adapt_cfg.dn,
+                    dspine_adapt_cfg.alpha, dspine_adapt_cfg.start_hi ? "hi" : "lo");
+            if (dspine_adapt_cfg.lo >= dspine_adapt_cfg.hi) {
+                LOG_WRN("%s: LLAMA_DSPINE_ADAPT_B is a no-op with lo=%d >= hi=%d (n_max=%d); pass --spec-draft-n-max 15 or set LLAMA_DSPINE_ADAPT_B_LO < hi\n",
+                        __func__, dspine_adapt_cfg.lo, dspine_adapt_cfg.hi, this->params.n_max);
+            }
+        }
+
         if (has_rnn_context) {
             if (ds_adaptive) {
                 // LLAMA_DSPARK_ADAPT=1 can force the adaptive depth without the parse-time defaults: keep the floor in range
@@ -1573,6 +1632,19 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 }
             }
             LOG_INF("lattice planner: drafts by planned length (len:count):%s\n", hist.c_str());
+        }
+        if (dspine_adapt) {
+            std::string hist;
+            for (size_t n = 0; n < dspine_adapt_rounds.size(); ++n) {
+                if (dspine_adapt_rounds[n] > 0) {
+                    hist += string_format(" %zu:%llu", n, (unsigned long long) dspine_adapt_rounds[n]);
+                }
+            }
+            int64_t total_sw = 0;
+            for (const auto & c : dspine_adapt_ctrl) {
+                total_sw += c.n_switches;
+            }
+            LOG_INF("DSpine adaptive width B: drafts by width (w:count):%s, switches=%lld\n", hist.c_str(), (long long) total_sw);
         }
         auto * ctx_dft = this->params.ctx_dft;
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) backend_chains.size(); ++seq_id) {
@@ -1794,6 +1866,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             // per request, like the seed, so two identical requests plan identically
             lattice_calib[seq_id].reset();
             lattice_conf[seq_id].clear();
+        }
+        if (dspine_adapt) {
+            dspine_adapt_ctrl[seq_id].reset(dspine_adapt_cfg);
+            dspine_adapt_last[seq_id] = 0;
         }
 
         const int32_t N = (int32_t) prompt.size();
@@ -2231,7 +2307,15 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 tree_margs[seq_id].chain.clear();
             }
 
-            const int32_t n_draft = params.n_max;
+            int32_t n_draft = params.n_max;
+            if (dspine_adapt && !has_rnn_context) {
+                n_draft = std::min(dspine_adapt_ctrl[seq_id].cur, params.n_max);
+                n_draft = std::max(n_draft, std::min(params.n_min, params.n_max));
+                dspine_adapt_last[seq_id] = 0;
+                if (n_draft >= 0 && (size_t) n_draft < dspine_adapt_rounds.size()) {
+                    dspine_adapt_rounds[n_draft]++;
+                }
+            }
 
             if (has_rnn_context) {
                 // the recurrent head reads a full block; every entry carries the context feature of the committed anchor
@@ -2534,6 +2618,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 if (tm) {
                     // the candidates hold the drafted tokens only when the walk appended to an empty draft
                     tm->chain = n_res0 == 0 && tm->cand.size() == result.size() ? result : llama_tokens();
+                }
+                if (dspine_adapt && !has_rnn_context) {
+                    dspine_adapt_last[seq_id] = (int32_t) result.size();
                 }
                 if (plan) {
                     lattice_conf[seq_id].resize(result.size());
@@ -2938,6 +3025,20 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 drafted = std::min(drafted, (int) n_drafted_ctrl);
             }
             idmu->accept((int) seq_id, drafted, (int) n_accepted);
+        }
+        if (dspine_adapt && !is_other && seq_id >= 0 && seq_id < (llama_seq_id) dspine_adapt_ctrl.size()) {
+            const int32_t last_w    = dspine_adapt_last[seq_id];
+            const int32_t n_drafted = n_drafted_ctrl >= 0 ? std::min<int32_t>(n_drafted_ctrl, last_w) : last_w;
+            const int32_t n_acc     = n_accepted_ctrl >= 0 ? std::min<int32_t>(n_accepted_ctrl, n_accepted) : (int32_t) n_accepted;
+            const int32_t before    = dspine_adapt_ctrl[seq_id].cur;
+            if (n_drafted > 0) {
+                dspine_adapt_ctrl[seq_id].update(dspine_adapt_cfg, n_drafted, n_acc);
+                if (dspine_adapt_ctrl[seq_id].cur != before) {
+                    SPC_DBG("DSpine adaptive width seq %d: %d -> %d (n_draft=%d, n_accepted=%d, ema=%.2f)\n",
+                            (int) seq_id, before, dspine_adapt_ctrl[seq_id].cur, n_drafted, n_acc, dspine_adapt_ctrl[seq_id].ema);
+                }
+            }
+            dspine_adapt_last[seq_id] = 0;
         }
         // INKSPEC2: feed the adaptive depth controller with this seq's own draft; under mode-biased accept the
         // count is capped at the exact-rule count (the first rescue, [MBFIX]) so mb drafts at the depths exact would
