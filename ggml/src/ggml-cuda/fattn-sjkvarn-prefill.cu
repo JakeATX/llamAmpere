@@ -896,8 +896,10 @@ bool ggml_cuda_flash_attn_ext_sj_kvarn_inksj_prefill(ggml_backend_cuda_context &
                 // [I8X] opt-in (GGML_CUDA_FA_I8QK_F16=1, or GGML_CUDA_FA_I8QK_SJ=1): int8 Q.K on the chunk's f16 K/V; INKGQA keeps priority
                 if ((ggml_cuda_fattn_i8qk_f16_enabled() || ggml_cuda_fattn_i8qk_sj_enabled()) &&
                         ggml_cuda_fattn_i8qk_applies_f16kv(ggml_cuda_info().devices[ctx.device].cc, &oc)) {
-                    ggml_cuda_pool_alloc<int8_t> kq_ws(ctx.pool(), (size_t) 2*n_kv*128);
-                    ggml_cuda_flash_attn_ext_i8qk(ctx, &oc, 0, 2, kq_ws.ptr, nullptr);
+                    ggml_cuda_pool_alloc<int8_t> kq_ws(ctx.pool());
+                    void * kq_ptr = plan.i8qk ? (void *) ((char *) scratch_ptr + plan.i8qk_offset)
+                                              : (void *) kq_ws.alloc((size_t) 2*n_kv*128);
+                    ggml_cuda_flash_attn_ext_i8qk(ctx, &oc, 0, 2, kq_ptr, nullptr);
                 } else if (mc.ne[2] != 1 || oc.src[4] != nullptr) { // (a padded GQA tile reads sinks past the view)
                     ggml_cuda_flash_attn_ext_mma_f16_case<128, 128, 64, 1>(ctx, &oc);
                 } else if (g > 4) {

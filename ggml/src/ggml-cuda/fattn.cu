@@ -4607,20 +4607,22 @@ static bool ggml_cuda_flash_attn_ext_i8qk_route(ggml_backend_cuda_context & ctx,
     }
 
     int grp_heads = (int) K->ne[2];
-    if (p.heads == 0 && !k_conv) {
+    if (p.heads == 0 && (!k_conv || !v_conv)) {
         static const size_t f16_cap = [] {
             const char * e = getenv("GGML_CUDA_FA_I8QK_F16_MIB");
             const int mib = (e && *e) ? atoi(e) : 256;
             return mib > 0 ? size_t(mib) << 20 : size_t(-1);
         }();
-        const size_t head_bytes = (size_t) K->ne[1]*K->ne[0];
+        const size_t head_elems = (size_t) K->ne[1]*K->ne[0];
+        const size_t head_bytes = !k_conv ? head_elems : head_elems*sizeof(half);
         if (f16_cap != size_t(-1)) {
             grp_heads = std::max(1, (int) std::min<size_t>(K->ne[2], f16_cap/head_bytes));
         }
-        kq_pool.alloc((size_t) grp_heads*head_bytes);
-    }
-    if (p.heads == 0 && k_conv && !v_conv) {
-        f16_pool.alloc((size_t) K->ne[2]*K->ne[1]*K->ne[0]);
+        if (!k_conv) {
+            kq_pool.alloc((size_t) grp_heads*head_elems);
+        } else {
+            f16_pool.alloc((size_t) grp_heads*head_elems);
+        }
     }
 
     for (int64_t seq = 0; seq < Q->ne[3]; ++seq) {
@@ -4660,9 +4662,13 @@ static bool ggml_cuda_flash_attn_ext_i8qk_route(ggml_backend_cuda_context & ctx,
                 const int heads = std::min(grp_heads, (int) K->ne[2] - first);
                 ggml_cuda_flash_attn_ext_i8qk(ctx, d_seq, first, heads, kq_pool.ptr, ws_v);
             }
+        } else if (!v_conv) {
+            for (int first = 0; first < (int) K->ne[2]; first += grp_heads) {
+                const int heads = std::min(grp_heads, (int) K->ne[2] - first);
+                ggml_cuda_flash_attn_ext_i8qk(ctx, d_seq, first, heads, (void *) want.K, f16_pool.ptr);
+            }
         } else {
-            half * ws_v = v_conv ? (half *) want.V : f16_pool.ptr;
-            ggml_cuda_flash_attn_ext_i8qk(ctx, d_seq, 0, (int) K->ne[2], (void *) want.K, ws_v);
+            ggml_cuda_flash_attn_ext_i8qk(ctx, d_seq, 0, (int) K->ne[2], (void *) want.K, (half *) want.V);
         }
     }
     return true;

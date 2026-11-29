@@ -301,10 +301,11 @@ static bool i8qk_applies_impl(int cc, const ggml_tensor * dst, const bool f16_kv
         return false;
     }
     if (mask != nullptr) {
+        const size_t mask_align = (mask->type == GGML_TYPE_I32 || (!ggml_cuda_fattn_i8qk_f16_enabled() && !ext)) ? 4 : sizeof(half);
         if ((mask->type != GGML_TYPE_F16 && mask->type != GGML_TYPE_I32) ||
                 mask->nb[0] != (mask->type == GGML_TYPE_I32 ? sizeof(uint32_t) : sizeof(half)) ||
                 mask->ne[0]*(mask->type == GGML_TYPE_I32 ? 32 : 1) < K->ne[1] || mask->ne[1] < Q->ne[1] ||
-                mask->nb[1] % 4 != 0 || (uintptr_t) mask->data % 4 != 0) {
+                mask->nb[1] % mask_align != 0 || (uintptr_t) mask->data % mask_align != 0) {
             return false;
         }
         if (!ext) {
@@ -313,9 +314,9 @@ static bool i8qk_applies_impl(int cc, const ggml_tensor * dst, const bool f16_kv
             }
         } else {
             if (mask->ne[2] < 1 || mask->ne[2] > 65535 ||
-                    (mask->ne[2] > 1 && mask->nb[2] % 4 != 0) ||
+                    (mask->ne[2] > 1 && mask->nb[2] % mask_align != 0) ||
                     (mask->ne[3] != 1 && mask->ne[3] != Q->ne[3]) ||
-                    (mask->ne[3] > 1 && mask->nb[3] % 4 != 0)) {
+                    (mask->ne[3] > 1 && mask->nb[3] % mask_align != 0)) {
                 return false;
             }
         }
@@ -700,26 +701,22 @@ static __global__ void i8qk_k_codebook(const char * __restrict__ K, const int64_
 }
 
 // A negative row stride tags packed words; positive strides retain the f16 reader.
-static __device__ __forceinline__ float2 i8qk_mask_pair(const half * mask, const int64_t stride, const int q, const int k) {
-    if (stride < 0) {
-        const uint32_t * row = (const uint32_t *) mask + int64_t(q)*(-stride);
-        const uint32_t bits = row[k >> 5] >> (k & 31);
-        return make_float2((bits & 1u) ? 0.0f : -INFINITY, (bits & 2u) ? 0.0f : -INFINITY);
-    }
-    return __half22float2(*(const half2 *) (mask + int64_t(q)*stride + k));
-}
-
 static __device__ __forceinline__ float2 i8qk_mask_pair_safe(const half * mask, const int64_t stride, const int q, const int k,
                                                              const int n_kv) {
-    if (k + 1 < n_kv) {
-        return i8qk_mask_pair(mask, stride, q, k);
-    }
     if (stride < 0) {
         const uint32_t * row = (const uint32_t *) mask + int64_t(q)*(-stride);
         const uint32_t bits = row[k >> 5] >> (k & 31);
-        return make_float2((bits & 1u) ? 0.0f : -INFINITY, -INFINITY);
+        return make_float2((bits & 1u) ? 0.0f : -INFINITY,
+                           (k + 1 < n_kv && (bits & 2u)) ? 0.0f : -INFINITY);
     }
-    return make_float2(__half2float(mask[int64_t(q)*stride + k]), -INFINITY);
+    const half * p = mask + int64_t(q)*stride + k;
+    if (k + 1 < n_kv) {
+        if (((uintptr_t) p & 3) == 0) {
+            return __half22float2(*(const half2 *) p);
+        }
+        return make_float2(__half2float(p[0]), __half2float(p[1]));
+    }
+    return make_float2(__half2float(p[0]), -INFINITY);
 }
 
 // Per (mask plane, query tile, KV tile) mask class: 0 = every visible element -inf (skip), 1 = all 0 (no mask), 2 = mixed.
