@@ -29,6 +29,7 @@
 #include "../src/llama-mtp-chain-sample.h" // [#69] sampled chain: host re-derivation
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cmath>
 #include <condition_variable>
@@ -6401,6 +6402,20 @@ common_params common_base_params_to_speculative(const common_params & params) {
         if (params_spec.cpuparams.n_threads > 0) {
             result.cpuparams.n_threads       = params_spec.cpuparams.n_threads;
             result.cpuparams_batch.n_threads = params_spec.cpuparams_batch.n_threads;
+        }
+        // engage proof for A/B screens (LLAMA_PRESET_DRAFT_TB1, common/preset.cpp): printed where the draft context's
+        // threads are set, so it shows whether the 1 batch thread really reached the drafter
+        if (const char * tb1 = std::getenv("LLAMA_PRESET_DRAFT_TB1"); tb1 && std::string(tb1) == "1") {
+            static std::atomic<bool> tb1_logged{false};
+            if (!tb1_logged.exchange(true)) {
+                if (result.cpuparams_batch.n_threads == 1) {
+                    LOG_WRN("LLAMA_PRESET_DRAFT_TB1_ENGAGED: draft context batch threads 1 (draft threads %d)\n",
+                            result.cpuparams.n_threads);
+                } else {
+                    LOG_WRN("LLAMA_PRESET_DRAFT_TB1=1 not taken: draft context batch threads %d (draft threads %d)\n",
+                            result.cpuparams_batch.n_threads, result.cpuparams.n_threads);
+                }
+            }
         }
     }
 

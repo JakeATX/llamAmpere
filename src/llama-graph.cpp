@@ -10297,6 +10297,12 @@ ggml_tensor * llm_graph_context::build_rs_all(
         // layer of this graph stores (each layer stores only into its own plane, after its own read)
         inp->r_rows_all = ggml_get_rows(ctx0, const_cast<ggml_tensor *>(r_all), inp->s_copy_all);
         ggml_set_name(inp->r_rows_all, "rs_rows_all");
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true)) {
+            // engage proof for A/B screens (WARN: llama-server drops INFO lines)
+            LLAMA_LOG_WARN("LLAMA_INKLING2_CONV_GATHER_ENGAGED: one conv-history gather for %lld layers (n_embd_r=%d, n_seqs=%d)\n",
+                    (long long) r_all->ne[2], state_size, n_seqs);
+        }
         ggml_build_forward_expand(gf, inp->r_rows_all);
     }
     const size_t il = s->view_offs / r_all->nb[2];
