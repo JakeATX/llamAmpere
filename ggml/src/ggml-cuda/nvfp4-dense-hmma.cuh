@@ -31,3 +31,7 @@ bool ggml_cuda_nvfp4_dense_t1_glu_try(
         const ggml_tensor * s_up, const ggml_tensor * s_gate,
         const ggml_tensor * b_up, const ggml_tensor * b_gate,
         ggml_glu_op glu_op, float glu_limit);
+
+// GPU-side cudaEvent timing helpers for test-backend-ops microbenchmark (eliminates host-sync floor)
+extern "C" GGML_BACKEND_API void * ggml_cuda_nvfp4_event_start(ggml_backend_t backend);
+extern "C" GGML_BACKEND_API double ggml_cuda_nvfp4_event_stop_us(ggml_backend_t backend, void * start_evt);

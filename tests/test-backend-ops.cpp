@@ -28,6 +28,9 @@
 #include "../ggml/src/ggml-ai4.h"
 #include "../ggml/src/ggml-ait.h"
 #include "../src/llama-lsa-gather.h"
+#if defined(__linux__)
+#include <dlfcn.h>
+#endif
 
 #include <algorithm>
 #include <numeric>
@@ -22260,16 +22263,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_w4a8(GGML_TYPE_NVFP4, GGML_TYPE_F32, 64, 16, 512));
     test_cases.emplace_back(new test_mul_mat_w4a4(GGML_TYPE_NVFP4, GGML_TYPE_F32, 32,  1, 256));
     test_cases.emplace_back(new test_mul_mat_w4a4(GGML_TYPE_NVFP4, GGML_TYPE_F32, 32, 32, 256));
-    // Dense NVFP4 (Ampere HMMA + T=1 ring): K % 64 == 0 incl. K=576, non-16-multiple M, T=1/5/8/64
-    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32,  137,  1,  576));
-    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32,  137,  5,  576));
-    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32,  137,  8,  576));
-    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32,  137, 64,  576));
-    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32, 4096,  1, 4096));
-    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32, 4096,  5, 4096));
-    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32, 4096,  8, 4096));
-    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32, 4096, 64, 4096));
-    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32, 5120,  5, 5120));
+    // Dense NVFP4 (Ampere HMMA + T=1 ring): explicit bs={1,1}, nr={1,1} (src0->ne[2]==1 -> reaches HMMA!),
+    // plus one 3D-src1 case nr={4,1} (N = 2 * 4 = 8) to exercise N = ne[1]*ne[2]*ne[3].
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32,  137,  1,  576, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32,  137,  5,  576, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32,  137,  8,  576, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32,  137, 64,  576, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32,  137,  2,  576, {1, 1}, {4, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32, 4096,  1, 4096, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32, 4096,  5, 4096, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32, 4096,  8, 4096, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32, 4096, 64, 4096, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32, 5120,  5, 5120, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat_id_w4a8(GGML_TYPE_NVFP4, GGML_TYPE_F32, 8, 2, false, 32, 32, 256));
     test_cases.emplace_back(new test_mul_mat_id_w4a8(GGML_TYPE_NVFP4, GGML_TYPE_F32, 4, 2, true,  64, 16, 256));
     test_cases.emplace_back(new test_mul_mat_id_w4a4(GGML_TYPE_NVFP4, GGML_TYPE_F32, 8, 2, false, 32, 32, 256));
@@ -30531,10 +30536,22 @@ static int run_nvfp4_dense_hmma_check() {
     const bool dense_on = !env_on || !*env_on || atoi(env_on) != 0;
     const char * env_t1 = getenv("GGML_CUDA_NVFP4_DENSE_T1");
     const bool t1_on    = env_t1 && *env_t1 && atoi(env_t1) != 0;
+    const char * env_vf = getenv("GGML_CUDA_NVFP4_DENSE_VERIFY");
+    const bool verify_on = !env_vf || !*env_vf || atoi(env_vf) != 0;
     const bool quick    = getenv("GGML_TEST_NVFP4_DENSE_QUICK") != nullptr &&
                           atoi(getenv("GGML_TEST_NVFP4_DENSE_QUICK")) != 0;
     const bool bench_only = getenv("GGML_TEST_NVFP4_DENSE_BENCH_ONLY") != nullptr &&
                             atoi(getenv("GGML_TEST_NVFP4_DENSE_BENCH_ONLY")) != 0;
+
+    using ev_start_fn = void * (*)(ggml_backend_t);
+    using ev_stop_fn  = double (*)(ggml_backend_t, void *);
+    ev_start_fn ev_start = nullptr;
+    ev_stop_fn  ev_stop  = nullptr;
+#if defined(__linux__)
+    ev_start = reinterpret_cast<ev_start_fn>(dlsym(RTLD_DEFAULT, "ggml_cuda_nvfp4_event_start"));
+    ev_stop  = reinterpret_cast<ev_stop_fn>(dlsym(RTLD_DEFAULT,  "ggml_cuda_nvfp4_event_stop_us"));
+#endif
+    const bool use_cuda_events = (ev_start != nullptr && ev_stop != nullptr);
 
     struct dense_shape {
         const char * name;
@@ -30546,28 +30563,36 @@ static int run_nvfp4_dense_hmma_check() {
         float w_scale;
         float outlier_mult;
         bool force_subnorm_d;
+        bool zero_outlier_w;
     };
 
     std::vector<dense_shape> shapes = {
-        { "edge_m1_k64",       1,    64, { 1, 3, 17 },                      false, false, 1.00f,    0.0f, false },
-        { "edge_m137_k576",  137,   576, { 1, 5, 8, 64, 130 },              false, false, 1.00f,    0.0f, false },
-        { "edge_scale_4k",  4096,  4096, { 1, 5, 64, 512 },                 true,  false, 1.00f,    0.0f, false },
-        // M1 stress tests: realistic ggml-quantized small weights (d ~ 0.008) & UE4M3 subnormals (d=1..7)
-        // with adversarial 1000x activation outliers on zero-weight channels
-        { "ggml_out1k_4k",   512,  4096, { 1, 5, 8, 64 },                   false, false, 0.02f, 1000.0f, false },
-        { "subn_out1k_4k",   512,  4096, { 1, 5, 8, 64 },                   false, false, 0.02f, 1000.0f, true  },
-        // M4 small-M attn_k/v shapes
-        { "attn_1024x4096", 1024,  4096, { 1, 2, 4, 5, 8, 64, 512 },        false, true,  0.05f,    0.0f, false },
-        { "attn_1024x5120", 1024,  5120, { 1, 2, 4, 5, 8, 64, 512 },        false, true,  0.05f,    0.0f, false },
-        { "k576_2304x576",  2304,   576, { 1, 5, 8, 64, 512, 1024 },        false, true,  0.05f,    0.0f, false },
-        { "l8b_4096x4096",  4096,  4096, { 1, 5, 8, 64, 512, 1024 },        false, true,  0.05f,    0.0f, false },
-        { "q27_5120x5120",  5120,  5120, { 1, 5, 8, 64, 512, 1024 },        false, true,  0.05f,    0.0f, false },
-        { "l70_8192x8192",  8192,  8192, { 1, 5, 8, 64, 512, 1024 },        false, true,  0.05f,    0.0f, false },
-        { "l8b_14336x4096",14336,  4096, { 1, 5, 8, 64, 512, 1024 },        false, true,  0.05f,    0.0f, false },
-        { "l8b_4096x14336", 4096, 14336, { 1, 5, 8, 64, 512, 1024 },        false, true,  0.05f,    0.0f, false },
-        { "q27_17408x5120",17408,  5120, { 1, 5, 8, 64, 512, 1024 },        false, true,  0.05f,    0.0f, false },
-        { "q27_5120x17408", 5120, 17408, { 1, 5, 8, 64, 512, 1024 },        false, true,  0.05f,    0.0f, false },
-        { "lmh_262144x5120",262144,5120, { 1, 5, 8, 64, 512 },              false, true,  0.05f,    0.0f, false },
+        { "edge_m1_k64",       1,    64, { 1, 3, 17 },                              false, false, 1.00f,    0.0f, false, true  },
+        // Non-16-multiple M-tail that stays on HMMA across ALL tile configs (BN=8/16/32/64/128; K=256 < 2*137)
+        { "edge_m137_k256",  137,   256, { 1, 5, 8, 16, 32, 40, 64, 130 },          false, false, 1.00f,    0.0f, false, true  },
+        { "edge_m137_k576",  137,   576, { 1, 5, 8, 64, 130 },                      false, false, 1.00f,    0.0f, false, true  },
+        // BM=128 M-tail (M > 6144, non-128-multiple) for BN=64 config
+        { "edge_m6150_k4k", 6150,  4096, { 40, 64 },                                false, false, 0.05f,    0.0f, false, true  },
+        { "edge_scale_4k",  4096,  4096, { 1, 5, 64, 512 },                         true,  false, 1.00f,    0.0f, false, true  },
+        // M1 stress tests on HMMA across ALL BN regimes (K=1024 < 2*1024 -> stays on HMMA even for N>=33!):
+        //   - ggml_out1k_1k: small weights (d~0.008) + 1000x outlier on zero-weight channel
+        //   - subn_out1k_1k: UE4M3 subnormal scales (d=1..7) + 1000x outlier on zero-weight channel
+        //   - ggml_nzout_1k: small weights + 1000x outlier on NONZERO-weight channel (large-term accum check)
+        { "ggml_out1k_1k",  1024,  1024, { 1, 5, 8, 16, 32, 64, 130, 512 },         false, false, 0.02f, 1000.0f, false, true  },
+        { "subn_out1k_1k",  1024,  1024, { 1, 5, 8, 16, 32, 64, 130, 512 },         false, false, 0.02f, 1000.0f, true,  true  },
+        { "ggml_nzout_1k",  1024,  1024, { 1, 5, 8, 16, 32, 64, 130, 512 },         false, false, 0.02f, 1000.0f, false, false },
+        // M4 small-M attn_k/v + MJ3 T=16/24/32 4-user verify coverage
+        { "attn_1024x4096", 1024,  4096, { 1, 2, 4, 5, 8, 16, 24, 32, 64, 512 },    false, true,  0.05f,    0.0f, false, true  },
+        { "attn_1024x5120", 1024,  5120, { 1, 2, 4, 5, 8, 16, 24, 32, 64, 512 },    false, true,  0.05f,    0.0f, false, true  },
+        { "k576_2304x576",  2304,   576, { 1, 5, 8, 16, 32, 64, 512, 1024 },        false, true,  0.05f,    0.0f, false, true  },
+        { "l8b_4096x4096",  4096,  4096, { 1, 5, 8, 16, 24, 32, 64, 512, 1024 },    false, true,  0.05f,    0.0f, false, true  },
+        { "q27_5120x5120",  5120,  5120, { 1, 5, 8, 16, 24, 32, 64, 512, 1024 },    false, true,  0.05f,    0.0f, false, true  },
+        { "l70_8192x8192",  8192,  8192, { 1, 5, 8, 16, 24, 32, 64, 512, 1024 },    false, true,  0.05f,    0.0f, false, true  },
+        { "l8b_14336x4096",14336,  4096, { 1, 5, 8, 16, 24, 32, 64, 512, 1024 },    false, true,  0.05f,    0.0f, false, true  },
+        { "l8b_4096x14336", 4096, 14336, { 1, 5, 8, 16, 24, 32, 64, 512, 1024 },    false, true,  0.05f,    0.0f, false, true  },
+        { "q27_17408x5120",17408,  5120, { 1, 5, 8, 16, 24, 32, 64, 512, 1024 },    false, true,  0.05f,    0.0f, false, true  },
+        { "q27_5120x17408", 5120, 17408, { 1, 5, 8, 16, 24, 32, 64, 512, 1024 },    false, true,  0.05f,    0.0f, false, true  },
+        { "lmh_262144x5120",262144,5120, { 1, 5, 8, 64, 512 },                      false, true,  0.05f,    0.0f, false, true  },
     };
     if (bench_only) {
         shapes.erase(std::remove_if(shapes.begin(), shapes.end(),
@@ -30575,8 +30600,8 @@ static int run_nvfp4_dense_hmma_check() {
     }
     if (quick) {
         for (auto & s : shapes) {
-            if (s.Ns.size() > 3) {
-                s.Ns = { 1, 5, 64 };
+            if (s.Ns.size() > 4) {
+                s.Ns = { 1, 5, 8, 64 };
             }
         }
     }
@@ -30585,10 +30610,11 @@ static int run_nvfp4_dense_hmma_check() {
     const size_t blk_sz = ggml_type_size(GGML_TYPE_NVFP4);
     const int64_t qk = ggml_blck_size(GGML_TYPE_NVFP4);
 
-    printf("nvfp4_dense_hmma mode=%s (GGML_CUDA_NVFP4_DENSE_HMMA=%d)\n",
-            dense_on ? "ON" : "OFF_LEGACY", dense_on ? 1 : 0);
+    printf("nvfp4_dense_hmma mode=%s (GGML_CUDA_NVFP4_DENSE_HMMA=%d T1=%d timing=%s)\n",
+            dense_on ? "ON" : "OFF_LEGACY", dense_on ? 1 : 0, t1_on ? 1 : 0,
+            use_cuda_events ? "cudaEvent" : "batched_clock");
     printf("%-16s %7s %6s %5s %3s | %10s %10s | %9s %8s %7s | %s\n",
-            "shape", "M", "K", "T", "sc", "rel_l2", "max_abs", "med_us", "GB/s", "TFLOPS", "status");
+            "shape", "M", "K", "T", "sc", "rel_l2", "col_maxL2", "med_us", "GB/s", "TFLOPS", "status");
 
     int total = 0;
     int passed = 0;
@@ -30612,9 +30638,9 @@ static int run_nvfp4_dense_hmma_check() {
                 for (int64_t k = 0; k < K; ++k) {
                     tmp_f32[(size_t) k] = dist(rng) * row_scale;
                 }
-                if (sh.outlier_mult > 0.0f) {
+                if (sh.outlier_mult > 0.0f && sh.zero_outlier_w) {
                     if (K > 17)   { tmp_f32[17]   = 0.0f; }
-                    if (K > 1029) { tmp_f32[1029] = 0.0f; }
+                    if (K > 529)  { tmp_f32[529]  = 0.0f; }
                 }
                 uint8_t * dst_row = h_w.data() + (size_t) r * (size_t) row_bytes;
                 tt->from_float_ref(tmp_f32.data(), dst_row, K);
@@ -30688,7 +30714,7 @@ static int run_nvfp4_dense_hmma_check() {
                 }
                 if (sh.outlier_mult > 0.0f) {
                     if (K > 17)   { h_x[(size_t) c * (size_t) K + 17]   =  sh.outlier_mult; }
-                    if (K > 1029) { h_x[(size_t) c * (size_t) K + 1029] = -sh.outlier_mult * 0.7f; }
+                    if (K > 529)  { h_x[(size_t) c * (size_t) K + 529]  = -sh.outlier_mult * 0.7f; }
                 }
             }
 
@@ -30716,10 +30742,11 @@ static int run_nvfp4_dense_hmma_check() {
 
             double sum_sq_err = 0.0;
             double sum_sq_ref = 0.0;
-            double max_abs    = 0.0;
+            double col_max_l2 = 0.0;
             for (int64_t c = 0; c < N; ++c) {
                 const float * xc = h_x.data() + (size_t) c * (size_t) K;
                 const float * yc = h_y.data() + (size_t) c * (size_t) M;
+                double c_err2 = 0.0, c_ref2 = 0.0;
                 for (size_t ri = 0; ri < check_rows.size(); ++ri) {
                     const float * wr = ref_w_f32.data() + ri * (size_t) K;
                     double acc = 0.0;
@@ -30729,38 +30756,60 @@ static int run_nvfp4_dense_hmma_check() {
                     const double ref = acc * (double) scale_val;
                     const double got = (double) yc[check_rows[ri]];
                     const double err = fabs(got - ref);
-                    sum_sq_err += err * err;
-                    sum_sq_ref += ref * ref;
-                    if (err > max_abs) { max_abs = err; }
+                    c_err2 += err * err;
+                    c_ref2 += ref * ref;
                 }
+                sum_sq_err += c_err2;
+                sum_sq_ref += c_ref2;
+                const double col_l2 = (c_ref2 > 0.0) ? sqrt(c_err2 / c_ref2) : sqrt(c_err2);
+                if (col_l2 > col_max_l2) { col_max_l2 = col_l2; }
             }
             const double rel_l2 = (sum_sq_ref > 0.0) ? sqrt(sum_sq_err / sum_sq_ref) : sqrt(sum_sq_err);
-            const bool hmma_active = dense_on && ((N == 1 && t1_on) || (N >= 2 && !(N >= 33 && K >= 2 * M)));
+            const bool hmma_active = dense_on && (
+                (N == 1 && t1_on) ||
+                (N >= 2 && N <= 8 && verify_on) ||
+                (N >= 9 && !(N >= 33 && K >= 2 * M)));
             const double tol = (dense_on && N == 1 && t1_on) ? 1e-4
                              : hmma_active                   ? 3e-3
                              : (sh.outlier_mult > 0.0f)      ? 0.25
                                                              : 5e-2;
-            const bool ok       = all_finite && (rel_l2 <= tol);
+            const bool ok       = all_finite && (rel_l2 <= tol) && (col_max_l2 <= tol * 1.5);
 
-            // Timed benchmark (median over 15 runs after 5 warmups)
+            // GPU-side cudaEvent batched timing across >= 100 back-to-back async launches (eliminates ~9 us host sync floor)
             double med_us = 0.0;
             double gbps   = 0.0;
             double tflops = 0.0;
             if (sh.bench) {
-                const int n_warm = 5;
-                const int n_iter = (N >= 512 && M >= 14336) ? 11 : 21;
+                const int64_t ops_est = M * K * N;
+                const int n_warm  = 10;
+                const int n_batch = (ops_est <= 20000000000LL) ? 100
+                                  : (ops_est <= 100000000000LL) ? 30 : 10;
+                const int n_trials = 5;
                 for (int it = 0; it < n_warm; ++it) {
-                    ggml_backend_graph_compute(be, gf);
+                    ggml_backend_graph_compute_async(be, gf);
                 }
                 ggml_backend_synchronize(be);
                 std::vector<double> us_list;
-                us_list.reserve((size_t) n_iter);
-                for (int it = 0; it < n_iter; ++it) {
-                    const auto t0 = std::chrono::steady_clock::now();
-                    ggml_backend_graph_compute(be, gf);
-                    ggml_backend_synchronize(be);
-                    const auto t1 = std::chrono::steady_clock::now();
-                    us_list.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+                us_list.reserve((size_t) n_trials);
+                for (int tr = 0; tr < n_trials; ++tr) {
+                    double batch_us = -1.0;
+                    if (use_cuda_events) {
+                        void * ev = ev_start(be);
+                        for (int b = 0; b < n_batch; ++b) {
+                            ggml_backend_graph_compute_async(be, gf);
+                        }
+                        batch_us = ev_stop(be, ev);
+                    }
+                    if (batch_us <= 0.0) {
+                        const auto t0 = std::chrono::steady_clock::now();
+                        for (int b = 0; b < n_batch; ++b) {
+                            ggml_backend_graph_compute_async(be, gf);
+                        }
+                        ggml_backend_synchronize(be);
+                        const auto t1 = std::chrono::steady_clock::now();
+                        batch_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
+                    }
+                    us_list.push_back(batch_us / (double) n_batch);
                 }
                 std::sort(us_list.begin(), us_list.end());
                 med_us = us_list[us_list.size() / 2];
@@ -30774,7 +30823,7 @@ static int run_nvfp4_dense_hmma_check() {
 
             printf("%-16s %7lld %6lld %5lld %3s | %10.3e %10.3e | %9.1f %8.1f %7.2f | %s\n",
                     sh.name, (long long) M, (long long) K, (long long) N, sh.with_scale ? "yes" : "no",
-                    rel_l2, max_abs, med_us, gbps, tflops, ok ? "PASS" : "FAIL");
+                    rel_l2, col_max_l2, med_us, gbps, tflops, ok ? "PASS" : "FAIL");
             fflush(stdout);
 
             if (ok) { ++passed; } else { ++fails; }

@@ -10,6 +10,7 @@
 #include "nvfp4-dense-hmma.cuh"
 #include "nvfp4-x-f16.cuh"
 #include "unary.cuh"
+#include "ggml-backend-impl.h"
 
 #include <cuda_fp16.h>
 #include <atomic>
@@ -109,9 +110,6 @@ bool ggml_cuda_nvfp4_dense_hmma_can_run(
     if (src1->data != nullptr && ((uintptr_t) src1->data & 15u) != 0u) {
         return false;
     }
-    if ((N + 7) / 8 > 65535 && N <= 8) {
-        return false;
-    }
     if ((N + 127) / 128 > 65535) {
         return false;
     }
@@ -120,88 +118,58 @@ bool ggml_cuda_nvfp4_dense_hmma_can_run(
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
-#define NVFP4_DENSE_NO_SM80 1
-#endif
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 
 static __device__ __forceinline__ void dense_cp16(void * s, const void * g, const bool pred) {
-#ifdef NVFP4_DENSE_NO_SM80
-    *(int4 *) s = pred ? *(const int4 *) g : make_int4(0, 0, 0, 0);
-#else
     const unsigned sa = (unsigned) __cvta_generic_to_shared(s);
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(sa), "l"(g), "r"(pred ? 16 : 0) : "memory");
-#endif
 }
 
 static __device__ __forceinline__ void dense_cp4(void * s, const void * g, const bool pred) {
-#ifdef NVFP4_DENSE_NO_SM80
-    *(uint32_t *) s = pred ? *(const uint32_t *) g : 0u;
-#else
     const unsigned sa = (unsigned) __cvta_generic_to_shared(s);
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" :: "r"(sa), "l"(g), "r"(pred ? 4 : 0) : "memory");
-#endif
 }
 
 static __device__ __forceinline__ void dense_commit() {
-#ifndef NVFP4_DENSE_NO_SM80
     asm volatile("cp.async.commit_group;\n" ::: "memory");
-#endif
 }
 
 template <int N>
 static __device__ __forceinline__ void dense_wait() {
-#ifndef NVFP4_DENSE_NO_SM80
     asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory");
-#endif
 }
 
 static __device__ __forceinline__ void dense_ldm_x2(uint32_t & r0, uint32_t & r1, const void * ptr) {
-#ifdef NVFP4_DENSE_NO_SM80
-    r0 = r1 = 0u;
-    (void) ptr;
-#else
     const unsigned sa = (unsigned) __cvta_generic_to_shared(ptr);
     asm volatile("ldmatrix.sync.aligned.x2.m8n8.shared.b16 {%0, %1}, [%2];\n"
         : "=r"(r0), "=r"(r1) : "r"(sa));
-#endif
 }
 
 static __device__ __forceinline__ void dense_ldm_x4(uint32_t & r0, uint32_t & r1, uint32_t & r2, uint32_t & r3, const void * ptr) {
-#ifdef NVFP4_DENSE_NO_SM80
-    r0 = r1 = r2 = r3 = 0u;
-    (void) ptr;
-#else
     const unsigned sa = (unsigned) __cvta_generic_to_shared(ptr);
     asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0, %1, %2, %3}, [%4];\n"
         : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(sa));
-#endif
 }
 
 static __device__ __forceinline__ void dense_mma_m16n8k16_f16(
         uint32_t (&d)[2], const uint32_t (&a)[4], const uint32_t b0, const uint32_t b1, const uint32_t (&c)[2]) {
-#ifdef NVFP4_DENSE_NO_SM80
-    d[0] = c[0]; d[1] = c[1];
-    (void) a; (void) b0; (void) b1;
-#else
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0, %1}, {%2, %3, %4, %5}, {%6, %7}, {%8, %9};\n"
         : "=r"(d[0]), "=r"(d[1])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(c[0]), "r"(c[1]));
-#endif
 }
 
-// Compute max safe power-of-2 shift S in [0..14] for 4 packed UE4M3 scales (d4) so max |w_f16| <= 22.5
-// and 64 * 22.5 * 32.0 = 46,080 < 65,504 (guaranteed 0 FP16 overflow), while boosting small ggml-quantized
-// block scales (~0.008) & UE4M3 subnormals by up to 2^14 = 16384x to eliminate FP16 subnormal underflow.
+// Compute max safe power-of-2 shift S in [0..14] for 4 packed UE4M3 scales (d4):
+// max |w_f16| <= 22.5 -> 64 * 22.5 * 32.0 = 46,080 < 65,504 (guaranteed 0 FP16 overflow), while boosting
+// small ggml-quantized block scales (~0.008) & UE4M3 subnormals by up to 2^14 = 16384x.
+// Extracting the 4 masked bytes CSEs with dense_ue4m3_to_h2_shift below, leaving 3x IMNMX.U32 + 1x SHF
+// on Ampere (vs ~18 emulated SASS ops for __vmaxu4 on sm_86). Treating 0x7F NaN as e=15 gives S=0 (safe;
+// 0x7F itself still decodes to 0 in dense_ue4m3_to_h2_shift).
 static __device__ __forceinline__ uint32_t dense_ue4m3_max_shift(const uint32_t d4) {
     const uint32_t b0 =  d4        & 0x7Fu;
     const uint32_t b1 = (d4 >>  8) & 0x7Fu;
     const uint32_t b2 = (d4 >> 16) & 0x7Fu;
     const uint32_t b3 = (d4 >> 24) & 0x7Fu;
-    const uint32_t e0 = (b0 == 0x7Fu) ? 0u : (b0 >> 3);
-    const uint32_t e1 = (b1 == 0x7Fu) ? 0u : (b1 >> 3);
-    const uint32_t e2 = (b2 == 0x7Fu) ? 0u : (b2 >> 3);
-    const uint32_t e3 = (b3 == 0x7Fu) ? 0u : (b3 >> 3);
-    const uint32_t emax = max(max(e0, e1), max(e2, e3));
+    const uint32_t emax = max(max(b0, b1), max(b2, b3)) >> 3;
     return (emax == 0u) ? 14u : (15u - emax);
 }
 
@@ -378,6 +346,8 @@ static __device__ __forceinline__ float dense_t1_row_dot(
     }
     return acc;
 }
+
+#endif // defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 
 static __global__ void __launch_bounds__(128, 4) k_nvfp4_dense_t1(
         const char * __restrict__ w_base, const int64_t stride_blk,
@@ -979,6 +949,41 @@ bool ggml_cuda_nvfp4_dense_t1_glu_try(
     return true;
 }
 
+extern "C" GGML_BACKEND_API void * ggml_cuda_nvfp4_event_start(ggml_backend_t backend) {
+    if (!backend || !backend->context) {
+        return nullptr;
+    }
+    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
+    cudaEvent_t ev = nullptr;
+    if (cudaEventCreate(&ev) != cudaSuccess) {
+        return nullptr;
+    }
+    if (cudaEventRecord(ev, ctx->stream()) != cudaSuccess) {
+        cudaEventDestroy(ev);
+        return nullptr;
+    }
+    return (void *) ev;
+}
+
+extern "C" GGML_BACKEND_API double ggml_cuda_nvfp4_event_stop_us(ggml_backend_t backend, void * start_evt) {
+    if (!backend || !backend->context || !start_evt) {
+        return -1.0;
+    }
+    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
+    cudaEvent_t s_ev = (cudaEvent_t) start_evt;
+    cudaEvent_t e_ev = nullptr;
+    float ms = -1.0f;
+    if (cudaEventCreate(&e_ev) == cudaSuccess) {
+        if (cudaEventRecord(e_ev, ctx->stream()) == cudaSuccess &&
+            cudaEventSynchronize(e_ev) == cudaSuccess) {
+            (void) cudaEventElapsedTime(&ms, s_ev, e_ev);
+        }
+        cudaEventDestroy(e_ev);
+    }
+    cudaEventDestroy(s_ev);
+    return (ms >= 0.0f) ? ((double) ms * 1000.0) : -1.0;
+}
+
 #else
 
 bool ggml_cuda_nvfp4_dense_hmma_try(
@@ -990,6 +995,14 @@ bool ggml_cuda_nvfp4_dense_t1_glu_try(
         ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, ggml_tensor *,
         const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, ggml_glu_op, float) {
     return false;
+}
+
+extern "C" GGML_BACKEND_API void * ggml_cuda_nvfp4_event_start(ggml_backend_t) {
+    return nullptr;
+}
+
+extern "C" GGML_BACKEND_API double ggml_cuda_nvfp4_event_stop_us(ggml_backend_t, void *) {
+    return -1.0;
 }
 
 #endif

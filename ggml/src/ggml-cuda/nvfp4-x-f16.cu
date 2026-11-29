@@ -1,6 +1,6 @@
 // Standalone FP32 -> row-scaled FP16 activation prep for Ampere NVFP4 HMMA.16816.F16.F16.
-//   - 1-pass register-buffered path for K <= 4096 (single global read of X)
-//   - 2-pass streaming path for K > 4096 (0 spills for arbitrary K)
+//   - 1-pass register-buffered path for K <= 6144 (single global read of X, covers K=4096/5120/6144)
+//   - 2-pass streaming path for K > 6144 (0 spills for arbitrary K)
 //   - Target max |X_f16| = 32.0 -> guaranteed zero FP16 accumulator overflow inside K=64 HMMA
 //     (64 * 22.5 * 32.0 = 46,080 < 65,504 even with per-row dynamic 2^S boost on max UE4M3/E2M1)
 //   - Folds * 128.0f / 32.0f = * 4.0f directly into x_sc[row]
@@ -29,13 +29,13 @@ static __global__ void __launch_bounds__(256) k_nvfp4_x_to_f16_1pass(
     const float4 * xr = (const float4 *) (x + (int64_t) row * K);
     uint2 * yr        = (uint2 *) (x_f16 + (int64_t) row * K);
 
-    float4 v[4];
+    float4 v[6];
     float amax = 0.0f;
     bool  bad  = false;
     int   cnt  = 0;
 
 #pragma unroll
-    for (int r = 0; r < 4; ++r) {
+    for (int r = 0; r < 6; ++r) {
         const int idx = tid + r * 256;
         if (idx < n_f4) {
             const float4 f = xr[idx];
@@ -90,7 +90,7 @@ static __global__ void __launch_bounds__(256) k_nvfp4_x_to_f16_1pass(
     }
 
 #pragma unroll
-    for (int r = 0; r < 4; ++r) {
+    for (int r = 0; r < 6; ++r) {
         if (r < cnt) {
             const float4 f = v[r];
             const __half2 h01 = __halves2half2(
@@ -200,7 +200,7 @@ void ggml_cuda_nvfp4_x_to_f16(
         uint16_t * x_f16, float * x_sc, cudaStream_t stream) {
     for (int64_t r0 = 0; r0 < n_rows; r0 += 65535) {
         const int nr = (int) ((n_rows - r0) < 65535 ? (n_rows - r0) : 65535);
-        if (K <= 4096) {
+        if (K <= 6144) {
             k_nvfp4_x_to_f16_1pass<<<(unsigned) nr, 256, 0, stream>>>(
                 x + r0 * K, x_f16 + r0 * K, x_sc + r0, K, nr);
         } else {
