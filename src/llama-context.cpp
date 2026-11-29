@@ -9908,8 +9908,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         const int64_t t_compute0 = b1_mode == 1 ? ggml_time_us() : 0;
         // between ubatches of the ordinary path, a set abort check can stop the decode before this ubatch runs; it
         // is then handled like an aborted ubatch (its positions are removed, the earlier ubatches stay, returns 2)
-        const bool ubatch_abort = b1_mode == 0 && ubatch_abort_cb && n_tokens_prev > 0 &&
-                ubatch_abort_cb(ubatch_abort_cb_user);
+        bool ubatch_abort = false;
+        if (b1_mode == 0 && ubatch_abort_cb && n_tokens_prev > 0) {
+            // an async backend (CUDA) can be several ubatches ahead of the host: wait for the earlier ubatches, so the
+            // check sees a cancel that came while they ran and nothing is still running if the decode stops here
+            ggml_backend_sched_synchronize(sched.get());
+            ubatch_abort = ubatch_abort_cb(ubatch_abort_cb_user);
+        }
         if (ubatch_abort) {
             status = GGML_STATUS_ABORTED;
         }
