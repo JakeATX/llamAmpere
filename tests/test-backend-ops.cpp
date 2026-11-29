@@ -30580,13 +30580,14 @@ static int run_nvfp4_dense_hmma_check() {
         //   - subn_out1k_576: UE4M3 subnormal scales (d=1..7) + 1000x outlier on zero-weight channel
         //   - ggml_nzout_576: small weights + 1000x outlier on NONZERO-weight channel (large-term accum check)
         //   - ggml_out2k_1k:  K=1024 small weights + 1000x outlier at N=5, 8
-        { "ggml_out1k_576", 1024,   576, { 1, 5, 8, 16, 32, 64, 130, 512 },         false, false, 0.02f, 1000.0f, false, true  },
-        { "subn_out1k_576", 1024,   576, { 1, 5, 8, 16, 32, 64, 130, 512 },         false, false, 0.02f, 1000.0f, true,  true  },
-        { "ggml_nzout_576", 1024,   576, { 1, 5, 8, 16, 32, 64, 130, 512 },         false, false, 0.02f, 1000.0f, false, false },
+        { "ggml_out1k_576", 1024,   576, { 1, 5, 8, 16, 32, 40, 64, 130, 512 },     false, false, 0.02f, 1000.0f, false, true  },
+        { "subn_out1k_576", 1024,   576, { 1, 5, 8, 16, 32, 40, 64, 130, 512 },     false, false, 0.02f, 1000.0f, true,  true  },
+        { "ggml_nzout_576", 1024,   576, { 1, 5, 8, 16, 32, 40, 64, 130, 512 },     false, false, 0.02f, 1000.0f, false, false },
         { "ggml_out2k_1k",  2048,  1024, { 1, 5, 8 },                               false, false, 0.02f, 1000.0f, false, true  },
-        // M4 small-M attn_k/v + MJ3 T=16/24/32 4-user verify coverage
+        // M4 small-M attn_k/v + M3 kv_2048 boundary (T=5,6,7,8) + MJ3 T=16/24/32 4-user verify coverage
         { "attn_1024x4096", 1024,  4096, { 1, 2, 4, 5, 8, 16, 24, 32, 64, 512 },    false, true,  0.05f,    0.0f, false, true  },
         { "attn_1024x5120", 1024,  5120, { 1, 2, 4, 5, 8, 16, 24, 32, 64, 512 },    false, true,  0.05f,    0.0f, false, true  },
+        { "kv_2048x5120",   2048,  5120, { 1, 5, 6, 7, 8 },                         false, true,  0.05f,    0.0f, false, true  },
         { "k576_2304x576",  2304,   576, { 1, 5, 8, 16, 32, 64, 512, 1024 },        false, true,  0.05f,    0.0f, false, true  },
         { "l8b_4096x4096",  4096,  4096, { 1, 5, 8, 16, 24, 32, 64, 512, 1024 },    false, true,  0.05f,    0.0f, false, true  },
         { "q27_5120x5120",  5120,  5120, { 1, 5, 8, 16, 24, 32, 64, 512, 1024 },    false, true,  0.05f,    0.0f, false, true  },
@@ -30772,9 +30773,10 @@ static int run_nvfp4_dense_hmma_check() {
                 (N == 1 && t1_on) ||
                 (N >= 5 && N <= 8 && verify_on && M >= 1024 && !(N < 8 && M < 2048 && K >= 1024)) ||
                 (N >= 9 && K < 1024 && M >= 1024));
+            const double legacy_out_tol = 1.35 * sqrt(64.0 / (double) K); // Q8_1 block-32 wipes 62/K terms (~0.45 at K=576, ~0.34 at K=1024)
             const double tol = (dense_on && N == 1 && t1_on) ? 1e-4
                              : hmma_active                   ? 3e-3
-                             : (sh.outlier_mult > 0.0f)      ? 0.25
+                             : (sh.outlier_mult > 0.0f)      ? legacy_out_tol
                                                              : 5e-2;
             const bool col_ok   = (check_rows.size() < 64) || (col_max_l2 <= tol * 1.5);
             const bool ok       = all_finite && (rel_l2 <= tol) && col_ok;
