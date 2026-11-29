@@ -4252,7 +4252,7 @@ ggml_tensor * llm_graph_context::build_moe_reduce(ggml_tensor * experts, ggml_te
         if (w_inplace && n_tokens > 8) {
             static std::atomic<bool> logged{false};  // engagement line for gates (LEANAUTO): first graph of a real context (reserve or prompt) that weights in place;
             if (!model.no_alloc() && !logged.exchange(true)) {  // the muted -fit no_alloc trial pass must not use up the one-shot
-                LLAMA_LOG_INFO("%s: lean prompt engaged: in-place expert weighting (%d-token batch)\n", __func__, (int) n_tokens);
+                LLAMA_LOG_WARN("%s: lean prompt engaged: in-place expert weighting (%d-token batch)\n", __func__, (int) n_tokens);
             }
         }
         cb(experts, "ffn_moe_weighted", il);

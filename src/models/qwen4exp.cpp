@@ -1975,7 +1975,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     if (use_rows) {
         static std::atomic<bool> logged{false};  // engagement line for gates (LEANAUTO): first graph of a real context (reserve or prompt)
         if (!model.no_alloc() && !logged.exchange(true)) {  // the muted -fit no_alloc trial pass must not use up the one-shot
-            LLAMA_LOG_INFO("%s: lean prompt engaged: QSA direct lists (%d-token batch)\n", __func__, (int) n_tokens);
+            LLAMA_LOG_WARN("%s: lean prompt engaged: QSA direct lists (%d-token batch)\n", __func__, (int) n_tokens);
         }
         GGML_ASSERT(fa_sel_rows == nullptr);
         fa_sel_rows = sel_idx;
