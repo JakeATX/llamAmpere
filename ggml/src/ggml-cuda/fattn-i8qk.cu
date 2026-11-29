@@ -1339,6 +1339,7 @@ static void i8qk_launch_attn(const ggml_tensor * dst, const char * Qp, const int
 }
 
 #include "fattn-i8qk-pp.cuh" // [#210] GGML_CUDA_FA_I8QK_PP (default on, =0 off)
+#include "fattn-i8qk-i8v.cuh" // [I8V] opt-in variants (GGML_CUDA_FA_I8QK_VDEC)
 
 template <int D>
 static void ggml_cuda_flash_attn_ext_i8qk_impl(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const int first,
@@ -1452,10 +1453,15 @@ static void ggml_cuda_flash_attn_ext_i8qk_impl(ggml_backend_cuda_context & ctx, 
         CUDA_CHECK(cudaGetLastError());
     }
 
-    // 4. f16 V
+    // 4. f16 V ([#208] VDEC: a turbo4 V stays raw, the i8v kernel decodes it per tile)
     const char * Vp;
     int64_t v_nb1, v_nb2;
-    if (v_conv) {
+    const bool vdec = i8qk_vdec_applies<D>(V, first, ns, md.q2l, kbf);
+    if (vdec) {
+        Vp    = (const char *) V->data + (size_t) first*V->nb[2];
+        v_nb1 = V->nb[1];
+        v_nb2 = V->nb[2];
+    } else if (v_conv) {
         const size_t ts = ggml_type_size(V->type);
         const to_fp16_nc_cuda_t to_fp16 = ggml_get_to_fp16_nc_cuda(V->type);
         GGML_ASSERT(to_fp16 != nullptr);
@@ -1551,6 +1557,18 @@ static void ggml_cuda_flash_attn_ext_i8qk_impl(ggml_backend_cuda_context & ctx, 
     // [#210] ping-pong kernel (default on, GGML_CUDA_FA_I8QK_PP=0 off); false = out of its scope or not built in
 #define I8QK_PP(PV16, NS) i8qk_pp_try_launch<D, PV16, NS>(dst, Qp, Kq, ksc.ptr, Vp, v_nb1, v_nb2, flags_ptr, n_qtiles, \
         n_ktiles, dstp, sinksp, lsep, lse_s_q, head0, heads, gqa, n_q, n_kv, n_kv_pad, scale_log2, kmean_attn, stream)
+    if constexpr (D % (2*QK_TURBO4) == 0) {
+        if (vdec) { // [#208] opt-in, in place of the PP / v2 kernels for this op
+            if (md.pv16) {
+                i8qk_i8v_launch<D, true,  true>(dst, Qp, Kq, ksc.ptr, Vp, v_nb1, v_nb2, flags_ptr, n_qtiles, n_ktiles, dstp,
+                    sinksp, lsep, lse_s_q, head0, heads, gqa, n_q, n_kv, n_kv_pad, scale_log2, kmean_attn, stream);
+            } else {
+                i8qk_i8v_launch<D, false, true>(dst, Qp, Kq, ksc.ptr, Vp, v_nb1, v_nb2, flags_ptr, n_qtiles, n_ktiles, dstp,
+                    sinksp, lsep, lse_s_q, head0, heads, gqa, n_q, n_kv, n_kv_pad, scale_log2, kmean_attn, stream);
+            }
+            return;
+        }
+    }
     bool pp = false;
     if (ggml_cuda_fattn_i8qk_pp() && !md.q2l && !kbf) {
         pp = ns == 1 ? (md.pv16 ? I8QK_PP(true, 1)  : I8QK_PP(false, 1))
