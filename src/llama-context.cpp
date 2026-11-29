@@ -13577,6 +13577,11 @@ size_t llama_context::state_seq_get_data_async(llama_seq_id seq_id, uint8_t * ds
         }
         ggml_backend_event_record(slot->ev, gpu_be);
         slot->dst = dst; slot->size = n; slot->pending = true;
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true)) {
+            LLAMA_LOG_WARN("%s: [CKPTASYNC] engaged: async checkpoint copies on %s (%.2f MiB; LLAMA_CKPT_ASYNC=0 = off)\n",
+                    __func__, ggml_backend_dev_name(gpu), n / 1048576.0);
+        }
         return n;
     } catch (const std::exception & err) {
         ggml_backend_sched_synchronize(sched.get());
@@ -14347,7 +14352,9 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
     }
     // [HEADLOAN] (#247-FIT) the head the loader kept in host memory runs from a VRAM copy of its own: the fit dry run
     // (no context loan yet) and a live loan count it on the device, so the fit does not hand those bytes to KV or cache
-    if (model.output_host_loan && model.output && model.dev_output() && (ink_headloan || (model.no_alloc() && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT)) &&
+    if (model.output_host_loan && model.output && model.dev_output() &&
+            (ink_headloan || (model.no_alloc() && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
+                              model.output->buffer && ggml_backend_buffer_is_host(model.output->buffer))) &&
             !(ink_headloan && ink_headloan->is_lent())) {
         ggml_backend_buffer_type_t dbuft = ggml_backend_dev_buffer_type(model.dev_output());
         ret[dbuft].model += ink_headloan ? ink_headloan->bytes() : ggml_backend_buft_get_alloc_size(dbuft, model.output);
@@ -15796,7 +15803,9 @@ size_t llama_state_seq_get_size_ext(llama_context * ctx, llama_seq_id seq_id, ll
 }
 
 void llama_state_seq_flush(llama_context * ctx) {
-    ctx->ckpt_async_finish();
+    if (ctx) {
+        ctx->ckpt_async_finish();
+    }
 }
 
 size_t llama_state_seq_get_data_ext(llama_context *       ctx,
