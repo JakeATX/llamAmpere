@@ -2620,6 +2620,7 @@ llama_context::~llama_context() {
         ink_headloan.reset();
         model.output_loaned = false;
     }
+    moe_cache.reset();
 
     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
     if (!model.no_alloc() && !opt_ctx) {

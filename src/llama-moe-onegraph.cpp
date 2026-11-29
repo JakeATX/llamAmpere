@@ -26,9 +26,7 @@ bool llama_moe_og::requested() {
 llama_moe_og * llama_moe_og::create(ggml_backend_t main, ggml_backend_buffer_type_t buft, int32_t n_expert, int32_t n_rows,
                                     const std::vector<std::pair<void *, size_t>> & pins, serve_fn serve, snapshot_fn snapshot) {
     ggml_backend_dev_t dev = ggml_backend_get_device(main);
-    ggml_backend_buffer_type_t host_buft = dev ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
-    if (!host_buft) {
-        LLAMA_LOG_WARN("%s: [ONEGRAPH] off: the device has no pinned host buffer type\n", __func__);
+    if (!dev) {
         return nullptr;
     }
     std::unique_ptr<llama_moe_og> og(new llama_moe_og());
@@ -39,6 +37,37 @@ llama_moe_og * llama_moe_og::create(ggml_backend_t main, ggml_backend_buffer_typ
     og->snapshot = std::move(snapshot);
     if (const char * t = getenv("LLAMA_MOE_ONEGRAPH_TIMEOUT_MS"); t && atoi(t) > 0) {
         og->timeout_ms = atoi(t);
+    }
+
+    // the GPU copies the missing experts from the host experts: page-lock them read-only and mapped
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+    auto pin = (bool (*)(ggml_backend_t, void *, size_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_moe_og_pin");
+    og->unpin = (void (*)(void *)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_moe_og_unpin");
+    if (!pin || !og->unpin) {
+        LLAMA_LOG_WARN("%s: [ONEGRAPH] off: the backend cannot register host memory\n", __func__);
+        return nullptr;
+    }
+    size_t pinned_bytes = 0;
+    for (const auto & p : pins) {
+        if (!pin(main, p.first, p.second)) {
+            LLAMA_LOG_WARN("%s: [ONEGRAPH] off: cannot page-lock the host experts (%.1f MiB at %p; a read-only file "
+                    "mapping needs a driver with read-only registration, else use --load-mode none)\n", __func__,
+                    p.second/1048576.0, p.first);
+            return nullptr; // the destructor unpins the ranges pinned so far
+        }
+        og->pinned.push_back(p.first);
+        pinned_bytes += p.second;
+    }
+    if (mode() == 2) {
+        LLAMA_LOG_WARN("%s: [ONEGRAPH] pin only (LLAMA_MOE_ONEGRAPH=2, diagnostic): %.0f MiB host experts page-locked, regular lookups\n",
+                __func__, pinned_bytes/1048576.0);
+        return og.release();
+    }
+
+    ggml_backend_buffer_type_t host_buft = ggml_backend_dev_host_buffer_type(dev);
+    if (!host_buft) {
+        LLAMA_LOG_WARN("%s: [ONEGRAPH] off: the device has no pinned host buffer type\n", __func__);
+        return nullptr;
     }
 
     // pinned ring: the CUDA host buffer type maps it into the device address space (same pointer under UVA); a
@@ -65,31 +94,9 @@ llama_moe_og * llama_moe_og::create(ggml_backend_t main, ggml_backend_buffer_typ
     ggml_backend_buffer_clear(og->buf_dev, 0);
     ggml_backend_buffer_set_usage(og->buf_dev, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
 
-    // the GPU copies the missing experts from the host experts: page-lock them read-only and mapped
-    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
-    auto pin = (bool (*)(void *, size_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_moe_og_pin");
-    og->unpin = (void (*)(void *)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_moe_og_unpin");
-    if (!pin || !og->unpin) {
-        LLAMA_LOG_WARN("%s: [ONEGRAPH] off: the backend cannot register host memory\n", __func__);
-        return nullptr;
-    }
-    size_t pinned_bytes = 0;
-    for (const auto & p : pins) {
-        if (!pin(p.first, p.second)) {
-            LLAMA_LOG_WARN("%s: [ONEGRAPH] off: cannot page-lock the host experts (%.1f MiB at %p; a read-only file "
-                    "mapping needs a driver with read-only registration, else use --load-mode none)\n", __func__,
-                    p.second/1048576.0, p.first);
-            return nullptr; // the destructor unpins the ranges pinned so far
-        }
-        og->pinned.push_back(p.first);
-        pinned_bytes += p.second;
-    }
     og->table.assign((size_t) n_expert*n_rows, 0);
     og->table_new.assign((size_t) n_expert*n_rows, 0);
     og->worker = std::thread([p = og.get()] { p->run(); });
-    if (mode() == 2) {
-        LLAMA_LOG_WARN("%s: [ONEGRAPH] pin only (LLAMA_MOE_ONEGRAPH=2, diagnostic): host experts page-locked, regular lookups\n", __func__);
-    }
     LLAMA_LOG_WARN("%s: [ONEGRAPH] on: decode lookups (<= 8 rows) on the GPU, misses copied by the GPU on the host worker's answer "
             "(%d rows x %d experts, timeout %d ms, %.0f MiB host experts page-locked)\n", __func__, n_rows, n_expert, og->timeout_ms,
             pinned_bytes/1048576.0);
@@ -97,13 +104,13 @@ llama_moe_og * llama_moe_og::create(ggml_backend_t main, ggml_backend_buffer_typ
 }
 
 llama_moe_og::~llama_moe_og() {
+    if (main_backend) {
+        ggml_backend_synchronize(main_backend);
+    }
     if (worker.joinable()) {
         stop = true;
         cv.notify_all();
         worker.join();
-    }
-    if (main_backend) {
-        ggml_backend_synchronize(main_backend);
     }
     if (n_records.load() > 0) {
         LLAMA_LOG_INFO("llama_moe_og: [ONEGRAPH] %llu lookups served, %llu released a waiting GPU, %llu reader lags\n",
@@ -122,6 +129,9 @@ ggml_tensor * llama_moe_og::slots(ggml_context * ctx, ggml_tensor * ids, int32_t
 }
 
 void llama_moe_og::prepare() {
+    if (!ring) {
+        return;
+    }
     const uint64_t err = ggml_moe_og_load_acq(&ring->error);
     if (err != 0) {
         GGML_ABORT("[ONEGRAPH] lookup %llu was not served in time (or broke the protocol): results of that step are invalid",
@@ -139,6 +149,9 @@ void llama_moe_og::prepare() {
 }
 
 void llama_moe_og::quiesce() {
+    if (!ring) {
+        return;
+    }
     ggml_backend_synchronize(main_backend);
     const int64_t t0 = og_now_us();
     while (processed.load(std::memory_order_acquire) < ggml_moe_og_load_acq(&ring->last)) {

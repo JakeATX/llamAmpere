@@ -1121,7 +1121,12 @@ struct llama_moe_cache::impl {
             return;
         }
         // the host experts the GPU copies misses from (looped visits share their canonical layer's tensors)
-        std::vector<std::pair<void *, size_t>> pins;
+        struct pin_range {
+            ggml_backend_buffer_t buf;
+            void * data;
+            size_t size;
+        };
+        std::vector<pin_range> pins;
         std::set<const void *> seen;
         for (const layer & l : layers) {
             if (l.ig < 0) {
@@ -1129,24 +1134,28 @@ struct llama_moe_cache::impl {
             }
             for (const ggml_tensor * w : l.experts) {
                 if (seen.insert(w->data).second) {
-                    pins.emplace_back(w->data, ggml_nbytes(w));
+                    pins.push_back({ w->buffer, w->data, ggml_nbytes(w) });
                 }
             }
         }
-        // CUDA pins whole pages: ranges that share a page (adjacent tensors) are registered as one
-        std::sort(pins.begin(), pins.end());
+        // CUDA pins whole pages: adjacent tensors in the same buffer are registered as one
+        std::sort(pins.begin(), pins.end(), [](const pin_range & a, const pin_range & b) {
+            return a.buf != b.buf ? a.buf < b.buf : a.data < b.data;
+        });
         std::vector<std::pair<void *, size_t>> merged;
+        ggml_backend_buffer_t prev_buf = nullptr;
         for (const auto & p : pins) {
-            const uintptr_t b = (uintptr_t) p.first;
-            if (!merged.empty()) {
+            const uintptr_t b = (uintptr_t) p.data;
+            if (!merged.empty() && p.buf != nullptr && p.buf == prev_buf) {
                 const uintptr_t mb = (uintptr_t) merged.back().first;
                 const uintptr_t me = mb + merged.back().second;
                 if (b < me + 65536) {
-                    merged.back().second = std::max(me, b + p.second) - mb;
+                    merged.back().second = std::max(me, b + p.size) - mb;
                     continue;
                 }
             }
-            merged.push_back(p);
+            merged.emplace_back(p.data, p.size);
+            prev_buf = p.buf;
         }
         og.reset(llama_moe_og::create(devices[id].backend, devices[id].buft, og_n_expert, (int32_t) layers.size(), merged,
             [this](const ggml_moe_og_rec & rec, std::vector<ggml_moe_og_copy> & copies) { return og_serve(rec, copies); },
@@ -1213,7 +1222,7 @@ struct llama_moe_cache::impl {
 
     ggml_tensor * og_slots(ggml_context * ctx, ggml_tensor * ids, int32_t il, int64_t n_tokens, int64_t n_used) const {
         if (!og || llama_moe_og::mode() != 1 || is_suspended || il < 0 || il >= (int32_t) layers.size() || layers[il].ig < 0 || n_tokens < 1 || n_tokens > 8 ||
-                n_tokens*n_used > GGML_MOE_OG_MAX_IDS || ggml_nelements(ids) != n_tokens*n_used) {
+                n_tokens*n_used > GGML_MOE_OG_MAX_IDS || n_tokens*n_expert_used > GGML_MOE_OG_MAX_IDS || ggml_nelements(ids) != n_tokens*n_used) {
             return nullptr;
         }
         const group & g = groups[layers[il].ig];
@@ -1222,7 +1231,7 @@ struct llama_moe_cache::impl {
 
     // fork (ONEGRAPH): the regular paths change the maps or the banks only with the worker idle and its uploads done
     std::unique_lock<std::mutex> og_hold(bool changes) {
-        if (!og) {
+        if (!og || llama_moe_og::mode() != 1) {
             return {};
         }
         og->quiesce();

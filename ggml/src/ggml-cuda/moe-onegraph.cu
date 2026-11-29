@@ -1,10 +1,12 @@
 // fork (ONEGRAPH, backlog #101): GPU-anchored MoE expert-cache lookup. See ggml/include/ggml-moe-onegraph.h.
 #include "moe-onegraph.cuh"
+#include "ggml-backend-impl.h"
 #include "ggml-moe-onegraph.h"
 
 #include <cstring>
+#include <map>
 #include <mutex>
-#include <set>
+#include <utility>
 
 static __device__ __forceinline__ unsigned long long og_ld_volatile_u64(const unsigned long long * p) {
     unsigned long long v;
@@ -198,17 +200,33 @@ void ggml_cuda_moe_og_slots(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
 }
 
 static std::mutex og_pin_mutex;
-static std::set<void *> og_pinned; // ranges registered here (others were device-accessible already)
+static std::map<void *, std::pair<size_t, int>> og_pinned; // ranges registered here (others were device-accessible already)
 
-bool ggml_backend_cuda_moe_og_pin(void * ptr, size_t size) {
-    int dev = 0, ro = 0, same = 0;
-    CUDA_CHECK(cudaGetDevice(&dev));
+bool ggml_backend_cuda_moe_og_pin(ggml_backend_t backend, void * ptr, size_t size) {
+    if (!backend || !ggml_backend_is_cuda(backend) || !ptr || size == 0) {
+        return false;
+    }
+    const int dev = static_cast<ggml_backend_cuda_context *>(backend->context)->device;
+    ggml_cuda_set_device(dev);
+    std::lock_guard<std::mutex> lock(og_pin_mutex);
+    auto it = og_pinned.upper_bound(ptr);
+    if (it != og_pinned.begin()) {
+        --it;
+        const size_t off = (uintptr_t) ptr - (uintptr_t) it->first;
+        if (off <= it->second.first && size <= it->second.first - off) {
+            it->second.second++;
+            return true;
+        }
+    }
     // already device-accessible at the same address (pinned host buffers)
-    cudaPointerAttributes attr = {};
-    if (cudaPointerGetAttributes(&attr, ptr) == cudaSuccess && attr.type == cudaMemoryTypeHost && attr.devicePointer == ptr) {
+    cudaPointerAttributes a0 = {}, a1 = {};
+    void * end_ptr = (char *) ptr + size - 1;
+    if (cudaPointerGetAttributes(&a0, ptr) == cudaSuccess && a0.type == cudaMemoryTypeHost && a0.devicePointer == ptr &&
+            cudaPointerGetAttributes(&a1, end_ptr) == cudaSuccess && a1.type == cudaMemoryTypeHost && a1.devicePointer == end_ptr) {
         return true;
     }
     (void) cudaGetLastError();
+    int ro = 0, same = 0;
     if (cudaDeviceGetAttribute(&same, cudaDevAttrCanUseHostPointerForRegisteredMem, dev) != cudaSuccess || !same) {
         (void) cudaGetLastError();
         GGML_LOG_WARN("%s: the device cannot use host pointers of registered memory\n", __func__);
@@ -234,17 +252,24 @@ bool ggml_backend_cuda_moe_og_pin(void * ptr, size_t size) {
         GGML_LOG_WARN("%s: registered memory is not at the same device address\n", __func__);
         return false;
     }
-    std::lock_guard<std::mutex> lock(og_pin_mutex);
-    og_pinned.insert(ptr);
+    og_pinned[ptr] = { size, 1 };
     return true;
 }
 
 void ggml_backend_cuda_moe_og_unpin(void * ptr) {
-    {
-        std::lock_guard<std::mutex> lock(og_pin_mutex);
-        if (og_pinned.erase(ptr) == 0) {
-            return;
-        }
+    std::lock_guard<std::mutex> lock(og_pin_mutex);
+    auto it = og_pinned.upper_bound(ptr);
+    if (it == og_pinned.begin()) {
+        return;
     }
-    ggml_cuda_host_unregister(ptr);
+    --it;
+    if ((uintptr_t) ptr - (uintptr_t) it->first >= it->second.first) {
+        return;
+    }
+    if (--it->second.second > 0) {
+        return;
+    }
+    void * base = it->first;
+    og_pinned.erase(it);
+    ggml_cuda_host_unregister(base);
 }
