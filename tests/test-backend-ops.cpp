@@ -19933,7 +19933,9 @@ struct test_flash_attn_ext_sj_kvarn_wide_verify_append : public test_case {
             ggml_flash_attn_ext_add_sinks(fa, sinks);
             ggml_flash_attn_ext_set_sj_kvarn(fa, body, desc, 4, 4, (int32_t) n_kv_pad());
             ggml_prec_set_acc(fa, GGML_PREC_F32);
-            if (decline != W5_DECLINE_NOROT) {
+            // ggml_flash_attn_ext_set_sj_kvarn_rot asserts that a TURBO4_0 body never carries the fused rotation (grouped
+            // signed basis: unfused only), so the TURBO4_0 decline control builds without it; it must still decline.
+            if (decline != W5_DECLINE_NOROT && body_type != GGML_TYPE_TURBO4_0) {
                 ggml_flash_attn_ext_set_sj_kvarn_rot(fa, 256);
             }
             lse_out = nullptr;
