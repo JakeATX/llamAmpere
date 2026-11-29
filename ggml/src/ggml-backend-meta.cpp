@@ -2189,6 +2189,9 @@ static ggml_guid_t ggml_backend_meta_guid() {
     return &guid;
 }
 
+using ggml_backend_meta_upload_small_fn_t = bool (*)(ggml_backend_t, const void *, ggml_tensor *, size_t);
+using ggml_backend_meta_upload_flush_fn_t = void (*)(ggml_backend_t);
+
 struct ggml_backend_meta_context {
     struct cgraph_config {
         ggml_cgraph * cgraph_main = nullptr;
@@ -2202,6 +2205,9 @@ struct ggml_backend_meta_context {
         std::vector<cgraph_config>           cgraphs;
         std::vector<ggml_tensor *>           nodes;
         std::vector<ggml_backend_buffer_ptr> bufs;
+
+        ggml_backend_meta_upload_small_fn_t upload_small = nullptr;
+        ggml_backend_meta_upload_flush_fn_t upload_flush = nullptr;
 
         backend_config(ggml_backend_t backend, const size_t n_reduce_steps) : backend(backend) {
             bufs.resize(n_reduce_steps);
@@ -2219,6 +2225,8 @@ struct ggml_backend_meta_context {
     size_t                      n_subgraphs   = 0;
     size_t                      graph_cache_min_sent = 0;
     uint64_t                    uid           = 0;
+    bool                        upload_all_supported = false;
+    bool                        upload_logged        = false;
 
     void *                               comm_ctx       = nullptr;
     ggml_backend_comm_allreduce_tensor_t comm_allreduce = nullptr;
@@ -2230,6 +2238,7 @@ struct ggml_backend_meta_context {
         std::vector<ggml_backend_t> simple_backends;
         backend_configs.reserve(n_devs);
         simple_backends.reserve(n_devs);
+        upload_all_supported = n_devs > 0;
         for (size_t i = 0; i < n_devs; i++) {
             ggml_backend_dev_t simple_dev = ggml_backend_meta_dev_simple_dev(meta_dev, i);
             if (i > 0) {
@@ -2238,6 +2247,17 @@ struct ggml_backend_meta_context {
             name += ggml_backend_dev_name(simple_dev);
             simple_backends.push_back(ggml_backend_dev_init(simple_dev, params));
             backend_configs.emplace_back(simple_backends.back(), n_reduce_steps);
+            auto & bc = backend_configs.back();
+            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(simple_dev);
+            if (reg != nullptr) {
+                bc.upload_small = (ggml_backend_meta_upload_small_fn_t)
+                    ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_upload_host_small");
+                bc.upload_flush = (ggml_backend_meta_upload_flush_fn_t)
+                    ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_upload_flush");
+            }
+            if (bc.upload_small == nullptr) {
+                upload_all_supported = false;
+            }
         }
         name += ")";
 
@@ -2953,4 +2973,90 @@ ggml_backend_t ggml_backend_meta_simple_backend(ggml_backend_t meta_backend, siz
     GGML_ASSERT(ggml_backend_is_meta(meta_backend));
     const ggml_backend_meta_context * backend_ctx = (const ggml_backend_meta_context *) meta_backend->context;
     return backend_ctx->backend_configs[index].backend;
+}
+
+static bool ggml_backend_meta_upload_kernel_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_META_UPLOAD_KERNEL");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return on;
+}
+
+// GGML_META_UPLOAD_KERNEL=1 (default off): stage small mirrored host->Meta inputs through each
+// sub-backend's stream-ordered upload kernel instead of synchronizing every sub-stream on the host.
+bool ggml_backend_meta_upload_host_small(
+        ggml_backend_t meta_backend, const void * src, struct ggml_tensor * dst, size_t size) {
+    if (!ggml_backend_meta_upload_kernel_enabled() || !ggml_backend_is_meta(meta_backend) ||
+            src == nullptr || dst == nullptr || dst->buffer == nullptr ||
+            !ggml_backend_buffer_is_meta(dst->buffer) || dst->view_src != nullptr ||
+            !ggml_is_contiguous(dst) || size == 0 || size != ggml_nbytes(dst)) {
+        return false;
+    }
+
+    ggml_backend_meta_context * backend_ctx = (ggml_backend_meta_context *) meta_backend->context;
+    const size_t n_backends = backend_ctx->backend_configs.size();
+    if (!backend_ctx->upload_all_supported || n_backends == 0 ||
+            ggml_backend_meta_buffer_n_bufs(dst->buffer) != n_backends) {
+        return false;
+    }
+
+    const ggml_backend_meta_split_state ss = ggml_backend_meta_get_split_state(dst, /*assume_sync =*/ false);
+    if (ss.axis != GGML_BACKEND_SPLIT_AXIS_MIRRORED || ss.n_segments != 1 || ss.nr[0] != 1) {
+        return false;
+    }
+
+    constexpr size_t max_stack = 16;
+    ggml_tensor * simple_stack[max_stack];
+    std::vector<ggml_tensor *> simple_vec;
+    ggml_tensor ** simple_tensors = simple_stack;
+    if (n_backends > max_stack) {
+        simple_vec.resize(n_backends);
+        simple_tensors = simple_vec.data();
+    }
+
+    for (size_t j = 0; j < n_backends; j++) {
+        auto & bc = backend_ctx->backend_configs[j];
+        ggml_backend_buffer_t sbuf = ggml_backend_meta_buffer_simple_buffer(dst->buffer, j);
+        if (sbuf == nullptr || !ggml_backend_supports_buft(bc.backend, sbuf->buft)) {
+            return false;
+        }
+        ggml_tensor * st = ggml_backend_meta_buffer_simple_tensor(dst, j);
+        if (st == nullptr || st->data == nullptr || !ggml_is_contiguous(st) || ggml_nbytes(st) != size) {
+            return false;
+        }
+        simple_tensors[j] = st;
+    }
+
+    for (size_t j = 0; j < n_backends; j++) {
+        auto & bc = backend_ctx->backend_configs[j];
+        if (!bc.upload_small(bc.backend, src, simple_tensors[j], size)) {
+            for (size_t k = 0; k < j; k++) {
+                auto & bck = backend_ctx->backend_configs[k];
+                if (bck.upload_flush != nullptr) {
+                    bck.upload_flush(bck.backend);
+                }
+            }
+            return false;
+        }
+    }
+
+    if (!backend_ctx->upload_logged) {
+        backend_ctx->upload_logged = true;
+        GGML_LOG_WARN("%s: META_UPLOAD_KERNEL engaged (GGML_META_UPLOAD_KERNEL=1): %s (%zu backends, first=%s %zu B)\n",
+                      __func__, backend_ctx->name.c_str(), n_backends, dst->name, size);
+    }
+    return true;
+}
+
+void ggml_backend_meta_upload_flush(ggml_backend_t meta_backend) {
+    if (!ggml_backend_meta_upload_kernel_enabled() || !ggml_backend_is_meta(meta_backend)) {
+        return;
+    }
+    ggml_backend_meta_context * backend_ctx = (ggml_backend_meta_context *) meta_backend->context;
+    for (auto & bc : backend_ctx->backend_configs) {
+        if (bc.upload_flush != nullptr) {
+            bc.upload_flush(bc.backend);
+        }
+    }
 }

@@ -3376,6 +3376,9 @@ static bool ggml_sched_upload_kernel_enabled() {
 }
 using ggml_sched_upload_fn_t = bool (*)(ggml_backend_t, const void *, ggml_tensor *, size_t);
 static ggml_sched_upload_fn_t ggml_sched_upload_fn(ggml_backend_t backend) {
+    if (ggml_backend_is_meta(backend)) {
+        return ggml_backend_meta_upload_host_small;
+    }
     static std::mutex mu;
     static std::vector<std::pair<ggml_backend_reg_t, ggml_sched_upload_fn_t>> cache;
     ggml_backend_dev_t dev = ggml_backend_get_device(backend);
@@ -3398,6 +3401,10 @@ static ggml_sched_upload_fn_t ggml_sched_upload_fn(ggml_backend_t backend) {
 // scheduler calls this after the inputs of a split are staged (no-op for backends without the proc address).
 using ggml_sched_upload_flush_fn_t = void (*)(ggml_backend_t);
 static void ggml_sched_upload_flush(ggml_backend_t backend) {
+    if (ggml_backend_is_meta(backend)) {
+        ggml_backend_meta_upload_flush(backend);
+        return;
+    }
     static std::mutex mu;
     static std::vector<std::pair<ggml_backend_reg_t, ggml_sched_upload_flush_fn_t>> cache;
     ggml_backend_dev_t dev = ggml_backend_get_device(backend);

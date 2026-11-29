@@ -10,6 +10,7 @@
 #define LLAMA_OUTPUT_RESERVE_MIN 8
 
 #include "../ggml/src/ggml-backend-moe-cache.h"
+#include "../ggml/src/ggml-backend-impl.h"
 #include "ggml.h"
 #include "ggml-backend-bookkeep.h"
 #include "ggml-h2d-budget.h"
@@ -761,10 +762,17 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
         const ggml_tensor * src = model_other != nullptr ? model_other->output : nullptr;
         ggml_backend_buffer_type_t src_buft = (src != nullptr && src->buffer != nullptr) ? ggml_backend_buffer_get_type(src->buffer) : nullptr;
         ggml_backend_dev_t src_dev = src_buft != nullptr ? ggml_backend_buft_get_device(src_buft) : nullptr;
-        if (src_dev != nullptr && ggml_backend_dev_type(src_dev) == GGML_BACKEND_DEVICE_TYPE_META) {
+        ggml_backend_dev_t dst_dev = model.dev_output();
+        ggml_backend_meta_split_state src_ss {};
+        const bool src_is_meta = src_dev != nullptr && ggml_backend_dev_type(src_dev) == GGML_BACKEND_DEVICE_TYPE_META;
+        const bool src_mirrored_compatible = src_is_meta && dst_dev != nullptr &&
+                ggml_backend_dev_type(dst_dev) == GGML_BACKEND_DEVICE_TYPE_META &&
+                ggml_backend_dev_supports_buft(dst_dev, src_buft) &&
+                ggml_backend_meta_get_tensor_split_state(src, &src_ss, nullptr) &&
+                src_ss.axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED;
+        if (src_is_meta && !src_mirrored_compatible) {
             output_dev_ctx.reset();
             output_dev_buf.reset();
-            ggml_backend_dev_t dst_dev = model.dev_output();
             ggml_backend_buffer_type_t dst_buft = dst_dev != nullptr ? ggml_backend_dev_buffer_type(dst_dev) : ggml_backend_cpu_buffer_type();
             ggml_init_params ip = { /*.mem_size =*/ 2 * ggml_tensor_overhead(), /*.mem_buffer =*/ nullptr, /*.no_alloc =*/ true };
             output_dev_ctx.reset(ggml_init(ip));
@@ -789,12 +797,9 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                 std::vector<uint8_t> raw(ggml_nbytes(src));
                 ggml_backend_tensor_get(src, raw.data(), 0, raw.size());
                 ggml_backend_tensor_set(dst, raw.data(), 0, raw.size());
-                static std::atomic<bool> logged_output_dev{false};
-                if (!logged_output_dev.exchange(true, std::memory_order_relaxed)) {
-                    LLAMA_LOG_WARN("%s: mirrored Meta-split target output head (%s %lldx%lld, %.1f MiB) onto %s for %s drafter\n",
-                            __func__, ggml_type_name(src->type), (long long) src->ne[0], (long long) src->ne[1],
-                            ggml_nbytes(src) / 1048576.0, ggml_backend_buft_name(dst_buft), model.arch_name().c_str());
-                }
+                LLAMA_LOG_WARN("%s: mirrored Meta-split target output head (%s %lldx%lld, %.1f MiB) onto %s for %s drafter\n",
+                        __func__, ggml_type_name(src->type), (long long) src->ne[0], (long long) src->ne[1],
+                        ggml_nbytes(src) / 1048576.0, ggml_backend_buft_name(dst_buft), model.arch_name().c_str());
             }
             cparams.output_dev = dst;
         }
@@ -828,7 +833,8 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                 // the head is sharded across the Meta device and backend sampling is unavailable there:
                 // the draft scores the full head, so the map tensor is not created (see draft_vocab_direct)
                 LLAMA_LOG_WARN("%s: --spec-draft-vocab-map is not used with SPLIT_MODE_TENSOR, the draft scores the full head\n", __func__);
-            } else if (!(cparams.output_dev != nullptr && model.no_alloc())) {
+            } else if (!(cparams.output_dev != nullptr && (model.no_alloc() ||
+                    (output_dev_buf != nullptr && ggml_backend_buffer_get_size(output_dev_buf.get()) == 0)))) {
                 init_draft_vocab(path, params.draft_vocab_hot);
             }
         }
@@ -1340,7 +1346,12 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
         if (cparams.ctx_other) {
             for (const auto & dev_other : llama_get_model(cparams.ctx_other)->devices) {
                 const bool found = std::any_of(model.devices.begin(), model.devices.end(),
-                        [&](const llama_device & dev) { return dev.dev == dev_other.dev; });
+                        [&](const llama_device & dev) {
+                            return dev.dev == dev_other.dev ||
+                                   (ggml_backend_dev_type(dev.dev) == GGML_BACKEND_DEVICE_TYPE_META &&
+                                    ggml_backend_dev_type(dev_other.dev) == GGML_BACKEND_DEVICE_TYPE_META &&
+                                    ggml_backend_dev_supports_buft(dev.dev, ggml_backend_dev_buffer_type(dev_other.dev)));
+                        });
                 if (found) {
                     continue;
                 }

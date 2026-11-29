@@ -116,6 +116,12 @@ extern "C" {
             const struct ggml_tensor * tensor,
             struct ggml_backend_meta_split_state * out_state,
             size_t * out_n_devs);
+    GGML_API bool           ggml_backend_meta_upload_host_small(
+            ggml_backend_t meta_backend,
+            const void * src,
+            struct ggml_tensor * dst,
+            size_t size);
+    GGML_API void           ggml_backend_meta_upload_flush(ggml_backend_t meta_backend);
 
     //
     // Backend (stream)
