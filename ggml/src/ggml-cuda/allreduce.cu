@@ -169,7 +169,9 @@ static __global__ void ggml_cuda_ar_kernel(
         int                         count,
         int *                       arrival_mine,
         int *                       arrival_other,
-        int                         token) {
+        int                         token,
+        uint64_t                    timeout_ns,
+        uint32_t *                  err_mine) {
 
     // Vector unit for the wire type, sized to the arch's widest single-instruction
     // copy (16 B on Volta+).  Each phase-1 iter writes one vector to host memory;
@@ -206,14 +208,22 @@ static __global__ void ggml_cuda_ar_kernel(
 
     // Phase 2: thread 0 of each block signals on its own arrival slot, then
     // spins for the matching slot from peer.  Per-block tokens mean blocks
-    // proceed independently -- no inter-block barrier needed.
+    // proceed independently -- no inter-block barrier needed.  A bounded wait
+    // (GGML_CUDA_AR_TIMEOUT_MS) that expires skips Phase 3 for the block.
+    __shared__ int s_timed_out;
     if (tid == 0) {
         int       * my_slot    = arrival_mine  + bid * ARRIVAL_INTS;
         const int * other_slot = arrival_other + bid * ARRIVAL_INTS;
 
         ggml_cuda_ar_signal_set(my_slot, token);
 
+        int            timed_out = 0;
+        const uint64_t t0        = timeout_ns != 0 ? ggml_cuda_ar_wall_ns() : 0;
         while (ggml_cuda_ar_signal_get(other_slot) != token) {
+            if (ggml_cuda_ar_wait_expired(t0, timeout_ns, err_mine, GGML_CUDA_AR_ERR_CHUNKED)) {
+                timed_out = 1;
+                break;
+            }
 #ifdef GGML_USE_HIP
             // Equals ~100ns at 2500 MHz (sleeps for n * [1,64] clock cycles)
             __builtin_amdgcn_s_sleep(4);
@@ -227,9 +237,14 @@ static __global__ void ggml_cuda_ar_kernel(
         // Acquire peer's host_other writes strictly before __syncthreads() so
         // every thread in this block causally observes them in Phase 3.
         ggml_cuda_ar_acquire_sys();
+        s_timed_out = timed_out;
     }
 
     __syncthreads();
+
+    if (s_timed_out) {
+        return; // peer never arrived: recvbuf keeps the local partial, host aborts on the error word
+    }
 
     // Phase 3: read peer's T_wire vector, cast both sides through T_wire for
     // bit-equivalence, sum in T_dst precision, and write back to recvbuf.
@@ -376,6 +391,7 @@ struct ggml_cuda_ar_pipeline {
     size_t   copy_chunk_bytes;
     size_t   bf16_threshold; // tensors >= this size (bytes) are reduced via FP32->BF16 round-trip; 0 disables
     uint64_t call_count;
+    uint64_t timeout_ns;   // GGML_CUDA_AR_TIMEOUT_MS * 1e6; 0 = unbounded peer wait (default)
 
     // Per-device resources.
     ggml_cuda_ar_host_mapping host_buf[GGML_CUDA_MAX_DEVICES];   // pinned staging (chunked kernel)
@@ -403,7 +419,17 @@ struct ggml_cuda_ar_pipeline {
     // memory; CPU never reads/writes -- only the kernel and cudaMemset.
     // Use ggml_cuda_ar_arrival_ptr() to index.
     ggml_cuda_ar_host_mapping arrival;
+
+    // Bounded-wait error words (only when timeout_ns > 0): one 64-byte line per
+    // rank in mapped pinned host memory; the kernels write, the host reads.
+    ggml_cuda_ar_host_mapping err;
 };
+
+static constexpr size_t GGML_CUDA_AR_ERR_STRIDE = 64;
+
+static uint32_t * ggml_cuda_ar_err_ptr(const ggml_cuda_ar_pipeline * p, int rank) {
+    return p->timeout_ns ? reinterpret_cast<uint32_t *>(p->err.dev + (size_t) rank * GGML_CUDA_AR_ERR_STRIDE) : nullptr;
+}
 
 // Base pointer for the (slot, rank) per-block token block.  The kernel adds
 // blockIdx.x * (ARRIVAL_STRIDE/sizeof(int)) internally to land on its own slot.
@@ -558,6 +584,13 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
     // ne).  Set GGML_CUDA_AR_BF16_THRESHOLD=0 to disable, or to a larger
     // byte threshold to opt out for small tensors.
     p->bf16_threshold   = ggml_cuda_ar_env_u64("GGML_CUDA_AR_BF16_THRESHOLD", 1);
+    p->timeout_ns       = ggml_cuda_ar_env_u64("GGML_CUDA_AR_TIMEOUT_MS", 0) * 1000000ull;
+#if defined(GGML_USE_HIP)
+    if (p->timeout_ns) {
+        GGML_LOG_WARN("%s: GGML_CUDA_AR_TIMEOUT_MS is CUDA only; ignored on HIP\n", __func__);
+        p->timeout_ns = 0;
+    }
+#endif
     for (size_t i = 0; i < n_devices; ++i) {
         p->devices[i] = devices[i];
     }
@@ -622,6 +655,18 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
                        __func__, arrival_bytes);
         ggml_cuda_ar_pipeline_free(p);
         return nullptr;
+    }
+
+    if (p->timeout_ns) {
+        const size_t err_bytes = (size_t) n_devices * GGML_CUDA_AR_ERR_STRIDE;
+        if (p->err.alloc(err_bytes) != cudaSuccess) {
+            GGML_LOG_ERROR("%s: alloc for AR error words failed (%zu bytes)\n", __func__, err_bytes);
+            ggml_cuda_ar_pipeline_free(p);
+            return nullptr;
+        }
+        memset(p->err.host, 0, err_bytes);
+        GGML_LOG_WARN("%s: AR_TIMEOUT engaged: peer wait bounded at %llu ms (error -> abort)\n",
+                      __func__, (unsigned long long) (p->timeout_ns / 1000000ull));
     }
 
     if (p->lockstep) {
@@ -747,6 +792,10 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
         }
     }
     p->arrival.free();
+    if (const uint32_t err = ggml_cuda_ar_pipeline_error(p); err != 0) {
+        GGML_LOG_ERROR("%s: AllReduce pipeline freed with a peer-wait timeout recorded (err=0x%x)\n", __func__, err);
+    }
+    p->err.free();
     delete p;
 }
 
@@ -923,6 +972,17 @@ bool ggml_cuda_ar_allreduce(
 
     const int n = p->n_devices;
     GGML_ASSERT(n == 2);
+
+    // A peer-wait timeout seen by an earlier AR leaves the two cards out of
+    // step; stop here with a named error instead of reducing on stale data.
+    if (p->timeout_ns) {
+        if (const uint32_t err = ggml_cuda_ar_pipeline_error(p); err != 0) {
+            GGML_ABORT("AllReduce peer wait timed out (GGML_CUDA_AR_TIMEOUT_MS=%llu, err=0x%x: "
+                       "bits 0-7 chunked rank, 8-15 lockstep rank): the other GPU never arrived "
+                       "(lost card / Xid / hung stream?)",
+                       (unsigned long long) (p->timeout_ns / 1000000ull), err);
+        }
+    }
 
     const ggml_type input_type = tensors[0]->type;
     GGML_ASSERT(input_type == GGML_TYPE_F32 || input_type == GGML_TYPE_F16 || input_type == GGML_TYPE_BF16);
@@ -1101,6 +1161,8 @@ bool ggml_cuda_ar_allreduce(
                         ggml_cuda_ar_lockstep_counter_ptr(p, slot, i),
                         reinterpret_cast<uint32_t *>(ggml_cuda_ar_arrival_ptr(p, slot, i)),
                         reinterpret_cast<const uint32_t *>(ggml_cuda_ar_arrival_ptr(p, slot, peer)),
+                        p->timeout_ns,
+                        ggml_cuda_ar_err_ptr(p, i),
                         stream);
                 }
             } else {
@@ -1141,7 +1203,9 @@ bool ggml_cuda_ar_allreduce(
                         static_cast<int>(chunk_elems), \
                         ggml_cuda_ar_arrival_ptr(p, slot, i), \
                         ggml_cuda_ar_arrival_ptr(p, slot, peer), \
-                        token)
+                        token, \
+                        p->timeout_ns, \
+                        ggml_cuda_ar_err_ptr(p, i))
 
                     if (use_bf16) {
                         GGML_ASSERT(input_type == GGML_TYPE_F32);
@@ -1172,6 +1236,19 @@ bool ggml_cuda_ar_allreduce(
 
 bool ggml_cuda_ar_pipeline_is_lockstep(const ggml_cuda_ar_pipeline * p) {
     return p != nullptr && p->lockstep;
+}
+
+uint32_t ggml_cuda_ar_pipeline_error(const ggml_cuda_ar_pipeline * p) {
+    if (p == nullptr || p->timeout_ns == 0 || p->err.host == nullptr) {
+        return 0;
+    }
+    uint32_t mask = 0;
+    for (int i = 0; i < p->n_devices; ++i) {
+        const uint32_t code = *(const volatile uint32_t *) (p->err.host + (size_t) i * GGML_CUDA_AR_ERR_STRIDE);
+        if (code & GGML_CUDA_AR_ERR_CHUNKED)  { mask |= 1u << i; }
+        if (code & GGML_CUDA_AR_ERR_LOCKSTEP) { mask |= 1u << (8 + i); }
+    }
+    return mask;
 }
 
 void ggml_cuda_ar_lockstep_capture_begin(ggml_cuda_ar_pipeline * p, int n_ar) {
@@ -1228,6 +1305,9 @@ bool ggml_cuda_ar_allreduce(ggml_cuda_ar_pipeline *, ggml_backend_t *, ggml_tens
 }
 bool ggml_cuda_ar_pipeline_is_lockstep(const ggml_cuda_ar_pipeline *) {
     return false;
+}
+uint32_t ggml_cuda_ar_pipeline_error(const ggml_cuda_ar_pipeline *) {
+    return 0;
 }
 void ggml_cuda_ar_lockstep_capture_begin(ggml_cuda_ar_pipeline *, int) {
 }

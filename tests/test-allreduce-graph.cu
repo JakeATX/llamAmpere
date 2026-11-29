@@ -1322,12 +1322,138 @@ static uint64_t test_large_pool(
     return total_diffs;
 }
 
+// ---------------------------------------------------------------------------
+// T4 bounded peer wait (GGML_CUDA_AR_TIMEOUT_MS).  For the stock and the
+// lockstep chunked kernel:
+//   positive arm: 120 x 20 KiB eager chain with the bound on (200 ms) and a
+//     ~20 ms skew on GPU1 every 7th AR, bit-identical to the same chain with
+//     the bound off, error word 0;
+//   negative control: GPU1's stream is held by a gate kernel so its AR never
+//     starts; GPU0's AR must finish within a few bounds (no hang) with its
+//     error bit set; after the gate opens GPU1 completes and reports no error.
+// ---------------------------------------------------------------------------
+static __global__ void k_gate(const volatile uint32_t * open_flag, uint64_t max_ns) {
+    uint64_t t0 = 0, t = 0;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
+    do {
+        __nanosleep(1000);
+        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    } while (*open_flag == 0 && t - t0 < max_ns);
+}
+
+static uint64_t test_timeout_control(
+        ggml_backend_t be[2], cudaStream_t streams[2], const uint64_t cycles_per_us[2],
+        uint64_t * d_skew_sink[2], HangWatchdog & watchdog) {
+    const int devs[2] = { 0, 1 };
+    uint64_t fails = 0;
+
+    uint32_t * h_gate = nullptr;
+    CUDA_CK(cudaSetDevice(1));
+    CUDA_CK(cudaHostAlloc(reinterpret_cast<void **>(&h_gate), 64, cudaHostAllocPortable | cudaHostAllocMapped));
+    uint32_t * d_gate = nullptr;
+    CUDA_CK(cudaHostGetDevicePointer(reinterpret_cast<void **>(&d_gate), h_gate, 0));
+
+    for (int ls = 0; ls < 2; ++ls) {
+        const char * arm = ls ? "lockstep" : "stock";
+        set_env_var("GGML_CUDA_AR_LOCKSTEP", ls ? "1" : "0");
+        set_env_var("GGML_CUDA_TS_AR_POOL", nullptr);
+        set_env_var("GGML_CUDA_AR_BF16_THRESHOLD", "0");
+        set_env_var("GGML_CUDA_AR_COPY_THRESHOLD", "1048576");
+        set_env_var("GGML_CUDA_AR_TIMEOUT_MS", nullptr);
+        ggml_cuda_ar_pipeline * p_ref = ggml_cuda_ar_pipeline_init(devs, 2);
+        set_env_var("GGML_CUDA_AR_TIMEOUT_MS", "200");
+        ggml_cuda_ar_pipeline * p_to = ggml_cuda_ar_pipeline_init(devs, 2);
+        set_env_var("GGML_CUDA_AR_TIMEOUT_MS", nullptr);
+        if (!p_ref || !p_to) {
+            std::fprintf(stderr, "FAIL: timeout-control %s pipeline init\n", arm);
+            return fails + 1;
+        }
+
+        // Positive arm.
+        {
+            ChainBuffers cb(be, 120, 5120);
+            std::vector<uint64_t> skew(cb.n_ar, 0);
+            for (int k = 0; k < cb.n_ar; k += 7) {
+                skew[k] = 20000ull * cycles_per_us[1];
+            }
+            std::vector<float> out_ref[2], out_to[2];
+            fill_full_range(cb, streams, 20261201u);
+            watchdog.begin(arm, "timeout-pos", cb.n_ar);
+            cb.reset_work(streams);
+            run_eager_chain(p_ref, be, cb, streams, 1, &skew, d_skew_sink);
+            cb.download_work(out_ref, streams);
+            cb.reset_work(streams);
+            run_eager_chain(p_to, be, cb, streams, 1, &skew, d_skew_sink);
+            cb.download_work(out_to, streams);
+            watchdog.end();
+            const uint64_t d = count_bitdiffs(out_to[0], out_ref[0], "timeout-pos-g0", true) +
+                               count_bitdiffs(out_to[1], out_ref[1], "timeout-pos-g1", true) +
+                               count_bitdiffs(out_to[0], out_to[1], "timeout-pos-g0g1", true);
+            const uint32_t err = ggml_cuda_ar_pipeline_error(p_to);
+            std::printf("TIMEOUT_POS %s n 120 bitdiff %llu err 0x%x %s\n", arm,
+                        (unsigned long long) d, err, (d == 0 && err == 0) ? "PASS" : "FAIL");
+            fails += (d != 0 || err != 0) ? 1 : 0;
+        }
+
+        // Negative control: GPU1 never arrives while the gate is closed.
+        {
+            ChainBuffers cb(be, 1, 5120);
+            fill_full_range(cb, streams, 20261202u);
+            cb.reset_work(streams);
+            sync_both(streams);
+            *(volatile uint32_t *) h_gate = 0;
+            CUDA_CK(cudaSetDevice(1));
+            k_gate<<<1, 1, 0, streams[1]>>>(d_gate, 30ull * 1000000000ull);
+            CUDA_CK(cudaGetLastError());
+
+            watchdog.begin(arm, "timeout-neg", 1);
+            const auto t0 = std::chrono::steady_clock::now();
+            ggml_tensor * pair[2] = { cb.t[0][0], cb.t[1][0] };
+            if (!ggml_cuda_ar_allreduce(p_to, be, pair)) {
+                std::fprintf(stderr, "FAIL: timeout-control %s allreduce returned false\n", arm);
+                return fails + 1;
+            }
+            // GPU0 must come back on its own; poll so a hang is measured, not waited out.
+            CUDA_CK(cudaSetDevice(0));
+            cudaError_t q = cudaErrorNotReady;
+            double ms0 = 0.0;
+            while ((q = cudaStreamQuery(streams[0])) == cudaErrorNotReady && ms0 < 10000.0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                ms0 = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            }
+            ms0 = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            const uint32_t err_closed = ggml_cuda_ar_pipeline_error(p_to);
+            *(volatile uint32_t *) h_gate = 1;
+            CUDA_CK(cudaSetDevice(1));
+            CUDA_CK(cudaStreamSynchronize(streams[1]));
+            watchdog.end();
+            const uint32_t err_open = ggml_cuda_ar_pipeline_error(p_to);
+            const uint32_t want     = ls ? (1u << 8) : 1u; // rank 0 only
+            const bool ok = q == cudaSuccess && ms0 < 2000.0 && err_closed == want && err_open == want;
+            std::printf("TIMEOUT_NEG %s gpu0_return_ms %.1f (bound 200, < 2000) err_closed 0x%x err_after_release 0x%x want 0x%x %s\n",
+                        arm, ms0, err_closed, err_open, want, ok ? "PASS" : "FAIL");
+            fails += ok ? 0 : 1;
+        }
+        std::fflush(stdout);
+
+        ggml_cuda_ar_pipeline_free(p_to);
+        ggml_cuda_ar_pipeline_free(p_ref);
+    }
+
+    CUDA_CK(cudaFreeHost(h_gate));
+    set_env_var("GGML_CUDA_AR_LOCKSTEP", nullptr);
+    set_env_var("GGML_CUDA_AR_BF16_THRESHOLD", nullptr);
+    set_env_var("GGML_CUDA_AR_COPY_THRESHOLD", nullptr);
+    return fails;
+}
+
 int main(int argc, char ** argv) {
     int  replays      = 10000;
     int  timing_iters = 50;
     int  timeout_s    = 60;
     bool check_gate   = false;
     bool neg_control  = false;
+    bool to_control   = false;
     if (const char * e = std::getenv("GGML_TEST_AR_NEG_CONTROL"); e != nullptr && std::atoi(e) != 0) {
         neg_control = true;
     }
@@ -1343,8 +1469,10 @@ int main(int argc, char ** argv) {
             check_gate = true;
         } else if (std::strcmp(argv[i], "--neg-control") == 0) {
             neg_control = true;
+        } else if (std::strcmp(argv[i], "--timeout-control") == 0) {
+            to_control = true;
         } else {
-            std::fprintf(stderr, "Usage: %s [--replays N] [--iters N] [--timeout SEC] [--check-gate] [--neg-control]\n", argv[0]);
+            std::fprintf(stderr, "Usage: %s [--replays N] [--iters N] [--timeout SEC] [--check-gate] [--neg-control] [--timeout-control]\n", argv[0]);
             return 1;
         }
     }
@@ -1415,6 +1543,21 @@ int main(int argc, char ** argv) {
 
     HangWatchdog watchdog(timeout_s);
     uint64_t total_bitdiff = 0;
+
+    if (to_control) {
+        // T4 mode: bounded peer wait positive arm + never-arriving-peer negative control.
+        const uint64_t to_fails = test_timeout_control(be, streams, cycles_per_us, d_skew_sink, watchdog);
+        std::printf("TIMEOUT_CONTROL %s (fails %llu)\n", to_fails == 0 ? "PASS" : "FAIL", (unsigned long long) to_fails);
+        for (int d = 0; d < 2; ++d) {
+            CUDA_CK(cudaSetDevice(d));
+            CUDA_CK(cudaFree(d_skew_sink[d]));
+        }
+        ggml_cuda_ar_pipeline_free(p_ls);
+        ggml_cuda_ar_pipeline_free(p_stock);
+        ggml_backend_free(be[0]);
+        ggml_backend_free(be[1]);
+        return to_fails != 0 ? 1 : 0;
+    }
 
     if (neg_control) {
         // Negative-control mode: intentionally omits the cross-stream fence in the

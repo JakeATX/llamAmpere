@@ -25,6 +25,39 @@ static inline int ggml_cuda_ar_lockstep_graph_slot(int ar_idx, int n_ar) {
     return ar_idx & 1;
 }
 
+// Bounded peer wait (GGML_CUDA_AR_TIMEOUT_MS=<ms>, default 0 = off, CUDA only).
+// A spinning thread that has waited longer than timeout_ns for the peer stops
+// waiting, writes a nonzero code into its rank's error word (mapped pinned host
+// memory) and skips the add.  The host checks the word before the next
+// AllReduce and aborts with a named message instead of leaving a wedged pair.
+// With timeout_ns == 0 the spin loops are unchanged (no clock reads).
+static constexpr uint32_t GGML_CUDA_AR_ERR_CHUNKED  = 1u; // stock chunked kernel timed out
+static constexpr uint32_t GGML_CUDA_AR_ERR_LOCKSTEP = 2u; // lockstep kernel timed out
+
+static __device__ __forceinline__ uint64_t ggml_cuda_ar_wall_ns() {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__)
+    uint64_t t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    return t;
+#else
+    return 0;
+#endif
+}
+
+// True once the wait that started at t0 has used up timeout_ns; records code
+// in err_word (single writer per rank, so a plain system-visible store).
+static __device__ __forceinline__ bool ggml_cuda_ar_wait_expired(
+        uint64_t t0, uint64_t timeout_ns, uint32_t * err_word, uint32_t code) {
+    if (timeout_ns == 0 || ggml_cuda_ar_wall_ns() - t0 < timeout_ns) {
+        return false;
+    }
+    if (err_word != nullptr) {
+        *(volatile uint32_t *) err_word = code;
+        __threadfence_system();
+    }
+    return true;
+}
+
 // Compute lean block and thread counts from payload wire size.
 // Both GPUs derive identical geometry purely from (chunk_elems, wire_elem_bytes)
 // so per-block arrival slots stay aligned.
@@ -47,4 +80,6 @@ void ggml_cuda_ar_lockstep_launch(
     uint32_t       * dev_counter_mine,
     uint32_t       * arrival_mine,
     const uint32_t * arrival_other,
+    uint64_t         timeout_ns,   // 0 = unbounded wait (default)
+    uint32_t       * err_mine,     // this rank's error word, nullptr when timeout_ns == 0
     cudaStream_t     stream);
