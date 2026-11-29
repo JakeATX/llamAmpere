@@ -8749,9 +8749,32 @@ static bool ggml_cuda_conv_ring_check(const ggml_cgraph * cgraph, int conv_idx, 
             reads.push_back(m.win[k].rows);
         }
     }
-    auto any_overlap = [](const ggml_tensor * t, const std::vector<const ggml_tensor *> & set) {
+    // [CONVRING4U] two 2D F32 views with the same row stride occupy disjoint columns when their offsets stay apart mod stride
+    // (e.g. K and V conv cache stores sharing one wide state row across n_seqs > 1 sequences)
+    const bool mu_strided = ggml_cuda_conv_ring_mu_enabled() && conv->ne[2] > 1;
+    auto disjoint_2d = [&](const ggml_tensor * a, const ggml_tensor * b) {
+        if (!mu_strided || a->type != GGML_TYPE_F32 || b->type != GGML_TYPE_F32 ||
+            a->ne[2] != 1 || a->ne[3] != 1 || b->ne[2] != 1 || b->ne[3] != 1 ||
+            a->nb[0] != sizeof(float) || b->nb[0] != sizeof(float) ||
+            a->nb[1] == 0 || a->nb[1] != b->nb[1]) {
+            return false;
+        }
+        const size_t stride = a->nb[1];
+        const size_t aw     = (size_t) a->ne[0] * sizeof(float);
+        const size_t bw     = (size_t) b->ne[0] * sizeof(float);
+        if (aw > stride || bw > stride) {
+            return false;
+        }
+        const uintptr_t a0   = (uintptr_t) a->data;
+        const uintptr_t b0   = (uintptr_t) b->data;
+        const size_t    lo_w = a0 >= b0 ? bw : aw;
+        const size_t    hi_w = a0 >= b0 ? aw : bw;
+        const size_t    rem  = (size_t) ((a0 >= b0 ? a0 - b0 : b0 - a0) % stride);
+        return lo_w <= rem && hi_w <= stride - rem;
+    };
+    auto any_overlap = [&](const ggml_tensor * t, const std::vector<const ggml_tensor *> & set) {
         for (const ggml_tensor * u : set) {
-            if (ggml_cuda_gdn_state_read_overlap(t, u)) {
+            if (ggml_cuda_gdn_state_read_overlap(t, u) && !disjoint_2d(t, u)) {
                 return true;
             }
         }
@@ -8946,7 +8969,7 @@ static void ggml_cuda_conv_ring_plan(ggml_backend_cuda_context * cuda_ctx, const
     ggml_cuda_conv_ring_match m;
     // [CONVRING4U] engagement report for multi-sequence graphs (only with a CONVRING4U flag on)
     const bool mu_report = ggml_cuda_conv_ring_mu_enabled() || ggml_cuda_conv_ring_mu_keepcat_enabled();
-    int mu_ring = 0, mu_refused = 0, mu_seqs = 0;
+    int mu_ring = 0, mu_refused = 0, mu_seqs = 0, mu_nt = 0;
     const char * mu_why = nullptr;
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         const ggml_tensor * conv = cgraph->nodes[i];
@@ -8956,6 +8979,7 @@ static void ggml_cuda_conv_ring_plan(ggml_backend_cuda_context * cuda_ctx, const
         const bool ok = ggml_cuda_conv_ring_match_at(cgraph, i, m) && ggml_cuda_conv_ring_check(cgraph, i, m);
         if (mu_report && conv->ne[2] > 1 && conv->ne[1] <= GGML_CUDA_CONV_RING_MAX_T) {
             mu_seqs = (int) conv->ne[2];
+            mu_nt   = (int) conv->ne[1];
             if (ok) {
                 mu_ring++;
             } else {
@@ -9013,6 +9037,20 @@ static void ggml_cuda_conv_ring_plan(ggml_backend_cuda_context * cuda_ctx, const
         if (g == 1 || g == 256) {
             GGML_LOG_WARN("%s: GGML_CUDA_CONV_RING_MU: multi-seq graph %d (n_seqs %d): %d ssm_conv on the ring, %d refused%s%s\n",
                           __func__, g, mu_seqs, mu_ring, mu_refused, mu_why ? ", first refusal: " : "", mu_why ? mu_why : "");
+        }
+        // per (n_seqs, n_t) plan shape: one line when first seen and when its counts change (up to 4 lines per shape); CUDA
+        // graph replays skip the plan, so a count of plans never reaches 256 in a short run
+        static std::mutex mu_shape_mtx;
+        static int        mu_shape_last[9][GGML_CUDA_CONV_RING_MAX_T + 1][3] = {};
+        const int         ss = std::min(mu_seqs, 8), tt = std::min(mu_nt, (int) GGML_CUDA_CONV_RING_MAX_T);
+        std::lock_guard<std::mutex> lock(mu_shape_mtx);
+        int * last = mu_shape_last[ss][tt];
+        if (last[2] < 4 && (last[2] == 0 || last[0] != mu_ring || last[1] != mu_refused)) {
+            last[0] = mu_ring;
+            last[1] = mu_refused;
+            last[2]++;
+            GGML_LOG_WARN("%s: GGML_CUDA_CONV_RING_MU: multi-seq shape (n_seqs %d, n_t %d): %d ssm_conv on the ring, %d refused%s%s\n",
+                          __func__, mu_seqs, mu_nt, mu_ring, mu_refused, mu_why ? ", first refusal: " : "", mu_why ? mu_why : "");
         }
     }
 }
@@ -19814,7 +19852,9 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
             // later prefill ubatch (its KQ mask one ubatch wider) reallocates again, each with a full sync
             float eps;
             const bool fused = m.last_idx == i + 1 && ggml_cuda_gdn_conv_norm_match(cgraph, i, eps, /*any_width =*/ true);
-            ggml_tensor * until = cgraph->nodes[fused ? i + 7 : m.last_idx];
+            const int  epi   = !fused && ggml_cuda_conv_ring_mu_epi_enabled()
+                ? ggml_cuda_try_fuse_ink_conv_epi(nullptr, cgraph, i) : 0;
+            ggml_tensor * until = cgraph->nodes[fused ? i + 7 : epi > 0 ? i + epi : m.last_idx];
             if (fused) {
                 params->add_alloc_dep(params->user_data, cgraph->nodes[i]->src[1], until);
                 params->add_alloc_dep(params->user_data, cgraph->nodes[i + 1], until);
@@ -21350,6 +21390,9 @@ int64_t ggml_backend_cuda_fusion_count(ggml_backend_t backend, const char * name
     }
     if (strcmp(name, "conv_ring") == 0) {
         return ctx->fusion_stats.conv_ring;
+    }
+    if (strcmp(name, "conv_ring_epi") == 0) {
+        return ggml_cuda_conv_ring_epi_count();
     }
     if (strcmp(name, "nemotron_ssm") == 0) {
         return ctx->fusion_stats.nemotron_ssm;
