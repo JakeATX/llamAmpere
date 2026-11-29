@@ -25,6 +25,14 @@ extern "C" {
     // Returns false without changing data on invalid input or allocation/search failure.
     GGML_API bool ggml_aif175_quantize_slab(const float * x, int64_t K, void * data, size_t nbytes);
 
+    // AI6.5NL (GGML_TYPE_AI65NL) host codec & reference helpers (16-row slabs, K % 128 == 0).
+    GGML_API bool ggml_ai65nl_quantize_slab(const float * x, int64_t K, void * data, size_t nbytes);
+    GGML_API bool ggml_ai65nl_quantize_tensor(const float * x, int64_t M, int64_t K, void * data, size_t nbytes);
+    GGML_API bool ggml_ai65nl_dequantize_slab_rot(const void * data, int64_t K, int64_t g, float * y_rot);
+    GGML_API bool ggml_ai65nl_vec_dot_slab(const void * slab, int64_t K, const float * x_orig, float * y16);
+    GGML_API void ggml_ai65nl_rotate_f32(const float * x, float * y, int64_t K);
+    GGML_API void ggml_ai65nl_unrotate_f32(const float * x, float * y, int64_t K);
+
 #ifdef __cplusplus
 }
 #endif

@@ -35,6 +35,10 @@ std::vector<double> common_speculative_synth_rates_resolve(const common_params_s
 // return the conditional synthetic acceptance probabilities
 const std::vector<double> & common_speculative_get_synth_probs(const common_speculative * spec);
 
+// UZU-1T (LLAMA_SPEC_TREE): per-depth candidates of the last draft of seq_id, nullptr when the drafter has none
+struct common_spec_tree_marg;
+const common_spec_tree_marg * common_speculative_get_tree_marg(const common_speculative * spec, llama_seq_id seq_id);
+
 // MTP drafter KV cache types over a SJ-KVaRN trunk when DSJ is off and --spec-draft-type-k/-v are not given ({K, V}).
 // Provisional: one line to change (tq6_0/tq6_0 once its fused verify-width kernel lands).
 inline constexpr ggml_type COMMON_SJKVARN_MTP_DRAFT_KV[2] = { GGML_TYPE_TQ5_0, GGML_TYPE_TURBO4_0 };
@@ -63,6 +67,11 @@ bool common_speculative_are_compatible(const llama_model * model_tgt, const llam
 common_speculative * common_speculative_init(common_params_speculative & params, uint32_t n_seq);
 
 void common_speculative_free(common_speculative * spec);
+
+// INKSPEC_LOG (see speculative.cpp)
+// an accessor, not an extern variable: data exported from a Windows DLL needs dllimport at the use site (LNK2019)
+std::vector<std::vector<float>> & common_inkspec_dft_logits();
+bool common_inkspec_log_on();
 
 struct common_speculative_draft_params {
     // this flag is used to chain the drafts through all the available implementations
@@ -107,6 +116,12 @@ struct common_speculative_draft_params {
     // target keeps, so a miss inside the tail can always be rolled back in place.
     int32_t n_tail_max = -1;
 
+    // copy-first: cap on a lookup span verified instead of the drafter's block (<= 0: no span for this sequence).
+    // The server sets it to what the context and the request still allow, capped at --spec-copy-first.
+    int32_t n_first_max = -1;
+    // copy-first: history tokens a span may be copied from (the request prompt; < 0: the whole history)
+    int32_t n_first_src = -1;
+
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);
@@ -116,6 +131,9 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
 
 // process the batch and update the internal state of the speculative context
 bool common_speculative_process(common_speculative * spec, const common_batch & batch);
+
+// Whether process() reads target features strictly on device and can run before llama_synchronize(ctx_tgt).
+bool common_speculative_can_pipe_process(const common_speculative * spec, const common_batch & batch);
 
 // Process MTP prompt ranges while target hidden rows still cover the full batch.
 bool common_speculative_supports_process_range(const common_speculative * spec);
@@ -131,6 +149,10 @@ void common_speculative_draft(common_speculative * spec);
 // the depth choices, and with them the work per round, stay those of exact acceptance); -1 = n_accepted.
 // n_drafted keeps the attempted width across a checkpoint restore (-1 uses the drafter's current state).
 void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted, int32_t n_accepted_ctrl = -1, int32_t n_drafted = -1);
+void common_speculative_set_accepted_real(common_speculative * spec, llama_seq_id seq_id, int32_t n_real);
+
+// whether the round last passed to common_speculative_accept for seq_id verified a copy-first span (not the drafter)
+bool common_speculative_last_round_copy(const common_speculative * spec, llama_seq_id seq_id);
 
 // target top-1 probabilities (request-matched) of the tokens one verify round committed; feeds the CDEPTH history.
 // Call once per verify round, not for the re-decode after a checkpoint restore. Unknown entries are negative.
@@ -176,6 +198,9 @@ using common_speculative_init_result_ptr = std::unique_ptr<common_speculative_in
 // statistics, and re-rank/upload the hot slots. Both are no-ops without a hot tail and must be
 // called from the decoding thread at a request boundary.
 void    common_speculative_observe(common_speculative_init_result * spec, const llama_tokens & toks);
+
+// stop (or resume) mirroring seq_id's target rows into the draft in common_speculative_process()
+void common_speculative_set_seq_muted(common_speculative * spec, llama_seq_id seq_id, bool muted);
 int32_t common_speculative_refresh(common_speculative_init_result * spec);
 int32_t common_speculative_vocab_reset(common_speculative_init_result * spec);
 

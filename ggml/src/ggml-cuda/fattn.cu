@@ -4,6 +4,10 @@
 #include "fattn-mma-turbo.cuh"
 #include "fattn-mma-sjkvarn.cuh"
 #include "fattn-sjkvarn-rot.cuh"
+#include "fattn-sjkvarn-v16.cuh"
+#include "fattn-sjkvarn-w8.cuh"
+#include "fattn-mma-turbo-d128-tq5t4.cuh"
+#include "fattn-sjkvarn-verify.cuh"
 #include "fattn-tile.cuh"
 #include "fattn-vec.cuh"
 #include "fattn.cuh"
@@ -11,6 +15,10 @@
 #include "fattn-i8qk.cuh"
 #include "convert.cuh"
 #include "kv-stream-span-tuner.h"
+#include "inkattn.cuh"
+#include "inkfa.cuh"
+#include "inkgqa.cuh"
+#include "inksjd128.cuh"
 
 #include <algorithm>
 #include <cstdlib>
@@ -1332,8 +1340,9 @@ bool ggml_cuda_flash_attn_ext_streamed_supported(const ggml_tensor * dst, size_t
     if (dst == nullptr || dst->op != GGML_OP_FLASH_ATTN_EXT) {
         return false;
     }
-    if (ggml_flash_attn_ext_get_kv_rows(dst) != nullptr) {
-        return false; // kv_rows (src[9]): the kv-stream streamed FA reads K/V pages in cell order only
+    if (ggml_flash_attn_ext_uses_src9(dst)) {
+        return false; // kv_rows or an LSE output (src[9]): the kv-stream streamed FA reads K/V pages in cell order
+                      // only and writes no LSE
     }
     const ggml_tensor * Q = dst->src[0];
     const ggml_tensor * K = dst->src[1];
@@ -2902,7 +2911,8 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2(ggml_backend_cuda_con
     //     (incl. turbo2/3/4) are skipped here: their loaders dequantize into SMEM via the
     //     swizzled/padded tile helpers rather than reading nb[] directly, so the 16-byte-stride
     //     alignment this loop checks for doesn't apply to them.
-    bool use_gqa_opt = mask && max_bias == 0.0f && n_kv % FATTN_KQ_STRIDE == 0;
+    // a mask with a head dimension is not shared by the Q heads of a K/V head
+    bool use_gqa_opt = mask && mask->ne[2] == 1 && max_bias == 0.0f && n_kv % FATTN_KQ_STRIDE == 0;
     for (const ggml_tensor * t : {Q, K, V, mask}) {
         if (t == nullptr || ggml_is_quantized(t->type)) {
             continue;
@@ -3283,7 +3293,7 @@ static bool ggml_cuda_flash_attn_ext_mma_turbo_use_gqa(const ggml_tensor * dst) 
     memcpy(&max_bias, (const float *) KQV->op_params + 1, sizeof(float));
 
     // Mirror the f16 use_gqa_opt computation. Quantized tensors are skipped in the nb%16 loop.
-    bool use_gqa_opt = mask && max_bias == 0.0f && K->ne[1] % FATTN_KQ_STRIDE == 0;
+    bool use_gqa_opt = mask && mask->ne[2] == 1 && max_bias == 0.0f && K->ne[1] % FATTN_KQ_STRIDE == 0;
     for (const ggml_tensor * t : {Q, K, V, mask}) {
         if (t == nullptr || ggml_is_quantized(t->type)) {
             continue;
@@ -3767,8 +3777,9 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     memcpy(&max_bias, (const float *) KQV->op_params + 1, sizeof(float));
 
     // The effective batch size for the kernel can be increased by gqa_ratio.
-    // The kernel versions without this optimization are also used for ALiBi, if there is no mask, or if the KV cache is not padded,
-    bool gqa_opt_applies = gqa_ratio >= 2 && mask && max_bias == 0.0f && n_kv % FATTN_KQ_STRIDE == 0;
+    // The kernel versions without this optimization are also used for ALiBi, if there is no mask, if the mask has a head dimension,
+    //     or if the KV cache is not padded,
+    bool gqa_opt_applies = gqa_ratio >= 2 && mask && mask->ne[2] == 1 && max_bias == 0.0f && n_kv % FATTN_KQ_STRIDE == 0;
     for (const ggml_tensor * t : {Q, K, V, mask}) {
         if (t == nullptr || ggml_is_quantized(t->type)) {
             continue;
@@ -3860,7 +3871,16 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     }
 
     if (mask && mask->ne[2] != 1) {
-        return BEST_FATTN_KERNEL_NONE;
+        // the kv_rows mask is compacted per sequence, it has no head dimension
+        if (kv_rows) {
+            return BEST_FATTN_KERNEL_NONE;
+        }
+        // the logit softcap kernels are compiled for these head sizes only
+        float logit_softcap;
+        memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
+        if (logit_softcap != 0.0f && Q->ne[0] != 128 && Q->ne[0] != 256) {
+            return BEST_FATTN_KERNEL_NONE;
+        }
     }
 
     // only the MMA kernel reads K/V through kv_rows (fork: and only its generic f16 route, see ggml_cuda_fattn_kv_rows_route_ok)
@@ -3927,7 +3947,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 
     const int ncols2_max = Q->ne[0] == 320 ? 32 : ((Q->ne[0] == 576 || Q->ne[0] == 640 || Q->ne[0] == 192) ? 16 : 8);
     int gqa_ratio_eff = 1;
-    while (max_bias == 0.0f && gqa_ratio % (2*gqa_ratio_eff) == 0 && gqa_ratio_eff < ncols2_max) {
+    while (max_bias == 0.0f && (!mask || mask->ne[2] == 1) && gqa_ratio % (2*gqa_ratio_eff) == 0 && gqa_ratio_eff < ncols2_max) {
         gqa_ratio_eff *= 2;
     }
 
@@ -4026,6 +4046,10 @@ static bool ggml_cuda_flash_attn_ext_fused(ggml_backend_cuda_context * ctx, ggml
     // kv_rows (src[9]): the fused turbo / in-place q8 MMA readers walk K/V in cell order; never route such a node here
     if (ggml_flash_attn_ext_get_kv_rows(dst) != nullptr) {
         return false;
+    }
+
+    if (ggml_cuda_flash_attn_ext_d128_tq5t4_try(ctx, dst, device)) {
+        return true;
     }
 
     // Qwen3.8 verification fast path: Q8 K and Turbo3 V are decoded directly
@@ -4365,8 +4389,12 @@ static ggml_cuda_fattn_bounded_plan ggml_cuda_fattn_bounded_prefill_plan(const i
 
 static void ggml_cuda_fattn_mask_f16_desc(const ggml_tensor * mask, ggml_tensor & m2); // [#175] below
 static bool ggml_cuda_fattn_mask_is_packed(const ggml_tensor * dst);            // [#175] below
+static bool ggml_cuda_fattn_sj_kvarn_compact16(const ggml_tensor * dst);       // [DSPINE4 VERIFY16] below
 
 bool ggml_cuda_flash_attn_ext_bounded_prefill_applies(int device, const ggml_tensor * dst) {
+    if (ggml_flash_attn_ext_is_inkrel(dst)) {
+        return false; // INKATTN only
+    }
     if (ggml_flash_attn_ext_get_kv_rows(dst) != nullptr) {
         return false; // kv_rows (src[9]): runs on the generic MMA route only
     }
@@ -4505,8 +4533,8 @@ static void ggml_cuda_flash_attn_ext_bounded_prefill(
 }
 
 // [I8QK] default-on int8-QK prefill route (GGML_CUDA_FA_I8QK=0 opts out, fattn-i8qk.cu). Takes only ops that would run the f16 MMA
-// kernel (generic or bounded prefill route) and reuses the reservation the allocator made for that route: the f16 K
-// region holds the int8 K, the f16 V region first stages the f16 K, then holds the f16 V. No new reservation.
+// kernel (generic or bounded prefill route). Quantized caches reuse the f16 K/V reservation behind dst; F16 KV caches
+// (GGML_CUDA_FA_I8QK_F16=1) pool transient int8 K tiles in bounded head groups while reading F16 V in place.
 static bool ggml_cuda_flash_attn_ext_i8qk_route(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int device = ggml_cuda_get_device();
     const int cc     = ggml_cuda_info().devices[device].cc;
@@ -4517,40 +4545,104 @@ static bool ggml_cuda_flash_attn_ext_i8qk_route(ggml_backend_cuda_context & ctx,
             ggml_cuda_get_best_fattn_kernel(device, dst) != BEST_FATTN_KERNEL_MMA_F16) {
         return false;
     }
-    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * Q    = dst->src[0];
+    const ggml_tensor * K    = dst->src[1];
+    const ggml_tensor * V    = dst->src[2];
+    const ggml_tensor * mask = dst->src[3];
+    const ggml_tensor * lse  = ggml_flash_attn_ext_get_lse(dst);
 
-    const ggml_cuda_fattn_bounded_plan p = ggml_cuda_fattn_bounded_prefill_plan(device, dst);
+    const bool k_conv = K->type != GGML_TYPE_F16;
+    const bool v_conv = V->type != GGML_TYPE_F16;
+
+    const ggml_cuda_fattn_bounded_plan p = (k_conv && v_conv) ?
+        ggml_cuda_fattn_bounded_prefill_plan(device, dst) : ggml_cuda_fattn_bounded_plan();
+    ggml_cuda_flash_attn_ext_f16_extra_data want = {};
+    if (p.heads == 0 && (k_conv || v_conv)) {
+        // quantized K and/or V need the f16 reservation behind dst rather than pulling full f16 copies from the pool
+        if (dst->buffer == nullptr || dst->view_src != nullptr) {
+            return false;
+        }
+        want = ggml_cuda_flash_attn_ext_get_f16_extra_data(dst, true, true);
+        if ((k_conv && want.K == 0) || (v_conv && want.V == 0) ||
+                want.end - (uintptr_t) dst->data > ggml_backend_buffer_get_alloc_size(dst->buffer, dst)) {
+            return false;
+        }
+    }
+
+    ggml_cuda_pool_alloc<char>   ws_pool(ctx.pool());
+    ggml_cuda_pool_alloc<int8_t> kq_pool(ctx.pool());
+    ggml_cuda_pool_alloc<half>   f16_pool(ctx.pool());
+
+    char * bounded_ws = nullptr;
     if (p.heads > 0) {
         // same workspace and capture rule as ggml_cuda_flash_attn_ext_bounded_prefill
         cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
         CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &capture_status));
         GGML_ASSERT(capture_status == cudaStreamCaptureStatusNone && "bounded prefill must not run inside CUDA graph capture");
-
-        ggml_cuda_pool_alloc<char> ws_pool(ctx.pool());
-        char * ws = nullptr;
         const bool reserved = dst->buffer != nullptr && dst->view_src == nullptr && (uintptr_t) dst->data % 128 == 0 &&
             p.offset + p.workspace <= ggml_backend_buffer_get_alloc_size(dst->buffer, dst);
-        ws = reserved ? (char *) dst->data + p.offset : ws_pool.alloc(p.workspace);
+        bounded_ws = reserved ? (char *) dst->data + p.offset : ws_pool.alloc(p.workspace);
+    }
 
-        for (int first = 0; first < p.n_head_kv; first += p.heads) {
-            const int heads = std::min(p.heads, p.n_head_kv - first);
-            ggml_cuda_flash_attn_ext_i8qk(ctx, dst, first, heads, ws, (half *) (ws + p.kv_bytes));
+    int grp_heads = (int) K->ne[2];
+    if (p.heads == 0 && !k_conv) {
+        static const size_t f16_cap = [] {
+            const char * e = getenv("GGML_CUDA_FA_I8QK_F16_MIB");
+            const int mib = (e && *e) ? atoi(e) : 256;
+            return mib > 0 ? size_t(mib) << 20 : size_t(-1);
+        }();
+        const size_t head_bytes = (size_t) K->ne[1]*K->ne[0];
+        if (f16_cap != size_t(-1)) {
+            grp_heads = std::max(1, (int) std::min<size_t>(K->ne[2], f16_cap/head_bytes));
         }
-        return true;
+        kq_pool.alloc((size_t) grp_heads*head_bytes);
+    }
+    if (p.heads == 0 && k_conv && !v_conv) {
+        f16_pool.alloc((size_t) K->ne[2]*K->ne[1]*K->ne[0]);
     }
 
-    // generic route: the f16 K/V copies reserved behind dst (both caches are quantized, see the gate); without that
-    // reservation the op keeps the f16 route rather than taking new VRAM from the pool
-    if (dst->buffer == nullptr || dst->view_src != nullptr) {
-        return false;
+    for (int64_t seq = 0; seq < Q->ne[3]; ++seq) {
+        ggml_tensor qs = *Q, ks = *K, vs = *V, ds = *dst;
+        ggml_tensor ms, ls;
+        ggml_tensor * d_seq = dst;
+        if (Q->ne[3] > 1) {
+            qs.ne[3] = 1; qs.data = (char *) Q->data + (size_t) seq*Q->nb[3];
+            ks.ne[3] = 1; ks.data = (char *) K->data + (K->ne[3] > 1 ? (size_t) seq*K->nb[3] : 0);
+            vs.ne[3] = 1; vs.data = (char *) V->data + (V->ne[3] > 1 ? (size_t) seq*V->nb[3] : 0);
+            ds.ne[3] = 1; ds.data = (char *) dst->data + (size_t) seq*dst->nb[3];
+            ds.src[0] = &qs;
+            ds.src[1] = &ks;
+            ds.src[2] = &vs;
+            if (mask != nullptr) {
+                ms = *mask;
+                ms.ne[3] = 1;
+                ms.data = (char *) mask->data + (mask->ne[3] > 1 ? (size_t) seq*mask->nb[3] : 0);
+                ds.src[3] = &ms;
+            }
+            if (lse != nullptr) {
+                ls = *lse;
+                ls.ne[2] = 1;
+                ls.data = (char *) lse->data + (size_t) seq*lse->nb[2];
+                ds.src[9] = &ls;
+            }
+            d_seq = &ds;
+        }
+        if (p.heads > 0) {
+            for (int first = 0; first < p.n_head_kv; first += p.heads) {
+                const int heads = std::min(p.heads, p.n_head_kv - first);
+                ggml_cuda_flash_attn_ext_i8qk(ctx, d_seq, first, heads, bounded_ws, (half *) (bounded_ws + p.kv_bytes));
+            }
+        } else if (!k_conv) {
+            half * ws_v = v_conv ? (half *) want.V : nullptr;
+            for (int first = 0; first < (int) K->ne[2]; first += grp_heads) {
+                const int heads = std::min(grp_heads, (int) K->ne[2] - first);
+                ggml_cuda_flash_attn_ext_i8qk(ctx, d_seq, first, heads, kq_pool.ptr, ws_v);
+            }
+        } else {
+            half * ws_v = v_conv ? (half *) want.V : f16_pool.ptr;
+            ggml_cuda_flash_attn_ext_i8qk(ctx, d_seq, 0, (int) K->ne[2], (void *) want.K, ws_v);
+        }
     }
-    const ggml_cuda_flash_attn_ext_f16_extra_data want = ggml_cuda_flash_attn_ext_get_f16_extra_data(dst, true, true);
-    if (want.K == 0 || want.V == 0 || want.end - (uintptr_t) dst->data > ggml_backend_buffer_get_alloc_size(dst->buffer, dst)) {
-        return false;
-    }
-    void * ws_k = (void *) want.K;
-    half * ws_v = (half *) want.V;
-    ggml_cuda_flash_attn_ext_i8qk(ctx, dst, 0, (int) K->ne[2], ws_k, ws_v);
     return true;
 }
 
@@ -4590,6 +4682,9 @@ size_t ggml_cuda_flash_attn_ext_sj_kvarn_prefill_alloc_size(int device, const gg
 
 size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * dst) {
     GGML_ASSERT(dst->op == GGML_OP_FLASH_ATTN_EXT);
+    if (ggml_flash_attn_ext_is_inkrel(dst)) {
+        return ggml_nbytes(dst); // INKATTN only: scratch from the pool
+    }
     if (ggml_cuda_fattn_mask_is_packed(dst)) {
         // [#175] reserve as for the f16 mask: the routes plan the same scratch either way (the expansion is pool memory)
         ggml_tensor m2;
@@ -4647,14 +4742,25 @@ static bool ggml_cuda_fattn_sj_kvarn_rot_in_kernel(ggml_backend_cuda_context & c
         return true; // fattn-sjkvarn-lowbits.cu rotates in-kernel or takes the separate passes itself
     }
     GGML_UNUSED(ctx);
+    // 4/4: the single-pass V16 / W8 compact kernels (GGML_SJKVARN_V16 / GGML_SJKVARN_W8) rotate in-kernel too, as do
+    // the opt-in direct verify / PV16 stream paths (GGML_SJKVARN_DIRECT_VERIFY / GGML_SJKVARN_STREAM_PV16)
+    if (ggml_cuda_flash_attn_ext_sj_kvarn_v16_supported(dst) || ggml_cuda_flash_attn_ext_sj_kvarn_w8_supported(dst) ||
+        ggml_cuda_flash_attn_ext_sj_kvarn_direct_verify_applies(dst) ||
+        ggml_cuda_flash_attn_ext_sj_kvarn_stream_pv16_applies(dst)) {
+        return true;
+    }
     // 4/4: the stream decode kernel (fattn-sjkvarn-stream.cuh) through ggml_cuda_flash_attn_ext_sj_kvarn_direct_impl
     static const int stream_max = getenv("GGML_SJKVARN_DIRECT_STREAM_MAX") != nullptr
                                 ? atoi(getenv("GGML_SJKVARN_DIRECT_STREAM_MAX")) : 8; // same default as fattn-sjkvarn-direct.cuh
+    if (Q->ne[1] > 8 && ggml_cuda_fattn_sj_kvarn_compact16(dst)) {
+        return true; // [DSPINE4 VERIFY16] the compact16 tile rotates in-kernel like widths <= 8
+    }
     return Q->ne[1] <= 8 && Q->ne[1] <= stream_max && Q->ne[1] < 128 && ggml_cuda_flash_attn_ext_sj_kvarn_direct_supported(dst);
 }
 
 // One-bit KQ masks are read by the MMA loaders. Other routes expand the same values into the pool.
 bool ggml_cuda_flash_attn_sj_kvarn_lowbits_tile_route(const ggml_tensor * dst); // fattn-sjkvarn-lowbits.cu
+bool ggml_cuda_flash_attn_ext_sj_kvarn_compact16_ok(const ggml_tensor * dst); // template-instances/fattn-mma-sjkvarn-compact16-instance.cu
 
 // [#195] GGML_SJKVARN_DIRECT_Q5G6 (fattn-sjkvarn-stream.cuh) covers the 4/4 stream decode kernel only. Say so once when
 // it is set and an SJ-KVaRN decode node takes another route (low-bit 3/3, 3/2t, ... caches, trellis bodies, the tile
@@ -4726,6 +4832,45 @@ static bool ggml_cuda_fattn_sj_kvarn_rowsplit_enabled() {
 static constexpr int64_t SJ_KVARN_ROWSPLIT_CHUNK = 8;
 static constexpr int64_t SJ_KVARN_ROWSPLIT_MAX   = 16; // 3090 Ti verify ON/OFF: 9 rows 0.85, 12 rows 0.89, 16 rows 0.96; 10, 11, 13..15 untested
 
+// [POSTREV4] GGML_SJKVARN_MU_SPLIT=1 (default off): a 4/4 node with a row-group hint (ggml_flash_attn_ext_set_row_groups,
+// set by the graph for unified-KV multi-user ubatches) of 9..32 rows runs one decode launch per sequence (a sequence
+// longer than 8 rows: chunks of 8), each with the live-record walk, so a user's launch reads only the records its rows
+// can see. Without the hint, or with the flag unset, the plain ROWSPLIT chunks (9..16 rows, chunks of 8) are unchanged.
+static constexpr int64_t SJ_KVARN_MU_SPLIT_MAX = 32;
+
+static bool ggml_cuda_fattn_sj_kvarn_mu_split_enabled() {
+    static const bool v = [] {
+        const char * e = getenv("GGML_SJKVARN_MU_SPLIT");
+        return e != nullptr && *e != 0 && atoi(e) != 0;
+    }();
+    return v;
+}
+
+// the row chunks of a split node as (r0, nr) pairs: per sequence when the hint is used, else fixed chunks of 8
+static int ggml_cuda_fattn_sj_kvarn_rowsplit_chunks(const ggml_tensor * dst, int64_t n_q, int64_t (*ch)[2], bool & mu) {
+    const uint32_t groups = ggml_cuda_fattn_sj_kvarn_mu_split_enabled() ? ggml_flash_attn_ext_get_row_groups(dst) : 0u;
+    mu = groups != 0 && n_q <= SJ_KVARN_MU_SPLIT_MAX;
+    int n = 0;
+    if (!mu) {
+        for (int64_t r0 = 0; r0 < n_q; r0 += SJ_KVARN_ROWSPLIT_CHUNK) {
+            ch[n][0] = r0;
+            ch[n][1] = std::min(SJ_KVARN_ROWSPLIT_CHUNK, n_q - r0);
+            ++n;
+        }
+        return n;
+    }
+    int64_t r0 = 0;
+    for (int64_t r = 1; r <= n_q; ++r) {
+        if (r == n_q || (groups >> r) & 1u || r - r0 == SJ_KVARN_ROWSPLIT_CHUNK) {
+            ch[n][0] = r0;
+            ch[n][1] = r - r0;
+            ++n;
+            r0 = r;
+        }
+    }
+    return n;
+}
+
 // rows [r0, r0 + nr) of a flash_attn_ext node: d (with d.src[0] = &q, d.src[3] = &m) writes dst rows r0.. in place
 static void ggml_cuda_fattn_sj_kvarn_rowsplit_view(const ggml_tensor * dst, const ggml_tensor * mask, int64_t r0, int64_t nr,
         ggml_tensor & d, ggml_tensor & q, ggml_tensor & m) {
@@ -4752,6 +4897,9 @@ static void ggml_cuda_fattn_sj_kvarn_rowsplit_view(const ggml_tensor * dst, cons
 // true when every chunk of this node is served by the n_q <= 8 decode kernel (a packed mask is judged by its f16
 // expansion, which ggml_cuda_fattn_mask_packed_native then selects for this node)
 static bool ggml_cuda_fattn_sj_kvarn_rowsplit(const ggml_tensor * dst) {
+    if (ggml_cuda_flash_attn_ext_sj_kvarn_direct_verify_applies(dst)) {
+        return false; // verify-tuned IMMA path handles T = 4..64 directly in a single launch
+    }
     if (!ggml_cuda_fattn_sj_kvarn_rowsplit_enabled() || dst->src[6] == nullptr || ggml_cuda_fattn_sj_kvarn_is_lowbits(dst) ||
             ggml_flash_attn_ext_get_lsa_block(dst) > 0 || dst->src[7] != nullptr || dst->src[8] != nullptr || dst->src[9] != nullptr) {
         // LSA guard: block-list / value-key / selected-row / LSE nodes keep their per-node inputs whole. With LSA on, the
@@ -4761,7 +4909,9 @@ static bool ggml_cuda_fattn_sj_kvarn_rowsplit(const ggml_tensor * dst) {
     const ggml_tensor * Q    = dst->src[0];
     const ggml_tensor * mask = dst->src[3];
     const int64_t n_q = Q->ne[1];
-    if (n_q <= SJ_KVARN_ROWSPLIT_CHUNK || n_q > SJ_KVARN_ROWSPLIT_MAX || mask == nullptr || mask->ne[1] < n_q ||
+    const int64_t n_q_max = ggml_cuda_fattn_sj_kvarn_mu_split_enabled() && ggml_flash_attn_ext_get_row_groups(dst) != 0 ?
+        SJ_KVARN_MU_SPLIT_MAX : SJ_KVARN_ROWSPLIT_MAX;
+    if (n_q <= SJ_KVARN_ROWSPLIT_CHUNK || n_q > n_q_max || mask == nullptr || mask->ne[1] < n_q ||
             Q->ne[3] != 1 || dst->ne[3] != 1 || dst->ne[2] != n_q || mask->ne[2] != 1 || mask->ne[3] != 1 ||
             ggml_get_op_params_i32(dst, 6) % FATTN_KQ_STRIDE != 0 || Q->nb[1] % 16 != 0) {
         // the last two: the decode kernel contract that ggml_cuda_flash_attn_ext_mma_sj_kvarn_switch_ncols2 asserts
@@ -4774,9 +4924,12 @@ static bool ggml_cuda_fattn_sj_kvarn_rowsplit(const ggml_tensor * dst) {
     } else if (mask->type != GGML_TYPE_F16) {
         return false;
     }
-    for (int64_t r0 = 0; r0 < n_q; r0 += SJ_KVARN_ROWSPLIT_CHUNK) {
+    int64_t ch[SJ_KVARN_MU_SPLIT_MAX][2];
+    bool mu = false;
+    const int n_ch = ggml_cuda_fattn_sj_kvarn_rowsplit_chunks(dst, n_q, ch, mu);
+    for (int c = 0; c < n_ch; ++c) {
         ggml_tensor d, q, m;
-        ggml_cuda_fattn_sj_kvarn_rowsplit_view(dst, mask, r0, std::min(SJ_KVARN_ROWSPLIT_CHUNK, n_q - r0), d, q, m);
+        ggml_cuda_fattn_sj_kvarn_rowsplit_view(dst, mask, ch[c][0], ch[c][1], d, q, m);
         if (!ggml_cuda_flash_attn_ext_sj_kvarn_direct_supported(&d)) {
             return false;
         }
@@ -4793,11 +4946,39 @@ static void ggml_cuda_fattn_sj_kvarn_rowsplit_run(ggml_backend_cuda_context & ct
         GGML_LOG_WARN("%s: GGML_SJKVARN_ROWSPLIT=1: SJ-KVaRN 4/4 row split on (%d query rows in chunks of %d)\n",
                 __func__, (int) n_q, (int) SJ_KVARN_ROWSPLIT_CHUNK);
     }
-    for (int64_t r0 = 0; r0 < n_q; r0 += SJ_KVARN_ROWSPLIT_CHUNK) {
+    int64_t ch[SJ_KVARN_MU_SPLIT_MAX][2];
+    bool mu = false;
+    const int n_ch = ggml_cuda_fattn_sj_kvarn_rowsplit_chunks(dst, n_q, ch, mu);
+    if (mu) {
+        static std::atomic<uint32_t> logged_mu{0};
+        if (!(logged_mu.fetch_or(bit) & bit)) {
+            GGML_LOG_WARN("%s: GGML_SJKVARN_MU_SPLIT=1: SJ-KVaRN 4/4 per-user split (%d query rows in %d launches, live records)\n",
+                    __func__, (int) n_q, n_ch);
+        }
+    }
+    ggml_cuda_fattn_sj_live_force = mu; // [POSTREV4] each user's launch walks only the records its rows see
+    for (int c = 0; c < n_ch; ++c) {
         ggml_tensor d, q, m;
-        ggml_cuda_fattn_sj_kvarn_rowsplit_view(dst, dst->src[3], r0, std::min(SJ_KVARN_ROWSPLIT_CHUNK, n_q - r0), d, q, m);
+        ggml_cuda_fattn_sj_kvarn_rowsplit_view(dst, dst->src[3], ch[c][0], ch[c][1], d, q, m);
         ggml_cuda_flash_attn_ext_sj_kvarn_direct(ctx, &d);
     }
+    ggml_cuda_fattn_sj_live_force = false;
+}
+
+// [DSPINE4 VERIFY16] a 9..16-row 4/4 node the row split would take, served instead in one pass by the compact16 tile
+// (GGML_SJKVARN_COMPACT16=1). Same input contract as the row split (F16 mask view, decode kernel shapes) plus GQA 6.
+static bool ggml_cuda_fattn_sj_kvarn_compact16(const ggml_tensor * dst) {
+    if (dst->src[0]->ne[1] <= 8 || dst->src[0]->ne[1] > 16 || !ggml_cuda_fattn_sj_kvarn_rowsplit(dst)) {
+        return false;
+    }
+    if (!ggml_cuda_fattn_mask_is_packed(dst)) {
+        return ggml_cuda_flash_attn_ext_sj_kvarn_compact16_ok(dst);
+    }
+    ggml_tensor m16;
+    ggml_cuda_fattn_mask_f16_desc(dst->src[3], m16);
+    ggml_tensor d16 = *dst;
+    d16.src[3] = &m16;
+    return ggml_cuda_flash_attn_ext_sj_kvarn_compact16_ok(&d16);
 }
 
 // GGML_CUDA_MASK_PACKED_NATIVE=0: every route takes the f16 expansion (A/B of the native loader)
@@ -4819,8 +5000,17 @@ static bool ggml_cuda_fattn_mask_packed_native(const ggml_tensor * dst) {
         if (ggml_cuda_fattn_sj_kvarn_is_lowbits(dst)) {
             return ggml_cuda_flash_attn_sj_kvarn_lowbits_tile_route(dst);
         }
-        // the 4/4 direct decode reader (also each GGML_SJKVARN_ROWSPLIT chunk) still needs F16
-        return dst->src[0]->ne[1] > 8 && !ggml_cuda_fattn_sj_kvarn_rowsplit(dst);
+        if (ggml_cuda_flash_attn_ext_sj_kvarn_direct_verify_applies(dst) ||
+            ggml_cuda_flash_attn_ext_sj_kvarn_stream_pv16_applies(dst)) {
+            return false; // expand I32 packed mask to F16 cleanly
+        }
+        ggml_tensor m16;
+        ggml_cuda_fattn_mask_f16_desc(mask, m16);
+        ggml_tensor d16 = *dst;
+        d16.src[3] = &m16;
+        // the 4/4 direct decode reader (also each GGML_SJKVARN_ROWSPLIT chunk and V16) still needs F16
+        return dst->src[0]->ne[1] > 8 && !ggml_cuda_fattn_sj_kvarn_rowsplit(dst) &&
+            !ggml_cuda_flash_attn_ext_sj_kvarn_v16_supported(&d16);
     }
     ggml_tensor m2;
     ggml_cuda_fattn_mask_f16_desc(mask, m2);
@@ -4929,8 +5119,23 @@ static bool ggml_cuda_fattn_prefix_supported(int device, const ggml_tensor * dst
         ggml_cuda_get_best_fattn_kernel(device, &d) == BEST_FATTN_KERNEL_MMA_F16;
 }
 
+bool ggml_cuda_flash_attn_ext_sj_kvarn_inksj_prefill(ggml_backend_cuda_context & ctx, ggml_tensor * dst); // fattn-sjkvarn-prefill.cu
+
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_set_device(ctx.device);
+    // fork (INKATTN): relative bias table + gate inside the node (ggml-inkrel.h): no other route reads them
+    if (ggml_flash_attn_ext_is_inkrel(dst)) {
+        // [INKGQA] GQA-group prefill (inkgqa.cu): the INKREL factor form, and table nodes under GGML_CUDA_INKGQA_SWA=1
+        if (ggml_cuda_inkgqa_inkrel_try(ctx, dst)) {
+            return;
+        }
+        GGML_ASSERT(!ggml_flash_attn_ext_is_inkrel_factor(dst) && "INKREL factor node refused by INKGQA");
+        if (ggml_cuda_inkfa_try(ctx, dst)) { // [INKPREFILL] prefill widths (inkfa.cu, GGML_CUDA_INKFA=0 off)
+            return;
+        }
+        GGML_ASSERT(ggml_cuda_inkattn_try(ctx, dst) && "INKREL flash attention node refused by INKATTN");
+        return;
+    }
     // kv_rows (src[9]; upstream src[5]): only upstream's generic MMA f16 kernel reads K/V through the row lists.
     // The fork routes (SJ-KVaRN, QSA rows, TurboQuant/TQ, fused/i8qk/bounded prefill, vec/tile) would silently ignore them.
     if (ggml_flash_attn_ext_get_kv_rows(dst) != nullptr) {
@@ -4967,8 +5172,21 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 
     ggml_cuda_qsa_resident_prepare(ctx, dst);
 
+    // [INKGQA] GGML_CUDA_INKGQA_FAR=1: plain F16 GQA-3 D128 prefill nodes (inkgqa.cu; declines anything else)
+    if (dst->src[6] == nullptr && ggml_cuda_inkgqa_fa_try(ctx, dst)) {
+        return;
+    }
+
     // SJ-KVaRN region-aware attention (sink/ring f16 rows + sealed 4-bit body records): dedicated MMA path.
     if (dst->src[6] != nullptr) {
+        if (ggml_cuda_ink_sj_d128_try(ctx, dst)) { // [INKPREFILL] packed D128 heads at D 128 (inksjd128.cu, GGML_CUDA_INK_SJ_D128=0 off)
+            return;
+        }
+        // INKKV (ggml-inksj.h): pair-packed Inkling prefill at D 128 (un-rotated Q in, un-rotated output out); runs where
+        // the INKPREFILL D128 path above declines the node
+        if (ggml_cuda_flash_attn_ext_sj_kvarn_inksj_prefill(ctx, dst)) {
+            return;
+        }
         if (ggml_cuda_fattn_sj_kvarn_rot(dst) && !ggml_cuda_fattn_sj_kvarn_rot_in_kernel(ctx, dst)) {
             // separate passes around this same dispatch, on a copy of the node without the flag
             ggml_cuda_flash_attn_ext_sj_kvarn_rot_unfused(ctx, dst, ggml_cuda_flash_attn_ext);
@@ -4980,6 +5198,7 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             ggml_cuda_lsa_page_prepare(ctx, dst); // LLAMA_LSA_RESIDENT record pages only (no-op otherwise)
             ggml_cuda_fattn_sj_kvarn_q5g6_refuse(dst, "the low-bit kernels");
             ggml_cuda_flash_attn_sj_kvarn_lowbits(ctx,dst);
+            ggml_cuda_lsa_page_ahead(ctx, dst); // GGML_CUDA_LSA_STAGE_AHEAD (no-op unless record pages + stage)
             return;
         }
         if (ggml_cuda_fattn_sj_kvarn_q5g6_set() && !ggml_cuda_flash_attn_ext_sj_kvarn_direct_supported(dst)) {
@@ -4987,6 +5206,18 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         }
         // fork: compact only the main model's sparse scalar4/4 verify rows; default dispatch stays unchanged.
         if (ggml_cuda_flash_attn_ext_sj_kvarn_compact(ctx, dst, ggml_cuda_flash_attn_ext_mma_sj_kvarn_switch_ncols2<256, 256>)) {
+            return;
+        }
+        if (ggml_cuda_fattn_sj_kvarn_compact16(dst)) {
+            ggml_cuda_flash_attn_ext_sj_kvarn_direct(ctx, dst); // [DSPINE4 VERIFY16] one pass at 9..16 rows
+            return;
+        }
+        if (ggml_cuda_flash_attn_ext_sj_kvarn_v16_supported(dst)) {
+            ggml_cuda_flash_attn_ext_sj_kvarn_v16(ctx, dst);
+            return;
+        }
+        if (ggml_cuda_flash_attn_ext_sj_kvarn_w8_supported(dst)) {
+            ggml_cuda_flash_attn_ext_sj_kvarn_w8(ctx, dst);
             return;
         }
         if (ggml_cuda_fattn_sj_kvarn_rowsplit(dst)) {
@@ -4997,13 +5228,26 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         return;
     }
 
+    // fork (INKATTN): GQA-grouped tensor-core decode for D 128 F16 K/V, g*T <= 16 (GGML_CUDA_INKATTN=0 = off)
+    if (ggml_cuda_inkattn_try(ctx, dst)) {
+        return;
+    }
+
     // fork (LSA compensation, opt-in): an LSE output (src[9]) is written only by the parallel-block combine of the
-    // generic kernels, so skip the fused / i8qk / bounded routes and take tile instead of MMA (MMA launches stream-k)
+    // generic kernels, the MMA stream-k uniform fixup, or i8qk when GGML_CUDA_FA_I8QK_EXT=1
     if (ggml_flash_attn_ext_get_lse(dst) != nullptr) {
+        if (ggml_cuda_fattn_i8qk_ext_enabled() && ggml_cuda_flash_attn_ext_i8qk_route(ctx, dst)) {
+            return;
+        }
         const best_fattn_kernel k = ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst);
         GGML_ASSERT(k != BEST_FATTN_KERNEL_NONE);
+        // MMA f16 with the stream-k uniform fixup writing the LSE (INKREL 32K gate: within the batch-split rounding
+        // floor, prefill faster than tile); GGML_CUDA_FA_LSE_MMA=0 restores the tile route
+        static const bool lse_mma = [] { const char * e = getenv("GGML_CUDA_FA_LSE_MMA"); return !(e && *e) || atoi(e) != 0; }();
         if (k == BEST_FATTN_KERNEL_VEC) {
             ggml_cuda_flash_attn_ext_vec(ctx, dst);
+        } else if (k == BEST_FATTN_KERNEL_MMA_F16 && lse_mma) {
+            ggml_cuda_flash_attn_ext_mma_f16(ctx, dst);
         } else {
             ggml_cuda_flash_attn_ext_tile(ctx, dst);
         }
@@ -5043,6 +5287,13 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 }
 
 bool ggml_cuda_flash_attn_ext_supported(int device, const ggml_tensor * dst) {
+    if (ggml_flash_attn_ext_is_inkrel(dst)) {
+        if (ggml_cuda_inkgqa_inkrel_supported(device, dst)) { // [INKGQA] inkgqa.cu
+            return true;
+        }
+        return !ggml_flash_attn_ext_is_inkrel_factor(dst) &&
+            (ggml_cuda_inkfa_supported(device, dst) || ggml_cuda_inkattn_supported(device, dst)); // [INKPREFILL] inkfa.cu
+    }
     if (ggml_flash_attn_ext_get_kv_rows(dst) != nullptr) {
         // kv_rows (src[9]): generic MMA f16 route only (see ggml_cuda_flash_attn_ext)
         return ggml_cuda_get_best_fattn_kernel(device, dst) == BEST_FATTN_KERNEL_MMA_F16;

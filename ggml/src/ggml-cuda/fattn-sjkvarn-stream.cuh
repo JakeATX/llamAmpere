@@ -46,6 +46,8 @@
 #include "fattn-mma-f16.cuh" // fattn_sj_kvarn_u32_as_half2
 #include "mma.cuh"
 #include "fattn-sjkvarn-rot.cuh"
+#include "ggml-inksj.h" // GGML_INKSJ_DESC_FLAGS, GGML_INKSJ_FAR_END_SHIFT (INKKV far visible end)
+#include "fattn-sjkvarn-fast.cuh"
 
 #include <atomic>
 #include <cfloat>
@@ -54,12 +56,20 @@
 #include <cstdlib>
 #include <cstring>
 #include <cctype>
+#include <cmath>
+#include <algorithm>
 #include <string>
 
 // [#195] decode tile of the stream kernel. An enum class, not a bool, so that no positional `true`/`false` meant for
 // another trailing template flag can select the compact tile by accident. compact: the (query, head) pairs of GQA 6
 // packed 8 per warp (q5g6 [#195] at width 5, KVROWS at widths 4, 6, 7, 8).
-enum class sj_kvarn_tile : int { rows = 0, compact = 1 };
+enum class sj_kvarn_tile : int { rows = 0, compact = 1, compact_kq2 = 2, compact_hv = 3, compact_h16 = 4 };
+// [DSPINE4 KQX] compact_kq2 / _hv / _h16: the compact tile with cheaper body-strip MMA (GGML_SJKVARN_KQX=1/2/3, widths 7/8
+// in mode 2, fattn-sjkvarn-kqx-instance.cu). 1: the KQ product of a body strip as two independent fp32 MMA chains (even /
+// odd channel tiles) summed once, so the 16 dependent MMAs of a strip become 2 x 8 (fp32 order only). 2: also V . P' of a
+// body strip on fp16-accumulating MMA (2x the fp32-accumulate rate on GA10x; one strip of 16 tokens per MMA, centred codes,
+// added to the fp32 O at once). 3: also the KQ chain on fp16-accumulating MMA, with codes centred on 8 (the c_r term takes
+// 8*sum Q'). Exact (sink, ring) strips keep the fp32 path. Rounding-only vs compact, never bit-identical.
 
 namespace fattn_sj_kvarn_stream {
 
@@ -95,12 +105,21 @@ constexpr size_t SLOT_BYTES = SLOT_FLOATS*sizeof(float);
 typedef tile<16, 8, half2> T_A;  // K strip (tokens x channels) / V^T strip (channels x tokens)
 typedef tile< 8, 8, half2> T_B;  // Q'^T (heads x channels) / P (heads x tokens)
 typedef tile<16, 8, float> T_C;  // KQ (tokens x heads) / O (channels x heads), fp32
+typedef tile<16, 4, half2> T_CH; // [DSPINE4 KQX] the same C fragment, fp16 (x[0] = C x[0..1], x[1] = C x[2..3])
 
-static __host__ __device__ __forceinline__ size_t split_bytes(const int nstage, const bool turbo4_body = false) {
+constexpr int QP_WARP_BYTES = NTC*WARP_SIZE*(int) sizeof(uint2); // 4096: per-warp qp[16] in shared memory
+
+static constexpr __host__ __device__ __forceinline__ size_t split_bytes(const int nstage, const bool turbo4_body = false) {
     return turbo4_body ? (size_t) nstage*TURBO4_STAGE_BYTES : (size_t) nstage*STAGE_BYTES + 2*RMETA_BYTES;
 }
 static __host__ __device__ __forceinline__ size_t ring_bytes(const int nsplit, const int nstage, const bool turbo4_body = false) {
     return (size_t) nsplit * split_bytes(nstage, turbo4_body);
+}
+
+static __device__ __forceinline__ uint32_t half2_as_u32(const half2 h) {
+    uint32_t u;
+    memcpy(&u, &h, sizeof(u));
+    return u;
 }
 
 // barrier among the NT row-warps of one KV split (named barriers 1..KW; 0 is __syncthreads)
@@ -140,6 +159,19 @@ static __device__ __forceinline__ half2 turbo4_pair(const char * packed, const i
     const float c0 = __shfl_sync(0xFFFFFFFF, centroid, q & 15, WARP_SIZE);
     const float c1 = __shfl_sync(0xFFFFFFFF, centroid, q >> 4, WARP_SIZE);
     return __floats2half2_rn(c0*norm, c1*norm);
+}
+
+// [DSPINE4 KQX] K codes centred on 8 as fp16 (v - 8, exact): 1024 + v - 1032 and (1024 + 16 v)/16 - 72
+static __device__ __forceinline__ void decode_pairs_c8(const uint32_t x, const uint32_t magic, half2 * const __restrict__ q) {
+    const half2 m1032 = make_half2(1032.0f, 1032.0f);
+    const half2 c16   = make_half2(0.0625f, 0.0625f);
+    const half2 m72   = make_half2(-72.0f, -72.0f);
+    half2 r[4];
+    raw_pairs(x, magic, r);
+    q[0] = __hsub2(r[0], m1032);
+    q[1] = __hfma2(r[1], c16, m72);
+    q[2] = __hsub2(r[2], m1032);
+    q[3] = __hfma2(r[3], c16, m72);
 }
 
 // exact codes as fp16 (K side)
@@ -218,6 +250,7 @@ struct sj_lsa_vk {
 constexpr int SJ_LIST_HDR = 16; // ints before the lists: sj_lsa_vk, then list[-4 .. -1]
 static_assert(sizeof(sj_lsa_vk) <= (SJ_LIST_HDR - 4)*sizeof(int32_t), "list header");
 
+#ifndef FATTN_SJKVARN_STREAM_KERNEL_ONLY
 // sel F32 [nbs] -> bit words (vk: row 0 of the virtual-key plane, picked = entry < 0.5)
 static __global__ void sj_lsa_sel_bits(const float * sel, const int nbs, uint32_t * bits, const int vk = 0) {
     const int w = blockIdx.x*blockDim.x + threadIdx.x;
@@ -310,6 +343,7 @@ static __global__ void sj_live_record_list(const int32_t * desc, const int32_t *
         list[0] = base;
     }
 }
+#endif // FATTN_SJKVARN_STREAM_KERNEL_ONLY
 
 #ifdef SJKVARN_STREAM_DBG_TIME
 static __device__ unsigned int fattn_sj_kvarn_stream_dbg_run = 0;
@@ -323,8 +357,15 @@ static __device__ unsigned int fattn_sj_kvarn_stream_dbg_run = 0;
 // 5 -> 4, 6 -> 5, 7 and 8 -> 6. Every column keeps its own Q, mask row, online softmax and output; the KV split partition
 // is the host's choice (mode 1: forced to the rows kernel's), so the result is bit-identical to the rows kernel while the
 // block issues fewer MMA rows per strip. Instances: max_warps 3 (width 4), 4 (width 5), 5 (width 6), 6 (widths 7, 8).
-template <int max_warps, int NSTAGE, bool turbo4_body = false, bool rot = false, bool lsa = false, sj_kvarn_tile tile = sj_kvarn_tile::rows>
-__launch_bounds__(WARP_SIZE*max_warps, max_warps == 4 || max_warps == 5 || max_warps == 6 || (max_warps == 3 && tile == sj_kvarn_tile::compact) ? 2 : 1)
+// W8 (GGML_SJKVARN_W8, fattn-sjkvarn-w8.cu, opt-in): qp_smem keeps Q' in shared memory, raw_k folds the code bias into c_r,
+// force_raw_pipe keeps the pipelined exact ring at 6 warps; all three default off, so every other instance is unchanged.
+// i8qk ([#237], GGML_SJKVARN_STREAM_I8QK=1, rows tile, 4/4 bodies only): the body strips' QK runs on int8 MMA
+// (m16n8k32 s8, int32 accumulation) instead of f16 MMA with fp32 accumulation. The K codes (0..15) are the A operand
+// as they are (two LOPs per word); Q' = Qs*Kscale is quantized per record to int8 with one scale per head column and
+// 128-channel half (symmetric, round to nearest). c_r, Ktok, mask, softmax, PV and the exact rows are unchanged.
+template <int max_warps, int NSTAGE, bool turbo4_body = false, bool rot = false, bool lsa = false, sj_kvarn_tile tile = sj_kvarn_tile::rows,
+          bool i8qk = false, bool qp_smem = false, bool raw_k = false, bool force_raw_pipe = false>
+__launch_bounds__(WARP_SIZE*max_warps, max_warps == 4 || max_warps == 5 || max_warps == 6 || (max_warps == 3 && tile != sj_kvarn_tile::rows) ? 2 : 1)
 static __global__ void flash_attn_ext_sj_kvarn_stream(
         const char * __restrict__ Q,
         const char * __restrict__ K,
@@ -367,8 +408,16 @@ static __global__ void flash_attn_ext_sj_kvarn_stream(
     const int warp   = threadIdx.y;
     const int nwarps = blockDim.y;
     const int n_q    = int(ne01.z);
-    constexpr bool compact = tile == sj_kvarn_tile::compact;
-    static_assert(!compact || (max_warps >= 3 && max_warps <= 6), "the compact tile runs 3..6 warps");
+    constexpr bool compact = tile != sj_kvarn_tile::rows;
+    // [DSPINE4 KQX] 0 = compact / rows, 1 = KQ as two chains, 2 = + fp16-accumulate V, 3 = + fp16-accumulate KQ
+    constexpr int kqx = tile == sj_kvarn_tile::compact_kq2 ? 1 : tile == sj_kvarn_tile::compact_hv ? 2 : tile == sj_kvarn_tile::compact_h16 ? 3 : 0;
+    static_assert(kqx == 0 || (!turbo4_body && !lsa), "KQX variants are SJ-KVaRN 4/4 body instances only");
+    // [DSPINE4 VERIFY16] 8, 10 and 12 warps: widths 9..16 (GGML_SJKVARN_COMPACT16) and 7/8 (GGML_SJKVARN_COMPACT8W, fattn-sjkvarn-compact16-instance.cu)
+    static_assert(!compact || (max_warps >= 3 && max_warps <= 6) || max_warps == 8 || max_warps == 10 || max_warps == 12,
+                  "the compact tile runs 3..6 warps, or 8/10/12 for widths 9..16 (and 7/8 under COMPACT8W)");
+    static_assert(!qp_smem || (compact && !turbo4_body && !lsa), "qp_smem requires compact non-LSA 4/4");
+    static_assert(!raw_k || !turbo4_body, "raw_k requires scalar 4/4 body");
+    static_assert(kqx == 0 || (!qp_smem && !raw_k), "W8 (qp_smem / raw_k) runs on the plain compact tile, not the KQX variants");
     constexpr bool fixed_nt = max_warps == 5 || max_warps == 6 || compact; // MTP-4 verification (5), 6 rows (NT6_OCC), compact
     // compact: max_warps == ceil(6*n_q/8) == nwarps (ggml_cuda_fattn_sj_kvarn_stream_compact launches it so), compile-time
     const int NT     = compact || max_warps == 5 || max_warps == 6 ? max_warps : n_q;
@@ -423,7 +472,11 @@ static __global__ void flash_attn_ext_sj_kvarn_stream(
     const int s_lo   = sb0 + (int) (((int64_t) nbody *  split     ) / nsplit);
     const int s_hi   = sb0 + (int) (((int64_t) nbody * (split + 1)) / nsplit);
     const int n_ex_sink = kv.S/16;
-    const int n_ex      = n_ex_sink + (n_kv_pad - kv.B)/16; // padded positions are masked
+    // padded positions are masked; so is every ring position at or past the far visible end (INKKV far nodes)
+    const int far_end   = sj_kvarn_desc[GGML_INKSJ_DESC_FLAGS] >> GGML_INKSJ_FAR_END_SHIFT; // ggml-inksj.h
+    const int ex_end    = far_end > 0 ? min(n_kv_pad, max(kv.B, 16*((far_end + 15)/16))) : n_kv_pad;
+    const int n_ex      = n_ex_sink + (ex_end - kv.B)/16;
+    const int n_ex_all  = n_ex_sink + (n_kv_pad - kv.B)/16; // the LSA virtual-key round-robin start (unchanged by far_end)
 
     const float * Qf = (const float *) (Q + (size_t) col_query(hcol)*nb01 + (size_t) (head0 + (hvalid ? col_head(hcol) : 0))*nb02);
     // [#139] rot build: Q arrives rotated (ggml_cuda_sj_kvarn_rot256_q_pass in the launcher); only the output is rotated here
@@ -444,6 +497,10 @@ static __global__ void flash_attn_ext_sj_kvarn_stream(
     static_assert(NSTAGE <= 6, "a record (G >= 96 tokens) must span more strips than the issue lead, see rmeta");
     char * ring = smem + (size_t) kw*split_bytes(NSTAGE, turbo4_body); // shared by the NT row-warps of this split
     char * rmeta = ring + NSTAGE*STAGE_BYTES;              // [2][RMETA_BYTES]: record g's vectors in buffer g&1
+    uint2 * qp_s = qp_smem ? (uint2 *) (smem + split_bytes(NSTAGE, false)) + nt*(NTC*WARP_SIZE) : nullptr;
+    if constexpr (!qp_smem) {
+        GGML_UNUSED(qp_s);
+    }
     const uint32_t ring_s = ggml_cuda_cvta_generic_to_shared(ring);
     const uint32_t rmeta_s = ring_s + NSTAGE*STAGE_BYTES;
     auto sync_split = [&]() {
@@ -456,8 +513,19 @@ static __global__ void flash_attn_ext_sj_kvarn_stream(
     const uint32_t magic = 0x64006400U;
     const float centroid = turbo4_body ? TURBO_CENTROIDS_4BIT[lane & 15] : 0.0f;
 
-    T_B   qp[NTC];   // Q' B fragments for the current record
-    float c_r[2] = {0.0f, 0.0f};
+    static_assert(!i8qk || (!turbo4_body && tile == sj_kvarn_tile::rows && NTC % 4 == 0), "i8qk: 4/4 rows tile only");
+    static_assert(!i8qk || (!qp_smem && !raw_k && !force_raw_pipe), "i8qk and the W8 options are exclusive");
+    T_B   qp[qp_smem ? 1 : NTC];   // Q' B fragments for the current record (in smem when qp_smem)
+    if constexpr (qp_smem) {
+        GGML_UNUSED(qp);
+    }
+    int   qi[i8qk ? NTC : 1];         // [#237] int8 Q' B words (channels 2(lane%4), +8, +1, +9 of each tile)
+    float qsc[2][2] = {{0.0f, 0.0f}, {0.0f, 0.0f}}; // [#237] [channel half][C column e] dequant scales
+    float c_r[2]  = {0.0f, 0.0f};
+    float c_r1[2] = {0.0f, 0.0f};  // raw_k bias for rows 8..15 (c_r - 64*sq)
+    if constexpr (!raw_k) {
+        GGML_UNUSED(c_r1);
+    }
     T_C   acc[NTC];  // O, fp32, unnormalized, in units of the current record's Vch*s (zero-initialized by the tile ctor)
     float kq_max[2] = {-FLT_MAX/2, -FLT_MAX/2};
     float kq_sum[2] = {0.0f, 0.0f};
@@ -467,12 +535,36 @@ static __global__ void flash_attn_ext_sj_kvarn_stream(
     // Q for the lane's column, scaled: channel pairs 16c + 2(lane%4) (+8) as fp32
     auto load_q = [&](const int c, float2 & q0, float2 & q1) {
         if (hvalid) {
-            q0 = *(const float2 *) (Qf + 16*c + 2*(lane & 3));
-            q1 = *(const float2 *) (Qf + 16*c + 2*(lane & 3) + 8);
+            if constexpr (qp_smem) {
+                q0 = __ldg((const float2 *) (Qf + 16*c + 2*(lane & 3)));
+                q1 = __ldg((const float2 *) (Qf + 16*c + 2*(lane & 3) + 8));
+            } else {
+                q0 = *(const float2 *) (Qf + 16*c + 2*(lane & 3));
+                q1 = *(const float2 *) (Qf + 16*c + 2*(lane & 3) + 8);
+            }
             q0.x *= scale; q0.y *= scale; q1.x *= scale; q1.y *= scale;
         } else {
             q0 = make_float2(0.0f, 0.0f);
             q1 = make_float2(0.0f, 0.0f);
+        }
+    };
+    auto store_qp = [&](const int c, const half2 p0, const half2 p1) {
+        if constexpr (qp_smem) {
+            qp_s[c*WARP_SIZE + lane] = make_uint2(half2_as_u32(p0), half2_as_u32(p1));
+        } else {
+            qp[c].x[0] = p0;
+            qp[c].x[1] = p1;
+        }
+    };
+    auto load_qp = [&](const int c) -> T_B {
+        if constexpr (qp_smem) {
+            const uint2 v = qp_s[c*WARP_SIZE + lane];
+            T_B b;
+            b.x[0] = fattn_sj_kvarn_u32_as_half2(v.x);
+            b.x[1] = fattn_sj_kvarn_u32_as_half2(v.y);
+            return b;
+        } else {
+            return qp[c];
         }
     };
 
@@ -481,6 +573,57 @@ static __global__ void flash_attn_ext_sj_kvarn_stream(
         const uint2 * ks2 = (const uint2 *) (rm            + 2*(lane & 3)*(D/4));
         const uint2 * kz2 = (const uint2 *) (rm + RMETA_KZ + 2*(lane & 3)*(D/4));
         float cr = 0.0f;
+        if constexpr (i8qk) {
+            // [#237] pass 1: c_r and the per-half max |Q'| of the lane's column; pass 2: quantize
+            float am[2] = {0.0f, 0.0f};
+#pragma unroll
+            for (int c = 0; c < NTC; ++c) {
+                const uint2 ks = ks2[c];
+                const uint2 kz = kz2[c];
+                float2 q0, q1;
+                load_q(c, q0, q1);
+                const float2 ks0 = __half22float2(fattn_sj_kvarn_u32_as_half2(ks.x));
+                const float2 ks1 = __half22float2(fattn_sj_kvarn_u32_as_half2(ks.y));
+                const float2 kz0 = __half22float2(fattn_sj_kvarn_u32_as_half2(kz.x));
+                const float2 kz1 = __half22float2(fattn_sj_kvarn_u32_as_half2(kz.y));
+                const int h = c < NTC/2 ? 0 : 1;
+                am[h] = fmaxf(am[h], fmaxf(fmaxf(fabsf(q0.x*ks0.x), fabsf(q0.y*ks0.y)), fmaxf(fabsf(q1.x*ks1.x), fabsf(q1.y*ks1.y))));
+                cr += q0.x*kz0.x + q0.y*kz0.y + q1.x*kz1.x + q1.y*kz1.y;
+            }
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                am[h] = fmaxf(am[h], __shfl_xor_sync(0xFFFFFFFF, am[h], 1, WARP_SIZE));
+                am[h] = fmaxf(am[h], __shfl_xor_sync(0xFFFFFFFF, am[h], 2, WARP_SIZE));
+            }
+            const float inv[2] = { am[0] > 0.0f ? 127.0f/am[0] : 0.0f, am[1] > 0.0f ? 127.0f/am[1] : 0.0f };
+#pragma unroll
+            for (int c = 0; c < NTC; ++c) {
+                const uint2 ks = ks2[c];
+                float2 q0, q1;
+                load_q(c, q0, q1);
+                const float2 ks0 = __half22float2(fattn_sj_kvarn_u32_as_half2(ks.x));
+                const float2 ks1 = __half22float2(fattn_sj_kvarn_u32_as_half2(ks.y));
+                const float iv = inv[c < NTC/2 ? 0 : 1];
+                const int v0 = __float2int_rn(q0.x*ks0.x*iv); // channel 2(lane%4)      (A byte 0: nibble 0)
+                const int v1 = __float2int_rn(q1.x*ks1.x*iv); // channel 2(lane%4) + 8  (A byte 1: nibble 2)
+                const int v2 = __float2int_rn(q0.y*ks0.y*iv); // channel 2(lane%4) + 1  (A byte 2: nibble 4)
+                const int v3 = __float2int_rn(q1.y*ks1.y*iv); // channel 2(lane%4) + 9  (A byte 3: nibble 6)
+                qi[c] = (int) ((uint32_t) (v0 & 0xFF) | ((uint32_t) (v1 & 0xFF) << 8) | ((uint32_t) (v2 & 0xFF) << 16) |
+                               ((uint32_t) (v3 & 0xFF) << 24));
+            }
+            cr += __shfl_xor_sync(0xFFFFFFFF, cr, 1, WARP_SIZE);
+            cr += __shfl_xor_sync(0xFFFFFFFF, cr, 2, WARP_SIZE);
+            c_r[0] = __shfl_sync(0xFFFFFFFF, cr, 8*(lane & 3),     WARP_SIZE);
+            c_r[1] = __shfl_sync(0xFFFFFFFF, cr, 8*(lane & 3) + 4, WARP_SIZE);
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const float sc = am[h]*(1.0f/127.0f);
+                qsc[h][0] = __shfl_sync(0xFFFFFFFF, sc, 8*(lane & 3),     WARP_SIZE);
+                qsc[h][1] = __shfl_sync(0xFFFFFFFF, sc, 8*(lane & 3) + 4, WARP_SIZE);
+            }
+            return;
+        }
+        float sq = 0.0f;
 #pragma unroll
         for (int c = 0; c < NTC; ++c) {
             const uint2 ks = ks2[c];
@@ -490,15 +633,39 @@ static __global__ void flash_attn_ext_sj_kvarn_stream(
             const half2 ks0 = fattn_sj_kvarn_u32_as_half2(ks.x), ks1 = fattn_sj_kvarn_u32_as_half2(ks.y);
             const float2 kz0 = __half22float2(fattn_sj_kvarn_u32_as_half2(kz.x));
             const float2 kz1 = __half22float2(fattn_sj_kvarn_u32_as_half2(kz.y));
-            qp[c].x[0] = __hmul2(__floats2half2_rn(q0.x, q0.y), ks0);
-            qp[c].x[1] = __hmul2(__floats2half2_rn(q1.x, q1.y), ks1);
+            const half2 p0 = __hmul2(__floats2half2_rn(q0.x, q0.y), ks0);
+            const half2 p1 = __hmul2(__floats2half2_rn(q1.x, q1.y), ks1);
+            store_qp(c, p0, p1);
             cr += q0.x*kz0.x + q0.y*kz0.y + q1.x*kz1.x + q1.y*kz1.y;
+            if constexpr (kqx == 3) { // [DSPINE4 KQX] codes centred on 8: q . Q' = (q - 8) . Q' + 8 sum Q' (the fp16 Q' the MMA uses)
+                const float2 a0 = __half22float2(qp[c].x[0]), a1 = __half22float2(qp[c].x[1]);
+                cr += 8.0f*((a0.x + a0.y) + (a1.x + a1.y));
+            }
+            if constexpr (raw_k) {
+                const float2 pf0 = __half22float2(p0);
+                const float2 pf1 = __half22float2(p1);
+                sq += pf0.x + pf0.y + pf1.x + pf1.y;
+            }
         }
         cr += __shfl_xor_sync(0xFFFFFFFF, cr, 1, WARP_SIZE);
         cr += __shfl_xor_sync(0xFFFFFFFF, cr, 2, WARP_SIZE);
         // C-fragment columns 2(lane%4) and +1 live in lanes 8(lane%4) and 8(lane%4)+4
-        c_r[0] = __shfl_sync(0xFFFFFFFF, cr, 8*(lane & 3),     WARP_SIZE);
-        c_r[1] = __shfl_sync(0xFFFFFFFF, cr, 8*(lane & 3) + 4, WARP_SIZE);
+        const float cr0 = __shfl_sync(0xFFFFFFFF, cr, 8*(lane & 3),     WARP_SIZE);
+        const float cr1 = __shfl_sync(0xFFFFFFFF, cr, 8*(lane & 3) + 4, WARP_SIZE);
+        if constexpr (raw_k) {
+            sq += __shfl_xor_sync(0xFFFFFFFF, sq, 1, WARP_SIZE);
+            sq += __shfl_xor_sync(0xFFFFFFFF, sq, 2, WARP_SIZE);
+            const float sq0 = __shfl_sync(0xFFFFFFFF, sq, 8*(lane & 3),     WARP_SIZE);
+            const float sq1 = __shfl_sync(0xFFFFFFFF, sq, 8*(lane & 3) + 4, WARP_SIZE);
+            c_r[0]  = cr0 - 1024.0f*sq0;
+            c_r[1]  = cr1 - 1024.0f*sq1;
+            c_r1[0] = cr0 -   64.0f*sq0;
+            c_r1[1] = cr1 -   64.0f*sq1;
+        } else {
+            GGML_UNUSED(sq);
+            c_r[0] = cr0;
+            c_r[1] = cr1;
+        }
     };
 
     // exact rows: Q' = Qs, c_r = 0
@@ -507,8 +674,7 @@ static __global__ void flash_attn_ext_sj_kvarn_stream(
         for (int c = 0; c < NTC; ++c) {
             float2 q0, q1;
             load_q(c, q0, q1);
-            qp[c].x[0] = __floats2half2_rn(q0.x, q0.y);
-            qp[c].x[1] = __floats2half2_rn(q1.x, q1.y);
+            store_qp(c, __floats2half2_rn(q0.x, q0.y), __floats2half2_rn(q1.x, q1.y));
         }
         c_r[0] = 0.0f;
         c_r[1] = 0.0f;
@@ -684,12 +850,13 @@ static __global__ void flash_attn_ext_sj_kvarn_stream(
                 slot_card = smap.card + ((size_t) slot*smap.heads + kv.resident_head)*GGML_LSA_STRIP_HEAD_BYTES;
             }
         }
+        constexpr int cp_prefetch = qp_smem ? 128 : 0;
         if (with_meta) {
             const uint32_t dst_m = rmeta_s + ((lsa ? cu.o : cu.g) & 1)*RMETA_BYTES;
             for (int q = nt*WARP_SIZE + lane; q < RMETA_CHUNKS; q += NT*WARP_SIZE) {
                 const char * src = meta_card ? meta_card + 16*q :
                     q < RMETA_VCH/16 ? rec + kv.k_scale + 16*q : rec + kv.v_ch + 16*(q - RMETA_VCH/16);
-                cp_async_cg_16<0>(dst_m + 16*q, src);
+                cp_async_cg_16<cp_prefetch>(dst_m + 16*q, src);
             }
         }
         if (lsa && cu.sl < 8 && !((cu.sm >> cu.sl) & 1)) { // dead strip (strip skip): record vectors only, empty group keeps the count
@@ -711,7 +878,7 @@ static __global__ void flash_attn_ext_sj_kvarn_stream(
                     : m < 4 ? rec + kv.v_scale + cu.sl*32 + half_off
                     :         rec + kv.v_zero  + cu.sl*32 + half_off;
             }
-            cp_async_cg_16<0>(dst_s + 16*q, src);
+            cp_async_cg_16<cp_prefetch>(dst_s + 16*q, src);
         }
         cp_async_commit();
     };
@@ -731,7 +898,7 @@ static __global__ void flash_attn_ext_sj_kvarn_stream(
                     out[i] = fattn_sj_kvarn_ring_pair_warp(rows + (size_t) r*nb, 4*j+i, type, tq6_mag); // warp-uniform: q steps by whole warps
                 }
             } else {
-                cp_async_cg_16<0>(ring_s + r*EXACT_ROW_BYTES + 16*(j ^ (r & 7)), rows + (size_t) r*nb + 16*j);
+                cp_async_cg_16<qp_smem ? 128 : 0>(ring_s + r*EXACT_ROW_BYTES + 16*(j ^ (r & 7)), rows + (size_t) r*nb + 16*j);
             }
         }
         cp_async_commit();
@@ -808,7 +975,7 @@ static __global__ void flash_attn_ext_sj_kvarn_stream(
                     const int cp = 8*c + 4*(l >> 1) + (lane & 3);
                     a.x[l] = turbo4_pair(st, row, cp, centroid);
                 }
-                mma(kq, a, qp[c]);
+                mma(kq, a, load_qp(c));
             }
             const float mk0 = mask_at((const half *) mrow, cc.p0 + (lane >> 2));
             const float mk1 = mask_at((const half *) mrow, cc.p0 + (lane >> 2) + 8);
@@ -827,29 +994,103 @@ static __global__ void flash_attn_ext_sj_kvarn_stream(
                 mma(acc[c], a, P);
             }
         } else if (!lsa || cc.sl >= 8 || ((cc.sm >> cc.sl) & 1)) { // dead strips (strip skip) add nothing: skipped; G > 128: strips 8+ always walked
+            half mk0_h = __ushort_as_half(0), mk1_h = __ushort_as_half(0);
+            if constexpr (qp_smem) {
+                mk0_h = __ldg((const half *) mrow + cc.p0 + (lane >> 2));
+                mk1_h = __ldg((const half *) mrow + cc.p0 + (lane >> 2) + 8);
+            } else {
+                GGML_UNUSED_VARS(mk0_h, mk1_h);
+            }
             T_C kq;
             const char * st = ring + stage_c*STAGE_BYTES;
             const uint32_t * kwp = (const uint32_t *) st + lane;
             const uint32_t * vwp = (const uint32_t *) (st + STRIP_BYTES) + lane;
 
             // KQ = Ktok[t] * (q . Q' + c_r) + mask
+            if constexpr (i8qk) {
+                // [#237] K codes straight into the s8 A operand: tile c gives a0 (rows lane/4) and a1 (rows +8), tile c + 1
+                // gives a2, a3 (k 16..31); the B words hold Q' in the same channel order
+                ggml_cuda_mma::tile<16, 8, int> ci[2];
+#pragma unroll
+                for (int c = 0; c < NTC; c += 2) {
+                    const uint32_t w0 = kwp[c*WARP_SIZE];
+                    const uint32_t w1 = kwp[(c + 1)*WARP_SIZE];
+                    ggml_cuda_mma::tile<16, 8, int> a;
+                    a.x[0] = (int) (w0 & 0x0F0F0F0FU);
+                    a.x[1] = (int) ((w0 >> 4) & 0x0F0F0F0FU);
+                    a.x[2] = (int) (w1 & 0x0F0F0F0FU);
+                    a.x[3] = (int) ((w1 >> 4) & 0x0F0F0F0FU);
+                    ggml_cuda_mma::tile<8, 8, int> b;
+                    b.x[0] = qi[c];
+                    b.x[1] = qi[c + 1];
+                    mma(ci[c < NTC/2 ? 0 : 1], a, b);
+                }
+                kq.x[0] = (float) ci[0].x[0]*qsc[0][0] + (float) ci[1].x[0]*qsc[1][0];
+                kq.x[1] = (float) ci[0].x[1]*qsc[0][1] + (float) ci[1].x[1]*qsc[1][1];
+                kq.x[2] = (float) ci[0].x[2]*qsc[0][0] + (float) ci[1].x[2]*qsc[1][0];
+                kq.x[3] = (float) ci[0].x[3]*qsc[0][1] + (float) ci[1].x[3]*qsc[1][1];
+            } else if constexpr (kqx == 3) {
+                T_CH kqh; // [DSPINE4 KQX] fp16-accumulating chain on centred codes
+#pragma unroll
+                for (int c = 0; c < NTC; ++c) {
+                    T_A a;
+                    decode_pairs_c8(kwp[c*WARP_SIZE], magic, a.x);
+                    mma(kqh, a, qp[c]);
+                }
+                const float2 k01 = __half22float2(kqh.x[0]);
+                const float2 k23 = __half22float2(kqh.x[1]);
+                kq.x[0] = k01.x; kq.x[1] = k01.y; kq.x[2] = k23.x; kq.x[3] = k23.y;
+            } else if constexpr (kqx >= 1) {
+                static_assert(NTC % 2 == 0, "two KQ chains need an even channel-tile count");
+                T_C kq1; // [DSPINE4 KQX] second independent chain (odd channel tiles)
+#pragma unroll
+                for (int c = 0; c < NTC; c += 2) {
+                    T_A a0, a1;
+                    decode_pairs(kwp[ c     *WARP_SIZE], magic, a0.x);
+                    decode_pairs(kwp[(c + 1)*WARP_SIZE], magic, a1.x);
+                    mma(kq,  a0, qp[c]);
+                    mma(kq1, a1, qp[c + 1]);
+                }
+#pragma unroll
+                for (int l = 0; l < 4; ++l) {
+                    kq.x[l] += kq1.x[l];
+                }
+            } else {
 #pragma unroll
             for (int c = 0; c < NTC; ++c) {
                 T_A a;
-                decode_pairs(kwp[c*WARP_SIZE], magic, a.x);
-                mma(kq, a, qp[c]);
+                if constexpr (raw_k) {
+                    raw_pairs(kwp[c*WARP_SIZE], magic, a.x);
+                } else {
+                    decode_pairs(kwp[c*WARP_SIZE], magic, a.x);
+                }
+                mma(kq, a, load_qp(c));
+            }
             }
             const half * ktok = (const half *) (st + META_KTOK);
             const half * vsh  = (const half *) (st + META_VS);
             const half * vzh  = (const half *) (st + META_VZ);
             const float tok0 = __half2float(ktok[lane >> 2]);
             const float tok1 = __half2float(ktok[(lane >> 2) + 8]);
-            const float mk0  = mask_at((const half *) mrow, cc.p0 + (lane >> 2));
-            const float mk1  = mask_at((const half *) mrow, cc.p0 + (lane >> 2) + 8);
-            kq.x[0] = tok0*(kq.x[0] + c_r[0]) + mk0;
-            kq.x[1] = tok0*(kq.x[1] + c_r[1]) + mk0;
-            kq.x[2] = tok1*(kq.x[2] + c_r[0]) + mk1;
-            kq.x[3] = tok1*(kq.x[3] + c_r[1]) + mk1;
+            const float mk0  = [&]() {
+                if constexpr (qp_smem) { return __half2float(mk0_h); }
+                else                   { return mask_at((const half *) mrow, cc.p0 + (lane >> 2)); }
+            }();
+            const float mk1  = [&]() {
+                if constexpr (qp_smem) { return __half2float(mk1_h); }
+                else                   { return mask_at((const half *) mrow, cc.p0 + (lane >> 2) + 8); }
+            }();
+            if constexpr (raw_k) {
+                kq.x[0] = fmaf(tok0, kq.x[0] + c_r[0], mk0);
+                kq.x[1] = fmaf(tok0, kq.x[1] + c_r[1], mk0);
+                kq.x[2] = fmaf(tok1, fmaf(0.0625f, kq.x[2], c_r1[0]), mk1);
+                kq.x[3] = fmaf(tok1, fmaf(0.0625f, kq.x[3], c_r1[1]), mk1);
+            } else {
+                kq.x[0] = tok0*(kq.x[0] + c_r[0]) + mk0;
+                kq.x[1] = tok0*(kq.x[1] + c_r[1]) + mk0;
+                kq.x[2] = tok1*(kq.x[2] + c_r[0]) + mk1;
+                kq.x[3] = tok1*(kq.x[3] + c_r[1]) + mk1;
+            }
 
             T_B P = softmax(kq);
 
@@ -863,17 +1104,38 @@ static __global__ void flash_attn_ext_sj_kvarn_stream(
             const float2 vz_c = make_float2(__half2float(vzh[lane >> 2]), __half2float(vzh[(lane >> 2) + 8]));
             const float2 pe0 = __half22float2(__hmul2(make_half2(kq.x[0], kq.x[2]), vs_c));
             const float2 pe1 = __half22float2(__hmul2(make_half2(kq.x[1], kq.x[3]), vs_c));
+            if constexpr (kqx < 2) { // [DSPINE4 KQX] centred V codes carry no 1024 bias, so ps stays 0
             ps[0] += pe0.x + pe0.y;
             ps[1] += pe1.x + pe1.y;
+            }
             pz[0] += kq.x[0]*vz_c.x + kq.x[2]*vz_c.y;
             pz[1] += kq.x[1]*vz_c.x + kq.x[3]*vz_c.y;
 
             // acc += raw V codes . P' (units Vch*s)
+            if constexpr (kqx >= 2) {
+                // [DSPINE4 KQX] centred codes (v, 16 v: exact in fp16), one fp16-accumulating MMA per channel tile, added to O
+                const half2 m1024 = make_half2(1024.0f, 1024.0f);
+#pragma unroll
+                for (int c = 0; c < NTC; ++c) {
+                    T_A a;
+                    raw_pairs(vwp[c*WARP_SIZE], magic, a.x);
+#pragma unroll
+                    for (int l = 0; l < 4; ++l) {
+                        a.x[l] = __hsub2(a.x[l], m1024);
+                    }
+                    T_CH t;
+                    mma(t, a, P);
+                    const float2 t01 = __half22float2(t.x[0]);
+                    const float2 t23 = __half22float2(t.x[1]);
+                    acc[c].x[0] += t01.x; acc[c].x[1] += t01.y; acc[c].x[2] += t23.x; acc[c].x[3] += t23.y;
+                }
+            } else {
 #pragma unroll
             for (int c = 0; c < NTC; ++c) {
                 T_A a;
                 raw_pairs(vwp[c*WARP_SIZE], magic, a.x);
                 mma(acc[c], a, P);
+            }
             }
         }
 #ifdef SJKVARN_STREAM_DBG_TIME
@@ -908,7 +1170,7 @@ static __global__ void flash_attn_ext_sj_kvarn_stream(
                 const int cp  = 8*c + 4*(l >> 1) + (lane & 3);
                 a.x[l] = fattn_sj_kvarn_u32_as_half2(exact_word(row, cp));
             }
-            mma(kq, a, qp[c]);
+            mma(kq, a, load_qp(c));
         }
         kq.x[0] += mk0;
         kq.x[1] += mk0;
@@ -955,7 +1217,7 @@ static __global__ void flash_attn_ext_sj_kvarn_stream(
         (((uintptr_t) Kh | (uintptr_t) Vh | (uintptr_t) nb11 | (uintptr_t) nb21 | (uintptr_t) rb_k | (uintptr_t) rb_v) & 3) == 0;
     // the MTP-4 verification kernel (max_warps 5) sits at its register cap; the queue's state costs its body loop
     // more than the pipeline saves (measured +30-35 us/call at 102K), so it keeps the direct path
-    constexpr bool raw_pipe = max_warps != 5 && max_warps != 6; // compact at max_warps 3 and 4 keeps the pipeline, as before
+    constexpr bool raw_pipe = force_raw_pipe || (max_warps != 5 && max_warps != 6); // compact at max_warps 3 and 4 keeps the pipeline, as before
     const int nraw = raw_pipe && raw_ok ? min(RAW_MAX, raw_avail/raw_slot) : 0;
     int e_pipe = n_ex; // first strip of the pipelined range (n_ex: none)
     if (nraw > 0) {
@@ -1087,7 +1349,7 @@ static __global__ void flash_attn_ext_sj_kvarn_stream(
         const int vk_n = vkp ? vkp->n : 0;
         if (vk_n > 0) {
             const int nvs = (vk_n + 15)/16;
-            int v = (split - n_ex) % nsplit;
+            int v = (split - n_ex_all) % nsplit;
             v += v < 0 ? nsplit : 0;
             if (v < nvs && split >= n_ex) {
                 setup_exact();
@@ -1255,11 +1517,13 @@ static __global__ void flash_attn_ext_sj_kvarn_stream(
 
 } // namespace fattn_sj_kvarn_stream
 
+#ifndef FATTN_SJKVARN_STREAM_KERNEL_ONLY
 // Each query warp shares a packed-data ring with the other query warps in its KV split.
-template <int max_warps, int NSTAGE, bool turbo4_body = false, bool rot = false, bool lsa = false, sj_kvarn_tile tile = sj_kvarn_tile::rows>
+template <int max_warps, int NSTAGE, bool turbo4_body = false, bool rot = false, bool lsa = false, sj_kvarn_tile tile = sj_kvarn_tile::rows,
+          bool i8qk = false>
 static fattn_kernel_t ggml_cuda_fattn_sj_kvarn_stream_kernel() {
     using namespace fattn_sj_kvarn_stream;
-    fattn_kernel_t kernel = flash_attn_ext_sj_kvarn_stream<max_warps, NSTAGE, turbo4_body, rot, lsa, tile>;
+    fattn_kernel_t kernel = flash_attn_ext_sj_kvarn_stream<max_warps, NSTAGE, turbo4_body, rot, lsa, tile, i8qk>;
     const int id = ggml_cuda_get_device();
     static bool initialized[GGML_CUDA_MAX_DEVICES] = {false};
     if (!initialized[id]) {
@@ -1290,8 +1554,130 @@ static int ggml_cuda_fattn_sj_kvarn_stream_occupancy(const int NT, const int KW)
 
 static bool ggml_cuda_fattn_sj_nt6_logged = false; // GGML_SJKVARN_NT6_OCC log, one line per process
 
+// [#237] GGML_SJKVARN_STREAM_I8QK=1 (default off): the rows-tile 4/4 instances with ring depth 4 or 6 take the int8-QK
+// body (instances in template-instances/fattn-sjkvarn-stream-i8qk-instance.cu; nullptr = no such instance)
+fattn_kernel_t ggml_cuda_fattn_sj_kvarn_stream_i8qk_kernel(int max_warps, int nstage, bool rot, bool lsa);
+
+static bool ggml_cuda_fattn_sj_kvarn_stream_i8qk_enabled() {
+    static const bool v = [] {
+        const char * e = getenv("GGML_SJKVARN_STREAM_I8QK");
+        return e != nullptr && *e != 0 && atoi(e) != 0;
+    }();
+    return v && ggml_cuda_info().devices[ggml_cuda_get_device()].cc >= GGML_CUDA_CC_AMPERE;
+}
+
+// [SPLITATTN] long-context decode/verify attention (V08PLAN item A). Two parts, one kill switch (LLAMA_FA_SPLITKV=0 =
+// the v0.7.2.1 launch everywhere):
+// 1. Widths 7/8 above LLAMA_FA_SPLITKV_MIN_KV positions (default 16384) run the 6-warp compact tile at 2 CTA/SM with its
+//    own one-wave KV split (compact mode 2, as GGML_SJKVARN_COMPACT_OCC=1 takes it) instead of the 8-warp rows kernel,
+//    which its 253 registers hold to 1 CTA/SM. HOME 3090 Ti microbench (fakeep, test-backend-ops perf): -11/-14% kernel
+//    time at 28K, -20/-21% at 99K, -22/-24% at 200K (widths 7/8). The KV split and so the reduction order change:
+//    rounding-level differences. Opt-in: LLAMA_FA_SPLITKV_W78=1 (default off; measured -6.4% at 98,766 in the gate,
+//    and GGML_SJKVARN_COMPACT_W78=1 already gives widths 7/8 the mode-2 compact tile at every length). It rides on compact mode 1 being on,
+//    so GGML_CUDA_SJ_FILL=1 / GGML_SJKVARN_COMPACT_ALL=0 also turn it off; an explicit GGML_SJKVARN_COMPACT_OCC=1 takes
+//    mode 2 at every width and length regardless of LLAMA_FA_SPLITKV. The route switches once as n_kv crosses the
+//    threshold during a generation (one graph re-instantiation, rounding-level change).
+// 2. Diagnostic only, off by default: LLAMA_FA_SPLITKV_WAVES=w raises the KV split (blocks per KV head, merged by
+//    flash_attn_combine_results' log-sum-exp) to w waves of the launched instance above the threshold, keeping
+//    >= LLAMA_FA_SPLITKV_MIN_REC records per block; LLAMA_FA_SPLITKV_PB=n forces n. Measured slower: launch_fattn's
+//    one-wave split already fills the card, and more blocks add combine work and shorter streams (waves 2: +16..37% at
+//    28K widths 1-6, +3..4% at 99K; waves 4: +8..18% at 99K).
+// Not applied to: GGML_SJKVARN_DIRECT_STABLE (fixed split by design) and the LSA live-record walk (compact tile is off
+// there, and the host does not know the live record count).
+struct ggml_cuda_fattn_sj_splitkv_cfg {
+    bool  on;
+    float waves;
+    int   min_kv;
+    int   min_rec;
+    int   pb_force;
+    bool  w78; // widths 7/8 on the compact tile (its own split) instead of the 8-warp rows kernel
+};
+
+static const ggml_cuda_fattn_sj_splitkv_cfg & ggml_cuda_fattn_sj_splitkv_get_cfg() {
+    static const ggml_cuda_fattn_sj_splitkv_cfg cfg = [] {
+        auto env_on = [](const char * name, const bool def) {
+            const char * e = getenv(name);
+            if (e == nullptr || *e == '\0') {
+                return def;
+            }
+            std::string w(e);
+            for (char & c : w) {
+                c = (char) tolower((unsigned char) c);
+            }
+            return !(w == "0" || w == "off" || w == "false" || w == "no");
+        };
+        auto env_num = [](const char * name, const double def) {
+            const char * e = getenv(name);
+            if (e == nullptr || *e == '\0') {
+                return def;
+            }
+            char * end = nullptr;
+            const double v = strtod(e, &end);
+            if (end == e || *end != '\0' || !(v >= 0.0) || !(v <= 1.0e6)) {
+                GGML_LOG_WARN("%s: %s=\"%s\" is not a number in [0, 1e6]: using %g\n", "ggml_cuda_fattn_sj_splitkv", name, e, def);
+                return def;
+            }
+            return v;
+        };
+        ggml_cuda_fattn_sj_splitkv_cfg c;
+        c.on       = env_on("LLAMA_FA_SPLITKV", true);
+        c.waves    = (float) env_num("LLAMA_FA_SPLITKV_WAVES", 0.0);
+        c.min_kv   = (int) env_num("LLAMA_FA_SPLITKV_MIN_KV", 16384);
+        c.min_rec  = std::max(1, (int) env_num("LLAMA_FA_SPLITKV_MIN_REC", 4));
+        c.pb_force = (int) env_num("LLAMA_FA_SPLITKV_PB", 0);
+        c.w78      = c.on && env_on("LLAMA_FA_SPLITKV_W78", false);
+        if (!c.on) {
+            GGML_LOG_INFO("ggml_cuda_fattn_sj_splitkv: LLAMA_FA_SPLITKV=0: v0.7.2.1 KV split\n");
+        }
+        return c;
+    }();
+    return cfg;
+}
+
+static int ggml_cuda_fattn_sj_kvarn_stream_parallel_blocks(const ggml_tensor * dst, const int max_blocks_per_sm); // below
+
+// KV split (blocks per KV head) for one stream launch; pb_in is the caller's split (0 = launch_fattn's occupancy rule).
+// Returns pb_in unchanged when the heuristic does not raise it, so short contexts keep the old launch bit for bit.
+static int ggml_cuda_fattn_sj_splitkv_pb(const void * kernel, const ggml_tensor * dst, const int nthreads, const size_t shared,
+        const int pb_in, const int NT) {
+    const ggml_cuda_fattn_sj_splitkv_cfg & cfg = ggml_cuda_fattn_sj_splitkv_get_cfg();
+    if (!cfg.on || ggml_cuda_fattn_sj_live_records != nullptr || (cfg.waves <= 0.0f && cfg.pb_force <= 0)) {
+        return pb_in;
+    }
+    const int n_kv = ggml_get_op_params_i32(dst, 6);
+    if (n_kv < cfg.min_kv) {
+        return pb_in;
+    }
+    const int ntiles_KV  = (n_kv + fattn_sj_kvarn_stream::UNIT - 1) / fattn_sj_kvarn_stream::UNIT;
+    const int ntiles_dst = (int) (dst->src[1]->ne[2] * dst->src[0]->ne[3]);
+    const int nsm        = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
+    int occ = 0;
+    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, kernel, nthreads, shared));
+    if (occ <= 0 || ntiles_dst <= 0) {
+        return pb_in;
+    }
+    // the split launch_fattn would take (its non-stream-k rule, or the caller's override capped by the record count)
+    const int pb0 = pb_in > 0 ? std::min(pb_in, ntiles_KV) : ggml_cuda_fattn_sj_kvarn_stream_parallel_blocks(dst, occ);
+    int pb = cfg.pb_force > 0 ? cfg.pb_force
+                              : (int) std::ceil(cfg.waves * (double) (nsm*occ) / (double) ntiles_dst);
+    pb = std::min(pb, std::max(1, ntiles_KV / cfg.min_rec));
+    pb = std::min(pb, ntiles_KV);
+    if (cfg.pb_force <= 0 && pb <= pb0) {
+        return pb_in;
+    }
+    static std::atomic<uint32_t> logged{0};
+    const uint32_t bit = 1u << (NT & 15);
+    if (!(logged.fetch_or(bit) & bit)) {
+        GGML_LOG_INFO("ggml_cuda_fattn_sj_splitkv: width %d, %d positions: KV split %d -> %d blocks per KV head "
+                      "(%d CTA/SM, %d SMs, %d KV heads x seqs; LLAMA_FA_SPLITKV=0 restores it; first node only)\n",
+                      NT, n_kv, pb0, pb, occ, nsm, ntiles_dst);
+    }
+    return pb;
+}
+
 template <int max_warps, int NSTAGE, bool turbo4_body = false, bool rot = false, sj_kvarn_tile tile = sj_kvarn_tile::rows>
-static void ggml_cuda_flash_attn_ext_sj_kvarn_stream_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const int NT, const int KW, const int parallel_blocks) {
+static void ggml_cuda_flash_attn_ext_sj_kvarn_stream_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const int NT, const int KW, int parallel_blocks,
+        const bool splitkv_ok = true) {
     using namespace fattn_sj_kvarn_stream;
     // the LSA instance only when the opt-in live-record list is set (never for turbo4 bodies)
     fattn_kernel_t kernel = ggml_cuda_fattn_sj_kvarn_stream_kernel<max_warps, NSTAGE, turbo4_body, rot, false, tile>();
@@ -1301,8 +1687,19 @@ static void ggml_cuda_flash_attn_ext_sj_kvarn_stream_launch(ggml_backend_cuda_co
             GGML_ASSERT(tile == sj_kvarn_tile::rows);
             kernel = ggml_cuda_fattn_sj_kvarn_stream_kernel<max_warps, NSTAGE, turbo4_body, rot, true>();
         }
+        if (tile == sj_kvarn_tile::rows && ggml_cuda_fattn_sj_kvarn_stream_i8qk_enabled()) {
+            const bool lsa_k = ggml_cuda_fattn_sj_live_records != nullptr || (dst->src[3] && dst->src[3]->ne[2] > 1);
+            fattn_kernel_t k8 = ggml_cuda_fattn_sj_kvarn_stream_i8qk_kernel(max_warps, NSTAGE, rot, lsa_k);
+            if (k8 != nullptr) {
+                static std::atomic<bool> logged{false};
+                if (!logged.exchange(true)) {
+                    GGML_LOG_INFO("%s: GGML_SJKVARN_STREAM_I8QK=1: SJ-KVaRN 4/4 stream body QK on int8 MMA\n", __func__);
+                }
+                kernel = k8;
+            }
+        }
     }
-    if constexpr (tile == sj_kvarn_tile::compact) {
+    if constexpr (tile != sj_kvarn_tile::rows) {
         // KVROWS: one line per compact instance (warp count x ring depth), so a run can confirm the CTAs/SM it gets
         static bool logged = false;
         if (!logged) {
@@ -1312,8 +1709,8 @@ static void ggml_cuda_flash_attn_ext_sj_kvarn_stream_launch(ggml_backend_cuda_co
             int ctas = 0;
             CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&ctas, kernel, WARP_SIZE*NT*KW,
                 ggml_cuda_fattn_sj_kvarn_stream_shared(NT, KW, NSTAGE, turbo4_body)));
-            GGML_LOG_INFO("SJKVARN COMPACT: %d-warp compact instance at %d CTA/SM (regs %d, local %zu B, nstage %d, rot %d, turbo4 %d)\n",
-                NT, ctas, attr.numRegs, attr.localSizeBytes, NSTAGE, (int) rot, (int) turbo4_body);
+            GGML_LOG_INFO("SJKVARN COMPACT: %d-warp compact instance at %d CTA/SM (regs %d, local %zu B, nstage %d, rot %d, turbo4 %d, tile %d)\n",
+                NT, ctas, attr.numRegs, attr.localSizeBytes, NSTAGE, (int) rot, (int) turbo4_body, (int) tile);
         }
     } else if constexpr (max_warps == 6) {
         // GGML_SJKVARN_NT6_OCC: one line on the first launch (any rows instance), so a run can confirm it is engaged
@@ -1328,11 +1725,26 @@ static void ggml_cuda_flash_attn_ext_sj_kvarn_stream_launch(ggml_backend_cuda_co
                 ctas, attr.numRegs, attr.localSizeBytes, NSTAGE);
         }
     }
+    if constexpr (tile != sj_kvarn_tile::rows && max_warps > 6) {
+        // [DSPINE4 VERIFY16] widths 9..16 (and 7/8, COMPACT8W): one query tile of 16 rows (ntiles_x 1); the kernel never reads blockIdx.x, so an
+        // 8-row tile would launch the whole node twice
+        GGML_ASSERT(dst->src[0]->ne[1] >= 4 && dst->src[0]->ne[1] <= 16 && KW == 1); // 4..8: GGML_SJKVARN_COMPACT8W
+        launch_fattn<D, 16, NCOLS2>
+            (ctx, dst, kernel, NT*KW,
+             ggml_cuda_fattn_sj_kvarn_stream_shared(NT, KW, NSTAGE, turbo4_body), UNIT,
+             /*need_f16_K=*/false, /*need_f16_V=*/false, /*stream_k=*/false, /*use_sparse=*/false, WARP_SIZE, nullptr, nullptr, parallel_blocks,
+             /*async_kv_preload=*/false, /*sj_fill_kv_splits=*/turbo4_body ? 0 : KW);
+    } else {
+        if (splitkv_ok) {
+            parallel_blocks = ggml_cuda_fattn_sj_splitkv_pb(reinterpret_cast<const void *>(kernel), dst, WARP_SIZE*NT*KW,
+                ggml_cuda_fattn_sj_kvarn_stream_shared(NT, KW, NSTAGE, turbo4_body), parallel_blocks, (int) dst->src[0]->ne[1]);
+        }
     launch_fattn<D, NCOLS2, NCOLS2>
         (ctx, dst, kernel, NT*KW,
          ggml_cuda_fattn_sj_kvarn_stream_shared(NT, KW, NSTAGE, turbo4_body), UNIT,
          /*need_f16_K=*/false, /*need_f16_V=*/false, /*stream_k=*/false, /*use_sparse=*/false, WARP_SIZE, nullptr, nullptr, parallel_blocks,
          /*async_kv_preload=*/false, /*sj_fill_kv_splits=*/turbo4_body ? 0 : KW);
+    }
 }
 
 // Ring depth for a launch: a requested depth if it can launch, else the occupancy choice cached per device and width.
@@ -1348,7 +1760,7 @@ static int ggml_cuda_fattn_sj_kvarn_stream_nstage(const int NT, const int KW, in
     }
     if (nstage == 0) {
         const int id = ggml_cuda_get_device();
-        static int stages[GGML_CUDA_MAX_DEVICES][9] = {};
+        static int stages[GGML_CUDA_MAX_DEVICES][17] = {}; // NT <= 8 rows, compact up to 12 warps
         int & cached = stages[id][NT];
         if (cached == 0) {
             const int blocks2 = ggml_cuda_fattn_sj_kvarn_stream_occupancy<max_warps, 2, turbo4_body, rot, tile>(NT, KW);
@@ -1526,6 +1938,62 @@ static int ggml_cuda_fattn_sj_kvarn_compact_mode() {
     return mode;
 }
 
+// CTA/SM of the compact kernel that really launches (rot build included), as launch_fattn measures it for the mode-2 split
+template <int W, int NSTAGE, bool turbo4_body, bool rot>
+static int ggml_cuda_fattn_sj_kvarn_compact_ctas() {
+    int blocks = 0;
+    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks,
+        ggml_cuda_fattn_sj_kvarn_stream_kernel<W, NSTAGE, turbo4_body, rot, false, sj_kvarn_tile::compact>(), WARP_SIZE*W,
+        ggml_cuda_fattn_sj_kvarn_stream_shared(W, 1, NSTAGE, turbo4_body)));
+    return blocks;
+}
+
+template <int W, bool turbo4_body, bool rot>
+static int ggml_cuda_fattn_sj_kvarn_compact_nstage_w() {
+    const int pick = ggml_cuda_fattn_sj_kvarn_stream_nstage<W, turbo4_body, rot, sj_kvarn_tile::compact>(W, 1, 0);
+    const int ctas_pick = pick >= 6 ? ggml_cuda_fattn_sj_kvarn_compact_ctas<W, 6, turbo4_body, rot>()
+                        : pick >= 4 ? ggml_cuda_fattn_sj_kvarn_compact_ctas<W, 4, turbo4_body, rot>()
+                                    : ggml_cuda_fattn_sj_kvarn_compact_ctas<W, 2, turbo4_body, rot>();
+    // same CTA/SM -> same mode-2 split, so the results do not change
+    return ggml_cuda_fattn_sj_kvarn_compact_ctas<W, 2, turbo4_body, rot>() == ctas_pick ? 2 : 0;
+}
+
+// [DSPINE3 B1] compact tile ring depth: 2 strips (fakeep99, 3090: widths 4/6/7/8 FA -1.2/-2.2/-2.1/-1.4%) when that keeps the CTA/SM count, else the occupancy pick (0). GGML_SJKVARN_COMPACT_NST2=0 = kill switch.
+template <bool turbo4_body, bool rot>
+static int ggml_cuda_fattn_sj_kvarn_compact_nstage(const int W) {
+    static const bool on = ggml_cuda_fattn_sj_kvarn_env_bool("GGML_SJKVARN_COMPACT_NST2") != 0;
+    if (!on) {
+        return 0;
+    }
+    static int cached[GGML_CUDA_MAX_DEVICES][7] = {}; // 0 = not set yet, else nstage + 1
+    int & c = cached[ggml_cuda_get_device()][W];
+    if (c == 0) {
+        const int nst = W == 3 ? ggml_cuda_fattn_sj_kvarn_compact_nstage_w<3, turbo4_body, rot>()
+                      : W == 4 ? ggml_cuda_fattn_sj_kvarn_compact_nstage_w<4, turbo4_body, rot>()
+                      : W == 5 ? ggml_cuda_fattn_sj_kvarn_compact_nstage_w<5, turbo4_body, rot>()
+                               : ggml_cuda_fattn_sj_kvarn_compact_nstage_w<6, turbo4_body, rot>();
+        c = nst + 1;
+    }
+    return c - 1;
+}
+
+// [DSPINE2 B0] GGML_SJKVARN_COMPACT_W78: widths 7/8 on the mode-2 compact tile when the compact mode is 1 (the default).
+// [DSPINE4] 1 = on; unset = the release rule (rows kernel at 7/8 unless GGML_SJKVARN_COMPACT_OCC picks mode 2);
+// 0 (off/false/no) = the rows kernel at 7/8 in every compact mode.
+// common/arg.cpp sets it to 1 for --spec-type draft-dflash (DSpine 8-row verify) unless it is already set, so MTP
+// verify at widths 7/8 stays bit-identical to the release. Logged once when the switch is set.
+static int ggml_cuda_fattn_sj_kvarn_compact_w78() { // -1 unset (release behaviour), 0 off, 1 on
+    static const int v = [] {
+        const int e = ggml_cuda_fattn_sj_kvarn_env_bool("GGML_SJKVARN_COMPACT_W78");
+        if (e >= 0) {
+            GGML_LOG_INFO("ggml_cuda_fattn_sj_kvarn_compact: GGML_SJKVARN_COMPACT_W78=%d: widths 7/8 on %s\n", e,
+                e ? "the mode-2 compact tile" : "the rows kernel");
+        }
+        return e;
+    }();
+    return v;
+}
+
 // mode for a width-4/6/7/8 node: 0 when the shape is not covered (one warning per process when a switch is set)
 static int ggml_cuda_fattn_sj_kvarn_compact_mode_for(const ggml_tensor * dst, const bool kw8) {
     const int mode = ggml_cuda_fattn_sj_kvarn_compact_mode();
@@ -1599,13 +2067,88 @@ static void ggml_cuda_fattn_sj_kvarn_stream_compact(ggml_backend_cuda_context & 
                 __func__, n_q, W, mode, ref_mw, parallel_blocks);
         }
     }
+    // an explicit GGML_SJKVARN_DIRECT_NSTAGE wins over the [DSPINE3 B1] depth
+    const int nst = nstage_env != 0 ? nstage_env : ggml_cuda_fattn_sj_kvarn_compact_nstage<turbo4_body, rot>(W);
     switch (W) {
-        case 3:  ggml_cuda_fattn_sj_kvarn_stream_select<3, turbo4_body, rot, sj_kvarn_tile::compact>(ctx, dst, 3, 1, nstage_env, parallel_blocks); break;
-        case 4:  ggml_cuda_fattn_sj_kvarn_stream_select<4, turbo4_body, rot, sj_kvarn_tile::compact>(ctx, dst, 4, 1, nstage_env, parallel_blocks); break;
-        case 5:  ggml_cuda_fattn_sj_kvarn_stream_select<5, turbo4_body, rot, sj_kvarn_tile::compact>(ctx, dst, 5, 1, nstage_env, parallel_blocks); break;
-        default: ggml_cuda_fattn_sj_kvarn_stream_select<6, turbo4_body, rot, sj_kvarn_tile::compact>(ctx, dst, 6, 1, nstage_env, parallel_blocks); break;
+        case 3:  ggml_cuda_fattn_sj_kvarn_stream_select<3, turbo4_body, rot, sj_kvarn_tile::compact>(ctx, dst, 3, 1, nst, parallel_blocks); break;
+        case 4:  ggml_cuda_fattn_sj_kvarn_stream_select<4, turbo4_body, rot, sj_kvarn_tile::compact>(ctx, dst, 4, 1, nst, parallel_blocks); break;
+        case 5:  ggml_cuda_fattn_sj_kvarn_stream_select<5, turbo4_body, rot, sj_kvarn_tile::compact>(ctx, dst, 5, 1, nst, parallel_blocks); break;
+        default: ggml_cuda_fattn_sj_kvarn_stream_select<6, turbo4_body, rot, sj_kvarn_tile::compact>(ctx, dst, 6, 1, nst, parallel_blocks); break;
     }
 }
+
+// [DSPINE4 VERIFY16] GGML_SJKVARN_COMPACT16=1 (default off): SJ-KVaRN 4/4 verify widths 9..16 at GQA 6 in one pass of the
+// compact tile (6*n_q (query, head) pairs in 8 / 10 / 12 warps x 8 columns, pad pairs never stored), instead of the
+// GGML_SJKVARN_ROWSPLIT chunks of 8 rows that each read the whole KV body. Each column keeps its own Q, mask row, online
+// softmax and output, as at widths 4..8; the KV split is the compact instance's own (mode 2), so the combine order
+// differs from the row split: rounding-only, not bit-identical. Instances live in
+// template-instances/fattn-mma-sjkvarn-compact16-instance.cu. Also off when GGML_SJKVARN_ROWSPLIT=0 or
+// GGML_SJKVARN_COMPACT_ALL=0 (it replaces the row split and is a compact tile); a log line per width proves the route.
+static inline bool ggml_cuda_fattn_sj_kvarn_compact16_env() {
+    static const bool on = ggml_cuda_fattn_sj_kvarn_env_bool("GGML_SJKVARN_COMPACT16") > 0;
+    return on;
+}
+
+// [DSPINE4 VERIFY8W] GGML_SJKVARN_COMPACT8W=<lo> (4..8, default unset = off): widths lo..8 on a compact node (the
+// compact tile already serves it in mode 2, i.e. widths 7/8 under GGML_SJKVARN_COMPACT_W78; mode 1 at widths 4/6 keeps its
+// bit-identical copied split; width 5 has its own Q5/G6 path) run the compact16 launch at 8 warps, 1 CTA/SM (240 regs, no local memory) instead of
+// the 3..6-warp instances held to 2 CTAs/SM (168 regs, 64 B local at 5/6 warps). Own KV split (mode 2): rounding-only.
+static inline int ggml_cuda_fattn_sj_kvarn_compact8w_lo() {
+    static const int lo = [] {
+        const char * e = getenv("GGML_SJKVARN_COMPACT8W");
+        const int v = e != nullptr ? atoi(e) : 0;
+        const int lo = v >= 4 && v <= 8 ? v : 0;
+        if (e != nullptr) {
+            GGML_LOG_INFO("SJ-KVaRN GGML_SJKVARN_COMPACT8W=%s: %s\n", e, lo != 0 ? "8-warp compact launch from width lo (mode-2 widths)" : "off (needs 4..8)");
+        }
+        return lo;
+    }();
+    return lo;
+}
+
+// warps of the compact16 launch at n_q 9..16 (and 4..8 under GGML_SJKVARN_COMPACT8W) (>= ceil(6*n_q/8); pad warps hold only pad pairs)
+static constexpr int ggml_cuda_fattn_sj_kvarn_compact16_warps(const int n_q) {
+    return n_q <= 10 ? 8 : n_q <= 13 ? 10 : 12;
+}
+
+template <int W, bool turbo4_body, bool rot>
+static void ggml_cuda_fattn_sj_kvarn_stream_compact16_w(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const int nstage_env) {
+    // the [DSPINE3 B1] ring-depth rule (2 strips when that keeps the CTA/SM count), cached per device as at widths <= 8
+    static const bool nst2 = ggml_cuda_fattn_sj_kvarn_env_bool("GGML_SJKVARN_COMPACT_NST2") != 0;
+    static int cached[GGML_CUDA_MAX_DEVICES] = {}; // 0 = not set yet, else nstage + 1
+    int & c = cached[ggml_cuda_get_device()];
+    if (c == 0) {
+        c = (nst2 ? ggml_cuda_fattn_sj_kvarn_compact_nstage_w<W, turbo4_body, rot>() : 0) + 1;
+    }
+    const int nst = nstage_env != 0 ? nstage_env : c - 1;
+    ggml_cuda_fattn_sj_kvarn_stream_select<W, turbo4_body, rot, sj_kvarn_tile::compact>(ctx, dst, W, 1, nst, 0);
+}
+
+template <bool turbo4_body, bool rot>
+static void ggml_cuda_fattn_sj_kvarn_stream_compact16(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const int nstage_env) {
+    const int n_q = (int) dst->src[0]->ne[1];
+    GGML_ASSERT(n_q >= 4 && n_q <= 16 && dst->src[0]->ne[2] == 6*dst->src[1]->ne[2]);
+    const int W = ggml_cuda_fattn_sj_kvarn_compact16_warps(n_q);
+    static std::atomic<uint32_t> logged{0};
+    const uint32_t bit = 1u << n_q;
+    if (!(logged.fetch_or(bit) & bit)) {
+        GGML_LOG_INFO("%s: SJ-KVaRN compact16 verify tile on at width %d (%d warps, one pass, own KV split%s)\n", __func__, n_q, W,
+            n_q <= 8 ? ", COMPACT8W" : "");
+    }
+    switch (W) {
+        case 8:  ggml_cuda_fattn_sj_kvarn_stream_compact16_w< 8, turbo4_body, rot>(ctx, dst, nstage_env); break;
+        case 10: ggml_cuda_fattn_sj_kvarn_stream_compact16_w<10, turbo4_body, rot>(ctx, dst, nstage_env); break;
+        default: ggml_cuda_fattn_sj_kvarn_stream_compact16_w<12, turbo4_body, rot>(ctx, dst, nstage_env); break;
+    }
+}
+
+// exported from template-instances/fattn-sjkvarn-compact16-instance.cu
+bool ggml_cuda_flash_attn_ext_sj_kvarn_compact16_ok(const ggml_tensor * dst);
+bool ggml_cuda_flash_attn_ext_sj_kvarn_compact8w_ok(const ggml_tensor * dst);
+void ggml_cuda_flash_attn_ext_sj_kvarn_compact16_run(ggml_backend_cuda_context & ctx, ggml_tensor * dst, bool turbo4_body, bool rot, int nstage_env);
+// exported from template-instances/fattn-mma-sjkvarn-kqx-instance.cu ([DSPINE4 KQX]); false = not taken, run the compact tile
+// nst: the ring depth the compact tile would use (an explicit GGML_SJKVARN_DIRECT_NSTAGE, else the [DSPINE3 B1] rule)
+bool ggml_cuda_flash_attn_ext_sj_kvarn_kqx_run(ggml_backend_cuda_context & ctx, ggml_tensor * dst, bool turbo4_body, bool rot, int nst);
 
 template <bool turbo4_body = false, bool rot = false>
 inline void ggml_cuda_flash_attn_ext_sj_kvarn_stream_impl(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -1613,8 +2156,8 @@ inline void ggml_cuda_flash_attn_ext_sj_kvarn_stream_impl(ggml_backend_cuda_cont
     // GGML_SJKVARN_TILE_SKIP=1 (the low-bit tile kernel's skip of fully masked body tiles, the switch LSA uses on 3/2t
     // and 3/3t) takes the same exact skip here: the live-strip walk (dead records and dead 16-cell strips not read)
     static const bool tile_skip_env = getenv("GGML_SJKVARN_TILE_SKIP") != nullptr && atoi(getenv("GGML_SJKVARN_TILE_SKIP")) != 0;
-    static const bool strip_env = tile_skip_env ||
-        (getenv("GGML_SJKVARN_LIVE_STRIPS") != nullptr && atoi(getenv("GGML_SJKVARN_LIVE_STRIPS")) != 0);
+    static const int  strip_env_val = getenv("GGML_SJKVARN_LIVE_STRIPS") != nullptr ? atoi(getenv("GGML_SJKVARN_LIVE_STRIPS")) : -1;
+    static const bool strip_env = tile_skip_env || strip_env_val > 0;
     static const bool live_env  = strip_env ||
         (getenv("GGML_SJKVARN_LIVE_RECORDS") != nullptr && atoi(getenv("GGML_SJKVARN_LIVE_RECORDS")) != 0);
     // LSA block list (ggml_flash_attn_ext_set_lsa_blocks): the mask's GGML_LSA_MASK_SEL entries resolve through the
@@ -1627,7 +2170,7 @@ inline void ggml_cuda_flash_attn_ext_sj_kvarn_stream_impl(ggml_backend_cuda_cont
     if (strip_res) {
         ggml_cuda_qsa_strip_join(ctx, dst->src[5]); // LLAMA_LSA_J3_LEAD: before any read of the slot table (no-op otherwise)
     }
-    if (!turbo4_body && (live_env || lsa_blk > 0 || strip_res) && ggml_cuda_fattn_sj_live_records == nullptr) {
+    if (!turbo4_body && (live_env || lsa_blk > 0 || strip_res || ggml_cuda_fattn_sj_live_force) && ggml_cuda_fattn_sj_live_records == nullptr) {
         const ggml_tensor * mask = dst->src[3];
         const int64_t positions = ggml_get_op_params_i32(dst, 6);
         const bool head_mask = mask && mask->ne[2] > 1;
@@ -1682,9 +2225,10 @@ inline void ggml_cuda_flash_attn_ext_sj_kvarn_stream_impl(ggml_backend_cuda_cont
                     sel_nbs, (uint32_t *) selb, vk && sel_off == 0 ? 1 : 0);
                 CUDA_CHECK(cudaGetLastError());
             }
+            const int use_strips = (strip_env || strip_res || (lsa_blk > 0 && strip_env_val != 0)) ? 1 : 0;
             sj_live_record_flags<<<dim3((nrec_max + 7)/8, n_lists), 8*WARP_SIZE, 0, ctx.stream()>>>((const half *) mask->data,
                 int(mask->nb[1]/sizeof(half)), int(dst->src[0]->ne[1]), desc, flags.ptr, nrec_max,
-                head_mask ? int64_t(gqa)*int64_t(mask->nb[2]/sizeof(half)) : 0, strip_env || strip_res ? 1 : 0, selb, sel_sh, sel_nbs);
+                head_mask ? int64_t(gqa)*int64_t(mask->nb[2]/sizeof(half)) : 0, use_strips, selb, sel_sh, sel_nbs);
             CUDA_CHECK(cudaGetLastError());
             sj_live_record_list<<<n_lists, 1024, 0, ctx.stream()>>>(desc, flags.ptr, list.ptr + hdr, nrec_max,
                 head_mask ? nrec_max + 1 : 0, lsa_blk > 0 ? int(lists) : 0, sel_sh, sel_nbs, vka);
@@ -1711,12 +2255,23 @@ inline void ggml_cuda_flash_attn_ext_sj_kvarn_stream_impl(ggml_backend_cuda_cont
         }
     }
     GGML_ASSERT(turbo4_body || rot || !ggml_cuda_fattn_sj_kvarn_rot(dst));
+    if constexpr (!turbo4_body) {
+        if (ggml_cuda_fattn_sj_kvarn_fast_try(ctx, dst, rot)) {
+            return;
+        }
+    }
     static const int nstage_env = getenv("GGML_SJKVARN_DIRECT_NSTAGE") != nullptr ? atoi(getenv("GGML_SJKVARN_DIRECT_NSTAGE")) : 0;
     static const bool kw8 = getenv("GGML_SJKVARN_DIRECT_KW8") != nullptr;
     static const bool stable = getenv("GGML_SJKVARN_DIRECT_STABLE") != nullptr && atoi(getenv("GGML_SJKVARN_DIRECT_STABLE")) != 0;
     // Unset selects by shape; 0 forces specialized half and 1 forces generic half.
     static const int nt5_mode = getenv("GGML_SJKVARN_DIRECT_NT5_GENERIC") != nullptr ? atoi(getenv("GGML_SJKVARN_DIRECT_NT5_GENERIC")) : -1;
     const int NT = dst->src[0]->ne[1];
+    if (NT > 8) {
+        // [DSPINE4 VERIFY16] only reached through ggml_cuda_flash_attn_ext_sj_kvarn_compact16_ok (fattn.cu)
+        GGML_ASSERT(NT <= 16 && ggml_cuda_fattn_sj_live_records == nullptr && !stable);
+        ggml_cuda_flash_attn_ext_sj_kvarn_compact16_run(ctx, dst, turbo4_body, rot, nstage_env);
+        return;
+    }
     GGML_ASSERT(NT >= 1 && NT <= 8);
     if (stable) {
         if (NT == 5) {
@@ -1727,7 +2282,7 @@ inline void ggml_cuda_flash_attn_ext_sj_kvarn_stream_impl(ggml_backend_cuda_cont
         const int blocks = ggml_cuda_fattn_sj_kvarn_stream_occupancy<8, 6, turbo4_body, rot>(4, 1);
         const int heads = dst->src[1]->ne[2];
         const int parallel_blocks = std::max(1, (device.nsm*blocks + heads - 1)/heads);
-        ggml_cuda_flash_attn_ext_sj_kvarn_stream_launch<8, 6, turbo4_body, rot>(ctx, dst, NT, 1, parallel_blocks);
+        ggml_cuda_flash_attn_ext_sj_kvarn_stream_launch<8, 6, turbo4_body, rot>(ctx, dst, NT, 1, parallel_blocks, /*splitkv_ok=*/false);
         return;
     }
     const int KW = NT <= 4 ? (kw8 ? 8/NT : 4/NT) : 1;
@@ -1757,11 +2312,36 @@ inline void ggml_cuda_flash_attn_ext_sj_kvarn_stream_impl(ggml_backend_cuda_cont
     // == n_q warps, width 5 is the Q5/G6 case below
     if (NT == 4 || NT >= 6) {
         int cmode = ggml_cuda_fattn_sj_kvarn_compact_mode_for(dst, NT == 4 && kw8);
-        if (cmode == 1 && NT >= 7) {
+        const ggml_cuda_fattn_sj_splitkv_cfg & skv = ggml_cuda_fattn_sj_splitkv_get_cfg();
+        if (cmode == 1 && NT >= 7 && skv.w78 && ggml_get_op_params_i32(dst, 6) >= skv.min_kv) {
+            // [SPLITATTN] long context: widths 7/8 on the compact tile with its own split (mode 2), see the note at
+            // ggml_cuda_fattn_sj_splitkv_cfg. Not bit-identical to the rows kernel (rounding-level).
+            static std::atomic_flag logged = ATOMIC_FLAG_INIT;
+            if (!logged.test_and_set()) {
+                GGML_LOG_INFO("ggml_cuda_fattn_sj_splitkv: widths 7/8 at >= %d positions on the compact tile, own KV split "
+                              "(LLAMA_FA_SPLITKV_W78=1 set; unset restores the rows kernel)\n", skv.min_kv);
+            }
+            cmode = 2;
+        } else if (cmode == 1 && NT >= 7) {
             // KVROWS step b (fakeep99, 3090 Ti): mode 1 at widths 7/8 is 12-14% slower than the rows kernel (the copied
-            // 8-warp split gives the 6-warp compact grid half the blocks it can hold), so mode 1 stays on rows there.
-            // Mode 2 (own split) is 20% faster at 7/8 and keeps them.
-            cmode = 0;
+            // 8-warp split gives the 6-warp compact grid half the blocks it can hold), so mode 1 never runs there.
+            // [DSPINE2 B0] widths 7/8 take mode 2 (own split) by default instead of the rows kernel: DSpine 8-row verify at a
+            // 103K prompt (Taichi 3090, 6 seeds) -6.4% ms/round; not bit-identical (combine order), KLD vs a q8_0-KV reference
+            // not worse than the rows kernel (DSPINE2 OCCREF/OCCX4). GGML_SJKVARN_COMPACT_W78=0 = rows kernel at 7/8 (kill
+            // switch); COMPACT_ALL=0 still turns every compact tile off. Widths 4/6 keep mode 1 (bit-identical).
+            // [DSPINE4] only with GGML_SJKVARN_COMPACT_W78=1 (set for DSpine by arg.cpp); unset = the release rows kernel.
+            cmode = ggml_cuda_fattn_sj_kvarn_compact_w78() > 0 ? 2 : 0;
+        }
+        if (NT >= 7 && ggml_cuda_fattn_sj_kvarn_compact_w78() == 0) {
+            cmode = 0; // the kill switch wins over an explicit GGML_SJKVARN_COMPACT_OCC=1 too
+        }
+        if (cmode == 2 && ggml_cuda_flash_attn_ext_sj_kvarn_compact8w_ok(dst)) { // mode 1 (widths 4/6, bit-identical split) keeps its path
+            ggml_cuda_flash_attn_ext_sj_kvarn_compact16_run(ctx, dst, turbo4_body, rot, nstage_env); // [DSPINE4 VERIFY8W]
+            return;
+        }
+        if (cmode == 2 && NT >= 7 && ggml_cuda_flash_attn_ext_sj_kvarn_kqx_run(ctx, dst, turbo4_body, rot,
+                nstage_env != 0 ? nstage_env : ggml_cuda_fattn_sj_kvarn_compact_nstage<turbo4_body, rot>(6))) {
+            return; // [DSPINE4 KQX] GGML_SJKVARN_KQX=1..3 (default off)
         }
         if (cmode != 0) {
             ggml_cuda_fattn_sj_kvarn_stream_compact<turbo4_body, rot>(ctx, dst, nstage_env, cmode, NT == 4 ? 4 : NT == 6 && nt6_occ ? 6 : 8);
@@ -1784,3 +2364,4 @@ inline void ggml_cuda_flash_attn_ext_sj_kvarn_stream_impl(ggml_backend_cuda_cont
         ggml_cuda_fattn_sj_kvarn_stream_select<8, turbo4_body, rot>(ctx, dst, NT, KW, nstage_env, 0);
     }
 }
+#endif // FATTN_SJKVARN_STREAM_KERNEL_ONLY

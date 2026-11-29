@@ -4,6 +4,7 @@
 
 #include "build-info.h"
 #include "common.h"
+#include "arch-defaults.h"
 
 #include "../src/llama-ext.h"
 
@@ -34,6 +35,10 @@
 #include <thread>
 #include <unordered_set>
 #include <vector>
+
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
 
 #if defined(__APPLE__) && defined(__MACH__)
 #include <sys/types.h>
@@ -1332,6 +1337,7 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
     if (arch.empty()) {
         return info;
     }
+    info.arch = arch;
 
     const int64_t type_id = gguf_find_key(gguf_ctx.get(), (arch + ".decision.type").c_str());
     if (type_id < 0) {
@@ -1354,6 +1360,21 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
 
 // fork: the full fit (n-cpu-moe auto, MoE-cache aware placement, VRAM floors, rollback on failure), shared by
 // common_init_result and common_measure_memory; *verify_compact_fit_safe reports whether AI+ compact verify may stay on
+
+// fork (DFIT): LLAMA_MOE_CACHE_AUTO_RESERVE_MIB is written by common (1400 default, then the fit's drafter
+// measurement); a value the user set (anything common did not write) is kept
+static std::string g_moe_cache_auto_reserve_mib;
+
+static bool common_moe_cache_auto_reserve_is_default() {
+    const char * v = getenv("LLAMA_MOE_CACHE_AUTO_RESERVE_MIB");
+    return v == nullptr || g_moe_cache_auto_reserve_mib == v;
+}
+
+static void common_moe_cache_auto_reserve_set(const std::string & mib) {
+    g_moe_cache_auto_reserve_mib = mib;
+    common_set_env("LLAMA_MOE_CACHE_AUTO_RESERVE_MIB", mib);
+}
+
 void common_fit_apply(common_params & params, llama_model_params & mparams, llama_context_params & cparams, bool * verify_compact_fit_safe) {
     bool verify_compact_fit_safe_local = false;
     if (verify_compact_fit_safe == nullptr) {
@@ -1454,6 +1475,10 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
             if (!has_draft) {
                 common_speculative_mtp_cparams(params_dft, cparams_dft);
             }
+        } else if (has_draft && std::find(params.speculative.types.begin(), params.speculative.types.end(),
+                COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) != params.speculative.types.end()) {
+            // fork (DSPARKWIN): the fit measures the drafter with its ring, as common_speculative_init_result builds it
+            common_speculative_dspark_cparams(params_dft, cparams_dft);
         }
         cparams_dft.n_rs_seq = 0;
 
@@ -1471,17 +1496,33 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
 
         bool fit_margins_verified = false;
         size_t verified_free_min = 0;
+        size_t extra_device_bytes = 0;
         const common_params_fit_status fit_status = common_fit_params(
             params.model.get_paths(), &mparams, &cparams,
             params.tensor_split,
             params.tensor_buft_overrides.data(),
-            ncmoe_auto ? nullptr : &params.moe_cache,
+            // fork (INKSMALL2): *ink presets cache experts in llama_moe_cache (sized after the fit from what it leaves
+            // free); the provider pool allocates nothing there, so its 1 GiB minimum must not fail the 8 GB boot fit.
+            // 24ink keeps every expert on the GPU and takes the default path.
+            ncmoe_auto || (string_ends_with(params.card_preset, "ink") && params.card_preset != "24ink") ? nullptr : &params.moe_cache,
             fit_targets.data(),
             params.fit_params_min_ctx,
             has_draft || spec_mtp ? &extra : nullptr,
             params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR,
             &fit_margins_verified, params.card_preset_ctx_default ? cparams.n_ctx : 0, params.card_preset_fit_target,
-            params.card_preset_fit_target ? &verified_free_min : nullptr);
+            params.card_preset_fit_target ? &verified_free_min : nullptr, has_draft ? &extra_device_bytes : nullptr);
+        if (fit_status == COMMON_PARAMS_FIT_STATUS_SUCCESS && has_draft && extra_device_bytes > 0 &&
+                params.moe_cache_size == 0 && common_moe_cache_auto_reserve_is_default()) {
+            // fork (DFIT): the drafter loads after the target context; leave the fit's measurement of its weights + KV +
+            // compute at the fitted ctx (+64 MiB) out of the auto-sized expert cache instead of the fixed 1,400 MiB
+            // (measured at ctx 16K-40K; at 240K and -ub 2048 the drafter took 5,551 MiB and its compute buffer OOMed)
+            // never below the old measured 1,400: the fit's accounting leaves out the drafter context's own CUDA
+            // overhead (streams, cuBLAS workspace, pool rounding), which matters at short ctx with -ubd 64
+            const size_t mib = std::max<size_t>((extra_device_bytes + (1u << 20) - 1) / (1u << 20) + 64, 1400);
+            common_moe_cache_auto_reserve_set(std::to_string(mib));
+            COM_INF("drafter at ctx %u: %zu MiB of VRAM (fit measurement) stay out of the auto-sized expert cache\n",
+                    cparams.n_ctx, mib - 64);
+        }
         *verify_compact_fit_safe = common_fit_verify_compact_margins(fit_margins_verified, fit_targets,
             vram_floor, params.card_preset_fit_target, verified_free_min);
         if (fit_status == COMMON_PARAMS_FIT_STATUS_ERROR) {
@@ -1526,6 +1567,12 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
 
 common_init_result::common_init_result(common_params & params, bool model_only) :
     pimpl(new impl{}) {
+    // [EXACTHEAD] LLAMA_D1_HEAD=@model/<file>: the exact-head add-on file beside the model (off when unset)
+    if (const char * d1 = std::getenv("LLAMA_D1_HEAD"); d1 && std::strncmp(d1, "@model/", 7) == 0) {
+        const std::string path = (std::filesystem::path(params.model.path).parent_path() / (d1 + 7)).string();
+        common_set_env("LLAMA_D1_HEAD", path);
+        LOG_INF("LLAMA_D1_HEAD=%s\n", path.c_str());
+    }
     if (!params.card_preset.empty()) {
         const auto & card = common_card_preset_get(params.card_preset);
         const std::string preset_env = common_card_preset_apply_env(params);
@@ -1533,15 +1580,92 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
                 card.name.c_str(), card.version.c_str(), card.status.c_str(), params.card_preset_flags.c_str(),
                 params.n_ctx, params.n_parallel, params.n_batch, params.n_ubatch, preset_env.c_str());
     }
+    // fork DEFPATH: the arch table's env values (LLAMA_LEAN_PROMPT per card class, ...) before anything reads them
+    common_arch_defaults_apply(params);
+    // fork UBDEFAULT (Jake 11-22): no -ub/-b given -> the dynamic ub ladder's ceiling follows the card. A 24 GB-class
+    // card (smallest used GPU total >= 23,552 MiB) gets -ub 4096 -b >= 4096; smaller cards keep the default (512) and
+    // their presets' values. The boot reserve and the memory fit stay at LLAMA_UB_FIT_ROWS (512) rows, so the ceiling
+    // costs no context, KV or expert cache: prompt rows above it come from free memory or the unused KV tail.
+    // fork DEFPATH: LLAMA_UBDEFAULT=0 skips this block (pre-UBDEFAULT -ub/-b); the per-arch values come from the table.
+    const char * ubdefault_env = getenv("LLAMA_UBDEFAULT");
+    if (params.n_ubatch_auto && !(ubdefault_env && ubdefault_env[0] == '0')) {
+        size_t min_total = 0;
+        auto consider = [&](ggml_backend_dev_t dev) {
+            if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+                return;
+            }
+            size_t free = 0, total = 0;
+            ggml_backend_dev_memory(dev, &free, &total);
+            min_total = min_total ? std::min(min_total, total) : total;
+        };
+        if (!params.devices.empty()) {
+            for (auto * dev : params.devices) {
+                consider(dev);
+            }
+        } else {
+            for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+                consider(ggml_backend_dev_get(i));
+            }
+        }
+        const char * ladder = getenv("LLAMA_DEEPCTX_LADDER");
+        const bool ladder_on = !ladder || !ladder[0] || strcmp(ladder, "0") != 0;
+        // Inkling (iSWA + relative bias): each prompt row attends n_swa + n_ubatch SWA cells and the bias of those
+        // cells is materialised per head, so the work per row grows with the ub. UBDEFAULT sweep (3090, 4/4,
+        // c 131,072, cold prefill tok/s 3K/32K/100K): 512 1883/1835/1399, 1024 1772/2073/1514, 2048 1369/2082/1456,
+        // 4096 1851/1620/1191 -> 1024. LLAMA_UB_CEILING=<rows> overrides the auto ceiling for any model.
+        // fork DEFPATH: per-arch ceilings live in common/arch-defaults.cpp (same values: 4096, qwen35 2048,
+        // inkling2 1024 only with -c). Qwen3.5/3.8 27B (P76): 4096 vs 2048 no prefill gain, 16-token replies -26%/-29%.
+        // Inkling: the SWA cache grows by the ub (n_swa + n_ubatch cells); at the fitted default ctx the 512-row boot
+        // reserve leaves no room for wider prompt rows, so a wider ceiling would only cost context.
+        const std::string ub_arch = common_arch_of_model(params.model.path);
+        bool ub_needs_ctx = false;
+        int32_t ceiling = common_arch_ub_ceiling_24g(ub_arch, &ub_needs_ctx);
+        // fork UBDEFAULT: with LLAMA_UB_KV_BOUND=1 (prompt reserves sized over used cells, llama-context) the wider rows
+        // fit at the fitted default ctx too, so the needs-ctx ceiling (inkling2 1024) then applies without -c as well.
+        // Opt-in only: the Inkling default-ctx speed gate has not run (KLD A file 4/4 c2048: ub 1024 0.007698 vs 512
+        // 0.007756, -0.7 SE). Without LLAMA_UB_KV_BOUND=1 the table rule above is unchanged.
+        const char * ub_kv_bound = getenv("LLAMA_UB_KV_BOUND");
+        const bool ub_ctx_waived = ub_kv_bound && ub_kv_bound[0] == '1';
+        if (ub_needs_ctx && !ub_ctx_waived && !(params.n_ctx > 0 && !params.card_preset_ctx_default)) {
+            ceiling = params.n_ubatch;
+        }
+        // -b on a 24 GB card: the table's batch_24g (Inkling 2048: INKCOMP F262 -ub 1024 -b 2048), else the UBDEFAULT rule
+        const int32_t batch_24g = common_arch_defaults_enabled() ? common_arch_batch_24g(ub_arch) : 0;
+        if (const char * e = getenv("LLAMA_UB_CEILING"); e && e[0]) {
+            ceiling = std::max(64, std::min(65536, atoi(e)));
+        }
+        if (ladder_on && params.n_gpu_layers != 0 && (min_total >> 20) >= 23552 && ceiling > params.n_ubatch) {
+            // The draft contexts have no ladder of their own: an auto draft ub keeps the old ceiling (speculative.cpp).
+            params.speculative.draft.n_ubatch_auto_cap = params.n_ubatch;
+            params.n_ubatch = ceiling;
+            params.n_batch = batch_24g > 0 ? std::max(ceiling, batch_24g) : std::max(params.n_batch, std::max(ceiling, 4096));
+            if (!params.card_preset.empty()) {
+                for (const char * from : {" --ubatch-size 2048", " --ubatch-size 1024"}) {
+                    const size_t pos = params.card_preset_flags.find(from);
+                    if (pos != std::string::npos) {
+                        params.card_preset_flags.replace(pos, strlen(from), " --ubatch-size " + std::to_string(ceiling));
+                    }
+                }
+            }
+        }
+        LOG_INF("%s: dynamic ub ceiling %d (-b %d) for the smallest GPU total %zu MiB (auto: no -ub/-b given; "
+                "24 GB-class >= 23552 MiB -> per-arch table (common/arch-defaults.cpp), LLAMA_UB_CEILING, LLAMA_UBDEFAULT=0 off)\n", __func__, params.n_ubatch, params.n_batch, min_total >> 20);
+    }
     auto mparams = common_model_params_to_llama(params);
     auto cparams = common_context_params_to_llama(params);
     bool verify_compact_fit_safe = false;
 
     common_fit_apply(params, mparams, cparams, &verify_compact_fit_safe);
     if (!params.card_preset.empty()) {
+        const uint32_t n_ctx_asked = params.n_ctx;
         params.n_ctx = cparams.n_ctx;
         LOG_INF("card preset %s: chosen context %u, ubatch %u; fit margin %zu MiB\n",
                 params.card_preset.c_str(), cparams.n_ctx, cparams.n_ubatch, params.fit_params_target.front() >> 20);
+        if ((string_ends_with(params.card_preset, "ink") || params.card_preset == "24ink-mu4") && n_ctx_asked > 0 && cparams.n_ctx < n_ctx_asked) {
+            LOG_WRN("card preset %s: not enough free VRAM for ctx %u with the preset margin and the expert-cache floor "
+                    "(other programs use part of the card); context reduced to %u. Close other GPU programs to get it back\n",
+                    params.card_preset.c_str(), n_ctx_asked, cparams.n_ctx);
+        }
     }
 
     if (!verify_compact_fit_safe) {
@@ -1571,7 +1695,7 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
 
     pimpl->model.reset(model);
 
-    if (!params.card_preset.empty()) {
+    if (!params.card_preset.empty() && !string_ends_with(params.card_preset, "ink") && params.card_preset != "24ink-mu4") {
         char arch[64] = {};
         llama_model_meta_val_str(model, "general.architecture", arch, sizeof(arch));
         if (std::string(arch) != "qwen35" || llama_model_n_layer(model) != 64 || llama_model_n_embd(model) != 5120) {
@@ -1740,6 +1864,9 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
 
     pimpl->context.reset(lctx);
 
+    // fork DEFPATH: one WARN block, every speed lever on/off/overridden and why (LLAMA_ENGAGED_REPORT=0 hides it)
+    common_arch_defaults_report(params, model, lctx);
+
     set_process_priority(params.cpuparams.priority);
 
     pimpl->threadpools.init(lctx, params);
@@ -1906,6 +2033,22 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
             std::vector<float> zeros;
             common_batch_set_zero_state(batch, model, zeros);
             warmup_ok = check_warmup(llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()), "decode");
+
+            // fork PROMPTWARM: also run one prompt-width ubatch, so the first prompt after boot does not pay the lazy
+            // loading of the prompt kernels. LLAMA_WARMUP_PROMPT: unset/0 = off, 1 = one n_ubatch, N > 1 = N rows.
+            const char * pw_env = getenv("LLAMA_WARMUP_PROMPT");
+            const int    pw_req = pw_env && pw_env[0] ? atoi(pw_env) : 0;
+            int n_pw = pw_req == 1 ? (int) llama_n_ubatch(lctx) : pw_req;
+            n_pw = std::min({ n_pw, (int) llama_n_ubatch(lctx), (int) llama_n_batch(lctx), (int) llama_n_ctx_seq(lctx) - 1 });
+            if (warmup_ok && n_pw > (int) tmp.size()) {
+                llama_memory_clear(llama_get_memory(lctx), true);
+                std::vector<llama_token> pw((size_t) n_pw, tmp[0]);
+                common_batch pbatch = common_batch_get_one(lctx, pw);
+                std::vector<float> pzeros;
+                common_batch_set_zero_state(pbatch, model, pzeros);
+                warmup_ok = check_warmup(llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, pbatch.get()), "prompt decode");
+                COM_INF("warmup: prompt-width ubatch of %d rows\n", n_pw);
+            }
         }
         if (!warmup_ok) {
             res->free_context();
@@ -2041,6 +2184,10 @@ void common_memory::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) cons
 void common_memory::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) const {
     common_context_seq_cp(ctx_tgt, seq_id_src, seq_id_dst, p0, p1);
     if (ctx_dft) {
+        // Cross-stream seq_cp copies GPU KV buffers directly; finish any pending async draft inject first.
+        if (llama_dspine_pipe_mode() == 1) {
+            llama_synchronize(ctx_dft);
+        }
         common_context_seq_cp(ctx_dft, seq_id_src, seq_id_dst, p0, p1);
     }
 }
@@ -2048,6 +2195,9 @@ void common_memory::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, lla
 void common_memory::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos delta) const {
     common_context_seq_add(ctx_tgt, seq_id, p0, p1, delta);
     if (ctx_dft) {
+        if (llama_dspine_pipe_mode() == 1) {
+            llama_synchronize(ctx_dft);
+        }
         common_context_seq_add(ctx_dft, seq_id, p0, p1, delta);
     }
 }
@@ -2081,6 +2231,7 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.use_extra_bufts = !params.no_extra_bufts;
     mparams.no_host         = params.no_host;
     mparams.fit_ram         = params.fit_params;
+    mparams.sj_kvarn        = params.sj_kvarn_bits_k > 0 || params.sj_kvarn_bits_v > 0;
 
     if (params.kv_overrides.empty()) {
         mparams.kv_overrides = NULL;
@@ -2165,6 +2316,11 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.op_offload        = !params.no_op_offload;
     cparams.swa_full          = params.swa_full;
     cparams.kv_unified        = params.kv_unified;
+    if (params.n_seq_tree > 0) {
+        // UZU-1T: the tree paths are sequences of their own next to the slot's, over the slot's whole context
+        cparams.n_seq_max  = params.n_parallel + params.n_seq_tree;
+        cparams.kv_unified = true;
+    }
 
     cparams.type_k = params.cache_type_k;
     cparams.type_v = params.cache_type_v;
@@ -2220,6 +2376,19 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.moe_prefetch = params.moe_prefetch;
 
     cparams.moe_cache_size      = params.moe_cache_size;
+    // fork (DFIT): a value common wrote itself is reset on every load (a fit's measurement from an earlier load in the
+    // same process must not carry over); a user's value is kept. Unset and "0" are the same to the context.
+    if (params.moe_cache_size == 0 && !params.speculative.has_dft() && getenv("LLAMA_MOE_CACHE_AUTO_RESERVE_MIB") &&
+            common_moe_cache_auto_reserve_is_default()) {
+        common_moe_cache_auto_reserve_set("0");
+    }
+    if (params.moe_cache_size == 0 && params.speculative.has_dft() && common_moe_cache_auto_reserve_is_default()) {
+        // (process-wide on purpose: the router/reload paths rebuild the same target + drafter pair)
+        // fork (INKSMALL2): the drafter loads after the target context, so its weights + KV + compute (measured
+        // 1,307-1,327 MiB for the Inkling DSpark Q8_0 fold drafter at ctx 16K-40K) stay out of the auto-sized cache
+        // (fork DFIT: a fit replaces this with its measurement of the drafter at the fitted ctx, common_fit_apply)
+        common_moe_cache_auto_reserve_set("1400");
+    }
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
     cparams.moe_draft_keep = params.moe_draft_keep;
     cparams.moe_keep_map   = params.moe_keep_map.empty() ? nullptr : params.moe_keep_map.c_str();
@@ -2257,6 +2426,15 @@ void common_speculative_mtp_cparams(const common_params & params, llama_context_
     if (dp.attn_window > 0) {
         cparams.draft_attn_window = dp.attn_window;
         cparams.draft_attn_sink   = dp.attn_sink >= 0 ? dp.attn_sink : 128;
+    }
+}
+
+void common_speculative_dspark_cparams(const common_params & params, llama_context_params & cparams) {
+    const auto & dp = params.speculative.draft;
+
+    if (dp.dspark_window > 0) {
+        cparams.draft_attn_window = dp.dspark_window;
+        cparams.draft_attn_sink   = dp.dspark_window_sink >= 0 ? dp.dspark_window_sink : 128;
     }
 }
 
@@ -2918,6 +3096,35 @@ void common_prompt_checkpoint::clear() {
     data_spec.clear();
 }
 
+void common_buf_resize(std::vector<uint8_t> & buf, size_t n, size_t cap) {
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    static const bool huge = [] {
+        const char * e = getenv("LLAMA_HOST_HUGEPAGES");
+        return e != nullptr && e[0] != '\0' && atoi(e) != 0;
+    }();
+    cap = std::max(cap, n);
+    if (huge && n > buf.capacity() && n >= (size_t(32) << 20)) {
+        std::vector<uint8_t> grown;
+        grown.reserve(cap);
+        const uintptr_t align = uintptr_t(2) << 20;
+        const uintptr_t beg = ((uintptr_t) grown.data() + align - 1) & ~(align - 1);
+        const uintptr_t end = ((uintptr_t) grown.data() + cap) & ~(align - 1);
+        if (end > beg) {
+            // advisory: a refusal (THP off, old kernel) leaves 4 KiB pages
+            madvise((void *) beg, end - beg, MADV_HUGEPAGE);
+        }
+        grown.assign(buf.begin(), buf.end()); // within the reserved capacity: no reallocation
+        grown.resize(n);
+        buf.swap(grown);
+        return;
+    }
+#endif
+    if (cap > buf.capacity()) {
+        buf.reserve(cap);
+    }
+    buf.resize(n);
+}
+
 void common_prompt_checkpoint::update_pos(
         int64_t n_tokens,
         llama_pos pos_min,
@@ -2946,7 +3153,7 @@ void common_prompt_checkpoint::update_tgt(
         spare->shrink_to_fit();
     }
 
-    data_tgt.resize(ckpt_size);
+    common_buf_resize(data_tgt, ckpt_size);
 
     const size_t n = llama_state_seq_get_data_ext(ctx, data_tgt.data(), ckpt_size, seq_id, flags);
     if (n != ckpt_size) {
@@ -2964,7 +3171,7 @@ void common_prompt_checkpoint::update_dft(
 
     const size_t ckpt_size = llama_state_seq_get_size_ext(ctx, seq_id, flags);
 
-    data_dft.resize(ckpt_size);
+    common_buf_resize(data_dft, ckpt_size);
 
     const size_t n = llama_state_seq_get_data_ext(ctx, data_dft.data(), ckpt_size, seq_id, flags);
     if (n != ckpt_size) {
