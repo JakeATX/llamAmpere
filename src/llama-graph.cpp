@@ -4938,7 +4938,8 @@ static ggml_tensor * llm_graph_sj_wush_apply(ggml_context * ctx0, ggml_tensor * 
 static bool llama_verify_ragged_dev_ok(ggml_context * ctx0, ggml_tensor * q, ggml_tensor * k, ggml_tensor * v,
         ggml_tensor * mask, ggml_tensor * sinks, int64_t n_kv_max, float kq_scale, float max_bias, float softcap, bool lse,
         uint32_t groups, int il) {
-    const ggml_tensor * ks = k->view_src ? k->view_src : k;
+    const ggml_tensor * ks = k->op == GGML_OP_CPY && k->src[0] ? k->src[0] : k;
+    ks = ks->view_src ? ks->view_src : ks;
     if (!ks->buffer) {
         return true;
     }
