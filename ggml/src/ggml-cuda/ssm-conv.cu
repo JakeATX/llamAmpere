@@ -648,6 +648,13 @@ bool ggml_cuda_op_ssm_conv_ring_epi(ggml_backend_cuda_context & ctx, ggml_tensor
         e.used = true;
         ctx.fusion_stats.conv_ring++;
         g_conv_ring_epi_count.fetch_add(1, std::memory_order_relaxed);
+        if (n_s > 1) {
+            // [CONVRING4U] engagement line for the gate (MU_EPI on only: n_s > 1 is refused above without it)
+            static std::atomic<bool> logged{false};
+            if (!logged.exchange(true)) {
+                GGML_LOG_WARN("%s: GGML_CUDA_CONV_RING_MU_EPI: multi-seq epilogue fused (n_seqs %d, n_t %d)\n", __func__, (int) n_s, (int) n_t);
+            }
+        }
         return true;
     }
     return false;
