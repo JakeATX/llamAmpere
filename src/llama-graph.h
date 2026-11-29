@@ -765,6 +765,8 @@ public:
     // SJ-KVaRN on both halves: per-half inputs (shared: model graphs copy this input, e.g. Gemma 4)
     std::shared_ptr<llm_graph_input_attn_kv> sj_base;
     std::shared_ptr<llm_graph_input_attn_kv> sj_swa;
+    // SJMTP: a shared-cell drafter over an SJ-KVaRN main cache: the main cache's descriptor per half [base, swa] and tier
+    ggml_tensor * sj_src_desc[2][2] = {};
 
     ggml_tensor * get_k_idxs()         const { return self_k_idxs; }
     ggml_tensor * get_v_idxs()         const { return self_v_idxs; }

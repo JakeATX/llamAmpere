@@ -137,14 +137,24 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
                      uint32_t base_window,
                      uint32_t base_sink) : unified(unified) {
     if (mem_other) {
-        // fork: a cache that reads another context's cells (Gemma 4 assistant drafter) cannot read an SJ-KVaRN cache:
-        // the plain drafter path ignores the SJ ring/record layout, and an SJ drafter cache hits the shared-cell assert
-        // in llama_kv_cache. No drafter works on SJ caches yet, so refuse both cases here with a clear message.
+        // fork: a cache that reads another context's cells (Gemma 4 assistant drafter). SJMTP: over an SJ-KVaRN main
+        // cache the drafter's halves are plain caches whose shared layers are read through the SJ-KVaRN attention path
+        // (sink + ring rows, sealed records, the main cache's descriptor); LLAMA_SJMTP=0 refuses as before.
+        // An SJ-KVaRN drafter cache over a plain main cache is refused (shared-cell assert in llama_kv_cache).
         const auto * o = dynamic_cast<const llama_kv_cache_iswa *>(mem_other);
         const bool other_sj = o && (o->get_base()->is_sj_kvarn() || o->get_swa()->is_sj_kvarn());
-        if (other_sj || sj_kvarn.enabled()) {
+        static const bool sjmtp = [] { const char * e = getenv("LLAMA_SJMTP"); return e == nullptr || atoi(e) != 0; }();
+        if (other_sj && sjmtp) {
+            if (n_seq_max != 1 || o->get_base()->get_n_stream() != 1 || o->get_swa()->get_n_stream() != 1 ||
+                    o->get_swa_mid() != nullptr) {
+                throw std::runtime_error("SJ-KVaRN: a drafter that shares the main model's KV cache (Gemma 4 assistant/MTP) "
+                        "supports one sequence only (-np 1), or use a plain KV cache (e.g. -ctk q8_0 -ctv q8_0)");
+            }
+            LLAMA_LOG_INFO("%s: SJMTP: the drafter reads the main model's SJ-KVaRN cache (LLAMA_SJMTP=0 refuses)\n", __func__);
+            sj_kvarn = llama_sj_kvarn_config{};
+        } else if (other_sj || sj_kvarn.enabled()) {
             throw std::runtime_error("SJ-KVaRN: a drafter that shares the main model's KV cache (Gemma 4 assistant/MTP) "
-                    "does not support SJ-KVaRN; run without the drafter, or use a plain KV cache (e.g. -ctk q8_0 -ctv q8_0)");
+                    "does not support SJ-KVaRN here; run without the drafter, or use a plain KV cache (e.g. -ctk q8_0 -ctv q8_0)");
         }
     }
 
