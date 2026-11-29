@@ -18,7 +18,7 @@ static __device__ unsigned int g_inkrouter_done[INKROUTER_MAX_SLOTS];
 // false, false>'s block `row` (mmvf.cu: one dst column, no ids, no fusion, CUDA nv_bfloat162 branch), line for line.
 template <int n_experts, bool has_bias>
 static __global__ void __launch_bounds__(INKROUTER_MMVF_BLOCK)
-k_inkrouter(const nv_bfloat16 * GGML_CUDA_RESTRICT w, const float * GGML_CUDA_RESTRICT y, float * logits, float * weights, int32_t * ids,
+k_inkrouter(const nv_bfloat16 * w_ptr, const float * y_ptr, float * logits, float * weights, int32_t * ids,
             const float * bias, const int ncols2, const int64_t stride_row, const int n_expert_used, const float clamp_val,
             const float scale_val, const topk_moe_config config, const int slot) {
     constexpr int block_size = INKROUTER_MMVF_BLOCK;
@@ -28,7 +28,7 @@ k_inkrouter(const nv_bfloat16 * GGML_CUDA_RESTRICT w, const float * GGML_CUDA_RE
 #else
     const int row = blockIdx.x;
     const int tid = threadIdx.x;
-
+    const nv_bfloat16 * GGML_CUDA_RESTRICT w = w_ptr; const float * GGML_CUDA_RESTRICT y = y_ptr; // locals, not params (#145)
     ggml_cuda_pdl_sync();
 
     const nv_bfloat162 * x2 = (const nv_bfloat162 *) (w + row*stride_row);
