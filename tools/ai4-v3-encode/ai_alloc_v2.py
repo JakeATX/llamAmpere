@@ -19,39 +19,88 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-# Exact bytes-per-weight (bpw) for the unified sm_80/sm_86 format ladder
+# Exact bits-per-weight (bpw) for the unified sm_80/sm_86 format ladder
+# Strictly aligned 1-to-1 with encode_v3_driver.V3_CLI_FMT (no unsupported formats!)
 FMT_BPW: Dict[str, float] = {
-    "AIF175_V3":    1.8125,
     "AIT2_U2":      2.0250,
     "AIT2_U2_512":  2.03125,
+    "AIT2_U":       2.1250,
     "AIF25_V3":     2.5625,
     "AIF25_V3_128": 2.6250,
     "AIT3_U2":      3.0250,
     "AIT3_U2_512":  3.03125,
+    "AIT3_U":       3.1250,
     "AIT4_U2":      4.0250,
     "AIT4_U2_512":  4.03125,
+    "AIT4_U":       4.1250,
+    "AIT5_U":       5.1250,
     "Q6_K":         6.5625,
     "AI65NL":       6.6250,
-    "AI8H":         8.1250,
     "Q8_0":         8.5000,
 }
 
 # Relative prefill compute cost (1.0 = TC-bound 120+ TOPS on RTX 3090 sm_86; legacy AIF25_U2 = 1.85)
 FMT_PREFILL_COST: Dict[str, float] = {
-    "AIF175_V3":    1.00,
     "AIT2_U2":      1.00,
     "AIT2_U2_512":  1.00,
+    "AIT2_U":       1.00,
     "AIF25_V3":     1.05,  # Locked IH3: 109-117 TOPS (2.2x faster than legacy AIF25_U2!)
     "AIF25_V3_128": 1.08,
     "AIT3_U2":      1.00,
     "AIT3_U2_512":  1.00,
+    "AIT3_U":       1.00,
     "AIT4_U2":      1.00,
     "AIT4_U2_512":  1.00,
+    "AIT4_U":       1.00,
+    "AIT5_U":       1.02,
     "Q6_K":         1.18,
     "AI65NL":       1.00,  # +27.9% pp128 / +13.6% pp2048 vs Q6_K
-    "AI8H":         0.95,  # +18.7% pp128 vs Q8_0
     "Q8_0":         1.12,
 }
+
+# Exact GGUF role names (llama-arch.cpp:834 maps LLM_TENSOR_SSM_BETA_ALPHA_CAT -> "blk.%d.ssm_beta_alpha").
+# Includes Inkling tiny sensitive projections (attn_k_conv_proj, attn_v_conv_proj, attn_rel at 4.0;
+# attn_sink_proj at 8.0 because real Inkling has 24 rows (24 % 16 != 0 -> Q8_0 only, ~1.4 MB total);
+# MoE router ffn_gate_inp at 8.0 so top-8/128 routing stays Q8_0 (~3.8 MB total, also compatible with --enable-pis)).
+# Note: Qwen3.5 GDN attn_qkv / attn_qkv_gate are intentionally NOT hard-floored at 4.0 because they carry a
+# large share of GDN body bytes under 12 GB L0-class budgets; pass --min-bpw-role attn_qkv:4.0 to merge floors on 24 GB+.
+DEFAULT_ROLE_FLOORS = (
+    "ssm_out:3.0,attn_output:3.0,"
+    "attn_k:4.0,attn_v:4.0,attn_rel:4.0,"
+    "attn_k_conv_proj:4.0,attn_v_conv_proj:4.0,attn_sink_proj:8.0,ffn_gate_inp:8.0,"
+    "ssm_alpha:4.0,ssm_beta:4.0,ssm_beta_alpha:4.0,ssm_ba:4.0"
+)
+
+# 16-row-slab formats require total rows M % 16 == 0 (Q8_0 and Q6_K are per-row formats and allow any M)
+SLAB16_FMTS = frozenset(k for k in FMT_BPW if k not in ("Q8_0", "Q6_K"))
+
+
+def parse_role_floors(spec: str) -> Dict[str, float]:
+    out: Dict[str, float] = {}
+    if not spec:
+        return out
+    for tok in spec.split(","):
+        tok = tok.strip()
+        if not tok:
+            continue
+        if ":" not in tok:
+            raise ValueError(f"Invalid role floor token '{tok}' (expected role:min_bpw)")
+        r, b = tok.split(":", 1)
+        role = r.strip()
+        if not role:
+            raise ValueError(f"Empty role name in role floor token '{tok}'")
+        val = float(b)
+        if not math.isfinite(val) or val <= 0.0:
+            raise ValueError(f"Invalid role floor value '{b}' for role '{role}' (must be finite and > 0)")
+        out[role] = val
+    return out
+
+
+def build_role_floors(user_spec: str, use_defaults: bool = True) -> Dict[str, float]:
+    """Merge user --min-bpw-role overrides on top of DEFAULT_ROLE_FLOORS (never silently drops defaults!)."""
+    floors = parse_role_floors(DEFAULT_ROLE_FLOORS) if use_defaults else {}
+    floors.update(parse_role_floors(user_spec))
+    return floors
 
 
 def depth_band(layer_idx: int, n_layers: int) -> str:
@@ -179,11 +228,19 @@ def fit_depth_band_eb_multipliers(
     return mults
 
 
-def robust_domain_score(fisher_domains: Dict[str, float], lambda_disp: float = 0.25) -> float:
-    """Mean + lambda_disp * std across normalized domains (EB-FRCO dispersion penalty)."""
-    vals = [max(0.0, float(v)) for v in fisher_domains.values()]
+def robust_domain_score(fisher_domains: Dict[str, float], lambda_disp: float = 0.25, tensor_name: str = "") -> float:
+    """Mean + lambda_disp * std across normalized domains (EB-FRCO dispersion penalty). Rejects NaN/Inf loudly."""
+    vals: List[float] = []
+    for dom, raw_v in fisher_domains.items():
+        v = float(raw_v)
+        if not math.isfinite(v) or v < 0.0:
+            raise ValueError(
+                f"INVALID FISHER SCORE on {tensor_name or '<tensor>'} domain '{dom}': {raw_v!r} "
+                "(refusing to coerce NaN/Inf/negative score to 0.0)"
+            )
+        vals.append(v)
     if not vals:
-        return 1.0
+        raise ValueError(f"EMPTY FISHER SCORES on {tensor_name or '<tensor>'}")
     mean = sum(vals) / len(vals)
     if len(vals) == 1:
         return mean
@@ -204,17 +261,30 @@ def solve_mckp_budget(
     filtered: List[Tuple[TensorItem, List[Tuple[TensorCand, float]]]] = []
     for it in items:
         floor_bpw = role_min_bpw.get(it.role, 0.0)
-        base_f = robust_domain_score(it.fisher_domains, lambda_disp) * eb_mults.get((it.role, it.band), 1.0)
+        base_f = robust_domain_score(it.fisher_domains, lambda_disp, it.name) * eb_mults.get((it.role, it.band), 1.0)
+        if not math.isfinite(base_f) or base_f < 0.0:
+            raise ValueError(f"INVALID EFFECTIVE FISHER WEIGHT on {it.name}: {base_f!r}")
         opts = []
         for c in it.cands:
-            if FMT_BPW.get(c.fmt, 0.0) + 1e-6 < floor_bpw:
+            if c.fmt not in FMT_BPW:
+                raise ValueError(f"UNKNOWN FORMAT '{c.fmt}' on {it.name}; supported: {sorted(FMT_BPW)}")
+            if not math.isfinite(c.err_rescued) or c.err_rescued < 0.0:
+                raise ValueError(
+                    f"INVALID err_rescued on {it.name} ({c.fmt}): {c.err_rescued!r} "
+                    "(refusing NaN/Inf/negative candidate error)"
+                )
+            if c.nbytes <= 0:
+                raise ValueError(f"INVALID nbytes on {it.name} ({c.fmt}): {c.nbytes}")
+            if FMT_BPW[c.fmt] + 1e-6 < floor_bpw:
                 continue
             dmg = base_f * c.err_rescued
             opts.append((c, dmg))
         if not opts:
-            # Fallback to highest-bpw candidate if floor exceeds all options
-            best_c = max(it.cands, key=lambda c: FMT_BPW.get(c.fmt, 0.0))
-            opts = [(best_c, base_f * best_c.err_rescued)]
+            avail = [(c.fmt, FMT_BPW.get(c.fmt, 0.0)) for c in it.cands]
+            raise ValueError(
+                f"INFEASIBLE ROLE FLOOR on {it.name} (role='{it.role}'): min_bpw={floor_bpw} exceeds all "
+                f"available candidates {avail} (refusing silent downgrade below floor!)"
+            )
         # Sort by nbytes ascending and keep Pareto-optimal frontier (strictly decreasing damage)
         opts.sort(key=lambda x: (x[0].nbytes, x[1]))
         pareto: List[Tuple[TensorCand, float]] = []
@@ -311,7 +381,7 @@ def run_self_test() -> int:
         for role, n_p, rescue in roles:
             # Total rescued Frobenius error scales with n_params * per-weight MSE * rescue
             cands = [
-                TensorCand("AIF175_V3", int(n_p * FMT_BPW["AIF175_V3"] / 8), n_p * 0.110 * rescue),
+                TensorCand("AIT2_U2",   int(n_p * FMT_BPW["AIT2_U2"]   / 8), n_p * 0.110 * rescue),
                 TensorCand("AIF25_V3",  int(n_p * FMT_BPW["AIF25_V3"]  / 8), n_p * 0.040 * rescue),
                 TensorCand("AIT3_U2",   int(n_p * FMT_BPW["AIT3_U2"]   / 8), n_p * 0.018 * rescue),
                 TensorCand("AIT4_U2",   int(n_p * FMT_BPW["AIT4_U2"]   / 8), n_p * 0.005 * rescue),
@@ -351,8 +421,121 @@ def run_self_test() -> int:
     assert ssm_min_bpw >= 3.0, f"ssm_out floor violated: {ssm_min_bpw}"
     print(f"  3. Rescued MCKP allocation: early attn_gate={early_gate_bpw:.2f} bpw < mid ffn_down={mid_ffn_bpw:.2f} bpw, "
           f"min ssm_out={ssm_min_bpw:.2f} bpw, avg={summary['avg_bpw']:.3f} bpw, pf_cost={summary['weighted_prefill_cost']:.3f}: PASS")
+    # 4. NaN/Inf rejection + tiny-layer floors (incl. ssm_beta_alpha!) + fail-fast on infeasible floor & missing K
+    try:
+        robust_domain_score({"code": float("nan"), "web": 1.0}, tensor_name="bad.nan")
+        raise AssertionError("Failed to reject NaN fisher score!")
+    except ValueError:
+        pass
+    tiny_roles_4 = (
+        "attn_k", "attn_v", "attn_rel",
+        "attn_k_conv_proj", "attn_v_conv_proj",
+        "ssm_alpha", "ssm_beta", "ssm_beta_alpha",
+    )
+    tiny_items = [
+        TensorItem(
+            name=f"blk.3.{r}.weight", role=r, layer=3, band="early", n_params=5120 * 1024,
+            fisher_domains={"code": 1.0, "web": 1.0},
+            cands=[
+                TensorCand("AIF25_V3", int(5120 * 1024 * FMT_BPW["AIF25_V3"] / 8), 5120 * 1024 * 0.04),
+                TensorCand("AIT3_U",   int(5120 * 1024 * FMT_BPW["AIT3_U"]   / 8), 5120 * 1024 * 0.018),
+                TensorCand("AIT4_U",   int(5120 * 1024 * FMT_BPW["AIT4_U"]   / 8), 5120 * 1024 * 0.005),
+                TensorCand("AIT5_U",   int(5120 * 1024 * FMT_BPW["AIT5_U"]   / 8), 5120 * 1024 * 0.0012),
+                TensorCand("Q8_0",     int(5120 * 1024 * FMT_BPW["Q8_0"]     / 8), 5120 * 1024 * 0.0001),
+            ],
+            probe_ratios={},
+        )
+        for r in (*tiny_roles_4, "attn_sink_proj", "ffn_gate_inp")
+    ]
+    default_floors = build_role_floors("")
+    t_rec, _ = solve_mckp_budget(tiny_items, {}, max_bytes=150_000_000, role_min_bpw=default_floors)
+    for r in tiny_roles_4:
+        assert FMT_BPW[t_rec[f"blk.3.{r}.weight"]] >= 4.0, f"Tiny-layer floor violated on {r}: {t_rec}"
+    assert FMT_BPW[t_rec["blk.3.attn_sink_proj.weight"]] >= 8.0, f"Sink floor violated: {t_rec}"
+    assert FMT_BPW[t_rec["blk.3.ffn_gate_inp.weight"]] >= 8.0, f"Router floor violated: {t_rec}"
+    # Verify 24-row tensor (24 % 16 != 0, like real Inkling attn_sink_proj) drops all 16-row slab formats!
+    cands_24 = filter_candidates_for_geometry(
+        "blk.0.attn_sink_proj.weight",
+        [TensorCand("AIT4_U", 28000, 1.0), TensorCand("AI65NL", 45000, 0.2), TensorCand("Q8_0", 58752, 0.01)],
+        n_params=24 * 2304, K_dim=2304, M_dim=24,
+    )
+    assert [c.fmt for c in cands_24] == ["Q8_0"], f"24-row tensor kept slab16 candidates: {cands_24}"
+    # Verify parse_role_floors rejects NaN, Inf, <=0, and empty role names
+    for bad_spec in ("attn_k:nan", "attn_k:inf", "attn_k:-1.0", "attn_k:0", ":4.0"):
+        try:
+            parse_role_floors(bad_spec)
+            raise AssertionError(f"parse_role_floors failed to reject {bad_spec!r}")
+        except ValueError:
+            pass
+    # Verify --min-bpw-role MERGES over DEFAULT_ROLE_FLOORS instead of wiping them out
+    merged_floors = build_role_floors("attn_qkv:4.0")
+    assert merged_floors["attn_qkv"] == 4.0 and merged_floors["ffn_gate_inp"] == 8.0 and merged_floors["attn_sink_proj"] == 8.0 and merged_floors["attn_k"] == 4.0
+    cleared_floors = build_role_floors("attn_qkv:4.0", use_defaults=False)
+    assert cleared_floors == {"attn_qkv": 4.0}
+    # Verify fail-fast when role floor exceeds all candidates
+    try:
+        solve_mckp_budget(
+            [TensorItem("blk.3.attn_k.weight", "attn_k", 3, "early", 5120 * 1024, {"code": 1.0},
+                        [TensorCand("AIT3_U", 2_000_000, 100.0)], {})],
+            {}, max_bytes=100_000_000, role_min_bpw=default_floors,
+        )
+        raise AssertionError("Failed to reject infeasible role floor!")
+    except ValueError as e:
+        assert "INFEASIBLE ROLE FLOOR" in str(e)
+    # Verify driver-unsupported formats (AIF175_V3, AI8H) are rejected & missing K for AIF25_V3 fails fast
+    assert "AIF175_V3" not in FMT_BPW and "AI8H" not in FMT_BPW
+    try:
+        resolve_candidate_for_k("blk.0.ffn_gate.weight", "AIF25_V3", 1000, 640 * 128, 0)
+        raise AssertionError("Failed to reject missing K on AIF25_V3!")
+    except ValueError as e:
+        assert "MISSING K DIMENSION" in str(e)
+    cfmt128, cnb128 = resolve_candidate_for_k("blk.0.ffn_gate.weight", "AIF25_V3", 1000, 640 * 128, 640)
+    assert cfmt128 == "AIF25_V3_128" and cnb128 == (128 // 16) * (640 // 128) * 672
+    print("  4. NaN rejection + ssm_beta_alpha floor + infeasible-floor/missing-K fail-fast + V3_CLI_FMT alignment: PASS")
+
     print("[ai_alloc_v2] ALL SELF-TESTS PASSED")
     return 0
+
+
+def filter_candidates_for_geometry(
+    name: str,
+    cands: List[TensorCand],
+    n_params: int,
+    K_dim: int,
+    M_dim: int = 0,
+) -> List[TensorCand]:
+    """Drop 16-row-slab formats when a tensor's row count M is not a multiple of 16 (e.g. 24-row attn_sink_proj)."""
+    rows = int(M_dim)
+    if rows <= 0 and K_dim > 0 and n_params > 0 and (n_params % K_dim == 0):
+        rows = n_params // K_dim
+    if rows > 0 and (rows % 16 != 0):
+        kept = [c for c in cands if c.fmt not in SLAB16_FMTS]
+        if not kept:
+            raise ValueError(
+                f"NO VALID CANDIDATES on {name} (rows={rows}, rows % 16 != 0): "
+                f"all candidates {[c.fmt for c in cands]} require 16-row slabs; supply Q8_0 or Q6_K."
+            )
+        return kept
+    return cands
+
+
+def resolve_candidate_for_k(name: str, raw_fmt: str, raw_nbytes: int, n_params: int, K_dim: int) -> Tuple[str, int]:
+    """Resolve AIF25_V3 -> AIF25_V3_128 when K % 256 != 0; fail fast if K is missing for AIF25_V3."""
+    cfmt = str(raw_fmt).strip().upper()
+    cnbytes = int(raw_nbytes)
+    if cfmt == "AIF25_V3":
+        if K_dim <= 0:
+            raise ValueError(
+                f"MISSING K DIMENSION on {name} with AIF25_V3 candidate: cannot verify K % 256 vs "
+                "AIF25_V3_128 (+2.4% byte adjustment); include integer 'K' in tensor stats JSON."
+            )
+        if (K_dim % 256 != 0) and (K_dim % 128 == 0):
+            cfmt = "AIF25_V3_128"
+            M_dim = n_params // K_dim
+            if M_dim * K_dim != n_params or M_dim % 16 != 0:
+                raise ValueError(f"Invalid geometry on {name} for AIF25_V3_128: n_params={n_params}, K={K_dim}")
+            cnbytes = (M_dim // 16) * (K_dim // 128) * 672
+    return cfmt, cnbytes
 
 
 def main() -> int:
@@ -361,7 +544,8 @@ def main() -> int:
     ap.add_argument("--stats-json", help="Input calibrated tensor stats JSON (must contain rescued errors + hygiene meta)")
     ap.add_argument("--max-bytes", type=int, help="Hard maximum payload bytes across allocatable tensors")
     ap.add_argument("--out-recipe", help="Output recipe JSON path for encode_v3_driver.py")
-    ap.add_argument("--min-bpw-role", default="ssm_out:3.0,attn_output:3.0", help="Comma-separated role:min_bpw floors")
+    ap.add_argument("--min-bpw-role", default="", help="Comma-separated role:min_bpw floors merged ON TOP of DEFAULT_ROLE_FLOORS")
+    ap.add_argument("--no-default-role-floors", action="store_true", help="Clear DEFAULT_ROLE_FLOORS before applying --min-bpw-role")
     ap.add_argument("--lambda-disp", type=float, default=0.25, help="Multi-domain dispersion penalty")
     ap.add_argument("--allow-short-ctx", action="store_true", help="Override seq_len >= 2048 check (diagnostic replay only)")
     args = ap.parse_args()
@@ -382,21 +566,23 @@ def main() -> int:
         role = t.get("role") or infer_role(name)
         layer = int(t.get("layer", infer_layer(name)))
         band = depth_band(layer, n_layers)
-        cands = [TensorCand(c["fmt"], int(c["nbytes"]), float(c["err_rescued"])) for c in t["candidates"]]
+        n_params = int(t["n_params"])
+        K_dim = int(t.get("K", 0))
+        M_dim = int(t.get("M", t.get("rows", 0)))
+        cands = []
+        for c in t["candidates"]:
+            cfmt, cnbytes = resolve_candidate_for_k(name, c["fmt"], int(c["nbytes"]), n_params, K_dim)
+            cands.append(TensorCand(cfmt, cnbytes, float(c["err_rescued"])))
+        cands = filter_candidates_for_geometry(name, cands, n_params, K_dim, M_dim)
         items.append(TensorItem(
             name=name, role=role, layer=layer, band=band,
-            n_params=int(t["n_params"]),
+            n_params=n_params,
             fisher_domains=t["fisher_domains"],
             cands=cands,
             probe_ratios=t.get("probe_ratios", {}),
         ))
 
-    role_floors: Dict[str, float] = {}
-    if args.min_bpw_role:
-        for tok in args.min_bpw_role.split(","):
-            if ":" in tok:
-                r, b = tok.split(":", 1)
-                role_floors[r.strip()] = float(b)
+    role_floors = build_role_floors(args.min_bpw_role, use_defaults=(not args.no_default_role_floors))
 
     eb = fit_depth_band_eb_multipliers(items)
     recipe, summary = solve_mckp_budget(items, eb, args.max_bytes, role_floors, args.lambda_disp)

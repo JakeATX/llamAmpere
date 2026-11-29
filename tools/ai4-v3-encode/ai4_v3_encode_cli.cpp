@@ -1,4 +1,5 @@
 #include "ai4_v3_encode.h"
+#include "ggml-ai4-decode.h"
 
 #include <algorithm>
 #include <cmath>
@@ -14,30 +15,38 @@ static void print_usage(const char * prog) {
            "  %s --in <f32_or_bf16.bin> --out <encoded.bin> --M <rows> --K <cols> --fmt <fmt>\n"
            "       [--in-dtype f32|bf16] [--hess <f64_KxK.bin>] [--hess-triu <f32_triu.bin>]\n"
            "       [--imatrix-diag <f32_or_f64_K.bin>] [--pis <f32_K.bin>]\n"
-           "       [--ldlq-mode auto|blk128|mm|sub16|sub32] [--mm-iters <n>] [--refine-passes <1|2>]\n"
+           "       [--ldlq-mode auto|blk128|blk8|auto_blk8|mm|sub16|sub32] [--mm-iters <n>] [--refine-passes <1|2>]\n"
            "       [--no-hess-scale] [--damp <float>] [--no-auto-damp] [--cos-guard <float>]\n"
            "       [--gdn-name <gguf_tensor_name>] [--cpu-only] [--no-verify] [--min-cos <float>]\n"
            "  %s --bench [--M <rows>] [--K <cols>] [--iters <n>]\n"
            "  %s --parity-check [--M <rows>] [--K <cols>]\n"
            "\n"
-           "Formats: aif25_v3, aif25_v3_128, ai65nl, q8_0, q6_k\n",
+           "Formats: ait2_u, ait3_u, ait4_u, ait5_u, ait2_u2, ait3_u2, ait4_u2,\n"
+           "         ait2_u2_512, ait3_u2_512, ait4_u2_512, aif25_v3, aif25_v3_128, ai65nl, q8_0, q6_k\n",
            prog, prog, prog);
 }
 
+static size_t get_file_size(const std::string & path) {
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    return f ? (size_t) f.tellg() : 0u;
+}
+
 static bool read_file_exact(const std::string & path, void * dst, size_t nbytes) {
-    std::ifstream f(path, std::ios::binary);
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
     if (!f) { fprintf(stderr, "ERROR: cannot open %s for reading\n", path.c_str()); return false; }
+    const std::streamoff fsz_off = f.tellg();
+    if (fsz_off < 0 || (size_t) fsz_off != nbytes) {
+        fprintf(stderr, "ERROR: size mismatch on %s (file=%lld B, expected=%zu B)\n",
+                path.c_str(), (long long) fsz_off, nbytes);
+        return false;
+    }
+    f.seekg(0, std::ios::beg);
     f.read(reinterpret_cast<char *>(dst), (std::streamsize) nbytes);
     if ((size_t) f.gcount() != nbytes) {
         fprintf(stderr, "ERROR: short read on %s (got %zu, expected %zu)\n", path.c_str(), (size_t) f.gcount(), nbytes);
         return false;
     }
     return true;
-}
-
-static size_t get_file_size(const std::string & path) {
-    std::ifstream f(path, std::ios::binary | std::ios::ate);
-    return f ? (size_t) f.tellg() : 0u;
 }
 
 static bool write_file_exact(const std::string & path, const void * src, size_t nbytes) {
@@ -48,12 +57,44 @@ static bool write_file_exact(const std::string & path, const void * src, size_t 
     return true;
 }
 
-static ai4_v3_ldlq_mode parse_ldlq_mode(const std::string & s) {
-    if (s == "blk128") return AI4_V3_LDLQ_BLK128;
-    if (s == "mm")     return AI4_V3_LDLQ_MM_VITERBI;
-    if (s == "sub16")  return AI4_V3_LDLQ_SUBBLK16;
-    if (s == "sub32")  return AI4_V3_LDLQ_SUBBLK32;
-    return AI4_V3_LDLQ_AUTO;
+static bool parse_ldlq_mode(const std::string & s, ai4_v3_ldlq_mode & out) {
+    if (s == "auto")      { out = AI4_V3_LDLQ_AUTO;       return true; }
+    if (s == "blk128")    { out = AI4_V3_LDLQ_BLK128;     return true; }
+    if (s == "blk8")      { out = AI4_V3_LDLQ_BLK8;       return true; }
+    if (s == "auto_blk8") { out = AI4_V3_LDLQ_AUTO_BLK8;  return true; }
+    if (s == "mm")        { out = AI4_V3_LDLQ_MM_VITERBI; return true; }
+    if (s == "sub16")     { out = AI4_V3_LDLQ_SUBBLK16;   return true; }
+    if (s == "sub32")     { out = AI4_V3_LDLQ_SUBBLK32;   return true; }
+    return false;
+}
+
+static double eval_hess_sqnr_db(
+        ggml_type t, const float * W, const uint8_t * buf,
+        int64_t M, int64_t K, const double * H_full) {
+    std::vector<float> deq((size_t) M * (size_t) K, 0.0f);
+    for (int64_t g = 0; g < M / 16; ++g) {
+        if (!ggml_ai4_dequantize_slab(t, buf, K, g, deq.data() + (size_t) g * 16u * (size_t) K)) {
+            return -1e9;
+        }
+    }
+    double sig = 0.0, err = 0.0;
+    std::vector<double> hw((size_t) K), he((size_t) K);
+    for (int64_t r = 0; r < M; ++r) {
+        const float * wr = W + (size_t) r * (size_t) K;
+        const float * dr = deq.data() + (size_t) r * (size_t) K;
+        for (int64_t i = 0; i < K; ++i) {
+            const double * Hi = H_full + (size_t) i * (size_t) K;
+            double sw = 0.0, se = 0.0;
+            for (int64_t j = 0; j < K; ++j) {
+                const double hij = Hi[j];
+                sw += hij * (double) wr[j];
+                se += hij * ((double) wr[j] - (double) dr[j]);
+            }
+            sig += (double) wr[i] * sw;
+            err += ((double) wr[i] - (double) dr[i]) * se;
+        }
+    }
+    return 10.0 * std::log10(sig / std::max(err, 1e-30));
 }
 
 int main(int argc, char ** argv) {
@@ -100,7 +141,11 @@ int main(int argc, char ** argv) {
             return 1;
         }
     }
-    opts.ldlq_mode = parse_ldlq_mode(mode_str);
+    if (!parse_ldlq_mode(mode_str, opts.ldlq_mode)) {
+        fprintf(stderr, "ERROR: unknown --ldlq-mode '%s' (expected auto|blk128|blk8|auto_blk8|mm|sub16|sub32)\n",
+                mode_str.c_str());
+        return 1;
+    }
 
     if (bench_mode) {
 #ifdef GGML_USE_CUDA
@@ -146,47 +191,123 @@ int main(int argc, char ** argv) {
                    det ? "EXACT" : "DIFF", ok ? "PASS" : "FAIL");
             if (!ok) ++failures;
         }
-        // Also verify Full-Hessian LDLQ GPU<->CPU parity & 2x GPU byte-determinism on AIT5_U and AI65NL!
+        // Comprehensive Full-Hessian LDLQ GPU<->CPU parity across multi-span U2 (K=1280), U2_512 (K=1024),
+        // plain _U, AI65NL, and AIF25_V3* in blk128, blk8 (k=2/3/4/5), AND production AUTO+MM polish!
         {
-            const int64_t r_rank = 24;
-            std::vector<double> H_full((size_t) K * (size_t) K, 0.0);
-            for (int64_t i = 0; i < K; ++i) H_full[(size_t) i * (size_t) K + (size_t) i] = 1.0;
-            for (int64_t k = 0; k < r_rank; ++k) {
-                std::vector<double> v((size_t) K);
-                for (int64_t i = 0; i < K; ++i) {
-                    const uint32_t h = (uint32_t) ((k * 1315423911u + i * 2654435761u) ^ 0x9E3779B9u);
-                    v[(size_t) i] = (((double) (h & 0xFFFFu) / 32768.0) - 1.0) * (k < 4 ? 12.0 : 3.0);
+            const int64_t M_p = std::max<int64_t>(16, std::min<int64_t>(M, 64));
+            struct parity_suite {
+                int64_t K_p;
+                int64_t span_off;
+                std::vector<ggml_type> types;
+            };
+            const std::vector<parity_suite> suites = {
+                { 1280, 640, { GGML_TYPE_AIT2_U2, GGML_TYPE_AIT3_U2, GGML_TYPE_AIT4_U2, GGML_TYPE_AIT3_U, GGML_TYPE_AIT5_U, GGML_TYPE_AI65NL, GGML_TYPE_AIF25_V3_128 } },
+                { 1024, 512, { GGML_TYPE_AIT2_U2_512, GGML_TYPE_AIT3_U2_512, GGML_TYPE_AIT4_U2_512, GGML_TYPE_AIF25_V3 } },
+            };
+            for (const auto & su : suites) {
+                const int64_t Kp = su.K_p;
+                std::vector<float> Wp((size_t) M_p * (size_t) Kp);
+                for (size_t i = 0; i < Wp.size(); ++i) {
+                    const uint32_t h = (uint32_t) (i * 2654435761u ^ 0xA5A55A5Au);
+                    Wp[i] = ((float) (h & 0xFFFFu) / 32768.0f - 1.0f) * 0.04f;
                 }
-                for (int64_t i = 0; i < K; ++i) {
-                    const double vi = v[(size_t) i];
-                    double * Hi = H_full.data() + (size_t) i * (size_t) K;
-                    for (int64_t j = 0; j < K; ++j) Hi[j] += vi * v[(size_t) j];
+                const int64_t r_rank = 16;
+                std::vector<double> H_full((size_t) Kp * (size_t) Kp, 0.0);
+                for (int64_t i = 0; i < Kp; ++i) H_full[(size_t) i * (size_t) Kp + (size_t) i] = 1.0;
+                for (int64_t k = 0; k < r_rank; ++k) {
+                    std::vector<double> v((size_t) Kp);
+                    for (int64_t i = 0; i < Kp; ++i) {
+                        const uint32_t h = (uint32_t) ((k * 1315423911u + i * 2654435761u) ^ 0x9E3779B9u);
+                        v[(size_t) i] = (((double) (h & 0xFFFFu) / 32768.0) - 1.0) * (k < 4 ? 10.0 : 2.5);
+                    }
+                    for (int64_t i = 0; i < Kp; ++i) {
+                        const double vi = v[(size_t) i];
+                        double * Hi = H_full.data() + (size_t) i * (size_t) Kp;
+                        for (int64_t j = 0; j < Kp; ++j) Hi[j] += vi * v[(size_t) j];
+                    }
                 }
-            }
-            for (ggml_type t : { GGML_TYPE_AIT5_U, GGML_TYPE_AI65NL }) {
-                const size_t nb = ai4_v3_tensor_nbytes(t, M, K);
-                if (nb == 0) continue;
-                ai4_v3_hess_plan plan;
-                if (!ai4_v3_build_hess_plan_fp64(H_full.data(), K, ai4_v3_rot_size(t, K), t, 0.05, nullptr, plan)) {
-                    ++failures; continue;
+                // Inject 50,000x single-channel outlier + cross-span coupling so blk8 AND U2 cross-span are exercised!
+                const int64_t c0 = 173;
+                const int64_t c1 = c0 + su.span_off;
+                H_full[(size_t) c0 * (size_t) Kp + (size_t) c0] += 50000.0;
+                H_full[(size_t) c0 * (size_t) Kp + (size_t) c1] += 200.0;
+                H_full[(size_t) c1 * (size_t) Kp + (size_t) c0] += 200.0;
+                H_full[(size_t) c1 * (size_t) Kp + (size_t) c1] += 10.0;
+
+                for (ggml_type t : su.types) {
+                    const size_t nb = ai4_v3_tensor_nbytes(t, M_p, Kp);
+                    if (nb == 0) {
+                        fprintf(stderr, "ERROR: parity format %s invalid at M=%lld K=%lld\n",
+                                ggml_type_name(t), (long long) M_p, (long long) Kp);
+                        ++failures;
+                        continue;
+                    }
+                    ai4_v3_hess_plan plan, plan_gpu;
+                    if (!ai4_v3_build_hess_plan_fp64(H_full.data(), Kp, ai4_v3_rot_size(t, Kp), t, 0.05, nullptr, plan) ||
+                        !ai4_v3_build_hess_plan_gpu_fp64(H_full.data(), Kp, ai4_v3_rot_size(t, Kp), t, 0.05, nullptr, plan_gpu)) {
+                        ++failures; continue;
+                    }
+                    // Verify GPU FP64 plan builder matches CPU FP64 plan builder on U_rot and G_sub8!
+                    float max_u_diff = 0.0f, max_g8_diff = 0.0f;
+                    if (plan.U_rot.size() == plan_gpu.U_rot.size()) {
+                        for (size_t ui = 0; ui < plan.U_rot.size(); ++ui)
+                            max_u_diff = std::max(max_u_diff, std::abs(plan.U_rot[ui] - plan_gpu.U_rot[ui]));
+                    } else { max_u_diff = 1e9f; }
+                    if (plan.G_sub8.size() == plan_gpu.G_sub8.size()) {
+                        for (size_t gi = 0; gi < plan.G_sub8.size(); ++gi)
+                            max_g8_diff = std::max(max_g8_diff, std::abs(plan.G_sub8[gi] - plan_gpu.G_sub8[gi]));
+                    } else { max_g8_diff = 1e9f; }
+                    if (max_u_diff > 1e-3f || max_g8_diff > 1e-3f) {
+                        fprintf(stderr, "FAIL: GPU vs CPU plan mismatch on %s K=%lld (max_U=%.3e max_Gsub8=%.3e)\n",
+                                ggml_type_name(t), (long long) Kp, max_u_diff, max_g8_diff);
+                        ++failures;
+                    }
+                    struct mode_cfg { const char * tag; ai4_v3_ldlq_mode md; int mm; };
+                    std::vector<mode_cfg> cfgs;
+                    if (ai4_v3_is_aitk_type(t)) {
+                        cfgs = {
+                            { "blk128",    AI4_V3_LDLQ_BLK128,    0 },
+                            { "blk8",      AI4_V3_LDLQ_BLK8,      0 },
+                            { "auto_blk8", AI4_V3_LDLQ_AUTO_BLK8, 2 },
+                            { "auto+mm",   AI4_V3_LDLQ_AUTO,      2 },
+                        };
+                    } else {
+                        cfgs = { { "auto+mm", AI4_V3_LDLQ_AUTO, 2 } };
+                    }
+                    double hdb_blk128_g = -1e9;
+                    for (const auto & mc : cfgs) {
+                        ai4_v3_encode_opts o;
+                        o.ldlq_mode = mc.md; o.mm_iters = mc.mm; o.refine_passes = 2; o.hess_scale = true;
+                        std::vector<uint8_t> c_buf(nb), g_buf(nb), g_buf2(nb);
+                        float ms = 0.0f, ms2 = 0.0f;
+                        if (!ai4_v3_cpu_encode_tensor_ex(t, Wp.data(), M_p, Kp, &plan, nullptr, o, c_buf.data(), nb) ||
+                            ai4_v3_cuda_encode_tensor_ex(t, Wp.data(), M_p, Kp, &plan_gpu, nullptr, o, g_buf.data(), nb, &ms) != 0 ||
+                            ai4_v3_cuda_encode_tensor_ex(t, Wp.data(), M_p, Kp, &plan_gpu, nullptr, o, g_buf2.data(), nb, &ms2) != 0) {
+                            ++failures; continue;
+                        }
+                        const bool det = (memcmp(g_buf.data(), g_buf2.data(), nb) == 0);
+                        size_t byte_diffs = 0;
+                        for (size_t bi = 0; bi < nb; ++bi) if (c_buf[bi] != g_buf[bi]) ++byte_diffs;
+                        const double min_c_floor = (t == GGML_TYPE_AIT2_U2 || t == GGML_TYPE_AIT2_U2_512 || t == GGML_TYPE_AIT2_U) ? 0.90 : 0.93;
+                        const auto st_c = ai4_v3_verify_dequant_cpu(t, Wp.data(), c_buf.data(), nb, M_p, Kp, min_c_floor, true);
+                        const auto st_g = ai4_v3_verify_dequant_cpu(t, Wp.data(), g_buf.data(), nb, M_p, Kp, min_c_floor, true);
+                        const double h_c = eval_hess_sqnr_db(t, Wp.data(), c_buf.data(), M_p, Kp, H_full.data());
+                        const double h_g = eval_hess_sqnr_db(t, Wp.data(), g_buf.data(), M_p, Kp, H_full.data());
+                        if (mc.md == AI4_V3_LDLQ_BLK128) hdb_blk128_g = h_g;
+                        const bool ok = det && st_c.ok && st_g.ok
+                                        && std::abs(st_c.sqnr_db - st_g.sqnr_db) < 0.25
+                                        && std::abs(h_c - h_g) < 0.25;
+                        char gain_str[48] = "";
+                        if ((mc.md == AI4_V3_LDLQ_BLK8 || mc.md == AI4_V3_LDLQ_AUTO_BLK8) && hdb_blk128_g > -1e8) {
+                            snprintf(gain_str, sizeof(gain_str), " (vs_blk128=%+.2f dB)", h_g - hdb_blk128_g);
+                        }
+                        printf("PARITY %-12s K=%-4lld %-9s | H_SQNR: CPU=%.2f GPU=%.2f dB%s | unwt: CPU=%.2f GPU=%.2f dB (cos=%.5f) | diffs=%zu/%zu | det2x=%s | %.2f ms | %s\n",
+                               ggml_type_name(t), (long long) Kp, mc.tag, h_c, h_g, gain_str,
+                               st_c.sqnr_db, st_g.sqnr_db, st_g.min_cos, byte_diffs, nb,
+                               det ? "EXACT" : "DIFF", ms, ok ? "PASS" : "FAIL");
+                        if (!ok) ++failures;
+                    }
                 }
-                ai4_v3_encode_opts o;
-                o.ldlq_mode = AI4_V3_LDLQ_AUTO; o.mm_iters = 2; o.refine_passes = 2; o.hess_scale = true;
-                std::vector<uint8_t> c_buf(nb), g_buf(nb), g_buf2(nb);
-                float ms = 0.0f, ms2 = 0.0f;
-                if (!ai4_v3_cpu_encode_tensor_ex(t, W.data(), M, K, &plan, nullptr, o, c_buf.data(), nb) ||
-                    ai4_v3_cuda_encode_tensor_ex(t, W.data(), M, K, &plan, nullptr, o, g_buf.data(), nb, &ms) != 0 ||
-                    ai4_v3_cuda_encode_tensor_ex(t, W.data(), M, K, &plan, nullptr, o, g_buf2.data(), nb, &ms2) != 0) {
-                    ++failures; continue;
-                }
-                const bool det = (memcmp(g_buf.data(), g_buf2.data(), nb) == 0);
-                const auto st_c = ai4_v3_verify_dequant_cpu(t, W.data(), c_buf.data(), nb, M, K, 0.93, true);
-                const auto st_g = ai4_v3_verify_dequant_cpu(t, W.data(), g_buf.data(), nb, M, K, 0.93, true);
-                const bool ok = det && st_c.ok && st_g.ok && std::abs(st_c.sqnr_db - st_g.sqnr_db) < 0.25;
-                printf("PARITY %-12s (fullH)| CPU=%.2f dB (cos=%.5f) | GPU=%.2f dB (cos=%.5f, %.2f ms) | det2x=%s | %s\n",
-                       ggml_type_name(t), st_c.sqnr_db, st_c.min_cos, st_g.sqnr_db, st_g.min_cos, ms,
-                       det ? "EXACT" : "DIFF", ok ? "PASS" : "FAIL");
-                if (!ok) ++failures;
             }
         }
         // Also verify Hessian-LDLQ GPU<->CPU parity on AIF25_V3 with realistic aperiodic outliers!
@@ -340,6 +461,8 @@ int main(int argc, char ** argv) {
     const int rb = ai4_v3_rot_size(type, K);
     float gpu_ms = 0.0f;
     double used_damp = -1.0;
+    bool did_encode = false;
+    std::string resolved_mode = mode_str;
     ai4_v3_verify_stats st;
 
     for (size_t attempt = 0; attempt < damp_ladder.size(); ++attempt) {
@@ -366,6 +489,32 @@ int main(int argc, char ** argv) {
                 continue;
             }
             plan_ptr = &plan;
+            if (ai4_v3_is_aitk_type(type)) {
+                const bool use_b8 = ai4_v3_plan_prefers_aitk_blk8(plan_ptr, opts);
+                if (opts.ldlq_mode == AI4_V3_LDLQ_AUTO_BLK8) {
+                    resolved_mode = use_b8 ? "auto_blk8->blk8" : (opts.mm_iters > 0 ? "auto_blk8->mm" : "auto_blk8->blk128");
+                } else if (opts.ldlq_mode == AI4_V3_LDLQ_SUBBLK16 || opts.ldlq_mode == AI4_V3_LDLQ_SUBBLK32) {
+                    resolved_mode = "blk128";
+                } else {
+                    resolved_mode = mode_str;
+                }
+                if (attempt == 0 && use_b8) {
+                    float max_g8 = 0.0f;
+                    for (float g : plan.intra_gain_blk8_db) max_g8 = std::max(max_g8, g);
+                    fprintf(stderr, "[ai4-v3-encode] AITk intra-128 blk8 LDLQ engaged (%s, H_diag max/med=%.1fx, max_g8=%.2f dB)\n",
+                            resolved_mode.c_str(), plan.h_diag_max_over_med, max_g8);
+                }
+            } else {
+                if (opts.ldlq_mode == AI4_V3_LDLQ_BLK8) {
+                    resolved_mode = "blk128";
+                } else if (opts.ldlq_mode == AI4_V3_LDLQ_AUTO_BLK8) {
+                    resolved_mode = "auto";
+                } else {
+                    resolved_mode = mode_str;
+                }
+            }
+        } else {
+            resolved_mode = "unwt";
         }
 
         gpu_ms = 0.0f;
@@ -387,6 +536,7 @@ int main(int argc, char ** argv) {
             }
         }
 
+        did_encode = true;
         used_damp = cur_damp;
         if (!opts.verify_cpu) { st.ok = true; break; }
 
@@ -402,10 +552,15 @@ int main(int argc, char ** argv) {
         }
     }
 
+    if (!did_encode) {
+        fprintf(stderr, "ERROR: all encode attempts failed (Hessian plan failed for every damping step); refusing to write zero weights\n");
+        return 3;
+    }
+
     if (opts.verify_cpu) {
         const char * htag = (used_damp < 0.0) ? "unwt" : (has_full_h ? "fullH" : "diagH");
         printf("[ai4-v3-encode] %s %lldx%lld (%s d=%.3f m=%s) -> %zu B (%.2f ms) | SQNR=%.2f dB | rel_rmse=%.4f | min_cos=%.5f | NaNs=%lld | %s\n",
-               ggml_type_name(type), (long long) M, (long long) K, htag, std::max(0.0, used_damp), mode_str.c_str(),
+               ggml_type_name(type), (long long) M, (long long) K, htag, std::max(0.0, used_damp), resolved_mode.c_str(),
                out_bytes, gpu_ms, st.sqnr_db, st.rel_rmse, st.min_cos, (long long) st.nan_count, st.ok ? "PASS" : "FAIL");
         if (!st.ok) {
             fprintf(stderr, "ERROR: CPU roundtrip verification FAILED (min_cos=%.5f < %.3f or NaNs=%lld)\n",
