@@ -174,6 +174,12 @@ inline bool llama_draft_compact_build(
     if (bits == 0) {
         // plain row-addressable head: rows are the head rows
         const size_t in_row = ggml_row_size(src.type, K);
+        if (src.type == qtype) {
+            for (int64_t pos = 0; pos < n_sel; ++pos) {
+                memcpy((uint8_t *) dst + (size_t) pos * out_row, src.data + (size_t) ids[pos] * in_row, out_row);
+            }
+            return true;
+        }
         std::atomic<int64_t> next{0};
         auto worker = [&]() {
             std::vector<float> row(K);
