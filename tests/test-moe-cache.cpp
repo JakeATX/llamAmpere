@@ -6465,7 +6465,7 @@ static bool run_device_aif25_v3_flashnext(ggml_backend_t gpu, ggml_backend_t cpu
     constexpr int64_t fn_m_ug  = 640;
     constexpr int64_t fn_k_dn  = 640;
     constexpr int64_t fn_m_dn  = 2560;
-    constexpr int64_t fn_exp   = 64; // >= moe_cache_pool_slots_min
+    constexpr int64_t fn_exp   = 96; // 64+ hot bundles fit in 128 MiB whole-only plan while 84..95 remain cold misses
     constexpr int64_t fn_used  = 8;
     const float nan_v = std::numeric_limits<float>::quiet_NaN();
 
@@ -6517,12 +6517,12 @@ static bool run_device_aif25_v3_flashnext(ggml_backend_t gpu, ggml_backend_t cpu
 
     // 1. Device-table compute at Flash-Next dims in this process's fused mode (hitg OR legacy_fused),
     //    with NaN-prefilled outputs, >8 identical routes on expert 0, skipped -1, and OOB >= n_exp IDs.
-    for (int tokens : {1, 5, 10}) {
+    for (int tokens : {1, 5, 8}) {
         char label[64];
         snprintf(label, sizeof(label), "%s-T%d-%s", hitg_mode ? "hitg" : "legacy", tokens,
-                tokens == 1 ? "dp4a" : (tokens >= 10 ? "80r-imma" : "imma"));
-        configure_cache(nullptr, "64");
-        set_env("GGML_CUDA_MOE_CACHE_BUDGET_MB", "96"); // 2 distinct pools * 64 min slots (~65 MiB) + scratch
+                tokens == 1 ? "dp4a" : (tokens >= 8 ? "64r-imma" : "imma"));
+        configure_cache(nullptr, "8");
+        set_env("GGML_CUDA_MOE_CACHE_BUDGET_MB", "128"); // >= 64 whole bundles (101.6 MB), <= 82 bundles (84..95 cold)
         set_env("GGML_MOE_CACHE_AI", "1");
         set_env("GGML_MOE_CACHE_AIF25", "1");
         set_env("GGML_MOE_CACHE_DEVICE", "1");
@@ -6548,18 +6548,18 @@ static bool run_device_aif25_v3_flashnext(ggml_backend_t gpu, ggml_backend_t cpu
         std::vector<int32_t> h_ids((size_t) fn_used * (size_t) tokens);
         for (int t = 0; t < tokens; ++t) {
             for (int u = 0; u < fn_used; ++u) {
-                if (u == 0) {
-                    h_ids[(size_t) t * fn_used + u] = 0; // hot expert 0 (>8 routes at T=10)
-                } else if (tokens == 10 && t == 9 && u == fn_used - 1) {
+                if (u == 0 || (tokens == 8 && t < 2 && u == 1)) {
+                    h_ids[(size_t) t * fn_used + u] = 0; // hot expert 0 (10 identical routes > 8 at T=8)
+                } else if (tokens == 8 && t == 7 && u == fn_used - 1) {
                     h_ids[(size_t) t * fn_used + u] = -1; // negative skipped route
-                } else if (tokens == 10 && t == 8 && u == fn_used - 1) {
+                } else if (tokens == 8 && t == 6 && u == fn_used - 1) {
                     h_ids[(size_t) t * fn_used + u] = (int32_t) fn_exp; // OOB == n_exp
                 } else if (tokens == 1 && u == fn_used - 1) {
                     h_ids[(size_t) t * fn_used + u] = -1; // negative skipped route at T=1 dp4a
                 } else if (tokens == 1 && u == fn_used - 2) {
                     h_ids[(size_t) t * fn_used + u] = (int32_t) (fn_exp + 3); // OOB > n_exp at T=1 dp4a
                 } else {
-                    h_ids[(size_t) t * fn_used + u] = (u < 4) ? (1 + ((t + u * 3) % 15)) : (40 + ((t + u * 5) % 24));
+                    h_ids[(size_t) t * fn_used + u] = (u < 4) ? (1 + ((t + u * 3) % 15)) : (84 + ((t + u * 5) % 12));
                 }
             }
         }
@@ -6596,7 +6596,7 @@ static bool run_device_aif25_v3_flashnext(ggml_backend_t gpu, ggml_backend_t cpu
             { w_down->name, w_down->data, w_down->nb[2], fn_k_dn, fn_m_dn, fn_exp, (int32_t) GGML_TYPE_AIF25_V3_128 },
         };
         std::vector<uint64_t> usage(fn_exp, 0);
-        for (int e = 0; e < 16; ++e) { usage[e] = 100; }
+        for (int e = 0; e < 64; ++e) { usage[e] = 100; }
         const uint64_t * counts[3] = { usage.data(), usage.data(), usage.data() };
         const bool prepared = session && api.warm(session, descs, counts, 3) > 0 &&
                 api.device_prepare(session, descs, 3) == 1;
@@ -6637,11 +6637,12 @@ static bool run_device_aif25_v3_flashnext(ggml_backend_t gpu, ggml_backend_t cpu
     // 2. Regression test for M1 (q8_cache key separation): same input tensor feeding unfused 155 (256-WHT)
     //    AND 156 (128-WHT) in ONE graph with GGML_MOE_Q8_SHARE=1 must NOT collide on cached activations.
     {
-        configure_cache(nullptr, "64");
+        configure_cache(nullptr, "8");
         set_env("GGML_CUDA_MOE_CACHE_BUDGET_MB", "64");
         set_env("GGML_MOE_CACHE_AI", "1");
         set_env("GGML_MOE_CACHE_AIF25", "1");
         set_env("GGML_MOE_CACHE_DEVICE", "1");
+        set_env("GGML_MOE_CACHE_DEVICE_STATS", "1");
         set_env("GGML_MOE_CACHE_DEVICE_FUSED", "0");
         set_env("GGML_MOE_HIT_FUSED", "0");
         set_env("GGML_MOE_Q8_SHARE", "1");
@@ -6675,25 +6676,26 @@ static bool run_device_aif25_v3_flashnext(ggml_backend_t gpu, ggml_backend_t cpu
             ggml_backend_tensor_set(ids[b], hids.data(), 0, hids.size() * sizeof(int32_t));
         }
 
-        // Build ONE graph with BOTH 155 and 156 consuming the exact same activation tensor a[b]
+        // Build ONE graph with BOTH 155 and 156 consuming the exact same activation tensor a[b];
+        // allocate ctx tensors directly (matching make_graph) so o155 and o156 have distinct non-aliased buffers.
         auto make_pair_graph = [&](ggml_backend_t be, ggml_tensor * ta, ggml_tensor * tids,
-                                   ggml_context *& gctx, ggml_cgraph *& gf, ggml_gallocr_t & al,
+                                   ggml_context *& gctx, ggml_cgraph *& gf, ggml_backend_buffer_t & gbuf,
                                    ggml_tensor *& o155, ggml_tensor *& o156) -> bool {
             gctx = ggml_init({ 32 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true });
-            gf = ggml_new_graph(gctx);
             o155 = ggml_mul_mat_id(gctx, w155, ta, tids);
             o156 = ggml_mul_mat_id(gctx, w156, ta, tids);
+            gf = ggml_new_graph(gctx);
             ggml_build_forward_expand(gf, o155);
             ggml_build_forward_expand(gf, o156);
-            al = ggml_gallocr_new(ggml_backend_get_default_buffer_type(be));
-            return ggml_gallocr_alloc_graph(al, gf);
+            gbuf = ggml_backend_alloc_ctx_tensors(gctx, be);
+            return gbuf != nullptr;
         };
         ggml_context * gctx_c = nullptr, * gctx_g = nullptr;
         ggml_cgraph  * gf_c = nullptr,   * gf_g = nullptr;
-        ggml_gallocr_t al_c = nullptr,     al_g = nullptr;
+        ggml_backend_buffer_t gbuf_c = nullptr, gbuf_g = nullptr;
         ggml_tensor * c155 = nullptr, * c156 = nullptr, * g155 = nullptr, * g156 = nullptr;
-        bool ok = make_pair_graph(cpu, a[0], ids[0], gctx_c, gf_c, al_c, c155, c156) &&
-                  make_pair_graph(gpu, a[1], ids[1], gctx_g, gf_g, al_g, g155, g156);
+        bool ok = make_pair_graph(cpu, a[0], ids[0], gctx_c, gf_c, gbuf_c, c155, c156) &&
+                  make_pair_graph(gpu, a[1], ids[1], gctx_g, gf_g, gbuf_g, g155, g156);
         ok &= ggml_backend_graph_compute(cpu, gf_c) == GGML_STATUS_SUCCESS;
 
         std::vector<float> e155(ggml_nelements(c155)), e156(ggml_nelements(c156));
@@ -6709,8 +6711,7 @@ static bool run_device_aif25_v3_flashnext(ggml_backend_t gpu, ggml_backend_t cpu
             { w155->name, w155->data, w155->nb[2], qk, qm, qexp, (int32_t) GGML_TYPE_AIF25_V3     },
             { w156->name, w156->data, w156->nb[2], qk, qm, qexp, (int32_t) GGML_TYPE_AIF25_V3_128 },
         };
-        std::vector<uint64_t> usage(qexp, 0);
-        for (int e = 0; e < 16; ++e) { usage[e] = 100; }
+        std::vector<uint64_t> usage(qexp, 100);
         const uint64_t * counts[2] = { usage.data(), usage.data() };
         const bool prepared = session && api.warm(session, descs, counts, 2) > 0 &&
                 api.device_prepare(session, descs, 2) == 1;
@@ -6725,10 +6726,15 @@ static bool run_device_aif25_v3_flashnext(ggml_backend_t gpu, ggml_backend_t cpu
             ok &= compare_output_strict(e156, r156, qm, qused * qtok, 5e-4, 2e-2, "q8share-156");
         }
         if (session) { api.session_destroy(session); }
+        const std::string qlog = capture.get();
+        ok &= max_field_value(qlog, "dispatches=") == 2;
+        if (!ok) {
+            fprintf(stderr, "cache-aif25v3-flashnext q8_cache non-collision log:\n%s", qlog.c_str());
+        }
         printf("cache-aif25v3-flashnext q8_cache non-collision (155 256-WHT + 156 128-WHT): %s\n", ok ? "OK" : "FAIL");
         all_ok &= ok;
 
-        ggml_gallocr_free(al_c); ggml_gallocr_free(al_g);
+        ggml_backend_buffer_free(gbuf_c); ggml_backend_buffer_free(gbuf_g);
         ggml_free(gctx_c); ggml_free(gctx_g);
         for (int b = 0; b < 2; ++b) { ggml_backend_buffer_free(ibuf[b]); ggml_free(ictx[b]); }
         ggml_backend_buffer_free(qwbuf); ggml_free(qwctx);
@@ -6741,7 +6747,7 @@ static bool run_device_aif25_v3_flashnext(ggml_backend_t gpu, ggml_backend_t cpu
         { w_down, false, "host-slot-T2-156-unmapped" },
     };
     for (const auto & hc : hcases) {
-        configure_cache(nullptr, "64");
+        configure_cache(nullptr, "8");
         set_env("GGML_CUDA_MOE_CACHE_BUDGET_MB", "64"); // 64 min slots (~33 MiB) + scratch
         set_env("GGML_MOE_CACHE_AI", "1");
         set_env("GGML_MOE_CACHE_AIF25", "1");
