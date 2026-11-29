@@ -321,12 +321,18 @@ extern "C" {
         GGML_TYPE_AIT2_U2_512 = 128,
         GGML_TYPE_AIT3_U2_512 = 129,
         GGML_TYPE_AIT4_U2_512 = 130, // the 4-bit sibling: 258 bytes per row and block, 4.03125 bpw
+        // AI6.5NL (Base-45 sign-magnitude paired non-linear INT8, SPAN=128): 16 rows x 128 K units = [fp16 d[16]][words[2][13][16]],
+        // 1,696 bytes per unit (106 bytes/row equiv, 6.625 bpw), universal K % 128 == 0, H256 rotation when K % 256 == 0 else H128.
+        GGML_TYPE_AI65NL = 131,
         GGML_TYPE_PQ2_0   = 142, // Prism group-128 ternary weights
         GGML_TYPE_PTQ1_0  = 143, // Prism packed group-128 ternary weights
         // FP8 E4M3 weights/KV (upstream ggml 68d20b884 uses 43, which is our TURBO2_0 - local ID 60 here;
         // upstream F8_E4M3 GGUFs are refused at load, see llama-model-loader.cpp)
         GGML_TYPE_F8_E4M3 = 60,
-        GGML_TYPE_COUNT   = 144,
+        // AIF25_V3 (IH3-4b, zero-SMEM zero-table packed 4-way SIMD Irwin-Hall 2.5-bit):
+        GGML_TYPE_AIF25_V3     = 155, // SPAN=256 (H256), 1,312 B per 16x256 slab (82 B/row, 2.5625 bpw), K % 256 == 0
+        GGML_TYPE_AIF25_V3_128 = 156, // SPAN=128 (H128),   672 B per 16x128 slab (42 B/row, 2.6250 bpw), K % 128 == 0
+        GGML_TYPE_COUNT        = 157,
     };
 
     // [TAG_GGML_PREC]
@@ -386,7 +392,8 @@ extern "C" {
         GGML_FTYPE_MOSTLY_Q8_CR   = 29, // except 1d tensors
         GGML_FTYPE_MOSTLY_Q5_CR   = 30, // except 1d tensors
         GGML_FTYPE_MOSTLY_Q6_CR   = 31, // except 1d tensors
-        GGML_FTYPE_MOSTLY_F8_E4M3 = 32, // except 1d tensors (upstream uses 29 = our Q8_CR)
+        GGML_FTYPE_MOSTLY_F8_E4M3  = 32, // except 1d tensors (upstream uses 29 = our Q8_CR)
+        GGML_FTYPE_MOSTLY_AIF25_V3 = 59, // 2.5-bit zero-SMEM Irwin-Hall slabs (SPAN=256/128), except 1d/embd tensors
     };
 
     // available tensor operations:
@@ -492,6 +499,8 @@ extern "C" {
         GGML_OP_LSA_COMP_MERGE,
         GGML_OP_LSA_UNIT_LSE,
         GGML_OP_LSA_PREFETCH,
+        GGML_OP_DEPTH_MIX,
+        GGML_OP_LOOP_GATE,
 
         GGML_OP_UNARY,
 
@@ -507,6 +516,8 @@ extern "C" {
         GGML_OP_OPT_STEP_SGD,
 
         GGML_OP_GLU,
+
+        GGML_OP_MOE_OG_SLOTS, // fork (ONEGRAPH): GPU-anchored MoE cache lookup, ggml-moe-onegraph.h
 
         GGML_OP_COUNT,
     };
@@ -2467,6 +2478,30 @@ extern "C" {
             int                   F,
             float                 tau);
 
+    // fork (INKFLAGS, Inkling 2 attention over depth, LLAMA_INKLING2_MIX_FUSED): states = the rows of stack (F32 [n, k, T],
+    // already normed, newest first; NULL when k = 0) then rms_norm(cur) (cur F32 [n, T], eps, no weight);
+    // p[j, q, t] = softmax_j(scale * dot(states[:, j, t], query[:, q])), query F32 [n, nq];
+    // result F32 [n, nq, T] = sum_j p[j, q, t] * states[:, j, t]
+    GGML_API struct ggml_tensor * ggml_depth_mix(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * stack,
+            struct ggml_tensor  * cur,
+            struct ggml_tensor  * query,
+            float                 eps,
+            float                 scale);
+
+    // fork (INKFLAGS, Inkling 2 loop gate, LLAMA_INKLING2_GATE_FUSED): x, m F32 [n, T] (rows may be strided);
+    // down [2n, R], gain and forget [R, n], F32/F16/BF16. g = down . concat(rms_norm(x), rms_norm(m)) (eps, no weight);
+    // result F32 [n, T] = x - tanh(forget . g)*x + tanh(gain . g)*m
+    GGML_API struct ggml_tensor * ggml_loop_gate(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * m,
+            struct ggml_tensor  * down,
+            struct ggml_tensor  * gain,
+            struct ggml_tensor  * forget,
+            float                 eps);
+
     // LLAMA_LSA_J3 (opt-in): side-stream prefetch into the record-page slots of a later LSA layer's resident SJ-KVaRN
     // body. desc: that layer's SJ-KVaRN descriptor (I32); body: its body tensor; units: F32 [n_units, rows] 0/1
     // prediction over unit-cell groups of the cell axis (1 = predicted read), or NULL. flags: GGML_LSA_PREFETCH_*.
@@ -2486,6 +2521,22 @@ extern "C" {
             int                   unit,
             int                   flags,
             int                   src);
+
+    // fork (ONEGRAPH, ggml-moe-onegraph.h): slots of the experts ids [n_ids] (I32) in the device slot map row `row`
+    // of map (I32 [n_expert, n_rows]); misses are slots >= n_slots. Publishes the ids to the host ring (pinned, mapped
+    // memory the GPU can address) and waits on ctrl (device, GGML_MOE_OG_CTRL_BYTES) for the host to fill the misses.
+    // Result: I32 [n_ids]. CUDA only.
+    GGML_API struct ggml_tensor * ggml_moe_og_slots(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * ids,
+            struct ggml_tensor  * map,
+            struct ggml_tensor  * ctrl,
+            void                * ring,
+            int                   row,
+            int                   layer,
+            int                   n_slots,
+            int                   n_used,
+            int                   timeout_ms);
 
     GGML_API struct ggml_tensor * ggml_arange(
             struct ggml_context * ctx,
@@ -2593,6 +2644,11 @@ extern "C" {
     // Logging-only 16/128-cell predicted picks in an otherwise unused source; never consumed by attention.
     // Diagnostic picks [n_units, n_query_rows, 3 look-ahead horizons, 2 budgets (1.0x, 1.5x)].
     GGML_API void ggml_flash_attn_ext_set_lsa_spec_recall(struct ggml_tensor * a, struct ggml_tensor * sel);
+    // fork (multi-user row groups, a hint only): bit r of groups set = query row r starts a new sequence (row 0 always
+    // set when the hint is present; n_q <= 32; op_params[12], free on FA nodes). Backends may split the rows at these boundaries; the
+    // result does not depend on the hint. 0 = no hint.
+    GGML_API void     ggml_flash_attn_ext_set_row_groups(struct ggml_tensor * a, uint32_t groups);
+    GGML_API uint32_t ggml_flash_attn_ext_get_row_groups(const struct ggml_tensor * a);
     GGML_API struct ggml_tensor * ggml_flash_attn_ext_get_lsa_spec_recall(const struct ggml_tensor * a);
     // fork (LSA compensation as virtual keys, opt-in, SJ-KVaRN decode): replaces set_lsa_blocks + set_lse +
     // ggml_lsa_comp_merge with one FA call. ndsel is F32 [nbs, n_q] contiguous: entry (b, t) < 0.5 = block b picked

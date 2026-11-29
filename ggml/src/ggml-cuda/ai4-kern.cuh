@@ -97,6 +97,9 @@ struct idmap {
     // fork AIPTAB lean: grouped slab-per-warp launches with exactly one route per expert decode AIT2_U2 with the
     // full-sum level rule (one IMAD + one DP4A per weight, no level packing, no IMMA); GGML_MOE_BANK_LEAN=1
     bool lean = false;
+    // fork INKPF3: GEMM-ID token tiles narrower than BN skip the MMA groups of 32 columns that hold no token (those
+    // columns are never stored, so the stored outputs are bit-identical). GGML_CUDA_AI4_TAIL_SKIP=0 = off.
+    bool tail_skip = false;
 };
 
 // fork AIPFIX D6: arrivals per (route column, 16-row slice) when both projections of a route are stored by the same
@@ -643,6 +646,11 @@ static __global__ void __launch_bounds__(M_SLABS*N_WARPS*32, MINB) gemm(
 
 #pragma unroll
             for (int nb = 0; nb < NTI; nb += NTB) {
+                if constexpr (ID) {
+                    if (idm.tail_skip && (nw*NTI + nb)*8 >= N) {
+                        continue;   // warp-uniform (block-uniform at N_WARPS=1): this tile has no token in columns [(nw*NTI + nb)*8, +NTB*8)
+                    }
+                }
                 uint4 xf[NTB][2];
                 float dx[NTB][2];
 #pragma unroll
@@ -710,7 +718,7 @@ static __global__ void __launch_bounds__(M_SLABS*N_WARPS*32, MINB) gemm(
 
 // ID = true: grid.y = max_tiles (an upper bound of the idmap's token tiles; blocks past hdr[1] exit), N unused
 template <int BN, int STAGES = 3, int NTB = 4, int LAY = LAY_AIT4_U, int XSH = 1, bool ID = false, int N_WARPS = 1, int M_SLABS = GEMM_SLABS, bool PREDECODED = false, int MINB = 1, bool STREAM_A = false, bool J_MAJOR = false, bool X8 = false, bool WHOLE = false, bool SPLIT = false, bool SWAP8 = false, bool FIXED_LOAD = false, bool XPERM = false, bool XOR_X = false>
-static void launch_gemm(const uint8_t * W, const int8_t * Xq, const float * Xs, float * Y, int64_t ldy,
+void launch_gemm(const uint8_t * W, const int8_t * Xq, const float * Xs, float * Y, int64_t ldy,
                         int M, int N, int K, cudaStream_t stream, const idmap & idm = idmap{}, int max_tiles = 0, const int8_t * decoded_weights = nullptr, int split_k = 1) {
     constexpr int decoded = N_WARPS > 1 ? M_SLABS*4*4*32*4 : 0;
     constexpr int smem = STAGES*gemm_stage_bytes<BN, LAY, M_SLABS, PREDECODED, X8, XOR_X>() + decoded;
@@ -768,10 +776,11 @@ constexpr __host__ __device__ int mmv_stage_bytes() { return ch_bytes<LAY>() + 6
 template <int STAGES, bool XREG, int LAY = LAY_AIT4_U, int WARPS = MMV_WARPS>
 constexpr __host__ __device__ int mmv_smem_bytes() { return WARPS*STAGES*mmv_stage_bytes<XREG, LAY>(); }
 
-template <int STAGES, int MINB, bool XREG, int LAY, int XSH, bool ID, int WARPS = MMV_WARPS>
-static __global__ void __launch_bounds__(WARPS*32, MINB) mmv(
+// [INKDENSE] the mmv body with the slab passed in: mmv uses blockIdx.x, mmv_grp a block's slab within its group member
+template <int STAGES, int MINB, bool XREG, int LAY, int XSH, bool ID, int WARPS>
+static __device__ __forceinline__ void mmv_body(
         const uint8_t * __restrict__ W, const int8_t * __restrict__ Xq, const float * __restrict__ Xs,
-        float * __restrict__ Y, int64_t ldy, int M, int N, int K, const idmap idm) {
+        float * __restrict__ Y, int64_t ldy, int M, int N, int K, const idmap & idm, const int slab) {
     constexpr int MMV_WARPS = WARPS;   // body below is written against this name
     static_assert(WARPS >= 2, "ai4 mmv needs at least 2 warps");
     static_assert(WARPS * 32 <= 1024, "ai4 mmv block");
@@ -783,7 +792,6 @@ static __global__ void __launch_bounds__(WARPS*32, MINB) mmv(
     extern __shared__ __align__(16) uint8_t smem[];
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int g = lane >> 2, t = lane & 3;
-    const int slab = blockIdx.x;
     const int nk = K/RQ4_CHUNK;
     const int XSN = K >> (7 + XSH);
     const int * prow = nullptr;
@@ -950,10 +958,57 @@ static __global__ void __launch_bounds__(WARPS*32, MINB) mmv(
     (void) M;
 }
 
+template <int STAGES, int MINB, bool XREG, int LAY, int XSH, bool ID, int WARPS = MMV_WARPS>
+static __global__ void __launch_bounds__(WARPS*32, MINB) mmv(
+        const uint8_t * __restrict__ W, const int8_t * __restrict__ Xq, const float * __restrict__ Xs,
+        float * __restrict__ Y, int64_t ldy, int M, int N, int K, const idmap idm) {
+    mmv_body<STAGES, MINB, XREG, LAY, XSH, ID, WARPS>(W, Xq, Xs, Y, ldy, M, N, K, idm, blockIdx.x);
+}
+
+// [INKDENSE] grouped dense mmv: up to MMV_GRP_MAX products of one layout and K that read the same activations
+// (Inkling q / gate / rel / k / v of one visit) in one launch. Block b runs member s = the last with s0[s] <= b, slab
+// b - s0[s]: the same per-slab arithmetic as one mmv launch per member, so the outputs are bitwise equal.
+constexpr int MMV_GRP_MAX = 8;
+struct mmv_group {
+    const uint8_t * W[MMV_GRP_MAX];
+    float *         Y[MMV_GRP_MAX];
+    int             M[MMV_GRP_MAX];
+    int             s0[MMV_GRP_MAX + 1];   // first block of each member; s0[n] = total blocks
+    int             n;
+};
+
+template <int STAGES, int MINB, bool XREG, int LAY, int XSH, int WARPS = MMV_WARPS>
+static __global__ void __launch_bounds__(WARPS*32, MINB) mmv_grp(
+        const mmv_group grp, const int8_t * __restrict__ Xq, const float * __restrict__ Xs, int N, int K) {
+    const int b = blockIdx.x;
+    int s = 0;
+#pragma unroll
+    for (int j = 1; j < MMV_GRP_MAX; ++j) {
+        if (j < grp.n && b >= grp.s0[j]) {
+            s = j;
+        }
+    }
+    mmv_body<STAGES, MINB, XREG, LAY, XSH, false, WARPS>(grp.W[s], Xq, Xs, grp.Y[s], grp.M[s], grp.M[s], N, K, idmap{},
+                                                         b - grp.s0[s]);
+}
+
+template <int STAGES = 2, int MINB = 6, bool XREG = true, int LAY = LAY_AIT4_U, int XSH = 1, int WARPS = MMV_WARPS>
+static void launch_mmv_grp(const mmv_group & grp, const int8_t * Xq, const float * Xs, int N, int K, cudaStream_t stream) {
+    constexpr int smem = mmv_smem_bytes<STAGES, XREG, LAY, WARPS>();
+    static bool attr_set[64] = {};
+    int dev = 0;
+    CUDA_CHECK_AI4K(cudaGetDevice(&dev));
+    if (!attr_set[dev & 63]) {
+        CUDA_CHECK_AI4K(cudaFuncSetAttribute(mmv_grp<STAGES, MINB, XREG, LAY, XSH, WARPS>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+        attr_set[dev & 63] = true;
+    }
+    mmv_grp<STAGES, MINB, XREG, LAY, XSH, WARPS><<<grp.s0[grp.n], WARPS*32, smem, stream>>>(grp, Xq, Xs, N, K);
+}
+
 // ID = true: grid.y = max_experts = an upper bound of the token tiles (ids_max_tiles with bn = MMV_ID_BN; blocks past
 // hdr[1] exit); idm must come from ids_helper with bn = MMV_ID_BN; N unused
 template <int STAGES = 3, int MINB = 6, bool XREG = true, int LAY = LAY_AIT4_U, int XSH = 1, bool ID = false, int WARPS = MMV_WARPS>
-static void launch_mmv(const uint8_t * W, const int8_t * Xq, const float * Xs, float * Y, int64_t ldy,
+void launch_mmv(const uint8_t * W, const int8_t * Xq, const float * Xs, float * Y, int64_t ldy,
                        int M, int N, int K, cudaStream_t stream, const idmap & idm = idmap{}, int max_experts = 1) {
     constexpr int smem = mmv_smem_bytes<STAGES, XREG, LAY, WARPS>();
     static bool attr_set[64] = {};
@@ -1285,7 +1340,7 @@ static __device__ __forceinline__ int dp4a_us(uint32_t a, uint32_t b, int c) {
     return r;
 }
 
-template <int LAY, int XSH, bool ID, int KT, int STAGES = 2, int WARPS = 4, int MINB = 6, bool DIRECT = false, bool FUSED_X = false, int SPLITS = 1, int LOOP_UNROLL = 1, bool SINGLE_N = false, bool SPW = false, bool GROUPED = false>
+template <int LAY, int XSH, bool ID, int KT, int STAGES = 2, int WARPS = 4, int MINB = 6, bool DIRECT = false, bool FUSED_X = false, int SPLITS = 1, int LOOP_UNROLL = 1, bool SINGLE_N = false, bool SPW = false, bool GROUPED = false, bool FD8 = false>
 static __device__ __forceinline__ void mmvr_body(
         const uint8_t * __restrict__ W, const int8_t * __restrict__ Xq, const float * __restrict__ Xs,
         float * __restrict__ Y, int64_t ldy, int M, int N, int Kr, const idmap idm,
@@ -1300,7 +1355,11 @@ static __device__ __forceinline__ void mmvr_body(
     constexpr int CW = SPW ? 1 : WARPS;
     static_assert(STAGES % 2 == 0, "mmvr: even stages (activation double buffer)");
     static_assert(WARPS >= 2 && (WARPS & (WARPS - 1)) == 0 && WARPS <= 16, "mmvr warps");
-    constexpr bool PERM = KR == 2;
+    // FD8 (GGML_CUDA_AI4_FD, rate 4): the rate-2 whole-row lane map (PERM) with one 4-bit tile row per word: row r's
+    // columns 4..7 are word r (states at shifts 12..0) and columns 0..3 the half-word pair (r - 1, r), so 8 states cost
+    // 2 LDS + 1 PRMT instead of 4 LDS + 2 SHF. MMA rows stay g / g + 8. Same integers per chunk: same bits.
+    static_assert(!FD8 || (KR == 4 && ID && DIRECT && !FUSED_X && !GROUPED && !lay_pair<LAY>()), "FD8 scope: 4-bit direct experts");
+    constexpr bool PERM = KR == 2 || FD8;
     constexpr int  CHB  = ch_bytes<LAY>();
     constexpr int  ST   = mmv_stage_bytes<true, LAY>();
     constexpr int  OSC  = CHB;
@@ -1494,7 +1553,16 @@ static __device__ __forceinline__ void mmvr_body(
         for (int j = 0; j < 4; ++j) {
             uint32_t a[4];
             uint32_t b0, b1;
-            if constexpr (PERM) {
+            if constexpr (FD8) {
+                const uint32_t * ta = tw + 4*j*TW;
+                const uint32_t x0 = ta[g],     y0 = ta[(g + 15) & 15];
+                const uint32_t x1 = ta[g + 8], y1 = ta[g + 7];
+                a[0] = levels4<lay_mul<LAY>()>(__byte_perm(x0, y0, 0x5432));   // row g, columns 0..3: (y0:x0) >> 16
+                a[2] = levels4<lay_mul<LAY>()>(x0);                            // row g, columns 4..7
+                a[1] = levels4<lay_mul<LAY>()>(__byte_perm(x1, y1, 0x5432));   // row g + 8
+                a[3] = levels4<lay_mul<LAY>()>(x1);
+                b0 = xv[j]; b1 = xv[4 + j];
+            } else if constexpr (PERM) {
                 const uint32_t * ta = tw + 4*j*TW;
                 const uint32_t f0 = __funnelshift_l(ta[wa.w1], ta[wa.w0], wa.sh);
                 const uint32_t f1 = __funnelshift_l(ta[wb.w1], ta[wb.w0], wb.sh);
@@ -1700,7 +1768,7 @@ static __device__ __forceinline__ void mmvr_body(
     (void) M;
 }
 
-template <int LAY, int XSH, bool ID, int KT, int STAGES = 2, int WARPS = 4, int MINB = 6, bool DIRECT = false, bool FUSED_X = false, int SPLITS = 1, int LOOP_UNROLL = 1, bool SINGLE_N = false, bool SPW = false>
+template <int LAY, int XSH, bool ID, int KT, int STAGES = 2, int WARPS = 4, int MINB = 6, bool DIRECT = false, bool FUSED_X = false, int SPLITS = 1, int LOOP_UNROLL = 1, bool SINGLE_N = false, bool SPW = false, bool FD8 = false>
 static __global__ void __launch_bounds__(WARPS*32, MINB) mmvr(
         const uint8_t * W, const int8_t * Xq, const float * Xs,
         float * Y, int64_t ldy, int M, int N, int K, const idmap idm) {
@@ -1713,23 +1781,23 @@ static __global__ void __launch_bounds__(WARPS*32, MINB) mmvr(
             m.filter = second ? idm.filter2 : idm.filter;
             m.glu_pfilter = second ? idm.filter : idm.filter2;
             m.glu_prev = second ? idm.glu_prev : idm.glu_prev2;
-            mmvr_body<LAY, XSH, ID, KT, STAGES, WARPS, MINB, DIRECT, FUSED_X, SPLITS, LOOP_UNROLL, SINGLE_N, SPW>(
+            mmvr_body<LAY, XSH, ID, KT, STAGES, WARPS, MINB, DIRECT, FUSED_X, SPLITS, LOOP_UNROLL, SINGLE_N, SPW, false, FD8>(
                     W, Xq, Xs, second ? idm.y2 : Y, ldy, M, N, K, m, nullptr, (int) blockIdx.x - (second ? half : 0));
             return;
         }
     }
-    mmvr_body<LAY, XSH, ID, KT, STAGES, WARPS, MINB, DIRECT, FUSED_X, SPLITS, LOOP_UNROLL, SINGLE_N, SPW>(W, Xq, Xs, Y, ldy, M, N, K, idm);
+    mmvr_body<LAY, XSH, ID, KT, STAGES, WARPS, MINB, DIRECT, FUSED_X, SPLITS, LOOP_UNROLL, SINGLE_N, SPW, false, FD8>(W, Xq, Xs, Y, ldy, M, N, K, idm);
 }
 
-template <int LAY, int XSH, bool ID, int KT, int STAGES = 2, int WARPS = 4, int MINB = 6, bool DIRECT = false, bool FUSED_X = false, int SPLITS = 1, int LOOP_UNROLL = 1, bool SINGLE_N = false, bool SPW = false>
-static void launch_mmvr(const uint8_t * W, const int8_t * Xq, const float * Xs, float * Y, int64_t ldy,
+template <int LAY, int XSH, bool ID, int KT, int STAGES = 2, int WARPS = 4, int MINB = 6, bool DIRECT = false, bool FUSED_X = false, int SPLITS = 1, int LOOP_UNROLL = 1, bool SINGLE_N = false, bool SPW = false, bool FD8 = false>
+void launch_mmvr(const uint8_t * W, const int8_t * Xq, const float * Xs, float * Y, int64_t ldy,
                         int M, int N, int K, cudaStream_t stream, const idmap & idm = idmap{}, int max_experts = 1) {
     constexpr int smem = WARPS*STAGES*mmv_stage_bytes<true, LAY>();
     static bool attr_set[64] = {};
     int dev = 0;
     CUDA_CHECK_AI4K(cudaGetDevice(&dev));
     if (!attr_set[dev & 63]) {
-        CUDA_CHECK_AI4K(cudaFuncSetAttribute(mmvr<LAY, XSH, ID, KT, STAGES, WARPS, MINB, DIRECT, FUSED_X, SPLITS, LOOP_UNROLL, SINGLE_N, SPW>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+        CUDA_CHECK_AI4K(cudaFuncSetAttribute(mmvr<LAY, XSH, ID, KT, STAGES, WARPS, MINB, DIRECT, FUSED_X, SPLITS, LOOP_UNROLL, SINGLE_N, SPW, FD8>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
         attr_set[dev & 63] = true;
     }
     // Direct routing has one slot and token per block; separate dimensions avoid device-side integer division.
@@ -1741,37 +1809,27 @@ static void launch_mmvr(const uint8_t * W, const int8_t * Xq, const float * Xs, 
     if (report && !reported[dev & 63]) {
         cudaFuncAttributes attr;
         int blocks = 0, reserved = 0, sm_shared = 0;
-        CUDA_CHECK_AI4K(cudaFuncGetAttributes(&attr, mmvr<LAY, XSH, ID, KT, STAGES, WARPS, MINB, DIRECT, FUSED_X, SPLITS, LOOP_UNROLL, SINGLE_N, SPW>));
-        CUDA_CHECK_AI4K(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, mmvr<LAY, XSH, ID, KT, STAGES, WARPS, MINB, DIRECT, FUSED_X, SPLITS, LOOP_UNROLL, SINGLE_N, SPW>, WARPS*32, smem));
+        CUDA_CHECK_AI4K(cudaFuncGetAttributes(&attr, mmvr<LAY, XSH, ID, KT, STAGES, WARPS, MINB, DIRECT, FUSED_X, SPLITS, LOOP_UNROLL, SINGLE_N, SPW, FD8>));
+        CUDA_CHECK_AI4K(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, mmvr<LAY, XSH, ID, KT, STAGES, WARPS, MINB, DIRECT, FUSED_X, SPLITS, LOOP_UNROLL, SINGLE_N, SPW, FD8>, WARPS*32, smem));
         CUDA_CHECK_AI4K(cudaDeviceGetAttribute(&reserved, cudaDevAttrReservedSharedMemoryPerBlock, dev));
         CUDA_CHECK_AI4K(cudaDeviceGetAttribute(&sm_shared, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev));
-        fprintf(stderr, "AI23 MMVR resource LAY=%d XSH=%d ID=%d KT=%d ST=%d WARPS=%d MINB=%d DIRECT=%d FUSED_X=%d SPLITS=%d UNROLL=%d SINGLE_N=%d SPW=%d REG=%d STATIC_SHARED=%zu DYNAMIC_SHARED=%d RESERVED_SHARED=%d SM_SHARED=%d LOCAL=%zu ACTIVE_BLOCKS=%d GRID=%u,%u,%u\n",
-                LAY, XSH, ID, KT, STAGES, WARPS, MINB, DIRECT, FUSED_X, SPLITS, LOOP_UNROLL, SINGLE_N, SPW,
+        fprintf(stderr, "AI23 MMVR resource LAY=%d XSH=%d ID=%d KT=%d ST=%d WARPS=%d MINB=%d DIRECT=%d FUSED_X=%d SPLITS=%d UNROLL=%d SINGLE_N=%d SPW=%d FD8=%d REG=%d STATIC_SHARED=%zu DYNAMIC_SHARED=%d RESERVED_SHARED=%d SM_SHARED=%d LOCAL=%zu ACTIVE_BLOCKS=%d GRID=%u,%u,%u\n",
+                LAY, XSH, ID, KT, STAGES, WARPS, MINB, DIRECT, FUSED_X, SPLITS, LOOP_UNROLL, SINGLE_N, SPW, FD8,
                 attr.numRegs, attr.sharedSizeBytes, smem, reserved, sm_shared, attr.localSizeBytes, blocks, grid.x, grid.y, grid.z);
         reported[dev & 63] = true;
     }
-    mmvr<LAY, XSH, ID, KT, STAGES, WARPS, MINB, DIRECT, FUSED_X, SPLITS, LOOP_UNROLL, SINGLE_N, SPW><<<grid, WARPS*32, smem, stream>>>(W, Xq, Xs, Y, ldy, M, N, K, idm);
+    mmvr<LAY, XSH, ID, KT, STAGES, WARPS, MINB, DIRECT, FUSED_X, SPLITS, LOOP_UNROLL, SINGLE_N, SPW, FD8><<<grid, WARPS*32, smem, stream>>>(W, Xq, Xs, Y, ldy, M, N, K, idm);
 }
 
 // ---------------------------------------------------------------------------------------------
 // Activations for H128 tensors (AI+ units with K % 256 != 0): rotate each 128 block by (1/sqrt(128)) H128 D (D = the first 128
 // sign bits), int8-quantize with one fp32 scale per (token, 128 K) at s[tok*(K/128) + block], bytes in the same fragment
 // order as rq4::quantize_act inside a 128 chunk. One half-warp per (token, 128 block); 4 warps = 8 blocks per CTA.
+// quantize_act128_regs: the rotate + quantize + store of quantize_act128_body for the 8 values v (elements cb*128 + l*8 + e of
+// row tok) a lane already holds; a producer kernel that computes those values may call it in place of the load (INKSITUQ).
 template <bool SWAP8 = false, bool XPERM = false, bool LINEAR = false>
-static __device__ __forceinline__ void quantize_act128_body(
-        const float * __restrict__ x, int64_t sx, int8_t * __restrict__ q, float * __restrict__ s, int K, int N,
-        int bx, int tok) {
-    const int lane = threadIdx.x & 31;
-    const int l    = lane & 15;
-    const int cb   = (bx*4 + (threadIdx.x >> 5))*2 + (lane >> 4);
-    const bool live = cb*128 < K && tok < N;   // the whole warp runs the shuffles; dead half-warps only skip I/O
-    float v[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
-    if (live) {
-        const float * xr = x + (int64_t) tok*sx + cb*128 + l*8;
-        const float4 u0 = *(const float4 *) xr;
-        const float4 u1 = *(const float4 *) (xr + 4);
-        v[0] = u0.x; v[1] = u0.y; v[2] = u0.z; v[3] = u0.w; v[4] = u1.x; v[5] = u1.y; v[6] = u1.z; v[7] = u1.w;
-    }
+static __device__ __forceinline__ void quantize_act128_regs(float (&v)[8], const bool live, const int l, const int cb,
+        int8_t * __restrict__ q, float * __restrict__ s, int K, int tok) {
     const uint32_t sw = rq4::d_sign_bits[l >> 2] >> ((l & 3)*8);
 #pragma unroll
     for (int e = 0; e < 8; ++e) {
@@ -1837,6 +1895,24 @@ static __device__ __forceinline__ void quantize_act128_body(
     if (l == 0) {
         s[(int64_t) tok*(K/128) + cb] = d;
     }
+}
+
+template <bool SWAP8 = false, bool XPERM = false, bool LINEAR = false>
+static __device__ __forceinline__ void quantize_act128_body(
+        const float * __restrict__ x, int64_t sx, int8_t * __restrict__ q, float * __restrict__ s, int K, int N,
+        int bx, int tok) {
+    const int lane = threadIdx.x & 31;
+    const int l    = lane & 15;
+    const int cb   = (bx*4 + (threadIdx.x >> 5))*2 + (lane >> 4);
+    const bool live = cb*128 < K && tok < N;   // the whole warp runs the shuffles; dead half-warps only skip I/O
+    float v[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+    if (live) {
+        const float * xr = x + (int64_t) tok*sx + cb*128 + l*8;
+        const float4 u0 = *(const float4 *) xr;
+        const float4 u1 = *(const float4 *) (xr + 4);
+        v[0] = u0.x; v[1] = u0.y; v[2] = u0.z; v[3] = u0.w; v[4] = u1.x; v[5] = u1.y; v[6] = u1.z; v[7] = u1.w;
+    }
+    quantize_act128_regs<SWAP8, XPERM, LINEAR>(v, live, l, cb, q, s, K, tok);
 }
 
 template <bool SWAP8 = false, bool XPERM = false, bool LINEAR = false>

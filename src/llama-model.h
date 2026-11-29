@@ -441,6 +441,9 @@ struct llama_layer {
     struct ggml_tensor * lilicorr_mlp_2_b         = nullptr;
     struct ggml_tensor * lilicorr_mlp_2_s         = nullptr;
 
+    struct ggml_tensor * dspine_read  = nullptr;
+    struct ggml_tensor * dspine_write = nullptr;
+
     // mamba proj
     struct ggml_tensor * ssm_in  = nullptr;
     struct ggml_tensor * ssm_x   = nullptr;
@@ -707,6 +710,30 @@ struct llama_layer {
     struct ggml_tensor * mudd_up          = nullptr;
     struct ggml_tensor * mudd_up_b        = nullptr;
 
+    // inkling2
+    struct ggml_tensor * attn_rel         = nullptr;
+    struct ggml_tensor * attn_rel_bias    = nullptr;
+    struct ggml_tensor * attn_q_clip      = nullptr;
+    struct ggml_tensor * attn_rel_clip    = nullptr;
+    struct ggml_tensor * attn_sink_proj   = nullptr;
+    struct ggml_tensor * attn_q_inp_norm  = nullptr;
+    struct ggml_tensor * attn_k_inp_norm  = nullptr;
+    struct ggml_tensor * attn_v_inp_norm  = nullptr;
+    struct ggml_tensor * attn_k_conv      = nullptr;
+    struct ggml_tensor * attn_v_conv      = nullptr;
+    struct ggml_tensor * attn_k_conv_proj = nullptr;
+    struct ggml_tensor * attn_v_conv_proj = nullptr;
+    struct ggml_tensor * attn_post_conv   = nullptr;
+    struct ggml_tensor * attn_res_query   = nullptr;
+    struct ggml_tensor * ffn_post_conv    = nullptr;
+    struct ggml_tensor * ffn_res_query    = nullptr;
+
+    // inkling2 dspark
+    struct ggml_tensor * attn_k_ctx      = nullptr;
+    struct ggml_tensor * attn_v_ctx      = nullptr;
+    struct ggml_tensor * attn_k_ctx_norm = nullptr;
+    struct ggml_tensor * dflare_norm     = nullptr;
+
     struct llama_layer_posnet posnet;
 
     struct llama_layer_convnext convnext;
@@ -727,6 +754,7 @@ struct llama_device {
 struct llama_meta_device_get_split_state_userdata {
     size_t                     n_devices;
     const struct llama_model * model;
+    bool                       sj_kvarn = false;
 };
 
 struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const struct ggml_tensor * tensor, void * userdata);
@@ -816,8 +844,12 @@ struct llama_model {
 
     struct ggml_tensor * output_norm     = nullptr;
     struct ggml_tensor * output_res_score = nullptr; // kimi-k3: final cross-layer residual mix
+    struct ggml_tensor * output_res_query = nullptr; // inkling2: query of the final attention-residual mix
     struct ggml_tensor * output_norm_b   = nullptr;
     struct ggml_tensor * output          = nullptr;
+    mutable bool output_borrowed = false; // [HEADLOAN] a draft model shares this head tensor (set through its const donor pointer)
+    mutable bool output_loaned   = false; // [HEADLOAN] a context owns the head's VRAM loan
+    bool         output_host_loan = false; // [HEADLOAN] the loader kept the head in host memory for a VRAM loan (#247-FIT)
     struct ggml_tensor * output_b        = nullptr;
     struct ggml_tensor * output_norm_enc = nullptr;
 
@@ -918,6 +950,12 @@ struct llama_model {
     struct ggml_tensor * dspark_joint_proj   = nullptr; // rnn markov head
     struct ggml_tensor * dspark_joint_proj_b = nullptr;
     struct ggml_tensor * dspark_mask_embd    = nullptr; // per-slot mask embeddings
+    struct ggml_tensor * dspark_fuse         = nullptr; // inkling2: per-layer target feature mixture logits
+    struct ggml_tensor * dspark_norm         = nullptr;
+    struct ggml_tensor * dspark_hidden_out   = nullptr;
+    struct ggml_tensor * dspark_hidden_out_b = nullptr;
+    struct ggml_tensor * dspark_head_fold    = nullptr; // Inkling2: target lm head x hidden_out [rank, n_vocab], F16
+    struct ggml_tensor * dspark_head_fold_b  = nullptr; // Inkling2: target lm head x hidden_out bias [n_vocab]
 
     struct ggml_tensor * dflash_selector_prev   = nullptr;
     struct ggml_tensor * dflash_selector_next   = nullptr;
@@ -951,6 +989,13 @@ struct llama_model {
     struct ggml_tensor * lilicorr_in_head_b           = nullptr;
     struct ggml_tensor * lilicorr_anchor_out_head     = nullptr;
     struct ggml_tensor * lilicorr_anchor_out_head_b   = nullptr;
+
+    // DSpine code bridge
+    struct ggml_tensor * dspine_codebook  = nullptr;
+    struct ggml_tensor * dspine_gate      = nullptr;
+    struct ggml_tensor * dspine_gate_b    = nullptr;
+    struct ggml_tensor * dspine_pred_gate = nullptr;
+    struct ggml_tensor * dspine_prev      = nullptr;
 
 
     // unified vector to store target-model extracted layer ids in eagle3, dflash, etc.
@@ -1007,6 +1052,9 @@ struct llama_model {
     std::unordered_set<const ggml_tensor *> can_prefetch;
     // Shared by all contexts: optional later read-ahead cannot reuse spent RAM.
     mutable std::atomic<size_t> prefetch_remaining{SIZE_MAX};
+
+    // fork (INKMISS): host expert arena / page-locking state (llama-ink-host.cpp), set only by LLAMA_INK_HOST_ARENA/_PIN
+    mutable std::shared_ptr<void> ink_host;
 
     // statically allocated context for assigning
     struct llama_meta_device_get_split_state_userdata get_split_state_ud;
@@ -1084,10 +1132,22 @@ struct llama_model {
     // model must define these
     virtual void load_arch_hparams(llama_model_loader & ml) = 0;
     virtual void load_arch_tensors(llama_model_loader & ml) = 0;
+    // fork (INKFLAGS): after the generic optional-tensor pass (.scale etc.), e.g. to re-share aliased layer slots
+    virtual void load_arch_tensors_post(llama_model_loader & ml) { GGML_UNUSED(ml); }
+    // fork (INKFLAGS): after the weights are loaded, e.g. to build derived weights with create_derived_tensor
+    virtual void load_arch_data_post() {}
+    // fork (INKB1): layer-major prompt of a looped model (LLAMA_INK_B1): the F32 rows per token of the carry its
+    // one-visit graphs keep between visits (0 = the model has no one-visit graphs), and the cache slot of the visit at
+    // graph position p
+    virtual int32_t ink_b1_carry_rows() const { return 0; }
+    virtual int32_t ink_b1_visit_slot(int32_t p) const { return p; }
     virtual std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const = 0;
 
 protected:
     llama_model_params params;
+
+    // fork (INKFLAGS): a weight-usage tensor of its own buffer (kept by the model), for weights derived after loading
+    ggml_tensor * create_derived_tensor(ggml_backend_buffer_type_t buft, ggml_type type, int64_t ne0, int64_t ne1, const char * name);
 
     struct impl;
     std::shared_ptr<impl> pimpl;

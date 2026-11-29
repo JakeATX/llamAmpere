@@ -6,6 +6,7 @@
 #include "gguf.h"
 #include "../ggml/src/ggml-backend-moe-cache.h"
 #include "llama-hparams.h"
+#include "llama-moe-nvme.h"
 #include "llama.h"
 
 #include <algorithm>
@@ -68,6 +69,8 @@ const char * llama_ftype_name(llama_ftype ftype) {
         case LLAMA_FTYPE_MOSTLY_Q6_CR:     name = LLAMA_FTYPE_PREFIX "Q6_CR (ConvRot)"; break;
         case LLAMA_FTYPE_MOSTLY_EXL3:      name = LLAMA_FTYPE_PREFIX "EXL3 (exllamav3 trellis)"; break;
         case LLAMA_FTYPE_MOSTLY_AI4:       name = LLAMA_FTYPE_PREFIX "AI+ trellis"; break;
+        case LLAMA_FTYPE_MOSTLY_AI65NL:    name = LLAMA_FTYPE_PREFIX "AI6.5NL (6.625 bpw)"; break;
+        case LLAMA_FTYPE_MOSTLY_AIF25_V3:  name = LLAMA_FTYPE_PREFIX "AIF25_V3 - 2.56 bpw zero-SMEM Irwin-Hall"; break;
         case LLAMA_FTYPE_MOSTLY_MXFP4_MOE: name = LLAMA_FTYPE_PREFIX "MXFP4 MoE"; break;
         case LLAMA_FTYPE_MOSTLY_NVFP4:     name = LLAMA_FTYPE_PREFIX "NVFP4"; break;
         case LLAMA_FTYPE_MOSTLY_Q2_K:      name = LLAMA_FTYPE_PREFIX "Q2_K - Medium"; break;
@@ -650,6 +653,7 @@ namespace GGUFMeta {
     template bool llama_model_loader::get_arr<std::array<float, 3>>(enum llm_kv kid, std::array<float, 3> & result, bool required);
     template bool llama_model_loader::get_arr<std::vector<int32_t>>(enum llm_kv kid, std::vector<int32_t> & result, bool required);
     template bool llama_model_loader::get_arr<std::array<uint32_t, LLAMA_MAX_LAYERS>>(enum llm_kv kid, std::array<uint32_t, LLAMA_MAX_LAYERS> & result, bool required);
+    template bool llama_model_loader::get_arr<std::array<float, LLAMA_MAX_LAYERS>>(enum llm_kv kid, std::array<float, LLAMA_MAX_LAYERS> & result, bool required);
     template bool llama_model_loader::get_arr<std::vector<uint32_t>>(enum llm_kv kid, std::vector<uint32_t> & result, bool required);
     template bool llama_model_loader::get_arr<std::vector<uint64_t>>(enum llm_kv kid, std::vector<uint64_t> & result, bool required);
     template bool llama_model_loader::get_arr<std::array<uint64_t, LLAMA_MAX_PLE_NGRAM>>(enum llm_kv kid, std::array<uint64_t, LLAMA_MAX_PLE_NGRAM> & result, bool required);
@@ -1557,6 +1561,8 @@ llama_model_loader::llama_model_loader(
             case GGML_TYPE_AIT4:
             case GGML_TYPE_AIT2P:
                 ftype = LLAMA_FTYPE_MOSTLY_AI4; break;
+            case GGML_TYPE_AI65NL:
+                ftype = LLAMA_FTYPE_MOSTLY_AI65NL; break;
             case GGML_TYPE_EXL3_2:  ftype = LLAMA_FTYPE_MOSTLY_EXL3;    break;
             case GGML_TYPE_EXL3_3:  ftype = LLAMA_FTYPE_MOSTLY_EXL3;    break;
             case GGML_TYPE_EXL3_4:  ftype = LLAMA_FTYPE_MOSTLY_EXL3;    break;
@@ -1588,6 +1594,8 @@ llama_model_loader::llama_model_loader(
             case GGML_TYPE_PQ2_0:   ftype = LLAMA_FTYPE_MOSTLY_PQ2_0;   break;
             case GGML_TYPE_PTQ1_0:  ftype = LLAMA_FTYPE_MOSTLY_PTQ1_0;  break;
             case GGML_TYPE_F8_E4M3: ftype = LLAMA_FTYPE_MOSTLY_F8_E4M3; break;
+            case GGML_TYPE_AIF25_V3:
+            case GGML_TYPE_AIF25_V3_128: ftype = LLAMA_FTYPE_MOSTLY_AIF25_V3; break;
             default:
                 {
                     LLAMA_LOG_WARN("%s: unknown type %s\n", __func__, ggml_type_name(type_max));
@@ -1674,8 +1682,10 @@ llama_model_loader::llama_model_loader(
         }
         for (const auto & role : roles) { supported = supported && role.second == 3; }
         const size_t available = llama_moe_arena::available_memory();
-        // Owner floor is 7 GiB.
-        const size_t reserve = 7ull << 30;
+        // Owner floor is 7 GiB. RAMSAFE (opt-in): LLAMA_MOE_RAM_HEADROOM=auto scales it with host RAM (one sixth,
+        // 8..16 GiB) and LLAMA_MOE_RAM_HEADROOM_MIB overrides it; with neither set it stays 7 GiB.
+        const bool custom_headroom = llama_moe_arena::ram_headroom_custom();
+        const size_t reserve = llama_moe_arena::ram_headroom();
         // Keep host placement and defaults when pinning is unsafe. The existing mmap
         // loader can supply the unchanged experts as reclaimable, unpinned file pages.
         use_moe_arena = supported && bytes && llama_mmap::SUPPORTED;
@@ -1684,8 +1694,25 @@ llama_model_loader::llama_model_loader(
         if (use_moe_arena && !no_alloc) {
             use_mmap = true; // also permits a late fallback after other startup allocations
         }
-        LLAMA_LOG_INFO("%s: expert arena %s: %.2f GiB experts, %.2f GiB available, 7 GiB startup headroom\n",
-                __func__, can_pin ? "enabled" : "unpinned mmap fallback", bytes / double(GiB), available / double(GiB));
+        if (!custom_headroom) {
+            LLAMA_LOG_INFO("%s: expert arena %s: %.2f GiB experts, %.2f GiB available, 7 GiB startup headroom\n",
+                    __func__, can_pin ? "enabled" : "unpinned mmap fallback", bytes / double(GiB), available / double(GiB));
+        } else {
+            LLAMA_LOG_INFO("%s: expert arena %s: %.2f GiB experts, %.2f GiB available, %.2f GiB RAM headroom (%.2f GiB RAM; LLAMA_MOE_RAM_HEADROOM / LLAMA_MOE_RAM_HEADROOM_MIB)\n",
+                    __func__, can_pin ? "enabled" : "unpinned mmap fallback", bytes / double(GiB), available / double(GiB),
+                    reserve / double(GiB), llama_moe_arena::total_memory() / double(GiB));
+            // RAMSAFE: the in-place locked mappings behind the arena (CUDA MoE cache, at startup and on eviction) keep
+            // the same headroom unless the user set theirs. Set once per process, by the first model loaded with the
+            // arena not switched off; later loads (drafter) keep it. Only on the opt-in path.
+            if (!getenv("GGML_MOE_DEVICE_RAM_FLOOR_MIB")) {
+                const std::string mib = std::to_string(reserve >> 20);
+#ifdef _WIN32
+                _putenv_s("GGML_MOE_DEVICE_RAM_FLOOR_MIB", mib.c_str());
+#else
+                setenv("GGML_MOE_DEVICE_RAM_FLOOR_MIB", mib.c_str(), 0);
+#endif
+            }
+        }
         if (use_moe_arena && llm_kv.arch == LLM_ARCH_QWEN4EXP) {
             llama_moe_arena_apply_flashnext_defaults();
         }
@@ -2424,8 +2451,19 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
             const bool direct_overlay = (int) idx == overlay_idx && file->has_direct_io();
             const size_t prefetch_size = prefetch && use_mmap && !use_moe_arena && !direct_overlay ? -1 : 0;
 
+            // fork (NVMETIER): with the NVMe tier on, the expert ranges are not prefetched (the tier reads them)
+            llama_mmap::ranges nvme_lazy;
+            const bool nvme_tier = llama_moe_nvme_enabled();
+            if (nvme_tier) {
+                nvme_lazy = lazy.for_file(idx);
+                for (const auto & [name, weight] : weights_map) {
+                    if (weight.idx == idx && llama_moe_nvme_is_expert_name(name.c_str())) {
+                        nvme_lazy.emplace_back(weight.offs, weight.offs + ggml_nbytes(weight.tensor));
+                    }
+                }
+            }
             std::unique_ptr<llama_mmap> mapping = std::make_unique<llama_mmap>(file.get(), prefetch_size, is_numa,
-                    lazy.for_file(idx), fit_ram ? +fit_prefetch : nullptr, &prefetch_remaining);
+                    nvme_tier ? nvme_lazy : lazy.for_file(idx), fit_ram ? +fit_prefetch : nullptr, &prefetch_remaining);
             if (private_dense) {
                 for (const char * name : { "token_embd.weight", "output.weight" }) {
                     auto found = weights_map.find(name);
@@ -3041,7 +3079,22 @@ std::unique_ptr<llama_moe_arena> llama_model_loader::load_moe_arena(llama_progre
         }
         largest_layer = std::max(largest_layer, layer_bytes);
     }
-    size_t reserve = 7ull << 30;
+    // RAMSAFE (opt-in): 7 GiB unless LLAMA_MOE_RAM_HEADROOM / LLAMA_MOE_RAM_HEADROOM_MIB is set.
+    const bool custom_headroom = llama_moe_arena::ram_headroom_custom();
+    size_t reserve = llama_moe_arena::ram_headroom();
+    const size_t ram_target = reserve;
+    const char * const func = __func__; // the lambda's own __func__ would read "operator()"
+    const auto warn_ram_target = [&]() {
+        const size_t now = llama_moe_arena::available_memory();
+        if (now >= ram_target) { return; }
+        if (!custom_headroom) {
+            LLAMA_LOG_WARN("%s: RAM target missed: %.2f GiB MemAvailable after pinning (target 7 GiB, stop below 5 GiB)\n", func,
+                    now / double(GiB));
+        } else {
+            LLAMA_LOG_WARN("%s: RAM target missed: %.2f GiB MemAvailable after pinning (target %.2f GiB, stop below 5 GiB)\n", func,
+                    now / double(GiB), ram_target / double(GiB));
+        }
+    };
     const char * shared_mtp = getenv("GGML_MOE_CACHE_MTP_SHARED");
     if (shared_mtp && strcmp(shared_mtp, "1") == 0) {
         // fork: Keep one expert layer and the device mapper's 2 GiB margin available after full-arena pinning.
@@ -3187,10 +3240,7 @@ std::unique_ptr<llama_moe_arena> llama_model_loader::load_moe_arena(llama_progre
         if (llama_moe_arena::available_memory() < (5ull << 30)) {
             throw std::runtime_error("expert arena pinning left less than 5 GiB MemAvailable");
         }
-        if (llama_moe_arena::available_memory() < (7ull << 30)) {
-            LLAMA_LOG_WARN("%s: RAM target missed: %.2f GiB MemAvailable after pinning (target 7 GiB, stop below 5 GiB)\n", __func__,
-                    llama_moe_arena::available_memory() / double(GiB));
-        }
+        warn_ram_target();
         arena->report_thp();
         LLAMA_LOG_INFO("%s: %.2f GiB pinned (%s, registration took %.2f s), load+pin %.2f s, gate/up/down grouped by expert, original weight blocks preserved\n",
                 __func__, total / double(GiB), pin_early ? "registered beside the reads" : "registered after the reads", pin_seconds,
@@ -3274,10 +3324,7 @@ std::unique_ptr<llama_moe_arena> llama_model_loader::load_moe_arena(llama_progre
     if (llama_moe_arena::available_memory() < (5ull << 30)) {
         throw std::runtime_error("expert arena pinning left less than 5 GiB MemAvailable");
     }
-    if (llama_moe_arena::available_memory() < (7ull << 30)) {
-        LLAMA_LOG_WARN("%s: RAM target missed: %.2f GiB MemAvailable after pinning (target 7 GiB, stop below 5 GiB)\n", __func__,
-                llama_moe_arena::available_memory() / double(GiB));
-    }
+    warn_ram_target();
     arena->report_thp();
     LLAMA_LOG_INFO("%s: %.2f GiB pinned, gate/up/down grouped by expert, original weight blocks preserved\n", __func__, total / double(GiB));
     return arena;

@@ -107,6 +107,8 @@ int main() {
                 case GGML_TYPE_Q5_CR:
                 case GGML_TYPE_Q6_CR:
                 case GGML_TYPE_Q8_CR:
+                case GGML_TYPE_AIF25_V3:
+                case GGML_TYPE_AIF25_V3_128:
                     continue;
                 default:
                     break;

@@ -20,12 +20,6 @@
 #include <sstream>
 #include <unordered_set>
 
-#ifdef _WIN32
-// setenv / unsetenv for the MSVC runtime; an empty value removes the variable there
-static int setenv(const char * name, const char * value, int) { return _putenv_s(name, value); }
-static int unsetenv(const char * name) { return _putenv_s(name, ""); }
-#endif
-
 #undef NDEBUG
 #include <cassert>
 
@@ -357,6 +351,18 @@ static void test(void) {
         assert(cli_headless.fit_params_target.front() == size_t(500) * 1024 * 1024);
         common_params full_context;
         assert(parse_card({"--preset", "8dense", "-c", "0"}, full_context));
+        // fork (DFIT): 8/10/12ink with the drafter on default the draft ubatch to 64; drafter off and -ubd keep theirs
+        for (const std::string name : {"8ink", "10ink", "12ink"}) {
+            common_params ink_off;
+            assert(parse_card({"--preset", name, "-m", "model.gguf"}, ink_off));
+            assert(!ink_off.speculative.has_dft() && ink_off.speculative.draft.n_ubatch == -1);
+            common_params ink_on;
+            assert(parse_card({"--preset", name, "-m", "model.gguf", "--spec-draft-model", "draft.gguf"}, ink_on));
+            assert(ink_on.speculative.has_dft() && ink_on.speculative.draft.n_ubatch == 64);
+            common_params ink_ubd;
+            assert(parse_card({"--preset", name, "-m", "model.gguf", "--spec-draft-model", "draft.gguf", "-ubd", "256"}, ink_ubd));
+            assert(ink_ubd.speculative.draft.n_ubatch == 256);
+        }
         assert(full_context.n_ctx == 0 && !full_context.card_preset_ctx_default);
         for (const auto & name : {"24dense", "12dense", "10dense", "8dense"}) {
             common_params selected;
@@ -494,12 +500,19 @@ static void test(void) {
         assert(!parse_card({"24dense", "--preset", "10dense"}, invalid));
         common_params tiny;
         assert(parse_card({"--preset", "8dense"}, tiny));
-        assert(tiny.n_ctx == 204800 && tiny.n_ubatch == 256);
+        assert(tiny.n_ctx == 204800 && tiny.n_ubatch == 512);
         assert(tiny.cache_type_k == GGML_TYPE_F16 && tiny.cache_type_v == GGML_TYPE_F16);
         assert(tiny.sj_kvarn_bits_k == 3 && tiny.sj_kvarn_bits_v == 3);
         assert(tiny.sj_kvarn_body_type == GGML_TYPE_I16);
         assert(tiny.speculative.draft.n_max == 3 && tiny.speculative.draft.n_ubatch == 8);
         assert(tiny.speculative.n_rs_seq_override == 3);
+        // 8dense keeps the RAM + disk prompt cache defaults and turns warm-prefill on; the kill switches still win
+        assert(tiny.warm_prefill && tiny.cache_disk && tiny.cache_ram_mib == COMMON_CACHE_RAM_AUTO && !tiny.cache_ram_explicit);
+        common_params tiny_off;
+        assert(parse_card({"--preset", "8dense", "--no-warm-prefill", "--cache-ram", "0", "--no-cache-disk"}, tiny_off));
+        assert(!tiny_off.warm_prefill && !tiny_off.cache_disk && tiny_off.cache_ram_mib == 0);
+        common_params tiny_off_first;
+        assert(parse_card({"--no-warm-prefill", "8dense"}, tiny_off_first) && !tiny_off_first.warm_prefill);
 #ifndef _WIN32
         const char * old_ctx = std::getenv("LLAMA_ARG_CTX_SIZE");
         const bool had_ctx = old_ctx != nullptr;
@@ -542,7 +555,7 @@ static void test(void) {
             common_params medium_env;
             assert(parse_card({"12dense", headless ? "headless" : "headed"}, medium_env));
             common_card_preset_apply_env(medium_env);
-            assert((std::getenv("GGML_CUDA_DISABLE_GRAPHS") == nullptr) == headless);
+            assert(std::getenv("GGML_CUDA_DISABLE_GRAPHS") == nullptr);
             assert(std::string(std::getenv("GGML_CUDA_GRAPH_MAX_ROWS")) == "16");
             for (const auto & key : env_keys) {
                 unsetenv(key.c_str());
@@ -614,7 +627,7 @@ static void test(void) {
         assert(std::string(std::getenv("LLAMA_LSA_MAP")) == (tiny_dir / "lsa-qwen38-27b-d2048.gguf").string());
         assert(std::string(std::getenv("LLAMA_LSA_MEAN_CHUNKS")) == "1");
         assert(std::string(std::getenv("LLAMA_RESERVE_VERIFY_ROWS")) == "7");
-        assert(std::string(std::getenv("GGML_CUDA_DISABLE_GRAPHS")) == "1");
+        assert(!std::getenv("GGML_CUDA_DISABLE_GRAPHS"));
         assert(std::string(std::getenv("GGML_ALLOC_GROW_PCT")) == "1");
         for (const auto & key : env_keys) {
             unsetenv(key.c_str());
@@ -639,6 +652,14 @@ static void test(void) {
         assert(parse_card({"--preset", "24dense"}, large_env));
         common_card_preset_apply_env(large_env);
         assert(std::string(std::getenv("LLAMA_GDN_REPLAY_LANES")) == "1");
+        // the copy-first controller is opt-in: no card profile sets it (the server reads it at model load, see server-context.cpp)
+        for (const auto & name : {"24ink", "24ink-headless", "12ink", "10ink", "8ink", "24dense"}) {
+            bool copyctl = false;
+            for (const auto & entry : common_card_preset_get(name).env) {
+                copyctl = copyctl || (entry.first == "LLAMA_RTB_COPYCTL" && entry.second == "1");
+            }
+            assert(!copyctl);
+        }
         for (const auto & key : env_keys) {
             if (saved_env.count(key)) {
                 setenv(key.c_str(), saved_env.at(key).c_str(), 1);
@@ -1028,6 +1049,33 @@ static void test(void) {
         assert(cp.draft_attn_window == 0 && cp.draft_attn_sink == 0);
         common_speculative_mtp_cparams(spec_defaults, cp);
         assert(cp.draft_attn_window == 0 && cp.draft_attn_sink == 0);
+    }
+    // DSPARKWIN: the DSpark drafter window is off by default, separate from the MTP window, and its helper only
+    // writes the draft context params when it is set
+    assert(spec_defaults.speculative.draft.dspark_window == 0);
+    assert(spec_defaults.speculative.draft.dspark_window_sink == -1);
+    {
+        llama_context_params cp = llama_context_default_params();
+        common_speculative_dspark_cparams(spec_defaults, cp);
+        assert(cp.draft_attn_window == 0 && cp.draft_attn_sink == 0);
+    }
+    for (const auto & ex : {LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}) {
+        argv = {"binary_name", "-m", "model_file.gguf", "--spec-dspark-window", "8192"};
+        common_params dw;
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), dw, ex));
+        assert(dw.speculative.draft.dspark_window == 8192 && dw.speculative.draft.attn_window == 0);
+        llama_context_params cp = llama_context_default_params();
+        common_speculative_mtp_cparams(dw, cp);
+        assert(cp.draft_attn_window == 0); // the MTP helper ignores the DSpark window
+        common_speculative_dspark_cparams(dw, cp);
+        assert(cp.draft_attn_window == 8192 && cp.draft_attn_sink == 128);
+
+        argv = {"binary_name", "-m", "model_file.gguf", "--spec-dspark-window", "4096", "--spec-dspark-window-sink", "0"};
+        common_params dws;
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), dws, ex));
+        cp = llama_context_default_params();
+        common_speculative_dspark_cparams(dws, cp);
+        assert(cp.draft_attn_window == 4096 && cp.draft_attn_sink == 0);
     }
     for (const auto & ex : {LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}) {
         argv = {"binary_name", "-m", "model_file.gguf", "--spec-draft-window", "8192"};
