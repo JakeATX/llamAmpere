@@ -200,6 +200,8 @@ public:
     bool has_kv_stream_targets() const override;
     std::vector<llama_kv_stream_target> get_kv_stream_targets() const override;
 
+    bool sj_kvarn_swa_can_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) const;
+
     // state write/load
 
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
@@ -213,6 +215,9 @@ public:
     uint32_t get_n_seq_max() const;
     uint32_t get_n_stream() const;
     std::vector<uint32_t> get_layer_ids() const;
+
+    // SJ-KVaRN on both iSWA halves: restoring an empty sequence clears it here as well (llama_kv_cache_iswa)
+    void set_sj_kvarn_empty_restore_clear(bool on) { sj_kvarn_empty_restore_clear = on; }
     ggml_tensor * get_k_storage(int32_t il) const;
     ggml_tensor * get_v_storage(int32_t il) const;
     bool get_v_transposed() const;
@@ -492,6 +497,9 @@ private:
     uint64_t sj_wush_hash = 0;                 // FNV-1a 64 of the transform file (0 = off)
     size_t   sj_kvarn_rec_bytes[2]  = {0, 0}; // per tier (0 interior, 1 edge)
     uint32_t sj_kvarn_n_layers_edge = 0;      // cache layers on tier 1 (first + last edge_layers)
+    bool sj_kvarn_swa = false; // bounded, unsealed staging slots with the ordinary SWA mask
+    bool sj_kvarn_empty_restore_clear = false; // see set_sj_kvarn_empty_restore_clear
+
     // [NOSEAL] investigation switch LLAMA_SJKVARN_NOSEAL=<model layers>: those layers never seal (tier 1 with the
     // interior codec; their descriptor keeps the sealed end at the sink, so every position past the sink is read from the
     // ring), and the ring is sized to the whole context so no ring row is ever overwritten. Off (unset) by default.
@@ -730,6 +738,8 @@ private:
     uint32_t  sj_kvarn_cell_of(uint32_t s, llama_pos p) const; // first cell with a position >= p
     llama_pos sj_kvarn_pos_of(uint32_t s, uint32_t c) const;
     uint32_t  sj_kvarn_rm_floor_cell(uint32_t s, uint32_t c) const;
+
+    std::vector<int64_t> sj_kvarn_swa_state_config() const;
 
     // SJ-KVaRN sequence state (format: see the comment above state_write_sj_kvarn in llama-kv-cache.cpp)
     void state_write_sj_kvarn(llama_io_write_i & io, llama_seq_id seq_id) const;

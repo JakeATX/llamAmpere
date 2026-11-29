@@ -465,6 +465,8 @@ public:
 
     bool can_reuse(const llm_graph_params & params) override;
 
+    bool can_reuse_impl(const llm_graph_params & params);
+
     ggml_tensor * get_k_idxs() const { return self_k_idxs; }
     ggml_tensor * get_v_idxs() const { return self_v_idxs; }
 
@@ -712,10 +714,14 @@ public:
 
     bool can_reuse(const llm_graph_params & params) override;
 
-    ggml_tensor * get_k_idxs()     const { return self_k_idxs; }
-    ggml_tensor * get_v_idxs()     const { return self_v_idxs; }
-    ggml_tensor * get_k_idxs_swa() const { return self_k_idxs_swa; }
-    ggml_tensor * get_v_idxs_swa() const { return self_v_idxs_swa; }
+    // SJ-KVaRN on both halves: per-half inputs (shared: model graphs copy this input, e.g. Gemma 4)
+    std::shared_ptr<llm_graph_input_attn_kv> sj_base;
+    std::shared_ptr<llm_graph_input_attn_kv> sj_swa;
+
+    ggml_tensor * get_k_idxs()         const { return self_k_idxs; }
+    ggml_tensor * get_v_idxs()         const { return self_v_idxs; }
+    ggml_tensor * get_k_idxs_swa()     const { return self_k_idxs_swa; }
+    ggml_tensor * get_v_idxs_swa()     const { return self_v_idxs_swa; }
 
     ggml_tensor * self_k_idxs     = nullptr; // I64 [n_batch]
     ggml_tensor * self_v_idxs     = nullptr; // I64 [n_batch] or [n_batch*n_embd_v_gqa]

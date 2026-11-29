@@ -6,16 +6,20 @@
 
 #include <cstring>
 
+template <int ngroups_fixed = 0>
 static __global__ void k_sj_kvarn_rot256_rows(
-        const char * __restrict__ src, float * __restrict__ dst, const int64_t nrows, const int ne1, const int ne2,
+        const char * __restrict__ src, float * __restrict__ dst, const int64_t nrows, const int ngroups_runtime, const int ne1, const int ne2,
         const size_t nb1, const size_t nb2, const size_t nb3) {
+    const int ngroups = ngroups_fixed ? ngroups_fixed : ngroups_runtime;
     const int lane = threadIdx.x;
     const int64_t r = (int64_t) blockIdx.x*blockDim.y + threadIdx.y;
     if (r >= nrows) {
         return; // a row is a whole warp
     }
-    const int64_t i1 = r % ne1, i2 = (r / ne1) % ne2, i3 = r / ((int64_t) ne1*ne2);
-    const float * s = (const float *) (src + i1*nb1 + i2*nb2 + i3*nb3) + 8*lane;
+    const int64_t row = r/ngroups;
+    const int group = r % ngroups;
+    const int64_t i1 = row % ne1, i2 = (row / ne1) % ne2, i3 = row / ((int64_t) ne1*ne2);
+    const float * s = (const float *) (src + i1*nb1 + i2*nb2 + i3*nb3) + group*256 + 8*lane;
     float x[8];
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
@@ -29,22 +33,30 @@ static __global__ void k_sj_kvarn_rot256_rows(
     }
 }
 
-static void sj_kvarn_rot256_launch(const char * src, float * dst, const int64_t ne1, const int64_t ne2, const int64_t ne3,
+static void sj_kvarn_rot256_launch(const char * src, float * dst, const int64_t D, const int64_t ne1, const int64_t ne2, const int64_t ne3,
         const size_t nb1, const size_t nb2, const size_t nb3, cudaStream_t stream) {
-    const int64_t nrows = ne1*ne2*ne3;
+    const int ngroups = D/256;
+    const int64_t nrows = ngroups*ne1*ne2*ne3;
     if (nrows == 0) {
         return;
     }
     constexpr int warps = 4;
     const dim3 block(WARP_SIZE, warps, 1);
     const dim3 grid((unsigned) ((nrows + warps - 1)/warps), 1, 1);
-    k_sj_kvarn_rot256_rows<<<grid, block, 0, stream>>>(src, dst, nrows, (int) ne1, (int) ne2, nb1, nb2, nb3);
+    if (D == 512) {
+        k_sj_kvarn_rot256_rows<2><<<grid, block, 0, stream>>>(src, dst, nrows, ngroups, (int) ne1, (int) ne2, nb1, nb2, nb3);
+    } else if (D == 256) {
+        // one group per row at compile time: the same indexing as the 256-only kernel
+        k_sj_kvarn_rot256_rows<1><<<grid, block, 0, stream>>>(src, dst, nrows, ngroups, (int) ne1, (int) ne2, nb1, nb2, nb3);
+    } else {
+        k_sj_kvarn_rot256_rows<><<<grid, block, 0, stream>>>(src, dst, nrows, ngroups, (int) ne1, (int) ne2, nb1, nb2, nb3);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
 void ggml_cuda_sj_kvarn_rot256_q_pass(ggml_backend_cuda_context & ctx, const ggml_tensor * Q, float * q_rot, ggml_tensor * q2) {
-    GGML_ASSERT(Q->type == GGML_TYPE_F32 && Q->ne[0] == 256 && Q->nb[0] == sizeof(float));
-    sj_kvarn_rot256_launch((const char *) Q->data, q_rot, Q->ne[1], Q->ne[2], Q->ne[3], Q->nb[1], Q->nb[2], Q->nb[3], ctx.stream());
+    GGML_ASSERT(Q->type == GGML_TYPE_F32 && (Q->ne[0] == 256 || Q->ne[0] == 512) && Q->nb[0] == sizeof(float));
+    sj_kvarn_rot256_launch((const char *) Q->data, q_rot, Q->ne[0], Q->ne[1], Q->ne[2], Q->ne[3], Q->nb[1], Q->nb[2], Q->nb[3], ctx.stream());
 
     *q2 = *Q;
     q2->data  = q_rot;
@@ -59,7 +71,7 @@ void ggml_cuda_sj_kvarn_rot256_q_pass(ggml_backend_cuda_context & ctx, const ggm
 void ggml_cuda_flash_attn_ext_sj_kvarn_rot_unfused(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
         void (*run)(ggml_backend_cuda_context & ctx, ggml_tensor * dst)) {
     const ggml_tensor * Q = dst->src[0];
-    GGML_ASSERT(dst->type == GGML_TYPE_F32 && dst->ne[0] == 256 && ggml_is_contiguous(dst));
+    GGML_ASSERT(dst->type == GGML_TYPE_F32 && (dst->ne[0] == 256 || dst->ne[0] == 512) && ggml_is_contiguous(dst));
     cudaStream_t stream = ctx.stream();
 
     ggml_cuda_pool_alloc<float> q_rot(ctx.pool(), ggml_nelements(Q));
@@ -72,6 +84,6 @@ void ggml_cuda_flash_attn_ext_sj_kvarn_rot_unfused(ggml_backend_cuda_context & c
     run(ctx, &d2);
 
     // in place: each warp reads its whole row before writing it
-    sj_kvarn_rot256_launch((const char *) dst->data, (float *) dst->data, dst->ne[1], dst->ne[2], dst->ne[3],
+    sj_kvarn_rot256_launch((const char *) dst->data, (float *) dst->data, dst->ne[0], dst->ne[1], dst->ne[2], dst->ne[3],
             dst->nb[1], dst->nb[2], dst->nb[3], stream);
 }

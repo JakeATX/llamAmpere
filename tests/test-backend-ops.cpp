@@ -14569,7 +14569,7 @@ struct test_flash_attn_ext_sj_kvarn : public test_case {
     const int data_case; // nonzero cases are CUDA differential checks over exceptional Q/K/V data
     const int compact_bound;
     unsigned init_epoch = 0; // changed device inputs at fixed captured pointers on replay
-    static constexpr int64_t D = 256;
+    const int64_t D; // fork: head size (256, or 512 for Gemma 4 full-attention layers)
     const int64_t G; // fork: record group size (ARG3 fill cases use 256)
     const int64_t cap;
     int64_t n_streams() const { return ns > 0 ? ns : 1; }
@@ -14585,6 +14585,7 @@ struct test_flash_attn_ext_sj_kvarn : public test_case {
 
     std::string vars() override {
         std::string result = VARS_TO_STR9(n_q, nh, hkv, n_groups, n_ring, row_mask, attn_options, staging_type, S) + ",f16_sink=" + std::to_string(f16_sink) + ",body_type=" + ggml_type_name(body_type);
+        if (D != 256) { result += ",D=" + std::to_string(D); }
         if (bits_k != 4 || bits_v != 4) {
             result += ",bits_k=" + std::to_string(bits_k) + ",bits_v=" + std::to_string(bits_v);
         }
@@ -14698,8 +14699,8 @@ struct test_flash_attn_ext_sj_kvarn : public test_case {
         return rot == 2 ? 0.0 : 5e-4;
     }
 
-    test_flash_attn_ext_sj_kvarn(int64_t n_q = 1, int64_t nh = 16, int64_t hkv = 2, int64_t n_groups = 3, int64_t n_ring = 300, bool row_mask = false, bool attn_options = false, ggml_type staging_type = GGML_TYPE_F16, int64_t S = 128, bool f16_sink = false, ggml_type body_type = GGML_TYPE_F32, int bits_k = 4, int bits_v = 4, int rot = 0, int ns = 0, int mask_mode = 0, int data_case = 0, int compact_bound = 0, int64_t group_size = 128)
-        : n_q(n_q), nh(nh), hkv(hkv), n_groups(n_groups), n_ring(n_ring), row_mask(row_mask), attn_options(attn_options), staging_type(staging_type), body_type(body_type), bits_k(bits_k), bits_v(bits_v), S(S), f16_sink(f16_sink), rot(rot), ns(ns), mask_mode(mask_mode), data_case(data_case), compact_bound(compact_bound), G(group_size),
+    test_flash_attn_ext_sj_kvarn(int64_t n_q = 1, int64_t nh = 16, int64_t hkv = 2, int64_t n_groups = 3, int64_t n_ring = 300, bool row_mask = false, bool attn_options = false, ggml_type staging_type = GGML_TYPE_F16, int64_t S = 128, bool f16_sink = false, ggml_type body_type = GGML_TYPE_F32, int bits_k = 4, int bits_v = 4, int rot = 0, int ns = 0, int mask_mode = 0, int data_case = 0, int compact_bound = 0, int64_t group_size = 128, int64_t head_dim = 256)
+        : n_q(n_q), nh(nh), hkv(hkv), n_groups(n_groups), n_ring(n_ring), row_mask(row_mask), attn_options(attn_options), staging_type(staging_type), body_type(body_type), bits_k(bits_k), bits_v(bits_v), S(S), f16_sink(f16_sink), rot(rot), ns(ns), mask_mode(mask_mode), data_case(data_case), compact_bound(compact_bound), D(head_dim), G(group_size),
           cap(std::max<int64_t>(1280, ((n_ring + G - 1)/G)*G)) {
         GGML_ASSERT(n_ring <= cap && n_ring - 37*(n_streams() - 1) >= n_q);
         GGML_ASSERT(ns == 0 || rot != 2);
@@ -23757,6 +23758,37 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(5, 24, 4, 255, 128, true, false, GGML_TYPE_TQ6_0, 128, true, GGML_TYPE_I16, 4, 4));
     test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(64, 24, 4, 3, 301, true, true, GGML_TYPE_F16, 128, false, GGML_TYPE_I16, 4, 4));
     test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(4, 24, 4, 3, 1024, true, false, GGML_TYPE_Q8_0, 256, false, GGML_TYPE_I16, 4, 4));
+    // fork: wide scalar records: all GQA dispatch classes, rotation modes and prompt tiles.
+    for (ggml_type staging : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_TQ6_0}) {
+        // More than 128 K/V tiles must reuse each wide CTA's scratch and metadata.
+        test_cases.emplace_back(new test_sj_kvarn_seal(512, 128, 2, 33, 4, 4, 16, true, staging));
+        test_cases.emplace_back(new test_sj_kvarn_seal_dyn(512, 128, 4, 128, 20*128,
+            128 + 5*128, 128 + 6*128, 40, 40, 4, 4, 16, staging, GGML_TYPE_F32, true));
+        for (int groups : {0, 17}) {
+            test_cases.emplace_back(new test_sj_kvarn_seal_dyn(512, 128, 4, 128, 20*128,
+                128 + 5*128, 128 + (5 + groups)*128, 40, 40, 4, 4, 16, staging, GGML_TYPE_F32, true));
+        }
+        for (bool strided : {false, true}) {
+            test_cases.emplace_back(new test_sj_kvarn_seal(512, 128, 4, 2, 4, 4, 16, strided, staging));
+        }
+        for (bool paged : {false, true}) {
+            test_cases.emplace_back(new test_sj_kvarn_seal_dyn(512, 128, 4, 128, 384,
+                128 + 5*128, 128 + 7*128, 9, 3, 4, 4, 16, staging, GGML_TYPE_F32, paged));
+            test_cases.emplace_back(new test_sj_kvarn_seal_dyn(512, 128, 4, 128, 384,
+                128 + 5*128, 128 + 5*128, 9, 3, 4, 4, 16, staging, GGML_TYPE_F32, paged));
+        }
+        for (int64_t gqa : {1, 2, 4, 8}) {
+            for (int64_t n_q : {1, 2, 4, 5, 8, 129}) {
+                for (int rot : {0, 1, 2}) {
+                    test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(n_q, gqa*4, 4, 3, 301,
+                        true, false, staging, 128, staging == GGML_TYPE_TQ6_0, GGML_TYPE_F32,
+                        4, 4, rot, 0, 0, 0, 0, 128, 512));
+                }
+            }
+        }
+        test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(8, 32, 4, 3, 301,
+            true, true, staging, 128, false, GGML_TYPE_F32, 4, 4, 1, 0, 0, 0, 0, 128, 512));
+    }
     // [#139] fused Q/output rotation: rot=1 vs the CPU reference, rot=2 bit-exact vs the separate WHT nodes on the same
     // backend. 4/4 scalar (stream decode widths 1-8, combine across blocks, prefill fallback), trellis 3/3 and 3/2
     // (low-bit tile kernel, stream-k fixups), scalar low-bit widths, f16 / q8_0 / tq6_0 staging, f16 sink.

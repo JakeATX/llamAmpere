@@ -1541,6 +1541,11 @@ struct cmd_params_instance {
                 cparams.sj_kvarn_tail = tail;
             }
             cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+            // SJTAIL: Gemma 4 tail q8_0 (sink inherits), as common_init_result; LLAMA_SJKVARN_GEMMA_Q8TAIL=0 = tq6_0
+            if (common_sjkvarn_gemma_q8tail(model)) {
+                cparams.sj_kvarn_staging_type = GGML_TYPE_Q8_0;
+                cparams.sj_kvarn_sink_type    = GGML_TYPE_COUNT;
+            }
         }
         cparams.embeddings      = embeddings;
         cparams.op_offload      = !no_op_offload;

@@ -10311,7 +10311,7 @@ static void ggml_compute_forward_flash_attn_ext_sj_kvarn(
     // fused rotation (ggml_flash_attn_ext_set_sj_kvarn_rot): plain H256/16 on Q and on the output, same butterfly order
     // as ggml_compute_forward_turbo_wht_f32
     const bool fused_rot = ggml_flash_attn_ext_get_sj_kvarn_rot(dst) == 256;
-    GGML_ASSERT(!fused_rot || (D == 256 && !turbo4_body));
+    GGML_ASSERT(!fused_rot || ((D == 256 || D == 512) && !turbo4_body));
     auto rot256 = [](float * x) {
         for (int h = 1; h < 256; h *= 2) {
             for (int i = 0; i < 256; i += h * 2) {
@@ -10336,7 +10336,7 @@ static void ggml_compute_forward_flash_attn_ext_sj_kvarn(
         const float * pq = (const float *) ((const char *) q->data + iq1*q->nb[1] + iq2*q->nb[2]);
         if (fused_rot) {
             memcpy(qrot.data(), pq, D*sizeof(float));
-            rot256(qrot.data());
+            for (int d = 0; d < D; d += 256) { rot256(qrot.data() + d); }
             pq = qrot.data();
         }
         // mask rows follow the standard flash_attn_ext convention: [n_kv, n_q(padded), ne2 % mask->ne[2], ne3 % mask->ne[3]]
@@ -10453,7 +10453,7 @@ static void ggml_compute_forward_flash_attn_ext_sj_kvarn(
             out[d] = acc[d] * S_inv;
         }
         if (fused_rot) {
-            rot256(out);
+            for (int d = 0; d < D; d += 256) { rot256(out + d); }
         }
         if (ggml_tensor * lse = ggml_flash_attn_ext_get_lse(dst)) { // LSE [H, T]
             ((float *) lse->data)[iq2 + iq1*dst->ne[1]] = Ssum == 0.0f ? -INFINITY : M + logf(Ssum);

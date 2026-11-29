@@ -26,6 +26,8 @@ int llama_fit_params(int argc, char ** argv) {
     llama_backend_init();
     llama_numa_init(params.numa);
 
+    common_sjkvarn_tail_default_apply(params); // SJTAIL: Gemma 4 q8_0 tail, as common_init_result
+
     auto mparams = common_model_params_to_llama(params);
     auto cparams = common_context_params_to_llama(params);
 

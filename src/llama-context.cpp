@@ -3516,7 +3516,16 @@ int32_t llama_sj_kvarn_compress_idle_keep(llama_context * ctx, llama_seq_id seq_
 
 llama_pos llama_sj_kvarn_rm_floor(llama_context * ctx, llama_seq_id seq_id, llama_pos pos) {
     auto * kv = ctx ? llama_sj_kvarn_cache(ctx->get_memory()) : nullptr;
-    return kv && kv->is_sj_kvarn() ? kv->sj_kvarn_rm_floor(seq_id, pos) : pos;
+    if (!kv || !kv->is_sj_kvarn()) { return pos; }
+    pos = kv->sj_kvarn_rm_floor(seq_id, pos);
+    if (auto * sw = dynamic_cast<llama_kv_cache_iswa *>(ctx->get_memory())) {
+        if (seq_id < -1 || (seq_id >= 0 && (uint32_t) seq_id >= kv->get_n_stream())) {
+            return pos;
+        }
+        // fork: an overwritten SWA window needs a fresh prompt, even if the full cache can cut here.
+        if (!sw->get_swa()->sj_kvarn_swa_can_rm(seq_id, pos, -1)) { return 0; }
+    }
+    return pos;
 }
 
 llama_pos llama_sj_kvarn_group_floor(llama_context * ctx, llama_pos pos) {
@@ -3530,6 +3539,14 @@ llama_pos llama_sj_kvarn_group_floor(llama_context * ctx, llama_pos pos) {
 bool llama_sj_kvarn_prefill_cut(llama_context * ctx, llama_seq_id seq_id, llama_pos pos) {
     auto * kv = ctx ? llama_sj_kvarn_cache(ctx->get_memory()) : nullptr;
     if (!kv || !kv->is_sj_kvarn() || pos <= 0) { return false; }
+    auto * sw = dynamic_cast<llama_kv_cache_iswa *>(ctx->get_memory());
+    if (sw && sw->get_swa()->is_sj_kvarn()) {
+        // SJ-KVaRN sliding-window half: the window must still hold the history the cut keeps
+        if (seq_id < 0 || (uint32_t) seq_id >= kv->get_n_stream()) {
+            return false;
+        }
+        if (!sw->get_swa()->sj_kvarn_swa_can_rm(seq_id, pos, -1)) { return false; }
+    }
     return kv->sj_kvarn_prefill_cut(seq_id, pos);
 }
 
@@ -10234,7 +10251,10 @@ class llama_io_read_file : public llama_io_read_i {
     size_t n_bytes() override { return size_read; }
 
     // the sequence/session data runs to the end of the file, so an optional suffix section can be detected
-    size_t n_left() override { return file->size() - file->tell(); }
+    size_t n_left() override {
+        const size_t pos = file->tell();
+        return pos < file->size() ? file->size() - pos : 0;
+    }
 
   private:
     llama_file *         file;
@@ -11739,6 +11759,11 @@ llama_context * llama_init_from_model(llama_model * model, llama_context_params 
                 why = "edge tier: " + why;
             }
         }
+        if (why.empty() && sj && llama_lsa_cfg().mode != llama_lsa_config::OFF && model->hparams.swa_type != LLAMA_SWA_TYPE_NONE &&
+                model->arch != LLM_ARCH_INKLING2 && model->arch != LLM_ARCH_INKLING2_LOOP && model->arch != LLM_ARCH_DFLASH) {
+            // SJ on both iSWA halves: the SWA half is a bounded ring, and LSA-SJ assumes one cell per position
+            why = "SJ-KVaRN on a sliding-window (iSWA) model";
+        }
         if (why.empty()) {
             why = llama_lsa_check_streams(params.n_seq_max); // LLAMA_LSA_MULTI: stream = sequence id < 64
         }
@@ -11751,6 +11776,14 @@ llama_context * llama_init_from_model(llama_model * model, llama_context_params 
     if (params.sj_kvarn_bits_k > 0 || params.sj_kvarn_bits_v > 0) {
         const bool inkling = model->arch == LLM_ARCH_INKLING2 || model->arch == LLM_ARCH_INKLING2_LOOP ||
                 (model->arch == LLM_ARCH_DFLASH && model->hparams.dspark_markov_rank > 0 && model->hparams.swa_type != LLAMA_SWA_TYPE_NONE);
+        if (!inkling && model->hparams.n_layer_kv_from_start >= 0 &&
+                (uint32_t) model->hparams.n_layer_kv_from_start < model->hparams.n_layer_all) {
+            // KV-shared layers (Gemma 3n, Gemma 4 with shared_kv_layers > 0) reach the SJ-KVaRN attention path with no
+            // K/V of their own; that path needs the layer's K/V
+            LLAMA_LOG_ERROR("%s: SJ-KVaRN cache does not support KV-shared layers (%u of %u layers share KV)\n", __func__,
+                    model->hparams.n_layer_all - (uint32_t) model->hparams.n_layer_kv_from_start, model->hparams.n_layer_all);
+            return nullptr;
+        }
         for (uint32_t il = 0; il < model->hparams.n_layer(); ++il) {
             if (!model->hparams.has_kv(il) || model->hparams.is_recr(il)) {
                 continue;
@@ -11766,9 +11799,19 @@ llama_context * llama_init_from_model(llama_model * model, llama_context_params 
                     continue;
                 }
             }
-            if (model->hparams.n_embd_head_k(il) != 256 || model->hparams.n_embd_head_v(il) != 256) {
-                LLAMA_LOG_ERROR("%s: SJ-KVaRN cache requires 256-channel K/V heads (layer %u has %u/%u)\n", __func__,
-                        il, model->hparams.n_embd_head_k(il), model->hparams.n_embd_head_v(il));
+            const uint32_t D = model->hparams.n_embd_head_k(il);
+            if ((D != 256 && D != 512) || model->hparams.n_embd_head_v(il) != D) {
+                LLAMA_LOG_ERROR("%s: SJ-KVaRN cache requires equal 256- or 512-channel K/V heads (layer %u has %u/%u)\n", __func__,
+                        il, D, model->hparams.n_embd_head_v(il));
+                return nullptr;
+            }
+            const bool edge = params.sj_kvarn_edge_layers > 0 &&
+                    (il < params.sj_kvarn_edge_layers || il + params.sj_kvarn_edge_layers >= model->hparams.n_layer());
+            if (D == 512 && ((edge ? params.sj_kvarn_edge_bits_k : params.sj_kvarn_bits_k) != 4 ||
+                             (edge ? params.sj_kvarn_edge_bits_v : params.sj_kvarn_bits_v) != 4 ||
+                             (edge ? params.sj_kvarn_edge_body_type : params.sj_kvarn_body_type) != GGML_TYPE_F32 ||
+                             (params.sj_kvarn_transform && params.sj_kvarn_transform[0]))) {
+                LLAMA_LOG_ERROR("%s: 512-channel SJ-KVaRN requires scalar K4/V4 and the standard rotation\n", __func__);
                 return nullptr;
             }
         }

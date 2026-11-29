@@ -95,7 +95,7 @@ bool ggml_cuda_sj_kvarn_strip_master_stage(ggml_backend_cuda_context & ctx, cons
     return true;
 }
 
-// One block per (record, tile): blockIdx.x = 2*record + is_V. The fp16 tile lives in shared memory
+// One tile per (record, K/V): tile_index = 2*record + is_V. The fp16 tile lives in shared memory
 // token-major ([G][D], exactly the source rows); the balanced value cur(r, c) = M(r, c) / s_col[c] / s_row[r]
 // is recomputed on the fly with IEEE division. K tiles use rows = channels (r = d, c = t), V tiles rows =
 // tokens (r = t, c = d), so for both the per-row quantities (lo, step -> scale/zero) index the row and the
@@ -346,6 +346,7 @@ static __device__ __forceinline__ void sj_kvarn_std_pass_n(const half * tile, fl
         case  64: sj_kvarn_std_pass< 8, col_pass, NT>(tile, s_row, s_col, log_s, s_out, m2_buf, n_vec, sr, sc); break;
         case 128: sj_kvarn_std_pass<16, col_pass, NT>(tile, s_row, s_col, log_s, s_out, m2_buf, n_vec, sr, sc); break;
         case 256: sj_kvarn_std_pass<32, col_pass, NT>(tile, s_row, s_col, log_s, s_out, m2_buf, n_vec, sr, sc); break;
+        case 512: sj_kvarn_std_pass<64, col_pass, NT>(tile, s_row, s_col, log_s, s_out, m2_buf, n_vec, sr, sc); break;
         default: break; // rejected by supports_op
     }
 }
@@ -549,29 +550,34 @@ static __device__ void sj_kvarn_trellis_lb_refit(const half * tile, const float 
 // group of lanes in one warp for any NT that is a multiple of 32), so the record bytes do not depend on NT. The trellis
 // sealers keep the 256-thread instance (per-warp scratch); the scalar body uses a wider block (SEAL08: the 16 balancing
 // iterations are double-pipe bound, and 8 warps per SM leave that pipe idle on latency).
-template <int NT>
-static __global__ void __launch_bounds__(NT, 1) k_sj_kvarn_seal(const char * __restrict__ ksrc, const char * __restrict__ vsrc,
+// max_dim > SJKVARN_SEAL_MAX_DIM (512-channel heads): the [G][D] tile lives in a per-CTA global scratch tile.
+// One record tile (tile_index = 2*record + is_V); k_sj_kvarn_seal below runs one per CTA (wide heads: a CTA loops).
+template <int NT, int max_dim = SJKVARN_SEAL_MAX_DIM>
+static __device__ __forceinline__ void sj_kvarn_seal_record(const char * __restrict__ ksrc, const char * __restrict__ vsrc,
                                     uint8_t * __restrict__ body, const int32_t * __restrict__ desc,
-                                    const sj_kvarn_seal_params p) {
-    extern __shared__ half tile[]; // [G][D] token-major
-    __shared__ float  s_row[SJKVARN_SEAL_MAX_DIM];
-    __shared__ float  s_col[SJKVARN_SEAL_MAX_DIM];
-    __shared__ double log_sr[SJKVARN_SEAL_MAX_DIM];
-    __shared__ double log_sc[SJKVARN_SEAL_MAX_DIM];
-    __shared__ double red_m2[SJKVARN_SEAL_MAX_DIM]; // per-vector m2 of the current balancing pass
-    __shared__ float  q_lo[SJKVARN_SEAL_MAX_DIM];
-    __shared__ float  q_step[SJKVARN_SEAL_MAX_DIM];
-    constexpr bool trellis_ok = NT == SJKVARN_SEAL_THREADS;
+                                    const sj_kvarn_seal_params p, half * global_tile, const int tile_index) {
+    extern __shared__ half shared_tile[]; // [G][D] token-major
+    half * tile = max_dim > SJKVARN_SEAL_MAX_DIM ? global_tile + (size_t) blockIdx.x*p.G*p.D : shared_tile;
+    __shared__ float  s_row[max_dim];
+    __shared__ float  s_col[max_dim];
+    __shared__ double log_sr[max_dim];
+    __shared__ double log_sc[max_dim];
+    __shared__ double red_m2[max_dim]; // per-vector m2 of the current balancing pass
+    __shared__ float  q_lo[max_dim];
+    __shared__ float  q_step[max_dim];
+    constexpr bool trellis_ok = NT == SJKVARN_SEAL_THREADS && max_dim <= SJKVARN_SEAL_MAX_DIM;
     constexpr int  TRW = trellis_ok ? SJKVARN_SEAL_THREADS/32 : 1; // trellis scratch only in the 256-thread instance
     __shared__ float    tr_y[TRW][SJKVARN_TR3_NVAL > SJKVARN_TR_NVAL ? SJKVARN_TR3_NVAL : SJKVARN_TR_NVAL];
     __shared__ float    tr_M[TRW][sj_kvarn_tr::NSTATE];
     __shared__ uint32_t tr_arg[TRW][SJKVARN_TR_ARGW];
 
+    // Wide heads only use scalar records (trellis_ok is false there: no trellis code or shared scratch).
     const bool trellis = trellis_ok && p.trellis; // the host launches trellis bodies on the 256-thread instance only
-    const bool is_V = blockIdx.x & 1;
-    const int  D = p.D, G = p.G;
+    const bool is_V = tile_index & 1;
+    const int  D = max_dim == 512 ? 512 : p.D;
+    const int  G = max_dim == 512 ? 128 : p.G;
     const int  tid = threadIdx.x;
-    int rec  = blockIdx.x >> 1; // record index into body
+    int rec  = tile_index >> 1; // record index into body
     int row0;                   // first source token row of the group
     if (p.compact_output) {
         int physical;
@@ -630,7 +636,7 @@ static __global__ void __launch_bounds__(NT, 1) k_sj_kvarn_seal(const char * __r
     const int C  = is_V ? D : G;
     const int sr = is_V ? D : 1;
     const int sc = is_V ? 1 : D;
-    for (int i = tid; i < SJKVARN_SEAL_MAX_DIM; i += NT) {
+    for (int i = tid; i < max_dim; i += NT) {
         s_row[i] = 1.0f; s_col[i] = 1.0f; log_sr[i] = 0.0; log_sc[i] = 0.0;
     }
     __syncthreads();
@@ -778,6 +784,28 @@ static __global__ void __launch_bounds__(NT, 1) k_sj_kvarn_seal(const char * __r
     }
 }
 
+template <int NT, int max_dim = SJKVARN_SEAL_MAX_DIM>
+static __global__ void __launch_bounds__(NT, 1) k_sj_kvarn_seal(const char * __restrict__ ksrc, const char * __restrict__ vsrc,
+                                    uint8_t * __restrict__ body, const int32_t * __restrict__ desc,
+                                    const sj_kvarn_seal_params p, half * global_tile = nullptr, const int n_tiles = 0) {
+    if constexpr (max_dim > SJKVARN_SEAL_MAX_DIM) {
+        int tile_end = n_tiles;
+        if (desc != nullptr) {
+            const int B = desc[GGML_SJKVARN_DESC_B], B_old = desc[GGML_SJKVARN_DESC_B_OLD];
+            const int n_new = B > B_old ? (B - B_old)/p.G : 0;
+            const int64_t active_tiles = int64_t(2)*p.hkv*n_new;
+            if (active_tiles < tile_end) { tile_end = (int) active_tiles; }
+        }
+        for (int tile_index = blockIdx.x; tile_index < tile_end; tile_index += gridDim.x) {
+            sj_kvarn_seal_record<NT, max_dim>(ksrc, vsrc, body, desc, p, global_tile, tile_index);
+            // All threads must finish this record before this CTA reuses its tile and metadata.
+            __syncthreads();
+        }
+    } else {
+        sj_kvarn_seal_record<NT, max_dim>(ksrc, vsrc, body, desc, p, global_tile, blockIdx.x);
+    }
+}
+
 // Each thread converts one 128-value block in the existing rotation basis.
 static __global__ void k_tiered_tq_seal(const char * K, const char * V, char * body,
         const int32_t * desc, sj_kvarn_seal_params p) {
@@ -855,7 +883,8 @@ bool ggml_cuda_sj_kvarn_seal_supported(const ggml_tensor * op) {
     const int32_t G = ggml_get_op_params_i32(op, 1);
     const int32_t bits_k = ggml_get_op_params_i32(op, 2);
     const int32_t bits_v = ggml_get_op_params_i32(op, 3);
-    if (D < 32 || D > SJKVARN_SEAL_MAX_DIM || (D & (D - 1)) != 0) return false;
+    if (D < 32 || D > 512 || (D & (D - 1)) != 0) return false;
+    if (D == 512 && (G != 128 || bits_k != 4 || bits_v != 4 || ggml_get_op_params_i32(op, 7) != GGML_TYPE_F32)) return false;
     if (ggml_get_op_params_i32(op, 7) == GGML_TYPE_TURBO4_0 && D % QK_TURBO4 != 0) return false;
     if (ggml_get_op_params_i32(op, 7) == GGML_TYPE_I16) {
         for (const int32_t bits : {bits_k, bits_v}) {
@@ -942,7 +971,7 @@ static void sj_kvarn_seal_impl(ggml_backend_cuda_context & ctx, ggml_tensor * ds
         const int v = e ? atoi(e) : SJKVARN_SEAL_WIDE_DEFAULT;
         return v == 256 || v == 512 || v == 1024 ? v : SJKVARN_SEAL_WIDE_DEFAULT;
     }();
-    GGML_ASSERT(smem <= smem_max);
+    GGML_ASSERT(p.D == 512 || smem <= smem_max);
 
     const int n_rec = p.hkv * n_groups;
     if (n_rec == 0) {
@@ -964,7 +993,15 @@ static void sj_kvarn_seal_impl(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     }
     const int32_t * seal_desc = p.n_groups_max > 0 ? (const int32_t *) desc->data : nullptr;
     const int nt = p.trellis ? SJKVARN_SEAL_THREADS : seal_threads;
-    if (nt == 1024) {
+    ggml_cuda_pool_alloc<half> wide_tile(ctx.pool());
+    if (p.D == 512) {
+        // Bound wide scratch to 16 MiB even when the descriptor covers a large context.
+        GGML_ASSERT(!master); // strip master layout is 256-channel only
+        const int n_blocks = std::min(2*n_rec, 128);
+        half * wide_scratch = wide_tile.alloc((size_t) n_blocks*p.G*p.D);
+        k_sj_kvarn_seal<SJKVARN_SEAL_THREADS, 512><<<n_blocks, SJKVARN_SEAL_THREADS, 0, ctx.stream()>>>(
+            (const char *) k->data, (const char *) v->data, output, seal_desc, p, wide_scratch, 2*n_rec);
+    } else if (nt == 1024) {
         k_sj_kvarn_seal<1024><<<2*n_rec, 1024, smem, ctx.stream()>>>((const char *) k->data, (const char *) v->data, output, seal_desc, p);
     } else if (nt == 512) {
         k_sj_kvarn_seal<512><<<2*n_rec, 512, smem, ctx.stream()>>>((const char *) k->data, (const char *) v->data, output, seal_desc, p);

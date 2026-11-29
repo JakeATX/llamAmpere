@@ -35,14 +35,14 @@ void ggml_cuda_flash_attn_ext_mma_sj_kvarn_case(ggml_backend_cuda_context & ctx,
 
     GGML_ASSERT(dst->src[5] != nullptr && dst->src[6] != nullptr);
     GGML_ASSERT(ggml_get_op_params_i32(KQV, 5) == ((4 << 8) | 4) && "SJ-KVaRN CUDA path: 4-bit K and V only");
-    GGML_ASSERT(DKQ == 256 && DV == 256);
+    GGML_ASSERT((DKQ == 256 || DKQ == 512) && DV == DKQ);
     GGML_ASSERT(dst->src[1]->type == GGML_TYPE_F16 || dst->src[1]->type == GGML_TYPE_Q8_0 || dst->src[1]->type == GGML_TYPE_TQ6_0);
     GGML_ASSERT(dst->src[2]->type == GGML_TYPE_F16 || dst->src[2]->type == GGML_TYPE_Q8_0 || dst->src[2]->type == GGML_TYPE_TQ6_0);
 
     const int  nthreads       = ggml_cuda_fattn_mma_get_nthreads      (DKQ, DV, ncols, cc);
     const int  nbatch_fa      = ggml_cuda_fattn_mma_get_nbatch_fa     (DKQ, DV, ncols, type_K, cc); // [#39] same per-K-type value as the kernel
-    const int  nbatch_K2      = ggml_cuda_fattn_mma_get_nbatch_K2     (DKQ, DV, ncols, cc);
-    const int  nbatch_V2      = ggml_cuda_fattn_mma_get_nbatch_V2     (DKQ, DV, ncols, cc);
+    const int  nbatch_K2      = DKQ == 512 ? DKQ/2 : ggml_cuda_fattn_mma_get_nbatch_K2(DKQ, DV, ncols, cc);
+    const int  nbatch_V2      = DV == 512 ? DV/2 : ggml_cuda_fattn_mma_get_nbatch_V2(DKQ, DV, ncols, cc);
     const int  nbatch_combine = ggml_cuda_fattn_mma_get_nbatch_combine(DKQ, DV, ncols, cc);
     const bool Q_in_reg       = ggml_cuda_fattn_mma_get_Q_in_reg      (DKQ, DV, ncols, cc);
 
@@ -157,6 +157,14 @@ extern DECL_FATTN_MMA_SJKVARN_CASE(256, 256, 4, 4);
 extern DECL_FATTN_MMA_SJKVARN_CASE(256, 256, 4, 2);
 extern DECL_FATTN_MMA_SJKVARN_CASE(256, 256, 8, 1);
 
+extern DECL_FATTN_MMA_SJKVARN_CASE(512, 512, 1, 8);
+extern DECL_FATTN_MMA_SJKVARN_CASE(512, 512, 2, 8);
+extern DECL_FATTN_MMA_SJKVARN_CASE(512, 512, 4, 8);
+extern DECL_FATTN_MMA_SJKVARN_CASE(512, 512, 2, 4);
+extern DECL_FATTN_MMA_SJKVARN_CASE(512, 512, 4, 4);
+extern DECL_FATTN_MMA_SJKVARN_CASE(512, 512, 4, 2);
+extern DECL_FATTN_MMA_SJKVARN_CASE(512, 512, 8, 1);
+
 // fattn-sjkvarn-direct.cuh (template-instances/fattn-mma-sjkvarn-direct-instance.cu): register-streaming decode kernel
 // for n_q <= 8 at GQA <= 8; GGML_SJKVARN_NO_DIRECT=1 falls back to the shared-memory tile kernel below.
 bool ggml_cuda_flash_attn_ext_sj_kvarn_direct_supported(const ggml_tensor * dst);
@@ -270,8 +278,13 @@ static void ggml_cuda_flash_attn_ext_mma_sj_kvarn_switch_ncols2(ggml_backend_cud
     if (gqa_ratio > 4) {
         if (n_q <= 1) { ggml_cuda_flash_attn_ext_mma_sj_kvarn_case<DKQ, DV, 1, 8>(ctx, dst); return; }
         if (n_q <= 2) { ggml_cuda_flash_attn_ext_mma_sj_kvarn_case<DKQ, DV, 2, 8>(ctx, dst); return; }
-        if (n_q <= 4) { ggml_cuda_flash_attn_ext_mma_sj_kvarn_case<DKQ, DV, 4, 8>(ctx, dst); return; }
-        ggml_cuda_flash_attn_ext_mma_sj_kvarn_case<DKQ, DV, 8, 8>(ctx, dst);
+        // Wide heads keep Q in shared memory as well as the full decoded K/V tile.
+        if constexpr (DKQ == 512) {
+            ggml_cuda_flash_attn_ext_mma_sj_kvarn_case<DKQ, DV, 4, 8>(ctx, dst);
+        } else {
+            if (n_q <= 4) { ggml_cuda_flash_attn_ext_mma_sj_kvarn_case<DKQ, DV, 4, 8>(ctx, dst); return; }
+            ggml_cuda_flash_attn_ext_mma_sj_kvarn_case<DKQ, DV, 8, 8>(ctx, dst);
+        }
         return;
     }
     if (gqa_ratio > 2) {
@@ -298,10 +311,13 @@ static inline bool ggml_cuda_flash_attn_ext_sj_kvarn_supported(const int cc, con
     if (!turing_mma_available(cc) || mask == nullptr || Q->ne[3] != 1) {
         return false;
     }
-    if (Q->ne[0] != 256 || V->ne[0] != 256 || (K->type != GGML_TYPE_F16 && K->type != GGML_TYPE_Q8_0 && K->type != GGML_TYPE_TQ6_0) || (V->type != GGML_TYPE_F16 && V->type != GGML_TYPE_Q8_0 && V->type != GGML_TYPE_TQ6_0)) {
+    if ((Q->ne[0] != 256 && Q->ne[0] != 512) || V->ne[0] != Q->ne[0] || (Q->ne[0] == 512 && K->ne[0] != 512) || (K->type != GGML_TYPE_F16 && K->type != GGML_TYPE_Q8_0 && K->type != GGML_TYPE_TQ6_0) || (V->type != GGML_TYPE_F16 && V->type != GGML_TYPE_Q8_0 && V->type != GGML_TYPE_TQ6_0)) {
         return false;
     }
     const int bits = ggml_get_op_params_i32(dst,5);
+    if (Q->ne[0] == 512 && (!ampere_mma_available(cc) || bits != ((4 << 8) | 4) || ggml_get_op_params_i32(dst, 7) != GGML_TYPE_F32)) {
+        return false;
+    }
     if (bits != ((4 << 8) | 4)) {
         if (bits != ((4 << 8) | 3) && bits != ((3 << 8) | 3) && bits != ((4 << 8) | 2) && bits != ((2 << 8) | 4) && bits != ((3 << 8) | 2) && bits != ((2 << 8) | 2)) {
             return false;

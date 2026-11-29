@@ -200,7 +200,8 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
     // KV-shared layers do not write to the KV cache, so prune non-output token rows before the first KV-shared layer
     bool prune_shared = crop_before_nextn(inp_out_ids) &&
                         hparams.n_layer_kv_from_start > 0 && hparams.n_layer_kv_from_start < n_layer &&
-                        !cparams.embeddings && cparams.n_seq_max == 1;
+                        !cparams.embeddings && cparams.n_seq_max == 1 &&
+                        !inp_attn->sj_base; // SJ-KVaRN per-half inputs carry their own masks: no pruned copy
     for (int il = (int) hparams.n_layer_kv_from_start; prune_shared && il <= n_layer; ++il) {
         prune_shared = !cparams.embeddings_layer_inp[il];
     }

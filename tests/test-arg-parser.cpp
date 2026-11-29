@@ -1020,6 +1020,15 @@ static void test(void) {
         }
     }
 
+    {
+        argv = {"binary_name", "-m", "model_file.gguf", "--no-spec-mb-mtp"};
+        common_params exact;
+        exact.sampling.spec_lossy = true;
+        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), exact, LLAMA_EXAMPLE_PERPLEXITY));
+        assert(!exact.sampling.spec_lossy && exact.sampling.spec_lossy_explicit);
+        assert(exact.speculative.types == std::vector<common_speculative_type>{COMMON_SPECULATIVE_TYPE_NONE});
+    }
+
     // MTP drafter attention window: off by default, the default context params carry no window,
     // and the cparams helper leaves them untouched when the flags are absent
     assert(spec_defaults.speculative.draft.attn_window == 0);
