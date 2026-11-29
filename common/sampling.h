@@ -258,8 +258,8 @@ bool common_sampler_reasoning_budget_force(struct common_sampler * gsmpl);
 // tokens kept for the answer under a limit of `limit` generated tokens; reserve -1 = auto, 0 = off
 int32_t common_answer_reserve(int32_t limit, int32_t reserve);
 // passthrough tracker of the think block (prefill included); it is not in any chain and never changes logits, so
-// the fast sampling paths stay on. nullptr when the request has no think tags or the reserve is off
-llama_sampler * common_reasoning_tracker_init(const struct llama_model * model, const common_params_sampling & params);
+// the fast sampling paths stay on. nullptr when the request has no think tags or (unless forced) the reserve is off
+llama_sampler * common_reasoning_tracker_init(const struct llama_model * model, const common_params_sampling & params, bool force = false);
 // close the think block now: force the chain's own budget sampler or, if the chain has none, move *tracker into the
 // chain and force it. Before a move the caller must drop any backend sampler of the sequence (llama_set_sampler
 // nullptr): the chain is replaced by a CPU copy. true when forcing started

@@ -2185,8 +2185,8 @@ int32_t common_answer_reserve(int32_t limit, int32_t reserve) {
     return std::min(reserve, limit);
 }
 
-llama_sampler * common_reasoning_tracker_init(const struct llama_model * model, const common_params_sampling & params) {
-    if (params.reasoning_answer_reserve == 0 || params.reasoning_budget_start.empty() ||
+llama_sampler * common_reasoning_tracker_init(const struct llama_model * model, const common_params_sampling & params, bool force) {
+    if ((!force && params.reasoning_answer_reserve == 0) || params.reasoning_budget_start.empty() ||
             params.reasoning_budget_end.empty() || params.reasoning_budget_forced.empty()) {
         return nullptr;
     }

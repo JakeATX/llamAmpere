@@ -5660,7 +5660,9 @@ private:
         slot.think_loop_reset();
         slot.n_predict_max = task.params.n_predict != -1 ? task.params.n_predict : params_base.n_predict;
         slot.answer_reserve = -1;
-        slot.think_tracker.reset(slot.smpl ? common_reasoning_tracker_init(model_tgt, task.params.sampling) : nullptr);
+        slot.think_tracker.reset(slot.smpl
+                ? common_reasoning_tracker_init(model_tgt, task.params.sampling, server_think_loop_period() > 0)
+                : nullptr);
 
         slot.sj_kvarn_accepted_end = -1;
         slot.sj_kvarn_idle_pending = false;
@@ -5766,9 +5768,9 @@ private:
             } else {
                 bool    fire   = false;
                 int32_t period = 0;
+                slot.think_run_n   = result.tok == slot.think_run_tok ? slot.think_run_n + 1 : 1;
+                slot.think_run_tok = result.tok;
                 if (think_loop_n > 0) {
-                    slot.think_run_n   = result.tok == slot.think_run_tok ? slot.think_run_n + 1 : 1;
-                    slot.think_run_tok = result.tok;
                     if (looped && slot.loop_guard.period == 1) {
                         looped = false;
                     }
@@ -5781,7 +5783,9 @@ private:
                     for (int p = 2; p <= THINK_LOOP_PERIOD_MAX; ++p) {
                         auto & m = slot.think_match[p];
                         m = n >= p && result.tok == slot.think_hist[(n - p) % THINK_LOOP_PERIOD_MAX] ? m + 1 : 0;
-                        if (!fire && m + p >= std::max(think_loop_r * p, THINK_LOOP_PERIOD_MIN_RUN)) {
+                        // a constant run has primitive period 1 and is left to LLAMA_SERVER_THINK_LOOP_CLOSE
+                        if (!fire && slot.think_run_n < p &&
+                                int64_t(m) + p >= std::max<int64_t>(int64_t(think_loop_r) * p, THINK_LOOP_PERIOD_MIN_RUN)) {
                             fire = true; period = p;
                         }
                     }
@@ -5803,7 +5807,15 @@ private:
                                 period, result.tok, (int) slot.stats.n_gen);
                         slot.stats.think_loop_closed = true;
                         slot.stats.think_loop_period = period;
-                        slot.loop_guard = {};
+                        // period-guard close (period >= 2) always resets loop_guard. The default CLOSE (period 1) path resets it only with
+                        // LLAMA_THINK_LOOP_GUARD_RESET=1 (think-loop-guard fix, opt-in until its gate TW-THINKLOOP-GUARD is exercised).
+                        static const bool think_close_guard_reset = [] {
+                            const char * v = getenv("LLAMA_THINK_LOOP_GUARD_RESET");
+                            return v != nullptr && atoi(v) != 0;
+                        }();
+                        if (period >= 2 || think_close_guard_reset) {
+                            slot.loop_guard = {};
+                        }
                     }
                     slot.think_tracker.reset(tracker);
                     slot.think_loop_reset();
