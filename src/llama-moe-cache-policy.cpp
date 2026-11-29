@@ -67,7 +67,7 @@ bool llama_moe_cache_parse_mib_list(const char * text, std::vector<double> & mib
     while (*p) {
         char * end = nullptr;
         const double v = strtod(p, &end);
-        if (end == p || v < 0.0) {
+        if (end == p || !std::isfinite(v) || v < 0.0) {
             return false;
         }
         mib.push_back(v);
@@ -175,6 +175,8 @@ bool llama_moe_cache_heat::load() {
         for (float & x : r) {
             if (!std::isfinite(x) || x < 0.0f) {
                 x = 0.0f;
+            } else if (x > 1.0f) {
+                x = 1.0f; // a use rate per decode row
             }
         }
     }
@@ -241,10 +243,13 @@ bool llama_moe_cache_heat::save() {
         fwrite(r.data(), sizeof(float), r.size(), f) == r.size();
     ok = fclose(f) == 0 && ok;
     if (ok) {
+#ifdef _WIN32
         std::remove(path.c_str()); // Windows rename does not replace
+#endif
         ok = std::rename(tmp.c_str(), path.c_str()) == 0;
     }
     if (!ok) {
+        std::remove(tmp.c_str());
         LLAMA_LOG_WARN("%s: [HEAT] failed to save %s\n", __func__, path.c_str());
         return false;
     }
