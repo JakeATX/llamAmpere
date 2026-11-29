@@ -30568,8 +30568,8 @@ static int run_nvfp4_dense_hmma_check() {
 
     std::vector<dense_shape> shapes = {
         { "edge_m1_k64",       1,    64, { 1, 3, 17 },                              false, false, 1.00f,    0.0f, false, true  },
-        // Non-16-multiple M-tail (M>=1024, K<1024) hitting ALL 5 BN tile configs (BN=8/16/32/64/128) naturally
-        { "edge_m1027_k576",1027,   576, { 1, 5, 8, 16, 32, 40, 64, 130 },          false, false, 1.00f,    0.0f, false, true  },
+        // Non-16-multiple M-tail (M>=1024, K<1024) hitting ALL 5 BN tile configs (BN=8/16/32/64/128) naturally (bench=true -> m2)
+        { "edge_m1027_k576",1027,   576, { 1, 5, 8, 16, 32, 40, 64, 130 },          false, true,  1.00f,    0.0f, false, true  },
         // BM=128 M-tail (M > 6144, non-128-multiple, K<1024) for BN=64 config
         { "edge_m6150_k576",6150,   576, { 40, 64 },                                false, false, 0.05f,    0.0f, false, true  },
         // K=6144 (v[5] in k_nvfp4_x_to_f16_1pass) at N=5, 8 (hits HMMA spec-decode verify)
@@ -30586,11 +30586,11 @@ static int run_nvfp4_dense_hmma_check() {
         { "ggml_out2k_1k",  2048,  1024, { 1, 5, 8 },                               false, false, 0.02f, 1000.0f, false, true  },
         // M4 small-M attn_k/v + M3 kv_2048 boundary (T=5,6,7,8) + MJ3 T=16/24/32 4-user verify coverage
         { "attn_1024x4096", 1024,  4096, { 1, 2, 4, 5, 8, 16, 24, 32, 64, 512 },    false, true,  0.05f,    0.0f, false, true  },
-        { "attn_1024x5120", 1024,  5120, { 1, 2, 4, 5, 8, 16, 24, 32, 64, 512 },    false, true,  0.05f,    0.0f, false, true  },
+        { "attn_1024x5120", 1024,  5120, { 1, 2, 3, 4, 5, 8, 16, 24, 32, 64, 512 }, false, true,  0.05f,    0.0f, false, true  },
         { "kv_2048x5120",   2048,  5120, { 1, 5, 6, 7, 8 },                         false, true,  0.05f,    0.0f, false, true  },
         { "k576_2304x576",  2304,   576, { 1, 5, 8, 16, 32, 64, 512, 1024 },        false, true,  0.05f,    0.0f, false, true  },
         { "l8b_4096x4096",  4096,  4096, { 1, 5, 8, 16, 24, 32, 64, 512, 1024 },    false, true,  0.05f,    0.0f, false, true  },
-        { "q27_5120x5120",  5120,  5120, { 1, 5, 8, 16, 24, 32, 64, 512, 1024 },    false, true,  0.05f,    0.0f, false, true  },
+        { "q27_5120x5120",  5120,  5120, { 1, 3, 4, 5, 8, 16, 24, 32, 64, 512, 1024 }, false, true, 0.05f,  0.0f, false, true  },
         { "l70_8192x8192",  8192,  8192, { 1, 5, 8, 16, 24, 32, 64, 512, 1024 },    false, true,  0.05f,    0.0f, false, true  },
         { "l8b_14336x4096",14336,  4096, { 1, 5, 8, 16, 24, 32, 64, 512, 1024 },    false, true,  0.05f,    0.0f, false, true  },
         { "l8b_4096x14336", 4096, 14336, { 1, 5, 8, 16, 24, 32, 64, 512, 1024 },    false, true,  0.05f,    0.0f, false, true  },
@@ -30771,8 +30771,7 @@ static int run_nvfp4_dense_hmma_check() {
             const double rel_l2 = (sum_sq_ref > 0.0) ? sqrt(sum_sq_err / sum_sq_ref) : sqrt(sum_sq_err);
             const bool hmma_active = dense_on && (
                 (N == 1 && t1_on) ||
-                (N >= 5 && N <= 8 && verify_on && M >= 1024 && !(N < 8 && M < 2048 && K >= 1024)) ||
-                (N >= 9 && K < 1024 && M >= 1024));
+                (N >= 5 && K < 1024 && M >= 1024 && (N > 8 || verify_on)));
             const double legacy_out_tol = 1.35 * sqrt(64.0 / (double) K); // Q8_1 block-32 wipes 62/K terms (~0.45 at K=576, ~0.34 at K=1024)
             const double tol = (dense_on && N == 1 && t1_on) ? 1e-4
                              : hmma_active                   ? 3e-3

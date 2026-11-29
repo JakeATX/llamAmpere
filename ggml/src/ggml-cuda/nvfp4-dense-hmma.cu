@@ -1,11 +1,11 @@
 // Ampere (sm_80 / sm_86) Dense NVFP4 (MUL_MAT) Acceleration Suite:
 //   - T=1 decode (opt-in GGML_CUDA_NVFP4_DENSE_T1=1): 2-stage per-warp cp.async.cg.16 ring, direct FP32 activations
-//   - T=5..8 speculative verify (M >= 2048, or T=8 & M >= 1024): BM=64, BN=8, STAGES=3, ldmatrix.x2, HMMA.16816.F16.F16
-//   - Small-K (K < 1024, M >= 1024, N >= 5) spec-decode & prefill: BM/BN auto-selected in {(64,8),(64,16),(64,32),(128,64),(64,128)}
+//   - Small-K (K < 1024, M >= 1024, N >= 5) spec-decode & prefill: BM/BN auto-selected in
+//     {(64,8),(64,16),(64,32),(128,64),(64,128)}, 8-tile L2 swizzle (1.39x-2.13x faster than BOTH MMQ and MMVQ)
 //   - Dynamic per-row BK=64 power-of-2 exponent boost (2^S, S in [0..14]) eliminates FP16 subnormal underflow
 //     on ggml-quantized small block scales (~0.008) and UE4M3 subnormals even under 1000x activation outliers
-//   - N <= 4, N <= 7 with M < 2048 & K >= 1024, and N >= 9 with K >= 1024 stay on legacy MMVQ/MMQ
-// Kill switch: GGML_CUDA_NVFP4_DENSE_HMMA=0 restores legacy MMVQ/MMQ.
+//   - K >= 1024 routes to Ampere MMVQ (N <= 4) / INT8 IMMA.16832 MMQ (N >= 5 via MMVQ_NMAX(nvfp4)=4, 1.73x-5.70x over old MMVQ)
+// Kill switches: GGML_CUDA_NVFP4_DENSE_HMMA=0 disables HMMA; GGML_MMVQ_NMAX=nvfp4=8 restores legacy MMVQ widths 5..8.
 
 #include "nvfp4-dense-hmma.cuh"
 #include "nvfp4-x-f16.cuh"
@@ -92,26 +92,16 @@ bool ggml_cuda_nvfp4_dense_hmma_can_run(
             return false;
         }
     } else {
-        // Data-backed RTX 3090 (300 W) cudaEvent ABBA dispatch regime (100% wins, 0 regressions):
-        //   (a) Spec-decode verify (N = 5..8): HMMA beats legacy MMVQ by 1.09x-3.57x for M >= 2048
-        //       (and 1.37x-1.65x for M >= 1024 at N == 8), gated by GGML_CUDA_NVFP4_DENSE_VERIFY.
-        //   (b) Small-K (K < 1024, M >= 1024, N >= 5): HMMA beats legacy MMVQ/MMQ by 1.39x-3.32x
-        //       across spec-decode AND prefill (e.g. K=576).
-        //   N <= 4, N <= 7 with M < 2048 & K >= 1024, and N >= 9 with K >= 1024 route to legacy MMVQ/MMQ.
-        if (N < 5) {
+        // Data-backed RTX 3090 (300 W) 3-way ABCCBA (HMMA vs MMVQ vs MMQ[nvfp4=4]) dispatch:
+        //   - K >= 1024: INT8 IMMA.16832 MMQ (with Ampere MMVQ_NMAX(nvfp4)=4) beats both MMVQ (1.73x-5.70x)
+        //     and FP16 HMMA (1.08x-3.50x) at N >= 5; stay on MMVQ/MMQ.
+        //   - K < 1024 && M >= 1024 && N >= 5: FP16 HMMA beats BOTH MMVQ (2.00x-3.32x) and MMQ (1.39x-2.13x)
+        //     across spec-decode AND prefill (e.g. K=576).
+        if (N < 5 || K >= 1024 || M < 1024) {
             return false;
         }
-        if (N <= 8) {
-            if (!nvfp4_dense_verify_enabled()) {
-                return false;
-            }
-            if (M < 1024 || (N < 8 && M < 2048 && K >= 1024)) {
-                return false;
-            }
-        } else {
-            if (K >= 1024 || M < 1024) {
-                return false;
-            }
+        if (N <= 8 && !nvfp4_dense_verify_enabled()) {
+            return false;
         }
     }
     if (dst->op == GGML_OP_MUL_MAT && ggml_get_op_params_i32(dst, 1) != GGML_HINT_NONE) {
@@ -448,7 +438,7 @@ static __global__ void __launch_bounds__(128, 4) k_nvfp4_dense_t1_glu(
 //   - Bit-exact in-register NVFP4 -> FP16 * 2^(S-7) + Ampere HMMA.16816.F16.F16
 //   - Per-row BK=64 dynamic power-of-2 boost S in [0..14] undone via exact fmaf(..., 2^-S, ...) on FP32 drain
 //   - Configs:
-//       (BM=64,  BN=8,   STAGES=3, NTHR=128, MINB=4): 12.0 KB dyn SMEM, ldmatrix.x2 (T=2..8 verify)
+//       (BM=64,  BN=8,   STAGES=3, NTHR=128, MINB=4): 12.0 KB dyn SMEM, ldmatrix.x2 (T=5..8 verify)
 //       (BM=64,  BN=16,  STAGES=3, NTHR=128, MINB=4): 15.0 KB dyn SMEM, ldmatrix.x4 (T=9..16)
 //       (BM=64,  BN=32,  STAGES=3, NTHR=128, MINB=4): 21.0 KB dyn SMEM, ldmatrix.x4 (T=17..32 & moderate-M T=48..96)
 //       (BM=128, BN=64,  STAGES=3, NTHR=256, MINB=2): 42.0 KB dyn SMEM, ldmatrix.x4 (T=33..96)
