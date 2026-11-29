@@ -34,6 +34,7 @@ jobs:
       actions: write
 
     strategy:
+      fail-fast: false
       matrix:
         include:
           # CTK >= 13.5 bundles CCCL >= 3.5; omit GGML_CUDA_CCCL_VERSION for those versions.
