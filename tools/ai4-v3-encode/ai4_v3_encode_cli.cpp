@@ -14,7 +14,7 @@ static void print_usage(const char * prog) {
            "  %s --in <f32_or_bf16.bin> --out <encoded.bin> --M <rows> --K <cols> --fmt <fmt>\n"
            "       [--in-dtype f32|bf16] [--hess <f64_KxK.bin>] [--hess-triu <f32_triu.bin>]\n"
            "       [--imatrix-diag <f32_or_f64_K.bin>] [--pis <f32_K.bin>]\n"
-           "       [--ldlq-mode auto|blk128|mm|sub16|sub32] [--mm-iters <n>] [--refine-passes <1|2>]\n"
+           "       [--ldlq-mode auto|blk128|blk8|mm|sub16|sub32] [--mm-iters <n>] [--refine-passes <1|2>]\n"
            "       [--no-hess-scale] [--damp <float>] [--no-auto-damp] [--cos-guard <float>]\n"
            "       [--gdn-name <gguf_tensor_name>] [--cpu-only] [--no-verify] [--min-cos <float>]\n"
            "  %s --bench [--M <rows>] [--K <cols>] [--iters <n>]\n"
@@ -50,6 +50,7 @@ static bool write_file_exact(const std::string & path, const void * src, size_t 
 
 static ai4_v3_ldlq_mode parse_ldlq_mode(const std::string & s) {
     if (s == "blk128") return AI4_V3_LDLQ_BLK128;
+    if (s == "blk8")   return AI4_V3_LDLQ_BLK8;
     if (s == "mm")     return AI4_V3_LDLQ_MM_VITERBI;
     if (s == "sub16")  return AI4_V3_LDLQ_SUBBLK16;
     if (s == "sub32")  return AI4_V3_LDLQ_SUBBLK32;
@@ -163,30 +164,35 @@ int main(int argc, char ** argv) {
                     for (int64_t j = 0; j < K; ++j) Hi[j] += vi * v[(size_t) j];
                 }
             }
-            for (ggml_type t : { GGML_TYPE_AIT5_U, GGML_TYPE_AI65NL }) {
+            for (ggml_type t : { GGML_TYPE_AIT3_U2, GGML_TYPE_AIT5_U, GGML_TYPE_AI65NL }) {
                 const size_t nb = ai4_v3_tensor_nbytes(t, M, K);
                 if (nb == 0) continue;
                 ai4_v3_hess_plan plan;
                 if (!ai4_v3_build_hess_plan_fp64(H_full.data(), K, ai4_v3_rot_size(t, K), t, 0.05, nullptr, plan)) {
                     ++failures; continue;
                 }
-                ai4_v3_encode_opts o;
-                o.ldlq_mode = AI4_V3_LDLQ_AUTO; o.mm_iters = 2; o.refine_passes = 2; o.hess_scale = true;
-                std::vector<uint8_t> c_buf(nb), g_buf(nb), g_buf2(nb);
-                float ms = 0.0f, ms2 = 0.0f;
-                if (!ai4_v3_cpu_encode_tensor_ex(t, W.data(), M, K, &plan, nullptr, o, c_buf.data(), nb) ||
-                    ai4_v3_cuda_encode_tensor_ex(t, W.data(), M, K, &plan, nullptr, o, g_buf.data(), nb, &ms) != 0 ||
-                    ai4_v3_cuda_encode_tensor_ex(t, W.data(), M, K, &plan, nullptr, o, g_buf2.data(), nb, &ms2) != 0) {
-                    ++failures; continue;
+                std::vector<ai4_v3_ldlq_mode> modes = ai4_v3_is_aitk_type(t)
+                    ? std::vector<ai4_v3_ldlq_mode>{ AI4_V3_LDLQ_BLK128, AI4_V3_LDLQ_BLK8 }
+                    : std::vector<ai4_v3_ldlq_mode>{ AI4_V3_LDLQ_AUTO };
+                for (ai4_v3_ldlq_mode md : modes) {
+                    ai4_v3_encode_opts o;
+                    o.ldlq_mode = md; o.mm_iters = 0; o.refine_passes = 2; o.hess_scale = true;
+                    std::vector<uint8_t> c_buf(nb), g_buf(nb), g_buf2(nb);
+                    float ms = 0.0f, ms2 = 0.0f;
+                    if (!ai4_v3_cpu_encode_tensor_ex(t, W.data(), M, K, &plan, nullptr, o, c_buf.data(), nb) ||
+                        ai4_v3_cuda_encode_tensor_ex(t, W.data(), M, K, &plan, nullptr, o, g_buf.data(), nb, &ms) != 0 ||
+                        ai4_v3_cuda_encode_tensor_ex(t, W.data(), M, K, &plan, nullptr, o, g_buf2.data(), nb, &ms2) != 0) {
+                        ++failures; continue;
+                    }
+                    const bool det = (memcmp(g_buf.data(), g_buf2.data(), nb) == 0);
+                    const auto st_c = ai4_v3_verify_dequant_cpu(t, W.data(), c_buf.data(), nb, M, K, 0.93, true);
+                    const auto st_g = ai4_v3_verify_dequant_cpu(t, W.data(), g_buf.data(), nb, M, K, 0.93, true);
+                    const bool ok = det && st_c.ok && st_g.ok && std::abs(st_c.sqnr_db - st_g.sqnr_db) < 0.25;
+                    printf("PARITY %-12s (H-m%d) | CPU=%.2f dB (cos=%.5f) | GPU=%.2f dB (cos=%.5f, %.2f ms) | det2x=%s | %s\n",
+                           ggml_type_name(t), (int) md, st_c.sqnr_db, st_c.min_cos, st_g.sqnr_db, st_g.min_cos, ms,
+                           det ? "EXACT" : "DIFF", ok ? "PASS" : "FAIL");
+                    if (!ok) ++failures;
                 }
-                const bool det = (memcmp(g_buf.data(), g_buf2.data(), nb) == 0);
-                const auto st_c = ai4_v3_verify_dequant_cpu(t, W.data(), c_buf.data(), nb, M, K, 0.93, true);
-                const auto st_g = ai4_v3_verify_dequant_cpu(t, W.data(), g_buf.data(), nb, M, K, 0.93, true);
-                const bool ok = det && st_c.ok && st_g.ok && std::abs(st_c.sqnr_db - st_g.sqnr_db) < 0.25;
-                printf("PARITY %-12s (fullH)| CPU=%.2f dB (cos=%.5f) | GPU=%.2f dB (cos=%.5f, %.2f ms) | det2x=%s | %s\n",
-                       ggml_type_name(t), st_c.sqnr_db, st_c.min_cos, st_g.sqnr_db, st_g.min_cos, ms,
-                       det ? "EXACT" : "DIFF", ok ? "PASS" : "FAIL");
-                if (!ok) ++failures;
             }
         }
         // Also verify Hessian-LDLQ GPU<->CPU parity on AIF25_V3 with realistic aperiodic outliers!
@@ -340,6 +346,7 @@ int main(int argc, char ** argv) {
     const int rb = ai4_v3_rot_size(type, K);
     float gpu_ms = 0.0f;
     double used_damp = -1.0;
+    std::string resolved_mode = mode_str;
     ai4_v3_verify_stats st;
 
     for (size_t attempt = 0; attempt < damp_ladder.size(); ++attempt) {
@@ -366,6 +373,22 @@ int main(int argc, char ** argv) {
                 continue;
             }
             plan_ptr = &plan;
+            if (ai4_v3_is_aitk_type(type)) {
+                const bool use_b8 = ai4_v3_plan_prefers_aitk_blk8(plan_ptr, opts);
+                if (opts.ldlq_mode == AI4_V3_LDLQ_AUTO) {
+                    resolved_mode = use_b8 ? "auto->blk8" : "auto->blk128";
+                } else {
+                    resolved_mode = mode_str;
+                }
+                if (attempt == 0 && use_b8) {
+                    float max_g8 = 0.0f;
+                    for (float g : plan.intra_gain_blk8_db) max_g8 = std::max(max_g8, g);
+                    fprintf(stderr, "[ai4-v3-encode] AITk intra-128 blk8 LDLQ engaged (%s, H_diag max/med=%.1fx, max_g8=%.2f dB)\n",
+                            resolved_mode.c_str(), plan.h_diag_max_over_med, max_g8);
+                }
+            }
+        } else {
+            resolved_mode = "unwt";
         }
 
         gpu_ms = 0.0f;
@@ -405,7 +428,7 @@ int main(int argc, char ** argv) {
     if (opts.verify_cpu) {
         const char * htag = (used_damp < 0.0) ? "unwt" : (has_full_h ? "fullH" : "diagH");
         printf("[ai4-v3-encode] %s %lldx%lld (%s d=%.3f m=%s) -> %zu B (%.2f ms) | SQNR=%.2f dB | rel_rmse=%.4f | min_cos=%.5f | NaNs=%lld | %s\n",
-               ggml_type_name(type), (long long) M, (long long) K, htag, std::max(0.0, used_damp), mode_str.c_str(),
+               ggml_type_name(type), (long long) M, (long long) K, htag, std::max(0.0, used_damp), resolved_mode.c_str(),
                out_bytes, gpu_ms, st.sqnr_db, st.rel_rmse, st.min_cos, (long long) st.nan_count, st.ok ? "PASS" : "FAIL");
         if (!st.ok) {
             fprintf(stderr, "ERROR: CPU roundtrip verification FAILED (min_cos=%.5f < %.3f or NaNs=%lld)\n",

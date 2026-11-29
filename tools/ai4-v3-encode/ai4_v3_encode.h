@@ -21,7 +21,8 @@ enum ai4_v3_ldlq_mode {
     AI4_V3_LDLQ_MM_VITERBI = 1, // Inter-128 Block-LDLQ + intra-128 MM-Viterbi proximal polish on exact S_ch
     AI4_V3_LDLQ_SUBBLK16   = 2, // Inter-128 Block-LDLQ + intra-128 sub-block windowed Viterbi-LDLQ (blk_w=16)
     AI4_V3_LDLQ_SUBBLK32   = 3, // Inter-128 Block-LDLQ + intra-128 sub-block windowed Viterbi-LDLQ (blk_w=32)
-    AI4_V3_LDLQ_AUTO       = 4, // Per-chunk optimal: SUBBLK16 if intra-128 gain > 0.45 dB, else MM-Viterbi
+    AI4_V3_LDLQ_AUTO       = 4, // Per-format optimal: AIF25 SUBBLK16/MM; AITk auto-switches to BLK8 on outlier Hessians
+    AI4_V3_LDLQ_BLK8       = 5, // Inter-128 Block-LDLQ + intra-128 8-col tile-to-tile LDLQ for AITk (0 broken tiles)
 };
 
 struct ai4_v3_encode_opts {
@@ -56,6 +57,8 @@ struct ai4_v3_hess_plan {
     double  damp_used    = 0.05;
     bool    is_diag_only = false; // True when constructed from diagonal imatrix h_I
     bool    for_aif25    = false; // True when intra-128 sub-block G uses AIF25_V3 Viterbi pair permutation
+    bool    for_aitk     = false; // True when type is AITk (enables intra-128 8-col tile-to-tile G_sub8)
+    double  h_diag_max_over_med = 1.0; // Pre-rotation H_diag max / median ratio (outlier detector)
 
     // Outer inter-128 upper-unit block reverse Cholesky:
     // - Full H: U_rot [K * K] row-major FP32
@@ -65,10 +68,12 @@ struct ai4_v3_hess_plan {
 
     // Per-128-chunk exact Schur complements S_ch [(K/128) * 128 * 128] in rotated column order
     std::vector<float> S_ch;
-    std::vector<float> S_lam_max;     // [K/128] max eigenvalue of S_ch (for guaranteed MM-Viterbi descent)
-    std::vector<float> intra_gain_db; // [K/128] exact theoretical intra-128 sub-blk16 gain (dB)
+    std::vector<float> S_lam_max;          // [K/128] max eigenvalue of S_ch (for guaranteed MM-Viterbi descent)
+    std::vector<float> intra_gain_db;      // [K/128] exact theoretical intra-128 sub-blk16 gain (dB)
+    std::vector<float> intra_gain_blk8_db; // [K/128] exact theoretical intra-128 blk8 tile-LDLQ gain (dB)
 
-    // Precomputed intra-128 sub-block reverse Cholesky feedback matrices [(K/128) * 128 * 128] in Viterbi step order
+    // Precomputed intra-128 sub-block reverse Cholesky feedback matrices [(K/128) * 128 * 128]
+    std::vector<float> G_sub8;  // Rotated column order (for AITk 16x8 independent trellis tiles)
     std::vector<float> G_sub16;
     std::vector<float> G_sub32;
 
@@ -124,6 +129,9 @@ bool ai4_v3_build_hess_plan_diag_fp64(
 void ai4_v3_finalize_chunk_schur_cpu(
         int64_t bk, const double * Sk_f64, double lam_fallback,
         ai4_v3_hess_plan & plan);
+
+// Returns true when AITk should use intra-128 8-column tile-to-tile LDLQ (explicit BLK8 or AUTO on outlier Hessian).
+bool ai4_v3_plan_prefers_aitk_blk8(const ai4_v3_hess_plan * plan, const ai4_v3_encode_opts & opts);
 
 // Exact Qwen 3.5 GDN V-head permutation (16, 3, 128) -> (3, 16, 128).
 bool ai4_v3_permute_qwen35_gdn_f32(const char * tensor_name, const float * src, float * dst, int64_t M, int64_t K);

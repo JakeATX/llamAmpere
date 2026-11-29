@@ -299,12 +299,109 @@ static void test_qwen35_gdn_permutation() {
     printf("  Qwen 3.5 GDN V-head permutation: PASS\n");
 }
 
+static void test_aitk_blk8_extreme_outlier_and_u2_span() {
+    printf("[test-v3-encoder-cpu] 6. AITk blk8 intra-128 tile-LDLQ on 100,000x rank-1 outlier Hessian + AUTO trigger + U2 span...\n");
+    std::mt19937 rng(20261129);
+    std::normal_distribution<float> nd(0.0f, 0.04f);
+
+    struct Case { ggml_type t; int64_t M; int64_t K; const char * name; };
+    const Case cases[] = {
+        { GGML_TYPE_AIT3_U2, 16, 1280, "ait3_u2(2span)" },
+        { GGML_TYPE_AIT5_U,  16,  512, "ait5_u"         },
+    };
+
+    for (const auto & cs : cases) {
+        const int64_t M = cs.M, K = cs.K;
+        const size_t nb = ai4_v3_tensor_nbytes(cs.t, M, K);
+        CHECK(nb > 0, "valid tensor_nbytes for blk8 outlier test");
+        std::vector<float> W((size_t) M * (size_t) K);
+        for (auto & x : W) x = nd(rng);
+
+        // Flat H = I must NOT trigger blk8 in AUTO mode
+        std::vector<double> H_flat((size_t) K * (size_t) K, 0.0);
+        for (int64_t i = 0; i < K; ++i) H_flat[(size_t) i * (size_t) K + (size_t) i] = 1.0;
+        ai4_v3_hess_plan plan_flat;
+        CHECK(ai4_v3_build_hess_plan_fp64(H_flat.data(), K, ai4_v3_rot_size(cs.t, K), cs.t, 0.05, nullptr, plan_flat),
+              "flat plan build");
+        ai4_v3_encode_opts o_auto;
+        o_auto.ldlq_mode = AI4_V3_LDLQ_AUTO; o_auto.mm_iters = 0; o_auto.refine_passes = 2;
+        CHECK(!ai4_v3_plan_prefers_aitk_blk8(&plan_flat, o_auto), "AUTO stays off blk8 on flat H=I");
+
+        // Extreme rank-1 100,000x single-channel outlier Hessian (models Qwen 27B blk.3.attn_q ch 3994!)
+        std::vector<double> H_out((size_t) K * (size_t) K, 0.0);
+        for (int64_t i = 0; i < K; ++i) H_out[(size_t) i * (size_t) K + (size_t) i] = 1.0;
+        const int64_t hot_col = (K >= 1280) ? 173 : 173; // inside chunk 1 (cols 128..255)
+        H_out[(size_t) hot_col * (size_t) K + (size_t) hot_col] = 100000.0;
+        // Also add mild cross-span coupling so U2 span re-propagation is exercised on K=1280
+        for (int64_t i = 0; i < K; ++i) {
+            if (i == hot_col) continue;
+            const double c = (i == (hot_col + 640) % K) ? 200.0 : 0.0;
+            if (c != 0.0) {
+                H_out[(size_t) hot_col * (size_t) K + (size_t) i] = c;
+                H_out[(size_t) i * (size_t) K + (size_t) hot_col] = c;
+                H_out[(size_t) i * (size_t) K + (size_t) i] += 5.0;
+            }
+        }
+
+        ai4_v3_hess_plan plan;
+        CHECK(ai4_v3_build_hess_plan_fp64(H_out.data(), K, ai4_v3_rot_size(cs.t, K), cs.t, 0.01, nullptr, plan),
+              "outlier plan build");
+        CHECK(plan.h_diag_max_over_med > 50000.0, "h_diag_max_over_med detects 100,000x outlier");
+        CHECK(ai4_v3_plan_prefers_aitk_blk8(&plan, o_auto), "AUTO selects blk8 on 100,000x outlier Hessian");
+
+        ai4_v3_encode_opts o128 = o_auto; o128.ldlq_mode = AI4_V3_LDLQ_BLK128;
+        ai4_v3_encode_opts o8   = o_auto; o8.ldlq_mode   = AI4_V3_LDLQ_BLK8;
+
+        std::vector<uint8_t> b128(nb), b8(nb), bauto(nb);
+        CHECK(ai4_v3_cpu_encode_tensor_ex(cs.t, W.data(), M, K, &plan, nullptr, o128,   b128.data(),  nb), "blk128 encode");
+        CHECK(ai4_v3_cpu_encode_tensor_ex(cs.t, W.data(), M, K, &plan, nullptr, o8,     b8.data(),    nb), "blk8 encode");
+        CHECK(ai4_v3_cpu_encode_tensor_ex(cs.t, W.data(), M, K, &plan, nullptr, o_auto, bauto.data(), nb), "auto encode");
+        CHECK(memcmp(b8.data(), bauto.data(), nb) == 0, "AUTO matches explicit blk8 byte-for-byte on outlier");
+
+        auto eval_h_err = [&](const std::vector<uint8_t> & buf) -> std::pair<double, double> {
+            std::vector<float> deq((size_t) M * (size_t) K);
+            for (int64_t g = 0; g < M / 16; ++g) {
+                CHECK(ggml_ai4_dequantize_slab(cs.t, buf.data(), K, g, deq.data() + (size_t) g * 16u * (size_t) K), "deq");
+            }
+            double sig = 0.0, err = 0.0;
+            for (int64_t r = 0; r < M; ++r) {
+                const float * wr = W.data() + (size_t) r * (size_t) K;
+                const float * dr = deq.data() + (size_t) r * (size_t) K;
+                for (int64_t i = 0; i < K; ++i) {
+                    const double wi = wr[i], ei = wr[i] - dr[i];
+                    const double * Hi = H_out.data() + (size_t) i * (size_t) K;
+                    double hwi = 0.0, hei = 0.0;
+                    for (int64_t j = 0; j < K; ++j) {
+                        const double hij = Hi[j];
+                        if (hij == 0.0) continue;
+                        hwi += hij * wr[j];
+                        hei += hij * (wr[j] - dr[j]);
+                    }
+                    sig += wi * hwi;
+                    err += ei * hei;
+                }
+            }
+            return { 10.0 * std::log10(sig / std::max(err, 1e-30)), err / std::max(sig, 1e-30) };
+        };
+
+        auto [db128, rel128] = eval_h_err(b128);
+        auto [db8,   rel8]   = eval_h_err(b8);
+        const double err_red_pct = (1.0 - rel8 / std::max(rel128, 1e-30)) * 100.0;
+        const auto st8 = ai4_v3_verify_dequant_cpu(cs.t, W.data(), b8.data(), nb, M, K, 0.90, true);
+        printf("  %-14s 100,000x outlier: blk128=%.2f dB -> blk8=%.2f dB (error reduction = -%.1f%%, min_cos=%.5f, NaNs=%lld)\n",
+               cs.name, db128, db8, err_red_pct, st8.min_cos, (long long) st8.nan_count);
+        CHECK(st8.nan_count == 0, "0 NaNs in blk8");
+        CHECK(err_red_pct > 50.0, "blk8 cuts outlier H-weighted error by >50%% vs blk128");
+    }
+}
+
 int main() {
     test_all_4_formats_roundtrip();
     test_diag_imatrix_intra_block_ldlq();
     test_full_hess_ldlq_gain();
     test_pre_hadamard_pis();
     test_qwen35_gdn_permutation();
+    test_aitk_blk8_extreme_outlier_and_u2_span();
     if (g_failures == 0) {
         printf("\n[test-v3-encoder-cpu] ALL CPU TESTS PASSED (failures=0)\n");
         return 0;
