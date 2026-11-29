@@ -271,6 +271,11 @@ public:
     //
 
     uint32_t get_size()     const;
+
+    // --slot-ctx: init_full() sizes the worst-case graph over at most this many cells (0 = the whole cache)
+    // (padded up to the decode n_kv step, see LLAMA_NK_KV_PAD)
+    void     set_reserve_cap(uint32_t cells);
+    uint32_t get_reserve_cap() const         { return reserve_cap; }
     uint32_t get_n_seq_max() const;
     uint32_t get_n_stream() const;
     std::vector<uint32_t> get_layer_ids() const;
@@ -707,6 +712,7 @@ private:
     // n_groups_seq records in total, shared by all streams, and prepare() refuses a ubatch that would need more.
     bool     sj_kvarn_paged        = false;
     bool     sj_kvarn_shared_pool  = false; // --kv-unified: one budget shared by all streams
+    uint32_t reserve_cap           = 0;     // set_reserve_cap()
     uint32_t sj_kvarn_n_groups_seq = 0;     // logical groups one stream can address
     uint32_t sj_kvarn_kv_rows      = 0;     // rows per stream of the K/V tensors (sink + ring + f16 sink rows)
     std::vector<int32_t>  sj_kvarn_free;    // free pool records (stack)

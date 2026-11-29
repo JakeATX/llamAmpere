@@ -1213,7 +1213,26 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         // fork (INKMU2): 24ink-mu4 keeps the model on the GPU but its 4 x 106K context leaves no room for the drafter
         // (common/preset.cpp): drafter off unless --card-drafter on, as on the small cards
         const bool ink_card = string_ends_with(params.card_preset, "ink") || params.card_preset == "24ink-mu4";
-        if (ink_card && (ink24 ? params.card_drafter == "off" : params.card_drafter != "on")) {
+        // fork (INKMU4X) LLAMA_MU4_DRAFTER=1 (default off): 24ink-mu4 keeps its drafter when the estimate says it fits.
+        // Estimate (MiB) = model file + 631 + 1,449 per 106,496 tokens of -c + drafter (600 + 500 per slot), against
+        // 23,552 - 256. Fitted on RTX 3090 peaks at 4 x 106K with SJ-KVaRN 4/4: 4.4 bpw 2/3/4 slots 17,235 / 18,545 /
+        // 20,133 without and 18,799 / 20,623 / 22,655 with the drafter; 5.4 bpw 4 slots 23,083 without. So a 4.4 bpw
+        // file keeps it at 4 slots, a 5.4 bpw file only up to 2. No estimate (remote model, no file): off, as before.
+        bool mu4_fit = false;
+        if (const char * e = std::getenv("LLAMA_MU4_DRAFTER"); e && std::string(e) == "1" &&
+                params.card_preset == "24ink-mu4" && params.card_drafter == "auto" && !spec_off &&
+                params.speculative.draft.mparams.path.compare(0, 7, "@model/") == 0 && !params.model.path.empty()) {
+            std::error_code ec;
+            const auto bytes = std::filesystem::file_size(params.model.path, ec);
+            if (!ec && params.n_ctx > 0) {
+                const int64_t est = (int64_t) (bytes >> 20) + 631 + (int64_t) params.n_ctx * 1449 / 106496 +
+                    600 + 500 * (int64_t) params.n_parallel;
+                mu4_fit = est <= 23552 - 256;
+                LOG_INF("card preset 24ink-mu4: LLAMA_MU4_DRAFTER=1, estimate %" PRId64 " MiB with the drafter: %s\n", est,
+                        mu4_fit ? "fits, drafter on" : "does not fit, drafter off");
+            }
+        }
+        if (ink_card && !mu4_fit && (ink24 ? params.card_drafter == "off" : params.card_drafter != "on")) {
             if (params.speculative.draft.mparams.path.compare(0, 7, "@model/") == 0) {
                 const bool mu4 = params.card_preset == "24ink-mu4";
                 LOG_INF("card preset %s: drafter off (%s; --card-drafter on forces it)\n", params.card_preset.c_str(),
@@ -6031,6 +6050,24 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
+        {"--spec-ngram-cache-adaptive"},
+        "ngram-cache adaptive draft depth: the per-round draft cap moves between --spec-ngram-cache-n-min-adaptive and "
+        "--spec-ngram-cache-n-max with the acceptance history (the draft-mtp-adaptive controller) (default: off)",
+        [](common_params & params) {
+            params.speculative.ngram_cache.adaptive = true;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--spec-ngram-cache-n-min-adaptive"}, "N",
+        string_format("ngram-cache adaptive draft depth: lowest depth and starting depth (default: %d)", params.speculative.ngram_cache.n_min_adaptive),
+        [](common_params & params, int value) {
+            if (value < 1 || value > 1024) {
+                throw std::invalid_argument("ngram-cache n-min-adaptive must be between 1 and 1024 inclusive");
+            }
+            params.speculative.ngram_cache.n_min_adaptive = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
         {"--spec-n-rs-seq"}, "N",
         "recurrent-state snapshots per sequence kept by the target context for in-place rollback of partial draft "
         "acceptances on GDN/SSM (hybrid) models, -1 = derive from the drafters: draft n-max for MTP/EAGLE3/DFlash/DSpark, "
@@ -6041,6 +6078,19 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 throw std::invalid_argument("spec-n-rs-seq must be between -1 and 1024 inclusive");
             }
             params.speculative.n_rs_seq_override = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--spec-ngram-cache-hot-frac"}, "F",
+        string_format("ngram-cache hot list: fraction of static and read-only dynamic lookup cache files kept resident in RAM, highest-utility n-grams first; "
+            "the rest stays on disk (only a 16-byte index entry each) and is read on first use; reduces steady-state RAM; writable dynamic caches stay fully resident; 0 = load the whole file (default: %.2f)",
+            (double) params.speculative.ngram_cache.hot_frac),
+        [](common_params & params, const std::string & value) {
+            const float f = std::stof(value);
+            if (!(f >= 0.0f && f <= 1.0f)) {
+                throw std::invalid_argument("ngram-cache hot fraction must be between 0 and 1 inclusive");
+            }
+            params.speculative.ngram_cache.hot_frac = f;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(

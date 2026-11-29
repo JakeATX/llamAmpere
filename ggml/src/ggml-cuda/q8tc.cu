@@ -2,6 +2,7 @@
 #include "q8tc.cuh"
 #include "q8tc-db.cuh"
 #include "q8tc-sk.cuh"
+#include "q8tc-wide.cuh"
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 #include "q8tc-kern.cuh"
 #endif
@@ -194,7 +195,8 @@ static bool q8tc_mu() {
 }
 
 bool ggml_cuda_q8tc_wide_takes(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, int cc) {
-    if (!q8tc_mu() || ggml_cuda_q8tc_mode() == 0 || src0->type != GGML_TYPE_Q8_0) {
+    // [MUSPEED Q8TC-W32] GGML_CUDA_Q8TC_W32=1 takes the same products as one launch (q8tc-wide.cu)
+    if (!(q8tc_mu() || ggml_cuda_q8tc_w32_on()) || ggml_cuda_q8tc_mode() == 0 || src0->type != GGML_TYPE_Q8_0) {
         return false;
     }
     const int64_t T = src1->ne[1];
@@ -216,7 +218,8 @@ bool ggml_cuda_q8tc_wide_takes(const ggml_tensor * src0, const ggml_tensor * src
 }
 
 bool ggml_cuda_q8tc_wide(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
-    if (!q8tc_mu()) {
+    const bool w32 = ggml_cuda_q8tc_w32_on();
+    if (!q8tc_mu() && !w32) {
         return false;
     }
     if (ggml_cuda_q8tc_mode() == 0) {
@@ -235,6 +238,24 @@ bool ggml_cuda_q8tc_wide(ggml_backend_cuda_context & ctx, const ggml_tensor * sr
     const int ns = (int) ((T + 7)/8);
     const int64_t sx = (int64_t) (src1->nb[1]/sizeof(float)), sd = (int64_t) (dst->nb[1]/sizeof(float));
     const int nb = (int) (src0->ne[0]/QK8_0);
+    if (w32) {
+        // [MUSPEED Q8TC-W32] all T columns in one launch: each weight tile is read once (the slices below read it ns times)
+        q8a16_args a{};
+        a.n = 1;
+        a.vx[0] = (const char *) src0->data;
+        a.x[0] = (const float *) src1->data;
+        a.dst[0] = (float *) dst->data;
+        a.srow[0] = (int64_t) src0->nb[1];
+        a.nrows[0] = (int) src0->ne[1];
+        a.sx[0] = sx;
+        a.sd[0] = sd;
+        if (ggml_cuda_q8tc_w32_try(ctx, a, (int) T, nb, src0, false)) {
+            return true;
+        }
+        if (!q8tc_mu()) {
+            return false;
+        }
+    }
     for (int s = 0, c0 = 0; s < ns; ++s) {
         const int w = (int) (T/ns) + (s < T % ns ? 1 : 0);
         q8a16_args a{};

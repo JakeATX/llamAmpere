@@ -1572,12 +1572,37 @@ static void test(void) {
         }
     }
 
+    assert(common_params().speculative.ngram_cache.hot_frac == 0.0f);
+    argv = {"binary_name", "-m", "model_file.gguf", "--spec-ngram-cache-hot-frac", "0.25"};
+    common_params hot_params;
+    assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), hot_params, LLAMA_EXAMPLE_SERVER));
+    assert(hot_params.speculative.ngram_cache.hot_frac == 0.25f);
+    for (const auto * bad_frac : {"-0.1", "1.1", "nan", "inf"}) {
+        argv = {"binary_name", "-m", "model_file.gguf", "--spec-ngram-cache-hot-frac", bad_frac};
+        common_params invalid_hot;
+        assert(!common_params_parse(argv.size(), list_str_to_char(argv).data(), invalid_hot, LLAMA_EXAMPLE_SERVER));
+    }
+
     // n-gram drafters request recurrent-state snapshots for in-place rollback (draft width, capped at 8);
     // --spec-n-rs-seq overrides, 0 = checkpoint restore on every partial acceptance
     argv = {"binary_name", "-m", "model_file.gguf", "--spec-type", "ngram-cache", "--spec-ngram-cache-n-max", "7"};
     common_params ngram_rs_params;
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), ngram_rs_params, LLAMA_EXAMPLE_SPECULATIVE));
     assert(ngram_rs_params.speculative.need_n_rs_seq() == 7);
+    assert(!ngram_rs_params.speculative.ngram_cache.adaptive);
+    argv = {"binary_name", "-m", "model_file.gguf", "--spec-type", "ngram-cache", "--spec-ngram-cache-adaptive",
+            "--spec-ngram-cache-n-max", "7", "--spec-ngram-cache-n-min-adaptive", "4"};
+    common_params ngram_depth_params;
+    assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), ngram_depth_params, LLAMA_EXAMPLE_SPECULATIVE));
+    assert(ngram_depth_params.speculative.ngram_cache.adaptive);
+    assert(ngram_depth_params.speculative.ngram_cache.n_min_adaptive == 4);
+    assert(ngram_depth_params.speculative.need_n_rs_seq() == 7);
+    for (const char * floor : {"0", "1025"}) {
+        argv = {"binary_name", "-m", "model_file.gguf", "--spec-ngram-cache-n-min-adaptive", floor};
+        common_params invalid_ngram_depth;
+        assert(!common_params_parse(argv.size(), list_str_to_char(argv).data(), invalid_ngram_depth, LLAMA_EXAMPLE_SPECULATIVE));
+    }
+
     ngram_rs_params.speculative.ngram_cache.n_max = 0;
     assert(ngram_rs_params.speculative.need_n_rs_seq() == 8);   // the drafter's built-in default width
     ngram_rs_params.speculative.ngram_cache.n_max = 32;

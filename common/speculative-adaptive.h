@@ -324,3 +324,41 @@ struct common_speculative_tpm {
         return d;
     }
 };
+
+// Adaptive draft depth for the n-gram cache drafter (--spec-ngram-cache-adaptive): the controller above, fed only
+// with the rounds that say something about the cap. The n-gram drafter stops on its own as soon as no confident
+// continuation exists, so most of its drafts are shorter than the cap. A fully accepted draft that stopped below the
+// cap says nothing about whether a deeper cap would pay, and a miss in such a draft would have happened under any
+// cap at or above the draft's length: neither moves the depth. Only drafts that reached the cap are fed to the
+// controller (full accept = climb streak, a miss = drop pressure), as every MTP draft is.
+struct common_speculative_ngram_depth {
+    common_speculative_adaptive ctrl;
+
+    int n_max = 1; // ceiling (--spec-ngram-cache-n-max)
+    int n_min = 1; // floor and starting depth (--spec-ngram-cache-n-min-adaptive)
+
+    void reset(int n_max_, int n_min_) {
+        n_max = std::max(1, n_max_);
+        n_min = std::min(std::max(1, n_min_), n_max);
+        ctrl.reset(n_max, n_min);
+    }
+
+    // the draft cap for the next round
+    int cap() const {
+        return ctrl.n_cur;
+    }
+
+    // feed one verified round: n_cap = the cap the draft was made with, n_draft = tokens drafted,
+    // n_accepted = tokens the target accepted. Returns false for a round that was not fed (empty or neutral).
+    bool update(int n_cap, int n_draft, int n_accepted) {
+        if (n_draft <= 0) {
+            return false;
+        }
+        n_accepted = std::max(0, std::min(n_accepted, n_draft));
+        if (n_draft < n_cap) {
+            return false; // stopped below the cap: the cap did not limit this draft, neutral
+        }
+        ctrl.update(n_draft, n_accepted, n_max, n_min);
+        return true;
+    }
+};

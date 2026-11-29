@@ -61,8 +61,11 @@ typedef std::unordered_map<llama_token, int32_t> common_ngram_cache_part;
 // n-gram -> empirical distribution of following tokens
 typedef std::unordered_map<common_ngram, common_ngram_cache_part, common_ngram_hash_function> common_ngram_cache;
 
+struct common_ngram_cache_cold;
+
 struct common_ngram_cache_limits {
     uint64_t max_entries = UINT64_MAX;
+    uint64_t max_continuations = UINT64_MAX;
     uint64_t continuations_left = UINT64_MAX;
 
     common_ngram_cache_limits() = default;
@@ -84,7 +87,7 @@ struct common_ngram_cache_limits {
 // Changes in the middle need a complete rebuild.
 void common_ngram_cache_update(
     common_ngram_cache & ngram_cache, int ngram_min, int ngram_max, std::vector<llama_token> & inp_data, int nnew, bool print_progress, size_t n_max = 0,
-    const common_ngram_cache * admitted = nullptr, common_ngram_cache_limits * limits = nullptr);
+    const common_ngram_cache * admitted = nullptr, common_ngram_cache_limits * limits = nullptr, common_ngram_cache_cold * cold = nullptr);
 
 // Try to draft tokens from ngram caches.
 // inp:                the tokens generated so far.
@@ -96,7 +99,8 @@ void common_ngram_cache_update(
 // nc_static:          ngram cache generated from a large text corpus, used for validation.
 void common_ngram_cache_draft(
     std::vector<llama_token> & inp, std::vector<llama_token> & draft, int n_draft, int ngram_min, int ngram_max,
-    common_ngram_cache & nc_context, common_ngram_cache & nc_dynamic, common_ngram_cache & nc_static);
+    common_ngram_cache & nc_context, common_ngram_cache & nc_dynamic, common_ngram_cache & nc_static,
+    common_ngram_cache_cold * cold_dynamic = nullptr, common_ngram_cache_cold * cold_static = nullptr);
 
 // Persistence
 //
@@ -184,7 +188,7 @@ void common_ngram_cache_prune(common_ngram_cache & ngram_cache, size_t n_max);
 bool common_ngram_cache_sync_file(
     const std::string & filename, common_ngram_cache & ngram_cache, common_ngram_cache & ngram_cache_delta,
     size_t n_max, const common_ngram_cache_vocab_id & vocab_id, std::string & err, bool * from_disk = nullptr,
-    uint64_t max_entries = UINT64_MAX, uint64_t max_continuations = UINT64_MAX, bool fallback_to_delta = false);
+    uint64_t max_entries = UINT64_MAX, uint64_t max_continuations = UINT64_MAX, bool fallback_to_delta = false, common_ngram_cache_cold * cold = nullptr);
 
 // Save an ngram cache to a file (vocab identity unknown). Logs on failure.
 // ngram_cache: the ngram cache to save.
@@ -202,8 +206,76 @@ common_ngram_cache common_ngram_cache_load(const std::string & filename);
 // ngram_cache_add:    the ngram cache to add to ngram_cache_target.
 // n_max:              stop adding keys at this size; existing keys still merge, no pruning (0 = unlimited).
 void common_ngram_cache_merge(common_ngram_cache & ngram_cache_target, common_ngram_cache & ngram_cache_add, size_t n_max = 0,
-    common_ngram_cache_limits * limits = nullptr);
+    common_ngram_cache_limits * limits = nullptr, common_ngram_cache_cold * cold = nullptr);
 
 // Collect a saved cache and live delta; drop delta pairs that the bounded result did not retain.
 void common_ngram_cache_refresh(common_ngram_cache & live, common_ngram_cache & saved, common_ngram_cache & delta, size_t n_max,
+    uint64_t max_entries = UINT64_MAX, uint64_t max_continuations = UINT64_MAX);
+
+// Approximate heap bytes of an ngram cache (nodes and bucket arrays of the nested unordered_maps, libstdc++ layout).
+size_t common_ngram_cache_mem_bytes(const common_ngram_cache & ngram_cache);
+
+//
+// Hot list (lazy, partially resident cache file)
+//
+// A large cache file does not have to be resident as a whole. common_ngram_cache_load_file_hot keeps the
+// hot_frac highest-utility n-grams of the file (same ranking as common_ngram_cache_prune) in an ordinary
+// common_ngram_cache and leaves the rest in the file: the cold store keeps the file open and holds only a sorted
+// index of 16 bytes per cold n-gram (hash, offset). A lookup that misses the resident cache asks the cold store,
+// and a hit is read back from the file (pread) and promoted into the resident cache (lazy promotion), so it is
+// answered from RAM from then on. Promoted entries are never demoted: the resident set is the hot list plus every
+// n-gram the workload has touched, never more than the whole file.
+//
+// The file is validated completely at open (header, vocab identity, every entry, payload checksum), like
+// common_ngram_cache_load_file. The open descriptor keeps the opened file when the path is replaced afterwards
+// (atomic rename by a sync). Rewriting the file in place while it is open is not supported; every entry read back
+// is validated again, so it gives misses (or entries of the new content under the same n-gram), never a crash.
+//
+// Memory: only steady state is reduced. A checkpoint or shutdown sync of the dynamic cache still merges with the
+// whole file in memory (common_ngram_cache_sync_file), so the peak at a sync is that of the fully resident cache.
+struct common_ngram_cache_cold {
+    common_ngram_cache_cold() = default;
+    ~common_ngram_cache_cold();
+
+    common_ngram_cache_cold(const common_ngram_cache_cold &) = delete;
+    common_ngram_cache_cold & operator=(const common_ngram_cache_cold &) = delete;
+    common_ngram_cache_cold(common_ngram_cache_cold && other) noexcept;
+    common_ngram_cache_cold & operator=(common_ngram_cache_cold && other) noexcept;
+
+    // look ngram up; on a hit part receives its continuations and true is returned
+    bool find(const common_ngram & ngram, common_ngram_cache_part & part);
+
+    // insert every cold n-gram that is not already in ngram_cache (materializes the whole file)
+    void materialize_into(common_ngram_cache & ngram_cache, size_t n_max = 0, common_ngram_cache_limits * limits = nullptr) const;
+
+    size_t size()        const { return keys.size(); }
+    bool   empty()       const { return keys.empty(); }
+    size_t index_bytes() const { return keys.capacity()*sizeof(uint64_t) + offsets.capacity()*sizeof(uint64_t); }
+
+    void clear();
+
+    // statistics
+    uint64_t n_lookups = 0; // find() calls
+    uint64_t n_hits    = 0; // find() calls that found the n-gram
+
+    // implementation details, set by common_ngram_cache_load_file_hot
+    int                   fd      = -1;  // the open cache file (POSIX); cold entries are read with pread()
+    uint32_t              n_vocab = 0;   // vocab size the entries are validated against when read back (0 = unknown)
+    uint64_t              n_data  = 0;   // size of the file when it was opened and validated
+    std::vector<uint8_t>  buf;           // file content instead of fd (Windows, and during the load)
+    std::vector<uint64_t> keys;          // sorted n-gram hashes of the cold entries
+    std::vector<uint64_t> offsets;       // offsets[i]: file offset of the entry with hash keys[i]
+
+    bool read_at(uint64_t off, void * dst, size_t len) const;
+    bool read_entry(uint64_t off, const llama_token * want, common_ngram & ngram, common_ngram_cache_part & part) const;
+};
+
+// Load a cache file as hot list + cold store.
+// hot_frac: fraction of the file's n-grams kept resident, in (0, 1]; at least one n-gram is hot when the file has any.
+// n_max:    if > 0, only the n_max highest-utility n-grams of the file are kept at all (as common_ngram_cache_prune),
+//           the hot list is hot_frac of those.
+// returns the same statuses as common_ngram_cache_load_file; on anything but OK hot and cold are left empty.
+common_ngram_cache_load_status common_ngram_cache_load_file_hot(
+    const std::string & filename, common_ngram_cache & hot, common_ngram_cache_cold & cold,
+    double hot_frac, size_t n_max, const common_ngram_cache_vocab_id & vocab_id, std::string & err,
     uint64_t max_entries = UINT64_MAX, uint64_t max_continuations = UINT64_MAX);

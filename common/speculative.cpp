@@ -5414,6 +5414,17 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
     common_ngram_cache ngram_cache_dynamic;
     common_ngram_cache ngram_cache_static;
     common_ngram_cache_limits limits_dynamic;
+    common_ngram_cache_cold cold_dynamic;
+    common_ngram_cache_cold cold_static;
+
+    // adaptive draft depth (--spec-ngram-cache-adaptive), per sequence
+    bool adaptive = false;
+    std::vector<common_speculative_ngram_depth> depth;
+    std::vector<int>      n_cap_last;    // cap of the last draft of the sequence
+    std::vector<int>      n_draft_last;  // tokens of the last draft of the sequence (0 = none pending)
+    std::vector<uint64_t> n_rounds_cap;  // verified rounds per cap [0, n_draft]
+    uint64_t              n_rounds_fed     = 0;
+    uint64_t              n_rounds_neutral = 0;
 
     // writeback of the dynamic cache, see sync() and checkpoint_poll()
     bool               save_dynamic = false; // params.save_dynamic and a path to write to
@@ -5504,15 +5515,54 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
                     this->params.max_entries_context, this->params.max_continuations_context);
         }
 
+        adaptive = this->params.adaptive;
+        if (adaptive) {
+            // a floor below n_min would make the drafter discard every draft made at the floor
+            int n_floor = this->params.n_min_adaptive;
+            if (this->params.n_min > n_floor) {
+                SPC_WRN("ngram-cache n_min=%d exceeds the adaptive floor %d -- raising the floor to %d\n",
+                        this->params.n_min, n_floor, this->params.n_min);
+                n_floor = this->params.n_min;
+            }
+            if (n_floor > (int) n_draft) {
+                SPC_WRN("ngram-cache adaptive floor %d exceeds the draft length %d -- clamping to %d\n",
+                        n_floor, n_draft, n_draft);
+                n_floor = n_draft;
+            }
+            this->params.n_min_adaptive = n_floor;
+
+            depth.resize(n_seq);
+            for (auto & d : depth) {
+                d.reset(n_draft, n_floor);
+            }
+            n_cap_last.assign(n_seq, 0);
+            n_draft_last.assign(n_seq, 0);
+            n_rounds_cap.assign((size_t) n_draft + 1, 0);
+            SPC_INF("ngram-cache adaptive draft depth: %d..%d, starting at %d\n", n_floor, n_draft, n_floor);
+        }
+
         vocab_id.n_tokens = this->params.vocab_n_tokens;
         vocab_id.hash     = this->params.vocab_hash;
+
+        const bool hot_list = this->params.hot_frac > 0.0f;
+        if (hot_list && this->params.save_dynamic) {
+            SPC_INF("%s", "ngram-cache hot list: writable dynamic cache stays fully resident\n");
+        }
+        auto load_readonly = [&](const std::string & path, common_ngram_cache & cache, common_ngram_cache_cold & cold,
+                                 uint64_t max_entries, uint64_t max_continuations, bool use_hot, std::string & err) {
+            if (use_hot) {
+                return common_ngram_cache_load_file_hot(path, cache, cold, this->params.hot_frac, 0,
+                        vocab_id, err, max_entries, max_continuations);
+            }
+            return common_ngram_cache_load_file(path, cache, vocab_id, err, max_entries, max_continuations);
+        };
 
         // a cache file that cannot be used is skipped, never fatal: the drafter then starts cold, as without the file
         if (!path_static.empty()) {
             std::string err;
-            if (common_ngram_cache_load_file(path_static, ngram_cache_static, vocab_id, err,
-                    this->params.load_max_entries_static, this->params.load_max_continuations_static) == COMMON_NGRAM_CACHE_LOAD_OK) {
-                SPC_INF("static lookup cache loaded: %s (%zu n-grams)\n", path_static.c_str(), ngram_cache_static.size());
+            if (load_readonly(path_static, ngram_cache_static, cold_static,
+                    this->params.load_max_entries_static, this->params.load_max_continuations_static, hot_list, err) == COMMON_NGRAM_CACHE_LOAD_OK) {
+                SPC_INF("static lookup cache loaded: %s (%zu resident, %zu cold n-grams)\n", path_static.c_str(), ngram_cache_static.size(), cold_static.size());
             } else {
                 SPC_WRN("static lookup cache ignored: %s\n", err.c_str());
             }
@@ -5521,10 +5571,10 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
         auto status_dynamic = COMMON_NGRAM_CACHE_LOAD_MISSING;
         if (!path_dynamic.empty()) {
             std::string err;
-            status_dynamic = common_ngram_cache_load_file(path_dynamic, ngram_cache_dynamic, vocab_id, err,
-                    this->params.load_max_entries_dynamic, this->params.load_max_continuations_dynamic);
+            status_dynamic = load_readonly(path_dynamic, ngram_cache_dynamic, cold_dynamic,
+                    this->params.load_max_entries_dynamic, this->params.load_max_continuations_dynamic, hot_list && !this->params.save_dynamic, err);
             if (status_dynamic == COMMON_NGRAM_CACHE_LOAD_OK) {
-                SPC_INF("dynamic lookup cache loaded: %s (%zu n-grams)\n", path_dynamic.c_str(), ngram_cache_dynamic.size());
+                SPC_INF("dynamic lookup cache loaded: %s (%zu resident, %zu cold n-grams)\n", path_dynamic.c_str(), ngram_cache_dynamic.size(), cold_dynamic.size());
                 file_present = true;
             } else {
                 SPC_WRN("dynamic lookup cache ignored, starting cold: %s\n", err.c_str());
@@ -5571,6 +5621,7 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
     common_speculative_impl_ngram_cache & operator=(const common_speculative_impl_ngram_cache &) = delete;
 
     ~common_speculative_impl_ngram_cache() override {
+        log_stats();
         // The server destroys the speculative context on clean shutdown and when entering the sleeping state.
         // A process killed with SIGKILL, or with a second Ctrl+C, never gets here - hence the periodic
         // checkpoints from begin().
@@ -5788,6 +5839,21 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
         checkpoint_collect();
     }
 
+    void log_stats() const {
+        if (adaptive) {
+            std::string hist;
+            for (size_t c = 1; c < n_rounds_cap.size(); ++c) {
+                hist += (hist.empty() ? "" : " ") + std::to_string(c) + ":" + std::to_string(n_rounds_cap[c]);
+            }
+            std::string cur;
+            for (const auto & d : depth) {
+                cur += (cur.empty() ? "" : ",") + std::to_string(d.cap());
+            }
+            SPC_INF("ngram-cache adaptive depth: rounds per cap [%s], fed %" PRIu64 ", neutral %" PRIu64 ", final cap %s\n",
+                    hist.c_str(), n_rounds_fed, n_rounds_neutral, cur.c_str());
+        }
+    }
+
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
         GGML_ASSERT(seq_id < (llama_seq_id) n_seq);
 
@@ -5840,11 +5906,16 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
 
         result.push_back(dparams.id_last);
 
+        // adaptive depth: the cap of this round, clamped by the server's per-call bound like the MTP drafter's;
+        // otherwise the fixed draft length. A clamped round drafts below the controller's cap and stays neutral.
+        const int n_cap_ctrl = adaptive ? depth[seq_id].cap() : (int) n_draft;
+        const int n_cap      = adaptive && dparams.n_max > 0 ? std::min(n_cap_ctrl, (int) dparams.n_max) : n_cap_ctrl;
+
         common_ngram_cache_draft(
-                inp, result, n_draft, LLAMA_NGRAM_MIN, LLAMA_NGRAM_MAX,
+                inp, result, n_cap, LLAMA_NGRAM_MIN, LLAMA_NGRAM_MAX,
                 sinfo.ngram_cache_context,
                 ngram_cache_dynamic,
-                ngram_cache_static);
+                ngram_cache_static, &cold_dynamic, &cold_static);
 
         if (result.size() > 0) {
             // delete first token in result (which is the id_last token)
@@ -5854,6 +5925,11 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
         // an empty result leaves the sequence drafting, so the next implementation gets its turn
         if (result.size() < (size_t) params.n_min) {
             result.clear();
+        }
+
+        if (adaptive) {
+            n_cap_last[seq_id]   = n_cap_ctrl;
+            n_draft_last[seq_id] = (int) result.size();
         }
     }
 
@@ -5879,8 +5955,34 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
         }
     }
 
-    void accept(llama_seq_id /*seq_id*/, uint16_t /*n_accepted*/, bool /*is_other*/) override {
-        // noop
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
+        if (!adaptive || seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+            return;
+        }
+
+        const int n_d = n_draft_last[seq_id];
+        n_draft_last[seq_id] = 0;
+
+        // only rounds verified on this implementation's draft move the depth
+        if (is_other || n_d <= 0) {
+            return;
+        }
+
+        const int n_cap = n_cap_last[seq_id];
+        if (n_cap >= 0 && (size_t) n_cap < n_rounds_cap.size()) {
+            n_rounds_cap[n_cap]++;
+        }
+
+        const int depth_before = depth[seq_id].cap();
+        if (depth[seq_id].update(n_cap, n_d, n_accepted)) {
+            n_rounds_fed++;
+        } else {
+            n_rounds_neutral++;
+        }
+        if (depth[seq_id].cap() != depth_before) {
+            SPC_DBG("ngram-cache adaptive depth seq %d: %d -> %d (n_draft=%d, n_accepted=%d)\n",
+                    (int) seq_id, depth_before, depth[seq_id].cap(), n_d, (int) n_accepted);
+        }
     }
 };
 
