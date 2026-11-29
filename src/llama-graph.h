@@ -762,8 +762,9 @@ public:
 
     bool can_reuse(const llm_graph_params & params) override;
 
-    std::unique_ptr<llm_graph_input_attn_kv> sj_base;
-    std::unique_ptr<llm_graph_input_attn_kv> sj_swa;
+    // SJ-KVaRN on both halves: per-half inputs (shared: model graphs copy this input, e.g. Gemma 4)
+    std::shared_ptr<llm_graph_input_attn_kv> sj_base;
+    std::shared_ptr<llm_graph_input_attn_kv> sj_swa;
 
     ggml_tensor * get_k_idxs()         const { return self_k_idxs; }
     ggml_tensor * get_v_idxs()         const { return self_v_idxs; }
