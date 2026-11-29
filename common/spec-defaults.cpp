@@ -221,6 +221,10 @@ void common_speculative_apply_dspark_default(common_params & params) {
     } else if (spec.user_set & COMMON_PARAMS_SPECULATIVE_USER_DRAFT_N_MIN_ADAPTIVE) {
         spec.draft.dspark_adaptive = true; // an explicit adaptive floor asks for the adaptive depth
     }
+    if (common_inkdepth::cfg().on && spec.draft.dspark_inkdepth_legacy == 0) {
+        LOG_WRN("speculative: LLAMA_INKDEPTH=1 not engaged (needs mode-biased DSpark, no --spec-draft-n-max/adaptive, "
+                "LLAMA_DSPARK_MB_DEPTH > 0 and LLAMA_INKDEPTH_MAX > it): fixed depth\n");
+    }
 }
 
 // fork DEFPATH (SPECROW): an arch whose drafter ships as a file beside the model (the arch table's "spec" row, e.g.

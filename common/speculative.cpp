@@ -2226,7 +2226,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                         idp_mu[s]->cancel();
                         idp_mu_walk[s] = 0;
                         if (i_block_beg[s] >= 0) {
-                            ds_cap[s] = std::max(std::min(ds_cap[s], idp_legacy), std::min(params.n_min, params.n_max));
+                            ds_cap[s] = std::max(idp_legacy, std::min(params.n_min, params.n_max));
                         }
                     }
                 }
@@ -2235,7 +2235,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 // INKDEPTH needs the sampled walk; an argmax round drafts at the old fixed depth
                 // (MU rounds: idp_seq stays -1 and the MU loop above already capped each user's ds_cap)
                 if (idp_seq >= 0) {
-                    ds_cap[idp_seq] = std::max(std::min(ds_cap[idp_seq], idp_legacy), std::min(params.n_min, params.n_max));
+                    ds_cap[idp_seq] = std::max(idp_legacy, std::min(params.n_min, params.n_max));
                 }
                 idp->cancel();
                 idp_seq = -1;
