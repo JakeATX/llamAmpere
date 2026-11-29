@@ -6,6 +6,7 @@
 #endif
 
 #include "nvfp4mt.cuh"
+#include "nvfp4mt-group.cuh"
 #include "nk-nvfp4-tc.cuh"
 
 #include <atomic>
@@ -52,7 +53,8 @@ int ggml_cuda_nvfp4moe_max_tok() {
     static const int n = [] {
         const char * e = getenv("GGML_CUDA_NVFP4MOE_MAXT");
         // PREQ=0: no xq slot, so nvfp4mt_split_launch always refuses; keep T > 8 on mul_mat_q as with MTSPLIT off (ADVREV F4)
-        const bool split = ggml_cuda_nvfp4mt_split_enabled() && ggml_cuda_nvfp4mt_enabled() && ggml_cuda_nvfp4moe_gord() &&
+        // NVMOEGRP: GGML_CUDA_NVFP4MT_GROUP=1 also takes 9..32 tokens (with MTSPLIT off too)
+        const bool split = (ggml_cuda_nvfp4mt_split_enabled() || ggml_cuda_nvfp4mt_group_enabled()) && ggml_cuda_nvfp4mt_enabled() && ggml_cuda_nvfp4moe_gord() &&
             ggml_cuda_nvfp4moe_exact() && ggml_cuda_nvfp4moe_preq();
         const int cap = split ? NVFP4MT_SPLIT_MAX_TOK : NVFP4MOE_MAX_TOK;
         const int v = e ? atoi(e) : split ? NVFP4MT_SPLIT_MAX_TOK : 8;
@@ -222,6 +224,8 @@ void ggml_cuda_nvfp4moe_launch(const nvfp4moe_params & P, cudaStream_t stream) {
         }
     } else if (ggml_cuda_nvfp4mt_launch(P, stream)) {
         return;  // NVFP4MT: 2..8 tokens, weights streamed once per visit
+    } else if (ggml_cuda_nvfp4mt_group_launch(P, stream)) {
+        return;  // NVMOEGRP (GGML_CUDA_NVFP4MT_GROUP=1): 9..32 tokens in one launch pair, each expert's weights read once
     } else if (nvfp4mt_split_launch(P, stream)) {
         return;  // MTSPLIT: 9..32 tokens in <= 8-token NVFP4MT launches
     } else if (P.T > NVFP4MOE_MAX_TOK) {

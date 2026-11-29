@@ -102,6 +102,7 @@ static void ggml_cuda_q8p_to_blocks(const ggml_tensor * t) {
 #include "ggml-cuda/fattn-sjkvarn-wide.cuh"
 #include "ggml-cuda/inksituq.cuh"
 #include "ggml-cuda/nvfp4mt.cuh"
+#include "ggml-cuda/nvfp4mt-group.cuh"
 #include "ggml-cuda/nk-nvfp4-tc.cuh"
 #include "ggml-cuda/nk-q8-moe-tc.cuh"
 #include "ggml-cuda/nk-mask-fill.cuh"
@@ -22411,6 +22412,9 @@ int64_t ggml_backend_cuda_fusion_count(ggml_backend_t backend, const char * name
     }
     if (strcmp(name, "nvfp4moe_split") == 0) {
         return ggml_cuda_nvfp4moe_split_count();
+    }
+    if (strcmp(name, "nvfp4mt_group") == 0) {
+        return ggml_cuda_nvfp4mt_group_count();
     }
     return -1;
 }
