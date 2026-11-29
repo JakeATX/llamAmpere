@@ -137,14 +137,14 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
                      uint32_t base_window,
                      uint32_t base_sink) : unified(unified) {
     if (mem_other) {
-        // fork: a cache that reads another context's cells (Gemma 4 assistant drafter) must use the same SJ-KVaRN
-        // setting as that context; a plain drafter cannot read SJ records (and an SJ drafter expects them)
+        // fork: a cache that reads another context's cells (Gemma 4 assistant drafter) cannot read an SJ-KVaRN cache:
+        // the plain drafter path ignores the SJ ring/record layout, and an SJ drafter cache hits the shared-cell assert
+        // in llama_kv_cache. No drafter works on SJ caches yet, so refuse both cases here with a clear message.
         const auto * o = dynamic_cast<const llama_kv_cache_iswa *>(mem_other);
         const bool other_sj = o && (o->get_base()->is_sj_kvarn() || o->get_swa()->is_sj_kvarn());
-        if (other_sj != sj_kvarn.enabled()) {
-            throw std::runtime_error(std::string("SJ-KVaRN: the drafter shares the main model's KV cache but ") +
-                    (other_sj ? "the main cache is SJ-KVaRN and the drafter's is not" : "the drafter's cache is SJ-KVaRN and the main cache is not") +
-                    " (use -np 1 without a separate draft model, or a plain KV cache)");
+        if (other_sj || sj_kvarn.enabled()) {
+            throw std::runtime_error("SJ-KVaRN: a drafter that shares the main model's KV cache (Gemma 4 assistant/MTP) "
+                    "does not support SJ-KVaRN; run without the drafter, or use a plain KV cache (e.g. -ctk q8_0 -ctv q8_0)");
         }
     }
 
