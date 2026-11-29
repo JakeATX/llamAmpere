@@ -32,6 +32,7 @@
 
 #include "../src/llama-kv-cache.h"
 #include "../src/llama-kv-cache-iswa.h"
+#include "../src/llama-split-buft.h"
 #include "../src/llama-context.h"
 #include "../src/llama-arch.h"
 #include "../src/llama-model-saver.h"
@@ -192,25 +193,34 @@ static llama_context * make_ctx(llama_model * model, const sj_cfg & c, uint32_t 
             auto * cache = dynamic_cast<llama_kv_cache *>(llama_get_memory(ctx));
             require(cache != nullptr, "resident test uses llama_kv_cache");
             uint32_t n_split = 0, n_full = 0;
+            ggml_backend_buffer_type_t split_buft = nullptr;
+            size_t split_body_bytes = 0;
             for (uint32_t il = 0; il < n_layer; ++il) {
                 require(model->hparams.n_embd_head_k(il) == 256, "resident test has 256-channel heads");
                 const ggml_tensor * body = cache->get_sj_kvarn_body(il);
                 require(body && body->buffer, "resident body allocated");
                 const auto buft = ggml_backend_buffer_get_type(body->buffer);
-                // the CLOCK pool (GGML_CUDA_QSA_RESIDENT_CLOCK, default on) is the split body under another buffer name
+                // llama_buft_is_qsa_split: the CLOCK pool (GGML_CUDA_QSA_RESIDENT_CLOCK, default on) or the Resident body
                 const char * name = ggml_backend_buft_name(buft);
-                const bool split = strstr(name, "CUDA_QSA_Resident_") != nullptr || strstr(name, "CUDA_QSA_Clock_") != nullptr;
+                const bool split = llama_buft_is_qsa_split(buft);
                 require(split == (model->hparams.dsv4_compress_ratios[il] > 0), "only eligible QSA layers use split bodies (layer " +
                         std::to_string(il) + ": " + name + ")");
                 require(ggml_backend_buft_get_device(buft) == model->dev_layer(il), "body stays on the model layer device");
                 require(ggml_backend_dev_type(model->dev_layer(il)) == GGML_BACKEND_DEVICE_TYPE_GPU, "resident state test runs on GPU");
                 if (split) {
+                    split_buft = buft;
+                    split_body_bytes += ggml_nbytes(body);
                     ++n_split;
                 } else {
                     ++n_full;
                 }
             }
             require(n_split == 2 && n_full == 2, "resident state test has two split and two full bodies");
+            const auto breakdown = static_cast<const llama_memory_i *>(cache)->memory_breakdown();
+            require(breakdown.find(split_buft) == breakdown.end(), "split QSA body is split in memory breakdown");
+            const auto host_it = breakdown.find(ggml_backend_cpu_buffer_type());
+            require(host_it != breakdown.end() && host_it->second >= split_body_bytes,
+                    "split QSA host master is counted in memory breakdown");
         } catch (...) {
             llama_free(ctx);
             throw;
