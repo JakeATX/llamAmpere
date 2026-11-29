@@ -4014,12 +4014,23 @@ private:
 
         // Drop the old RAM tier before the wake-up snapshot and size it afresh.
         prompt_cache.reset();
+        const uint64_t unpinned_host = llama_model_moe_unpinned_size(model_tgt);
         int32_t cache_ram_mib = params_base.cache_ram_mib;
         if (cache_ram_mib != 0) {
             // Snapshot after the target/draft contexts, speculative state and batch
             // have loaded. Existing bank/staging RAM is already debited here.
             uint64_t total_host = 0, avail_host = 0;
             common_host_memory(total_host, avail_host);
+            // fork (GH-135): MemAvailable counts the page cache, including the expert file pages a model left
+            // unpinned (experts=file-pages). An auto-sized tier must not take that RAM: filling it would evict
+            // expert pages and send decode back to disk. Explicit --cache-ram N is left as asked.
+            // The 11 GiB headroom branch below must keep firing when unpinned_host > 0: with avail_host cut to 0 the
+            // non-fit auto tier skips its half-of-available clamp, and that branch is what brings it to 0.
+            std::string unpinned_why;
+            if (unpinned_host > 0 && cache_ram_mib == COMMON_CACHE_RAM_AUTO) {
+                avail_host -= std::min(avail_host, unpinned_host);
+                unpinned_why = ", " + std::to_string(unpinned_host >> 20) + " MiB unpinned expert pages not counted as free";
+            }
             size_t explicit_free = 0, explicit_total = 0;
             if (cache_ram_mib < 0 && cache_ram_mib != COMMON_CACHE_RAM_AUTO) {
                 if (auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)) {
@@ -4036,6 +4047,7 @@ private:
                 cache_ram_mib = (int32_t) std::min<uint64_t>(cache_ram_mib, spare >> 20);
                 why += ", expert arena keeps 11 GiB host headroom";
             }
+            why += unpinned_why;
             SRV_INF("prompt cache RAM tier: %d MiB (%s; set --cache-ram N to override, 0 disables it)\n",
                     cache_ram_mib, why.c_str());
         }
@@ -4060,6 +4072,16 @@ private:
                 return prompt_entry_admission(entry, bytes_tgt, bytes_dft, spec_blob, id_slot, slot_spec);
             };
             SRV_INF("%s", "prompt cache: entry admission (LLAMA_SERVER_ENTRY_ADMISSION=1) checks RAM, staged and disk entries and saves\n");
+        }
+        if (prompt_cache && prompt_cache->fit_ram && unpinned_host > 0) {
+            // Keep the runtime 5 GiB floor consistent with startup: do not count unpinned expert file pages as free.
+            prompt_cache->available_ram = [unpinned_host]() -> uint64_t {
+                uint64_t total = 0, available = 0;
+                if (!common_host_memory(total, available)) {
+                    return 0;
+                }
+                return available > unpinned_host ? available - unpinned_host : 0;
+            };
         }
         std::string disk_cache_key, eval_cache_key;
         bool disk_cache_enabled = params_base.cache_disk && params_base.cache_disk_mib != 0;
