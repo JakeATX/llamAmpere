@@ -46,6 +46,8 @@ std::unordered_map<const ggml_tensor *, ggml_backend_buffer_t>  g_nvfp4p_denied;
 std::atomic<int64_t>                                            g_nvfp4p_active_count{0};
 std::atomic<uint64_t>                                           g_nvfp4p_generation{0};
 std::atomic<int64_t>                                            g_nvfp4p_launch_count{0};
+std::atomic<int64_t>                                            g_nvfp4p_pack_count{0};
+std::atomic<int64_t>                                            g_nvfp4p_unpack_count{0};
 
 std::mutex                                                      g_nvfp4p_log_mu;
 std::unordered_set<const ggml_backend_cuda_context *>           g_nvfp4p_logged_ctxs;
@@ -341,6 +343,7 @@ bool ggml_cuda_nvfp4_planar_pack_inplace(const ggml_tensor * tensor, const int d
         ggml_cuda_set_device(prev_dev);
     }
 
+    g_nvfp4p_pack_count.fetch_add(1, std::memory_order_relaxed);
     g_nvfp4p_planar[tensor] = { tensor->data, tensor->buffer, device, K, R, E };
     g_nvfp4p_active_count.fetch_add(1, std::memory_order_release);
     g_nvfp4p_generation.fetch_add(1, std::memory_order_release);
@@ -362,6 +365,12 @@ void ggml_cuda_nvfp4_planar_unpack_inplace(const ggml_tensor * tensor, cudaStrea
     }
     if (it->second.data == base->data && it->second.buffer == base->buffer) {
         nvfp4p_unpack_entry_locked(it->second, stream);
+        // pack/unpack churn (a graph with an unhooked NVFP4 consumer, e.g. prefill) costs a full in-place pass per tensor
+        const int64_t n_un = g_nvfp4p_unpack_count.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n_un <= 4 || (n_un % 400) == 0) {
+            GGML_LOG_WARN("NVFP4_PLANAR_UNPACK: #%lld %s (packs %lld): graph has a non-planar NVFP4 consumer\n",
+                    (long long) n_un, base->name, (long long) g_nvfp4p_pack_count.load(std::memory_order_relaxed));
+        }
     }
     g_nvfp4p_planar.erase(it);
     g_nvfp4p_active_count.fetch_sub(1, std::memory_order_release);
@@ -407,7 +416,8 @@ void ggml_cuda_nvfp4_planar_moe_launch(
     if (first_for_ctx || launches == 1 || (launches <= 400 && (launches % 40) == 1) ||
             launches == 1024 || (launches % 4096) == 0) {
         const char * kern = (P.T == 1) ? "hfma2_m1" : (P.T <= 8 ? "hmma_bn8" : (P.T <= 16 ? "hmma_bn16" : "hmma_bn32"));
-        GGML_LOG_INFO("NVFP4_PLANAR_ENGAGED: ctx=%p launches=%lld T=%d kernel=%s repacked=%lld\n",
+        // WARN, not INFO: llama-server drops ggml INFO lines, so an INFO engage line never reaches server.log (HOLDFIX 11-29)
+        GGML_LOG_WARN("NVFP4_PLANAR_ENGAGED: ctx=%p launches=%lld T=%d kernel=%s repacked=%lld\n",
                 (const void *) &ctx, (long long) launches, P.T, kern,
                 (long long) g_nvfp4p_active_count.load(std::memory_order_relaxed));
     }
