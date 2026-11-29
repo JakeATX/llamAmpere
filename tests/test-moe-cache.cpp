@@ -6664,12 +6664,15 @@ static bool run_device_aif25_v3_flashnext(ggml_backend_t gpu, ggml_backend_t cpu
         ggml_context * qwctx = ggml_init(qp);
         ggml_tensor * w155 = ggml_new_tensor_3d(qwctx, GGML_TYPE_AIF25_V3,     qk, qm, qexp);
         ggml_tensor * w156 = ggml_new_tensor_3d(qwctx, GGML_TYPE_AIF25_V3_128, qk, qm, qexp);
+        ggml_tensor * wdn  = ggml_new_tensor_3d(qwctx, GGML_TYPE_AIF25_V3_128, qk, qm, qexp);
         ggml_set_name(w155, "blk.1.ffn_up_exps.weight");
         ggml_set_name(w156, "blk.1.ffn_gate_exps.weight");
+        ggml_set_name(wdn,  "blk.1.ffn_down_exps.weight");
         ggml_backend_buffer_t qwbuf = ggml_backend_alloc_ctx_tensors(qwctx, cpu);
         ggml_backend_buffer_set_usage(qwbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
         fill_aif_distinct(w155, 0x404u);
         fill_aif_distinct(w156, 0x505u);
+        fill_aif_distinct(wdn,  0x606u);
 
         ggml_context * ictx[2] = { ggml_init(qp), ggml_init(qp) };
         ggml_backend_t bes[2]  = { cpu, gpu };
@@ -6722,14 +6725,15 @@ static bool run_device_aif25_v3_flashnext(ggml_backend_t gpu, ggml_backend_t cpu
 
         const auto api = active_api();
         void * session = ok ? create_direct_session(gpu, cpu) : nullptr;
-        ggml_moe_cache_tensor_desc descs[2] = {
+        ggml_moe_cache_tensor_desc descs[3] = {
             { w155->name, w155->data, w155->nb[2], qk, qm, qexp, (int32_t) GGML_TYPE_AIF25_V3     },
             { w156->name, w156->data, w156->nb[2], qk, qm, qexp, (int32_t) GGML_TYPE_AIF25_V3_128 },
+            { wdn->name,  wdn->data,  wdn->nb[2],  qk, qm, qexp, (int32_t) GGML_TYPE_AIF25_V3_128 },
         };
         std::vector<uint64_t> usage(qexp, 100);
-        const uint64_t * counts[2] = { usage.data(), usage.data() };
-        const bool prepared = ok && session && api.warm(session, descs, counts, 2) > 0 &&
-                api.device_prepare(session, descs, 2) == 1;
+        const uint64_t * counts[3] = { usage.data(), usage.data(), usage.data() };
+        const bool prepared = ok && session && api.warm(session, descs, counts, 3) > 0 &&
+                api.device_prepare(session, descs, 3) == 1;
         ok &= prepared;
         if (prepared) {
             api.session_enter(session);
