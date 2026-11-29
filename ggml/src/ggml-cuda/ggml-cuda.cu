@@ -12394,7 +12394,7 @@ static bool ggml_cuda_try_rms_norm_ai4(ggml_backend_cuda_context & ctx, ggml_cgr
     }
     const ggml_tensor * x     = norm->src[0];
     const ggml_tensor * gamma = mul->src[0] == norm ? mul->src[1] : mul->src[0];
-    if (x == nullptr || gamma == nullptr || mul->ne[0] <= 0 || (mul->ne[0] & 127) != 0) {
+    if (x == nullptr || gamma == nullptr || gamma == norm || mul->ne[0] <= 0 || (mul->ne[0] & 127) != 0) {
         return false;
     }
     // the kernel reads x and gamma while it writes mul: no overlap at all (an in-place norm stays unfused)

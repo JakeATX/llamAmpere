@@ -531,7 +531,7 @@ int main() {
         std::vector<float> gamma(K);
         if (has_gguf && K == (int) real_attn_norm.size()) {
             gamma = real_attn_norm;
-        } else if (has_gguf) {
+        } else if (has_gguf && !real_attn_norm.empty()) {
             for (int i = 0; i < K; ++i) gamma[i] = real_attn_norm[i % real_attn_norm.size()];
         } else {
             for (int i = 0; i < K; ++i) gamma[i] = 0.8f + 0.4f * nd(rng);
@@ -594,7 +594,13 @@ int main() {
             }
         }
     }
-    // Also sweep N = 1, 4, 8, 16, 32 on K = 2304 (real Inkling norm)
+    // Also sweep N = 1, 4, 8, 16, 32 on K = 2304 (real Inkling norm when present, else synthetic)
+    std::vector<float> gamma_sweep(2304);
+    if (has_gguf && real_attn_norm.size() == 2304) {
+        gamma_sweep = real_attn_norm;
+    } else {
+        for (float & v : gamma_sweep) v = 0.8f + 0.4f * nd(rng);
+    }
     for (int N : test1_Ns) {
         const int K = 2304, xsh = 1;
         std::vector<float> x((size_t) N * K);
@@ -602,9 +608,9 @@ int main() {
         std::vector<float> f32_r((size_t) N * K), f32_f((size_t) N * K);
         std::vector<int8_t> qr((size_t) N * K), qf((size_t) N * K);
         std::vector<float> sr((size_t) N * (K / 256)), sf((size_t) N * (K / 256));
-        ref_rms_norm_mul_f32(x.data(), real_attn_norm.data(), f32_r.data(), K, N, 1e-6f);
+        ref_rms_norm_mul_f32(x.data(), gamma_sweep.data(), f32_r.data(), K, N, 1e-6f);
         ref_quantize_act(f32_r.data(), K, N, xsh, PREP_PLAIN, qr.data(), sr.data());
-        sim_fused_rms_norm_mul_q(x.data(), real_attn_norm.data(), f32_f.data(), qf.data(), sf.data(), K, N, 1e-6f, xsh, PREP_PLAIN);
+        sim_fused_rms_norm_mul_q(x.data(), gamma_sweep.data(), f32_f.data(), qf.data(), sf.data(), K, N, 1e-6f, xsh, PREP_PLAIN);
         double max_rel = 0.0, max_mag = 1.0;
         for (float v : f32_r) max_mag = std::max(max_mag, (double) std::fabs(v));
         for (size_t i = 0; i < f32_r.size(); ++i) max_rel = std::max(max_rel, (double) std::fabs(f32_r[i] - f32_f[i]) / max_mag);

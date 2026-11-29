@@ -308,8 +308,8 @@ endif()
 # MSVC (the AVX2 host kernels get /arch:AVX2 and their feature macros in moe-cpu-split-avx2.cpp and above; the
 # baseline split files stay at the default ISA)
 if (MSVC)
-    # ai4.cu's host stub exceeds the default COFF section limit (C1128); per-file so the other .cu objects stay cached
-    set_property(SOURCE ai4.cu APPEND PROPERTY COMPILE_OPTIONS "-Xcompiler=/bigobj")
+    # ai4.cu and ai4-fuse.cu host stubs exceed the default COFF section limit (C1128); per-file so the other .cu objects stay cached
+    set_property(SOURCE ai4.cu ai4-fuse.cu APPEND PROPERTY COMPILE_OPTIONS "-Xcompiler=/bigobj")
     # BUILDFAST: the generated ai4 launcher parts carry ~480 kernel instances each
     file(GLOB GGML_AI4_SPLIT_SRCS "${CMAKE_CURRENT_SOURCE_DIR}/ai4-split-*.cu")
     set_property(SOURCE ${GGML_AI4_SPLIT_SRCS} APPEND PROPERTY COMPILE_OPTIONS "-Xcompiler=/bigobj")

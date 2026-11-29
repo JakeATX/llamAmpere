@@ -2186,7 +2186,7 @@ bool ggml_cuda_ai_rms_norm_mul_prep(ggml_backend_cuda_context & ctx, const ggml_
     }
     const ggml_tensor * x     = norm->src[0];
     const ggml_tensor * gamma = mul->src[0] == norm ? mul->src[1] : mul->src[0];
-    if (gamma == nullptr || x->type != GGML_TYPE_F32 || gamma->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 ||
+    if (gamma == nullptr || gamma == norm || x->type != GGML_TYPE_F32 || gamma->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 ||
             norm->type != GGML_TYPE_F32) {
         return false;
     }
@@ -2252,6 +2252,9 @@ bool ggml_cuda_ai_glu_prep(ggml_backend_cuda_context & ctx, const ggml_tensor * 
     const float limit = ggml_get_op_params_f32(glu, 3);
     const float * gate_p = (const float *) src0->data;
     const float * up_p   = (const float *) (src1 ? src1->data : src0->data);
+    if ((src0->nb[1] & 15) != 0 || (src1 != nullptr && (src1->nb[1] & 15) != 0)) {
+        return false;
+    }
     const int64_t s_gate = (int64_t) (src0->nb[1] / sizeof(float));
     const int64_t s_up   = (int64_t) ((src1 ? src1->nb[1] : src0->nb[1]) / sizeof(float));
     if (src1 == nullptr) {
@@ -2260,8 +2263,7 @@ bool ggml_cuda_ai_glu_prep(ggml_backend_cuda_context & ctx, const ggml_tensor * 
     } else if (swapped) {
         return false;   // the split form with swapped operands: leave it to the unfused GLU
     }
-    if (((uintptr_t) gate_p & 15) != 0 || ((uintptr_t) up_p & 15) != 0 || (s_gate & 3) != 0 || (s_up & 3) != 0 ||
-            ((uintptr_t) glu->data & 15) != 0) {
+    if (((uintptr_t) gate_p & 15) != 0 || ((uintptr_t) up_p & 15) != 0 || ((uintptr_t) glu->data & 15) != 0) {
         return false;
     }
     int8_t * qp = nullptr;
