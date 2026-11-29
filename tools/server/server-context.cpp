@@ -5059,19 +5059,16 @@ private:
             // what the ring has, so the re-prefill would not be bit-identical to a cold one (identink KLD 0.001-0.005).
             // This holds with or without a checkpoint: on hybrid / iSWA models (Inkling) share_pick always returns one,
             // but it carries only the recurrent / SWA state and the SJ-KVaRN attention cache is still cut to `depth`.
-            // A cut stays exact only while the reopen floor floor_g(p0 - tail) is still in the ring, so allow at most
-            // ring - tail - n_ubatch tokens below the end (conservative; 0 when the ring is no larger than that), plus
-            // the exact checkpoint spots (LLAMA_SJKVARN_EXACT_CKPT=1, 4 and 4 + n_ubatch before the end). Skipping is
-            // lossless: the slot reads the prompt from its own content instead.
-            const size_t tail  = params_base.sj_kvarn_tail;
-            const size_t ring  = std::max<size_t>(tail, params_base.sj_kvarn_tail_max);
-            const size_t ub    = (size_t) std::max(1, params_base.n_ubatch);
-            const size_t allow = ring > tail + ub ? ring - tail - ub : 0;
+            // Whether a cut below the end is still exact depends on the ring cap, group size, adaptive tail and each
+            // context's n_ubatch (kv-cache side), which the server cannot see, so any cut below the entry end is skipped,
+            // except the exact checkpoint spot 4 tokens before the end (LLAMA_SJKVARN_EXACT_CKPT=1; no n_ubatch term).
+            // Skipping is lossless: the slot reads the prompt from its own content instead.
+            const size_t allow = 0;
             const size_t n_ent = entry->prompt.tokens.size();
             const size_t dist  = n_ent > depth ? n_ent - depth : 0;
-            const bool   exact = checkpoint != nullptr && sj_exact_ckpt() && dist <= 4 + ub;
+            const bool   exact = checkpoint != nullptr && sj_exact_ckpt() && dist <= 4;
             if (dist > allow && !exact) {
-                SLT_INF(receiver, "prefix share skipped: SJ-KVaRN cut %zu tokens below the entry end (> %zu exact reach), not exact\n",
+                SLT_INF(receiver, "prefix share skipped: SJ-KVaRN cut %zu tokens below the entry end (> %zu allowed), not exact\n",
                         dist, allow);
                 return;
             }
