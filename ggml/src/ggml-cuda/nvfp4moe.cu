@@ -8,6 +8,7 @@
 #include "nvfp4mt.cuh"
 #include "nk-nvfp4-tc.cuh"
 
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 
@@ -35,8 +36,9 @@ int ggml_cuda_nvfp4moe_max_tok() {
     // default 32 with MTSPLIT on (the verify batch of 2-4 users x 5 tokens stays on NVFP4MT instead of mul_mat_q), else 8
     static const int n = [] {
         const char * e = getenv("GGML_CUDA_NVFP4MOE_MAXT");
+        // PREQ=0: no xq slot, so nvfp4mt_split_launch always refuses; keep T > 8 on mul_mat_q as with MTSPLIT off (ADVREV F4)
         const bool split = ggml_cuda_nvfp4mt_split_enabled() && ggml_cuda_nvfp4mt_enabled() && ggml_cuda_nvfp4moe_gord() &&
-            ggml_cuda_nvfp4moe_exact();
+            ggml_cuda_nvfp4moe_exact() && ggml_cuda_nvfp4moe_preq();
         const int cap = split ? NVFP4MT_SPLIT_MAX_TOK : NVFP4MOE_MAX_TOK;
         const int v = e ? atoi(e) : split ? NVFP4MT_SPLIT_MAX_TOK : 8;
         return v < 1 ? 1 : v > cap ? cap : v;
@@ -127,18 +129,26 @@ static bool nvfp4mt_split_launch(const nvfp4moe_params & P, cudaStream_t stream)
     if (!ggml_cuda_nvfp4mt_split_enabled() || P.T <= 8 || P.T > NVFP4MT_SPLIT_MAX_TOK || P.f32act || !P.xq) {
         return false;
     }
+    // engage check (ADVREV F3): one line the first time a 9..32-token batch is split, one the first time it is refused
+    static std::atomic<bool> said_on{false}, said_ref{false};
     const int nc = (P.T + 7)/8;
     nvfp4moe_params C[NVFP4MT_SPLIT_MAX_TOK/8];
     for (int c = 0, t0 = 0; c < nc; ++c) {
         const int tc = (P.T - t0)/(nc - c);
         C[c] = nvfp4moe_chunk(P, t0, tc);
         if (tc < 2 || !ggml_cuda_nvfp4mt_accepts(C[c])) {
+            if (!said_ref.exchange(true)) {
+                GGML_LOG_INFO("%s: MTSPLIT refused T=%d (chunk %d of %d, %d tokens): NVFP4MT does not accept it\n", __func__, P.T, c, nc, tc);
+            }
             return false;
         }
         t0 += tc;
     }
     for (int c = 0; c < nc; ++c) {
         ggml_cuda_nvfp4mt_launch(C[c], stream);
+    }
+    if (!said_on.exchange(true)) {
+        GGML_LOG_INFO("%s: MTSPLIT engaged: T=%d NVFP4 MoE rows as %d NVFP4MT launches of <= 8 tokens\n", __func__, P.T, nc);
     }
     return true;
 }
