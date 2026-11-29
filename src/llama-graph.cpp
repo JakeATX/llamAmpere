@@ -11469,7 +11469,8 @@ ggml_tensor * llm_graph_context::build_attn_rel_base(
         const int64_t ns = am.raw->ne[3];
         const int64_t Ts = n_tokens/ns;
         const int64_t tc = llama_inkkv_bias_rows(am.raw->ne[0], n_head, ns, Ts, cparams.n_seq_max);
-        if (tc < Ts && am.rows == nullptr && am.raw->type != GGML_TYPE_I32 && q_cur->ne[3] == 1 && !ubatch.is_ragged()) {
+        if (tc < Ts && am.rows == nullptr && am.raw->type != GGML_TYPE_I32 && q_cur->ne[3] == 1 && !ubatch.is_ragged() &&
+                (!split || am.raw->ne[3] == inp->self_sj_far_mask->ne[3])) {
             return build_attn_rel_chunked(inp, q_cur, k_cur, v_cur, table, sinks, kq_scale, il, tc);
         }
     }
@@ -11494,10 +11495,12 @@ ggml_tensor * llm_graph_context::build_attn_rel_base(
             //   merge: softmax over (far, near, zero sink) log-sum-exps (inkrel_merge)
             const auto * mswa = inp_attn->mctx->get_swa();
             ggml_tensor * mask_swa = inp_attn->self_attn_mask_swa.raw;
-            // several sequences (LLAMA_INKKV_MULTI_SPLIT): one SWA / base stream each, rows stream-major
+            // several sequences (LLAMA_INKKV_MULTI_SPLIT): one base stream per sequence; SWA is either per-stream or unified (ns == 1)
             const int64_t ns = mask_swa->ne[3];
             GGML_ASSERT(inp_attn->self_attn_mask_swa.rows == nullptr && mask_swa->type != GGML_TYPE_I32 &&
-                    ns == inp->self_sj_far_mask->ne[3] && mask_swa->ne[1]*ns == n_tokens);
+                    (ns == inp->self_sj_far_mask->ne[3] || (ns == 1 && mswa->get_n_stream_cache() == 1)) &&
+                    mask_swa->ne[1]*ns == n_tokens &&
+                    inp->self_sj_far_mask->ne[1]*inp->self_sj_far_mask->ne[3] == n_tokens);
             const int64_t E = table->ne[1] - 1;
             GGML_ASSERT(E == (int64_t) inp->extent && E == (int64_t) inp->extent_swa && mswa->has_layer(il));
             ggml_build_forward_expand(gf, q_cur);
