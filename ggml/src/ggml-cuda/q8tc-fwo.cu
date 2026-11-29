@@ -14,16 +14,16 @@ bool ggml_cuda_q8tc_fusewo_on() {
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
-template <int NW, bool HILO, int MINB>
+template <int NW, bool HILO, int MINB, bool SPAN = false>
 static void q8tc_fwo_launch(const q8a16_args & a, int T, int nb, const q8tc_epi & e, cudaStream_t st) {
     static_assert(NW*16*68 >= NW*128 + 16*8, "epilogue tile past the reduction buffer");
     if constexpr (HILO) {
         if (ggml_cuda_q8tc_ia()) {
-            k_q8tc3e<NW, HILO, MINB, true><<<a.blk_end[0], 32*NW, NW*16*68*sizeof(uint32_t), st>>>(a, nb, T, e);
+            k_q8tc3e<NW, HILO, MINB, true, SPAN><<<a.blk_end[0], 32*NW, NW*16*68*sizeof(uint32_t), st>>>(a, nb, T, e);
             return;
         }
     }
-    k_q8tc3e<NW, HILO, MINB><<<a.blk_end[0], 32*NW, NW*16*68*sizeof(uint32_t), st>>>(a, nb, T, e);
+    k_q8tc3e<NW, HILO, MINB, false, SPAN><<<a.blk_end[0], 32*NW, NW*16*68*sizeof(uint32_t), st>>>(a, nb, T, e);
 }
 
 bool ggml_cuda_q8tc_fwo(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
@@ -61,11 +61,18 @@ bool ggml_cuda_q8tc_fwo(ggml_backend_cuda_context & ctx, const ggml_tensor * src
         return false;
     }
     cudaStream_t st = ctx.stream();
-    const bool few = nb/8 <= 9;
-    if (mode == 1) {
-        few ? q8tc_fwo_launch<3, false, 4>(a, (int) T, nb, e, st) : q8tc_fwo_launch<6, false, 2>(a, (int) T, nb, e, st);
+    const bool few      = nb/8 <= 9;
+    const bool use_span = e.ring.has_span && ggml_cuda_conv_span_enabled();
+    if (use_span) {
+        if (mode == 1) {
+            few ? q8tc_fwo_launch<3, false, 4, true>(a, (int) T, nb, e, st) : q8tc_fwo_launch<6, false, 2, true>(a, (int) T, nb, e, st);
+        } else {
+            few ? q8tc_fwo_launch<3, true, 4, true>(a, (int) T, nb, e, st) : q8tc_fwo_launch<6, true, 2, true>(a, (int) T, nb, e, st);
+        }
+    } else if (mode == 1) {
+        few ? q8tc_fwo_launch<3, false, 4, false>(a, (int) T, nb, e, st) : q8tc_fwo_launch<6, false, 2, false>(a, (int) T, nb, e, st);
     } else {
-        few ? q8tc_fwo_launch<3, true, 4>(a, (int) T, nb, e, st) : q8tc_fwo_launch<6, true, 2>(a, (int) T, nb, e, st);
+        few ? q8tc_fwo_launch<3, true, 4, false>(a, (int) T, nb, e, st) : q8tc_fwo_launch<6, true, 2, false>(a, (int) T, nb, e, st);
     }
     CUDA_CHECK(cudaGetLastError());
     return true;

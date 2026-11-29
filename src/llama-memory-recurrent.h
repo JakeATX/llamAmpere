@@ -140,6 +140,18 @@ public:
     // rollback group 0. Set when a ubatch writes the cell, 0 for rs_z, restored or cleared cells.
     std::vector<uint32_t> rs_base;
 
+    // [CONVSPAN] LLAMA_INKLING2_CONV_SPAN=1 (Inkling 2, default off): single wide span plane per
+    // cell of conv_span_cols = (d_conv - 1) + n_rs_seq columns per channel instead of (1 + n_rs_seq)
+    // overlapping planes. Each ubatch writes one contiguous span of (d_conv - 1) + Kw - 1 columns
+    // per channel, and rollback decrements rs_off[seq] instead of switching planes.
+    bool                  conv_span      = false;
+    uint32_t              conv_span_cols = 0;
+    std::vector<uint32_t> rs_off;
+
+    // [CONVSPAN] column offset in [0, n_rs_seq] pointing to the newest n_cols columns after a
+    // ubatch of n_seq_tokens tokens per seq (Kw - 1 where Kw = min(n_seq_tokens, n_rs_seq + 1)).
+    static uint32_t conv_span_offset_after_ubatch(uint32_t n_seq_tokens, uint32_t n_rs_seq);
+
     // DRC phase 2 (opt-in, env-gated by LLAMA_GDN_REPLAY): when true, `s_l` holds only the
     // authoritative state (no (1+n_rs_seq) widening) and `ingr_l` holds a per-seq ring of
     // n_rs_seq ggml_gated_delta_net emit_mode==1 ingredient slots instead. Rollback marks
@@ -409,9 +421,13 @@ private:
     // cell. Written after the s rows; a blob without it cannot be restored into a replay context.
     void state_write_replay(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges_s, const std::vector<uint32_t> & cell_spans) const;
 
+    // conv_span only: per-cell column offset (rs_off) and valid rollback depth (rs_valid).
+    void state_write_conv_span(llama_io_write_i & io, const std::vector<uint32_t> & cell_offs, const std::vector<uint32_t> & cell_valid) const;
+
     bool state_read_meta(llama_io_read_i & io, uint32_t cell_count, llama_seq_id dest_seq_id = -1);
     bool state_read_data(llama_io_read_i & io, uint32_t cell_count);
     bool state_read_replay(llama_io_read_i & io, uint32_t cell_count);
+    bool state_read_conv_span(llama_io_read_i & io, uint32_t cell_count);
 
     void state_clear(llama_seq_id seq_id, uint32_t cell_head, uint32_t cell_count);
 };
@@ -525,6 +541,14 @@ public:
     // Side effects (once per ubatch, like s_copy): rs_idx reset, rs_base of the written cells set.
     void fill_rs_ring(int32_t * copy, int32_t * wr, int32_t * const * wr_conv, int32_t * old_src, int32_t * old_dst) const;
 
+    // [CONVSPAN] single-plane wide conv-state span accessors
+    bool     get_conv_span()      const;
+    uint32_t get_conv_span_cols() const;
+    // one-shot input fill for conv_span mode: fills copy[0..n_rs-1] with plane-0 source cells and
+    // col_off[0..n_col_off-1] with each lane's current column offset (rs_off), then updates rs_off of
+    // every sequence written by this ubatch to Kw - 1 (bystanders keep their offset unchanged).
+    void fill_conv_span(int32_t * copy, int32_t * col_off, uint32_t n_col_off = 0) const;
+
     // DRC phase 2: mark the pending replay as consumed and record the span the graph just
     // built leaves behind the checkpoint. Called exactly once per decode, after the graph has
     // been built (every GDN layer reads get_replay_len()/get_ckpt_span() during build). Mirrors
@@ -566,6 +590,7 @@ private:
         int32_t  rs_z = -1;
         std::vector<llama_memory_recurrent::mem_cell> cells;
         std::vector<uint32_t> rs_idx; // pending rollback group per sequence, as the normal order's ubatch sees it
+        std::vector<uint32_t> rs_off; // conv_span column offset per sequence, as the normal order's ubatch sees it
         std::vector<uint32_t> replay_len; // gdn_replay bookkeeping per sequence, as the normal order's ubatch sees it
         std::vector<uint32_t> ckpt_span;
         std::vector<uint8_t>  s_stale;

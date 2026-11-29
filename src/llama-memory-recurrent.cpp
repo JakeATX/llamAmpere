@@ -108,15 +108,30 @@ llama_memory_recurrent::llama_memory_recurrent(
         const char * env_skip = getenv("LLAMA_RS_SHIFT_SKIP");
         this->rs_shift_skip = n_rs_seq > 0 && !this->rs_ring && !this->gdn_replay &&
                               (env_skip == nullptr || strcmp(env_skip, "0") != 0);
+        // [CONVSPAN] LLAMA_INKLING2_CONV_SPAN=1 (default off): single-plane wide span conv-state layout for Inkling 2
+        const char * env_span = getenv("LLAMA_INKLING2_CONV_SPAN");
+        const bool   span_req = env_span != nullptr && atoi(env_span) != 0;
+        const bool   span_arch_ok = model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP;
+        this->conv_span = span_req && span_arch_ok && n_rs_seq > 0 && !this->gdn_replay && !this->rs_ring &&
+                          hparams.n_sconv_channels > 0 && hparams.n_shortconv_l_cache > 1 &&
+                          type_r == GGML_TYPE_F32 && hparams.ple_conv_state() == 0;
+        this->conv_span_cols = this->conv_span ? (hparams.n_shortconv_l_cache - 1 + n_rs_seq) : 0;
         if (n_rs_seq > 0) {
-            // one line so A/B cells can confirm the rollback layout from the server log
-            LLAMA_LOG_INFO("%s: rollback layout = %s (n_rs_seq %u%s%s%s)\n", __func__,
-                    this->rs_ring ? (this->rs_ring_rows_all ? "ring, set_rows for every ubatch" : "ring") : "shift",
-                    n_rs_seq, env_off ? ", LLAMA_RS_RING=0" : "", this->gdn_replay ? ", gdn_replay" : "",
-                    this->rs_shift_skip ? ", LLAMA_RS_SHIFT_SKIP: no shift, rollback <= n - 1" : "");
+            if (this->conv_span) {
+                // WARN: the server log drops INFO, and the gate reads this line
+                LLAMA_LOG_WARN("%s: rollback layout = conv_span (n_rs_seq %u, span_cols %u, 1 plane, LLAMA_INKLING2_CONV_SPAN=1)\n",
+                        __func__, n_rs_seq, this->conv_span_cols);
+            } else {
+                // one line so A/B cells can confirm the rollback layout from the server log
+                LLAMA_LOG_INFO("%s: rollback layout = %s (n_rs_seq %u%s%s%s)\n", __func__,
+                        this->rs_ring ? (this->rs_ring_rows_all ? "ring, set_rows for every ubatch" : "ring") : "shift",
+                        n_rs_seq, env_off ? ", LLAMA_RS_RING=0" : "", this->gdn_replay ? ", gdn_replay" : "",
+                        this->rs_shift_skip ? ", LLAMA_RS_SHIFT_SKIP: no shift, rollback <= n - 1" : "");
+            }
         }
     }
     rs_base.assign(mem_size, 0);
+    rs_off.assign(n_seq_max, 0);
     {
         const char * env = getenv("LLAMA_RS_KEEP_BASE");
         this->rs_keep_base = this->rs_ring && n_rs_seq >= 2 && env != nullptr && strcmp(env, "1") == 0;
@@ -190,7 +205,9 @@ llama_memory_recurrent::llama_memory_recurrent(
             if (!ctx) {
                 throw std::runtime_error("failed to create ggml context for rs cache");
             }
-            r_all = ggml_new_tensor_3d(ctx, type_r, hparams.n_embd_r(0), (int64_t) mem_size * (1 + n_rs_seq), n_layer);
+            const int64_t r_all_ne0 = this->conv_span ? (int64_t) hparams.n_sconv_channels * this->conv_span_cols : hparams.n_embd_r(0);
+            const int64_t r_all_ne1 = this->conv_span ? (int64_t) mem_size : (int64_t) mem_size * (1 + n_rs_seq);
+            r_all = ggml_new_tensor_3d(ctx, type_r, r_all_ne0, r_all_ne1, n_layer);
             ggml_format_name(r_all, "cache_r_all");
             LLAMA_LOG_INFO("%s: [CONVGATHER] conv states of %u layers in one tensor (LLAMA_INKLING2_CONV_GATHER)\n", __func__, n_layer);
         }
@@ -220,14 +237,15 @@ llama_memory_recurrent::llama_memory_recurrent(
             throw std::runtime_error("failed to create ggml context for rs cache");
         }
 
-        // r (conv state) keeps its existing (1 + n_rs_seq)-wide layout regardless of gdn_replay --
-        // phase 2 only replaces the GDN delta-net state (s) snapshot storage.
-        const uint32_t n_rows_r = mem_size * (1 + n_rs_seq);
+        // r (conv state): under conv_span, 1 wide span plane per cell instead of (1 + n_rs_seq) planes;
+        // otherwise keep the existing (1 + n_rs_seq)-wide layout regardless of gdn_replay.
+        const uint32_t n_rows_r = conv_span ? mem_size : mem_size * (1 + n_rs_seq);
+        const int64_t  n_embd_r = conv_span ? (int64_t) hparams.n_sconv_channels * conv_span_cols : hparams.n_embd_r(i);
         // s: with gdn_replay, only the authoritative state is kept here (no widening); the
         // (1 + n_rs_seq)-wide K-snapshot storage this replaces moves to ingr_l below.
         const uint32_t n_rows_s = gdn_replay ? mem_size : mem_size * (1 + n_rs_seq);
         ggml_tensor * r = r_all ? ggml_view_2d(ctx, r_all, r_all->ne[0], r_all->ne[1], r_all->nb[1], (size_t) i * r_all->nb[2])
-                                : ggml_new_tensor_2d(ctx, type_r, hparams.n_embd_r(i), n_rows_r);
+                                : ggml_new_tensor_2d(ctx, type_r, n_embd_r, n_rows_r);
         // with gdn_replay the state rows and the checkpoint rows share one tensor (s_l = plane 0,
         // s_ckpt_l = plane 1, same bytes as two tensors): one gather can then pick either row by
         // index, which the rollback-independent verify graph uses as its replay base
@@ -275,6 +293,8 @@ llama_memory_recurrent::llama_memory_recurrent(
     if (is_empty()) {
         if (n_rs_seq > 0) {
             n_rs_seq = 0;
+            this->conv_span = false;
+            this->conv_span_cols = 0;
             LLAMA_LOG_INFO("%s: disabling rollback snapshots because the memory module is empty\n", __func__);
         }
     }
@@ -338,6 +358,7 @@ void llama_memory_recurrent::clear(bool data) {
     // the snapshot planes are stale (or zeroed, when data) for every seq -- nothing may roll back
     std::fill(rs_valid.begin(), rs_valid.end(), 0);
     std::fill(rs_base.begin(), rs_base.end(), 0);
+    std::fill(rs_off.begin(), rs_off.end(), 0);
     std::fill(ckpt_span.begin(), ckpt_span.end(), 0);
     std::fill(s_stale.begin(), s_stale.end(), 0);
     tree1.clear();
@@ -370,6 +391,9 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
             if ((size_t) seq_id < rs_valid.size()) {
                 rs_valid[seq_id] = 0;
             }
+            if ((size_t) seq_id < rs_off.size()) {
+                rs_off[seq_id] = 0;
+            }
             if (gdn_replay && (size_t) seq_id < replay_len.size()) {
                 // a released/fully-cleared slot must not carry a pending replay into whatever
                 // (possibly unrelated) sequence reuses it next.
@@ -382,6 +406,7 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
             std::fill(rs_idx.begin(), rs_idx.end(), 0);
             std::fill(replay_len.begin(), replay_len.end(), 0);
             std::fill(rs_valid.begin(), rs_valid.end(), 0);
+            std::fill(rs_off.begin(), rs_off.end(), 0);
             std::fill(ckpt_span.begin(), ckpt_span.end(), 0);
             std::fill(s_stale.begin(), s_stale.end(), 0);
         }
@@ -442,6 +467,9 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
                         if (replay_len[seq_id] > n_rs_seq) {
                             replay_len[seq_id] = n_rs_seq;
                         }
+                    } else if (conv_span) {
+                        GGML_ASSERT((size_t) seq_id < rs_off.size() && rs_off[seq_id] >= (uint32_t) rollback);
+                        rs_off[seq_id] -= (uint32_t) rollback;
                     } else {
                         set_rs_idx(seq_id, rs_idx[seq_id] + (uint32_t) rollback);
                     }
@@ -460,6 +488,12 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
             if (p0 <= cell.pos && cell.pos < p1) {
                 tree1.erase(seq_id);
                 tail_id = -1;
+                if (conv_span && (size_t) seq_id < rs_off.size()) {
+                    rs_off[seq_id] = 0;
+                    if ((size_t) seq_id < rs_valid.size()) {
+                        rs_valid[seq_id] = 0;
+                    }
+                }
             }
         }
     } else {
@@ -554,6 +588,7 @@ void llama_memory_recurrent::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id
         if ((size_t) seq_id_src < nrs && (size_t) seq_id_dst < nrs) {
             rs_idx[seq_id_dst]     = rs_idx[seq_id_src];
             rs_valid[seq_id_dst]   = rs_valid[seq_id_src];
+            rs_off[seq_id_dst]     = rs_off[seq_id_src];
             rs_keep_n[seq_id_dst]  = 0;
             replay_len[seq_id_dst] = replay_len[seq_id_src];
             ckpt_span[seq_id_dst]  = ckpt_span[seq_id_src];
@@ -575,6 +610,12 @@ void llama_memory_recurrent::seq_keep(llama_seq_id seq_id) {
     for (uint32_t i = 0; i < size; ++i) {
         if ((llama_seq_id) i != seq_id) {
             cells[i].tail = -1;
+            if (conv_span && (size_t) i < rs_off.size()) {
+                rs_off[i] = 0;
+                if ((size_t) i < rs_valid.size()) {
+                    rs_valid[i] = 0;
+                }
+            }
         }
 
         if (!cells[i].has_seq_id(seq_id)) {
@@ -1471,8 +1512,8 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch, bool dry_run
             if (n_rs_seq != 0 && (size_t) seq_id < rs_valid.size()) {
                 const uint64_t grown = (uint64_t) rs_valid[seq_id] + n_seq_tokens;
                 rs_valid[seq_id] = grown > n_rs_seq ? n_rs_seq : (uint32_t) grown;
-                // [VSHIFT] without the shift only the groups this ubatch wrote (0..n-1) are real
-                if (rs_shift_skip && n_seq_tokens <= n_rs_seq) {
+                // [VSHIFT] / [CONVSPAN] without shifting older planes, only the windows this ubatch wrote (0..n-1) are valid
+                if ((rs_shift_skip || conv_span) && n_seq_tokens <= n_rs_seq) {
                     rs_valid[seq_id] = n_seq_tokens - 1;
                 }
                 // [TAG_RECURRENT_KEEP_BASE] groups 0..K-2 are this ubatch, group K-1 is the state before it
@@ -1674,6 +1715,8 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
     // how many ring slots after the checkpoint make up the logical state.
     std::vector<std::pair<uint32_t, uint32_t>> cell_ranges_data_s;
     std::vector<uint32_t> cell_spans;
+    std::vector<uint32_t> cell_conv_off;
+    std::vector<uint32_t> cell_conv_valid;
     uint32_t cell_count = 0;
 
     // Count the number of cells with the specified seq_id
@@ -1686,36 +1729,64 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
             ++cell_count;
             uint32_t rs_idx_cur = 0;
             uint32_t span_cur   = 0;
+            uint32_t off_cur    = 0;
+            uint32_t valid_cur  = 0;
             // gdn_replay: s_l of this cell already holds the logical state (no rollback pending,
             // not stale), so a reader can resume from it instead of rebuilding s_ckpt + ring --
             // with a 16-bit state the rebuild rounds a second time and is not bit-exact
             bool     s_exact    = true;
 
             if (n_rs_seq != 0) {
-                // under gdn_replay a pending rollback lives in replay_len, and the logical conv
-                // window is the group build_conv_state would select: replay_len, not rs_idx (0).
-                const auto & group_of = gdn_replay ? replay_len : rs_idx;
-                if (seq_id != -1) {
-                    GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < group_of.size());
-                    rs_idx_cur = group_of[seq_id];
-                    if (gdn_replay) {
-                        span_cur = ckpt_span[seq_id] - std::min(ckpt_span[seq_id], replay_len[seq_id]);
-                        s_exact  = replay_len[seq_id] == 0 && !s_stale[seq_id];
+                if (conv_span) {
+                    if (seq_id != -1) {
+                        GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < rs_off.size());
+                        off_cur   = rs_off[seq_id];
+                        valid_cur = rs_valid[seq_id];
+                    } else {
+                        bool has_off = false;
+                        for (const llama_seq_id cell_seq_id : cell.seq_id) {
+                            GGML_ASSERT(cell_seq_id >= 0 && (size_t) cell_seq_id < rs_off.size());
+                            const uint32_t seq_off   = rs_off[cell_seq_id];
+                            const uint32_t seq_valid = rs_valid[cell_seq_id];
+                            if (!has_off) {
+                                off_cur   = seq_off;
+                                valid_cur = seq_valid;
+                                has_off   = true;
+                            } else if (off_cur != seq_off) {
+                                GGML_ABORT("cannot write shared recurrent state with different conv_span offsets");
+                            } else {
+                                valid_cur = std::min(valid_cur, seq_valid);
+                            }
+                        }
                     }
+                    cell_conv_off.push_back(off_cur);
+                    cell_conv_valid.push_back(valid_cur);
                 } else {
-                    bool has_rs_idx = false;
-                    for (const llama_seq_id cell_seq_id : cell.seq_id) {
-                        GGML_ASSERT(cell_seq_id >= 0 && (size_t) cell_seq_id < group_of.size());
+                    // under gdn_replay a pending rollback lives in replay_len, and the logical conv
+                    // window is the group build_conv_state would select: replay_len, not rs_idx (0).
+                    const auto & group_of = gdn_replay ? replay_len : rs_idx;
+                    if (seq_id != -1) {
+                        GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < group_of.size());
+                        rs_idx_cur = group_of[seq_id];
+                        if (gdn_replay) {
+                            span_cur = ckpt_span[seq_id] - std::min(ckpt_span[seq_id], replay_len[seq_id]);
+                            s_exact  = replay_len[seq_id] == 0 && !s_stale[seq_id];
+                        }
+                    } else {
+                        bool has_rs_idx = false;
+                        for (const llama_seq_id cell_seq_id : cell.seq_id) {
+                            GGML_ASSERT(cell_seq_id >= 0 && (size_t) cell_seq_id < group_of.size());
 
-                        const uint32_t seq_rs_idx = group_of[cell_seq_id];
-                        const uint32_t seq_span   = gdn_replay ? ckpt_span[cell_seq_id] - std::min(ckpt_span[cell_seq_id], replay_len[cell_seq_id]) : 0;
-                        s_exact = s_exact && gdn_replay && replay_len[cell_seq_id] == 0 && !s_stale[cell_seq_id];
-                        if (!has_rs_idx) {
-                            rs_idx_cur = seq_rs_idx;
-                            span_cur   = seq_span;
-                            has_rs_idx = true;
-                        } else if (rs_idx_cur != seq_rs_idx || span_cur != seq_span) {
-                            GGML_ABORT("cannot write shared recurrent state with different rollback indices");
+                            const uint32_t seq_rs_idx = group_of[cell_seq_id];
+                            const uint32_t seq_span   = gdn_replay ? ckpt_span[cell_seq_id] - std::min(ckpt_span[cell_seq_id], replay_len[cell_seq_id]) : 0;
+                            s_exact = s_exact && gdn_replay && replay_len[cell_seq_id] == 0 && !s_stale[cell_seq_id];
+                            if (!has_rs_idx) {
+                                rs_idx_cur = seq_rs_idx;
+                                span_cur   = seq_span;
+                                has_rs_idx = true;
+                            } else if (rs_idx_cur != seq_rs_idx || span_cur != seq_span) {
+                                GGML_ABORT("cannot write shared recurrent state with different rollback indices");
+                            }
                         }
                     }
                 }
@@ -1723,8 +1794,8 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
 
             const uint32_t cell_src = cell.src >= 0 ? cell.src : (int32_t) i;
             // [TAG_RECURRENT_ROLLBACK_RING] the logical group rs_idx_cur sits at plane
-            // (base + rs_idx_cur) mod K in ring mode
-            const uint32_t plane_cur = rs_ring ? (rs_base[cell_src] + rs_idx_cur) % (n_rs_seq + 1) : rs_idx_cur;
+            // (base + rs_idx_cur) mod K in ring mode; conv_span has only plane 0.
+            const uint32_t plane_cur = conv_span ? 0 : (rs_ring ? (rs_base[cell_src] + rs_idx_cur) % (n_rs_seq + 1) : rs_idx_cur);
             const uint32_t cell_id   = plane_cur * size + cell_src;
             if (cell_ranges_data.empty() || cell_ranges_data.back().second != cell_id) {
                 cell_ranges_data.emplace_back(cell_id, cell_id + 1);
@@ -1777,6 +1848,9 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
     if (gdn_replay) {
         state_write_replay(io, cell_ranges_data_s, cell_spans);
     }
+    if (conv_span) {
+        state_write_conv_span(io, cell_conv_off, cell_conv_valid);
+    }
 }
 
 void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
@@ -1798,6 +1872,9 @@ void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_i
         res = res && state_read_data(io, cell_count);
         if (gdn_replay) {
             res = res && state_read_replay(io, cell_count);
+        }
+        if (conv_span) {
+            res = res && state_read_conv_span(io, cell_count);
         }
     } catch (...) {
         res = false;
@@ -1826,14 +1903,20 @@ void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_i
         // (state_read_replay set ckpt_span/s_stale per seq), so the next decode rebuilds the
         // logical state exactly; rs_valid still starts at 0 because the conv snapshot groups
         // behind the restored window were not serialised.
+        // Under conv_span the full wide span row plus per-cell (rs_off, rs_valid) traveled with
+        // the blob and were restored by state_read_conv_span above.
         if (seq_id == -1) {
             std::fill(rs_idx.begin(), rs_idx.end(), 0);
             std::fill(replay_len.begin(), replay_len.end(), 0);
-            std::fill(rs_valid.begin(), rs_valid.end(), 0);
+            if (!conv_span) {
+                std::fill(rs_valid.begin(), rs_valid.end(), 0);
+            }
         } else {
             set_rs_idx(seq_id, 0);
             if ((size_t) seq_id < rs_valid.size()) {
-                rs_valid[seq_id]   = 0;
+                if (!conv_span) {
+                    rs_valid[seq_id] = 0;
+                }
                 replay_len[seq_id] = 0;
             }
         }
@@ -1908,6 +1991,54 @@ bool llama_memory_recurrent::state_read_replay(llama_io_read_i & io, uint32_t ce
     return true;
 }
 
+void llama_memory_recurrent::state_write_conv_span(
+        llama_io_write_i & io,
+        const std::vector<uint32_t> & cell_offs,
+        const std::vector<uint32_t> & cell_valid) const {
+    const uint32_t marker = 0x4353504Eu; // 'CSPN'
+    io.write(&marker,         sizeof(marker));
+    io.write(&conv_span_cols, sizeof(conv_span_cols));
+    GGML_ASSERT(cell_offs.size() == cell_valid.size());
+    for (size_t i = 0; i < cell_offs.size(); ++i) {
+        io.write(&cell_offs[i],  sizeof(cell_offs[i]));
+        io.write(&cell_valid[i], sizeof(cell_valid[i]));
+    }
+}
+
+bool llama_memory_recurrent::state_read_conv_span(llama_io_read_i & io, uint32_t cell_count) {
+    uint32_t marker        = 0;
+    uint32_t span_cols_ref = 0;
+    io.read(&marker,        sizeof(marker));
+    io.read(&span_cols_ref, sizeof(span_cols_ref));
+    if (marker != 0x4353504Eu) {
+        LLAMA_LOG_ERROR("%s: state blob has no conv_span section (written without LLAMA_INKLING2_CONV_SPAN=1?)\n", __func__);
+        return false;
+    }
+    if (span_cols_ref != conv_span_cols) {
+        LLAMA_LOG_ERROR("%s: mismatched conv_span_cols (%u != %u)\n", __func__, span_cols_ref, conv_span_cols);
+        return false;
+    }
+    for (uint32_t i = 0; i < cell_count; ++i) {
+        uint32_t off = 0;
+        uint32_t val = 0;
+        io.read(&off, sizeof(off));
+        io.read(&val, sizeof(val));
+        if (off > n_rs_seq || val > off) {
+            LLAMA_LOG_ERROR("%s: invalid conv_span metadata (off=%u, valid=%u, n_rs_seq=%u)\n", __func__, off, val, n_rs_seq);
+            return false;
+        }
+        for (const llama_seq_id seq : cells[head + i].seq_id) {
+            if (seq >= 0 && (size_t) seq < rs_off.size()) {
+                rs_off[seq] = off;
+            }
+            if (seq >= 0 && (size_t) seq < rs_valid.size()) {
+                rs_valid[seq] = val;
+            }
+        }
+    }
+    return true;
+}
+
 void llama_memory_recurrent::state_write_meta(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges, llama_seq_id seq_id) const {
     for (const auto & range : cell_ranges) {
         for (uint32_t i = range.first; i < range.second; ++i) {
@@ -1945,7 +2076,9 @@ void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::
         io.write(&r_type_i, sizeof(r_type_i));
 
         // Write row size of R tensor
-        const uint64_t r_size_row = ggml_row_size(r_l[il]->type, hparams.n_embd_r(il));
+        const uint64_t r_size_row = conv_span
+            ? ggml_row_size(r_l[il]->type, r_l[il]->ne[0])
+            : ggml_row_size(r_l[il]->type, hparams.n_embd_r(il));
         io.write(&r_size_row, sizeof(r_size_row));
 
         // Write each logical cell row range. With pending recurrent rollback,
@@ -2194,7 +2327,9 @@ bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell
         // Read row size of key
         uint64_t r_size_row_ref;
         io.read(&r_size_row_ref, sizeof(r_size_row_ref));
-        const size_t r_size_row = ggml_row_size(r_l[il]->type, hparams.n_embd_r(il));
+        const size_t r_size_row = conv_span
+            ? ggml_row_size(r_l[il]->type, r_l[il]->ne[0])
+            : ggml_row_size(r_l[il]->type, hparams.n_embd_r(il));
         if (r_size_row != r_size_row_ref) {
             LLAMA_LOG_ERROR("%s: mismatched r row size (%zu != %zu, layer %d)\n", __func__, r_size_row, (size_t) r_size_row_ref, il);
             return false;
@@ -2315,7 +2450,9 @@ void llama_memory_recurrent::state_clear(llama_seq_id seq_id, uint32_t cell_head
 
     for (uint32_t il = 0; il < n_layer; ++il) {
         if (r_l[il] != nullptr) {
-            const size_t r_size_row = ggml_row_size(r_l[il]->type, hparams.n_embd_r(il));
+            const size_t r_size_row = conv_span
+                ? ggml_row_size(r_l[il]->type, r_l[il]->ne[0])
+                : ggml_row_size(r_l[il]->type, hparams.n_embd_r(il));
             llama_clear_tensor_data(r_l[il], cell_head * r_size_row, cell_count * r_size_row);
         }
 
@@ -2409,6 +2546,23 @@ void llama_memory_recurrent_context::b1_save() {
             }
         }
     }
+    if (mem->conv_span) {
+        if (i_next == 0) {
+            v.rs_off = mem->rs_off;
+        } else {
+            const auto & p  = b1_views[i_next - 1];
+            const auto & ub = ubatches[i_next - 1];
+            v.rs_off = p.rs_off;
+            const uint32_t next_off = llama_memory_recurrent::conv_span_offset_after_ubatch(ub.n_seq_tokens, mem->n_rs_seq);
+            for (uint32_t s = 0; s < ub.n_seqs; ++s) {
+                for (const llama_seq_id seq : p.cells[p.head + s].seq_id) {
+                    if (seq >= 0 && (size_t) seq < v.rs_off.size()) {
+                        v.rs_off[seq] = next_off;
+                    }
+                }
+            }
+        }
+    }
     // gdn_replay: the apply loop sets no inputs, so the memory still holds the values ubatch 0 sees; a later
     // ubatch sees them after consume_replay() of the one before it (same update as replay_split::advance)
     if (mem->gdn_replay) {
@@ -2452,6 +2606,9 @@ void llama_memory_recurrent_context::b1_undo_mark() {
     b1_pre.rs_z   = mem->rs_z;
     b1_pre.cells  = mem->cells;
     b1_pre.rs_idx = mem->rs_idx;
+    if (mem->conv_span) {
+        b1_pre.rs_off = mem->rs_off;
+    }
     if (mem->gdn_replay) {
         b1_pre.replay_len = mem->replay_len;
         b1_pre.ckpt_span  = mem->ckpt_span;
@@ -2470,6 +2627,9 @@ void llama_memory_recurrent_context::b1_undo() {
     mem->rs_z = b1_pre.rs_z;
     std::swap(mem->cells,  b1_pre.cells);
     std::swap(mem->rs_idx, b1_pre.rs_idx);
+    if (mem->conv_span) {
+        std::swap(mem->rs_off, b1_pre.rs_off);
+    }
     if (mem->gdn_replay) {
         std::swap(mem->replay_len, b1_pre.replay_len);
         std::swap(mem->ckpt_span,  b1_pre.ckpt_span);
@@ -2490,6 +2650,9 @@ bool llama_memory_recurrent_context::b1_seek(size_t i) {
     mem->rs_z  = v.rs_z;
     mem->cells = v.cells;
     mem->rs_idx = v.rs_idx;
+    if (mem->conv_span) {
+        mem->rs_off = v.rs_off;
+    }
     if (mem->gdn_replay) {
         mem->replay_len = v.replay_len;
         mem->ckpt_span  = v.ckpt_span;
@@ -2669,7 +2832,7 @@ bool llama_memory_recurrent_context::s_stale_seq(llama_seq_id seq) const {
 }
 
 uint32_t llama_memory_recurrent_context::get_snap_shift() const {
-    if (mem->n_rs_seq == 0 || is_full || mem->rs_ring || mem->rs_shift_skip) {
+    if (mem->n_rs_seq == 0 || is_full || mem->rs_ring || mem->rs_shift_skip || mem->conv_span) {
         return 0;
     }
     const llama_ubatch & ubatch = get_ubatch();
@@ -2843,6 +3006,77 @@ void llama_memory_recurrent_context::fill_rs_ring(int32_t * copy, int32_t * wr, 
         }
     }
     GGML_ASSERT(k_old == get_n_older());
+}
+
+uint32_t llama_memory_recurrent::conv_span_offset_after_ubatch(uint32_t n_seq_tokens, uint32_t n_rs_seq) {
+    if (n_seq_tokens == 0) {
+        return 0;
+    }
+    return std::min<uint32_t>(n_seq_tokens, n_rs_seq + 1) - 1;
+}
+
+bool llama_memory_recurrent_context::get_conv_span() const {
+    return mem->conv_span;
+}
+
+uint32_t llama_memory_recurrent_context::get_conv_span_cols() const {
+    return mem->conv_span_cols;
+}
+
+void llama_memory_recurrent_context::fill_conv_span(int32_t * copy, int32_t * col_off, uint32_t n_col_off) const {
+    GGML_ASSERT(mem->conv_span);
+    const uint32_t n_rs = get_n_rs();
+    if (is_full || ubatches.empty()) {
+        if (copy != nullptr) {
+            for (uint32_t i = 0; i < n_rs; ++i) {
+                copy[i] = (int32_t) i;
+            }
+        }
+        if (col_off != nullptr) {
+            for (uint32_t i = 0; i < n_col_off; ++i) {
+                col_off[i] = 0;
+            }
+        }
+        return;
+    }
+
+    const llama_ubatch & ubatch = get_ubatch();
+    const uint32_t n_seqs       = ubatch.n_seqs;
+    const uint32_t n_seq_tokens = ubatch.n_seq_tokens;
+    const uint32_t next_off     = llama_memory_recurrent::conv_span_offset_after_ubatch(n_seq_tokens, mem->n_rs_seq);
+    GGML_ASSERT(col_off == nullptr || n_col_off == n_seqs);
+
+    // snapshot before updating so lanes that share a source read the pre-ubatch offset
+    const std::vector<uint32_t> off_before = mem->rs_off;
+
+    for (uint32_t i = 0; i < n_rs; ++i) {
+        const uint32_t cell = mem->head + i;
+        const int32_t  src0 = mem->cells[cell].src0;
+        GGML_ASSERT(src0 >= 0 && (uint32_t) src0 < mem->size);
+        if (copy != nullptr) {
+            copy[i] = src0;
+        }
+        if (i >= n_seqs) {
+            // bystander extra cell: full wide span row moves intact; its rs_off stays unchanged
+            continue;
+        }
+
+        const llama_seq_id lead_seq = ubatch.seq_id[i * n_seq_tokens][0];
+        uint32_t off = 0;
+        if (src0 != mem->rs_z && lead_seq >= 0 && (size_t) lead_seq < off_before.size()) {
+            off = off_before[lead_seq];
+        }
+        GGML_ASSERT(off <= mem->n_rs_seq);
+        if (col_off != nullptr) {
+            col_off[i] = (int32_t) off;
+        }
+
+        for (const llama_seq_id seq : mem->cells[cell].seq_id) {
+            if (seq >= 0 && (size_t) seq < mem->rs_off.size()) {
+                mem->rs_off[seq] = next_off;
+            }
+        }
+    }
 }
 
 void llama_memory_recurrent_context::consume_replay(uint32_t new_span) const {
