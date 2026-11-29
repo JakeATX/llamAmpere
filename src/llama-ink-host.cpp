@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdint>
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
@@ -38,6 +39,11 @@ bool ink_host_weight(const ggml_tensor * t) {
     }
     const char * bname = ggml_backend_buft_name(ggml_backend_buffer_get_type(t->buffer));
     return !strstr(bname, "REPACK") && !strstr(bname, "AMX") && !strstr(bname, "KLEIDI") && !strstr(bname, "_Host");
+}
+
+bool ink_host_is_cuda_host(const ggml_tensor * t) {
+    const char * bname = ggml_backend_buft_name(ggml_backend_buffer_get_type(t->buffer));
+    return strstr(bname, "CUDA_Host") != nullptr;
 }
 
 // gate_up, gate, up, down: the streamer's order
@@ -101,6 +107,7 @@ struct ink_host_state {
     void * arena = nullptr;
     size_t arena_size = 0;
     std::vector<void *> pins; // ggml_backend_cuda_host_pin(_ro), undone with ggml_backend_cuda_host_unpin
+    std::vector<std::pair<uintptr_t, uintptr_t>> pinned_ranges;
 
     ~ink_host_state() {
         ggml_backend_reg_t reg = ink_host_cuda_reg();
@@ -115,7 +122,12 @@ struct ink_host_state {
             for (auto it = r.spans.begin(); it != r.spans.end();) {
                 it = (uintptr_t) it->first >= lo && (uintptr_t) it->first < hi ? r.spans.erase(it) : std::next(it);
             }
-            r.pinned.clear(); // one model with host experts per process in practice; stale ranges must not outlive it
+            for (const auto & pr : pinned_ranges) {
+                const auto it = std::find(r.pinned.begin(), r.pinned.end(), pr);
+                if (it != r.pinned.end()) {
+                    r.pinned.erase(it);
+                }
+            }
         }
 #ifdef __linux__
         if (arena) {
@@ -188,7 +200,8 @@ bool pinhost_file_backed(const void * ptr) {
 }
 #endif
 
-void ink_host_add_pinned(uintptr_t lo, uintptr_t hi) {
+void ink_host_add_pinned(ink_host_state & st, uintptr_t lo, uintptr_t hi) {
+    st.pinned_ranges.emplace_back(lo, hi);
     auto & r = registry();
     std::lock_guard<std::mutex> lk(r.mtx);
     r.pinned.emplace_back(lo, hi);
@@ -221,17 +234,34 @@ void llama_ink_host_prepare(const llama_model & model, ggml_backend_buffer_type_
     const auto set = [](const char * n) { const char * v = getenv(n); return v != nullptr && *v != '\0'; };
     const bool explicit_flags = set("LLAMA_INK_HOST_ARENA") || set("LLAMA_INK_HOST_PIN");
     const int pinhost = explicit_flags ? 0 : pinhost_mode();
-    if ((!want_arena && !want_pin && pinhost == 0) || model.ink_host || model.hparams.n_expert == 0) {
+    if (model.ink_host || model.hparams.n_expert == 0) {
         return;
+    }
+    if (!want_arena && !want_pin && pinhost == 0) {
+        if (const char * thp_env = getenv("LLAMA_INK_HOST_THP"); thp_env && *thp_env) {
+            LLAMA_LOG_WARN("%s: [INKHOST] LLAMA_INK_HOST_THP=%s ignored: requires LLAMA_INK_HOST_ARENA=1\n", __func__, thp_env);
+        }
+        return;
+    }
+    if (!want_arena && pinhost == 0) { // PINHOST auto may still pick the arena below
+        if (const char * thp_env = getenv("LLAMA_INK_HOST_THP"); thp_env && *thp_env) {
+            LLAMA_LOG_WARN("%s: [INKHOST] LLAMA_INK_HOST_THP=%s ignored: requires LLAMA_INK_HOST_ARENA=1\n", __func__, thp_env);
+        }
     }
 
     // the layers whose experts all sit in plain host weights; a looped layer's visits share tensors: once
     std::vector<std::vector<ggml_tensor *>> layers;
+    std::vector<std::vector<ggml_tensor *>> arena_layers;
     for (const auto & layer : model.layers) {
         auto experts = ink_host_layer_experts(layer);
         if (experts.empty() || !std::all_of(experts.begin(), experts.end(), ink_host_weight) ||
                 std::find(layers.begin(), layers.end(), experts) != layers.end()) {
             continue;
+        }
+        // skip arena relocation for layers with a hot bank (moe_bank registers t->data) or CUDA_Host (already pinned)
+        if (layer.ffn_exps_hot_map == nullptr &&
+                std::none_of(experts.begin(), experts.end(), ink_host_is_cuda_host)) {
+            arena_layers.push_back(experts);
         }
         layers.push_back(std::move(experts));
     }
@@ -321,98 +351,116 @@ void llama_ink_host_prepare(const llama_model & model, ggml_backend_buffer_type_
     model.ink_host = state;
 
     const size_t page = 4096;
-    const size_t align = buft_dev ? std::max<size_t>(256, ggml_backend_buft_get_alignment(buft_dev)) : page;
 
     if (want_arena) {
-#ifdef __linux__
-        // layout: each layer at a page boundary, its tensors at the streamer's slot offsets, tails left zero
-        struct place { ggml_tensor * t; size_t off; };
-        std::vector<place> places;
-        std::vector<std::pair<size_t, size_t>> layer_span; // offset of the layer, span
-        size_t total = 0;
-        for (const auto & experts : layers) {
-            total = GGML_PAD(total, page);
-            const size_t base = total;
-            size_t off = 0;
-            for (ggml_tensor * t : experts) {
-                off = GGML_PAD(off, align);
-                places.push_back({ t, base + off });
-                off += buft_dev ? ggml_backend_buft_get_alloc_size(buft_dev, t) + 512 : ggml_nbytes(t);
-            }
-            layer_span.emplace_back(base, off);
-            total = base + off;
-        }
-        total = GGML_PAD(total, page);
-
-        constexpr size_t huge = 2ull << 20;
-        const size_t padded = total + huge;
-        void * raw = mmap(nullptr, padded, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (raw == MAP_FAILED) {
-            LLAMA_LOG_WARN("%s: [INKHOST] cannot map a %.2f GiB expert arena: %s; experts stay in file pages\n", __func__,
-                    total/1073741824.0, strerror(errno));
+        if (arena_layers.empty()) {
+            LLAMA_LOG_WARN("%s: [INKHOST] LLAMA_INK_HOST_ARENA skipped: host experts are already CUDA_Host or use hot banks\n", __func__);
         } else {
-            // 2 MiB aligned, so the kernel can back it with huge pages
-            const uintptr_t start = (uintptr_t) raw;
-            const uintptr_t aligned = (start + huge - 1) & ~(uintptr_t) (huge - 1);
-            if (aligned > start) {
-                munmap(raw, aligned - start);
+#ifdef __linux__
+            const size_t align = buft_dev ? std::max<size_t>(256, ggml_backend_buft_get_alignment(buft_dev)) : page;
+            // layout: each layer at a page boundary, its tensors at the streamer's slot offsets, tails left zero
+            struct place { ggml_tensor * t; size_t off; };
+            std::vector<place> places;
+            std::vector<std::pair<size_t, size_t>> layer_span; // offset of the layer, span
+            size_t total = 0;
+            for (const auto & experts : arena_layers) {
+                total = GGML_PAD(total, page);
+                const size_t base = total;
+                size_t off = 0;
+                for (ggml_tensor * t : experts) {
+                    off = GGML_PAD(off, align);
+                    places.push_back({ t, base + off });
+                    off += buft_dev ? ggml_backend_buft_get_alloc_size(buft_dev, t) + 512 : ggml_nbytes(t);
+                }
+                layer_span.emplace_back(base, off);
+                total = base + off;
             }
-            const uintptr_t end = aligned + total, raw_end = start + padded;
-            if (raw_end > end) {
-                munmap((void *) end, raw_end - end);
-            }
-            state->arena = (void *) aligned;
-            state->arena_size = total;
+            total = GGML_PAD(total, page);
 
-            const int thp = ink_host_env("LLAMA_INK_HOST_THP", 1);
-            if (thp > 0) {
+            constexpr size_t huge = 2ull << 20;
+            const size_t padded = total + huge;
+            void * raw = mmap(nullptr, padded, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (raw == MAP_FAILED) {
+                LLAMA_LOG_WARN("%s: [INKHOST] cannot map a %.2f GiB expert arena: %s; experts stay in file pages\n", __func__,
+                        total/1073741824.0, strerror(errno));
+            } else {
+                // 2 MiB aligned, so the kernel can back it with huge pages
+                const uintptr_t start = (uintptr_t) raw;
+                const uintptr_t aligned = (start + huge - 1) & ~(uintptr_t) (huge - 1);
+                if (aligned > start) {
+                    munmap(raw, aligned - start);
+                }
+                const uintptr_t end = aligned + total, raw_end = start + padded;
+                if (raw_end > end) {
+                    munmap((void *) end, raw_end - end);
+                }
+                state->arena = (void *) aligned;
+                state->arena_size = total;
+
+                const int thp = ink_host_env("LLAMA_INK_HOST_THP", 1);
                 const size_t free_huge = ink_host_free_huge_bytes();
-                if (thp == 1 && free_huge < total/2) {
-                    LLAMA_LOG_WARN("%s: [INKHOST] no huge pages: %.1f GiB of free 2 MiB blocks for a %.1f GiB arena "
-                            "(LLAMA_INK_HOST_THP=2 asks anyway)\n", __func__, free_huge/1073741824.0, total/1073741824.0);
-                } else if (madvise(state->arena, total, MADV_HUGEPAGE) != 0) {
-                    LLAMA_LOG_WARN("%s: [INKHOST] madvise(MADV_HUGEPAGE) failed: %s\n", __func__, strerror(errno));
-                }
-            }
-
-            // copy in parallel (the first touch also faults the arena in), then point the tensors at their copy
-            const int64_t t0 = ggml_time_us();
-            const int n_thr = std::clamp(ink_host_env("LLAMA_INK_HOST_THREADS", 4), 1, 32);
-            std::vector<std::thread> thr;
-            for (int i = 0; i < n_thr; ++i) {
-                thr.emplace_back([&, i] {
-                    for (size_t k = i; k < places.size(); k += n_thr) {
-                        memcpy((char *) state->arena + places[k].off, places[k].t->data, ggml_nbytes(places[k].t));
-                    }
-                });
-            }
-            for (auto & th : thr) {
-                th.join();
-            }
-            for (const place & p : places) {
-                void * old = p.t->data;
-                const size_t nb = ggml_nbytes(p.t);
-                p.t->data = (char *) state->arena + p.off;
-                // the file pages of the old copy are no longer read: drop them from this process (reclaimable cache)
-                const uintptr_t lo = ((uintptr_t) old + page - 1) & ~(uintptr_t) (page - 1);
-                const uintptr_t hi = ((uintptr_t) old + nb) & ~(uintptr_t) (page - 1);
-                if (hi > lo) {
-                    madvise((void *) lo, hi - lo, MADV_DONTNEED);
-                }
-            }
-            if (buft_dev) {
-                auto & r = registry();
-                std::lock_guard<std::mutex> lk(r.mtx);
-                for (const auto & ls : layer_span) {
-                    r.spans[(char *) state->arena + ls.first] = { ls.second, buft_dev };
-                }
-            }
-            LLAMA_LOG_WARN("%s: [INKHOST] %zu layers of host experts (%.2f GiB) copied to an anonymous arena in %.0f ms "
-                    "(LLAMA_INK_HOST_ARENA)\n", __func__, layers.size(), total/1073741824.0, (ggml_time_us() - t0)/1000.0);
-        }
-#else
-        LLAMA_LOG_WARN("%s: [INKHOST] LLAMA_INK_HOST_ARENA needs Linux; experts stay in file pages\n", __func__);
+                const char * thp_mode = "nohugepage";
+                if (thp > 0) {
+                    if (thp == 1 && free_huge < total/2) {
+                        LLAMA_LOG_WARN("%s: [INKHOST] no huge pages: %.1f GiB of free 2 MiB blocks for a %.1f GiB arena "
+                                "(LLAMA_INK_HOST_THP=2 asks anyway)\n", __func__, free_huge/1073741824.0, total/1073741824.0);
+#ifdef MADV_NOHUGEPAGE
+                        madvise(state->arena, total, MADV_NOHUGEPAGE);
 #endif
+                        thp_mode = "nohugepage-lowmem";
+                    } else if (madvise(state->arena, total, MADV_HUGEPAGE) != 0) {
+                        LLAMA_LOG_WARN("%s: [INKHOST] madvise(MADV_HUGEPAGE) failed: %s\n", __func__, strerror(errno));
+                        thp_mode = "hugepage-failed";
+                    } else {
+                        thp_mode = "hugepage";
+                    }
+                } else {
+#ifdef MADV_NOHUGEPAGE
+                    madvise(state->arena, total, MADV_NOHUGEPAGE);
+#endif
+                }
+
+                // copy in parallel (the first touch also faults the arena in), then point the tensors at their copy
+                const int64_t t0 = ggml_time_us();
+                const int n_thr = std::clamp(ink_host_env("LLAMA_INK_HOST_THREADS", 4), 1, 32);
+                std::vector<std::thread> thr;
+                for (int i = 0; i < n_thr; ++i) {
+                    thr.emplace_back([&, i] {
+                        for (size_t k = i; k < places.size(); k += n_thr) {
+                            memcpy((char *) state->arena + places[k].off, places[k].t->data, ggml_nbytes(places[k].t));
+                        }
+                    });
+                }
+                for (auto & th : thr) {
+                    th.join();
+                }
+                for (const place & p : places) {
+                    void * old = p.t->data;
+                    const size_t nb = ggml_nbytes(p.t);
+                    p.t->data = (char *) state->arena + p.off;
+                    // the file pages of the old copy are no longer read: drop them from this process (reclaimable cache)
+                    const uintptr_t lo = ((uintptr_t) old + page - 1) & ~(uintptr_t) (page - 1);
+                    const uintptr_t hi = ((uintptr_t) old + nb) & ~(uintptr_t) (page - 1);
+                    if (hi > lo) {
+                        madvise((void *) lo, hi - lo, MADV_DONTNEED);
+                    }
+                }
+                if (buft_dev) {
+                    auto & r = registry();
+                    std::lock_guard<std::mutex> lk(r.mtx);
+                    for (const auto & ls : layer_span) {
+                        r.spans[(char *) state->arena + ls.first] = { ls.second, buft_dev };
+                    }
+                }
+                LLAMA_LOG_WARN("%s: [INKHOST] %zu layers of host experts (%.2f GiB) copied to an anonymous arena in %.0f ms "
+                        "(LLAMA_INK_HOST_ARENA, thp=%d %s free2M=%.1f GiB)\n", __func__, arena_layers.size(), total/1073741824.0,
+                        (ggml_time_us() - t0)/1000.0, thp, thp_mode, free_huge/1073741824.0);
+            }
+#else
+            GGML_UNUSED(buft_dev);
+            LLAMA_LOG_WARN("%s: [INKHOST] LLAMA_INK_HOST_ARENA needs Linux; experts stay in file pages\n", __func__);
+#endif
+        }
     }
 
     if (want_pin) {
@@ -420,22 +468,33 @@ void llama_ink_host_prepare(const llama_model & model, ggml_backend_buffer_type_
         const int64_t t0 = ggml_time_us();
         if (reg == nullptr) {
             LLAMA_LOG_WARN("%s: [INKHOST] LLAMA_INK_HOST_PIN: no CUDA backend\n", __func__);
-        } else if (state->arena) {
-            auto pin = (bool (*)(void *, size_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_host_pin");
-            if (pin && pin(state->arena, state->arena_size)) {
-                state->pins.push_back(state->arena);
-                ink_host_add_pinned((uintptr_t) state->arena, (uintptr_t) state->arena + state->arena_size);
-            }
         } else {
-            // in place: page-aligned ranges, merged so that no page is registered twice.
-            // Writable anonymous buffers use host_pin (works on Linux and Windows); read-only file mappings use host_pin_ro.
+            const uintptr_t a_lo = (uintptr_t) state->arena, a_hi = a_lo + state->arena_size;
+            if (state->arena) {
+                auto pin = (bool (*)(void *, size_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_host_pin");
+                if (pin && pin(state->arena, state->arena_size)) {
+                    state->pins.push_back(state->arena);
+                    ink_host_add_pinned(*state, a_lo, a_hi);
+                }
+            }
+            // in place for any host experts not in the arena: CUDA_Host is already pinned; writable anonymous buffers use
+            // host_pin (Linux and Windows), read-only file mappings host_pin_ro. Page-aligned ranges, merged so that no page is registered twice.
             auto pin_in_place = (bool (*)(void *, size_t)) ggml_backend_reg_get_proc_address(reg,
                     in_place_ro ? "ggml_backend_cuda_host_pin_ro" : "ggml_backend_cuda_host_pin");
             std::vector<std::pair<uintptr_t, uintptr_t>> ranges;
             for (const auto & experts : layers) {
                 for (const ggml_tensor * t : experts) {
-                    const uintptr_t lo = (uintptr_t) t->data & ~(uintptr_t) (page - 1);
-                    const uintptr_t hi = ((uintptr_t) t->data + ggml_nbytes(t) + page - 1) & ~(uintptr_t) (page - 1);
+                    const uintptr_t p_lo = (uintptr_t) t->data;
+                    const uintptr_t p_hi = p_lo + ggml_nbytes(t);
+                    if (state->arena && p_lo >= a_lo && p_hi <= a_hi) {
+                        continue;
+                    }
+                    if (ink_host_is_cuda_host(t)) {
+                        ink_host_add_pinned(*state, p_lo, p_hi);
+                        continue;
+                    }
+                    const uintptr_t lo = p_lo & ~(uintptr_t) (page - 1);
+                    const uintptr_t hi = (p_hi + page - 1) & ~(uintptr_t) (page - 1);
                     ranges.emplace_back(lo, hi);
                 }
             }
@@ -451,17 +510,13 @@ void llama_ink_host_prepare(const llama_model & model, ggml_backend_buffer_type_
             for (const auto & r : merged) {
                 if (pin_in_place && pin_in_place((void *) r.first, r.second - r.first)) {
                     state->pins.push_back((void *) r.first);
-                    ink_host_add_pinned(r.first, r.second);
+                    ink_host_add_pinned(*state, r.first, r.second);
                 }
             }
         }
         size_t n_pinned = 0;
-        {
-            auto & r = registry();
-            std::lock_guard<std::mutex> lk(r.mtx);
-            for (const auto & p : r.pinned) {
-                n_pinned += p.second - p.first;
-            }
+        for (const auto & p : state->pinned_ranges) {
+            n_pinned += p.second - p.first;
         }
         LLAMA_LOG_WARN("%s: [INKHOST] %.2f GiB of host experts page-locked (%s) in %.0f ms (LLAMA_INK_HOST_PIN)\n", __func__,
                 n_pinned/1073741824.0, state->arena ? "arena" : in_place_ro ? "file pages in place" : "anonymous in place", (ggml_time_us() - t0)/1000.0);

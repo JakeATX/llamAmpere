@@ -2315,16 +2315,18 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
 #endif
             LLAMA_LOG_INFO("%s: MoE cache batch cap 512 (no op offload; LLAMA_MOE_CACHE_MAX_BATCH=32 = old default)\n", __func__);
         }
-        if (cparams.moe_cache_size > 0 && !model.no_alloc()) {
+        if (!model.no_alloc()) {
             // fork (INKMISS): LLAMA_INK_HOST_ARENA / LLAMA_INK_HOST_PIN move or page-lock the host experts (no-op unset)
+            ggml_backend_buffer_type_t ink_buft = nullptr;
             for (ggml_backend_t backend : backend_ptrs) {
                 if (backend == backend_tsplit_sampler) { continue; } // [TSPLITBS] sampler-only card
                 ggml_backend_dev_t dev = ggml_backend_get_device(backend);
                 if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
-                    llama_ink_host_prepare(model, ggml_backend_dev_buffer_type(dev));
+                    ink_buft = ggml_backend_dev_buffer_type(dev);
                     break;
                 }
             }
+            llama_ink_host_prepare(model, ink_buft);
         }
         if (cparams.moe_cache_size > 0) {
             // fork (PLOAN / ING-S1): true when the prompt streamer below will lend this cache

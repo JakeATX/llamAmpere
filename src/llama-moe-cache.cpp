@@ -463,6 +463,7 @@ struct llama_moe_cache::impl {
         std::vector<ggml_tensor *> banks; // device storage of all slots, one per expert tensor
         size_t host_bytes = 0;
         int32_t n_slots = 0;
+        int32_t nw_busy = 0;
         moe_cache_lru lru;
     };
 
@@ -807,11 +808,19 @@ struct llama_moe_cache::impl {
             if (stage_on) {
                 const char * st = getenv("LLAMA_MOE_CACHE_ROUND_STAGE");
                 n_stage = std::clamp(st && st[0] ? atoi(st) : 2*n_expert_used, n_expert_used, 64*n_expert_used);
-                if (const char * pm = getenv("LLAMA_MOE_CACHE_PAIR"); pm && pm[0]) {
-                    pair_margin = std::max(0.0f, (float) atof(pm));
+            }
+            if (const char * pm = getenv("LLAMA_MOE_CACHE_PAIR"); pm && pm[0]) {
+                pair_margin = std::max(0.0f, (float) atof(pm));
+                if (!stage_on && !round_on) {
+                    LLAMA_LOG_WARN("%s: [MCROUND] LLAMA_MOE_CACHE_PAIR=%s ignored: requires LLAMA_MOE_CACHE_ROUND=1 or 2\n", __func__, pm);
                 }
-                const char * nw = getenv("LLAMA_MOE_CACHE_NOWAIT");
-                nowait_on = nw && atoi(nw) != 0;
+            }
+            if (const char * nw = getenv("LLAMA_MOE_CACHE_NOWAIT"); nw && atoi(nw) != 0) {
+                if (stage_on) {
+                    nowait_on = true;
+                } else {
+                    LLAMA_LOG_WARN("%s: [MCROUND] LLAMA_MOE_CACHE_NOWAIT=%s ignored: requires LLAMA_MOE_CACHE_ROUND=1\n", __func__, nw);
+                }
             }
             if (const char * ss = getenv("LLAMA_MOE_CACHE_SEED_SAVE"); ss && ss[0]) {
                 seed_save = ss;
@@ -833,8 +842,8 @@ struct llama_moe_cache::impl {
             round_cand.assign(groups.size(), {});
             round_backlog.assign(groups.size(), 0);
             round_mark.assign(model.layers.size()*(size_t) model.hparams.n_expert, 0);
-            LLAMA_LOG_WARN("%s: [MCROUND] round admission on: decode misses on the CPU, %d swaps per window (x%d under a backlog)\n",
-                    __func__, round_swaps, round_boost);
+            LLAMA_LOG_WARN("%s: [MCROUND] round admission on: decode misses on the CPU, %d swaps per window (x%d under a backlog), pair margin %.2f\n",
+                    __func__, round_swaps, round_boost, pair_margin);
         }
         auto alloc_size = [&](const group & g, int32_t n_slots) {
             const size_t alignment = ggml_backend_buft_get_alignment(devices[g.id].buft);
@@ -1270,6 +1279,7 @@ struct llama_moe_cache::impl {
         ggml_backend_event_synchronize(nw_event);
         nw_pending = false;
         for (group & g : groups) {
+            g.nw_busy = 0;
             if (!g.lru.busy.empty() && ++g.lru.busy_gen == 0) {
                 std::fill(g.lru.busy.begin(), g.lru.busy.end(), 0);
                 g.lru.busy_gen = 1;
@@ -1282,10 +1292,16 @@ struct llama_moe_cache::impl {
             return true;
         }
         int32_t n_dev = 0;
+        ggml_backend_dev_t dev = nullptr;
         for (const device & d : devices) {
-            n_dev += d.ctx ? 1 : 0;
+            if (d.ctx) {
+                n_dev++;
+                dev = ggml_backend_get_device(d.backend);
+            }
         }
-        ggml_backend_dev_t dev = n_dev == 1 ? ggml_backend_get_device(devices[groups[0].id].backend) : nullptr;
+        if (n_dev != 1) {
+            dev = nullptr;
+        }
         ggml_backend_dev_props props;
         if (dev) {
             ggml_backend_dev_get_props(dev, &props);
@@ -1312,15 +1328,22 @@ struct llama_moe_cache::impl {
     // fork (INKMISS, R3 + S2-NOWAIT): a new window: reset each group's budget (boosted after a window that ran out) and
     // promote in the background what the last window had to stage for lack of budget. Called right after copy() has
     // synchronized the compute stream, so no queued kernel still reads a victim slot.
-    void stage_window() {
+    void stage_window(int64_t n_tokens) {
         nowait_drain();
+        bool any_swap = false;
         for (size_t ig = 0; ig < groups.size(); ++ig) {
             group & g = groups[ig];
             moe_cache_lru & lru = g.lru;
             const bool backlog = lru.declined_budget;
             lru.admit_budget    = backlog ? round_swaps*round_boost : round_swaps;
             lru.declined_budget = false;
-            if (!nowait_on || g.n_slots == 0 || lru.declined.empty() || is_suspended || !nowait_init()) {
+            if (n_tokens > 8 || !nowait_on || g.n_slots == 0 || lru.declined.empty() || is_suspended || !nowait_init()) {
+                lru.declined.clear();
+                continue;
+            }
+            const int32_t max_busy = std::max<int32_t>(0, g.n_slots - (int32_t) std::min<int64_t>(n_tokens*n_expert_used, lru.n_expert));
+            const int32_t swap_cap = std::min(round_swaps, max_busy);
+            if (swap_cap <= 0) {
                 lru.declined.clear();
                 continue;
             }
@@ -1346,7 +1369,7 @@ struct llama_moe_cache::impl {
                 lru.busy_gen = 1;
             }
             int32_t n_swap = 0;
-            for (size_t i = 0; i < rank.size() && n_swap < round_swaps; ++i) {
+            for (size_t i = 0; i < rank.size() && n_swap < swap_cap; ++i) {
                 const int32_t key = rank[i].second;
                 const int32_t s   = lru.victim(lru.key_layer(key));
                 const int32_t old = lru.key_of[s];
@@ -1373,12 +1396,16 @@ struct llama_moe_cache::impl {
                 }
                 n_swap++;
             }
+            g.nw_busy = n_swap;
             if (n_swap > 0) {
-                ggml_backend_event_record(nw_event, nw_backend);
-                nw_pending = true;
-                nw_n_batches++;
+                any_swap = true;
                 nw_n_swaps += n_swap;
             }
+        }
+        if (any_swap) {
+            ggml_backend_event_record(nw_event, nw_backend);
+            nw_pending = true;
+            nw_n_batches++;
         }
     }
 
@@ -1438,7 +1465,7 @@ struct llama_moe_cache::impl {
             int32_t il = -1, e = -1;
             float v = 0.0f;
             ok = fread(&il, sizeof(il), 1, f) == 1 && fread(&e, sizeof(e), 1, f) == 1 && fread(&v, sizeof(v), 1, f) == 1;
-            if (!ok || il < 0 || il >= (int32_t) layers.size() || layers[il].ig < 0 || canon[il] != il || !(v > 0.0f)) {
+            if (!ok || il < 0 || il >= (int32_t) layers.size() || layers[il].ig < 0 || canon[il] != il || !std::isfinite(v) || !(v > 0.0f)) {
                 continue;
             }
             group & g = groups[layers[il].ig];
@@ -1771,11 +1798,14 @@ struct llama_moe_cache::impl {
         // fork (INKMISS, R3): same windows for staged admission; only decode ubatches (<= 8 rows) are admission-controlled
         const bool staged = stage_on && sel->src[0]->ne[1] <= 8;
         if (stage_on && il == stage_first_il) {
-            stage_window(); // the first cached layer in graph order (looped models revisit lower layers mid-token)
+            stage_window(sel->src[0]->ne[1]); // the first cached layer in graph order (looped models revisit lower layers mid-token)
         }
         const int32_t budget_keep = g.lru.admit_budget;
         if (stage_on && !staged) {
             g.lru.admit_budget = -1;
+        }
+        if (nw_pending && (!staged || (int64_t) g.n_slots - g.nw_busy < std::min<int64_t>(sel->src[0]->ne[1]*n_expert_used, g.lru.n_expert))) {
+            nowait_drain();
         }
 
         // part of the misses is computed on the CPU once the cache is full, the carry keeps the share right on average
@@ -2044,7 +2074,7 @@ struct llama_moe_cache::impl {
             if (n_swap == budget && i < rank.size()) {
                 const int32_t s   = lru.victim(lru.key_layer(rank[i].second));
                 const int32_t old = lru.key_of[s];
-                backlog = old < 0 || crf_now(old) < rank[i].first;
+                backlog = old < 0 || crf_now(old) + pair_margin < rank[i].first;
             }
             round_backlog[ig] = backlog ? 1 : 0;
             round_n++;

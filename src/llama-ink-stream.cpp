@@ -249,10 +249,6 @@ void llama_ink_stream::set_cache(const llama_moe_cache * c) {
 }
 
 void llama_ink_stream::free_pipeline() {
-    if (buf_zeros) {
-        ggml_backend_buffer_free(buf_zeros);
-        buf_zeros = nullptr;
-    }
     if (!threads.empty()) {
         {
             std::lock_guard<std::mutex> lk(mtx);
@@ -266,6 +262,10 @@ void llama_ink_stream::free_pipeline() {
     }
     if (backend_copy) {
         ggml_backend_synchronize(backend_copy);
+    }
+    if (buf_zeros) {
+        ggml_backend_buffer_free(buf_zeros);
+        buf_zeros = nullptr;
     }
     for (auto & w : wst) {
         for (int b = 0; b < 2; ++b) {

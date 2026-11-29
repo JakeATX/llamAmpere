@@ -5687,8 +5687,14 @@ void ggml_cpu_init(void) {
             ggml_cpu_expert_schedule = env && strcmp(env, "1") == 0;
             env = getenv("GGML_CPU_NVFP4_GROUPED");
             ggml_cpu_nvfp4_grouped = env && strcmp(env, "1") == 0;
+            if (ggml_cpu_nvfp4_grouped) {
+                GGML_LOG_INFO("ggml-cpu: GGML_CPU_NVFP4_GROUPED=1 enabled\n");
+            }
             env = getenv("GGML_CPU_AI4_SCHEDULE");
             ggml_cpu_ai4_schedule = env && strcmp(env, "1") == 0;
+            if (ggml_cpu_ai4_schedule) {
+                GGML_LOG_INFO("ggml-cpu: GGML_CPU_AI4_SCHEDULE=1 enabled\n");
+            }
             env = getenv("GGML_CPU_EXPERT_Q8_REUSE");
             ggml_cpu_expert_q8_reuse = env && strcmp(env, "1") == 0;
             ggml_cpu_init_expert_affinity();

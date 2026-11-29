@@ -176,7 +176,9 @@ llama_build(test-fit-recurrent-noalloc.cpp)
 llama_build(test-spec-grammar-draft.cpp) # --spec-grammar-forced: draft cut/fill checks; needs a model vocab (argv[1])
 llama_build(test-output-buffer-reuse.cpp)
 llama_build(test-peer-experts.cpp LINK ggml) # GGML_PEER_EXPERTS transport; needs a CUDA device (same device twice is fine)
-llama_build(test-inkmiss-cpu.cpp LINK ggml) # [INKMISS] CPU MUL_MAT_ID hashes: run flags off vs GGML_CPU_NVFP4_GROUPED=1 GGML_CPU_AI4_SCHEDULE=1, must match
+if (NOT GGML_BACKEND_DL)
+    llama_build(test-inkmiss-cpu.cpp LINK ggml) # [INKMISS] CPU MUL_MAT_ID hashes: run flags off vs GGML_CPU_NVFP4_GROUPED=1 GGML_CPU_AI4_SCHEDULE=1, must match
+endif()
 
 llama_build_and_test(test-gdn-ingredient-replay.cpp LABEL "turbo")
 llama_build_and_test(test-kq-mask-pack.cpp)

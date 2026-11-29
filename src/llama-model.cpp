@@ -1687,6 +1687,7 @@ llama_model::~llama_model() {
     for (const void * data : moe_bank_registered) {
         ggml_moe_bank_unregister(data);
     }
+    ink_host.reset(); // unpin host experts before pimpl unmaps/frees their buffers
     for (auto * lora : loras) {
         delete lora;
     }
