@@ -2413,10 +2413,11 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.kv_unified        = params.kv_unified;
     {
         // --slot-ctx with reserved caps only: the graph reserve is sized for the largest cap, not the shared pool.
-        // A shared slot (0) may grow to the shared budget, so the whole-pool reserve stays. LLAMA_SLOT_CTX_RESERVE=0 = off
+        // A shared slot (0) may grow to the shared budget, so the whole-pool reserve stays.
+        // MERGE17 (cand12, flag-off rule): opt-in, LLAMA_SLOT_CTX_RESERVE=1 turns it on; unset = the whole-pool reserve as before
         const char * e = getenv("LLAMA_SLOT_CTX_RESERVE");
         int32_t cap = 0;
-        bool    ok  = params.kv_unified && (int) params.slot_ctx.size() == params.n_parallel && !(e && strcmp(e, "0") == 0); // only a literal 0 turns it off
+        bool    ok  = params.kv_unified && (int) params.slot_ctx.size() == params.n_parallel && e && strcmp(e, "1") == 0;
         for (const int32_t n : params.slot_ctx) {
             ok  = ok && n > 0;
             cap = std::max(cap, n);
