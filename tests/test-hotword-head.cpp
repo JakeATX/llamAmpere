@@ -28,11 +28,15 @@
 #define CHECK(c, ...) do { if (!(c)) { fprintf(stderr, "FAIL %s:%d: ", __FILE__, __LINE__); fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); exit(1); } } while (0)
 
 static void set_hot(const char * path) {
+#ifdef _WIN32
+    _putenv_s("LLAMA_HEAD_HOTWORD", path ? path : "");
+#else
     if (path) {
         setenv("LLAMA_HEAD_HOTWORD", path, 1);
     } else {
         unsetenv("LLAMA_HEAD_HOTWORD");
     }
+#endif
 }
 
 static std::vector<float> logits_of(const std::string & model_path, const std::vector<llama_token> & toks, int32_t & n_vocab) {

@@ -46,6 +46,30 @@ void llama_model::load_head_hotword(int head2_state) {
         LLAMA_LOG_WARN("%s: LLAMA_HEAD_HOTWORD: not used, the LLAMA_HEAD2 two-stage head is on\n", __func__);
         return;
     }
+    // only archs whose graph calls build_head_hotword (others would allocate rows that are never used)
+    if (arch != LLM_ARCH_QWEN35 && arch != LLM_ARCH_QWEN4EXP && arch != LLM_ARCH_INKLING2 && arch != LLM_ARCH_INKLING2_LOOP) {
+        LLAMA_LOG_WARN("%s: LLAMA_HEAD_HOTWORD: arch %s does not apply hot rows, not used\n", __func__, llm_arch_name(arch));
+        return;
+    }
+    // placement: the hot rows live with the head. Supported: a GPU head (not tensor split), or a host head with no GPU
+    // in the build. A host head on a GPU build (-ngl 0, -ot output=CPU, HEADLOAN) would put SET_ROWS on the GPU over a
+    // host logits buffer; CPU_REPACK and META heads cannot be read row-wise or hold the derived tensors
+    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(output->buffer);
+    {
+        bool has_gpu = false;
+        for (const auto & d : devices) {
+            has_gpu = has_gpu || (!d.is_meta && ggml_backend_dev_type(d.dev) == GGML_BACKEND_DEVICE_TYPE_GPU);
+        }
+        ggml_backend_dev_t bdev = ggml_backend_buft_get_device(buft);
+        const bool host_ok = ggml_backend_buft_is_host(buft) && !has_gpu;
+        const bool dev_ok  = !ggml_backend_buft_is_host(buft) && bdev != nullptr &&
+                ggml_backend_dev_type(bdev) == GGML_BACKEND_DEVICE_TYPE_GPU && split_mode() != LLAMA_SPLIT_MODE_TENSOR;
+        if (!host_ok && !dev_ok) {
+            LLAMA_LOG_WARN("%s: LLAMA_HEAD_HOTWORD: head on %s (host head on a GPU build, repacked or tensor split), hot rows not used\n",
+                    __func__, ggml_backend_buft_name(buft));
+            return;
+        }
+    }
     // memory-fit dry run (no_alloc): the hot rows go on a 0-size placeholder buffer like every weight, so the fit
     // counts their bytes; no data is read or written
     const bool dry = no_alloc();
@@ -66,11 +90,11 @@ void llama_model::load_head_hotword(int head2_state) {
     const int64_t n_embd = output->ne[0];
     const int64_t n_head_rows = std::min<int64_t>(output->ne[1], (int64_t) vocab.n_tokens());
     if (w == nullptr || ids == nullptr || w->type != GGML_TYPE_Q8_0 || ids->type != GGML_TYPE_I32 ||
-            ggml_n_dims(w) != 2 || w->ne[0] != n_embd || ids->ne[0] != w->ne[1] || ggml_nelements(ids) != w->ne[1]) {
+            !ggml_is_matrix(w) || w->ne[1] < 1 || w->ne[0] != n_embd || ids->ne[0] != w->ne[1] || ggml_nelements(ids) != w->ne[1]) {
         throw std::runtime_error(format("LLAMA_HEAD_HOTWORD: %s is not a hot-row file for a head of width %lld", path, (long long) n_embd));
     }
     const int64_t kid = gguf_find_key(g, "hotword.n_rows");
-    if (kid >= 0 && (int64_t) gguf_get_val_u32(g, kid) != output->ne[1]) {
+    if (kid >= 0 && gguf_get_kv_type(g, kid) == GGUF_TYPE_UINT32 && (int64_t) gguf_get_val_u32(g, kid) != output->ne[1]) {
         throw std::runtime_error(format("LLAMA_HEAD_HOTWORD: %s was built for a %u-row head, this head has %lld rows",
                 path, gguf_get_val_u32(g, kid), (long long) output->ne[1]));
     }
@@ -131,16 +155,7 @@ void llama_model::load_head_hotword(int head2_state) {
         }
     }
 
-    // the head's own buffer type; a head kept in host memory still gets device hot rows on the first GPU
-    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(output->buffer);
-    if (ggml_backend_buft_is_host(buft)) {
-        for (const auto & d : devices) {
-            if (!d.is_meta && ggml_backend_dev_type(d.dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
-                buft = ggml_backend_dev_buffer_type(d.dev);
-                break;
-            }
-        }
-    }
+    // the head's own buffer type (checked above)
     // no_alloc: create_derived_tensor puts them on a 0-size placeholder buffer (sized by memory_breakdown)
     output_hot     = create_derived_tensor(buft, GGML_TYPE_Q8_0, n_embd, k, "output_hot.weight");
     output_hot_ids = create_derived_tensor(buft, GGML_TYPE_I32,  k,      1, "output_hot.ids");
@@ -152,13 +167,15 @@ void llama_model::load_head_hotword(int head2_state) {
 
     const int64_t kmode = gguf_find_key(g, "hotword.mode");
     const int64_t kcov  = gguf_find_key(g, "hotword.coverage");
+    const char * mode_str = (kmode >= 0 && gguf_get_kv_type(g, kmode) == GGUF_TYPE_STRING) ? gguf_get_val_str(g, kmode) : "?";
+    const float  cov_val  = (kcov  >= 0 && gguf_get_kv_type(g, kcov)  == GGUF_TYPE_FLOAT32) ? gguf_get_val_f32(g, kcov) : -1.0f;
     char cos_str[64];
     snprintf(cos_str, sizeof(cos_str), "skipped (%s)", skip_why);
     if (cos_min <= 1.5f) {
         snprintf(cos_str, sizeof(cos_str), "min %.4f", cos_min);
     }
     LLAMA_LOG_INFO("%s: LLAMA_HEAD_HOTWORD: %lld %s hot rows (coverage %.4f) as Q8_0 over the %s head, %.2f MiB on %s%s, row check %s\n",
-            __func__, (long long) k, kmode >= 0 ? gguf_get_val_str(g, kmode) : "?", kcov >= 0 ? gguf_get_val_f32(g, kcov) : -1.0f,
+            __func__, (long long) k, mode_str, cov_val,
             ggml_type_name(output->type), (ggml_nbytes(w) + ggml_nbytes(ids)) / 1048576.0, ggml_backend_buft_name(buft),
             dry ? " (no_alloc placeholder)" : "", cos_str);
 }

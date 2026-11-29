@@ -2788,6 +2788,11 @@ ggml_tensor * llm_graph_context::build_head_hotword(
     }
     const int64_t n_vocab = logits->ne[0];
     const int64_t n_tok   = logits->ne[1];
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        LLAMA_LOG_INFO("%s: LLAMA_HEAD_HOTWORD: engaged, %lld hot rows written over the logits\n", __func__, (long long) w->ne[1]);
+    }
     ggml_tensor * hot = ggml_mul_mat(ctx0, w, embd); // [K, n_tok]
     ggml_prec_set_acc(hot, GGML_PREC_F32);
     cb(hot, "result_output_hot", -1);
