@@ -483,6 +483,10 @@ def main() -> int:
                     raise RuntimeError(
                         f"ai4-v3-encode failed on {name} ({fmt}, chunk row0={row0} m={m_cur}/{M_total} K={K}) rc={proc.returncode}"
                     )
+                if proc.stderr:
+                    for sline in proc.stderr.splitlines():
+                        if any(tok in sline for tok in ("ADAPTIVE_DAMP", "WARN:", "blk8 LDLQ engaged")):
+                            print(f"    [cli-stderr:{name}] {sline}", file=sys.stderr, flush=True)
                 chunks_out.extend(out_bin.read_bytes())
                 last_stdout = proc.stdout.strip()
 

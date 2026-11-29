@@ -306,11 +306,11 @@ static void test_aitk_blk8_extreme_outlier_and_u2_span() {
 
     struct Case { ggml_type t; int64_t M; int64_t K; double min_cos_floor; const char * name; };
     const Case cases[] = {
-        { GGML_TYPE_AIT2_U2,     16, 1280, 0.94, "ait2_u2(2span)" },
-        { GGML_TYPE_AIT3_U2,     16, 1280, 0.97, "ait3_u2(2span)" },
-        { GGML_TYPE_AIT4_U2,     16, 1280, 0.99, "ait4_u2(2span)" },
-        { GGML_TYPE_AIT3_U2_512, 16, 1024, 0.97, "ait3_u2_512"    },
-        { GGML_TYPE_AIT5_U,      16,  512, 0.995, "ait5_u"        },
+        { GGML_TYPE_AIT2_U2,     16, 1280, 0.945, "ait2_u2(2span)" },
+        { GGML_TYPE_AIT3_U2,     16, 1280, 0.97,  "ait3_u2(2span)" },
+        { GGML_TYPE_AIT4_U2,     16, 1280, 0.99,  "ait4_u2(2span)" },
+        { GGML_TYPE_AIT3_U2_512, 16, 1024, 0.97,  "ait3_u2_512"    },
+        { GGML_TYPE_AIT5_U,      16,  512, 0.995, "ait5_u"         },
     };
 
     for (const auto & cs : cases) {
@@ -441,31 +441,33 @@ static void test_aitk_blk8_extreme_outlier_and_u2_span() {
         CHECK(st8.ok && red > 40.0, "diagH AIT3_U blk8 cuts error >40%% and passes min_cos");
     }
 
-    // Isolated U2 cross-span propagation test: couple ONLY chunk 0 (col 17, first unit of span 0) to chunk 5 (col 657, span 1)!
+    // Isolated U2 cross-span propagation test: compare H_xs (coupled chunk 0 col 17 <-> chunk 5 col 657)
+    // against IDENTICAL-DIAGONAL H_diag_only (zero off-diagonal) so ONLY cross-span propagation is measured!
     {
         const int64_t M = 16, K = 1280;
         const size_t nb = ai4_v3_tensor_nbytes(GGML_TYPE_AIT3_U2, M, K);
         std::vector<float> W((size_t) M * (size_t) K);
         for (auto & x : W) x = nd(rng);
-        std::vector<double> H_xs((size_t) K * (size_t) K, 0.0);
-        for (int64_t i = 0; i < K; ++i) H_xs[(size_t) i * (size_t) K + (size_t) i] = 1.0;
-        // Rank-1 coupling strictly between chunk 0 (col 17) and chunk 5 (col 657 = span 1 start + 17)
+        std::vector<double> H_diag_only((size_t) K * (size_t) K, 0.0);
+        for (int64_t i = 0; i < K; ++i) H_diag_only[(size_t) i * (size_t) K + (size_t) i] = 1.0;
         const int64_t c0 = 17, c1 = 657;
         const double w_xs = 100.0;
-        H_xs[(size_t) c0 * (size_t) K + (size_t) c0] += w_xs * w_xs;
-        H_xs[(size_t) c1 * (size_t) K + (size_t) c1] += w_xs * w_xs;
+        H_diag_only[(size_t) c0 * (size_t) K + (size_t) c0] += w_xs * w_xs;
+        H_diag_only[(size_t) c1 * (size_t) K + (size_t) c1] += w_xs * w_xs;
+        std::vector<double> H_xs = H_diag_only;
         H_xs[(size_t) c0 * (size_t) K + (size_t) c1] += w_xs * w_xs;
         H_xs[(size_t) c1 * (size_t) K + (size_t) c0] += w_xs * w_xs;
 
-        ai4_v3_hess_plan plan_xs;
+        ai4_v3_hess_plan plan_do, plan_xs;
+        CHECK(ai4_v3_build_hess_plan_fp64(H_diag_only.data(), K, ai4_v3_rot_size(GGML_TYPE_AIT3_U2, K), GGML_TYPE_AIT3_U2, 0.01, nullptr, plan_do),
+              "isolated U2 diag-only control plan build");
         CHECK(ai4_v3_build_hess_plan_fp64(H_xs.data(), K, ai4_v3_rot_size(GGML_TYPE_AIT3_U2, K), GGML_TYPE_AIT3_U2, 0.01, nullptr, plan_xs),
               "isolated U2 cross-span plan build");
-        ai4_v3_encode_opts o_u, o_h;
-        o_u.ldlq_mode = AI4_V3_LDLQ_BLK128; o_u.mm_iters = 0; o_u.refine_passes = 2;
+        ai4_v3_encode_opts o_h;
         o_h.ldlq_mode = AI4_V3_LDLQ_BLK128; o_h.mm_iters = 0; o_h.refine_passes = 2;
-        std::vector<uint8_t> bu(nb), bh(nb);
-        CHECK(ai4_v3_cpu_encode_tensor_ex(GGML_TYPE_AIT3_U2, W.data(), M, K, nullptr,  nullptr, o_u, bu.data(), nb), "xspan unwt");
-        CHECK(ai4_v3_cpu_encode_tensor_ex(GGML_TYPE_AIT3_U2, W.data(), M, K, &plan_xs, nullptr, o_h, bh.data(), nb), "xspan blk128");
+        std::vector<uint8_t> bdo(nb), bh(nb);
+        CHECK(ai4_v3_cpu_encode_tensor_ex(GGML_TYPE_AIT3_U2, W.data(), M, K, &plan_do, nullptr, o_h, bdo.data(), nb), "xspan diag-only control");
+        CHECK(ai4_v3_cpu_encode_tensor_ex(GGML_TYPE_AIT3_U2, W.data(), M, K, &plan_xs, nullptr, o_h, bh.data(),  nb), "xspan coupled blk128");
         auto coupled_err = [&](const std::vector<uint8_t> & buf) -> double {
             std::vector<float> deq((size_t) M * (size_t) K);
             CHECK(ggml_ai4_dequantize_slab(GGML_TYPE_AIT3_U2, buf.data(), K, 0, deq.data()), "xspan deq");
@@ -477,10 +479,10 @@ static void test_aitk_blk8_extreme_outlier_and_u2_span() {
             }
             return e2;
         };
-        const double eu = coupled_err(bu), eh = coupled_err(bh);
-        const double red = (1.0 - eh / std::max(eu, 1e-30)) * 100.0;
-        printf("  ait3_u2 isolated chunk0->span1 cross-span (cols 17<->657): coupled error reduction = -%.1f%%\n", red);
-        CHECK(red > 70.0, "isolated U2 chunk 0 -> span 1 cross-span LDLQ cuts coupled error by >70%%");
+        const double edo = coupled_err(bdo), eh = coupled_err(bh);
+        const double red = (1.0 - eh / std::max(edo, 1e-30)) * 100.0;
+        printf("  ait3_u2 isolated chunk0->span1 cross-span (vs identical-diag control): coupled error reduction = -%.1f%%\n", red);
+        CHECK(red > 50.0, "isolated U2 chunk 0 -> span 1 cross-span LDLQ cuts coupled error by >50%% vs identical-diag control");
     }
 }
 

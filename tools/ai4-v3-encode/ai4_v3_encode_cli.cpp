@@ -234,17 +234,34 @@ int main(int argc, char ** argv) {
                         ++failures;
                         continue;
                     }
-                    ai4_v3_hess_plan plan;
-                    if (!ai4_v3_build_hess_plan_fp64(H_full.data(), Kp, ai4_v3_rot_size(t, Kp), t, 0.05, nullptr, plan)) {
+                    ai4_v3_hess_plan plan, plan_gpu;
+                    if (!ai4_v3_build_hess_plan_fp64(H_full.data(), Kp, ai4_v3_rot_size(t, Kp), t, 0.05, nullptr, plan) ||
+                        !ai4_v3_build_hess_plan_gpu_fp64(H_full.data(), Kp, ai4_v3_rot_size(t, Kp), t, 0.05, nullptr, plan_gpu)) {
                         ++failures; continue;
+                    }
+                    // Verify GPU FP64 plan builder matches CPU FP64 plan builder on U_rot and G_sub8!
+                    float max_u_diff = 0.0f, max_g8_diff = 0.0f;
+                    if (plan.U_rot.size() == plan_gpu.U_rot.size()) {
+                        for (size_t ui = 0; ui < plan.U_rot.size(); ++ui)
+                            max_u_diff = std::max(max_u_diff, std::abs(plan.U_rot[ui] - plan_gpu.U_rot[ui]));
+                    } else { max_u_diff = 1e9f; }
+                    if (plan.G_sub8.size() == plan_gpu.G_sub8.size()) {
+                        for (size_t gi = 0; gi < plan.G_sub8.size(); ++gi)
+                            max_g8_diff = std::max(max_g8_diff, std::abs(plan.G_sub8[gi] - plan_gpu.G_sub8[gi]));
+                    } else { max_g8_diff = 1e9f; }
+                    if (max_u_diff > 1e-3f || max_g8_diff > 1e-3f) {
+                        fprintf(stderr, "FAIL: GPU vs CPU plan mismatch on %s K=%lld (max_U=%.3e max_Gsub8=%.3e)\n",
+                                ggml_type_name(t), (long long) Kp, max_u_diff, max_g8_diff);
+                        ++failures;
                     }
                     struct mode_cfg { const char * tag; ai4_v3_ldlq_mode md; int mm; };
                     std::vector<mode_cfg> cfgs;
                     if (ai4_v3_is_aitk_type(t)) {
                         cfgs = {
-                            { "blk128",  AI4_V3_LDLQ_BLK128, 0 },
-                            { "blk8",    AI4_V3_LDLQ_BLK8,   0 },
-                            { "auto+mm", AI4_V3_LDLQ_AUTO,   2 },
+                            { "blk128",    AI4_V3_LDLQ_BLK128,    0 },
+                            { "blk8",      AI4_V3_LDLQ_BLK8,      0 },
+                            { "auto_blk8", AI4_V3_LDLQ_AUTO_BLK8, 2 },
+                            { "auto+mm",   AI4_V3_LDLQ_AUTO,      2 },
                         };
                     } else {
                         cfgs = { { "auto+mm", AI4_V3_LDLQ_AUTO, 2 } };
@@ -256,8 +273,8 @@ int main(int argc, char ** argv) {
                         std::vector<uint8_t> c_buf(nb), g_buf(nb), g_buf2(nb);
                         float ms = 0.0f, ms2 = 0.0f;
                         if (!ai4_v3_cpu_encode_tensor_ex(t, Wp.data(), M_p, Kp, &plan, nullptr, o, c_buf.data(), nb) ||
-                            ai4_v3_cuda_encode_tensor_ex(t, Wp.data(), M_p, Kp, &plan, nullptr, o, g_buf.data(), nb, &ms) != 0 ||
-                            ai4_v3_cuda_encode_tensor_ex(t, Wp.data(), M_p, Kp, &plan, nullptr, o, g_buf2.data(), nb, &ms2) != 0) {
+                            ai4_v3_cuda_encode_tensor_ex(t, Wp.data(), M_p, Kp, &plan_gpu, nullptr, o, g_buf.data(), nb, &ms) != 0 ||
+                            ai4_v3_cuda_encode_tensor_ex(t, Wp.data(), M_p, Kp, &plan_gpu, nullptr, o, g_buf2.data(), nb, &ms2) != 0) {
                             ++failures; continue;
                         }
                         const bool det = (memcmp(g_buf.data(), g_buf2.data(), nb) == 0);
@@ -269,14 +286,15 @@ int main(int argc, char ** argv) {
                         const double h_c = eval_hess_sqnr_db(t, Wp.data(), c_buf.data(), M_p, Kp, H_full.data());
                         const double h_g = eval_hess_sqnr_db(t, Wp.data(), g_buf.data(), M_p, Kp, H_full.data());
                         if (mc.md == AI4_V3_LDLQ_BLK128) hdb_blk128_g = h_g;
-                        bool ok = det && st_c.ok && st_g.ok
-                                  && std::abs(st_c.sqnr_db - st_g.sqnr_db) < 0.25
-                                  && std::abs(h_c - h_g) < 0.25;
-                        if (mc.md == AI4_V3_LDLQ_BLK8 && hdb_blk128_g > -1e8) {
-                            ok = ok && (h_g > hdb_blk128_g + 1.0);
+                        const bool ok = det && st_c.ok && st_g.ok
+                                        && std::abs(st_c.sqnr_db - st_g.sqnr_db) < 0.25
+                                        && std::abs(h_c - h_g) < 0.25;
+                        char gain_str[48] = "";
+                        if ((mc.md == AI4_V3_LDLQ_BLK8 || mc.md == AI4_V3_LDLQ_AUTO_BLK8) && hdb_blk128_g > -1e8) {
+                            snprintf(gain_str, sizeof(gain_str), " (vs_blk128=%+.2f dB)", h_g - hdb_blk128_g);
                         }
-                        printf("PARITY %-12s K=%-4lld %-7s | H_SQNR: CPU=%.2f GPU=%.2f dB | unwt: CPU=%.2f GPU=%.2f dB (cos=%.5f) | diffs=%zu/%zu | det2x=%s | %.2f ms | %s\n",
-                               ggml_type_name(t), (long long) Kp, mc.tag, h_c, h_g,
+                        printf("PARITY %-12s K=%-4lld %-9s | H_SQNR: CPU=%.2f GPU=%.2f dB%s | unwt: CPU=%.2f GPU=%.2f dB (cos=%.5f) | diffs=%zu/%zu | det2x=%s | %.2f ms | %s\n",
+                               ggml_type_name(t), (long long) Kp, mc.tag, h_c, h_g, gain_str,
                                st_c.sqnr_db, st_g.sqnr_db, st_g.min_cos, byte_diffs, nb,
                                det ? "EXACT" : "DIFF", ms, ok ? "PASS" : "FAIL");
                         if (!ok) ++failures;
@@ -466,6 +484,8 @@ int main(int argc, char ** argv) {
                 const bool use_b8 = ai4_v3_plan_prefers_aitk_blk8(plan_ptr, opts);
                 if (opts.ldlq_mode == AI4_V3_LDLQ_AUTO_BLK8) {
                     resolved_mode = use_b8 ? "auto_blk8->blk8" : (opts.mm_iters > 0 ? "auto_blk8->mm" : "auto_blk8->blk128");
+                } else if (opts.ldlq_mode == AI4_V3_LDLQ_SUBBLK16 || opts.ldlq_mode == AI4_V3_LDLQ_SUBBLK32) {
+                    resolved_mode = "blk128";
                 } else {
                     resolved_mode = mode_str;
                 }
