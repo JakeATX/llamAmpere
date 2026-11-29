@@ -30180,8 +30180,8 @@ static int run_nk_pf_mm_check() {
     return fails ? 1 : 0;
 }
 
-// GGML_TEST_NVFP4_PF_FAST=1: bit-exactness + same-job ABBA perf for NVFP4_PF_FAST vs NK_PF_MM (and MMQ at T<512) vs AIT4_U
-static int run_nvfp4_pf_fast_check() {
+// GGML_TEST_NVFP4_PF_FAST=1 / GGML_TEST_NVFP4_PF_BM128W=1: bit-exactness (memcmp==0) + same-job ABBA perf
+static int run_nvfp4_pf_fast_check(const bool test_bm128w = false) {
     ggml_backend_load_all();
     ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
     if (!dev) {
@@ -30249,6 +30249,11 @@ static int run_nvfp4_pf_fast_check() {
         { "edge_invalid_id",  1152, 2304, 128, 8, 8,  512, ROUTE_INVALID, true,  false },
         { "edge_sparse_3pair",1152, 2304, 128, 8, 8,  512, ROUTE_SPARSE,  true,  false },
         { "edge_t64_invalid", 1152, 2304, 128, 8, 8,   64, ROUTE_INVALID, true,  false },
+        // K%256==0 (16B cp16) edge cases exercised directly inside BM128W
+        { "edge_bm_unscaled",  256,  256,  64, 1, 8,  512, ROUTE_UNIFORM, false, false },
+        { "edge_bm_invalid",   256,  256,  64, 1, 8,  512, ROUTE_INVALID, true,  false },
+        { "edge_bm_sparse",    256,  256,  64, 1, 8,  512, ROUTE_SPARSE,  true,  false },
+        { "edge_bm_t64_inv",   256,  256,  64, 1, 8,   64, ROUTE_INVALID, true,  false },
     };
 
     int fails = 0;
@@ -30362,56 +30367,121 @@ static int run_nvfp4_pf_fast_check() {
 
         const size_t n_y = (size_t) tc.M * (size_t) tc.n_used * (size_t) tc.n_tok;
         std::vector<float> nan_fill(n_y, std::numeric_limits<float>::quiet_NaN());
-        std::vector<float> y_fast(n_y);
+        std::vector<float> y_cand(n_y);
 
-        // Run NVFP4_PF_FAST (use_nk = 2)
+        const int cand_mode = test_bm128w ? 3 : 2;
+        const int base_mode = test_bm128w ? 2 : 1; // test_bm128w compares against shipped BM128W=0 (FAST @ T<1024, NK @ T>=1024)
+        const char * tag = test_bm128w ? "nvfp4_pf_bm128w" : "nvfp4_pf_fast";
+
         ggml_backend_tensor_set(dst, nan_fill.data(), 0, n_y * sizeof(float));
         const int64_t cf0 = count_fn(be, "nvfp4_pf_fast");
-        const bool ok_fast = run_fn(be, src0, src1, ids, dst, s_exp, 2);
+        const int64_t cb0 = count_fn(be, "nvfp4_pf_bm128w");
+        const bool ok_cand = run_fn(be, src0, src1, ids, dst, s_exp, cand_mode);
         ggml_backend_synchronize(be);
         const int64_t cf1 = count_fn(be, "nvfp4_pf_fast");
-        ggml_backend_tensor_get(dst, y_fast.data(), 0, n_y * sizeof(float));
+        const int64_t cb1 = count_fn(be, "nvfp4_pf_bm128w");
+        ggml_backend_tensor_get(dst, y_cand.data(), 0, n_y * sizeof(float));
 
         bool finite_ok = true;
         for (size_t i = 0; i < n_y; ++i) {
-            if (!std::isfinite(y_fast[i])) { finite_ok = false; break; }
+            if (!std::isfinite(y_cand[i])) { finite_ok = false; break; }
         }
         bool exact = true;
+        bool cnt_ok = true;
         double rel_l2 = 0.0;
-        if (tc.n_tok >= 512) {
-            std::vector<float> y_nk(n_y);
+
+        bool expect_bm = false;
+        if (test_bm128w) {
+            // BM128W is strictly 16B cp16 (K % 256 == 0) across all BN=32/64/128; K % 256 == 128 falls back to FAST/NK.
+            const char * e_fbn  = getenv("GGML_CUDA_NVFP4_MOE_PF_FAST_BN");
+            const int ov_fbn    = (e_fbn && *e_fbn) ? atoi(e_fbn) : 0;
+            const int64_t n_pairs = tc.n_used * tc.n_tok;
+            auto fits_bn = [&](int b) -> bool { return (tc.E + (n_pairs + b - 1) / b) <= 65535; };
+            expect_bm = ((tc.K & 255) == 0);
+            if (expect_bm) {
+                cnt_ok = (cb1 == cb0 + 1) && (cf1 == cf0);
+            } else {
+                // Fallback re-picks BN via shipped pick_bn: FAST coop128 if bn==64, else NK_PF_MM (bn==128)
+                const int fb_bn = (ov_fbn == 64 && fits_bn(64)) ? 64
+                    : ((ov_fbn == 128) ? 128 : ((n_pairs < 64 * tc.E && fits_bn(64)) ? 64 : 128));
+                cnt_ok = (cb1 == cb0) && (fb_bn == 64 ? (cf1 == cf0 + 1) : (cf1 == cf0));
+            }
+
+            // Compare against real shipped BM128W=0 baseline (mode 2: FAST coop128 @ T<1024, NK_PF_MM @ T>=1024) on ALL T=64..2048!
+            std::vector<float> y_ship(n_y);
             ggml_backend_tensor_set(dst, nan_fill.data(), 0, n_y * sizeof(float));
-            const bool ok_nk = run_fn(be, src0, src1, ids, dst, s_exp, 1);
+            const int64_t cb_b0 = count_fn(be, "nvfp4_pf_bm128w");
+            const bool ok_ship = run_fn(be, src0, src1, ids, dst, s_exp, 2);
             ggml_backend_synchronize(be);
-            ggml_backend_tensor_get(dst, y_nk.data(), 0, n_y * sizeof(float));
+            const int64_t cb_b1 = count_fn(be, "nvfp4_pf_bm128w");
+            ggml_backend_tensor_get(dst, y_ship.data(), 0, n_y * sizeof(float));
+            if (cb_b1 != cb_b0) { cnt_ok = false; }
+
             double num = 0.0, den = 0.0;
             for (size_t i = 0; i < n_y; ++i) {
-                const double d = (double) y_fast[i] - (double) y_nk[i];
+                const double d = (double) y_cand[i] - (double) y_ship[i];
                 num += d * d;
-                den += (double) y_nk[i] * (double) y_nk[i];
+                den += (double) y_ship[i] * (double) y_ship[i];
             }
             rel_l2 = den > 0.0 ? std::sqrt(num / den) : std::sqrt(num);
-            const char * fast_env = getenv("GGML_CUDA_NVFP4_MOE_PF_FAST");
-            const bool is_kf64 = (fast_env && atoi(fast_env) == 64) || (tc.n_used * tc.n_tok < 64 * tc.E);
-            exact = ok_nk && (is_kf64 ? (memcmp(y_nk.data(), y_fast.data(), n_y * sizeof(float)) == 0) : (rel_l2 < 5.0e-2));
+            exact = ok_ship && (memcmp(y_ship.data(), y_cand.data(), n_y * sizeof(float)) == 0);
             if (!exact) {
-                double n_lo = 0, d_lo = 0, n_hi = 0, d_hi = 0;
-                for (size_t i = 0; i < n_y; ++i) {
-                    const double d = (double) y_fast[i] - (double) y_nk[i];
-                    if (((i % (size_t) tc.M) & 15u) < 8u) { n_lo += d*d; d_lo += (double)y_nk[i]*y_nk[i]; }
-                    else                                   { n_hi += d*d; d_hi += (double)y_nk[i]*y_nk[i]; }
+                printf("  MISMATCH(vs shipped BM128W=0) %s rel_l2=%.6e\n", tc.name, rel_l2);
+            }
+
+            // Also verify direct memcmp == 0 vs NK_PF_MM (mode 1) for all n_tok >= 512
+            if (exact && tc.n_tok >= 512) {
+                std::vector<float> y_nk(n_y);
+                ggml_backend_tensor_set(dst, nan_fill.data(), 0, n_y * sizeof(float));
+                const bool ok_nk = run_fn(be, src0, src1, ids, dst, s_exp, 1);
+                ggml_backend_synchronize(be);
+                ggml_backend_tensor_get(dst, y_nk.data(), 0, n_y * sizeof(float));
+                if (!ok_nk || memcmp(y_nk.data(), y_cand.data(), n_y * sizeof(float)) != 0) {
+                    exact = false;
+                    printf("  MISMATCH(vs NK_PF_MM) %s\n", tc.name);
                 }
-                printf("  MISMATCH %s rel_l2=%.6e (r0..7=%.4e r8..15=%.4e)\n",
-                    tc.name, rel_l2, d_lo > 0 ? std::sqrt(n_lo/d_lo) : 0, d_hi > 0 ? std::sqrt(n_hi/d_hi) : 0);
-                int shown = 0;
-                for (size_t i = 0; i < n_y && shown < 4; ++i) {
-                    if (std::fabs(y_nk[i]) > 1e-2f) {
-                        const int64_t r = (int64_t) (i % (size_t) tc.M);
-                        const int64_t col = (int64_t) (i / (size_t) tc.M);
-                        printf("    sample col=%lld r=%lld fast=%.6g nk=%.6g\n",
-                            (long long)col, (long long)r, y_fast[i], y_nk[i]);
-                        ++shown;
-                    }
+            }
+
+            // Real env-dispatch kill-switch & default-OFF verification on T=512 and T=1024 (mode -1)
+            if (strcmp(tc.name, "gu_t512_unif") == 0 || strcmp(tc.name, "gu_t1024_unif") == 0) {
+                const char * e_bm   = getenv("GGML_CUDA_NVFP4_PF_BM128W");
+                const char * e_fast = getenv("GGML_CUDA_NVFP4_MOE_PF_FAST");
+                const bool fast_on  = !(e_fast && *e_fast && atoi(e_fast) == 0);
+                const bool bm_on    = fast_on && (e_bm && *e_bm && atoi(e_bm) != 0);
+                const int64_t eb0 = count_fn(be, "nvfp4_pf_bm128w");
+                const int64_t ef0 = count_fn(be, "nvfp4_pf_fast");
+                const bool ok_env = run_fn(be, src0, src1, ids, dst, s_exp, -1);
+                ggml_backend_synchronize(be);
+                const int64_t eb1 = count_fn(be, "nvfp4_pf_bm128w");
+                const int64_t ef1 = count_fn(be, "nvfp4_pf_fast");
+                if (!ok_env || (eb1 - eb0) != (bm_on ? 1 : 0) || (!fast_on && (ef1 - ef0) != 0)) {
+                    cnt_ok = false;
+                    printf("  ENV_DISPATCH_FAIL %s bm_on=%d fast_on=%d d_bm=%lld d_fast=%lld ok=%d\n",
+                        tc.name, (int)bm_on, (int)fast_on, (long long)(eb1 - eb0), (long long)(ef1 - ef0), (int)ok_env);
+                }
+            }
+        } else {
+            // Original GGML_TEST_NVFP4_PF_FAST=1: mode 2 runs FAST coop128 @ BN=64, NK_PF_MM @ BN=128 (never BM128W)
+            const bool expect_fast_cnt = (tc.n_used * tc.n_tok) < (64 * tc.E);
+            cnt_ok = (cb1 == cb0) && (!expect_fast_cnt || cf1 == cf0 + 1);
+            if (tc.n_tok >= 512) {
+                std::vector<float> y_nk(n_y);
+                ggml_backend_tensor_set(dst, nan_fill.data(), 0, n_y * sizeof(float));
+                const bool ok_nk = run_fn(be, src0, src1, ids, dst, s_exp, 1);
+                ggml_backend_synchronize(be);
+                ggml_backend_tensor_get(dst, y_nk.data(), 0, n_y * sizeof(float));
+                double num = 0.0, den = 0.0;
+                for (size_t i = 0; i < n_y; ++i) {
+                    const double d = (double) y_cand[i] - (double) y_nk[i];
+                    num += d * d;
+                    den += (double) y_nk[i] * (double) y_nk[i];
+                }
+                rel_l2 = den > 0.0 ? std::sqrt(num / den) : std::sqrt(num);
+                const char * fast_env = getenv("GGML_CUDA_NVFP4_MOE_PF_FAST");
+                const bool is_kf64 = !(fast_env && atoi(fast_env) == 128);
+                exact = ok_nk && (is_kf64 ? (memcmp(y_nk.data(), y_cand.data(), n_y * sizeof(float)) == 0) : (rel_l2 < 5.0e-2));
+                if (!exact) {
+                    printf("  MISMATCH %s rel_l2=%.6e\n", tc.name, rel_l2);
                 }
             }
         }
@@ -30420,22 +30490,22 @@ static int run_nvfp4_pf_fast_check() {
             for (size_t col = 0; col < idb.size(); ++col) {
                 if (idb[col] < 0 || idb[col] >= tc.E) {
                     for (int64_t r = 0; r < tc.M; ++r) {
-                        if (y_fast[col * (size_t)tc.M + (size_t)r] != 0.0f) { exact = false; break; }
+                        if (y_cand[col * (size_t)tc.M + (size_t)r] != 0.0f) { exact = false; break; }
                     }
                     if (!exact) break;
                 }
             }
         }
 
-        const bool pass = ok_fast && finite_ok && exact && (cf1 == cf0 + 1);
+        const bool pass = ok_cand && finite_ok && exact && cnt_ok;
         if (!pass) {
             ++fails;
-            printf("nvfp4_pf_fast %-18s FAIL (ok=%d fin=%d exact=%d cnt=%lld)\n",
-                tc.name, ok_fast, finite_ok, exact, (long long)(cf1 - cf0));
+            printf("%s %-18s FAIL (ok=%d fin=%d exact=%d cnt_ok=%d d_bm=%lld d_fast=%lld)\n",
+                tag, tc.name, ok_cand, finite_ok, exact, cnt_ok, (long long)(cb1 - cb0), (long long)(cf1 - cf0));
         } else {
             ++passed;
         }
-        if (tc.bench && ok_fast) {
+        if (tc.bench && ok_cand) {
                 const int iters = tc.n_tok >= 2048 ? 8 : 14;
                 // Build AIT4_U graph for apples-to-apples whole-op timing
                 ggml_init_params gip = { 32 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
@@ -30463,41 +30533,68 @@ static int run_nvfp4_pf_fast_check() {
                 };
 
                 // Settle clocks
-                for (int i = 0; i < 4; ++i) run_fn(be, src0, src1, ids, dst, s_exp, 2);
+                for (int i = 0; i < 4; ++i) run_fn(be, src0, src1, ids, dst, s_exp, cand_mode);
                 ggml_backend_synchronize(be);
 
                 const double ops = 2.0 * (double)tc.n_tok * (double)tc.n_used * (double)tc.M * (double)tc.K;
                 const double ait_us = bench_ait(3, iters);
-                if (tc.n_tok >= 512) {
-                    const double nk0 = bench_whole(1, 3, iters);
-                    const double fa0 = bench_whole(2, 3, iters);
-                    const double fa1 = bench_whole(2, 2, iters);
-                    const double nk1 = bench_whole(1, 2, iters);
-                    const double nk_us = 0.5 * (nk0 + nk1);
-                    const double fa_us = 0.5 * (fa0 + fa1);
-                    const double knk = bench_kern_fn(be, src0, src1, ids, dst, s_exp, 1, 3, iters);
-                    const double kfa = bench_kern_fn(be, src0, src1, ids, dst, s_exp, 2, 3, iters);
-                    printf("nvfp4_pf_fast %-15s PASS | whole: NK %6.1f -> FAST %6.1f (%+5.1f%%) vs AIT4_U %6.1f (%+5.1f%%) | kern: NK %6.1f -> FAST %6.1f (%+5.1f%%, %5.1f TOPS)\n",
-                        tc.name, nk_us, fa_us, 100.0 * (fa_us - nk_us) / nk_us,
-                        ait_us, 100.0 * (fa_us - ait_us) / ait_us,
-                        knk, kfa, 100.0 * (kfa - knk) / knk, ops / (kfa * 1e6));
+                if (test_bm128w || tc.n_tok >= 512) {
+                    const double b0 = bench_whole(base_mode, 3, iters);
+                    const double c0 = bench_whole(cand_mode, 3, iters);
+                    const double c1 = bench_whole(cand_mode, 2, iters);
+                    const double b1 = bench_whole(base_mode, 2, iters);
+                    const double base_us = 0.5 * (b0 + b1);
+                    const double cand_us = 0.5 * (c0 + c1);
+                    const int k_reps = (test_bm128w && expect_bm) ? 5 : 1;
+                    std::vector<double> kb_v(k_reps), kc_v(k_reps), kd_v(k_reps);
+                    for (int rep = 0; rep < k_reps; ++rep) {
+                        const int w_r = (rep == 0) ? 3 : 1;
+                        double kb_a, kc_a, kc_b, kb_b;
+                        if ((rep & 1) == 0) {
+                            kb_a = bench_kern_fn(be, src0, src1, ids, dst, s_exp, base_mode, w_r, iters);
+                            kc_a = bench_kern_fn(be, src0, src1, ids, dst, s_exp, cand_mode, w_r, iters);
+                            kc_b = bench_kern_fn(be, src0, src1, ids, dst, s_exp, cand_mode, 1, iters);
+                            kb_b = bench_kern_fn(be, src0, src1, ids, dst, s_exp, base_mode, 1, iters);
+                        } else {
+                            kc_a = bench_kern_fn(be, src0, src1, ids, dst, s_exp, cand_mode, w_r, iters);
+                            kb_a = bench_kern_fn(be, src0, src1, ids, dst, s_exp, base_mode, w_r, iters);
+                            kb_b = bench_kern_fn(be, src0, src1, ids, dst, s_exp, base_mode, 1, iters);
+                            kc_b = bench_kern_fn(be, src0, src1, ids, dst, s_exp, cand_mode, 1, iters);
+                        }
+                        kb_v[rep] = 0.5 * (kb_a + kb_b);
+                        kc_v[rep] = 0.5 * (kc_a + kc_b);
+                        kd_v[rep] = 100.0 * (kc_v[rep] - kb_v[rep]) / kb_v[rep];
+                    }
+                    std::vector<int> ord(k_reps);
+                    std::iota(ord.begin(), ord.end(), 0);
+                    std::sort(ord.begin(), ord.end(), [&](int i, int j) { return kd_v[i] < kd_v[j]; });
+                    const int mid = ord[k_reps / 2];
+                    const double kbase = kb_v[mid];
+                    const double kcand = kc_v[mid];
+                    const double kdpct = kd_v[mid];
+                    const char * blbl = test_bm128w ? "SHIP" : "NK";
+                    const char * clbl = test_bm128w ? (expect_bm ? "BM128W" : "FALLBK") : "FAST";
+                    printf("%s %-15s %s | whole: %s %6.1f -> %s %6.1f (%+5.1f%%) vs AIT4_U %6.1f (%+5.1f%%) | kern(med%d): %s %6.1f -> %s %6.1f (%+5.1f%%, %5.1f TOPS)\n",
+                        tag, tc.name, pass ? "PASS" : "FAIL", blbl, base_us, clbl, cand_us, 100.0 * (cand_us - base_us) / base_us,
+                        ait_us, 100.0 * (cand_us - ait_us) / ait_us,
+                        k_reps, blbl, kbase, clbl, kcand, kdpct, ops / (kcand * 1e6));
                 } else {
-                    const double fa_us = bench_whole(2, 3, iters);
-                    const double kfa   = bench_kern_fn(be, src0, src1, ids, dst, s_exp, 2, 3, iters);
-                    printf("nvfp4_pf_fast %-15s PASS | whole: FAST %6.1f vs AIT4_U %6.1f (%+5.1f%%) | kern: FAST %6.1f (%5.1f TOPS)\n",
-                        tc.name, fa_us, ait_us, 100.0 * (fa_us - ait_us) / ait_us, kfa, ops / (kfa * 1e6));
+                    const double fa_us = bench_whole(cand_mode, 3, iters);
+                    const double kfa   = bench_kern_fn(be, src0, src1, ids, dst, s_exp, cand_mode, 3, iters);
+                    printf("%s %-15s %s | whole: FAST %6.1f vs AIT4_U %6.1f (%+5.1f%%) | kern: FAST %6.1f (%5.1f TOPS)\n",
+                        tag, tc.name, pass ? "PASS" : "FAIL", fa_us, ait_us, 100.0 * (fa_us - ait_us) / ait_us, kfa, ops / (kfa * 1e6));
                 }
                 ggml_backend_buffer_free(gbb);
                 ggml_free(gctx);
         } else if (pass) {
-            printf("nvfp4_pf_fast %-18s PASS (rel_l2=%.3e)\n", tc.name, rel_l2);
+            printf("%s %-18s PASS (rel_l2=%.3e)\n", tag, tc.name, rel_l2);
         }
         ggml_backend_buffer_free(bb);
         ggml_free(ctx);
     }
 
     ggml_backend_free(be);
-    printf("nvfp4_pf_fast summary: %d/%zu PASS (%d fails)\n", passed, cases.size(), fails);
+    printf("%s summary: %d/%zu PASS (%d fails)\n", test_bm128w ? "nvfp4_pf_bm128w" : "nvfp4_pf_fast", passed, cases.size(), fails);
     return fails ? 1 : 0;
 }
 
@@ -30537,7 +30634,12 @@ int main(int argc, char ** argv) {
     }
     if (const char * nf = getenv("GGML_TEST_NVFP4_PF_FAST")) {
         if (atoi(nf) != 0) {
-            return run_nvfp4_pf_fast_check();
+            return run_nvfp4_pf_fast_check(false);
+        }
+    }
+    if (const char * nb = getenv("GGML_TEST_NVFP4_PF_BM128W")) {
+        if (atoi(nb) != 0) {
+            return run_nvfp4_pf_fast_check(true);
         }
     }
     test_mode mode = MODE_TEST;

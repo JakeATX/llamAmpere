@@ -19612,6 +19612,10 @@ int64_t ggml_backend_cuda_fusion_count(ggml_backend_t backend, const char * name
     if (strcmp(name, "nvfp4_pf_fast") == 0) {
         return ggml_cuda_nvfp4_pf_fast_count();
     }
+    if (strcmp(name, "nvfp4_pf_bm128w") == 0) {
+        extern int64_t ggml_cuda_nvfp4_pf_bm128w_count();
+        return ggml_cuda_nvfp4_pf_bm128w_count();
+    }
     if (strcmp(name, "nk_q8_0_tc") == 0) {
         return ggml_cuda_nk_q8_0_tc_count();
     }
