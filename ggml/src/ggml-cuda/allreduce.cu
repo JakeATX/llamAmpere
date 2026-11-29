@@ -554,10 +554,11 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
                       __func__, p->copy_chunk_bytes, GGML_CUDA_AR_COPY_CHUNK_BYTES_MIN);
         p->copy_chunk_bytes = GGML_CUDA_AR_COPY_CHUNK_BYTES_MIN;
     }
-    // Default 1: BF16 round-trip is always on for F32 inputs (any non-zero
-    // ne).  Set GGML_CUDA_AR_BF16_THRESHOLD=0 to disable, or to a larger
-    // byte threshold to opt out for small tensors.
-    p->bf16_threshold   = ggml_cuda_ar_env_u64("GGML_CUDA_AR_BF16_THRESHOLD", 1);
+    // Default 0: F32 inputs travel as F32, so the wire adds no rounding to a
+    // tensor-split reduce.  GGML_CUDA_AR_BF16_THRESHOLD=1 brings back the
+    // BF16 round-trip for every reduce (half the bytes, not exact); a larger
+    // value uses BF16 only for inputs of at least that many bytes.
+    p->bf16_threshold   = ggml_cuda_ar_env_u64("GGML_CUDA_AR_BF16_THRESHOLD", 0);
     for (size_t i = 0; i < n_devices; ++i) {
         p->devices[i] = devices[i];
     }
