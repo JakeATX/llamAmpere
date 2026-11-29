@@ -170,7 +170,14 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
                 {"LLAMA_FIT_PRESET_MIN_FREE_MIB", "1152"},
                 // fork (INKKV 0.7.4): the 1-sequence INKKV bias-chunk default is 1024 MiB (32K prefill +2.8%); the small
                 // cards keep 512 so their fits (sized with 512) do not move
-                {"LLAMA_INKKV_BIAS_MIB", "512"}
+                {"LLAMA_INKKV_BIAS_MIB", "512"},
+                // fork (ARENAFLIP): page-locked host experts (PINHOST auto: an anonymous arena copy of the mmap'd experts,
+                // page-locked, only when free RAM covers it + max(4 GiB, 10%) headroom; Linux only) and direct DMA uploads
+                // from them for the prompt streamer (no staging memcpy). Same tokens. HOME 3090 Ti 350 W, 8ink S34d, q88v2
+                // ~110-117K, 5,120 tok, chat temp 1, ABBA 6 seeds (LG-T7-ARENA-8ink-F): decode 55.64 -> 69.75 tok/s (+25.4%,
+                // 6/6), prefill 950 -> 1181 tok/s (+24%); 9.73 GiB page-locked. Kill switch: LLAMA_PINHOST=0.
+                {"LLAMA_PINHOST", "auto"},
+                {"LLAMA_INK_STREAM_DIRECT", "1"}
             }
         };
         // ink10/ink12 copy ink8, then take their own ctx (Jake's floor: 10/12 GB >= 250K) and prompt ceiling
