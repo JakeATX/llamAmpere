@@ -589,9 +589,12 @@ void common_log_default_callback(enum ggml_log_level level, const char * text, v
             verbosity = LOG_LEVEL_INFO;
         }
     }
-    // the GGML_CUDA_DENSE_TC start line (only printed when the switch is set) says whether the path is on
-    if (level == GGML_LOG_LEVEL_INFO && strstr(text, "[DENSE_TC] ") != nullptr) {
+    // the GGML_CUDA_DENSE_TC start line (only printed when the switch is set) says whether the path is on. It is printed
+    // once (call_once), during the first backend init, which runs inside the --fit pass: common/fit.cpp's log guard hands
+    // INFO lines on as DEBUG there, so accept both levels and print it as INFO.
+    if ((level == GGML_LOG_LEVEL_INFO || level == GGML_LOG_LEVEL_DEBUG) && strstr(text, "[DENSE_TC] ") != nullptr) {
         verbosity = LOG_LEVEL_INFO;
+        level     = GGML_LOG_LEVEL_INFO;
     }
     if (verbosity <= common_log_verbosity_thold) {
         common_log_add(common_log_main(), level, "%s", text);
