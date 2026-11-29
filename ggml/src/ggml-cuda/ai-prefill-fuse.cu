@@ -305,7 +305,11 @@ static __global__ void __launch_bounds__(BS) k_ai_prefill_norm_ai65_s128(
 bool ggml_cuda_ai_prefill_fuse_on() {
     static const bool on = []() {
         const char * e = std::getenv("GGML_CUDA_AI_PREFILL_FUSE");
-        return e != nullptr && e[0] != '\0' && std::atoi(e) != 0;
+        const bool enabled = (e != nullptr && e[0] != '\0' && std::atoi(e) != 0);
+        if (enabled) {
+            std::atexit(ggml_cuda_ai_prefill_log_stats);
+        }
+        return enabled;
     }();
     return on;
 }
@@ -354,7 +358,7 @@ void ggml_cuda_ai_prefill_log_stats() {
     }
     std::fprintf(stderr,
         "[ai-prefill-fuse] GGML_CUDA_AI_PREFILL_FUSE=1 skips=%llu candidates=%llu pin_fb=%llu "
-        "rejects(eval_cb=%llu inv=%llu uc=%llu props=%llu reader=%llu nonguar=%llu ovw=%llu extslice=%llu sliceend=%llu midop=%llu)\n",
+        "rejects(eval_cb=%llu inv=%llu uc=%llu props=%llu reader=%llu nonguar=%llu ovw=%llu extslice=%llu sliceend=%llu midop=%llu look=%llu)\n",
         static_cast<unsigned long long>(skips),
         static_cast<unsigned long long>(skips + pin_fb + rej_tot),
         static_cast<unsigned long long>(pin_fb),
@@ -367,7 +371,8 @@ void ggml_cuda_ai_prefill_log_stats() {
         static_cast<unsigned long long>(r[AI_F32_SKIP_REJ_BUF_OVERWRITE]),
         static_cast<unsigned long long>(r[AI_F32_SKIP_REJ_EXT_SLICE]),
         static_cast<unsigned long long>(r[AI_F32_SKIP_REJ_SLICE_END]),
-        static_cast<unsigned long long>(r[AI_F32_SKIP_REJ_INTERVENING_OP]));
+        static_cast<unsigned long long>(r[AI_F32_SKIP_REJ_INTERVENING_OP]),
+        static_cast<unsigned long long>(r[AI_F32_SKIP_REJ_LOOKAHEAD]));
 }
 
 void ggml_cuda_ai_prefill_launch_glu_ai65_s128(

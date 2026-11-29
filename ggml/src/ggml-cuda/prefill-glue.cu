@@ -791,8 +791,6 @@ void ggml_cuda_prefill_glue_free(ggml_backend_cuda_context * ctx) {
     if (!ctx) {
         return;
     }
-    ggml_cuda_ai_prefill_log_stats();
-    ggml_cuda_ai_act_outlier_log_stats();
     auto free_buf = [](char * ptr, int dev) {
         if (ptr != nullptr) {
             ggml_cuda_set_device(dev);
@@ -1405,8 +1403,17 @@ int ggml_cuda_try_fuse_prefill_norm(ggml_backend_cuda_context * ctx, ggml_cgraph
     if (tgt.kind == ggml_backend_cuda_context::PREFILL_ACT_MMQ && mul_node->ne[2] != 1) {
         return 0;
     }
-    const bool want_skip = (look_graph == nullptr && look_skip_begin < 0) &&
-        pf_can_skip_f32_for_target(*ctx, cgraph, mul_idx, mul_node, tgt, uses);
+    const bool has_lookahead = (look_graph != nullptr || look_skip_begin >= 0);
+    bool want_skip = false;
+    if (has_lookahead) {
+        if (ggml_cuda_ai_prefill_fuse_on() && !ggml_cuda_ai_act_outlier_split_on() &&
+                tgt.kind == ggml_backend_cuda_context::PREFILL_ACT_AI4 &&
+                (tgt.param >> 1) == AI_PREFILL_VARIANT_AI65_S128) {
+            ggml_cuda_ai_prefill_f32_reject_note(AI_F32_SKIP_REJ_LOOKAHEAD);
+        }
+    } else {
+        want_skip = pf_can_skip_f32_for_target(*ctx, cgraph, mul_idx, mul_node, tgt, uses);
+    }
     pf_buffers b;
     bool write_f32 = true;
     if (want_skip && pf_reserve_for(*ctx, mul_node, tgt, uses, n_rows, K, b, /*pin_no_f32=*/true)) {

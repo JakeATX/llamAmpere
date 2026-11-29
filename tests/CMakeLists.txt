@@ -1090,3 +1090,10 @@ add_executable(test-ai-act-opt-cpu test-ai-act-opt-cpu.cpp)
 target_link_libraries(test-ai-act-opt-cpu PRIVATE ggml-base)
 target_include_directories(test-ai-act-opt-cpu PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda ${PROJECT_SOURCE_DIR}/ggml/src)
 llama_test(test-ai-act-opt-cpu LABEL "main;cpu")
+
+if (GGML_CUDA)
+    # GPU parity & physical FP32-skip verification harness for runtime activation & prefill optimizations
+    add_executable(test-ai-act-opt-gpu test-ai-act-opt-gpu.cpp)
+    target_link_libraries(test-ai-act-opt-gpu PRIVATE ggml)
+    target_include_directories(test-ai-act-opt-gpu PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda ${PROJECT_SOURCE_DIR}/ggml/src)
+endif()

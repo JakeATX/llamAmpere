@@ -431,7 +431,11 @@ static __global__ void __launch_bounds__(128) k_ai65nl_outlier_epilogue(
 bool ggml_cuda_ai_act_outlier_split_on() {
     static const bool on = []() {
         const char * e = std::getenv("GGML_CUDA_AI_ACT_OUTLIER_SPLIT");
-        return e != nullptr && e[0] != '\0' && std::atoi(e) != 0;
+        const bool enabled = (e != nullptr && e[0] != '\0' && std::atoi(e) != 0);
+        if (enabled) {
+            std::atexit(ggml_cuda_ai_act_outlier_log_stats);
+        }
+        return enabled;
     }();
     return on;
 }
@@ -450,9 +454,11 @@ float ggml_cuda_ai_act_outlier_sigma() {
             }
         }
         if (v < 3.5f) {
+            std::fprintf(stderr, "[ai-act-outlier] clamping GGML_CUDA_AI_ACT_OUTLIER_SIGMA=%.4g to 3.5\n", static_cast<double>(v));
             v = 3.5f;
         }
         if (v > 20.0f) {
+            std::fprintf(stderr, "[ai-act-outlier] clamping GGML_CUDA_AI_ACT_OUTLIER_SIGMA=%.4g to 20.0\n", static_cast<double>(v));
             v = 20.0f;
         }
         return v;
