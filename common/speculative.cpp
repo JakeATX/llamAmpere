@@ -6172,7 +6172,68 @@ struct common_speculative_init_result::impl {
     // note: the order in which model, context, etc. are declared matters because their destructors will be called bottom-to-top
     llama_model_ptr   model;
     llama_context_ptr context;
+
+    // [LAYERDRAFT] the pinned drafter's device list / split (the loaded model keeps a copy of mparams)
+    std::vector<ggml_backend_dev_t> pin_devs;
+    std::vector<float>              pin_split;
 };
+
+bool common_speculative_mtp_pin_wanted(const common_params & params) {
+    const auto & types = params.speculative.types;
+    const bool spec_mtp = std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != types.end() ||
+                          std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE) != types.end();
+    const char * pin = getenv("LLAMA_MTP_DRAFT_PIN");
+    return spec_mtp && params.speculative.has_dft() && params.speculative.draft.devices.empty() &&
+           params.split_mode == LLAMA_SPLIT_MODE_LAYER && (!pin || strcmp(pin, "0") != 0);
+}
+
+void common_speculative_mtp_pin_fit(const common_params & params, llama_model_params & mparams,
+                                    std::vector<ggml_backend_dev_t> & devs, std::vector<float> & split) {
+    if (!common_speculative_mtp_pin_wanted(params)) {
+        return;
+    }
+    // the target's devices as llama_model_load_from_file picks them: --device, else every GPU (iGPU only without one)
+    std::vector<ggml_backend_dev_t> tgt;
+    if (!params.devices.empty()) {
+        for (ggml_backend_dev_t d : params.devices) {
+            if (d == nullptr) {
+                break;
+            }
+            tgt.push_back(d);
+        }
+    } else {
+        ggml_backend_dev_t igpu = nullptr;
+        for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
+            ggml_backend_dev_t d = ggml_backend_dev_get(i);
+            if (ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                tgt.push_back(d);
+            } else if (ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_IGPU && igpu == nullptr) {
+                igpu = d;
+            }
+        }
+        if (tgt.empty() && igpu != nullptr) {
+            tgt.push_back(igpu);
+        }
+    }
+    // under -sm layer the target's last layers go to the last device with a nonzero share
+    int last = (int) tgt.size() - 1;
+    bool has_split = false;
+    for (size_t i = 0; i < tgt.size() && i < llama_max_devices(); i++) {
+        has_split = has_split || params.tensor_split[i] != 0.0f;
+    }
+    while (has_split && last > 0 && params.tensor_split[last] == 0.0f) {
+        last--;
+    }
+    if (tgt.size() < 2 || last < 0) {
+        return;
+    }
+    devs  = { tgt[last], nullptr };
+    split.assign(llama_max_devices(), 0.0f);
+    mparams.devices      = devs.data();
+    mparams.tensor_split = split.data();
+    mparams.split_mode   = LLAMA_SPLIT_MODE_LAYER;
+    mparams.main_gpu     = 0;
+}
 
 common_speculative_init_result::common_speculative_init_result(
     common_params & params,
@@ -6303,6 +6364,35 @@ common_speculative_init_result::common_speculative_init_result(
         model_path = params.speculative.draft.mparams.path;
         LOG_INF("%s: loading draft model '%s'\n", __func__, model_path.c_str());
 
+        // [LAYERDRAFT] an MTP drafter reads the target's KV of its last layers (ctx_other) and borrows its head. Under
+        // -sm layer it inherited the target's devices and was split across the cards, so every draft step copied the
+        // shared KV across PCIe (Gemma 4 31B, 2x3090, 32K: draft 49 ms/round vs 4.8 pinned). When the target spans more
+        // than one device, put all of the drafter on the device of the target's last layer (common_fit_params books it
+        // there too, see common_speculative_mtp_pin_fit). LLAMA_MTP_DRAFT_PIN=0 restores the old placement.
+        if (common_speculative_mtp_pin_wanted(params)) {
+            const int32_t n_layer_tgt = llama_model_n_layer(model_tgt);
+            ggml_backend_dev_t dev_last = llama_model_dev_layer(model_tgt, n_layer_tgt - 1);
+            const bool gpu = dev_last != nullptr && (ggml_backend_dev_type(dev_last) == GGML_BACKEND_DEVICE_TYPE_GPU ||
+                                                     ggml_backend_dev_type(dev_last) == GGML_BACKEND_DEVICE_TYPE_IGPU);
+            bool spans = false;
+            for (int32_t il = 0; il < n_layer_tgt && !spans; il++) {
+                spans = llama_model_dev_layer(model_tgt, il) != dev_last;
+            }
+            if (gpu && spans) {
+                pimpl->pin_devs = { dev_last, nullptr };
+                pimpl->pin_split.assign(llama_max_devices(), 0.0f); // the target's -ts / fit split does not apply to one device
+                mparams.devices      = pimpl->pin_devs.data();
+                mparams.tensor_split = pimpl->pin_split.data();
+                mparams.split_mode   = LLAMA_SPLIT_MODE_LAYER;
+                mparams.main_gpu     = 0;
+                LOG_INF("%s: MTP drafter placed on %s with the target's last layer (LLAMA_MTP_DRAFT_PIN=0 turns this off)\n",
+                        __func__, ggml_backend_dev_name(dev_last));
+                if (n_layer_tgt >= 2 && llama_model_dev_layer(model_tgt, n_layer_tgt - 2) != dev_last) {
+                    LOG_WRN("%s: the target's last two layers are on different devices; the drafter still reads some shared KV "
+                            "across devices\n", __func__);
+                }
+            }
+        }
         if (spec_mtp) {
             const char * borrow = getenv("LLAMA_MTP_BORROW_WEIGHTS");
             if (!borrow || strcmp(borrow, "0") != 0) { mparams.tensor_borrow_from = model_tgt; }

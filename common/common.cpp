@@ -1469,6 +1469,10 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
             params_dft.tensor_buft_overrides.push_back({nullptr, nullptr});
         }
         auto mparams_dft = common_model_params_to_llama(params_dft);
+        // [LAYERDRAFT] book the drafter on the card it will load on
+        std::vector<ggml_backend_dev_t> pin_devs_dft;
+        std::vector<float>              pin_split_dft;
+        common_speculative_mtp_pin_fit(params_dft, mparams_dft, pin_devs_dft, pin_split_dft);
         auto cparams_dft = common_context_params_to_llama(params_dft);
         if (spec_mtp) {
             cparams_dft.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
