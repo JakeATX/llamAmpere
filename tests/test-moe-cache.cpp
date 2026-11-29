@@ -1,5 +1,6 @@
 #include "../ggml/src/ggml-moe-skipmass.h"
 #include "ggml.h"
+#include "ggml-aif25v3.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
 #include "../ggml/src/ggml-backend-impl.h"
@@ -6479,37 +6480,40 @@ static bool run_device_aif25_v3_flashnext(ggml_backend_t gpu, ggml_backend_t cpu
     ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx, cpu);
     ggml_backend_buffer_set_usage(wbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
 
-    // All 64 experts receive genuinely distinct quantized weights (parallelized across CPU threads for speed)
-    auto fill_aif_distinct = [&](ggml_tensor * t, float phase) {
-        const int64_t K = t->ne[0], M = t->ne[1], E = t->ne[2];
-        const size_t exp_b = ggml_row_size(t->type, K) * (size_t) M;
+    // Fast, full-entropy, 100% valid AIF25_V3 / AIF25_V3_128 tensor filler:
+    // Every 16 x SPAN block has 16 finite FP16 row scales in [0.002, 0.02] + full-entropy circular 5-bit/pair
+    // payload bytes, so all 64 experts are completely distinct in ~15 ms (avoiding 65,536-state Viterbi setup).
+    auto fill_aif_distinct = [&](ggml_tensor * t, uint64_t seed) {
+        const size_t bb = (t->type == GGML_TYPE_AIF25_V3) ? AIF25_V3_SPAN256_BYTES : AIF25_V3_SPAN128_BYTES;
         std::vector<uint8_t> q(ggml_nbytes(t));
-        std::atomic<bool> ok_q{true};
-        const int n_thr = 8;
-        std::vector<std::thread> thrs;
-        thrs.reserve(n_thr);
-        for (int th = 0; th < n_thr; ++th) {
-            thrs.emplace_back([&, th]() {
-                std::vector<float> f32((size_t) K * (size_t) M);
-                for (int64_t e = th; e < E; e += n_thr) {
-                    const float amp  = 0.11f + 0.0017f * (float) e;
-                    const float freq = 0.013f + phase + 0.00057f * (float) e;
-                    const size_t shift = (size_t) e * 389u;
-                    for (size_t i = 0; i < f32.size(); ++i) {
-                        f32[i] = amp * std::sin((float)((i + shift) % 1999u) * freq + (float) e * 0.19f);
-                    }
-                    const size_t wrote = ggml_quantize_chunk(t->type, f32.data(), q.data() + (size_t) e * exp_b, 0, M, K, nullptr);
-                    if (wrote != exp_b) { ok_q.store(false); }
-                }
-            });
+        const size_t nblk = q.size() / bb;
+        uint64_t st = seed ^ 0x9E3779B97F4A7C15ULL;
+        auto next_u64 = [&]() -> uint64_t {
+            st += 0x9E3779B97F4A7C15ULL;
+            uint64_t z = st;
+            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+            z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+            return z ^ (z >> 31);
+        };
+        for (size_t b = 0; b < nblk; ++b) {
+            uint8_t * blk = q.data() + b * bb;
+            ggml_fp16_t * d = reinterpret_cast<ggml_fp16_t *>(blk);
+            for (int i = 0; i < 16; ++i) {
+                const float sc = 0.002f + 0.018f * (float) (next_u64() & 0xFFFFu) / 65535.0f;
+                d[i] = ggml_fp32_to_fp16(sc);
+            }
+            uint64_t * pay = reinterpret_cast<uint64_t *>(blk + AIF25_V3_SCALE_BYTES);
+            const size_t n64 = (bb - AIF25_V3_SCALE_BYTES) / sizeof(uint64_t);
+            for (size_t w = 0; w < n64; ++w) {
+                pay[w] = next_u64();
+            }
         }
-        for (auto & th : thrs) { th.join(); }
-        all_ok &= ok_q.load();
+        all_ok &= ggml_aif25_v3_validate_data(t->type, q.data(), q.size());
         ggml_backend_tensor_set(t, q.data(), 0, q.size());
     };
-    fill_aif_distinct(w_up,   0.000f);
-    fill_aif_distinct(w_gate, 0.011f);
-    fill_aif_distinct(w_down, 0.023f);
+    fill_aif_distinct(w_up,   0x101u);
+    fill_aif_distinct(w_gate, 0x202u);
+    fill_aif_distinct(w_down, 0x303u);
 
     // 1. Device-table compute at Flash-Next dims in this process's fused mode (hitg OR legacy_fused),
     //    with NaN-prefilled outputs, >8 identical routes on expert 0, skipped -1, and OOB >= n_exp IDs.
@@ -6652,8 +6656,8 @@ static bool run_device_aif25_v3_flashnext(ggml_backend_t gpu, ggml_backend_t cpu
         ggml_set_name(w156, "blk.1.ffn_gate_exps.weight");
         ggml_backend_buffer_t qwbuf = ggml_backend_alloc_ctx_tensors(qwctx, cpu);
         ggml_backend_buffer_set_usage(qwbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-        fill_aif_distinct(w155, 0.031f);
-        fill_aif_distinct(w156, 0.047f);
+        fill_aif_distinct(w155, 0x404u);
+        fill_aif_distinct(w156, 0x505u);
 
         ggml_context * ictx[2] = { ggml_init(qp), ggml_init(qp) };
         ggml_backend_t bes[2]  = { cpu, gpu };
@@ -6854,16 +6858,40 @@ static bool run_device_fused_tables(ggml_backend_t gpu, ggml_backend_t cpu, log_
         ggml_set_name(weights[2], "blk.7.ffn_down_exps.weight");
         ggml_backend_buffer_t weights_buffer = ggml_backend_alloc_ctx_tensors(weights_ctx, cpu);
         ggml_backend_buffer_set_usage(weights_buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-        std::vector<float> values(n_in * n_out * n_expert);
+        std::vector<float> values(ggml_is_aif25_v3(type) ? 0 : (size_t)(n_in * n_out * n_expert));
         for (int bank = 0; bank < 3; ++bank) {
-            for (size_t i = 0; i < values.size(); ++i) {
-                values[i] = 0.15f * std::sin((float)(i % 997) * (0.017f + bank * 0.013f));
-            }
             std::vector<uint8_t> quantized(ggml_nbytes(weights[bank]));
-            const float * imatrix = ggml_quantize_requires_imatrix(type) ? importance.data() : nullptr;
-            const size_t bytes = ggml_quantize_chunk(type, values.data(), quantized.data(),
-                    0, n_out * n_expert, n_in, imatrix);
-            ok &= bytes == quantized.size();
+            if (ggml_is_aif25_v3(type)) {
+                const size_t bb = (type == GGML_TYPE_AIF25_V3) ? AIF25_V3_SPAN256_BYTES : AIF25_V3_SPAN128_BYTES;
+                const size_t nblk = quantized.size() / bb;
+                uint64_t st = (uint64_t)(bank + 1) * 0xD1B54A32D192ED03ULL ^ (uint64_t) type;
+                auto next_u64 = [&]() -> uint64_t {
+                    st += 0x9E3779B97F4A7C15ULL;
+                    uint64_t z = st;
+                    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+                    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+                    return z ^ (z >> 31);
+                };
+                for (size_t b = 0; b < nblk; ++b) {
+                    uint8_t * blk = quantized.data() + b * bb;
+                    ggml_fp16_t * d = reinterpret_cast<ggml_fp16_t *>(blk);
+                    for (int i = 0; i < 16; ++i) {
+                        d[i] = ggml_fp32_to_fp16(0.002f + 0.018f * (float)(next_u64() & 0xFFFFu) / 65535.0f);
+                    }
+                    uint64_t * pay = reinterpret_cast<uint64_t *>(blk + AIF25_V3_SCALE_BYTES);
+                    const size_t n64 = (bb - AIF25_V3_SCALE_BYTES) / sizeof(uint64_t);
+                    for (size_t w = 0; w < n64; ++w) { pay[w] = next_u64(); }
+                }
+                ok &= ggml_aif25_v3_validate_data(type, quantized.data(), quantized.size());
+            } else {
+                for (size_t i = 0; i < values.size(); ++i) {
+                    values[i] = 0.15f * std::sin((float)(i % 997) * (0.017f + bank * 0.013f));
+                }
+                const float * imatrix = ggml_quantize_requires_imatrix(type) ? importance.data() : nullptr;
+                const size_t bytes = ggml_quantize_chunk(type, values.data(), quantized.data(),
+                        0, n_out * n_expert, n_in, imatrix);
+                ok &= bytes == quantized.size();
+            }
             ggml_backend_tensor_set(weights[bank], quantized.data(), 0, quantized.size());
         }
         for (int tokens : {1, 4}) {

@@ -3182,18 +3182,31 @@ bool ggml_cuda_moe_aif25_v3_selftest(int device) {
         const size_t  exp_b  = ggml_row_size(wtype, K) * (size_t) M;
         const size_t  n_slab = (size_t) (M / 16);
 
-        // Quantize 8 distinct experts + exact F32 dequantized reference
+        // Generate 8 distinct valid AIF25_V3 experts directly (<1 ms, avoiding 65536-state Viterbi) + exact F32 dequant
         std::vector<uint8_t> h_w((size_t) n_exp * exp_b);
         std::vector<float>   h_w_deq((size_t) n_exp * (size_t) M * (size_t) K);
-        std::vector<float>   tmp_in((size_t) M * (size_t) K);
-        for (int e = 0; e < n_exp; ++e) {
-            for (size_t i = 0; i < tmp_in.size(); ++i) {
-                tmp_in[i] = (0.12f + 0.015f * e) * std::sin((float)(i + (size_t) e * 173) * (0.013f + 0.0021f * e));
+        const size_t bb = (wtype == GGML_TYPE_AIF25_V3) ? AIF25_V3_SPAN256_BYTES : AIF25_V3_SPAN128_BYTES;
+        uint64_t st = (uint64_t) wtype * 0x9E3779B97F4A7C15ULL ^ 0xA1F253ULL;
+        auto next_u64 = [&]() -> uint64_t {
+            st += 0x9E3779B97F4A7C15ULL;
+            uint64_t z = st;
+            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+            z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+            return z ^ (z >> 31);
+        };
+        const size_t nblk = h_w.size() / bb;
+        for (size_t b = 0; b < nblk; ++b) {
+            uint8_t * blk = h_w.data() + b * bb;
+            ggml_fp16_t * d = reinterpret_cast<ggml_fp16_t *>(blk);
+            for (int i = 0; i < 16; ++i) {
+                d[i] = ggml_fp32_to_fp16(0.004f + 0.016f * (float)(next_u64() & 0xFFFFu) / 65535.0f);
             }
-            const size_t wrote = (wtype == GGML_TYPE_AIF25_V3)
-                ? quantize_aif25_v3(tmp_in.data(), h_w.data() + (size_t) e * exp_b, M, K, nullptr)
-                : quantize_aif25_v3_128(tmp_in.data(), h_w.data() + (size_t) e * exp_b, M, K, nullptr);
-            if (wrote != exp_b) { return false; }
+            uint64_t * pay = reinterpret_cast<uint64_t *>(blk + AIF25_V3_SCALE_BYTES);
+            const size_t n64 = (bb - AIF25_V3_SCALE_BYTES) / sizeof(uint64_t);
+            for (size_t w = 0; w < n64; ++w) { pay[w] = next_u64(); }
+        }
+        if (!ggml_aif25_v3_validate_data(wtype, h_w.data(), h_w.size())) { return false; }
+        for (int e = 0; e < n_exp; ++e) {
             for (size_t g = 0; g < n_slab; ++g) {
                 if (!ggml_aif25_v3_dequantize_slab(wtype, h_w.data() + (size_t) e * exp_b, K, (int64_t) g,
                         h_w_deq.data() + ((size_t) e * M + g * 16) * K)) {
