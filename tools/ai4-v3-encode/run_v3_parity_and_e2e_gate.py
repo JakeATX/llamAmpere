@@ -19,6 +19,7 @@ Modes:
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import os
 import shutil
@@ -351,15 +352,18 @@ def check_qwen35_2layer_e2e(enc_bin: str, lib_ggml: str, run_dir: Path, cpu_only
         assert md["actual_htag"] == "fullH", f"Hessian dropped on {md['name']}: {md['actual_htag']}"
     print(f"  [PASS] Qwen3.5 E2E Run #1 (17 body tensors, 100% fullH, Qwen3.5 PIS, AIT meta exact, sha256={sha1[:16]}...).", flush=True)
 
-    # --- Positive Resume Run #2: MUST skip 17/17 and produce bit-identical GGUF ---
+    # --- Positive Resume Run #2 (+ touch invariance): MUST skip 17/17 even after touching src GGUF ---
+    st_src_orig = os.stat(src_gguf)
+    os.utime(src_gguf, ns=(st_src_orig.st_atime_ns + 5_000_000_000, st_src_orig.st_mtime_ns + 5_000_000_000))
     r2 = subprocess.run(run_cmd, capture_output=True, text=True)
     if r2.returncode != 0:
         raise RuntimeError(f"Resume Run #2 FAILED:\n{r2.stdout}\n{r2.stderr}")
-    assert f"encoded=0, resumed={len(recipe_body)}" in r2.stdout, f"Resume did not reuse all shards:\n{r2.stdout}"
+    assert f"encoded=0, resumed={len(recipe_body)}" in r2.stdout, f"Resume did not reuse all shards after touch:\n{r2.stdout}"
     assert drv.sha256_file(out_gguf) == sha1
-    print("  [PASS] Resume Run #2 skipped 17/17 shards with bit-identical GGUF.", flush=True)
+    print("  [PASS] Resume Run #2 skipped 17/17 shards (touch-invariant, bit-identical GGUF).", flush=True)
 
-    # --- Negative Stale-Resume Test A (BLOCKING #2): Mutate 1 tensor in source BF16 GGUF -> MUST re-encode! ---
+    # --- Negative Stale-Resume Test A (BLOCKING #2): Mutate 1 tensor while PRESERVING exact mtime -> MUST re-encode! ---
+    st_src_pre = os.stat(src_gguf)
     tensors_mut = []
     for nm, arr, tt in tensors:
         if nm == "blk.1.ffn_gate.weight":
@@ -369,21 +373,22 @@ def check_qwen35_2layer_e2e(enc_bin: str, lib_ggml: str, run_dir: Path, cpu_only
         else:
             tensors_mut.append((nm, arr, tt))
     write_synthetic_bf16_gguf(src_gguf, "qwen35", tensors_mut)
+    # Explicitly restore identical atime/mtime so invalidation MUST come from src_tensor_sha256 (not mtime!)
+    os.utime(src_gguf, ns=(st_src_pre.st_atime_ns, st_src_pre.st_mtime_ns))
     r_stale_src = subprocess.run(run_cmd, capture_output=True, text=True)
     if r_stale_src.returncode != 0:
         raise RuntimeError(f"Stale-source re-encode FAILED:\n{r_stale_src.stdout}\n{r_stale_src.stderr}")
-    # Changing blk.1.ffn_gate also changes blk.1.post_attention_norm PIS -> blk.1.ffn_gate + blk.1.ffn_up re-encode!
     assert "encoded=0," not in r_stale_src.stdout, f"STALE RESUME BUG: mutated source tensor reused old shard!\n{r_stale_src.stdout}"
     assert drv.sha256_file(out_gguf) != sha1, "Output GGUF unchanged after source mutation!"
-    print("  [PASS] Stale-resume guard (A): mutated BF16 source invalidated stale shards and re-encoded.", flush=True)
+    print("  [PASS] Stale-resume guard (A): mid-tensor edit with preserved mtime invalidated stale shards via src_tensor_sha256.", flush=True)
 
-    # --- Negative Stale-Resume Test B (BLOCKING #2): Copy enc_bin with 1 trailing byte -> MUST re-encode all! ---
+    # --- Negative Stale-Resume Test B: Copy enc_bin with 1 trailing byte -> MUST re-encode all 17! ---
     enc_copy = sub / "ai4-v3-encode-copy"
     shutil.copy2(enc_bin, enc_copy)
     with open(enc_copy, "ab") as fe:
         fe.write(b"\x00")
     r_stale_bin = subprocess.run(
-        [enc_copy if x == enc_bin else x for x in run_cmd],
+        [str(enc_copy) if x == enc_bin else x for x in run_cmd],
         capture_output=True, text=True,
     )
     if r_stale_bin.returncode != 0:
@@ -393,6 +398,118 @@ def check_qwen35_2layer_e2e(enc_bin: str, lib_ggml: str, run_dir: Path, cpu_only
     )
     enc_copy.unlink(missing_ok=True)
     print("  [PASS] Stale-resume guard (B): changed --enc-bin SHA256 invalidated all 17 shards.", flush=True)
+
+    # --- Negative Stale-Resume Test C (R2 BLOCKING #2): libggml-base.so mismatch + SHA256 invalidation! ---
+    # C1: Mismatched --lib-ggml without SONAME in its dir MUST fail preflight with LIBGGML MISMATCH
+    rogue_dir = sub / "rogue_lib_dir"
+    rogue_dir.mkdir(exist_ok=True)
+    rogue_lib = rogue_dir / "libggml-base-custom.so"
+    shutil.copy2(os.path.realpath(lib_ggml), rogue_lib)
+    assert_fails_with(
+        [str(rogue_lib) if x == lib_ggml else x for x in base_cmd]
+        + ["--recipe-json", str(p_body), "--out-gguf", str(sub / "bad_lib.gguf"), "--preflight-only"],
+        ["LIBGGML MISMATCH"],
+        "libggml_mismatch_preflight",
+    )
+    # C2: Valid SONAME copy of libggml-base.so with 1 trailing zero byte -> loads cleanly AND invalidates all 17 shards!
+    lib_real = Path(os.path.realpath(lib_ggml))
+    mut_lib_dir = sub / "mut_lib_dir"
+    mut_lib_dir.mkdir(exist_ok=True)
+    # Mirror real filename + all libggml-base.so* symlinks from original build dir so SONAME resolves cleanly
+    mut_real = mut_lib_dir / lib_real.name
+    shutil.copy2(lib_real, mut_real)
+    with open(mut_real, "ab") as fl:
+        fl.write(b"\x00")
+    for sib in lib_real.parent.glob("libggml-base.so*"):
+        if sib.name == lib_real.name:
+            continue
+        dst_link = mut_lib_dir / sib.name
+        if not dst_link.exists():
+            dst_link.symlink_to(lib_real.name)
+    mut_lib_entry = mut_lib_dir / Path(lib_ggml).name
+    if not mut_lib_entry.exists():
+        mut_lib_entry.symlink_to(lib_real.name)
+    r_stale_lib = subprocess.run(
+        [str(mut_lib_entry) if x == lib_ggml else x for x in run_cmd],
+        capture_output=True, text=True,
+    )
+    if r_stale_lib.returncode != 0:
+        raise RuntimeError(f"Stale-libggml re-encode FAILED:\n{r_stale_lib.stdout}\n{r_stale_lib.stderr}")
+    assert f"encoded={len(recipe_body)}, resumed=0" in r_stale_lib.stdout, (
+        f"STALE RESUME BUG: changed libggml-base.so reused old shards!\n{r_stale_lib.stdout}"
+    )
+    shutil.rmtree(mut_lib_dir, ignore_errors=True)
+    shutil.rmtree(rogue_dir, ignore_errors=True)
+    print("  [PASS] Stale-resume guard (C): libggml-base.so ldd mismatch caught & changed .so SHA256 invalidated all 17 shards.", flush=True)
+
+    # Restore shards for current enc_bin + lib_ggml before Hessian-mutation test
+    r_sync = subprocess.run(run_cmd, capture_output=True, text=True)
+    if r_sync.returncode != 0:
+        raise RuntimeError(f"Sync run before Hessian-mutation test FAILED:\n{r_sync.stdout}\n{r_sync.stderr}")
+
+    # --- Negative Stale-Resume Test D: Mutate Hessian file while PRESERVING exact mtime -> MUST re-encode! ---
+    h0_path = hess_dir / f"{collector_stem('qwen35', 0, 'attn_in')}.triu.f32"
+    st_h0 = os.stat(h0_path)
+    write_spd_hess_triu(h0_path, 640, rng)
+    os.utime(h0_path, ns=(st_h0.st_atime_ns, st_h0.st_mtime_ns))
+    r_stale_h = subprocess.run(run_cmd, capture_output=True, text=True)
+    if r_stale_h.returncode != 0:
+        raise RuntimeError(f"Stale-Hessian re-encode FAILED:\n{r_stale_h.stdout}\n{r_stale_h.stderr}")
+    assert "encoded=6, resumed=11" in r_stale_h.stdout, (
+        f"STALE HESSIAN BUG: expected exactly 6 blk.0 attn_in tensors to re-encode:\n{r_stale_h.stdout}"
+    )
+    print("  [PASS] Stale-resume guard (D): mutated Hessian with preserved mtime invalidated exactly 6/17 shards via hess_sha256.", flush=True)
+
+    # --- Negative Dropped-Hessian Guard: absurd cos_guard forces CLI fallback to unwt -> driver MUST fail loudly! ---
+    p_drop_rec = sub / "recipe_drop_hess.json"
+    p_drop_rec.write_text(json.dumps({"blk.1.ffn_up.weight": "AIT2_U"}))
+    assert_fails_with(
+        base_cmd + [
+            "--recipe-json", str(p_drop_rec),
+            "--out-gguf", str(sub / "drop_hess.gguf"),
+            "--work-dir", str(sub / "spool_drop_hess"),
+            "--hess-dir", str(hess_dir),
+            "--cos-guard", "0.9999",
+            "--cli-damp-min-cos", "0.90",
+            "--refine-passes", "1",
+        ],
+        ["HESSIAN DROPPED", "blk.1.ffn_up.weight"],
+        "dropped_hessian_guard",
+    )
+    print("  [PASS] Dropped-Hessian guard caught CLI unweighted fallback loudly.", flush=True)
+
+    # --- Negative Lock Contention Guards (output-path lock across different --work-dir + work-dir lock) ---
+    out_lock_p = Path(str(out_gguf) + ".encode.lock")
+    with open(out_lock_p, "a+") as fl_out:
+        fcntl.flock(fl_out.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            assert_fails_with(
+                base_cmd + [
+                    "--recipe-json", str(p_body),
+                    "--out-gguf", str(out_gguf),
+                    "--work-dir", str(sub / "different_work_dir"),
+                    "--hess-dir", str(hess_dir),
+                    "--enable-pis",
+                ],
+                ["OUTPUT PATH LOCKED"],
+                "output_path_lock_contention",
+            )
+        finally:
+            fcntl.flock(fl_out.fileno(), fcntl.LOCK_UN)
+    out_lock_p.unlink(missing_ok=True)
+
+    wd_lock_p = owned_dirs[0] / ".lock"
+    with open(wd_lock_p, "a+") as fl_wd:
+        fcntl.flock(fl_wd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            assert_fails_with(
+                run_cmd,
+                ["WORK DIRECTORY LOCKED"],
+                "workdir_lock_contention",
+            )
+        finally:
+            fcntl.flock(fl_wd.fileno(), fcntl.LOCK_UN)
+    print("  [PASS] Dual lock contention guards (OUTPUT PATH LOCKED + WORK DIRECTORY LOCKED) verified.", flush=True)
 
     # --- Negative Mid-Tensor 1-Slab Corruption Test (MAJOR #3): Corrupt slab #4 of blk.1.ffn_gate (8 slabs total) ---
     corrupt_gguf = sub / "corrupt_mid_slab.gguf"
@@ -430,11 +547,11 @@ def check_qwen35_2layer_e2e(enc_bin: str, lib_ggml: str, run_dir: Path, cpu_only
 
 
 def check_inkling_3d_experts_e2e(enc_bin: str, lib_ggml: str, run_dir: Path, cpu_only: bool) -> None:
-    print("[M10-4] Running Inkling 2 Mini 3D expert E2E (collector_stem Hessians + Inkling PIS)...", flush=True)
+    print("[M10-4] Running Inkling 2 Mini 2-layer E2E (shared-norm blk.0 + split-norm blk.5, attn_in/k/v, 3D experts, PIS)...", flush=True)
     rng = np.random.default_rng(20261129)
     sub = run_dir / "inkling2"
     sub.mkdir(parents=True, exist_ok=True)
-    src_gguf = sub / "synth_inkling2_1layer_bf16.gguf"
+    src_gguf = sub / "synth_inkling2_2layer_bf16.gguf"
 
     def w(shape) -> np.ndarray:
         return (rng.standard_normal(shape) * 0.04).astype(np.float32)
@@ -442,49 +559,84 @@ def check_inkling_3d_experts_e2e(enc_bin: str, lib_ggml: str, run_dir: Path, cpu
     def nrm(K: int) -> np.ndarray:
         return (1.0 + rng.standard_normal((K,)) * 0.05).astype(np.float32)
 
-    # Inkling 2 Mini 1-layer layout with 3D experts [n_exp=4, M_exp=32, K=256] (GGUF dims=[256, 32, 4])
+    # Real Inkling 2 Mini 2-layer layout:
+    #   blk.0: shared-norm layer (attn_norm.weight, NO attn_k/v_conv_proj, 3D experts [4, 32, 256])
+    #   blk.5: split-norm layer  (attn_q/k/v_inp_norm.weight, attn_k/v_conv_proj, NO attn_norm, 3D experts [4, 32, 256])
     tensors = [
+        # --- Layer 0 (shared-norm) ---
         ("blk.0.attn_norm.weight",        nrm(256),        0),
-        ("blk.0.attn_res_query.weight",   w((1, 256)),     0),  # non-norm role (Minor #1)
+        ("blk.0.attn_res_query.weight",   w((1, 256)),     0),
         ("blk.0.attn_q.weight",           w((32, 256)),    30),
         ("blk.0.attn_k.weight",           w((32, 256)),    30),
         ("blk.0.attn_v.weight",           w((32, 256)),    30),
         ("blk.0.attn_gate.weight",        w((32, 256)),    30),
         ("blk.0.attn_rel.weight",         w((32, 256)),    30),
         ("blk.0.attn_sink_proj.weight",   w((16, 256)),    30),
-        ("blk.0.attn_k_conv_proj.weight", w((16, 256)),    30),
-        ("blk.0.attn_v_conv_proj.weight", w((16, 256)),    30),
         ("blk.0.attn_output.weight",      w((32, 256)),    30),
         ("blk.0.ffn_res_query.weight",    nrm(256),        0),
         ("blk.0.ffn_norm.weight",         nrm(256),        0),
         ("blk.0.ffn_gate_inp.weight",     w((16, 256)),    30),
-        ("blk.0.ffn_gate_up_exps.weight", w((4, 32, 256)), 30),  # 3D MoE tensor!
-        ("blk.0.ffn_down_exps.weight",    w((4, 32, 256)), 30),  # 3D MoE tensor!
+        ("blk.0.ffn_gate_up_exps.weight", w((4, 32, 256)), 30),
+        ("blk.0.ffn_down_exps.weight",    w((4, 32, 256)), 30),
+        # --- Layer 5 (split-norm, matching real Inkling layers 5/11/17/23!) ---
+        ("blk.5.attn_q_inp_norm.weight",  nrm(256),        0),
+        ("blk.5.attn_k_inp_norm.weight",  nrm(256),        0),
+        ("blk.5.attn_v_inp_norm.weight",  nrm(256),        0),
+        ("blk.5.attn_res_query.weight",   w((3, 256)),     0),
+        ("blk.5.attn_q.weight",           w((32, 256)),    30),
+        ("blk.5.attn_k.weight",           w((32, 256)),    30),
+        ("blk.5.attn_v.weight",           w((32, 256)),    30),
+        ("blk.5.attn_gate.weight",        w((32, 256)),    30),
+        ("blk.5.attn_rel.weight",         w((32, 256)),    30),
+        ("blk.5.attn_sink_proj.weight",   w((16, 256)),    30),
+        ("blk.5.attn_k_conv_proj.weight", w((16, 256)),    30),
+        ("blk.5.attn_v_conv_proj.weight", w((16, 256)),    30),
+        ("blk.5.attn_output.weight",      w((32, 256)),    30),
+        ("blk.5.ffn_res_query.weight",    nrm(256),        0),
+        ("blk.5.ffn_norm.weight",         nrm(256),        0),
+        ("blk.5.ffn_gate_inp.weight",     w((16, 256)),    30),
+        ("blk.5.ffn_gate_up_exps.weight", w((4, 32, 256)), 30),
+        ("blk.5.ffn_down_exps.weight",    w((4, 32, 256)), 30),
     ]
     write_synthetic_bf16_gguf(src_gguf, "inkling2", tensors)
 
-    # Write Hessians using exact collector_stem("inkling2", 0, ...) names!
+    # Write distinct Hessians using exact collector_stem("inkling2", layer, slot) names incl. attn_in_k / attn_in_v!
     hess_dir = sub / "hess_inkling"
     hess_dir.mkdir(exist_ok=True)
-    for slot in ("attn_in", "attn_output", "ffn_in", "ffn_down"):
-        stem = collector_stem("inkling2", 0, slot)
-        write_spd_hess_triu(hess_dir / f"{stem}.triu.f32", 256, rng)
-    assert (hess_dir / "blk.0.ffn_gate_up_exps.triu.f32").exists()
-    assert (hess_dir / "blk.0.ffn_down_exps.triu.f32").exists()
+    for li in (0, 5):
+        for slot in ("attn_in", "attn_in_k", "attn_in_v", "attn_output", "ffn_in", "ffn_down"):
+            stem = collector_stem("inkling2", li, slot)
+            write_spd_hess_triu(hess_dir / f"{stem}.triu.f32", 256, rng)
+    assert (hess_dir / "blk.0.attn_in_k.triu.f32").exists()
+    assert (hess_dir / "blk.5.attn_in_v.triu.f32").exists()
+    assert (hess_dir / "blk.5.ffn_gate_up_exps.triu.f32").exists()
+    assert (hess_dir / "blk.5.ffn_down_exps.triu.f32").exists()
 
     recipe_ink = {
+        # Layer 0 (shared-norm)
         "blk.0.attn_q.weight":           "AIT4_U",
         "blk.0.attn_k.weight":           "AIT4_U",
         "blk.0.attn_v.weight":           "AIT4_U",
         "blk.0.attn_gate.weight":        "AIT4_U",
         "blk.0.attn_rel.weight":         "AIT4_U",
         "blk.0.attn_sink_proj.weight":   "AI65NL",
-        "blk.0.attn_k_conv_proj.weight": "AI65NL",
-        "blk.0.attn_v_conv_proj.weight": "AI65NL",
         "blk.0.attn_output.weight":      "AIT4_U",
         "blk.0.ffn_gate_inp.weight":     "Q8_0",
         "blk.0.ffn_gate_up_exps.weight": "AIT4_U",
         "blk.0.ffn_down_exps.weight":    "AIF25_V3",
+        # Layer 5 (split-norm)
+        "blk.5.attn_q.weight":           "AIT4_U",
+        "blk.5.attn_k.weight":           "AIT4_U",
+        "blk.5.attn_v.weight":           "AIT4_U",
+        "blk.5.attn_gate.weight":        "AIT4_U",
+        "blk.5.attn_rel.weight":         "AIT4_U",
+        "blk.5.attn_sink_proj.weight":   "AI65NL",
+        "blk.5.attn_k_conv_proj.weight": "AI65NL",
+        "blk.5.attn_v_conv_proj.weight": "AI65NL",
+        "blk.5.attn_output.weight":      "AIT4_U",
+        "blk.5.ffn_gate_inp.weight":     "Q8_0",
+        "blk.5.ffn_gate_up_exps.weight": "AIT4_U",
+        "blk.5.ffn_down_exps.weight":    "AIF25_V3",
     }
     p_ink = sub / "recipe_ink.json"
     p_ink.write_text(json.dumps(recipe_ink, indent=2) + "\n")
@@ -497,7 +649,7 @@ def check_inkling_3d_experts_e2e(enc_bin: str, lib_ggml: str, run_dir: Path, cpu
         "--lib-ggml", lib_ggml,
     ] + (["--cpu-only"] if cpu_only else [])
 
-    # Negative check: U2 format on 3D expert tensor MUST fail preflight!
+    # Negative check 1: U2 format on 3D expert tensor MUST fail preflight!
     bad_u2 = dict(recipe_ink, **{"blk.0.ffn_down_exps.weight": "AIT3_U2_512"})
     p_bad_u2 = sub / "recipe_bad_u2.json"
     p_bad_u2.write_text(json.dumps(bad_u2))
@@ -507,8 +659,26 @@ def check_inkling_3d_experts_e2e(enc_bin: str, lib_ggml: str, run_dir: Path, cpu
         "u2_on_3d_expert",
     )
 
-    # Positive check: full Inkling encode with collector-named Hessians + --enable-pis
-    out_ink = sub / "out_inkling_1layer.gguf"
+    # Negative check 2 (R2 BLOCKING #1): Missing blk.5.attn_in_k MUST fail preflight (NO silent fallback to blk.5.attn_in!)
+    k5_hess = hess_dir / "blk.5.attn_in_k.triu.f32"
+    k5_bak = hess_dir / "blk.5.attn_in_k.triu.f32.bak"
+    k5_hess.rename(k5_bak)
+    try:
+        assert_fails_with(
+            base_cmd + [
+                "--recipe-json", str(p_ink),
+                "--out-gguf", str(sub / "bad_k_hess.gguf"),
+                "--hess-dir", str(hess_dir),
+                "--preflight-only",
+            ],
+            ["MISSING HESSIAN", "blk.5.attn_k.weight", "blk.5.attn_k_conv_proj.weight"],
+            "inkling_missing_attn_in_k_no_q_fallback",
+        )
+    finally:
+        k5_bak.rename(k5_hess)
+
+    # Positive check: full Inkling 2-layer encode with distinct Q/K/V Hessians + --enable-pis (shared + split norms!)
+    out_ink = sub / "out_inkling_2layer.gguf"
     r = subprocess.run(
         base_cmd + [
             "--recipe-json", str(p_ink),
@@ -521,18 +691,36 @@ def check_inkling_3d_experts_e2e(enc_bin: str, lib_ggml: str, run_dir: Path, cpu
         capture_output=True, text=True,
     )
     if r.returncode != 0:
-        raise RuntimeError(f"Inkling 3D Expert E2E FAILED rc={r.returncode}:\n{r.stdout}\n{r.stderr}")
+        raise RuntimeError(f"Inkling 2-Layer E2E FAILED rc={r.returncode}:\n{r.stdout}\n{r.stderr}")
 
-    # Verify GGUFReader reads 3D expert shapes + AIT metadata + 100% fullH
+    # Verify GGUFReader reads 3D expert shapes + 100% fullH + DISTINCT Q/K/V Hessian paths & SHA256s in .meta.json!
     reader = gguf.GGUFReader(str(out_ink))
     tmap = {t.name: (list(t.shape), int(t.tensor_type)) for t in reader.tensors}
     assert tmap["blk.0.ffn_gate_up_exps.weight"] == ([256, 32, 4], 117)
-    assert tmap["blk.0.ffn_down_exps.weight"] == ([256, 32, 4], 155)
+    assert tmap["blk.5.ffn_down_exps.weight"] == ([256, 32, 4], 155)
     owned = list((sub / "spool_ink").glob(".ai4_v3_enc_run_*"))[0]
+    meta_by_name = {}
     for mp in (owned / "shards").glob("*.meta.json"):
         md = json.loads(mp.read_text())
         assert md["actual_htag"] == "fullH", f"Inkling tensor {md['name']} did not use fullH: {md['actual_htag']}"
-    print("  [PASS] Inkling 2 Mini 3D experts + collector_stem Hessians (100% fullH) + PIS all verified.", flush=True)
+        meta_by_name[md["name"]] = md
+
+    for li in (0, 5):
+        hp_q = Path(meta_by_name[f"blk.{li}.attn_q.weight"]["hess_path_real"]).name
+        hp_k = Path(meta_by_name[f"blk.{li}.attn_k.weight"]["hess_path_real"]).name
+        hp_v = Path(meta_by_name[f"blk.{li}.attn_v.weight"]["hess_path_real"]).name
+        assert hp_q == f"blk.{li}.attn_in.triu.f32", f"Unexpected Q hessian: {hp_q}"
+        assert hp_k == f"blk.{li}.attn_in_k.triu.f32", f"Unexpected K hessian: {hp_k}"
+        assert hp_v == f"blk.{li}.attn_in_v.triu.f32", f"Unexpected V hessian: {hp_v}"
+        shas = {
+            meta_by_name[f"blk.{li}.attn_q.weight"]["hess_sha256"],
+            meta_by_name[f"blk.{li}.attn_k.weight"]["hess_sha256"],
+            meta_by_name[f"blk.{li}.attn_v.weight"]["hess_sha256"],
+        }
+        assert len(shas) == 3, f"Expected 3 distinct Q/K/V Hessian SHA256s on blk.{li}, got {shas}"
+    assert Path(meta_by_name["blk.5.attn_k_conv_proj.weight"]["hess_path_real"]).name == "blk.5.attn_in_k.triu.f32"
+    assert Path(meta_by_name["blk.5.attn_v_conv_proj.weight"]["hess_path_real"]).name == "blk.5.attn_in_v.triu.f32"
+    print("  [PASS] Inkling 2 Mini shared-norm + split-norm + distinct attn_in/k/v Hessians + 3D experts + PIS verified.", flush=True)
 
 
 def check_cli_guards_chunk32k_and_parity(
@@ -643,15 +831,19 @@ def main() -> int:
     marker.write_text("owned by run_v3_parity_and_e2e_gate.py\n")
 
     t0 = time.time()
+    passed = False
     try:
         check_gguf_py_constants()
         check_alloc_and_collector(run_dir)
         check_qwen35_2layer_e2e(args.enc_bin, args.lib_ggml, run_dir, cpu_only=(not args.gpu))
         check_inkling_3d_experts_e2e(args.enc_bin, args.lib_ggml, run_dir, cpu_only=(not args.gpu))
         check_cli_guards_chunk32k_and_parity(args.enc_bin, args.lib_ggml, run_dir, gpu_mode=args.gpu)
+        passed = True
     finally:
-        if marker.is_file():
+        if passed and marker.is_file():
             shutil.rmtree(run_dir)
+        elif not passed:
+            print(f"[M10_GATE_FAIL] Preserving failed gate evidence directory: {run_dir}", file=sys.stderr, flush=True)
     print(f"[M10_GATE_PASS] All checks passed cleanly in {time.time() - t0:.1f}s!", flush=True)
     return 0
 

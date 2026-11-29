@@ -58,8 +58,16 @@ FMT_PREFILL_COST: Dict[str, float] = {
     "Q8_0":         1.12,
 }
 
-# Exact GGUF role names (llama-arch.cpp:834 maps LLM_TENSOR_SSM_BETA_ALPHA_CAT -> "blk.%d.ssm_beta_alpha")
-DEFAULT_ROLE_FLOORS = "ssm_out:3.0,attn_output:3.0,attn_k:4.0,attn_v:4.0,ssm_alpha:4.0,ssm_beta:4.0,ssm_beta_alpha:4.0,ssm_ba:4.0"
+# Exact GGUF role names (llama-arch.cpp:834 maps LLM_TENSOR_SSM_BETA_ALPHA_CAT -> "blk.%d.ssm_beta_alpha").
+# Includes Inkling tiny sensitive projections (attn_k_conv_proj, attn_v_conv_proj, attn_sink_proj, ffn_gate_inp).
+# Note: Qwen3.5 GDN attn_qkv / attn_qkv_gate are intentionally NOT hard-floored at 4.0 because they carry a
+# large share of GDN body bytes under 12 GB L0-class budgets; pass --min-bpw-role to floor them on 24 GB+.
+DEFAULT_ROLE_FLOORS = (
+    "ssm_out:3.0,attn_output:3.0,"
+    "attn_k:4.0,attn_v:4.0,"
+    "attn_k_conv_proj:4.0,attn_v_conv_proj:4.0,attn_sink_proj:4.0,ffn_gate_inp:4.0,"
+    "ssm_alpha:4.0,ssm_beta:4.0,ssm_beta_alpha:4.0,ssm_ba:4.0"
+)
 
 
 def depth_band(layer_idx: int, n_layers: int) -> str:
@@ -386,7 +394,11 @@ def run_self_test() -> int:
         raise AssertionError("Failed to reject NaN fisher score!")
     except ValueError:
         pass
-    tiny_roles = ("attn_k", "attn_v", "ssm_alpha", "ssm_beta", "ssm_beta_alpha")
+    tiny_roles = (
+        "attn_k", "attn_v",
+        "attn_k_conv_proj", "attn_v_conv_proj", "attn_sink_proj", "ffn_gate_inp",
+        "ssm_alpha", "ssm_beta", "ssm_beta_alpha",
+    )
     tiny_items = [
         TensorItem(
             name=f"blk.3.{r}.weight", role=r, layer=3, band="early", n_params=5120 * 1024,

@@ -9,8 +9,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import List, Optional, Tuple
 
-# Roles reading attn_norm / attention input activations (blk.<L>.attn_in)
-ATTN_IN_ROLES = frozenset({
+# Roles reading Q / shared attention input activations (blk.<L>.attn_in)
+ATTN_IN_Q_AND_SHARED_ROLES = frozenset({
     "attn_qkv",
     "attn_qkv_gate",
     "attn_gate",
@@ -19,13 +19,28 @@ ATTN_IN_ROLES = frozenset({
     "ssm_beta_alpha",
     "ssm_ba",
     "attn_q",
-    "attn_k",
-    "attn_v",
     "attn_rel",
     "attn_sink_proj",
+})
+
+# Roles reading K attention input activations:
+#   - On Inkling 2 Mini: inputs[1] (separate k_input_norm on split-norm layers 5/11/17/23 + LOOP_CTRL_K on loops 1-2) -> blk.<L>.attn_in_k ONLY.
+#   - On Qwen/Llama/etc.: shared attn_norm output -> blk.<L>.attn_in.
+ATTN_IN_K_ROLES = frozenset({
+    "attn_k",
     "attn_k_conv_proj",
+})
+
+# Roles reading V attention input activations:
+#   - On Inkling 2 Mini: inputs[2] (separate v_input_norm on split-norm layers 5/11/17/23 + LOOP_CTRL_V on loops 1-2) -> blk.<L>.attn_in_v ONLY.
+#   - On Qwen/Llama/etc.: shared attn_norm output -> blk.<L>.attn_in.
+ATTN_IN_V_ROLES = frozenset({
+    "attn_v",
     "attn_v_conv_proj",
 })
+
+# Union of all attention-input roles (kept for callers inspecting attention-input projections)
+ATTN_IN_ROLES = ATTN_IN_Q_AND_SHARED_ROLES | ATTN_IN_K_ROLES | ATTN_IN_V_ROLES
 
 # Dense FFN input roles (blk.<L>.ffn_in)
 FFN_IN_DENSE_ROLES = frozenset({
@@ -62,6 +77,10 @@ def collector_stem(arch: str, layer_idx: int, slot: str, expert_idx: Optional[in
     a = arch.strip().lower()
     if slot == "attn_in":
         return f"blk.{layer_idx}.attn_in"
+    if slot == "attn_in_k":
+        return f"blk.{layer_idx}.attn_in_k"
+    if slot == "attn_in_v":
+        return f"blk.{layer_idx}.attn_in_v"
     if slot == "attn_output":
         return f"blk.{layer_idx}.attn_output"
     if slot == "ssm_out":
@@ -80,8 +99,18 @@ def collector_stem(arch: str, layer_idx: int, slot: str, expert_idx: Optional[in
     raise ValueError(f"Unknown collector Hessian slot '{slot}' for arch='{arch}'")
 
 
-def candidate_hess_stems(tensor_name: str, expert_idx: Optional[int] = None) -> List[str]:
-    """Ordered list of candidate Hessian stems for a GGUF tensor name (most specific first)."""
+def candidate_hess_stems(
+    tensor_name: str,
+    expert_idx: Optional[int] = None,
+    arch: Optional[str] = None,
+) -> List[str]:
+    """Ordered list of candidate Hessian stems for a GGUF tensor name (most specific first).
+
+    When arch == 'inkling2', K projections (attn_k, attn_k_conv_proj) resolve strictly to
+    blk.<L>.attn_in_k and V projections (attn_v, attn_v_conv_proj) resolve strictly to
+    blk.<L>.attn_in_v (NO silent fallback to Q's blk.<L>.attn_in!).
+    """
+    a = (arch or "").strip().lower()
     stems: List[str] = []
 
     def add(s: str) -> None:
@@ -105,7 +134,15 @@ def candidate_hess_stems(tensor_name: str, expert_idx: Optional[int] = None) -> 
             pfx_l = f"blk.{parts[1]}."
             role = ".".join(parts[2:]).replace(".weight", "")
             add(pfx_l + role)
-            if role in ATTN_IN_ROLES:
+            if role in ATTN_IN_K_ROLES:
+                add(pfx_l + "attn_in_k")
+                if a != "inkling2":
+                    add(pfx_l + "attn_in")
+            elif role in ATTN_IN_V_ROLES:
+                add(pfx_l + "attn_in_v")
+                if a != "inkling2":
+                    add(pfx_l + "attn_in")
+            elif role in ATTN_IN_Q_AND_SHARED_ROLES:
                 add(pfx_l + "attn_in")
             elif role in FFN_IN_MOE_ROLES:
                 add(pfx_l + "ffn_gate_up_exps")
@@ -124,12 +161,13 @@ def resolve_hessian_in_dir(
     tensor_name: str,
     hess_dir: Optional[str],
     expert_idx: Optional[int] = None,
+    arch: Optional[str] = None,
 ) -> Tuple[str, Optional[str]]:
     """Resolve Hessian file in hess_dir for tensor_name. Returns (kind, path_or_None)."""
     if not hess_dir:
         return ("unwt", None)
     hd = Path(hess_dir)
-    stems = candidate_hess_stems(tensor_name, expert_idx=expert_idx)
+    stems = candidate_hess_stems(tensor_name, expert_idx=expert_idx, arch=arch)
     for stem in stems:
         p = hd / (stem + ".triu.f32")
         if p.exists():

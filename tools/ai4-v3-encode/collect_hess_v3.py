@@ -909,8 +909,20 @@ def collect_inkling2_hessians(args, halves: Dict[str, Dict[str, List[Tuple[np.nd
             ]
 
         if ip in attn_in_layers:
-            x_in = rms_norm(inputs[0], layer.attn.attn_norm) if layer.attn.shared_norm else rms_norm(inputs[0], layer.attn.q_input_norm)
-            add_gram(collector_stem("inkling2", ip, "attn_in"), key, x_in, mask_t)
+            if layer.attn.shared_norm and msgs is not None:
+                x0_in = rms_norm(inputs[0], layer.attn.attn_norm)
+                x1_in = rms_norm(inputs[1], layer.attn.attn_norm)
+                x2_in = rms_norm(inputs[2], layer.attn.attn_norm)
+            elif layer.attn.shared_norm:
+                x0_in = rms_norm(inputs[0], layer.attn.attn_norm)
+                x1_in = x2_in = x0_in
+            else:
+                x0_in = rms_norm(inputs[0], layer.attn.q_input_norm)
+                x1_in = rms_norm(inputs[1], layer.attn.k_input_norm)
+                x2_in = rms_norm(inputs[2], layer.attn.v_input_norm)
+            add_gram(collector_stem("inkling2", ip, "attn_in"), key, x0_in, mask_t)
+            add_gram(collector_stem("inkling2", ip, "attn_in_k"), key, x1_in, mask_t)
+            add_gram(collector_stem("inkling2", ip, "attn_in_v"), key, x2_in, mask_t)
 
         # Note: InklingAttentionBlock.forward_attn already tiles queries in q_blk=256 blocks
         # (O(T * q_blk) peak attention VRAM, fitting 16K-32K cleanly in <10 GB!)

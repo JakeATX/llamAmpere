@@ -210,6 +210,7 @@ PIS_ARCH_CONSUMERS: Dict[str, Dict[str, Tuple[str, ...]]] = {
         ),
     },
     "inkling2": {
+        # Shared-norm Inkling layers (all layers except split-norm 5/11/17/23)
         "attn_norm.weight": (
             "attn_qkv.weight",
             "attn_q.weight",
@@ -218,7 +219,20 @@ PIS_ARCH_CONSUMERS: Dict[str, Dict[str, Tuple[str, ...]]] = {
             "attn_rel.weight",
             "attn_sink_proj.weight",
             "attn_gate.weight",
+        ),
+        # Split-norm Inkling layers (5/11/17/23 — attn_norm absent; mutually exclusive per layer)
+        "attn_q_inp_norm.weight": (
+            "attn_q.weight",
+            "attn_rel.weight",
+            "attn_sink_proj.weight",
+            "attn_gate.weight",
+        ),
+        "attn_k_inp_norm.weight": (
+            "attn_k.weight",
             "attn_k_conv_proj.weight",
+        ),
+        "attn_v_inp_norm.weight": (
+            "attn_v.weight",
             "attn_v_conv_proj.weight",
         ),
         "ffn_norm.weight": (
@@ -270,10 +284,12 @@ PIS_NON_NORM_ROLES: Set[str] = {
 }
 
 OWNED_MARKER_NAME = ".ai4_v3_enc_owned.marker"
+_NUM_RE = r"(?:[0-9.eE+-]+|inf|-inf|nan|INF|-INF|NAN)"
 CLI_SUMMARY_RE = re.compile(
-    r"\[ai4-v3-encode\]\s+\S+\s+\d+x\d+\s+\((\S+)\s+d=([0-9.eE+-]+)\s+m=(\S+)\).*?"
-    r"SQNR=([0-9.eE+-]+)\s+dB\s*\|\s*rel_rmse=([0-9.eE+-]+)\s*\|\s*min_cos=([0-9.eE+-]+)"
+    rf"\[ai4-v3-encode\]\s+\S+\s+\d+x\d+\s+\((\S+)\s+d=({_NUM_RE})\s+m=(\S+)\).*?"
+    rf"SQNR=({_NUM_RE})\s+dB\s*\|\s*rel_rmse=({_NUM_RE})\s*\|\s*min_cos=({_NUM_RE})"
 )
+LEGACY_WHOLE_TENSOR_AIT_TYPES: Set[int] = {110, 111, 112, 113}
 
 
 def bf16_u16_to_f32(arr_u16: np.ndarray) -> np.ndarray:
@@ -292,13 +308,10 @@ def pack_gguf_kv_u32(key: str, val: int) -> bytes:
     return struct.pack("<Q", len(kb)) + kb + struct.pack("<II", 4, int(val) & 0xFFFFFFFF)
 
 
-def compute_group_pis(weights_list: List[np.ndarray], h_i_diag: Optional[np.ndarray], K: int) -> np.ndarray:
+def compute_group_pis_from_col_sq(col_sq: np.ndarray, h_i_diag: Optional[np.ndarray], K: int) -> np.ndarray:
     """Pre-Hadamard Fisher diagonal channel balancing normalized per Hadamard block (prod = 1)."""
     rb = 256 if (K % 256 == 0) else 128
-    A = np.zeros(K, dtype=np.float64)
-    for w in weights_list:
-        w2d = w.reshape(-1, K).astype(np.float64, copy=False)
-        A += np.sum(w2d * w2d, axis=0)
+    A = np.asarray(col_sq, dtype=np.float64)
     if h_i_diag is not None:
         h_i = np.maximum(h_i_diag.astype(np.float64), 0.0)
         eps = max(1e-12, 1e-6 * float(np.mean(h_i)))
@@ -311,6 +324,60 @@ def compute_group_pis(weights_list: List[np.ndarray], h_i_diag: Optional[np.ndar
         gmean = float(np.exp(np.mean(np.log(blk))))
         pis[b : b + rb] = np.clip(blk / gmean, 0.1, 10.0)
     return pis.astype(np.float32)
+
+
+def compute_group_pis(weights_list: List[np.ndarray], h_i_diag: Optional[np.ndarray], K: int) -> np.ndarray:
+    """Pre-Hadamard Fisher diagonal channel balancing normalized per Hadamard block (prod = 1)."""
+    A = np.zeros(K, dtype=np.float64)
+    for w in weights_list:
+        w2d = w.reshape(-1, K)
+        for r0 in range(0, w2d.shape[0], 4096):
+            blk = w2d[r0 : r0 + 4096].astype(np.float64, copy=False)
+            A += np.sum(blk * blk, axis=0)
+    return compute_group_pis_from_col_sq(A, h_i_diag, K)
+
+
+def accumulate_col_sq_from_gguf(
+    hdr: dict,
+    name: str,
+    dims: List[int],
+    ttype: int,
+    off: int,
+    A: np.ndarray,
+    chunk_rows: int = 4096,
+) -> None:
+    """Stream a GGUF tensor in bounded row chunks to accumulate per-column sum-of-squares (<100 MB RAM)."""
+    K = int(dims[0])
+    M_total = 1
+    for d in dims[1:]:
+        M_total *= int(d)
+    if ttype == 30:
+        elem_dtype = np.uint16
+    elif ttype == 1:
+        elem_dtype = np.float16
+    elif ttype == 0:
+        elem_dtype = np.float32
+    else:
+        raise ValueError(f"Unsupported source tensor dtype {ttype} for {name} (expected BF16/F16/F32)")
+
+    with open(hdr["path"], "rb") as f:
+        f.seek(hdr["data_start"] + off)
+        rem = M_total
+        while rem > 0:
+            rows = min(chunk_rows, rem)
+            raw = np.fromfile(f, dtype=elem_dtype, count=rows * K)
+            if raw.size != rows * K:
+                raise EOFError(f"Unexpected EOF streaming {name}: read {raw.size} != {rows * K}")
+            raw2d = raw.reshape(rows, K)
+            if ttype == 30:
+                f32 = bf16_u16_to_f32(raw2d)
+            elif ttype == 1:
+                f32 = raw2d.astype(np.float32)
+            else:
+                f32 = raw2d
+            blk64 = f32.astype(np.float64, copy=False)
+            A += np.sum(blk64 * blk64, axis=0)
+            rem -= rows
 
 
 def read_gguf_header(path: str) -> dict:
@@ -488,8 +555,61 @@ def resolve_hessian_for_tensor(
     name: str,
     hess_dir: Optional[str],
     expert_idx: Optional[int] = None,
+    arch: Optional[str] = None,
 ) -> Tuple[str, Optional[str]]:
-    return resolve_hessian_in_dir(name, hess_dir, expert_idx=expert_idx)
+    return resolve_hessian_in_dir(name, hess_dir, expert_idx=expert_idx, arch=arch)
+
+
+def build_encoder_env(lib_ggml: str) -> Tuple[Dict[str, str], str]:
+    """Build subprocess env so ai4-v3-encode resolves libggml-base from the exact --lib-ggml directory."""
+    lib_ggml_real = os.path.realpath(lib_ggml)
+    if not os.path.isfile(lib_ggml_real):
+        raise FileNotFoundError(f"libggml-base shared library not found: {lib_ggml} (realpath={lib_ggml_real})")
+    dirs: List[str] = []
+    for d in (str(Path(lib_ggml).resolve().parent), str(Path(lib_ggml_real).parent)):
+        if d not in dirs:
+            dirs.append(d)
+    env = os.environ.copy()
+    existing = env.get("LD_LIBRARY_PATH", "")
+    env["LD_LIBRARY_PATH"] = ":".join(dirs + ([existing] if existing else []))
+    return env, lib_ggml_real
+
+
+def verify_encoder_loads_libggml(enc_bin: str, lib_ggml_real: str, env: Dict[str, str]) -> None:
+    """Confirm via ldd that enc_bin actually resolves libggml-base to lib_ggml_real (prevents stale/mismatched .so)."""
+    proc = subprocess.run(["ldd", enc_bin], capture_output=True, text=True, env=env)
+    if proc.returncode != 0:
+        raise RuntimeError(f"ldd failed on --enc-bin ({enc_bin}):\n{proc.stdout}\n{proc.stderr}")
+    matched_paths: List[str] = []
+    for line in proc.stdout.splitlines():
+        s = line.strip()
+        if "libggml-base.so" not in s:
+            continue
+        if "=> not found" in s:
+            raise RuntimeError(f"LIBGGML MISMATCH: {enc_bin} cannot resolve libggml-base.so ({s})")
+        if "=>" in s:
+            rhs = s.split("=>", 1)[1].strip()
+            p = rhs.split("(", 1)[0].strip()
+            if p:
+                matched_paths.append(p)
+        else:
+            p = s.split("(", 1)[0].strip()
+            if p:
+                matched_paths.append(p)
+    if not matched_paths:
+        # Static link or unexpected ldd layout: fail loudly rather than assuming match
+        raise RuntimeError(
+            f"LIBGGML MISMATCH: ldd on {enc_bin} did not report any libggml-base.so dependency; "
+            f"cannot verify parity with --lib-ggml ({lib_ggml_real})."
+        )
+    for mp in matched_paths:
+        mp_real = os.path.realpath(mp)
+        if mp_real != lib_ggml_real:
+            raise RuntimeError(
+                f"LIBGGML MISMATCH: --enc-bin ({enc_bin}) resolves libggml-base to '{mp_real}', "
+                f"which does NOT match --lib-ggml ('{lib_ggml_real}'). Ensure matching SONAME symlink "
+                f"(e.g. libggml-base.so.1) exists in the same directory as --lib-ggml."
+            )
 
 
 def effective_verify_min_cos(
@@ -505,14 +625,18 @@ def effective_verify_min_cos(
 
 
 def parse_cli_encode_summary(stdout_text: str) -> dict:
-    """Parse [ai4-v3-encode] summary line for actual htag, used_damp, sqnr_db, rel_rmse, min_cos."""
+    """Parse [ai4-v3-encode] summary line strictly; raise RuntimeError on unparseable output."""
     m = None
     for line in stdout_text.splitlines():
         mm = CLI_SUMMARY_RE.search(line)
         if mm:
             m = mm
     if not m:
-        return {}
+        raise RuntimeError(
+            "Failed to parse [ai4-v3-encode] summary line from CLI stdout "
+            "(refusing to silently assume unweighted fallback):\n"
+            + stdout_text[:1000]
+        )
     return {
         "actual_htag": m.group(1),
         "used_damp": float(m.group(2)),
@@ -542,7 +666,6 @@ def validate_and_build_pis(
     all_known_consumers: Set[str] = set()
     for sfx_list in arch_groups.values():
         for s in sfx_list:
-            assert s not in all_known_consumers, f"Duplicate consumer {s} in PIS_ARCH_CONSUMERS[{arch}]"
             all_known_consumers.add(s)
 
     src_by_name = {t[0]: t for t in src_hdr["tensors"]}
@@ -608,11 +731,12 @@ def validate_and_build_pis(
                         f"REFUSING --enable-pis on {norm_name}: consumer {pn} has K={pK} != norm_K={norm_K}"
                     )
 
-            w_list = [
-                load_gguf_tensor_f32(src_hdr, pn, src_by_name[pn][1], src_by_name[pn][2], src_by_name[pn][3])
-                for pn in present_consumers
-            ]
-            pis = compute_group_pis(w_list, None, norm_K)
+            col_sq = np.zeros(norm_K, dtype=np.float64)
+            for pn in present_consumers:
+                accumulate_col_sq_from_gguf(
+                    src_hdr, pn, src_by_name[pn][1], src_by_name[pn][2], src_by_name[pn][3], col_sq
+                )
+            pis = compute_group_pis_from_col_sq(col_sq, None, norm_K)
             for pn in present_consumers:
                 pis_by_tensor[pn] = pis
                 tensor_to_norm[pn] = norm_name
@@ -636,12 +760,16 @@ def preflight_validate_recipe(
     recipe: Dict[str, str],
     lib: ctypes.CDLL,
     enc_bin: str,
+    lib_ggml_real: str,
+    env: Dict[str, str],
     hess_dir: Optional[str],
     require_hess: bool,
+    require_full_hess: bool = False,
 ) -> Tuple[Dict[str, str], Dict[str, Tuple[str, Optional[str]]], int]:
     """Validate ENTIRE recipe before encoding tensor #1. Returns (resolved_fmts, hess_map, proj_bytes)."""
     if not os.path.isfile(enc_bin) or not os.access(enc_bin, os.X_OK):
         raise FileNotFoundError(f"Encoder binary missing or not executable: {enc_bin}")
+    verify_encoder_loads_libggml(enc_bin, lib_ggml_real, env)
     if not recipe:
         raise ValueError("PREFLIGHT VALIDATION FAILED: recipe JSON is empty")
 
@@ -649,6 +777,7 @@ def preflight_validate_recipe(
     if align < 32 or (align & (align - 1)) != 0:
         raise ValueError(f"PREFLIGHT VALIDATION FAILED: invalid GGUF alignment {align} (expected power of 2 >= 32)")
 
+    arch = (src_hdr.get("arch") or "").strip().lower()
     src_by_name = {t[0]: t for t in src_hdr["tensors"]}
     errors: List[str] = []
     resolved_fmts: Dict[str, str] = {}
@@ -721,11 +850,17 @@ def preflight_validate_recipe(
                 errors.append(f"libggml-base.so returned row_size=0 for {name} format={fmt} (type={dst_tt}, K={K})")
                 continue
 
-        h_kind, h_path = resolve_hessian_for_tensor(name, hess_dir)
+        h_kind, h_path = resolve_hessian_for_tensor(name, hess_dir, arch=arch)
         if require_hess and h_kind == "unwt":
             errors.append(
-                f"MISSING HESSIAN for {name} in '{hess_dir}' "
+                f"MISSING HESSIAN for {name} (arch='{arch}') in '{hess_dir}' "
                 "(--hess-dir requires 100% Hessian coverage by default; pass --allow-unweighted to opt out)"
+            )
+            continue
+        if require_full_hess and h_kind not in ("hess_triu", "hess_f64"):
+            errors.append(
+                f"MISSING FULL HESSIAN for {name} (arch='{arch}'): resolved '{h_kind}' ({h_path}) "
+                "under --require-full-hess"
             )
             continue
 
@@ -751,7 +886,7 @@ def preflight_validate_recipe(
     proj_bytes = cur_off + src_hdr["data_start"]
 
     print(
-        f"[encode_v3_driver] PREFLIGHT PASS: {len(resolved_fmts)} recipe tensors | "
+        f"[encode_v3_driver] PREFLIGHT PASS: {len(resolved_fmts)} recipe tensors (arch='{arch}') | "
         f"projected={proj_bytes / 1e9:.4f} GB | fmts={dict(sorted(fmt_counts.items()))} | "
         f"hess={dict(sorted(hess_counts.items()))}",
         flush=True,
@@ -760,6 +895,12 @@ def preflight_validate_recipe(
         print(
             f"[encode_v3_driver] WARN: {hess_counts['unwt']} recipe tensor(s) had NO Hessian in {hess_dir} "
             "and will encode unweighted (--allow-unweighted enabled).",
+            flush=True,
+        )
+    if hess_dir and hess_counts.get("diag_f64", 0) > 0 and (hess_counts.get("hess_triu", 0) + hess_counts.get("hess_f64", 0)) > 0:
+        print(
+            f"[encode_v3_driver] WARN: {hess_counts['diag_f64']} recipe tensor(s) resolved to diagonal-only (.diag.f64) "
+            "while other tensors use full Hessians; pass --require-full-hess to forbid diagonal fallback.",
             flush=True,
         )
     return resolved_fmts, hess_map, proj_bytes
@@ -798,6 +939,9 @@ def _verify_slab_batch(
     norm_pair: Optional[Tuple[np.ndarray, np.ndarray]],
 ) -> List[Tuple[float, float, float]]:
     """Decode and verify EVERY slab in [g_start, g_end) with per-row cosine checks."""
+    assert tt not in LEGACY_WHOLE_TENSOR_AIT_TYPES, (
+        f"Legacy whole-tensor 32-row AIT type {tt} on {name} cannot be decoded slab-by-slab via ggml_ai4_dequantize_slab"
+    )
     out = np.empty((16, K), dtype=np.float32)
     out_ptr = out.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
     results: List[Tuple[float, float, float]] = []
@@ -1015,6 +1159,26 @@ def verify_assembled_gguf_cpu(
         )
 
 
+def open_output_lock(out_path: Path) -> Tuple[Path, object]:
+    """Acquire an exclusive non-blocking flock on <out-gguf>.encode.lock so concurrent runs with
+    different --work-dir values can never corrupt the same --out-gguf or --out-gguf.tmp."""
+    out_lock_path = Path(str(out_path) + ".encode.lock")
+    lock_f = open(out_lock_path, "a+")
+    try:
+        fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        lock_f.close()
+        raise RuntimeError(
+            f"OUTPUT PATH LOCKED: another encode_v3_driver process is already writing {out_path} "
+            f"(lockfile={out_lock_path})"
+        )
+    lock_f.seek(0)
+    lock_f.truncate()
+    lock_f.write(f"pid={os.getpid()}\nout_gguf={os.path.realpath(str(out_path))}\n")
+    lock_f.flush()
+    return out_lock_path, lock_f
+
+
 def open_owned_work_dir(work_parent: Path, out_path: Path) -> Tuple[Path, object]:
     """Create/open a marker-owned, flock-locked run subdir inside work_parent.
 
@@ -1032,7 +1196,7 @@ def open_owned_work_dir(work_parent: Path, out_path: Path) -> Tuple[Path, object
             "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         }, indent=2) + "\n")
     lock_path = owned_dir / ".lock"
-    lock_f = open(lock_path, "w")
+    lock_f = open(lock_path, "a+")
     try:
         fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
@@ -1041,17 +1205,30 @@ def open_owned_work_dir(work_parent: Path, out_path: Path) -> Tuple[Path, object
             f"WORK DIRECTORY LOCKED: another encode_v3_driver process is already using {owned_dir} "
             "(refusing concurrent shared work-dir access)"
         )
+    lock_f.seek(0)
+    lock_f.truncate()
     lock_f.write(f"pid={os.getpid()}\n")
     lock_f.flush()
     return owned_dir, lock_f
 
 
-def safe_remove_owned_work_dir(owned_dir: Path) -> None:
-    """Only delete owned_dir after verifying the driver ownership marker exists."""
+def safe_remove_owned_work_dir_while_locked(owned_dir: Path) -> None:
+    """Remove marker-owned subdir contents + directory while caller still holds its flock."""
     marker = owned_dir / OWNED_MARKER_NAME
     if not marker.is_file():
         raise RuntimeError(f"REFUSING to delete {owned_dir}: missing ownership marker {OWNED_MARKER_NAME}")
-    shutil.rmtree(owned_dir)
+    for child in list(owned_dir.iterdir()):
+        if child.name == ".lock":
+            continue
+        if child.is_dir() and not child.is_symlink():
+            shutil.rmtree(child)
+        else:
+            child.unlink(missing_ok=True)
+    (owned_dir / ".lock").unlink(missing_ok=True)
+    try:
+        owned_dir.rmdir()
+    except OSError:
+        pass
 
 
 def main() -> int:
@@ -1066,6 +1243,7 @@ def main() -> int:
     ap.add_argument("--clean-work", action="store_true", help="Remove only the marker-owned run subdir after verified GGUF is moved into place")
     ap.add_argument("--hess-dir", default=None, help="Directory containing full (.triu.f32 / .f64.bin) or diagonal (.diag.f64) Hessians")
     ap.add_argument("--require-hess", action="store_true", help="Require Hessian for every recipe tensor (default ON whenever --hess-dir is given)")
+    ap.add_argument("--require-full-hess", action="store_true", help="Require full Hessian (.triu.f32 / .f64.bin) for every recipe tensor (forbid .diag.f64 fallback)")
     ap.add_argument("--allow-unweighted", action="store_true", help="Allow tensors with no matching Hessian in --hess-dir to encode unweighted")
     ap.add_argument("--allow-hess-fallback", action="store_true", help="Allow CLI adaptive damping to fall back from Hessian to unweighted (default: FAIL)")
     ap.add_argument("--ldlq-mode", default="auto", choices=["auto", "blk128", "mm", "sub16", "sub32"], help="Intra-128 Hessian-LDLQ mode (default: auto)")
@@ -1100,17 +1278,19 @@ def main() -> int:
         )
 
     # Default --require-hess ON whenever --hess-dir is provided (unless --allow-unweighted is explicitly passed)
-    effective_require_hess = bool(args.require_hess or (args.hess_dir is not None and not args.allow_unweighted))
-    if args.require_hess and args.allow_unweighted:
-        raise ValueError("Conflicting flags: cannot combine --require-hess with --allow-unweighted")
+    effective_require_hess = bool(args.require_hess or args.require_full_hess or (args.hess_dir is not None and not args.allow_unweighted))
+    if (args.require_hess or args.require_full_hess) and args.allow_unweighted:
+        raise ValueError("Conflicting flags: cannot combine --require-hess/--require-full-hess with --allow-unweighted")
 
+    env, lib_ggml_real = build_encoder_env(args.lib_ggml)
     recipe: Dict[str, str] = json.loads(Path(args.recipe_json).read_text())
     src_hdr = read_gguf_header(args.bf16_gguf)
-    lib = setup_ggml_lib(args.lib_ggml)
+    lib = setup_ggml_lib(lib_ggml_real)
 
-    # 1. Upfront recipe preflight validation (BEFORE encoding tensor #1)
+    # 1. Upfront recipe + enc-bin/libggml parity preflight validation (BEFORE encoding tensor #1)
     resolved_fmts, hess_map, _ = preflight_validate_recipe(
-        src_hdr, recipe, lib, args.enc_bin, args.hess_dir, effective_require_hess
+        src_hdr, recipe, lib, args.enc_bin, lib_ggml_real, env,
+        args.hess_dir, effective_require_hess, require_full_hess=bool(args.require_full_hess),
     )
 
     # 2. Optional Pre-Hadamard PIS validation & computation (strict architecture-complete check)
@@ -1130,27 +1310,28 @@ def main() -> int:
         print("[encode_v3_driver] PREFLIGHT_ONLY_PASS", flush=True)
         return 0
 
-    # Source model + encoder binary identity for bulletproof resume fingerprinting
-    st_src = os.stat(src_path_real)
+    # Encoder binary + libggml-base.so SHA256 identities for bulletproof resume fingerprinting
     enc_bin_real = os.path.realpath(args.enc_bin)
     enc_bin_sha = sha256_file(Path(enc_bin_real))
+    lib_ggml_sha = sha256_file(Path(lib_ggml_real))
+    chunk_rows = max(16, (int(args.max_chunk_rows) // 16) * 16)
+    hess_sha_cache: Dict[str, str] = {}
 
-    owned_dir, lock_f = open_owned_work_dir(work_parent, out_path)
-    shards_dir = owned_dir / "shards"
-    scratch_dir = owned_dir / "_scratch"
-    shards_dir.mkdir(parents=True, exist_ok=True)
-    scratch_dir.mkdir(parents=True, exist_ok=True)
-
-    env = os.environ.copy()
-    lib_dir = str(Path(args.lib_ggml).resolve().parent)
-    env["LD_LIBRARY_PATH"] = lib_dir + (":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
-
-    encoded_shards: Dict[str, Tuple[int, Path, int]] = {}
-    hess_used_by_tensor: Dict[str, bool] = {}
-    n_resumed = 0
-    n_encoded = 0
-
+    # Acquire output lock FIRST, then owned work-dir lock (prevents concurrent corruption across different --work-dir)
+    out_lock_path, out_lock_f = open_output_lock(out_path)
+    lock_f = None
     try:
+        owned_dir, lock_f = open_owned_work_dir(work_parent, out_path)
+        shards_dir = owned_dir / "shards"
+        scratch_dir = owned_dir / "_scratch"
+        shards_dir.mkdir(parents=True, exist_ok=True)
+        scratch_dir.mkdir(parents=True, exist_ok=True)
+
+        encoded_shards: Dict[str, Tuple[int, Path, int]] = {}
+        hess_used_by_tensor: Dict[str, bool] = {}
+        n_resumed = 0
+        n_encoded = 0
+
         try:
             for name, dims, tt, off in src_hdr["tensors"]:
                 if name not in resolved_fmts:
@@ -1166,10 +1347,13 @@ def main() -> int:
 
                 h_kind, h_path = hess_map[name]
                 has_hess = (h_kind != "unwt")
-                h_stat = ""
-                if h_path:
-                    st_h = os.stat(h_path)
-                    h_stat = f"{os.path.realpath(h_path)}:{st_h.st_size}:{st_h.st_mtime_ns}"
+                h_real = os.path.realpath(h_path) if h_path else ""
+                if h_real:
+                    if h_real not in hess_sha_cache:
+                        hess_sha_cache[h_real] = sha256_file(Path(h_real))
+                    h_sha256 = hess_sha_cache[h_real]
+                else:
+                    h_sha256 = ""
                 pis_sha = hashlib.sha256(pis_by_tensor[name].tobytes()).hexdigest()[:16] if name in pis_by_tensor else "none"
 
                 # Decoupled CLI min_cos: low guard for Hessian-weighted runs so damping ladder NEVER drops Hessian!
@@ -1185,21 +1369,18 @@ def main() -> int:
                 shard_meta = shards_dir / f"{safe_name}.meta.json"
 
                 expected_fp = {
+                    "driver_fp_version": 2,
                     "name": name,
                     "fmt": fmt,
                     "ttype": dst_tt,
                     "dims": dims,
                     "nbytes": exp_nb,
-                    "src_path_real": src_path_real,
-                    "src_size": st_src.st_size,
-                    "src_mtime_ns": st_src.st_mtime_ns,
                     "src_ttype": tt,
-                    "src_offset": off,
                     "src_tensor_sha256": src_tensor_sha,
-                    "enc_bin_real": enc_bin_real,
                     "enc_bin_sha256": enc_bin_sha,
+                    "lib_ggml_sha256": lib_ggml_sha,
                     "hess_kind": h_kind,
-                    "hess_stat": h_stat,
+                    "hess_sha256": h_sha256,
                     "pis_sha": pis_sha,
                     "ldlq_mode": args.ldlq_mode if has_hess else "unwt",
                     "mm_iters": args.mm_iters if has_hess else 0,
@@ -1207,10 +1388,12 @@ def main() -> int:
                     "damp": args.damp if has_hess else 0.0,
                     "cos_guard": args.cos_guard if has_hess else 0.0,
                     "cli_min_cos": cli_min_cos,
+                    "max_chunk_rows": chunk_rows,
+                    "cpu_only": bool(args.cpu_only),
                     "allow_hess_fallback": bool(args.allow_hess_fallback),
                 }
 
-                # Resume check: verify complete source/encoder/config fingerprint + exact byte size + SHA256
+                # Resume check: verify complete content/encoder/libggml/hess/config fingerprint + byte size + shard SHA256
                 resumed = False
                 resumed_htag = "unwt"
                 if shard_bin.exists() and shard_meta.exists():
@@ -1265,7 +1448,6 @@ def main() -> int:
                 else:
                     base_extra += ["--refine-passes", str(args.refine_passes)]
 
-                chunk_rows = max(16, (int(args.max_chunk_rows) // 16) * 16)
                 n_chunks = (M_total + chunk_rows - 1) // chunk_rows
                 shard_tmp = shards_dir / f"{safe_name}.bin.tmp"
                 h_sha = hashlib.sha256()
@@ -1296,8 +1478,8 @@ def main() -> int:
                                 f"ai4-v3-encode failed on {name} ({fmt}, chunk row0={row0} m={m_cur}/{M_total} K={K}) rc={proc.returncode}"
                             )
                         parsed = parse_cli_encode_summary(proc.stdout)
-                        actual_htag = parsed.get("actual_htag", "unwt")
-                        used_damp = float(parsed.get("used_damp", 0.0))
+                        actual_htag = parsed["actual_htag"]
+                        used_damp = float(parsed["used_damp"])
                         if has_hess and actual_htag == "unwt" and not args.allow_hess_fallback:
                             raise RuntimeError(
                                 f"HESSIAN DROPPED on {name} ({fmt}, chunk row0={row0}): supplied {h_kind} "
@@ -1319,6 +1501,7 @@ def main() -> int:
 
                 final_htag = "unwt" if any(h == "unwt" for h in chunk_htags) else (chunk_htags[-1] if chunk_htags else "unwt")
                 meta_out = dict(expected_fp)
+                meta_out["hess_path_real"] = h_real
                 meta_out["sha256"] = h_sha.hexdigest()
                 meta_out["actual_htag"] = final_htag
                 meta_out["used_damp_max"] = max(chunk_damps) if chunk_damps else 0.0
@@ -1425,14 +1608,21 @@ def main() -> int:
             verify_workers=args.verify_workers,
         )
         os.replace(tmp_out, out_path)
-    finally:
-        try:
-            fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
-        finally:
-            lock_f.close()
 
-    if args.clean_work:
-        safe_remove_owned_work_dir(owned_dir)
+        # Clean owned work subdir WHILE STILL HOLDING BOTH locks!
+        if args.clean_work:
+            safe_remove_owned_work_dir_while_locked(owned_dir)
+    finally:
+        if lock_f is not None:
+            try:
+                fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
+            finally:
+                lock_f.close()
+        out_lock_path.unlink(missing_ok=True)
+        try:
+            fcntl.flock(out_lock_f.fileno(), fcntl.LOCK_UN)
+        finally:
+            out_lock_f.close()
 
     print(
         f"[encode_v3_driver] SUCCESS: wrote verified GGUF -> {out_path} ({out_path.stat().st_size / 1e9:.3f} GB) "
