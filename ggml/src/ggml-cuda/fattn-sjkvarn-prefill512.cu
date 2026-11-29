@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <cstring>
 
 static constexpr int SJPF512_D = 512;
 
@@ -58,6 +59,12 @@ static sj_pf512_plan sj_pf512_make_plan(const int cc, const ggml_tensor * dst) {
             n_kv <= 0 || n_kv % 256 != 0 || !ggml_is_contiguous(dst)) {
         return p;
     }
+    // [review r1] only what the plain f16 D 512 MMA route accepts: one mask plane, no ALiBi, GQA >= 2
+    float max_bias = 0.0f;
+    memcpy(&max_bias, (const float *) dst->op_params + 1, sizeof(float));
+    if (dst->src[3] == nullptr || dst->src[3]->ne[2] != 1 || max_bias != 0.0f || Q->ne[2]/K->ne[2] < 2) {
+        return p;
+    }
     const int hkv = K->ne[2];
     const int gqa = Q->ne[2]/hkv;
     const size_t kv_per_head  = size_t(n_kv)*SJPF512_D;                 // f16 elements of K per KV head
@@ -65,10 +72,7 @@ static sj_pf512_plan sj_pf512_make_plan(const int cc, const ggml_tensor * dst) {
     const size_t all_heads    = 2*kv_per_head*sizeof(half)*hkv;
     int hpg = hkv;
     if (all_heads > sj_pf512_budget()) {
-        // head groups (complete GQA groups) need a head-uniform mask; at least one KV head per group
-        if (dst->src[3] != nullptr && dst->src[3]->ne[2] != 1) {
-            return p;
-        }
+        // head groups: complete GQA groups (the mask is head-uniform, checked above); at least one KV head per group
         const size_t per_head = 2*kv_per_head*sizeof(half) + out_per_head*sizeof(float);
         hpg = int(std::max<size_t>(1, std::min<size_t>(hkv, sj_pf512_budget()/per_head)));
     }
@@ -82,7 +86,13 @@ static sj_pf512_plan sj_pf512_make_plan(const int cc, const ggml_tensor * dst) {
 
 size_t ggml_cuda_flash_attn_ext_sj_pf512_alloc_size(const int device, const ggml_tensor * dst) {
     const sj_pf512_plan p = sj_pf512_make_plan(ggml_cuda_info().devices[device].cc, dst);
-    return p.ok ? GGML_PAD(ggml_nbytes(dst), 128) + p.scratch_bytes : 0;
+    if (!p.ok) {
+        return 0;
+    }
+    // [review r1] bound every later graph (n_kv' <= n_kv, T' <= T) like the D 256 route: an ungrouped plan there is at most
+    // all heads at this n_kv, a grouped one at most max(budget, one head at this n_kv and T) <= this plan when grouped
+    const size_t all_heads = 2*size_t(ggml_get_op_params_i32(dst, 6))*SJPF512_D*sizeof(half)*dst->src[1]->ne[2];
+    return GGML_PAD(ggml_nbytes(dst), 128) + std::max(p.scratch_bytes, std::min(sj_pf512_budget(), all_heads));
 }
 
 // fattn_sj_kvarn_expand_prefill (fattn-sjkvarn-prefill.cu) at D2 = 256 half2 per row: rows [0, n_out) of each head of

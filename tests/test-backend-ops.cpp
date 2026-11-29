@@ -25518,6 +25518,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(n_q, 32, 4, 6, 640, false, false, GGML_TYPE_TQ6_0, 128, true,
                 GGML_TYPE_F32, 4, 4, 0, 0, 0, 0, 0, 128, 512));
         }
+        // [review r1] attn options (sinks + softcap) on the expanded node and the grouped sink slicing
+        test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(384, 32, 4, 6, 640, false, true, GGML_TYPE_Q8_0, 128, false,
+            GGML_TYPE_F32, 4, 4, 0, 0, 0, 0, 0, 128, 512));
         return test_cases;
     }
 
