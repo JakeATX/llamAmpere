@@ -185,6 +185,8 @@ def main():
                 for rep in range(1, a.reps + 1):
                     reply = ''
                     for cell in ('cold', 'warm_same', 'warm_turn'):
+                        if cell != 'cold' and cell not in cells:
+                            continue
                         m, n = msgs, n_tok
                         if cell == 'warm_turn':
                             m = msgs + [dict(role='assistant', content=reply or 'OK.'), dict(role='user', content=NEXT_TURN)]
@@ -195,7 +197,8 @@ def main():
                         if cell not in cells:
                             continue
                         row.update(cell=cell, fill=fill, rep=rep, prompt_tokens=n)
-                        row['bad'] = check(derive(row), a) if a.selfcheck else []
+                        derive(row)
+                        row['bad'] = check(row, a) if a.selfcheck else []
                         fails += bool(row['bad'])
                         rows.append(row)
                         jl.write(json.dumps(row) + '\n'); jl.flush()
