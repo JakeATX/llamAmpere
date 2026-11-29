@@ -1075,13 +1075,17 @@ static bool server_rtb_ckptgap() {
     return v;
 }
 
+static int64_t server_rtb_ckptgap_min() {
+    static const int64_t lo = (int64_t) rtb::env_num("LLAMA_RTB_CKPTGAP_MIN", 1024, 1, 1 << 30);
+    return lo;
+}
+
 static int64_t server_rtb_ckptgap_step(int64_t n_prompt, int32_t n_ckpt, int32_t min_step) {
-    static const int64_t lo = rtb::env_num("LLAMA_RTB_CKPTGAP_MIN", 1024, 1, 1 << 30);
     if (min_step <= 0) {
         return min_step; // no minimum spacing configured: as before
     }
     const int64_t step = n_prompt / std::max<int32_t>(1, n_ckpt - 3);
-    return std::min<int64_t>(min_step, std::max<int64_t>(lo, step));
+    return std::min<int64_t>(min_step, std::max<int64_t>(server_rtb_ckptgap_min(), step));
 }
 
 static bool server_bookkeep_enabled() {
@@ -3832,6 +3836,10 @@ private:
         // setup slots
         SRV_INF("initializing, n_slots = %d, n_ctx_slot = %d, kv_unified = '%s'\n",
                 params_base.n_parallel, n_ctx_slot(), params_base.kv_unified ? "true" : "false");
+        if (server_rtb_ckptgap()) {
+            SRV_INF("checkpoint gap spread: on (LLAMA_RTB_CKPTGAP, budget = %d, min_step = %d, floor = %" PRId64 ")\n",
+                    params_base.n_ctx_checkpoints, params_base.checkpoint_min_step, server_rtb_ckptgap_min());
+        }
 
         // initialize slots
         for (int i = 0; i < params_base.n_parallel; i++) {
@@ -6946,26 +6954,36 @@ private:
         // evict checkpoints within min-step of a previous checkpoint, unless they were
         // created by the current task
         // only when the list is full, otherwise short prompts keep just the oldest checkpoint
-        int64_t last = -1;
-        const int64_t min_step = server_rtb_ckptgap() && slot.task
-                ? server_rtb_ckptgap_step(slot.task->n_tokens(), params_base.n_ctx_checkpoints, params_base.checkpoint_min_step)
-                : params_base.checkpoint_min_step;
-        for (auto it = slot.prompt.checkpoints.begin();
-                slot.prompt.checkpoints.size() + 1 >= (size_t) params_base.n_ctx_checkpoints &&
-                it != slot.prompt.checkpoints.end(); ) {
-            const auto & cur = *it;
-            if (cur.id_task != id_task && last >= 0 && cur.n_tokens <= last + min_step &&
-                    !(ckpt_branch_on() && cur.branch)) {
-                SLT_TRC(slot, "erasing context checkpoint too close to an earlier one (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
-                        cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
+        if (!server_rtb_ckptgap()) {
+            int64_t last = -1;
+            for (auto it = slot.prompt.checkpoints.begin();
+                    slot.prompt.checkpoints.size() + 1 >= (size_t) params_base.n_ctx_checkpoints &&
+                    it != slot.prompt.checkpoints.end(); ) {
+                const auto & cur = *it;
+                if (cur.id_task != id_task && last >= 0 && cur.n_tokens <= last + params_base.checkpoint_min_step &&
+                        !(ckpt_branch_on() && cur.branch)) {
+                    SLT_TRC(slot, "erasing context checkpoint too close to an earlier one (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
+                            cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
 
-                slot.ckpt_recycle(*it);
-                it = slot.prompt.checkpoints.erase(it);
-                continue;
+                    slot.ckpt_recycle(*it);
+                    it = slot.prompt.checkpoints.erase(it);
+                    continue;
+                }
+
+                last = cur.n_tokens;
+                ++it;
             }
-
-            last = cur.n_tokens;
-            ++it;
+        } else {
+            // supersede any existing checkpoint at n_tokens_new before shortest-gap eviction
+            for (auto it = slot.prompt.checkpoints.begin(); it != slot.prompt.checkpoints.end(); ) {
+                if (it->n_tokens == n_tokens_new) {
+                    SLT_TRC(slot, "superseding context checkpoint at n_tokens = %" PRId64 "\n", it->n_tokens);
+                    slot.ckpt_recycle(*it);
+                    it = slot.prompt.checkpoints.erase(it);
+                } else {
+                    ++it;
+                }
+            }
         }
 
         // BC-65 LLAMA_SERVER_CKPT_EVICT_VALUE=1 (default off; port of 9f62fe068): make room by dropping the checkpoint that
@@ -7006,7 +7024,7 @@ private:
         }
 
         // LLAMA_RTB_CKPTGAP and LLAMA_SERVER_CKPT_BRANCH both set: the CKPTDYN eviction below wins (it keeps the
-        // message-boundary checkpoints); the CKPTGAP spacing (min_step above, ckpt_step at prefill) still applies
+        // message-boundary checkpoints); the CKPTGAP spacing (ckpt_step at prefill) still applies
         if (server_rtb_ckptgap() && ckpt_branch_on()) {
             static std::atomic<bool> logged{false};
             if (!logged.exchange(true)) {
@@ -9813,6 +9831,10 @@ private:
                         }
                     }
 
+                    const int64_t ckpt_step = server_rtb_ckptgap()
+                            ? server_rtb_ckptgap_step(slot.task->n_tokens(), params_base.n_ctx_checkpoints, params_base.checkpoint_min_step)
+                            : params_base.checkpoint_min_step;
+
                     // add prompt tokens for processing in the current batch
                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
                         // warm prefill adds at most one ubatch per iteration, so a request that
@@ -9885,7 +9907,7 @@ private:
                             const auto pos = slot.prompt.n_tokens();
                             const auto & checkpoints = slot.prompt.checkpoints;
 
-                            if (pos == last_user_pos || is_branch(pos) || checkpoints.empty() || pos > checkpoints.back().n_tokens + params_base.checkpoint_min_step) {
+                            if (pos == last_user_pos || is_branch(pos) || checkpoints.empty() || pos > checkpoints.back().n_tokens + ckpt_step) {
                                 break;
                             }
                         }
@@ -9978,9 +10000,6 @@ private:
                     do_checkpoint = do_checkpoint && !has_mtmd;
 
                     bool ckpt_exact = true;
-                    const int64_t ckpt_step = server_rtb_ckptgap()
-                            ? server_rtb_ckptgap_step(slot.task->n_tokens(), params_base.n_ctx_checkpoints, params_base.checkpoint_min_step)
-                            : params_base.checkpoint_min_step;
                     if (sj_align && sj_exact_spot(n_tokens_start)) {
                         // [#240] exact spot (seal state + open rows in the checkpoint)
                     } else if (sj_align) {
