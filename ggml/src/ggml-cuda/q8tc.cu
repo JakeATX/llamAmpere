@@ -33,8 +33,13 @@ static const std::vector<q8tc_sel> & q8tc_m1_sel() {
     static const std::vector<q8tc_sel> v = [] {
         std::vector<q8tc_sel> r;
         const char * e = getenv("GGML_CUDA_Q8TC_M1");
-        for (const char * p = e; p && *p; ) {
-            if (*p == ',') { ++p; continue; }
+        if (!e || !*e) {
+            return r;
+        }
+        for (const char * p = e; *p; ) {
+            while (*p == ',' || *p == ' ' || *p == '\t') { ++p; }
+            if (!*p) { break; }
+            const char * tok = p;
             q8tc_sel s{*p++, 0, 1 << 30};
             if (*p >= '0' && *p <= '9') {
                 char * q = nullptr;
@@ -42,9 +47,17 @@ static const std::vector<q8tc_sel> & q8tc_m1_sel() {
                 p = q;
                 if (*p == '-') { const char * h = p + 1; s.hi = (int) strtol(h, &q, 10); s.hi = q == h ? 1 << 30 : s.hi; p = q; }   // "g5-" = 5..last
             }
-            if (s.kind == 'g' || s.kind == 'o') { r.push_back(s); }
-            while (*p && *p != ',') { ++p; }
+            while (*p == ' ' || *p == '\t') { ++p; }
+            if ((s.kind == 'g' || s.kind == 'o') && s.lo <= s.hi && (*p == '\0' || *p == ',')) {
+                r.push_back(s);
+            } else {
+                GGML_LOG_WARN("q8tc: ignoring bad GGML_CUDA_Q8TC_M1 token near '%s'\n", tok);
+                while (*p && *p != ',') { ++p; }
+            }
             if (*p == ',') { ++p; }
+        }
+        if (r.empty()) {
+            GGML_LOG_WARN("q8tc: GGML_CUDA_Q8TC_M1='%s' parsed 0 valid selectors (expected g/o[lo[-hi]])\n", e);
         }
         return r;
     }();
@@ -52,18 +65,25 @@ static const std::vector<q8tc_sel> & q8tc_m1_sel() {
 }
 
 static int q8tc_tensor_mode(int mode, const ggml_tensor * w, bool group) {
-    if (mode != 2 || w == nullptr || q8tc_m1_sel().empty()) {
+    const auto & sel = q8tc_m1_sel();
+    if (sel.empty() || w == nullptr) {
+        return mode;
+    }
+    if (mode != 2) {
+        static const bool warned = [&] {
+            GGML_LOG_WARN("q8tc: GGML_CUDA_Q8TC_M1 is set but GGML_CUDA_Q8TC=%d (requires 2); ignored\n", mode);
+            return true;
+        }();
+        GGML_UNUSED(warned);
         return mode;
     }
     int il = -1;
-    if (strncmp(w->name, "blk.", 4) == 0) { il = atoi(w->name + 4); }
-    for (const q8tc_sel & s : q8tc_m1_sel()) {
+    if (strncmp(w->name, "blk.", 4) == 0 && w->name[4] >= '0' && w->name[4] <= '9') { il = atoi(w->name + 4); }
+    for (const q8tc_sel & s : sel) {
         if (s.kind == (group ? 'g' : 'o') && il >= s.lo && il <= s.hi) { return 1; }
     }
     return mode;
 }
-
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
 // tuned on a 3090 (300 W) at the NQ shapes: K = 2304 (9 chunks) -> 3 warps, 4 CTAs/SM; K = 3072 (12 chunks) -> 6 warps, 2 CTAs/SM
 // GGML_CUDA_Q8TC_IA=1 (Q8TC-HLF): mode 2 sums its hi / lo and k-step mmas in independent accumulators (no dependent
@@ -103,7 +123,8 @@ static void q8tc_launch(const q8a16_args & a, int T, int nb, cudaStream_t st) {
 }
 
 int ggml_cuda_q8tc_prep(ggml_backend_cuda_context & ctx, q8a16_args & a, int T, int nb, const ggml_tensor * w, bool group) {
-    const int mode = q8tc_tensor_mode(ggml_cuda_q8tc_mode(), w, group);
+    const int base_mode = ggml_cuda_q8tc_mode();
+    const int mode = q8tc_tensor_mode(base_mode, w, group);
     if (mode != 2 && ggml_cuda_q8tc_ia()) {
         static std::atomic<bool> warned_ia{false};
         if (!warned_ia.exchange(true, std::memory_order_relaxed)) {
@@ -120,6 +141,14 @@ int ggml_cuda_q8tc_prep(ggml_backend_cuda_context & ctx, q8a16_args & a, int T, 
                 a.nrows[k] < 1 || a.nrows[k] > Q8TC_MAX_ROWS) {
             return 0;
         }
+    }
+    if (base_mode == 2 && mode == 1) {
+        static const bool logged = [&] {
+            GGML_LOG_INFO("q8tc: GGML_CUDA_Q8TC_M1 ENGAGED (first switched launch: %s, group=%d, T=%d, n=%d)\n",
+                    w ? w->name : "?", (int) group, T, a.n);
+            return true;
+        }();
+        GGML_UNUSED(logged);
     }
     uint32_t blk = 0;
     for (int k = 0; k < a.n; ++k) {
