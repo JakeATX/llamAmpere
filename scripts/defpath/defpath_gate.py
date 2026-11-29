@@ -7,7 +7,11 @@ Arms, same binary, same card, same protocol (chat template, temp 1, >= 5,120-tok
   best    = the table's best row: --preset <name> + args + env
 Order ABBA per seed (odd seeds default first, even seeds best first), one server boot per cell (inkbench.py speed mode).
 FAIL when, over the paired seeds, the default's mean decode or prefill is more than --tol percent below best, when a
-default cell fails or is short, or (--strict-engage) when the default's engaged-path report lists a differing lever.
+cell of either arm fails or is short, or (--strict-engage) when an arm's engaged-path report lists a differing lever.
+INVALID-SUSPECT (exit 6, no PASS/FAIL) when a bench row carries an INVALID guard (copy / copy16 / selfrep / accept / tok per
+round, inkbench ROWGUARD) or has no ROWGUARD line, when an arm's per-seed decode spread is above 25% of its mean, or when a
+decode mean is outside [--dec-min, --dec-max] tok/s (default 5..200: CPU fallback / copying). --want-sha: the bin dir's
+.rbuild2 commit= must match, else exit 5 before any cell runs.
 
 usage: defpath_gate.py --bin BUILD/bin --model M.gguf [--card 24g] [--seeds 1,2,3,4,5,6] [--plen 100000] [--out DIR]
        [--bench /mnt/data/inkflags/h/inkbench.py] [--pin 0,5-8,17-19] [--tol 1.0] [--ctx 262144] [--dry-run]
@@ -59,19 +63,20 @@ def row_for(tab, arch):
 
 def engaged(log):
     """the engaged-path block of a server log: (lines, differ list)"""
-    lines, differ, on = [], [], False
+    lines, differ, on, seen = [], [], False, 0
     for l in Path(log).read_text(errors='replace').splitlines():
         if 'engaged path (DEFPATH' in l:
-            on, lines = True, [l]
+            on, lines, seen = True, [l], 0
             continue
         if on:
+            seen += 1
             if re.search(r'\s\[(ON|OFF|OVERRIDE|N/A|MISMATCH) *\]', l) or 'lever(s) differ' in l or 'all levers match' in l or 'no arch-defaults row' in l:
                 lines.append(l)
                 m = re.search(r'lever\(s\) differ from the \S+ best config: (.*)$', l)
                 if m: differ = [x.strip() for x in m.group(1).split(',')]
                 if 'lever(s) differ' in l or 'all levers match' in l or 'no arch-defaults row' in l:
                     on = False
-            else:
+            elif seen > 64:
                 on = False
     return lines, differ
 
@@ -86,9 +91,18 @@ def main():
     ap.add_argument('--pin', default=''); ap.add_argument('--tol', type=float); ap.add_argument('--port', type=int, default=18791)
     ap.add_argument('--default-env', default='', help='extra env for the default arm (e.g. a kill switch A/B)')
     ap.add_argument('--best-extra', default='', help='extra args for the best arm (e.g. -md path when the preset cannot resolve it)')
+    ap.add_argument('--cell-timeout', type=int, default=3600, help='per-cell timeout in seconds (0 = none)')
+    ap.add_argument('--want-sha', default='', help='required commit prefix of <bin>/.rbuild2 commit=')
+    ap.add_argument('--dec-min', type=float, default=5.0); ap.add_argument('--dec-max', type=float, default=200.0)
     ap.add_argument('--strict-engage', action='store_true'); ap.add_argument('--dry-run', action='store_true')
     a = ap.parse_args()
     tab = table(a.src); proto = tab['protocol']
+    if a.want_sha:
+        rb = Path(a.bin) / '.rbuild2'
+        got = (re.search(r'commit=(\S+)', rb.read_text()) or [None, ''])[1] if rb.exists() else ''
+        if not got or not (got.startswith(a.want_sha) or a.want_sha.startswith(got)):
+            print(f'INVALID binary commit {got or "?"} != want {a.want_sha} ({rb})'); return 5
+        print(f'WANT_SHA ok: {got}')
     # fork DEFSYNC: the table must agree with the code before a gate means anything (status vs runtime default, hidden setters)
     chk = subprocess.run([sys.executable, str(HERE / 'check_table.py'), '--root', str(Path(a.src).resolve().parents[1])], capture_output=True, text=True)
     print(chk.stdout.strip().splitlines()[-1] if chk.stdout.strip() else 'CHECK_TABLE no output')
@@ -111,9 +125,9 @@ def main():
     print(f'  best = {arms["best"]["extra"].strip()} env {arms["best"]["env"]} ({best.get("evidence", "")})')
     out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
     seeds = [int(s) for s in a.seeds.split(',')]
-    res = {}
-    for sd in seeds:
-        order = ['default', 'best'] if sd % 2 == 1 else ['best', 'default']
+    res, suspect = {}, []
+    for idx, sd in enumerate(seeds):
+        order = ['default', 'best'] if idx % 2 == 0 else ['best', 'default']
         for arm in order:
             cell = out / f'{arm}.s{sd}'
             cmd = ([ 'taskset', '-c', a.pin ] if a.pin else []) + [sys.executable, '-I', a.bench, '--bin', a.bin, '--model', a.model,
@@ -122,8 +136,15 @@ def main():
             print('CELL', arm, sd, ' '.join(cmd), flush=True)
             if a.dry_run:
                 continue
-            p = subprocess.run(cmd, capture_output=True, text=True)
+            try:
+                p = subprocess.run(cmd, capture_output=True, text=True, timeout=a.cell_timeout or None)
+            except subprocess.TimeoutExpired:
+                print(f'  {arm} s{sd}: TIMEOUT ({a.cell_timeout}s)', flush=True)
+                continue
             row_m = re.search(r'^ROW (\d+) ([\d.]+) ([\d.]+) (\d+)', p.stdout, re.M)
+            g = [l for l in p.stdout.splitlines() if l.startswith('ROWGUARD') or l.startswith('ROW ')]
+            if row_m and not any(l.startswith('ROWGUARD') for l in g): suspect.append(f'{arm} s{sd}: no ROWGUARD line')
+            suspect += [f'{arm} s{sd}: {l}' for l in g if 'INVALID' in l]
             if row_m:
                 res[(arm, sd)] = dict(pf=float(row_m[2]), dec=float(row_m[3]), gen=int(row_m[4]))
                 print(f'  {arm} s{sd}: prefill {row_m[2]} decode {row_m[3]} gen {row_m[4]}', flush=True)
@@ -132,16 +153,20 @@ def main():
     if a.dry_run:
         return 0
     fails = []
+    for arm in ('default', 'best'):
+        for s in seeds:
+            r = res.get((arm, s))
+            if not r: fails.append(f'{arm} s{s} failed')
+            elif r['gen'] < npred: fails.append(f'{arm} s{s} short ({r["gen"]} < {npred})')
     pairs = [(res[('default', s)], res[('best', s)]) for s in seeds if ('default', s) in res and ('best', s) in res]
-    for s in seeds:
-        d = res.get(('default', s))
-        if not d: fails.append(f'default s{s} failed')
-        elif d['gen'] < npred: fails.append(f'default s{s} short ({d["gen"]} < {npred})')
     print(f'\n{"arm":<8} {"prefill tok/s":>14} {"decode tok/s":>13}  per seed decode')
     for arm in ('default', 'best'):
         c = [res[(arm, s)] for s in seeds if (arm, s) in res]
         if c:
             print(f'{arm:<8} {st.mean(x["pf"] for x in c):14.1f} {st.mean(x["dec"] for x in c):13.2f}  ' + ' '.join(f'{x["dec"]:.2f}' for x in c))
+            m = st.mean(x['dec'] for x in c)
+            if not a.dec_min <= m <= a.dec_max: suspect.append(f'{arm} decode mean {m:.2f} outside {a.dec_min}..{a.dec_max} tok/s')
+            if m > 0 and (max(x['dec'] for x in c) - min(x['dec'] for x in c)) / m > 0.25: suspect.append(f'{arm} per-seed decode spread > 25%')
     if pairs:
         dd = [d['dec'] / b['dec'] - 1 for d, b in pairs]; dp = [d['pf'] / b['pf'] - 1 for d, b in pairs]
         print(f'default vs best (n={len(pairs)} pairs): decode {100*st.mean(dd):+.2f}% (faster {sum(x > 0 for x in dd)}/{len(dd)}), '
@@ -150,17 +175,23 @@ def main():
         if 100 * st.mean(dp) < -tol: fails.append(f'default prefill {100*st.mean(dp):+.2f}% < -{tol}%')
     else:
         fails.append('no paired seeds')
-    logs = sorted(out.glob('default.s*/server.log'))
-    if logs:
+    for arm in ('default', 'best'):
+        logs = sorted(out.glob(f'{arm}.s*/server.log'))
+        if not logs:
+            fails.append(f'{arm}: no server.log for engaged-path check')
+            continue
         lines, differ = engaged(logs[0])
-        print('\nengaged path of the default arm (' + str(logs[0]) + '):')
+        print(f'\nengaged path of the {arm} arm ({logs[0]}):')
         print('\n'.join(lines) if lines else '  (no DEFPATH report in the log: binary without DEFPATH or LLAMA_ENGAGED_REPORT=0)')
-        if a.strict_engage and differ: fails.append('default differs from best on: ' + ', '.join(differ))
-        if not lines: fails.append('no engaged-path report')
-    print('\nRESULT', 'FAIL: ' + '; '.join(fails) if fails else 'PASS')
+        if a.strict_engage and differ: fails.append(f'{arm} differs from best on: ' + ', '.join(differ))
+        if not lines: fails.append(f'{arm}: no engaged-path report')
+    if suspect:
+        print('\n'.join(suspect)); print('\nRESULT INVALID-SUSPECT (look at the raw rows; no PASS/FAIL)' + ('; also: ' + '; '.join(fails) if fails else ''))
+    else:
+        print('\nRESULT', 'FAIL: ' + '; '.join(fails) if fails else 'PASS')
     (out / 'gate.json').write_text(json.dumps(dict(arch=arch, card=a.card, table=tab['version'], tol=tol,
-        cells={f'{k[0]}.s{k[1]}': v for k, v in res.items()}, fails=fails), indent=1))
-    return 1 if fails else 0
+        cells={f'{k[0]}.s{k[1]}': v for k, v in res.items()}, fails=fails, suspect=suspect), indent=1))
+    return 6 if suspect else 1 if fails else 0
 
 
 if __name__ == '__main__':

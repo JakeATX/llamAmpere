@@ -60,6 +60,10 @@ def reader_defaults(root, name, texts, helpers):
         for m in re.finditer(r'static\s+int\s+(\w+)\s*\(\s*const char\s*\*\s*(\w+)\s*,[^)]*,\s*int\s+(\w+)\s*\)\s*\{(.*?)\n\}', src, re.S):
             if re.search(r'getenv\(' + m.group(2) + r'\)', m.group(4)) and re.search(r'\?\s*atoi\(\w+\)\s*:\s*' + m.group(3) + r'\b', m.group(4)):
                 helpers3.add(m.group(1))
+        # env-number helper (name, def): unset returns def (lsa_env_i64)
+        for m in re.finditer(r'static\s+(?:int|int64_t|long)\s+(\w+)\s*\(\s*const char\s*\*\s*(\w+)\s*,\s*(?:int|int64_t|long)\s+(\w+)\s*\)\s*\{(.*?)\n\}', src, re.S):
+            if re.search(r'getenv\(' + m.group(2) + r'\)', m.group(4)) and re.search(r':\s*' + m.group(3) + r'\s*;', m.group(4)):
+                helpers3.add(m.group(1))
     for p, lines in texts.items():
         if p.name == 'arch-defaults.cpp': continue
         for i, l in enumerate(lines):
@@ -72,7 +76,8 @@ def reader_defaults(root, name, texts, helpers):
                 cls = classify(re.sub(r'(std::)?getenv\("' + re.escape(name) + r'"\)', 'X', win))
             else:
                 h = re.search(r'\b(\w+)\("' + re.escape(name) + r'"\)', l)
-                h3 = re.search(r'\b(\w+)\("' + re.escape(name) + r'"\s*,\s*[^,()]*,\s*(-?\d+)\s*\)', l)
+                h3 = re.search(r'\b(\w+)\("' + re.escape(name) + r'"\s*,\s*[^,()]*,\s*(-?\d+)\s*\)', l) or \
+                     re.search(r'\b(\w+)\("' + re.escape(name) + r'"\s*,\s*(-?\d+)\s*\)', l)
                 if h and h.group(1) in helpers:
                     cls = helpers[h.group(1)]
                 elif h3 and h3.group(1) in helpers3:

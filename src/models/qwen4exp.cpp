@@ -1969,7 +1969,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     // so the finite cells of the selection below are exactly the slots < n_kv; the attention node gets these rows too
     // (src[8]) and the CUDA sparse path builds its per-tile cell lists from them without reading the mask
     // LLAMA_LEAN_PROMPT (llama_context turns it on for small cards only; =0/=1 force it) sets DIRECT_LISTS, ROWS_MASK and LLAMA_MOE_WEIGHT_INPLACE together; an explicit flag wins
-    static const int direct_lists = [] { const char * e = getenv("LLAMA_QSA_DIRECT_LISTS"); if (e) return atoi(e); const char * l = getenv("LLAMA_LEAN_PROMPT"); return l && atoi(l) != 0 ? 1 : 0; }();
+    // read per graph build: a no_alloc fit context runs before the real llama_context sets LLAMA_LEAN_PROMPT
+    const int direct_lists = [] { const char * e = getenv("LLAMA_QSA_DIRECT_LISTS"); if (e) return atoi(e); const char * l = getenv("LLAMA_LEAN_PROMPT"); return l && atoi(l) != 0 ? 1 : 0; }();
     const bool use_rows = direct_lists > 0 && sel_direct && n_tokens > 1 && kq_mask->ne[2] == 1 && kq_mask->ne[3] == 1;
     if (use_rows) {
         GGML_ASSERT(fa_sel_rows == nullptr);
@@ -1983,11 +1984,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     // a zero-filled one-bit mask (n_kv/32 I32 words per token, ~0.15 GB at 100K x 12288) instead of the f16 selection
     // (~2.4 GB filled, repeated and scattered every attention ubatch); the CUDA attention node sets the bit of each row
     // cell < n_kv before any route reads the mask (ggml_cuda_flash_attn_ext_rows_mask): the same visible cells
-    static const bool rows_mask = [] { const char * e = getenv("LLAMA_QSA_ROWS_MASK"); if (e) return atoi(e) != 0; const char * l = getenv("LLAMA_LEAN_PROMPT"); return l && atoi(l) != 0; }();
+    const bool rows_mask = [] { const char * e = getenv("LLAMA_QSA_ROWS_MASK"); if (e) return atoi(e) != 0; const char * l = getenv("LLAMA_LEAN_PROMPT"); return l && atoi(l) != 0; }();
     // the packed mask only exists with direct lists (use_rows); without them the f16 selection is built as before
-    static const bool warned = rows_mask && direct_lists <= 0 &&
-        (LLAMA_LOG_WARN("%s: LLAMA_QSA_ROWS_MASK ignored: needs QSA direct lists (LLAMA_QSA_DIRECT_LISTS / LLAMA_LEAN_PROMPT)\n", __func__), true);
-    GGML_UNUSED(warned);
+    static bool warned = false;
+    if (!warned && rows_mask && direct_lists <= 0) {
+        LLAMA_LOG_WARN("%s: LLAMA_QSA_ROWS_MASK ignored: needs QSA direct lists (LLAMA_QSA_DIRECT_LISTS / LLAMA_LEAN_PROMPT)\n", __func__);
+        warned = true;
+    }
     if (rows_mask && use_rows && n_kv % 128 == 0 && kq_mask->ne[0] == n_kv && kq_mask->ne[1] == n_tokens) {
         ggml_tensor * bits = ggml_fill_inplace(ctx0, ggml_new_tensor_4d(ctx0, GGML_TYPE_I32, n_kv/32, n_tokens, 1, 1), 0.0f);
         cb(bits, "indexer_sel_bits", il);
