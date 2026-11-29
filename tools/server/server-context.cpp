@@ -5738,6 +5738,7 @@ private:
                                 period, result.tok, (int) slot.stats.n_gen);
                         slot.stats.think_loop_closed = true;
                         slot.stats.think_loop_period = period;
+                        slot.loop_guard = {};
                     }
                     slot.think_tracker.reset(tracker);
                     slot.think_loop_reset();
