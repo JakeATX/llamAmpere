@@ -915,7 +915,7 @@ static void verify_ait5_group_case(
     ggml_backend_synchronize(backend);
 
     const uint64_t group_fires = ggml_cuda_ai5_verify_fast_fire_count(2);
-    const bool expect_group = (T >= 2 && T <= 8 && Ms.size() >= 2 &&
+    const bool expect_group = (T >= 1 && T <= 8 && Ms.size() >= 2 &&
                                env_int("GGML_CUDA_AI_MMV_GROUP", 1) != 0 &&
                                env_int("GGML_CUDA_AIT5_A16", 0) == 0 &&
                                env_int("GGML_CUDA_AI5_VERIFY_FAST", 1) != 0 &&
