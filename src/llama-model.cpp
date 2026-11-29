@@ -3076,13 +3076,10 @@ void llama_model::register_moe_bank() {
     // LLAMA_MOE_RAM_FLOOR_MIB (default 5120) stops the load.
     const auto * arena = pimpl->moe_arena.get();
     long long avail_kib = -1;
-    if (std::FILE * f = std::fopen("/proc/meminfo", "r")) {
-        char line[256];
-        while (std::fgets(line, sizeof(line), f)) {
-            if (std::sscanf(line, "MemAvailable: %lld kB", &avail_kib) == 1) { break; }
-        }
-        std::fclose(f);
-    }
+#ifdef __linux__
+    // the shared usable-RAM reader: sees a cgroup limit, and an exhausted group (1 byte) stops the load
+    if (const size_t avail = llama_moe_arena::available_memory()) { avail_kib = (long long) (avail >> 10); }
+#endif
     long long majflt = -1;
     if (std::FILE * f = std::fopen("/proc/self/stat", "r")) {
         char buf[1024];
