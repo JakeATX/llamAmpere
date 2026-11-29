@@ -303,6 +303,8 @@ public:
     // SJ-KVaRN region-aware cache (sink + ring rows exact fp16, body sealed into low-bit records)
     //
     bool is_sj_kvarn() const { return sj_kvarn.enabled(); }
+    // SJMTP: a shared-cell cache (Gemma 4 assistant drafter) over an SJ-KVaRN cache: the source cache, else null
+    const llama_kv_cache * get_sj_src() const { return other && other->is_sj_kvarn() ? other : nullptr; }
     const llama_sj_kvarn_config & get_sj_kvarn() const { return sj_kvarn; }
     // SJ-KVaRN fused write rotation (#139): cpy_k/cpy_v rotate K/V inside the TQ6_0 cache write
     bool sj_kvarn_fused_rot() const { return sj_kvarn_fused_rot_on; }
@@ -317,6 +319,7 @@ public:
         auto it = sj_wush.find(il);
         return it == sj_wush.end() ? nullptr : &it->second;
     }
+    bool has_sj_wush() const { return !sj_wush.empty(); }
     int  sj_kvarn_rot_group() const { return sj_kvarn.body_type == GGML_TYPE_TURBO4_0 ? 128 : 256; }
     ggml_tensor * get_sj_kvarn_body(int32_t il) const;
     bool maintain_sj_kvarn(llama_context * lctx);
@@ -831,6 +834,9 @@ public:
     const llama_kv_cache::sj_wush_layer * get_sj_wush(int32_t il) const; // EXPERIMENTAL WUSH-KV
     ggml_tensor * build_input_sj_kvarn_desc(ggml_context * ctx, const llama_ubatch & ubatch) const;
     void set_input_sj_kvarn_desc(ggml_tensor * dst, const llama_ubatch * ubatch, int tier = 0) const;
+    // SJMTP: the source SJ-KVaRN cache of a shared-cell drafter cache (null otherwise), and its descriptor for this ubatch
+    const llama_kv_cache * get_sj_src() const;
+    void set_input_sj_src_desc(ggml_tensor * dst, const llama_ubatch * ubatch, int tier) const;
     // multi-stream caches: padded attended position count of each stream of the current ubatch (empty otherwise)
     std::vector<uint32_t> get_sj_kvarn_n_kv_streams() const;
     int get_sj_kvarn_layer_tier(int32_t il, uint32_t & bits_k, uint32_t & bits_v) const;

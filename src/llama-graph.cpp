@@ -1313,6 +1313,15 @@ void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
     if (self_sj_kvarn_desc && self_sj_kvarn_desc->buffer) {
         mctx->get_base()->set_input_sj_kvarn_desc(self_sj_kvarn_desc, ubatch, 0);
     }
+
+    for (int h = 0; h < 2; ++h) {
+        for (int tier = 0; tier < 2; ++tier) {
+            ggml_tensor * d = sj_src_desc[h][tier];
+            if (d && d->buffer) {
+                (h ? mctx->get_swa() : mctx->get_base())->set_input_sj_src_desc(d, ubatch, tier);
+            }
+        }
+    }
 }
 
 bool llm_graph_input_attn_kv_iswa::can_reuse(const llm_graph_params & params) {
@@ -8484,6 +8493,43 @@ static ggml_tensor * build_attn_iswa_impl(
         return cur;
     }
 
+    // SJMTP: a shared-cell drafter (no K/V of its own) over an SJ-KVaRN main cache reads the main cache as its own
+    // attention does: Q in the 256-pt Hadamard basis, the sink + ring view, the sealed records and the main cache's
+    // descriptor; build_attn_mha un-rotates the output. The drafter's KQ mask covers the same cells (cell == position).
+    if (const auto * sj_src = mctx_cur->get_sj_src()) {
+        GGML_ASSERT(k_cur == nullptr && v_cur == nullptr && kq_b == nullptr && kv_rows == nullptr &&
+                v_mla == nullptr && !k_rot && !v_rot && "SJMTP: read-only shared-cell attention only");
+        GGML_ASSERT(!sj_src->sj_kvarn_kunrot() && !sj_src->has_sj_wush() && "SJMTP: no K-unrotated or WUSH-KV main cache");
+        uint32_t bits_k = 0, bits_v = 0;
+        const int tier = mctx_cur->get_sj_kvarn_layer_tier(il, bits_k, bits_v);
+        ggml_tensor * desc = inp->sj_src_desc[is_swa ? 1 : 0][tier];
+        GGML_ASSERT(desc != nullptr && (q_cur->ne[0] == 256 || q_cur->ne[0] == 512));
+        const bool fused_rot = sj_src->get_sj_kvarn().body_type != GGML_TYPE_TURBO4_0 && ggml_sj_kvarn_fused_rot_enabled();
+        if (!fused_rot) {
+            if (!ggml_is_contiguous(q_cur)) { q_cur = ggml_cont(ctx0, q_cur); }
+            q_cur = ggml_turbo_wht(ctx0, q_cur, 0, sj_src->get_sj_kvarn().body_type == GGML_TYPE_TURBO4_0 ? 128 : 256, nullptr);
+            gctx.cb(q_cur, "q_sj_kvarn_rot", il);
+        }
+        ggml_build_forward_expand(gf, q_cur);
+        gctx.sj_kvarn_pending = {};
+        gctx.sj_kvarn_pending.body      = mctx_cur->get_sj_kvarn_body(il);
+        gctx.sj_kvarn_pending.desc      = desc;
+        gctx.sj_kvarn_pending.bits_k    = (int32_t) bits_k;
+        gctx.sj_kvarn_pending.bits_v    = (int32_t) bits_v;
+        gctx.sj_kvarn_pending.fused_rot = fused_rot;
+        GGML_ASSERT(gctx.sj_kvarn_pending.body != nullptr);
+        ggml_tensor * cur = gctx.build_attn_mha(q_cur, mctx_cur->get_k(ctx0, il), mctx_cur->get_v(ctx0, il),
+                nullptr, kq_mask, nullptr, sinks, nullptr, 0, kq_scale, il);
+        gctx.cb(cur, "kqv_out", il);
+        if (wo) {
+            cur = gctx.build_lora_mm(wo, cur, wo_s);
+        }
+        if (wo_b) {
+            cur = ggml_add(ctx0, cur, wo_b);
+        }
+        return cur;
+    }
+
     build_attn_scale_kv_inputs(ctx0, mctx_cur, q_cur, k_cur, v_cur, il);
 
     // these nodes are added to the graph together so that they are not reordered
@@ -8829,6 +8875,17 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
         GGML_ASSERT(!mctx_cur->get_base()->has_sj_kvarn_edge_tier() && "INKKV: SJ-KVaRN edge tiers are not supported");
         inp->self_sj_kvarn_desc = mctx_cur->get_base()->build_input_sj_kvarn_desc(ctx0, ubatch);
         inp->sj_kvarn_n_kv_streams = mctx_cur->get_base()->get_sj_kvarn_n_kv_streams();
+    }
+
+    // SJMTP: a shared-cell drafter over an SJ-KVaRN main cache gets the main cache's descriptor (see build_attn_iswa_impl)
+    for (int h = 0; h < 2; ++h) {
+        if (const auto * src = (h ? mctx_cur->get_swa() : mctx_cur->get_base())->get_sj_src()) {
+            GGML_ASSERT(cparams.flash_attn && "SJMTP: SJ-KVaRN needs flash attention");
+            inp->sj_src_desc[h][0] = src->build_input_sj_kvarn_desc(ctx0, ubatch);
+            if (src->has_sj_kvarn_edge_tier()) {
+                inp->sj_src_desc[h][1] = src->build_input_sj_kvarn_desc(ctx0, ubatch);
+            }
+        }
     }
 
     return (llm_graph_input_attn_kv_iswa *) res->add_input(std::move(inp));

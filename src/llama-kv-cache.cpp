@@ -3530,7 +3530,7 @@ static std::vector<llama_kv_rows_slice> get_kv_rows_slices(const llama_ubatch & 
 bool llama_kv_cache::kv_rows_supported() const {
     // the fork's KV paths have no kv_rows support: the SJ-KVaRN sealed body/ring layout, the block-streamed KV buffer
     // and the TurboQuant/TQ K/V types (whose FA paths take n_kv contiguous cells); 0 rows keeps the dense mask
-    if (sj_kvarn.enabled() || kv_stream_runtime.runtime != nullptr) {
+    if (sj_kvarn.enabled() || get_sj_src() != nullptr || kv_stream_runtime.runtime != nullptr) {
         return false;
     }
     auto is_turbo = [](ggml_type t) {
@@ -3589,7 +3589,7 @@ ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_k
     const uint64_t kv_size      = get_size();
     const uint64_t n_embd_k_gqa = k->ne[0];
 
-    if (sj_kvarn.enabled()) {
+    if (sj_kvarn.enabled() || get_sj_src() != nullptr) { // SJMTP: a drafter reads the shared SJ rows the same way
         // the attention op walks positions itself (op_params n_kv_pad); hand it the whole sink + ring
         // (one stream per sequence: the streams s0..s1 of the ubatch, build_attn_mha runs one FA node per stream)
         const uint32_t head_k = hparams.n_embd_head_k(il);
@@ -3634,7 +3634,7 @@ ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_k
     const uint64_t kv_size      = get_size();
     const uint64_t n_embd_v_gqa = v->ne[0];
 
-    if (sj_kvarn.enabled()) {
+    if (sj_kvarn.enabled() || get_sj_src() != nullptr) { // SJMTP: a drafter reads the shared SJ rows the same way
         const uint32_t head_v = hparams.n_embd_head_v(il);
         const uint64_t n_rows = v->ne[1];
         const uint32_t ns     = sinfo.s1 - sinfo.s0 + 1;
@@ -8059,6 +8059,15 @@ ggml_tensor * llama_kv_cache_context::build_input_sj_kvarn_desc(ggml_context * c
 
 void llama_kv_cache_context::set_input_sj_kvarn_desc(ggml_tensor * dst, const llama_ubatch * ubatch, int tier) const {
     kv->set_input_sj_kvarn_desc(dst, ubatch, sinfos[i_cur], tier);
+}
+
+const llama_kv_cache * llama_kv_cache_context::get_sj_src() const {
+    return kv->get_sj_src();
+}
+
+void llama_kv_cache_context::set_input_sj_src_desc(ggml_tensor * dst, const llama_ubatch * ubatch, int tier) const {
+    // one stream (the iswa ctor refuses more): the drafter's slot (its query cells) addresses the source's stream 0
+    kv->get_sj_src()->set_input_sj_kvarn_desc(dst, ubatch, sinfos[i_cur], tier);
 }
 
 std::vector<uint32_t> llama_kv_cache_context::get_sj_kvarn_n_kv_streams() const {
