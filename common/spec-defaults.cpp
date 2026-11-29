@@ -1,5 +1,6 @@
 #include "spec-defaults.h"
 #include "speculative-inkdepth.h"
+#include "speculative-inkdepth-mu.h"
 
 #include "arch-defaults.h"
 
@@ -216,6 +217,14 @@ void common_speculative_apply_dspark_default(common_params & params) {
             if (common_inkdepth::cfg().on && common_inkdepth::cfg().max_depth > depth) {
                 spec.draft.dspark_inkdepth_legacy = depth;
                 spec.draft.n_max                  = common_inkdepth::cfg().max_depth;
+            }
+            // INKDEPTH_MU_B (LLAMA_INKDEPTH_MU_B=1, MU4X lever b; ignored while cand's LLAMA_INKDEPTH_MU=1 is on): rounds
+            // with several drafting seqs walk W slots and keep `depth` slots per seq on average, moved between seqs by
+            // expected accept; `depth` stays the one-seq depth
+            if (common_inkdepth_mu::cfg().on && common_inkdepth::env_i("LLAMA_INKDEPTH_MU", 0) == 0 &&
+                common_inkdepth_mu::walk_for(depth) > depth) {
+                spec.draft.dspark_inkdepth_legacy = depth;
+                spec.draft.n_max                  = std::max(spec.draft.n_max, common_inkdepth_mu::walk_for(depth));
             }
         }
     } else if (spec.user_set & COMMON_PARAMS_SPECULATIVE_USER_DRAFT_N_MIN_ADAPTIVE) {

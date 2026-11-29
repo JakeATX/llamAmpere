@@ -17,6 +17,9 @@
 #include "speculative-adaptive.h"
 #include "speculative-cdepth.h"
 #include "speculative-inkdepth.h"
+#include "speculative-inkdepth-mu.h"
+
+#include <array>
 #include "speculative-copy.h"
 #include "speculative-copy-ctl.h"
 #include "speculative-occdraft.h"
@@ -1188,6 +1191,11 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     bool      idp_mu_eq     = false;
     int32_t   idp_mu_rowcap = 32;
     long long idp_mu_rounds = 0, idp_mu_trims = 0, idp_mu_capped = 0, idp_mu_unequal = 0;
+    // INKDEPTH_MU_B (MU4X lever b, LLAMA_INKDEPTH_MU_B=1, off by default; second implementation next to idp_mu above, never both):
+    // per-seq kept depth when several seqs draft (speculative-inkdepth-mu.h)
+    std::unique_ptr<common_inkdepth_mu> idmu;
+    bool idmu_round = false; // this draft call walks mu->walk for every seq and allocates the kept slots after the walk
+    std::vector<std::array<float, common_inkdepth::MAXD>> idmu_q; // [n_seq] pre-draw qmax per slot of the round
 
     const int32_t * target_layer_ids   = nullptr; // model_dft's extract layer indices
     uint32_t        target_layer_ids_n = 0;
@@ -1407,6 +1415,17 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     LOG_INF("%s: [INKDEPTH-MU] on: one depth controller per sequence (%u), walk <= %d, total verify rows <= %d, %s\n",
                             __func__, n_seq, this->params.n_max, idp_mu_rowcap, idp_mu_eq ? "equal kept depth per round (EQ)" : "own kept depth per user");
                 }
+            }
+            // INKDEPTH_MU_B (LLAMA_INKDEPTH_MU_B=1): second implementation of MU4X lever b; never together with idp_mu
+            if (this->params.dspark_inkdepth_legacy > 0 && common_inkdepth_mu::cfg().on && !ds_adaptive && idp_mu.empty()) {
+                idp_legacy = std::min(this->params.dspark_inkdepth_legacy, this->params.n_max);
+                const int w = std::min(common_inkdepth_mu::walk_for(idp_legacy), this->params.n_max);
+                idmu = std::make_unique<common_inkdepth_mu>((int) n_seq, idp_legacy, w);
+                idmu_q.assign(n_seq, {});
+                LOG_INF("%s: INKDEPTH_MU_B per-seq DSpark depth on: walk %d when >= 2 seqs draft, kept rows %d per drafting seq, vmin %.3f, "
+                        "fixed %d for one seq without INKDEPTH (LLAMA_INKDEPTH_MU_B=0 = off)\n", __func__, w,
+                        common_inkdepth_mu::cfg().rows > 0 ? common_inkdepth_mu::cfg().rows : idp_legacy,
+                        common_inkdepth_mu::cfg().vmin, idp_legacy);
             }
             LOG_INF("%s: DSpark draft depth %s %d..%d (LLAMA_DSPARK_MB_DEPTH=N, LLAMA_DSPARK_ADAPT=1)\n", __func__, ds_adaptive ? "adaptive" : "fixed",
                     ds_adaptive ? this->params.n_min_adaptive : this->params.n_max, this->params.n_max);
@@ -1756,6 +1775,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             idp_mu[seq_id]->cancel();
             idp_mu_walk[seq_id] = 0;
             idp_mu_rows[seq_id] = 0;
+        }
+        if (idmu) {
+            idmu->reset_seq(seq_id); // a new request: this slot's own accept history starts over (the pooled rate stays)
         }
         // INKSPEC2: a new request restarts the adaptive depth at its floor (as the MTP controller, #196)
         if (ds_adaptive && seq_id < (llama_seq_id) ds_ctrl.size()) {
@@ -2146,6 +2168,22 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         // INKDEPTH: one drafting seq on the sampled walk -> walk W (picked between rounds), keep n chosen after the walk
         int32_t idp_walk = 0;
         idp_seq = -1;
+        // INKDEPTH_MU_B (LLAMA_INKDEPTH_MU_B=1, MU4X lever b, second implementation; idmu is null when off)
+        if (idmu) {
+            idmu_round = false;
+            int nd = 0;
+            for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
+                nd += dparams[s].drafting ? 1 : 0;
+                idmu->cancel(s); // a round that never reached the verifier is not scored
+            }
+            // INKDEPTH_MU_B: several seqs on the sampled walk (checked again once the sampled layout is known)
+            bool sampled = nd >= 2;
+            for (llama_seq_id s = 0; s < (llama_seq_id) n_seq && sampled; ++s) {
+                const auto & dp = dparams[s];
+                sampled = !dp.drafting || (dp.result_q && dp.sampling && dp.sampling->temp > 0.0f && dp.sampling->mirostat == 0);
+            }
+            idmu_round = sampled && common_spec_tree_paths() == 0;
+        }
         if (!idp_mu.empty()) {
             draft_inkdepth_mu_begin(dparams);
         } else if (idp) {
@@ -2213,6 +2251,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     cap = idp_mu_walk[seq_id] > 0 ? idp_mu_walk[seq_id] : idp_legacy;
                 } else if (idp) {
                     cap = seq_id == idp_seq ? idp_walk : idp_legacy;
+                }
+                if (idmu) {
+                    cap = idmu_round ? idmu->walk : idp ? cap : idp_legacy;
                 }
                 n_ctx_seq[seq_id] = n;
                 cap = std::max(cap, std::min(params.n_min, params.n_max)); // a draft below n_min would be cleared every round
@@ -2341,6 +2382,19 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 int32_t wn = 0;
                 for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
                     if (i_block_beg[s] >= 0) {
+                        wn = std::max(wn, ds_cap[s]);
+                    }
+                }
+                wn = wn > 0 ? std::min(wn, params.n_max) : params.n_max;
+                llama_set_dspark_walk(ctx_dft, walk_stop ? wn : 0);
+            }
+            if (idmu_round && (dspark_sk == 0 || tree_greedy)) {
+                // INKDEPTH_MU needs the sampled walk: an argmax round drafts at the fixed depth
+                idmu_round = false;
+                int32_t wn = 0;
+                for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
+                    if (i_block_beg[s] >= 0) {
+                        ds_cap[s] = std::max(std::min(ds_cap[s], idp_legacy), std::min(params.n_min, params.n_max));
                         wn = std::max(wn, ds_cap[s]);
                     }
                 }
@@ -2572,6 +2626,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                         auto & tm = tree_margs[seq_id];
                         tm.chain = tm.cand.size() == result.size() ? result : llama_tokens();
                     }
+                    if (idmu_round) {
+                        auto & fq = idmu_q[seq_id];
+                        std::copy(q_feat, q_feat + common_inkdepth::MAXD, fq.begin());
+                    }
                     common_inkdepth * idc = !idp_mu.empty() ? (idp_mu_walk[seq_id] > 0 ? idp_mu[seq_id].get() : nullptr)
                                                             : (idp && seq_id == idp_seq ? idp.get() : nullptr);
                     if (idc) {
@@ -2676,6 +2734,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
         if (!idp_mu.empty()) {
             draft_inkdepth_mu_end(dparams, i_block_beg);
+        }
+        if (idmu_round) {
+            idmu_allocate(dparams);
         }
     }
 
@@ -2785,6 +2846,43 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         }
     }
 
+    // INKDEPTH_MU_B: every drafting seq walked idmu->walk slots; keep the row budget's best slots across seqs (a prefix of
+    // each seq's draft, see speculative-inkdepth-mu.h) and cut the drafts to it
+    void idmu_allocate(common_speculative_draft_params_vec & dparams) {
+        std::vector<int> ids, w, keep;
+        std::vector<const float *> q;
+        for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
+            const auto & dp = dparams[s];
+            if (!dp.drafting || !dp.result || dp.result->empty() || !dp.result_q || dp.result_q->size() != dp.result->size()) {
+                continue;
+            }
+            ids.push_back(s);
+            w.push_back(std::min<int>((int) dp.result->size(), common_inkdepth::MAXD - 1));
+            q.push_back(idmu_q[s].data());
+        }
+        if (ids.empty()) {
+            return; // (one seq left with a draft still gets the budget of one seq, never the whole walk)
+        }
+        idmu->allocate(ids, w, q, std::max(1, params.n_min), keep);
+        for (size_t i = 0; i < ids.size(); ++i) {
+            const llama_seq_id s = ids[i];
+            auto & dp = dparams[s];
+            const size_t k = (size_t) keep[i];
+            dp.result->resize(k);
+            dp.result_q->resize(k);
+            if (s < (llama_seq_id) tree_margs.size()) {
+                auto & tm = tree_margs[s];
+                if (tm.cand.size() > k) {
+                    tm.cand.resize(k);
+                }
+                tm.chain = tm.cand.size() == k ? *dp.result : llama_tokens();
+            }
+            if (s < (llama_seq_id) ds_last.size()) {
+                ds_last[s] = (int32_t) k;
+            }
+        }
+    }
+
     void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
         if (aw_on && !is_other && seq_id >= 0 && seq_id < (llama_seq_id) n_seq && aw_drafted[seq_id] > 0) {
             // kept tokens this round (kept drafts + the target's own); a draft the server cut short still counts
@@ -2833,6 +2931,13 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 drafted = std::min(drafted, (int) n_drafted_ctrl);
             }
             ida->accept(drafted, (int) n_accepted);
+        }
+        if (idmu && !is_other && seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
+            int drafted = seq_id < (llama_seq_id) ds_last.size() ? ds_last[seq_id] : 0;
+            if (n_drafted_ctrl >= 0) {
+                drafted = std::min(drafted, (int) n_drafted_ctrl);
+            }
+            idmu->accept((int) seq_id, drafted, (int) n_accepted);
         }
         // INKSPEC2: feed the adaptive depth controller with this seq's own draft; under mode-biased accept the
         // count is capped at the exact-rule count (the first rescue, [MBFIX]) so mb drafts at the depths exact would

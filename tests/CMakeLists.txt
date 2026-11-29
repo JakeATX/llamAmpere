@@ -725,6 +725,8 @@ llama_build_and_test(test-speculative-copy-ctl.cpp)
 llama_build_and_test(test-spec-lattice.cpp)
 # TREESRC: DSpine lattice candidates as a tree source; walk identity + randomized exactness (pure CPU, no model)
 llama_build_and_test(test-spec-treesrc.cpp)
+# INKDEPTH_MU_B (LLAMA_INKDEPTH_MU_B, MU4X lever b): per-seq DSpark kept-depth allocation + stopping-time property (pure CPU, no model)
+llama_build_and_test(test-spec-inkdepth-mu.cpp)
 
 if (NOT LLAMA_SANITIZE_ADDRESS AND NOT GGML_SCHED_NO_REALLOC)
   # TODO: repair known memory leaks
