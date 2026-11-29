@@ -16,10 +16,10 @@
 bool ggml_cuda_lowbit_ink() {
     static const bool on = [] {
         const char * e = getenv("GGML_CUDA_LOWBIT_INK");
-        const bool v = !e || atoi(e) != 0;
-        if (!v) {
-            fprintf(stderr, "[lowbit-ink-off] GGML_CUDA_LOWBIT_INK=0: NVFP4 MoE kernels use the shared UE4M3 scale table and "
-                            "k_ait_mmq the cand staging (the int/v0.8-cand kernel paths)\n");
+        // default off (cand kernel paths) until the lowbit in-kernel swaps pass their speed gate; GGML_CUDA_LOWBIT_INK=1 opts in
+        const bool v = e && atoi(e) != 0;
+        if (v) {
+            fprintf(stderr, "[lowbit-ink-on] GGML_CUDA_LOWBIT_INK=1: NVFP4 MoE kernels use the in-kernel lowbit swaps (2a+2c, 3b)\n");
         }
         return v;
     }();
