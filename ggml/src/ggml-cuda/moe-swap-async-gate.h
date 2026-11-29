@@ -48,6 +48,12 @@ struct moe_swap_async_gate {
     bool decided() const {
         return phase == moe_swap_async_gate_phase::keep_blocking || phase == moe_swap_async_gate_phase::keep_async;
     }
+    void reset_window() {
+        n = 0;
+        wall_ms = 0.0;
+        plan_ms = 0.0;
+        after_prompt = false;
+    }
 
     // One finished scope: scope_ms = wall time since the previous scope, blocking_plan_ms = time the blocking
     // planner ran inside it (0 when no plan ran or the plan ran async), decode = the scope was a decode / verify

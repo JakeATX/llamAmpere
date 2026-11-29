@@ -7114,8 +7114,10 @@ build_graph:
     }
 
     // Window kind for the expert cache's decode-only host policies (GGML_MOE_SWAP_ASYNC_AUTO): every token an output,
-    // at most 8 tokens per sequence. A store into the session; nothing that is computed depends on it.
-    ggml_backend_sched_moe_cache_set_decode_window(sched.get(), !cparams.embeddings && n_outputs == (int32_t) ubatch.n_tokens &&
+    // at most 8 tokens per sequence, and not tagged as a prompt batch (a 1-token prompt tail is still a prompt).
+    ggml_backend_sched_moe_cache_set_decode_window(sched.get(),
+            decode_phase != LLAMA_DECODE_PHASE_PROMPT && !cparams.embeddings &&
+            n_outputs == (int32_t) ubatch.n_tokens &&
             ubatch.n_tokens <= 8 * std::max<uint32_t>(1, cparams.n_seq_max));
     bookkeep_stage.next(bookkeep_perf ? &bookkeep_perf->graph_submit_host_us : nullptr);
     // fork HOSTCPU-2: LLAMA_BOOKKEEP_SPLIT_DUMP=1 prints the backend of every node of the first small MTP no-output

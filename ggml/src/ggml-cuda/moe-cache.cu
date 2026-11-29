@@ -1322,6 +1322,7 @@ struct moe_cache_session {
     moe_swap_async_gate swap_async_gate;
     std::chrono::steady_clock::time_point swap_async_gate_last;
     bool swap_async_gate_started = false;
+    bool swap_async_gate_logged = false;
     double swap_async_gate_plan_ms = 0.0; // blocking planner time in the scope being measured
     // window kind of the graph being computed (set_decode_window; true when no hint arrives)
     std::atomic<bool> swap_window_decode{true};
@@ -9213,8 +9214,11 @@ static std::vector<moe_swap_pair> moe_cache_swap_plan(moe_cache_session & sessio
     }
     // own counter: the async planner runs on a snapshot whose swap_updates stays 0
     static std::atomic<uint64_t> residency_plans{0};
-    if (residency_mode && [] { const uint64_t k = residency_plans++; return k < 4 || k % 64 == 0; }()) {
+    static std::atomic<bool> residency_whole_warned{false};
+    if (residency_mode && !session.swap_whole && [] { const uint64_t k = residency_plans++; return k < 4 || k % 64 == 0; }()) {
         GGML_LOG_WARN("[moe-cache] swap residency scan: mode=%d checks=%zu\n", residency_mode, residency_checks);
+    } else if (residency_mode && session.swap_whole && !residency_whole_warned.exchange(true)) {
+        GGML_LOG_WARN("[moe-cache] swap residency scan: inactive (swap_whole=1 uses per-candidate map lookup)\n");
     }
     std::vector<pair> pairs;
     const size_t limit = (size_t)session.swap_max;
@@ -9846,7 +9850,8 @@ static void moe_cache_swap_step(moe_cache_session & session) {
                     gate.phase == moe_swap_async_gate_phase::keep_blocking ? "keep-blocking" : "measure-blocking",
                     gate.plan_share, gate.blocking_mean_ms, gate.async_mean_ms, gate.n_decisions, (unsigned long long) scope);
         }
-        if (!session.swap_async_gate_started) {
+        if (!session.swap_async_gate_logged) {
+            session.swap_async_gate_logged = true;
             GGML_LOG_WARN("[moe-cache] swap async gate: engaged windows=%u min_share=%.3f max_slowdown=%.3f recheck=%u (starts blocking, decode scopes only)\n",
                     gate.windows, gate.min_share, gate.max_slowdown, gate.recheck);
         }
@@ -9972,6 +9977,9 @@ static void moe_cache_swap_release(moe_cache_session & session) {
     session.swap_profile_strength = 0;
     session.swap_scopes = 0;
     session.swap_broken = false;
+    session.swap_async_gate_started = false;
+    session.swap_async_gate_plan_ms = 0.0;
+    session.swap_async_gate.reset_window();
 }
 
 static void moe_table_prefetch_release(moe_cache_session & session) {

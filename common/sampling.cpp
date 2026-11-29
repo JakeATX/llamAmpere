@@ -1609,11 +1609,11 @@ static bool grammar_allows(llama_sampler * grmr, llama_token token) {
 // generation) can follow; stops at a non-ASCII byte
 static std::string grammar_forced_text(llama_sampler * grmr, const grammar_draft_vocab & gv, size_t n_max) {
     std::string out;
-    llama_sampler * probe = llama_sampler_clone(grmr);
+    std::unique_ptr<llama_sampler, decltype(&llama_sampler_free)> probe(llama_sampler_clone(grmr), llama_sampler_free);
     while (out.size() < n_max) {
         bool can_end = false;
         for (const llama_token t : gv.eog) {
-            if (grammar_allows(probe, t)) {
+            if (grammar_allows(probe.get(), t)) {
                 can_end = true;
                 break;
             }
@@ -1625,7 +1625,7 @@ static std::string grammar_forced_text(llama_sampler * grmr, const grammar_draft
         char        c_ok = 0;
         llama_token t_ok = LLAMA_TOKEN_NULL;
         for (const auto & [c, t] : gv.bytes) {
-            if (grammar_allows(probe, t)) {
+            if (grammar_allows(probe.get(), t)) {
                 c_ok = c;
                 t_ok = t;
                 if (++n_ok > 1) {
@@ -1637,9 +1637,8 @@ static std::string grammar_forced_text(llama_sampler * grmr, const grammar_draft
             break;
         }
         out += c_ok;
-        llama_sampler_accept(probe, t_ok);
+        llama_sampler_accept(probe.get(), t_ok);
     }
-    llama_sampler_free(probe);
     return out;
 }
 

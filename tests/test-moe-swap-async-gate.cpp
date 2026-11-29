@@ -76,6 +76,16 @@ int main() {
         for (int i = 0; i < 10000; ++i) { CHECK(!g.on_scope(10.0, 5.0)); }
         CHECK(g.phase == phase::keep_blocking);
     }
+    {   // reset_window drops partial window and after_prompt without losing phase/decisions
+        moe_swap_async_gate g;
+        for (int i = 0; i < 64; ++i) { g.on_scope(10.0, 1.0); }
+        for (int i = 0; i < 20; ++i) { g.on_scope(9.0, 0.0); }
+        CHECK(g.phase == phase::trial_async && g.n == 20);
+        g.on_scope(400.0, 0.0, false);
+        CHECK(g.after_prompt && g.n == 0);
+        g.reset_window();
+        CHECK(g.phase == phase::trial_async && g.n == 0 && !g.after_prompt && g.wall_ms == 0.0 && g.plan_ms == 0.0);
+    }
     std::printf("test-moe-swap-async-gate: %s\n", g_fail ? "FAIL" : "OK");
     return g_fail ? 1 : 0;
 }

@@ -8838,11 +8838,12 @@ private:
                     if (ctx_dft && ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS) {
                         n_max = std::min(n_max, (int32_t) llama_n_rs_seq(ctx_dft));
                     }
+                    const bool first_grammar = s->stats.t_grammar_us == 0;
                     const auto gs = common_sampler_grammar_draft(s->smpl.get(), vocab, s->spec_draft, s->spec_draft_q, n_max, grammar_draft_vocab);
                     s->stats.n_grammar_cut    += gs.n_cut;
                     s->stats.n_grammar_forced += gs.n_forced;
                     s->stats.t_grammar_us     += gs.t_us;
-                    if (gs.t_us > 0 && s->stats.n_draft_verif_steps == 0) {
+                    if (gs.t_us > 0 && first_grammar) {
                         SLT_WRN(*s, "spec grammar forced: engaged (cut %d, forced %d this round)\n", gs.n_cut, gs.n_forced);
                     }
                 }
