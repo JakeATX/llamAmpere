@@ -827,7 +827,16 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         ggml_tensor * kp_mm = layer.attn_k_conv_proj ? build_lora_mm(layer.attn_k_conv_proj, inputs[1]) : nullptr;
         ggml_tensor * v_mm  = build_lora_mm(layer.wv, inputs[2]);
         ggml_tensor * vp_mm = layer.attn_v_conv_proj ? build_lora_mm(layer.attn_v_conv_proj, inputs[2]) : nullptr;
-        if (mm_order && small_batch) {
+        // [SINKLAST] LLAMA_INKLING2_SINK_LAST=1 (default off): the sink projection goes last, so a run of same-format
+        // q/r/gate/k/v products (e.g. AI8H next to a Q8_0 sink_proj) stays back to back for the grouped kernels
+        static const bool sink_last = [] { const char * e = getenv("LLAMA_INKLING2_SINK_LAST"); return e && atoi(e) != 0; }();
+        if (mm_order && small_batch && sink_last) {
+            for (ggml_tensor * t : { q_mm, r_mm, g_mm, k_mm, kp_mm, v_mm, vp_mm, s_mm }) {
+                if (t) {
+                    ggml_build_forward_expand(gf, t);
+                }
+            }
+        } else if (mm_order && small_batch) {
             for (ggml_tensor * t : { q_mm, r_mm, s_mm, g_mm, k_mm, kp_mm, v_mm, vp_mm }) {
                 if (t) {
                     ggml_build_forward_expand(gf, t);
