@@ -253,18 +253,9 @@ static bool ggml_cuda_top_k_tiled(ggml_cuda_pool & pool, const float * src, int 
     }
     ggml_cuda_pool_alloc<float> cand_val(pool, (size_t) nrows * ncand);
     ggml_cuda_pool_alloc<int>   cand_idx(pool, (size_t) nrows * ncand);
-    ggml_cuda_pool_alloc<int>   order   (pool, (size_t) nrows * ncand);
 
     if (tile_select && topk_tile_select_launch(src, cand_val.get(), cand_idx.get(), ncols, nrows, ntiles, k, tile, stream)) {
-        // same candidates in the same order as topk_tile; k < 128 (samplers, routing) keeps the argsort below
-        if (ggml_cuda_top_k_tie_key() && ntiles >= 2 && k >= 128) {
-            int n2 = 1;
-            while (n2 < ncand) { n2 *= 2; }
-            topk_merge_keys<<<nrows, TOPK_BLOCK, 0, stream>>>(cand_val.get(), cand_idx.get(), dst, ncols, ntiles, k, tile, n2);
-            CUDA_CHECK(cudaGetLastError());
-            ggml_cuda_top_k_tie_key_note(g_topk_tie_note_merge, "multi-tile key merge", ncols, nrows, k);
-            return true;
-        }
+        // same candidates in the same order as topk_tile
     } else if (tile == TOPK_TILE_WIDE) {
         topk_tile<TOPK_TILE_WIDE, TOPK_BLOCK><<<nrows * ntiles, TOPK_BLOCK, 0, stream>>>(
                 src, cand_val.get(), cand_idx.get(), ncols, ntiles, k);
@@ -272,6 +263,16 @@ static bool ggml_cuda_top_k_tiled(ggml_cuda_pool & pool, const float * src, int 
         topk_tile<TOPK_TILE, TOPK_BLOCK><<<nrows * ntiles, TOPK_BLOCK, 0, stream>>>(
                 src, cand_val.get(), cand_idx.get(), ncols, ntiles, k);
     }
+    // k < 128 (samplers, routing) keeps the argsort below
+    if (ggml_cuda_top_k_tie_key() && ntiles >= 2 && k >= 128) {
+        int n2 = 1;
+        while (n2 < ncand) { n2 *= 2; }
+        topk_merge_keys<<<nrows, TOPK_BLOCK, 0, stream>>>(cand_val.get(), cand_idx.get(), dst, ncols, ntiles, k, tile, n2);
+        CUDA_CHECK(cudaGetLastError());
+        ggml_cuda_top_k_tie_key_note(g_topk_tie_note_merge, "multi-tile key merge", ncols, nrows, k);
+        return true;
+    }
+    ggml_cuda_pool_alloc<int> order(pool, (size_t) nrows * ncand);
     argsort_f32_i32_cuda_bitonic(cand_val.get(), order.get(), ncand, nrows,
             GGML_SORT_ORDER_DESC, stream);
     topk_unmap<<<nrows, TOPK_BLOCK, 0, stream>>>(cand_idx.get(), order.get(), dst, ncand, k);
