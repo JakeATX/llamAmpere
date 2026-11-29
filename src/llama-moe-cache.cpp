@@ -1032,7 +1032,11 @@ struct llama_moe_cache::impl {
         }
 
         if (!no_alloc) {
-            ramlock = llama_moe_ramlock::from_env((int32_t) layers.size(), (int32_t) model.hparams.n_expert);
+            if (model.moe_arena_size() == 0) {
+                ramlock = llama_moe_ramlock::from_env((int32_t) layers.size(), (int32_t) model.hparams.n_expert);
+            } else if (const char * g = getenv("LLAMA_MOE_RAM_LOCK_GIB"); g && atof(g) > 0.0) {
+                LLAMA_LOG_WARN("%s: [RAMLOCK] skipped: host experts are already pinned in the MoE arena\n", __func__);
+            }
             if (ramlock) {
                 for (const group & g : groups) {
                     for (int32_t il : g.layers) {
