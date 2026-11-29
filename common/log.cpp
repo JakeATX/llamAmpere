@@ -589,6 +589,13 @@ void common_log_default_callback(enum ggml_log_level level, const char * text, v
             verbosity = LOG_LEVEL_INFO;
         }
     }
+    // [U0] the GGML_CUDA_TC_RATE_PROBE line (printed only when the opt-in probe is set) must show at the default verbosity.
+    // It prints once (call_once) during the first backend init, inside the --fit pass, where common/fit.cpp's log guard
+    // hands INFO lines on as DEBUG: accept both levels and print it as INFO.
+    if ((level == GGML_LOG_LEVEL_INFO || level == GGML_LOG_LEVEL_DEBUG) && strstr(text, "[TC_RATE] ") != nullptr) {
+        verbosity = LOG_LEVEL_INFO;
+        level     = GGML_LOG_LEVEL_INFO;
+    }
     if (verbosity <= common_log_verbosity_thold) {
         common_log_add(common_log_main(), level, "%s", text);
     }
