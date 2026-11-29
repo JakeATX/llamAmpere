@@ -21,8 +21,9 @@ enum ai4_v3_ldlq_mode {
     AI4_V3_LDLQ_MM_VITERBI = 1, // Inter-128 Block-LDLQ + intra-128 MM-Viterbi proximal polish on exact S_ch
     AI4_V3_LDLQ_SUBBLK16   = 2, // Inter-128 Block-LDLQ + intra-128 sub-block windowed Viterbi-LDLQ (blk_w=16)
     AI4_V3_LDLQ_SUBBLK32   = 3, // Inter-128 Block-LDLQ + intra-128 sub-block windowed Viterbi-LDLQ (blk_w=32)
-    AI4_V3_LDLQ_AUTO       = 4, // Per-format optimal: AIF25 SUBBLK16/MM; AITk auto-switches to BLK8 on outlier Hessians
-    AI4_V3_LDLQ_BLK8       = 5, // Inter-128 Block-LDLQ + intra-128 8-col tile-to-tile LDLQ for AITk (0 broken tiles)
+    AI4_V3_LDLQ_AUTO       = 4, // Default: AIF25 SUBBLK16/MM; AITk preserves blk128 + MM-Viterbi unchanged
+    AI4_V3_LDLQ_BLK8       = 5, // Explicit: inter-128 Block-LDLQ + intra-128 8-col tile-to-tile LDLQ for AITk
+    AI4_V3_LDLQ_AUTO_BLK8  = 6, // Opt-in auto: AITk switches to BLK8 on outlier Hessians (max/med>500 or gain>1.5 dB), else MM
 };
 
 struct ai4_v3_encode_opts {

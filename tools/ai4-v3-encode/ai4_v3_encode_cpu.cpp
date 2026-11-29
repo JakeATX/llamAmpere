@@ -303,7 +303,9 @@ static double build_intra128_subblock_g(
         }
         if (!cholesky_solve_spd_f64(Sk, bw, RHS, k0)) {
             for (int r = 0; r < bw; ++r) Sk[(size_t) r * (size_t) bw + (size_t) r] += lam_fallback;
-            cholesky_solve_spd_f64(Sk, bw, RHS, k0);
+            if (!cholesky_solve_spd_f64(Sk, bw, RHS, k0)) {
+                std::fill(RHS.begin(), RHS.end(), 0.0);
+            }
         }
         for (int i = 0; i < k0; ++i) {
             for (int r = 0; r < bw; ++r) {
@@ -409,7 +411,7 @@ static double compute_diag_max_over_med_f64(const double * diag, int64_t K) {
 bool ai4_v3_plan_prefers_aitk_blk8(const ai4_v3_hess_plan * plan, const ai4_v3_encode_opts & opts) {
     if (!plan || !plan->for_aitk || plan->G_sub8.empty()) return false;
     if (opts.ldlq_mode == AI4_V3_LDLQ_BLK8) return true;
-    if (opts.ldlq_mode == AI4_V3_LDLQ_AUTO) {
+    if (opts.ldlq_mode == AI4_V3_LDLQ_AUTO_BLK8) {
         if (plan->h_diag_max_over_med > 500.0) return true;
         for (float g8 : plan->intra_gain_blk8_db) {
             if (g8 > 1.5f) return true;
@@ -1023,7 +1025,7 @@ static void cpu_aif25_encode_chunk128(
     if (plan) {
         if (opts.ldlq_mode == AI4_V3_LDLQ_SUBBLK16) use_subblk = 16;
         else if (opts.ldlq_mode == AI4_V3_LDLQ_SUBBLK32) use_subblk = 32;
-        else if (opts.ldlq_mode == AI4_V3_LDLQ_AUTO && plan->intra_gain_db[(size_t) ch] > 0.45f) use_subblk = 16;
+        else if ((opts.ldlq_mode == AI4_V3_LDLQ_AUTO || opts.ldlq_mode == AI4_V3_LDLQ_AUTO_BLK8) && plan->intra_gain_db[(size_t) ch] > 0.45f) use_subblk = 16;
     }
 
     uint16_t st_roll[64];
@@ -1082,7 +1084,7 @@ static void cpu_aif25_encode_chunk128(
 
     // Optional MM-Viterbi proximal polish on exact S_ch (ZERO broken boundaries, strictly monotonic!)
     if (plan && opts.mm_iters > 0 &&
-        (opts.ldlq_mode == AI4_V3_LDLQ_MM_VITERBI || opts.ldlq_mode == AI4_V3_LDLQ_AUTO)) {
+        (opts.ldlq_mode == AI4_V3_LDLQ_MM_VITERBI || opts.ldlq_mode == AI4_V3_LDLQ_AUTO || opts.ldlq_mode == AI4_V3_LDLQ_AUTO_BLK8)) {
         const float * S128 = plan->S_ch.data() + (size_t) ch * 128u * 128u;
         const double lam_max = (double) plan->S_lam_max[(size_t) ch];
         float e[128], g[128], z[128], zp[128], qc[128], ec[128];
@@ -1691,11 +1693,12 @@ static bool cpu_encode_rotated_ex(
                                     e8[a] = w_orig[r * 128 + ct * 8 + a] - dr * q128[r * 8 + a];
                                 }
                                 float * yr = y_work + r * 128;
-                                for (int a = 0; a < 8; ++a) {
-                                    const float ea = e8[a];
-                                    if (ea == 0.0f) continue;
-                                    const float * ga = G_sub8_ch + (size_t) (ct * 8 + a) * 128u;
-                                    for (int c = c_next; c < 128; ++c) yr[c] += ea * ga[c];
+                                for (int c = c_next; c < 128; ++c) {
+                                    float acc = yr[c];
+                                    for (int a = 0; a < 8; ++a) {
+                                        acc = std::fma(e8[a], G_sub8_ch[(size_t) (ct * 8 + a) * 128u + (size_t) c], acc);
+                                    }
+                                    yr[c] = acc;
                                 }
                             }
                         }
@@ -1804,7 +1807,7 @@ static bool cpu_encode_rotated_ex(
 
                     // Optional intra-128 MM-Viterbi proximal polish on exact S_ch (only when blk8 is NOT active)
                     if (!use_blk8 && plan && !plan->S_ch.empty() && opts.mm_iters > 0 &&
-                        (opts.ldlq_mode == AI4_V3_LDLQ_MM_VITERBI || opts.ldlq_mode == AI4_V3_LDLQ_AUTO)) {
+                        (opts.ldlq_mode == AI4_V3_LDLQ_MM_VITERBI || opts.ldlq_mode == AI4_V3_LDLQ_AUTO || opts.ldlq_mode == AI4_V3_LDLQ_AUTO_BLK8)) {
                         const float * S128 = plan->S_ch.data() + (size_t) ch * 128u * 128u;
                         const float inv_lam = 1.0f / std::max(1e-12f, plan->S_lam_max[(size_t) ch]);
                         std::vector<float> E_best((size_t) M * 128u), G_best((size_t) M * 128u), Z((size_t) M * 128u);

@@ -343,7 +343,7 @@ def main() -> int:
     ap.add_argument("--enc-bin", required=True, help="Path to ai4-v3-encode binary")
     ap.add_argument("--lib-ggml", required=True, help="Path to libggml-base.so for CPU dequant verification")
     ap.add_argument("--hess-dir", default=None, help="Optional directory containing full (.triu.f32 / .f64.bin) or diagonal (.diag.f64) Hessians for FP64 Hessian-LDLQ")
-    ap.add_argument("--ldlq-mode", default="auto", choices=["auto", "blk128", "mm", "sub16", "sub32"], help="Intra-128 Hessian-LDLQ mode (default: auto)")
+    ap.add_argument("--ldlq-mode", default="auto", choices=["auto", "blk128", "blk8", "auto_blk8", "mm", "sub16", "sub32"], help="Intra-128 Hessian-LDLQ mode (default: auto)")
     ap.add_argument("--mm-iters", type=int, default=2, help="Intra-128 MM-Viterbi proximal iterations")
     ap.add_argument("--refine-passes", type=int, default=2, help="Span scale + Viterbi refinement passes (1 or 2)")
     ap.add_argument("--cos-guard", type=float, default=0.945, help="Unweighted min_cos guard for adaptive damping")

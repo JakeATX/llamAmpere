@@ -1336,6 +1336,7 @@ static __global__ void __launch_bounds__(256, 1) k_v3_aitk_encode_chunk128(
 
             if ((n & 15) == 15) {
                 const float ref = cur[0];
+                __syncthreads();
                 if (ref < 1e20f && ref > -1e20f) {
                     for (int gn = tid; gn < G; gn += 256) cur[gn] -= ref;
                     __syncthreads();
@@ -1507,6 +1508,7 @@ static __global__ void __launch_bounds__(256, 1) k_v3_aitk_encode_chunk128_blk8(
 
                 if ((n & 15) == 15) {
                     const float ref = cur[0];
+                    __syncthreads();
                     if (ref < 1e20f && ref > -1e20f) {
                         for (int gn = tid; gn < G; gn += 256) cur[gn] -= ref;
                         __syncthreads();
@@ -1962,7 +1964,7 @@ static int gpu_encode_impl(
             if (!plan) return 0;
             if (opts.ldlq_mode == AI4_V3_LDLQ_SUBBLK16) return 16;
             if (opts.ldlq_mode == AI4_V3_LDLQ_SUBBLK32) return 32;
-            if (opts.ldlq_mode == AI4_V3_LDLQ_AUTO && plan->intra_gain_db[(size_t) ch] > 0.45f) return 16;
+            if ((opts.ldlq_mode == AI4_V3_LDLQ_AUTO || opts.ldlq_mode == AI4_V3_LDLQ_AUTO_BLK8) && plan->intra_gain_db[(size_t) ch] > 0.45f) return 16;
             return 0;
         };
 
@@ -2009,7 +2011,7 @@ static int gpu_encode_impl(
 
                             // Optional MM-Viterbi proximal polish on exact S_ch (ZERO broken boundaries, strictly monotonic!)
                             if (sbw == 0 && plan && d_S_all && opts.mm_iters > 0 &&
-                                (opts.ldlq_mode == AI4_V3_LDLQ_MM_VITERBI || opts.ldlq_mode == AI4_V3_LDLQ_AUTO)) {
+                                (opts.ldlq_mode == AI4_V3_LDLQ_MM_VITERBI || opts.ldlq_mode == AI4_V3_LDLQ_AUTO || opts.ldlq_mode == AI4_V3_LDLQ_AUTO_BLK8)) {
                                 const float * d_Sch = d_S_all + (size_t) ch * 128u * 128u;
                                 const float inv_lam = 1.0f / std::max(1e-12f, plan->S_lam_max[(size_t) ch]);
                                 for (int it = 0; it < opts.mm_iters; ++it) {
@@ -2098,10 +2100,12 @@ static int gpu_encode_impl(
             const bool use_blk8 = use_ldlq && (d_Gsub8 != nullptr) && ai4_v3_plan_prefers_aitk_blk8(plan, opts);
             const float one = 1.0f, zero = 0.0f;
 
-            // Opt into 64 KB dynamic SMEM once for k=3 (sm_80/sm_86 supports up to 100 KB; blk8 uses 64 KB + 10.5 KB static = 74.5 KB!)
+            // Opt into 64 KB dynamic SMEM per device for k=3 (sm_80/sm_86 supports up to 100 KB; blk8 uses 64 KB + 10.5 KB static = 74.5 KB!)
             if (kbits == 3) {
-                static bool k3_attr_set = false;
-                if (!k3_attr_set) {
+                static int k3_attr_dev = -1;
+                int cur_dev = 0;
+                V3_CU_CHECK(cudaGetDevice(&cur_dev));
+                if (k3_attr_dev != cur_dev) {
                     V3_CU_CHECK(cudaFuncSetAttribute(
                         k_v3_aitk_encode_chunk128<3, 0x87D8D12Du>,
                         cudaFuncAttributeMaxDynamicSharedMemorySize, 65536));
@@ -2114,7 +2118,7 @@ static int gpu_encode_impl(
                     V3_CU_CHECK(cudaFuncSetAttribute(
                         k_v3_aitk_encode_chunk128_blk8<3, 0x87D8D12Du>,
                         cudaFuncAttributePreferredSharedMemoryCarveout, 100));
-                    k3_attr_set = true;
+                    k3_attr_dev = cur_dev;
                 }
             }
 
@@ -2180,7 +2184,7 @@ static int gpu_encode_impl(
                         if (rc != 0) break;
 
                         if (!use_blk8 && use_ldlq && plan && d_S_all && opts.mm_iters > 0 &&
-                            (opts.ldlq_mode == AI4_V3_LDLQ_MM_VITERBI || opts.ldlq_mode == AI4_V3_LDLQ_AUTO)) {
+                            (opts.ldlq_mode == AI4_V3_LDLQ_MM_VITERBI || opts.ldlq_mode == AI4_V3_LDLQ_AUTO || opts.ldlq_mode == AI4_V3_LDLQ_AUTO_BLK8)) {
                             const float * d_Sch = d_S_all + (size_t) ch * 128u * 128u;
                             const float inv_lam = 1.0f / std::max(1e-12f, plan->S_lam_max[(size_t) ch]);
                             for (int it = 0; it < opts.mm_iters && rc == 0; ++it) {

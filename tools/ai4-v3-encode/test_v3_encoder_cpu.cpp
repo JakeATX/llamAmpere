@@ -300,14 +300,17 @@ static void test_qwen35_gdn_permutation() {
 }
 
 static void test_aitk_blk8_extreme_outlier_and_u2_span() {
-    printf("[test-v3-encoder-cpu] 6. AITk blk8 intra-128 tile-LDLQ on 100,000x rank-1 outlier Hessian + AUTO trigger + U2 span...\n");
+    printf("[test-v3-encoder-cpu] 6. AITk blk8 (k=2/3/4/5, U2, U2_512, diagH) + AUTO preservation + isolated U2 cross-span...\n");
     std::mt19937 rng(20261129);
     std::normal_distribution<float> nd(0.0f, 0.04f);
 
-    struct Case { ggml_type t; int64_t M; int64_t K; const char * name; };
+    struct Case { ggml_type t; int64_t M; int64_t K; double min_cos_floor; const char * name; };
     const Case cases[] = {
-        { GGML_TYPE_AIT3_U2, 16, 1280, "ait3_u2(2span)" },
-        { GGML_TYPE_AIT5_U,  16,  512, "ait5_u"         },
+        { GGML_TYPE_AIT2_U2,     16, 1280, 0.94, "ait2_u2(2span)" },
+        { GGML_TYPE_AIT3_U2,     16, 1280, 0.97, "ait3_u2(2span)" },
+        { GGML_TYPE_AIT4_U2,     16, 1280, 0.99, "ait4_u2(2span)" },
+        { GGML_TYPE_AIT3_U2_512, 16, 1024, 0.97, "ait3_u2_512"    },
+        { GGML_TYPE_AIT5_U,      16,  512, 0.995, "ait5_u"        },
     };
 
     for (const auto & cs : cases) {
@@ -317,7 +320,7 @@ static void test_aitk_blk8_extreme_outlier_and_u2_span() {
         std::vector<float> W((size_t) M * (size_t) K);
         for (auto & x : W) x = nd(rng);
 
-        // Flat H = I must NOT trigger blk8 in AUTO mode
+        // Flat H = I must NOT trigger blk8 in AUTO or AUTO_BLK8 mode
         std::vector<double> H_flat((size_t) K * (size_t) K, 0.0);
         for (int64_t i = 0; i < K; ++i) H_flat[(size_t) i * (size_t) K + (size_t) i] = 1.0;
         ai4_v3_hess_plan plan_flat;
@@ -325,38 +328,42 @@ static void test_aitk_blk8_extreme_outlier_and_u2_span() {
               "flat plan build");
         ai4_v3_encode_opts o_auto;
         o_auto.ldlq_mode = AI4_V3_LDLQ_AUTO; o_auto.mm_iters = 0; o_auto.refine_passes = 2;
-        CHECK(!ai4_v3_plan_prefers_aitk_blk8(&plan_flat, o_auto), "AUTO stays off blk8 on flat H=I");
+        ai4_v3_encode_opts o_auto8 = o_auto;
+        o_auto8.ldlq_mode = AI4_V3_LDLQ_AUTO_BLK8;
+        CHECK(!ai4_v3_plan_prefers_aitk_blk8(&plan_flat, o_auto),  "AUTO stays off blk8 on flat H=I");
+        CHECK(!ai4_v3_plan_prefers_aitk_blk8(&plan_flat, o_auto8), "AUTO_BLK8 stays off blk8 on flat H=I");
 
         // Extreme rank-1 100,000x single-channel outlier Hessian (models Qwen 27B blk.3.attn_q ch 3994!)
         std::vector<double> H_out((size_t) K * (size_t) K, 0.0);
         for (int64_t i = 0; i < K; ++i) H_out[(size_t) i * (size_t) K + (size_t) i] = 1.0;
-        const int64_t hot_col = (K >= 1280) ? 173 : 173; // inside chunk 1 (cols 128..255)
+        const int64_t hot_col = 173; // inside chunk 1 (cols 128..255)
         H_out[(size_t) hot_col * (size_t) K + (size_t) hot_col] = 100000.0;
-        // Also add mild cross-span coupling so U2 span re-propagation is exercised on K=1280
-        for (int64_t i = 0; i < K; ++i) {
-            if (i == hot_col) continue;
-            const double c = (i == (hot_col + 640) % K) ? 200.0 : 0.0;
-            if (c != 0.0) {
-                H_out[(size_t) hot_col * (size_t) K + (size_t) i] = c;
-                H_out[(size_t) i * (size_t) K + (size_t) hot_col] = c;
-                H_out[(size_t) i * (size_t) K + (size_t) i] += 5.0;
-            }
+        if (K >= 1024) {
+            const int64_t partner = (hot_col + (K == 1024 ? 512 : 640)) % K;
+            H_out[(size_t) hot_col * (size_t) K + (size_t) partner] = 200.0;
+            H_out[(size_t) partner * (size_t) K + (size_t) hot_col] = 200.0;
+            H_out[(size_t) partner * (size_t) K + (size_t) partner] += 5.0;
         }
 
         ai4_v3_hess_plan plan;
         CHECK(ai4_v3_build_hess_plan_fp64(H_out.data(), K, ai4_v3_rot_size(cs.t, K), cs.t, 0.01, nullptr, plan),
               "outlier plan build");
         CHECK(plan.h_diag_max_over_med > 50000.0, "h_diag_max_over_med detects 100,000x outlier");
-        CHECK(ai4_v3_plan_prefers_aitk_blk8(&plan, o_auto), "AUTO selects blk8 on 100,000x outlier Hessian");
+        // Default AUTO must preserve existing AITk behavior (NO silent default flip!)
+        CHECK(!ai4_v3_plan_prefers_aitk_blk8(&plan, o_auto), "default AUTO does NOT silently flip to blk8");
+        // Opt-in AUTO_BLK8 triggers blk8 on outlier Hessian
+        CHECK(ai4_v3_plan_prefers_aitk_blk8(&plan, o_auto8), "AUTO_BLK8 selects blk8 on 100,000x outlier Hessian");
 
         ai4_v3_encode_opts o128 = o_auto; o128.ldlq_mode = AI4_V3_LDLQ_BLK128;
         ai4_v3_encode_opts o8   = o_auto; o8.ldlq_mode   = AI4_V3_LDLQ_BLK8;
 
-        std::vector<uint8_t> b128(nb), b8(nb), bauto(nb);
-        CHECK(ai4_v3_cpu_encode_tensor_ex(cs.t, W.data(), M, K, &plan, nullptr, o128,   b128.data(),  nb), "blk128 encode");
-        CHECK(ai4_v3_cpu_encode_tensor_ex(cs.t, W.data(), M, K, &plan, nullptr, o8,     b8.data(),    nb), "blk8 encode");
-        CHECK(ai4_v3_cpu_encode_tensor_ex(cs.t, W.data(), M, K, &plan, nullptr, o_auto, bauto.data(), nb), "auto encode");
-        CHECK(memcmp(b8.data(), bauto.data(), nb) == 0, "AUTO matches explicit blk8 byte-for-byte on outlier");
+        std::vector<uint8_t> b128(nb), b8(nb), bauto(nb), bauto8(nb);
+        CHECK(ai4_v3_cpu_encode_tensor_ex(cs.t, W.data(), M, K, &plan, nullptr, o128,    b128.data(),   nb), "blk128 encode");
+        CHECK(ai4_v3_cpu_encode_tensor_ex(cs.t, W.data(), M, K, &plan, nullptr, o8,      b8.data(),     nb), "blk8 encode");
+        CHECK(ai4_v3_cpu_encode_tensor_ex(cs.t, W.data(), M, K, &plan, nullptr, o_auto,  bauto.data(),  nb), "auto encode");
+        CHECK(ai4_v3_cpu_encode_tensor_ex(cs.t, W.data(), M, K, &plan, nullptr, o_auto8, bauto8.data(), nb), "auto_blk8 encode");
+        CHECK(memcmp(b128.data(), bauto.data(),  nb) == 0, "default AUTO matches blk128 (zero silent flip)");
+        CHECK(memcmp(b8.data(),   bauto8.data(), nb) == 0, "AUTO_BLK8 matches explicit blk8 byte-for-byte on outlier");
 
         auto eval_h_err = [&](const std::vector<uint8_t> & buf) -> std::pair<double, double> {
             std::vector<float> deq((size_t) M * (size_t) K);
@@ -387,11 +394,93 @@ static void test_aitk_blk8_extreme_outlier_and_u2_span() {
         auto [db128, rel128] = eval_h_err(b128);
         auto [db8,   rel8]   = eval_h_err(b8);
         const double err_red_pct = (1.0 - rel8 / std::max(rel128, 1e-30)) * 100.0;
-        const auto st8 = ai4_v3_verify_dequant_cpu(cs.t, W.data(), b8.data(), nb, M, K, 0.90, true);
+        const auto st8 = ai4_v3_verify_dequant_cpu(cs.t, W.data(), b8.data(), nb, M, K, cs.min_cos_floor, true);
         printf("  %-14s 100,000x outlier: blk128=%.2f dB -> blk8=%.2f dB (error reduction = -%.1f%%, min_cos=%.5f, NaNs=%lld)\n",
                cs.name, db128, db8, err_red_pct, st8.min_cos, (long long) st8.nan_count);
-        CHECK(st8.nan_count == 0, "0 NaNs in blk8");
+        CHECK(st8.ok, "blk8 passes unweighted min_cos floor and 0 NaNs");
         CHECK(err_red_pct > 50.0, "blk8 cuts outlier H-weighted error by >50%% vs blk128");
+    }
+
+    // Diagonal-imatrix AIT3_U test with blk8 (verifies diag_fp64 populates G_sub8 & improves weighted error)
+    {
+        const int64_t M = 16, K = 512;
+        const size_t nb = ai4_v3_tensor_nbytes(GGML_TYPE_AIT3_U, M, K);
+        std::vector<float> W((size_t) M * (size_t) K);
+        for (auto & x : W) x = nd(rng);
+        std::vector<double> h_diag((size_t) K, 1.0);
+        h_diag[42] = 50000.0;
+        h_diag[300] = 20000.0;
+        ai4_v3_hess_plan plan_d;
+        CHECK(ai4_v3_build_hess_plan_diag_fp64(h_diag.data(), K, ai4_v3_rot_size(GGML_TYPE_AIT3_U, K), GGML_TYPE_AIT3_U, 0.01, nullptr, plan_d),
+              "diag_fp64 plan build for AIT3_U");
+        CHECK(plan_d.for_aitk && !plan_d.G_sub8.empty() && plan_d.h_diag_max_over_med > 20000.0, "diag_fp64 populates G_sub8");
+        ai4_v3_encode_opts o128, o8;
+        o128.ldlq_mode = AI4_V3_LDLQ_BLK128; o128.mm_iters = 0; o128.refine_passes = 2;
+        o8.ldlq_mode   = AI4_V3_LDLQ_BLK8;   o8.mm_iters   = 0; o8.refine_passes   = 2;
+        std::vector<uint8_t> b128(nb), b8(nb);
+        CHECK(ai4_v3_cpu_encode_tensor_ex(GGML_TYPE_AIT3_U, W.data(), M, K, &plan_d, nullptr, o128, b128.data(), nb), "diag blk128");
+        CHECK(ai4_v3_cpu_encode_tensor_ex(GGML_TYPE_AIT3_U, W.data(), M, K, &plan_d, nullptr, o8,   b8.data(),   nb), "diag blk8");
+        auto eval_diag = [&](const std::vector<uint8_t> & buf) -> double {
+            std::vector<float> deq((size_t) M * (size_t) K);
+            CHECK(ggml_ai4_dequantize_slab(GGML_TYPE_AIT3_U, buf.data(), K, 0, deq.data()), "diag deq");
+            double sig = 0.0, err = 0.0;
+            for (int64_t r = 0; r < M; ++r) {
+                for (int64_t c = 0; c < K; ++c) {
+                    const double w = W[(size_t) r * (size_t) K + (size_t) c];
+                    const double e = w - deq[(size_t) r * (size_t) K + (size_t) c];
+                    sig += h_diag[(size_t) c] * w * w;
+                    err += h_diag[(size_t) c] * e * e;
+                }
+            }
+            return err / std::max(sig, 1e-30);
+        };
+        const double r128 = eval_diag(b128), r8 = eval_diag(b8);
+        const double red = (1.0 - r8 / std::max(r128, 1e-30)) * 100.0;
+        const auto st8 = ai4_v3_verify_dequant_cpu(GGML_TYPE_AIT3_U, W.data(), b8.data(), nb, M, K, 0.97, true);
+        printf("  ait3_u(diagH)  50,000x outlier: error reduction = -%.1f%%, min_cos=%.5f\n", red, st8.min_cos);
+        CHECK(st8.ok && red > 40.0, "diagH AIT3_U blk8 cuts error >40%% and passes min_cos");
+    }
+
+    // Isolated U2 cross-span propagation test: couple ONLY chunk 0 (col 17, first unit of span 0) to chunk 5 (col 657, span 1)!
+    {
+        const int64_t M = 16, K = 1280;
+        const size_t nb = ai4_v3_tensor_nbytes(GGML_TYPE_AIT3_U2, M, K);
+        std::vector<float> W((size_t) M * (size_t) K);
+        for (auto & x : W) x = nd(rng);
+        std::vector<double> H_xs((size_t) K * (size_t) K, 0.0);
+        for (int64_t i = 0; i < K; ++i) H_xs[(size_t) i * (size_t) K + (size_t) i] = 1.0;
+        // Rank-1 coupling strictly between chunk 0 (col 17) and chunk 5 (col 657 = span 1 start + 17)
+        const int64_t c0 = 17, c1 = 657;
+        const double w_xs = 100.0;
+        H_xs[(size_t) c0 * (size_t) K + (size_t) c0] += w_xs * w_xs;
+        H_xs[(size_t) c1 * (size_t) K + (size_t) c1] += w_xs * w_xs;
+        H_xs[(size_t) c0 * (size_t) K + (size_t) c1] += w_xs * w_xs;
+        H_xs[(size_t) c1 * (size_t) K + (size_t) c0] += w_xs * w_xs;
+
+        ai4_v3_hess_plan plan_xs;
+        CHECK(ai4_v3_build_hess_plan_fp64(H_xs.data(), K, ai4_v3_rot_size(GGML_TYPE_AIT3_U2, K), GGML_TYPE_AIT3_U2, 0.01, nullptr, plan_xs),
+              "isolated U2 cross-span plan build");
+        ai4_v3_encode_opts o_u, o_h;
+        o_u.ldlq_mode = AI4_V3_LDLQ_BLK128; o_u.mm_iters = 0; o_u.refine_passes = 2;
+        o_h.ldlq_mode = AI4_V3_LDLQ_BLK128; o_h.mm_iters = 0; o_h.refine_passes = 2;
+        std::vector<uint8_t> bu(nb), bh(nb);
+        CHECK(ai4_v3_cpu_encode_tensor_ex(GGML_TYPE_AIT3_U2, W.data(), M, K, nullptr,  nullptr, o_u, bu.data(), nb), "xspan unwt");
+        CHECK(ai4_v3_cpu_encode_tensor_ex(GGML_TYPE_AIT3_U2, W.data(), M, K, &plan_xs, nullptr, o_h, bh.data(), nb), "xspan blk128");
+        auto coupled_err = [&](const std::vector<uint8_t> & buf) -> double {
+            std::vector<float> deq((size_t) M * (size_t) K);
+            CHECK(ggml_ai4_dequantize_slab(GGML_TYPE_AIT3_U2, buf.data(), K, 0, deq.data()), "xspan deq");
+            double e2 = 0.0;
+            for (int64_t r = 0; r < M; ++r) {
+                const double e0 = W[(size_t) r * (size_t) K + (size_t) c0] - deq[(size_t) r * (size_t) K + (size_t) c0];
+                const double e1 = W[(size_t) r * (size_t) K + (size_t) c1] - deq[(size_t) r * (size_t) K + (size_t) c1];
+                e2 += (e0 + e1) * (e0 + e1);
+            }
+            return e2;
+        };
+        const double eu = coupled_err(bu), eh = coupled_err(bh);
+        const double red = (1.0 - eh / std::max(eu, 1e-30)) * 100.0;
+        printf("  ait3_u2 isolated chunk0->span1 cross-span (cols 17<->657): coupled error reduction = -%.1f%%\n", red);
+        CHECK(red > 70.0, "isolated U2 chunk 0 -> span 1 cross-span LDLQ cuts coupled error by >70%%");
     }
 }
 
