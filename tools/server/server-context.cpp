@@ -1163,19 +1163,28 @@ struct server_slot {
     }
 
     // before a checkpoint: a prefaulted buffer becomes the spare unless the spare already fits
-    void ckpt_prefault_take() {
+    bool ckpt_prefault_take(size_t * pf_bytes = nullptr, int64_t * pf_wait_us = nullptr) {
         const size_t need = ckpt_size_next();
         if (!ckpt_pf_next.valid() || ckpt_fits(ckpt_spare, need)) {
-            return;
+            return false;
         }
+        const int64_t t0 = ggml_time_us();
         try {
             std::vector<uint8_t> buf = ckpt_pf_next.get();
             if (ckpt_fits(buf, need) || ckpt_spare.empty()) {
+                if (pf_bytes) {
+                    *pf_bytes = buf.size();
+                }
+                if (pf_wait_us) {
+                    *pf_wait_us = ggml_time_us() - t0;
+                }
                 ckpt_spare = std::move(buf);
+                return true;
             }
         } catch (const std::exception &) {
             // allocation failed on the helper: update_tgt allocates as before
         }
+        return false;
     }
 
     // end of a prompt (keep) or of the task: a pending buffer becomes the spare when there is none, or is freed off the
@@ -1191,12 +1200,16 @@ struct server_slot {
             }
             return;
         }
-        std::thread([f = std::move(ckpt_pf_next)]() mutable {
-            try {
-                f.get();
-            } catch (const std::exception &) {
-            }
-        }).detach();
+        try {
+            std::thread([f = std::move(ckpt_pf_next)]() mutable {
+                try {
+                    f.get();
+                } catch (const std::exception &) {
+                }
+            }).detach();
+        } catch (const std::system_error &) {
+            // no cleanup thread: the moved future waits and drops the buffer inline
+        }
     }
 
     llama_tokens spec_draft;
@@ -7007,11 +7020,18 @@ private:
 
         llama_synchronize(ctx_tgt); // (update_tgt syncs anyway) keep the previous batch's compute out of the copy time
         const int64_t t_ckpt_us = ggml_time_us();
-        slot.ckpt_prefault_take();
+        size_t  pf_bytes   = 0;
+        int64_t pf_wait_us = 0;
+        const bool pf_taken = slot.ckpt_prefault_take(&pf_bytes, &pf_wait_us);
         const bool had_spare = !slot.ckpt_spare.empty();
         const llama_state_seq_flags flags = exact ? ckpt_flags() : LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
         cur.update_tgt(ctx_tgt, slot.id, flags | LLAMA_STATE_SEQ_FLAGS_ASYNC, &slot.ckpt_spare); // ASYNC: only with LLAMA_CKPT_ASYNC=1
         const bool reused = had_spare && slot.ckpt_spare.empty();
+        if (pf_taken) {
+            SLT_INF(slot, "[CKPT_PF_NEXT] prefaulted %.3f MiB (wait %.2f ms, %s for %.3f MiB)\n",
+                    (double) pf_bytes / (1024.0 * 1024.0), pf_wait_us / 1000.0,
+                    reused ? "reused" : "missed", (double) cur.data_tgt.size() / (1024.0 * 1024.0));
+        }
         slot.ckpt_size_prev = slot.ckpt_size_last;
         slot.ckpt_size_last = cur.data_tgt.size();
         if (ckpt_needs_dft()) {
@@ -10062,22 +10082,28 @@ private:
                     // decode lays out (layer-major prefill lays it out in the first layer, long before the end)
                     const size_t n_pf = batch.ckpt_spots.size();
                     llama_context * pf_ctx = ctx_tgt;
-                    ckpt_pf = std::async(std::launch::async, [n_pf, pf_ctx, ckpt_pf_stop]() {
-                        size_t sz = 0;
-                        while ((sz = llama_state_seq_capture_size(pf_ctx)) == 0 && !ckpt_pf_stop->load()) {
-                            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                        }
-                        if (sz == 0) {
-                            return std::vector<std::vector<uint8_t>>();
-                        }
-                        // 1/64 headroom for a later spot laid out a little larger; update_tgt accepts up to 1/8 waste
-                        sz += sz / 64;
-                        std::vector<std::vector<uint8_t>> bufs(n_pf);
-                        for (auto & buf : bufs) {
-                            common_buf_resize(buf, sz);
-                        }
-                        return bufs;
-                    });
+                    try {
+                        ckpt_pf = std::async(std::launch::async, [n_pf, pf_ctx, ckpt_pf_stop]() {
+                            size_t sz = 0;
+                            while ((sz = llama_state_seq_capture_size(pf_ctx)) == 0 && !ckpt_pf_stop->load()) {
+                                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                            }
+                            if (sz == 0 || sz > (1ull << 31)) {
+                                return std::vector<std::vector<uint8_t>>();
+                            }
+                            // 1/64 headroom for a later spot laid out a little larger; update_tgt accepts up to 1/8 waste
+                            sz += sz / 64;
+                            std::vector<std::vector<uint8_t>> bufs;
+                            bufs.reserve(n_pf);
+                            for (size_t i = 0; i < n_pf && !ckpt_pf_stop->load(); ++i) {
+                                bufs.emplace_back();
+                                common_buf_resize(bufs.back(), sz);
+                            }
+                            return bufs;
+                        });
+                    } catch (const std::system_error &) {
+                        // no helper thread: update_tgt allocates as before
+                    }
                 }
             } else {
                 SRV_WRN("dropping %zu in-call checkpoint(s): the batch is decoded in parts\n", batch.ckpt_spots.size());
@@ -10429,7 +10455,11 @@ private:
             if (ckpt_pf.valid()) {
                 ckpt_pf_stop->store(true);
                 const int64_t t_pf_us = ggml_time_us();
-                pf_bufs = ckpt_pf.get();
+                try {
+                    pf_bufs = ckpt_pf.get();
+                } catch (const std::exception &) {
+                    // allocation failed on the helper: update_tgt allocates as before
+                }
                 SRV_INF("[CKPT_PF] %zu prefaulted buffer(s) of %zu bytes, wait %.2f ms\n", pf_bufs.size(),
                         pf_bufs.empty() ? (size_t) 0 : pf_bufs.front().size(), (ggml_time_us() - t_pf_us) / 1000.0);
             }
