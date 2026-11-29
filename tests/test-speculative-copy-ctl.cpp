@@ -264,32 +264,44 @@ static void test_ctl_random_text_stays_off() {
     assert(n_copy < 60);
 }
 
+static void set_env_var(const char * name, const char * val) {
+#ifdef _WIN32
+    _putenv_s(name, val ? val : "");
+#else
+    if (val) {
+        setenv(name, val, 1);
+    } else {
+        unsetenv(name);
+    }
+#endif
+}
+
 static void test_flags_from_env() {
-    unsetenv("LLAMA_RTB_COPYCTL");
-    unsetenv("LLAMA_RTB_COPYCURSOR");
-    unsetenv("LLAMA_RTB_EDITCOPY");
+    set_env_var("LLAMA_RTB_COPYCTL", nullptr);
+    set_env_var("LLAMA_RTB_COPYCURSOR", nullptr);
+    set_env_var("LLAMA_RTB_EDITCOPY", nullptr);
     assert(!rtb::copy_flags::from_env().any());
-    setenv("LLAMA_RTB_COPYCTL", "1", 1);
+    set_env_var("LLAMA_RTB_COPYCTL", "1");
     assert(rtb::copy_flags::from_env().ctl);
-    setenv("LLAMA_RTB_COPYCTL", "0", 1);
+    set_env_var("LLAMA_RTB_COPYCTL", "0");
     assert(!rtb::copy_flags::from_env().any());
-    unsetenv("LLAMA_RTB_COPYCTL");
+    set_env_var("LLAMA_RTB_COPYCTL", nullptr);
     // span cap: CAP, else the older SPAN name, else 32; clamped to [1, hi]
-    unsetenv("LLAMA_RTB_COPYCTL_CAP");
-    unsetenv("LLAMA_RTB_COPYCTL_SPAN");
+    set_env_var("LLAMA_RTB_COPYCTL_CAP", nullptr);
+    set_env_var("LLAMA_RTB_COPYCTL_SPAN", nullptr);
     assert(rtb::copyctl_cap(128) == 32);
-    setenv("LLAMA_RTB_COPYCTL_SPAN", "48", 1);
+    set_env_var("LLAMA_RTB_COPYCTL_SPAN", "48");
     assert(rtb::copyctl_cap(128) == 48);
-    setenv("LLAMA_RTB_COPYCTL_CAP", "64", 1);
+    set_env_var("LLAMA_RTB_COPYCTL_CAP", "64");
     assert(rtb::copyctl_cap(128) == 64);
-    setenv("LLAMA_RTB_COPYCTL_CAP", "", 1);
+    set_env_var("LLAMA_RTB_COPYCTL_CAP", "");
     assert(rtb::copyctl_cap(128) == 48);
-    setenv("LLAMA_RTB_COPYCTL_CAP", "500", 1);
+    set_env_var("LLAMA_RTB_COPYCTL_CAP", "500");
     assert(rtb::copyctl_cap(128) == 128);
-    setenv("LLAMA_RTB_COPYCTL_CAP", "0", 1);
+    set_env_var("LLAMA_RTB_COPYCTL_CAP", "0");
     assert(rtb::copyctl_cap(128) == 1);
-    unsetenv("LLAMA_RTB_COPYCTL_CAP");
-    unsetenv("LLAMA_RTB_COPYCTL_SPAN");
+    set_env_var("LLAMA_RTB_COPYCTL_CAP", nullptr);
+    set_env_var("LLAMA_RTB_COPYCTL_SPAN", nullptr);
 }
 
 
@@ -499,18 +511,18 @@ static void test_copy_snap() {
         assert((uint32_t) cap + 1 <= rows && (uint32_t) cap + 1 > K);
     }
 #if !defined(_WIN32)
-    unsetenv("LLAMA_RTB_GDNSNAP");
-    unsetenv("LLAMA_RTB_GDNSNAP_SPAN");
+    set_env_var("LLAMA_RTB_GDNSNAP", nullptr);
+    set_env_var("LLAMA_RTB_GDNSNAP_SPAN", nullptr);
     assert(!cs::requested());
     assert(cs::span_env() == 0);
-    setenv("LLAMA_RTB_GDNSNAP", "1", 1);
-    setenv("LLAMA_RTB_GDNSNAP_SPAN", "500", 1);
+    set_env_var("LLAMA_RTB_GDNSNAP", "1");
+    set_env_var("LLAMA_RTB_GDNSNAP_SPAN", "500");
     assert(cs::requested());
     assert(cs::span_env() == cs::SPAN_MAX);
-    setenv("LLAMA_RTB_GDNSNAP", "0", 1);
+    set_env_var("LLAMA_RTB_GDNSNAP", "0");
     assert(!cs::requested());
-    unsetenv("LLAMA_RTB_GDNSNAP");
-    unsetenv("LLAMA_RTB_GDNSNAP_SPAN");
+    set_env_var("LLAMA_RTB_GDNSNAP", nullptr);
+    set_env_var("LLAMA_RTB_GDNSNAP_SPAN", nullptr);
 #endif
 }
 
@@ -531,15 +543,15 @@ static void test_copy_snap_dft() {
         }
     }
 #if !defined(_WIN32)
-    unsetenv("LLAMA_RTB_GDNSNAP_DFT");
-    unsetenv("LLAMA_RTB_GDNSNAP");
+    set_env_var("LLAMA_RTB_GDNSNAP_DFT", nullptr);
+    set_env_var("LLAMA_RTB_GDNSNAP", nullptr);
     assert(!cs::requested_dft());
-    setenv("LLAMA_RTB_GDNSNAP_DFT", "1", 1);
+    set_env_var("LLAMA_RTB_GDNSNAP_DFT", "1");
     assert(cs::requested_dft());
     assert(!cs::requested()); // separate flags
-    setenv("LLAMA_RTB_GDNSNAP_DFT", "0", 1);
+    set_env_var("LLAMA_RTB_GDNSNAP_DFT", "0");
     assert(!cs::requested_dft());
-    unsetenv("LLAMA_RTB_GDNSNAP_DFT");
+    set_env_var("LLAMA_RTB_GDNSNAP_DFT", nullptr);
 #endif
 }
 
