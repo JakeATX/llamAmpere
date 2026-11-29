@@ -910,6 +910,7 @@ void common_sampler_reset(struct common_sampler * gsmpl) {
     gsmpl->pq_rng.seed(gsmpl->pq_seed);
     gsmpl->pq_stats = {};
     gsmpl->top1_trace.clear();
+    gsmpl->pq_trace.clear();
     gsmpl->first_rescue = -1;
 }
 
@@ -934,6 +935,7 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
     result->pq_rng     = gsmpl->pq_rng;   // a restored clone must replay the same accept decisions
     result->pq_stats   = gsmpl->pq_stats;
     result->top1_trace = gsmpl->top1_trace;
+    result->pq_trace   = gsmpl->pq_trace;
     result->first_rescue = gsmpl->first_rescue;
     return result;
 }
@@ -960,6 +962,7 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
     dst->pq_rng   = src->pq_rng;
     dst->pq_stats = src->pq_stats;
     dst->top1_trace = src->top1_trace;
+    dst->pq_trace   = src->pq_trace;
     dst->first_rescue = src->first_rescue;
     dst->t_total_us = src->t_total_us;
     dst->fused_top_k = src->fused_top_k;

@@ -117,6 +117,7 @@ extern "C" {
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <array>
 #include <cmath>
 #include <cstddef>
@@ -224,9 +225,18 @@ static FILE * server_spec_round_log() {
 //   first_rescue = first mode-biased rescue (-1 none), path p = p/q rows, s = synth probs, i = id match.
 //   q fields are -1 when the row has no draft distribution; p fields are -1 where the verifier did not expose them.
 static FILE * server_spec_toklog() {
-    static FILE * f = [] {
+    static FILE * f = []() -> FILE * {
         const char * p = getenv("LLAMA_SPEC_TOKLOG");
-        return p && *p ? fopen(p, "a") : nullptr;
+        if (!p || !*p) {
+            return nullptr;
+        }
+        FILE * fp = fopen(p, "a");
+        if (!fp) {
+            LOG_ERR("srv  spec_toklog: failed to open '%s' (errno=%d)\n", p, errno);
+            return nullptr;
+        }
+        LOG_INF("srv  spec_toklog: logging speculative rounds to '%s'\n", p);
+        return fp;
     }();
     return f;
 }
@@ -11022,11 +11032,12 @@ private:
                     }
                 }
                 if (FILE * tl = server_spec_toklog(); tl && !slot.spec_is_replay && !replayed_verify) {
-                    const char path = !synth_probs.empty() ? 's' : (slot.spec_draft_q.empty() ? 'i' : 'p');
-                    server_spec_toklog_round(tl, slot.id, slot.task->id, (int) slot.stats.n_gen, (int) slot.prompt.n_tokens(),
+                    const char path = !synth_probs.empty() ? 's' : (!slot.spec_draft_q.empty() && common_sampler_pq_supported(slot.smpl.get()) ? 'p' : 'i');
+                    static const std::vector<float> empty_pq;
+                    server_spec_toklog_round(tl, slot.id, slot.task->id, (int) slot.stats.n_gen, (int) (slot.prompt.n_tokens() - slot.spec_draft.size()),
                             slot.sampled, slot.spec_draft, slot.spec_draft_q, path, accepted,
                             common_sampler_get_first_rescue(slot.smpl.get()), common_sampler_get_top1_trace(slot.smpl.get()),
-                            path == 'p' ? common_sampler_get_pq_trace(slot.smpl.get()) : std::vector<float>());
+                            path == 'p' ? common_sampler_get_pq_trace(slot.smpl.get()) : empty_pq);
                 }
                 if (!slot.spec_is_replay && params_base.speculative.draft.depth_policy == "cdepth") {
                     // CDEPTH history: target top-1 of the committed rows (the re-decode after a restore is not counted twice)
