@@ -2013,7 +2013,9 @@ struct test_case {
         // The subtraction carries the eviction's run-to-run jitter: keep N near 2-4x the cache (3090: 6 MiB L2 -> 16-24)
         // and trust it for ops that take at least ~10% of one eviction (CPU runs the scale on one thread: slow and noisy).
         const size_t cold_mib = perf_cold_mib();
-        const bool cold = cold_mib > 0 && !perf_whole_graph() && perf_repeats_output() && !run_whole_graph();
+        bool cold = cold_mib > 0 && !perf_whole_graph() && perf_repeats_output() && !run_whole_graph() &&
+                    ggml_graph_n_nodes(gf) > 0 && ggml_graph_node(gf, -1) == out &&
+                    ggml_graph_size(gf) - ggml_graph_n_nodes(gf) >= 1;
         ggml_context_ptr ctx_cold;
         ggml_backend_buffer_ptr buf_cold(nullptr);
         ggml_tensor * evict = nullptr;
@@ -2021,26 +2023,44 @@ struct test_case {
         if (cold) {
             ggml_init_params cp = { ggml_tensor_overhead()*4 + ggml_graph_overhead_custom(graph_nodes, false), NULL, true };
             ctx_cold.reset(ggml_init(cp));
-            ggml_tensor * scratch = ggml_new_tensor_1d(ctx_cold.get(), GGML_TYPE_F32, (int64_t) (cold_mib << 20)/sizeof(float));
+            GGML_ASSERT(ctx_cold);
+            ggml_tensor * scratch = ggml_new_tensor_1d(ctx_cold.get(), GGML_TYPE_F32, ((int64_t) cold_mib << 20)/(int64_t) sizeof(float));
             // not in place and s != 1: no backend may skip it (an in-place scale by 1 can be a no-op)
             evict = ggml_scale(ctx_cold.get(), scratch, 0.5f);
             evict->flags |= GGML_TENSOR_FLAG_COMPUTE; // added by hand below, not through ggml_build_forward_expand
-            buf_cold.reset(ggml_backend_alloc_ctx_tensors(ctx_cold.get(), backend));
-            if (buf_cold == NULL) {
-                printf("failed to allocate the cold-cache scratch\n");
-                return false;
+            if (!ggml_backend_supports_op(backend, evict)) {
+                fprintf(stderr, "  [cold %zu MiB] skipped (%s does not support SCALE)\n", cold_mib, ggml_backend_name(backend));
+                cold = false;
+                evict = nullptr;
+                ctx_cold.reset();
+            } else {
+                buf_cold.reset(ggml_backend_alloc_ctx_tensors(ctx_cold.get(), backend));
+                if (buf_cold == NULL) {
+                    printf("failed to allocate the cold-cache scratch\n");
+                    return false;
+                }
+                ggml_backend_buffer_clear(buf_cold.get(), 0);
+                // each run pays a full eviction, so keep the graph short (the 1 s loop still repeats it)
+                n_runs = std::max(1, std::min({n_runs, 32, (int) (ggml_graph_size(gf) - ggml_graph_n_nodes(gf) + 1)/2}));
+                gf_evict = ggml_new_graph_custom(ctx_cold.get(), graph_nodes, false);
+                // the op's own output stays last in gf: [build nodes..., out] -> [build nodes..., evict, out, evict, out, ...]
+                gf->n_nodes--;
+                for (int i = 0; i < n_runs; i++) {
+                    ggml_graph_add_node(gf, evict);
+                    ggml_graph_add_node(gf, out);
+                    ggml_graph_add_node(gf_evict, evict);
+                }
+                // warm up rewritten gf twice so CUDA graph capture and instantiation stay outside the timed loop
+                for (int w = 0; w < 2; ++w) {
+                    status = ggml_backend_graph_compute(backend, gf);
+                    if (status != GGML_STATUS_SUCCESS) {
+                        fprintf(stderr, "%s: ggml_backend_graph_compute failed. status=%s \n", __func__, ggml_status_to_string(status));
+                        return false;
+                    }
+                }
             }
-            ggml_backend_buffer_clear(buf_cold.get(), 0);
-            // each run pays a full eviction, so keep the graph short (the 1 s loop still repeats it)
-            n_runs = std::max(1, std::min({n_runs, 32, (int) (ggml_graph_size(gf) - ggml_graph_n_nodes(gf))/2}));
-            gf_evict = ggml_new_graph_custom(ctx_cold.get(), graph_nodes, false);
-            // the op's own output stays last in gf: [build nodes..., out] -> [build nodes..., evict, out, evict, out, ...]
-            gf->n_nodes--;
-            for (int i = 0; i < n_runs; i++) {
-                ggml_graph_add_node(gf, evict);
-                ggml_graph_add_node(gf, out);
-                ggml_graph_add_node(gf_evict, evict);
-            }
+        } else if (cold_mib > 0) {
+            fprintf(stderr, "  [cold %zu MiB] skipped (whole-graph or non-repeating test)\n", cold_mib);
         }
 
         // duplicate the op
@@ -2095,8 +2115,11 @@ struct test_case {
             // time the eviction-only graph for as many evictions and subtract it
             const int iters = total_runs / n_runs;
             int64_t evict_us = 0;
-            if (ggml_backend_graph_compute(backend, gf_evict) != GGML_STATUS_SUCCESS) { // warmup
-                return false;
+            // warm up twice to match gf so CUDA graph capture and instantiation stay outside evict_us
+            for (int w = 0; w < 2; ++w) {
+                if (ggml_backend_graph_compute(backend, gf_evict) != GGML_STATUS_SUCCESS) {
+                    return false;
+                }
             }
             for (int it = 0; it < iters; ++it) {
                 const int64_t t0 = ggml_time_us();
