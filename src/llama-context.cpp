@@ -7754,10 +7754,15 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
             };
         }
         double copy_ms = 0.0;
+        bool resumed_partial = false;
         auto resume = [&]() {
+            const bool part = moe_cache->partial();
             const int64_t t = ggml_time_us();
             const bool r = moe_cache->resume(up);
             copy_ms += (ggml_time_us() - t)/1000.0;
+            if (r) {
+                resumed_partial = part;
+            }
             return r;
         };
         bool ok = resume();
@@ -7841,8 +7846,8 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
             double map_ms = 0.0;
             moe_cache->last_resume(&n_up, &n_filled, &bytes, &map_ms);
             LLAMA_LOG_WARN("%s: [PLOAN] refill %d of %d slots (%.0f MiB) in %.1f ms, %.1f ms of it %s (%s)\n", __func__, n_up,
-                    n_filled, bytes/1048576.0, copy_ms, map_ms, ploan_part ? "page remap" : "bank alloc",
-                    ploan_part ? "partial: the kept slots stayed" : "full");
+                    n_filled, bytes/1048576.0, copy_ms, map_ms, resumed_partial ? "page remap" : "bank alloc",
+                    resumed_partial ? "partial: the kept slots stayed" : "full");
         }
         return true;
     };
@@ -9702,11 +9707,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         ~b1_cache_guard() { ctx.b1_cache_resume(); }
     } b1_cache_guard_ { *this };
     pp_setup_clock pp_dec;
+    if (ink_stream) {
+        ink_stream->drop_residents(); // CORERES: elastic KV, the ladder and B1 size this call without the regions of the last one
+    }
     if (elastic_kv && !elastic_kv_prepare(batch_inp)) {
         return -2;
-    }
-    if (ink_stream) {
-        ink_stream->drop_residents(); // CORERES: the ladder and B1 size this call without the regions of the last one
     }
     if (!prompt_buffers_resize(n_tokens_all, &batch_inp, tagged)) {
         return -2;

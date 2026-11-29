@@ -220,7 +220,7 @@ bool llama_context::elastic_kv_make_room(size_t bytes) {
         }
         bytes -= got;
     }
-    if (!moe_cache || !ink_loan || moe_cache->size() <= ink_loan_boot) {
+    if (!moe_cache || !ink_loan || moe_cache->suspended() || moe_cache->size() <= ink_loan_boot) {
         // the boot sizes were fitted with every KV page mapped: only the cache loan or the compute rows grown on the
         // lent pages can be given back
         return elastic_kv_shrink_compute(bytes + (size_t(64) << 20));

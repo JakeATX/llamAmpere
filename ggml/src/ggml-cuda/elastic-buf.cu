@@ -138,9 +138,10 @@ void ggml_cuda_elastic_clear(ggml_cuda_elastic * e, uint8_t value) {
         while (i + n < e->mapped.size() && e->mapped[i + n]) {
             n++;
         }
-        CUDA_CHECK(cudaMemset((void *) (e->base + i*e->page), value, n*e->page));
+        CUDA_CHECK(cudaMemsetAsync((void *) (e->base + i*e->page), value, n*e->page, cudaStreamPerThread));
         i += n;
     }
+    CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
 
 bool ggml_cuda_elastic_set_ranges(ggml_cuda_elastic * e, const size_t * off, const size_t * len, int n) {
