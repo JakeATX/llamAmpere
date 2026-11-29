@@ -165,6 +165,7 @@ static void ggml_cuda_q8p_to_blocks(const ggml_tensor * t) {
 #include "ggml-cuda/inkmask.cuh"
 #include "ggml-cuda/inkrouter.cuh"
 #include "ggml-cuda/q8a16.cuh"
+#include "ggml-cuda/q8tc-wide.cuh"
 #include "ggml-cuda/q8tc.cuh"
 #include "ggml-cuda/head2.cuh"
 #include "ggml-cuda/moe-onegraph.cuh"
@@ -5000,6 +5001,12 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         ggml_cuda_kqrows_wants(src0->type, cc, src0->ne[0], src0->ne[1], src1->ne[1]);
     if (!kqrows_claims && (route == GGML_CUDA_MM_ROUTE_MMVQ || route == GGML_CUDA_MM_ROUTE_MMQ) &&
             ggml_cuda_mul_mat_kq_tc_try(ctx, src0, src1, dst)) {
+        return;
+    }
+    // [MUSPEED Q8TC-W32] with GGML_CUDA_Q8TC_W32=1 the one-launch 9..32-column Q8TC product goes ahead of the MU-GROUPS column
+    // groups (which read the weights once per group), so MU-GROUPS keeps only its router / expert groups
+    if ((route == GGML_CUDA_MM_ROUTE_MMQ_FEW || route == GGML_CUDA_MM_ROUTE_MMQ) && ggml_cuda_q8tc_w32_on() &&
+            ggml_cuda_q8tc_wide(ctx, src0, src1, dst)) {
         return;
     }
     // [MU-GROUPS] Q8_0 several-slot verify widths (9..32) as 2..8-column groups on the decode kernels (GGML_CUDA_MU_GROUPS, default off)

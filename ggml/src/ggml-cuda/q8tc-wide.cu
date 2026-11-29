@@ -7,7 +7,8 @@
 // 8-column slice holding that column: the same weight fragments, the same f16 rounding of the activation (HILO: the same
 // residual), the same mma per k step, the same per-block scale and accumulation order, the same fixed-order warp
 // reduction. An mma output element depends only on its own column of B, so column c of a T-column launch equals column
-// c of the k_q8tc3 launch of its slice: bit-exact against the GGML_CUDA_Q8TC_MU slicing and against per-user T <= 8 runs.
+// c of the k_q8tc3 launch of its slice: bit-exact against the GGML_CUDA_Q8TC_MU slicing and per-user T <= 8 runs when
+// those take k_q8tc3 (GGML_CUDA_Q8TC_DB and the Q8TC split-K off, as by default; the same per-tensor mode, plain launch).
 #include "q8tc-wide.cuh"
 #include "q8tc.cuh"
 
