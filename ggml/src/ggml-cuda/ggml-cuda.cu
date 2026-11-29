@@ -12998,7 +12998,7 @@ static int ggml_cuda_try_fuse_ink_nvfp4moe_impl(
     if (!own_sum) {
         return graph_sum();
     }
-    const bool sum_fallback = T > 8 && ggml_cuda_nvfp4mt_split_enabled();  // MTSPLIT (opt-in)
+    const bool sum_fallback = T > 8 && ggml_cuda_nvfp4mt_split_enabled();  // MTSPLIT (default on, =0 kill switch)
     const int n_w = ggml_cuda_try_fuse_ink_moe_wsum(nullptr, cgraph, j);
     if (n_w <= 0 || wmul->src[0] != dn_out || !ggml_is_contiguous(dn_out)) {
         return sum_fallback ? graph_sum() : 0;

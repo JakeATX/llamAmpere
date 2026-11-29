@@ -25,10 +25,11 @@ int ggml_cuda_nvfp4moe_f32act() {
     return m;
 }
 
-// fork MTSPLIT: the <= 8-token NVFP4MT chunks for 9..32 tokens (ggml_cuda_nvfp4moe_launch). Opt-in (port, default off):
-// GGML_CUDA_NVFP4MT_SPLIT=1; unset or 0 = off (max tokens 8 by default, as the base)
+// fork MTSPLIT: the <= 8-token NVFP4MT chunks for 9..32 tokens (ggml_cuda_nvfp4moe_launch). Default ON (lossless gate
+// MTSPLIT-FLIP 11-29: KLD +0.000042, 2u warm tok/wall x1.14-1.19, 1u not slower). Kill switch GGML_CUDA_NVFP4MT_SPLIT=0
+// (max tokens 8 by default, as the base); unset or any non-zero value = on.
 bool ggml_cuda_nvfp4mt_split_enabled() {
-    static const bool on = [] { const char * e = getenv("GGML_CUDA_NVFP4MT_SPLIT"); return e && atoi(e) != 0; }();
+    static const bool on = [] { const char * e = getenv("GGML_CUDA_NVFP4MT_SPLIT"); return !e || atoi(e) != 0; }();
     return on;
 }
 
