@@ -25065,11 +25065,15 @@ struct test_gffn_p9 : public test_ink_nvfp4_moe {
     bool allow_nan() override { return inject_nan; }
     int graph_replays() override { return with_norm && n_expert <= 16 ? 2 : 1; }
     std::vector<ggml_tensor *> fusion_test_nodes() override { return checked; }
-    // the matcher's switches: GGML_CUDA_GFFN_P9=1, NVFP4PF not off (default k64), INKGLUE / INKGLUE_SITU not off
-    // (default on); the card (sm_80 / sm_86) is the job's to pick
-    static bool not_off(const char * name) {
+    // the matcher's switches: GGML_CUDA_GFFN_P9=1, NVFP4PF on (unset/""/1/k64/k32), INKGLUE / INKGLUE_SITU on
+    // (unset or atoi != 0); the card (sm_80 / sm_86) is the job's to pick
+    static bool nvfp4pf_on() {
+        const char * e = getenv("GGML_CUDA_NVFP4PF");
+        return !e || !*e || strcmp(e, "1") == 0 || strcmp(e, "k64") == 0 || strcmp(e, "k32") == 0;
+    }
+    static bool inkglue_on(const char * name) {
         const char * e = getenv(name);
-        return !(e != nullptr && *e && atoi(e) == 0 && strcmp(e, "k32") != 0 && strcmp(e, "k64") != 0);
+        return !e || atoi(e) != 0;
     }
     static bool pf_env_on(const char * name) {
         const char * e = getenv(name);
@@ -25080,8 +25084,8 @@ struct test_gffn_p9 : public test_ink_nvfp4_moe {
         return !e || !*e || strcmp(e, "k64") == 0 || strcmp(e, "1") == 0;
     }
     bool p9_expected() {
-        return scaled && T >= 512 && switch_on("GGML_CUDA_GFFN_P9") && not_off("GGML_CUDA_NVFP4PF") &&
-            not_off("GGML_CUDA_INKGLUE") && not_off("GGML_CUDA_INKGLUE_SITU");
+        return scaled && T >= 512 && switch_on("GGML_CUDA_GFFN_P9") && nvfp4pf_on() &&
+            inkglue_on("GGML_CUDA_INKGLUE") && inkglue_on("GGML_CUDA_INKGLUE_SITU");
     }
     bool xq_expected() {
         return p9_expected() && switch_on("GGML_CUDA_GFFN_P9_XQ") && not_off("GGML_CUDA_NK_PF_MM") &&

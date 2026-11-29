@@ -12790,14 +12790,14 @@ static block_q8_1 * ggml_cuda_nvfp4moe_xq_slot(const ggml_tensor * act, int64_t 
 // GET_ROWS MUL (per-expert scale), then the SITU run on its gate (offset 0) and up (offset F) views, as one NVFP4PF GEMM
 // that stores SITU(gate, up) into the SITU output. Taken only where the unfused run takes NVFP4PF at the fused scale-MMQ
 // site (MMQ size, plain weights) and the fused SITU kernel (INKGLUE SITU on), so the output is that run's bytes.
-static int ggml_cuda_try_fuse_gffn_p9(ggml_backend_cuda_context * ctx, ggml_cgraph * cgraph, int i) {
+static int ggml_cuda_try_fuse_gffn_p9(ggml_backend_cuda_context * ctx, ggml_cgraph * cgraph, int i, int plan_device = -1) {
     static const bool situ_on = ggml_cuda_inkglue_on("GGML_CUDA_INKGLUE_SITU");   // also off with GGML_CUDA_INKGLUE=0
     ggml_tensor * gu = cgraph->nodes[i];
     if (!ggml_cuda_gffn_p9_on() || !situ_on || gu->op != GGML_OP_MUL_MAT_ID || gu->src[0]->type != GGML_TYPE_NVFP4 ||
             gu->ne[2] < ggml_cuda_nvfp4pf_min_t() || gu->type != GGML_TYPE_F32 || !ggml_is_contiguous(gu) || i + 5 >= cgraph->n_nodes) {
         return 0;
     }
-    const int device = ctx ? ctx->device : ggml_cuda_get_device();
+    const int device = ctx ? ctx->device : (plan_device >= 0 ? plan_device : ggml_cuda_get_device());
     const int cc = ggml_cuda_info().devices[device].cc;
     const ggml_tensor * w_gu = gu->src[0];
     const ggml_tensor * x    = gu->src[1];
@@ -16430,7 +16430,7 @@ static int ggml_cuda_try_fuse_inkglue(ggml_backend_cuda_context * ctx, ggml_cgra
             return n;
         }
     }
-    {
+    if (ctx) {
         const int n = ggml_cuda_try_fuse_gffn_p9(ctx, cgraph, i);
         if (n > 0) {
             return n;
@@ -19688,7 +19688,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
             // [GFFN-P9] the fused GEMM reads only x, ids and the expert scale and writes only the SITU output: keep just
             // those alive (the whole-run deps would also hold the gate_up product, never written here, until the
             // output: 2F x n_used x T x 4 B more compute buffer)
-            const int np9 = ggml_cuda_try_fuse_gffn_p9(nullptr, cgraph, i);
+            const int np9 = ggml_cuda_try_fuse_gffn_p9(nullptr, cgraph, i, cuda_ctx->device);
             if (np9 > 0) {
                 ggml_tensor * gu = cgraph->nodes[i];
                 ggml_tensor * out = cgraph->nodes[i + np9];
