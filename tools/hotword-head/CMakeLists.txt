@@ -15,8 +15,10 @@ if (LLAMA_BUILD_TESTS AND TARGET test-llama-archs AND TARGET llama-common)
     target_include_directories(test-hotword-head PRIVATE ${PROJECT_SOURCE_DIR}/src)
     target_compile_features(test-hotword-head PRIVATE cxx_std_17)
     add_dependencies(test-hotword-head test-llama-archs llama-hotword-head)
-    add_test(NAME test-hotword-head
-        COMMAND $<TARGET_FILE:test-hotword-head> $<TARGET_FILE:test-llama-archs> $<TARGET_FILE:llama-hotword-head>
-                ${CMAKE_CURRENT_BINARY_DIR}/smoke)
-    set_property(TEST test-hotword-head PROPERTY LABELS main)
+    if (NOT WIN32) # the smoke shells out with POSIX quoting
+        add_test(NAME test-hotword-head
+            COMMAND $<TARGET_FILE:test-hotword-head> $<TARGET_FILE:test-llama-archs> $<TARGET_FILE:llama-hotword-head>
+                    ${CMAKE_CURRENT_BINARY_DIR}/smoke)
+        set_property(TEST test-hotword-head PROPERTY LABELS main)
+    endif()
 endif()
