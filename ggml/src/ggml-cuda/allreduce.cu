@@ -584,10 +584,10 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
     // ne).  Set GGML_CUDA_AR_BF16_THRESHOLD=0 to disable, or to a larger
     // byte threshold to opt out for small tensors.
     p->bf16_threshold   = ggml_cuda_ar_env_u64("GGML_CUDA_AR_BF16_THRESHOLD", 1);
-    p->timeout_ns       = ggml_cuda_ar_env_u64("GGML_CUDA_AR_TIMEOUT_MS", 0) * 1000000ull;
-#if defined(GGML_USE_HIP)
+    p->timeout_ns       = std::min<uint64_t>(ggml_cuda_ar_env_u64("GGML_CUDA_AR_TIMEOUT_MS", 0), 86400000ull) * 1000000ull; // cap 1 day
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
     if (p->timeout_ns) {
-        GGML_LOG_WARN("%s: GGML_CUDA_AR_TIMEOUT_MS is CUDA only; ignored on HIP\n", __func__);
+        GGML_LOG_WARN("%s: GGML_CUDA_AR_TIMEOUT_MS is CUDA only; ignored on HIP/MUSA\n", __func__);
         p->timeout_ns = 0;
     }
 #endif
@@ -975,11 +975,13 @@ bool ggml_cuda_ar_allreduce(
 
     // A peer-wait timeout seen by an earlier AR leaves the two cards out of
     // step; stop here with a named error instead of reducing on stale data.
+    // The read does not sync, so it fires at the first AR issued after the
+    // error became visible (usually the next token).
     if (p->timeout_ns) {
         if (const uint32_t err = ggml_cuda_ar_pipeline_error(p); err != 0) {
             GGML_ABORT("AllReduce peer wait timed out (GGML_CUDA_AR_TIMEOUT_MS=%llu, err=0x%x: "
                        "bits 0-7 chunked rank, 8-15 lockstep rank): the other GPU never arrived "
-                       "(lost card / Xid / hung stream?)",
+                       "(peer stalled or out of step; host-side waits are not bounded)",
                        (unsigned long long) (p->timeout_ns / 1000000ull), err);
         }
     }

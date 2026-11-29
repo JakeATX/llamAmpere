@@ -28,8 +28,13 @@ static inline int ggml_cuda_ar_lockstep_graph_slot(int ar_idx, int n_ar) {
 // Bounded peer wait (GGML_CUDA_AR_TIMEOUT_MS=<ms>, default 0 = off, CUDA only).
 // A spinning thread that has waited longer than timeout_ns for the peer stops
 // waiting, writes a nonzero code into its rank's error word (mapped pinned host
-// memory) and skips the add.  The host checks the word before the next
-// AllReduce and aborts with a named message instead of leaving a wedged pair.
+// memory) and skips the add.  The host reads the word (no sync) at the start of
+// every AllReduce it issues and aborts with a named message once a timeout is
+// visible, usually one token later.  Scope: the in-kernel spin loops only; host
+// waits (slot-reuse cudaEventSynchronize, copy-engine cross-device events,
+// backend synchronize) stay unbounded.  Pick a bound well above the longest
+// legitimate gap between the cards' arrivals (prefill steps, host work between
+// ARs): >= 10000 ms is safe; small values abort healthy runs.
 // With timeout_ns == 0 the spin loops are unchanged (no clock reads).
 static constexpr uint32_t GGML_CUDA_AR_ERR_CHUNKED  = 1u; // stock chunked kernel timed out
 static constexpr uint32_t GGML_CUDA_AR_ERR_LOCKSTEP = 2u; // lockstep kernel timed out
@@ -45,7 +50,8 @@ static __device__ __forceinline__ uint64_t ggml_cuda_ar_wall_ns() {
 }
 
 // True once the wait that started at t0 has used up timeout_ns; records code
-// in err_word (single writer per rank, so a plain system-visible store).
+// in err_word (only this rank's blocks write it, all the same code, so a plain
+// system-visible store).
 static __device__ __forceinline__ bool ggml_cuda_ar_wait_expired(
         uint64_t t0, uint64_t timeout_ns, uint32_t * err_word, uint32_t code) {
     if (timeout_ns == 0 || ggml_cuda_ar_wall_ns() - t0 < timeout_ns) {

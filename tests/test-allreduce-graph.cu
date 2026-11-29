@@ -1429,8 +1429,8 @@ static uint64_t test_timeout_control(
             watchdog.end();
             const uint32_t err_open = ggml_cuda_ar_pipeline_error(p_to);
             const uint32_t want     = ls ? (1u << 8) : 1u; // rank 0 only
-            const bool ok = q == cudaSuccess && ms0 < 2000.0 && err_closed == want && err_open == want;
-            std::printf("TIMEOUT_NEG %s gpu0_return_ms %.1f (bound 200, < 2000) err_closed 0x%x err_after_release 0x%x want 0x%x %s\n",
+            const bool ok = q == cudaSuccess && ms0 >= 150.0 && ms0 < 2000.0 && err_closed == want && err_open == want;
+            std::printf("TIMEOUT_NEG %s gpu0_return_ms %.1f (bound 200, 150..2000) err_closed 0x%x err_after_release 0x%x want 0x%x %s\n",
                         arm, ms0, err_closed, err_open, want, ok ? "PASS" : "FAIL");
             fails += ok ? 0 : 1;
         }
