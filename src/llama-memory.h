@@ -281,6 +281,9 @@ struct llama_memory_i {
     // single-card drafter over a Meta-split target (GGML_TS_DRAFT_ONE_CARD): sync mirrored shared KV rows
     virtual bool sync_shared_mirrors(llama_context * ctx_other) { GGML_UNUSED(ctx_other); return false; }
     virtual size_t shared_mirror_bytes() const { return 0; }
+    // true only when every shared KV layer this memory reads from a Meta-split target was mirrored (or aliased)
+    // onto its own device; false (the safe default for other memory types) keeps the target's Meta backend
+    virtual bool shared_meta_all_mirrored() const { return false; }
 };
 
 using llama_memory_ptr = std::unique_ptr<llama_memory_i>;

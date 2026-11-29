@@ -1222,6 +1222,8 @@ private:
     size_t                                                 draft_one_card_vocab_est_bytes = 0; // fit pass: shortlist bytes on that GPU
     size_t                                                 draft_one_card_aliased_count  = 0;
     std::unordered_map<const ggml_tensor *, ggml_tensor *> draft_one_card_weights;
+    // target Meta devices a single-card Gemma 4 assistant skipped; re-added if its shared KV was not all mirrored
+    std::vector<ggml_backend_dev_t>                        draft_meta_skipped;
 
     // TREE1SEQ: dedicated lightweight scheduler for recurrent commit replay (declared after backends
     // so it is destroyed first; lazily created on first commit so off/chain runs allocate 0 bytes)

@@ -259,6 +259,7 @@ public:
 
     bool sync_shared_mirrors(llama_context * ctx_other) override;
     size_t shared_mirror_bytes() const override { return shared_kv_mirror_bytes; }
+    bool shared_meta_all_mirrored() const override { return !shared_meta_unmirrored; }
 
     // state write/load
 
@@ -878,6 +879,7 @@ private:
     int                                        shared_mirror_refs = 0;
     bool                                       shared_dirty_all = false;
     bool                                       in_prepare = false;
+    bool                                       shared_meta_unmirrored = false; // a shared layer still reads Meta KV
     std::vector<std::pair<uint32_t, uint32_t>> shared_dirty_rows; // (stream, cell)
 
     std::shared_ptr<llama_kv_cells_vec> v_cells_impl;

@@ -1535,6 +1535,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                     if (local_single_card_draft &&
                             ggml_backend_dev_type(dev_other.dev) == GGML_BACKEND_DEVICE_TYPE_META &&
                             other_embd_dev != dev_other.dev) {
+                        draft_meta_skipped.push_back(dev_other.dev);
                         continue;
                     }
                     const bool found = std::any_of(model.devices.begin(), model.devices.end(),
@@ -1985,6 +1986,28 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
         };
 
         memory.reset(model.create_memory(params_mem, cparams));
+
+        // GGML_TS_DRAFT_ONE_CARD: the drafter dropped the target's Meta backend assuming its shared KV was mirrored.
+        // If any shared layer still lives on the Meta device (not mirrored), put that backend back (before the
+        // ACCEL/CPU backends, the order it had) so the scheduler can read it, as in the flag-off path.
+        if (!draft_meta_skipped.empty() && memory && !memory->shared_meta_all_mirrored()) {
+            for (ggml_backend_dev_t mdev : draft_meta_skipped) {
+                ggml_backend_t backend = ggml_backend_dev_init(mdev, nullptr);
+                if (backend == nullptr) {
+                    throw std::runtime_error(format("failed to initialize %s backend", ggml_backend_dev_name(mdev)));
+                }
+                auto pos = std::find_if(backends.begin(), backends.end(), [](const ggml_backend_ptr & b) {
+                    const auto t = ggml_backend_dev_type(ggml_backend_get_device(b.get()));
+                    return t == GGML_BACKEND_DEVICE_TYPE_CPU || t == GGML_BACKEND_DEVICE_TYPE_ACCEL;
+                });
+                backends.insert(pos, ggml_backend_ptr(backend));
+            }
+            if (!model.no_alloc()) {
+                LLAMA_LOG_WARN("%s: [L3] GGML_TS_DRAFT_ONE_CARD: shared KV not mirrored for every layer, keeping the target Meta backend\n",
+                        __func__);
+            }
+        }
+        draft_meta_skipped.clear();
 
         if (!model.no_alloc()) {
             if (draft_one_card_dev != nullptr) {

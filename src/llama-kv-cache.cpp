@@ -767,6 +767,11 @@ llama_kv_cache::llama_kv_cache(
                     continue;
                 }
 
+                if (src_dev != nullptr && ggml_backend_dev_type(src_dev) == GGML_BACKEND_DEVICE_TYPE_META &&
+                        (dst_dev == nullptr || ggml_backend_dev_type(dst_dev) != GGML_BACKEND_DEVICE_TYPE_META)) {
+                    shared_meta_unmirrored = true; // not mirrored (flag off, body/scales, ...): reads the Meta tensor
+                }
+
                 LLAMA_LOG_WARN("%s: layer %3d: sharing with layer %d. k = %p, v = %p\n", __func__, il, il_share,
                         layer_share.k->data, layer_share.v->data);
 
