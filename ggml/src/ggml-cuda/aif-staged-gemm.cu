@@ -226,7 +226,8 @@ static int staged_cfg() {
 static void log_engaged_once(ggml_type type, int cfg, int M, int K, int64_t N) {
     static std::atomic<bool> logged{false};
     if (!logged.exchange(true)) {
-        GGML_LOG_INFO("[AIF_STAGED] engaged: GGML_CUDA_AIF_STAGED_GEMM=1 cfg=%d (first launch: %s M=%d K=%d N=%lld)\n",
+        // WARN, not INFO: llama-server drops INFO lines, and A/B screens grep this line (engage proof)
+        GGML_LOG_WARN("GGML_CUDA_AIF_STAGED_GEMM_ENGAGED: cfg=%d (first launch: %s M=%d K=%d N=%lld)\n",
                       cfg, ggml_type_name(type), M, K, (long long) N);
     }
 }

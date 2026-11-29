@@ -1409,7 +1409,8 @@ static bool llama_grammar_shared_rules() {
         const char * e = getenv("LLAMA_GRAMMAR_SHARED_RULES");
         const bool on = e != nullptr && atoi(e) != 0;
         if (on) {
-            LLAMA_LOG_INFO("llama_grammar_shared_rules: LLAMA_GRAMMAR_SHARED_RULES=1 engaged (grammar clones share immutable rules)\n");
+            // WARN, not INFO: llama-server drops INFO lines; the first call is the first clone (engage proof)
+            LLAMA_LOG_WARN("LLAMA_GRAMMAR_SHARED_RULES_ENGAGED: first grammar clone shares the immutable rules\n");
         }
         return on;
     }();

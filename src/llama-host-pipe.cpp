@@ -119,7 +119,8 @@ ggml_tensor * llama_dspark_embd_dev_copy(const ggml_tensor * src, ggml_backend_d
     }
     ggml_backend_buffer_set_usage(buf_out.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
     ggml_backend_tensor_set(dst, src->data, 0, ggml_nbytes(src));
-    LLAMA_LOG_INFO("%s: LLAMA_DSPARK_EMBD_DEV: draft token embeddings on %s (%.1f MiB)\n", __func__,
-            ggml_backend_dev_name(dev), ggml_nbytes(src) / 1048576.0);
+    // WARN, not INFO: llama-server drops INFO lines, and A/B screens grep this line (engage proof)
+    LLAMA_LOG_WARN("LLAMA_DSPARK_EMBD_DEV_ENGAGED: %s: draft token embeddings on %s (%.1f MiB, %s)\n", __func__,
+            ggml_backend_dev_name(dev), ggml_nbytes(src) / 1048576.0, ggml_type_name(src->type));
     return dst;
 }

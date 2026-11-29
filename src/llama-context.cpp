@@ -7413,7 +7413,8 @@ build_graph:
         }
         if (cpu_lite && !host_lite_logged) {
             host_lite_logged = true;
-            LLAMA_LOG_INFO("%s: LLAMA_HOST_LITE1=1 engaged (%s, max_rows=%lld, n_tokens=%u)\n",
+            // WARN, not INFO: llama-server drops INFO lines, and A/B screens grep this line (engage proof)
+            LLAMA_LOG_WARN("LLAMA_HOST_LITE1_ENGAGED: %s: lite CPU part single-thread submit (%s, max_rows=%lld, n_tokens=%u)\n",
                     __func__, model.arch == LLM_ARCH_DFLASH ? "draft" : "target",
                     (long long) llama_host_lite1_rows(), ubatch.n_tokens);
         }

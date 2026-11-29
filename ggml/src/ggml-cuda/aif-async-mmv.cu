@@ -214,7 +214,8 @@ bool ggml_cuda_aif_async_mm(ggml_type type, int xsh, int nb, const uint8_t * w, 
     if (ok) {
         static std::atomic<bool> logged{false};
         if (!logged.load(std::memory_order_relaxed) && !logged.exchange(true, std::memory_order_relaxed)) {
-            GGML_LOG_INFO("[AIF_ASYNC] ENGAGED: type=%s M=%d K=%d N=%lld nb=%d xsh=%d\n",
+            // WARN, not INFO: llama-server drops INFO lines, and A/B screens grep this line (engage proof)
+            GGML_LOG_WARN("GGML_CUDA_AIF_ASYNC_ENGAGED: type=%s M=%d K=%d N=%lld nb=%d xsh=%d\n",
                     ggml_type_name(type), M, K, (long long) N, nb, xsh);
         }
     }

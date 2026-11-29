@@ -9888,6 +9888,15 @@ private:
                     const int64_t ckpt_step = server_rtb_ckptgap()
                             ? server_rtb_ckptgap_step(slot.task->n_tokens(), params_base.n_ctx_checkpoints, params_base.checkpoint_min_step)
                             : params_base.checkpoint_min_step;
+                    if (ckpt_possible && server_rtb_ckptgap() && ckpt_step != params_base.checkpoint_min_step) {
+                        static std::atomic<bool> ckptgap_logged{false};
+                        if (!ckptgap_logged.exchange(true)) {
+                            // engage proof for A/B screens: the spread spacing replaced --checkpoint-min-step
+                            SRV_WRN("LLAMA_RTB_CKPTGAP_ENGAGED: n_prompt=%d budget=%d step %d -> %" PRId64 "\n",
+                                    (int) slot.task->n_tokens(), params_base.n_ctx_checkpoints,
+                                    params_base.checkpoint_min_step, ckpt_step);
+                        }
+                    }
 
                     // add prompt tokens for processing in the current batch
                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {

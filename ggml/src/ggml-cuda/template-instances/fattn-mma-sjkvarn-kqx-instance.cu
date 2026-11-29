@@ -45,7 +45,9 @@ bool ggml_cuda_flash_attn_ext_sj_kvarn_kqx_run(ggml_backend_cuda_context & ctx, 
     static std::atomic<uint32_t> logged{0};
     const uint32_t bit = 1u << n_q;
     if (!(logged.fetch_or(bit) & bit)) {
-        GGML_LOG_INFO("%s: SJ-KVaRN KQX=%d compact tile on at width %d (6 warps, mode 2, nstage 2)\n", __func__, k, n_q);
+        // WARN, not INFO: llama-server drops INFO lines, and A/B screens grep this line (engage proof)
+        GGML_LOG_WARN("GGML_SJKVARN_KQX_ENGAGED: %s: KQX=%d compact tile on at width %d (6 warps, mode 2, nstage 2)\n",
+                __func__, k, n_q);
     }
     switch (k) {
         case 1:  ggml_cuda_flash_attn_ext_sj_kvarn_stream_launch<6, 2, false, false, sj_kvarn_tile::compact_kq2>(ctx, dst, 6, 1, 0); break;

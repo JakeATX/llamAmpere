@@ -68,11 +68,12 @@ static inline int ggml_cuda_midt_splits(int units, int nsm, int smax) {
     if (eff_sp != eff_old) {
         static std::atomic<bool> logged{false};
         if (!logged.load(std::memory_order_relaxed) && !logged.exchange(true)) {
-#ifdef GGML_LOG_INFO
-            GGML_LOG_INFO("[split-waves] engaged: units=%d nsm=%d smax=%d splits %d -> %d\n",
+            // WARN, not INFO: llama-server drops INFO lines, and A/B screens grep this line (engage proof)
+#ifdef GGML_LOG_WARN
+            GGML_LOG_WARN("GGML_CUDA_SPLIT_WAVES_ENGAGED: units=%d nsm=%d smax=%d splits %d -> %d\n",
                     units, nsm, smax, eff_old, eff_sp);
 #else
-            fprintf(stderr, "[split-waves] engaged: units=%d nsm=%d smax=%d splits %d -> %d\n",
+            fprintf(stderr, "GGML_CUDA_SPLIT_WAVES_ENGAGED: units=%d nsm=%d smax=%d splits %d -> %d\n",
                     units, nsm, smax, eff_old, eff_sp);
 #endif
         }
