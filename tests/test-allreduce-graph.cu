@@ -1397,6 +1397,62 @@ static uint64_t test_tagged(
         std::fflush(stdout);
         total += diffs;
     }
+
+    // Interleave (review t5 r0 #1): one tagged pipeline whose small F32 ARs stay on the stock F32 wire
+    // (BF16_THRESHOLD 4096 B: 5 values = 20 B -> stock F32 kernel; 20,480 values -> tagged) and an async
+    // TS_AR_POOL=3 tagged pipeline (review #7); chains alternate small and large ARs on the same slot ring
+    // with skew on either card; every output is compared to the stock reference of the same chain.
+    for (int variant = 0; variant < 2; ++variant) {
+        set_env_var("GGML_CUDA_AR_BF16_THRESHOLD", variant == 0 ? "4096" : "1");
+        set_env_var("GGML_CUDA_TS_AR_POOL", variant == 0 ? nullptr : "3");
+        set_env_var("GGML_CUDA_AR_TAGGED", "1");
+        ggml_cuda_ar_pipeline * p_x = ggml_cuda_ar_pipeline_init(devs, 2);
+        set_env_var("GGML_CUDA_AR_TAGGED", "0");
+        ggml_cuda_ar_pipeline * p_r = ggml_cuda_ar_pipeline_init(devs, 2);
+        set_env_var("GGML_CUDA_AR_TAGGED", nullptr);
+        set_env_var("GGML_CUDA_TS_AR_POOL", nullptr);
+        if (!p_x || !p_r) {
+            std::fprintf(stderr, "FAIL: tagged interleave pipeline init failed\n");
+            ggml_cuda_ar_pipeline_free(p_x);
+            ggml_cuda_ar_pipeline_free(p_r);
+            total += 1;
+            continue;
+        }
+        uint64_t diffs = 0;
+        ChainBuffers small(be, 3, 5, GGML_TYPE_F32), large(be, 3, 20480, GGML_TYPE_F32);
+        fill_typed_batch(small, streams, 0x7a680000u ^ (uint32_t) variant);
+        fill_typed_batch(large, streams, 0x7a690000u ^ (uint32_t) variant);
+        std::vector<uint8_t> ref_s[2], ref_l[2], out_s[2], out_l[2];
+        small.reset_work(streams); large.reset_work(streams); sync_both(streams);
+        run_eager_chain(p_r, be, small, streams, -1, nullptr, d_skew_sink);
+        run_eager_chain(p_r, be, large, streams, -1, nullptr, d_skew_sink);
+        sync_both(streams);
+        small.download_work_bytes(ref_s, streams); large.download_work_bytes(ref_l, streams);
+        for (int round = 0; round < 6; ++round) {
+            const int skew_dev = round % 3 - 1;
+            std::vector<uint64_t> skew(3, 0);
+            for (auto & c : skew) {
+                c = (rng() % 500) * cycles_per_us[skew_dev > 0 ? 1 : 0];
+            }
+            small.reset_work(streams); large.reset_work(streams); sync_both(streams);
+            watchdog.begin("T_interleave", variant == 0 ? "F32wire+tagged" : "pool3_tagged", 6);
+            run_eager_chain(p_x, be, small, streams, skew_dev, skew_dev >= 0 ? &skew : nullptr, d_skew_sink);
+            run_eager_chain(p_x, be, large, streams, skew_dev, skew_dev >= 0 ? &skew : nullptr, d_skew_sink);
+            sync_both(streams);
+            watchdog.end();
+            small.download_work_bytes(out_s, streams); large.download_work_bytes(out_l, streams);
+            for (int d = 0; d < 2; ++d) {
+                diffs += count_byte_elem_diffs(out_s[d], ref_s[0], small.elem_bytes, "interleave_small", round == 0);
+                diffs += count_byte_elem_diffs(out_l[d], ref_l[0], large.elem_bytes, "interleave_large", round == 0);
+            }
+        }
+        std::printf("UNIT tagged %s rounds 6 bitdiff %llu\n", variant == 0 ? "interleave_f32wire_stock+tagged" : "async_pool3", (unsigned long long) diffs);
+        std::fflush(stdout);
+        total += diffs;
+        ggml_cuda_ar_pipeline_free(p_x);
+        ggml_cuda_ar_pipeline_free(p_r);
+    }
+    set_env_var("GGML_CUDA_AR_BF16_THRESHOLD", "1");
     struct BenchCase { const char * name; int count; int n_ar; };
     const BenchCase bc[] = { { "20KiB", 5120, 120 }, { "80KiB", 20480, 112 } };
     for (const auto & b : bc) {
@@ -1404,7 +1460,8 @@ static uint64_t test_tagged(
         fill_typed_batch(cb, streams, 0x7a670000u ^ (uint32_t) b.count);
         double us[2] = { 0.0, 0.0 };
         for (int it = 0; it < timing_iters + 1; ++it) {
-            for (int arm = 0; arm < 2; ++arm) {   // alternate S T per iteration; iteration 0 = warm-up
+            for (int j = 0; j < 2; ++j) {   // order S T, T S, S T ... (ABBA across iterations); iteration 0 = warm-up
+                const int arm = (it & 1) ? 1 - j : j;
                 ggml_cuda_ar_pipeline * p = arm == 0 ? p_s : p_t;
                 cb.reset_work(streams);
                 sync_both(streams);
