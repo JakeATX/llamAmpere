@@ -16325,6 +16325,22 @@ static int ggml_cuda_try_fuse_kvstore(ggml_backend_cuda_context * ctx, ggml_cgra
         return 0;
     }
     ++g_fuse_kvstore_count;
+    {
+        // engage proof for A/B rows (HOLDFIX 11-29, replaces the nsys k_kvstore probe): WARN once per CUDA context, so the
+        // fit pass's context cannot use up the line before the serving context logs it
+        static std::mutex mu;
+        static std::unordered_set<const ggml_backend_cuda_context *> logged;
+        bool first = false;
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            first = logged.size() < 64 && logged.insert(ctx).second;
+        }
+        if (first) {
+            GGML_LOG_WARN("FUSE_KVSTORE_ENGAGED: ctx=%p launches=%lld q=%lldx%lldx%lld k=%s v=%s\n", (const void *) ctx,
+                          (long long) g_fuse_kvstore_count.load(), (long long) wht->ne[0], (long long) wht->ne[1], (long long) wht->ne[2],
+                          ggml_type_name(st[0]->type), ggml_type_name(st[1]->type));
+        }
+    }
     return last - i;
 }
 
@@ -19393,14 +19409,22 @@ static void ggml_cuda_nvfp4p_prepare(ggml_backend_cuda_context & ctx, ggml_cgrap
     if (cgraph == nullptr || cgraph->n_nodes <= 0) {
         return;
     }
-    bool fusion_ok = !ggml_cuda_fusion_disabled() && !ctx.scratch_borrowed && ctx.stream_context().concurrent_events.empty();
+    const bool why_fusion_off = ggml_cuda_fusion_disabled();
+    const bool why_scratch    = ctx.scratch_borrowed;
+    const bool why_concurrent = !ctx.stream_context().concurrent_events.empty();
+    bool       why_shexp      = false;
+    bool fusion_ok = !why_fusion_off && !why_scratch && !why_concurrent;
     if (fusion_ok && ggml_cuda_shexp_side_enabled() && ctx.curr_stream_no == 0) {
         std::vector<ggml_cuda_shexp_side_run> shexp_runs;
         ggml_cuda_shexp_side_plan(cgraph, shexp_runs, ggml_cuda_gdn_side_enabled());
         if (!shexp_runs.empty()) {
             fusion_ok = false;
+            why_shexp = true;
         }
     }
+    int n_nvfp4_mmid = 0;
+    int n_skip_head2 = 0;
+    int n_skip_p9    = 0;
 
     std::vector<uint8_t> covered_node((size_t) cgraph->n_nodes, 0);
     std::vector<std::pair<const ggml_tensor *, const ggml_tensor *>> cand_pairs;
@@ -19413,13 +19437,19 @@ static void ggml_cuda_nvfp4p_prepare(ggml_backend_cuda_context & ctx, ggml_cgrap
             if (node->op != GGML_OP_MUL_MAT_ID || node->src[0] == nullptr || node->src[0]->type != GGML_TYPE_NVFP4) {
                 continue;
             }
+            ++n_nvfp4_mmid;
             bool head2_nofuse = false;
             if (ggml_cuda_head2_active()) {
                 for (int j = i; j < cgraph->n_nodes && j <= i + 8 && !head2_nofuse; ++j) {
                     head2_nofuse = ggml_cuda_head2_touches(cgraph->nodes[j]);
                 }
             }
-            if (head2_nofuse || ggml_cuda_try_fuse_gffn_p9(nullptr, cgraph, i) > 0) {
+            if (head2_nofuse) {
+                ++n_skip_head2;
+                continue;
+            }
+            if (ggml_cuda_try_fuse_gffn_p9(nullptr, cgraph, i) > 0) {
+                ++n_skip_p9;
                 continue;
             }
             ink_nvfp4p_plan_match m;
@@ -19511,6 +19541,41 @@ static void ggml_cuda_nvfp4p_prepare(ggml_backend_cuda_context & ctx, ggml_cgrap
                     ggml_cuda_nvfp4_planar_unpack_inplace(p.second, ctx.stream());
                 }
                 rollback_changed = true;
+            }
+        }
+    }
+
+    // Engage proof for the prepare step (WARN: server.log drops INFO): one line per distinct outcome, at most 24,
+    // so a run that never dispatches planar says why (no NVFP4 MUL_MAT_ID, fusion off, multi-stream, no match).
+    {
+        int n_mmid_all = n_nvfp4_mmid;
+        if (!fusion_ok) {
+            for (int k = 0; k < cgraph->n_nodes; ++k) {
+                const ggml_tensor * t = cgraph->nodes[k];
+                n_mmid_all += t->op == GGML_OP_MUL_MAT_ID && t->src[0] && t->src[0]->type == GGML_TYPE_NVFP4 &&
+                    (t->flags & GGML_TENSOR_FLAG_COMPUTE) != 0;
+            }
+        }
+        {
+            int n_planar_pairs = 0;
+            for (const auto & p : cand_pairs) {
+                n_planar_pairs += ggml_cuda_nvfp4_planar_is(p.first) && ggml_cuda_nvfp4_planar_is(p.second);
+            }
+            // outcome key: every field printed except the node count (review r1: a set, so alternating target / draft
+            // graphs cannot use up the cap, and all four fusion-off reasons are part of the key)
+            const int64_t sig = ((int64_t) fusion_ok << 62) | ((int64_t) why_shexp << 61) | ((int64_t) why_concurrent << 60) |
+                ((int64_t) why_fusion_off << 59) | ((int64_t) why_scratch << 58) |
+                ((int64_t) (n_mmid_all & 0xfff) << 36) | ((int64_t) (cand_pairs.size() & 0xfff) << 24) |
+                ((int64_t) (n_planar_pairs & 0xfff) << 12) | (int64_t) ((n_skip_head2 + n_skip_p9) & 0xfff);
+            static std::mutex mu;
+            static std::unordered_set<int64_t> seen;
+            std::lock_guard<std::mutex> lock(mu);
+            if (seen.size() < 24 && seen.insert(sig).second) {
+                // nvfp4_mmid counts MUL_MAT_ID nodes visited: with fusion on, a matched pair's down node is skipped
+                GGML_LOG_WARN("NVFP4_PLANAR_PREPARE: nodes=%d nvfp4_mmid=%d matched_pairs=%zu planar_pairs=%d skip_head2=%d skip_p9=%d "
+                              "fusion_ok=%d (fusion_off=%d scratch=%d concurrent=%d shexp_side=%d)\n",
+                              cgraph->n_nodes, n_mmid_all, cand_pairs.size(), n_planar_pairs, n_skip_head2, n_skip_p9,
+                              (int) fusion_ok, (int) why_fusion_off, (int) why_scratch, (int) why_concurrent, (int) why_shexp);
             }
         }
     }
