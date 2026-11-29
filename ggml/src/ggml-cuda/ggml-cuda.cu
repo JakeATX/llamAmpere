@@ -106,6 +106,7 @@ static void ggml_cuda_q8p_to_blocks(const ggml_tensor * t) {
 #include "ggml-cuda/nk-mask-fill.cuh"
 #include "ggml-cuda/nk-dspark-head.cuh"
 #include "ggml-cuda/nk-dense-tc.cuh"
+#include "ggml-cuda/nk-q6k-head.cuh"
 #include "ggml-cuda/nvfp4pf.cuh"
 #include "ggml-cuda/gffn-p9.cuh"
 #include "ggml-cuda/nk-pf-mm.cuh"
@@ -4921,6 +4922,13 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     }
     if (route == GGML_CUDA_MM_ROUTE_MMF) {
         ggml_cuda_mul_mat_f(ctx, src0, src1, nullptr, dst);
+        return;
+    }
+
+    // NEONKERN NK_Q6K_HEAD: opt-in Ampere 0-SMEM streaming DP4A Q6_K verify head (GGML_CUDA_NK_Q6K_HEAD=1, default OFF)
+    if (src0->type == GGML_TYPE_Q6_K &&
+            (route == GGML_CUDA_MM_ROUTE_MMVQ || route == GGML_CUDA_MM_ROUTE_MMQ || route == GGML_CUDA_MM_ROUTE_MMQ_FEW) &&
+            ggml_cuda_nk_q6k_head_mul_mat(ctx, src0, src1, dst)) {
         return;
     }
 
@@ -11156,6 +11164,9 @@ static ggml_type ggml_cuda_add_rms_q8_consumer_type(const ggml_backend_cuda_cont
         if (w->type == GGML_TYPE_Q8_0 &&
                 (ggml_cuda_nk_dense_tc_takes_rows(w->ne[1]) || ggml_cuda_q8a16_enabled())) {
             return GGML_TYPE_COUNT; // NK_DENSE_TC / Q8A16 reads the f32 activation directly
+        }
+        if (w->type == GGML_TYPE_Q6_K && ggml_cuda_nk_q6k_head_takes_rows(w->ne[1])) {
+            return GGML_TYPE_COUNT; // NK_Q6K_HEAD reads the f32 activation directly
         }
         return w->type;
     }
@@ -21723,6 +21734,9 @@ int64_t ggml_backend_cuda_fusion_count(ggml_backend_t backend, const char * name
     if (strcmp(name, "mmq_exact") == 0) {
         return ggml_cuda_mmq_exact_count.load(std::memory_order_relaxed);
     }
+    if (strcmp(name, "nk_q6k_head") == 0) {
+        return ggml_cuda_nk_q6k_head_count();
+    }
     if (strcmp(name, "conv_ring") == 0) {
         return ctx->fusion_stats.conv_ring;
     }
@@ -22075,6 +22089,33 @@ static void ggml_backend_cuda_set_graph_cache_min(ggml_backend_t backend, size_t
 #else
     GGML_UNUSED(min_graphs);
 #endif
+}
+
+// test-backend-ops helper for GGML_TEST_NK_Q6K_HEAD=1 (Q6_K head: NK_Q6K_HEAD vs base mul_mat)
+static bool ggml_backend_cuda_nk_q6k_head_run(
+        ggml_backend_t      backend,
+        bool                use_nk,
+        bool                respect_mint,
+        const ggml_tensor * src0,
+        const ggml_tensor * src1,
+        ggml_tensor       * dst) {
+    if (!backend || !ggml_backend_is_cuda(backend)) {
+        return false;
+    }
+    auto * ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(ctx->device);
+    if (use_nk) {
+        if (ggml_cuda_nk_q6k_head_mul_mat(*ctx, src0, src1, dst, true, respect_mint)) {
+            return true;
+        }
+        if (!respect_mint) {
+            return false;
+        }
+    }
+    ggml_cuda_nk_q6k_head_set_suppress(true);
+    ggml_cuda_mul_mat(*ctx, src0, src1, dst);
+    ggml_cuda_nk_q6k_head_set_suppress(false);
+    return true;
 }
 
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
@@ -22526,6 +22567,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
         };
     }
     if (strcmp(name, "ggml_backend_cuda_gdn_record") == 0) { return (void *) ggml_backend_cuda_gdn_record; }
+    if (strcmp(name, "ggml_backend_cuda_nk_q6k_head_run") == 0) {
+        return (void *)ggml_backend_cuda_nk_q6k_head_run;
+    }
     return nullptr;
 }
 

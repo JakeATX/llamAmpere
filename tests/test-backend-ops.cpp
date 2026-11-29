@@ -38232,6 +38232,350 @@ static int run_ait_v8_check() {
     return fails ? 1 : 0;
 }
 
+static int run_nk_q6k_head_check() {
+    ggml_backend_load_all();
+    ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+    if (!dev) {
+        fprintf(stderr, "nk_q6k_head: no GPU backend\n");
+        return 1;
+    }
+    ggml_backend_t be = ggml_backend_dev_init(dev, nullptr);
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+    using run_q6k_fn = bool (*)(ggml_backend_t, bool, bool, const ggml_tensor *, const ggml_tensor *, ggml_tensor *);
+    using cnt_fn     = int64_t (*)(ggml_backend_t, const char *);
+    auto run_q6k = (run_q6k_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_nk_q6k_head_run");
+    auto cnt     = (cnt_fn)     ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_fusion_count");
+    if (!run_q6k || !cnt) {
+        fprintf(stderr, "nk_q6k_head: missing proc address (run=%p cnt=%p)\n", (void *) run_q6k, (void *) cnt);
+        ggml_backend_free(be);
+        return 1;
+    }
+
+    const size_t tsz = ggml_type_size(GGML_TYPE_Q6_K);
+    const int    bsz = (int) ggml_blck_size(GGML_TYPE_Q6_K);
+    GGML_ASSERT(tsz == 210 && bsz == 256);
+    const auto to_float = ggml_get_type_traits(GGML_TYPE_Q6_K)->to_float;
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    int fails = 0;
+
+    auto fill_q6k = [&](std::vector<uint8_t> & buf, int64_t M, int64_t K, uint32_t seed) {
+        const size_t row_bytes = ggml_row_size(GGML_TYPE_Q6_K, K);
+        const size_t nsb_row   = (size_t) K / (size_t) bsz;
+        buf.resize((size_t) M * row_bytes);
+        uint32_t st = seed ? seed : 0x2468ace1u;
+        auto xorsh = [&]() -> uint32_t {
+            st ^= st << 13; st ^= st >> 17; st ^= st << 5;
+            return st;
+        };
+        const ggml_fp16_t d_lut[8] = {
+            ggml_fp32_to_fp16(0.002f), ggml_fp32_to_fp16(0.004f),
+            ggml_fp32_to_fp16(0.006f), ggml_fp32_to_fp16(0.009f),
+            ggml_fp32_to_fp16(0.011f), ggml_fp32_to_fp16(0.014f),
+            ggml_fp32_to_fp16(0.005f), ggml_fp32_to_fp16(0.008f),
+        };
+        for (int64_t r = 0; r < M; ++r) {
+            uint8_t * rp = buf.data() + (size_t) r * row_bytes;
+            for (size_t b = 0; b < nsb_row; ++b) {
+                uint8_t * bp = rp + b * tsz;
+                uint32_t wv = xorsh();
+                for (int i = 0; i < 32; ++i) {
+                    wv = wv * 1664525u + 1013904223u;
+                    std::memcpy(bp + i * 4, &wv, 4);
+                }
+                for (int i = 0; i < 16; ++i) {
+                    wv = wv * 1664525u + 1013904223u;
+                    std::memcpy(bp + 128 + i * 4, &wv, 4);
+                }
+                int8_t * sc = (int8_t *) (bp + 192);
+                for (int i = 0; i < 16; ++i) {
+                    wv = wv * 1664525u + 1013904223u;
+                    sc[i] = (int8_t) ((int) ((wv >> 24) & 63u) - 32);
+                }
+                const ggml_fp16_t dv = d_lut[wv & 7u];
+                std::memcpy(bp + 208, &dv, sizeof(dv));
+            }
+        }
+    };
+
+    auto quant_x_cpu = [](const std::vector<float> & h_x, int64_t K, int64_t T, std::vector<float> & h_xq) {
+        h_xq.resize((size_t) T * K);
+        for (int64_t t = 0; t < T; ++t) {
+            for (int64_t b = 0; b < K / 32; ++b) {
+                const float * src = h_x.data() + (size_t) t * K + (size_t) b * 32;
+                float * dst_q = h_xq.data() + (size_t) t * K + (size_t) b * 32;
+                float m = 0.0f;
+                for (int i = 0; i < 32; ++i) { m = std::max(m, std::fabs(src[i])); }
+                const float dx = m * (1.0f / 127.0f);
+                const float inv_dx = (m > 1e-30f) ? (127.0f / m) : 0.0f;
+                for (int i = 0; i < 32; ++i) {
+                    const float z = std::fma(src[i], inv_dx, 12582912.0f);
+                    uint32_t zi = 0;
+                    std::memcpy(&zi, &z, sizeof(zi));
+                    const int8_t q = (int8_t) (zi & 0xffu);
+                    dst_q[i] = (float) q * dx;
+                }
+            }
+        }
+    };
+
+    auto verify_q6k_out = [&](const char * name, const std::vector<uint8_t> & h_wq,
+                              const std::vector<float> & h_x, const std::vector<float> & h_out,
+                              int64_t M, int64_t K, int64_t T, bool ok_nk, int64_t dc) {
+        int64_t bad_fp = 0;
+        for (float v : h_out) {
+            if (!std::isfinite(v)) { ++bad_fp; }
+        }
+        std::vector<float> h_xq;
+        quant_x_cpu(h_x, K, T, h_xq);
+
+        std::vector<int64_t> check_rows;
+        const int64_t starts[4] = {
+            0, (M / 4) & ~15ll, (M / 2) & ~15ll, std::max<int64_t>(0, M - 128),
+        };
+        for (int s = 0; s < 4; ++s) {
+            for (int64_t off = 0; off < 128 && starts[s] + off < M; ++off) {
+                check_rows.push_back(starts[s] + off);
+            }
+        }
+
+        const size_t row_bytes = ggml_row_size(GGML_TYPE_Q6_K, K);
+        double num_f32 = 0.0, den_f32 = 0.0, max_abs_f32 = 0.0;
+        double num_q8  = 0.0, den_q8  = 0.0, max_abs_q8  = 0.0;
+        std::vector<float> w_row((size_t) K);
+        for (int64_t r : check_rows) {
+            to_float(h_wq.data() + (size_t) r * row_bytes, w_row.data(), K);
+            for (int64_t t = 0; t < T; ++t) {
+                const float * xt  = h_x.data()  + (size_t) t * K;
+                const float * xqt = h_xq.data() + (size_t) t * K;
+                double rf = 0.0, rq = 0.0;
+                for (int64_t j = 0; j < K; ++j) {
+                    const double wv = (double) w_row[(size_t) j];
+                    rf += wv * (double) xt[(size_t) j];
+                    rq += wv * (double) xqt[(size_t) j];
+                }
+                const double got = (double) h_out[(size_t) t * M + r];
+                const double df = got - rf;
+                const double dq = got - rq;
+                num_f32 += df * df; den_f32 += rf * rf;
+                num_q8  += dq * dq; den_q8  += rq * rq;
+                if (std::fabs(df) > max_abs_f32) { max_abs_f32 = std::fabs(df); }
+                if (std::fabs(dq) > max_abs_q8)  { max_abs_q8  = std::fabs(dq); }
+            }
+        }
+        const double n_elems = (double) check_rows.size() * (double) T;
+        const double rms     = std::sqrt(den_q8 / std::max(1.0, n_elems));
+        const double nmse_q8 = den_q8  > 0.0 ? (num_q8  / den_q8)  : num_q8;
+        const double nmse_f32 = den_f32 > 0.0 ? (num_f32 / den_f32) : num_f32;
+        const double lim_abs_q8  = std::max(1e-4, 1e-3 * rms);
+        const double lim_abs_f32 = std::max(1e-2, 0.05 * rms);
+        const bool pass = ok_nk && (dc == 1) && (bad_fp == 0) &&
+            nmse_q8 <= 1e-6 && max_abs_q8 <= lim_abs_q8 &&
+            nmse_f32 <= 1e-4 && max_abs_f32 <= lim_abs_f32;
+        if (!pass) {
+            ++fails;
+            printf("NK_Q6K_HEAD(%-22s): FAIL ok=%d dc=%lld nan_inf=%lld nmse_q8=%.2e max_q8=%.2e nmse_f32=%.2e\n",
+                   name, ok_nk, (long long) dc, (long long) bad_fp, nmse_q8, max_abs_q8, nmse_f32);
+        } else {
+            printf("NK_Q6K_HEAD(%-22s): OK (all %lld finite, nmse_q8=%.2e max_q8=%.2e | nmse_f32=%.2e | cnt=+1)\n",
+                   name, (long long) (M * T), nmse_q8, max_abs_q8, nmse_f32);
+        }
+    };
+
+    // 1. Edge / odd-M correctness cases (partial last warp for RW=4,3,2) across T=4..8
+    {
+        struct q6k_shape { const char * name; int64_t M, K; };
+        const std::vector<q6k_shape> shapes = {
+            { "M16385_K512",  16385,  512 },
+            { "M16399_K1024", 16399, 1024 },
+            { "M16397_K5120", 16397, 5120 },
+        };
+        for (size_t si = 0; si < shapes.size(); ++si) {
+            const auto & s = shapes[si];
+            ggml_init_params ip = { 16 * ggml_tensor_overhead(), nullptr, true };
+            ggml_context * ctx = ggml_init(ip);
+            ggml_tensor * t_w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q6_K, s.K, s.M);
+            ggml_tensor * t_x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,  s.K, 8);
+            ggml_tensor * t_d = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,  s.M, 8);
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+
+            std::vector<uint8_t> h_wq;
+            fill_q6k(h_wq, s.M, s.K, 0x31415926u + (uint32_t) si * 101u);
+            std::mt19937 rng(66101u + (uint32_t) si * 43u);
+            std::normal_distribution<float> nd(0.0f, 1.0f);
+            std::vector<float> h_x_all((size_t) 8 * s.K);
+            for (float & v : h_x_all) { v = nd(rng); }
+            ggml_backend_tensor_set(t_w, h_wq.data(), 0, h_wq.size());
+            ggml_backend_tensor_set(t_x, h_x_all.data(), 0, h_x_all.size() * sizeof(float));
+
+            for (int T = 4; T <= 8; ++T) {
+                ggml_init_params ip_v = { 8 * ggml_tensor_overhead(), nullptr, true };
+                ggml_context * ctx_v = ggml_init(ip_v);
+                ggml_tensor * xv = ggml_view_2d(ctx_v, t_x, s.K, T, t_x->nb[1], 0);
+                ggml_tensor * dv = ggml_view_2d(ctx_v, t_d, s.M, T, t_d->nb[1], 0);
+
+                std::vector<float> h_nan((size_t) T * s.M, qnan);
+                ggml_backend_tensor_set(dv, h_nan.data(), 0, h_nan.size() * sizeof(float));
+
+                const int64_t c0 = cnt(be, "nk_q6k_head");
+                const bool ok_nk = run_q6k(be, true, false, t_w, xv, dv);
+                const int64_t c1 = cnt(be, "nk_q6k_head");
+                ggml_backend_synchronize(be);
+
+                std::vector<float> h_out((size_t) T * s.M);
+                ggml_backend_tensor_get(dv, h_out.data(), 0, h_out.size() * sizeof(float));
+                std::vector<float> h_x(h_x_all.begin(), h_x_all.begin() + (size_t) T * s.K);
+                char cname[64];
+                snprintf(cname, sizeof(cname), "%s_T%d", s.name, T);
+                verify_q6k_out(cname, h_wq, h_x, h_out, s.M, s.K, T, ok_nk, c1 - c0);
+                ggml_free(ctx_v);
+            }
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx);
+        }
+    }
+
+    // 2. Fallback cases: K % 512 != 0 at head rows and M < 16385 must return false (+0 counter)
+    {
+        struct q6k_fb { const char * name; int64_t M, K, T; };
+        const std::vector<q6k_fb> fbc = {
+            { "fb_K256_head",     16399,  256, 5 },
+            { "fb_K768_head",     16399,  768, 8 },
+            { "fb_M16384_K5120",  16384, 5120, 5 },
+            { "fb_M4096_K5120",    4096, 5120, 6 },
+        };
+        for (size_t fi = 0; fi < fbc.size(); ++fi) {
+            const auto & fc = fbc[fi];
+            ggml_init_params ip = { 16 * ggml_tensor_overhead(), nullptr, true };
+            ggml_context * ctx = ggml_init(ip);
+            ggml_tensor * t_w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q6_K, fc.K, fc.M);
+            ggml_tensor * t_x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,  fc.K, fc.T);
+            ggml_tensor * t_d = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,  fc.M, fc.T);
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+
+            std::vector<uint8_t> h_wq;
+            fill_q6k(h_wq, fc.M, fc.K, 0x77654321u + (uint32_t) fi * 37u);
+            std::mt19937 rng(44201u + (uint32_t) fi * 29u);
+            std::normal_distribution<float> nd(0.0f, 1.0f);
+            std::vector<float> h_x((size_t) fc.T * fc.K);
+            for (float & v : h_x) { v = nd(rng); }
+            std::vector<float> h_nan((size_t) fc.T * fc.M, qnan);
+            ggml_backend_tensor_set(t_w, h_wq.data(), 0, h_wq.size());
+            ggml_backend_tensor_set(t_x, h_x.data(),  0, h_x.size() * sizeof(float));
+            ggml_backend_tensor_set(t_d, h_nan.data(), 0, h_nan.size() * sizeof(float));
+
+            const int64_t c0 = cnt(be, "nk_q6k_head");
+            const bool ok_nk = run_q6k(be, true, false, t_w, t_x, t_d);
+            const int64_t c1 = cnt(be, "nk_q6k_head");
+            const bool ok_fb = run_q6k(be, true, true,  t_w, t_x, t_d);
+            const int64_t c2 = cnt(be, "nk_q6k_head");
+            ggml_backend_synchronize(be);
+
+            std::vector<float> h_out((size_t) fc.T * fc.M);
+            ggml_backend_tensor_get(t_d, h_out.data(), 0, h_out.size() * sizeof(float));
+            int64_t bad_fp = 0;
+            for (float v : h_out) {
+                if (!std::isfinite(v)) { ++bad_fp; }
+            }
+            const bool pass = !ok_nk && ok_fb && (c1 == c0) && (c2 == c0) && (bad_fp == 0);
+            if (!pass) {
+                ++fails;
+                printf("NK_Q6K_HEAD(%-22s): FAIL fallback ok_nk=%d ok_fb=%d dc=%lld nan_inf=%lld\n",
+                       fc.name, ok_nk, ok_fb, (long long) (c2 - c0), (long long) bad_fp);
+            } else {
+                printf("NK_Q6K_HEAD(%-22s): OK (clean fallback, cnt=+0)\n", fc.name);
+            }
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx);
+        }
+    }
+
+    // 3. Target Qwen3.8 27B verify head (248320x5120 Q6_K, 1042.94 MB): correctness + ABBA T=4..8
+    printf("\n--- NK_Q6K_HEAD target head check + ABBA microbench (248320x5120 Q6_K, 1042.94 MB) ---\n");
+    {
+        const int64_t M = 248320;
+        const int64_t K = 5120;
+        const int w_iters = 6;
+        const int t_iters = 20;
+        const double w_bytes = (double) M * (double) ggml_row_size(GGML_TYPE_Q6_K, K);
+
+        ggml_init_params ip = { 16 * ggml_tensor_overhead(), nullptr, true };
+        ggml_context * ctx = ggml_init(ip);
+        ggml_tensor * t_w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q6_K, K, M);
+        ggml_tensor * t_x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,  K, 8);
+        ggml_tensor * t_d = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,  M, 8);
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+
+        std::vector<uint8_t> h_wq;
+        fill_q6k(h_wq, M, K, 0x27b05120u);
+        std::mt19937 rng(275120u);
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        std::vector<float> h_x_all((size_t) 8 * K);
+        for (float & v : h_x_all) { v = nd(rng); }
+        ggml_backend_tensor_set(t_w, h_wq.data(), 0, h_wq.size());
+        ggml_backend_tensor_set(t_x, h_x_all.data(), 0, h_x_all.size() * sizeof(float));
+
+        auto run_leg = [&](ggml_tensor * xv, ggml_tensor * dv, bool use_nk, int64_t & out_dc) -> double {
+            const int64_t c0 = cnt(be, "nk_q6k_head");
+            for (int w = 0; w < w_iters; ++w) {
+                if (!run_q6k(be, use_nk, true, t_w, xv, dv)) { ++fails; }
+            }
+            ggml_backend_synchronize(be);
+            const int64_t ts0 = ggml_time_us();
+            for (int i = 0; i < t_iters; ++i) {
+                if (!run_q6k(be, use_nk, true, t_w, xv, dv)) { ++fails; }
+            }
+            ggml_backend_synchronize(be);
+            const int64_t dt = ggml_time_us() - ts0;
+            out_dc = cnt(be, "nk_q6k_head") - c0;
+            return (double) dt / t_iters;
+        };
+
+        for (int T = 4; T <= 8; ++T) {
+            ggml_init_params ip_v = { 8 * ggml_tensor_overhead(), nullptr, true };
+            ggml_context * ctx_v = ggml_init(ip_v);
+            ggml_tensor * xv = ggml_view_2d(ctx_v, t_x, K, T, t_x->nb[1], 0);
+            ggml_tensor * dv = ggml_view_2d(ctx_v, t_d, M, T, t_d->nb[1], 0);
+
+            std::vector<float> h_nan((size_t) T * M, qnan);
+            ggml_backend_tensor_set(dv, h_nan.data(), 0, h_nan.size() * sizeof(float));
+            const int64_t c0 = cnt(be, "nk_q6k_head");
+            const bool ok_nk = run_q6k(be, true, true, t_w, xv, dv);
+            const int64_t c1 = cnt(be, "nk_q6k_head");
+            ggml_backend_synchronize(be);
+            std::vector<float> h_out((size_t) T * M);
+            ggml_backend_tensor_get(dv, h_out.data(), 0, h_out.size() * sizeof(float));
+            std::vector<float> h_x(h_x_all.begin(), h_x_all.begin() + (size_t) T * K);
+            char cname[64];
+            snprintf(cname, sizeof(cname), "head_248320x5120_T%d", T);
+            verify_q6k_out(cname, h_wq, h_x, h_out, M, K, T, ok_nk, c1 - c0);
+
+            int64_t dc0 = 0, dc1 = 0, dc2 = 0, dc3 = 0;
+            const double a1 = run_leg(xv, dv, false, dc0);
+            const double b1 = run_leg(xv, dv, true,  dc1);
+            const double b2 = run_leg(xv, dv, true,  dc2);
+            const double a2 = run_leg(xv, dv, false, dc3);
+            if (dc0 != 0 || dc3 != 0 || dc1 == 0 || dc2 == 0) {
+                ++fails;
+                fprintf(stderr, "nk_q6k_head: bad ABBA fire counts T=%d (a=%lld,%lld b=%lld,%lld)\n",
+                        T, (long long) dc0, (long long) dc3, (long long) dc1, (long long) dc2);
+            }
+            const double base_us = 0.5 * (a1 + a2);
+            const double nk_us   = 0.5 * (b1 + b2);
+            printf("NK_Q6K_HEAD perf head_248320x5120 T=%d (%.2f MB): base=%7.2f us (%4.0f GB/s) -> nk=%7.2f us (%4.0f GB/s) | delta=%+7.2f us (%+5.1f%%)\n",
+                   T, w_bytes / 1e6, base_us, w_bytes / (base_us * 1e3),
+                   nk_us, w_bytes / (nk_us * 1e3), nk_us - base_us, (nk_us / base_us - 1.0) * 100.0);
+            ggml_free(ctx_v);
+        }
+
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+    }
+
+    ggml_backend_free(be);
+    printf("nk_q6k_head: %s (%d fails)\n", fails ? "FAIL" : "PASS", fails);
+    return fails ? 1 : 0;
+}
+
 int main(int argc, char ** argv) {
     // the expert-bank MUL_MAT_ID cases pass skipped (-1 / out-of-stack) ids without loading a bank model; the CUDA
     // backend zeroes their outputs only when told to (or when a hot-bank model is loaded)
@@ -38259,6 +38603,9 @@ int main(int argc, char ** argv) {
         if (atoi(ht) != 0) {
             return run_head_topk_fused_check();
         }
+    }
+    if (getenv("GGML_TEST_NK_Q6K_HEAD") != nullptr) {
+        return run_nk_q6k_head_check();
     }
     if (const char * ad = getenv("GGML_TEST_AIT_DIR")) {
         return run_ait_check(ad);
