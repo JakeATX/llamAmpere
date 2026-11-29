@@ -15,12 +15,14 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <fcntl.h>
 #include <cerrno>
 #include <random>
 #include <string>
-#include <unistd.h>
 #include <vector>
+
+#if defined(__linux__)
+#include <fcntl.h>
+#include <unistd.h>
 
 static int fails = 0;
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL %s:%d %s\n", __FILE__, __LINE__, #c); ++fails; } } while (0)
@@ -40,10 +42,6 @@ static int64_t pread_einval(int, void *, size_t, int64_t) { errno = EINVAL; retu
 struct tensor_spec { size_t off, expert_bytes; int64_t n_expert; size_t stride; };
 
 int main() {
-#ifndef __linux__
-    printf("test-moe-arena-stripe: skipped (Linux only)\n");
-    return 0;
-#else
     const size_t size = 7u*1024*1024 + 333;
     std::vector<char> bytes(size);
     std::mt19937_64 rng(11);
@@ -106,5 +104,13 @@ int main() {
     unlink(p1.c_str());
     printf("test-moe-arena-stripe: %s\n", fails ? "FAIL" : "OK");
     return fails ? 1 : 0;
-#endif
 }
+
+#else
+
+int main() {
+    printf("test-moe-arena-stripe: skipped (Linux only)\n");
+    return 0;
+}
+
+#endif
