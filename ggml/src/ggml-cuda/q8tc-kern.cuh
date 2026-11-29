@@ -69,7 +69,7 @@ static __device__ __forceinline__ uint32_t q8tc_h2(const float a, const float b)
 //
 // FUSE-WO (EPI): the attn_out launch also runs the Inkling short-conv ring epilogue of its 16 output channels (the
 // expressions of ssm_conv_ring_f32<false, 4, n_t, epi = true>: windows, 4-tap conv, SCALE(ADD(x, conv)), residual ADD),
-// on the T columns the CTA just reduced, so the separate ring launch is gone. x is still stored (other readers).
+// on the T columns the CTA just reduced, so the separate ring launch is gone. mm has no outside readers (ink_run_check).
 
 template <int NW, bool HILO, bool IA, bool EPI, bool PIPE = false, bool SK = false>
 static __device__ __forceinline__ void q8tc3_dev(const q8a16_args & a, const int nb, const int T, const q8tc_epi * ep,
@@ -217,16 +217,19 @@ static __device__ __forceinline__ void q8tc3_dev(const q8a16_args & a, const int
             make_float4(acc[0], acc[1], acc[2], acc[3]);
         return;
     }
-    float * dst = a.dst[k];
-    const int64_t sd = a.sd[k];
-    const int r0 = tile*16 + gid, r1 = r0 + 8, c0 = 2*tig, c1 = 2*tig + 1;
-    if (r0 < nr) {
-        if (c0 < T) { dst[c0*sd + r0] = acc[0]; }
-        if (c1 < T) { dst[c1*sd + r0] = acc[1]; }
-    }
-    if (r1 < nr) {
-        if (c0 < T) { dst[c0*sd + r1] = acc[2]; }
-        if (c1 < T) { dst[c1*sd + r1] = acc[3]; }
+    const int c0 = 2*tig, c1 = 2*tig + 1;
+    if constexpr (!EPI) {
+        float * dst = a.dst[k];
+        const int64_t sd = a.sd[k];
+        const int r0 = tile*16 + gid, r1 = r0 + 8;
+        if (r0 < nr) {
+            if (c0 < T) { dst[c0*sd + r0] = acc[0]; }
+            if (c1 < T) { dst[c1*sd + r0] = acc[1]; }
+        }
+        if (r1 < nr) {
+            if (c0 < T) { dst[c0*sd + r1] = acc[2]; }
+            if (c1 < T) { dst[c1*sd + r1] = acc[3]; }
+        }
     }
     if constexpr (EPI) {
         constexpr int n_keep = 3;
@@ -308,7 +311,7 @@ static __global__ void __launch_bounds__(32*NW, MINB) k_q8tc3(const q8a16_args a
 }
 
 template <int NW, bool HILO, int MINB, bool IA = false>
-static __global__ void __launch_bounds__(32*NW, MINB) k_q8tc3e(const q8a16_args a, const int nb, const int T, const __grid_constant__ q8tc_epi e) {
+static __global__ void __launch_bounds__(32*NW, MINB) k_q8tc3e(const q8a16_args a, const int nb, const int T, const q8tc_epi e) {
     q8tc3_dev<NW, HILO, IA, true>(a, nb, T, &e);
 }
 

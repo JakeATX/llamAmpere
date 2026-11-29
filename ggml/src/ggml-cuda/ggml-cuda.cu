@@ -12509,10 +12509,13 @@ static bool ink_is_unary(const ggml_tensor * t, ggml_unary_op op) {
 // the run [i, last] holds the pattern nodes (set, n_set) and view/no-op nodes only, i is a pattern node, and the internal
 // nodes are used only inside the run; returns last or -1
 static int ink_run_check(const ggml_cgraph * cgraph, int i, ggml_tensor * const * set, int n_set, const ggml_tensor * out,
-        const ggml_tensor * out2 = nullptr) {
+        const ggml_tensor * out2 = nullptr, int max_span = 31) {
+    if (n_set > 48 || max_span > 48) {
+        return -1;
+    }
     int last = -1;
     int lo = INT_MAX;
-    int idx[32];
+    int idx[48];
     for (int k = 0; k < n_set; ++k) {
         idx[k] = -1;
         for (int j = i; j < cgraph->n_nodes && j < i + 48; ++j) {
@@ -12527,10 +12530,10 @@ static int ink_run_check(const ggml_cgraph * cgraph, int i, ggml_tensor * const 
         last = std::max(last, idx[k]);
         lo   = std::min(lo, idx[k]);
     }
-    if (lo != i || cgraph->nodes[last] != out || last - i + 1 > 31) {
+    if (lo != i || cgraph->nodes[last] != out || last - i + 1 > max_span) {
         return -1;
     }
-    ggml_op ops[32];
+    ggml_op ops[48];
     for (int j = i; j <= last; ++j) {
         const ggml_tensor * t = cgraph->nodes[j];
         bool in_set = false;
@@ -12548,7 +12551,7 @@ static int ink_run_check(const ggml_cgraph * cgraph, int i, ggml_tensor * const 
     // run is allowed (the fused kernel reads that tensor itself; it stays allocated until its last reader, in the run)
     // a view/no-op node that reads nothing made in the run (e.g. a view feeding a later, unrelated node) is not part of
     // the run's data flow: its readers outside the run do not matter
-    bool rel[32];
+    bool rel[48];
     for (int j = i; j <= last; ++j) {
         bool r = false;
         for (int k = 0; k < n_set; ++k) {
@@ -14548,15 +14551,17 @@ static int ggml_cuda_try_fuse_q8tc_fwo(ggml_backend_cuda_context * ctx, ggml_cgr
             conv->ne[0] != mm->ne[0] || conv->ne[1] != n_t || conv->ne[2] != 1 || conv->src[1]->ne[0] != 4 ||
             conv->src[1]->type != GGML_TYPE_F32 || conv->src[1]->nb[0] != sizeof(float) ||
             add->type != GGML_TYPE_F32 || sc->type != GGML_TYPE_F32 || ggml_nelements(add) != ne_tot ||
-            !ggml_is_contiguous(sc) || ggml_nelements(sc) != ne_tot || mm->ne[0] % 16 != 0) {
+            !ggml_is_contiguous(add->src[0]) || !ggml_is_contiguous(add->src[1]) ||
+            !ggml_are_same_shape(add->src[0], add->src[1]) || add->ne[0] != mm->ne[0] ||
+            !ggml_is_contiguous(sc) || !ggml_are_same_shape(sc, add) || mm->ne[0] % 16 != 0) {
         return 0;
     }
     ggml_tensor * out = add2 ? add2 : sc;
     const ggml_tensor * res = nullptr;
     if (add2) {
         res = add2->src[0] == sc ? add2->src[1] : add2->src[0];
-        if (add2->type != GGML_TYPE_F32 || !ggml_is_contiguous(add2) || ggml_nelements(add2) != ne_tot ||
-                res->type != GGML_TYPE_F32 || !ggml_is_contiguous(res) || ggml_nelements(res) != ne_tot) {
+        if (add2->type != GGML_TYPE_F32 || !ggml_is_contiguous(add2) || !ggml_are_same_shape(add2, sc) ||
+                res->type != GGML_TYPE_F32 || !ggml_is_contiguous(res) || !ggml_are_same_shape(res, add2)) {
             return 0;
         }
     }
@@ -14568,8 +14573,8 @@ static int ggml_cuda_try_fuse_q8tc_fwo(ggml_backend_cuda_context * ctx, ggml_cgr
     for (int k = 0; k < n_wins; ++k) {
         set[n_set++] = wins[k];
     }
-    // every pattern node but out is used only inside the run (the kernel still stores mm)
-    const int last = ink_run_check(cgraph, i, set, n_set, out);
+    // every pattern node but out is used only inside the run (T=8 with 8 CPY windows spans 33 nodes)
+    const int last = ink_run_check(cgraph, i, set, n_set, out, nullptr, 48);
     if (last < 0) {
         return 0;
     }
@@ -14598,15 +14603,23 @@ static int ggml_cuda_try_fuse_q8tc_fwo(ggml_backend_cuda_context * ctx, ggml_cgr
             return 0;
         }
     }
-    // writes: mm, out, the windows (per channel, after that channel's state read, as the ring kernel). Other CTAs still read
-    // y, w, the state and the conv weight while one writes
+    // writes: out and the windows (per channel, after that channel's state read, as the ring kernel). Other CTAs still read
+    // y, w, the state, the conv weight and any SET_ROWS index tensor while one writes
     const ggml_tensor * reads[4] = { y, w, cc->src[0], conv->src[1] };
     for (const ggml_tensor * r : reads) {
         if (ink_overlap(out, r) || ink_overlap(mm, r)) {
             return 0;
         }
     }
-    // out may be mm exactly (ggml-alloc runs ADD / SCALE in place on mm): each address is then written by its own lane after warp 0's mm store
+    for (int k = 0; k < n_wins; ++k) {
+        const ggml_tensor * wdst  = wins[k]->op == GGML_OP_CPY ? wins[k]->src[1] : (wins[k]->op == GGML_OP_SET_ROWS ? wins[k]->src[2] : nullptr);
+        const ggml_tensor * wrows = wins[k]->op == GGML_OP_SET_ROWS ? wins[k]->src[1] : nullptr;
+        if ((wdst && (ink_overlap(out, wdst) || ink_overlap(y, wdst) || ink_overlap(w, wdst) || (res && ink_overlap(res, wdst)))) ||
+                (wrows && ink_overlap(out, wrows))) {
+            return 0;
+        }
+    }
+    // out may be mm exactly (ggml-alloc runs ADD / SCALE in place on mm): k_q8tc3e skips the dead mm store and writes only out
     if ((out->data != mm->data && ink_overlap(out, mm)) || (out->data == mm->data && ggml_nbytes(out) != ggml_nbytes(mm)) || (res && ((res->data != out->data && ink_overlap(out, res)) || ink_overlap(mm, res)))) {
         return 0;
     }
