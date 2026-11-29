@@ -684,16 +684,16 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
     }
 
     if (p->lockstep) {
-        static std::atomic<bool> logged_lockstep{false};
-        if (!logged_lockstep.exchange(true, std::memory_order_relaxed)) {
+        static std::atomic<int> logged_lockstep{-1};
+        if (ggml_log_once(logged_lockstep)) {
             GGML_LOG_WARN("%s: AR_LOCKSTEP engaged: slots %d, blocks 1 (auto up to %d)\n",
                           __func__, p->pool_size, GGML_CUDA_AR_LOCKSTEP_MAX_BLOCKS);
         }
     }
 
     {
-        static std::atomic<bool> logged_init{false};
-        if (!logged_init.exchange(true, std::memory_order_relaxed)) {
+        static std::atomic<int> logged_init{-1};
+        if (ggml_log_once(logged_init)) {
             GGML_LOG_WARN("%s: initialized AllReduce pipeline: %zu GPUs, "
                           "%zu KB chunked kernel staging + %zu MB copy-engine staging per GPU, "
                           "copy_threshold=%zu KB, bf16_threshold=%zu B, lockstep=%d\n",

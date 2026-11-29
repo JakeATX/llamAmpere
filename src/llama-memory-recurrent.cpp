@@ -1129,9 +1129,8 @@ llama_memory_recurrent::replay_split llama_memory_recurrent::make_replay_split(c
         }
     }
     if (disagree) {
-        static bool logged = false;
-        if (!logged) {
-            logged = true;
+        static std::atomic<int> logged{-1};
+        if (llama_log_once(logged)) {
             LLAMA_LOG_INFO("%s: gdn_replay: sequences in this batch have different pending replays; "
                            "they go into separate ubatches (logged once)\n", __func__);
         }
@@ -2593,9 +2592,8 @@ uint32_t llama_memory_recurrent_context::get_ckpt_span() const {
     }
     if (disagree) {
         // init_batch keeps such lanes apart ([TAG_GDN_REPLAY_SPLIT]); reaching this is a bug
-        static bool warned = false;
-        if (!warned) {
-            warned = true;
+        static std::atomic<int> warned{-1};
+        if (llama_log_once(warned)) {
             LLAMA_LOG_WARN("%s: gdn_replay: sequences in one ubatch have different pending replays; "
                            "the replay subtree has one shape per graph, so lanes other than the widest are wrong\n", __func__);
         }

@@ -1063,13 +1063,12 @@ llama_kv_cache::llama_kv_cache(
                     LLAMA_LOG_WARN("%s: LLAMA_LSA_RESIDENT_FIRST: layer %u is mapped LSA layer %d of the first %d: whole body on the card (%.1f MiB)\n",
                         __func__, il, before, lc.resident_first, (double) sj_kvarn_n_groups*rb*hparams.n_head_kv(il)/(1024.0*1024.0));
                 }
-                static bool said_all = false;
+                static std::atomic<int> said_all{-1};
                 int n_mapped = 0;
                 for (uint32_t jl = 0; jl < hparams.n_layer(); ++jl) {
                     n_mapped += !hparams.is_recr(jl) && lc.layer_enabled((int) jl) && llama_lsa_map_has_layer((int) jl);
                 }
-                if (!said_all && lc.resident_first >= n_mapped) {
-                    said_all = true;
+                if (lc.resident_first >= n_mapped && llama_log_once(said_all)) {
                     LLAMA_LOG_WARN("%s: LLAMA_LSA_RESIDENT_FIRST=%d covers all %d mapped LSA layers: every body stays whole on the card "
                         "(dense KV, no host offload)%s\n", __func__, lc.resident_first, n_mapped,
                         lc.j3 && lc.j3_lead ? "; LLAMA_LSA_J3_LEAD issues no prefetch" : "");
@@ -1089,7 +1088,7 @@ llama_kv_cache::llama_kv_cache(
             }
             if (body_ctx == ctx && llama_lsa_cfg().resident > 0.0 && offload && llama_lsa_map_has_layer((int32_t) il) &&
                     !lsa_j3_whole && !lsa_first_whole && ggml_backend_dev_type(model.dev_layer(il)) != GGML_BACKEND_DEVICE_TYPE_CPU) {
-                static bool warned = false;
+                static std::atomic<int> warned{-1};
                 // slots per layer: <pct> of the records, or LLAMA_LSA_RESIDENT_MIB split evenly over the layers that can
                 // be resident (mapped, offloaded, interior tier), capped at the whole body
                 auto lsa_res_groups = [&](double slot_bytes) -> uint32_t {
@@ -1108,9 +1107,8 @@ llama_kv_cache::llama_kv_cache(
                     }
                     const double per = lc.resident_mib*1024.0*1024.0/std::max<uint32_t>(1, n_res);
                     const uint32_t g = (uint32_t) std::min<double>(sj_kvarn_n_groups, std::max(1.0, std::floor(per/slot_bytes)));
-                    static bool logged = false;
-                    if (!logged) {
-                        logged = true;
+                    static std::atomic<int> logged{-1};
+                    if (llama_log_once(logged)) {
                         LLAMA_LOG_WARN("%s: LLAMA_LSA_RESIDENT_MIB=%.0f over %u layers: %.1f MiB, %u of %u records per layer\n",
                             __func__, lc.resident_mib, n_res, per/(1024.0*1024.0), g, sj_kvarn_n_groups);
                     }
@@ -1119,15 +1117,14 @@ llama_kv_cache::llama_kv_cache(
                 // one decode row reads sinks + window + keep cells at full context; a slot pool not clearly above that
                 // makes CLOCK evict strips the same step needs again (rr3: 2,000 slots vs 2,008 picked strips per step)
                 auto lsa_res_check = [&](uint32_t groups, uint32_t unit_cells) {
-                    static bool said = false;
+                    static std::atomic<int> said{-1};
                     const auto & lc = llama_lsa_cfg();
                     const int64_t kv = (int64_t) sj_kvarn_n_groups*sj_kvarn.group;
                     const double fs = lc.keep_frac_sched(kv);
                     const double f  = fs >= 0.0 ? fs : lc.keep_frac_for((int) il);
                     const int64_t need = std::min<int64_t>(kv, (f > 0.0 ? (int64_t) (f*kv) : lc.keep) + lc.window + lc.sinks);
                     const int64_t have = (int64_t) std::min(groups, sj_kvarn_n_groups)*sj_kvarn.group;
-                    if (!said && have < sj_kvarn_n_groups*(int64_t) sj_kvarn.group && 4*have < 5*need) {
-                        said = true;
+                    if (have < sj_kvarn_n_groups*(int64_t) sj_kvarn.group && 4*have < 5*need && llama_log_once(said)) {
                         LLAMA_LOG_WARN("%s: LLAMA_LSA_RESIDENT: %lld cells of slots per layer vs >= %lld cells one decode row reads at full context "
                             "(%u-cell units, more when picks scatter or rows differ): slots will thrash; raise LLAMA_LSA_RESIDENT or LLAMA_LSA_RESIDENT_MIB\n",
                             __func__, (long long) have, (long long) need, unit_cells);
@@ -1141,8 +1138,7 @@ llama_kv_cache::llama_kv_cache(
                 // the per-stream seal refreshes the slots of the records it writes (LLAMA_LSA_MULTI=1, opt-in)
                 const bool streams_ok = n_stream == 1 || llama_lsa_cfg().multi;
                 if (!streams_ok || D != 256 || sj_kvarn.group != 128 || layer_new.sj_kvarn_tier != 0 || (!scalar44 && !lowbit)) {
-                    if (!warned) {
-                        warned = true;
+                    if (llama_log_once(warned)) {
                         LLAMA_LOG_WARN("%s: LLAMA_LSA_RESIDENT needs one stream (or LLAMA_LSA_MULTI=1), SJ-KVaRN scalar 4/4 or a low-bit (3/3t, 3/2t) body, D 256, G 128; the body stays on the card\n", __func__);
                     }
                 } else if (lowbit) {
@@ -1164,8 +1160,7 @@ llama_kv_cache::llama_kv_cache(
                         LLAMA_LOG_WARN("%s: LSA resident layer %u (K%u/V%u record pages): %u of %u records on the card (%.1f%%), %.1f MiB slots vs %.1f MiB body, %.1f MiB pinned\n",
                             __func__, il, layer_new.sj_kvarn_bits_k, layer_new.sj_kvarn_bits_v, std::min(groups, sj_kvarn_n_groups), sj_kvarn_n_groups,
                             llama_lsa_cfg().resident, slot_mib, body_mib, body_mib);
-                    } else if (!warned) {
-                        warned = true;
+                    } else if (llama_log_once(warned)) {
                         LLAMA_LOG_WARN("%s: LLAMA_LSA_RESIDENT: this backend has no record-page buffer type; the body stays on the card\n", __func__);
                     }
                 } else {
@@ -1187,8 +1182,7 @@ llama_kv_cache::llama_kv_cache(
                         const double meta_mib  = (double) sj_kvarn_n_groups*(hparams.n_head_kv(il)*1536 + (sj_kvarn.group/16)*4)/(1024.0*1024.0);
                         LLAMA_LOG_WARN("%s: LSA resident layer %u: %u of %u records' strips on the card (%.1f%%), %.1f MiB slots + %.1f MiB meta vs %.1f MiB body, %.1f MiB pinned\n",
                             __func__, il, std::min(groups, sj_kvarn_n_groups), sj_kvarn_n_groups, llama_lsa_cfg().resident, strip_mib, meta_mib, body_mib, body_mib);
-                    } else if (!warned) {
-                        warned = true;
+                    } else if (llama_log_once(warned)) {
                         LLAMA_LOG_WARN("%s: LLAMA_LSA_RESIDENT: this backend has no strip buffer type; the body stays on the card\n", __func__);
                     }
                 }
@@ -3591,10 +3585,10 @@ uint32_t llama_kv_cache::nk_kv_pad_for(uint32_t used_max_p1, uint32_t n_tps) con
     if (step <= 256u || swa_type != LLAMA_SWA_TYPE_NONE || used_max_p1 < 4096u || n_tps == 0u || n_tps > 32u) {
         return 256u;
     }
-    static std::once_flag once_log;
-    std::call_once(once_log, [step] {
+    static std::atomic<int> once_log{-1};
+    if (llama_log_once(once_log)) {
         LLAMA_LOG_WARN("[NK_KV_PAD] active: decode n_kv pad=%u (LLAMA_NK_KV_PAD)\n", step);
-    });
+    }
     return step;
 }
 
@@ -4204,13 +4198,13 @@ ggml_tensor * llama_kv_cache::build_input_sj_kvarn_desc(ggml_context * ctx, cons
 static bool sj_kvarn_tile_skip_env() {
     static const bool on = [] {
         const char * e = getenv("GGML_SJKVARN_TILE_SKIP");
-        const bool v = e != nullptr && atoi(e) != 0;
-        if (v) {
-            // WARN: llama-server logs drop INFO lines, gates grep for this one
-            LLAMA_LOG_WARN("%s: GGML_SJKVARN_TILE_SKIP=1: the SJ-KVaRN low-bit tile kernel skips body tiles masked -inf for every query column\n", __func__);
-        }
-        return v;
+        return e != nullptr && atoi(e) != 0;
     }();
+    static std::atomic<int> logged{-1}; // outside the static init: the muted --fit pass must not use it up
+    if (on && llama_log_once(logged)) {
+        // WARN: llama-server logs drop INFO lines, gates grep for this one
+        LLAMA_LOG_WARN("%s: GGML_SJKVARN_TILE_SKIP=1: the SJ-KVaRN low-bit tile kernel skips body tiles masked -inf for every query column\n", __func__);
+    }
     return on;
 }
 

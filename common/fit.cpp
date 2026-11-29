@@ -534,6 +534,7 @@ struct common_fit_logger_guard {
 
     ~common_fit_logger_guard() {
         llama_log_set(original_callback, original_user_data);
+        ggml_log_once_new_epoch(); // one-shot lines used up while muted print again from the real run
     }
 
     static void callback(ggml_log_level level, const char * text, void * user_data) {
@@ -556,6 +557,7 @@ struct common_fit_log_scope {
 
     ~common_fit_log_scope() {
         llama_log_set(original_logger.callback, original_logger.user_data);
+        ggml_log_once_new_epoch(); // one-shot lines used up while muted print again from the real run
     }
 
     common_fit_log_scope(const common_fit_log_scope &) = delete;

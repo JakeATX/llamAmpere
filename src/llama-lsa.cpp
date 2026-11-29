@@ -1613,9 +1613,8 @@ void llama_lsa_set_mean_inputs(ggml_tensor * u_blk, ggml_tensor * u_rblk, ggml_t
     GGML_ASSERT(!blks.empty());
     if ((int64_t) blks.size() > n_u) {
         // non-consecutive cells (plain cache with holes): refresh what fits, and let the next graph rebuild every block
-        static bool warned = false;
-        if (!warned) {
-            warned = true;
+        static std::atomic<int> warned{-1};
+        if (llama_log_once(warned)) {
             LLAMA_LOG_WARN("%s: ubatch touches %zu blocks (> %lld); LSA block means rebuilt by the next graph\n", __func__,
                     blks.size(), (long long) n_u);
         }

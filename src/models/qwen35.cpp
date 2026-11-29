@@ -425,9 +425,8 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
             }
         }
         if (!lsa_side_ok) {
-            static bool warned = false;
-            if (!warned) {
-                warned = true;
+            static std::atomic<int> warned{-1};
+            if (llama_log_once(warned)) {
                 LLAMA_LOG_WARN("%s: mixed-shape model with a cut attention layer: LLAMA_LSA_SPEC_RECALL and LLAMA_LSA_J3 off\n", __func__);
             }
         }
@@ -480,9 +479,8 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
                 }
             }
         } else {
-            static bool warned = false;
-            if (!warned) {
-                warned = true;
+            static std::atomic<int> warned{-1};
+            if (llama_log_once(warned)) {
                 LLAMA_LOG_WARN("%s: LLAMA_LSA_J3 needs the key-mode fused record pick (BLOCK 128, REFINE 16/128, FUSED_SEL, "
                         "IDX_CACHE, SHARED 0/3, no PER_HEAD/UNIT_OP/BLOCK_SUM/PICK_EVERY/VK/SJ_COMPACT/STICKY/SLICE): J3 off\n", __func__);
             }
@@ -1405,9 +1403,8 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
             merged_first = ggml_view_2d(ctx0, cur_c, cur_c->ne[0], 1, cur_c->nb[1], (size_t) n_catchup*cur_c->nb[1]);
             // named after slicing, so the row view does not inherit the block's name
             ggml_set_name(cur_c, "mtp_chain_merged_first");
-            static bool logged_merge = false;
-            if (!logged_merge) {
-                logged_merge = true;
+            static std::atomic<int> logged_merge{-1};
+            if (llama_log_once(logged_merge)) {
                 // WARN, not INFO: the common log callback maps library INFO to trace verbosity, so an INFO line never
                 // reaches a default server log and the gate's ENGAGED count reads 0 even when the merge runs
                 LLAMA_LOG_WARN("%s: MTP chain merge ENGAGED (LLAMA_MTP_CHAIN_MERGE=1): %lld catch-up rows + the first chain "
@@ -1475,9 +1472,8 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
                     logits_j = ggml_mul(ctx0, logits_j, head_s2);
                 }
             } else {
-                static bool logged_sub_exl3 = false;
-                if (sub_exl3 && n_sub_env > 0 && n_sub_env < head_w2->ne[1] && !logged_sub_exl3) {
-                    logged_sub_exl3 = true;
+                static std::atomic<int> logged_sub_exl3{-1};
+                if (sub_exl3 && n_sub_env > 0 && n_sub_env < head_w2->ne[1] && llama_log_once(logged_sub_exl3)) {
                     LLAMA_LOG_INFO("%s: MTP chain: the output head is EXL3, the %lld-row sub-head cut does not apply; "
                                    "the chain scores the full head (logged once)\n", __func__, (long long) n_sub_env);
                 }

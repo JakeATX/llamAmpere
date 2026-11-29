@@ -3304,6 +3304,11 @@ extern "C" {
     GGML_API void ggml_log_get(ggml_log_callback * log_callback, void ** user_data);
     GGML_API void ggml_log_set(ggml_log_callback   log_callback, void *  user_data);
 
+    // one-shot ("logged once") log lines: a muted trial pass (common --fit) starts a new epoch when it ends,
+    // so a line first reached while muted prints again from the real run; log-only, never gate behaviour on it
+    GGML_API int  ggml_log_once_epoch(void);
+    GGML_API void ggml_log_once_new_epoch(void);
+
     GGML_API struct ggml_tensor * ggml_set_zero(struct ggml_tensor * tensor);
 
     //

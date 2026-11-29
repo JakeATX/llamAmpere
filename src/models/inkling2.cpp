@@ -518,9 +518,8 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
         GGML_ASSERT(rag->n_past == (uint32_t) (n_conv - 1) && (int64_t) rag->rows.size() == n_seqs);
         // the CUDA conv-ring fusions (ring, FUSE-WO, kvconv, inkcomb) match only ssm_conv(concat(state, x)) with one width for
         // every stream: the gather below is refused there ("input not a dim-0 concat") and runs as plain ssm_conv + get_rows
-        static bool logged = false;
-        if (!logged) {
-            logged = true;
+        static std::atomic<int> logged{-1};
+        if (llama_log_once(logged)) {
             LLAMA_LOG_WARN("[VERIFY-RAGGED] short conv: gather layout on ragged ubatches, CUDA conv-ring fusions not used there\n");
         }
         ggml_tensor * src = ggml_cont(ctx0, ggml_permute(ctx0, past, 1, 0, 2, 3));              // [C, n_conv - 1, S]
@@ -558,9 +557,8 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
     if (use_ring_leaf) {
         const llama_spec_leaf_layout lay = { (int32_t) n_tokens, ubatch.leaf_skip };
         out->op_params[0] = (int32_t) llama_spec_leaf_conv_param(lay);
-        static bool logged_leaf = false;
-        if (!logged_leaf) {
-            logged_leaf = true;
+        static std::atomic<int> logged_leaf{-1};
+        if (llama_log_once(logged_leaf)) {
             LLAMA_LOG_INFO("[CONV-RING-LEAF] leaf window in the ring kernel ENGAGED (T %d, parent %d)\n",
                            (int) lay.n_tokens, (int) lay.parent());
         }

@@ -52,16 +52,19 @@ const llama_inklsa_config & llama_inklsa_cfg() {
                 LLAMA_LOG_ERROR("%s: invalid INKLSA settings (block %lld must divide 256, sinks %lld a multiple of it)"
                         " - INKLSA off\n", __func__, (long long) c.block, (long long) c.sinks);
                 c.on = false;
-            } else {
-                LLAMA_LOG_WARN("%s: INKLSA on: keep %lld (%lld) keep_frac %.3f keep_max %lld pick %d comp %d block %lld window %lld sinks %lld"
-                        " min_kv %lld max_t %lld\n", __func__, (long long) c.keep, (long long) ((c.keep + 255)/256*256),
-                        c.keep_frac, (long long) c.keep_max, c.pick, (int) c.comp,
-                        (long long) c.block, (long long) c.window, (long long) c.sinks, (long long) c.min_kv,
-                        (long long) c.max_t);
             }
         }
         return c;
     }();
+    static std::atomic<int> logged{-1}; // outside the static init: the muted --fit pass must not use it up
+    if (cfg.on && llama_log_once(logged)) {
+        const llama_inklsa_config & c = cfg;
+        LLAMA_LOG_WARN("%s: INKLSA on: keep %lld (%lld) keep_frac %.3f keep_max %lld pick %d comp %d block %lld window %lld sinks %lld"
+                " min_kv %lld max_t %lld\n", __func__, (long long) c.keep, (long long) ((c.keep + 255)/256*256),
+                c.keep_frac, (long long) c.keep_max, c.pick, (int) c.comp,
+                (long long) c.block, (long long) c.window, (long long) c.sinks, (long long) c.min_kv,
+                (long long) c.max_t);
+    }
     return cfg;
 }
 

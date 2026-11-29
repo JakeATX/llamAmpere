@@ -824,8 +824,15 @@ static inline bool ggml_can_fuse_subgraph(const struct ggml_cgraph * cgraph,
 
 #ifdef __cplusplus
 #include <array>
+#include <atomic>
 #include <initializer_list>
 #include <vector>
+
+// true the first time per log-once epoch (see ggml_log_once_epoch); guard: static std::atomic<int> g{-1};
+static inline bool ggml_log_once(std::atomic<int> & seen) {
+    const int e = ggml_log_once_epoch();
+    return seen.load(std::memory_order_relaxed) != e && seen.exchange(e, std::memory_order_relaxed) != e;
+}
 
 // nicer C++ syntax for ggml_can_fuse
 inline bool ggml_can_fuse(const struct ggml_cgraph * cgraph, int node_idx, std::initializer_list<enum ggml_op> ops) {
