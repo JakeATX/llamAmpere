@@ -2771,8 +2771,9 @@ bool ggml_cuda_flash_attn_ext_lists_from_rows(
     const int n_cells = (int) (mask->ne[0]*(mask->type == GGML_TYPE_I32 ? 32 : 1)); // [#175] packed: one bit per cell
     const size_t smem = size_t((n_cells + 31)/32)*sizeof(uint32_t);
     const int64_t q0 = fattn_rows_q0;
+    // Reserve 256 B headroom for static __shared__ warp_sums in flash_attn_rows_to_sparse_indices (no extended smem opt-in).
     if (mode <= 0 || rows == nullptr || rows->type != GGML_TYPE_I32 || rows->ne[1] < q0 + n_queries || rows->ne[2] != 1 ||
-            rows->ne[3] != 1 || mask->ne[2] != 1 || mask->ne[3] != 1 || smem > 48*1024 || rows->nb[0] != sizeof(int32_t) ||
+            rows->ne[3] != 1 || mask->ne[2] != 1 || mask->ne[3] != 1 || smem > 48*1024 - 256 || rows->nb[0] != sizeof(int32_t) ||
             (ncols1 != 2 && ncols1 != 4 && ncols1 != 8)) {
         return false;
     }
@@ -2841,21 +2842,33 @@ bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_
     const int64_t n_gather = (ncols1_gather == 1 ? std::min<int64_t>(Q->ne[1], 64/ncols2) : ncols1_gather) * (int64_t) n_kv_max;
 
     // GGML_CUDA_FA_SPARSE_MIN_KV=<cells>: prompt batches (>= 256 queries) gather once the cache holds that many cells
-    // (never under 2x the selected cells). The default rule needs 2x the union bound of a whole tile (32768 cells for
-    // 8 queries x 2048), which leaves the first two 12288-row ubatches of a 100K prompt on the dense kernel: measured
-    // 33 and ~92 ms per attention layer vs ~22 ms gathered. Same mask, so only the summation order changes.
+    // (never under 2x the selected cells). Unset means 16384. The tile rule (GGML_CUDA_FA_SPARSE_MIN_KV=0) needs 2x the
+    // union bound of a whole tile (32768 cells for 8 queries x 2048), which leaves the first two 12288-row ubatches of a
+    // 100K prompt on the dense kernel: measured 33 and ~92 ms per attention layer vs ~22 ms gathered. Same mask, so only
+    // the summation order changes.
     static const int64_t min_kv_env = [] {
         const char * value = getenv("GGML_CUDA_FA_SPARSE_MIN_KV");
-        return value ? std::max<int64_t>(0, atoll(value)) : 0;
+        return value ? std::max<int64_t>(0, atoll(value)) : 16384;
     }();
-    const int64_t min_kv = min_kv_env > 0 && Q->ne[1] >= 256 ?
+    const int64_t tile_min_kv = std::max<int64_t>(4096, GGML_CUDA_CC_IS_NVIDIA(cc) ? 2*n_gather : 2LL*n_kv_max);
+    // Only wide multi-query tiles (ncols1 > 1) share one gathered union across queries; keep tile_min_kv for ncols1 == 1.
+    const bool override_min_kv = min_kv_env > 0 && ncols1 > 1 && Q->ne[1] >= 256;
+    const int64_t min_kv = override_min_kv ?
         std::max<int64_t>(min_kv_env, 2*(int64_t) n_kv_max) :
-        std::max<int64_t>(4096, GGML_CUDA_CC_IS_NVIDIA(cc) ? 2*n_gather : 2LL*n_kv_max);
+        tile_min_kv;
 
-    return ((GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc)) || amd_mfma_available(cc)) && ggml_flash_attn_ext_get_kv_rows(dst) == nullptr && // kv_rows: src[9] here (upstream uses src[5], taken by SJ-KVaRN)
+    const bool use = ((GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc)) || amd_mfma_available(cc)) && ggml_flash_attn_ext_get_kv_rows(dst) == nullptr && // kv_rows: src[9] here (upstream uses src[5], taken by SJ-KVaRN)
         mask != nullptr && n_kv_max > 0 && max_bias == 0.0f && logit_softcap == 0.0f &&
         mask->ne[0]*(mask->type == GGML_TYPE_I32 ? 32 : 1) == K->ne[1] && mask->ne[1] >= Q->ne[1] && mask->ne[2] == 1 &&
         K->ne[1] >= min_kv;
+    if (use && override_min_kv && K->ne[1] < tile_min_kv && dst->data != nullptr) {
+        static std::atomic_flag logged = ATOMIC_FLAG_INIT;
+        if (!logged.test_and_set()) {
+            GGML_LOG_INFO("fattn sparse min_kv ENGAGED: GGML_CUDA_FA_SPARSE_MIN_KV=%lld (n_kv=%lld < tile_min_kv=%lld, n_q=%lld, n_kv_max=%d, tile=%dx%d)\n",
+                (long long) min_kv_env, (long long) K->ne[1], (long long) tile_min_kv, (long long) Q->ne[1], (int) n_kv_max, ncols1, ncols2);
+        }
+    }
+    return use;
 #endif // !defined(GGML_USE_MUSA)
 }
 
