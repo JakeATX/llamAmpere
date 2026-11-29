@@ -5054,15 +5054,25 @@ private:
         if (entry == nullptr) {
             return;
         }
-        if (checkpoint == nullptr && (params_base.sj_kvarn_bits_k > 0 || params_base.sj_kvarn_bits_v > 0)) {
-            // [W-REC-5 F2] SJ-KVaRN: a cut further below the entry's end than the staging ring reaches reopens only what
-            // the ring still holds, so the re-prefill would not be bit-identical to a cold one (identink KLD 0.001-0.005).
-            // Skip the share there (lossless; such a share would re-prefill most of the prompt anyway).
-            const size_t ring = std::max<size_t>(params_base.sj_kvarn_tail, params_base.sj_kvarn_tail_max);
+        if (params_base.sj_kvarn_bits_k > 0 || params_base.sj_kvarn_bits_v > 0 || params_base.speculative.draft.sj_kvarn) {
+            // [W-REC-5 F2] SJ-KVaRN: a cut further below the entry's end than the staging ring still holds reopens only
+            // what the ring has, so the re-prefill would not be bit-identical to a cold one (identink KLD 0.001-0.005).
+            // This holds with or without a checkpoint: on hybrid / iSWA models (Inkling) share_pick always returns one,
+            // but it carries only the recurrent / SWA state and the SJ-KVaRN attention cache is still cut to `depth`.
+            // A cut stays exact only while the reopen floor floor_g(p0 - tail) is still in the ring, so allow at most
+            // ring - tail - n_ubatch tokens below the end (conservative; 0 when the ring is no larger than that), plus
+            // the exact checkpoint spots (LLAMA_SJKVARN_EXACT_CKPT=1, 4 and 4 + n_ubatch before the end). Skipping is
+            // lossless: the slot reads the prompt from its own content instead.
+            const size_t tail  = params_base.sj_kvarn_tail;
+            const size_t ring  = std::max<size_t>(tail, params_base.sj_kvarn_tail_max);
+            const size_t ub    = (size_t) std::max(1, params_base.n_ubatch);
+            const size_t allow = ring > tail + ub ? ring - tail - ub : 0;
             const size_t n_ent = entry->prompt.tokens.size();
-            if (n_ent > depth && n_ent - depth > ring) {
-                SLT_INF(receiver, "prefix share skipped: SJ-KVaRN cut %zu tokens below the entry end (> ring %zu), not exact\n",
-                        n_ent - depth, ring);
+            const size_t dist  = n_ent > depth ? n_ent - depth : 0;
+            const bool   exact = checkpoint != nullptr && sj_exact_ckpt() && dist <= 4 + ub;
+            if (dist > allow && !exact) {
+                SLT_INF(receiver, "prefix share skipped: SJ-KVaRN cut %zu tokens below the entry end (> %zu exact reach), not exact\n",
+                        dist, allow);
                 return;
             }
         }
