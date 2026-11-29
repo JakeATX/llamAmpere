@@ -75,6 +75,9 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl);
 // The returned chain is [greedy], or [logit-bias, greedy] when the request carries logit biases (this is
 // how the server expresses ignore_eos) or the model declares suppress tokens. The bias is applied to the
 // logit rows on the backend, in front of the argmax, exactly as the CPU chain does. Owned by gsmpl.
+// LLAMA_RTB_HASHSAMPLE=1 test mode: the final draw is keyed by (seed, output index, token id) (sampling-hash.h)
+bool common_sampler_rtb_hash_enabled();
+
 bool common_sampler_supports_greedy_backend(const common_params_sampling & params);
 
 // the bias set that chain applies in front of its argmax: the request's logit_bias followed by the model's
@@ -168,10 +171,25 @@ struct common_sampler_pq_result {
     bool rescued = false;
 };
 
+// Bounded-KL mode-biased rescue policy. Defaults (kappa <= 1, alpha == 1) select the classic rule p(d) >= p(y) and its
+// existing code path. kappa > 1 or alpha != 1 selects the weighted rule (see common_params_sampling::spec_mb_kappa).
+struct common_sampler_mb_params {
+    double kappa      = 0.0;   // <= 1: classic rule; > 1: likelihood-ratio cap
+    double alpha      = 1.0;   // rescue only if p(d) >= alpha * p(y)
+    bool   pos_weight = false; // scale log(kappa) by the position's continuation value
+    bool   no_consec  = false; // no rescue right after a rescue within one draft round
+
+    bool weighted() const { return kappa > 1.0 || alpha != 1.0; }
+};
+
+// position-weighted kappa_j for draft position pos of n_draft (geometric mean over positions == kappa)
+double common_sampler_mb_effective_kappa(const common_sampler_mb_params & mb, size_t pos, size_t n_draft);
+
 // Verify one position from the already filtered target distribution. Does not apply samplers or copy data.
 common_sampler_pq_result common_sampler_verify_pq(const llama_token_data_array & p, const std::vector<llama_token_data> & q,
         llama_token draft, llama_token target, std::mt19937 & rng, bool beat, common_sampler_pq_stats & stats,
-        const llama_vocab * vocab = nullptr, const std::function<bool(llama_token)> & is_stop = {});
+        const llama_vocab * vocab = nullptr, const std::function<bool(llama_token)> & is_stop = {},
+        const common_sampler_mb_params & mb = {});
 
 // true when the chain samples on the CPU at temperature > 0 without grammar, reasoning budget or mirostat
 bool common_sampler_pq_supported(const struct common_sampler * gsmpl);
@@ -184,13 +202,17 @@ const common_sampler_pq_stats & common_sampler_get_pq_stats(const struct common_
 
 // Marginal token law of mode-biased p/q verification at one fixed prefix. Output follows p's
 // order; p and q must be normalized. This is a local sampler diagnostic, not sequence KL.
+// mb.weighted() gives the law of the weighted rule; otherwise the classic one.
 std::vector<double> common_sampler_pq_mode_distribution(const llama_token_data_array & p,
-        const std::vector<llama_token_data> & q, const std::function<bool(llama_token)> & is_stop = {});
+        const std::vector<llama_token_data> & q, const std::function<bool(llama_token)> & is_stop = {},
+        const common_sampler_mb_params & mb = {});
 
 // top-1 probability of the target distribution at each position the last common_sampler_sample_and_accept_n_pq
 // call sampled from (request-matched, after the sampler chain; -1 where the chain sampled on the backend).
 // Entries 0..accepted belong to the committed tokens; later entries do not exist (the call stops at a rejection).
 const std::vector<float> & common_sampler_get_top1_trace(const struct common_sampler * gsmpl);
+// MTPPUNCT: per position of the last sample_and_accept_n_pq call, [p(d), sum_x min(p(x), q(x))]; -1 = id-match row
+const std::vector<float> & common_sampler_get_pq_trace(const struct common_sampler * gsmpl);
 
 // [MBFIX] draft position where the last common_sampler_sample_and_accept_n_pq call first kept a draft token that the
 // exact rule had rejected (mode-biased MTP rescue); -1 when it made none. The exact rule would have accepted this many.
@@ -211,6 +233,12 @@ llama_sampler * common_reasoning_tracker_init(const struct llama_model * model, 
 // chain and force it. Before a move the caller must drop any backend sampler of the sequence (llama_set_sampler
 // nullptr): the chain is replaced by a CPU copy. true when forcing started
 bool common_sampler_reasoning_close(struct common_sampler * gsmpl, llama_sampler ** tracker);
+
+// true while the think block is open (the budget sampler in the chain, else the tracker, is counting think tokens);
+// false when neither exists
+bool common_sampler_reasoning_in_think(const struct common_sampler * gsmpl, const llama_sampler * tracker);
+// after common_sampler_reasoning_close: keep the think block closed (its one-token start tag is banned from then on)
+bool common_sampler_reasoning_block_reopen(struct common_sampler * gsmpl);
 // an end-of-generation token sampled inside an open think block would end the reply with no answer: close the think
 // block instead (same rules as common_sampler_reasoning_close) and return the token to emit in its place, which the
 // chain has accepted; LLAMA_TOKEN_NULL when the think block is not open

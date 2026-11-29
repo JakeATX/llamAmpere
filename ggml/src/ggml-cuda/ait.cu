@@ -33,15 +33,19 @@
 // GGML_CUDA_AIT4_EARLY_X=1 loads each activation vector before decoding its weight group.
 // GGML_CUDA_AIT4_BOUNDS=1 sets the plain decode thread bound to 384 for a larger register budget.
 #include "ait.cuh"
+#include <atomic>
+#include <cstdio>
 #include <set>
 #include <tuple>
 #include "ait-mm.cuh"
 #include "ai4.cuh"
+#include "convert.cuh"
 #include "ggml.h"
 
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include "split-waves.cuh"
 
 static int ait_env_int(const char * name, int def) {
     const char * v = getenv(name);
@@ -1835,7 +1839,7 @@ static bool ait_mmq(ggml_backend_cuda_context & ctx, const uint8_t * W, const fl
     }();
     if (midt > 0 && code == 0 && T >= 9 && T <= midt_max) {
         const int ctas = (M / 32 + 7) / 8;
-        int sp = midt > 1 ? midt : ggml_cuda_info().devices[id].nsm / ctas;
+        int sp = midt > 1 ? midt : ggml_cuda_midt_splits(ctas, ggml_cuda_info().devices[id].nsm, std::min(8, S / 2));
         sp = std::max(1, std::min(sp, std::min(8, S / 2)));
         const int nb = T <= 16 ? 2 : (int) ((T + 7) / 8), t = (int) T;
         switch (k * 16 + nb) {
@@ -1913,6 +1917,94 @@ bool ggml_cuda_ait_supported(const ggml_tensor * op) {
            ggml_is_contiguous(a) && ggml_is_contiguous(b) && ggml_is_contiguous(op);
 }
 
+// [U3-FP16] GGML_CUDA_AIT_F16SLAB (opt-in, default 0): dense AITk prompt matmuls of at least
+// GGML_CUDA_AIT_F16SLAB_MIN_N tokens (default 1024) run on fp16 tensor cores through cuBLAS instead of the int8 batch
+// kernels: the reference path's rotated-basis reconstruct and activation pass (same int8 round trip unless
+// GGML_CUDA_AIT_EXACT=1), both rounded to fp16, in row slabs of GGML_CUDA_AIT_F16SLAB_MIB (default 256, as f32).
+//   1 = FP32 accumulate, f32 output straight into dst (for cards whose FP32-accumulate tensor rate is full)
+//   2 = FP16 accumulate into an fp16 [T][M] buffer, converted once at the end (stock cards; fp16 sums can round more)
+// Not bitwise equal to the int8 kernels (fp16 rounding of weights and activations, other sum order). Temporaries come
+// from the pool: one f32 slab + its fp16 copy, fp16 activations T*K, a 512-token f32 activation scratch.
+static std::atomic<uint64_t> g_ait_f16slab_fires{0};
+extern "C" GGML_BACKEND_API uint64_t ggml_cuda_ait_f16slab_fire_count(void) {
+    return g_ait_f16slab_fires.load(std::memory_order_relaxed);
+}
+static int ait_f16slab_mode(const int64_t T) {
+    static const int mode  = ait_env_int("GGML_CUDA_AIT_F16SLAB", 0);
+    static const int min_n = ait_env_int("GGML_CUDA_AIT_F16SLAB_MIN_N", 1024);
+    return (mode == 1 || mode == 2) && T >= std::max(min_n, 1) ? mode : 0;
+}
+static void ait_f16slab(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const float * X, float * Y,
+                        const int64_t M, const int64_t T, const int64_t K, const int k, const int code, const int mode,
+                        const bool emul) {
+    static const int slice = ait_env_int("GGML_CUDA_AIT_ASLICE", 512);
+    static const int mib   = ait_env_int("GGML_CUDA_AIT_F16SLAB_MIB", 256);
+    GGML_ASSERT(slice == 512 || slice == 256);
+    const int id = ggml_cuda_get_device();
+    cudaStream_t stream = ctx.stream();
+    const uint8_t * base = (const uint8_t *) src0->data;
+    const int64_t row_bytes = (int64_t) ggml_row_size(src0->type, K);
+    GGML_ASSERT(row_bytes == (int64_t) src0->nb[1]);
+
+    int64_t rows = ((int64_t) std::max(mib, 1) << 20) / (K * (int64_t) sizeof(float)) / 32 * 32;
+    rows = std::max<int64_t>(32, std::min<int64_t>(rows, std::min<int64_t>(M, (int64_t) 65535 * 32)));
+    const int64_t tb = std::min<int64_t>(T, 512);   // tokens per activation scratch piece
+
+    ggml_cuda_pool_alloc<float> w(ctx.pool(id), (size_t) (rows * K));
+    ggml_cuda_pool_alloc<half>  wh(ctx.pool(id), (size_t) (rows * K));
+    ggml_cuda_pool_alloc<float> xe(ctx.pool(id), (size_t) (tb * K));
+    ggml_cuda_pool_alloc<half>  xh(ctx.pool(id), (size_t) (T * K));
+    ggml_cuda_pool_alloc<float> cs(ctx.pool(id), (size_t) K);
+    ggml_cuda_pool_alloc<half>  yh(ctx.pool(id));
+    if (mode == 2) {
+        yh.alloc((size_t) (M * T));
+    }
+    const to_fp16_cuda_t to_h = ggml_get_to_fp16_cuda(GGML_TYPE_F32);
+
+    // col scales from the whole tensor (rows 0..1023 hold every column once), then activations piece by piece
+    k_ait_cols<<<(unsigned) ((K + 255) / 256), 256, 0, stream>>>(base, cs.get(), K, k);
+    for (int64_t r0 = 0; r0 < T; r0 += tb) {
+        const unsigned nr = (unsigned) std::min<int64_t>(tb, T - r0);
+        if (slice == 512) {
+            k_ait_act<512><<<dim3((unsigned) (K / 256), nr), 32, 0, stream>>>(X + r0 * K, cs.get(), xe.get(), K, emul);
+        } else {
+            k_ait_act<256><<<dim3((unsigned) (K / 256), nr), 32, 0, stream>>>(X + r0 * K, cs.get(), xe.get(), K, emul);
+        }
+        to_h(xe.get(), xh.get() + r0 * K, (int64_t) nr * K, stream);
+    }
+    CUDA_CHECK(cudaGetLastError());
+
+    const float alpha_f = 1.0f, beta_f = 0.0f;
+    const half  alpha_h = 1.0f, beta_h = 0.0f;
+    CUBLAS_CHECK(cublasSetStream(ctx.cublas_handle(), stream));
+    for (int64_t m0 = 0; m0 < M; m0 += rows) {
+        const int64_t mm = std::min<int64_t>(rows, M - m0);
+        k_ait_reconstruct<<<dim3((unsigned) (K / 512), (unsigned) (mm / 32)), 256, 0, stream>>>(base + m0 * row_bytes, w.get(), K, k, code);
+        to_h(w.get(), wh.get(), mm * K, stream);
+        // C (mm x T) at row m0 of the column-major M x T result: ldc = M
+        if (mode == 2) {
+            CUBLAS_CHECK(cublasGemmEx(ctx.cublas_handle(), CUBLAS_OP_T, CUBLAS_OP_N, (int) mm, (int) T, (int) K,
+                                      &alpha_h, wh.get(), CUDA_R_16F, (int) K, xh.get(), CUDA_R_16F, (int) K,
+                                      &beta_h, yh.get() + m0, CUDA_R_16F, (int) M,
+                                      CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        } else {
+            CUBLAS_CHECK(cublasGemmEx(ctx.cublas_handle(), CUBLAS_OP_T, CUBLAS_OP_N, (int) mm, (int) T, (int) K,
+                                      &alpha_f, wh.get(), CUDA_R_16F, (int) K, xh.get(), CUDA_R_16F, (int) K,
+                                      &beta_f, Y + m0, CUDA_R_32F, (int) M,
+                                      CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        }
+    }
+    if (mode == 2) {
+        ggml_get_to_fp32_cuda(GGML_TYPE_F16)(yh.get(), Y, M * T, stream);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    if (g_ait_f16slab_fires.fetch_add(1, std::memory_order_relaxed) == 0) {
+        // printed at the first real launch (never at graph build or reserve)
+        fprintf(stderr, "AITF16SLAB ENGAGED mode=%d first launch M=%lld K=%lld T=%lld rate=%d slab_rows=%lld emul=%d\n",
+                mode, (long long) M, (long long) K, (long long) T, k, (long long) rows, emul ? 1 : 0);
+    }
+}
+
 void ggml_cuda_mul_mat_ait(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     const int k = ggml_ait_rate(src0->type), code = ggml_ait_code(src0->type);
     GGML_ASSERT(k >= 2 && k <= 4 && (code == 0 || (code == 1 && k == 2)));
@@ -1928,6 +2020,10 @@ void ggml_cuda_mul_mat_ait(ggml_backend_cuda_context & ctx, const ggml_tensor * 
     GGML_ASSERT(M <= INT32_MAX && T <= INT32_MAX && K <= INT32_MAX);
     static const bool exact = ait_env_int("GGML_CUDA_AIT_EXACT", 0) != 0;
     static const bool ref   = ait_env_int("GGML_CUDA_AIT_REF", 0) != 0;
+    if (const int f16 = ref ? 0 : ait_f16slab_mode(T)) {   // [U3-FP16] opt-in fp16 tensor-core slabs for prompt batches
+        ait_f16slab(ctx, src0, (const float *) src1->data, (float *) dst->data, M, T, K, k, code, f16, !exact);
+        return;
+    }
     if (!exact && !ref && ait_fast(ctx, (const uint8_t *) src0->data, (const float *) src1->data, (float *) dst->data, T, (int) M, (int) K, k, code)) {
         return;
     }

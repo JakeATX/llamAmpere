@@ -169,6 +169,8 @@ extern "C" {
         LLAMA_FTYPE_MOSTLY_EXL3          = 47, // exllamav3 trellis weights (GGML_TYPE_EXL3_2..8), except 1d tensors
         LLAMA_FTYPE_MOSTLY_AI4           = 52, // AI+ trellis weights, except 1d tensors
         LLAMA_FTYPE_MOSTLY_F8_E4M3       = 53, // except 1d tensors (local ID: upstream uses 42 = our Q8_CR)
+        LLAMA_FTYPE_MOSTLY_AI65NL        = 54, // AI6.5NL Base-45 paired INT8 weights, except 1d tensors
+        LLAMA_FTYPE_MOSTLY_AIF25_V3      = 59, // 2.5-bit zero-SMEM Irwin-Hall slabs (SPAN=256/128), except 1d/embd tensors
 
         LLAMA_FTYPE_GUESSED = 1024, // not specified in the model file
     };
@@ -376,6 +378,7 @@ extern "C" {
         bool no_alloc;        // only load metadata and simulate memory allocations
         bool load_mtp;        // whether to load MTP layers
         bool fit_ram;         // cap optional model read-ahead using available host RAM
+        bool sj_kvarn;        // an SJ-KVaRN KV cache is planned: mirror the attention subgraph under SPLIT_MODE_TENSOR
     };
 
     struct llama_sampler_seq_config {
@@ -424,7 +427,7 @@ extern "C" {
         size_t moe_cache_budget_mib;               // 0 uses the provider's available-memory budget
         int32_t moe_skip_tail;                     // LOSSY: 0 off; 1..9 = leave out a non-resident expert that every token of a single-sequence decode window ranks at this position or later [EXPERIMENTAL]
         bool moe_skip_mass;                        // LOSSY: enable the configured weight-budget policy independently of route rank
-        size_t moe_cache_size;      // device cache in bytes for the experts kept in host memory, split among the devices like the layers, 0 = disabled [EXPERIMENTAL]
+        size_t moe_cache_size;      // device cache in bytes for the experts kept in host memory, split among the devices like the layers, 0 = auto-size (one GPU, host experts; LLAMA_MOE_CACHE_AUTO=0 = off), SIZE_MAX = off [EXPERIMENTAL]
         float  moe_cache_cpu_share; // share of the MoE cache misses computed on the CPU instead of uploaded, 0 = all uploaded [EXPERIMENTAL]
 
         // Expert keep policy for CPU-held MoE experts (#215/#217) [EXPERIMENTAL]
@@ -1076,12 +1079,21 @@ extern "C" {
 // the flag saves/loads that section alone. See llama_sj_kvarn_ckpt_sealed_end().
 #define LLAMA_STATE_SEQ_FLAGS_SJ_EXACT 8
 
+// [CKPTASYNC] with LLAMA_CKPT_ASYNC=1 in the environment, llama_state_seq_get_data_ext may return before the bytes are
+// in dst (async device copies into pinned staging); they land at the next llama_synchronize, llama_state_seq_flush
+// or state call. The caller keeps dst alive and unread until then. Without the env (or where it cannot apply) the
+// copy is synchronous as usual.
+#define LLAMA_STATE_SEQ_FLAGS_ASYNC 16
+
     typedef uint32_t llama_state_seq_flags;
 
     LLAMA_API size_t llama_state_seq_get_size_ext(
             struct llama_context * ctx,
                     llama_seq_id   seq_id,
            llama_state_seq_flags   flags);
+
+    // [CKPTASYNC] land every pending LLAMA_STATE_SEQ_FLAGS_ASYNC copy in its destination
+    LLAMA_API void llama_state_seq_flush(struct llama_context * ctx);
 
     LLAMA_API size_t llama_state_seq_get_data_ext(
             struct llama_context * ctx,
@@ -1389,6 +1401,15 @@ extern "C" {
     // chain multiple trained NextN heads. Default 0 (first head).
     LLAMA_API void llama_set_nextn_layer_offset(struct llama_context * ctx, int32_t offset);
 
+    // Inkling2 DSpark draft context: run the markov head over block slots 1..n only (0 = the whole block)
+    LLAMA_API void llama_set_dspark_walk(struct llama_context * ctx, int32_t n);
+    // Inkling2 DSpark: the walked slots return their argmax token id in h_nextn (element markov_rank, as float) and no logits
+    LLAMA_API void llama_set_dspark_ids_out(struct llama_context * ctx, bool on);
+    // INKSPEC: sampled DSpark walk (needs ids_out). k > 0: each walked slot draws from softmax(logit/temp) over its top k
+    // by Gumbel-max with the given noise (F32 [k, n_blocks, walk], copied); the slot row of h_nextn then carries
+    // [state(rank), id, k candidate ids, k candidate logits]. k = 0: argmax walk.
+    LLAMA_API void llama_set_dspark_sample(struct llama_context * ctx, int32_t k, float temp, const float * noise, size_t n);
+
     // Get all nextn embeddings, mirroring llama_get_embeddings()
     LLAMA_API float * llama_get_embeddings_nextn(struct llama_context * ctx);
 
@@ -1408,6 +1429,13 @@ extern "C" {
     // Whether decode accepts entries added with llama_batch_ext_add_embd_row()
     // (needs a DFlash/DSpark decoder context whose ctx_other has a layer input device buffer).
     LLAMA_API bool llama_supports_embd_row(const struct llama_context * ctx);
+
+    // Row capacity of the layer input device buffer (0 when disabled or not allocated).
+    LLAMA_API int32_t llama_layer_inp_dev_rows(const struct llama_context * ctx);
+
+    // Resolved LLAMA_DSPINE_PIPE mode: 0 = off, 1 = full pipeline (DFlash2 2-slot reuse + async CUDA
+    // event wait + early process() overlap + 64-row layer_inp_dev fallback when tight), 2 = 2-slot reuse + fallback only.
+    LLAMA_API int32_t llama_dspine_pipe_mode(void);
 
     // Write the unmasked h_nextn rows (see llama_set_embeddings_nextn) of each decode to a device buffer
     // [n_embd_out, n_batch + n_seq_max] instead of host memory: row r < n_batch is the token at batch index r of the last decode,

@@ -784,6 +784,15 @@ struct mtmd_model_loader {
                         }
                         hparams.warmup_audio_size = hparams.audio_samples_per_token();
                     } break;
+                case PROJECTOR_TYPE_INKLING2V:
+                    {
+                        hparams.ffn_op = FFN_GELU_ERF;
+                        log_ffn_op = "gelu_erf";
+                        get_u32(KEY_SPATIAL_MERGE_SIZE, hparams.n_merge);
+                        hparams.rope_theta = 10000.0f;
+                        hparams.set_limit_image_tokens(1, 4096);
+                        hparams.set_warmup_n_tokens(32*32); // avoid OOM on warmup
+                    } break;
                 case PROJECTOR_TYPE_MUSE_GLIMMER:
                     {
                         hparams.n_merge = 2; // pixel-shuffle downsample after the ViT
@@ -1318,8 +1327,13 @@ struct mtmd_model_loader {
         }
     }
 
-    void load_tensors(mtmd_model & model, ggml_backend_buffer_type_t buft, bool no_alloc) {
+    void load_tensors(mtmd_model & model, ggml_backend_buffer_type_t buft, const mtmd_model_params & model_params) {
         auto & hparams = model.hparams;
+        const bool no_alloc = model_params.no_alloc;
+        // host weights count as host memory; the largest weight stays on the device as extra headroom (scheduler copies are in mem_compute; this is not a bound for cuBLAS F16 conversion of quantized weights)
+        ggml_backend_buffer_type_t host_weights_buft = model_params.host_weights_buft;
+        ggml_backend_dev_t weights_dev = ggml_backend_buft_get_device(buft);
+        ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
         std::map<std::string, size_t> tensor_offset;
         std::vector<ggml_tensor *> tensors_to_load;
 
@@ -1368,7 +1382,12 @@ struct mtmd_model_loader {
                 loaded_tensor_names.insert(name);
                 cur = data_tensor;
                 // add to weight memory counter
-                model.mem_weights[ggml_backend_buft_get_device(buft)] += ggml_nbytes(cur);
+                if (host_weights_buft) {
+                    model.mem_weights[cpu_dev] += ggml_nbytes(cur);
+                    model.mem_weights[weights_dev] = std::max(model.mem_weights[weights_dev], ggml_nbytes(cur));
+                } else {
+                    model.mem_weights[weights_dev] += ggml_nbytes(cur);
+                }
             }
             return cur;
         };
@@ -1903,6 +1922,18 @@ struct mtmd_model_loader {
                     }
                     model.mm_fc_w   = get_tensor(mtmd_format(TN_MM_AUDIO_FC, "weight"));
                     model.mm_fc_b   = get_tensor(mtmd_format(TN_MM_AUDIO_FC, "bias"));
+                } break;
+            case PROJECTOR_TYPE_INKLING2V:
+                {
+                    // these come from the generic path above, where they are optional
+                    if (!model.class_embedding || !model.position_embeddings || !model.pre_ln_w || !model.pre_ln_b) {
+                        throw std::runtime_error(mtmd_format("%s: missing class_embd, position_embd or pre_ln\n", __func__));
+                    }
+                    model.class_position_embedding = get_tensor(TN_CLASS_POS_EMBD);
+                    model.mm_1_w = get_tensor(mtmd_format(TN_LLAVA_PROJ, 1, "weight"));
+                    model.mm_1_b = get_tensor(mtmd_format(TN_LLAVA_PROJ, 1, "bias"), false);
+                    model.mm_2_w = get_tensor(mtmd_format(TN_LLAVA_PROJ, 2, "weight"));
+                    model.mm_2_b = get_tensor(mtmd_format(TN_LLAVA_PROJ, 2, "bias"), false);
                 } break;
             case PROJECTOR_TYPE_MUSE_GLIMMER:
                 {
@@ -3527,7 +3558,27 @@ struct mtmd_model_loader {
             }
 
             // alloc memory and offload data
-            model.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(model.ctx_data.get(), buft));
+            // weights in pinned host memory, compute stays on the GPU; uses CUDA_Host_W, not the shared host buft that holds model inputs
+            if (host_weights_buft) {
+                model.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(model.ctx_data.get(), host_weights_buft));
+                if (model.buf) {
+                    buft = host_weights_buft;
+                    LOG_INF("%s: --mmproj-host-weights: projector weights in host memory, buffer \"%s\", device %s\n",
+                            __func__, ggml_backend_buft_name(host_weights_buft),
+                            ggml_backend_dev_name(ggml_backend_buft_get_device(host_weights_buft)));
+                } else if (model_params.host_weights_strict && !no_alloc) {
+                    // the memory fit counted these weights as host memory, so device memory may not have room for them
+                    throw std::runtime_error(mtmd_format("%s: --mmproj-host-weights: failed to pin host memory after the memory fit; free host RAM, or use --fit off or --no-mmproj-host-weights\n", __func__));
+                } else {
+                    LOG_WRN("%s: --mmproj-host-weights: failed to pin host memory, weights stay in device memory\n", __func__);
+                    // the weights are in device memory after all, move them back in the estimate
+                    model.mem_weights[weights_dev] = model.mem_weights[cpu_dev];
+                    model.mem_weights.erase(cpu_dev);
+                }
+            }
+            if (!model.buf) {
+                model.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(model.ctx_data.get(), buft));
+            }
             ggml_backend_buffer_set_usage(model.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
             // read the weight from file
             if (!no_alloc) {
@@ -3734,7 +3785,7 @@ mtmd_models mtmd_model_load(const char * fname, const mtmd_model_params & params
         model->hparams.custom_image_min_tokens = params.image_min_tokens;
         model->hparams.custom_image_max_tokens = params.image_max_tokens;
         loader.load_hparams(*model, modality);
-        loader.load_tensors(*model, buft, params.no_alloc);
+        loader.load_tensors(*model, buft, params);
         return model;
     };
 
@@ -3806,6 +3857,7 @@ int mtmd_model::n_output_tokens_x(const mtmd_image_f32 * img) const {
         case PROJECTOR_TYPE_MINICPMV4_6:
         case PROJECTOR_TYPE_MINICPMV4_7:
         case PROJECTOR_TYPE_MINICPM_OCR_1_0:
+        case PROJECTOR_TYPE_INKLING2V:
             return img->nx() / (params.patch_size * params.n_merge);
         case PROJECTOR_TYPE_DEEPSEEKOCR:
         case PROJECTOR_TYPE_DEEPSEEKOCR2:
@@ -3840,6 +3892,7 @@ int mtmd_model::n_output_tokens_y(const mtmd_image_f32 * img) const {
         case PROJECTOR_TYPE_MINICPMV4_6:
         case PROJECTOR_TYPE_MINICPMV4_7:
         case PROJECTOR_TYPE_MINICPM_OCR_1_0:
+        case PROJECTOR_TYPE_INKLING2V:
             return img->ny() / (params.patch_size * params.n_merge);
         default:
             break;
@@ -3931,6 +3984,7 @@ int mtmd_model::n_output_tokens(const mtmd_image_f32 * img) const {
                 n_patches = x_patch * y_patch;
             } break;
         case PROJECTOR_TYPE_STEP3VL:
+        case PROJECTOR_TYPE_INKLING2V:
             {
                 int x_patch = img->nx() / (params.patch_size * params.n_merge);
                 int y_patch = img->ny() / (params.patch_size * params.n_merge);
@@ -4247,6 +4301,7 @@ int mtmd_model::n_mmproj_embd() const {
         case PROJECTOR_TYPE_MINIMAX_M3:
             return mm_merger_fc2_b->ne[0];
         case PROJECTOR_TYPE_MUSE_GLIMMER:
+        case PROJECTOR_TYPE_INKLING2V:
             return mm_2_w->ne[1];
         case PROJECTOR_TYPE_QWEN2VL:
         case PROJECTOR_TYPE_QWEN25VL:

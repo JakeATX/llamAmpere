@@ -6,9 +6,31 @@
 // GGML_CUDA_CUBLAS_COMPUTE_TYPE=f32 (dequant to f32 + the same cublasSgemm); without the second flag sm_86 runs the
 // quantized cuBLAS path in fp16 compute. No mmvq/mmq/mmf.
 void ggml_cuda_mul_mat_ai4(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
+#define GGML_CUDA_AI4_GRP_MAX 8   // = ai4k::MMV_GRP_MAX
+// [INKDENSE] grouped decode mmv over n MUL_MATs that share src1 (false = not taken, nothing launched)
+bool ggml_cuda_mul_mat_ai4_group(ggml_backend_cuda_context & ctx, ggml_tensor * const * dsts, int n);
+
+// [OPT9] AI+ drop-in fusions, all default off (ai4.cu has the full switch list):
+//   GGML_CUDA_AI_AUTO=1  GGML_CUDA_AI_FUSE_ACT=1  GGML_CUDA_AI_FUSE_GLU=1  GGML_CUDA_AI_MMV_GROUP_SPEC=1
+bool ggml_cuda_ai_auto_enabled();
+bool ggml_cuda_ai_fuse_act_enabled();
+bool ggml_cuda_ai_fuse_glu_enabled();
+bool ggml_cuda_ai_mmv_group_spec_enabled();
+// the ai4 prep variant (0 PLAIN, 1 SWAP8, 2 XPERM, 3 LINEAR) an AI+ / AIF consumer at decode / verify width (<= 32 rows)
+// reads, or -1 when it takes no int8 prep (reference paths, small-M f32 product, FUSED_X, wider batches)
+int  ggml_cuda_ai_prep_variant_for(const ggml_backend_cuda_context & ctx, const ggml_tensor * op);
+// fused producers: write the f32 output and the consumer's prep (variant) into ai_prep_cache; false = nothing launched
+bool ggml_cuda_ai_rms_norm_mul_prep(ggml_backend_cuda_context & ctx, const ggml_tensor * norm, const ggml_tensor * mul,
+                                    int variant);
+bool ggml_cuda_ai_glu_prep(ggml_backend_cuda_context & ctx, const ggml_tensor * glu, int variant);
+// dense AI+ gate + up + GLU (N <= 32) in one launch; with down_next (the GLU's AI+ consumer) and FUSE_ACT also its prep
+bool ggml_cuda_mul_mat_ai4_dense_glu(ggml_backend_cuda_context & ctx, const ggml_tensor * gate, const ggml_tensor * up,
+                                     ggml_tensor * glu, const ggml_tensor * down_next);
 
 // AI+ unit types: shapes and layouts the CUDA backend runs (MUL_MAT and MUL_MAT_ID)
 bool ggml_cuda_ai4_supported(const ggml_tensor * op);
+// [PREFILL-GLUE] activation layout (AI4_PREP_*) ggml_cuda_mul_mat_ai4 quantizes src1 into for this shape
+int  ggml_cuda_ai4_prefill_variant(const ggml_backend_cuda_context & ctx, ggml_type w_type, int M, int N, int K, bool is_id);
 
 // MUL_MAT_ID over an AI+ unit expert stack (device-side routing, only the selected experts are read)
 // y_into != nullptr: write the routed pairs into y_into (same layout as dst) and leave skipped pairs untouched
@@ -89,3 +111,6 @@ void ggml_cuda_mul_mat_id_mixed(ggml_backend_cuda_context & ctx, const ggml_tens
         const ggml_cuda_moe_mixed_pair * pair = nullptr, const ggml_cuda_moe_mixed_reduce * red = nullptr);
 bool ggml_cuda_aif25_supported(const ggml_tensor * op);
 void ggml_cuda_mul_mat_aif25(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * x, ggml_tensor * dst);
+// [KAIFUSE R2] MUL_MAT_ID over one-row experts of a fractional AI+ head (draft vocabulary shortlist)
+bool ggml_cuda_aif_rows_supported(const ggml_tensor * op);
+void ggml_cuda_mul_mat_id_aif_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst);

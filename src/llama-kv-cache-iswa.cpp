@@ -11,6 +11,78 @@
 // llama_kv_cache_iswa
 //
 
+// INKKV v2: most tokens a sequence may bring to a ubatch shared with other sequences (LLAMA_INKKV_MIX_MAX, default 32)
+uint32_t llama_kv_cache_iswa::inkkv_mix_max() {
+    static const uint32_t v = [] {
+        const char * e = getenv("LLAMA_INKKV_MIX_MAX");
+        return e && *e ? (uint32_t) std::max(1, atoi(e)) : 32u;
+    }();
+    return v;
+}
+
+// INKKV 0.7.4 (LLAMA_INKKV_DECODE_SOLO, default 1): a sequence deeper than LLAMA_INKKV_SOLO_MIN gets ubatches of its own,
+// decode included. A ubatch of several sequences cannot take the far/near split (inkkv_split_want) and falls back to the dense
+// per-head bias path over the whole n_kv: 2 users x 100K decoded 51 tok/s total vs 79 with one sequence per ubatch
+// (Taichi 3090 Ti, NQ + DSpark d4, 4/4). 0 = the INKKV v2 rule below (decode-sized sequences share a ubatch).
+// With the multi-sequence split (LLAMA_INKKV_MULTI_SPLIT, default on) several deep sequences take the split together,
+// so the default is then off (shared decode ubatches); LLAMA_INKKV_DECODE_SOLO=1 forces it on.
+static bool llama_inkkv_decode_solo() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_INKKV_DECODE_SOLO");
+        if (!(e && *e)) {
+            return !llama_inkkv_multi_split_on();
+        }
+        return atoi(e) != 0;
+    }();
+    return on;
+}
+
+// depth (a sequence's last position) from which its decode tokens get ubatches of their own: below it the dense bias is
+// cheap and one shared ubatch (one weight read) wins (4 users x 16K: 143 tok/s shared vs 101 solo; 2 users x 100K: 51 vs 79)
+static llama_pos llama_inkkv_solo_min() {
+    static const llama_pos v = [] {
+        const char * e = getenv("LLAMA_INKKV_SOLO_MIN");
+        return e && *e ? (llama_pos) std::max(0, atoi(e)) : (llama_pos) 32768;
+    }();
+    return v;
+}
+
+// INKKV v2 (several sequences): a sequence with more than inkkv_mix_max() tokens in this batch (a prompt) gets
+// ubatches of its own, which take the far/near split; only decode-sized sequences share a ubatch (the dense per-head
+// bias path, whose mask grows with n_kv x ubatch). nullptr when the split is off. seq_n: per-seq token counts, owned
+// by the caller for as long as the returned filter is used
+llama_batch_allocr::seq_compat_fn llama_kv_cache_iswa::inkkv_mix_compat(const llama_batch_allocr & balloc, std::vector<uint32_t> & seq_n) const {
+    if (!near_copy || !kv_base->is_sj_kvarn() || kv_base->get_n_stream() <= 1) {
+        return nullptr;
+    }
+    seq_n.clear();
+    const llama_batch & b = balloc.get_batch();
+    for (int32_t i = 0; i < b.n_tokens; ++i) {
+        for (int32_t k = 0; k < b.n_seq_id[i]; ++k) {
+            const llama_seq_id s = b.seq_id[i][k];
+            if (s >= 0) {
+                if ((size_t) s >= seq_n.size()) {
+                    seq_n.resize(s + 1, 0);
+                }
+                seq_n[s]++;
+            }
+        }
+    }
+    const uint32_t mx = inkkv_mix_max();
+    if (llama_inkkv_decode_solo()) {
+        const llama_pos dmin = llama_inkkv_solo_min();
+        const llama_kv_cache * base = kv_base.get();
+        return [&seq_n, mx, dmin, base](llama_seq_id a, llama_seq_id b) {
+            auto n = [&](llama_seq_id s) { return s >= 0 && (size_t) s < seq_n.size() ? seq_n[s] : 0u; };
+            return a == b || (n(a) <= mx && n(b) <= mx && base->seq_pos_max(a) < dmin && base->seq_pos_max(b) < dmin);
+        };
+    }
+    return [&seq_n, mx](llama_seq_id a, llama_seq_id b) {
+        auto n = [&](llama_seq_id s) { return s >= 0 && (size_t) s < seq_n.size() ? seq_n[s] : 0u; };
+        return n(a) <= mx && n(b) <= mx;
+    };
+}
+
 llama_kv_cache_iswa::llama_kv_cache_iswa(
         const llama_model & model,
                      bool   no_alloc,
@@ -29,10 +101,13 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
     const  layer_share_cb & share,
                      size_t kv_stream_stage_bytes,
                      void * kv_stream_phase_arena,
-                     size_t kv_stream_maximum_pool_bytes) :
+                     size_t kv_stream_maximum_pool_bytes,
+       llama_sj_kvarn_config sj_kvarn,
+                     uint32_t base_window,
+                     uint32_t base_sink) :
     llama_kv_cache_iswa(model, no_alloc, model.hparams, type_k, type_v, v_trans, offload, swa_full, unified,
             kv_size, n_seq_max, n_ubatch, mem_other, filter, reuse, share,
-            kv_stream_stage_bytes, kv_stream_phase_arena, kv_stream_maximum_pool_bytes) {
+            kv_stream_stage_bytes, kv_stream_phase_arena, kv_stream_maximum_pool_bytes, sj_kvarn, base_window, base_sink) {
 }
 
 llama_kv_cache_iswa::llama_kv_cache_iswa(
@@ -54,7 +129,14 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
     const  layer_share_cb & share,
                      size_t kv_stream_stage_bytes,
                      void * kv_stream_phase_arena,
-                     size_t kv_stream_maximum_pool_bytes) : unified(unified) {
+                     size_t kv_stream_maximum_pool_bytes,
+       llama_sj_kvarn_config sj_kvarn,
+                     uint32_t base_window,
+                     uint32_t base_sink) : unified(unified) {
+
+    // INKKV v2: with SJ-KVaRN the SWA cache also holds an F16 window copy of the full-attention layers (the near part of
+    // the far/near relative-bias split, llm_graph_context::build_attn_rel); set below, read by filter_swa
+    bool swa_near_copy = false;
 
     // chain filters
     const layer_filter_cb filter_base = [&](int32_t il) {
@@ -65,19 +147,68 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
         return !model.hparams.is_swa(il);
     };
 
+    const layer_filter_cb filter_swa_mid = [&](int32_t il) {
+        if (filter && !filter(il)) {
+            return false;
+        }
+
+        return model.hparams.is_swa_mid(il);
+    };
+
     const layer_filter_cb filter_swa  = [&](int32_t il) {
         if (filter && !filter(il)) {
             return false;
         }
 
-        return  model.hparams.is_swa(il);
+        if (model.hparams.is_swa_mid(il)) {
+            return false;
+        }
+
+        return model.hparams.is_swa(il) || swa_near_copy;
     };
 
-    const uint32_t size_base = kv_size;
+    uint32_t size_base = kv_size;
+
+    // fork (DSPARKWIN): a windowed non-SWA half is a ring of window + sink cells per sequence (+ one ubatch of
+    // headroom, as for the SWA half below); 64-bit math and the context cap keep absurd values from wrapping.
+    // The window never drops below the SWA window, so the base cache still holds every position the SWA cache does.
+    // A ring no smaller than the context is the off path (full cache, no window).
+    bool base_ring = false;
+    uint32_t n_swa_base = 0;
+    if (base_window > 0 && sj_kvarn.enabled()) {
+        LLAMA_LOG_WARN("%s: a windowed full-attention cache needs a plain KV cache; SJ-KVaRN is on, the window is ignored\n", __func__);
+    } else if (base_window > 0) {
+        const uint32_t w = std::max(base_window, hparams.n_swa);
+        const uint64_t n_seq_ring = unified ? n_seq_max : 1;
+        const uint64_t ring = GGML_PAD(((uint64_t) w + base_sink)*n_seq_ring + n_ubatch, 256);
+        if (ring < kv_size) {
+            base_ring  = true;
+            n_swa_base = w;
+            size_base  = (uint32_t) ring;
+            LLAMA_LOG_INFO("%s: windowed non-SWA cache: n_swa = %u, sink = %u, size = %u cells (ctx %u)\n",
+                    __func__, n_swa_base, base_sink, size_base, kv_size);
+        } else {
+            LLAMA_LOG_INFO("%s: non-SWA window %u + sink %u covers the context %u: full cache\n", __func__, w, base_sink, kv_size);
+        }
+    }
+
+    bool has_swa_mid = false;
+    if (hparams.n_swa_mid > 0) {
+        for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {
+            if (filter_swa_mid(il)) {
+                has_swa_mid = true;
+                break;
+            }
+        }
+    }
+
 
     // note: the SWA cache is always padded to 256 for performance
     //       https://github.com/ggml-org/llama.cpp/issues/17037
     uint32_t size_swa = GGML_PAD(std::min(size_base, hparams.n_swa*(unified ? n_seq_max : 1) + n_ubatch), 256);
+    uint32_t size_swa_mid = has_swa_mid
+        ? GGML_PAD(std::min(size_base, hparams.n_swa_mid*(unified ? n_seq_max : 1) + n_ubatch), 256)
+        : 0;
 
     // when using full-size SWA cache, we set the SWA cache size to be equal to the base cache size
     if (swa_full) {
@@ -85,6 +216,9 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
                 __func__, "https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055");
 
         size_swa = size_base;
+        if (has_swa_mid) {
+            size_swa_mid = size_base;
+        }
     }
 
     LLAMA_LOG_INFO("%s: creating non-SWA KV cache, size = %u cells\n", __func__, size_base);
@@ -99,6 +233,11 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
         mem_other_swa = static_cast<llama_kv_cache_iswa *>(mem_other)->get_swa();
     }
 
+    llama_memory_t mem_other_swa_mid = nullptr;
+    if (mem_other) {
+        mem_other_swa_mid = static_cast<llama_kv_cache_iswa *>(mem_other)->get_swa_mid();
+    }
+
     // Block KV streaming: the base cache scales with context length and is
     // the one worth streaming; the SWA cache is window-bounded (small by
     // construction) and stays always-resident, UNLESS swa_full makes it
@@ -109,34 +248,148 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
     // the multi-cache streaming plan) - forwarding the same
     // kv_stream_phase_arena to both here is safe today only because no
     // caller reaches the swa_full branch with streaming enabled yet.
+    // fork (INKKV): SJ-KVaRN on the full-attention half. Its kernels take 256-wide heads; a 128-wide head cache with an
+    // even KV head count is stored as half as many 256-wide heads (two neighbouring KV heads per row, the same bytes
+    // per token), and the graph packs Q into the matching half of the 256 lanes (llm_graph_context::build_attn_rel).
+    // The SWA half (window-sized) keeps a plain cache: F16 unless LLAMA_INKKV_SWA_TYPE names another type (see below).
+    const llama_hparams * hparams_base = &hparams;
+    ggml_type type_k_swa = type_k;
+    ggml_type type_v_swa = type_v;
+    if (sj_kvarn.enabled()) {
+        bool pack = false;
+        for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {
+            if ((!filter || filter(il)) && !hparams.is_swa(il) && hparams.n_embd_head_k(il) == 128 && hparams.n_embd_head_v(il) == 128 &&
+                    hparams.n_head_kv(il) % 2 == 0) {
+                pack = true;
+            }
+        }
+        if (sj_kvarn.bits_k != 4 || sj_kvarn.bits_v != 4 || sj_kvarn.body_type == GGML_TYPE_I16 ||
+                sj_kvarn.body_type == GGML_TYPE_TURBO4_0 || sj_kvarn.edge_layers != 0 || !sj_kvarn.transform.empty()) {
+            throw std::runtime_error("SJ-KVaRN on an iSWA model (Inkling): only 4/4 with the scalar sjkvarn4 body is supported "
+                                     "(no trellis / turbo4 bodies, edge tiers or WUSH transforms)");
+        }
+        if (pack) {
+            hparams_base_sj = std::make_unique<llama_hparams>(hparams);
+            hparams_base_sj->n_embd_head_k_full = 256;
+            hparams_base_sj->n_embd_head_v_full = 256;
+            for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {
+                if ((!filter || filter(il)) && !hparams.is_swa(il)) {
+                    GGML_ASSERT(hparams.n_embd_head_k(il) == 128 && hparams.n_head_kv(il) % 2 == 0 && "INKKV: mixed head sizes");
+                    hparams_base_sj->n_head_kv_arr[il] = hparams.n_head_kv(il)/2;
+                }
+            }
+            hparams_base = hparams_base_sj.get();
+            LLAMA_LOG_INFO("%s: SJ-KVaRN full-attention cache: 128-wide heads packed in pairs as 256-wide heads\n", __func__);
+            const char * e = getenv("LLAMA_INKKV_SPLIT");
+            swa_near_copy = !(e && *e && atoi(e) == 0) && hparams.n_swa > 0 && hparams.n_relative_extent == hparams.n_swa && hparams.swa_type == LLAMA_SWA_TYPE_STANDARD &&
+                    !swa_full; // never a full-context F16 copy; one window copy per sequence stream
+            near_copy = swa_near_copy;
+            if (swa_near_copy) {
+                LLAMA_LOG_INFO("%s: INKKV far/near split: the SWA cache keeps a window copy of the full-attention layers "
+                        "(LLAMA_INKKV_SPLIT=0 = off)\n", __func__);
+            }
+        }
+        type_k_swa = GGML_TYPE_F16;
+        type_v_swa = GGML_TYPE_F16;
+        if (const char * e = getenv("LLAMA_INKKV_SWA_TYPE"); e && *e) {
+            // f16 and q8_0 keep the fused rel-bias decode kernel (inkattn); the others run the generic flash attention
+            const std::string t = e;
+            bool found = false;
+            for (ggml_type c : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_TQ6_0, GGML_TYPE_TQ5_0, GGML_TYPE_Q4_0, GGML_TYPE_TURBO4_0}) {
+                if (t == ggml_type_name(c)) {
+                    type_k_swa = type_v_swa = c;
+                    found = true;
+                }
+            }
+            if (!found) {
+                throw std::runtime_error("LLAMA_INKKV_SWA_TYPE: expected f16, q8_0, tq6_0, tq5_0, q4_0 or turbo4");
+            }
+        }
+        LLAMA_LOG_INFO("%s: SJ-KVaRN on the non-SWA layers only; SWA cache K/V type %s\n", __func__, ggml_type_name(type_k_swa));
+    }
+
     kv_base = std::make_unique<llama_kv_cache>(
-            model, no_alloc, hparams, type_k, type_v,
+            model, no_alloc, *hparams_base, type_k, type_v,
             v_trans, offload, unified, size_base, n_seq_max,
-            0, LLAMA_SWA_TYPE_NONE, mem_other_base, filter_base, reuse, share,
-            "", kv_stream_stage_bytes, kv_stream_phase_arena, kv_stream_maximum_pool_bytes);
+            n_swa_base, base_ring ? LLAMA_SWA_TYPE_STANDARD : LLAMA_SWA_TYPE_NONE, mem_other_base, filter_base, reuse, share,
+            "", base_ring ? 0 : kv_stream_stage_bytes, base_ring ? nullptr : kv_stream_phase_arena,
+            base_ring ? 0 : kv_stream_maximum_pool_bytes, sj_kvarn);
+    if (base_ring) {
+        kv_base->set_swa_sink(base_sink);
+    }
+
+    // INKKV shared SWA staging (several sequences, SJ-KVaRN base): one unified SWA cell pool of n_seq x window + one
+    // ubatch instead of window + ubatch per stream (the base cache keeps its streams); the SWA masks then have one
+    // stream (build_attn_inp_kq_mask). Default OFF (held: mask holes, gate pending): LLAMA_INKKV_SWA_SHARED=1 turns it
+    // on; unset/0 = per-stream SWA caches.
+    bool swa_unified = unified;
+    if (!unified && !swa_full && sj_kvarn.enabled() && n_seq_max > 1 && hparams.n_swa > 0) {
+        const char * e = getenv("LLAMA_INKKV_SWA_SHARED");
+        if (e && *e && atoi(e) != 0) {
+            swa_unified = true;
+            size_swa = GGML_PAD(std::min<uint32_t>(size_base*n_seq_max, hparams.n_swa*n_seq_max + n_ubatch), 256);
+            LLAMA_LOG_INFO("%s: INKKV shared SWA staging: one SWA cell pool for %u sequences (LLAMA_INKKV_SWA_SHARED=1; unset = "
+                    "per-stream)\n", __func__, n_seq_max);
+        }
+    }
+    swa_shared = swa_unified && !unified;
 
     LLAMA_LOG_INFO("%s: creating     SWA KV cache, size = %u cells\n", __func__, size_swa);
 
-    const bool swa_is_full_length = size_swa == size_base;
+    const bool swa_is_full_length = size_swa == kv_size; // fork (DSPARKWIN): the context, not a windowed base ring
     kv_swa = std::make_unique<llama_kv_cache>(
-            model, no_alloc, hparams, type_k, type_v,
-            v_trans, offload, unified, size_swa, n_seq_max,
+            model, no_alloc, hparams, type_k_swa, type_v_swa,
+            v_trans, offload, swa_unified, size_swa, n_seq_max,
             hparams.n_swa, hparams.swa_type, mem_other_swa, filter_swa, reuse, share,
             "", swa_is_full_length ? kv_stream_stage_bytes : 0,
             swa_is_full_length ? kv_stream_phase_arena : nullptr,
             swa_is_full_length ? kv_stream_maximum_pool_bytes : 0);
+    if (swa_shared) {
+        kv_swa->set_first_fit(true);
+    }
+
+    if (has_swa_mid) {
+        LLAMA_LOG_INFO("%s: creating SWA-mid KV cache (n_swa_mid = %u), size = %u cells, type %s/%s\n",
+                __func__, hparams.n_swa_mid, size_swa_mid, ggml_type_name(type_k_swa), ggml_type_name(type_v_swa));
+        const bool swa_mid_is_full_length = size_swa_mid == size_base;
+        kv_swa_mid = std::make_unique<llama_kv_cache>(
+                model, no_alloc, hparams, type_k_swa, type_v_swa,
+                v_trans, offload, unified, size_swa_mid, n_seq_max,
+                hparams.n_swa_mid, hparams.swa_type, mem_other_swa_mid, filter_swa_mid, reuse, share,
+                "", swa_mid_is_full_length ? kv_stream_stage_bytes : 0,
+                swa_mid_is_full_length ? kv_stream_phase_arena : nullptr,
+                swa_mid_is_full_length ? kv_stream_maximum_pool_bytes : 0);
+    }
 }
 
 void llama_kv_cache_iswa::clear(bool data) {
     kv_base->clear(data);
     kv_swa ->clear(data);
+    if (kv_swa_mid) {
+        kv_swa_mid->clear(data);
+    }
 }
 
 bool llama_kv_cache_iswa::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
     bool res = true;
 
+    if (kv_base->is_sj_kvarn()) {
+        // INKKV: an SJ-KVaRN cache refuses holes and cuts inside sealed records; leave the SWA cache untouched then
+        if (!kv_base->seq_rm(seq_id, p0, p1)) {
+            return false;
+        }
+        res = kv_swa->seq_rm(seq_id, p0, p1);
+        if (kv_swa_mid) {
+            res = res & kv_swa_mid->seq_rm(seq_id, p0, p1);
+        }
+        return res;
+    }
+
     res = res & kv_base->seq_rm(seq_id, p0, p1);
     res = res & kv_swa ->seq_rm(seq_id, p0, p1);
+    if (kv_swa_mid) {
+        res = res & kv_swa_mid->seq_rm(seq_id, p0, p1);
+    }
 
     return res;
 }
@@ -144,30 +397,51 @@ bool llama_kv_cache_iswa::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1
 void llama_kv_cache_iswa::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
     kv_base->seq_cp(seq_id_src, seq_id_dst, p0, p1);
     kv_swa ->seq_cp(seq_id_src, seq_id_dst, p0, p1);
+    if (kv_swa_mid) {
+        kv_swa_mid->seq_cp(seq_id_src, seq_id_dst, p0, p1);
+    }
 }
 
 void llama_kv_cache_iswa::seq_keep(llama_seq_id seq_id) {
     kv_base->seq_keep(seq_id);
     kv_swa ->seq_keep(seq_id);
+    if (kv_swa_mid) {
+        kv_swa_mid->seq_keep(seq_id);
+    }
 }
 
 void llama_kv_cache_iswa::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) {
     kv_base->seq_add(seq_id, p0, p1, shift);
     kv_swa ->seq_add(seq_id, p0, p1, shift);
+    if (kv_swa_mid) {
+        kv_swa_mid->seq_add(seq_id, p0, p1, shift);
+    }
 }
 
 void llama_kv_cache_iswa::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, int d) {
     kv_base->seq_div(seq_id, p0, p1, d);
     kv_swa ->seq_div(seq_id, p0, p1, d);
+    if (kv_swa_mid) {
+        kv_swa_mid->seq_div(seq_id, p0, p1, d);
+    }
 }
 
 llama_pos llama_kv_cache_iswa::seq_pos_min(llama_seq_id seq_id) const {
-    // the base cache is a superset of the SWA cache, so we can just check the SWA cache
-    return kv_swa->seq_pos_min(seq_id);
+    const llama_pos p_swa = kv_swa->seq_pos_min(seq_id);
+    if (!kv_swa_mid) {
+        return p_swa;
+    }
+    const llama_pos p_mid = kv_swa_mid->seq_pos_min(seq_id);
+    return (p_swa < 0 || p_mid < 0) ? -1 : std::max(p_swa, p_mid);
 }
 
 llama_pos llama_kv_cache_iswa::seq_pos_max(llama_seq_id seq_id) const {
-    return kv_swa->seq_pos_max(seq_id);
+    const llama_pos p_swa = kv_swa->seq_pos_max(seq_id);
+    if (!kv_swa_mid) {
+        return p_swa;
+    }
+    const llama_pos p_mid = kv_swa_mid->seq_pos_max(seq_id);
+    return (p_swa < 0 || p_mid < 0) ? -1 : std::min(p_swa, p_mid);
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache_iswa::memory_breakdown() const {
@@ -175,17 +449,28 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache_iswa::memory_breakdo
     for (const auto & buft_size : kv_swa->memory_breakdown()) {
         mb[buft_size.first] += buft_size.second;
     }
+    if (kv_swa_mid) {
+        for (const auto & buft_size : kv_swa_mid->memory_breakdown()) {
+            mb[buft_size.first] += buft_size.second;
+        }
+    }
     return mb;
 }
 
 bool llama_kv_cache_iswa::has_kv_stream_targets() const {
-    return kv_base->has_kv_stream_targets() || kv_swa->has_kv_stream_targets();
+    return kv_base->has_kv_stream_targets() || kv_swa->has_kv_stream_targets() ||
+           (kv_swa_mid && kv_swa_mid->has_kv_stream_targets());
 }
 
 std::vector<llama_kv_stream_target> llama_kv_cache_iswa::get_kv_stream_targets() const {
     std::vector<llama_kv_stream_target> targets = kv_base->get_kv_stream_targets();
     for (auto & target : kv_swa->get_kv_stream_targets()) {
         targets.push_back(target);
+    }
+    if (kv_swa_mid) {
+        for (auto & target : kv_swa_mid->get_kv_stream_targets()) {
+            targets.push_back(target);
+        }
     }
     return targets;
 }
@@ -226,11 +511,24 @@ llama_memory_context_ptr llama_kv_cache_iswa::init_batch(llama_batch_allocr & ba
             break;
         }
 
+        llama_kv_cache::slot_info_vec_t sinfos_swa_mid;
+        if (kv_swa_mid) {
+            sinfos_swa_mid = kv_swa_mid->prepare(ubatches);
+            if (sinfos_swa_mid.empty()) {
+                break;
+            }
+            assert(sinfos_base.size() == sinfos_swa_mid.size());
+        }
+
         assert(sinfos_base.size() == sinfos_swa.size());
 
         return std::make_unique<llama_kv_cache_iswa_context>(
-                this, std::move(sinfos_base), std::move(sinfos_swa), std::move(ubatches));
+                this, std::move(sinfos_base), std::move(sinfos_swa), std::move(ubatches), std::move(sinfos_swa_mid));
     } while (false);
+
+    // INKKV v2 (several sequences): prompts get ubatches of their own (inkkv_mix_compat)
+    std::vector<uint32_t> seq_n;
+    const llama_batch_allocr::seq_compat_fn compat = embd_all ? nullptr : inkkv_mix_compat(balloc, seq_n);
 
     // if it fails, try equal split
     do {
@@ -238,7 +536,7 @@ llama_memory_context_ptr llama_kv_cache_iswa::init_batch(llama_batch_allocr & ba
 
         std::vector<llama_ubatch> ubatches;
         while (true) {
-            auto ubatch = embd_all ? balloc.split_seq(n_ubatch) : balloc.split_equal(n_ubatch, !unified, 0);
+            auto ubatch = embd_all ? balloc.split_seq(n_ubatch) : balloc.split_equal(n_ubatch, !unified, 0, compat);
 
             if (ubatch.n_tokens == 0) {
                 break;
@@ -262,10 +560,19 @@ llama_memory_context_ptr llama_kv_cache_iswa::init_batch(llama_batch_allocr & ba
             break;
         }
 
+        llama_kv_cache::slot_info_vec_t sinfos_swa_mid;
+        if (kv_swa_mid) {
+            sinfos_swa_mid = kv_swa_mid->prepare(ubatches);
+            if (sinfos_swa_mid.empty()) {
+                break;
+            }
+            assert(sinfos_base.size() == sinfos_swa_mid.size());
+        }
+
         assert(sinfos_base.size() == sinfos_swa.size());
 
         return std::make_unique<llama_kv_cache_iswa_context>(
-                this, std::move(sinfos_base), std::move(sinfos_swa), std::move(ubatches));
+                this, std::move(sinfos_base), std::move(sinfos_swa), std::move(ubatches), std::move(sinfos_swa_mid));
     } while (false);
 
     // TODO: if we fail again, we should attempt different splitting strategies
@@ -278,6 +585,10 @@ llama_memory_context_ptr llama_kv_cache_iswa::init_full() {
     return std::make_unique<llama_kv_cache_iswa_context>(this);
 }
 
+llama_memory_context_ptr llama_kv_cache_iswa::init_full_single_seq() {
+    return std::make_unique<llama_kv_cache_iswa_context>(this, true);
+}
+
 llama_memory_context_ptr llama_kv_cache_iswa::init_update(llama_context * lctx, bool optimize) {
     return std::make_unique<llama_kv_cache_iswa_context>(this, lctx, optimize);
 }
@@ -285,17 +596,24 @@ llama_memory_context_ptr llama_kv_cache_iswa::init_update(llama_context * lctx, 
 bool llama_kv_cache_iswa::get_can_shift() const {
     return kv_base->get_can_shift() &&
            kv_swa->get_can_shift() &&
-           kv_base->get_size() == kv_swa->get_size();
+           kv_base->get_size() == kv_swa->get_size() &&
+           (!kv_swa_mid || (kv_swa_mid->get_can_shift() && kv_base->get_size() == kv_swa_mid->get_size()));
 }
 
 void llama_kv_cache_iswa::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     kv_base->state_write(io, seq_id, flags);
     kv_swa ->state_write(io, seq_id, flags);
+    if (kv_swa_mid) {
+        kv_swa_mid->state_write(io, seq_id, flags);
+    }
 }
 
 void llama_kv_cache_iswa::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
     kv_base->state_read(io, seq_id, flags);
     kv_swa ->state_read(io, seq_id, flags);
+    if (kv_swa_mid) {
+        kv_swa_mid->state_read(io, seq_id, flags);
+    }
 }
 
 llama_kv_cache * llama_kv_cache_iswa::get_base() const {
@@ -306,38 +624,54 @@ llama_kv_cache * llama_kv_cache_iswa::get_swa() const {
     return kv_swa.get();
 }
 
+llama_kv_cache * llama_kv_cache_iswa::get_swa_mid() const {
+    return kv_swa_mid.get();
+}
+
 //
 // llama_kv_cache_iswa_context
 //
 
+static llama_memory_status iswa_combine_status(
+        const llama_memory_context_ptr & a,
+        const llama_memory_context_ptr & b,
+        const llama_memory_context_ptr & c) {
+    llama_memory_status s = llama_memory_status_combine(a->get_status(), b->get_status());
+    return c ? llama_memory_status_combine(s, c->get_status()) : s;
+}
+
 llama_kv_cache_iswa_context::llama_kv_cache_iswa_context(llama_memory_status status) : status(status) {}
 
 llama_kv_cache_iswa_context::llama_kv_cache_iswa_context(
-        llama_kv_cache_iswa * kv) :
-    ctx_base(kv->get_base()->init_full()),
-    ctx_swa (kv->get_swa ()->init_full()),
-    status(llama_memory_status_combine(ctx_base->get_status(), ctx_swa->get_status())) {
+        llama_kv_cache_iswa * kv, bool single_seq) :
+    ctx_base   (single_seq ? kv->get_base()->init_full_single_seq() : kv->get_base()->init_full()),
+    ctx_swa    (single_seq ? kv->get_swa ()->init_full_single_seq() : kv->get_swa ()->init_full()),
+    ctx_swa_mid(kv->get_swa_mid() ? (single_seq ? kv->get_swa_mid()->init_full_single_seq() : kv->get_swa_mid()->init_full()) : nullptr),
+    status     (iswa_combine_status(ctx_base, ctx_swa, ctx_swa_mid)) {
 }
 
 llama_kv_cache_iswa_context::llama_kv_cache_iswa_context(
         llama_kv_cache_iswa * kv,
         llama_context * lctx,
         bool optimize) :
-    ctx_base(kv->get_base()->init_update(lctx, optimize)),
-    ctx_swa (kv->get_swa ()->init_update(lctx, optimize)),
-    status(llama_memory_status_combine(ctx_base->get_status(), ctx_swa->get_status())) {
+    ctx_base   (kv->get_base()->init_update(lctx, optimize)),
+    ctx_swa    (kv->get_swa ()->init_update(lctx, optimize)),
+    ctx_swa_mid(kv->get_swa_mid() ? kv->get_swa_mid()->init_update(lctx, optimize) : nullptr),
+    status     (iswa_combine_status(ctx_base, ctx_swa, ctx_swa_mid)) {
 }
 
 llama_kv_cache_iswa_context::llama_kv_cache_iswa_context(
         llama_kv_cache_iswa * kv,
         slot_info_vec_t sinfos_base,
         slot_info_vec_t sinfos_swa,
-        std::vector<llama_ubatch> ubatches) :
+        std::vector<llama_ubatch> ubatches,
+        slot_info_vec_t sinfos_swa_mid) :
     ubatches(std::move(ubatches)),
     // note: here we copy the ubatches. not sure if this is ideal
-    ctx_base(new llama_kv_cache_context(kv->get_base(), std::move(sinfos_base), this->ubatches)),
-    ctx_swa (new llama_kv_cache_context(kv->get_swa (), std::move(sinfos_swa),  this->ubatches)),
-    status(llama_memory_status_combine(ctx_base->get_status(), ctx_swa->get_status())) {
+    ctx_base   (new llama_kv_cache_context(kv->get_base(), std::move(sinfos_base), this->ubatches)),
+    ctx_swa    (new llama_kv_cache_context(kv->get_swa (), std::move(sinfos_swa),  this->ubatches)),
+    ctx_swa_mid(kv->get_swa_mid() ? new llama_kv_cache_context(kv->get_swa_mid(), std::move(sinfos_swa_mid), this->ubatches) : nullptr),
+    status     (iswa_combine_status(ctx_base, ctx_swa, ctx_swa_mid)) {
 }
 
 llama_kv_cache_iswa_context:: ~llama_kv_cache_iswa_context() = default;
@@ -347,6 +681,9 @@ bool llama_kv_cache_iswa_context::next() {
 
     ctx_base->next();
     ctx_swa ->next();
+    if (ctx_swa_mid) {
+        ctx_swa_mid->next();
+    }
 
     if (++i_next >= ubatches.size()) {
         return false;
@@ -362,6 +699,9 @@ bool llama_kv_cache_iswa_context::apply() {
 
     res = res & ctx_base->apply();
     res = res & ctx_swa ->apply();
+    if (ctx_swa_mid) {
+        res = res & ctx_swa_mid->apply();
+    }
 
     return res;
 }
@@ -377,7 +717,8 @@ const llama_ubatch & llama_kv_cache_iswa_context::get_ubatch() const {
 }
 
 bool llama_kv_cache_iswa_context::has_kv_stream_targets() const {
-    return ctx_base->has_kv_stream_targets() || ctx_swa->has_kv_stream_targets();
+    return ctx_base->has_kv_stream_targets() || ctx_swa->has_kv_stream_targets() ||
+           (ctx_swa_mid && ctx_swa_mid->has_kv_stream_targets());
 }
 
 std::vector<llama_kv_stream_active_target> llama_kv_cache_iswa_context::get_kv_stream_active_targets() const {
@@ -387,6 +728,11 @@ std::vector<llama_kv_stream_active_target> llama_kv_cache_iswa_context::get_kv_s
     std::vector<llama_kv_stream_active_target> targets = ctx_base->get_kv_stream_active_targets();
     for (auto & target : ctx_swa->get_kv_stream_active_targets()) {
         targets.push_back(target);
+    }
+    if (ctx_swa_mid) {
+        for (auto & target : ctx_swa_mid->get_kv_stream_active_targets()) {
+            targets.push_back(target);
+        }
     }
     return targets;
 }
@@ -401,4 +747,43 @@ const llama_kv_cache_context * llama_kv_cache_iswa_context::get_swa()  const {
     assert(status == LLAMA_MEMORY_STATUS_SUCCESS);
 
     return static_cast<const llama_kv_cache_context *>(ctx_swa.get());
+}
+
+const llama_kv_cache_context * llama_kv_cache_iswa_context::get_swa_mid() const {
+    assert(status == LLAMA_MEMORY_STATUS_SUCCESS);
+
+    return static_cast<const llama_kv_cache_context *>(ctx_swa_mid.get());
+}
+
+bool llama_kv_cache_iswa_context::ink_b1_supported() const {
+    // port: a mid-window SWA cache (ctx_swa_mid) has no per-ubatch cell swap here, so INKB1 takes the normal order
+    if (status != LLAMA_MEMORY_STATUS_SUCCESS || ubatches.empty() || ctx_swa_mid) {
+        return false;
+    }
+    const auto * swa = get_swa();
+    return get_base()->b1_supported() && swa->b1_supported() && !swa->is_sj_kvarn() && swa->b1_cells_supported();
+}
+
+void llama_kv_cache_iswa_context::ink_b1_save() {
+    static_cast<llama_kv_cache_context *>(ctx_base.get())->b1_save();
+    static_cast<llama_kv_cache_context *>(ctx_swa.get())->b1_save_cells();
+}
+
+bool llama_kv_cache_iswa_context::ink_b1_undo_mark() {
+    return static_cast<llama_kv_cache_context *>(ctx_base.get())->b1_undo_mark(false) &&
+           static_cast<llama_kv_cache_context *>(ctx_swa.get())->b1_undo_mark(true);
+}
+
+void llama_kv_cache_iswa_context::ink_b1_undo() {
+    static_cast<llama_kv_cache_context *>(ctx_base.get())->b1_undo();
+    static_cast<llama_kv_cache_context *>(ctx_swa.get())->b1_undo();
+}
+
+bool llama_kv_cache_iswa_context::ink_b1_seek(size_t i) {
+    if (i >= ubatches.size() || !static_cast<llama_kv_cache_context *>(ctx_base.get())->b1_seek(i) ||
+            !static_cast<llama_kv_cache_context *>(ctx_swa.get())->b1_seek_cells(i)) {
+        return false;
+    }
+    i_next = i;
+    return true;
 }

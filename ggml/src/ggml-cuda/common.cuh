@@ -1437,12 +1437,20 @@ struct ggml_cuda_graph {
         if (instance != nullptr) {
             CUDA_CHECK(cudaGraphExecDestroy(instance));
         }
+        for (cudaGraphExec_t exec : chunk_tail) {
+            CUDA_CHECK(cudaGraphExecDestroy(exec));
+        }
         if (graph != nullptr) {
             CUDA_CHECK(cudaGraphDestroy(graph));
         }
     }
     cudaGraph_t graph = nullptr;
     cudaGraphExec_t instance = nullptr;
+    // [GLCHUNK] GGML_CUDA_GRAPH_CHUNK: with cuts, graph / instance hold the first chunk and chunk_tail the executables of the
+    // chunks after it, launched in order
+    std::vector<cudaGraphExec_t> chunk_tail;
+    int  chunk_state = 0;     // 0 not checked, 1 the last whole capture was one chain of nodes (cuts are safe), -1 it was not
+    bool chunk_tried = false; // a capture ran after the chain check passed (the one-time re-capture in chunks is done)
     size_t num_nodes = 0;
     std::vector<cudaGraphNode_t> nodes;
     bool disable_due_to_gpu_arch = false;
@@ -1452,6 +1460,7 @@ struct ggml_cuda_graph {
     uint64_t lsa_j3_generation = 0; // GGML_CUDA_LSA_J3_GRAPHS: see ggml_cuda_lsa_j3_generation
     int64_t last_used_time = 0;
     int stable_calls = 0; // warmup: calls in a row with no property change (GGML_CUDA_GRAPH_WARMUP)
+    bool recaptured_last = false; // [HOSTGAP08] the last call re-captured a warm graph at once (GGML_CUDA_GRAPH_FAST_RECAPTURE)
     struct node_properties {
         ggml_tensor node;
         void *   node_src_data_ptrs[GGML_MAX_SRC];
@@ -1674,6 +1683,22 @@ struct ggml_backend_cuda_context {
     // collide into one decorated name and the linker rejects the object (LNK1179).
     struct retired_buf { char * ptr; size_t cap; int dev; };
 
+    // fork: mask classes shared by attention layers on the main stream of one graph evaluation.
+    struct {
+        char * ptr = nullptr;
+        size_t cap = 0;
+        int dev = -1;
+        const ggml_tensor * mask = nullptr;
+        const void * data = nullptr;
+        uint64_t epoch = 0;
+        ggml_type type = GGML_TYPE_F16;
+        int64_t stride = 0;
+        int n_q = 0;
+        int n_qtiles = 0;
+        int n_ktiles = 0;
+    } i8qk_flags;
+    const ggml_cgraph * i8qk_mask_graph = nullptr;
+
     // Two entries: a layer can quantize one activation in both layouts (IQ4_XS swizzled and plain)
     // and read the first layout again after the second one.
     struct q8_cache_entry {
@@ -1712,6 +1737,23 @@ struct ggml_backend_cuda_context {
         std::vector<retired_buf> retired;
     } mmq_prefill_cache;
 
+    // [INKSITUQ] one-shot handoff: the Inkling SITU kernel also writes the H128 int8 activation (q, then the fp32 scales)
+    // of its MUL_MAT_ID consumer, which then skips its own quantize launch. Persistent memory (a captured graph replays
+    // kernels that point at it), grow-only, retired buffers freed at teardown; main stream only (see inksituq.cu).
+    struct {
+        char *              ptr = nullptr;
+        size_t              cap = 0;
+        int                 dev = -1;
+        const ggml_tensor * src1 = nullptr;
+        const ggml_tensor * consumer = nullptr;
+        const void *        data = nullptr;
+        uint64_t            epoch = 0;
+        int64_t             rows = 0;
+        int                 K = 0;
+        cudaStream_t        stream = nullptr;
+        std::vector<retired_buf> retired;
+    } ink_situq;
+
     // Same idea for the TQ activation pre-rotation (forward block WHT + q8_1 quantize): the MoE
     // gate and up projections consume the same normed activation, so the rotation ran twice per
     // layer. Keyed by tensor identity, data pointer, size and graph-eval epoch; main-stream only.
@@ -1725,6 +1767,62 @@ struct ggml_backend_cuda_context {
         size_t              size = 0;
         std::vector<retired_buf> retired;        // outgrown buffers, freed at teardown (captured graphs may still use them)
     } tq_rot_cache;
+
+    // [KAIFUSE R1] AI+ activation prep (Hadamard rotate + int8 quantize, ai4_quantize_x) shared by the AI+ matmuls
+    // that read one activation: GDN qkv + z, attention q/k/v, FFN gate + up. Same keys and discipline as q8_cache
+    // (tensor identity, data pointer, graph-eval epoch, main stream only, raw buffers freed at teardown), plus the prep
+    // layout. A hit runs no kernel; the cached bytes are the ones the skipped launch would write. Assumes an AI+ matmul
+    // input is not rewritten in place between its first and last AI+ consumer within one graph eval (true of every
+    // model graph today: matmul inputs are norm / activation outputs, never state buffers). LLAMA_KAIFUSE=0 turns the
+    // cache off for every AI+ consumer, the R2 draft shortlist path included.
+    struct ai_prep_entry {
+        char *              ptr     = nullptr;
+        size_t              cap     = 0;
+        int                 dev     = -1;
+        const ggml_tensor * src1    = nullptr;
+        const void *        data    = nullptr;
+        uint64_t            epoch   = 0;
+        int64_t             n_rows  = 0;
+        int64_t             k       = 0;
+        int                 layout  = 0;     // ai4 prep layout: xsh | variant << 1
+        uint64_t            last_use = 0;
+    };
+    struct {
+        ai_prep_entry            entries[3];  // AI4_PREP_CACHE_BYTES each (ai4.cu); only an [OPT9] fused entry grows one
+        std::vector<retired_buf> retired;     // [OPT9] buffers a grown entry replaced: a captured graph may still read them
+        uint64_t                 tick = 0;
+    } ai_prep_cache;
+
+    // [PREFILL-GLUE] opt-in (default off) quantized activations written by a fused GLU / RMS_NORM producer next to its
+    // f32 output (prefill-glue.cu). A consumer matmul takes one only on an exact match (tensor, data, shape, layout, epoch).
+    enum prefill_act_kind {
+        PREFILL_ACT_NONE    = 0,
+        PREFILL_ACT_AI4     = 1,
+        PREFILL_ACT_NVFP4PF = 2,
+        PREFILL_ACT_MMQ     = 3,
+    };
+    struct prefill_act_entry {
+        char *              ptr          = nullptr;
+        size_t              cap          = 0;
+        int                 dev          = -1;
+        const ggml_tensor * src1         = nullptr;
+        const void *        data         = nullptr;
+        uint64_t            epoch        = 0;
+        int64_t             n_rows       = 0;
+        int64_t             k            = 0;
+        int64_t             k_padded     = 0;
+        int                 kind         = PREFILL_ACT_NONE;
+        int                 param        = 0;
+        size_t              aux_off      = 0;
+        int                 rem_uses     = 0;
+        uint64_t            born         = 0;
+        uint64_t            last_use     = 0;
+        std::vector<retired_buf> retired;
+    };
+    struct {
+        prefill_act_entry entries[8];
+        uint64_t          tick = 0;
+    } prefill_act_cache;
 
     // Per-expert address tables for the MoE weight indirection (see tq_build_expert_table). One
     // entry per expert tensor, built on first use and kept for the life of the context: a captured
@@ -1770,6 +1868,14 @@ struct ggml_backend_cuda_context {
         int64_t gdn_state_read = 0;  // gated_delta_net launches that read the state through s_copy (#87)
         int64_t add_rms       = 0;   // fused ADD + RMS_NORM + MUL runs (ggml_cuda_op_add_rms_norm_mul) [#46]
         int64_t add_rms_q8    = 0;   // ... of which also prefilled the q8_1 cache for the next MMVQ consumer
+        int64_t ai_prep_runs  = 0;   // AI+ activation preps launched (cached or not) [KAIFUSE R1]
+        int64_t ai_prep_hits  = 0;   // ... AI+ matmuls that reused a cached prep instead
+        int64_t ai_fuse_norm_q       = 0;   // [OPT9] RMS_NORM+MUL that also wrote the AI+ consumer's int8 activation
+        int64_t ai_fuse_glu_q        = 0;   // [OPT9] GLU that also wrote the AI+ consumer's int8 activation
+        int64_t ai_fuse_dense_glu    = 0;   // [OPT9] dense AI+ gate + up + GLU launches
+        int64_t ai_fuse_dense_glu_q8 = 0;   // [OPT9] ... that also wrote the down product's int8 activation
+        int64_t ai_mmv_group_spec    = 0;   // [OPT9] grouped AI+ mmv launches at 9..32 tokens
+        int64_t cuda_graph_replays = 0;   // CUDA graph launches that replayed without a re-capture [KAIFUSE test]
         int64_t exl3_ffn_bridge = 0; // EXL3 gate/up -> SwiGLU -> down runs through ggml_cuda_exl3_ffn_bridge [#74]
         int64_t exl3_fold_norm = 0;  // RMS_NORM+MUL that also wrote the EXL3 consumer's glued input [#136]
         int64_t exl3_fold_add  = 0;  // EXL3 glue_outs that added the residual ADD [#136]
@@ -1785,6 +1891,10 @@ struct ggml_backend_cuda_context {
         int64_t moe_bank_down_reduce = 0;   // routed sums written by the banked down launch
         int64_t mmq_route_skip = 0;         // prompt MUL_MAT_IDs that left out the hot-bank routes
         int64_t moe_onechain_fill = 0;      // AI+ bank products written into the regular prompt expert output
+        int64_t prefill_glu_actq = 0;       // [PREFILL-GLUE] fused SITU / GLU runs that also wrote a quantized activation
+        int64_t prefill_norm_actq = 0;      // [PREFILL-GLUE] fused RMS_NORM(+ADD) runs that also wrote one
+        int64_t prefill_mix_actq = 0;       // [PREFILL-GLUE] depth mix + norm runs that also wrote one
+        int64_t prefill_actq_hits = 0;      // [PREFILL-GLUE] consumer matmuls that took a cached activation
     } fusion_stats;
     // Landing slots for paged-in experts. One slab per expert tensor, n_slots experts wide; the
     // address table is pointed at a slot instead of at the expert's home address once it is copied.

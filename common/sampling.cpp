@@ -4,6 +4,7 @@
 #include "fit.h"
 #include "log.h"
 #include "reasoning-budget.h"
+#include "sampling-hash.h"
 
 #include "../src/llama-ext.h" // staging sampler APIs
 
@@ -300,6 +301,87 @@ bool common_sampler_topk_exact_biased(
     return true;
 }
 
+// LLAMA_RTB_HASHSAMPLE=1 (test mode, default off): the chain's final draw is a Gumbel-max keyed by (seed, output
+// index, token id), see sampling-hash.h. The output index counts the tokens this sampler accepted.
+bool common_sampler_rtb_hash_enabled() {
+    static const bool v = [] {
+        const char * e = getenv("LLAMA_RTB_HASHSAMPLE");
+        return e && (strcmp(e, "1") == 0 || strcmp(e, "on") == 0 || strcmp(e, "true") == 0);
+    }();
+    return v;
+}
+
+namespace {
+struct rtb_hash_dist_ctx {
+    uint64_t seed;
+    uint64_t n; // tokens accepted so far
+};
+
+const char * rtb_hash_dist_name(const struct llama_sampler * /*smpl*/) {
+    return "rtb-hash-dist";
+}
+
+void rtb_hash_dist_accept(struct llama_sampler * smpl, llama_token /*token*/) {
+    ((rtb_hash_dist_ctx *) smpl->ctx)->n++;
+}
+
+void rtb_hash_dist_apply(struct llama_sampler * smpl, llama_token_data_array * cur_p) {
+    const auto * c = (const rtb_hash_dist_ctx *) smpl->ctx;
+    int64_t best = -1;
+    double  best_v = -INFINITY;
+    for (size_t i = 0; i < cur_p->size; ++i) {
+        const float l = cur_p->data[i].logit;
+        if (!std::isfinite(l)) {
+            continue;
+        }
+        const double v = (double) l + rtb::hash_gumbel(c->seed, c->n, cur_p->data[i].id);
+        if (v > best_v) {
+            best_v = v;
+            best   = (int64_t) i;
+        }
+    }
+    cur_p->selected = best >= 0 ? best : 0;
+}
+
+void rtb_hash_dist_reset(struct llama_sampler * smpl) {
+    ((rtb_hash_dist_ctx *) smpl->ctx)->n = 0;
+}
+
+struct llama_sampler * rtb_hash_dist_clone(const struct llama_sampler * smpl);
+
+void rtb_hash_dist_free(struct llama_sampler * smpl) {
+    delete (rtb_hash_dist_ctx *) smpl->ctx;
+}
+
+void rtb_hash_dist_copy_state(const struct llama_sampler * src, struct llama_sampler * dst) {
+    ((rtb_hash_dist_ctx *) dst->ctx)->n = ((const rtb_hash_dist_ctx *) src->ctx)->n;
+}
+
+struct llama_sampler_i rtb_hash_dist_iface = {
+    /* .name              = */ rtb_hash_dist_name,
+    /* .accept            = */ rtb_hash_dist_accept,
+    /* .apply             = */ rtb_hash_dist_apply,
+    /* .reset             = */ rtb_hash_dist_reset,
+    /* .clone             = */ rtb_hash_dist_clone,
+    /* .free              = */ rtb_hash_dist_free,
+    /* .backend_init      = */ nullptr,
+    /* .backend_accept    = */ nullptr,
+    /* .backend_apply     = */ nullptr,
+    /* .backend_set_input = */ nullptr,
+    /* .backend_reset     = */ nullptr,
+    /* .copy_state        = */ rtb_hash_dist_copy_state,
+};
+
+struct llama_sampler * rtb_hash_dist_init(uint32_t seed) {
+    return llama_sampler_init(&rtb_hash_dist_iface, new rtb_hash_dist_ctx { (uint64_t) seed, 0 });
+}
+
+struct llama_sampler * rtb_hash_dist_clone(const struct llama_sampler * smpl) {
+    const auto * c = (const rtb_hash_dist_ctx *) smpl->ctx;
+    return llama_sampler_init(&rtb_hash_dist_iface, new rtb_hash_dist_ctx { c->seed, c->n });
+}
+} // namespace
+
 static bool common_sampler_output_enabled() {
     static const bool enabled = [] {
         const char * e = getenv("LLAMA_BOOKKEEP_OUTPUT");
@@ -380,8 +462,8 @@ struct common_sampler {
 
     // LLAMA_SAMPLER_TOPK_FUSED=1: exact leading top-k (0 = off). LLAMA_BOOKKEEP_SAMPLER=1 also permits logit bias.
     int32_t fused_top_k = 0;
-    std::vector<llama_logit_bias> fused_topk_bias = {};
-    std::vector<float> fused_topk_scratch = {};
+    std::vector<llama_logit_bias> fused_topk_bias;
+    std::vector<float> fused_topk_scratch;
 
     // Status of the most recent sample, refreshed before the p/q acceptance check.
     bool sampled_backend = false;
@@ -406,7 +488,8 @@ struct common_sampler {
 
     // target top-1 probability (request-matched distribution, after the sampler chain) of every position the last
     // sample_and_accept_n_pq call looked at; a free by-product used by the CDEPTH draft-depth policy. -1 = unknown
-    std::vector<float> top1_trace = {};
+    std::vector<float> top1_trace;
+    std::vector<float> pq_trace; // MTPPUNCT LLAMA_SPEC_TOKLOG: per verified draft position p(d), sum_x min(p, q) (-1 = id match)
     int32_t first_rescue = -1; // [MBFIX] position of the last pq verify call's first mode-biased rescue (-1 = none)
 };
 
@@ -647,7 +730,9 @@ struct common_sampler * common_sampler_init(
             const bool greedy = params.n_probs == 0 && !params.samplers.empty() &&
                 ((params.samplers.back() == COMMON_SAMPLER_TYPE_TEMPERATURE && params.temp == 0.0f && params.dynatemp_range == 0.0f) ||
                  (params.samplers.back() == COMMON_SAMPLER_TYPE_TOP_K && params.top_k == 1));
-            samplers.push_back(greedy ? llama_sampler_init_greedy() : llama_sampler_init_dist(params.seed));
+            samplers.push_back(greedy ? llama_sampler_init_greedy()
+                                      : (common_sampler_rtb_hash_enabled() ? rtb_hash_dist_init(params.seed)
+                                                                           : llama_sampler_init_dist(params.seed)));
         }
     } else if (params.mirostat == 1) {
         samplers.push_back(llama_sampler_init_temp(params.temp));
@@ -1102,21 +1187,47 @@ struct llama_sampler * common_sampler_get_backend_verify(struct common_sampler *
 struct llama_sampler * common_sampler_get_topk_backend(struct common_sampler * gsmpl, const struct llama_model * model) {
     // fused_top_k > 0 means the CPU chain's first live samplers are [logit-bias,] top-k, so the CPU chain sees the same
     // candidates from the K best of the biased row as from the full row (the bias is applied on the card first)
-    if (!gsmpl || gsmpl->grmr || gsmpl->rbudget || gsmpl->fused_top_k <= 0 ||
+    // [HOSTGAP08] K > 64 keeps the full-row path: the card's wide-row top-k at K > 64 is the radix select or a full sort
+    if (!gsmpl || gsmpl->grmr || gsmpl->rbudget || gsmpl->fused_top_k <= 0 || gsmpl->fused_top_k > 64 ||
             gsmpl->params.temp <= 0.0f || gsmpl->params.mirostat != 0 || gsmpl->params.n_probs != 0) {
         return nullptr;
+    }
+    // [HOSTGAP08] the card exports biased logits and the CPU chain applies its own logit-bias sampler again, so only bans
+    // (-INFINITY, where twice is still -INFINITY) are exact here; a finite bias takes the full-row path
+    for (const auto & b : gsmpl->fused_topk_bias) {
+        if (b.bias != -INFINITY) {
+            return nullptr;
+        }
     }
     if (!gsmpl->topk_backend) {
         auto params = llama_sampler_chain_default_params();
         params.no_perf = gsmpl->params.no_perf;
         gsmpl->topk_backend = llama_sampler_chain_init(params);
         if (!gsmpl->fused_topk_bias.empty()) {
-            // request bans (for example the end-of-turn ids) are forced to -INFINITY before the K best are kept
-            llama_sampler_chain_add(gsmpl->topk_backend, llama_sampler_init_logit_bias(
-                    llama_vocab_n_tokens(llama_model_get_vocab(model)), gsmpl->fused_topk_bias.size(), gsmpl->fused_topk_bias.data()));
+            // request bans (for example the end-of-turn ids) are forced to -INFINITY before the K best are kept.
+            // INKSPEC2: out-of-range ids (unchecked CLI --logit-bias) are dropped, as the CPU paths ignore them (the card
+            // sampler asserts on them), and repeated bans are kept once (no duplicate rows in the card's set_rows)
+            const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+            std::vector<llama_logit_bias> bans;
+            for (const auto & b : gsmpl->fused_topk_bias) {
+                if (b.token >= 0 && b.token < n_vocab &&
+                        std::none_of(bans.begin(), bans.end(), [&](const llama_logit_bias & x) { return x.token == b.token; })) {
+                    bans.push_back(b);
+                }
+            }
+            if (!bans.empty()) {
+                llama_sampler_chain_add(gsmpl->topk_backend, llama_sampler_init_logit_bias(n_vocab, bans.size(), bans.data()));
+            }
         }
-        // K >= 64 takes the card's radix-select path (wide rows with a small K fall to a full-row sort)
-        llama_sampler_chain_add(gsmpl->topk_backend, llama_sampler_init_top_k(std::max(gsmpl->fused_top_k, 64)));
+        // [HOSTGAP08] K = the chain's own top-k: the CPU chain needs no more candidates than that, and the card's tiled /
+        // split top-k paths (ggml-cuda/top-k.cu) take wide rows at any K <= 64 (same set as the full row up to equal logits). LLAMA_MTP_TOPK_K=N raises K to N
+        // (the old behavior was 64, which went to the radix select).
+        static const int k_min = [] {
+            const char * e = std::getenv("LLAMA_MTP_TOPK_K");
+            return e ? std::min(64, std::max(0, std::atoi(e))) : 0;  // K <= 64: wider rows go to the slow full-row sort
+        }();
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+        llama_sampler_chain_add(gsmpl->topk_backend, llama_sampler_init_top_k(std::min(n_vocab, std::max(gsmpl->fused_top_k, k_min))));
     }
     return gsmpl->topk_backend;
 }
@@ -1238,6 +1349,7 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
     GGML_ASSERT(idxs.size() == draft.size() + 1 && "idxs.size() must be draft.size() + 1");
     gsmpl->first_rescue = -1;
     gsmpl->top1_trace.clear();
+    gsmpl->pq_trace.clear();
 
     std::vector<llama_token> result;
     result.reserve(idxs.size());
@@ -1410,8 +1522,82 @@ const common_sampler_pq_stats & common_sampler_get_pq_stats(const struct common_
     return gsmpl->pq_stats;
 }
 
+double common_sampler_mb_effective_kappa(const common_sampler_mb_params & mb, size_t pos, size_t n_draft) {
+    if (!(mb.kappa > 1.0) || !mb.pos_weight || n_draft <= 1) {
+        return mb.kappa;
+    }
+    // continuation value V_j = (1 - a^(n_draft - pos)) / (1 - a) with retention a = 0.8, normalized by its mean over
+    // the positions so that the mean of log(kappa_j) is log(kappa): more room early in the block, less at the end
+    constexpr double a = 0.80;
+    const size_t j = std::min(pos, n_draft - 1);
+    const double v_j = (1.0 - std::pow(a, (double) (n_draft - j))) / (1.0 - a);
+    double v_sum = 0.0;
+    for (size_t k = 0; k < n_draft; ++k) {
+        v_sum += (1.0 - std::pow(a, (double) (n_draft - k))) / (1.0 - a);
+    }
+    return std::exp(std::log(mb.kappa) * (v_j / (v_sum / (double) n_draft)));
+}
+
+// rescue probability of the weighted rule for draft d (target p_d, draft q_d) over replacement y (target p_y,
+// residual mass mass_y = max(0, p_y - q_y)); kappa <= 1 gives the hard threshold p_d >= alpha * p_y
+static inline double common_sampler_mb_rescue_weight(double p_d, double q_d, double p_y, double mass_y,
+        const common_sampler_mb_params & mb) {
+    if (!(p_d > 0.0) || p_d < mb.alpha * p_y) {
+        return 0.0;
+    }
+    if (!(mb.kappa > 1.0)) {
+        return 1.0;
+    }
+    if (!(p_y > 0.0)) {
+        return 0.0;
+    }
+    // w = min(1, (kappa - 1) / (a + kappa * b)), a = max(0, q(d)/p(d) - 1), b = clamp(mass_y / p(y), 0, 1):
+    // keeps p(x) / kappa <= p_mb(x) <= kappa * p(x) for every token x
+    const double a = std::max(0.0, q_d / p_d - 1.0);
+    const double b = std::clamp(mass_y / p_y, 0.0, 1.0);
+    const double denom = a + mb.kappa * b;
+    return denom > 0.0 ? std::min(1.0, (mb.kappa - 1.0) / denom) : 1.0;
+}
+
+static std::vector<double> common_sampler_pq_mode_distribution_weighted(const llama_token_data_array & p,
+        const std::vector<llama_token_data> & q, const std::function<bool(llama_token)> & is_stop,
+        const common_sampler_mb_params & mb) {
+    std::vector<double> law(p.size), residual(p.size), excess(p.size), qv(p.size);
+    double total = 0.0;
+    for (size_t k = 0; k < p.size; ++k) {
+        double qk = 0.0;
+        for (const auto & c : q) {
+            if (c.id == p.data[k].id) { qk = c.p; break; }
+        }
+        qv[k] = qk;
+        law[k] = p.data[k].p;
+        residual[k] = std::max(0.0, law[k] - qk);
+        excess[k] = std::max(0.0, qk - law[k]);
+        total += residual[k];
+    }
+    if (total <= 0.0) { return law; }
+    // each rejected-draft/replacement pair's joint mass excess[d] * residual[y] / total moves from y to d with
+    // probability w(d, y); drafts outside p (p(d) = 0) never rescue
+    for (size_t d = 0; d < p.size; ++d) {
+        if (excess[d] <= 0.0 || p.data[d].p <= 0.0f || (is_stop && is_stop(p.data[d].id))) { continue; }
+        for (size_t y = 0; y < p.size; ++y) {
+            if (residual[y] <= 0.0 || (is_stop && is_stop(p.data[y].id))) { continue; }
+            const double w = common_sampler_mb_rescue_weight(p.data[d].p, qv[d], p.data[y].p, residual[y], mb);
+            if (w <= 0.0) { continue; }
+            const double moved = excess[d] * residual[y] / total * w;
+            law[d] += moved;
+            law[y] -= moved;
+        }
+    }
+    return law;
+}
+
 std::vector<double> common_sampler_pq_mode_distribution(const llama_token_data_array & p,
-        const std::vector<llama_token_data> & q, const std::function<bool(llama_token)> & is_stop) {
+        const std::vector<llama_token_data> & q, const std::function<bool(llama_token)> & is_stop,
+        const common_sampler_mb_params & mb) {
+    if (mb.weighted()) {
+        return common_sampler_pq_mode_distribution_weighted(p, q, is_stop, mb);
+    }
     std::vector<double> law(p.size), residual(p.size), excess(p.size);
     double total = 0.0;
     for (size_t k = 0; k < p.size; ++k) {
@@ -1426,14 +1612,24 @@ std::vector<double> common_sampler_pq_mode_distribution(const llama_token_data_a
     }
     if (total <= 0.0) { return law; }
     // Exact verification emits p. Rescue redirects each rejected-draft/replacement pair's
-    // joint mass, excess[d] * residual[y] / total, from y to d when p(d) >= p(y).
+    // joint mass, excess[d] * residual[y] / total, from y to d when kappa * p(d) >= p(y), scaled by alpha.
     // Drafts outside p have p(d)=0 and cannot beat a positive residual replacement.
+    static const double mb_kappa = [] {
+        const char * e = std::getenv("LLAMA_SPEC_MB_KAPPA");
+        const double v = e && *e ? std::atof(e) : 1.0;
+        return (v >= 1.0 && std::isfinite(v)) ? v : 1.0;
+    }();
+    static const double mb_alpha = [] {
+        const char * e = std::getenv("LLAMA_SPEC_MB_ALPHA");
+        const double v = e && *e ? std::atof(e) : 1.0;
+        return (v >= 0.0 && v <= 1.0 && std::isfinite(v)) ? v : 1.0;
+    }();
     for (size_t d = 0; d < p.size; ++d) {
-        if (excess[d] <= 0.0 || (is_stop && is_stop(p.data[d].id))) { continue; }
+        if (excess[d] <= 0.0 || p.data[d].p <= 0.0f || (is_stop && is_stop(p.data[d].id))) { continue; }
         for (size_t y = 0; y < p.size; ++y) {
-            if (residual[y] <= 0.0 || p.data[d].p < p.data[y].p ||
+            if (residual[y] <= 0.0 || mb_kappa * (double) p.data[d].p < (double) p.data[y].p ||
                     (is_stop && is_stop(p.data[y].id))) { continue; }
-            const double moved = excess[d] * residual[y] / total;
+            const double moved = mb_alpha * excess[d] * residual[y] / total;
             law[d] += moved;
             law[y] -= moved;
         }
@@ -1441,11 +1637,46 @@ std::vector<double> common_sampler_pq_mode_distribution(const llama_token_data_a
     return law;
 }
 
-template<bool cache_q, bool beat>
+// weighted = true only for beat with mb.weighted(); weighted = false is the classic rule, unchanged
+template<bool cache_q, bool beat, bool weighted>
 static common_sampler_pq_result common_sampler_verify_pq_impl(const llama_token_data_array & p, const std::vector<llama_token_data> & q,
         llama_token d, llama_token x, std::mt19937 & rng, common_sampler_pq_stats & stats,
-        const llama_vocab * vocab, const std::function<bool(llama_token)> & is_stop) {
+        const llama_vocab * vocab, const std::function<bool(llama_token)> & is_stop, const common_sampler_mb_params & mb) {
+    static_assert(!weighted || beat, "the weighted rule is a beat rule");
+    GGML_UNUSED(mb);
+    // [T5-IDLE] H6: stack-allocated open-addressed hash table for O(1) q lookup when p is wide (e.g. top_k=0)
+    // and |q| <= 32, avoiding O(|p|*|q|) linear scan with zero heap allocation and bit-identical results.
+    constexpr size_t Q_HASH_SIZE = 64;
+    constexpr size_t Q_HASH_MASK = Q_HASH_SIZE - 1;
+    const bool use_q_hash = p.size > 16 && q.size() >= 8 && q.size() <= 32;
+    llama_token q_hash_keys[Q_HASH_SIZE];
+    double      q_hash_vals[Q_HASH_SIZE];
+    if (use_q_hash) {
+        for (size_t s = 0; s < Q_HASH_SIZE; ++s) {
+            q_hash_keys[s] = LLAMA_TOKEN_NULL;
+        }
+        for (const auto & c : q) {
+            size_t slot = ((uint32_t) c.id * 2654435761u) & Q_HASH_MASK;
+            while (q_hash_keys[slot] != LLAMA_TOKEN_NULL && q_hash_keys[slot] != c.id) {
+                slot = (slot + 1) & Q_HASH_MASK;
+            }
+            if (q_hash_keys[slot] == LLAMA_TOKEN_NULL) {
+                q_hash_keys[slot] = c.id;
+                q_hash_vals[slot] = c.p;
+            }
+        }
+    }
     auto q_of = [&](llama_token id) -> double {
+        if (use_q_hash) {
+            size_t slot = ((uint32_t) id * 2654435761u) & Q_HASH_MASK;
+            while (q_hash_keys[slot] != LLAMA_TOKEN_NULL) {
+                if (q_hash_keys[slot] == id) {
+                    return q_hash_vals[slot];
+                }
+                slot = (slot + 1) & Q_HASH_MASK;
+            }
+            return 0.0;
+        }
         for (const auto & c : q) {
             if (c.id == id) {
                 return c.p;
@@ -1498,6 +1729,7 @@ static common_sampler_pq_result common_sampler_verify_pq_impl(const llama_token_
         total += mass;
     }
     res.id = x;
+    [[maybe_unused]] double mass_replacement = 0.0; // residual mass of the replacement (weighted rule only)
     if (total > 0.0) {
         const double target = uniform(rng) * total;
         double run = 0.0;
@@ -1511,11 +1743,13 @@ static common_sampler_pq_result common_sampler_verify_pq_impl(const llama_token_
             if (beat) {
                 res.id = c.id;
                 res.p_replacement = c.p;
+                if constexpr (weighted) { mass_replacement = mass; }
             }
             run += mass;
             if (beat ? run > target : run >= target) {
                 res.id = c.id;
                 res.p_replacement = c.p;
+                if constexpr (weighted) { mass_replacement = mass; }
                 break;
             }
         }
@@ -1526,7 +1760,35 @@ static common_sampler_pq_result common_sampler_verify_pq_impl(const llama_token_
     const auto ends = [&](llama_token id) {
         return (vocab && llama_vocab_is_eog(vocab, id)) || (is_stop && is_stop(id));
     };
-    if (beat && !ends(d) && !ends(res.replacement) && p_d >= res.p_replacement) {
+    if constexpr (weighted) {
+        // --spec-mb-kappa / --spec-mb-alpha: keep d with probability w(d, y); the LLAMA_SPEC_MB_KAPPA / _ALPHA
+        // environment knobs below belong to the classic path and are not read here
+        const double w = common_sampler_mb_rescue_weight(p_d, q_d, res.p_replacement, mass_replacement, mb);
+        if (w > 0.0 && !ends(d) && !ends(res.replacement) && (w >= 1.0 || uniform(rng) < w)) {
+            res.id = d;
+            res.accepted = true;
+            res.rescued = true;
+            stats.n_lossy++;
+        } else {
+            stats.n_rej++;
+        }
+        return res;
+    }
+    // Bounded-KL mode-biasing (OPT7): defaults (kappa=1.0, alpha=1.0) are bit-identical to stock p_d >= p_replacement.
+    // Opt-in knobs: LLAMA_SPEC_MB_KAPPA (e.g. 3.0) allows rescuing when kappa * p_d >= p_replacement (bounded ratio <= kappa),
+    // LLAMA_SPEC_MB_ALPHA (e.g. 0.5) throttles rescue probability to keep KL bounded.
+    static const double mb_kappa = [] {
+        const char * e = std::getenv("LLAMA_SPEC_MB_KAPPA");
+        const double v = e && *e ? std::atof(e) : 1.0;
+        return (v >= 1.0 && std::isfinite(v)) ? v : 1.0;
+    }();
+    static const double mb_alpha = [] {
+        const char * e = std::getenv("LLAMA_SPEC_MB_ALPHA");
+        const double v = e && *e ? std::atof(e) : 1.0;
+        return (v >= 0.0 && v <= 1.0 && std::isfinite(v)) ? v : 1.0;
+    }();
+    if (beat && !ends(d) && !ends(res.replacement) && p_d > 0.0 && mb_kappa * p_d >= res.p_replacement &&
+            (mb_alpha >= 1.0 || uniform(rng) < mb_alpha)) {
         res.id = d;
         res.accepted = true;
         res.rescued = true;
@@ -1539,18 +1801,32 @@ static common_sampler_pq_result common_sampler_verify_pq_impl(const llama_token_
 
 common_sampler_pq_result common_sampler_verify_pq(const llama_token_data_array & p, const std::vector<llama_token_data> & q,
         llama_token d, llama_token x, std::mt19937 & rng, bool beat, common_sampler_pq_stats & stats,
-        const llama_vocab * vocab, const std::function<bool(llama_token)> & is_stop) {
+        const llama_vocab * vocab, const std::function<bool(llama_token)> & is_stop, const common_sampler_mb_params & mb) {
     static const bool cache_q = [] {
         const char * e = std::getenv("LLAMA_SPEC_PQ_CACHE");
         return !e || std::atoi(e) != 0;
     }();
     // Tiny supports cost less to scan again than to materialize a probability cache.
-    if (p.size <= 4 || !cache_q) {
-        return beat ? common_sampler_verify_pq_impl<false, true>(p, q, d, x, rng, stats, vocab, is_stop) :
-                      common_sampler_verify_pq_impl<false, false>(p, q, d, x, rng, stats, vocab, is_stop);
+    if (beat && mb.weighted()) {
+        return p.size <= 4 || !cache_q ?
+            common_sampler_verify_pq_impl<false, true, true>(p, q, d, x, rng, stats, vocab, is_stop, mb) :
+            common_sampler_verify_pq_impl<true,  true, true>(p, q, d, x, rng, stats, vocab, is_stop, mb);
     }
-    return beat ? common_sampler_verify_pq_impl<true, true>(p, q, d, x, rng, stats, vocab, is_stop) :
-                  common_sampler_verify_pq_impl<true, false>(p, q, d, x, rng, stats, vocab, is_stop);
+    if (p.size <= 4 || !cache_q) {
+        return beat ? common_sampler_verify_pq_impl<false, true, false>(p, q, d, x, rng, stats, vocab, is_stop, mb) :
+                      common_sampler_verify_pq_impl<false, false, false>(p, q, d, x, rng, stats, vocab, is_stop, mb);
+    }
+    return beat ? common_sampler_verify_pq_impl<true, true, false>(p, q, d, x, rng, stats, vocab, is_stop, mb) :
+                  common_sampler_verify_pq_impl<true, false, false>(p, q, d, x, rng, stats, vocab, is_stop, mb);
+}
+
+static common_sampler_mb_params common_sampler_mb_params_from(const common_params_sampling & params) {
+    common_sampler_mb_params mb;
+    mb.kappa      = params.spec_mb_kappa;
+    mb.alpha      = params.spec_mb_alpha;
+    mb.pos_weight = params.spec_mb_pos_weight;
+    mb.no_consec  = params.spec_mb_no_consec;
+    return mb;
 }
 
 std::vector<llama_token> common_sampler_sample_and_accept_n_pq(struct common_sampler * gsmpl, struct llama_context * ctx,
@@ -1565,10 +1841,13 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_pq(struct common_sam
     std::vector<llama_token> result;
     result.reserve(idxs.size());
     const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
+    const common_sampler_mb_params mb_base = common_sampler_mb_params_from(gsmpl->params);
 
     // top-1 probability of the distribution just sampled from (cur_p holds p over the surviving candidates)
     gsmpl->top1_trace.clear();
+    gsmpl->pq_trace.clear();
     gsmpl->first_rescue = -1;
+    static const bool pq_trace_on = [] { const char * e = std::getenv("LLAMA_SPEC_TOKLOG"); return e && *e; }();
     auto trace_top1 = [&]() {
         float top = -1.0f;
         if (llama_get_sampled_token_ith(ctx, idxs[std::min(gsmpl->top1_trace.size(), idxs.size() - 1)]) == LLAMA_TOKEN_NULL) {
@@ -1580,6 +1859,7 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_pq(struct common_sam
     };
     GGML_UNUSED_VARS(seq, generated);
     size_t i = 0;
+    bool prev_rescued = false;
     for (; i < draft.size(); ++i) {
         // x ~ p, the target chain's own draw; it also leaves cur_p holding p over the surviving candidates
         const llama_token x = common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first);
@@ -1596,15 +1876,21 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_pq(struct common_sam
         const auto ends = [&](llama_token id) { return is_stop && is_stop(id, result); };
         common_sampler_pq_result res{x};
         if (have_q && cpu_p) {
+            // --spec-mb-no-consec: exact verification right after a rescue (unset: beat_i == spec_lossy)
+            const bool beat_i = gsmpl->params.spec_lossy && !(mb_base.no_consec && prev_rescued);
+            common_sampler_mb_params mb_i = mb_base;
+            if (beat_i && mb_i.kappa > 1.0 && mb_i.pos_weight) {
+                mb_i.kappa = common_sampler_mb_effective_kappa(mb_base, i, draft.size());
+            }
             // Explicit quality-only opt-in. Never draw RNG values or alter sampler state.
             // Compare local sampled-token laws, not unchanged model logits; mb-MTP acts after logits.
             static const int audit_limit = []() {
                 const char * e = std::getenv("LLAMA_SPEC_MB_KL");
                 return e ? std::max(0, std::min(512, std::atoi(e))) : 0;
             }();
-            if (gsmpl->params.spec_lossy && gsmpl->pq_stats.n_pos < (size_t) audit_limit) {
+            if (beat_i && gsmpl->pq_stats.n_pos < audit_limit) {
                 const auto stop = [&](llama_token id) { return llama_vocab_is_eog(vocab, id) || ends(id); };
-                const auto law = common_sampler_pq_mode_distribution(p, draft_q[i], stop);
+                const auto law = common_sampler_pq_mode_distribution(p, draft_q[i], stop, mb_i);
                 double forward = 0.0, reverse = 0.0, mass = 0.0;
                 for (size_t k = 0; k < p.size; ++k) {
                     const double pk = p.data[k].p, sk = std::max(0.0, law[k]);
@@ -1612,16 +1898,32 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_pq(struct common_sam
                     if (pk > 0.0) { forward += sk > 0.0 ? pk * std::log(pk/sk) : INFINITY; }
                     if (sk > 0.0) { reverse += pk > 0.0 ? sk * std::log(sk/pk) : INFINITY; }
                 }
-                LOG_INF("mb-mtp local-law: seq=%d generated=%lld draft_pos=%zu p_to_mb=%.12g mb_to_p=%.12g mass=%.12g\n",
-                        seq, (long long) generated, i, forward, reverse, mass);
+                if (mb_i.weighted()) {
+                    LOG_INF("mb-mtp local-law: seq=%d generated=%lld draft_pos=%zu kappa=%.4g alpha=%.4g p_to_mb=%.12g mb_to_p=%.12g mass=%.12g\n",
+                            seq, (long long) generated, i, mb_i.kappa, mb_i.alpha, forward, reverse, mass);
+                } else {
+                    LOG_INF("mb-mtp local-law: seq=%d generated=%lld draft_pos=%zu p_to_mb=%.12g mb_to_p=%.12g mass=%.12g\n",
+                            seq, (long long) generated, i, forward, reverse, mass);
+                }
             }
-            res = common_sampler_verify_pq(p, draft_q[i], draft[i], x, gsmpl->pq_rng, gsmpl->params.spec_lossy, gsmpl->pq_stats, vocab, ends);
+            const double pd0 = gsmpl->pq_stats.sum_p_d, sm0 = gsmpl->pq_stats.sum_min;
+            res = common_sampler_verify_pq(p, draft_q[i], draft[i], x, gsmpl->pq_rng, beat_i, gsmpl->pq_stats, vocab, ends, mb_i);
+            prev_rescued = res.rescued;
+            if (pq_trace_on) {
+                gsmpl->pq_trace.push_back((float) (gsmpl->pq_stats.sum_p_d - pd0));
+                gsmpl->pq_trace.push_back((float) (gsmpl->pq_stats.sum_min - sm0));
+            }
             if (res.rescued && gsmpl->first_rescue < 0) {
                 gsmpl->first_rescue = (int32_t) i;
             }
         } else {
             // id-match for this and the remaining positions
             res.accepted = x == draft[i];
+            prev_rescued = false;
+            if (pq_trace_on) {
+                gsmpl->pq_trace.push_back(-1.0f);
+                gsmpl->pq_trace.push_back(-1.0f);
+            }
         }
         const bool stopped = llama_vocab_is_eog(vocab, res.id) || ends(res.id);
         common_sampler_accept(gsmpl, res.id, true);
@@ -1641,6 +1943,10 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_pq(struct common_sam
 
 const std::vector<float> & common_sampler_get_top1_trace(const struct common_sampler * gsmpl) {
     return gsmpl->top1_trace;
+}
+
+const std::vector<float> & common_sampler_get_pq_trace(const struct common_sampler * gsmpl) {
+    return gsmpl->pq_trace;
 }
 
 int32_t common_sampler_get_first_rescue(const struct common_sampler * gsmpl) {
@@ -1666,7 +1972,7 @@ int32_t common_answer_reserve(int32_t limit, int32_t reserve) {
         return 0;
     }
     if (reserve < 0) {
-        reserve = std::max(limit / 4, std::min(512, limit / 2));
+        reserve = std::min(std::max(limit / 4, std::min(512, limit / 2)), 2048); // auto: 1/4 of the limit, capped at 2048
     }
     return std::min(reserve, limit);
 }
@@ -1708,6 +2014,18 @@ bool common_sampler_reasoning_close(struct common_sampler * gsmpl, llama_sampler
     llama_sampler_free(gsmpl->chain);
     gsmpl->chain = chain;
     return true;
+}
+
+bool common_sampler_reasoning_in_think(const struct common_sampler * gsmpl, const llama_sampler * tracker) {
+    if (!gsmpl) {
+        return false;
+    }
+    const llama_sampler * think = gsmpl->rbudget ? gsmpl->rbudget : tracker;
+    return think && common_reasoning_budget_get_state(think) == REASONING_BUDGET_COUNTING;
+}
+
+bool common_sampler_reasoning_block_reopen(struct common_sampler * gsmpl) {
+    return gsmpl && common_reasoning_budget_block_reopen(gsmpl->rbudget);
 }
 
 llama_token common_sampler_reasoning_rescue_eog(struct common_sampler * gsmpl, llama_sampler ** tracker) {

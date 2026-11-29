@@ -317,6 +317,16 @@ struct common_params_sampling {
     bool spec_lossy = false;
     bool spec_lossy_explicit = false; // --spec-mb-mtp / --no-spec-mb-mtp (or LLAMA_ARG_SPEC_MB_MTP) was given; otherwise MTP drafting turns it on
 
+    // Opt-in bounded-KL mb-MTP (--spec-mb-kappa / --spec-mb-alpha / --spec-mb-pos-weight / --spec-mb-no-consec).
+    // All unset (kappa <= 1, alpha == 1, both bools false) keeps the classic verifier code path unchanged.
+    // kappa > 1 keeps a rejected draft d over the replacement y with probability
+    //   w(d, y) = I[p(d) >= alpha * p(y)] * min(1, (kappa - 1) / (max(0, q(d)/p(d) - 1) + kappa * (1 - q(y)/p(y))))
+    // which bounds the emitted law pointwise: p(x) / kappa <= p_mb(x) <= kappa * p(x).
+    float spec_mb_kappa      = 0.0f;  // <= 1: off; > 1: likelihood-ratio cap
+    float spec_mb_alpha      = 1.0f;  // rescue only when p(draft) >= alpha * p(replacement) (1 = off)
+    bool  spec_mb_pos_weight = false; // scale log(kappa) by the draft position's continuation value
+    bool  spec_mb_no_consec  = false; // no rescue right after a rescue within one draft round
+
     // print the parameters into a string
     std::string print() const;
 };
@@ -360,6 +370,9 @@ struct common_params_speculative_draft {
     int32_t n_max = 3; // maximum number of tokens to draft during speculative decoding
     int32_t n_min = 0; // minimum number of draft tokens to use for speculative decoding
     int32_t n_min_adaptive = 3; // minimum adaptive MTP draft depth (also the starting depth)
+    int32_t dspark_n_max_prev = 0;   // INKSPEC2: n_max before the DSpark mb default raised it (0 = not raised); non-Inkling DSpark drafters restore it
+    int32_t dspark_inkdepth_legacy = 0; // INKDEPTH: the fixed DSpark depth the per-round depth replaces (0 = INKDEPTH not set up)
+    bool    dspark_adaptive = false; // INKSPEC2: DSpark drafts at the streak-controller depth in [n_min_adaptive, n_max] (with --spec-draft-n-min-adaptive, or mb on with no depth flags and LLAMA_DSPARK_ADAPT=1)
 
     // CDEPTH (draft-mtp-adaptive only): "streak" = the streak controller (default); "cdepth" = per-token confidence
     // rule inside each round between n_min_adaptive and n_max (see common/speculative-cdepth.h)
@@ -405,10 +418,13 @@ struct common_params_speculative_draft {
     bool    dflash_defer_injection = true;  // defer encoder KV injection to draft time (set false for higher acceptance on some models)
     int32_t n_ctx                 = 0;     // draft context size
     int32_t n_ubatch              = -1;    // MTP draft physical microbatch: -1 = auto (2048 for an MTP draft file loaded with -md), 0 = main's -ub, N > 0 = at most N
+    int32_t n_ubatch_auto_cap     = 0;     // fork UBDEFAULT: main ub before the 24 GB auto ceiling; an auto (-1) draft ub stays at most this
 
     // MTP drafter attention window (default off)
     int32_t attn_window = 0;     // > 0: the MTP drafter attends only to its last attn_window positions (+ sinks)
     int32_t attn_sink   = -1;    // sink positions kept with attn_window (-1 = default 128)
+    int32_t dspark_window      = 0;  // fork (DSPARKWIN): > 0: the DSpark drafter's full-attention layers keep a ring of the last N positions (+ sinks)
+    int32_t dspark_window_sink = -1; // sink positions kept with dspark_window (-1 = default 128)
 
 };
 
@@ -487,6 +503,11 @@ struct common_params_speculative {
     int32_t copy_tail = -1;
     bool    copy_rs   = false;
 
+    // copy-first (--spec-copy-first N): a lookup span of up to N tokens verified INSTEAD of the drafter's block when
+    // the last tokens repeat earlier text (DFlash/DSpark drafters, see speculative-copy.h). -1 = auto (default): off
+    // (opt-in: edit/quote work); LLAMA_SPEC_COPY_FIRST=N turns it on for a DSpark drafter with one slot, 0 = off.
+    int32_t copy_first = -1;
+
     // per-token recurrent-state snapshots the target context must keep so that a partial draft
     // acceptance can roll the GDN/SSM state back in place (COMMON_CONTEXT_SEQ_RM_TYPE_RS).
     // Without them a hybrid/recurrent target falls back to a full checkpoint restore + replay
@@ -534,6 +555,12 @@ struct common_params_speculative {
 
         if (copy_rs && copy_tail > 0 && n > 0) {
             n += (uint32_t) std::min(copy_tail, 16); // common_speculative_copy_params::TAIL_MAX
+        }
+
+        // copy-first: one snapshot per span token, so every partial span accept rolls back in place (the server caps
+        // the span at n_rs_seq); a recurrent snapshot of the targets it serves (Inkling2 short conv) is small
+        if (copy_first > 0 && n > 0) {
+            n = std::max(n, (uint32_t) std::min(copy_first, 128)); // common_speculative_copy_params::FIRST_MAX
         }
 
         return n;
@@ -610,6 +637,7 @@ struct common_moe_cache_params {
 
 struct common_params {
     std::string card_preset;
+    std::string card_drafter = "auto"; // fork (INKSMALL2): *ink presets: auto (8/10/12ink off, 24ink on), on, off
     std::string card_preset_flags;
     bool card_preset_kv_default = true;
     bool card_preset_ctx_default = false;
@@ -619,6 +647,7 @@ struct common_params {
     int32_t n_ctx                 =     0; // context size, 0 == context the model was trained with
     int32_t n_batch               =  2048; // logical batch size for prompt processing (must be >=32 to use BLAS)
     int32_t n_ubatch              =   512; // physical batch size for prompt processing (must be >=32 to use BLAS)
+    bool    n_ubatch_auto         = false; // fork UBDEFAULT: -ub/-b not given: common_init raises the ceiling on 24 GB cards
     int32_t n_keep                =     0; // number of tokens to keep from initial prompt
     int32_t n_chunks              =    -1; // max number of chunks to process (-1 = unlimited)
     int32_t n_parallel            =     1; // number of parallel sequences to decode
@@ -745,6 +774,7 @@ struct common_params {
     bool ctx_shift         = false; // context shift on infinite text generation
     bool swa_full          = false; // use full-size SWA cache (https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055)
     bool kv_unified        = false; // enable unified KV cache
+    int32_t n_seq_tree     = 0;     // UZU-1T (LLAMA_SPEC_TREE): extra target sequences for tree verify paths (server sets it, 0 = none)
 
     bool input_prefix_bos  = false; // prefix BOS to user inputs, preceding input_prefix
     bool verbose_prompt    = false; // print prompt tokens before generation
@@ -795,6 +825,7 @@ struct common_params {
     // multimodal models (see tools/mtmd)
     struct common_params_model mmproj;
     bool mmproj_use_gpu = true;                 // use GPU for multimodal model
+    bool mmproj_host_weights = false;           // keep projector weights in pinned host memory, compute on GPU
     ggml_backend_dev_t mmproj_device = nullptr; // GPU device to use for multimodal model
     bool no_mmproj = false;                     // explicitly disable multimodal model
     std::vector<std::string> image;             // path to image file(s) ; TODO: change the name to "media"
@@ -844,7 +875,7 @@ struct common_params {
     bool        cache_disk      = true;  // prompt-cache disk tier (--no-cache-disk turns it off)
     std::string cache_disk_path;         // disk tier directory (empty = common_prompt_cache_default_dir())
     int32_t cache_disk_mib      = 16384; // disk tier size limit in MiB, -1 = no limit (free-space guard only), 0 = disable
-    int32_t cache_disk_min_free_mib = -1; // [#187] free space the disk tier leaves on its filesystem in MiB (-1 = max(10%, 8 GiB))
+    int32_t cache_disk_min_free_mib = -1; // [#187] free space the disk tier leaves on its filesystem in MiB (-1 = 5% of the filesystem in [8 GiB, 32 GiB])
     float   cache_disk_min_free_pct = -1.0f; // ... or as a percentage of the filesystem (-1 = unset; set by --cache-disk-min-free N%)
     int32_t cache_ram_ckpt      = 4;     // RAM tier: newest context checkpoints kept per entry (+ log-spaced older), 0 = all
     std::string eval_cache_path;          // --eval-cache DIR: read-mostly folder of pre-built prompt states (empty = off)
@@ -1216,6 +1247,7 @@ struct common_gguf_info {
     common_decision_type decision_type = COMMON_DECISION_TYPE_UNKNOWN; // UNKNOWN if the file is missing, unreadable, or invalid
     uint32_t             n_ctx_train   = 0;                            // 0 if unknown
     bool                 has_chat_tmpl = false;                        // has the default tokenizer.chat_template
+    std::string          arch;                                         // general.architecture, empty if unknown
 };
 
 common_gguf_info common_get_gguf_info(const std::string & fname);
@@ -1278,6 +1310,10 @@ struct ggml_threadpool_params ggml_threadpool_params_from_cpu_params(const commo
 // apply the MTP drafter attention-window options (--spec-draft-window, --spec-draft-window-sink)
 // to the llama_context_params of an MTP draft context; no-op when they are off
 void common_speculative_mtp_cparams(const common_params & params, llama_context_params & cparams);
+
+// fork (DSPARKWIN): apply --spec-dspark-window / --spec-dspark-window-sink to the llama_context_params of a DSpark
+// draft context (the ring replaces the drafter's full-context full-attention KV); no-op when off
+void common_speculative_dspark_cparams(const common_params & params, llama_context_params & cparams);
 
 struct common_threadpools {
     common_threadpools() = default;
@@ -1564,11 +1600,21 @@ struct common_no_init_allocator : std::allocator<T> {
 // sequence state data, filled by llama_state_seq_get_data_ext()
 using common_state_data = std::vector<uint8_t, common_no_init_allocator<uint8_t>>;
 
+// fork CKPTFAST: resize a host byte buffer like std::vector::resize. When it has to grow a buffer of 32 MiB or more, the
+// new storage asks for transparent huge pages before its first touch. For a 205 MiB checkpoint buffer (12 runs on a
+// loaded host) the first touch took 39-57 ms with 4 KiB pages and 12-25 ms with huge pages, and pinning it for the D2H
+// copy (cudaHostRegister) 10-21 ms vs 2.4-9 ms. cap > n reserves headroom (untouched).
+// Opt-in (port, default off): LLAMA_HOST_HUGEPAGES=1; unset or 0 = plain resize (reserve cap, then resize).
+void common_buf_resize(std::vector<uint8_t> & buf, size_t n, size_t cap = 0);
+
 struct common_prompt_checkpoint {
     int64_t n_tokens;
 
     // (optional) id of the task that created the checkpoint
     int id_task = -1;
+
+    // [CKPTDYN] made at a message boundary (LLAMA_SERVER_CKPT_BRANCH): eviction and RAM thinning keep these first
+    bool branch = false;
 
     llama_pos pos_min;
     llama_pos pos_max;

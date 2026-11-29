@@ -1,4 +1,5 @@
 #include "llama-memory-hybrid-iswa.h"
+#include "llama-io.h"
 
 #include "llama-impl.h"
 #include "llama-model.h"
@@ -33,11 +34,13 @@ llama_memory_hybrid_iswa::llama_memory_hybrid_iswa(
     const layer_filter_cb & filter_recr,
                      size_t kv_stream_stage_bytes,
                      void * kv_stream_phase_arena,
-                     size_t kv_stream_maximum_pool_bytes) :
+                     size_t kv_stream_maximum_pool_bytes,
+      llama_sj_kvarn_config    sj_kvarn) :
     hparams(model.hparams),
     mem_attn(new llama_kv_cache_iswa(
         model,
         no_alloc,
+        model.hparams,
         type_k,
         type_v,
         v_trans,
@@ -55,7 +58,8 @@ llama_memory_hybrid_iswa::llama_memory_hybrid_iswa(
         nullptr,
         kv_stream_stage_bytes,
         kv_stream_phase_arena,
-        kv_stream_maximum_pool_bytes
+        kv_stream_maximum_pool_bytes,
+        sj_kvarn
     )),
     mem_recr(new llama_memory_recurrent(
         model,
@@ -75,9 +79,20 @@ llama_memory_hybrid_iswa::llama_memory_hybrid_iswa(
 llama_memory_context_ptr llama_memory_hybrid_iswa::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
     do {
         balloc.split_reset();
+        balloc.set_split_pos_grid(mem_attn->get_base()->get_sj_kvarn_split_grid()); // [#197] full grid mode only (INKKV)
 
         // [TAG_GDN_REPLAY_SPLIT]
         auto rsplit = mem_recr->make_replay_split(balloc);
+
+        // INKKV v2 (several sequences): prompts get ubatches of their own (llama_kv_cache_iswa::inkkv_mix_compat)
+        std::vector<uint32_t> inkkv_seq_n;
+        const auto inkkv_compat = embd_all ? llama_batch_allocr::seq_compat_fn() : mem_attn->inkkv_mix_compat(balloc, inkkv_seq_n);
+        const auto rcompat = rsplit.fn();
+        llama_batch_allocr::seq_compat_fn compat = rcompat;
+        if (inkkv_compat) {
+            compat = rcompat ? llama_batch_allocr::seq_compat_fn([&](llama_seq_id a, llama_seq_id b) { return inkkv_compat(a, b) && rcompat(a, b); })
+                             : inkkv_compat;
+        }
 
         // follow the recurrent pattern for creating the ubatch splits
         std::vector<llama_ubatch> ubatches;
@@ -97,7 +112,7 @@ llama_memory_context_ptr llama_memory_hybrid_iswa::init_batch(llama_batch_allocr
                 //   so that the rollback snapshots remain valid
                 const uint32_t n_rs_seq = mem_recr->n_rs_seq;
 
-                ubatch = balloc.split_equal(n_ubatch, !unified, n_rs_seq > 0 ? n_rs_seq + 1 : 0, rsplit.fn(),
+                ubatch = balloc.split_equal(n_ubatch, !unified, n_rs_seq > 0 ? n_rs_seq + 1 : 0, compat,
                         rsplit.strict_fn(), rsplit.n_mixed_min(), rsplit.set_fn());
             }
 
@@ -135,8 +150,17 @@ llama_memory_context_ptr llama_memory_hybrid_iswa::init_batch(llama_batch_allocr
             return std::make_unique<llama_memory_hybrid_iswa_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
         }
 
+        llama_kv_cache::slot_info_vec_t sinfos_swa_mid;
+        if (auto * swa_mid = mem_attn->get_swa_mid()) {
+            sinfos_swa_mid = swa_mid->prepare(ubatches);
+            if (sinfos_swa_mid.empty()) {
+                LLAMA_LOG_ERROR("%s: failed to prepare attention swa_mid ubatches\n", __func__);
+                return std::make_unique<llama_memory_hybrid_iswa_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
+            }
+        }
+
         return std::make_unique<llama_memory_hybrid_iswa_context>(
-                this, std::move(sinfos_base), std::move(sinfos_swa), std::move(ubatches));
+                this, std::move(sinfos_base), std::move(sinfos_swa), std::move(ubatches), std::move(sinfos_swa_mid));
     } while(false);
 
     return std::make_unique<llama_memory_hybrid_iswa_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
@@ -144,6 +168,10 @@ llama_memory_context_ptr llama_memory_hybrid_iswa::init_batch(llama_batch_allocr
 
 llama_memory_context_ptr llama_memory_hybrid_iswa::init_full() {
     return std::make_unique<llama_memory_hybrid_iswa_context>(this);
+}
+
+llama_memory_context_ptr llama_memory_hybrid_iswa::init_full_single_seq() {
+    return std::make_unique<llama_memory_hybrid_iswa_context>(this, true);
 }
 
 llama_memory_context_ptr llama_memory_hybrid_iswa::init_update(llama_context * lctx, bool optimize) {
@@ -161,6 +189,10 @@ void llama_memory_hybrid_iswa::clear(bool data) {
 }
 
 bool llama_memory_hybrid_iswa::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+    // INKKV: an SJ-KVaRN base can refuse the cut; ask it before the recurrent state is rolled back
+    if (!mem_attn->get_base()->sj_kvarn_can_seq_rm(seq_id, p0, p1)) {
+        return false;
+    }
     // Try removing from the recurrent cache first since it may fail. If it does
     // fail, the cache will not have been mutated.
     if (!mem_recr->seq_rm(seq_id, p0, p1)) {
@@ -216,11 +248,54 @@ std::vector<llama_kv_stream_target> llama_memory_hybrid_iswa::get_kv_stream_targ
 }
 
 void llama_memory_hybrid_iswa::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
+    llama_kv_cache * base = mem_attn->get_base();
+    if (base->is_sj_kvarn()) {
+        // INKKV: as llama_memory_hybrid: a partial state (server checkpoint) holds no full-attention cache, only the SWA
+        // window and the recurrent state, then the [#240] SJ-KVaRN exact section as a suffix
+        const bool partial = (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != 0;
+        const llama_state_seq_flags f = flags & ~LLAMA_STATE_SEQ_FLAGS_SJ_EXACT;
+        if (!partial) {
+            base->state_write(io, seq_id, f);
+        }
+        mem_attn->get_swa()->state_write(io, seq_id, f);
+        if (auto * swa_mid = mem_attn->get_swa_mid()) {
+            swa_mid->state_write(io, seq_id, f);
+        }
+        mem_recr->state_write(io, seq_id, flags);
+        if (partial && (flags & LLAMA_STATE_SEQ_FLAGS_SJ_EXACT)) {
+            base->state_write_sj_ckpt(io, seq_id);
+        }
+        return;
+    }
     mem_attn->state_write(io, seq_id, flags);
     mem_recr->state_write(io, seq_id, flags);
 }
 
 void llama_memory_hybrid_iswa::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    llama_kv_cache * base = mem_attn->get_base();
+    if (base->is_sj_kvarn()) {
+        const bool partial = (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != 0;
+        const llama_state_seq_flags f = flags & ~LLAMA_STATE_SEQ_FLAGS_SJ_EXACT;
+        if (!partial) {
+            base->state_read(io, seq_id, f);
+        }
+        try {
+            mem_attn->get_swa()->state_read(io, seq_id, f);
+            if (auto * swa_mid = mem_attn->get_swa_mid()) {
+                swa_mid->state_read(io, seq_id, f);
+            }
+            mem_recr->state_read(io, seq_id, flags);
+            if (partial && io.n_left() > 0) {
+                base->state_read_sj_ckpt(io, seq_id); // checkpoints without the suffix end with the recurrent state
+            }
+        } catch (...) {
+            if (!partial) {
+                base->state_clear(seq_id); // the full-attention part is already restored - undo it
+            }
+            throw;
+        }
+        return;
+    }
     mem_attn->state_read(io, seq_id, flags);
     mem_recr->state_read(io, seq_id, flags);
 }
@@ -239,8 +314,8 @@ llama_memory_recurrent * llama_memory_hybrid_iswa::get_mem_recr() const {
 
 llama_memory_hybrid_iswa_context::llama_memory_hybrid_iswa_context(llama_memory_status status) : status(status) {}
 
-llama_memory_hybrid_iswa_context::llama_memory_hybrid_iswa_context(llama_memory_hybrid_iswa * mem) :
-    ctx_attn(mem->get_mem_attn()->init_full()),
+llama_memory_hybrid_iswa_context::llama_memory_hybrid_iswa_context(llama_memory_hybrid_iswa * mem, bool single_seq) :
+    ctx_attn(single_seq ? mem->get_mem_attn()->init_full_single_seq() : mem->get_mem_attn()->init_full()),
     ctx_recr(mem->get_mem_recr()->init_full()),
     status(llama_memory_status_combine(ctx_attn->get_status(), ctx_recr->get_status())) {
 }
@@ -258,10 +333,11 @@ llama_memory_hybrid_iswa_context::llama_memory_hybrid_iswa_context(
            llama_memory_hybrid_iswa * mem,
                     slot_info_vec_t   sinfos_base,
                     slot_info_vec_t   sinfos_swa,
-          std::vector<llama_ubatch>   ubatches) :
+          std::vector<llama_ubatch>   ubatches,
+                    slot_info_vec_t   sinfos_swa_mid) :
     ubatches(std::move(ubatches)),
     // note: here we copy the ubatches. not sure if this is ideal
-    ctx_attn(new llama_kv_cache_iswa_context(mem->get_mem_attn(), std::move(sinfos_base), std::move(sinfos_swa), this->ubatches)),
+    ctx_attn(new llama_kv_cache_iswa_context(mem->get_mem_attn(), std::move(sinfos_base), std::move(sinfos_swa), this->ubatches, std::move(sinfos_swa_mid))),
     ctx_recr(new llama_memory_recurrent_context(mem->get_mem_recr(), this->ubatches)),
     status(llama_memory_status_combine(ctx_attn->get_status(), ctx_recr->get_status())) {
 }
@@ -313,4 +389,36 @@ const llama_kv_cache_iswa_context * llama_memory_hybrid_iswa_context::get_attn()
 
 const llama_memory_recurrent_context * llama_memory_hybrid_iswa_context::get_recr() const {
     return static_cast<const llama_memory_recurrent_context *>(ctx_recr.get());
+}
+
+bool llama_memory_hybrid_iswa_context::ink_b1_supported() const {
+    return status == LLAMA_MEMORY_STATUS_SUCCESS && ubatches.size() >= 2 && ctx_attn && ctx_recr &&
+           get_attn()->ink_b1_supported() && ctx_recr->b1_supported();
+}
+
+void llama_memory_hybrid_iswa_context::ink_b1_save() {
+    static_cast<llama_kv_cache_iswa_context *>(ctx_attn.get())->ink_b1_save();
+    ctx_recr->b1_save();
+}
+
+bool llama_memory_hybrid_iswa_context::ink_b1_undo_mark() {
+    if (!static_cast<llama_kv_cache_iswa_context *>(ctx_attn.get())->ink_b1_undo_mark()) {
+        return false;
+    }
+    static_cast<llama_memory_recurrent_context *>(ctx_recr.get())->b1_undo_mark();
+    return true;
+}
+
+void llama_memory_hybrid_iswa_context::ink_b1_undo() {
+    static_cast<llama_kv_cache_iswa_context *>(ctx_attn.get())->ink_b1_undo();
+    static_cast<llama_memory_recurrent_context *>(ctx_recr.get())->b1_undo();
+}
+
+bool llama_memory_hybrid_iswa_context::ink_b1_seek(size_t i) {
+    if (i >= ubatches.size() || !static_cast<llama_kv_cache_iswa_context *>(ctx_attn.get())->ink_b1_seek(i) ||
+            !ctx_recr->b1_seek(i)) {
+        return false;
+    }
+    i_next = i;
+    return true;
 }

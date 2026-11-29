@@ -5,6 +5,7 @@
 #include "llama-kv-cells.h"
 #include "llama-memory.h"
 
+#include <algorithm>
 #include <unordered_map>
 #include <vector>
 
@@ -50,8 +51,12 @@ static constexpr uint32_t LLAMA_SJ_KVARN_CKPT_END_MAGIC = 0x45434a53u; // "SJCE"
 
 // [PPIMPL] LLAMA_KQ_MASK_DEVICE: deferred sequence-prefix masks (llama-kv-cache.cpp)
 bool llama_kq_mask_device_enabled();
-bool llama_kq_mask_deferred_set(const ggml_tensor * t, int64_t n_kv, std::vector<int32_t> && n_visible);
-bool llama_kq_mask_deferred_get(const ggml_tensor * t, std::vector<int32_t> & n_visible, int64_t * n_kv);
+bool llama_nk_dev_mask_enabled();
+bool llama_nk_dev_mask_check_enabled();
+bool llama_kq_mask_deferred_set(const ggml_tensor * t, int64_t n_kv, std::vector<int32_t> && n_visible,
+                                const char * tag = "kq", bool has_host_ref = false);
+bool llama_kq_mask_deferred_get(const ggml_tensor * t, std::vector<int32_t> & n_visible, int64_t * n_kv,
+                                const char ** tag = nullptr, bool * has_host_ref = nullptr);
 void llama_kq_mask_deferred_fill_host(const ggml_tensor * t);
 
 class llama_kv_cache : public llama_memory_i {
@@ -209,6 +214,10 @@ public:
     uint32_t get_n_seq_max() const;
     uint32_t get_n_stream() const;
     std::vector<uint32_t> get_layer_ids() const;
+
+    // INKKV shared SWA staging: search free cells from cell 0 on every ubatch (first fit), so the used cells of a
+    // pool sized for n_seq_max windows stay packed at the front and n_kv follows the cells in use, not the pool
+    void set_first_fit(bool on) { first_fit = on; }
     ggml_tensor * get_k_storage(int32_t il) const;
     ggml_tensor * get_v_storage(int32_t il) const;
     bool get_v_transposed() const;
@@ -219,6 +228,10 @@ public:
     // Borrow unused cache bytes until the consumer is synchronized and releases them.
     std::vector<ggml_backend_buffer_ptr> scratch_borrow(ggml_backend_buffer_type_t buft, size_t chunk_bytes, size_t max_chunks, size_t min_free_bytes, uint32_t guard_tokens, void (*cancel)(void *), void * user);
     bool scratch_safe(uint32_t n_tokens) const;
+
+    // fork UBDEFAULT: cells a graph can address after n_new more tokens (padded like get_n_kv); the size for SWA
+    // caches (ring placement) and when the cache is full.
+    uint32_t reserve_cells(uint32_t n_new) const;
     void scratch_release();
     void scratch_cancel();
     void lsa_idx_invalidate(const char * why, int32_t strm = -1) const; // LSA index/mean caches of this cache's layers only
@@ -265,6 +278,9 @@ public:
     //
 
     uint32_t get_n_kv(const slot_info & sinfo) const;
+    // fork PPLAN: the largest n_kv (padded as get_n_kv) the slot infos sinfos[i0..] reach once applied, plus `extra`
+    // cells for later calls of the same prompt; capped at the cache size
+    uint32_t get_n_kv_bound(const slot_info_vec_t & sinfos, size_t i0, uint32_t extra) const;
 
     // attention over the cells of each sequence of the ubatch instead of the whole cache (see ggml_flash_attn_ext_rows)
     // the ubatch splits into n_slices groups of tokens with one sequence each
@@ -320,12 +336,38 @@ public:
     bool b1_sj_seek(size_t i);
     bool b1_sj_seal(llama_context * lctx, int32_t il0, int32_t il1);
     void b1_sj_rewind(); // undo the bookkeeping of a call whose ubatches were applied but never computed
+    // [INKB1] layer-major prompt on an iSWA memory: the SWA half reuses its cells within a call, so the cell metadata of
+    // every ubatch is kept (llama_kv_cache_context::b1_save_cells) and swapped in before its graphs. All streams.
+    bool b1_cells_supported() const { return other == nullptr && v_cells_impl.use_count() == 1; } // no cell sharing
+    llama_kv_cells_vec b1_cells_copy() const { return v_cells; }
+    void b1_cells_swap(llama_kv_cells_vec & cells) { std::swap(v_cells, cells); }
+    // [INKB1] undo of a call's applies while none of its graphs has started: the heads, and either all the cell
+    // metadata (whole: a cache that reuses cells within the call) or the cells the call fills, which must all be empty
+    // and distinct before it (then apply_ubatch touches no other cell). false: no exact undo, nothing kept.
+    bool b1_undo_mark(const slot_info_vec_t & sinfos, bool whole);
+    void b1_undo();
     int32_t compress_sj_kvarn_idle(llama_context * lctx, llama_seq_id seq_id, llama_pos accepted_end, llama_pos keep_from = -1);
     // sealed end: of the sequence's stream (seq_id >= 0), or the largest over all streams (seq_id < 0)
     uint32_t get_sj_kvarn_sealed_end(llama_seq_id seq_id = -1) const;
     // largest position <= pos that seq_rm(pos, -1) can truncate to: pos itself unless pos lies inside the sealed body
     // below the intact ring rows, then the group boundary below it
     llama_pos sj_kvarn_rm_floor(llama_seq_id seq_id, llama_pos pos) const;
+    // INKKV v2: [n_kv, T] F16 mask of the cells at distance >= extent from each row (0), -inf elsewhere (one sequence)
+    // returns the far visible end: 1 + the last far-visible mask column over all rows (0: none)
+    int64_t   set_input_sj_far_mask(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
+    bool      has_layer(int32_t il) const { return map_layer_ids.count(il) != 0; }
+    // [INKB1] the layer whose K or V cache (or one of its stream views) is t, -1 for none (in-call checkpoint rows)
+    int32_t   layer_of_tensor(const ggml_tensor * t) const {
+        for (const auto & layer : layers) {
+            if (t == layer.k || t == layer.v || std::find(layer.k_stream.begin(), layer.k_stream.end(), t) != layer.k_stream.end() ||
+                    std::find(layer.v_stream.begin(), layer.v_stream.end(), t) != layer.v_stream.end()) {
+                return (int32_t) layer.il;
+            }
+        }
+        return -1;
+    }
+    // INKKV: would seq_rm(seq_id, p0, p1) succeed? (no change; hybrid memories ask before touching the recurrent state)
+    bool      sj_kvarn_can_seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) const;
     uint32_t get_sj_kvarn_visible_end() const { return sj_kvarn_st[0].N; }
     uint32_t get_sj_kvarn_capacity() const { return sj_kvarn_cap; }
     // [#197] position grid of the seal schedule (0 = off): the splitter must not let a ubatch cross a grid line
@@ -348,7 +390,7 @@ public:
     // records free in the paged pool (0 when not paged)
     uint32_t get_sj_kvarn_free_records() const { return (uint32_t) sj_kvarn_free.size(); }
     // padded attended position count of one stream (the per-stream FA n_kv of a multi-stream ubatch)
-    uint32_t get_sj_kvarn_n_kv_stream(uint32_t strm) const;
+    uint32_t get_sj_kvarn_n_kv_stream(uint32_t strm, uint32_t n_tps = 0) const;
 
     // I32[GGML_SJKVARN_DESC_N_ENTRIES] graph input consumed by the seal op and the attention op
     // multi-stream (paged) caches: I32[GGML_SJKVARN_DESC_N_ENTRIES + n_groups_seq, n_stream of the ubatch], one row per stream
@@ -403,9 +445,13 @@ public:
     void set_input_attn_mask (const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const;
     // fork: the dense KQ mask fill behind set_input_attn_mask (rows: upstream kv_rows, nullptr = all n_kv cells)
     void set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn,
-            const int32_t * rows = nullptr, bool block_uniform = false) const;
+            const int32_t * rows = nullptr, bool block_uniform = false, bool allow_defer = true) const;
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
     void set_input_lsa_pos   (ggml_tensor * cell_pos, ggml_tensor * q_pos, const llama_ubatch * ubatch) const; // LSA probe
+    void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
+    void set_input_inklsa(const struct llama_inklsa_inputs & in, const llama_ubatch * ubatch, uint32_t extent) const;
+    int64_t set_input_inklsa_sj(const struct llama_inklsa_inputs & in, const llama_kv_cache * kv_swa, const llama_ubatch * ubatch, uint32_t extent) const;
+    void set_input_inkrel(const struct llama_inkrel_inputs & in, const llama_ubatch * ubatch, uint32_t extent) const;
 
     // true if llama_kv_cell_ext holds information that has to survive a state save/restore
     bool has_cell_ext() const;
@@ -421,7 +467,48 @@ public:
     // attention sinks for a sliding-window cache: positions [0, n) are never SWA-masked or evicted
     void set_swa_sink(uint32_t n) { n_swa_sink = n; }
 
+    // fork (SURGE-cache, elastic KV; LLAMA_ELASTIC_KV=1, off by default): a single-sequence SJ-KVaRN cache keeps its
+    // sealed-record pools in a CUDA VMM buffer (all pages mapped at boot, so the fit and the boot sizes are unchanged).
+    // elastic_fit() unmaps the record pages past the live context so the MoE expert cache can take that VRAM, and maps
+    // them again (filled with zeros) before the context reaches them. Implemented in llama-kv-elastic.cpp.
+    bool   elastic_on() const { return elastic_buf != nullptr; }
+    // record groups that hold positions [0, n_pos), rounded up to the mapping step
+    uint32_t elastic_groups_for(uint32_t n_pos) const;
+    uint32_t elastic_groups() const { return elastic_n_groups; }
+    // bytes the record pools take with g groups mapped (before page rounding)
+    size_t elastic_bytes(uint32_t g) const;
+    size_t elastic_mapped() const;
+    // map exactly the groups for positions [0, n_pos) (shrink only if `shrink`); false: no VRAM for it, nothing changed
+    bool   elastic_fit(uint32_t n_pos, bool shrink);
+    // set by the context: make `bytes` of VRAM free (by shrinking the MoE cache); called when a fit inside the cache
+    // (a ubatch past the mapping, a state read) is short of VRAM
+    std::function<bool(size_t)> elastic_make_room;
+
+    // fork (SWA-GROW, LLAMA_INK_SWA_GROW=1, off by default; llama-kv-swa-grow.cpp): a single-stream window cache
+    // re-allocates its K/V tensors with n cells and keeps its live cells (indices kept when they fit, else packed in
+    // position order; cells no query can attend again go first). The caller has synchronized and dropped every graph
+    // that holds the old tensors. The new buffer is allocated beside the old one (device copy); only when that fails
+    // the kept rows go to host memory, the old buffer is freed and make_room(bytes) is asked for VRAM before a retry.
+    // False (nothing changed) when the cache cannot be resized or no size fits; throws only when even the old size
+    // cannot be allocated again after the make_room retry.
+    const char * swa_resize_why_not() const; // nullptr: resizable, else the check that failed
+    bool   swa_resize_ok() const { return swa_resize_why_not() == nullptr; }
+    bool   swa_resize_fits(uint32_t n) const; // the live cells (less the SWA-masked ones) fit in n cells
+    bool   swa_resize(uint32_t n, const std::function<bool(size_t)> & make_room = nullptr);
+    size_t swa_cell_bytes() const; // K + V bytes of one cell over all layers
+    uint32_t get_swa_sink() const { return n_swa_sink; }
+
 private:
+    // fork (SWA-GROW): the cells kept at n_new and where they go; false if they do not fit (or a K shift is pending)
+    bool swa_plan(uint32_t n_new, std::vector<uint32_t> & keep, std::vector<uint32_t> & dst, bool & same) const;
+
+    void elastic_init(); // after the buffers are allocated
+    // the body pages needed for positions up to n_pos are mapped (asks elastic_make_room if short); throws if impossible
+    void elastic_require(uint32_t n_pos);
+    ggml_backend_buffer_t elastic_buf = nullptr;
+    uint32_t elastic_n_groups = 0; // groups of every pool mapped now
+    uint32_t elastic_step     = 0; // mapping step in groups
+
     const llama_model & model;
     const llama_hparams & hparams;
 
@@ -457,6 +544,11 @@ private:
     // LLAMA_KQ_MASK_DEVICE defers the f16 mask fill to the scheduler's input copy. With any KV layer in a host buffer the
     // attention can read the host mask with no copy, so the fill would never run (stale mask, NaN on CPU / -ngl 0).
     bool kq_mask_defer_ok = true;
+
+    // NEONKERN: LLAMA_NK_KV_PAD decode padding step helper (returns 256 when unset or ineligible)
+    uint32_t nk_kv_pad_for(uint32_t used_max_p1, uint32_t n_tps) const;
+    mutable uint32_t nk_kv_pad_last_n_kv = 0;
+    mutable int      nk_kv_pad_trace_n   = 0;
 
     // SJ-KVaRN state (see is_sj_kvarn()). Positions: [0, sink) exact rows 0..sink-1; [sink, B) sealed records
     // (sink..B in groups of `group`); [B, N) exact ring rows sink + (p - sink) % cap. Cells stay one per
@@ -634,6 +726,16 @@ private:
     // the current index from where we start searching for a free slot in the ring buffer of KV cells (see find_slot())
     // note: this is not part of the KV state and it's only used to speed-up the find_slot() method
     std::vector<uint32_t> v_heads;
+    bool first_fit = false;
+
+    // [INKB1] b1_undo_mark / b1_undo
+    struct {
+        bool on    = false;
+        bool whole = false;
+        std::vector<uint32_t> heads;
+        llama_kv_cells_vec    cells;
+        std::vector<std::pair<uint32_t, uint32_t>> filled; // (stream, cell)
+    } b1_undo_st;
 
     // TODO: temporary until we refactor to be able to share the same cells between 2 kv caches [TAG_KV_CACHE_SHARE_CELLS]
     llama_kv_cache * other;
@@ -705,6 +807,8 @@ private:
     uint32_t sj_kvarn_seq_stream(llama_seq_id seq_id) const;
     uint32_t sj_kvarn_reopen_lo(uint32_t s) const;
     bool     sj_kvarn_truncate_target(uint32_t s, uint32_t p0, uint32_t & B_new) const;
+    bool     sj_kvarn_rm_plan(llama_seq_id seq_id, llama_pos p0, llama_pos p1,
+                              std::vector<uint32_t> * s_reset, std::vector<uint32_t> * s_trunc) const;
     bool     sj_kvarn_truncate_body(uint32_t s, uint32_t p0);
     // SJ-KVaRN addresses cells, not positions (M-RoPE image tokens share a position): map the callers' positions to cells
     uint32_t  sj_kvarn_cell_of(uint32_t s, llama_pos p) const; // first cell with a position >= p
@@ -719,6 +823,15 @@ public:
     void state_write_sj_ckpt(llama_io_write_i & io, llama_seq_id seq_id) const;
     void state_read_sj_ckpt (llama_io_read_i  & io, llama_seq_id seq_id);
 private:
+};
+
+// fork UBDEFAULT: while one is alive on this thread, init_full() of `kv` sizes its graph over `cells` cells instead of
+// the whole cache (a prompt reserve sized against used cells; the caller re-reserves before the cache outgrows it).
+struct llama_kv_reserve_bound {
+    llama_kv_reserve_bound(const llama_kv_cache * kv, uint32_t cells);
+    ~llama_kv_reserve_bound();
+    const llama_kv_cache * prev_kv;
+    uint32_t prev_cells;
 };
 
 class llama_kv_cache_context : public llama_memory_context_i {
@@ -766,14 +879,27 @@ public:
     bool b1_supported() const override;
     void b1_save() override;
     bool b1_seek(size_t i) override;
+    // [INKB1] the same, plus the cell metadata and n_kv_rows of each ubatch (llama_kv_cache::b1_cells_*): for a cache
+    // whose later ubatches reuse the cells of earlier ones (the SWA half of an iSWA memory)
+    bool b1_cells_supported() const { return kv->b1_cells_supported(); }
+    void b1_save_cells();
+    bool b1_seek_cells(size_t i);
+    // before the call's first apply / when none of its graphs has started (llama_kv_cache::b1_undo_*)
+    bool b1_undo_mark(bool whole) { return kv->b1_undo_mark(sinfos, whole); }
+    void b1_undo() { kv->b1_undo(); }
 
     //
     // llama_kv_cache_context specific API
     //
 
     uint32_t get_n_kv() const;
+    uint32_t get_n_stream_cache() const; // streams of the cache (1 = unified: one-stream masks)
     uint32_t get_n_kv_rows() const;
     uint32_t get_kv_size() const; // cells of the cache (LSA index cache rows on SJ-KVaRN)
+    // fork PPLAN: the n_kv the rest of this batch reaches plus `extra` cells (0 for a reserve / update context), and a
+    // temporary n_kv for a graph that only sizes the compute buffers (llama_context::prompt_plan); returns the old one
+    uint32_t n_kv_ahead(uint32_t extra) const;
+    uint32_t set_n_kv_plan(uint32_t v);
 
     ggml_type type_k() const;
     ggml_type type_v() const;
@@ -836,6 +962,13 @@ public:
     void set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const;
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
     void set_input_lsa_pos   (ggml_tensor * cell_pos, ggml_tensor * q_pos, const llama_ubatch * ubatch) const; // LSA probe
+    int64_t set_input_sj_far_mask(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
+    bool has_layer(int32_t il) const;
+    llama_pos get_seq_pos_min(llama_seq_id seq_id) const;
+    void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
+    void set_input_inklsa(const struct llama_inklsa_inputs & in, const llama_ubatch * ubatch, uint32_t extent) const;
+    int64_t set_input_inklsa_sj(const struct llama_inklsa_inputs & in, const llama_kv_cache_context * mswa, const llama_ubatch * ubatch, uint32_t extent) const;
+    void set_input_inkrel(const struct llama_inkrel_inputs & in, const llama_ubatch * ubatch, uint32_t extent) const;
 
     // see llama_kv_cache::get_prev_tokens()
     void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const;
@@ -875,6 +1008,10 @@ private:
 
     // [B1] n_kv of each ubatch, recorded right after its apply()
     std::vector<int32_t> b1_n_kv;
+    // [INKB1] b1_save_cells: the cells after each ubatch's apply; the entry of the ubatch the cache holds is vacant
+    std::vector<llama_kv_cells_vec> b1_cells;
+    std::vector<uint32_t> b1_n_kv_rows;
+    size_t b1_cells_live = 0;
     // see llama_kv_cache::get_n_kv_rows
     uint32_t n_kv_rows = 0;
 };
