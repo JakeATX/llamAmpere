@@ -10634,6 +10634,12 @@ private:
                     pf_bufs.pop_back();
                 }
                 create_checkpoint_at(*cslot, batch.ckpt_spots[k], p_min, p_max, /*exact=*/ false); // [#240] in-call spots are seal-grid spots: plain
+                if (k < batch.ckpt_branch.size() && batch.ckpt_branch[k] && !cslot->prompt.checkpoints.empty() &&
+                        cslot->prompt.checkpoints.back().n_tokens == batch.ckpt_spots[k]) {
+                    cslot->prompt.checkpoints.back().branch = true; // [CKPTDYN]
+                    SLT_INF(*cslot, "context checkpoint at n_tokens = %" PRId64 " marked as a message boundary (LLAMA_SERVER_CKPT_BRANCH)\n",
+                            cslot->prompt.checkpoints.back().n_tokens);
+                }
                 if (spot_handed && !cslot->prompt.checkpoints.empty()) {
                     cslot->prompt.checkpoints.back().data_spec = handoff.spot_state[k];
                 }

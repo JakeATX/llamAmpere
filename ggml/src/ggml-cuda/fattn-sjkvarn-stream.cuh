@@ -596,7 +596,7 @@ static __global__ void flash_attn_ext_sj_kvarn_stream(
                 am[h] = fmaxf(am[h], __shfl_xor_sync(0xFFFFFFFF, am[h], 1, WARP_SIZE));
                 am[h] = fmaxf(am[h], __shfl_xor_sync(0xFFFFFFFF, am[h], 2, WARP_SIZE));
             }
-            const float inv[2] = { am[0] > 0.0f ? 127.0f/am[0] : 0.0f, am[1] > 0.0f ? 127.0f/am[1] : 0.0f };
+            const float inv[2] = { am[0] > 1e-30f ? 127.0f/am[0] : 0.0f, am[1] > 1e-30f ? 127.0f/am[1] : 0.0f };
 #pragma unroll
             for (int c = 0; c < NTC; ++c) {
                 const uint2 ks = ks2[c];

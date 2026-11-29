@@ -76,6 +76,7 @@ struct server_par_sample_pool {
         std::unique_lock<std::mutex> lk(mtx);
         cv_done.wait(lk, [&] { return n_done == n_jobs; });
         job = nullptr;
+        cv_done.wait(lk, [&] { return n_active == 0; });
     }
 
     int n_threads() const { return (int) workers.size() + 1; }
@@ -131,9 +132,10 @@ private:
     std::condition_variable  cv_work;
     std::condition_variable  cv_done;
     const std::function<void(int)> * job = nullptr;
-    int      n_jobs = 0;
-    int      next   = 0;
-    int      n_done = 0;
-    uint64_t epoch  = 0;
-    bool     stop   = false;
+    int      n_jobs   = 0;
+    int      next     = 0;
+    int      n_done   = 0;
+    int      n_active = 0;
+    uint64_t epoch    = 0;
+    bool     stop     = false;
 };
