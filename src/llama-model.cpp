@@ -1681,6 +1681,8 @@ llama_model::llama_model(const llama_model_params & params) : params(params), pi
 }
 
 llama_model::~llama_model() {
+    // Unpin host experts before pimpl destroys the backing buffers and file mappings.
+    ink_host.reset();
     llama_moe_nvme_global_release(this); // fork (NVMETIER): no-op unless LLAMA_MOE_NVME_TIER=1
     for (const void * data : moe_bank_registered) {
         ggml_moe_bank_unregister(data);

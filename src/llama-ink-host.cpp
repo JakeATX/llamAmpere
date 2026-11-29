@@ -37,7 +37,7 @@ bool ink_host_weight(const ggml_tensor * t) {
         return false;
     }
     const char * bname = ggml_backend_buft_name(ggml_backend_buffer_get_type(t->buffer));
-    return !strstr(bname, "REPACK") && !strstr(bname, "AMX") && !strstr(bname, "KLEIDI");
+    return !strstr(bname, "REPACK") && !strstr(bname, "AMX") && !strstr(bname, "KLEIDI") && !strstr(bname, "_Host");
 }
 
 // gate_up, gate, up, down: the streamer's order
@@ -238,12 +238,13 @@ void llama_ink_host_prepare(const llama_model & model, ggml_backend_buffer_type_
     if (layers.empty()) {
         return;
     }
+    bool in_place_ro = true;
     if (pinhost != 0) {
         // fork (PINHOST): page-lock the host experts so MoE cache misses and prompt streaming upload them by DMA instead
         // of the driver's staged pageable copies. An mmap'd model (file pages, which the driver will not register read
         // only) is first copied into an anonymous arena (LLAMA_INK_HOST_ARENA path), so mmap loading stays; anonymous
-        // experts (--load-mode none) are pinned in place. auto: only when MemAvailable covers the pinned bytes plus a
-        // headroom of max(4 GiB, 10% of RAM) (LLAMA_PINHOST_HEADROOM_MIB); LLAMA_PINHOST=0 is the kill switch.
+        // experts (--load-mode none) are pinned in place. auto: only when usable RAM (cgroup-aware) covers the pinned
+        // bytes plus a headroom of max(4 GiB, 10% of RAM) (LLAMA_PINHOST_HEADROOM_MIB); LLAMA_PINHOST=0 is the kill switch.
         size_t bytes = 0;
         for (const auto & experts : layers) {
             for (const ggml_tensor * t : experts) {
@@ -263,7 +264,21 @@ void llama_ink_host_prepare(const llama_model & model, ggml_backend_buffer_type_
             why = "no CUDA backend";
         }
 #ifdef __linux__
-        file_backed = pinhost_file_backed(layers.front().front()->data);
+        std::vector<ggml_backend_buffer_t> seen_bufs;
+        for (const auto & experts : layers) {
+            for (const ggml_tensor * t : experts) {
+                if (std::find(seen_bufs.begin(), seen_bufs.end(), t->buffer) == seen_bufs.end()) {
+                    seen_bufs.push_back(t->buffer);
+                    if (pinhost_file_backed(t->data)) {
+                        file_backed = true;
+                        break;
+                    }
+                }
+            }
+            if (file_backed) {
+                break;
+            }
+        }
         // mlocked model pages (--load-mode mlock): the arena would leave a second locked copy
         if (!why && pinhost_status_kb("VmLck:") > 0) {
             why = "the model is mlocked";
@@ -283,13 +298,16 @@ void llama_ink_host_prepare(const llama_model & model, ggml_backend_buffer_type_
                 "(%.1f GiB headroom); LLAMA_PINHOST=0 turns it off\n", __func__, why ? "off (" : "on", why ? why : "",
                 why ? ")" : "", bytes/1073741824.0, file_backed ? "file pages -> anonymous arena" : "anonymous, pinned in place",
                 avail/1073741824.0, need/1073741824.0, headroom/1073741824.0);
+        in_place_ro = file_backed;
 #else
-        // no RAM probe and no arena off Linux: auto stays off, LLAMA_PINHOST=1 pins the experts in place (read only)
+        // no RAM probe and no arena off Linux: auto stays off, LLAMA_PINHOST=1 pins writable experts in place
+        // (cudaHostRegisterReadOnly is Linux-only, so use writable registration here; mmap stays unpinned on failure)
         if (!why && pinhost == 2) {
             why = "auto needs Linux";
         }
         LLAMA_LOG_WARN("%s: [PINHOST] %s: %.2f GiB of host experts%s; LLAMA_PINHOST=0 turns it off\n", __func__,
                 why ? "off" : "on (in place)", bytes/1073741824.0, why ? " (auto needs Linux; LLAMA_PINHOST=1 forces)" : "");
+        in_place_ro = false;
 #endif
         if (why != nullptr) {
             // decided once per model: a later context (drafter, second slot set) must not repoint live experts
@@ -409,8 +427,10 @@ void llama_ink_host_prepare(const llama_model & model, ggml_backend_buffer_type_
                 ink_host_add_pinned((uintptr_t) state->arena, (uintptr_t) state->arena + state->arena_size);
             }
         } else {
-            // in place: the file mapping is read only. Page-aligned ranges, merged so that no page is registered twice.
-            auto reg_ro = (bool (*)(void *, size_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_host_pin_ro");
+            // in place: page-aligned ranges, merged so that no page is registered twice.
+            // Writable anonymous buffers use host_pin (works on Linux and Windows); read-only file mappings use host_pin_ro.
+            auto pin_in_place = (bool (*)(void *, size_t)) ggml_backend_reg_get_proc_address(reg,
+                    in_place_ro ? "ggml_backend_cuda_host_pin_ro" : "ggml_backend_cuda_host_pin");
             std::vector<std::pair<uintptr_t, uintptr_t>> ranges;
             for (const auto & experts : layers) {
                 for (const ggml_tensor * t : experts) {
@@ -429,7 +449,7 @@ void llama_ink_host_prepare(const llama_model & model, ggml_backend_buffer_type_
                 }
             }
             for (const auto & r : merged) {
-                if (reg_ro && reg_ro((void *) r.first, r.second - r.first)) {
+                if (pin_in_place && pin_in_place((void *) r.first, r.second - r.first)) {
                     state->pins.push_back((void *) r.first);
                     ink_host_add_pinned(r.first, r.second);
                 }
@@ -444,6 +464,6 @@ void llama_ink_host_prepare(const llama_model & model, ggml_backend_buffer_type_
             }
         }
         LLAMA_LOG_WARN("%s: [INKHOST] %.2f GiB of host experts page-locked (%s) in %.0f ms (LLAMA_INK_HOST_PIN)\n", __func__,
-                n_pinned/1073741824.0, state->arena ? "arena" : "file pages in place", (ggml_time_us() - t0)/1000.0);
+                n_pinned/1073741824.0, state->arena ? "arena" : in_place_ro ? "file pages in place" : "anonymous in place", (ggml_time_us() - t0)/1000.0);
     }
 }
