@@ -69,7 +69,7 @@ def cmd_gen(a):
     th = [threading.Thread(target=worker) for _ in range(a.parallel)]
     [t.start() for t in th]; [t.join() for t in th]
     pdir = a.out + '.parts'
-    ks = sorted(int(f[:-5]) for f in os.listdir(pdir) if f.endswith('.json'))
+    ks = sorted(k for f in os.listdir(pdir) if f.endswith('.json') and f[:-5].isdigit() for k in (int(f[:-5]),) if k < len(items))
     ids = np.concatenate([np.fromfile(os.path.join(pdir, f'{k:05d}.i32'), np.int32) for k in ks]) if ks else np.empty(0, np.int32)
     msk = np.concatenate([np.fromfile(os.path.join(pdir, f'{k:05d}.u8'), np.uint8) for k in ks]) if ks else np.empty(0, np.uint8)
     meta = []

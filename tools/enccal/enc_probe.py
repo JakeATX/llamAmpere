@@ -352,9 +352,10 @@ def cmd_alloc(a):
                     if dp[s] + k < nd[t]:
                         nd[t] = dp[s] + k; nb[t] = (s, i)
             dp = nd; back.append(nb)
-        if dp[cap] == INF:
+        best = min(range(cap + off, hi + 1), key=lambda x: dp[x])
+        if dp[best] == INF:
             print(f'budget {bud} GB: infeasible with these options'); continue
-        s = cap; sel = []
+        s = best; sel = []
         for gi in range(len(groups) - 1, -1, -1):
             ps, i = back[gi][s]; sel.append((groups[gi][0], groups[gi][1][i])); s = ps
         sel.reverse()
