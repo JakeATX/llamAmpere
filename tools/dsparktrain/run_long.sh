@@ -160,12 +160,12 @@ ph_train() {
   $PY $T/train.py $(TARGS) --out $R/run --steps $STEPS --eval-every $EVAL_EVERY --ckpt-every 50 --stop-no-gain ${STOPNG:-200} --eval-stride $EVAL_STRIDE > $R/train.log 2>&1 \
       || { log "train failed: $(tail -3 $R/train.log | tr '\n' ' ')"; return 1; }
   grep -q '"stop": "no_gain"' $R/run/log.jsonl && { log "NO_GAIN: sel never beat step 0 by step ${STOPNG:-200}; stopping (no rep/export)"; return 1; }
-  touch $R/L.train.done && log "train ok $(grep saved $R/run/log.jsonl | tail -1)"
+  touch $R/L.train.done && log "train ok $(grep '"saved": "best.pt"' $R/run/log.jsonl | tail -1)"
 }
 
 ph_rep() {
   done_or rep && return
-  grep -q saved $R/run/log.jsonl || { log 'NO_IMPROVEMENT: no checkpoint beat step 0 on sel (bench 32K+100K) -> DROP, nothing to gate'; touch $R/L.rep.done; return 0; }
+  grep -q '"saved": "best.pt"' $R/run/log.jsonl || { log 'NO_IMPROVEMENT: no checkpoint beat step 0 on sel (bench 32K+100K) -> DROP, nothing to gate'; touch $R/L.rep.done; return 0; }
   for r in rep100 rep32 rep3; do
     $PY $T/train.py $TRAINARGS --out $O/best --eval-only --init $R/run/best.pt --rep $D/$r:$D/$r.seq > $R/rep_$r.log 2>&1 || { log "rep $r failed"; return 1; }
     log "rep $r best $(tail -1 $R/rep_$r.log | cut -c1-500)"
@@ -176,7 +176,7 @@ ph_rep() {
 
 ph_export() {
   done_or export && return
-  [ -e $R/run/best.pt ] && grep -q saved $R/run/log.jsonl || { log 'nothing to export'; touch $R/L.export.done; return 0; }
+  [ -e $R/run/best.pt ] && grep -q '"saved": "best.pt"' $R/run/log.jsonl || { log 'nothing to export'; touch $R/L.export.done; return 0; }
   $PY $T/export.py $R/run/best.pt $DQ $DB $R/w0 $O/dspark-long --fold-script $R/wt/ink_dspark_fold.py > $R/export.log 2>&1 \
       && touch $R/L.export.done && log "export $(tail -1 $R/export.log | cut -c1-400)"
 }

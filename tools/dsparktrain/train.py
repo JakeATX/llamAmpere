@@ -183,7 +183,10 @@ def main():
     D.ACT_Q = not a.no_act_q
     global WORD_MASK
     if a.word_mask:
-        WORD_MASK = torch.from_numpy(np.load(a.word_mask)).to(dev)
+        wm = np.load(a.word_mask)
+        if wm.dtype != np.bool_ or wm.ndim != 1 or not wm.any():
+            ap.error(f'--word-mask must be a non-empty 1D bool array (got dtype={wm.dtype}, shape={wm.shape})')
+        WORD_MASK = torch.from_numpy(wm).to(dev)
     fr = D.Frozen(a.w0, dev)
     P = {k: v.to(dev) for k, v in D.load_drafter_masters(a.drafter, a.bf16).items()}
     if a.init:
@@ -206,6 +209,9 @@ def main():
             if ds is not None:
                 emit(dict(eval=name, **evaluate(P, fr, ds, a.walk, 1, a.max_eval_seq, fold_fixed, tag=name)))
         return 0
+
+    if a.word_wt:
+        emit(dict(word_wt_engaged=True, word_wt=a.word_wt, word_mask_n=int(WORD_MASK.sum()), word_mask_len=int(WORD_MASK.shape[0])))
 
     tr = dset(a.train); tr2 = dset(a.train2); sel = dset(a.sel)
     params = [torch.nn.Parameter(v) for v in P.values()]

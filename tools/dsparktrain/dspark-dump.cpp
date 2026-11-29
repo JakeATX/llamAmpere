@@ -191,13 +191,13 @@ int main(int argc, char ** argv) {
         if (is("--ds-max-seq"))  { max_seq = atoi(argv[++i]); continue; }
         args.push_back(argv[i]);
     }
+    common_params params;
+    if (!common_params_parse((int) args.size(), args.data(), params, LLAMA_EXAMPLE_SPECULATIVE)) { return 2; }
     if (in_path.empty() || out_path.empty() || (dtype != "bf16" && dtype != "f16" && dtype != "f32") || topk < 0 || topk > 1024) {
         fprintf(stderr, "usage: %s -m TARGET [-md DRAFTER] [common flags] --ds-in SEQ.bin --ds-out PREFIX [--ds-topk 64] "
                         "[--ds-dtype bf16|f16|f32] [--ds-layers 5,23,41,48] [--ds-parity N --ds-walk 4 --ds-sample-k 20 --ds-seed 1]\n", argv[0]);
         return 2;
     }
-    common_params params;
-    if (!common_params_parse((int) args.size(), args.data(), params, LLAMA_EXAMPLE_SPECULATIVE)) { return 2; }
     params.warmup = false;
     params.n_outputs_max = 0;
     const std::string draft_path = params.speculative.draft.mparams.path;
