@@ -179,27 +179,22 @@ static bool ggml_cuda_top_k_tiled(ggml_cuda_pool & pool, const float * src, int 
     }
 
     static const bool tile_select = [] { const char * e = getenv("GGML_CUDA_TOPK_TILE_SELECT"); return e == nullptr || atoi(e) != 0; }();
-    if (tile_select && ntiles == 1 && ncols <= TOPK_CAND) {
+    if (ntiles == 1 && ncols <= TOPK_CAND) {
         // [QSA tie] a narrow row (only those the condition above newly admits: wider one-tile rows keep the argsort, whose
-        // order a gather such as minimax-m3's follows; 2+ tile rows with k >= 128 take the key merge below): the radix select already writes the top k by (value, lowest column), in
+        // order a gather such as minimax-m3's follows; 2+ tile rows with k >= 128 take the key merge below): the tile select already writes the top k by (value, lowest column), in
         // key order, one row of k per row, which is dst's layout; the argsort and the unmap would only reorder exact ties
         ggml_cuda_pool_alloc<float> one_val(pool, (size_t) nrows * k);
-        if (topk_tile_select_launch(src, one_val.get(), dst, ncols, nrows, 1, k, tile, stream)) {
+        if (tile_select && topk_tile_select_launch(src, one_val.get(), dst, ncols, nrows, 1, k, tile, stream)) {
             return true;
         }
+        topk_tile<TOPK_TILE, TOPK_BLOCK><<<nrows, TOPK_BLOCK, 0, stream>>>(src, one_val.get(), dst, ncols, 1, k);
+        return true;
     }
     ggml_cuda_pool_alloc<float> cand_val(pool, (size_t) nrows * ncand);
     ggml_cuda_pool_alloc<int>   cand_idx(pool, (size_t) nrows * ncand);
-    ggml_cuda_pool_alloc<int>   order   (pool, (size_t) nrows * ncand);
 
     if (tile_select && topk_tile_select_launch(src, cand_val.get(), cand_idx.get(), ncols, nrows, ntiles, k, tile, stream)) {
-        // same candidates in the same order as topk_tile; k < 128 (samplers, routing) keeps the argsort below
-        if (ntiles >= 2 && k >= 128) {
-            int n2 = 1;
-            while (n2 < ncand) { n2 *= 2; }
-            topk_merge_keys<<<nrows, TOPK_BLOCK, 0, stream>>>(cand_val.get(), cand_idx.get(), dst, ncols, ntiles, k, tile, n2);
-            return true;
-        }
+        // same candidates in the same order as topk_tile
     } else if (tile == TOPK_TILE_WIDE) {
         topk_tile<TOPK_TILE_WIDE, TOPK_BLOCK><<<nrows * ntiles, TOPK_BLOCK, 0, stream>>>(
                 src, cand_val.get(), cand_idx.get(), ncols, ntiles, k);
@@ -207,6 +202,14 @@ static bool ggml_cuda_top_k_tiled(ggml_cuda_pool & pool, const float * src, int 
         topk_tile<TOPK_TILE, TOPK_BLOCK><<<nrows * ntiles, TOPK_BLOCK, 0, stream>>>(
                 src, cand_val.get(), cand_idx.get(), ncols, ntiles, k);
     }
+    if (ntiles >= 2 && k >= 128) {
+        // k < 128 (samplers, routing) keeps the argsort below
+        int n2 = 1;
+        while (n2 < ncand) { n2 *= 2; }
+        topk_merge_keys<<<nrows, TOPK_BLOCK, 0, stream>>>(cand_val.get(), cand_idx.get(), dst, ncols, ntiles, k, tile, n2);
+        return true;
+    }
+    ggml_cuda_pool_alloc<int> order(pool, (size_t) nrows * ncand);
     argsort_f32_i32_cuda_bitonic(cand_val.get(), order.get(), ncand, nrows,
             GGML_SORT_ORDER_DESC, stream);
     topk_unmap<<<nrows, TOPK_BLOCK, 0, stream>>>(cand_idx.get(), order.get(), dst, ncand, k);
