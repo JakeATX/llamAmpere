@@ -677,6 +677,22 @@ static void test_bounded_missing_sync() {
         common_ngram_cache reread;
         assert(common_ngram_cache_load_file(path, reread, VOCAB, err, 3, 3) == COMMON_NGRAM_CACHE_LOAD_OK);
         assert(same_cache(reread, full));
+        assert(cold.empty());
+        common_ngram_cache_limits limits(hot, 3, 3);
+        std::vector<llama_token> inp = {1, 10};
+        common_ngram_cache_update(hot, 1, 1, inp, 1, false, 2, nullptr, &limits, &cold);
+        assert(limits.continuations_left == 0);
+        const llama_token evicted = reverse ? 3 : 2;
+        inp = {60, evicted};
+        std::vector<llama_token> draft = {evicted};
+        common_ngram_cache context, stat;
+        common_ngram_cache_draft(inp, draft, 1, 1, 1, context, hot, stat, &cold);
+        assert(hot.count(common_ngram(&evicted, 1)) == 0);
+        size_t pairs = 0;
+        for (const auto & entry : hot) {
+            pairs += entry.second.size();
+        }
+        assert(hot.size() == 2 && pairs == 3);
     }
     printf("  bounded missing-file sync ranks all cold entries before pruning: OK\n");
 }

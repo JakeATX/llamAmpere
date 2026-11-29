@@ -886,7 +886,7 @@ static void common_ngram_cache_remove_stale_tmp(const std::string & filename) {
 bool common_ngram_cache_sync_file(
         const std::string & filename, common_ngram_cache & ngram_cache, common_ngram_cache & ngram_cache_delta,
         size_t n_max, const common_ngram_cache_vocab_id & vocab_id, std::string & err, bool * from_disk,
-        uint64_t max_entries, uint64_t max_continuations, bool fallback_to_delta, const common_ngram_cache_cold * cold) {
+        uint64_t max_entries, uint64_t max_continuations, bool fallback_to_delta, common_ngram_cache_cold * cold) {
     GGML_ASSERT(&ngram_cache != &ngram_cache_delta);
     err.clear();
     if (from_disk) {
@@ -970,6 +970,9 @@ bool common_ngram_cache_sync_file(
     }
 
     ngram_cache = std::move(merged);
+    if (cold) {
+        cold->clear();
+    }
     ngram_cache_delta.clear();
     if (from_disk) {
         *from_disk = loaded;

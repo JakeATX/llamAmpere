@@ -188,7 +188,7 @@ void common_ngram_cache_prune(common_ngram_cache & ngram_cache, size_t n_max);
 bool common_ngram_cache_sync_file(
     const std::string & filename, common_ngram_cache & ngram_cache, common_ngram_cache & ngram_cache_delta,
     size_t n_max, const common_ngram_cache_vocab_id & vocab_id, std::string & err, bool * from_disk = nullptr,
-    uint64_t max_entries = UINT64_MAX, uint64_t max_continuations = UINT64_MAX, bool fallback_to_delta = false, const common_ngram_cache_cold * cold = nullptr);
+    uint64_t max_entries = UINT64_MAX, uint64_t max_continuations = UINT64_MAX, bool fallback_to_delta = false, common_ngram_cache_cold * cold = nullptr);
 
 // Save an ngram cache to a file (vocab identity unknown). Logs on failure.
 // ngram_cache: the ngram cache to save.
