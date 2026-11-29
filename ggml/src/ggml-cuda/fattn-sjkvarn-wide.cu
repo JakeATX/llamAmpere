@@ -938,28 +938,6 @@ static bool wide_fused_rot_separate() {
     return sep;
 }
 
-static bool wide_rowsplit_enabled() {
-    static const bool v = [] {
-        const char * e = getenv("GGML_SJKVARN_ROWSPLIT");
-        if (e == nullptr || *e == '\0') {
-            return true;
-        }
-        if (strcmp(e, "0") == 0) {
-            return false;
-        }
-        char buf[8] = {};
-        for (size_t k = 0; k < 7 && e[k] != '\0'; ++k) {
-            char c = e[k];
-            if (c >= 'A' && c <= 'Z') {
-                c = (char) (c - 'A' + 'a');
-            }
-            buf[k] = c;
-        }
-        return !(strcmp(buf, "off") == 0 || strcmp(buf, "false") == 0 || strcmp(buf, "no") == 0);
-    }();
-    return v;
-}
-
 static int wide_min_nq() {
     static const int v = []() -> int {
         const char * e = getenv("GGML_SJKVARN_WIDE_VERIFY_MIN");
@@ -1261,9 +1239,6 @@ bool ggml_cuda_flash_attn_ext_sj_kvarn_wide_verify_append_applies(const ggml_ten
     }
     if (wide_mask_is_packed(dst)) {
         const ggml_tensor * mask = dst->src[3];
-        if (dst->src[0] == nullptr || (dst->src[0]->ne[1] > 8 && !wide_rowsplit_enabled())) {
-            return false;
-        }
         const int32_t n_kv_pad = ggml_get_op_params_i32(dst, 6);
         if (mask->nb[0] != sizeof(int32_t) || (mask->nb[1] & 3) != 0 ||
                 (!plan_mode && (((uintptr_t) mask->data) & 3) != 0) ||

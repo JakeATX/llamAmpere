@@ -19858,21 +19858,6 @@ struct test_flash_attn_ext_sj_kvarn_wide_verify_append : public test_case {
         return (e == nullptr || *e == '\0') ? def_val : atoi(e) != 0;
     }
 
-    static bool rowsplit_on() {
-        const char * e = getenv("GGML_SJKVARN_ROWSPLIT");
-        if (e == nullptr || *e == '\0') {
-            return true;
-        }
-        if (strcmp(e, "0") == 0) {
-            return false;
-        }
-        std::string w(e);
-        for (char & c : w) {
-            c = (char) tolower((unsigned char) c);
-        }
-        return !(w == "off" || w == "false" || w == "no");
-    }
-
     static int wide_min_nq_env() {
         const char * e = getenv("GGML_SJKVARN_WIDE_VERIFY_MIN");
         if (e == nullptr || *e == '\0') {
@@ -19897,9 +19882,6 @@ struct test_flash_attn_ext_sj_kvarn_wide_verify_append : public test_case {
             return false;
         }
         if (n_q < wide_min_nq_env() || n_q > 16) {
-            return false;
-        }
-        if (mask_bits && n_q > 8 && !rowsplit_on()) {
             return false;
         }
         return true;

@@ -5035,9 +5035,10 @@ static bool ggml_cuda_fattn_mask_packed_native(const ggml_tensor * dst) {
         ggml_cuda_fattn_mask_f16_desc(mask, m16);
         ggml_tensor d16 = *dst;
         d16.src[3] = &m16;
-        // the 4/4 direct decode reader (also each GGML_SJKVARN_ROWSPLIT chunk and V16) still needs F16
+        // the 4/4 direct decode reader (also each GGML_SJKVARN_ROWSPLIT chunk, V16, and wide verify) still needs F16
         return dst->src[0]->ne[1] > 8 && !ggml_cuda_fattn_sj_kvarn_rowsplit(dst) &&
-            !ggml_cuda_flash_attn_ext_sj_kvarn_v16_supported(&d16);
+            !ggml_cuda_flash_attn_ext_sj_kvarn_v16_supported(&d16) &&
+            !ggml_cuda_flash_attn_ext_sj_kvarn_wide_verify_applies(&d16);
     }
     ggml_tensor m2;
     ggml_cuda_fattn_mask_f16_desc(mask, m2);
