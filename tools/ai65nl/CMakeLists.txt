@@ -1,0 +1,21 @@
+enable_language(CUDA)
+find_package(CUDAToolkit REQUIRED)
+
+set(TARGET bench-ai65nl)
+
+add_executable(${TARGET}
+    bench_ai65nl.cpp
+    bwref_flush.cu
+)
+
+target_link_libraries(${TARGET} PRIVATE ggml ggml-cuda CUDA::cudart Threads::Threads)
+target_include_directories(${TARGET} PRIVATE
+    ${CMAKE_SOURCE_DIR}/ggml/include
+    ${CMAKE_SOURCE_DIR}/ggml/src
+    ${CMAKE_SOURCE_DIR}/ggml/src/ggml-cuda
+)
+target_compile_features(${TARGET} PRIVATE cxx_std_17)
+set_target_properties(${TARGET} PROPERTIES
+    CUDA_STANDARD 17
+    CUDA_STANDARD_REQUIRED ON
+)

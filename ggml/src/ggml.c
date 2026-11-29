@@ -10,6 +10,8 @@
 
 // FIXME: required here for quantization functions
 #include "ggml-quants.h"
+#include "ggml-aif25v3.h"
+#include "ggml-ai65nl.h"
 
 #ifdef GGML_USE_CPU_HBM
 #include <hbwmalloc.h>
@@ -965,10 +967,34 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .to_float                 = NULL, // whole 16-row blocks
         .from_float_ref           = NULL,
     },
+    [GGML_TYPE_AIF25_V3] = {
+        .type_name                = "aif25_v3",
+        .blck_size                = 256,
+        .type_size                = 82,   // 16 x 256 slab = 1,312 B (2.5625 bpw)
+        .is_quantized             = true,
+        .to_float                 = NULL, // 16-row slabs; use ggml_aif25_v3_dequantize_slab
+        .from_float_ref           = NULL,
+    },
+    [GGML_TYPE_AIF25_V3_128] = {
+        .type_name                = "aif25_v3_128",
+        .blck_size                = 128,
+        .type_size                = 42,   // 16 x 128 slab = 672 B (2.6250 bpw)
+        .is_quantized             = true,
+        .to_float                 = NULL, // 16-row slabs; use ggml_aif25_v3_dequantize_slab
+        .from_float_ref           = NULL,
+    },
     [GGML_TYPE_AIT4_U] = {
         .type_name                = "ait4_u",
         .blck_size                = 128,
         .type_size                = 66,
+        .is_quantized             = true,
+        .to_float                 = NULL, // 16-row units, not row-addressable
+        .from_float_ref           = NULL,
+    },
+    [GGML_TYPE_AI65NL] = {
+        .type_name                = "ai65nl",
+        .blck_size                = 128,
+        .type_size                = 106, // per row and 128 K (1696 B per 16-row slab, 6.625 bpw)
         .is_quantized             = true,
         .to_float                 = NULL, // 16-row units, not row-addressable
         .from_float_ref           = NULL,
@@ -1410,6 +1436,8 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "LSA_COMP_MERGE",
     "LSA_UNIT_LSE",
     "LSA_PREFETCH",
+    "DEPTH_MIX",
+    "LOOP_GATE",
 
     "UNARY",
 
@@ -1425,9 +1453,11 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "OPT_STEP_SGD",
 
     "GLU",
+
+    "MOE_OG_SLOTS",
 };
 
-static_assert(GGML_OP_COUNT == 107, "GGML_OP_COUNT != 107");
+static_assert(GGML_OP_COUNT == 110, "GGML_OP_COUNT != 110");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1531,6 +1561,8 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "lsa_comp_merge(o, lse, q, kmean, vmean, nd)",
     "lsa_unit_lse(k, q, mask)",
     "lsa_prefetch(desc, body, units)",
+    "depth_mix(stack, cur, query)",
+    "loop_gate(x, m, down, gain, forget)",
 
     "unary(x)",
 
@@ -1546,9 +1578,11 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sgd(x)",
 
     "glu(x)",
+
+    "moe_og_slots(ids, map, ctrl)",
 };
 
-static_assert(GGML_OP_COUNT == 107, "GGML_OP_COUNT != 107");
+static_assert(GGML_OP_COUNT == 110, "GGML_OP_COUNT != 110");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -1902,6 +1936,7 @@ enum ggml_type ggml_ftype_to_ggml_type(enum ggml_ftype ftype) {
         case GGML_FTYPE_MOSTLY_MXFP4:         wtype = GGML_TYPE_MXFP4; break;
         case GGML_FTYPE_MOSTLY_NVFP4:         wtype = GGML_TYPE_NVFP4; break;
         case GGML_FTYPE_MOSTLY_F8_E4M3:       wtype = GGML_TYPE_F8_E4M3; break;
+        case GGML_FTYPE_MOSTLY_AIF25_V3:      wtype = GGML_TYPE_AIF25_V3; break;
         case GGML_FTYPE_MOSTLY_Q2_K:          wtype = GGML_TYPE_Q2_K;  break;
         case GGML_FTYPE_MOSTLY_Q3_K:          wtype = GGML_TYPE_Q3_K;  break;
         case GGML_FTYPE_MOSTLY_Q4_K:          wtype = GGML_TYPE_Q4_K;  break;
@@ -6010,6 +6045,68 @@ struct ggml_tensor * ggml_lsa_block_select_cells_gated_ext(
     return result;
 }
 
+// ggml_depth_mix
+
+struct ggml_tensor * ggml_depth_mix(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * stack,
+        struct ggml_tensor  * cur,
+        struct ggml_tensor  * query,
+        float                 eps,
+        float                 scale) {
+    GGML_ASSERT(cur->type == GGML_TYPE_F32 && query->type == GGML_TYPE_F32);
+    GGML_ASSERT(cur->nb[0] == sizeof(float) && query->nb[0] == sizeof(float));
+    GGML_ASSERT(query->ne[0] == cur->ne[0] && query->ne[2] == 1 && query->ne[3] == 1 && cur->ne[2] == 1 && cur->ne[3] == 1);
+    if (stack) {
+        GGML_ASSERT(stack->type == GGML_TYPE_F32 && stack->nb[0] == sizeof(float) && stack->ne[3] == 1);
+        GGML_ASSERT(stack->ne[0] == cur->ne[0] && stack->ne[2] == cur->ne[1]);
+    }
+
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, cur->ne[0], query->ne[1], cur->ne[1]);
+
+    float params[2] = { eps, scale };
+    ggml_set_op_params(result, params, sizeof(params));
+
+    result->op     = GGML_OP_DEPTH_MIX;
+    result->src[0] = cur;
+    result->src[1] = query;
+    result->src[2] = stack;
+
+    return result;
+}
+
+// ggml_loop_gate
+
+struct ggml_tensor * ggml_loop_gate(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * m,
+        struct ggml_tensor  * down,
+        struct ggml_tensor  * gain,
+        struct ggml_tensor  * forget,
+        float                 eps) {
+    const int64_t n = x->ne[0];
+    const int64_t R = down->ne[1];
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && m->type == GGML_TYPE_F32 && x->nb[0] == sizeof(float) && m->nb[0] == sizeof(float));
+    GGML_ASSERT(ggml_are_same_shape(x, m) && x->ne[2] == 1 && x->ne[3] == 1);
+    GGML_ASSERT(down->ne[0] == 2*n && gain->ne[0] == R && gain->ne[1] == n && ggml_are_same_shape(gain, forget));
+    GGML_ASSERT(ggml_is_contiguous(down) && ggml_is_contiguous(gain) && ggml_is_contiguous(forget));
+    GGML_ASSERT(gain->type == forget->type);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, x->ne[1]);
+
+    ggml_set_op_params_f32(result, 0, eps);
+
+    result->op     = GGML_OP_LOOP_GATE;
+    result->src[0] = x;
+    result->src[1] = m;
+    result->src[2] = down;
+    result->src[3] = gain;
+    result->src[4] = forget;
+
+    return result;
+}
+
 // ggml_lsa_unit_lse
 
 struct ggml_tensor * ggml_lsa_unit_lse(
@@ -6039,6 +6136,38 @@ struct ggml_tensor * ggml_lsa_unit_lse(
     result->src[0] = k;
     result->src[1] = q;
     result->src[2] = mask;
+
+    return result;
+}
+
+// ggml_moe_og_slots (fork ONEGRAPH)
+
+struct ggml_tensor * ggml_moe_og_slots(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * ids,
+        struct ggml_tensor  * map,
+        struct ggml_tensor  * ctrl,
+        void                * ring,
+        int                   row,
+        int                   layer,
+        int                   n_slots,
+        int                   n_used,
+        int                   timeout_ms) {
+    GGML_ASSERT(ids->type == GGML_TYPE_I32 && ggml_is_contiguous(ids) && ggml_nelements(ids) <= 64);
+    GGML_ASSERT(map->type == GGML_TYPE_I32 && ggml_is_contiguous(map) && row >= 0 && row < map->ne[1]);
+    GGML_ASSERT(ggml_nbytes(ctrl) >= 64 && ring != NULL && n_slots > 0 && n_used > 0);
+
+    struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, ggml_nelements(ids));
+
+    int32_t params[8] = { row, layer, n_slots, n_used, timeout_ms, 0, 0, 0 };
+    const int64_t ring_i = (int64_t) (intptr_t) ring;
+    memcpy(params + 6, &ring_i, sizeof(ring_i));
+    ggml_set_op_params(result, params, sizeof(params));
+
+    result->op     = GGML_OP_MOE_OG_SLOTS;
+    result->src[0] = ids;
+    result->src[1] = map;
+    result->src[2] = ctrl;
 
     return result;
 }
@@ -6414,6 +6543,19 @@ void ggml_flash_attn_ext_set_lsa_spec_recall(struct ggml_tensor * a, struct ggml
 
 struct ggml_tensor * ggml_flash_attn_ext_get_lsa_spec_recall(const struct ggml_tensor * a) {
     return a->op == GGML_OP_FLASH_ATTN_EXT && ggml_get_op_params_i32(a, 14) == 1 ? a->src[8] : NULL;
+}
+
+// op_params[12]: free on FA nodes (11 = LSA VK bias, 13 = INK SJ D128, 14/15 = INKREL / INKSJ markers and LSA recall)
+#define GGML_FA_ROW_GROUPS_PARAM 12
+
+void ggml_flash_attn_ext_set_row_groups(struct ggml_tensor * a, uint32_t groups) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT(groups == 0 || ((groups & 1u) && a->src[0]->ne[1] <= 32));
+    ggml_set_op_params_i32(a, GGML_FA_ROW_GROUPS_PARAM, (int32_t) groups);
+}
+
+uint32_t ggml_flash_attn_ext_get_row_groups(const struct ggml_tensor * a) {
+    return a->op == GGML_OP_FLASH_ATTN_EXT ? (uint32_t) ggml_get_op_params_i32(a, GGML_FA_ROW_GROUPS_PARAM) : 0u;
 }
 
 #define GGML_SJKVARN_ROT_PARAM 8
@@ -9253,6 +9395,20 @@ size_t ggml_quantize_chunk(
         case GGML_TYPE_TQ5_0:   result = quantize_tq5_0  (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_TQ3_1S:  result = quantize_tq3_1s(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_TQ4_1S:  result = quantize_tq4_1s(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
+        case GGML_TYPE_AIF25_V3:     result = quantize_aif25_v3    (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
+        case GGML_TYPE_AIF25_V3_128: result = quantize_aif25_v3_128(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
+        case GGML_TYPE_AI65NL:
+            {
+                GGML_ASSERT(nrows % AI65NL_SLAB_ROWS == 0 && n_per_row % AI65NL_SPAN == 0);
+                const size_t slab_bytes = ai65nl_slab_bytes(n_per_row);
+                const float * src_p = src + start;
+                char * dst_p = (char *) dst + start_row * row_size;
+                for (int64_t r = 0; r < nrows; r += AI65NL_SLAB_ROWS) {
+                    const bool ok = ai65nl_quantize_slab(src_p + r * n_per_row, n_per_row, dst_p + (size_t) (r / AI65NL_SLAB_ROWS) * slab_bytes);
+                    GGML_ASSERT(ok);
+                }
+                result = (size_t) nrows * row_size;
+            } break;
         case GGML_TYPE_F16:
             {
                 size_t elemsize = sizeof(ggml_fp16_t);

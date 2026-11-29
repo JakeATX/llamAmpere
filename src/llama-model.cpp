@@ -1,4 +1,5 @@
 #include "llama-model.h"
+#include "llama-ink-headloan.h"
 #include "llama-ple-cache.h"
 
 #include "llama-arch.h"
@@ -8,6 +9,7 @@
 #include "llama-mmap.h"
 #include "llama-cparams.h"
 #include "llama-model-loader.h"
+#include "llama-moe-nvme.h"
 
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
@@ -330,6 +332,10 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
             return new llama_model_openai_moe(params);
         case LLM_ARCH_FALCON_H1:
             return new llama_model_falcon_h1(params);
+        case LLM_ARCH_INKLING2:
+            return new llama_model_inkling2(params);
+        case LLM_ARCH_INKLING2_LOOP:
+            return new llama_model_inkling2_loop(params);
         case LLM_ARCH_LFM2:
             return new llama_model_lfm2(params);
         case LLM_ARCH_LFM2MOE:
@@ -829,6 +835,65 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         return {{tensor->ne[axis], 1}};
     };
 
+    // AI+ weights (ggml.h) put extra constraints on a tensor-split slice, in elements along the split axis:
+    //   - AITk tiles (32 x 512 chunks): K slices in whole 1024-K row-scale blocks (the kernels need K % 1024 == 0); M slices
+    //     in whole 1024-row groups, because every 32 row tiles carry one full copy of the column scales and the kernels
+    //     read them from rows 0..1023 of the slice (M >= 1024).
+    //   - unit / U2 / AIF types (16-row units): M slices in whole 16-row units; K slices in whole blocks and whole rotation
+    //     blocks (H256 when K % 256 == 0, so a slice must keep K % 256 == 0; an H128 tensor cannot be K-split safely).
+    // The constraint must hold for every tensor of a split group (FFN, linear attention, attention), so it is folded into
+    // the group granularity below. LLAMA_SM_TENSOR_AI_GRAN=0 turns this off (old behaviour, aborts in the AIT kernels).
+    static const bool ai_gran_on = [] { const char * e = getenv("LLAMA_SM_TENSOR_AI_GRAN"); return !(e && e[0] == '0'); }();
+    auto ai_split_req = [&](const ggml_tensor * t, int axis) -> int64_t {
+        if (!ai_gran_on || t == nullptr) {
+            return 1;
+        }
+        const ggml_type type = t->type;
+        if (ggml_ait_rate(type) != 0) {
+            return 1024;
+        }
+        if (type == GGML_TYPE_AIF25_V3 || type == GGML_TYPE_AIF25_V3_128) {
+            return axis == 1 ? 16 : (type == GGML_TYPE_AIF25_V3 ? 256 : 128);
+        }
+        if (ggml_ai4_rate(type) != 0 || type == GGML_TYPE_AIF25_U || type == GGML_TYPE_AIF25_U2 || type == GGML_TYPE_AIF175_U2 ||
+                type == GGML_TYPE_AIF25_U2_512 || type == GGML_TYPE_AI65NL) {
+            if (axis == 1) {
+                return 16;
+            }
+            if (t->ne[0] % 256 != 0) {
+                return t->ne[0]; // H128 rotation: a slice with K % 256 == 0 would switch to H256, keep it whole
+            }
+            return std::lcm<int64_t>(256, ggml_blck_size(type));
+        }
+        return 1;
+    };
+    auto ai_layer_req = [&](uint32_t il, std::initializer_list<std::pair<const char *, int>> names) -> int64_t {
+        int64_t req = 1;
+        for (const auto & [name, axis] : names) {
+            req = std::lcm(req, ai_split_req(ud->model->get_tensor(("blk." + std::to_string(il) + "." + name).c_str()), axis));
+        }
+        return req;
+    };
+    // standard attention: the smallest number of KV heads per split unit that meets the AI+ constraints of every
+    // attention tensor of the layer (the Q rows are counted without a Q gate, which is stricter)
+    auto ai_attn_heads = [&](uint32_t il) -> int64_t {
+        if (!ai_gran_on || hparams.is_recr(il) || hparams.n_head_kv(il) == 0) {
+            return 1;
+        }
+        const int64_t hd_k = hparams.n_embd_head_k(il), hd_v = hparams.n_embd_head_v(il), n_gqa = hparams.n_gqa(il);
+        const std::pair<const char *, int64_t> rows[] = {   // tensor, elements per KV head along its split axis
+            {"attn_q.weight", n_gqa*hd_k}, {"attn_k.weight", hd_k}, {"attn_v.weight", hd_v}, {"attn_qkv.weight", hd_k},
+            {"attn_output.weight", n_gqa*hd_v},
+        };
+        int64_t h = 1;
+        for (const auto & [name, per_head] : rows) {
+            const ggml_tensor * t = ud->model->get_tensor(("blk." + std::to_string(il) + "." + name).c_str());
+            const int64_t req = ai_split_req(t, std::string(name) == "attn_output.weight" ? 0 : 1);
+            h = std::lcm(h, req / std::gcd(req, per_head));
+        }
+        return h;
+    };
+
     auto get_split_granularity = [&](int64_t blck_size, uint32_t il, const std::vector<std::pair<int64_t, uint32_t>> & segments) -> std::vector<int64_t> {
         // for better performance it may make sense to round up blck_size to a higher power of 2 so that more efficient kernels can be used
         if (is_glm5_next && hparams.is_recr(il)) {
@@ -866,7 +931,8 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         } else if (hparams.is_recr(il)) {
             // linear attention
             const int64_t head_dim        = hparams.ssm_d_state;
-            const int64_t blck_size_perf  = std::lcm(blck_size, 128);
+            const int64_t blck_size_perf  = std::lcm(std::lcm(blck_size, int64_t(128)), ai_layer_req(il,
+                {{"attn_qkv.weight", 1}, {"attn_gate.weight", 1}, {"attn_qkv_gate.weight", 1}, {"ssm_out.weight", 0}}));
             const int64_t granularity_qkv = std::lcm(blck_size_perf, head_dim);
             if (std::regex_match(tensor_name, pattern_qkv_weight) || std::regex_match(tensor_name, pattern_attn_gate_weight) ||
                     std::regex_match(tensor_name, pattern_ssm_conv1d) || std::regex_match(tensor_name, pattern_ssm_out_weight) ||
@@ -897,8 +963,15 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             while (blck_size_perf < 128 && blck_size_perf*ud->n_devices < n_embd_q) {
                 blck_size_perf *= 2;
             }
+            const int64_t ai_h = ai_attn_heads(il);
+            if (ai_h > 1) {
+                blck_size_perf = std::lcm(blck_size_perf, ai_h*int64_t(n_embd_q));
+            }
 
             const int64_t granularity_q    = std::lcm(n_embd_q, blck_size_perf);
+            // gated Q (Q and gate interleaved per head): twice the Q unit, so the gated Q keeps the same KV-head groups as
+            // K/V. With an AI+ head unit the old lcm(2*n_embd_q, blck_size_perf) can be half the K/V groups (h even).
+            const int64_t granularity_qg   = ai_h > 1 ? 2*granularity_q : std::lcm(2*int64_t(n_embd_q), blck_size_perf);
             const int64_t granularity_head = granularity_q / hparams.n_embd_head_k(il); // for tensors with one value per head
             if (std::regex_match(tensor_name, pattern_attn_gate_bias)) {
                 GGML_ASSERT(segments.size() == 1);
@@ -936,7 +1009,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                 // TODO: deduplicate condition [TAG_SPLIT_QGATE_QWEN]
                 if (ud->model->arch == LLM_ARCH_QWEN3NEXT || ud->model->arch == LLM_ARCH_QWEN35 || ud->model->arch == LLM_ARCH_QWEN35MOE || ud->model->arch == LLM_ARCH_CLEF || ud->model->arch == LLM_ARCH_CLOVER_MOE ||
                         ud->model->arch == LLM_ARCH_QWEN4EXP) {
-                    return {std::lcm(2*n_embd_q, blck_size_perf)};
+                    return {granularity_qg};
                 }
                 return {granularity_q};
             }
@@ -970,7 +1043,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                 // TODO: deduplicate condition [TAG_SPLIT_QGATE_QWEN]
                 if (ud->model->arch == LLM_ARCH_QWEN3NEXT || ud->model->arch == LLM_ARCH_QWEN35 || ud->model->arch == LLM_ARCH_QWEN35MOE || ud->model->arch == LLM_ARCH_CLEF || ud->model->arch == LLM_ARCH_CLOVER_MOE ||
                         ud->model->arch == LLM_ARCH_QWEN4EXP) {
-                    return {std::lcm(2*n_embd_q, blck_size_perf), granularity_kv};
+                    return {granularity_qg, granularity_kv};
                 }
                 if (segments.size() == 3) {
                     // uneven K/V head sizes: per-segment granularity, V aligned to whole V heads
@@ -989,7 +1062,10 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                 std::regex_match(tensor_name, pattern_ffn_up_shexp_weight) ||
                 std::regex_match(tensor_name, pattern_ffn_gate_shexp_weight) ||
                 std::regex_match(tensor_name, pattern_ffn_down_shexp_weight)) {
-            const int64_t blck_size_perf = std::lcm(blck_size, 128);
+            const int64_t blck_size_perf = std::lcm(std::lcm(blck_size, int64_t(128)), ai_layer_req(il,
+                {{"ffn_gate.weight", 1}, {"ffn_up.weight", 1}, {"ffn_gate_up.weight", 1}, {"ffn_down.weight", 0},
+                 {"ffn_gate_exps.weight", 1}, {"ffn_up_exps.weight", 1}, {"ffn_gate_up_exps.weight", 1}, {"ffn_down_exps.weight", 0},
+                 {"ffn_gate_shexp.weight", 1}, {"ffn_up_shexp.weight", 1}, {"ffn_down_shexp.weight", 0}}));
             GGML_ASSERT(segments.size() == 1);
             return {blck_size_perf};
         }
@@ -1038,6 +1114,20 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         tc.axis = GGML_BACKEND_SPLIT_AXIS_MIRRORED;
     }
 
+    // AI+ attention weights whose constraints leave fewer split units than devices (e.g. an AITk attn_k with 4 KV heads
+    // x 256 = 1024 rows: a slice needs 1024 rows, so 4 heads per unit) run the attention of that layer replicated
+    if (is_attention_tensor && !hparams.is_recr(tc.il) && hparams.n_head_kv(tc.il) > 0 &&
+            (int64_t(hparams.n_head_kv(tc.il)) < ai_attn_heads(tc.il) * int64_t(ud->n_devices) ||
+             int64_t(hparams.n_head_kv(tc.il)) % ai_attn_heads(tc.il) != 0)) {
+        tc.axis = GGML_BACKEND_SPLIT_AXIS_MIRRORED;
+    }
+
+    // SJ-KVaRN seals whole KV heads into a mirrored body and its attention kernels index records from head 0,
+    // so the attention subgraph runs replicated on every device; the FFN stays tensor-split
+    if (ud->sj_kvarn && is_attention_tensor && !hparams.is_recr(tc.il)) {
+        tc.axis = GGML_BACKEND_SPLIT_AXIS_MIRRORED;
+    }
+
     if (exl3_side != EXL3_SIDE_NONE) {
         const bool follows = exl3_side == EXL3_SIDE_SUH ? tc.axis == GGML_BACKEND_SPLIT_AXIS_0 : tc.axis == GGML_BACKEND_SPLIT_AXIS_1;
         tc.axis = follows ? GGML_BACKEND_SPLIT_AXIS_0 : GGML_BACKEND_SPLIT_AXIS_MIRRORED;
@@ -1066,12 +1156,24 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                 g = std::lcm(g, g_exl3);
             }
         }
+        // the tensor's own AI+ constraint; a no-op for the grouped tensors above, needed for the ungrouped ones (output)
+        if (const int64_t g_ai = ai_split_req(self_ref, split_state.axis); g_ai > 1) {
+            for (int64_t & g : granularity) {
+                g = std::lcm(g, g_ai);
+            }
+        }
+        const int64_t g_self_ai = ai_split_req(self_ref, split_state.axis);
         for (size_t is = 0; is < segments.size(); is++) {
             const int64_t  ne_s = segments[is].first;
             const uint32_t nr_s = segments[is].second;
             const int64_t  g_s  = granularity[is];
 
             GGML_ASSERT(g_s > 0);
+            if (g_self_ai > 1 && ne_s % g_s != 0) {
+                // a partial last unit would start the next segment's slices off an AI+ unit boundary
+                GGML_ABORT("cannot tensor-split %s: segment %zu (%lld) is not a multiple of its AI+ split unit %lld",
+                        tensor_name.c_str(), is, (long long) ne_s, (long long) g_s);
+            }
             const int64_t n_units = (ne_s + g_s - 1) / g_s;
             if (n_units < (int64_t) ud->n_devices) {
                 if (n_units == 1) {
@@ -1578,6 +1680,7 @@ llama_model::llama_model(const llama_model_params & params) : params(params), pi
 }
 
 llama_model::~llama_model() {
+    llama_moe_nvme_global_release(this); // fork (NVMETIER): no-op unless LLAMA_MOE_NVME_TIER=1
     for (const void * data : moe_bank_registered) {
         ggml_moe_bank_unregister(data);
     }
@@ -1824,6 +1927,27 @@ void llama_model_base::load_vocab(llama_model_loader & ml) {
     vocab.load(ml, kv);
 }
 
+ggml_tensor * llama_model::create_derived_tensor(ggml_backend_buffer_type_t buft, ggml_type type, int64_t ne0, int64_t ne1, const char * name) {
+    ggml_init_params ip = { /*.mem_size =*/ ggml_tensor_overhead(), /*.mem_buffer =*/ NULL, /*.no_alloc =*/ true };
+    ggml_context_ptr ctx { ggml_init(ip) };
+    if (!ctx) {
+        throw std::runtime_error("failed to create a derived tensor context");
+    }
+    ggml_tensor * t = ggml_new_tensor_2d(ctx.get(), type, ne0, ne1);
+    ggml_set_name(t, name);
+    ggml_backend_buffer_ptr buf { ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft) };
+    if (!buf) {
+        throw std::runtime_error(format("unable to allocate the %s buffer for %s", ggml_backend_buft_name(buft), name));
+    }
+    ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    std::vector<ggml_backend_buffer_ptr> bufs;
+    bufs.emplace_back(std::move(buf));
+    pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::move(bufs));
+    return t;
+}
+
+static void llama_head2_prepare(ggml_tensor * output, const ggml_tensor * tok_embd, float softcap, int64_t n_vocab);
+
 bool llama_model_base::load_tensors(llama_model_loader & ml) {
     const auto & split_mode   = params.split_mode;
     const bool use_mlock      = params.load_mode == LLAMA_LOAD_MODE_MLOCK || params.load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK;
@@ -2034,6 +2158,12 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             }
             if (!layer.ffn_up_exps_s && layer.ffn_up_exps) {
                 layer.ffn_up_exps_s = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS, "scale", i), {n_expert}, TENSOR_NOT_REQUIRED);
+                if (layer.ffn_up_exps_s && layer.ffn_gate_up_exps) {
+                    throw std::runtime_error(format("ffn_up_exps.scale and ffn_gate_up_exps.weight both exist for layer %d", i));
+                }
+            }
+            if (!layer.ffn_up_exps_s && layer.ffn_gate_up_exps) {
+                layer.ffn_up_exps_s = create_tensor(tn(LLM_TENSOR_FFN_GATE_UP_EXPS, "scale", i), {n_expert}, TENSOR_NOT_REQUIRED);
             }
 
             // recurrent / linear-attention weight scales (per-tensor, shape {1})
@@ -2135,6 +2265,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             }
         }
     }
+    load_arch_tensors_post(ml);
     // fork: EXL3 W[K,N,E] carries F16/F32 side tensors .suh[K,E] and .svh[N,E].
     // The file also carries the shared 128x128 Hadamard exl3_had128.weight. See build_lora_mm.
     {
@@ -2381,6 +2512,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             return false;
         }
     }
+    load_arch_data_post();
+    if (llama_moe_nvme_enabled()) {
+        llama_moe_nvme_setup(*this, ml); // fork (NVMETIER)
+    }
 
     if (const char * profile = getenv("LLAMA_PLE_PROFILE"); profile && *profile && per_layer_tok_embd) {
         if (arch != LLM_ARCH_QWEN4EXP || !can_prefetch.count(per_layer_tok_embd)) {
@@ -2425,7 +2560,58 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     register_moe_bank();
 
+    llama_head2_prepare(output, tok_embd, hparams.f_final_logit_softcapping, (int64_t) vocab.n_tokens());
+
     return true;
+}
+
+// [HEAD2] LLAMA_HEAD2=1|2 (default off): relayout a Q8_0 output head into bit planes for the exact two-stage head of
+// the CUDA backend (ggml-cuda/head2.cu). 1 = planes in VRAM; 2 = low planes in pinned host memory (load the head with
+// -ot output.weight=CPU to free their VRAM). LLAMA_HEAD2_TOPK (default 64): the logits that can reach each column's
+// top K are exact and the rest are -inf, which is exact for samplers that keep at most K tokens after logit-lowering
+// steps (top_k <= K - penalty_last_n with penalties on). LLAMA_HEAD2_TOPK=0: mass mode, rows whose softmax share after
+// the softcap can reach V e^-LLAMA_HEAD2_DELTA are exact, the rest get their upper bound (exact for any sampler at
+// temperature <= 1). Grammar and positive logit biases are not covered: leave the flag unset for them.
+static void llama_head2_prepare(ggml_tensor * output, const ggml_tensor * tok_embd, float softcap, int64_t n_vocab) {
+    const char * env = getenv("LLAMA_HEAD2");
+    const int mode = env ? atoi(env) : 0;
+    if (mode == 0) {
+        return;
+    }
+    const char * why = nullptr;
+    if (mode != 1 && mode != 2) {
+        why = "LLAMA_HEAD2 is not 0, 1 or 2";
+    } else if (output == nullptr || output == tok_embd) {
+        why = "no separate output head";
+    } else if (output->type != GGML_TYPE_Q8_0) {
+        why = "the head is not Q8_0 (the Q6_K variant is not built yet)";
+    } else if (getenv("LLAMA_D1_HEAD") && *getenv("LLAMA_D1_HEAD")) {
+        why = "LLAMA_D1_HEAD reads the head";
+    }
+    using prepare_fn = bool (*)(ggml_tensor *, int, int, int, float, float);
+    prepare_fn fn = nullptr;
+    if (why == nullptr) {
+        ggml_backend_reg_t reg = ggml_backend_reg_by_name("CUDA");
+        fn = reg ? (prepare_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_head2_prepare") : nullptr;
+        if (fn == nullptr) {
+            why = "no CUDA backend";
+        }
+    }
+    if (why != nullptr) {
+        LLAMA_LOG_WARN("%s: LLAMA_HEAD2=%s ignored: %s\n", __func__, env, why);
+        return;
+    }
+    const auto env_f = [](const char * name, double def) {
+        const char * v = getenv(name);
+        return v && *v ? atof(v) : def;
+    };
+    const int   top_k  = (int) env_f("LLAMA_HEAD2_TOPK", 64);
+    const float delta  = (float) env_f("LLAMA_HEAD2_DELTA", std::log((double) std::max<int64_t>(n_vocab, 2)) + 53.0*std::log(2.0) + 1.0);
+    const float cap    = (float) env_f("LLAMA_HEAD2_SOFTCAP", softcap > 0.0f ? softcap : 0.0f);
+    const int   device = (int) env_f("LLAMA_HEAD2_DEVICE", 0);
+    if (!fn(output, mode, device, top_k < 0 ? 0 : top_k, delta, cap)) {
+        LLAMA_LOG_WARN("%s: LLAMA_HEAD2=%d: the CUDA backend refused %s; head2 off\n", __func__, mode, output->name);
+    }
 }
 
 // read and check the prism.hadamard metadata, and record the folded weights (load_tensors_hadamard makes the tensors)
@@ -3026,9 +3212,23 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
             if (const char * pin = std::getenv("LLAMA_MTP_PIN_BORROWED_HOST"); pin && std::atoi(pin) != 0) {
                 params.tensor_borrow_from->pin_borrowed_host_tensor(donor);
             }
+            if (tn.tensor == LLM_TENSOR_OUTPUT) {
+                params.tensor_borrow_from->output_borrowed = true; // [HEADLOAN] a borrowed head is never lent
+            }
             tensors_by_name.emplace_back(donor->name, donor);
             return donor;
         }
+    }
+    // [HEADLOAN] (#247) LLAMA_INK_HEAD_LOAN=1: the head goes to host memory (no CPU repack); the context uploads
+    // it into a VRAM buffer of its own and lends that buffer to streamed prompts (llama-ink-headloan.h)
+    if (tn.tensor == LLM_TENSOR_OUTPUT && tn.bid == -1 && llama_ink_headloan_wanted(arch) && pimpl->dev_output.dev &&
+            ggml_backend_dev_type(pimpl->dev_output.dev) == GGML_BACKEND_DEVICE_TYPE_GPU && n_devices() == 1 &&
+            split_mode() != LLAMA_SPLIT_MODE_TENSOR && ggml_backend_dev_host_buffer_type(pimpl->dev_output.dev)) {
+        // the CPU runs a matmul from a host buffer (the GPU device rejects a weight in it); with mmap the loader keeps
+        // the head in a plain CPU buffer instead of the pinned one
+        const buft_list_t host_list = { { ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), ggml_backend_dev_host_buffer_type(pimpl->dev_output.dev) } };
+        output_host_loan = true;
+        return ml.create_tensor(hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, &host_list, nullptr, tn, ne, flags);
     }
     const buft_list_t * buft_list_layer = nullptr;
     if (tn.bid != -1) {
@@ -3898,7 +4098,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                         filter_idx = [&](uint32_t il) {
                             return il < hparams.n_layer() && !hparams.is_recr(il) && hparams.is_indexer_full(il);
                         };
-                    } else if (arch == LLM_ARCH_FALCON_H1) {
+                    } else if (arch == LLM_ARCH_FALCON_H1 || arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) {
                         filter_attn = [&](uint32_t) { return true; };
                         filter_recr = [&](uint32_t) { return true; };
                     } else if (arch == LLM_ARCH_NEMOTRON_H || arch == LLM_ARCH_NEMOTRON_H_MOE) {
@@ -3957,7 +4157,9 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* filter_recr       */ std::move(filter_recr),
                             /* kv_stream_stage_bytes */ params.kv_stream_stage_bytes,
                             /* kv_stream_phase_arena */ params.kv_stream_phase_arena,
-                            /* kv_stream_maximum_pool_bytes */ params.kv_stream_maximum_pool_bytes);
+                            /* kv_stream_maximum_pool_bytes */ params.kv_stream_maximum_pool_bytes,
+                            /* sj_kvarn (INKKV)  */ (arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) ?
+                                                    params.sj_kvarn : llama_sj_kvarn_config());
                     } else if (needs_mem_idx) {
                         // sparse attention over a per-token indexer cache, in its own memory type
                         res = new llama_memory_hybrid_idx(
@@ -4085,7 +4287,15 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                                     share,
                                     params.kv_stream_stage_bytes,
                                     params.kv_stream_phase_arena,
-                                    params.kv_stream_maximum_pool_bytes);
+                                    params.kv_stream_maximum_pool_bytes,
+                                    // fork (INKKV): the Inkling DSpark drafter keeps its full-attention layer on the
+                                    // trunk's SJ-KVaRN 4/4 (pair-packed heads, common_base_params_to_speculative)
+                                    (arch == LLM_ARCH_DFLASH && hparams.dspark_markov_rank > 0) ?
+                                            params.sj_kvarn : llama_sj_kvarn_config(),
+                                    // fork (DSPARKWIN): --spec-dspark-window makes the Inkling DSpark drafter's
+                                    // full-attention layer a ring (common_speculative_dspark_cparams); 0 = full context
+                                    (arch == LLM_ARCH_DFLASH && hparams.dspark_markov_rank > 0) ? cparams.draft_attn_window : 0,
+                                    (arch == LLM_ARCH_DFLASH && hparams.dspark_markov_rank > 0) ? cparams.draft_attn_sink : 0);
                         }
                     } else {
                         GGML_ASSERT(!hparams.is_swa_any());
@@ -4208,6 +4418,7 @@ llama_model_params llama_model_default_params() {
         /*.no_alloc                    =*/ false,
         /*.load_mtp                    =*/ false,
         /*.fit_ram                     =*/ false,
+        /*.sj_kvarn                    =*/ false,
     };
 
     return result;
@@ -4316,6 +4527,8 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_KIMI_K31:
         case LLM_ARCH_GLM5_NEXT:
         case LLM_ARCH_STARCODER:
+        case LLM_ARCH_INKLING2:
+        case LLM_ARCH_INKLING2_LOOP:
             return LLAMA_ROPE_TYPE_NONE;
 
         // use what we call a normal RoPE, operating on pairs of consecutive head values

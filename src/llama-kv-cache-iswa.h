@@ -1,6 +1,7 @@
 #pragma once
 
 #include "llama-kv-cache.h"
+#include "llama-batch.h"
 
 #include <vector>
 
@@ -10,6 +11,9 @@
 
 // utilizes two instances of llama_kv_cache
 //   the first instance is for the non-SWA layers of the model and the second instance is for the SWA layers
+
+// INKKV multi-sequence far/near split switch (LLAMA_INKKV_MULTI_SPLIT, defined in llama-graph.cpp)
+bool llama_inkkv_multi_split_on();
 
 class llama_kv_cache_iswa : public llama_memory_i {
 public:
@@ -31,7 +35,10 @@ public:
         const  layer_share_cb & share,
                           size_t kv_stream_stage_bytes = 0,
                           void * kv_stream_phase_arena = nullptr,
-                          size_t kv_stream_maximum_pool_bytes = 0);
+                          size_t kv_stream_maximum_pool_bytes = 0,
+                   llama_sj_kvarn_config sj_kvarn = llama_sj_kvarn_config(), // fork (INKKV): see below
+                          uint32_t base_window = 0,  // fork (DSPARKWIN): see below
+                          uint32_t base_sink   = 0);
 
     llama_kv_cache_iswa(
             const llama_model & model,
@@ -52,7 +59,13 @@ public:
         const  layer_share_cb & share,
                           size_t kv_stream_stage_bytes = 0,
                           void * kv_stream_phase_arena = nullptr,
-                          size_t kv_stream_maximum_pool_bytes = 0);
+                          size_t kv_stream_maximum_pool_bytes = 0,
+        // fork (INKKV): SJ-KVaRN on the non-SWA (full-attention) half only; the SWA half keeps a plain cache
+                   llama_sj_kvarn_config sj_kvarn = llama_sj_kvarn_config(),
+        // fork (DSPARKWIN): base_window > 0 makes the non-SWA half a sliding-window ring of the last base_window
+        // positions plus base_sink sink positions (the DSpark drafter's --spec-dspark-window); needs a plain cache
+                          uint32_t base_window = 0,
+                          uint32_t base_sink   = 0);
 
     ~llama_kv_cache_iswa() = default;
 
@@ -66,6 +79,7 @@ public:
             bool embd_all) override;
 
     llama_memory_context_ptr init_full() override;
+    llama_memory_context_ptr init_full_single_seq() override;
 
     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
 
@@ -96,15 +110,31 @@ public:
     // llama_kv_cache_iswa specific API
     //
 
-    llama_kv_cache * get_base() const;
-    llama_kv_cache * get_swa () const;
+    llama_kv_cache * get_base()    const;
+    llama_kv_cache * get_swa ()    const;
+    llama_kv_cache * get_swa_mid() const;
+
+    // INKKV v2: the SWA cache holds the full-attention window copy (the far/near split can run)
+    bool inkkv_near_copy() const { return near_copy; }
+    bool inkkv_swa_shared() const { return swa_shared; }
+
+    // INKKV v2: most tokens per sequence in a ubatch shared by several sequences (init_batch)
+    static uint32_t inkkv_mix_max();
+    llama_batch_allocr::seq_compat_fn inkkv_mix_compat(const llama_batch_allocr & balloc, std::vector<uint32_t> & seq_n) const;
 
 private:
 
+    bool near_copy = false;
+    bool swa_shared = false; // INKKV shared SWA staging (one unified SWA pool, per-stream base)
+
     const bool unified;
+
+    // fork (INKKV): head-packed hparams of the SJ-KVaRN base half (see llama_kv_cache_iswa ctor), owned here
+    std::unique_ptr<llama_hparams> hparams_base_sj;
 
     std::unique_ptr<llama_kv_cache> kv_base;
     std::unique_ptr<llama_kv_cache> kv_swa;
+    std::unique_ptr<llama_kv_cache> kv_swa_mid;
 };
 
 class llama_kv_cache_iswa_context : public llama_memory_context_i {
@@ -116,7 +146,7 @@ public:
 
     // used to create a full-cache context
     llama_kv_cache_iswa_context(
-            llama_kv_cache_iswa * kv);
+            llama_kv_cache_iswa * kv, bool single_seq = false);
 
     // used to create an update context
     llama_kv_cache_iswa_context(
@@ -129,7 +159,8 @@ public:
             llama_kv_cache_iswa * kv,
             slot_info_vec_t sinfos_base,
             slot_info_vec_t sinfos_swa,
-            std::vector<llama_ubatch> ubatches);
+            std::vector<llama_ubatch> ubatches,
+            slot_info_vec_t sinfos_swa_mid = {});
 
     virtual ~llama_kv_cache_iswa_context();
 
@@ -150,8 +181,18 @@ public:
     // llama_kv_cache_iswa_context specific API
     //
 
-    const llama_kv_cache_context * get_base() const;
-    const llama_kv_cache_context * get_swa()  const;
+    const llama_kv_cache_context * get_base()    const;
+    const llama_kv_cache_context * get_swa()     const;
+    const llama_kv_cache_context * get_swa_mid() const;
+
+    // [INKB1] layer-major prompt (llama_memory_hybrid_iswa_context::ink_b1_*): the base keeps the B1 view (n_kv and the
+    // SJ-KVaRN seal bookkeeping; the cells of later ubatches hold larger positions, which the causal rule hides), the
+    // SWA half also its cell metadata, since it reuses cells within the call
+    bool ink_b1_supported() const;
+    void ink_b1_save();
+    bool ink_b1_seek(size_t i);
+    bool ink_b1_undo_mark(); // before the first apply: the base keeps the cells it fills, the SWA half all its cells
+    void ink_b1_undo();
 
 private:
     //llama_kv_cache_iswa * kv;
@@ -163,6 +204,7 @@ private:
 
     const llama_memory_context_ptr ctx_base;
     const llama_memory_context_ptr ctx_swa;
+    const llama_memory_context_ptr ctx_swa_mid;
 
     const llama_memory_status status;
 };

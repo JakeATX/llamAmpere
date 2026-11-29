@@ -1,4 +1,5 @@
 #include "gated_delta_net.cuh"
+#include "gated_delta_net_v16.cuh"
 #include "gated-delta-net-mma.cuh"
 #include "ggml-cuda/common.cuh"
 #include "convert.cuh"
@@ -47,6 +48,25 @@ static __device__ __forceinline__ void gdn_store_state(void * state, const int64
 // type (f32/bf16/f16/q8_0, --cache-type-s) when the snapshot copy is fused (ggml_cuda_try_gdn_cache_fusion).
 // The recurrence itself always runs in F32 registers; only the stored state is rounded. `state` is
 // addressed in elements (gdn_store_state), so a q8_0 block is 32 consecutive elements of one column.
+// [MULTI08 B] after a guard_in_place launch: if the kernels found a conflict they stored the final / checkpoint
+// blocks in the op output (fin_src / ckpt_src); copy them to the cache rows. Otherwise nothing to do.
+static __global__ void gdn_direct_fallback(const float * base, const ggml_cuda_gated_delta_net_state_src ss, const int64_t n_seqs,
+                                           const int64_t D, const float * fin_src, const float * ckpt_src) {
+    ggml_cuda_pdl_sync();
+    if (!gdn_direct_rows_conflict(base, ss, n_seqs, D)) {
+        return;
+    }
+    const int64_t n = D * n_seqs;
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
+        if (ss.final_dst) {
+            ss.final_dst[i] = fin_src[i];
+        }
+        if (ss.ckpt_dst) {
+            ss.ckpt_dst[i] = ckpt_src[i];
+        }
+    }
+}
+
 template <int S_v, bool KDA, bool keep_rs_t, bool emit_ingredients_t, typename state_t>
 __global__ void __launch_bounds__((ggml_cuda_get_physical_warp_size() < S_v ? ggml_cuda_get_physical_warp_size() : S_v) * 4, 2)
 gated_delta_net_cuda(const float * q,
@@ -115,6 +135,12 @@ gated_delta_net_cuda(const float * q,
     // state is stored transposed: M[col][i] = S[i][col], row col is contiguous
 
     ggml_cuda_pdl_sync();
+    float * fin_dst = state_src.final_dst;
+    float * ckp_dst = state_src.ckpt_dst;
+    if (state_src.guard_in_place && gdn_direct_rows_conflict(curr_state, state_src, n_seqs, H * S_v * S_v)) {
+        fin_dst = nullptr;
+        ckp_dst = nullptr;
+    }
     curr_state += (state_src.rows != nullptr
                        ? (int64_t) state_src.rows[sequence] * state_src.row_stride + h_idx * S_v * S_v
                        : state_in_offset) + col * S_v;
@@ -130,7 +156,7 @@ gated_delta_net_cuda(const float * q,
     for (int t = -n_prefix; t < n_tokens; t++) {
         if (emit_ingredients_t && t == 0 && n_prefix > 0 && n_tokens <= K) {
             // n_tokens <= K with a prefix: the checkpoint block is the state after the prefix
-            float * ckpt_slot = (state_src.ckpt_dst ? state_src.ckpt_dst : state_f + ingr_region + S_v * S_v * H * n_seqs) +
+            float * ckpt_slot = (ckp_dst ? ckp_dst : state_f + ingr_region + S_v * S_v * H * n_seqs) +
                 (sequence * H + h_idx) * S_v * S_v;
 #pragma unroll
             for (int r = 0; r < rows_per_lane; r++) {
@@ -262,7 +288,12 @@ gated_delta_net_cuda(const float * q,
                     // every warp doing so redundantly would cost O(S_v) writes each, i.e. O(S_v^2)
                     // total per component, which is what this design is supposed to avoid.
                     // emit_mode 2 (compact) stores g and beta once: k, v, g (1 or S_v), beta.
-                    float * ingr_slot = (state_src.ingr_dst ? state_src.ingr_dst : state_f) + state_out_e + (int64_t) target_slot * state_slot_stride;
+                    // [MULTI08 B] direct: this sequence's ring row (K slots of H * ingr_w floats, rows back to back),
+                    // slot j at j * H * ingr_w. One sequence: the old state_out_e + j * state_slot_stride, as
+                    // state_slot_stride == ingr_w * H there.
+                    float * ingr_slot = state_src.ingr_dst
+                        ? state_src.ingr_dst + ((int64_t) sequence * K + target_slot) * ingr_w * H + (int64_t) h_idx * ingr_w
+                        : state_f + state_out_e + (int64_t) target_slot * state_slot_stride;
                     const bool compact = ingr_w != 4 * S_v;
                     if (col == 0) {
 #pragma unroll
@@ -306,7 +337,7 @@ gated_delta_net_cuda(const float * q,
                 // (n_tokens <= K with a prefix: at the top of token 0, above).
                 const int t_ckpt = (int) n_tokens - K - 1;
                 if (t_ckpt >= 0 && t == t_ckpt) {
-                    float * ckpt_slot = (state_src.ckpt_dst ? state_src.ckpt_dst : state_f + ingr_region + S_v * S_v * H * n_seqs) +
+                    float * ckpt_slot = (ckp_dst ? ckp_dst : state_f + ingr_region + S_v * S_v * H * n_seqs) +
                                          (sequence * H + h_idx) * S_v * S_v;
 #pragma unroll
                     for (int r = 0; r < rows_per_lane; r++) {
@@ -321,7 +352,7 @@ gated_delta_net_cuda(const float * q,
     if constexpr (emit_ingredients_t) {
         // fixed, once-per-call cost (not scaled by K): the true final state, for use as the next
         // decode's optimistic base state / this decode's own checkpoint update.
-        float * final_slot = (state_src.final_dst ? state_src.final_dst : state_f + ingr_region) + (sequence * H + h_idx) * S_v * S_v;
+        float * final_slot = (fin_dst ? fin_dst : state_f + ingr_region) + (sequence * H + h_idx) * S_v * S_v;
 #pragma unroll
         for (int r = 0; r < rows_per_lane; r++) {
             const int i = r * warp_size + lane;
@@ -413,6 +444,12 @@ gated_delta_net_cuda_ilp(const float * q,
     };
 
     ggml_cuda_pdl_sync();
+    float * fin_dst = state_src.final_dst;
+    float * ckp_dst = state_src.ckpt_dst;
+    if (state_src.guard_in_place && gdn_direct_rows_conflict(curr_state, state_src, n_seqs, H * S_v * S_v)) {
+        fin_dst = nullptr;
+        ckp_dst = nullptr;
+    }
     // [#87] see gated_delta_net_cuda: cache row rows[sequence], or src[5] at sequence * D
     curr_state += (state_src.rows != nullptr
                        ? (int64_t) state_src.rows[sequence] * state_src.row_stride + h_idx * S_v * S_v
@@ -483,7 +520,7 @@ gated_delta_net_cuda_ilp(const float * q,
         }
         if (emit_ingredients_t && t == 0 && n_prefix > 0 && n_tokens <= K) {
             // n_tokens <= K with a prefix: the checkpoint block is the state after the prefix
-            float * ckpt = (state_src.ckpt_dst ? state_src.ckpt_dst : (float *) state + ingr_region + S_v * S_v * H * n_seqs) +
+            float * ckpt = (ckp_dst ? ckp_dst : (float *) state + ingr_region + S_v * S_v * H * n_seqs) +
                 (sequence * H + h_idx) * S_v * S_v;
 #pragma unroll
             for (int c = 0; c < NC; c++) {
@@ -582,7 +619,9 @@ gated_delta_net_cuda_ilp(const float * q,
             const int target_slot = emit_ingredients_t ? t - ((int) n_tokens - K) : (int) n_tokens - 1 - t;
             if (target_slot >= 0 && target_slot < K) {
                 if constexpr (emit_ingredients_t) {
-                    float * ingr = (state_src.ingr_dst ? state_src.ingr_dst : (float *) state) + state_out_e + (int64_t) target_slot * state_slot_stride;
+                    float * ingr = state_src.ingr_dst
+                        ? state_src.ingr_dst + ((int64_t) sequence * K + target_slot) * ingr_w * H + (int64_t) h_idx * ingr_w
+                        : (float *) state + state_out_e + (int64_t) target_slot * state_slot_stride;
                     const bool compact = ingr_w != 4 * S_v;
                     if (col0 == 0) {
 #pragma unroll
@@ -620,7 +659,7 @@ gated_delta_net_cuda_ilp(const float * q,
             }
             if constexpr (emit_ingredients_t) {
                 if (n_tokens > K && t == n_tokens - K - 1) {
-                    float * ckpt = (state_src.ckpt_dst ? state_src.ckpt_dst : (float *) state + ingr_region + S_v * S_v * H * n_seqs) +
+                    float * ckpt = (ckp_dst ? ckp_dst : (float *) state + ingr_region + S_v * S_v * H * n_seqs) +
                 (sequence * H + h_idx) * S_v * S_v;
 #pragma unroll
                     for (int c = 0; c < NC; c++) {
@@ -637,7 +676,7 @@ gated_delta_net_cuda_ilp(const float * q,
     }
 
     if constexpr (emit_ingredients_t) {
-        float * fin = (state_src.final_dst ? state_src.final_dst : (float *) state + ingr_region) + (sequence * H + h_idx) * S_v * S_v;
+        float * fin = (fin_dst ? fin_dst : (float *) state + ingr_region) + (sequence * H + h_idx) * S_v * S_v;
 #pragma unroll
         for (int c = 0; c < NC; c++) {
 #pragma unroll
@@ -904,17 +943,6 @@ gated_delta_net_cuda_r16(const float * q,
         }
     } else {
         GGML_UNUSED(state_out_e);
-    }
-}
-
-static __global__ void gdn_r16_diff(const uint32_t * __restrict__ a, const uint32_t * __restrict__ b, const int64_t n,
-                                    unsigned long long * __restrict__ ndiff) {
-    unsigned long long c = 0;
-    for (int64_t i = blockIdx.x*(int64_t) blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x*blockDim.x) {
-        c += a[i] != b[i];
-    }
-    if (c) {
-        atomicAdd(ndiff, c);
     }
 }
 
@@ -1810,6 +1838,60 @@ static bool launch_gated_delta_net_khshare(
 }
 
 
+void ggml_cuda_gated_delta_net_ref_f32(
+        bool keep_rs, bool emit_ingr,
+        const float * q_d, const float * k_d, const float * v_d,
+        const float * g_d, const float * b_d, const float * s_d,
+        float * dst_d, void * state_d,
+        int64_t H, int64_t n_tokens, int64_t n_seqs,
+        int64_t sq1, int64_t sq2, int64_t sq3,
+        int64_t sv1, int64_t sv2, int64_t sv3,
+        int64_t sb1, int64_t sb2, int64_t sb3,
+        int64_t neqk1, int64_t rq3,
+        float scale, int64_t state_slot_stride, int K, const int32_t * slot_rows,
+        int ingr_w, int64_t ingr_region,
+        const ggml_cuda_gated_delta_net_state_src & state_src, cudaStream_t stream) {
+    constexpr int64_t S_v = 128;
+    if (emit_ingr) {
+        launch_gated_delta_net<false, true, true, float>(
+            q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, S_v, H, n_tokens, n_seqs,
+            sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1, rq3,
+            scale, state_slot_stride, K, slot_rows, ingr_w, ingr_region, state_src, stream);
+    } else if (keep_rs) {
+        if (launch_gated_delta_net_khshare<true, float>(
+                q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, S_v, H, n_tokens, n_seqs,
+                sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1, rq3,
+                scale, state_slot_stride, K, slot_rows, state_src, stream)) {
+            return;
+        }
+        if (!launch_gated_delta_net_ilp<true, float>(
+                q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, S_v, H, n_tokens, n_seqs,
+                sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1, rq3,
+                scale, state_slot_stride, K, slot_rows, state_src, stream)) {
+            launch_gated_delta_net<false, true, false, float>(
+                q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, S_v, H, n_tokens, n_seqs,
+                sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1, rq3,
+                scale, state_slot_stride, K, slot_rows, ingr_w, ingr_region, state_src, stream);
+        }
+    } else {
+        if (launch_gated_delta_net_khshare<false, float>(
+                q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, S_v, H, n_tokens, n_seqs,
+                sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1, rq3,
+                scale, state_slot_stride, K, slot_rows, state_src, stream)) {
+            return;
+        }
+        if (!launch_gated_delta_net_ilp<false, float>(
+                q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, S_v, H, n_tokens, n_seqs,
+                sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1, rq3,
+                scale, state_slot_stride, K, slot_rows, state_src, stream)) {
+            launch_gated_delta_net<false, false, false, float>(
+                q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, S_v, H, n_tokens, n_seqs,
+                sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1, rq3,
+                scale, state_slot_stride, K, slot_rows, ingr_w, ingr_region, state_src, stream);
+        }
+    }
+}
+
 template <typename state_t>
 static void gated_delta_net_dispatch(
         bool kda, bool keep_rs, bool emit_ingr,
@@ -1847,6 +1929,9 @@ static void gated_delta_net_dispatch(
         S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3, \
         sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, slot_rows
     if constexpr (std::is_same_v<state_t, float>) {
+        if (!kda && ggml_cuda_gated_delta_net_v16_try(keep_rs, emit_ingr, GDN_ARGS, ingr_w, ingr_region, state_src, pool, stream)) {
+            return;
+        }
         const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
         // Every V row must permit float2 accesses, including strided/permuted views.
         const bool aligned_v = (reinterpret_cast<uintptr_t>(v_d) % alignof(float2)) == 0 &&
@@ -2070,7 +2155,8 @@ static void ggml_cuda_op_gated_delta_net_impl(
         // [GDNDIRECT] the evaluator skipped this call's final-state / checkpoint cpy: store them in the cache
         for (auto & e : ctx.gdn_replay_directs) {
             if (e.gdn == dst) {
-                GGML_ASSERT(!e.used && n_seqs == 1);
+                // [MULTI08 B] n_seqs > 1 only when ggml_cuda_gdn_replay_direct_plan checked the multi-seq rules
+                GGML_ASSERT(!e.used);
                 state_src.final_dst = e.final_dst;
                 state_src.ckpt_dst  = e.ckpt_dst;
                 state_src.ingr_dst  = e.ingr_dst;
@@ -2078,14 +2164,25 @@ static void ggml_cuda_op_gated_delta_net_impl(
                 break;
             }
         }
+        static const bool force_fallback = [] { const char * e = getenv("GGML_CUDA_GDN_DIRECT_FORCE_FALLBACK"); return e != nullptr && atoi(e) != 0; }();
+        state_src.guard_in_place = n_seqs > 1 && state_src.rows != nullptr && (state_src.final_dst || state_src.ckpt_dst)
+            ? (force_fallback ? 2 : 1) : 0;
         if (kda) {
             launch_gated_delta_net<true, true, true, float>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
                 S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1, rq3, scale,
                 state_slot_stride, K, slot_rows, ingr_w, ingr_region, state_src, stream);
-        } else {
+        } else if (!ggml_cuda_gated_delta_net_v16_try(true, true, q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
+                S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1, rq3, scale,
+                state_slot_stride, K, slot_rows, ingr_w, ingr_region, state_src, &ctx.pool(), stream)) {
             launch_gated_delta_net<false, true, true, float>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
                 S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1, rq3, scale,
                 state_slot_stride, K, slot_rows, ingr_w, ingr_region, state_src, stream);
+        }
+        if (state_src.guard_in_place) {
+            const int64_t D   = S_v * S_v * H;
+            const float * fin = (const float *) state_d + ingr_region;
+            gdn_direct_fallback<<<64, 256, 0, stream>>>(s_d, state_src, n_seqs, D, fin, fin + D * n_seqs);
+            CUDA_CHECK(cudaGetLastError());
         }
         return;
     }

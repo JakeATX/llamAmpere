@@ -27,9 +27,10 @@
 #include <stdexcept>
 #include <vector>
 
+#include <cstdlib>
+
 #if defined(__GLIBC__)
 #include <malloc.h>
-#include <cstdlib>
 #include <unistd.h>
 #endif
 
@@ -179,6 +180,7 @@ static bool llama_prepare_model_devices(const llama_model_params & params, llama
             }
             model->get_split_state_ud.n_devices = n_devs;
             model->get_split_state_ud.model = model;
+            model->get_split_state_ud.sj_kvarn = params.sj_kvarn;
             model->devices.push_back({
                 true, ggml_backend_meta_device(
                 params.devices, n_devs, llama_meta_device_get_split_state, &model->get_split_state_ud)
@@ -220,6 +222,7 @@ static bool llama_prepare_model_devices(const llama_model_params & params, llama
             GGML_ASSERT(!devs.empty());
             model->get_split_state_ud.n_devices = devs.size();
             model->get_split_state_ud.model     = model;
+            model->get_split_state_ud.sj_kvarn  = params.sj_kvarn;
             gpus.push_back({
                 true, ggml_backend_meta_device(
                 devs.data(), devs.size(), llama_meta_device_get_split_state, &model->get_split_state_ud)
@@ -357,6 +360,9 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
         if (model->arch == LLM_ARCH_CLIP) {
             throw std::runtime_error("CLIP cannot be used as main model, use it with --mmproj instead");
         }
+        // fork DEFSYNC: the Inkling-family env defaults (LLAMA_NK_DEV_MASK, LLAMA_NK_KV_PAD, GGML_CUDA_Q8TC=2,
+        // GGML_CUDA_INKGQA_FAR/SWA, LLAMA_INKFA_RELF) live in the one defaults table, common/arch-defaults.cpp
+        // (apply_env of the Inkling row), set by common_arch_defaults_apply() before the model load.
         try {
             model->load_vocab(ml);
         } catch(const std::exception & e) {

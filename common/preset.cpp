@@ -45,7 +45,11 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
                 {"--spec-draft-type-k", "q8_0"}, {"--spec-draft-type-v", "q8_0"},
                 {"--sjkvarn-sink", "128"}, {"--sjkvarn-sink-type", "f16"},
                 {"--sjkvarn-staging-type", "tq6_0"}, {"--sjkvarn-tail", "4096"},
-                {"--sjkvarn-tail-max", "8192"}
+                {"--sjkvarn-tail-max", "8192"},
+                // GHFIX-40: projector weights in pinned host RAM, projector still on the GPU (the F16 projector on
+                // the GPU fails the 12dense fit at 196,608; CPU loads but its image turns are 5.4x slower).
+                // Off: --no-mmproj-host-weights or LLAMA_ARG_MMPROJ_HOST_WEIGHTS=0; CPU: --no-mmproj-offload.
+                {"--mmproj-host-weights", "1"}
             }, {
                 {"LLAMA_DEEPCTX_LADDER", "1"},
                 {"LLAMA_MTP_DRAFT_COMPUTE_LEAN", "1"}, {"LLAMA_KQ_MASK_PACKED", "1"},
@@ -67,6 +71,14 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
         medium.name = "12dense";
         medium.options.front().second = "262144";
         medium.env.emplace_back("GGML_CUDA_GRAPH_MAX_ROWS", "16");
+        // 16 GB (GitHub #77, RTX 3080 Ti Laptop 16 GB): 12dense with the spare VRAM spent on LSA record slots. 4,500 MiB
+        // holds every record of a 262,144 context on the card (the reporter's 10dense run: 2015/2015 records), so decode
+        // reads no host KV (180K: 31.9 -> 45.0 tok/s on a PCIe 4.0 x8 host). Headed and headless both run 262,144.
+        auto large16 = medium;
+        large16.name = "16dense";
+        for (auto & [k, v] : large16.env) {
+            if (k == "LLAMA_LSA_RESIDENT_MIB") { v = "4500.0"; }
+        }
         // 8 GB loop check: V07/PRESETS/SOL_HANDOFF.md, owner order 2026-11-17T04:03Z.
         // 0.7.1: the drafter is the mtp-dm.gguf overlay (127 MB sidecar beside the model, owner option B 2026-11-19)
         // instead of the file's own MTP layer; mb-MTP stays on as in the other profiles (owner small-card design:
@@ -77,8 +89,11 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
         common_card_preset tiny {
             "8dense", "2026-11-17.4", "checked for v0.7.1", "", {
                 {"--ctx-size", "204800"}, {"--parallel", "1"}, {"--batch-size", "4096"},
-                {"--ubatch-size", "256"}, {"--gpu-layers", "99"}, {"--flash-attn", "on"},
-                {"--fit", "on"}, {"--cache-ram", "0"}, {"--no-cache-disk", "1"},
+                // 0.7.2.1: 512 keeps 204800 and prefills faster; stage 128 pays for it (V07/UB512/RESULT.md).
+                {"--ubatch-size", "512"}, {"--gpu-layers", "99"}, {"--flash-attn", "on"},
+                // 0.7.2.1: RAM + disk prompt cache at their defaults, warm-prefill on (V07/CACHE8).
+                // Kill switches: --cache-ram 0, --no-cache-disk, --no-warm-prefill.
+                {"--fit", "on"}, {"--warm-prefill", "1"},
                 {"--cache-type-k", "sjkvarn3"}, {"--cache-type-v", "sjkvarn3"},
                 {"--sjkvarn-body-type", "sjkvarn4t"}, {"--cache-type-s", "q8_0"},
                 {"--override-tensor", "token_embd.weight=CPU"}, {"--load-mode", "none"},
@@ -86,7 +101,8 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
                 {"--spec-n-rs-seq", "3"}, {"--spec-draft-p-min", "0"},
                 {"--spec-draft-vocab-map", "auto:65536"},
                 {"--spec-draft-window", "20480"}, {"--spec-draft-n-ubatch", "8"},
-                {"--spec-draft-type-k", "q8_0"}, {"--spec-draft-type-v", "q8_0"}
+                {"--spec-draft-type-k", "q8_0"}, {"--spec-draft-type-v", "q8_0"},
+                {"--mmproj-host-weights", "1"} // GHFIX-40, as 10dense
             }, {
                 {"LLAMA_DEEPCTX_LADDER", "1"},
                 {"LLAMA_LSA_MODE", "key"}, {"LLAMA_LSA_MAP", "@model/lsa-qwen38-27b-d2048.gguf"},
@@ -98,10 +114,10 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
                 {"LLAMA_LSA_REFINE_SH", "1"},
                 {"LLAMA_LSA_REFINE_MULT", "2"}, {"LLAMA_LSA_RING_ROWS", "512"},
                 {"LLAMA_LSA_MEAN_CHUNKS", "1"}, {"LLAMA_RESERVE_VERIFY_ROWS", "7"},
-                {"GGML_CUDA_DISABLE_GRAPHS", "1"}, {"GGML_ALLOC_GROW_PCT", "1"},
+                {"GGML_ALLOC_GROW_PCT", "1"},
                 {"LLAMA_LSA_FUSED_SEL", "1"}, {"LLAMA_LSA_COMP", "2"},
                 {"LLAMA_LSA_COMP_LB", "1"}, {"LLAMA_LSA_GRAPH_REUSE", "0"},
-                {"LLAMA_LSA_RESIDENT_MIB", "65.7"}, {"GGML_CUDA_LSA_RESIDENT_STAGE", "256"},
+                {"LLAMA_LSA_RESIDENT_MIB", "65.7"}, {"GGML_CUDA_LSA_RESIDENT_STAGE", "128"},
                 {"LLAMA_KQ_MASK_PACKED", "1"}, {"GGML_SJKVARN_TILE_SKIP", "1"},
                 {"GGML_SJKVARN_TRELLIS_PREFILL_MIB", "16"}, {"GGML_SJKVARN_TRELLIS_WIDTH", "1"},
                 {"GGML_SJKVARN_TRELLIS_WIDTH_LSE", "1"},
@@ -110,9 +126,117 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
             }
         };
         tiny.fit_margin_mib = 500;
-        std::vector<common_card_preset> cards {large, medium, small, tiny};
+        // fork (INKSMALL2): Inkling 2 Mini small-card profiles (8/10/12 GB). Experts in host RAM with the VRAM expert
+        // cache auto-sized (llama-context: free - reserve; --moe-cache-mib N overrides), SJ-KVaRN 4/4, op offload off,
+        // ub 512 with the deep-ctx ladder, moe cache batch 512 (llama-context default without op offload). The ub 512 pick
+        // came from rows measured with the prompt experts on the CPU (--op-offload 0: prefill 41-190 tok/s, GPU idle).
+        // INKSTREAM: -ub 1024 is the prompt ceiling. Boot, the fit and the cache auto-size still use 512 rows; a
+        // prompt call lends the cache, streams each visit's experts through two VRAM slots and runs up to 1024-row
+        // ubatches (the ladder halves them when VRAM is short), then the cache is refilled before decode. 1024, not
+        // 4096: the SWA KV and attention scratch grow with n_swa + n_ubatch, so 4096 took VRAM from the cache and the
+        // ladder could not reach it on 8/10 GB (INKSTREAM 11-23, S34d x16: 8ink 7,223 prefill 620-719, decode 30.8/30.0
+        // 3K/100K, cache 2,024 vs 1,746 MiB at 4096; 10ink 9,271 prefill 608, decode 48.8, cache 3,561 vs 2,872).
+        // LLAMA_INK_STREAM=0 restores 512-row prompt ubatches through the cache.
+        // ctx: Jake's ctx floor: 8 GB >= 200K, 10/12 GB >= 250K; the expert cache is sized from what is left after
+        // KV + compute at this ctx (speed varies, ctx does not). 8ink 212,992, 10ink/12ink 262,144 (headless the same).
+        // All three carry the DSpark drafter, but arg.cpp drops it by default
+        // (--card-drafter auto = off; on forces it): the drafter's ~1.4 GB of VRAM (weights + KV + compute) comes out of
+        // the expert cache, and at 100K depth the lost cache hits cost more than drafting gains on every small card.
+        // 100K (S34d, 4/4, b7, RTX 3090 capped): 10 GB 35.5 drafter vs 50.0 tok/s without (-29%); 12 GB 66.7 vs 75.7 tok/s (-12%, A D D A,
+        // 6+6 seeds). Short ctx differs: 3K 8 GB -43%, 10 GB -17%, 12 GB +12% (32K +10%). Resolved beside the model in
+        // arg.cpp when on, off with a warning if the file is missing.
+        // Evidence: lanes/INKSMALL.md + INKSMALL2.md (S34d, RTX 3090 capped at 7,168/9,216/11,264 MiB).
+        common_card_preset ink8 {
+            "8ink", "2026-11-23.4", "best known/recheck before ship", "", {
+                {"--ctx-size", "212992"}, {"--parallel", "1"}, {"--batch-size", "4096"},
+                {"--ubatch-size", "1024"}, {"--gpu-layers", "99"}, {"--flash-attn", "on"},
+                {"--cpu-moe", "1"}, {"--op-offload", "0"},
+                {"--cache-type-k", "sjkvarn4"}, {"--cache-type-v", "sjkvarn4"},
+                {"--spec-draft-model", "@model/Inkling-2-Mini-ATX-Drafter-Q8_0.gguf"}, {"--spec-type", "draft-dspark"},
+                {"--spec-draft-ngl", "99"},
+                {"--mmproj-host-weights", "1"} // GHFIX-40, as 10dense (ink10/ink12 copy ink8)
+            }, {
+                {"LLAMA_DEEPCTX_LADDER", "1"},
+                // fork (INKSMALL2): fit headroom kept for the expert cache (sized after the fit). The auto-size reserve
+                // (900 + 256 + 2 KiB/cell) sits ~572 MiB above the fit's measured compute (measured at ctx 131,072), so
+                // 1,152 keeps a >= ~580 MiB cache; with less free VRAM (a busy desktop) the fit lowers ctx first. Override by env.
+                {"LLAMA_FIT_PRESET_MIN_FREE_MIB", "1152"},
+                // fork (INKKV 0.7.4): the 1-sequence INKKV bias-chunk default is 1024 MiB (32K prefill +2.8%); the small
+                // cards keep 512 so their fits (sized with 512) do not move
+                {"LLAMA_INKKV_BIAS_MIB", "512"}
+            }
+        };
+        // ink10/ink12 copy ink8, then take their own ctx (Jake's floor: 10/12 GB >= 250K) and prompt ceiling
+        auto set_opt = [](common_card_preset & p, const char * name, const char * v) {
+            for (auto & [opt, val] : p.options) {
+                if (opt == name) { val = v; }
+            }
+        };
+        auto set_ctx = [&](common_card_preset & p, const char * ctx) { set_opt(p, "--ctx-size", ctx); };
+        auto ink10 = ink8;
+        ink10.name = "10ink";
+        set_ctx(ink10, "262144");
+        auto ink12 = ink8;
+        ink12.name = "12ink";
+        set_ctx(ink12, "262144");
+        // 12 GB has room for the 2,048-row prompt step (INKSTREAM 11-23, X2 at 11,264, ladder reaches 2,048 rows: 100K
+        // prefill 968 tok/s); 8/10 GB stay at 1024 (the 2,048 step does not fit: 10ink needs 3,028 vs 1,408 MiB free)
+        set_opt(ink12, "--ubatch-size", "2048");
+        // fork (INKB1 on 12 GB): one layer-major call per prompt (LLAMA_INK_B1=1, -b 16384) streams each visit's experts
+        // once for all of its ubatches instead of once per ubatch, with in-call checkpoints so a checkpoint spot does
+        // not end the call. Same tokens (identity 24/24 vs 0.7.5). ABBA, S34d, chat, temp 1, 5,120-token replies, 6 seeds
+        // per arm, RTX 3090 350 W at the 11,264 line: prefill 3K 483 -> 768, 32K 810 -> 2,434, 100K 848 -> 2,199 tok/s
+        // (TTFT 100K 117.9 -> 45.5 s); decode -3.2% / -0.5% / -1.1%, inside the shared box's drift (a 3K rerun gave +4.6%).
+        // Those rows also had LLAMA_INK_CORERES=12; without it (3 seeds) prefill is the same: 3K 773, 32K 2,437, 100K
+        // 2,249 tok/s, so resident core layers stay off. Kill switch: LLAMA_INK_B1=0 -b 4096.
+        set_opt(ink12, "--batch-size", "16384");
+        ink12.env.push_back({"LLAMA_INK_B1", "1"});
+        ink12.version = "2026-11-25.1";
+        // fork (INKSTACK): Inkling 2 Mini on a 24 GB card, one slot, the whole model on the GPU, DSpark drafter on.
+        // -b 2048 -ub 1024 (ladder on): at -c 262144 the NQ file runs out of VRAM at ub 2048 (rc8b boot check, RELREADY),
+        // and --parallel 1 keeps the server from picking 4 slots + a unified KV (500 on the first 262K request).
+        // LLAMA_RTB_COPYCTL=1 (opt-in, not in the profile until its speed gate passes): copy-first (span cap 32) under
+        // the cost-model controller. The server reads this key before the rest of the profile env (resolved at model load).
+        common_card_preset ink24 {
+            "24ink", "2026-11-24.1", "best known/recheck before ship", "", {
+                {"--ctx-size", "262144"}, {"--parallel", "1"}, {"--batch-size", "2048"},
+                {"--ubatch-size", "1024"}, {"--gpu-layers", "99"}, {"--flash-attn", "on"},
+                {"--cache-type-k", "sjkvarn4"}, {"--cache-type-v", "sjkvarn4"},
+                {"--spec-draft-model", "@model/Inkling-2-Mini-ATX-Drafter-Q8_0.gguf"}, {"--spec-type", "draft-dspark"},
+                {"--spec-draft-ngl", "99"}, {"--spec-draft-ubatch", "64"}
+            }, {
+                {"LLAMA_DEEPCTX_LADDER", "1"}
+            }
+        };
+        // fork (INKMU2 MU100K-FIT): Inkling 2 Mini on a 24 GB card, 4 users x 106,496 tokens (a 100K prompt + a 5,120-token
+        // reply + headroom), the whole model on the GPU. Separate KV streams (-np 4, no --kv-unified): several deep sequences
+        // take the INKKV far/near split together (llama_inkkv_multi_split_on), while a unified KV keeps every several-sequence
+        // ubatch on the dense rel-bias path. -ub 512: the prompt step's compute buffer and the SWA window cache (window + ub
+        // per stream) set the fit; at -c 425984 ub 1024 leaves 754 MiB short and the fit falls back to host experts.
+        // Measured boot (GPU1 3090 300 W, NQ q8d): 23,083 MiB used, compute 1,518 MiB, KV 3,890 + SWA 1,152 MiB. The DSpark
+        // drafter does not fit beside it (f16 draft KV 1,664 MiB; q4_0 draft KV needs a 1,681 MiB draft compute buffer), so
+        // it is off unless --card-drafter on (which then needs a smaller -c).
+        auto ink24mu4 = ink24;
+        ink24mu4.name = "24ink-mu4";
+        ink24mu4.version = "2026-11-25.1";
+        ink24mu4.status = "fit measured; 4-user 100K speed gate pending";
+        set_ctx(ink24mu4, "425984");
+        set_opt(ink24mu4, "--parallel", "4");
+        set_opt(ink24mu4, "--ubatch-size", "512");
+        // HOSTOVL LLAMA_PRESET_DRAFT_TB1=1 (default off): the drafter's batch threads to 1. A DSpark draft decode is an
+        // 8-token batch whose only CPU work is a 1-row token-embedding lookup; an 8-thread team for it stalled 9-14 ms
+        // per round (Taichi 3090, 100K). LLAMA_HOST_LITE1 is the general fix; this is the preset-only variant.
+        if (const char * tb1 = std::getenv("LLAMA_PRESET_DRAFT_TB1"); tb1 && std::string(tb1) == "1") {
+            ink24.options.push_back({"--spec-draft-threads-batch", "1"});
+        }
+        std::vector<common_card_preset> cards {large, large16, medium, small, tiny, ink8, ink10, ink12, ink24, ink24mu4};
         for (auto & card : cards) {
-            card.version = card.name == "8dense" ? "2026-11-19.1" : "2026-11-17.6";
+            if (string_ends_with(card.name, "ink") || card.name == "24ink-mu4") {
+                continue; // fork (INKSMALL2): Inkling profiles keep their own version and the model's sampling defaults
+            }
+            // 8dense and 12dense: CUDA graphs back on (HOSTGAP08 gates, V07/HOSTGAP08/RESULT.md)
+            card.version = card.name == "16dense" ? "2026-11-24.1" :
+                card.name == "8dense" || card.name == "12dense" ? "2026-11-21.1" : "2026-11-17.6";
             card.options.insert(card.options.end(), {
                 {"--temp", "1.0"}, {"--top-k", "20"}, {"--top-p", "0.95"}, {"--min-p", "0"}
             });
@@ -127,7 +251,6 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
                 card.options.front().second = "180224";
             } else if (card.name == "12dense") {
                 card.options.front().second = "196608";
-                card.env.emplace_back("GGML_CUDA_DISABLE_GRAPHS", "1");
             }
         }
         return cards;
@@ -140,7 +263,7 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
             return profile;
         }
     }
-    throw std::invalid_argument("unknown card preset: expected 24dense, 12dense, 10dense, or 8dense");
+    throw std::invalid_argument("unknown card preset: expected 24dense, 16dense, 12dense, 10dense, 8dense, 24ink, 24ink-mu4, 12ink, 10ink, or 8ink");
 }
 
 std::string common_card_preset_apply_env(const common_params & params) {
