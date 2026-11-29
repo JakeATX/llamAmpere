@@ -22,6 +22,9 @@ int main(int argc, char ** argv) {
     if (on) { setenv("LLAMA_BOOKKEEP_TIMING", "1", 1); } else { unsetenv("LLAMA_BOOKKEEP_TIMING"); }
 #endif
 
+    if (!ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)) {
+        ggml_backend_load_all();
+    }
     ggml_backend_t cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
     CHECK(cpu);
     ggml_backend_sched_t sched = ggml_backend_sched_new(&cpu, nullptr, 1, GGML_DEFAULT_GRAPH_SIZE, false, false);

@@ -144,10 +144,13 @@ static llama_kv_cache * llama_sj_kvarn_cache(llama_memory_i * memory);
 // aggregate default target and MTP contexts. Host times are inclusive and nested in server phases (and
 // release includes synchronize). Do not add them together or add them to native round "other" time.
 // Off: every bucket lookup returns null, no clock is read and no counter is touched.
-static const bool llama_bookkeep_timing_enabled = [] {
-    const char * e = std::getenv("LLAMA_BOOKKEEP_TIMING");
-    return e && std::atoi(e) != 0;
-}();
+static bool llama_bookkeep_timing_enabled() {
+    static const bool enabled = [] {
+        const char * e = std::getenv("LLAMA_BOOKKEEP_TIMING");
+        return e && std::atoi(e) != 0;
+    }();
+    return enabled;
+}
 
 struct llama_bookkeep_context_counters {
     std::atomic<uint64_t> sync_calls{0};
@@ -171,7 +174,7 @@ static_assert(std::atomic<uint64_t>::is_always_lock_free, "bookkeeping counters 
 static llama_bookkeep_context_counters llama_bookkeep_context_totals[2];
 
 static llama_bookkeep_context_counters * llama_bookkeep_context_bucket(llama_context_type type) {
-    if (!llama_bookkeep_timing_enabled) {
+    if (!llama_bookkeep_timing_enabled()) {
         return nullptr;
     }
     return &llama_bookkeep_context_totals[type == LLAMA_CONTEXT_TYPE_MTP ? 1 : 0];
