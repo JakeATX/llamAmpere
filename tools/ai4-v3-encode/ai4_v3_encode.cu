@@ -776,7 +776,7 @@ static __global__ void __launch_bounds__(128) k_v3_mm_make_target(
         const float * __restrict__ G_mat,   // E @ S_ch [M, 128]
         const float * __restrict__ SG_mat,  // G @ S_ch [M, 128]
         float * __restrict__ Z_out,         // [M, 128]
-        float inv_lam_cap, int64_t M) {
+        float inv_lam, float inv_lam_cap, int64_t M) {
     __shared__ float s_red[8];
     const int64_t row = blockIdx.x;
     const int tid = threadIdx.x;
@@ -793,7 +793,7 @@ static __global__ void __launch_bounds__(128) k_v3_mm_make_target(
     __syncthreads();
     const float tgg  = s_red[0] + s_red[1] + s_red[2] + s_red[3];
     const float tgsg = s_red[4] + s_red[5] + s_red[6] + s_red[7];
-    float alpha = (tgsg > 1e-24f) ? (tgg / tgsg) : inv_lam_cap;
+    float alpha = (tgsg > 1e-24f && tgg > 0.0f) ? __fdiv_rn(tgg, tgsg) : inv_lam;
     if (inv_lam_cap > 0.0f && alpha > inv_lam_cap) alpha = inv_lam_cap;
     Z_out[row * 128 + tid] = d_row[row] * q_best[row * 128 + tid] - alpha * gv;
 }
@@ -876,7 +876,7 @@ static __global__ void __launch_bounds__(128) k_v3_aif25_refit_span_scale_hess(
     if (tid == 0) {
         const float tnum = s_red[0] + s_red[1] + s_red[2] + s_red[3];
         const float tden = s_red[4] + s_red[5] + s_red[6] + s_red[7];
-        float df = (tden > 1e-18f && tnum > 0.0f) ? (tnum / tden) : d_row[row];
+        float df = (tden > 1e-18f && tnum > 0.0f) ? __fdiv_rn(tnum, tden) : d_row[row];
         if (!isfinite(df)) df = 0.0f;
         uint16_t d_u16 = __half_as_ushort(__float2half_rn(df));
         if ((d_u16 & 0x7FFFu) >= 0x7C00u) d_u16 = (uint16_t) ((d_u16 & 0x8000u) | 0x7BFFu);
@@ -1734,7 +1734,7 @@ static __global__ void __launch_bounds__(128, 4) k_v3_aitk_refit_span_scale_hess
     if (tid == 0) {
         const float tnum = s_red[0] + s_red[1] + s_red[2] + s_red[3];
         const float tden = s_red[4] + s_red[5] + s_red[6] + s_red[7];
-        float df = (tden > 1e-18f && tnum > 0.0f) ? (tnum / tden) : d_row[row];
+        float df = (tden > 1e-18f && tnum > 0.0f) ? __fdiv_rn(tnum, tden) : d_row[row];
         if (!isfinite(df)) df = 0.0f;
         uint16_t du = __half_as_ushort(__float2half_rn(df));
         if ((du & 0x7FFFu) >= 0x7C00u) du = (uint16_t) ((du & 0x8000u) | 0x7BFFu);
@@ -2021,8 +2021,9 @@ static int gpu_encode_impl(
                                                                 &one, d_Sch, 128, d_Ebest, 128, &zero, d_Gbest, 128));
                                     V3_CUBLAS_CHECK(cublasSgemm(cublas, CUBLAS_OP_N, CUBLAS_OP_N, 128, (int) M_cur, 128,
                                                                 &one, d_Sch, 128, d_Gbest, 128, &zero, d_SG, 128));
-                                    const float cap = (it == 0) ? (inv_lam / 0.85f) : (inv_lam * 4.0f);
-                                    k_v3_mm_make_target<<<(unsigned) M_cur, 128>>>(d_qbest, d_drow, d_Gbest, d_SG, d_Z, cap, M_cur);
+                                    // it == 0 capped at 1/(0.85*lam_max); it >= 1 uncapped (0.0f), matching CPU ai4_v3_encode_cpu.cpp!
+                                    const float cap = (it == 0) ? (inv_lam / 0.85f) : 0.0f;
+                                    k_v3_mm_make_target<<<(unsigned) M_cur, 128>>>(d_qbest, d_drow, d_Gbest, d_SG, d_Z, inv_lam, cap, M_cur);
                                     k_v3_aif25_encode_chunk128<<<max_ctas, 256>>>(
                                         d_Z, 128, 0, d_drow, nullptr, d_qcand, d_w10cand, d_arg, M_cur, 0);
                                     k_v3_compute_chunk_err<<<(unsigned) M_cur, 128>>>(d_Y, K, ch * 128, d_qcand, d_drow, d_Ecand, M_cur, 1.0f);
@@ -2194,7 +2195,7 @@ static int gpu_encode_impl(
                                 V3_CUBLAS_CHECK(cublasSgemm(cublas, CUBLAS_OP_N, CUBLAS_OP_N, 128, (int) M_cur, 128,
                                                             &one, d_Sch, 128, d_Gbest, 128, &zero, d_SG, 128));
                                 const float cap = (it == 0) ? (inv_lam / 0.85f) : (inv_lam * 4.0f);
-                                k_v3_mm_make_target<<<(unsigned) M_cur, 128>>>(d_qbest, d_drow, d_Gbest, d_SG, d_Z, cap, M_cur);
+                                k_v3_mm_make_target<<<(unsigned) M_cur, 128>>>(d_qbest, d_drow, d_Gbest, d_SG, d_Z, inv_lam, cap, M_cur);
                                 rc = launch_aitk_viterbi(d_Z, 128, 0, nullptr, d_qcand, d_wdcand);
                                 if (rc != 0) break;
                                 k_v3_compute_chunk_err<<<(unsigned) M_cur, 128>>>(d_Y, K, ch * 128, d_qcand, d_drow, d_Ecand, M_cur, 1.0f);

@@ -286,32 +286,38 @@ int main(int argc, char ** argv) {
                     for (const auto & mc : cfgs) {
                         ai4_v3_encode_opts o;
                         o.ldlq_mode = mc.md; o.mm_iters = mc.mm; o.refine_passes = 2; o.hess_scale = true;
-                        std::vector<uint8_t> c_buf(nb), g_buf(nb), g_buf2(nb);
-                        float ms = 0.0f, ms2 = 0.0f;
+                        std::vector<uint8_t> c_buf(nb), g_buf(nb), g_buf2(nb), g_cp_buf(nb);
+                        float ms = 0.0f, ms2 = 0.0f, ms_cp = 0.0f;
                         if (!ai4_v3_cpu_encode_tensor_ex(t, Wp.data(), M_p, Kp, &plan, nullptr, o, c_buf.data(), nb) ||
                             ai4_v3_cuda_encode_tensor_ex(t, Wp.data(), M_p, Kp, &plan_gpu, nullptr, o, g_buf.data(), nb, &ms) != 0 ||
-                            ai4_v3_cuda_encode_tensor_ex(t, Wp.data(), M_p, Kp, &plan_gpu, nullptr, o, g_buf2.data(), nb, &ms2) != 0) {
+                            ai4_v3_cuda_encode_tensor_ex(t, Wp.data(), M_p, Kp, &plan_gpu, nullptr, o, g_buf2.data(), nb, &ms2) != 0 ||
+                            ai4_v3_cuda_encode_tensor_ex(t, Wp.data(), M_p, Kp, &plan, nullptr, o, g_cp_buf.data(), nb, &ms_cp) != 0) {
                             ++failures; continue;
                         }
                         const bool det = (memcmp(g_buf.data(), g_buf2.data(), nb) == 0);
-                        size_t byte_diffs = 0;
-                        for (size_t bi = 0; bi < nb; ++bi) if (c_buf[bi] != g_buf[bi]) ++byte_diffs;
+                        size_t byte_diffs = 0, same_plan_diffs = 0;
+                        for (size_t bi = 0; bi < nb; ++bi) {
+                            if (c_buf[bi] != g_buf[bi]) ++byte_diffs;
+                            if (c_buf[bi] != g_cp_buf[bi]) ++same_plan_diffs;
+                        }
                         const double min_c_floor = (t == GGML_TYPE_AIT2_U2 || t == GGML_TYPE_AIT2_U2_512 || t == GGML_TYPE_AIT2_U) ? 0.90 : 0.93;
                         const auto st_c = ai4_v3_verify_dequant_cpu(t, Wp.data(), c_buf.data(), nb, M_p, Kp, min_c_floor, true);
                         const auto st_g = ai4_v3_verify_dequant_cpu(t, Wp.data(), g_buf.data(), nb, M_p, Kp, min_c_floor, true);
                         const double h_c = eval_hess_sqnr_db(t, Wp.data(), c_buf.data(), M_p, Kp, H_full.data());
                         const double h_g = eval_hess_sqnr_db(t, Wp.data(), g_buf.data(), M_p, Kp, H_full.data());
+                        const double h_cp = eval_hess_sqnr_db(t, Wp.data(), g_cp_buf.data(), M_p, Kp, H_full.data());
                         if (mc.md == AI4_V3_LDLQ_BLK128) hdb_blk128_g = h_g;
                         const bool ok = det && st_c.ok && st_g.ok
                                         && std::abs(st_c.sqnr_db - st_g.sqnr_db) < 0.25
-                                        && std::abs(h_c - h_g) < 0.25;
+                                        && std::abs(h_c - h_g) < 0.25
+                                        && std::abs(h_c - h_cp) < 0.10;
                         char gain_str[48] = "";
                         if ((mc.md == AI4_V3_LDLQ_BLK8 || mc.md == AI4_V3_LDLQ_AUTO_BLK8) && hdb_blk128_g > -1e8) {
                             snprintf(gain_str, sizeof(gain_str), " (vs_blk128=%+.2f dB)", h_g - hdb_blk128_g);
                         }
-                        printf("PARITY %-12s K=%-4lld %-9s | H_SQNR: CPU=%.2f GPU=%.2f dB%s | unwt: CPU=%.2f GPU=%.2f dB (cos=%.5f) | diffs=%zu/%zu | det2x=%s | %.2f ms | %s\n",
-                               ggml_type_name(t), (long long) Kp, mc.tag, h_c, h_g, gain_str,
-                               st_c.sqnr_db, st_g.sqnr_db, st_g.min_cos, byte_diffs, nb,
+                        printf("PARITY %-12s K=%-4lld %-9s | H_SQNR: CPU=%.2f GPU=%.2f (cp=%.2f) dB%s | unwt: CPU=%.2f GPU=%.2f dB (cos=%.5f) | diffs=%zu/%zu (same_plan=%zu/%zu) | det2x=%s | %.2f ms | %s\n",
+                               ggml_type_name(t), (long long) Kp, mc.tag, h_c, h_g, h_cp, gain_str,
+                               st_c.sqnr_db, st_g.sqnr_db, st_g.min_cos, byte_diffs, nb, same_plan_diffs, nb,
                                det ? "EXACT" : "DIFF", ms, ok ? "PASS" : "FAIL");
                         if (!ok) ++failures;
                     }

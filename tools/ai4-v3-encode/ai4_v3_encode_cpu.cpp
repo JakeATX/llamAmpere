@@ -1136,7 +1136,7 @@ static void cpu_aif25_encode_chunk128(
                 memcpy(st_out, st_c, sizeof(st_c));
                 memcpy(q_rot128_out, qc, sizeof(qc));
                 memcpy(e, ec, sizeof(ec));
-            } else {
+            } else if (it > 0) {
                 break;
             }
         }
