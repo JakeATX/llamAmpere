@@ -282,8 +282,9 @@ static fattn_sj_kvarn_prefill_plan fattn_sj_kvarn_prefill_make_plan(const int cc
         const int v = value ? atoi(value) : 0;
         return v >= 256 && v % 256 == 0 ? v : 0;
     }();
+    // partial launch uses ncols2 = 8 (early_v = false); padded GQA heads read sinks past dst->src[4]
     const bool chunk_ok = !lse && kv_chunks && dst->src[3] != nullptr && dst->src[3]->ne[2] == 1 && dst->src[3]->ne[3] == 1 &&
-            Q->ne[2] % K->ne[2] == 0 && gqa <= 8 && ggml_is_contiguous(dst);
+            Q->ne[2] % K->ne[2] == 0 && gqa <= 8 && (dst->src[4] == nullptr || gqa == 8) && ggml_is_contiguous(dst);
     // [TRPF] KV chunks: K/V chunk (all heads) + one launch's partials + metas + the running (max, sum) per row
     auto make_chunked = [&]() {
         const size_t n_head = Q->ne[2];
@@ -477,8 +478,13 @@ bool ggml_cuda_flash_attn_ext_sj_kvarn_prefill(ggml_backend_cuda_context & ctx, 
             k.data = K_chunk;
             v.data = K_chunk + elements;
 
-            for (int64_t q0 = 0; q0 < Q->ne[1]; q0 += plan.work_q) {
-                const int64_t qn = std::min<int64_t>(plan.work_q, Q->ne[1] - q0);
+            for (int64_t q0 = 0; q0 < Q->ne[1]; ) {
+                int64_t qn = std::min<int64_t>(plan.work_q, Q->ne[1] - q0);
+                // launch_fattn scans whole 8-row mask tiles (flash_attn_mask_to_KV_max) for qn >= 1024;
+                // the graph's mask has exact height Q->ne[1], so split non-multiple-of-8 slices.
+                if (qn >= 1024 && qn % 8 != 0) {
+                    qn -= qn % 8;
+                }
                 ggml_tensor q = *Q;
                 q.data = (char *) Q->data + q0*Q->nb[1];
                 q.ne[1] = qn;
@@ -514,6 +520,7 @@ bool ggml_cuda_flash_attn_ext_sj_kvarn_prefill(ggml_backend_cuda_context & ctx, 
                 const size_t row0 = size_t(q0)*n_head;
                 ggml_cuda_sj_kvarn_prefill_accumulate(parts, meta, acc + row0*256, acc_meta + row0,
                     int(qn*n_head), c0 == 0, ctx.stream());
+                q0 += qn;
             }
         }
         ggml_cuda_sj_kvarn_prefill_normalize(acc, acc_meta, acc, int(Q->ne[1]*n_head), ctx.stream());
