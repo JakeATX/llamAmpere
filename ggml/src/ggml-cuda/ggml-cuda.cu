@@ -3961,6 +3961,13 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
     }
 }
 
+// [PFGAP-U3] the bf16 dense path takes only a contiguous 2D weight (no strided bf16 dequantizer for these types)
+// with a contiguous dst, no F32 precision request, and a bf16 copy of at most 512 MiB (a logits-all lm_head stays on MMQ)
+static bool ggml_cuda_dense_tc_fits(const ggml_tensor * src0, const ggml_tensor * dst) {
+    return ggml_prec_get_acc(dst) != GGML_PREC_F32 && src0->ne[2] == 1 && src0->ne[3] == 1 &&
+        ggml_is_contiguous(src0) && ggml_is_contiguous(dst) && ggml_nelements(src0) * 2 <= ((int64_t) 512 << 20);
+}
+
 static ggml_type ggml_cuda_mul_mat_cublas_compute_type(const ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     const ggml_prec prec = ggml_prec_get_acc(dst);
@@ -3968,8 +3975,8 @@ static ggml_type ggml_cuda_mul_mat_cublas_compute_type(const ggml_backend_cuda_c
     if (ggml_is_quantized(compute_type) || compute_type == GGML_TYPE_F8_E4M3) {
         compute_type = fast_fp16_hardware_available(cc) ? GGML_TYPE_F16 : GGML_TYPE_F32;
         // [PFGAP-U3] the dense tensor-core path: bf16 data, FP32 accumulate (unless the op asks for F32)
-        if (prec != GGML_PREC_F32 && src0->ne[2] == 1 && src0->ne[3] == 1 && ggml_cuda_dense_tc_wants(src0->type, src1->ne[1])) {
-            return GGML_TYPE_BF16;
+        if (ggml_cuda_dense_tc_fits(src0, dst) && ggml_cuda_dense_tc_wants(src0->type, src1->ne[1])) {
+            compute_type = GGML_TYPE_BF16; // GGML_CUDA_CUBLAS_COMPUTE_TYPE below still overrides it
         }
     } else if (compute_type == GGML_TYPE_F16 && !fast_fp16_hardware_available(cc)) {
         compute_type = GGML_TYPE_F32;
@@ -4607,6 +4614,12 @@ static ggml_cuda_mm_route ggml_cuda_mul_mat_route(const ggml_tensor * src0, cons
     if (ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0)) {
         return GGML_CUDA_MM_ROUTE_MMQ;
     }
+#ifndef GGML_CUDA_FORCE_CUBLAS
+    // GGML_CUDA_DENSE_TC took this weight off MMQ but the bf16 path cannot run it: keep MMQ, as with the switch off
+    if (ggml_cuda_dense_tc_wants(src0->type, ne11) && !ggml_cuda_dense_tc_fits(src0, dst)) {
+        return GGML_CUDA_MM_ROUTE_MMQ;
+    }
+#endif
     return GGML_CUDA_MM_ROUTE_OTHER;
 }
 
@@ -6120,6 +6133,7 @@ static bool ggml_cuda_borrowed_plan(ggml_backend_cuda_context & ctx, const ggml_
         return false;
     }
     const ggml_cuda_draft_graph_scope draft_scope(ggml_cuda_mmq_few_draft_scoped() && ggml_cuda_cgraph_is_draft(graph));
+    ggml_cuda_set_device(ctx.device); // the route below reads per-device state (GGML_CUDA_DENSE_TC) of the current device
     total = largest = GGML_CUDA_BORROWED_BLAS_BYTES;
     const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
     for (int i = 0; i < graph->n_nodes; ++i) {

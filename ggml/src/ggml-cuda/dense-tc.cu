@@ -148,12 +148,14 @@ static void dense_tc_probe(int device, const dense_tc_probe_cfg * cfg, int n_cfg
 static void dense_tc_detect_impl(int device) {
     const int mode = dense_tc_mode();
     const int cc   = ggml_cuda_info().devices[device].cc;
+    // indexed by the physical device: ggml_cuda_dense_tc_wants() reads it via cudaGetDevice()
+    const int phys = ggml_cuda_info().devices[device].physical_device;
     if (mode == 0 || !GGML_CUDA_CC_IS_NVIDIA(cc) || !fast_bf16_hardware_available(cc)) {
-        g_dense_tc[device] = 0;
+        g_dense_tc[phys] = 0;
         return;
     }
     if (mode > 0) {
-        g_dense_tc[device] = 1;
+        g_dense_tc[phys] = 1;
         GGML_LOG_INFO("%s: [DENSE_TC] device %d: bf16 dense prompt matmuls forced on (>= %lld tokens)\n", __func__,
                 device, (long long) dense_tc_min());
         return;
@@ -168,9 +170,9 @@ static void dense_tc_detect_impl(int device) {
     const float t32 = ms[0], t16 = ms[1];
     const float ratio = (t32 > 0.0f && t16 > 0.0f) ? t32/t16 : -1.0f;
     const bool  on    = ratio > 0.0f && ratio < 1.4f;
-    g_dense_tc[device] = on ? 1 : 0;
-    GGML_LOG_INFO("%s: [DENSE_TC] device %d: bf16/FP32-acc vs fp16/fp16-acc time ratio %.2f (%.3f / %.3f ms) -> %s\n",
-            __func__, device, ratio, t32, t16, on ? "bf16 dense prompt matmuls on" : "off (int8 MMQ)");
+    g_dense_tc[phys] = on ? 1 : 0;
+    GGML_LOG_INFO("%s: [DENSE_TC] device %d: bf16/FP32-acc vs fp16/fp16-acc time ratio %.2f (%.3f / %.3f ms) -> %s (>= %lld tokens)\n",
+            __func__, device, ratio, t32, t16, on ? "bf16 dense prompt matmuls on" : "off (int8 MMQ)", (long long) dense_tc_min());
 }
 
 void ggml_cuda_dense_tc_detect(int device) {
