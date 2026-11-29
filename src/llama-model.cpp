@@ -435,6 +435,11 @@ bool llama_tsplit_sjkv_heads_enabled() {
     return on;
 }
 
+// LLAMA_TSPLIT_SJKV_HEADS: the architectures whose SJ-KVaRN attention can be head-split (Qwen 3.5 family layout)
+static bool llama_tsplit_sjkv_arch(llm_arch arch) {
+    return arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN4EXP;
+}
+
 struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const struct ggml_tensor * tensor, void * userdata) {
     const llama_meta_device_get_split_state_userdata * ud = (const llama_meta_device_get_split_state_userdata *) userdata;
     const llama_hparams & hparams = ud->model->hparams;
@@ -635,7 +640,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         // LLAMA_TSPLIT_SJKV_HEADS: the 2-D SJ-KVaRN body [rec_bytes*n_head_kv, n_groups] splits on axis 0 like cache_k
         // (same reference tensor, so the same KV-head units); the rule after the mirror rules keeps it mirrored unless
         // the layer's attention is head-split
-        if (llama_tsplit_sjkv_heads_enabled() && std::regex_match(tensor_name, pattern_sj_body)) {
+        if (llama_tsplit_sjkv_heads_enabled() && llama_tsplit_sjkv_arch(ud->model->arch) && std::regex_match(tensor_name, pattern_sj_body)) {
             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "attn_output.weight", "attn_output_a.weight");
         }
 
@@ -909,8 +914,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     };
     // LLAMA_TSPLIT_SJKV_HEADS: a trunk full-attention layer of an SJ-KVaRN model keeps its attention split by KV heads
     // when every device gets the same whole number of AI+ head units (the descriptor carries one per-device head count)
-    const bool sjkv_arch = ud->model->arch == LLM_ARCH_QWEN3NEXT || ud->model->arch == LLM_ARCH_QWEN35 ||
-                           ud->model->arch == LLM_ARCH_QWEN35MOE || ud->model->arch == LLM_ARCH_QWEN4EXP;
+    const bool sjkv_arch = llama_tsplit_sjkv_arch(ud->model->arch);
     auto sjkv_heads = [&](uint32_t il) -> bool {
         if (!llama_tsplit_sjkv_heads_enabled() || !ud->sj_kvarn || !sjkv_arch || ud->n_devices < 2 ||
                 il >= hparams.n_layer() || hparams.is_recr(il) || hparams.n_head_kv(il) == 0) {

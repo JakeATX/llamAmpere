@@ -1038,17 +1038,28 @@ llama_kv_cache::llama_kv_cache(
 
         // LLAMA_TSPLIT_SJKV_HEADS (opt-in, -sm tensor): the model's split rule (llama-model.cpp sjkv_heads) splits this
         // layer's attention and its cache_k/v by whole KV heads on axis 0; read the per-device head counts off that rule
+        // The flag never falls back silently: a trunk layer under -sm tensor is either head-split here or a named error.
         uint32_t sjkv_hkv_local = 0;
-        if (sj_kvarn.enabled() && llama_tsplit_sjkv_heads_enabled() &&
-                ggml_backend_meta_device_n_devs(ggml_backend_buft_get_device(buft)) > 1) {
-            const size_t n_dev = ggml_backend_meta_device_n_devs(ggml_backend_buft_get_device(buft));
+        if (sj_kvarn.enabled() && llama_tsplit_sjkv_heads_enabled() && model.split_mode() == LLAMA_SPLIT_MODE_TENSOR &&
+                il < hparams.n_layer() && model.get_split_state_ud.n_devices > 1) {
+            const size_t n_dev = model.get_split_state_ud.n_devices;
+            const bool kv_on_meta = ggml_backend_meta_device_n_devs(ggml_backend_buft_get_device(buft)) == n_dev;
             ggml_init_params pp = { ggml_tensor_overhead(), nullptr, true };
             ggml_context_ptr pctx { ggml_init(pp) };
             ggml_tensor * probe = ggml_new_tensor_3d(pctx.get(), layer_type_k, n_embd_k_gqa_eff, 1, n_stream);
             ggml_format_name(probe, "cache_%sk_l%d", name_tag, il);
             const ggml_backend_meta_split_state ss = llama_meta_device_get_split_state(probe,
                     const_cast<llama_meta_device_get_split_state_userdata *>(&model.get_split_state_ud));
-            if (ss.axis == GGML_BACKEND_SPLIT_AXIS_0) {
+            if (ss.axis != GGML_BACKEND_SPLIT_AXIS_0) {
+                throw std::runtime_error(format("LLAMA_TSPLIT_SJKV_HEADS=1: layer %u attention is not head-split (needs a Qwen 3.5 family "
+                        "model, n_head_kv %u divisible by the AI+ head unit times %zu devices, and an even -ts); unset the flag to run it replicated",
+                        il, hparams.n_head_kv(il), n_dev));
+            }
+            if (!kv_on_meta) {
+                throw std::runtime_error(format("LLAMA_TSPLIT_SJKV_HEADS=1: layer %u KV cache is not on the -sm tensor device "
+                        "(--no-kv-offload, a KV buffer override or KV streaming); unset the flag", il));
+            }
+            {
                 const int64_t D = hparams.n_embd_head_k(il);
                 GGML_ASSERT(ss.n_segments == 1 && ss.nr[0] == 1);
                 for (size_t j = 0; j < n_dev; ++j) {
@@ -1057,10 +1068,10 @@ llama_kv_cache::llama_kv_cache(
                     }
                 }
                 sjkv_hkv_local = (uint32_t) (ss.ne[0] / D);
+                // (resident / paged / elastic bodies are refused where the body buffer is chosen: body_ctx != ctx)
                 const char * why = sj_kvarn.edge_layers > 0 ? "--sjkvarn-edge-layers" :
                     sj_wush_host.count((int32_t) il) ? "--sjkvarn-transform (WUSH)" :
-                    llama_lsa_cfg().mode != llama_lsa_config::OFF ? "LSA (LLAMA_LSA_MODE)" :
-                    sj_kvarn.resident_cells ? "--kv-gpu-tokens" : nullptr;
+                    llama_lsa_cfg().mode != llama_lsa_config::OFF ? "LSA (LLAMA_LSA_MODE)" : nullptr;
                 if (why) {
                     throw std::runtime_error(format("LLAMA_TSPLIT_SJKV_HEADS=1 does not support %s yet; unset it to run this attention replicated", why));
                 }
@@ -1068,10 +1079,18 @@ llama_kv_cache::llama_kv_cache(
                     throw std::runtime_error("LLAMA_TSPLIT_SJKV_HEADS: head-split layers need the same KV heads per device");
                 }
                 sj_kvarn_hkv_local = sjkv_hkv_local;
-                n_sjkv_split++;
             }
         }
-        n_sjkv_layers += sj_kvarn.enabled() ? 1 : 0;
+        if (sj_kvarn.enabled()) {
+            // one descriptor serves every layer of this cache: all head-split or none (checked here, before any
+            // per-layer row-count assert could fire on a mixed cache)
+            if ((sjkv_hkv_local != 0) != (n_sjkv_split == n_sjkv_layers) && n_sjkv_layers > 0) {
+                throw std::runtime_error(format("LLAMA_TSPLIT_SJKV_HEADS: layer %u is %shead-split but earlier SJ-KVaRN layers of this cache "
+                        "are %s; the shared descriptor needs all or none", il, sjkv_hkv_local ? "" : "not ", sjkv_hkv_local ? "not" : "split"));
+            }
+            n_sjkv_split  += sjkv_hkv_local ? 1 : 0;
+            n_sjkv_layers += 1;
+        }
 
         // SJ-KVaRN: the K/V tensors hold only the unsealed rows (sink + ring); the body is a separate record pool
         uint32_t kv_rows = sj_kvarn.enabled() ? sj_kvarn.sink + sj_kvarn_cap : kv_size;
@@ -9325,7 +9344,10 @@ void llama_kv_cache::tree1seq_plan(const std::vector<llama_ubatch> & ubatches, c
         if (sj_kvarn.enabled() && t.declined == nullptr) {
             // an F16 sink mirror holds pre-quantization sink rows only for cells < sink, so a tree straddling
             // sink cannot move ring columns (>= sink) into sink slots bit-identically
-            if (sj_kvarn.sink_type == GGML_TYPE_F16 && t.cell0 < sj_kvarn.sink && t.cell0 + (uint32_t) n > sj_kvarn.sink) {
+            if (sj_kvarn_hkv_local && sj_kvarn.sink_type == GGML_TYPE_F16 && t.cell0 < sj_kvarn.sink) {
+                // LLAMA_TSPLIT_SJKV_HEADS: the F16 sink rows are packed per device; the in-sink column move is not ported
+                t.declined = "SJ-KVaRN tree inside the F16 sink with LLAMA_TSPLIT_SJKV_HEADS (per-device sink rows)";
+            } else if (sj_kvarn.sink_type == GGML_TYPE_F16 && t.cell0 < sj_kvarn.sink && t.cell0 + (uint32_t) n > sj_kvarn.sink) {
                 t.declined = "SJ-KVaRN tree straddles the F16 sink boundary";
             } else if ((uint32_t) n > sj_kvarn_cap) {
                 t.declined = "SJ-KVaRN tree exceeds ring capacity";
@@ -9480,7 +9502,7 @@ void llama_kv_cache::tree1seq_compact_rows(
             g.row_bytes.push_back(x->nb[1]);
             if (move_f16_sink) {
                 if (sj_kvarn_hkv_local) {
-                    GGML_ABORT("LLAMA_TSPLIT_SJKV_HEADS=1: tree commit inside the F16 sink is not supported (per-device sink rows)");
+                    GGML_ABORT("LLAMA_TSPLIT_SJKV_HEADS=1: tree commit inside the F16 sink reached commit (the plan declines it)");
                 }
                 // when cell0 + n_cols <= sink, sj_kvarn_ring_row(cell) == cell for both staging and F16 sink
                 g.tensors.push_back(x);
