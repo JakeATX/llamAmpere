@@ -54,6 +54,7 @@ const llama_inklsa_config & llama_inklsa_cfg() {
                 c.on = false;
             }
         }
+        c.host = c.on && inklsa_env("LLAMA_INKLSA_HOST", 0) != 0; // after validation: no host body with LSA off
         return c;
     }();
     static std::atomic<int> logged{-1}; // outside the static init: the muted --fit pass must not use it up

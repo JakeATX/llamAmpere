@@ -38,6 +38,9 @@ struct llama_inklsa_config {
     double  keep_frac = 0.0;   // LLAMA_INKLSA_KEEP_FRAC: keep clamp(max(KEEP, frac x n_kv), KEEP, KEEP_MAX)
     int     pick      = 0;     // LLAMA_INKLSA_PICK: 0 block-mean index; 1 oracle (exact attention mass per block from
                                // every key, same shared pick: diagnostic, reads all of K)
+    bool    host      = false; // LLAMA_INKLSA_HOST=1 (P2, opt-in, needs LLAMA_INKLSA=1 and SJ-KVaRN): the record body of the
+                               // full-attention visits lives in mapped pinned host RAM (CUDA<n>_INKLSA_Host); the ring,
+                               // window copy and index stay on the card, sparse decode reads only the picked records
     bool    comp      = false; // LLAMA_INKLSA_COMP=1 (lossy, opt-in): every eligible block that is not picked joins the
                                // sparse attention as one virtual cell (mean K, mean V, logit + log B), a third LSE term
     // env-override flags so model GGUF metadata applies only when the user did not set an env override

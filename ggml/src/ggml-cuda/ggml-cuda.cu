@@ -2852,6 +2852,67 @@ static ggml_backend_buffer_type_t ggml_backend_cuda_qsa_raw_host_buffer_type(ggm
     return nullptr;
 }
 
+// fork (INKLSA-SJ P2, LLAMA_INKLSA_HOST=1): the SJ-KVaRN record body of Inkling's full-attention visits in mapped
+// pinned host memory. Its CUDA device runs every op on it in place through the host pointer (unified addressing):
+// the sparse decode attention walks only the live (picked) records, so only those cross the bus; dense prefill reads
+// the whole body over PCIe (correct, slower). Host I/O (state save/restore, clear) is plain memcpy.
+static const char * ggml_backend_cuda_inklsa_host_buffer_type_name(ggml_backend_buffer_type_t buft) {
+    GGML_UNUSED(buft);
+    return GGML_CUDA_NAME "_INKLSA_Host";
+}
+
+static bool ggml_backend_buft_is_cuda_inklsa_host(ggml_backend_buffer_type_t buft) {
+    return buft != nullptr && buft->iface.get_name == ggml_backend_cuda_inklsa_host_buffer_type_name;
+}
+
+static ggml_backend_buffer_t ggml_backend_cuda_inklsa_host_buffer_alloc(ggml_backend_buffer_type_t buft, size_t size) {
+    ggml_cuda_set_device((int) (intptr_t) buft->context);
+    void * ptr = nullptr;
+    void * dev_ptr = nullptr;
+    // mapped, not write-combined: the seal kernel writes records in place (see the kv-stream note on WDDM)
+    if (cudaHostAlloc(&ptr, std::max<size_t>(size, 1), cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+        cudaHostGetDevicePointer(&dev_ptr, ptr, 0) != cudaSuccess || dev_ptr != ptr) {
+        (void) cudaGetLastError();
+        if (ptr) { CUDA_CHECK(cudaFreeHost(ptr)); }
+        GGML_LOG_ERROR("%s: cannot map %.2f MiB of pinned INKLSA KV body\n", __func__, size/1048576.0);
+        return nullptr;
+    }
+    ggml_backend_buffer_t buffer = ggml_backend_cpu_buffer_from_ptr(ptr, size);
+    buffer->buft = buft;
+    buffer->iface.free_buffer = ggml_backend_cuda_host_buffer_free_buffer;
+    return buffer;
+}
+
+static ggml_backend_buffer_type_t ggml_backend_cuda_inklsa_host_buffer_type(ggml_backend_dev_t dev) {
+    static std::mutex mutex;
+    static ggml_backend_buffer_type types[GGML_CUDA_MAX_DEVICES];
+    static bool initialized = false;
+    std::lock_guard<std::mutex> lock(mutex);
+    if (!initialized) {
+        for (int i = 0; i < ggml_backend_cuda_get_device_count(); ++i) {
+            types[i] = {
+                /* .iface    = */ {
+                    /* .get_name         = */ ggml_backend_cuda_inklsa_host_buffer_type_name,
+                    /* .alloc_buffer     = */ ggml_backend_cuda_inklsa_host_buffer_alloc,
+                    /* .alloc_buffer_n   = */ NULL,
+                    /* .get_alignment    = */ ggml_backend_cpu_buffer_type()->iface.get_alignment,
+                    /* .get_max_size     = */ NULL,
+                    /* .get_alloc_size   = */ ggml_backend_cpu_buffer_type()->iface.get_alloc_size,
+                    /* .get_alloc_size_n = */ NULL,
+                    /* .is_host          = */ ggml_backend_cpu_buffer_type()->iface.is_host,
+                },
+                /* .device   = */ ggml_backend_reg_dev_get(ggml_backend_cuda_reg(), i),
+                /* .context  = */ (void *) (intptr_t) i,
+            };
+        }
+        initialized = true;
+    }
+    for (int i = 0; i < ggml_backend_cuda_get_device_count(); ++i) {
+        if (types[i].device == dev) { return &types[i]; }
+    }
+    return nullptr;
+}
+
 struct ggml_backend_cuda_kv_stream_runtime {
     int device = 0;
     size_t stage_bytes = 0;
@@ -18892,6 +18953,7 @@ static bool ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 assert(((ggml_backend_buft_is_cuda(node->buffer->buft) ||
                          ggml_backend_buft_is_cuda_kv_stream(node->buffer->buft) ||
                          ggml_backend_buft_is_cuda_qsa_raw_host(node->buffer->buft) ||
+                         ggml_backend_buft_is_cuda_inklsa_host(node->buffer->buft) ||
                          ggml_cuda_qsa_resident_is_buft(node->buffer->buft)) &&
                         node->buffer->buft->device == expected_dev) ||
                        ((integrated || ggml_cuda_host_weights_enabled()) &&
@@ -18902,6 +18964,7 @@ static bool ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                         assert(((ggml_backend_buft_is_cuda(node->src[j]->buffer->buft) ||
                                  ggml_backend_buft_is_cuda_kv_stream(node->src[j]->buffer->buft) ||
                                  ggml_backend_buft_is_cuda_qsa_raw_host(node->src[j]->buffer->buft) ||
+                                 ggml_backend_buft_is_cuda_inklsa_host(node->src[j]->buffer->buft) ||
                                  ggml_cuda_qsa_resident_is_buft(node->src[j]->buffer->buft)) &&
                                 node->src[j]->buffer->buft->device == expected_dev) ||
                                ((integrated || ggml_cuda_host_weights_enabled()) &&
@@ -21201,6 +21264,7 @@ static bool ggml_backend_cuda_device_supports_buft(ggml_backend_dev_t dev, ggml_
         || (ggml_backend_buft_is_cuda_kv_stream(buft) && buft->device == dev)
         || (ggml_cuda_qsa_resident_is_buft(buft) && buft->device == dev)
         || (ggml_backend_buft_is_cuda_qsa_raw_host(buft) && buft->device == dev)
+        || (ggml_backend_buft_is_cuda_inklsa_host(buft) && buft->device == dev)
         || ((integrated || ggml_cuda_host_weights_enabled()) && ggml_backend_buft_is_cuda_host(buft));
 }
 
@@ -21814,6 +21878,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_qsa_raw_host_buffer_type") == 0) {
         return (void *) ggml_backend_cuda_qsa_raw_host_buffer_type;
+    }
+    if (strcmp(name, "ggml_backend_cuda_inklsa_host_buffer_type") == 0) {
+        return (void *) ggml_backend_cuda_inklsa_host_buffer_type;
     }
     if (strcmp(name, "ggml_backend_cuda_qsa_resident_buffer_type") == 0) {
         return (void *) ggml_backend_cuda_qsa_resident_buffer_type;
