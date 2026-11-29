@@ -5027,6 +5027,13 @@ bool llama_kv_cache::sj_kvarn_truncate_body(uint32_t s, uint32_t p0) {
     st.B = st.B_prev = st.B_pending = B_new;
     st.draining = false;
     st.N = std::min<uint32_t>(st.N, p0);
+    // [W-REC-5 ring_lo] LLAMA_SJKVARN_RINGLO_RESET=1 (default off, own SJ-KVaRN identity gate): ring_lo is the lowest cell whose
+    // staging rows the ring holds. After the cut nothing below N is held above a stale ring_lo, and the re-prefill rewrites the
+    // rows from N up, so a ring_lo above the new N is lowered to N (without the reset it stays high: conservative, later cuts reopen less)
+    static const bool ringlo_reset = [] { const char * e = getenv("LLAMA_SJKVARN_RINGLO_RESET"); return e && atoi(e) != 0; }();
+    if (ringlo_reset && st.ring_lo > st.N) {
+        st.ring_lo = st.N;
+    }
     return true;
 }
 
