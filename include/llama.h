@@ -683,6 +683,10 @@ extern "C" {
     // the fold is done; decode, encode, synchronize and every state call of the context wait for it first.
     LLAMA_API int32_t  llama_gdn_fold_ahead(struct llama_context * ctx, const llama_seq_id * seqs, int32_t n_seqs);
     LLAMA_API void     llama_gdn_fold_wait (struct llama_context * ctx);
+    // bytes one more recurrent-state snapshot (n_rs_seq + 1) costs per sequence on this model: conv state + full
+    // recurrent state per recurrent layer at type_s, or with gdn_replay the per-token replay ingredients instead of
+    // the state; 0 for a model without recurrent layers
+    LLAMA_API size_t   llama_model_rs_seq_bytes(const struct llama_model * model, enum ggml_type type_s, bool gdn_replay);
     // widest batch (tokens per sequence) whose whole length can be rolled back in place on a recurrent/hybrid
     // context (LLAMA_RS_KEEP_BASE=1, ring layout); 0 = not available
     LLAMA_API uint32_t llama_n_rs_keep_base(void);

@@ -3284,8 +3284,12 @@ private:
             const bool snap = snap_dft || rtb::copy_snap::eligible(rtb::copy_snap::requested(), mtp,
                     params.speculative.has_dft(), params.n_parallel);
             params.speculative.copy_snap = false; // (a resume resolves it again)
+            // LLAMA_RTB_COPYCTL_DFLASH=1 (COPYFIX item 2, default off): the controller default also serves a DFlash
+            // drafter with one slot (its n_rs_seq raise is budgeted in common_init, LLAMA_RTB_COPYCTL_RSBUDGET)
+            const bool dflash_ctl = first_def > 0 && rtb::env_on("LLAMA_RTB_COPYCTL_DFLASH") && params.speculative.has_dft() &&
+                    std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) != types.end();
             params.speculative.copy_first = common_speculative_copy_params::resolve_first(
-                    params.speculative.copy_first, (dspark || snap) && params.n_parallel == 1, first_def);
+                    params.speculative.copy_first, (dspark || snap || dflash_ctl) && params.n_parallel == 1, first_def);
             // INKCOPY gate (HOME 3090 Ti, 4/4, DSpark d4): edit/quote tasks +33% but normal chat not faster (3K +0.2%,
             // 100K -2.4% over 6 seeds), so auto stays off; opt in with --spec-copy-first 32 or LLAMA_SPEC_COPY_FIRST=32
             // an explicit N needs a drafter a span can stand in for, else it would only raise n_rs_seq / outputs
@@ -3383,6 +3387,34 @@ private:
             }
         }
 
+        {
+            // LLAMA_RTB_COPYCTL_WSTABLE (COPYFIX item 3, default off): with copy-first on, verify widths 9..64 (the
+            // copy rounds; drafter rounds are <= 8 rows) run as width-stable slices, so a copy verify gives the same
+            // logits as a drafter-width one. 1 = bits 1..32 (63), any other number = the GGML_CUDA_WSTABLE mask. A set
+            // GGML_CUDA_WSTABLE wins. Bit 64 (AI+ dense products, W-WSTABLE-AI) is left out of 1 until its 24dense
+            // KLD and speed gate is in: pass 127 to include it. Bit 128 (graph form, W-WSTABLE-GRAPH; needs 32) likewise:
+            // pass 255. The mask is read at the first CUDA op, after this point.
+            const char * ws = std::getenv("LLAMA_RTB_COPYCTL_WSTABLE");
+            if (params.speculative.copy_first > 0 && ws != nullptr && ws[0] != '\0' && std::strcmp(ws, "0") != 0) {
+                const char * cur = std::getenv("GGML_CUDA_WSTABLE");
+                char * end = nullptr;
+                const unsigned long m = std::strcmp(ws, "1") == 0 ? 63ul : std::strtoul(ws, &end, 0);
+                if (std::strcmp(ws, "1") != 0 && (end == ws || *end != '\0' || m == 0)) {
+                    SRV_WRN("copy-first: LLAMA_RTB_COPYCTL_WSTABLE=%s is not 1 or a nonzero mask; width-stable verify stays off\n", ws);
+                } else if (cur == nullptr || cur[0] == '\0') {
+                    const std::string mask = std::to_string(m);
+                    common_set_env("GGML_CUDA_WSTABLE", mask);
+                    SRV_INF("copy-first: width-stable verify on (GGML_CUDA_WSTABLE=%s, verify widths 9..64; all batches of 9..64 rows, "
+                            "prompt tails included)\n", mask.c_str());
+                    if (params.speculative.copy_first > 63) {
+                        SRV_WRN("copy-first: max span %d verifies %d rows, over the 64 rows width-stable verify covers; "
+                                "spans over 63 are not width-stable\n", params.speculative.copy_first, params.speculative.copy_first + 1);
+                    }
+                } else {
+                    SRV_INF("copy-first: GGML_CUDA_WSTABLE=%s already set, LLAMA_RTB_COPYCTL_WSTABLE ignored\n", cur);
+                }
+            }
+        }
 #if !defined(_WIN32)
         // copy mode: a wide verify batch keeps its pre-round recurrent plane, so a block miss needs no checkpoint
         // (LLAMA_RS_KEEP_BASE=0 in the environment keeps the per-round checkpoint)

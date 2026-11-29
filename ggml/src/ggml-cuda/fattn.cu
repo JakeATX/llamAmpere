@@ -6,6 +6,7 @@
 #include "fattn-mma-sjkvarn.cuh"
 #include "fattn-sjkvarn-rot.cuh"
 #include "fattn-sjkvarn-v16.cuh"
+#include "fattn-sjkvarn-v78.cuh"
 #include "fattn-sjkvarn-w8.cuh"
 #include "fattn-sjkvarn-ms.cuh"
 #include "fattn-sjkvarn-msf.cuh"
@@ -27,6 +28,8 @@
 #include "inkgqa.cuh"
 #include "inksjd128.cuh"
 #include "ggml-fa-mask.h"
+#include "wstable-winattn.cuh"
+#include "wstable-farattn.cuh"
 
 #include <algorithm>
 #include <cstdlib>
@@ -4776,7 +4779,8 @@ static bool ggml_cuda_fattn_sj_kvarn_rot_in_kernel(ggml_backend_cuda_context & c
     GGML_UNUSED(ctx);
     // 4/4: the single-pass V16 / W8 compact kernels (GGML_SJKVARN_V16 / GGML_SJKVARN_W8) rotate in-kernel too, as do
     // the opt-in direct verify / PV16 stream paths (GGML_SJKVARN_DIRECT_VERIFY / GGML_SJKVARN_STREAM_PV16)
-    if (ggml_cuda_flash_attn_ext_sj_kvarn_v16_supported(dst) || ggml_cuda_flash_attn_ext_sj_kvarn_w8_supported(dst) ||
+    if (ggml_cuda_flash_attn_ext_sj_kvarn_v16_supported(dst) || ggml_cuda_flash_attn_ext_sj_kvarn_v78_supported(dst) ||
+        ggml_cuda_flash_attn_ext_sj_kvarn_w8_supported(dst) ||
         ggml_cuda_flash_attn_ext_sj_kvarn_direct_verify_applies(dst) ||
         ggml_cuda_flash_attn_ext_sj_kvarn_stream_pv16_applies(dst) ||
         ggml_cuda_flash_attn_ext_sj_kvarn_wide_verify_applies(dst)) {
@@ -5165,6 +5169,9 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         if (ggml_cuda_inkattn_ragrel_try(ctx, dst)) { // [INKRAGREL] ragged multi-stream INKREL (inkattn-ragrel.cu, GGML_CUDA_INKATTN_RAGREL=1)
             return;
         }
+        if (ggml_cuda_wstable_winattn_try(ctx, dst)) {
+            return;
+        }
         // [INKGQA] GQA-group prefill (inkgqa.cu): the INKREL factor form, and table nodes under GGML_CUDA_INKGQA_SWA=1
         if (ggml_cuda_inkgqa_inkrel_try(ctx, dst)) {
             return;
@@ -5241,6 +5248,12 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         if (ggml_cuda_flash_attn_ext_sj_kvarn_inksj_prefill(ctx, dst)) {
             return;
         }
+        // [WSTABLEFIX] GGML_CUDA_WSTABLE bit 16 (off by default): width-stable far attention before the 9..64-row
+        // branches below and before the separate-pass rotation split, so a fused-rotation node (INKKV v2 far node, with
+        // its LSE output) runs as the <= 8-row decode launches a narrow verify runs; returns false at once with the flag off
+        if (ggml_cuda_wstable_farattn_try(ctx, dst, ggml_cuda_fattn_sj_kvarn_rot_in_kernel)) {
+            return;
+        }
         if (ggml_cuda_fattn_sj_kvarn_rot(dst) && !ggml_cuda_fattn_sj_kvarn_rot_in_kernel(ctx, dst)) {
             // separate passes around this same dispatch, on a copy of the node without the flag
             ggml_cuda_flash_attn_ext_sj_kvarn_rot_unfused(ctx, dst, ggml_cuda_flash_attn_ext);
@@ -5277,6 +5290,10 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             ggml_cuda_flash_attn_ext_sj_kvarn_v16(ctx, dst);
             return;
         }
+        if (ggml_cuda_flash_attn_ext_sj_kvarn_v78_supported(dst)) {
+            ggml_cuda_flash_attn_ext_sj_kvarn_v78(ctx, dst);
+            return;
+        }
         if (ggml_cuda_flash_attn_ext_sj_kvarn_w8_supported(dst)) {
             ggml_cuda_flash_attn_ext_sj_kvarn_w8(ctx, dst);
             return;
@@ -5295,6 +5312,10 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             return;
         }
         GGML_ASSERT(false && "ragged multi-plane FLASH_ATTN_EXT node refused by INKATTN-RAG");
+    }
+
+    if (ggml_cuda_wstable_winattn_try(ctx, dst)) {
+        return;
     }
 
     // fork (INKATTN): GQA-grouped tensor-core decode for D 128 F16 K/V, g*T <= 16 (GGML_CUDA_INKATTN=0 = off)

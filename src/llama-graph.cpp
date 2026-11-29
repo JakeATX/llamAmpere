@@ -4402,7 +4402,10 @@ ggml_tensor * llm_graph_context::build_moe_reduce(ggml_tensor * experts, ggml_te
         return !value || atoi(value) != 0;
     }();
     // Small verify batches avoid one add launch per expert. Keep warmup's wider routing unchanged.
-    const bool reduce_verify = small_reduce && n_tokens <= 8 && n_expert_used_il == n_expert_used;
+    // W-WSTABLE-GRAPH: GGML_CUDA_WSTABLE bit 128 keeps the SUM_ROWS form at 9..64 tokens, so a copy-first verify sums
+    // the 8 expert outputs in the order a <= 8-token verify does (not the sequential ADD chain)
+    const bool reduce_verify = small_reduce && n_expert_used_il == n_expert_used &&
+        (n_tokens <= 8 || llama_wstable_graph(n_tokens, "moe expert sum (SUM_ROWS)"));
     ggml_tensor * moe_out;
     if (n_expert_used_il == 1) {
         moe_out = ggml_cont(ctx0, ggml_view_2d(ctx0, experts, n_embd, n_tokens, experts->nb[2], 0));
@@ -10984,6 +10987,39 @@ static bool llama_inkattn_rel_on() {
         return !(a && *a && atoi(a) == 0) && !(b && *b && atoi(b) == 0);
     }();
     return on;
+}
+
+uint32_t llama_wstable_mask() {
+    // read on every call (cheap, graph build only), not cached: the server may set GGML_CUDA_WSTABLE after model load
+    const char * e = getenv("GGML_CUDA_WSTABLE");
+    if (e == nullptr || *e == '\0') {
+        return 0u;
+    }
+    char * end = nullptr;
+    const unsigned long v = strtoul(e, &end, 0);
+    return (end == e || *end != '\0') ? 0u : (uint32_t) (v & 0xFFu);
+}
+
+bool llama_wstable_graph(int64_t n_tokens, const char * what) {
+    if (n_tokens <= 8 || n_tokens > LLAMA_WSTABLE_MAX_T || (llama_wstable_mask() & LLAMA_WSTABLE_GRAPH) == 0u) {
+        return false;
+    }
+    // log once per call site (`what` is a literal), so a gate log shows every engaged form
+    static std::atomic<const char *> seen[4] = {};
+    for (auto & s : seen) {
+        const char * cur = s.load();
+        if (cur == what) {
+            break;
+        }
+        if (cur == nullptr && s.compare_exchange_strong(cur, what)) {
+            LLAMA_LOG_INFO("WSTABLE graph (bit 128): %s at T=%lld keeps the <= 8-token form\n", what, (long long) n_tokens);
+            break;
+        }
+        if (cur == what) {
+            break;
+        }
+    }
+    return true;
 }
 
 // INKATTN minimum cache depth. Default 0 = every depth: with INKGLUE RELTAB (the rel table in one launch) INKATTN is

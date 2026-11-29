@@ -15545,6 +15545,30 @@ void llama_gdn_fold_wait(llama_context * ctx) {
     }
 }
 
+size_t llama_model_rs_seq_bytes(const llama_model * model, ggml_type type_s, bool gdn_replay) {
+    if (model == nullptr) {
+        return 0;
+    }
+    const bool all = llm_arch_is_recurrent(model->arch);
+    if (!all && !llm_arch_is_hybrid(model->arch)) {
+        return 0;
+    }
+    const auto & hp = model->hparams;
+    size_t bytes = 0;
+    for (uint32_t il = 0; il < hp.n_layer(); ++il) {
+        if (!all && !hp.is_recr(il)) {
+            continue;
+        }
+        bytes += (size_t) hp.n_embd_r(il) * sizeof(float); // conv state rows are always F32
+        if (hp.ple_conv_state() > 0 && hp.is_ple(il)) {
+            bytes += (size_t) hp.ple_conv_state() * sizeof(float); // PLE conv rows share the (1 + n_rs_seq) layout
+        }
+        const uint32_t ingr = gdn_replay ? hp.n_embd_s_ingredient(il) : 0;
+        bytes += ingr > 0 ? (size_t) ingr * sizeof(float) : ggml_row_size(all ? GGML_TYPE_F32 : type_s, hp.n_embd_s(il));
+    }
+    return bytes;
+}
+
 bool llama_gdn_replay_enabled(const llama_context * ctx) {
     return ctx != nullptr && ctx->is_gdn_replay();
 }

@@ -1310,7 +1310,7 @@ bool common_params_should_fit_device_memory(const common_params & params);
 
 // apply --fit to mparams and cparams, no-op if params.fit_params is false
 void common_fit_apply(common_params & params, struct llama_model_params & mparams, struct llama_context_params & cparams,
-        bool * verify_compact_fit_safe = nullptr);
+        bool * verify_compact_fit_safe = nullptr, size_t * verified_free_min_out = nullptr);
 
 struct llama_model * common_model_load(const std::vector<std::string> & paths, const struct llama_model_params & mparams);
 
