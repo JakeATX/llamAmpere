@@ -100,7 +100,8 @@ static void w8_launch_impl(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
     launch_fattn<D, NCOLS2, NCOLS2>(ctx, dst, kernel, W8_WARPS, shared, UNIT,
         /*need_f16_K=*/false, /*need_f16_V=*/false, /*stream_k=*/false, /*use_sparse=*/false, WARP_SIZE,
-        nullptr, nullptr, pb, /*async_kv_preload=*/false, /*sj_fill_kv_splits=*/1);
+        nullptr, nullptr, pb, /*async_kv_preload=*/false, /*sj_fill_kv_splits=*/1,
+        /*skip_dead_tiles=*/false, /*sj_fill_route=*/SJ_FILL_ROUTE_W8);
 }
 
 template <bool raw_k>

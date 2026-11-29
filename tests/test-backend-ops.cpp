@@ -18375,6 +18375,28 @@ struct test_flash_attn_ext_sj_fill : public test_flash_attn_ext_sj_kvarn {
     }
 };
 
+// ARG-3 (W-REC-4d): Inkling-shaped SJ-KVaRN nodes at depth (24 packed heads over 4 KV heads, tq6_0 ring). mode 0 + LSE + inksj
+// + fused rotation = the far node of the 24ink far/near split, i.e. the deep decode / verify route (fast kernel at 2..8 rows,
+// stream kernel at 1 row); mode 10 = per-q-head relative-bias mask + zero sinks (MMA tile kernel, the dense node).
+// Run with and without GGML_CUDA_SJ_FILL=1: both must match the CPU reference.
+struct test_flash_attn_ext_sj_fill_tile : public test_flash_attn_ext_sj_kvarn {
+    const int64_t n_kv;
+
+    test_flash_attn_ext_sj_fill_tile(int64_t n_q, int64_t n_kv, int mode, int rot)
+        : test_flash_attn_ext_sj_kvarn(n_q, 24, 4, std::max<int64_t>(0, n_kv - 128 - 4096)/128,
+                                     n_kv - 128 - 128*(std::max<int64_t>(0, n_kv - 128 - 4096)/128), false, false, GGML_TYPE_TQ6_0,
+                                     128, true, GGML_TYPE_F32, 4, 4, rot, 0, mode),
+          n_kv(n_kv) {
+        sinks_only = mode == 10;
+        lse_out    = mode == 0;
+        inksj      = mode == 0;
+    }
+
+    std::string vars() override {
+        return test_flash_attn_ext_sj_kvarn::vars() + ",sj_fill_tile=1,n_kv=" + std::to_string(n_kv);
+    }
+};
+
 static void add_sj_fill_cases(std::vector<std::unique_ptr<test_case>> & cases, bool perf) {
     for (int64_t n_kv : {4096, 32768, 102400}) {
         for (int64_t n_q : {1, 2, 4, 8, 9, 12, 16}) {
@@ -18388,6 +18410,14 @@ static void add_sj_fill_cases(std::vector<std::unique_ptr<test_case>> & cases, b
         for (int64_t n_q : {3, 5, 6, 7, 12, 16}) {
             cases.emplace_back(new test_flash_attn_ext_sj_fill(n_q, 32768, 1, true));
             cases.emplace_back(new test_flash_attn_ext_sj_fill(n_q, 32768, 4, true));
+        }
+        for (int64_t n_kv : {32768, 102400}) {
+            for (int64_t n_q : {1, 5, 8}) {
+                cases.emplace_back(new test_flash_attn_ext_sj_fill_tile(n_q, n_kv, 10, 0));
+            }
+            for (int64_t n_q : {1, 5, 8}) {
+                cases.emplace_back(new test_flash_attn_ext_sj_fill_tile(n_q, n_kv, 0, 1));
+            }
         }
     }
 }
