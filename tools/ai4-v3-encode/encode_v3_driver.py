@@ -1275,7 +1275,7 @@ def main() -> int:
     ap.add_argument("--require-full-hess", action="store_true", help="Require full Hessian (.triu.f32 / .f64.bin) for every recipe tensor (forbid .diag.f64 fallback)")
     ap.add_argument("--allow-unweighted", action="store_true", help="Allow tensors with no matching Hessian in --hess-dir to encode unweighted")
     ap.add_argument("--allow-hess-fallback", action="store_true", help="Allow CLI adaptive damping to fall back from Hessian to unweighted (default: FAIL)")
-    ap.add_argument("--ldlq-mode", default="auto", choices=["auto", "blk128", "mm", "sub16", "sub32"], help="Intra-128 Hessian-LDLQ mode (default: auto)")
+    ap.add_argument("--ldlq-mode", default="auto", choices=["auto", "blk128", "blk8", "auto_blk8", "mm", "sub16", "sub32"], help="Intra-128 Hessian-LDLQ mode (default: auto)")
     ap.add_argument("--mm-iters", type=int, default=2, help="Intra-128 MM-Viterbi proximal iterations")
     ap.add_argument("--refine-passes", type=int, default=2, help="Span scale + Viterbi refinement passes (1 or 2)")
     ap.add_argument("--cos-guard", type=float, default=0.945, help="CLI adaptive-damping unweighted min_cos guard (decoupled from post-assembly floors)")
@@ -1506,6 +1506,10 @@ def main() -> int:
                             raise RuntimeError(
                                 f"ai4-v3-encode failed on {name} ({fmt}, chunk row0={row0} m={m_cur}/{M_total} K={K}) rc={proc.returncode}"
                             )
+                        if proc.stderr:
+                            for sline in proc.stderr.splitlines():
+                                if any(tok in sline for tok in ("ADAPTIVE_DAMP", "WARN:", "blk8 LDLQ engaged")):
+                                    print(f"    [cli-stderr:{name}] {sline}", file=sys.stderr, flush=True)
                         parsed = parse_cli_encode_summary(proc.stdout)
                         actual_htag = parsed["actual_htag"]
                         used_damp = float(parsed["used_damp"])
