@@ -1540,6 +1540,7 @@ struct server_slot {
 
         mem.seq_rm(id, -1, -1);
 
+        llama_state_seq_flush(ctx_tgt); // [CKPTASYNC] land any pending copy before checkpoints are freed
         prompt.clear();
         bump_prompt_state();
     }
@@ -2099,6 +2100,7 @@ struct server_slot {
             sj_kvarn_idle_pending = sj_kvarn_accepted_end >= 0 && !task->is_child();
             state = SLOT_STATE_IDLE;
 
+            llama_state_seq_flush(ctx_tgt); // [CKPTASYNC] land any pending copy before ckpt_spare is freed
             ckpt_spare = {};
             ckpt_prefault_end(false);
 
@@ -2406,6 +2408,7 @@ struct server_slot {
         mem.seq_rm(other.id,     -1, -1);
         mem.seq_cp(id, other.id, -1, -1);
 
+        llama_state_seq_flush(ctx_tgt); // [CKPTASYNC] checkpoint bytes must land before cloning
         other.prompt = prompt.clone();
         other.bump_prompt_state();
     }
@@ -2420,6 +2423,7 @@ struct server_slot {
 
         other.stats = stats;
 
+        llama_state_seq_flush(ctx_tgt); // [CKPTASYNC] checkpoint bytes must land before cloning
         other.prompt = prompt.clone();
         other.bump_prompt_state();
         other.init_sampler();
@@ -9293,6 +9297,7 @@ private:
 
                             {
                                 // erase any checkpoints with pos_max > pos_next, or that cover tokens not shared with the new prompt
+                                llama_state_seq_flush(ctx_tgt); // [CKPTASYNC] land any pending copy before evicting checkpoints
                                 for (auto it = slot.prompt.checkpoints.begin(); it != slot.prompt.checkpoints.end();) {
                                     const auto & cur = *it;
                                     if (cur.pos_max > pos_next || cur.n_tokens > n_prefix) {
@@ -9324,6 +9329,7 @@ private:
                                 if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART && !slot.prompt.tokens.has_mtmd) {
                                     n_past = (int32_t) slot.prompt.tokens.size_up_to_pos(f);
                                     SLT_INF(slot, "edited prompt reaches sealed SJ-KVaRN rows; truncating at group boundary %d (n_past = %d)\n", f, n_past);
+                                    llama_state_seq_flush(ctx_tgt); // [CKPTASYNC] land any pending copy before erasing checkpoints
                                     for (auto it = slot.prompt.checkpoints.begin(); it != slot.prompt.checkpoints.end();) {
                                         it = it->pos_max > f ? slot.prompt.checkpoints.erase(it) : std::next(it);
                                     }
