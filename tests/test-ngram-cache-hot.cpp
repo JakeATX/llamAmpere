@@ -697,6 +697,38 @@ static void test_bounded_missing_sync() {
     printf("  bounded missing-file sync ranks all cold entries before pruning: OK\n");
 }
 
+static void test_bounded_edit_retires_cold() {
+    const auto path = tmp_path("bounded-edit.bin");
+    const llama_token a[] = {1}, b[] = {2}, c[] = {3};
+    common_ngram_cache full;
+    full[common_ngram(a, 1)][7] = 100;
+    full[common_ngram(b, 1)][8] = 90;
+    full[common_ngram(c, 1)][9] = 80;
+    std::string err;
+    assert(common_ngram_cache_save_file(full, path, VOCAB, err));
+    for (bool merge : {false, true}) {
+        common_ngram_cache hot;
+        common_ngram_cache_cold cold;
+        assert(common_ngram_cache_load_file_hot(path, hot, cold, 0.25, 0, VOCAB, err, 3, 3) == COMMON_NGRAM_CACHE_LOAD_OK);
+        common_ngram_cache_limits limits(hot, 3, 3);
+        if (merge) {
+            common_ngram_cache extra;
+            extra[common_ngram(a, 1)][10] = 1;
+            common_ngram_cache_merge(hot, extra, 2, &limits, &cold);
+        } else {
+            std::vector<llama_token> inp = {1, 10};
+            common_ngram_cache_update(hot, 1, 1, inp, 1, false, 2, nullptr, &limits, &cold);
+        }
+        assert(cold.empty() && limits.continuations_left == 0);
+        assert(same_cache(hot, full));
+        common_ngram_cache context, stat;
+        std::vector<llama_token> inp = {60, 3}, draft = {3};
+        common_ngram_cache_draft(inp, draft, 1, 1, 1, context, hot, stat, &cold);
+        assert(same_cache(hot, full));
+    }
+    printf("  bounded edits retire cold entries before learning and later drafting: OK\n");
+}
+
 int main(void) {
     g_dir = fs::temp_directory_path() / ("test-ngram-cache-hot-" + std::to_string((long long) std::random_device{}()));
     fs::create_directories(g_dir);
@@ -720,6 +752,7 @@ int main(void) {
     test_load_quotas(full_dyn, path_dyn);
     test_promoted_quota();
     test_bounded_missing_sync();
+    test_bounded_edit_retires_cold();
     test_sync_and_lifetime(full_dyn, path_dyn);
     test_checkpoint_cycle(full_dyn, path_dyn);
     test_in_place_rewrite(full_dyn, path_dyn);

@@ -57,7 +57,8 @@ void common_ngram_cache_update(common_ngram_cache & ngram_cache, int ngram_min, 
                               std::vector<llama_token> & inp, int nnew, bool print_progress, size_t n_max,
                               const common_ngram_cache * admitted, common_ngram_cache_limits * limits, common_ngram_cache_cold * cold) {
     if (cold && (limits || n_max)) {
-        cold->materialize_into(ngram_cache, n_max, limits);
+        cold->materialize_into(ngram_cache, 0, limits);
+        cold->clear();
     }
     const int64_t t_start_ms = ggml_time_ms();
     const int64_t inp_size = inp.size();
@@ -999,7 +1000,8 @@ common_ngram_cache common_ngram_cache_load(const std::string & filename) {
 void common_ngram_cache_merge(common_ngram_cache & ngram_cache_target, common_ngram_cache & ngram_cache_add, size_t n_max,
         common_ngram_cache_limits * limits, common_ngram_cache_cold * cold) {
     if (cold && (limits || n_max)) {
-        cold->materialize_into(ngram_cache_target, n_max, limits);
+        cold->materialize_into(ngram_cache_target, 0, limits);
+        cold->clear();
     }
     for (const auto & ngram_part : ngram_cache_add) {
         const common_ngram & ngram = ngram_part.first;
