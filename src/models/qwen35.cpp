@@ -1428,7 +1428,7 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
             // named after slicing, so the row view does not inherit the block's name
             ggml_set_name(cur_c, "mtp_chain_merged_first");
             static std::atomic<int> logged_merge{-1};
-            if (llama_log_once(logged_merge)) {
+            if (!is_reserve && llama_log_once(logged_merge)) {
                 // WARN, not INFO: the common log callback maps library INFO to trace verbosity, so an INFO line never
                 // reaches a default server log and the gate's ENGAGED count reads 0 even when the merge runs
                 LLAMA_LOG_WARN("%s: MTP chain merge ENGAGED (LLAMA_MTP_CHAIN_MERGE=1): %lld catch-up rows + the first chain "
