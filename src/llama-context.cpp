@@ -2391,8 +2391,12 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
             const char * bu = getenv("LLAMA_ELASTIC_KV_BOOT_UB");
             const long   n  = on && atoi(on) != 0 && bu && bu[0] ? strtol(bu, nullptr, 10) : 0;
             if (n >= 256 && (uint32_t) n < cparams.n_ubatch) {
-                sched_reserve_tokens = (uint32_t) n;
-                LLAMA_LOG_WARN("%s: [ELASTICKV] boot prompt reserve %ld rows (ceiling -ub %u on lent KV pages)\n", __func__, n, cparams.n_ubatch);
+                if (!dynamic_ubatch) {
+                    LLAMA_LOG_WARN("%s: [ELASTICKV] LLAMA_ELASTIC_KV_BOOT_UB=%ld ignored: requires LLAMA_DEEPCTX_LADDER=1\n", __func__, n);
+                } else {
+                    sched_reserve_tokens = (uint32_t) n;
+                    LLAMA_LOG_WARN("%s: [ELASTICKV] boot prompt reserve %ld rows (ceiling -ub %u on lent KV pages)\n", __func__, n, cparams.n_ubatch);
+                }
             }
         }
         if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT) {

@@ -128,6 +128,7 @@ void ggml_cuda_elastic_destroy(ggml_cuda_elastic * e) {
 
 void ggml_cuda_elastic_clear(ggml_cuda_elastic * e, uint8_t value) {
     ggml_cuda_set_device(e->device);
+    CUDA_CHECK(cudaDeviceSynchronize());
     e->value = value;
     for (size_t i = 0; i < e->mapped.size();) {
         if (!e->mapped[i]) {

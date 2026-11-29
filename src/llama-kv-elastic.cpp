@@ -154,30 +154,37 @@ static size_t elastic_gpu_free(const std::vector<ggml_backend_t> & backends, ggm
 }
 
 // the prompt compute buffer grown past its boot rows on VRAM the KV lent (dynamic ub ladder) gives it back: halve the rows
-// down to the boot reserve until `bytes` are free. False if the rows are at the boot reserve already.
+// down to the boot reserve until `bytes` additional bytes are free. False if the rows are at the boot reserve already.
 bool llama_context::elastic_kv_shrink_compute(size_t bytes) {
     if (!dynamic_ubatch || elastic_boot_rows == 0 || sched_reserve_tokens <= elastic_boot_rows) {
         return false;
     }
     const int64_t  t0   = ggml_time_us();
     const uint32_t rows0 = sched_reserve_tokens;
+    const size_t   want_free = elastic_gpu_free(backend_ptrs, backend_tsplit_sampler) + bytes;
     synchronize();
     for (ggml_backend_t backend : backend_ptrs) {
         auto dev = ggml_backend_get_device(backend);
         if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
             continue;
         }
+        using trim_fn  = size_t (*)(ggml_backend_t);
         using reset_fn = bool (*)(ggml_backend_t);
-        auto reset = (reset_fn) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_graph_reset");
+        auto reg   = ggml_backend_dev_backend_reg(dev);
+        auto trim  = (trim_fn)  ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_pool_trim");
+        auto reset = (reset_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_graph_reset");
         if (reset && !reset(backend)) {
             return false;
+        }
+        if (trim) {
+            trim(backend);
         }
     }
     for (auto & res : gf_res_prev) {
         res.reset();
     }
     gf_res_prev_active = nullptr;
-    while (sched_reserve_tokens > elastic_boot_rows && elastic_gpu_free(backend_ptrs, backend_tsplit_sampler) < bytes) {
+    while (sched_reserve_tokens > elastic_boot_rows && elastic_gpu_free(backend_ptrs, backend_tsplit_sampler) < want_free) {
         const uint32_t rows = std::max(elastic_boot_rows, sched_reserve_tokens/2);
         sched_reserve_tokens = rows;
         dynamic_ubatch_rows  = rows;
@@ -192,6 +199,8 @@ bool llama_context::elastic_kv_shrink_compute(size_t bytes) {
 }
 
 bool llama_context::elastic_kv_make_room(size_t bytes) {
+    // the free VRAM the KV needs, measured before any give-back below (the PLOAN / KVTAIL steps shrink `bytes`)
+    const size_t want_free = elastic_gpu_free(backend_ptrs, backend_tsplit_sampler) + bytes;
     if (moe_cache && moe_cache->partial()) {
         // fork (PLOAN): the kept bank pages go first; when they cover it nothing else shrinks (as with the whole cache lent)
         const size_t kept = moe_cache->kept_bytes();
@@ -248,23 +257,22 @@ bool llama_context::elastic_kv_make_room(size_t bytes) {
     const size_t size0  = moe_cache->size();
     const size_t slack  = size_t(32) << 20; // page rounding of the pools
     const size_t target = size0 > bytes + slack + ink_loan_boot ? size0 - bytes - slack : ink_loan_boot;
-    const bool was_suspended = moe_cache->suspended();
-    if (!was_suspended) {
-        moe_cache->suspend();
-    }
+    moe_cache->suspend();
     moe_cache->resize(target);
-    bool ok = true;
-    if (!was_suspended) {
+    bool ok = moe_cache->resume();
+    if (!ok && moe_cache->size() > ink_loan_boot) {
+        moe_cache->suspend();
+        moe_cache->resize(ink_loan_boot);
         ok = moe_cache->resume();
-        if (!ok && moe_cache->size() > ink_loan_boot) {
-            moe_cache->suspend();
-            moe_cache->resize(ink_loan_boot);
-            ok = moe_cache->resume();
-        }
     }
     ink_loan_grown = moe_cache->size() > ink_loan_boot;
+    sched_need_reserve = true;
     LLAMA_LOG_WARN("%s: [ELASTICKV] MoE cache %.0f -> %.0f MiB for %.0f MiB of KV records (%.1f ms)%s\n", __func__,
             size0/1048576.0, moe_cache->size()/1048576.0, bytes/1048576.0, (ggml_time_us() - t0)/1000.0, ok ? "" : ", refill failed");
+    const size_t free1 = elastic_gpu_free(backend_ptrs, backend_tsplit_sampler);
+    if (free1 < want_free) {
+        elastic_kv_shrink_compute(want_free - free1 + (size_t(64) << 20));
+    }
     return ok;
 }
 
@@ -273,7 +281,7 @@ bool llama_context::elastic_kv_prepare(const llama_batch_ext & batch) {
     if (kv == nullptr || !kv->elastic_on()) {
         return true;
     }
-    // positions this call can reach: the end of the longest sequence plus every token of the call
+    // positions this call can reach: the end of the longest sequence or any token in the batch
     llama_pos p_end = 0;
     for (llama_seq_id s = 0; s < (llama_seq_id) n_seq_max(); ++s) {
         p_end = std::max(p_end, memory->seq_pos_max(s) + 1);
@@ -281,7 +289,7 @@ bool llama_context::elastic_kv_prepare(const llama_batch_ext & batch) {
     for (const auto & token : batch.tokens) {
         p_end = std::max(p_end, token.pos[0] + 1);
     }
-    const uint32_t n_pos = (uint32_t) p_end + (uint32_t) batch.tokens.size();
+    const uint32_t n_pos = (uint32_t) p_end;
     const uint32_t want  = kv->elastic_groups_for(n_pos);
     const uint32_t have  = kv->elastic_groups();
     if (want > have) {
