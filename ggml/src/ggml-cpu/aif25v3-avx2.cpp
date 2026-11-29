@@ -101,7 +101,7 @@ static inline int32_t aif25v3_dot_128_q8_scalar_impl(const uint32_t rp[10], cons
 
 #if defined(__AVX2__)
 
-static inline void avx2_decode_ih3_128(const uint32_t rp[10], __m256i (&w_out)[4]) {
+static inline void avx2_decode_ih3_128(const uint32_t rp[10], __m256i w_out[4]) {
     const __m256i v_mul    = _mm256_set1_epi32((int) AIF25_V3_IH3_MUL);
     const __m256i v_sh     = _mm256_setr_epi32(0, 5, 10, 15, 0, 5, 10, 15);
     const __m256i v_0xffff = _mm256_set1_epi32(0xFFFF);
@@ -165,7 +165,7 @@ static inline void avx2_decode_ih3_128(const uint32_t rp[10], __m256i (&w_out)[4
     }
 }
 
-static inline int32_t avx2_dot_ih3_128_predecoded(const __m256i (&w)[4], const int8_t * __restrict__ x128_packed) {
+static inline int32_t avx2_dot_ih3_128_predecoded(const __m256i w[4], const int8_t * GGML_RESTRICT x128_packed) {
     // Each u8 in [0..45], s8 in [-127..127] -> pair sum in [-11430..11430]; sum of 2 pair sums in [-22860..22860] (no s16 saturation).
     const __m256i v_ones = _mm256_set1_epi16(1);
     const __m256i p0 = _mm256_maddubs_epi16(w[0], _mm256_loadu_si256((const __m256i *) (x128_packed +  0)));
@@ -183,7 +183,7 @@ static inline int32_t avx2_dot_ih3_128_predecoded(const __m256i (&w)[4], const i
 
 static void avx2_slab_dot_q8_batch(
         enum ggml_type type,
-        const uint8_t * __restrict__ slab,
+        const uint8_t * GGML_RESTRICT slab,
         int64_t K,
         int nt,
         const int8_t * const * xq_ptrs,
