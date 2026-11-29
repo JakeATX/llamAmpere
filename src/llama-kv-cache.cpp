@@ -2939,7 +2939,10 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
                     if (c == 0) {
                         pos_ok = pos == tr->batch_pos0 && pos_ok;
                     } else {
-                        pos_ok = !ubatch.is_pos_2d() && pos == tr->batch_pos0 + tr->depth[c];
+                        // M-RoPE: a text column carries [p, p, p, 0] (llama_batch_allocr), so p alone places it
+                        const bool text_pos = !ubatch.is_pos_2d() || (!embd && ubatch.pos[i + ubatch.n_tokens] == pos &&
+                                ubatch.pos[i + 2*ubatch.n_tokens] == pos);
+                        pos_ok = text_pos && pos == tr->batch_pos0 + tr->depth[c];
                     }
                 }
                 const bool ok = pos >= 0 && idx < cells.size() && cells.is_empty(idx) && pos_ok;
@@ -9327,9 +9330,7 @@ const char * llama_kv_cache::tree1seq_unsupported() const {
         if (!sj_wush.empty()) {
             return "SJ-KVaRN WUSH transform";
         }
-        if (hparams.n_pos_per_embd() > 1) {
-            return "SJ-KVaRN multi-dimensional positions (M-RoPE)";
-        }
+        // M-RoPE: text only (the server refuses a tree with a projector; find_slot refuses image columns)
         if (llama_lsa_cfg().mode != llama_lsa_config::OFF) {
             return "SJ-KVaRN with LSA sparse attention";
         }

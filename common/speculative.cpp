@@ -2300,7 +2300,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             int32_t n = pos_max_tgt >= 0 ? (int32_t) pos_max_tgt + 1 : (int32_t) dp.pos0;
             // UZU-1T: after a tree path won, its tokens are committed but re-decoded by the target only in the next
             // verify batch (ahead of the anchor); the drafter already holds their features, the anchor sits at pos0
-            if (common_spec_tree_any() && has_rnn_context && (int32_t) dp.pos0 > n) {
+            if (common_spec_tree_any() && (has_rnn_context || tree_dspine) && (int32_t) dp.pos0 > n) {
                 n = (int32_t) dp.pos0;
             }
             if (common_spec_tree_any() && seq_id < (llama_seq_id) tree_margs.size()) {
