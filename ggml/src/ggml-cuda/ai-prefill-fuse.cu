@@ -4,6 +4,7 @@
 //   - Fused RMSNorm(+ADD)*gamma -> AI65NL S128 quantized activation (optional mul_dst FP32 store)
 
 #include "ai-prefill-fuse.cuh"
+#include "ai-prefill-fuse-graph.h"
 #include "ai4.cuh"
 #include "unary.cuh"
 #include "reduce_rows.cuh"
@@ -16,6 +17,8 @@
 namespace {
 
 static std::atomic<uint64_t> g_ai_prefill_f32_skips{ 0 };
+static std::atomic<uint64_t> g_ai_prefill_f32_pin_fb{ 0 };
+static std::atomic<uint64_t> g_ai_prefill_f32_rejects[AI_F32_SKIP_REJ_COUNT] = {};
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
@@ -313,19 +316,58 @@ uint64_t ggml_cuda_ai_prefill_f32_skip_count() {
 
 void ggml_cuda_ai_prefill_f32_skip_reset() {
     g_ai_prefill_f32_skips.store(0, std::memory_order_relaxed);
+    g_ai_prefill_f32_pin_fb.store(0, std::memory_order_relaxed);
+    for (int i = 0; i < AI_F32_SKIP_REJ_COUNT; ++i) {
+        g_ai_prefill_f32_rejects[i].store(0, std::memory_order_relaxed);
+    }
 }
 
 void ggml_cuda_ai_prefill_f32_skip_note() {
     g_ai_prefill_f32_skips.fetch_add(1, std::memory_order_relaxed);
 }
 
+void ggml_cuda_ai_prefill_f32_reject_note(int reject_code) {
+    if (reject_code > AI_F32_SKIP_OK && reject_code < AI_F32_SKIP_REJ_COUNT) {
+        g_ai_prefill_f32_rejects[reject_code].fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void ggml_cuda_ai_prefill_f32_pin_fb_note() {
+    g_ai_prefill_f32_pin_fb.fetch_add(1, std::memory_order_relaxed);
+}
+
 void ggml_cuda_ai_prefill_log_stats() {
     if (!ggml_cuda_ai_prefill_fuse_on()) {
         return;
     }
-    const uint64_t skips = g_ai_prefill_f32_skips.load(std::memory_order_relaxed);
-    std::fprintf(stderr, "[ai-prefill-fuse] GGML_CUDA_AI_PREFILL_FUSE=1 prefill_f32_skips=%llu\n",
-        static_cast<unsigned long long>(skips));
+    static std::atomic<bool> logged{ false };
+    if (logged.exchange(true, std::memory_order_relaxed)) {
+        return;
+    }
+    const uint64_t skips  = g_ai_prefill_f32_skips.load(std::memory_order_relaxed);
+    const uint64_t pin_fb = g_ai_prefill_f32_pin_fb.load(std::memory_order_relaxed);
+    uint64_t r[AI_F32_SKIP_REJ_COUNT] = {};
+    uint64_t rej_tot = 0;
+    for (int i = 1; i < AI_F32_SKIP_REJ_COUNT; ++i) {
+        r[i] = g_ai_prefill_f32_rejects[i].load(std::memory_order_relaxed);
+        rej_tot += r[i];
+    }
+    std::fprintf(stderr,
+        "[ai-prefill-fuse] GGML_CUDA_AI_PREFILL_FUSE=1 skips=%llu candidates=%llu pin_fb=%llu "
+        "rejects(eval_cb=%llu inv=%llu uc=%llu props=%llu reader=%llu nonguar=%llu ovw=%llu extslice=%llu sliceend=%llu midop=%llu)\n",
+        static_cast<unsigned long long>(skips),
+        static_cast<unsigned long long>(skips + pin_fb + rej_tot),
+        static_cast<unsigned long long>(pin_fb),
+        static_cast<unsigned long long>(r[AI_F32_SKIP_REJ_EVAL_CB]),
+        static_cast<unsigned long long>(r[AI_F32_SKIP_REJ_INVALID]),
+        static_cast<unsigned long long>(r[AI_F32_SKIP_REJ_USE_COUNTS]),
+        static_cast<unsigned long long>(r[AI_F32_SKIP_REJ_PROD_PROPS]),
+        static_cast<unsigned long long>(r[AI_F32_SKIP_REJ_NON_MATCH_READER]),
+        static_cast<unsigned long long>(r[AI_F32_SKIP_REJ_CONSUMER_NOT_GUARANTEED]),
+        static_cast<unsigned long long>(r[AI_F32_SKIP_REJ_BUF_OVERWRITE]),
+        static_cast<unsigned long long>(r[AI_F32_SKIP_REJ_EXT_SLICE]),
+        static_cast<unsigned long long>(r[AI_F32_SKIP_REJ_SLICE_END]),
+        static_cast<unsigned long long>(r[AI_F32_SKIP_REJ_INTERVENING_OP]));
 }
 
 void ggml_cuda_ai_prefill_launch_glu_ai65_s128(

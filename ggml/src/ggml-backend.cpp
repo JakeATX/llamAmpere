@@ -3579,6 +3579,21 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
     }
 }
 
+static int & ggml_eval_cb_depth_ref() {
+    static thread_local int depth = 0;
+    return depth;
+}
+
+struct ggml_eval_cb_scope {
+    int & depth;
+    explicit ggml_eval_cb_scope(int & d) : depth(d) { ++depth; }
+    ~ggml_eval_cb_scope() { --depth; }
+};
+
+extern "C" bool ggml_backend_sched_eval_cb_active(void) {
+    return ggml_eval_cb_depth_ref() > 0;
+}
+
 static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
     struct ggml_backend_sched_split * splits = sched->splits;
@@ -3715,13 +3730,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                     return ec;
                 }
             } else {
-                struct eval_cb_scope {
-                    int & depth;
-                    explicit eval_cb_scope(int & d) : depth(d) { ++depth; }
-                    ~eval_cb_scope() { --depth; }
-                };
-                extern int & ggml_eval_cb_depth_ref();
-                const eval_cb_scope cb_guard(ggml_eval_cb_depth_ref());
+                const ggml_eval_cb_scope cb_guard(ggml_eval_cb_depth_ref());
                 // similar to ggml_backend_compare_graph_backend
                 for (int j0 = 0; j0 < split->graph.n_nodes; j0++) {
                     struct ggml_tensor * t = split->graph.nodes[j0];
@@ -4708,13 +4717,7 @@ bool ggml_backend_compare_graph_backend(ggml_backend_t backend1, ggml_backend_t 
     assert(g1->n_nodes == g2->n_nodes);
 
     {
-        struct eval_cb_scope {
-            int & depth;
-            explicit eval_cb_scope(int & d) : depth(d) { ++depth; }
-            ~eval_cb_scope() { --depth; }
-        };
-        extern int & ggml_eval_cb_depth_ref();
-        const eval_cb_scope cb_guard(ggml_eval_cb_depth_ref());
+        const ggml_eval_cb_scope cb_guard(ggml_eval_cb_depth_ref());
         if (num_test_nodes != 0) {
             GGML_ASSERT(test_nodes);
             // Compute the whole graph and only test the output for specific tensors
@@ -4930,13 +4933,4 @@ static ggml_backend_buffer_type_t ggml_backend_cpu_buffer_from_ptr_type(void) {
 ggml_backend_buffer_t ggml_backend_cpu_buffer_from_ptr(void * ptr, size_t size) {
     GGML_ASSERT((uintptr_t)ptr % TENSOR_ALIGNMENT == 0 && "buffer pointer must be aligned");
     return ggml_backend_buffer_init(ggml_backend_cpu_buffer_from_ptr_type(), ggml_backend_cpu_buffer_from_ptr_i, ptr, size);
-}
-
-int & ggml_eval_cb_depth_ref() {
-    static thread_local int depth = 0;
-    return depth;
-}
-
-extern "C" bool ggml_backend_sched_eval_cb_active(void) {
-    return ggml_eval_cb_depth_ref() > 0;
 }

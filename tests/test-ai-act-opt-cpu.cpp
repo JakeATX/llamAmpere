@@ -416,7 +416,7 @@ static void test_prefill_f32_skip_graph_safety() {
               "Case 15 rejects VIEW feeding ADD");
     }
 
-    // Case 16: Unsafe partial buffer overwrite hazard
+    // Case 16 (MR2-1): Safe partial buffer reuse AFTER all readers finish (normal gallocr reuse!)
     {
         GraphFixture fx;
         ggml_tensor * x     = ggml_new_tensor_2d(fx.ctx, GGML_TYPE_F32, 128, 32);
@@ -428,14 +428,15 @@ static void test_prefill_f32_skip_graph_safety() {
         ggml_tensor * q     = ggml_mul_mat(fx.ctx, wq, mul);
         ggml_tensor * part  = ggml_scale(fx.ctx, other, 1.5f);
         for (ggml_tensor * t : { x, gw, wq, other, nrm, mul, q, part }) fx.alloc_tensor(t);
+        // Simulate gallocr reusing a subrange of mul->data strictly AFTER q has consumed mul
         part->data = static_cast<uint8_t *>(mul->data) + 128 * sizeof(float);
         ggml_build_forward_expand(fx.cg, q);
         ggml_build_forward_expand(fx.cg, part);
 
         const int pidx = fx.find_node(fx.cg, mul);
         const auto r = ai_analyze_skip_f32_store(fx.cg, pidx, mul, 1, /*eval_cb_active=*/false, real_ai65nl_consumer_matches);
-        CHECK(!r.can_skip && std::strcmp(r.reject_reason, "buffer_overwrite_hazard") == 0,
-              "Case 16 rejects partial buffer overwrite hazard");
+        CHECK(r.can_skip && r.matched_uses == 1,
+              "Case 16 (MR2-1) allows harmless post-last-read partial buffer reuse");
     }
 
     // Case 17: Unsafe prod_out passed as src[0] of MUL_MAT
@@ -471,7 +472,35 @@ static void test_prefill_f32_skip_graph_safety() {
               "Case 18 rejects graph without use_counts");
     }
 
-    std::printf("  18/18 real-cgraph safety cases checked.\n");
+    // Case 19 (MR2-1): Unsafe partial buffer overwrite BEFORE last read MUST reject!
+    {
+        GraphFixture fx;
+        ggml_tensor * x     = ggml_new_tensor_2d(fx.ctx, GGML_TYPE_F32, 128, 32);
+        ggml_tensor * gw    = ggml_new_tensor_1d(fx.ctx, GGML_TYPE_F32, 128);
+        ggml_tensor * wq    = ggml_new_tensor_2d(fx.ctx, GGML_TYPE_AI65NL, 128, 64);
+        ggml_tensor * wk    = ggml_new_tensor_2d(fx.ctx, GGML_TYPE_AI65NL, 128, 64);
+        ggml_tensor * other = ggml_new_tensor_2d(fx.ctx, GGML_TYPE_F32, 128, 8);
+        ggml_tensor * nrm   = ggml_rms_norm(fx.ctx, x, 1e-5f);
+        ggml_tensor * mul   = ggml_mul(fx.ctx, nrm, gw);
+        ggml_tensor * q     = ggml_mul_mat(fx.ctx, wq, mul);
+        ggml_tensor * part  = ggml_scale(fx.ctx, other, 1.5f);
+        ggml_tensor * k     = ggml_mul_mat(fx.ctx, wk, mul);
+        ggml_tensor * out   = ggml_add(fx.ctx, q, k);
+        for (ggml_tensor * t : { x, gw, wq, wk, other, nrm, mul, q, part, k, out }) fx.alloc_tensor(t);
+        // Partial overwrite happens BETWEEN q and k (before all readers of mul have run!)
+        part->data = static_cast<uint8_t *>(mul->data) + 128 * sizeof(float);
+        ggml_build_forward_expand(fx.cg, q);
+        ggml_build_forward_expand(fx.cg, part);
+        ggml_build_forward_expand(fx.cg, k);
+        ggml_build_forward_expand(fx.cg, out);
+
+        const int pidx = fx.find_node(fx.cg, mul);
+        const auto r = ai_analyze_skip_f32_store(fx.cg, pidx, mul, 2, /*eval_cb_active=*/false, real_ai65nl_consumer_matches);
+        CHECK(!r.can_skip && std::strcmp(r.reject_reason, "buffer_overwrite_hazard") == 0,
+              "Case 19 (MR2-1) rejects partial buffer overwrite BEFORE last read");
+    }
+
+    std::printf("  19/19 real-cgraph safety cases checked.\n");
 }
 
 static void eval_ai65nl_matvec_both(

@@ -443,8 +443,10 @@ float ggml_cuda_ai_act_outlier_sigma() {
         if (e != nullptr && e[0] != '\0') {
             char * end = nullptr;
             const float parsed = std::strtof(e, &end);
-            if (end != e && std::isfinite(parsed) && parsed > 0.0f) {
+            if (end != e && *end == '\0' && std::isfinite(parsed) && parsed > 0.0f) {
                 v = parsed;
+            } else {
+                std::fprintf(stderr, "[ai-act-outlier] invalid GGML_CUDA_AI_ACT_OUTLIER_SIGMA='%s'; falling back to 6.0\n", e);
             }
         }
         if (v < 3.5f) {
@@ -468,6 +470,10 @@ void ggml_cuda_ai_act_outlier_fire_reset() {
 
 void ggml_cuda_ai_act_outlier_log_stats() {
     if (!ggml_cuda_ai_act_outlier_split_on()) {
+        return;
+    }
+    static std::atomic<bool> logged{ false };
+    if (logged.exchange(true, std::memory_order_relaxed)) {
         return;
     }
     const uint64_t fires = g_ai_act_outlier_fires.load(std::memory_order_relaxed);

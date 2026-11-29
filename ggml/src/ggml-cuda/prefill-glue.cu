@@ -1212,6 +1212,9 @@ static bool pf_can_skip_f32_for_target(
             const int64_t n_rows = src1->ne[1] * src1->ne[2] * src1->ne[3];
             return src0->type == GGML_TYPE_AI65NL && n_rows > 8 && n_rows <= 65535;
         });
+    if (!sr.can_skip) {
+        ggml_cuda_ai_prefill_f32_reject_note(sr.reject_code);
+    }
     return sr.can_skip;
 }
 
@@ -1262,8 +1265,13 @@ static bool pf_exec_glu(
     if (want_skip && pf_reserve_for(ctx, out, tgt, uses, rows, K, b, /*pin_no_f32=*/true)) {
         write_f32 = false;
         ggml_cuda_ai_prefill_f32_skip_note();
-    } else if (!pf_reserve_for(ctx, out, tgt, uses, rows, K, b, /*pin_no_f32=*/false)) {
-        return false;
+    } else {
+        if (want_skip) {
+            ggml_cuda_ai_prefill_f32_pin_fb_note();
+        }
+        if (!pf_reserve_for(ctx, out, tgt, uses, rows, K, b, /*pin_no_f32=*/false)) {
+            return false;
+        }
     }
     const cudaStream_t stream = ctx.stream();
     const int64_t gn1 = (int64_t) g->nb[1], gn2 = (int64_t) g->nb[2], un1 = (int64_t) u->nb[1], un2 = (int64_t) u->nb[2];
@@ -1404,8 +1412,13 @@ int ggml_cuda_try_fuse_prefill_norm(ggml_backend_cuda_context * ctx, ggml_cgraph
     if (want_skip && pf_reserve_for(*ctx, mul_node, tgt, uses, n_rows, K, b, /*pin_no_f32=*/true)) {
         write_f32 = false;
         ggml_cuda_ai_prefill_f32_skip_note();
-    } else if (!pf_reserve_for(*ctx, mul_node, tgt, uses, n_rows, K, b, /*pin_no_f32=*/false)) {
-        return 0;
+    } else {
+        if (want_skip) {
+            ggml_cuda_ai_prefill_f32_pin_fb_note();
+        }
+        if (!pf_reserve_for(*ctx, mul_node, tgt, uses, n_rows, K, b, /*pin_no_f32=*/false)) {
+            return 0;
+        }
     }
 
     float eps = 0.0f;

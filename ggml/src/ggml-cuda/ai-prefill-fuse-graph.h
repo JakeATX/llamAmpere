@@ -10,11 +10,27 @@
 #include <cstddef>
 #include <cstdint>
 
+enum ai_f32_skip_reject_code : int {
+    AI_F32_SKIP_OK = 0,
+    AI_F32_SKIP_REJ_EVAL_CB,
+    AI_F32_SKIP_REJ_INVALID,
+    AI_F32_SKIP_REJ_USE_COUNTS,
+    AI_F32_SKIP_REJ_PROD_PROPS,
+    AI_F32_SKIP_REJ_NON_MATCH_READER,
+    AI_F32_SKIP_REJ_CONSUMER_NOT_GUARANTEED,
+    AI_F32_SKIP_REJ_BUF_OVERWRITE,
+    AI_F32_SKIP_REJ_EXT_SLICE,
+    AI_F32_SKIP_REJ_SLICE_END,
+    AI_F32_SKIP_REJ_INTERVENING_OP,
+    AI_F32_SKIP_REJ_COUNT
+};
+
 struct ai_f32_skip_result {
-    bool         can_skip      = false;
-    int          matched_uses  = 0;
-    int          last_use_idx  = -1;
-    const char * reject_reason = nullptr;
+    bool                    can_skip      = false;
+    int                     matched_uses  = 0;
+    int                     last_use_idx  = -1;
+    ai_f32_skip_reject_code reject_code   = AI_F32_SKIP_OK;
+    const char *            reject_reason = nullptr;
 };
 
 static inline bool ai_f32_ranges_overlap(const void * a, size_t na, const void * b, size_t nb) {
@@ -36,10 +52,13 @@ static inline bool ai_f32_ranges_overlap(const void * a, size_t na, const void *
 //   3. Every reader of `prod_out` (and of any trivial zero-offset VIEW/RESHAPE of `prod_out`)
 //      exists inside this `cgraph` slice — verified via exact `ggml_node_get_use_count` matching
 //      for both `prod_out` and every trivial view — AND passes `consumer_matches(node)`,
-//   4. Every node strictly between `prod_idx` and `last_use_idx` is either a tracked trivial view
-//      of `prod_out` or a matched consumer (so zero intervening ops can reserve/evict cache entries),
-//   5. `last_use_idx < cgraph->n_nodes - 1` (defense-in-depth against slices ending on a consumer), and
-//   6. Exact matched consumer count equals `expected_uses` (>= 1).
+//   4. Once all `use_count` readers of `prod_out` and all tracked views have been accounted for
+//      and matched, scanning stops immediately (harmless allocator buffer reuse occurring strictly
+//      after the last reader is never rejected),
+//   5. Every node strictly between `prod_idx` and `last_use_idx` is either a tracked trivial view
+//      of `prod_out` or a matched consumer (zero intervening ops that can evict cache entries),
+//   6. `last_use_idx < cgraph->n_nodes - 1` (defense-in-depth against slices ending on a consumer), and
+//   7. Exact matched consumer count equals `expected_uses` (>= 1).
 template <typename ConsumerMatchesFn>
 static inline ai_f32_skip_result ai_analyze_skip_f32_store(
         const struct ggml_cgraph * cgraph,
@@ -49,48 +68,45 @@ static inline ai_f32_skip_result ai_analyze_skip_f32_store(
         bool eval_cb_active,
         ConsumerMatchesFn && consumer_matches) {
     ai_f32_skip_result res;
-    if (eval_cb_active) {
-        res.reject_reason = "eval_cb_active";
+    auto reject = [&](ai_f32_skip_reject_code code, const char * reason) -> ai_f32_skip_result {
+        res.can_skip      = false;
+        res.reject_code   = code;
+        res.reject_reason = reason;
         return res;
+    };
+
+    if (eval_cb_active) {
+        return reject(AI_F32_SKIP_REJ_EVAL_CB, "eval_cb_active");
     }
     if (!cgraph || prod_idx < 0 || prod_idx >= cgraph->n_nodes || !prod_out || !prod_out->data) {
-        res.reject_reason = "invalid_args";
-        return res;
+        return reject(AI_F32_SKIP_REJ_INVALID, "invalid_args");
     }
     if (cgraph->nodes[prod_idx] != prod_out) {
-        res.reject_reason = "prod_idx_mismatch";
-        return res;
+        return reject(AI_F32_SKIP_REJ_INVALID, "prod_idx_mismatch");
     }
     if (expected_uses <= 0) {
-        res.reject_reason = "no_expected_uses";
-        return res;
+        return reject(AI_F32_SKIP_REJ_INVALID, "no_expected_uses");
     }
     if (cgraph->visited_hash_set.used == nullptr || cgraph->use_counts == nullptr) {
-        res.reject_reason = "no_use_counts";
-        return res;
+        return reject(AI_F32_SKIP_REJ_USE_COUNTS, "no_use_counts");
     }
     const int32_t expected_prod_uses = ggml_node_get_use_count(cgraph, prod_idx);
     if (expected_prod_uses <= 0) {
-        res.reject_reason = "zero_graph_uses";
-        return res;
+        return reject(AI_F32_SKIP_REJ_USE_COUNTS, "zero_graph_uses");
     }
     if (prod_out->view_src != nullptr) {
-        res.reject_reason = "prod_is_view";
-        return res;
+        return reject(AI_F32_SKIP_REJ_PROD_PROPS, "prod_is_view");
     }
     if ((prod_out->flags & (GGML_TENSOR_FLAG_OUTPUT | GGML_TENSOR_FLAG_INPUT | GGML_TENSOR_FLAG_PARAM)) != 0) {
-        res.reject_reason = "prod_flagged";
-        return res;
+        return reject(AI_F32_SKIP_REJ_PROD_PROPS, "prod_flagged");
     }
     if (prod_out->type != GGML_TYPE_F32 || !ggml_is_contiguous(prod_out)) {
-        res.reject_reason = "prod_not_contig_f32";
-        return res;
+        return reject(AI_F32_SKIP_REJ_PROD_PROPS, "prod_not_contig_f32");
     }
     const size_t  p_bytes = ggml_nbytes(prod_out);
     const int64_t p_rows  = ggml_nrows(prod_out);
     if (p_bytes == 0 || p_rows <= 0 || p_rows > 65535) {
-        res.reject_reason = "prod_bad_shape";
-        return res;
+        return reject(AI_F32_SKIP_REJ_PROD_PROPS, "prod_bad_shape");
     }
 
     static constexpr int MAX_VIEWS = 16;
@@ -171,17 +187,14 @@ static inline ai_f32_skip_result ai_analyze_skip_f32_store(
                 ggml_nbytes(node) == p_bytes &&
                 (node->flags & (GGML_TENSOR_FLAG_OUTPUT | GGML_TENSOR_FLAG_INPUT | GGML_TENSOR_FLAG_PARAM)) == 0;
             if (!trivial_view) {
-                res.reject_reason = "non_matching_reader";
-                return res;
+                return reject(AI_F32_SKIP_REJ_NON_MATCH_READER, "non_matching_reader");
             }
             if (n_views >= MAX_VIEWS) {
-                res.reject_reason = "too_many_views";
-                return res;
+                return reject(AI_F32_SKIP_REJ_NON_MATCH_READER, "too_many_views");
             }
             const int32_t v_uses = ggml_node_get_use_count(cgraph, j);
             if (v_uses <= 0) {
-                res.reject_reason = "view_zero_uses";
-                return res;
+                return reject(AI_F32_SKIP_REJ_USE_COUNTS, "view_zero_uses");
             }
             view_nodes[n_views]         = node;
             view_expected_uses[n_views] = v_uses;
@@ -195,56 +208,51 @@ static inline ai_f32_skip_result ai_analyze_skip_f32_store(
             if (!src1 || src1->data != prod_out->data || src1->type != GGML_TYPE_F32 ||
                     !ggml_is_contiguous(src1) || src1->ne[0] != prod_out->ne[0] ||
                     ggml_nrows(src1) != p_rows) {
-                res.reject_reason = "src1_shape_mismatch";
-                return res;
+                return reject(AI_F32_SKIP_REJ_NON_MATCH_READER, "src1_shape_mismatch");
             }
             if (!consumer_matches(node)) {
-                res.reject_reason = "consumer_not_guaranteed";
-                return res;
+                return reject(AI_F32_SKIP_REJ_CONSUMER_NOT_GUARANTEED, "consumer_not_guaranteed");
             }
             matched_uses++;
             last_use_idx = j;
         }
 
-        // 2. Check whether `node` overwrites `prod_out`'s buffer (buffer reuse by gallocr).
+        // 2. Reject any write overlapping `prod_out`'s buffer while `prod_out` still has live readers
+        //    (including an in-place write on a matched consumer itself).
         if (node->op != GGML_OP_VIEW && node->op != GGML_OP_RESHAPE &&
                 node->data != nullptr &&
                 ai_f32_ranges_overlap(node->data, ggml_nbytes(node), prod_out->data, p_bytes)) {
-            if (!reads_prod_src1 && matched_uses > 0 && all_refs_accounted() &&
-                    node->data == prod_out->data && ggml_nbytes(node) >= p_bytes) {
-                // Full buffer overwrite after every use in the full graph was accounted for.
-                break;
-            }
-            res.reject_reason = "buffer_overwrite_hazard";
-            return res;
+            return reject(AI_F32_SKIP_REJ_BUF_OVERWRITE, "buffer_overwrite_hazard");
+        }
+
+        // 3. Stop scanning immediately once EVERY use_count reader of prod_out (and all tracked views)
+        //    in the entire computation graph has been accounted for and matched. Any later write
+        //    (full or partial buffer overlap) is harmless gallocr buffer reuse after lifetime end.
+        if (matched_uses == expected_uses && all_refs_accounted()) {
+            break;
         }
     }
 
     if (matched_uses <= 0) {
-        res.reject_reason = "zero_matched_uses";
-        return res;
+        return reject(AI_F32_SKIP_REJ_EXT_SLICE, "zero_matched_uses");
     }
     if (matched_uses != expected_uses) {
-        res.reject_reason = "use_count_mismatch";
-        return res;
+        return reject(AI_F32_SKIP_REJ_EXT_SLICE, "use_count_mismatch");
     }
     if (!all_refs_accounted()) {
-        res.reject_reason = "external_slice_consumer";
-        return res;
+        return reject(AI_F32_SKIP_REJ_EXT_SLICE, "external_slice_consumer");
     }
     if (last_use_idx >= cgraph->n_nodes - 1) {
-        res.reject_reason = "consumer_at_slice_end";
-        return res;
+        return reject(AI_F32_SKIP_REJ_SLICE_END, "consumer_at_slice_end");
     }
 
-    // 3. Require EVERY node strictly between prod_idx and last_use_idx to be either a tracked
+    // 4. Require EVERY node strictly between prod_idx and last_use_idx to be either a tracked
     //    trivial view of prod_out or a matched consumer of prod_out (zero intervening ops of any
     //    kind that could reserve/evict cache entries or trigger side-stream execution).
     for (int k = prod_idx + 1; k < last_use_idx; ++k) {
         const struct ggml_tensor * mid = cgraph->nodes[k];
         if (!mid) {
-            res.reject_reason = "intervening_op";
-            return res;
+            return reject(AI_F32_SKIP_REJ_INTERVENING_OP, "intervening_op");
         }
         bool allowed = false;
         for (int v = 0; v < n_views; ++v) {
@@ -267,13 +275,13 @@ static inline ai_f32_skip_result ai_analyze_skip_f32_store(
             }
         }
         if (!allowed) {
-            res.reject_reason = "intervening_op";
-            return res;
+            return reject(AI_F32_SKIP_REJ_INTERVENING_OP, "intervening_op");
         }
     }
 
     res.can_skip     = true;
     res.matched_uses = matched_uses;
     res.last_use_idx = last_use_idx;
+    res.reject_code  = AI_F32_SKIP_OK;
     return res;
 }
