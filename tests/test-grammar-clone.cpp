@@ -65,9 +65,18 @@ static std::pair<size_t, size_t> locate(const llama_grammar_rules & rules, const
 
 static size_t n_checked = 0;
 
+static bool shared_rules_enabled() {
+    const char * e = getenv("LLAMA_GRAMMAR_SHARED_RULES");
+    return e != nullptr && atoi(e) != 0;
+}
+
 static void check_clone(const llama_grammar & g, const char * what) {
     llama_grammar * a = llama_grammar_clone_impl(g);
     llama_grammar * b = clone_ref(g);
+
+    const bool expect_shared = shared_rules_enabled();
+    assert((&a->rules == &g.rules) == expect_shared);
+    assert((a->rules_ptr.get() == g.rules_ptr.get()) == expect_shared);
 
     assert(a->rules.size()  == g.rules.size());
     assert(a->stacks.size() == g.stacks.size());
@@ -243,6 +252,7 @@ int main() {
             feed(src, call.substr(0, cut));
             llama_grammar * a = llama_grammar_clone_impl(*src);
             llama_grammar * b = clone_ref(*src);
+            assert((a->rules_ptr.get() == src->rules_ptr.get()) == shared_rules_enabled());
             llama_grammar_free_impl(src);
             for (size_t i = cut; i < call.size(); i++) {
                 llama_grammar_accept(a, (unsigned char) call[i]);
