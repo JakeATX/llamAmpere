@@ -59,15 +59,38 @@ FMT_PREFILL_COST: Dict[str, float] = {
 }
 
 # Exact GGUF role names (llama-arch.cpp:834 maps LLM_TENSOR_SSM_BETA_ALPHA_CAT -> "blk.%d.ssm_beta_alpha").
-# Includes Inkling tiny sensitive projections (attn_k_conv_proj, attn_v_conv_proj, attn_sink_proj, ffn_gate_inp).
+# Includes Inkling tiny sensitive projections (attn_k_conv_proj, attn_v_conv_proj, attn_sink_proj, attn_rel at 4.0;
+# MoE router ffn_gate_inp at 8.0 so top-8/128 routing stays Q8_0 — only ~3.8 MB total!).
 # Note: Qwen3.5 GDN attn_qkv / attn_qkv_gate are intentionally NOT hard-floored at 4.0 because they carry a
-# large share of GDN body bytes under 12 GB L0-class budgets; pass --min-bpw-role to floor them on 24 GB+.
+# large share of GDN body bytes under 12 GB L0-class budgets; pass --min-bpw-role attn_qkv:4.0 to merge floors on 24 GB+.
 DEFAULT_ROLE_FLOORS = (
     "ssm_out:3.0,attn_output:3.0,"
-    "attn_k:4.0,attn_v:4.0,"
-    "attn_k_conv_proj:4.0,attn_v_conv_proj:4.0,attn_sink_proj:4.0,ffn_gate_inp:4.0,"
+    "attn_k:4.0,attn_v:4.0,attn_rel:4.0,"
+    "attn_k_conv_proj:4.0,attn_v_conv_proj:4.0,attn_sink_proj:4.0,ffn_gate_inp:8.0,"
     "ssm_alpha:4.0,ssm_beta:4.0,ssm_beta_alpha:4.0,ssm_ba:4.0"
 )
+
+
+def parse_role_floors(spec: str) -> Dict[str, float]:
+    out: Dict[str, float] = {}
+    if not spec:
+        return out
+    for tok in spec.split(","):
+        tok = tok.strip()
+        if not tok:
+            continue
+        if ":" not in tok:
+            raise ValueError(f"Invalid role floor token '{tok}' (expected role:min_bpw)")
+        r, b = tok.split(":", 1)
+        out[r.strip()] = float(b)
+    return out
+
+
+def build_role_floors(user_spec: str, use_defaults: bool = True) -> Dict[str, float]:
+    """Merge user --min-bpw-role overrides on top of DEFAULT_ROLE_FLOORS (never silently drops defaults!)."""
+    floors = parse_role_floors(DEFAULT_ROLE_FLOORS) if use_defaults else {}
+    floors.update(parse_role_floors(user_spec))
+    return floors
 
 
 def depth_band(layer_idx: int, n_layers: int) -> str:
@@ -394,9 +417,9 @@ def run_self_test() -> int:
         raise AssertionError("Failed to reject NaN fisher score!")
     except ValueError:
         pass
-    tiny_roles = (
-        "attn_k", "attn_v",
-        "attn_k_conv_proj", "attn_v_conv_proj", "attn_sink_proj", "ffn_gate_inp",
+    tiny_roles_4 = (
+        "attn_k", "attn_v", "attn_rel",
+        "attn_k_conv_proj", "attn_v_conv_proj", "attn_sink_proj",
         "ssm_alpha", "ssm_beta", "ssm_beta_alpha",
     )
     tiny_items = [
@@ -408,15 +431,22 @@ def run_self_test() -> int:
                 TensorCand("AIT3_U",   int(5120 * 1024 * FMT_BPW["AIT3_U"]   / 8), 5120 * 1024 * 0.018),
                 TensorCand("AIT4_U",   int(5120 * 1024 * FMT_BPW["AIT4_U"]   / 8), 5120 * 1024 * 0.005),
                 TensorCand("AIT5_U",   int(5120 * 1024 * FMT_BPW["AIT5_U"]   / 8), 5120 * 1024 * 0.0012),
+                TensorCand("Q8_0",     int(5120 * 1024 * FMT_BPW["Q8_0"]     / 8), 5120 * 1024 * 0.0001),
             ],
             probe_ratios={},
         )
-        for r in tiny_roles
+        for r in (*tiny_roles_4, "ffn_gate_inp")
     ]
-    default_floors = {kv.split(":")[0]: float(kv.split(":")[1]) for kv in DEFAULT_ROLE_FLOORS.split(",")}
-    t_rec, _ = solve_mckp_budget(tiny_items, {}, max_bytes=100_000_000, role_min_bpw=default_floors)
-    for r in tiny_roles:
+    default_floors = build_role_floors("")
+    t_rec, _ = solve_mckp_budget(tiny_items, {}, max_bytes=120_000_000, role_min_bpw=default_floors)
+    for r in tiny_roles_4:
         assert FMT_BPW[t_rec[f"blk.3.{r}.weight"]] >= 4.0, f"Tiny-layer floor violated on {r}: {t_rec}"
+    assert FMT_BPW[t_rec["blk.3.ffn_gate_inp.weight"]] >= 8.0, f"Router floor violated: {t_rec}"
+    # Verify --min-bpw-role MERGES over DEFAULT_ROLE_FLOORS instead of wiping them out
+    merged_floors = build_role_floors("attn_qkv:4.0")
+    assert merged_floors["attn_qkv"] == 4.0 and merged_floors["ffn_gate_inp"] == 8.0 and merged_floors["attn_k"] == 4.0
+    cleared_floors = build_role_floors("attn_qkv:4.0", use_defaults=False)
+    assert cleared_floors == {"attn_qkv": 4.0}
     # Verify fail-fast when role floor exceeds all candidates
     try:
         solve_mckp_budget(
@@ -467,7 +497,8 @@ def main() -> int:
     ap.add_argument("--stats-json", help="Input calibrated tensor stats JSON (must contain rescued errors + hygiene meta)")
     ap.add_argument("--max-bytes", type=int, help="Hard maximum payload bytes across allocatable tensors")
     ap.add_argument("--out-recipe", help="Output recipe JSON path for encode_v3_driver.py")
-    ap.add_argument("--min-bpw-role", default=DEFAULT_ROLE_FLOORS, help="Comma-separated role:min_bpw floors")
+    ap.add_argument("--min-bpw-role", default="", help="Comma-separated role:min_bpw floors merged ON TOP of DEFAULT_ROLE_FLOORS")
+    ap.add_argument("--no-default-role-floors", action="store_true", help="Clear DEFAULT_ROLE_FLOORS before applying --min-bpw-role")
     ap.add_argument("--lambda-disp", type=float, default=0.25, help="Multi-domain dispersion penalty")
     ap.add_argument("--allow-short-ctx", action="store_true", help="Override seq_len >= 2048 check (diagnostic replay only)")
     args = ap.parse_args()
@@ -502,12 +533,7 @@ def main() -> int:
             probe_ratios=t.get("probe_ratios", {}),
         ))
 
-    role_floors: Dict[str, float] = {}
-    if args.min_bpw_role:
-        for tok in args.min_bpw_role.split(","):
-            if ":" in tok:
-                r, b = tok.split(":", 1)
-                role_floors[r.strip()] = float(b)
+    role_floors = build_role_floors(args.min_bpw_role, use_defaults=(not args.no_default_role_floors))
 
     eb = fit_depth_band_eb_multipliers(items)
     recipe, summary = solve_mckp_budget(items, eb, args.max_bytes, role_floors, args.lambda_disp)

@@ -559,9 +559,9 @@ def check_inkling_3d_experts_e2e(enc_bin: str, lib_ggml: str, run_dir: Path, cpu
     def nrm(K: int) -> np.ndarray:
         return (1.0 + rng.standard_normal((K,)) * 0.05).astype(np.float32)
 
-    # Real Inkling 2 Mini 2-layer layout:
+    # Real Inkling 2 Mini 2-layer layout (arch="inkling2_loop", matching real Inkling-2-Mini-truth-BF16S.gguf!):
     #   blk.0: shared-norm layer (attn_norm.weight, NO attn_k/v_conv_proj, 3D experts [4, 32, 256])
-    #   blk.5: split-norm layer  (attn_q/k/v_inp_norm.weight, attn_k/v_conv_proj, NO attn_norm, 3D experts [4, 32, 256])
+    #   blk.5: split-norm layer  (attn_q/k/v_inp_norm.weight, attn_k/v_conv_proj, loop/clip/post_conv tensors, NO attn_norm)
     tensors = [
         # --- Layer 0 (shared-norm) ---
         ("blk.0.attn_norm.weight",        nrm(256),        0),
@@ -573,16 +573,34 @@ def check_inkling_3d_experts_e2e(enc_bin: str, lib_ggml: str, run_dir: Path, cpu
         ("blk.0.attn_rel.weight",         w((32, 256)),    30),
         ("blk.0.attn_sink_proj.weight",   w((16, 256)),    30),
         ("blk.0.attn_output.weight",      w((32, 256)),    30),
+        ("blk.0.attn_q_clip.weight",      w((24, 128)),    0),
+        ("blk.0.attn_rel_bias.weight",    w((1024, 16)),   0),
+        ("blk.0.attn_rel_clip.weight",    w((24, 16)),     0),
+        ("blk.0.attn_post_conv.weight",   w((256, 4)),     0),
+        ("blk.0.ffn_post_conv.weight",    w((256, 4)),     0),
         ("blk.0.ffn_res_query.weight",    nrm(256),        0),
         ("blk.0.ffn_norm.weight",         nrm(256),        0),
         ("blk.0.ffn_gate_inp.weight",     w((16, 256)),    30),
         ("blk.0.ffn_gate_up_exps.weight", w((4, 32, 256)), 30),
         ("blk.0.ffn_down_exps.weight",    w((4, 32, 256)), 30),
-        # --- Layer 5 (split-norm, matching real Inkling layers 5/11/17/23!) ---
+        # --- Layer 5 (split-norm + real inkling2_loop loop_msg_query & loop_*_ctrl_* tensors!) ---
         ("blk.5.attn_q_inp_norm.weight",  nrm(256),        0),
         ("blk.5.attn_k_inp_norm.weight",  nrm(256),        0),
         ("blk.5.attn_v_inp_norm.weight",  nrm(256),        0),
         ("blk.5.attn_res_query.weight",   w((3, 256)),     0),
+        ("blk.5.loop_msg_query.weight",   w((4, 256)),     0),  # dims=[256, 4] — real inkling2_loop tensor!
+        ("blk.5.loop_q_ctrl_down.weight", w((64, 512)),    0),
+        ("blk.5.loop_q_ctrl_gain.weight", w((256, 64)),    0),
+        ("blk.5.loop_q_ctrl_forget.weight", w((256, 64)),  0),
+        ("blk.5.loop_k_ctrl_down.weight", w((64, 512)),    0),
+        ("blk.5.loop_k_ctrl_gain.weight", w((256, 64)),    0),
+        ("blk.5.loop_k_ctrl_forget.weight", w((256, 64)),  0),
+        ("blk.5.loop_v_ctrl_down.weight", w((64, 512)),    0),
+        ("blk.5.loop_v_ctrl_gain.weight", w((256, 64)),    0),
+        ("blk.5.loop_v_ctrl_forget.weight", w((256, 64)),  0),
+        ("blk.5.loop_ffn_ctrl_down.weight", w((64, 512)),  0),
+        ("blk.5.loop_ffn_ctrl_gain.weight", w((256, 64)),  0),
+        ("blk.5.loop_ffn_ctrl_forget.weight", w((256, 64)), 0),
         ("blk.5.attn_q.weight",           w((32, 256)),    30),
         ("blk.5.attn_k.weight",           w((32, 256)),    30),
         ("blk.5.attn_v.weight",           w((32, 256)),    30),
@@ -592,25 +610,38 @@ def check_inkling_3d_experts_e2e(enc_bin: str, lib_ggml: str, run_dir: Path, cpu
         ("blk.5.attn_k_conv_proj.weight", w((16, 256)),    30),
         ("blk.5.attn_v_conv_proj.weight", w((16, 256)),    30),
         ("blk.5.attn_output.weight",      w((32, 256)),    30),
+        ("blk.5.attn_q_clip.weight",      w((24, 128)),    0),
+        ("blk.5.attn_rel_bias.weight",    w((1024, 16)),   0),
+        ("blk.5.attn_rel_clip.weight",    w((24, 16)),     0),
+        ("blk.5.attn_post_conv.weight",   w((256, 4)),     0),
+        ("blk.5.ffn_post_conv.weight",    w((256, 4)),     0),
         ("blk.5.ffn_res_query.weight",    nrm(256),        0),
         ("blk.5.ffn_norm.weight",         nrm(256),        0),
         ("blk.5.ffn_gate_inp.weight",     w((16, 256)),    30),
         ("blk.5.ffn_gate_up_exps.weight", w((4, 32, 256)), 30),
         ("blk.5.ffn_down_exps.weight",    w((4, 32, 256)), 30),
     ]
-    write_synthetic_bf16_gguf(src_gguf, "inkling2", tensors)
+    write_synthetic_bf16_gguf(src_gguf, "inkling2_loop", tensors)
 
-    # Write distinct Hessians using exact collector_stem("inkling2", layer, slot) names incl. attn_in_k / attn_in_v!
+    # Write distinct Hessians using exact collector_stem("inkling2_loop", layer, slot) names incl. attn_in_k / attn_in_v!
     hess_dir = sub / "hess_inkling"
     hess_dir.mkdir(exist_ok=True)
     for li in (0, 5):
         for slot in ("attn_in", "attn_in_k", "attn_in_v", "attn_output", "ffn_in", "ffn_down"):
-            stem = collector_stem("inkling2", li, slot)
+            stem = collector_stem("inkling2_loop", li, slot)
             write_spd_hess_triu(hess_dir / f"{stem}.triu.f32", 256, rng)
     assert (hess_dir / "blk.0.attn_in_k.triu.f32").exists()
     assert (hess_dir / "blk.5.attn_in_v.triu.f32").exists()
     assert (hess_dir / "blk.5.ffn_gate_up_exps.triu.f32").exists()
     assert (hess_dir / "blk.5.ffn_down_exps.triu.f32").exists()
+
+    # Old-style attn_in-only Hessian dir (simulates legacy hess_inkling2_1m_onpolicy with NO attn_in_k/v!)
+    hess_old = sub / "hess_inkling_old_attn_in_only"
+    hess_old.mkdir(exist_ok=True)
+    for p_h in hess_dir.glob("*.triu.f32"):
+        if ".attn_in_k." in p_h.name or ".attn_in_v." in p_h.name:
+            continue
+        shutil.copy2(p_h, hess_old / p_h.name)
 
     recipe_ink = {
         # Layer 0 (shared-norm)
@@ -659,23 +690,40 @@ def check_inkling_3d_experts_e2e(enc_bin: str, lib_ggml: str, run_dir: Path, cpu
         "u2_on_3d_expert",
     )
 
-    # Negative check 2 (R2 BLOCKING #1): Missing blk.5.attn_in_k MUST fail preflight (NO silent fallback to blk.5.attn_in!)
-    k5_hess = hess_dir / "blk.5.attn_in_k.triu.f32"
-    k5_bak = hess_dir / "blk.5.attn_in_k.triu.f32.bak"
-    k5_hess.rename(k5_bak)
-    try:
-        assert_fails_with(
-            base_cmd + [
-                "--recipe-json", str(p_ink),
-                "--out-gguf", str(sub / "bad_k_hess.gguf"),
-                "--hess-dir", str(hess_dir),
-                "--preflight-only",
-            ],
-            ["MISSING HESSIAN", "blk.5.attn_k.weight", "blk.5.attn_k_conv_proj.weight"],
-            "inkling_missing_attn_in_k_no_q_fallback",
-        )
-    finally:
-        k5_bak.rename(k5_hess)
+    # Negative check 2 (R3 B1): Legacy attn_in-only dir (no attn_in_k/v) on inkling2_loop MUST fail with MISSING HESSIAN!
+    assert_fails_with(
+        base_cmd + [
+            "--recipe-json", str(p_ink),
+            "--out-gguf", str(sub / "bad_old_dir.gguf"),
+            "--hess-dir", str(hess_old),
+            "--preflight-only",
+        ],
+        [
+            "MISSING HESSIAN",
+            "blk.0.attn_k.weight",
+            "blk.5.attn_k.weight",
+            "blk.5.attn_k_conv_proj.weight",
+            "blk.5.attn_v.weight",
+            "blk.5.attn_v_conv_proj.weight",
+        ],
+        "inkling2_loop_legacy_attn_in_only_dir_refused",
+    )
+
+    # Negative check 3 (R3 B1): Missing/empty general.architecture MUST be refused when --hess-dir is given!
+    no_arch_gguf = sub / "synth_no_arch_bf16.gguf"
+    write_synthetic_bf16_gguf(no_arch_gguf, "", [("blk.0.attn_k.weight", w((32, 256)), 30)])
+    p_na = sub / "recipe_no_arch.json"
+    p_na.write_text(json.dumps({"blk.0.attn_k.weight": "AIT4_U"}))
+    assert_fails_with(
+        [str(no_arch_gguf) if x == str(src_gguf) else x for x in base_cmd] + [
+            "--recipe-json", str(p_na),
+            "--out-gguf", str(sub / "bad_no_arch.gguf"),
+            "--hess-dir", str(hess_dir),
+            "--preflight-only",
+        ],
+        ["missing general.architecture"],
+        "empty_arch_with_hess_dir_refused",
+    )
 
     # Positive check: full Inkling 2-layer encode with distinct Q/K/V Hessians + --enable-pis (shared + split norms!)
     out_ink = sub / "out_inkling_2layer.gguf"

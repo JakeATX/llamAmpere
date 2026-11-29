@@ -33,6 +33,7 @@ import gc
 import json
 import math
 import os
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -881,6 +882,27 @@ def collect_inkling2_hessians(args, halves: Dict[str, Dict[str, List[Tuple[np.nd
         c_d[key] = c_d.get(key, 0) + n_kept
 
     local_set = set(range(n_phys)) - {5, 11, 17, 23}
+    # Distinct K/V inputs only occur on split-norm layers (5/11/17/23) and looped layers [core_start..core_end).
+    # Non-looped shared-norm layers (0..4, 18..22) have x1 == x2 == x0 on every visit -> skip 20 duplicate fp64 Grams (~6.8 GB RAM)!
+    distinct_kv_layers = {
+        ip for ip in attn_in_layers
+        if (not model.layers[ip].attn.shared_norm) or (model.core_start <= ip < model.core_end)
+    }
+    dup_kv_layers = sorted(attn_in_layers - distinct_kv_layers)
+    d_model = int(model.layers[0].attn.d_model)
+    n_attn_slots = len(attn_in_layers) + 2 * len(distinct_kv_layers)
+    est_ram_gb = (
+        (n_attn_slots + len(ffn_in_layers)) * (d_model * d_model * 8 * 8)
+        + len(attn_out_layers) * ((model.layers[0].attn.n_head * model.layers[0].attn.head_dim) ** 2 * 8 * 8)
+        + len(ffn_down_layers) * (1152 * 1152 * 8 * 8)
+    ) / 1e9
+    saved_ram_gb = (2 * len(dup_kv_layers) * d_model * d_model * 8 * 8) / 1e9
+    print(
+        f"[inkling2] Distinct K/V attn_in layers={len(distinct_kv_layers)}/{len(attn_in_layers)} "
+        f"(skipping {len(dup_kv_layers)} non-looped shared-norm duplicate layers -> saving {saved_ram_gb:.1f} GB RAM; "
+        f"estimated peak H_acc host RAM ~{est_ram_gb:.1f} GB)",
+        flush=True,
+    )
 
     def run_layer_visit(
         ip: int,
@@ -909,20 +931,25 @@ def collect_inkling2_hessians(args, halves: Dict[str, Dict[str, List[Tuple[np.nd
             ]
 
         if ip in attn_in_layers:
-            if layer.attn.shared_norm and msgs is not None:
-                x0_in = rms_norm(inputs[0], layer.attn.attn_norm)
-                x1_in = rms_norm(inputs[1], layer.attn.attn_norm)
-                x2_in = rms_norm(inputs[2], layer.attn.attn_norm)
-            elif layer.attn.shared_norm:
-                x0_in = rms_norm(inputs[0], layer.attn.attn_norm)
-                x1_in = x2_in = x0_in
+            if ip in distinct_kv_layers:
+                if layer.attn.shared_norm and msgs is not None:
+                    x0_in = rms_norm(inputs[0], layer.attn.attn_norm)
+                    x1_in = rms_norm(inputs[1], layer.attn.attn_norm)
+                    x2_in = rms_norm(inputs[2], layer.attn.attn_norm)
+                elif layer.attn.shared_norm:
+                    x0_in = rms_norm(inputs[0], layer.attn.attn_norm)
+                    x1_in = x2_in = x0_in
+                else:
+                    x0_in = rms_norm(inputs[0], layer.attn.q_input_norm)
+                    x1_in = rms_norm(inputs[1], layer.attn.k_input_norm)
+                    x2_in = rms_norm(inputs[2], layer.attn.v_input_norm)
+                add_gram(collector_stem("inkling2", ip, "attn_in"), key, x0_in, mask_t)
+                add_gram(collector_stem("inkling2", ip, "attn_in_k"), key, x1_in, mask_t)
+                add_gram(collector_stem("inkling2", ip, "attn_in_v"), key, x2_in, mask_t)
             else:
-                x0_in = rms_norm(inputs[0], layer.attn.q_input_norm)
-                x1_in = rms_norm(inputs[1], layer.attn.k_input_norm)
-                x2_in = rms_norm(inputs[2], layer.attn.v_input_norm)
-            add_gram(collector_stem("inkling2", ip, "attn_in"), key, x0_in, mask_t)
-            add_gram(collector_stem("inkling2", ip, "attn_in_k"), key, x1_in, mask_t)
-            add_gram(collector_stem("inkling2", ip, "attn_in_v"), key, x2_in, mask_t)
+                # Non-looped shared-norm layer (x1 == x2 == x0 on every visit): accumulate once, copy to attn_in_k/v on save!
+                x0_in = rms_norm(inputs[0], layer.attn.attn_norm)
+                add_gram(collector_stem("inkling2", ip, "attn_in"), key, x0_in, mask_t)
 
         # Note: InklingAttentionBlock.forward_attn already tiles queries in q_blk=256 blocks
         # (O(T * q_blk) peak attention VRAM, fitting 16K-32K cleanly in <10 GB!)
@@ -1082,6 +1109,20 @@ def collect_inkling2_hessians(args, halves: Dict[str, Dict[str, List[Tuple[np.nd
         summary[tag] = st
         pillar_diags[tag] = drep
         layer_H_pool[tag] = H_full
+
+    # Materialize attn_in_k and attn_in_v files for non-looped shared-norm layers by copying identical attn_in files
+    for ip in dup_kv_layers:
+        src_tag = collector_stem("inkling2", ip, "attn_in")
+        if src_tag not in summary:
+            continue
+        for dst_slot in ("attn_in_k", "attn_in_v"):
+            dst_tag = collector_stem("inkling2", ip, dst_slot)
+            for ext in (".triu.f32", ".val.triu.f32", ".diag.f64"):
+                sp = out_dir / f"{src_tag}{ext}"
+                if sp.exists():
+                    shutil.copy2(sp, out_dir / f"{dst_tag}{ext}")
+            summary[dst_tag] = dict(summary[src_tag], copied_from=src_tag)
+            pillar_diags[dst_tag] = pillar_diags[src_tag]
 
     # Empirical-Bayes layer-pooled shrinkage for per-expert Inkling Hessians (--ink-per-expert)
     if args.ink_per_expert:

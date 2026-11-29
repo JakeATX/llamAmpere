@@ -182,8 +182,46 @@ AIT_MUL_FOR_TYPE: Dict[int, int] = {
     117: 0xAA73876B,  # AIT4_U
 }
 
+_INKLING_PIS_CONSUMERS: Dict[str, Tuple[str, ...]] = {
+    # Shared-norm Inkling layers (all layers except split-norm 5/11/17/23)
+    "attn_norm.weight": (
+        "attn_qkv.weight",
+        "attn_q.weight",
+        "attn_k.weight",
+        "attn_v.weight",
+        "attn_rel.weight",
+        "attn_sink_proj.weight",
+        "attn_gate.weight",
+    ),
+    # Split-norm Inkling layers (5/11/17/23 — attn_norm absent; mutually exclusive per layer)
+    "attn_q_inp_norm.weight": (
+        "attn_q.weight",
+        "attn_rel.weight",
+        "attn_sink_proj.weight",
+        "attn_gate.weight",
+    ),
+    "attn_k_inp_norm.weight": (
+        "attn_k.weight",
+        "attn_k_conv_proj.weight",
+    ),
+    "attn_v_inp_norm.weight": (
+        "attn_v.weight",
+        "attn_v_conv_proj.weight",
+    ),
+    "ffn_norm.weight": (
+        "ffn_gate_inp.weight",
+        "ffn_gate_exps.weight",
+        "ffn_up_exps.weight",
+        "ffn_gate_up_exps.weight",
+        "ffn_gate_shexp.weight",
+        "ffn_up_shexp.weight",
+        "ffn_gate_inp_shexp.weight",
+    ),
+}
+
 # Architecture-complete norm consumer tables for --enable-pis.
-# Verified directly against src/models/qwen35.cpp, src/models/inkling2.cpp, and src/llama-arch.cpp.
+# Verified directly against src/models/qwen35.cpp, src/models/inkling2.cpp, src/llama-arch.cpp,
+# and real /mnt/data/inkling2/Inkling-2-Mini-truth-BF16S.gguf (general.architecture = "inkling2_loop").
 PIS_ARCH_CONSUMERS: Dict[str, Dict[str, Tuple[str, ...]]] = {
     "qwen35": {
         "attn_norm.weight": (
@@ -209,42 +247,8 @@ PIS_ARCH_CONSUMERS: Dict[str, Dict[str, Tuple[str, ...]]] = {
             "ffn_gate_inp_shexp.weight",
         ),
     },
-    "inkling2": {
-        # Shared-norm Inkling layers (all layers except split-norm 5/11/17/23)
-        "attn_norm.weight": (
-            "attn_qkv.weight",
-            "attn_q.weight",
-            "attn_k.weight",
-            "attn_v.weight",
-            "attn_rel.weight",
-            "attn_sink_proj.weight",
-            "attn_gate.weight",
-        ),
-        # Split-norm Inkling layers (5/11/17/23 — attn_norm absent; mutually exclusive per layer)
-        "attn_q_inp_norm.weight": (
-            "attn_q.weight",
-            "attn_rel.weight",
-            "attn_sink_proj.weight",
-            "attn_gate.weight",
-        ),
-        "attn_k_inp_norm.weight": (
-            "attn_k.weight",
-            "attn_k_conv_proj.weight",
-        ),
-        "attn_v_inp_norm.weight": (
-            "attn_v.weight",
-            "attn_v_conv_proj.weight",
-        ),
-        "ffn_norm.weight": (
-            "ffn_gate_inp.weight",
-            "ffn_gate_exps.weight",
-            "ffn_up_exps.weight",
-            "ffn_gate_up_exps.weight",
-            "ffn_gate_shexp.weight",
-            "ffn_up_shexp.weight",
-            "ffn_gate_inp_shexp.weight",
-        ),
-    },
+    "inkling2":      _INKLING_PIS_CONSUMERS,
+    "inkling2_loop": _INKLING_PIS_CONSUMERS,
     "llama": {
         "attn_norm.weight": ("attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_qkv.weight"),
         "ffn_norm.weight":  ("ffn_gate.weight", "ffn_up.weight", "ffn_gate_up.weight"),
@@ -275,16 +279,34 @@ PIS_NON_NORM_ROLES: Set[str] = {
     "post_attention_norm.weight",
     "attn_res_query.weight",
     "ffn_res_query.weight",
+    "loop_msg_query.weight",
     "attn_k_conv.weight",
     "attn_v_conv.weight",
+    "attn_post_conv.weight",
+    "ffn_post_conv.weight",
     "ffn_sconv.weight",
+    "attn_q_clip.weight",
+    "attn_rel_bias.weight",
+    "attn_rel_clip.weight",
     "attn_q_inp_norm.weight",
     "attn_k_inp_norm.weight",
     "attn_v_inp_norm.weight",
+    "loop_q_ctrl_down.weight",
+    "loop_q_ctrl_forget.weight",
+    "loop_q_ctrl_gain.weight",
+    "loop_k_ctrl_down.weight",
+    "loop_k_ctrl_forget.weight",
+    "loop_k_ctrl_gain.weight",
+    "loop_v_ctrl_down.weight",
+    "loop_v_ctrl_forget.weight",
+    "loop_v_ctrl_gain.weight",
+    "loop_ffn_ctrl_down.weight",
+    "loop_ffn_ctrl_forget.weight",
+    "loop_ffn_ctrl_gain.weight",
 }
 
 OWNED_MARKER_NAME = ".ai4_v3_enc_owned.marker"
-_NUM_RE = r"(?:[0-9.eE+-]+|inf|-inf|nan|INF|-INF|NAN)"
+_NUM_RE = r"(?:[0-9.eE+-]+|inf|-inf|nan|-nan|INF|-INF|NAN|-NAN)"
 CLI_SUMMARY_RE = re.compile(
     rf"\[ai4-v3-encode\]\s+\S+\s+\d+x\d+\s+\((\S+)\s+d=({_NUM_RE})\s+m=(\S+)\).*?"
     rf"SQNR=({_NUM_RE})\s+dB\s*\|\s*rel_rmse=({_NUM_RE})\s*\|\s*min_cos=({_NUM_RE})"
@@ -562,12 +584,13 @@ def resolve_hessian_for_tensor(
 
 def build_encoder_env(lib_ggml: str) -> Tuple[Dict[str, str], str]:
     """Build subprocess env so ai4-v3-encode resolves libggml-base from the exact --lib-ggml directory."""
-    lib_ggml_real = os.path.realpath(lib_ggml)
+    lib_ggml_abs = os.path.abspath(lib_ggml)
+    lib_ggml_real = os.path.realpath(lib_ggml_abs)
     if not os.path.isfile(lib_ggml_real):
         raise FileNotFoundError(f"libggml-base shared library not found: {lib_ggml} (realpath={lib_ggml_real})")
     dirs: List[str] = []
-    for d in (str(Path(lib_ggml).resolve().parent), str(Path(lib_ggml_real).parent)):
-        if d not in dirs:
+    for d in (os.path.dirname(lib_ggml_abs), os.path.dirname(lib_ggml_real)):
+        if d and d not in dirs:
             dirs.append(d)
     env = os.environ.copy()
     existing = env.get("LD_LIBRARY_PATH", "")
@@ -778,6 +801,11 @@ def preflight_validate_recipe(
         raise ValueError(f"PREFLIGHT VALIDATION FAILED: invalid GGUF alignment {align} (expected power of 2 >= 32)")
 
     arch = (src_hdr.get("arch") or "").strip().lower()
+    if hess_dir and not arch:
+        raise ValueError(
+            "PREFLIGHT VALIDATION FAILED: source GGUF has empty/missing general.architecture metadata; "
+            "refusing --hess-dir resolution without architecture (prevents silent K/V Hessian mismatch)."
+        )
     src_by_name = {t[0]: t for t in src_hdr["tensors"]}
     errors: List[str] = []
     resolved_fmts: Dict[str, str] = {}
@@ -897,10 +925,10 @@ def preflight_validate_recipe(
             "and will encode unweighted (--allow-unweighted enabled).",
             flush=True,
         )
-    if hess_dir and hess_counts.get("diag_f64", 0) > 0 and (hess_counts.get("hess_triu", 0) + hess_counts.get("hess_f64", 0)) > 0:
+    if hess_dir and hess_counts.get("diag_f64", 0) > 0:
         print(
             f"[encode_v3_driver] WARN: {hess_counts['diag_f64']} recipe tensor(s) resolved to diagonal-only (.diag.f64) "
-            "while other tensors use full Hessians; pass --require-full-hess to forbid diagonal fallback.",
+            "instead of full Hessians; pass --require-full-hess to forbid diagonal fallback.",
             flush=True,
         )
     return resolved_fmts, hess_map, proj_bytes
@@ -939,9 +967,10 @@ def _verify_slab_batch(
     norm_pair: Optional[Tuple[np.ndarray, np.ndarray]],
 ) -> List[Tuple[float, float, float]]:
     """Decode and verify EVERY slab in [g_start, g_end) with per-row cosine checks."""
-    assert tt not in LEGACY_WHOLE_TENSOR_AIT_TYPES, (
-        f"Legacy whole-tensor 32-row AIT type {tt} on {name} cannot be decoded slab-by-slab via ggml_ai4_dequantize_slab"
-    )
+    if tt in LEGACY_WHOLE_TENSOR_AIT_TYPES:
+        raise RuntimeError(
+            f"Legacy whole-tensor 32-row AIT type {tt} on {name} cannot be decoded slab-by-slab via ggml_ai4_dequantize_slab"
+        )
     out = np.empty((16, K), dtype=np.float32)
     out_ptr = out.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
     results: List[Tuple[float, float, float]] = []
@@ -1618,7 +1647,7 @@ def main() -> int:
                 fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
             finally:
                 lock_f.close()
-        out_lock_path.unlink(missing_ok=True)
+        # Keep out_lock_path persistent (never unlink an active POSIX flock inode!)
         try:
             fcntl.flock(out_lock_f.fileno(), fcntl.LOCK_UN)
         finally:

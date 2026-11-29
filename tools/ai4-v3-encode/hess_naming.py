@@ -72,9 +72,17 @@ FFN_DOWN_DENSE_ROLES = frozenset({
 })
 
 
+# Canonical Inkling architecture names (real Inkling-2-Mini GGUF uses general.architecture = "inkling2_loop")
+INKLING_ARCHS = frozenset({"inkling2", "inkling2_loop"})
+
+
+def is_inkling_arch(arch: Optional[str]) -> bool:
+    return (arch or "").strip().lower() in INKLING_ARCHS
+
+
 def collector_stem(arch: str, layer_idx: int, slot: str, expert_idx: Optional[int] = None) -> str:
     """Canonical filename stem (without .triu.f32 / .diag.f64) written by collect_hess_v3.py."""
-    a = arch.strip().lower()
+    is_ink = is_inkling_arch(arch)
     if slot == "attn_in":
         return f"blk.{layer_idx}.attn_in"
     if slot == "attn_in_k":
@@ -86,11 +94,11 @@ def collector_stem(arch: str, layer_idx: int, slot: str, expert_idx: Optional[in
     if slot == "ssm_out":
         return f"blk.{layer_idx}.ssm_out"
     if slot == "ffn_in":
-        if a == "inkling2":
+        if is_ink:
             return f"blk.{layer_idx}.ffn_gate_up_exps"
         return f"blk.{layer_idx}.ffn_in"
     if slot == "ffn_down":
-        if a == "inkling2":
+        if is_ink:
             base = f"blk.{layer_idx}.ffn_down_exps"
             if expert_idx is not None:
                 return f"{base}.e{int(expert_idx):03d}"
@@ -106,11 +114,11 @@ def candidate_hess_stems(
 ) -> List[str]:
     """Ordered list of candidate Hessian stems for a GGUF tensor name (most specific first).
 
-    When arch == 'inkling2', K projections (attn_k, attn_k_conv_proj) resolve strictly to
-    blk.<L>.attn_in_k and V projections (attn_v, attn_v_conv_proj) resolve strictly to
-    blk.<L>.attn_in_v (NO silent fallback to Q's blk.<L>.attn_in!).
+    When arch is Inkling ('inkling2' or 'inkling2_loop'), K projections (attn_k, attn_k_conv_proj)
+    resolve strictly to blk.<L>.attn_in_k and V projections (attn_v, attn_v_conv_proj) resolve
+    strictly to blk.<L>.attn_in_v (NO silent fallback to Q's blk.<L>.attn_in!).
     """
-    a = (arch or "").strip().lower()
+    is_ink = is_inkling_arch(arch)
     stems: List[str] = []
 
     def add(s: str) -> None:
@@ -136,11 +144,11 @@ def candidate_hess_stems(
             add(pfx_l + role)
             if role in ATTN_IN_K_ROLES:
                 add(pfx_l + "attn_in_k")
-                if a != "inkling2":
+                if not is_ink:
                     add(pfx_l + "attn_in")
             elif role in ATTN_IN_V_ROLES:
                 add(pfx_l + "attn_in_v")
-                if a != "inkling2":
+                if not is_ink:
                     add(pfx_l + "attn_in")
             elif role in ATTN_IN_Q_AND_SHARED_ROLES:
                 add(pfx_l + "attn_in")
