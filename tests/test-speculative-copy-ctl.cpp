@@ -276,32 +276,53 @@ static void test_set_env(const char * k, const char * v) {
 #endif
 }
 
+static void test_setenv(const char * k, const char * v) {
+#ifdef _WIN32
+    _putenv_s(k, v);
+#else
+    setenv(k, v, 1);
+#endif
+}
+
+static void test_unsetenv(const char * k) {
+#ifdef _WIN32
+    _putenv_s(k, "");
+#else
+    unsetenv(k);
+#endif
+}
+
 static void test_flags_from_env() {
-    test_set_env("LLAMA_RTB_COPYCTL", nullptr);
-    test_set_env("LLAMA_RTB_COPYCURSOR", nullptr);
-    test_set_env("LLAMA_RTB_EDITCOPY", nullptr);
+    test_unsetenv("LLAMA_RTB_COPYCTL");
+    test_unsetenv("LLAMA_RTB_COPYCURSOR");
+    test_unsetenv("LLAMA_RTB_EDITCOPY");
     assert(!rtb::copy_flags::from_env().any());
-    test_set_env("LLAMA_RTB_COPYCTL", "1");
+    test_setenv("LLAMA_RTB_COPYCTL", "1");
     assert(rtb::copy_flags::from_env().ctl);
-    test_set_env("LLAMA_RTB_COPYCTL", "0");
+    test_setenv("LLAMA_RTB_COPYCTL", "0");
     assert(!rtb::copy_flags::from_env().any());
-    test_set_env("LLAMA_RTB_COPYCTL", nullptr);
+    test_unsetenv("LLAMA_RTB_COPYCTL");
     // span cap: CAP, else the older SPAN name, else 32; clamped to [1, hi]
-    test_set_env("LLAMA_RTB_COPYCTL_CAP", nullptr);
-    test_set_env("LLAMA_RTB_COPYCTL_SPAN", nullptr);
+    test_unsetenv("LLAMA_RTB_COPYCTL_CAP");
+    test_unsetenv("LLAMA_RTB_COPYCTL_SPAN");
     assert(rtb::copyctl_cap(128) == 32);
-    test_set_env("LLAMA_RTB_COPYCTL_SPAN", "48");
+    assert(rtb::copyctl_cap(16) == 16);
+    test_setenv("LLAMA_RTB_COPYCTL_SPAN", "48");
     assert(rtb::copyctl_cap(128) == 48);
-    test_set_env("LLAMA_RTB_COPYCTL_CAP", "64");
+    test_setenv("LLAMA_RTB_COPYCTL_CAP", "64");
     assert(rtb::copyctl_cap(128) == 64);
-    test_set_env("LLAMA_RTB_COPYCTL_CAP", "");
+    test_setenv("LLAMA_RTB_COPYCTL_CAP", "");
     assert(rtb::copyctl_cap(128) == 48);
-    test_set_env("LLAMA_RTB_COPYCTL_CAP", "500");
+    test_setenv("LLAMA_RTB_COPYCTL_CAP", "500");
     assert(rtb::copyctl_cap(128) == 128);
-    test_set_env("LLAMA_RTB_COPYCTL_CAP", "0");
+    test_setenv("LLAMA_RTB_COPYCTL_CAP", "0");
     assert(rtb::copyctl_cap(128) == 1);
-    test_set_env("LLAMA_RTB_COPYCTL_CAP", nullptr);
-    test_set_env("LLAMA_RTB_COPYCTL_SPAN", nullptr);
+    test_setenv("LLAMA_RTB_COPYCTL_CAP", "nan");
+    assert(rtb::copyctl_cap(128) == 32);
+    test_setenv("LLAMA_RTB_COPYCTL_CAP", "inf");
+    assert(rtb::copyctl_cap(128) == 32);
+    test_unsetenv("LLAMA_RTB_COPYCTL_CAP");
+    test_unsetenv("LLAMA_RTB_COPYCTL_SPAN");
 }
 
 

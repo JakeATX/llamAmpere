@@ -53,14 +53,15 @@ inline bool env_on(const char * name) {
 }
 
 inline double env_num(const char * name, double def, double lo, double hi) {
+    const double clamped_def = std::max(lo, std::min(hi, def));
     const char * s = std::getenv(name);
     if (s == nullptr || s[0] == '\0') {
-        return def;
+        return clamped_def;
     }
     char * end = nullptr;
     const double v = std::strtod(s, &end);
-    if (end == s) {
-        return def;
+    if (end == s || !std::isfinite(v)) {
+        return clamped_def;
     }
     return std::max(lo, std::min(hi, v));
 }
