@@ -6,10 +6,12 @@
 #include "ggml-cpu/ggml-cpu-impl.h"
 #include "ggml-cpu.h"
 #include "ggml-ai4.h"
+#include "ggml-ai65nl.h"
 #include "ggml-aif25.h"
 #include "ggml-aif175.h"
 #include "ggml-ai4-decode.h"
 #include "ggml-ait.h"
+#include "ggml-aif25v3.h"
 
 #include <math.h>
 #include <string.h>
@@ -6013,6 +6015,9 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
                     }
                 }
             } break;
+        case GGML_TYPE_AIF25_V3:
+        case GGML_TYPE_AIF25_V3_128:
+            return ggml_aif25_v3_validate_data(type, data, nbytes);
         case GGML_TYPE_TQ3_1S:
         case GGML_TYPE_TQ4_1S:
         case GGML_TYPE_TURBO3_0:
@@ -6035,6 +6040,7 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
         case GGML_TYPE_AIT3:
         case GGML_TYPE_AIT4:
         case GGML_TYPE_AIT2P:
+        case GGML_TYPE_AI65NL:
             // WHT-rotated / TurboQuant types: no scalar-domain validation.
             break;
         default:
@@ -6067,6 +6073,13 @@ bool ggml_aif175_quantize_slab(const float * x, int64_t K, void * data, size_t n
 }
 
 size_t ggml_ai4_slab_nbytes(enum ggml_type type, int64_t K) {
+    if (type == GGML_TYPE_AI65NL) {
+        return K > 0 && K % AI65NL_SPAN == 0 && (uint64_t) (K / AI65NL_SPAN) <= SIZE_MAX / AI65NL_UNIT_BYTES ?
+            ai65nl_slab_bytes(K) : 0;
+    }
+    if (type == GGML_TYPE_AIF25_V3 || type == GGML_TYPE_AIF25_V3_128) {
+        return ggml_aif25_v3_slab_nbytes(type, K);
+    }
     if (type == GGML_TYPE_AIF175_U2) {
         return K > 0 && K % 512 == 0 && (uint64_t)(K/512) <= SIZE_MAX/AIF175_BLOCK_BYTES ?
             (size_t)(K/512)*AIF175_BLOCK_BYTES : 0;
@@ -6098,6 +6111,16 @@ bool ggml_ai4_dequantize_slab(enum ggml_type type, const void * data, int64_t K,
     const size_t sb = ggml_ai4_slab_nbytes(type, K);
     if (sb == 0 || data == NULL || y == NULL || g < 0) {
         return false;
+    }
+    if (type == GGML_TYPE_AI65NL) {
+        if ((uint64_t) g > (SIZE_MAX - sb) / sb || (uint64_t) K > SIZE_MAX / (AI65NL_SLAB_ROWS * sizeof(float))) {
+            return false;
+        }
+        ai65nl_dequantize_slab((const uint8_t *) data + (size_t) g * sb, y, K);
+        return true;
+    }
+    if (type == GGML_TYPE_AIF25_V3 || type == GGML_TYPE_AIF25_V3_128) {
+        return ggml_aif25_v3_dequantize_slab(type, data, K, g, y);
     }
     if (type == GGML_TYPE_AIF175_U2 || type == GGML_TYPE_AIF25_U2 || type == GGML_TYPE_AIF25_U2_512) {
         if ((uint64_t)g > (SIZE_MAX - sb)/sb || (uint64_t)K > SIZE_MAX/(16*sizeof(float))) {
@@ -6136,6 +6159,63 @@ bool ggml_ai4_dequantize_slab(enum ggml_type type, const void * data, int64_t K,
     }
     aik_dequantize_slab_c(ggml_ai4_rate(type), ggml_ai4_trellis_mul(type), (const uint8_t *) data + (size_t) g * sb, y, K);
     return true;
+}
+
+bool ggml_ai65nl_quantize_slab(const float * x, int64_t K, void * data, size_t nbytes) {
+    const size_t sb = ai65nl_slab_bytes(K);
+    if (sb == 0 || nbytes != sb) {
+        return false;
+    }
+    return ai65nl_quantize_slab(x, K, data);
+}
+
+bool ggml_ai65nl_quantize_tensor(const float * x, int64_t M, int64_t K, void * data, size_t nbytes) {
+    const size_t sb = ai65nl_slab_bytes(K);
+    if (!x || !data || M <= 0 || M % AI65NL_SLAB_ROWS != 0 || sb == 0) {
+        return false;
+    }
+    const int64_t n_slabs = M / AI65NL_SLAB_ROWS;
+    if ((uint64_t) n_slabs > SIZE_MAX / sb || nbytes != (size_t) n_slabs * sb) {
+        return false;
+    }
+    uint8_t * dst = (uint8_t *) data;
+    for (int64_t g = 0; g < n_slabs; ++g) {
+        if (!ai65nl_quantize_slab(x + g * AI65NL_SLAB_ROWS * K, K, dst + (size_t) g * sb)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool ggml_ai65nl_dequantize_slab_rot(const void * data, int64_t K, int64_t g, float * y_rot) {
+    const size_t sb = ai65nl_slab_bytes(K);
+    if (sb == 0 || !data || !y_rot || g < 0) {
+        return false;
+    }
+    ai65nl_dequantize_slab_rotated((const uint8_t *) data + (size_t) g * sb, y_rot, K);
+    return true;
+}
+
+bool ggml_ai65nl_vec_dot_slab(const void * slab, int64_t K, const float * x_orig, float * y16) {
+    return ai65nl_vec_dot_slab(slab, K, x_orig, y16);
+}
+
+void ggml_ai65nl_rotate_f32(const float * x, float * y, int64_t K) {
+    if (x && y && K > 0 && K % AI65NL_SPAN == 0) {
+        ai65nl_rotate_row(x, y, K);
+    }
+}
+
+void ggml_ai65nl_unrotate_f32(const float * x, float * y, int64_t K) {
+    if (x && y && K > 0 && K % AI65NL_SPAN == 0) {
+        if (y != x) {
+            memcpy(y, x, (size_t) K * sizeof(float));
+        }
+        const int rb = ai4u_rot_size(K);
+        for (int64_t b = 0; b < K; b += rb) {
+            ai4_unrotate_n(y + b, rb);
+        }
+    }
 }
 
 void ggml_exl3_dequantize_row_group(const void * GGML_RESTRICT data, int64_t K, int64_t N, int bits, int64_t g, float * GGML_RESTRICT y) {

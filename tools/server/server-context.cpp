@@ -1,10 +1,13 @@
 #include "server-context.h"
+#include "host-prof.h"
 #include <atomic>
 #include <thread>
 #include "base64.hpp"
 #include "server-chat.h"
 #include "server-eval-cache.h"
+#include "server-numerics-probe.h"
 #include "server-loop-guard.h"
+#include "server-par-sample.h"
 #include "server-common.h"
 #include "server-decision.h"
 #include "server-http.h"
@@ -27,8 +30,73 @@
 #include "reasoning-budget.h"
 #include "speculative.h"
 #include "speculative-copy.h"
+#include "speculative-copy-ctl.h"
+#include "speculative-cost-depth.h"
+#include "preset.h"
+#include "spec-tree.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
+#include "mtmd-internal.h"
+
+// INKSPEC_LOG=<path>: per verify round of a DSpark draft (needs LLAMA_DSPARK_IDS=0 so the drafter logits reach the host),
+// for every draft position j: drafted id, target p(d) under top_k 20 / top_p 0.95 / temp 1, target top-1 p, drafter
+// top-1 q (temp 1), and sum_x min(p(x), q(x)) for sampled drafting with q = softmax(l/T) over the full vocab
+// (T = 0.5, 0.7, 1.0) and over the drafter's top 20 (T = 0.7, 1.0). Pure logging: reads logits only.
+static void inkspec_log_round(llama_context * ctx, const std::vector<int32_t> & idxs, const llama_tokens & draft,
+                              size_t n_accepted) {
+    static FILE * f = [] { const char * e = getenv("INKSPEC_LOG"); return e ? fopen(e, "a") : (FILE *) nullptr; }();
+    if (!f || draft.empty() || common_inkspec_dft_logits().size() < draft.size()) {
+        return;
+    }
+    const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
+    fprintf(f, "R %zu %zu", draft.size(), n_accepted - 1);
+    std::vector<int32_t> ord;
+    for (size_t j = 0; j < draft.size(); ++j) {
+        const float * lt = llama_get_logits_ith(ctx, idxs[j]);
+        const auto & ld = common_inkspec_dft_logits()[j];
+        // the captured row must be this draft's: same length and the same first-maximum token
+        if (!lt || (int) ld.size() != n_vocab || (llama_token) (std::max_element(ld.begin(), ld.end()) - ld.begin()) != draft[j]) {
+            break;
+        }
+        // target p: top 20, softmax, top_p 0.95 (smallest prefix reaching 0.95), renormalised
+        ord.resize(n_vocab);
+        for (int k = 0; k < n_vocab; ++k) ord[k] = k;
+        std::partial_sort(ord.begin(), ord.begin() + 20, ord.end(), [lt](int a, int b) { return lt[a] > lt[b]; });
+        std::vector<std::pair<int, double>> p;
+        double z = 0;
+        for (int k = 0; k < 20; ++k) { const double e = std::exp((double) lt[ord[k]] - lt[ord[0]]); p.push_back({ord[k], e}); z += e; }
+        double cum = 0; size_t keep = 0;
+        for (; keep < p.size(); ++keep) { cum += p[keep].second / z; if (cum >= 0.95) { ++keep; break; } }
+        p.resize(std::min(keep, p.size()));
+        z = 0; for (auto & e : p) z += e.second;
+        for (auto & e : p) e.second /= z;
+        double pd = 0; for (auto & e : p) if (e.first == draft[j]) pd = e.second;
+        // drafter q
+        const float lmax = *std::max_element(ld.begin(), ld.end());
+        const double Ts[3] = {0.5, 0.7, 1.0};
+        double lse[3] = {0, 0, 0};
+        for (int k = 0; k < n_vocab; ++k) for (int t = 0; t < 3; ++t) lse[t] += std::exp((ld[k] - lmax) / Ts[t]);
+        double S[3];
+        for (int t = 0; t < 3; ++t) { S[t] = 0; for (auto & e : p) S[t] += std::min(e.second, std::exp((ld[e.first] - lmax) / Ts[t]) / lse[t]); }
+        for (int k = 0; k < n_vocab; ++k) ord[k] = k;
+        std::partial_sort(ord.begin(), ord.begin() + 20, ord.end(), [&ld](int a, int b) { return ld[a] > ld[b]; });
+        double SK[2]; const double TK[2] = {0.7, 1.0};
+        for (int t = 0; t < 2; ++t) {
+            double zk = 0; for (int k = 0; k < 20; ++k) zk += std::exp((ld[ord[k]] - lmax) / TK[t]);
+            SK[t] = 0;
+            for (auto & e : p) {
+                if (std::find(ord.begin(), ord.begin() + 20, e.first) != ord.begin() + 20) {
+                    SK[t] += std::min(e.second, std::exp((ld[e.first] - lmax) / TK[t]) / zk);
+                }
+            }
+        }
+        fprintf(f, " | %d %.5f %.5f %.5f %.5f %.5f %.5f %.5f %.5f", draft[j], pd, p[0].second, 1.0 / lse[2],
+                S[0], S[1], S[2], SK[0], SK[1]);
+    }
+    fprintf(f, "\n");
+    fflush(f);
+    common_inkspec_dft_logits().clear();
+}
 #include "../../src/llama-ext.h"
 
 extern "C" {
@@ -49,6 +117,7 @@ extern "C" {
 #include <deque>
 #include <exception>
 #include <future>
+#include <system_error>
 #include <atomic>
 #include <memory>
 #include <limits>
@@ -74,6 +143,48 @@ extern "C" {
 
 constexpr int HTTP_POLLING_SECONDS = 1;
 
+// LLAMA_SERVER_PREFILL_CANCEL=1: a prompt-only decode whose requests were all cancelled (client gone) stops before
+// its next ubatch instead of running to the end of the batch. Unset or 0 = off (default)
+static bool server_prefill_cancel() {
+    static const bool v = [] {
+        const char * e = getenv("LLAMA_SERVER_PREFILL_CANCEL");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return v;
+}
+
+// thinking-loop guard: LLAMA_SERVER_THINK_LOOP_CLOSE=N closes an open think block after N repeats of one token
+// (256 is the intended value). Unset or 0 = off (default)
+// non-streaming keep-alive: LLAMA_SERVER_JSON_KEEPALIVE=S sends a space every S seconds while a non-streaming reply
+// is not ready yet (after the first S seconds). Unset or 0 = off (default)
+static int32_t server_json_keepalive_s() {
+    static const int32_t v = [] {
+        const char * e = getenv("LLAMA_SERVER_JSON_KEEPALIVE");
+        return e ? std::max(0, atoi(e)) : 0;
+    }();
+    return v;
+}
+
+static int32_t server_think_loop_close() {
+    static const int32_t v = [] {
+        const char * e = getenv("LLAMA_SERVER_THINK_LOOP_CLOSE");
+        return e ? std::max(0, atoi(e)) : 256; // default ON at 256 (THINKGUARD 11-24), LLAMA_SERVER_THINK_LOOP_CLOSE=0 turns it off
+    }();
+    return v;
+}
+
+// thinking-loop guard for short periods: LLAMA_SERVER_THINK_LOOP_PERIOD=R closes an open think block once a span of
+// 2..16 tokens repeats back to back R times (and the repeated stretch is at least 128 tokens). Unset or 0 = off (default)
+constexpr int THINK_LOOP_PERIOD_MAX     = 16;
+constexpr int THINK_LOOP_PERIOD_MIN_RUN = 128;
+static int32_t server_think_loop_period() {
+    static const int32_t v = [] {
+        const char * e = getenv("LLAMA_SERVER_THINK_LOOP_PERIOD");
+        return e ? std::max(0, atoi(e)) : 0;
+    }();
+    return v;
+}
+
 // GPU verification of MTP/draft tokens (argmax or the full sampler chain on the backend, only token ids
 // downloaded) is opt-in, via LLAMA_MTP_GPU_VERIFY:
 //
@@ -83,6 +194,102 @@ constexpr int HTTP_POLLING_SECONDS = 1;
 //
 // The sampled path holds a [n_vocab, n_rows] working set per sequence, which is too much memory to take by
 // default at long context, so it stays behind "1". Any other value is treated as off.
+// DSPINE-FU S4 probe: LLAMA_SPEC_ROUND_LOG=<file> appends one line per generation step of every slot:
+//   "R <task> <n_gen before the step> <draft width, 0 = plain step> <tokens committed> <us since the previous step, -1 = first>"
+// so two runs that generate the same text can be aligned by generated-token index. Unset (default): no file, no cost.
+static FILE * server_spec_round_log() {
+    static FILE * f = [] {
+        const char * p = getenv("LLAMA_SPEC_ROUND_LOG");
+        return p && *p ? fopen(p, "a") : nullptr;
+    }();
+    return f;
+}
+
+// MTPPUNCT LLAMA_SPEC_TOKLOG=<file>: one line per first verify of a speculative round (not the replay pass), for
+// acceptance-by-token-class analysis. Pure logging, default off (unset = no file, no work):
+//   "R <slot> <task> <n_gen> <n_past> <t_us> <prev> <n_draft> <n_acc> <first_rescue> <path> |"
+//   then per draft position j: " <d_j>,<q(d_j)>,<q top-1>,<q entropy nats>,<|q|>,<p top-1>,<p(d_j)>,<sum min(p,q)>"
+//   then " | <committed ids>". prev = the token the draft follows, n_acc = drafts kept (mode bias included),
+//   first_rescue = first mode-biased rescue (-1 none), path p = p/q rows, s = synth probs, i = id match.
+//   q fields are -1 when the row has no draft distribution; p fields are -1 where the verifier did not expose them.
+static FILE * server_spec_toklog() {
+    static FILE * f = [] {
+        const char * p = getenv("LLAMA_SPEC_TOKLOG");
+        return p && *p ? fopen(p, "a") : nullptr;
+    }();
+    return f;
+}
+
+// DSPINE-FU S4 forced probe: LLAMA_SPEC_FORCE_TOKENS=<file of whitespace-separated token ids> makes the committed
+// tokens follow the file (one cursor across requests; LLAMA_SPEC_FORCE_SKIP_TASKS=<n> leaves the first n tasks
+// unforced, e.g. a warm request). Drafts are still verified by the real rule: that count feeds the depth controllers
+// and the round log, only the committed text is replaced. Unset (default): no effect.
+struct server_spec_force {
+    std::vector<llama_token> toks;
+    int skip = 0, n_tasks = 0, task = -1;
+    size_t base = 0, end = 0;
+    static server_spec_force & get() {
+        static server_spec_force f = [] {
+            server_spec_force r;
+            if (const char * p = getenv("LLAMA_SPEC_FORCE_TOKENS"); p && *p) {
+                FILE * fp = fopen(p, "r");
+                GGML_ASSERT(fp && "LLAMA_SPEC_FORCE_TOKENS");
+                for (int t; fscanf(fp, "%d", &t) == 1;) { r.toks.push_back(t); }
+                fclose(fp);
+                const char * k = getenv("LLAMA_SPEC_FORCE_SKIP_TASKS");
+                r.skip = k ? atoi(k) : 0;
+                fprintf(stderr, "spec force: %zu tokens, skip %d tasks\n", r.toks.size(), r.skip);
+            }
+            return r;
+        }();
+        return f;
+    }
+    // rewrite ids (the accepted draft prefix + the target token) to follow the file; false = this task is not forced
+    bool apply(int task_id, int n_gen, const llama_tokens & draft, llama_tokens & ids) {
+        if (toks.empty()) { return false; }
+        if (task_id != task) { task = task_id; n_tasks++; base = end; }
+        if (n_tasks <= skip || base + n_gen >= toks.size()) { return false; }
+        llama_tokens out;
+        for (size_t i = 0; base + n_gen + i < toks.size(); ++i) {
+            out.push_back(toks[base + n_gen + i]);
+            if (i >= draft.size() || draft[i] != out.back()) { break; }
+        }
+        ids = std::move(out);
+        end = base + n_gen + ids.size();
+        return true;
+    }
+};
+
+static void server_spec_toklog_round(FILE * f, int slot_id, int task_id, int n_gen, int n_past, llama_token prev,
+        const llama_tokens & draft, const std::vector<std::vector<llama_token_data>> & draft_q, char path,
+        const llama_tokens & committed, int first_rescue, const std::vector<float> & top1, const std::vector<float> & pq) {
+    fprintf(f, "R %d %d %d %d %lld %d %zu %zu %d %c |", slot_id, task_id, n_gen, n_past, (long long) ggml_time_us(), prev,
+            draft.size(), committed.empty() ? (size_t) 0 : committed.size() - 1, first_rescue, path);
+    for (size_t j = 0; j < draft.size(); ++j) {
+        double qd = -1, q1 = -1, qh = -1;
+        int qn = -1;
+        if (j < draft_q.size() && !draft_q[j].empty()) {
+            double z = 0;
+            for (const auto & c : draft_q[j]) z += c.p;
+            qd = 0; q1 = 0; qh = 0; qn = (int) draft_q[j].size();
+            for (const auto & c : draft_q[j]) {
+                const double pc = z > 0 ? c.p / z : 0.0;
+                if (c.id == draft[j]) qd = pc;
+                q1 = std::max(q1, pc);
+                if (pc > 0) qh -= pc * std::log(pc);
+            }
+        }
+        const float p1 = j < top1.size() ? top1[j] : -1.0f;
+        const float pd = 2 * j + 1 < pq.size() ? pq[2 * j] : -1.0f;
+        const float sm = 2 * j + 1 < pq.size() ? pq[2 * j + 1] : -1.0f;
+        fprintf(f, " %d,%.4f,%.4f,%.4f,%d,%.4f,%.4f,%.4f", draft[j], qd, q1, qh, qn, p1, pd, sm);
+    }
+    fprintf(f, " |");
+    for (const auto id : committed) fprintf(f, " %d", id);
+    fprintf(f, "\n");
+    fflush(f);
+}
+
 static bool server_mtp_gpu_verify_enabled() {
     const char * gpu_verify = std::getenv("LLAMA_MTP_GPU_VERIFY");
     return gpu_verify != nullptr &&
@@ -99,21 +306,13 @@ static bool server_mb_ctrl_exact() {
 }
 
 // Top-K candidate download for CPU p/q verification (works with mb-MTP): the card sends the K best logits of each
-// verification row instead of the whole 248K-wide row. LLAMA_MTP_TOPK_VERIFY=0 turns it off.
+// verification row instead of the whole 248K-wide row. On by default; LLAMA_MTP_TOPK_VERIFY=0 turns it off.
+// [HOSTGAP08] K is the chain's top-k (20 in the presets), which the card's tiled / split top-k takes in one pass, so the
+// radix select (GGML_CUDA_TOPK_SELECT, which also changes other top-k ops of the process) is no longer switched on here.
 static bool server_mtp_topk_verify_enabled() {
     static const bool on = [] {
         const char * e = std::getenv("LLAMA_MTP_TOPK_VERIFY");
-        const bool enabled = e != nullptr && std::atoi(e) != 0;
-        if (enabled) {
-#ifdef _WIN32
-            if (std::getenv("GGML_CUDA_TOPK_SELECT") == nullptr) {
-                common_set_env("GGML_CUDA_TOPK_SELECT", "1");
-            }
-#else
-            setenv("GGML_CUDA_TOPK_SELECT", "1", 0); // radix select for the wide rows; the default is a full-row sort
-#endif
-        }
-        return enabled;
+        return e == nullptr || std::atoi(e) != 0; // [HOSTGAP08] default on
     }();
     return on;
 }
@@ -133,6 +332,45 @@ static bool server_mtp_gpu_verify_sampled_enabled() {
 static bool server_copy_inplace() {
     static const bool v = common_speculative_copy_params::env_int("LLAMA_SPEC_COPY_INPLACE", 1, 0, 1) != 0;
     return v;
+}
+
+// LLAMA_SERVER_RESERVE_NO_REOPEN (default on, =0 turns it off): after the answer reserve closes the think block it stays closed.
+static bool server_reserve_no_reopen() {
+    static const bool v = [] {
+        const char * e = getenv("LLAMA_SERVER_RESERVE_NO_REOPEN");
+        return e == nullptr || atoi(e) > 0;
+    }();
+    return v;
+}
+
+// NaN guard (LLAMA_SERVER_NAN_GUARD=0 turns it off).
+// A NaN or +inf logit on the sampled row means the forward pass produced garbage; sampling from it
+// gives junk tokens and the slot's cached state would poison later turns. O(1) per token: only the sampled candidate
+// is read (a NaN hidden state makes every logit NaN). -inf is legal (masked tokens) and is not flagged.
+// LLAMA_SERVER_NAN_GUARD_INJECT=<n> (test only) trips the guard from the n-th generated token of every request.
+static bool server_nan_guard_on() {
+    static const bool v = common_speculative_copy_params::env_int("LLAMA_SERVER_NAN_GUARD", 1, 0, 1) != 0;
+    return v;
+}
+
+static int32_t server_nan_guard_inject() {
+    static const int32_t v = common_speculative_copy_params::env_int("LLAMA_SERVER_NAN_GUARD_INJECT", 0, 0, 1 << 30);
+    return v;
+}
+
+static bool server_sampled_logit_bad(common_sampler * smpl, int32_t n_gen_next) {
+    if (!server_nan_guard_on()) {
+        return false;
+    }
+    if (server_nan_guard_inject() > 0 && n_gen_next >= server_nan_guard_inject()) {
+        return true;
+    }
+    const llama_token_data_array * cur_p = common_sampler_get_candidates(smpl, false);
+    if (cur_p == nullptr || cur_p->data == nullptr || cur_p->selected < 0 || (size_t) cur_p->selected >= cur_p->size) {
+        return false; // compact backend greedy output: no candidates to check
+    }
+    const float logit = cur_p->data[cur_p->selected].logit;
+    return std::isnan(logit) || logit == INFINITY;
 }
 
 static int32_t server_copy_ckpt_stale() {
@@ -184,6 +422,8 @@ static common_speculative_output_limits server_output_limits(const common_params
     }
     // copy mode: a wide round verifies the drafter's block plus the lookup tail
     n_max += common_speculative_copy_tail(&params.speculative);
+    // copy-first: a span round verifies up to copy_first tokens instead of the block
+    n_max = std::max(n_max, params.speculative.copy_first);
 
     auto result = common_speculative_get_output_limits(common_context_n_batch(params), params.n_parallel, n_max);
 
@@ -470,6 +710,7 @@ struct server_batch {
         bool is_prompt; // for stats tracking
         int32_t decision_order = 0;
         int32_t i_embd = -1; // row in embd, -1 if this is a token
+        llama_seq_id seq = -1; // UZU-1T: sequence of a tree verify row (-1 = the slot's own)
     };
     std::vector<token> tokens;
     int32_t n_tokens_alloc = 0;
@@ -501,6 +742,15 @@ struct server_batch {
             return false;
         }
         tokens.push_back({ id_slot, token, { pos, 0, 0, 0 }, output, is_prompt });
+        return true;
+    }
+
+    // UZU-1T: a tree verify row of slot id_slot on its own sequence
+    bool add_tree(int32_t id_slot, llama_seq_id seq, llama_token token, llama_pos pos, bool output) {
+        if (!add(id_slot, token, pos, output, false)) {
+            return false;
+        }
+        tokens.back().seq = seq;
         return true;
     }
 
@@ -567,7 +817,7 @@ struct server_batch {
             if (t.i_embd >= 0) {
                 view.add_embd({ embd.data() + (size_t) t.i_embd * n_embd, 1, (size_t) n_embd }, t.pos.data(), t.id_slot, t.output);
             } else {
-                view.add(t.token, t.pos[0], t.id_slot, t.output);
+                view.add(t.token, t.pos[0], t.seq >= 0 ? t.seq : t.id_slot, t.output);
             }
             view.tokens.back().decision_order = t.decision_order;
         }
@@ -741,6 +991,39 @@ struct spec_adapt_ctrl {
     }
 };
 
+// LLAMA_RTB_REQDEPTH=1 (default off, 24DENSE-RAG): the cost-model depth in per-request mode: the ceiling of the MTP
+// streak window is picked per request from that request's measured acceptance (speculative-cost-depth.h)
+static bool server_rtb_reqdepth() {
+    static const bool v = rtb::env_on("LLAMA_RTB_REQDEPTH") && !spec_adapt_ctrl::enabled();
+    return v;
+}
+
+// LLAMA_RTB_COSTDEPTH=1: cost-model draft depth (speculative-cost-depth.h); default off. LLAMA_RTB_REQDEPTH=1 runs the
+// same controller per request.
+static bool server_rtb_costdepth() {
+    static const bool v = (rtb::env_on("LLAMA_RTB_COSTDEPTH") || server_rtb_reqdepth()) && !spec_adapt_ctrl::enabled();
+    return v;
+}
+
+// LLAMA_RTB_CKPTGAP=1 (default off): prompt checkpoints spread over the whole checkpoint budget. Along a long prompt
+// the spacing is n_prompt / (budget - 3) (3 kept for the end spots), floored at LLAMA_RTB_CKPTGAP_MIN (1024) and capped
+// at --checkpoint-min-step, so an edit in the middle of a long prompt resumes near it. A full list drops the
+// checkpoint whose removal leaves the shortest uncovered gap (never the newest-position one), not the oldest.
+// Prefill batching is unchanged (checkpoints go at batch starts), so a cold prompt computes as before.
+static bool server_rtb_ckptgap() {
+    static const bool v = rtb::env_on("LLAMA_RTB_CKPTGAP");
+    return v;
+}
+
+static int64_t server_rtb_ckptgap_step(int64_t n_prompt, int32_t n_ckpt, int32_t min_step) {
+    static const int64_t lo = rtb::env_num("LLAMA_RTB_CKPTGAP_MIN", 1024, 1, 1 << 30);
+    if (min_step <= 0) {
+        return min_step; // no minimum spacing configured: as before
+    }
+    const int64_t step = n_prompt / std::max<int32_t>(1, n_ckpt - 3);
+    return std::min<int64_t>(min_step, std::max<int64_t>(lo, step));
+}
+
 static bool server_bookkeep_enabled() {
     static const bool on = [] {
         const char * e = getenv("LLAMA_BOOKKEEP_SERVER");
@@ -794,6 +1077,76 @@ struct server_slot {
         }
     }
 
+    // fork: a fresh checkpoint buffer costs page faults and zero fill on the main thread while the GPU idles (~75 ms
+    // for 195 MiB on the test host), so during a prompt the buffer for the next checkpoint is faulted in on a helper thread
+    // while the GPU runs the batch before it. Opt-in (port, default off): LLAMA_CKPT_PREFAULT_NEXT=1.
+    size_t ckpt_size_last = 0;
+    size_t ckpt_size_prev = 0;
+    std::future<std::vector<uint8_t>> ckpt_pf_next;
+
+    // the size the next checkpoint likely needs: the last one plus its last growth (early ones grow with the window)
+    size_t ckpt_size_next() const {
+        const size_t grow = ckpt_size_last > ckpt_size_prev ? ckpt_size_last - ckpt_size_prev : 0;
+        return ckpt_size_last + std::min(grow, ckpt_size_last / 16);
+    }
+
+    // update_tgt's rule for taking a spare: no growth and at most 1/8 waste
+    static bool ckpt_fits(const std::vector<uint8_t> & buf, size_t need) {
+        return need > 0 && buf.size() >= need && buf.size() - need <= need / 8;
+    }
+
+    // list_full: the next checkpoint erases an old one, whose buffer becomes the spare
+    void ckpt_prefault_start(bool list_full) {
+        static const bool on = [] { const char * e = getenv("LLAMA_CKPT_PREFAULT_NEXT"); return e != nullptr && atoi(e) != 0; }();
+        const size_t need = ckpt_size_next();
+        if (!on || list_full || need == 0 || need > (1ull << 31) || ckpt_pf_next.valid() || ckpt_fits(ckpt_spare, need)) {
+            return;
+        }
+        const size_t size = need + need / 64;
+        try {
+            ckpt_pf_next = std::async(std::launch::async, [size] { std::vector<uint8_t> buf; common_buf_resize(buf, size); return buf; });
+        } catch (const std::system_error &) {
+            // no helper thread: update_tgt allocates as before
+        }
+    }
+
+    // before a checkpoint: a prefaulted buffer becomes the spare unless the spare already fits
+    void ckpt_prefault_take() {
+        const size_t need = ckpt_size_next();
+        if (!ckpt_pf_next.valid() || ckpt_fits(ckpt_spare, need)) {
+            return;
+        }
+        try {
+            std::vector<uint8_t> buf = ckpt_pf_next.get();
+            if (ckpt_fits(buf, need) || ckpt_spare.empty()) {
+                ckpt_spare = std::move(buf);
+            }
+        } catch (const std::exception &) {
+            // allocation failed on the helper: update_tgt allocates as before
+        }
+    }
+
+    // end of a prompt (keep) or of the task: a pending buffer becomes the spare when there is none, or is freed off the
+    // main thread (dropping a std::async future waits for the helper)
+    void ckpt_prefault_end(bool keep) {
+        if (!ckpt_pf_next.valid()) {
+            return;
+        }
+        if (keep && ckpt_spare.empty() && ckpt_pf_next.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+            try {
+                ckpt_spare = ckpt_pf_next.get();
+            } catch (const std::exception &) {
+            }
+            return;
+        }
+        std::thread([f = std::move(ckpt_pf_next)]() mutable {
+            try {
+                f.get();
+            } catch (const std::exception &) {
+            }
+        }).detach();
+    }
+
     llama_tokens spec_draft;
     // per-position draft distributions for exact p/q verification (empty: id-match), aligned with spec_draft
     std::vector<std::vector<llama_token_data>> spec_draft_q;
@@ -806,11 +1159,28 @@ struct server_slot {
     int64_t   spec_ckpt_tgt_n_tokens = -1; // -1 = no valid target checkpoint
     llama_pos spec_ckpt_tgt_pos_max  = -1;
     llama_tokens spec_replay_prefix;       // committed tokens to re-decode ahead of the replayed draft (no output)
+    // UZU-1T (LLAMA_SPEC_TREE): the extra verify paths of this round (own sequences, removed after the verify)
+    std::vector<common_spec_tree_path> spec_tree;
+    llama_pos spec_tree_pos0   = -1; // position of the anchor row
+    uint64_t  spec_tree_rounds = 0;  // rounds verified with extra paths
+    uint64_t  spec_tree_won    = 0;  // rounds an extra path extended
+    uint64_t  spec_tree_tokens = 0;  // tokens those extensions committed
     bool spec_is_replay = false;
     bool spec_round_kb  = false; // copy mode: this wide round keeps its pre-round state plane on the card (no checkpoint)
     common_sampler_ptr spec_smpl_after_verify;
     llama_token spec_replay_token = LLAMA_TOKEN_NULL;
+    // [#250] PARSAMPLE (LLAMA_SERVER_PAR_SAMPLE): this pass's sampler result, made by the pool before the slot loops
+    int                par_kind = 0; // 0 = none, 1 = one plain token (par_id), 2 = draft verify (par_accepted)
+    llama_token        par_id   = LLAMA_TOKEN_NULL;
+    llama_tokens       par_accepted;
+    common_sampler_ptr par_smpl_save; // kind 2: the sampler before the verify (the loop's smpl_save)
+    int64_t            par_t0_us = 0;
+    int64_t            par_t1_us = 0;
+    std::exception_ptr par_err;
     size_t spec_verify_width = 0;
+    bool spec_forced = false;          // DSPINE-FU S4: this round's committed tokens came from LLAMA_SPEC_FORCE_TOKENS
+    bool spec_round_restored = false;  // DSPINE-FU S4: this round needed a checkpoint restore + replay pass
+    size_t spec_n_nat = 0;             // DSPINE-FU S4: tokens the real rule committed (= ids.size() when not forced)
     // Invalid while a decode or speculative transaction is unresolved.
     llama_pos sj_kvarn_accepted_end = -1;
     bool sj_kvarn_idle_pending = false;
@@ -826,6 +1196,10 @@ struct server_slot {
 
     // used to determine the slot that has been used the longest
     int64_t t_last_used = -1;
+
+    // when the current task was given to this slot (short-first prompt order, LLAMA_SERVER_SHORT_FIRST)
+    int64_t t_admit_us = 0;
+    int64_t t_fill_us  = 0; // last time this slot's prompt added rows to a call (short-first aging)
 
     // generation props
     int32_t n_ctx   = 0;  // context size per slot
@@ -870,6 +1244,21 @@ struct server_slot {
     stop_type stop;
     server_loop_guard loop_guard;
 
+    // thinking-loop guard (LLAMA_SERVER_THINK_LOOP_CLOSE): run of one repeated token inside the think block
+    llama_token think_run_tok = LLAMA_TOKEN_NULL;
+    int32_t     think_run_n   = 0;
+    // period guard (LLAMA_SERVER_THINK_LOOP_PERIOD): last think tokens and, per period p, the run of tok[i] == tok[i-p]
+    std::array<llama_token, THINK_LOOP_PERIOD_MAX> think_hist = {};
+    std::array<int32_t, THINK_LOOP_PERIOD_MAX + 1> think_match = {};
+    int32_t think_hist_n = 0;
+
+    void think_loop_reset() {
+        think_run_tok = LLAMA_TOKEN_NULL;
+        think_run_n   = 0;
+        think_match.fill(0);
+        think_hist_n  = 0;
+    }
+
     std::string stopping_word;
 
     // state
@@ -884,7 +1273,7 @@ struct server_slot {
     // hand_over_ckpts [#187]: the cache entry takes this slot's checkpoints by move (no multi-GiB copy on the
     // request's critical path); the caller then runs prompt_reclaim_checkpoints once prompt_load has decided
     server_prompt_cache_state * prompt_save(server_prompt_cache & prompt_cache, bool hand_over_ckpts = false) {
-        if (prompt.tokens.size() == 0 || state_save_unsupported) {
+        if (prompt.tokens.size() == 0 || state_save_unsupported || spec_media) { // [VISSPEC] no valid draft state
             return nullptr;
         }
 
@@ -1075,6 +1464,7 @@ struct server_slot {
 
     std::vector<double> verify_budget_accept;
     spec_adapt_ctrl       spec_adapt; // BL6a controller (inactive unless LLAMA_SPEC_ADAPT_COST=1)
+    rtb::cost_depth       rtb_depth;  // cost-model depth (inactive unless LLAMA_RTB_COSTDEPTH=1)
 
     std::function<void(int /* id_slot */)>   callback_on_release;
     std::function<void(const server_slot &)> callback_on_reset; // called before reset()
@@ -1101,6 +1491,7 @@ struct server_slot {
         prompt_checkpoint_restored = false;
         stop           = STOP_TYPE_NONE;
         loop_guard     = {};
+        think_loop_reset();
         stopping_word  = "";
         n_sent_text    = 0;
 
@@ -1110,6 +1501,16 @@ struct server_slot {
             spec_i_batch.clear();
             spec_ckpt.clear();
         }
+        if (!spec_tree.empty()) {
+            for (const auto & p : spec_tree) {
+                llama_memory_seq_rm(llama_get_memory(ctx_tgt), p.seq, -1, -1);
+            }
+            spec_tree.clear();
+        }
+        if (common_spec_tree_paths() > 0) {
+            spec_replay_prefix.clear();
+        }
+        spec_tree_rounds = spec_tree_won = spec_tree_tokens = 0;
         generated_tokens.clear();
         generated_token_probs.clear();
         draft_vocab_observed = false;
@@ -1141,6 +1542,9 @@ struct server_slot {
         spec_kb_rounds = 0;
         spec_replay_prefix_n = 0;
         spec_adapt = {};
+        if (server_rtb_reqdepth()) {
+            rtb_depth.begin_request(rtb::env_num("LLAMA_RTB_REQDEPTH_CARRY", 0.25, 0.0, 1.0));
+        }
         verify_budget_accept.clear();
 
         n_predict_max = -1;
@@ -1255,8 +1659,11 @@ struct server_slot {
         return state != SLOT_STATE_IDLE;
     }
 
+    // [VISSPEC] this request's prompt has media and the drafter cannot hold it (M-RoPE target): no speculation
+    bool spec_media = false;
+
     bool can_speculate() const {
-        return !!spec;
+        return !!spec && !spec_media;
     }
 
     // at temp 0 both p and q are point masses, so rejection is the same as sample-and-match
@@ -1284,6 +1691,9 @@ struct server_slot {
         // note: slot.prompt is not yet expanded with the `id` token sampled above
         //       also, need to leave space for 1 extra token to allow context shifts
         int n_draft_max = n_ctx - prompt.n_tokens() - 2;
+        if (common_spec_tree_paths() > 0) {
+            n_draft_max -= (int) spec_replay_prefix.size(); // UZU-1T: tree tokens still to re-decode
+        }
 
         if (n_remaining() > 0) {
             n_draft_max = std::min(n_draft_max, n_remaining() - 1);
@@ -1301,6 +1711,17 @@ struct server_slot {
         const llama_token tok_track = sampled == LLAMA_TOKEN_NULL ? 0 : sampled;
         if (spec_draft.empty() && !spec_smpl_after_verify) {
             // no speculative decoding
+            // UZU-1T: tokens a tree path committed last round and that no draft round re-decoded yet (the drafter
+            // holds their rows from the commit; the decode below injects them again)
+            if (!spec_replay_prefix.empty() && ctx_dft) {
+                llama_memory_seq_rm(llama_get_memory(ctx_dft), id, prompt.tokens.pos_next(), -1);
+            }
+            for (auto token : spec_replay_prefix) {
+                add_ok &= batch.add(this->id, token, prompt.tokens.pos_next(), false, false);
+                prompt.tokens.push_back(token);
+            }
+            spec_replay_prefix.clear();
+
             i_batch = batch.size();
 
             if (!inp_embd.empty()) {
@@ -1333,6 +1754,8 @@ struct server_slot {
 
             // copy mode: a restore from a reused (older) checkpoint first re-decodes the committed tokens between
             // the checkpoint and this round, in the same pass as the replayed draft and without output rows
+            const llama_tokens tree_prefix = spec_tree.empty() ? llama_tokens() : spec_replay_prefix;
+            const llama_pos    tree_pos_pre = prompt.tokens.pos_next();
             for (auto token : spec_replay_prefix) {
                 add_ok &= batch.add(this->id, token, prompt.tokens.pos_next(), false, false);
                 prompt.tokens.push_back(token);
@@ -1347,9 +1770,26 @@ struct server_slot {
 
             auto pos0 = prompt.tokens.pos_next();
 
+            spec_tree_pos0 = pos0;
             add_ok &= batch.add(id, sampled, pos0++, true, false);
             for (auto token : spec_draft) {
                 add_ok &= batch.add(this->id, token, pos0++, true, false);
+            }
+
+            // UZU-1T: every extra path repeats the pending prefix and the anchor on its own sequence (equal length,
+            // so the verify stays one ubatch), then its own tokens
+            for (auto & p : spec_tree) {
+                llama_pos pos = tree_pos_pre;
+                for (auto token : tree_prefix) {
+                    add_ok &= batch.add_tree(id, p.seq, token, pos++, false);
+                }
+                p.rows.clear();
+                p.rows.push_back(batch.size());
+                add_ok &= batch.add_tree(id, p.seq, sampled, pos++, true);
+                for (auto token : p.tokens) {
+                    p.rows.push_back(batch.size());
+                    add_ok &= batch.add_tree(id, p.seq, token, pos++, true);
+                }
             }
         }
 
@@ -1372,15 +1812,23 @@ struct server_slot {
         if (llama_draft_vocab_n_hot(ctx_dft) <= 0) {
             return;
         }
-        // with --mmproj the prompt holds media placeholders and get_tokens() asserts: observe the text ids only
-        // (the generated tail is always text)
-        llama_tokens text_toks;
-        if (prompt.tokens.has_mtmd) {
-            text_toks = prompt.tokens.get_text_tokens();
+        if (!prompt.tokens.has_mtmd) {
+            const auto & toks = prompt.tokens.get_tokens();
+            const size_t n    = std::min((size_t) stats.n_gen, toks.size());
+            llama_draft_vocab_observe(ctx_dft, toks.data() + (toks.size() - n), n);
+        } else {
+            // get_tokens() asserts with an mmproj loaded; the generated tail is text, copy it by index
+            const size_t nt = prompt.tokens.size();
+            const size_t n  = std::min((size_t) stats.n_gen, nt);
+            llama_tokens tail;
+            tail.reserve(n);
+            for (size_t i = nt - n; i < nt; ++i) {
+                if (prompt.tokens[i] != LLAMA_TOKEN_NULL) {
+                    tail.push_back(prompt.tokens[i]);
+                }
+            }
+            llama_draft_vocab_observe(ctx_dft, tail.data(), tail.size());
         }
-        const auto & toks = prompt.tokens.has_mtmd ? text_toks : prompt.tokens.get_tokens();
-        const size_t n    = std::min((size_t) stats.n_gen, toks.size());
-        llama_draft_vocab_observe(ctx_dft, toks.data() + (toks.size() - n), n);
     }
 
     void release() {
@@ -1397,6 +1845,7 @@ struct server_slot {
             state = SLOT_STATE_IDLE;
 
             ckpt_spare = {};
+            ckpt_prefault_end(false);
 
             id_last_task = task->id;
 
@@ -1514,6 +1963,8 @@ struct server_slot {
                 "  graph reallocs = %10d    / %5d        (same size) / (changed size)\n",
                 llama_perf_context(ctx_tgt).n_reallocs_same, llama_perf_context(ctx_tgt).n_reallocs_diff);
 
+        llama_moe_cache_request_end(ctx_tgt); // fork (INKCACHEUX): no-op unless LLAMA_MOE_CACHE_REQ_STATS / _HEAT
+
         const int32_t n_draft_total       = stats.n_draft_tokens;
         const int32_t n_draft_accepted    = stats.n_draft_accepted;
         const int32_t n_draft_verif_steps = stats.n_draft_verif_steps;
@@ -1535,6 +1986,10 @@ struct server_slot {
             SLT_INF(*this,
                     "draft acceptance = %0.5f (%5d accepted / %5d generated), mean len = %5.2f\n",
                     draft_ratio, n_draft_accepted, n_draft_total, mean_acc_len);
+            if (spec_tree_rounds > 0) {
+                SLT_INF(*this, "tree verify: %" PRIu64 " / %d rounds with extra paths, %" PRIu64 " extended, %" PRIu64 " tokens from extra paths\n",
+                        spec_tree_rounds, n_draft_verif_steps, spec_tree_won, spec_tree_tokens);
+            }
             // [D56] LLAMA_SPEC_ACCPOS=1 prints the per-position acceptance at info level (no -lv 4 needed)
             static const bool accpos_inf = getenv("LLAMA_SPEC_ACCPOS") != nullptr && strcmp(getenv("LLAMA_SPEC_ACCPOS"), "0") != 0;
             if (accpos_inf) {
@@ -1602,12 +2057,15 @@ struct server_slot {
             if (spec_adapt.active()) {
                 SLT_INF(*this, " adaptive depth (BL6a) = %s\n", spec_adapt.summary().c_str());
             }
+            if (rtb_depth.active()) {
+                SLT_INF(*this, " cost-model depth = %s\n", rtb_depth.summary().c_str());
+            }
             if (smpl) {
                 const auto & pq = common_sampler_get_pq_stats(smpl.get());
                 if (pq.n_pos > 0) {
                     SLT_INF(*this,
-                            "spec pq: n=%zu match=%zu extra=%zu rej=%zu mean_p_d=%.4f mean_summin=%.4f\n",
-                            pq.n_pos, pq.n_match, pq.n_extra, pq.n_rej, pq.sum_p_d / pq.n_pos, pq.sum_min / pq.n_pos);
+                            "spec pq: n=%zu match=%zu extra=%zu rej=%zu mb_kept=%zu mean_p_d=%.4f mean_summin=%.4f\n",
+                            pq.n_pos, pq.n_match, pq.n_extra, pq.n_rej, pq.n_lossy, pq.sum_p_d / pq.n_pos, pq.sum_min / pq.n_pos);
                 }
             }
         }
@@ -1732,7 +2190,7 @@ static int process_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch
                 struct cb_data_t {
                     common_speculative * spec;
                     llama_context * ctx;
-                } cb_data = { slot.spec, slot.ctx_tgt };
+                } cb_data = { slot.spec_media ? nullptr : slot.spec, slot.ctx_tgt };
 
                 static auto cb = [](const mtmd_helper_embd_batch * b, void * user_data) {
                     const auto * data = static_cast<cb_data_t *>(user_data);
@@ -1828,6 +2286,21 @@ struct server_context_impl {
     friend struct server_context;
 
 public:
+    // LLAMA_SERVER_PREFILL_CANCEL: task ids of the prompt-only view being decoded, and whether the decode stopped
+    std::vector<int> prefill_cancel_ids;
+    bool prefill_cancel_stopped = false;
+
+    // called by the target context before each ubatch after the first: stop once every request in the view is cancelled
+    static bool prefill_cancel_cb(void * user) {
+        auto * self = static_cast<server_context_impl *>(user);
+        for (const int id_task : self->prefill_cancel_ids) {
+            if (!self->queue_tasks.cancel_posted(id_task)) {
+                return false;
+            }
+        }
+        return !self->prefill_cancel_ids.empty();
+    }
+
     // only use these pointers outside of this class:
     //  - when not in sleeping state
     //  - and, with thread-safe APIs (e.g., tokenizer calls)
@@ -1903,7 +2376,78 @@ private:
 
     common_speculative_init_result_ptr spec_init;
 
+    // [SPLITOVL] chain-ahead verify (LLAMA_SPLIT_OVERLAP=1, default off): with one slot under -sm layer on two cards
+    // the drafter drafts 2n+1 tokens instead of n (LLAMA_SPLIT_OVERLAP_DEPTH=N picks the depth; the DSpark block
+    // caps it), and the verify runs as two windows: the first n+1 rows (what the plain round would verify) and the
+    // chained rest. The pipeline-parallel scheduler starts the second window on card A while card B finishes the
+    // first, and the row reads wait per window. Acceptance, rollback and the drafter see one ordinary wide round.
+    int32_t  split_ovl_window    = 0;  // rows of the first window, 0 = off
+    int32_t  split_ovl_depth_off = -1; // the draft depth before the raise
+    uint64_t n_split_ovl_rounds  = 0;
+
+    static bool server_view_one_seq(const common_batch & view) {
+        return view.size() > 0 && std::all_of(view.tokens.begin(), view.tokens.end(), [&](const auto & t) {
+            return t.seq_ids_extra.empty() && t.seq_id == view.tokens.front().seq_id;
+        });
+    }
+
+    // before the contexts are made: the deeper draft has to size the outputs and the recurrent rollback ring
+    void server_split_overlap_plan(common_params & p) {
+        split_ovl_window    = 0;
+        split_ovl_depth_off = -1;
+        const char * e = getenv("LLAMA_SPLIT_OVERLAP");
+        const int flag = e ? atoi(e) : 0;
+        if (flag != 1 && flag != 2) {
+            return;
+        }
+        const char * why = nullptr;
+        if (p.n_parallel != 1) {
+            why = "needs one slot (-np 1)";
+        } else if (p.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
+            why = "not with -sm tensor";
+        } else if (common_speculative_n_max(&p.speculative) <= 0 || p.speculative.draft.n_max <= 0) {
+            why = "needs a drafter (draft model, MTP or DSpark)";
+        } else if (p.speculative.has_synth()) {
+            why = "not with synthetic acceptance";
+        }
+        if (why) {
+            SRV_WRN("split overlap chain-ahead off: %s\n", why);
+            return;
+        }
+        const int32_t n = p.speculative.draft.n_max;
+        int32_t depth = 2 * n + 1;
+        if (const char * d = getenv("LLAMA_SPLIT_OVERLAP_DEPTH"); d && atoi(d) > n) {
+            depth = atoi(d);
+        }
+        split_ovl_depth_off           = n;
+        split_ovl_window              = n + 1;
+        p.speculative.draft.n_max     = depth;
+        SRV_INF("split overlap chain-ahead: draft depth %d -> %d, verify windows of %d + rest rows\n", n, depth, n + 1);
+    }
+
+    // after the target context is made: the context decides (two cards, layer split, pipeline parallel)
+    void server_split_overlap_attach(common_params & p) {
+        if (split_ovl_window <= 0) {
+            return;
+        }
+        if (llama_n_rs_seq(ctx_tgt) >= (uint32_t) split_ovl_window) {
+            // recurrent/hybrid memory: the rollback ring needs the verify tail (n_rs_seq rows) in one ubatch, so the
+            // verify cannot be cut into windows inside one decode
+            SRV_WRN("split overlap chain-ahead off: recurrent rollback depth %u >= window %d; draft depth back to %d\n",
+                    llama_n_rs_seq(ctx_tgt), split_ovl_window, split_ovl_depth_off);
+            p.speculative.draft.n_max = split_ovl_depth_off;
+            split_ovl_window = 0;
+            return;
+        }
+        if (!llama_split_overlap_init(ctx_tgt)) {
+            SRV_WRN("split overlap chain-ahead off: the context refused it; draft depth back to %d\n", split_ovl_depth_off);
+            p.speculative.draft.n_max = split_ovl_depth_off;
+            split_ovl_window = 0;
+        }
+    }
+
     common_context_seq_rm_type ctx_tgt_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
+    int32_t spec_tree_n = 0; // UZU-1T: extra verify paths per round (LLAMA_SPEC_TREE, after the config checks)
     common_context_seq_rm_type ctx_dft_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
 
     common_speculative_ptr spec;
@@ -2135,7 +2679,12 @@ private:
         }
         add("swa_full", std::to_string(params_base.swa_full));
         add("n_rs_seq", std::to_string(params_base.speculative.need_n_rs_seq()));
-        add("gdn_replay", std::to_string(params_base.gdn_replay));
+        {
+            // the replay setting in effect: tensor split runs snapshot rollback (llama_context), a different state layout
+            const char * env_sm = getenv("LLAMA_SM_TENSOR_GDN_REPLAY");
+            const bool sm_veto = params_base.split_mode == LLAMA_SPLIT_MODE_TENSOR && !(env_sm && env_sm[0] == '1');
+            add("gdn_replay", std::to_string(params_base.gdn_replay && !sm_veto));
+        }
         add("rope", string_format("%g,%g,%g,%g,%g,%g,%d,%d", params_base.rope_freq_base, params_base.rope_freq_scale,
                 params_base.yarn_ext_factor, params_base.yarn_attn_factor, params_base.yarn_beta_fast, params_base.yarn_beta_slow,
                 params_base.yarn_orig_ctx, (int) params_base.rope_scaling_type));
@@ -2149,6 +2698,11 @@ private:
                 add("dft_n_seq", std::to_string(llama_n_seq_max(ctx_dft)));
             }
             add("dft_window", string_format("%d,%d", params_base.speculative.draft.attn_window, params_base.speculative.draft.attn_sink));
+            if (params_base.speculative.draft.dspark_window > 0) {
+                // fork (DSPARKWIN): a ringed DSpark drafter state is not interchangeable with a full-context one
+                add("dft_dspark_window", string_format("%d,%d", params_base.speculative.draft.dspark_window,
+                        params_base.speculative.draft.dspark_window_sink >= 0 ? params_base.speculative.draft.dspark_window_sink : 128));
+            }
             add("dft_sj", std::to_string(params_base.speculative.draft.sj_kvarn));
             add("dft_depth", string_format("%d,%d", params_base.speculative.draft.n_max, params_base.speculative.draft.n_min_adaptive));
             std::string types;
@@ -2270,6 +2824,19 @@ private:
         return true;
     }
 
+    // LLAMA_RTB_COPYCTL: a set value wins (0 = kill switch). Unset, the card preset's value is applied here, before
+    // copy-first is resolved; the rest of the profile env lands later in common_init (24ink turns it on).
+    static bool server_rtb_copyctl(const common_params & params) {
+        if (std::getenv("LLAMA_RTB_COPYCTL") == nullptr && !params.card_preset.empty()) {
+            for (const auto & kv : common_card_preset_get(params.card_preset, params.card_preset_headless).env) {
+                if (kv.first == "LLAMA_RTB_COPYCTL") {
+                    common_set_env(kv.first, kv.second);
+                }
+            }
+        }
+        return rtb::env_on("LLAMA_RTB_COPYCTL");
+    }
+
     // load the model and initialize llama_context
     // this may also be called to resume from sleeping state
     bool load_model(common_params & params) {
@@ -2285,6 +2852,61 @@ private:
                 params.speculative.copy_tail, mtp && !params.speculative.has_dft() && params.n_parallel == 1,
                 std::getenv("LLAMA_SPEC_COPY"));
         SRV_INF("copy mode: %s (tail = %d)\n", params.speculative.copy_tail > 0 ? "on" : "off", params.speculative.copy_tail);
+        {
+            // copy-first: auto-on only for a DSpark drafter (Inkling2: its recurrent snapshot is a short-conv state of
+            // a few KiB per layer, so the n_rs_seq raise to the span cap is cheap) with one slot; an explicit
+            // --spec-copy-first N also serves DFlash. Never with synthetic acceptance (it would judge the spans).
+            const bool dspark = params.speculative.has_dft() &&
+                    std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) != types.end();
+            // LLAMA_RTB_COPYCTL=1: the cost-model copy controller only copies when copying is measured to pay, so it
+            // turns copy-first on by default (span cap LLAMA_RTB_COPYCTL_CAP, 32) where auto would leave it off
+            const int32_t first_def = server_rtb_copyctl(params)
+                    ? rtb::copyctl_cap(common_speculative_copy_params::FIRST_MAX) : 0;
+            params.speculative.copy_first = common_speculative_copy_params::resolve_first(
+                    params.speculative.copy_first, dspark && params.n_parallel == 1, first_def);
+            // INKCOPY gate (HOME 3090 Ti, 4/4, DSpark d4): edit/quote tasks +33% but normal chat not faster (3K +0.2%,
+            // 100K -2.4% over 6 seeds), so auto stays off; opt in with --spec-copy-first 32 or LLAMA_SPEC_COPY_FIRST=32
+            // an explicit N needs a drafter a span can stand in for, else it would only raise n_rs_seq / outputs
+            const bool dflash = params.speculative.has_dft() &&
+                    std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) != types.end();
+            if (!dspark && !dflash) {
+                params.speculative.copy_first = 0;
+            }
+            if (params.speculative.has_synth()) {
+                params.speculative.copy_first = 0;
+            }
+            SRV_INF("copy-first: %s (max span = %d)\n", params.speculative.copy_first > 0 ? "on" : "off",
+                    params.speculative.copy_first);
+        }
+        // UZU-1T (LLAMA_SPEC_TREE=P): P extra verify paths per round from the drafter's per-depth candidates. v1: one
+        // slot with a block drafter (-md, the Inkling DSpark markov head; other drafters keep the chain every round),
+        // text only, no tensor split, no synthetic acceptance. Copy mode and copy-first are off with it.
+        spec_tree_n = 0;
+        params.n_seq_tree = 0;
+        if (common_spec_tree_paths() > 0) {
+            const char * why = nullptr;
+            if (params.n_parallel != 1) {
+                why = "needs --parallel 1";
+            } else if (!params.speculative.has_dft() || mtp) {
+                why = "needs a block drafter (-md DSpark), not MTP";
+            } else if (params.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
+                why = "not with -sm tensor";
+            } else if (!params.mmproj.path.empty()) {
+                why = "not with a multimodal projector";
+            } else if (params.speculative.has_synth()) {
+                why = "not with synthetic acceptance";
+            }
+            if (why) {
+                SRV_WRN("tree verify (LLAMA_SPEC_TREE=%d) refused: %s; drafts stay chains\n", common_spec_tree_paths(), why);
+            } else {
+                spec_tree_n = common_spec_tree_paths();
+                params.n_seq_tree = spec_tree_n;
+                params.speculative.copy_tail  = 0;
+                params.speculative.copy_first = 0;
+                SRV_INF("tree verify: on, %d extra paths per round, max %d children per node (copy mode and copy-first off)\n",
+                        spec_tree_n, common_spec_tree_branch());
+            }
+        }
 
 #if !defined(_WIN32)
         // copy mode: a wide verify batch keeps its pre-round recurrent plane, so a block miss needs no checkpoint
@@ -2301,9 +2923,15 @@ private:
         }
 
         params_base = params_load;
+        server_split_overlap_plan(params_base);
         const auto output_limits = server_output_limits(params_base);
         params_base.n_outputs_max = output_limits.total;
         params_base.n_outputs_max_per_seq = output_limits.per_seq;
+        if (params_base.n_seq_tree > 0) {
+            // UZU-1T: every extra path has the chain's output rows
+            params_base.n_outputs_max = std::min<int32_t>(common_context_n_batch(params_base),
+                    output_limits.per_seq * (1 + params_base.n_seq_tree));
+        }
 
         const bool has_mmproj = !params_base.mmproj.path.empty();
         const bool spec_mtp = std::find(params_base.speculative.types.begin(),
@@ -2391,6 +3019,7 @@ private:
         mtmd_context_params mparams = mtmd_context_params_default();
         if (has_mmproj) {
             mparams.use_gpu          = params_base.mmproj_use_gpu;
+            mparams.host_weights     = params_base.mmproj_host_weights;
             mparams.device           = params_base.mmproj_device;
             mparams.print_timings    = false;
             mparams.n_threads        = params_base.cpuparams.n_threads;
@@ -2412,6 +3041,20 @@ private:
             int64_t t_start = ggml_time_us();
             mmproj_usage = mtmd_get_memory_usage(mmproj_path.c_str(), mparams);
             mmproj_usage_t_us = ggml_time_us() - t_start;
+        }
+
+        // fork (INKVIS): an auto-sized MoE expert cache (small-card presets) takes the free VRAM left after the target
+        // context, and the mmproj loads after it: keep the mmproj's device memory (weights + warmup compute) out of it
+        if (has_mmproj && mparams.use_gpu && params_base.moe_cache_size == 0) {
+            size_t mm_dev = 0;
+            for (const auto & [dev, size] : mmproj_usage.backend_mem_usage) {
+                if (dev && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                    mm_dev += size;
+                }
+            }
+            if (mm_dev > 0) {
+                common_set_env("LLAMA_MOE_CACHE_AUTO_MMPROJ_MIB", std::to_string((mm_dev >> 20) + 1));
+            }
         }
 
         // optionally fit mmproj memory usage
@@ -2470,6 +3113,7 @@ private:
             SRV_ERR("failed to create_context with model '%s'\n", params_base.model.path.c_str());
             return false;
         }
+        server_split_overlap_attach(params_base);
 
         vocab = llama_model_get_vocab(model_tgt);
 
@@ -2545,7 +3189,8 @@ private:
                 }
             }
 
-            mctx = mtmd_init_from_file(mmproj_path.c_str(), model_tgt, mparams);
+            // the fit counted pinned weights as host memory: a pin failure now must not fall back to device memory
+            mctx = mtmd_init_from_file_impl(mmproj_path.c_str(), model_tgt, mparams, params_base.fit_params);
             if (mctx == nullptr) {
                 SRV_ERR("failed to load multimodal model, '%s'\n", mmproj_path.c_str());
                 return false;
@@ -2879,6 +3524,20 @@ private:
         if (prompt_cache && disk_cache_enabled) {
             try {
                 disk_cache_key = prompt_cache_key();
+                if (server_numerics_probe_enabled()) {
+                    // [TF233] LLAMA_PROMPT_CACHE_NUMERICS_PROBE=1: key the disk tier on the numbers this build makes
+                    std::string part, perr;
+                    if (server_numerics_probe(ctx_tgt, part, perr)) {
+                        SRV_INF("prompt cache numerics probe: %s\n", part.c_str());
+                    } else {
+                        SRV_WRN("prompt cache numerics probe skipped: %s\n", perr.c_str());
+                        part = "skipped:" + perr;
+                    }
+                    disk_cache_key += "numerics=" + part + ";";
+                    if (ctx_dft && llama_get_memory(ctx_dft)) {
+                        llama_memory_seq_rm(llama_get_memory(ctx_dft), 0, -1, -1); // a target decode may also feed the drafter
+                    }
+                }
             } catch (const std::exception & e) {
                 SRV_WRN("prompt cache disk tier disabled, running RAM-only: %s\n", e.what());
                 disk_cache_enabled = false;
@@ -2911,9 +3570,11 @@ private:
                 if (params_base.cache_disk_min_free_pct >= 0.0f) {
                     prompt_cache->disk.guard_frac = params_base.cache_disk_min_free_pct / 100.0;
                     prompt_cache->disk.guard_abs  = 0;
+                    prompt_cache->disk.guard_cap  = 0;
                 } else if (params_base.cache_disk_min_free_mib >= 0) {
                     prompt_cache->disk.guard_frac = 0.0;
                     prompt_cache->disk.guard_abs  = 1024ull*1024ull*(uint64_t) params_base.cache_disk_min_free_mib;
+                    prompt_cache->disk.guard_cap  = 0;
                 }
 
                 std::string err;
@@ -3215,12 +3876,72 @@ private:
         return allowed;
     }
 
+    // --slot-ctx cap swap: a conversation that outgrows its reserved cap takes the cap of an idle reserved slot that
+    // holds more; the unified pool addresses cells one by one, so a cap is accounting only and no cell moves. The
+    // other slot keeps its cached tokens, which must fit the smaller cap with 64 tokens to spare. Not for tasks pinned with
+    // id_slot; /props keeps the boot caps, /slots shows the live ones. LLAMA_SLOT_CTX_SWAP=0 turns it off.
+    static bool slot_ctx_swap_on() {
+        static const bool on = [] {
+            const char * e = getenv("LLAMA_SLOT_CTX_SWAP");
+            return !(e && *e && (std::string(e) == "0" || std::string(e) == "off" || std::string(e) == "false"));
+        }();
+        return on;
+    }
+
+    bool slot_ctx_cap_grow(server_slot & own, int64_t need) {
+        if (params_base.slot_ctx.empty() || own.ctx_shared || need <= own.n_ctx || !slot_ctx_swap_on()) {
+            return false;
+        }
+        server_slot * big = nullptr;
+        for (auto & s : slots) {
+            if (&s == &own || s.is_processing() || s.ctx_shared || s.n_ctx < need || s.prompt.n_tokens() + 64 > own.n_ctx) {
+                continue;
+            }
+            if (big == nullptr || s.n_ctx < big->n_ctx) {
+                big = &s;
+            }
+        }
+        if (big == nullptr) {
+            return false;
+        }
+        SLT_INF(own, "--slot-ctx: cap swap with idle slot %d: cap %d -> %d (%d tokens here, %d there; LLAMA_SLOT_CTX_SWAP=0 = off)\n",
+                big->id, own.n_ctx, big->n_ctx, own.prompt.n_tokens(), big->prompt.n_tokens());
+        std::swap(own.n_ctx, big->n_ctx);
+        std::swap(own.n_ctx_cap, big->n_ctx_cap);
+        return true;
+    }
+
+    // before routing: the idle reserved slot that holds this conversation (longest prefix, at least half its cache)
+    // grows its cap when the request no longer fits, so the next turn reuses its cells instead of a full re-read
+    void slot_ctx_cap_grow_for(const server_task & task) {
+        if (params_base.slot_ctx.empty() || task.id_slot != -1 || !slot_ctx_swap_on()) {
+            return;
+        }
+        server_slot * own = nullptr;
+        size_t best = 0;
+        for (auto & s : slots) {
+            if (s.is_processing() || s.ctx_shared || s.prompt.tokens.empty()) {
+                continue;
+            }
+            const size_t lcp = s.prompt.tokens.get_common_prefix(task.tokens);
+            if (lcp > best && 2*lcp >= s.prompt.tokens.size()) {
+                best = lcp;
+                own  = &s;
+            }
+        }
+        if (own != nullptr) {
+            slot_ctx_cap_grow(*own, (int64_t) task.tokens.size() + 64);
+        }
+    }
+
     server_slot * get_available_slot(const server_task & task) {
         server_slot * ret = nullptr;
 
         bool update_cache = false;
 
         slot_ctx_share_update();
+
+        slot_ctx_cap_grow_for(task);
 
         // --slot-ctx: one size filter for both the LCP and the LRU pick (a pinned id_slot is not filtered)
         const std::vector<char> allowed = task.id_slot == -1 ? slot_ctx_allowed(task) : std::vector<char>();
@@ -3757,6 +4478,13 @@ private:
             // TODO: getting pre sampling logits is not yet supported with backend sampling
             use_backend_sampling &= !need_pre_sample_logits;
 
+            // LLAMA_RTB_HASHSAMPLE=1 (test mode): every target token comes from the CPU chain's keyed draw, verified by
+            // id match, so spec on and off emit the same ids
+            if (common_sampler_rtb_hash_enabled()) {
+                speculative_sampler  = nullptr;
+                use_backend_sampling = false;
+            }
+
             // TODO: check verify if this actually works with TTS
             use_backend_sampling &= task.type != SERVER_TASK_TYPE_TTS;
 
@@ -3799,6 +4527,7 @@ private:
 
         // the per-request limit takes priority over the global one
         slot.loop_guard = {};
+        slot.think_loop_reset();
         slot.n_predict_max = task.params.n_predict != -1 ? task.params.n_predict : params_base.n_predict;
         slot.answer_reserve = -1;
         slot.think_tracker.reset(slot.smpl ? common_reasoning_tracker_init(model_tgt, task.params.sampling) : nullptr);
@@ -3806,6 +4535,8 @@ private:
         slot.sj_kvarn_accepted_end = -1;
         slot.sj_kvarn_idle_pending = false;
         slot.task = std::make_unique<const server_task>(std::move(task));
+        slot.t_admit_us = ggml_time_us();
+        slot.t_fill_us  = slot.t_admit_us;
 
         if (slot.task->type == SERVER_TASK_TYPE_TTS) {
             slot.state = SLOT_STATE_PROCESSING_PROMPT;
@@ -3881,7 +4612,67 @@ private:
 
         // check if there is incomplete UTF-8 character at the end
         const auto & tp = slot.task->params;
-        const bool looped = tp.loop_guard && slot.loop_guard.accept(result.tok, tp.loop_guard_reps, params_base.loop_guard_span);
+        bool looped = tp.loop_guard && slot.loop_guard.accept(result.tok, tp.loop_guard_reps, params_base.loop_guard_span);
+
+        // thinking-loop guard (LLAMA_SERVER_THINK_LOOP_CLOSE=N, default 256, 0 = off): N repeats of one token
+        // inside an open think block close the block (the end tag is forced) so the answer still gets written,
+        // instead of the loop burning the budget or the repeat stop ending the reply with no answer. While it is
+        // on, the repeat stop above ignores a one-token run inside the think block and leaves it to this guard.
+        // LLAMA_SERVER_THINK_LOOP_PERIOD=R (unset or 0 = off) does the same for a span of 2..16 tokens repeated R times
+        // back to back (stretch >= max(R * period, 128) tokens); while it is on, the repeat stop leaves runs of those
+        // periods inside the think block to it.
+        const int32_t think_loop_n = server_think_loop_close();
+        const int32_t think_loop_r = server_think_loop_period();
+        if ((think_loop_n > 0 || think_loop_r > 0) && slot.smpl) {
+            const bool in_think = common_sampler_reasoning_in_think(slot.smpl.get(), slot.think_tracker.get());
+            if (!in_think) {
+                slot.think_loop_reset();
+            } else {
+                bool    fire   = false;
+                int32_t period = 0;
+                if (think_loop_n > 0) {
+                    slot.think_run_n   = result.tok == slot.think_run_tok ? slot.think_run_n + 1 : 1;
+                    slot.think_run_tok = result.tok;
+                    if (looped && slot.loop_guard.period == 1) {
+                        looped = false;
+                    }
+                    if (slot.think_run_n >= think_loop_n) {
+                        fire = true; period = 1;
+                    }
+                }
+                if (think_loop_r > 0) {
+                    const int32_t n = slot.think_hist_n;
+                    for (int p = 2; p <= THINK_LOOP_PERIOD_MAX; ++p) {
+                        auto & m = slot.think_match[p];
+                        m = n >= p && result.tok == slot.think_hist[(n - p) % THINK_LOOP_PERIOD_MAX] ? m + 1 : 0;
+                        if (!fire && m + p >= std::max(think_loop_r * p, THINK_LOOP_PERIOD_MIN_RUN)) {
+                            fire = true; period = p;
+                        }
+                    }
+                    slot.think_hist[n % THINK_LOOP_PERIOD_MAX] = result.tok;
+                    slot.think_hist_n = n + 1 == 2 * THINK_LOOP_PERIOD_MAX * 1024 ? THINK_LOOP_PERIOD_MAX : n + 1;
+                    if (looped && slot.loop_guard.period >= 2 && slot.loop_guard.period <= THINK_LOOP_PERIOD_MAX) {
+                        looped = false;
+                    }
+                }
+                // only the last token of a group is not yet decoded, so the block is closed only there
+                if (last_in_group && fire) {
+                    llama_sampler * tracker = slot.think_tracker.release();
+                    if (tracker && common_reasoning_budget_get_state(tracker) == REASONING_BUDGET_COUNTING) {
+                        // the tracker moves into the chain: sampling continues on the CPU from here
+                        llama_set_sampler(slot.ctx_tgt, slot.id, nullptr);
+                    }
+                    if (common_sampler_reasoning_close(slot.smpl.get(), &tracker)) {
+                        SLT_INF(slot, "think loop guard: period %d loop (token %d) in the think block, closing it, n_gen = %d\n",
+                                period, result.tok, (int) slot.stats.n_gen);
+                        slot.stats.think_loop_closed = true;
+                        slot.stats.think_loop_period = period;
+                    }
+                    slot.think_tracker.reset(tracker);
+                    slot.think_loop_reset();
+                }
+            }
+        }
         if (looped) {
             // Flush pending text on a loop stop without an incomplete UTF-8 suffix.
             slot.generated.truncate(validate_utf8(slot.generated.text));
@@ -3929,7 +4720,8 @@ private:
 
         // if context shifting is disabled, make sure that we don't run out of context
         // Accepted groups are already in the prompt; deliver the whole group before checking its final capacity.
-        if (last_in_group && !params_base.ctx_shift && slot.prompt.n_tokens() + 1 >= slot.n_ctx) {
+        if (last_in_group && !params_base.ctx_shift && slot.prompt.n_tokens() + 1 >= slot.n_ctx &&
+                !slot_ctx_cap_grow(slot, (int64_t) slot.n_ctx + 1)) {
             slot.truncated      = true;
             slot.stop           = STOP_TYPE_LIMIT;
             slot.has_next_token = false;
@@ -3950,7 +4742,15 @@ private:
                 if (slot.answer_reserve < 0) {
                     slot.answer_reserve = common_answer_reserve(left + slot.stats.n_gen, tp.sampling.reasoning_answer_reserve);
                 }
-                if (left <= slot.answer_reserve + (int32_t) tp.sampling.reasoning_budget_forced.size()) {
+                const int32_t n_forced = (int32_t) tp.sampling.reasoning_budget_forced.size();
+                // --slot-ctx cap swap: when the slot cap (not max_tokens) runs out, grow the cap before closing the think block
+                if (!params_base.ctx_shift && left <= slot.answer_reserve + n_forced &&
+                        (slot.n_remaining() < 0 || slot.n_remaining() > left) && slot_ctx_cap_grow(slot, (int64_t) slot.n_ctx + 1)) {
+                    const int32_t ctx_left = slot.n_ctx - slot.prompt.n_tokens() - 1;
+                    left = slot.n_remaining() < 0 ? ctx_left : std::min(slot.n_remaining(), ctx_left);
+                    slot.answer_reserve = common_answer_reserve(left + slot.stats.n_gen, tp.sampling.reasoning_answer_reserve);
+                }
+                if (left <= slot.answer_reserve + n_forced) {
                     llama_sampler * tracker = slot.think_tracker.release();
                     if (tracker && common_reasoning_budget_get_state(tracker) == REASONING_BUDGET_COUNTING) {
                         // the tracker moves into the chain: sampling continues on the CPU from here
@@ -3959,6 +4759,12 @@ private:
                     if (common_sampler_reasoning_close(slot.smpl.get(), &tracker)) {
                         SLT_INF(slot, "answer reserve: closing the think block, n_gen = %d, left = %d, reserve = %d\n",
                                 (int) slot.stats.n_gen, left, slot.answer_reserve);
+                        // LLAMA_SERVER_RESERVE_NO_REOPEN (default on): a model that re-opens the think block right
+                        // after this close gets closed again and again (open/close loop, then the repeat stop ends
+                        // the reply with no answer). Ban the start tag from here so the answer gets written
+                        if (server_reserve_no_reopen() && common_sampler_reasoning_block_reopen(slot.smpl.get())) {
+                            SLT_INF(slot, "%s", "answer reserve: think block stays closed (no re-open)\n");
+                        }
                     }
                     slot.think_tracker.reset(tracker);
                 }
@@ -4668,6 +5474,7 @@ private:
 
     // a prompt checkpoint restores the state at max(pos_min + 1, pos_max); it is usable only if seq_rm can reach it
     bool sj_kvarn_ckpt_reachable(llama_seq_id seq_id, const common_prompt_checkpoint & cur) const {
+        llama_state_seq_flush(ctx_tgt); // [CKPTASYNC] the header bytes of an async checkpoint must have landed
         const llama_pos p = std::max(cur.pos_min + 1, cur.pos_max);
         // [#240] an exact checkpoint brings its own seal state and open rows: it needs the live cache to still hold
         // the sealed records below its sealed end (seal ends only grow until a cut, and a cut erases the checkpoints
@@ -4738,9 +5545,26 @@ private:
         return ctx_dft != nullptr && (force || ctx_dft_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_PART || dft_windowed());
     }
 
-    // the MTP drafter KV is a ring (--spec-draft-window)
+    // the MTP drafter KV is a ring (--spec-draft-window), or the DSpark drafter's full-attention KV is (DSPARKWIN,
+    // --spec-dspark-window)
     bool dft_windowed() const {
-        return ctx_dft != nullptr && params_base.speculative.draft.attn_window > 0;
+        return ctx_dft != nullptr && (params_base.speculative.draft.attn_window > 0 || dft_dspark_ring());
+    }
+
+    // DSPARKWIN: the ring exists only where common_speculative_init_result applies the window (draft-dspark without
+    // MTP) and the drafter keeps a plain cache (an SJ-KVaRN drafter ignores the window)
+    bool dft_dspark_ring() const {
+        if (ctx_dft == nullptr || params_base.speculative.draft.dspark_window <= 0) {
+            return false;
+        }
+        static const bool ring = [this] {
+            const auto & t = params_base.speculative.types;
+            const auto has = [&](common_speculative_type x) { return std::find(t.begin(), t.end(), x) != t.end(); };
+            return has(COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) && !has(COMMON_SPECULATIVE_TYPE_DRAFT_MTP) &&
+                   !has(COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE) &&
+                   !common_base_params_to_speculative(params_base).speculative.draft.sj_kvarn;
+        }();
+        return ring;
     }
 
     // flags of the drafter part of a context checkpoint: a ring keeps its cell layout ([EVALFLAG] KEEP_LAYOUT: masked
@@ -4752,15 +5576,16 @@ private:
         return dft_windowed() ? (LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_KEEP_LAYOUT) : LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
     }
 
-    // In-call checkpoints: on with B1 (LLAMA_B1=1, layer-major prefill), unless LLAMA_B1_CKPT=0. A prompt checkpoint
+    // In-call checkpoints: on with B1 (LLAMA_B1=1, layer-major prefill) or INKB1 (LLAMA_INK_B1=1), unless LLAMA_B1_CKPT=0. A prompt checkpoint
     // spot on the SJ-KVaRN grid then no longer ends the batch: the decode copies the recurrent state when the ubatch
     // that ends there has run (llama_state_seq_capture_arm), and the checkpoint is made from the copy after the call.
     // A B1 call that ended at the spot would pay another pass over the streamed experts for the tokens after it.
     bool ckpt_in_call_enabled() const {
         static const bool on = [] {
             const char * b1 = getenv("LLAMA_B1");
+            const char * ib = getenv("LLAMA_INK_B1"); // [INKB1] layer-major prompt groups on the expert streamer
             const char * ck = getenv("LLAMA_B1_CKPT");
-            return b1 && atoi(b1) != 0 && !(ck && atoi(ck) == 0);
+            return ((b1 && atoi(b1) != 0) || (ib && atoi(ib) != 0)) && !(ck && atoi(ck) == 0);
         }();
         return on;
     }
@@ -4778,6 +5603,100 @@ private:
         return f;
     }
 
+    // [CKPTDYN] LLAMA_SERVER_CKPT_BRANCH=1 (default off): prompt checkpoints also go where agent conversations branch,
+    // i.e. at message boundaries (the start of each message = the end of the one before), and a full checkpoint list
+    // gives up the interior grid checkpoint whose loss leaves the smallest gap for its distance from the tail instead
+    // of the oldest one; message-boundary checkpoints go last. Which boundaries: the end of the system prompt (where
+    // sub-agents fork), the last two message starts (an edit or a regenerated reply), and any other message start at
+    // least LLAMA_SERVER_CKPT_BRANCH_MIN tokens (default 512) past the previous one taken. SJ-KVaRN targets the seal
+    // grid boundary at or below each spot, as for the other prompt checkpoints.
+    static bool ckpt_branch_on() {
+        static const bool on = [] {
+            const char * e = getenv("LLAMA_SERVER_CKPT_BRANCH");
+            return e != nullptr && *e != '\0' && strcmp(e, "0") != 0;
+        }();
+        return on;
+    }
+
+    static int64_t ckpt_branch_min() {
+        static const int64_t v = [] {
+            const char * e = getenv("LLAMA_SERVER_CKPT_BRANCH_MIN");
+            const long long n = e && *e ? atoll(e) : 512;
+            return (int64_t) std::max(1LL, n);
+        }();
+        return v;
+    }
+
+    // the message-boundary spots of a prompt of n_task tokens (ascending, inside (0, n_task))
+    static std::vector<int64_t> ckpt_branch_spots(const common_chat_msg_spans & spans, int64_t n_task) {
+        std::vector<int64_t> starts;
+        int64_t sys_end = -1;
+        for (size_t i = 0; i < spans.spans.size(); ++i) {
+            const auto & sp = spans.spans[i];
+            const int64_t p = (int64_t) sp.pos;
+            if (p > 0 && p < n_task) {
+                starts.push_back(p);
+                if (sys_end < 0 && i > 0 && spans.spans[i - 1].role == COMMON_CHAT_ROLE_SYSTEM && sp.role != COMMON_CHAT_ROLE_SYSTEM) {
+                    sys_end = p;
+                }
+            }
+        }
+        std::sort(starts.begin(), starts.end());
+        starts.erase(std::unique(starts.begin(), starts.end()), starts.end());
+        std::vector<int64_t> out;
+        int64_t last = -ckpt_branch_min();
+        for (size_t i = 0; i < starts.size(); ++i) {
+            const int64_t p = starts[i];
+            if (p == sys_end || i + 2 >= starts.size() || p >= last + ckpt_branch_min()) {
+                out.push_back(p);
+                last = p;
+            }
+        }
+        return out;
+    }
+
+    // [CKPTDYN] full list: index of the checkpoint to give up. Grid (non-branch) checkpoints first; among a class, the
+    // one whose removal leaves the smallest gap (next - previous) relative to its distance from the tail n_tail; the
+    // newest checkpoint is never picked while another one exists
+    static size_t ckpt_branch_victim(const std::list<common_prompt_checkpoint> & ckpts, int64_t n_tail) {
+        std::vector<const common_prompt_checkpoint *> v;
+        for (const auto & c : ckpts) {
+            v.push_back(&c);
+        }
+        int64_t newest = -1;
+        for (const auto * c : v) {
+            newest = std::max(newest, c->n_tokens);
+        }
+        size_t best = 0;
+        double best_score = 0.0;
+        int best_cls = 2;
+        for (size_t i = 0; i < v.size(); ++i) {
+            if (v.size() > 1 && v[i]->n_tokens == newest) {
+                continue;
+            }
+            int64_t prev = 0, next = n_tail;
+            for (size_t j = 0; j < v.size(); ++j) {
+                if (j == i) {
+                    continue;
+                }
+                if (v[j]->n_tokens <= v[i]->n_tokens) {
+                    prev = std::max(prev, v[j]->n_tokens);
+                } else {
+                    next = std::min(next, v[j]->n_tokens);
+                }
+            }
+            const int cls = v[i]->branch ? 1 : 0;
+            const double dist  = (double) std::max<int64_t>(1, n_tail - v[i]->n_tokens);
+            const double score = (double) (next - prev) / dist;
+            if (cls < best_cls || (cls == best_cls && score < best_score)) {
+                best = i;
+                best_cls = cls;
+                best_score = score;
+            }
+        }
+        return best;
+    }
+
     // [#240] exact = false: a plain grid checkpoint even when LLAMA_SJKVARN_EXACT_CKPT=1 (the long-prompt grid that keeps
     // rollbacks into the middle of a prompt reachable)
     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max, bool exact = true) {
@@ -4790,15 +5709,22 @@ private:
         // Slot restore can synthesize a checkpoint without an active inference task.
         const int id_task = slot.task ? slot.task->id : -1;
 
+        // [CKPTASYNC] a pending async copy lands before any checkpoint is evicted or recycled
+        llama_state_seq_flush(ctx_tgt);
+
         // evict checkpoints within min-step of a previous checkpoint, unless they were
         // created by the current task
         // only when the list is full, otherwise short prompts keep just the oldest checkpoint
         int64_t last = -1;
+        const int64_t min_step = server_rtb_ckptgap() && slot.task
+                ? server_rtb_ckptgap_step(slot.task->n_tokens(), params_base.n_ctx_checkpoints, params_base.checkpoint_min_step)
+                : params_base.checkpoint_min_step;
         for (auto it = slot.prompt.checkpoints.begin();
                 slot.prompt.checkpoints.size() + 1 >= (size_t) params_base.n_ctx_checkpoints &&
                 it != slot.prompt.checkpoints.end(); ) {
             const auto & cur = *it;
-            if (cur.id_task != id_task && last >= 0 && cur.n_tokens <= last + params_base.checkpoint_min_step) {
+            if (cur.id_task != id_task && last >= 0 && cur.n_tokens <= last + min_step &&
+                    !(ckpt_branch_on() && cur.branch)) {
                 SLT_TRC(slot, "erasing context checkpoint too close to an earlier one (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                         cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
 
@@ -4809,6 +5735,68 @@ private:
 
             last = cur.n_tokens;
             ++it;
+        }
+
+        // LLAMA_RTB_CKPTGAP and LLAMA_SERVER_CKPT_BRANCH both set: the CKPTDYN eviction below wins (it keeps the
+        // message-boundary checkpoints); the CKPTGAP spacing (min_step above, ckpt_step at prefill) still applies
+        if (server_rtb_ckptgap() && ckpt_branch_on()) {
+            static std::atomic<bool> logged{false};
+            if (!logged.exchange(true)) {
+                SRV_INF("%s", "LLAMA_RTB_CKPTGAP + LLAMA_SERVER_CKPT_BRANCH: checkpoint eviction by LLAMA_SERVER_CKPT_BRANCH (message-boundary thinning); CKPTGAP spacing kept\n");
+            }
+        }
+
+        while (server_rtb_ckptgap() && !ckpt_branch_on() && slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints &&
+                slot.prompt.checkpoints.size() >= 2) {
+            // LLAMA_RTB_CKPTGAP: drop the checkpoint whose removal leaves the shortest gap between its neighbours
+            // (positions sorted; the new checkpoint counts as a neighbour), never the one at the highest position
+            auto & cps = slot.prompt.checkpoints;
+            using cp_it = std::remove_reference_t<decltype(cps)>::iterator;
+            std::vector<cp_it> ord;
+            for (auto it = cps.begin(); it != cps.end(); ++it) {
+                ord.push_back(it);
+            }
+            std::stable_sort(ord.begin(), ord.end(), [](const cp_it & a, const cp_it & b) { return a->n_tokens < b->n_tokens; });
+            // checkpoints of the current task (its end spots) only when no older one can go
+            size_t  victim = ord.size();
+            int64_t best_gap = INT64_MAX;
+            for (int pass = 0; pass < 2 && victim >= ord.size(); ++pass)
+            for (size_t k = 0; k + 1 < ord.size(); ++k) {
+                if (pass == 0 && ord[k]->id_task == id_task) {
+                    continue;
+                }
+                int64_t prev = k > 0 ? ord[k - 1]->n_tokens : 0;
+                int64_t next = ord[k + 1]->n_tokens;
+                const int64_t self = ord[k]->n_tokens;
+                if (n_tokens_new > prev && n_tokens_new < self) {
+                    prev = n_tokens_new;
+                }
+                if (n_tokens_new > self && n_tokens_new < next) {
+                    next = n_tokens_new;
+                }
+                const int64_t gap = next - prev;
+                if (gap < best_gap) {
+                    best_gap = gap;
+                    victim   = k;
+                }
+            }
+            if (victim >= ord.size()) {
+                break;
+            }
+            SLT_INF(slot, "erasing context checkpoint at n_tokens = %" PRId64 " (shortest gap left: %" PRId64 ", LLAMA_RTB_CKPTGAP)\n",
+                    ord[victim]->n_tokens, best_gap);
+            slot.ckpt_recycle(*ord[victim]);
+            cps.erase(ord[victim]);
+        }
+
+        while (ckpt_branch_on() && slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
+            // [CKPTDYN] the grid checkpoint whose loss costs least for its distance from the tail
+            auto it = slot.prompt.checkpoints.begin();
+            std::advance(it, ckpt_branch_victim(slot.prompt.checkpoints, std::max<int64_t>(n_tokens_new, slot.prompt.n_tokens())));
+            SLT_INF(slot, "erasing context checkpoint at n_tokens = %" PRId64 "%s (thinning, %.3f MiB)\n",
+                    it->n_tokens, it->branch ? " (message boundary)" : "", (float) it->size() / 1024 / 1024);
+            slot.ckpt_recycle(*it);
+            slot.prompt.checkpoints.erase(it);
         }
 
         while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
@@ -4846,10 +5834,13 @@ private:
 
         llama_synchronize(ctx_tgt); // (update_tgt syncs anyway) keep the previous batch's compute out of the copy time
         const int64_t t_ckpt_us = ggml_time_us();
+        slot.ckpt_prefault_take();
         const bool had_spare = !slot.ckpt_spare.empty();
         const llama_state_seq_flags flags = exact ? ckpt_flags() : LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
-        cur.update_tgt(ctx_tgt, slot.id, flags, &slot.ckpt_spare);
+        cur.update_tgt(ctx_tgt, slot.id, flags | LLAMA_STATE_SEQ_FLAGS_ASYNC, &slot.ckpt_spare); // ASYNC: only with LLAMA_CKPT_ASYNC=1
         const bool reused = had_spare && slot.ckpt_spare.empty();
+        slot.ckpt_size_prev = slot.ckpt_size_last;
+        slot.ckpt_size_last = cur.data_tgt.size();
         if (ckpt_needs_dft()) {
             // [#240] the exact section rides on a hybrid drafter's recurrent state; a plain-KV drafter checkpoint
             // (LLAMA_CKPT_DFT_KV=1) keeps the whole cache as before
@@ -5052,6 +6043,7 @@ private:
                 } break;
             case SERVER_TASK_TYPE_CANCEL:
                 {
+                    queue_tasks.cancel_handled(task.id_target);
                     // release slot linked with the task id
                     for (auto & slot : slots) {
                         if (slot.task && slot.task->id == task.id_target) {
@@ -5472,6 +6464,89 @@ private:
         }
     }
 
+    // LLAMA_SERVER_SHORT_FIRST=<tokens> (default 4096; 0 = off, slots fill a call in id order as before): when the
+    // prompt part of a call is built, a prompt with at most that many tokens still to read goes before longer ones,
+    // in arrival order within each group, so a short chat beside a long agent read gets the next call instead of
+    // waiting for the whole read. A prompt that has waited LLAMA_SERVER_SHORT_FIRST_AGING_S (default 30) since it was
+    // given to its slot counts as short, so a long read is never held back for good. Only the order in which slots
+    // fill a call changes, never what is read. Children still come after all parents (as iterate() does).
+    static int64_t short_first_tokens() {
+        static const int64_t v = [] {
+            const char * e = getenv("LLAMA_SERVER_SHORT_FIRST");
+            return e ? std::max<int64_t>(0, atoll(e)) : (int64_t) 4096;
+        }();
+        return v;
+    }
+
+    static int64_t short_first_aging_us() {
+        static const int64_t v = [] {
+            const char * e = getenv("LLAMA_SERVER_SHORT_FIRST_AGING_S");
+            return (int64_t) ((e ? std::max(0.0, atof(e)) : 30.0) * 1e6);
+        }();
+        return v;
+    }
+
+    // prompt tokens this slot still has to read (STARTED: an estimate from the slot's own cached prefix)
+    static int64_t prompt_tokens_left(server_slot & slot) {
+        const int64_t n = slot.task->n_tokens();
+        if (slot.state == SLOT_STATE_PROCESSING_PROMPT) {
+            return std::max<int64_t>(0, n - slot.prompt.n_tokens());
+        }
+        const int64_t keep = slot.task->params.cache_prompt && !slot.task->is_stateless()
+            ? (int64_t) slot.prompt.tokens.get_common_prefix(slot.task->tokens) : 0;
+        return std::max<int64_t>(0, n - keep);
+    }
+
+    // order of the prompt-batching pass: (short or aged, arrival time); slots not reading a prompt keep id order after
+    // them. Returns false when short-first is off (the caller then uses iterate()).
+    bool prompt_order(std::vector<server_slot> & slots, int pass, std::vector<server_slot *> & out) {
+        out.clear();
+        const int64_t thr = short_first_tokens();
+        if (thr <= 0) {
+            return false;
+        }
+        const int64_t now = ggml_time_us();
+        struct item { int cls; int64_t t; int id; server_slot * s; };
+        std::vector<item> items;
+        for (auto & slot : slots) {
+            const bool is_child = slot.is_processing() && slot.task->is_child();
+            if (is_child != (pass == 1)) {
+                continue;
+            }
+            item it = { 2, 0, slot.id, &slot };
+            if (slot.task && (slot.state == SLOT_STATE_STARTED || slot.state == SLOT_STATE_PROCESSING_PROMPT)) {
+                // aging counts time without progress, not read time: a long read that keeps filling the rest of
+                // each call is not starved and must not jump ahead of new short prompts
+                const bool aged = now - std::max(slot.t_admit_us, slot.t_fill_us) >= short_first_aging_us();
+                it.cls = (aged || prompt_tokens_left(slot) <= thr) ? 0 : 1;
+                it.t   = slot.t_admit_us;
+            }
+            items.push_back(it);
+        }
+        std::stable_sort(items.begin(), items.end(), [](const item & a, const item & b) {
+            return a.cls != b.cls ? a.cls < b.cls : (a.t != b.t ? a.t < b.t : a.id < b.id);
+        });
+        for (const auto & it : items) {
+            out.push_back(it.s);
+        }
+        return true;
+    }
+
+    // iterate() for the prompt-batching pass, in prompt_order()
+    void iterate_prompts(std::vector<server_slot> & slots, std::function<void(server_slot &)> callback) {
+        std::vector<server_slot *> order;
+        if (!prompt_order(slots, 0, order)) {
+            iterate(slots, callback);
+            return;
+        }
+        for (int pass = 0; pass < 2; ++pass) {
+            if (pass == 1) {
+                prompt_order(slots, 1, order);
+            }
+            iterate(order, callback);
+        }
+    }
+
     void iterate(std::vector<server_slot *> & slots, std::function<void(server_slot &)> callback) {
         for (auto & slot : slots) {
             try {
@@ -5482,6 +6557,20 @@ private:
                 slot->release();
             }
         }
+    }
+
+    // NaN guard: end the request with an error and drop the slot's cached state (target and draft), so the next
+    // request re-reads its prompt from token 0
+    void nan_guard_abort(server_slot & slot) {
+        SLT_ERR(slot, "non-finite logits at generated token %d: ending the request, dropping %d cached tokens\n",
+                (int) slot.stats.n_gen + 1, slot.prompt.n_tokens());
+        send_error(slot, "the model produced non-finite logits (NaN/inf); the request was stopped and its cache dropped",
+                ERROR_TYPE_SERVER);
+        slot.prompt_clear();
+        if (slot.ctx_dft) {
+            llama_memory_seq_rm(llama_get_memory(slot.ctx_dft), slot.id, -1, -1);
+        }
+        slot.release();
     }
 
     void abort_all_slots(const std::string & reason) {
@@ -5586,6 +6675,54 @@ private:
         return false;
     }
 
+    // [#257] PFXDEDUP (LLAMA_SLOT_CTX_SHARE_DEDUP=1, default off): when D-share must clear an idle shared slot, clear
+    // first the one whose content another idle slot already holds. covered(A) = the most tokens of A's content that
+    // some other idle slot B could hand a request for A's content without a re-read (the common prefix when B can cut
+    // there, else B's newest checkpoint inside it: the same rule as eval_cache_slot_reuse). Victim = the idle shared
+    // slot with the fewest unique tokens (n_tokens - covered); ties go to the least recently used, so with no overlap
+    // between slots the pick is the plain LRU one. Reserved slots are never cleared (they may cover a shared one).
+    static bool slot_ctx_share_dedup_on() {
+        static const bool on = [] {
+            const char * e = getenv("LLAMA_SLOT_CTX_SHARE_DEDUP");
+            return e != nullptr && *e != '\0' && strcmp(e, "0") != 0;
+        }();
+        return on;
+    }
+
+    int64_t slot_ctx_share_dedup_unique = -1; // unique tokens of the last pick (0 = fully held elsewhere)
+
+    template <typename BusyOf>
+    server_slot * slot_ctx_share_dedup_pick(const BusyOf & busy_of) {
+        server_slot * best = nullptr;
+        int64_t best_unique = 0;
+        int64_t best_cov    = 0;
+        for (auto & a : slots) {
+            if (!a.ctx_shared || busy_of(a) || a.prompt.n_tokens() <= 0) {
+                continue;
+            }
+            int64_t cov = 0;
+            for (const auto & b : slots) {
+                if (b.id == a.id || busy_of(b) || b.prompt.n_tokens() <= 0) {
+                    continue;
+                }
+                cov = std::max<int64_t>(cov, (int64_t) eval_cache_slot_reuse(b, a.prompt.tokens));
+            }
+            cov = std::min<int64_t>(cov, a.prompt.n_tokens());
+            const int64_t unique = a.prompt.n_tokens() - cov;
+            if (!best || unique < best_unique || (unique == best_unique && a.t_last_used < best->t_last_used)) {
+                best        = &a;
+                best_unique = unique;
+                best_cov    = cov;
+            }
+        }
+        slot_ctx_share_dedup_unique = best ? best_unique : -1;
+        if (best && best_cov > 0) {
+            SRV_INF("--slot-ctx: idle shared slot %d is a redundant prefix holder (%" PRId64 " of %d tokens held by another idle slot), cleared first (LLAMA_SLOT_CTX_SHARE_DEDUP)\n",
+                    best->id, best_cov, best->prompt.n_tokens());
+        }
+        return best;
+    }
+
     // D-share (--slot-ctx with 0 entries): the shared slots' caps follow what the other shared users hold.
     // A busy shared slot claims its task's prompt while it starts (the old cache tail past the common prefix is trimmed
     // before any new cell is written; admission checks the same number + 64) and the cells it holds once generating.
@@ -5616,6 +6753,9 @@ private:
         }
         while (busy + idle > slot_ctx_share_budget) {
             server_slot * lru = nullptr;
+            if (slot_ctx_share_dedup_on()) {
+                lru = slot_ctx_share_dedup_pick(busy_of);
+            } else
             for (auto & s : slots) {
                 if (s.ctx_shared && !busy_of(s) && s.prompt.n_tokens() > 0 && (!lru || s.t_last_used < lru->t_last_used)) {
                     lru = &s;
@@ -5626,7 +6766,10 @@ private:
             }
             SRV_WRN("--slot-ctx: clearing idle shared slot %d (%d tokens) for the busy shared users\n", lru->id, lru->prompt.n_tokens());
             idle -= lru->prompt.n_tokens();
-            if (prompt_cache) {
+            if (prompt_cache && slot_ctx_share_dedup_on() && slot_ctx_share_dedup_unique == 0) {
+                // [#257] every token is held by another idle slot (its checkpoints included): no prompt-cache copy
+                SRV_INF("--slot-ctx: slot %d not saved to the prompt cache (content held by another idle slot)\n", lru->id);
+            } else if (prompt_cache) {
                 lru->prompt_save(*prompt_cache);
                 prompt_cache->update();
             }
@@ -5652,6 +6795,7 @@ private:
     }
 
     void update_slots() {
+        LLAMA_HOSTPROF_SCOPE("srv.update_slots");
         slot_ctx_share_update();
 
         llama_set_decode_phase(ctx_tgt, LLAMA_DECODE_PHASE_AUTOMATIC);
@@ -5801,6 +6945,11 @@ private:
 
                 batch.render(off, n_tokens);
                 bool ok = decode(n_batch, off);
+                if (prefill_cancel_stopped) {
+                    // every request in this batch was cancelled and its slot released: nothing left to process
+                    prefill_cancel_stopped = false;
+                    break;
+                }
 #ifdef DEBUG_TIMINGS
                 llama_synchronize(ctx_tgt);
 #endif
@@ -6145,6 +7294,29 @@ private:
                                 n_draft_req = std::min(n_draft_req, d);
                             }
                         }
+                        else if (draft_budget[slot.id] < 0 && server_rtb_costdepth()) {
+                            if (!slot.rtb_depth.active()) {
+                                slot.rtb_depth.reset(common_speculative_n_max(spec.get()));
+                                slot.rtb_depth.decay = server_rtb_reqdepth()
+                                        ? rtb::env_num("LLAMA_RTB_REQDEPTH_DECAY", 0.995, 0.5, 1.0)
+                                        : rtb::env_num("LLAMA_RTB_COSTDEPTH_DECAY", 0.97, 0.5, 1.0);
+                                // REQDEPTH caps the streak window [n_min_adaptive, n_max] from above, so its floor is
+                                // the window floor (LLAMA_RTB_REQDEPTH_FLOOR overrides); COSTDEPTH keeps floor 1
+                                slot.rtb_depth.floor_d = server_rtb_reqdepth()
+                                        ? (int) rtb::env_num("LLAMA_RTB_REQDEPTH_FLOOR",
+                                                std::max(1, params_base.speculative.draft.n_min_adaptive), 1, 64)
+                                        : (int) rtb::env_num("LLAMA_RTB_COSTDEPTH_FLOOR", 1, 1, 64);
+                                slot.rtb_depth.hyst = server_rtb_reqdepth() ? rtb::env_num("LLAMA_RTB_REQDEPTH_HYST", 0.02, 0.0, 1.0) : 0.0;
+                                slot.rtb_depth.prior_flat = server_rtb_reqdepth();
+                            }
+                            const int d = slot.rtb_depth.pick((double) slot.prompt.tokens.pos_next());
+                            if (server_rtb_reqdepth()) {
+                                slot.rtb_depth.note_pick(d);
+                            }
+                            if (d > 0) {
+                                n_draft_req = std::min(n_draft_req, d);
+                            }
+                        }
                         if (const int dm = draft_budget[slot.id] < 0 ? spec_depth_mix::get().pick() : 0; dm > 0) {
                             n_draft_req = std::min(n_draft_req, dm);
                         }
@@ -6152,7 +7324,7 @@ private:
                         common_speculative_get_draft_params(spec.get(), slot.id) = {
                             /* .drafting = */ true,
                             /* .n_max    = */ n_draft_req,
-                            /* .pos0     = */ slot.prompt.tokens.pos_next(),
+                            /* .pos0     = */ slot.prompt.tokens.pos_next() + (llama_pos) (spec_tree_n > 0 ? slot.spec_replay_prefix.size() : 0),
                             /* .id_last  = */ slot.sampled,
                             /* .prompt   = */ spec_prompt,
                             /* .result   = */ &slot.spec_draft,
@@ -6180,6 +7352,18 @@ private:
                                 tail_cap = -1;
                             }
                             common_speculative_get_draft_params(spec.get(), slot.id).n_tail_max = tail_cap;
+                            // copy-first: a span up to what the context and the request allow (none under a shared budget)
+                            // and, on a recurrent/hybrid target, at its snapshots: every span miss rolls back in place
+                            int32_t first_cap = std::min(n_draft_max, params_base.speculative.copy_first);
+                            if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS) {
+                                first_cap = std::min(first_cap, (int32_t) llama_n_rs_seq(ctx_tgt));
+                            } else if (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_PART) {
+                                first_cap = 0; // a target that restores a checkpoint per miss: no spans
+                            }
+                            common_speculative_get_draft_params(spec.get(), slot.id).n_first_max = first_cap;
+                            // copy-first source: the request prompt (the reply so far only with LLAMA_SPEC_COPY_FIRST_SRC=all)
+                            common_speculative_get_draft_params(spec.get(), slot.id).n_first_src =
+                                    (int32_t) std::min<size_t>(spec_prompt->size(), (size_t) std::max(0, (int) slot.task->n_tokens()));
                         }
 
                         drafting.push_back(&slot);
@@ -6192,6 +7376,7 @@ private:
         // generate the actual drafts (if any)
         if (!drafting.empty()) {
             const int64_t t_draft_start = ggml_time_us();
+            LLAMA_HOSTPROF_SCOPE("srv.draft");
             queue_tasks.yield_to_queue([&]() {
                 common_speculative_draft(spec.get());
             });
@@ -6203,6 +7388,7 @@ private:
 
 
         // make checkpoints if needed
+        llama_hostprof::push("srv.ckpt");
         iterate(drafting, [&](server_slot & slot) {
             auto & draft = slot.spec_draft;
             auto & ckpt  = slot.spec_ckpt;
@@ -6258,6 +7444,7 @@ private:
                 }
 
                 if (keep_base) {
+                    llama_state_seq_flush(ctx_tgt); // [CKPTASYNC] a pending copy may still target it
                     ckpt.clear_tgt();
                     slot.spec_ckpt_tgt_n_tokens = -1;
                 } else if (reuse_ckpt_tgt) {
@@ -6282,13 +7469,21 @@ private:
                     ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                 }
             }
+
+            if (spec_tree_n > 0) {
+                spec_tree_prepare(slot);
+            }
         });
 
 
+        llama_hostprof::pop();
+
         // update the batch with the sampled/drafted tokens
+        llama_hostprof::push("srv.batch_fill");
         iterate(generating, [&](server_slot & slot) {
             slot.handle_last_sampled_token(batch);
         });
+        llama_hostprof::pop();
 
         if (verify_capacity > 0 && batch.size() > verify_capacity && generating.size() > 1) {
             SRV_ERR("concurrent verify row budget exceeded: %d > %d\n", batch.size(), verify_capacity);
@@ -6320,11 +7515,11 @@ private:
             return mix_prompt_cap >= 0 && batch.size() - mix_batch0 >= mix_prompt_cap;
         };
 
-        // next, batch any pending prompts without exceeding n_batch
+        // next, batch any pending prompts without exceeding n_batch (short prompts first, LLAMA_SERVER_SHORT_FIRST)
         if (params_base.cont_batching || batch.size() == 0) {
             bool add_ok = true; // false means the batch is full, skip remaining slots
 
-            iterate(slots, [&](server_slot & slot) {
+            iterate_prompts(slots, [&](server_slot & slot) {
                 if (!add_ok || batch.size() >= n_batch || mix_capped()) {
                     return; // batch is full, skip remaining slots
                 }
@@ -6367,6 +7562,29 @@ private:
                         slot.stats.update_prompt_start();
 
                         slot.state = SLOT_STATE_PROCESSING_PROMPT;
+
+                        // [VISSPEC] an M-RoPE target's image leaves a gap the draft cache cannot hold (find_slot fails on
+                        // the text after it): run a prompt with media without the drafter and drop the slot's draft
+                        // sequence. Leaving that mode, the next prompt is processed from scratch so both caches match.
+                        if (slot.spec && ctx_dft) {
+                            const auto rt = llama_model_rope_type(llama_get_model(ctx_tgt));
+                            bool media = false;
+                            if (input_tokens.has_mtmd && (rt == LLAMA_ROPE_TYPE_MROPE || rt == LLAMA_ROPE_TYPE_IMROPE)) {
+                                for (size_t i = 0; i < input_tokens.size() && !media; ++i) {
+                                    media = input_tokens[i] == LLAMA_TOKEN_NULL;
+                                }
+                            }
+                            if (media || slot.spec_media) {
+                                if (!media) {
+                                    slot.prompt_clear();
+                                }
+                                llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
+                                SLT_INF(slot, "prompt %s media: drafter %s for this request\n", media ? "has" : "has no",
+                                        media ? "off" : "back on, caches rebuilt");
+                            }
+                            slot.spec_media = media;
+                            common_speculative_set_seq_muted(slot.spec, slot.id, media);
+                        }
 
                         SLT_TRC(slot, "new prompt, n_ctx_slot = %d, n_keep = %d, task.n_tokens = %d\n",
                                 slot.n_ctx, slot.task->params.n_keep, slot.task->n_tokens());
@@ -6548,7 +7766,20 @@ private:
                             const llama_pos pos_eval = pos_next - (has_new_tokens ? 0 : 1);
 
                             // a state or a checkpoint is useful when its pos_min is below this threshold
-                            const auto pos_min_thold = std::max(0, n_swa > 0 ? pos_eval - n_swa + 2 : pos_eval);
+                            // (upstream n_swa_reuse) a recurrent state holds one position only: with one (Inkling is
+                            // hybrid iSWA + recurrent) the live state is usable only at its own end, so the SWA slack
+                            // must not apply. With it, a warm turn that extends the cache by a token looked for a
+                            // checkpoint ending > n_swa before its end and fell back to an old grid one (11-22 gate:
+                            // 1,684 / 8-48K tokens re-read). LLAMA_SERVER_REUSE_SWA_HYBRID=1 = the old rule.
+                            static const bool reuse_swa_hybrid = [] {
+                                const char * e = getenv("LLAMA_SERVER_REUSE_SWA_HYBRID");
+                                return e && atoi(e) != 0;
+                            }();
+                            const int32_t n_swa_reuse = !reuse_swa_hybrid && (llama_model_is_recurrent(model_tgt) || llama_model_is_hybrid(model_tgt)) ? 0 : n_swa;
+                            const auto pos_min_thold = std::max(0, n_swa_reuse > 0 ? pos_eval - n_swa_reuse + 2 : pos_eval);
+                            // the SWA threshold of the old rule: the [EVALFLAG] branch keys on it (an eval-cache entry restored
+                            // at its end is continued as a restored state, which keeps its own batch, on hybrids too)
+                            const auto pos_min_thold_swa = std::max(0, n_swa > 0 ? pos_eval - n_swa + 2 : pos_eval);
 
                             if (n_past > 0 && n_past <= slot.prompt.n_tokens()) {
                                 const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
@@ -6607,11 +7838,19 @@ private:
                                 // checkpoint (or a full re-prefill) on SWA and hybrid models.
                                 const bool eval_cache_exact = slot.eval_cache_restored && has_new_tokens &&
                                                               n_past == (int) slot.prompt.n_tokens();
-                                if (eval_cache_exact && pos_min >= pos_min_thold) {
+                                // the live state of a hybrid is reused only when the target memory ends right before
+                                // pos_next (the invariant the n_swa_reuse rule relies on); otherwise search a checkpoint
+                                const bool live_ok = n_swa_reuse == n_swa ||
+                                    llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id) + 1 == pos_next;
+                                if (!live_ok) {
+                                    SLT_WRN(slot, "live state ends at %d, not before pos_next = %d: searching a checkpoint\n",
+                                            llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id), pos_next);
+                                }
+                                if (eval_cache_exact && pos_min >= pos_min_thold_swa) {
                                     slot.prompt_checkpoint_restored = true;
                                     slot.loop_guard = {};
                                     SLT_INF(slot, "eval cache: continuing from the restored entry at n_past = %d (pos_min = %d)\n", n_past, pos_min);
-                                } else if (pos_min >= pos_min_thold) {
+                                } else if (pos_min >= pos_min_thold || !live_ok) {
                                     // search for a context checkpoint
                                     const auto it = std::find_if(
                                         slot.prompt.checkpoints.rbegin(),
@@ -6757,10 +7996,19 @@ private:
                             if (!hot_carry && !others_busy) {
                                 n_reset = common_speculative_vocab_reset(spec_init.get());
                             }
-                            if (input_tokens.has_mtmd) {
-                                common_speculative_observe(spec_init.get(), input_tokens.get_text_tokens());
-                            } else {
+                            if (!input_tokens.has_mtmd) {
                                 common_speculative_observe(spec_init.get(), input_tokens.get_tokens());
+                            } else {
+                                // with an mmproj loaded get_tokens() asserts; observe the text tokens only
+                                // (media positions hold LLAMA_TOKEN_NULL)
+                                llama_tokens text;
+                                text.reserve(input_tokens.size());
+                                for (size_t i = 0; i < input_tokens.size(); ++i) {
+                                    if (input_tokens[i] != LLAMA_TOKEN_NULL) {
+                                        text.push_back(input_tokens[i]);
+                                    }
+                                }
+                                common_speculative_observe(spec_init.get(), text);
                             }
 
                             const int32_t n_replaced = common_speculative_refresh(spec_init.get());
@@ -6866,6 +8114,7 @@ private:
                             ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
                             ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS ||
                             n_swa > 0);
+                    const bool ckpt_possible = do_checkpoint; // fork: before the per-batch rules (checkpoint prefault)
 
                     // TODO: do the same for all models, then remove process_mtmd_chunk()
                     if (use_mixed_batch() && !slot.can_split() && input_tokens.has_mtmd) {
@@ -6921,6 +8170,12 @@ private:
 
                     const auto & spans = slot.task->params.message_spans;
                     const auto last_user_pos = spans.last_user_message_pos();
+                    // [CKPTDYN] message-boundary spots (empty unless LLAMA_SERVER_CKPT_BRANCH)
+                    const std::vector<int64_t> branch_spots = do_checkpoint && ckpt_branch_on() ?
+                        ckpt_branch_spots(spans, slot.task->n_tokens()) : std::vector<int64_t>();
+                    auto is_branch = [&](int64_t n) {
+                        return !branch_spots.empty() && std::binary_search(branch_spots.begin(), branch_spots.end(), n);
+                    };
 
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
@@ -6964,6 +8219,19 @@ private:
                         };
                         for (int64_t q : spots) {
                             if (q > 0 && ckpt_target_floor(q) == n) {
+                                return true;
+                            }
+                        }
+                        for (int64_t q : branch_spots) { // [CKPTDYN]
+                            if (ckpt_target_floor(q) == n) {
+                                return true;
+                            }
+                        }
+                        return false;
+                    };
+                    auto sj_branch_target = [&](int64_t n) { // [CKPTDYN] n is the grid spot of a message boundary
+                        for (int64_t q : branch_spots) {
+                            if (ckpt_target_floor(q) == n) {
                                 return true;
                             }
                         }
@@ -7069,11 +8337,11 @@ private:
                             }
                         } else
                         // break at the last user message, or at user messages at least min step past the last checkpoint
-                        if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
+                        if (do_checkpoint && (spans.is_user_start(slot.prompt.n_tokens()) || is_branch(slot.prompt.n_tokens()))) {
                             const auto pos = slot.prompt.n_tokens();
                             const auto & checkpoints = slot.prompt.checkpoints;
 
-                            if (pos == last_user_pos || checkpoints.empty() || pos > checkpoints.back().n_tokens + params_base.checkpoint_min_step) {
+                            if (pos == last_user_pos || is_branch(pos) || checkpoints.empty() || pos > checkpoints.back().n_tokens + params_base.checkpoint_min_step) {
                                 break;
                             }
                         }
@@ -7105,6 +8373,9 @@ private:
 
                     // the number of tokens added to the batch for the current slot
                     const auto n_tokens_cur = batch.size() - n_tokens_prev;
+                    if (n_tokens_cur > 0) {
+                        slot.t_fill_us = ggml_time_us();
+                    }
 
                     if (!batch.ckpt_spots.empty()) {
                         batch.ckpt_slot = slot.id;
@@ -7137,7 +8408,7 @@ private:
                     } else if (!sj_align) {
                         // skip ordinary mid-prompt checkpoints, unless the batch starts a user
                         // message or we are near the end of the prompt
-                        if (!is_user_start && !near_prompt_end) {
+                        if (!is_user_start && !near_prompt_end && !is_branch(n_tokens_start)) {
                             do_checkpoint = false;
                         }
                     }
@@ -7155,6 +8426,9 @@ private:
                     do_checkpoint = do_checkpoint && !has_mtmd;
 
                     bool ckpt_exact = true;
+                    const int64_t ckpt_step = server_rtb_ckptgap()
+                            ? server_rtb_ckptgap_step(slot.task->n_tokens(), params_base.n_ctx_checkpoints, params_base.checkpoint_min_step)
+                            : params_base.checkpoint_min_step;
                     if (sj_align && sj_exact_spot(n_tokens_start)) {
                         // [#240] exact spot (seal state + open rows in the checkpoint)
                     } else if (sj_align) {
@@ -7163,14 +8437,14 @@ private:
                             sj_kvarn_ckpt_floor((llama_pos) n_tokens_start) == n_tokens_start && (
                                 sj_ckpt_target(n_tokens_start) ||
                                 slot.prompt.checkpoints.empty() ||
-                                n_tokens_start > slot.prompt.checkpoints.back().n_tokens + params_base.checkpoint_min_step);
+                                n_tokens_start > slot.prompt.checkpoints.back().n_tokens + ckpt_step);
                         ckpt_exact = false;
                     } else {
                         // no need to create checkpoints that are too close together, unless it's the last user message
                         do_checkpoint = do_checkpoint && (
                                 slot.prompt.checkpoints.empty() ||
-                                is_last_user_message || near_prompt_end ||
-                                n_tokens_start > slot.prompt.checkpoints.back().n_tokens + params_base.checkpoint_min_step);
+                                is_last_user_message || near_prompt_end || is_branch(n_tokens_start) ||
+                                n_tokens_start > slot.prompt.checkpoints.back().n_tokens + ckpt_step);
                     }
                     SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
 
@@ -7195,6 +8469,21 @@ private:
                     //       yet processed and therefore it is not part of the checkpoint.
                     if (do_checkpoint) {
                         create_checkpoint(slot, n_tokens_cur, pos_min, pos_max, ckpt_exact);
+                        if (!branch_spots.empty() && !slot.prompt.checkpoints.empty() &&
+                                slot.prompt.checkpoints.back().n_tokens == n_tokens_start &&
+                                (sj_align ? sj_branch_target(n_tokens_start) : is_branch(n_tokens_start))) {
+                            slot.prompt.checkpoints.back().branch = true; // [CKPTDYN]
+                            SLT_INF(slot, "context checkpoint at n_tokens = %" PRId64 " marked as a message boundary (LLAMA_SERVER_CKPT_BRANCH)\n",
+                                    slot.prompt.checkpoints.back().n_tokens);
+                        }
+                    }
+                    if (slot.state == SLOT_STATE_DONE_PROMPT) {
+                        // fork: no more prompt checkpoints (the last one above took a pending buffer); free the rest
+                        // off this thread instead of holding it through generation
+                        slot.ckpt_prefault_end(false);
+                    } else if (ckpt_possible && slot.prompt.n_tokens() < slot.task->n_tokens()) {
+                        // fork: a later batch of this prompt may start at a checkpoint; fault its buffer in meanwhile
+                        slot.ckpt_prefault_start(slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints);
                     }
                 }
 
@@ -7330,7 +8619,11 @@ private:
                         }
                         // 1/64 headroom for a later spot laid out a little larger; update_tgt accepts up to 1/8 waste
                         sz += sz / 64;
-                        return std::vector<std::vector<uint8_t>>(n_pf, std::vector<uint8_t>(sz));
+                        std::vector<std::vector<uint8_t>> bufs(n_pf);
+                        for (auto & buf : bufs) {
+                            common_buf_resize(buf, sz);
+                        }
+                        return bufs;
                     });
                 }
             } else {
@@ -7415,7 +8708,8 @@ private:
         } handoff;
         // PP-1: defer only the final device handoff until the refill starts.
         const bool pp_overlap = spec && ctx_dft && llama_prompt_overlap_enabled();
-        const bool handoff_on = spec && ctx_dft && common_speculative_handoff_enabled(spec.get()) && batch.view.size() > 3072 &&
+        const bool media_slot = std::any_of(slots.begin(), slots.end(), [](const server_slot & s) { return s.spec_media; });
+        const bool handoff_on = spec && ctx_dft && !media_slot && common_speculative_handoff_enabled(spec.get()) && batch.view.size() > 3072 &&
                 std::all_of(batch.view.tokens.begin(), batch.view.tokens.end(), [&](const auto & token) {
                     return token.seq_ids_extra.empty() && token.seq_id == batch.view.tokens.front().seq_id;
                 }) && std::any_of(slots.begin(), slots.end(), [](const server_slot & slot) {
@@ -7441,11 +8735,34 @@ private:
             llama_set_ubatch_rows_callback(ctx_tgt, &ubatch_handoff::cb, &handoff);
         }
 
+        // LLAMA_SERVER_PREFILL_CANCEL: a prompt-only view (no handoff) may stop between ubatches once every request
+        // in it was cancelled
+        prefill_cancel_ids.clear();
+        if (server_prefill_cancel() && !handoff_on && batch.view.size() > 0) {
+            for (int32_t i = off; i < off + batch.view.size(); ++i) {
+                const auto & t = batch.tokens[i];
+                if (!t.is_prompt || t.id_slot < 0 || t.id_slot >= (int32_t) slots.size() || !slots[t.id_slot].task) {
+                    prefill_cancel_ids.clear();
+                    break;
+                }
+                const int id_task = slots[t.id_slot].task->id;
+                if (std::find(prefill_cancel_ids.begin(), prefill_cancel_ids.end(), id_task) == prefill_cancel_ids.end()) {
+                    prefill_cancel_ids.push_back(id_task);
+                }
+            }
+            if (!prefill_cancel_ids.empty()) {
+                llama_set_ubatch_abort_callback(ctx_tgt, &server_context_impl::prefill_cancel_cb, this);
+            }
+        }
+
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
+        bool spec_processed_early = false;
+        bool spec_early_ok        = true;
         {
             const int64_t t_decode_start = ggml_time_us();
+            LLAMA_HOSTPROF_SCOPE("srv.verify");
             queue_tasks.yield_to_queue([&]() {
                 // #217 trunk keep is lossy, so it may run only when every row is a sampled
                 // token or a speculative verify row. Any prompt row (a one-token tail, cache
@@ -7464,12 +8781,63 @@ private:
                     }
                 }
                 llama_set_next_decode_phase(ctx_tgt, batch_phase);
+                // [SPLITOVL] a single-slot verify longer than the first window runs as pipelined windows
+                // (verify rows only: a prompt chunk keeps its ubatch size)
+                const bool ovl_win = split_ovl_window > 0 && batch_phase == LLAMA_DECODE_PHASE_GENERATION &&
+                    n_view > split_ovl_window && server_view_one_seq(batch.view) &&
+                    llama_split_overlap_set_window(ctx_tgt, split_ovl_window);
+                if (batch_phase == LLAMA_DECODE_PHASE_PROMPT) {
+                    // fork PPLAN: the prompt rows later calls add (the rest of this batch + each slot's unread prompt),
+                    // so the context sizes its compute buffers once for the depth the prompt reaches
+                    int64_t rows_after = std::max<int64_t>(0, (int64_t) batch.size() - off - n_view);
+                    int64_t unread = 0;
+                    for (const auto & slot : slots) {
+                        if (slot.state == SLOT_STATE_PROCESSING_PROMPT && slot.task) {
+                            const int64_t left = std::max<int64_t>(0, (int64_t) slot.task->n_tokens() - (int64_t) slot.prompt.n_tokens());
+                            unread = params_base.kv_unified ? unread + left : std::max(unread, left);
+                        }
+                    }
+                    llama_set_next_prompt_rows(ctx_tgt, (int32_t) std::min<int64_t>(INT32_MAX, rows_after + unread));
+                }
                 ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
-                if (ret == 0 && has_output) {
+                if (ovl_win) {
+                    llama_split_overlap_set_window(ctx_tgt, 0);
+                    n_split_ovl_rounds++;
+                }
+                if (ret == 0 && llama_dspine_pipe_mode() == 1 && spec && has_output && !ovl_win &&
+                        batch_phase == LLAMA_DECODE_PHASE_GENERATION && !ckpt_armed && !handoff_on &&
+                        common_speculative_can_pipe_process(spec.get(), batch.view)) {
+                    spec_early_ok        = common_speculative_process(spec.get(), batch.view);
+                    spec_processed_early = true;
+                }
+                if (ret == 0 && has_output && !ovl_win) {
+                    // a windowed verify is waited per window by the row reads (llama_get_logits_ith)
                     llama_synchronize(ctx_tgt);
                 }
             });
             t_decode_pass += ggml_time_us() - t_decode_start;
+        }
+        if (!prefill_cancel_ids.empty()) {
+            llama_set_ubatch_abort_callback(ctx_tgt, nullptr, nullptr);
+            if (ret == 2) {
+                // stopped between ubatches: the memory holds part of the view, so the slots drop their prompt
+                for (auto & slot : slots) {
+                    if (slot.task && std::find(prefill_cancel_ids.begin(), prefill_cancel_ids.end(), slot.task->id) != prefill_cancel_ids.end()) {
+                        SLT_INF(slot, "prompt read stopped between ubatches: the request was cancelled, n_tokens = %d\n", slot.prompt.n_tokens());
+                        slot.release();
+                        slot.prompt_clear();
+                    }
+                }
+                prefill_cancel_ids.clear();
+                if (ckpt_armed) {
+                    llama_state_seq_capture_arm(ctx_tgt, -1, nullptr, 0);
+                    batch.ckpt_slot = -1;
+                    batch.ckpt_spots.clear();
+                }
+                prefill_cancel_stopped = true;
+                return true;
+            }
+            prefill_cancel_ids.clear();
         }
         if (handoff_on) {
             if (!handoff.deferred_count || ret != 0) {
@@ -7580,7 +8948,7 @@ private:
 
         // in-call checkpoints: catch the hybrid draft up to each captured target boundary before saving it.
         int32_t spec_processed = 0;
-        const bool spec_ranges = ckpt_armed && common_speculative_supports_process_range(spec.get());
+        const bool spec_ranges = ckpt_armed && !media_slot && common_speculative_supports_process_range(spec.get());
         if (ckpt_armed) {
             server_slot * cslot = nullptr;
             for (auto & s : slots) {
@@ -7642,13 +9010,16 @@ private:
         //       for now, always re-evaluate for simplicity
         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
         if (spec) {
-            bool ok = true;
-            queue_tasks.yield_to_queue([&]() {
-                const int32_t from = std::max(spec_processed, handoff.done);
-                ok = (spec_ranges || handoff_on)
-                    ? common_speculative_process_range(spec.get(), batch.view, from, batch.view.size() - from)
-                    : common_speculative_process(spec.get(), batch.view);
-            });
+            bool ok = spec_early_ok;
+            LLAMA_HOSTPROF_SCOPE("srv.spec_process");
+            if (!spec_processed_early) {
+                queue_tasks.yield_to_queue([&]() {
+                    const int32_t from = std::max(spec_processed, handoff.done);
+                    ok = (spec_ranges || handoff_on)
+                        ? common_speculative_process_range(spec.get(), batch.view, from, batch.view.size() - from)
+                        : common_speculative_process(spec.get(), batch.view);
+                });
+            }
 
             if (!ok) {
                 SRV_ERR("%s", "failed to process speculative batch\n");
@@ -7718,7 +9089,101 @@ private:
         return true;
     }
 
+    // [#250] PARSAMPLE (LLAMA_SERVER_PAR_SAMPLE=N >= 2, default off): before the slot loops of post_decode, run the
+    // sampler calls of every slot that samples in this pass on N threads. A plain step stores its token (par_id), a
+    // draft verify its accepted tokens and the sampler copy the loop would have taken first (par_smpl_save). The loops
+    // then use these results in the usual order, so every side effect stays on this thread and in slot order; each
+    // slot's sampler sees the same calls in the same order as in the sequential loop, so the tokens are the same.
+    // Not used for synthetic-draft rounds or with LLAMA_D1_HEAD (lazy logit rows are rescored on first read).
+    std::unique_ptr<server_par_sample_pool> par_pool;
+
+    template <typename InView, typename StopOf>
+    void par_sample_prepass(const InView & is_inside_view, int32_t off, const StopOf & spec_is_stop) {
+        const int n_thr = server_par_sample_pool::env_threads();
+        if (n_thr < 2) {
+            return;
+        }
+        static const bool d1 = getenv("LLAMA_D1_HEAD") != nullptr && *getenv("LLAMA_D1_HEAD") != '\0';
+        if (d1) {
+            return;
+        }
+        struct job {
+            server_slot * slot;
+            int kind;
+            int tok_idx;
+            std::function<bool(llama_token, const llama_tokens &)> stop;
+            bool save;
+        };
+        std::vector<job> jobs;
+        const bool synth = spec && !common_speculative_get_synth_probs(spec.get()).empty();
+        for (auto & slot : slots) {
+            if (slot.par_kind != 0) {
+                SLT_WRN(slot, "%s", "PARSAMPLE: a sampled result of the previous pass was not used, dropped\n");
+            }
+            slot.par_kind = 0;
+            slot.par_err  = nullptr;
+            slot.par_smpl_save.reset();
+            if (!slot.is_processing() || !slot.task) {
+                continue;
+            }
+            const auto type = slot.task->type;
+            const bool to_gen = slot.state == SLOT_STATE_GENERATING ||
+                (slot.state == SLOT_STATE_DONE_PROMPT && !slot.task->params.warm && slot.task->need_sampling() &&
+                 type != SERVER_TASK_TYPE_EMBEDDING && type != SERVER_TASK_TYPE_RERANK && type != SERVER_TASK_TYPE_DECISION);
+            const bool spec_round = slot.can_speculate() && (!slot.spec_draft.empty() || slot.spec_smpl_after_verify);
+            if (to_gen && is_inside_view(slot.i_batch) && !spec_round) {
+                // the first loop: one token from row i_batch
+                jobs.push_back({&slot, 1, slot.i_batch - off, {}, false});
+            } else if (!synth && slot.state == SLOT_STATE_GENERATING && slot.can_speculate() && !slot.spec_draft.empty() &&
+                    !slot.spec_smpl_after_verify && slot.spec_i_batch.size() == slot.spec_draft.size() + 1 &&
+                    (slot.spec_draft_q.empty() || slot.spec_draft_q.size() == slot.spec_draft.size())) {
+                // the second loop: verify the draft (same sampler-copy rule as there)
+                const size_t n_draft = slot.spec_draft.size();
+                const bool may_replay = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
+                jobs.push_back({&slot, 2, -1, spec_is_stop(slot), !server_bookkeep_enabled() || may_replay});
+            }
+        }
+        if (jobs.size() < 2) {
+            return;
+        }
+        if (!par_pool) {
+            par_pool = std::make_unique<server_par_sample_pool>(n_thr);
+            SRV_INF("PARSAMPLE: sampling runs on %d threads (LLAMA_SERVER_PAR_SAMPLE)\n", par_pool->n_threads());
+        }
+        // logits are final after this; the first read also applies the output row order, once, on this thread
+        llama_synchronize(ctx_tgt);
+        {
+            const job & j0 = jobs.front();
+            (void) llama_get_logits_ith(ctx_tgt, j0.kind == 1 ? j0.tok_idx : j0.slot->spec_i_batch.front());
+        }
+        par_pool->run((int) jobs.size(), [&](int i) {
+            job & j = jobs[i];
+            server_slot & slot = *j.slot;
+            slot.par_t0_us = ggml_time_us();
+            try {
+                if (j.kind == 1) {
+                    slot.par_id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, j.tok_idx);
+                } else {
+                    if (j.save) {
+                        slot.par_smpl_save.reset(common_sampler_clone(slot.smpl.get()));
+                    }
+                    // same pick as the second loop (incl. the RTB hash sampler taking the plain verify)
+                    slot.par_accepted = (slot.spec_draft_q.empty() || common_sampler_rtb_hash_enabled())
+                        ? common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch, slot.spec_draft, false, j.stop)
+                        : common_sampler_sample_and_accept_n_pq(slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch,
+                                slot.spec_draft, slot.spec_draft_q, false, slot.spec_is_replay, slot.id, slot.stats.n_gen, j.stop);
+                }
+            } catch (...) {
+                slot.par_err = std::current_exception();
+            }
+            slot.par_t1_us = ggml_time_us();
+            slot.par_kind  = j.kind;
+        });
+    }
+
     void post_decode(int32_t n_batch_tokens, int32_t off) {
+        LLAMA_HOSTPROF_SCOPE("srv.post_decode");
         // for checking if a given batch index is inside the current sub-batch
         auto is_inside_view = [&](int32_t idx) {
             return idx >= off && idx < off + n_batch_tokens;
@@ -7738,6 +9203,42 @@ private:
             return params_base.special ||
                 slot.task->params.sampling.preserved_tokens.find(token) != slot.task->params.sampling.preserved_tokens.end();
         };
+
+        // stop-word check of a draft verify: the antiprompt tail of the slot's text plus the tokens accepted so far
+        auto spec_is_stop = [&](server_slot & slot) -> std::function<bool(llama_token, const llama_tokens &)> {
+            return [&accept_special_token, &slot = slot](llama_token token, const llama_tokens & prefix) {
+                if (slot.task->params.antiprompt.empty()) {
+                    return false;
+                }
+                size_t tail = 0;
+                for (const auto & word : slot.task->params.antiprompt) {
+                    tail = std::max(tail, word.size());
+                }
+                size_t from = slot.generated.text.size() - std::min(tail + 4, slot.generated.text.size());
+                while (from < slot.generated.text.size() && (static_cast<unsigned char>(slot.generated.text[from]) & 0xc0) == 0x80) {
+                    ++from;
+                }
+                std::string text = slot.generated.text.substr(from);
+                for (const auto id : prefix) {
+                    text += common_token_to_piece(slot.ctx_tgt, id, accept_special_token(slot, id));
+                }
+                const std::string piece = common_token_to_piece(slot.ctx_tgt, token, accept_special_token(slot, token));
+                text += piece;
+                if (validate_utf8(text) < text.size()) {
+                    return false;
+                }
+                for (const auto & word : slot.task->params.antiprompt) {
+                    const size_t span = word.size() + piece.size();
+                    if (text.find(word, text.size() > span ? text.size() - span : 0) != std::string::npos) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+        };
+
+        // [#250] PARSAMPLE: the sampler calls of this pass, side by side (off unless LLAMA_SERVER_PAR_SAMPLE >= 2)
+        par_sample_prepass(is_inside_view, off, spec_is_stop);
 
         iterate(slots, [&](server_slot & slot) {
             // optionally send prompt processing progress
@@ -7803,12 +9304,26 @@ private:
             const int tok_idx = slot.i_batch - off;
 
             llama_token id;
-            {
+            if (slot.par_kind == 1) {
+                slot.par_kind = 0;
+                if (slot.par_err) {
+                    std::rethrow_exception(std::exchange(slot.par_err, nullptr));
+                }
+                id = slot.par_id;
+            } else {
                 scoped_timer timer(t_sampl, n_sampl);
                 id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
             }
+            if (llama_tokens f; server_spec_force::get().apply(slot.task->id, slot.stats.n_gen, {}, f)) {
+                id = f[0];
+            }
 
             slot.i_batch = -1;
+
+            if (server_sampled_logit_bad(slot.smpl.get(), slot.stats.n_gen + 1)) {
+                nan_guard_abort(slot);
+                return;
+            }
 
             common_sampler_accept(slot.smpl.get(), id, true);
             slot.sj_kvarn_accepted_end = slot.prompt.tokens.pos_next();
@@ -7819,6 +9334,11 @@ private:
             // a plain (undrafted) step also ends the interval the next speculative round is charged from; otherwise
             // drafters that only draft on a match (n-gram) would have the plain steps in between folded into
             // "round cost by draft width"
+            if (FILE * rl = server_spec_round_log()) {
+                fprintf(rl, "R %d %d 0 1 %lld 1 0\n", slot.task->id, (int) slot.stats.n_gen,
+                        slot.t_spec_round_last > 0 ? (long long) (t_now - slot.t_spec_round_last) : -1LL);
+                fflush(rl);
+            }
             slot.t_spec_round_last = t_now;
 
             slot.stats.n_gen += 1;
@@ -7869,67 +9389,97 @@ private:
             // batch indices of the draft tokens, used to get the token probabilities below
             auto spec_i_batch = std::move(slot.spec_i_batch);
 
+            // UZU-1T: tokens an extra path commits after the chain's miss, and that path
+            std::vector<llama_token> tree_ext;
+            int32_t tree_k = -1;
+
             // verify and try to accept the draft
             {
                 // fork: a sampler snapshot is used only when this round can require checkpoint replay.
                 const bool may_replay = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
                     (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
-                common_sampler_ptr smpl_save(!server_bookkeep_enabled() || may_replay ? common_sampler_clone(slot.smpl.get()) : nullptr);
+                const bool par_done = slot.par_kind == 2;
+                common_sampler_ptr smpl_save(par_done ? slot.par_smpl_save.release() :
+                        !server_bookkeep_enabled() || may_replay ? common_sampler_clone(slot.smpl.get()) : nullptr);
 
                 GGML_ASSERT(spec_i_batch.size() == n_draft + 1);
                 GGML_ASSERT(slot.spec_draft_q.empty() || (slot.spec_draft_q.size() == slot.spec_draft.size()));
                 const auto & synth_probs = common_speculative_get_synth_probs(spec.get());
-                const auto is_stop = [&](llama_token token, const llama_tokens & prefix) {
-                    if (slot.task->params.antiprompt.empty()) {
-                        return false;
-                    }
-                    size_t tail = 0;
-                    for (const auto & word : slot.task->params.antiprompt) {
-                        tail = std::max(tail, word.size());
-                    }
-                    size_t from = slot.generated.text.size() - std::min(tail + 4, slot.generated.text.size());
-                    while (from < slot.generated.text.size() && (static_cast<unsigned char>(slot.generated.text[from]) & 0xc0) == 0x80) {
-                        ++from;
-                    }
-                    std::string text = slot.generated.text.substr(from);
-                    for (const auto id : prefix) {
-                        text += common_token_to_piece(slot.ctx_tgt, id, accept_special_token(slot, id));
-                    }
-                    const std::string piece = common_token_to_piece(slot.ctx_tgt, token, accept_special_token(slot, token));
-                    text += piece;
-                    if (validate_utf8(text) < text.size()) {
-                        return false;
-                    }
-                    for (const auto & word : slot.task->params.antiprompt) {
-                        const size_t span = word.size() + piece.size();
-                        if (text.find(word, text.size() > span ? text.size() - span : 0) != std::string::npos) {
-                            return true;
-                        }
-                    }
-                    return false;
-                };
+                const auto is_stop = spec_is_stop(slot);
                 llama_tokens accepted;
                 const int64_t t_sample0 = ggml_time_us();
+                llama_hostprof::push("srv.sample_accept");
                 const bool replayed_verify = bool(slot.spec_smpl_after_verify);
                 if (slot.spec_smpl_after_verify) {
                     accepted = slot.spec_draft;
                     accepted.push_back(slot.spec_replay_token);
                     common_sampler_copy(slot.spec_smpl_after_verify.get(), slot.smpl.get());
                     slot.spec_smpl_after_verify.reset();
+                } else if (par_done) {
+                    slot.par_kind = 0;
+                    if (slot.par_err) {
+                        std::rethrow_exception(std::exchange(slot.par_err, nullptr));
+                    }
+                    accepted = std::move(slot.par_accepted);
+                    // as the sequential branch below: natural accept count, then the forced-token override (DSPINE-FU S4)
+                    slot.spec_n_nat = accepted.size();
+                    slot.spec_forced = server_spec_force::get().apply(slot.task->id, slot.stats.n_gen, slot.spec_draft, accepted);
                 } else {
                     accepted = !synth_probs.empty()
                         ? server_sample_and_accept_synth(
                                 slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft,
                                 synth_probs, slot.spec_synth_rng, slot.spec_is_replay)
-                        : (slot.spec_draft_q.empty()
+                        : ((slot.spec_draft_q.empty() || common_sampler_rtb_hash_enabled())
                             ? common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, false, is_stop)
                             : common_sampler_sample_and_accept_n_pq(slot.smpl.get(), slot.ctx_tgt, spec_i_batch,
                                     slot.spec_draft, slot.spec_draft_q, false, slot.spec_is_replay, slot.id, slot.stats.n_gen, is_stop));
+                    slot.spec_n_nat = accepted.size();
+                    slot.spec_forced = server_spec_force::get().apply(slot.task->id, slot.stats.n_gen, slot.spec_draft, accepted);
                 }
+                slot.spec_round_restored = replayed_verify;
 
+                llama_hostprof::pop();
                 slot.spec_sample_end_us = ggml_time_us();
-                slot.spec_sample_us += (uint64_t) (slot.spec_sample_end_us - t_sample0);
+                slot.spec_sample_us += par_done ? (uint64_t) (slot.par_t1_us - slot.par_t0_us)
+                                                : (uint64_t) (slot.spec_sample_end_us - t_sample0);
                 GGML_ASSERT(accepted.size() >= 1);
+                if (server_sampled_logit_bad(slot.smpl.get(), slot.stats.n_gen + 1)) {
+                    nan_guard_abort(slot);
+                    return;
+                }
+                if (common_inkspec_log_on() && !slot.spec_is_replay && !replayed_verify) {
+                    inkspec_log_round(slot.ctx_tgt, spec_i_batch, slot.spec_draft, accepted.size());
+                }
+                if (!slot.spec_tree.empty()) {
+                    // UZU-1T: the chain missed at depth n0 and the target committed x there: continue on an extra
+                    // path that holds x (only with the in-place rollback the paths were built for)
+                    const size_t n0 = accepted.size() - 1;
+                    const llama_token x = accepted.back();
+                    const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(slot.ctx_tgt));
+                    const llama_tokens before(accepted.begin(), accepted.end() - 1);
+                    if (!replayed_verify && synth_probs.empty() && !slot.spec_is_replay && n0 < n_draft &&
+                            x != slot.spec_draft[n0] && !llama_vocab_is_eog(vocab, x) && !is_stop(x, before) &&
+                            ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft <= llama_n_rs_seq(ctx_tgt) &&
+                            llama_get_sampled_token_ith(slot.ctx_tgt, spec_i_batch[0]) == LLAMA_TOKEN_NULL) {
+                        tree_ext = common_spec_tree_extend(slot.smpl.get(), slot.ctx_tgt, slot.spec_draft, slot.spec_tree,
+                                n0, x, accepted, slot.spec_tree_pos0,
+                                slot.task->params.sampling.grammar.empty() ? slot.task->params.sampling.temp : 0.0f,
+                                is_stop, tree_k);
+                    }
+                    if (tree_ext.empty()) {
+                        tree_k = -1;
+                    }
+                    for (const auto & p : slot.spec_tree) {
+                        llama_memory_seq_rm(llama_get_memory(slot.ctx_tgt), p.seq, -1, -1);
+                    }
+                }
+                if (FILE * tl = server_spec_toklog(); tl && !slot.spec_is_replay && !replayed_verify) {
+                    const char path = !synth_probs.empty() ? 's' : (slot.spec_draft_q.empty() ? 'i' : 'p');
+                    server_spec_toklog_round(tl, slot.id, slot.task->id, (int) slot.stats.n_gen, (int) slot.prompt.n_tokens(),
+                            slot.sampled, slot.spec_draft, slot.spec_draft_q, path, accepted,
+                            common_sampler_get_first_rescue(slot.smpl.get()), common_sampler_get_top1_trace(slot.smpl.get()),
+                            path == 'p' ? common_sampler_get_pq_trace(slot.smpl.get()) : std::vector<float>());
+                }
                 if (!slot.spec_is_replay && params_base.speculative.draft.depth_policy == "cdepth") {
                     // CDEPTH history: target top-1 of the committed rows (the re-decode after a restore is not counted twice)
                     const auto & top1 = common_sampler_get_top1_trace(slot.smpl.get());
@@ -8041,15 +9591,21 @@ private:
                         (!slot.spec_draft_q.empty() || replayed_verify) && synth_probs.empty()) {
                     n_ctrl = common_sampler_get_first_rescue(slot.smpl.get());
                 }
+                if (slot.spec_forced) {  // the controller sees what the real rule accepted (n_ctrl only caps it)
+                    common_speculative_set_accepted_real(spec.get(), slot.id, (int32_t) slot.spec_n_nat - 1);
+                }
+                llama_hostprof::push("srv.spec_accept");
                 common_speculative_accept(spec.get(), slot.id, accepted.size() - 1, n_ctrl, verify_width);
+                llama_hostprof::pop();
 
                 slot.spec_draft = std::move(accepted);
                 slot.spec_draft_q.clear();
             }
 
-            const auto ids = std::move(slot.spec_draft);
+            auto ids = std::move(slot.spec_draft);
 
             size_t n_accepted = ids.size() - 1;
+            const size_t n_acc_ctl = slot.spec_forced ? slot.spec_n_nat - 1 : n_accepted;  // DSPINE-FU S4
             if (slot.spec_is_replay && !common_speculative_get_synth_probs(spec.get()).empty() && n_accepted > 0) {
                 n_accepted--;
             }
@@ -8084,17 +9640,28 @@ private:
                     }
                 }
                 if (slot.spec_adapt.active()) {
-                    slot.spec_adapt.observe((int) verify_width, (int) n_accepted, slot.t_spec_round_last > 0 ? t_now - slot.t_spec_round_last : 0);
+                    slot.spec_adapt.observe((int) verify_width, (int) n_acc_ctl, slot.t_spec_round_last > 0 ? t_now - slot.t_spec_round_last : 0);
+                }
+                if (FILE * rl = server_spec_round_log()) {
+                    fprintf(rl, "R %d %d %zu %zu %lld %zu %d\n", slot.task->id, (int) slot.stats.n_gen, (size_t) verify_width, ids.size(),
+                            slot.t_spec_round_last > 0 ? (long long) (t_now - slot.t_spec_round_last) : -1LL,
+                            slot.spec_forced ? slot.spec_n_nat : ids.size(), (int) slot.spec_round_restored);
+                    fflush(rl);
+                }
+                // (a copy-first span is not the drafter's depth: it does not feed the depth model)
+                if (slot.rtb_depth.active() && !common_speculative_last_round_copy(spec.get(), slot.id)) {
+                    slot.rtb_depth.observe((int) verify_width, (int) n_accepted,
+                            slot.t_spec_round_last > 0 ? t_now - slot.t_spec_round_last : 0, (double) slot.prompt.tokens.pos_next());
                 }
                 slot.t_spec_round_last = t_now;
                 slot.spec_draft_us_pending = 0;
             }
 
             for (size_t k = 0; k < slot.verify_budget_accept.size() && k < n_draft; ++k) {
-                if (k > n_accepted) {
+                if (k > n_acc_ctl) {
                     break;
                 }
-                const double accepted = k < n_accepted ? 1.0 : 0.0;
+                const double accepted = k < n_acc_ctl ? 1.0 : 0.0;
                 slot.verify_budget_accept[k] += 0.05 * (accepted - slot.verify_budget_accept[k]);
             }
 
@@ -8117,6 +9684,32 @@ private:
             if (llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id) + 1 == slot.prompt.tokens.pos_next()) {
                 slot.sj_kvarn_accepted_end = slot.prompt.tokens.pos_next();
             }
+
+            if (tree_k >= 0) {
+                // UZU-1T: the path's rows of x and the extension go to the drafter now; the target re-decodes those
+                // tokens ahead of the next anchor (no output rows), the last extension token is the new anchor
+                const auto & tp = slot.spec_tree[tree_k];
+                if (!spec_tree_commit_dft(slot, tp, n_accepted + 1, tree_ext.size())) {
+                    SLT_WRN(slot, "%s", "tree verify: drafter feature commit failed\n");
+                }
+                GGML_ASSERT(slot.spec_replay_prefix.empty());
+                slot.spec_replay_prefix.push_back(ids.back());
+                slot.spec_replay_prefix.insert(slot.spec_replay_prefix.end(), tree_ext.begin(), tree_ext.end() - 1);
+                slot.sampled = tree_ext.back();
+                ids.insert(ids.end(), tree_ext.begin(), tree_ext.end());
+                slot.stats.n_draft_accepted += (int32_t) tree_ext.size();
+                slot.spec_tree_won    += 1;
+                slot.spec_tree_tokens += tree_ext.size();
+                if (slot.task->params.sampling.n_probs > 0 && !slot.task->params.post_sampling_probs) {
+                    for (size_t j = 0; j < tree_ext.size(); ++j) {
+                        completion_token_output r;
+                        r.tok = tree_ext[j];
+                        populate_token_probs(slot, r, false, params_base.special, tp.rows[n_accepted + 1 + j]);
+                        pre_sample_probs.push_back(std::move(r));
+                    }
+                }
+            }
+            slot.spec_tree.clear();
 
             for (size_t i = 0; i < ids.size(); ++i) {
                 completion_token_output result;
@@ -8146,6 +9739,57 @@ private:
 
             SLT_DBG(slot, "accepted %d/%d draft tokens, new n_tokens = %d\n", (int) n_accepted, (int) n_draft, slot.prompt.n_tokens());
         });
+    }
+
+    // UZU-1T: build this round's extra paths from the drafter's per-depth candidates and give each a copy of the
+    // slot's sequence (the paths are decoded after the chain in the same batch, see handle_last_sampled_token)
+    void spec_tree_prepare(server_slot & slot) {
+        for (const auto & p : slot.spec_tree) {
+            llama_memory_seq_rm(llama_get_memory(ctx_tgt), p.seq, -1, -1); // a round that never reached its verify
+        }
+        slot.spec_tree.clear();
+        const auto & draft = slot.spec_draft;
+        if (draft.empty() || slot.spec_smpl_after_verify || slot.spec_is_replay || slot.prompt.tokens.has_mtmd ||
+                ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_RS || draft.size() > llama_n_rs_seq(ctx_tgt)) {
+            return; // the in-place rollback of the chain is what lets a path extend it
+        }
+        const common_spec_tree_marg * marg = common_speculative_get_tree_marg(spec.get(), slot.id);
+        if (!marg || marg->chain.size() < draft.size() || !std::equal(draft.begin(), draft.end(), marg->chain.begin())) {
+            return; // not a block draft with candidates (copy span, other drafter, failed walk)
+        }
+        const size_t n_rows = (draft.size() + 1 + slot.spec_replay_prefix.size()) * (size_t) (1 + spec_tree_n);
+        if (n_rows > (size_t) llama_n_ubatch(ctx_tgt) || n_rows > (size_t) llama_n_batch(ctx_tgt)) {
+            return;
+        }
+        const auto paths = common_spec_tree_build(*marg, draft.size(), spec_tree_n, common_spec_tree_branch());
+        auto * mem = llama_get_memory(ctx_tgt);
+        for (size_t k = 0; k < paths.size(); ++k) {
+            common_spec_tree_path p;
+            p.tokens = paths[k];
+            p.seq    = (llama_seq_id) (params_base.n_parallel + (int32_t) k);
+            llama_memory_seq_rm(mem, p.seq, -1, -1);
+            llama_memory_seq_cp(mem, slot.id, p.seq, -1, -1);
+            slot.spec_tree.push_back(std::move(p));
+        }
+        if (!slot.spec_tree.empty()) {
+            slot.spec_tree_rounds += 1;
+        }
+    }
+
+    // UZU-1T: the drafter takes the target features of the winning path's rows [r0, r0 + n) as the slot's committed
+    // rows (positions pos_row0 + r), in place of the chain's rows it got during the verify decode
+    bool spec_tree_commit_dft(const server_slot & slot, const common_spec_tree_path & p, size_t r0, size_t n) {
+        const int32_t beg = p.rows[r0];
+        const int32_t end = p.rows[r0 + n - 1];
+        GGML_ASSERT(end - beg + 1 == (int32_t) n);
+        common_batch b(ctx_tgt);
+        for (int32_t i = 0; i <= end; ++i) {
+            // rows before the path's are not this slot's: a sequence id past the drafter's skips them
+            const bool mine = i >= beg;
+            b.add(0, mine ? slot.spec_tree_pos0 + (llama_pos) (r0 + (size_t) (i - beg)) : 0,
+                  mine ? (llama_seq_id) slot.id : (llama_seq_id) (params_base.n_parallel + spec_tree_n), false);
+        }
+        return common_speculative_process(spec.get(), b);
     }
 
     // context size of a single slot, capped by --kv-unified-per-slot
@@ -8718,23 +10362,17 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
     bool stream = json_value(data, "stream", false);
 
     if (!stream) {
-        // non-stream, wait for the results
-        auto all_results = rd.wait_for_all(req.should_stop);
-        if (all_results.is_terminated) {
-            return res; // connection is closed
-        } else if (all_results.error) {
-            res->error(all_results.error->to_json());
-            return res;
-        } else {
+        // one JSON body from the final results (a single object, or the OAI multi-choice merge, or an array)
+        auto build_final = [res_type](std::vector<server_task_result_ptr> & results) -> json {
             json arr = json::array();
-            for (auto & res : all_results.results) {
-                GGML_ASSERT(dynamic_cast<server_task_result_cmpl_final*>(res.get()) != nullptr);
-                arr.push_back(res->to_json());
+            for (auto & r : results) {
+                GGML_ASSERT(dynamic_cast<server_task_result_cmpl_final*>(r.get()) != nullptr);
+                arr.push_back(r->to_json());
             }
             GGML_ASSERT(!arr.empty() && "empty results");
             if (arr.size() == 1) {
                 // if single request, return single object instead of array
-                res->ok(arr[0]);
+                return arr[0];
             } else if (res_type == TASK_RESPONSE_TYPE_OAI_CHAT || res_type == TASK_RESPONSE_TYPE_OAI_CMPL) {
                 // if multiple results in OAI format, we need to re-format them
                 json & usage   = arr[0]["usage"];
@@ -8742,7 +10380,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                 for (size_t i = 1; i < arr.size(); i++) {
                     choices.push_back(std::move(arr[i]["choices"][0]));
                 }
-
+    
                 // OAI counts generated tokens across all choices
                 int64_t n_completion_tokens = 0;
                 for (auto & item : arr) {
@@ -8750,13 +10388,126 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                 }
                 usage["completion_tokens"] = n_completion_tokens;
                 usage["total_tokens"]      = usage["prompt_tokens"].get<int64_t>() + n_completion_tokens;
-
-                res->ok(arr[0]);
+    
+                return arr[0];
             } else {
                 // multi-results, non-OAI compat
-                res->ok(arr);
+                return arr;
             }
+        };
+
+        // opt-in keep-alive for non-streaming requests (LLAMA_SERVER_JSON_KEEPALIVE=S, unset or 0 = off): a long
+        // prompt read (100K prefill, or a wait for a free slot) sends nothing until the reply is ready, and clients
+        // with a read timeout give up. When no reply is ready after S seconds, the 200 headers go out and a space
+        // (whitespace before a JSON value is valid JSON) is sent every S seconds until the body follows. An error
+        // after that point is sent as the JSON error body with status 200. A reply ready within S seconds is sent
+        // exactly as without the flag.
+        const int32_t keepalive_s = server_json_keepalive_s();
+        if (keepalive_s <= 0) {
+            // non-stream, wait for the results
+            auto all_results = rd.wait_for_all(req.should_stop);
+            if (all_results.is_terminated) {
+                return res; // connection is closed
+            } else if (all_results.error) {
+                res->error(all_results.error->to_json());
+                return res;
+            }
+            res->ok(build_final(all_results.results));
+            return res;
         }
+
+        auto collected = std::make_shared<std::vector<server_task_result_ptr>>(rd.id_tasks.size());
+        // 1 = all results in, 0 = should_stop, -1 = error (stored in *err)
+        auto collect = [collected](server_response_reader & r, const std::function<bool()> & should_stop,
+                                   server_task_result_ptr & err) -> int {
+            while (r.has_next()) {
+                auto one = r.next(should_stop);
+                if (one == nullptr) {
+                    return 0;
+                }
+                if (one->is_error()) {
+                    err = std::move(one);
+                    return -1;
+                }
+                const size_t idx = one->index;
+                GGML_ASSERT(idx < collected->size() && "index out of range");
+                GGML_ASSERT((*collected)[idx] == nullptr && "duplicate result received");
+                (*collected)[idx] = std::move(one);
+            }
+            return 1;
+        };
+
+        bool first_timeout = false;
+        const int64_t t_first = ggml_time_ms();
+        server_task_result_ptr first_err;
+        const int first_rc = collect(rd, [&req, &first_timeout, t_first, keepalive_s]() {
+            if (req.should_stop()) {
+                return true;
+            }
+            if (ggml_time_ms() - t_first > (int64_t) keepalive_s * 1000) {
+                first_timeout = true;
+                return true;
+            }
+            return false;
+        }, first_err);
+
+        if (!first_timeout) {
+            if (first_rc == 0) {
+                return res; // connection is closed
+            }
+            if (first_rc < 0) {
+                res->error(first_err->to_json());
+                return res;
+            }
+            res->ok(build_final(*collected));
+            return res;
+        }
+
+        SRV_DBG("%s", "no reply within the JSON keep-alive interval, sending the headers and keep-alive spaces\n");
+        res->status       = 200;
+        res->content_type = "application/json; charset=utf-8";
+        res->data         = " ";
+        res->set_next([res_this = res.get(), collected, collect, build_final, keepalive_s](std::string & output) -> bool {
+            try {
+                if (res_this->should_stop()) {
+                    return false;
+                }
+                if (!res_this->data.empty()) {
+                    output = std::move(res_this->data);
+                    res_this->data.clear();
+                    return true;
+                }
+                bool timeout = false;
+                const int64_t t_start = ggml_time_ms();
+                server_task_result_ptr err;
+                const int rc = collect(res_this->rd, [res_this, &timeout, t_start, keepalive_s]() {
+                    if (res_this->should_stop()) {
+                        return true;
+                    }
+                    if (ggml_time_ms() - t_start > (int64_t) keepalive_s * 1000) {
+                        timeout = true;
+                        return true;
+                    }
+                    return false;
+                }, err);
+                if (rc == 0) {
+                    if (timeout) {
+                        output = " ";
+                        return true;
+                    }
+                    return false; // connection is closed
+                }
+                if (rc < 0) {
+                    output = safe_json_to_str({{ "error", err->to_json() }});
+                    return false;
+                }
+                output = safe_json_to_str(build_final(*collected));
+                return false;
+            } catch (const std::exception & e) {
+                output = safe_json_to_str({{ "error", format_error_response(e.what(), ERROR_TYPE_SERVER) }});
+                return false;
+            }
+        });
     } else {
         // in streaming mode, the first error must be treated as non-stream response
         // this is to match the OAI API behavior

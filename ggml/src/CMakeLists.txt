@@ -189,9 +189,11 @@ add_library(ggml-base
             ../include/ggml-backend.h
             ../include/ggml-cpp.h
             ../include/ggml-opt.h
+            ../include/ggml-aif25v3.h
             ../include/gguf.h
             ggml.c
             ggml.cpp
+            ggml-aif25v3.c
             ggml-alloc.c
             ggml-backend.cpp
             ggml-backend-meta.cpp

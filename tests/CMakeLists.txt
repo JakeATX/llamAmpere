@@ -169,40 +169,37 @@ if (LLAMA_LLGUIDANCE)
     llama_build_and_test(test-grammar-llguidance.cpp  LABEL "main behavior"  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-llama-bpe.gguf)
 endif ()
 
-if (NOT WIN32 OR NOT BUILD_SHARED_LIBS) # links llama internals, which llama.dll does not export
-    llama_build(test-recurrent-state-rollback.cpp)
-    llama_build(test-gdn-replay-lanes.cpp) # [TAG_GDN_REPLAY_LANES] joint vs split replay; needs a GDN model (-m)
-endif()
+llama_build(test-recurrent-state-rollback.cpp)
+llama_build(test-gdn-replay-lanes.cpp) # [TAG_GDN_REPLAY_LANES] joint vs split replay; needs a GDN model (-m)
+llama_build(test-dspine-rollback.cpp)
 llama_build(test-fit-recurrent-noalloc.cpp)
 llama_build(test-output-buffer-reuse.cpp)
+llama_build(test-peer-experts.cpp LINK ggml) # GGML_PEER_EXPERTS transport; needs a CUDA device (same device twice is fine)
+llama_build(test-inkmiss-cpu.cpp LINK ggml) # [INKMISS] CPU MUL_MAT_ID hashes: run flags off vs GGML_CPU_NVFP4_GROUPED=1 GGML_CPU_AI4_SCHEDULE=1, must match
 
 llama_build_and_test(test-gdn-ingredient-replay.cpp LABEL "turbo")
 llama_build_and_test(test-kq-mask-pack.cpp)
+llama_build_and_test(test-kld-topk.cpp)
+target_include_directories(test-kld-topk PRIVATE ${PROJECT_SOURCE_DIR}/tools/perplexity)
 llama_build_and_test(test-gdn-prefix-lanes.cpp LABEL "turbo") # [TAG_GDN_REPLAY_LANES] per-lane prefix mask
 llama_build_and_test(test-sjkvarn-codec.cpp LABEL "turbo")
 target_include_directories(test-sjkvarn-codec PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
-# not built: calls the llama_model_saver(arch, gguf) constructor, which the upstream sync removed; needs a port
-# llama_build_and_test(test-sjkvarn-attn.cpp LABEL "turbo")
-# target_include_directories(test-sjkvarn-attn PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+llama_build_and_test(test-sjkvarn-attn.cpp LABEL "turbo")
+target_include_directories(test-sjkvarn-attn PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
 llama_build_and_test(test-sjkvarn-fused-rot.cpp LABEL "turbo")
-if (NOT WIN32 OR NOT BUILD_SHARED_LIBS) # links llama internals, which llama.dll does not export
-    llama_build_and_test(test-sjkvarn-state.cpp LABEL "turbo")
-    target_include_directories(test-sjkvarn-state PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
-endif()
-# not built: calls the llama_model_saver(arch, gguf) constructor, which the upstream sync removed; needs a port
-# llama_build_and_test(test-sjkvarn-split.cpp LABEL "turbo")
-# target_include_directories(test-sjkvarn-split PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+llama_build_and_test(test-sjkvarn-state.cpp LABEL "turbo")
+target_include_directories(test-sjkvarn-state PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+llama_build_and_test(test-sjkvarn-split.cpp LABEL "turbo")
+target_include_directories(test-sjkvarn-split PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
 llama_build_and_test(test-sjkvarn-fill.cpp LABEL "turbo")
 # LLAMA_LSA_RESIDENT=auto slot sizing (pure function, no model)
-if (NOT WIN32 OR NOT BUILD_SHARED_LIBS) # links llama internals, which llama.dll does not export
-    llama_build_and_test(test-lsa-resident-fit.cpp LABEL "turbo")
-endif()
+llama_build_and_test(test-lsa-resident-fit.cpp LABEL "turbo")
 # FLASH_ATTN_EXT src[9]: upstream kv_rows vs the LSA LSE output (accessors)
 llama_build_and_test(test-lsa-src9.cpp LABEL "turbo")
 # [D1] exact head rescore: select, sidecar checks, scope, row states, threaded == serial (pure, no model)
-if (NOT WIN32 OR NOT BUILD_SHARED_LIBS) # links llama internals, which llama.dll does not export
-    llama_build_and_test(test-d1-rescore.cpp LABEL "turbo")
-endif()
+llama_build_and_test(test-d1-rescore.cpp LABEL "turbo")
+llama_build_and_test(test-head2.cpp) # [HEAD2] CPU reference of the exact two-stage head (optional args: model.gguf rows)
+llama_build_and_test(test-moe-cache-policy.cpp) # [INKCACHEUX] expert-cache controls, heat file, miss split fit (pure, no model)
 # prompt-cache state round trip over every KV / drafter / recurrent-state type (needs an MTP model: -m)
 llama_build(test-prompt-cache-types.cpp)
 
@@ -229,6 +226,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     endif()
     llama_build_and_test(test-sampling.cpp  LABEL behavior)   # fork: uses common/sampling.h, so keep the llama-common default link
     llama_build_and_test(test-sampler-topk-exact.cpp)
+    llama_build_and_test(test-sampler-topk-law.cpp)    # [HOSTGAP08]
     llama_build_and_test(test-spec-beat.cpp)
     llama_build_and_test(test-reasoning-budget.cpp  LABEL behavior)
     llama_build_and_test(test-grammar-parser.cpp  LABEL behavior  LINK llama)
@@ -379,6 +377,16 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     set_tests_properties(test-gdn-replay-lanes-short PROPERTIES
         FIXTURES_REQUIRED generate-models
         ENVIRONMENT "LLAMA_GDN_REPLAY_SHORT=1"
+    )
+
+    # [DSPINE-V07] 16-row verify rounds rolled back to every depth, ring and gdn_replay layouts
+    llama_test(
+        test-dspine-rollback
+        LABEL main
+        ARGS -m "${MODEL_DIR}/qwen35-dense.gguf"
+    )
+    set_tests_properties(test-dspine-rollback PROPERTIES
+        FIXTURES_REQUIRED generate-models
     )
 
     # the -fit probe (no_alloc) must size the recurrent state without allocating it
@@ -596,12 +604,35 @@ if (GGML_CUDA)
     add_test(NAME test-aif25-mmq-narrow COMMAND $<TARGET_FILE:test-aif25-mmq>)
     set_tests_properties(test-aif25-mmq-narrow PROPERTIES
         ENVIRONMENT "GGML_CUDA_AIF25_MMQ_MIN=64" SKIP_RETURN_CODE 77 LABELS cuda)
+    # [OPT10] cp.async fractional AI+ matvec (GGML_CUDA_AIF_ASYNC=1): verify widths 9..32 on the async narrow tile and
+    # 33..63 on the async mmv tiling; with the narrow kernel off, 9..63 all take the async mmv tiling
+    add_test(NAME test-aif25-mmq-async COMMAND $<TARGET_FILE:test-aif25-mmq>)
+    set_tests_properties(test-aif25-mmq-async PROPERTIES
+        ENVIRONMENT "GGML_CUDA_AIF25_MMQ_MIN=64;GGML_CUDA_AIF_ASYNC=1" SKIP_RETURN_CODE 77 LABELS cuda)
+    add_test(NAME test-aif25-mmq-async-nb1 COMMAND $<TARGET_FILE:test-aif25-mmq>)
+    set_tests_properties(test-aif25-mmq-async-nb1 PROPERTIES
+        ENVIRONMENT "GGML_CUDA_AIF25_MMQ_MIN=64;GGML_CUDA_AIF_NARROW=0;GGML_CUDA_AIF_ASYNC=1" SKIP_RETURN_CODE 77 LABELS cuda)
+    # [K126-4] prompt widths on the cp.async-staged GEMM (GGML_CUDA_AIF_STAGED_GEMM=1), every CTA shape
+    foreach(v 0 1 2)
+        add_test(NAME test-aif25-mmq-staged-${v} COMMAND $<TARGET_FILE:test-aif25-mmq>)
+        set_tests_properties(test-aif25-mmq-staged-${v} PROPERTIES
+            ENVIRONMENT "GGML_CUDA_AIF_STAGED_GEMM=1;GGML_CUDA_AIF_STAGED_CFG=${v}" SKIP_RETURN_CODE 77 LABELS cuda)
+    endforeach()
+    # [KAIFUSE] shared AI+ prep (R1) and the AIF draft shortlist rows (R2), bit for bit (exits 77 without a CUDA device)
+    llama_build_and_test(test-kaifuse.cpp LABEL cuda)
+    set_tests_properties(test-kaifuse PROPERTIES SKIP_RETURN_CODE 77)
+    llama_build(test-kaifuse-logits.cpp) # [KAIFUSE] real-model logit hashes for the R1 identity check (needs a model)
 endif()
+# [OPT10] CPU reference of the cp.async fractional AI+ matvec addressing and int -> float conversion (no GPU needed)
+llama_build_and_test(test-aif-async-addr.cpp)
 llama_build_and_test(test-model-resolution.cpp  LABEL behavior)
 # the test serves its repos from an httplib server, and the library links it privately
 target_link_libraries(test-model-resolution PRIVATE cpp-httplib)
 llama_build_and_test(test-speculative-adaptive.cpp)
 llama_build_and_test(test-speculative-copy.cpp)
+llama_build_and_test(test-speculative-copy-ctl.cpp)
+# [DSPINE-V07] lattice walk, verify-length planner, p/q exactness at T=1 (pure CPU, no model)
+llama_build_and_test(test-spec-lattice.cpp)
 
 if (NOT LLAMA_SANITIZE_ADDRESS AND NOT GGML_SCHED_NO_REALLOC)
   # TODO: repair known memory leaks
@@ -615,20 +646,23 @@ endif()
 
 llama_build_and_test(test-backend-ops.cpp LINK ggml Threads::Threads)
 llama_build_and_test(test-fattn-prefill-policy.cpp)
-# not built: calls ggml_flash_attn_ext_set_prec, which the upstream sync removed; needs a port
-# llama_build_and_test(test-fa-skip-dead.cpp) # [ROUNDFIX] dead-tile skip bit-identity; skips without a GPU backend
+llama_build(test-i8qk-flagcache.cpp)
+llama_build_and_test(test-fa-skip-dead.cpp) # [ROUNDFIX] dead-tile skip bit-identity; skips without a GPU backend
 llama_build_and_test(test-topk-select-fast.cpp) # [ROUNDFIX] fast radix select bit-identity; skips without a GPU backend
 llama_build_and_test(test-lid-gather.cpp) # [ROUNDFIX] pooled-key gather read in place, bit-identity; skips without a GPU backend
 llama_build_and_test(test-mtp-vocab.cpp)
 llama_build_and_test(test-mtp-vocab-builtin.cpp ../src/llama-mtp-vocab-builtin.cpp)
-if (NOT WIN32 OR NOT BUILD_SHARED_LIBS) # links llama internals, which llama.dll does not export
-    llama_build_and_test(test-gdn-replay-split.cpp)
-    # [TAG_GDN_REPLAY_LANES] short static rounds: joined (SHORT=1) and split (SHORT=1 SHORT_JOIN=0)
-    llama_test(test-gdn-replay-split NAME test-gdn-replay-split-short)
-    set_tests_properties(test-gdn-replay-split-short PROPERTIES ENVIRONMENT "LLAMA_GDN_REPLAY_SHORT=1")
-    llama_test(test-gdn-replay-split NAME test-gdn-replay-split-short-nojoin)
-    set_tests_properties(test-gdn-replay-split-short-nojoin PROPERTIES ENVIRONMENT "LLAMA_GDN_REPLAY_SHORT=1;LLAMA_GDN_REPLAY_SHORT_JOIN=0")
+if (NOT WIN32)
+    # fork (NVMETIER): CPU-only NVMe expert tier test (O_DIRECT reads, eviction, bytes equal to the file)
+    llama_build_and_test(test-moe-nvme-tier.cpp ../src/llama-moe-nvme.cpp)
+    target_include_directories(test-moe-nvme-tier PRIVATE ${PROJECT_SOURCE_DIR}/src)
 endif()
+llama_build_and_test(test-gdn-replay-split.cpp)
+# [TAG_GDN_REPLAY_LANES] short static rounds: joined (SHORT=1) and split (SHORT=1 SHORT_JOIN=0)
+llama_test(test-gdn-replay-split NAME test-gdn-replay-split-short)
+set_tests_properties(test-gdn-replay-split-short PROPERTIES ENVIRONMENT "LLAMA_GDN_REPLAY_SHORT=1")
+llama_test(test-gdn-replay-split NAME test-gdn-replay-split-short-nojoin)
+set_tests_properties(test-gdn-replay-split-short-nojoin PROPERTIES ENVIRONMENT "LLAMA_GDN_REPLAY_SHORT=1;LLAMA_GDN_REPLAY_SHORT_JOIN=0")
 llama_build_and_test(test-add-rms-q8.cpp) # [#46] skips without a GPU backend
 llama_build_and_test(test-hc-norm-fuse.cpp) # [HCPN] skips without a GPU backend
 llama_build_and_test(test-exl3-ffn-bridge.cpp) # [#74] skips without a GPU backend
@@ -650,16 +684,18 @@ add_executable(test-rpb-knobs test-rpb-knobs.cpp)
 target_include_directories(test-rpb-knobs PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
 llama_test(test-rpb-knobs)
 
+add_executable(test-dspark-head test-dspark-head.cpp)
+target_include_directories(test-dspark-head PRIVATE ${PROJECT_SOURCE_DIR}/src)
+llama_test(test-dspark-head)
+
 llama_build_and_test(test-fattn-alloc-route.cpp) # [#64] skips without a GPU backend
-if (NOT WIN32) # uses fork and POSIX file calls
-    llama_build_and_test(test-fattn-bounded-prefill.cpp) # [#22/#29] forks one child per GGML_CUDA_PREFILL_KV_MIB arm; skips without a GPU backend
-endif()
+llama_build_and_test(test-fattn-bounded-prefill.cpp) # [#22/#29] forks one child per GGML_CUDA_PREFILL_KV_MIB arm; skips without a GPU backend
 llama_build_and_test(test-mtp-chain-sample.cpp) # [#69] CPU always, the GPU when present
 llama_build_and_test(test-gdn-ingr-compact.cpp) # [#63] CPU always, the GPU when present
 llama_build_and_test(test-draft-vocab-hot.cpp)
 llama_build_and_test(test-draft-vocab-compact.cpp)
 llama_build_and_test(test-nmse-masked-inf.cpp)
-if (NOT LLAMA_USE_SYSTEM_GGML AND NOT WIN32) # uses POSIX file calls
+if (NOT LLAMA_USE_SYSTEM_GGML)
     llama_build(test-moe-cache.cpp)
     if (GGML_CUDA)
         # The test compares the cache's budget grants against cudaMemGetInfo,
@@ -691,6 +727,11 @@ llama_build_and_test(test-decode-phase.cpp)     # one-shot decode tag gates the 
 llama_build_and_test(test-fit-extra.cpp)
 llama_build_and_test(test-moe-bank.cpp)
 llama_build_and_test(test-moe-ai-rows.cpp)   # fork AIPFIX D2: host AI+ slab kernel vs reference
+llama_build_and_test(test-ai4-avx2.cpp test-ai4-avx2-levels.cpp)   # opt-in GGML_CPU_AI4_AVX2=1 AI+ unit CPU path vs the reference path
+if (NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64|i[3-6]86")
+    # only this helper TU; the test calls it after a runtime AVX2 + FMA check
+    set_source_files_properties(test-ai4-avx2-levels.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
+endif()
 llama_build_and_test(test-moe-iq-signs.cpp)   # compile-time IQ sign bytes vs runtime ksigns_iq2xs
 llama_build_and_test(test-moe-cs-plan.cpp)   # fork AIPFIX: CPU-split planner greedy step + per-type probe cost table
 
@@ -700,7 +741,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
 endif()
 
 if (BUILD_SHARED_LIBS)
-    llama_build_and_test(test-llama-mmap.cpp ${PROJECT_SOURCE_DIR}/src/llama-impl.cpp ${PROJECT_SOURCE_DIR}/src/llama-mmap.cpp ${PROJECT_SOURCE_DIR}/src/llama-moe-arena.cpp LABEL behavior)
+    llama_build_and_test(test-llama-mmap.cpp ${PROJECT_SOURCE_DIR}/src/llama-impl.cpp ${PROJECT_SOURCE_DIR}/src/llama-mmap.cpp LABEL behavior)
     target_compile_definitions(test-llama-mmap PRIVATE LLAMA_BUILD)
 else()
     llama_build_and_test(test-llama-mmap.cpp LABEL behavior)
@@ -752,6 +793,11 @@ if (NOT GGML_BACKEND_DL AND GGML_CPU AND TARGET ggml-cuda AND CMAKE_SYSTEM_NAME 
     target_link_libraries(test-moe-iq-rows PRIVATE ggml-cuda ggml-cpu)
 endif()
 
+# fork ONEGRAPH (#101): doorbell handshake of ggml_moe_og_slots vs a host worker (not a ctest: needs a GPU)
+if (TARGET ggml-cuda)
+    llama_build(test-moe-onegraph.cpp)
+endif()
+
 # libmtmd
 llama_build_and_test(test-mtmd-c-api.c  LABEL behavior  LINK mtmd)
 
@@ -785,9 +831,7 @@ target_link_libraries(${TEST_TARGET} PRIVATE llama)
 
 # TurboQuant WHT round-trip test (links ggml turbo codec symbols via llama)
 llama_build_and_test(test-turbo-quant.c LABEL "turbo")
-if (NOT WIN32 OR NOT BUILD_SHARED_LIBS) # links llama internals, which llama.dll does not export
-    llama_build_and_test(test-drama3-rope.cpp)
-endif()
+llama_build_and_test(test-drama3-rope.cpp)
 
 if (NOT LLAMA_USE_SYSTEM_GGML)
     # Needs non-public ggml-impl.h
@@ -803,7 +847,7 @@ if (TARGET gguf-model-data)
     target_compile_definitions(test-export-graph-ops PRIVATE LLAMA_HF_FETCH)
 endif()
 
-if (NOT LLAMA_USE_SYSTEM_GGML AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS)) # links llama internals
+if (NOT LLAMA_USE_SYSTEM_GGML)
     add_executable(test-ple-cache test-ple-cache.cpp ../src/llama-ple-cache.cpp ../src/llama-moe-arena.cpp)
     target_link_libraries(test-ple-cache PRIVATE llama ggml ggml-cpu ggml-base)
     llama_test(test-ple-cache LABEL "main;cpu")
@@ -823,6 +867,11 @@ if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT LLAMA_USE_SYSTEM_GGML)
     llama_test(test-mmap-prefetch LABEL "main;cpu")
 endif()
 
+# fork (R4, NEXTPF): next-layer expert prefetch worker and bookkeeping, CPU only
+add_executable(test-moe-prefetch test-moe-prefetch.cpp ../src/llama-moe-prefetch.cpp)
+target_link_libraries(test-moe-prefetch PRIVATE ggml-base Threads::Threads)
+llama_test(test-moe-prefetch LABEL "main;cpu")
+
 if (UNIX AND NOT LLAMA_USE_SYSTEM_GGML)
     # safety: --load-mode dio reads through a plain bounce buffer and gives the same bytes as mmap
     add_executable(test-dio-bounce test-dio-bounce.cpp)
@@ -841,13 +890,43 @@ llama_build_and_test(test-gdn-conv-norm.cpp)
 set_tests_properties(test-gdn-conv-norm PROPERTIES SKIP_RETURN_CODE 77)
 llama_build_and_test(test-ait-format.cpp)
 llama_build_and_test(test-ai4-u2.cpp)
+llama_build_and_test(test-ai4-turbo-ids-route.cpp)   # [TURBO-IDS] direct-ids routing math vs the ids_helper contract (CPU only)
+llama_build_and_test(test-ai65nl-cpu.cpp)
 llama_build_and_test(test-gguf-deprecated-ai.cpp)
 
-if (GGML_CUDA)
+llama_build_and_test(test-i8qk-ext-cpu.cpp LABEL "cpu" LINK ggml-base)
+if (NOT LLAMA_USE_SYSTEM_GGML AND GGML_CPU)
+    add_executable(test-sjkvarn-verify-cpu test-sjkvarn-verify-cpu.cpp)
+    target_link_libraries(test-sjkvarn-verify-cpu PRIVATE ggml-cpu ggml-base)
+    target_include_directories(test-sjkvarn-verify-cpu PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+    llama_test(test-sjkvarn-verify-cpu LABEL "main;cpu")
+endif()
+
+if (GGML_CUDA AND NOT GGML_BACKEND_DL) # test-magic2-v2 links ggml-cuda directly (a MODULE under GGML_BACKEND_DL)
     enable_language(CUDA)
     add_executable(test-magic2-v2 test-magic2-v2.cu)
     target_link_libraries(test-magic2-v2 PRIVATE ggml-base ggml-cuda)
     set_target_properties(test-magic2-v2 PROPERTIES CUDA_STANDARD 17 CUDA_ARCHITECTURES 86)
     llama_test(test-magic2-v2 LABEL "cuda")
     set_tests_properties(test-magic2-v2 PROPERTIES SKIP_RETURN_CODE 77)
+
+    add_executable(bench-prefill-glue bench-prefill-glue.cu)
+    target_link_libraries(bench-prefill-glue PRIVATE ggml-base ggml-cuda)
+    target_include_directories(bench-prefill-glue PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda ${PROJECT_SOURCE_DIR}/ggml/src)
+    set_target_properties(bench-prefill-glue PROPERTIES CUDA_STANDARD 17 CUDA_ARCHITECTURES 86)
+    add_executable(bench-i8qk-unblock bench-i8qk-unblock.cu)
+    target_link_libraries(bench-i8qk-unblock PRIVATE ggml ggml-base ggml-cpu ggml-cuda)
+    target_include_directories(bench-i8qk-unblock PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
+    set_target_properties(bench-i8qk-unblock PROPERTIES CUDA_STANDARD 17 CUDA_ARCHITECTURES 86)
+
+    add_executable(bench-sjkvarn-verify bench-sjkvarn-verify.cu)
+    target_link_libraries(bench-sjkvarn-verify PRIVATE ggml ggml-base ggml-cuda ggml-cpu)
+    target_include_directories(bench-sjkvarn-verify PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/include)
+    set_target_properties(bench-sjkvarn-verify PROPERTIES CUDA_STANDARD 17 CUDA_ARCHITECTURES 86)
 endif()
+
+# Pure-CPU verification harness for prefill-glue numerics (zero CUDA runtime / GPU device usage)
+add_executable(test-prefill-glue-cpu test-prefill-glue-cpu.cpp)
+target_link_libraries(test-prefill-glue-cpu PRIVATE ggml-base)
+target_include_directories(test-prefill-glue-cpu PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda ${PROJECT_SOURCE_DIR}/ggml/src)
+llama_test(test-prefill-glue-cpu LABEL "main;cpu")

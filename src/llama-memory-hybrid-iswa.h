@@ -43,7 +43,8 @@ public:
     const layer_filter_cb & filter_recr = nullptr,
                      size_t kv_stream_stage_bytes = 0,
                      void * kv_stream_phase_arena = nullptr,
-                     size_t kv_stream_maximum_pool_bytes = 0);
+                     size_t kv_stream_maximum_pool_bytes = 0,
+      llama_sj_kvarn_config    sj_kvarn = llama_sj_kvarn_config());
 
     ~llama_memory_hybrid_iswa() = default;
 
@@ -57,6 +58,7 @@ public:
             bool embd_all) override;
 
     llama_memory_context_ptr init_full() override;
+    llama_memory_context_ptr init_full_single_seq() override;
 
     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
 
@@ -105,7 +107,7 @@ public:
     explicit llama_memory_hybrid_iswa_context(llama_memory_status status);
 
     // init full
-    explicit llama_memory_hybrid_iswa_context(llama_memory_hybrid_iswa * mem);
+    explicit llama_memory_hybrid_iswa_context(llama_memory_hybrid_iswa * mem, bool single_seq = false);
 
     // init update
     explicit llama_memory_hybrid_iswa_context(
@@ -118,7 +120,8 @@ public:
            llama_memory_hybrid_iswa * mem,
                     slot_info_vec_t   sinfos_base,
                     slot_info_vec_t   sinfos_swa,
-          std::vector<llama_ubatch>   ubatches);
+          std::vector<llama_ubatch>   ubatches,
+                    slot_info_vec_t   sinfos_swa_mid = {});
 
     ~llama_memory_hybrid_iswa_context() = default;
 
@@ -137,6 +140,18 @@ public:
 
     const llama_kv_cache_iswa_context * get_attn() const;
     const llama_memory_recurrent_context * get_recr() const;
+
+    // [INKB1] layer-major prompt (LLAMA_INK_B1, inkling2_loop): every ubatch is applied and saved up front
+    // (ink_b1_save right after its apply), then each one-visit graph seeks to its ubatch's view
+    bool   ink_b1_supported() const;
+    void   ink_b1_save();
+    bool   ink_b1_seek(size_t i);
+    // before the first apply: what an undo needs; ink_b1_undo() puts the memory back as before the call (only while
+    // none of its graphs has started: the KV and state data are untouched then)
+    bool   ink_b1_undo_mark();
+    void   ink_b1_undo();
+    size_t ink_b1_n_ubatch() const { return ubatches.size(); }
+    uint32_t ink_b1_ubatch_tokens(size_t i) const { return ubatches[i].n_tokens; }
 
 private:
     // the index of the next ubatch to process

@@ -68,6 +68,26 @@ LLAMA_API bool llama_mtp_pipe_step_ok(struct llama_context * draft);
 LLAMA_API void llama_ple_hint(struct llama_context * target, const llama_token * window, int32_t n_window);
 // steps run, steps queued ahead of their token, queued steps released unused; false if off or stopped by a timeout
 LLAMA_API bool llama_mtp_pipe_stats(struct llama_context * draft, uint64_t * n_steps, uint64_t * n_deferred, uint64_t * n_cancel);
+// [SPLITOVL] LLAMA_SPLIT_OVERLAP=1 (default off): overlapped verify windows under -sm layer on 2+ cards.
+// init returns false (and changes nothing) unless the flag is set, the model is layer split over 2+ devices, the
+// scheduler is pipeline parallel and no backend sampler is attached. split_overlap_decode decodes into output slot
+// 0 or 1 without waiting for the other slot's window; split_overlap_logits_ith waits for that slot's window only and
+// returns the logits of batch index i of that window. A slot's rows stay valid until the next decode into the same
+// slot. Rollback after a miss: llama_synchronize(), then llama_memory_seq_rm (the rollback ring must hold both
+// windows, i.e. n_rs_seq >= the two windows' rows minus one).
+LLAMA_API bool    llama_split_overlap_init(struct llama_context * ctx);
+LLAMA_API int32_t llama_split_overlap_decode(struct llama_context * ctx, struct llama_batch batch, int32_t slot);
+LLAMA_API bool    llama_split_overlap_wait(struct llama_context * ctx, int32_t slot);
+LLAMA_API float * llama_split_overlap_logits_ith(struct llama_context * ctx, int32_t slot, int32_t i);
+// verify windows inside one llama_decode (after a successful init): a single-sequence batch longer than n_rows runs
+// as ubatches of at most n_rows rows, pipelined over the cards, and llama_get_logits_ith(i) waits only for the
+// window holding row i (the last window's read synchronizes fully). 0 = off. false if split overlap is not on.
+LLAMA_API bool    llama_split_overlap_set_window(struct llama_context * ctx, int32_t n_rows);
+
+// [INKCACHEUX] a request finished on ctx: with LLAMA_MOE_CACHE_REQ_STATS=1 logs that request's MoE cache hits,
+// misses and uploads (WARN level); with LLAMA_MOE_CACHE_HEAT set, saves the expert heat profile (at most every
+// LLAMA_MOE_CACHE_HEAT_SAVE_S seconds). No-op without a MoE cache or with both unset.
+LLAMA_API void    llama_moe_cache_request_end(struct llama_context * ctx);
 
 //
 // llama architecture queries
@@ -283,6 +303,12 @@ LLAMA_API bool llama_sampler_backend_rows_ready(const struct llama_sampler * sam
 // The #217 trunk keep map is applied only when the tag is GENERATION.
 LLAMA_API void llama_set_next_decode_phase(struct llama_context * ctx, enum llama_decode_phase phase);
 
+// One-shot hint for the next llama_decode() on ctx: the prompt rows (all sequences) that later calls of the same
+// prompt will add after it. The context then plans its compute buffers once for the depth the prompt reaches,
+// instead of re-planning them on every ubatch while the KV grows (opt-in: LLAMA_PROMPT_PLAN=1). 0 = no hint.
+// Read on entry of the next llama_decode() and cleared when it returns.
+LLAMA_API void llama_set_next_prompt_rows(struct llama_context * ctx, int32_t n_rows_after);
+
 // PP-1 (LLAMA_PP_OVERLAP=1, off by default): like llama_set_decode_phase(GENERATION), but the expert
 // cache refill that follows a long prompt runs on a helper thread. It returns once every cache pool has
 // its final size, so the caller can run the MTP helper's catch-up while the expert copies stream in.
@@ -312,3 +338,10 @@ LLAMA_API uint32_t llama_model_n_tokens_delay(const struct llama_model * model);
 
 // each sequence is paired with an unconditional one at n_seq_max / 2 + seq_id, in a unified KV cache
 LLAMA_API bool llama_model_classifier_free_guidance(const struct llama_model * model);
+
+// fork: called before every ubatch of a decode except the first (ordinary path; not the layer-major B1 path).
+// Returning true stops the decode before that ubatch: its positions are removed from memory, earlier ubatches stay,
+// and llama_decode returns 2. nullptr clears it. Used by the server to stop a long prompt read of a cancelled request.
+LLAMA_API void llama_set_ubatch_abort_callback(struct llama_context * ctx, bool (*cb)(void * user), void * user);
+// true when the context's recurrent or hybrid memory uses GDN ingredient replay (--gdn-replay)
+LLAMA_API bool llama_gdn_replay_enabled(const struct llama_context * ctx);

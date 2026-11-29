@@ -2,6 +2,7 @@
 
 #include "ggml-backend.h"
 
+#include <functional>
 #include <map>
 #include <memory>
 #include <vector>
@@ -14,7 +15,8 @@ class llama_moe_cache {
 public:
     // backends are all the backends of the context, each GPU gets its own cache of the given size for the layers assigned to it
     // cpu_share is the share of the misses computed on the CPU instead of uploaded
-    llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share);
+    // ploan: a prompt streamer will lend this cache (fork PLOAN: with LLAMA_INK_PLOAN=1 the banks go in a VMM buffer)
+    llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, bool ploan = false);
     ~llama_moe_cache();
 
     // the device that caches layer il
@@ -40,9 +42,61 @@ public:
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
+    // fork (INKSTREAM): free the device banks for a prompt that streams its experts (returns the bytes freed); the slot
+    // maps and the LRU stay, and no graph may use the cache until resume(). resume() allocates the banks again and
+    // uploads the experts the slots held (same experts in the same slots). false: no VRAM, still suspended.
+    size_t suspend();
+    // fork (REFILLPIPE): one bank upload of resume(); an uploader that returns true has copied the whole list
+    struct copy_op {
+        ggml_tensor * dst;
+        size_t        offs;
+        const void  * src;
+        size_t        len;
+    };
+    using uploader = std::function<bool(const std::vector<copy_op> &)>;
+    bool   resume(const uploader & up = nullptr);
+    bool   suspended() const;
+    // fork (PLOAN, LLAMA_INK_PLOAN=1): like suspend(), but the first slots of each bank (about keep_bytes in all) stay
+    // mapped with their experts (VMM banks, one device; else a full suspend). Returns the bytes freed. resume() then
+    // maps the rest again and uploads only the slots that were dropped; suspend() frees the kept slots too.
+    size_t suspend_keep(size_t keep_bytes);
+    bool   partial() const;
+    // while partial: the slot map of host experts w (expert e is kept iff slots[e] < *n_keep) and its bank; else nullptr
+    const int32_t * kept_slots(const ggml_tensor * w, ggml_tensor ** bank, int32_t * n_keep) const;
+    size_t kept_bytes() const; // mapped bank bytes while partial, else 0
+    // with LLAMA_INK_PLOAN=1: the slots the last resume() uploaded, of the filled slots, their bytes, and the time it
+    // spent mapping the lent pages again (partial) or allocating the banks (full)
+    void   last_resume(int32_t * n_up, int32_t * n_filled, size_t * bytes, double * map_ms) const;
+    // fork (CACHELOAN): while suspended, rebuild the banks for `size` bytes (keeps the hottest experts; resume()
+    // uploads them). false: not possible here (several devices, CPU share, trace), nothing changed. size(): bank bytes.
+    bool   resize(size_t size);
+    size_t size() const;
+
+    // fork (SURGE-PROMPT): whether the scheduler offloads large ops on host weights (cparams.op_offload). Only read by the
+    // few-row CPU tier (LLAMA_MOE_CACHE_FEWROW_CPU): with it off, the CPU part of a prompt chunk stays on the CPU.
+    void   set_op_offload(bool on);
+
+    // fork (INKCACHEUX): see llama-moe-cache-policy.h. window_end(): a decode step was submitted (GS8,
+    // LLAMA_MOE_CACHE_BOUNDARY=1; boundary() says whether it is on). request_end(): a request finished
+    // (LLAMA_MOE_CACHE_REQ_STATS line, LLAMA_MOE_CACHE_HEAT periodic save). Both are no-ops with the flags unset.
+    void   window_end();
+    bool   boundary() const;
+    void   request_end();
+    // fork (ONEGRAPH, LLAMA_MOE_ONEGRAPH=1, llama-moe-onegraph.h): the GPU-side lookup of layer il for a decode ubatch
+    // (<= 8 rows), nullptr when it is off or does not apply; og_prepare() runs before every graph of the context.
+    ggml_tensor * og_slots(ggml_context * ctx, ggml_tensor * ids, int32_t il, int64_t n_tokens, int64_t n_expert_used) const;
+    void          og_prepare();
+
+    // fork (SPLITCAL): boot timings of the CPU expert path and an upload for LLAMA_MOE_CACHE_SPLIT_CAL and
+    // LLAMA_MOE_CACHE_FEWROW_CPU=auto (see llama-moe-cache-policy.h); a no-op with both unset
+    void   calibrate(int32_t n_threads, int32_t n_threads_batch);
+
 private:
     struct impl;
     std::unique_ptr<impl> pimpl;
 };
 
 using llama_moe_cache_ptr = std::unique_ptr<llama_moe_cache>;
+
+// fork (INKSMALL2): host expert bytes the MoE cache could hold (looped layers once); 0 = nothing to cache
+size_t llama_moe_cache_host_expert_bytes(const llama_model & model);

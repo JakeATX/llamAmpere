@@ -59,6 +59,8 @@ add_library(${TARGET}
     ${LLAMA_CHAT_PARSERS_SOURCES}
     arg.cpp
     arg.h
+    arch-defaults.cpp
+    arch-defaults.h
     base64.hpp
     chat-auto-parser-generator.cpp
     chat-auto-parser-helpers.cpp
@@ -111,6 +113,8 @@ add_library(${TARGET}
     sampling.h
     spec-defaults.cpp
     spec-defaults.h
+    spec-tree.cpp
+    spec-tree.h
     speculative.cpp
     speculative.h
     subproc.cpp

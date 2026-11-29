@@ -111,6 +111,25 @@ static __device__ __forceinline__ void fattn_sj_kvarn_trellis_cb_stage() {
     __syncthreads();
 }
 
+// [RTBT4] GGML_SJKVARN_TRELLIS4_SMEM=1 (opt-in, with GGML_SJKVARN_TRELLIS_TOKENS=1): the 4/4 token-axis trellis4 build
+// (template bits_k = 4 | 32) copies the two 1024-entry trellis4 tables (4 KB) into shared memory once per CTA and the
+// tile loader reads them through kv.cb4 (a generic pointer to that copy) instead of the lane-divergent global table.
+// Only the bits_k | 32 kernel references this array, so no other build gains static shared memory. Values are the same
+// table entries: output identical to the global-table build.
+static __shared__ uint16_t fattn_sj_kvarn_cb4_smem[2*FATTN_SJKVARN_TR4_NWIN];
+
+// Block-wide: every thread of the CTA must call it (it ends in __syncthreads()).
+static __device__ __forceinline__ const uint16_t * fattn_sj_kvarn_trellis_cb4_stage() {
+    const int tid  = threadIdx.y*blockDim.x + threadIdx.x;
+    const int nthr = blockDim.x*blockDim.y;
+    for (int i = tid; i < FATTN_SJKVARN_TR4_NWIN; i += nthr) {
+        fattn_sj_kvarn_cb4_smem[i]                          = fattn_sj_kvarn_cb4_k[i];
+        fattn_sj_kvarn_cb4_smem[FATTN_SJKVARN_TR4_NWIN + i] = fattn_sj_kvarn_cb4_v[i];
+    }
+    __syncthreads();
+    return fattn_sj_kvarn_cb4_smem;
+}
+
 // Staged codebook entry for a 2/3-bit trellis window (fattn_sj_kvarn_trellis_cb_stage must have run in this CTA).
 template<bool is_V>
 static __device__ __forceinline__ uint16_t fattn_sj_kvarn_trellis_cb_at(const uint32_t win) {
@@ -121,7 +140,8 @@ static __device__ __forceinline__ uint16_t fattn_sj_kvarn_trellis_cb_at(const ui
 // decoded through the BITS-bit trellis codebook, packed as q[l] = (value l, value l+4) like fattn_sj_kvarn_lowbits_decode_word.
 // BITS 2/3 read the shared codebook copy: only call from a kernel that ran fattn_sj_kvarn_trellis_cb_stage first.
 template<int BITS, bool is_V>
-static __device__ __forceinline__ void fattn_sj_kvarn_trellis_lb_word(const uint8_t * __restrict__ payload, const int word, half2 * const __restrict__ q /* [4] */) {
+static __device__ __forceinline__ void fattn_sj_kvarn_trellis_lb_word(const uint8_t * __restrict__ payload, const int word, half2 * const __restrict__ q /* [4] */,
+        const uint16_t * cb4 = nullptr /* [RTBT4] staged trellis4 tables (K then V), nullptr = global */) {
     static_assert(BITS >= 2 && BITS <= 4, "low-bit trellis decode (4 = token-axis trellis4)");
     const int lane  = word & 31;
     const int tile  = (word >> 5) & 15;
@@ -137,7 +157,8 @@ static __device__ __forceinline__ void fattn_sj_kvarn_trellis_lb_word(const uint
         const int channel = tile*16  + (is_V ? row : col);
         const uint32_t win = ggml_sj_kvarn::trellis_lb_window_any<BITS>(payload, token, channel, 256, 128, tok);
         if constexpr (BITS == 4) {
-            vals[nib] = __ushort_as_half((is_V ? fattn_sj_kvarn_cb4_v : fattn_sj_kvarn_cb4_k)[win]); // trellis4 table is not staged
+            vals[nib] = __ushort_as_half(cb4 ? cb4[(is_V ? FATTN_SJKVARN_TR4_NWIN : 0) + win]
+                                             : (is_V ? fattn_sj_kvarn_cb4_v : fattn_sj_kvarn_cb4_k)[win]); // global unless [RTBT4]
         } else {
             vals[nib] = __ushort_as_half(fattn_sj_kvarn_trellis_cb_at<is_V>(win));
         }
@@ -295,6 +316,8 @@ struct fattn_sj_kvarn_lowbits_ctx {
     // GGML_SJKVARN_LIVE_TILES (opt-in, nullptr otherwise): [0] = count, then the physical KV tile ids that some query
     // row can see, ascending; the tile kernel's kb0 then counts list entries (flash_attn_ext_f16_iter maps it)
     const int * live_tiles = nullptr;
+    // [RTBT4] staged trellis4 codebooks (bits_k | 32 build only), nullptr = the global tables
+    const uint16_t * cb4 = nullptr;
 };
 
 // fork: descriptor entry 15 (zero in every writer, below GGML_SJKVARN_DESC_N_ENTRIES) carries per-call flags without a
@@ -339,6 +362,7 @@ static __device__ __forceinline__ fattn_sj_kvarn_lowbits_ctx fattn_sj_kvarn_lowb
     const int G         = desc[GGML_SJKVARN_DESC_G];
     const int rec_bytes = desc[GGML_SJKVARN_DESC_RECBYTES];
     c.trellis       = (bits_k & 24) != 0; // compile-time in every caller: bits_k | 8 word-load, | 16 byte-load trellis build
+    // (bits_k | 32 = [RTBT4] trellis4 with staged tables: not a 2/3-bit trellis build, the kernel sets c.cb4)
     c.trellis_words = (bits_k & 8) != 0;
     c.bits_k = bits_k & 7;
     c.bits_v = bits_v;
@@ -1878,7 +1902,7 @@ static __global__ void flash_attn_stream_k_fixup_general(
     }
 }
 
-template<int D, bool rot = false> // D == head size
+template<int D, bool rot = false, bool bounded = false> // D == head size; bounded: [FA-BMERGE], see fattn-common.cuh
 __launch_bounds__(D, 1)
 static __global__ void flash_attn_combine_results(
         const float  * __restrict__ VKQ_parts,
@@ -1919,10 +1943,21 @@ static __global__ void flash_attn_combine_results(
     for (int l = 1; l < parallel_blocks; ++l) {
         kqmax = max(kqmax, meta[l].x);
     }
+    if constexpr (bounded) { // [FA-BMERGE] the max over the blocks that saw a key (an empty block's max is a sentinel)
+        kqmax = -INFINITY;
+        for (int l = 0; l < parallel_blocks; ++l) {
+            kqmax = meta[l].y == 0.0f ? kqmax : max(kqmax, meta[l].x);
+        }
+    }
 
     float VKQ_numerator   = 0.0f;
     float VKQ_denominator = 0.0f;
     for (int l = 0; l < parallel_blocks; ++l) {
+        if constexpr (bounded) {
+            if (meta[l].y == 0.0f) {
+                continue; // [FA-BMERGE] empty block: adds exactly 0, its parts are not read
+            }
+        }
         const float KQ_max_scale = expf(meta[l].x - kqmax);
 
         VKQ_numerator   += KQ_max_scale * VKQ_parts[l*D + tid];
@@ -1931,6 +1966,13 @@ static __global__ void flash_attn_combine_results(
 
     if (lse != nullptr && tid == 0) { // rotation-invariant (orthonormal), as the uniform fixup
         lse[j_dst_unrolled] = VKQ_denominator > 0.0f ? kqmax + logf(VKQ_denominator) : -INFINITY;
+    }
+
+    if constexpr (bounded) {
+        if (!(VKQ_denominator > 0.0f)) {
+            VKQ_numerator   = 0.0f; // [FA-BMERGE] no visible key: output 0 (after the LSE, which stays -inf)
+            VKQ_denominator = 1.0f;
+        }
     }
 
     if constexpr (rot) {
@@ -1946,6 +1988,15 @@ static __global__ void flash_attn_combine_results(
 // KV_max slot; set around the launch by the opt-in tile walk (GGML_SJKVARN_LIVE_TILES=1, fattn-sjkvarn-lowbits.cu).
 // The kernel splits the live tiles evenly, so the launch must give every output tile the same number of blocks.
 inline thread_local const int * ggml_cuda_fattn_sj_live_tiles = nullptr;
+
+#ifndef GGML_CUDA_FA_BMERGE_HELPER
+#define GGML_CUDA_FA_BMERGE_HELPER
+// [FA-BMERGE] GGML_CUDA_FA_BOUNDED_MERGE=1 (default off): the parallel-block combine takes its bounded build
+static inline bool ggml_cuda_fa_bounded_merge() {
+    static const bool on = [] { const char * e = getenv("GGML_CUDA_FA_BOUNDED_MERGE"); return e && atoi(e) != 0; }();
+    return on;
+}
+#endif
 
 template <int DV, int ncols1, int ncols2>
 void launch_fattn(
@@ -2383,10 +2434,11 @@ void launch_fattn(
         const dim3 blocks_num_combine(Q->ne[1], Q->ne[2], Q->ne[3]);
         const size_t nbytes_shared_combine = parallel_blocks*sizeof(float2);
 
-        auto combine = flash_attn_combine_results<DV>;
+        const bool bmerge = ggml_cuda_fa_bounded_merge();
+        auto combine = bmerge ? flash_attn_combine_results<DV, false, true> : flash_attn_combine_results<DV>;
         if constexpr (DV == 256) {
             if (rot) {
-                combine = flash_attn_combine_results<DV, true>;
+                combine = bmerge ? flash_attn_combine_results<DV, true, true> : flash_attn_combine_results<DV, true>;
             }
         }
         combine

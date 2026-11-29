@@ -17,6 +17,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -628,6 +629,35 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         }
     }
 
+    // [T5-IDLE] H1: account for target's layer_inp_dev buffer (n_extract * n_embd_tgt * n_batch_tgt * 4 B, ~144 MiB at -b 4096)
+    // when fitting a DFlash/DSpark drafter alongside its target model so 8/10/12 GB cards budget it before --fit finishes.
+    // Stored in mb.compute (not mb.context) because it scales with n_batch, not n_ctx (see common_fit_extra_memory_at).
+    if (ctx_parent != nullptr && nd > 0) {
+        const char * dev_inject_e = std::getenv("LLAMA_DSPARK_DEV_INJECT");
+        const bool   dev_inject   = dev_inject_e == nullptr || std::atoi(dev_inject_e) != 0;
+        const uint32_t n_extract  = llama_model_target_layer_ids_n(model.get());
+        if (dev_inject && n_extract > 0) {
+            const llama_model * model_parent = llama_get_model(ctx_parent);
+            const size_t layer_inp_bytes =
+                (size_t) n_extract * (size_t) llama_model_n_embd(model_parent) * (size_t) llama_n_batch(ctx_parent) * sizeof(float);
+            // Output device of the parent (where layer_inp_dev is allocated); fall back to draft's primary GPU device 0.
+            size_t target_idx = 0;
+            const uint32_t n_parent_devs = (uint32_t) llama_model_n_devices(model_parent);
+            if (n_parent_devs > 0) {
+                ggml_backend_dev_t parent_last = llama_model_get_device(model_parent, n_parent_devs - 1);
+                for (size_t i = 0; i < nd; ++i) {
+                    if (llama_model_get_device(model.get(), i) == parent_last) {
+                        target_idx = i;
+                        break;
+                    }
+                }
+            }
+            if (ggml_backend_dev_type(llama_model_get_device(model.get(), target_idx)) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                ret[target_idx].mb.compute += layer_inp_bytes;
+            }
+        }
+    }
+
     {
         ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
         if (cpu_dev == nullptr) {
@@ -645,6 +675,10 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         size_t free;
         size_t total;
         ggml_backend_dev_memory(dev, &free, &total);
+        if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_META) {
+            // tensor split: the meta buffers report their largest per-device slice, so compare against the smallest card
+            ggml_backend_meta_device_get_memory_min(dev, &free, &total);
+        }
 
         // Some non-GPU accelerator backends, such as BLAS, report 0/0 and rely on
         // the host-memory fallback. For GPU-like backends, keep 0/0 so --fit does
@@ -867,8 +901,18 @@ static void common_params_fit_impl(
         float * tensor_split, struct llama_model_tensor_buft_override * tensor_buft_overrides,
         common_moe_cache_params * moe_cache, const size_t * margins_s, uint32_t n_ctx_min,
         const common_fit_extra_model * extra, enum ggml_log_level log_level, bool * margins_verified, uint32_t n_ctx_preset_max,
-        bool preset_total_margin, size_t * verified_free_min) {
-    if (mparams->split_mode == LLAMA_SPLIT_MODE_TENSOR) {
+        bool preset_total_margin, size_t * verified_free_min, size_t * extra_device_bytes) {
+    // tensor split: every device holds a slice of every layer, so the only free variable is the context. The model is one
+    // meta device whose buffers report their largest per-device slice and whose memory is that of the smallest card
+    // (common_get_device_memory_data_impl), so the single-device context fit applies. LLAMA_FIT_SM_TENSOR=0: old refusal.
+    const bool sm_tensor = mparams->split_mode == LLAMA_SPLIT_MODE_TENSOR;
+    // under tensor split every model load (the measurement loads, the drafter) makes its own meta device: match those by
+    // type, the physical cards behind them are the same --device list
+    auto same_dev = [&](ggml_backend_dev_t a, ggml_backend_dev_t b) {
+        return a == b || (sm_tensor && ggml_backend_dev_type(a) == GGML_BACKEND_DEVICE_TYPE_META &&
+                          ggml_backend_dev_type(b) == GGML_BACKEND_DEVICE_TYPE_META);
+    };
+    if (sm_tensor && common_get_env("LLAMA_FIT_SM_TENSOR") == "0") {
         throw common_params_fit_exception("llama_params_fit is not implemented for SPLIT_MODE_TENSOR, abort");
     }
     constexpr int64_t MiB = 1024*1024;
@@ -898,6 +942,25 @@ static void common_params_fit_impl(
     std::vector<size_t> preset_lines;
     std::vector<size_t> preset_targets;
 
+    // fork (DFIT): report what the extra model (a separate drafter) takes on the GPUs at the fitted context, so the
+    // MoE cache auto-size (sized after the fit, before the drafter loads) can leave exactly that much free
+    struct extra_report_t {
+        std::function<void()> fn;
+        ~extra_report_t() { fn(); }
+    } extra_report { [&] {
+        if (!extra_device_bytes || !extra || extra->shares_compute || !extra_complete || dmds_extra.empty()) {
+            return;
+        }
+        size_t sum = 0;
+        for (size_t id = 0; id < devs.size() && id < dmds_extra.size(); id++) {
+            const llama_memory_breakdown_data & mb = dmds_extra[id].mb;
+            const common_fit_extra_memory mem = common_fit_extra_memory_at(
+                {mb.model, mb.context, mb.compute}, n_ctx_extra, cparams->n_ctx, 0, false);
+            sum += mem.model + mem.context + mem.compute;
+        }
+        *extra_device_bytes = sum;
+    } };
+
     // the extra model competes for the same memory as the main model, add it to every measurement
     // its memory is measured again whenever the context it follows changes: both its KV cache and its compute graph
     // depend on the context (flash-attention workspace grows with n_kv), so it is measured at the probed context itself
@@ -912,7 +975,8 @@ static void common_params_fit_impl(
             return;
         }
 
-        const bool shares_compute = extra->shares_compute && devs.size() == 1;
+        // tensor split never shares the compute buffers between the target and the draft context (llama-context.cpp)
+        const bool shares_compute = extra->shares_compute && devs.size() == 1 && !sm_tensor;
 
         const uint32_t n_ctx_measure = cparams->n_ctx;
 
@@ -943,8 +1007,23 @@ static void common_params_fit_impl(
                         measured[i].mb.compute = data[i].compute;
                     }
                 } else {
-                    measured = common_get_device_memory_data_impl(
-                        extra->paths_model, extra->mparams, extra->cparams, devs_extra, ngl_extra, nsk_extra, nct_extra, nex_extra, log_level);
+                    try {
+                        measured = common_get_device_memory_data_impl(
+                            extra->paths_model, extra->mparams, extra->cparams, devs_extra, ngl_extra, nsk_extra, nct_extra, nex_extra, log_level);
+                    } catch (const std::runtime_error &) {
+                        // fork: a drafter that borrows the target's embedding/head (DFlash/DSpark without tok_embd)
+                        // needs a parent context to be created; measure it next to a no_alloc parent instead
+                        devs_extra.clear();
+                        const auto data = common_get_device_memory_data_with_parent(
+                            extra->paths_model, extra->mparams, extra->cparams, paths_model, mparams, cparams,
+                            devs_extra, ngl_extra, nsk_extra, nct_extra, nex_extra, log_level);
+                        measured.resize(data.size());
+                        for (size_t i = 0; i < data.size(); ++i) {
+                            measured[i].mb.model   = data[i].model;
+                            measured[i].mb.context = data[i].context;
+                            measured[i].mb.compute = data[i].compute;
+                        }
+                    }
                 }
             } catch (const std::runtime_error & e) {
                 // the extra model is optional, fit the main model alone rather than giving up
@@ -960,7 +1039,7 @@ static void common_params_fit_impl(
             for (size_t je = 0; je < devs_extra.size(); je++) {
                 bool found = false;
                 for (size_t id = 0; id < devs.size(); id++) {
-                    if (devs_extra[je] == devs[id]) {
+                    if (same_dev(devs_extra[je], devs[id])) {
                         found = true;
                         dmds_extra[id].mb.model   += measured[je].mb.model;
                         dmds_extra[id].mb.context += measured[je].mb.context;
@@ -1006,7 +1085,11 @@ static void common_params_fit_impl(
             const auto expected_devs = devs;
             dmds_t final_memory = common_get_device_memory_data_impl(
                 paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level, &final_tensors);
-            if (devs.empty() || devs != expected_devs || final_memory.size() != devs.size() + 1) {
+            bool devs_same = devs.size() == expected_devs.size();
+            for (size_t id = 0; devs_same && id < devs.size(); id++) {
+                devs_same = same_dev(devs[id], expected_devs[id]);
+            }
+            if (devs.empty() || !devs_same || final_memory.size() != devs.size() + 1) {
                 return;
             }
             // Probe the drafter again against the final target placement, even at the same context size.
@@ -1055,10 +1138,16 @@ static void common_params_fit_impl(
             preset_free.push_back(memory.free);
             preset_lines.push_back(size_t(memory.total) - std::min(size_t(memory.total), margin));
             preset_targets.push_back(common_fit_preset_target(memory.total, memory.free, margin));
+            const bool margin_used_up = preset_targets.back() == 0 && margin > 0;
+            // fork (INKSMALL2): a preset whose expert cache is sized from what the fit leaves free (*ink) keeps at
+            // least this much above weights + KV + compute, so a busy desktop lowers ctx before it starves the cache
+            if (const char * mf = std::getenv("LLAMA_FIT_PRESET_MIN_FREE_MIB")) {
+                preset_targets.back() = std::max(preset_targets.back(), size_t(std::max(0, atoi(mf))) * MiB);
+            }
             LOG_INF("preset line %zu MiB = total %zu - margin %zu on %s; free target %zu MiB\n",
                 preset_lines.back()/MiB, size_t(memory.total)/MiB, margin/MiB,
                 ggml_backend_dev_name(devs[id]), preset_targets.back()/MiB);
-            if (preset_targets.back() == 0 && margin > 0) {
+            if (margin_used_up) {
                 LOG_WRN("%s: other programs already use %zu MiB of %s, at or over the preset margin of %zu MiB: "
                     "the fit keeps no spare memory and the server may run out of memory while writing; "
                     "close them or pass a smaller --ctx-size\n", __func__,
@@ -1285,8 +1374,9 @@ static void common_params_fit_impl(
                                 {int64_t(dmds_min_ctx[id].mb.total()), margins[id]});
                             if (overage > 0) {
                                 throw common_params_fit_exception("preset line " + std::to_string(preset_lines[id]/MiB) +
-                                    " MiB exceeded by " + std::to_string((overage + MiB - 1)/MiB) +
-                                    " MiB even at minimum context; lower -ub or change model/placement");
+                                    " MiB (or the LLAMA_FIT_PRESET_MIN_FREE_MIB expert-cache floor) exceeded by " +
+                                    std::to_string((overage + MiB - 1)/MiB) +
+                                    " MiB even at minimum context; close other GPU programs, lower -ub or change model/placement");
                             }
                         }
                     }
@@ -1362,6 +1452,10 @@ static void common_params_fit_impl(
     }
     if (nd == 0) {
         throw common_params_fit_exception("was unable to fit model into system memory by reducing context, abort");
+    }
+    if (sm_tensor) {
+        throw common_params_fit_exception("tensor split: the model does not fit on every device at the minimum context; "
+            "layer placement is not changed with SPLIT_MODE_TENSOR, abort");
     }
 
     if (mparams->n_gpu_layers != default_mparams.n_gpu_layers) {
@@ -2124,17 +2218,20 @@ enum common_params_fit_status common_fit_params(
         uint32_t n_ctx_min,
         const common_fit_extra_model * extra,
         ggml_log_level log_level, bool * margins_verified, uint32_t n_ctx_preset_max, bool preset_total_margin,
-        size_t * verified_free_min) {
+        size_t * verified_free_min, size_t * extra_device_bytes) {
     const int64_t t0_us = llama_time_us();
     if (margins_verified) {
         *margins_verified = false;
+    }
+    if (extra_device_bytes) {
+        *extra_device_bytes = 0;
     }
     if (verified_free_min) {
         *verified_free_min = 0;
     }
     common_params_fit_status status = COMMON_PARAMS_FIT_STATUS_SUCCESS;
     try {
-        common_params_fit_impl(paths_model, mparams, cparams, tensor_split, tensor_buft_overrides, moe_cache, margins, n_ctx_min, extra, log_level, margins_verified, n_ctx_preset_max, preset_total_margin, verified_free_min);
+        common_params_fit_impl(paths_model, mparams, cparams, tensor_split, tensor_buft_overrides, moe_cache, margins, n_ctx_min, extra, log_level, margins_verified, n_ctx_preset_max, preset_total_margin, verified_free_min, extra_device_bytes);
         LOG_TRC("%s: successfully fit params to free device memory\n", __func__);
     } catch (const common_params_fit_no_room & e) {
         LOG_ERR("%s: no placement fits in device memory: %s\n", __func__, e.what());
@@ -2145,6 +2242,9 @@ enum common_params_fit_status common_fit_params(
     } catch (const std::runtime_error & e) {
         LOG_ERR("%s: encountered an error while trying to fit params to free device memory: %s\n", __func__, e.what());
         status = COMMON_PARAMS_FIT_STATUS_ERROR;
+    }
+    if (extra_device_bytes && status != COMMON_PARAMS_FIT_STATUS_SUCCESS) {
+        *extra_device_bytes = 0;
     }
     const int64_t t1_us = llama_time_us();
     LOG_TRC("%s: fitting params to free memory took %.2f seconds\n", __func__, (t1_us - t0_us) * 1e-6);

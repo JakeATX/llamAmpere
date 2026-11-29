@@ -2,6 +2,7 @@
 
 #include "llama-arch.h"
 #include "llama-batch.h"
+#include "llama-inklsa.h"
 #include "llama-hparams.h"
 #include "llama-adapter.h"
 
@@ -44,6 +45,8 @@ struct llama_hadamard;
 struct llama_lsa_idx_slot;
 
 class llama_moe_cache;
+class llama_ink_stream;
+class llama_peer_experts;
 class llama_ple_prefetch;
 
 struct llama_memory_context_i;
@@ -391,9 +394,17 @@ public:
     ggml_tensor * s_copy_pair_main = nullptr; // I32 [n_seqs] view
     ggml_tensor * replay_w         = nullptr; // F32 [n_rs_seq], or [n_rs_seq, n_seqs] per lane ([TAG_GDN_REPLAY_LANES])
 
+    // [CONVGATHER] one-graph conv history gather (LLAMA_INKLING2_CONV_GATHER=1): s_copy once per layer plane of the
+    // memory's r_all, and the gathered rows {n_embd_r, n_rs, n_layer} built by the first layer that asks (build_rs_all).
+    // Only when no state is zeroed, moved or copied as an extra (n_rs == n_seqs, rs_z < 0, n_older == 0): those keep
+    // the per-layer build_rs. nullptr otherwise.
+    ggml_tensor * s_copy_all = nullptr; // I32 [n_rs, n_layer]
+    ggml_tensor * r_rows_all = nullptr;
+
     // fill every rs input (s_copy and the shift or ring tensors) from the memory context; exactly
     // once per ubatch -- both fills consume the pending rollback
     void fill_s_copy(const llama_memory_recurrent_context * m);
+    void fill_s_copy_all(const int32_t * data); // [CONVGATHER] s_copy once per layer plane
 
     // [TAG_GDN_REPLAY_LANES] 2-D replay_w: w, s_copy_conv and s_copy_pair per lane, from the filled s_copy data
     void fill_replay_lanes(const llama_memory_recurrent_context * m, const int32_t * data, int64_t n_rs);
@@ -710,24 +721,37 @@ public:
 
     bool can_reuse(const llm_graph_params & params) override;
 
-    ggml_tensor * get_k_idxs()     const { return self_k_idxs; }
-    ggml_tensor * get_v_idxs()     const { return self_v_idxs; }
-    ggml_tensor * get_k_idxs_swa() const { return self_k_idxs_swa; }
-    ggml_tensor * get_v_idxs_swa() const { return self_v_idxs_swa; }
+    ggml_tensor * get_k_idxs()         const { return self_k_idxs; }
+    ggml_tensor * get_v_idxs()         const { return self_v_idxs; }
+    ggml_tensor * get_k_idxs_swa()     const { return self_k_idxs_swa; }
+    ggml_tensor * get_v_idxs_swa()     const { return self_v_idxs_swa; }
+    ggml_tensor * get_k_idxs_swa_mid() const { return self_k_idxs_swa_mid; }
+    ggml_tensor * get_v_idxs_swa_mid() const { return self_v_idxs_swa_mid; }
 
-    ggml_tensor * self_k_idxs     = nullptr; // I64 [n_batch]
-    ggml_tensor * self_v_idxs     = nullptr; // I64 [n_batch] or [n_batch*n_embd_v_gqa]
-    ggml_tensor * self_k_idxs_swa = nullptr; // I64 [n_batch]
-    ggml_tensor * self_v_idxs_swa = nullptr; // I64 [n_batch] or [n_batch*n_embd_v_gqa]
+    ggml_tensor * self_k_idxs         = nullptr; // I64 [n_batch]
+    ggml_tensor * self_v_idxs         = nullptr; // I64 [n_batch] or [n_batch*n_embd_v_gqa]
+    ggml_tensor * self_k_idxs_swa     = nullptr; // I64 [n_batch]
+    ggml_tensor * self_v_idxs_swa     = nullptr; // I64 [n_batch] or [n_batch*n_embd_v_gqa]
+    ggml_tensor * self_k_idxs_swa_mid = nullptr; // I64 [n_batch]
+    ggml_tensor * self_v_idxs_swa_mid = nullptr; // I64 [n_batch] or [n_batch*n_embd_v_gqa]
 
     llm_attn_mask self_attn_mask;
     llm_attn_mask self_attn_mask_swa;
+    llm_attn_mask self_attn_mask_swa_mid;
 
     std::vector<ggml_tensor *> self_k_rot;
     std::vector<ggml_tensor *> self_v_rot;
 
     std::vector<ggml_tensor *> self_k_rot_swa;
     std::vector<ggml_tensor *> self_v_rot_swa;
+
+    std::vector<ggml_tensor *> self_k_rot_swa_mid;
+    std::vector<ggml_tensor *> self_v_rot_swa_mid;
+
+    // INKKV: SJ-KVaRN base (the Inkling DSpark drafter, build_attn_inp_kv_iswa): region descriptor and per-stream
+    // attended lengths; nullptr / empty otherwise (the Inkling trunk keeps its own in llm_graph_input_mem_hybrid_iswa_rel)
+    ggml_tensor * self_sj_kvarn_desc = nullptr;
+    std::vector<uint32_t> sj_kvarn_n_kv_streams;
 
     const llama_hparams hparams;
     const llama_cparams cparams;
@@ -941,6 +965,96 @@ public:
     const llama_memory_hybrid_iswa_context * mctx;
 };
 
+// hybrid iswa memory with a per-head attention bias that depends on the distance from the query to the cell (Inkling)
+// the KQ masks are always dense (rows == nullptr) and are filled from the same cells as the distances, so that the bias
+// gathered by distance lines up with the mask
+class llm_graph_input_mem_hybrid_iswa_rel : public llm_graph_input_i {
+public:
+    llm_graph_input_mem_hybrid_iswa_rel(
+            const llama_cparams & cparams,
+            std::unique_ptr<llm_graph_input_attn_kv_iswa> inp_attn,
+            std::unique_ptr<llm_graph_input_rs>          inp_rs,
+            const llama_memory_hybrid_iswa_context *     mctx,
+            uint32_t extent,
+            uint32_t extent_swa,
+            uint32_t extent_swa_mid = 0) :
+        inp_attn(std::move(inp_attn)),
+        inp_rs(std::move(inp_rs)),
+        extent(extent),
+        extent_swa(extent_swa),
+        extent_swa_mid(extent_swa_mid > 0 ? extent_swa_mid : extent_swa),
+        cparams(cparams),
+        mctx(mctx) { }
+    virtual ~llm_graph_input_mem_hybrid_iswa_rel() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+
+    bool can_reuse(const llm_graph_params & params) override;
+
+    std::unique_ptr<llm_graph_input_attn_kv_iswa> inp_attn;
+    std::unique_ptr<llm_graph_input_rs>          inp_rs;
+
+    llm_graph_input_attn_kv_iswa * get_attn() const { return inp_attn.get(); }
+    llm_graph_input_rs           * get_recr() const { return inp_rs.get(); }
+
+    // INKLSA (llama-inklsa.h, LLAMA_INKLSA=1 or per-layer LSA): sparse full-attention inputs, the visits' index caches
+    // (with expected validity at build time) and the epochs a rebuild graph commits when it runs
+    bool inklsa_on      = false;
+    bool inklsa_rebuild = false;
+    int64_t inklsa_sj_d = 0;
+    llama_inklsa_inputs inklsa;
+    std::vector<std::pair<const ggml_tensor *, bool>> inklsa_kcaches;
+    mutable std::vector<std::pair<const ggml_tensor *, uint64_t>> inklsa_commit;
+
+    // INKREL (llama-inklsa.h, default on): split full-attention inputs for wide ubatches
+    llama_inkrel_inputs inkrel;
+
+    // INKKV: SJ-KVaRN on the full-attention (base) cache: region descriptor and per-stream attended lengths
+    ggml_tensor * self_sj_kvarn_desc = nullptr; // I32, see llama_kv_cache::build_input_sj_kvarn_desc
+    std::vector<uint32_t> sj_kvarn_n_kv_streams;
+    // INKKV v2 far/near split: [n_kv, T] F16 mask of the cells at distance >= extent (null = the dense v1 path)
+    ggml_tensor * self_sj_far_mask = nullptr;
+    ggml_tensor * self_sj_far_desc = nullptr; // INKKV: the SJ desc of the far nodes, with the far visible end (GGML_SJKVARN_DESC_FAR_END)
+    int32_t       sj_il_full       = -1; // a full-attention layer (the SWA cache window copy check)
+
+    // distance from the token to the cell, extent for the empty, future and more distant cells
+    ggml_tensor * self_rel_pos         = nullptr; // I32 [n_kv,         n_batch]
+    ggml_tensor * self_rel_pos_swa     = nullptr; // I32 [n_kv_swa,     n_batch]
+    ggml_tensor * self_rel_pos_swa_mid = nullptr; // I32 [n_kv_swa_mid, n_batch]
+
+    // [INKB1] layer-major prompt: the large per-ubatch inputs a one-visit graph reads from a device copy made by an
+    // earlier graph of the same ubatch (bit set = bound to that copy, set_input leaves it alone); the far mask's
+    // visible end comes with it (set_input stores the one it computes in ink_b1_far_end)
+    enum {
+        INK_B1_MASK         = 1 << 0,
+        INK_B1_REL_POS      = 1 << 1,
+        INK_B1_MASK_SWA     = 1 << 2,
+        INK_B1_REL_POS_SWA  = 1 << 3,
+        INK_B1_FAR_MASK     = 1 << 4,
+        INK_B1_N_ROLES      = 5,
+    };
+    uint32_t ink_b1_bound   = 0;
+    int64_t  ink_b1_far_end = 0;
+    ggml_tensor * ink_b1_role(int r) const {
+        switch (r) {
+            case 0:  return inp_attn->self_attn_mask.raw;
+            case 1:  return self_rel_pos;
+            case 2:  return inp_attn->self_attn_mask_swa.raw;
+            case 3:  return self_rel_pos_swa;
+            case 4:  return self_sj_far_mask;
+            default: return nullptr;
+        }
+    }
+
+    const uint32_t extent;
+    const uint32_t extent_swa;
+    const uint32_t extent_swa_mid;
+
+    const llama_cparams cparams;
+
+    const llama_memory_hybrid_iswa_context * mctx;
+};
+
 class llm_graph_input_sampling : public llm_graph_input_i {
 public:
     llm_graph_input_sampling(std::map<llama_seq_id, llama_sampler *> samplers) :
@@ -1014,6 +1128,32 @@ struct llm_b1_ffn {
     size_t bucket_index = 0;
     std::vector<llm_b1_ffn_bucket> buckets;
 };
+
+// [POSTREV4] GGML_SJKVARN_MU_SPLIT=1 (default off): SJ-KVaRN FA nodes of a unified-KV multi-user ubatch carry the
+// rows where a new sequence starts (ggml_flash_attn_ext_set_row_groups), so a 9..32-row verify can run one decode
+// launch per user that reads only that user's records instead of the tile kernel over the whole unified cache
+static inline bool llm_graph_mu_split_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_SJKVARN_MU_SPLIT");
+        return e != nullptr && *e != '\0' && atoi(e) != 0;
+    }();
+    return on;
+}
+
+// bit r = token r starts a new sequence (bit 0 always); 0 when the ubatch is not a 9..32-token multi-sequence one
+static inline uint32_t llm_graph_ubatch_row_groups(const llama_ubatch & ub) {
+    if (!llm_graph_mu_split_enabled() || ub.n_tokens <= 8 || ub.n_tokens > 32 || ub.n_seqs_unq < 2 ||
+            ub.seq_id == nullptr || ub.n_seq_id == nullptr) {
+        return 0;
+    }
+    uint32_t g = 1u;
+    for (uint32_t r = 1; r < ub.n_tokens; ++r) {
+        if (ub.n_seq_id[r] < 1 || ub.n_seq_id[r - 1] < 1 || ub.seq_id[r][0] != ub.seq_id[r - 1][0]) {
+            g |= 1u << r;
+        }
+    }
+    return g;
+}
 
 struct llm_graph_params {
     const llama_model * model = nullptr;
@@ -1093,6 +1233,8 @@ struct llm_graph_params {
 
     // [PLEPF] the context's PLE page prefetch (null when off); set after construction
     llama_ple_prefetch * ple_pf = nullptr;
+    const llama_ink_stream * moe_stream = nullptr; // fork (INKSTREAM): armed prompt expert streamer, or nullptr
+    const llama_peer_experts * moe_peer = nullptr; // [PEERX] second-card expert tier (GGML_PEER_EXPERTS), or nullptr
 
     // [RTPORT] 1-row MTP step whose token embedding row is a device input (LLAMA_MTP_PIPELINE); set after construction
     bool mtp_tok_row = false;
@@ -1141,6 +1283,11 @@ struct llm_graph_params {
             }
         }
 
+        // [POSTREV4] the FA row-group hint is baked into the graph; a different sequence layout rebuilds it
+        if (can_reuse_ubatch && llm_graph_mu_split_enabled() && !ubatch.equal_seqs()) {
+            can_reuse_ubatch = ubatch.data && llm_graph_ubatch_row_groups(ubatch) == llm_graph_ubatch_row_groups(other.ubatch);
+        }
+
         if (!can_reuse_ubatch) {
             return false;
         }
@@ -1168,7 +1315,9 @@ struct llm_graph_params {
         }
 
         // TODO: https://github.com/ggml-org/llama.cpp/pull/24340#discussion_r3448035248
-        if (cparams.nextn_layer_offset != other.cparams.nextn_layer_offset) {
+        if (cparams.nextn_layer_offset != other.cparams.nextn_layer_offset || cparams.dspark_walk != other.cparams.dspark_walk ||
+            cparams.dspark_ids_out != other.cparams.dspark_ids_out || cparams.dspark_sample_k != other.cparams.dspark_sample_k ||
+            cparams.dspark_sample_t != other.cparams.dspark_sample_t) {
             return false;
         }
 
@@ -1181,6 +1330,14 @@ struct llm_graph_params {
         }
 
         if (moe_onepath_live != other.moe_onepath_live) {
+            return false;
+        }
+
+        if (moe_stream != other.moe_stream) {
+            return false;
+        }
+
+        if (moe_peer != other.moe_peer) {
             return false;
         }
 
@@ -1382,6 +1539,10 @@ struct llm_graph_context {
     const llama_hadamard_rotations * hadamard_rotations;
     const llama_hadamard_rotations * hadamard_inverses;
     const llama_moe_cache        * moe_cache;
+    const llama_ink_stream       * moe_stream = nullptr;
+    mutable int                    moe_stream_il = -1; // visit whose experts build_lora_mm_id reads from the streamer
+    const llama_peer_experts     * moe_peer = nullptr; // [PEERX] second-card expert tier, or nullptr
+    mutable bool                   moe_peer_on = false; // build_lora_mm_id reads the peer copies of the experts
 
     const llama_prec_policy * prec_policy;
 
@@ -1435,6 +1596,7 @@ struct llm_graph_context {
         bool fused_rot = false; // Q/output rotation inside the FA node (ggml_sj_kvarn_fused_rot_enabled)
         const std::vector<uint32_t> * n_kv_streams = nullptr; // multi-stream: per-stream n_kv (see llm_graph_input_attn_kv)
         ggml_tensor * wush_ao = nullptr; // EXPERIMENTAL WUSH-KV: output transform replacing the inverse Hadamard
+        bool inksj = false; // INKKV: Inkling pair-packed heads (ggml-inksj.h marker on the node)
     } sj_kvarn_pending;
     // QSA prompt (LLAMA_QSA_DIRECT_LISTS): final selected-cell rows [n_sel, n_tokens] for the next flash attention node's
     // src[8], so the CUDA sparse path builds its per-tile cell lists from them instead of scanning the n_kv-wide mask
@@ -1442,6 +1604,9 @@ struct llm_graph_context {
     // LSA compensation (LLAMA_LSA_COMP=2): when set, the next plain flash attention node also writes its row
     // log-sum-exp to lsa_lse (F32 [n_head, n_tokens, n_seq]); the caller takes it and clears both
     mutable bool          lsa_lse_req = false;
+    // INKKV row-chunked rel-bias path: one view per (graph input, first row, rows), shared by every layer, so the
+    // scheduler uploads each input chunk once per split instead of once per layer (ctx x ub x layers otherwise)
+    mutable std::map<std::tuple<const ggml_tensor *, int64_t, int64_t>, ggml_tensor *> inkkv_row_views;
     // Logging only: an earlier full-attention layer's residual projected through this layer's exact Q weights.
     mutable ggml_tensor * lsa_spec_q = nullptr;
     mutable ggml_tensor * lsa_spec_q2 = nullptr; // same target, residual from two attention layers earlier
@@ -1644,6 +1809,11 @@ struct llm_graph_context {
 
     // the slots of the selected experts in the MoE cache, nullptr if the experts of the layer are not read from the cache
     // with cpu_part, also the misses computed from the host experts, if the cache leaves any to the CPU
+    // fork (INKSTREAM): slots of the streamed experts of visit il (an identity lookup that hooks the copy), or nullptr
+    ggml_tensor * build_moe_stream_slots(ggml_tensor * selected_experts, int il) const;
+    // [PEERX] pin the expert chain that ends in out onto the peer card (stops at the given inputs and at leaves)
+    void build_moe_peer_pin(ggml_tensor * out, const std::vector<const ggml_tensor *> & stops, int il) const;
+
     llm_graph_moe_cache_slots build_moe_cache_slots(
              ggml_tensor * selected_experts,
              ggml_tensor * up_exps,
@@ -2061,6 +2231,14 @@ struct llm_graph_context {
                 int32_t   n_seqs,
             const llm_graph_get_rows_fn & get_state_rows = nullptr) const;
 
+    // [CONVGATHER] the conv history of the layer whose state is s (a plane of the memory's r_all), from one gather of
+    // every layer's rows per graph; nullptr when the graph cannot take it (then build_rs)
+    ggml_tensor * build_rs_all(
+            llm_graph_input_rs * inp,
+            ggml_tensor * s,
+                int32_t   state_size,
+                int32_t   n_seqs) const;
+
     // the conv history gather: build_rs, except that under --gdn-replay's static verify graph the rows
     // come from the pending rollback's group (inp->s_copy_conv)
     ggml_tensor * build_rs_conv(
@@ -2075,7 +2253,8 @@ struct llm_graph_context {
             ggml_tensor * s,
             ggml_tensor * conv_x,
                 int64_t   n_cols,
-                 size_t   offs) const;
+                 size_t   offs,
+                   bool   slot_cpy = false) const; // slot_cpy: one CPY per rollback slot instead of the SET_ROWS
 
     ggml_tensor * build_rwkv_token_shift_load(
         llm_graph_input_rs * inp,
@@ -2094,6 +2273,109 @@ struct llm_graph_context {
     llm_graph_input_mem_hybrid_k * build_inp_mem_hybrid_k() const;
 
     llm_graph_input_mem_hybrid_iswa * build_inp_mem_hybrid_iswa() const;
+
+    // extent, extent_swa: the distance that the bias tables of the full and the SWA layers stop at
+    llm_graph_input_mem_hybrid_iswa_rel * build_inp_mem_hybrid_iswa_rel(
+            uint32_t extent,
+            uint32_t extent_swa,
+            uint32_t extent_swa_mid = 0) const;
+
+    // Inkling 2 attention: kq_b is gathered here from the per-query bias table [n_head_q, extent + 1, n_tokens]
+    // (row extent = the zero pad row minus the sink, used for every cell at distance >= extent); the full-attention
+    // visits take the INKLSA sparse path when it is on (llama-inklsa.h)
+    ggml_tensor * build_attn_rel(
+            llm_graph_input_mem_hybrid_iswa_rel * inp,
+            ggml_tensor * q_cur, // [n_embd_head_q, n_head_q, n_tokens]
+            ggml_tensor * k_cur, // [n_embd_head_k, n_head_k, n_tokens]
+            ggml_tensor * v_cur, // [n_embd_head_v, n_head_v, n_tokens]
+            ggml_tensor * table, // [n_head_q, extent + 1, n_tokens]
+            ggml_tensor * sinks, // [n_head_q]
+                  float   kq_scale,
+                    int   il,
+            ggml_tensor * gate = nullptr) const; // [n_embd_head_v*n_head_q, n_tokens]: returns out * sigmoid(gate)
+
+    // the body of build_attn_rel; sets gated when the gate was applied inside the attention (INKATTN)
+    // INKKV: the dense / near per-head bias path in row chunks of tc rows per stream
+    ggml_tensor * build_attn_rel_chunked(
+            llm_graph_input_mem_hybrid_iswa_rel * inp,
+            ggml_tensor * q_cur,
+            ggml_tensor * k_cur,
+            ggml_tensor * v_cur,
+            ggml_tensor * table,
+            ggml_tensor * sinks,
+                  float   kq_scale,
+                    int   il,
+                  int64_t tc) const;
+
+    ggml_tensor * build_attn_rel_base(
+            llm_graph_input_mem_hybrid_iswa_rel * inp,
+            ggml_tensor * q_cur,
+            ggml_tensor * k_cur,
+            ggml_tensor * v_cur,
+            ggml_tensor * table,
+            ggml_tensor * sinks,
+                  float   kq_scale,
+                    int   il,
+            ggml_tensor * gate,
+                   bool & gated) const;
+
+    // INKKV: full-attention visit over an SJ-KVaRN base cache. The 128-wide K/V heads are stored in pairs as 256-wide
+    // heads and Q is packed into the matching half; kq_mask is the dense per-head mask [n_kv, n_tokens, n_head_q] F16
+    ggml_tensor * build_attn_rel_sj(
+            llm_graph_input_mem_hybrid_iswa_rel * inp,
+            ggml_tensor * q_cur,
+            ggml_tensor * k_cur,
+            ggml_tensor * v_cur,
+            ggml_tensor * kq_mask,
+            ggml_tensor * sinks,
+                  float   kq_scale,
+                    int   il,
+            ggml_tensor ** lse_out = nullptr) const; // INKKV v2: also the row log-sum-exp [n_head, T]
+
+    // INKKV: the pair-packed SJ-KVaRN visit on any iSWA input (desc = the SJ region descriptor of this node), and the
+    // K/V store alone (the Inkling DSpark drafter writes its context K/V without attending)
+    ggml_tensor * build_attn_sj_pair(
+            llm_graph_input_attn_kv_iswa * inp_attn,
+            ggml_tensor * desc,
+            const std::vector<uint32_t> * n_kv_streams,
+            ggml_tensor * q_cur,
+            ggml_tensor * k_cur,
+            ggml_tensor * v_cur,
+            ggml_tensor * kq_mask,
+            ggml_tensor * sinks,
+                  float   kq_scale,
+                    int   il,
+            ggml_tensor ** lse_out = nullptr) const;
+    void build_sj_pair_store(
+            llm_graph_input_attn_kv_iswa * inp_attn,
+            ggml_tensor * k_cur,
+            ggml_tensor * v_cur,
+                    int   il) const;
+
+    // INKREL (llama-inklsa.h): full-attention visit as far + near flash attention merged by log-sum-exp; k and v are
+    // the cache views with this ubatch already stored, the sink logit is zero (folded into table)
+    ggml_tensor * build_attn_inkrel(
+            llm_graph_input_mem_hybrid_iswa_rel * inp,
+            ggml_tensor * q_cur,
+            ggml_tensor * k,
+            ggml_tensor * v,
+            ggml_tensor * table,
+                  float   kq_scale,
+                    int   il) const;
+
+    // kq_b is added to the KQ mask, after the KQ scale
+    ggml_tensor * build_attn(
+            llm_graph_input_mem_hybrid_iswa_rel * inp,
+            ggml_tensor * wo,
+            ggml_tensor * wo_b,
+            ggml_tensor * wo_s,
+            ggml_tensor * q_cur, // [n_embd_head_q, n_head_q, n_tokens]
+            ggml_tensor * k_cur, // [n_embd_head_k, n_head_k, n_tokens]
+            ggml_tensor * v_cur, // [n_embd_head_v, n_head_v, n_tokens]
+            ggml_tensor * kq_b,  // [n_kv, n_tokens/n_stream, n_head_q, n_stream]
+            ggml_tensor * sinks, // [n_head_q]
+                  float   kq_scale,
+                    int   il) const;
 
     //
     // pooling
