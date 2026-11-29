@@ -306,7 +306,11 @@ bool common_sampler_topk_exact_biased(
 bool common_sampler_rtb_hash_enabled() {
     static const bool v = [] {
         const char * e = getenv("LLAMA_RTB_HASHSAMPLE");
-        return e && (strcmp(e, "1") == 0 || strcmp(e, "on") == 0 || strcmp(e, "true") == 0);
+        const bool on = e && (strcmp(e, "1") == 0 || strcmp(e, "on") == 0 || strcmp(e, "true") == 0);
+        if (on) {
+            LOG_INF("%s: counter-keyed Gumbel-max sampler enabled (LLAMA_RTB_HASHSAMPLE=1, identity check mode)\n", "common_sampler_rtb_hash_enabled");
+        }
+        return on;
     }();
     return v;
 }
@@ -326,13 +330,21 @@ void rtb_hash_dist_accept(struct llama_sampler * smpl, llama_token /*token*/) {
 }
 
 void rtb_hash_dist_apply(struct llama_sampler * smpl, llama_token_data_array * cur_p) {
+    if (cur_p->size == 0) {
+        cur_p->selected = -1;
+        return;
+    }
     const auto * c = (const rtb_hash_dist_ctx *) smpl->ctx;
     int64_t best = -1;
     double  best_v = -INFINITY;
+    float   max_l  = -INFINITY;
     for (size_t i = 0; i < cur_p->size; ++i) {
         const float l = cur_p->data[i].logit;
         if (!std::isfinite(l)) {
             continue;
+        }
+        if (l > max_l) {
+            max_l = l;
         }
         const double v = (double) l + rtb::hash_gumbel(c->seed, c->n, cur_p->data[i].id);
         if (v > best_v) {
@@ -341,6 +353,20 @@ void rtb_hash_dist_apply(struct llama_sampler * smpl, llama_token_data_array * c
         }
     }
     cur_p->selected = best >= 0 ? best : 0;
+    if (std::isfinite(max_l)) {
+        double sum = 0.0;
+        for (size_t i = 0; i < cur_p->size; ++i) {
+            const float l = cur_p->data[i].logit;
+            const float p = std::isfinite(l) ? std::exp(l - max_l) : 0.0f;
+            cur_p->data[i].p = p;
+            sum += (double) p;
+        }
+        if (sum > 0.0) {
+            for (size_t i = 0; i < cur_p->size; ++i) {
+                cur_p->data[i].p = (float) ((double) cur_p->data[i].p / sum);
+            }
+        }
+    }
 }
 
 void rtb_hash_dist_reset(struct llama_sampler * smpl) {
@@ -354,7 +380,7 @@ void rtb_hash_dist_free(struct llama_sampler * smpl) {
 }
 
 void rtb_hash_dist_copy_state(const struct llama_sampler * src, struct llama_sampler * dst) {
-    ((rtb_hash_dist_ctx *) dst->ctx)->n = ((const rtb_hash_dist_ctx *) src->ctx)->n;
+    *(rtb_hash_dist_ctx *) dst->ctx = *(const rtb_hash_dist_ctx *) src->ctx;
 }
 
 struct llama_sampler_i rtb_hash_dist_iface = {
