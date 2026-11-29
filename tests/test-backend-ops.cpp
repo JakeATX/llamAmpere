@@ -38712,7 +38712,7 @@ int main(int argc, char ** argv) {
         }
     }
 
-    if (getenv("GGML_TEST_BACKEND_REPLAY") != nullptr) {
+    if (getenv("GGML_TEST_BACKEND_REPLAY") != nullptr || getenv("GGML_TEST_GET_ROWS_SORT_CASES") != nullptr) {
         // replay cases run one at a time
         parallel_workers = 1;
     }

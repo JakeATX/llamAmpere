@@ -5371,7 +5371,7 @@ static void ggml_compute_forward_get_rows_q(
         const char * e = getenv("GGML_CPU_GET_ROWS_SORT");
         return e != nullptr && strcmp(e, "1") == 0;
     }();
-    if (sort_rows && nr >= 1024 && ne01 >= 1024 && ir0 < ir1) {
+    if (sort_rows && !params->use_ref && nr >= 1024 && ne01 >= 1024 && ir0 < ir1) {
         struct row_read { size_t src; int64_t out; };
         std::vector<row_read> order;
         order.reserve(ir1 - ir0);
