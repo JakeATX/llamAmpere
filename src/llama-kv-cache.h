@@ -218,7 +218,10 @@ public:
               ggml_backend_dev_t   dev_override = nullptr);
 
     ~llama_kv_cache() {
-        if (other && !shared_kv_mirrors.empty() && other->shared_mirror_refs > 0) {
+        if (other && shared_mirror_slot >= 0 && other->shared_mirror_refs > 0) {
+            auto & sub = other->shared_mirror_subs[(size_t) shared_mirror_slot];
+            sub.active = false;
+            sub.rows.clear();
             other->shared_mirror_refs--;
         }
         scratch_cancel();
@@ -260,6 +263,8 @@ public:
     bool sync_shared_mirrors(llama_context * ctx_other) override;
     size_t shared_mirror_bytes() const override { return shared_kv_mirror_bytes; }
     bool shared_meta_all_mirrored() const override { return !shared_meta_unmirrored; }
+    // target side: every mirroring drafter re-copies its whole mirror at its next sync
+    void shared_mirror_mark_all();
 
     // state write/load
 
@@ -876,11 +881,16 @@ private:
     std::vector<shared_kv_mirror>              shared_kv_mirrors;
     size_t                                     shared_kv_mirror_bytes = 0;
     std::vector<uint8_t>                       shared_mirror_tmp;
-    int                                        shared_mirror_refs = 0;
-    bool                                       shared_dirty_all = false;
+    int                                        shared_mirror_refs = 0;   // target: active mirroring drafter caches
+    struct shared_mirror_sub {
+        bool                                       active    = false;
+        bool                                       dirty_all = true;
+        std::vector<std::pair<uint32_t, uint32_t>> rows; // (stream, cell)
+    };
+    std::vector<shared_mirror_sub>             shared_mirror_subs;       // target: one dirty list per drafter cache
+    int                                        shared_mirror_slot = -1;  // drafter: its index in other->shared_mirror_subs
     bool                                       in_prepare = false;
     bool                                       shared_meta_unmirrored = false; // a shared layer still reads Meta KV
-    std::vector<std::pair<uint32_t, uint32_t>> shared_dirty_rows; // (stream, cell)
 
     std::shared_ptr<llama_kv_cells_vec> v_cells_impl;
 

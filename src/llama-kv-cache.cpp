@@ -674,7 +674,11 @@ llama_kv_cache::llama_kv_cache(
                         ggml_backend_dev_type(dst_dev) != GGML_BACKEND_DEVICE_TYPE_META &&
                         layer_share.body == nullptr &&
                         layer_share.k_scale == nullptr &&
-                        layer_share.v_scale == nullptr;
+                        layer_share.v_scale == nullptr &&
+                        // no mirror without flash attention (a transposed V would be copied whole every round)
+                        // or over a streamed target KV (rows move outside apply_ubatch): keep the Meta read
+                        !other->v_trans &&
+                        other->kv_stream_runtime.runtime == nullptr;
 
                 if (need_meta_mirror) {
                     auto mit = shared_mirrored_layers.find(il_share);
@@ -1639,9 +1643,11 @@ llama_kv_cache::llama_kv_cache(
         attn_rot_k_full = other->attn_rot_k_full;
 
         if (!shared_kv_mirrors.empty()) {
+            // one dirty list per mirroring drafter cache: a sync by one drafter never clears another's pending rows
+            shared_mirror_slot = (int) other->shared_mirror_subs.size();
+            other->shared_mirror_subs.emplace_back();
+            other->shared_mirror_subs.back().active = true;
             other->shared_mirror_refs++;
-            other->shared_dirty_all = true;
-            other->shared_dirty_rows.clear();
         }
     } else {
         // TurboQuant: master's #21038 attention rotation is OFF by default on this
@@ -1859,13 +1865,11 @@ void llama_kv_cache::clear(bool data) {
         }
     }
 
-    if (shared_mirror_refs > 0) {
-        shared_dirty_all = true;
-        shared_dirty_rows.clear();
-    }
-    if (other && !shared_kv_mirrors.empty()) {
-        other->shared_dirty_all = true;
-        other->shared_dirty_rows.clear();
+    shared_mirror_mark_all();
+    if (other && shared_mirror_slot >= 0) {
+        auto & sub = other->shared_mirror_subs[(size_t) shared_mirror_slot];
+        sub.dirty_all = true;
+        sub.rows.clear();
     }
 
     if (data) {
@@ -2627,10 +2631,7 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
     }
 
     if (!sc_info.empty() || do_shift) {
-        if (shared_mirror_refs > 0) {
-            shared_dirty_all = true;
-            shared_dirty_rows.clear();
-        }
+        shared_mirror_mark_all();
         // K changes outside the graph: LSA index cache rebuilds on the next graph. LLAMA_LSA_MULTI=1 (stream = sequence):
         // only the shifted streams and the copy destinations, so one user's shift leaves the others' LSA on
         if (llama_lsa_cfg().multi && n_stream > 1) {
@@ -3084,10 +3085,15 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
     }
 
     if (shared_mirror_refs > 0 && !in_prepare) {
-        for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
-            const uint32_t strm = sinfo.strm[s];
-            for (const uint32_t idx : sinfo.idxs[s]) {
-                shared_dirty_rows.emplace_back(strm, idx);
+        for (auto & sub : shared_mirror_subs) {
+            if (!sub.active || sub.dirty_all) {
+                continue;
+            }
+            for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
+                const uint32_t strm = sinfo.strm[s];
+                for (const uint32_t idx : sinfo.idxs[s]) {
+                    sub.rows.emplace_back(strm, idx);
+                }
             }
         }
     }
@@ -8353,10 +8359,7 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
         }
     }
 
-    if (shared_mirror_refs > 0) {
-        shared_dirty_all = true;
-        shared_dirty_rows.clear();
-    }
+    shared_mirror_mark_all();
 
     return true;
 }
@@ -8470,17 +8473,27 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
         }
     }
 
-    if (shared_mirror_refs > 0) {
-        shared_dirty_all = true;
-        shared_dirty_rows.clear();
+    shared_mirror_mark_all();
+}
+
+void llama_kv_cache::shared_mirror_mark_all() {
+    if (shared_mirror_refs <= 0) {
+        return;
+    }
+    for (auto & sub : shared_mirror_subs) {
+        if (sub.active) {
+            sub.dirty_all = true;
+            sub.rows.clear();
+        }
     }
 }
 
 bool llama_kv_cache::sync_shared_mirrors(llama_context * ctx_other) {
-    if (shared_kv_mirrors.empty() || other == nullptr || ctxs_bufs.no_alloc) {
+    if (shared_kv_mirrors.empty() || other == nullptr || ctxs_bufs.no_alloc || shared_mirror_slot < 0) {
         return false;
     }
-    if (!other->shared_dirty_all && other->shared_dirty_rows.empty()) {
+    auto & sub = other->shared_mirror_subs[(size_t) shared_mirror_slot];
+    if (!sub.dirty_all && sub.rows.empty()) {
         return false;
     }
     if (ctx_other != nullptr) {
@@ -8498,7 +8511,7 @@ bool llama_kv_cache::sync_shared_mirrors(llama_context * ctx_other) {
         ggml_backend_tensor_set(dst, shared_mirror_tmp.data(), off, sz);
     };
 
-    const bool full_sync = other->shared_dirty_all || other->v_trans;
+    const bool full_sync = sub.dirty_all || other->v_trans; // v_trans targets are not mirrored (refused at init)
     if (full_sync) {
         for (const auto & m : shared_kv_mirrors) {
             if (m.src_k && m.dst_k) {
@@ -8523,7 +8536,7 @@ bool llama_kv_cache::sync_shared_mirrors(llama_context * ctx_other) {
             }
         }
     } else {
-        auto & dirty = other->shared_dirty_rows;
+        auto & dirty = sub.rows;
         std::sort(dirty.begin(), dirty.end());
         dirty.erase(std::unique(dirty.begin(), dirty.end()), dirty.end());
 
@@ -8552,8 +8565,8 @@ bool llama_kv_cache::sync_shared_mirrors(llama_context * ctx_other) {
         }
     }
 
-    other->shared_dirty_all = false;
-    other->shared_dirty_rows.clear();
+    sub.dirty_all = false;
+    sub.rows.clear();
     return true;
 }
 
@@ -8736,6 +8749,7 @@ void llama_kv_cache::b1_undo() {
     if (!b1_undo_st.on) {
         return;
     }
+    shared_mirror_mark_all(); // cells change outside apply_ubatch
     if (b1_undo_st.whole) {
         std::swap(v_cells, b1_undo_st.cells);
     } else {
@@ -8757,6 +8771,7 @@ bool llama_kv_cache_context::b1_seek_cells(size_t i) {
         // every other entry holds its ubatch's cells: park the live ones, take ubatch i's (two O(1) swaps)
         kv->b1_cells_swap(b1_cells[b1_cells_live]);
         kv->b1_cells_swap(b1_cells[i]);
+        kv->shared_mirror_mark_all(); // swapped-in cells were written without apply_ubatch
         b1_cells_live = i;
     }
     n_kv_rows = b1_n_kv_rows[i];
@@ -9357,6 +9372,20 @@ void llama_kv_cache::tree1seq_compact_rows(
     GGML_ASSERT(src_rows.size() == dst_rows.size());
     if (src_rows.empty()) {
         return;
+    }
+    if (shared_mirror_refs > 0) {
+        // tree commit moves KV rows outside apply_ubatch: the mirrors must re-copy the destinations
+        if (sj_kvarn.enabled()) {
+            shared_mirror_mark_all(); // ring rows are not cell indices
+        } else {
+            for (auto & sub : shared_mirror_subs) {
+                if (sub.active && !sub.dirty_all) {
+                    for (const uint32_t r : dst_rows) {
+                        sub.rows.emplace_back(0u, r);
+                    }
+                }
+            }
+        }
     }
 
     struct compact_group {
