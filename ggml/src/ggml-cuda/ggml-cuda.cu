@@ -5635,10 +5635,15 @@ static bool cpuref2_f32g_on() {
 }
 struct cpuref2_f32g_stats {
     std::atomic<long long> nodes{0}, hooked{0}, skipped{0}, missed{0};
+    std::mutex mu;
+    std::map<std::string, long long> miss;
     ~cpuref2_f32g_stats() {
         if (cpuref2_f32g_on()) {
             fprintf(stderr, "[CPUREF2] F32GEMM coverage: graph MUL_MAT(+_ID) nodes %lld, hooked %lld, skipped %lld, missed %lld\n",
                     nodes.load(), hooked.load(), skipped.load(), missed.load());
+            for (const auto & kv : miss) {
+                fprintf(stderr, "[CPUREF2] F32GEMM missed x%lld: %s\n", kv.second, kv.first.c_str());
+            }
         }
     }
 };
@@ -19479,7 +19484,15 @@ static bool ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     int32_t & m = t->op_params[GGML_MAX_OP_PARAMS/sizeof(int32_t) - 1];
                     if (m != 0x46333247) {
                         g_cpuref2_f32g.missed++;
-                        if (n_print++ < 60) {
+                        {
+                            char key[160];
+                            const char * nm = t->name; const char * dash = strrchr(nm, '-');
+                            snprintf(key, sizeof(key), "%s %.*s %s ne1=%lld", ggml_op_name(t->op), (int) (dash ? dash - nm : strlen(nm)), nm,
+                                     ggml_type_name(t->src[0]->type), (long long) t->src[1]->ne[1]);
+                            std::lock_guard<std::mutex> lk(g_cpuref2_f32g.mu);
+                            g_cpuref2_f32g.miss[key]++;
+                        }
+                        if (n_print++ < 0) {
                             fprintf(stderr, "[CPUREF2] F32GEMM missed %s %s src0 %s [%lld,%lld,%lld] src1 [%lld,%lld,%lld]\n", ggml_op_name(t->op), t->name,
                                     ggml_type_name(t->src[0]->type), (long long) t->src[0]->ne[0], (long long) t->src[0]->ne[1], (long long) t->src[0]->ne[2],
                                     (long long) t->src[1]->ne[0], (long long) t->src[1]->ne[1], (long long) t->src[1]->ne[2]);
