@@ -597,6 +597,10 @@ static __global__ void flash_attn_ext_sj_kvarn_stream(
                 am[h] = fmaxf(am[h], __shfl_xor_sync(0xFFFFFFFF, am[h], 2, WARP_SIZE));
             }
             const float inv[2] = { am[0] > 1e-30f ? 127.0f/am[0] : 0.0f, am[1] > 1e-30f ? 127.0f/am[1] : 0.0f };
+            // [VELOFIX] DC part of the int8 quantization error, as the direct kernel folds it (fattn-sjkvarn-direct.cuh):
+            // the K codes are unsigned 0..15 (mean ~7.5), so sum_d code_d*(Q'_d - sc*Qi_d) has expectation
+            // 7.5*sum_d eps_d; folding that into c_r leaves only the zero-mean (code_d - 7.5)*eps_d part.
+            float dc = 0.0f;
 #pragma unroll
             for (int c = 0; c < NTC; ++c) {
                 const uint2 ks = ks2[c];
@@ -605,13 +609,17 @@ static __global__ void flash_attn_ext_sj_kvarn_stream(
                 const float2 ks0 = __half22float2(fattn_sj_kvarn_u32_as_half2(ks.x));
                 const float2 ks1 = __half22float2(fattn_sj_kvarn_u32_as_half2(ks.y));
                 const float iv = inv[c < NTC/2 ? 0 : 1];
+                const float sh = am[c < NTC/2 ? 0 : 1]*(1.0f/127.0f); // the dequant scale qsc[] gets below
                 const int v0 = __float2int_rn(q0.x*ks0.x*iv); // channel 2(lane%4)      (A byte 0: nibble 0)
                 const int v1 = __float2int_rn(q1.x*ks1.x*iv); // channel 2(lane%4) + 8  (A byte 1: nibble 2)
                 const int v2 = __float2int_rn(q0.y*ks0.y*iv); // channel 2(lane%4) + 1  (A byte 2: nibble 4)
                 const int v3 = __float2int_rn(q1.y*ks1.y*iv); // channel 2(lane%4) + 9  (A byte 3: nibble 6)
                 qi[c] = (int) ((uint32_t) (v0 & 0xFF) | ((uint32_t) (v1 & 0xFF) << 8) | ((uint32_t) (v2 & 0xFF) << 16) |
                                ((uint32_t) (v3 & 0xFF) << 24));
+                dc += (q0.x*ks0.x - sh*(float) v0) + (q1.x*ks1.x - sh*(float) v1) +
+                      (q0.y*ks0.y - sh*(float) v2) + (q1.y*ks1.y - sh*(float) v3);
             }
+            cr += 7.5f*dc;
             cr += __shfl_xor_sync(0xFFFFFFFF, cr, 1, WARP_SIZE);
             cr += __shfl_xor_sync(0xFFFFFFFF, cr, 2, WARP_SIZE);
             c_r[0] = __shfl_sync(0xFFFFFFFF, cr, 8*(lane & 3),     WARP_SIZE);
@@ -1554,9 +1562,25 @@ static int ggml_cuda_fattn_sj_kvarn_stream_occupancy(const int NT, const int KW)
 
 static bool ggml_cuda_fattn_sj_nt6_logged = false; // GGML_SJKVARN_NT6_OCC log, one line per process
 
-// [#237] GGML_SJKVARN_STREAM_I8QK=1 (default off): the rows-tile 4/4 instances with ring depth 4 or 6 take the int8-QK
+// [#237] GGML_SJKVARN_STREAM_I8QK=1 (default off): the rows-tile 4/4 instances with ring depth 2, 4 or 6 take the int8-QK
 // body (instances in template-instances/fattn-sjkvarn-stream-i8qk-instance.cu; nullptr = no such instance)
 fattn_kernel_t ggml_cuda_fattn_sj_kvarn_stream_i8qk_kernel(int max_warps, int nstage, bool rot, bool lsa);
+
+// [VELOFIX] GGML_SJKVARN_STREAM_I8QK=1 launches that run the f16 body instead (no silent fallback): counted per decode
+// width (real query count) and reason, one WARN line the first time each (width, reason) happens and again at every power-of-two count
+// from 1024, so a run shows how much of its attention really ran on int8. Reasons: 0 = int8 body ran, 1 = compact tile
+// (GGML_SJKVARN_COMPACT_ALL_DEFAULT widths 4/6, GGML_SJKVARN_DIRECT_Q5G6 width 5), 2 = no int8 instance for this
+// warps x ring depth (instances: warps 4/5/6/8 x ring depth 2/4/6). inline: one counter set for the whole library.
+inline void ggml_cuda_fattn_sj_i8qk_note(const int NT, const int reason, const int max_warps, const int nstage) {
+    // NT = the real query count (dst->src[0]->ne[1]), not the launch warp count; widths >= 15 share the last counter
+    static std::atomic<uint64_t> n[3][16];
+    const uint64_t c = ++n[reason][NT < 15 ? (NT < 0 ? 0 : NT) : 15];
+    if (c == 1 || (c >= 1024 && (c & (c - 1)) == 0)) {
+        static const char * why[3] = { "int8 body ran", "f16 FALLBACK: compact tile has no int8 body", "f16 FALLBACK: no int8 instance" };
+        GGML_LOG_WARN("[I8QK] GGML_SJKVARN_STREAM_I8QK=1: width %d: %s (warps %d, ring depth %d): %llu host dispatches (graph replays not counted)\n",
+                      NT, why[reason], max_warps, nstage, (unsigned long long) c);
+    }
+}
 
 static bool ggml_cuda_fattn_sj_kvarn_stream_i8qk_enabled() {
     static const bool v = [] {
@@ -1687,6 +1711,9 @@ static void ggml_cuda_flash_attn_ext_sj_kvarn_stream_launch(ggml_backend_cuda_co
             GGML_ASSERT(tile == sj_kvarn_tile::rows);
             kernel = ggml_cuda_fattn_sj_kvarn_stream_kernel<max_warps, NSTAGE, turbo4_body, rot, true>();
         }
+        if (tile != sj_kvarn_tile::rows && ggml_cuda_fattn_sj_kvarn_stream_i8qk_enabled()) {
+            ggml_cuda_fattn_sj_i8qk_note((int) dst->src[0]->ne[1], 1, max_warps, NSTAGE);
+        }
         if (tile == sj_kvarn_tile::rows && ggml_cuda_fattn_sj_kvarn_stream_i8qk_enabled()) {
             const bool lsa_k = ggml_cuda_fattn_sj_live_records != nullptr || (dst->src[3] && dst->src[3]->ne[2] > 1);
             fattn_kernel_t k8 = ggml_cuda_fattn_sj_kvarn_stream_i8qk_kernel(max_warps, NSTAGE, rot, lsa_k);
@@ -1697,6 +1724,7 @@ static void ggml_cuda_flash_attn_ext_sj_kvarn_stream_launch(ggml_backend_cuda_co
                 }
                 kernel = k8;
             }
+            ggml_cuda_fattn_sj_i8qk_note((int) dst->src[0]->ne[1], k8 != nullptr ? 0 : 2, max_warps, NSTAGE);
         }
     }
     if constexpr (tile != sj_kvarn_tile::rows) {
