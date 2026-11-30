@@ -1029,6 +1029,16 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                     !(cparams.output_dev != nullptr && (model.no_alloc() ||
                     (output_dev_buf != nullptr && ggml_backend_buffer_get_size(output_dev_buf.get()) == 0)))) {
                 init_draft_vocab(path, params.draft_vocab_hot);
+            } else if (draft_one_card_dev != nullptr && model.no_alloc()) {
+                // fit dry run of the single-card MTP drafter: the live pass builds the shortlist on that GPU, count it here
+                size_t vb = 0;
+                try {
+                    init_draft_vocab(path, params.draft_vocab_hot, &vb);
+                } catch (const std::exception & e) {
+                    LLAMA_LOG_WARN("%s: [L3] fit: draft shortlist not sized (%s)\n", __func__, e.what());
+                    vb = 0;
+                }
+                draft_one_card_vocab_est_bytes = vb;
             }
         }
     }
@@ -1556,13 +1566,17 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                 ggml_backend_dev_t other_embd_dev = (model_other->tok_embd && model_other->tok_embd->buffer)
                         ? ggml_backend_buft_get_device(ggml_backend_buffer_get_type(model_other->tok_embd->buffer))
                         : nullptr;
-                const bool local_single_card_draft = model.split_mode() != LLAMA_SPLIT_MODE_TENSOR &&
-                        (model.arch == LLM_ARCH_GEMMA4_ASSISTANT ||
-                         (model.arch == LLM_ARCH_DFLASH && (model.output != nullptr || cparams.output_dev != nullptr)));
+                // only the Gemma 4 assistant drops the target's Meta backend (its shared KV is mirrored onto its own GPU).
+                // A DFlash/DSpine drafter keeps it: device-side layer-input injection reads the target's Meta buffer
+                // through that backend (supports_embd_row), so it must stay as in the flag-off -devd path.
+                const bool local_single_card_draft = llama_ts_draft_one_card_env() &&
+                        model.split_mode() != LLAMA_SPLIT_MODE_TENSOR &&
+                        model.arch == LLM_ARCH_GEMMA4_ASSISTANT;
                 for (const auto & dev_other : model_other->devices) {
                     if (local_single_card_draft &&
                             ggml_backend_dev_type(dev_other.dev) == GGML_BACKEND_DEVICE_TYPE_META &&
                             other_embd_dev != dev_other.dev) {
+                        draft_meta_skipped.push_back(dev_other.dev);
                         continue;
                     }
                     const bool found = std::any_of(model.devices.begin(), model.devices.end(),
@@ -2079,6 +2093,28 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
         };
 
         memory.reset(model.create_memory(params_mem, cparams));
+
+        // GGML_TS_DRAFT_ONE_CARD: the drafter dropped the target's Meta backend assuming its shared KV was mirrored.
+        // If any shared layer still lives on the Meta device (not mirrored), put that backend back (before the
+        // ACCEL/CPU backends, the order it had) so the scheduler can read it, as in the flag-off path.
+        if (!draft_meta_skipped.empty() && memory && !memory->shared_meta_all_mirrored()) {
+            for (ggml_backend_dev_t mdev : draft_meta_skipped) {
+                ggml_backend_t backend = ggml_backend_dev_init(mdev, nullptr);
+                if (backend == nullptr) {
+                    throw std::runtime_error(format("failed to initialize %s backend", ggml_backend_dev_name(mdev)));
+                }
+                auto pos = std::find_if(backends.begin(), backends.end(), [](const ggml_backend_ptr & b) {
+                    const auto t = ggml_backend_dev_type(ggml_backend_get_device(b.get()));
+                    return t == GGML_BACKEND_DEVICE_TYPE_CPU || t == GGML_BACKEND_DEVICE_TYPE_ACCEL;
+                });
+                backends.insert(pos, ggml_backend_ptr(backend));
+            }
+            if (!model.no_alloc()) {
+                LLAMA_LOG_WARN("%s: [L3] GGML_TS_DRAFT_ONE_CARD: shared KV not mirrored for every layer, keeping the target Meta backend\n",
+                        __func__);
+            }
+        }
+        draft_meta_skipped.clear();
 
         if (!model.no_alloc()) {
             if (draft_one_card_dev != nullptr) {
@@ -2691,7 +2727,7 @@ uint64_t llama_model_tokenizer_fingerprint(const llama_model * model) {
     return h.h;
 }
 
-void llama_context::init_draft_vocab(const char * path, int32_t n_hot) {
+void llama_context::init_draft_vocab(const char * path, int32_t n_hot, size_t * dry_bytes) {
     const int64_t n_vocab = model.vocab.n_tokens();
 
     // DSpark drafters (Inkling2 Markov rank > 0, or a markov_w1 head) keep their own shortlist path below
@@ -2809,6 +2845,10 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot) {
     // [HEADTIERS] a tiered target head: the compact shortlist head is assembled from the tiers through the map (same-type
     // tiers: raw row copies, equal to the single head's rows); the DSpark graph scores it as a compact head.
     // LLAMA_DRAFT_VOCAB_COMPACT=0 keeps no shortlist (the drafter scores the full tiered head).
+    if (dry_bytes != nullptr && (tiered != nullptr || (model.arch == LLM_ARCH_DFLASH && model.dspine_codebook != nullptr))) {
+        *dry_bytes = 0; // dry sizing covers the in-model MTP compact head only
+        return;
+    }
     if (tiered != nullptr) {
         const char * cenv = getenv("LLAMA_DRAFT_VOCAB_COMPACT");
         ggml_backend_buffer_type_t hb = ggml_backend_buffer_get_type(head->buffer);
@@ -3002,7 +3042,7 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot) {
         const bool is_exl3 = ggml_exl3_bits(head->type) != 0;
         const bool is_ai   = ggml_ai4_rate(head->type) != 0 || ggml_ait_rate(head->type) != 0 || head->type == GGML_TYPE_AI65NL; // AI+ tiles too
         const bool full_head = llama_draft_vocab_full_head(head);
-        const bool want = !head_model->no_alloc() && !head_model->hadamard_rotations.count(head) &&
+        const bool want = (dry_bytes != nullptr || !head_model->no_alloc()) && !head_model->hadamard_rotations.count(head) &&
                 !full_head && n_sel < head->ne[1] && (force == 1 || (force != 0 && (is_exl3 || is_ai)));
         if (full_head) {
             LLAMA_LOG_WARN("%s: draft shortlist uses existing %s head (%s), no compact weight copy\n",
@@ -3059,6 +3099,15 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot) {
         }
     }
     const bool use_compact = compact_type != GGML_TYPE_COUNT;
+    if (dry_bytes != nullptr) {
+        // the same id map + compact head the live pass allocates on the head's buffer type
+        ggml_backend_buffer_type_t dbt = ggml_backend_buffer_get_type(head->buffer);
+        const size_t align = ggml_backend_buft_get_alignment(dbt);
+        auto pad = [&](size_t v) { return align > 1 ? GGML_PAD(v, align) : v; };
+        *dry_bytes = pad((size_t) n_sel * sizeof(int32_t)) +
+                (use_compact ? pad(ggml_row_size(compact_type, head->ne[0]) * (size_t) n_sel) : 0);
+        return;
+    }
     if (use_compact && n_hot > 0) {
         // the hot tail repoints ids at request boundaries; the compact rows are built once at load
         LLAMA_LOG_WARN("%s: the %d adaptive hot slots are disabled with the compact draft head (static map)\n", __func__, n_hot);
@@ -14992,6 +15041,14 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
     if (draft_one_card_buf != nullptr && draft_one_card_mirrored_bytes > 0) {
         ggml_backend_buffer_type_t dbuft = ggml_backend_buffer_get_type(draft_one_card_buf.get());
         ret[dbuft].model += draft_one_card_mirrored_bytes;
+    }
+    // ... and its draft shortlist (id map + compact head): live buffer size, or the fit pass estimate
+    if (draft_one_card_dev != nullptr) {
+        if (draft_vocab.buf != nullptr) {
+            ret[ggml_backend_buffer_get_type(draft_vocab.buf.get())].model += ggml_backend_buffer_get_size(draft_vocab.buf.get());
+        } else if (draft_one_card_vocab_est_bytes > 0) {
+            ret[ggml_backend_dev_buffer_type(draft_one_card_dev)].model += draft_one_card_vocab_est_bytes;
+        }
     }
     // [FOLDAHEAD] LLAMA_GDN_FOLD_AHEAD=1: the fold graph's buffer (live size once allocated, else the worst case) plus a
     // fixed allowance for the extra backend instance (its stream and pool scratch; 32 MiB, an ESTIMATE: the gate's

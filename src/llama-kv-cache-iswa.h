@@ -108,6 +108,7 @@ public:
 
     bool sync_shared_mirrors(llama_context * ctx_other) override;
     size_t shared_mirror_bytes() const override;
+    bool shared_meta_all_mirrored() const override;
 
     //
     // llama_kv_cache_iswa specific API

@@ -958,6 +958,8 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             GGML_ASSERT(src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
             GGML_ASSERT(src_ss[2].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
             GGML_ASSERT(tensor->src[4] == nullptr || src_ss[4].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+            // SJ-KVaRN (src[5] body, src[6] descriptor): replicated attention needs the whole body on every device
+            GGML_ASSERT(!ggml_flash_attn_ext_is_sj_kvarn(tensor) || src_ss[5].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
             return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
         }
 
@@ -968,6 +970,11 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
                 src_ss[2].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED;
         GGML_ASSERT(kv_split || kv_mirrored);
         GGML_ASSERT(tensor->src[4] == nullptr || src_ss[4].axis == GGML_BACKEND_SPLIT_AXIS_0);
+        // SJ-KVaRN: a head-split K/V (LLAMA_TSPLIT_SJKV_HEADS) needs the body split by the same heads (axis 0 of the
+        // (group, head) record rows; the share is checked against the other split srcs after this handler)
+        GGML_ASSERT(!ggml_flash_attn_ext_is_sj_kvarn(tensor) || src_ss[6].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+        GGML_ASSERT(!ggml_flash_attn_ext_is_sj_kvarn(tensor) ||
+                src_ss[5].axis == (kv_split ? GGML_BACKEND_SPLIT_AXIS_0 : GGML_BACKEND_SPLIT_AXIS_MIRRORED));
         return {GGML_BACKEND_SPLIT_AXIS_1, {0}, {1}, 1};
     };
 
@@ -1296,11 +1303,21 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
                 split_state = handle_per_row(src_ss);
             } break;
             case GGML_OP_SJKVARN_SEAL: {
-                // the seal packs whole KV heads into the mirrored body, so the attention subgraph runs replicated
-                GGML_ASSERT(src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
-                GGML_ASSERT(src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+                // the seal packs whole KV heads into the body: mirrored K/V rows -> mirrored body (attention replicated);
+                // K/V rows split by whole heads on axis 0 (LLAMA_TSPLIT_SJKV_HEADS) -> every device seals its own heads
+                // into its slice of the body, records indexed (group, local head); the body is split on axis 0 in the
+                // same proportion (checked against both sources below)
                 GGML_ASSERT(tensor->src[2] == nullptr || src_ss[2].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
-                split_state = {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
+                if (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
+                    GGML_ASSERT(src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+                    split_state = {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
+                } else {
+                    GGML_ASSERT(src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_0 && src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_0);
+                    GGML_ASSERT(split_states_equal(src_ss[0], src_ss[1]));
+                    GGML_ASSERT(tensor->view_src == nullptr ||
+                            ggml_backend_meta_get_split_state(stc, tensor->view_src, assume_sync).axis == GGML_BACKEND_SPLIT_AXIS_0);
+                    split_state = {GGML_BACKEND_SPLIT_AXIS_0, {0}, {1}, 1};
+                }
             } break;
             case GGML_OP_DEPTH_MIX:
             case GGML_OP_LOOP_GATE:

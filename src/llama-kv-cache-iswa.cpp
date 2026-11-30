@@ -531,6 +531,11 @@ bool llama_kv_cache_iswa::sync_shared_mirrors(llama_context * ctx_other) {
     return synced;
 }
 
+bool llama_kv_cache_iswa::shared_meta_all_mirrored() const {
+    return kv_base->shared_meta_all_mirrored() && kv_swa->shared_meta_all_mirrored() &&
+           (!kv_swa_mid || kv_swa_mid->shared_meta_all_mirrored());
+}
+
 size_t llama_kv_cache_iswa::shared_mirror_bytes() const {
     size_t bytes = kv_base->shared_mirror_bytes() + kv_swa->shared_mirror_bytes();
     if (kv_swa_mid) {

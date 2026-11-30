@@ -431,6 +431,16 @@ llama_model * llama_model_create(llama_model_loader & ml, const llama_model_para
     return llama_model_create(arch, params);
 }
 
+bool llama_tsplit_sjkv_heads_enabled() {
+    static const bool on = [] { const char * e = getenv("LLAMA_TSPLIT_SJKV_HEADS"); return e && atoi(e) != 0; }();
+    return on;
+}
+
+// LLAMA_TSPLIT_SJKV_HEADS: the architectures whose SJ-KVaRN attention can be head-split (Qwen 3.5 family layout)
+static bool llama_tsplit_sjkv_arch(llm_arch arch) {
+    return arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN4EXP;
+}
+
 struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const struct ggml_tensor * tensor, void * userdata) {
     const llama_meta_device_get_split_state_userdata * ud = (const llama_meta_device_get_split_state_userdata *) userdata;
     const llama_hparams & hparams = ud->model->hparams;
@@ -484,6 +494,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     static const std::regex pattern_qkv_bias        ("blk\\.\\d*\\.attn_qkv.bias");
     static const std::regex pattern_qk_norm         ("blk\\.\\d*\\.attn_(q|k)_norm\\.weight");
     static const std::regex pattern_kv_cache        ("cache_(k|v)_l\\d*");
+    static const std::regex pattern_sj_body         ("cache_sj_kvarn_l\\d+"); // SJ-KVaRN sealed record pool of a trunk layer
     static const std::regex pattern_idx_cache       ("cache_idx_(k|v)_l\\d*");
     static const std::regex pattern_dsv4_state      ("dsv4_(csa|hca|lid)_state_(kv|score)_l\\d*");
     static const std::regex pattern_attn_sinks      ("blk\\.\\d*\\.attn_sinks.weight");
@@ -656,6 +667,13 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         // the PLE table is model-level and its conv is mirrored, so every device runs the whole conv and needs the whole history
         if (std::regex_match(tensor_name, pattern_ple_r_cache)) {
             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+        }
+
+        // LLAMA_TSPLIT_SJKV_HEADS: the 2-D SJ-KVaRN body [rec_bytes*n_head_kv, n_groups] splits on axis 0 like cache_k
+        // (same reference tensor, so the same KV-head units); the rule after the mirror rules keeps it mirrored unless
+        // the layer's attention is head-split
+        if (llama_tsplit_sjkv_heads_enabled() && llama_tsplit_sjkv_arch(ud->model->arch) && std::regex_match(tensor_name, pattern_sj_body)) {
+            return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "attn_output.weight", "attn_output_a.weight");
         }
 
         // standard attention
@@ -929,6 +947,26 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         }
         return h;
     };
+    // LLAMA_TSPLIT_SJKV_HEADS: a trunk full-attention layer of an SJ-KVaRN model keeps its attention split by KV heads
+    // when every device gets the same whole number of AI+ head units (the descriptor carries one per-device head count)
+    const bool sjkv_arch = llama_tsplit_sjkv_arch(ud->model->arch);
+    auto sjkv_heads = [&](uint32_t il) -> bool {
+        if (!llama_tsplit_sjkv_heads_enabled() || !ud->sj_kvarn || !sjkv_arch || ud->n_devices < 2 ||
+                il >= hparams.n_layer() || hparams.is_recr(il) || hparams.n_head_kv(il) == 0) {
+            return false;
+        }
+        if (int64_t(hparams.n_head_kv(il)) % (ai_attn_heads(il) * int64_t(ud->n_devices)) != 0) {
+            return false;
+        }
+        if (const float * ts = ud->model->tensor_split(); ts != nullptr) {
+            for (size_t j = 1; j < ud->n_devices; j++) {
+                if (ts[j] != ts[0]) {
+                    return false; // uneven -ts: per-device head counts would differ
+                }
+            }
+        }
+        return true;
+    };
 
     auto get_split_granularity = [&](int64_t blck_size, uint32_t il, const std::vector<std::pair<int64_t, uint32_t>> & segments) -> std::vector<int64_t> {
         // for better performance it may make sense to round up blck_size to a higher power of 2 so that more efficient kernels can be used
@@ -1074,6 +1112,11 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                 const bool is_v = tensor_name.find("attn_v") != std::string::npos || tensor_name.find("cache_v") != std::string::npos;
                 return {is_v ? granularity_v : granularity_kv};
             }
+            if (std::regex_match(tensor_name, pattern_sj_body)) {
+                // whole KV-head units of records: the heads of one cache_k unit times the record bytes per head
+                GGML_ASSERT(segments.size() == 1 && tensor->ne[0] % hparams.n_head_kv(il) == 0);
+                return {(granularity_kv / hparams.n_embd_head_k(il)) * (tensor->ne[0] / hparams.n_head_kv(il))};
+            }
             if (std::regex_match(tensor_name, pattern_qkv_weight) || std::regex_match(tensor_name, pattern_qkv_bias)) {
                 // fused full attention layers need Q gate tensors handled like above:
                 // TODO: deduplicate condition [TAG_SPLIT_QGATE_QWEN]
@@ -1170,7 +1213,13 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
 
     // SJ-KVaRN seals whole KV heads into a mirrored body and its attention kernels index records from head 0,
     // so the attention subgraph runs replicated on every device; the FFN stays tensor-split
-    if (ud->sj_kvarn && is_attention_tensor && !hparams.is_recr(tc.il)) {
+    // LLAMA_TSPLIT_SJKV_HEADS=1: head-split layers keep the split (the KV cache sizes the body per device and gives the
+    // attention a per-device head count)
+    const bool sjkv_split = sjkv_heads(tc.il);
+    if (ud->sj_kvarn && is_attention_tensor && !hparams.is_recr(tc.il) && !sjkv_split) {
+        tc.axis = GGML_BACKEND_SPLIT_AXIS_MIRRORED;
+    }
+    if (llama_tsplit_sjkv_heads_enabled() && !sjkv_split && std::regex_match(tensor_name, pattern_sj_body)) {
         tc.axis = GGML_BACKEND_SPLIT_AXIS_MIRRORED;
     }
 

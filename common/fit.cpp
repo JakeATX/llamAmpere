@@ -647,7 +647,7 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
                 break;
             }
         }
-        if (!matched) {
+        if (!matched && !common_get_env("GGML_TS_DRAFT_ONE_CARD").empty()) {
             // single-card drafter buffers (GGML_TS_DRAFT_ONE_CARD) live on a simple GPU behind a Meta device:
             // fold context-owned mirrored weights (mb.model) into fixed compute so shares_model does not zero
             // them and n_ctx scaling does not distort them
@@ -979,6 +979,8 @@ static void common_params_fit_impl(
     const bool sm_tensor = mparams->split_mode == LLAMA_SPLIT_MODE_TENSOR;
     // under tensor split every model load (the measurement loads, the drafter) makes its own meta device: match those by
     // type, and also match a single-card drafter device (GGML_TS_DRAFT_ONE_CARD / -devd) against its parent meta device
+    // only with GGML_TS_DRAFT_ONE_CARD set: flag-off -sm tensor + -devd keeps the old matching
+    const bool ts_draft_one_card = !common_get_env("GGML_TS_DRAFT_ONE_CARD").empty();
     auto meta_contains = [](ggml_backend_dev_t meta_dev, ggml_backend_dev_t simple_dev) {
         if (ggml_backend_dev_type(meta_dev) != GGML_BACKEND_DEVICE_TYPE_META) {
             return false;
@@ -995,7 +997,7 @@ static void common_params_fit_impl(
         return a == b || (sm_tensor && (
                 (ggml_backend_dev_type(a) == GGML_BACKEND_DEVICE_TYPE_META &&
                  ggml_backend_dev_type(b) == GGML_BACKEND_DEVICE_TYPE_META) ||
-                meta_contains(b, a) || meta_contains(a, b)));
+                (ts_draft_one_card && (meta_contains(b, a) || meta_contains(a, b)))));
     };
     if (sm_tensor && common_get_env("LLAMA_FIT_SM_TENSOR") == "0") {
         throw common_params_fit_exception("llama_params_fit is not implemented for SPLIT_MODE_TENSOR, abort");

@@ -218,7 +218,10 @@ public:
               ggml_backend_dev_t   dev_override = nullptr);
 
     ~llama_kv_cache() {
-        if (other && !shared_kv_mirrors.empty() && other->shared_mirror_refs > 0) {
+        if (other && shared_mirror_slot >= 0 && other->shared_mirror_refs > 0) {
+            auto & sub = other->shared_mirror_subs[(size_t) shared_mirror_slot];
+            sub.active = false;
+            sub.rows.clear();
             other->shared_mirror_refs--;
         }
         scratch_cancel();
@@ -260,6 +263,9 @@ public:
     bool sj_kvarn_swa_can_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) const;
     bool sync_shared_mirrors(llama_context * ctx_other) override;
     size_t shared_mirror_bytes() const override { return shared_kv_mirror_bytes; }
+    bool shared_meta_all_mirrored() const override { return !shared_meta_unmirrored; }
+    // target side: every mirroring drafter re-copies its whole mirror at its next sync
+    void shared_mirror_mark_all();
 
     // state write/load
 
@@ -673,6 +679,11 @@ private:
     uint32_t sj_kvarn_n_groups_seal = 0; // static per-ubatch seal launch size
     bool     sj_kvarn_fused_rot_on  = false; // #139, see sj_kvarn_fused_rot()
     bool     sj_kvarn_kunrot_on     = false; // INKKV candidate A, see sj_kvarn_kunrot()
+    // LLAMA_TSPLIT_SJKV_HEADS (-sm tensor): KV heads per device when the attention layers and their ring/body are split by
+    // heads (0 = not split); the descriptor then carries this count, records are (group, local head) on each device
+    uint32_t sj_kvarn_hkv_local     = 0;
+    uint32_t sj_kvarn_desc_hkv() const;
+    size_t   sj_kvarn_sink_io_bytes(uint32_t n_sink, const ggml_tensor * t) const; // F16 sink state bytes (whole rows when head-split)
     void sj_wush_upload(); // (re)upload sj_wush_host into the transform tensors
     std::map<int32_t, sj_wush_layer> sj_wush;  // EXPERIMENTAL WUSH-KV, see get_sj_wush()
     std::map<int32_t, std::vector<float>> sj_wush_host; // file contents per layer (AQ|AK|AV|AO), uploaded after the buffer clear
@@ -902,10 +913,16 @@ private:
     std::vector<shared_kv_mirror>              shared_kv_mirrors;
     size_t                                     shared_kv_mirror_bytes = 0;
     std::vector<uint8_t>                       shared_mirror_tmp;
-    int                                        shared_mirror_refs = 0;
-    bool                                       shared_dirty_all = false;
+    int                                        shared_mirror_refs = 0;   // target: active mirroring drafter caches
+    struct shared_mirror_sub {
+        bool                                       active    = false;
+        bool                                       dirty_all = true;
+        std::vector<std::pair<uint32_t, uint32_t>> rows; // (stream, cell)
+    };
+    std::vector<shared_mirror_sub>             shared_mirror_subs;       // target: one dirty list per drafter cache
+    int                                        shared_mirror_slot = -1;  // drafter: its index in other->shared_mirror_subs
     bool                                       in_prepare = false;
-    std::vector<std::pair<uint32_t, uint32_t>> shared_dirty_rows; // (stream, cell)
+    bool                                       shared_meta_unmirrored = false; // a shared layer still reads Meta KV
 
     std::shared_ptr<llama_kv_cells_vec> v_cells_impl;
 

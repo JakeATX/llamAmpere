@@ -4,6 +4,7 @@
 #include "ggml-backend-impl.h"
 
 #include <cstddef>
+#include <cstdint>
 
 // Opaque pipeline context -- owns all pinned buffers, streams, and events.
 struct ggml_cuda_ar_pipeline;
@@ -32,6 +33,12 @@ GGML_BACKEND_API bool ggml_cuda_ar_allreduce(
 // never equals last_slot (1 or 2). Eager lockstep ARs stay in slots {1, 2}, so
 // eager <-> graph replay transitions need no host sync. No-ops when lockstep is off.
 GGML_BACKEND_API bool ggml_cuda_ar_pipeline_is_lockstep(const ggml_cuda_ar_pipeline * pipeline);
+
+// Bounded peer wait (GGML_CUDA_AR_TIMEOUT_MS=<ms>, default off): bitmask of ranks
+// whose AR kernel gave up waiting for the peer (bits 0-7 chunked kernel, 8-15
+// lockstep kernel).  0 when no timeout fired or the bound is off.  The next
+// ggml_cuda_ar_allreduce() aborts with a named message when it is nonzero.
+GGML_BACKEND_API uint32_t ggml_cuda_ar_pipeline_error(const ggml_cuda_ar_pipeline * pipeline);
 GGML_BACKEND_API void ggml_cuda_ar_lockstep_capture_begin(ggml_cuda_ar_pipeline * pipeline, int n_ar);
 GGML_BACKEND_API void ggml_cuda_ar_lockstep_capture_end(ggml_cuda_ar_pipeline * pipeline);
 GGML_BACKEND_API void ggml_cuda_ar_lockstep_note_graph_replay(ggml_cuda_ar_pipeline * pipeline, int n_ar);

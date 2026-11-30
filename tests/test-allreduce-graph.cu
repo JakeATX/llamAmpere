@@ -7,7 +7,7 @@
 // Tests 120 x 20 KiB and 112 x 80 KiB FP32, odd AR counts (3, 113), bit-exactness
 // vs Arm A across many un-synced back-to-back replays, injected ~500 us random skew
 // on both GPU0 and GPU1, zero-sync eager <-> graph mixing, F32->BF16 / F16 / BF16
-// wire types, and stock multi-chunk wraparound regression.
+// wire types, stock multi-chunk wraparound regression, and (T5) GGML_CUDA_AR_TAGGED=1 tagged words vs stock BF16 wire.
 // Exits 77 when fewer than 2 CUDA GPUs are present; exits non-zero on any bitdiff or hang.
 
 #include "allreduce.cuh"
@@ -1322,12 +1322,296 @@ static uint64_t test_large_pool(
     return total_diffs;
 }
 
+// ---------------------------------------------------------------------------
+// T4 bounded peer wait (GGML_CUDA_AR_TIMEOUT_MS).  For the stock and the
+// lockstep chunked kernel:
+//   positive arm: 120 x 20 KiB eager chain with the bound on (200 ms) and a
+//     ~20 ms skew on GPU1 every 7th AR, bit-identical to the same chain with
+//     the bound off, error word 0;
+//   negative control: GPU1's stream is held by a gate kernel so its AR never
+//     starts; GPU0's AR must finish within a few bounds (no hang) with its
+//     error bit set; after the gate opens GPU1 completes and reports no error.
+// ---------------------------------------------------------------------------
+// T5: GGML_CUDA_AR_TAGGED=1 (tagged 64-bit words on the BF16 wire, stock chunked path) vs the stock BF16-wire kernel.
+// Bit-exact on both cards for decode sizes (20/80 KiB), odd tails (count % 4 = 1, 2, 3), a multi-chunk size (> 1 MiB of
+// tagged wire: copy threshold raised so it stays on the chunked path) and ~500 us random skew on either card; then
+// per-AR wall time of both pipelines on back-to-back chains of 120 x 20 KiB and 112 x 80 KiB (the microbench).
+static uint64_t test_tagged(
+        ggml_backend_t be[2],
+        cudaStream_t   streams[2],
+        HangWatchdog & watchdog,
+        int            timing_iters,
+        const uint64_t cycles_per_us[2],
+        uint64_t     * d_skew_sink[2]) {
+    const int devs[2] = { 0, 1 };
+    set_env_var("GGML_CUDA_AR_COPY_THRESHOLD", "8388608");
+    set_env_var("GGML_CUDA_AR_BF16_THRESHOLD", "1");
+    set_env_var("GGML_CUDA_TS_AR_POOL", nullptr);
+    set_env_var("GGML_CUDA_AR_LOCKSTEP", "0");
+    set_env_var("GGML_CUDA_AR_TAGGED", "0");
+    ggml_cuda_ar_pipeline * p_s = ggml_cuda_ar_pipeline_init(devs, 2);
+    set_env_var("GGML_CUDA_AR_TAGGED", "1");
+    ggml_cuda_ar_pipeline * p_t = ggml_cuda_ar_pipeline_init(devs, 2);
+    set_env_var("GGML_CUDA_AR_TAGGED", nullptr);
+    if (!p_s || !p_t) {
+        std::fprintf(stderr, "FAIL: tagged test pipeline init failed\n");
+        ggml_cuda_ar_pipeline_free(p_s);
+        ggml_cuda_ar_pipeline_free(p_t);
+        return 1;
+    }
+    std::mt19937_64 rng(20261129u);
+    uint64_t total = 0;
+    const int counts[] = { 5120, 20480, 5, 6, 7, 4099, 600000 };
+    for (const int count : counts) {
+        uint64_t diffs = 0;
+        for (const int n_ar : { 8, 3 }) {
+            for (int skew_dev = -1; skew_dev < 2; ++skew_dev) {
+                ChainBuffers cb(be, n_ar, count, GGML_TYPE_F32);
+                fill_typed_batch(cb, streams, 0x7a660000u ^ (uint32_t) (count * 31 + n_ar * 7 + skew_dev + 1));
+                std::vector<uint64_t> skew((size_t) n_ar, 0);
+                for (auto & c : skew) {
+                    c = (rng() % 500) * cycles_per_us[skew_dev > 0 ? 1 : 0];
+                }
+                std::vector<uint8_t> ref[2], out[2];
+                watchdog.begin("S_tagged_ref", "F32_bf16wire", n_ar);
+                cb.reset_work(streams);
+                sync_both(streams);
+                run_eager_chain(p_s, be, cb, streams, -1, nullptr, d_skew_sink);
+                sync_both(streams);
+                watchdog.end();
+                cb.download_work_bytes(ref, streams);
+                diffs += count_byte_elem_diffs(ref[0], ref[1], cb.elem_bytes, "tagged_ref_sym", true);
+
+                watchdog.begin("T_tagged", "F32_bf16wire", n_ar);
+                cb.reset_work(streams);
+                sync_both(streams);
+                run_eager_chain(p_t, be, cb, streams, skew_dev, skew_dev >= 0 ? &skew : nullptr, d_skew_sink);
+                sync_both(streams);
+                watchdog.end();
+                cb.download_work_bytes(out, streams);
+                diffs += count_byte_elem_diffs(out[0], ref[0], cb.elem_bytes, "tagged_dev0_vs_stock", true);
+                diffs += count_byte_elem_diffs(out[1], ref[0], cb.elem_bytes, "tagged_dev1_vs_stock", true);
+            }
+        }
+        std::printf("UNIT tagged count %d chains 8,3 skew none,dev0,dev1 bitdiff %llu\n", count, (unsigned long long) diffs);
+        std::fflush(stdout);
+        total += diffs;
+    }
+
+    // Interleave (review t5 r0 #1): one tagged pipeline whose small F32 ARs stay on the stock F32 wire
+    // (BF16_THRESHOLD 4096 B: 5 values = 20 B -> stock F32 kernel; 20,480 values -> tagged) and an async
+    // TS_AR_POOL=3 tagged pipeline (review #7); chains alternate small and large ARs on the same slot ring
+    // with skew on either card; every output is compared to the stock reference of the same chain.
+    for (int variant = 0; variant < 2; ++variant) {
+        set_env_var("GGML_CUDA_AR_BF16_THRESHOLD", variant == 0 ? "4096" : "1");
+        set_env_var("GGML_CUDA_TS_AR_POOL", variant == 0 ? nullptr : "3");
+        set_env_var("GGML_CUDA_AR_TAGGED", "1");
+        ggml_cuda_ar_pipeline * p_x = ggml_cuda_ar_pipeline_init(devs, 2);
+        set_env_var("GGML_CUDA_AR_TAGGED", "0");
+        ggml_cuda_ar_pipeline * p_r = ggml_cuda_ar_pipeline_init(devs, 2);
+        set_env_var("GGML_CUDA_AR_TAGGED", nullptr);
+        set_env_var("GGML_CUDA_TS_AR_POOL", nullptr);
+        if (!p_x || !p_r) {
+            std::fprintf(stderr, "FAIL: tagged interleave pipeline init failed\n");
+            ggml_cuda_ar_pipeline_free(p_x);
+            ggml_cuda_ar_pipeline_free(p_r);
+            total += 1;
+            continue;
+        }
+        uint64_t diffs = 0;
+        ChainBuffers small(be, 3, 5, GGML_TYPE_F32), large(be, 3, 20480, GGML_TYPE_F32);
+        fill_typed_batch(small, streams, 0x7a680000u ^ (uint32_t) variant);
+        fill_typed_batch(large, streams, 0x7a690000u ^ (uint32_t) variant);
+        std::vector<uint8_t> ref_s[2], ref_l[2], out_s[2], out_l[2];
+        small.reset_work(streams); large.reset_work(streams); sync_both(streams);
+        run_eager_chain(p_r, be, small, streams, -1, nullptr, d_skew_sink);
+        run_eager_chain(p_r, be, large, streams, -1, nullptr, d_skew_sink);
+        sync_both(streams);
+        small.download_work_bytes(ref_s, streams); large.download_work_bytes(ref_l, streams);
+        for (int round = 0; round < 6; ++round) {
+            const int skew_dev = round % 3 - 1;
+            std::vector<uint64_t> skew(3, 0);
+            for (auto & c : skew) {
+                c = (rng() % 500) * cycles_per_us[skew_dev > 0 ? 1 : 0];
+            }
+            small.reset_work(streams); large.reset_work(streams); sync_both(streams);
+            watchdog.begin("T_interleave", variant == 0 ? "F32wire+tagged" : "pool3_tagged", 6);
+            run_eager_chain(p_x, be, small, streams, skew_dev, skew_dev >= 0 ? &skew : nullptr, d_skew_sink);
+            run_eager_chain(p_x, be, large, streams, skew_dev, skew_dev >= 0 ? &skew : nullptr, d_skew_sink);
+            sync_both(streams);
+            watchdog.end();
+            small.download_work_bytes(out_s, streams); large.download_work_bytes(out_l, streams);
+            for (int d = 0; d < 2; ++d) {
+                diffs += count_byte_elem_diffs(out_s[d], ref_s[0], small.elem_bytes, "interleave_small", round == 0);
+                diffs += count_byte_elem_diffs(out_l[d], ref_l[0], large.elem_bytes, "interleave_large", round == 0);
+            }
+        }
+        std::printf("UNIT tagged %s rounds 6 bitdiff %llu\n", variant == 0 ? "interleave_f32wire_stock+tagged" : "async_pool3", (unsigned long long) diffs);
+        std::fflush(stdout);
+        total += diffs;
+        ggml_cuda_ar_pipeline_free(p_x);
+        ggml_cuda_ar_pipeline_free(p_r);
+    }
+    set_env_var("GGML_CUDA_AR_BF16_THRESHOLD", "1");
+    struct BenchCase { const char * name; int count; int n_ar; };
+    const BenchCase bc[] = { { "20KiB", 5120, 120 }, { "80KiB", 20480, 112 } };
+    for (const auto & b : bc) {
+        ChainBuffers cb(be, b.n_ar, b.count, GGML_TYPE_F32);
+        fill_typed_batch(cb, streams, 0x7a670000u ^ (uint32_t) b.count);
+        double us[2] = { 0.0, 0.0 };
+        for (int it = 0; it < timing_iters + 1; ++it) {
+            for (int j = 0; j < 2; ++j) {   // order S T, T S, S T ... (ABBA across iterations); iteration 0 = warm-up
+                const int arm = (it & 1) ? 1 - j : j;
+                ggml_cuda_ar_pipeline * p = arm == 0 ? p_s : p_t;
+                cb.reset_work(streams);
+                sync_both(streams);
+                watchdog.begin(arm == 0 ? "S_bench" : "T_bench", b.name, b.n_ar);
+                const auto t0 = std::chrono::steady_clock::now();
+                run_eager_chain(p, be, cb, streams, -1, nullptr, d_skew_sink);
+                sync_both(streams);
+                const auto t1 = std::chrono::steady_clock::now();
+                watchdog.end();
+                if (it > 0) {
+                    us[arm] += std::chrono::duration<double, std::micro>(t1 - t0).count();
+                }
+            }
+        }
+        const double s_us = us[0] / timing_iters / b.n_ar, t_us = us[1] / timing_iters / b.n_ar;
+        std::printf("ARBENCH TAGGED %s n %d stock_per_ar_us %.2f tagged_per_ar_us %.2f tagged_vs_stock %.3fx iters %d\n",
+                    b.name, b.n_ar, s_us, t_us, t_us > 0.0 ? s_us / t_us : 0.0, timing_iters);
+        std::fflush(stdout);
+    }
+    ggml_cuda_ar_pipeline_free(p_t);
+    ggml_cuda_ar_pipeline_free(p_s);
+    set_env_var("GGML_CUDA_AR_COPY_THRESHOLD", nullptr);
+    set_env_var("GGML_CUDA_AR_BF16_THRESHOLD", nullptr);
+    set_env_var("GGML_CUDA_AR_LOCKSTEP", nullptr);
+    return total;
+}
+
+static __global__ void k_gate(const volatile uint32_t * open_flag, uint64_t max_ns) {
+    uint64_t t0 = 0, t = 0;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
+    do {
+        __nanosleep(1000);
+        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    } while (*open_flag == 0 && t - t0 < max_ns);
+}
+
+static uint64_t test_timeout_control(
+        ggml_backend_t be[2], cudaStream_t streams[2], const uint64_t cycles_per_us[2],
+        uint64_t * d_skew_sink[2], HangWatchdog & watchdog) {
+    const int devs[2] = { 0, 1 };
+    uint64_t fails = 0;
+
+    uint32_t * h_gate = nullptr;
+    CUDA_CK(cudaSetDevice(1));
+    CUDA_CK(cudaHostAlloc(reinterpret_cast<void **>(&h_gate), 64, cudaHostAllocPortable | cudaHostAllocMapped));
+    uint32_t * d_gate = nullptr;
+    CUDA_CK(cudaHostGetDevicePointer(reinterpret_cast<void **>(&d_gate), h_gate, 0));
+
+    for (int ls = 0; ls < 2; ++ls) {
+        const char * arm = ls ? "lockstep" : "stock";
+        set_env_var("GGML_CUDA_AR_LOCKSTEP", ls ? "1" : "0");
+        set_env_var("GGML_CUDA_TS_AR_POOL", nullptr);
+        set_env_var("GGML_CUDA_AR_BF16_THRESHOLD", "0");
+        set_env_var("GGML_CUDA_AR_COPY_THRESHOLD", "1048576");
+        set_env_var("GGML_CUDA_AR_TIMEOUT_MS", nullptr);
+        ggml_cuda_ar_pipeline * p_ref = ggml_cuda_ar_pipeline_init(devs, 2);
+        set_env_var("GGML_CUDA_AR_TIMEOUT_MS", "200");
+        ggml_cuda_ar_pipeline * p_to = ggml_cuda_ar_pipeline_init(devs, 2);
+        set_env_var("GGML_CUDA_AR_TIMEOUT_MS", nullptr);
+        if (!p_ref || !p_to) {
+            std::fprintf(stderr, "FAIL: timeout-control %s pipeline init\n", arm);
+            return fails + 1;
+        }
+
+        // Positive arm.
+        {
+            ChainBuffers cb(be, 120, 5120);
+            std::vector<uint64_t> skew(cb.n_ar, 0);
+            for (int k = 0; k < cb.n_ar; k += 7) {
+                skew[k] = 20000ull * cycles_per_us[1];
+            }
+            std::vector<float> out_ref[2], out_to[2];
+            fill_full_range(cb, streams, 20261201u);
+            watchdog.begin(arm, "timeout-pos", cb.n_ar);
+            cb.reset_work(streams);
+            run_eager_chain(p_ref, be, cb, streams, 1, &skew, d_skew_sink);
+            cb.download_work(out_ref, streams);
+            cb.reset_work(streams);
+            run_eager_chain(p_to, be, cb, streams, 1, &skew, d_skew_sink);
+            cb.download_work(out_to, streams);
+            watchdog.end();
+            const uint64_t d = count_bitdiffs(out_to[0], out_ref[0], "timeout-pos-g0", true) +
+                               count_bitdiffs(out_to[1], out_ref[1], "timeout-pos-g1", true) +
+                               count_bitdiffs(out_to[0], out_to[1], "timeout-pos-g0g1", true);
+            const uint32_t err = ggml_cuda_ar_pipeline_error(p_to);
+            std::printf("TIMEOUT_POS %s n 120 bitdiff %llu err 0x%x %s\n", arm,
+                        (unsigned long long) d, err, (d == 0 && err == 0) ? "PASS" : "FAIL");
+            fails += (d != 0 || err != 0) ? 1 : 0;
+        }
+
+        // Negative control: GPU1 never arrives while the gate is closed.
+        {
+            ChainBuffers cb(be, 1, 5120);
+            fill_full_range(cb, streams, 20261202u);
+            cb.reset_work(streams);
+            sync_both(streams);
+            *(volatile uint32_t *) h_gate = 0;
+            CUDA_CK(cudaSetDevice(1));
+            k_gate<<<1, 1, 0, streams[1]>>>(d_gate, 30ull * 1000000000ull);
+            CUDA_CK(cudaGetLastError());
+
+            watchdog.begin(arm, "timeout-neg", 1);
+            const auto t0 = std::chrono::steady_clock::now();
+            ggml_tensor * pair[2] = { cb.t[0][0], cb.t[1][0] };
+            if (!ggml_cuda_ar_allreduce(p_to, be, pair)) {
+                std::fprintf(stderr, "FAIL: timeout-control %s allreduce returned false\n", arm);
+                return fails + 1;
+            }
+            // GPU0 must come back on its own; poll so a hang is measured, not waited out.
+            CUDA_CK(cudaSetDevice(0));
+            cudaError_t q = cudaErrorNotReady;
+            double ms0 = 0.0;
+            while ((q = cudaStreamQuery(streams[0])) == cudaErrorNotReady && ms0 < 10000.0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                ms0 = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            }
+            ms0 = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            const uint32_t err_closed = ggml_cuda_ar_pipeline_error(p_to);
+            *(volatile uint32_t *) h_gate = 1;
+            CUDA_CK(cudaSetDevice(1));
+            CUDA_CK(cudaStreamSynchronize(streams[1]));
+            watchdog.end();
+            const uint32_t err_open = ggml_cuda_ar_pipeline_error(p_to);
+            const uint32_t want     = ls ? (1u << 8) : 1u; // rank 0 only
+            const bool ok = q == cudaSuccess && ms0 >= 150.0 && ms0 < 2000.0 && err_closed == want && err_open == want;
+            std::printf("TIMEOUT_NEG %s gpu0_return_ms %.1f (bound 200, 150..2000) err_closed 0x%x err_after_release 0x%x want 0x%x %s\n",
+                        arm, ms0, err_closed, err_open, want, ok ? "PASS" : "FAIL");
+            fails += ok ? 0 : 1;
+        }
+        std::fflush(stdout);
+
+        ggml_cuda_ar_pipeline_free(p_to);
+        ggml_cuda_ar_pipeline_free(p_ref);
+    }
+
+    CUDA_CK(cudaFreeHost(h_gate));
+    set_env_var("GGML_CUDA_AR_LOCKSTEP", nullptr);
+    set_env_var("GGML_CUDA_AR_BF16_THRESHOLD", nullptr);
+    set_env_var("GGML_CUDA_AR_COPY_THRESHOLD", nullptr);
+    return fails;
+}
+
 int main(int argc, char ** argv) {
     int  replays      = 10000;
     int  timing_iters = 50;
     int  timeout_s    = 60;
     bool check_gate   = false;
     bool neg_control  = false;
+    bool to_control   = false;
+    bool tagged_only  = false;
     if (const char * e = std::getenv("GGML_TEST_AR_NEG_CONTROL"); e != nullptr && std::atoi(e) != 0) {
         neg_control = true;
     }
@@ -1343,8 +1627,12 @@ int main(int argc, char ** argv) {
             check_gate = true;
         } else if (std::strcmp(argv[i], "--neg-control") == 0) {
             neg_control = true;
+        } else if (std::strcmp(argv[i], "--timeout-control") == 0) {
+            to_control = true;
+        } else if (std::strcmp(argv[i], "--tagged") == 0) {
+            tagged_only = true;
         } else {
-            std::fprintf(stderr, "Usage: %s [--replays N] [--iters N] [--timeout SEC] [--check-gate] [--neg-control]\n", argv[0]);
+            std::fprintf(stderr, "Usage: %s [--replays N] [--iters N] [--timeout SEC] [--check-gate] [--neg-control] [--timeout-control] [--tagged]\n", argv[0]);
             return 1;
         }
     }
@@ -1415,6 +1703,36 @@ int main(int argc, char ** argv) {
 
     HangWatchdog watchdog(timeout_s);
     uint64_t total_bitdiff = 0;
+
+    if (tagged_only) {
+        // T5 mode: tagged words bit-exact vs stock BF16 wire + per-AR microbench.
+        const uint64_t tg = test_tagged(be, streams, watchdog, timing_iters, cycles_per_us, d_skew_sink);
+        std::printf("TAGGED %s (bitdiff %llu)\n", tg == 0 ? "PASS" : "FAIL", (unsigned long long) tg);
+        for (int d = 0; d < 2; ++d) {
+            CUDA_CK(cudaSetDevice(d));
+            CUDA_CK(cudaFree(d_skew_sink[d]));
+        }
+        ggml_cuda_ar_pipeline_free(p_ls);
+        ggml_cuda_ar_pipeline_free(p_stock);
+        ggml_backend_free(be[0]);
+        ggml_backend_free(be[1]);
+        return tg != 0 ? 1 : 0;
+    }
+
+    if (to_control) {
+        // T4 mode: bounded peer wait positive arm + never-arriving-peer negative control.
+        const uint64_t to_fails = test_timeout_control(be, streams, cycles_per_us, d_skew_sink, watchdog);
+        std::printf("TIMEOUT_CONTROL %s (fails %llu)\n", to_fails == 0 ? "PASS" : "FAIL", (unsigned long long) to_fails);
+        for (int d = 0; d < 2; ++d) {
+            CUDA_CK(cudaSetDevice(d));
+            CUDA_CK(cudaFree(d_skew_sink[d]));
+        }
+        ggml_cuda_ar_pipeline_free(p_ls);
+        ggml_cuda_ar_pipeline_free(p_stock);
+        ggml_backend_free(be[0]);
+        ggml_backend_free(be[1]);
+        return to_fails != 0 ? 1 : 0;
+    }
 
     if (neg_control) {
         // Negative-control mode: intentionally omits the cross-stream fence in the
@@ -1487,6 +1805,9 @@ int main(int argc, char ** argv) {
 
     // Stock multi-chunk wraparound regression check (TSPMAX-B3 / Bug a).
     total_bitdiff += test_stock_multichunk_wrap(be, streams, watchdog);
+
+    // T5: tagged words (GGML_CUDA_AR_TAGGED=1) bit-exact vs stock BF16 wire.
+    total_bitdiff += test_tagged(be, streams, watchdog, timing_iters, cycles_per_us, d_skew_sink);
 
     // L1: larger AR slot pool + event-driven cudaStreamWaitEvent (wrap + skew + cap + mix + L01).
     total_bitdiff += test_large_pool(p_stock, be, streams, timing_iters, cycles_per_us, d_skew_sink, watchdog);

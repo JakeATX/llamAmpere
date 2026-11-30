@@ -88,7 +88,9 @@ static __global__ void ggml_cuda_ar_lockstep_kernel(
         int                           count,
         uint32_t       * __restrict__ dev_counter_mine,
         uint32_t       *              arrival_mine,
-        const uint32_t *              arrival_other) {
+        const uint32_t *              arrival_other,
+        uint64_t                      timeout_ns,
+        uint32_t       *              err_mine) {
 
     constexpr int ELEMS_PER_VEC = ggml_cuda_get_max_cpy_bytes() / sizeof(T_wire);
     constexpr int ARRIVAL_WORDS = (int) (GGML_CUDA_AR_LOCKSTEP_ARRIVAL_STRIDE / sizeof(uint32_t));
@@ -141,14 +143,22 @@ static __global__ void ggml_cuda_ar_lockstep_kernel(
 
     // Phase 2: thread 0 publishes next_tok with system-scope release, spins on
     // peer's counter with backoff, then acquires strictly BEFORE __syncthreads().
+    // A bounded wait (timeout_ns > 0) that expires skips Phase 3 for the block.
+    __shared__ int s_timed_out;
     if (tid == 0) {
         uint32_t       * my_slot    = arrival_mine  + bid * ARRIVAL_WORDS;
         const uint32_t * other_slot = arrival_other + bid * ARRIVAL_WORDS;
 
         ggml_cuda_ar_ls_store_release_sys(my_slot, next_tok);
 
+        int            timed_out = 0;
+        const uint64_t t0        = timeout_ns != 0 ? ggml_cuda_ar_wall_ns() : 0;
         int spins = 0;
         while (ggml_cuda_ar_ls_load_relaxed_sys(other_slot) != next_tok) {
+            if (ggml_cuda_ar_wait_expired(t0, timeout_ns, err_mine, GGML_CUDA_AR_ERR_LOCKSTEP)) {
+                timed_out = 1;
+                break;
+            }
 #ifdef GGML_USE_HIP
             // s_sleep needs a constant argument
             if (spins < 32) {
@@ -169,9 +179,14 @@ static __global__ void ggml_cuda_ar_lockstep_kernel(
         }
 
         ggml_cuda_ar_ls_fence_acq_rel_sys();
+        s_timed_out = timed_out;
     }
 
     __syncthreads();
+
+    if (s_timed_out) {
+        return; // peer never arrived: recvbuf keeps the local partial, host aborts on the error word
+    }
 
     // Phase 3: load peer T_wire vectors bypassing L1, round local sendbuf
     // through T_wire for bit-equivalence, sum in FP32, and store to recvbuf.
@@ -245,6 +260,8 @@ void ggml_cuda_ar_lockstep_launch(
         uint32_t       * dev_counter_mine,
         uint32_t       * arrival_mine,
         const uint32_t * arrival_other,
+        uint64_t         timeout_ns,
+        uint32_t       * err_mine,
         cudaStream_t     stream) {
     const size_t wire_elem_bytes = use_bf16 ? sizeof(nv_bfloat16) : ggml_type_size(input_type);
     int n_blocks = 1;
@@ -260,7 +277,9 @@ void ggml_cuda_ar_lockstep_launch(
         count, \
         dev_counter_mine, \
         arrival_mine, \
-        arrival_other)
+        arrival_other, \
+        timeout_ns, \
+        err_mine)
 
     if (use_bf16) {
         GGML_ASSERT(input_type == GGML_TYPE_F32);
@@ -287,7 +306,7 @@ void ggml_cuda_ar_lockstep_grid(size_t, size_t, int * n_blocks_out, int * block_
 
 void ggml_cuda_ar_lockstep_launch(
         ggml_type, bool, const void *, void *, void *, const void *, int,
-        uint32_t *, uint32_t *, const uint32_t *, cudaStream_t) {
+        uint32_t *, uint32_t *, const uint32_t *, uint64_t, uint32_t *, cudaStream_t) {
     GGML_ABORT("allreduce-lockstep: unsupported on MUSA");
 }
 
