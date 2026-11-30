@@ -2,7 +2,32 @@
 
 llamAmpere is based on mainline llama.cpp (v1.0), tuned for NVIDIA RTX 30-series Ampere cards. With 1.0 we prioritize keeping up with mainline. It includes TheTom TurboQuant work, credited below.
 
-It runs Qwen3.8 models, including Qwen3.8-27B with its built-in MTP draft head (a small helper that guesses several words ahead so the model writes faster) and Qwen3.8 Flash-Next.
+It runs Inkling 2 Mini (24, 12, 10 and 8 GB cards, with image input), Qwen3.8 models, including Qwen3.8-27B with its built-in MTP draft head (a small helper that guesses several words ahead so the model writes faster) and Qwen3.8 Flash-Next, and Gemma 4 31B.
+
+## What's new in v0.7.5.3
+
+- Gemma 4 31B can use our SJ-KVaRN 4-bit cache (`-ctk sjkvarn4 -ctv sjkvarn4 -fa on`), including its MTP drafter. At 40,960 context that is 738 MiB less peak memory than a q8_0 cache (18,425 vs 19,163 MiB, Gemma 4 31B IQ4_XS, RTX 3090 at 300 W). Prompt reading with SJ-KVaRN on Gemma 4 is slower than q8_0 in this release (0.68x at 32K). Qwen3.8 27B and Inkling 2 Mini are unchanged. [Release notes](https://github.com/JakeATX/llamAmpere/releases/tag/v0.7.5.3).
+
+## What's new in v0.7.5.2
+
+- Faster Qwen3.8 27B on two cards with `--split-mode tensor`: the MTP drafter samples on the GPU and scores a 24,576-token shortlist. Decode is +3.2% at a 100K prompt (94.57 -> 97.61 tokens/s) and +8.2% at 3K-6K (2x RTX 3090 at 300 W, 27B AI4 + MTP, temperature 1, 6 seeds). `--preset 24dense --split-mode tensor` starts again and sizes the context against the smaller card. One card is unchanged. [Release notes](https://github.com/JakeATX/llamAmpere/releases/tag/v0.7.5.2).
+
+## What's new in v0.7.5.1
+
+- Fix: Inkling 2 Mini with two or more requests at once (`--parallel 2` or more) could return HTTP 500 ("non-finite logits") or a wrong reply in v0.7.5. One request at a time was never affected. [Release notes](https://github.com/JakeATX/llamAmpere/releases/tag/v0.7.5.1).
+
+## What's new in v0.7.5
+
+- Inkling 2 Mini is faster on 24 GB cards: a 100K-token prompt is read at 2,512 tokens/s instead of 1,732 (RTX 3090 Ti at 350 W), and decode is 4 to 12% faster, with the same files, commands and the same or better quality. 8, 10 and 12 GB cards are the same speed or up to 4% faster.
+- Images work on every preset, now including Qwen 27B with its drafter (`--preset 24dense`). Long reasoning is no longer cut off at 3/4 of `max_tokens`, and `--preset 24ink` finds the published drafter file on its own. [Release notes](https://github.com/JakeATX/llamAmpere/releases/tag/v0.7.5).
+
+## What's new in v0.7.4.1
+
+- Image input for Inkling 2 Mini on every card (24, 12, 10 and 8 GB): add `--mmproj mmproj-Inkling-2-Mini-F16.gguf` and send `image_url` parts in `/v1/chat/completions`. On 8, 10 and 12 GB cards the vision part runs on the CPU so text speed is unchanged. Adds a new 12 GB file. [Release notes](https://github.com/JakeATX/llamAmpere/releases/tag/v0.7.4.1).
+
+## What's new in v0.7.4
+
+- Inkling 2 Mini for RTX 30-series cards with 24, 12, 10 and 8 GB: `--preset 24ink` runs the whole model on the card with a speculative drafter; `--preset 12ink`, `10ink` and `8ink` keep the most-used experts on the card and read the rest from system RAM, with prompts read on the GPU. See the Inkling quick start below. [Release notes](https://github.com/JakeATX/llamAmpere/releases/tag/v0.7.4).
 
 ## What's new in v0.7.2.1
 
