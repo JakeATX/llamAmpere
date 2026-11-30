@@ -5633,6 +5633,11 @@ static bool cpuref2_f32g_on() {
     }();
     return on;
 }
+// GGML_CUDA_F32_GEMM=2: the plain node-by-node evaluation only, usual GEMM kernels (control arm for =1)
+static bool cpuref2_plain_only() {
+    static const bool v = [] { const char * e = getenv("GGML_CUDA_F32_GEMM"); return e != nullptr && atoi(e) == 2; }();
+    return v;
+}
 struct cpuref2_f32g_stats {
     std::atomic<long long> nodes{0}, hooked{0}, skipped{0}, missed{0};
     std::mutex mu;
@@ -5801,7 +5806,7 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             }
         }
     }
-    if (cpuref2_f32g_on() && cpuref2_f32g_forward(ctx, dst)) {
+    if (cpuref2_f32g_on() && !cpuref2_plain_only() && cpuref2_f32g_forward(ctx, dst)) {
         return true;
     }
     if (ggml_cuda_moe_skipmass_supports(dst)) { return ggml_cuda_moe_skipmass_compute(ctx, dst); }
