@@ -2757,10 +2757,41 @@ struct llama_model_qwen35 : public llama_model_base {
     llama_model_qwen35(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
+    void load_arch_tensors_post(llama_model_loader & ml) override;
+
+    // fork (LOOPQ): looped core from a loopedqwen adapter (Jason Titus, MIT). A file with qwen35.loop.* keys runs core
+    // layers [loop_start, loop_end) loop_T times (env LLAMA_LOOP_PASSES, default qwen35.loop.count); T = 1 is the stock
+    // graph and loads none of the adapter. Cache slots: [0, n_phys) trunk, then (T-1)*(end-start) pass slots sharing the
+    // core weights, then the MTP block at n_layer().
+    enum loop_target { LOOPQ_Q, LOOPQ_K, LOOPQ_V, LOOPQ_O, LOOPQ_QKV, LOOPQ_BETA, LOOPQ_ALPHA, LOOPQ_SSM_OUT,
+                       LOOPQ_UP, LOOPQ_DOWN, LOOPQ_N_TARGET };
+    struct loop_lora { ggml_tensor * a = nullptr; ggml_tensor * b = nullptr; ggml_tensor * g = nullptr; };
+    struct loop_core {
+        ggml_tensor * mix_norm = nullptr, * mix_a = nullptr, * mix_b = nullptr, * mix_g = nullptr, * mix_dk = nullptr;
+        loop_lora lora[LOOPQ_N_TARGET];
+    };
+    struct loop_coda { loop_lora lora[LOOPQ_N_TARGET]; };
+    uint32_t loop_start = 0, loop_end = 0, loop_T = 1, loop_max_passes = 0, loop_n_combo = 0, loop_coda_n = 0;
+    int      loop_n_phys = 0;
+    float    loop_cd_omega = 0.0f;
+    bool     loop_cd_ref_first = false, loop_cd_rms_match = true;
+    ggml_tensor * loop_ws_norm_s = nullptr, * loop_ws_norm_a = nullptr, * loop_ws_entry_a = nullptr,
+                * loop_ws_entry_b = nullptr, * loop_ws_gs = nullptr, * loop_ws_gm = nullptr;
+    std::vector<loop_core> loop_cores;
+    std::vector<loop_coda> loop_codas;
+    bool loop_on() const { return loop_T > 1; }
+    int  loop_phys(int il) const {
+        return il < loop_n_phys ? il : (int) loop_start + (il - loop_n_phys) % (int) (loop_end - loop_start);
+    }
 
     struct graph : public llm_build_delta_net_base {
         graph(const llm_graph_params & params);
     private:
+        // fork (LOOPQ): the adapter LoRA set of the layer being built (null: stock), its gate-table column
+        const loop_lora * loop_cur = nullptr;
+        int               loop_combo = -1;
+        // y + B (g (A x)), reshaped to y; y unchanged when no LoRA is active for this target
+        ggml_tensor * loop_lora_add(ggml_tensor * y, ggml_tensor * x, int target, int il);
         ggml_tensor * build_layer_attn(
         llm_graph_input_attn_kv * inp_attn,
                     ggml_tensor * cur,
