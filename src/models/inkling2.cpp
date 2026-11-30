@@ -677,9 +677,9 @@ ggml_tensor * llama_model_inkling2::graph::control(ggml_tensor * cur, ggml_tenso
     // their stored type. LLAMA_INKLING2_GATE_FUSED=0 = the graph below.
     static const bool gate_fused = [] { const char * e = getenv("LLAMA_INKLING2_GATE_FUSED"); return !e || atoi(e) != 0; }();
     // fork: the same op at prompt widths (2 kernels per gate instead of ~16, F32 math instead of BF16 GEMMs), for rank
-    // <= 64 (LGP_RMAX in ggml-cuda/inklg_pp.cu), without LoRA adapters (the graph below applies them). Opt-in (port, default
-    // off): LLAMA_INKLING2_GATE_PP=1; unset or 0 = the graph below at prompt widths
-    static const bool gate_pp = [] { const char * e = getenv("LLAMA_INKLING2_GATE_PP"); return e && atoi(e) != 0; }();
+    // <= 64 (LGP_RMAX in ggml-cuda/inklg_pp.cu), without LoRA adapters (the graph below applies them). Default on (0.8);
+    // LLAMA_INKLING2_GATE_PP=0 = the graph below at prompt widths (kill switch)
+    static const bool gate_pp = [] { const char * e = getenv("LLAMA_INKLING2_GATE_PP"); return !e || atoi(e) != 0; }();
     // W-WSTABLE-GRAPH: GGML_CUDA_WSTABLE 128 | 32 keeps the fused op at 9..64 tokens; ggml-cuda bit 32 then runs it as
     // <= 8-token chunks (loop-gate.cu ggml_cuda_loop_gate_split), the same per-token math as a <= 8-token verify.
     // Rank <= 64: the CUDA op support at > 8 tokens (inklg_pp.cu LGP_RMAX), else the op would leave the GPU.
@@ -690,6 +690,11 @@ ggml_tensor * llama_model_inkling2::graph::control(ggml_tensor * cur, ggml_tenso
             loop.ctrl_down[ctrl]->type == loop.ctrl_gain[ctrl]->type && ggml_is_contiguous(loop.ctrl_down[ctrl]) &&
             (loop.ctrl_down[ctrl]->type == GGML_TYPE_F32 || loop.ctrl_down[ctrl]->type == GGML_TYPE_F16 ||
              loop.ctrl_down[ctrl]->type == GGML_TYPE_BF16)) {
+        static std::atomic<int> logged_pp{-1};
+        if (n_tokens > 8 && !ws_gate && llama_log_once(logged_pp)) {
+            LLAMA_LOG_INFO("[GATE-PP] prompt-width fused loop gate ENGAGED (T %d, rank %d)\n", (int) n_tokens,
+                           (int) loop.ctrl_down[ctrl]->ne[1]);
+        }
         return ggml_loop_gate(ctx0, cur, message, loop.ctrl_down[ctrl], loop.ctrl_gain[ctrl], loop.ctrl_forget[ctrl], 1e-6f);
     }
     ggml_tensor * gate = ggml_concat(ctx0, ggml_rms_norm(ctx0, cur, 1e-6f), ggml_rms_norm(ctx0, message, 1e-6f), 0);
