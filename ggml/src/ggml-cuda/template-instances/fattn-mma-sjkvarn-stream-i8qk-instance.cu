@@ -2,7 +2,7 @@
 // generate_cu_files.py over it.
 //
 // GGML_SJKVARN_STREAM_I8QK=1 (default off) only: the rows-tile instances of the stream kernel (warps 4, 5, 6, 8; ring
-// depth 4 and 6; plain and fused-rotation builds; with and without the live-record walk) with the int8-QK body. The
+// depth 2, 4 and 6; plain and fused-rotation builds; with and without the live-record walk) with the int8-QK body. The
 // default instances stay in fattn-mma-sjkvarn-direct-instance.cu and are unchanged. (Named fattn-mma-* for the CMake glob.)
 
 #include "../fattn-sjkvarn-stream.cuh"
@@ -25,6 +25,7 @@ static fattn_kernel_t sj_i8qk_stage(const int nstage, const bool rot, const bool
     switch (nstage) {
         case 6:  return sj_i8qk_pick<max_warps, 6>(rot, lsa);
         case 4:  return sj_i8qk_pick<max_warps, 4>(rot, lsa);
+        case 2:  return sj_i8qk_pick<max_warps, 2>(rot, lsa); // [VELOFIX] width 1 on SM86 picks ring depth 2 (2 CTAs/SM)
         default: return nullptr;
     }
 }
