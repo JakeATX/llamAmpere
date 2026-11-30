@@ -13,9 +13,13 @@
 #define GGML_CUDA_WSTABLE_FAR_ATTN  (1u << 4) // 16: far attention SJ-KVaRN 4/4 (D = 256)
 #define GGML_CUDA_WSTABLE_HEAD_MISC (1u << 5) // 32: output head, router, loop-gate / BF16 ctrl
 #define GGML_CUDA_WSTABLE_DENSE_AI  (1u << 6) // 64: AI+ dense MUL_MAT, unit + trellis types (wstable-ai.cu)
-#define GGML_CUDA_WSTABLE_ALL_BITS  0x7Fu
+#define GGML_CUDA_WSTABLE_GROUP     (1u << 8) // 256: INKGLUE grouped Q8_0 products (ink_mmgroup) at 9..64 columns (WST256)
+#define GGML_CUDA_WSTABLE_ALL_BITS  0x17Fu
 // bit 128 (W-WSTABLE-GRAPH) is read by the model graph only (src/llama-graph.cpp llama_wstable_mask): the <= 8-token
 // graph form (fused LOOP_GATE, needs bit 32 here; SUM_ROWS expert sum) at 9..64 tokens. Not a ggml-cuda bit.
+// bit 256 (WST256) is read by both: the Inkling graph keeps its <= 8-token node order at 9..64 tokens (the products that
+// share an input back to back, src/models/inkling2.cpp), and ink_mmgroup runs such a run as <= 8-column slices of the
+// grouped launch the <= 8-token verify uses (wstable-q8.cu ggml_cuda_wstable_group_try).
 
 #define GGML_CUDA_WSTABLE_MIN_T      9
 #define GGML_CUDA_WSTABLE_MAX_T      64

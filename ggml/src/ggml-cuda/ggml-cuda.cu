@@ -155,6 +155,7 @@ static void ggml_cuda_q8p_to_blocks(const ggml_tensor * t) {
 #include "ggml-cuda/wstable-q8moe.cuh"
 #include "ggml-cuda/wstable-head.cuh"
 #include "ggml-cuda/wstable-ai.cuh"
+#include "ggml-cuda/wstable.cuh"
 #include "ggml-cuda/sjkvarn-seal.cuh"
 #include "ggml-cuda/sjkvarn-tree-compact.cuh"
 #include "ggml-cuda/mmvq-tq.cuh"
@@ -14626,9 +14627,31 @@ static int ggml_cuda_try_fuse_ink_mmgroup(ggml_backend_cuda_context * ctx, ggml_
     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
     const ggml_tensor * src1 = cgraph->nodes[i]->src[1];
     const int64_t nc = src1->ne[1];
-    if (!(nc == 1 ? on : (on_v && nc >= 5 && nc <= 8))) {
+    // [WST256] GGML_CUDA_WSTABLE bit 256: a 9..64-column run (the Inkling graph keeps the <= 8-token node order there)
+    // as <= 8-column slices of the same grouped launch (ggml_cuda_wstable_group_try); the route is taken at 8 columns
+    const bool wide = on_v && nc >= GGML_CUDA_WSTABLE_MIN_T && nc <= GGML_CUDA_WSTABLE_MAX_T &&
+        ggml_cuda_wstable_has(GGML_CUDA_WSTABLE_GROUP);
+    if (!(nc == 1 ? on : (on_v && nc >= 5 && nc <= 8)) && !wide) {
         return 0;
     }
+    ggml_tensor src1_8;
+    if (wide) {
+        src1_8 = *src1;
+        src1_8.ne[1] = 8;
+        src1_8.nb[2] = src1_8.nb[1]*8;
+        src1_8.nb[3] = src1_8.nb[2];
+    }
+    auto route_ok = [&](const ggml_tensor * w, const ggml_tensor * mm) {
+        if (!wide) {
+            return ggml_cuda_mul_mat_route(w, src1, mm, cc, warp_size) == GGML_CUDA_MM_ROUTE_MMVQ;
+        }
+        ggml_tensor mm_8 = *mm;
+        mm_8.ne[1] = 8;
+        mm_8.nb[2] = mm_8.nb[1]*8;
+        mm_8.nb[3] = mm_8.nb[2];
+        mm_8.src[1] = &src1_8;
+        return ggml_cuda_mul_mat_route(w, &src1_8, &mm_8, cc, warp_size) == GGML_CUDA_MM_ROUTE_MMVQ;
+    };
     auto ok = [&](const ggml_tensor * mm) {
         const ggml_tensor * w = mm->src[0];
         return mm->op == GGML_OP_MUL_MAT && mm->src[1] == src1 && w->type == GGML_TYPE_Q8_0 && !ggml_cuda_q8p_is(w) && mm->type == GGML_TYPE_F32 &&
@@ -14637,8 +14660,7 @@ static int ggml_cuda_try_fuse_ink_mmgroup(ggml_backend_cuda_context * ctx, ggml_
             w->ne[0] == src1->ne[0] && w->ne[2] == 1 && w->ne[3] == 1 && ggml_is_contiguous(w) && ggml_is_contiguous(mm) &&
             w->ne[1] <= INT_MAX && w->buffer &&
             ggml_backend_buffer_get_usage(w->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
-            ggml_get_op_params_i32(mm, 1) == 0 && (mm->flags & GGML_TENSOR_FLAG_COMPUTE) &&
-            ggml_cuda_mul_mat_route(w, src1, mm, cc, warp_size) == GGML_CUDA_MM_ROUTE_MMVQ;
+            ggml_get_op_params_i32(mm, 1) == 0 && (mm->flags & GGML_TENSOR_FLAG_COMPUTE) && route_ok(w, mm);
     };
     if (!ok(cgraph->nodes[i])) {
         return 0;
@@ -14668,6 +14690,7 @@ static int ggml_cuda_try_fuse_ink_mmgroup(ggml_backend_cuda_context * ctx, ggml_
             }
         }
         if (!(nc == 1 ? ggml_cuda_mul_mat_vec_q_group(*ctx, cgraph->nodes + i, n)
+              : wide  ? ggml_cuda_wstable_group_try(*ctx, cgraph->nodes + i, n)
                       : ggml_cuda_mul_mat_vec_q_group_nc(*ctx, cgraph->nodes + i, n))) {
             return 0;
         }

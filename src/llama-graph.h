@@ -30,6 +30,11 @@ struct ggml_tensor;
 uint32_t llama_wstable_mask();
 // True when bit 128 is on and n_tokens is in 9..LLAMA_WSTABLE_MAX_T; logs `what` once.
 bool llama_wstable_graph(int64_t n_tokens, const char * what);
+// WST256: ggml-cuda bit 256 (INKGLUE grouped Q8_0 products sliced at 9..64 columns) also keeps the model's <= 8-token
+// node order there (Inkling: the products sharing an input back to back). True when bit 256 is on and n_tokens is in
+// 9..LLAMA_WSTABLE_MAX_T; logs `what` once.
+#define LLAMA_WSTABLE_GROUP     256u
+bool llama_wstable_group(int64_t n_tokens, const char * what);
 
 // Maps a folded model weight to the activation-side transform applied
 // immediately before the matmul: optional sign flip, then the normalized

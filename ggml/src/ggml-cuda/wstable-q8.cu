@@ -2,6 +2,7 @@
 #include "wstable.cuh"
 #include "q8tc.cuh"
 #include "q8a16.cuh"
+#include "nk-dense-tc.cuh"
 
 #include <algorithm>
 #include <climits>
@@ -111,6 +112,72 @@ bool ggml_cuda_wstable_q8_try(ggml_backend_cuda_context & ctx,
 
         const bool ok = ggml_cuda_q8a16_mul_mat(ctx, src0, &x_s, &d_s);
         GGML_ASSERT(ok && "wstable dense-q8a16: slice declined after pre-validation");
+    }
+    return true;
+}
+
+bool ggml_cuda_wstable_group_try(ggml_backend_cuda_context & ctx, ggml_tensor * const * mms, int n) {
+    if (!ggml_cuda_wstable_has(GGML_CUDA_WSTABLE_GROUP) || n < 2 || n > 8 || mms == nullptr || mms[0] == nullptr) {
+        return false;
+    }
+    const ggml_tensor * src1 = mms[0]->src[1];
+    if (src1 == nullptr) {
+        return false;
+    }
+    const int64_t T = src1->ne[1];
+    if (T < GGML_CUDA_WSTABLE_MIN_T || T > GGML_CUDA_WSTABLE_MAX_T || src1->ne[2] != 1 || src1->ne[3] != 1) {
+        return false;
+    }
+    for (int k = 0; k < n; ++k) {
+        const ggml_tensor * d = mms[k];
+        if (d == nullptr || d->src[1] != src1 || d->ne[1] != T || d->ne[2] != 1 || d->ne[3] != 1) {
+            return false;
+        }
+    }
+    // 4..8 columns per slice, as bit 1 (the grouped Q8TC launch takes T = MINT (4) .. 8)
+    ggml_cuda_wstable_plan plan{};
+    if (!ggml_cuda_wstable_make_plan(T, 8, 4, plan) || plan.n > 8) {
+        return false;
+    }
+    // per slice (T <= 64 at <= 8 columns: at most 8 slices): one src1 view and one dst view per member (their src[1] = that slice's src1 view)
+    ggml_tensor xs[8];
+    ggml_tensor ds[8][8];
+    ggml_tensor * dp[8][8];
+    bool use_nk[8];
+    for (int s = 0; s < plan.n; ++s) {
+        const int64_t off = plan.off[s];
+        const int64_t len = plan.len[s];
+        ggml_tensor & x = xs[s];
+        x = *src1;
+        x.ne[1]     = len;
+        x.nb[2]     = x.nb[1] * (size_t) len;
+        x.nb[3]     = x.nb[2];
+        x.data      = (char *) src1->data + (size_t) off * src1->nb[1];
+        x.view_src  = src1->view_src ? src1->view_src : const_cast<ggml_tensor *>(src1);
+        x.view_offs = src1->view_offs + (size_t) off * src1->nb[1];
+        for (int k = 0; k < n; ++k) {
+            ggml_tensor & d = ds[s][k];
+            d = *mms[k];
+            d.ne[1]     = len;
+            d.nb[2]     = d.nb[1] * (size_t) len;
+            d.nb[3]     = d.nb[2];
+            d.data      = (char *) mms[k]->data + (size_t) off * mms[k]->nb[1];
+            d.view_src  = mms[k]->view_src ? mms[k]->view_src : mms[k];
+            d.view_offs = mms[k]->view_offs + (size_t) off * mms[k]->nb[1];
+            d.src[1]    = &x;
+            dp[s][k]    = &d;
+        }
+        // the order ggml_cuda_mul_mat_vec_q_group_nc tries at a <= 8-column verify; its q8_1 MMVQ fallback is not
+        // taken here (its q8_1 cache is keyed on the src1 tensor address): no slice launches unless every slice fits
+        use_nk[s] = ggml_cuda_nk_dense_tc_group(ctx, dp[s], n, true);
+        if (!use_nk[s] && !ggml_cuda_q8a16_group(ctx, dp[s], n, true)) {
+            return false;
+        }
+    }
+    ggml_cuda_wstable_log_once(GGML_CUDA_WSTABLE_GROUP, "ink-mmgroup", T, plan);
+    for (int s = 0; s < plan.n; ++s) {
+        const bool ok = use_nk[s] ? ggml_cuda_nk_dense_tc_group(ctx, dp[s], n, false) : ggml_cuda_q8a16_group(ctx, dp[s], n, false);
+        GGML_ASSERT(ok && "wstable ink-mmgroup: slice declined after pre-validation");
     }
     return true;
 }
