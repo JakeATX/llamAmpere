@@ -2458,6 +2458,10 @@ struct llama_moe_cache::impl {
                         return false;
                     }
                     tg.banks.push_back({ it->second, (size_t) bank->nb[2] });
+                    // the same row/alloc padding past the bank kvtail_arm() maps (the planned size is the alloc size)
+                    const size_t nbytes = ggml_nbytes(bank);
+                    const size_t alloc  = ggml_backend_buft_get_alloc_size(buft_elastic, bank);
+                    tg.bank_pad.push_back(alloc > nbytes ? alloc - nbytes : 0);
                 }
                 any = any || tg.n_live < g.n_slots;
             }
@@ -2958,6 +2962,12 @@ struct llama_moe_cache::impl {
                         const size_t real = (size_t) ((const char *) groups[ig].banks[ib]->data - base);
                         n_moved += real != kvtail.groups[ig].banks[ib].first ? 1 : 0;
                         kvtail.groups[ig].banks[ib].first = real;
+                        // the real buffer's padding past the bank (as kvtail_arm()), in case it differs from the plan's
+                        if (ib < kvtail.groups[ig].bank_pad.size()) {
+                            const size_t nbytes = ggml_nbytes(groups[ig].banks[ib]);
+                            const size_t alloc  = ggml_backend_buffer_get_alloc_size(buf, groups[ig].banks[ib]);
+                            kvtail.groups[ig].bank_pad[ib] = alloc > nbytes ? alloc - nbytes : 0;
+                        }
                     }
                 }
                 if (n_moved > 0) {
