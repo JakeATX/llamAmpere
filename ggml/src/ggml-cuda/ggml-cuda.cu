@@ -5634,11 +5634,11 @@ static bool cpuref2_f32g_on() {
     return on;
 }
 struct cpuref2_f32g_stats {
-    std::atomic<long long> nodes{0}, hooked{0}, skipped{0};
+    std::atomic<long long> nodes{0}, hooked{0}, skipped{0}, missed{0};
     ~cpuref2_f32g_stats() {
         if (cpuref2_f32g_on()) {
-            fprintf(stderr, "[CPUREF2] F32GEMM coverage: graph MUL_MAT(+_ID) nodes %lld, hooked %lld, skipped %lld\n",
-                    nodes.load(), hooked.load(), skipped.load());
+            fprintf(stderr, "[CPUREF2] F32GEMM coverage: graph MUL_MAT(+_ID) nodes %lld, hooked %lld, skipped %lld, missed %lld\n",
+                    nodes.load(), hooked.load(), skipped.load(), missed.load());
         }
     }
 };
@@ -5710,6 +5710,7 @@ static bool cpuref2_f32g_forward(ggml_backend_cuda_context & ctx, ggml_tensor * 
         return false;
     }
     g_cpuref2_f32g.hooked++;
+    dst->op_params[GGML_MAX_OP_PARAMS/sizeof(int32_t) - 1] = 0x46333247;   // [CPUREF2] mark: computed by this hook
     if (ggml_is_empty(dst) || ggml_is_empty(src1)) {
         return true;
     }
@@ -19467,6 +19468,28 @@ static void ggml_cuda_launch_stats_add(int n_nodes, int64_t pre_us, int64_t laun
 
 static bool ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, uint64_t graph_key) {
     bool graph_evaluated_or_captured = false;
+    struct cpuref2_after {   // [CPUREF2] after the graph: name MUL_MAT(+_ID) nodes the hook did not compute
+        ggml_cgraph * g;
+        ~cpuref2_after() {
+            if (!cpuref2_f32g_on()) return;
+            static int n_print = 0;
+            for (int k = 0; k < g->n_nodes; ++k) {
+                ggml_tensor * t = g->nodes[k];
+                if ((t->op == GGML_OP_MUL_MAT || t->op == GGML_OP_MUL_MAT_ID) && (t->flags & GGML_TENSOR_FLAG_COMPUTE) != 0) {
+                    int32_t & m = t->op_params[GGML_MAX_OP_PARAMS/sizeof(int32_t) - 1];
+                    if (m != 0x46333247) {
+                        g_cpuref2_f32g.missed++;
+                        if (n_print++ < 60) {
+                            fprintf(stderr, "[CPUREF2] F32GEMM missed %s %s src0 %s [%lld,%lld,%lld] src1 [%lld,%lld,%lld]\n", ggml_op_name(t->op), t->name,
+                                    ggml_type_name(t->src[0]->type), (long long) t->src[0]->ne[0], (long long) t->src[0]->ne[1], (long long) t->src[0]->ne[2],
+                                    (long long) t->src[1]->ne[0], (long long) t->src[1]->ne[1], (long long) t->src[1]->ne[2]);
+                        }
+                    }
+                    m = 0;
+                }
+            }
+        }
+    } cpuref2_after_guard{cgraph};
     if (cpuref2_f32g_on()) {   // [CPUREF2] coverage: count the MUL_MAT(+_ID) nodes this graph holds
         for (int k = 0; k < cgraph->n_nodes; ++k) {
             const ggml_tensor * t = cgraph->nodes[k];
