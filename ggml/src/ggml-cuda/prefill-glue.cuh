@@ -21,7 +21,8 @@ void ggml_cuda_prefill_invalidate_ptr(ggml_backend_cuda_context & ctx, const voi
 // Cached quantized activations (AI+, NVFP4PF, MMQ q8_1). take: true only when src1 (or a contiguous same-data view of
 // it), its data pointer, the row count, K and the layout all match an entry of this graph eval.
 bool ggml_cuda_prefill_ai4_take(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, int64_t n_rows, int K,
-        int xsh, int variant, const int8_t * & q, const float * & s);
+        int xsh, int variant, const int8_t * & q, const float * & s, int consume_uses = 1);
+void ggml_cuda_prefill_assert_not_skipped(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1);
 bool ggml_cuda_prefill_nvfp4_take(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, int64_t n_rows, int K,
         int kf, const int8_t * & xq, const float * & xs);
 bool ggml_cuda_prefill_mmq_take(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, int64_t n_rows, int K,

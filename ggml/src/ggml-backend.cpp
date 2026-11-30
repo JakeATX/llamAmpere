@@ -3579,6 +3579,21 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
     }
 }
 
+static int & ggml_eval_cb_depth_ref() {
+    static thread_local int depth = 0;
+    return depth;
+}
+
+struct ggml_eval_cb_scope {
+    int & depth;
+    explicit ggml_eval_cb_scope(int & d) : depth(d) { ++depth; }
+    ~ggml_eval_cb_scope() { --depth; }
+};
+
+extern "C" bool ggml_backend_sched_eval_cb_active(void) {
+    return ggml_eval_cb_depth_ref() > 0;
+}
+
 static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
     struct ggml_backend_sched_split * splits = sched->splits;
@@ -3715,6 +3730,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                     return ec;
                 }
             } else {
+                const ggml_eval_cb_scope cb_guard(ggml_eval_cb_depth_ref());
                 // similar to ggml_backend_compare_graph_backend
                 for (int j0 = 0; j0 < split->graph.n_nodes; j0++) {
                     struct ggml_tensor * t = split->graph.nodes[j0];
@@ -4700,42 +4716,45 @@ bool ggml_backend_compare_graph_backend(ggml_backend_t backend1, ggml_backend_t 
 
     assert(g1->n_nodes == g2->n_nodes);
 
-    if (num_test_nodes != 0) {
-        GGML_ASSERT(test_nodes);
-        // Compute the whole graph and only test the output for specific tensors
-        ggml_backend_graph_compute(backend1, g1);
-        ggml_backend_graph_compute(backend2, g2);
+    {
+        const ggml_eval_cb_scope cb_guard(ggml_eval_cb_depth_ref());
+        if (num_test_nodes != 0) {
+            GGML_ASSERT(test_nodes);
+            // Compute the whole graph and only test the output for specific tensors
+            ggml_backend_graph_compute(backend1, g1);
+            ggml_backend_graph_compute(backend2, g2);
 
-        bool verified = false;
-        for (int i = 0; i < g1->n_nodes; i++) {
-            for (size_t j = 0; j < num_test_nodes; ++j) {
-                if (g1->nodes[i] == test_nodes[j]) {
-                    callback(i, g1->nodes[i], g2->nodes[i], user_data);
-                    verified = true;
+            bool verified = false;
+            for (int i = 0; i < g1->n_nodes; i++) {
+                for (size_t j = 0; j < num_test_nodes; ++j) {
+                    if (g1->nodes[i] == test_nodes[j]) {
+                        callback(i, g1->nodes[i], g2->nodes[i], user_data);
+                        verified = true;
+                    }
                 }
             }
-        }
-        GGML_ASSERT(verified);
-    } else {
-        for (int i = 0; i < g1->n_nodes; i++) {
-            struct ggml_tensor * t1 = g1->nodes[i];
-            struct ggml_tensor * t2 = g2->nodes[i];
+            GGML_ASSERT(verified);
+        } else {
+            for (int i = 0; i < g1->n_nodes; i++) {
+                struct ggml_tensor * t1 = g1->nodes[i];
+                struct ggml_tensor * t2 = g2->nodes[i];
 
-            assert(t1->op == t2->op && ggml_are_same_layout(t1, t2));
+                assert(t1->op == t2->op && ggml_are_same_layout(t1, t2));
 
-            struct ggml_cgraph g1v = ggml_graph_view(g1, i, i + 1);
-            struct ggml_cgraph g2v = ggml_graph_view(g2, i, i + 1);
+                struct ggml_cgraph g1v = ggml_graph_view(g1, i, i + 1);
+                struct ggml_cgraph g2v = ggml_graph_view(g2, i, i + 1);
 
-            ggml_backend_graph_compute(backend1, &g1v);
-            ggml_backend_graph_compute(backend2, &g2v);
+                ggml_backend_graph_compute(backend1, &g1v);
+                ggml_backend_graph_compute(backend2, &g2v);
 
-            if (ggml_is_view_op(t1->op)) {
-                continue;
-            }
+                if (ggml_is_view_op(t1->op)) {
+                    continue;
+                }
 
-            // compare results, calculate rms etc
-            if (!callback(i, t1, t2, user_data)) {
-                break;
+                // compare results, calculate rms etc
+                if (!callback(i, t1, t2, user_data)) {
+                    break;
+                }
             }
         }
     }
