@@ -3408,7 +3408,22 @@ const float * llama_model::tensor_split() const {
 
 uint32_t llama_model::n_gpu_layers() const {
     // note: plus 1 for the "output" layer
-    return params.n_gpu_layers >= 0 ? params.n_gpu_layers : hparams.n_layer_all + 1;
+    if (params.n_gpu_layers < 0) {
+        return hparams.n_layer_all + 1;
+    }
+    if (n_layer_loop_slots > 0) {
+        // fork (LOOPQ): the repeat slots share the physical weights, so -ngl counts physical layers; a full offload
+        // covers every slot, a partial one would put whole physical layers on the CPU behind the slot count
+        const uint32_t n_phys_all = hparams.n_layer_all + 1 - n_layer_loop_slots;
+        if ((uint32_t) params.n_gpu_layers >= n_phys_all) {
+            return hparams.n_layer_all + 1;
+        }
+        if (params.n_gpu_layers > 0) {
+            throw std::runtime_error(format("looped core: partial offload (-ngl %d of %u layers) is not supported",
+                    params.n_gpu_layers, n_phys_all));
+        }
+    }
+    return params.n_gpu_layers;
 }
 
 llama_split_mode llama_model::split_mode() const {
