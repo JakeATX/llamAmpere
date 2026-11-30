@@ -4089,7 +4089,7 @@ void llama_context::sched_reserve(bool suspend_prompt_cache) {
                 sched_pipeline_parallel = false;
                 ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
                 ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
-                if (mtp_prefill_async || mtp_scratch_enabled || llama_kq_mask_device_enabled()) {
+                if (mtp_prefill_async || mtp_scratch_enabled || llama_kq_mask_device_enabled() || llama_nk_dev_mask_enabled()) {
                     ggml_backend_sched_set_input_copy_callback(sched.get(), sched_copy_mtp_inputs, this);
                 }
                 ggml_backend_sched_set_moe_cache(sched.get(), moe_cache_mode, cparams.moe_cache_budget_mib);
