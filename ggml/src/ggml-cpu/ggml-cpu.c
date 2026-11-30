@@ -272,7 +272,8 @@ static void ggml_vec_dot_tq4_1s_q8_0(int n, float * GGML_RESTRICT s, size_t bs,
                                        const void * GGML_RESTRICT vx, size_t bx,
                                        const void * GGML_RESTRICT vy, size_t by, int nrc);
 
-static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
+// [CPUREF2] not const: GGML_CPU_F32_GEMM=1 rewires three entries in ggml_cpu_init (test flag, default off)
+static struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
     [GGML_TYPE_F32] = {
         .from_float               = (ggml_from_float_t) ggml_cpu_fp32_to_fp32,
         .vec_dot                  = (ggml_vec_dot_t) ggml_vec_dot_f32,
@@ -727,6 +728,40 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
         .nrows                    = 1,
     },
 };
+
+// [CPUREF2] GGML_CPU_F32_GEMM=1 (measurement-only test flag, default off): MUL_MAT / MUL_MAT_ID with Q8_0, NVFP4 or BF16
+// weights multiply F32 activations: each weight row is dequantized exactly to F32 and dotted with the F32 src1 row
+// (F32 accumulate), instead of quantizing src1 to Q8_0 (Q8_0, NVFP4) or rounding it to BF16 (BF16). Slow by design.
+// Reference arm for the CPU-vs-GPU KLD decomposition (activation quantization factor).
+#define CPUREF2_F32G_MAXK 65536
+static void cpuref2_f32g_dot(enum ggml_type t, int n, float * s, const void * x, const void * y) {
+    static _Thread_local float buf[CPUREF2_F32G_MAXK];
+    GGML_ASSERT(n <= CPUREF2_F32G_MAXK);
+    ggml_get_type_traits(t)->to_float(x, buf, n);
+    ggml_vec_dot_f32(n, s, 0, buf, 0, (const float *) y, 0, 1);
+}
+#define CPUREF2_F32G_FN(name, T) \
+static void name(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, \
+                 const void * GGML_RESTRICT vy, size_t by, int nrc) { \
+    GGML_UNUSED(bs); GGML_UNUSED(bx); GGML_UNUSED(by); GGML_ASSERT(nrc == 1); cpuref2_f32g_dot(T, n, s, vx, vy); }
+CPUREF2_F32G_FN(cpuref2_f32g_q8_0,  GGML_TYPE_Q8_0)
+CPUREF2_F32G_FN(cpuref2_f32g_nvfp4, GGML_TYPE_NVFP4)
+CPUREF2_F32G_FN(cpuref2_f32g_bf16,  GGML_TYPE_BF16)
+
+static void cpuref2_f32g_init(void) {
+    const char * e = getenv("GGML_CPU_F32_GEMM");
+    if (e == NULL || atoi(e) == 0) {
+        return;
+    }
+    const enum ggml_type ts[3] = { GGML_TYPE_Q8_0, GGML_TYPE_NVFP4, GGML_TYPE_BF16 };
+    const ggml_vec_dot_t fs[3] = { cpuref2_f32g_q8_0, cpuref2_f32g_nvfp4, cpuref2_f32g_bf16 };
+    for (int i = 0; i < 3; ++i) {
+        type_traits_cpu[ts[i]].vec_dot      = fs[i];
+        type_traits_cpu[ts[i]].vec_dot_type = GGML_TYPE_F32;
+        type_traits_cpu[ts[i]].nrows        = 1;
+    }
+    GGML_LOG_WARN("[CPUREF2] GGML_CPU_F32_GEMM on: Q8_0 / NVFP4 / BF16 weight GEMMs take F32 activations (dequantized weights, F32 accumulate)\n");
+}
 
 const struct ggml_type_traits_cpu * ggml_get_type_traits_cpu(enum ggml_type type) {
     return &type_traits_cpu[type];
@@ -5678,6 +5713,8 @@ void ggml_cpu_init(void) {
     static bool is_first_call = true;
 
     if (is_first_call) {
+        cpuref2_f32g_init();
+
         // initialize GELU, Quick GELU, SILU and EXP F32 tables
         {
             const uint64_t t_start = ggml_time_us(); UNUSED(t_start);
