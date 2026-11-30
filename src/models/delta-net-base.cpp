@@ -1141,6 +1141,14 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
     if (state_dst) {
         ggml_tensor * ckpt_dst = ckpt_from_op ? ggml_view_2d(ctx0, ckpt_all, hparams.n_embd_s(il), n_seqs,
             ckpt_all->nb[1], (size_t) kv_head * state_row_bytes) : nullptr;
+        // gdn_out can already be in gf here (the ingredient-ring copy above reads a view of it). Expanding it again after
+        // src[8]/src[9] are set would visit the two new dst views through the compute-flag path and append them after
+        // gdn_out, tripping ggml_build_forward_impl's "last node == tensor" assert (seen in the --fit reserve build).
+        // Expand the dst views first so the later expand of gdn_out adds nothing, or adds gdn_out itself last.
+        ggml_build_forward_expand(gf, final_dst);
+        if (ckpt_dst != nullptr) {
+            ggml_build_forward_expand(gf, ckpt_dst);
+        }
         ggml_gated_delta_net_set_state_dst(gdn_out, final_dst, ckpt_dst);
         // log once per real context (never for no_alloc fit or reserve/sizing builds) and count engaged builds
         if (real_build) {
