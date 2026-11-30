@@ -694,9 +694,15 @@ ggml_tensor * llama_model_inkling2::graph::control(ggml_tensor * cur, ggml_tenso
     }
     ggml_tensor * gate = ggml_concat(ctx0, ggml_rms_norm(ctx0, cur, 1e-6f), ggml_rms_norm(ctx0, message, 1e-6f), 0);
     gate = build_lora_mm(loop.ctrl_down[ctrl], gate);
+    // fork (GATEPPF32 test flag, default off): LLAMA_INKLING2_GATE_F32PREC=1 asks for F32 accumulate on the 3 gate GEMMs
+    // (cuBLAS F32 compute instead of BF16 activations; TF32 tensor-op math mode still applies), as a KLD reference
+    static const bool gate_f32 = [] { const char * e = getenv("LLAMA_INKLING2_GATE_F32PREC"); const bool on = e && atoi(e) != 0;
+        if (on) { LLAMA_LOG_INFO("%s: GATE_F32PREC on: F32 accumulate on the unfused loop-gate GEMMs\n", __func__); } return on; }();
+    auto f32prec = [&](ggml_tensor * t) { if (gate_f32 && t->op == GGML_OP_MUL_MAT) ggml_prec_set_acc(t, GGML_PREC_F32); return t; };
+    gate = f32prec(gate);
 
-    ggml_tensor * gain   = ggml_tanh(ctx0, build_lora_mm(loop.ctrl_gain[ctrl],   gate));
-    ggml_tensor * forget = ggml_tanh(ctx0, build_lora_mm(loop.ctrl_forget[ctrl], gate));
+    ggml_tensor * gain   = ggml_tanh(ctx0, f32prec(build_lora_mm(loop.ctrl_gain[ctrl],   gate)));
+    ggml_tensor * forget = ggml_tanh(ctx0, f32prec(build_lora_mm(loop.ctrl_forget[ctrl], gate)));
 
     return ggml_add(ctx0, ggml_sub(ctx0, cur, ggml_mul(ctx0, forget, cur)), ggml_mul(ctx0, gain, message));
 }
