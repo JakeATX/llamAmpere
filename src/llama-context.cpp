@@ -4728,7 +4728,7 @@ static const llama_loopcd_logits_cfg_t & llama_loopcd_logits_cfg() {
         c.coda_mode = em && strcmp(em, "coda") == 0;
         if (c.w_max != 0.0f || (c.coda_mode && c.force_compute)) {
             const bool hidden_mode =
-                (em && (strcmp(em, "hidden") == 0 || strcmp(em, "hidden_head") == 0)) ||
+                (em && (strcmp(em, "hidden") == 0 || strcmp(em, "hidden_rms") == 0 || strcmp(em, "hidden_head") == 0)) ||
                 (!em && ep && (strcmp(ep, "pre_coda") == 0 || strcmp(ep, "pre_head") == 0));
             c.active   = !hidden_mode;
             c.adaptive = !c.coda_mode; // coda mode defaults to exact omega=w_max; legacy logits defaults to margin-adaptive

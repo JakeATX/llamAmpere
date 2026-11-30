@@ -328,8 +328,9 @@ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama
     // opt-in LoopCD (default OFF: LLAMA_INK_LOOPCD_W=0 is bit-identical)
     struct loopcd_cfg_t {
         float w = 0.0f;
-        int   ref_pass = 1;       // 0 = prelude, 1 = Core Pass 1, 2 = Core Pass 2, ... (clamped to n_passes - 1)
+        int   ref_pass = 1;       // 0 = prelude, 1 = Core Pass 1, 2 = Core Pass 2, 3 = Core Pass 3 (clamped to n_passes - 1)
         int   mode = 0;           // 0 = off, 1 = hidden (pre_coda), 2 = hidden_head (pre_head), 3 = logits (direct head), 4 = coda (read-only blk.18..23)
+        bool  rms_match = false;  // 1 = per-token FP32 RMS norm matching on pre-Coda hidden extrapolation (decode/verify only)
         bool  head_raw = false;   // 1 = project h_ref directly without output_res_query mix (legacy modes 2/3)
         bool  force_compute = false; // 1 = execute full read-only coda pass even when w == 0 (Gate 1 zero-side-effect proof)
     };
@@ -346,10 +347,14 @@ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama
         }
         const char * em = getenv("LLAMA_INK_LOOPCD_MODE");
         const char * ep = getenv("LLAMA_INK_LOOPCD_POS");
-        const bool is_coda = em && strcmp(em, "coda") == 0;
+        const bool is_coda       = em && strcmp(em, "coda") == 0;
+        const bool is_hidden_rms = em && strcmp(em, "hidden_rms") == 0;
         if (c.w != 0.0f || (is_coda && c.force_compute)) {
             if (is_coda) {
                 c.mode = 4; // real read-only Coda pass through blk.18..23
+            } else if (is_hidden_rms) {
+                c.mode      = 1;
+                c.rms_match = true;
             } else if (em && strcmp(em, "hidden") == 0) {
                 c.mode = (ep && strcmp(ep, "pre_head") == 0) ? 2 : 1;
             } else if (em && strcmp(em, "hidden_head") == 0) {
@@ -360,6 +365,9 @@ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama
                 c.mode = 2;
             } else {
                 c.mode = 3; // legacy direct-head LoopCD-Logits
+            }
+            if (const char * erms = getenv("LLAMA_INK_LOOPCD_RMS_MATCH"); erms && *erms) {
+                c.rms_match = atoi(erms) != 0;
             }
             if (const char * er = getenv("LLAMA_INK_LOOPCD_REF"); er && *er) {
                 const int r = atoi(er);
@@ -374,12 +382,14 @@ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama
         return c;
     }();
     const int eff_ref_pass = m.n_passes >= 2 ? std::clamp(loopcd.ref_pass, 0, (int) m.n_passes - 1) : 0;
-    if (loopcd.mode != 0 && m.n_passes >= 2) {
+    if (loopcd.mode != 0 && m.n_passes >= 2 && ubatch.token != nullptr && n_outputs > 0 && n_tokens <= 8) {
         static std::atomic<bool> logged{false};
         if (!logged.exchange(true)) {
-            const char * mname = loopcd.mode == 4 ? "coda" : (loopcd.mode == 1 ? "hidden:pre_coda" : (loopcd.mode == 2 ? "hidden:pre_head" : "logits"));
-            LLAMA_LOG_WARN("inkling2_loop: LoopCD active (mode=%s, w=%.3f, ref=pass%d (req=%d, n_passes=%u), force_compute=%d, head_raw=%d)\n",
-                    mname, loopcd.w, eff_ref_pass, loopcd.ref_pass, m.n_passes, (int) loopcd.force_compute, (int) loopcd.head_raw);
+            const char * mname = loopcd.mode == 4 ? "coda"
+                : (loopcd.mode == 1 ? (loopcd.rms_match ? "hidden_rms" : "hidden:pre_coda")
+                : (loopcd.mode == 2 ? "hidden:pre_head" : "logits"));
+            LLAMA_LOG_WARN("inkling2_loop: LoopCD active (mode=%s, w=%.3f, ref=pass%d (req=%d, n_passes=%u), rms_match=%d, force_compute=%d, head_raw=%d)\n",
+                    mname, loopcd.w, eff_ref_pass, loopcd.ref_pass, m.n_passes, (int) loopcd.rms_match, (int) loopcd.force_compute, (int) loopcd.head_raw);
         }
     }
 
@@ -435,8 +445,20 @@ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama
     ggml_tensor * h_ref = h_ref_saved;
     const std::vector<ggml_tensor *> * blocks_ref = h_ref_saved != nullptr ? &blocks_ref_saved : nullptr;
 
-    if (loopcd.mode == 1 && h_ref != nullptr) {
-        // LoopCD-Hidden pre_coda: h' = h_final + w * (h_final - h_ref) before entering Postlude blk.18
+    // Pre-Coda hidden extrapolation with per-token RMS norm matching runs only during decode/verify (T <= 8, n_outputs > 0).
+    // Prefill (T > 8) and W == 0 stay strictly identity with zero extra graph nodes.
+    const bool do_hidden_rms = loopcd.mode == 1 && loopcd.rms_match && m.n_passes >= 2 && n_tokens <= 8 && n_outputs > 0 && !cparams.training;
+    if (do_hidden_rms && h_ref != nullptr) {
+        constexpr float rms_eps = 1e-6f;
+        ggml_tensor * m_fin   = cur;
+        ggml_tensor * h_raw   = ggml_add(ctx0, m_fin, ggml_scale(ctx0, ggml_sub(ctx0, m_fin, h_ref), loopcd.w));
+        ggml_tensor * h_norm  = ggml_rms_norm(ctx0, h_raw, rms_eps);
+        ggml_tensor * sq_mean = ggml_mean(ctx0, ggml_sqr(ctx0, m_fin));
+        ggml_tensor * rms_fin = ggml_sqrt(ctx0, ggml_scale_bias(ctx0, sq_mean, 1.0f, rms_eps));
+        cur = ggml_mul(ctx0, h_norm, rms_fin);
+        cb(cur, "loopcd_hidden_rms", end);
+    } else if (loopcd.mode == 1 && !loopcd.rms_match && h_ref != nullptr) {
+        // Legacy LoopCD-Hidden pre_coda (unnormalized): h' = h_final + w * (h_final - h_ref) before entering Postlude blk.18
         cur = ggml_add(ctx0, cur, ggml_scale(ctx0, ggml_sub(ctx0, cur, h_ref), loopcd.w));
     }
 
