@@ -1609,7 +1609,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                 }
             }
             if (tsplitbs_host_weight) {
-                LLAMA_LOG_WARN("%s: [TSPLITBS] LLAMA_TSPLIT_BACKEND_SAMPLER=1 ignored: weights in host memory (%s); "
+                LLAMA_LOG_WARN("%s: [TSPLITBS] backend sampler card not used: weights in host memory (%s); "
                         "using CPU sampling\n", __func__, tsplitbs_host_weight);
             }
         }
@@ -1645,8 +1645,8 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                 draft_vocab_tsplit_backend = backend_tsplit_sampler;
                 init_draft_vocab(draft_vocab_tsplit_path.c_str(), draft_vocab_tsplit_hot);
             } else {
-                LLAMA_LOG_WARN("%s: [TSPLITVOCAB] LLAMA_TSPLIT_DRAFT_VOCAB=1 ignored: needs the sampler card "
-                        "(LLAMA_TSPLIT_BACKEND_SAMPLER=1); the draft scores the full head\n", __func__);
+                LLAMA_LOG_WARN("%s: [TSPLITVOCAB] draft vocabulary shortlist not applied under tensor split: needs the sampler card "
+                        "(LLAMA_TSPLIT_BACKEND_SAMPLER on); the draft scores the full head\n", __func__);
             }
         }
 
