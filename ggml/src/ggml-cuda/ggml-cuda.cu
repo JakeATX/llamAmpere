@@ -5617,185 +5617,6 @@ static void ggml_cuda_op_gated_delta_net_rec_side(ggml_backend_cuda_context & ct
     ggml_cuda_gdn_rec_side_st().n_side.fetch_add(1);
 }
 
-// [CPUREF2] GGML_CUDA_F32_GEMM=1 (measurement-only test flag, default off): every MUL_MAT / MUL_MAT_ID with Q8_0, NVFP4,
-// BF16, F16 or F32 weights and F32 activations runs as an exact dequantize-to-F32 + cublasSgemm (F32 activations, F32
-// accumulate; run with NVIDIA_TF32_OVERRIDE=0), ahead of every MMQ / MMVQ / tensor-core / fused route. Expert routing for
-// MUL_MAT_ID is done on the host (stream sync), so CUDA graphs must be off (GGML_CUDA_DISABLE_GRAPHS=1). Coverage is
-// printed at exit: graph MUL_MAT(+_ID) nodes seen vs nodes this hook computed. Reference arm for the CPU-vs-GPU KLD
-// decomposition (activation quantization factor). Slow by design.
-static bool cpuref2_f32g_on() {
-    static const bool on = [] {
-        const char * e = getenv("GGML_CUDA_F32_GEMM");
-        const bool v = e != nullptr && atoi(e) != 0;
-        if (v) {
-            GGML_LOG_WARN("[CPUREF2] GGML_CUDA_F32_GEMM on: weight GEMMs = dequant to F32 + cublasSgemm (F32 activations)\n");
-        }
-        return v;
-    }();
-    return on;
-}
-// GGML_CUDA_F32_GEMM=2: the plain node-by-node evaluation only, usual GEMM kernels (control arm for =1)
-static bool cpuref2_plain_only() {
-    static const bool v = [] { const char * e = getenv("GGML_CUDA_F32_GEMM"); return e != nullptr && atoi(e) == 2; }();
-    return v;
-}
-struct cpuref2_f32g_stats {
-    std::atomic<long long> nodes{0}, hooked{0}, skipped{0}, missed{0};
-    std::mutex mu;
-    std::map<std::string, long long> miss;
-    ~cpuref2_f32g_stats() {
-        if (cpuref2_f32g_on()) {
-            fprintf(stderr, "[CPUREF2] F32GEMM coverage: graph MUL_MAT(+_ID) nodes %lld, hooked %lld, skipped %lld, missed %lld\n",
-                    nodes.load(), hooked.load(), skipped.load(), missed.load());
-            for (const auto & kv : miss) {
-                fprintf(stderr, "[CPUREF2] F32GEMM missed x%lld: %s\n", kv.second, kv.first.c_str());
-            }
-        }
-    }
-};
-static cpuref2_f32g_stats g_cpuref2_f32g;
-
-static bool cpuref2_f32g_type_ok(ggml_type t) {
-    return t == GGML_TYPE_Q8_0 || t == GGML_TYPE_NVFP4 || t == GGML_TYPE_BF16 || t == GGML_TYPE_F16 || t == GGML_TYPE_F32;
-}
-
-// C (M x N, col-major, ldc) = A^T B: A = M weight rows of K values (type t, row stride a_nb1 bytes), B = F32 (K x N, ldb)
-static void cpuref2_f32g_gemm(ggml_backend_cuda_context & ctx, const char * a, ggml_type t, size_t a_nb1, int64_t K, int64_t M,
-                              const float * B, int64_t ldb, int64_t N, float * C, int64_t ldc) {
-    cudaStream_t stream = ctx.stream();
-    cublasHandle_t h = ctx.cublas_handle();
-    CUBLAS_CHECK(cublasSetStream(h, stream));
-    const float alpha = 1.0f, beta = 0.0f;
-    if (t == GGML_TYPE_F32) {
-        CUBLAS_CHECK(cublasSgemm(h, CUBLAS_OP_T, CUBLAS_OP_N, (int) M, (int) N, (int) K, &alpha, (const float *) a,
-                                 (int) (a_nb1/sizeof(float)), B, (int) ldb, &beta, C, (int) ldc));
-        return;
-    }
-    const to_fp32_cuda_t to_f32 = ggml_get_to_fp32_cuda(t);
-    GGML_ASSERT(to_f32 != nullptr);
-    const int64_t max_rows = std::max<int64_t>(1, (int64_t) ((256ll << 20) / (K*(int64_t) sizeof(float))));
-    ggml_cuda_pool_alloc<float> wbuf(ctx.pool(), std::min(M, max_rows)*K);
-    for (int64_t r0 = 0; r0 < M; r0 += max_rows) {
-        const int64_t m = std::min(max_rows, M - r0);
-        to_f32(a + r0*a_nb1, wbuf.get(), m*K, stream);
-        CUBLAS_CHECK(cublasSgemm(h, CUBLAS_OP_T, CUBLAS_OP_N, (int) m, (int) N, (int) K, &alpha, wbuf.get(), (int) K,
-                                 B, (int) ldb, &beta, C + r0, (int) ldc));
-    }
-}
-
-static __global__ void cpuref2_rows_copy(const char * src, const int64_t * src_off, char * dst, const int64_t * dst_off,
-                                         const int64_t n) {
-    const int64_t r = blockIdx.x;
-    const float * s = (const float *) (src + src_off[r]);
-    float * d = (float *) (dst + dst_off[r]);
-    for (int64_t i = threadIdx.x; i < n; i += blockDim.x) {
-        d[i] = s[i];
-    }
-}
-
-static bool cpuref2_f32g_forward(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    if (dst->op != GGML_OP_MUL_MAT && dst->op != GGML_OP_MUL_MAT_ID) {
-        return false;
-    }
-    const ggml_tensor * src0 = dst->src[0];
-    const ggml_tensor * src1 = dst->src[1];
-    GGML_TENSOR_BINARY_OP_LOCALS
-    bool ok = cpuref2_f32g_type_ok(src0->type) && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
-              nb10 == sizeof(float) && nb0 == sizeof(float) && nb11 % sizeof(float) == 0 && nb1 % sizeof(float) == 0 &&
-              !ggml_cuda_nvfp4_planar_any(src0) && !ggml_cuda_q8p_is(src0) &&
-              (src0->type == GGML_TYPE_F32 ? nb00 == sizeof(float) : nb01 == ggml_row_size(src0->type, ne00));
-    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-    CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &cap));
-    ok = ok && cap == cudaStreamCaptureStatusNone;
-    if (dst->op == GGML_OP_MUL_MAT_ID) {
-        const ggml_tensor * ids = dst->src[2];
-        ok = ok && ids->type == GGML_TYPE_I32 && ne03 == 1 && ne13 == 1 && nb2 % sizeof(float) == 0;
-    }
-    if (!ok) {
-        static std::atomic<int> n_print{0};
-        if (n_print.fetch_add(1) < 20) {
-            GGML_LOG_WARN("[CPUREF2] F32GEMM skip %s %s (src0 %s src1 %s)\n", ggml_op_name(dst->op), dst->name,
-                          ggml_type_name(src0->type), ggml_type_name(src1->type));
-        }
-        g_cpuref2_f32g.skipped++;
-        return false;
-    }
-    g_cpuref2_f32g.hooked++;
-    dst->op_params[GGML_MAX_OP_PARAMS/sizeof(int32_t) - 1] = 0x46333247;   // [CPUREF2] mark: computed by this hook
-    if (ggml_is_empty(dst) || ggml_is_empty(src1)) {
-        return true;
-    }
-    cudaStream_t stream = ctx.stream();
-    if (dst->op == GGML_OP_MUL_MAT) {
-        const int64_t r2 = ne12/ne02, r3 = ne13/ne03;
-        for (int64_t i13 = 0; i13 < ne13; ++i13) {
-            for (int64_t i12 = 0; i12 < ne12; ++i12) {
-                cpuref2_f32g_gemm(ctx, (const char *) src0->data + (i12/r2)*nb02 + (i13/r3)*nb03, src0->type, nb01, ne00, ne01,
-                                  (const float *) ((const char *) src1->data + i12*nb12 + i13*nb13), nb11/sizeof(float), ne11,
-                                  (float *) ((char *) dst->data + i12*nb2 + i13*nb3), nb1/sizeof(float));
-            }
-        }
-        return true;
-    }
-    // MUL_MAT_ID: src0 [K, M, n_expert], src1 [K, ne11, ne12], ids [n_used, ne12], dst [M, n_used, ne12]
-    const ggml_tensor * ids = dst->src[2];
-    const int64_t n_used = ids->ne[0], n_tok = ids->ne[1];
-    std::vector<char> ids_host(ggml_nbytes(ids));
-    CUDA_CHECK(cudaMemcpyAsync(ids_host.data(), ids->data, ggml_nbytes(ids), cudaMemcpyDeviceToHost, stream));
-    CUDA_CHECK(cudaStreamSynchronize(stream));
-    std::vector<std::vector<std::pair<int64_t, int64_t>>> per_e(ne02);   // (src1 offset, dst offset) per expert
-    for (int64_t t = 0; t < n_tok; ++t) {
-        for (int64_t s = 0; s < n_used; ++s) {
-            const int32_t e = *(const int32_t *) (ids_host.data() + t*ids->nb[1] + s*ids->nb[0]);
-            if (e < 0 || e >= ne02) {
-                continue;
-            }
-            per_e[e].push_back({(s % ne11)*nb11 + t*nb12, s*nb1 + t*nb2});
-        }
-    }
-    std::vector<int64_t> off_in, off_out, buf_in_off, buf_out_off;
-    for (int64_t e = 0; e < ne02; ++e) {
-        for (const auto & pr : per_e[e]) {
-            off_in.push_back(pr.first);
-            off_out.push_back(pr.second);
-        }
-    }
-    const int64_t n_pairs = (int64_t) off_in.size();
-    if (n_pairs == 0) {
-        return true;
-    }
-    for (int64_t j = 0; j < n_pairs; ++j) {
-        buf_in_off.push_back(j*ne00*(int64_t) sizeof(float));
-        buf_out_off.push_back(j*ne01*(int64_t) sizeof(float));
-    }
-    ggml_cuda_pool_alloc<int64_t> d_off(ctx.pool(), 4*n_pairs);
-    std::vector<int64_t> all;
-    all.insert(all.end(), off_in.begin(), off_in.end());
-    all.insert(all.end(), buf_in_off.begin(), buf_in_off.end());
-    all.insert(all.end(), buf_out_off.begin(), buf_out_off.end());
-    all.insert(all.end(), off_out.begin(), off_out.end());
-    CUDA_CHECK(cudaMemcpyAsync(d_off.get(), all.data(), all.size()*sizeof(int64_t), cudaMemcpyHostToDevice, stream));
-    ggml_cuda_pool_alloc<float> b_in(ctx.pool(), n_pairs*ne00);
-    ggml_cuda_pool_alloc<float> b_out(ctx.pool(), n_pairs*ne01);
-    cpuref2_rows_copy<<<(unsigned) n_pairs, 256, 0, stream>>>((const char *) src1->data, d_off.get(), (char *) b_in.get(),
-                                                               d_off.get() + n_pairs, ne00);
-    int64_t start = 0;
-    for (int64_t e = 0; e < ne02; ++e) {
-        const int64_t n = (int64_t) per_e[e].size();
-        if (n == 0) {
-            continue;
-        }
-        cpuref2_f32g_gemm(ctx, (const char *) src0->data + e*nb02, src0->type, nb01, ne00, ne01, b_in.get() + start*ne00, ne00,
-                          n, b_out.get() + start*ne01, ne01);
-        start += n;
-    }
-    cpuref2_rows_copy<<<(unsigned) n_pairs, 256, 0, stream>>>((const char *) b_out.get(), d_off.get() + 2*n_pairs,
-                                                               (char *) dst->data, d_off.get() + 3*n_pairs, ne01);
-    CUDA_CHECK(cudaGetLastError());
-    CUDA_CHECK(cudaStreamSynchronize(stream));   // host vectors above must outlive the async copy
-    return true;
-}
-
 static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
     if (ggml_cuda_nvfp4_planar_active()) {
         if (ggml_cuda_nvfp4_planar_any(dst)) {
@@ -5806,9 +5627,6 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
                 GGML_ABORT("%s: planar NVFP4 src[%d] reached unhooked op %s (%s)", __func__, s, ggml_op_name(dst->op), dst->src[s]->name);
             }
         }
-    }
-    if (cpuref2_f32g_on() && !cpuref2_plain_only() && cpuref2_f32g_forward(ctx, dst)) {
-        return true;
     }
     if (ggml_cuda_moe_skipmass_supports(dst)) { return ggml_cuda_moe_skipmass_compute(ctx, dst); }
     // [HEAD2] LLAMA_HEAD2 (default off): the relaid-out output head
@@ -19501,44 +19319,6 @@ static void ggml_cuda_launch_stats_add(int n_nodes, int64_t pre_us, int64_t laun
 
 static bool ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, uint64_t graph_key) {
     bool graph_evaluated_or_captured = false;
-    struct cpuref2_after {   // [CPUREF2] after the graph: name MUL_MAT(+_ID) nodes the hook did not compute
-        ggml_cgraph * g;
-        ~cpuref2_after() {
-            if (!cpuref2_f32g_on()) return;
-            static int n_print = 0;
-            for (int k = 0; k < g->n_nodes; ++k) {
-                ggml_tensor * t = g->nodes[k];
-                if ((t->op == GGML_OP_MUL_MAT || t->op == GGML_OP_MUL_MAT_ID) && (t->flags & GGML_TENSOR_FLAG_COMPUTE) != 0) {
-                    int32_t & m = t->op_params[GGML_MAX_OP_PARAMS/sizeof(int32_t) - 1];
-                    if (m != 0x46333247) {
-                        g_cpuref2_f32g.missed++;
-                        {
-                            char key[160];
-                            const char * nm = t->name; const char * dash = strrchr(nm, '-');
-                            snprintf(key, sizeof(key), "%s %.*s %s ne1=%lld", ggml_op_name(t->op), (int) (dash ? dash - nm : strlen(nm)), nm,
-                                     ggml_type_name(t->src[0]->type), (long long) t->src[1]->ne[1]);
-                            std::lock_guard<std::mutex> lk(g_cpuref2_f32g.mu);
-                            g_cpuref2_f32g.miss[key]++;
-                        }
-                        if (n_print++ < 0) {
-                            fprintf(stderr, "[CPUREF2] F32GEMM missed %s %s src0 %s [%lld,%lld,%lld] src1 [%lld,%lld,%lld]\n", ggml_op_name(t->op), t->name,
-                                    ggml_type_name(t->src[0]->type), (long long) t->src[0]->ne[0], (long long) t->src[0]->ne[1], (long long) t->src[0]->ne[2],
-                                    (long long) t->src[1]->ne[0], (long long) t->src[1]->ne[1], (long long) t->src[1]->ne[2]);
-                        }
-                    }
-                    m = 0;
-                }
-            }
-        }
-    } cpuref2_after_guard{cgraph};
-    if (cpuref2_f32g_on()) {   // [CPUREF2] coverage: count the MUL_MAT(+_ID) nodes this graph holds
-        for (int k = 0; k < cgraph->n_nodes; ++k) {
-            const ggml_tensor * t = cgraph->nodes[k];
-            if ((t->op == GGML_OP_MUL_MAT || t->op == GGML_OP_MUL_MAT_ID) && (t->flags & GGML_TENSOR_FLAG_COMPUTE) != 0) {
-                g_cpuref2_f32g.nodes++;
-            }
-        }
-    }
     bool graph_failed = false;
 #ifdef USE_CUDA_GRAPH
     // [GLCHUNK] chunked capture state: chunk_next = node index of the next cut (INT_MAX = no cuts this capture)
@@ -19853,17 +19633,6 @@ static bool ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
-                // [CPUREF2] GGML_CUDA_F32_GEMM=1: plain per-node evaluation (no fused / bypass launches), so every
-                // MUL_MAT(+_ID) reaches ggml_cuda_compute_forward and the F32 hook
-                if (cpuref2_f32g_on()) {
-                    if (ggml_cuda_is_view_or_noop(node) || (node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
-                        continue;
-                    }
-                    if (!ggml_cuda_compute_forward(*cuda_ctx, node)) {
-                        GGML_ABORT("[CPUREF2] op %s (%s) failed on the plain path", ggml_op_name(node->op), node->name);
-                    }
-                    continue;
-                }
 #ifdef USE_CUDA_GRAPH
                 if (((i >= chunk_next && i + 32 <= cgraph->n_nodes) || (lsa_cut && ggml_cuda_lsa_ahead_cut_at(cgraph, i))) &&
                         !is_concurrent_event_active && shexp_state == 0 && cuda_ctx->curr_stream_no == 0) {
