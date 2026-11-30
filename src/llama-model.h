@@ -1095,6 +1095,8 @@ struct llama_model {
     const float * tensor_split() const;
 
     uint32_t n_gpu_layers() const;
+    // fork (LOOPQ): cache slots that repeat physical layers (looped core); -ngl counts physical layers, see n_gpu_layers()
+    uint32_t n_layer_loop_slots = 0;
     llama_split_mode split_mode() const;
     bool no_alloc() const;
 

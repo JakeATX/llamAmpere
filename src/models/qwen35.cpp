@@ -136,10 +136,11 @@ void llama_model_qwen35::load_arch_hparams(llama_model_loader & ml) {
         if (const char * e = getenv("LLAMA_LOOP_PASSES"); e && *e) {
             loop_T = (uint32_t) atoi(e);
         }
+        // omega: env, else the file's value (the plugin's runtime default 0.15, applied from T = 3 on as the plugin does)
         if (const char * e = getenv("LLAMA_LOOP_CD_OMEGA"); e && *e) {
             loop_cd_omega = (float) atof(e);
         } else if (loop_T < 3) {
-            loop_cd_omega = 0.0f; // the adapter's runtime default: LoopCD only from T = 3 on
+            loop_cd_omega = 0.0f;
         }
         loop_n_phys = (int) hparams.n_layer();
         uint32_t fai = 4;
@@ -178,6 +179,7 @@ void llama_model_qwen35::load_arch_hparams(llama_model_loader & ml) {
                 copy_slot(mtp_new, mtp_old);
             }
             hparams.n_layer_all = n_slot;
+            n_layer_loop_slots = (loop_T - 1)*n_core;
             for (int il = loop_n_phys; il < (int) hparams.n_layer(); ++il) {
                 copy_slot(il, loop_phys(il));
             }
@@ -449,6 +451,16 @@ void llama_model_qwen35::load_arch_tensors(llama_model_loader & ml) {
         }
         // the MTP block keeps its file names (blk.<n_phys>) and moves to slot n_layer() behind the pass slots
         if (hparams.n_layer_nextn) {
+            // the MTP shapes come from its own slot values (now at n_layer()): every one of them is checked equal
+            // to the core layer that took over slot n_phys, so the file-index load sees the MTP's real shapes
+            const int c = loop_phys(loop_n_phys);
+            if (hparams.n_head(n_layer) != hparams.n_head(c) || hparams.n_head_kv(n_layer) != hparams.n_head_kv(c) ||
+                    hparams.n_ff(n_layer) != hparams.n_ff(c)) {
+                throw std::runtime_error("qwen35 loop: MTP block shapes differ from the core layers");
+            }
+            if (!ml.get_tensor_meta(tn(LLM_TENSOR_NEXTN_EH_PROJ, "weight", loop_n_phys).str().c_str())) {
+                throw std::runtime_error("qwen35 loop: nextn_predict_layers = 1 but the MTP block is missing");
+            }
             load_block_mtp(loop_n_phys);
             layers[n_layer] = layers[loop_n_phys];
         }
@@ -544,6 +556,11 @@ void llama_model_qwen35::load_arch_tensors(llama_model_loader & ml) {
                     (hparams.is_recr(il) ? (l.wqkv && l.wqkv_gate && l.ssm_beta && l.ssm_alpha) : (l.wq && l.wk && l.wv));
             if (!ok) {
                 throw std::runtime_error(format("qwen35 loop: layer %d has a fused or parallel projection layout the loop LoRA does not hook", il));
+            }
+            for (const char * sfx : { "attn_k.k_scale", "attn_v.v_scale", "attn_qkv.suh", "attn_qkv.svh", "ffn_up.suh", "ssm_out.suh", "attn_q.suh" }) {
+                if (ml.get_tensor_meta(format("blk.%d.%s", il, sfx).c_str())) {
+                    throw std::runtime_error(format("qwen35 loop: per-slot side tensor blk.%d.%s (EXL3 / KV scale base) is not supported", il, sfx));
+                }
             }
         }
     }

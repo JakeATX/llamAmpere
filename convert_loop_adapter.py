@@ -292,6 +292,9 @@ def main():
             nm = f"blk.{n_layer}.{mp[k]}.weight"
             if nm not in names:
                 sys.exit(f"base has no {nm}")
+            bdims = next(d for n, d, _, _ in g["infos"] if n == nm)
+            if list(v.shape[::-1]) != list(bdims):
+                sys.exit(f"MTP tensor {k} shape {list(v.shape)} does not match base {nm} {list(bdims)[::-1]}")
             if k.endswith("norm.weight"):
                 v = v + np.float32(1.0)  # Qwen3.5 zero-centred RMSNorm, as the HF converter stores it
                 replaced[nm] = (np.ascontiguousarray(v, np.float32), GGML_F32)
