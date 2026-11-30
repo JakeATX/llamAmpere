@@ -7,6 +7,7 @@
 #include "prefill-glue.cuh"
 #include "ai4-kern.cuh"
 #include "ai4-ampere.cuh"
+#include "ai4-prefill-v2.cuh"
 #include "ai4-fuse.cuh"
 #include "ai4-turbo.cuh"
 #include "ai4-exp-turbo.cuh"
@@ -1627,6 +1628,10 @@ static void ai4_mul_mat_fast(ggml_backend_cuda_context & ctx, ggml_type t, const
         } else {
             ai4k::launch_prefill_v2<ai4k::LAY_AIT4_U, 0>(W, xq_p, xs_p, decoded.get(), Y, M, M, N, K, stream);
         }
+        return;
+    }
+    if (N >= 512 && !swap8 && !xperm && ai4_ampere_sms(ctx) &&
+            ggml_cuda_ai4_prefill_v2_ext_try(ctx, t, W, xq_p, xs_p, Y, M, N, K, xsh, stream)) {
         return;
     }
     // FEWPORT ports 2 and 3 (both default off): dense 9..24 tokens, H256 activations, only where the default dense policy
