@@ -790,7 +790,10 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     // [INKGLUE VORDER] the same decode order at verify widths (2..8 tokens), so the per-visit fusions see the same runs
     // there; LLAMA_INKLING2_VERIFY_ORDER=0 = decode only
     static const bool verify_order = [] { const char * e = getenv("LLAMA_INKLING2_VERIFY_ORDER"); return !e || atoi(e) != 0; }();
-    const bool small_batch = n_tokens == 1 || (verify_order && n_tokens <= 8);
+    // [WST256] GGML_CUDA_WSTABLE bit 256: the same order at 9..64 tokens, so the grouped products run as <= 8-column
+    // slices of the grouped launch (ggml-cuda ink_mmgroup) and match a <= 8-token verify column for column
+    const bool small_batch = n_tokens == 1 ||
+        (verify_order && (n_tokens <= 8 || llama_wstable_group(n_tokens, "inkling2 verify order (grouped products)")));
     const bool group_inputs = in_order && small_batch;
 
     if (messages) {

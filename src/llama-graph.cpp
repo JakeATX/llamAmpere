@@ -11488,7 +11488,28 @@ uint32_t llama_wstable_mask() {
     }
     char * end = nullptr;
     const unsigned long v = strtoul(e, &end, 0);
-    return (end == e || *end != '\0') ? 0u : (uint32_t) (v & 0xFFu);
+    return (end == e || *end != '\0') ? 0u : (uint32_t) (v & 0x1FFu);
+}
+
+bool llama_wstable_group(int64_t n_tokens, const char * what) {
+    if (n_tokens <= 8 || n_tokens > LLAMA_WSTABLE_MAX_T || (llama_wstable_mask() & LLAMA_WSTABLE_GROUP) == 0u) {
+        return false;
+    }
+    static std::atomic<const char *> seen[4] = {};
+    for (auto & s : seen) {
+        const char * cur = s.load();
+        if (cur == what) {
+            break;
+        }
+        if (cur == nullptr && s.compare_exchange_strong(cur, what)) {
+            LLAMA_LOG_INFO("WSTABLE graph (bit 256): %s at T=%lld keeps the <= 8-token order\n", what, (long long) n_tokens);
+            break;
+        }
+        if (cur == what) {
+            break;
+        }
+    }
+    return true;
 }
 
 bool llama_wstable_graph(int64_t n_tokens, const char * what) {

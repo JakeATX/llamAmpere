@@ -27,6 +27,8 @@
 #include "fit.h"
 #include "llama.h"
 #include "llama-cpp.h"
+#include "ggml-cpp.h"
+#include "gguf.h"
 #include "src/llama-ext.h"
 #include "log.h"
 #include "ngram-cache.h"
@@ -3390,15 +3392,29 @@ private:
         {
             // LLAMA_RTB_COPYCTL_WSTABLE (COPYFIX item 3, default off): with copy-first on, verify widths 9..64 (the
             // copy rounds; drafter rounds are <= 8 rows) run as width-stable slices, so a copy verify gives the same
-            // logits as a drafter-width one. 1 = bits 1..32 (63), any other number = the GGML_CUDA_WSTABLE mask. A set
-            // GGML_CUDA_WSTABLE wins. Bit 64 (AI+ dense products, W-WSTABLE-AI) is left out of 1 until its 24dense
-            // KLD and speed gate is in: pass 127 to include it. Bit 128 (graph form, W-WSTABLE-GRAPH; needs 32) likewise:
-            // pass 255. The mask is read at the first CUDA op, after this point.
+            // logits as a drafter-width one. 1 = the full mask of the model's family (WST256): Inkling (inkling2,
+            // inkling2_loop) 511 = bits 1..256 (256 = grouped products + their graph order, 128 = graph form, 64 = AI+
+            // dense); every other architecture 127 = bits 1..64 (24dense W-WSTABLE-AI PASS, mask 127). Any other number
+            // = the GGML_CUDA_WSTABLE mask as given. A set GGML_CUDA_WSTABLE wins. The architecture is read from the
+            // GGUF header (no model load yet); unreadable = 127. The mask is read at the first CUDA op, after this point.
             const char * ws = std::getenv("LLAMA_RTB_COPYCTL_WSTABLE");
             if (params.speculative.copy_first > 0 && ws != nullptr && ws[0] != '\0' && std::strcmp(ws, "0") != 0) {
                 const char * cur = std::getenv("GGML_CUDA_WSTABLE");
                 char * end = nullptr;
-                const unsigned long m = std::strcmp(ws, "1") == 0 ? 63ul : std::strtoul(ws, &end, 0);
+                std::string ws_arch;
+                if (std::strcmp(ws, "1") == 0 && !params.model.path.empty()) {
+                    struct gguf_init_params gp = { /* .no_alloc = */ true, /* .ctx = */ nullptr };
+                    gguf_context_ptr g(gguf_init_from_file(params.model.path.c_str(), gp));
+                    const int64_t id = g ? gguf_find_key(g.get(), "general.architecture") : -1;
+                    if (id >= 0 && gguf_get_kv_type(g.get(), id) == GGUF_TYPE_STRING) {
+                        ws_arch = gguf_get_val_str(g.get(), id);
+                    }
+                }
+                const bool ws_ink = ws_arch == "inkling2" || ws_arch == "inkling2_loop";
+                const unsigned long m = std::strcmp(ws, "1") == 0 ? (ws_ink ? 511ul : 127ul) : std::strtoul(ws, &end, 0);
+                if (std::strcmp(ws, "1") == 0) {
+                    SRV_INF("copy-first: LLAMA_RTB_COPYCTL_WSTABLE=1 -> mask %lu (architecture '%s')\n", m, ws_arch.c_str());
+                }
                 if (std::strcmp(ws, "1") != 0 && (end == ws || *end != '\0' || m == 0)) {
                     SRV_WRN("copy-first: LLAMA_RTB_COPYCTL_WSTABLE=%s is not 1 or a nonzero mask; width-stable verify stays off\n", ws);
                 } else if (cur == nullptr || cur[0] == '\0') {
