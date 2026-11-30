@@ -23137,6 +23137,19 @@ static void add_ait4_u2_cases(std::vector<std::unique_ptr<test_case>> & cases) {
     }
     cases.emplace_back(new test_mul_mat_ai4(1024, 5, 5120, GGML_TYPE_AIT4_U2));
     cases.emplace_back(new test_mul_mat_ai4(1024, 130, 5120, GGML_TYPE_AIT4_U2));
+    // PV2GATE: prompt widths (N >= 512) for the opt-in decode-once prefill_v2 extension (GGML_CUDA_AI4_PREFILL_V2_EXT=1);
+    // AIT5_U had no dense eval case at N >= 512 (27B P76 attn_qkv / attn_gate K 5120, ssm_out K 6144).
+    for (int64_t k : {5120, 6144}) {
+        for (int64_t n : {512, 600, 1100}) {
+            cases.emplace_back(new test_mul_mat_ai4(48, n, k, GGML_TYPE_AIT5_U));
+        }
+    }
+    cases.emplace_back(new test_mul_mat_ai4(256, 1024, 5120, GGML_TYPE_AIT5_U));
+    cases.emplace_back(new test_mul_mat_ai4(256, 1024, 5120, GGML_TYPE_AIT4_U2));
+    cases.emplace_back(new test_mul_mat_ai4(256, 1024, 5120, GGML_TYPE_AIT4_U2_512));
+    // BN=256 / 8-slab kernel (M > 1024 or N >= 2048) and the multi-strip path (M*K > 48 MiB of decoded scratch)
+    cases.emplace_back(new test_mul_mat_ai4(2048, 2048, 5120, GGML_TYPE_AIT5_U));
+    cases.emplace_back(new test_mul_mat_ai4(10240, 512, 5120, GGML_TYPE_AIT5_U));
 }
 
 // AIT2P_U (unit bytes, AIT2P pair-table levels) at the Flash-Next expert shapes: gate/up K 2560 x M 640 (H256, broadcast
