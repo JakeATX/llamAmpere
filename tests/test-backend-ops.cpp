@@ -24894,7 +24894,8 @@ struct test_ink_nvfp4_moe : public test_case {
     const int64_t T;
     const bool scaled;
     const bool strided_ids;
-    const int route_mode; // 0 = distinct random, 1 = correlated (~24 unique at T=5), 2 = all tokens same 8 experts (N=T)
+    const int route_mode; // 0 = distinct random, 1 = correlated (~24 unique at T=5), 2 = all tokens same 8 experts (N=T),
+                          // 3 = multi-user verify (users of 5 rows, per-user pool of 24 experts)
     ggml_tensor * last_w_gu = nullptr;
     ggml_tensor * last_w_dn = nullptr;
     ggml_tensor * last_out  = nullptr;
@@ -24944,7 +24945,8 @@ struct test_ink_nvfp4_moe : public test_case {
     }
     static int split_max_tok() {
         // MTSPLIT is default ON in cand8 (kill GGML_CUDA_NVFP4MT_SPLIT=0); PREQ=0 refuses it (ggml_cuda_nvfp4moe_max_tok)
-        const bool mt_split = not_off("GGML_CUDA_NVFP4MT_SPLIT") && not_off("GGML_CUDA_NVFP4MT") &&
+        // NVMOEGRP: GGML_CUDA_NVFP4MT_GROUP=1 also lifts the cap to 32 (with MTSPLIT off too)
+        const bool mt_split = (not_off("GGML_CUDA_NVFP4MT_SPLIT") || switch_on("GGML_CUDA_NVFP4MT_GROUP")) && not_off("GGML_CUDA_NVFP4MT") &&
             not_off("GGML_CUDA_NVFP4MOE_GORD") && not_off("GGML_CUDA_NVFP4MOE_EXACT") && not_off("GGML_CUDA_NVFP4MOE_PREQ");
         const int cap = mt_split ? 32 : 16;
         const char * e = getenv("GGML_CUDA_NVFP4MOE_MAXT");
@@ -24959,12 +24961,26 @@ struct test_ink_nvfp4_moe : public test_case {
             !f32act && K == 2304 && n_used == 8 && F >= 64 && F < 1152 && (F % 64 == 0) &&
             T >= 1 && T <= split_max_tok();
     }
+    // NVMOEGRP: GGML_CUDA_NVFP4MT_GROUP=1 takes T = 9..32 at the Inkling shapes in one launch pair (nvfp4mt-group.cu)
+    bool group_expected() const {
+        const char * act = getenv("GGML_CUDA_NVFP4MOE_ACT");
+        const bool f32act = act != nullptr && (strcmp(act, "f32") == 0 || strcmp(act, "f16") == 0);
+        const char * e = getenv("GGML_CUDA_NVFP4MOE_MAXT");
+        return w_type == GGML_TYPE_NVFP4 && w_dn_type == GGML_TYPE_NVFP4 && switch_on("GGML_CUDA_NVFP4MT_GROUP") &&
+            not_off("GGML_CUDA_NVFP4MOE") && not_off("GGML_CUDA_INKGLUE") && not_off("GGML_CUDA_INKGLUE_WSUM") &&
+            not_off("GGML_CUDA_NVFP4MT") && not_off("GGML_CUDA_NVFP4MOE_GORD") && not_off("GGML_CUDA_NVFP4MOE_EXACT") &&
+            not_off("GGML_CUDA_NVFP4MOE_PREQ") && !planar_on() && !f32act && e == nullptr && !switch_on("GGML_CUDA_WSTABLE") &&
+            K == 2304 && F == 1152 && n_used == 8 && T >= 9 && T <= 32;
+    }
     const char * required_fusion() override {
         if (w_type == GGML_TYPE_Q8_0) {
             return switch_on("GGML_CUDA_NK_Q8_0_TC") ? "nk_q8_0_tc" : nullptr;
         }
         if (w_type == GGML_TYPE_AI65NL) {
             return switch_on("GGML_CUDA_AI65NL_MOE_TC") ? "nk_ai65_tc" : nullptr;
+        }
+        if (group_expected()) {
+            return "nvfp4mt_group";
         }
         if (split_expected()) {
             return "nvfp4moe_split";
@@ -25064,9 +25080,24 @@ struct test_ink_nvfp4_moe : public test_case {
         std::mt19937 rng(seed);
         const int64_t ne0 = t->ne[0];
         std::vector<int32_t> row(ne0, 0);
+        std::vector<int32_t> upool;
         for (int64_t tok = 0; tok < T; ++tok) {
             std::vector<int32_t> perm;
-            if (route_mode == 2) {
+            if (route_mode == 3) {
+                // multi-user verify: users of 5 rows; a user's rows draw 8 distinct experts from its own pool of 24
+                // (about 38 distinct experts per 10 rows and 60 per 20 at 128 experts, near the 2u / 4u DSTAT counts)
+                if (tok % 5 == 0) {
+                    upool.resize(n_expert);
+                    std::iota(upool.begin(), upool.end(), 0);
+                    std::shuffle(upool.begin(), upool.end(), rng);
+                    upool.resize(std::min(n_expert, 24));
+                }
+                perm = upool;
+                std::shuffle(perm.begin(), perm.end(), rng);
+                for (int i = 0; i < n_used; ++i) {
+                    row[i] = perm[i];
+                }
+            } else if (route_mode == 2) {
                 for (int i = 0; i < n_used; ++i) {
                     row[i] = i;
                 }
@@ -25520,6 +25551,11 @@ static void add_ink_nvfp4_moe_cases(std::vector<std::unique_ptr<test_case>> & ca
         for (int64_t T : {1, 5, 8}) {
             cases.emplace_back(new test_ink_nvfp4_moe(128, 8, 2304, 1152, T, true, false, 0));
         }
+        // NVMOEGRP: 2/3/4-user verify widths (GGML_CUDA_NVFP4MT_GROUP=1 vs MTSPLIT), multi-user and correlated routing
+        for (int64_t T : {10, 15, 20}) {
+            cases.emplace_back(new test_ink_nvfp4_moe(128, 8, 2304, 1152, T, true, false, 3));
+            cases.emplace_back(new test_ink_nvfp4_moe(128, 8, 2304, 1152, T, true, false, 1));
+        }
         // INKTSPLIT A1: 2-card shard shapes (F = 576 half, plus uneven 512 / 640) at the same routing patterns
         for (int64_t T : {1, 2, 3, 4, 5, 6, 7, 8}) {
             cases.emplace_back(new test_ink_nvfp4_moe(128, 8, 2304, 576, T, true, false, 1));
@@ -25561,6 +25597,14 @@ static void add_ink_nvfp4_moe_cases(std::vector<std::unique_ptr<test_case>> & ca
     for (int64_t T : {9, 16, 17, 32}) {
         cases.emplace_back(new test_ink_nvfp4_moe(16, 8, 2304, 576, T, true, false,   0));
         cases.emplace_back(new test_ink_nvfp4_moe(32, 8, 2304, 576, T, true, T >= 17, 1));
+    }
+    // NVMOEGRP: T = 9..32 at F = 1152 (GGML_CUDA_NVFP4MT_GROUP=1: one launch pair, else MTSPLIT): distinct, all-shared
+    // (N = T rows per expert: several NCAP passes), correlated + strided, multi-user routing at 128 experts
+    for (int64_t T : {9, 10, 16, 20, 32}) {
+        cases.emplace_back(new test_ink_nvfp4_moe(16,  8, 2304, 1152, T, true,  false,   0));
+        cases.emplace_back(new test_ink_nvfp4_moe(16,  8, 2304, 1152, T, false, true,    2));
+        cases.emplace_back(new test_ink_nvfp4_moe(32,  8, 2304, 1152, T, true,  T >= 16, 1));
+        cases.emplace_back(new test_ink_nvfp4_moe(128, 8, 2304, 1152, T, true,  false,   3));
     }
     // Guard-parity decline checks (K != 2304, n_used != 8): must decline nvfp4moe_split and match CPU reference
     cases.emplace_back(new test_ink_nvfp4_moe(16, 8, 2240, 576, 1, true, false, 0));

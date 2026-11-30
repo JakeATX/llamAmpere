@@ -102,6 +102,7 @@ static void ggml_cuda_q8p_to_blocks(const ggml_tensor * t) {
 #include "ggml-cuda/fattn-sjkvarn-wide.cuh"
 #include "ggml-cuda/inksituq.cuh"
 #include "ggml-cuda/nvfp4mt.cuh"
+#include "ggml-cuda/nvfp4mt-group.cuh"
 #include "ggml-cuda/nk-nvfp4-tc.cuh"
 #include "ggml-cuda/nk-q8-moe-tc.cuh"
 #include "ggml-cuda/nk-ai65-moe-tc.cuh"
@@ -13656,7 +13657,8 @@ static int ggml_cuda_try_fuse_ink_nvfp4moe_impl(
     if (!own_sum) {
         return graph_sum();
     }
-    bool sum_fallback = T > 8 && ggml_cuda_nvfp4mt_split_enabled();  // MTSPLIT (default on, =0 kill switch)
+    // MTSPLIT (default on, =0 kill switch) or NVMOEGRP (GGML_CUDA_NVFP4MT_GROUP=1) take T > 8
+    bool sum_fallback = T > 8 && (ggml_cuda_nvfp4mt_split_enabled() || ggml_cuda_nvfp4mt_group_enabled());
     if (!is_q8_0 && ggml_cuda_wstable_nvfp4_moe_accepts(cc, K, F, n_used, T)) {
         sum_fallback = true;
     }
@@ -22604,6 +22606,9 @@ int64_t ggml_backend_cuda_fusion_count(ggml_backend_t backend, const char * name
     }
     if (strcmp(name, "nvfp4moe_split") == 0) {
         return ggml_cuda_nvfp4moe_split_count();
+    }
+    if (strcmp(name, "nvfp4mt_group") == 0) {
+        return ggml_cuda_nvfp4mt_group_count();
     }
     return -1;
 }
