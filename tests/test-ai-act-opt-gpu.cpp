@@ -460,6 +460,121 @@ static void run_outlier_gpu_parity(ggml_backend_t cuda, float sigma) {
     }
 }
 
+static void fill_ai4_unit_random(ggml_type w_type, int M, int K, std::mt19937 & rng, std::vector<uint8_t> & out) {
+    size_t unit_bytes = 0;
+    int k_per_unit = 0;
+    if (w_type == GGML_TYPE_AIT4_U2_512) {
+        unit_bytes = 4128;
+        k_per_unit = 512;
+    } else if (w_type == GGML_TYPE_AIT5_U) {
+        unit_bytes = 1312;
+        k_per_unit = 128;
+    } else if (w_type == GGML_TYPE_AIT4_U2) {
+        unit_bytes = 5152;
+        k_per_unit = 640;
+    } else {
+        CHECK(false, "unsupported type in fill_ai4_unit_random");
+        return;
+    }
+    const size_t n_units = static_cast<size_t>(M / 16) * static_cast<size_t>(K / k_per_unit);
+    out.resize(n_units * unit_bytes);
+    std::uniform_real_distribution<float> sd(0.002f, 0.02f);
+    for (size_t u = 0; u < n_units; ++u) {
+        uint8_t * p = out.data() + u * unit_bytes;
+        ggml_fp16_t * sc = reinterpret_cast<ggml_fp16_t *>(p);
+        for (int r = 0; r < 16; ++r) {
+            sc[r] = ggml_fp32_to_fp16(sd(rng));
+        }
+        uint32_t * w = reinterpret_cast<uint32_t *>(p + 32);
+        const size_t n_words = (unit_bytes - 32) / 4;
+        for (size_t i = 0; i < n_words; ++i) {
+            w[i] = rng();
+        }
+    }
+}
+
+static std::vector<FuseCaseOutput> run_prefill_v2_suite(ggml_backend_t cuda) {
+    struct CaseSpec {
+        const char * name;
+        ggml_type w_type;
+        int M;
+        int K;
+        int N;
+    };
+    const CaseSpec cases[] = {
+        // AIT4_U2_512 (XSH=1, K%512==0): BN=128 tails, BN=256 tails, Qwen27B N=2048, multi-strip, N<512 guard
+        { "ait4_u2_512_m144_k512_n513",     GGML_TYPE_AIT4_U2_512,   144,  512,  513 },
+        { "ait4_u2_512_m1040_k1024_n513",   GGML_TYPE_AIT4_U2_512,  1040, 1024,  513 },
+        { "ait4_u2_512_m1024_k5120_n2048",  GGML_TYPE_AIT4_U2_512,  1024, 5120, 2048 },
+        { "ait4_u2_512_m10240_k5120_n513",  GGML_TYPE_AIT4_U2_512, 10240, 5120,  513 },
+        { "ait4_u2_512_m144_k512_n8_guard", GGML_TYPE_AIT4_U2_512,   144,  512,    8 },
+        // AIT5_U (XSH=0 & XSH=1): BN=128 XSH=0 tails, BN=256 XSH=0 tails, Qwen27B N=512, multi-strip non-128 M, N<512 guard
+        { "ait5_u_m144_k640_n513_xsh0",     GGML_TYPE_AIT5_U,        144,  640,  513 },
+        { "ait5_u_m1040_k1152_n513_xsh0",   GGML_TYPE_AIT5_U,       1040, 1152,  513 },
+        { "ait5_u_m1024_k5120_n512_xsh1",   GGML_TYPE_AIT5_U,       1024, 5120,  512 },
+        { "ait5_u_m10256_k5120_n513_strip", GGML_TYPE_AIT5_U,      10256, 5120,  513 },
+        { "ait5_u_m144_k640_n1_guard",      GGML_TYPE_AIT5_U,        144,  640,    1 },
+        // AIT4_U2 (XSH=0 & XSH=1, K%640==0): BN=128 XSH=0, BN=256 XSH=1, multi-strip, N<512 specDecode guard
+        { "ait4_u2_m144_k640_n513_xsh0",    GGML_TYPE_AIT4_U2,       144,  640,  513 },
+        { "ait4_u2_m1040_k1280_n513_xsh1",  GGML_TYPE_AIT4_U2,      1040, 1280,  513 },
+        { "ait4_u2_m10240_k5120_n512_strp", GGML_TYPE_AIT4_U2,     10240, 5120,  512 },
+        { "ait4_u2_m144_k640_n32_guard",    GGML_TYPE_AIT4_U2,       144,  640,   32 },
+    };
+
+    std::vector<FuseCaseOutput> results;
+    results.reserve(sizeof(cases) / sizeof(cases[0]));
+    std::mt19937 rng(20261130u);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+
+    for (const auto & cs : cases) {
+        ggml_init_params ip{ 8 * 1024 * 1024, nullptr, true };
+        ggml_context * ctx = ggml_init(ip);
+        ggml_cgraph * gf = ggml_new_graph_custom(ctx, 64, false);
+
+        ggml_tensor * tw = ggml_new_tensor_2d(ctx, cs.w_type, cs.K, cs.M);
+        ggml_tensor * tx = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, cs.K, cs.N);
+        ggml_tensor * ty = ggml_mul_mat(ctx, tw, tx);
+        ggml_build_forward_expand(gf, ty);
+
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, cuda);
+        CHECK(buf != nullptr, "prefill_v2 CUDA buffer alloc");
+
+        std::vector<uint8_t> Wq;
+        fill_ai4_unit_random(cs.w_type, cs.M, cs.K, rng, Wq);
+        CHECK(ggml_nbytes(tw) == Wq.size(), "prefill_v2 weight byte size match");
+
+        std::vector<float> X(static_cast<size_t>(cs.N) * static_cast<size_t>(cs.K));
+        for (float & v : X) {
+            v = nd(rng);
+        }
+
+        ggml_backend_tensor_set(tw, Wq.data(), 0, Wq.size());
+        ggml_backend_tensor_set(tx, X.data(),  0, X.size() * sizeof(float));
+
+        const enum ggml_status st = ggml_backend_graph_compute(cuda, gf);
+        CHECK(st == GGML_STATUS_SUCCESS, "prefill_v2 graph_compute success");
+
+        FuseCaseOutput co;
+        co.name = cs.name;
+        co.y.resize(static_cast<size_t>(cs.N) * static_cast<size_t>(cs.M));
+        ggml_backend_tensor_get(ty, co.y.data(), 0, co.y.size() * sizeof(float));
+        bool all_fin = true;
+        for (float v : co.y) {
+            if (!std::isfinite(v)) {
+                all_fin = false;
+                break;
+            }
+        }
+        CHECK(all_fin, "prefill_v2 output finite");
+        std::printf("  [%s] M=%d K=%d N=%d finite=%s\n", cs.name, cs.M, cs.K, cs.N, all_fin ? "YES" : "NO");
+
+        results.push_back(std::move(co));
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+    }
+    return results;
+}
+
 int main(int argc, char ** argv) {
     std::string mode, out_path, ref_path;
     float sigma = 6.0f;
@@ -491,8 +606,16 @@ int main(int argc, char ** argv) {
     } else if (mode == "outlier") {
         std::printf("[test-ai-act-opt-gpu] mode=outlier sigma=%.2f\n", (double) sigma);
         run_outlier_gpu_parity(cuda, sigma);
+    } else if (mode == "prefill-v2-base") {
+        std::printf("[test-ai-act-opt-gpu] mode=prefill-v2-base\n");
+        auto outs = run_prefill_v2_suite(cuda);
+        CHECK(!out_path.empty() && save_fuse_outputs(out_path, outs), "save baseline prefill_v2 outputs");
+    } else if (mode == "prefill-v2-on") {
+        std::printf("[test-ai-act-opt-gpu] mode=prefill-v2-on\n");
+        auto outs = run_prefill_v2_suite(cuda);
+        CHECK(!ref_path.empty() && load_and_compare_fuse_outputs(ref_path, outs), "compare prefill_v2 outputs bit-identically vs baseline");
     } else {
-        std::fprintf(stderr, "Usage: %s --mode fuse-base --out <file> | --mode fuse-on --ref <file> | --mode outlier [--sigma 6.0]\n", argv[0]);
+        std::fprintf(stderr, "Usage: %s --mode fuse-base --out <file> | --mode fuse-on --ref <file> | --mode outlier [--sigma 6.0] | --mode prefill-v2-base --out <file> | --mode prefill-v2-on --ref <file>\n", argv[0]);
         ggml_backend_free(cuda);
         return 2;
     }
