@@ -19825,6 +19825,17 @@ static bool ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
+                // [CPUREF2] GGML_CUDA_F32_GEMM=1: plain per-node evaluation (no fused / bypass launches), so every
+                // MUL_MAT(+_ID) reaches ggml_cuda_compute_forward and the F32 hook
+                if (cpuref2_f32g_on()) {
+                    if (ggml_cuda_is_view_or_noop(node) || (node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+                        continue;
+                    }
+                    if (!ggml_cuda_compute_forward(*cuda_ctx, node)) {
+                        GGML_ABORT("[CPUREF2] op %s (%s) failed on the plain path", ggml_op_name(node->op), node->name);
+                    }
+                    continue;
+                }
 #ifdef USE_CUDA_GRAPH
                 if (((i >= chunk_next && i + 32 <= cgraph->n_nodes) || (lsa_cut && ggml_cuda_lsa_ahead_cut_at(cgraph, i))) &&
                         !is_concurrent_event_active && shexp_state == 0 && cuda_ctx->curr_stream_no == 0) {
