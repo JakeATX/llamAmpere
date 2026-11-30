@@ -23081,6 +23081,9 @@ static void add_ait4_u2_cases(std::vector<std::unique_ptr<test_case>> & cases) {
     cases.emplace_back(new test_mul_mat_ai4(256, 1024, 5120, GGML_TYPE_AIT5_U));
     cases.emplace_back(new test_mul_mat_ai4(256, 1024, 5120, GGML_TYPE_AIT4_U2));
     cases.emplace_back(new test_mul_mat_ai4(256, 1024, 5120, GGML_TYPE_AIT4_U2_512));
+    // BN=256 / 8-slab kernel (M > 1024 or N >= 2048) and the multi-strip path (M*K > 48 MiB of decoded scratch)
+    cases.emplace_back(new test_mul_mat_ai4(2048, 2048, 5120, GGML_TYPE_AIT5_U));
+    cases.emplace_back(new test_mul_mat_ai4(10240, 512, 5120, GGML_TYPE_AIT5_U));
 }
 
 // AIT2P_U (unit bytes, AIT2P pair-table levels) at the Flash-Next expert shapes: gate/up K 2560 x M 640 (H256, broadcast
