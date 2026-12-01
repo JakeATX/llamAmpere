@@ -15,6 +15,7 @@
 // GGML_CUDA_INK_SJ_D128=0 = off (the generic route).
 
 #include "inksjd128.cuh"
+#include "ggml-inksj.h" // ggml_flash_attn_ext_is_sj_kunrot (LLAMA_INKKV_KUNROT)
 #include "fattn-common.cuh"
 #include "fattn-i8qk.cuh"
 #include "fattn-mma-f16.cuh"
@@ -35,6 +36,9 @@ static bool ink_sj_d128_enabled() {
 
 // Packed KV head blockIdx.y, positions [0, n_kv): 16 rows per block, 256 threads. Loads exactly as fattn_sj_kvarn_expand_prefill
 // (4/4 body records, sink / ring rows), then each row is rotated back in shared memory and written as f16.
+// kunrot (LLAMA_INKKV_KUNROT, ggml-inksj.h): the cache holds K in the head basis already, so K rows are stored as read
+// (no K un-rotate pass); V rows are rotated back as always.
+template <bool kunrot>
 static __global__ void k_ink_sj_d128_expand(
         const char * K, const char * V, const char * body, const int32_t * desc,
         const size_t k_row_stride, const size_t k_head_stride,
@@ -54,8 +58,8 @@ static __global__ void k_ink_sj_d128_expand(
     const size_t lane_offset = ((size_t) (2*blockIdx.y + half_l)*n_kv + p0)*64 + 4*(lane & 15); // half2 units
     const fattn_sj_kvarn_ctx kv = fattn_sj_kvarn_make_ctx(body, desc, head, 2*D2, 4, 4, k_head_stride, v_head_stride);
 
-    // rotate rows 2w, 2w + 1 of the tile back (warp w) and store them to out
-    auto unrotate_store = [&](half2 * out) {
+    // rotate rows 2w, 2w + 1 of the tile back (warp w) and store them to out (unrot = false: store as read)
+    auto unrotate_store = [&](half2 * out, const bool unrot) {
 #pragma unroll
         for (int rr = 0; rr < 2; ++rr) {
             const int r = 2*threadIdx.y + rr;
@@ -65,7 +69,9 @@ static __global__ void k_ink_sj_d128_expand(
                 const float2 f = __half22float2(tile[r*D2 + 4*lane + j]);
                 x[2*j] = f.x; x[2*j + 1] = f.y;
             }
-            sj_kvarn_rot256_row8(x, lane);
+            if (unrot) {
+                sj_kvarn_rot256_row8(x, lane);
+            }
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 out[lane_offset + (size_t) r*64 + j] = __floats2half2_rn(x[2*j], x[2*j + 1]);
@@ -100,11 +106,11 @@ static __global__ void k_ink_sj_d128_expand(
         const char * rec = fattn_sj_kvarn_rec(kv, group);
         flash_attn_ext_sj_kvarn_load_tile<D2, false, rows, 256, D2, false, false>(rec, token, kv, tile, rows);
         __syncthreads();
-        unrotate_store(K_out);
+        unrotate_store(K_out, !kunrot);
         __syncthreads();
         flash_attn_ext_sj_kvarn_load_tile<D2, false, rows, 256, D2, false, true>(rec, token, kv, tile, rows);
         __syncthreads();
-        unrotate_store(V_out);
+        unrotate_store(V_out, true);
     } else {
         const int visible_end = desc[GGML_SJKVARN_DESC_N];
         static_assert(D2 % 32 == 0, "fattn_sj_kvarn_ring_pair_warp: warp-uniform rows");
@@ -127,7 +133,7 @@ static __global__ void k_ink_sj_d128_expand(
             tile_v[i] = v;
         }
         __syncthreads();
-        unrotate_store(K_out);
+        unrotate_store(K_out, !kunrot);
         __syncthreads();
         // (V rows sit behind the K rows: shift the tile view for the second store)
 #pragma unroll
@@ -274,6 +280,12 @@ bool ggml_cuda_ink_sj_d128_try(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     const int P      = (int) K->ne[2];
     const int g      = n_head/(2*P); // q heads per 128-wide KV head
     const bool rot   = !ggml_cuda_fattn_sj_kvarn_rot(dst); // unfused: Q rotated, output rotated (the graph un-rotates it)
+    // LLAMA_INKKV_KUNROT (fused nodes only carry the flag): K is stored un-rotated and Q arrives un-rotated in both
+    // calls (the fused node; the separate-pass copy of ggml_cuda_flash_attn_ext_sj_kvarn_rot_unfused, rot here, which
+    // skips its Q pass under KUNROT and rotates the output back after): no Q rotate-back, no K un-rotate in the
+    // expand; the output rotation follows rot as before. The direct route decodes K itself (rotated basis): not used.
+    const bool kunrot = ggml_flash_attn_ext_is_sj_kunrot(dst);
+    const bool qrot   = rot && !kunrot;
     cudaStream_t stream = ctx.stream();
 
     // K/V of G packed heads at a time (2G 128-wide planes, n_kv KiB per packed head for K + V): the generic route's
@@ -292,7 +304,7 @@ bool ggml_cuda_ink_sj_d128_try(ggml_backend_cuda_context & ctx, ggml_tensor * ds
         (!snk || (ggml_is_contiguous(snk) && ggml_nelements(snk) == n_head)) &&
         (mpk ? (mask->nb[0] == sizeof(uint32_t) && mask->nb[1] % sizeof(uint32_t) == 0)
              : (mask->nb[0] == sizeof(half)     && mask->nb[1] % sizeof(half)     == 0));
-    const bool direct = ggml_cuda_inkgqa_direct_enabled() && ggml_cuda_inkgqa_far_enabled() && direct_shape_ok &&
+    const bool direct = !kunrot && ggml_cuda_inkgqa_direct_enabled() && ggml_cuda_inkgqa_far_enabled() && direct_shape_ok &&
         ggml_cuda_inkgqa_direct_supported(ctx.device, g, T, n_kv, mpk, lse != nullptr, snk != nullptr);
     const bool reserved_ref = avail_r >= kv_head_bytes;
     const size_t qu_bytes = GGML_PAD((size_t) n_head*T*128*sizeof(float), 128);
@@ -337,7 +349,7 @@ bool ggml_cuda_ink_sj_d128_try(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     {
         const int64_t rows_q = (int64_t) T*n_head;
         const dim3 grid((unsigned) ((rows_q + 7)/8));
-        if (rot) {
+        if (qrot) {
             k_ink_sj_d128_q_prep<true><<<grid, dim3(32, 8, 1), 0, stream>>>((const char *) Q->data, Qu, T, n_head, g, Q->nb[1], Q->nb[2]);
         } else {
             k_ink_sj_d128_q_prep<false><<<grid, dim3(32, 8, 1), 0, stream>>>((const char *) Q->data, Qu, T, n_head, g, Q->nb[1], Q->nb[2]);
@@ -351,7 +363,7 @@ bool ggml_cuda_ink_sj_d128_try(ggml_backend_cuda_context & ctx, ggml_tensor * ds
         const int Hg = 2*g*Gc;
         if (!direct) {
             const ggml_cuda_kernel_launch_params lp(dim3(n_kv/16, Gc, 1), dim3(32, 8, 1), 2*16*128*sizeof(half2), stream);
-            ggml_cuda_kernel_launch(k_ink_sj_d128_expand, lp,
+            ggml_cuda_kernel_launch(kunrot ? k_ink_sj_d128_expand<true> : k_ink_sj_d128_expand<false>, lp,
                 (const char *) K->data, (const char *) V->data, body, (const int32_t *) dst->src[6]->data,
                 K->nb[1], K->nb[2], V->nb[1], V->nb[2], (half2 *) Ks, (half2 *) Vs, n_kv, hp0,
                 (const char *) mask->data, mask->nb[1], T);
@@ -447,7 +459,7 @@ bool ggml_cuda_ink_sj_d128_try(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     static bool noted = false;
     if (!noted) {
         noted = true;
-        GGML_LOG_WARN("[INKSJD128] packed D128 SJ-KVaRN prefill: %d packed heads x 2 at D 128 (GQA %d), T %d, n_kv %d, %s rotation, KV %s, %d heads per group\n", P, g, T, n_kv, rot ? "graph" : "fused", direct ? "direct" : reserved ? "reserved" : "pool", G);
+        GGML_LOG_WARN("[INKSJD128] packed D128 SJ-KVaRN prefill: %d packed heads x 2 at D 128 (GQA %d), T %d, n_kv %d, %s rotation, KV %s, %d heads per group%s\n", P, g, T, n_kv, rot ? "graph" : "fused", direct ? "direct" : reserved ? "reserved" : "pool", G, kunrot ? ", K un-rotated (KUNROT)" : "");
     }
     return true;
 }

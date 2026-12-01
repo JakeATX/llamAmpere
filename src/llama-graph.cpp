@@ -11245,10 +11245,12 @@ ggml_tensor * llm_graph_context::build_attn_sj_pair(
                 continue;
             }
             if (t->op == GGML_OP_FLASH_ATTN_EXT) {
-                // LLAMA_INKKV_KUNROT: no D128 marker (its expand un-rotates K); the KUNROT bit itself no longer blocks the slot
+                // LLAMA_INKKV_KUNROT: fused KUNROT nodes (flagged) get the D128 marker too (its expand then skips the K
+                // un-rotate); unfused KUNROT nodes carry no flag and keep the generic route
                 if (t->src[6] != nullptr && t->src[0] != nullptr && t->src[0]->ne[3] == 1 &&
                         ggml_flash_attn_ext_get_sj_kvarn_streams(t, nullptr, 0) == 0 &&
-                        (t->op_params[GGML_INK_SJ_D128_PARAM] & ~GGML_INKSJ_KUNROT_BIT) == 0 && !mctx_cur->sj_kvarn_kunrot()) {
+                        (t->op_params[GGML_INK_SJ_D128_PARAM] & ~GGML_INKSJ_KUNROT_BIT) == 0 &&
+                        (!mctx_cur->sj_kvarn_kunrot() || ggml_flash_attn_ext_is_sj_kunrot(t))) {
                     ggml_flash_attn_ext_set_ink_sj_d128(t);
                 }
             } else if (t->op == GGML_OP_CONCAT) {
