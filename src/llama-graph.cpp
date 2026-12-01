@@ -871,7 +871,9 @@ void llm_graph_input_rs::fill_s_copy(const llama_memory_recurrent_context * m) {
     fill_s_copy_all(data);
 
     // [TAG_GDN_REPLAY_LANES] per-lane replay: lane i reads its own (r, S, stale) through lane_seq(i).
-    // With replay_noprefix the graph drops replay_w (replay_w->buffer == nullptr) while still reading s_copy_conv and s_copy_pair.
+    // With replay_noprefix and the separate-replay form (LLAMA_GDN_REPLAY_FOLD=0) the graph drops replay_w (replay_w->buffer ==
+    // nullptr) while still reading s_copy_conv and s_copy_pair. The folded form keeps it: the fill below writes all zeros
+    // then (get_replay_no_prefix uses the same rule).
     if (replay_w != nullptr && replay_w->ne[1] > 1 &&
             (replay_w->buffer || (s_copy_conv != nullptr && s_copy_conv->buffer) || (s_copy_pair != nullptr && s_copy_pair->buffer))) {
         fill_replay_lanes(m, data, n_rs);
