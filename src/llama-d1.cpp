@@ -624,7 +624,8 @@ std::string llama_d1_ctx::summary() const {
                       n_cert_rows.load(), n_cert_sigma.load(), n_cert_forced.load(), n_cert_maxrow.load());
     }
     if (fused) {
-        out += " pick=fused";
+        out += format(" pick=fused read_nodrain=%" PRIu64 " read_async_ready=%" PRIu64 " read_async_wait=%" PRIu64,
+                      n_read_nodrain.load(), n_read_async_ready.load(), n_read_async_wait.load());
     }
     return out;
 }
@@ -1147,7 +1148,10 @@ void llama_d1_ctx::on_read_row(float * logits, int64_t n_vocab, int64_t j, int64
             if (arows[ri] == j) { ok = frow[ri].done.load(std::memory_order_acquire) != 0; }
         }
         if (!ok) {
+            ++n_read_async_wait;
             drain();
+        } else {
+            ++n_read_async_ready;
         }
     }
     if (j < 0 || j >= n_rows) {

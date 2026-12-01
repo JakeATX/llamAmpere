@@ -73,6 +73,11 @@ struct llama_context {
     void detach_compute_borrower();
 
     void synchronize();
+    // [EXACTHEAD] reader sync (llama_get_logits_ith, llama_get_sampler_output_ith, llama_get_sampled_*_ith): the GPU
+    // and host work as synchronize(), but async d1 rows (LLAMA_D1_FUSED=1) are not drained here: the per-row wait is
+    // d1->on_read_row(). Writers and full-buffer readers keep synchronize(). Same as synchronize() when no rows are async.
+    void synchronize_read();
+    void synchronize_impl(bool drain_d1);
 
     // [#250] PARSAMPLE: set by llama_synchronize_hold after a full synchronize; synchronize() is a no-op while it is set
     std::atomic<bool> sync_held{false};
