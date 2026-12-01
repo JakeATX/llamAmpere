@@ -4340,7 +4340,7 @@ void llama_context::synchronize_impl(bool drain_d1) {
             // rescoring the later rows; d1->on_read_row() waits only when the row read is not done yet
             static std::atomic<bool> logged{false};
             if (!logged.exchange(true)) {
-                LLAMA_LOG_INFO("%s: [EXACTHEAD] reader sync ENGAGED: row reads skip the d1 drain while async rows run (LLAMA_D1_FUSED=1)\n", __func__);
+                LLAMA_LOG_WARN("%s: [EXACTHEAD] reader sync ENGAGED: row reads skip the d1 drain while async rows run (LLAMA_D1_FUSED=1)\n", __func__);
             }
             ++d1->n_read_nodrain;
         }
