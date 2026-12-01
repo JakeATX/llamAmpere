@@ -19859,13 +19859,13 @@ static bool ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     static std::atomic<bool> join_logged{false}, fork_logged{false};
                     if (shexp_state == 0 && shexp_cur != nullptr && shexp_cur->prompt && i == shexp_cur->join_at &&
                             !join_logged.exchange(true)) {
-                        GGML_LOG_INFO("[BC-252] ENGAGED fusion-aware join: fused launch of %d nodes starts at the join (%s .. %s; [MOECOMBINE] when it ends at ffn_out)\n",
+                        GGML_LOG_WARN("[BC-252] ENGAGED fusion-aware join: fused launch of %d nodes starts at the join (%s .. %s; [MOECOMBINE] when it ends at ffn_out)\n",
                                 nodes_to_skip + 1, node->name, cgraph->nodes[i + nodes_to_skip]->name);
                     }
                     if (shexp_state == 0 && shexp_next < shexp_runs.size() && shexp_runs[shexp_next].prompt &&
                             i + nodes_to_skip + 1 == shexp_runs[shexp_next].begin &&
                             cuda_ctx->fusion_stats.prefill_norm_actq > pf_norm0 && !fork_logged.exchange(true)) {
-                        GGML_LOG_INFO("[BC-252] ENGAGED fork lookahead: [PREFILL-GLUE] norm fusion of %d nodes ends at the side-stream fork (%s .. %s)\n",
+                        GGML_LOG_WARN("[BC-252] ENGAGED fork lookahead: [PREFILL-GLUE] norm fusion of %d nodes ends at the side-stream fork (%s .. %s)\n",
                                 nodes_to_skip + 1, node->name, cgraph->nodes[i + nodes_to_skip]->name);
                     }
                 }
