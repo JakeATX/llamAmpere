@@ -67,6 +67,8 @@ struct llama_sj_kvarn_config {
     bool shared_pool = false;
     std::string transform;    // EXPERIMENTAL WUSH-KV transform file (empty = Hadamard)
     uint32_t ring_ubatch = 0; // fork (UBLOAN): 0 = n_ubatch; else the ring/window rows at boot (llama-kv-ubloan.cpp)
+    // MTP draft cache: the driver skips the image tokens, so its rows can jump ahead of the last cell (find_slot, state)
+    bool draft = false;
 
     bool enabled() const { return bits_k > 0 && bits_v > 0; }
 };
