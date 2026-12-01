@@ -222,6 +222,7 @@ struct expert_stats_state {
     int32_t  n_expert      = 0;
     int32_t  n_expert_used = 0;
     uint64_t n_tokens      = 0; // max over layers
+    int32_t  n_expert_model = 0; // expert_count of the model (0 until it is loaded)
     std::vector<layer_stats> layers;
 
     void ensure_expert(int32_t e) {
@@ -239,23 +240,33 @@ struct expert_stats_state {
 static expert_stats_state g_expert_stats;
 
 static bool expert_stats_cb(struct ggml_tensor * t, bool ask, void * /*user_data*/) {
-    static const char * prefix = "ffn_moe_topk-";
-    static const size_t prefix_len = strlen(prefix);
-    const bool match = strncmp(t->name, prefix, prefix_len) == 0;
+    // exact name "ffn_moe_topk-<il>": derived nodes ("... (cont)", "... (reshaped)") of the expert-cache and hot-bank paths
+    // carry the same prefix and would count every routing again
+    int il = -1;
+    int parsed = 0;
+    const bool match = sscanf(t->name, "ffn_moe_topk-%d%n", &il, &parsed) == 1 && parsed > 0 && t->name[parsed] == '\0' &&
+        il >= 0 && il < 4096 && t->type == GGML_TYPE_I32 && t->ne[0] > 0 && t->ne[2] == 1 && t->ne[3] == 1 &&
+        t->nb[0] == sizeof(int32_t) &&
+        // a split-bank (EXPMIX) layer passes its bank-slot ids (an I32 cast, llama_expmix_bank_ids) into build_moe_ffn,
+        // which names them ffn_moe_topk too: the router's top-k is never a cast
+        t->op != GGML_OP_CPY;
     if (ask) {
         return match;
     }
-    if (!match || t->type != GGML_TYPE_I32 || ggml_n_dims(t) > 2) {
-        return true;
-    }
-    const int il = atoi(t->name + prefix_len);
-    if (il < 0 || il >= 4096) {
+    if (!match) {
         return true;
     }
     const int64_t n_used = t->ne[0];
     const int64_t n_tok  = t->ne[1];
-    std::vector<uint8_t> buf(ggml_nbytes(t));
-    ggml_backend_tensor_get(t, buf.data(), 0, buf.size());
+    {
+        std::lock_guard<std::mutex> lock(g_expert_stats.mutex);
+        // the router's top-k has n_expert_used ids per token
+        if (g_expert_stats.n_expert_used > 0 && n_used != g_expert_stats.n_expert_used) {
+            return true;
+        }
+    }
+    std::vector<int32_t> buf((size_t) (n_used * n_tok));
+    ggml_backend_tensor_get_2d(t, buf.data(), 0, (size_t) n_used * sizeof(int32_t), n_tok, t->nb[1], (size_t) n_used * sizeof(int32_t));
 
     std::lock_guard<std::mutex> lock(g_expert_stats.mutex);
     auto & st = g_expert_stats;
@@ -273,8 +284,11 @@ static bool expert_stats_cb(struct ggml_tensor * t, bool ask, void * /*user_data
     for (int64_t j = 0; j < n_tok; ++j) {
         std::vector<int32_t> ids((size_t) n_used);
         for (int64_t i = 0; i < n_used; ++i) {
-            int32_t e = 0;
-            memcpy(&e, buf.data() + j*t->nb[1] + i*t->nb[0], sizeof(e));
+            int32_t e = buf[(size_t) (j*n_used + i)];
+            // ids past the model's expert count (known after load) are not expert ids: dropped
+            if (e < 0 || (st.n_expert_model > 0 && e >= st.n_expert_model)) {
+                e = -1;
+            }
             ids[(size_t) i] = e;
             if (e >= 0) {
                 st.ensure_expert(e);
@@ -3824,6 +3838,7 @@ private:
                 char val[64] = {0};
                 std::lock_guard<std::mutex> lock(g_expert_stats.mutex);
                 if (llama_model_meta_val_str(model_tgt, (std::string(arch) + ".expert_count").c_str(), val, sizeof(val)) > 0) {
+                    g_expert_stats.n_expert_model = atoi(val);
                     g_expert_stats.ensure_expert(atoi(val) - 1);
                 }
                 if (llama_model_meta_val_str(model_tgt, (std::string(arch) + ".expert_used_count").c_str(), val, sizeof(val)) > 0) {
