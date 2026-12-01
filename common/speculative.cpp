@@ -6658,12 +6658,12 @@ struct common_speculative_init_result::impl {
     ~impl() = default;
 
     // note: the order in which model, context, etc. are declared matters because their destructors will be called bottom-to-top
-    llama_model_ptr   model;
-    llama_context_ptr context;
-
-    // [LAYERDRAFT] the pinned drafter's device list / split (the loaded model keeps a copy of mparams)
+    // [LAYERDRAFT] keep the pinned drafter's device list / split alive until after model and context are destroyed
     std::vector<ggml_backend_dev_t> pin_devs;
     std::vector<float>              pin_split;
+
+    llama_model_ptr   model;
+    llama_context_ptr context;
 };
 
 bool common_speculative_mtp_pin_wanted(const common_params & params) {
@@ -6680,7 +6680,7 @@ void common_speculative_mtp_pin_fit(const common_params & params, llama_model_pa
     if (!common_speculative_mtp_pin_wanted(params)) {
         return;
     }
-    // the target's devices as llama_model_load_from_file picks them: --device, else every GPU (iGPU only without one)
+    // mirror llama_prepare_model_devices(): --device, else RPC first, deduplicated GPUs, iGPUs only without GPUs
     std::vector<ggml_backend_dev_t> tgt;
     if (!params.devices.empty()) {
         for (ggml_backend_dev_t d : params.devices) {
@@ -6690,29 +6690,58 @@ void common_speculative_mtp_pin_fit(const common_params & params, llama_model_pa
             tgt.push_back(d);
         }
     } else {
-        ggml_backend_dev_t igpu = nullptr;
+        std::vector<ggml_backend_dev_t> rpc;
+        std::vector<ggml_backend_dev_t> gpus;
+        std::vector<ggml_backend_dev_t> igpus;
         for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
             ggml_backend_dev_t d = ggml_backend_dev_get(i);
-            if (ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_GPU) {
-                tgt.push_back(d);
-            } else if (ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_IGPU && igpu == nullptr) {
-                igpu = d;
+            const enum ggml_backend_dev_type t = ggml_backend_dev_type(d);
+            if (t == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(d);
+                if (reg && strcmp(ggml_backend_reg_name(reg), "RPC") == 0) {
+                    rpc.push_back(d);
+                } else {
+                    ggml_backend_dev_props props = {};
+                    ggml_backend_dev_get_props(d, &props);
+                    const bool dup = std::any_of(gpus.begin(), gpus.end(), [&props](ggml_backend_dev_t ex) {
+                        ggml_backend_dev_props ep = {};
+                        ggml_backend_dev_get_props(ex, &ep);
+                        return props.device_id && ep.device_id && strcmp(props.device_id, ep.device_id) == 0;
+                    });
+                    if (!dup) {
+                        gpus.push_back(d);
+                    }
+                }
+            } else if (t == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+                if (igpus.empty() || ggml_backend_dev_backend_reg(d) == ggml_backend_dev_backend_reg(igpus.back())) {
+                    igpus.push_back(d);
+                }
             }
         }
-        if (tgt.empty() && igpu != nullptr) {
-            tgt.push_back(igpu);
+        tgt.insert(tgt.end(), rpc.begin(), rpc.end());
+        tgt.insert(tgt.end(), gpus.begin(), gpus.end());
+        if (gpus.empty()) {
+            tgt.insert(tgt.end(), igpus.begin(), igpus.end());
         }
     }
     // under -sm layer the target's last layers go to the last device with a nonzero share
+    const size_t n_split = std::min(tgt.size(), llama_max_devices());
     int last = (int) tgt.size() - 1;
     bool has_split = false;
-    for (size_t i = 0; i < tgt.size() && i < llama_max_devices(); i++) {
+    for (size_t i = 0; i < n_split; i++) {
         has_split = has_split || params.tensor_split[i] != 0.0f;
     }
-    while (has_split && last > 0 && params.tensor_split[last] == 0.0f) {
-        last--;
+    if (has_split) {
+        last = (int) n_split - 1;
+        while (last > 0 && params.tensor_split[last] == 0.0f) {
+            last--;
+        }
     }
     if (tgt.size() < 2 || last < 0) {
+        return;
+    }
+    const enum ggml_backend_dev_type last_type = ggml_backend_dev_type(tgt[last]);
+    if (last_type != GGML_BACKEND_DEVICE_TYPE_GPU && last_type != GGML_BACKEND_DEVICE_TYPE_IGPU) {
         return;
     }
     devs  = { tgt[last], nullptr };
@@ -6864,7 +6893,7 @@ common_speculative_init_result::common_speculative_init_result(
         // shared KV across PCIe (Gemma 4 31B, 2x3090, 32K: draft 49 ms/round vs 4.8 pinned). When the target spans more
         // than one device, put all of the drafter on the device of the target's last layer (common_fit_params books it
         // there too, see common_speculative_mtp_pin_fit). LLAMA_MTP_DRAFT_PIN=0 restores the old placement.
-        if (common_speculative_mtp_pin_wanted(params)) {
+        if (common_speculative_mtp_pin_wanted(params) && model_tgt != nullptr && llama_model_n_devices(model_tgt) > 1) {
             const int32_t n_layer_tgt = llama_model_n_layer(model_tgt);
             ggml_backend_dev_t dev_last = llama_model_dev_layer(model_tgt, n_layer_tgt - 1);
             const bool gpu = dev_last != nullptr && (ggml_backend_dev_type(dev_last) == GGML_BACKEND_DEVICE_TYPE_GPU ||
