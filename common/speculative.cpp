@@ -6421,6 +6421,13 @@ common_params common_base_params_to_speculative(const common_params & params) {
 
     result.n_seq_tree   = 0; // the drafter keeps one sequence per slot
 
+    // --expert-stats: the router callback watches the target only; a draft would add its own layers to the stats and a sync
+    // at every router of each draft step
+    if (params.endpoint_experts) {
+        result.cb_eval           = nullptr;
+        result.cb_eval_user_data = nullptr;
+    }
+
     result.embedding    = false;
     result.pooling_type = LLAMA_POOLING_TYPE_UNSPECIFIED;
 
