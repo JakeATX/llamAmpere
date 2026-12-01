@@ -200,6 +200,7 @@ static int32_t server_think_loop_period() {
 }
 
 //
+// Contributed by xr1140 (PR #14)
 // live MoE routing statistics (GET /experts, enabled with --expert-stats)
 //
 // A scheduler eval callback watches the router's top-k tensor of every MoE

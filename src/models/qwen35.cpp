@@ -1704,6 +1704,7 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
                 V_b = llama_mul_mat_hadamard(ctx0, V_b, inp_attn->self_v_rot[il]);
             }
 
+            // Contributed by Hash512 (PR #109)
             // SJ-KVaRN: the same Q/K/V rotation build_attn applies; the FA node gets the cache's descriptor below
             const bool sj       = inp_attn->self_sj_kvarn_desc != nullptr;
             const bool sj_fused = sj && build_attn_sj_kvarn_rot(inp_attn, Q_b, K_b, V_b, il);

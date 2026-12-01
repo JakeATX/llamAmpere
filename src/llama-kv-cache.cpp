@@ -3008,6 +3008,7 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
         if (sj_kvarn.enabled() && !sj_kvarn_swa) {
             // SJ-KVaRN: ring rows and sealed records are addressed by cell, and a sequence only grows at its end, so the ubatch takes the cells after the last one.
             // The positions must continue the sequence: +1 per text token; M-RoPE image tokens share a position, and the token after an image jumps ahead.
+            // Contributed by Hash512 (PR #50)
             // A draft cache never holds the image tokens (the MTP driver skips them), so its text rows may jump ahead too: any larger position.
             // A ubatch that does not continue its sequence (for example tokens of a slot the server purged after building the batch) fails the slot search (decode returns 1).
             const uint32_t c_next = cells.used_max_p1();
