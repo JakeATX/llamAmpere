@@ -4337,6 +4337,11 @@ private:
             if (prompt_cache->evict_pending) {
                 SRV_INF("%s", "prompt cache: value eviction protects the entry the pending request loads (LLAMA_SERVER_CACHE_EVICT_PENDING=1)\n");
             }
+            const char * pb = getenv("LLAMA_SERVER_CACHE_EVICT_PROTECT_BACK");
+            prompt_cache->evict_protect_back_room = !(pb && *pb && atoi(pb) == 0);
+            if (!prompt_cache->evict_protect_back_room) {
+                SRV_INF("%s", "prompt cache: value eviction does not protect the previous save while making room (LLAMA_SERVER_CACHE_EVICT_PROTECT_BACK=0)\n");
+            }
         }
         const char * entry_adm = getenv("LLAMA_SERVER_ENTRY_ADMISSION");
         if (prompt_cache && entry_adm && atoi(entry_adm) != 0) {
@@ -10213,13 +10218,22 @@ private:
                     if (n_tokens_cur > 0) {
                         slot.t_fill_us = ggml_time_us();
                     }
+                    // W-REC-4 F1: writers active, but they sat out this round for this warm slot's checkpoint-restored
+                    // prompt (has_checkpoint_restored_prompt), so the staggered piece runs alone in its batch
+                    const bool warm_isolated = warm_writers && has_checkpoint_restored_prompt &&
+                            slot.prompt_checkpoint_restored && n_tokens_prev == 0;
                     if (warm_writers && n_tokens_cur > 0 && slot.task->params.warm &&
-                            warm_stagger.piece_engaged(slot.task->id, (int) n_tokens_prev)) {
+                            warm_stagger.piece_engaged(slot.task->id, (int) n_tokens_prev, warm_isolated)) {
                         // printed from the serving loop, once per warm task: its first piece that shares a batch with
                         // writer rows (a warm task starts only when no other slot reads a prompt, so the rows before
-                        // it are writers')
-                        SLT_INF(slot, "warm stagger ENGAGED: task %d, period %d, piece %d tokens, first piece %d tokens with %d writer row(s) in the batch\n",
-                                slot.task->id, warm_stagger.period, warm_piece, (int) n_tokens_cur, (int) n_tokens_prev);
+                        // it are writers'), or its first isolated staggered piece after a checkpoint restore
+                        if (warm_isolated) {
+                            SLT_INF(slot, "warm stagger ENGAGED: task %d, period %d, piece %d tokens, first piece %d tokens isolated (checkpoint-restored prompt, writers sit out 1 round in %d)\n",
+                                    slot.task->id, warm_stagger.period, warm_piece, (int) n_tokens_cur, warm_stagger.period);
+                        } else {
+                            SLT_INF(slot, "warm stagger ENGAGED: task %d, period %d, piece %d tokens, first piece %d tokens with %d writer row(s) in the batch\n",
+                                    slot.task->id, warm_stagger.period, warm_piece, (int) n_tokens_cur, (int) n_tokens_prev);
+                        }
                     }
 
                     if (!batch.ckpt_spots.empty()) {
@@ -11190,7 +11204,8 @@ private:
                     // background warm prefill done: keep the cache, sample nothing, send nothing
                     SLT_INF(slot, "warm prefill done, n_tokens = %d\n", slot.prompt.n_tokens());
                     if (warm_stagger.on()) {
-                        SLT_INF(slot, "warm stagger: %" PRIu64 " piece(s) batched with writers so far\n", warm_stagger.n_pieces);
+                        SLT_INF(slot, "warm stagger: %" PRIu64 " piece(s) batched with writers, %" PRIu64 " isolated (checkpoint-restored) so far\n",
+                                warm_stagger.n_pieces, warm_stagger.n_pieces_isolated);
                     }
                     slot.release();
                     slot.i_batch = -1;

@@ -793,8 +793,19 @@ struct server_prompt_cache {
     bool evict_pending = false;
     const server_tokens * pending_tokens = nullptr;
     const server_tokens * pending_base   = nullptr;
-    // text for the "removing ..." log lines: unchanged with lru, in value mode the entry picked by value is logged with its own size
-    const char * evict_label() const { return evict_value && states.size() > 1 ? "entry picked by value" : "oldest entry"; }
+    // W-REC-4 F3: while a save or a load makes room (alloc(), reserve_ram()), protect the newest entry in the list
+    // (the previous save) from value eviction, as commit 63d19dc4e intended (default true).
+    // LLAMA_SERVER_CACHE_EVICT_PROTECT_BACK=0 (only with evict_value): no protection there, so the previous save
+    // competes on value; update() always protects the entry a save just pushed.
+    bool evict_protect_back_room = true;
+    // text for the "removing ..." log lines: unchanged with lru; in value mode "entry picked by value" only when at
+    // least two unprotected entries competed (pick_idx >= 0), else the pick was forced
+    const char * evict_label(int64_t pick_idx) const {
+        if (!evict_value || states.size() <= 1) {
+            return "oldest entry";
+        }
+        return pick_idx >= 0 ? "entry picked by value" : "only unprotected entry";
+    }
     std::function<uint64_t()> available_ram;
     // 08:#9 entry admission (LLAMA_SERVER_ENTRY_ADMISSION=1; unset = off): load() restores only the RAM / staged / disk
     // entries this returns ok for, checked before any context is mutated (a disk entry after its read; a refused disk
@@ -904,7 +915,8 @@ private:
             bool keep = false, llama_pos pos_end = 0);
 
     // pick the entry to evict (states.begin() in lru mode; least value per byte when evict_value && states.size() > 1)
-    std::list<server_prompt_cache_state>::iterator pick_evict(int64_t * pick_idx = nullptr, double * pick_score = nullptr);
+    std::list<server_prompt_cache_state>::iterator pick_evict(int64_t * pick_idx = nullptr, double * pick_score = nullptr,
+                                                              bool protect_back = true);
 
     // drop a picked RAM entry, spilling it to disk first when the disk tier is enabled
     void evict_entry(std::list<server_prompt_cache_state>::iterator it, int64_t pick_idx, double pick_score);

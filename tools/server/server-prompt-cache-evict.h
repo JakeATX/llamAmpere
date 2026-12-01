@@ -50,6 +50,16 @@ inline int64_t evict_pick(const std::vector<evict_item> & items) {
     return best;
 }
 
+// entries a value pick can really choose between (not protected). Below 2 the pick is forced (the only unprotected
+// entry, or a protected one as the last resort), so it is not a value choice and is not logged as one.
+inline size_t n_unprotected(const std::vector<evict_item> & items) {
+    size_t n = 0;
+    for (const auto & it : items) {
+        n += it.in_use ? 0 : 1;
+    }
+    return n;
+}
+
 // BC-65 (port of 9f62fe068): tokens a context checkpoint saves over the next checkpoint below it. Restore takes the
 // latest checkpoint at or before the resume, so dropping checkpoint i falls back to the one below (or to a full
 // re-read). n_tokens in list order; the result is aligned with the input.
