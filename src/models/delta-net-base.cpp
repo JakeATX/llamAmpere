@@ -991,7 +991,7 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
         // slots (replay_span_new returns n).
         // [FOLDAHEAD] W-CINF-2B F1: a prefix-free round ([FOLDAHEAD], every lane's mask all zero) keeps the folded
         // form. The op skips masked slots (w == 0: the state stays bit-exact), so the all-zero prefix costs only the
-        // mask reads, while the node keeps its prefix count K: the default-on [GDNDIRECT] direct stores and the
+        // mask reads (plus the ring gather the baseline form has too), while the node keeps its prefix count K: the default-on [GDNDIRECT] direct stores and the
         // [#87] single-consumer state read still plan it, and n <= K still takes the checkpoint block from the op.
         // Dropping the prefix here cost those two paths on every GDN layer. Only the separate-replay form
         // (LLAMA_GDN_REPLAY_FOLD=0) still skips its masked replay call below.
