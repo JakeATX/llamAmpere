@@ -832,6 +832,8 @@ private:
     size_t   ubloan_grow_bytes(uint32_t rows) const;     // KV bytes to hold `rows` ubatch rows beyond the current size
     uint32_t ubloan_outputs_max() const;                 // output rows a reserve carries (n_seq_max in a streamed prompt)
     bool     ubloan_out_full = false;                    // this call has more outputs: full output reserves
+    bool     ubloan_regrow = false;                      // a state read took the loan back: refill on the next call
+    void     ubloan_graphs_reset();                      // sync + CUDA graphs + reused graph results (K/V or cache moved)
     // fork (SURGE-cache, elastic KV, LLAMA_ELASTIC_KV=1; llama-kv-elastic.cpp): before a decode call, map the KV record
     // pages it may reach (shrinking the grown MoE cache if VRAM is short) and unmap the pages past it (lent to the cache
     // at its next refill). make_room frees `bytes` of VRAM by shrinking the cache, never below its boot size.

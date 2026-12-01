@@ -370,27 +370,7 @@ bool llama_context::ubloan_set(uint32_t rows, const char * why) {
         return false;
     }
     const int64_t t0 = ggml_time_us();
-    synchronize();
-    // the CUDA graphs and the reused graphs hold the old K/V tensors
-    for (ggml_backend_t backend : backend_ptrs) {
-        auto dev = ggml_backend_get_device(backend);
-        if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
-            continue;
-        }
-        using reset_fn = bool (*)(ggml_backend_t);
-        auto reset = (reset_fn) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_graph_reset");
-        if (reset) {
-            reset(backend);
-        }
-    }
-    for (auto & res : gf_res_prev) {
-        res.reset();
-    }
-    for (auto & res : gf_res_vg) { // VGRAPH results hold K/V views too
-        res.reset();
-    }
-    gf_res_prev_active = nullptr;
-    sched_need_reserve = true;
+    ubloan_graphs_reset();
 
     const uint32_t from = ubloan_cur;
     const size_t   b0   = ubloan_sj->ubloan_bytes(from) + (ubloan_swa ? ubloan_swa->get_size()*ubloan_swa->swa_cell_bytes() : 0);
@@ -443,6 +423,7 @@ bool llama_context::ubloan_full(const char * why) {
     if (ink_loan_grown && !(ink_stream && ink_stream->armed())) {
         prompt_warm_join(); // the refill thread never runs beside the shrink
         ink_loan_shrink(why);
+        ubloan_regrow = true; // the next call outside a streamed prompt refills the loan (prompt_buffers_resize)
     }
     return ubloan_set(ubloan_top, why);
 }
@@ -452,8 +433,9 @@ size_t llama_context::ubloan_grow_bytes(uint32_t rows) const {
         return 0;
     }
     rows = std::min(ubloan_top, (uint32_t) GGML_PAD(rows, 256));
-    size_t b = ubloan_sj->ubloan_bytes(rows) - ubloan_sj->ubloan_bytes(ubloan_cur);
-    if (ubloan_swa) {
+    // from the decode size the ring is a new buffer beside the boot tensors (kept for the way back): all of it
+    size_t b = ubloan_cur == ubloan_dec ? ubloan_sj->ubloan_bytes(rows) : ubloan_sj->ubloan_bytes(rows) - ubloan_sj->ubloan_bytes(ubloan_cur);
+    if (ubloan_swa && ubloan_swa_cells(rows) > ubloan_swa->get_size()) {
         b += size_t(ubloan_swa_cells(rows) - ubloan_swa->get_size())*ubloan_swa->swa_cell_bytes();
     }
     return b;
@@ -464,4 +446,28 @@ uint32_t llama_context::ubloan_outputs_max() const {
     const bool tight = ubloan_sj && !ubloan_off && !ubloan_out_full && ink_stream && ink_stream->armed() &&
             !cparams.embeddings && !cparams.embeddings_nextn;
     return tight ? std::min(cparams.n_outputs_max, std::max(1u, cparams.n_seq_max)) : cparams.n_outputs_max;
+}
+
+void llama_context::ubloan_graphs_reset() {
+    synchronize();
+    // the CUDA graphs and the reused graphs hold the old K/V tensors
+    for (ggml_backend_t backend : backend_ptrs) {
+        auto dev = ggml_backend_get_device(backend);
+        if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+            continue;
+        }
+        using reset_fn = bool (*)(ggml_backend_t);
+        auto reset = (reset_fn) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_graph_reset");
+        if (reset) {
+            reset(backend);
+        }
+    }
+    for (auto & res : gf_res_prev) {
+        res.reset();
+    }
+    for (auto & res : gf_res_vg) { // VGRAPH results hold K/V views too
+        res.reset();
+    }
+    gf_res_prev_active = nullptr;
+    sched_need_reserve = true;
 }
