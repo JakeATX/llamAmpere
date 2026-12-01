@@ -28,6 +28,10 @@ GGML_BACKEND_API bool ggml_backend_is_cuda(ggml_backend_t backend);
 // pointers must not survive a compute-arena repartition.
 GGML_BACKEND_API bool ggml_backend_cuda_graph_reset(ggml_backend_t backend);
 
+// Tiled MMQ for expert (ids) matmuls, process-wide (MCDET). An explicit GGML_CUDA_MMQ_ID_TILED env value wins over `on`.
+// Returns the value in effect. Also reachable through get_proc_address "ggml_backend_cuda_set_mmq_id_tiled".
+GGML_BACKEND_API bool ggml_backend_cuda_set_mmq_id_tiled(bool on);
+
 // device buffer
 GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device);
 
