@@ -1,4 +1,5 @@
 #include "llama-moe-arena.h"
+#include "llama-ext.h"
 #include "llama-moe-nvme-stripe.h"
 #include "llama-impl.h"
 #include "ggml-backend.h"
@@ -502,6 +503,21 @@ size_t llama_moe_arena::available_memory() {
     return 0;
 #else
     return 0;
+#endif
+}
+
+bool llama_host_ram_cgroup(uint64_t * limit, uint64_t * room) {
+#ifdef __linux__
+    const llama_moe_arena::ram_view view = llama_moe_arena::read_ram_view("/proc/meminfo", "/sys/fs/cgroup", arena_cgroup_rel());
+    if (view.limit == UINT64_MAX) {
+        return false;
+    }
+    if (limit) { *limit = view.limit; }
+    if (room)  { *room  = view.cgroup; }
+    return true;
+#else
+    (void) limit; (void) room;
+    return false;
 #endif
 }
 

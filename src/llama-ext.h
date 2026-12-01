@@ -17,6 +17,11 @@
 // Returns true on success, including when nothing was queued; false on failure.
 LLAMA_API bool llama_memory_update(llama_context * ctx);
 
+// fork (gh-135 RAMTIER F1): the cgroup v2 memory limit of this process (the tightest memory.max / memory.high from its
+// group up to the root) and the room left under it (limit - non-file usage), as the expert arena reads them.
+// false = no limit found (no cgroup v2, no limit, LLAMA_RAM_AVAIL_SOURCE=meminfo, or not Linux): use /proc/meminfo alone.
+LLAMA_API bool llama_host_ram_cgroup(uint64_t * limit, uint64_t * room);
+
 // Borrowed outputs for one row, valid until the next decode, reserve, reorder, or state restore.
 // Missing sampled arrays have zero counts. Candidates keep the full-vocabulary fallback.
 struct llama_sampler_output {

@@ -1057,6 +1057,13 @@ bool common_host_memory(uint64_t & total, uint64_t & available) {
     if (!available_read) {
         return false; // unknown free RAM: callers must not budget from MemTotal
     }
+    // gh-135 RAMTIER F1: a cgroup v2 limit (container, systemd slice) binds as it does for the expert arena;
+    // /proc/meminfo shows the whole host there
+    uint64_t cg_limit = 0, cg_room = 0;
+    if (llama_host_ram_cgroup(&cg_limit, &cg_room)) {
+        total     = std::min(total, cg_limit);
+        available = std::min(available, cg_room);
+    }
 #endif
     return total > 0;
 }
