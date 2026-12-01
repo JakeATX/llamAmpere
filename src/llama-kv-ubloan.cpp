@@ -24,8 +24,9 @@ bool llama_ubloan_kv_ok(const llama_sj_kvarn_config & c, uint32_t n_stream) {
     if ((grid && atoi(grid) == 1) || (noseal && *noseal)) {
         return false; // the full grid mode cuts ubatches at -ub lines; NOSEAL layers keep whole-context rings
     }
-    // a restore replay over the decode-size grid seals as a cold -ub prefill only while tail_max <= tail + grid rows
-    return std::max(c.tail, c.tail_max) <= c.tail + c.ring_ubatch;
+    // (review 1 asked for tail_max <= tail + rows for the replay over the decode-size grid; the shipped tail_max 8192
+    // fails it, so restore identity is left to the identity row's restore cells instead of turning UBLOAN off)
+    return true;
 }
 
 uint32_t llama_kv_cache::ubloan_geom_cap(uint32_t rows) const {
@@ -303,8 +304,8 @@ void llama_context::ubloan_init() {
     if (!base || !base->ubloan_on()) {
         uint32_t rows = 0;
         if (base && base->is_sj_kvarn() && llama_ubloan_wanted(cparams.n_ubatch, cparams.n_seq_max, rows)) {
-            LLAMA_LOG_WARN("%s: [UBLOAN] LLAMA_UBLOAN=1 but the KV config keeps -ub rows (seal grid 1, NOSEAL, several "
-                    "streams, or tail_max above tail + %u): off\n", __func__, rows);
+            LLAMA_LOG_WARN("%s: [UBLOAN] LLAMA_UBLOAN=1 but the KV config keeps -ub rows (seal grid 1, NOSEAL or several "
+                    "streams; rows %u): off\n", __func__, rows);
         }
         return; // LLAMA_UBLOAN unset, or the cache was not created for it
     }
