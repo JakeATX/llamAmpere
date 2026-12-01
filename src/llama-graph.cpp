@@ -758,16 +758,18 @@ void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
 
     fill_s_copy(mctx);
 
-    if (replay_noprefix) {
-        llama_memory_recurrent::fold_ahead_noprefix_bump(); // [FOLDAHEAD] counter only (flag-on graphs)
-    }
-
     if (!tree1seq_live) {
         mctx->consume_replay(span_new);
     }
 }
 
 void llm_graph_input_rs::fill_s_copy(const llama_memory_recurrent_context * m) {
+    // [FOLDAHEAD] counter only (flag-on graphs). Here, not in set_input: the hybrid inputs (llm_graph_input_mem_hybrid*,
+    // e.g. the 27B) call fill_s_copy directly and never run llm_graph_input_rs::set_input, so their prefix-free verify
+    // ubatches were never counted (the counter read 0 while the graph took the prefix-free form)
+    if (replay_noprefix) {
+        llama_memory_recurrent::fold_ahead_noprefix_bump();
+    }
     if (tree1seq_live) {
         const llama_ubatch & ub = m->get_ubatch();
         if (s_copy && s_copy->buffer) {
