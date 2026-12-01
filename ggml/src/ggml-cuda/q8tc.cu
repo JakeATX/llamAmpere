@@ -26,9 +26,14 @@ int ggml_cuda_q8tc_min_t() {
     return m;
 }
 
-// Q8TC-PT: GGML_CUDA_Q8TC_M1 = comma list of "<kind><first>-<last>" (kind g = grouped launch, o = plain launch, e.g.
-// attn_output; layer from the weight name blk.N.) that run mode 1 while GGML_CUDA_Q8TC=2; "g" / "o" alone = all layers.
-// The Inkling defaults table sets "g"; GGML_CUDA_Q8TC_M1=0 (any value with no g / o entry) keeps every tensor on mode 2.
+// Q8TC-PT: GGML_CUDA_Q8TC_M1 = comma list of "<kind><first>-<last>" (layer from the weight name blk.N.) that run mode 1
+// while GGML_CUDA_Q8TC=2; a kind alone = all layers. The Inkling defaults table sets "g"; GGML_CUDA_Q8TC_M1=0 (any value
+// with no valid entry) keeps every tensor on mode 2. Kinds:
+//   g = grouped launch (INKGLUE verify-width group; unchanged, the gated default)
+//   o = weight role attention output of the main model (role tag set by the model loader, any launch, any T)
+//   q = weight role attention QKV of the main model, f = weight role FFN of the main model, d = drafter-model FFN
+// Role kinds never match an untagged weight; before the role tag, o meant "any ungrouped launch" (review q8tc-pt-o F1).
+static bool q8tc_kind_ok(char k) { return k == 'g' || k == 'o' || k == 'q' || k == 'f' || k == 'd'; }
 struct q8tc_sel { char kind; int lo, hi; };
 static const std::vector<q8tc_sel> & q8tc_m1_sel() {
     static const std::vector<q8tc_sel> v = [] {
@@ -49,7 +54,7 @@ static const std::vector<q8tc_sel> & q8tc_m1_sel() {
                 if (*p == '-') { const char * h = p + 1; s.hi = (int) strtol(h, &q, 10); s.hi = q == h ? 1 << 30 : s.hi; p = q; }   // "g5-" = 5..last
             }
             while (*p == ' ' || *p == '\t') { ++p; }
-            if ((s.kind == 'g' || s.kind == 'o') && s.lo <= s.hi && (*p == '\0' || *p == ',')) {
+            if (q8tc_kind_ok(s.kind) && s.lo <= s.hi && (*p == '\0' || *p == ',')) {
                 r.push_back(s);
             } else {
                 GGML_LOG_WARN("q8tc: ignoring bad GGML_CUDA_Q8TC_M1 token near '%s'\n", tok);
@@ -58,7 +63,7 @@ static const std::vector<q8tc_sel> & q8tc_m1_sel() {
             if (*p == ',') { ++p; }
         }
         if (r.empty()) {
-            GGML_LOG_WARN("q8tc: GGML_CUDA_Q8TC_M1='%s' parsed 0 valid selectors (expected g/o[lo[-hi]])\n", e);
+            GGML_LOG_WARN("q8tc: GGML_CUDA_Q8TC_M1='%s' parsed 0 valid selectors (expected g/o/q/f/d[lo[-hi]])\n", e);
         }
         return r;
     }();
@@ -80,8 +85,21 @@ static int q8tc_tensor_mode(int mode, const ggml_tensor * w, bool group) {
     }
     int il = -1;
     if (strncmp(w->name, "blk.", 4) == 0 && w->name[4] >= '0' && w->name[4] <= '9') { il = atoi(w->name + 4); }
+    const ggml_weight_role role  = ggml_get_weight_role(w);
+    const bool             draft = ggml_weight_role_is_draft(w);
+    char rkind = 0;   // the role kind of this weight
+    if (draft) {
+        rkind = role == GGML_WEIGHT_ROLE_FFN ? 'd' : 0;
+    } else if (role == GGML_WEIGHT_ROLE_ATTN_OUT) {
+        rkind = 'o';
+    } else if (role == GGML_WEIGHT_ROLE_ATTN_QKV) {
+        rkind = 'q';
+    } else if (role == GGML_WEIGHT_ROLE_FFN) {
+        rkind = 'f';
+    }
     for (const q8tc_sel & s : sel) {
-        if (s.kind == (group ? 'g' : 'o') && il >= s.lo && il <= s.hi) { return 1; }
+        if (il < s.lo || il > s.hi) { continue; }
+        if (s.kind == 'g' ? group : (rkind != 0 && s.kind == rkind)) { return 1; }
     }
     return mode;
 }
@@ -149,12 +167,15 @@ int ggml_cuda_q8tc_prep(ggml_backend_cuda_context & ctx, q8a16_args & a, int T, 
         }
     }
     if (base_mode == 2 && mode == 1) {
-        static const bool logged = [&] {
-            GGML_LOG_INFO("q8tc: GGML_CUDA_Q8TC_M1 ENGAGED (first switched launch: %s, group=%d, T=%d, n=%d)\n",
-                    w ? w->name : "?", (int) group, T, a.n);
-            return true;
-        }();
-        GGML_UNUSED(logged);
+        // one line per (group, role, draft) class, so a test can prove which roles switched to mode 1
+        static std::atomic<uint32_t> seen{0};
+        const int role = w ? (int) ggml_get_weight_role(w) : 0;
+        const int drf  = w ? (int) ggml_weight_role_is_draft(w) : 0;
+        const uint32_t bit = 1u << ((group ? 16 : 0) + (drf ? 8 : 0) + (role & 7));
+        if ((seen.fetch_or(bit, std::memory_order_relaxed) & bit) == 0) {
+            GGML_LOG_INFO("q8tc: GGML_CUDA_Q8TC_M1 ENGAGED (first switched launch of class group=%d role=%d draft=%d: %s, T=%d, n=%d)\n",
+                    (int) group, role, drf, w ? w->name : "?", T, a.n);
+        }
     }
     uint32_t blk = 0;
     for (int k = 0; k < a.n; ++k) {
