@@ -2251,6 +2251,13 @@ static bool ggml_cuda_op_gated_delta_net_impl(
     if (ggml_cuda_gdn_tc_enabled() && (cc == 800 || cc == 860) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_AMPERE &&
             S_v == 128 && n_tokens >= 512 && !kda && !keep_rs && state_type == GGML_TYPE_F32) {
         const int precision = ggml_cuda_gdn_tc_precision();
+        // [UNLOCK1] engage line where the tensor-core chunked kernel really launches (once per log epoch, so a fit
+        // probe that muted INFO does not use it up)
+        static std::atomic<int> logged{-1};
+        if (ggml_log_once(logged)) {
+            GGML_LOG_INFO("[GDN_TC] engaged: chunked tensor-core GDN prefill, precision %d, %d tokens, %d heads, %d seqs\n",
+                          precision, (int) n_tokens, (int) H, (int) n_seqs);
+        }
         const auto kernel = precision == 1 ? gated_delta_net_chunked_tc<1> : precision == 2 ? gated_delta_net_chunked_tc<2> : gated_delta_net_chunked_tc<3>;
         CUDA_SET_SHARED_MEMORY_LIMIT(kernel, GDN_TC_SHARED);
         const ggml_cuda_kernel_launch_params params(dim3(H, n_seqs, 128 / GDN_TC_COLS), dim3(WARP_SIZE, 4), GDN_TC_SHARED, stream);

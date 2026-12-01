@@ -679,6 +679,13 @@ bool ggml_cuda_ait5a16_mul_mat(
         return false;
     }
 
+    {
+        // [UNLOCK1] engage line at the first real launch (once per log epoch)
+        static std::atomic<int> logged{-1};
+        if (ggml_log_once(logged)) {
+            GGML_LOG_INFO("[AIT5_A16] engaged: dense FP32-activation AIT5_U decode, T=%d M=%d K=%d\n", (int) T, (int) M, (int) K);
+        }
+    }
     cudaStream_t stream = ctx.stream();
     ggml_cuda_pool_alloc<float> x_rot(ctx.pool(), (size_t) T * (size_t) K);
     ait5a16::launch_rotate_fp32((const float *) src1->data, x_rot.get(), (int) K, T, stream);
@@ -752,6 +759,14 @@ bool ggml_cuda_ait5a16_mul_mat_id(
         return false;
     }
 
+    {
+        // [UNLOCK1] engage line at the first real launch (once per log epoch)
+        static std::atomic<int> logged{-1};
+        if (ggml_log_once(logged)) {
+            GGML_LOG_INFO("[AIT5_A16] engaged: MoE FP32-activation AIT5_U decode (ID), tokens=%d used=%d M=%d K=%d\n",
+                          (int) n_tok, (int) n_used, (int) M, (int) K);
+        }
+    }
     cudaStream_t stream = ctx.stream();
     const int64_t n_rows = ne11 * n_tok;
     ggml_cuda_pool_alloc<float> x_rot(ctx.pool(), (size_t) n_rows * (size_t) K);
