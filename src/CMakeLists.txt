@@ -33,6 +33,7 @@ set(LLAMA_CORE_SOURCES
     llama-kv-cache.cpp
     llama-kv-elastic.cpp
     llama-kv-swa-grow.cpp
+    llama-kv-ubloan.cpp
     llama-kv-cache-iswa.cpp
     llama-kv-cache-swacheck.cpp
     llama-kv-cache-dsa.cpp

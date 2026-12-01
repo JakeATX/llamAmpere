@@ -139,6 +139,7 @@ static std::atomic<uint64_t> g_pp_cache_copies{0};
 //
 
 static llama_kv_cache * llama_sj_kvarn_cache(llama_memory_i * memory);
+bool llama_ubloan_wanted(uint32_t n_ubatch, uint32_t n_seq_max, uint32_t & rows); // llama-kv-ubloan.cpp
 
 // fork HOSTCPU-2 (LLAMA_BOOKKEEP_TIMING=1, default off): diagnostics only. These process-wide buckets
 // aggregate default target and MTP contexts. Host times are inclusive and nested in server phases (and
@@ -2049,6 +2050,15 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
 
         // fork (SWA-GROW): a context that may share the other context's cells (a drafter) never sees its window cache
         // at the decode size, and that cache is never resized again (no-op unless LLAMA_INK_SWA_GROW=1 put it on)
+        // fork (UBLOAN): the same for a context whose KV was created at the decode size: -ub for good, then attach
+        if (cparams.ctx_other && cparams.ctx_other->ubloan_sj && !cparams.ctx_other->ubloan_off) {
+            auto * o = cparams.ctx_other;
+            if (!o->ubloan_set(o->ubloan_top, "drafter attach")) {
+                throw std::runtime_error("[UBLOAN] the other context's KV did not grow back before the attach");
+            }
+            o->ubloan_off = true;
+            LLAMA_LOG_WARN("%s: [UBLOAN] a drafter shares the main KV: it stays at -ub %u rows (UBLOAN off)\n", __func__, o->ubloan_top);
+        }
         if (cparams.ctx_other && cparams.ctx_other->ink_swa_kv) {
             cparams.ctx_other->ink_swa_full("drafter attach");
             if (cparams.ctx_other->ink_swa_small) {
@@ -2092,6 +2102,13 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
             /*.dev_override          =*/draft_one_card_dev,
         };
 
+        // fork (UBLOAN, LLAMA_UBLOAN=1): the SJ-KVaRN ring and the window cache are created for the decode-size rows
+        if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && params_mem.sj_kvarn.enabled()) {
+            uint32_t rows = 0;
+            if (llama_ubloan_wanted(cparams.n_ubatch, cparams.n_seq_max, rows)) {
+                params_mem.sj_kvarn.ring_ubatch = rows;
+            }
+        }
         memory.reset(model.create_memory(params_mem, cparams));
 
         // GGML_TS_DRAFT_ONE_CARD: the drafter dropped the target's Meta backend assuming its shared KV was mirrored.
@@ -2439,6 +2456,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                         ink_stream ? "on" : "unavailable", sched_reserve_tokens, cparams.n_ubatch);
             }
         }
+        ubloan_init(); // fork (UBLOAN): no-op unless LLAMA_UBLOAN=1 created the KV for it
         // fork (SURGE-cache, elastic KV): the KV cache maps its record pages per call; it asks here for VRAM it lacks.
         // LLAMA_ELASTIC_KV_BOOT_UB=N (with LLAMA_ELASTIC_KV=1): boot (and the fit's dry run) reserve N prompt rows, below
         // -ub; the prompt ladder grows to -ub on the KV pages lent while the context is short, and gives them back.
@@ -3963,7 +3981,7 @@ void llama_context::sched_reserve(bool suspend_prompt_cache) {
             throw std::runtime_error("failed to match phase arena to its CUDA scheduler backend");
         }
 
-        const uint32_t      n_outputs_pp = std::min(n_tokens, cparams.n_outputs_max);
+        const uint32_t      n_outputs_pp = std::min(n_tokens, ubloan_outputs_max());
         std::vector<size_t> sizes_pp(backend_ptrs.size(), 0);
         std::vector<size_t> sizes_tg(backend_ptrs.size(), 0);
 
@@ -4076,7 +4094,7 @@ void llama_context::sched_reserve(bool suspend_prompt_cache) {
 
     const bool reserve_mtp_tight = (mtp_prefill_async || mtp_reserve_tight) && !cparams.embeddings &&
         (!cparams.embeddings_nextn || cparams.embeddings_nextn_masked);
-    const uint32_t n_outputs_pp = reserve_mtp_tight ? 0 : std::min(n_tokens, cparams.n_outputs_max);
+    const uint32_t n_outputs_pp = reserve_mtp_tight ? 0 : std::min(n_tokens, ubloan_outputs_max());
 
     if (preserve_cache) {
         std::vector<size_t> required(backend_ptrs.size());
@@ -7952,6 +7970,19 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
         // (rate-limited: a failing multi-GB alloc and a graph reset per decode token would cost more than it saves)
         static uint32_t ink_retry = 0;
         ink_refill = ink_refill || (!ink_stream->armed() && moe_cache && moe_cache->suspended() && (n_tokens == 0 || ++ink_retry % 64 == 0));
+        // fork (UBLOAN): a state read gave the loan back for the -ub KV; outside a streamed prompt the KV goes back to the
+        // decode rows (refill path) and the cache regrows into the rest, as after a prompt
+        // only on a call where the loan stays (generation, or a chunk at the small reserve): a larger prompt call would
+        // refill at the boot size; a refill that runs anyway (after a streamed prompt) covers it
+        if (ink_refill || ink_stream->armed()) {
+            ubloan_regrow = false;
+        } else if (ubloan_regrow && moe_cache && !moe_cache->suspended() &&
+                (phase == LLAMA_DECODE_PHASE_GENERATION || n_tokens <= ink_loan_rows)) {
+            ubloan_regrow = false;
+            ubloan_graphs_reset();
+            moe_cache->suspend();
+            ink_refill = true;
+        }
     }
     const bool ink_armed = ink_stream && ink_stream->armed();
     // fork (CACHELOAN): one sequence (the switch to generation comes without a batch: alone when at most one sequence
@@ -8013,6 +8044,9 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
                         (ggml_time_us() - t_head0)/1000.0, ink_refill ? "" : " (retry)");
                 sched_need_reserve = true;
             }
+        }
+        if (ink_refill) {
+            ubloan_release("decode"); // fork (UBLOAN): the prompt rows go back before the cache sizes its regrow
         }
         if (!want_cache) {
             return true;
@@ -8536,7 +8570,9 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
                         if (r > prev_rows) { step_bytes = sb; } // ends as the step just above the current ceiling
                         if (r > allocated) {
                             const double spare = rung_hi && rung_hold && r > prev_rows && !first_pick ? sb : 0.0;
-                            log_free = double(free); log_need = bytes * (r - allocated) / allocated + per_row * r + margin;
+                            // fork (UBLOAN): a ceiling above the rows the KV holds also pays for its growth
+                            log_free = double(free); log_need = bytes * (r - allocated) / allocated + per_row * r + margin +
+                                    double(ubloan_grow_bytes(r));
                             fits = fits && log_need + spare < double(free);
                             fits_bare = fits_bare && log_need < double(free);
                         } else {
@@ -9553,7 +9589,7 @@ uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_to
     size_t ploan_kept = llama_ink_ploan_on() && moe_cache && moe_cache->partial() ? moe_cache->kept_bytes() : 0;
     for (;;) {
         std::fill(sizes.begin(), sizes.end(), 0);
-        const uint32_t outputs = tight ? 0 : std::min(rows, cparams.n_outputs_max);
+        const uint32_t outputs = tight ? 0 : std::min(rows, ubloan_outputs_max());
         auto * gf = graph_reserve(rows, cparams.n_seq_max, outputs, mctx.get(), true, sizes.data());
         bool fits = gf != nullptr;
         bool fits_owned = fits;
@@ -10064,6 +10100,15 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (elastic_kv && !elastic_kv_prepare(batch_inp)) {
         return -2;
     }
+    // fork (UBLOAN): streamed-prompt reserves carry n_seq_max output rows, not one per row (the logits of a
+    // 2048-row reserve are 1.5 GiB); a call with more outputs gets the full reserve back for its duration
+    if (ubloan_sj && !ubloan_off) {
+        const bool full = n_outputs_all > std::max(1u, cparams.n_seq_max);
+        if (full != ubloan_out_full) {
+            ubloan_out_full = full;
+            sched_need_reserve = sched_need_reserve || (ink_stream && ink_stream->armed()); // else the take reserves
+        }
+    }
     if (!prompt_buffers_resize(n_tokens_all, &batch_inp, tagged)) {
         return -2;
     }
@@ -10093,6 +10138,21 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         split_ovl.window > cparams.n_rs_seq;
     if (split_ovl.win_ok) {
         turn_ubatch = std::min(turn_ubatch, split_ovl.window);
+    }
+    // fork (UBLOAN): outside a streamed prompt a KV grown by this guard goes back once the calls fit the decode size
+    if (ubloan_sj && !ubloan_off && ubloan_cur > ubloan_dec && !(ink_stream && ink_stream->armed()) &&
+            std::min<uint32_t>(turn_ubatch, n_tokens_all) <= ubloan_dec) {
+        ubloan_release("decode");
+    }
+    // fork (UBLOAN): the KV must hold this call's ubatches; when it cannot grow, the ubatches stay at its size
+    if (ubloan_sj && !ubloan_fit(std::min<uint32_t>(turn_ubatch, n_tokens_all), "ubatch")) {
+        if (b1_ffn_scratch_active || b1_layer_scratch_active) {
+            LLAMA_LOG_ERROR("%s: [UBLOAN] the KV holds %u-row ubatches, this layer-major call needs %u\n", __func__, ubloan_cur,
+                    std::min<uint32_t>(turn_ubatch, n_tokens_all));
+            return -2;
+        }
+        LLAMA_LOG_WARN("%s: [UBLOAN] ubatch %u -> %u rows (the KV did not grow)\n", __func__, turn_ubatch, ubloan_cur);
+        turn_ubatch = ubloan_cur;
     }
 
     if (t_compute_start_us == 0) {
@@ -10152,6 +10212,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                         }
                     }
 
+                    if (ubloan_sj && ubloan_cur < ubloan_top && ubloan_full("memory slot")) {
+                        // fork (UBLOAN): a ubatch the decode-size KV cannot hold: -ub size, retry
+                        sched_reserve();
+                        continue;
+                    }
                     if (ink_swa_small) {
                         // fork (SWA-GROW): a ubatch the decode-sized window cache cannot hold: boot size, retry once
                         ink_swa_full("memory slot");
@@ -14898,6 +14963,7 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
         throw std::runtime_error("expert cache refill failed");
     }
     ink_swa_full("state read"); // fork (SWA-GROW): a saved window may hold more cells than the decode size
+    ubloan_full("state read"); // fork (UBLOAN): a saved ring/window may hold more rows than the decode size
     mtp_feedback.valid = false;
     std::fill(mtp_hidden.carry_pos.begin(), mtp_hidden.carry_pos.end(), -2);
     mtp_hidden.captured.clear();
@@ -14940,6 +15006,7 @@ size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq
         throw std::runtime_error("expert cache refill failed");
     }
     ink_swa_full("state read"); // fork (SWA-GROW): a saved window may hold more cells than the decode size
+    ubloan_full("state read"); // fork (UBLOAN): a saved ring/window may hold more rows than the decode size
     mtp_feedback.valid = false;
     if (seq_id >= 0 && (size_t) seq_id < mtp_hidden.carry_pos.size()) {
         mtp_hidden.carry_pos[seq_id] = -2;

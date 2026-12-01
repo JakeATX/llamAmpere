@@ -323,13 +323,19 @@ llama_kv_cache::llama_kv_cache(
         {
             const char * e = getenv("LLAMA_SJKVARN_SEAL_GRID");
             const int mode = e ? atoi(e) : 2;
-            sj_kvarn_grid       = mode == 0 ? 0 : sj_kvarn.n_ubatch;
+            // fork (UBLOAN): a cache created at ring_ubatch rows (the decode size) keeps the restore grid there too: a
+            // cut on that grid stays within the reach of the decode-size ring and window (as with -ub ring_ubatch)
+            if (llama_ubloan_kv_ok(sj_kvarn, n_stream)) {
+                ubloan_dec = ubloan_cur = sj_kvarn.ring_ubatch;
+                ubloan_top = sj_kvarn.n_ubatch;
+            }
+            const uint32_t grid_rows = ubloan_dec ? ubloan_dec : sj_kvarn.n_ubatch;
+            sj_kvarn_grid       = mode == 0 ? 0 : grid_rows;
             sj_kvarn_split_grid = mode == 1 ? sj_kvarn.n_ubatch : 0;
         }
         // ring: tail + group + 2*n_ubatch rows (see apply_ubatch); the full grid schedule keeps the sealed end up to one
         // cell behind and a decode/verify ubatch (kept whole) may cross a grid line: one more group of rows
-        sj_kvarn_cap           = GGML_PAD(std::max(sj_kvarn.tail, sj_kvarn.tail_max) + sj_kvarn.group + 2*sj_kvarn.n_ubatch +
-                                          (sj_kvarn_split_grid ? sj_kvarn.group : 0), 128); // see apply_ubatch
+        sj_kvarn_cap           = ubloan_geom_cap(ubloan_dec ? ubloan_dec : sj_kvarn.n_ubatch); // see apply_ubatch
         // [NOSEAL] LLAMA_SJKVARN_NOSEAL: "all", a comma list of model layers / ranges (e.g. "3,7,11-23"), or "none"
         // (no layer: only the whole-context ring, the control for the ring size)
         if (const char * e = getenv("LLAMA_SJKVARN_NOSEAL"); e && *e) {
@@ -377,6 +383,7 @@ llama_kv_cache::llama_kv_cache(
             if (sj_kvarn_noseal) {
                 throw std::runtime_error("SJ-KVaRN SWA cannot use LLAMA_SJKVARN_NOSEAL");
             }
+            ubloan_dec = ubloan_cur = ubloan_top = 0; // fork (UBLOAN): SJ ring caches only (a plain window cache: SWA-GROW)
             // The first sink slots already live before the ring. Only the remaining slots need ring rows.
             sj_kvarn_cap = GGML_PAD(kv_size > sj_kvarn.sink ? kv_size - sj_kvarn.sink : 1u, 128);
             sj_kvarn_grid = sj_kvarn_split_grid = 0;

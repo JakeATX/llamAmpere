@@ -616,7 +616,30 @@ public:
     size_t swa_cell_bytes() const; // K + V bytes of one cell over all layers
     uint32_t get_swa_sink() const { return n_swa_sink; }
 
+    // fork (UBLOAN, LLAMA_UBLOAN=1, off by default; llama-kv-ubloan.cpp): a full-attention SJ-KVaRN cache created
+    // with sj_kvarn.ring_ubatch < n_ubatch sizes its ring (tail + group + 2 x rows) for `rows` = ring_ubatch (the
+    // decode size, also the restore grid). ubloan_resize(rows) re-points
+    // the layers' K/V at a separate buffer sized for more rows (a prompt ubatch up to n_ubatch) or back at the boot
+    // tensors, copying the live rows. The caller has synchronized and dropped every graph that holds K/V tensors.
+    const char * ubloan_why_not() const; // nullptr: resizable now, else the check that failed
+    bool     ubloan_on()       const { return ubloan_dec > 0; }
+    uint32_t ubloan_rows()     const { return ubloan_cur; }
+    uint32_t ubloan_rows_dec() const { return ubloan_dec; }
+    uint32_t ubloan_rows_top() const { return ubloan_top; }
+    size_t   ubloan_bytes(uint32_t rows) const; // K + V bytes of all layers at that size
+    bool     ubloan_resize(uint32_t rows);
+
 private:
+    uint32_t ubloan_dec = 0; // rows at boot (0 = off)
+    uint32_t ubloan_cur = 0; // rows now
+    uint32_t ubloan_top = 0; // n_ubatch
+    uint32_t ubloan_extra_rows = 0;    // rows past sink + cap (the appended F16 sink), kept at the end
+    uint32_t ubloan_geom_cap(uint32_t rows) const;
+    struct ubloan_tensors { std::vector<ggml_tensor *> k, v, ks, vs; };
+    ubloan_tensors ubloan_boot;  // the boot K/V (in ctxs_bufs, sized for ubloan_dec rows)
+    ggml_context_ptr        ubloan_ctx; // the grown K/V while ubloan_cur > ubloan_dec
+    ggml_backend_buffer_ptr ubloan_buf;
+
     // fork (SWA-GROW): the cells kept at n_new and where they go; false if they do not fit (or a K shift is pending)
     bool swa_plan(uint32_t n_new, std::vector<uint32_t> & keep, std::vector<uint32_t> & dst, bool & same) const;
 

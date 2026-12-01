@@ -815,6 +815,25 @@ private:
     void     ink_swa_init();
     bool     ink_swa_set(bool small, const char * why);
     void     ink_swa_full(const char * why); // boot size, giving the loan back first if it holds the VRAM
+    // fork (UBLOAN, LLAMA_UBLOAN=1, off by default; llama-kv-ubloan.cpp): the SJ-KVaRN ring and the plain window cache
+    // are created for ubloan_dec ubatch rows (the decode size); a streamed prompt grows them in the lent MoE cache up to
+    // the rows it needs (at most -ub) and the switch back to decode returns them before CACHELOAN sizes the regrow
+    llama_kv_cache * ubloan_sj  = nullptr;
+    llama_kv_cache * ubloan_swa = nullptr; // plain window cache resized with it (SWA-GROW resize), or none
+    uint32_t ubloan_dec = 0, ubloan_cur = 0, ubloan_top = 0; // ubatch rows: boot/decode, now, -ub
+    uint32_t ubloan_ctx_cells = 0; // cells of the full-attention cache (the window cache never exceeds them)
+    bool     ubloan_off = false;   // created for it but the loan is not there: held at -ub
+    uint32_t ubloan_swa_cells(uint32_t rows) const;
+    void     ubloan_init();
+    bool     ubloan_set(uint32_t rows, const char * why);
+    bool     ubloan_fit(uint32_t rows, const char * why); // the KV holds ubatches of `rows` (grows if needed)
+    void     ubloan_release(const char * why);           // back to the decode size
+    bool     ubloan_full(const char * why);              // -ub size (the loan goes back first if it holds the VRAM)
+    size_t   ubloan_grow_bytes(uint32_t rows) const;     // KV bytes to hold `rows` ubatch rows beyond the current size
+    uint32_t ubloan_outputs_max() const;                 // output rows a reserve carries (n_seq_max in a streamed prompt)
+    bool     ubloan_out_full = false;                    // this call has more outputs: full output reserves
+    bool     ubloan_regrow = false;                      // a state read took the loan back: refill on the next call
+    void     ubloan_graphs_reset();                      // sync + CUDA graphs + reused graph results (K/V or cache moved)
     // fork (SURGE-cache, elastic KV, LLAMA_ELASTIC_KV=1; llama-kv-elastic.cpp): before a decode call, map the KV record
     // pages it may reach (shrinking the grown MoE cache if VRAM is short) and unmap the pages past it (lent to the cache
     // at its next refill). make_room frees `bytes` of VRAM by shrinking the cache, never below its boot size.
