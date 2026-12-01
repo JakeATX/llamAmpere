@@ -31835,7 +31835,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         auto * t_lse = new test_flash_attn_ext_sj_kvarn(
             5, 24, 4, 10, 301, false, false, GGML_TYPE_TQ6_0, 128, true, GGML_TYPE_F32, 4, 4, 0);
         t_lse->lse_out = true;
-        test_cases.emplace_back(t_lse);                                                           // declined: LSE output (src[9])
+        test_cases.emplace_back(t_lse);                                                           // ENGAGEFIX: F32 LSE output accepted (combine writes it)
+    }
+    // ENGAGEFIX: LSE output with the fused rotation (rot=1) and on the INKKV far node shape (far_gap, the Inkling 100K case)
+    for (int64_t n_q : {4, 5, 8}) {
+        auto * t_lr = new test_flash_attn_ext_sj_kvarn(
+            n_q, 24, 4, 10, 301, false, false, GGML_TYPE_TQ6_0, 128, true, GGML_TYPE_F32, 4, 4, 1);
+        t_lr->lse_out = true;
+        test_cases.emplace_back(t_lr);
+        auto * t_lf = new test_flash_attn_ext_sj_kvarn(
+            n_q, 24, 4, 5, 277, false, false, GGML_TYPE_TQ6_0, 128, true, GGML_TYPE_F32, 4, 4, 1, 0, 0, 0, 0, 256);
+        t_lf->far_gap = 1024;
+        t_lf->lse_out = true;
+        test_cases.emplace_back(t_lf);
     }
     test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(
         5, 24, 4, 10, 301, false, false, GGML_TYPE_TQ6_0, 128, true, GGML_TYPE_F32, 4, 4, 0, 0, 9)); // declined: lsa_blk > 0
