@@ -38,6 +38,7 @@
 #include "llama-draft-vocab-compact.h"
 #include "llama-mtp-chain-sample.h"
 #include "llama-moe-cache.h"
+#include "llama-moe-cache-policy.h"
 #include "llama-ink-stream.h"
 #include "llama-ub-step.h"
 #include "llama-smallfit.h"
@@ -2291,7 +2292,12 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                 model.split_mode() != LLAMA_SPLIT_MODE_TENSOR) {
             const char * dm = getenv("LLAMA_MOE_CACHE_DEV_MIB");
             const char * sl = getenv("LLAMA_MOE_CACHE_SLOTS");
-            if (((dm && dm[0] >= '0' && dm[0] <= '9') || (sl && atoi(sl) > 0)) && llama_moe_cache_host_expert_bytes(model) > 0) {
+            std::vector<double> dm_mib;
+            const bool dm_ok = dm && dm[0] && llama_moe_cache_parse_mib_list(dm, dm_mib); // the cache's own parser
+            if (dm && dm[0] && !dm_ok) {
+                LLAMA_LOG_WARN("%s: LLAMA_MOE_CACHE_DEV_MIB='%s' does not parse: ignored for the env-only cache\n", __func__, dm);
+            }
+            if ((dm_ok || (sl && atoi(sl) > 0)) && llama_moe_cache_host_expert_bytes(model) > 0) {
                 cparams.moe_cache_size = 1024*1024; // the cache reads the env vars for the actual sizes
             }
         }
