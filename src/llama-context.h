@@ -73,6 +73,9 @@ struct llama_context {
     void detach_compute_borrower();
 
     void synchronize();
+
+    // [#250] PARSAMPLE: set by llama_synchronize_hold after a full synchronize; synchronize() is a no-op while it is set
+    std::atomic<bool> sync_held{false};
     ggml_backend_t sj_kvarn_backend(ggml_backend_buffer_t buffer) const;
     bool maintain_sj_kvarn();
     bool b1_seal_sj_kvarn(int32_t il0, int32_t il1); // [B1] seal the current ubatch's groups in layers [il0, il1) only

@@ -10887,6 +10887,10 @@ private:
             const job & j0 = jobs.front();
             (void) llama_get_sampled_token_ith(ctx_tgt, j0.kind == 1 ? j0.tok_idx : j0.slot->spec_i_batch.front());
         }
+        // the workers' sampler calls would each run ctx_tgt->synchronize() (scheduler and timing state, not thread safe):
+        // hold it, the outputs are final; released when this scope ends
+        llama_synchronize_hold(ctx_tgt, true);
+        struct hold_release { llama_context * c; ~hold_release() { llama_synchronize_hold(c, false); } } hold_guard{ctx_tgt};
         par_pool->run((int) jobs.size(), [&](int i) {
             job & j = jobs[i];
             server_slot & slot = *j.slot;

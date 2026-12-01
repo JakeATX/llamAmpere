@@ -1417,6 +1417,11 @@ extern "C" {
     // and is not necessary to call it explicitly in most cases
     LLAMA_API void llama_synchronize(struct llama_context * ctx);
 
+    // [#250] PARSAMPLE: after llama_synchronize, hold = true makes the output readers below skip their own synchronize
+    // until hold = false, so several threads may read the finished outputs of one decode at once (llama-server
+    // LLAMA_SERVER_PAR_SAMPLE). No decode may be submitted while held. Default: not held.
+    LLAMA_API void llama_synchronize_hold(struct llama_context * ctx, bool hold);
+
     // Token logits obtained from the last call to llama_decode()
     // The logits for which llama_batch.logits[i] != 0 are stored contiguously
     // in the order they have appeared in the batch.

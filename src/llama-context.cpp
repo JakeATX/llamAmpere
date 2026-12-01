@@ -4289,6 +4289,9 @@ void llama_context::sched_reserve(bool suspend_prompt_cache) {
 }
 
 void llama_context::synchronize() {
+    if (sync_held.load(std::memory_order_acquire)) {
+        return; // [#250] PARSAMPLE: outputs are final (synchronized before the hold); readers on several threads
+    }
     auto * bookkeep_perf = llama_bookkeep_context_bucket(cparams.ctx_type);
     const llama_bookkeep_context_timer bookkeep_timer(bookkeep_perf ? &bookkeep_perf->sync_calls : nullptr,
                                                       bookkeep_perf ? &bookkeep_perf->sync_host_us : nullptr);
@@ -16108,6 +16111,13 @@ void llama_moe_cache_request_end(llama_context * ctx) {
 
 void llama_synchronize(llama_context * ctx) {
     ctx->synchronize();
+}
+
+void llama_synchronize_hold(llama_context * ctx, bool hold) {
+    if (hold) {
+        ctx->synchronize();
+    }
+    ctx->sync_held.store(hold, std::memory_order_release);
 }
 
 float * llama_get_logits(llama_context * ctx) {
