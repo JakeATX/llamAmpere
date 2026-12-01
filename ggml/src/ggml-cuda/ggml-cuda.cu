@@ -6325,6 +6325,40 @@ bool ggml_backend_cuda_graph_reset(ggml_backend_t backend) {
     return true;
 }
 
+// fork (MCDET, ELASTIC-BOOT-UB F5(b)): tiled MMQ for expert matmuls (mmq.cuh ggml_cuda_mmq_id_tiled). -1 = not decided yet:
+// the first launch reads GGML_CUDA_MMQ_ID_TILED (unset = off, as before). The runtime setter decides it at any time; an
+// explicit env value is kept. First tiled expert launch logs ENGAGED once.
+static std::atomic<int>  g_cuda_mmq_id_tiled{-1};
+static std::atomic<bool> g_cuda_mmq_id_tiled_logged{false};
+
+static int ggml_cuda_mmq_id_tiled_env() {
+    const char * e = getenv("GGML_CUDA_MMQ_ID_TILED");
+    return e && e[0] ? (atoi(e) != 0 ? 1 : 0) : -1;
+}
+
+bool ggml_cuda_mmq_id_tiled_state() {
+    int v = g_cuda_mmq_id_tiled.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const int env = ggml_cuda_mmq_id_tiled_env();
+        int expected = -1;
+        v = env > 0 ? 1 : 0;
+        if (!g_cuda_mmq_id_tiled.compare_exchange_strong(expected, v, std::memory_order_relaxed)) {
+            v = expected;
+        }
+    }
+    if (v && !g_cuda_mmq_id_tiled_logged.exchange(true, std::memory_order_relaxed)) {
+        GGML_LOG_INFO("%s: [MMQ-ID-TILED] ENGAGED: expert matmuls run one CUDA block per output tile\n", __func__);
+    }
+    return v != 0;
+}
+
+bool ggml_backend_cuda_set_mmq_id_tiled(bool on) {
+    const int env = ggml_cuda_mmq_id_tiled_env();
+    const int v   = env >= 0 ? env : (on ? 1 : 0);
+    g_cuda_mmq_id_tiled.store(v, std::memory_order_relaxed);
+    return v != 0;
+}
+
 // Optional backend proc used only at an idle prompt-to-generation transition.
 // It deliberately keeps shared pools: a peer's captured graphs may still hold
 // their addresses even when no C++ allocation handle is currently outstanding.
@@ -23195,6 +23229,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_pool_trim") == 0) {
         return (void *) ggml_backend_cuda_pool_trim;
+    }
+    if (strcmp(name, "ggml_backend_cuda_set_mmq_id_tiled") == 0) {
+        return (void *) ggml_backend_cuda_set_mmq_id_tiled;
     }
     if (strcmp(name, "ggml_backend_cuda_moe_cache_fill_epoch") == 0) {
         return (void *) ggml_cuda_moe_cache_fill_epoch;

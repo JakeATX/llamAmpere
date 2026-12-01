@@ -1602,9 +1602,12 @@ static inline __host__ bool ggml_cuda_mmq_id_sk_upstream() {
 // no tile's K range is split across blocks. The stream-k split points depend on the tile's place in the grid, which for
 // a MoE cache bank is the slot the expert happens to occupy: tiled, an expert's result no longer depends on its slot.
 // Off by default (set by LLAMA_MOE_CACHE_DET=1).
+// ELASTIC-BOOT-UB F5(b): one process-wide state in ggml-cuda.cu (was a function-local static per translation unit, frozen by
+// the first launch, before llama_context could set the env). GGML_CUDA_MMQ_ID_TILED is read on first use unless the runtime
+// setter ggml_backend_cuda_set_mmq_id_tiled() decided it first; an explicit env value always wins.
+bool ggml_cuda_mmq_id_tiled_state();
 static inline __host__ bool ggml_cuda_mmq_id_tiled() {
-    static const bool v = [] { const char * e = getenv("GGML_CUDA_MMQ_ID_TILED"); return e && atoi(e) != 0; }();
-    return v;
+    return ggml_cuda_mmq_id_tiled_state();
 }
 
 static inline __host__ bool ggml_cuda_mmq_sk_upstream() {
