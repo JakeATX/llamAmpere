@@ -7972,7 +7972,12 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
         ink_refill = ink_refill || (!ink_stream->armed() && moe_cache && moe_cache->suspended() && (n_tokens == 0 || ++ink_retry % 64 == 0));
         // fork (UBLOAN): a state read gave the loan back for the -ub KV; outside a streamed prompt the KV goes back to the
         // decode rows (refill path) and the cache regrows into the rest, as after a prompt
-        if (ubloan_regrow && !ink_stream->armed() && !ink_refill && moe_cache && !moe_cache->suspended()) {
+        // only on a call where the loan stays (generation, or a chunk at the small reserve): a larger prompt call would
+        // refill at the boot size; a refill that runs anyway (after a streamed prompt) covers it
+        if (ink_refill || ink_stream->armed()) {
+            ubloan_regrow = false;
+        } else if (ubloan_regrow && moe_cache && !moe_cache->suspended() &&
+                (phase == LLAMA_DECODE_PHASE_GENERATION || n_tokens <= ink_loan_rows)) {
             ubloan_regrow = false;
             ubloan_graphs_reset();
             moe_cache->suspend();
