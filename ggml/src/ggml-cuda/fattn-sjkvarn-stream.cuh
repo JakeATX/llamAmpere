@@ -2288,7 +2288,8 @@ inline void ggml_cuda_flash_attn_ext_sj_kvarn_stream_impl(ggml_backend_cuda_cont
     }
     GGML_ASSERT(turbo4_body || rot || !ggml_cuda_fattn_sj_kvarn_rot(dst));
     if constexpr (!turbo4_body) {
-        if (ggml_cuda_fattn_sj_kvarn_fast_try(ctx, dst, rot)) {
+        // GGML_SJKVARN_FAST is default-on for n_q 2..8 and has no int8-QK body; yield to the stream path when I8QK is enabled
+        if (!ggml_cuda_fattn_sj_kvarn_stream_i8qk_enabled() && ggml_cuda_fattn_sj_kvarn_fast_try(ctx, dst, rot)) {
             return;
         }
     }
