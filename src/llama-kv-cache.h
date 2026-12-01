@@ -627,6 +627,7 @@ public:
     uint32_t ubloan_rows_dec() const { return ubloan_dec; }
     uint32_t ubloan_rows_top() const { return ubloan_top; }
     size_t   ubloan_bytes(uint32_t rows) const; // K + V bytes of all layers at that size
+    bool     ubloan_can_resize(uint32_t rows) const; // false when the resize would refuse (no graph reset needed)
     bool     ubloan_resize(uint32_t rows);
 
 private:
