@@ -284,7 +284,9 @@ bool ggml_cuda_ink_sj_d128_try(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     // calls (the fused node; the separate-pass copy of ggml_cuda_flash_attn_ext_sj_kvarn_rot_unfused, rot here, which
     // skips its Q pass under KUNROT and rotates the output back after): no Q rotate-back, no K un-rotate in the
     // expand; the output rotation follows rot as before. The direct route decodes K itself (rotated basis): not used.
-    const bool kunrot = ggml_flash_attn_ext_is_sj_kunrot(dst);
+    // Unfused KUNROT nodes (GGML_SJKVARN_FUSED_ROT off) carry the D128 K-plain bit instead (ggml-inksjd128.h): same
+    // handling, the graph un-rotates the output (rot).
+    const bool kunrot = ggml_flash_attn_ext_is_sj_kunrot(dst) || ggml_flash_attn_ext_is_ink_sj_d128_kplain(dst);
     const bool qrot   = rot && !kunrot;
     cudaStream_t stream = ctx.stream();
 
