@@ -217,7 +217,7 @@ bool ggml_cuda_ink_sj_d128_try(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     if (!ink_sj_d128_enabled()) {
         return false;
     }
-    if (ggml_get_op_params_i32(dst, GGML_INK_SJ_D128_PARAM) != GGML_INK_SJ_D128_MAGIC) {
+    if (!ggml_flash_attn_ext_is_ink_sj_d128(dst)) {
         if (dst->src[0] && dst->src[0]->ne[0] == 256 && dst->src[0]->ne[1] >= 128) {
             static bool told_flag = false;
             if (!told_flag) {
