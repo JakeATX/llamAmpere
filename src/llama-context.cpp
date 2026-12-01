@@ -38,6 +38,7 @@
 #include "llama-draft-vocab-compact.h"
 #include "llama-mtp-chain-sample.h"
 #include "llama-moe-cache.h"
+#include "llama-moe-cache-policy.h"
 #include "llama-ink-stream.h"
 #include "llama-ub-step.h"
 #include "llama-smallfit.h"
@@ -2284,6 +2285,20 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                 }
             } else if (host_bytes > 0) {
                 LLAMA_LOG_WARN("%s: MoE cache auto-size needs exactly one GPU (found %d); pass --moe-cache-mib N\n", __func__, n_gpu);
+            }
+        }
+        // fork (INKCACHEUX) GS1: env-only LLAMA_MOE_CACHE_DEV_MIB / _SLOTS still build the cache when auto-size skipped (e.g. multi-GPU)
+        if (cparams.moe_cache_auto && cparams.moe_cache_size == 0 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
+                model.split_mode() != LLAMA_SPLIT_MODE_TENSOR) {
+            const char * dm = getenv("LLAMA_MOE_CACHE_DEV_MIB");
+            const char * sl = getenv("LLAMA_MOE_CACHE_SLOTS");
+            std::vector<double> dm_mib;
+            const bool dm_ok = dm && dm[0] && llama_moe_cache_parse_mib_list(dm, dm_mib); // the cache's own parser
+            if (dm && dm[0] && !dm_ok) {
+                LLAMA_LOG_WARN("%s: LLAMA_MOE_CACHE_DEV_MIB='%s' does not parse: ignored for the env-only cache\n", __func__, dm);
+            }
+            if ((dm_ok || (sl && atoi(sl) > 0)) && llama_moe_cache_host_expert_bytes(model) > 0) {
+                cparams.moe_cache_size = 1024*1024; // the cache reads the env vars for the actual sizes
             }
         }
 

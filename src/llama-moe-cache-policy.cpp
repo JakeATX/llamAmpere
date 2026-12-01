@@ -74,6 +74,9 @@ bool llama_moe_cache_parse_mib_list(const char * text, std::vector<double> & mib
         p = end;
         if (*p == ',') {
             ++p;
+            if (!*p) {
+                return false;
+            }
         } else if (*p) {
             return false;
         }
@@ -227,8 +230,8 @@ bool llama_moe_cache_heat::save() {
     for (uint64_t r : rows) {
         total += r;
     }
-    if (total == 0 && rate_old.empty()) {
-        return false; // nothing learned
+    if (total == 0 || total == rows_saved) {
+        return false; // nothing new learned
     }
     const std::vector<float> r = rates();
     const std::string tmp = path + ".tmp";
@@ -396,7 +399,7 @@ void llama_moe_split_policy::on_ids(int32_t il, int64_t n_rows) {
     if (il <= prev_il) {
         window_end();
     }
-    if (have_pending && il > prev_il && n_rows == prev_rows) {
+    if (have_pending && il > prev_il && n_rows == prev_rows && n_rows <= 8) {
         const double dt = std::chrono::duration<double, std::milli>(t - t_prev).count();
         const size_t n = pend_n, m = pend_m, kc = n - m;
         if (dt > 0.0 && dt < 1000.0) {

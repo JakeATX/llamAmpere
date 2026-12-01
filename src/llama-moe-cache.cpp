@@ -3174,7 +3174,7 @@ struct llama_moe_cache::impl {
             }
         }
         heat.init((int32_t) layers.size(), (int32_t) model.hparams.n_expert, fp.h);
-        if (no_alloc || !heat.load()) {
+        if (!heat.on() || no_alloc || !heat.load()) {
             return;
         }
         const std::vector<float> rate = heat.rates();
@@ -3212,7 +3212,12 @@ struct llama_moe_cache::impl {
                 const int32_t key = keep[s];
                 lru.key_of[s] = key;
                 lru.slot_map[lru.key_layer(key)][lru.key_expert(key)] = (int32_t) s;
-                lru.move((int32_t) s, lru.class_of(key));
+            }
+            // GS4: into the LRU lists coldest first, so head[c] (the next eviction in class c) is the coldest kept
+            // expert of that class and not the lowest layer (slots stay in key order for the coalesced uploads)
+            for (size_t i = keep.size(); i-- > 0; ) {
+                const int32_t key = rank[i].second;
+                lru.move(lru.slot_map[lru.key_layer(key)][lru.key_expert(key)], lru.class_of(key));
             }
             lru.n_filled = (int32_t) keep.size();
             for (size_t s = 0; s < keep.size(); ) {
