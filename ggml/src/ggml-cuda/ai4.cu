@@ -156,9 +156,13 @@ bool ggml_cuda_ai_auto_enabled() {
                 return false;
             }
         }
-        GGML_LOG_INFO("[ai4-auto] GGML_CUDA_AI_AUTO=1: Ampere AI+ auto defaults on (explicit per-flag env vars win)\n");
         return true;
     }();
+    // [ENGAGEPATH] the first call can come from a fit probe, whose log guard mutes INFO: say it once per log epoch
+    static std::atomic<int> logged{-1};
+    if (v && ggml_log_once(logged)) {
+        GGML_LOG_INFO("[ai4-auto] GGML_CUDA_AI_AUTO=1: Ampere AI+ auto defaults on (explicit per-flag env vars win)\n");
+    }
     return v;
 }
 static bool ai4_env_auto_bool(const char * name, bool auto_val, bool legacy_def) {
