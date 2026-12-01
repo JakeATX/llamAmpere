@@ -154,7 +154,7 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
         // arg.cpp when on, off with a warning if the file is missing.
         // Evidence: lanes/INKSMALL.md + INKSMALL2.md (S34d, RTX 3090 capped at 7,168/9,216/11,264 MiB).
         common_card_preset ink8 {
-            "8ink", "2026-11-23.4", "best known/recheck before ship", "", {
+            "8ink", "2026-12-01.1", "best known/recheck before ship", "", {
                 {"--ctx-size", "212992"}, {"--parallel", "1"}, {"--batch-size", "4096"},
                 {"--ubatch-size", "1024"}, {"--gpu-layers", "99"}, {"--flash-attn", "on"},
                 {"--cpu-moe", "1"}, {"--op-offload", "0"},
@@ -170,7 +170,14 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
                 {"LLAMA_FIT_PRESET_MIN_FREE_MIB", "1152"},
                 // fork (INKKV 0.7.4): the 1-sequence INKKV bias-chunk default is 1024 MiB (32K prefill +2.8%); the small
                 // cards keep 512 so their fits (sized with 512) do not move
-                {"LLAMA_INKKV_BIAS_MIB", "512"}
+                {"LLAMA_INKKV_BIAS_MIB", "512"},
+                // fork (ARENAFLIP): page-locked host experts (PINHOST auto: an anonymous arena copy of the mmap'd experts,
+                // page-locked, only when free RAM covers it + max(4 GiB, 10%) headroom; Linux only) and direct DMA uploads
+                // from them for the prompt streamer (no staging memcpy). Same tokens. HOME 3090 Ti 350 W, 8ink S34d, q88v2
+                // ~110-117K, 5,120 tok, chat temp 1, ABBA 6 seeds (LG-T7-ARENA-8ink-F): decode 55.64 -> 69.75 tok/s (+25.4%,
+                // 6/6), prefill 950 -> 1181 tok/s (+24%); 9.73 GiB page-locked. Kill switch: LLAMA_PINHOST=0.
+                {"LLAMA_PINHOST", "auto"},
+                {"LLAMA_INK_STREAM_DIRECT", "1"}
             }
         };
         // ink10/ink12 copy ink8, then take their own ctx (Jake's floor: 10/12 GB >= 250K) and prompt ceiling
@@ -198,7 +205,7 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
         // 2,249 tok/s, so resident core layers stay off. Kill switch: LLAMA_INK_B1=0 -b 4096.
         set_opt(ink12, "--batch-size", "16384");
         ink12.env.push_back({"LLAMA_INK_B1", "1"});
-        ink12.version = "2026-11-25.1";
+        ink12.version = "2026-12-01.1"; // ARENAFLIP defaults (ink8 table)
         // fork (INKSTACK): Inkling 2 Mini on a 24 GB card, one slot, the whole model on the GPU, DSpark drafter on.
         // -b 2048 -ub 1024 (ladder on): at -c 262144 the NQ file runs out of VRAM at ub 2048 (rc8b boot check, RELREADY),
         // and --parallel 1 keeps the server from picking 4 slots + a unified KV (500 on the first 262K request).
