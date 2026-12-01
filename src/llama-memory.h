@@ -66,6 +66,7 @@ struct llama_sj_kvarn_config {
     // sink/ring stream), so one sequence can use nearly the whole budget; false: a full-length pool per sequence
     bool shared_pool = false;
     std::string transform;    // EXPERIMENTAL WUSH-KV transform file (empty = Hadamard)
+    uint32_t ring_ubatch = 0; // fork (UBLOAN): 0 = n_ubatch; else the ring/window rows at boot (llama-kv-ubloan.cpp)
 
     bool enabled() const { return bits_k > 0 && bits_v > 0; }
 };
