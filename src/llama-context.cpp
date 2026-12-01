@@ -2485,7 +2485,9 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
         if (const char * det = getenv("LLAMA_MOE_CACHE_DET"); det && atoi(det) != 0 && moe_cache) {
             moe_cache_det = true;
 #ifdef _WIN32
-            _putenv_s("GGML_CUDA_MMQ_ID_TILED", "1");
+            if (!getenv("GGML_CUDA_MMQ_ID_TILED")) {
+                _putenv_s("GGML_CUDA_MMQ_ID_TILED", "1"); // as setenv(..., 0): an explicit value is kept
+            }
 #else
             setenv("GGML_CUDA_MMQ_ID_TILED", "1", 0);
 #endif
