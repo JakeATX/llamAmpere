@@ -3326,6 +3326,29 @@ void llama_model::pin_borrowed_host_tensor(ggml_tensor * tensor) const {
     LLAMA_LOG_INFO("%s: pinned borrowed host %s (%.2f MiB) via %s; donor-owned, no second weight allocation\n", __func__, tensor->name, bytes / 1048576.0, method);
 }
 
+// [Q8TC-PT] weight role tag from the tensor kind (what the graph uses the weight for); drafter weights get the draft
+// bit. Only ".weight" tensors of a block are tagged; the tag is read by opt-in kernel selectors (GGML_CUDA_Q8TC_M1).
+static void llama_tag_weight_role(llm_arch arch, const LLM_TN_IMPL & tn, ggml_tensor * t) {
+    if (t == nullptr || tn.bid < 0 || tn.suffix == nullptr || strcmp(tn.suffix, "weight") != 0) {
+        return;
+    }
+    ggml_weight_role role = GGML_WEIGHT_ROLE_NONE;
+    switch (tn.tensor) {
+        case LLM_TENSOR_ATTN_Q: case LLM_TENSOR_ATTN_K: case LLM_TENSOR_ATTN_V: case LLM_TENSOR_ATTN_QKV:
+        case LLM_TENSOR_ATTN_GATE: case LLM_TENSOR_ATTN_REL: case LLM_TENSOR_ATTN_SINK_PROJ:
+        case LLM_TENSOR_ATTN_K_CONV_PROJ: case LLM_TENSOR_ATTN_V_CONV_PROJ:
+            role = GGML_WEIGHT_ROLE_ATTN_QKV; break;
+        case LLM_TENSOR_ATTN_OUT:
+            role = GGML_WEIGHT_ROLE_ATTN_OUT; break;
+        case LLM_TENSOR_FFN_GATE: case LLM_TENSOR_FFN_UP: case LLM_TENSOR_FFN_DOWN:
+        case LLM_TENSOR_FFN_GATE_SHEXP: case LLM_TENSOR_FFN_UP_SHEXP: case LLM_TENSOR_FFN_DOWN_SHEXP:
+            role = GGML_WEIGHT_ROLE_FFN; break;
+        default:
+            return;
+    }
+    ggml_set_weight_role(t, role, arch == LLM_ARCH_DFLASH);
+}
+
 ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
     // fork: Reuse only dense, byte-identical tensors. The donor retains their buffers and metadata.
     if (params.tensor_borrow_from && n_devices() <= 1 && params.tensor_borrow_from->n_devices() <= 1 &&
@@ -3361,9 +3384,11 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
         // blocks that are not model layers (e.g. the blocks of a head) go with the output
         buft_list_layer = (size_t) tn.bid < pimpl->dev_layer.size() ? pimpl->dev_layer.at(tn.bid).buft_list : pimpl->dev_output.buft_list;
     }
-    return ml.create_tensor(
+    ggml_tensor * t = ml.create_tensor(
         hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
         tn, ne, flags);
+    llama_tag_weight_role(arch, tn, t);
+    return t;
 }
 
 const llama_model::exl3_side * llama_model::exl3_side_of(const ggml_tensor * w) const {
