@@ -533,7 +533,16 @@ void quantize_row_q8_K(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, i
 #if defined(_MSC_VER) && !defined(__clang__)
             if (m) { max = x[j + _tzcnt_u32((unsigned) m)]; break; }
 #else
-            if (m) { max = x[j + __builtin_ctz(m)]; break; }
+            if (m) {
+#if defined(_MSC_VER) && !defined(__clang__)
+                unsigned long idx;
+                _BitScanForward(&idx, (unsigned long) m);
+                max = x[j + (int) idx];
+#else
+                max = x[j + __builtin_ctz(m)];
+#endif
+                break;
+            }
 #endif
         }
         const float iscale = -127.f/max;
