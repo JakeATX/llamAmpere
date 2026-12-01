@@ -19087,6 +19087,7 @@ struct ggml_cuda_shexp_side_run {
     int begin, end;   // chain nodes, contiguous [begin, end]
     int join_at;      // the main stream waits for the side stream before node join_at
     int first_use;
+    bool prompt = false; // [BC-252] a prompt-sized run (> 16 rows, GGML_CUDA_SHEXP_SIDE_ROWS): fusion-aware join + lookahead
 };
 
 // graph_compute: the chains in their final (moved) place, for batches the side stream applies to
@@ -19124,9 +19125,26 @@ static void ggml_cuda_shexp_side_plan(const ggml_cgraph * g, std::vector<ggml_cu
         for (int k = c.first_use - 1; k > d; --k) {
             if (strcmp(g->nodes[k]->name, want) == 0) {
                 r.join_at = k + 1;
+                if (D->ne[1] > 16) {
+                    // [BC-252] fusion-aware join (review w-fn-4w F1): when ffn_moe_out at k ends a weighted reduction that
+                    // [MOECOMBINE] fuses with the 5 nodes k..k+4 (it reads the shared-expert output), join right before
+                    // the reduction's first node instead of at k + 1, so the fused launch starts after the join and the
+                    // shared expert still overlaps every routed-expert MUL_MAT_ID before it
+                    ggml_cuda_moe_combine_match cm;
+                    if (ggml_cuda_match_moe_combine(g, k, cm)) {
+                        for (int s0 = k; s0 > d && s0 >= k - 64; --s0) {
+                            ggml_cuda_moe_weighted_reduction_match wm;
+                            if (ggml_cuda_match_moe_weighted_reduction(g, s0, wm) && s0 + wm.node_count - 1 == k) {
+                                r.join_at = s0;
+                                break;
+                            }
+                        }
+                    }
+                }
                 break;
             }
         }
+        r.prompt = D->ne[1] > 16;
         if (D->ne[1] > 16) {
             static bool logged_prompt = false;
             if (!logged_prompt) {
@@ -19822,7 +19840,11 @@ static bool ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     continue;
                 }
 
-                const bool gdn_look = gdn_side_on && shexp_state == 0 && shexp_next < shexp_runs.size();
+                // [BC-252] a prompt-sized shared-expert run takes the same consumer lookahead past the fork (review w-fn-4w
+                // F1: the norm before the chain, e.g. attn_post_norm [PREFILL-GLUE], saw no consumers with the graph cut there)
+                const auto pf_norm0 = cuda_ctx->fusion_stats.prefill_norm_actq; // [BC-252] engage line below
+                const bool gdn_look = (gdn_side_on || (shexp_next < shexp_runs.size() && shexp_runs[shexp_next].prompt)) &&
+                        shexp_state == 0 && shexp_next < shexp_runs.size();
                 int nodes_to_skip = head2_nofuse ? 0 : ggml_cuda_try_fuse(cuda_ctx, &fusion_graph, i,
                         gdn_look ? cgraph : nullptr,
                         gdn_look ? shexp_runs[shexp_next].begin : -1,
@@ -19831,6 +19853,22 @@ static bool ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     nodes_to_skip = ggml_cuda_autofuse_launch(*cuda_ctx, &fusion_graph, i, *autofuse);
                 }
 
+                if (nodes_to_skip != 0 && !shexp_runs.empty()) {
+                    // [BC-252] engage lines: a fused launch that starts at a prompt run's fusion-aware join ([MOECOMBINE]
+                    // kept) and one that ends right at a prompt run's fork (norm fusion with the lookahead kept)
+                    static std::atomic<bool> join_logged{false}, fork_logged{false};
+                    if (shexp_state == 0 && shexp_cur != nullptr && shexp_cur->prompt && i == shexp_cur->join_at &&
+                            !join_logged.exchange(true)) {
+                        GGML_LOG_INFO("[BC-252] ENGAGED fusion-aware join: fused launch of %d nodes starts at the join (%s .. %s; [MOECOMBINE] when it ends at ffn_out)\n",
+                                nodes_to_skip + 1, node->name, cgraph->nodes[i + nodes_to_skip]->name);
+                    }
+                    if (shexp_state == 0 && shexp_next < shexp_runs.size() && shexp_runs[shexp_next].prompt &&
+                            i + nodes_to_skip + 1 == shexp_runs[shexp_next].begin &&
+                            cuda_ctx->fusion_stats.prefill_norm_actq > pf_norm0 && !fork_logged.exchange(true)) {
+                        GGML_LOG_INFO("[BC-252] ENGAGED fork lookahead: [PREFILL-GLUE] norm fusion of %d nodes ends at the side-stream fork (%s .. %s)\n",
+                                nodes_to_skip + 1, node->name, cgraph->nodes[i + nodes_to_skip]->name);
+                    }
+                }
                 if (nodes_to_skip != 0) {
                     if (pf_on) {
                         // every node of the fused run wrote (or may have written) its memory: drop older entries over it
