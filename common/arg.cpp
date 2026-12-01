@@ -3941,11 +3941,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             {"--moe-cache-dev-mib"}, "A,B,..",
             "MoE cache MiB per GPU (one value applies to every GPU); replaces the --moe-cache-mib total and its split",
             [](common_params & params, const std::string & value) {
+                if (value.empty()) {
+                    throw std::invalid_argument("invalid MiB list");
+                }
                 double total = 0;
                 for (const char * p = value.c_str(); *p; ) {
                     char * end = nullptr;
                     const double v = strtod(p, &end);
-                    if (end == p || v < 0.0 || (*end != ',' && *end != '\0')) {
+                    if (end == p || !std::isfinite(v) || v < 0.0 || (*end != ',' && *end != '\0') || (*end == ',' && end[1] == '\0')) {
                         throw std::invalid_argument("invalid MiB list");
                     }
                     total += v;
@@ -3960,9 +3963,12 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         add_opt(common_arg(
             {"--moe-cache-slots"}, "N",
             "MoE cache: a fixed number of expert slots per layer group instead of a byte budget (wins over --moe-cache-dev-mib)",
-            [](common_params &, int value) {
+            [](common_params & params, int value) {
                 if (value <= 0) {
                     throw std::invalid_argument("invalid value");
+                }
+                if (params.moe_cache_size == 0 || params.moe_cache_size == SIZE_MAX) {
+                    params.moe_cache_size = 1024*1024; // build the cache; LLAMA_MOE_CACHE_SLOTS sets the slot count
                 }
                 common_set_env("LLAMA_MOE_CACHE_SLOTS", std::to_string(value));
             }

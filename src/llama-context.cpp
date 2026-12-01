@@ -2286,6 +2286,15 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                 LLAMA_LOG_WARN("%s: MoE cache auto-size needs exactly one GPU (found %d); pass --moe-cache-mib N\n", __func__, n_gpu);
             }
         }
+        // fork (INKCACHEUX) GS1: env-only LLAMA_MOE_CACHE_DEV_MIB / _SLOTS still build the cache when auto-size skipped (e.g. multi-GPU)
+        if (cparams.moe_cache_auto && cparams.moe_cache_size == 0 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
+                model.split_mode() != LLAMA_SPLIT_MODE_TENSOR) {
+            const char * dm = getenv("LLAMA_MOE_CACHE_DEV_MIB");
+            const char * sl = getenv("LLAMA_MOE_CACHE_SLOTS");
+            if (((dm && dm[0] >= '0' && dm[0] <= '9') || (sl && atoi(sl) > 0)) && llama_moe_cache_host_expert_bytes(model) > 0) {
+                cparams.moe_cache_size = 1024*1024; // the cache reads the env vars for the actual sizes
+            }
+        }
 
         // TODO: move these checks to ggml_backend_sched
         // enabling pipeline parallelism in the scheduler increases memory usage, so it is only done when necessary
