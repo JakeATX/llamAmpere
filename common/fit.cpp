@@ -918,8 +918,18 @@ common_device_memory_data_vec common_get_device_memory_data_with_parent(
         throw std::runtime_error("failed to create parent llama_context");
     }
 
+    // W-MU-1 F2: the draft probe gets the cell count the runtime gives it (common/speculative.cpp, SJ-KVaRN shared pool:
+    // a plain unified draft KV of n_ctx + n_seq x (sink + ring) cells), else --fit under-measures it when nothing clamps
+    // the draft KV to a window (LLAMA_PRESET_MU_WIN0). Same condition as the runtime; a no-op for one slot.
+    llama_context_params cparams_draft = *cparams;
+    if (cparams_draft.kv_unified && cparams_draft.n_seq_max > 1 && cparams_draft.sj_kvarn_bits_k == 0 &&
+        llama_sj_kvarn_sealed_end(ctx_parent.get()) >= 0 && llama_n_ctx_seq(ctx_parent.get()) == llama_n_ctx(ctx_parent.get())) {
+        const uint32_t unsealed = (uint32_t) std::max(0, llama_sj_kvarn_seq_unsealed_max(ctx_parent.get()));
+        cparams_draft.n_ctx = GGML_PAD(llama_n_ctx(ctx_parent.get()) + cparams_draft.n_seq_max*unsealed, 256);
+    }
+
     std::vector<llama_device_memory_data> impl = common_get_device_memory_data_impl(
-            paths_model, mparams, cparams, devs, hp_ngl, hp_ngl_skip, hp_n_ctx_train, hp_n_expert,
+            paths_model, mparams, &cparams_draft, devs, hp_ngl, hp_ngl_skip, hp_n_ctx_train, hp_n_expert,
             log_level, nullptr, ctx_parent.get());
 
     common_device_memory_data_vec ret(impl.size());
