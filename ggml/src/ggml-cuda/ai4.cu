@@ -202,6 +202,22 @@ static bool ai4_parw(int n) {
     static const bool v = ai4_env_int("GGML_CUDA_AI_PARW", nullptr, 0) == 1;
     return v && n > 8 && n <= 32;
 }
+// [UNLOCK1] engage lines for opt-in routes that had none: printed where the route is taken (not at the flag read),
+// once per log epoch so a fit probe that muted INFO does not use them up
+static void ai4_parw_engaged(bool moe, int n, int M, int K) {
+    static std::atomic<int> logged[2] = {{-1}, {-1}};   // one guard per site, so the dense line cannot use up the MoE one
+    if (ggml_log_once(logged[moe ? 1 : 0])) {
+        const char * where = moe ? "MoE ID" : "dense";
+        GGML_LOG_INFO("[PARW] engaged: 32-column AI+ GEMM tile (%s), width %d, M=%d K=%d\n", where, n, M, K);
+    }
+}
+static void ai4_id_shape_engaged(int s4, int bn, int M, int K) {
+    static std::atomic<int> logged{-1};
+    if (ggml_log_once(logged)) {
+        GGML_LOG_INFO("[AI4_ID_SHAPE] engaged: AIT4_U expert prefill shape %d (%s), BN=%d M=%d K=%d\n", s4,
+                      s4 == 1 ? "slabs4" : s4 == 2 ? "stages2" : "slabs4+stages2", bn, M, K);
+    }
+}
 static bool ai4_ampere_mmv(int n) {
     static const bool v = ai4_env_auto_bool("GGML_CUDA_AI4_AMPERE_MMV", true, false);
     static const rpb_ai4_ampere_range range = [] {
@@ -1001,6 +1017,7 @@ static void ai4_mm_kernels(const uint8_t * W, const int8_t * q, const float * s,
             }
         }
     } else if (ai4k::lay_v2<LAY>() && ai4_parw(N)) {
+        ai4_parw_engaged(false, N, M, K);
         ai23_launch_gemm<32, 3, 4, LAY, XSH>(W, q, s, Y, M, M, N, K, stream);
     } else if (N >= ai4_bn128_min()) {
         if constexpr (LAY == ai4k::LAY_AIT4_U) {
@@ -2548,6 +2565,9 @@ static void ai23_launch_id_gemm(const uint8_t * W, const int8_t * q, const float
     } else if constexpr (ai4k::lay_rate<LAY>() == 4 && BN >= 64) {
         // INKPF3: opt-in rate-4 (AIT4_U) expert prefill shapes for a perf sweep; unset = the default launch below
         static const int s4 = ai4_env_int("GGML_CUDA_AI4_ID_SHAPE", nullptr, 0);   // 0 default, 1 slabs4, 2 stages2, 3 both
+        if (s4 >= 1 && s4 <= 3) {
+            ai4_id_shape_engaged(s4, BN, M, K);
+        }
         if (s4 == 1) {
             ai23_launch_gemm<BN, 3, 4, LAY, XSH, true, 1, 4>(W, q, s, Y, M, M, 0, K, stream, idm, max_tiles);
         } else if (s4 == 2) {
@@ -3023,10 +3043,12 @@ void ggml_cuda_mul_mat_id_ai4(ggml_backend_cuda_context & ctx, const ggml_tensor
         bn = ai23_id_bn();
     }
     // fork: routing storage and its consumer must use the same tile width; sparse MMV routes stay unchanged.
+    bool parw_bn32 = false;
     if (ggml_ai4v2_rate(src0->type) != 0 &&
             bn != ai4k::MMV_ID_BN && ai23_id_bn() == 0 && ai4_parw(n_tok) &&
             ai4k::ids_max_tiles(n_expert, n_pairs, 32) <= 65535) {
         bn = 32;
+        parw_bn32 = true;
     }
     // [AIPFAST] pfx3 (Taichi, U2 gate/up K2560, 512 experts top-10, uniform routes): at 2048 tokens (40 routes per
     // expert) the 64-route tile takes 1,218 vs 1,790 us for the 128 tile (down 1,421 vs 1,870); at 4096 (80 routes) 128 wins
@@ -3052,6 +3074,9 @@ void ggml_cuda_mul_mat_id_ai4(ggml_backend_cuda_context & ctx, const ggml_tensor
         bn = 64;   // gemm_s8_lowreg consumes 64-route tiles
     } else if (sms && src0->type == GGML_TYPE_AIT5_U && bn != ai4k::MMV_ID_BN && !direct && ai5_lowreg_id(n_tok)) {
         bn = 64;   // opt-in GGML_CUDA_AI5_LOWREG_ID=1: gemm_s8_lowreg for AIT5_U, same 64-route tiles
+    }
+    if (parw_bn32 && bn == 32) {
+        ai4_parw_engaged(true, n_tok, (int) src0->ne[1], (int) src0->ne[0]);   // [UNLOCK1] the 32 tile survived the overrides above
     }
     static const bool tight_grid = ai4_env_int("GGML_CUDA_AI23_ID_TIGHT_GRID", nullptr, 0) != 0;
     const bool tight = tight_grid && (rate == 2 || rate == 3) && bn != ai4k::MMV_ID_BN;
