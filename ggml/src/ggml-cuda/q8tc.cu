@@ -173,7 +173,7 @@ int ggml_cuda_q8tc_prep(ggml_backend_cuda_context & ctx, q8a16_args & a, int T, 
         const int drf  = w ? (int) ggml_weight_role_is_draft(w) : 0;
         const uint32_t bit = 1u << ((group ? 16 : 0) + (drf ? 8 : 0) + (role & 7));
         if ((seen.fetch_or(bit, std::memory_order_relaxed) & bit) == 0) {
-            GGML_LOG_INFO("q8tc: GGML_CUDA_Q8TC_M1 ENGAGED (first switched launch of class group=%d role=%d draft=%d: %s, T=%d, n=%d)\n",
+            GGML_LOG_WARN("q8tc: GGML_CUDA_Q8TC_M1 ENGAGED (first switched launch of class group=%d role=%d draft=%d: %s, T=%d, n=%d)\n",
                     (int) group, role, drf, w ? w->name : "?", T, a.n);
         }
     }
