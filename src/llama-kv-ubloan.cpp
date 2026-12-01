@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <stdexcept>
 #include <cstring>
 
 // one predicate for the base cache (ring + grid) and the iswa (window size): both shrink, or neither
@@ -96,6 +97,15 @@ size_t llama_kv_cache::ubloan_bytes(uint32_t rows) const {
         res += kv_rows*(layer.v ? layer.v->nb[1] : 0);
     }
     return res;
+}
+
+bool llama_kv_cache::ubloan_can_resize(uint32_t rows) const {
+    if (ubloan_dec == 0 || ubloan_why_not()) {
+        return false;
+    }
+    rows = std::min(std::max(rows, ubloan_dec), ubloan_top);
+    const auto & st = sj_kvarn_st[0];
+    return !(st.N > st.B && st.N - st.B > ubloan_geom_cap(rows));
 }
 
 bool llama_kv_cache::ubloan_resize(uint32_t rows) {
@@ -256,6 +266,7 @@ bool llama_kv_cache::ubloan_resize(uint32_t rows) {
 #include "llama-ink-stream.h"
 #include "llama-kv-cache-iswa.h"
 #include "llama-memory-hybrid-iswa.h"
+#include "llama-memory-hybrid.h"
 #include "llama-model.h"
 
 #include <cstdlib>
@@ -301,6 +312,24 @@ void llama_context::ubloan_init() {
     }
     llama_kv_cache_iswa * iswa = llama_ubloan_iswa(memory.get());
     llama_kv_cache * base = iswa ? iswa->get_base() : nullptr;
+    if (!iswa) {
+        // not managed here: a plain or hybrid SJ cache created at the decode rows goes back to -ub for good
+        llama_kv_cache * kv = dynamic_cast<llama_kv_cache *>(memory.get());
+        if (!kv) {
+            if (auto * hy = dynamic_cast<llama_memory_hybrid *>(memory.get())) {
+                kv = hy->get_mem_attn();
+            }
+        }
+        if (kv && kv->ubloan_on()) {
+            const bool ok = kv->ubloan_resize(kv->ubloan_rows_top());
+            LLAMA_LOG_WARN("%s: [UBLOAN] LLAMA_UBLOAN=1 but this KV is not managed (Inkling iSWA only): off, ring %s -ub %u rows\n",
+                    __func__, ok ? "back to" : "FAILED to grow to", kv->ubloan_rows_top());
+            if (!ok) {
+                throw std::runtime_error("[UBLOAN] an unmanaged SJ-KVaRN ring could not grow back to -ub");
+            }
+        }
+        return;
+    }
     if (!base || !base->ubloan_on()) {
         uint32_t rows = 0;
         if (base && base->is_sj_kvarn() && llama_ubloan_wanted(cparams.n_ubatch, cparams.n_seq_max, rows)) {
@@ -369,6 +398,9 @@ bool llama_context::ubloan_set(uint32_t rows, const char * why) {
     if (!prompt_warm_join()) { // a background expert refill never runs beside the realloc
         LLAMA_LOG_WARN("%s: [UBLOAN] the expert refill failed; KV size unchanged (%s)\n", __func__, why);
         return false;
+    }
+    if (!ubloan_sj->ubloan_can_resize(rows)) {
+        return false; // a pending seal or too many unsealed rows: retried on a later call, no graph reset now
     }
     const int64_t t0 = ggml_time_us();
     ubloan_graphs_reset();
