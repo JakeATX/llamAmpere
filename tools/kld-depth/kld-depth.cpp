@@ -398,11 +398,17 @@ int main(int argc, char ** argv) {
             base_in.read((char *) saved, sizeof(saved));
             // INKE21: KLD_STUDENT_UB_ANY=1 lets the student run a different -ub than the teacher (batch/context/contract still checked)
             static const bool ub_any = getenv("KLD_STUDENT_UB_ANY") && atoi(getenv("KLD_STUDENT_UB_ANY")) != 0;
-            if (ub_any) { saved[1] = config[1]; }
+            if (ub_any && saved[1] != config[1]) {
+                LOG_INF("KLD_STUDENT_UB_ANY: student -ub %d vs teacher -ub %d waived (batch, context, contract, token stream still checked)\n", config[1], saved[1]);
+                saved[1] = config[1];
+            }
             // UBSTEP: KLD_STUDENT_BATCH_ANY=1 also lets the student run a different -b (prompt ubatches above the teacher's
             // -b, e.g. -b 4096 -ub 1536 against a -b 512 teacher); the token stream, context and contract stay checked
             static const bool batch_any = getenv("KLD_STUDENT_BATCH_ANY") && atoi(getenv("KLD_STUDENT_BATCH_ANY")) != 0;
-            if (batch_any) { saved[0] = config[0]; }
+            if (batch_any && saved[0] != config[0]) {
+                LOG_INF("KLD_STUDENT_BATCH_ANY: student -b %d vs teacher -b %d waived (context, contract, token stream still checked)\n", config[0], saved[0]);
+                saved[0] = config[0];
+            }
             if (!base_in || memcmp(config, saved, sizeof(config))) {
                 LOG_ERR("base batch/ubatch/context/contract length mismatch\n"); return 1;
             }
