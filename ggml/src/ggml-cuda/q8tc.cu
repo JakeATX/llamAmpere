@@ -204,32 +204,82 @@ static bool q8tc_mu() {
     return p;
 }
 
-bool ggml_cuda_q8tc_wide_takes(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, int cc) {
-    // [MUSPEED Q8TC-W32] GGML_CUDA_Q8TC_W32=1 takes the same products as one launch (q8tc-wide.cu)
-    if (!(q8tc_mu() || ggml_cuda_q8tc_w32_on()) || ggml_cuda_q8tc_mode() == 0 || src0->type != GGML_TYPE_Q8_0) {
+static bool q8tc_wide_shape_ok(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, int cc) {
+    if (src0->type != GGML_TYPE_Q8_0) {
         return false;
     }
     const int64_t T = src1->ne[1];
-    if (T < 9 || T > 32 || !src0->buffer || ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE ||
-            src0->nb[0] != ggml_type_size(GGML_TYPE_Q8_0) || src0->ne[0] < 8*QK8_0 || src0->ne[0] % (8*QK8_0) != 0 ||
-            src0->ne[2] != 1 || src0->ne[3] != 1 || src0->nb[1] != (size_t) (src0->ne[0]/QK8_0)*sizeof(block_q8_0) ||
-            src0->ne[1] < 1 || src0->ne[1] > Q8TC_MAX_ROWS ||
-            src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || src1->ne[0] != src0->ne[0] ||
-            src1->ne[2] != 1 || src1->ne[3] != 1 || dst->ne[0] != src0->ne[1] || dst->ne[1] != T || dst->ne[2] != 1 || dst->ne[3] != 1 ||
-            src1->nb[0] != sizeof(float) || dst->nb[0] != sizeof(float) || src1->nb[1] % 16 != 0 || dst->nb[1] % sizeof(float) != 0 ||
-            !src0->data || !src1->data || (uintptr_t) src0->data % 16 != 0 || (uintptr_t) src1->data % 16 != 0 ||
-            !ampere_mma_available(cc)) {
+    return T >= 9 && T <= 32 && src0->buffer && ggml_backend_buffer_get_usage(src0->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
+        src0->nb[0] == ggml_type_size(GGML_TYPE_Q8_0) && src0->ne[0] >= 8*QK8_0 && src0->ne[0] % (8*QK8_0) == 0 &&
+        src0->ne[2] == 1 && src0->ne[3] == 1 && src0->nb[1] == (size_t) (src0->ne[0]/QK8_0)*sizeof(block_q8_0) &&
+        src0->ne[1] >= 1 && src0->ne[1] <= Q8TC_MAX_ROWS &&
+        src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && src1->ne[0] == src0->ne[0] &&
+        src1->ne[2] == 1 && src1->ne[3] == 1 && dst->ne[0] == src0->ne[1] && dst->ne[1] == T && dst->ne[2] == 1 && dst->ne[3] == 1 &&
+        src1->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float) && src1->nb[1] % 16 == 0 && dst->nb[1] % sizeof(float) == 0 &&
+        src0->data && src1->data && (uintptr_t) src0->data % 16 == 0 && (uintptr_t) src1->data % 16 == 0 &&
+        ampere_mma_available(cc);
+}
+
+bool ggml_cuda_q8tc_wide_takes(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, int cc) {
+    // [MUSPEED Q8TC-W32] GGML_CUDA_Q8TC_W32=1 takes the same products as one launch (q8tc-wide.cu)
+    const bool w32 = ggml_cuda_q8tc_w32_on() && !ggml_cuda_q8tc_ia() && !ggml_cuda_q8tc_pipe();
+    const bool mu  = q8tc_mu();
+    if (!(mu || w32) || ggml_cuda_q8tc_mode() == 0 || !q8tc_wide_shape_ok(src0, src1, dst, cc)) {
         return false;
     }
+    if (w32 && 8 >= ggml_cuda_q8tc_min_t()) {
+        return true;
+    }
+    if (!mu) {
+        return false;
+    }
+    const int64_t T = src1->ne[1];
     const int ns = (int) ((T + 7)/8);
     // slices differ only in the column offset (sx % 4 == 0 keeps x 16-byte aligned), so the narrowest one is the only
     // extra condition: when it is below MINT nothing is launched and the MMQ route runs the whole product
     return (int) (T/ns) >= ggml_cuda_q8tc_min_t();
 }
 
+bool ggml_cuda_q8tc_w32_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    if (!ggml_cuda_q8tc_w32_on()) {
+        return false;
+    }
+    if (ggml_cuda_q8tc_mode() == 0) {
+        if (src0->type == GGML_TYPE_Q8_0 && src1->ne[1] >= 9 && src1->ne[1] <= 32) {
+            static std::atomic<bool> warned{false};
+            if (!warned.exchange(true, std::memory_order_relaxed)) {
+                GGML_LOG_WARN("%s: [Q8TC-W32] GGML_CUDA_Q8TC_W32=1 ignored because GGML_CUDA_Q8TC is 0 (set GGML_CUDA_Q8TC=2 to engage)\n", __func__);
+            }
+        }
+        return false;
+    }
+    if (ggml_cuda_q8tc_ia() || ggml_cuda_q8tc_pipe()) {
+        if (src0->type == GGML_TYPE_Q8_0 && src1->ne[1] >= 9 && src1->ne[1] <= 32) {
+            static std::atomic<bool> warned{false};
+            if (!warned.exchange(true, std::memory_order_relaxed)) {
+                GGML_LOG_WARN("%s: [Q8TC-W32] GGML_CUDA_Q8TC_W32=1 ignored because GGML_CUDA_Q8TC_IA or GGML_CUDA_Q8TC_PIPE is 1\n", __func__);
+            }
+        }
+        return false;
+    }
+    if (!q8tc_wide_shape_ok(src0, src1, dst, ggml_cuda_info().devices[ctx.device].cc) || 8 < ggml_cuda_q8tc_min_t()) {
+        return false;
+    }
+    const int64_t T = src1->ne[1];
+    q8a16_args a{};
+    a.n = 1;
+    a.vx[0] = (const char *) src0->data;
+    a.x[0] = (const float *) src1->data;
+    a.dst[0] = (float *) dst->data;
+    a.srow[0] = (int64_t) src0->nb[1];
+    a.nrows[0] = (int) src0->ne[1];
+    a.sx[0] = (int64_t) (src1->nb[1]/sizeof(float));
+    a.sd[0] = (int64_t) (dst->nb[1]/sizeof(float));
+    return ggml_cuda_q8tc_w32_try(ctx, a, (int) T, (int) (src0->ne[0]/QK8_0), src0, false);
+}
+
 bool ggml_cuda_q8tc_wide(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
-    const bool w32 = ggml_cuda_q8tc_w32_on();
-    if (!q8tc_mu() && !w32) {
+    if (!q8tc_mu()) {
         return false;
     }
     if (ggml_cuda_q8tc_mode() == 0) {
@@ -241,31 +291,16 @@ bool ggml_cuda_q8tc_wide(ggml_backend_cuda_context & ctx, const ggml_tensor * sr
         }
         return false;
     }
-    if (!ggml_cuda_q8tc_wide_takes(src0, src1, dst, ggml_cuda_info().devices[ctx.device].cc)) {
+    if (!q8tc_wide_shape_ok(src0, src1, dst, ggml_cuda_info().devices[ctx.device].cc)) {
         return false;
     }
     const int64_t T = src1->ne[1];
     const int ns = (int) ((T + 7)/8);
+    if ((int) (T/ns) < ggml_cuda_q8tc_min_t()) {
+        return false;
+    }
     const int64_t sx = (int64_t) (src1->nb[1]/sizeof(float)), sd = (int64_t) (dst->nb[1]/sizeof(float));
     const int nb = (int) (src0->ne[0]/QK8_0);
-    if (w32) {
-        // [MUSPEED Q8TC-W32] all T columns in one launch: each weight tile is read once (the slices below read it ns times)
-        q8a16_args a{};
-        a.n = 1;
-        a.vx[0] = (const char *) src0->data;
-        a.x[0] = (const float *) src1->data;
-        a.dst[0] = (float *) dst->data;
-        a.srow[0] = (int64_t) src0->nb[1];
-        a.nrows[0] = (int) src0->ne[1];
-        a.sx[0] = sx;
-        a.sd[0] = sd;
-        if (ggml_cuda_q8tc_w32_try(ctx, a, (int) T, nb, src0, false)) {
-            return true;
-        }
-        if (!q8tc_mu()) {
-            return false;
-        }
-    }
     for (int s = 0, c0 = 0; s < ns; ++s) {
         const int w = (int) (T/ns) + (s < T % ns ? 1 : 0);
         q8a16_args a{};
@@ -296,6 +331,7 @@ bool ggml_cuda_q8tc_wide(ggml_backend_cuda_context & ctx, const ggml_tensor * sr
 bool ggml_cuda_q8tc_try(ggml_backend_cuda_context &, q8a16_args &, int, int, const ggml_tensor *, bool) { return false; }
 bool ggml_cuda_q8tc_wide_takes(const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, int) { return false; }
 bool ggml_cuda_q8tc_wide(ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, ggml_tensor *) { return false; }
+bool ggml_cuda_q8tc_w32_mul_mat(ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, ggml_tensor *) { return false; }
 bool ggml_cuda_q8tc_ia() { return false; }
 bool ggml_cuda_q8tc_pipe() { return false; }
 int ggml_cuda_q8tc_prep(ggml_backend_cuda_context &, q8a16_args &, int, int, const ggml_tensor *, bool) { return 0; }

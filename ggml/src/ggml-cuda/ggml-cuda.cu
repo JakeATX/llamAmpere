@@ -5041,10 +5041,8 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
             ggml_cuda_mul_mat_kq_tc_try(ctx, src0, src1, dst)) {
         return;
     }
-    // [MUSPEED Q8TC-W32] with GGML_CUDA_Q8TC_W32=1 the one-launch 9..32-column Q8TC product goes ahead of the MU-GROUPS column
-    // groups (which read the weights once per group), so MU-GROUPS keeps only its router / expert groups
-    if ((route == GGML_CUDA_MM_ROUTE_MMQ_FEW || route == GGML_CUDA_MM_ROUTE_MMQ) && ggml_cuda_q8tc_w32_on() &&
-            ggml_cuda_q8tc_wide(ctx, src0, src1, dst)) {
+    // [MUSPEED Q8TC-W32] dense Q8_0 verify widths (9..32) in one launch (before MU-GROUPS so dense rows take one launch while MU-GROUPS handles the LM head)
+    if ((route == GGML_CUDA_MM_ROUTE_MMQ_FEW || route == GGML_CUDA_MM_ROUTE_MMQ) && ggml_cuda_q8tc_w32_mul_mat(ctx, src0, src1, dst)) {
         return;
     }
     // [MU-GROUPS] Q8_0 several-slot verify widths (9..32) as 2..8-column groups on the decode kernels (GGML_CUDA_MU_GROUPS, default off)
