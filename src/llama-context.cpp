@@ -8096,7 +8096,11 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
             // fork (ING-S1c item 1, LLAMA_MOE_KVTAIL_HEADROOM=1, default off, under LLAMA_MOE_KVTAIL=1 and elastic KV): banks
             // sized at the cap with only `want` of them mapped; the rest are retired tail slots that a take-again maps as
             // the KV frees VRAM, with no refill. Not possible (logged by the cache when it engages): the plain `want`.
-            static const bool kvtail_headroom = [] { const char * e = getenv("LLAMA_MOE_KVTAIL_HEADROOM"); return e && atoi(e) == 1; }();
+            static const bool kvtail_headroom = [] {
+                const char * k = getenv("LLAMA_MOE_KVTAIL");
+                const char * e = getenv("LLAMA_MOE_KVTAIL_HEADROOM");
+                return k && atoi(k) == 1 && e && atoi(e) == 1;
+            }();
             const bool headroom = kvtail_headroom && want > ink_loan_boot && want < cap && elastic_kv && elastic_kv->elastic_on();
             bool sized = headroom && moe_cache->resize(cap) && moe_cache->kvtail_prearm(ink_loan_boot, want);
             headroom_want = sized ? want : 0;
@@ -8168,7 +8172,8 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
             ok = resume();
         }
         if (!ok) {
-            ink_loan_grown = false;
+            ink_loan_grown   = false;
+            ink_loan_regrown = false;
             ink_swa_set(false, "no refill");
             LLAMA_LOG_ERROR("%s: [INKSTREAM] no VRAM to refill the MoE cache; decode runs its experts on the host until it fits\n", __func__);
             return true;
@@ -8200,7 +8205,8 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
                 LLAMA_LOG_WARN("%s: [CACHELOAN] resize back to %.0f MiB (free after the reserve %.0f MiB)\n", __func__,
                         moe_cache->size()/1048576.0, free/1048576.0);
                 if (!resume()) {
-                    ink_loan_grown = false;
+                    ink_loan_grown   = false;
+                    ink_loan_regrown = false;
                     LLAMA_LOG_ERROR("%s: [INKSTREAM] no VRAM to refill the MoE cache; decode runs its experts on the host until it fits\n", __func__);
                     return true;
                 }
@@ -8399,7 +8405,7 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
                 const size_t size0 = moe_cache->size();
                 const int64_t t0 = ggml_time_us();
                 synchronize(); // rev3: as elastic_kv_make_room: no graph in flight reads a slot that goes
-                moe_cache->kvtail_drop(size0 > ink_loan_boot ? size0 - ink_loan_boot : 0);
+                moe_cache->kvtail_drop(moe_cache->kvtail_droppable());
                 if (moe_cache->size() <= ink_loan_boot) {
                     ink_loan_grown = false;
                     ink_swa_set(false, "loan returned (REGROW tail)");
@@ -9024,7 +9030,8 @@ bool llama_context::ink_stream_take(uint32_t n_tokens, llama_seq_id seq) {
         if (moe_cache && ink_swa_kv && ink_loan_grown) {
             // fork (SWA-GROW): the loan was measured beside the small window cache, which is at its boot size now
             moe_cache->resize(ink_loan_boot);
-            ink_loan_grown = false;
+            ink_loan_grown   = false;
+            ink_loan_regrown = false;
         }
         if (moe_cache && !moe_cache->resume()) {
             LLAMA_LOG_ERROR("%s: [INKSTREAM] cannot refill the MoE cache (retried on the next calls)\n", __func__);
@@ -9545,7 +9552,8 @@ void llama_context::ink_loan_shrink(const char * why) {
     moe_cache->resize(ink_loan_boot);
     ink_swa_set(false, why); // fork (SWA-GROW): the window cache takes its boot cells back before the cache refills
     const bool ok = moe_cache->resume();
-    ink_loan_grown = false;
+    ink_loan_grown   = false;
+    ink_loan_regrown = false;
     sched_need_reserve = true;
     LLAMA_LOG_WARN("%s: [CACHELOAN] resize %.0f -> %.0f MiB (%s) in %.1f ms%s\n", __func__, size0/1048576.0,
             moe_cache->size()/1048576.0, why, (ggml_time_us() - t0)/1000.0, ok ? "" : ", refill failed (retried)");

@@ -265,7 +265,8 @@ bool llama_context::elastic_kv_make_room(size_t bytes) {
         moe_cache->resize(ink_loan_boot);
         ok = moe_cache->resume();
     }
-    ink_loan_grown = moe_cache->size() > ink_loan_boot;
+    ink_loan_grown   = moe_cache->size() > ink_loan_boot;
+    ink_loan_regrown = false;
     sched_need_reserve = true;
     LLAMA_LOG_WARN("%s: [ELASTICKV] MoE cache %.0f -> %.0f MiB for %.0f MiB of KV records (%.1f ms)%s\n", __func__,
             size0/1048576.0, moe_cache->size()/1048576.0, bytes/1048576.0, (ggml_time_us() - t0)/1000.0, ok ? "" : ", refill failed");
