@@ -1582,7 +1582,7 @@ static void test(void) {
     common_params hot_params;
     assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), hot_params, LLAMA_EXAMPLE_SERVER));
     assert(hot_params.speculative.ngram_cache.hot_frac == 0.25f);
-    for (const auto * bad_frac : {"-0.1", "1.1", "nan", "inf"}) {
+    for (const auto * bad_frac : {"-0.1", "1.1", "nan", "inf", "0.25x"}) {
         argv = {"binary_name", "-m", "model_file.gguf", "--spec-ngram-cache-hot-frac", bad_frac};
         common_params invalid_hot;
         assert(!common_params_parse(argv.size(), list_str_to_char(argv).data(), invalid_hot, LLAMA_EXAMPLE_SERVER));

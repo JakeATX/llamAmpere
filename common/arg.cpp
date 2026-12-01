@@ -6086,8 +6086,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             "the rest stays on disk (only a 16-byte index entry each) and is read on first use; reduces steady-state RAM; writable dynamic caches stay fully resident; 0 = load the whole file (default: %.2f)",
             (double) params.speculative.ngram_cache.hot_frac),
         [](common_params & params, const std::string & value) {
-            const float f = std::stof(value);
-            if (!(f >= 0.0f && f <= 1.0f)) {
+            size_t end = 0;
+            const float f = std::stof(value, &end);
+            if (end != value.size() || !(f >= 0.0f && f <= 1.0f)) {
                 throw std::invalid_argument("ngram-cache hot fraction must be between 0 and 1 inclusive");
             }
             params.speculative.ngram_cache.hot_frac = f;

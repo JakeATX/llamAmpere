@@ -516,9 +516,10 @@ static void test_checkpoint_cycle(const common_ngram_cache & full, const std::st
 
 // a file rewritten in place while it is open gives misses, never a crash; a directory is refused
 static void test_in_place_rewrite(const common_ngram_cache & full, const std::string & path_src) {
+    std::string err;
+#ifndef _WIN32
     const std::string p = tmp_path("inplace.bin");
     fs::copy_file(path_src, p, fs::copy_options::overwrite_existing);
-    std::string err;
 
     common_ngram_cache      hot;
     common_ngram_cache_cold cold;
@@ -572,6 +573,11 @@ static void test_in_place_rewrite(const common_ngram_cache & full, const std::st
             assert(false && "random bytes matched an n-gram");
         }
     }
+#else
+    // Windows has no pread, so the cold store keeps an in-memory copy of the file
+    (void) full;
+    (void) path_src;
+#endif
 
     // a directory is not a cache file
     common_ngram_cache      hot3;

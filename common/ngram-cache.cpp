@@ -56,7 +56,7 @@ common_ngram_cache_limits::common_ngram_cache_limits(const common_ngram_cache & 
 void common_ngram_cache_update(common_ngram_cache & ngram_cache, int ngram_min, int ngram_max,
                               std::vector<llama_token> & inp, int nnew, bool print_progress, size_t n_max,
                               const common_ngram_cache * admitted, common_ngram_cache_limits * limits, common_ngram_cache_cold * cold) {
-    if (cold && (limits || n_max)) {
+    if (cold && !cold->empty() && (limits || n_max)) {
         cold->materialize_into(ngram_cache, 0, limits);
         cold->clear();
     }
@@ -999,7 +999,7 @@ common_ngram_cache common_ngram_cache_load(const std::string & filename) {
 
 void common_ngram_cache_merge(common_ngram_cache & ngram_cache_target, common_ngram_cache & ngram_cache_add, size_t n_max,
         common_ngram_cache_limits * limits, common_ngram_cache_cold * cold) {
-    if (cold && (limits || n_max)) {
+    if (cold && !cold->empty() && (limits || n_max)) {
         cold->materialize_into(ngram_cache_target, 0, limits);
         cold->clear();
     }
@@ -1496,17 +1496,32 @@ common_ngram_cache_load_status common_ngram_cache_load_file_hot(
     }
 #else
     {
+        std::error_code ec;
+        const auto st = std::filesystem::status(filename, ec);
+        if (!ec && std::filesystem::exists(st) && !std::filesystem::is_regular_file(st)) {
+            err = filename + ": not a regular file";
+            return COMMON_NGRAM_CACHE_LOAD_CORRUPT;
+        }
         std::ifstream file(filename, std::ios::binary | std::ios::ate);
         if (!file) {
             err = "cannot open " + filename;
             return COMMON_NGRAM_CACHE_LOAD_MISSING;
         }
         const std::streamsize size = file.tellg();
-        if (size < 0 || !size_allowed(uint64_t(size))) {
+        if (size < 0) {
+            err = filename + ": cannot determine file size";
+            return COMMON_NGRAM_CACHE_LOAD_CORRUPT;
+        }
+        if (!size_allowed(uint64_t(size))) {
             return COMMON_NGRAM_CACHE_LOAD_LIMIT;
         }
         file.seekg(0, std::ios::beg);
-        file_data.resize((size_t) std::max<std::streamsize>(size, 0));
+        try {
+            file_data.resize((size_t) size);
+        } catch (const std::exception &) {
+            err = filename + ": cannot allocate " + std::to_string((long long) size) + " bytes to read it";
+            return COMMON_NGRAM_CACHE_LOAD_CORRUPT;
+        }
         if (size > 0 && !file.read(reinterpret_cast<char *>(file_data.data()), size)) {
             err = filename + ": truncated while reading";
             return COMMON_NGRAM_CACHE_LOAD_CORRUPT;
