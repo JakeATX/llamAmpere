@@ -2106,7 +2106,13 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
         // only the Inkling iSWA KV (SJ ring + plain window) is managed (ubloan_init); any other SJ cache keeps -ub rows
         if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && params_mem.sj_kvarn.enabled()) {
             uint32_t rows = 0;
-            if (llama_ubloan_wanted(cparams.n_ubatch, cparams.n_seq_max, rows)) {
+            const char * ue = getenv("LLAMA_UBLOAN");
+            if (!llama_ubloan_wanted(cparams.n_ubatch, cparams.n_seq_max, rows)) {
+                if (ue && atoi(ue) != 0) {
+                    LLAMA_LOG_WARN("%s: [UBLOAN] LLAMA_UBLOAN=1 but not used: -ub %u is not above the decode rows, or several "
+                            "sequences, the streamer or cache loan is off, or SWA-GROW is on: off\n", __func__, cparams.n_ubatch);
+                }
+            } else {
                 if (model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP) {
                     params_mem.sj_kvarn.ring_ubatch = rows;
                 } else {
