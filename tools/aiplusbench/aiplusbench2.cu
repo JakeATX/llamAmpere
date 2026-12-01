@@ -425,7 +425,10 @@ static void gemm_case(const char * shape, int M, int K, int N, cudaStream_t st, 
     constexpr int UB = u_bytes<LAY>();
     std::vector<uint8_t> hw; fill_weights(hw, M, K, UB, rng);
     const size_t wb = hw.size();
-    uint8_t * W; CK(cudaMalloc(&W, wb)); CK(cudaMemcpy(W, hw.data(), wb, cudaMemcpyHostToDevice));
+    const int copies = (int) std::max<size_t>(2, (96ull << 20)/wb + 1); // as dense_case: every call reads W from DRAM
+    uint8_t * W; CK(cudaMalloc(&W, wb*copies));
+    for (int c = 0; c < copies; ++c) CK(cudaMemcpy(W + c*wb, hw.data(), wb, cudaMemcpyHostToDevice));
+    auto wp = [=](int i) { return W + (size_t) (i < 0 ? 0 : i % copies)*wb; };
     std::vector<float> hx((size_t) N*K); std::normal_distribution<float> nd; for (auto & v : hx) v = nd(rng);
     float * X; CK(cudaMalloc(&X, hx.size()*4)); CK(cudaMemcpy(X, hx.data(), hx.size()*4, cudaMemcpyHostToDevice));
     const int xs = K % 256 == 0 ? 1 : 0;
@@ -438,12 +441,12 @@ static void gemm_case(const char * shape, int M, int K, int N, cudaStream_t st, 
     std::vector<arm> arms;
     auto R = [&](auto xsh) {
         constexpr int XS = decltype(xsh)::value;
-        arms.push_back({N >= 512 ? "rc-gemm128" : "rc-gemm64", [=](int) { rc_dense<LAY, XS>(W, q, s, ys[0], M, N, K, st); }, ys[0]});
+        arms.push_back({N >= 512 ? "rc-gemm128" : "rc-gemm64", [=](int i) { rc_dense<LAY, XS>(wp(i), q, s, ys[0], M, N, K, st); }, ys[0]});
         if (N >= 512) {
-            arms.push_back({"l2tiled", [=](int) { launch_prefill_l2_tiled<LAY, XS>(W, q, s, dec, ys[1], M, M, N, K, st); CK(cudaGetLastError()); }, ys[1]});
-            arms.push_back({"prefill_v2(off)", [=](int) { launch_prefill_v2<LAY, XS>(W, q, s, dec, ys[2], M, M, N, K, st); CK(cudaGetLastError()); }, ys[2]});
+            arms.push_back({"l2tiled", [=](int i) { launch_prefill_l2_tiled<LAY, XS>(wp(i), q, s, dec, ys[1], M, M, N, K, st); CK(cudaGetLastError()); }, ys[1]});
+            arms.push_back({"prefill_v2(off)", [=](int i) { launch_prefill_v2<LAY, XS>(wp(i), q, s, dec, ys[2], M, M, N, K, st); CK(cudaGetLastError()); }, ys[2]});
         }
-        arms.push_back({"lowreg", [=](int) { lowreg<LAY, XS, false>(W, q, s, ys[3], M, N, K, idmap{}, 1, st); }, ys[3]});
+        arms.push_back({"lowreg", [=](int i) { lowreg<LAY, XS, false>(wp(i), q, s, ys[3], M, N, K, idmap{}, 1, st); }, ys[3]});
     };
     if (xs) R(std::integral_constant<int, 1>{}); else R(std::integral_constant<int, 0>{});
     const int it = g_iters; g_iters = std::max(10, g_iters/(N >= 512 ? 8 : 2));
