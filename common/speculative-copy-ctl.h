@@ -249,8 +249,9 @@ struct copy_ctl {
 
     double t_ms[ROWS_MAX + 1] = {};   // EWMA round ms of copy rounds by verify rows
     int    t_n [ROWS_MAX + 1] = {};   // copy rounds seen by rows (the first records a graph and is not counted)
-    double alt_tok_ms   = -1.0;       // drafter rounds: ms per emitted token
+    double alt_tok_ms   = -1.0;       // drafter rounds: ms per emitted token (alt_round_ms / alt_tok)
     double alt_round_ms = -1.0;       // drafter rounds: ms per round
+    double alt_tok      = -1.0;       // drafter rounds: emitted tokens per round
     double alt_rows     = -1.0;       // drafter rounds: verify rows
     int    alt_n        = 0;
 
@@ -474,17 +475,17 @@ struct copy_ctl {
         if (++alt_n == 1) {
             return;
         }
-        const double per = ms / tokens;
         if (alt_tok_ms < 0.0) {
-            alt_tok_ms   = per;
             alt_round_ms = ms;
+            alt_tok      = tokens;
+            alt_tok_ms   = alt_round_ms / alt_tok;
             alt_rows     = rows;
             return;
         }
-        const double ms_c  = std::min(ms, 2.0 * alt_round_ms); // a stall counts as twice the usual; a slower context still adapts
-        const double per_c = ms_c / tokens;
-        alt_tok_ms   += BETA_ALT * (per_c - alt_tok_ms);
-        alt_round_ms += BETA_ALT * (ms_c - alt_round_ms);
+        const double capped_ms = std::min(ms, 2.0 * alt_round_ms); // cap stalls like time_copy without locking out context growth
+        alt_round_ms += BETA_ALT * (capped_ms - alt_round_ms);
+        alt_tok      += BETA_ALT * ((double) tokens - alt_tok);
+        alt_tok_ms    = alt_round_ms / alt_tok;
         alt_rows     += BETA_ALT * (rows - alt_rows);
     }
 };
@@ -766,25 +767,30 @@ struct edit_learner {
     }
 
     // the target's verdict on the last proposal: `accepted` tokens of it were kept
-    // returns true when the first edited token was taken
-    bool feedback(int32_t accepted) {
+    // returns 1 if the first edited token was taken, 0 if rejected at it, -1 if never reached
+    int32_t feedback(int32_t accepted) {
         if (prop_rule < 0 || prop_first < 0) {
-            return false;
+            return -1;
         }
+        const int32_t first = prop_first;
+        const int32_t place = prop_place;
         rule & r = rules[prop_rule];
-        const bool hit = accepted > prop_first;
+        prop_rule = prop_place = prop_first = -1;
+        if (accepted < first) {
+            return -1; // rejected in the plain prefix before reaching the edited token
+        }
+        const bool hit = accepted > first;
         if (hit) {
             r.miss = 0;
         } else {
             pause = PAUSE;
-            if (accepted == prop_first && r.miss_place != prop_place) {
+            if (r.miss_place != place) {
                 r.miss++;
-                r.miss_place = prop_place;
-                r.last = prop_place;
+                r.miss_place = place;
+                r.last = place;
             }
         }
-        prop_rule = prop_place = prop_first = -1;
-        return hit;
+        return hit ? 1 : 0;
     }
 
     void tick() {
@@ -845,11 +851,10 @@ struct copy_seq {
             n_copy_acc += std::max(0, n_accepted);
         } else if (kind == ROUND_EDIT) {
             n_copy_acc += std::max(0, n_accepted);
-            const bool had = edits.prop_first >= 0;
-            const bool hit = edits.feedback(n_accepted);
-            if (had) {
-                n_edit_hit += hit ? 1 : 0;
-                ctl.learn_edit(hit, greedy);
+            const int32_t verdict = edits.feedback(n_accepted);
+            if (verdict >= 0) {
+                n_edit_hit += verdict ? 1 : 0;
+                ctl.learn_edit(verdict > 0, greedy);
             }
         }
     }
@@ -983,23 +988,27 @@ inline std::vector<llama_token> copy_round(const copy_flags & fl, copy_seq & cs,
             const int32_t k = h.p + 1 + i;
             prop.push_back(k <= F ? s[k] : prop[k - F - 1]); // a match that runs into its own span keeps repeating
         }
-        if (fl.cursor) {
-            cs.cursor.prop_F   = F;
-            cs.cursor.prop_src = h.p + 1;
-        }
-        if (fl.ctl) {
-            copy_seq::pending p;
-            p.F      = F;
-            p.prop   = prop;
-            p.bucket = match_bucket(h.len);
-            p.cursor = by_cursor;
-            p.greedy = greedy;
-            cs.pend.push_back(std::move(p));
-        }
-    } else if (fl.cursor) {
-        cs.cursor.prop_F   = F;
-        cs.cursor.prop_src = -1;
     }
+    const auto record_plain = [&]() {
+        if (h.p >= 0) {
+            if (fl.cursor) {
+                cs.cursor.prop_F   = F;
+                cs.cursor.prop_src = h.p + 1;
+            }
+            if (fl.ctl) {
+                copy_seq::pending p;
+                p.F      = F;
+                p.prop   = prop;
+                p.bucket = match_bucket(h.len);
+                p.cursor = by_cursor;
+                p.greedy = greedy;
+                cs.pend.push_back(std::move(p));
+            }
+        } else if (fl.cursor) {
+            cs.cursor.prop_F   = F;
+            cs.cursor.prop_src = -1;
+        }
+    };
 
     const int32_t bucket = match_bucket(h.len);
     if (fl.ctl) {
@@ -1031,6 +1040,10 @@ inline std::vector<llama_token> copy_round(const copy_flags & fl, copy_seq & cs,
             }
             const double alt = cs.ctl.alt_rate();
             if (alt > 0.0 && re > cs.ctl.margin * alt && re >= rate_plain) {
+                if (fl.cursor) {
+                    cs.cursor.prop_F   = F;
+                    cs.cursor.prop_src = -1;
+                }
                 eprop.resize(n_e);
                 cs.kind = copy_seq::ROUND_EDIT;
                 cs.rows = n_e + 1;
@@ -1039,6 +1052,7 @@ inline std::vector<llama_token> copy_round(const copy_flags & fl, copy_seq & cs,
                 return eprop;
             }
         }
+        record_plain();
         int32_t Wc = W;
         if (Wc == 0 && n_plain > 0) {
             Wc = cs.ctl.probe(n_plain, bucket, by_cursor, greedy); // PROBE (0 unless LLAMA_RTB_COPYCTL_PROBE)
@@ -1059,6 +1073,10 @@ inline std::vector<llama_token> copy_round(const copy_flags & fl, copy_seq & cs,
 
     // no controller: the old span length and match gate (the cursor is exempt from the gate)
     if (efirst >= 0 && legacy_want > 0) {
+        if (fl.cursor) {
+            cs.cursor.prop_F   = F;
+            cs.cursor.prop_src = -1;
+        }
         eprop.resize(std::min<int32_t>((int32_t) eprop.size(), std::max(legacy_want, efirst + 1)));
         cs.kind = copy_seq::ROUND_EDIT;
         cs.rows = (int32_t) eprop.size() + 1;
@@ -1066,6 +1084,7 @@ inline std::vector<llama_token> copy_round(const copy_flags & fl, copy_seq & cs,
         cs.n_copy_tok += eprop.size();
         return eprop;
     }
+    record_plain();
     cs.edits.prop_rule = cs.edits.prop_first = cs.edits.prop_place = -1;
     if (legacy_want > 0 && !prop.empty() && (by_cursor || h.len >= legacy_min)) {
         prop.resize(std::min<int32_t>((int32_t) prop.size(), legacy_want));

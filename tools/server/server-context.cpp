@@ -1063,7 +1063,13 @@ static bool server_rtb_reqdepth() {
 // LLAMA_RTB_COSTDEPTH=1: cost-model draft depth (speculative-cost-depth.h); default off. LLAMA_RTB_REQDEPTH=1 runs the
 // same controller per request.
 static bool server_rtb_costdepth() {
-    static const bool v = (rtb::env_on("LLAMA_RTB_COSTDEPTH") || server_rtb_reqdepth()) && !spec_adapt_ctrl::enabled();
+    static const bool v = [] {
+        const bool on = (rtb::env_on("LLAMA_RTB_COSTDEPTH") || server_rtb_reqdepth()) && !spec_adapt_ctrl::enabled();
+        if (on) {
+            LOG_INF("%s: cost-model draft depth enabled (LLAMA_RTB_COSTDEPTH=1 or LLAMA_RTB_REQDEPTH=1)\n", "server_rtb_costdepth");
+        }
+        return on;
+    }();
     return v;
 }
 
@@ -1073,7 +1079,13 @@ static bool server_rtb_costdepth() {
 // checkpoint whose removal leaves the shortest uncovered gap (never the newest-position one), not the oldest.
 // Prefill batching is unchanged (checkpoints go at batch starts), so a cold prompt computes as before.
 static bool server_rtb_ckptgap() {
-    static const bool v = rtb::env_on("LLAMA_RTB_CKPTGAP");
+    static const bool v = [] {
+        const bool on = rtb::env_on("LLAMA_RTB_CKPTGAP");
+        if (on) {
+            LOG_INF("%s: checkpoint gap control enabled (LLAMA_RTB_CKPTGAP=1)\n", "server_rtb_ckptgap");
+        }
+        return on;
+    }();
     return v;
 }
 
@@ -7120,12 +7132,15 @@ private:
                 ord.push_back(it);
             }
             std::stable_sort(ord.begin(), ord.end(), [](const cp_it & a, const cp_it & b) { return a->n_tokens < b->n_tokens; });
-            // checkpoints of the current task (its end spots) only when no older one can go
+            // protect the current task's end spots (near prompt end) in pass 0; mid-prompt checkpoints compete by gap
+            const int64_t end_guard = slot.task
+                    ? slot.task->n_tokens() - std::max<int64_t>((int64_t) params_base.n_ubatch + 8, 16)
+                    : INT64_MAX;
             size_t  victim = ord.size();
             int64_t best_gap = INT64_MAX;
             for (int pass = 0; pass < 2 && victim >= ord.size(); ++pass)
             for (size_t k = 0; k + 1 < ord.size(); ++k) {
-                if (pass == 0 && ord[k]->id_task == id_task) {
+                if (pass == 0 && ord[k]->id_task == id_task && ord[k]->n_tokens >= end_guard) {
                     continue;
                 }
                 int64_t prev = k > 0 ? ord[k - 1]->n_tokens : 0;
