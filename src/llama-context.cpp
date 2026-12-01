@@ -8124,7 +8124,20 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
             const bool headroom = kvtail_headroom && want > ink_loan_boot && want < cap && elastic_kv && elastic_kv->elastic_on();
             bool sized = headroom && moe_cache->resize(cap) && moe_cache->kvtail_prearm(ink_loan_boot, want);
             headroom_want = sized ? want : 0;
-            sized = sized || (want > ink_loan_boot && moe_cache->resize(want));
+            // fork (PLOAN F1): a partial loan whose kept banks still fit is not rebuilt for a small grow: a resize to
+            // another slot count drops the kept pages and refills every slot (VRAM jitter of one slot, or a grow of a
+            // few MiB). LLAMA_INK_PLOAN_BAND_MIB (default 256) is the largest grow skipped; 0 = always resize.
+            static const size_t ploan_band = [] {
+                const char * e = getenv("LLAMA_INK_PLOAN_BAND_MIB");
+                return (size_t) (e && e[0] ? std::max(0, atoi(e)) : 256) << 20;
+            }();
+            const size_t cur = moe_cache->size();
+            const bool ploan_keep = !sized && ploan_part && cur > ink_loan_boot && want >= cur && want - cur <= ploan_band;
+            if (ploan_keep) {
+                LLAMA_LOG_WARN("%s: [CACHELOAN] PLOAN keeps %.0f MiB (want %.0f MiB, within the %zu MiB band): kept banks stay mapped\n",
+                        __func__, cur/1048576.0, want/1048576.0, ploan_band >> 20);
+            }
+            sized = sized || ploan_keep || (want > ink_loan_boot && moe_cache->resize(want));
             if (sized) {
                 grown = moe_cache->size() > ink_loan_boot;
             } else {
