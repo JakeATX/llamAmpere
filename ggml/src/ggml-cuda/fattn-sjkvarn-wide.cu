@@ -1227,7 +1227,7 @@ bool ggml_cuda_flash_attn_ext_sj_kvarn_wide_verify_append_applies(const ggml_ten
         return false;
     }
     if (ggml_flash_attn_ext_is_inkrel(dst) || ggml_flash_attn_ext_is_inksj(dst) ||
-            dst->op_params[GGML_INK_SJ_D128_PARAM] == GGML_INK_SJ_D128_MAGIC) {
+            ggml_flash_attn_ext_is_ink_sj_d128(dst)) {
         return false;
     }
     if (!ggml_cuda_fattn_sj_kvarn_rot(dst)) {

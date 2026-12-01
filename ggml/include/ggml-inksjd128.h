@@ -11,8 +11,26 @@
 
 #define GGML_INK_SJ_D128_PARAM 13
 #define GGML_INK_SJ_D128_MAGIC 0x494b44
+#define GGML_INK_SJ_D128_MASK  0x00ffffff // bits 0..23; bit 29 = KUNROT (ggml-inksj.h), bit 30 = TREE1SEQ (ggml-fa-mask.h)
+// bit 28: K is stored un-rotated (LLAMA_INKKV_KUNROT) on an unfused-rotation node (GGML_SJKVARN_FUSED_ROT off, the ggml
+// build default): the graph skipped the Q WHT and still un-rotates the output. Fused KUNROT nodes carry the KUNROT bit
+// instead. Read only by the CUDA D128 path; the generic routes need no flag on unfused nodes (Q and K share the plain basis).
+#define GGML_INK_SJ_D128_KPLAIN_BIT 0x10000000
+
+static inline bool ggml_flash_attn_ext_is_ink_sj_d128(const struct ggml_tensor * a) {
+    return a->op == GGML_OP_FLASH_ATTN_EXT && (a->op_params[GGML_INK_SJ_D128_PARAM] & GGML_INK_SJ_D128_MASK) == GGML_INK_SJ_D128_MAGIC;
+}
+
+static inline bool ggml_flash_attn_ext_is_ink_sj_d128_kplain(const struct ggml_tensor * a) {
+    return ggml_flash_attn_ext_is_ink_sj_d128(a) && (a->op_params[GGML_INK_SJ_D128_PARAM] & GGML_INK_SJ_D128_KPLAIN_BIT) != 0;
+}
+
+static inline void ggml_flash_attn_ext_set_ink_sj_d128_kplain(struct ggml_tensor * a) {
+    GGML_ASSERT(ggml_flash_attn_ext_is_ink_sj_d128(a));
+    a->op_params[GGML_INK_SJ_D128_PARAM] |= GGML_INK_SJ_D128_KPLAIN_BIT;
+}
 
 static inline void ggml_flash_attn_ext_set_ink_sj_d128(struct ggml_tensor * a) {
-    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT && a->src[6] != NULL && a->op_params[GGML_INK_SJ_D128_PARAM] == 0);
-    a->op_params[GGML_INK_SJ_D128_PARAM] = GGML_INK_SJ_D128_MAGIC;
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT && a->src[6] != NULL && (a->op_params[GGML_INK_SJ_D128_PARAM] & GGML_INK_SJ_D128_MASK) == 0);
+    a->op_params[GGML_INK_SJ_D128_PARAM] |= GGML_INK_SJ_D128_MAGIC;
 }

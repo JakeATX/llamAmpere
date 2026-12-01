@@ -11245,11 +11245,19 @@ ggml_tensor * llm_graph_context::build_attn_sj_pair(
                 continue;
             }
             if (t->op == GGML_OP_FLASH_ATTN_EXT) {
-                // LLAMA_INKKV_KUNROT: no D128 marker (its expand un-rotates K; fused KUNROT nodes also hold slot 13)
+                // LLAMA_INKKV_KUNROT: fused KUNROT nodes (flagged) get the D128 marker too (its expand then skips the K
+                // un-rotate); unfused KUNROT nodes (no KUNROT flag: the graph skipped the Q WHT) get it with the
+                // K-plain bit (ggml-inksjd128.h), which only the D128 path reads
+                const bool unfused_kplain = mctx_cur->sj_kvarn_kunrot() && t->src[6] != nullptr &&
+                        ggml_flash_attn_ext_get_sj_kvarn_rot(t) != 256 && !ggml_flash_attn_ext_is_sj_kunrot(t);
                 if (t->src[6] != nullptr && t->src[0] != nullptr && t->src[0]->ne[3] == 1 &&
                         ggml_flash_attn_ext_get_sj_kvarn_streams(t, nullptr, 0) == 0 &&
-                        t->op_params[GGML_INK_SJ_D128_PARAM] == 0 && !mctx_cur->sj_kvarn_kunrot()) {
+                        (t->op_params[GGML_INK_SJ_D128_PARAM] & ~GGML_INKSJ_KUNROT_BIT) == 0 &&
+                        (!mctx_cur->sj_kvarn_kunrot() || ggml_flash_attn_ext_is_sj_kunrot(t) || unfused_kplain)) {
                     ggml_flash_attn_ext_set_ink_sj_d128(t);
+                    if (unfused_kplain) {
+                        ggml_flash_attn_ext_set_ink_sj_d128_kplain(t);
+                    }
                 }
             } else if (t->op == GGML_OP_CONCAT) {
                 todo.push_back(t->src[0]);
