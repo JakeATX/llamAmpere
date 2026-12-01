@@ -1,6 +1,6 @@
 #pragma once
 // INKNVFP4K NVFP4PF: NVFP4 MoE prefill (MUL_MAT_ID, >= 512 tokens) on int8 tensor cores (mma m16n8k32 s8), sm_80 / sm_86.
-// Port of the S8 MoE engine of exp/ampere-nextgen 82183ff0b (Gemini, GEMINIGATE-reviewed), same math:
+// Port of the S8 MoE engine of exp/ampere-nextgen 82183ff0b (gate-reviewed), same math:
 //   - x rows -> int8 per KF (64 or 32) values with one f32 scale (amax / 127)
 //   - each weight row's 36-byte NVFP4 block (64 weights, 4 UE4M3 sub-scales) -> int8 against the largest sub-scale of
 //     its KF span: w8 = round(e2m1 * sub / max * 127 / 12) through a 4096-step fixed-point table, block scale max * 12 / 127
