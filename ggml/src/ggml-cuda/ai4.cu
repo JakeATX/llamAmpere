@@ -204,9 +204,10 @@ static bool ai4_parw(int n) {
 }
 // [UNLOCK1] engage lines for opt-in routes that had none: printed where the route is taken (not at the flag read),
 // once per log epoch so a fit probe that muted INFO does not use them up
-static void ai4_parw_engaged(const char * where, int n, int M, int K) {
-    static std::atomic<int> logged{-1};
-    if (ggml_log_once(logged)) {
+static void ai4_parw_engaged(bool moe, int n, int M, int K) {
+    static std::atomic<int> logged[2] = {{-1}, {-1}};   // one guard per site, so the dense line cannot use up the MoE one
+    if (ggml_log_once(logged[moe ? 1 : 0])) {
+        const char * where = moe ? "MoE ID" : "dense";
         GGML_LOG_INFO("[PARW] engaged: 32-column AI+ GEMM tile (%s), width %d, M=%d K=%d\n", where, n, M, K);
     }
 }
@@ -1016,7 +1017,7 @@ static void ai4_mm_kernels(const uint8_t * W, const int8_t * q, const float * s,
             }
         }
     } else if (ai4k::lay_v2<LAY>() && ai4_parw(N)) {
-        ai4_parw_engaged("dense", N, M, K);
+        ai4_parw_engaged(false, N, M, K);
         ai23_launch_gemm<32, 3, 4, LAY, XSH>(W, q, s, Y, M, M, N, K, stream);
     } else if (N >= ai4_bn128_min()) {
         if constexpr (LAY == ai4k::LAY_AIT4_U) {
@@ -3075,7 +3076,7 @@ void ggml_cuda_mul_mat_id_ai4(ggml_backend_cuda_context & ctx, const ggml_tensor
         bn = 64;   // opt-in GGML_CUDA_AI5_LOWREG_ID=1: gemm_s8_lowreg for AIT5_U, same 64-route tiles
     }
     if (parw_bn32 && bn == 32) {
-        ai4_parw_engaged("MoE ID", n_tok, (int) src0->ne[1], (int) src0->ne[0]);   // [UNLOCK1] the 32 tile survived the overrides above
+        ai4_parw_engaged(true, n_tok, (int) src0->ne[1], (int) src0->ne[0]);   // [UNLOCK1] the 32 tile survived the overrides above
     }
     static const bool tight_grid = ai4_env_int("GGML_CUDA_AI23_ID_TIGHT_GRID", nullptr, 0) != 0;
     const bool tight = tight_grid && (rate == 2 || rate == 3) && bn != ai4k::MMV_ID_BN;
