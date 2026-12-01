@@ -2262,17 +2262,15 @@ struct llama_moe_cache::impl {
                 len.push_back((size_t) keep_n[ig]*bank->nb[2]);
             }
         }
-        if (kvtail.armed()) {
-            const size_t n = ++kvtail_n_ploan_keep;
-            if ((n & (n - 1)) == 0) {
-                LLAMA_LOG_WARN("%s: [KVTAIL] PLOAN-KEEP: partial loan of an armed tail keeps live slots only, %d slots (%zu times)\n",
-                        __func__, n_kept, n);
-            }
-        }
         const size_t before = el_mapped(one->buf.get());
         if (n_kept == 0 || !el_set(one->buf.get(), off.data(), len.data(), (int) off.size())) {
             keep_n.clear();
             return suspend();
+        }
+        if (kvtail.armed()) {
+            const size_t n = ++kvtail_n_ploan_keep;
+            LLAMA_LOG_WARN("%s: [KVTAIL] PLOAN-KEEP: partial loan of an armed tail keeps live slots only, %d slots (%zu times)\n",
+                    __func__, n_kept, n);
         }
         // the banks keep their pointers and the kept slots their experts; readers see the cache suspended
         is_suspended = true;
@@ -2684,10 +2682,8 @@ struct llama_moe_cache::impl {
         if (kvtail_pre_live > 0 && live_bytes() > kvtail_pre_live) {
             // fork (ING-S1c item 1): HEADROOM's own gain: a take-again past the size the refill mapped (no refill)
             const size_t n = ++kvtail_n_past;
-            if ((n & (n - 1)) == 0) {
-                LLAMA_LOG_WARN("%s: [KVTAIL] HEADROOM-GROW: %.0f MiB live, past the refill's %.0f MiB with no refill (%zu times)\n", __func__,
-                        live_bytes()/1048576.0, kvtail_pre_live/1048576.0, n);
-            }
+            LLAMA_LOG_WARN("%s: [KVTAIL] HEADROOM-GROW: %.0f MiB live, past the refill's %.0f MiB with no refill (%zu times)\n", __func__,
+                    live_bytes()/1048576.0, kvtail_pre_live/1048576.0, n);
         }
         return el_mapped(one->buf.get()) - before;
     }
@@ -2896,16 +2892,16 @@ struct llama_moe_cache::impl {
                 std::vector<size_t> toff(1, off), tlen(1, len);
                 if (kvtail.armed()) {
                     kvtail.ranges(kvtail.live(), toff, tlen);
-                    const size_t n = ++kvtail_n_ploan_resume;
-                    if ((n & (n - 1)) == 0) {
-                        LLAMA_LOG_WARN("%s: [KVTAIL] PLOAN-RESUME: partial loan back on the live ranges only (%zu times)\n", __func__, n);
-                    }
                 }
                 if (!el_set(d.buf.get(), toff.data(), tlen.data(), (int) toff.size())) {
                     // a full loan from here: the kept pages go too and the retry allocates the banks whole
                     LLAMA_LOG_WARN("%s: [PLOAN] mapping the lent bank pages again failed: the kept banks are lent too (retried later)\n", __func__);
                     suspend();
                     return false;
+                }
+                if (kvtail.armed()) {
+                    const size_t n = ++kvtail_n_ploan_resume;
+                    LLAMA_LOG_WARN("%s: [KVTAIL] PLOAN-RESUME: partial loan back on the live ranges only (%zu times)\n", __func__, n);
                 }
             }
             first = keep_n;
@@ -2981,8 +2977,22 @@ struct llama_moe_cache::impl {
                 // banks (the VMM buffer did not allocate) every slot is live again
                 std::vector<size_t> off, len;
                 kvtail.ranges(kvtail.live(), off, len);
-                if (!d.elastic || !el_set(buf, off.data(), len.data(), (int) off.size())) {
+                if (!d.elastic) {
                     kvtail_disarm();
+                } else if (!el_set(buf, off.data(), len.data(), (int) off.size())) {
+                    // VMM buffer still has unmapped retired pages: never disarm and revive slots on it
+                    LLAMA_LOG_WARN("%s: [KVTAIL] mapping the live bank ranges failed at resume: tail disarmed\n", __func__);
+                    kvtail_disarm();
+                    for (device & o : devices) {
+                        if (o.buf && o.ctx) {
+                            o.buf.reset();
+                            for (ggml_tensor * t = ggml_get_first_tensor(o.ctx.get()); t; t = ggml_get_next_tensor(o.ctx.get(), t)) {
+                                t->data   = nullptr;
+                                t->buffer = nullptr;
+                            }
+                        }
+                    }
+                    return false;
                 }
             }
             if (was_pre) {
