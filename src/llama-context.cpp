@@ -245,6 +245,16 @@ static bool llama_memcp_noreserve_enabled() {
     return on;
 }
 
+// fork [AUDIT3 d174] LLAMA_MEMUPD_LADDER_RESERVE=1 (default off): after a memory update that computed (K-shift,
+// cross-stream seq_cp) the ladder re-reserves its boot rows, not the ub ceiling over the whole cache
+static bool llama_memupd_ladder_reserve_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_MEMUPD_LADDER_RESERVE");
+        return e && e[0] == '1';
+    }();
+    return on;
+}
+
 // fork UBDEFAULT: rows of the boot reserve (and so of the memory fit) while the dynamic ub ladder is on.
 static uint32_t llama_ub_fit_rows_cfg() {
     static const uint32_t rows = [] {
@@ -4710,8 +4720,11 @@ bool llama_context::memory_update(bool optimize, bool * success) {
         // fork UBDEFAULT: with the ladder the scheduler holds a reserve of sched_reserve_tokens rows (maybe sized over
         // used cells, maybe in the KV-tail loan); re-reserve that, not the ceiling over the whole cache.
         // Only with LLAMA_UB_KV_BOUND=1; otherwise the reserve is the ub over the whole cache, as before.
-        const bool ladder_rows = llama_ub_bound_enabled() && dynamic_ubatch && sched_reserve_tokens > 0;
-        llama_kv_reserve_bound bound(ladder_rows && ub_bound_cells ? ub_bound_cache : nullptr, ub_bound_cells);
+        // [AUDIT3 d174] LLAMA_MEMUPD_LADDER_RESERVE=1: the ladder's rows without LLAMA_UB_KV_BOUND too (as at boot);
+        // the used-cells bound stays behind LLAMA_UB_KV_BOUND
+        const bool ladder_on   = dynamic_ubatch && sched_reserve_tokens > 0;
+        const bool ladder_rows = ladder_on && (llama_ub_bound_enabled() || llama_memupd_ladder_reserve_enabled());
+        llama_kv_reserve_bound bound(ladder_on && llama_ub_bound_enabled() && ub_bound_cells ? ub_bound_cache : nullptr, ub_bound_cells);
         const auto mctx = memory->init_full();
         if (!mctx) {
             throw std::runtime_error("failed to initialize memory context");
@@ -4719,6 +4732,10 @@ bool llama_context::memory_update(bool optimize, bool * success) {
 
         const uint32_t n_seqs   = cparams.n_seq_max;
         const uint32_t n_tokens = std::min(cparams.n_ctx, ladder_rows ? sched_reserve_tokens : cparams.n_ubatch);
+        if (ladder_rows && !llama_ub_bound_enabled()) {
+            LLAMA_LOG_INFO("%s: [MEMUPD] ENGAGED: memory update re-reserve at %u rows (ub ceiling %u)\n", __func__,
+                    n_tokens, cparams.n_ubatch);
+        }
 
         const bool reserve_kv_only = (mtp_reserve_tight || mtp_prefill_async) && !cparams.embeddings &&
                 (!cparams.embeddings_nextn || cparams.embeddings_nextn_masked);
@@ -8618,7 +8635,11 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
                         } else {
                             // at or below the reserve: its pool is in use and counted in free; a smaller ceiling
                             // gets back its share of the compute buffer
-                            fits = fits && double(size_t(64) << 20) < double(free) + bytes * (allocated - r) / allocated;
+                            // [AUDIT3 d194] a rung at or below the reserve that does not fit does not fit bare either:
+                            // without this, fits_bare stayed true and the hold below took prev_rows unchecked
+                            const bool ok = double(size_t(64) << 20) < double(free) + bytes * (allocated - r) / allocated;
+                            fits = fits && ok;
+                            fits_bare = fits_bare && ok;
                         }
                     }
                     if (fits) { pick = r; break; }

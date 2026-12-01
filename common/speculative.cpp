@@ -2582,6 +2582,19 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 wp.temp   = temp;
                 wp.p_min  = params.p_min;
                 wp.sample = sample;
+                // [AUDIT3 F1] LLAMA_DSPINE_NUCLEUS=1 (default off): cut q with the request's top_k / top_p / min_p
+                static const bool nucleus = [] { const char * e = getenv("LLAMA_DSPINE_NUCLEUS"); return e && e[0] == '1'; }();
+                if (sample && nucleus && dp.sampling) {
+                    wp.f_top_k = dp.sampling->top_k;
+                    wp.f_top_p = dp.sampling->top_p;
+                    wp.f_min_p = dp.sampling->min_p;
+                    static bool logged = false;
+                    if (!logged) {
+                        logged = true;
+                        LOG_INF("%s: DSpine nucleus q ENGAGED (LLAMA_DSPINE_NUCLEUS=1): top_k %d top_p %.2f min_p %.2f\n",
+                                __func__, wp.f_top_k, (double) wp.f_top_p, (double) wp.f_min_p);
+                    }
+                }
 
                 int32_t n_pos = (is_dflash2 ? n_block_tokens : params.n_max + 1) - 1;
                 if (aw_on) {
