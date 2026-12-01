@@ -231,7 +231,7 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
     //       https://github.com/ggml-org/llama.cpp/issues/17037
     // fork (UBLOAN): with an SJ-KVaRN base and a plain window cache (Inkling), the window cache is created for the
     // decode-size rows; the context grows it for a prompt (SWA-GROW resize) and gives the cells back after
-    const uint32_t n_ub_swa = sj_kvarn.enabled() && sj_kvarn.ring_ubatch > 0 && !swa_full && n_seq_max == 1 &&
+    const uint32_t n_ub_swa = sj_kvarn.enabled() && llama_ubloan_kv_ok(sj_kvarn, unified ? 1 : n_seq_max) && !swa_full &&
             (model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP) ? std::min(n_ubatch, sj_kvarn.ring_ubatch) : n_ubatch;
     uint32_t size_swa = GGML_PAD(std::min(size_base, hparams.n_swa*(unified ? n_seq_max : 1) + n_ub_swa), 256);
     uint32_t size_swa_mid = has_swa_mid

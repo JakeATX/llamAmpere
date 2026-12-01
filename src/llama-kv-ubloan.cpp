@@ -11,7 +11,22 @@
 #include "llama-impl.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
+
+// one predicate for the base cache (ring + grid) and the iswa (window size): both shrink, or neither
+bool llama_ubloan_kv_ok(const llama_sj_kvarn_config & c, uint32_t n_stream) {
+    if (c.ring_ubatch == 0 || c.ring_ubatch >= c.n_ubatch || n_stream != 1) {
+        return false;
+    }
+    const char * grid = getenv("LLAMA_SJKVARN_SEAL_GRID");
+    const char * noseal = getenv("LLAMA_SJKVARN_NOSEAL");
+    if ((grid && atoi(grid) == 1) || (noseal && *noseal)) {
+        return false; // the full grid mode cuts ubatches at -ub lines; NOSEAL layers keep whole-context rings
+    }
+    // a restore replay over the decode-size grid seals as a cold -ub prefill only while tail_max <= tail + grid rows
+    return std::max(c.tail, c.tail_max) <= c.tail + c.ring_ubatch;
+}
 
 uint32_t llama_kv_cache::ubloan_geom_cap(uint32_t rows) const {
     return GGML_PAD(std::max(sj_kvarn.tail, sj_kvarn.tail_max) + sj_kvarn.group + 2*rows +
@@ -286,37 +301,53 @@ void llama_context::ubloan_init() {
     llama_kv_cache_iswa * iswa = llama_ubloan_iswa(memory.get());
     llama_kv_cache * base = iswa ? iswa->get_base() : nullptr;
     if (!base || !base->ubloan_on()) {
+        uint32_t rows = 0;
+        if (base && base->is_sj_kvarn() && llama_ubloan_wanted(cparams.n_ubatch, cparams.n_seq_max, rows)) {
+            LLAMA_LOG_WARN("%s: [UBLOAN] LLAMA_UBLOAN=1 but the KV config keeps -ub rows (seal grid 1, NOSEAL, several "
+                    "streams, or tail_max above tail + %u): off\n", __func__, rows);
+        }
         return; // LLAMA_UBLOAN unset, or the cache was not created for it
     }
     const uint32_t dec = base->ubloan_rows_dec();
     const uint32_t top = base->ubloan_rows_top();
     ubloan_ctx_cells = base->get_size();
     llama_kv_cache * swa = iswa->get_swa();
+    // the window first, whatever happens to the ring: a window left at the decode size must still grow with it
     const char * off = nullptr;
-    if (!ink_loan) {
-        off = "the cache loan (CACHELOAN) is off";
-    } else if (const char * why = base->ubloan_why_not()) {
-        off = why;
-    } else if (swa && !swa->is_sj_kvarn() && swa->get_size() != ubloan_swa_cells(top)) {
+    bool win_stuck = false; // a decode-size window that cannot resize: every ubatch stays at the decode rows
+    if (swa && !swa->is_sj_kvarn() && swa->get_size() != ubloan_swa_cells(top)) {
         if (swa->get_size() != ubloan_swa_cells(dec)) {
             off = "the window cache is not at the decode size";
+            win_stuck = swa->get_size() < ubloan_swa_cells(top);
         } else if (const char * why_swa = swa->swa_resize_why_not()) {
             off = why_swa;
+            win_stuck = true;
         } else {
             ubloan_swa = swa;
         }
+    }
+    if (!off && !ink_loan) {
+        off = "the cache loan (CACHELOAN) is off";
+    } else if (!off) {
+        off = base->ubloan_why_not();
     }
     ubloan_sj    = base;
     ubloan_dec   = ubloan_cur = dec;
     ubloan_top   = top;
     if (off) {
+        ubloan_off = true;
+        if (win_stuck) {
+            // the ring stays at the decode rows too; the decode() guard keeps every ubatch there
+            ubloan_top = dec;
+            LLAMA_LOG_WARN("%s: [UBLOAN] LLAMA_UBLOAN=1 but %s; ubatches are capped at %u rows\n", __func__, off, dec);
+            return;
+        }
         // the cache was created at the decode size: without the loan it grows now and stays at -ub
         LLAMA_LOG_WARN("%s: [UBLOAN] LLAMA_UBLOAN=1 but %s; the KV goes to -ub %u rows for good\n", __func__, off, top);
-        if (!ubloan_set(top, "off") ) {
+        if (!ubloan_set(top, "off")) {
             ubloan_top = ubloan_cur; // prompt ubatches stay at the size the KV holds
             LLAMA_LOG_WARN("%s: [UBLOAN] the KV stays at %u rows: prompt ubatches are capped there\n", __func__, ubloan_cur);
         }
-        ubloan_off = true;
         return;
     }
     const double ring_mib = (base->ubloan_bytes(top) - base->ubloan_bytes(dec))/1048576.0;

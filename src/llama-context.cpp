@@ -10126,6 +10126,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (split_ovl.win_ok) {
         turn_ubatch = std::min(turn_ubatch, split_ovl.window);
     }
+    // fork (UBLOAN): outside a streamed prompt a KV grown by this guard goes back once the calls fit the decode size
+    if (ubloan_sj && !ubloan_off && ubloan_cur > ubloan_dec && !(ink_stream && ink_stream->armed()) &&
+            std::min<uint32_t>(turn_ubatch, n_tokens_all) <= ubloan_dec) {
+        ubloan_release("decode");
+    }
     // fork (UBLOAN): the KV must hold this call's ubatches; when it cannot grow, the ubatches stay at its size
     if (ubloan_sj && !ubloan_fit(std::min<uint32_t>(turn_ubatch, n_tokens_all), "ubatch")) {
         if (b1_ffn_scratch_active || b1_layer_scratch_active) {

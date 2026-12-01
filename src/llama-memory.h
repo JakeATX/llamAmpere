@@ -71,6 +71,10 @@ struct llama_sj_kvarn_config {
     bool enabled() const { return bits_k > 0 && bits_v > 0; }
 };
 
+// fork (UBLOAN, llama-kv-ubloan.cpp): the base cache and the iswa window shrink to ring_ubatch rows together
+bool llama_ubloan_kv_ok(const llama_sj_kvarn_config & c, uint32_t n_stream);
+
+
 struct llama_memory_params {
     // kv cache
     ggml_type type_k;

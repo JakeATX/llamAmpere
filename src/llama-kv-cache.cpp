@@ -325,8 +325,7 @@ llama_kv_cache::llama_kv_cache(
             const int mode = e ? atoi(e) : 2;
             // fork (UBLOAN): a cache created at ring_ubatch rows (the decode size) keeps the restore grid there too: a
             // cut on that grid stays within the reach of the decode-size ring and window (as with -ub ring_ubatch)
-            if (sj_kvarn.ring_ubatch > 0 && sj_kvarn.ring_ubatch < sj_kvarn.n_ubatch && mode != 1 && n_stream == 1 &&
-                    !getenv("LLAMA_SJKVARN_NOSEAL")) {
+            if (llama_ubloan_kv_ok(sj_kvarn, n_stream)) {
                 ubloan_dec = ubloan_cur = sj_kvarn.ring_ubatch;
                 ubloan_top = sj_kvarn.n_ubatch;
             }
