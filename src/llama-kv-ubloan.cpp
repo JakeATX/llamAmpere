@@ -415,3 +415,22 @@ bool llama_context::ubloan_full(const char * why) {
     }
     return ubloan_set(ubloan_top, why);
 }
+
+size_t llama_context::ubloan_grow_bytes(uint32_t rows) const {
+    if (!ubloan_sj || ubloan_off || rows <= ubloan_cur) {
+        return 0;
+    }
+    rows = std::min(ubloan_top, (uint32_t) GGML_PAD(rows, 256));
+    size_t b = ubloan_sj->ubloan_bytes(rows) - ubloan_sj->ubloan_bytes(ubloan_cur);
+    if (ubloan_swa) {
+        b += size_t(ubloan_swa_cells(rows) - ubloan_swa->get_size())*ubloan_swa->swa_cell_bytes();
+    }
+    return b;
+}
+
+uint32_t llama_context::ubloan_outputs_max() const {
+    // only for streamed prompts of a plain text context: an embeddings or MTP context reads every row
+    const bool tight = ubloan_sj && !ubloan_off && !ubloan_out_full && ink_stream && ink_stream->armed() &&
+            !cparams.embeddings && !cparams.embeddings_nextn;
+    return tight ? std::min(cparams.n_outputs_max, std::max(1u, cparams.n_seq_max)) : cparams.n_outputs_max;
+}

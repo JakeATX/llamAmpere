@@ -3981,7 +3981,7 @@ void llama_context::sched_reserve(bool suspend_prompt_cache) {
             throw std::runtime_error("failed to match phase arena to its CUDA scheduler backend");
         }
 
-        const uint32_t      n_outputs_pp = std::min(n_tokens, cparams.n_outputs_max);
+        const uint32_t      n_outputs_pp = std::min(n_tokens, ubloan_outputs_max());
         std::vector<size_t> sizes_pp(backend_ptrs.size(), 0);
         std::vector<size_t> sizes_tg(backend_ptrs.size(), 0);
 
@@ -4094,7 +4094,7 @@ void llama_context::sched_reserve(bool suspend_prompt_cache) {
 
     const bool reserve_mtp_tight = (mtp_prefill_async || mtp_reserve_tight) && !cparams.embeddings &&
         (!cparams.embeddings_nextn || cparams.embeddings_nextn_masked);
-    const uint32_t n_outputs_pp = reserve_mtp_tight ? 0 : std::min(n_tokens, cparams.n_outputs_max);
+    const uint32_t n_outputs_pp = reserve_mtp_tight ? 0 : std::min(n_tokens, ubloan_outputs_max());
 
     if (preserve_cache) {
         std::vector<size_t> required(backend_ptrs.size());
@@ -7963,9 +7963,6 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
         const bool stream_call = alone && n_tokens > stream_min && phase != LLAMA_DECODE_PHASE_GENERATION;
         if (stream_call && !ink_stream->armed() && ink_stream->ok() && ink_stream_fails < 2) {
             ink_stream_take(n_tokens, seq);
-            if (ink_stream->armed()) {
-                ubloan_fit(std::min(n_tokens, cparams.n_ubatch), "prompt"); // fork (UBLOAN): in the lent cache's VRAM
-            }
         } else if (ink_stream->armed() && !stream_call && (n_tokens <= 32 || phase == LLAMA_DECODE_PHASE_GENERATION)) {
             ink_refill = ink_stream_release(n_tokens == 0 ? "scratch return" : "writing call");
         }
@@ -8560,7 +8557,9 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
                         if (r > prev_rows) { step_bytes = sb; } // ends as the step just above the current ceiling
                         if (r > allocated) {
                             const double spare = rung_hi && rung_hold && r > prev_rows && !first_pick ? sb : 0.0;
-                            log_free = double(free); log_need = bytes * (r - allocated) / allocated + per_row * r + margin;
+                            // fork (UBLOAN): a ceiling above the rows the KV holds also pays for its growth
+                            log_free = double(free); log_need = bytes * (r - allocated) / allocated + per_row * r + margin +
+                                    double(ubloan_grow_bytes(r));
                             fits = fits && log_need + spare < double(free);
                             fits_bare = fits_bare && log_need < double(free);
                         } else {
@@ -9577,7 +9576,7 @@ uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_to
     size_t ploan_kept = llama_ink_ploan_on() && moe_cache && moe_cache->partial() ? moe_cache->kept_bytes() : 0;
     for (;;) {
         std::fill(sizes.begin(), sizes.end(), 0);
-        const uint32_t outputs = tight ? 0 : std::min(rows, cparams.n_outputs_max);
+        const uint32_t outputs = tight ? 0 : std::min(rows, ubloan_outputs_max());
         auto * gf = graph_reserve(rows, cparams.n_seq_max, outputs, mctx.get(), true, sizes.data());
         bool fits = gf != nullptr;
         bool fits_owned = fits;
@@ -10087,6 +10086,15 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     }
     if (elastic_kv && !elastic_kv_prepare(batch_inp)) {
         return -2;
+    }
+    // fork (UBLOAN): streamed-prompt reserves carry n_seq_max output rows, not one per row (the logits of a
+    // 2048-row reserve are 1.5 GiB); a call with more outputs gets the full reserve back for its duration
+    if (ubloan_sj && !ubloan_off) {
+        const bool full = n_outputs_all > std::max(1u, cparams.n_seq_max);
+        if (full != ubloan_out_full) {
+            ubloan_out_full = full;
+            sched_need_reserve = sched_need_reserve || (ink_stream && ink_stream->armed()); // else the take reserves
+        }
     }
     if (!prompt_buffers_resize(n_tokens_all, &batch_inp, tagged)) {
         return -2;
