@@ -1986,9 +1986,9 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         while (!states.empty() && size() + state_size_new > limit_size) {
             int64_t pick_idx   = -1;
             double  pick_score = 0.0;
-            auto it = pick_evict(&pick_idx, &pick_score);
+            auto it = pick_evict(&pick_idx, &pick_score, evict_protect_back_room);
             SRV_WRN(" - making room for prompt cache entry, removing %s (size = %.3f MiB)\n",
-                    evict_label(), it->size() / (1024.0 * 1024.0));
+                    evict_label(pick_idx), it->size() / (1024.0 * 1024.0));
 
             evict_entry(it, pick_idx, pick_score);
         }
@@ -2550,7 +2550,7 @@ void server_prompt_cache::update() {
             int64_t pick_idx   = -1;
             double  pick_score = 0.0;
             auto it = pick_evict(&pick_idx, &pick_score);
-            SRV_WRN(" - cache size limit reached, removing %s (size = %.3f MiB)\n", evict_label(), it->size() / (1024.0 * 1024.0));
+            SRV_WRN(" - cache size limit reached, removing %s (size = %.3f MiB)\n", evict_label(pick_idx), it->size() / (1024.0 * 1024.0));
 
             evict_entry(it, pick_idx, pick_score);
         }
@@ -2568,7 +2568,7 @@ void server_prompt_cache::update() {
             double  pick_score = 0.0;
             auto it = pick_evict(&pick_idx, &pick_score);
             SRV_WRN(" - cache token limit (%zu, est: %zu) reached, removing %s (size = %.3f MiB)\n",
-                    limit_tokens, limit_tokens_cur, evict_label(), it->size() / (1024.0 * 1024.0));
+                    limit_tokens, limit_tokens_cur, evict_label(pick_idx), it->size() / (1024.0 * 1024.0));
 
             evict_entry(it, pick_idx, pick_score);
         }
@@ -2637,7 +2637,7 @@ bool server_prompt_cache::disk_open(const std::string & dir, const std::string &
     return true;
 }
 
-std::list<server_prompt_cache_state>::iterator server_prompt_cache::pick_evict(int64_t * pick_idx, double * pick_score) {
+std::list<server_prompt_cache_state>::iterator server_prompt_cache::pick_evict(int64_t * pick_idx, double * pick_score, bool protect_back) {
     auto it = states.begin();
     if (pick_idx) {
         *pick_idx = -1;
@@ -2648,7 +2648,9 @@ std::list<server_prompt_cache_state>::iterator server_prompt_cache::pick_evict(i
 
     if (evict_value && states.size() > 1) {
         // --cache-evict value: least prompt tokens saved per resident byte first; the newest entry in the list
-        // goes last (while a save makes room that is the previous save, the new entry is not in the list yet)
+        // goes last (while a save makes room that is the previous save, the new entry is not in the list yet).
+        // protect_back = false (W-REC-4 F3, LLAMA_SERVER_CACHE_EVICT_PROTECT_BACK=0 in alloc() / reserve_ram()):
+        // the newest entry competes on value like the others
         // the RAM entry the pending load would pick (load()'s RAM rule without the --slot-ctx cap: protecting one more
         // entry than load() takes is harmless)
         auto it_pending = states.end();
@@ -2674,7 +2676,7 @@ std::list<server_prompt_cache_state>::iterator server_prompt_cache::pick_evict(i
             pc_evict::evict_item item;
             item.recompute = (double) cur->prompt.n_tokens();
             item.bytes     = cur->size();
-            item.in_use    = std::next(cur) == states.end() || cur == it_pending;
+            item.in_use    = (protect_back && std::next(cur) == states.end()) || cur == it_pending;
             item.age       = age--;
             items.push_back(item);
         }
@@ -2682,7 +2684,7 @@ std::list<server_prompt_cache_state>::iterator server_prompt_cache::pick_evict(i
         if (it_pending != states.end()) {
             // ENGAGED only when the protection changed the pick: without it, value eviction would take the pending entry
             const int64_t i_pending = (int64_t) std::distance(states.begin(), it_pending);
-            const bool    newest    = (size_t) i_pending + 1 == states.size();
+            const bool    newest    = protect_back && (size_t) i_pending + 1 == states.size();
             auto unprotected = items;
             unprotected[i_pending].in_use = newest;
             if (pc_evict::evict_pick(unprotected) == i_pending && pick != i_pending) {
@@ -2692,7 +2694,9 @@ std::list<server_prompt_cache_state>::iterator server_prompt_cache::pick_evict(i
         }
         if (pick >= 0 && (size_t) pick < items.size()) {
             std::advance(it, pick);
-            if (pick_idx) {
+            // W-REC-4 F3: a value choice (pick_idx set, ENGAGED logged, counted) only when >= 2 unprotected entries
+            // competed; a forced pick (one unprotected entry, or a protected one as the last resort) is not
+            if (pick_idx && pc_evict::n_unprotected(items) >= 2) {
                 *pick_idx = pick;
             }
             if (pick_score) {
@@ -2726,7 +2730,7 @@ void server_prompt_cache::evict_front() {
 
     int64_t pick_idx   = -1;
     double  pick_score = 0.0;
-    auto it = pick_evict(&pick_idx, &pick_score);
+    auto it = pick_evict(&pick_idx, &pick_score, evict_protect_back_room); // reserve_ram(): making room, as alloc()
     evict_entry(it, pick_idx, pick_score);
 }
 

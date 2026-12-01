@@ -25,6 +25,8 @@ struct server_warm_stagger {
     int32_t  piece  = 0; // P, 0 = one ubatch
     uint64_t n_writer_rounds = 0;
     uint64_t n_pieces        = 0;  // pieces batched together with writer rows
+    uint64_t n_pieces_isolated = 0; // W-REC-4 F1: staggered pieces alone in their batch because the writers sat out
+                                    // for the warm slot's checkpoint-restored prompt (hybrid / recurrent models)
     int      engaged_task    = -1; // id of the last warm task whose first overlapped piece was logged
 
     enum launch_action { LAUNCH, WAIT, DROP };
@@ -47,12 +49,21 @@ struct server_warm_stagger {
         return n_drop;
     }
 
-    // count a piece; true = print the proof line (once per warm task, only when writer rows share its batch)
-    bool piece_engaged(int id_task, int n_writer_rows) {
-        if (!on() || n_writer_rows <= 0) {
+    // count a piece; true = print the proof line (once per warm task). Proof is a piece that shares its batch with
+    // writer rows, or (W-REC-4 F1) an isolated staggered piece: writers were active but sat out this round because the
+    // warm slot reads a checkpoint-restored prompt, which runs alone in its batch; that round is still one of the
+    // 1-in-K rounds the stagger gave the warm task. A piece alone in its batch for any other reason is no proof.
+    bool piece_engaged(int id_task, int n_writer_rows, bool isolated_stagger = false) {
+        if (!on()) {
             return false;
         }
-        n_pieces++;
+        if (n_writer_rows > 0) {
+            n_pieces++;
+        } else if (isolated_stagger) {
+            n_pieces_isolated++;
+        } else {
+            return false;
+        }
         if (engaged_task == id_task) {
             return false;
         }

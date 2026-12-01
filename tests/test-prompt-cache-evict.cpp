@@ -35,6 +35,12 @@ int main() {
     // a protected entry is skipped while another one is left
     require(evict_pick({item(1, 100, 2, true), item(1000, 100, 1)}) == 1, "protected entry is skipped");
     require(evict_pick({item(5, 100, 2, true), item(1, 100, 1, true)}) == 1, "all protected: lowest score");
+    // W-REC-4 F3: a value choice needs >= 2 unprotected entries (2-entry cache with the newest protected = forced pick)
+    require(n_unprotected({item(1, 100, 2), item(1000, 100, 1, true)}) == 1, "2 entries, newest protected: forced");
+    require(n_unprotected({item(1, 100, 3), item(5, 100, 2), item(1000, 100, 1, true)}) == 2, "3 entries: a real choice");
+    require(n_unprotected({item(1, 100, 2), item(1000, 100, 1)}) == 2, "newest unprotected (protect_back off): a real choice");
+    require(evict_pick({item(1000, 100, 2), item(1, 100, 1)}) == 1, "protect_back off: the newest can be the value pick");
+    require(n_unprotected({}) == 0, "empty");
     // an entry without bytes is never worth evicting before one that holds memory
     require(evict_pick({item(0, 0, 9), item(1e9, 1, 1)}) == 1, "zero bytes scores highest");
     // negative work counts as zero
