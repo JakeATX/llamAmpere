@@ -154,7 +154,7 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
         // arg.cpp when on, off with a warning if the file is missing.
         // Evidence: lanes/INKSMALL.md + INKSMALL2.md (S34d, RTX 3090 capped at 7,168/9,216/11,264 MiB).
         common_card_preset ink8 {
-            "8ink", "2026-11-23.4", "best known/recheck before ship", "", {
+            "8ink", "2026-12-01.1", "best known/recheck before ship", "", {
                 {"--ctx-size", "212992"}, {"--parallel", "1"}, {"--batch-size", "4096"},
                 {"--ubatch-size", "1024"}, {"--gpu-layers", "99"}, {"--flash-attn", "on"},
                 {"--cpu-moe", "1"}, {"--op-offload", "0"},
@@ -205,7 +205,7 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
         // 2,249 tok/s, so resident core layers stay off. Kill switch: LLAMA_INK_B1=0 -b 4096.
         set_opt(ink12, "--batch-size", "16384");
         ink12.env.push_back({"LLAMA_INK_B1", "1"});
-        ink12.version = "2026-11-25.1";
+        ink12.version = "2026-12-01.1"; // ARENAFLIP defaults (ink8 table)
         // fork (INKSTACK): Inkling 2 Mini on a 24 GB card, one slot, the whole model on the GPU, DSpark drafter on.
         // -b 2048 -ub 1024 (ladder on): at -c 262144 the NQ file runs out of VRAM at ub 2048 (rc8b boot check, RELREADY),
         // and --parallel 1 keeps the server from picking 4 slots + a unified KV (500 on the first 262K request).
