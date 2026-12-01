@@ -166,6 +166,11 @@ struct common_lattice_walk_params {
     float   temp   = 1.0f;  // softmax temperature of the candidate scores (the request's when sampling)
     float   p_min  = 0.0f;  // stop before a position whose top candidate has a lower probability
     bool    sample = false; // sample each position and record q, else take the argmax
+    // [AUDIT3 F1] LLAMA_DSPINE_NUCLEUS=1: the request's top_k / top_p / min_p cut the sampled q (renormalised) as the
+    // reference serial sampler does; q stays the true proposal, so p/q stays exact. Defaults = no cut.
+    int32_t f_top_k = 0;
+    float   f_top_p = 1.0f;
+    float   f_min_p = 0.0f;
 
     // planner (nullptr = off: the walk is the plain DFlash2 walk)
     const common_lattice_cost  * cost  = nullptr;
@@ -245,6 +250,26 @@ static inline void common_lattice_walk(const float * lattice, size_t stride, int
             }
             for (int32_t k = 0; k < top_k; ++k) {
                 probs[k] /= sum;
+            }
+        }
+        if (wp.sample && (wp.f_top_k > 0 || wp.f_top_p < 1.0f || wp.f_min_p > 0.0f)) {
+            // rank by probability (ties: lower slot first); keep rank < top_k, mass before <= top_p, p >= min_p * p_max
+            sorted_idx.resize(top_k);
+            for (int32_t k = 0; k < top_k; ++k) {
+                sorted_idx[k] = k;
+            }
+            std::stable_sort(sorted_idx.begin(), sorted_idx.end(), [&probs](int32_t x, int32_t y) { return probs[x] > probs[y]; });
+            const float p_max = probs[sorted_idx[0]];
+            float before = 0.0f, kept = 0.0f;
+            for (int32_t r = 0; r < top_k; ++r) {
+                const int32_t k = sorted_idx[r];
+                const bool keep = r == 0 || ((wp.f_top_k <= 0 || r < wp.f_top_k) && before <= wp.f_top_p && probs[k] >= wp.f_min_p * p_max);
+                before += probs[k];
+                probs[k] = keep ? probs[k] : 0.0f;
+                kept += probs[k];
+            }
+            for (int32_t k = 0; k < top_k; ++k) {
+                probs[k] /= kept;
             }
         }
         if (wp.sample) {
