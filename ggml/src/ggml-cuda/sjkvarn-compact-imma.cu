@@ -704,8 +704,13 @@ bool ggml_cuda_fattn_sj_kvarn_compact_imma_try(ggml_backend_cuda_context & ctx, 
     if (ggml_get_op_params_i32(dst, 5) != ((4 << 8) | 4) || ggml_get_op_params_i32(dst, 7) != GGML_TYPE_F32) {
         return false;
     }
+    // src[9]: only the F32 LSE output is accepted (the INKKV far node of every Inkling 100K decode/verify); launch_fattn
+    // keeps >= 2 KV splits for it and its parallel-block combine writes the LSE from this kernel's dst_meta (the same
+    // combine as the multi-split case). kv_rows / LSA V means in src[9] still decline.
+    const ggml_tensor * lse = ggml_flash_attn_ext_get_lse(dst);
+    const bool src9_ok = dst->src[9] == nullptr || (lse != nullptr && lse->type == GGML_TYPE_F32);
     if (ggml_get_op_params_i32(dst, 4) > 0 || ggml_flash_attn_ext_get_lsa_block(dst) > 0 ||
-            dst->src[4] != nullptr || dst->src[7] != nullptr || dst->src[8] != nullptr || dst->src[9] != nullptr ||
+            dst->src[4] != nullptr || dst->src[7] != nullptr || dst->src[8] != nullptr || !src9_ok ||
             ggml_cuda_fattn_sj_live_records != nullptr) {
         return false;
     }
@@ -778,8 +783,8 @@ bool ggml_cuda_fattn_sj_kvarn_compact_imma_try(ggml_backend_cuda_context & ctx, 
     const bool evict = (mode == 2);
     static std::atomic_flag engaged = ATOMIC_FLAG_INIT;
     if (!engaged.test_and_set(std::memory_order_relaxed)) {
-        GGML_LOG_INFO("ENGAGED GGML_SJKVARN_COMPACT_IMMA: flash_attn_ext_sj_kvarn_compact_imma first launch T=%d W=%d n_kv=%d\n",
-            (int) n_q, W, (int) K->ne[1]);
+        GGML_LOG_INFO("ENGAGED GGML_SJKVARN_COMPACT_IMMA: flash_attn_ext_sj_kvarn_compact_imma first launch T=%d W=%d n_kv=%d lse=%d\n",
+            (int) n_q, W, (int) K->ne[1], lse != nullptr ? 1 : 0);
     }
     auto dispatch = [&](auto r_tag, auto e_tag) {
         constexpr bool R = decltype(r_tag)::value;

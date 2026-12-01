@@ -128,10 +128,13 @@ static void q8tc_launch(const q8a16_args & a, int T, int nb, cudaStream_t st) {
 int ggml_cuda_q8tc_prep(ggml_backend_cuda_context & ctx, q8a16_args & a, int T, int nb, const ggml_tensor * w, bool group) {
     const int base_mode = ggml_cuda_q8tc_mode();
     const int mode = q8tc_tensor_mode(base_mode, w, group);
-    if (mode != 2 && ggml_cuda_q8tc_ia()) {
+    // IA acts on mode-2 launches only. With GGML_CUDA_Q8TC_M1 (the Inkling table sets "g") the selected launches run
+    // mode 1 under a mode-2 base while the rest keep mode 2 + IA: warn "inactive" only when the base mode is not 2,
+    // and print the IA engage line at the first launch that really runs mode 2 with IA (below).
+    if (base_mode != 2 && ggml_cuda_q8tc_ia()) {
         static std::atomic<bool> warned_ia{false};
         if (!warned_ia.exchange(true, std::memory_order_relaxed)) {
-            GGML_LOG_WARN("[Q8TC] GGML_CUDA_Q8TC_IA=1 requires GGML_CUDA_Q8TC=2 (got %d); IA inactive\n", mode);
+            GGML_LOG_WARN("[Q8TC] GGML_CUDA_Q8TC_IA=1 requires GGML_CUDA_Q8TC=2 (got %d); IA inactive\n", base_mode);
         }
     }
     if (mode == 0 || T < ggml_cuda_q8tc_min_t() || T > 8 || nb < 8 || nb % 8 != 0 || a.ids != nullptr || a.n < 1 ||
@@ -162,6 +165,13 @@ int ggml_cuda_q8tc_prep(ggml_backend_cuda_context & ctx, q8a16_args & a, int T, 
     if (!logged.exchange(true, std::memory_order_relaxed)) {
         GGML_LOG_INFO("[Q8TC] engaged (mode=%d, ia=%d, min_t=%d, T=%d, nb=%d)\n",
                 mode, (mode == 2 && ggml_cuda_q8tc_ia()) ? 1 : 0, ggml_cuda_q8tc_min_t(), T, nb);
+    }
+    if (mode == 2 && ggml_cuda_q8tc_ia()) {
+        static std::atomic<bool> logged_ia{false};
+        if (!logged_ia.exchange(true, std::memory_order_relaxed)) {
+            GGML_LOG_INFO("[Q8TC] IA ENGAGED (first mode-2 IA launch: %s, group=%d, T=%d, n=%d)\n",
+                    w ? w->name : "?", (int) group, T, a.n);
+        }
     }
     return mode;
 }
