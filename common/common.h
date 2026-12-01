@@ -476,6 +476,8 @@ struct common_params_speculative_ngram_cache {
     uint64_t vocab_hash     = 0;
 };
 
+bool common_spec_tree_light(); // spec-tree-light.h: LLAMA_SPEC_TREE_LIGHT=1 and LLAMA_SPEC_TREE off
+
 struct common_params_speculative {
     std::vector<enum common_speculative_type> types = { COMMON_SPECULATIVE_TYPE_NONE };
 
@@ -568,6 +570,12 @@ struct common_params_speculative {
                 default:
                     break;
             }
+        }
+
+        // [ENGAGEPATH] TREELITE-b: the leaf is one more row rolled back in place (the server arms it only while
+        // draft + 1 <= n_rs_seq), so a full-width draft needs one snapshot past n-max
+        if (n > 0 && common_spec_tree_light()) {
+            n += 1;
         }
 
         if (copy_rs && copy_tail > 0 && n > 0) {
