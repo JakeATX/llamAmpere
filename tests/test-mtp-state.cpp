@@ -2567,6 +2567,11 @@ static void run_sj_draft_chain(llama_model * model, const cache_config & sj_conf
         llama_pos pos = prompt_end;
         got[i] = generate(*ctxs[i], 0, pos, 0, 8);
     }
+    // past sink + tail (128 + 128 here) the draft cache seals records, and the chain must read them
+    const int32_t sealed_end = llama_sj_kvarn_seq_sealed_end(chained.dft, 0);
+    if (prompt_end >= 400) {
+        require(sealed_end > 128, "the chained draft cache holds sealed records past the sink");
+    }
     for (int i = 0; i < 2; ++i) {
         bool any_nonzero = false;
         for (const auto & round : got[i].tokens) {
@@ -2585,7 +2590,7 @@ static void run_sj_draft_chain(llama_model * model, const cache_config & sj_conf
         fprintf(stderr, "\n");
     }
     require(got[0].tokens[0] == got[1].tokens[0], "the first chained SJ-KVaRN round equals the sequential round");
-    printf("PASS %s: chained drafting with an SJ-KVaRN draft cache to %d, first round equal to sequential drafting\n", config.name, (int) prompt_end);
+    printf("PASS %s: chained drafting with an SJ-KVaRN draft cache to %d (draft sealed end %d), first round equal to sequential drafting\n", config.name, (int) prompt_end, (int) sealed_end);
 }
 
 static void run_image_gap(llama_model * model, const cache_config & sj_config, llama_pos p_img) {
@@ -4184,7 +4189,7 @@ int main(int argc, char ** argv) {
                 { "SJ-KVaRN 3/2t", GGML_TYPE_F16, GGML_TYPE_F16, 3, 2, GGML_TYPE_I16 },
             };
             for (const auto & config : configs) {
-                for (llama_pos prompt_end : { 212, 100 }) {
+                for (llama_pos prompt_end : { 520, 212, 100 }) {
                     try {
                         run_sj_draft_chain(model, config, prompt_end);
                     } catch (const std::exception & error) {
@@ -4352,7 +4357,8 @@ int main(int argc, char ** argv) {
             }
             if (config.sj_k) {
                 try {
-                    run_sj_draft_chain(model, config, 212); // past the sink: sealed records
+                    run_sj_draft_chain(model, config, 520); // past sink + tail: sealed records
+                    run_sj_draft_chain(model, config, 212); // past the sink, inside sink + tail: no sealed records yet
                     run_sj_draft_chain(model, config, 100); // inside the sink
                 } catch (const std::exception & error) {
                     fprintf(stderr, "FAIL %s (SJ-KVaRN draft chain): %s\n", config.name, error.what());
