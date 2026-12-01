@@ -8391,6 +8391,7 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
         LLAMA_LOG_WARN("%s: [INKSMALLPROMPT] follow-ups of %u..%u rows keep the %u-row writing scratch (LLAMA_INK_SMALL_PROMPT_ROWS)\n",
                 __func__, decode_rows + 1, ink_small_rows, decode_rows);
     }
+    // MCDET: the drafter's short-prompt check ignores the main context's cache loan (a held loan must not change the split)
     const bool small_prompt = ink_small_prompt || (decode_rows && small_rows && alone &&
             sched_reserve_tokens <= decode_rows && n_tokens > decode_rows && n_tokens <= small_rows &&
             ((cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
@@ -8398,7 +8399,6 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
              (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && compute_peer && compute_peer->b1_cache_device_active &&
               !compute_peer->b1_cache_device_pending && compute_peer->sched_reserve_tokens <=
                     std::max(decode_rows, compute_peer->ink_loan_grown && !compute_peer->moe_cache_det ? compute_peer->ink_loan_rows : 0u))));
-    // (REDESIGN-R: under MCDET the drafter's short-prompt split ignores the main context's loan state, as a cold boot)
     static std::atomic<int> small_logged{-1};
     if (decode_rows && small_rows && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && llama_log_once(small_logged)) {
         LLAMA_LOG_INFO("%s: short prompts of %u..%u rows keep the %u-row writing scratch (LLAMA_SMALL_PROMPT_ROWS)\n",
@@ -9610,7 +9610,7 @@ uint32_t llama_context::ink_loan_cross(uint32_t ink_min) const {
         const char * e = getenv("LLAMA_INK_LOAN_MIN_ROWS");
         return e && e[0] ? strtol(e, nullptr, 10) : -1l;
     }();
-    // REDESIGN-R: under MCDET a warm context must stream exactly the prompts a cold one streams, so the opt-in
+    // MCDET: a warm context must stream exactly the prompts a cold one streams, so the opt-in
     // LLAMA_INK_LOAN_MIN_ROWS crossover does not apply there either
     if (fixed >= 0 && !moe_cache_det) {
         return (uint32_t) std::max<long>(ink_loan_rows, std::min<long>(fixed, ink_min));
