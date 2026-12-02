@@ -2251,7 +2251,16 @@ static void ggml_sched_xs_place(ggml_backend_sched_t sched) {
             if (backend_id == -1) {
                 backend_id = split->backend_id;
             }
-            if (split->backend_id != backend_id || x->item_of_split[i] != -1 || cpy->data || cpy->buffer) {
+            // fork: a looped model lists one expert weight in each visit's split (see split_graph); the ring places
+            // one copy per item, so a repeated copy turns the stream off for this graph (normal copies are used)
+            bool repeated = false;
+            for (const auto & prev_it : x->items) {
+                if (prev_it.cpy == cpy) {
+                    repeated = true;
+                    break;
+                }
+            }
+            if (repeated || split->backend_id != backend_id || x->item_of_split[i] != -1 || cpy->data || cpy->buffer) {
                 x->items.clear();
                 x->item_of_split.assign(sched->n_splits, -1);
                 return;
@@ -3057,6 +3066,26 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                             ggml_backend_sched_split_inputs_grow(split);
                         }
                         split->inputs[n_inputs] = src;
+                    } else if (sched->callback_copy && src->buffer != NULL &&
+                               src->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS && strstr(src->name, "_exps.weight")) {
+                        // fork: the copy callback uploads only the experts this split's ids select, so an expert weight
+                        // that an earlier split already copied (a looped model visits one physical layer several times)
+                        // must be copied again for this split; otherwise its experts are the earlier visit's set and the
+                        // rest of the copy holds stale bytes (10ink NaN at pos 3730, --cpu-moe --op-offload)
+                        bool listed = false;
+                        for (int k = 0; k < split->n_inputs; k++) {
+                            if (split->inputs[k] == src) {
+                                listed = true;
+                                break;
+                            }
+                        }
+                        if (!listed) {
+                            int n_inputs = split->n_inputs++;
+                            if (n_inputs >= split->inputs_capacity) {
+                                ggml_backend_sched_split_inputs_grow(split);
+                            }
+                            split->inputs[n_inputs] = src;
+                        }
                     }
                     // inputs of nodes that are not computed (e.g. the unselected branches of ggml_build_forward_select)
                     // stay in the split so that the allocation does not change, but they do not need to be copied
