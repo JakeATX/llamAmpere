@@ -2969,7 +2969,6 @@ struct llama_model_qwen4exp : public llama_model_base {
     uint32_t loop_start = 0, loop_end = 0, loop_T = 1, loop_max_passes = 0, loop_n_combo = 0, loop_coda_n = 0;
     int      loop_n_phys = 0;
     float    loop_cd_omega = 0.0f;
-    bool     loop_cd_ref_first = false;
     ggml_tensor * loop_ws_norm_s = nullptr, * loop_ws_norm_a = nullptr, * loop_ws_entry_a = nullptr,
                 * loop_ws_entry_b = nullptr, * loop_ws_gs = nullptr, * loop_ws_gm = nullptr;
     std::vector<loop_core> loop_cores;

@@ -189,7 +189,6 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
         ml.get_key(LLM_KV_LOOP_N_COMBO,          loop_n_combo);
         ml.get_key(LLM_KV_LOOP_CODA_LORA_LAYERS, loop_coda_n);
         ml.get_key(LLM_KV_LOOP_CD_OMEGA,         loop_cd_omega,     false);
-        ml.get_key(LLM_KV_LOOP_CD_REF_FIRST,     loop_cd_ref_first, false);
         if (const char * e = getenv("LLAMA_LOOP_PASSES"); e && *e) {
             loop_T = (uint32_t) atoi(e);
         }
@@ -212,9 +211,8 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
         if (n_slot > LLAMA_MAX_LAYERS) {
             throw std::runtime_error(format("qwen4exp loop: %u cache slots exceed the maximum of %d", n_slot, LLAMA_MAX_LAYERS));
         }
-        LLAMA_LOG_INFO("%s: [LOOPQFN] looped core [%u, %u) x %u passes, coda LoRA %u layers, LoopCD omega %.3f (%s), %u slots\n",
-                __func__, loop_start, loop_end, loop_T, loop_T > 1 ? loop_coda_n : 0, loop_T > 1 ? loop_cd_omega : 0.0f,
-                loop_cd_ref_first ? "ref first" : "ref prev", loop_T > 1 ? n_slot : hparams.n_layer_all);
+        LLAMA_LOG_INFO("%s: [LOOPQFN] looped core [%u, %u) x %u passes, coda LoRA %u layers, %u slots\n",
+                __func__, loop_start, loop_end, loop_T, loop_T > 1 ? loop_coda_n : 0, loop_T > 1 ? n_slot : hparams.n_layer_all);
         if (loop_T > 1) {
             // move the MTP block's per-layer values to its new slot n_layer(), then fill the pass slots from the core
             if (hparams.n_layer_nextn) {
@@ -1152,7 +1150,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
 
         if (cparams.moe_prefetch != 0 && b1_full && n_tokens > 0 && n_tokens <= 8 &&
                 cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT) {
-            cb(cur, "moe_prefetch_layer_start", loop ? qm.loop_phys(il) : il);
+            cb(cur, "moe_prefetch_layer_start", il);
         }
         ggml_build_forward_expand(gf, cur);
 
@@ -1207,11 +1205,11 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
             }();
             const int lead = cparams.moe_prefetch < 0 ? (prefetch_async ? 1 : 3) : cparams.moe_prefetch;
             for (int d = prefetch_async ? lead : 1; d <= lead && oi + d < order.size(); ++d) {
-                // fork (LOOPQFN): the layer d steps ahead in execution order, named by physical layers; the jump
-                // back to the core start predicts nothing (the cache reads targets after their source)
-                const int src = loop ? qm.loop_phys(il) : il;
-                const int tgt = loop ? qm.loop_phys(order[oi + d]) : order[oi + d];
-                if (tgt <= src) {
+                // fork (LOOPQFN): the layer d steps ahead in execution order. Slot ids throughout, as the MoE cache
+                // and the expert streamer plan each visit by its slot; a jump in slot ids (core -> pass slots -> coda) predicts nothing
+                const int src = il;
+                const int tgt = order[oi + d];
+                if (tgt - src != d) {
                     continue;
                 }
                 const auto & future = model.layers[tgt];
@@ -2785,9 +2783,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
             n_expert, n_expert_used,
             LLM_FFN_SILU, true,
             hparams.expert_weights_scale,
-            LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX,
-            // fork (LOOPQFN): a pass slot routes as its physical layer (expert streams, cache and prefetch key on it)
-            static_cast<const llama_model_qwen4exp &>(model).loop_phys(il),
+            LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
             loop_logits, model.layers[il].ffn_gate_up_exps,
             model.layers[il].ffn_up_exps_s,
             model.layers[il].ffn_gate_exps_s,
