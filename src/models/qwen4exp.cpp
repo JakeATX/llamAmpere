@@ -2,6 +2,7 @@
 #include "llama-impl.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
+#include "llama-moe-cache.h"
 #include "llama-mtp-chain-sample.h"
 #include "llama-ple-prefetch.h"
 #include "llama-ple-cache.h"
@@ -2774,18 +2775,41 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
         cb(loop_logits, "ffn_moe_logits", il);
     }
 
+    // fork (LOOPQFN): a pass slot whose batch the MoE cache does not serve gets its own host-expert leaves (same data,
+    // strides, buffer and name). The scheduler copies a host weight to the GPU once per graph and keeps that copy until
+    // its last use, so shared leaves would hold every core layer's experts on the GPU from pass 0 to pass 1 (+13.7 GB
+    // measured for 16 layers); own leaves are copied again and freed per visit. Registries keyed on the data pointer
+    // (hot bank, arena) still match.
+    const auto & qmf = static_cast<const llama_model_qwen4exp &>(model);
+    ggml_tensor * exps[4] = { model.layers[il].ffn_up_exps, model.layers[il].ffn_gate_exps, model.layers[il].ffn_down_exps,
+                              model.layers[il].ffn_gate_up_exps };
+    if (qmf.loop_phys(il) != il && !(moe_cache && moe_cache->get_slot_map(il, cur->ne[1], n_expert_used, false))) {
+        for (ggml_tensor *& w : exps) {
+            if (w == nullptr || w->buffer == nullptr || !ggml_backend_buffer_is_host(w->buffer)) {
+                continue;
+            }
+            ggml_tensor * a = ggml_new_tensor(ctx0, w->type, GGML_MAX_DIMS, w->ne);
+            memcpy(a->nb, w->nb, sizeof(a->nb));
+            a->data   = w->data;
+            a->buffer = w->buffer;
+            a->extra  = w->extra;
+            ggml_set_name(a, w->name);
+            w = a;
+        }
+    }
+
     ggml_tensor * moe_out =
         build_moe_ffn(cur,
             model.layers[il].ffn_gate_inp,
-            model.layers[il].ffn_up_exps,
-            model.layers[il].ffn_gate_exps,
-            model.layers[il].ffn_down_exps,
+            exps[0],
+            exps[1],
+            exps[2],
             nullptr,
             n_expert, n_expert_used,
             LLM_FFN_SILU, true,
             hparams.expert_weights_scale,
             LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
-            loop_logits, model.layers[il].ffn_gate_up_exps,
+            loop_logits, exps[3],
             model.layers[il].ffn_up_exps_s,
             model.layers[il].ffn_gate_exps_s,
             model.layers[il].ffn_down_exps_s);
