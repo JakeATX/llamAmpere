@@ -8,6 +8,7 @@
 #include "ai-act-outlier.cuh"
 #include "ai4.cuh"
 #include "ai4-kern.cuh"
+#include "path-log.cuh"
 #include "../ggml-ai65nl.h"
 #include "../ggml-backend-impl.h"
 
@@ -315,6 +316,7 @@ static void ai65nl_ref_gemm(
     if (M == 0 || T == 0) {
         return;
     }
+    ggml_cuda_path_log("ai65nl-ref", src0, T);   // KLM-TYPECOV (GGML_CUDA_PATH_LOG=1): reconstruct + cuBLAS Sgemm
     const int id = ggml_cuda_get_device();
     cudaStream_t stream = ctx.stream();
     const int64_t rows = ai65nl_ref_slab_rows(M, K);

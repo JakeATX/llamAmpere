@@ -5,6 +5,7 @@
 // This file is an independent ggml/CUDA reimplementation written with the exllamav3 source as reference;
 // no QTIP code was used.
 #include "exl3.cuh"
+#include "path-log.cuh"
 #include "convert.cuh"
 #include "unary.cuh"
 
@@ -410,6 +411,7 @@ void ggml_cuda_mul_mat_exl3(ggml_backend_cuda_context & ctx, const ggml_tensor *
         ggml_cuda_exl3_gemm(ctx, src0, src1, dst, T, suh, svh);
         return;
     }
+    ggml_cuda_path_log("exl3-cublas", src0, T);   // KLM-TYPECOV (GGML_CUDA_PATH_LOG=1): f16 reconstruct + cuBLAS GemmEx
 
     const int id = ggml_cuda_get_device();
     cudaStream_t stream = ctx.stream();

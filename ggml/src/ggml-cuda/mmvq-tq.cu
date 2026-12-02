@@ -6,6 +6,7 @@
  */
 
 #include "mmvq-tq.cuh"
+#include "path-log.cuh"
 #include "turbo-quant.cuh"
 #include "convert.cuh"
 #include "mmq.cuh"
@@ -1648,6 +1649,7 @@ void ggml_cuda_mul_mat_tq4_1s_cublas(ggml_backend_cuda_context & ctx,
                                       ggml_tensor * dst) {
     GGML_ASSERT(src0->type == GGML_TYPE_TQ4_1S);
     GGML_ASSERT(src1->type == GGML_TYPE_F32);
+    ggml_cuda_path_log("tq4_1s-cublas", src0, ggml_nrows(src1));   // KLM-TYPECOV (GGML_CUDA_PATH_LOG=1)
     GGML_ASSERT(dst->type  == GGML_TYPE_F32);
 
     const int64_t ne00 = src0->ne[0];  // K (hidden dim)

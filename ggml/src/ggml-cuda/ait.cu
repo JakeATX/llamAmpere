@@ -33,6 +33,7 @@
 // GGML_CUDA_AIT4_EARLY_X=1 loads each activation vector before decoding its weight group.
 // GGML_CUDA_AIT4_BOUNDS=1 sets the plain decode thread bound to 384 for a larger register budget.
 #include "ait.cuh"
+#include "path-log.cuh"
 #include <atomic>
 #include <cstdio>
 #include "ait-v8.cuh"
@@ -2148,6 +2149,7 @@ void ggml_cuda_mul_mat_ait(ggml_backend_cuda_context & ctx, const ggml_tensor * 
     if (!exact && !ref && ait_mmq(ctx, (const uint8_t *) src0->data, (const float *) src1->data, (float *) dst->data, T, (int) M, (int) K, k, code)) {
         return;
     }
+    ggml_cuda_path_log(exact ? "ait-ref-exact" : "ait-ref", src0, T);   // KLM-TYPECOV (GGML_CUDA_PATH_LOG=1): reconstruct + cuBLAS Sgemm
     static const int  slice = ait_env_int("GGML_CUDA_AIT_ASLICE", 512);
     static const int  mib   = ait_env_int("GGML_CUDA_AIT_SLAB_MIB", 256);
     GGML_ASSERT(slice == 512 || slice == 256);
