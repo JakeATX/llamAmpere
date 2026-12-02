@@ -536,6 +536,52 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     static const std::regex pattern_output_weight("output\\.weight");
     static const std::regex pattern_output_bias  ("output\\.bias");
 
+    // LLAMA_SM_TENSOR_EXACT=1 (default off): mirror reduce-side weights on dense/hybrid Qwen3.5
+    // so the meta backend runs exact all-gather instead of split-K partial-sum all-reduce.
+    const char * exact_env_str = getenv("LLAMA_SM_TENSOR_EXACT");
+    bool exact_active = false;
+    if (exact_env_str != nullptr && atoi(exact_env_str) != 0) {
+        auto ends_with = [](const std::string & s, const char * suf) {
+            const size_t n = strlen(suf);
+            return s.size() >= n && s.compare(s.size() - n, n, suf) == 0;
+        };
+        const char * exact_refuse = nullptr;
+        if (ud->model->arch != LLM_ARCH_QWEN35) {
+            exact_refuse = "unsupported arch";
+        } else if (hparams.mix_enabled) {
+            exact_refuse = "mixed-shape pruned model not supported";
+        } else if (hparams.n_ff_par != 0) {
+            exact_refuse = "parallel FFN (n_ff_par > 0) not supported";
+        }
+        size_t n_mirrored = 0;
+        for (const auto & [name, t] : ud->model->tensors_by_name) {
+            if (exact_refuse != nullptr) { break; }
+            if (name.compare(0, 4, "blk.") == 0 && (ends_with(name, ".attn_output.weight") ||
+                    ends_with(name, ".ssm_out.weight") || ends_with(name, ".ffn_down.weight"))) {
+                if (ggml_exl3_bits(t->type) != 0) {
+                    exact_refuse = "EXL3 reduce-side weights not supported";
+                    break;
+                }
+                n_mirrored++;
+            }
+        }
+        exact_active = exact_refuse == nullptr;
+        if (!ud->model->no_alloc()) {
+            static std::mutex exact_log_mu;
+            static const llama_model * exact_logged_model = nullptr;
+            std::lock_guard<std::mutex> lock(exact_log_mu);
+            if (exact_logged_model != ud->model) {
+                exact_logged_model = ud->model;
+                if (exact_active) {
+                    LLAMA_LOG_WARN("LLAMA_SM_TENSOR_EXACT=1: reduce-side weights mirrored (%zu tensors), exact all-gather on\n", n_mirrored);
+                } else {
+                    LLAMA_LOG_WARN("LLAMA_SM_TENSOR_EXACT=1: %s (arch=%s), falling back to normal tensor split\n",
+                        exact_refuse, ud->model->arch_name().c_str());
+                }
+            }
+        }
+    }
+
     struct tensor_config {
         ggml_backend_meta_split_axis axis;
 
@@ -709,7 +755,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "attn_output.weight", "attn_output_a.weight");
         }
         if (std::regex_match(tensor_name, pattern_attn_out_weight)) {
-            return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0);
+            return get_tensor_config_impl(exact_active ? GGML_BACKEND_SPLIT_AXIS_MIRRORED : GGML_BACKEND_SPLIT_AXIS_0);
         }
         if (std::regex_match(tensor_name, pattern_attn_out_bias)) {
             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
@@ -736,7 +782,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "ssm_out.weight");
         }
         if (std::regex_match(tensor_name, pattern_ssm_out_weight)) {
-            return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0);
+            return get_tensor_config_impl(exact_active ? GGML_BACKEND_SPLIT_AXIS_MIRRORED : GGML_BACKEND_SPLIT_AXIS_0);
         }
 
         // FFN
@@ -750,7 +796,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "ffn_down.weight", "ffn_down_exps.weight");
         }
         if (std::regex_match(tensor_name, pattern_ffn_down_weight)) {
-            return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "ffn_down.weight", "ffn_down_exps.weight");
+            return get_tensor_config_impl(exact_active ? GGML_BACKEND_SPLIT_AXIS_MIRRORED : GGML_BACKEND_SPLIT_AXIS_0, "ffn_down.weight", "ffn_down_exps.weight");
         }
         if (std::regex_match(tensor_name, pattern_ffn_down_bias)) {
             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
