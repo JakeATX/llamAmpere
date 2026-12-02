@@ -2785,13 +2785,17 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
     const auto & qmf = static_cast<const llama_model_qwen4exp &>(model);
     ggml_tensor * exps[4] = { model.layers[il].ffn_up_exps, model.layers[il].ffn_gate_exps, model.layers[il].ffn_down_exps,
                               model.layers[il].ffn_gate_up_exps };
+    // same questions as build_moe_cache_slots except its two supports_op checks (always true on CUDA); if those ever
+    // fail, the shared leaves come back and so does the held copy
     bool cache_serves = moe_cache && moe_cache->get_slot_map(il, cur->ne[1], n_expert_used, false);
     for (ggml_tensor * w : exps) {
         cache_serves = cache_serves && (w == nullptr || moe_cache->get_experts(w) != nullptr);
     }
     if (qmf.loop_phys(il) != il && !cache_serves) {
-        if (!model.hadamard_inverses.empty()) {
-            GGML_ABORT("qwen4exp loop: Hadamard-rotated weights are not supported with the looped core");
+        for (const ggml_tensor * w : exps) {
+            if (w != nullptr && model.hadamard_rotations.count(w) != 0) {
+                GGML_ABORT("qwen4exp loop: Hadamard-rotated experts are not supported with the looped core");
+            }
         }
         for (ggml_tensor *& w : exps) {
             if (w == nullptr || w->buffer == nullptr || !ggml_backend_buffer_is_host(w->buffer)) {
