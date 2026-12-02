@@ -190,11 +190,18 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
         auto ink10 = ink8;
         ink10.name = "10ink";
         set_ctx(ink10, "262144");
+        // fork (ARENAFLIP hold, COORD 12-01): 10ink keeps PINHOST off until its 6-seed gate (PINHOST-10ink-F6) passes;
+        // a 3-seed screen showed prefill -2.31%. LLAMA_INK_STREAM_DIRECT=1 stays (it only acts on page-locked experts,
+        // so it is idle here unless LLAMA_PINHOST=auto is set by hand). 8ink and 12ink keep PINHOST=auto.
+        ink10.env.erase(std::remove_if(ink10.env.begin(), ink10.env.end(),
+                [](const std::pair<std::string, std::string> & kv) { return kv.first == "LLAMA_PINHOST"; }), ink10.env.end());
+        // UBLOAN (LLAMA_UBLOAN=1 -ub 2048) stays opt-in here until its KLD rows run with UBLOAN engaged (COORD 12-02)
+        ink10.version = "2026-12-02.2"; // PINHOST held
         auto ink12 = ink8;
         ink12.name = "12ink";
         set_ctx(ink12, "262144");
         // 12 GB has room for the 2,048-row prompt step (INKSTREAM 11-23, X2 at 11,264, ladder reaches 2,048 rows: 100K
-        // prefill 968 tok/s); 8/10 GB stay at 1024 (the 2,048 step does not fit: 10ink needs 3,028 vs 1,408 MiB free)
+        // prefill 968 tok/s); 8/10 GB stay at 1024 (the 2,048 step does not fit: 10ink needs 3,028 vs 1,408 MiB free; LLAMA_UBLOAN=1 -ub 2048 opt-in)
         set_opt(ink12, "--ubatch-size", "2048");
         // fork (INKB1 on 12 GB): one layer-major call per prompt (LLAMA_INK_B1=1, -b 16384) streams each visit's experts
         // once for all of its ubatches instead of once per ubatch, with in-call checkpoints so a checkpoint spot does
@@ -205,7 +212,7 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
         // 2,249 tok/s, so resident core layers stay off. Kill switch: LLAMA_INK_B1=0 -b 4096.
         set_opt(ink12, "--batch-size", "16384");
         ink12.env.push_back({"LLAMA_INK_B1", "1"});
-        ink12.version = "2026-12-01.1"; // ARENAFLIP defaults (ink8 table)
+        ink12.version = "2026-12-01.1"; // ARENAFLIP defaults (ink8 table); UBLOAN opt-in (LLAMA_UBLOAN=1)
         // fork (INKSTACK): Inkling 2 Mini on a 24 GB card, one slot, the whole model on the GPU, DSpark drafter on.
         // -b 2048 -ub 1024 (ladder on): at -c 262144 the NQ file runs out of VRAM at ub 2048 (rc8b boot check, RELREADY),
         // and --parallel 1 keeps the server from picking 4 slots + a unified KV (500 on the first 262K request).

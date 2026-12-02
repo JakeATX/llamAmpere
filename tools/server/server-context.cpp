@@ -5600,7 +5600,8 @@ private:
             return;
         }
 
-        slot.prompt.tokens = server_tokens(std::move(rec.tokens), false);
+        // the slot's projector flag, as at slot init: a later image request pushes media chunks onto these tokens
+        slot.prompt.tokens = server_tokens(std::move(rec.tokens), slot.mctx != nullptr);
         slot.eval_cache_restored = true;
         slot.loop_guard = {};
         slot.prompt.checkpoints = std::move(rec.checkpoints);
