@@ -8315,6 +8315,14 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
         const long value = text && text[0] ? strtol(text, nullptr, 10) : 16;
         return value > 0 && value <= 512 ? (uint32_t) value : 0u;
     }();
+    // fork Q418 (UBKEEP): LLAMA_UB_KEEP unset = keep the owned prompt reserve through decode for a model without
+    // experts (no expert cache wants the memory back); 1 = any model, 0 = off. HOME 3090 Ti P76 24dense, 3K prompt +
+    // 16-token reply: RC21 29.9 tok/s (shrink + regrow per request) vs v0.7.5.2 105.6, LLAMA_UB_KEEP=1 102.0.
+    static const int ub_keep_env = [] {
+        const char * e = getenv("LLAMA_UB_KEEP");
+        return e && e[0] ? (e[0] == '1' ? 1 : 0) : -1;
+    }();
+    const bool ub_keep = ub_keep_env >= 0 ? ub_keep_env == 1 : model.hparams.n_expert == 0;
     // fork F1 (V07QW): a short single-sequence prompt on the target (a chat or agent follow-up after a long turn)
     // keeps the writing scratch and runs as ceil(n / decode_rows) writing-sized ubatches through the expert cache,
     // the same path a follow-up of at most decode_rows tokens already takes. Growing to 512 rows for it lent cache
@@ -8399,7 +8407,10 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
             cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !b1_cache_device_active) {
         // fork UBDEFAULT: without an expert cache any prompt above 512 rows runs at its own size (rounded up to 512)
         // up to the ceiling; the exact fit below steps it down when memory is short.
-        rows = std::min(cparams.n_ubatch, std::max(GGML_PAD(n_tokens, 512u), sched_reserve_tokens));
+        // fork Q418 (UBTOP): with the keep on, ask for the ceiling instead, so one owned reserve serves every prompt and
+        // reply: each new size cost a full re-reserve (0.35-0.7 s; P76 cold 1,023 / 1,165 / 2,044-token reads 1151 /
+        // 1016 / 1139 tok/s vs 1903 / 1773 / 1895 in v0.7.5.2). The exact fit still steps down near full context.
+        rows = std::min(cparams.n_ubatch, std::max(ub_keep ? cparams.n_ubatch : GGML_PAD(n_tokens, 512u), sched_reserve_tokens));
     } else if (alone && n_tokens > 3072) {
         rows = n_tokens < 16384 ? std::min(2048u, n_tokens) : std::min(cparams.n_ubatch, n_tokens);
         // fork INKPF3: an Inkling 2 server batch of 4096 (-b/-ub 4096) ran as 2048-row ubatches under the rule above
@@ -8743,11 +8754,7 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
     // prompt reserve stays through decode and short follow-ups instead of shrinking to the writing scratch and growing
     // again on the next prompt (two re-reserves per request: P76 24dense 16-token reply after 3K 123.7 -> 93.7 tok/s).
     // A KV-tail loan is still returned when the prompt ends; a pending reserve keeps the smaller rows.
-    // Default OFF (not speed-gated on Inkling): LLAMA_UB_KEEP=1 turns it on; unset/0 keeps the shrink.
-    static const bool ub_keep = [] {
-        const char * e = getenv("LLAMA_UB_KEEP");
-        return e && e[0] == '1';
-    }();
+    // Default (Q418 UBKEEP, ub_keep above): on for a model without experts, off for MoE (not speed-gated on Inkling).
     if (ub_keep && ubdefault && dynamic_ubatch && sched_cache_mode == 0 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
             !b1_ffn_scratch_active && !b1_layer_scratch_active && !ub_loan_active && !sched_need_reserve &&
             rows < sched_reserve_tokens && (alone || n_tokens <= std::max(decode_rows, cparams.n_seq_max))) {
@@ -8755,7 +8762,7 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
         static std::atomic<int> keep_logged{-1};
         if (llama_log_once(keep_logged)) {
             LLAMA_LOG_INFO("%s: dynamic ub keeps the owned %u-row prompt reserve through decode (no expert cache; "
-                    "LLAMA_UB_KEEP=1 on)\n", __func__, sched_reserve_tokens);
+                    "LLAMA_UB_KEEP)\n", __func__, sched_reserve_tokens);
         }
         rows = sched_reserve_tokens;
     }
