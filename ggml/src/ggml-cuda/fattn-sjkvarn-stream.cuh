@@ -360,7 +360,7 @@ static __device__ unsigned int fattn_sj_kvarn_stream_dbg_run = 0;
 // block issues fewer MMA rows per strip. Instances: max_warps 3 (width 4), 4 (width 5), 5 (width 6), 6 (widths 7, 8).
 // W8 (GGML_SJKVARN_W8, fattn-sjkvarn-w8.cu, opt-in): qp_smem keeps Q' in shared memory, raw_k folds the code bias into c_r,
 // force_raw_pipe keeps the pipelined exact ring at 6 warps; all three default off, so every other instance is unchanged.
-// i8qk ([#237], GGML_SJKVARN_STREAM_I8QK=1, rows tile, 4/4 bodies only): the body strips' QK runs on int8 MMA
+// i8qk ([#237], GGML_SJKVARN_STREAM_I8QK=1, rows tile and [T88-I8QK] the plain compact tile, 4/4 bodies only): the body strips' QK runs on int8 MMA
 // (m16n8k32 s8, int32 accumulation) instead of f16 MMA with fp32 accumulation. The K codes (0..15) are the A operand
 // as they are (two LOPs per word); Q' = Qs*Kscale is quantized per record to int8 with one scale per head column and
 // 128-channel half (symmetric, round to nearest). c_r, Ktok, mask, softmax, PV and the exact rows are unchanged.
@@ -514,7 +514,10 @@ static __global__ void flash_attn_ext_sj_kvarn_stream(
     const uint32_t magic = 0x64006400U;
     const float centroid = turbo4_body ? TURBO_CENTROIDS_4BIT[lane & 15] : 0.0f;
 
-    static_assert(!i8qk || (!turbo4_body && tile == sj_kvarn_tile::rows && NTC % 4 == 0), "i8qk: 4/4 rows tile only");
+    // [T88-I8QK] the plain compact tile (GQA 6 widths 4..8) takes the same int8 body: setup_body and the body strips only
+    // see the lane's own column (col_query / col_head / hvalid), so nothing in them depends on the tile shape
+    static_assert(!i8qk || (!turbo4_body && (tile == sj_kvarn_tile::rows || tile == sj_kvarn_tile::compact) && NTC % 4 == 0),
+                  "i8qk: 4/4 rows or plain compact tile only");
     static_assert(!i8qk || (!qp_smem && !raw_k && !force_raw_pipe), "i8qk and the W8 options are exclusive");
     T_B   qp[qp_smem ? 1 : NTC];   // Q' B fragments for the current record (in smem when qp_smem)
     if constexpr (qp_smem) {
@@ -1565,12 +1568,15 @@ static bool ggml_cuda_fattn_sj_nt6_logged = false; // GGML_SJKVARN_NT6_OCC log, 
 // [#237] GGML_SJKVARN_STREAM_I8QK=1 (default off): the rows-tile 4/4 instances with ring depth 2, 4 or 6 take the int8-QK
 // body (instances in template-instances/fattn-sjkvarn-stream-i8qk-instance.cu; nullptr = no such instance)
 fattn_kernel_t ggml_cuda_fattn_sj_kvarn_stream_i8qk_kernel(int max_warps, int nstage, bool rot, bool lsa);
+// [T88-I8QK] same flag: the plain compact tile (warps 3/4/5/6 = widths 4/5/6/7-8 at GQA 6; ring depth 2, 4 or 6; no LSA
+// build) with the int8-QK body; nullptr = no such instance (KQX variants, 8/10/12-warp compact16 launches)
+fattn_kernel_t ggml_cuda_fattn_sj_kvarn_stream_i8qk_compact_kernel(int max_warps, int nstage, bool rot);
 
 // [VELOFIX] GGML_SJKVARN_STREAM_I8QK=1 launches that run the f16 body instead (no silent fallback): counted per decode
 // width (real query count) and reason, one WARN line the first time each (width, reason) happens and again at every power-of-two count
 // from 1024, so a run shows how much of its attention really ran on int8. Reasons: 0 = int8 body ran, 1 = compact tile
-// (GGML_SJKVARN_COMPACT_ALL_DEFAULT widths 4/6, GGML_SJKVARN_DIRECT_Q5G6 width 5), 2 = no int8 instance for this
-// warps x ring depth (instances: warps 4/5/6/8 x ring depth 2/4/6). inline: one counter set for the whole library.
+// without an int8 body (KQX variants, 8/10/12-warp compact launches; [T88-I8QK] the plain 3..6-warp compact tile has one),
+// 2 = no int8 instance for this warps x ring depth (rows instances: warps 4/5/6/8 x ring depth 2/4/6). inline: one counter set for the whole library.
 inline void ggml_cuda_fattn_sj_i8qk_note(const int NT, const int reason, const int max_warps, const int nstage) {
     // NT = the real query count (dst->src[0]->ne[1]), not the launch warp count; widths >= 15 share the last counter
     static std::atomic<uint64_t> n[3][16];
@@ -1712,7 +1718,17 @@ static void ggml_cuda_flash_attn_ext_sj_kvarn_stream_launch(ggml_backend_cuda_co
             kernel = ggml_cuda_fattn_sj_kvarn_stream_kernel<max_warps, NSTAGE, turbo4_body, rot, true>();
         }
         if (tile != sj_kvarn_tile::rows && ggml_cuda_fattn_sj_kvarn_stream_i8qk_enabled()) {
-            ggml_cuda_fattn_sj_i8qk_note((int) dst->src[0]->ne[1], 1, max_warps, NSTAGE);
+            // [T88-I8QK] the plain compact tile at 3..6 warps has an int8 body; the other compact launches keep f16
+            fattn_kernel_t k8 = tile == sj_kvarn_tile::compact
+                ? ggml_cuda_fattn_sj_kvarn_stream_i8qk_compact_kernel(max_warps, NSTAGE, rot) : nullptr;
+            if (k8 != nullptr) {
+                static std::atomic<bool> logged{false};
+                if (!logged.exchange(true)) {
+                    GGML_LOG_INFO("%s: GGML_SJKVARN_STREAM_I8QK=1: SJ-KVaRN 4/4 compact-tile body QK on int8 MMA\n", __func__);
+                }
+                kernel = k8;
+            }
+            ggml_cuda_fattn_sj_i8qk_note((int) dst->src[0]->ne[1], k8 != nullptr ? 0 : 1, max_warps, NSTAGE);
         }
         if (tile == sj_kvarn_tile::rows && ggml_cuda_fattn_sj_kvarn_stream_i8qk_enabled()) {
             const bool lsa_k = ggml_cuda_fattn_sj_live_records != nullptr || (dst->src[3] && dst->src[3]->ne[2] > 1);
