@@ -1388,7 +1388,7 @@ llama_model_loader::llama_model_loader(
     // unchanged base. Its tensors are added like an overlay's and its <arch>.loop.* keys are merged into this file's
     // metadata, which turns the loop on. It belongs to a model of its architecture that holds the core start layer's
     // router; any other model in the process (an MTP drafter, a draft model) does not take it.
-    // Ported from alesha-pro's looped-qwen4exp work (MIT), https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next (code: alesha-pro on GitHub, branch feat/looped-qwen4exp)
+    // Looped Qwen3.8 Flash-Next loop support ported from alesha-pro's looped-qwen4exp work (MIT), adapter: https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next. Loop design: Jason Titus.
     if (const char * la = getenv("LLAMA_LOOP_ADAPTER"); la && la[0] && !fname.empty()) {
         struct ggml_context * ctx = NULL;
         struct gguf_init_params la_params = {

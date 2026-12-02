@@ -181,7 +181,8 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
     }
 
     // fork (LOOPQFN): looped core, opt-in by the loop keys (LLAMA_LOOP_ADAPTER merges them in); without them nothing
-    // below runs. Ported from alesha-pro's looped-qwen4exp work (MIT), https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next (code: alesha-pro on GitHub, branch feat/looped-qwen4exp)
+    // below runs.
+    // Looped Qwen3.8 Flash-Next loop support ported from alesha-pro's looped-qwen4exp work (MIT), adapter: https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next. Loop design: Jason Titus.
     if (ml.get_key(LLM_KV_LOOP_START, loop_start, false)) {
         ml.get_key(LLM_KV_LOOP_END,              loop_end);
         ml.get_key(LLM_KV_LOOP_COUNT,            loop_T);
@@ -1045,8 +1046,8 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     }
 
     // fork (LOOPQFN): execution order. Loop off: the layer range as before. Loop on (whole graph only, B1 refuses it):
-    // prelude + core pass 0, the (T-1) pass slots, then the coda. Ported from alesha-pro's looped-qwen4exp work (MIT),
-    // https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next (code: alesha-pro on GitHub, branch feat/looped-qwen4exp)
+    // prelude + core pass 0, the (T-1) pass slots, then the coda.
+    // Looped Qwen3.8 Flash-Next loop support ported from alesha-pro's looped-qwen4exp work (MIT), adapter: https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next. Loop design: Jason Titus.
     const auto & qm = static_cast<const llama_model_qwen4exp &>(model);
     const bool loop = qm.loop_on();
     GGML_ASSERT(!loop || (b1_full && b1_ffn == nullptr));

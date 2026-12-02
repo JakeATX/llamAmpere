@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # Write a looped-core adapter for Qwen3.8 Flash-Next (qwen4exp) as its own GGUF, loaded next to an unchanged base with
-# LLAMA_LOOP_ADAPTER=OUT.gguf. Ported from alesha-pro's looped-qwen4exp work (MIT),
-# https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next (code: alesha-pro on GitHub, branch feat/looped-qwen4exp) (adapter: huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next)
+# LLAMA_LOOP_ADAPTER=OUT.gguf.
+# Looped Qwen3.8 Flash-Next loop support ported from alesha-pro's looped-qwen4exp work (MIT),
+# adapter: https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next. Loop design: Jason Titus.
 #
 # The per-pass gates are pre-folded for every (T, p) the runtime may pick (T = 2..max_passes, p = 1..T-1), the same fold
 # the reference loader does (hc-wide vectors, 4 streams):
@@ -30,8 +31,8 @@ from safetensors.numpy import load_file
 sys.path.insert(0, str(Path(__file__).parent / "gguf-py"))
 import gguf  # noqa: E402
 
-CREDIT = ("Ported from alesha-pro's looped-qwen4exp work (MIT), "
-          "https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next (code: alesha-pro on GitHub, branch feat/looped-qwen4exp)")
+CREDIT = ("Looped Qwen3.8 Flash-Next loop support ported from alesha-pro's looped-qwen4exp work (MIT), "
+          "adapter: https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next. Loop design: Jason Titus.")
 
 
 def v_perm(n_k, n_vpk, hd):
