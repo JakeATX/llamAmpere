@@ -190,13 +190,11 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
         auto ink10 = ink8;
         ink10.name = "10ink";
         set_ctx(ink10, "262144");
-        // fork (ARENAFLIP hold, COORD 12-01): 10ink keeps PINHOST off until its 6-seed gate (PINHOST-10ink-F6) passes;
-        // a 3-seed screen showed prefill -2.31%. LLAMA_INK_STREAM_DIRECT=1 stays (it only acts on page-locked experts,
-        // so it is idle here unless LLAMA_PINHOST=auto is set by hand). 8ink and 12ink keep PINHOST=auto.
-        ink10.env.erase(std::remove_if(ink10.env.begin(), ink10.env.end(),
-                [](const std::pair<std::string, std::string> & kv) { return kv.first == "LLAMA_PINHOST"; }), ink10.env.end());
+        // fork (ARENAFLIP, 10ink): PINHOST=auto + INK_STREAM_DIRECT=1 as on 8ink/12ink (copied from ink8). The 12-01 hold is lifted:
+        // TQF4-PINHOST-10ink-F6 (Vast RTX 3090 350 W, 10ink S34d, q88v2 ~100K, 5,120 tok, chat temp 1, ABBA 6 seeds/arm) decode
+        // 72.00 -> 75.36 tok/s (+4.66%, 6/6), prefill -0.02% (noise; the earlier 3-seed -2.31% screen did not repeat). Kill switch: LLAMA_PINHOST=0.
         // UBLOAN (LLAMA_UBLOAN=1 -ub 2048) stays opt-in here until its KLD rows run with UBLOAN engaged (COORD 12-02)
-        ink10.version = "2026-12-02.2"; // PINHOST held
+        ink10.version = "2026-12-02.3"; // PINHOST=auto (F6 PASS)
         auto ink12 = ink8;
         ink12.name = "12ink";
         set_ctx(ink12, "262144");
