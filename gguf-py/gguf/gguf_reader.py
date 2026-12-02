@@ -30,6 +30,9 @@ from gguf.constants import (
     GGMLQuantizationType,
     GGUFValueType,
     GGUFEndian,
+    GGML_TYPE_SPACE_LOCAL,
+    GGML_UPSTREAM_TYPE_REMAP,
+    KEY_GENERAL_TYPE_SPACE,
 )
 
 # limits mirroring ggml/src/gguf.cpp (not part of gguf.h)
@@ -335,6 +338,8 @@ class GGUFReader:
     def _build_tensors(self, start_offs: int, fields: list[ReaderField]) -> None:
         tensors = []
         tensor_names = set() # keep track of name to prevent duplicated tensors
+        ts_field = self.fields.get(KEY_GENERAL_TYPE_SPACE)
+        local_type_space = ts_field is not None and str(bytes(ts_field.parts[-1]), encoding='utf-8') == GGML_TYPE_SPACE_LOCAL
         for field in fields:
             _name_len, name_data, _n_dims, dims, raw_dtype, offset_tensor = field.parts
             # check if there's any tensor having same name already in the list
@@ -342,7 +347,10 @@ class GGUFReader:
             if tensor_name in tensor_names:
                 raise ValueError(f'Found duplicated tensor with name {tensor_name}')
             tensor_names.add(tensor_name)
-            ggml_type = GGMLQuantizationType(raw_dtype[0])
+            raw_type_id = int(raw_dtype[0])
+            if not local_type_space and raw_type_id in GGML_UPSTREAM_TYPE_REMAP:
+                raw_type_id = GGML_UPSTREAM_TYPE_REMAP[raw_type_id]  # [TYPEMAP] upstream file
+            ggml_type = GGMLQuantizationType(raw_type_id)
             # use Python ints: np.prod on uint64 wraps silently on overflow
             n_elems = 1
             for dim in dims.tolist():

@@ -146,7 +146,17 @@ static bool llama_type_id_is_runtime_kv_only(ggml_type type) {
 }
 
 static const char * llama_fp8_reconvert_hint() {
-    return "llamAmpere cannot load upstream FP8 GGUFs: re-convert the model with llamAmpere's convert_hf_to_gguf.py, or use another quant";
+    return "Unstamped upstream FP8 files are mapped at load ([TYPEMAP] in gguf.cpp); this one was not (it is stamped as ours, or "
+           "its tensor sizes did not fit), so re-convert the model with llamAmpere's convert_hf_to_gguf.py, or use another quant";
+}
+
+// [TYPEMAP] general.file_type values that upstream llama.cpp assigns differently (upstream ftypes 0..41 match ours).
+// Used only for files whose tensor types gguf.cpp read with upstream's meaning.
+static int32_t llama_file_type_from_upstream(int32_t file_type) {
+    switch (file_type) {
+        case 42: return (int32_t) LLAMA_FTYPE_MOSTLY_F8_E4M3; // upstream MOSTLY_F8_E4M3; ours 42 = MOSTLY_Q8_CR
+        default: return file_type;
+    }
 }
 
 void llama_model_loader_check_type_ids(const std::vector<std::pair<std::string, ggml_type>> & tensors, int32_t file_type) {
@@ -1491,7 +1501,11 @@ llama_model_loader::llama_model_loader(
         for (const auto & it : weights_map) {
             all_types.emplace_back(it.first, it.second.tensor->type);
         }
-        llama_model_loader_check_type_ids(all_types, llama_gguf_file_type(metadata));
+        int32_t file_type = llama_gguf_file_type(metadata);
+        if (gguf_get_n_type_remapped(metadata) > 0) {
+            file_type = llama_file_type_from_upstream(file_type);
+        }
+        llama_model_loader_check_type_ids(all_types, file_type);
     }
 
     n_kv      = gguf_get_n_kv(metadata);
@@ -1612,6 +1626,9 @@ llama_model_loader::llama_model_loader(
             uint32_t ftype_val = 0;
             if (get_key(LLM_KV_GENERAL_FILE_TYPE, ftype_val, false)) {
                 ftype = (llama_ftype) ftype_val;
+                if (gguf_get_n_type_remapped(metadata) > 0) {
+                    ftype = (llama_ftype) llama_file_type_from_upstream((int32_t) ftype_val);
+                }
             }
         }
 

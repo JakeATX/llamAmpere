@@ -43,6 +43,11 @@
 
 #define GGUF_KEY_GENERAL_ALIGNMENT "general.alignment"
 
+// [TYPEMAP] files written by this build that hold a type ID in upstream's growth range (43..60) carry this stamp;
+// unstamped files have such IDs resolved against upstream llama.cpp's meaning at load (see gguf.cpp)
+#define GGUF_KEY_GENERAL_TYPE_SPACE "general.ggml_type_space"
+#define GGUF_TYPE_SPACE_LOCAL       "llamampere-1"
+
 #define GGUF_DEFAULT_ALIGNMENT 32
 
 #ifdef  __cplusplus
@@ -132,6 +137,8 @@ extern "C" {
     GGML_API const int64_t * gguf_get_tensor_ne    (const struct gguf_context * ctx, int64_t tensor_id); // returns ne, an array of GGML_MAX_DIMS elements; ne[dim] is 1 for dim >= n_dims
     GGML_API enum ggml_type  gguf_get_tensor_type  (const struct gguf_context * ctx, int64_t tensor_id);
     GGML_API size_t          gguf_get_tensor_size  (const struct gguf_context * ctx, int64_t tensor_id);
+    // [TYPEMAP] number of tensors whose on-disk type ID was read with upstream llama.cpp's meaning (0 for our files)
+    GGML_API int64_t         gguf_get_n_type_remapped(const struct gguf_context * ctx);
 
     // removes key if it exists, returns id that the key had prior to removal (-1 if it didn't exist)
     GGML_API int64_t gguf_remove_key(struct gguf_context * ctx, const char * key);

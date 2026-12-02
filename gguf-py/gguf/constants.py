@@ -24,6 +24,7 @@ class Keys:
         ARCHITECTURE               = "general.architecture"
         QUANTIZATION_VERSION       = "general.quantization_version"
         ALIGNMENT                  = "general.alignment"
+        TYPE_SPACE                 = "general.ggml_type_space"  # [TYPEMAP] see GGML_TYPE_SPACE_LOCAL
         FILE_TYPE                  = "general.file_type"
 
         # Per-tensor extra options (tensor name array + parallel option arrays, e.g. prec_a4).
@@ -7439,6 +7440,16 @@ GGML_QUANT_SIZES: dict[GGMLQuantizationType, tuple[int, int]] = {
 KEY_GENERAL_ARCHITECTURE         = Keys.General.ARCHITECTURE
 KEY_GENERAL_QUANTIZATION_VERSION = Keys.General.QUANTIZATION_VERSION
 KEY_GENERAL_ALIGNMENT            = Keys.General.ALIGNMENT
+KEY_GENERAL_TYPE_SPACE           = Keys.General.TYPE_SPACE
+
+# [TYPEMAP] on-disk ggml type IDs that upstream llama.cpp assigns to another type (mirror of gguf.cpp's table).
+# Files written by this project that hold an ID in 43..60 carry Keys.General.TYPE_SPACE = GGML_TYPE_SPACE_LOCAL and are
+# read as is; in an unstamped file these IDs take the upstream meaning (local meaning is KV-cache only).
+GGML_TYPE_SPACE_LOCAL = "llamampere-1"
+GGML_TYPE_SPACE_STAMP_RANGE = range(43, 61)
+GGML_UPSTREAM_TYPE_REMAP: dict[int, int] = {
+    43: 60,  # upstream F8_E4M3 -> local F8_E4M3 (local 43 = TURBO2_0, KV-cache only)
+}
 KEY_GENERAL_NAME                 = Keys.General.NAME
 KEY_GENERAL_AUTHOR               = Keys.General.AUTHOR
 KEY_GENERAL_URL                  = Keys.General.URL

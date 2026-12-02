@@ -29,6 +29,8 @@ from .constants import (
     PoolingType,
     TokenType,
     ExpertGatingFuncType,
+    GGML_TYPE_SPACE_LOCAL,
+    GGML_TYPE_SPACE_STAMP_RANGE,
 )
 
 from .quants import quant_shape_from_byte_shape
@@ -365,6 +367,9 @@ class GGUFWriter:
             dtype = raw_dtype
             if tensor_dtype == np.uint8:
                 tensor_shape = quant_shape_from_byte_shape(tensor_shape, raw_dtype)
+
+        if int(dtype) in GGML_TYPE_SPACE_STAMP_RANGE and not any(Keys.General.TYPE_SPACE in kv for kv in self.kv_data):
+            self.add_string(Keys.General.TYPE_SPACE, GGML_TYPE_SPACE_LOCAL)  # [TYPEMAP]
 
         # make sure there is at least one tensor before splitting
         if len(self.tensors[-1]) > 0:

@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <algorithm>
 #include <cstring>
 #include <cerrno>
 #include <map>
@@ -36,6 +37,40 @@ static const char * gguf_deprecated_ai_type_name(int64_t type) {
         case 100: return "AI6_S";
         default:  return nullptr;
     }
+}
+
+// [TYPEMAP] On-disk ggml type IDs that upstream llama.cpp assigns to a different type than this build.
+// Upstream adds types at the next free ID (43, 44, ...), where this build already has its own types. Our files keep
+// their IDs forever (no format break); upstream files are mapped at load instead:
+//   - a file stamped GGUF_KEY_GENERAL_TYPE_SPACE = GGUF_TYPE_SPACE_LOCAL is read with this build's IDs, no remap;
+//   - otherwise an ID whose local meaning is KV-cache only (never stored in a model file) takes the upstream meaning;
+//   - otherwise (local meaning is a weight type) the tensor data size decides: the meaning whose byte size matches the
+//     span to the next tensor wins; when both or neither match, the file is refused with both readings named.
+// Add a row when upstream merges a type at an ID listed here, with a local ID for it in the >= 160 block.
+struct gguf_type_remap_entry {
+    int32_t        disk_id;                // ID in the upstream file
+    enum ggml_type upstream_as;            // local type with upstream's meaning
+    bool           local_is_runtime_only;  // this build never writes disk_id to a file
+    const char   * upstream_name;
+};
+
+static const gguf_type_remap_entry gguf_type_remap_table[] = {
+    { 43, GGML_TYPE_F8_E4M3, true, "F8_E4M3" }, // local 43 = TURBO2_0 (KV-cache only); local F8_E4M3 = 60
+};
+
+static const gguf_type_remap_entry * gguf_type_remap_find(int64_t disk_id) {
+    for (const auto & e : gguf_type_remap_table) {
+        if (e.disk_id == disk_id) {
+            return &e;
+        }
+    }
+    return nullptr;
+}
+
+// local weight-type IDs inside upstream's growth range: a writer stamps files that hold one of them
+static bool gguf_type_id_needs_space_stamp(enum ggml_type type) {
+    const int t = (int) type;
+    return t >= 43 && t <= 60;
 }
 
 #define GGUF_MAX_STRING_LENGTH  (1024*1024*1024)
@@ -248,6 +283,8 @@ struct gguf_context {
     size_t size      = 0; // size of `data` in bytes
 
     void * data = nullptr;
+
+    int64_t n_type_remapped = 0; // [TYPEMAP] tensors whose on-disk type ID was read with upstream's meaning
 };
 
 struct gguf_reader {
@@ -478,6 +515,47 @@ bool gguf_read_emplace_helper(const struct gguf_reader & gr, std::vector<struct 
     return true;
 }
 
+// check a tensor's type against its shape and set nb[]; logs and returns false on a bad type
+static bool gguf_check_tensor_type_set_nb(struct ggml_tensor & info) {
+    if (const char * dep = gguf_deprecated_ai_type_name((int64_t) info.type)) {
+        GGML_LOG_ERROR("%s: deprecated AI+ format %s (type %d) is no longer supported; re-encode with a current type (tensor '%s')\n",
+            __func__, dep, (int) info.type, info.name);
+        return false;
+    }
+
+    // check that tensor type is within defined range
+    if (info.type < 0 || info.type >= GGML_TYPE_COUNT || ggml_type_size(info.type) == 0) {
+        GGML_LOG_ERROR("%s: tensor '%s' has invalid ggml type %d. should be in [0, %d)\n",
+            __func__, info.name, info.type, GGML_TYPE_COUNT);
+        return false;
+    }
+    const size_t  type_size = ggml_type_size(info.type);
+    const int64_t blck_size = ggml_blck_size(info.type);
+
+    // check that row size is divisible by block size
+    if (blck_size == 0 || info.ne[0] % blck_size != 0) {
+        GGML_LOG_ERROR("%s: tensor '%s' of type %d (%s) has %" PRId64 " elements per row, "
+            "not a multiple of block size (%" PRId64 ")\n",
+            __func__, info.name, (int) info.type, ggml_type_name(info.type), info.ne[0], blck_size);
+        return false;
+    }
+
+    // check that the size of the tensor in bytes is representable
+    if (uint64_t(ggml_nelements(&info)/ggml_blck_size(info.type)) > SIZE_MAX/ggml_type_size(info.type)) {
+        GGML_LOG_ERROR("%s: tensor '%s' with shape (%" PRIi64 ", %" PRIi64 ", %" PRIi64 ", %" PRIi64 ") has a size in bytes > %zu\n",
+            __func__, info.name, info.ne[0], info.ne[1], info.ne[2], info.ne[3], SIZE_MAX);
+        return false;
+    }
+
+    // calculate byte offsets given the tensor shape and type
+    info.nb[0] = type_size;
+    info.nb[1] = info.nb[0]*(info.ne[0]/blck_size);
+    for (int j = 2; j < GGML_MAX_DIMS; ++j) {
+        info.nb[j] = info.nb[j - 1]*info.ne[j - 1];
+    }
+    return true;
+}
+
 static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr, struct gguf_init_params params) {
     struct gguf_context * ctx = new gguf_context;
 
@@ -660,6 +738,15 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
     // read the tensor info
     std::unordered_set<std::string> seen_tensor_names;
 
+    // [TYPEMAP] a file stamped with this build's type space keeps every on-disk ID as is
+    bool local_type_space = false;
+    {
+        const int64_t ts_idx = gguf_find_key(ctx, GGUF_KEY_GENERAL_TYPE_SPACE);
+        local_type_space = ts_idx >= 0 && gguf_get_kv_type(ctx, ts_idx) == GGUF_TYPE_STRING &&
+            strcmp(gguf_get_val_str(ctx, ts_idx), GGUF_TYPE_SPACE_LOCAL) == 0;
+    }
+    std::vector<int64_t> deferred_type_ids;
+
     for (int64_t i = 0; ok && i < n_tensors; ++i) {
         struct gguf_tensor_info info;
 
@@ -747,45 +834,13 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
         {
             ok = ok && gr.read(info.t.type);
 
-            if (const char * dep = gguf_deprecated_ai_type_name((int64_t) info.t.type)) {
-                GGML_LOG_ERROR("%s: deprecated AI+ format %s (type %d) is no longer supported; re-encode with a current type (tensor '%s')\n",
-                    __func__, dep, (int) info.t.type, info.t.name);
+            // [TYPEMAP] an ID upstream uses differently is resolved after all tensor infos are read
+            const bool defer_type = ok && !local_type_space && gguf_type_remap_find((int64_t) info.t.type) != nullptr;
+            if (defer_type) {
+                deferred_type_ids.push_back((int64_t) ctx->info.size());
+            } else if (ok && !gguf_check_tensor_type_set_nb(info.t)) {
                 ok = false;
                 break;
-            }
-
-            // check that tensor type is within defined range
-            if (info.t.type < 0 || info.t.type >= GGML_TYPE_COUNT || ggml_type_size(info.t.type) == 0) {
-                GGML_LOG_ERROR("%s: tensor '%s' has invalid ggml type %d. should be in [0, %d)\n",
-                    __func__, info.t.name, info.t.type, GGML_TYPE_COUNT);
-                ok = false;
-                break;
-            }
-            const size_t  type_size = ggml_type_size(info.t.type);
-            const int64_t blck_size = ggml_blck_size(info.t.type);
-
-            // check that row size is divisible by block size
-            if (blck_size == 0 || info.t.ne[0] % blck_size != 0) {
-                GGML_LOG_ERROR("%s: tensor '%s' of type %d (%s) has %" PRId64 " elements per row, "
-                    "not a multiple of block size (%" PRId64 ")\n",
-                    __func__, info.t.name, (int) info.t.type, ggml_type_name(info.t.type), info.t.ne[0], blck_size);
-                ok = false;
-                break;
-            }
-
-            // check that the size of the tensor in bytes is representable
-            if (ok && uint64_t(ggml_nelements(&info.t)/ggml_blck_size(info.t.type)) > SIZE_MAX/ggml_type_size(info.t.type)) {
-                GGML_LOG_ERROR("%s: tensor '%s' with shape (%" PRIi64 ", %" PRIi64 ", %" PRIi64 ", %" PRIi64 ") has a size in bytes > %zu\n",
-                    __func__, info.t.name, info.t.ne[0], info.t.ne[1], info.t.ne[2], info.t.ne[3], SIZE_MAX);
-                ok = false;
-                break;
-            }
-
-            // calculate byte offsets given the tensor shape and type
-            info.t.nb[0] = type_size;
-            info.t.nb[1] = info.t.nb[0]*(info.t.ne[0]/blck_size);
-            for (int j = 2; j < GGML_MAX_DIMS; ++j) {
-                info.t.nb[j] = info.t.nb[j - 1]*info.t.ne[j - 1];
             }
         }
         if (!ok) {
@@ -804,6 +859,91 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
         return nullptr;
     }
     GGML_ASSERT(int64_t(ctx->info.size()) == n_tensors);
+
+    // [TYPEMAP] resolve deferred on-disk type IDs: one meaning per ID for the whole file
+    if (!deferred_type_ids.empty()) {
+        std::vector<int64_t> ids_seen;
+        for (const int64_t ti : deferred_type_ids) {
+            const int64_t disk_id = (int64_t) ctx->info[ti].t.type;
+            if (std::find(ids_seen.begin(), ids_seen.end(), disk_id) == ids_seen.end()) {
+                ids_seen.push_back(disk_id);
+            }
+        }
+        // byte span of tensor ti up to the next tensor (0 = unknown: last tensor or offsets not increasing)
+        auto span_of = [&](int64_t ti) -> uint64_t {
+            if (ti + 1 >= (int64_t) ctx->info.size()) {
+                return 0;
+            }
+            const uint64_t a = ctx->info[ti].offset;
+            const uint64_t b = ctx->info[ti + 1].offset;
+            return b > a ? b - a : 0;
+        };
+        auto fits = [&](int64_t ti, enum ggml_type t) -> bool {
+            struct ggml_tensor probe = ctx->info[ti].t;
+            probe.type = t;
+            if (ggml_type_size(t) == 0 || ggml_blck_size(t) == 0 || probe.ne[0] % ggml_blck_size(t) != 0) {
+                return false;
+            }
+            const uint64_t span = span_of(ti);
+            if (span == 0) {
+                return true;
+            }
+            const size_t nbytes = (size_t) (ggml_nelements(&probe) / ggml_blck_size(t)) * ggml_type_size(t);
+            return GGML_PAD(nbytes, ctx->alignment) == span;
+        };
+        for (const int64_t disk_id : ids_seen) {
+            const gguf_type_remap_entry * e = gguf_type_remap_find(disk_id);
+            GGML_ASSERT(e != nullptr);
+            const enum ggml_type local_t = (enum ggml_type) disk_id;
+            bool up_ok = true;
+            bool local_ok = !e->local_is_runtime_only;
+            int64_t n = 0;
+            for (const int64_t ti : deferred_type_ids) {
+                if ((int64_t) ctx->info[ti].t.type != disk_id) {
+                    continue;
+                }
+                up_ok    = up_ok    && fits(ti, e->upstream_as);
+                local_ok = local_ok && fits(ti, local_t);
+                n++;
+            }
+            enum ggml_type chosen;
+            if (up_ok && !local_ok) {
+                chosen = e->upstream_as;
+            } else if (local_ok && !up_ok) {
+                chosen = local_t;
+            } else {
+                GGML_LOG_ERROR("%s: on-disk ggml type %d is %s in this build and %s in upstream llama.cpp; the file has no %s stamp "
+                    "and the tensor sizes %s, so it cannot be read safely\n",
+                    __func__, (int) disk_id, ggml_type_name(local_t), e->upstream_name, GGUF_KEY_GENERAL_TYPE_SPACE,
+                    up_ok ? "fit both" : "fit neither");
+                ok = false;
+                break;
+            }
+            for (const int64_t ti : deferred_type_ids) {
+                if ((int64_t) ctx->info[ti].t.type != disk_id) {
+                    continue;
+                }
+                ctx->info[ti].t.type = chosen;
+                if (!gguf_check_tensor_type_set_nb(ctx->info[ti].t)) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (!ok) {
+                break;
+            }
+            if (chosen != local_t) {
+                ctx->n_type_remapped += n;
+                GGML_LOG_INFO("%s: on-disk ggml type %d read as upstream %s (local type %d, %s) for %" PRId64 " tensors\n",
+                    __func__, (int) disk_id, e->upstream_name, (int) chosen, ggml_type_name(chosen), n);
+            }
+        }
+        if (!ok) {
+            GGML_LOG_ERROR("%s: failed to read tensor info\n", __func__);
+            gguf_free(ctx);
+            return nullptr;
+        }
+    }
 
     // we require the data section to be aligned, so take into account any padding
     if (n_tensors > 0 && !gr.seek(gr.start() + GGML_PAD(gr.tell() - gr.start(), ctx->alignment))) {
@@ -1258,6 +1398,10 @@ enum ggml_type gguf_get_tensor_type(const struct gguf_context * ctx, int64_t ten
     return ctx->info[tensor_id].t.type;
 }
 
+int64_t gguf_get_n_type_remapped(const struct gguf_context * ctx) {
+    return ctx->n_type_remapped;
+}
+
 size_t gguf_get_tensor_size(const struct gguf_context * ctx, int64_t tensor_id) {
     GGML_ASSERT(tensor_id >= 0 && tensor_id < gguf_get_n_tensors(ctx));
     return ggml_nbytes(&ctx->info[tensor_id].t);
@@ -1444,6 +1588,9 @@ void gguf_add_tensor(
     if (gguf_find_tensor(ctx, tensor->name) != -1) {
         GGML_ABORT("duplicate tensor name: %s", tensor->name);
     }
+    if (gguf_type_id_needs_space_stamp(tensor->type)) {
+        gguf_set_val_str(ctx, GGUF_KEY_GENERAL_TYPE_SPACE, GGUF_TYPE_SPACE_LOCAL); // [TYPEMAP]
+    }
 
     struct gguf_tensor_info ti;
     ti.t = *tensor;
@@ -1460,6 +1607,9 @@ void gguf_set_tensor_type(struct gguf_context * ctx, const char * name, enum ggm
     struct ggml_tensor * tensor = &ctx->info[tensor_id].t;
     if (const char * dep = gguf_deprecated_ai_type_name((int64_t) type)) {
         GGML_ABORT("deprecated AI+ format %s (type %d) is no longer supported; re-encode with a current type", dep, (int) type);
+    }
+    if (gguf_type_id_needs_space_stamp(type)) {
+        gguf_set_val_str(ctx, GGUF_KEY_GENERAL_TYPE_SPACE, GGUF_TYPE_SPACE_LOCAL); // [TYPEMAP]
     }
     const size_t  type_size = ggml_type_size(type);
     const int64_t blck_size = ggml_blck_size(type);
