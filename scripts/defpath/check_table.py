@@ -20,6 +20,7 @@ from pathlib import Path
 # (pattern, default when unset), most specific first; X = the getenv value. First match wins.
 PATTERNS = [
     (r'if\s*\(\s*!X\s*\|\|\s*!\*X\s*\)\s*\{?\s*return\s+0', 'OFF'),                                    # if (!e || !*e) return 0
+    (r'if\s*\(\s*!X\s*\|\|\s*!\*X\s*\)\s*\{?\s*return\s+(false|nullptr|\{\}|r)\s*;', 'OFF'),               # if (!e || !*e) return r; (empty selection list, e.g. q8tc.cu Q8TC_M1)
     (r'!\(\s*X\s*(!=\s*nullptr\s*)?&&\s*\*X\s*&&\s*(std::)?atoi\(X\)\s*!=\s*0\s*\)', 'OFF'),             # !(e && *e && atoi(e) != 0)
     (r'!\(\s*X\s*(!=\s*nullptr\s*)?(&&\s*\*?X\s*)?&&\s*((std::)?atoi\(X\)\s*==\s*0|strcmp\(X,\s*"0"\)\s*==\s*0)\s*\)', 'ON'),
     (r'if\s*\(\s*X\s*&&\s*(std::)?atoi\(X\)\s*==\s*0\s*\)\s*\{?\s*return', 'ON'),                      # if (e && atoi(e) == 0) return
