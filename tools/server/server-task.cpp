@@ -2252,8 +2252,10 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             return false;
         }
 
-        // keep the server's projector flag, so media chunks can still follow the restored text prefix
-        state.prompt.tokens      = server_tokens(rec.tokens, tokens_new.has_mtmd);
+        // keep the slot's projector flag (set at slot init when an mmproj is loaded), so media chunks can still follow
+        // the restored text prefix. The request's flag is false for a raw-string /completion or token-array prompt (chat
+        // requests carry true), and an image request after such a restore aborted in push_back_placeholder.
+        state.prompt.tokens      = server_tokens(rec.tokens, prompt.tokens.has_mtmd);
         state.prompt.checkpoints = std::move(rec.checkpoints);
         state.prompt.lora_scales = std::move(rec.lora_scales);
         state.data.main          = std::move(rec.main);
