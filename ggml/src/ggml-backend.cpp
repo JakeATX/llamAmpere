@@ -3536,8 +3536,10 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
     static const bool fast_async_on = [] { const char * e = getenv("GGML_SCHED_FAST_ASYNC_INPUT"); return e && atoi(e) != 0; }();
     ggml_backend_buffer_t input_buf = input->view_src ? input->view_src->buffer : input->buffer;
     if (fast_async_on && sched->fast_async_host_input[split_backend_id] && sched->events[split_backend_id][sched->cur_copy] == NULL &&
+            input_backend != NULL && input_buf != NULL && input->data != NULL &&
             ggml_backend_dev_type(ggml_backend_get_device(input_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU &&
-            ggml_backend_buffer_is_host(input_buf) && !ggml_backend_sched_is_host_weight(input) && ggml_nbytes(input) > 0) {
+            ggml_backend_buffer_is_host(input_buf) && !ggml_backend_sched_is_host_weight(input) &&
+            ggml_are_same_layout(input, input_cpy) && ggml_nbytes(input) > 0) {
         ggml_backend_tensor_set_async(split_backend, input_cpy, input->data, 0, ggml_nbytes(input));
         return true;
     }

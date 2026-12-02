@@ -5894,6 +5894,10 @@ static void ggml_compute_forward_set_rows_impl(
                     const auto * in = (const src_t *) ((const char *) src0->data + i*nb01);
                     if constexpr (std::is_same_v<src_t, float>) {
                         ggml_fp32_to_fp16_row(in, out, nc);
+                    } else if constexpr (std::is_same_v<src_t, ggml_bf16_t>) {
+                        for (int64_t k = 0; k < nc; ++k) {
+                            out[k] = GGML_FP32_TO_FP16(GGML_BF16_TO_FP32(in[k]));
+                        }
                     } else {
                         memcpy(out, in, nc*sizeof(ggml_fp16_t));
                     }
