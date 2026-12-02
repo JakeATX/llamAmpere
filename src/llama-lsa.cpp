@@ -709,6 +709,25 @@ static std::array<uint8_t, SHA256_DIGEST_SIZE> lsa_map_identity() {
     return m.identity;
 }
 
+// fork (LOOPSC): looped-core pass slots read the map of the physical core layer they repeat (llama_lsa_set_layer_alias)
+static std::mutex         g_lsa_alias_mtx;
+static std::map<int, int> g_lsa_alias;
+
+void llama_lsa_set_layer_alias(int slot, int phys) {
+    std::lock_guard<std::mutex> lk(g_lsa_alias_mtx);
+    if (phys < 0) {
+        g_lsa_alias.erase(slot);
+    } else {
+        g_lsa_alias[slot] = phys;
+    }
+}
+
+static int lsa_map_layer(int il) {
+    std::lock_guard<std::mutex> lk(g_lsa_alias_mtx);
+    const auto it = g_lsa_alias.find(il);
+    return it == g_lsa_alias.end() ? il : it->second;
+}
+
 bool llama_lsa_map_has_layer(int il) {
     const auto & cfg = llama_lsa_cfg();
     if (cfg.mode == llama_lsa_config::OFF || !cfg.layer_enabled(il)) {
@@ -721,7 +740,7 @@ bool llama_lsa_map_has_layer(int il) {
         m.ok = lsa_load_host(m, cfg.map_path);
     }
     char name_k[64];
-    snprintf(name_k, sizeof(name_k), "lsa.%d.wk", il);
+    snprintf(name_k, sizeof(name_k), "lsa.%d.wk", lsa_map_layer(il));
     return m.ok && ggml_get_tensor(m.host_ctx, name_k) != nullptr;
 }
 
@@ -742,7 +761,8 @@ bool llama_lsa_get_map(int il, ggml_backend_buffer_type_t buft, ggml_tensor ** w
         return false;
     }
 
-    const auto key = std::make_pair(il, buft);
+    const int  ml  = lsa_map_layer(il); // fork (LOOPSC): a loop pass slot shares its core layer's map rows
+    const auto key = std::make_pair(ml, buft);
     auto it = m.dev.find(key);
     if (it != m.dev.end()) {
         *wq = it->second.first;
@@ -752,8 +772,8 @@ bool llama_lsa_get_map(int il, ggml_backend_buffer_type_t buft, ggml_tensor ** w
 
     char name_q[64];
     char name_k[64];
-    snprintf(name_q, sizeof(name_q), "lsa.%d.wq", il);
-    snprintf(name_k, sizeof(name_k), "lsa.%d.wk", il);
+    snprintf(name_q, sizeof(name_q), "lsa.%d.wq", ml);
+    snprintf(name_k, sizeof(name_k), "lsa.%d.wk", ml);
     ggml_tensor * hq = ggml_get_tensor(m.host_ctx, name_q);
     ggml_tensor * hk = ggml_get_tensor(m.host_ctx, name_k);
     if (!hq || !hk || !ggml_are_same_shape(hq, hk)) {

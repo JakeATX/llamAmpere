@@ -183,6 +183,16 @@ void llama_model_qwen35::load_arch_hparams(llama_model_loader & ml) {
             for (int il = loop_n_phys; il < (int) hparams.n_layer(); ++il) {
                 copy_slot(il, loop_phys(il));
             }
+            // fork (LOOPSC): LSA on the pass slots: each slot reads the map rows of the core layer it repeats, so its KV
+            // takes the same sparse long-context path (host body, resident slots) as that layer. Without the alias the
+            // slots have no map entry and run dense attention with the whole body on the card. Off: LLAMA_LOOP_LSA=0.
+            const char * le = getenv("LLAMA_LOOP_LSA");
+            const bool loop_lsa = !(le && le[0] == '0');
+            for (int il = loop_n_phys; il < (int) hparams.n_layer(); ++il) {
+                llama_lsa_set_layer_alias(il, loop_lsa ? loop_phys(il) : -1);
+            }
+            LLAMA_LOG_WARN("%s: [LOOPSC] LSA map alias %s for pass slots %d..%d (core layers %u..%u)\n", __func__,
+                    loop_lsa ? "on" : "off (LLAMA_LOOP_LSA=0)", loop_n_phys, (int) hparams.n_layer() - 1, loop_start, loop_end - 1);
         }
     }
 }
