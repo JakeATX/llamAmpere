@@ -40,15 +40,15 @@
 #include <stdint.h>
 #include <stdio.h>
 
-#define GGML_FILE_MAGIC   0x67676d6c // "ggml"
-#define GGML_FILE_VERSION 2
+#define GGML_FILE_MAGIC         0x67676d6c // "ggml"
+#define GGML_FILE_VERSION       2
 
 #define GGML_QNT_VERSION        2    // bump this on quantization format changes
 #define GGML_QNT_VERSION_FACTOR 1000 // do not change this
 
 #define GGML_MAX_DIMS           4
 #define GGML_MAX_PARAMS         2048
-#define GGML_MAX_SRC            10
+#define GGML_MAX_SRC            12 // [UPSYNC] 10 + upstream FA bias/bias_idxs at src[10]/[11]
 #define GGML_MAX_N_THREADS      512
 #define GGML_MAX_OP_PARAMS      64
 
@@ -214,7 +214,7 @@ extern "C" {
     struct ggml_context;
     struct ggml_cgraph;
 
-    // NOTE: always add types at the end of the enum to keep backward compatibility
+    // note: always add types at the end of the enum to keep backward compatibility
     enum ggml_type {
         GGML_TYPE_F32     = 0,
         GGML_TYPE_F16     = 1,
@@ -327,7 +327,7 @@ extern "C" {
         GGML_TYPE_PQ2_0   = 142, // Prism group-128 ternary weights
         GGML_TYPE_PTQ1_0  = 143, // Prism packed group-128 ternary weights
         // FP8 E4M3 weights/KV (upstream ggml 68d20b884 uses 43, which is our TURBO2_0 - local ID 60 here;
-        // upstream F8_E4M3 GGUFs are refused at load, see llama-model-loader.cpp)
+        // an unstamped upstream F8_E4M3 GGUF has 43 on disk and is read as this type, see gguf.cpp [TYPEMAP])
         GGML_TYPE_F8_E4M3 = 60,
         // ---- GGML_TYPE_*_TEST range (150..159): test integration branch only ----
         // Placeholder numbers for formats that are still being refined. They are NOT assigned format numbers: the final
@@ -364,6 +364,7 @@ extern "C" {
     };
 
     // model file types
+    // [DEPRECATED] will be removed in v2 [TAG_GGML_VERSION_MAJOR_UPDATE]
     enum ggml_ftype {
         GGML_FTYPE_UNKNOWN        = -1,
         GGML_FTYPE_ALL_F32        = 0,
@@ -404,6 +405,7 @@ extern "C" {
     };
 
     // available tensor operations:
+    // note: add new entries at the end of the enum. reorder (if needed) upon major version bumps [TAG_GGML_VERSION_MAJOR_UPDATE]
     enum ggml_op {
         GGML_OP_NONE = 0,
 
@@ -526,6 +528,9 @@ extern "C" {
         GGML_OP_GLU,
 
         GGML_OP_MOE_OG_SLOTS, // fork (ONEGRAPH): GPU-anchored MoE cache lookup, ggml-moe-onegraph.h
+        GGML_OP_SLEEP,
+
+        GGML_OP_SIGMOID_BACK,
 
         GGML_OP_COUNT,
     };
@@ -597,7 +602,7 @@ extern "C" {
         GGML_TRI_TYPE_UPPER_DIAG = 0,
         GGML_TRI_TYPE_UPPER      = 1,
         GGML_TRI_TYPE_LOWER_DIAG = 2,
-        GGML_TRI_TYPE_LOWER      = 3
+        GGML_TRI_TYPE_LOWER      = 3,
     };
 
     struct ggml_init_params {
@@ -643,6 +648,8 @@ extern "C" {
     };
 
     static const size_t GGML_TENSOR_SIZE = sizeof(struct ggml_tensor);
+
+    typedef struct ggml_tensor * ggml_tensor_t;
 
     // Abort callback
     // If not NULL, called before ggml computation
@@ -721,6 +728,7 @@ extern "C" {
     // EXL3 reference decode of trellis rows 16*g .. 16*g+15 of a [K, N] EXL3 tensor (bits 2..8) into y[16][K]
     // (row-major, y[col*K + k]); the rows stay in the trellis domain (suh/svh and both Hadamards not applied)
     GGML_API void    ggml_exl3_dequantize_row_group(const void * data, int64_t K, int64_t N, int bits, int64_t g, float * y);
+    GGML_API bool    ggml_needs_scale(enum ggml_type type);
 
     // TODO: temporary until model loading of ggml examples is refactored
     GGML_API enum ggml_type ggml_ftype_to_ggml_type(enum ggml_ftype ftype);
@@ -1154,6 +1162,13 @@ extern "C" {
             struct ggml_tensor  * a,
             struct ggml_tensor  * b);
 
+    // a - dy
+    // b - x
+    GGML_API struct ggml_tensor * ggml_sigmoid_back(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * b);
+
     // hardswish(x) = x * relu6(x + 3) / 6
     GGML_API struct ggml_tensor * ggml_hardswish(
             struct ggml_context * ctx,
@@ -1429,6 +1444,16 @@ extern "C" {
             struct ggml_tensor  * a,
             struct ggml_tensor  * b);
 
+    // scale_weight is F32, either a scalar or one value per output channel.
+    // scale_activations is an optional F32 scalar for activation quantization.
+    // Divide activations by the scale before quantization, then multiply the matmul result by the scale.
+    GGML_API struct ggml_tensor * ggml_mul_mat_ext(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * b,
+            struct ggml_tensor  * scale_weight,
+            struct ggml_tensor  * scale_activations);
+
     // change the hint of a matrix multiplication
     GGML_API void ggml_mul_mat_set_hint(
             struct ggml_tensor * a,
@@ -1436,17 +1461,21 @@ extern "C" {
 
     // indirect matrix multiplication
     // an id of -1 skips the slot and zeroes the matching row of the result
-    //
-    // [TAG_MUL_MAT_ID_DUPLICATE_ID]
-    // note: this op has undefined behaviour if a given `a` is referenced more than once for a given `b`
-    //       (i.e. duplicate experts per token are not guaranteed to be supported in all backends)
-    // TODO: add backend support: https://github.com/ggml-org/llama.cpp/pull/29998#issuecomment-6153742533
-    // the CPU backend skips negative ids, their rows of the result are zero
     GGML_API struct ggml_tensor * ggml_mul_mat_id(
             struct ggml_context * ctx,
             struct ggml_tensor  * as,
             struct ggml_tensor  * b,
             struct ggml_tensor  * ids);
+
+    // scale_weight:      [1], [n_as] or [n_out, n_as], selected by ids
+    // scale_activations: [1] or [n_as], selected by ids
+    GGML_API struct ggml_tensor * ggml_mul_mat_id_ext(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * as,
+            struct ggml_tensor  * b,
+            struct ggml_tensor  * ids,
+            struct ggml_tensor  * scale_weight,
+            struct ggml_tensor  * scale_activations);
 
     // A: m columns, n rows,
     // B: p columns, n rows,
@@ -2638,7 +2667,7 @@ extern "C" {
             struct ggml_tensor * a,
             int32_t              n_kv_max);
 
-    GGML_API void ggml_flash_attn_ext_add_sinks(
+    GGML_API void ggml_flash_attn_ext_set_sinks(
             struct ggml_tensor * a,
             struct ggml_tensor * sinks);
 
@@ -2735,15 +2764,37 @@ extern "C" {
     GGML_API int32_t ggml_flash_attn_ext_get_sj_kvarn_rot(const struct ggml_tensor * a);
     // compile default GGML_SJKVARN_FUSED_ROT_DEFAULT (CMake GGML_SJKVARN_FUSED_ROT, ON), env GGML_SJKVARN_FUSED_ROT=0|1 overrides
     GGML_API bool ggml_sj_kvarn_fused_rot_enabled(void);
+    GGML_DEPRECATED(GGML_API void ggml_flash_attn_ext_add_sinks(
+            struct ggml_tensor * a,
+            struct ggml_tensor * sinks),
+            "use ggml_flash_attn_ext_set_sinks instead");
+
+    // Add bias[bias_idxs[key, query], head, query] to the mask, in F32.
+    // The bias is added after the KQ scaling.
+    // Queries from all streams are flattened in stream order. Indices must be in [0, bias->ne[0]).
+    // If bias_idxs is NULL, bias is a dense K*Q bias with shape [n_kv, n_batch, n_head_kv, n_stream].
+    GGML_API void ggml_flash_attn_ext_set_bias(
+            struct ggml_tensor * a,
+            struct ggml_tensor * bias,
+            struct ggml_tensor * bias_idxs);
+
+    GGML_DEPRECATED(GGML_API bool ggml_flash_attn_ext_has_indexed_bias(const struct ggml_tensor * a),
+            "use ggml_flash_attn_ext_bias_is_indexed instead");
+
+    GGML_DEPRECATED(GGML_API void ggml_flash_attn_ext_add_indexed_bias(
+            struct ggml_tensor * a,
+            struct ggml_tensor * bias,
+            struct ggml_tensor * bias_idxs),
+            "use ggml_flash_attn_ext_set_bias instead");
 
     // TODO: needs to be adapted to ggml_flash_attn_ext
     GGML_API struct ggml_tensor * ggml_flash_attn_back(
-           struct ggml_context * ctx,
-           struct ggml_tensor  * q,
-           struct ggml_tensor  * k,
-           struct ggml_tensor  * v,
-           struct ggml_tensor  * d,
-           bool                  masked);
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * d,
+            bool                  masked);
 
     GGML_API struct ggml_tensor * ggml_ssm_conv(
             struct ggml_context * ctx,
@@ -2783,13 +2834,13 @@ extern "C" {
 
     GGML_API struct ggml_tensor * ggml_unary(
             struct ggml_context * ctx,
-             struct ggml_tensor * a,
-             enum ggml_unary_op op);
+            struct ggml_tensor  * a,
+            enum ggml_unary_op    op);
 
     GGML_API struct ggml_tensor * ggml_unary_inplace(
-        struct ggml_context * ctx,
-        struct ggml_tensor  * a,
-        enum ggml_unary_op op);
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            enum ggml_unary_op    op);
 
     // used in sam
     GGML_API struct ggml_tensor * ggml_get_rel_pos(
@@ -2853,12 +2904,12 @@ extern "C" {
     *  TODO: currently only lower, right, non-unitriangular variant is implemented
     */
     GGML_API struct ggml_tensor * ggml_solve_tri(
-        struct ggml_context * ctx,
-        struct ggml_tensor  * a,
-        struct ggml_tensor  * b,
-        bool                  left,
-        bool                  lower,
-        bool                  uni);
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * b,
+            bool                  left,
+            bool                  lower,
+            bool                  uni);
 
     // TODO: add ggml_gated_delta_net_set_bcast() to be able to configure Q, K broadcast type: tiled vs interleaved [TAG_GGML_GDN_BCAST]
     // ref: https://github.com/ggml-org/llama.cpp/pull/19468#discussion_r2786394306
@@ -3021,11 +3072,11 @@ extern "C" {
 
     // DeepSeek V4 Lightning Indexer
     GGML_API struct ggml_tensor * ggml_lightning_indexer(
-        struct ggml_context * ctx,
-        struct ggml_tensor  * q,
-        struct ggml_tensor  * k,
-        struct ggml_tensor  * weights,
-        struct ggml_tensor  * mask);
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * weights,
+            struct ggml_tensor  * mask);
 
     // DeepSeek V4 hyper-connections (ref. https://arxiv.org/pdf/2512.24880)
     //
@@ -3133,54 +3184,54 @@ extern "C" {
     // n_tasks == GGML_N_TASKS_MAX means to use max number of tasks
 
     GGML_API struct ggml_tensor * ggml_map_custom1(
-            struct ggml_context   * ctx,
-            struct ggml_tensor    * a,
-            ggml_custom1_op_t       fun,
-            int                     n_tasks,
-            void                  * userdata);
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            ggml_custom1_op_t     fun,
+            int                   n_tasks,
+            void                * userdata);
 
     GGML_API struct ggml_tensor * ggml_map_custom1_inplace(
-            struct ggml_context   * ctx,
-            struct ggml_tensor    * a,
-            ggml_custom1_op_t       fun,
-            int                     n_tasks,
-            void                  * userdata);
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            ggml_custom1_op_t     fun,
+            int                   n_tasks,
+            void                * userdata);
 
     GGML_API struct ggml_tensor * ggml_map_custom2(
-            struct ggml_context   * ctx,
-            struct ggml_tensor    * a,
-            struct ggml_tensor    * b,
-            ggml_custom2_op_t       fun,
-            int                     n_tasks,
-            void                  * userdata);
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * b,
+            ggml_custom2_op_t     fun,
+            int                   n_tasks,
+            void                * userdata);
 
     GGML_API struct ggml_tensor * ggml_map_custom2_inplace(
-            struct ggml_context   * ctx,
-            struct ggml_tensor    * a,
-            struct ggml_tensor    * b,
-            ggml_custom2_op_t       fun,
-            int                     n_tasks,
-            void                  * userdata);
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * b,
+            ggml_custom2_op_t     fun,
+            int                   n_tasks,
+            void                * userdata);
 
     GGML_API struct ggml_tensor * ggml_map_custom3(
-            struct ggml_context   * ctx,
-            struct ggml_tensor    * a,
-            struct ggml_tensor    * b,
-            struct ggml_tensor    * c,
-            ggml_custom3_op_t       fun,
-            int                     n_tasks,
-            void                  * userdata);
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * b,
+            struct ggml_tensor  * c,
+            ggml_custom3_op_t     fun,
+            int                   n_tasks,
+            void                * userdata);
 
     GGML_API struct ggml_tensor * ggml_map_custom3_inplace(
-            struct ggml_context   * ctx,
-            struct ggml_tensor    * a,
-            struct ggml_tensor    * b,
-            struct ggml_tensor    * c,
-            ggml_custom3_op_t       fun,
-            int                     n_tasks,
-            void                  * userdata);
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * b,
+            struct ggml_tensor  * c,
+            ggml_custom3_op_t     fun,
+            int                   n_tasks,
+            void                * userdata);
 
-    typedef void (*ggml_custom_op_t)(struct ggml_tensor * dst , int ith, int nth, void * userdata);
+    typedef void (*ggml_custom_op_t)(struct ggml_tensor * dst, int ith, int nth, void * userdata);
 
     GGML_API struct ggml_tensor * ggml_custom_4d(
             struct ggml_context * ctx,
@@ -3203,6 +3254,12 @@ extern "C" {
             ggml_custom_op_t      fun,
             int                   n_tasks,
             void                * userdata);
+
+    // Busy-wait operator for scheduling and backend testing.
+    GGML_API struct ggml_tensor * ggml_sleep(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,   // wait after this tensor has executed, return value is simply a full view of this tensor
+            int32_t               us); // amount of time to wait in microseconds
 
     // loss function
 
@@ -3230,10 +3287,10 @@ extern "C" {
 
     // stochastic gradient descent step (with weight decay)
     GGML_API struct ggml_tensor * ggml_opt_step_sgd(
-        struct ggml_context * ctx,
-        struct ggml_tensor *  a,
-        struct ggml_tensor *  grad,
-        struct ggml_tensor *  sgd_params); // alpha, weight decay
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * grad,
+            struct ggml_tensor  * sgd_params); // alpha, weight decay
 
     // build forward multiple tensors and select one of them for computing
     // this is useful for creating graphs that have constant topology but compute different things based on the input
@@ -3268,19 +3325,19 @@ extern "C" {
             int                   idx);
 
     GGML_API void ggml_build_forward_expand(
-            struct ggml_cgraph * cgraph,
-            struct ggml_tensor * tensor);
+            struct ggml_cgraph  * cgraph,
+            struct ggml_tensor  * tensor);
 
     // add the tensor and its parents to the graph without marking them for compute
     // the flag is set later, when the tensor is reached from a node that computes
     GGML_API void ggml_build_forward_order(
-            struct ggml_cgraph * cgraph,
-            struct ggml_tensor * tensor);
+            struct ggml_cgraph  * cgraph,
+            struct ggml_tensor  * tensor);
 
     GGML_API void ggml_build_backward_expand(
-        struct ggml_context *  ctx,        // context for gradient computation
-        struct ggml_cgraph  *  cgraph,
-        struct ggml_tensor  ** grad_accs);
+            struct ggml_context *  ctx,        // context for gradient computation
+            struct ggml_cgraph  *  cgraph,
+            struct ggml_tensor  ** grad_accs);
 
     // graph allocation in a context
     GGML_API struct ggml_cgraph * ggml_new_graph       (struct ggml_context * ctx); // size = GGML_DEFAULT_GRAPH_SIZE, grads = false
@@ -3375,12 +3432,14 @@ extern "C" {
     typedef void (*ggml_to_float_t)  (const void  * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
     typedef void (*ggml_from_float_t)(const float * GGML_RESTRICT x, void  * GGML_RESTRICT y, int64_t k);
 
+    // TODO: deprecate struct definition from the public API, replace with functions [TAG_GGML_AVOID_PUBLIC_STRUCTS]
     struct ggml_type_traits {
         const char             * type_name;
         int64_t                  blck_size;
         int64_t                  blck_size_interleave; // interleave elements in blocks
         size_t                   type_size;
-        bool                     is_quantized;
+        bool                     is_quantized; // whether it's a block-quantized data-type
+        //bool                     needs_scale; // add this flag in the next update [TAG_GGML_VERSION_MAJOR_UPDATE]
         ggml_to_float_t          to_float;
         ggml_from_float_t        from_float_ref;
     };
@@ -3402,6 +3461,7 @@ extern "C" {
 
     // threadpool params
     // Use ggml_threadpool_params_default() or ggml_threadpool_params_init() to populate the defaults
+    // TODO: deprecate struct definition from the public API, replace with functions [TAG_GGML_AVOID_PUBLIC_STRUCTS]
     struct ggml_threadpool_params {
         bool                cpumask[GGML_MAX_N_THREADS]; // mask of cpu cores (all-zeros means use default affinity settings)
         int                 n_threads;                   // number of threads

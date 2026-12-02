@@ -1341,6 +1341,9 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
         if (!ctx_outs[i_split]) {
             ctx_outs[i_split].reset(gguf_init_empty());
         }
+        // [TYPEMAP] stamp every output file before its header space is reserved: retyping a tensor into 43..60 later
+        // would add the key and grow the header past the reserved space (ours writes this build's IDs either way)
+        gguf_set_val_str(ctx_outs[i_split].get(), GGUF_KEY_GENERAL_TYPE_SPACE, GGUF_TYPE_SPACE_LOCAL);
         gguf_add_tensor(ctx_outs[i_split].get(), tensor);
 
         metadata[i].allows_quantization = tensor_allows_quantization(params, model->arch, tensor);

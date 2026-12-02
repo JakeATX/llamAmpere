@@ -1840,6 +1840,14 @@ struct llm_graph_context {
               ggml_tensor * w,
               ggml_tensor * cur) const;
 
+    // [UPSYNC] the scale an upstream-converted file carries for w ("<name>.scale" / ".input_scale", llama_model::w_scales,
+    // registered by llama_model::create_tensor), for a matmul whose caller passes none. Default: F8_E4M3 weights only
+    // (upstream FP8 files; this build's other scaled types keep their explicit *_s paths). LLAMA_AUTO_WEIGHT_SCALES=1
+    // extends it to every type, =0 turns it off. nullptr when there is none or auto scales are off for w.
+    ggml_tensor * auto_weight_scale(const ggml_tensor * w, bool input) const;
+    // > 0 while build_ffn calls build_lora_mm for a weight whose scale it applies itself
+    mutable int auto_scale_hold = 0;
+
     // do mat_mul, while optionally apply lora and per-tensor scale
     ggml_tensor * build_lora_mm(
               ggml_tensor * w,

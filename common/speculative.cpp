@@ -130,6 +130,9 @@ const std::map<std::string, common_speculative_type> common_speculative_type_fro
     {"draft-mtp-adaptive", COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE},
     {"draft-dflash",  COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH},
     {"draft-dspark",  COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK},
+    // [UPSYNC] upstream names: one draft-dflash drafter here reads the head (DFlash2 selector, LiliCorr scorer) from the file
+    {"draft-dflash2", COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH},
+    {"draft-lilicorr", COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH},
     {"ngram-simple",  COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE},
     {"ngram-map-k",   COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K},
     {"ngram-map-k4v", COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V},

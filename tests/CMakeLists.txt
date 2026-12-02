@@ -1029,6 +1029,7 @@ llama_build_and_test(test-head-topk-match.cpp)   # [HEADTOPK] LM-head -> top-k g
 target_include_directories(test-head-topk-match PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
 llama_build_and_test(test-ai65nl-cpu.cpp)
 llama_build_and_test(test-gguf-deprecated-ai.cpp)
+llama_build_and_test(test-gguf-typemap.cpp)   # [TYPEMAP] upstream on-disk type IDs mapped at load (CPU only)
 
 llama_build_and_test(test-i8qk-ext-cpu.cpp LABEL "cpu" LINK ggml-base)
 if (NOT LLAMA_USE_SYSTEM_GGML AND GGML_CPU)

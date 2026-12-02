@@ -2982,10 +2982,24 @@ ggml_tensor * llm_graph_context::build_head_hotword(
     return ggml_reshape_2d(ctx0, dst, n_vocab, n_tok);
 }
 
+ggml_tensor * llm_graph_context::auto_weight_scale(const ggml_tensor * w, bool input) const {
+    static const int mode = [] {
+        const char * e = getenv("LLAMA_AUTO_WEIGHT_SCALES");
+        return e == nullptr ? 1 : atoi(e) != 0 ? 2 : 0; // 1 = F8_E4M3 only, 2 = every type, 0 = off
+    }();
+    if (w == nullptr || mode == 0 || auto_scale_hold > 0 || (mode == 1 && w->type != GGML_TYPE_F8_E4M3)) {
+        return nullptr;
+    }
+    return input ? model.w_scales.get_input(w) : model.w_scales.get(w);
+}
+
 ggml_tensor * llm_graph_context::build_lora_mm(
           ggml_tensor * w,
           ggml_tensor * cur,
           ggml_tensor * w_s) const {
+    if (w_s == nullptr) {
+        w_s = auto_weight_scale(w, false); // [UPSYNC] input_scale is not applied (see below)
+    }
     ggml_tensor * cur_mm = cur;
     const ggml_tensor * transform_weight = w;
     if (res->get_b1_ffn_phase() == 2) {
@@ -3065,6 +3079,8 @@ ggml_tensor * llm_graph_context::build_lora_mm(
     if (w_s) {
         res = ggml_mul(ctx0, res, w_s);
     }
+    // input_scale is not applied: upstream divides the activations by it before quantizing them and multiplies the
+    // result back, so with unquantized activations the net effect is none (see ggml_mul_mat_ext in ggml.h)
 
     for (const auto & lora : *loras) {
         llama_adapter_lora_weight * lw = lora.first->get_weight(w);
@@ -3131,6 +3147,10 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
           ggml_tensor * w_s,
           ggml_tensor * slots,
                  bool   cached) const {
+    ggml_tensor * a_ws = nullptr; // [UPSYNC] auto weight scale (applied below in its own shape); input_scale is not applied
+    if (w_s == nullptr) {
+        a_ws = auto_weight_scale(w, false);
+    }
     ggml_tensor * cur_mm = cur;
     // A packed B1 bucket may view only the contiguous expert interval it
     // uses. The folded input transform still belongs to the original bank.
@@ -3207,6 +3227,22 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
         const int64_t n_tokens = cur->ne[2];
         ggml_tensor * s = ggml_reshape_3d(ctx0, w_s, 1, n_expert, 1);
         s = ggml_repeat_4d(ctx0, s, 1, n_expert, n_tokens, 1);
+        s = ggml_get_rows(ctx0, s, ids);
+        res = ggml_mul(ctx0, res, s);
+    }
+    // [UPSYNC] auto scales of an upstream file: per tensor [1], per expert [n_expert] or per channel and expert [n_out, n_expert]
+    for (ggml_tensor * a_s : { a_ws }) { // input_scale not applied, see build_lora_mm
+        if (a_s == nullptr) {
+            continue;
+        }
+        if (ggml_is_scalar(a_s)) {
+            res = ggml_mul(ctx0, res, a_s);
+            continue;
+        }
+        const int64_t n_row    = a_s->ne[1] > 1 ? a_s->ne[0] : 1;
+        const int64_t n_expert = a_s->ne[1] > 1 ? a_s->ne[1] : a_s->ne[0];
+        ggml_tensor * s = ggml_reshape_3d(ctx0, a_s, n_row, n_expert, 1);
+        s = ggml_repeat_4d(ctx0, s, n_row, n_expert, cur->ne[2], 1);
         s = ggml_get_rows(ctx0, s, ids);
         res = ggml_mul(ctx0, res, s);
     }
@@ -3456,7 +3492,17 @@ ggml_tensor * llm_graph_context::build_ffn(
     GGML_ASSERT(!gate_s || !is_scaled_low_precision(gate) || !has_lora(gate));
     GGML_ASSERT(!down_s || !is_scaled_low_precision(down) || !has_lora(down));
 
-    ggml_tensor * tmp = up ? build_lora_mm(up, cur) : cur;
+    // [UPSYNC] a weight whose scale is passed here is scaled below (after its bias), so no auto scale for it
+    struct scale_hold {
+        const llm_graph_context * g; bool on;
+        scale_hold(const llm_graph_context * g, bool on) : g(g), on(on) { g->auto_scale_hold += on; }
+        ~scale_hold() { g->auto_scale_hold -= on; }
+    };
+    ggml_tensor * tmp = cur;
+    if (up) {
+        scale_hold h(this, up_s != nullptr);
+        tmp = build_lora_mm(up, cur);
+    }
     cb(tmp, "ffn_up", il);
 
     if (up_b) {
@@ -3473,11 +3519,13 @@ ggml_tensor * llm_graph_context::build_ffn(
         switch (type_gate) {
             case LLM_FFN_SEQ:
                 {
+                    scale_hold h(this, gate_s != nullptr);
                     cur = build_lora_mm(gate, tmp);
                     cb(cur, "ffn_gate", il);
                 } break;
             case LLM_FFN_PAR:
                 {
+                    scale_hold h(this, gate_s != nullptr);
                     cur = build_lora_mm(gate, cur);
                     cb(cur, "ffn_gate", il);
                 } break;
@@ -3616,7 +3664,10 @@ ggml_tensor * llm_graph_context::build_ffn(
     }
 
     if (down) {
-        cur = build_lora_mm(down, cur);
+        {
+            scale_hold h(this, down_s != nullptr);
+            cur = build_lora_mm(down, cur);
+        }
         if (arch == LLM_ARCH_GLM4 || arch == LLM_ARCH_GLM4_MOE || arch == LLM_ARCH_JAIS2) {
             // GLM4, GLM4_MOE, and JAIS2 have numerical issues with F16 accumulators
             ggml_prec_set_acc(cur, GGML_PREC_BF16);
@@ -9328,10 +9379,13 @@ ggml_tensor * llm_graph_context::build_attn(
     if (wo) {
         if (arch == LLM_ARCH_GLM4 || arch == LLM_ARCH_GLM4_MOE || arch == LLM_ARCH_JAIS2) {
             // GLM4, GLM4_MOE, and JAIS2 have numerical issues with F16 accumulators
+            ggml_tensor * wo_sc = wo_s ? wo_s : auto_weight_scale(wo, false); // [UPSYNC] after the BF16-acc matmul
+            auto_scale_hold++;
             cur = build_lora_mm(wo, cur);
+            auto_scale_hold--;
             ggml_prec_set_acc(cur, GGML_PREC_BF16);
-            if (wo_s) {
-                cur = ggml_mul(ctx0, cur, wo_s);
+            if (wo_sc) {
+                cur = ggml_mul(ctx0, cur, wo_sc);
             }
         } else {
             cur = build_lora_mm(wo, cur, wo_s);
@@ -9447,10 +9501,13 @@ ggml_tensor * llm_graph_context::build_attn(
     if (wo) {
         if (arch == LLM_ARCH_GLM4 || arch == LLM_ARCH_GLM4_MOE) {
             // GLM4 and GLM4_MOE have numerical issues with F16 accumulators
+            ggml_tensor * wo_sc = wo_s ? wo_s : auto_weight_scale(wo, false); // [UPSYNC] after the BF16-acc matmul
+            auto_scale_hold++;
             cur = build_lora_mm(wo, cur);
+            auto_scale_hold--;
             ggml_prec_set_acc(cur, GGML_PREC_BF16);
-            if (wo_s) {
-                cur = ggml_mul(ctx0, cur, wo_s);
+            if (wo_sc) {
+                cur = ggml_mul(ctx0, cur, wo_sc);
             }
         } else {
             cur = build_lora_mm(wo, cur, wo_s);

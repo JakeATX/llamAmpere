@@ -104,8 +104,43 @@ static inline bool ggml_impl_is_view(const struct ggml_tensor * t) {
     return t->view_src != NULL;
 }
 
+// scale of src[i] set by ggml_mul_mat_ext / ggml_mul_mat_id_ext
+// [UPSYNC] this fork keeps them in src[10] (weight) / src[11] (activations) for both ops: upstream uses MUL_MAT src[2]/[3]
+// and MUL_MAT_ID src[3]/[4], which here carry the EXL3 Hadamard sides and the MoE route-skip mask
+#define GGML_MM_SRC_SCALE 10
+
+static inline const struct ggml_tensor * ggml_get_src_scale(const struct ggml_tensor * op, int i) {
+    GGML_ASSERT(i == 0 || i == 1);
+    switch (op->op) {
+        case GGML_OP_MUL_MAT:
+        case GGML_OP_MUL_MAT_ID: return op->src[GGML_MM_SRC_SCALE + i];
+        default:                 return NULL;
+    }
+}
+
+// FLASH_ATTN_EXT bias (upstream API) lives in src[10]/src[11] in this fork: src[5..9] carry the SJ-KVaRN body/desc,
+// the LSA VK pair and kv_rows/LSE (upstream uses src[6]/src[7]; [UPSYNC] moved so the two never alias)
+#define GGML_FA_SRC_BIAS      10
+#define GGML_FA_SRC_BIAS_IDXS 11
+
+static inline bool ggml_flash_attn_ext_has_bias(const struct ggml_tensor * a) {
+    if (a->op != GGML_OP_FLASH_ATTN_EXT) {
+        return false;
+    }
+
+    return a->src[GGML_FA_SRC_BIAS] != NULL;
+}
+
+static inline bool ggml_flash_attn_ext_bias_is_indexed(const struct ggml_tensor * a) {
+    if (!ggml_flash_attn_ext_has_bias(a)) {
+        return false;
+    }
+
+    return a->src[GGML_FA_SRC_BIAS_IDXS] != NULL;
+}
+
 static inline float ggml_compute_softplus_f32(float input) {
-    return (input > 20.0f) ? input : logf(1 + expf(input));
+    return (input > 20.0f) ? input : logf(1 + expf(input)); // [UPSYNC] RC form kept (upstream log1pf changes CPU rounding)
 }
 
 // compute correction dims for YaRN RoPE scaling
@@ -579,13 +614,15 @@ static inline float ggml_f8_e4m3_to_fp32(uint8_t x) {
         return NAN;
     }
 
-    const int exp = (ax >> 3) & 0xF;
-    const int man = ax & 0x7;
+    const uint32_t exp = (ax >> 3) & 0xF;
+    const uint32_t man = ax & 0x7;
     // OCP FP8 rev. 1.1, section 5.1: subnormal magnitude = M * 2^-9; normal magnitude = (1 + M / 8) * 2^(E - 7).
+    // a normal value maps to fp32 exponent E + 120 and the top 3 mantissa bits
     const float value = exp == 0
-        ? ldexpf((float) man, -9)
-        : ldexpf(1.0f + (float) man / 8.0f, exp - 7);
-    return x & 0x80 ? -value : value;
+        ? (float) man * (1.0f / 512.0f)
+        : fp32_from_bits(((exp + 120) << 23) | (man << 20));
+    // set the sign bit without a branch, the sign of real data is random
+    return fp32_from_bits(fp32_to_bits(value) | ((uint32_t) (x & 0x80) << 24));
 }
 
 static inline int ggml_round_to_nearest_even(float x) {
