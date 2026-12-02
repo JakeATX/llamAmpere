@@ -195,18 +195,13 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
         // so it is idle here unless LLAMA_PINHOST=auto is set by hand). 8ink and 12ink keep PINHOST=auto.
         ink10.env.erase(std::remove_if(ink10.env.begin(), ink10.env.end(),
                 [](const std::pair<std::string, std::string> & kv) { return kv.first == "LLAMA_PINHOST"; }), ink10.env.end());
-        // fork (UBLOAN default, Jake 12-01): prompt ceiling 2048 rows with the SJ ring + window cache sized for the
-        // 1024-row decode step (LLAMA_UBLOAN=1), so the 2048 step does not cost decode expert cache. vs fixed -ub 2048:
-        // decode +4.33%, prefill -2.15% (TQU-UBLOAN-10ink-vs2048); Jake accepted the prefill trade.
-        // Kill switch: LLAMA_UBLOAN=0 -ub 1024 (LLAMA_UBLOAN=0 alone leaves the plain ub-2048 ceiling).
-        set_opt(ink10, "--ubatch-size", "2048");
-        ink10.env.push_back({"LLAMA_UBLOAN", "1"});
-        ink10.version = "2026-12-02.1"; // UBLOAN on, PINHOST held
+        // UBLOAN (LLAMA_UBLOAN=1 -ub 2048) stays opt-in here until its KLD rows run with UBLOAN engaged (COORD 12-02)
+        ink10.version = "2026-12-02.2"; // PINHOST held
         auto ink12 = ink8;
         ink12.name = "12ink";
         set_ctx(ink12, "262144");
         // 12 GB has room for the 2,048-row prompt step (INKSTREAM 11-23, X2 at 11,264, ladder reaches 2,048 rows: 100K
-        // prefill 968 tok/s); 8 GB stays at 1024 (the 2,048 step does not fit); 10ink reaches it with UBLOAN (above)
+        // prefill 968 tok/s); 8/10 GB stay at 1024 (the 2,048 step does not fit: 10ink needs 3,028 vs 1,408 MiB free; LLAMA_UBLOAN=1 -ub 2048 opt-in)
         set_opt(ink12, "--ubatch-size", "2048");
         // fork (INKB1 on 12 GB): one layer-major call per prompt (LLAMA_INK_B1=1, -b 16384) streams each visit's experts
         // once for all of its ubatches instead of once per ubatch, with in-call checkpoints so a checkpoint spot does
@@ -217,10 +212,7 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
         // 2,249 tok/s, so resident core layers stay off. Kill switch: LLAMA_INK_B1=0 -b 4096.
         set_opt(ink12, "--batch-size", "16384");
         ink12.env.push_back({"LLAMA_INK_B1", "1"});
-        // fork (UBLOAN default, Jake 12-01): 12ink already runs -ub 2048; LLAMA_UBLOAN=1 sizes the SJ ring + window cache
-        // for the 1024-row decode step (rings at -ub cost ~224 MiB of decode expert cache). Kill switch: LLAMA_UBLOAN=0.
-        ink12.env.push_back({"LLAMA_UBLOAN", "1"});
-        ink12.version = "2026-12-02.1"; // ARENAFLIP defaults (ink8 table) + UBLOAN
+        ink12.version = "2026-12-01.1"; // ARENAFLIP defaults (ink8 table); UBLOAN opt-in (LLAMA_UBLOAN=1)
         // fork (INKSTACK): Inkling 2 Mini on a 24 GB card, one slot, the whole model on the GPU, DSpark drafter on.
         // -b 2048 -ub 1024 (ladder on): at -c 262144 the NQ file runs out of VRAM at ub 2048 (rc8b boot check, RELREADY),
         // and --parallel 1 keeps the server from picking 4 slots + a unified KV (500 on the first 262K request).
