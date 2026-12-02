@@ -106,11 +106,13 @@ replace `-m /path/to/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI4.gguf` with
 
 ## Docker (Linux)
 
-From the next release on, each release also ships a Linux image at `ghcr.io/jakeatx/llamampere` (tags: the release tag, e.g. `v0.8`, and `latest`). It is the Linux release tar on a slim Ubuntu 22.04 base: CUDA 12.4 runtime, cuBLAS and the GCC runtime are inside, so the host only needs an NVIDIA driver R550 or newer and the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html). Windows stays the zip.
+From v0.8 on, each release also ships a Linux image at `ghcr.io/jakeatx/llamampere`, tagged `server-cuda12-<release>`
+(e.g. `server-cuda12-v0.8`). It is built from the release commit with the same toolchain as the Linux tar (CUDA 12.4,
+g++-13, Ubuntu 22.04); the host only needs an NVIDIA driver R550 or newer and the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html). Windows stays the zip.
 
 ```bash
-docker run --gpus all -v /path/to/models:/models -p 8080:8080 \
-  ghcr.io/jakeatx/llamampere:latest -m /models/model.gguf --preset 24dense
+docker run --gpus all --ulimit memlock=-1 --ipc=host -v /path/to/models:/models -p 8080:8080 \
+  ghcr.io/jakeatx/llamampere:server-cuda12-v0.8 -m /models/model.gguf --preset 24dense
 ```
 
 The entrypoint is `llama-server`, listening on `0.0.0.0:8080` inside the container; everything after the image name is passed to it, so the flags and card presets are the same as in the quick start above. Then open `http://localhost:8080`. To build the image yourself from source, see [.devops/llamampere-cuda.Dockerfile](../.devops/llamampere-cuda.Dockerfile).
