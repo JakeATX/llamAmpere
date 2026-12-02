@@ -66,16 +66,20 @@ int main(int argc, char ** argv) {
     }
     uint64_t dA = 1469598103934665603ULL, dB = dA; long diff = 0, bad_utf8 = 0;
     for (size_t i = 0; i < items.size(); ++i) {
-        std::vector<std::string> a, b;
-        try { a = unicode_regex_split(items[i], { GPT4O }, false); b = unicode_regex_split(items[i], { "(?:" + GPT4O + ")" }, false); }
-        catch (const std::exception &) { ++bad_utf8; continue; } // a chunk cut inside a UTF-8 sequence
-        const uint64_t ha = fnv(a), hb = fnv(b);
+        // each path in its own try: a throw (MSVC std::regex caps its recursion and throws on long matches; a chunk cut
+        // inside a UTF-8 sequence throws on both) gets hash 0, an ERR line, and counts as a difference when only one throws
+        std::vector<std::string> a, b; bool ea = false, eb = false;
+        try { a = unicode_regex_split(items[i], { GPT4O }, false); } catch (const std::exception & e) { ea = true; fprintf(stdout, "ERR item %zu A %s\n", i, e.what()); }
+        try { b = unicode_regex_split(items[i], { "(?:" + GPT4O + ")" }, false); } catch (const std::exception & e) { eb = true; fprintf(stdout, "ERR item %zu B %s\n", i, e.what()); }
+        if (ea && eb) { ++bad_utf8; }
+        const uint64_t ha = ea ? 0 : fnv(a), hb = eb ? 0 : fnv(b);
         dA = (dA ^ ha) * 1099511628211ULL; dB = (dB ^ hb) * 1099511628211ULL;
         if (ha != hb) { ++diff; if (diff <= 5) { fprintf(stdout, "DIFF item %zu\n", i); } }
         fprintf(stdout, "ITEM %zu %016llx %016llx\n", i, (unsigned long long) ha, (unsigned long long) hb);
+        if (i % 1000 == 0) { fflush(stdout); }
     }
     const char * g = getenv("LLAMA_TOKENIZER_GENERIC_REGEX");
-    fprintf(stdout, "SUMMARY items %zu skipped %ld generic_env %s digest_dispatch %016llx digest_stdregex %016llx differ %ld\n",
+    fprintf(stdout, "SUMMARY items %zu both_threw %ld generic_env %s digest_dispatch %016llx digest_stdregex %016llx differ %ld\n",
             items.size(), bad_utf8, g ? g : "unset", (unsigned long long) dA, (unsigned long long) dB, diff);
     return diff ? 1 : 0;
 }

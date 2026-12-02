@@ -29,6 +29,7 @@ jobs:
           cmake --build build --config Release -j 4 --target test-unicode test-gpt4o-fuzz
 
       - name: test-unicode (splitter and std::regex modes)
+        continue-on-error: true   # a std::regex-mode failure is the interesting case: keep going to the fuzz + upload
         shell: pwsh
         run: |
           $b = Get-ChildItem -Recurse build -Filter test-unicode.exe | Select-Object -First 1
@@ -46,8 +47,10 @@ jobs:
           & $f 200000 7 @inp > win_generic.txt; $rc2 = $LASTEXITCODE
           Get-Content win_unset.txt -Tail 1; Get-Content win_generic.txt -Tail 1
           "rc unset=$rc1 generic=$rc2"
+          if ($rc1 -or $rc2) { throw "split fuzz: splitter and std::regex differ (unset rc=$rc1, generic rc=$rc2); results uploaded" }
 
       - name: Upload
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: inksplit-win
