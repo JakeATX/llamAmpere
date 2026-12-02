@@ -124,6 +124,9 @@ void llama_model_qwen35::load_arch_hparams(llama_model_loader & ml) {
     }
 
     // fork (LOOPQ): looped core, opt-in by the file's loop keys; T = 1 leaves every count and slot as in a stock file
+    if (arch == LLM_ARCH_QWEN35) {
+        llama_lsa_clear_layer_alias(); // fork (LOOPSC): no alias left over from an earlier looped load in this process
+    }
     if (arch == LLM_ARCH_QWEN35 && ml.get_key(LLM_KV_LOOP_START, loop_start, false)) {
         ml.get_key(LLM_KV_LOOP_END,              loop_end);
         ml.get_key(LLM_KV_LOOP_COUNT,            loop_T);
@@ -183,16 +186,20 @@ void llama_model_qwen35::load_arch_hparams(llama_model_loader & ml) {
             for (int il = loop_n_phys; il < (int) hparams.n_layer(); ++il) {
                 copy_slot(il, loop_phys(il));
             }
-            // fork (LOOPSC): LSA on the pass slots: each slot reads the map rows of the core layer it repeats, so its KV
-            // takes the same sparse long-context path (host body, resident slots) as that layer. Without the alias the
-            // slots have no map entry and run dense attention with the whole body on the card. Off: LLAMA_LOOP_LSA=0.
+            // fork (LOOPSC, opt-in LLAMA_LOOP_LSA=1): LSA on the pass slots: each slot reads the map rows (and LSA layer
+            // list / keep overrides) of the core layer it repeats, so its KV takes that layer's sparse long-context path (host
+            // body, resident slots). The map was fit on pass-0 keys/queries; pass slots add the loop LoRA and the mixer input,
+            // so this is an approximation until measured. Default (unset/0): the slots have no map entry and run dense
+            // attention with the whole body on the card.
             const char * le = getenv("LLAMA_LOOP_LSA");
-            const bool loop_lsa = !(le && le[0] == '0');
-            for (int il = loop_n_phys; il < (int) hparams.n_layer(); ++il) {
-                llama_lsa_set_layer_alias(il, loop_lsa ? loop_phys(il) : -1);
+            const bool loop_lsa = le && le[0] == '1';
+            if (loop_lsa) {
+                for (int il = loop_n_phys; il < (int) hparams.n_layer(); ++il) {
+                    llama_lsa_set_layer_alias(il, loop_phys(il));
+                }
             }
             LLAMA_LOG_WARN("%s: [LOOPSC] LSA map alias %s for pass slots %d..%d (core layers %u..%u)\n", __func__,
-                    loop_lsa ? "on" : "off (LLAMA_LOOP_LSA=0)", loop_n_phys, (int) hparams.n_layer() - 1, loop_start, loop_end - 1);
+                    loop_lsa ? "on" : "off (LLAMA_LOOP_LSA=1 turns it on)", loop_n_phys, (int) hparams.n_layer() - 1, loop_start, loop_end - 1);
         }
     }
 }

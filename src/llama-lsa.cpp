@@ -554,6 +554,30 @@ std::string llama_lsa_describe() {
     return llama_lsa_describe_cfg(llama_lsa_cfg());
 }
 
+// fork (LOOPSC): looped-core pass slots read the map of the physical core layer they repeat (llama_lsa_set_layer_alias)
+static std::mutex         g_lsa_alias_mtx;
+static std::map<int, int> g_lsa_alias;
+
+void llama_lsa_clear_layer_alias() {
+    std::lock_guard<std::mutex> lk(g_lsa_alias_mtx);
+    g_lsa_alias.clear();
+}
+
+void llama_lsa_set_layer_alias(int slot, int phys) {
+    std::lock_guard<std::mutex> lk(g_lsa_alias_mtx);
+    if (phys < 0) {
+        g_lsa_alias.erase(slot);
+    } else {
+        g_lsa_alias[slot] = phys;
+    }
+}
+
+static int lsa_map_layer(int il) {
+    std::lock_guard<std::mutex> lk(g_lsa_alias_mtx);
+    const auto it = g_lsa_alias.find(il);
+    return it == g_lsa_alias.end() ? il : it->second;
+}
+
 bool llama_lsa_config::layer_enabled(int il) const {
     if (layers.empty()) {
         return true;
@@ -569,7 +593,7 @@ bool llama_lsa_config::layer_enabled(int il) const {
             }
         }
     });
-    return ids.count(il) != 0;
+    return ids.count(lsa_map_layer(il)) != 0; // fork (LOOPSC): a pass slot follows its core layer
 }
 
 double llama_lsa_config::keep_frac_for(int il) const {
@@ -623,6 +647,7 @@ double llama_lsa_config::keep_frac_for(int il, double base) const {
     if (keep_frac_layers.empty()) {
         return base;
     }
+    il = lsa_map_layer(il); // fork (LOOPSC): a pass slot follows its core layer
     static std::once_flag once;
     static std::map<int, double> fr;
     std::call_once(once, [this] {
@@ -707,25 +732,6 @@ static std::array<uint8_t, SHA256_DIGEST_SIZE> lsa_map_identity() {
         throw std::runtime_error("cannot identify the LSA map for prompt-cache state");
     }
     return m.identity;
-}
-
-// fork (LOOPSC): looped-core pass slots read the map of the physical core layer they repeat (llama_lsa_set_layer_alias)
-static std::mutex         g_lsa_alias_mtx;
-static std::map<int, int> g_lsa_alias;
-
-void llama_lsa_set_layer_alias(int slot, int phys) {
-    std::lock_guard<std::mutex> lk(g_lsa_alias_mtx);
-    if (phys < 0) {
-        g_lsa_alias.erase(slot);
-    } else {
-        g_lsa_alias[slot] = phys;
-    }
-}
-
-static int lsa_map_layer(int il) {
-    std::lock_guard<std::mutex> lk(g_lsa_alias_mtx);
-    const auto it = g_lsa_alias.find(il);
-    return it == g_lsa_alias.end() ? il : it->second;
 }
 
 bool llama_lsa_map_has_layer(int il) {
