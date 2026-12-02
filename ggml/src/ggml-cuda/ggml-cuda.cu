@@ -2801,33 +2801,44 @@ static void * ggml_cuda_host_malloc(size_t size) {
     return ptr;
 }
 
-// fork HOSTREUSE: a freed pinned compute buffer is kept (one block, the larger) and handed back whole when the next
-// request fits, so a per-request scheduler re-reserve skips cudaFreeHost + cudaMallocHost (~0.5 ms per MiB).
-// GGML_CUDA_HOST_REUSE=0 turns it off.
+// fork HOSTREUSE: a freed pinned compute buffer (usage COMPUTE only) is kept, one block, the larger, and handed back
+// when the next host allocation needs 1/4..1x of it, so a per-request scheduler re-reserve skips cudaFreeHost +
+// cudaMallocHost (~0.5 ms per MiB each way on HOME). The buffer reports the requested size; the true size is
+// remembered for the one block on loan. GGML_CUDA_HOST_REUSE=0 (or off/false) turns it off.
 static std::mutex g_host_reuse_mu;
-static void *     g_host_reuse_ptr  = nullptr;
+static void *     g_host_reuse_ptr  = nullptr; // kept block
 static size_t     g_host_reuse_size = 0;
+static void *     g_host_lent_ptr   = nullptr; // kept block on loan, with its true size
+static size_t     g_host_lent_size  = 0;
 
 static void ggml_backend_cuda_host_reuse_free_buffer(ggml_backend_buffer_t buffer) {
-    static const bool on = [] { const char * e = getenv("GGML_CUDA_HOST_REUSE"); return !(e && e[0] == '0'); }();
+    static const bool on = [] { std::string v = getenv("GGML_CUDA_HOST_REUSE") ? getenv("GGML_CUDA_HOST_REUSE") : "";
+        for (char & c : v) { c = (char) tolower((unsigned char) c); }
+        return v != "0" && v != "off" && v != "false"; }();
     std::lock_guard<std::mutex> lock(g_host_reuse_mu);
-    if (!on || buffer->size <= g_host_reuse_size) {
+    size_t size = buffer->size;
+    if (buffer->context == g_host_lent_ptr) { size = g_host_lent_size; g_host_lent_ptr = nullptr; g_host_lent_size = 0; }
+    if (!on || buffer->usage != GGML_BACKEND_BUFFER_USAGE_COMPUTE || size <= g_host_reuse_size) {
         CUDA_CHECK(cudaFreeHost(buffer->context));
         return;
     }
-    CUDA_CHECK(cudaDeviceSynchronize()); // cudaFreeHost would have synchronized; keep that ordering for the reuse
+    int cur = 0; CUDA_CHECK(cudaGetDevice(&cur)); // cudaFreeHost would have waited; wait on every card before the reuse
+    for (int d = 0; d < ggml_cuda_info().device_count; d++) { CUDA_CHECK(cudaSetDevice(d)); CUDA_CHECK(cudaDeviceSynchronize()); }
+    CUDA_CHECK(cudaSetDevice(cur));
     if (g_host_reuse_ptr) { CUDA_CHECK(cudaFreeHost(g_host_reuse_ptr)); }
     g_host_reuse_ptr  = buffer->context;
-    g_host_reuse_size = buffer->size;
+    g_host_reuse_size = size;
 }
 
 static ggml_backend_buffer_t ggml_backend_cuda_host_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
     {
         std::lock_guard<std::mutex> lock(g_host_reuse_mu);
-        if (g_host_reuse_ptr && size <= g_host_reuse_size && size >= g_host_reuse_size / 8) { // small pins never take a big block
-            ggml_backend_buffer_t buffer = ggml_backend_cpu_buffer_from_ptr(g_host_reuse_ptr, g_host_reuse_size);
+        if (g_host_reuse_ptr && size <= g_host_reuse_size && size >= g_host_reuse_size / 4 && !g_host_lent_ptr) {
+            ggml_backend_buffer_t buffer = ggml_backend_cpu_buffer_from_ptr(g_host_reuse_ptr, size);
             buffer->buft = buft;
             buffer->iface.free_buffer = ggml_backend_cuda_host_reuse_free_buffer;
+            g_host_lent_ptr  = g_host_reuse_ptr;
+            g_host_lent_size = g_host_reuse_size;
             g_host_reuse_ptr  = nullptr;
             g_host_reuse_size = 0;
             return buffer;
