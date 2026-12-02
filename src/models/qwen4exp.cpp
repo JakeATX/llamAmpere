@@ -2778,12 +2778,21 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
     // fork (LOOPQFN): a pass slot whose batch the MoE cache does not serve gets its own host-expert leaves (same data,
     // strides, buffer and name). The scheduler copies a host weight to the GPU once per graph and keeps that copy until
     // its last use, so shared leaves would hold every core layer's experts on the GPU from pass 0 to pass 1 (+13.7 GB
-    // measured for 16 layers); own leaves are copied again and freed per visit. Registries keyed on the data pointer
-    // (hot bank, arena) still match.
+    // measured for 16 layers) and pass 1 would read the experts pass 0 uploaded; own leaves are copied again and freed
+    // per visit. The hot bank and the arena key on the data pointer and still match; the Hadamard table keys on the
+    // tensor, so Hadamard-rotated experts are refused with the loop. Cache lookups by tensor (in-card copies, PEERX)
+    // miss the new leaves: prompt speed only.
     const auto & qmf = static_cast<const llama_model_qwen4exp &>(model);
     ggml_tensor * exps[4] = { model.layers[il].ffn_up_exps, model.layers[il].ffn_gate_exps, model.layers[il].ffn_down_exps,
                               model.layers[il].ffn_gate_up_exps };
-    if (qmf.loop_phys(il) != il && !(moe_cache && moe_cache->get_slot_map(il, cur->ne[1], n_expert_used, false))) {
+    bool cache_serves = moe_cache && moe_cache->get_slot_map(il, cur->ne[1], n_expert_used, false);
+    for (ggml_tensor * w : exps) {
+        cache_serves = cache_serves && (w == nullptr || moe_cache->get_experts(w) != nullptr);
+    }
+    if (qmf.loop_phys(il) != il && !cache_serves) {
+        if (!model.hadamard_inverses.empty()) {
+            GGML_ABORT("qwen4exp loop: Hadamard-rotated weights are not supported with the looped core");
+        }
         for (ggml_tensor *& w : exps) {
             if (w == nullptr || w->buffer == nullptr || !ggml_backend_buffer_is_host(w->buffer)) {
                 continue;
