@@ -16,21 +16,13 @@ ARG NODE_VERSION=24
 FROM docker.io/node:$NODE_VERSION AS web
 
 ARG APP_VERSION
-# true builds the UI with sharing conversations to Hugging Face, as the llama-server images do
-ARG VITE_PUBLIC_HUGGING_FACE=false
 
-WORKDIR /app/ui/apps/chat
+WORKDIR /app/tools/ui
 
-COPY ui/apps/chat/package.json ui/apps/chat/package-lock.json ./
+COPY tools/ui/package.json tools/ui/package-lock.json ./
 RUN npm ci
 
-COPY ui/apps/chat/ ./
-# the app compiles Llama UI, Llama Voice, the harness and Llama Hugging Face from their sources next to it
-COPY ui/lib/ui/package.json /app/ui/lib/ui/package.json
-COPY ui/lib/ui/src/lib/ /app/ui/lib/ui/src/lib/
-COPY ui/lib/voice/src/ /app/ui/lib/voice/src/
-COPY ui/lib/harness/src/ /app/ui/lib/harness/src/
-COPY ui/lib/huggingface/src/ /app/ui/lib/huggingface/src/
+COPY tools/ui/ ./
 RUN LLAMA_BUILD_NUMBER="$APP_VERSION" npm run build
 
 FROM ${BASE_CUDA_DEV_CONTAINER} AS build
@@ -48,7 +40,7 @@ WORKDIR /app
 
 COPY . .
 
-COPY --from=web /app/ui/apps/chat/dist ui/apps/chat/dist
+COPY --from=web /app/tools/ui/dist tools/ui/dist
 
 RUN if [ "${CUDA_DOCKER_ARCH}" != "default" ]; then \
     export CMAKE_ARGS="-DCMAKE_CUDA_ARCHITECTURES=${CUDA_DOCKER_ARCH}"; \

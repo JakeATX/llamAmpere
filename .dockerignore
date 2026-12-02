@@ -10,7 +10,7 @@
 
 build*/
 
-ui/apps/chat/node_modules/
+tools/ui/node_modules/
 
 models/*
 
