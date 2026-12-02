@@ -187,6 +187,7 @@ static void ggml_cuda_q8p_to_blocks(const ggml_tensor * t) {
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include "path-log.cuh"
 #include <cctype>
 #include <charconv>
 #include <cinttypes>
@@ -4107,6 +4108,7 @@ static ggml_type ggml_cuda_mul_mat_cublas_compute_type(const ggml_backend_cuda_c
 }
 
 static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    ggml_cuda_path_log("cublas", src0, src1->ne[1] * src1->ne[2] * src1->ne[3]);   // KLM-TYPECOV (GGML_CUDA_PATH_LOG=1)
     const ggml_type compute_type = ggml_cuda_mul_mat_cublas_compute_type(ctx, src0, src1, dst);
 
     constexpr size_t max_src0_convert_size = 512ull * 1024 * 1024;
@@ -21331,6 +21333,12 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                 GGML_ASSERT(concurrent_events.find(root_node) == concurrent_events.end());
                 concurrent_events.emplace(root_node, std::move(concurrent_event));
                 GGML_LOG_DEBUG("Adding stream at node %s %p\n", root_node->name, root_node);
+                {   // [KLM-STREAMS] one engage line per process for A/B rows (the DEBUG line above is not in a default server log)
+                    static std::atomic_flag graph_opt_logged = ATOMIC_FLAG_INIT;
+                    if (!graph_opt_logged.test_and_set(std::memory_order_relaxed)) {
+                        GGML_LOG_INFO("GRAPH_OPT: concurrent streams engaged (first fork at node %s)\n", root_node->name);
+                    }
+                }
                 concurrent_node_ranges.emplace_back(fork_node_idx, join_node_idx);
 
                 // interleave tensors to extend lifetimes so that ggml graph doesn't recycle them

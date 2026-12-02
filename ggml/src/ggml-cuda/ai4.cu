@@ -1,5 +1,6 @@
 // AI+ unit types (AITk_U) CUDA backend entry: reference and fast-path matmul dispatch.
 #include "ai4-mm.cuh"
+#include "path-log.cuh"
 #include "wstable.cuh"
 #include "inksituq.cuh"
 #include "ai4.cuh"
@@ -2000,6 +2001,7 @@ void ggml_cuda_mul_mat_ai4(ggml_backend_cuda_context & ctx, const ggml_tensor * 
     const int64_t T = src1->ne[1] * src1->ne[2] * src1->ne[3];
 
     if (ai4_ref_only_type(src0->type)) {
+        ggml_cuda_path_log("ai4-ref", src0, T);   // KLM-TYPECOV (GGML_CUDA_PATH_LOG=1)
         // rate-k reference: rotated-basis reconstruct x int8-emulated rotated activations (the W4A8 path's arithmetic up to
         // summation order); GGML_CUDA_AI4_REF=1: original basis x f32 activations. Slabbed so the f32 buffer stays bounded.
         ai4_ref_gemm(ctx, src0, (const float *) src1->data, (float *) dst->data, M, T, K, !ai4_ref(), false);
@@ -2859,6 +2861,7 @@ void ggml_cuda_mul_mat_id_ai4(ggml_backend_cuda_context & ctx, const ggml_tensor
     const bool ref_path = !ai4_fast_ok(ctx) || ai4_id_ref_only_type(src0->type);
 
     if (ref_path) {
+        ggml_cuda_path_log("ai4-id-ref", src0, n_tok);   // KLM-TYPECOV (GGML_CUDA_PATH_LOG=1)
         if (!y_into) {
             ai4_zero_skipped(ids, n_used, n_tok, n_expert, M, y_out, stream);
         }

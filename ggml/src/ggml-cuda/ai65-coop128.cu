@@ -101,6 +101,17 @@ static bool ai65nl_coop_bm64_sk_on() {
     return on;
 }
 
+// [KLM-AI65SK] GGML_CUDA_AI65NL_SK_MAX (default 4 = unchanged): upper bound on the bm64 split-K count. The split planes are summed
+// with float atomicAdd into a zeroed output; with 2 planes that is 0 + a + b in either order (bitwise equal), with 3-4 the result
+// depends on arrival order. =2 makes the bm64 split-K path run-to-run deterministic (opt-in until a speed screen says it costs nothing).
+static int ai65nl_coop_sk_max() {
+    static const int v = [] {
+        const int e = ai65nl_coop_env_int("GGML_CUDA_AI65NL_SK_MAX", 4);
+        return e < 1 ? 1 : (e > 4 ? 4 : e);
+    }();
+    return v;
+}
+
 static bool ai65nl_coop_group_on() {
     static const bool on = ai65nl_coop_env_int("GGML_CUDA_AI65NL_COOP_GROUP", 1) != 0;
     return on;
@@ -2066,6 +2077,9 @@ static void ai65nl_dense_dispatch_prequant(
             } else if (base_cta == 256 && nk >= 48 && M <= 8192) {
                 split_k = 2;
             }
+        }
+        if (split_k > ai65nl_coop_sk_max()) {
+            split_k = ai65nl_coop_sk_max();   // KLM-AI65SK: <= 2 = deterministic atomic sum (see ai65nl_coop_sk_max)
         }
         if (bm64_bn == 64) {
             if (stages == 2) launch_ai65nl_gemm_v2_bm64<64, 2>(Wp, q_buf, s_buf, Yp, M, static_cast<int>(M), nt, static_cast<int>(K), bm64_yb, split_k, lut_mode, device, stream);
