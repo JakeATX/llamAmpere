@@ -1674,7 +1674,8 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
     // order are v0.6.3's exactly. MoE: with args.tiles_v063 ntiles_dst also equals v0.6.3's per-expert grid
     // (GGML_CUDA_MMQ_ID_SK_UPSTREAM=1 = upstream). Dense: GGML_CUDA_MMQ_SK_UPSTREAM=1 = upstream's min(nsm, nwork).
     const bool grid_v063 = args.ids_dst ? args.tiles_v063 : !ggml_cuda_mmq_sk_upstream();
-    int nblocks_stream_k = (GGML_CUDA_CC_IS_NVIDIA(cc) && tiles_efficiency_percent >= 90) || (args.ids_dst && ggml_cuda_mmq_id_tiled()) ? ntiles_dst :
+    // MCDET: tiled test first so the ENGAGED line prints on the first expert launch even when the efficiency test alone picks the same grid
+    int nblocks_stream_k = (args.ids_dst && ggml_cuda_mmq_id_tiled()) || (GGML_CUDA_CC_IS_NVIDIA(cc) && tiles_efficiency_percent >= 90) ? ntiles_dst :
         (grid_v063 ? nsm : std::min(nsm, nwork));
     // [PARW] a few output tiles over a long K (the 48-row GDN gate projections at verify widths 9..32 are ONE tile):
     // nsm CTAs leave most of them without a K iteration and the fixup's last CTA walks every earlier CTA serially
