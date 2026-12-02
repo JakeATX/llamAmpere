@@ -97,18 +97,19 @@ newer). Flags, presets and model files are the same as on Linux; run `llama-serv
 
 ## What's new in v0.8
 
-- **Small cards faster.** 12 GB Inkling: +9.1% decode and +91% prompt reading vs v0.7.5.1 (new 12 GB file and
-  one-pass prompt reading). Experts in page-locked RAM then add +25% decode on 8 GB, +18% on 12 GB and +4.7% on 10 GB. ¹
-- **Two cards, near-lossless:** `--split-mode tensor` on Qwen3.8 27B drifts KLD 0.000445 from one card. Set
-  `LLAMA_SM_TENSOR_EXACT=1` for output that matches one card (KLD 0.000000), at 7 to 14% slower decode at 100K.
+- **Small Inkling cards faster.** Experts sit in page-locked RAM (Linux, when RAM allows): decode +25% on 8 GB, +18% on
+  12 GB, +14% on 10 GB. A new 12 GB file with chunked prompt reading: +9.1% decode, +91% prompt reading vs v0.7.5.1. ¹
+- **Two cards, near-lossless:** `--split-mode tensor` on Qwen3.8 27B drifts KLD 0.000445 from one card;
+  `LLAMA_SM_TENSOR_EXACT=1` matches one card at 7 to 14% slower decode (2x RTX 3090 at 300 W, 100K-token prompt).
 - **Looped models (opt-in):** Qwen3.8 27B looped files (`LLAMA_LOOP_PASSES`) and Flash-Next loop adapters
-  (`LLAMA_LOOP_ADAPTER`). A separate MTP drafter on two cards with layer split now sits on one card instead of being split.
-- **Quicker short chats on 27B:** no buffer rebuild and no ~1 GB pinned-buffer re-allocation per request (about 0.25 s
-  per turn). Caught up with upstream llama.cpp (12-02).
-- Images and Windows work on every preset. Blackwell (RTX 50-series) builds compile but are untuned and untested on a GPU.
-- Full list: [changelog](docs/CHANGELOG.md#whats-new-in-v08). [Release notes](https://github.com/JakeATX/llamAmpere/releases/tag/v0.8).
+  (`LLAMA_LOOP_ADAPTER`). On two cards with layer split, a separate MTP drafter now sits on one card.
+- **Quicker 27B follow-up turns:** the pinned host buffer is kept between requests, about 0.2 s faster per turn than
+  v0.7.5.2 (RTX 3090 Ti, 350 W, 3K-token chats). Caught up with upstream llama.cpp (12-02).
+- Linux, Windows and image input as before. Blackwell (RTX 50-series): source builds compile (no download), untuned, not run on a GPU.
+- Details: [changelog](docs/CHANGELOG.md#whats-new-in-v08), [release notes](https://github.com/JakeATX/llamAmpere/releases/tag/v0.8).
 
-¹ RTX 3090 Ti at 350 W with memory limited to the target card, 100K-token prompt, 6 runs each, drafter off.
+¹ 100K-token prompts, 6 runs per arm, drafter off, memory capped to the card. RTX 3090 Ti at 350 W, except the 12 GB
+page-locked row (rented RTX 3090, 300 W). Each number is its own A/B; they were not added up.
 
 ## Links
 
