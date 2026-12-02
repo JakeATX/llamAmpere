@@ -6,6 +6,7 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <map>
 #include <regex>
 #include <stdexcept>
@@ -1375,6 +1376,233 @@ static std::vector<size_t> unicode_regex_split_custom_raon(const std::string & t
     return bpe_offsets;
 }
 
+// GPT4O system regex (LLAMA_VOCAB_PRE_TYPE_GPT4O, MINIMAX_M2, GRANITE_EMB_MULTI):
+// "[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))*((?=[\p{L}\p{M}])([^A-Z]))+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))+((?=[\p{L}\p{M}])([^A-Z]))*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+// Hand-written scanner, ported from upstream llama.cpp PR #28054 (aapakhomov) with the \p{M} lookahead
+// adaptation posted in that PR's thread. It reproduces the std::regex fallback split exactly, including the
+// fallback's collapsed categories: ASCII keeps ASCII meaning (\s = 9-13 and space), non-ASCII whitespace wins
+// over its category, and only the exact categories L (with or without case), M and N count; a codepoint whose
+// category carries an extra case bit (e.g. Nl with Other_Uppercase, Mn with Other_Lowercase) or no category is
+// "other". Set LLAMA_TOKENIZER_GENERIC_REGEX=1 to use the std::regex path instead.
+enum : uint8_t {
+    GPT4O_L   = 1,  // \p{L}
+    GPT4O_M   = 2,  // \p{M}
+    GPT4O_N   = 4,  // \p{N}
+    GPT4O_WS  = 8,  // \s
+    GPT4O_AUP = 16, // A-Z
+    GPT4O_ALO = 32, // a-z
+};
+
+static uint8_t unicode_gpt4o_class(const uint32_t cpt) {
+    if (cpt < 128) {
+        if ('A' <= cpt && cpt <= 'Z') { return GPT4O_L | GPT4O_AUP; }
+        if ('a' <= cpt && cpt <= 'z') { return GPT4O_L | GPT4O_ALO; }
+        if ('0' <= cpt && cpt <= '9') { return GPT4O_N; }
+        if (cpt == ' ' || (0x09 <= cpt && cpt <= 0x0D)) { return GPT4O_WS; }
+        return 0;
+    }
+    const auto flags = unicode_cpt_flags_from_cpt(cpt);
+    if (flags.is_whitespace) {
+        return GPT4O_WS;
+    }
+    const uint32_t ucat = flags.as_uint() & (unicode_cpt_flags::MASK_CATEGORIES | unicode_cpt_flags::UPPERCASE | unicode_cpt_flags::LOWERCASE);
+    switch (ucat) {
+        case unicode_cpt_flags::LETTER:
+        case unicode_cpt_flags::LETTER | unicode_cpt_flags::UPPERCASE:
+        case unicode_cpt_flags::LETTER | unicode_cpt_flags::LOWERCASE:
+            return GPT4O_L;
+        case unicode_cpt_flags::ACCENT_MARK:
+            return GPT4O_M;
+        case unicode_cpt_flags::NUMBER:
+            return GPT4O_N;
+        default:
+            return 0;
+    }
+}
+
+static bool unicode_gpt4o_use_generic() {
+    static const bool generic = [] {
+        const char * e = getenv("LLAMA_TOKENIZER_GENERIC_REGEX");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return generic;
+}
+
+static std::vector<size_t> unicode_regex_split_custom_gpt4o(const std::string & text, const std::vector<size_t> & offsets) {
+    std::vector<size_t> bpe_offsets; // store the offset of each word
+    bpe_offsets.reserve(offsets.size()); // Reserve memory for the approximate size
+
+    const auto cpts = unicode_cpts_from_utf8(text);
+
+    std::vector<uint8_t> cls(cpts.size());
+    for (size_t i = 0; i < cpts.size(); ++i) {
+        cls[i] = unicode_gpt4o_class(cpts[i]);
+    }
+
+    size_t start = 0;
+    for (auto offset : offsets) {
+        const size_t offset_ini = start;
+        const size_t offset_end = start + offset;
+        assert(offset_end <= cpts.size());
+        start = offset_end;
+
+        static const uint32_t OUT_OF_RANGE = 0xFFFFFFFF;
+        auto _get_cpt = [&] (const size_t pos) -> uint32_t {
+            return (offset_ini <= pos && pos < offset_end) ? cpts[pos] : OUT_OF_RANGE;
+        };
+        auto _get_cls = [&] (const size_t pos) -> uint8_t {
+            return (offset_ini <= pos && pos < offset_end) ? cls[pos] : 0;
+        };
+        // the regex approximates the case classes with ASCII case:
+        // ((?=[\p{L}\p{M}])([^a-z])) is a letter or mark that is not a-z
+        // ((?=[\p{L}\p{M}])([^A-Z])) is a letter or mark that is not A-Z
+        // so a non-ASCII letter or a mark belongs to both classes
+        auto _is_lm = [&] (const size_t pos) -> bool {
+            return (_get_cls(pos) & (GPT4O_L | GPT4O_M)) != 0;
+        };
+        auto _is_upper = [&] (const size_t pos) -> bool {
+            const uint8_t c = _get_cls(pos);
+            return (c & (GPT4O_L | GPT4O_M)) && !(c & GPT4O_ALO);
+        };
+        auto _is_lower = [&] (const size_t pos) -> bool {
+            const uint8_t c = _get_cls(pos);
+            return (c & (GPT4O_L | GPT4O_M)) && !(c & GPT4O_AUP);
+        };
+        // [^\s\p{L}\p{N}] inside the chunk (marks and "other" included)
+        auto _is_other = [&] (const size_t pos) -> bool {
+            return (offset_ini <= pos && pos < offset_end) && !(cls[pos] & (GPT4O_WS | GPT4O_L | GPT4O_N));
+        };
+
+        size_t _prev_end = offset_ini;
+        auto _add_token = [&] (const size_t end) -> size_t {
+            assert(_prev_end <= end && end <= offset_end);
+            size_t len = end - _prev_end;
+            if (len > 0) {
+                bpe_offsets.push_back(len);
+            }
+            _prev_end = end;
+            return len;
+        };
+
+        for (size_t pos = offset_ini; pos < offset_end; /*pos++*/ ) {
+            const uint32_t cpt = _get_cpt(pos);
+            const uint8_t  c   = _get_cls(pos);
+
+            // regex: [^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))*((?=[\p{L}\p{M}])([^A-Z]))+(?:'[sS]|...)?
+            //        [^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))+((?=[\p{L}\p{M}])([^A-Z]))*(?:'[sS]|...)?
+            // a leading mark may be taken as the optional prefix or as the first letter: both give the same end
+            const bool is_prefix = !(cpt == '\r' || cpt == '\n' || (c & (GPT4O_L | GPT4O_N)));
+            if (_is_lm(pos) || (is_prefix && _is_lm(pos + 1))) {
+                const size_t ini = pos + !_is_lm(pos);
+
+                size_t end  = ini;
+                size_t last = ini;
+                while (_is_upper(end)) {
+                    end++;
+                    if (_is_lower(end - 1)) {
+                        last = end;
+                    }
+                }
+
+                if (_is_lm(end)) {
+                    // a-z right after the upper run: first alternative, take the lower run
+                    while (_is_lower(end)) {
+                        end++;
+                    }
+                } else if (last > ini) {
+                    // first alternative with the upper run cut back to its last letter that is also lower
+                    end = last;
+                }
+                // else: second alternative, the whole upper run
+
+                pos = end;
+
+                // regex: (?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?  (ASCII only)
+                if (_get_cpt(pos) == '\'' && pos + 1 < offset_end) {
+                    auto _lower_ascii = [] (uint32_t x) -> uint32_t { return ('A' <= x && x <= 'Z') ? x + 32 : x; };
+                    const uint32_t cpt_next = _lower_ascii(_get_cpt(pos + 1));
+                    if (cpt_next == 's' || cpt_next == 't' || cpt_next == 'm' || cpt_next == 'd') {
+                        pos += 2;
+                    } else if (pos + 2 < offset_end) {
+                        const uint32_t cpt_next_next = _lower_ascii(_get_cpt(pos + 2));
+                        if ((cpt_next == 'r' && cpt_next_next == 'e') ||
+                            (cpt_next == 'v' && cpt_next_next == 'e') ||
+                            (cpt_next == 'l' && cpt_next_next == 'l')) {
+                            pos += 3;
+                        }
+                    }
+                }
+
+                _add_token(pos);
+                continue;
+            }
+
+            // regex: \p{N}{1,3}
+            if (c & GPT4O_N) {
+                size_t ini = pos;
+                while (_get_cls(pos) & GPT4O_N) {
+                    if (++pos - ini >= 3) {
+                        _add_token(pos);
+                        ini = pos;
+                    }
+                }
+                _add_token(pos);
+                continue;
+            }
+
+            // regex: <space>?[^\s\p{L}\p{N}]+[\r\n/]*
+            if (_is_other(pos) || (cpt == ' ' && _is_other(pos + 1))) {
+                pos += (cpt == ' ');
+                while (_is_other(pos)) {
+                    pos++;
+                }
+                uint32_t cpt2 = _get_cpt(pos);
+                while (cpt2 == '\r' || cpt2 == '\n' || cpt2 == '/') {
+                    cpt2 = _get_cpt(++pos);
+                }
+                _add_token(pos);
+                continue;
+            }
+
+            size_t num_whitespaces = 0;
+            size_t last_end_r_or_n = 0;
+            while (_get_cls(pos + num_whitespaces) & GPT4O_WS) {
+                const uint32_t cpt2 = _get_cpt(pos + num_whitespaces);
+                if (cpt2 == '\r' || cpt2 == '\n') {
+                    last_end_r_or_n = pos + num_whitespaces + 1;
+                }
+                num_whitespaces++;
+            }
+
+            // regex: \s*[\r\n]+
+            if (last_end_r_or_n > 0) {
+                pos = last_end_r_or_n;
+                _add_token(pos);
+                continue;
+            }
+
+            // regex: \s+(?!\S)
+            if (num_whitespaces > 1 && _get_cpt(pos + num_whitespaces) != OUT_OF_RANGE) {
+                pos += num_whitespaces - 1;
+                _add_token(pos);
+                continue;
+            }
+
+            // regex: \s+
+            if (num_whitespaces > 0) {
+                pos += num_whitespaces;
+                _add_token(pos);
+                continue;
+            }
+
+            // no matches (not reachable: every class is covered above)
+            _add_token(++pos);
+        }
+    }
+
+    return bpe_offsets;
+}
+
 static std::vector<size_t> unicode_regex_split_custom(const std::string & text, const std::string & regex_expr, const std::vector<size_t> & offsets) {
     std::vector<size_t> bpe_offsets;
 
@@ -1395,6 +1623,11 @@ static std::vector<size_t> unicode_regex_split_custom(const std::string & text, 
         // K2-Horizon: llama3 splitter with marks + ZWNJ/ZWJ inside letter runs
         // (the generic std::regex fallback cannot parse \p{..} on MSVC)
         bpe_offsets = unicode_regex_split_custom_k2_horizon(text, offsets);
+    } else if (
+           regex_expr == "[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))*((?=[\\p{L}\\p{M}])([^A-Z]))+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))+((?=[\\p{L}\\p{M}])([^A-Z]))*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+" &&
+           !unicode_gpt4o_use_generic()) {
+        // GPT4O / MINIMAX_M2 / GRANITE_EMB_MULTI: must match the regex in llama-vocab.cpp byte for byte
+        bpe_offsets = unicode_regex_split_custom_gpt4o(text, offsets);
     } else if (regex_expr == "\\p{Han}+") {
         // K2's first pattern - handle all K2 patterns together
         bpe_offsets = unicode_regex_split_custom_kimi_k2(text, offsets);
