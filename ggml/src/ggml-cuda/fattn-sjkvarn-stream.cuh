@@ -2174,6 +2174,9 @@ static void ggml_cuda_fattn_sj_kvarn_stream_compact16(ggml_backend_cuda_context 
 bool ggml_cuda_flash_attn_ext_sj_kvarn_compact16_ok(const ggml_tensor * dst);
 bool ggml_cuda_flash_attn_ext_sj_kvarn_compact8w_ok(const ggml_tensor * dst);
 void ggml_cuda_flash_attn_ext_sj_kvarn_compact16_run(ggml_backend_cuda_context & ctx, ggml_tensor * dst, bool turbo4_body, bool rot, int nstage_env);
+// [DSPINE4 KQX] true when GGML_SJKVARN_KQX=1..3 is set and the node is a width 7/8 verify node: the default-on FAST
+// and IMMA compact paths then yield so the KQX dispatch below is reached (they took every 7/8 node; MCAND saw no engage)
+bool ggml_cuda_fattn_sj_kvarn_kqx_wanted(const ggml_tensor * dst);
 // exported from template-instances/fattn-mma-sjkvarn-kqx-instance.cu ([DSPINE4 KQX]); false = not taken, run fallback
 // nst: the resolved ring depth (2/4/6) the compact tile would use (0 when cmode != 2)
 bool ggml_cuda_flash_attn_ext_sj_kvarn_kqx_run(ggml_backend_cuda_context & ctx, ggml_tensor * dst, bool turbo4_body, bool rot, int cmode, int nst);
@@ -2289,7 +2292,8 @@ inline void ggml_cuda_flash_attn_ext_sj_kvarn_stream_impl(ggml_backend_cuda_cont
     GGML_ASSERT(turbo4_body || rot || !ggml_cuda_fattn_sj_kvarn_rot(dst));
     if constexpr (!turbo4_body) {
         // GGML_SJKVARN_FAST is default-on for n_q 2..8 and has no int8-QK body; yield to the stream path when I8QK is enabled
-        if (!ggml_cuda_fattn_sj_kvarn_stream_i8qk_enabled() && ggml_cuda_fattn_sj_kvarn_fast_try(ctx, dst, rot)) {
+        if (!ggml_cuda_fattn_sj_kvarn_stream_i8qk_enabled() && !ggml_cuda_fattn_sj_kvarn_kqx_wanted(dst) &&
+                ggml_cuda_fattn_sj_kvarn_fast_try(ctx, dst, rot)) {
             return;
         }
     }
@@ -2308,7 +2312,7 @@ inline void ggml_cuda_flash_attn_ext_sj_kvarn_stream_impl(ggml_backend_cuda_cont
     GGML_ASSERT(NT >= 1 && NT <= 8);
     if constexpr (!turbo4_body) {
         if (!stable && ggml_cuda_fattn_sj_live_records == nullptr && !strip_res && lsa_blk == 0 &&
-                ggml_cuda_fattn_sj_kvarn_compact_imma_try(ctx, dst, rot)) {
+                !ggml_cuda_fattn_sj_kvarn_kqx_wanted(dst) && ggml_cuda_fattn_sj_kvarn_compact_imma_try(ctx, dst, rot)) {
             return;
         }
     }
