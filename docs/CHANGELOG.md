@@ -10,7 +10,8 @@ at 8,192 / 10,240 / 11,264 MiB for 8 / 10 / 12 GB cards, x16 PCIe link. Each row
 
 - **12 GB Inkling 2 Mini vs v0.7.5.1** (RTX 3090 Ti, 350 W; each release with its own 12 GB file): decode 61.3 -> 66.9
   tokens/s (+9.1%, 6 of 6 runs), prompt reading +91%. From the new 12 GB file and one large prompt batch per pass
-  (`LLAMA_INK_B1=1` with `-b 16384`; turn off with `LLAMA_INK_B1=0 -b 4096`). The v0.8 12 GB file needs v0.8.
+  (`LLAMA_INK_B1=1` with `-b 16384`; turn off with `LLAMA_INK_B1=0 -b 4096`). The v0.8 12 GB file
+  ([`Inkling-2-Mini-ATX-v0.8-12GB-4.1bpw.gguf`](https://huggingface.co/jakeatx/Inkling-2-Mini-ATX-v0.8-12GB-GGUF), 13.47 GB) needs v0.8; the v0.7.5 4.2 bpw file still works.
 - **Experts in page-locked host RAM with direct uploads** on `8ink`, `10ink` and `12ink`: decode +25.4% on 8 GB and +13.7% on 10 GB
   (RTX 3090 Ti, 350 W), +17.8% on 12 GB (rented RTX 3090, 300 W, 5 valid runs per arm); prompt reading
   +25% on 8 and 10 GB, about the same on 12 GB.
