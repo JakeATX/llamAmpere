@@ -518,17 +518,27 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             const size_t n = strlen(suf);
             return s.size() >= n && s.compare(s.size() - n, n, suf) == 0;
         };
-        bool exact_ok = ud->model->arch == LLM_ARCH_QWEN35 && !hparams.mix_enabled && hparams.n_ff_par == 0;
+        const char * exact_refuse = nullptr;
+        if (ud->model->arch != LLM_ARCH_QWEN35) {
+            exact_refuse = "unsupported arch";
+        } else if (hparams.mix_enabled) {
+            exact_refuse = "mixed-shape pruned model not supported";
+        } else if (hparams.n_ff_par != 0) {
+            exact_refuse = "parallel FFN (n_ff_par > 0) not supported";
+        }
         size_t n_mirrored = 0;
         for (const auto & [name, t] : ud->model->tensors_by_name) {
-            if (!exact_ok) { break; }
+            if (exact_refuse != nullptr) { break; }
             if (name.compare(0, 4, "blk.") == 0 && (ends_with(name, ".attn_output.weight") ||
                     ends_with(name, ".ssm_out.weight") || ends_with(name, ".ffn_down.weight"))) {
-                if (ggml_exl3_bits(t->type) != 0) { exact_ok = false; break; }
+                if (ggml_exl3_bits(t->type) != 0) {
+                    exact_refuse = "EXL3 reduce-side weights not supported";
+                    break;
+                }
                 n_mirrored++;
             }
         }
-        exact_active = exact_ok;
+        exact_active = exact_refuse == nullptr;
         if (!ud->model->no_alloc()) {
             static std::mutex exact_log_mu;
             static const llama_model * exact_logged_model = nullptr;
@@ -538,7 +548,8 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                 if (exact_active) {
                     LLAMA_LOG_WARN("LLAMA_SM_TENSOR_EXACT=1: reduce-side weights mirrored (%zu tensors), exact all-gather on\n", n_mirrored);
                 } else {
-                    LLAMA_LOG_WARN("LLAMA_SM_TENSOR_EXACT=1: arch %s not supported, falling back to normal tensor split\n", ud->model->arch_name().c_str());
+                    LLAMA_LOG_WARN("LLAMA_SM_TENSOR_EXACT=1: %s (arch=%s), falling back to normal tensor split\n",
+                        exact_refuse, ud->model->arch_name().c_str());
                 }
             }
         }
