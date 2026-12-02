@@ -1862,8 +1862,10 @@ static bool weight_buft_supported(const llama_hparams & hparams, ggml_tensor * w
         case GGML_OP_MUL_MAT:
             {
                 ggml_tensor * b = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, w->ne[0], 512, w->ne[2], w->ne[3]);
-                ggml_tensor * s = scale_meta ? ggml_new_tensor(ctx, GGML_TYPE_F32, GGML_MAX_DIMS, scale_meta->ne) : nullptr;
-                op_tensor = ggml_mul_mat_ext(ctx, w, b, s, nullptr);
+                // UPSYNC: no scale here. This fork applies .scale as a separate multiply after the matmul, and the
+                // CUDA backend refuses a mul_mat with src[10] set, so a scale would push the weight to the CPU.
+                GGML_UNUSED(scale_meta);
+                op_tensor = ggml_mul_mat(ctx, w, b);
             } break;
         case GGML_OP_MUL_MAT_ID:
             {
@@ -1872,8 +1874,7 @@ static bool weight_buft_supported(const llama_hparams & hparams, ggml_tensor * w
                 GGML_ASSERT(n_ids_used > 0);
                 ggml_tensor * b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, w->ne[0], n_ids_used, 512);
                 ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_ids_used, 512);
-                ggml_tensor * s = scale_meta ? ggml_new_tensor(ctx, GGML_TYPE_F32, GGML_MAX_DIMS, scale_meta->ne) : nullptr;
-                op_tensor = ggml_mul_mat_id_ext(ctx, w, b, ids, s, nullptr);
+                op_tensor = ggml_mul_mat_id(ctx, w, b, ids); // UPSYNC: no scale, see GGML_OP_MUL_MAT above
             } break;
         case GGML_OP_ADD:
             {

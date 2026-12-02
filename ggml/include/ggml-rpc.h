@@ -6,9 +6,9 @@
 extern "C" {
 #endif
 
-#define RPC_PROTO_MAJOR_VERSION    10
+#define RPC_PROTO_MAJOR_VERSION    11
 #define RPC_PROTO_MINOR_VERSION    0
-#define RPC_PROTO_PATCH_VERSION    6
+#define RPC_PROTO_PATCH_VERSION    0
 
 #ifdef  __cplusplus
 // 111: + LSA_R2_MASS (inserted after LSA_PREFETCH; shifts DEPTH_MIX..MOE_OG_SLOTS).

@@ -2997,10 +2997,8 @@ ggml_tensor * llm_graph_context::build_lora_mm(
           ggml_tensor * w,
           ggml_tensor * cur,
           ggml_tensor * w_s) const {
-    ggml_tensor * x_s = nullptr;
     if (w_s == nullptr) {
-        w_s = auto_weight_scale(w, false);
-        x_s = auto_weight_scale(w, true);
+        w_s = auto_weight_scale(w, false); // [UPSYNC] input_scale is not applied (see below)
     }
     ggml_tensor * cur_mm = cur;
     const ggml_tensor * transform_weight = w;
@@ -3081,9 +3079,8 @@ ggml_tensor * llm_graph_context::build_lora_mm(
     if (w_s) {
         res = ggml_mul(ctx0, res, w_s);
     }
-    if (x_s) {
-        res = ggml_mul(ctx0, res, x_s); // per-tensor activation scale: y = (s_w W)(s_x x) = s_w s_x W x
-    }
+    // input_scale is not applied: upstream divides the activations by it before quantizing them and multiplies the
+    // result back, so with unquantized activations the net effect is none (see ggml_mul_mat_ext in ggml.h)
 
     for (const auto & lora : *loras) {
         llama_adapter_lora_weight * lw = lora.first->get_weight(w);
@@ -3150,11 +3147,9 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
           ggml_tensor * w_s,
           ggml_tensor * slots,
                  bool   cached) const {
-    ggml_tensor * a_ws = nullptr; // [UPSYNC] auto scales (applied below in their own shapes)
-    ggml_tensor * x_s  = nullptr;
+    ggml_tensor * a_ws = nullptr; // [UPSYNC] auto weight scale (applied below in its own shape); input_scale is not applied
     if (w_s == nullptr) {
         a_ws = auto_weight_scale(w, false);
-        x_s  = auto_weight_scale(w, true);
     }
     ggml_tensor * cur_mm = cur;
     // A packed B1 bucket may view only the contiguous expert interval it
@@ -3236,7 +3231,7 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
         res = ggml_mul(ctx0, res, s);
     }
     // [UPSYNC] auto scales of an upstream file: per tensor [1], per expert [n_expert] or per channel and expert [n_out, n_expert]
-    for (ggml_tensor * a_s : { a_ws, x_s }) {
+    for (ggml_tensor * a_s : { a_ws }) { // input_scale not applied, see build_lora_mm
         if (a_s == nullptr) {
             continue;
         }

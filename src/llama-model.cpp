@@ -3458,7 +3458,21 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
     if (is_scale) {
         const auto it = scales_by_name.find(tn.str());
         if (it != scales_by_name.end()) {
-            return it->second;
+            // [UPSYNC] the scale was already loaded with its weight (auto scale). Hand it out only in the shape asked for;
+            // otherwise an optional explicit scale declines and the graph applies the auto scale in its own shape.
+            ggml_tensor * s = it->second;
+            bool same = true;
+            size_t i = 0;
+            for (const int64_t d : ne) { same = same && i < GGML_MAX_DIMS && s->ne[i] == d; ++i; }
+            for (; i < GGML_MAX_DIMS; ++i) { same = same && s->ne[i] == 1; }
+            if (same) {
+                return s;
+            }
+            if (flags & TENSOR_NOT_REQUIRED) {
+                return nullptr;
+            }
+            throw std::runtime_error(format("%s: scale tensor '%s' has shape [%lld, %lld, %lld, %lld], not the shape this model expects",
+                __func__, tn.str().c_str(), (long long) s->ne[0], (long long) s->ne[1], (long long) s->ne[2], (long long) s->ne[3]));
         }
     }
     // fork: Reuse only dense, byte-identical tensors. The donor retains their buffers and metadata.

@@ -140,7 +140,7 @@ static inline bool ggml_flash_attn_ext_bias_is_indexed(const struct ggml_tensor 
 }
 
 static inline float ggml_compute_softplus_f32(float input) {
-    return (input > 20.0f) ? input : log1pf(expf(input));
+    return (input > 20.0f) ? input : logf(1 + expf(input)); // [UPSYNC] RC form kept (upstream log1pf changes CPU rounding)
 }
 
 // compute correction dims for YaRN RoPE scaling
