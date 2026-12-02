@@ -1,0 +1,56 @@
+name: INKSPLIT-WIN tokenizer split identity (windows)
+
+# CI-only (branch ci/rc-v081-inksplit): MSVC build of test-unicode + test-gpt4o-fuzz (CPU, static), each run with the GPT4O
+# kill switch unset and LLAMA_TOKENIZER_GENERIC_REGEX=1. The fuzz output (per-item split hashes, custom splitter vs
+# std::regex) is uploaded and compared with the Linux run of the same commit outside CI.
+on:
+  push:
+    branches:
+      - 'ci/rc-v081-inksplit'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  split-identity:
+    runs-on: windows-2022
+    steps:
+      - name: No CRLF conversion (inputs are read as bytes)
+        run: git config --global core.autocrlf false
+
+      - name: Clone
+        uses: actions/checkout@v4
+
+      - name: Build (MSVC, CPU only, static)
+        shell: pwsh
+        run: |
+          cmake -S . -B build -DGGML_CUDA=OFF -DGGML_NATIVE=OFF -DLLAMA_CURL=OFF -DBUILD_SHARED_LIBS=OFF -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_SERVER=OFF
+          cmake --build build --config Release -j 4 --target test-unicode test-gpt4o-fuzz
+
+      - name: test-unicode (splitter and std::regex modes)
+        shell: pwsh
+        run: |
+          $b = Get-ChildItem -Recurse build -Filter test-unicode.exe | Select-Object -First 1
+          & $b.FullName; if ($LASTEXITCODE) { throw "test-unicode default rc=$LASTEXITCODE" }
+          $env:LLAMA_TOKENIZER_GENERIC_REGEX = "1"
+          & $b.FullName; if ($LASTEXITCODE) { throw "test-unicode generic rc=$LASTEXITCODE" }
+
+      - name: split fuzz (both modes)
+        shell: pwsh
+        run: |
+          $f = (Get-ChildItem -Recurse build -Filter test-gpt4o-fuzz.exe | Select-Object -First 1).FullName
+          $inp = @("README.md") + (Get-ChildItem models -Filter *.inp | Sort-Object Name | ForEach-Object { "models/" + $_.Name })
+          & $f 200000 7 @inp > win_unset.txt; $rc1 = $LASTEXITCODE
+          $env:LLAMA_TOKENIZER_GENERIC_REGEX = "1"
+          & $f 200000 7 @inp > win_generic.txt; $rc2 = $LASTEXITCODE
+          Get-Content win_unset.txt -Tail 1; Get-Content win_generic.txt -Tail 1
+          "rc unset=$rc1 generic=$rc2"
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: inksplit-win
+          path: |
+            win_unset.txt
+            win_generic.txt
