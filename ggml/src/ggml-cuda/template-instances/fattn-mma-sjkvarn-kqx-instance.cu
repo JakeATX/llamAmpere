@@ -3,6 +3,8 @@
 
 #include "../fattn-sjkvarn-direct.cuh"
 
+#include <atomic>
+
 // GGML_SJKVARN_KQX=<1|2|3> (default unset = off). See sj_kvarn_tile::compact_kq2 in fattn-sjkvarn-stream.cuh.
 static int ggml_cuda_fattn_sj_kvarn_kqx() {
     static const int v = [] {
@@ -18,6 +20,20 @@ static int ggml_cuda_fattn_sj_kvarn_kqx() {
         return k;
     }();
     return v;
+}
+
+bool ggml_cuda_fattn_sj_kvarn_kqx_wanted(const ggml_tensor * dst) {
+    if (ggml_cuda_fattn_sj_kvarn_kqx() == 0) {
+        return false; // flag off: FAST / IMMA keep every node (release behaviour)
+    }
+    const int64_t n_q = dst->src[0]->ne[1];
+    const bool want = n_q >= 7 && n_q <= 8;
+    static std::atomic_flag said = ATOMIC_FLAG_INIT;
+    if (want && !said.test_and_set()) {
+        // WARN: proves a 7/8-row verify node reached the stream dispatch (FAST / IMMA yield from here on)
+        GGML_LOG_WARN("%s: width %d verify node reached the SJ-KVaRN stream dispatch; FAST and IMMA yield to KQX\n", __func__, (int) n_q);
+    }
+    return want;
 }
 
 // The stream kernel asks on width 7/8 nodes. Only mode-2 compact on the unrotated SJ-KVaRN 4/4 body at the 2-strip
