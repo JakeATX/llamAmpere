@@ -108,8 +108,9 @@ newer). Flags, presets and model files are the same as on Linux; run `llama-serv
 - Linux, Windows and image input as before. Blackwell (RTX 50-series): source builds compile (no download), untuned, not run on a GPU.
 - Details: [changelog](docs/CHANGELOG.md#whats-new-in-v08), [release notes](https://github.com/JakeATX/llamAmpere/releases/tag/v0.8).
 
-¹ 100K-token prompts, 6 runs per arm, drafter off, memory capped to the card. RTX 3090 Ti at 350 W, except the 12 GB
-page-locked row (rented RTX 3090, 300 W). Each number is its own A/B; they were not added up.
+¹ 100K-token prompts, chat template, temperature 1, replies of 5,120+ tokens, 6 runs per arm, drafter off, memory
+capped to the card. RTX 3090 Ti at 350 W, except the 12 GB page-locked row (rented RTX 3090, 300 W, 5 valid runs per
+arm). Each number is its own A/B; they were not added up.
 
 ## Links
 
