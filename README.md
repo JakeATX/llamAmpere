@@ -21,7 +21,7 @@ limit and prompt are in the notes under the table.
 |---|---|---|---|---:|---:|
 | 24 GB | Inkling 2 Mini | `24ink` | `Inkling-2-Mini-ATX-NVFP4Q8-5.4bpw.gguf` + drafter | 141.8 ¹ | 262,144 (up to 385,024) |
 | 24 GB | Qwen3.8 27B | `24dense` | `qwen3.8-27b-Swift1.5-Uncensored-ATX-AI4.gguf` | 126.2 ² | 262,144 |
-| 12 GB | Inkling 2 Mini | `12ink` | `Inkling-2-Mini-ATX-12GB-4.2bpw.gguf` | 60.0 ³ | 262,144 |
+| 12 GB | Inkling 2 Mini | `12ink` | [`Inkling-2-Mini-ATX-v0.8-12GB-4.1bpw.gguf`](https://huggingface.co/jakeatx/Inkling-2-Mini-ATX-v0.8-12GB-GGUF) (new in v0.8) | 66.9 ⁷ | 262,144 |
 | 12 GB | Qwen3.8 27B | `12dense` | `qwen3.8-27b-Swift1.5-Uncensored-ATX-AI3.gguf` | 70.8 ⁴ | 196,608 (262,144 headless) |
 | 10 GB | Inkling 2 Mini | `10ink` | `Inkling-2-Mini-ATX-8GB-10GB-3.7bpw.gguf` | 58.0 ³ | 262,144 |
 | 10 GB | Qwen3.8 27B | `10dense` | `qwen3.8-27b-Swift1.5-Uncensored-ATX-AI2.gguf` | 60.8 ⁵ | 180,224 (212,992 headless) |
@@ -34,8 +34,12 @@ limit and prompt are in the notes under the table.
 4. RTX 3080 Ti 12 GB, no display on the card, 100K-token prompt, v0.7 (power limit not published).
 5. RTX 3080 10 GB at 320 W, no display on the card, 98,842-token prompt, v0.7.0.1, 6 seeds.
 6. RTX 3070 8 GB at 220 W, PCIe 4.0 x16, 99,984-token prompt, v0.7.1, 6 seeds, on the file before its final tuning pass (same size and layout). A PCIe 3.0 host measured 35.7 (v0.7.2.1).
+7. RTX 3090 Ti at 350 W, as measured, limited to 11,264 MiB, x16 PCIe link, drafter off, ~100K-token prompts, v0.8
+   candidate d267e658a (before the page-locked-experts change), 6 seeds. The v0.7.5 12 GB file
+   (`Inkling-2-Mini-ATX-12GB-4.2bpw.gguf`, in the 8/10 GB repo) still works with `--preset 12ink`; the new file needs
+   v0.8.
 
-Model downloads: [Inkling 24 GB](https://huggingface.co/jakeatx/Inkling-2-Mini-ATX-GGUF), [Inkling 8/10/12 GB](https://huggingface.co/jakeatx/Inkling-2-Mini-ATX-SmallCard-GGUF), Qwen3.8 27B for [24 GB](https://huggingface.co/jakeatx/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI4), [12 GB](https://huggingface.co/jakeatx/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI3), [10 GB](https://huggingface.co/jakeatx/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI2) and [8 GB](https://huggingface.co/jakeatx/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI2-8GB).
+Model downloads: [Inkling 24 GB](https://huggingface.co/jakeatx/Inkling-2-Mini-ATX-GGUF), [Inkling 8/10 GB](https://huggingface.co/jakeatx/Inkling-2-Mini-ATX-SmallCard-GGUF), [Inkling 12 GB](https://huggingface.co/jakeatx/Inkling-2-Mini-ATX-v0.8-12GB-GGUF), Qwen3.8 27B for [24 GB](https://huggingface.co/jakeatx/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI4), [12 GB](https://huggingface.co/jakeatx/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI3), [10 GB](https://huggingface.co/jakeatx/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI2) and [8 GB](https://huggingface.co/jakeatx/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI2-8GB).
 
 On 8, 10 and 12 GB cards part of the work is done from system RAM, so speed depends on your PCIe slot and RAM. The
 Qwen3.8 27B small-card presets serve one user.
@@ -75,13 +79,13 @@ quality (KLD 0.0032 for both; the 4.4 bpw file scores 0.0060). Method and every 
 ./llama-server --preset 24dense -m models/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI4.gguf
 
 # 8, 10 or 12 GB: the same command with your card's preset and file
-./llama-server --preset 12ink -m models/Inkling-2-Mini-ATX-12GB-4.2bpw.gguf
+./llama-server --preset 12ink -m models/Inkling-2-Mini-ATX-v0.8-12GB-4.1bpw.gguf
 ```
 
 The server listens on http://127.0.0.1:8080 with an OpenAI-compatible API and a web UI. The preset sets context,
 memory and sampling; any flag you add wins. Do not add `-b` or `-ub`.
 
-- **Images:** add `--mmproj mmproj-Inkling-2-Mini-F16.gguf` (in both Inkling repos) and send `image_url` parts in a
+- **Images:** add `--mmproj mmproj-Inkling-2-Mini-F16.gguf` (in every Inkling repo) and send `image_url` parts in a
   chat request. Images also work with `--preset 24dense` and a Qwen3.8 27B vision file.
 - **Small-card extras:** Qwen3.8 27B on 8, 10 and 12 GB needs `lsa-qwen38-27b-d2048.gguf` beside the model, and 8 GB
   also `mtp-dm.gguf` (both in the 8 GB repo). Inkling on small cards needs free RAM of at least the file size.
