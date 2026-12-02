@@ -343,24 +343,6 @@ struct gguf_reader {
         return true;
     }
 
-    bool read(enum ggml_type & dst) const {
-        int32_t tmp = -1;
-        if (!read(tmp)) {
-            return false;
-        }
-        dst = ggml_type(tmp);
-        return true;
-    }
-
-    bool read(enum gguf_type & dst) const {
-        int32_t tmp = -1;
-        if (!read(tmp)) {
-            return false;
-        }
-        dst = gguf_type(tmp);
-        return true;
-    }
-
     bool read(std::string & dst) const {
         uint64_t size = 0;
         if (!read(size)) {
@@ -576,7 +558,7 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
 
         for (int64_t i = 0; ok && i < n_kv; ++i) {
             std::string key;
-            gguf_type   type     = gguf_type(-1);
+            int32_t     type     = -1;
             bool        is_array = false;
             uint64_t    n        = 1;
 
@@ -591,6 +573,10 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
             }
             if (ok && key.empty()) {
                 GGML_LOG_ERROR("%s: key %" PRIi64 " is empty\n", __func__, i);
+                ok = false;
+            }
+            if (ok && key.find('\0') != std::string::npos) {
+                GGML_LOG_ERROR("%s: key %" PRIi64 " contains a NUL byte\n", __func__, i);
                 ok = false;
             }
             if (ok && !seen_keys.insert(key).second) {
@@ -675,6 +661,11 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
                 GGML_LOG_ERROR("%s: encountered bad_alloc error while reading tensor name %" PRIi64 "\n", __func__, i);
                 ok = false;
             }
+            if (ok && name.find('\0') != std::string::npos) {
+                GGML_LOG_ERROR("%s: tensor name %" PRIi64 " contains a NUL byte\n", __func__, i);
+                ok = false;
+                break;
+            }
             if (name.length() >= GGML_MAX_NAME) {
                 GGML_LOG_ERROR("%s: tensor name %" PRIi64 " is too long: %zu >= %d\n", __func__, i, name.length(), GGML_MAX_NAME);
                 ok = false;
@@ -745,22 +736,27 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
 
         // tensor type
         {
-            ok = ok && gr.read(info.t.type);
+            int32_t type = -1;
+            ok = ok && gr.read(type);
+            if (!ok) {
+                break;
+            }
 
-            if (const char * dep = gguf_deprecated_ai_type_name((int64_t) info.t.type)) {
+            if (const char * dep = gguf_deprecated_ai_type_name((int64_t) type)) {
                 GGML_LOG_ERROR("%s: deprecated AI+ format %s (type %d) is no longer supported; re-encode with a current type (tensor '%s')\n",
-                    __func__, dep, (int) info.t.type, info.t.name);
+                    __func__, dep, (int) type, info.t.name);
                 ok = false;
                 break;
             }
 
             // check that tensor type is within defined range
-            if (info.t.type < 0 || info.t.type >= GGML_TYPE_COUNT || ggml_type_size(info.t.type) == 0) {
+            if (type < 0 || type >= GGML_TYPE_COUNT || ggml_type_size(ggml_type(type)) == 0) {
                 GGML_LOG_ERROR("%s: tensor '%s' has invalid ggml type %d. should be in [0, %d)\n",
-                    __func__, info.t.name, info.t.type, GGML_TYPE_COUNT);
+                    __func__, info.t.name, type, GGML_TYPE_COUNT);
                 ok = false;
                 break;
             }
+            info.t.type = ggml_type(type);
             const size_t  type_size = ggml_type_size(info.t.type);
             const int64_t blck_size = ggml_blck_size(info.t.type);
 

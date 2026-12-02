@@ -93,6 +93,12 @@ It runs Qwen3.8 models, including Qwen3.8-27B with its built-in MTP draft head (
 Details, speed tables and everything older: [v0.6 release notes](docs/llamampere-v0.6/RELEASE_NOTES.md).
 
 
+## Description
+
+The main goal of `llama.cpp` is to enable LLM (and MLLM) inference with minimal setup and state-of-the-art performance on a wide range of hardware - locally and in the cloud.
+
+The `llama.cpp` project is built on top of the [ggml](https://github.com/ggml-org/ggml) library.
+
 ## Quick start
 
 **Let your coding agent set it up:** paste this into Claude Code, Codex, Cursor or Copilot: *"Set up llamAmpere on this PC for me: https://github.com/JakeATX/llamAmpere - follow docs/AI_SETUP.md in that repository. Ask me before you install system packages or use sudo."* ([what it does](docs/AI_SETUP.md))
