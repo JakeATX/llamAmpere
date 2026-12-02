@@ -27,12 +27,13 @@ llama-server.exe --preset 24ink -m C:\models\Inkling-2-Mini-ATX-NVFP4Q8-5.4bpw.g
 ```
 
 **8, 10 and 12 GB cards**
-([jakeatx/Inkling-2-Mini-ATX-SmallCard-GGUF](https://huggingface.co/jakeatx/Inkling-2-Mini-ATX-SmallCard-GGUF)): the
+([jakeatx/Inkling-2-Mini-ATX-SmallCard-GGUF](https://huggingface.co/jakeatx/Inkling-2-Mini-ATX-SmallCard-GGUF) for 8 and
+10 GB, [jakeatx/Inkling-2-Mini-ATX-v0.8-12GB-GGUF](https://huggingface.co/jakeatx/Inkling-2-Mini-ATX-v0.8-12GB-GGUF) for 12 GB): the
 experts stay in system RAM with a VRAM cache, so plan for at least the model file size in free RAM and a PCIe 4.0 x16
 slot. These presets run without the drafter (it measured slower on small cards).
 
 ```bash
-llama-server --preset 12ink -m /path/to/Inkling-2-Mini-ATX-12GB-4.2bpw.gguf
+llama-server --preset 12ink -m /path/to/Inkling-2-Mini-ATX-v0.8-12GB-4.1bpw.gguf
 llama-server --preset 10ink -m /path/to/Inkling-2-Mini-ATX-8GB-10GB-3.7bpw.gguf
 llama-server --preset 8ink  -m /path/to/Inkling-2-Mini-ATX-8GB-10GB-3.7bpw.gguf
 ```
