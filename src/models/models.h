@@ -2975,8 +2975,13 @@ struct llama_model_qwen4exp : public llama_model_base {
     std::vector<loop_core> loop_cores;
     std::vector<loop_coda> loop_codas;
     bool loop_on() const { return loop_T > 1; }
+    // the physical layer a pass slot runs; every other index (trunk, MTP, loop off) maps to itself
     int  loop_phys(int il) const {
-        return il < loop_n_phys ? il : (int) loop_start + (il - loop_n_phys) % (int) (loop_end - loop_start);
+        const int nc = (int) (loop_end - loop_start);
+        if (!loop_on() || il < loop_n_phys || il >= loop_n_phys + ((int) loop_T - 1)*nc) {
+            return il;
+        }
+        return (int) loop_start + (il - loop_n_phys) % nc;
     }
     void loop_copy_slot(int dst, int src);
 

@@ -193,9 +193,6 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
         if (const char * e = getenv("LLAMA_LOOP_PASSES"); e && *e) {
             loop_T = (uint32_t) atoi(e);
         }
-        if (const char * e = getenv("LLAMA_LOOP_CD_OMEGA"); e && *e) {
-            loop_cd_omega = (float) atof(e);
-        }
         loop_n_phys = (int) hparams.n_layer();
         bool ple_in_loop = false;
         for (int il = (int) loop_start; il < loop_n_phys; ++il) {
@@ -204,10 +201,11 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
         // the reference runs PLE in the prelude only, so a PLE layer at or after the core has no defined loop
         if (loop_T < 1 || loop_T > loop_max_passes || loop_n_combo != loop_max_passes*(loop_max_passes - 1)/2 ||
                 !loop_start || loop_start >= loop_end || loop_end + loop_coda_n > (uint32_t) loop_n_phys ||
-                hparams.n_layer_nextn > 1 || ple_in_loop) {
+                hparams.n_layer_nextn > 1 || ple_in_loop || (loop_T > 1 && loop_cd_omega != 0.0f)) {
+            // LoopCD (omega != 0) is not ported: the reference gates it per token with an outlier guard
             throw std::runtime_error(format("qwen4exp loop: invalid core [%u, %u), T = %u (max %u), %u combos, coda %u, "
-                    "%u nextn layers, PLE in the loop %d", loop_start, loop_end, loop_T, loop_max_passes, loop_n_combo,
-                    loop_coda_n, hparams.n_layer_nextn, (int) ple_in_loop));
+                    "%u nextn layers, PLE in the loop %d, LoopCD omega %g (only 0)", loop_start, loop_end, loop_T,
+                    loop_max_passes, loop_n_combo, loop_coda_n, hparams.n_layer_nextn, (int) ple_in_loop, loop_cd_omega));
         }
         const uint32_t n_core = loop_end - loop_start;
         const uint32_t n_slot = hparams.n_layer_all + (loop_T - 1)*n_core;
@@ -1074,9 +1072,9 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
         }
     }
     const int il_last = loop ? order.back() : (int) n_layer - 1;
-    // loop state: anchor = prelude output, m_prev = the last pass output (with its per-stream norm), m_first = pass 0
-    ggml_tensor * loop_anchor = nullptr, * loop_m_prev = nullptr, * loop_m_norm = nullptr, * loop_m_first = nullptr;
-    const float loop_eps = 1e-6f;
+    // loop state: anchor = prelude output, m_prev = the last pass output (with its per-stream norm)
+    ggml_tensor * loop_anchor = nullptr, * loop_m_prev = nullptr, * loop_m_norm = nullptr;
+    const float loop_eps = hparams.f_norm_rms_eps;
     // a gate-table column as an [n_embd, hc] row that broadcasts over the tokens
     auto col = [&](ggml_tensor * t, int c) {
         return ggml_view_2d(ctx0, t, n_embd, hc, n_embd*t->nb[0], c*t->nb[1]);
@@ -1106,9 +1104,6 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
                     // workspace entry: anchor + tanh(gs) (s_hat - anchor) + gm B_e A_e [ns; na],
                     // ns = norm_s(m_prev), s_hat = ns * rms(anchor) per stream
                     loop_m_prev = res_hc;
-                    if (p == 1) {
-                        loop_m_first = res_hc;
-                    }
                     loop_m_norm = ggml_rms_norm(ctx0, loop_m_prev, loop_eps);
                     ggml_tensor * ns = ggml_mul(ctx0, loop_m_norm, qm.loop_ws_norm_s);
                     ggml_tensor * na = ggml_mul(ctx0, ggml_rms_norm(ctx0, loop_anchor, loop_eps), qm.loop_ws_norm_a);
@@ -1129,13 +1124,6 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
                 cb(res_hc, "loop_mix_out", il);
                 loop_cur = c.lora;
             } else {
-                if (il == ce && qm.loop_cd_omega != 0.0f) {
-                    // LoopCD-hidden before the coda: b = m + omega (m - ref), scaled per stream to the rms of m
-                    ggml_tensor * ref = qm.loop_cd_ref_first ? loop_m_first : loop_m_prev;
-                    ggml_tensor * b = ggml_add(ctx0, res_hc, ggml_scale(ctx0, ggml_sub(ctx0, res_hc, ref), qm.loop_cd_omega));
-                    res_hc = ggml_mul(ctx0, b, ggml_div(ctx0, rms_stream(res_hc), rms_stream(b)));
-                    cb(res_hc, "loop_cd_out", il);
-                }
                 if (il >= ce && il < ce + (int) qm.loop_coda_n) {
                     loop_cur = qm.loop_codas[il - ce].lora;
                 }
@@ -2797,7 +2785,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
             n_expert, n_expert_used,
             LLM_FFN_SILU, true,
             hparams.expert_weights_scale,
-            LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
+            LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX,
+            // fork (LOOPQFN): a pass slot routes as its physical layer (expert streams, cache and prefetch key on it)
+            static_cast<const llama_model_qwen4exp &>(model).loop_phys(il),
             loop_logits, model.layers[il].ffn_gate_up_exps,
             model.layers[il].ffn_up_exps_s,
             model.layers[il].ffn_gate_exps_s,
