@@ -1444,7 +1444,7 @@ llama_model_loader::llama_model_loader(
                 added_bytes += ggml_nbytes(cur);
                 weights_map.emplace(cur->name, llama_tensor_weight(files.back().get(), idx, ctx_gguf.get(), cur));
             }
-            LLAMA_LOG_INFO("%s: loop adapter %s: %d tensors, %.1f MiB\n", __func__, la,
+            LLAMA_LOG_WARN("%s: loop adapter %s: %d tensors, %.1f MiB\n", __func__, la,
                     (int) gguf_get_n_tensors(ctx_gguf.get()), added_bytes/1048576.0);
         }
     }
