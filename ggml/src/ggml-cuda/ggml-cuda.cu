@@ -2801,7 +2801,38 @@ static void * ggml_cuda_host_malloc(size_t size) {
     return ptr;
 }
 
+// fork HOSTREUSE: a freed pinned compute buffer is kept (one block, the larger) and handed back whole when the next
+// request fits, so a per-request scheduler re-reserve skips cudaFreeHost + cudaMallocHost (~0.5 ms per MiB).
+// GGML_CUDA_HOST_REUSE=0 turns it off.
+static std::mutex g_host_reuse_mu;
+static void *     g_host_reuse_ptr  = nullptr;
+static size_t     g_host_reuse_size = 0;
+
+static void ggml_backend_cuda_host_reuse_free_buffer(ggml_backend_buffer_t buffer) {
+    static const bool on = [] { const char * e = getenv("GGML_CUDA_HOST_REUSE"); return !(e && e[0] == '0'); }();
+    std::lock_guard<std::mutex> lock(g_host_reuse_mu);
+    if (!on || buffer->size <= g_host_reuse_size) {
+        CUDA_CHECK(cudaFreeHost(buffer->context));
+        return;
+    }
+    CUDA_CHECK(cudaDeviceSynchronize()); // cudaFreeHost would have synchronized; keep that ordering for the reuse
+    if (g_host_reuse_ptr) { CUDA_CHECK(cudaFreeHost(g_host_reuse_ptr)); }
+    g_host_reuse_ptr  = buffer->context;
+    g_host_reuse_size = buffer->size;
+}
+
 static ggml_backend_buffer_t ggml_backend_cuda_host_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+    {
+        std::lock_guard<std::mutex> lock(g_host_reuse_mu);
+        if (g_host_reuse_ptr && size <= g_host_reuse_size && size >= g_host_reuse_size / 8) { // small pins never take a big block
+            ggml_backend_buffer_t buffer = ggml_backend_cpu_buffer_from_ptr(g_host_reuse_ptr, g_host_reuse_size);
+            buffer->buft = buft;
+            buffer->iface.free_buffer = ggml_backend_cuda_host_reuse_free_buffer;
+            g_host_reuse_ptr  = nullptr;
+            g_host_reuse_size = 0;
+            return buffer;
+        }
+    }
     void * ptr = ggml_cuda_host_malloc(size);
 
     if (ptr == nullptr) {
@@ -2811,7 +2842,7 @@ static ggml_backend_buffer_t ggml_backend_cuda_host_buffer_type_alloc_buffer(ggm
 
     ggml_backend_buffer_t buffer = ggml_backend_cpu_buffer_from_ptr(ptr, size);
     buffer->buft = buft;
-    buffer->iface.free_buffer = ggml_backend_cuda_host_buffer_free_buffer;
+    buffer->iface.free_buffer = ggml_backend_cuda_host_reuse_free_buffer;
 
     return buffer;
 }
