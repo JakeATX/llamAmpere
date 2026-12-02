@@ -4100,9 +4100,10 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
             } break;
         case LLM_ARCH_MINIMAX_M3:
             {
-                // only sparse (MSA) layers carry an indexer key cache
+                // sparse (MSA) layers carry an indexer key cache, but leading dense layers do not
+                // [UPSYNC] RC filter: matches this fork's minimax-m3 graph (upstream's is_indexer_full filter pairs with their graph)
                 llama_kv_cache::layer_filter_cb filter_idx =
-                    [&](int32_t il) { return (uint32_t) il < hparams.n_layer() && hparams.is_indexer_full(il); };
+                    [&](int32_t il) { return (uint32_t) il >= hparams.n_layer_dense_lead; };
 
                 res = new llama_kv_cache_msa(
                         *this,
