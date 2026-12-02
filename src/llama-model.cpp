@@ -3086,7 +3086,8 @@ void llama_model_base::load_tensors_hadamard() {
 void llama_model::register_moe_bank() {
     const char * dbg = getenv("GGML_MOE_HOT_DBG");
     const bool   hot_dbg = dbg && atoi(dbg) != 0; // debug modes run the bank's experts in the regular call
-    const int    n_main  = (int) std::min<uint32_t>(hparams.n_layer(), (uint32_t) layers.size());
+    // fork (LOOPQFN): looped-core slots repeat physical layers; register each expert tensor under its physical layer once
+    const int    n_main  = (int) std::min<uint32_t>(hparams.n_layer() - n_layer_loop_slots, (uint32_t) layers.size());
     int    n_bank_layers = 0;
     size_t n_bank = 0, bank_bytes = 0;
     // LLAMA_MOE_BANK_KEEP loads a prefix of each bank (llama-model-loader.cpp): the slots past it leave the hot map,

@@ -1384,6 +1384,71 @@ llama_model_loader::llama_model_loader(
         }
     }
 
+    // fork (LOOPQFN): LLAMA_LOOP_ADAPTER=FILE.gguf: a looped-core adapter (convert_loop_adapter_qwen4exp.py) next to an
+    // unchanged base. Its tensors are added like an overlay's and its <arch>.loop.* keys are merged into this file's
+    // metadata, which turns the loop on. It belongs to a model of its architecture that holds the core start layer's
+    // router; any other model in the process (an MTP drafter, a draft model) does not take it.
+    // Looped Qwen3.8 Flash-Next loop support ported from alesha-pro's looped-qwen4exp work (MIT), adapter: https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next. Loop design: Jason Titus.
+    if (const char * la = getenv("LLAMA_LOOP_ADAPTER"); la && la[0] && !fname.empty()) {
+        struct ggml_context * ctx = NULL;
+        struct gguf_init_params la_params = {
+            /*.no_alloc = */ true,
+            /*.ctx      = */ &ctx,
+        };
+        gguf_context_ptr ctx_gguf { gguf_init_from_file(la, la_params) };
+        if (!ctx_gguf) {
+            llama_gguf_explain_load_failure(la);
+            throw std::runtime_error(format("%s: failed to load loop adapter GGUF %s", __func__, la));
+        }
+        llama_gguf_check_type_ids(ctx_gguf.get());
+        const int64_t k_arch  = gguf_find_key(ctx_gguf.get(), "general.architecture");
+        const std::string pfx = arch_name + ".loop.";
+        const int64_t k_start = gguf_find_key(ctx_gguf.get(), (pfx + "start").c_str());
+        const bool belongs = k_arch >= 0 && gguf_get_kv_type(ctx_gguf.get(), k_arch) == GGUF_TYPE_STRING &&
+                arch_name == gguf_get_val_str(ctx_gguf.get(), k_arch) && k_start >= 0 &&
+                gguf_get_kv_type(ctx_gguf.get(), k_start) == GGUF_TYPE_UINT32 &&
+                weights_map.count(format("blk.%u.ffn_gate_inp.weight", gguf_get_val_u32(ctx_gguf.get(), k_start)));
+        if (!belongs) {
+            LLAMA_LOG_INFO("%s: loop adapter %s does not belong to this model, not loaded\n", __func__, la);
+            ggml_free(ctx);
+        } else {
+            for (int64_t i = 0; i < gguf_get_n_kv(ctx_gguf.get()); ++i) {
+                const char * key = gguf_get_key(ctx_gguf.get(), i);
+                if (strncmp(key, pfx.c_str(), pfx.size()) != 0) {
+                    continue;
+                }
+                if (gguf_find_key(metadata, key) >= 0) {
+                    throw std::runtime_error(format("loop adapter %s: the model already has key %s", la, key));
+                }
+                switch (gguf_get_kv_type(ctx_gguf.get(), i)) {
+                    case GGUF_TYPE_UINT32: gguf_set_val_u32 (metadata, key, gguf_get_val_u32 (ctx_gguf.get(), i)); break;
+                    case GGUF_TYPE_FLOAT32: gguf_set_val_f32(metadata, key, gguf_get_val_f32 (ctx_gguf.get(), i)); break;
+                    case GGUF_TYPE_BOOL:   gguf_set_val_bool(metadata, key, gguf_get_val_bool(ctx_gguf.get(), i)); break;
+                    case GGUF_TYPE_STRING: gguf_set_val_str (metadata, key, gguf_get_val_str (ctx_gguf.get(), i)); break;
+                    default: throw std::runtime_error(format("loop adapter %s: key %s has an unsupported type", la, key));
+                }
+            }
+            if (files.size() >= UINT16_MAX) {
+                throw std::runtime_error("too many model files for a loop adapter");
+            }
+            const uint16_t idx = (uint16_t) files.size();
+            files.emplace_back(new llama_file(la, "rb"));
+            contexts.emplace_back(ctx);
+            size_t added_bytes = 0;
+            for (ggml_tensor * cur = ggml_get_first_tensor(ctx); cur; cur = ggml_get_next_tensor(ctx, cur)) {
+                if (weights_map.find(cur->name) != weights_map.end()) {
+                    throw std::runtime_error(format("loop adapter %s: tensor '%s' is already in the model", la, cur->name));
+                }
+                n_elements  += ggml_nelements(cur);
+                n_bytes     += ggml_nbytes(cur);
+                added_bytes += ggml_nbytes(cur);
+                weights_map.emplace(cur->name, llama_tensor_weight(files.back().get(), idx, ctx_gguf.get(), cur));
+            }
+            LLAMA_LOG_INFO("%s: loop adapter %s: %d tensors, %.1f MiB\n", __func__, la,
+                    (int) gguf_get_n_tensors(ctx_gguf.get()), added_bytes/1048576.0);
+        }
+    }
+
     // [D1] LLAMA_D1_HEAD: fingerprint the base output.weight before an overlay patch replaces it (2 x 1 MiB read)
     if (const char * d1p = getenv("LLAMA_D1_HEAD"); d1p && d1p[0] && !no_alloc) {
         auto it = weights_map.find("output.weight");

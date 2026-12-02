@@ -8493,7 +8493,7 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
     const char * packed = getenv("LLAMA_B1_FFN");
     if (alone && n_tokens >= 16384 && packed && packed[0] == '1' &&
             cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && model.arch == LLM_ARCH_QWEN4EXP &&
-            loras->empty() && model.exl3_sides.empty() && model.hadamard_inverses.empty()) {
+            loras->empty() && model.exl3_sides.empty() && model.hadamard_inverses.empty() && model.n_layer_loop_slots == 0) {
         rows = std::min(512u, cparams.n_ubatch);
         b1_ffn_scratch_active = true;
     }
@@ -8502,7 +8502,7 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
     if (!b1_ffn_scratch_active && alone && n_tokens >= 16384 && layer_reserve && layer_reserve[0] == '1' &&
             layer_major && layer_major[0] == '1' && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
             model.arch == LLM_ARCH_QWEN4EXP && loras->empty() && model.exl3_sides.empty() &&
-            model.hadamard_inverses.empty()) {
+            model.hadamard_inverses.empty() && model.n_layer_loop_slots == 0) {
         rows = std::min(512u, cparams.n_ubatch);
         b1_layer_scratch_active = true;
     }
@@ -12194,6 +12194,8 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
                 why = "the context computes embeddings";
             } else if (!cparams.op_offload) {
                 why = "op offload is off, so the normal path computes the experts in RAM on the CPU";
+            } else if (model.n_layer_loop_slots > 0) {
+                why = "the looped core (LLAMA_LOOP_ADAPTER) runs its layers out of order";
             }
             if (why) {
                 LLAMA_LOG_WARN("%s: [B1] LLAMA_B1 is set but layer-major prefill is off: %s\n", __func__, why);
