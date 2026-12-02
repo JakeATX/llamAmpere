@@ -17,6 +17,7 @@
 #include "inkattn-sr.cuh"
 #include "ggml-fa-mask.h"
 
+#include <atomic>
 #include <cstdlib>
 #include <climits>
 #include <cstdint>
@@ -766,12 +767,31 @@ bool ggml_cuda_inkattn_mu_inkrel_wants(int device, const ggml_tensor * dst) {
     const ggml_tensor * q = dst->src[0];
     const ggml_tensor * k = dst->src[1];
     const ggml_tensor * m = dst->src[3];
-    if (q->ne[3] != 1 || q->ne[1] > 64 || k->ne[2] < 1 || q->ne[2] % k->ne[2] != 0 || !m || m->ne[3] != 1) {
+    // one WARN per distinct reason: why a verify-width INKREL node did not take the row groups (smoke 1 saw none engage)
+    static std::atomic<uint32_t> said{0};
+    const auto no = [&](const int bit, const char * why) {
+        if (q->ne[1] > 1 && q->ne[1] <= 64 && !(said.fetch_or(1u << bit) & (1u << bit))) {
+            GGML_LOG_WARN("[INKMU2] INKREL node not taken: %s (Q %lld x %lld x %lld x %lld, K %lld x %lld x %lld, mask %lld x %lld x %lld x %lld)\n", why,
+                (long long) q->ne[0], (long long) q->ne[1], (long long) q->ne[2], (long long) q->ne[3], (long long) k->ne[0], (long long) k->ne[1],
+                (long long) k->ne[2], m ? (long long) m->ne[0] : 0LL, m ? (long long) m->ne[1] : 0LL, m ? (long long) m->ne[2] : 0LL, m ? (long long) m->ne[3] : 0LL);
+        }
         return false;
+    };
+    if (q->ne[3] != 1 || q->ne[1] > 64 || k->ne[2] < 1 || q->ne[2] % k->ne[2] != 0 || !m || m->ne[3] != 1) {
+        return no(0, "shape (several streams, T > 64 or mask)");
     }
     const int cc = ggml_cuda_info().devices[device].cc;
     const int mu_rows = inkattn_mu_rows((int) q->ne[1], (int) (q->ne[2] / k->ne[2]));
-    return mu_rows > 0 && !inkattn_check(cc, dst, inkattn_mode()) && inkattn_check(cc, dst, inkattn_mode(), mu_rows);
+    if (mu_rows == 0) {
+        return no(1, "no row-group size divides T (or g*T <= 16)");
+    }
+    if (inkattn_check(cc, dst, inkattn_mode())) {
+        return no(2, "single-group kernel already takes it");
+    }
+    if (!inkattn_check(cc, dst, inkattn_mode(), mu_rows)) {
+        return no(3, "row-group check refused (types, table/rel_pos/gate shape, LSE, alignment)");
+    }
+    return true;
 }
 
 bool ggml_cuda_inkattn_supported(int device, const ggml_tensor * dst) {
