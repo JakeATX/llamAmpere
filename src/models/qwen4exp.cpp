@@ -213,7 +213,7 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
         if (n_slot > LLAMA_MAX_LAYERS) {
             throw std::runtime_error(format("qwen4exp loop: %u cache slots exceed the maximum of %d", n_slot, LLAMA_MAX_LAYERS));
         }
-        LLAMA_LOG_INFO("%s: [LOOPQFN] looped core [%u, %u) x %u passes, coda LoRA %u layers, %u slots\n",
+        LLAMA_LOG_WARN("%s: [LOOPQFN] looped core [%u, %u) x %u passes, coda LoRA %u layers, %u slots\n",
                 __func__, loop_start, loop_end, loop_T, loop_T > 1 ? loop_coda_n : 0, loop_T > 1 ? n_slot : hparams.n_layer_all);
         if (loop_T > 1) {
             // move the MTP block's per-layer values to its new slot n_layer(), then fill the pass slots from the core
