@@ -27,8 +27,6 @@ struct caps {
     // these are the scale levels (minimal..max) it renders without raising, aliases included
     bool reasoning_effort_strict = false;
     std::vector<std::string> reasoning_effort_accepted;
-    // reasoning effort levels the template raises on
-    std::vector<std::string> reasoning_effort_rejected;
 
     // one of the 2 content capabilities must be true
     bool supports_string_content = true;

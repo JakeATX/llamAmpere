@@ -2065,10 +2065,14 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
 
     ml.get_key(LLM_KV_ROPE_SCALING_ATTN_FACTOR,      hparams.rope_attn_factor,   false);
     ml.get_key(LLM_KV_ROPE_SCALING_ALPHA,            hparams.rope_scaling_alpha, false);
-    ml.get_key(LLM_KV_ROPE_SCALING_YARN_EXT_FACTOR,  hparams.yarn_ext_factor,    false);
-    ml.get_key(LLM_KV_ROPE_SCALING_YARN_ATTN_FACTOR, hparams.yarn_attn_factor,   false);
-    ml.get_key(LLM_KV_ROPE_SCALING_YARN_BETA_FAST,   hparams.yarn_beta_fast,     false);
-    ml.get_key(LLM_KV_ROPE_SCALING_YARN_BETA_SLOW,   hparams.yarn_beta_slow,     false);
+    // [UPSYNC] upstream reads the YaRN keys for every arch; the RC reads them only in the per-arch code (grok, k2-horizon,
+    // laguna, mistral3). Opt-in LLAMA_YARN_KEYS_ALL=1 (it changes outputs of other YaRN-converted models).
+    if (const char * e = getenv("LLAMA_YARN_KEYS_ALL"); e && atoi(e) != 0) {
+        ml.get_key(LLM_KV_ROPE_SCALING_YARN_EXT_FACTOR,  hparams.yarn_ext_factor,    false);
+        ml.get_key(LLM_KV_ROPE_SCALING_YARN_ATTN_FACTOR, hparams.yarn_attn_factor,   false);
+        ml.get_key(LLM_KV_ROPE_SCALING_YARN_BETA_FAST,   hparams.yarn_beta_fast,     false);
+        ml.get_key(LLM_KV_ROPE_SCALING_YARN_BETA_SLOW,   hparams.yarn_beta_slow,     false);
+    }
 
     // non-transformer models do not have attention heads
     if (hparams.n_head() > 0) {
@@ -3468,7 +3472,15 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
             if (same) {
                 return s;
             }
-            if (flags & TENSOR_NOT_REQUIRED) {
+            // decline only where the graph's auto scale will apply it instead (F8_E4M3 by default, every type with
+            // LLAMA_AUTO_WEIGHT_SCALES=1, none with =0); otherwise a mismatch fails loudly as in the RC
+            const ggml_tensor * wm = ml.get_tensor_meta(LLM_TN_IMPL(tn.arch, tn.tensor, "weight", tn.bid, tn.xid).str().c_str());
+            const char * ae = getenv("LLAMA_AUTO_WEIGHT_SCALES");
+            const int amode = ae == nullptr ? 1 : atoi(ae) != 0 ? 2 : 0;
+            const bool auto_applies = strcmp(tn.suffix, "scale") == 0 && wm != nullptr &&
+                (amode == 2 || (amode == 1 && wm->type == GGML_TYPE_F8_E4M3));
+            const bool is_input_scale = strcmp(tn.suffix, "input_scale") == 0; // never applied by our graphs
+            if ((flags & TENSOR_NOT_REQUIRED) && (auto_applies || is_input_scale)) {
                 return nullptr;
             }
             throw std::runtime_error(format("%s: scale tensor '%s' has shape [%lld, %lld, %lld, %lld], not the shape this model expects",

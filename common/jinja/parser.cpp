@@ -482,8 +482,7 @@ private:
     }
 
     statement_ptr parse_unary_expression() {
-        // a sign where an operand is expected is unary: -x, 1 + -x, x if c else -1
-        if (is(token::additive_binary_operator) && peek().value != "~") {
+        if (is(token::unary_operator)) {
             depth_guard guard(*this);
             size_t start_pos = current;
             auto op = next();
