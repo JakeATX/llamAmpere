@@ -6,13 +6,13 @@ The "What's new" sections of earlier releases, moved here from the README as the
 
 Small-card rows: 100K-token prompts (q88 agentic, coding and RAG chats), chat template, temperature 1, replies of 5,120
 tokens or more, 6 runs per arm in A-B-B-A order on one card, drafter off (the small-card default), usable memory capped
-at the card's size (8,192 / 10,240 / 11,264 MiB). Each row is its own A/B; the gains were not measured together.
+at 8,192 / 10,240 / 11,264 MiB for 8 / 10 / 12 GB cards, x16 PCIe link. Each row is its own A/B; the gains were not measured together.
 
 - **12 GB Inkling 2 Mini vs v0.7.5.1** (RTX 3090 Ti, 350 W; each release with its own 12 GB file): decode 61.3 -> 66.9
   tokens/s (+9.1%, 6 of 6 runs), prompt reading +91%. From the new 12 GB file and one large prompt batch per pass
   (`LLAMA_INK_B1=1` with `-b 16384`; turn off with `LLAMA_INK_B1=0 -b 4096`). The v0.8 12 GB file needs v0.8.
-- **Experts in page-locked host RAM with direct uploads** on `8ink`, `10ink` and `12ink`: decode +25.4% on 8 GB (RTX 3090
-  Ti, 350 W), +18.1% on 12 GB (rented RTX 3090), +4.7% on 10 GB (rented RTX 3090, 350 W); prompt reading not slower.
+- **Experts in page-locked host RAM with direct uploads** on `8ink`, `10ink` and `12ink`: decode +25.4% on 8 GB and +13.7% on 10 GB
+  (RTX 3090 Ti, 350 W), +18.1% on 12 GB (rented RTX 3090, 300 W); prompt reading faster too.
   Linux only, and only when free RAM covers the experts plus max(4 GiB, 10%) (about 9.7 GiB is locked on `8ink`).
   `LLAMA_PINHOST=0` turns it off.
 - **Two-card tensor split** (`--split-mode tensor`) on Qwen3.8 27B: KLD 0.000445 against one card (near-lossless; rounding
@@ -27,16 +27,16 @@ at the card's size (8,192 / 10,240 / 11,264 MiB). Each row is its own A/B; the g
 - **MTP drafter placement:** with two cards and `--split-mode layer`, a separate MTP drafter (e.g. Gemma 4's) was split
   across both cards and each draft step waited on the other card. It now sits whole on the card that holds the model's
   last layer. `LLAMA_MTP_DRAFT_PIN=0` restores the old placement.
-- **Short requests on 27B:** short prompts and replies no longer pay a per-request buffer rebuild (`LLAMA_UB_KEEP`, on
-  for dense models), and the pinned host buffer is kept between requests instead of re-allocated: follow-up turns 0.25 s
-  faster (RTX 3090 Ti, 350 W, `24dense`, 3K-token chats, 6 of 6). `GGML_CUDA_HOST_REUSE=0` turns the reuse off.
+- **Quicker 27B follow-up turns:** the pinned host buffer is kept between requests instead of re-allocated: follow-up
+  turns about 0.2 s faster than v0.7.5.2 (1,360 -> 1,148 ms; RTX 3090 Ti, 350 W, `24dense`, 3K-token chats).
+  `GGML_CUDA_HOST_REUSE=0` turns the reuse off.
 - **8 GB Qwen3.8 27B** at 200K context peaks at about 7.8 GB of VRAM; headless 8 GB cards need about 100 MiB free beyond
   the desktop's share.
 - **New `16dense` preset** for 16 GB cards: Qwen3.8 27B with the whole KV cache on the card, 262,144 context headless.
 - **Thinking loops:** the server closes a thinking block that repeats one token 256 times (`LLAMA_SERVER_THINK_LOOP_CLOSE`).
 - **Upstream:** caught up with mainline llama.cpp (12-02).
 - **Builds:** Linux tar and Windows zip; image input with `--mmproj` as before.
-- **Blackwell (RTX 50-series, sm_120), best-effort:** the CUDA backend builds with CUDA 13.4 for `120a-real` (#145). We
+- **Blackwell (RTX 50-series, sm_120), best-effort, source build only:** the CUDA backend builds with CUDA 13.4 for `120a-real` (#145). We
   have no Blackwell card, so it is untuned and not run on a GPU by us.
 
 ## What's new in v0.7.5.3

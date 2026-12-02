@@ -98,18 +98,18 @@ newer). Flags, presets and model files are the same as on Linux; run `llama-serv
 ## What's new in v0.8
 
 - **Small Inkling cards faster.** Experts sit in page-locked RAM (Linux, when RAM allows): decode +25% on 8 GB, +18% on
-  12 GB, +4.7% on 10 GB. A new 12 GB file with chunked prompt reading: +9.1% decode, +91% prompt reading vs v0.7.5.1. ¹
+  12 GB, +14% on 10 GB. A new 12 GB file with chunked prompt reading: +9.1% decode, +91% prompt reading vs v0.7.5.1. ¹
 - **Two cards, near-lossless:** `--split-mode tensor` on Qwen3.8 27B drifts KLD 0.000445 from one card;
   `LLAMA_SM_TENSOR_EXACT=1` matches one card at 7 to 14% slower decode (2x RTX 3090 at 300 W, 100K-token prompt).
 - **Looped models (opt-in):** Qwen3.8 27B looped files (`LLAMA_LOOP_PASSES`) and Flash-Next loop adapters
   (`LLAMA_LOOP_ADAPTER`). On two cards with layer split, a separate MTP drafter now sits on one card.
-- **Quicker 27B follow-up turns:** the pinned host buffer is kept between requests, 0.25 s faster per turn (RTX 3090 Ti,
-  350 W, 3K-token chats). Caught up with upstream llama.cpp (12-02).
-- Linux, Windows and image input as before. Blackwell (RTX 50-series) builds compile but are untuned and not run on a GPU.
+- **Quicker 27B follow-up turns:** the pinned host buffer is kept between requests, about 0.2 s faster per turn than
+  v0.7.5.2 (RTX 3090 Ti, 350 W, 3K-token chats). Caught up with upstream llama.cpp (12-02).
+- Linux, Windows and image input as before. Blackwell (RTX 50-series): source builds compile (no download), untuned, not run on a GPU.
 - Details: [changelog](docs/CHANGELOG.md#whats-new-in-v08), [release notes](https://github.com/JakeATX/llamAmpere/releases/tag/v0.8).
 
-¹ 100K-token prompts, 6 runs per arm, drafter off, memory capped to the card. RTX 3090 Ti at 350 W, except 10 GB and the
-12 GB page-locked row (rented RTX 3090). Each number is its own A/B; they were not added up.
+¹ 100K-token prompts, 6 runs per arm, drafter off, memory capped to the card. RTX 3090 Ti at 350 W, except the 12 GB
+page-locked row (rented RTX 3090, 300 W). Each number is its own A/B; they were not added up.
 
 ## Links
 
