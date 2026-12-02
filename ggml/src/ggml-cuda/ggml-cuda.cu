@@ -2823,7 +2823,7 @@ static void ggml_backend_cuda_host_reuse_free_buffer(ggml_backend_buffer_t buffe
         return;
     }
     int cur = 0; CUDA_CHECK(cudaGetDevice(&cur)); // cudaFreeHost would have waited; wait on every card before the reuse
-    for (int d = 0; d < ggml_cuda_info().device_count; d++) { CUDA_CHECK(cudaSetDevice(d)); CUDA_CHECK(cudaDeviceSynchronize()); }
+    for (int d = 0; d < ggml_cuda_info().physical_device_count; d++) { CUDA_CHECK(cudaSetDevice(d)); CUDA_CHECK(cudaDeviceSynchronize()); } // physical ids (GGML_CUDA_DEVICES virtual ids map onto these); init already opened them for the P2P probe
     CUDA_CHECK(cudaSetDevice(cur));
     if (g_host_reuse_ptr) { CUDA_CHECK(cudaFreeHost(g_host_reuse_ptr)); }
     g_host_reuse_ptr  = buffer->context;
