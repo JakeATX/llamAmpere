@@ -532,6 +532,7 @@ struct common_sampler {
     std::vector<float> top1_trace {};
     std::vector<float> pq_trace {}; // MTPPUNCT LLAMA_SPEC_TOKLOG: per verified draft position p(d), sum_x min(p, q) (-1 = id match)
     int32_t first_rescue = -1; // [MBFIX] position of the last pq verify call's first mode-biased rescue (-1 = none)
+    bool    grampq_logged = false; // [GRAMPQ] one ENGAGED line per sampler
 };
 
 std::string common_params_sampling::print() const {
@@ -1716,8 +1717,26 @@ common_sampler_grammar_draft_stats common_sampler_grammar_draft(struct common_sa
     return stats;
 }
 
+// [GRAMPQ] LLAMA_SPEC_PQ_GRAMMAR=1 (default off): exact p/q verification (and the mode-bias rescue inside it) also runs when
+// the slot has a grammar (an OpenAI tools request carries a lazy tool-call grammar) or a reasoning budget sampler. Off, such
+// slots keep the id-match fallback as before. On, the verify loop samples every position with the grammar applied before the
+// chain (grammar_first), so cur_p is the constrained target law p and the p/q rule stays exact: drafts the grammar rejects have
+// p(d) = 0 and are always rejected, and a rejection draws from the constrained residual. The reasoning budget sampler is
+// applied to cur_p before the chain in both modes, so p already includes it.
+static bool common_sampler_pq_grammar_enabled() {
+    static const bool on = [] {
+        const char * e = std::getenv("LLAMA_SPEC_PQ_GRAMMAR");
+        const bool v = e != nullptr && std::atoi(e) == 1;
+        if (v) {
+            LOG_INF("[GRAMPQ] LLAMA_SPEC_PQ_GRAMMAR=1: exact p/q draft verification and mode bias stay on for grammar / reasoning-budget requests\n");
+        }
+        return v;
+    }();
+    return on;
+}
+
 bool common_sampler_pq_supported(const struct common_sampler * gsmpl) {
-    if (!gsmpl || gsmpl->grmr || gsmpl->rbudget) {
+    if (!gsmpl || ((gsmpl->grmr || gsmpl->rbudget) && !common_sampler_pq_grammar_enabled())) {
         return false;
     }
     const auto & params = gsmpl->params;
@@ -2068,6 +2087,14 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_pq(struct common_sam
         gsmpl->top1_trace.push_back(top);
     };
     GGML_UNUSED_VARS(seq, generated);
+    // [GRAMPQ] with a grammar the p/q rule needs the constrained law in cur_p: sample grammar-first (no rejection resample)
+    if (gsmpl->grmr) {
+        grammar_first = true;
+        if (!gsmpl->grampq_logged) {
+            gsmpl->grampq_logged = true;
+            LOG_INF("[GRAMPQ] ENGAGED: p/q verify with a grammar (lazy=%d), grammar applied before the chain\n", gsmpl->params.grammar_lazy ? 1 : 0);
+        }
+    }
     size_t i = 0;
     bool prev_rescued = false;
     for (; i < draft.size(); ++i) {
