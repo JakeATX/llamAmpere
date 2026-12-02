@@ -533,6 +533,8 @@ struct common_sampler {
     std::vector<float> pq_trace {}; // MTPPUNCT LLAMA_SPEC_TOKLOG: per verified draft position p(d), sum_x min(p, q) (-1 = id match)
     int32_t first_rescue = -1; // [MBFIX] position of the last pq verify call's first mode-biased rescue (-1 = none)
     bool    grampq_logged = false; // [GRAMPQ] one ENGAGED line per sampler
+    size_t  grampq_pos    = 0;     // [GRAMPQ] verify positions sampled with the grammar active
+    size_t  grampq_full   = 0;     // [GRAMPQ] of those, positions that needed the full-vocab grammar pass
 };
 
 std::string common_params_sampling::print() const {
@@ -1719,10 +1721,11 @@ common_sampler_grammar_draft_stats common_sampler_grammar_draft(struct common_sa
 
 // [GRAMPQ] LLAMA_SPEC_PQ_GRAMMAR=1 (default off): exact p/q verification (and the mode-bias rescue inside it) also runs when
 // the slot has a grammar (an OpenAI tools request carries a lazy tool-call grammar) or a reasoning budget sampler. Off, such
-// slots keep the id-match fallback as before. On, the verify loop samples every position with the grammar applied before the
-// chain (grammar_first), so cur_p is the constrained target law p and the p/q rule stays exact: drafts the grammar rejects have
-// p(d) = 0 and are always rejected, and a rejection draws from the constrained residual. The reasoning budget sampler is
-// applied to cur_p before the chain in both modes, so p already includes it.
+// slots keep the id-match fallback as before. On, every verify position where the grammar applies is sampled by
+// common_sampler_sample_grammar_law() below, which leaves in cur_p the exact law of the normal (non-speculative) grammar path
+// (sample from the chain, check the token, resample grammar-first on a rejection) and x drawn from it, so the p/q rule is exact
+// for the same law plain decoding uses: drafts the grammar rejects have p(d) = 0 and are always rejected, and a rejection draws
+// from that law's residual. The reasoning budget sampler is applied to cur_p before the chain in both modes, so p includes it.
 static bool common_sampler_pq_grammar_enabled() {
     static const bool on = [] {
         const char * e = std::getenv("LLAMA_SPEC_PQ_GRAMMAR");
@@ -1733,6 +1736,102 @@ static bool common_sampler_pq_grammar_enabled() {
         return v;
     }();
     return on;
+}
+
+// [GRAMPQ] rev2: the law of upstream's grammar sampling (common_sampler_sample with grammar_first = false) without a full-vocab
+// grammar pass in the common case. Let c = the chain's law (rbudget, then the sampler chain, no grammar; <= top_k candidates),
+// V = c-mass of the candidates the grammar accepts and g = the grammar-first law (rbudget, grammar over the full vocab, chain).
+// Upstream draws x_c ~ c, keeps it if the grammar accepts it, else draws from g, so its law is L = c * [valid] + (1 - V) * g.
+// Each candidate of c is checked alone (a <= top_k token check, cheap). V = 1 (every candidate valid): L = c and no full pass.
+// V < 1: one full pass gives g and cur_p is rebuilt as L over the union of both supports. x is drawn exactly as upstream does,
+// so x ~ L. rev1 sampled g at every position (a different law, and a full-vocab pass per position: -65% tok/s on json_schema).
+// The law here equals the id-match fallback's, so flag on vs off differ only by the verify rule; not lossy until quality says so.
+static llama_token common_sampler_sample_grammar_law(struct common_sampler * gsmpl, struct llama_context * ctx, int idx) {
+    llama_sampler_output snapshot;
+    const llama_sampler_output * output = nullptr;
+    if (common_sampler_output_enabled()) {
+        snapshot = llama_get_sampler_output_ith(ctx, idx);
+        output = &snapshot;
+    }
+    if (!grammar_should_apply(gsmpl) || (output ? output->token : llama_get_sampled_token_ith(ctx, idx)) != LLAMA_TOKEN_NULL) {
+        return common_sampler_sample(gsmpl, ctx, idx, false); // no grammar this position (law = chain), or a backend-sampled row
+    }
+    if (!output) {
+        llama_synchronize(ctx);
+    }
+    auto & cur_p = gsmpl->cur_p;
+    gsmpl->set_logits(ctx, idx, output);
+    llama_sampler_apply(gsmpl->rbudget, &cur_p);
+    llama_sampler_apply(gsmpl->chain, &cur_p);
+    GGML_ASSERT(cur_p.selected != -1 && "no selected token during sampling - check your sampling configuration");
+    const llama_token x_c = cur_p.data[cur_p.selected].id;
+    gsmpl->grampq_pos++;
+    std::vector<llama_token_data> c_valid;
+    c_valid.reserve(cur_p.size);
+    double v_mass = 0.0;
+    bool all_valid = true, x_c_valid = false;
+    for (size_t k = 0; k < cur_p.size; ++k) {
+        if (!(cur_p.data[k].p > 0.0f)) {
+            continue;
+        }
+        llama_token_data one = { cur_p.data[k].id, 1.0f, 0.0f };
+        llama_token_data_array one_arr = { &one, 1, -1, false };
+        llama_sampler_apply(gsmpl->grmr, &one_arr);
+        if (one_arr.data[0].logit == -INFINITY) {
+            all_valid = false;
+            continue;
+        }
+        c_valid.push_back(cur_p.data[k]);
+        v_mass += cur_p.data[k].p;
+        x_c_valid = x_c_valid || cur_p.data[k].id == x_c;
+    }
+    if (all_valid) {
+        return x_c; // L = c: cur_p already holds it and x_c ~ c
+    }
+    // full pass: g, then L = c * [valid] + (1 - V) * g over the union of supports
+    gsmpl->grampq_full++;
+    gsmpl->set_logits(ctx, idx, output);
+    llama_sampler_apply(gsmpl->rbudget, &cur_p);
+    llama_sampler_apply(gsmpl->grmr, &cur_p);
+    llama_sampler_apply(gsmpl->chain, &cur_p);
+    GGML_ASSERT(cur_p.selected != -1 && "no selected token during sampling - check your sampling configuration");
+    const llama_token x = x_c_valid ? x_c : cur_p.data[cur_p.selected].id;
+    const double w_g = std::max(0.0, 1.0 - v_mass);
+    std::vector<llama_token_data> law;
+    law.reserve(c_valid.size() + cur_p.size);
+    for (const auto & c : c_valid) {
+        law.push_back({ c.id, 0.0f, c.p });
+    }
+    for (size_t k = 0; k < cur_p.size; ++k) {
+        const auto & g = cur_p.data[k];
+        if (!(g.p > 0.0f)) {
+            continue;
+        }
+        bool found = false;
+        for (auto & e : law) {
+            if (e.id == g.id) { e.p = (float) (e.p + w_g * g.p); found = true; break; }
+        }
+        if (!found) {
+            law.push_back({ g.id, 0.0f, (float) (w_g * g.p) });
+        }
+    }
+    int sel = -1;
+    double tot = 0.0;
+    for (size_t k = 0; k < law.size(); ++k) {
+        tot += law[k].p;
+    }
+    for (size_t k = 0; k < law.size(); ++k) {
+        law[k].p = (float) (law[k].p / tot);
+        law[k].logit = law[k].p > 0.0f ? std::log(law[k].p) : -INFINITY;
+        if (law[k].id == x) { sel = (int) k; }
+    }
+    GGML_ASSERT(sel >= 0 && "GRAMPQ: the drawn token is outside the composed law");
+    gsmpl->cur = std::move(law);
+    cur_p = { gsmpl->cur.data(), gsmpl->cur.size(), sel, false };
+    if ((gsmpl->grampq_full & (gsmpl->grampq_full - 1)) == 0 || (gsmpl->grampq_pos & 4095) == 0) {
+        LOG_INF("[GRAMPQ] grammar verify positions=%zu full_vocab_passes=%zu\n", gsmpl->grampq_pos, gsmpl->grampq_full);
+    }
+    return x;
 }
 
 bool common_sampler_pq_supported(const struct common_sampler * gsmpl) {
@@ -2087,19 +2186,18 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_pq(struct common_sam
         gsmpl->top1_trace.push_back(top);
     };
     GGML_UNUSED_VARS(seq, generated);
-    // [GRAMPQ] with a grammar the p/q rule needs the constrained law in cur_p: sample grammar-first (no rejection resample)
-    if (gsmpl->grmr) {
-        grammar_first = true;
-        if (!gsmpl->grampq_logged) {
-            gsmpl->grampq_logged = true;
-            LOG_INF("[GRAMPQ] ENGAGED: p/q verify with a grammar (lazy=%d), grammar applied before the chain\n", gsmpl->params.grammar_lazy ? 1 : 0);
-        }
+    // [GRAMPQ] with a grammar the p/q rule needs the law upstream samples from in cur_p (see common_sampler_sample_grammar_law)
+    const bool grammar_law = gsmpl->grmr != nullptr && !grammar_first;
+    if (grammar_law && !gsmpl->grampq_logged) {
+        gsmpl->grampq_logged = true;
+        LOG_INF("[GRAMPQ] ENGAGED: p/q verify with a grammar (lazy=%d), rev2 law = upstream sample-check-resample\n", gsmpl->params.grammar_lazy ? 1 : 0);
     }
     size_t i = 0;
     bool prev_rescued = false;
     for (; i < draft.size(); ++i) {
         // x ~ p, the target chain's own draw; it also leaves cur_p holding p over the surviving candidates
-        const llama_token x = common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first);
+        const llama_token x = grammar_law ? common_sampler_sample_grammar_law(gsmpl, ctx, idxs[i])
+                                          : common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first);
         trace_top1();
         if (replay && i + 1 == draft.size()) {
             common_sampler_accept(gsmpl, draft[i], true);
