@@ -327,7 +327,7 @@ extern "C" {
         GGML_TYPE_PQ2_0   = 142, // Prism group-128 ternary weights
         GGML_TYPE_PTQ1_0  = 143, // Prism packed group-128 ternary weights
         // FP8 E4M3 weights/KV (upstream ggml 68d20b884 uses 43, which is our TURBO2_0 - local ID 60 here;
-        // upstream F8_E4M3 GGUFs are refused at load, see llama-model-loader.cpp)
+        // an unstamped upstream F8_E4M3 GGUF has 43 on disk and is read as this type, see gguf.cpp [TYPEMAP])
         GGML_TYPE_F8_E4M3 = 60,
         // ---- GGML_TYPE_*_TEST range (150..159): test integration branch only ----
         // Placeholder numbers for formats that are still being refined. They are NOT assigned format numbers: the final

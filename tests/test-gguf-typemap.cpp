@@ -150,6 +150,23 @@ int main() {
         ggml_free(gctx);
     }
 
+    // 7. llama-quantize flow: the output header is sized before tensors are retyped, so a pre-stamped context must not
+    //    grow when a tensor is retyped into 43..60 (an unstamped one would, and the header would overwrite tensor data)
+    {
+        gguf_context * w = gguf_init_empty();
+        ggml_init_params ip = { 1 << 20, nullptr, true };
+        ggml_context * gctx = ggml_init(ip);
+        ggml_tensor * t1 = ggml_new_tensor_2d(gctx, GGML_TYPE_BF16, ne0, ne1);
+        ggml_set_name(t1, "q.weight");
+        gguf_set_val_str(w, GGUF_KEY_GENERAL_TYPE_SPACE, GGUF_TYPE_SPACE_LOCAL);
+        gguf_add_tensor(w, t1);
+        const size_t meta_before = gguf_get_meta_size(w);
+        gguf_set_tensor_type(w, "q.weight", GGML_TYPE_Q8_CR);
+        require(gguf_get_meta_size(w) == meta_before, "pre-stamped header does not grow on a retype into 43..60");
+        gguf_free(w);
+        ggml_free(gctx);
+    }
+
     std::printf("test-gguf-typemap: %d checks OK\n", checks);
     return 0;
 }

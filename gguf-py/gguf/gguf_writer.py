@@ -215,6 +215,9 @@ class GGUFWriter:
             kv_data[Keys.Split.LLM_KV_SPLIT_NO] = GGUFValue(i, GGUFValueType.UINT16)
             kv_data[Keys.Split.LLM_KV_SPLIT_COUNT] = GGUFValue(total_splits, GGUFValueType.UINT16)
             kv_data[Keys.Split.LLM_KV_SPLIT_TENSORS_COUNT] = GGUFValue(total_tensors, GGUFValueType.INT32)
+            # [TYPEMAP] every shard of a stamped model carries the stamp, not only the first
+            if Keys.General.TYPE_SPACE in self.kv_data[0]:
+                kv_data[Keys.General.TYPE_SPACE] = self.kv_data[0][Keys.General.TYPE_SPACE]
 
     def write_header_to_file(self, path: Path | None = None) -> None:
         if len(self.tensors) == 1 and (self.split_max_tensors != 0 or self.split_max_size != 0):

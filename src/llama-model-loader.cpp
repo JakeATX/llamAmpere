@@ -167,7 +167,7 @@ void llama_model_loader_check_type_ids(const std::vector<std::pair<std::string, 
         if (type == GGML_TYPE_TURBO2_0) {
             throw std::runtime_error(format(
                 "tensor '%s' has GGML type %d, which in this build is TURBO2_0 (a KV-cache-only type, never stored in model files)%s. "
-                "Upstream llama.cpp uses %d for F8_E4M3, so this file was probably written by upstream's FP8 converter. "
+                "Upstream llama.cpp uses %d for F8_E4M3, an unstamped file with an F8-sized tensor is read as F8_E4M3, so this file is stamped as ours or its sizes fit neither type. "
                 "%s (local F8_E4M3 is type %d)",
                 name.c_str(), (int) type,
                 ftype_q8_cr ? format("; general.file_type is %d, which upstream uses for MOSTLY_F8_E4M3", file_type).c_str() : "",
