@@ -2260,6 +2260,11 @@ static void ggml_sched_xs_place(ggml_backend_sched_t sched) {
                     break;
                 }
             }
+            static bool repeat_logged = false;
+            if (repeated && !repeat_logged) {
+                repeat_logged = true;
+                GGML_LOG_INFO("%s: expert stream off for this graph: %s is copied in more than one split\n", __func__, input->name);
+            }
             if (repeated || split->backend_id != backend_id || x->item_of_split[i] != -1 || cpy->data || cpy->buffer) {
                 x->items.clear();
                 x->item_of_split.assign(sched->n_splits, -1);
@@ -3080,6 +3085,12 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                             }
                         }
                         if (!listed) {
+                            static bool logged = false;
+                            if (!logged) {
+                                logged = true;
+                                GGML_LOG_INFO("%s: expert weight %s is read by more than one split; it is copied again for each\n",
+                                        __func__, src->name);
+                            }
                             int n_inputs = split->n_inputs++;
                             if (n_inputs >= split->inputs_capacity) {
                                 ggml_backend_sched_split_inputs_grow(split);
