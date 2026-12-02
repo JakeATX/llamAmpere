@@ -1485,6 +1485,11 @@ static void ggml_cuda_flash_attn_ext_i8qk_impl(ggml_backend_cuda_context & ctx, 
     ggml_cuda_pool_alloc<float>  vsc(pool);
     ggml_cuda_pool_alloc<int8_t> vq(pool);
     if (pv8) {
+        static bool pv8_logged = false;
+        if (!pv8_logged) {
+            pv8_logged = true;
+            GGML_LOG_WARN("[PV8] ENGAGED: smoothed int8 V in the i8v flash-attention kernel (GGML_CUDA_FA_I8QK_PV8=1)\n");
+        }
         vmean_part.alloc((size_t) nchunks*heads*D);
         vmean.alloc((size_t) heads*D);
         vsc.alloc((size_t) heads*n_ktiles*2*I8QK_BN);

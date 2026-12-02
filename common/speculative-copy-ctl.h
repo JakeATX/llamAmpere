@@ -49,6 +49,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -904,6 +905,15 @@ struct copy_flags {
     }
 };
 
+// engage line (stderr, once per process): an edit-copy span was proposed for verification (LLAMA_RTB_EDITCOPY)
+inline void edit_engaged_once() {
+    static bool done = false;
+    if (!done) {
+        done = true;
+        std::fprintf(stderr, "[EDITCOPY] ENGAGED: edit-copy span proposed\n");
+    }
+}
+
 // One copy-first round decision. s = history + id_last; cap = most span tokens allowed (n_first_max); n_src = prompt
 // length (source bound for edit copy and, without the cursor or with LLAMA_RTB_COPYCURSOR_SRC=prompt, for lookups);
 // legacy_min / legacy_want: the old match gate and span when the controller is off.
@@ -1046,6 +1056,7 @@ inline std::vector<llama_token> copy_round(const copy_flags & fl, copy_seq & cs,
                 }
                 eprop.resize(n_e);
                 cs.kind = copy_seq::ROUND_EDIT;
+                edit_engaged_once();
                 cs.rows = n_e + 1;
                 cs.n_edit++;
                 cs.n_copy_tok += n_e;
@@ -1079,6 +1090,7 @@ inline std::vector<llama_token> copy_round(const copy_flags & fl, copy_seq & cs,
         }
         eprop.resize(std::min<int32_t>((int32_t) eprop.size(), std::max(legacy_want, efirst + 1)));
         cs.kind = copy_seq::ROUND_EDIT;
+        edit_engaged_once();
         cs.rows = (int32_t) eprop.size() + 1;
         cs.n_edit++;
         cs.n_copy_tok += eprop.size();
