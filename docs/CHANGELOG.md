@@ -4,7 +4,7 @@ The "What's new" sections of earlier releases, moved here from the README as the
 
 ## What's new in v0.8
 
-Small-card rows: 100K-token prompts (q88 agentic, coding and RAG chats), chat template, temperature 1, replies of 5,120
+Small-card rows: 100K-token prompts (agentic, coding and document Q&A chats), chat template, temperature 1, replies of 5,120
 tokens or more, 6 runs per arm in A-B-B-A order on one card, drafter off (the small-card default), usable memory capped
 at 8,192 / 10,240 / 11,264 MiB for 8 / 10 / 12 GB cards, x16 PCIe link. Each row is its own A/B; the gains were not measured together.
 
@@ -12,7 +12,8 @@ at 8,192 / 10,240 / 11,264 MiB for 8 / 10 / 12 GB cards, x16 PCIe link. Each row
   tokens/s (+9.1%, 6 of 6 runs), prompt reading +91%. From the new 12 GB file and one large prompt batch per pass
   (`LLAMA_INK_B1=1` with `-b 16384`; turn off with `LLAMA_INK_B1=0 -b 4096`). The v0.8 12 GB file needs v0.8.
 - **Experts in page-locked host RAM with direct uploads** on `8ink`, `10ink` and `12ink`: decode +25.4% on 8 GB and +13.7% on 10 GB
-  (RTX 3090 Ti, 350 W), +18.1% on 12 GB (rented RTX 3090, 300 W); prompt reading faster too.
+  (RTX 3090 Ti, 350 W), +17.8% on 12 GB (rented RTX 3090, 300 W, 5 valid runs per arm); prompt reading
+  +25% on 8 and 10 GB, about the same on 12 GB.
   Linux only, and only when free RAM covers the experts plus max(4 GiB, 10%) (about 9.7 GiB is locked on `8ink`).
   `LLAMA_PINHOST=0` turns it off.
 - **Two-card tensor split** (`--split-mode tensor`) on Qwen3.8 27B: KLD 0.000445 against one card (near-lossless; rounding
