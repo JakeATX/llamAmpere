@@ -1751,7 +1751,30 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     }
     size_t fit_headroom = 0; // bytes the fit verified free beyond its margin (0 = not verified)
 
-    common_fit_apply(params, mparams, cparams, &verify_compact_fit_safe, rs_copy_want > 0 ? &fit_headroom : nullptr);
+    // fork (INKUB): 24ink with the auto ceiling asks the fit for its verified headroom too (read-only out value)
+    const bool ink_ub_check = params.card_preset == "24ink" && params.n_ubatch_auto && cparams.n_ubatch > 1024;
+    common_fit_apply(params, mparams, cparams, &verify_compact_fit_safe,
+            (rs_copy_want > 0 || ink_ub_check) ? &fit_headroom : nullptr);
+    if (ink_ub_check) {
+        // fork (INKUB): the SWA ring and restore grid are sized by n_ubatch at boot, so a 2048 ceiling the ladder cannot
+        // use (2048 prompt rows need ~2.9 GiB of compute; NQ at 262,144 leaves ~1.5 GiB past the margin) only costs KV
+        // and speed (screen: NQ -2% 32K, -3.6% 100K prefill). Keep 1024 unless the fit verified LLAMA_INK_UB2048_MIB
+        // (default 3072) past its margin; 0 = not verified -> 1024. v5d leaves ~4.6 GiB and keeps 2048.
+        const char * e = getenv("LLAMA_INK_UB2048_MIB");
+        const size_t need = (size_t) (e && e[0] ? std::max(0, atoi(e)) : 3072) << 20;
+        if (fit_headroom < need) {
+            LOG_INF("card preset 24ink: ub %u -> 1024: fit headroom %zu MiB past the margin < %zu MiB for 2048 prompt rows "
+                    "(LLAMA_INK_UB2048_MIB)\n", cparams.n_ubatch, fit_headroom >> 20, need >> 20);
+            cparams.n_ubatch = 1024;
+            params.n_ubatch  = 1024;
+        } else {
+            LOG_INF("card preset 24ink: ub %u kept: fit headroom %zu MiB past the margin (>= %zu MiB)\n",
+                    cparams.n_ubatch, fit_headroom >> 20, need >> 20);
+        }
+        if (rs_copy_want == 0) {
+            fit_headroom = 0; // the copy-first budget below reads it only when it asked for it
+        }
+    }
     if (!params.card_preset.empty()) {
         const uint32_t n_ctx_asked = params.n_ctx;
         params.n_ctx = cparams.n_ctx;
