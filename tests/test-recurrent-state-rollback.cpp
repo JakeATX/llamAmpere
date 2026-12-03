@@ -7,6 +7,8 @@
 #include "../src/llama-io.h"
 #include "../src/llama-memory.h"
 #include "../src/llama-memory-hybrid-idx.h"
+#include "../src/llama-memory-hybrid-iswa.h"
+#include "../src/llama-memory-recurrent.h"
 
 #include <algorithm>
 #include <clocale>
@@ -86,6 +88,28 @@ static bool decode_tokens_seq(llama_context * ctx, const std::vector<llama_token
 }
 
 // Roll a sequence back by `r` tokens from its current head at `head_pos`.
+// [VSHIFT] the shift layout (archs without the ring and without gdn_replay) defaults to LLAMA_RS_SHIFT_SKIP: no snapshot
+// shift, so a rollback is only accepted inside the last ubatch (<= n - 1) and anything deeper is refused (a re-read of
+// the prompt, never wrong words). Gates D and F expect refusals there.
+static const llama_memory_recurrent * recurrent_of(llama_context * ctx) {
+    llama_memory_t mem = llama_get_memory(ctx);
+    if (auto * r = dynamic_cast<llama_memory_recurrent *>(mem)) {
+        return r;
+    }
+    if (auto * h = dynamic_cast<llama_memory_hybrid *>(mem)) {
+        return h->get_mem_recr();
+    }
+    if (auto * h = dynamic_cast<llama_memory_hybrid_iswa *>(mem)) {
+        return h->get_mem_recr();
+    }
+    return nullptr; // e.g. the DSV4 compressed cache: its own rollback rules
+}
+
+static bool rs_shift_skip_on(llama_context * ctx) {
+    const llama_memory_recurrent * r = recurrent_of(ctx);
+    return r != nullptr && r->rs_shift_skip;
+}
+
 static bool rollback_by(llama_context * ctx, llama_seq_id seq, llama_pos head_pos, uint32_t r) {
     return llama_memory_seq_rm(llama_get_memory(ctx), seq, head_pos - (llama_pos) r + 1, -1);
 }
@@ -250,9 +274,18 @@ static int run_rb1b_gates(const common_params & params, llama_model * model,
                 for (uint32_t i = 0; i < n_rs_seq && ok; ++i) {
                     ok = decode_one_seq(ctx_b, tokens[i % n_tokens], head + 1 + (llama_pos) i, 0);
                 }
+                const bool shift_skip = rs_shift_skip_on(ctx_b);
                 if (!ok) {
                     fprintf(stderr, "rb1b : gate D FAIL -- refill decode failed\n");
                     failures++;
+                } else if (shift_skip) {
+                    // the refill was 1-token ubatches: under shift-skip nothing behind the head may be served
+                    if (rollback_by(ctx_b, 0, head + (llama_pos) n_rs_seq, 2)) {
+                        fprintf(stderr, "rb1b : gate D FAIL -- shift-skip accepted a rollback of 2 after 1-token decodes\n");
+                        failures++;
+                    } else {
+                        fprintf(stderr, "rb1b : gate D PASS -- refused after restore, still refused after 1-token refill (shift-skip)\n");
+                    }
                 } else if (!rollback_by(ctx_b, 0, head + (llama_pos) n_rs_seq, 2)) {
                     fprintf(stderr, "rb1b : gate D FAIL -- rollback still refused after refilling the ring\n");
                     failures++;
@@ -264,30 +297,36 @@ static int run_rb1b_gates(const common_params & params, llama_model * model,
         llama_free(ctx_b);
     }
 
-    // --- Gate C: seq_cp must carry the rollback bookkeeping. A branch created by
-    // seq_cp inherits the source's tail cell and therefore its snapshot ring, so
-    // rolling the DESTINATION back must give the same thing as rolling the SOURCE
-    // back. Before RB1b the destination inherited rs_valid == 0 and could not roll
-    // back at all.
+    // --- Gate C: seq_cp must carry the rollback bookkeeping. A branch created by seq_cp inherits the source's
+    // state, so rolling the DESTINATION back must give the same thing as rolling the SOURCE back (RB1b: the
+    // destination used to inherit rs_valid == 0). In llama_memory_recurrent seq_cp shares the source's tail cell,
+    // and since upstream #29928 (b9acf138a) a partial seq_rm on a cell shared by several sequences is refused
+    // (moving the one cell back would move every sharer): there, both destination and source must be refused.
     {
         std::vector<std::vector<float>> lg_dst, lg_ref;
-        bool ok = true, skip = false;
+        bool ok = true, skip = false, shared_rule = false, dst_refused = false, src_refused = false;
         {
             llama_context * ctx_cp = make_ctx_n(params, model, 2);
             if (ctx_cp == nullptr) {
                 fprintf(stderr, "rb1b : gate C SKIP -- could not init a 2-sequence context\n");
                 skip = true;
             } else {
+                shared_rule = recurrent_of(ctx_cp) != nullptr;
                 ok = decode_tokens_seq(ctx_cp, tokens, n_tokens, 0);
                 if (ok) {
                     llama_memory_seq_cp(llama_get_memory(ctx_cp), 0, 1, -1, -1);
                 }
-                ok = ok && rollback_by(ctx_cp, 1, head, 2) &&
-                     replay_capture(ctx_cp, tokens, head - 1, 2, 1, n_vocab, lg_dst);
+                if (ok && shared_rule) {
+                    dst_refused = !rollback_by(ctx_cp, 1, head, 2);
+                    src_refused = !rollback_by(ctx_cp, 0, head, 2);
+                } else {
+                    ok = ok && rollback_by(ctx_cp, 1, head, 2) &&
+                         replay_capture(ctx_cp, tokens, head - 1, 2, 1, n_vocab, lg_dst);
+                }
                 llama_free(ctx_cp);
             }
         }
-        if (!skip && ok) {
+        if (!skip && ok && !shared_rule) {
             llama_context * ctx_ref = make_ctx(params, model);
             if (ctx_ref == nullptr) { fprintf(stderr, "rb1b : gate C context init failed\n"); return 1; }
             ok = decode_tokens_seq(ctx_ref, tokens, n_tokens, 0) &&
@@ -297,6 +336,17 @@ static int run_rb1b_gates(const common_params & params, llama_model * model,
         }
         if (skip) {
             // already reported
+        } else if (shared_rule) {
+            if (!ok) {
+                fprintf(stderr, "rb1b : gate C FAIL -- source decode failed\n");
+                failures++;
+            } else if (!dst_refused || !src_refused) {
+                fprintf(stderr, "rb1b : gate C FAIL -- a rollback on a shared tail cell was accepted (dst %s, src %s)\n",
+                        dst_refused ? "refused" : "accepted", src_refused ? "refused" : "accepted");
+                failures++;
+            } else {
+                fprintf(stderr, "rb1b : gate C PASS -- rollback on the shared seq_cp tail cell refused for dst and src\n");
+            }
         } else if (!ok) {
             fprintf(stderr, "rb1b : gate C FAIL -- rollback on the seq_cp destination (or the "
                             "reference) was refused, or its replay failed\n");
@@ -375,6 +425,13 @@ static int run_rb1b_gates(const common_params & params, llama_model * model,
         int n_checked = 0;
         int n_refused = 0;
         const int failures_before = failures;
+        bool shift_skip = false; // [VSHIFT] every snapshot behind the head is from a 1-token ubatch: all refused
+        {
+            llama_context * ctx_q = make_ctx(params, model);
+            if (ctx_q == nullptr) { fprintf(stderr, "rb1b : gate F context init failed\n"); return 1; }
+            shift_skip = rs_shift_skip_on(ctx_q);
+            llama_free(ctx_q);
+        }
         for (uint32_t n_prefill : { 3u, 9u }) {
             const llama_pos end = (llama_pos) (n_prefill + n_single); // head = end - 1
             std::vector<uint32_t> depths;
@@ -388,7 +445,7 @@ static int run_rb1b_gates(const common_params & params, llama_model * model,
                 depths.push_back(n_rs_seq + 1); // past the ring, p0 = end - r still > 0
             }
             for (uint32_t r : depths) {
-                const bool expect_ok = r <= n_rs_seq;
+                const bool expect_ok = r <= n_rs_seq && !shift_skip;
 
                 std::vector<std::vector<float>> lg_ref;
                 if (expect_ok) {
@@ -450,7 +507,7 @@ static int run_rb1b_gates(const common_params & params, llama_model * model,
         }
         if (failures == failures_before) {
             fprintf(stderr, "rb1b : gate F PASS -- %d rollbacks after 1-token decodes match a fresh context exactly, "
-                            "%d refused beyond the ring\n", n_checked, n_refused);
+                            "%d refused %s\n", n_checked, n_refused, shift_skip ? "(shift-skip)" : "beyond the ring");
         }
     }
 
@@ -528,17 +585,41 @@ static int run_rb1b_gates(const common_params & params, llama_model * model,
         // after build(n_single) both heads are at end - 1; A rolls back rb_a, then one joint step:
         // A's head is end - rb_a, B's head is end
         const llama_pos end    = (llama_pos) (n_prefill + n_single);
+
+        // [VSHIFT] under shift-skip the schedule's own rollback of A (rb_a behind 1-token ubatches) is refused
+        // by design, so the gate checks that refusal and stops
+        bool g_shift_skip = false;
+        {
+            llama_context * ctx_q = make_ctx_g();
+            if (ctx_q == nullptr) { fprintf(stderr, "rb1b : gate G context init failed\n"); return 1; }
+            g_shift_skip = rs_shift_skip_on(ctx_q);
+            if (g_shift_skip) {
+                const bool built = build(ctx_q, n_single);
+                if (!built) {
+                    fprintf(stderr, "rb1b : gate G FAIL -- joint schedule decode failed (shift-skip)\n");
+                    failures++;
+                } else if (rollback_by(ctx_q, 0, end - 1, rb_a)) {
+                    fprintf(stderr, "rb1b : gate G FAIL -- shift-skip accepted a rollback of %u after 1-token ubatches\n", rb_a);
+                    failures++;
+                } else {
+                    fprintf(stderr, "rb1b : gate G PASS -- rollback of %u after shared 1-token ubatches refused (shift-skip)\n", rb_a);
+                }
+            }
+            llama_free(ctx_q);
+        }
         const llama_pos head_a = end - (llama_pos) rb_a;
         const llama_pos head_b = end;
 
         struct check { llama_seq_id seq; uint32_t depth; };
         std::vector<check> checks;
-        for (uint32_t d : { 2u, 4u, n_rs_seq }) {
-            checks.push_back({ 1, d });
+        if (!g_shift_skip) {
+            for (uint32_t d : { 2u, 4u, n_rs_seq }) {
+                checks.push_back({ 1, d });
+            }
+            // A: rs_valid = n_rs_seq - rb_a + 1 after the joint step; one deeper is refused
+            checks.push_back({ 0, n_rs_seq - rb_a + 1 });
+            checks.push_back({ 0, n_rs_seq - rb_a + 2 });
         }
-        // A: rs_valid = n_rs_seq - rb_a + 1 after the joint step; one deeper is refused
-        checks.push_back({ 0, n_rs_seq - rb_a + 1 });
-        checks.push_back({ 0, n_rs_seq - rb_a + 2 });
 
         int n_checked = 0;
         int n_refused = 0;
@@ -598,7 +679,7 @@ static int run_rb1b_gates(const common_params & params, llama_model * model,
             }
             llama_free(ctx_rb);
         }
-        if (failures == failures_before) {
+        if (!g_shift_skip && failures == failures_before) {
             fprintf(stderr, "rb1b : gate G PASS -- %d rollbacks after a shared ubatch with different pending rollbacks "
                             "match a fresh context exactly, %d refused past the credit\n", n_checked, n_refused);
         }
@@ -880,6 +961,12 @@ static bool test_multi_seq_split_replay(const common_params & params, llama_mode
 
     if (llama_n_rs_seq(ctx_roll) < n_rollback) {
         fprintf(stderr, "%s : skipping because n_rs_seq is too small\n", __func__);
+        cleanup();
+        return true;
+    }
+    if (rs_shift_skip_on(ctx_roll)) {
+        // [VSHIFT] the tail is one ubatch of n_rollback tokens; shift-skip only rolls back <= n - 1 of it
+        fprintf(stderr, "%s : skipping under LLAMA_RS_SHIFT_SKIP (rollback of a whole ubatch is refused by design)\n", __func__);
         cleanup();
         return true;
     }
