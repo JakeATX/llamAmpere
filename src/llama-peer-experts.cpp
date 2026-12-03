@@ -11,8 +11,10 @@
 //           cached experts so the main card computes its hits while the peer computes the misses, or
 //       (b) all routed experts when the layer is not read through the cache (no cache, or ubatches past its cap);
 //     and the main card adds the peer rows (each part reads the other's experts as zero, as with the CPU share).
-//     The misses (a) are read through the CPU map of the cache (expert or -1): each peer copy has one zero plane after
-//     its experts, and miss_ids() maps -1 there, so the routes the peer does not own give zero rows on every kernel.
+//     The misses (a) are read through the CPU map of the cache (expert or -1): each peer copy has n_expert_used zero
+//     planes after its experts, and miss_ids() maps the k-th -1 route of a token to zero plane k (distinct experts per
+//     token, as the cache's zero slots), so the routes the peer does not own give zero rows on every kernel. Only expert
+//     types whose all-zero blocks decode to zero are put on the peer (peer_zero_ok).
 //   - the CUDA copy hook: the cross-card copies of the expert input, ids and rows go through the mailbox (no host
 //     wait on either card). check() turns the hook off after a failed (timed out) wait.
 // Flags: GGML_PEER_EXPERTS=1 (on, 2+ GPUs) / 2 (test mode: one GPU is enough, for one-card identity checks),
@@ -43,6 +45,19 @@ static bool peer_is_host_weight(const ggml_tensor * t) {
     return t != nullptr && t->buffer != nullptr &&
         ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
         ggml_backend_buffer_is_host(t->buffer) && t->data != nullptr;
+}
+
+// expert types whose all-zero bytes decode to 0 (scale 0, no codebook offset): the zero planes are exact zero rows
+static bool peer_zero_ok(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_F32:  case GGML_TYPE_F16:  case GGML_TYPE_BF16:
+        case GGML_TYPE_Q4_0: case GGML_TYPE_Q4_1: case GGML_TYPE_Q5_0: case GGML_TYPE_Q5_1: case GGML_TYPE_Q8_0:
+        case GGML_TYPE_Q2_K: case GGML_TYPE_Q3_K: case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K: case GGML_TYPE_Q6_K:
+        case GGML_TYPE_IQ4_NL: case GGML_TYPE_IQ4_XS: case GGML_TYPE_MXFP4: case GGML_TYPE_NVFP4:
+            return true;
+        default:
+            return false;
+    }
 }
 
 static bool peer_is_gpu(ggml_backend_t b) {
@@ -118,7 +133,7 @@ std::unique_ptr<llama_peer_experts> llama_peer_experts::create(const llama_model
         bool ok = !exps[il].empty();
         for (ggml_tensor * t : exps[il]) {
             // whole rows per expert plane, one plane per expert (the copy is made contiguous on the peer)
-            ok = ok && peer_is_host_weight(t) && t->ne[3] == 1 && t->nb[1] == ggml_row_size(t->type, t->ne[0]) &&
+            ok = ok && peer_is_host_weight(t) && peer_zero_ok(t->type) && t->ne[3] == 1 && t->nb[1] == ggml_row_size(t->type, t->ne[0]) &&
                 t->nb[2] >= t->nb[1] * t->ne[1];
         }
         ggml_backend_dev_t dev = ok ? model.dev_layer((int) il) : nullptr;
@@ -147,6 +162,9 @@ std::unique_ptr<llama_peer_experts> llama_peer_experts::create(const llama_model
         res->n_tokens_max = n;
     }
 
+    // zero planes per copy: one per route of a token (the misses of a token never exceed n_expert_used)
+    const int32_t n_zero = (int32_t) std::max<uint32_t>(1, model.hparams.n_expert_used_max());
+
     // pick layers in order until the cap (a tensor shared by looped layers counts once)
     std::vector<ggml_tensor *> picked;
     size_t total = 0;
@@ -158,7 +176,7 @@ std::unique_ptr<llama_peer_experts> llama_peer_experts::create(const llama_model
         size_t add = 0;
         for (ggml_tensor * t : exps[il]) {
             if (std::find(picked.begin(), picked.end(), t) == picked.end()) {
-                add += GGML_PAD(ggml_row_size(t->type, t->ne[0]) * t->ne[1] * (t->ne[2] + 1), 256); // + the zero plane
+                add += GGML_PAD(ggml_row_size(t->type, t->ne[0]) * t->ne[1] * (t->ne[2] + n_zero), 256); // + the zero planes
             }
         }
         if (total + add > cap) {
@@ -182,8 +200,9 @@ std::unique_ptr<llama_peer_experts> llama_peer_experts::create(const llama_model
         return nullptr;
     }
 
-    // every expert tensor of a layer has the same expert count: the zero plane index is shared
+    // every expert tensor has the same expert count: the zero plane indices are shared
     res->zero_plane = (int32_t) picked[0]->ne[2];
+    res->n_zero     = n_zero;
     for (const ggml_tensor * w : picked) {
         if (w->ne[2] != res->zero_plane) {
             LLAMA_LOG_WARN("%s: GGML_PEER_EXPERTS ignored: expert tensors with %lld and %d experts\n", __func__,
@@ -196,7 +215,7 @@ std::unique_ptr<llama_peer_experts> llama_peer_experts::create(const llama_model
     res->ctx = ggml_init(ip);
     for (size_t i = 0; i < picked.size(); ++i) {
         const ggml_tensor * w = picked[i];
-        ggml_tensor * t = ggml_new_tensor_3d(res->ctx, w->type, w->ne[0], w->ne[1], w->ne[2] + 1); // + the zero plane
+        ggml_tensor * t = ggml_new_tensor_3d(res->ctx, w->type, w->ne[0], w->ne[1], w->ne[2] + n_zero); // + the zero planes
         ggml_format_name(t, "peerx.%zu", i); // not "*_exps.weight": the scheduler's expert-weight copy paths stay away
         res->copies[w] = t;
     }
@@ -216,8 +235,8 @@ std::unique_ptr<llama_peer_experts> llama_peer_experts::create(const llama_model
                 ggml_backend_tensor_set(t, (const char *) w->data + e * w->nb[2], e * plane, plane);
             }
         }
-        // the zero plane: all-zero blocks (scale 0) give exact zero rows for every quant type
-        ggml_backend_tensor_memset(t, 0, plane * w->ne[2], plane);
+        // the zero planes: all-zero blocks (scale 0) give exact zero rows for the types of peer_zero_ok
+        ggml_backend_tensor_memset(t, 0, plane * w->ne[2], plane * n_zero);
     }
 
     res->copy_enable   = copy_enable;
@@ -256,25 +275,30 @@ bool llama_peer_experts::has_layer(int il) const {
     return main_backend(il) != nullptr;
 }
 
-// CPU op: dst = a with -1 replaced by the zero plane index (userdata)
+// CPU op on ids [n_used, n_tokens]: the k-th -1 of a token becomes zero plane k (index zero_plane + k)
 static void peer_miss_ids_op(ggml_tensor * dst, const ggml_tensor * a, int ith, int nth, void * userdata) {
     GGML_ASSERT(a->type == GGML_TYPE_I32 && dst->type == GGML_TYPE_I32 && ggml_is_contiguous(a) && ggml_is_contiguous(dst));
-    const int32_t zero = (int32_t) (intptr_t) userdata;
-    const int64_t n    = ggml_nelements(a);
-    const int64_t per  = (n + nth - 1) / nth;
-    const int64_t i0   = per * ith;
-    const int64_t i1   = std::min(n, i0 + per);
-    const int32_t * src = (const int32_t *) a->data;
-    int32_t       * out = (int32_t *) dst->data;
-    for (int64_t i = i0; i < i1; ++i) {
-        out[i] = src[i] < 0 ? zero : src[i];
+    const llama_peer_experts * pe = (const llama_peer_experts *) userdata;
+    const int64_t n_used = a->ne[0];
+    const int64_t n_rows = ggml_nrows(a);
+    GGML_ASSERT(n_used <= pe->zero_count());
+    const int64_t per = (n_rows + nth - 1) / nth;
+    const int64_t r0  = per * ith;
+    const int64_t r1  = std::min(n_rows, r0 + per);
+    for (int64_t r = r0; r < r1; ++r) {
+        const int32_t * src = (const int32_t *) a->data + r * n_used;
+        int32_t       * out = (int32_t *) dst->data + r * n_used;
+        int32_t k = 0;
+        for (int64_t i = 0; i < n_used; ++i) {
+            out[i] = src[i] < 0 ? pe->zero_index() + k++ : src[i];
+        }
     }
 }
 
 ggml_tensor * llama_peer_experts::miss_ids(ggml_context * ctx, ggml_tensor * cpu_ids) const {
-    GGML_ASSERT(cpu_ids->type == GGML_TYPE_I32 && zero_plane > 0);
+    GGML_ASSERT(cpu_ids->type == GGML_TYPE_I32 && zero_plane > 0 && cpu_ids->ne[0] <= n_zero);
     ggml_tensor * ids = ggml_is_contiguous(cpu_ids) ? cpu_ids : ggml_cont(ctx, cpu_ids);
-    return ggml_map_custom1(ctx, ids, peer_miss_ids_op, 1, (void *) (intptr_t) zero_plane);
+    return ggml_map_custom1(ctx, ids, peer_miss_ids_op, 1, (void *) this);
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_peer_experts::memory_breakdown() const {

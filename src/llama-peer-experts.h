@@ -36,10 +36,13 @@ public:
     // every expert tensor of layer il is on the peer
     bool has_layer(int il) const;
 
-    // the ids of the cache misses the peer computes, from the cache's CPU map lookup cpu_ids (I32, expert or -1): -1
-    // becomes the zero plane after the experts of each peer copy (the CUDA expert kernels do not all skip -1 rows; the
-    // CPU backend zeroes them). A CPU op, the input of the peer chain.
+    // the ids of the cache misses the peer computes, from the cache's CPU map lookup cpu_ids (I32 [n_used, n_tokens],
+    // expert or -1): the k-th -1 route of a token becomes zero plane k after the experts of each peer copy (the CUDA
+    // expert kernels do not all skip -1 rows, and the batched one needs distinct experts per token, as the cache's zero
+    // slots; the CPU backend zeroes -1 rows). A CPU op, the input of the peer chain.
     ggml_tensor * miss_ids(ggml_context * ctx, ggml_tensor * cpu_ids) const;
+    int32_t zero_index() const { return zero_plane; } // first zero plane of every peer copy
+    int32_t zero_count() const { return n_zero; }
 
     // the first layer on the peer (for one-time logs)
     int first_layer() const { return il_first; }
@@ -63,7 +66,8 @@ private:
     ggml_backend_buffer_t buf = nullptr;
     int64_t n_tokens_max = INT64_MAX;
     int il_first = -1;
-    int32_t zero_plane = -1; // index of the zero plane of every peer copy (= n_expert)
+    int32_t zero_plane = -1; // index of the first zero plane of every peer copy (= n_expert)
+    int32_t n_zero     = 0;  // zero planes per copy (= n_expert_used: one per route of a token)
 
     void     (*copy_enable)(bool)  = nullptr;
     uint64_t (*copy_failures)()    = nullptr;
