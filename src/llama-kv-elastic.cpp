@@ -250,7 +250,13 @@ bool llama_context::elastic_kv_evict(size_t want_free) {
     const size_t size0 = moe_cache->size();
     const size_t slack = size_t(32) << 20; // page rounding of the pools
     const size_t free1 = elastic_gpu_free(backend_ptrs, backend_tsplit_sampler); // after the pool trim
-    const size_t short_b = free1 < want_free ? want_free - free1 : 0;
+    // + the KV margin (LLAMA_ELASTIC_KV_MARGIN_MIB, default 128): the map and the CUDA pool regrowth after the trim need room
+    // past the bare shortfall, or a hog that keeps growing ends in a pool OOM abort instead of a smaller cache
+    static const size_t evict_margin = [] {
+        const char * e = getenv("LLAMA_ELASTIC_KV_MARGIN_MIB");
+        return (size_t) std::max(32l, e && e[0] ? strtol(e, nullptr, 10) : 128l) << 20;
+    }();
+    const size_t short_b = free1 < want_free ? want_free - free1 + evict_margin : 0;
     moe_cache->suspend();
     // the smallest cut that covers the shortfall; resize() refuses a size under the cache's floor (one expert set per bank):
     // then the cache stays suspended (no banks). A resume that does not allocate is retried at half the size, 3 times.
