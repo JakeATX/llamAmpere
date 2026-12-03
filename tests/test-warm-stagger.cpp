@@ -111,6 +111,12 @@ int main() {
     require(!on.piece_engaged(41, 2) && on.n_pieces == 2, "later pieces of the task count but do not print");
     require(on.piece_engaged(42, 1) && on.n_pieces == 3, "the next warm task prints again");
     require(!off.piece_engaged(1, 4) && off.n_pieces == 0, "off: never");
+    // W-REC-4 F1: an isolated staggered piece (writers sat out for a checkpoint-restored warm prompt) is counted apart
+    require(!on.piece_engaged(43, 0, false) && on.n_pieces == 3 && on.n_pieces_isolated == 0, "alone without the stagger reason: still no proof");
+    require(on.piece_engaged(43, 0, true) && on.n_pieces_isolated == 1 && on.n_pieces == 3, "first isolated staggered piece of a task prints");
+    require(!on.piece_engaged(43, 0, true) && on.n_pieces_isolated == 2, "later isolated pieces count but do not print");
+    require(!on.piece_engaged(43, 2) && on.n_pieces == 4 && on.n_pieces_isolated == 2, "co-batched piece of the same task: counted, no second print");
+    require(!off.piece_engaged(2, 0, true) && off.n_pieces_isolated == 0, "off: isolated never");
 
     // a request pinned to a slot busy with a foreground task is deferred without stopping warm slots
     require(on.defer_pinned_keep_warm(true, true, false), "pinned slot busy with a foreground task: keep warm slots");
