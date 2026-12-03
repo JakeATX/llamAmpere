@@ -186,20 +186,32 @@ void llama_model_qwen35::load_arch_hparams(llama_model_loader & ml) {
             for (int il = loop_n_phys; il < (int) hparams.n_layer(); ++il) {
                 copy_slot(il, loop_phys(il));
             }
-            // fork (LOOPSC, opt-in LLAMA_LOOP_LSA=1): LSA on the pass slots: each slot reads the map rows (and LSA layer
-            // list / keep overrides) of the core layer it repeats, so its KV takes that layer's sparse long-context path (host
-            // body, resident slots). The map was fit on pass-0 keys/queries; pass slots add the loop LoRA and the mixer input,
-            // so this is an approximation until measured. Default (unset/0): the slots have no map entry and run dense
-            // attention with the whole body on the card.
+            // fork (LOOPSC): LSA on the pass slots: each slot reads the map rows (and LSA layer list / keep overrides) of
+            // the core layer it repeats, so its KV takes that layer's sparse long-context path (host body, resident slots).
+            // The map was fit on pass-0 keys/queries; pass slots add the loop LoRA and the mixer input.
+            // v0.8.0.2: on by default when LSA runs with a map (the 8/10/12/16dense presets set LLAMA_LSA_MODE + LLAMA_LSA_MAP),
+            // because without it the pass slots run dense attention with the whole body on the card and the preset context
+            // does not fit at 3 passes. LLAMA_LOOP_LSA=0 turns it off, =1 forces it on. No LSA (24dense, no preset): off.
             const char * le = getenv("LLAMA_LOOP_LSA");
-            const bool loop_lsa = le && le[0] == '1';
+            const auto & lsa_cfg = llama_lsa_cfg();
+            const bool lsa_with_map = lsa_cfg.mode != llama_lsa_config::OFF && !lsa_cfg.map_path.empty();
+            // explicit value: 1/on/true/yes forces it on, 0/off/false/no turns it off; anything else is ignored (default kept)
+            int le_val = -1;
+            if (le && le[0]) {
+                const std::string v = le;
+                if (v == "1" || v == "on" || v == "true" || v == "yes") { le_val = 1; }
+                else if (v == "0" || v == "off" || v == "false" || v == "no") { le_val = 0; }
+                else { LLAMA_LOG_WARN("%s: [LOOPSC] LLAMA_LOOP_LSA='%s' not understood (use 1 or 0); keeping the default\n", __func__, le); }
+            }
+            const bool loop_lsa = le_val >= 0 ? le_val == 1 : lsa_with_map;
             if (loop_lsa) {
                 for (int il = loop_n_phys; il < (int) hparams.n_layer(); ++il) {
                     llama_lsa_set_layer_alias(il, loop_phys(il));
                 }
             }
             LLAMA_LOG_WARN("%s: [LOOPSC] LSA map alias %s for pass slots %d..%d (core layers %u..%u)\n", __func__,
-                    loop_lsa ? "on" : "off (LLAMA_LOOP_LSA=1 turns it on)", loop_n_phys, (int) hparams.n_layer() - 1, loop_start, loop_end - 1);
+                    loop_lsa ? (le_val >= 0 ? "on (LLAMA_LOOP_LSA set)" : "on (default with an LSA map; LLAMA_LOOP_LSA=0 turns it off)")
+                             : (le_val >= 0 ? "off (LLAMA_LOOP_LSA set)" : "off (no LSA map; LLAMA_LOOP_LSA=1 turns it on)"), loop_n_phys, (int) hparams.n_layer() - 1, loop_start, loop_end - 1);
         }
     }
 }

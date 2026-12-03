@@ -21,7 +21,8 @@ limit and prompt are in the notes under the table.
 |---|---|---|---|---:|---:|
 | 24 GB | Inkling 2 Mini | `24ink` | `Inkling-2-Mini-ATX-NVFP4Q8-5.4bpw.gguf` + drafter | 141.8 ¹ | 262,144 (up to 385,024) |
 | 24 GB | Qwen3.8 27B | `24dense` | `qwen3.8-27b-Swift1.5-Uncensored-ATX-AI4.gguf` | 126.2 ² | 262,144 |
-| 12 GB | Inkling 2 Mini | `12ink` | [`Inkling-2-Mini-ATX-v0.8-12GB-4.1bpw.gguf`](https://huggingface.co/jakeatx/Inkling-2-Mini-ATX-v0.8-12GB-GGUF) (new in v0.8) | 66.9 ⁷ | 262,144 |
+| 12 GB | Inkling 2 Mini | `12ink` | [`Inkling-2-Mini-ATX-12GB-4.1bpw.gguf`](https://huggingface.co/jakeatx/Inkling-2-Mini-ATX-v0.8-12GB-GGUF) (new in v0.8) | 66.9 ⁷ | 262,144 |
+| 16 GB | Qwen3.8 27B | `16dense` | `qwen3.8-27b-Swift1.5-Uncensored-ATX-AI3.gguf` (the 12 GB file) | not measured | 262,144 (tested headless) |
 | 12 GB | Qwen3.8 27B | `12dense` | `qwen3.8-27b-Swift1.5-Uncensored-ATX-AI3.gguf` | 70.8 ⁴ | 196,608 (262,144 headless) |
 | 10 GB | Inkling 2 Mini | `10ink` | `Inkling-2-Mini-ATX-8GB-10GB-3.7bpw.gguf` | 58.0 ³ | 262,144 |
 | 10 GB | Qwen3.8 27B | `10dense` | `qwen3.8-27b-Swift1.5-Uncensored-ATX-AI2.gguf` | 60.8 ⁵ | 180,224 (212,992 headless) |
@@ -39,7 +40,7 @@ limit and prompt are in the notes under the table.
    (`Inkling-2-Mini-ATX-12GB-4.2bpw.gguf`, in the 8/10 GB repo) still works with `--preset 12ink`; the new file needs
    v0.8.
 
-Model downloads: [Inkling 24 GB](https://huggingface.co/jakeatx/Inkling-2-Mini-ATX-GGUF), [Inkling 8/10 GB](https://huggingface.co/jakeatx/Inkling-2-Mini-ATX-SmallCard-GGUF), [Inkling 12 GB](https://huggingface.co/jakeatx/Inkling-2-Mini-ATX-v0.8-12GB-GGUF), Qwen3.8 27B for [24 GB](https://huggingface.co/jakeatx/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI4), [12 GB](https://huggingface.co/jakeatx/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI3), [10 GB](https://huggingface.co/jakeatx/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI2) and [8 GB](https://huggingface.co/jakeatx/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI2-8GB).
+Model downloads: [Inkling 24 GB](https://huggingface.co/jakeatx/Inkling-2-Mini-ATX-GGUF), [Inkling 8/10 GB](https://huggingface.co/jakeatx/Inkling-2-Mini-ATX-SmallCard-GGUF), [Inkling 12 GB](https://huggingface.co/jakeatx/Inkling-2-Mini-ATX-v0.8-12GB-GGUF), Qwen3.8 27B for [24 GB](https://huggingface.co/jakeatx/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI4), [16 and 12 GB](https://huggingface.co/jakeatx/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI3), [10 GB](https://huggingface.co/jakeatx/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI2) and [8 GB](https://huggingface.co/jakeatx/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI2-8GB); looped 27B for [24 GB](https://huggingface.co/jakeatx/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI4-Looped-GGUF) and [12 GB](https://huggingface.co/jakeatx/qwen3.8-27b-Swift1.5-Uncensored-ATX-12GB-3.0bpw-Looped-GGUF).
 
 On 8, 10 and 12 GB cards part of the work is done from system RAM, so speed depends on your PCIe slot and RAM. The
 Qwen3.8 27B small-card presets serve one user.
@@ -54,7 +55,7 @@ length; prefill = how fast the prompt is read.
 | **llamAmpere**, Inkling 2 Mini 5.4 bpw + drafter | 17.6 GB | **185.2** | **179.0** | **141.8** | **2,462** | 385,024 |
 | **llamAmpere**, Inkling 2 Mini 4.4 bpw + drafter | 14.4 GB | **188.7** | **186.9** | **144.9** | **2,692** | 614,400 |
 | stock llama.cpp b12627, Inkling 2 Mini `UD-Q4_K_XL` | 17.6 GB | 51.3 | 48.4 | 33.3 | 249 | 278,528 |
-| **llamAmpere**, Qwen3.8 27B AI4 + MTP | 14.4 GB | see notes | see notes | **126.2** | see notes | 262,144 |
+| **llamAmpere**, Qwen3.8 27B 4.2 bpw + MTP | 14.4 GB | see notes | see notes | **126.2** | see notes | 262,144 |
 
 Setup: chat template, temperature 1, 5,120-token replies, 6 seeds per build. Inkling rows: RTX 3090 Ti at 350 W, shown
 2% lower as RTX 3090 figures, 3K / 31,985 / 100K-token prompts, our 4-bit KV cache; stock llama.cpp uses its 8-bit KV
@@ -78,17 +79,24 @@ quality (KLD 0.0032 for both; the 4.4 bpw file scores 0.0060). Method and every 
 # Qwen3.8 27B, 24 GB (MTP is inside the file)
 ./llama-server --preset 24dense -m models/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI4.gguf
 
-# 8, 10 or 12 GB: the same command with your card's preset and file
-./llama-server --preset 12ink -m models/Inkling-2-Mini-ATX-v0.8-12GB-4.1bpw.gguf
+# 8, 10, 12 or 16 GB: the same command with your card's preset and file
+./llama-server --preset 12ink -m models/Inkling-2-Mini-ATX-12GB-4.1bpw.gguf
+./llama-server --preset 12dense -m models/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI3.gguf   # LSA map in the same folder
+
+# Looped Qwen3.8 27B, 12 GB (v0.8.0.1+; the LSA map ships in the same repo)
+LLAMA_LOOP_LSA=1 ./llama-server --preset 12dense -m models/qwen3.8-27b-Swift1.5-Uncensored-ATX-12GB-3.0bpw-Looped.gguf
 ```
+
+On Windows (Command Prompt) set the variable first: `set LLAMA_LOOP_LSA=1`, then
+`llama-server.exe --preset 12dense -m models\qwen3.8-27b-Swift1.5-Uncensored-ATX-12GB-3.0bpw-Looped.gguf`.
 
 The server listens on http://127.0.0.1:8080 with an OpenAI-compatible API and a web UI. The preset sets context,
 memory and sampling; any flag you add wins. Do not add `-b` or `-ub`.
 
 - **Images:** add `--mmproj mmproj-Inkling-2-Mini-F16.gguf` (in every Inkling repo) and send `image_url` parts in a
   chat request. Images also work with `--preset 24dense` and a Qwen3.8 27B vision file.
-- **Small-card extras:** Qwen3.8 27B on 8, 10 and 12 GB needs `lsa-qwen38-27b-d2048.gguf` beside the model, and 8 GB
-  also `mtp-dm.gguf` (both in the 8 GB repo). Inkling on small cards needs free RAM of at least the file size.
+- **Small-card extras:** Qwen3.8 27B on 8, 10, 12 and 16 GB needs `lsa-qwen38-27b-d2048.gguf` beside the model (in the 12 GB
+  and 8 GB repos), and 8 GB also `mtp-dm.gguf` (in the 8 GB repo). Inkling on small cards needs free RAM of at least the file size.
 - **No display on the card?** Add `headless` (`--preset 12dense headless`, `--preset 8ink-headless`) for more room.
 - **More:** every preset's defaults, several users on one card, building from source and Docker are in
   [docs/SETUP.md](docs/SETUP.md). A coding agent can do the setup for you: [docs/AI_SETUP.md](docs/AI_SETUP.md).

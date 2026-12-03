@@ -18,7 +18,7 @@ at 8,192 / 10,240 / 11,264 MiB for 8 / 10 / 12 GB cards, x16 PCIe link. Each row
 - **12 GB Inkling 2 Mini vs v0.7.5.1** (RTX 3090 Ti, 350 W; each release with its own 12 GB file): decode 61.3 -> 66.9
   tokens/s (+9.1%, 6 of 6 runs), prompt reading +91%. From the new 12 GB file and one large prompt batch per pass
   (`LLAMA_INK_B1=1` with `-b 16384`; turn off with `LLAMA_INK_B1=0 -b 4096`). The v0.8 12 GB file
-  ([`Inkling-2-Mini-ATX-v0.8-12GB-4.1bpw.gguf`](https://huggingface.co/jakeatx/Inkling-2-Mini-ATX-v0.8-12GB-GGUF),
+  ([`Inkling-2-Mini-ATX-12GB-4.1bpw.gguf`](https://huggingface.co/jakeatx/Inkling-2-Mini-ATX-v0.8-12GB-GGUF),
   13.47 GB) needs v0.8; the v0.7.5 4.2 bpw file still works.
 - **Experts in page-locked host RAM with direct uploads** on `8ink`, `10ink` and `12ink`: decode +25.4% on 8 GB and +13.7% on 10 GB
   (RTX 3090 Ti, 350 W), +17.8% on 12 GB (rented RTX 3090, 300 W, 5 valid runs per arm); prompt reading
@@ -87,7 +87,7 @@ at 8,192 / 10,240 / 11,264 MiB for 8 / 10 / 12 GB cards, x16 PCIe link. Each row
 
 ## What's new in v0.7.1
 
-- Faster for one user on 24 GB cards: `--preset 24dense` with one slot writes 115.6 tokens/s at a 98,766-token prompt (v0.7.0.1: 99.8, RTX 3090, P76 AI4 model, +15.8%) and 138.8 at 8,000 (v0.7.0.1: 123.1).
+- Faster for one user on 24 GB cards: `--preset 24dense` with one slot writes 115.6 tokens/s at a 98,766-token prompt (v0.7.0.1: 99.8, RTX 3090, 4.2 bpw model, +15.8%) and 138.8 at 8,000 (v0.7.0.1: 123.1).
 - The 8 GB model: `--preset 8dense` runs [the 8 GB file](https://huggingface.co/jakeatx/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI2-8GB) with the small `mtp-dm.gguf` MTP drafter and mb-MTP on, at a 204,800-token default context: 41.4 tokens/s at a 99,984-token prompt on an RTX 3070 (v0.7.0.1 with the same settings: 39.6). Prompt reading and writing are faster on the small-card weight types. [Release notes](llamampere-v0.7.1/RELEASE_NOTES.md).
 - Claude Code works with Qwen3.8 (before, every request failed with HTTP 500). A Linux build for Ubuntu 22.04 and newer comes with the release; a Windows build (made by CI, not yet run on a GPU by us) follows on the release page.
 
