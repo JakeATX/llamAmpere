@@ -357,6 +357,20 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
     throw std::invalid_argument("unknown card preset: expected 24dense, 16dense, 12dense, 10dense, 8dense, 24ink, 24ink-mu4, 12ink, 10ink, or 8ink");
 }
 
+std::string common_card_preset_multiuser_hint(const std::string & preset) {
+    const std::string base = string_ends_with(preset, "-headless") ? preset.substr(0, preset.size() - 9) : preset;
+    if (base.empty()) {
+        return "start with -np N for N requests at once";
+    }
+    if (base == "24dense") {
+        return "start with -np 2 to -np 4 for that many requests at once";
+    }
+    if (base == "24ink" || base == "24ink-mu4") {
+        return "start with -np 2 to -np 4 for that many requests at once (24ink-mu4 settings)";
+    }
+    return "this small-card preset serves one request at a time (several users are not supported yet on 8 to 16 GB cards)";
+}
+
 // FIT8: LLAMA_LSA_MAP as the process sees it (a card preset's "@model/" value or the shell's), when set and not a
 // readable file; empty otherwise. Log text only: LSA itself already turns off on a map it cannot open.
 std::string common_card_preset_lsa_map_missing() {

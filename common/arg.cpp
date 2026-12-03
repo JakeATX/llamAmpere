@@ -971,6 +971,11 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     if (const char * env_device = std::getenv("LLAMA_ARG_DEVICE")) {
         card_auto_devices = env_device;
     }
+    std::string card_remap; // fork (CONCFIX): preset name chosen from -np; the --preset/alias handlers reset it, so re-set after parsing
+    std::string card_np; // fork (CONCFIX): -np / LLAMA_ARG_N_PARALLEL, so --preset 24ink -np 2..4 can take the 24ink-mu4 row
+    if (const char * env_np = std::getenv("LLAMA_ARG_N_PARALLEL")) {
+        card_np = env_np;
+    }
     for (int i = 1; i < argc; ++i) {
         std::string key = argv[i];
         if (key.compare(0, 2, "--") == 0) {
@@ -1000,6 +1005,8 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
             card_auto_model = value;
         } else if (key == "-dev" || key == "--device") {
             card_auto_devices = value;
+        } else if (key == "-np" || key == "--parallel") {
+            card_np = value;
         }
         if (key == "headless") {
             card_headless = true;
@@ -1028,6 +1035,17 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     }
     if ((card_headless || card_headed) && card_name.empty()) {
         throw std::invalid_argument("headed/headless requires a card preset");
+    }
+    // fork (CONCFIX): --preset 24ink with -np 2..4 runs the multi-user Inkling row (24ink-mu4: separate KV streams,
+    // drafter off) in place of refusing to start; the one-slot 24ink settings only fit one user. -np 1 or no -np = 24ink.
+    if ((card_name == "24ink" || card_name == "24ink-headless") && !card_np.empty()) {
+        const int np = std::atoi(card_np.c_str());
+        if (np >= 2 && np <= 4) {
+            LOG_INF("--preset 24ink with -np %d: using the multi-user preset 24ink-mu4 (separate KV per user, drafter off; "
+                    "--card-drafter on keeps it with a smaller -c)\n", np);
+            card_name = card_name == "24ink" ? "24ink-mu4" : "24ink-mu4-headless";
+            card_remap = "24ink-mu4";
+        }
     }
     card_headless = card_headless || string_ends_with(card_name, "-headless");
     if (card_headless && card_headed) {
@@ -1196,6 +1214,10 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
 
     // parse all CLI args now, so that -hf is available below for remote preset resolution
     parse_cli_args();
+
+    if (!card_remap.empty()) {
+        params.card_preset = card_remap;
+    }
 
     if (!params.card_preset.empty()) {
         auto explicit_or_env = [&](const std::string & key) {
@@ -1412,8 +1434,14 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         throw std::invalid_argument("24ink-mu4 sizes 4 slots (-np 1..4); for more users lower -c and drop the preset");
     }
     if (!params.card_preset.empty() && params.card_preset != "24dense" && params.card_preset != "24ink-mu4" && params.n_parallel != 1) {
-        throw std::invalid_argument(params.card_preset == "24ink" ? "24ink is one slot (--parallel 1); for several users use --preset 24ink-mu4 (4 x 106K, separate KV streams)"
-                                                                   : "small-card presets require --parallel 1; multi-user support is planned");
+        throw std::invalid_argument(params.card_preset == "24ink" ? "24ink is one slot (--parallel 1); for 2 to 4 users use -np 2..4 (24ink-mu4 settings); for more, drop the preset and set -c"
+                                                                   : "small-card presets require --parallel 1 (one request at a time); multi-user support is planned");
+    }
+    // fork (CONCFIX): a card preset runs one slot unless -np is given, so a second request waits for the first. Say so at
+    // start, with the flag that gives several users, so "requests do not run at the same time" is not a silent default.
+    if (ctx_arg.ex == LLAMA_EXAMPLE_SERVER && !params.card_preset.empty() && params.n_parallel == 1) {
+        LOG_INF("card preset %s: 1 slot, requests run one at a time (the next waits for the current one); %s\n",
+                params.card_preset.c_str(), common_card_preset_multiuser_hint(params.card_preset).c_str());
     }
 
     if (params.moe_cache.mode == COMMON_MOE_CACHE_MODE_ON && !params.no_extra_bufts) {
@@ -6478,7 +6506,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.card_drafter = value;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_CARD_DRAFTER"));
-    add_opt(common_arg({"24ink", "24ink-headless"}, "alias for --preset 24ink (Inkling 2 Mini, 24 GB card, one slot, DSpark drafter)",
+    add_opt(common_arg({"24ink", "24ink-headless"}, "alias for --preset 24ink (Inkling 2 Mini, 24 GB card, one slot, DSpark drafter; with -np 2..4 it runs 24ink-mu4)",
         [](common_params & params) { params.card_preset = "24ink"; }
     ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg({"24ink-mu4", "24ink-mu4-headless"}, "alias for --preset 24ink-mu4 (Inkling 2 Mini, 24 GB card, 4 users x 106K, separate KV streams, drafter off)",
