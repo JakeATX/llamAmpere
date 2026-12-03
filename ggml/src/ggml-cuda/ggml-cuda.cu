@@ -95,6 +95,7 @@ static void ggml_cuda_q8p_to_blocks(const ggml_tensor * t) {
 #include "ggml-cuda/tsembd.cuh"
 #include "ggml-cuda/topk-moe.cuh"
 #include "ggml-cuda/inkglue.cuh"
+#include "ggml-cuda/ink-pfconv.cuh"
 #include "ggml-cuda/fuse-relmerge.cuh"
 #include "ggml-cuda/fuse-routert.cuh"
 #include "ggml-cuda/fuse-kvconv.cuh"
@@ -9392,7 +9393,8 @@ static void ggml_cuda_conv_span_diag(const ggml_tensor * conv, const ggml_cuda_c
 }
 
 static void ggml_cuda_conv_ring_plan(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph,
-                                     std::vector<uint8_t> & skip) {
+                                     std::vector<uint8_t> & skip,
+                                     const std::vector<uint8_t> * external_skip = nullptr) {
     cuda_ctx->conv_rings.clear();
     skip.clear();
 
@@ -9411,7 +9413,22 @@ static void ggml_cuda_conv_ring_plan(ggml_backend_cuda_context * cuda_ctx, const
         if (conv->op != GGML_OP_SSM_CONV || (conv->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
             continue;
         }
+        if (external_skip != nullptr && !external_skip->empty() && (*external_skip)[i]) {
+            continue;
+        }
         const bool ok = ggml_cuda_conv_ring_match_at(cgraph, i, m) && ggml_cuda_conv_ring_check(cgraph, i, m);
+        if (ok && external_skip != nullptr && !external_skip->empty()) {
+            bool ext_conflict = false;
+            for (int j : m.skip) {
+                if ((*external_skip)[j]) {
+                    ext_conflict = true;
+                    break;
+                }
+            }
+            if (ext_conflict) {
+                continue;
+            }
+        }
         if (mu_report && conv->ne[2] > 1 && conv->ne[1] <= GGML_CUDA_CONV_RING_MAX_T) {
             mu_seqs = (int) conv->ne[2];
             mu_nt   = (int) conv->ne[1];
@@ -16244,6 +16261,913 @@ static int ggml_cuda_try_fuse_ink_dyn(ggml_backend_cuda_context * ctx, ggml_cgra
     return last - i;
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// [INK-PFCONV] GGML_CUDA_INK_PFCONV=1 (default OFF): prompt-width fused Inkling 2 short convolution (ink-pfconv.cu).
+// Matches the non-ragged, n_seqs == 1, no-leaf convolve() chain for T in [INK_PFCONV_MIN_T, INK_PFCONV_MAX_T] (64..4096),
+// with or without dynamic taps, across all state-store forms (rollback-ring ARANGE->SCALE->CAST->SET_ROWS, single/span CPY,
+// multi CPY). Uses a graph pre-plan (like conv_ring / head_topk) because at prompt width Kconv/Vconv state stores and
+// dynamic-tap GEMMs (kp_mm/vp_mm) interleave non-contiguously between CONCAT and SCALE.
+static bool ggml_cuda_ink_pfconv_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_INK_PFCONV");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return on;
+}
+
+static const ggml_tensor * ink_pfconv_strip0(const ggml_tensor * t) {
+    while (t && (t->op == GGML_OP_RESHAPE || t->op == GGML_OP_TRANSPOSE ||
+                 (t->op == GGML_OP_VIEW && t->view_offs == 0))) {
+        t = t->src[0];
+    }
+    return t;
+}
+
+static bool ink_pfconv_flat(const ggml_tensor * op, const ggml_tensor * base, int64_t n_elems) {
+    if (!op || op->type != GGML_TYPE_F32 || ggml_nelements(op) != n_elems || !ggml_is_contiguous(op)) {
+        return false;
+    }
+    for (const ggml_tensor * t = op; t != base; t = t->src[0]) {
+        if (!t || !(t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE) || t->view_offs != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+struct ink_pfconv_region {
+    uintptr_t base     = 0;
+    size_t    stride   = 0; // bytes between slices (0 if n_slices == 1)
+    size_t    len      = 0; // bytes per slice (> 0)
+    int64_t   n_slices = 0; // >= 1
+};
+
+static bool ink_pfconv_region_of(const ggml_tensor * t, ink_pfconv_region & r, int64_t override_ne1 = -1) {
+    if (!t || !t->data) {
+        return false;
+    }
+    // 4D rollback-ring slot view [3, K, C, 1] where dim 1 jumps between slots by mem_size * row_size >= C * nb[2]:
+    // represent as per-slot slices so disjoint channel offsets (K vs V in shared state) do not falsely collide.
+    const int64_t n1 = override_ne1 > 0 ? override_ne1 : t->ne[1];
+    if (t->type == GGML_TYPE_F32 && t->ne[3] == 1 && n1 >= 1 && t->ne[0] >= 1 && t->ne[2] >= 1 &&
+            t->nb[0] == sizeof(float) && t->nb[2] >= (size_t) t->ne[0] * sizeof(float) &&
+            (n1 > 1 || (override_ne1 == 1 && t->ne[1] > 1)) &&
+            (n1 == 1 || t->nb[1] >= (size_t) t->ne[2] * t->nb[2])) {
+        const size_t ch_span = (size_t) (t->ne[2] - 1) * t->nb[2] + (size_t) t->ne[0] * sizeof(float);
+        const size_t step    = n1 > 1 ? t->nb[1] : 0;
+        const uintptr_t base = (uintptr_t) t->data;
+        if (n1 > 1 && (uint64_t) (n1 - 1) > (SIZE_MAX - ch_span) / step) {
+            return false;
+        }
+        const size_t total = (size_t) (n1 - 1) * step + ch_span;
+        if (total > UINTPTR_MAX - base) {
+            return false;
+        }
+        r = { base, step, ch_span, n1 };
+        return true;
+    }
+    const uintptr_t base = (uintptr_t) t->data;
+    if (ggml_is_contiguous(t)) {
+        const size_t nb = ggml_nbytes(t);
+        if (nb == 0 || nb > UINTPTR_MAX - base) {
+            return false;
+        }
+        r = { base, 0, nb, 1 };
+        return true;
+    }
+    const int64_t blck = ggml_blck_size(t->type);
+    const size_t  tsz  = ggml_type_size(t->type);
+    if (blck < 1 || tsz == 0 || t->ne[0] < blck || t->ne[0] % blck != 0) {
+        return false;
+    }
+    size_t span = tsz;
+    const int64_t n0 = t->ne[0] / blck;
+    if (n0 > 1 && t->nb[0] > 0) {
+        if ((uint64_t) (n0 - 1) > (SIZE_MAX - span) / t->nb[0]) {
+            return false;
+        }
+        span += (size_t) (n0 - 1) * t->nb[0];
+    }
+    for (int d = 1; d < GGML_MAX_DIMS; ++d) {
+        if (t->ne[d] < 1) {
+            return false;
+        }
+        if (t->ne[d] > 1 && t->nb[d] > 0) {
+            if ((uint64_t) (t->ne[d] - 1) > (SIZE_MAX - span) / t->nb[d]) {
+                return false;
+            }
+            span += (size_t) (t->ne[d] - 1) * t->nb[d];
+        }
+    }
+    if (span == 0 || span > UINTPTR_MAX - base) {
+        return false;
+    }
+    r = { base, 0, span, 1 };
+    return true;
+}
+
+static bool ink_pfconv_regions_overlap(const ink_pfconv_region & a, const ink_pfconv_region & b) {
+    const uintptr_t a_end = a.base + (size_t) (a.n_slices - 1) * a.stride + a.len;
+    const uintptr_t b_end = b.base + (size_t) (b.n_slices - 1) * b.stride + b.len;
+    if (a_end <= b.base || b_end <= a.base) {
+        return false;
+    }
+    if (a.n_slices == 1 && b.n_slices == 1) {
+        return true;
+    }
+    if (a.n_slices > 4096 || b.n_slices > 4096 || a.n_slices * b.n_slices > 4096) {
+        return true; // conservative fallback for huge slice counts
+    }
+    for (int64_t ia = 0; ia < a.n_slices; ++ia) {
+        const uintptr_t a0 = a.base + (size_t) ia * a.stride;
+        const uintptr_t a1 = a0 + a.len;
+        for (int64_t ib = 0; ib < b.n_slices; ++ib) {
+            const uintptr_t b0 = b.base + (size_t) ib * b.stride;
+            const uintptr_t b1 = b0 + b.len;
+            if (a0 < b1 && b0 < a1) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+struct ink_pfconv_match {
+    int                     concat_idx      = -1;
+    int                     conv_idx        = -1;
+    int                     sc_idx          = -1;
+    int                     store_first_idx = -1;
+    int                     mul_idx[INK_PFCONV_MAX_TERMS] = { -1, -1, -1, -1 };
+
+    const ggml_tensor *     past            = nullptr;
+    const ggml_tensor *     xnew            = nullptr;
+    const ggml_tensor *     xop             = nullptr;
+    const ggml_tensor *     w               = nullptr;
+    ggml_tensor *           sc              = nullptr;
+    const ggml_tensor *     tapv[INK_PFCONV_MAX_TERMS] = {};
+
+    const ggml_tensor *     sr_tensor       = nullptr;
+    const ggml_tensor *     store_dep_sr    = nullptr;
+    int                     n_store_deps    = 0;
+    const ggml_tensor *     store_deps[INK_PFCONV_MAX_STORE] = {};
+
+    std::vector<int>        skip_idx;
+    ink_pfconv_args         a = {};
+};
+
+// Structural match anchored on SSM_CONV node conv_idx (pointer-free, runs in both graph_optimize and eval planner).
+static bool ggml_cuda_ink_pfconv_match_at(const ggml_cgraph * cgraph, int conv_idx, ink_pfconv_match & m) {
+    ggml_tensor * conv = cgraph->nodes[conv_idx];
+    if (conv->op != GGML_OP_SSM_CONV || (conv->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
+            conv->type != GGML_TYPE_F32 || !ggml_is_contiguous(conv) ||
+            ggml_get_op_params_i32(conv, 0) != 0 || ggml_ssm_conv_get_tree_parent(conv) != nullptr ||
+            conv->ne[2] != 1 || conv->ne[3] != 1) {
+        return false;
+    }
+    const int64_t ch = conv->ne[0];
+    const int64_t T  = conv->ne[1];
+    if (T < INK_PFCONV_MIN_T || T > INK_PFCONV_MAX_T ||
+            ch < 1 || ch > INT_MAX / (4 * (3 + INK_PFCONV_MAX_T))) {
+        return false;
+    }
+    const ggml_tensor * C_cat = conv->src[0];
+    const ggml_tensor * w     = conv->src[1];
+    if (!C_cat || !w || C_cat->op != GGML_OP_CONCAT || ggml_get_op_params_i32(C_cat, 0) != 0 ||
+            (C_cat->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
+            C_cat->type != GGML_TYPE_F32 || !ggml_is_contiguous(C_cat) ||
+            C_cat->ne[0] != 3 + T || C_cat->ne[1] != ch || C_cat->ne[2] != 1 || C_cat->ne[3] != 1) {
+        return false;
+    }
+    if (w->type != GGML_TYPE_F32 || w->ne[0] != 4 || w->ne[1] != ch || w->ne[2] != 1 || w->ne[3] != 1 ||
+            w->nb[0] != sizeof(float) || w->nb[1] < 4 * sizeof(float) || w->nb[1] % sizeof(float) != 0) {
+        return false;
+    }
+    const ggml_tensor * past = C_cat->src[0];
+    const ggml_tensor * xnew = C_cat->src[1];
+    if (!past || !xnew ||
+            past->type != GGML_TYPE_F32 || past->ne[0] != 3 || past->ne[1] != ch || past->ne[2] != 1 || past->ne[3] != 1 ||
+            past->nb[0] != sizeof(float) || past->nb[1] < 3 * sizeof(float) || past->nb[1] % sizeof(float) != 0 ||
+            xnew->type != GGML_TYPE_F32 || xnew->ne[0] != T || xnew->ne[1] != ch || xnew->ne[2] != 1 || xnew->ne[3] != 1 ||
+            xnew->nb[1] != sizeof(float) || xnew->nb[0] != (size_t) ch * sizeof(float)) {
+        return false;
+    }
+
+    int concat_idx = -1;
+    const int back_lo = std::max(0, conv_idx - 1024);
+    for (int j = conv_idx - 1; j >= back_lo; --j) {
+        if (cgraph->nodes[j] == C_cat) {
+            concat_idx = j;
+            break;
+        }
+    }
+    if (concat_idx < 0) {
+        return false;
+    }
+
+    m = ink_pfconv_match();
+    m.concat_idx = concat_idx;
+    m.conv_idx   = conv_idx;
+    m.past       = past;
+    m.xnew       = xnew;
+    m.w          = w;
+    m.a.C        = (int) ch;
+    m.a.T        = (int) T;
+    m.a.past_s1  = (int64_t) (past->nb[1] / sizeof(float));
+    m.a.w_s1     = (int64_t) (w->nb[1] / sizeof(float));
+    m.skip_idx.push_back(concat_idx);
+
+    // State store(s) reading VIEW(C_cat) between concat_idx and conv_idx.
+    struct pf_cpy_info {
+        int                 idx;
+        const ggml_tensor * dst;
+        int                 col;
+        int                 ncols;
+        int64_t             ch_s;
+    };
+    std::vector<pf_cpy_info> cpys;
+    int sr_idx = -1;
+    for (int j = concat_idx + 1; j < conv_idx; ++j) {
+        const ggml_tensor * t = cgraph->nodes[j];
+        if (t->op == GGML_OP_SET_ROWS && t->src[0] && t->src[1] && t->src[2] &&
+                t->src[0]->op == GGML_OP_VIEW && t->src[0]->view_src == C_cat) {
+            if (sr_idx >= 0 || !cpys.empty() ||
+                    (t->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
+                    (t->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
+                    ggml_node_get_use_count(cgraph, j) != 0) {
+                return false;
+            }
+            const ggml_tensor * win        = t->src[0];
+            const ggml_tensor * slot_order = t->src[1];
+            const ggml_tensor * slots      = t->src[2];
+            if (win->type != GGML_TYPE_F32 || win->ne[0] != 3 || win->ne[1] < 1 || win->ne[1] > T ||
+                    win->ne[2] != ch || win->ne[3] != 1 ||
+                    win->nb[0] != sizeof(float) || win->nb[1] != sizeof(float) || win->nb[2] != C_cat->nb[1]) {
+                return false;
+            }
+            const int64_t kw = win->ne[1];
+            if (win->view_offs != (size_t) (T - (kw - 1)) * sizeof(float)) {
+                return false;
+            }
+            if (t->type != GGML_TYPE_F32 || slots->type != GGML_TYPE_F32 ||
+                    t->ne[0] != 3 || t->ne[1] < kw || t->ne[2] != ch || t->ne[3] != 1 ||
+                    t->nb[0] != sizeof(float) || t->nb[1] % sizeof(float) != 0 ||
+                    t->nb[2] % sizeof(float) != 0 || t->nb[2] < 3 * sizeof(float) ||
+                    (kw > 1 && t->nb[1] < (size_t) ch * t->nb[2])) {
+                return false;
+            }
+            const int64_t K = t->ne[1];
+            if (K < kw || K > (1 << 23)) {
+                return false;
+            }
+            if (slot_order->type != GGML_TYPE_I32 || slot_order->ne[0] != kw || slot_order->ne[1] != 1 ||
+                    slot_order->ne[2] != 1 || slot_order->ne[3] != 1 || slot_order->nb[0] != sizeof(int32_t)) {
+                return false;
+            }
+            const ggml_tensor * ci = nullptr;
+            if (slot_order->op == GGML_OP_VIEW) {
+                if (slot_order->view_offs != (size_t) (K - kw) * sizeof(int32_t)) {
+                    return false;
+                }
+                ci = slot_order->view_src;
+            } else if (K == kw) {
+                ci = slot_order;
+            } else {
+                return false;
+            }
+            if (!ci || ci->op != GGML_OP_CPY || ci->type != GGML_TYPE_I32 || ci->src[1] != ci ||
+                    ci->ne[0] != K || ci->ne[1] != 1 || ci->ne[2] != 1 || ci->ne[3] != 1 || !ggml_is_contiguous(ci)) {
+                return false;
+            }
+            const ggml_tensor * s = ci->src[0];
+            if (!s || s->op != GGML_OP_SCALE || s->type != GGML_TYPE_F32 || !ggml_is_contiguous(s) ||
+                    s->ne[0] != K || s->ne[1] != 1 || s->ne[2] != 1 || s->ne[3] != 1 ||
+                    ggml_get_op_params_f32(s, 0) != -1.0f || ggml_get_op_params_f32(s, 1) != (float) (K - 1)) {
+                return false;
+            }
+            const ggml_tensor * ar = s->src[0];
+            if (!ar || ar->op != GGML_OP_ARANGE || ar->type != GGML_TYPE_F32 || !ggml_is_contiguous(ar) ||
+                    ar->ne[0] != K || ar->ne[1] != 1 || ar->ne[2] != 1 || ar->ne[3] != 1 ||
+                    ggml_get_op_params_f32(ar, 0) != 0.0f || ggml_get_op_params_f32(ar, 1) != (float) K ||
+                    ggml_get_op_params_f32(ar, 2) != 1.0f) {
+                return false;
+            }
+            sr_idx          = j;
+            m.sr_tensor     = t;
+            m.store_dep_sr  = slots;
+            m.a.store_kind  = INK_PFCONV_STORE_SET_ROWS;
+            m.a.sr_kw       = (int) kw;
+            m.a.sr_slot_s   = (int64_t) (t->nb[1] / sizeof(float));
+            m.a.sr_ch_s     = (int64_t) (t->nb[2] / sizeof(float));
+            m.store_first_idx = j;
+            m.skip_idx.push_back(j);
+
+            // Also elide private ARANGE -> SCALE -> CAST(I32) index generation when owned exclusively by this SET_ROWS.
+            const int ar_idx = ink_node_index(cgraph, ar, concat_idx + 1, j);
+            const int sc_i   = ar_idx >= 0 ? ink_node_index(cgraph, s,  ar_idx + 1, j) : -1;
+            const int ci_idx = sc_i   >= 0 ? ink_node_index(cgraph, ci, sc_i   + 1, j) : -1;
+            const int so_idx = (ci_idx >= 0 && slot_order != ci) ? ink_node_index(cgraph, slot_order, ci_idx + 1, j) : -1;
+            const bool idx_priv = ar_idx >= 0 && sc_i >= 0 && ci_idx >= 0 &&
+                (slot_order == ci || (so_idx >= 0 && !(slot_order->flags & GGML_TENSOR_FLAG_OUTPUT) && ggml_node_get_use_count(cgraph, so_idx) == 1)) &&
+                (ar->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 && !(ar->flags & GGML_TENSOR_FLAG_OUTPUT) && ggml_node_get_use_count(cgraph, ar_idx) == 1 &&
+                (s->flags  & GGML_TENSOR_FLAG_COMPUTE) != 0 && !(s->flags  & GGML_TENSOR_FLAG_OUTPUT) && ggml_node_get_use_count(cgraph, sc_i)   == 1 &&
+                (ci->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 && !(ci->flags & GGML_TENSOR_FLAG_OUTPUT) && ggml_node_get_use_count(cgraph, ci_idx) == 2;
+            if (idx_priv) {
+                m.skip_idx.push_back(ar_idx);
+                m.skip_idx.push_back(sc_i);
+                m.skip_idx.push_back(ci_idx);
+            }
+        } else if (t->op == GGML_OP_CPY && t->src[0] && t->src[1] &&
+                t->src[0]->op == GGML_OP_VIEW && t->src[0]->view_src == C_cat) {
+            if (sr_idx >= 0 || (int) cpys.size() >= INK_PFCONV_MAX_STORE ||
+                    (t->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
+                    (t->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
+                    ggml_node_get_use_count(cgraph, j) != 0) {
+                return false;
+            }
+            const ggml_tensor * wv = t->src[0];
+            const ggml_tensor * sd = t->src[1];
+            if (wv->type != GGML_TYPE_F32 || wv->ne[0] < 3 || wv->ne[0] > 3 + T ||
+                    wv->ne[1] != ch || wv->ne[2] != 1 || wv->ne[3] != 1 ||
+                    wv->nb[0] != sizeof(float) || wv->nb[1] != C_cat->nb[1] ||
+                    wv->view_offs % sizeof(float) != 0) {
+                return false;
+            }
+            const int64_t col = (int64_t) (wv->view_offs / sizeof(float));
+            if (col < 0 || col + wv->ne[0] > 3 + T) {
+                return false;
+            }
+            const bool legacy_sd = wv->ne[0] == 3 && sd->type == GGML_TYPE_F32 &&
+                ggml_is_contiguous(sd) && ggml_nelements(sd) == 3 * ch;
+            const bool span_sd = !legacy_sd && sd->type == GGML_TYPE_F32 &&
+                sd->ne[0] == wv->ne[0] && sd->ne[1] == ch && sd->ne[2] == 1 && sd->ne[3] == 1 &&
+                sd->nb[0] == sizeof(float) && sd->nb[1] >= (size_t) wv->ne[0] * sizeof(float) &&
+                sd->nb[1] % sizeof(float) == 0;
+            if (!legacy_sd && !span_sd) {
+                return false;
+            }
+            const int64_t ch_s = legacy_sd ? 3 : (int64_t) (sd->nb[1] / sizeof(float));
+            cpys.push_back({ j, sd, (int) col, (int) wv->ne[0], ch_s });
+            m.skip_idx.push_back(j);
+        }
+    }
+    if (cpys.size() == 1) {
+        m.a.store_kind    = INK_PFCONV_STORE_SPAN_CPY;
+        m.a.sp_col0       = cpys[0].col;
+        m.a.sp_ncols      = cpys[0].ncols;
+        m.a.sp_ch_s       = cpys[0].ch_s;
+        m.store_deps[0]   = cpys[0].dst;
+        m.n_store_deps    = 1;
+        m.store_first_idx = cpys[0].idx;
+    } else if (cpys.size() >= 2) {
+        m.a.store_kind    = INK_PFCONV_STORE_MULTI_CPY;
+        m.a.n_store       = (int) cpys.size();
+        m.n_store_deps    = (int) cpys.size();
+        m.store_first_idx = cpys[0].idx;
+        for (size_t k = 0; k < cpys.size(); ++k) {
+            if (cpys[k].ncols != 3) {
+                return false;
+            }
+            m.a.st_col[k]   = cpys[k].col;
+            m.a.st_ch_s[k]  = cpys[k].ch_s;
+            m.store_deps[k] = cpys[k].dst;
+        }
+    }
+    m.skip_idx.push_back(conv_idx);
+
+    // Walk forward: optional dynamic taps (0..4) -> ADD(cur, out) -> SCALE.
+    const int64_t n = ch * T;
+    const ggml_tensor * xbase   = ink_pfconv_strip0(xnew);
+    const ggml_tensor * cur_acc = conv;
+    int at = conv_idx;
+    const int lim = std::min(cgraph->n_nodes, conv_idx + 256);
+    ggml_tensor * addx = nullptr;
+    int addx_idx = -1;
+    int n_terms  = 0;
+    int hs       = 0;
+    while (!addx) {
+        ggml_tensor * add = nullptr;
+        int add_idx = -1;
+        for (int j = at + 1; j < lim && !add; ++j) {
+            ggml_tensor * t = cgraph->nodes[j];
+            if (t->op == GGML_OP_ADD &&
+                    (ink_pfconv_strip0(t->src[0]) == cur_acc || ink_pfconv_strip0(t->src[1]) == cur_acc)) {
+                add     = t;
+                add_idx = j;
+            }
+        }
+        if (!add || (add->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
+                add->type != GGML_TYPE_F32 || !ggml_is_contiguous(add) || ggml_nelements(add) != n) {
+            return false;
+        }
+        const bool cur0 = ink_pfconv_strip0(add->src[0]) == cur_acc;
+        const ggml_tensor * other = cur0 ? add->src[1] : add->src[0];
+        const ggml_tensor * ob    = ink_pfconv_strip0(other);
+        if (!other || !ob || ob == cur_acc ||
+                !ink_pfconv_flat(cur0 ? add->src[0] : add->src[1], cur_acc, n) ||
+                !ink_pfconv_flat(other, ob, n)) {
+            return false;
+        }
+        if (ob->op == GGML_OP_MUL) {
+            if (n_terms >= INK_PFCONV_MAX_TERMS || (ob->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+                return false;
+            }
+            const ggml_tensor * mul  = ob;
+            const ggml_tensor * cont = ink_pfconv_strip0(mul->src[0]);
+            const ggml_tensor * tap  = mul->src[1];
+            if (!cont || !tap ||
+                    mul->type != GGML_TYPE_F32 || !ggml_is_contiguous(mul) || ggml_nelements(mul) != n ||
+                    mul->ne[2] != T || mul->ne[3] != 1 || mul->ne[0] * mul->ne[1] != ch ||
+                    !ggml_are_same_shape(mul, mul->src[0]) || !ink_pfconv_flat(mul->src[0], cont, n) ||
+                    cont->op != GGML_OP_CONT || (cont->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
+                    cont->type != GGML_TYPE_F32 || ggml_nelements(cont) != n ||
+                    tap->type != GGML_TYPE_F32 || tap->ne[0] != 1 || tap->ne[1] != mul->ne[1] ||
+                    tap->ne[2] != T || tap->ne[3] != 1 ||
+                    tap->nb[1] % sizeof(float) != 0 || tap->nb[2] % sizeof(float) != 0) {
+                return false;
+            }
+            const ggml_tensor * tr = cont->src[0];
+            if (!tr || tr->op != GGML_OP_TRANSPOSE || tr->ne[0] != ch || tr->ne[1] != T || tr->ne[2] != 1 || tr->ne[3] != 1) {
+                return false;
+            }
+            const ggml_tensor * vw = tr->src[0];
+            if (!vw || vw->op != GGML_OP_VIEW || vw->view_src != C_cat ||
+                    vw->ne[0] != T || vw->ne[1] != ch || vw->ne[2] != 1 || vw->ne[3] != 1 ||
+                    vw->nb[0] != sizeof(float) || vw->nb[1] != C_cat->nb[1] ||
+                    vw->view_offs % sizeof(float) != 0 || vw->view_offs / sizeof(float) > 3) {
+                return false;
+            }
+            if (hs != 0 && hs != (int) mul->ne[0]) {
+                return false;
+            }
+            const int cont_idx = ink_node_index(cgraph, cont, concat_idx + 1, add_idx);
+            const int mul_i    = cont_idx >= 0 ? ink_node_index(cgraph, mul, cont_idx + 1, add_idx) : -1;
+            if (cont_idx < 0 || mul_i < 0) {
+                return false;
+            }
+            hs = (int) mul->ne[0];
+            m.a.col[n_terms]    = (int) (vw->view_offs / sizeof(float));
+            m.a.tap_s1[n_terms] = (int64_t) (tap->nb[1] / sizeof(float));
+            m.a.tap_s2[n_terms] = (int64_t) (tap->nb[2] / sizeof(float));
+            m.tapv[n_terms]     = tap;
+            m.mul_idx[n_terms]  = mul_i;
+            n_terms++;
+            m.skip_idx.push_back(cont_idx);
+            m.skip_idx.push_back(mul_i);
+            m.skip_idx.push_back(add_idx);
+            cur_acc = add;
+            at      = add_idx;
+        } else if (ob == xbase) {
+            addx     = add;
+            addx_idx = add_idx;
+            m.xop    = other;
+            m.skip_idx.push_back(addx_idx);
+            at = addx_idx;
+        } else {
+            return false;
+        }
+    }
+
+    ggml_tensor * sc = nullptr;
+    int sc_idx = -1;
+    const int sc_lim = std::min(cgraph->n_nodes, addx_idx + 16);
+    for (int j = addx_idx + 1; j < sc_lim && !sc; ++j) {
+        if (cgraph->nodes[j]->op == GGML_OP_SCALE && cgraph->nodes[j]->src[0] == addx) {
+            sc     = cgraph->nodes[j];
+            sc_idx = j;
+        }
+    }
+    if (!sc || (sc->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
+            sc->type != GGML_TYPE_F32 || !ggml_is_contiguous(sc) || ggml_nelements(sc) != n) {
+        return false;
+    }
+    const float scale = ggml_get_op_params_f32(sc, 0);
+    const float bias  = ggml_get_op_params_f32(sc, 1);
+    if (!std::isfinite(scale) || !std::isfinite(bias)) {
+        return false;
+    }
+
+    m.sc        = sc;
+    m.sc_idx    = sc_idx;
+    m.a.n_terms = n_terms;
+    m.a.hs      = hs;
+    m.a.scale   = scale;
+    m.a.bias    = bias;
+
+    // Closure check over [concat_idx, sc_idx]: every skipped node and every view derived from a skipped node
+    // must be consumed exclusively inside P (skip_idx U {sc_idx}) and must not be a graph output.
+    const int span = sc_idx - concat_idx + 1;
+    if (span <= 1 || span > 1024) {
+        return false;
+    }
+    std::vector<uint8_t> in_P(span, 0);
+    std::vector<uint8_t> derived(span, 0);
+    std::vector<const ggml_tensor *> derived_ptrs;
+    derived_ptrs.reserve(m.skip_idx.size() * 2 + 8);
+    for (int j : m.skip_idx) {
+        if (j < concat_idx || j >= sc_idx || in_P[j - concat_idx]) {
+            return false;
+        }
+        in_P[j - concat_idx]    = 1;
+        derived[j - concat_idx] = 1;
+        derived_ptrs.push_back(cgraph->nodes[j]);
+    }
+    in_P[sc_idx - concat_idx] = 1;
+
+    auto is_derived_ptr = [&derived_ptrs](const ggml_tensor * p) {
+        for (const ggml_tensor * d : derived_ptrs) {
+            if (d == p) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    for (int j = concat_idx; j <= sc_idx; ++j) {
+        if (in_P[j - concat_idx]) {
+            continue;
+        }
+        const ggml_tensor * node = cgraph->nodes[j];
+        bool reads_derived = false;
+        for (int s = 0; s < GGML_MAX_SRC && !reads_derived; ++s) {
+            if (node->src[s] && is_derived_ptr(node->src[s])) {
+                reads_derived = true;
+            }
+        }
+        if (reads_derived) {
+            if (!ggml_cuda_is_view_or_noop(node)) {
+                return false;
+            }
+            derived[j - concat_idx] = 1;
+            derived_ptrs.push_back(node);
+        }
+    }
+
+    for (int k = 0; k < n_terms; ++k) {
+        if (is_derived_ptr(m.tapv[k]) || is_derived_ptr(ink_pfconv_strip0(m.tapv[k]))) {
+            return false;
+        }
+    }
+
+    for (int j = concat_idx; j < sc_idx; ++j) {
+        if (!derived[j - concat_idx]) {
+            continue;
+        }
+        const ggml_tensor * t = cgraph->nodes[j];
+        if ((t->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) {
+            return false;
+        }
+        int uses = 0;
+        for (int k = j; k <= sc_idx; ++k) {
+            if (!in_P[k - concat_idx] && !derived[k - concat_idx]) {
+                continue;
+            }
+            const ggml_tensor * u = cgraph->nodes[k];
+            for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                uses += (u->src[s] == t);
+            }
+        }
+        if (uses != ggml_node_get_use_count(cgraph, j)) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+struct ink_pfconv_plan_t {
+    bool                         active = false;
+    std::vector<uint8_t>         skip;
+    std::vector<int>             launch_at;
+    std::vector<ink_pfconv_args> entries;
+};
+
+static void ggml_cuda_ink_pfconv_plan(
+        ggml_backend_cuda_context * cuda_ctx,
+        const ggml_cgraph * cgraph,
+        ink_pfconv_plan_t & plan,
+        const std::vector<uint8_t> & gdn_state_read_skip,
+        const std::vector<uint8_t> & gdn_direct_skip) {
+    plan.active = false;
+    plan.skip.clear();
+    plan.launch_at.clear();
+    plan.entries.clear();
+
+    const ggml_backend_dev_t expected_dev =
+        ggml_backend_reg_dev_get(ggml_backend_cuda_reg(), cuda_ctx->device);
+    auto on_dev = [expected_dev](const ggml_tensor * t) {
+        if (!t || !t->data) {
+            return false;
+        }
+        const ggml_tensor * b = t;
+        while (b->buffer == nullptr && b->view_src != nullptr) {
+            b = b->view_src;
+        }
+        return b->buffer && b->buffer->buft &&
+               ggml_backend_buft_is_cuda(b->buffer->buft) &&
+               b->buffer->buft->device == expected_dev;
+    };
+
+    struct accepted_rec {
+        int                            concat_idx;
+        int                            conv_idx;
+        int                            sc_idx;
+        int                            store_first_idx;
+        int                            n_terms;
+        int                            mul_idx[INK_PFCONV_MAX_TERMS];
+        ink_pfconv_region              r_past;
+        ink_pfconv_region              r_xnew;
+        ink_pfconv_region              r_w;
+        ink_pfconv_region              r_res;
+        ink_pfconv_region              r_tap[INK_PFCONV_MAX_TERMS];
+        std::vector<ink_pfconv_region> r_stores;
+    };
+    std::vector<accepted_rec> accepted;
+
+    ink_pfconv_match m;
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        if (cgraph->nodes[i]->op != GGML_OP_SSM_CONV || !ggml_cuda_ink_pfconv_match_at(cgraph, i, m)) {
+            continue;
+        }
+
+        auto already_claimed = [&](int j) {
+            if (!plan.skip.empty() && (plan.skip[j] || plan.launch_at[j] >= 0)) {
+                return true;
+            }
+            if (!gdn_state_read_skip.empty() && gdn_state_read_skip[j]) {
+                return true;
+            }
+            if (!gdn_direct_skip.empty() && gdn_direct_skip[j]) {
+                return true;
+            }
+            return false;
+        };
+        bool claimed = already_claimed(m.sc_idx);
+        for (int j : m.skip_idx) {
+            if (already_claimed(j)) {
+                claimed = true;
+                break;
+            }
+        }
+        if (claimed) {
+            continue;
+        }
+
+        if (!on_dev(m.past) || !on_dev(m.xnew) || !on_dev(m.xop) || !on_dev(m.w) || !on_dev(m.sc) ||
+                m.xop->data != m.xnew->data) {
+            continue;
+        }
+        bool taps_ok = true;
+        for (int k = 0; k < m.a.n_terms; ++k) {
+            if (!on_dev(m.tapv[k])) {
+                taps_ok = false;
+                break;
+            }
+        }
+        if (!taps_ok) {
+            continue;
+        }
+        if (m.a.store_kind == INK_PFCONV_STORE_SET_ROWS && !on_dev(m.sr_tensor)) {
+            continue;
+        }
+        if (m.a.store_kind == INK_PFCONV_STORE_SPAN_CPY || m.a.store_kind == INK_PFCONV_STORE_MULTI_CPY) {
+            bool st_ok = true;
+            for (int k = 0; k < m.n_store_deps; ++k) {
+                if (!on_dev(m.store_deps[k])) {
+                    st_ok = false;
+                    break;
+                }
+            }
+            if (!st_ok) {
+                continue;
+            }
+        }
+
+        ink_pfconv_region r_past, r_xnew, r_w, r_res;
+        ink_pfconv_region r_tap[INK_PFCONV_MAX_TERMS];
+        if (!ink_pfconv_region_of(m.past, r_past) ||
+                !ink_pfconv_region_of(m.xnew, r_xnew) ||
+                !ink_pfconv_region_of(m.w,    r_w) ||
+                !ink_pfconv_region_of(m.sc,   r_res)) {
+            continue;
+        }
+        bool tap_reg_ok = true;
+        for (int k = 0; k < m.a.n_terms; ++k) {
+            if (!ink_pfconv_region_of(m.tapv[k], r_tap[k])) {
+                tap_reg_ok = false;
+                break;
+            }
+        }
+        if (!tap_reg_ok) {
+            continue;
+        }
+
+        std::vector<ink_pfconv_region> r_stores;
+        bool st_reg_ok = true;
+        if (m.a.store_kind == INK_PFCONV_STORE_SET_ROWS) {
+            ink_pfconv_region rs;
+            if (!ink_pfconv_region_of(m.sr_tensor, rs, m.a.sr_kw)) {
+                st_reg_ok = false;
+            } else {
+                r_stores.push_back(rs);
+            }
+        } else if (m.a.store_kind == INK_PFCONV_STORE_SPAN_CPY || m.a.store_kind == INK_PFCONV_STORE_MULTI_CPY) {
+            for (int k = 0; k < m.n_store_deps; ++k) {
+                ink_pfconv_region rs;
+                if (!ink_pfconv_region_of(m.store_deps[k], rs)) {
+                    st_reg_ok = false;
+                    break;
+                }
+                r_stores.push_back(rs);
+            }
+        }
+        if (!st_reg_ok) {
+            continue;
+        }
+
+        auto overlaps_any = [](const ink_pfconv_region & x, const std::vector<ink_pfconv_region> & v) {
+            for (const auto & y : v) {
+                if (ink_pfconv_regions_overlap(x, y)) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        // Self non-overlap: res and stores must be disjoint from all reads and from each other.
+        bool self_bad = ink_pfconv_regions_overlap(r_res, r_past) ||
+                        ink_pfconv_regions_overlap(r_res, r_xnew) ||
+                        ink_pfconv_regions_overlap(r_res, r_w) ||
+                        overlaps_any(r_res, r_stores);
+        for (int k = 0; k < m.a.n_terms && !self_bad; ++k) {
+            self_bad = ink_pfconv_regions_overlap(r_res, r_tap[k]);
+        }
+        for (size_t s = 0; s < r_stores.size() && !self_bad; ++s) {
+            const auto & rs = r_stores[s];
+            self_bad = ink_pfconv_regions_overlap(rs, r_past) ||
+                       ink_pfconv_regions_overlap(rs, r_xnew) ||
+                       ink_pfconv_regions_overlap(rs, r_w);
+            for (int k = 0; k < m.a.n_terms && !self_bad; ++k) {
+                self_bad = ink_pfconv_regions_overlap(rs, r_tap[k]);
+            }
+            for (size_t s2 = 0; s2 < s && !self_bad; ++s2) {
+                self_bad = ink_pfconv_regions_overlap(rs, r_stores[s2]);
+            }
+        }
+        if (self_bad) {
+            continue;
+        }
+
+        // Build membership bitmap for m's own P nodes over [concat_idx, sc_idx].
+        const int span = m.sc_idx - m.concat_idx + 1;
+        std::vector<uint8_t> in_own(span, 0);
+        for (int j : m.skip_idx) {
+            in_own[j - m.concat_idx] = 1;
+        }
+        in_own[m.sc_idx - m.concat_idx] = 1;
+
+        // Hazard check against intervening non-skipped compute nodes in (concat_idx, sc_idx).
+        bool hazard = false;
+        for (int k = m.concat_idx + 1; k < m.sc_idx && !hazard; ++k) {
+            if (in_own[k - m.concat_idx]) {
+                continue;
+            }
+            if (!plan.skip.empty() && plan.skip[k]) {
+                continue; // skipped by an earlier accepted entry; its deferred writes are checked below at A.sc_idx
+            }
+            const ggml_tensor * nk = cgraph->nodes[k];
+            if ((nk->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || ggml_cuda_is_view_or_noop(nk)) {
+                continue;
+            }
+            ink_pfconv_region rk;
+            if (!ink_pfconv_region_of(nk, rk)) {
+                hazard = true;
+                break;
+            }
+            if (ink_pfconv_regions_overlap(rk, r_past) || ink_pfconv_regions_overlap(rk, r_xnew)) {
+                hazard = true;
+                break;
+            }
+            if (k > m.conv_idx && ink_pfconv_regions_overlap(rk, r_w)) {
+                hazard = true;
+                break;
+            }
+            for (int t = 0; t < m.a.n_terms && !hazard; ++t) {
+                if (k > m.mul_idx[t] && ink_pfconv_regions_overlap(rk, r_tap[t])) {
+                    hazard = true;
+                }
+            }
+            if (!hazard && m.store_first_idx >= 0 && k > m.store_first_idx) {
+                if (overlaps_any(rk, r_stores)) {
+                    hazard = true;
+                }
+                for (int si = 0; si < GGML_MAX_SRC && !hazard; ++si) {
+                    const ggml_tensor * src = nk->src[si];
+                    if (src && src->data) {
+                        ink_pfconv_region rsrc;
+                        if (!ink_pfconv_region_of(src, rsrc) || overlaps_any(rsrc, r_stores)) {
+                            hazard = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Cross-entry hazard check against already-accepted entries whose deferred launch falls inside m's span (or vice versa).
+        auto check_deferred_write = [&](const ink_pfconv_region & wreg, int at_idx, const accepted_rec & target) {
+            if (at_idx <= target.concat_idx || at_idx >= target.sc_idx) {
+                return false;
+            }
+            if (ink_pfconv_regions_overlap(wreg, target.r_past) || ink_pfconv_regions_overlap(wreg, target.r_xnew)) {
+                return true;
+            }
+            if (at_idx > target.conv_idx && ink_pfconv_regions_overlap(wreg, target.r_w)) {
+                return true;
+            }
+            for (int t = 0; t < target.n_terms; ++t) {
+                if (at_idx > target.mul_idx[t] && ink_pfconv_regions_overlap(wreg, target.r_tap[t])) {
+                    return true;
+                }
+            }
+            if (target.store_first_idx >= 0 && at_idx > target.store_first_idx && overlaps_any(wreg, target.r_stores)) {
+                return true;
+            }
+            return false;
+        };
+
+        accepted_rec cur_rec;
+        cur_rec.concat_idx      = m.concat_idx;
+        cur_rec.conv_idx        = m.conv_idx;
+        cur_rec.sc_idx          = m.sc_idx;
+        cur_rec.store_first_idx = m.store_first_idx;
+        cur_rec.n_terms         = m.a.n_terms;
+        for (int t = 0; t < m.a.n_terms; ++t) {
+            cur_rec.mul_idx[t] = m.mul_idx[t];
+            cur_rec.r_tap[t]   = r_tap[t];
+        }
+        cur_rec.r_past   = r_past;
+        cur_rec.r_xnew   = r_xnew;
+        cur_rec.r_w      = r_w;
+        cur_rec.r_res    = r_res;
+        cur_rec.r_stores = r_stores;
+
+        for (const auto & prev : accepted) {
+            if (hazard) {
+                break;
+            }
+            if (check_deferred_write(prev.r_res, prev.sc_idx, cur_rec)) {
+                hazard = true;
+            }
+            for (const auto & rs : prev.r_stores) {
+                if (!hazard && check_deferred_write(rs, prev.sc_idx, cur_rec)) {
+                    hazard = true;
+                }
+            }
+            if (!hazard && check_deferred_write(cur_rec.r_res, cur_rec.sc_idx, prev)) {
+                hazard = true;
+            }
+            for (const auto & rs : cur_rec.r_stores) {
+                if (!hazard && check_deferred_write(rs, cur_rec.sc_idx, prev)) {
+                    hazard = true;
+                }
+            }
+        }
+        if (hazard) {
+            continue;
+        }
+
+        // Populate device pointers and commit entry.
+        m.a.past = (const float *) m.past->data;
+        m.a.cur  = (const float *) m.xnew->data;
+        m.a.w    = (const float *) m.w->data;
+        m.a.res  = (float *)       m.sc->data;
+        for (int k = 0; k < m.a.n_terms; ++k) {
+            m.a.tap[k] = (const float *) m.tapv[k]->data;
+        }
+        if (m.a.store_kind == INK_PFCONV_STORE_SET_ROWS) {
+            m.a.sr_dst = (float *) m.sr_tensor->data;
+        } else if (m.a.store_kind == INK_PFCONV_STORE_SPAN_CPY) {
+            m.a.sp_dst = (float *) m.store_deps[0]->data;
+        } else if (m.a.store_kind == INK_PFCONV_STORE_MULTI_CPY) {
+            for (int k = 0; k < m.a.n_store; ++k) {
+                m.a.st_dst[k] = (float *) m.store_deps[k]->data;
+            }
+        }
+
+        if (!plan.active) {
+            plan.active = true;
+            plan.skip.assign(cgraph->n_nodes, 0);
+            plan.launch_at.assign(cgraph->n_nodes, -1);
+        }
+        const int entry_idx = (int) plan.entries.size();
+        plan.entries.push_back(m.a);
+        for (int j : m.skip_idx) {
+            plan.skip[j] = 1;
+        }
+        plan.launch_at[m.sc_idx] = entry_idx;
+        accepted.push_back(std::move(cur_rec));
+    }
+}
+
 // Multi-output variant of ink_run_check (for DSpark head fusion emitting cand, vals, prev and their reshape views).
 static int dspark_run_check(const ggml_cgraph * cgraph, int i, ggml_tensor * const * set, int n_set,
         const ggml_tensor * last_node, const ggml_tensor * const * allowed_outs, int n_outs) {
@@ -19575,6 +20499,8 @@ static bool ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             std::vector<uint8_t> lid_gather_skip;
             // [GDNDIRECT] final-state / checkpoint cpys the prefixed gated_delta_net launches replace
             std::vector<uint8_t> gdn_direct_skip;
+            // [INK-PFCONV] opt-in prompt-width fused Inkling 2 short convolution (GGML_CUDA_INK_PFCONV=1)
+            ink_pfconv_plan_t ink_pfconv_plan;
             if (should_launch_concurrent_events) {
                 cuda_ctx->gdn_replay_directs.clear();
                 cuda_ctx->gdn_state_reads.clear();
@@ -19583,7 +20509,13 @@ static bool ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             } else {
                 ggml_cuda_gdn_state_read_plan(cuda_ctx, cgraph, gdn_state_read_skip);
                 ggml_cuda_gdn_replay_direct_plan(cuda_ctx, cgraph, gdn_direct_skip);
-                ggml_cuda_conv_ring_plan(cuda_ctx, cgraph, conv_ring_skip);
+                if (!ggml_cuda_fusion_disabled() && !ggml_cuda_autofuse_enabled() &&
+                        !ggml_cuda_head2_active() && stream_ctx.concurrent_events.empty() &&
+                        ggml_cuda_ink_pfconv_enabled()) {
+                    ggml_cuda_ink_pfconv_plan(cuda_ctx, cgraph, ink_pfconv_plan, gdn_state_read_skip, gdn_direct_skip);
+                }
+                ggml_cuda_conv_ring_plan(cuda_ctx, cgraph, conv_ring_skip,
+                        ink_pfconv_plan.active ? &ink_pfconv_plan.skip : nullptr);
                 g_ink_ring_skip = &conv_ring_skip;
                 ggml_cuda_lid_gather_plan(cuda_ctx, cgraph, lid_gather_skip);
             }
@@ -19639,7 +20571,8 @@ static bool ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                             if ((!lid_gather_skip.empty() && lid_gather_skip[k]) ||
                                     (!gdn_state_read_skip.empty() && gdn_state_read_skip[k]) ||
                                     (!gdn_direct_skip.empty() && gdn_direct_skip[k]) ||
-                                    (!conv_ring_skip.empty() && conv_ring_skip[k])) {
+                                    (!conv_ring_skip.empty() && conv_ring_skip[k]) ||
+                                    (!ink_pfconv_plan.skip.empty() && (ink_pfconv_plan.skip[k] || ink_pfconv_plan.launch_at[k] >= 0))) {
                                 ok = false;
                             }
                         }
@@ -19818,6 +20751,37 @@ static bool ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
                 if (!conv_ring_skip.empty() && conv_ring_skip[i]) {
                     continue;
+                }
+
+                if (ink_pfconv_plan.active) {
+                    const int pf_idx = ink_pfconv_plan.launch_at[i];
+                    if (pf_idx >= 0) {
+                        const ink_pfconv_args & pf_args = ink_pfconv_plan.entries[pf_idx];
+                        ggml_cuda_ink_pfconv(*cuda_ctx, pf_args);
+                        if (pf_on) {
+                            if (pf_args.store_kind == INK_PFCONV_STORE_SET_ROWS && pf_args.sr_dst) {
+                                const size_t span = (size_t) (pf_args.sr_kw - 1) * (size_t) pf_args.sr_slot_s * sizeof(float) +
+                                    (size_t) (pf_args.C - 1) * (size_t) pf_args.sr_ch_s * sizeof(float) + 3 * sizeof(float);
+                                ggml_cuda_prefill_invalidate_ptr(*cuda_ctx, pf_args.sr_dst, span);
+                            } else if (pf_args.store_kind == INK_PFCONV_STORE_SPAN_CPY && pf_args.sp_dst) {
+                                const size_t span = (size_t) (pf_args.C - 1) * (size_t) pf_args.sp_ch_s * sizeof(float) +
+                                    (size_t) pf_args.sp_ncols * sizeof(float);
+                                ggml_cuda_prefill_invalidate_ptr(*cuda_ctx, pf_args.sp_dst, span);
+                            } else if (pf_args.store_kind == INK_PFCONV_STORE_MULTI_CPY) {
+                                for (int k = 0; k < pf_args.n_store; ++k) {
+                                    if (pf_args.st_dst[k]) {
+                                        const size_t span = (size_t) (pf_args.C - 1) * (size_t) pf_args.st_ch_s[k] * sizeof(float) +
+                                            3 * sizeof(float);
+                                        ggml_cuda_prefill_invalidate_ptr(*cuda_ctx, pf_args.st_dst[k], span);
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if (ink_pfconv_plan.skip[i]) {
+                        continue;
+                    }
                 }
 
                 if (head_topk_plan.active) {
@@ -20655,10 +21619,56 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
         }
     }
 
+    // [INK-PFCONV] opt-in prompt-width fused short conv: keep only the live inputs and state store alive until SCALE
+    // (avoid pinning elided CONCAT / SSM_CONV / CONT intermediates in compute VRAM).
+    std::vector<uint8_t> pfconv_owned;
+    if (!disable_fusion && ggml_cuda_ink_pfconv_enabled()) {
+        ink_pfconv_match pm;
+        for (int i = 0; i < cgraph->n_nodes; ++i) {
+            if (cgraph->nodes[i]->op != GGML_OP_SSM_CONV || !ggml_cuda_ink_pfconv_match_at(cgraph, i, pm)) {
+                continue;
+            }
+            if (pfconv_owned.empty()) {
+                pfconv_owned.assign(cgraph->n_nodes, 0);
+            }
+            bool conflict = pfconv_owned[pm.sc_idx] != 0;
+            for (int j : pm.skip_idx) {
+                if (pfconv_owned[j]) {
+                    conflict = true;
+                    break;
+                }
+            }
+            if (conflict) {
+                continue;
+            }
+            for (int j : pm.skip_idx) {
+                pfconv_owned[j] = 1;
+            }
+            pfconv_owned[pm.sc_idx] = 1;
+            ggml_tensor * out = pm.sc;
+            params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(pm.past), out);
+            params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(pm.xnew), out);
+            params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(pm.xop),  out);
+            params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(pm.w),    out);
+            for (int k = 0; k < pm.a.n_terms; ++k) {
+                params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(pm.tapv[k]), out);
+            }
+            if (pm.store_dep_sr) {
+                params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(pm.store_dep_sr), out);
+            }
+            for (int k = 0; k < pm.n_store_deps; ++k) {
+                params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(pm.store_deps[k]), out);
+            }
+        }
+    }
+
     // INKGLUE: keep the inputs of each fused glue run allocated until its output, so the output is not placed over
     // memory the fused kernel still reads (the eval-time matchers also refuse any overlap)
     if (!disable_fusion && ggml_cuda_inkglue_on("GGML_CUDA_INKGLUE_DEPS")) {
         for (int i = 0; i < cgraph->n_nodes; ++i) {
+            if (!pfconv_owned.empty() && pfconv_owned[i]) {
+                continue;
+            }
             // [GFFN-P9] the fused GEMM reads only x, ids and the expert scale and writes only the SITU output: keep just
             // those alive (the whole-run deps would also hold the gate_up product, never written here, until the
             // output: 2F x n_used x T x 4 B more compute buffer)
@@ -20999,7 +22009,8 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
     if (!disable_fusion && ggml_cuda_conv_ring_any_enabled()) {
         ggml_cuda_conv_ring_match m;
         for (int i = 0; i < cgraph->n_nodes; ++i) {
-            if (cgraph->nodes[i]->op != GGML_OP_SSM_CONV || !ggml_cuda_conv_ring_match_at(cgraph, i, m)) {
+            if ((!pfconv_owned.empty() && pfconv_owned[i]) ||
+                    cgraph->nodes[i]->op != GGML_OP_SSM_CONV || !ggml_cuda_conv_ring_match_at(cgraph, i, m)) {
                 continue;
             }
             // the dep's position must not depend on the ubatch width: the scheduler places each dep right after its
@@ -22662,6 +23673,9 @@ int64_t ggml_backend_cuda_fusion_count(ggml_backend_t backend, const char * name
     }
     if (strcmp(name, "ink_dyn_mu") == 0) {
         return g_ink_fire_dyn_mu.load();
+    }
+    if (strcmp(name, "ink_pfconv") == 0) {
+        return ggml_cuda_ink_pfconv_count();
     }
     if (strcmp(name, "head_topk") == 0) {
         return ggml_cuda_head_topk_count();
