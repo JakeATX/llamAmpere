@@ -415,7 +415,9 @@ llama_model * llama_model_create(llm_arch arch, const llama_model_params & param
     if (model != nullptr) {
         model->arch = arch;
         if (params.split_mode == LLAMA_SPLIT_MODE_TENSOR && !llm_arch_supports_sm_tensor(arch)) {
-            throw std::runtime_error(std::string("LLAMA_SPLIT_MODE_TENSOR not implemented for architecture '") + llm_arch_name(arch) + "'");
+            const bool ink = arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP;
+            throw std::runtime_error(std::string("LLAMA_SPLIT_MODE_TENSOR not implemented for architecture '") + llm_arch_name(arch) + "'" +
+                (ink ? " (Inkling 2 tensor split is opt-in: LLAMA_INK_TSPLIT=1)" : ""));
         }
     }
 

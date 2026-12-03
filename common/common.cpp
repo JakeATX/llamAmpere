@@ -1817,8 +1817,15 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
 
     // fork (INKUB): 24ink with the auto ceiling asks the fit for its verified headroom too (read-only out value)
     const bool ink_ub_check = params.card_preset == "24ink" && params.n_ubatch_auto && cparams.n_ubatch > 1024;
-    common_fit_apply(params, mparams, cparams, &verify_compact_fit_safe,
-            (rs_copy_want > 0 || ink_ub_check) ? &fit_headroom : nullptr);
+    try {
+        common_fit_apply(params, mparams, cparams, &verify_compact_fit_safe,
+                (rs_copy_want > 0 || ink_ub_check) ? &fit_headroom : nullptr);
+    } catch (const std::exception & e) {
+        // a fit that cannot load the model (e.g. -sm tensor on an architecture without it) is a load failure: the
+        // caller sees no model and exits with its error, instead of an uncaught exception aborting the tool (rc 134)
+        LOG_ERR("%s: %s\n", __func__, e.what());
+        return;
+    }
     if (ink_ub_check) {
         // fork (INKUB): the SWA ring and restore grid are sized by n_ubatch at boot, so a 2048 ceiling the ladder cannot
         // use (2048 prompt rows need ~2.9 GiB of compute; NQ at 262,144 leaves ~1.5 GiB past the margin) only costs KV
