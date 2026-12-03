@@ -40,6 +40,7 @@
 #include <set>
 #include <tuple>
 #include "ait-mm.cuh"
+#include "ait-pf-do.cuh"
 #include "ai4.cuh"
 #include "convert.cuh"
 #include "ggml.h"
@@ -1985,6 +1986,9 @@ static bool ait_mmq(ggml_backend_cuda_context & ctx, const uint8_t * W, const fl
             default:         ait_mmq_launch_midt<4, 8>(ctx, w, xq.get(), sa.get(), Y, M, K, t, sp, stream); break;
         }
         CUDA_CHECK(cudaGetLastError());
+        return true;
+    }
+    if (code == 0 && ggml_cuda_ait_pf_do_try(ctx, w, xq.get(), sa.get(), Y, T, M, K, k, code)) {
         return true;
     }
     // GGML_CUDA_AIT_MMQ_FIT (default 1 = on, Jake 2026-11-14; 0 = off), AIT2P (code 1) only: 9..16 tokens run a 16-token tile, 17..32 a 32-token tile
