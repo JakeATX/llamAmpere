@@ -1042,7 +1042,7 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         const int np = std::atoi(card_np.c_str());
         if (np >= 2 && np <= 4) {
             LOG_INF("--preset 24ink with -np %d: using the multi-user preset 24ink-mu4 (separate KV per user, drafter off; "
-                    "--card-drafter on keeps it with a smaller -c)\n", np);
+                    "--card-drafter on keeps it, then set a smaller -c)\n", np);
             card_name = card_name == "24ink" ? "24ink-mu4" : "24ink-mu4-headless";
             card_remap = "24ink-mu4";
         }
@@ -1271,6 +1271,18 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
                         // --card-drafter off on any ink preset)
                         params.speculative.user_set |= COMMON_PARAMS_SPECULATIVE_USER_TYPE;
                     }
+                }
+            } else if (params.speculative.has_dft() && !card_remap.empty()) {
+                // fork (CONCFIX): --preset 24ink -np 2..4 runs 24ink-mu4; the -md in the 24ink command (README) is the
+                // one-slot drafter and does not fit beside 2-4 KV streams, so it is dropped unless --card-drafter on
+                LOG_INF("card preset 24ink-mu4 (from 24ink -np %d): --model-draft dropped (no VRAM for it beside %d KV "
+                        "streams; --card-drafter on keeps it, then set a smaller -c)\n", params.n_parallel, params.n_parallel);
+                params.speculative.draft.mparams.path.clear();
+                params.speculative.draft.mparams.hf_file.clear();
+                params.speculative.draft.mparams.hf_repo.clear();
+                if (!explicit_or_env("--spec-type")) {
+                    params.speculative.types = { COMMON_SPECULATIVE_TYPE_NONE };
+                    params.speculative.user_set |= COMMON_PARAMS_SPECULATIVE_USER_TYPE;
                 }
             } else if (params.speculative.has_dft() && !ink24) {
                 LOG_WRN("card preset %s: --model-draft given; %s, kept because you asked for it\n", params.card_preset.c_str(),
