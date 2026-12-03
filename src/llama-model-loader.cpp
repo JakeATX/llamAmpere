@@ -1076,6 +1076,8 @@ llama_model_loader::llama_model_loader(
     this->use_mmap      = load_mode == LLAMA_LOAD_MODE_MMAP || load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK || load_mode == LLAMA_LOAD_MODE_AUTO;
     this->use_direct_io = load_mode == LLAMA_LOAD_MODE_DIRECT_IO;
 
+    int64_t n_type_remapped = 0;
+
     if (!fname.empty()) {
         // Load the main GGUF
         struct ggml_context * ctx = NULL;
@@ -1092,6 +1094,7 @@ llama_model_loader::llama_model_loader(
         }
         // [FP8-GUARD] before any tensor size or offset is used
         llama_gguf_check_type_ids(metadata);
+        n_type_remapped += gguf_get_n_type_remapped(metadata);
 
         if (const char * error = llama_ait_format_error(metadata)) { throw std::runtime_error(error); }
         get_key(llm_kv(LLM_KV_GENERAL_ARCHITECTURE), arch_name, false);
@@ -1232,6 +1235,7 @@ llama_model_loader::llama_model_loader(
                     numbered ? " (declared split numbering ignored)" : "");
             }
 
+            n_type_remapped += gguf_get_n_type_remapped(ctx_gguf.get());
             files.emplace_back(new llama_file(fname_split, "rb", use_direct_io));
             d1_paths.resize(files.size()); d1_paths.back() = fname_split;
             contexts.emplace_back(std::move(ctx_ptr));
@@ -1294,6 +1298,7 @@ llama_model_loader::llama_model_loader(
             throw std::runtime_error(format("%s: failed to load model from file pointer", __func__));
         }
         llama_gguf_check_type_ids(metadata);
+        n_type_remapped += gguf_get_n_type_remapped(metadata);
 
         // mmap places tensors at their file offsets, so an embedded GGUF must be aligned in the file too
         const size_t tensor_align = ggml_backend_buft_get_alignment(ggml_backend_cpu_buffer_type());
@@ -1322,6 +1327,7 @@ llama_model_loader::llama_model_loader(
         }
     } else {
         if (const char * error = llama_ait_format_error(metadata)) { throw std::runtime_error(error); }
+        n_type_remapped += gguf_get_n_type_remapped(metadata);
         get_key(llm_kv(LLM_KV_GENERAL_ARCHITECTURE), arch_name, false);
         llm_kv = LLM_KV(llm_arch_from_string(arch_name));
     }
@@ -1567,7 +1573,7 @@ llama_model_loader::llama_model_loader(
             all_types.emplace_back(it.first, it.second.tensor->type);
         }
         int32_t file_type = llama_gguf_file_type(metadata);
-        if (gguf_get_n_type_remapped(metadata) > 0) {
+        if (n_type_remapped > 0) {
             file_type = llama_file_type_from_upstream(file_type);
         }
         llama_model_loader_check_type_ids(all_types, file_type);
@@ -1691,7 +1697,7 @@ llama_model_loader::llama_model_loader(
             uint32_t ftype_val = 0;
             if (get_key(LLM_KV_GENERAL_FILE_TYPE, ftype_val, false)) {
                 ftype = (llama_ftype) ftype_val;
-                if (gguf_get_n_type_remapped(metadata) > 0) {
+                if (n_type_remapped > 0) {
                     ftype = (llama_ftype) llama_file_type_from_upstream((int32_t) ftype_val);
                 }
             }
@@ -2586,7 +2592,8 @@ void llama_model_loader::done_getting_tensors(bool partial) const {
                 scale_name.resize(scale_name.size() - 7);
             }
             scale_name += ".scale";
-            if (!created.count(scale_name) && t->type == GGML_TYPE_F8_E4M3 && gguf_find_tensor(metadata, scale_name.c_str()) >= 0) {
+            if (!created.count(scale_name) && t->type == GGML_TYPE_F8_E4M3 &&
+                    (get_weight(scale_name.c_str()) != nullptr || gguf_find_tensor(metadata, scale_name.c_str()) >= 0)) {
                 // [UPSYNC] only an upstream FP8 file whose scale exists but is not read is refused; this fork's NVFP4 / FP8
                 // files without a .scale tensor (scale 1, or a scale2 under another name) load as before
                 throw std::runtime_error(format("tensor '%s' of type %s has a weight scale '%s' that this architecture does not read",

@@ -3270,11 +3270,14 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
             res = ggml_mul(ctx0, res, a_s);
             continue;
         }
-        const int64_t n_row    = a_s->ne[1] > 1 ? a_s->ne[0] : 1;
-        const int64_t n_expert = a_s->ne[1] > 1 ? a_s->ne[1] : a_s->ne[0];
-        ggml_tensor * s = ggml_reshape_3d(ctx0, a_s, n_row, n_expert, 1);
-        s = ggml_repeat_4d(ctx0, s, n_row, n_expert, cur->ne[2], 1);
-        s = ggml_get_rows(ctx0, s, ids);
+        const bool per_ch      = a_s->ne[0] == w->ne[1] && a_s->ne[1] == w->ne[2];
+        const int64_t n_row    = per_ch ? w->ne[1] : 1;
+        const int64_t n_expert = w->ne[2];
+        GGML_ASSERT(ggml_nelements(a_s) == n_row * n_expert);
+        ggml_tensor * ids_c = ggml_is_contiguous(ids) ? ids : ggml_cont(ctx0, ids);
+        ggml_tensor * ids_f = ggml_reshape_1d(ctx0, ids_c, ggml_nelements(ids));
+        ggml_tensor * s = ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, a_s, n_row, n_expert), ids_f);
+        s = ggml_reshape_3d(ctx0, s, n_row, ids->ne[0], ids->ne[1]);
         res = ggml_mul(ctx0, res, s);
     }
 
@@ -3695,13 +3698,18 @@ ggml_tensor * llm_graph_context::build_ffn(
     }
 
     if (down) {
+        const bool bf16_acc = arch == LLM_ARCH_GLM4 || arch == LLM_ARCH_GLM4_MOE || arch == LLM_ARCH_JAIS2;
+        ggml_tensor * down_sc = (bf16_acc && down_s == nullptr) ? auto_weight_scale(down, false) : nullptr;
         {
-            scale_hold h(this, down_s != nullptr);
+            scale_hold h(this, down_s != nullptr || down_sc != nullptr);
             cur = build_lora_mm(down, cur);
         }
-        if (arch == LLM_ARCH_GLM4 || arch == LLM_ARCH_GLM4_MOE || arch == LLM_ARCH_JAIS2) {
+        if (bf16_acc) {
             // GLM4, GLM4_MOE, and JAIS2 have numerical issues with F16 accumulators
             ggml_prec_set_acc(cur, GGML_PREC_BF16);
+        }
+        if (down_sc) {
+            cur = ggml_mul(ctx0, cur, down_sc);
         }
     }
 
