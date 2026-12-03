@@ -2521,15 +2521,17 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
         // fork (SURGE-cache, MCDET): LLAMA_MOE_CACHE_DET=1 (off by default)
         if (const char * det = getenv("LLAMA_MOE_CACHE_DET"); det && atoi(det) != 0 && moe_cache) {
             moe_cache_det = true;
-#ifdef _WIN32
-            if (!getenv("GGML_CUDA_MMQ_ID_TILED")) {
-                _putenv_s("GGML_CUDA_MMQ_ID_TILED", "1"); // as setenv(..., 0): an explicit value is kept
+            // ELASTIC-BOOT-UB F5(b): runtime setter (process-wide, takes effect at the next launch, an explicit
+            // GGML_CUDA_MMQ_ID_TILED is kept) instead of an env var a backend launch may already have cached
+            bool tiled = false;
+            if (ggml_backend_reg_t reg = ggml_backend_reg_by_name("CUDA")) {
+                using set_fn = bool (*)(bool);
+                if (auto set = (set_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_set_mmq_id_tiled")) {
+                    tiled = set(true);
+                }
             }
-#else
-            setenv("GGML_CUDA_MMQ_ID_TILED", "1", 0);
-#endif
             LLAMA_LOG_WARN("%s: [MCDET] MoE cache output independent of history: every expert on the GPU, fixed prompt crossover, "
-                    "tiled MMQ for expert matmuls\n", __func__);
+                    "prompt split independent of the cache loan, tiled MMQ for expert matmuls %s\n", __func__, tiled ? "on" : "OFF");
         }
 
         sched_reserve();
@@ -8069,6 +8071,12 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
         // a batch above the reserve runs in reserve-sized ubatches, which a recurrent rollback ring (last n_rs_seq + 1
         // rows in one ubatch) only allows when the reserve is larger than that; otherwise give the loan back
         const bool can_chunk = cparams.n_rs_seq == 0 || ink_loan_rows > cparams.n_rs_seq + 1;
+        // ELASTIC-BOOT-UB F5(a), MCDET wins: a call above the small reserve never runs in loan-sized chunks (a cold
+        // context runs it in one boot-sized ubatch, so chunking only while the loan is held made the split depend on
+        // history); the loan goes back first and the call takes the cold split
+        if (moe_cache_det) {
+            return ink_loan_alone() && n_tokens <= ink_loan_rows;
+        }
         return ink_loan_alone() && (n_tokens <= ink_loan_rows || (can_chunk && (phase == LLAMA_DECODE_PHASE_GENERATION ||
                 (grown && n_tokens <= loan_cross && phase != LLAMA_DECODE_PHASE_GENERATION))));
     };
@@ -8383,13 +8391,14 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
         LLAMA_LOG_WARN("%s: [INKSMALLPROMPT] follow-ups of %u..%u rows keep the %u-row writing scratch (LLAMA_INK_SMALL_PROMPT_ROWS)\n",
                 __func__, decode_rows + 1, ink_small_rows, decode_rows);
     }
+    // MCDET: the drafter's short-prompt check ignores the main context's cache loan (a held loan must not change the split)
     const bool small_prompt = ink_small_prompt || (decode_rows && small_rows && alone &&
             sched_reserve_tokens <= decode_rows && n_tokens > decode_rows && n_tokens <= small_rows &&
             ((cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
               (b1_cache_device_pending ? b1_pending_publish_enabled() && n_tokens <= pending_rows : b1_cache_device_active)) || // pending: decode() publishes
              (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && compute_peer && compute_peer->b1_cache_device_active &&
               !compute_peer->b1_cache_device_pending && compute_peer->sched_reserve_tokens <=
-                    std::max(decode_rows, compute_peer->ink_loan_grown ? compute_peer->ink_loan_rows : 0u))));
+                    std::max(decode_rows, compute_peer->ink_loan_grown && !compute_peer->moe_cache_det ? compute_peer->ink_loan_rows : 0u))));
     static std::atomic<int> small_logged{-1};
     if (decode_rows && small_rows && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && llama_log_once(small_logged)) {
         LLAMA_LOG_INFO("%s: short prompts of %u..%u rows keep the %u-row writing scratch (LLAMA_SMALL_PROMPT_ROWS)\n",
@@ -9601,7 +9610,9 @@ uint32_t llama_context::ink_loan_cross(uint32_t ink_min) const {
         const char * e = getenv("LLAMA_INK_LOAN_MIN_ROWS");
         return e && e[0] ? strtol(e, nullptr, 10) : -1l;
     }();
-    if (fixed >= 0) {
+    // MCDET: a warm context must stream exactly the prompts a cold one streams, so the opt-in
+    // LLAMA_INK_LOAN_MIN_ROWS crossover does not apply there either
+    if (fixed >= 0 && !moe_cache_det) {
         return (uint32_t) std::max<long>(ink_loan_rows, std::min<long>(fixed, ink_min));
     }
     // fork (SURGE-cache, MCDET): a crossover from measured times makes the ubatch split of a prompt depend on history
