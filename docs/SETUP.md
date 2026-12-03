@@ -65,19 +65,22 @@ Bare names work too: `llama-server 24dense -m MODEL`. `llama-cli -p TEXT` still 
 Looped files run the middle layers 24 to 39 more than once per token (loop design by Jason Titus). `LLAMA_LOOP_PASSES`
 sets the number of passes; unset, the file's default applies: **3 passes**. `LLAMA_LOOP_PASSES=1` gives output identical
 to the stock file the looped file was built from. Two files: [24 GB](https://huggingface.co/jakeatx/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI4-Looped-GGUF)
-(`--preset 24dense -c 131072`) and [12 GB](https://huggingface.co/jakeatx/qwen3.8-27b-Swift1.5-Uncensored-ATX-12GB-3.0bpw-Looped-GGUF) (`--preset 12dense`, v0.8.0.1 or newer).
+(`--preset 24dense -c 131072`) and [12 GB](https://huggingface.co/jakeatx/qwen3.8-27b-Swift1.5-Uncensored-ATX-12GB-3.0bpw-Looped-GGUF) (`--preset 12dense`, v0.8.0.2 or newer; v0.8.0.1 with `LLAMA_LOOP_LSA=1`).
 
-On the small-card presets (8dense, 10dense, 12dense, 16dense) set `LLAMA_LOOP_LSA=1`: the extra passes then use LSA like
-the layers they repeat and the preset keeps its full context (204,800 on 8 GB, 262,144 on 10 and 12 GB). Without it,
-3 passes do not fit that context. Decode cost at a ~100K-token prompt: 2 passes about 0.71x to 0.77x of 1 pass,
-3 passes about 0.54x to 0.58x.
+On the 8, 10 and 12 GB presets the extra passes use LSA like the layers they repeat (on by default from v0.8.0.2;
+v0.8.0.1 needed `LLAMA_LOOP_LSA=1`), so the preset keeps its usual context at 3 passes. `LLAMA_LOOP_LSA=0` turns it off;
+then 3 passes do not fit that context. Decode cost at a ~100K-token prompt: 2 passes about 0.71x to 0.77x of 1 pass,
+3 passes about 0.54x to 0.58x. On 8 GB, 3 passes write about 33 tokens/s at a ~96K-token prompt (RTX 3090 at 300 W
+limited to 8 GB), below our 40 tokens/s bar; set `LLAMA_LOOP_PASSES=1` or `2` for more speed. Only the 12 GB and 24 GB
+looped files are published. `--preset 16dense` keeps the whole KV cache on the card and does not start with a looped
+file at 3 passes; on a 16 GB card run the 12 GB looped file with `--preset 12dense`.
 
 ```bash
-LLAMA_LOOP_LSA=1 llama-server --preset 12dense -m /path/to/qwen3.8-27b-Swift1.5-Uncensored-ATX-12GB-3.0bpw-Looped.gguf
-LLAMA_LOOP_LSA=1 LLAMA_LOOP_PASSES=2 llama-server --preset 12dense -m /path/to/qwen3.8-27b-Swift1.5-Uncensored-ATX-12GB-3.0bpw-Looped.gguf
+llama-server --preset 12dense -m /path/to/qwen3.8-27b-Swift1.5-Uncensored-ATX-12GB-3.0bpw-Looped.gguf
+LLAMA_LOOP_PASSES=2 llama-server --preset 12dense -m /path/to/qwen3.8-27b-Swift1.5-Uncensored-ATX-12GB-3.0bpw-Looped.gguf
 ```
 
-Windows (Command Prompt): `set LLAMA_LOOP_LSA=1` (and `set LLAMA_LOOP_PASSES=2`), then the same `llama-server.exe` command.
+Windows (Command Prompt): `set LLAMA_LOOP_PASSES=2` before the same `llama-server.exe` command.
 
 **Build and run (v0.6.3.11, Qwen3.8 Flash-Next, Linux).** For one RTX 30-series card with enough system RAM for the model and prompt workspace. Small-card tests used a 3090 limited to 12 GB with about 90 GiB of system RAM; native 12/16 GB cards remain unmeasured, and 64 GB of system RAM is not a fit promise. Small cards use memory-bounded prompt passes; see the [hardware limits](llamampere-v0.6.3.5/RELEASE_NOTES.md). The launcher keeps the tested `--fit off` setting; its own card planner still chooses the memory plan and keeps at least 5 GiB of RAM free. Automatic `--fit on` has not been measured on this file. Needs the CUDA 12 or newer toolkit (`nvcc`), CMake, git, a C++
 compiler, the `hf` download tool (`pip install -U huggingface_hub`) and 81.63 GB for the model and drafter, plus space for the build, prompt scratch and saved prompts. The launcher uses a 5 GiB free-RAM floor. This

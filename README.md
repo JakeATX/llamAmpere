@@ -83,12 +83,9 @@ quality (KLD 0.0032 for both; the 4.4 bpw file scores 0.0060). Method and every 
 ./llama-server --preset 12ink -m models/Inkling-2-Mini-ATX-12GB-4.1bpw.gguf
 ./llama-server --preset 12dense -m models/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI3.gguf   # LSA map in the same folder
 
-# Looped Qwen3.8 27B, 12 GB (v0.8.0.1+; the LSA map ships in the same repo)
-LLAMA_LOOP_LSA=1 ./llama-server --preset 12dense -m models/qwen3.8-27b-Swift1.5-Uncensored-ATX-12GB-3.0bpw-Looped.gguf
+# Looped Qwen3.8 27B, 12 GB (v0.8.0.2+; the LSA map ships in the same repo)
+./llama-server --preset 12dense -m models/qwen3.8-27b-Swift1.5-Uncensored-ATX-12GB-3.0bpw-Looped.gguf
 ```
-
-On Windows (Command Prompt) set the variable first: `set LLAMA_LOOP_LSA=1`, then
-`llama-server.exe --preset 12dense -m models\qwen3.8-27b-Swift1.5-Uncensored-ATX-12GB-3.0bpw-Looped.gguf`.
 
 The server listens on http://127.0.0.1:8080 with an OpenAI-compatible API and a web UI. The preset sets context,
 memory and sampling; any flag you add wins. Do not add `-b` or `-ub`.
