@@ -2425,6 +2425,31 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                     "split)\n", __func__, n_devices(), n_phys, n_dev1, n_layer_all - n_phys, n_moved,
                     ggml_backend_dev_name(pimpl->dev_output.dev));
         }
+        // a looped core spread over 2+ GPUs crosses the cards on every pass; without peer access each crossing is staged
+        // through the host (Taichi 2x RTX 3090, no P2P: Inkling 2 Mini decode ~5x slower than one card even with the
+        // physical split above). Say so and name the fast options.
+        if (looped && split_mode == LLAMA_SPLIT_MODE_LAYER) {
+            ggml_backend_dev_t gpu0 = nullptr;
+            bool multi = false;
+            for (int il = 0; il < n_layer_all; ++il) {
+                ggml_backend_dev_t d = pimpl->dev_layer[il].dev;
+                if (d == cpu_dev) {
+                    continue;
+                }
+                if (!gpu0) {
+                    gpu0 = d;
+                } else if (d != gpu0) {
+                    multi = true;
+                    break;
+                }
+            }
+            if (multi) {
+                LLAMA_LOG_WARN("%s: [LOOPSPLIT] looped core split over several GPUs with -sm layer: every pass crosses the "
+                        "cards (host-staged without P2P), decode can be several times slower than one card. Use one card "
+                        "(-ts 1,0 or --device CUDA0) when the model fits%s\n", __func__,
+                        arch == LLM_ARCH_INKLING2_LOOP ? ", or LLAMA_INK_TSPLIT=1 -sm tensor for two cards" : "");
+            }
+        }
     }
 
     const auto TENSOR_NOT_REQUIRED = llama_model_loader::TENSOR_NOT_REQUIRED;
