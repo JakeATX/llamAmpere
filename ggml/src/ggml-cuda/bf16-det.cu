@@ -8,8 +8,9 @@
 // qwen35 hybrid models (node "alpha" of layer 0), and the int8 activation quantizers of the following matmuls turn them
 // into whole quantization steps.
 //
-// This kernel computes every output y[t][m] = sum_k W[m][k] * x[t][k] with F32 activations. K is cut into S fixed segments
-// (S = 8, 4 or 1, chosen from K alone); each segment is one F32 accumulator over its k in order, and the S partial sums are
+// The F32 kernel below computes every output y[t][m] = sum_k W[m][k] * x[t][k] with F32 activations. K is cut into S fixed
+// segments (S = 8, 4 or 1, chosen from K alone; the tensor-core version further down rounds activations to BF16 and uses
+// S = 8, 4, 2 or 1); each segment is one F32 accumulator over its k in order, and the S partial sums are
 // added in segment order. Nothing depends on N or on a row's position in the batch, so a token row gets the same bits at any
 // batch size. Opt-in: GGML_CUDA_BF16_DET=1 (tensor-core version below, Ampere+) or =2 (this F32 CUDA-core kernel); default
 // off. GGML_CUDA_BF16_DET_MIN_N (default 9) is the smallest token count it takes; decode keeps its own routes. Planar Q8_0
@@ -176,11 +177,14 @@ static __global__ void __launch_bounds__(BF16TC_THREADS) k_bf16_det_mma(
             const int r = e / (BF16TC_TK/2);
             const int c = 2*(e % (BF16TC_TK/2));
             const int t = t0 + r;
-            float2 v = make_float2(0.0f, 0.0f);
+            float v0 = 0.0f;
+            float v1 = 0.0f;
             if (t < N) {
-                v = *(const float2 *) (X + (int64_t) t*sx + k0 + c);
+                const float * x = X + (int64_t) t*sx + k0 + c;   // scalar loads: no alignment condition on the activations
+                v0 = x[0];
+                v1 = x[1];
             }
-            *(nv_bfloat162 *) &xs[r][c] = __floats2bfloat162_rn(v.x, v.y);
+            *(nv_bfloat162 *) &xs[r][c] = __floats2bfloat162_rn(v0, v1);
         }
         if constexpr (WT == GGML_TYPE_BF16) {
             for (int e = tid; e < BF16TC_MB*BF16TC_TK/2; e += BF16TC_THREADS) {
@@ -194,8 +198,11 @@ static __global__ void __launch_bounds__(BF16TC_THREADS) k_bf16_det_mma(
                 const int r = e / BF16TC_TK;
                 const int c = e % BF16TC_TK;
                 const int m = m0 + r;
-                const block_q8_0 * b = (const block_q8_0 *) W + (int64_t) m*(K/QK8_0) + (k0 + c)/QK8_0;
-                ws[r][c] = __float2bfloat16(m < M ? (float) b->qs[c % QK8_0] : 0.0f);
+                float q = 0.0f;
+                if (m < M) {
+                    q = (float) ((const block_q8_0 *) W)[(int64_t) m*(K/QK8_0) + (k0 + c)/QK8_0].qs[c % QK8_0];
+                }
+                ws[r][c] = __float2bfloat16(q);
             }
             for (int e = tid; e < BF16TC_MB*(BF16TC_TK/QK8_0); e += BF16TC_THREADS) {
                 const int r = e / (BF16TC_TK/QK8_0);
@@ -320,8 +327,10 @@ bool ggml_cuda_bf16_det_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tens
     const int64_t sx = src1->nb[1]/sizeof(float);
     const int64_t sy = dst->nb[1]/sizeof(float);
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
-    const bool tc = bf16_det_mode() == 1 && ampere_mma_available(cc) && K % BF16TC_TK == 0 && sx % 2 == 0 &&
-        (uintptr_t) src1->data % 8 == 0 && (uintptr_t) src0->data % 4 == 0 && N <= 65535LL*65535LL;
+    // the choice depends only on the mode, the device and the weight shape (never on N or on activation addresses), so one
+    // product always takes the same kernel at every batch size; BF16 weight rows are read as bf16 pairs (K even, tensor data
+    // is at least 32-byte aligned)
+    const bool tc = bf16_det_mode() == 1 && ampere_mma_available(cc) && K % BF16TC_TK == 0;
     if (tc) {
         // fixed K segments: the count depends on K only (8, 4, 2 or 1 stages of BF16TC_TK each)
         const int S    = K % (8*BF16TC_TK) == 0 ? 8 : (K % (4*BF16TC_TK) == 0 ? 4 : (K % (2*BF16TC_TK) == 0 ? 2 : 1));
