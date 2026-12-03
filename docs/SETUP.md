@@ -33,7 +33,7 @@ experts stay in system RAM with a VRAM cache, so plan for at least the model fil
 slot. These presets run without the drafter (it measured slower on small cards).
 
 ```bash
-llama-server --preset 12ink -m /path/to/Inkling-2-Mini-ATX-v0.8-12GB-4.1bpw.gguf
+llama-server --preset 12ink -m /path/to/Inkling-2-Mini-ATX-12GB-4.1bpw.gguf
 llama-server --preset 10ink -m /path/to/Inkling-2-Mini-ATX-8GB-10GB-3.7bpw.gguf
 llama-server --preset 8ink  -m /path/to/Inkling-2-Mini-ATX-8GB-10GB-3.7bpw.gguf
 ```
@@ -44,20 +44,40 @@ On Windows use `llama-server.exe` with the same flags. Speeds and quality are in
 
 Card presets assume a display is attached and aim for a 1,024 MiB margin, except 8dense, which is headless-only and aims for 500 MiB. The margin comes off the card's total memory; memory already in use, such as a desktop, counts toward it. The small-card Inkling presets (8ink, 10ink, 12ink) size their expert cache from the GPU memory that is free at start, so a desktop already using memory gets a smaller cache. 8ink and 10ink leave about 0.75 to 0.9 GB free with images in use, not the full 1,024 MiB: an RTX 3090 limited to 8,192 or 10,240 MiB used 7,447 or 9,321 MiB at peak. Close other GPU apps before starting, or run the card with no display attached. An explicit `--fit-target` keeps its free-memory meaning. `8dense headed` prints a note and uses the same headless settings. Append `headless` (`--preset 12dense headless`) or use `12dense-headless` for a 500 MiB margin on 10dense, 12dense, and 24dense. Headed defaults are 180,224 tokens for 10dense and 196,608 for 12dense, with CUDA graphs off for headed 12dense. Headless defaults remain 212,992 for 10dense, 262,144 for 12dense, and 204,800 for 8dense (with `mtp-dm.gguf` the 0.7.1 file peaks at 7,607 MiB on an RTX 3070, under the 7,692 MiB headless line). Headless 12dense at the full 262,144 tokens is tested on an RTX 3080 Ti 12 GB: a 262,142-token fill completed with 11,642 MiB peak (500 MiB margin line 11,788), 1,009 prompt tokens/s and 70.8 writing tokens/s at a 100K prompt. Fitting is on: the dynamic microbatch ladder remains enabled, and fitting may reduce a preset context to honor the margin. An explicit `-c`, `-fitt`, or `-fit` wins in either order. Startup reports the chosen context. Small cards still support one user only; multi-user support is future work.
 
-Card profiles target dense Swift 1.5 Qwen 27B. All four set sampler defaults to temperature 1.0, top-k 20, top-p 0.95, and min-p 0; explicit CLI flags and per-request sampler fields override them. All four profiles keep mb-MTP on with MTP; `--no-spec-mb-mtp` turns it off. Choose the matching model file and use one profile. The 24 GB file (P76 AI4, 14.4 GB) is [qwen3.8-27b-Swift1.5-Uncensored-ATX-AI4.gguf](https://huggingface.co/jakeatx/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI4).
+Card profiles target dense Swift 1.5 Qwen 27B. All four set sampler defaults to temperature 1.0, top-k 20, top-p 0.95, and min-p 0; explicit CLI flags and per-request sampler fields override them. All four profiles keep mb-MTP on with MTP; `--no-spec-mb-mtp` turns it off. Choose the matching model file and use one profile. The 24 GB file (4.2 bits per weight, 14.4 GB) is [qwen3.8-27b-Swift1.5-Uncensored-ATX-AI4.gguf](https://huggingface.co/jakeatx/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI4).
 
 ```bash
 llama-server --preset 24dense -m /path/to/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI4.gguf
 llama-server --preset 24dense -m /path/to/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI4.gguf -np 3 -c 352256 --slot-ctx 262144,0,0
-llama-server --preset 12dense -m /path/to/L0.gguf
-llama-server --preset 12dense headless -m /path/to/L0.gguf   # no display on the card: full 262,144 context
-llama-server --preset 10dense -m /path/to/public-AI2.gguf
+llama-server --preset 16dense -m /path/to/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI3.gguf   # 16 GB card: the 12 GB file, KV cache on the card, 262,144 context
+llama-server --preset 12dense -m /path/to/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI3.gguf
+llama-server --preset 12dense headless -m /path/to/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI3.gguf   # no display on the card: full 262,144 context
+llama-server --preset 10dense -m /path/to/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI2.gguf
 llama-server --preset 8dense -m /path/to/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI2-8GB.gguf   # mtp-dm.gguf + LSA map in the same folder
 ```
 
 Bare names work too: `llama-server 24dense -m MODEL`. `llama-cli -p TEXT` still takes a prompt; the server does not accept `-p`. Explicit flags override profile values in either order. Card profiles override config.ini defaults; environment values and CLI flags override the card profile. For adaptive MTP, lowering the maximum draft depth also lowers the profile's minimum depth unless you set both. Raising the minimum also raises the profile's maximum unless you set both. Changing a K/V cache type or SJ body type drops the profile's related KV/LSA defaults; supply the full cache configuration you want. A smaller batch caps the default microbatch. Profiles do not download models. Place `lsa-qwen38-27b-d2048.gguf` beside the 8/10/12 GB model, or set `LLAMA_LSA_MAP` / `--attn-sparse-map` to its path. 8dense also needs `mtp-dm.gguf` (127 MB MTP drafter) beside the model; startup stops and names the path if it is missing. Set `LLAMA_MODEL_OVERLAY_PATCH=` (empty) with `-c 114688` to use the model file's own MTP layer instead. Shell environment values override profile environment defaults. Startup prints the profile version and expanded defaults; a different model family gets a warning.
 
 24dense and 8dense were re-measured for v0.7.1; 10dense and 12dense keep their v0.7.0.1 measurements; see [the preset checks](../PRESETS_RECHECK.md). These are not full-context fit guarantees. The 24 GB profile keeps f32 recurrent state and supports one to four slots with asymmetric context reservations; `0` gives a slot a share of the remaining pool. The 8/10/12 GB profiles require `-np 1`. TODO: multi-user for small cards (future). All four profiles enable dynamic microbatch sizing, with checks at most every 2 seconds of prompt processing and 10 seconds of decode. Set `LLAMA_DEEPCTX_LADDER=0` for static sizing. The microbatch ceilings are 2048 for 24dense with one slot (1024 with `-np 2` to `4`) and 512/512/256 for 12/10/8dense; an explicit `-ub` or `LLAMA_ARG_UBATCH` overrides the ceiling. The 8 GB profile uses the accepted F2 settings: reserve 7 rows, stage strips on, CUDA graphs off, 1% buffer growth, and mean chunks on. This build includes the reserve reader. Copy defaults off; earlier 8 GB measurements used copy on, so final measurements must be repeated with copy off. Packed masks remain opt-in. Eligible window-0 paths select DSJ/RM24H automatically, with `--no-spec-draft-sjkvarn` as the opt-out; 24dense with one slot drafts with window 0, gdn-replay off and adaptive depth 3 to 7, so it selects that path; with `-np 2` to `4` it uses the multi-user values (window 4096, gdn-replay on, depth 4 to 5). Context and memory fit depend on the model and overrides.
+
+### Looped Qwen3.8 27B files
+
+Looped files run the middle layers 24 to 39 more than once per token (loop design by Jason Titus). `LLAMA_LOOP_PASSES`
+sets the number of passes; unset, the file's default applies: **3 passes**. `LLAMA_LOOP_PASSES=1` gives output identical
+to the stock file the looped file was built from. Two files: [24 GB](https://huggingface.co/jakeatx/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI4-Looped-GGUF)
+(`--preset 24dense -c 131072`) and [12 GB](https://huggingface.co/jakeatx/qwen3.8-27b-Swift1.5-Uncensored-ATX-12GB-3.0bpw-Looped-GGUF) (`--preset 12dense`, v0.8.0.1 or newer).
+
+On the small-card presets (8dense, 10dense, 12dense, 16dense) set `LLAMA_LOOP_LSA=1`: the extra passes then use LSA like
+the layers they repeat and the preset keeps its full context (204,800 on 8 GB, 262,144 on 10 and 12 GB). Without it,
+3 passes do not fit that context. Decode cost at a ~100K-token prompt: 2 passes about 0.71x to 0.77x of 1 pass,
+3 passes about 0.54x to 0.58x.
+
+```bash
+LLAMA_LOOP_LSA=1 llama-server --preset 12dense -m /path/to/qwen3.8-27b-Swift1.5-Uncensored-ATX-12GB-3.0bpw-Looped.gguf
+LLAMA_LOOP_LSA=1 LLAMA_LOOP_PASSES=2 llama-server --preset 12dense -m /path/to/qwen3.8-27b-Swift1.5-Uncensored-ATX-12GB-3.0bpw-Looped.gguf
+```
+
+Windows (Command Prompt): `set LLAMA_LOOP_LSA=1` (and `set LLAMA_LOOP_PASSES=2`), then the same `llama-server.exe` command.
 
 **Build and run (v0.6.3.11, Qwen3.8 Flash-Next, Linux).** For one RTX 30-series card with enough system RAM for the model and prompt workspace. Small-card tests used a 3090 limited to 12 GB with about 90 GiB of system RAM; native 12/16 GB cards remain unmeasured, and 64 GB of system RAM is not a fit promise. Small cards use memory-bounded prompt passes; see the [hardware limits](llamampere-v0.6.3.5/RELEASE_NOTES.md). The launcher keeps the tested `--fit off` setting; its own card planner still chooses the memory plan and keeps at least 5 GiB of RAM free. Automatic `--fit on` has not been measured on this file. Needs the CUDA 12 or newer toolkit (`nvcc`), CMake, git, a C++
 compiler, the `hf` download tool (`pip install -U huggingface_hub`) and 81.63 GB for the model and drafter, plus space for the build, prompt scratch and saved prompts. The launcher uses a 5 GiB free-RAM floor. This
@@ -82,7 +102,7 @@ To start it again later, run the last three lines from the `llamAmpere` folder. 
 
 **Build and run (v0.7.1, Swift 1.5 27B, one 24 GB RTX 30-series card, Linux).** Needs the CUDA 12 or newer
 toolkit (`nvcc`), CMake, git and a C++ compiler. Get the model file for 24 GB cards first:
-[qwen3.8-27b-Swift1.5-Uncensored-ATX-AI4.gguf](https://huggingface.co/jakeatx/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI4) (P76 AI4, 14.4 GB), for example with the `hf` tool (`pip install -U huggingface_hub`):
+[qwen3.8-27b-Swift1.5-Uncensored-ATX-AI4.gguf](https://huggingface.co/jakeatx/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI4) (4.2 bits per weight, 14.4 GB), for example with the `hf` tool (`pip install -U huggingface_hub`):
 `hf download jakeatx/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI4 qwen3.8-27b-Swift1.5-Uncensored-ATX-AI4.gguf --local-dir models`. Then replace `/path/to/` below with the full path of the folder you saved it in. This one paste clones or updates llamAmpere at v0.7.1, builds
 `llama-server` and starts it with the 24 GB preset:
 
