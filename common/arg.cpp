@@ -1242,8 +1242,11 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         // 18,545 / 20,133 without and 18,799 / 20,623 / 22,655 with the drafter; 5.4 bpw 4 slots 23,083 without. So at the
         // preset's 4 x 106K a 5.4 bpw file drops it (log says how small -c must be to keep it). No file size: off.
         bool mu4_fit = false;
+        bool mu4_est = false; // the estimate ran (it, not a switch, decided the drafter)
         const char * mu4_env = std::getenv("LLAMA_MU4_DRAFTER");
-        if (!(mu4_env && std::string(mu4_env) == "0") &&
+        const bool   mu4_off = mu4_env && (std::string(mu4_env) == "0" || std::string(mu4_env) == "off" ||
+                                           std::string(mu4_env) == "false");
+        if (!mu4_off &&
                 params.card_preset == "24ink-mu4" && params.card_drafter == "auto" && !spec_off &&
                 params.speculative.has_dft() && !params.model.path.empty()) {
             std::error_code ec;
@@ -1253,6 +1256,7 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
                 const int64_t est   = fixed + (int64_t) params.n_ctx * 1449 / 106496;
                 const int64_t line  = 23552 - 256;
                 mu4_fit = est <= line;
+                mu4_est = true;
                 const int64_t max_ctx = line > fixed ? (line - fixed) * 106496 / 1449 : 0;
                 LOG_INF("card preset 24ink-mu4: drafter estimate %" PRId64 " MiB at %d slots x %d tokens (-c %d) vs %" PRId64
                         " MiB: %s (-c %" PRId64 " or less keeps it; LLAMA_MU4_DRAFTER=0 = always off)\n", est,
@@ -1265,7 +1269,8 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
                 const bool mu4 = params.card_preset == "24ink-mu4";
                 LOG_INF("card preset %s: drafter off (%s; --card-drafter on forces it)\n", params.card_preset.c_str(),
                         params.card_drafter == "off" ? "--card-drafter off" :
-                        mu4 ? "the estimate says its draft KV and compute buffer do not fit at this -c" :
+                        mu4 ? (mu4_est ? "the estimate says its draft KV and compute buffer do not fit at this -c" :
+                               mu4_off ? "LLAMA_MU4_DRAFTER=0" : "no fit estimate (model file size unknown)") :
                         "it measured slower at 100K depth on 8/10/12 GB: its VRAM comes out of the expert cache");
                 params.speculative.draft.mparams.path.clear();
                 params.speculative.draft.mparams.hf_file.clear();
@@ -1278,11 +1283,13 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
                         params.speculative.user_set |= COMMON_PARAMS_SPECULATIVE_USER_TYPE;
                     }
                 }
-            } else if (params.speculative.has_dft() && !card_remap.empty()) {
+            } else if (params.speculative.has_dft() && (!card_remap.empty() || mu4_est)) {
                 // fork (CONCFIX): --preset 24ink -np 2..4 runs 24ink-mu4; the -md in the 24ink command (README) is the
                 // one-slot drafter and does not fit beside 2-4 KV streams, so it is dropped unless --card-drafter on
-                LOG_INF("card preset 24ink-mu4 (from 24ink -np %d): --model-draft dropped (it does not fit beside %d KV "
-                        "streams at this -c; a smaller -c keeps it, see the estimate line)\n", params.n_parallel, params.n_parallel);
+                LOG_INF("card preset 24ink-mu4%s: --model-draft dropped (%s)\n", card_remap.empty() ? "" : " (from 24ink -np N)",
+                        mu4_est ? "it does not fit beside the KV streams at this -c; a smaller -c keeps it, see the estimate line" :
+                        mu4_off ? "LLAMA_MU4_DRAFTER=0" : params.card_drafter == "off" ? "--card-drafter off" :
+                        "no fit estimate (model file size unknown)");
                 params.speculative.draft.mparams.path.clear();
                 params.speculative.draft.mparams.hf_file.clear();
                 params.speculative.draft.mparams.hf_repo.clear();

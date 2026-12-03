@@ -240,13 +240,13 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
         // it is off unless --card-drafter on (which then needs a smaller -c).
         auto ink24mu4 = ink24;
         ink24mu4.name = "24ink-mu4";
-        ink24mu4.version = "2026-12-03.1"; // CONCFIX: drafter kept when the estimate fits, -ub 1024
+        ink24mu4.version = "2026-12-03.1"; // CONCFIX: drafter kept when the estimate fits
         ink24mu4.status = "fit measured; 4-user 100K speed gate pending";
         set_ctx(ink24mu4, "425984");
         set_opt(ink24mu4, "--parallel", "4");
-        // CONCFIX/MUREG 12-03: -ub 1024 as 24ink. With the dynamic ub ladder the boot reserve and fit stay at
-        // LLAMA_UB_FIT_ROWS (512) rows, so 1024 is only the prompt-step ceiling; the ladder halves it when it does not fit.
-        set_opt(ink24mu4, "--ubatch-size", "1024");
+        // -ub stays 512 (CONCFIX r6 review): at 1024 a memory update (a KV copy between slots, n > 1 requests) re-reserves
+        // at the full -ub over the whole 4 x 106K cache (AUDIT3 d174, fix behind LLAMA_MEMUPD_LADDER_RESERVE=1, off).
+        set_opt(ink24mu4, "--ubatch-size", "512");
         // HOSTOVL LLAMA_PRESET_DRAFT_TB1=1 (default off): the drafter's batch threads to 1. A DSpark draft decode is an
         // 8-token batch whose only CPU work is a 1-row token-embedding lookup; an 8-thread team for it stalled 9-14 ms
         // per round (Taichi 3090, 100K). LLAMA_HOST_LITE1 is the general fix; this is the preset-only variant.
