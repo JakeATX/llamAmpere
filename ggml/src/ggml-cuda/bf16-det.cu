@@ -12,15 +12,18 @@
 // segments (S = 8, 4 or 1, chosen from K alone; the tensor-core version further down rounds activations to BF16 and uses
 // S = 8, 4, 2 or 1); each segment is one F32 accumulator over its k in order, and the S partial sums are
 // added in segment order. Nothing depends on N or on a row's position in the batch, so a token row gets the same bits at any
-// batch size. Opt-in: GGML_CUDA_BF16_DET=1 (tensor-core version below, Ampere+) or =2 (this F32 CUDA-core kernel); default
-// off. GGML_CUDA_BF16_DET_MIN_N (default 9) is the smallest token count it takes; decode keeps its own routes. Planar Q8_0
-// (Q8P) weights are unpacked first at 9+ tokens and then come here too; at
-// decode sizes they stay on the planar matvec. The opt-in WSTABLE grouped Q8_0 route keeps its path.
+// batch size. Default: the tensor-core version below (Ampere+) for the GDN alpha / beta weights; GGML_CUDA_BF16_DET=0 off,
+// =1 every small-M BF16 / Q8_0 weight, =2 this F32 CUDA-core kernel for every small-M weight (see bf16_det_mode).
+// GGML_CUDA_BF16_DET_MIN_N (default 9) is the smallest token count it takes; decode keeps its own routes. Planar Q8_0 (Q8P)
+// weights are unpacked first at 9+ tokens and then come here too; at decode sizes they stay on the planar matvec. The
+// opt-in WSTABLE grouped Q8_0 route keeps its path.
 
 #include "bf16-det.cuh"
+#include "q8p.cuh"
 
 #include <cstdlib>
 #include <cstdio>
+#include <cstring>
 
 static constexpr int BF16DET_TN      = 16;    // tokens per block
 static constexpr int BF16DET_MB      = 64;    // weight rows per block
@@ -290,9 +293,11 @@ static int bf16_det_env(const char * name, int def) {
     return e != nullptr ? atoi(e) : def;
 }
 
-// GGML_CUDA_BF16_DET: 0 = off (default), 1 = tensor-core kernel on Ampere+ (CUDA-core kernel elsewhere), 2 = CUDA-core F32 kernel
+// GGML_CUDA_BF16_DET unset (default): tensor-core kernel (Ampere+; F32 kernel elsewhere) for the GDN alpha / beta weights only,
+// the scope that was gated (UBKLD2 12-03: ub 512/2048/4096 bit-identical, prefill within 0.3%). 0 = off (kill switch),
+// 1 = tensor-core kernel for every small-M BF16 / Q8_0 weight, 2 = F32 CUDA-core kernel for every small-M BF16 / Q8_0 weight.
 static int bf16_det_mode() {
-    static const int v = bf16_det_env("GGML_CUDA_BF16_DET", 0);
+    static const int v = bf16_det_env("GGML_CUDA_BF16_DET", -1);
     return v;
 }
 
@@ -300,10 +305,21 @@ bool ggml_cuda_bf16_det_enabled() {
     return bf16_det_mode() != 0;
 }
 
+bool ggml_cuda_bf16_det_takes(const ggml_tensor * w) {
+    if (!ggml_cuda_bf16_det_enabled() || w == nullptr || w->ne[1] > 256 ||
+            !(w->type == GGML_TYPE_BF16 || (w->type == GGML_TYPE_Q8_0 && !ggml_cuda_q8p_is(w)))) {
+        return false;
+    }
+    if (bf16_det_mode() < 0) {
+        return strstr(w->name, "ssm_alpha") != nullptr || strstr(w->name, "ssm_beta") != nullptr;
+    }
+    return true;
+}
+
 bool ggml_cuda_bf16_det_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
                                 ggml_tensor * dst) {
     static const int min_n = bf16_det_env("GGML_CUDA_BF16_DET_MIN_N", 9);
-    if (!ggml_cuda_bf16_det_enabled()) {
+    if (!ggml_cuda_bf16_det_takes(src0)) {
         return false;
     }
     if ((src0->type != GGML_TYPE_BF16 && src0->type != GGML_TYPE_Q8_0) || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
@@ -330,7 +346,7 @@ bool ggml_cuda_bf16_det_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tens
     // the choice depends only on the mode, the device and the weight shape (never on N or on activation addresses), so one
     // product always takes the same kernel at every batch size; BF16 weight rows are read as bf16 pairs (K even, tensor data
     // is at least 32-byte aligned)
-    const bool tc = bf16_det_mode() == 1 && ampere_mma_available(cc) && K % BF16TC_TK == 0;
+    const bool tc = bf16_det_mode() != 2 && ampere_mma_available(cc) && K % BF16TC_TK == 0;
     if (tc) {
         // fixed K segments: the count depends on K only (8, 4, 2 or 1 stages of BF16TC_TK each)
         const int S    = K % (8*BF16TC_TK) == 0 ? 8 : (K % (4*BF16TC_TK) == 0 ? 4 : (K % (2*BF16TC_TK) == 0 ? 2 : 1));
