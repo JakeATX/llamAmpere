@@ -47,7 +47,7 @@ static const char * k_arch_defaults_json = R"ARCHJSON(
       "arch": ["inkling2", "inkling2_loop"],
       "shape": {"n_layer": 24, "n_embd": 2304},
       "ub": {"ladder": true, "ceiling_24g": 2048, "needs_ctx": true, "batch_24g": 2048,
-             "why": "INKUB 12-03 (BM128W + NK_PF_MM v3 + GATE_PP prompt kernels): 3090 Ti 24ink v5d 2048 vs 1024 +7.3% 32K, +8.5% 100K prefill, decode same; the ladder steps down near full ctx. Old UBDEFAULT sweep (pre-BM128W) picked 1024; INKCOMP F262: -b 2048 +3% decode"},
+             "why": "INKUB 12-03: after the BM128W/NK_PF_MM v3/GATE_PP prompt kernels the 3090 Ti 24ink screen had 2048 ahead of 1024 at 32K/100K; ladder steps down when 2048 does not fit. Pre-BM128W UBDEFAULT sweep picked 1024; INKCOMP F262: -b 2048 +3% decode"},
       "lean_prompt": {"24g": "off", "small": "auto",
              "why": "free-MiB rule was tuned on Flash-Next; NQ 24 GB (7,667 MiB free) took it silently. DEFPATH smoke 11-24 3090 300 W, NQ defaults, 16K fill, 5,120-tok chat temp 1, ABBA 2+2: LEAN=0 prefill 1993 vs 1949 (+2.3%), decode 97.9 vs 97.7"},
       "kv": {"type_k": "sjkvarn4", "type_v": "sjkvarn4", "why": "Jake 11-22: Inkling ships SJ-KVaRN 4/4 (LLAMA_INK_KV44 engine default)"},
@@ -99,7 +99,7 @@ static const char * k_arch_defaults_json = R"ARCHJSON(
       ],
       "best": {
         "24g":   {"preset": "24ink", "args": "", "env": "", "file": "NQ",
-                  "evidence": "REL074/INKCOMP 11-24: 24ink -b 2048 -ub 1024 + DSpark, NQ 100K 3090"},
+                  "evidence": "REL074/INKCOMP 11-24: 24ink -b 2048 -ub 1024 + DSpark, NQ 100K 3090; INKUB 12-03: one slot = auto ub ceiling 2048 (ladder)"},
         "small": {"preset": "12ink", "args": "", "env": "", "file": "S34d",
                   "evidence": "INKSMALL2/INKSTREAM 11-24 (8/10/12ink by card)"}
       }
