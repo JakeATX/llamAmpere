@@ -74,7 +74,7 @@ jobs:
           target: server
           build-args: |
             CUDA_ARCH=${{ inputs.cuda_arch }}
-            BUILD_JOBS=4
+            BUILD_JOBS=2
             APP_VERSION=${{ inputs.ref }}
             APP_REVISION=${{ steps.meta.outputs.revision }}
           push: ${{ inputs.push }}
