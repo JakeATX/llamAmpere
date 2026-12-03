@@ -83,8 +83,8 @@ quality (KLD 0.0032 for both; the 4.4 bpw file scores 0.0060). Method and every 
 ./llama-server --preset 12ink -m models/Inkling-2-Mini-ATX-12GB-4.1bpw.gguf
 ./llama-server --preset 12dense -m models/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI3.gguf   # LSA map in the same folder
 
-# Looped Qwen3.8 27B, 12 GB (v0.8.0.2+; the LSA map ships in the same repo)
-./llama-server --preset 12dense -m models/qwen3.8-27b-Swift1.5-Uncensored-ATX-12GB-3.0bpw-Looped.gguf
+# Looped Qwen3.8 27B, 12 GB card with no display (v0.8.0.2+; the LSA map ships in the same repo)
+./llama-server --preset 12dense-headless -c 180224 -m models/qwen3.8-27b-Swift1.5-Uncensored-ATX-12GB-3.0bpw-Looped.gguf
 ```
 
 The server listens on http://127.0.0.1:8080 with an OpenAI-compatible API and a web UI. The preset sets context,
@@ -108,7 +108,8 @@ newer). Flags, presets and model files are the same as on Linux; run `llama-serv
 
 - **Inkling 2 Mini, faster on every card:** 189 tokens/s at a 100K-token prompt on a 24 GB card (5.4 bpw file with its
   drafter). ² Against v0.7.5.1 on the same test: 8.9% faster decode on 24 GB and 9.1% on 12 GB, with prompts read 91%
-  faster on 12 GB. ¹
+  faster on 12 GB. ¹ New in v0.8.0.2: `24ink` with the 4.4 bpw file reads prompts 7-9% faster (chunk size
+  2048 where memory allows; the 5.4 bpw file keeps 1024).
 - **Small Inkling cards:** experts in page-locked system RAM add 25% decode on 8 GB, 14% on 10 GB and 18% on 12 GB. ¹ A
   new 12 GB file has better quality (KLD 0.0063, down from 0.0080):
   [Inkling-2-Mini-ATX-12GB-4.1bpw](https://huggingface.co/jakeatx/Inkling-2-Mini-ATX-v0.8-12GB-GGUF).
@@ -119,10 +120,10 @@ newer). Flags, presets and model files are the same as on Linux; run `llama-serv
   keeps the whole KV cache on a 16 GB card (262,144 tokens, tested with no display on the card).
 - **Looped models:** Qwen3.8 27B looped files (`LLAMA_LOOP_PASSES`, loop design by Jason Titus), Flash-Next with a
   looped-core adapter (`LLAMA_LOOP_ADAPTER`, ported from alesha-pro's work), and Inkling 2 Mini, looped natively.
-  **New in v0.8.0.1 / v0.8.0.2:** looped 27B on 8, 10 and 12 GB cards gets the same context as the
-  stock file on each preset (up to 262,144 on 12 GB with no display): the loop passes use LSA too, on by default from v0.8.0.2 (`LLAMA_LOOP_LSA=0` turns it off). Plus a
-  [12 GB looped file](https://huggingface.co/jakeatx/qwen3.8-27b-Swift1.5-Uncensored-ATX-12GB-3.0bpw-Looped-GGUF)
-  (3 passes by default; `LLAMA_LOOP_PASSES=1` gives the same output as the stock 12 GB file).
+  **New in v0.8.0.1 / v0.8.0.2:** the loop passes of looped 27B files use LSA too (on by default from v0.8.0.2;
+  `LLAMA_LOOP_LSA=0` turns it off), so the [12 GB looped file](https://huggingface.co/jakeatx/qwen3.8-27b-Swift1.5-Uncensored-ATX-12GB-3.0bpw-Looped-GGUF)
+  runs on a 12 GB card with no display at 180,224 tokens with 3 passes (the default; about 38-40 tokens/s, at or below our 40 tokens/s bar), or 262,144 with 2 passes (about 54 tokens/s). With a display on the card, 3 passes do not fit; use the stock 12 GB file.
+  `LLAMA_LOOP_PASSES=1` gives the same output as the stock 12 GB file.
 - **Two cards, same answers:** `--split-mode tensor` runs Qwen3.8 27B across two cards within rounding of one card
   (KLD 0.000445); `LLAMA_SM_TENSOR_EXACT=1` matches it exactly. Gemma 4 31B on two cards: layer split 70 to 83%
   faster, tensor split 79 tokens/s at a 90K-token prompt.
@@ -130,7 +131,8 @@ newer). Flags, presets and model files are the same as on Linux; run `llama-serv
   RTX 50-series: source builds compile, untuned.
 - Details: [changelog](docs/CHANGELOG.md#whats-new-in-v08),
   [v0.8 release notes](https://github.com/JakeATX/llamAmpere/releases/tag/v0.8),
-  [v0.8.0.1 release notes](https://github.com/JakeATX/llamAmpere/releases/tag/v0.8.0.1).
+  [v0.8.0.1 release notes](https://github.com/JakeATX/llamAmpere/releases/tag/v0.8.0.1),
+  [v0.8.0.2 release notes](https://github.com/JakeATX/llamAmpere/releases/tag/v0.8.0.2).
 
 ¹ Release-over-release A/B: RTX 3090 Ti at 350 W, 100K-token prompts, chat template, temperature 1, replies of
 5,120+ tokens, builds alternating on the card (ABBA), 6 runs per arm, drafter off, memory capped to the card; the
