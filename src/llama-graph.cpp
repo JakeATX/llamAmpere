@@ -2646,7 +2646,8 @@ static bool inkpf3_timing_on() {
 }
 
 void llm_graph_result::set_inputs(const llama_ubatch * ubatch) {
-    if (ubatch->leaf_skip > 0) {
+    // ubatch is nullptr for the K-shift graph (llama_kv_cache::update): no leaf row, no per-token timing
+    if (ubatch != nullptr && ubatch->leaf_skip > 0) {
         set_inputs_leaf(ubatch); // TREELITE-b: never set without llama_spec_leaf_set
         return;
     }
@@ -2657,10 +2658,10 @@ void llm_graph_result::set_inputs(const llama_ubatch * ubatch) {
             input->set_input(ubatch);
             const int64_t dt = ggml_time_us() - t;
             if (dt > 2000) {
-                LLAMA_LOG_INFO("INKPF3 set_input %s: %.1f ms (n_tokens %u)\n", typeid(*input).name(), dt/1000.0, ubatch->n_tokens);
+                LLAMA_LOG_INFO("INKPF3 set_input %s: %.1f ms (n_tokens %u)\n", typeid(*input).name(), dt/1000.0, ubatch ? ubatch->n_tokens : 0u);
             }
         }
-        LLAMA_LOG_INFO("INKPF3 set_inputs total: %.1f ms (n_tokens %u)\n", (ggml_time_us() - t0)/1000.0, ubatch->n_tokens);
+        LLAMA_LOG_INFO("INKPF3 set_inputs total: %.1f ms (n_tokens %u)\n", (ggml_time_us() - t0)/1000.0, ubatch ? ubatch->n_tokens : 0u);
         return;
     }
     if (llama_hostprof::on()) {
