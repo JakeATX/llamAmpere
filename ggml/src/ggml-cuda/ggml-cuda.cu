@@ -4839,8 +4839,8 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     if (ggml_cuda_nvfp4_planar_active() && (ggml_cuda_nvfp4_planar_any(src0_) || ggml_cuda_nvfp4_planar_any(src1_))) {
         GGML_ABORT("%s: planar NVFP4 tensor reached unhooked mul_mat (%s)", __func__, src0_->name);
     }
-    // [UBKLD2] opt-in GGML_CUDA_BF16_DET=1: small-M BF16 products (GDN alpha / beta) in a batch-invariant F32 kernel
-    if (src0_->type == GGML_TYPE_BF16 && ggml_cuda_bf16_det_enabled() && src0_->buffer != nullptr &&
+    // [UBKLD2] opt-in GGML_CUDA_BF16_DET=1: small-M BF16 / Q8_0 products (GDN alpha / beta) in a batch-invariant F32 kernel
+    if ((src0_->type == GGML_TYPE_BF16 || src0_->type == GGML_TYPE_Q8_0) && ggml_cuda_bf16_det_enabled() && src0_->buffer != nullptr &&
             src0_->buffer->buft == ggml_backend_cuda_buffer_type(ctx.device) &&
             ggml_cuda_bf16_det_mul_mat(ctx, src0_, src1_, dst)) {
         return;
@@ -11862,6 +11862,10 @@ static bool ggml_cuda_try_mmq_pair(ggml_backend_cuda_context & ctx, ggml_cgraph 
     const bool with_ids = a->op == GGML_OP_MUL_MAT_ID;
     const int64_t tokens = a->src[1]->ne[with_ids ? 2 : 1];
     if (tokens < 128) {
+        return false;
+    }
+    // [UBKLD2] GGML_CUDA_BF16_DET=1: small-M Q8_0 products (GDN alpha / beta) go to the batch-invariant kernel instead
+    if (!with_ids && ggml_cuda_bf16_det_enabled() && (a->src[0]->ne[1] <= 256 || b->src[0]->ne[1] <= 256)) {
         return false;
     }
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
