@@ -1,0 +1,125 @@
+// [UBKLD2] Batch-invariant small-M BF16 x F32 matmul (GDN alpha / beta projections, [K, M <= 256] BF16 weights).
+//
+// The generic route converts the activations to BF16 and calls cuBLAS. cuBLAS picks its algorithm (tile shape, split-K)
+// from the problem shape, so the same token row gives a result that differs in the last bits between a 512-token and a
+// 2048-token ubatch. Those last-bit differences are the first thing that differs between -ub 512 and -ub 2048 runs of the
+// qwen35 hybrid models (node "alpha" of layer 0), and the int8 activation quantizers of the following matmuls turn them
+// into whole quantization steps.
+//
+// This kernel computes every output y[t][m] = sum_k W[m][k] * x[t][k] with F32 activations and one F32 accumulator that
+// runs over k = 0 .. K-1 in order, so the value of a token row depends only on that row and W: the same bits at any batch
+// size and any position inside the batch. Opt-in: GGML_CUDA_BF16_DET=1 (default off). GGML_CUDA_BF16_DET_MIN_N (default 9)
+// is the smallest token count it takes; decode keeps its own routes.
+
+#include "bf16-det.cuh"
+
+#include <cstdlib>
+#include <cstdio>
+
+static constexpr int BF16DET_TN      = 16;    // tokens per block
+static constexpr int BF16DET_MB      = 64;    // weight rows per block
+static constexpr int BF16DET_TK      = 128;   // K chunk staged in shared memory
+static constexpr int BF16DET_THREADS = 256;
+static constexpr int BF16DET_TPT     = BF16DET_TN*BF16DET_MB/BF16DET_THREADS;   // outputs per thread (4)
+
+static __global__ void __launch_bounds__(BF16DET_THREADS) k_bf16_det_mm(
+        const nv_bfloat16 * __restrict__ W, const float * __restrict__ X, float * __restrict__ Y,
+        const int M, const int N, const int K, const int64_t sx, const int64_t sy) {
+    __shared__ float xs[BF16DET_TN][BF16DET_TK + 1];
+    __shared__ float ws[BF16DET_MB][BF16DET_TK + 1];
+
+    const int tid = threadIdx.x;
+    const int t0  = blockIdx.x*BF16DET_TN;
+    const int m0  = blockIdx.y*BF16DET_MB;
+    const int ml  = tid % BF16DET_MB;          // weight row inside the block
+    const int tq  = tid / BF16DET_MB;          // token phase: tokens tq, tq + 4, tq + 8, tq + 12
+
+    float acc[BF16DET_TPT];
+#pragma unroll
+    for (int i = 0; i < BF16DET_TPT; ++i) {
+        acc[i] = 0.0f;
+    }
+
+    for (int k0 = 0; k0 < K; k0 += BF16DET_TK) {
+        const int kn = min(BF16DET_TK, K - k0);
+        for (int e = tid; e < BF16DET_TN*BF16DET_TK; e += BF16DET_THREADS) {
+            const int r = e / BF16DET_TK;
+            const int c = e % BF16DET_TK;
+            const int t = t0 + r;
+            xs[r][c] = (t < N && c < kn) ? X[(int64_t) t*sx + k0 + c] : 0.0f;
+        }
+        for (int e = tid; e < BF16DET_MB*BF16DET_TK; e += BF16DET_THREADS) {
+            const int r = e / BF16DET_TK;
+            const int c = e % BF16DET_TK;
+            const int m = m0 + r;
+            ws[r][c] = (m < M && c < kn) ? __bfloat162float(W[(int64_t) m*K + k0 + c]) : 0.0f;
+        }
+        __syncthreads();
+        // fixed order over k: the padded tail adds exact zeros only past K, never inside it
+        for (int c = 0; c < kn; ++c) {
+            const float w = ws[ml][c];
+#pragma unroll
+            for (int i = 0; i < BF16DET_TPT; ++i) {
+                acc[i] = fmaf(w, xs[tq + i*(BF16DET_THREADS/BF16DET_MB)][c], acc[i]);
+            }
+        }
+        __syncthreads();
+    }
+
+    const int m = m0 + ml;
+    if (m < M) {
+#pragma unroll
+        for (int i = 0; i < BF16DET_TPT; ++i) {
+            const int t = t0 + tq + i*(BF16DET_THREADS/BF16DET_MB);
+            if (t < N) {
+                Y[(int64_t) t*sy + m] = acc[i];
+            }
+        }
+    }
+}
+
+static int bf16_det_env(const char * name, int def) {
+    const char * e = getenv(name);
+    return e != nullptr ? atoi(e) : def;
+}
+
+bool ggml_cuda_bf16_det_enabled() {
+    static const bool v = bf16_det_env("GGML_CUDA_BF16_DET", 0) != 0;
+    return v;
+}
+
+bool ggml_cuda_bf16_det_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
+                                ggml_tensor * dst) {
+    static const int min_n = bf16_det_env("GGML_CUDA_BF16_DET_MIN_N", 9);
+    if (!ggml_cuda_bf16_det_enabled()) {
+        return false;
+    }
+    if (src0->type != GGML_TYPE_BF16 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const int64_t K = src0->ne[0];
+    const int64_t M = src0->ne[1];
+    const int64_t N = src1->ne[1];
+    if (M < 1 || M > 256 || K < 1 || K > (1 << 20) || N < min_n || N > 65535*(int64_t) BF16DET_TN ||
+            src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1 ||
+            src1->ne[0] != K || dst->ne[0] != M || dst->ne[1] != N || dst->ne[2] != 1 || dst->ne[3] != 1 ||
+            !ggml_is_contiguous(src0) || src1->nb[0] != sizeof(float) || dst->nb[0] != sizeof(float)) {
+        return false;
+    }
+    if (src1->nb[1] % sizeof(float) != 0 || dst->nb[1] % sizeof(float) != 0) {
+        return false;
+    }
+    const int64_t sx = src1->nb[1]/sizeof(float);
+    const int64_t sy = dst->nb[1]/sizeof(float);
+    const dim3 grid((unsigned) ((N + BF16DET_TN - 1)/BF16DET_TN), (unsigned) ((M + BF16DET_MB - 1)/BF16DET_MB), 1);
+    k_bf16_det_mm<<<grid, BF16DET_THREADS, 0, ctx.stream()>>>((const nv_bfloat16 *) src0->data, (const float *) src1->data,
+        (float *) dst->data, (int) M, (int) N, (int) K, sx, sy);
+    CUDA_CHECK(cudaGetLastError());
+    static bool printed = false;
+    if (!printed) {
+        printed = true;
+        fprintf(stderr, "[bf16-det] ENGAGED first launch: %s M=%lld K=%lld N=%lld\n", src0->name, (long long) M,
+                (long long) K, (long long) N);
+    }
+    return true;
+}

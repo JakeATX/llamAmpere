@@ -2216,7 +2216,11 @@ void launch_fattn(
         };
 
         const int  max_blocks   = max_blocks_per_sm*nsm;
-        const bool use_stream_k = stream_k_lse || should_use_stream_k(cc, ntiles_dst, max_blocks, Q->ne[0]);
+        // [UBKLD2] opt-in GGML_CUDA_FA_DET=1: no stream-k split chosen by tile efficiency. Whether a launch splits the KV
+        // range depends on the number of query tiles (the ubatch size), and a split sums each row in a different order,
+        // so -ub 512 and -ub 2048 then differ in the last bits. Off: the efficiency rule as before.
+        static const bool fa_det = [] { const char * e = getenv("GGML_CUDA_FA_DET"); return e != nullptr && atoi(e) != 0; }();
+        const bool use_stream_k = stream_k_lse || (!fa_det && should_use_stream_k(cc, ntiles_dst, max_blocks, Q->ne[0]));
 
         blocks_num.x = ntiles_dst;
         blocks_num.y = 1;

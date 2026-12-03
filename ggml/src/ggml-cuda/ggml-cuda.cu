@@ -188,6 +188,7 @@ static void ggml_cuda_q8p_to_blocks(const ggml_tensor * t) {
 #include <array>
 #include <atomic>
 #include "path-log.cuh"
+#include "ggml-cuda/bf16-det.cuh"
 #include <cctype>
 #include <charconv>
 #include <cinttypes>
@@ -4837,6 +4838,12 @@ static ggml_cuda_mm_route ggml_cuda_mul_mat_route(const ggml_tensor * src0, cons
 static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0_, const ggml_tensor * src1_, ggml_tensor * dst) {
     if (ggml_cuda_nvfp4_planar_active() && (ggml_cuda_nvfp4_planar_any(src0_) || ggml_cuda_nvfp4_planar_any(src1_))) {
         GGML_ABORT("%s: planar NVFP4 tensor reached unhooked mul_mat (%s)", __func__, src0_->name);
+    }
+    // [UBKLD2] opt-in GGML_CUDA_BF16_DET=1: small-M BF16 products (GDN alpha / beta) in a batch-invariant F32 kernel
+    if (src0_->type == GGML_TYPE_BF16 && ggml_cuda_bf16_det_enabled() && src0_->buffer != nullptr &&
+            src0_->buffer->buft == ggml_backend_cuda_buffer_type(ctx.device) &&
+            ggml_cuda_bf16_det_mul_mat(ctx, src0_, src1_, dst)) {
+        return;
     }
     if (ggml_cuda_q8p_is(src0_)) {
         if (ggml_is_empty(dst) || ggml_is_empty(src1_)) {
