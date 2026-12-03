@@ -108,7 +108,8 @@ newer). Flags, presets and model files are the same as on Linux; run `llama-serv
 
 - **Inkling 2 Mini, faster on every card:** 189 tokens/s at a 100K-token prompt on a 24 GB card (5.4 bpw file with its
   drafter). ² Against v0.7.5.1 on the same test: 8.9% faster decode on 24 GB and 9.1% on 12 GB, with prompts read 91%
-  faster on 12 GB. ¹ New in v0.8.0.2: `24ink` reads prompts 7-9% faster (chunk size 2048 where memory allows).
+  faster on 12 GB. ¹ New in v0.8.0.2: `24ink` with the 4.4 bpw file reads prompts 7-9% faster (chunk size
+  2048 where memory allows; the 5.4 bpw file keeps 1024).
 - **Small Inkling cards:** experts in page-locked system RAM add 25% decode on 8 GB, 14% on 10 GB and 18% on 12 GB. ¹ A
   new 12 GB file has better quality (KLD 0.0063, down from 0.0080):
   [Inkling-2-Mini-ATX-12GB-4.1bpw](https://huggingface.co/jakeatx/Inkling-2-Mini-ATX-v0.8-12GB-GGUF).
