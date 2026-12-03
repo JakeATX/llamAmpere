@@ -293,9 +293,10 @@ static int bf16_det_env(const char * name, int def) {
     return e != nullptr ? atoi(e) : def;
 }
 
-// GGML_CUDA_BF16_DET unset (default): tensor-core kernel (Ampere+; F32 kernel elsewhere) for the GDN alpha / beta weights only,
+// GGML_CUDA_BF16_DET unset (default): tensor-core kernel for the GDN alpha / beta weights only, Ampere+ only,
 // the scope that was gated (UBKLD2 12-03: ub 512/2048/4096 bit-identical, prefill within 0.3%). 0 = off (kill switch),
-// 1 = tensor-core kernel for every small-M BF16 / Q8_0 weight, 2 = F32 CUDA-core kernel for every small-M BF16 / Q8_0 weight.
+// 1 = tensor-core kernel for every small-M BF16 / Q8_0 weight (F32 kernel before Ampere), 2 = F32 CUDA-core kernel for every
+// small-M BF16 / Q8_0 weight. Other values act like 1.
 static int bf16_det_mode() {
     static const int v = bf16_det_env("GGML_CUDA_BF16_DET", -1);
     return v;
@@ -311,7 +312,12 @@ bool ggml_cuda_bf16_det_takes(const ggml_tensor * w) {
         return false;
     }
     if (bf16_det_mode() < 0) {
-        return strstr(w->name, "ssm_alpha") != nullptr || strstr(w->name, "ssm_beta") != nullptr;
+        // default scope: the gated GDN gate projections (ssm_alpha, ssm_beta, and the fused ssm_beta_alpha of the same
+        // family), and only where the tensor-core kernel runs (the F32 kernel costs 2.6-7.6% prefill)
+        if (strstr(w->name, "ssm_alpha") == nullptr && strstr(w->name, "ssm_beta") == nullptr) {
+            return false;
+        }
+        return ampere_mma_available(ggml_cuda_info().devices[ggml_cuda_get_device()].cc);
     }
     return true;
 }
