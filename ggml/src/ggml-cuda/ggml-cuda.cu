@@ -21410,6 +21410,23 @@ int ggml_backend_cuda_get_device_count() {
     return ggml_cuda_info().device_count;
 }
 
+// [DEVTYPE] cudaDeviceProp.integrated per physical device, read once. cudaGetDeviceProperties costs ~0.7 ms per call
+// (it queries every attribute); the scheduler asks ggml_backend_dev_type() of the source backend for every split input,
+// so with layers on 2+ GPUs each cross-card copy paid one call per graph eval (looped Inkling -sm layer: ~55 calls, ~40 ms
+// per token). Note: this is the raw device property; ggml_cuda_info().devices[].integrated is forced false on purpose.
+static bool ggml_cuda_physical_device_integrated(int device) {
+    static const std::array<bool, GGML_CUDA_MAX_DEVICES> integrated = [] {
+        std::array<bool, GGML_CUDA_MAX_DEVICES> r = {};
+        for (int id = 0; id < ggml_cuda_info().physical_device_count && id < GGML_CUDA_MAX_DEVICES; ++id) {
+            cudaDeviceProp prop;
+            CUDA_CHECK(cudaGetDeviceProperties(&prop, id));
+            r[id] = prop.integrated > 0;
+        }
+        return r;
+    }();
+    return integrated[ggml_cuda_get_physical_device(device)];
+}
+
 static std::string ggml_cuda_device_description(int device) {
     cudaDeviceProp prop;
     CUDA_CHECK(cudaGetDeviceProperties(&prop, ggml_cuda_get_physical_device(device)));
@@ -21588,11 +21605,8 @@ static void ggml_backend_cuda_device_get_memory(ggml_backend_dev_t dev, size_t *
 // ref: https://github.com/ggml-org/llama.cpp/pull/17368
 #if defined(__linux__) && !defined(GGML_USE_HIP)
     // Check if this is a UMA (Unified Memory Architecture) system
-    cudaDeviceProp prop;
-    CUDA_CHECK(cudaGetDeviceProperties(&prop, ggml_cuda_get_physical_device(ctx->device)));
-
     // Check if UMA is explicitly enabled via environment variable
-    bool is_uma = prop.integrated > 0 || ggml_cuda_unified_memory_enabled();
+    bool is_uma = ggml_cuda_physical_device_integrated(ctx->device) || ggml_cuda_unified_memory_enabled();
 
     if (is_uma) {
         // For UMA systems (like DGX Spark), use system memory info
@@ -21618,10 +21632,7 @@ static void ggml_backend_cuda_device_get_memory(ggml_backend_dev_t dev, size_t *
 static enum ggml_backend_dev_type ggml_backend_cuda_device_get_type(ggml_backend_dev_t dev) {
     ggml_backend_cuda_device_context * ctx = (ggml_backend_cuda_device_context *) dev->context;
 
-    cudaDeviceProp prop;
-    CUDA_CHECK(cudaGetDeviceProperties(&prop, ggml_cuda_get_physical_device(ctx->device)));
-
-    return prop.integrated
+    return ggml_cuda_physical_device_integrated(ctx->device)
         ? GGML_BACKEND_DEVICE_TYPE_IGPU
         : GGML_BACKEND_DEVICE_TYPE_GPU;
 }
