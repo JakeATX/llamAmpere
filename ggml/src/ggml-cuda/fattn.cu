@@ -5172,6 +5172,11 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         if (ggml_cuda_wstable_winattn_try(ctx, dst)) {
             return;
         }
+        // [INKMU2] GGML_CUDA_INKATTN_MU=1: verify-width INKREL nodes (several users x draft rows on one unified stream) as
+        // row groups in INKATTN, ahead of the prefill routes that otherwise take g*T > 16
+        if (ggml_cuda_inkattn_mu_inkrel_wants(ctx.device, dst) && ggml_cuda_inkattn_try(ctx, dst)) {
+            return;
+        }
         // [INKGQA] GQA-group prefill (inkgqa.cu): the INKREL factor form, and table nodes under GGML_CUDA_INKGQA_SWA=1
         if (ggml_cuda_inkgqa_inkrel_try(ctx, dst)) {
             return;
