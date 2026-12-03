@@ -2,10 +2,19 @@
 
 The "What's new" sections of earlier releases, moved here from the README as they were written. The newest release is in the [README](../README.md); full notes for each version are on the [releases page](https://github.com/JakeATX/llamAmpere/releases).
 
+## What's new in v0.8.0.2
+
+- Looped Qwen3.8 27B files need no extra setting on `8dense`, `10dense` and `12dense`: the loop passes use LSA by
+  default whenever the preset runs LSA with its map, so 3 passes fit the preset's context. On 8 GB, 3 passes write about
+  33 tokens/s at a ~96K-token prompt (below 40; `LLAMA_LOOP_PASSES=1` or `2` is faster). `16dense` keeps the KV cache on
+  the card and does not start with a looped file at 3 passes; use `12dense` on 16 GB cards for looped files. `LLAMA_LOOP_LSA=0` turns it
+  off; files that are not looped, and `24dense`, are unchanged (same tokens as v0.8.0.1).
+
 ## What's new in v0.8.0.1
 
-- Looped Qwen3.8 27B files work with LSA on small cards: `LLAMA_LOOP_LSA=1` keeps 204,800 context on `8dense` and
-  262,144 on `10dense` and `12dense` with 2 or 3 loop passes (without it, 3 passes do not fit). Decode cost per pass
+- Looped Qwen3.8 27B files work with LSA on small cards: `LLAMA_LOOP_LSA=1` keeps the stock file's context on
+  `8dense`, `10dense` and `12dense` (up to 262,144 on 12 GB with no display) with 2 or 3 loop passes (without it,
+  3 passes do not fit). Decode cost per pass
   count at a ~100K-token prompt: 2 passes about 0.77x of 1 pass, 3 passes about 0.58x (RTX 3090, 300 W, memory capped
   to the card). Opt-in; default behavior unchanged. Loop design by Jason Titus.
 
