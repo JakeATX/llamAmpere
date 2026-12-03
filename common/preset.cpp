@@ -240,13 +240,13 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
         // it is off unless --card-drafter on (which then needs a smaller -c).
         auto ink24mu4 = ink24;
         ink24mu4.name = "24ink-mu4";
-        ink24mu4.version = "2026-12-03.1"; // CONCFIX: drafter kept when the estimate fits, -ub 1024
+        ink24mu4.version = "2026-12-03.1"; // CONCFIX: drafter kept when the estimate fits
         ink24mu4.status = "fit measured; 4-user 100K speed gate pending";
         set_ctx(ink24mu4, "425984");
         set_opt(ink24mu4, "--parallel", "4");
-        // CONCFIX/MUREG 12-03: -ub 1024 as 24ink. With the dynamic ub ladder the boot reserve and fit stay at
-        // LLAMA_UB_FIT_ROWS (512) rows, so 1024 is only the prompt-step ceiling; the ladder halves it when it does not fit.
-        set_opt(ink24mu4, "--ubatch-size", "1024");
+        // -ub stays 512 (CONCFIX r6 review): at 1024 a memory update (a KV copy between slots, n > 1 requests) re-reserves
+        // at the full -ub over the whole 4 x 106K cache (AUDIT3 d174, fix behind LLAMA_MEMUPD_LADDER_RESERVE=1, off).
+        set_opt(ink24mu4, "--ubatch-size", "512");
         // HOSTOVL LLAMA_PRESET_DRAFT_TB1=1 (default off): the drafter's batch threads to 1. A DSpark draft decode is an
         // 8-token batch whose only CPU work is a 1-row token-embedding lookup; an 8-thread team for it stalled 9-14 ms
         // per round (Taichi 3090, 100K). LLAMA_HOST_LITE1 is the general fix; this is the preset-only variant.
@@ -266,11 +266,11 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
         // preset): 24dense one slot (qwen35 2048 = the arg.cpp one-slot rule; models without a row 4096) and 24ink
         // (INKUB: inkling2 2048, 1024 when the fit leaves < LLAMA_INK_UB2048_MIB). 24dense several slots 1024;
         // 16/12/10/8dense 512 (UB512); 8ink/10ink 1024 (UBCEIL2048 LOSS: decode -6.6%/-5.6% at 2048, the expert cache
-        // shrinks); 12ink 2048 (INKSTREAM X2); 24ink-mu4 1024 (CONCFIX/MUREG 12-03, as 24ink's -ub; was 512 from MU100K-FIT).
+        // shrinks); 12ink 2048 (INKSTREAM X2); 24ink-mu4 512 (MU100K-FIT; 1024 waits on AUDIT3 d174).
         for (auto & card : cards) {
             const std::string & n = card.name;
             card.ub_cap    = n == "24dense" || n == "24ink" ? 0 : n == "12ink" ? 2048 :
-                             n == "8ink" || n == "10ink" || n == "24ink-mu4" ? 1024 : 512;
+                             n == "8ink" || n == "10ink" ? 1024 : 512;
             card.ub_cap_mu = n == "24dense" ? 1024 : 0;
         }
         // fork (PRESET-CEILINGS): LLAMA_PRESET_UB_CEILING=<rows> (opt-in, 64..4096; unset, 0 or out of range = the table
