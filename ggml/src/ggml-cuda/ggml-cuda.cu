@@ -12429,7 +12429,7 @@ static int ggml_cuda_try_moe_combine(ggml_backend_cuda_context & ctx, ggml_cgrap
     return m.add_idx - i;
 }
 
-// [GATEDNORM] RMS_NORM(x) -> MUL(weight) -> UNARY SIGMOID(gate) -> MUL as one kernel (the GDN output norm of Flash-Next:
+// [GATEDNORM] RMS_NORM(x) -> MUL(weight) -> UNARY SIGMOID|SILU(gate) -> MUL as one kernel (the GDN output norm of Qwen4/Flash-Next:
 // build_norm_gated). Bit-identical to the four ops (see rms_norm_rows_f32). GGML_CUDA_NO_GATED_NORM_FUSE=1 turns it
 // off; GGML_CUDA_GATED_NORM_CHECK=1 also runs the four ops and traps on any bit difference.
 // returns the number of nodes to skip after node i, or -1
@@ -12442,10 +12442,12 @@ static int ggml_cuda_try_gated_norm(ggml_backend_cuda_context & ctx, ggml_cgraph
     ggml_tensor * mul  = cgraph->nodes[i + 1];
     ggml_tensor * sig  = cgraph->nodes[i + 2];
     ggml_tensor * out  = cgraph->nodes[i + 3];
+    const ggml_unary_op gate_op = sig->op == GGML_OP_UNARY ? ggml_get_unary_op(sig) : GGML_UNARY_OP_COUNT;
     if (norm->op != GGML_OP_RMS_NORM || mul->op != GGML_OP_MUL || sig->op != GGML_OP_UNARY ||
-            ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || out->op != GGML_OP_MUL) {
+            (gate_op != GGML_UNARY_OP_SIGMOID && gate_op != GGML_UNARY_OP_SILU) || out->op != GGML_OP_MUL) {
         return -1;
     }
+    const bool is_silu = gate_op == GGML_UNARY_OP_SILU;
     const ggml_tensor * x    = norm->src[0];
     const ggml_tensor * w    = mul->src[0] == norm ? mul->src[1] : mul->src[0];
     const ggml_tensor * gate = sig->src[0];
@@ -12487,12 +12489,12 @@ static int ggml_cuda_try_gated_norm(ggml_backend_cuda_context & ctx, ggml_cgraph
         GGML_LOG_INFO("%s: gated RMS norm fusion on (%s)\n", __func__, check ? "bit check" : "no check");
     }
     if (!check) {
-        ggml_cuda_op_rms_norm_mul_gate(ctx, norm, w, gate, (float *) out->data);
+        ggml_cuda_op_rms_norm_mul_gate(ctx, norm, w, gate, (float *) out->data, is_silu);
         return 3;
     }
     // the fused kernel into a copy first (the unfused ops may write over x or gate in place), then the four ops
     ggml_cuda_pool_alloc<float> ref(ctx.pool(), ggml_nelements(out));
-    ggml_cuda_op_rms_norm_mul_gate(ctx, norm, w, gate, ref.get());
+    ggml_cuda_op_rms_norm_mul_gate(ctx, norm, w, gate, ref.get(), is_silu);
     for (int k = 0; k < 4; ++k) {
         GGML_ASSERT(ggml_cuda_compute_forward(ctx, cgraph->nodes[i + k]));
     }

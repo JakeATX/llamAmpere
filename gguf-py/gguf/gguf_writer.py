@@ -1366,6 +1366,9 @@ class GGUFWriter:
     def add_ssm_norm_epsilon(self, value: float) -> None:
         self.add_float32(Keys.SSM.NORM_EPSILON.format(arch=self.arch), value)
 
+    def add_ssm_output_gate_type(self, value: str) -> None:
+        self.add_string(Keys.SSM.OUTPUT_GATE_TYPE.format(arch=self.arch), value)
+
     def add_expert_latent_length(self, value: int) -> None:
         self.add_uint32(Keys.LLM.EXPERT_LATENT_LENGTH.format(arch=self.arch), value)
 

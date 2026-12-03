@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from typing import Iterable, cast
 
 import torch
@@ -8,12 +9,17 @@ from torch import Tensor
 import gguf
 import numpy as np
 
-from .base import LazyTorchTensor, ModelBase
+from .base import LazyTorchTensor, ModelBase, ModelType, get_model_architecture
 from .qwen import _LinearAttentionVReorderBase, _Qwen35MRopeMixin
 from .qwen3vl import Qwen3VLVisionModel
 
 
-@ModelBase.register("Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM")
+@ModelBase.register(
+    "Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM",
+    "Qwen4MoeForConditionalGeneration", "Qwen4MoeForCausalLM", "Qwen4MoeTextModel",
+    "Qwen4ForConditionalGeneration", "Qwen4ForCausalLM", "Qwen4TextModel",
+    "Qwen4ForSequenceClassification", "Qwen4TextForSequenceClassification",
+)
 @ModelBase.example("Qwen/Qwen3.8-Flash-Next")
 class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
     """Qwen3.8-Flash-Next.
@@ -35,8 +41,20 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
         "hyper_connection_mixer": "nextn_hc_head",
     }
 
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
+    def __init__(self, dir_model, *args, **kwargs):
+        hparams = kwargs.get("hparams")
+        if hparams is None:
+            hparams = ModelBase.load_hparams(dir_model, self.is_mistral_format)
+            kwargs["hparams"] = hparams
+        text_arch = get_model_architecture(hparams, ModelType.TEXT)
+        if text_arch in (
+            "Qwen4TextModel",
+            "Qwen4MoeTextModel",
+            "Qwen4ForSequenceClassification",
+            "Qwen4TextForSequenceClassification",
+        ):
+            self.no_mtp = True
+        super().__init__(dir_model, *args, **kwargs)
         # only the shard names, so the table itself is never held
         self._ple_shards: dict[int, str] = {}
         self._ple_row_dim: int | None = None
@@ -53,6 +71,29 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
                     raise ValueError(f"PLE scale {name!r} must be a scalar, got {scale.numel()} values")
                 self._ple_scale = float(scale[0])
         super().dequant_model()
+
+    def set_vocab(self):
+        # no tokenizer.json at the root: load the one in tokenizer-compat/
+        compat = self.dir_model / "tokenizer-compat"
+        if (self.dir_model / "tokenizer.json").is_file() or not (compat / "tokenizer.json").is_file():
+            super().set_vocab()
+            return
+        dir_model = self.dir_model
+        self.dir_model = compat
+        try:
+            super().set_vocab()
+        finally:
+            self.dir_model = dir_model
+
+    def get_vocab_base_pre(self, tokenizer) -> str:
+        res = super().get_vocab_base_pre(tokenizer)
+        # Qwen4 hashes like Qwen3.5 but is tiktoken-encoded (ignore_merges)
+        tokenizer_json = self.dir_model / "tokenizer.json"
+        if res == "qwen35" and tokenizer_json.is_file():
+            with open(tokenizer_json, encoding="utf-8") as f:
+                if json.load(f).get("model", {}).get("ignore_merges"):
+                    res = "qwen4"
+        return res
 
     def _has_fp8_source_scale(self, name: str) -> bool:
         if ".ngram_embedding.shard_" in name:
@@ -95,21 +136,34 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
         self.gguf_writer.add_hyper_connection_low_rank(hp["hc_lowrank"])
 
         n_layer = hp["num_hidden_layers"]
-        self.gguf_writer.add_indexer_head_count(hp["indexer_n_heads"])
-        self.gguf_writer.add_indexer_key_length(hp["indexer_head_dim"])
-        self.gguf_writer.add_indexer_top_k(hp["indexer_budget"])
-        ratio = hp["indexer_compress_ratio"]
-        layer_types = hp["layer_types"]
-        # the MTP block is a full-attention QSA layer too
-        self.gguf_writer.add_attention_compress_ratios(
-            [ratio if layer_types[i] == "full_attention" else 0 for i in range(n_layer)]
-            + [ratio] * (self.block_count - n_layer)
-        )
+        output_gate_type = str(hp.get("output_gate_type") or hp.get("hidden_act", "silu")).lower()
+        if output_gate_type not in ("sigmoid", "silu"):
+            raise ValueError(f"Unsupported output_gate_type {output_gate_type!r}")
+        self.gguf_writer.add_ssm_output_gate_type(output_gate_type)
+
+        layer_types = hp.get("layer_types")
+        if layer_types is None:
+            interval = hp.get("full_attention_interval", 4)
+            layer_types = [
+                "indexed_attention" if (i + 1) % interval == 0 else "linear_attention"
+                for i in range(n_layer)
+            ]
+
+        if hp.get("indexer_n_heads") is not None:
+            self.gguf_writer.add_indexer_head_count(hp["indexer_n_heads"])
+            self.gguf_writer.add_indexer_key_length(hp["indexer_head_dim"])
+            self.gguf_writer.add_indexer_top_k(hp["indexer_budget"])
+            ratio = hp["indexer_compress_ratio"]
+            # the MTP block is a full-attention QSA layer too
+            self.gguf_writer.add_attention_compress_ratios(
+                [0 if layer_types[i] == "linear_attention" else ratio for i in range(n_layer)]
+                + [ratio] * (self.block_count - n_layer)
+            )
 
         # ple_layer_ids is 1-based in the HF config; empty means no n-gram table,
         # so emit no PLE keys rather than optional ones
         # the MTP head never reads PLE, so an MTP-only file carries none of it
-        ple_layers = [i - 1 for i in hp["ple_layer_ids"]]
+        ple_layers = [i - 1 for i in hp.get("ple_layer_ids") or []]
         if not ple_layers or self.mtp_only:
             return
         self.gguf_writer.add_ple_layers(ple_layers)
@@ -139,8 +193,10 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
     def _eos_token_id(self) -> int:
         eos = self.hparams.get("eos_token_id")
         if isinstance(eos, list):
-            # the PLE hash resets n-grams on the primary EOS
-            return int(eos[-1])
+            if not eos:
+                raise ValueError("eos_token_id must not be empty when PLE layers are enabled")
+            # Qwen4Exp legacy configs list primary EOS last; HF Qwen4Moe uses eos_token_id[0]
+            return int(eos[-1]) if self.hf_arch.startswith("Qwen4Exp") else int(eos[0])
         if eos is None:
             raise ValueError("eos_token_id is required: the PLE hash resets its n-grams on it")
         return int(eos)
@@ -259,7 +315,11 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
             )
 
 
-@ModelBase.register("Qwen4ExpForConditionalGeneration")
+@ModelBase.register(
+    "Qwen4ExpForConditionalGeneration",
+    "Qwen4MoeForConditionalGeneration",
+    "Qwen4ForConditionalGeneration",
+)
 @ModelBase.example("Qwen/Qwen3.8-Flash-Next")
 class Qwen4ExpVisionModel(Qwen3VLVisionModel):
     """The vision tower is an unmodified Qwen3-VL ViT."""

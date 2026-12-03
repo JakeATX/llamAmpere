@@ -75,14 +75,19 @@ static void require(bool condition, const char * message) {
 // Check the rendered owning batch, rather than the source row buffer. This
 // catches borrowed-row reuse that otherwise changes inputs when batch width changes.
 static uint64_t check_teacher_batch(const llama_batch_ext & batch, size_t width, uint64_t digest) {
-    require(batch.n_embd == width, "teacher batch embedding width");
+    const bool use_state = !batch.tokens.empty() && batch.tokens[0].has_state;
+    const size_t batch_width = use_state ? batch.n_embd_state : batch.n_embd;
+    const auto & vec = use_state ? batch.state : batch.embd;
+    require(batch_width == width, "teacher batch embedding width");
     auto observe = [&](const void * data, size_t size) {
         const auto * p = static_cast<const uint8_t *>(data);
         for (size_t i = 0; i < size; ++i) { digest = (digest ^ p[i]) * UINT64_C(1099511628211); }
     };
     for (const auto & token : batch.tokens) {
-        require(token.has_embd && token.embd_off + width <= batch.embd.size(), "teacher row is retained");
-        const auto * row = batch.embd.data() + token.embd_off;
+        const bool has_row = use_state ? token.has_state : token.has_embd;
+        const size_t off   = use_state ? token.state_off : token.embd_off;
+        require(has_row && off + width <= vec.size(), "teacher row is retained");
+        const auto * row = vec.data() + off;
         for (size_t j = 0; j < width; ++j) {
             require(row[j] == float((int) ((j + token.pos[0]) % 19) - 9) / 19.0f,
                     "serialized teacher row matches its logical position");
@@ -112,15 +117,22 @@ static llama_batch_ext * checked_embedding_batch(common_batch & input, const std
     const size_t rows = input.size();
     require(width > 0 && expected.size() >= rows*width, "embedding oracle has every intended logical row");
     auto * result = input.get();
-    require(result && result->tokens.size() == rows && result->n_embd == width && result->embd.size() == rows*width,
+    require(result && result->tokens.size() == rows, "rendered embedding batch owns all token rows");
+    const bool use_state = rows > 0 && result->tokens[0].has_state;
+    const size_t batch_width = use_state ? result->n_embd_state : result->n_embd;
+    const auto & vec = use_state ? result->state : result->embd;
+    require(batch_width == width && vec.size() == rows*width,
             "rendered embedding batch owns the complete row matrix");
     for (size_t row = 0; row < rows; ++row) {
         const auto & want = input.tokens[row];
         const auto & actual = result->tokens[row];
-        require(actual.has_embd && actual.embd_off == row*width && actual.embd_off + width <= result->embd.size(),
+        const bool has_row    = use_state ? actual.has_state : actual.has_embd;
+        const size_t off      = use_state ? actual.state_off : actual.embd_off;
+        const float * src_ptr = use_state ? want.state.data : want.embd.data;
+        require(has_row && off == row*width && off + width <= vec.size(),
                 "rendered embedding row has its own bounded offset");
-        const float * data = result->embd.data() + actual.embd_off;
-        require(data != want.embd.data && std::memcmp(data, expected.data() + row*width, width*sizeof(float)) == 0,
+        const float * data = vec.data() + off;
+        require(data != src_ptr && std::memcmp(data, expected.data() + row*width, width*sizeof(float)) == 0,
                 "actual owning batch preserves every intended embedding bit after get");
         std::vector<llama_seq_id> seq_ids(actual.seq_ids.begin(), actual.seq_ids.end());
         std::sort(seq_ids.begin(), seq_ids.end());
@@ -646,7 +658,7 @@ static void run_device_feedback(bool cuda) {
         // common-driver checks below retain real backend top-k sampling.
         require(llama_set_sampler(reference.dft, 0, nullptr) && llama_set_sampler(feedback.dft, 0, nullptr),
                 "detach backend samplers for full-vocabulary feedback comparison");
-        const size_t width = llama_model_n_embd_out(model.get());
+        const size_t width = llama_model_n_embd_nextn(model.get());
         std::vector<float> hidden(width), poison(width, 1000.0f), saved_hidden;
         for (size_t j = 0; j < width; ++j) {
             hidden[j] = float((int) (j % 17) - 8) / 17.0f;
@@ -732,7 +744,7 @@ static void run_mtp_pipe() {
         require(llama_mtp_pipe_init(pipe.dft), "Qwen4exp CUDA helper supports the pipeline");
         require(llama_set_sampler(reference.dft, 0, nullptr) && llama_set_sampler(pipe.dft, 0, nullptr),
                 "detach backend samplers for full-vocabulary pipe comparison");
-        const size_t width = llama_model_n_embd_out(model.get());
+        const size_t width = llama_model_n_embd_nextn(model.get());
         std::vector<float> hidden(width), poison(width, 1000.0f);
         for (size_t j = 0; j < width; ++j) {
             hidden[j] = float((int) (j % 13) - 6) / 13.0f;
@@ -1114,7 +1126,7 @@ static void run_qwen4exp_pool(bool cuda = false, bool store_only = false) {
         require(mem->get_mem_idx()->get_n_stream() == 1, "pool helper shares a unified indexer stream");
         return mem;
     };
-    const size_t width = llama_model_n_embd_out(model.get());
+    const size_t width = llama_model_n_embd_nextn(model.get());
     size_t store_decodes = 0;
     uint64_t digest = UINT64_C(14695981039346656037);
     auto observe = [&](const void * data, size_t size) {
@@ -1139,7 +1151,7 @@ static void run_qwen4exp_pool(bool cuda = false, bool store_only = false) {
                 hidden_row[j] = float((int) ((j + pos) % 19) - 9) / 19.0f;
             }
             const int row = batch.add(token_at(pos), pos, seq, output);
-            require(batch.set_embd(row, { hidden_row, 1, width }), "attach deterministic pool helper input");
+            require(batch.set_embd_state(row, { hidden_row, 1, width }), "attach deterministic pool helper input");
         }
         std::vector<uint8_t> merged_input, scalar_input;
         auto * rendered = checked_embedding_batch(batch, hidden, width, &merged_input);
@@ -1150,7 +1162,7 @@ static void run_qwen4exp_pool(bool cuda = false, bool store_only = false) {
             const std::vector<float> row_hidden(first, first + width);
             common_batch scalar(ctx);
             const int row = scalar.add(token_at(pos), pos, seq, output);
-            require(scalar.set_embd(row, { row_hidden.data(), 1, width }), "attach scalar pool input oracle");
+            require(scalar.set_embd_state(row, { row_hidden.data(), 1, width }), "attach scalar pool input oracle");
             checked_embedding_batch(scalar, row_hidden, width, &scalar_input);
         }
         require(scalar_input == merged_input, "scalar and merged pool batches serialize identical logical inputs");
@@ -1499,7 +1511,7 @@ static void run_qwen4exp_chain(bool cuda, bool compact = false) {
     const int depth = 3, top_k = 10;
     const float top_p = 0.95f;
     const float uniforms[depth] = { 0.173f, 0.619f, 0.937f };
-    const size_t width = llama_model_n_embd_out(model.get());
+    const size_t width = llama_model_n_embd_nextn(model.get());
     for (int catchup : { 0, 2 }) {
         common_set_env("LLAMA_MTP_QWEN4EXP_CHAIN", "0");
         contexts reference(model.get(), config, 16, COMMON_SPECULATIVE_TYPE_DRAFT_MTP, 16, 1, 512);
@@ -1545,7 +1557,7 @@ static void run_qwen4exp_chain(bool cuda, bool compact = false) {
                 common_batch front(reference.dft);
                 for (int j = 0; j < catchup; ++j) {
                     const int row = front.add(token_at(7 + j), 7 + j, 0, false);
-                    require(front.set_embd(row, { seed.data() + j * width, 1, width }), "attach catch-up residual");
+                    require(front.set_embd_state(row, { seed.data() + j * width, 1, width }), "attach catch-up residual");
                 }
                 require(llama_process(reference.dft, LLAMA_PROCESS_TYPE_DECODE,
                             checked_embedding_batch(front, seed, width, &scalar_input)) == 0, "sequential KV-only catch-up");
@@ -1556,7 +1568,7 @@ static void run_qwen4exp_chain(bool cuda, bool compact = false) {
             for (int j = 0; j < depth; ++j) {
                 common_batch step(reference.dft);
                 const int row = step.add(token, 7 + catchup + j, 0, true);
-                require(step.set_embd(row, { hidden.data(), 1, width }), "attach sequential helper residual");
+                require(step.set_embd_state(row, { hidden.data(), 1, width }), "attach sequential helper residual");
                 require(llama_process(reference.dft, LLAMA_PROCESS_TYPE_DECODE,
                             checked_embedding_batch(step, hidden, width, j == 0 ? &scalar_input : nullptr)) == 0,
                         "sequential reference step");
@@ -1586,7 +1598,7 @@ static void run_qwen4exp_chain(bool cuda, bool compact = false) {
                 const int row = batch.add(j <= catchup ? token_at(7 + j) : 0, 7 + j, 0, j >= catchup);
                 const float * h = j <= catchup ? seed.data() + j * width : poison.data();
                 std::copy(h, h + width, chain_input.begin() + size_t(j)*width);
-                require(batch.set_embd(row, { chain_input.data() + size_t(j)*width, 1, width }), "attach chain seed or poisoned placeholder");
+                require(batch.set_embd_state(row, { chain_input.data() + size_t(j)*width, 1, width }), "attach chain seed or poisoned placeholder");
             }
             llama_set_mtp_chain_sampling(chained.dft, top_k, 1.0f, top_p, 0.0f, uniforms, depth);
             llama_set_mtp_chain(chained.dft, true);
@@ -1790,10 +1802,10 @@ static void prime_full_head_eval_counter(contexts & ctx) {
     auto * memory = llama_get_memory(ctx.dft);
     const llama_pos original_max = llama_memory_seq_pos_max(memory, 0);
     const llama_pos pos = original_max + 1;
-    std::vector<float> zero(llama_model_n_embd_out(llama_get_model(ctx.dft)), 0.0f);
+    std::vector<float> zero(llama_model_n_embd_nextn(llama_get_model(ctx.dft)), 0.0f);
     common_batch batch(ctx.dft);
     const int row = batch.add(token_at(pos), pos, 0, true);
-    require(batch.set_embd(row, { zero.data(), 1, zero.size() }), "attach counter-prime residual");
+    require(batch.set_embd_state(row, { zero.data(), 1, zero.size() }), "attach counter-prime residual");
     require(llama_process(ctx.dft, LLAMA_PROCESS_TYPE_DECODE,
                 checked_embedding_batch(batch, zero, zero.size())) == 0, "prime scalar eval counter");
     llama_synchronize(ctx.dft);
@@ -2369,7 +2381,7 @@ static void run_qwen4exp_defer_math(bool cuda = false, const char * model_path =
     const int vocab_size = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
     printf("BOOKKEEP_DEFER_MATH_MODEL projection=%s head=%s embedding_width=%d model=%s\n",
             ggml_type_name(model->layers[model->hparams.n_layer()].nextn.eh_proj->type),
-            ggml_type_name(model->output->type), llama_model_n_embd_out(model.get()),
+            ggml_type_name(model->output->type), llama_model_n_embd_nextn(model.get()),
             model_path ? model_path : "generated_f32");
     const char * f16_kv_env = std::getenv("LLAMA_BOOKKEEP_DEFER_F16_KV");
     const bool f16_kv = !model_path || (f16_kv_env && std::strcmp(f16_kv_env, "1") == 0);
@@ -2392,7 +2404,7 @@ static void run_qwen4exp_defer_math(bool cuda = false, const char * model_path =
     auto reference = make_context();
     auto merged = make_context();
     uint64_t teacher_digest[2] = { UINT64_C(14695981039346656037), UINT64_C(14695981039346656037) };
-    const size_t width = llama_model_n_embd_out(model.get());
+    const size_t width = llama_model_n_embd_nextn(model.get());
     auto decode = [&](llama_context * ctx, llama_pos from, int count, bool output) {
         common_batch batch(ctx);
         // common_batch borrows each embedding until get()/decode. Retain a
@@ -2405,7 +2417,7 @@ static void run_qwen4exp_defer_math(bool cuda = false, const char * model_path =
                 row_hidden[j] = float((int) ((j + pos) % 19) - 9) / 19.0f;
             }
             const int row = batch.add(token_at(pos), pos, 0, output && i == count - 1);
-            require(batch.set_embd(row, { row_hidden, 1, width }), "attach defer arithmetic teacher row");
+            require(batch.set_embd_state(row, { row_hidden, 1, width }), "attach defer arithmetic teacher row");
         }
         auto * rendered = batch.get();
         const int index = ctx == reference.get() ? 0 : 1;

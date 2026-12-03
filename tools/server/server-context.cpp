@@ -7968,7 +7968,7 @@ private:
                     std::vector<uint8_t> spec_state;
                     std::vector<uint8_t> spec_current;
                     std::array<uint8_t, SHA256_DIGEST_SIZE> digest, draft_digest = {};
-                    const uint64_t n_embd = std::max(llama_model_n_embd_out(llama_get_model(ctx_tgt)), ctx_dft ? llama_model_n_embd_out(llama_get_model(ctx_dft)) : 0);
+                    const uint64_t n_embd = std::max(llama_model_n_embd_nextn(llama_get_model(ctx_tgt)), ctx_dft ? llama_model_n_embd_nextn(llama_get_model(ctx_dft)) : 0);
                     const uint64_t n_batch = std::max(llama_n_batch(ctx_tgt), ctx_dft ? llama_n_batch(ctx_dft) : 0);
                     const std::array<uint64_t, 3> limits = {
                         checkpoint_state_limit(ctx_tgt), checkpoint_state_limit(ctx_dft),

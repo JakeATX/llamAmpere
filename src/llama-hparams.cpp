@@ -139,6 +139,10 @@ uint32_t llama_hparams::n_embd_out() const {
     return n_embd_out_impl > 0 ? n_embd_out_impl : n_embd;
 }
 
+uint32_t llama_hparams::n_embd_nextn() const {
+    return n_embd_nextn_impl > 0 ? n_embd_nextn_impl : n_embd_out();
+}
+
 // The fused kernels use matching widths. Compact projections are padded after normalization.
 static uint32_t mix_attn_cache_dim(uint32_t dk, uint32_t dv) {
     const uint32_t d = std::max(dk, dv);

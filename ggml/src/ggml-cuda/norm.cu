@@ -588,7 +588,7 @@ static void group_norm_f32_cuda(
 // epilogues are the same expressions; MUL_GATE multiplies the MUL result by the sigmoid of op_sigmoid / the chain.
 // GGML_CUDA_NO_NORM_ROWS=1 restores the 256-thread kernel; GGML_CUDA_NORM_ROWS_CHECK=1 runs both and traps on any bit
 // difference.
-enum rms_rows_mode { RMS_ROWS_PLAIN = 0, RMS_ROWS_SCALE = 1, RMS_ROWS_MUL = 2, RMS_ROWS_MUL_GATE = 3 };
+enum rms_rows_mode { RMS_ROWS_PLAIN = 0, RMS_ROWS_SCALE = 1, RMS_ROWS_MUL = 2, RMS_ROWS_MUL_GATE = 3, RMS_ROWS_MUL_GATE_SILU = 4 };
 #define RMS_ROWS_PER_BLOCK 8
 #define RMS_ROWS_MAX_COLS  256
 
@@ -613,7 +613,7 @@ static __global__ void __launch_bounds__(WARP_SIZE*RMS_ROWS_PER_BLOCK) rms_norm_
     const int64_t sample  = cs.x;
     x   += sample*stride_sample + channel*stride_channel + row*stride_row;
     dst += (int64_t) r*ncols;
-    if constexpr (mode == RMS_ROWS_MUL_GATE) {
+    if constexpr (mode == RMS_ROWS_MUL_GATE || mode == RMS_ROWS_MUL_GATE_SILU) {
         gate += sample*gate_stride_sample + channel*gate_stride_channel + row*gate_stride_row;
     }
 
@@ -654,6 +654,10 @@ static __global__ void __launch_bounds__(WARP_SIZE*RMS_ROWS_PER_BLOCK) rms_norm_
                 const float g = gate[col];
                 const float n = scale * xv[w] * mul[col];
                 dst[col] = n * (1.0f / (1.0f + expf(-g)));
+            } else if constexpr (mode == RMS_ROWS_MUL_GATE_SILU) {
+                const float g = gate[col];
+                const float n = scale * xv[w] * mul[col];
+                dst[col] = n * (g / (1.0f + expf(-g)));
             } else if constexpr (mode == RMS_ROWS_MUL) {
                 dst[col] = scale * xv[w] * mul[col];
             } else if constexpr (mode == RMS_ROWS_SCALE) {
@@ -1349,7 +1353,7 @@ bool ggml_cuda_rms_norm_mul_gate_supported(const ggml_tensor * norm) {
 }
 
 void ggml_cuda_op_rms_norm_mul_gate(ggml_backend_cuda_context & ctx, const ggml_tensor * norm, const ggml_tensor * weight,
-                                    const ggml_tensor * gate, float * dst) {
+                                    const ggml_tensor * gate, float * dst, bool silu) {
     const ggml_tensor * x = norm->src[0];
     GGML_ASSERT(x->type == GGML_TYPE_F32 && weight->type == GGML_TYPE_F32 && gate->type == GGML_TYPE_F32);
     GGML_ASSERT(x->nb[0] == sizeof(float) && gate->nb[0] == sizeof(float) && ggml_is_contiguous(weight));
@@ -1359,7 +1363,13 @@ void ggml_cuda_op_rms_norm_mul_gate(ggml_backend_cuda_context & ctx, const ggml_
     memcpy(&eps, norm->op_params, sizeof(float));
     GGML_ASSERT(eps >= 0.0f);
     const size_t ts = sizeof(float);
-    rms_norm_rows_f32_cuda<RMS_ROWS_MUL_GATE>((const float *) x->data, dst, (int) x->ne[0], (int) x->ne[1],
-        (int) x->ne[2], (int) x->ne[3], x->nb[1]/ts, x->nb[2]/ts, x->nb[3]/ts, eps, ctx.stream(), 1.0f,
-        (const float *) weight->data, (const float *) gate->data, gate->nb[1]/ts, gate->nb[2]/ts, gate->nb[3]/ts);
+    if (silu) {
+        rms_norm_rows_f32_cuda<RMS_ROWS_MUL_GATE_SILU>((const float *) x->data, dst, (int) x->ne[0], (int) x->ne[1],
+            (int) x->ne[2], (int) x->ne[3], x->nb[1]/ts, x->nb[2]/ts, x->nb[3]/ts, eps, ctx.stream(), 1.0f,
+            (const float *) weight->data, (const float *) gate->data, gate->nb[1]/ts, gate->nb[2]/ts, gate->nb[3]/ts);
+    } else {
+        rms_norm_rows_f32_cuda<RMS_ROWS_MUL_GATE>((const float *) x->data, dst, (int) x->ne[0], (int) x->ne[1],
+            (int) x->ne[2], (int) x->ne[3], x->nb[1]/ts, x->nb[2]/ts, x->nb[3]/ts, eps, ctx.stream(), 1.0f,
+            (const float *) weight->data, (const float *) gate->data, gate->nb[1]/ts, gate->nb[2]/ts, gate->nb[3]/ts);
+    }
 }
