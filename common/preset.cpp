@@ -185,7 +185,7 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
                 // (-np > 1, LSA resident/host bodies, multi-GPU: off by construction). Same tokens (greedy identity 8/10/12ink at
                 // 100K, 10ink at 200K). S34d, chat, temp 1, 5,120 tok: 10ink HOME 3090 Ti 350 W 100K +16.2% / 205K +4.5% (3 seeds,
                 // real peak 10,016 <= 10,240 MiB; Vast 3090 +17.0%); 10ink 6-seed ABBA +15.0% / +17.1%; 8ink 6-seed ABBA +14.2%
-                // (real 7,982 <= 8,192); 12ink vs v0.7.5.1 +23.5%. Kill switch: LLAMA_ELASTIC_KV=0.
+                // (real 7,982 <= 8,192); 12ink 6-seed ABBA +15.8% (real 11,046 <= 11,264). Kill switch: LLAMA_ELASTIC_KV=0.
                 {"LLAMA_ELASTIC_KV", "1"}
             }
         };
@@ -440,7 +440,8 @@ std::string common_card_preset_apply_env(const common_params & params) {
         applied += std::string(" LLAMA_SMALLFIT=") + smallfit + " LLAMA_SMALLFIT_MARGIN_MIB=" + (margin ? margin : "?");
         // fork (SMALLFIT 45v-2): LLAMA_SMALLFIT_KVLEND=1 (default off) also lends the VRAM nothing reads at decode to the
         // cache: the SJ-KVaRN record pages past the live context (LLAMA_ELASTIC_KV=1) and the window cache's prompt cells
-        // (LLAMA_INK_SWA_GROW=1); an explicit value of either wins
+        // (LLAMA_INK_SWA_GROW=1); an explicit value of either wins. ELASTICON: the preset env above already sets
+        // LLAMA_ELASTIC_KV=1 on 8/10/12ink, so KVLEND only adds LLAMA_INK_SWA_GROW there (the applied line lists ELASTIC_KV twice)
         const char * kvlend = std::getenv("LLAMA_SMALLFIT_KVLEND");
         if (kvlend && kvlend[0] && std::string(kvlend) != "0") {
             for (const char * name : { "LLAMA_ELASTIC_KV", "LLAMA_INK_SWA_GROW" }) {
