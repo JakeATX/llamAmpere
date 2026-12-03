@@ -95,6 +95,11 @@ memory and sampling; any flag you add wins. Do not add `-b` or `-ub`.
 - **Small-card extras:** Qwen3.8 27B on 8, 10, 12 and 16 GB needs `lsa-qwen38-27b-d2048.gguf` beside the model (in the 12 GB
   and 8 GB repos), and 8 GB also `mtp-dm.gguf` (in the 8 GB repo). Inkling on small cards needs free RAM of at least the file size.
 - **No display on the card?** Add `headless` (`--preset 12dense headless`, `--preset 8ink-headless`) for more room.
+- **Several requests at once (agents, several users):** a preset serves one request at a time by default; the next
+  request waits for the current one to finish. On a 24 GB card add `-np 2` to `-np 4` for that many at once:
+  `--preset 24dense -np 4`, or `--preset 24ink-mu4` for Inkling (4 users, separate memory per user, drafter off; from
+  v0.8.0.4 `--preset 24ink -np 4` picks it for you). The context is shared, so each user gets less of it, and each
+  user runs slower than one user alone. The 8, 10, 12 and 16 GB presets serve one request at a time for now.
 - **More:** every preset's defaults, several users on one card, building from source and Docker are in
   [docs/SETUP.md](docs/SETUP.md). A coding agent can do the setup for you: [docs/AI_SETUP.md](docs/AI_SETUP.md).
 
