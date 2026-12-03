@@ -847,6 +847,29 @@ extern "C" {
     GGML_API void ggml_set_input(struct ggml_tensor * tensor);
     GGML_API void ggml_set_output(struct ggml_tensor * tensor);
     GGML_API void ggml_set_param(struct ggml_tensor * tensor);
+
+    // [Q8TC-PT] weight role tag (bits 24..28 of tensor->flags; bits 29..30 are the CUDA Q8P flags). Set by the model
+    // loader from the tensor kind of the graph (attention QKV / attention output / FFN), plus a bit for drafter-model
+    // weights. Kernels may read it to pick a variant per role; 0 = untagged. Never changes the math by itself.
+    enum ggml_weight_role {
+        GGML_WEIGHT_ROLE_NONE     = 0,
+        GGML_WEIGHT_ROLE_ATTN_QKV = 1, // q, k, v, qkv, gate, rel, sink and conv projections of attention
+        GGML_WEIGHT_ROLE_ATTN_OUT = 2, // attention output projection
+        GGML_WEIGHT_ROLE_FFN      = 3, // dense FFN and shared-expert gate / up / down
+    };
+#define GGML_WEIGHT_ROLE_SHIFT 24
+#define GGML_WEIGHT_ROLE_MASK  (0xF << GGML_WEIGHT_ROLE_SHIFT)
+#define GGML_WEIGHT_ROLE_DRAFT (1 << 28)   // the weight belongs to a drafter model (e.g. DSpark)
+    static inline void ggml_set_weight_role(struct ggml_tensor * t, enum ggml_weight_role role, bool draft) {
+        t->flags = (t->flags & ~(GGML_WEIGHT_ROLE_MASK | GGML_WEIGHT_ROLE_DRAFT)) |
+                   (((int32_t) role << GGML_WEIGHT_ROLE_SHIFT) & GGML_WEIGHT_ROLE_MASK) | (draft ? GGML_WEIGHT_ROLE_DRAFT : 0);
+    }
+    static inline enum ggml_weight_role ggml_get_weight_role(const struct ggml_tensor * t) {
+        return (enum ggml_weight_role) ((t->flags & GGML_WEIGHT_ROLE_MASK) >> GGML_WEIGHT_ROLE_SHIFT);
+    }
+    static inline bool ggml_weight_role_is_draft(const struct ggml_tensor * t) {
+        return (t->flags & GGML_WEIGHT_ROLE_DRAFT) != 0;
+    }
     GGML_API void ggml_set_loss(struct ggml_tensor * tensor);
 
     //
