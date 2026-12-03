@@ -2,6 +2,13 @@
 
 The "What's new" sections of earlier releases, moved here from the README as they were written. The newest release is in the [README](../README.md); full notes for each version are on the [releases page](https://github.com/JakeATX/llamAmpere/releases).
 
+## What's new in v0.8.0.1
+
+- Looped Qwen3.8 27B files work with LSA on small cards: `LLAMA_LOOP_LSA=1` keeps 204,800 context on `8dense` and
+  262,144 on `10dense` and `12dense` with 2 or 3 loop passes (without it, 3 passes do not fit). Decode cost per pass
+  count at a ~100K-token prompt: 2 passes about 0.77x of 1 pass, 3 passes about 0.58x (RTX 3090, 300 W, memory capped
+  to the card). Opt-in; default behavior unchanged. Loop design by Jason Titus.
+
 ## What's new in v0.8
 
 Small-card rows: 100K-token prompts (agentic, coding and document Q&A chats), chat template, temperature 1, replies of 5,120

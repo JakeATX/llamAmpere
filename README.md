@@ -99,6 +99,14 @@ Every release has a Windows zip (`llama-server.exe` with the CUDA 12.4 runtime i
 newer). Flags, presets and model files are the same as on Linux; run `llama-server.exe` in place of `./llama-server`:
 `llama-server.exe --preset 24ink -m C:\models\Inkling-2-Mini-ATX-NVFP4Q8-5.4bpw.gguf -md C:\models\Inkling-2-Mini-ATX-Drafter-Q8_0.gguf`
 
+## What's new in v0.8.0.1
+
+- **Looped Qwen3.8 27B on small cards keeps full context:** set `LLAMA_LOOP_LSA=1` with a looped file on `8dense`,
+  `10dense` or `12dense` and the extra loop passes use LSA like the core layers: 204,800 context on 8 GB, 262,144 on
+  10 and 12 GB. Without it, 3 passes do not fit those contexts. Opt-in; default behavior unchanged (same tokens as v0.8).
+  New file: [12 GB looped 27B](https://huggingface.co/jakeatx/qwen3.8-27b-Swift1.5-Uncensored-ATX-12GB-3.0bpw-Looped-GGUF)
+  (3 passes by default; `LLAMA_LOOP_PASSES=1` gives the same output as the stock 12 GB file).
+
 ## What's new in v0.8
 
 - **Small Inkling cards faster.** Experts sit in page-locked RAM (Linux, when RAM allows): decode +25% on 8 GB, +18% on
