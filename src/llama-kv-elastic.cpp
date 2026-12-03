@@ -250,6 +250,9 @@ bool llama_context::elastic_kv_evict(size_t want_free) {
     const size_t size0 = moe_cache->size();
     const size_t slack = size_t(32) << 20; // page rounding of the pools
     const size_t free1 = elastic_gpu_free(backend_ptrs, backend_tsplit_sampler); // after the pool trim
+    if (free1 >= want_free) {
+        return true; // the pool trim was enough: the cache stays
+    }
     // + the KV margin (LLAMA_ELASTIC_KV_MARGIN_MIB, default 128): the map and the CUDA pool regrowth after the trim need room
     // past the bare shortfall, or a hog that keeps growing ends in a pool OOM abort instead of a smaller cache
     static const size_t evict_margin = [] {
