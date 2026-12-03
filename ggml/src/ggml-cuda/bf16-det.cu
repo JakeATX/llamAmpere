@@ -8,10 +8,11 @@
 // qwen35 hybrid models (node "alpha" of layer 0), and the int8 activation quantizers of the following matmuls turn them
 // into whole quantization steps.
 //
-// This kernel computes every output y[t][m] = sum_k W[m][k] * x[t][k] with F32 activations and one F32 accumulator that
-// runs over k = 0 .. K-1 in order, so the value of a token row depends only on that row and W: the same bits at any batch
-// size and any position inside the batch. Opt-in: GGML_CUDA_BF16_DET=1 (default off). GGML_CUDA_BF16_DET_MIN_N (default 9)
-// is the smallest token count it takes; decode keeps its own routes.
+// This kernel computes every output y[t][m] = sum_k W[m][k] * x[t][k] with F32 activations. K is cut into S fixed segments
+// (S = 8, 4 or 1, chosen from K alone); each segment is one F32 accumulator over its k in order, and the S partial sums are
+// added in segment order. Nothing depends on N or on a row's position in the batch, so a token row gets the same bits at any
+// batch size. Opt-in: GGML_CUDA_BF16_DET=1 (default off). GGML_CUDA_BF16_DET_MIN_N (default 9) is the smallest token count it
+// takes; decode keeps its own routes. Planar Q8_0 (Q8P) weights and the opt-in WSTABLE grouped Q8_0 route keep their paths.
 
 #include "bf16-det.cuh"
 
