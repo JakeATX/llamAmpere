@@ -1,6 +1,7 @@
 #include "../src/unicode.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <utility>
 #include <vector>
@@ -80,6 +81,55 @@ int main() {
         }
         fprintf(stderr, "\n");
         success = false;
+    }
+
+    // GPT4O pre-tokenizer: hand-written splitter, must equal the std::regex path (same regex wrapped in (?:...)
+    // is not recognised by the dispatcher, so it takes the std::regex path); keep in sync with llama-vocab.cpp
+    {
+        const std::string gpt4o = "[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))*((?=[\\p{L}\\p{M}])([^A-Z]))+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))+((?=[\\p{L}\\p{M}])([^A-Z]))*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+        const struct {
+            std::string text;
+            std::vector<std::string> expected;
+        } gpt4o_tests[] = {
+            { "Hello world!",      { "Hello", " world", "!" } },
+            { "getUserByID",       { "get", "User", "By", "ID" } },
+            { "HTTPServer don'T",  { "HTTPServer", " don'T" } },
+            { "12345 x\n\n  y",    { "123", "45", " x", "\n\n", " ", " y" } },
+            { "a//\n/b",           { "a", "//\n/", "b" } },
+            { std::string(1 << 15, 'x'), { std::string(1 << 15, 'x') } }, // long run: overflows the std::regex path's stack
+        };
+        const char * generic = getenv("LLAMA_TOKENIZER_GENERIC_REGEX");
+        for (const auto & test : gpt4o_tests) {
+            if (generic != nullptr && atoi(generic) != 0 && test.text.size() > 4096) {
+                continue; // the kill switch selects std::regex, which recurses once per character
+            }
+            const auto actual = unicode_regex_split(test.text, { gpt4o }, false);
+            if (actual != test.expected) {
+                fprintf(stderr, "unexpected gpt4o split:");
+                for (const auto & piece : actual) {
+                    fprintf(stderr, " [%s]", piece.c_str());
+                }
+                fprintf(stderr, "\n");
+                success = false;
+            }
+        }
+        // edge classes: marks, Nl/Mn with case bits, unassigned, non-ASCII whitespace, contractions, CJK, emoji
+        const std::string edge[] = {
+            "\xe2\x85\xab" "abc \xe2\x85\xa0'S", "a\xcd\x85" "b \xcd\x85x", "\xcd\xb8" "x \xee\x80\x80" "y",
+            "\xe0\xa4\xa8\xe0\xa4\xae\xe0\xa4\xb8\xe0\xa5\x8d\xe0\xa4\xa4\xe0\xa5\x87 \xcc\x81" "A\xcc\x81" "b",
+            "x\xc2\xa0\xc2\xa0y\xe3\x80\x80\n\r\x0b z", "\xc7\x85" "emal'LL O'Neil'RE", "\xe4\xbd\xa0\xe5\xa5\xbd 12\xd9\xa3\xd9\xa4",
+            "\xf0\x9f\x98\x80\xe2\x80\x8d\xf0\x9f\x91\x8d" "!? /\n", "\x1c\x1d x \x7f\x01" "y", "  \t\n  a  ",
+        };
+        for (const auto & text : edge) {
+            if (unicode_regex_split(text, { gpt4o }, false) != unicode_regex_split(text, { "(?:" + gpt4o + ")" }, false)) {
+                fprintf(stderr, "gpt4o splitter differs from std::regex for:");
+                for (const unsigned char byte : text) {
+                    fprintf(stderr, " %02x", byte);
+                }
+                fprintf(stderr, "\n");
+                success = false;
+            }
+        }
     }
 
     return success ? 0 : 1;
