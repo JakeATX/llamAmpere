@@ -36,6 +36,11 @@ public:
     // every expert tensor of layer il is on the peer
     bool has_layer(int il) const;
 
+    // the ids of the cache misses the peer computes, from the cache's CPU map lookup cpu_ids (I32, expert or -1): -1
+    // becomes the zero plane after the experts of each peer copy (the CUDA expert kernels do not all skip -1 rows; the
+    // CPU backend zeroes them). A CPU op, the input of the peer chain.
+    ggml_tensor * miss_ids(ggml_context * ctx, ggml_tensor * cpu_ids) const;
+
     // the first layer on the peer (for one-time logs)
     int first_layer() const { return il_first; }
 
@@ -58,6 +63,7 @@ private:
     ggml_backend_buffer_t buf = nullptr;
     int64_t n_tokens_max = INT64_MAX;
     int il_first = -1;
+    int32_t zero_plane = -1; // index of the zero plane of every peer copy (= n_expert)
 
     void     (*copy_enable)(bool)  = nullptr;
     uint64_t (*copy_failures)()    = nullptr;

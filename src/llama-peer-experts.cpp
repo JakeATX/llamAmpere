@@ -11,6 +11,8 @@
 //           cached experts so the main card computes its hits while the peer computes the misses, or
 //       (b) all routed experts when the layer is not read through the cache (no cache, or ubatches past its cap);
 //     and the main card adds the peer rows (each part reads the other's experts as zero, as with the CPU share).
+//     The misses (a) are read through the CPU map of the cache (expert or -1): each peer copy has one zero plane after
+//     its experts, and miss_ids() maps -1 there, so the routes the peer does not own give zero rows on every kernel.
 //   - the CUDA copy hook: the cross-card copies of the expert input, ids and rows go through the mailbox (no host
 //     wait on either card). check() turns the hook off after a failed (timed out) wait.
 // Flags: GGML_PEER_EXPERTS=1 (on, 2+ GPUs) / 2 (test mode: one GPU is enough, for one-card identity checks),
@@ -156,7 +158,7 @@ std::unique_ptr<llama_peer_experts> llama_peer_experts::create(const llama_model
         size_t add = 0;
         for (ggml_tensor * t : exps[il]) {
             if (std::find(picked.begin(), picked.end(), t) == picked.end()) {
-                add += GGML_PAD(ggml_row_size(t->type, t->ne[0]) * t->ne[1] * t->ne[2], 256);
+                add += GGML_PAD(ggml_row_size(t->type, t->ne[0]) * t->ne[1] * (t->ne[2] + 1), 256); // + the zero plane
             }
         }
         if (total + add > cap) {
@@ -180,11 +182,21 @@ std::unique_ptr<llama_peer_experts> llama_peer_experts::create(const llama_model
         return nullptr;
     }
 
+    // every expert tensor of a layer has the same expert count: the zero plane index is shared
+    res->zero_plane = (int32_t) picked[0]->ne[2];
+    for (const ggml_tensor * w : picked) {
+        if (w->ne[2] != res->zero_plane) {
+            LLAMA_LOG_WARN("%s: GGML_PEER_EXPERTS ignored: expert tensors with %lld and %d experts\n", __func__,
+                    (long long) w->ne[2], res->zero_plane);
+            return nullptr;
+        }
+    }
+
     ggml_init_params ip = { (picked.size() + 1) * ggml_tensor_overhead(), nullptr, true };
     res->ctx = ggml_init(ip);
     for (size_t i = 0; i < picked.size(); ++i) {
         const ggml_tensor * w = picked[i];
-        ggml_tensor * t = ggml_new_tensor_3d(res->ctx, w->type, w->ne[0], w->ne[1], w->ne[2]);
+        ggml_tensor * t = ggml_new_tensor_3d(res->ctx, w->type, w->ne[0], w->ne[1], w->ne[2] + 1); // + the zero plane
         ggml_format_name(t, "peerx.%zu", i); // not "*_exps.weight": the scheduler's expert-weight copy paths stay away
         res->copies[w] = t;
     }
@@ -204,6 +216,8 @@ std::unique_ptr<llama_peer_experts> llama_peer_experts::create(const llama_model
                 ggml_backend_tensor_set(t, (const char *) w->data + e * w->nb[2], e * plane, plane);
             }
         }
+        // the zero plane: all-zero blocks (scale 0) give exact zero rows for every quant type
+        ggml_backend_tensor_memset(t, 0, plane * w->ne[2], plane);
     }
 
     res->copy_enable   = copy_enable;
@@ -240,6 +254,27 @@ ggml_tensor * llama_peer_experts::get(const ggml_tensor * w) const {
 
 bool llama_peer_experts::has_layer(int il) const {
     return main_backend(il) != nullptr;
+}
+
+// CPU op: dst = a with -1 replaced by the zero plane index (userdata)
+static void peer_miss_ids_op(ggml_tensor * dst, const ggml_tensor * a, int ith, int nth, void * userdata) {
+    GGML_ASSERT(a->type == GGML_TYPE_I32 && dst->type == GGML_TYPE_I32 && ggml_is_contiguous(a) && ggml_is_contiguous(dst));
+    const int32_t zero = (int32_t) (intptr_t) userdata;
+    const int64_t n    = ggml_nelements(a);
+    const int64_t per  = (n + nth - 1) / nth;
+    const int64_t i0   = per * ith;
+    const int64_t i1   = std::min(n, i0 + per);
+    const int32_t * src = (const int32_t *) a->data;
+    int32_t       * out = (int32_t *) dst->data;
+    for (int64_t i = i0; i < i1; ++i) {
+        out[i] = src[i] < 0 ? zero : src[i];
+    }
+}
+
+ggml_tensor * llama_peer_experts::miss_ids(ggml_context * ctx, ggml_tensor * cpu_ids) const {
+    GGML_ASSERT(cpu_ids->type == GGML_TYPE_I32 && zero_plane > 0);
+    ggml_tensor * ids = ggml_is_contiguous(cpu_ids) ? cpu_ids : ggml_cont(ctx, cpu_ids);
+    return ggml_map_custom1(ctx, ids, peer_miss_ids_op, 1, (void *) (intptr_t) zero_plane);
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_peer_experts::memory_breakdown() const {
