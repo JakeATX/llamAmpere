@@ -212,12 +212,15 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
         ink12.env.push_back({"LLAMA_INK_B1", "1"});
         ink12.version = "2026-12-01.1"; // ARENAFLIP defaults (ink8 table); UBLOAN opt-in (LLAMA_UBLOAN=1)
         // fork (INKSTACK): Inkling 2 Mini on a 24 GB card, one slot, the whole model on the GPU, DSpark drafter on.
-        // -b 2048 -ub 1024 (ladder on): at -c 262144 the NQ file runs out of VRAM at ub 2048 (rc8b boot check, RELREADY),
+        // -b 2048 -ub 1024 (ladder on): at -c 262144 the NQ file runs out of VRAM at a fixed ub 2048 (rc8b boot check, RELREADY),
         // and --parallel 1 keeps the server from picking 4 slots + a unified KV (500 on the first 262K request).
+        // fork (INKUB): with one slot and no -ub/-b, 24ink takes the 24 GB auto ub ceiling instead (arch table: inkling2
+        // 2048, -b 2048); the boot reserve and fit stay at 512 rows and the ladder steps prompt rows down to 1024/512
+        // when 2048 does not fit (NQ at depth). LLAMA_INK_UBAUTO=0 = the fixed -ub 1024 -b 2048 above.
         // LLAMA_RTB_COPYCTL=1 (opt-in, not in the profile until its speed gate passes): copy-first (span cap 32) under
         // the cost-model controller. The server reads this key before the rest of the profile env (resolved at model load).
         common_card_preset ink24 {
-            "24ink", "2026-11-24.1", "best known/recheck before ship", "", {
+            "24ink", "2026-12-03.1", "best known/recheck before ship", "", {
                 {"--ctx-size", "262144"}, {"--parallel", "1"}, {"--batch-size", "2048"},
                 {"--ubatch-size", "1024"}, {"--gpu-layers", "99"}, {"--flash-attn", "on"},
                 {"--cache-type-k", "sjkvarn4"}, {"--cache-type-v", "sjkvarn4"},
@@ -256,7 +259,7 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
         // rows above the fit rows come from free memory or the unused KV tail and go back before writing. The table
         // values (24dense 1024 with several slots, 16/12/10/8dense 512) date from the fixed-ub fits. On 8ink/10ink the
         // SWA KV and attention scratch are sized by n_swa + n_ubatch, so there a higher ceiling takes VRAM from the
-        // expert cache (see the INKSTREAM note above); 24ink and 24ink-mu4 keep their measured values. An explicit
+        // expert cache (see the INKSTREAM note above); 24ink-mu4 keeps its measured values (one-slot 24ink takes the auto ceiling, arg.cpp INKUB). An explicit
         // -ub / -b still wins (arg.cpp), and one-slot 24dense keeps its own 2048 rule there.
         std::vector<std::string> ceiled; // presets whose values the ceiling changed (their version says so below)
         int ceil_rows = 0;

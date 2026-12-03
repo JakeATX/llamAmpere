@@ -1708,6 +1708,7 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
             params.n_ubatch = ceiling;
             params.n_batch = batch_24g > 0 ? std::max(ceiling, batch_24g) : std::max(params.n_batch, std::max(ceiling, 4096));
             if (!params.card_preset.empty()) {
+                // log only (the preset line above printed before this block; the final -ub/-b are in the line below)
                 for (const char * from : {" --ubatch-size 2048", " --ubatch-size 1024"}) {
                     const size_t pos = params.card_preset_flags.find(from);
                     if (pos != std::string::npos) {
