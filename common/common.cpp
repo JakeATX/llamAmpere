@@ -1691,7 +1691,9 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
         // Opt-in only: the Inkling default-ctx speed gate has not run (KLD A file 4/4 c2048: ub 1024 0.007698 vs 512
         // 0.007756, -0.7 SE). Without LLAMA_UB_KV_BOUND=1 the table rule above is unchanged.
         const char * ub_kv_bound = getenv("LLAMA_UB_KV_BOUND");
-        const bool ub_ctx_waived = ub_kv_bound && ub_kv_bound[0] == '1';
+        // fork (INKUB): the 24ink preset fixes its own context (262,144) and its fit sizes the 512-row boot reserve; the
+        // ladder borrows wider rows from free memory or the unused KV tail and steps down when they do not fit.
+        const bool ub_ctx_waived = (ub_kv_bound && ub_kv_bound[0] == '1') || params.card_preset == "24ink";
         if (ub_needs_ctx && !ub_ctx_waived && !(params.n_ctx > 0 && !params.card_preset_ctx_default)) {
             ceiling = params.n_ubatch;
         }

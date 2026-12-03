@@ -1380,6 +1380,8 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         }
     }
 
+    // fork (INKUB): 24ink one slot joins the auto ub ceiling (the preset -ub 1024 -b 2048 become the 24 GB rule:
+    // inkling2 ceiling 2048, ladder steps down when the rows do not fit). LLAMA_INK_UBAUTO=0 = fixed -ub 1024.
     // fork UBDEFAULT (Jake 11-22): with no -ub/-b (flag or env), common_init picks the ub ceiling from the card
     // (4096 on a 24 GB-class card); small-card presets keep their measured ceilings, and so does multi-user 24dense.
     {
@@ -1390,7 +1392,9 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         };
         params.n_ubatch_auto = !given("--ubatch-size") && !given("--batch-size") && !params.embedding &&
                 ctx_arg.ex != LLAMA_EXAMPLE_PERPLEXITY && ctx_arg.ex != LLAMA_EXAMPLE_IMATRIX &&
-                (params.card_preset.empty() || (params.card_preset == "24dense" && params.n_parallel == 1));
+                (params.card_preset.empty() || (params.card_preset == "24dense" && params.n_parallel == 1) ||
+                 (params.card_preset == "24ink" && params.n_parallel == 1 &&
+                 !(std::getenv("LLAMA_INK_UBAUTO") && std::getenv("LLAMA_INK_UBAUTO")[0] == '0')));
     }
 
     common_dflash_w78_default(params);
