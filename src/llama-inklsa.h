@@ -22,6 +22,7 @@
 #include "ggml-backend.h"
 
 #include <cstdint>
+#include <vector>
 
 struct llama_hparams;
 
@@ -96,11 +97,16 @@ struct llama_inklsa_idx {
 // index of one K cache tensor (allocated on buft at first use, valid at creation: the cache starts empty)
 bool llama_inklsa_idx_get(const ggml_tensor * kcache, int64_t d, int64_t n_blk_cap, ggml_backend_buffer_type_t buft,
         llama_inklsa_idx * out);
+// stream-isolated index (for multi-slot SJ-KVaRN caches with n_stream separate streams; strm < 0 checks all streams)
+bool llama_inklsa_idx_get_stream(const ggml_tensor * kcache, int64_t d, int64_t idx_cap_per_stream, int64_t n_stream,
+        int32_t strm, ggml_backend_buffer_type_t buft, llama_inklsa_idx * out);
 void llama_inklsa_idx_commit(const ggml_tensor * kcache, uint64_t epoch);
 // nullptr / n == 0: every index
 void llama_inklsa_invalidate(const ggml_tensor * const * kcaches, size_t n);
+void llama_inklsa_invalidate_stream(const ggml_tensor * const * kcaches, size_t n, int32_t strm);
 // cache cleared (empty): mark indices valid again so new blocks populate cleanly from pos 0
 void llama_inklsa_reset_valid(const ggml_tensor * const * kcaches, size_t n);
+void llama_inklsa_reset_valid_stream(const ggml_tensor * const * kcaches, size_t n, int32_t strm);
 // cache tensors destroyed
 void llama_inklsa_forget(const ggml_tensor * const * kcaches, size_t n);
 
@@ -131,7 +137,12 @@ struct llama_inklsa_inputs {
     int64_t       nk_far   = 0;       // SJ-LSA: picked far blocks per sparse graph (<= n_blk)
     int64_t       sinks    = 0;       // SJ-LSA: sink cells (multiple of B)
     int64_t       window   = 0;       // SJ-LSA: near window size (= extent)
-    int64_t       idx_cap  = 0;       // SJ-LSA: allocated rows of idx.t (dummy scratch row is idx_cap - 1)
+    int64_t       idx_cap        = 0; // SJ-LSA: allocated rows of idx.t per stream (dummy scratch row is idx_cap - 1)
+    int64_t       n_stream_cache = 1; // SJ-LSA: total streams in the base KV cache (idx.t has n_stream_cache * idx_cap rows)
+    std::vector<uint32_t> active_streams; // SJ-LSA: physical stream IDs in this ubatch (size ns >= 1)
+    std::vector<int64_t>  stream_n_kv;    // SJ-LSA: per-stream attended n_kv (size ns)
+    std::vector<int64_t>  stream_nk_far;  // SJ-LSA: per-stream picked far blocks (size ns)
+    std::vector<bool>     stream_sparse;  // SJ-LSA: per-stream sparse activation flag (size ns)
     ggml_tensor * fix_ids  = nullptr; // I32 [n_fix]           fixed cells (sinks + window), padding = cell 0
     ggml_tensor * fix_rel  = nullptr; // I32 [n_fix, T]        bias-table row of each fixed cell per query row
     ggml_tensor * fix_mask = nullptr; // F32 [n_fix, T]        0 visible, -inf padding / future / other sequence

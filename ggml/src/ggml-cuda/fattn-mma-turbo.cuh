@@ -133,7 +133,8 @@ void ggml_cuda_flash_attn_ext_mma_turbo_case(ggml_backend_cuda_context & ctx, gg
         }();
         const ggml_tensor * Q = dst->src[0];
         const ggml_tensor * K = dst->src[1];
-        if (early_v && ggml_cuda_info().devices[ctx.device].cc == 860 && Q->ne[1] >= 1 && Q->ne[1] <= 8 &&
+        const int cc = ggml_cuda_info().devices[ctx.device].cc;
+        if (early_v && (cc == 800 || cc == 860) && Q->ne[1] >= 1 && Q->ne[1] <= 8 &&
                 Q->ne[2] == 6*K->ne[2] && K->ne[1] % FATTN_KQ_STRIDE == 0) {
             ggml_cuda_flash_attn_ext_mma_turbo_case_impl<DKQ, DV, ncols1, ncols2, type_K, type_V, compact_q5g6, true>(ctx, dst);
             return;

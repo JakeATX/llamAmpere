@@ -325,7 +325,7 @@ bool ggml_cuda_flash_attn_ext_sj_kvarn_compact(ggml_backend_cuda_context & ctx, 
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     float max_bias;
     memcpy(&max_bias, (const float *) dst->op_params + 1, sizeof(max_bias));
-    if (cc != 860 || !ampere_mma_available(cc) || max_bias != 0.0f || dst->src[5] == nullptr || dst->src[6] == nullptr ||
+    if ((cc != 800 && cc != 860) || !ampere_mma_available(cc) || max_bias != 0.0f || dst->src[5] == nullptr || dst->src[6] == nullptr ||
             ggml_get_op_params_i32(dst, 5) != ((4 << 8) | 4) || ggml_get_op_params_i32(dst, 7) != GGML_TYPE_F32 ||
             ggml_cuda_fattn_sj_kvarn_rot(dst) || Q->type != GGML_TYPE_F32 || Q->ne[0] != 256 || Q->nb[0] != sizeof(float) ||
             Q->ne[1] < 1 || Q->ne[1] > 5 || Q->ne[2] != 24 || Q->ne[3] != 1 ||

@@ -2417,19 +2417,38 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
     if (inklsa_on) {
         // a rebuild graph is never reused; a graph built on a valid index only while every index keeps its expected validity
         res &= !inklsa_rebuild;
-        res &= params.ubatch.n_seqs_unq == 1 || !inklsa.sparse;
         if (inklsa.sj_mode) {
             const int64_t n_kv = attn_ctx->get_base()->get_n_kv();
             const bool split = self_sj_far_mask != nullptr;
+            const bool ragged = params.ubatch.is_ragged();
+            const int64_t ns_ub = std::max<int64_t>(1, (int64_t) params.ubatch.n_seqs_unq);
+            std::vector<uint32_t> cur_streams = attn_ctx->get_base()->get_active_streams();
+            if (cur_streams.empty()) {
+                cur_streams.assign(1, 0u);
+            }
             res &= inklsa.n_blk == n_kv / inklsa.B;
+            res &= inklsa_n_tokens == (int64_t) params.ubatch.n_tokens;
+            res &= inklsa_ragged == ragged;
+            res &= !ragged || (params.ubatch.data != nullptr && inklsa_rag_rows == params.ubatch.data->seq_rows);
+            res &= (int64_t) cur_streams.size() == ns_ub && inklsa.active_streams == cur_streams;
             res &= !inklsa.sparse || (split && inklsa.sj_m3 != nullptr &&
-                                      inklsa.sj_m3->ne[0] == n_kv && inklsa.sj_m3->ne[1] == params.ubatch.n_tokens);
-            for (const auto & [kc, expected_valid] : inklsa_kcaches) {
-                llama_inklsa_idx idx;
-                const bool ok = llama_inklsa_idx_get(kc, inklsa_sj_d, inklsa.idx_cap, ggml_backend_buffer_get_type(kc->buffer), &idx);
-                res &= ok && (!inklsa.sparse || idx.valid == expected_valid);
+                                      inklsa.sj_m3->ne[0] == n_kv &&
+                                      inklsa.sj_m3->ne[1] * inklsa.sj_m3->ne[3] == (int64_t) params.ubatch.n_tokens &&
+                                      inklsa.sj_m3->ne[3] == (ragged ? 1 : ns_ub));
+            for (const auto & [kc, expected_vec] : inklsa_sj_kcaches) {
+                if (expected_vec.size() != cur_streams.size()) {
+                    res = false;
+                    break;
+                }
+                for (size_t s = 0; s < cur_streams.size(); ++s) {
+                    llama_inklsa_idx idx;
+                    const bool ok = llama_inklsa_idx_get_stream(kc, inklsa_sj_d, inklsa.idx_cap, inklsa.n_stream_cache,
+                            (int32_t) cur_streams[s], ggml_backend_buffer_get_type(kc->buffer), &idx);
+                    res &= ok && (!inklsa.sparse || idx.valid == expected_vec[s]);
+                }
             }
         } else {
+            res &= params.ubatch.n_seqs_unq == 1 || !inklsa.sparse;
             for (const auto & [kc, expected_valid] : inklsa_kcaches) {
                 GGML_UNUSED(expected_valid);
                 llama_inklsa_idx idx;
@@ -5262,8 +5281,9 @@ ggml_tensor * llm_graph_context::build_attn_mha(
 
     const bool use_flash_attn = cparams.flash_attn && kq_b == nullptr;
     GGML_ASSERT(use_flash_attn || kv_rows == nullptr);
-    // LLAMA_LSA_BLKLIST mask: only the single-stream flash attention node below resolves its sentinel cells
-    GGML_ASSERT(lsa_fa_sel == nullptr || kq_mask != lsa_fa_m3 || (use_flash_attn && k->ne[3] == 1));
+    // LLAMA_LSA_BLKLIST mask: resolved by single-stream FA node or per-stream SJ-KVaRN FA nodes
+    GGML_ASSERT((lsa_fa_sel == nullptr && lsa_fa_sel_streams.empty()) || kq_mask != lsa_fa_m3 ||
+            (use_flash_attn && (k->ne[3] == 1 || (sj_kvarn_pending.body != nullptr && (int64_t) lsa_fa_sel_streams.size() == k->ne[3]))));
     if (use_flash_attn) {
         GGML_ASSERT(kq_b == nullptr && "Flash attention does not support KQ bias yet");
 
@@ -5350,6 +5370,9 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                 ggml_prec_set_acc(c, GGML_PREC_F32);
                 ggml_flash_attn_ext_set_sj_kvarn(c, sj_kvarn_pending.body, d_s,
                         sj_kvarn_pending.bits_k, sj_kvarn_pending.bits_v, n_kv_s);
+                if ((int64_t) lsa_fa_sel_streams.size() == ns && kq_mask == lsa_fa_m3 && lsa_fa_sel_streams[(size_t) s] != nullptr) {
+                    ggml_flash_attn_ext_set_lsa_blocks(c, lsa_fa_sel_streams[(size_t) s], lsa_fa_blk);
+                }
                 if (fused_rot) {
                     ggml_flash_attn_ext_set_sj_kvarn_rot(c, 256);
                 }
@@ -5372,6 +5395,14 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                 out = out ? ggml_concat(ctx0, out, c, ragged ? 2 : 3) : c;
             }
             sj_kvarn_pending = {};
+            if (!lsa_fa_sel_streams.empty() && kq_mask == lsa_fa_m3) {
+                lsa_fa_sel_streams.clear();
+                lsa_fa_sel  = nullptr;
+                lsa_fa_blk  = 0;
+                lsa_fa_m3   = nullptr;
+                lsa_fa_vk   = false;
+                lsa_fa_vk_n = 0;
+            }
             if (want_lse) {
                 lsa_lse = lse_all;
             }
@@ -10805,8 +10836,10 @@ llm_graph_input_mem_hybrid_iswa_rel * llm_graph_context::build_inp_mem_hybrid_is
     // INKLSA (llama-inklsa.h): per-graph inputs shared by the full/LSA visits
     const auto & icfg = llama_inklsa_cfg();
     const bool arch_lsa = hparams.is_lsa_any();
-    if (base_sj && (arch_lsa || icfg.on) && cparams.flash_attn && !cparams.training && cparams.n_seq_max == 1) {
+    if (base_sj && (arch_lsa || icfg.on) && cparams.flash_attn && !cparams.training &&
+            !cparams.kv_unified && (cparams.n_seq_max == 1 || llama_inkkv_multi_split_on())) {
         // SJ-KVaRN 4/4 far-leg INKLSA: block-mean index refreshed from kv_swa near copy, sparse far mask M3
+        // Supports both -np 1 (single stream) and -np N (separate per-stream KV cache with stream-isolated index slices)
         const auto rcfg = llama_inklsa_resolve(hparams, /*sj_mode=*/ true);
         int64_t il_lsa = -1;
         for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
@@ -10816,30 +10849,81 @@ llm_graph_input_mem_hybrid_iswa_rel * llm_graph_context::build_inp_mem_hybrid_is
                 break;
             }
         }
-        const int64_t n_kv = attn_ctx->get_base()->get_n_kv();
-        const int64_t T    = ubatch.n_tokens;
+        const int64_t n_kv         = attn_ctx->get_base()->get_n_kv();
+        const int64_t T            = ubatch.n_tokens;
+        const int64_t n_strm_cache = (int64_t) attn_ctx->get_base()->get_n_stream_cache();
+        const bool    ragged       = ubatch.is_ragged();
+        const int64_t ns_ub        = std::max<int64_t>(1, (int64_t) ubatch.n_seqs_unq);
+        std::vector<uint32_t> active_streams;
+        if (!is_reserve && n_strm_cache > 1) {
+            active_streams = attn_ctx->get_base()->get_active_streams();
+        } else {
+            active_streams.resize((size_t) ns_ub);
+            for (int64_t s = 0; s < ns_ub; ++s) {
+                active_streams[(size_t) s] = (uint32_t) s;
+            }
+        }
+        const bool streams_ok = (int64_t) active_streams.size() == ns_ub && (ragged || T % ns_ub == 0) &&
+                                (!ragged || (ubatch.data != nullptr && (int64_t) ubatch.data->seq_rows.size() == ns_ub)) &&
+                                (is_reserve || n_strm_cache == 1 || (int64_t) inp->sj_kvarn_n_kv_streams.size() == ns_ub);
+        std::vector<int64_t> stream_n_kv((size_t) ns_ub, n_kv);
+        bool n_kv_streams_ok = streams_ok && n_kv > 0 && n_kv % rcfg.block == 0;
+        if (n_kv_streams_ok && !is_reserve && n_strm_cache > 1) {
+            for (int64_t s = 0; s < ns_ub; ++s) {
+                stream_n_kv[(size_t) s] = (int64_t) inp->sj_kvarn_n_kv_streams[(size_t) s];
+                if (stream_n_kv[(size_t) s] <= 0 || stream_n_kv[(size_t) s] % rcfg.block != 0 || stream_n_kv[(size_t) s] > n_kv) {
+                    n_kv_streams_ok = false;
+                    break;
+                }
+            }
+        }
         auto & in = inp->inklsa;
         const ggml_type swa_kt = attn_ctx->get_swa()->type_k();
         const bool swa_k_unrot = swa_kt == GGML_TYPE_F16 || swa_kt == GGML_TYPE_Q8_0 || swa_kt == GGML_TYPE_Q4_0;
-        if (il_lsa >= 0 && swa_k_unrot && attn_ctx->get_swa()->has_layer((int32_t) il_lsa) && n_kv > 0 && n_kv % rcfg.block == 0) {
-            inp->inklsa_on = true;
-            in.sj_mode     = true;
-            in.B           = rcfg.block;
-            in.n_blk       = n_kv / rcfg.block;
-            in.sinks       = rcfg.sinks;
-            in.window      = (int64_t) extent;
-            in.idx_cap     = llama_inklsa_idx_rows(attn_ctx->get_base()->get_kv_size(), in.B) + 1;
-            in.n_u         = std::max<int64_t>(1, (T + in.B - 1) / in.B);
+        if (il_lsa >= 0 && swa_k_unrot && attn_ctx->get_swa()->has_layer((int32_t) il_lsa) && n_kv_streams_ok) {
+            inp->inklsa_on      = true;
+            inp->inklsa_n_tokens = T;
+            inp->inklsa_ragged  = ragged;
+            if (ragged && ubatch.data != nullptr) {
+                inp->inklsa_rag_rows = ubatch.data->seq_rows;
+            }
+            in.sj_mode        = true;
+            in.B              = rcfg.block;
+            in.n_blk          = n_kv / rcfg.block;
+            in.sinks          = rcfg.sinks;
+            in.window         = (int64_t) extent;
+            in.idx_cap        = llama_inklsa_idx_rows(attn_ctx->get_base()->get_kv_size(), in.B) + 1;
+            in.n_stream_cache = n_strm_cache;
+            in.active_streams = std::move(active_streams);
+            in.stream_n_kv    = std::move(stream_n_kv);
+            in.n_u            = 0;
+            for (int64_t s = 0; s < ns_ub; ++s) {
+                const int64_t nr_s = ragged ? (int64_t) ubatch.set_rows((uint32_t) s) : (T / ns_ub);
+                in.n_u += std::max<int64_t>(1, (nr_s + in.B - 1) / in.B);
+            }
             in.n_keep      = llama_inklsa_n_keep_for(n_kv, rcfg.keep, rcfg.keep_frac, rcfg.keep_max);
             const int64_t n_fix_sj   = in.sinks + in.window;
             const int64_t n_keep_far = in.n_keep > n_fix_sj ? ((in.n_keep - n_fix_sj) / in.B) * in.B : 0;
             in.nk_far      = n_keep_far / in.B;
             const int64_t gqa_packed = 2 * (int64_t) (hparams.n_head((uint32_t) il_lsa) / hparams.n_head_kv((uint32_t) il_lsa));
-            // when n_kv <= n_keep (or T > max_t or no far/near split or insufficient eligible blocks), attend dense
-            in.sparse      = inp->self_sj_far_mask != nullptr && T <= rcfg.max_t && ubatch.n_seqs_unq == 1 &&
-                             n_kv % 256 == 0 && gqa_packed <= 8 &&
-                             n_kv > in.n_keep && n_kv >= rcfg.min_kv && in.nk_far >= 1 &&
-                             in.n_blk > in.nk_far + in.sinks / in.B + (in.window + in.B - 1) / in.B;
+            in.stream_nk_far.assign((size_t) ns_ub, 0);
+            in.stream_sparse.assign((size_t) ns_ub, false);
+            bool any_sparse = false;
+            for (int64_t s = 0; s < ns_ub; ++s) {
+                const int64_t nr_s        = ragged ? (int64_t) ubatch.set_rows((uint32_t) s) : (T / ns_ub);
+                const int64_t n_kv_s      = in.stream_n_kv[(size_t) s];
+                const int64_t n_blk_s     = n_kv_s / in.B;
+                const int64_t n_keep_s    = llama_inklsa_n_keep_for(n_kv_s, rcfg.keep, rcfg.keep_frac, rcfg.keep_max);
+                const int64_t nk_far_s    = n_keep_s > n_fix_sj ? ((n_keep_s - n_fix_sj) / in.B) : 0;
+                in.stream_nk_far[(size_t) s] = nk_far_s;
+                const bool sp_s = inp->self_sj_far_mask != nullptr && nr_s <= rcfg.max_t &&
+                                  n_kv_s % 256 == 0 && gqa_packed <= 8 &&
+                                  n_kv_s > n_keep_s && n_kv_s >= rcfg.min_kv && nk_far_s >= 1 &&
+                                  n_blk_s > nk_far_s + in.sinks / in.B + (in.window + in.B - 1) / in.B;
+                in.stream_sparse[(size_t) s] = sp_s;
+                any_sparse = any_sparse || sp_s;
+            }
+            in.sparse      = any_sparse;
             in.u_blk64     = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, in.n_u);
             in.u_cells     = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, in.B * in.n_u);
             ggml_set_input(in.u_blk64);
@@ -10848,8 +10932,8 @@ llm_graph_input_mem_hybrid_iswa_rel * llm_graph_context::build_inp_mem_hybrid_is
             ggml_set_name(in.u_cells, "inklsa_sj_u_cells");
             if (in.sparse) {
                 in.onehot = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, 1, hparams.n_head_kv((uint32_t) il_lsa), hparams.n_head((uint32_t) il_lsa), 1);
-                in.elig   = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, in.n_blk, 1);
-                in.sj_m3  = ggml_new_tensor_4d(ctx0, GGML_TYPE_F16, n_kv, T, 1, 1);
+                in.elig   = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, in.n_blk, ns_ub);
+                in.sj_m3  = ggml_new_tensor_4d(ctx0, GGML_TYPE_F16, n_kv, ragged ? T : T / ns_ub, 1, ragged ? 1 : ns_ub);
                 for (ggml_tensor * t : {in.onehot, in.elig, in.sj_m3}) {
                     ggml_set_input(t);
                 }
@@ -11462,13 +11546,16 @@ ggml_tensor * llm_graph_context::build_attn_rel_readonly(
 
         // Far leg (reads SJ-KVaRN 4/4 base cache with k_cur=v_cur=nullptr -> zero writes; far cells have d >= extent)
         ggml_tensor * far_mask_use = inp->self_sj_far_mask;
-        if (sj_idx_readonly != nullptr && inp->inklsa.sparse && inp->inklsa.sj_m3 != nullptr && sj_is_cuda) {
+        if (sj_idx_readonly != nullptr && inp->inklsa.sparse && inp->inklsa.sj_m3 != nullptr && sj_is_cuda &&
+                inp->inklsa.active_streams.size() == 1 && inp->inklsa.stream_sparse[0]) {
             const auto & in = inp->inklsa;
             const int64_t D = dh * Hkv;
+            const int64_t strm0 = (int64_t) in.active_streams[0];
             ggml_tensor * qbd = ggml_reshape_4d(ctx0, q_cur, dh, 1, n_head, T);
             qbd = ggml_mul(ctx0, ggml_repeat_4d(ctx0, qbd, dh, Hkv, n_head, T), in.onehot);
             qbd = ggml_reshape_2d(ctx0, qbd, D, n_head * T);
-            ggml_tensor * iview = ggml_view_2d(ctx0, sj_idx_readonly, D, in.n_blk, sj_idx_readonly->nb[1], 0);
+            ggml_tensor * iview = ggml_view_2d(ctx0, sj_idx_readonly, D, in.n_blk, sj_idx_readonly->nb[1],
+                    (size_t) (strm0 * in.idx_cap) * sj_idx_readonly->nb[1]);
             ggml_tensor * sc    = ggml_mul_mat(ctx0, iview, qbd);
             sc = ggml_soft_max(ctx0, ggml_add(ctx0, ggml_scale(ctx0, sc, kq_scale), in.elig));
             ggml_tensor * votes = ggml_sum_rows(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, sc)));
@@ -11840,12 +11927,20 @@ ggml_tensor * llm_graph_context::build_attn_rel_chunked(
                 if (kc_base->buffer) {
                     const auto & in = inp->inklsa;
                     const int64_t D = k_cur->ne[0]*k_cur->ne[1];
+                    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(kc_base->buffer);
                     llama_inklsa_idx idx;
-                    GGML_ASSERT(llama_inklsa_idx_get(kc_base, D, in.idx_cap, ggml_backend_buffer_get_type(kc_base->buffer), &idx));
+                    std::vector<bool> valid_vec(in.active_streams.size(), false);
+                    for (size_t s = 0; s < in.active_streams.size(); ++s) {
+                        GGML_ASSERT(llama_inklsa_idx_get_stream(kc_base, D, in.idx_cap, in.n_stream_cache,
+                                (int32_t) in.active_streams[s], buft, &idx));
+                        valid_vec[s] = idx.valid;
+                    }
                     inp->inklsa_sj_d = D;
-                    inp->inklsa_kcaches.emplace_back(kc_base, idx.valid);
-                    ggml_tensor * k_swa = mswa->get_k(ctx0, il);
-                    ggml_tensor * k_swa_2d = ggml_view_2d(ctx0, k_swa, D, k_swa->ne[2], k_swa->nb[2], 0);
+                    inp->inklsa_sj_kcaches.emplace_back(kc_base, std::move(valid_vec));
+                    ggml_tensor * k_swa     = mswa->get_k(ctx0, il);
+                    ggml_tensor * k_swa_raw = k_swa->view_src ? k_swa->view_src : k_swa;
+                    GGML_ASSERT(k_swa_raw->ne[0] == D && k_swa_raw->nb[2] == k_swa_raw->nb[1] * k_swa_raw->ne[1]);
+                    ggml_tensor * k_swa_2d  = ggml_view_2d(ctx0, k_swa_raw, D, k_swa_raw->ne[1] * k_swa_raw->ne[2], k_swa_raw->nb[1], 0);
                     ggml_tensor * ub = ggml_get_rows(ctx0, k_swa_2d, in.u_cells);
                     ub = ggml_reshape_3d(ctx0, ub, D, in.B, in.n_u);
                     ub = ggml_cont(ctx0, ggml_permute(ctx0, ub, 1, 0, 2, 3));
@@ -12021,7 +12116,7 @@ ggml_tensor * llm_graph_context::build_attn_rel_base(
     }
 
     // helper for SJ-KVaRN 4/4 INKLSA: refresh completed block means from un-rotated kv_swa into idx.t; returns
-    // updated index view when valid & usable for sparse scoring, nullptr on dry-run or invalidated index
+    // updated index view when all sparse active streams are valid & usable for sparse scoring, nullptr otherwise
     auto sj_inklsa_refresh = [&](const llama_kv_cache_context * mswa, bool & blist_ok_out) -> ggml_tensor * {
         blist_ok_out = false;
         if (!inp->inklsa_on || !inp->inklsa.sj_mode || !layer_is_lsa || !mswa->has_layer(il)) {
@@ -12041,20 +12136,37 @@ ggml_tensor * llm_graph_context::build_attn_rel_base(
             if (ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft)) {
                 ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
                 if (reg && std::strcmp(ggml_backend_reg_name(reg), "CUDA") == 0) {
-                    // probe the exact SJ-KVaRN + LSE + lsa_blocks op contract on this CUDA device
+                    // probe the exact per-stream SJ-KVaRN + LSE + lsa_blocks op contract on this CUDA device
+                    int64_t s_probe = 0;
+                    for (size_t s = 0; s < in.stream_sparse.size(); ++s) {
+                        if (in.stream_sparse[s]) {
+                            s_probe = (int64_t) s;
+                            break;
+                        }
+                    }
+                    const int64_t ns_in    = std::max<int64_t>(1, (int64_t) in.active_streams.size());
+                    const int64_t nr_probe = ubatch.is_ragged() ? (int64_t) ubatch.set_rows((uint32_t) s_probe) : (q_cur->ne[2] / ns_in);
+                    const int64_t n_kv_p   = in.stream_n_kv[(size_t) s_probe];
+                    const int64_t n_blk_p  = n_kv_p / in.B;
                     uint32_t bits_k = 0, bits_v = 0;
                     mctx_cur->get_sj_kvarn_layer_tier(il, bits_k, bits_v);
-                    ggml_tensor * q_probe   = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, 256, q_cur->ne[2], n_head, 1);
-                    ggml_tensor * k_probe   = ggml_permute(ctx0, mctx_cur->get_k(ctx0, il), 0, 2, 1, 3);
-                    ggml_tensor * v_probe   = ggml_permute(ctx0, mctx_cur->get_v(ctx0, il), 0, 2, 1, 3);
-                    ggml_tensor * fa_probe  = ggml_flash_attn_ext(ctx0, q_probe, k_probe, v_probe, in.sj_m3, kq_scale, 0.0f, 0.0f);
-                    ggml_tensor * lse_probe = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_head, q_cur->ne[2], 1);
-                    ggml_tensor * sel_probe = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, in.n_blk);
-                    ggml_tensor * desc_p    = inp->self_sj_far_desc ? inp->self_sj_far_desc : inp->self_sj_kvarn_desc;
+                    ggml_tensor * k_all     = mctx_cur->get_k(ctx0, il);
+                    ggml_tensor * v_all     = mctx_cur->get_v(ctx0, il);
+                    ggml_tensor * k_1s      = ggml_view_4d(ctx0, k_all, k_all->ne[0], k_all->ne[1], k_all->ne[2], 1, k_all->nb[1], k_all->nb[2], k_all->nb[3], 0);
+                    ggml_tensor * v_1s      = ggml_view_4d(ctx0, v_all, v_all->ne[0], v_all->ne[1], v_all->ne[2], 1, v_all->nb[1], v_all->nb[2], v_all->nb[3], 0);
+                    ggml_tensor * q_probe   = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, 256, nr_probe, n_head, 1);
+                    ggml_tensor * k_probe   = ggml_permute(ctx0, k_1s, 0, 2, 1, 3);
+                    ggml_tensor * v_probe   = ggml_permute(ctx0, v_1s, 0, 2, 1, 3);
+                    ggml_tensor * m3_probe  = ggml_new_tensor_4d(ctx0, GGML_TYPE_F16, n_kv_p, nr_probe, 1, 1);
+                    ggml_tensor * fa_probe  = ggml_flash_attn_ext(ctx0, q_probe, k_probe, v_probe, m3_probe, kq_scale, 0.0f, 0.0f);
+                    ggml_tensor * lse_probe = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_head, nr_probe, 1);
+                    ggml_tensor * sel_probe = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_blk_p);
+                    ggml_tensor * desc_raw  = inp->self_sj_far_desc ? inp->self_sj_far_desc : inp->self_sj_kvarn_desc;
+                    ggml_tensor * desc_p    = desc_raw->ne[1] > 1 ? ggml_view_1d(ctx0, desc_raw, desc_raw->ne[0], 0) : desc_raw;
                     ggml_prec_set_acc(fa_probe, GGML_PREC_F32);
                     ggml_flash_attn_ext_set_lse(fa_probe, lse_probe);
                     ggml_flash_attn_ext_set_sj_kvarn(fa_probe, mctx_cur->get_sj_kvarn_body(il), desc_p,
-                            (int32_t) bits_k, (int32_t) bits_v, (int32_t) in.sj_m3->ne[0]);
+                            (int32_t) bits_k, (int32_t) bits_v, (int32_t) n_kv_p);
                     ggml_flash_attn_ext_set_lsa_blocks(fa_probe, sel_probe, (int32_t) in.B);
                     if (mctx_cur->get_sj_kvarn().body_type != GGML_TYPE_TURBO4_0 && ggml_sj_kvarn_fused_rot_enabled()) {
                         ggml_flash_attn_ext_set_inksj(fa_probe);
@@ -12066,21 +12178,32 @@ ggml_tensor * llm_graph_context::build_attn_rel_base(
         }
         const int64_t D = k_cur->ne[0]*k_cur->ne[1];
         llama_inklsa_idx idx;
-        GGML_ASSERT(llama_inklsa_idx_get(kc_base, D, in.idx_cap, buft, &idx));
+        std::vector<bool> valid_vec(in.active_streams.size(), false);
+        bool sparse_streams_valid = true;
+        for (size_t s = 0; s < in.active_streams.size(); ++s) {
+            GGML_ASSERT(llama_inklsa_idx_get_stream(kc_base, D, in.idx_cap, in.n_stream_cache,
+                    (int32_t) in.active_streams[s], buft, &idx));
+            valid_vec[s] = idx.valid;
+            if (s < in.stream_sparse.size() && in.stream_sparse[s] && !idx.valid) {
+                sparse_streams_valid = false;
+            }
+        }
         inp->inklsa_sj_d = D;
-        inp->inklsa_kcaches.emplace_back(kc_base, idx.valid);
-        ggml_tensor * k_swa    = mswa->get_k(ctx0, il);
-        ggml_tensor * k_swa_2d = ggml_view_2d(ctx0, k_swa, D, k_swa->ne[2], k_swa->nb[2], 0);
-        ggml_tensor * ub       = ggml_get_rows(ctx0, k_swa_2d, in.u_cells);
+        inp->inklsa_sj_kcaches.emplace_back(kc_base, std::move(valid_vec));
+        ggml_tensor * k_swa     = mswa->get_k(ctx0, il);
+        ggml_tensor * k_swa_raw = k_swa->view_src ? k_swa->view_src : k_swa;
+        GGML_ASSERT(k_swa_raw->ne[0] == D && k_swa_raw->nb[2] == k_swa_raw->nb[1] * k_swa_raw->ne[1]);
+        ggml_tensor * k_swa_2d  = ggml_view_2d(ctx0, k_swa_raw, D, k_swa_raw->ne[1] * k_swa_raw->ne[2], k_swa_raw->nb[1], 0);
+        ggml_tensor * ub        = ggml_get_rows(ctx0, k_swa_2d, in.u_cells);
         ub = ggml_reshape_3d(ctx0, ub, D, in.B, in.n_u);
         ub = ggml_cont(ctx0, ggml_permute(ctx0, ub, 1, 0, 2, 3));
         ub = ggml_reshape_2d(ctx0, ggml_scale(ctx0, ggml_sum_rows(ctx0, ub), 1.0f/in.B), D, in.n_u);
         ggml_tensor * index = ggml_set_rows(ctx0, idx.t, ub, in.u_blk64);
         ggml_build_forward_expand(gf, index);
-        if (!idx.valid) {
+        if (!sparse_streams_valid) {
             static std::atomic<int> n_warned{-1};
             if (llama_log_once(n_warned)) {
-                LLAMA_LOG_WARN("%s: INKLSA-SJ index invalidated (e.g. state_read) on layer %d - attending dense until cache clear\n", __func__, il);
+                LLAMA_LOG_WARN("%s: INKLSA-SJ index invalidated (e.g. state_read / seq_cp) on layer %d - attending dense until slot reset\n", __func__, il);
             }
             return nullptr;
         }
@@ -12249,43 +12372,97 @@ ggml_tensor * llm_graph_context::build_attn_rel_base(
             ggml_tensor * far_mask_use = inp->self_sj_far_mask;
             if (sj_idx != nullptr && inp->inklsa.sparse && inp->inklsa.sj_m3 != nullptr && sj_is_cuda) {
                 const auto & in = inp->inklsa;
+                const int64_t ns_in = (int64_t) in.active_streams.size();
                 {
                     static std::atomic<int> n_logged_sj{-1};
                     if (!is_reserve && llama_log_once(n_logged_sj)) {
-                        LLAMA_LOG_WARN("%s: INKLSA-SJ sparse attention active (layer %d: n_kv %lld, T %lld, keep_total %lld, nk_far %lld x B %lld, sinks %lld, window %lld)\n",
-                                __func__, il, (long long) (in.n_blk*in.B), (long long) T, (long long) in.n_keep,
+                        LLAMA_LOG_WARN("%s: INKLSA-SJ sparse attention active (layer %d: n_kv %lld, T %lld, streams %lld/%lld, keep_total %lld, nk_far %lld x B %lld, sinks %lld, window %lld)\n",
+                                __func__, il, (long long) (in.n_blk*in.B), (long long) T, (long long) ns_in,
+                                (long long) in.n_stream_cache, (long long) in.n_keep,
                                 (long long) in.nk_far, (long long) in.B, (long long) in.sinks, (long long) in.window);
                     }
                 }
                 const int64_t dh  = q_cur->ne[0];
                 const int64_t Hkv = k_cur->ne[1];
                 const int64_t D   = dh*Hkv;
-                ggml_tensor * qbd = ggml_reshape_4d(ctx0, q_cur, dh, 1, n_head, T);
-                qbd = ggml_mul(ctx0, ggml_repeat_4d(ctx0, qbd, dh, Hkv, n_head, T), in.onehot);
-                qbd = ggml_reshape_2d(ctx0, qbd, D, n_head*T);
-                ggml_tensor * iview = ggml_view_2d(ctx0, sj_idx, D, in.n_blk, sj_idx->nb[1], 0);
-                ggml_tensor * sc = ggml_mul_mat(ctx0, iview, qbd);                                   // [n_blk, n_head*T]
-                sc = ggml_soft_max(ctx0, ggml_add(ctx0, ggml_scale(ctx0, sc, kq_scale), in.elig));
-                ggml_tensor * votes = ggml_sum_rows(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, sc))); // [1, n_blk]
-                votes = ggml_add(ctx0, ggml_reshape_2d(ctx0, votes, in.n_blk, 1), in.elig);
-                ggml_tensor * pick = ggml_top_k(ctx0, votes, (int) in.nk_far);                        // I32 [nk_far, 1]
-                pick = ggml_reshape_1d(ctx0, pick, in.nk_far);
-                cb(pick, "inklsa_sj_pick", il);
 
-                ggml_tensor * pe = ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, in.elig, 1, in.n_blk), pick); // [1, nk_far]
-                pe = ggml_exp(ctx0, pe); // 1.0 eligible, 0.0 ineligible
-                ggml_tensor * sel = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, in.n_blk), 0.0f);
-                sel = ggml_set_rows(ctx0, sel, pe, pick);
-                sel = ggml_reshape_1d(ctx0, sel, in.n_blk);
-                cb(sel, "inklsa_sj_sel", il);
+                if (ns_in == 1) {
+                    const int64_t strm0   = (int64_t) in.active_streams[0];
+                    const int64_t n_blk_0 = in.stream_n_kv[0] / in.B;
+                    const int64_t nk_0    = in.stream_nk_far[0];
+                    ggml_tensor * qbd = ggml_reshape_4d(ctx0, q_cur, dh, 1, n_head, T);
+                    qbd = ggml_mul(ctx0, ggml_repeat_4d(ctx0, qbd, dh, Hkv, n_head, T), in.onehot);
+                    qbd = ggml_reshape_2d(ctx0, qbd, D, n_head*T);
+                    ggml_tensor * iview = ggml_view_2d(ctx0, sj_idx, D, n_blk_0, sj_idx->nb[1],
+                            (size_t) (strm0 * in.idx_cap) * sj_idx->nb[1]);
+                    ggml_tensor * elig_0 = n_blk_0 == in.n_blk ? in.elig : ggml_view_2d(ctx0, in.elig, n_blk_0, 1, in.elig->nb[1], 0);
+                    ggml_tensor * sc = ggml_mul_mat(ctx0, iview, qbd);                                   // [n_blk_0, n_head*T]
+                    sc = ggml_soft_max(ctx0, ggml_add(ctx0, ggml_scale(ctx0, sc, kq_scale), elig_0));
+                    ggml_tensor * votes = ggml_sum_rows(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, sc))); // [1, n_blk_0]
+                    votes = ggml_add(ctx0, ggml_reshape_2d(ctx0, votes, n_blk_0, 1), elig_0);
+                    ggml_tensor * pick = ggml_top_k(ctx0, votes, (int) nk_0);                            // I32 [nk_0, 1]
+                    pick = ggml_reshape_1d(ctx0, pick, nk_0);
+                    cb(pick, "inklsa_sj_pick", il);
 
-                // route through SJ-KVaRN stream kernel's block-list + LIVE_RECORDS/LIVE_STRIPS skip
-                lsa_fa_sel  = sel;
-                lsa_fa_blk  = (int32_t) in.B;
-                lsa_fa_m3   = in.sj_m3;
-                lsa_fa_vk   = false;
-                lsa_fa_vk_n = 0;
-                far_mask_use = in.sj_m3;
+                    ggml_tensor * pe = ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, elig_0, 1, n_blk_0), pick); // [1, nk_0]
+                    pe = ggml_exp(ctx0, pe); // 1.0 eligible, 0.0 ineligible
+                    ggml_tensor * sel = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, n_blk_0), 0.0f);
+                    sel = ggml_set_rows(ctx0, sel, pe, pick);
+                    sel = ggml_reshape_1d(ctx0, sel, n_blk_0);
+                    cb(sel, "inklsa_sj_sel", il);
+
+                    // route through SJ-KVaRN stream kernel's block-list + LIVE_RECORDS/LIVE_STRIPS skip
+                    lsa_fa_sel_streams.clear();
+                    lsa_fa_sel  = sel;
+                    lsa_fa_blk  = (int32_t) in.B;
+                    lsa_fa_m3   = in.sj_m3;
+                    lsa_fa_vk   = false;
+                    lsa_fa_vk_n = 0;
+                    far_mask_use = in.sj_m3;
+                } else {
+                    const bool ragged = ubatch.is_ragged();
+                    lsa_fa_sel_streams.assign((size_t) ns_in, nullptr);
+                    for (int64_t s = 0; s < ns_in; ++s) {
+                        if (!in.stream_sparse[(size_t) s]) {
+                            continue; // short / dense stream in this batched ubatch: pure 0/-inf rows in sj_m3
+                        }
+                        const int64_t r0      = ragged ? (int64_t) ubatch.set_first((uint32_t) s) : s * (T / ns_in);
+                        const int64_t nr      = ragged ? (int64_t) ubatch.set_rows((uint32_t) s)  : (T / ns_in);
+                        const int64_t n_blk_s = in.stream_n_kv[(size_t) s] / in.B;
+                        const int64_t nk_s    = in.stream_nk_far[(size_t) s];
+                        const int64_t strm_s  = (int64_t) in.active_streams[(size_t) s];
+                        ggml_tensor * q_s = ggml_view_3d(ctx0, q_cur, dh, n_head, nr, q_cur->nb[1], q_cur->nb[2],
+                                (size_t) r0 * q_cur->nb[2]);
+                        if (!ggml_is_contiguous(q_s)) {
+                            q_s = ggml_cont(ctx0, q_s);
+                        }
+                        ggml_tensor * qbd = ggml_reshape_4d(ctx0, q_s, dh, 1, n_head, nr);
+                        qbd = ggml_mul(ctx0, ggml_repeat_4d(ctx0, qbd, dh, Hkv, n_head, nr), in.onehot);
+                        qbd = ggml_reshape_2d(ctx0, qbd, D, n_head * nr);
+                        ggml_tensor * iview = ggml_view_2d(ctx0, sj_idx, D, n_blk_s, sj_idx->nb[1],
+                                (size_t) (strm_s * in.idx_cap) * sj_idx->nb[1]);
+                        ggml_tensor * elig_s = ggml_view_2d(ctx0, in.elig, n_blk_s, 1, in.elig->nb[1],
+                                (size_t) s * in.elig->nb[1]);
+                        ggml_tensor * sc = ggml_mul_mat(ctx0, iview, qbd);                                     // [n_blk_s, n_head*nr]
+                        sc = ggml_soft_max(ctx0, ggml_add(ctx0, ggml_scale(ctx0, sc, kq_scale), elig_s));
+                        ggml_tensor * votes = ggml_sum_rows(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, sc))); // [1, n_blk_s]
+                        votes = ggml_add(ctx0, ggml_reshape_2d(ctx0, votes, n_blk_s, 1), elig_s);
+                        ggml_tensor * pick = ggml_top_k(ctx0, votes, (int) nk_s);                              // I32 [nk_s, 1]
+                        pick = ggml_reshape_1d(ctx0, pick, nk_s);
+                        ggml_tensor * pe = ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, elig_s, 1, n_blk_s), pick); // [1, nk_s]
+                        pe = ggml_exp(ctx0, pe);
+                        ggml_tensor * sel_s = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, n_blk_s), 0.0f);
+                        sel_s = ggml_set_rows(ctx0, sel_s, pe, pick);
+                        sel_s = ggml_reshape_1d(ctx0, sel_s, n_blk_s);
+                        lsa_fa_sel_streams[(size_t) s] = sel_s;
+                    }
+                    lsa_fa_sel  = nullptr;
+                    lsa_fa_blk  = (int32_t) in.B;
+                    lsa_fa_m3   = in.sj_m3;
+                    lsa_fa_vk   = false;
+                    lsa_fa_vk_n = 0;
+                    far_mask_use = in.sj_m3;
+                }
             }
 
             ggml_tensor * l_f = nullptr;

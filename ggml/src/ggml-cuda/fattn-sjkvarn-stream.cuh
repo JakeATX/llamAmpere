@@ -2325,8 +2325,9 @@ inline void ggml_cuda_flash_attn_ext_sj_kvarn_stream_impl(ggml_backend_cuda_cont
         return;
     }
     const int KW = NT <= 4 ? (kw8 ? 8/NT : 4/NT) : 1;
-    // Measured SM86 crossover for 24 query heads / 4 KV heads; retain other shapes.
-    const bool short_nt5 = !turbo4_body && ggml_cuda_info().devices[ctx.device].cc == 860 &&
+    // Measured Ampere (SM80/SM86) crossover for 24 query heads / 4 KV heads; retain other shapes.
+    const int dev_cc = ggml_cuda_info().devices[ctx.device].cc;
+    const bool short_nt5 = !turbo4_body && (dev_cc == 800 || dev_cc == 860) &&
         dst->src[0]->ne[2] == 24 && dst->src[1]->ne[2] == 4 && ggml_get_op_params_i32(dst, 6) <= 5376;
     const bool nt5_generic = nt5_mode < 0 ? short_nt5 : nt5_mode != 0;
     if (NT == 5 && nt5_generic) {

@@ -2232,27 +2232,28 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
         }
     }
 
-    // if the entire cache is now empty (e.g. llama-server slot reset via seq_rm(0, 0, -1)), re-validate INKLSA indices
-    bool all_empty = true;
-    for (uint32_t s = 0; s < n_stream; ++s) {
-        if (v_cells[s].get_used() > 0) {
-            all_empty = false;
-            break;
-        }
-    }
-    if (all_empty) {
+    // re-validate INKLSA indices per stream whenever a stream becomes completely empty (e.g. llama-server slot reset via seq_rm(seq, 0, -1))
+    {
         std::vector<const ggml_tensor *> ks;
-        ks.reserve(layers.size());
-        for (const auto & l : layers) {
-            if (l.k) {
-                ks.push_back(l.k);
+        for (uint32_t s = 0; s < n_stream; ++s) {
+            if (v_cells[s].get_used() > 0) {
+                continue;
             }
-            for (const auto * t : l.k_stream) {
-                ks.push_back(t);
+            if (ks.empty()) {
+                ks.reserve(layers.size());
+                for (const auto & l : layers) {
+                    if (l.k) {
+                        ks.push_back(l.k);
+                    }
+                    for (const auto * t : l.k_stream) {
+                        ks.push_back(t);
+                    }
+                }
+                if (ks.empty()) {
+                    break;
+                }
             }
-        }
-        if (!ks.empty()) {
-            llama_inklsa_reset_valid(ks.data(), ks.size());
+            llama_inklsa_reset_valid_stream(ks.data(), ks.size(), (int32_t) s);
         }
     }
 
@@ -2382,6 +2383,8 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
                 sj_kvarn_ref[r]++;
             }
         }
+        // cross-stream copy does not copy the INKLSA block-mean index slice for s1: invalidate s1 only
+        lsa_idx_invalidate("seq_cp", (int32_t) s1);
     }
 
     //for (uint32_t s = 0; s < n_stream; ++s) {
@@ -6701,65 +6704,96 @@ int64_t llama_kv_cache::set_input_inklsa_sj(
         return -1;
     }
     GGML_ASSERT(in.sj_mode && kv_swa != nullptr && sj_kvarn.enabled());
-    const llama_seq_id seq = ubatch->seq_id[0][0];
-    const uint32_t strm = seq_to_stream.at(seq);
-    const auto & cells = v_cells.at(strm);
-    llama_pos p0 = ubatch->pos[0], p1 = ubatch->pos[0];
-    for (int64_t i = 0; i < T; ++i) {
-        GGML_ASSERT(ubatch->seq_id[i][0] == seq && "INKLSA-SJ: one sequence per ubatch");
-        p0 = std::min(p0, ubatch->pos[i]);
-        p1 = std::max(p1, ubatch->pos[i]);
-        GGML_ASSERT((uint32_t) ubatch->pos[i] < cells.size() && !cells.is_empty(ubatch->pos[i]) &&
-                cells.pos_get(ubatch->pos[i]) == ubatch->pos[i] && "INKLSA-SJ: needs cells == positions");
+    const bool    ragged = ubatch->is_ragged();
+    const int64_t ns     = std::max<int64_t>(1, (int64_t) ubatch->n_seqs_unq);
+    GGML_ASSERT(ns == (int64_t) in.active_streams.size() && ns == (int64_t) in.stream_n_kv.size() &&
+            ns == (int64_t) in.stream_sparse.size());
+    GGML_ASSERT(ragged || T % ns == 0);
+
+    struct sj_stream_span {
+        llama_seq_id seq      = 0;
+        uint32_t     strm     = 0;
+        uint32_t     strm_swa = 0;
+        int64_t      r0       = 0;
+        int64_t      nr       = 0;
+        llama_pos    p0       = 0;
+        llama_pos    p1       = 0;
+    };
+    std::vector<sj_stream_span> spans((size_t) ns);
+    for (int64_t s = 0; s < ns; ++s) {
+        auto & sp = spans[(size_t) s];
+        sp.r0 = ragged ? (int64_t) ubatch->set_first((uint32_t) s) : s * (T / ns);
+        sp.nr = ragged ? (int64_t) ubatch->set_rows((uint32_t) s)  : (T / ns);
+        GGML_ASSERT(sp.nr > 0 && sp.r0 >= 0 && sp.r0 + sp.nr <= T);
+        sp.seq      = ubatch->seq_id[sp.r0][0];
+        sp.strm     = seq_to_stream.at(sp.seq);
+        sp.strm_swa = kv_swa->seq_to_stream.at(sp.seq);
+        GGML_ASSERT(sp.strm == in.active_streams[(size_t) s]);
+        const auto & cells = v_cells.at(sp.strm);
+        sp.p0 = ubatch->pos[sp.r0];
+        sp.p1 = ubatch->pos[sp.r0];
+        for (int64_t i = sp.r0; i < sp.r0 + sp.nr; ++i) {
+            GGML_ASSERT(ubatch->seq_id[i][0] == sp.seq && "INKLSA-SJ: contiguous per-stream rows required");
+            sp.p0 = std::min(sp.p0, ubatch->pos[i]);
+            sp.p1 = std::max(sp.p1, ubatch->pos[i]);
+            GGML_ASSERT((uint32_t) ubatch->pos[i] < cells.size() && !cells.is_empty(ubatch->pos[i]) &&
+                    cells.pos_get(ubatch->pos[i]) == ubatch->pos[i] && "INKLSA-SJ: needs cells == positions");
+        }
     }
 
     if (in.u_blk64 && in.u_blk64->buffer && in.u_cells && in.u_cells->buffer) {
-        const auto & cells_swa = kv_swa->v_cells.at(kv_swa->seq_to_stream.at(seq));
-        const int64_t b0 = (int64_t) p0 / B;
-        const int64_t b1 = (int64_t) p1 / B;
-        const int64_t p_need_lo = b0 * B;
-        const int64_t span = (int64_t) p1 - p_need_lo + 1;
-        std::vector<int32_t> pos_to_swa(span, -1);
-        const uint32_t swa_lim = cells_swa.used_max_p1();
-        for (uint32_t j = 0; j < swa_lim; ++j) {
-            if (!cells_swa.is_empty(j) && cells_swa.seq_has(j, seq)) {
-                const llama_pos ps = cells_swa.pos_get(j);
-                if (ps >= p_need_lo && ps <= p1) {
-                    pos_to_swa[ps - p_need_lo] = (int32_t) j;
-                }
-            }
-        }
+        const int64_t kv_size_swa = (int64_t) kv_swa->get_size();
         std::vector<int64_t> u64;
         std::vector<int32_t> ucells;
         u64.reserve((size_t) in.n_u);
         ucells.reserve((size_t) (in.n_u * B));
-        bool missing_prefix = false;
-        for (int64_t b = b0; b <= b1; ++b) {
-            if (b * B + B - 1 > p1) {
-                continue; // incomplete block: will be indexed when its last token arrives
-            }
-            bool complete = true;
-            for (int64_t k = 0; k < B; ++k) {
-                if (pos_to_swa[b * B + k - p_need_lo] < 0) {
-                    complete = false;
-                    break;
+        for (int64_t s = 0; s < ns; ++s) {
+            const auto & sp        = spans[(size_t) s];
+            const auto & cells_swa = kv_swa->v_cells.at(sp.strm_swa);
+            const int64_t b0       = (int64_t) sp.p0 / B;
+            const int64_t b1       = (int64_t) sp.p1 / B;
+            const int64_t p_need_lo = b0 * B;
+            const int64_t span_len  = (int64_t) sp.p1 - p_need_lo + 1;
+            std::vector<int32_t> pos_to_swa((size_t) span_len, -1);
+            const uint32_t swa_lim = cells_swa.used_max_p1();
+            for (uint32_t j = 0; j < swa_lim; ++j) {
+                if (!cells_swa.is_empty(j) && cells_swa.seq_has(j, sp.seq)) {
+                    const llama_pos ps = cells_swa.pos_get(j);
+                    if (ps >= p_need_lo && ps <= sp.p1) {
+                        pos_to_swa[(size_t) (ps - p_need_lo)] = (int32_t) j;
+                    }
                 }
             }
-            if (complete) {
-                u64.push_back(b);
+            const int64_t idx_base = (int64_t) sp.strm * in.idx_cap;
+            const int64_t swa_base = (int64_t) sp.strm_swa * kv_size_swa;
+            bool missing_prefix = false;
+            for (int64_t b = b0; b <= b1; ++b) {
+                if (b * B + B - 1 > sp.p1) {
+                    continue; // incomplete block: will be indexed when its last token arrives
+                }
+                bool complete = true;
                 for (int64_t k = 0; k < B; ++k) {
-                    ucells.push_back(pos_to_swa[b * B + k - p_need_lo]);
+                    if (pos_to_swa[(size_t) (b * B + k - p_need_lo)] < 0) {
+                        complete = false;
+                        break;
+                    }
                 }
-            } else {
-                missing_prefix = true;
+                if (complete) {
+                    u64.push_back(idx_base + b);
+                    for (int64_t k = 0; k < B; ++k) {
+                        ucells.push_back((int32_t) (swa_base + pos_to_swa[(size_t) (b * B + k - p_need_lo)]));
+                    }
+                } else {
+                    missing_prefix = true;
+                }
             }
-        }
-        if (missing_prefix) {
-            // deep mid-block seq_rm left kv_swa without this block's prefix: invalidate index so sparse falls back to dense
-            lsa_idx_invalidate("inklsa_sj_partial_block", (int32_t) strm);
+            if (missing_prefix) {
+                // deep mid-block seq_rm left kv_swa without this block's prefix: invalidate this stream's index only
+                lsa_idx_invalidate("inklsa_sj_partial_block", (int32_t) sp.strm);
+            }
         }
         GGML_ASSERT((int64_t) u64.size() <= in.n_u && "INKLSA-SJ: completed blocks exceed planned n_u");
-        const int64_t dummy_row = in.idx_cap - 1;
+        const int64_t dummy_row = (int64_t) spans[0].strm * in.idx_cap + (in.idx_cap - 1);
         while ((int64_t) u64.size() < in.n_u) {
             u64.push_back(dummy_row);
             for (int64_t k = 0; k < B; ++k) {
@@ -6772,9 +6806,9 @@ int64_t llama_kv_cache::set_input_inklsa_sj(
 
     if (in.onehot && in.onehot->buffer) {
         const int64_t nkv = in.onehot->ne[1], nh = in.onehot->ne[2];
-        std::vector<float> oh(nkv * nh, 0.0f);
+        std::vector<float> oh((size_t) (nkv * nh), 0.0f);
         for (int64_t h = 0; h < nh; ++h) {
-            oh[h * nkv + h / (nh / nkv)] = 1.0f;
+            oh[(size_t) (h * nkv + h / (nh / nkv))] = 1.0f;
         }
         ggml_backend_tensor_set(in.onehot, oh.data(), 0, ggml_nbytes(in.onehot));
     }
@@ -6784,49 +6818,67 @@ int64_t llama_kv_cache::set_input_inklsa_sj(
     }
 
     const int64_t n_kv = in.sj_m3->ne[0];
-    GGML_ASSERT(in.sj_m3->type == GGML_TYPE_F16 && in.sj_m3->ne[1] == T && in.sj_m3->ne[2] == 1 && in.sj_m3->ne[3] == 1);
-    const int64_t b_lo = in.sinks / B;
-    const int64_t b_hi = std::max<int64_t>(b_lo, ((int64_t) p0 - in.window + 1) / B);
-    std::vector<float> elig(in.n_blk, -INFINITY);
-    int64_t n_elig = 0;
-    for (int64_t b = b_lo; b < std::min(b_hi, in.n_blk); ++b) {
-        bool ok = true;
-        for (uint32_t c = (uint32_t) (b * B); ok && c < (uint32_t) (b * B + B); ++c) {
-            ok = c < cells.size() && !cells.is_empty(c) && cells.pos_get(c) == (llama_pos) c && cells.seq_has(c, seq);
-        }
-        if (ok) {
-            elig[b] = 0.0f;
-            n_elig++;
-        }
-    }
+    GGML_ASSERT(in.sj_m3->type == GGML_TYPE_F16 && in.sj_m3->ne[1] * in.sj_m3->ne[3] == T &&
+            in.sj_m3->ne[2] == 1 && in.sj_m3->ne[3] == (ragged ? 1 : ns));
+    GGML_ASSERT(in.elig->type == GGML_TYPE_F32 && in.elig->ne[0] == in.n_blk && in.elig->ne[1] == ns);
 
     const ggml_fp16_t f16_zero = ggml_fp32_to_fp16(0.0f);
     const ggml_fp16_t f16_ninf = ggml_fp32_to_fp16(-INFINITY);
     const ggml_fp16_t f16_sel  = ggml_fp32_to_fp16(GGML_LSA_MASK_SEL);
-    std::vector<ggml_fp16_t> m3(n_kv * T, f16_ninf);
+    std::vector<float>       elig((size_t) (in.n_blk * ns), -INFINITY);
+    std::vector<ggml_fp16_t> m3((size_t) (n_kv * T), f16_ninf);
     int64_t far_end = 0;
-    for (int64_t t = 0; t < T; ++t) {
-        const llama_pos pf = ubatch->pos[t] - (llama_pos) extent;
-        if (pf < 0) {
-            continue;
-        }
-        const int64_t c1 = std::min<int64_t>(n_kv, std::min<int64_t>(cells.used_max_p1(), sj_kvarn_cell_of(strm, pf + 1)));
-        ggml_fp16_t * row = m3.data() + t * n_kv;
-        for (int64_t j = 0; j < c1; ++j) {
-            if (!cells.is_empty(j) && cells.seq_has(j, seq) && cells.pos_get(j) <= pf) {
-                if (j >= in.sinks && j < b_hi * B && elig[j / B] == 0.0f) {
-                    row[j] = f16_sel;
-                } else {
-                    row[j] = f16_zero;
+
+    const int64_t b_lo = in.sinks / B;
+    for (int64_t s = 0; s < ns; ++s) {
+        const auto & sp        = spans[(size_t) s];
+        const auto & cells     = v_cells.at(sp.strm);
+        const int64_t n_kv_s   = std::min<int64_t>(n_kv, in.stream_n_kv[(size_t) s]);
+        const int64_t n_blk_s  = n_kv_s / B;
+        const bool    s_sparse = in.stream_sparse[(size_t) s];
+        float *       elig_s   = elig.data() + s * in.n_blk;
+        int64_t       b_hi     = b_lo;
+        int64_t       n_elig   = 0;
+
+        if (s_sparse) {
+            b_hi = std::max<int64_t>(b_lo, ((int64_t) sp.p0 - in.window + 1) / B);
+            for (int64_t b = b_lo; b < std::min(b_hi, n_blk_s); ++b) {
+                bool ok = true;
+                for (uint32_t c = (uint32_t) (b * B); ok && c < (uint32_t) (b * B + B); ++c) {
+                    ok = c < cells.size() && !cells.is_empty(c) && cells.pos_get(c) == (llama_pos) c && cells.seq_has(c, sp.seq);
                 }
-                far_end = std::max<int64_t>(far_end, j + 1);
+                if (ok) {
+                    elig_s[b] = 0.0f;
+                    n_elig++;
+                }
             }
         }
+
+        for (int64_t t = sp.r0; t < sp.r0 + sp.nr; ++t) {
+            const llama_pos pf = ubatch->pos[t] - (llama_pos) extent;
+            if (pf < 0) {
+                continue;
+            }
+            const int64_t c1 = std::min<int64_t>(n_kv_s, std::min<int64_t>(cells.used_max_p1(), sj_kvarn_cell_of(sp.strm, pf + 1)));
+            ggml_fp16_t * row = m3.data() + t * n_kv;
+            for (int64_t j = 0; j < c1; ++j) {
+                if (!cells.is_empty(j) && cells.seq_has(j, sp.seq) && cells.pos_get(j) <= pf) {
+                    if (s_sparse && j >= in.sinks && j < b_hi * B && elig_s[j / B] == 0.0f) {
+                        row[j] = f16_sel;
+                    } else {
+                        row[j] = f16_zero;
+                    }
+                    far_end = std::max<int64_t>(far_end, j + 1);
+                }
+            }
+        }
+
+        if (n_elig == 0 && n_blk_s > 0) {
+            // no droppable blocks exist (m3 has zero f16_sel entries): keep softmax finite (avoid 0/0 NaN in votes)
+            elig_s[0] = 0.0f;
+        }
     }
-    if (n_elig == 0 && !elig.empty()) {
-        // no droppable blocks exist (m3 has zero f16_sel entries): keep softmax finite (avoid 0/0 NaN in votes)
-        elig[0] = 0.0f;
-    }
+
     ggml_backend_tensor_set(in.elig,  elig.data(), 0, ggml_nbytes(in.elig));
     ggml_backend_tensor_set(in.sj_m3, m3.data(),   0, ggml_nbytes(in.sj_m3));
     return far_end;
@@ -9304,6 +9356,20 @@ std::vector<uint32_t> llama_kv_cache_context::get_sj_kvarn_n_kv_streams() const 
         res.push_back(ubatches.empty() ? n_kv : std::min<uint32_t>(n_kv, kv->get_sj_kvarn_n_kv_stream(sinfo.strm[s], n_tps)));
     }
     return res;
+}
+
+std::vector<uint32_t> llama_kv_cache_context::get_active_streams() const {
+    if (kv->get_n_stream() <= 1 || ubatches.empty() || sinfos[i_cur].empty()) {
+        return {};
+    }
+    const auto & src = sinfos[i_cur].strm;
+    std::vector<uint32_t> out;
+    out.reserve(src.size());
+    for (int s : src) {
+        GGML_ASSERT(s >= 0);
+        out.push_back((uint32_t) s);
+    }
+    return out;
 }
 
 int llama_kv_cache_context::get_sj_kvarn_layer_tier(int32_t il, uint32_t & bits_k, uint32_t & bits_v) const {
