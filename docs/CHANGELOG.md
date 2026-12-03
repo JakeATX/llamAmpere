@@ -2,6 +2,11 @@
 
 The "What's new" sections of earlier releases, moved here from the README as they were written. The newest release is in the [README](../README.md); full notes for each version are on the [releases page](https://github.com/JakeATX/llamAmpere/releases).
 
+## What's new in v0.8.0.3
+
+- Fix: the server could crash when context shift (`--context-shift`) or cache reuse (`--cache-reuse` above 0) was on.
+  Every v0.8 release had this bug; nothing else changed (same tokens and speed as v0.8.0.2).
+
 ## What's new in v0.8.0.2
 
 - Looped Qwen3.8 27B files need no extra setting on `8dense`, `10dense` and `12dense`: the loop passes use LSA by
