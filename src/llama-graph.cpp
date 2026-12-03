@@ -871,7 +871,9 @@ void llm_graph_input_rs::fill_s_copy(const llama_memory_recurrent_context * m) {
     fill_s_copy_all(data);
 
     // [TAG_GDN_REPLAY_LANES] per-lane replay: lane i reads its own (r, S, stale) through lane_seq(i).
-    // With replay_noprefix the graph drops replay_w (replay_w->buffer == nullptr) while still reading s_copy_conv and s_copy_pair.
+    // With replay_noprefix and the separate-replay form (LLAMA_GDN_REPLAY_FOLD=0) the graph drops replay_w (replay_w->buffer ==
+    // nullptr) while still reading s_copy_conv and s_copy_pair. The folded form keeps it: the fill below writes all zeros
+    // then (get_replay_no_prefix uses the same rule).
     if (replay_w != nullptr && replay_w->ne[1] > 1 &&
             (replay_w->buffer || (s_copy_conv != nullptr && s_copy_conv->buffer) || (s_copy_pair != nullptr && s_copy_pair->buffer))) {
         fill_replay_lanes(m, data, n_rs);
@@ -1037,12 +1039,22 @@ bool llm_graph_input_rs::replay_reusable(const llama_memory_recurrent_context * 
     if (replay_w == nullptr) {
         return replay_len == r && ckpt_span == S && s_stale == z;
     }
-    // [FOLDAHEAD] the prefix-free form is a different topology: reuse only while it still applies
-    if (replay_noprefix != m->get_replay_no_prefix()) {
-        return false;
-    }
     // same graph for every pending rollback; set_input() hands the new span back to the memory
     const uint32_t n = ubatch.n_seqs > 0 ? ubatch.n_tokens / ubatch.n_seqs : 0;
+    // [FOLDAHEAD] the prefix-free form differs in topology only where the graph would run the separate replay call
+    // (LLAMA_GDN_REPLAY_FOLD=0, or n > 2K): reuse only while it still applies. The folded form (n <= 2K) keeps its
+    // all-zero masked prefix either way (delta-net-base.cpp), so a toggle needs no rebuild there
+    static const bool fold_env = [] {
+        const char * e = getenv("LLAMA_GDN_REPLAY_FOLD");
+        return e == nullptr || strcmp(e, "0") != 0;
+    }();
+    const bool no_prefix = m->get_replay_no_prefix();
+    if (replay_noprefix != no_prefix) {
+        if (!(fold_env && n <= 2 * m->get_n_rs_seq())) {
+            return false;
+        }
+        replay_noprefix = no_prefix; // the counter in fill_s_copy follows the current round
+    }
     replay_len = r;
     ckpt_span  = S;
     s_stale    = z;

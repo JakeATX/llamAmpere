@@ -989,8 +989,14 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
         // round (n < K) re-bases the checkpoint to the start of the ubatch like n == K does: the op
         // emits the state after the prefix as the checkpoint block and the ring keeps only the n new
         // slots (replay_span_new returns n).
-        replay_fold = fold_env && n <= 2 * K && !inp->replay_noprefix;
-        if (inp->replay_noprefix) {
+        // [FOLDAHEAD] W-CINF-2B F1: a prefix-free round ([FOLDAHEAD], every lane's mask all zero) keeps the folded
+        // form. The op skips masked slots (w == 0: the state stays bit-exact), so the all-zero prefix costs only the
+        // mask reads (plus the ring gather the baseline form has too), while the node keeps its prefix count K: the default-on [GDNDIRECT] direct stores and the
+        // [#87] single-consumer state read still plan it, and n <= K still takes the checkpoint block from the op.
+        // Dropping the prefix here cost those two paths on every GDN layer. Only the separate-replay form
+        // (LLAMA_GDN_REPLAY_FOLD=0) still skips its masked replay call below.
+        replay_fold = fold_env && n <= 2 * K;
+        if (inp->replay_noprefix && !replay_fold) {
             // [FOLDAHEAD] every lane's mask is all zero (the accepted prefix was folded into the checkpoint ahead of
             // this round, or nothing is pending): the masked replay would return `s` bit-exact, so it is skipped and
             // `s` (state row or checkpoint row, as s_copy_pair picked it) is the base. n == K: it is also the new
