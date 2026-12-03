@@ -673,7 +673,7 @@ struct common_params {
     int32_t n_batch               =  2048; // logical batch size for prompt processing (must be >=32 to use BLAS)
     int32_t n_ubatch              =   512; // physical batch size for prompt processing (must be >=32 to use BLAS)
     bool    n_ubatch_auto         = false; // fork UBDEFAULT: -ub/-b not given: common_init raises the ceiling on 24 GB cards
-    bool    ub_auto               = true;  // fork (UBALL): --no-ub-auto = fixed -ub/-b (the preset's own values, else the defaults)
+    bool    ub_auto               = true;  // fork (UBALL): --no-ub-auto = the v0.8.0.1 ub rule (presets fixed; no preset / 24dense -np 1 = UBDEFAULT)
     std::string n_ubatch_fixed_why;        // fork (UBALL): why the dynamic ub ceiling is off (log only; empty = auto)
     std::string n_ubatch_cap_src;          // fork (UBALL): source of a preset peak cap (log/report only; empty = arch table)
     int32_t n_keep                =     0; // number of tokens to keep from initial prompt

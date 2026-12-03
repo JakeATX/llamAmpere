@@ -1658,8 +1658,9 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     // fork (UBALL, Jake 12-03: "make dynamic ub the default path. turned off by flag. we can have model specific peak
     // caps"): a card preset runs the dynamic ub ladder from its peak cap on any card (presets are sized per card):
     // the arch table's ub.preset_caps row for this model, else the preset's ub_cap (ub_cap_mu with -np > 1);
-    // LLAMA_UB_CEILING overrides. The boot reserve and fit stay at LLAMA_UB_FIT_ROWS rows. --no-ub-auto,
-    // LLAMA_UBDEFAULT=0 or an explicit -ub/-b keep the fixed -ub/-b (the preset's options = v0.8.0.1).
+    // LLAMA_UB_CEILING overrides. The boot reserve and fit stay at LLAMA_UB_FIT_ROWS rows. An explicit -ub/-b,
+    // LLAMA_UBDEFAULT=0 or --no-ub-auto (= the v0.8.0.1 rule) keep the preset's fixed -ub/-b; 24dense one slot and 24ink
+    // (cap 0) take the arch-table block below, where LLAMA_UB_CEILING only raises (v0.8.0.1 behaviour).
     // preset cap 0 (24dense one slot, 24ink) = the arch table's 24 GB ceiling: the block below, as with no preset
     int32_t preset_ub_cap = 0;
     std::string preset_ub_src;
@@ -1667,7 +1668,7 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
         const auto & card = common_card_preset_get(params.card_preset, params.card_preset_headless);
         preset_ub_cap = params.n_parallel > 1 && card.ub_cap_mu > 0 ? card.ub_cap_mu : card.ub_cap;
         preset_ub_src = "preset " + card.name;
-        if (params.n_ubatch_auto && !ub_fixed_env && common_arch_defaults_enabled()) {
+        if (params.n_ubatch_auto && params.ub_auto && !ub_fixed_env && common_arch_defaults_enabled()) {
             const std::string ub_arch = common_arch_of_model(params.model.path);
             if (const int32_t a = common_arch_preset_ub_cap(ub_arch, card.name); a > 0) {
                 preset_ub_cap = a;
@@ -1685,7 +1686,6 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
                 ceiling = std::max(64, std::min(65536, atoi(e)));                     // may lower the cap too
                 src = "LLAMA_UB_CEILING";
             }
-            params.n_ubatch_cap_src = src;
             const char * ladder = getenv("LLAMA_DEEPCTX_LADDER");
             const bool ladder_on = !ladder || !ladder[0] || strcmp(ladder, "0") != 0;
             if (ceiling > 0 && ceiling != params.n_ubatch && ladder_on && params.n_gpu_layers != 0) {
@@ -1702,6 +1702,7 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
             } else if (!(ladder_on && params.n_gpu_layers != 0)) {
                 src += " (not applied: ladder off or no GPU layers)";
             }
+            params.n_ubatch_cap_src = src;
             const char * fr = getenv("LLAMA_UB_FIT_ROWS"); // same rule as llama-context (out of range = 512)
             const long fr_v = fr && fr[0] ? strtol(fr, nullptr, 10) : 512;
             const int32_t fit_rows = fr_v >= 64 && fr_v <= 65536 ? (int32_t) fr_v : 512;

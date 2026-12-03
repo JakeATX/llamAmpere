@@ -2293,7 +2293,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--ub-auto"},
         {"--no-ub-auto"},
         string_format("dynamic ub ladder from the card preset's / model's peak cap when -ub/-b are not given\n"
-                      "(--no-ub-auto: the v0.8.0.1 rule, presets run their fixed -ub/-b; default: %s)",
+                      "(--no-ub-auto: the v0.8.0.1 rule: presets run their fixed -ub/-b, except one-slot 24dense\n"
+                      "and no preset, which keep the 24 GB per-arch ceiling; default: %s)",
                       params.ub_auto ? "enabled" : "disabled"),
         [](common_params & params, bool value) {
             params.ub_auto = value;

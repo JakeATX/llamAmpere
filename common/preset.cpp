@@ -256,7 +256,9 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
         // caps"): every preset runs the dynamic ub ladder from a peak cap (common_init; the boot reserve and fit stay at
         // LLAMA_UB_FIT_ROWS rows, the ladder halves the rows when they do not fit). A row in the arch table
         // (ub.preset_caps, common/arch-defaults.cpp) overrides the cap for one model; -ub/-b, LLAMA_UB_CEILING win;
-        // --no-ub-auto (LLAMA_ARG_UB_AUTO=0) or LLAMA_UBDEFAULT=0 = the fixed -ub/-b options above (the v0.8.0.1 values).
+        // --no-ub-auto (LLAMA_ARG_UB_AUTO=0) = the v0.8.0.1 rule (the fixed -ub/-b options above; one-slot 24dense keeps the
+        // arch-table ceiling as it did then); LLAMA_UBDEFAULT=0 = fixed options everywhere. Note: INKUB raised the inkling2
+        // table ceiling to 2048, so Inkling with no preset and -c differs from v0.8.0.1 under either switch (INKUB's change).
         // Caps = the measured ceilings until a screen shows a higher one wins (handoffs/UBALL.md, per-preset table).
         // 0 = the model's 24 GB ceiling from the arch table (ceiling_24g/batch_24g on a 24 GB-class card, as with no
         // preset): 24dense one slot (qwen35 2048 = the arg.cpp one-slot rule; models without a row 4096) and 24ink
