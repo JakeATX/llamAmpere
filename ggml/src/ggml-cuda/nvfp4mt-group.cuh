@@ -1,7 +1,7 @@
 #pragma once
 // fork NVMOEGRP: NVFP4 MoE for 9..32 tokens (2-4 users x verify) in one NVFP4MT-style launch pair that streams each
 // touched expert's weights once across all its rows (kernels in nvfp4mt-group-kern.cuh). Per row bit-identical to the
-// <= 8-token NVFP4MT kernel, so to MTSPLIT. GGML_CUDA_NVFP4MT_GROUP=1 opts in (default off); when on it runs before
+// <= 8-token NVFP4MT kernel, so to MTSPLIT. default on (GGML_CUDA_NVFP4MT_GROUP=0 turns it off); when on it runs before
 // MTSPLIT for T = 9..32. GGML_CUDA_NVFP4MT_GROUP_NCAP=8|10|16 (tuning): rows per expert held in shared memory per pass.
 
 #include "nvfp4moe.cuh"

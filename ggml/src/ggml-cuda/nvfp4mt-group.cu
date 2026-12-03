@@ -8,7 +8,8 @@
 static std::atomic<int64_t> g_nvfp4mt_group_launches{0};
 
 bool ggml_cuda_nvfp4mt_group_enabled() {
-    static const bool on = [] { const char * e = getenv("GGML_CUDA_NVFP4MT_GROUP"); return e && atoi(e) != 0; }();
+    // default ON (lossless: KLD 0.000000 at widths 10/20 on RC28); GGML_CUDA_NVFP4MT_GROUP=0 = kill switch (MTSPLIT or older path)
+    static const bool on = [] { const char * e = getenv("GGML_CUDA_NVFP4MT_GROUP"); return e == nullptr || !*e || atoi(e) != 0; }();
     return on;
 }
 

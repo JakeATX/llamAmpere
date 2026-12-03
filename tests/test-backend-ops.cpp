@@ -24959,7 +24959,7 @@ struct test_ink_nvfp4_moe : public test_case {
     static int split_max_tok() {
         // MTSPLIT is default ON in cand8 (kill GGML_CUDA_NVFP4MT_SPLIT=0); PREQ=0 refuses it (ggml_cuda_nvfp4moe_max_tok)
         // NVMOEGRP: GGML_CUDA_NVFP4MT_GROUP=1 also lifts the cap to 32 (with MTSPLIT off too)
-        const bool mt_split = (not_off("GGML_CUDA_NVFP4MT_SPLIT") || switch_on("GGML_CUDA_NVFP4MT_GROUP")) && not_off("GGML_CUDA_NVFP4MT") &&
+        const bool mt_split = (not_off("GGML_CUDA_NVFP4MT_SPLIT") || not_off("GGML_CUDA_NVFP4MT_GROUP")) && not_off("GGML_CUDA_NVFP4MT") &&
             not_off("GGML_CUDA_NVFP4MOE_GORD") && not_off("GGML_CUDA_NVFP4MOE_EXACT") && not_off("GGML_CUDA_NVFP4MOE_PREQ");
         const int cap = mt_split ? 32 : 16;
         const char * e = getenv("GGML_CUDA_NVFP4MOE_MAXT");
@@ -24979,7 +24979,7 @@ struct test_ink_nvfp4_moe : public test_case {
         const char * act = getenv("GGML_CUDA_NVFP4MOE_ACT");
         const bool f32act = act != nullptr && (strcmp(act, "f32") == 0 || strcmp(act, "f16") == 0);
         const char * e = getenv("GGML_CUDA_NVFP4MOE_MAXT");
-        return w_type == GGML_TYPE_NVFP4 && w_dn_type == GGML_TYPE_NVFP4 && switch_on("GGML_CUDA_NVFP4MT_GROUP") &&
+        return w_type == GGML_TYPE_NVFP4 && w_dn_type == GGML_TYPE_NVFP4 && not_off("GGML_CUDA_NVFP4MT_GROUP") &&
             not_off("GGML_CUDA_NVFP4MOE") && not_off("GGML_CUDA_INKGLUE") && not_off("GGML_CUDA_INKGLUE_WSUM") &&
             not_off("GGML_CUDA_NVFP4MT") && not_off("GGML_CUDA_NVFP4MOE_GORD") && not_off("GGML_CUDA_NVFP4MOE_EXACT") &&
             not_off("GGML_CUDA_NVFP4MOE_PREQ") && !planar_on() && !f32act && e == nullptr && !switch_on("GGML_CUDA_WSTABLE") &&

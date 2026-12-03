@@ -13734,7 +13734,7 @@ static int ggml_cuda_try_fuse_ink_nvfp4moe_impl(
     if (!own_sum) {
         return graph_sum();
     }
-    // MTSPLIT (default on, =0 kill switch) or NVMOEGRP (GGML_CUDA_NVFP4MT_GROUP=1) take T > 8
+    // MTSPLIT (default on, =0 kill switch) or NVMOEGRP (default on, GGML_CUDA_NVFP4MT_GROUP=0 kill switch) take T > 8
     bool sum_fallback = T > 8 && (ggml_cuda_nvfp4mt_split_enabled() || ggml_cuda_nvfp4mt_group_enabled());
     if (!is_q8_0 && ggml_cuda_wstable_nvfp4_moe_accepts(cc, K, F, n_used, T)) {
         sum_fallback = true;
