@@ -1077,9 +1077,13 @@ public:
     // (with expected validity at build time) and the epochs a rebuild graph commits when it runs
     bool inklsa_on      = false;
     bool inklsa_rebuild = false;
+    bool inklsa_ragged  = false;
     int64_t inklsa_sj_d = 0;
+    int64_t inklsa_n_tokens = 0;
+    std::vector<uint32_t> inklsa_rag_rows;
     llama_inklsa_inputs inklsa;
     std::vector<std::pair<const ggml_tensor *, bool>> inklsa_kcaches;
+    std::vector<std::pair<const ggml_tensor *, std::vector<bool>>> inklsa_sj_kcaches;
     mutable std::vector<std::pair<const ggml_tensor *, uint64_t>> inklsa_commit;
 
     // INKREL (llama-inklsa.h, default on): split full-attention inputs for wide ubatches
@@ -1767,6 +1771,7 @@ struct llm_graph_context {
     // LLAMA_LSA_BLKLIST: block pick [nbs] and block size for the layer's SJ-KVaRN flash attention node; set by
     // build_attn_lsa_mask_sb, taken and cleared by build_attn_mha (cleared by build_attn if no node took it)
     mutable ggml_tensor * lsa_fa_sel = nullptr;
+    mutable std::vector<ggml_tensor *> lsa_fa_sel_streams;
     mutable int32_t       lsa_fa_blk = 0;
     mutable const ggml_tensor * lsa_fa_m3 = nullptr; // the mask the pick belongs to (attached only to an FA node on it)
     mutable ggml_tensor * lsa_lse     = nullptr;

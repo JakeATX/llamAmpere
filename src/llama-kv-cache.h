@@ -1150,6 +1150,8 @@ public:
     void set_input_sj_src_desc(ggml_tensor * dst, const llama_ubatch * ubatch, int tier) const;
     // multi-stream caches: padded attended position count of each stream of the current ubatch (empty otherwise)
     std::vector<uint32_t> get_sj_kvarn_n_kv_streams() const;
+    // active physical stream IDs of the current ubatch (empty on reserve/single-stream caches; caller treats empty as {0})
+    std::vector<uint32_t> get_active_streams() const;
     int get_sj_kvarn_layer_tier(int32_t il, uint32_t & bits_k, uint32_t & bits_v) const;
     bool has_sj_kvarn_edge_tier() const;
     ggml_tensor * build_sj_kvarn_seal(ggml_context * ctx, ggml_tensor * k_store, ggml_tensor * v_store, ggml_tensor * desc, int32_t il) const;

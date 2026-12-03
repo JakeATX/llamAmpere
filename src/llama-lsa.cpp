@@ -1138,7 +1138,7 @@ void llama_lsa_seq_guard(int32_t seq, bool fresh, bool mixed, bool is_reserve) {
 }
 
 void llama_lsa_idx_invalidate(const ggml_tensor * const * kcaches, size_t n, const char * why, int32_t strm) {
-    llama_inklsa_invalidate(kcaches, n); // INKLSA block-mean index (its own switch, LLAMA_INKLSA)
+    llama_inklsa_invalidate_stream(kcaches, n, strm); // INKLSA block-mean index (stream-isolated for multi-slot SJ-KVaRN)
     static const bool test_skip = lsa_env_i64("LLAMA_LSA_IDX_TEST_SKIP_INVALIDATE", 0) != 0; // negative control only
     // LLAMA_LSA_IDX_TEST_GLOBAL_INVALIDATE=1: old behaviour (any cache's restore/shift invalidates every layer of every
     // context, e.g. the MTP drafter's restore after the main one left SJ-KVaRN dense); negative control only

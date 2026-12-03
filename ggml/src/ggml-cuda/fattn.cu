@@ -3158,7 +3158,8 @@ static bool ggml_cuda_fattn_slowkv_base(const ggml_tensor * dst, const int devic
     GGML_UNUSED(device);
     return false;
 #else
-    return ggml_cuda_info().devices[device].cc == 860 && Q->ne[0] == 256 && K->ne[0] == 256 && V->ne[0] == 256;
+    const int cc = ggml_cuda_info().devices[device].cc;
+    return (cc == 800 || cc == 860) && Q->ne[0] == 256 && K->ne[0] == 256 && V->ne[0] == 256;
 #endif
 }
 
@@ -3271,7 +3272,8 @@ static void ggml_cuda_flash_attn_ext_mma_turbo_dispatch_ncols1_8(ggml_backend_cu
         }();
         const ggml_tensor * K = dst->src[1];
         const ggml_tensor * mask = dst->src[3];
-        if (compact && ggml_cuda_info().devices[ctx.device].cc == 860 &&
+        const int cc = ggml_cuda_info().devices[ctx.device].cc;
+        if (compact && (cc == 800 || cc == 860) &&
                 Q->ne[1] == 5 && Q->ne[3] == 1 && Q->ne[2] == 6*K->ne[2] &&
                 K->ne[3] == 1 && dst->src[2]->ne[3] == 1 &&
                 mask != nullptr && mask->ne[1] >= 5 && mask->ne[2] == 1 && mask->ne[3] == 1) {
