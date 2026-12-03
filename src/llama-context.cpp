@@ -4328,6 +4328,14 @@ void llama_context::sched_reserve(bool suspend_prompt_cache) {
 }
 
 void llama_context::synchronize() {
+    synchronize_impl(true);
+}
+
+void llama_context::synchronize_read() {
+    synchronize_impl(false);
+}
+
+void llama_context::synchronize_impl(bool drain_d1) {
     if (sync_held.load(std::memory_order_acquire)) {
         return; // [#250] PARSAMPLE: outputs are final (synchronized before the hold); readers on several threads
     }
@@ -4336,7 +4344,17 @@ void llama_context::synchronize() {
                                                       bookkeep_perf ? &bookkeep_perf->sync_host_us : nullptr);
     gdn_fold_wait(); // [FOLDAHEAD]
     if (d1) {
-        d1->drain(); // [EXACTHEAD] async d1 rows: every reader and writer of the outputs synchronizes first
+        if (drain_d1 || !d1->async_pending) {
+            d1->drain(); // [EXACTHEAD] async d1 rows: every writer and full-buffer reader synchronizes first
+        } else {
+            // [EXACTHEAD] reader sync with async rows in flight (only LLAMA_D1_FUSED=1 sets them): the pool keeps
+            // rescoring the later rows; d1->on_read_row() waits only when the row read is not done yet
+            static std::atomic<bool> logged{false};
+            if (!logged.exchange(true)) {
+                LLAMA_LOG_WARN("%s: [EXACTHEAD] reader sync ENGAGED: row reads skip the d1 drain while async rows run (LLAMA_D1_FUSED=1)\n", __func__);
+            }
+            ++d1->n_read_nodrain;
+        }
     }
     if (!sched) {
         return;
@@ -16209,7 +16227,7 @@ float * llama_get_logits(llama_context * ctx) {
 float * llama_get_logits_ith(llama_context * ctx, int32_t i) {
     // [SPLITOVL] after a windowed verify decode, wait only for the window that holds row i
     if (!ctx->split_overlap_wait_row(i)) {
-        ctx->synchronize();
+        ctx->synchronize_read(); // [EXACTHEAD] reader
     }
 
     float * res = nullptr;
@@ -16412,43 +16430,43 @@ bool llama_draft_vocab_bypassed(const llama_context * ctx) {
 }
 
 llama_token llama_get_sampled_token_ith(llama_context * ctx, int32_t i) {
-    ctx->synchronize();
+    ctx->synchronize_read(); // [EXACTHEAD] reader
 
     return ctx->get_sampled_token_ith(i);
 }
 
 float * llama_get_sampled_probs_ith(llama_context * ctx, int32_t i) {
-    ctx->synchronize();
+    ctx->synchronize_read(); // [EXACTHEAD] reader
 
     return ctx->get_sampled_probs_ith(i);
 }
 
 float * llama_get_sampled_logits_ith(llama_context * ctx, int32_t i) {
-    ctx->synchronize();
+    ctx->synchronize_read(); // [EXACTHEAD] reader
 
     return ctx->get_sampled_logits_ith(i);
 }
 
 llama_token * llama_get_sampled_candidates_ith(llama_context * ctx, int32_t i) {
-    ctx->synchronize();
+    ctx->synchronize_read(); // [EXACTHEAD] reader
 
     return const_cast<llama_token *>(ctx->get_sampled_candidates_ith(i));
 }
 
 uint32_t llama_get_sampled_candidates_count_ith(llama_context * ctx, int32_t i) {
-    ctx->synchronize();
+    ctx->synchronize_read(); // [EXACTHEAD] reader
 
     return static_cast<uint32_t>(ctx->get_sampled_candidates_count(i));
 }
 
 uint32_t llama_get_sampled_logits_count_ith(llama_context * ctx, int32_t i) {
-    ctx->synchronize();
+    ctx->synchronize_read(); // [EXACTHEAD] reader
 
     return static_cast<uint32_t>(ctx->get_sampled_logits_count(i));
 }
 
 uint32_t llama_get_sampled_probs_count_ith(llama_context * ctx, int32_t i) {
-    ctx->synchronize();
+    ctx->synchronize_read(); // [EXACTHEAD] reader
 
     return static_cast<uint32_t>(ctx->get_sampled_probs_count(i));
 }
@@ -16480,7 +16498,7 @@ llama_bookkeep_context_perf llama_perf_bookkeep_context(const llama_context * ct
 }
 
 llama_sampler_output llama_get_sampler_output_ith(llama_context * ctx, int32_t idx) {
-    ctx->synchronize();
+    ctx->synchronize_read(); // [EXACTHEAD] reader
 
     return ctx->get_sampler_output_ith(idx);
 }

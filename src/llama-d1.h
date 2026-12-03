@@ -152,6 +152,10 @@ struct llama_d1_ctx {
     std::atomic<uint64_t> n_rescored{0};
     std::atomic<uint64_t> n_read_distinct{0};
     std::atomic<uint64_t> n_read_coarse{0};
+    // [EXACTHEAD] LLAMA_D1_FUSED=1 reader sync: reads that skipped the drain, async rows read done / read after a wait
+    std::atomic<uint64_t> n_read_nodrain{0};
+    std::atomic<uint64_t> n_read_async_ready{0};
+    std::atomic<uint64_t> n_read_async_wait{0};
     std::atomic<uint64_t> ns_rescore{0}; // wall of rescore calls (caller thread)
     std::atomic<uint64_t> ns_select{0};  // sum of per-row select time (all threads)
     uint64_t              n_h_mismatch = 0;
