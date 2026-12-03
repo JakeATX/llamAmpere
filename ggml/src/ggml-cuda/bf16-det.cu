@@ -12,7 +12,8 @@
 // (S = 8, 4 or 1, chosen from K alone); each segment is one F32 accumulator over its k in order, and the S partial sums are
 // added in segment order. Nothing depends on N or on a row's position in the batch, so a token row gets the same bits at any
 // batch size. Opt-in: GGML_CUDA_BF16_DET=1 (default off). GGML_CUDA_BF16_DET_MIN_N (default 9) is the smallest token count it
-// takes; decode keeps its own routes. Planar Q8_0 (Q8P) weights and the opt-in WSTABLE grouped Q8_0 route keep their paths.
+// takes; decode keeps its own routes. Planar Q8_0 (Q8P) weights are unpacked first at 9+ tokens and then come here too; at
+// decode sizes they stay on the planar matvec. The opt-in WSTABLE grouped Q8_0 route keeps its path.
 
 #include "bf16-det.cuh"
 
