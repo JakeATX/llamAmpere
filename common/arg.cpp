@@ -1041,8 +1041,8 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     if ((card_name == "24ink" || card_name == "24ink-headless") && !card_np.empty()) {
         const int np = std::atoi(card_np.c_str());
         if (np >= 2 && np <= 4) {
-            LOG_INF("--preset 24ink with -np %d: using the multi-user preset 24ink-mu4 (separate KV per user, drafter off; "
-                    "--card-drafter on keeps it, then set a smaller -c)\n", np);
+            LOG_INF("--preset 24ink with -np %d: using the multi-user preset 24ink-mu4 (separate KV per user; the drafter "
+                    "stays when it fits at this -c, see the estimate line)\n", np);
             card_name = card_name == "24ink" ? "24ink-mu4" : "24ink-mu4-headless";
             card_remap = "24ink-mu4";
         }
@@ -1235,23 +1235,29 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         // fork (INKMU2): 24ink-mu4 keeps the model on the GPU but its 4 x 106K context leaves no room for the drafter
         // (common/preset.cpp): drafter off unless --card-drafter on, as on the small cards
         const bool ink_card = string_ends_with(params.card_preset, "ink") || params.card_preset == "24ink-mu4";
-        // fork (INKMU4X) LLAMA_MU4_DRAFTER=1 (default off): 24ink-mu4 keeps its drafter when the estimate says it fits.
-        // Estimate (MiB) = model file + 631 + 1,449 per 106,496 tokens of -c + drafter (600 + 500 per slot), against
-        // 23,552 - 256. Fitted on RTX 3090 peaks at 4 x 106K with SJ-KVaRN 4/4: 4.4 bpw 2/3/4 slots 17,235 / 18,545 /
-        // 20,133 without and 18,799 / 20,623 / 22,655 with the drafter; 5.4 bpw 4 slots 23,083 without. So a 4.4 bpw
-        // file keeps it at 4 slots, a 5.4 bpw file only up to 2. No estimate (remote model, no file): off, as before.
+        // fork (INKMU4X, default on since CONCFIX/MUREG 12-03) LLAMA_MU4_DRAFTER=0 turns it off: 24ink-mu4 (and 24ink -np 2..4)
+        // keeps its drafter when the estimate says it fits at this -c and slot count (MUREG: drafter off cost ~11% at
+        // 4 users x 3K). Estimate (MiB) = model file + 631 + 1,449 per 106,496 tokens of -c + drafter (600 + 500 per slot),
+        // against 23,552 - 256. Fitted on RTX 3090 peaks at 4 x 106K with SJ-KVaRN 4/4: 4.4 bpw 2/3/4 slots 17,235 /
+        // 18,545 / 20,133 without and 18,799 / 20,623 / 22,655 with the drafter; 5.4 bpw 4 slots 23,083 without. So at the
+        // preset's 4 x 106K a 5.4 bpw file drops it (log says how small -c must be to keep it). No file size: off.
         bool mu4_fit = false;
-        if (const char * e = std::getenv("LLAMA_MU4_DRAFTER"); e && std::string(e) == "1" &&
+        const char * mu4_env = std::getenv("LLAMA_MU4_DRAFTER");
+        if (!(mu4_env && std::string(mu4_env) == "0") &&
                 params.card_preset == "24ink-mu4" && params.card_drafter == "auto" && !spec_off &&
-                params.speculative.draft.mparams.path.compare(0, 7, "@model/") == 0 && !params.model.path.empty()) {
+                params.speculative.has_dft() && !params.model.path.empty()) {
             std::error_code ec;
             const auto bytes = std::filesystem::file_size(params.model.path, ec);
-            if (!ec && params.n_ctx > 0) {
-                const int64_t est = (int64_t) (bytes >> 20) + 631 + (int64_t) params.n_ctx * 1449 / 106496 +
-                    600 + 500 * (int64_t) params.n_parallel;
-                mu4_fit = est <= 23552 - 256;
-                LOG_INF("card preset 24ink-mu4: LLAMA_MU4_DRAFTER=1, estimate %" PRId64 " MiB with the drafter: %s\n", est,
-                        mu4_fit ? "fits, drafter on" : "does not fit, drafter off");
+            if (!ec && params.n_ctx > 0 && params.n_parallel > 0) {
+                const int64_t fixed = (int64_t) (bytes >> 20) + 631 + 600 + 500 * (int64_t) params.n_parallel;
+                const int64_t est   = fixed + (int64_t) params.n_ctx * 1449 / 106496;
+                const int64_t line  = 23552 - 256;
+                mu4_fit = est <= line;
+                const int64_t max_ctx = line > fixed ? (line - fixed) * 106496 / 1449 : 0;
+                LOG_INF("card preset 24ink-mu4: drafter estimate %" PRId64 " MiB at %d slots x %d tokens (-c %d) vs %" PRId64
+                        " MiB: %s (-c %" PRId64 " or less keeps it; LLAMA_MU4_DRAFTER=0 = always off)\n", est,
+                        params.n_parallel, params.n_ctx / params.n_parallel, params.n_ctx, line,
+                        mu4_fit ? "fits, drafter kept" : "does not fit, drafter off", max_ctx);
             }
         }
         if (ink_card && !mu4_fit && (ink24 ? params.card_drafter == "off" : params.card_drafter != "on")) {
@@ -1259,7 +1265,7 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
                 const bool mu4 = params.card_preset == "24ink-mu4";
                 LOG_INF("card preset %s: drafter off (%s; --card-drafter on forces it)\n", params.card_preset.c_str(),
                         params.card_drafter == "off" ? "--card-drafter off" :
-                        mu4 ? "4 x 106K of KV leaves no VRAM for its draft KV and compute buffer" :
+                        mu4 ? "the estimate says its draft KV and compute buffer do not fit at this -c" :
                         "it measured slower at 100K depth on 8/10/12 GB: its VRAM comes out of the expert cache");
                 params.speculative.draft.mparams.path.clear();
                 params.speculative.draft.mparams.hf_file.clear();
@@ -1275,8 +1281,8 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
             } else if (params.speculative.has_dft() && !card_remap.empty()) {
                 // fork (CONCFIX): --preset 24ink -np 2..4 runs 24ink-mu4; the -md in the 24ink command (README) is the
                 // one-slot drafter and does not fit beside 2-4 KV streams, so it is dropped unless --card-drafter on
-                LOG_INF("card preset 24ink-mu4 (from 24ink -np %d): --model-draft dropped (no VRAM for it beside %d KV "
-                        "streams; --card-drafter on keeps it, then set a smaller -c)\n", params.n_parallel, params.n_parallel);
+                LOG_INF("card preset 24ink-mu4 (from 24ink -np %d): --model-draft dropped (it does not fit beside %d KV "
+                        "streams at this -c; a smaller -c keeps it, see the estimate line)\n", params.n_parallel, params.n_parallel);
                 params.speculative.draft.mparams.path.clear();
                 params.speculative.draft.mparams.hf_file.clear();
                 params.speculative.draft.mparams.hf_repo.clear();
