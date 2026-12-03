@@ -8259,6 +8259,21 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
             LLAMA_LOG_WARN("%s: [CACHELOAN] resize back to %.0f MiB: the grown banks did not allocate\n", __func__, moe_cache->size()/1048576.0);
             ok = resume();
         }
+        if (!ok && ink_loan) {
+            // fork (ELASTICON): the boot size did not allocate either (another process took VRAM): a smaller cache from the
+            // free VRAM less the margin, halved up to 3 times, before decode falls back to host experts for the whole cache
+            size_t target = gpu_free();
+            target = target > loan_margin ? target - loan_margin : 0;
+            const size_t size_b = moe_cache->size();
+            for (int i = 0; i < 4 && !ok && target > 0 && target < size_b; ++i, target /= 2) {
+                ok = moe_cache->resize(target) && moe_cache->resume();
+            }
+            if (ok) {
+                grown = false;
+                LLAMA_LOG_WARN("%s: [CACHELOAN] refill below the boot size: %.0f MiB (boot %.0f MiB did not allocate)\n", __func__,
+                        moe_cache->size()/1048576.0, ink_loan_boot/1048576.0);
+            }
+        }
         if (!ok) {
             ink_loan_grown   = false;
             ink_loan_regrown = false;
