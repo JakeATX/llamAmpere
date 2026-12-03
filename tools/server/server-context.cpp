@@ -11003,7 +11003,8 @@ private:
         if (n_thr < 2) {
             return;
         }
-        static const bool d1 = getenv("LLAMA_D1_HEAD") != nullptr && *getenv("LLAMA_D1_HEAD") != '\0';
+        // the d1 head keeps PARSAMPLE off (its row hooks are single-threaded); LLAMA_D1_HEAD=0 means no head (review F8.3)
+        static const bool d1 = [] { const char * e = getenv("LLAMA_D1_HEAD"); return e != nullptr && *e != '\0' && strcmp(e, "0") != 0; }();
         if (d1) {
             return;
         }
