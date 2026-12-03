@@ -11,8 +11,8 @@
 // This kernel computes every output y[t][m] = sum_k W[m][k] * x[t][k] with F32 activations. K is cut into S fixed segments
 // (S = 8, 4 or 1, chosen from K alone); each segment is one F32 accumulator over its k in order, and the S partial sums are
 // added in segment order. Nothing depends on N or on a row's position in the batch, so a token row gets the same bits at any
-// batch size. Opt-in: GGML_CUDA_BF16_DET=1 (default off). GGML_CUDA_BF16_DET_MIN_N (default 9) is the smallest token count it
-// takes; decode keeps its own routes. Planar Q8_0 (Q8P) weights are unpacked first at 9+ tokens and then come here too; at
+// batch size. Opt-in: GGML_CUDA_BF16_DET=1 (tensor-core version below, Ampere+) or =2 (this F32 CUDA-core kernel); default
+// off. GGML_CUDA_BF16_DET_MIN_N (default 9) is the smallest token count it takes; decode keeps its own routes. Planar Q8_0 (Q8P) weights are unpacked first at 9+ tokens and then come here too; at
 // decode sizes they stay on the planar matvec. The opt-in WSTABLE grouped Q8_0 route keeps its path.
 
 #include "bf16-det.cuh"
@@ -117,14 +117,179 @@ static __global__ void k_bf16_det_reduce(const float * __restrict__ P, float * _
     Y[(int64_t) t*sy + m] = v;
 }
 
+// ---- tensor-core version (GGML_CUDA_BF16_DET=1 on Ampere+) ------------------------------------------------------------
+// Activations are rounded to BF16 (round to nearest even) as on the default cuBLAS route; BF16 weights are used as stored,
+// Q8_0 weights enter the MMA as their int8 values (exact in BF16) and each 32-wide block sum is scaled by its f32 d.
+// Every output (t, m) is one mma accumulator over its K segment in fixed k order; the MMA result of a (row, column) pair
+// depends only on that token row, that weight row and the accumulator, so it does not change with N or the token's place.
+static constexpr int BF16TC_TN      = 32;                 // tokens per block: 2 warps x 16
+static constexpr int BF16TC_MB      = 64;                 // weight rows per block: 2 warps x 32 (4 n-tiles of 8)
+static constexpr int BF16TC_TK      = 64;                 // K per shared-memory stage
+static constexpr int BF16TC_THREADS = 128;
+static constexpr int BF16TC_LD      = BF16TC_TK + 8;      // padded row stride (bf16): conflict-free fragment loads
+
+static __device__ __forceinline__ void bf16tc_mma(float * c, const uint32_t a0, const uint32_t a1, const uint32_t a2,
+        const uint32_t a3, const uint32_t b0, const uint32_t b1) {
+#ifdef AMPERE_MMA_AVAILABLE
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#else
+    GGML_UNUSED(c); GGML_UNUSED(a0); GGML_UNUSED(a1); GGML_UNUSED(a2); GGML_UNUSED(a3); GGML_UNUSED(b0); GGML_UNUSED(b1);
+    NO_DEVICE_CODE;
+#endif
+}
+
+template <ggml_type WT>
+static __global__ void __launch_bounds__(BF16TC_THREADS) k_bf16_det_mma(
+        const void * __restrict__ W, const float * __restrict__ X, float * __restrict__ Y,
+        const int M, const int N, const int K, const int kseg, const int64_t sx, const int64_t sy) {
+#ifdef AMPERE_MMA_AVAILABLE
+    __shared__ __align__(16) nv_bfloat16 xs[BF16TC_TN][BF16TC_LD];
+    __shared__ __align__(16) nv_bfloat16 ws[BF16TC_MB][BF16TC_LD];
+    __shared__ float ds[BF16TC_MB][BF16TC_TK/QK8_0];
+
+    const int tid  = threadIdx.x;
+    const int lane = tid % 32;
+    const int warp = tid / 32;
+    const int g    = lane >> 2;
+    const int q    = lane & 3;
+    const int wt   = (warp & 1)*16;    // warp's first token row in the block
+    const int wm   = (warp >> 1)*32;   // warp's first weight row in the block
+    const int t0   = blockIdx.x*BF16TC_TN;
+    const int m0   = blockIdx.y*BF16TC_MB;
+
+    float acc[4][4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            acc[i][j] = 0.0f;
+        }
+    }
+
+    const int kb = blockIdx.z*kseg;
+    const int ke = kb + kseg;          // kseg is a multiple of BF16TC_TK and ke <= K (checked on the host)
+    for (int k0 = kb; k0 < ke; k0 += BF16TC_TK) {
+        for (int e = tid; e < BF16TC_TN*BF16TC_TK/2; e += BF16TC_THREADS) {
+            const int r = e / (BF16TC_TK/2);
+            const int c = 2*(e % (BF16TC_TK/2));
+            const int t = t0 + r;
+            float2 v = make_float2(0.0f, 0.0f);
+            if (t < N) {
+                v = *(const float2 *) (X + (int64_t) t*sx + k0 + c);
+            }
+            *(nv_bfloat162 *) &xs[r][c] = __floats2bfloat162_rn(v.x, v.y);
+        }
+        if constexpr (WT == GGML_TYPE_BF16) {
+            for (int e = tid; e < BF16TC_MB*BF16TC_TK/2; e += BF16TC_THREADS) {
+                const int r = e / (BF16TC_TK/2);
+                const int c = 2*(e % (BF16TC_TK/2));
+                const int m = m0 + r;
+                *(uint32_t *) &ws[r][c] = m < M ? *(const uint32_t *) ((const nv_bfloat16 *) W + (int64_t) m*K + k0 + c) : 0u;
+            }
+        } else {
+            for (int e = tid; e < BF16TC_MB*BF16TC_TK; e += BF16TC_THREADS) {
+                const int r = e / BF16TC_TK;
+                const int c = e % BF16TC_TK;
+                const int m = m0 + r;
+                const block_q8_0 * b = (const block_q8_0 *) W + (int64_t) m*(K/QK8_0) + (k0 + c)/QK8_0;
+                ws[r][c] = __float2bfloat16(m < M ? (float) b->qs[c % QK8_0] : 0.0f);
+            }
+            for (int e = tid; e < BF16TC_MB*(BF16TC_TK/QK8_0); e += BF16TC_THREADS) {
+                const int r = e / (BF16TC_TK/QK8_0);
+                const int j = e % (BF16TC_TK/QK8_0);
+                const int m = m0 + r;
+                ds[r][j] = m < M ? __half2float(((const block_q8_0 *) W)[(int64_t) m*(K/QK8_0) + k0/QK8_0 + j].d) : 0.0f;
+            }
+        }
+        __syncthreads();
+
+        if constexpr (WT == GGML_TYPE_BF16) {
+#pragma unroll
+            for (int kk = 0; kk < BF16TC_TK; kk += 16) {
+                const uint32_t a0 = *(const uint32_t *) &xs[wt + g    ][kk + 2*q];
+                const uint32_t a1 = *(const uint32_t *) &xs[wt + g + 8][kk + 2*q];
+                const uint32_t a2 = *(const uint32_t *) &xs[wt + g    ][kk + 2*q + 8];
+                const uint32_t a3 = *(const uint32_t *) &xs[wt + g + 8][kk + 2*q + 8];
+#pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {
+                    const uint32_t b0 = *(const uint32_t *) &ws[wm + nt*8 + g][kk + 2*q];
+                    const uint32_t b1 = *(const uint32_t *) &ws[wm + nt*8 + g][kk + 2*q + 8];
+                    bf16tc_mma(acc[nt], a0, a1, a2, a3, b0, b1);
+                }
+            }
+        } else {
+#pragma unroll
+            for (int j = 0; j < BF16TC_TK/QK8_0; ++j) {
+                float tmp[4][4];
+#pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {
+                    tmp[nt][0] = tmp[nt][1] = tmp[nt][2] = tmp[nt][3] = 0.0f;
+                }
+#pragma unroll
+                for (int kk = j*QK8_0; kk < (j + 1)*QK8_0; kk += 16) {
+                    const uint32_t a0 = *(const uint32_t *) &xs[wt + g    ][kk + 2*q];
+                    const uint32_t a1 = *(const uint32_t *) &xs[wt + g + 8][kk + 2*q];
+                    const uint32_t a2 = *(const uint32_t *) &xs[wt + g    ][kk + 2*q + 8];
+                    const uint32_t a3 = *(const uint32_t *) &xs[wt + g + 8][kk + 2*q + 8];
+#pragma unroll
+                    for (int nt = 0; nt < 4; ++nt) {
+                        const uint32_t b0 = *(const uint32_t *) &ws[wm + nt*8 + g][kk + 2*q];
+                        const uint32_t b1 = *(const uint32_t *) &ws[wm + nt*8 + g][kk + 2*q + 8];
+                        bf16tc_mma(tmp[nt], a0, a1, a2, a3, b0, b1);
+                    }
+                }
+#pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {
+                    const float d0 = ds[wm + nt*8 + 2*q    ][j];
+                    const float d1 = ds[wm + nt*8 + 2*q + 1][j];
+                    acc[nt][0] = fmaf(d0, tmp[nt][0], acc[nt][0]);
+                    acc[nt][1] = fmaf(d1, tmp[nt][1], acc[nt][1]);
+                    acc[nt][2] = fmaf(d0, tmp[nt][2], acc[nt][2]);
+                    acc[nt][3] = fmaf(d1, tmp[nt][3], acc[nt][3]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    // accumulator layout of m16n8: c0, c1 = (row g, cols 2q, 2q+1), c2, c3 = (row g + 8, same cols); rows = tokens, cols = weight rows
+#pragma unroll
+    for (int nt = 0; nt < 4; ++nt) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int t = t0 + wt + g + (i >> 1)*8;
+            const int m = m0 + wm + nt*8 + 2*q + (i & 1);
+            if (t < N && m < M) {
+                if (gridDim.z == 1) {
+                    Y[(int64_t) t*sy + m] = acc[nt][i];
+                } else {
+                    Y[((int64_t) blockIdx.z*N + t)*M + m] = acc[nt][i];
+                }
+            }
+        }
+    }
+#else
+    GGML_UNUSED(W); GGML_UNUSED(X); GGML_UNUSED(Y); GGML_UNUSED(M); GGML_UNUSED(N); GGML_UNUSED(K); GGML_UNUSED(kseg);
+    GGML_UNUSED(sx); GGML_UNUSED(sy);
+    NO_DEVICE_CODE;
+#endif
+}
+
 static int bf16_det_env(const char * name, int def) {
     const char * e = getenv(name);
     return e != nullptr ? atoi(e) : def;
 }
 
-bool ggml_cuda_bf16_det_enabled() {
-    static const bool v = bf16_det_env("GGML_CUDA_BF16_DET", 0) != 0;
+// GGML_CUDA_BF16_DET: 0 = off (default), 1 = tensor-core kernel on Ampere+ (CUDA-core kernel elsewhere), 2 = CUDA-core F32 kernel
+static int bf16_det_mode() {
+    static const int v = bf16_det_env("GGML_CUDA_BF16_DET", 0);
     return v;
+}
+
+bool ggml_cuda_bf16_det_enabled() {
+    return bf16_det_mode() != 0;
 }
 
 bool ggml_cuda_bf16_det_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
@@ -153,6 +318,39 @@ bool ggml_cuda_bf16_det_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tens
     }
     const int64_t sx = src1->nb[1]/sizeof(float);
     const int64_t sy = dst->nb[1]/sizeof(float);
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    const bool tc = bf16_det_mode() == 1 && ampere_mma_available(cc) && K % BF16TC_TK == 0 && sx % 2 == 0 &&
+        (uintptr_t) src1->data % 8 == 0 && (uintptr_t) src0->data % 4 == 0 && N <= 65535LL*65535LL;
+    if (tc) {
+        // fixed K segments: the count depends on K only (8, 4, 2 or 1 stages of BF16TC_TK each)
+        const int S    = K % (8*BF16TC_TK) == 0 ? 8 : (K % (4*BF16TC_TK) == 0 ? 4 : (K % (2*BF16TC_TK) == 0 ? 2 : 1));
+        const int kseg = (int) (K / S);
+        const dim3 grid((unsigned) ((N + BF16TC_TN - 1)/BF16TC_TN), (unsigned) ((M + BF16TC_MB - 1)/BF16TC_MB), (unsigned) S);
+        ggml_cuda_pool_alloc<float> part(ctx.pool());
+        float * out = (float *) dst->data;
+        if (S > 1) {
+            out = part.alloc((size_t) S*N*M);
+        }
+        if (src0->type == GGML_TYPE_BF16) {
+            k_bf16_det_mma<GGML_TYPE_BF16><<<grid, BF16TC_THREADS, 0, ctx.stream()>>>(src0->data, (const float *) src1->data,
+                out, (int) M, (int) N, (int) K, kseg, sx, sy);
+        } else {
+            k_bf16_det_mma<GGML_TYPE_Q8_0><<<grid, BF16TC_THREADS, 0, ctx.stream()>>>(src0->data, (const float *) src1->data,
+                out, (int) M, (int) N, (int) K, kseg, sx, sy);
+        }
+        if (S > 1) {
+            const int64_t n = N*M;
+            k_bf16_det_reduce<<<(unsigned) ((n + 255)/256), 256, 0, ctx.stream()>>>(out, (float *) dst->data, (int) M, (int) N, S, sy);
+        }
+        CUDA_CHECK(cudaGetLastError());
+        static bool printed_tc = false;
+        if (!printed_tc) {
+            printed_tc = true;
+            fprintf(stderr, "[bf16-det] ENGAGED first launch (tensor core): %s M=%lld K=%lld N=%lld S=%d\n", src0->name,
+                    (long long) M, (long long) K, (long long) N, S);
+        }
+        return true;
+    }
     // K split into S fixed segments: S depends only on K (never on N), so every token row is summed in the same order at
     // any batch size; it gives the small-M products enough blocks to fill the GPU at 512-token ubatches.
     const int S    = K % (8*BF16DET_TK) == 0 ? 8 : (K % (4*BF16DET_TK) == 0 ? 4 : 1);
