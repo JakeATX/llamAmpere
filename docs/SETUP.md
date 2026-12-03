@@ -60,6 +60,31 @@ Bare names work too: `llama-server 24dense -m MODEL`. `llama-cli -p TEXT` still 
 
 24dense and 8dense were re-measured for v0.7.1; 10dense and 12dense keep their v0.7.0.1 measurements; see [the preset checks](../PRESETS_RECHECK.md). These are not full-context fit guarantees. The 24 GB profile keeps f32 recurrent state and supports one to four slots with asymmetric context reservations; `0` gives a slot a share of the remaining pool. The 8/10/12 GB profiles require `-np 1`. TODO: multi-user for small cards (future). All four profiles enable dynamic microbatch sizing, with checks at most every 2 seconds of prompt processing and 10 seconds of decode. Set `LLAMA_DEEPCTX_LADDER=0` for static sizing. The microbatch ceilings are 2048 for 24dense with one slot (1024 with `-np 2` to `4`) and 512/512/256 for 12/10/8dense; an explicit `-ub` or `LLAMA_ARG_UBATCH` overrides the ceiling. The 8 GB profile uses the accepted F2 settings: reserve 7 rows, stage strips on, CUDA graphs off, 1% buffer growth, and mean chunks on. This build includes the reserve reader. Copy defaults off; earlier 8 GB measurements used copy on, so final measurements must be repeated with copy off. Packed masks remain opt-in. Eligible window-0 paths select DSJ/RM24H automatically, with `--no-spec-draft-sjkvarn` as the opt-out; 24dense with one slot drafts with window 0, gdn-replay off and adaptive depth 3 to 7, so it selects that path; with `-np 2` to `4` it uses the multi-user values (window 4096, gdn-replay on, depth 4 to 5). Context and memory fit depend on the model and overrides.
 
+### Several requests at once
+
+Every card preset starts with one slot (`--parallel 1`), because one slot is the fastest setting for one user. With one
+slot, a second request waits until the first one is done; the server logs `card preset <name>: 1 slot` at start and
+`all 1 slot(s) busy: request N waits for a free slot` when that happens. Agents and chat front ends that send several
+requests at once need more slots:
+
+```bash
+# Qwen3.8 27B, 24 GB card: 4 slots sharing one 262,144-token pool
+llama-server --preset 24dense -m /path/to/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI4.gguf -np 4
+# one long-context user plus two others (a reserved 262,144 slot and two slots sharing the rest)
+llama-server --preset 24dense -m /path/to/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI4.gguf -np 3 -c 352256 --slot-ctx 262144,0,0
+# Inkling 2 Mini, 24 GB card: up to 4 users, 106,496 tokens each, separate KV per user, drafter off
+llama-server --preset 24ink-mu4 -m /path/to/Inkling-2-Mini-ATX-NVFP4Q8-5.4bpw.gguf
+```
+
+- `-np N` on 24dense switches the drafter to its multi-user settings (window 4096, depth 4 to 5), so one user alone
+  runs a little slower than with the one-slot preset. Total output with several users at once is higher.
+- From v0.8.0.4, `--preset 24ink -np 2` to `-np 4` uses the 24ink-mu4 settings; earlier releases refuse to start and
+  name `--preset 24ink-mu4`. Inkling with several users is still being sped up: each user runs well below one-user
+  speed, and the total gain over one user is small today.
+- The 8, 10, 12 and 16 GB presets serve one request at a time (`-np` above 1 is refused); multi-user on small cards is
+  planned.
+- Without a preset, `llama-server` picks 4 slots on its own, as stock llama.cpp does.
+
 ### Looped Qwen3.8 27B files
 
 Looped files run the middle layers 24 to 39 more than once per token (loop design by Jason Titus). `LLAMA_LOOP_PASSES`
