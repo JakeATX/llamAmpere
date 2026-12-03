@@ -38,7 +38,8 @@ static __device__ __forceinline__ float bf16det_w(const void * __restrict__ W, c
 template <ggml_type WT>
 static __global__ void __launch_bounds__(BF16DET_THREADS) k_bf16_det_mm(
         const void * __restrict__ W, const float * __restrict__ X, float * __restrict__ Y,
-        const int M, const int N, const int K, const int64_t sx, const int64_t sy) {
+        const int M, const int N, const int K, const int kseg, const int64_t sx, const int64_t sy) {
+    // blockIdx.z = K segment [kb, ke): its partial sum goes to Y + z*N*M (row stride M) when gridDim.z > 1
     __shared__ float xs[BF16DET_TN][BF16DET_TK + 1];
     __shared__ float ws[BF16DET_MB][BF16DET_TK + 1];
 
@@ -54,8 +55,10 @@ static __global__ void __launch_bounds__(BF16DET_THREADS) k_bf16_det_mm(
         acc[i] = 0.0f;
     }
 
-    for (int k0 = 0; k0 < K; k0 += BF16DET_TK) {
-        const int kn = min(BF16DET_TK, K - k0);
+    const int kb = blockIdx.z*kseg;
+    const int ke = min(K, kb + kseg);
+    for (int k0 = kb; k0 < ke; k0 += BF16DET_TK) {
+        const int kn = min(BF16DET_TK, ke - k0);
         for (int e = tid; e < BF16DET_TN*BF16DET_TK; e += BF16DET_THREADS) {
             const int r = e / BF16DET_TK;
             const int c = e % BF16DET_TK;
@@ -86,10 +89,30 @@ static __global__ void __launch_bounds__(BF16DET_THREADS) k_bf16_det_mm(
         for (int i = 0; i < BF16DET_TPT; ++i) {
             const int t = t0 + tq + i*(BF16DET_THREADS/BF16DET_MB);
             if (t < N) {
-                Y[(int64_t) t*sy + m] = acc[i];
+                if (gridDim.z == 1) {
+                    Y[(int64_t) t*sy + m] = acc[i];
+                } else {
+                    Y[((int64_t) blockIdx.z*N + t)*M + m] = acc[i];
+                }
             }
         }
     }
+}
+
+// fixed-order sum of the K-segment partials: ((p0 + p1) + p2) + ...
+static __global__ void k_bf16_det_reduce(const float * __restrict__ P, float * __restrict__ Y, const int M, const int N,
+        const int S, const int64_t sy) {
+    const int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= (int64_t) N*M) {
+        return;
+    }
+    const int t = (int) (i / M);
+    const int m = (int) (i % M);
+    float v = P[i];
+    for (int z = 1; z < S; ++z) {
+        v += P[(int64_t) z*N*M + i];
+    }
+    Y[(int64_t) t*sy + m] = v;
 }
 
 static int bf16_det_env(const char * name, int def) {
@@ -128,13 +151,26 @@ bool ggml_cuda_bf16_det_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tens
     }
     const int64_t sx = src1->nb[1]/sizeof(float);
     const int64_t sy = dst->nb[1]/sizeof(float);
-    const dim3 grid((unsigned) ((N + BF16DET_TN - 1)/BF16DET_TN), (unsigned) ((M + BF16DET_MB - 1)/BF16DET_MB), 1);
+    // K split into S fixed segments: S depends only on K (never on N), so every token row is summed in the same order at
+    // any batch size; it gives the small-M products enough blocks to fill the GPU at 512-token ubatches.
+    const int S    = K % (8*BF16DET_TK) == 0 ? 8 : (K % (4*BF16DET_TK) == 0 ? 4 : 1);
+    const int kseg = (int) (K / S);
+    const dim3 grid((unsigned) ((N + BF16DET_TN - 1)/BF16DET_TN), (unsigned) ((M + BF16DET_MB - 1)/BF16DET_MB), (unsigned) S);
+    ggml_cuda_pool_alloc<float> part(ctx.pool());
+    float * out = (float *) dst->data;
+    if (S > 1) {
+        out = part.alloc((size_t) S*N*M);
+    }
     if (src0->type == GGML_TYPE_BF16) {
         k_bf16_det_mm<GGML_TYPE_BF16><<<grid, BF16DET_THREADS, 0, ctx.stream()>>>(src0->data, (const float *) src1->data,
-            (float *) dst->data, (int) M, (int) N, (int) K, sx, sy);
+            out, (int) M, (int) N, (int) K, kseg, sx, sy);
     } else {
         k_bf16_det_mm<GGML_TYPE_Q8_0><<<grid, BF16DET_THREADS, 0, ctx.stream()>>>(src0->data, (const float *) src1->data,
-            (float *) dst->data, (int) M, (int) N, (int) K, sx, sy);
+            out, (int) M, (int) N, (int) K, kseg, sx, sy);
+    }
+    if (S > 1) {
+        const int64_t n = N*M;
+        k_bf16_det_reduce<<<(unsigned) ((n + 255)/256), 256, 0, ctx.stream()>>>(out, (float *) dst->data, (int) M, (int) N, S, sy);
     }
     CUDA_CHECK(cudaGetLastError());
     static bool printed = false;
