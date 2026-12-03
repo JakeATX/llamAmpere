@@ -9,6 +9,12 @@ The "What's new" sections of earlier releases, moved here from the README as the
   33 tokens/s at a ~96K-token prompt (below 40; `LLAMA_LOOP_PASSES=1` or `2` is faster). `16dense` keeps the KV cache on
   the card and does not start with a looped file at 3 passes; use `12dense` on 16 GB cards for looped files. `LLAMA_LOOP_LSA=0` turns it
   off; files that are not looped, and `24dense`, are unchanged (same tokens as v0.8.0.1).
+- 12 GB looped file, corrected context: on a 12 GB card with no display (`--preset 12dense-headless`), 3 passes fit
+  180,224 tokens (about 38-40 tokens/s, at or below our 40 tokens/s bar) and 2 passes fit 262,144 (about 54 tokens/s).
+  With a display on the card, 3 passes do not fit; use the stock 12 GB file. The v0.8.0.1 notes (262,144 at 3 passes)
+  understated the peak memory. RTX 3090 at 300 W limited to 12,288 MiB, ~96K-token agentic chat, one run per row.
+- Inkling 2 Mini, `24ink`: prompts are read 7-9% faster (chunk size 2048 where memory allows), slightly lower KLD
+  (0.004621 -> 0.004334 on the 24 GB file). `LLAMA_INK_UBAUTO=0` keeps the fixed chunk size 1024.
 
 ## What's new in v0.8.0.1
 
