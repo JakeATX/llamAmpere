@@ -122,8 +122,11 @@ void llama_kv_cache::elastic_require(uint32_t n_pos) {
     if (free >= need + keep && elastic_fit(n_pos, false)) {
         return;
     }
-    if (elastic_make_room && elastic_make_room(need + keep > free ? need + keep - free : need) && elastic_fit(n_pos, false)) {
-        return;
+    if (elastic_make_room) { // ELASTICON rev2: retry the map whatever make_room returns (it may free enough short of its target)
+        elastic_make_room(need + keep > free ? need + keep - free : (size_t(64) << 20));
+        if (elastic_fit(n_pos, false)) {
+            return;
+        }
     }
     if (keep > 0 && free >= need && elastic_fit(n_pos, false)) {
         return;
@@ -212,7 +215,9 @@ bool llama_context::elastic_kv_make_room(size_t bytes) {
 }
 
 bool llama_context::elastic_kv_evict(size_t want_free) {
-    if (!moe_cache || moe_cache->suspended()) {
+    // only with the cache loan and the prompt streamer: their refill sizes the cache again (each prompt, and every 64 decode
+    // calls while it is suspended); without them an evicted cache would stay small or off for the rest of the process
+    if (!moe_cache || moe_cache->suspended() || !ink_loan || !ink_stream) {
         return false;
     }
     const int64_t t0   = ggml_time_us();
@@ -231,7 +236,10 @@ bool llama_context::elastic_kv_evict(size_t want_free) {
         auto reg   = ggml_backend_dev_backend_reg(dev);
         auto trim  = (trim_fn)  ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_pool_trim");
         auto reset = (reset_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_graph_reset");
-        if (reset && reset(backend) && trim) {
+        if (reset && !reset(backend)) {
+            return false; // a graph still holds the banks: nothing is freed (as elastic_kv_shrink_compute)
+        }
+        if (trim) {
             trim(backend);
         }
     }
@@ -244,8 +252,8 @@ bool llama_context::elastic_kv_evict(size_t want_free) {
     const size_t free1 = elastic_gpu_free(backend_ptrs, backend_tsplit_sampler); // after the pool trim
     const size_t short_b = free1 < want_free ? want_free - free1 : 0;
     moe_cache->suspend();
-    // the smallest cut that covers the shortfall; a size under the cache's floor (one expert set per bank) is refused
-    // by resize(): then the next larger sizes, else the cache stays suspended (no banks)
+    // the smallest cut that covers the shortfall; resize() refuses a size under the cache's floor (one expert set per bank):
+    // then the cache stays suspended (no banks). A resume that does not allocate is retried at half the size, 3 times.
     bool ok = false;
     if (short_b > 0 && size0 > short_b + slack) {
         size_t target = size0 - short_b - slack;
@@ -262,6 +270,8 @@ bool llama_context::elastic_kv_evict(size_t want_free) {
     }
     ink_loan_grown     = false;
     ink_loan_regrown   = false;
+    // no ink_swa_set(false) here: under LLAMA_INK_SWA_GROW=1 that grows the window cache back to its boot cells, i.e. takes
+    // VRAM while the KV is short; the window stays at its decode size until the next refill decides
     sched_need_reserve = true;
     const size_t free2 = elastic_gpu_free(backend_ptrs, backend_tsplit_sampler);
     LLAMA_LOG_WARN("%s: [ELASTICKV] EVICT: MoE cache %.0f -> %.0f MiB%s (boot size %.0f MiB) for %.0f MiB the KV records lack; free %.0f -> %.0f MiB (%.1f ms)\n",
@@ -391,7 +401,12 @@ bool llama_context::elastic_kv_prepare(const llama_batch_ext & batch) {
         if (room > 0) {
             elastic_kv_make_room_loan(room); // the margin: give-backs only (ELASTICON: no eviction below the boot size for it)
         }
-        if (!kv->elastic_fit(n_pos, false) && !(elastic_kv_make_room(need) && kv->elastic_fit(n_pos, false))) {
+        // ELASTICON rev2: ask for the shortfall only (want_free = free + shortfall), and retry the map whatever make_room says
+        if (!kv->elastic_fit(n_pos, false)) {
+            const size_t free_m = elastic_gpu_free(backend_ptrs, backend_tsplit_sampler);
+            elastic_kv_make_room(need > free_m ? need - free_m : (size_t(64) << 20));
+        }
+        if (!kv->elastic_fit(n_pos, false)) {
             LLAMA_LOG_ERROR("%s: [ELASTICKV] no VRAM to map the KV records for %u positions\n", __func__, n_pos);
             return false;
         }

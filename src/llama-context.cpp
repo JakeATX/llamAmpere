@@ -8266,7 +8266,7 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
             target = target > loan_margin ? target - loan_margin : 0;
             const size_t size_b = moe_cache->size();
             for (int i = 0; i < 4 && !ok && target > 0 && target < size_b; ++i, target /= 2) {
-                ok = moe_cache->resize(target) && moe_cache->resume();
+                ok = moe_cache->resize(target) && resume(); // the refill's own upload path (pinned staging, timed)
             }
             if (ok) {
                 grown = false;
