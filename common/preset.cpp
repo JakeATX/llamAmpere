@@ -252,6 +252,23 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
             ink24.options.push_back({"--spec-draft-threads-batch", "1"});
         }
         std::vector<common_card_preset> cards {large, large16, medium, small, tiny, ink8, ink10, ink12, ink24, ink24mu4};
+        // fork (UBALL, Jake 12-03: "make dynamic ub the default path. turned off by flag. we can have model specific peak
+        // caps"): every preset runs the dynamic ub ladder from a peak cap (common_init; the boot reserve and fit stay at
+        // LLAMA_UB_FIT_ROWS rows, the ladder halves the rows when they do not fit). A row in the arch table
+        // (ub.preset_caps, common/arch-defaults.cpp) overrides the cap for one model; -ub/-b, LLAMA_UB_CEILING win;
+        // --no-ub-auto (LLAMA_ARG_UB_AUTO=0) or LLAMA_UBDEFAULT=0 = the fixed -ub/-b options above (the v0.8.0.1 values).
+        // Caps = the measured ceilings until a screen shows a higher one wins (handoffs/UBALL.md, per-preset table).
+        // 0 = the model's 24 GB ceiling from the arch table (ceiling_24g/batch_24g on a 24 GB-class card, as with no
+        // preset): 24dense one slot (qwen35 2048 = the arg.cpp one-slot rule; models without a row 4096) and 24ink
+        // (INKUB: inkling2 2048, 1024 when the fit leaves < LLAMA_INK_UB2048_MIB). 24dense several slots 1024;
+        // 16/12/10/8dense 512 (UB512); 8ink/10ink 1024 (UBCEIL2048 LOSS: decode -6.6%/-5.6% at 2048, the expert cache
+        // shrinks); 12ink 2048 (INKSTREAM X2); 24ink-mu4 512 (MU100K-FIT).
+        for (auto & card : cards) {
+            const std::string & n = card.name;
+            card.ub_cap    = n == "24dense" || n == "24ink" ? 0 : n == "12ink" ? 2048 :
+                             n == "8ink" || n == "10ink" ? 1024 : 512;
+            card.ub_cap_mu = n == "24dense" ? 1024 : 0;
+        }
         // fork (PRESET-CEILINGS): LLAMA_PRESET_UB_CEILING=<rows> (opt-in, 64..4096; unset, 0 or out of range = the table
         // values) raises the -ub ceiling of every small-card preset and of 24dense to <rows>, and -b with it; a preset
         // already at or above <rows> keeps its value. With the dynamic ub ladder (on in every preset) the boot reserve
@@ -277,6 +294,13 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
                             val = std::to_string(rows);
                             changed = true;
                         }
+                    }
+                    if (card.ub_cap > 0 && card.ub_cap < rows) { // UBALL: the dynamic path's caps follow the raised -ub
+                        card.ub_cap = rows;
+                        changed = true;
+                    }
+                    if (card.ub_cap_mu > 0 && card.ub_cap_mu < rows) {
+                        card.ub_cap_mu = rows;
                     }
                     if (changed) {
                         ceiled.push_back(card.name);

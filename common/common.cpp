@@ -1654,7 +1654,68 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     // costs no context, KV or expert cache: prompt rows above it come from free memory or the unused KV tail.
     // fork DEFPATH: LLAMA_UBDEFAULT=0 skips this block (pre-UBDEFAULT -ub/-b); the per-arch values come from the table.
     const char * ubdefault_env = getenv("LLAMA_UBDEFAULT");
-    if (params.n_ubatch_auto && !(ubdefault_env && ubdefault_env[0] == '0')) {
+    const bool ub_fixed_env = ubdefault_env && ubdefault_env[0] == '0';
+    // fork (UBALL, Jake 12-03: "make dynamic ub the default path. turned off by flag. we can have model specific peak
+    // caps"): a card preset runs the dynamic ub ladder from its peak cap on any card (presets are sized per card):
+    // the arch table's ub.preset_caps row for this model, else the preset's ub_cap (ub_cap_mu with -np > 1);
+    // LLAMA_UB_CEILING overrides. The boot reserve and fit stay at LLAMA_UB_FIT_ROWS rows. --no-ub-auto,
+    // LLAMA_UBDEFAULT=0 or an explicit -ub/-b keep the fixed -ub/-b (the preset's options = v0.8.0.1).
+    // preset cap 0 (24dense one slot, 24ink) = the arch table's 24 GB ceiling: the block below, as with no preset
+    int32_t preset_ub_cap = 0;
+    std::string preset_ub_src;
+    if (!params.card_preset.empty()) {
+        const auto & card = common_card_preset_get(params.card_preset, params.card_preset_headless);
+        preset_ub_cap = params.n_parallel > 1 && card.ub_cap_mu > 0 ? card.ub_cap_mu : card.ub_cap;
+        preset_ub_src = "preset " + card.name;
+        if (params.n_ubatch_auto && !ub_fixed_env && common_arch_defaults_enabled()) {
+            const std::string ub_arch = common_arch_of_model(params.model.path);
+            if (const int32_t a = common_arch_preset_ub_cap(ub_arch, card.name); a > 0) {
+                preset_ub_cap = a;
+                preset_ub_src = "arch " + ub_arch + " x preset " + card.name;
+            }
+        }
+    }
+    if (!params.card_preset.empty() && (preset_ub_cap > 0 || !params.n_ubatch_auto || ub_fixed_env)) {
+        const auto & card = common_card_preset_get(params.card_preset, params.card_preset_headless);
+        const int32_t fixed_ub = params.n_ubatch, fixed_b = params.n_batch;
+        if (params.n_ubatch_auto && !ub_fixed_env) {
+            int32_t ceiling = preset_ub_cap;
+            std::string src = preset_ub_src;
+            if (const char * e = getenv("LLAMA_UB_CEILING"); e && e[0]) {
+                ceiling = std::max(64, std::min(65536, atoi(e)));
+                src = "LLAMA_UB_CEILING";
+            }
+            const char * ladder = getenv("LLAMA_DEEPCTX_LADDER");
+            const bool ladder_on = !ladder || !ladder[0] || strcmp(ladder, "0") != 0;
+            if (ceiling > 0 && ceiling != params.n_ubatch && ladder_on && params.n_gpu_layers != 0) {
+                if (ceiling > params.n_ubatch) {
+                    // the draft contexts have no ladder of their own: an auto draft ub keeps the fixed ub (speculative.cpp)
+                    params.speculative.draft.n_ubatch_auto_cap = params.n_ubatch;
+                }
+                const std::string from = " --ubatch-size " + std::to_string(params.n_ubatch);
+                if (const size_t pos = params.card_preset_flags.find(from); pos != std::string::npos) {
+                    params.card_preset_flags.replace(pos, from.size(), " --ubatch-size " + std::to_string(ceiling));
+                }
+                params.n_ubatch = ceiling;
+                params.n_batch  = std::max(params.n_batch, ceiling);
+            } else if (!(ladder_on && params.n_gpu_layers != 0)) {
+                src += " (not applied: ladder off or no GPU layers)";
+            }
+            const char * fr = getenv("LLAMA_UB_FIT_ROWS");
+            const int32_t fit_rows = std::max(64, fr && fr[0] ? atoi(fr) : 512);
+            std::string steps = std::to_string(params.n_ubatch);
+            for (int32_t r = params.n_ubatch / 2; r >= fit_rows; r /= 2) {
+                steps += ">" + std::to_string(r);
+            }
+            LOG_INF("card preset %s: dynamic ub ceiling %d rows (%s), -b %d; ladder %s (halves when the rows do not fit, "
+                    "fit/boot reserve %d rows); fixed path -ub %d -b %d (--no-ub-auto / LLAMA_UBDEFAULT=0)\n",
+                    card.name.c_str(), params.n_ubatch, src.c_str(), params.n_batch, steps.c_str(),
+                    std::min(fit_rows, params.n_ubatch), fixed_ub, fixed_b);
+        } else {
+            LOG_INF("card preset %s: fixed -ub %d -b %d (%s; dynamic cap %d, 0 = arch 24 GB table)\n", card.name.c_str(),
+                    fixed_ub, fixed_b, ub_fixed_env ? "LLAMA_UBDEFAULT=0" : params.n_ubatch_fixed_why.c_str(), preset_ub_cap);
+        }
+    } else if (params.n_ubatch_auto && !ub_fixed_env) {
         size_t min_total = 0;
         auto consider = [&](ggml_backend_dev_t dev) {
             if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {

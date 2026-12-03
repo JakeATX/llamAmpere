@@ -41,6 +41,7 @@ int32_t common_arch_ub_ceiling_24g(const std::string & arch, bool * needs_ctx);
 
 // the table's -b for a 24 GB-class card (0 = UBDEFAULT rule)
 int32_t common_arch_batch_24g(const std::string & arch);
+int32_t common_arch_preset_ub_cap(const std::string & arch, const std::string & preset); // UBALL: 0 = no per-model row
 
 // the table's best card preset of this arch for a 24 GB-class card or a smaller one ("" = no row / no preset)
 std::string common_arch_best_preset(const std::string & arch, bool card_24g);

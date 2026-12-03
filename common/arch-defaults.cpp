@@ -279,6 +279,15 @@ int32_t common_arch_ub_ceiling_24g(const std::string & arch, bool * needs_ctx) {
     return row ? (*row)["ub"].value("ceiling_24g", 4096) : 4096;
 }
 
+// fork (UBALL): ub.preset_caps {"<preset>": rows}: this model's peak ub on that card preset (0 = no row: the preset's cap)
+int32_t common_arch_preset_ub_cap(const std::string & arch, const std::string & preset) {
+    const json * row = arch_row(arch);
+    if (!row || !(*row)["ub"].contains("preset_caps")) {
+        return 0;
+    }
+    return (*row)["ub"]["preset_caps"].value(preset, 0);
+}
+
 int32_t common_arch_batch_24g(const std::string & arch) {
     const json * row = arch_row(arch);
     return row ? (*row)["ub"].value("batch_24g", 0) : 0;

@@ -1390,11 +1390,17 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
             return found != arg_to_options.end() &&
                 (explicit_options.count(found->second.first) || found->second.first->has_value_from_env());
         };
-        params.n_ubatch_auto = !given("--ubatch-size") && !given("--batch-size") && !params.embedding &&
-                ctx_arg.ex != LLAMA_EXAMPLE_PERPLEXITY && ctx_arg.ex != LLAMA_EXAMPLE_IMATRIX &&
-                (params.card_preset.empty() || (params.card_preset == "24dense" && params.n_parallel == 1) ||
-                 (params.card_preset == "24ink" && params.n_parallel == 1 &&
-                 !(std::getenv("LLAMA_INK_UBAUTO") && std::getenv("LLAMA_INK_UBAUTO")[0] == '0')));
+        // fork (UBALL, Jake 12-03): every card preset takes the auto path too (its peak cap, common_init);
+        // --no-ub-auto (LLAMA_ARG_UB_AUTO=0) keeps the fixed -ub/-b (preset values = v0.8.0.1). LLAMA_INK_UBAUTO=0
+        // (INKUB) still pins 24ink alone.
+        const char * ink_ubauto = std::getenv("LLAMA_INK_UBAUTO");
+        params.n_ubatch_fixed_why =
+            given("--ubatch-size") || given("--batch-size") ? "-ub/-b given" :
+            !params.ub_auto ? "--no-ub-auto" :
+            params.card_preset == "24ink" && ink_ubauto && ink_ubauto[0] == '0' ? "LLAMA_INK_UBAUTO=0" :
+            params.embedding || ctx_arg.ex == LLAMA_EXAMPLE_PERPLEXITY || ctx_arg.ex == LLAMA_EXAMPLE_IMATRIX ?
+                "embedding/perplexity/imatrix" : "";
+        params.n_ubatch_auto = params.n_ubatch_fixed_why.empty();
     }
 
     common_dflash_w78_default(params);
@@ -2281,6 +2287,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.n_ubatch = value;
         }
     ).set_env("LLAMA_ARG_UBATCH"));
+    add_opt(common_arg(
+        {"--ub-auto"},
+        {"--no-ub-auto"},
+        string_format("dynamic ub ladder from the card preset's / model's peak cap when -ub/-b are not given\n"
+                      "(--no-ub-auto: the fixed -ub/-b of the preset, or the defaults; default: %s)",
+                      params.ub_auto ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.ub_auto = value;
+        }
+    ).set_env("LLAMA_ARG_UB_AUTO"));
     add_opt(common_arg(
         {"--keep"}, "N",
         string_format("number of tokens to keep from the initial prompt (default: %d, -1 = all)", params.n_keep),
