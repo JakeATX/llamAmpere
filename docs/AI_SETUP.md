@@ -42,12 +42,13 @@ Use the card's total memory from step 1:
 | Card memory | Preset | Notes |
 |---|---|---|
 | 24 GB (3090, 3090 Ti, A5000) | `24dense` | up to four users |
+| 16 GB (RTX A4000, RTX 3080 Ti Laptop 16 GB) | `16dense` | one user; uses the 12 GB file with the KV cache on the card |
 | 12 GB (3060 12 GB, 3080 12 GB) | `12dense` | one user; add `headless` if no display uses the card |
 | 10 GB (3080 10 GB) | `10dense` | one user |
 | 8 GB (3060 Ti, 3070, 3070 Ti) | `8dense` | one user, headless only (no display on the card) |
 
-Other sizes (16 GB or 20 GB cards such as the A4000 or A4500) have no preset: ask the user which one to try rather
-than picking one yourself.
+Other sizes (20 GB cards such as the A4500) have no preset: ask the user which one to try rather than picking one
+yourself.
 
 Each preset needs its own model file. Take the file for the chosen preset from the **Quick start: pick your
 card** section of the repository README for the release you build. Do not mix a preset with another preset's file.
@@ -76,14 +77,14 @@ If the build fails, show the user the first error, not the last lines.
 python3 -m venv .venv && . .venv/bin/activate   # never use pip --break-system-packages
 pip install -U huggingface_hub                   # gives the `hf` command
 hf download jakeatx/<repository> <file>.gguf --local-dir models
-# 24 GB preset (P76 AI4): hf download jakeatx/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI4 qwen3.8-27b-Swift1.5-Uncensored-ATX-AI4.gguf --local-dir models
-# 8/10/12 GB presets: also the LSA map, into the same folder
-hf download jakeatx/<repository> lsa-qwen38-27b-d2048.gguf --local-dir models
+# 24 GB preset (4.2 bits per weight): hf download jakeatx/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI4 qwen3.8-27b-Swift1.5-Uncensored-ATX-AI4.gguf --local-dir models
+# 8/10/12/16 GB presets: also the LSA map, into the same folder (it is in the 12 GB and 8 GB repos)
+hf download jakeatx/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI3 lsa-qwen38-27b-d2048.gguf --local-dir models
 # 8 GB preset: also the small MTP drafter, into the same folder
-hf download jakeatx/<repository> mtp-dm.gguf --local-dir models
+hf download jakeatx/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI2-8GB mtp-dm.gguf --local-dir models
 ```
 
-The 8, 10 and 12 GB presets stop at start and name the missing file if `lsa-qwen38-27b-d2048.gguf` (and, for 8 GB,
+The 8, 10, 12 and 16 GB presets stop at start and name the missing file if `lsa-qwen38-27b-d2048.gguf` (and, for 8 GB,
 `mtp-dm.gguf`) is not beside the model file. Use the files listed on the model page.
 
 Check the free disk from step 1 against the file size on the model page first.
