@@ -1681,10 +1681,11 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
         if (params.n_ubatch_auto && !ub_fixed_env) {
             int32_t ceiling = preset_ub_cap;
             std::string src = preset_ub_src;
-            if (const char * e = getenv("LLAMA_UB_CEILING"); e && e[0]) {
-                ceiling = std::max(64, std::min(65536, atoi(e)));
+            if (const char * e = getenv("LLAMA_UB_CEILING"); e && e[0] && atoi(e) > 0) { // 0 / garbage = unset
+                ceiling = std::max(64, std::min(65536, atoi(e)));                     // may lower the cap too
                 src = "LLAMA_UB_CEILING";
             }
+            params.n_ubatch_cap_src = src;
             const char * ladder = getenv("LLAMA_DEEPCTX_LADDER");
             const bool ladder_on = !ladder || !ladder[0] || strcmp(ladder, "0") != 0;
             if (ceiling > 0 && ceiling != params.n_ubatch && ladder_on && params.n_gpu_layers != 0) {
@@ -1701,8 +1702,9 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
             } else if (!(ladder_on && params.n_gpu_layers != 0)) {
                 src += " (not applied: ladder off or no GPU layers)";
             }
-            const char * fr = getenv("LLAMA_UB_FIT_ROWS");
-            const int32_t fit_rows = std::max(64, fr && fr[0] ? atoi(fr) : 512);
+            const char * fr = getenv("LLAMA_UB_FIT_ROWS"); // same rule as llama-context (out of range = 512)
+            const long fr_v = fr && fr[0] ? strtol(fr, nullptr, 10) : 512;
+            const int32_t fit_rows = fr_v >= 64 && fr_v <= 65536 ? (int32_t) fr_v : 512;
             std::string steps = std::to_string(params.n_ubatch);
             for (int32_t r = params.n_ubatch / 2; r >= fit_rows; r /= 2) {
                 steps += ">" + std::to_string(r);

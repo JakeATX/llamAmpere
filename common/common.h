@@ -675,6 +675,7 @@ struct common_params {
     bool    n_ubatch_auto         = false; // fork UBDEFAULT: -ub/-b not given: common_init raises the ceiling on 24 GB cards
     bool    ub_auto               = true;  // fork (UBALL): --no-ub-auto = fixed -ub/-b (the preset's own values, else the defaults)
     std::string n_ubatch_fixed_why;        // fork (UBALL): why the dynamic ub ceiling is off (log only; empty = auto)
+    std::string n_ubatch_cap_src;          // fork (UBALL): source of a preset peak cap (log/report only; empty = arch table)
     int32_t n_keep                =     0; // number of tokens to keep from initial prompt
     int32_t n_chunks              =    -1; // max number of chunks to process (-1 = unlimited)
     int32_t n_parallel            =     1; // number of parallel sequences to decode

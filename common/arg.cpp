@@ -1391,12 +1391,14 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
                 (explicit_options.count(found->second.first) || found->second.first->has_value_from_env());
         };
         // fork (UBALL, Jake 12-03): every card preset takes the auto path too (its peak cap, common_init);
-        // --no-ub-auto (LLAMA_ARG_UB_AUTO=0) keeps the fixed -ub/-b (preset values = v0.8.0.1). LLAMA_INK_UBAUTO=0
+        // --no-ub-auto (LLAMA_ARG_UB_AUTO=0) = the v0.8.0.1 rule: presets keep their fixed -ub/-b, while no preset and
+        // one-slot 24dense keep the 24 GB UBDEFAULT ceiling (LLAMA_UBDEFAULT=0 turns that off too). LLAMA_INK_UBAUTO=0
         // (INKUB) still pins 24ink alone.
         const char * ink_ubauto = std::getenv("LLAMA_INK_UBAUTO");
+        const bool v0801_auto = params.card_preset.empty() || (params.card_preset == "24dense" && params.n_parallel == 1);
         params.n_ubatch_fixed_why =
             given("--ubatch-size") || given("--batch-size") ? "-ub/-b given" :
-            !params.ub_auto ? "--no-ub-auto" :
+            !params.ub_auto && !v0801_auto ? "--no-ub-auto" :
             params.card_preset == "24ink" && ink_ubauto && ink_ubauto[0] == '0' ? "LLAMA_INK_UBAUTO=0" :
             params.embedding || ctx_arg.ex == LLAMA_EXAMPLE_PERPLEXITY || ctx_arg.ex == LLAMA_EXAMPLE_IMATRIX ?
                 "embedding/perplexity/imatrix" : "";
@@ -2291,7 +2293,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--ub-auto"},
         {"--no-ub-auto"},
         string_format("dynamic ub ladder from the card preset's / model's peak cap when -ub/-b are not given\n"
-                      "(--no-ub-auto: the fixed -ub/-b of the preset, or the defaults; default: %s)",
+                      "(--no-ub-auto: the v0.8.0.1 rule, presets run their fixed -ub/-b; default: %s)",
                       params.ub_auto ? "enabled" : "disabled"),
         [](common_params & params, bool value) {
             params.ub_auto = value;

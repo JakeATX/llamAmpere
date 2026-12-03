@@ -282,10 +282,11 @@ int32_t common_arch_ub_ceiling_24g(const std::string & arch, bool * needs_ctx) {
 // fork (UBALL): ub.preset_caps {"<preset>": rows}: this model's peak ub on that card preset (0 = no row: the preset's cap)
 int32_t common_arch_preset_ub_cap(const std::string & arch, const std::string & preset) {
     const json * row = arch_row(arch);
-    if (!row || !(*row)["ub"].contains("preset_caps")) {
+    if (!row || !(*row)["ub"].contains("preset_caps") || !(*row)["ub"]["preset_caps"].is_object()) {
         return 0;
     }
-    return (*row)["ub"]["preset_caps"].value(preset, 0);
+    const json & caps = (*row)["ub"]["preset_caps"];
+    return caps.contains(preset) && caps[preset].is_number_integer() ? caps[preset].get<int32_t>() : 0;
 }
 
 int32_t common_arch_batch_24g(const std::string & arch) {
@@ -548,8 +549,10 @@ void common_arch_defaults_report(const common_params & params, const llama_model
         } else {
             const bool same = (int32_t) ub == best && (best_b == 0 || (int32_t) nb == best_b);
             const std::string why = string_format("best -ub %d%s%s (%s)", best, best_b ? string_format(" -b %d", best_b).c_str() : "",
-                    needs_ctx ? ", needs -c" : "", params.n_ubatch_auto ? "auto" : "-ub/-b or preset given");
-            add(same ? "ON" : (params.n_ubatch_auto ? "OFF" : "OVERRIDE"), "ub ceiling (24 GB)", v, why);
+                    needs_ctx ? ", needs -c" : "", !params.n_ubatch_auto ? "-ub/-b or preset given" :
+                    params.n_ubatch_cap_src.empty() ? "auto" : ("cap from " + params.n_ubatch_cap_src).c_str());
+            add(same ? "ON" : (params.n_ubatch_auto && params.n_ubatch_cap_src.empty() ? "OFF" : "OVERRIDE"),
+                "ub ceiling (24 GB)", v, why);
             if (!same) differ.push_back("ub ceiling");
         }
     }
