@@ -7611,6 +7611,21 @@ private:
                     if (slot == nullptr) {
                         // if no slot is available, we defer this task for processing later
                         SRV_DBG("no slot is available, defer task, id_task = %d\n", id_task);
+                        // fork (CONCFIX): say at the default log level that requests are waiting for a slot (at most once a
+                        // minute; deferred tasks come back here on every retry), with the flag that adds slots
+                        {
+                            static std::atomic<int64_t> t_busy_log_us{0};
+                            const int64_t t_now_us  = ggml_time_us();
+                            int64_t       t_last_us = t_busy_log_us.load();
+                            if ((t_last_us == 0 || t_now_us - t_last_us > 60 * 1000 * 1000) &&
+                                    t_busy_log_us.compare_exchange_strong(t_last_us, t_now_us)) {
+                                SRV_INF("all %d slot(s) busy: request %d waits for a free slot (%zu queued)%s%s\n",
+                                        params_base.n_parallel, id_task, queue_tasks.queue_tasks_deferred_size() + 1,
+                                        params_base.n_parallel == 1 ? "; " : "",
+                                        params_base.n_parallel == 1 ?
+                                            common_card_preset_multiuser_hint(params_base.card_preset).c_str() : "");
+                            }
+                        }
                         queue_tasks.defer(std::move(task));
                         break;
                     }
