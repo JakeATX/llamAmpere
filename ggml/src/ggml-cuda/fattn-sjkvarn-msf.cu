@@ -1158,7 +1158,27 @@ static void msf_launch(
     const size_t shared = shared_bytes(NT, KW, NSTAGE);
 
     int32_t pb_arr[GGML_SJKVARN_MAX_STREAMS] = {};
-    const int parallel_blocks = msf_compute_pb(nsm, ctas, (int) K->ne[2], n_kv_s, ns, max_nkv, pb_arr);
+    int parallel_blocks = msf_compute_pb(nsm, ctas, (int) K->ne[2], n_kv_s, ns, max_nkv, pb_arr);
+    if (ggml_cuda_sj_wavefill_enabled()) {
+        const int pb_before = parallel_blocks;
+        int active_before = 0;
+        for (int s = 0; s < ns; ++s) {
+            active_before += (int) K->ne[2] * pb_arr[s];
+        }
+        int active_after = 0;
+        parallel_blocks = ggml_cuda_sj_wavefill_ms_split(
+            nsm, ctas, (int) K->ne[2], n_kv_s, ns, max_nkv, UNIT, D,
+            ggml_nrows(dst), ggml_cuda_info().devices[id].smpb, pb_arr, &active_after);
+        if (parallel_blocks != pb_before) {
+            char kname[64];
+            snprintf(kname, sizeof(kname), "sj_kvarn_msf_%s_w%d_n%d_r%d",
+                     compact ? "c" : "rows", max_warps, NSTAGE, (int) rot);
+            const double wave_cap = (double) (nsm * std::max(1, ctas));
+            ggml_cuda_sj_wavefill_log_once(
+                kname, (int) K->ne[2] * ns, pb_before, parallel_blocks,
+                (double) active_before / wave_cap, (double) active_after / wave_cap);
+        }
+    }
 
     sj_kvarn_msf_args args = {};
     for (int s = 0; s < ns; ++s) {

@@ -32,9 +32,13 @@
 #include "wstable-farattn.cuh"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <limits>
+#include <mutex>
+#include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 // kv_rows (upstream FLASH_ATTN_EXT K/V row lists) lives in src[9] in this tree (upstream uses src[5], taken by SJ-KVaRN).
@@ -5436,4 +5440,94 @@ bool ggml_cuda_flash_attn_ext_supported(int device, const ggml_tensor * dst) {
         return ggml_cuda_flash_attn_ext_sj_kvarn_supported(cc, dst);
     }
     return ggml_cuda_get_best_fattn_kernel(device, dst) != BEST_FATTN_KERNEL_NONE;
+}
+
+namespace {
+
+std::atomic<int> g_sj_wavefill_override{-1};
+
+struct sj_fattn_occ_key {
+    int          device;
+    const void * kernel;
+    int          nthreads;
+    size_t       nbytes_shared;
+
+    bool operator==(const sj_fattn_occ_key & o) const {
+        return device == o.device && kernel == o.kernel && nthreads == o.nthreads && nbytes_shared == o.nbytes_shared;
+    }
+};
+
+struct sj_fattn_occ_hash {
+    size_t operator()(const sj_fattn_occ_key & k) const {
+        size_t h = std::hash<const void *>{}(k.kernel);
+        h ^= std::hash<int>{}(k.device)          + 0x9e3779b9u + (h << 6) + (h >> 2);
+        h ^= std::hash<int>{}(k.nthreads)        + 0x9e3779b9u + (h << 6) + (h >> 2);
+        h ^= std::hash<size_t>{}(k.nbytes_shared) + 0x9e3779b9u + (h << 6) + (h >> 2);
+        return h;
+    }
+};
+
+} // namespace
+
+extern "C" int ggml_backend_cuda_set_sj_wavefill(int mode) {
+    const int norm = mode < 0 ? -1 : (mode > 0 ? 1 : 0);
+    return g_sj_wavefill_override.exchange(norm, std::memory_order_relaxed);
+}
+
+bool ggml_cuda_sj_wavefill_enabled() {
+    const int ov = g_sj_wavefill_override.load(std::memory_order_relaxed);
+    if (ov >= 0) {
+        return ov != 0;
+    }
+    const char * e = getenv("GGML_CUDA_SJ_WAVEFILL");
+    return e != nullptr && *e != '\0' && atoi(e) != 0;
+}
+
+int ggml_cuda_fattn_cached_occupancy(int device, const void * kernel, int nthreads, size_t nbytes_shared) {
+    static std::mutex mtx;
+    static std::unordered_map<sj_fattn_occ_key, int, sj_fattn_occ_hash> cache;
+    const sj_fattn_occ_key key { device, kernel, nthreads, nbytes_shared };
+    {
+        std::lock_guard<std::mutex> lock(mtx);
+        auto it = cache.find(key);
+        if (it != cache.end()) {
+            return it->second;
+        }
+    }
+    int blocks = 0;
+    const int prev_dev = ggml_cuda_get_device();
+    if (prev_dev != device) {
+        ggml_cuda_set_device(device);
+    }
+    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, kernel, nthreads, nbytes_shared));
+    if (prev_dev != device) {
+        ggml_cuda_set_device(prev_dev);
+    }
+    {
+        std::lock_guard<std::mutex> lock(mtx);
+        cache[key] = blocks;
+    }
+    return blocks;
+}
+
+void ggml_cuda_sj_wavefill_log_once(
+        const char * kernel_name, int tiles, int splits_before, int splits_after,
+        double waves_before, double waves_after) {
+    if (splits_before == splits_after) {
+        return;
+    }
+    static std::mutex mtx;
+    static std::vector<std::pair<std::string, int>> seen;
+    const std::string kname = kernel_name ? kernel_name : "unknown";
+    {
+        std::lock_guard<std::mutex> lock(mtx);
+        for (const auto & entry : seen) {
+            if (entry.second == tiles && entry.first == kname) {
+                return;
+            }
+        }
+        seen.emplace_back(kname, tiles);
+    }
+    GGML_LOG_WARN("[SJ-WAVEFILL] kernel %s tiles %d splits %d -> %d (waves %.2f -> %.2f)\n",
+                  kname.c_str(), tiles, splits_before, splits_after, waves_before, waves_after);
 }

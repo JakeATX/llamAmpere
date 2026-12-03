@@ -1947,7 +1947,8 @@ void launch_fattn(
     const int warp_size = WARP_SIZE,
     float * partial_dst = nullptr, float2 * partial_meta = nullptr,
     const int parallel_blocks_override = 0, const bool async_kv_preload = false, const int sj_fill_kv_splits = 0,
-    const bool skip_dead_tiles = false, const int sj_fill_route = SJ_FILL_ROUTE_STREAM
+    const bool skip_dead_tiles = false, const int sj_fill_route = SJ_FILL_ROUTE_STREAM,
+    const char * sj_kernel_name = nullptr
 ) {
     if constexpr (compact_q5g6) {
         GGML_ASSERT(stream_k && !use_sparse && dst->src[0]->ne[1] == 5 && dst->src[0]->ne[3] == 1);
@@ -2181,9 +2182,18 @@ void launch_fattn(
         nb23 = 0;
     }
 
+    const bool sj_wavefill_active = is_sj_kvarn && !stream_k && !output_partial && parallel_blocks_override == 0 &&
+        sj_fill_kv_splits > 0 && !ggml_cuda_sj_fill_enabled() && ggml_cuda_sj_wavefill_enabled();
+
     const dim3 block_dim(warp_size, nwarps, 1);
     int max_blocks_per_sm = 1; // Max. number of active blocks limited by occupancy.
-    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&max_blocks_per_sm, fattn_kernel, block_dim.x * block_dim.y * block_dim.z, nbytes_shared));
+    if (sj_wavefill_active) {
+        max_blocks_per_sm = ggml_cuda_fattn_cached_occupancy(
+            id, reinterpret_cast<const void *>(fattn_kernel),
+            block_dim.x * block_dim.y * block_dim.z, nbytes_shared);
+    } else {
+        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&max_blocks_per_sm, fattn_kernel, block_dim.x * block_dim.y * block_dim.z, nbytes_shared));
+    }
     GGML_ASSERT(max_blocks_per_sm > 0);
     int parallel_blocks = max_blocks_per_sm;
 
@@ -2300,10 +2310,35 @@ void launch_fattn(
                                   parallel_blocks != sj_fill_default);
         }
 
+        // Wave-filling KV split count (GGML_CUDA_SJ_WAVEFILL=1, default off):
+        // Smallest split count whose last wave is >= 97% full within KV-tile and combine-cost caps.
+        int sj_wf_before = 0;
+        if (sj_wavefill_active) {
+            const bool has_lse = ggml_flash_attn_ext_get_lse(KQV) != nullptr;
+            sj_wf_before = has_lse ? std::max(parallel_blocks, 2) : parallel_blocks;
+            parallel_blocks = ggml_cuda_sj_wavefill_split(
+                nsm, max_blocks_per_sm, ntiles_dst, n_kv, nbatch_fa,
+                (int) K->ne[2], DV, ggml_nrows(KQV), ggml_cuda_info().devices[id].smpb,
+                has_lse ? 2 : 1);
+        }
+
         // fork (LSA compensation): an LSE output (src[9]) is written by the parallel-block combine, so keep >= 2 blocks
         if (ggml_flash_attn_ext_get_lse(KQV) != nullptr) {
             GGML_ASSERT(!output_partial && ntiles_KV >= 2 && "FA LSE output needs the parallel-block combine");
             parallel_blocks = std::max(parallel_blocks, 2);
+        }
+
+        if (sj_wavefill_active && parallel_blocks != sj_wf_before) {
+            static const char * route_names[SJ_FILL_ROUTE_N] = {
+                "sj_kvarn_stream", "sj_kvarn_tile", "sj_kvarn_fast", "sj_kvarn_w8"
+            };
+            const int r = (sj_fill_route >= 0 && sj_fill_route < SJ_FILL_ROUTE_N) ? sj_fill_route : 0;
+            const char * kname = sj_kernel_name != nullptr ? sj_kernel_name : route_names[r];
+            const double wave_cap = (double) blocks_per_wave;
+            ggml_cuda_sj_wavefill_log_once(
+                kname, ntiles_dst, sj_wf_before, parallel_blocks,
+                (double) (int64_t(ntiles_dst) * sj_wf_before) / wave_cap,
+                (double) (int64_t(ntiles_dst) * parallel_blocks) / wave_cap);
         }
 
         if (output_partial) {

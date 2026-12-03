@@ -19193,6 +19193,136 @@ static void add_sj_kvarn_ms_cases(std::vector<std::unique_ptr<test_case>> & case
     add_ms(9, 24, 4, 12, 300, GGML_TYPE_TQ6_0, true, 1, 4, true);
 }
 
+// Wave-filling KV split count (GGML_CUDA_SJ_WAVEFILL=1) correctness and bit-exact repeat tests.
+// Forces wave-fill on via the CUDA test override setter ("ggml_backend_cuda_set_sj_wavefill")
+// during backend evaluation, verifies repeat bit-identity on the same graph, and restores the prior mode.
+struct test_flash_attn_ext_sj_wavefill : public test_flash_attn_ext_sj_kvarn {
+    using set_wf_fn_t = int (*)(int);
+    const int64_t n_kv_case;
+    ggml_tensor * last_out     = nullptr;
+    set_wf_fn_t   set_wf_fn    = nullptr;
+    int           prev_wf_mode = -1;
+    bool          wf_active    = false;
+
+    static int64_t sealed_groups_128(int64_t n_kv) {
+        return std::max<int64_t>(0, (n_kv - 128 - 256) / 128);
+    }
+
+    test_flash_attn_ext_sj_wavefill(
+            int64_t n_q, int64_t n_kv, int ns = 0, bool ms_node = false,
+            std::vector<int64_t> n_kv_list = {}, int rot_mode = 1, bool lse = false)
+        : test_flash_attn_ext_sj_kvarn(
+              n_q, 24, 4, sealed_groups_128(n_kv), 256,
+              /*row_mask=*/false, /*attn_options=*/false, GGML_TYPE_TQ6_0,
+              /*S=*/128, /*f16_sink=*/true, GGML_TYPE_F32, 4, 4, rot_mode, ns),
+          n_kv_case(n_kv) {
+        ms_single = ms_node;
+        ms_n_kv   = std::move(n_kv_list);
+        lse_out   = lse;
+    }
+
+    ~test_flash_attn_ext_sj_wavefill() override {
+        if (wf_active && set_wf_fn != nullptr) {
+            set_wf_fn(prev_wf_mode);
+            wf_active = false;
+        }
+    }
+
+    std::string vars() override {
+        return test_flash_attn_ext_sj_kvarn::vars() + ",wavefill=1,n_kv=" + std::to_string(n_kv_case);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        last_out = test_flash_attn_ext_sj_kvarn::build_graph(ctx);
+        return last_out;
+    }
+
+    void before_backend_eval(ggml_backend_t backend) override {
+        if (ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend))) {
+            set_wf_fn = (set_wf_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_set_sj_wavefill");
+            if (set_wf_fn != nullptr) {
+                prev_wf_mode = set_wf_fn(1);
+                wf_active = true;
+            }
+        }
+    }
+
+    bool verify_backend_result(ggml_backend_t backend) override {
+        bool ok = true;
+        if (wf_active && gf != nullptr && last_out != nullptr) {
+            ggml_backend_synchronize(backend);
+            const size_t nb = ggml_nbytes(last_out);
+            std::vector<uint8_t> first(nb), second(nb);
+            ggml_backend_tensor_get(last_out, first.data(), 0, nb);
+            if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) {
+                printf("[SJ-WAVEFILL] repeat graph compute failed ");
+                ok = false;
+            } else {
+                ggml_backend_synchronize(backend);
+                ggml_backend_tensor_get(last_out, second.data(), 0, nb);
+                if (memcmp(first.data(), second.data(), nb) != 0) {
+                    printf("[SJ-WAVEFILL] repeat run not bit-identical ");
+                    ok = false;
+                }
+            }
+        }
+        if (wf_active && set_wf_fn != nullptr) {
+            set_wf_fn(prev_wf_mode);
+            wf_active = false;
+        }
+        return ok;
+    }
+};
+
+static void add_sj_wavefill_cases(std::vector<std::unique_ptr<test_case>> & cases) {
+    // Single-stream and per-stream multi-sequence cases (op_desc: FLASH_ATTN_EXT; 24dense Qwen 27B shape: D=256, GQA=6, 4/4).
+    for (int64_t n_q : {1, 4, 5, 6, 7, 8}) {
+        cases.emplace_back(new test_flash_attn_ext_sj_wavefill(n_q, 4096, 0, false));
+    }
+    for (int64_t n_q : {1, 6}) {
+        cases.emplace_back(new test_flash_attn_ext_sj_wavefill(n_q, 4096, 4, false));
+    }
+    for (int64_t n_q : {1, 4, 6, 8}) {
+        cases.emplace_back(new test_flash_attn_ext_sj_wavefill(n_q, 65536, 0, false));
+    }
+    cases.emplace_back(new test_flash_attn_ext_sj_wavefill(6, 65536, 3, false));
+    for (int64_t n_q : {1, 6}) {
+        cases.emplace_back(new test_flash_attn_ext_sj_wavefill(n_q, 65536, 4, false));
+    }
+    cases.emplace_back(new test_flash_attn_ext_sj_wavefill(6, 65536, 0, false, {}, 1, true));  // LSE min_pb=2 guard
+    cases.emplace_back(new test_flash_attn_ext_sj_wavefill(6, 65536, 0, false, {}, 0, false)); // non-rotated combine
+    for (int64_t n_q : {1, 6, 8}) {
+        cases.emplace_back(new test_flash_attn_ext_sj_wavefill(n_q, 131072, 0, false));
+    }
+    for (int64_t n_q : {1, 6}) {
+        cases.emplace_back(new test_flash_attn_ext_sj_wavefill(n_q, 131072, 4, false));
+    }
+
+    // Multi-stream single-node cases (op_desc: FLASH_ATTN_EXT_SJKVARN_MS; MS/MSF when enabled, per-stream fallback otherwise).
+    for (int64_t n_q : {1, 4, 6, 8}) {
+        cases.emplace_back(new test_flash_attn_ext_sj_wavefill(n_q, 4096, 4, true, {4096, 4096, 4096, 4096}));
+    }
+    for (int64_t n_q : {1, 6}) {
+        cases.emplace_back(new test_flash_attn_ext_sj_wavefill(n_q, 4096,  3, true, {4096, 4096, 4096}));
+        cases.emplace_back(new test_flash_attn_ext_sj_wavefill(n_q, 65536, 2, true, {65536, 65536}));
+    }
+    // 3 equal users (tiles=12): wave-fill lifts pb 13 -> 27 (waves 0.95 -> 1.98) on 82 SMs at 64K and 128K.
+    for (int64_t n_q : {1, 4, 6, 8}) {
+        cases.emplace_back(new test_flash_attn_ext_sj_wavefill(n_q, 65536, 3, true, {65536, 65536, 65536}));
+    }
+    cases.emplace_back(new test_flash_attn_ext_sj_wavefill(6, 65536, 3, true, {65536, 65536, 65536}, 1, true));
+    for (int64_t n_q : {1, 6}) {
+        cases.emplace_back(new test_flash_attn_ext_sj_wavefill(n_q, 65536,  4, true, {65536, 65536, 65536, 65536}));
+        cases.emplace_back(new test_flash_attn_ext_sj_wavefill(n_q, 131072, 3, true, {131072, 131072, 131072}));
+        cases.emplace_back(new test_flash_attn_ext_sj_wavefill(n_q, 131072, 4, true, {131072, 131072, 131072, 131072}));
+    }
+    // Heterogeneous 4-user lengths: default ceil rounding spills to 1.02 waves (2.4% tail); wave-fill rescues to 0.93 / 1.98 waves.
+    cases.emplace_back(new test_flash_attn_ext_sj_wavefill(1, 65536,  4, true, {65536, 51200, 51200, 32768}));
+    cases.emplace_back(new test_flash_attn_ext_sj_wavefill(6, 65536,  4, true, {65536, 51200, 51200, 32768}));
+    cases.emplace_back(new test_flash_attn_ext_sj_wavefill(1, 131072, 4, true, {131072, 102400, 102400, 65536}));
+    cases.emplace_back(new test_flash_attn_ext_sj_wavefill(6, 131072, 4, true, {131072, 102400, 102400, 65536}));
+}
+
 // GGML_OP_SJKVARN_SEAL: CUDA sealer must reproduce the CPU records byte for byte (max_nmse_err 0)
 struct test_sj_kvarn_seal : public test_case {
     const int64_t D, G, hkv, n_groups;
@@ -27060,6 +27190,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         add_v78_cases(test_cases, false);
         return test_cases;
     }
+    if (getenv("GGML_TEST_SJ_WAVEFILL") != nullptr) {
+        add_sj_wavefill_cases(test_cases);
+        return test_cases;
+    }
     if (getenv("GGML_TEST_INKGROUP") != nullptr) {
         add_inkgroup_cases(test_cases);
         return test_cases;
@@ -32283,6 +32417,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             n_q, 24, 4, 1, 1037, false, false, GGML_TYPE_TQ6_0, 128, true, GGML_TYPE_F32, 4, 4, 1));
     }
     add_sj_kvarn_ms_cases(test_cases, false);
+    add_sj_wavefill_cases(test_cases);
     add_v78_cases(test_cases, false);
     test_cases.emplace_back(new test_sj_kvarn_seal_dyn(256, 128, 4, 128, 384, 128 + 5*128, 128 + 7*128, 9, 3, 4, 4, 16, GGML_TYPE_TQ6_0, GGML_TYPE_F32, true));
     test_cases.emplace_back(new test_sj_kvarn_seal_dyn(256, 128, 4, 128, 384, 128 + 0*128, 128 + 2*128, 9, 3, 4, 4, 16, GGML_TYPE_TQ6_0, GGML_TYPE_F32, true));
@@ -38153,6 +38288,7 @@ static int run_sjkvarn_ms_guards_check() {
         "GGML_SJKVARN_LIVE_STRIPS",
         "GGML_SJKVARN_LIVE_RECORDS",
         "GGML_CUDA_SJ_FILL",
+        "GGML_CUDA_SJ_WAVEFILL",
         "GGML_SJKVARN_FAST",
         "GGML_SJKVARN_FAST_MIN_NQ",
         "GGML_SJKVARN_FUSED_ROT_SEPARATE",
@@ -38367,6 +38503,12 @@ static int run_sjkvarn_ms_guards_check() {
         check(eval_case(tc_only, "C1 MS=1 W=448 body+tail compute"), "C1 MS=1 W=448 body+tail compute");
         check(eval_case(tc_fb,   "C1 MS=1 W=320 compute"),           "C1 MS=1 W=320 compute");
 
+        // MS must stay engaged (not decline) under GGML_CUDA_SJ_WAVEFILL=1.
+        set_env("GGML_CUDA_SJ_WAVEFILL", "1");
+        check(ggml_backend_dev_supports_op(dev_gpu, fa_only),          "C1 MS=1 WAVEFILL=1 stays engaged");
+        check(eval_case(tc_only, "C1 MS=1 WAVEFILL=1 compute"),        "C1 MS=1 WAVEFILL=1 compute");
+        set_env("GGML_CUDA_SJ_WAVEFILL", nullptr);
+
         run_env_decline_matrix("C1", "GGML_SJKVARN_MS", "0", fa_only, fa_fb);
         run_mask_align_declines("C1", "GGML_SJKVARN_MS", fa_only);
 
@@ -38405,6 +38547,12 @@ static int run_sjkvarn_ms_guards_check() {
         set_env("GGML_SJKVARN_MSF", "1");
         check(eval_case(tc_only, "C2 MSF=1 W=448 body+tail compute"), "C2 MSF=1 W=448 body+tail compute");
         check(eval_case(tc_fb,   "C2 MSF=1 W=320 compute"),           "C2 MSF=1 W=320 compute");
+
+        // MSF must stay engaged (not decline) under GGML_CUDA_SJ_WAVEFILL=1.
+        set_env("GGML_CUDA_SJ_WAVEFILL", "1");
+        check(ggml_backend_dev_supports_op(dev_gpu, fa_only),          "C2 MSF=1 WAVEFILL=1 stays engaged");
+        check(eval_case(tc_only, "C2 MSF=1 WAVEFILL=1 compute"),       "C2 MSF=1 WAVEFILL=1 compute");
+        set_env("GGML_CUDA_SJ_WAVEFILL", nullptr);
 
         // GGML_SJKVARN_FAST exact stock parity: 0/2/3 decline; unset/1/4/-1 engage mode 1; FAST_MIN_NQ=6 declines at n_q=5.
         const std::vector<std::pair<const char *, bool>> fast_cases = {

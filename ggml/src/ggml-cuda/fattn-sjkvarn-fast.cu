@@ -927,11 +927,14 @@ static fattn_kernel_t get_fast_kernel() {
 template <int W, bool rot, int fast_mode, bool evict>
 static void launch_ci_w(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     fattn_kernel_t kernel = get_fast_kernel<W, 3, rot, true, fast_mode, true, evict>();
+    char kname[64];
+    snprintf(kname, sizeof(kname), "sj_kvarn_fast_ci_w%d_m%d_r%d", W, fast_mode, (int) rot);
     launch_fattn<D, NCOLS2, NCOLS2>(
         ctx, dst, kernel, W, shared_bytes_ci(W), UNIT,
         /*need_f16_K=*/false, /*need_f16_V=*/false, /*stream_k=*/false, /*use_sparse=*/false,
         WARP_SIZE, nullptr, nullptr, /*parallel_blocks_override=*/0,
-        /*async_kv_preload=*/false, /*sj_fill_kv_splits=*/1);
+        /*async_kv_preload=*/false, /*sj_fill_kv_splits=*/1,
+        /*skip_dead_tiles=*/false, /*sj_fill_route=*/SJ_FILL_ROUTE_FAST, /*sj_kernel_name=*/kname);
 }
 
 template <bool rot>
@@ -987,12 +990,15 @@ static void launch_fast_nstage(ggml_backend_cuda_context & ctx, ggml_tensor * ds
         GGML_LOG_INFO("SJKVARN FAST: mode=%d warps=%d compact=%d rot=%d nstage=%d -> %d CTA/SM (regs %d, local %zu B)\n",
             fast_mode, NT*KW, (int) compact, (int) rot, nstage, ctas, attr.numRegs, attr.localSizeBytes);
     }
+    char kname[64];
+    snprintf(kname, sizeof(kname), "sj_kvarn_fast_%s_w%d_m%d_n%d_r%d",
+             compact ? "c" : "rows", max_warps, fast_mode, nstage, (int) rot);
     launch_fattn<D, NCOLS2, NCOLS2>(
         ctx, dst, kernel, NT*KW, shared_bytes(NT, KW, nstage), UNIT,
         /*need_f16_K=*/false, /*need_f16_V=*/false, /*stream_k=*/false, /*use_sparse=*/false,
         WARP_SIZE, nullptr, nullptr, /*parallel_blocks_override=*/0,
         /*async_kv_preload=*/false, /*sj_fill_kv_splits=*/KW,
-        /*skip_dead_tiles=*/false, /*sj_fill_route=*/SJ_FILL_ROUTE_FAST);
+        /*skip_dead_tiles=*/false, /*sj_fill_route=*/SJ_FILL_ROUTE_FAST, /*sj_kernel_name=*/kname);
 }
 
 template <int max_warps, bool rot, bool compact>
