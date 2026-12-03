@@ -83,12 +83,9 @@ quality (KLD 0.0032 for both; the 4.4 bpw file scores 0.0060). Method and every 
 ./llama-server --preset 12ink -m models/Inkling-2-Mini-ATX-12GB-4.1bpw.gguf
 ./llama-server --preset 12dense -m models/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI3.gguf   # LSA map in the same folder
 
-# Looped Qwen3.8 27B, 12 GB (v0.8.0.1+; the LSA map ships in the same repo)
-LLAMA_LOOP_LSA=1 ./llama-server --preset 12dense -m models/qwen3.8-27b-Swift1.5-Uncensored-ATX-12GB-3.0bpw-Looped.gguf
+# Looped Qwen3.8 27B, 12 GB card with no display (v0.8.0.2+; the LSA map ships in the same repo)
+./llama-server --preset 12dense-headless -c 180224 -m models/qwen3.8-27b-Swift1.5-Uncensored-ATX-12GB-3.0bpw-Looped.gguf
 ```
-
-On Windows (Command Prompt) set the variable first: `set LLAMA_LOOP_LSA=1`, then
-`llama-server.exe --preset 12dense -m models\qwen3.8-27b-Swift1.5-Uncensored-ATX-12GB-3.0bpw-Looped.gguf`.
 
 The server listens on http://127.0.0.1:8080 with an OpenAI-compatible API and a web UI. The preset sets context,
 memory and sampling; any flag you add wins. Do not add `-b` or `-ub`.
@@ -107,30 +104,43 @@ Every release has a Windows zip (`llama-server.exe` with the CUDA 12.4 runtime i
 newer). Flags, presets and model files are the same as on Linux; run `llama-server.exe` in place of `./llama-server`:
 `llama-server.exe --preset 24ink -m C:\models\Inkling-2-Mini-ATX-NVFP4Q8-5.4bpw.gguf -md C:\models\Inkling-2-Mini-ATX-Drafter-Q8_0.gguf`
 
-## What's new in v0.8.0.1
-
-- **Looped Qwen3.8 27B on small cards keeps full context:** set `LLAMA_LOOP_LSA=1` with a looped file on `8dense`,
-  `10dense` or `12dense` and the extra loop passes use LSA like the core layers: 204,800 context on 8 GB, 262,144 on
-  10 and 12 GB. Without it, 3 passes do not fit those contexts. Opt-in; default behavior unchanged (same tokens as v0.8).
-  New file: [12 GB looped 27B](https://huggingface.co/jakeatx/qwen3.8-27b-Swift1.5-Uncensored-ATX-12GB-3.0bpw-Looped-GGUF)
-  (3 passes by default; `LLAMA_LOOP_PASSES=1` gives the same output as the stock 12 GB file).
-
 ## What's new in v0.8
 
-- **Small Inkling cards faster.** Experts sit in page-locked RAM (Linux, when RAM allows): decode +25% on 8 GB, +18% on
-  12 GB, +14% on 10 GB. A new 12 GB file with chunked prompt reading: +9.1% decode, +91% prompt reading vs v0.7.5.1. ¹
-- **Two cards, near-lossless:** `--split-mode tensor` on Qwen3.8 27B drifts KLD 0.000445 from one card;
-  `LLAMA_SM_TENSOR_EXACT=1` matches one card at 7 to 14% slower decode (2x RTX 3090 at 300 W, 100K-token prompt).
-- **Looped models (opt-in):** Qwen3.8 27B looped files (`LLAMA_LOOP_PASSES`) and Flash-Next loop adapters
-  (`LLAMA_LOOP_ADAPTER`). On two cards with layer split, a separate MTP drafter now sits on one card.
-- **Quicker 27B follow-up turns:** the pinned host buffer is kept between requests, about 0.2 s faster per turn than
-  v0.7.5.2 (RTX 3090 Ti, 350 W, 3K-token chats). Caught up with upstream llama.cpp (12-02).
-- Linux, Windows and image input as before. Blackwell (RTX 50-series): source builds compile (no download), untuned, not run on a GPU.
-- Details: [changelog](docs/CHANGELOG.md#whats-new-in-v08), [release notes](https://github.com/JakeATX/llamAmpere/releases/tag/v0.8).
+- **Inkling 2 Mini, faster on every card:** 189 tokens/s at a 100K-token prompt on a 24 GB card (5.4 bpw file with its
+  drafter). ² Against v0.7.5.1 on the same test: 8.9% faster decode on 24 GB and 9.1% on 12 GB, with prompts read 91%
+  faster on 12 GB. ¹ New in v0.8.0.2: `24ink` with the 4.4 bpw file reads prompts 7-9% faster (chunk size
+  2048 where memory allows; the 5.4 bpw file keeps 1024).
+- **Small Inkling cards:** experts in page-locked system RAM add 25% decode on 8 GB, 14% on 10 GB and 18% on 12 GB. ¹ A
+  new 12 GB file has better quality (KLD 0.0063, down from 0.0080):
+  [Inkling-2-Mini-ATX-12GB-4.1bpw](https://huggingface.co/jakeatx/Inkling-2-Mini-ATX-v0.8-12GB-GGUF).
+- **Qwen3.8 27B, faster on 24 GB:** 124.2 tokens/s at a 100K-token prompt, 5.4% faster than v0.7.5.3 (tensor-core output
+  head, int8 prompt attention). ² Follow-up chat turns are quicker (1,360 to 1,148 ms) with fewer runaway thinking loops.
+- **Huge context on small cards:** Inkling holds 262,144 tokens on 10 and 12 GB and 212,992 on 8 GB. Qwen3.8 27B
+  holds up to 204,800 on 8 GB and 262,144 on 12 GB (LSA + KV cache offload to system RAM). New `--preset 16dense`
+  keeps the whole KV cache on a 16 GB card (262,144 tokens, tested with no display on the card).
+- **Looped models:** Qwen3.8 27B looped files (`LLAMA_LOOP_PASSES`, loop design by Jason Titus), Flash-Next with a
+  looped-core adapter (`LLAMA_LOOP_ADAPTER`, ported from alesha-pro's work), and Inkling 2 Mini, looped natively.
+  **New in v0.8.0.1 / v0.8.0.2:** the loop passes of looped 27B files use LSA too (on by default from v0.8.0.2;
+  `LLAMA_LOOP_LSA=0` turns it off), so the [12 GB looped file](https://huggingface.co/jakeatx/qwen3.8-27b-Swift1.5-Uncensored-ATX-12GB-3.0bpw-Looped-GGUF)
+  runs on a 12 GB card with no display at 180,224 tokens with 3 passes (the default; about 38-40 tokens/s, at or below our 40 tokens/s bar), or 262,144 with 2 passes (about 54 tokens/s). With a display on the card, 3 passes do not fit; use the stock 12 GB file.
+  `LLAMA_LOOP_PASSES=1` gives the same output as the stock 12 GB file.
+- **Two cards, same answers:** `--split-mode tensor` runs Qwen3.8 27B across two cards within rounding of one card
+  (KLD 0.000445); `LLAMA_SM_TENSOR_EXACT=1` matches it exactly. Gemma 4 31B on two cards: layer split 70 to 83%
+  faster, tensor split 79 tokens/s at a 90K-token prompt.
+- **Everywhere:** Linux and Windows downloads (Docker image from v0.8.0.1), all with image input. Caught up with upstream llama.cpp (12-02).
+  RTX 50-series: source builds compile, untuned.
+- Details: [changelog](docs/CHANGELOG.md#whats-new-in-v08),
+  [v0.8 release notes](https://github.com/JakeATX/llamAmpere/releases/tag/v0.8),
+  [v0.8.0.1 release notes](https://github.com/JakeATX/llamAmpere/releases/tag/v0.8.0.1),
+  [v0.8.0.2 release notes](https://github.com/JakeATX/llamAmpere/releases/tag/v0.8.0.2).
 
-¹ 100K-token prompts, chat template, temperature 1, replies of 5,120+ tokens, 6 runs per arm, drafter off, memory
-capped to the card. RTX 3090 Ti at 350 W, except the 12 GB page-locked row (rented RTX 3090, 300 W, 5 valid runs per
-arm). Each number is its own A/B; they were not added up.
+¹ Release-over-release A/B: RTX 3090 Ti at 350 W, 100K-token prompts, chat template, temperature 1, replies of
+5,120+ tokens, builds alternating on the card (ABBA), 6 runs per arm, drafter off, memory capped to the card; the
+12 GB page-locked row on a rented RTX 3090 at 300 W, 5 valid runs per arm. Each number is its own A/B; they were not
+added up.
+
+² Same-session runs on an RTX 3090 Ti at 350 W, mixed coding, document Q&A and agent prompts of ~100K tokens, drafter
+on, 6 runs per engine. A different prompt set from ¹, so the two are not comparable.
 
 ## Links
 
