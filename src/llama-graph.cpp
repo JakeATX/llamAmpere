@@ -4484,14 +4484,17 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     const bool peer_ok = moe_peer != nullptr && moe_peer->has_layer(il) && can_cpu_share && stream_slots == nullptr &&
         selected_experts_in == nullptr && !moe_defer_reduce && n_tokens <= moe_peer->max_tokens() &&
         std::all_of(exps.begin(), exps.end(), [&](ggml_tensor * w) { return w == nullptr || moe_peer->get(w) != nullptr; });
-    const bool peer_misses = peer_ok && cache.cpu_ids != nullptr;
+    // (a route count above the zero planes, e.g. a warmup routing every expert, keeps the CPU part)
+    const bool peer_misses = peer_ok && cache.cpu_ids != nullptr && cache.cpu_ids->ne[0] <= moe_peer->zero_count();
     const bool peer_all    = peer_ok && cache.slots == nullptr;
     ggml_tensor * peer_rows = nullptr;
     if (peer_misses || peer_all) {
-        ggml_tensor * peer_ids = peer_misses ? cache.cpu_ids : nullptr;
+        // the misses: the CPU map lookup with -1 (not a peer route) mapped to the zero plane of the peer copies
+        ggml_tensor * peer_ids = peer_misses ? moe_peer->miss_ids(ctx0, cache.cpu_ids) : nullptr;
         ggml_build_forward_expand(gf, cur);
         ggml_build_forward_expand(gf, selected_experts);
         if (peer_ids) {
+            cb(peer_ids, "ffn_moe_peer_ids", il);
             ggml_build_forward_expand(gf, peer_ids);
         }
         static int n_logged = 0;
