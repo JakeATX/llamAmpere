@@ -1266,6 +1266,10 @@ struct llama_model {
     // graph position p
     virtual int32_t ink_b1_carry_rows() const { return 0; }
     virtual int32_t ink_b1_visit_slot(int32_t p) const { return p; }
+    // fork (LOOPSPLIT): the physical layer whose weights cache slot il runs (il itself unless the slot repeats a looped
+    // core layer). -sm layer splits the devices over the physical layers and puts each repeat slot (KV, graph) on the
+    // device of the layer it repeats; read in load_tensors, after load_arch_hparams.
+    virtual int32_t layer_weight_slot(int32_t il) const { return il; }
     virtual std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const = 0;
 
     // optional, runs after the scale pass

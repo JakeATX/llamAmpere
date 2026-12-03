@@ -2523,6 +2523,7 @@ struct llama_model_inkling2_loop : public llama_model_inkling2 {
 
     int n_layer_phys() const override { return n_phys; }
     int layer_phys(int il) const;
+    int32_t layer_weight_slot(int32_t il) const override { return layer_phys(il); }
     bool pass_scales(int il, int ip, ggml_tensor ** gate_up, ggml_tensor ** down, int * pass) const override;
 
     int      n_phys     = 0;

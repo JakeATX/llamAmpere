@@ -2371,6 +2371,62 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     // assign the output layer
     pimpl->dev_output = get_layer_buft_list(n_layer_all);
 
+    // fork (LOOPSPLIT): a looped core's repeat slots reuse the weights of the physical layer they repeat. Splitting by slot
+    // put every physical layer (all weights) on the first devices and the repeat slots' KV and graph on the last ones, so
+    // each pass slot ran across cards (Inkling 2 Mini -sm layer on 2x RTX 3090: ~1 s per verify round at ~1% GPU util vs
+    // 18 ms with -ts 1,0). With a full offload, split over the physical layers + output instead and give each repeat slot
+    // its physical layer's device. A partial offload keeps the slot split (the fit's per-device growth assumes it);
+    // LLAMA_LOOP_SPLIT_PHYS=0 = old slot split everywhere.
+    {
+        const char * e = getenv("LLAMA_LOOP_SPLIT_PHYS");
+        const bool on = !e || !e[0] || atoi(e) != 0;
+        std::vector<int> rank(n_layer_all, -1); // position of each physical layer among the physical layers
+        int n_phys = 0;
+        bool looped = false;
+        for (int il = 0; il < n_layer_all; ++il) {
+            const int ip = layer_weight_slot(il);
+            if (ip == il) {
+                rank[il] = n_phys++;
+            } else if (ip < 0 || ip >= il) {
+                throw std::runtime_error(format("%s: slot %d repeats layer %d, not an earlier layer", __func__, il, ip));
+            } else {
+                looped = true;
+            }
+        }
+        const bool full = i_gpu_start == 0 && act_gpu_layers == n_layer_all + 1;
+        if (on && looped && full && n_devices() > 1 && split_mode == LLAMA_SPLIT_MODE_LAYER) {
+            auto dev_at = [&](int pos) -> llama_model::impl::layer_dev {
+                const int layer_gpu = std::min<int>(
+                    std::upper_bound(splits.begin(), splits.begin() + n_devices(), float(pos)/(n_phys + 1)) - splits.begin(),
+                    (int) n_devices() - 1);
+                auto * dev = devices.at(layer_gpu).dev;
+                return {dev, &pimpl->gpu_buft_list.at(dev)};
+            };
+            for (int il = 0; il < n_layer_all; ++il) {
+                if (rank[il] >= 0) {
+                    pimpl->dev_layer[il] = dev_at(rank[il]);
+                }
+            }
+            pimpl->dev_output = dev_at(n_phys);
+            int n_moved = 0;
+            for (int il = 0; il < n_layer_all; ++il) {
+                const int ip = layer_weight_slot(il);
+                if (ip != il) {
+                    n_moved += pimpl->dev_layer[il].dev != pimpl->dev_layer[ip].dev;
+                    pimpl->dev_layer[il] = pimpl->dev_layer[ip];
+                }
+            }
+            int n_dev1 = 0;
+            for (int il = 0; il < n_layer_all; ++il) {
+                n_dev1 += rank[il] >= 0 && pimpl->dev_layer[il].dev != pimpl->dev_layer[0].dev;
+            }
+            LLAMA_LOG_WARN("%s: [LOOPSPLIT] -sm layer over %zu devices: %d physical layers split, %d of them off the first "
+                    "layer's device; %d repeat slots follow their layer (%d moved); output on %s (LLAMA_LOOP_SPLIT_PHYS=0 = slot "
+                    "split)\n", __func__, n_devices(), n_phys, n_dev1, n_layer_all - n_phys, n_moved,
+                    ggml_backend_dev_name(pimpl->dev_output.dev));
+        }
+    }
+
     const auto TENSOR_NOT_REQUIRED = llama_model_loader::TENSOR_NOT_REQUIRED;
 
     // create tensors for the weights
