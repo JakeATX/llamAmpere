@@ -22345,8 +22345,8 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                 concurrent_events.emplace(root_node, std::move(concurrent_event));
                 GGML_LOG_DEBUG("Adding stream at node %s %p\n", root_node->name, root_node);
                 {   // [KLM-STREAMS] one engage line per process for A/B rows (the DEBUG line above is not in a default server log)
-                    static std::atomic_flag graph_opt_logged = ATOMIC_FLAG_INIT;
-                    if (!graph_opt_logged.test_and_set(std::memory_order_relaxed)) {
+                    static std::atomic<int> graph_opt_logged{-1}; // per log-once epoch: the --fit trial load must not use the line up
+                    if (ggml_log_once(graph_opt_logged)) {
                         GGML_LOG_INFO("GRAPH_OPT: concurrent streams engaged (first fork at node %s)\n", root_node->name);
                     }
                 }
