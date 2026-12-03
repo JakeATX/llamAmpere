@@ -129,7 +129,15 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
                 {"GGML_SJKVARN_TRELLIS_PREFILL_MIB", "16"}, {"GGML_SJKVARN_TRELLIS_WIDTH", "1"},
                 {"GGML_SJKVARN_TRELLIS_WIDTH_LSE", "1"},
                 {"LLAMA_MTP_DRAFT_COMPUTE_LEAN", "0"}, {"LLAMA_DRAFT_VOCAB_FULL_HEAD", "1"},
-                {"LLAMA_MODEL_OVERLAY_PATCH", "@model/mtp-dm.gguf"}, {"GGML_CUDA_GRAPH_MAX_ROWS", "16"}
+                {"LLAMA_MODEL_OVERLAY_PATCH", "@model/mtp-dm.gguf"}, {"GGML_CUDA_GRAPH_MAX_ROWS", "16"},
+                // AHEADON (V08-C2): the look-ahead LSA page copy also runs inside replayed CUDA graphs (graph cut right
+                // after each record-page decode attention), so the next layer's host-to-GPU page copy overlaps compute.
+                // Only 8dense engages it: it needs the record-page stage (GGML_CUDA_LSA_RESIDENT_STAGE > 0 with a pinned
+                // host master), which 10/12dense (stage 0), 16dense (KV on the card) and the ink/24 presets do not run.
+                // Same tokens (LG-T8-LSAAHEAD-IDENT-8dense IDENTICAL). 8dense, q88 docs ~100K, chat, temp 1, 5,120 tok,
+                // ABBA 6 seeds/arm: Taichi RTX 3090 300 W decode 47.46 -> 52.50 tok/s (+10.62%, 6/6), prefill -0.10%;
+                // HOME 3090 Ti 350 W +7.2% (4/4); Vast 3090 +13.88%. Kill switch: GGML_CUDA_LSA_AHEAD_GRAPHS=0.
+                {"GGML_CUDA_LSA_AHEAD_GRAPHS", "2"}
             }
         };
         tiny.fit_margin_mib = 500;
@@ -320,8 +328,8 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
                 continue; // fork (INKSMALL2): Inkling profiles keep their own version and the model's sampling defaults
             }
             // 8dense and 12dense: CUDA graphs back on (HOSTGAP08 gates, V07/HOSTGAP08/RESULT.md)
-            card.version = card.name == "16dense" ? "2026-11-28.1" :
-                card.name == "8dense" || card.name == "12dense" ? "2026-11-21.1" : "2026-11-17.6";
+            card.version = card.name == "16dense" ? "2026-11-28.1" : card.name == "8dense" ? "2026-12-03.1" : // AHEADON
+                card.name == "12dense" ? "2026-11-21.1" : "2026-11-17.6";
             card.options.insert(card.options.end(), {
                 {"--temp", "1.0"}, {"--top-k", "20"}, {"--top-p", "0.95"}, {"--min-p", "0"}
             });
