@@ -3931,8 +3931,14 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         if (prefer_vec) {
             return BEST_FATTN_KERNEL_VEC;
         }
-        return GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc) && Q->ne[0] != 40 && Q->ne[0] != 72 ?
-            BEST_FATTN_KERNEL_MMA_F16 : BEST_FATTN_KERNEL_NONE;
+        float logit_softcap = 0.0f;
+        memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
+        const bool mma_rows_ok = GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc) &&
+            Q->ne[0] == V->ne[0] &&
+            (Q->ne[0] == 64 || Q->ne[0] == 80 || Q->ne[0] == 96 || Q->ne[0] == 112 ||
+             Q->ne[0] == 128 || Q->ne[0] == 256 || Q->ne[0] == 512) &&
+            (logit_softcap == 0.0f || Q->ne[0] == 128 || Q->ne[0] == 256 || Q->ne[0] == 512);
+        return mma_rows_ok ? BEST_FATTN_KERNEL_MMA_F16 : BEST_FATTN_KERNEL_NONE;
     }
 
     // For small batch sizes the vector kernel may be preferable over the kernels optimized for large batch sizes:

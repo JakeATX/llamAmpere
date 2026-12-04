@@ -428,7 +428,10 @@ static std::vector<float> decode_np4_unified_qsa_logits(
     cp.offload_kqv = offload_gpu;
     cp.n_threads = cp.n_threads_batch = 2;
     cp.cb_eval = [](struct ggml_tensor * t, bool ask, void * ud) -> bool {
-        if (!ask && t->op == GGML_OP_TOP_K_ROWS_PACKED) {
+        if (ask) {
+            return t->op == GGML_OP_TOP_K_ROWS_PACKED;
+        }
+        if (t->op == GGML_OP_TOP_K_ROWS_PACKED) {
             ++(*(uint32_t *) ud);
         }
         return true;
