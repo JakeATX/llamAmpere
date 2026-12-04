@@ -147,8 +147,13 @@ void llama_kv_cache::elastic_require_groups(uint32_t g) {
     if (free >= need && elastic_fit_groups(g, false)) {
         return;
     }
-    if (elastic_make_room && elastic_make_room(need > free ? need - free : need) && elastic_fit_groups(g, false)) {
-        return;
+    // the give-back chain may free part of the shortfall and still say false: ask for the shortfall only, then retry
+    // the map whatever it returned (ELASTICON review 12-04)
+    if (elastic_make_room) {
+        elastic_make_room(need > free ? need - free : need);
+        if (elastic_fit_groups(g, false)) {
+            return;
+        }
     }
     LLAMA_LOG_ERROR("%s: [ELASTICKV-MU] no VRAM to map %u record groups (%.0f MiB more)\n", __func__, g, need/1048576.0);
     throw std::runtime_error("elastic KV: out of VRAM for the records of the context");
@@ -377,7 +382,14 @@ bool llama_context::elastic_kv_prepare(const llama_batch_ext & batch) {
             if (free < need + margin) {
                 elastic_kv_make_room(need + margin - free);
             }
-            if (!kv->elastic_fit_groups(want, false) && !(elastic_kv_make_room(need) && kv->elastic_fit_groups(want, false))) {
+            bool mapped = kv->elastic_fit_groups(want, false);
+            if (!mapped) {
+                // shortfall only, and retry the map whatever make_room returned (ELASTICON review 12-04)
+                const size_t free2 = elastic_gpu_free(backend_ptrs, backend_tsplit_sampler);
+                elastic_kv_make_room(free2 < need ? need - free2 : need);
+                mapped = kv->elastic_fit_groups(want, false);
+            }
+            if (!mapped) {
                 LLAMA_LOG_ERROR("%s: [ELASTICKV-MU] no VRAM to map %u record groups\n", __func__, want);
                 return false;
             }
