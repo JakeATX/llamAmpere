@@ -125,15 +125,30 @@ int main() {
         ggml_free(ctx);
     }
 
-    // 4a. kv_rows + SJ-KVaRN refused when building the node
-    CHECK(dies([] {
+    // 4a. kv_rows + SJ-KVaRN 4/4 scalar F32 is allowed when building the node; 3/3 or LSE on kv_rows still aborts
+    CHECK(!dies([] {
         ggml_context * ctx = new_ctx(true);
         fa_inputs in = make_inputs(ctx);
         ggml_tensor * fr = ggml_flash_attn_ext_rows(ctx, in.q, in.k, in.v, in.mask, in.rows, 0.125f, 0.0f, 0.0f);
         ggml_flash_attn_ext_set_sj_kvarn(fr, in.body, in.desc, 4, 4, 64);
-    }), "ggml_flash_attn_ext_set_sj_kvarn on a kv_rows node aborts");
+    }), "ggml_flash_attn_ext_set_sj_kvarn 4/4 on a kv_rows node succeeds");
 
-    // 4b. a hand-built node with both is refused by the CPU backend at compute time
+    CHECK(dies([] {
+        ggml_context * ctx = new_ctx(true);
+        fa_inputs in = make_inputs(ctx);
+        ggml_tensor * fr = ggml_flash_attn_ext_rows(ctx, in.q, in.k, in.v, in.mask, in.rows, 0.125f, 0.0f, 0.0f);
+        ggml_flash_attn_ext_set_sj_kvarn(fr, in.body, in.desc, 3, 3, 64);
+    }), "ggml_flash_attn_ext_set_sj_kvarn 3/3 on a kv_rows node aborts");
+
+    CHECK(dies([] {
+        ggml_context * ctx = new_ctx(true);
+        fa_inputs in = make_inputs(ctx);
+        ggml_tensor * fr = ggml_flash_attn_ext_rows(ctx, in.q, in.k, in.v, in.mask, in.rows, 0.125f, 0.0f, 0.0f);
+        ggml_tensor * lse = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, 1, 1);
+        ggml_flash_attn_ext_set_lse(fr, lse);
+    }), "ggml_flash_attn_ext_set_lse on a kv_rows node aborts (both share src[9])");
+
+    // 4b. a hand-built zero descriptor with both is refused by the CPU backend at compute time
     CHECK(dies([] {
         ggml_context * ctx = new_ctx(false);
         fa_inputs in = make_inputs(ctx);
@@ -149,7 +164,7 @@ int main() {
         ggml_cgraph * gf = ggml_new_graph(ctx);
         ggml_build_forward_expand(gf, fr);
         ggml_graph_compute_with_ctx(ctx, gf, 1);
-    }), "CPU FLASH_ATTN_EXT with kv_rows (src[9]) and SJ-KVaRN (src[6]) aborts");
+    }), "CPU FLASH_ATTN_EXT with kv_rows (src[9]) and uninitialized SJ-KVaRN desc (src[6]) aborts");
 
     // control: a plain kv_rows node computes on the CPU
     CHECK(!dies([] {

@@ -1404,6 +1404,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             case GGML_OP_DEPTH_MIX:
             case GGML_OP_LOOP_GATE:
             case GGML_OP_QSA_POOL_UPDATE:
+            case GGML_OP_TOP_K_ROWS_PACKED:
             case GGML_OP_LSA_BLOCK_SELECT:
             case GGML_OP_LSA_COMP_MERGE:
             case GGML_OP_LSA_UNIT_LSE: {

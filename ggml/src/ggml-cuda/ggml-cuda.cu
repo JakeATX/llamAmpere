@@ -53,6 +53,7 @@ static void ggml_cuda_q8p_to_blocks(const ggml_tensor * t) {
 #include "ggml-cuda/cumsum.cuh"
 #include "ggml-cuda/diag.cuh"
 #include "ggml-cuda/fattn.cuh"
+#include "ggml-cuda/fattn-sjkvarn-rows.cuh"
 #include "ggml-cuda/fp8.cuh"
 #include "ggml-cuda/fwht.cuh"
 #include "ggml-cuda/getrows.cuh"
@@ -91,6 +92,7 @@ static void ggml_cuda_q8p_to_blocks(const ggml_tensor * t) {
 #include "ggml-cuda/sum.cuh"
 #include "ggml-cuda/sumrows.cuh"
 #include "ggml-cuda/top-k.cuh"
+#include "ggml-cuda/top-k-rows-packed.cuh"
 #include "ggml-cuda/qsa-pool-update.cuh"
 #include "ggml-cuda/mean.cuh"
 #include "ggml-cuda/tsembd.cuh"
@@ -1997,7 +1999,9 @@ static size_t ggml_backend_cuda_buffer_type_get_alloc_size_for_device(
         int device, const ggml_tensor * tensor) {
     size_t size = tensor->op == GGML_OP_FLASH_ATTN_EXT
         ? ggml_cuda_flash_attn_ext_get_alloc_size(device, tensor)
-        : ggml_nbytes(tensor);
+        : (tensor->op == GGML_OP_TOP_K_ROWS_PACKED
+            ? ggml_cuda_top_k_rows_packed_get_alloc_size(tensor)
+            : ggml_nbytes(tensor));
     int64_t ne0 = tensor->ne[0];
 
     // [TAG_ALLOC_SIZE_EXPAND]
@@ -6051,6 +6055,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_TOP_K:
             ggml_cuda_op_top_k(ctx, dst);
             break;
+        case GGML_OP_TOP_K_ROWS_PACKED:
+            ggml_cuda_op_top_k_rows_packed(ctx, dst);
+            break;
         case GGML_OP_ARGSORT:
             ggml_cuda_op_argsort(ctx, dst);
             break;
@@ -7064,7 +7071,9 @@ static bool ggml_cuda_graph_check_compability_fast(ggml_cgraph * cgraph) {
             continue;
         }
         if (node->op == GGML_OP_FLASH_ATTN_EXT && !ggml_cuda_is_view_or_noop(node) &&
-                ggml_cuda_flash_attn_ext_bounded_prefill_applies(device, node)) {
+                (ggml_cuda_flash_attn_ext_bounded_prefill_applies(device, node) ||
+                 (ggml_flash_attn_ext_get_kv_rows(node) != nullptr && node->src[6] != nullptr &&
+                  ggml_cuda_flash_attn_ext_sj_kvarn_rows_is_prefill(node)))) {
             return false;
         }
         if (node->op == GGML_OP_LSA_PREFETCH) {
@@ -7171,7 +7180,10 @@ static bool ggml_cuda_graph_check_compability_plain(ggml_cgraph * cgraph) {
 
         // [#22/#29] bounded f16 prefill runs a group loop with pool/reserved scratch and asserts it is not captured:
         // a graph holding such a node always runs eagerly. With GGML_CUDA_PREFILL_KV_MIB=0/off the check returns at once.
-        if (node->op == GGML_OP_FLASH_ATTN_EXT && ggml_cuda_flash_attn_ext_bounded_prefill_applies(ggml_cuda_get_device(), node)) {
+        if (node->op == GGML_OP_FLASH_ATTN_EXT &&
+                (ggml_cuda_flash_attn_ext_bounded_prefill_applies(ggml_cuda_get_device(), node) ||
+                 (ggml_flash_attn_ext_get_kv_rows(node) != nullptr && node->src[6] != nullptr &&
+                  ggml_cuda_flash_attn_ext_sj_kvarn_rows_is_prefill(node)))) {
             use_cuda_graph = false;
         }
 
@@ -18276,6 +18288,10 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
 
     ggml_tensor * node = cgraph->nodes[i];
+    if (node->op == GGML_OP_TOP_K && cuda_ctx->stream_context().concurrent_events.empty() &&
+            ggml_cuda_try_qsa_topk_rows_packed(*cuda_ctx, cgraph, i)) {
+        return 1;
+    }
     // [INKPREFILL] Inkling rel-bias mask chain (GET_ROWS .. CPY F16) as one kernel (inkmask.cu, GGML_CUDA_INK_MASK=0 off)
     if (node->op == GGML_OP_GET_ROWS && cuda_ctx->stream_context().concurrent_events.empty()) {
         // the match checks the output against every tensor the kernel reads and stages it when they alias
@@ -23315,6 +23331,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return ggml_is_contiguously_allocated(op->src[0]);
         case GGML_OP_TOP_K:
             return op->src[0]->ne[0] <= INT_MAX;
+        case GGML_OP_TOP_K_ROWS_PACKED:
+            return ggml_cuda_top_k_rows_packed_supported(op);
         case GGML_OP_ARGSORT:
 #ifndef GGML_CUDA_USE_CUB
             {
@@ -23396,14 +23414,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             // kv_rows: src[9] here (upstream uses src[5], taken by SJ-KVaRN). Only the generic MMA f16 route reads it:
             // refuse it with TurboQuant/TQ K/V, SJ-KVaRN (src[6]), QSA selected rows (src[8]) and kv-stream K/V buffers.
             if (ggml_flash_attn_ext_get_kv_rows(op) != nullptr) {
-                auto kv_rows_turbo = [](ggml_type t) {
-                    return t == GGML_TYPE_TURBO2_0 || t == GGML_TYPE_TURBO3_0 || t == GGML_TYPE_TURBO4_0 ||
-                           t == GGML_TYPE_TQ5_0    || t == GGML_TYPE_TQ6_0;
-                };
-                if (kv_rows_turbo(op->src[1]->type) || kv_rows_turbo(op->src[2]->type) ||
-                        op->src[6] != nullptr || op->src[8] != nullptr || uses_streamed_kv) {
+                if (uses_streamed_kv) {
                     return false;
                 }
+                return ggml_cuda_flash_attn_ext_supported(dev_ctx->device, op);
             }
             if (op->src[3] && op->src[3]->type == GGML_TYPE_I64) {
                 return !uses_streamed_kv && ggml_cuda_flash_attn_ext_supported(dev_ctx->device, op);

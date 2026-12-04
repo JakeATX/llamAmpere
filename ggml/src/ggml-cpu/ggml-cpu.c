@@ -3219,6 +3219,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_qsa_pool_update(params, tensor);
             } break;
+        case GGML_OP_TOP_K_ROWS_PACKED:
+            {
+                ggml_compute_forward_top_k_rows_packed(params, tensor);
+            } break;
         case GGML_OP_LSA_PREFETCH:
             {
                 // slot-map hint for a GPU record-page body: nothing to do on the CPU
@@ -3423,6 +3427,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_DEPTH_MIX:
         case GGML_OP_LOOP_GATE:
         case GGML_OP_QSA_POOL_UPDATE:
+        case GGML_OP_TOP_K_ROWS_PACKED:
             {
                 n_tasks = n_threads;
             } break;
