@@ -7758,18 +7758,18 @@ static size_t ggml_cuda_q4s_fchunk_target(size_t chunk_idx) {
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 static bool ggml_cuda_q4s_fchunk_node_type_ok(cudaGraphNodeType type) {
+    // Allowlist self-contained CUDA 10.0+ runtime node types; rejects EventRecord, WaitEvent,
+    // external semaphore signal/wait, MemAlloc/MemFree, child graphs, conditional nodes, and any
+    // future node type whose lifetime or synchronization could cross a chunk boundary.
     switch (type) {
-        case cudaGraphNodeTypeEventRecord:
-        case cudaGraphNodeTypeWaitEvent:
-        case cudaGraphNodeTypeExtSemasSignal:
-        case cudaGraphNodeTypeExtSemasWait:
-#if CUDART_VERSION >= 11040
-        case cudaGraphNodeTypeMemAlloc:
-        case cudaGraphNodeTypeMemFree:
-#endif
-            return false;
-        default:
+        case cudaGraphNodeTypeKernel:
+        case cudaGraphNodeTypeMemcpy:
+        case cudaGraphNodeTypeMemset:
+        case cudaGraphNodeTypeHost:
+        case cudaGraphNodeTypeEmpty:
             return true;
+        default:
+            return false;
     }
 }
 #endif
@@ -20664,6 +20664,7 @@ static bool ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
     size_t n_chunk_cut        = 0;
     size_t fchunk_first_nodes = 0;
     size_t fchunk_total_nodes = 0;
+    size_t fchunk_side_runs   = 0;
 #endif
 
     // GGML_CUDA_INKGLUE_DUMP=<file> (diagnostic, off by default): write the node list (op, name, shape, sources) of the
@@ -20980,6 +20981,7 @@ static bool ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     ggml_cuda_moe_cache_device_capture_generation(cuda_ctx->device) == 0 &&
                     cuda_ctx->curr_stream_no == 0;
                 fchunk_active = fchunk_env_ok && chunk_graph->chunk_state == 2;
+                fchunk_side_runs = shexp_runs.size();
             }
             if (use_cuda_graph && cuda_graph_update_required && chunk_graph != nullptr) {
                 chunk_graph->chunk_cut_node.clear();
@@ -21466,7 +21468,7 @@ static bool ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                         GGML_LOG_WARN("%s: [Q4S-FCHUNK] engaged: graph %016llx (%d ggml nodes, %zu cuda nodes) captured as %zu chunks "
                                       "(first %zu cuda nodes, side_runs %zu)\n", __func__,
                                       (unsigned long long) graph_key, cgraph->n_nodes, fchunk_total_nodes,
-                                      n_chunk_cut + 1, fchunk_first_nodes, shexp_runs.size());
+                                      n_chunk_cut + 1, fchunk_first_nodes, fchunk_side_runs);
                     }
                 } else {
                     static std::atomic<int> n_logged{0};
