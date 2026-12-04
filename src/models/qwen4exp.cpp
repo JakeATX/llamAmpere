@@ -699,9 +699,16 @@ llama_model_qwen4exp::graph::build_hc_mix(
             const char * w = getenv("GGML_CUDA_HC_Q8W");
             return (e && atoi(e) != 0) || (w && atoi(w) != 0);
         }();
-        const auto plain_hc_mm = [](const ggml_tensor * t, const ggml_tensor * w, const ggml_tensor * src) {
-            if (t->op != GGML_OP_MUL_MAT || t->src[0] != w || t->src[1] != src ||
-                    (w->type != GGML_TYPE_BF16 && !(w->type == GGML_TYPE_Q8_0 && hc_fused_q8)) ||
+        // [Q4P-HC] GGML_CUDA_Q4P_HC=1 (default off): enable fused HC for Q8_0 down/inject + Q6_K/Q8_0 up.
+        static const bool q4p_hc = [] {
+            const char * e = getenv("GGML_CUDA_Q4P_HC");
+            return e != nullptr && atoi(e) != 0;
+        }();
+        const auto plain_hc_mm = [](const ggml_tensor * t, const ggml_tensor * w, const ggml_tensor * src, const bool is_up) {
+            const bool w_ok = w->type == GGML_TYPE_BF16 ||
+                (w->type == GGML_TYPE_Q8_0 && (hc_fused_q8 || q4p_hc)) ||
+                (is_up && w->type == GGML_TYPE_Q6_K && q4p_hc);
+            if (t->op != GGML_OP_MUL_MAT || t->src[0] != w || t->src[1] != src || !w_ok ||
                     t->src[2] != nullptr || t->src[3] != nullptr) {
                 return false;
             }
@@ -717,26 +724,27 @@ llama_model_qwen4exp::graph::build_hc_mix(
         // [B1] the FFN phases copy the injection weights to b1_ffn->inject and combine them in another graph,
         // which expects the non-activated (pre-sigmoid) weights
         bool ok = hc_fused && !hc_fused_blocked && nt >= 1 && nt <= 8 && hc == 4 && n_embd % 512 == 0 && R % 64 == 0 &&
+            R % ggml_blck_size(w_up->type) == 0 &&
             x->type == GGML_TYPE_F32 && ggml_is_contiguous(x) && x->ne[0] == n_embd && x->ne[1] == hc &&
             w_norm->type == GGML_TYPE_F32 && ggml_is_contiguous(w_norm) && ggml_nelements(w_norm) == hc_dim &&
-            plain_hc_mm(lo_mm, w_down_check, xn) && plain_hc_mm(gate, w_up, lo);
+            plain_hc_mm(lo_mm, w_down_check, xn, false) && plain_hc_mm(gate, w_up, lo, true);
         if (ok && !w_down_inject && w_inject) {
             ggml_tensor * inj_mm = build_lora_mm(w_inject, xn);
-            ok = plain_hc_mm(inj_mm, w_inject, xn) && w_inject->type == w_down_arg->type;
+            ok = plain_hc_mm(inj_mm, w_inject, xn, false) && w_inject->type == w_down_arg->type;
         }
         if (ok) {
             ggml_tensor * x3 = ggml_reshape_3d(ctx0, x, n_embd, hc, nt);
             ggml_tensor * wn = ggml_reshape_2d(ctx0, w_norm, n_embd, hc);
             ggml_tensor * dn = ggml_dsv4_hc_down(ctx0, x3, wn, w_down_arg, w_inj_arg,
                     hparams.f_norm_rms_eps, 1.0f / (float) hc, 1.0f / (float) hc);
-            // [BC-245] Q8_0 weights: the layer's device decides (its supports check owns the LLAMA_HC_DOWN_* variant
-            // parse, so the graph cannot drift from it). Declined = the unfused graph below on the same device, never a
+            // [BC-245] Quantized weights: the layer's device decides (its supports check owns kernel eligibility,
+            // so the graph cannot drift from it). Declined = the unfused graph below on the same device, never a
             // CPU run of the fused ops. BF16 weights skip the check and build exactly as before.
-            ggml_tensor * mixed_q8 = nullptr;
-            if (w_down_arg->type == GGML_TYPE_Q8_0) {
+            ggml_tensor * mixed_q = nullptr;
+            if (w_down_arg->type != GGML_TYPE_BF16 || w_up->type != GGML_TYPE_BF16) {
                 ggml_backend_dev_t dev = il >= 0 ? model.dev_layer(il) : model.dev_output();
-                mixed_q8 = ggml_dsv4_hc_up(ctx0, x3, wn, dn, w_up, 1.0f / (float) hc);
-                ok = ggml_backend_dev_supports_op(dev, dn) && ggml_backend_dev_supports_op(dev, mixed_q8);
+                mixed_q = ggml_dsv4_hc_up(ctx0, x3, wn, dn, w_up, 1.0f / (float) hc);
+                ok = ggml_backend_dev_supports_op(dev, dn) && ggml_backend_dev_supports_op(dev, mixed_q);
             }
             if (ok) {
                 cb(dn, "hc_fused_down", il);
@@ -746,7 +754,7 @@ llama_model_qwen4exp::graph::build_hc_mix(
                     inj = ggml_view_2d(ctx0, dn, hc, nt, hc*sizeof(float), R*nt*sizeof(float));
                     cb(inj, "hc_inject", il);
                 }
-                ggml_tensor * mixed = mixed_q8 ? mixed_q8 : ggml_dsv4_hc_up(ctx0, x3, wn, dn, w_up, 1.0f / (float) hc);
+                ggml_tensor * mixed = mixed_q ? mixed_q : ggml_dsv4_hc_up(ctx0, x3, wn, dn, w_up, 1.0f / (float) hc);
                 cb(mixed, "hc_mixed", il);
                 return { mixed, inj };
             }

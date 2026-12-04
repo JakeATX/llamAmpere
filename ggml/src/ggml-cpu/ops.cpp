@@ -13584,8 +13584,7 @@ void ggml_compute_forward_dsv4_hc_up(
                     for (int64_t k = 0; k < R; ++k) {
                         g += GGML_BF16_TO_FP32(wr[k]) * at[k];
                     }
-                } else {
-                    GGML_ASSERT(w_up->type == GGML_TYPE_Q8_0);
+                } else if (w_up->type == GGML_TYPE_Q8_0) {
                     GGML_ASSERT(R % QK8_0 == 0);
                     const block_q8_0 * wb = (const block_q8_0 *) wr_bytes;
                     const int64_t nb = R / QK8_0;
@@ -13595,6 +13594,35 @@ void ggml_compute_forward_dsv4_hc_up(
                         const int64_t k0 = b * QK8_0;
                         for (int64_t q = 0; q < QK8_0; ++q) {
                             g += (d * (float) qs[q]) * at[k0 + q];
+                        }
+                    }
+                } else {
+                    GGML_ASSERT(w_up->type == GGML_TYPE_Q6_K);
+                    GGML_ASSERT(R % QK_K == 0);
+                    const block_q6_K * wb = (const block_q6_K *) wr_bytes;
+                    const int64_t nb = R / QK_K;
+                    for (int64_t b = 0; b < nb; ++b) {
+                        const float d = GGML_CPU_FP16_TO_FP32(wb[b].d);
+                        const uint8_t * ql = wb[b].ql;
+                        const uint8_t * qh = wb[b].qh;
+                        const int8_t  * sc = wb[b].scales;
+                        const float * ay = at + b * QK_K;
+                        for (int n = 0; n < QK_K; n += 128) {
+                            for (int l = 0; l < 32; ++l) {
+                                const int is = l / 16;
+                                const int8_t q1 = (int8_t)((ql[l +  0] & 0xF) | (((qh[l] >> 0) & 3) << 4)) - 32;
+                                const int8_t q2 = (int8_t)((ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) - 32;
+                                const int8_t q3 = (int8_t)((ql[l +  0]  >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32;
+                                const int8_t q4 = (int8_t)((ql[l + 32]  >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32;
+                                g += (d * (float) sc[is + 0] * (float) q1) * ay[l +  0];
+                                g += (d * (float) sc[is + 2] * (float) q2) * ay[l + 32];
+                                g += (d * (float) sc[is + 4] * (float) q3) * ay[l + 64];
+                                g += (d * (float) sc[is + 6] * (float) q4) * ay[l + 96];
+                            }
+                            ay += 128;
+                            ql += 64;
+                            qh += 32;
+                            sc += 8;
                         }
                     }
                 }

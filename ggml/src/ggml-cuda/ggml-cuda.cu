@@ -12181,7 +12181,14 @@ static int ggml_cuda_try_fuse_shexp_gate(ggml_backend_cuda_context & ctx, ggml_c
 // input (through RESHAPE/VIEW nodes) runs inside that down kernel (ggml_cuda_op_dsv4_hc_post_down in hc-fused.cu),
 // which writes the hc_post output too, so one launch and one read of it go away. Same values bit for bit.
 static bool ggml_cuda_hc_post_down_enabled() {
-    static const bool enabled = [] { const char * e = getenv("GGML_CUDA_HC_POST_DOWN"); return e != nullptr && atoi(e) != 0; }();
+    static const bool enabled = [] {
+        const char * e = getenv("GGML_CUDA_HC_POST_DOWN");
+        if (e != nullptr) {
+            return atoi(e) != 0;
+        }
+        const char * q4p = getenv("GGML_CUDA_Q4P_HC");
+        return q4p != nullptr && atoi(q4p) != 0;
+    }();
     return enabled;
 }
 
