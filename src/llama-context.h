@@ -848,6 +848,10 @@ private:
     llama_kv_cache * elastic_kv = nullptr;
     bool     elastic_kv_prepare(const llama_batch_ext & batch);
     bool     elastic_kv_make_room(size_t bytes);
+    bool     elastic_kv_make_room_loan(size_t bytes); // the loan / PLOAN / KVTAIL / compute-row give-backs
+    bool     elastic_kv_evict(size_t want_free);      // ELASTICON: expert-cache pages below the boot size, down to none
+    bool     prompt_oom_cut(const char * where, uint32_t rows, int try_n, bool reset_results); // PROMPTOOM
+    size_t   prompt_oom_extra = 0; // PROMPTOOM: extra refill margin once a cut was needed
     bool     elastic_kv_shrink_compute(size_t bytes);
     uint32_t elastic_boot_rows = 0; // compute reserve rows at boot (fitted with every KV page mapped)
     // fork (SURGE-cache, MCDET): LLAMA_MOE_CACHE_DET=1, the output of a request does not depend on what earlier
