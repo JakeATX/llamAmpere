@@ -1478,6 +1478,7 @@ struct server_slot {
     int64_t t_fill_us  = 0; // last time this slot's prompt added rows to a call (short-first aging)
     // fork (ELASTICMEM): time this slot's KV became non-empty (0 while empty; kept across multi-turn reuse)
     int64_t t_kv_nonempty_us = 0;
+    int32_t n_prompt_prev    = 0; // fork (ELASTICMEM): prior prompt length before reply (continuation threshold)
 
     // generation props
     int32_t n_ctx   = 0;  // context size per slot
@@ -1695,6 +1696,9 @@ struct server_slot {
             return nullptr;
         }
 
+        cur->t_kv_nonempty_us = t_kv_nonempty_us; // fork (ELASTICMEM): carry conversation age in RAM cache entry
+        cur->n_prompt_prev    = n_prompt_prev;
+
         // [#187] the save is on the request's critical path (the next prompt waits for it)
         SRV_INF(" - saved prompt with %d tokens to the prompt cache: %.3f MiB (target %.3f, draft %.3f, %zu checkpoints %.3f) in %.2f ms (alloc + checkpoint copy %.2f ms, state %.2f ms)\n",
                 (int) prompt.tokens.size(), cur->size() / (1024.0 * 1024.0), cur_size_tgt / (1024.0 * 1024.0), cur_size_dft / (1024.0 * 1024.0),
@@ -1729,7 +1733,7 @@ struct server_slot {
 
     bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens) {
         loop_guard = {};
-        bool res = prompt_cache.load(prompt, tokens, ctx_tgt, ctx_dft, id, spec, n_ctx_cap);
+        bool res = prompt_cache.load(prompt, tokens, ctx_tgt, ctx_dft, id, spec, n_ctx_cap, &t_kv_nonempty_us, &n_prompt_prev);
         if (!res) {
             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
         }
@@ -1757,6 +1761,7 @@ struct server_slot {
         llama_state_seq_flush(ctx_tgt); // [CKPTASYNC] land any pending copy before checkpoints are freed
         prompt.clear();
         t_kv_nonempty_us = 0; // fork (ELASTICMEM): KV emptied
+        n_prompt_prev    = 0;
         bump_prompt_state();
     }
 
@@ -2654,7 +2659,7 @@ struct server_slot {
 
         llama_state_seq_flush(ctx_tgt); // [CKPTASYNC] checkpoint bytes must land before cloning
         other.prompt = prompt.clone();
-        other.t_kv_nonempty_us = 0; // fork (ELASTICMEM): copied KV starts non-empty now
+        other.t_kv_nonempty_us = 0; other.n_prompt_prev = 0; // fork (ELASTICMEM): copied KV starts non-empty now
         other.bump_prompt_state();
     }
 
@@ -2670,7 +2675,7 @@ struct server_slot {
 
         llama_state_seq_flush(ctx_tgt); // [CKPTASYNC] checkpoint bytes must land before cloning
         other.prompt = prompt.clone();
-        other.t_kv_nonempty_us = 0; // fork (ELASTICMEM): copied KV starts non-empty now
+        other.t_kv_nonempty_us = 0; other.n_prompt_prev = 0; // fork (ELASTICMEM): copied KV starts non-empty now
         other.bump_prompt_state();
         other.draft_vocab_bypass = draft_vocab_bypass;
         other.draft_vocab_recent.clear();
@@ -5794,6 +5799,7 @@ private:
                 if (lora_should_clear_cache(slot.lora, task_loras)) {
                     SLT_TRC(slot, "clearing cache for lora change. %zu loras -> %zu loras\n", slot.lora.size(), task.params.lora.size());
                     slot.prompt.clear();
+                    slot.n_prompt_prev = 0; // fork (ELASTICMEM): LoRA change invalidates prior conversation
                     slot.bump_prompt_state();
                 } else {
                     SLT_TRC(slot, "keeping cache for alora. %zu target loras\n", task_loras.size());
@@ -6003,6 +6009,15 @@ private:
         }
         slot.t_admit_us = ggml_time_us();
         slot.t_fill_us  = slot.t_admit_us;
+        // fork (ELASTICMEM): keep conversation age only when the new prompt extends the cached conversation, not a shared prefix
+        const size_t min_cont = std::min<size_t>((size_t) std::max(0, slot.n_prompt_prev), (size_t) slot.prompt.n_tokens());
+        const bool keep_kv_age = slot.t_kv_nonempty_us > 0 && min_cont > 0 &&
+                slot.task->params.cache_prompt && !slot.task->is_stateless() && !slot.task->is_child() &&
+                (slot.task->params.warm || [&]() {
+                    const size_t lcp = slot.prompt.tokens.get_common_prefix(slot.task->tokens);
+                    return lcp >= min_cont && lcp < slot.task->tokens.size();
+                }());
+        if (!keep_kv_age) { slot.t_kv_nonempty_us = 0; slot.n_prompt_prev = 0; }
 
         if (slot.task->type == SERVER_TASK_TYPE_TTS) {
             slot.state = SLOT_STATE_PROCESSING_PROMPT;
@@ -8001,6 +8016,7 @@ private:
 
                         slot->prompt.clear();
                         slot->prompt.tokens = std::move(restored);
+                        slot->t_kv_nonempty_us = 0; slot->n_prompt_prev = 0; // fork (ELASTICMEM): file restore starts fresh age
                         slot->bump_prompt_state();
                         slot->loop_guard = {};
                     } catch (const std::exception & err) {
@@ -9928,7 +9944,7 @@ private:
                     }
 
                     slot.mem.seq_rm(slot.id, p0, -1);
-                    if (p0 == 0) { slot.t_kv_nonempty_us = 0; } // fork (ELASTICMEM): KV cleared for new prompt
+                    if (p0 == 0) { slot.t_kv_nonempty_us = 0; slot.n_prompt_prev = 0; } // fork (ELASTICMEM): KV cleared for new prompt
 
                     // [PFGAP] a long text prompt: the per-layer embedding rows it needs start reading now, while the batch
                     // is still being put together
@@ -10298,6 +10314,12 @@ private:
                     if (slot.prompt.n_tokens() == slot.task->n_tokens()) {
                         slot.state = SLOT_STATE_DONE_PROMPT;
                         slot.sj_kvarn_keep_from = slot.prompt.tokens.pos_next();
+                        // fork (ELASTICMEM): prior prompt length before reply (trim trailing assistant gen header after user turn)
+                        const auto & msg_sp = slot.task->params.message_spans.spans;
+                        const int32_t last_u = slot.task->params.message_spans.last_user_message_pos();
+                        slot.n_prompt_prev = (!msg_sp.empty() && msg_sp.back().role == COMMON_CHAT_ROLE_ASSISTANT &&
+                                msg_sp.back().len <= 16 && last_u >= 0 && msg_sp.back().pos > (size_t) last_u)
+                                ? (int32_t) msg_sp.back().pos : slot.task->n_tokens();
 
                         GGML_ASSERT(batch.size() > 0);
 
@@ -10868,8 +10890,7 @@ private:
                     std::vector<llama_seq_id> active_seqs;
                     int32_t n_shared_active = 0;
                     for (auto & s : slots) {
-                        const llama_pos pmax  = llama_memory_seq_pos_max(mem_tgt, s.id);
-                        const int64_t   owned = (int64_t) llama_elastic_kv_seq_owned_pos(ctx_tgt, s.id);
+                        const llama_pos pmax = llama_memory_seq_pos_max(mem_tgt, s.id);
                         slot_pos_cur[s.id] = pmax >= 0 ? (int64_t) (pmax + 1) : 0;
                         if (!s.is_processing()) {
                             continue;
@@ -10881,8 +10902,8 @@ private:
                         if (!params_base.slot_ctx.empty() && s.ctx_shared) {
                             ++n_shared_active;
                         }
-                        const int64_t kv_us = s.t_kv_nonempty_us > 0 ? s.t_kv_nonempty_us
-                                : (slot_pos_cur[s.id] > 0 ? INT64_MAX - 1 : INT64_MAX);
+                        const int64_t owned = (int64_t) llama_elastic_kv_seq_owned_pos(ctx_tgt, s.id);
+                        const int64_t kv_us = s.t_kv_nonempty_us > 0 ? s.t_kv_nonempty_us : INT64_MAX;
                         active.push_back({ &s, s.id, 0, 0, owned, 0, kv_us, 0, 0, 0 });
                         active_seqs.push_back((llama_seq_id) s.id);
                     }
@@ -10890,8 +10911,9 @@ private:
                     // and align caps/pool fallback to sealed-record positions (minus per-slot sink + tail).
                     std::vector<uint32_t> active_shared(active_seqs.size(), 0);
                     uint32_t fixed_slot_u32 = 0;
+                    const uint32_t cap_u32 = (uint32_t) std::min<int64_t>(UINT32_MAX, std::max<int64_t>(0, raw_pos));
                     const int64_t unowned_pos = (int64_t) llama_elastic_kv_unowned_pos(
-                            ctx_tgt, active_seqs.data(), (int32_t) active_seqs.size(), active_shared.data(), &fixed_slot_u32);
+                            ctx_tgt, cap_u32, active_seqs.data(), (int32_t) active_seqs.size(), active_shared.data(), &fixed_slot_u32);
                     const int64_t fixed_slot_pos = (int64_t) fixed_slot_u32;
                     const int64_t pool_max = std::max<int64_t>(0, n_ctx_total - fixed_slot_pos);
                     const int64_t pool_pos = raw_pos > 0 ? std::min(raw_pos, pool_max) : pool_max;

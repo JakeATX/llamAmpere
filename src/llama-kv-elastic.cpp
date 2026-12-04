@@ -345,7 +345,7 @@ uint32_t llama_kv_cache::elastic_seq_owned_pos(llama_seq_id seq_id) const {
 
 // fork (ELASTICMEM): records not owned exclusively by any active sequence (shared ref > 1, idle/non-active, lent scratch).
 uint32_t llama_kv_cache::elastic_unowned_pos(
-        const llama_seq_id * active_seqs, int32_t n_active,
+        uint32_t capacity_pos, const llama_seq_id * active_seqs, int32_t n_active,
         uint32_t * active_shared_pos, uint32_t * fixed_slot_pos) const {
     if (fixed_slot_pos) { *fixed_slot_pos = 0; }
     if (active_shared_pos && n_active > 0) { std::fill(active_shared_pos, active_shared_pos + n_active, 0u); }
@@ -372,7 +372,7 @@ uint32_t llama_kv_cache::elastic_unowned_pos(
         if (sj_kvarn_ref[r] > 1 || (sj_kvarn_ref[r] == 1 && !active_owned[r])) { ++unowned; }
     }
     if (!scratch.records.empty()) {
-        const uint32_t cap_g = elastic_capacity_pos() / sj_kvarn.group;
+        const uint32_t cap_g = sj_kvarn.group > 0 ? capacity_pos / sj_kvarn.group : 0;
         const uint32_t bound = cap_g > 0 ? cap_g : std::min(elastic_n_groups, sj_kvarn_n_groups);
         for (const int32_t r : scratch.records) {
             if (r >= 0 && (uint32_t) r < bound && (size_t) r < sj_kvarn_ref.size() && sj_kvarn_ref[(size_t) r] == 0) { ++unowned; }

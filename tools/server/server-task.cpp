@@ -2105,7 +2105,8 @@ bool server_prompt_cache::restore(server_prompt_cache_state & state, llama_conte
     return true;
 }
 
-bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, common_speculative * spec, int32_t n_ctx_max) {
+bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, common_speculative * spec, int32_t n_ctx_max,
+        int64_t * t_kv_nonempty_us, int32_t * n_prompt_prev) {
     // --slot-ctx: an entry larger than the slot's cap would hold cells the slot does not own
     const auto too_big = [n_ctx_max](size_t n_tokens) { return n_ctx_max > 0 && n_tokens > (size_t) n_ctx_max; };
 
@@ -2294,6 +2295,8 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         const bool ok = restore(staging, ctx_tgt, ctx_dft, id_slot, spec);
 
         server_prompt staged = std::move(staging.prompt);
+        const int64_t staged_t_kv = staging.t_kv_nonempty_us;
+        const int32_t staged_prev = staging.n_prompt_prev;
         staging = server_prompt_cache_state();
         staging_pending = false;
 
@@ -2302,6 +2305,9 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         }
 
         prompt = std::move(staged);
+        // fork (ELASTICMEM): restore conversation age from staged RAM entry
+        if (t_kv_nonempty_us) { *t_kv_nonempty_us = staged_t_kv; }
+        if (n_prompt_prev)    { *n_prompt_prev    = staged_prev; }
 
         return true;
     }
@@ -2328,6 +2334,8 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         SRV_INF(" - restored prompt from disk in %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
 
         prompt = std::move(state.prompt);
+        if (t_kv_nonempty_us) { *t_kv_nonempty_us = 0; }
+        if (n_prompt_prev)    { *n_prompt_prev    = 0; }
 
         return true;
     }
@@ -2351,6 +2359,8 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         }
 
         prompt = std::move(it_best->prompt);
+        if (t_kv_nonempty_us) { *t_kv_nonempty_us = it_best->t_kv_nonempty_us; }
+        if (n_prompt_prev)    { *n_prompt_prev    = it_best->n_prompt_prev; }
 
         states.erase(it_best);
     }

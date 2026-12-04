@@ -1074,14 +1074,14 @@ extern "C" {
     // the current mapped record-pool capacity in positions (0 if paged elastic KV is off), the real record-pool
     // capacity under the keep line (mapped + still-mappable groups, 0 if unavailable), sealed record positions
     // owned exclusively by seq_id (refcount == 1; excludes shared/copied records), and record-pool positions
-    // occupied by records not owned by any single active sequence (shared refcount > 1, lent scratch, idle/non-active
-    // sequences' records; optionally outputs per-active shared record positions and per-slot fixed sink + tail rows).
+    // occupied by records not owned by any single active sequence (shared refcount > 1, lent scratch up to capacity_pos,
+    // idle/non-active sequences; optionally outputs per-active shared record positions and per-slot fixed sink + tail rows).
     LLAMA_API int32_t  llama_elastic_kv_oom_seq_delta(struct llama_context * ctx, llama_seq_id seq_id);
     LLAMA_API uint32_t llama_elastic_kv_mapped_pos(struct llama_context * ctx);
     LLAMA_API uint32_t llama_elastic_kv_capacity_pos(struct llama_context * ctx);
     LLAMA_API uint32_t llama_elastic_kv_seq_owned_pos(struct llama_context * ctx, llama_seq_id seq_id);
     LLAMA_API uint32_t llama_elastic_kv_unowned_pos(
-            struct llama_context * ctx, const llama_seq_id * active_seqs, int32_t n_active,
+            struct llama_context * ctx, uint32_t capacity_pos, const llama_seq_id * active_seqs, int32_t n_active,
             uint32_t * active_shared_pos, uint32_t * fixed_slot_pos);
 
     // The tokens of the next prompt call on one sequence, starting at pos0, before it is decoded: models with a disk-mapped
