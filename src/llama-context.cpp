@@ -7417,6 +7417,8 @@ build_graph:
                 mtp_scratch_end();
                 goto build_graph;
             }
+            // fork (PROMPTOOM): no cache cut + graph rebuild here: hog3 (12-04) showed the rebuild after a cut segfaults
+            // (null deref in libggml-base, p1/p2 R3); a failed graph allocation fails the call as before, flag on or off
             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
             ret = GGML_STATUS_ALLOC_FAILED;
             return nullptr;
@@ -7969,6 +7971,55 @@ static uint32_t ink_rung_env(int which) {
     return v[which];
 }
 
+// fork (PROMPTOOM, LLAMA_PROMPT_OOM_EVICT=1): free VRAM for a reserve or graph allocation that failed because another
+// process took memory: the expert cache gives up 512 MiB per try (rebuilt smaller, hottest experts kept), the 4th try
+// suspends it (experts on the host until a refill fits). Only with the prompt streamer and the cache loan (their refill
+// sizes the cache back). The refill margin then keeps 512 MiB more free (prompt_oom_extra). False: nothing was freed.
+bool llama_context::prompt_oom_cut(const char * where, uint32_t rows, int try_n, bool reset_results) {
+    if (!ink_stream || !ink_loan || !moe_cache || moe_cache->suspended()) {
+        return false;
+    }
+    const size_t size0 = moe_cache->size();
+    synchronize(); // no graph in flight reads a bank that goes
+    for (ggml_backend_t backend : backend_ptrs) {
+        auto dev = ggml_backend_get_device(backend);
+        if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+            continue;
+        }
+        using trim_fn  = size_t (*)(ggml_backend_t);
+        using reset_fn = bool (*)(ggml_backend_t);
+        auto reg   = ggml_backend_dev_backend_reg(dev);
+        auto trim  = (trim_fn)  ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_pool_trim");
+        auto reset = (reset_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_graph_reset");
+        if (reset && !reset(backend)) {
+            return false;
+        }
+        if (trim) {
+            trim(backend);
+        }
+    }
+    if (reset_results) {
+        for (auto & res : gf_res_prev) {
+            res.reset();
+        }
+    }
+    gf_res_prev_active = nullptr; // the allocated graphs are stale
+    const size_t cut = size_t(512) << 20;
+    moe_cache->suspend();
+    const bool ok = try_n < 4 && size0 > 2*cut && moe_cache->resize(size0 - cut) && moe_cache->resume();
+    if (!ok && !moe_cache->suspended()) {
+        moe_cache->suspend();
+    }
+    ink_loan_grown   = ok && moe_cache->size() > ink_loan_boot;
+    ink_loan_regrown = false;
+    prompt_oom_extra = cut;
+    sched_need_reserve = true;
+    LLAMA_LOG_WARN("%s: [PROMPTOOM] the %u-row %s did not fit: MoE cache %.0f -> %.0f MiB%s, retried (try %d; refill margin +%zu MiB; "
+            "LLAMA_PROMPT_OOM_EVICT=0 = fail the call)\n", __func__, rows, where, size0/1048576.0, ok ? moe_cache->size()/1048576.0 : 0.0,
+            ok ? "" : " (suspended: experts on the host until a refill fits)", try_n, prompt_oom_extra >> 20);
+    return true;
+}
+
 bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_ext * batch,
         enum llama_decode_phase phase) {
     const char * rotate = getenv("LLAMA_MOE_CACHE_RELEASE_PROMPT");
@@ -8135,7 +8186,9 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
         }();
         // fork (SMALLFIT): LLAMA_SMALLFIT=1 keeps the fit line's margin + guard free at decode (the base margin when off)
         const llama_smallfit_cfg sf = llama_smallfit_get();
-        const size_t loan_margin = llama_smallfit_loan_margin(sf, loan_margin_base);
+        // fork (PROMPTOOM): + 512 MiB once a cut was needed (another process grabs VRAM: keep room for the prompt rows
+        // and the CUDA pool beside the cache instead of cutting it again on every request)
+        const size_t loan_margin = llama_smallfit_loan_margin(sf, loan_margin_base) + prompt_oom_extra;
         auto gpu_free = [&]() {
             size_t free = 0, total = 0;
             for (ggml_backend_t backend : backend_ptrs) {
@@ -8258,6 +8311,28 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
             ink_swa_set(false, "loan not grown");
             LLAMA_LOG_WARN("%s: [CACHELOAN] resize back to %.0f MiB: the grown banks did not allocate\n", __func__, moe_cache->size()/1048576.0);
             ok = resume();
+        }
+        if (!ok && ink_loan) {
+            // fork (ELASTICON): the boot size did not allocate either (another process took VRAM): a smaller cache from the
+            // free VRAM less the margin, halved up to 3 times, before decode falls back to host experts for the whole cache
+            // PROMPTOOM (flag on): the boot size not allocating means another process holds VRAM: keep 512 MiB more free
+            // (prompt rows, CUDA pool) from now on
+            static const bool oom_flag = [] { const char * e = getenv("LLAMA_PROMPT_OOM_EVICT"); return e && atoi(e) != 0; }();
+            if (oom_flag) {
+                prompt_oom_extra = size_t(512) << 20;
+            }
+            size_t target = gpu_free();
+            const size_t margin_b = loan_margin + (oom_flag && loan_margin < prompt_oom_extra + loan_margin_base ? prompt_oom_extra : 0);
+            target = target > margin_b ? target - margin_b : 0;
+            const size_t size_b = moe_cache->size();
+            for (int i = 0; i < 4 && !ok && target > 0 && target < size_b; ++i, target /= 2) {
+                ok = moe_cache->resize(target) && resume(); // the refill's own upload path (pinned staging, timed)
+            }
+            if (ok) {
+                grown = false;
+                LLAMA_LOG_WARN("%s: [CACHELOAN] refill below the boot size: %.0f MiB (boot %.0f MiB did not allocate)\n", __func__,
+                        moe_cache->size()/1048576.0, ink_loan_boot/1048576.0);
+            }
         }
         if (!ok) {
             ink_loan_grown   = false;
@@ -8878,6 +8953,13 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
         ub_bound_next = ub_bound_cells;
         return true;
     }
+    // fork (PROMPTOOM, LLAMA_PROMPT_OOM_EVICT=1, default off): when even the floor rows do not fit (another process took
+    // VRAM after the cache refilled, e.g. a desktop app), the expert cache gives up 512 MiB per try (rebuilt at the smaller
+    // size, hottest experts kept), 3 tries, then it is suspended (experts on the host); the reserve is retried after each.
+    // Only with the prompt streamer and the cache loan: their refill (after the next streamed prompt, and every 64 calls
+    // while suspended) sizes the cache again from the free VRAM. Without them the call fails as before.
+    static const bool prompt_oom_evict = [] { const char * e = getenv("LLAMA_PROMPT_OOM_EVICT"); return e && atoi(e) != 0; }();
+    int prompt_oom_tries = 0;
     for (;;) {
         sched_reserve_tokens = rows;
         sched_need_reserve = true;
@@ -8901,6 +8983,9 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
             LLAMA_LOG_WARN("%s: dynamic scratch %u rows failed%s: %s\n", __func__, rows,
                     ub_loan_active ? " in the KV loan" : "", error.what());
             if (ub_loan_active) { ub_loan_end(); }
+            if (rows <= floor && prompt_oom_evict && prompt_oom_tries < 4 && prompt_oom_cut("reserve", rows, ++prompt_oom_tries, true)) {
+                continue;
+            }
             if (rows <= floor) { sched_need_reserve = true; ink_cache_refill(); return false; }
             rows = llama_ub_step_next(rows, floor, fine);
             if (!ubdefault || sched_cache_mode != 0) { dynamic_ubatch_rows = rows; }

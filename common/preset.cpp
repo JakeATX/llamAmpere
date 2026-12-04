@@ -164,7 +164,7 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
         // arg.cpp when on, off with a warning if the file is missing.
         // Evidence: lanes/INKSMALL.md + INKSMALL2.md (S34d, RTX 3090 capped at 7,168/9,216/11,264 MiB).
         common_card_preset ink8 {
-            "8ink", "2026-12-01.1", "best known/recheck before ship", "", {
+            "8ink", "2026-12-03.1", "best known/recheck before ship", "", {
                 {"--ctx-size", "212992"}, {"--parallel", "1"}, {"--batch-size", "4096"},
                 {"--ubatch-size", "1024"}, {"--gpu-layers", "99"}, {"--flash-attn", "on"},
                 {"--cpu-moe", "1"}, {"--op-offload", "0"},
@@ -187,7 +187,16 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
                 // ~110-117K, 5,120 tok, chat temp 1, ABBA 6 seeds (LG-T7-ARENA-8ink-F): decode 55.64 -> 69.75 tok/s (+25.4%,
                 // 6/6), prefill 950 -> 1181 tok/s (+24%); 9.73 GiB page-locked. Kill switch: LLAMA_PINHOST=0.
                 {"LLAMA_PINHOST", "auto"},
-                {"LLAMA_INK_STREAM_DIRECT", "1"}
+                {"LLAMA_INK_STREAM_DIRECT", "1"},
+                // fork (ELASTICON, elastic KV default on 8/10/12ink): the SJ-KVaRN record pages past the live context sit in a
+                // VMM buffer and are unmapped; the cache loan grows the expert cache onto them and gives them back (cache first,
+                // then the grown prompt rows) before the KV maps them (llama-kv-elastic.cpp). Boot and the fit run with every page
+                // mapped, so the worst case is today's footprint; KV contents are untouched. One sequence, one GPU, plain body only
+                // (-np > 1, LSA resident/host bodies, multi-GPU: off by construction). Same tokens (greedy identity 8/10/12ink at
+                // 100K, 10ink at 200K). S34d, chat, temp 1, 5,120 tok: 10ink HOME 3090 Ti 350 W 100K +16.2% / 205K +4.5% (3 seeds,
+                // real peak 10,016 <= 10,240 MiB; Vast 3090 +17.0%); 10ink 6-seed ABBA +15.0% / +17.1%; 8ink 6-seed ABBA +14.2%
+                // (real 7,982 <= 8,192); 12ink 6-seed ABBA +15.8% (real 11,046 <= 11,264). Kill switch: LLAMA_ELASTIC_KV=0.
+                {"LLAMA_ELASTIC_KV", "1"}
             }
         };
         // ink10/ink12 copy ink8, then take their own ctx (Jake's floor: 10/12 GB >= 250K) and prompt ceiling
@@ -204,7 +213,7 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
         // TQF4-PINHOST-10ink-F6 (Vast RTX 3090 350 W, 10ink S34d, q88v2 ~100K, 5,120 tok, chat temp 1, ABBA 6 seeds/arm) decode
         // 72.00 -> 75.36 tok/s (+4.66%, 6/6), prefill -0.02% (noise; the earlier 3-seed -2.31% screen did not repeat). Kill switch: LLAMA_PINHOST=0.
         // UBLOAN (LLAMA_UBLOAN=1 -ub 2048) stays opt-in here until its KLD rows run with UBLOAN engaged (COORD 12-02)
-        ink10.version = "2026-12-02.3"; // PINHOST=auto (F6 PASS)
+        ink10.version = "2026-12-03.1"; // ELASTICON: LLAMA_ELASTIC_KV=1 (ink8 table); 12-02.3 PINHOST=auto (F6 PASS)
         auto ink12 = ink8;
         ink12.name = "12ink";
         set_ctx(ink12, "262144");
@@ -220,7 +229,7 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
         // 2,249 tok/s, so resident core layers stay off. Kill switch: LLAMA_INK_B1=0 -b 4096.
         set_opt(ink12, "--batch-size", "16384");
         ink12.env.push_back({"LLAMA_INK_B1", "1"});
-        ink12.version = "2026-12-01.1"; // ARENAFLIP defaults (ink8 table); UBLOAN opt-in (LLAMA_UBLOAN=1)
+        ink12.version = "2026-12-03.1"; // ELASTICON: LLAMA_ELASTIC_KV=1 (ink8 table); ARENAFLIP defaults; UBLOAN opt-in (LLAMA_UBLOAN=1)
         // fork (INKSTACK): Inkling 2 Mini on a 24 GB card, one slot, the whole model on the GPU, DSpark drafter on.
         // -b 2048 -ub 1024 (ladder on): at -c 262144 the NQ file runs out of VRAM at a fixed ub 2048 (rc8b boot check, RELREADY),
         // and --parallel 1 keeps the server from picking 4 slots + a unified KV (500 on the first 262K request).
@@ -457,7 +466,8 @@ std::string common_card_preset_apply_env(const common_params & params) {
         applied += std::string(" LLAMA_SMALLFIT=") + smallfit + " LLAMA_SMALLFIT_MARGIN_MIB=" + (margin ? margin : "?");
         // fork (SMALLFIT 45v-2): LLAMA_SMALLFIT_KVLEND=1 (default off) also lends the VRAM nothing reads at decode to the
         // cache: the SJ-KVaRN record pages past the live context (LLAMA_ELASTIC_KV=1) and the window cache's prompt cells
-        // (LLAMA_INK_SWA_GROW=1); an explicit value of either wins
+        // (LLAMA_INK_SWA_GROW=1); an explicit value of either wins. ELASTICON: the preset env above already sets
+        // LLAMA_ELASTIC_KV=1 on 8/10/12ink, so KVLEND only adds LLAMA_INK_SWA_GROW there (the applied line lists ELASTIC_KV twice)
         const char * kvlend = std::getenv("LLAMA_SMALLFIT_KVLEND");
         if (kvlend && kvlend[0] && std::string(kvlend) != "0") {
             for (const char * name : { "LLAMA_ELASTIC_KV", "LLAMA_INK_SWA_GROW" }) {
