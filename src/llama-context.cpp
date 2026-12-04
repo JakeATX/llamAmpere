@@ -6998,9 +6998,13 @@ bool llama_context::mtp_device_feedback_init() {
         stage.rows = nullptr;
         throw std::runtime_error("failed to allocate MTP feedback buffer");
     }
+    const char * upload = getenv("GGML_SCHED_UPLOAD_KERNEL");
+    const bool upload_allowed = !upload || atoi(upload) != 0;
     ggml_backend_dev_t dev = ggml_backend_get_device(stage.backend);
     ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
-    stage.upload_small = reg ? (decltype(stage.upload_small)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_upload_host_small") : nullptr;
+    stage.upload_small = (upload_allowed && reg)
+        ? (decltype(stage.upload_small)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_upload_host_small")
+        : nullptr;
     LLAMA_LOG_INFO("%s: sequential MTP hidden feedback = %.3f MiB (stream_upload=%d)\n", __func__,
             ggml_backend_buffer_get_size(stage.buf.get()) / 1048576.0, stage.upload_small ? 1 : 0);
     return true;
@@ -7031,8 +7035,8 @@ void llama_context::mtp_device_feedback_input(llm_graph_input_embd_h & input, co
     // Step 0 of a round: input.h lives in the shared GPU compute buffer (mtp_prefill_place).
     // Upload in stream order on the helper stream so it never races with an in-flight catch-up
     // graph on the same compute buffer (ggml_backend_tensor_set uses cudaStreamPerThread).
-    const float * src_host = ubatch.embd_state ? ubatch.embd_state : ubatch.embd;
-    GGML_ASSERT(src_host != nullptr);
+    GGML_ASSERT(!input.h_rows && ubatch.n_tokens == 1 && ubatch.embd_state != nullptr);
+    const float * src_host = ubatch.embd_state;
     const size_t nbytes = (size_t) input.h->ne[0] * ggml_element_size(input.h);
     if (!stage.upload_small || !stage.upload_small(backend, src_host, input.h, nbytes)) {
         ggml_backend_synchronize(backend);
@@ -7327,6 +7331,9 @@ bool llama_context::mtp_pipe_init() {
     if (!enabled || (upload && atoi(upload) == 0) || !mtp_feedback.rows || !mtp_feedback.backend || !tok_embd_w ||
             !tok_embd_w->buffer || !ggml_backend_buffer_is_host(tok_embd_w->buffer) || !tok_embd_w->data ||
             (tok_embd_w->type != GGML_TYPE_F32 && !ggml_get_type_traits(tok_embd_w->type)->to_float)) {
+        if (enabled && tok_embd_w && tok_embd_w->buffer && !ggml_backend_buffer_is_host(tok_embd_w->buffer)) {
+            LLAMA_LOG_WARN("%s: pipelined MTP disabled: embedding table '%s' is not on host\n", __func__, tok_embd_w->name);
+        }
         return false;
     }
     ggml_backend_dev_t dev = ggml_backend_get_device(mtp_feedback.backend);
@@ -7418,6 +7425,7 @@ int llama_context::mtp_pipe_decode(llama_batch batch, bool use_previous, bool de
     pp.active = false;
     if (result != 0) {
         mtp_pipe_publish(s, batch.token[0]);
+        ggml_backend_event_record(pp.ev[s & 1].get(), pp.backend);
         return result;
     }
     ggml_backend_event_record(pp.ev[s & 1].get(), pp.backend);
