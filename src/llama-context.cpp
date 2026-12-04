@@ -7246,7 +7246,6 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch &     ubatch
     }
 
     mtp_scratch_prepare(n_outputs == 0, mctx, &ubatch);
-    int prompt_oom_alloc_tries = 0; // fork (PROMPTOOM): graph allocation retries after a cache cut
 
 build_graph:
     bookkeep_stage.next(bookkeep_perf ? &bookkeep_perf->graph_prepare_host_us : nullptr);
@@ -7418,13 +7417,8 @@ build_graph:
                 mtp_scratch_end();
                 goto build_graph;
             }
-            // fork (PROMPTOOM, LLAMA_PROMPT_OOM_EVICT=1): another process took the VRAM this graph needs: cut the expert
-            // cache (512 MiB per try, then suspend) and build the graph again; the cache refill sizes it back later
-            static const bool prompt_oom_evict_g = [] { const char * e = getenv("LLAMA_PROMPT_OOM_EVICT"); return e && atoi(e) != 0; }();
-            if (prompt_oom_evict_g && prompt_oom_alloc_tries < 4 &&
-                    prompt_oom_cut("graph allocation", ubatch.n_tokens, ++prompt_oom_alloc_tries, false)) {
-                goto build_graph;
-            }
+            // fork (PROMPTOOM): no cache cut + graph rebuild here: hog3 (12-04) showed the rebuild after a cut segfaults
+            // (null deref in libggml-base, p1/p2 R3); a failed graph allocation fails the call as before, flag on or off
             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
             ret = GGML_STATUS_ALLOC_FAILED;
             return nullptr;
