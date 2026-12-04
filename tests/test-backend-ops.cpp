@@ -39715,6 +39715,34 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_q4_sjqsa_fused(2048, 4,  64, 4, 4, true, GGML_TYPE_Q8_0,  false, true, false, 1)); // all-masked query row
     test_cases.emplace_back(new test_q4_sjqsa_fused(2048, 4,  64, 2, 2, true, GGML_TYPE_Q8_0,  true,  true, false, 2)); // tiny cnt empty Split-K blocks
 
+    // [Q4_AI4_FAST] Native AmpInt+ Qwen4-35B-A3B decode shapes: AIT4/3/2_U2_512 dense + AIT4/3/5_U MoE (n_expert=256, n_used=8, T=1..8)
+    struct test_q4_ai4_fast_mm : public test_mul_mat {
+        test_q4_ai4_fast_mm(ggml_type ta, int64_t m, int64_t n, int64_t k)
+            : test_mul_mat(ta, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}) {}
+        std::string op_desc(ggml_tensor *) override { return "Q4_AI4_FAST"; }
+    };
+    struct test_q4_ai4_fast_mmid : public test_mul_mat_id_ai4 {
+        test_q4_ai4_fast_mmid(ggml_type ta, int n_mats, int n_used, bool b, int64_t m, int64_t n, int64_t k, bool dup = false)
+            : test_mul_mat_id_ai4(ta, n_mats, n_used, b, m, n, k, dup, /*initialize_all=*/false, /*skip=*/0) {}
+        std::string op_desc(ggml_tensor *) override { return "Q4_AI4_FAST"; }
+    };
+    for (ggml_type ta : { GGML_TYPE_AIT4_U2_512, GGML_TYPE_AIT3_U2_512, GGML_TYPE_AIT2_U2_512 }) {
+        for (int64_t nt : { 1, 2, 4, 5, 8 }) {
+            test_cases.emplace_back(new test_q4_ai4_fast_mm(ta, 2048, nt, 2048)); // KT=2048
+        }
+        test_cases.emplace_back(new test_q4_ai4_fast_mm(ta, 2048, 1,  512)); // KT=512 (RING_ST=1)
+        test_cases.emplace_back(new test_q4_ai4_fast_mm(ta, 2048, 4,  512));
+        test_cases.emplace_back(new test_q4_ai4_fast_mm(ta, 2048, 4, 1024)); // KT=1024
+        test_cases.emplace_back(new test_q4_ai4_fast_mm(ta, 2048, 4, 4096)); // KT=4096
+        test_cases.emplace_back(new test_q4_ai4_fast_mm(ta,  512, 4, 1536)); // KT=0 general fallback
+    }
+    for (ggml_type ta : { GGML_TYPE_AIT4_U, GGML_TYPE_AIT3_U, GGML_TYPE_AIT5_U }) {
+        for (int64_t nt : { 1, 2, 4, 8 }) {
+            test_cases.emplace_back(new test_q4_ai4_fast_mmid(ta, 256, 8, false,  512, nt, 2048, nt > 1)); // gate/up (K=2048)
+            test_cases.emplace_back(new test_q4_ai4_fast_mmid(ta, 256, 8, true,  2048, nt,  512, nt > 1)); // down (K=512)
+        }
+    }
+
     // [Q4P_ROUND] Single-split CUDA pinned-host GET_ROWS inside multi-step chained MTP graphs (T = 1..8, n_chain = 1..4)
     for (int64_t nt : { 1, 2, 4, 8 }) {
         test_cases.emplace_back(new test_q4p_round(GGML_TYPE_Q6_K, 2048, 256, nt, 4));
