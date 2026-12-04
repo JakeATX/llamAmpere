@@ -39738,8 +39738,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     for (ggml_type ta : { GGML_TYPE_AIT4_U, GGML_TYPE_AIT3_U, GGML_TYPE_AIT5_U }) {
         for (int64_t nt : { 1, 2, 4, 8 }) {
-            test_cases.emplace_back(new test_q4_ai4_fast_mmid(ta, 256, 8, false,  512, nt, 2048, nt > 1)); // gate/up (K=2048)
-            test_cases.emplace_back(new test_q4_ai4_fast_mmid(ta, 256, 8, true,  2048, nt,  512, nt > 1)); // down (K=512)
+            test_cases.emplace_back(new test_q4_ai4_fast_mmid(ta, 256, 8, true,   512, nt, 2048, nt > 1)); // gate/up (ne11=1, K=2048)
+            test_cases.emplace_back(new test_q4_ai4_fast_mmid(ta, 256, 8, false, 2048, nt,  512, nt > 1)); // down (ne11=n_used, K=512)
         }
     }
 
