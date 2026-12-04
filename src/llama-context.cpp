@@ -8894,11 +8894,12 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
         return true;
     }
     // fork (PROMPTOOM, LLAMA_PROMPT_OOM_EVICT=1, default off): when even the floor rows do not fit (another process took
-    // VRAM, e.g. a desktop app after the cache refilled), the expert cache is suspended for this call and the reserve is
-    // retried once before the call fails; decode runs those experts on the host until the refill (next writing call or
-    // every 64 calls while suspended) sizes the cache again from the free VRAM
+    // VRAM after the cache refilled, e.g. a desktop app), the expert cache gives up 512 MiB per try (rebuilt at the smaller
+    // size, hottest experts kept), 3 tries, then it is suspended (experts on the host); the reserve is retried after each.
+    // Only with the prompt streamer and the cache loan: their refill (after the next streamed prompt, and every 64 calls
+    // while suspended) sizes the cache again from the free VRAM. Without them the call fails as before.
     static const bool prompt_oom_evict = [] { const char * e = getenv("LLAMA_PROMPT_OOM_EVICT"); return e && atoi(e) != 0; }();
-    bool prompt_oom_tried = false;
+    int prompt_oom_tries = 0;
     for (;;) {
         sched_reserve_tokens = rows;
         sched_need_reserve = true;
@@ -8922,8 +8923,9 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
             LLAMA_LOG_WARN("%s: dynamic scratch %u rows failed%s: %s\n", __func__, rows,
                     ub_loan_active ? " in the KV loan" : "", error.what());
             if (ub_loan_active) { ub_loan_end(); }
-            if (rows <= floor && prompt_oom_evict && !prompt_oom_tried && moe_cache && !moe_cache->suspended()) {
-                prompt_oom_tried = true;
+            if (rows <= floor && prompt_oom_evict && prompt_oom_tries < 4 && ink_stream && ink_loan && moe_cache &&
+                    !moe_cache->suspended()) {
+                ++prompt_oom_tries;
                 const size_t size0 = moe_cache->size();
                 synchronize(); // no graph in flight reads a bank that goes
                 bool reset_ok = true;
@@ -8950,11 +8952,18 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
                         res.reset();
                     }
                     gf_res_prev_active = nullptr;
+                    const size_t cut = size_t(512) << 20;
                     moe_cache->suspend();
+                    bool ok = prompt_oom_tries < 4 && size0 > 2*cut && moe_cache->resize(size0 - cut) && moe_cache->resume();
+                    if (!ok && !moe_cache->suspended()) {
+                        moe_cache->suspend();
+                    }
                     ink_loan_grown   = false;
                     ink_loan_regrown = false;
-                    LLAMA_LOG_WARN("%s: [PROMPTOOM] the %u-row reserve did not fit: MoE cache %.0f MiB suspended for this call, "
-                            "reserve retried (LLAMA_PROMPT_OOM_EVICT=0 = fail the call)\n", __func__, rows, size0/1048576.0);
+                    LLAMA_LOG_WARN("%s: [PROMPTOOM] the %u-row reserve did not fit: MoE cache %.0f -> %.0f MiB%s, reserve retried "
+                            "(try %d; LLAMA_PROMPT_OOM_EVICT=0 = fail the call)\n", __func__, rows, size0/1048576.0,
+                            ok ? moe_cache->size()/1048576.0 : 0.0, ok ? "" : " (suspended: experts on the host until a refill fits)",
+                            prompt_oom_tries);
                     continue;
                 }
             }
