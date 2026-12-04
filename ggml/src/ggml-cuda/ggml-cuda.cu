@@ -12492,6 +12492,12 @@ static int ggml_cuda_try_gated_norm(ggml_backend_cuda_context & ctx, ggml_cgraph
         return -1;
     }
     const bool is_silu = gate_op == GGML_UNARY_OP_SILU;
+    // the SILU form also matches the Qwen3.8 27B linear-attention norm: only on where the qwen4exp runtime defaults
+    // set GGML_CUDA_GATED_NORM_SILU=1, so other models keep their unfused path
+    static const bool silu_ok = [] { const char * v = getenv("GGML_CUDA_GATED_NORM_SILU"); return v && atoi(v) != 0; }();
+    if (is_silu && !silu_ok) {
+        return -1;
+    }
     const ggml_tensor * x    = norm->src[0];
     const ggml_tensor * w    = mul->src[0] == norm ? mul->src[1] : mul->src[0];
     const ggml_tensor * gate = sig->src[0];

@@ -77,6 +77,9 @@ static __device__ __forceinline__ bool topk_ampere_check_uniform(
         }
     }
     __syncthreads();
-    return s_min[0] != 0u;
+    const bool uniform = s_min[0] != 0u;
+    // every thread has read the flag before the caller reuses s_min / s_max (prefix scans, next group)
+    __syncthreads();
+    return uniform;
 }
 #endif // __CUDACC__

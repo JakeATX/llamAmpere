@@ -760,6 +760,8 @@ void llama_qwen4exp_apply_runtime_defaults() {
         { "GGML_CUDA_GET_ROWS_NARROW",            "1" },
         { "GGML_CUDA_GDN_R16",                    "1" },
         { "GGML_CUDA_TOPK_SELECT",                "1" },
+        { "GGML_CUDA_TOPK_AMPERE",                "1" },   // deterministic radix top-k (off for other arches)
+        { "GGML_CUDA_GATED_NORM_SILU",            "1" },   // gated RMS norm fusion for the SILU gate (Qwen4 GDN output)
         { "GGML_CUDA_FA_SPARSE_G16",              "4" },
         { "LLAMA_HC_BF16_ONCE",                   "1" },
         { "LLAMA_QSA_POOL_RANGE",                 "1" },
