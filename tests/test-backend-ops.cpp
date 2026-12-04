@@ -9931,6 +9931,105 @@ struct test_gdn_gates : public test_case {
     }
 };
 
+// [Q4P-GDNG] Q8_0 gated-delta-net gate controls (merged ssm_beta_alpha_cat [K, 2*rows] and split [K, rows]):
+//   gate = softplus(W_alpha y + dt) * a,  beta = sigmoid(W_beta y)
+// CUDA fuses into one launch with GGML_CUDA_Q4P_GDNG=1 (or =check for on-GPU 0-ULP bit check vs unfused).
+// warm_q8_cache=true prepends a Q8_0 matmul on y so ctx.q8_cache is hot (matching real Qwen4 stream-0 flow).
+struct test_gdn_gates_q4p : public test_case {
+    const int64_t K;
+    const int64_t rows;
+    const int64_t n_tokens;
+    const int64_t n_seqs;
+    const bool    merged;
+    const bool    gate_first;
+    const bool    warm_q8_cache;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return warm_q8_cache ? "GDN_GATES_Q4P_Q8CACHE" : "GDN_GATES_Q4P";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR6(K, rows, n_tokens, n_seqs, merged, gate_first);
+    }
+
+    bool run_whole_graph() override { return true; }
+    bool perf_whole_graph() override { return true; }
+    int graph_replays() override { return (K == 2048 && rows == 32) ? 2 : 1; }
+    double max_nmse_err() override { return 5e-4; }
+
+    test_gdn_gates_q4p(int64_t K = 2048, int64_t rows = 32, int64_t n_tokens = 4, int64_t n_seqs = 1,
+            bool merged = true, bool gate_first = true, bool warm_q8_cache = false)
+        : K(K), rows(rows), n_tokens(n_tokens), n_seqs(n_seqs),
+          merged(merged), gate_first(gate_first), warm_q8_cache(warm_q8_cache) {}
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE) {
+                continue;
+            }
+            const std::string name = ggml_get_name(t);
+            if (name == "w_cat" || name == "w_alpha" || name == "w_beta" || name == "w_prev") {
+                init_tensor_uniform(t, -0.05f, 0.05f);
+            } else if (name == "a") {
+                init_tensor_uniform(t, -2.0f, -0.1f);
+            } else if (name == "dt") {
+                // Straddle the softplus linear threshold (x > 20.0f) as well as negative/moderate values.
+                init_tensor_uniform(t, -2.0f, 22.0f);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        GGML_ASSERT(n_seqs >= 1 && n_tokens % n_seqs == 0);
+        const int64_t n_seq_tokens = n_tokens / n_seqs;
+
+        ggml_tensor * y  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, n_tokens);
+        ggml_tensor * dt = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, rows);
+        ggml_tensor * a  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, rows);
+        ggml_set_name(y, "y");
+        ggml_set_name(dt, "dt");
+        ggml_set_name(a, "a");
+
+        ggml_tensor * prev = nullptr;
+        if (warm_q8_cache) {
+            ggml_tensor * w_prev = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, K, rows);
+            ggml_set_name(w_prev, "w_prev");
+            prev = ggml_reshape_4d(ctx, ggml_mul_mat(ctx, w_prev, y), 1, rows, n_seq_tokens, n_seqs);
+        }
+
+        ggml_tensor * beta  = nullptr;
+        ggml_tensor * alpha = nullptr;
+        if (merged) {
+            ggml_tensor * w_cat = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, K, 2 * rows);
+            ggml_set_name(w_cat, "w_cat");
+            ggml_tensor * ba = ggml_mul_mat(ctx, w_cat, y);
+            beta  = ggml_view_4d(ctx, ba, 1, rows, n_seq_tokens, n_seqs,
+                    ggml_element_size(ba), ba->nb[1], ba->nb[1] * n_seq_tokens, 0);
+            alpha = ggml_view_3d(ctx, ba, rows, n_seq_tokens, n_seqs,
+                    ba->nb[1], ba->nb[1] * n_seq_tokens, ggml_row_size(ba->type, rows));
+        } else {
+            ggml_tensor * w_beta  = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, K, rows);
+            ggml_tensor * w_alpha = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, K, rows);
+            ggml_set_name(w_beta, "w_beta");
+            ggml_set_name(w_alpha, "w_alpha");
+            beta  = ggml_reshape_4d(ctx, ggml_mul_mat(ctx, w_beta,  y), 1, rows, n_seq_tokens, n_seqs);
+            alpha = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, w_alpha, y), rows, n_seq_tokens, n_seqs);
+        }
+
+        beta = ggml_sigmoid(ctx, beta);
+        ggml_tensor * gate = ggml_mul(ctx, ggml_softplus(ctx, ggml_add(ctx, alpha, dt)), a);
+        gate = ggml_reshape_4d(ctx, gate, 1, rows, n_seq_tokens, n_seqs);
+
+        ggml_tensor * gb  = gate_first ? ggml_add(ctx, gate, beta) : ggml_add(ctx, beta, gate);
+        ggml_tensor * out = warm_q8_cache ? ggml_add(ctx, prev, gb) : gb;
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // [SHEXPGATE] shared-expert gate of the Qwen3-Next style FFN: out = other + x * sigmoid(w . y_t).
 // CUDA fuses the four ops with GGML_CUDA_SHEXP_GATE=1.
 struct test_shexp_gate : public test_case {
@@ -28958,6 +29057,28 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_gdn_gates(2048, 32, 3, true));
     test_cases.emplace_back(new test_gdn_gates(2560, 48, 12, true));   // above the kernel's 8 tokens: not fused
+    // [Q4P-GDNG] Q8_0 GDN gates at real Qwen4 shape (K=2048, rows=32), T=1..8, both orders, q8_cache miss & hit,
+    // multi-seq, partial-K tiles, split weights, and T=12 non-fused fallback
+    for (int64_t nt = 1; nt <= 8; ++nt) {
+        test_cases.emplace_back(new test_gdn_gates_q4p(2048, 32, nt, 1, true,  true,  false));
+        test_cases.emplace_back(new test_gdn_gates_q4p(2048, 32, nt, 1, true,  false, false));
+        test_cases.emplace_back(new test_gdn_gates_q4p(2048, 32, nt, 1, true,  true,  true));
+    }
+    test_cases.emplace_back(new test_gdn_gates_q4p(2048, 32, 4, 2, true,  true,  false)); // multi-seq (2x2)
+    test_cases.emplace_back(new test_gdn_gates_q4p(2048, 32, 4, 2, true,  true,  true));  // multi-seq q8_cache hit
+    test_cases.emplace_back(new test_gdn_gates_q4p(2048, 32, 12, 1, true, true,  false)); // T>8: not fused
+    // Partial K-tiles (not multiples of blocks_per_iter*32 = 1024/512) and odd row counts
+    for (int64_t K : { 32, 96, 160, 512, 1056 }) {
+        test_cases.emplace_back(new test_gdn_gates_q4p(K, 17, 1, 1, true, true, false));
+        test_cases.emplace_back(new test_gdn_gates_q4p(K, 17, 4, 1, true, true, false));
+        test_cases.emplace_back(new test_gdn_gates_q4p(K, 17, 7, 1, true, true, false));
+    }
+    test_cases.emplace_back(new test_gdn_gates_q4p(2048, 1, 3, 1, true, true, false));    // nrows=1 edge case
+    // Split Q8_0 w_alpha + w_beta path
+    for (int64_t nt : { 1, 4, 5, 8 }) {
+        test_cases.emplace_back(new test_gdn_gates_q4p(2048, 32, nt, 1, false, true,  false));
+        test_cases.emplace_back(new test_gdn_gates_q4p(2048, 32, nt, 1, false, false, true));
+    }
     // [SHEXPGATE] Flash-Next shared-expert gate, every token count, both add orders, and an odd size
     for (int64_t nt = 1; nt <= 8; ++nt) {
         test_cases.emplace_back(new test_shexp_gate(2560, 2560, nt, true));
@@ -35902,6 +36023,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     // [GDNGATES] gates at verify widths (compare GGML_CUDA_GDN_GATES=0/1)
     for (int64_t nt : { 1, 4, 5, 8 }) {
         test_cases.emplace_back(new test_gdn_gates(2560, 48, nt, true));
+    }
+    // [Q4P-GDNG] Qwen4 Q8_0 merged GDN gates perf (compare GGML_CUDA_Q4P_GDNG=0/1, cache miss & hit)
+    for (int64_t nt : { 1, 2, 4, 5, 8 }) {
+        test_cases.emplace_back(new test_gdn_gates_q4p(2048, 32, nt, 1, true, true, false));
+        test_cases.emplace_back(new test_gdn_gates_q4p(2048, 32, nt, 1, true, true, true));
     }
     // [SHEXPGATE] shared-expert gate at verify widths (compare GGML_CUDA_SHEXP_GATE=0/1)
     for (int64_t nt : { 1, 4, 5, 8 }) {
