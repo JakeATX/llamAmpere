@@ -3890,11 +3890,28 @@ uint32_t llama_kv_cache::get_stream(llama_seq_id seq_id) const {
 // full-attention decode (swa_type == NONE, n_tps <= 32, used >= 4096) to reduce 256-token graph rebuild and
 // CUDA graph recapture spikes. =1 selects 2048 (8x fewer recaptures; stays <= 1 MiB upload ring even solo at 100K);
 // explicit N >= 256 selects a multiple-of-256 step up to 16384 (e.g. 4096). Unset or =0 = exact base 256.
+static bool llama_kv_q4p_mu_enabled() {
+    auto is_on = [](const char * v) {
+        if (!v || !*v) {
+            return false;
+        }
+        return std::strcmp(v, "0") != 0 && std::strcmp(v, "off") != 0 && std::strcmp(v, "OFF") != 0 &&
+               std::strcmp(v, "false") != 0 && std::strcmp(v, "FALSE") != 0 &&
+               std::strcmp(v, "no") != 0 && std::strcmp(v, "NO") != 0;
+    };
+    const char * e = getenv("GGML_CUDA_Q4P_MU");
+    if (e && *e) {
+        return is_on(e);
+    }
+    return is_on(getenv("LLAMA_Q4P_MU"));
+}
+
 static uint32_t llama_nk_kv_pad_step() {
     static const uint32_t pad = []() -> uint32_t {
         const char * e = getenv("LLAMA_NK_KV_PAD");
         if (!e || !*e) {
-            return 0u;
+            // [Q4P_MU] Coarser 2048-cell decode n_kv pad cuts multi-stream SJ-KVaRN graph rebuild spikes 8x (bit-identical).
+            return llama_kv_q4p_mu_enabled() ? 2048u : 0u;
         }
         const int v = atoi(e);
         if (v <= 0) {

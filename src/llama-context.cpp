@@ -87,6 +87,22 @@ static bool llama_q4p_round_enabled() {
     return e != nullptr && std::atoi(e) != 0;
 }
 
+static bool llama_q4p_mu_enabled() {
+    auto is_on = [](const char * v) {
+        if (!v || !*v) {
+            return false;
+        }
+        return std::strcmp(v, "0") != 0 && std::strcmp(v, "off") != 0 && std::strcmp(v, "OFF") != 0 &&
+               std::strcmp(v, "false") != 0 && std::strcmp(v, "FALSE") != 0 &&
+               std::strcmp(v, "no") != 0 && std::strcmp(v, "NO") != 0;
+    };
+    const char * e = std::getenv("GGML_CUDA_Q4P_MU");
+    if (e && *e) {
+        return is_on(e);
+    }
+    return is_on(std::getenv("LLAMA_Q4P_MU"));
+}
+
 // [PP12] host expert bytes this context uploaded through the copy callback, and copies the MoE cache served;
 // read by the normal-prefill log so a fallback prompt reports what it moved to the card
 static std::atomic<uint64_t> g_pp_upload_bytes{0};
@@ -4397,7 +4413,7 @@ void llama_context::synchronize_impl(bool drain_d1) {
         if (mtp_pipe.seq > 1) {
             ggml_backend_event_synchronize(mtp_pipe.ev[(mtp_pipe.seq - 1) & 1].get());
         }
-    } else if (!(llama_q4p_round_enabled() && !sched_sync_pending && !pipe_inject_pending &&
+    } else if (!((llama_q4p_round_enabled() || llama_q4p_mu_enabled()) && !sched_sync_pending && !pipe_inject_pending &&
             !split_ovl.win_pending && n_queued_tokens == 0)) {
         ggml_backend_sched_synchronize(sched.get());
         sched_sync_pending = false;
@@ -7408,7 +7424,7 @@ build_graph:
         if (v != nullptr) {
             return atoi(v) != 0;
         }
-        return llama_q4p_round_enabled();
+        return llama_q4p_round_enabled() || llama_q4p_mu_enabled();
     }();
     // DGRAPH (opt-in: LLAMA_DSPARK_DGRAPH=1): the DSpark drafter keeps one allocated graph per feature-inject row count
     // (1..8 rows -> plan slots 8..15) and per draft walk depth (2..7 -> plan slots 2..7), next to its two slots (0 =

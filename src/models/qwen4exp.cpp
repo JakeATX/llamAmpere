@@ -3450,6 +3450,17 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
             if (v != nullptr) {
                 return (size_t) std::max(0, atoi(v));
             }
+            auto env_on = [](const char * e) {
+                return e != nullptr && e[0] != '\0' && std::strcmp(e, "0") != 0 &&
+                       std::strcmp(e, "off") != 0 && std::strcmp(e, "OFF") != 0 &&
+                       std::strcmp(e, "false") != 0 && std::strcmp(e, "FALSE") != 0 &&
+                       std::strcmp(e, "no") != 0 && std::strcmp(e, "NO") != 0;
+            };
+            const char * q4p_mu = getenv("GGML_CUDA_Q4P_MU");
+            const bool mu_on = (q4p_mu && q4p_mu[0]) ? env_on(q4p_mu) : env_on(getenv("LLAMA_Q4P_MU"));
+            if (mu_on) {
+                return (size_t) 512;
+            }
             const char * q4p_round = getenv("GGML_CUDA_Q4P_ROUND");
             return (q4p_round != nullptr && atoi(q4p_round) != 0) ? (size_t) 256 : (size_t) 0;
         }();

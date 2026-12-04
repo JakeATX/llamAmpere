@@ -1,5 +1,6 @@
 #include "common.cuh"
 #include "lightning-indexer.cuh"
+#include "q4p-mu.cuh"
 #include "fattn-common.cuh"
 #include "convert.cuh"
 #include "mma.cuh"
@@ -1962,6 +1963,19 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
         }
     } else if ((n_embd == 128 || n_embd == 256) && (n_head == 4 || n_head == 16) && n_batch >= LIGHTNING_INDEXER_TILE_TOKENS) {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        // [Q4P_MU] opt-in direct-gather, range-aware exact multi-user lightning indexer (GGML_CUDA_Q4P_MU=1).
+        if (ggml_cuda_q4p_mu_enabled()) {
+            ggml_backend_cuda_context::lid_gather_entry * gather_e = nullptr;
+            for (auto & e : ctx.lid_gathers) {
+                if (e.lid == dst) {
+                    gather_e = &e;
+                    break;
+                }
+            }
+            if (ggml_cuda_q4p_mu_lightning_indexer_try(ctx, dst, gather_e)) {
+                return;
+            }
+        }
         // fork: keep reduced-precision prefill opt-in until model quality is measured.
         static const bool use_prefill = [] {
             const char * value = getenv("GGML_CUDA_LID_WMMA");

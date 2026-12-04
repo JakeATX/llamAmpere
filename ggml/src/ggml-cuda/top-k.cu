@@ -4,6 +4,7 @@
 #include "top-k.cuh"
 #include "top-k-ampere.cuh"
 #include "qsa-topk-fattn.cuh"
+#include "q4p-mu.cuh"
 
 // Adjusted implementation thresholds from #28547, can be overridden at build time
 #ifndef GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC
@@ -1316,6 +1317,11 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         return;
     }
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    // [Q4P_MU] Opt-in range-aware Ampere register/streaming top-k for pooled indexer scores + multi-CTA vocab split.
+    if (GGML_CUDA_CC_IS_NVIDIA(cc) && !explicit_select_fast && !explicit_upstream && select_mode < 2 && split_mode != 2 &&
+            ggml_cuda_q4p_mu_top_k_try(ctx, dst)) {
+        return;
+    }
     // [Q4P_QSATOPK] Opt-in multi-CTA exact radix split for wide rows (ncols > 32768, k <= 64) that otherwise fall into
     // 1-CTA/row topk_ampere_stream_kernel (e.g. 248K verify / 65K draft vocab logits at k=20). Bit-identical output.
     if (GGML_CUDA_CC_IS_NVIDIA(cc) && !explicit_select_fast && !explicit_upstream && select_mode < 2 && split_mode != 2 &&

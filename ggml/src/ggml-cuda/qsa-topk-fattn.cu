@@ -2959,8 +2959,9 @@ bool ggml_cuda_q4p_top_k_split_try(
         int64_t          ncols,
         int64_t          nrows,
         int64_t          k,
-        cudaStream_t     stream) {
-    if (!ggml_cuda_q4p_qsatopk_enabled()) {
+        cudaStream_t     stream,
+        bool             force) {
+    if (!force && !ggml_cuda_q4p_qsatopk_enabled()) {
         return false;
     }
     if (ncols <= 32768 || ncols > INT_MAX || k < 1 || k > 64 || nrows < 1 || nrows > 65535) {

@@ -22,6 +22,7 @@ static void ggml_cuda_q8p_to_blocks(const ggml_tensor * t) {
 
 #include "ggml-cuda/allreduce.cuh"
 #include "ggml-cuda/common.cuh"
+#include "ggml-cuda/q4p-mu.cuh"
 #include "ggml-cuda/graph-share.h"
 #include "ggml-cuda/moe-cache.cuh"
 #include "ggml-cuda/mu-groups.cuh"
@@ -8752,7 +8753,7 @@ static bool ggml_cuda_lid_gather_enabled() {
     return enabled;
 }
 
-static const ggml_tensor * ggml_cuda_lid_gather_source(const ggml_cgraph * cgraph, const ggml_tensor * lid) {
+static const ggml_tensor * ggml_cuda_lid_gather_source(const ggml_cgraph * cgraph, const ggml_tensor * lid, const int cc) {
     if (lid->op != GGML_OP_LIGHTNING_INDEXER || lid->type != GGML_TYPE_F32 || (lid->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
         return nullptr;
     }
@@ -8760,8 +8761,12 @@ static const ggml_tensor * ggml_cuda_lid_gather_source(const ggml_cgraph * cgrap
     const ggml_tensor * k = lid->src[1];
     if (q == nullptr || k == nullptr || q->type != GGML_TYPE_F32 || k->type != GGML_TYPE_F32 ||
         (q->ne[0] != 128 && q->ne[0] != 256) || (q->ne[1] != 4 && q->ne[1] != 16) ||
-        q->ne[2] >= 8 || q->ne[3] != 1 ||
+        q->ne[3] != 1 ||
         k->ne[0] != q->ne[0] || k->ne[1] != 1 || k->ne[3] != 1 || k->nb[0] != sizeof(float)) {
+        return nullptr;
+    }
+    const bool mu_batch = q->ne[2] >= 8;
+    if (mu_batch && !ggml_cuda_q4p_mu_lightning_indexer_can_run(cc, lid, GGML_TYPE_F16)) {
         return nullptr;
     }
     const ggml_tensor * t = k;
@@ -8793,6 +8798,9 @@ static const ggml_tensor * ggml_cuda_lid_gather_source(const ggml_cgraph * cgrap
         rows->nb[0] != sizeof(int32_t)) {
         return nullptr;
     }
+    if (mu_batch && !ggml_cuda_q4p_mu_lightning_indexer_can_run(cc, lid, cache->type)) {
+        return nullptr;
+    }
     return G;
 }
 
@@ -8806,12 +8814,13 @@ static void ggml_cuda_lid_gather_plan(ggml_backend_cuda_context * cuda_ctx, cons
         return;
     }
 
+    const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
     for (int li = 0; li < cgraph->n_nodes; ++li) {
         const ggml_tensor * lid = cgraph->nodes[li];
         if (lid->op != GGML_OP_LIGHTNING_INDEXER) {
             continue;
         }
-        const ggml_tensor * G = ggml_cuda_lid_gather_source(cgraph, lid);
+        const ggml_tensor * G = ggml_cuda_lid_gather_source(cgraph, lid, cc);
         if (G == nullptr) {
             continue;
         }
@@ -20581,7 +20590,7 @@ static void ggml_cuda_shexp_side_plan(const ggml_cgraph * g, std::vector<ggml_cu
         for (int k = c.first_use - 1; k > d; --k) {
             if (strcmp(g->nodes[k]->name, want) == 0) {
                 r.join_at = k + 1;
-                if (D->ne[1] > (ggml_cuda_q4p_side_enabled() ? 8 : 16)) {
+                if (D->ne[1] > ((ggml_cuda_q4p_side_enabled() || ggml_cuda_q4p_mu_enabled()) ? 8 : 16)) {
                     // [BC-252] / [Q4P_SIDE] fusion-aware join: when ffn_moe_out at k ends a weighted reduction that
                     // [MOECOMBINE] fuses with the 5 nodes k..k+4 (T > 8, it reads the shared-expert output), join right before
                     // the reduction's first node instead of at k + 1, so the fused launch starts after the join and the

@@ -29,4 +29,5 @@ bool ggml_cuda_q4p_top_k_split_try(
         int64_t          ncols,
         int64_t          nrows,
         int64_t          k,
-        cudaStream_t     stream);
+        cudaStream_t     stream,
+        bool             force = false);
