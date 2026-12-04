@@ -54,6 +54,55 @@ static void ait_pf_do_register_atexit() {
 
 static std::atomic<bool> g_ait_pf_do_engaged_logged{ false };
 
+// Pool growth aborts on device OOM (CU_CHECK inside the pool), so the nullptr check after
+// ggml_cuda_pool_alloc can never catch it, and the decoded scratch is not part of the reserved
+// compute buffer. Before allocating, require device free memory >= the 48 MiB strip cap + a margin
+// (GGML_CUDA_AIT_PF_DO_MIN_FREE_MIB, default 256; capped free under GGML_CUDA_VRAM_CAP_MIB); otherwise return false and k_ait_mmq runs
+// (identical output). Conservative: free memory excludes space the pool already holds, so a tight
+// card may skip the fast path although the pool could serve it. Re-checked every 64 calls per
+// device so cudaMemGetInfo stays off the hot path.
+static size_t ait_pf_do_min_free_bytes() {
+    static const size_t v = []() {
+        const char * e = std::getenv("GGML_CUDA_AIT_PF_DO_MIN_FREE_MIB");
+        long mib = 256;
+        if (e != nullptr && e[0] != '\0') {
+            char * end = nullptr;
+            const long x = std::strtol(e, &end, 10);
+            if (end != e && x >= 0) {
+                mib = x;
+            }
+        }
+        return static_cast<size_t>(mib) << 20;
+    }();
+    return v;
+}
+
+static bool ait_pf_do_headroom_ok(int id, size_t need_bytes) {
+    static std::atomic<uint32_t> calls[GGML_CUDA_MAX_DEVICES];
+    static std::atomic<int>      state[GGML_CUDA_MAX_DEVICES]; // 0 unknown, 1 ok, 2 refused
+    static std::atomic<bool>     refused_logged{ false };
+    if (id < 0 || id >= GGML_CUDA_MAX_DEVICES) {
+        return false;
+    }
+    const uint32_t n  = calls[id].fetch_add(1, std::memory_order_relaxed);
+    const int      st = state[id].load(std::memory_order_relaxed);
+    if (st != 0 && (n & 63u) != 0u) {
+        return st == 1;
+    }
+    size_t free_b = 0, total_b = 0;
+    const cudaError_t err = ggml_cuda_mem_get_info_capped(&free_b, &total_b); // honours GGML_CUDA_VRAM_CAP_MIB
+    if (err != cudaSuccess) {
+        (void) cudaGetLastError();
+    }
+    const bool ok = err == cudaSuccess && free_b >= need_bytes + ait_pf_do_min_free_bytes();
+    state[id].store(ok ? 1 : 2, std::memory_order_relaxed);
+    if (!ok && !refused_logged.exchange(true, std::memory_order_relaxed)) {
+        std::fprintf(stderr, "[AIT-PF-DO] skipped on device %d: free %zu MiB < scratch %zu MiB + margin %zu MiB (k_ait_mmq used)\n",
+                     id, free_b >> 20, need_bytes >> 20, ait_pf_do_min_free_bytes() >> 20);
+    }
+    return ok;
+}
+
 static int ait_pf_do_min_t() {
     static const int min_t = []() {
         const char * e = std::getenv("GGML_CUDA_AIT_PF_DO_MIN_T");
@@ -618,6 +667,10 @@ bool ggml_cuda_ait_pf_do_try(
 
     const size_t scratch_bytes = static_cast<size_t>(m_strip) * uK;
     if ((scratch_bytes & 15u) != 0u) {
+        return false;
+    }
+
+    if (!ait_pf_do_headroom_ok(id, MAX_STRIP_BYTES)) {
         return false;
     }
 
