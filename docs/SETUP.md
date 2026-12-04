@@ -85,10 +85,9 @@ llama-server --preset 24ink -m /path/to/Inkling-2-Mini-ATX-NVFP4Q8-5.4bpw.gguf -
 - Experimental, off by default: `LLAMA_MU4_DRAFTER=1` makes 24ink-mu4 (and `24ink -np 2` to `4`) keep the DSpark
   drafter when a memory estimate says it fits at your `-c` and slot count; the start-up log prints the estimate and
   the largest `-c` that keeps it (5.4 bpw file: 244,154 at 4 slots; the 4.4 bpw file fits at the default
-  4 x 106,496). It writes more in total (4.4 bpw, 4 users at 100K-token prompts: 176 to 191 tokens/s against 154 to
-  156 without it, RTX 3090 at 300 W), but in that test some replies fell into repeating one word or line until the
-  server's repeat guard stopped them (2 of 3 runs), which never happened without the drafter. It stays off by
-  default until that is fixed.
+  4 x 106,496). In our tests with 4 users at 100K-token prompts some replies fell into repeating one word or line
+  until the server's repeat guard stopped them, which never happened without the drafter. It stays off by default
+  until that is fixed; leave it off for now.
 - Inkling with several users is still being sped up: each user runs well below one-user speed, and with 2 users
   at 100K the total is still a little below one user alone.
 - The 8, 10, 12 and 16 GB presets serve one request at a time (`-np` above 1 is refused); multi-user on small cards is

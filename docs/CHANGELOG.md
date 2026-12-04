@@ -8,8 +8,7 @@ The "What's new" sections of earlier releases, moved here from the README as the
   so at start and logs when a request waits for a free slot. `--preset 24ink -np 2` to `-np 4` now starts (with the
   24ink-mu4 settings) instead of refusing.
 - Inkling 2 Mini with several users runs without its drafter, as before. `LLAMA_MU4_DRAFTER=1` (experimental) keeps
-  it when a memory estimate says it fits; it writes more in total but some replies fell into repetition in testing,
-  so it is off by default.
+  it when a memory estimate says it fits; some replies fell into repetition in testing, so it is off by default.
 - New "Several requests at once" section in docs/SETUP.md and a quick-start line in the README.
   Nothing else changed (same tokens and one-user speed as v0.8.0.3).
 
