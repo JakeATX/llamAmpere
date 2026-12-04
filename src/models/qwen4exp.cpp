@@ -243,6 +243,15 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
         }
         LLAMA_LOG_WARN("%s: [LOOPQFN] looped core [%u, %u) x %u passes, coda LoRA %u layers, %u slots\n",
                 __func__, loop_start, loop_end, loop_T, loop_T > 1 ? loop_coda_n : 0, loop_T > 1 ? n_slot : hparams.n_layer_all);
+        // fork (LOOPQ4): what each extra pass adds per sequence (KV grows with the context, the recurrent states do not)
+        uint32_t n_core_attn = 0, n_attn = 0;
+        for (int il = 0; il < loop_n_phys; ++il) {
+            const bool attn = !hparams.is_recr(il);
+            n_attn      += attn ? 1 : 0;
+            n_core_attn += attn && il >= (int) loop_start && il < (int) loop_end ? 1 : 0;
+        }
+        LLAMA_LOG_WARN("%s: [LOOPQ4] each extra pass adds %u attention KV layers (+%u%% of %u) and %u recurrent states\n",
+                __func__, n_core_attn, 100*n_core_attn/std::max(1u, n_attn), n_attn, n_core - n_core_attn);
         if (loop_T > 1) {
             // move the MTP block's per-layer values to its new slot n_layer(), then fill the pass slots from the core
             if (hparams.n_layer_nextn) {
@@ -552,6 +561,11 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
             }
         };
         auto load_set = [&](loop_lora_grp * set, llm_tensor ta, llm_tensor tb, const llm_tensor * tg, int il) {
+            // fork (LOOPQ4): the FFN LoRA hooks sit in the routed-expert branch (router + shared expert); a dense-FFN layer
+            // (the qwen4 dense branch) would silently skip them, so refuse it
+            if (!layers[il].ffn_gate_inp || !layers[il].ffn_up_shexp) {
+                throw std::runtime_error(format("qwen4exp loop: layer %d has no routed experts + shared expert, the loop LoRA path needs them", il));
+            }
             const bool recr = hparams.is_recr(il);
             const int64_t out_gdn[4] = { key_dim*2 + val_dim, val_dim, n_v, n_v };
             const int64_t out_qsa[4] = { q_dim, kv_dim, kv_dim, 0 };
@@ -1199,6 +1213,18 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
                     loop_cur = qm.loop_codas[il - ce].lora;
                 }
             }
+        }
+
+        // fork (LOOPQ4): LLAMA_LOOP_ANCHOR_LAYER=N names the full 4-stream input of layer N "loop_anchor-N" and keeps it
+        // as an output, so llama-loop-anchors can write the shipped runtime's prelude output (the loop trainer's anchor)
+        static const int loop_anchor_layer = [] {
+            const char * v = getenv("LLAMA_LOOP_ANCHOR_LAYER");
+            return v && *v ? atoi(v) : -1;
+        }();
+        if (il == loop_anchor_layer && !loop) {
+            cb(res_hc, "loop_anchor", il);
+            ggml_set_output(res_hc);
+            ggml_build_forward_expand(gf, res_hc);
         }
 
         // DFlash drafters read the layer inputs as [n_embd, T] rows: only the requested layers, streams collapsed
