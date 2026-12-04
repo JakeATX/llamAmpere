@@ -141,8 +141,12 @@ newer). Flags, presets and model files are the same as on Linux; run `llama-serv
   [v0.8 release notes](https://github.com/JakeATX/llamAmpere/releases/tag/v0.8),
   [v0.8.0.1 release notes](https://github.com/JakeATX/llamAmpere/releases/tag/v0.8.0.1),
   [v0.8.0.2 release notes](https://github.com/JakeATX/llamAmpere/releases/tag/v0.8.0.2),
-  [v0.8.0.3 release notes](https://github.com/JakeATX/llamAmpere/releases/tag/v0.8.0.3).
+  [v0.8.0.3 release notes](https://github.com/JakeATX/llamAmpere/releases/tag/v0.8.0.3),
+  [v0.8.0.4 release notes](https://github.com/JakeATX/llamAmpere/releases/tag/v0.8.0.4).
 - **v0.8.0.3:** fixes a server crash when context shift (`--context-shift`) or cache reuse (`--cache-reuse`) was on.
+- **v0.8.0.4:** several requests at once: the log says when a request waits for a free slot, `--preset 24ink -np 2`
+  to `-np 4` starts instead of refusing, and Inkling keeps its drafter with several users when it fits
+  (see "Several requests at once" above).
 
 ¹ Release-over-release A/B: RTX 3090 Ti at 350 W, 100K-token prompts, chat template, temperature 1, replies of
 5,120+ tokens, builds alternating on the card (ABBA), 6 runs per arm, drafter off, memory capped to the card; the

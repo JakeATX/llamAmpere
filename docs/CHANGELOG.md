@@ -2,6 +2,18 @@
 
 The "What's new" sections of earlier releases, moved here from the README as they were written. The newest release is in the [README](../README.md); full notes for each version are on the [releases page](https://github.com/JakeATX/llamAmpere/releases).
 
+## What's new in v0.8.0.4
+
+- Several requests at once: every card preset serves one request at a time unless you add `-np`; the server now says
+  so at start and logs when a request waits for a free slot. `--preset 24ink -np 2` to `-np 4` now starts (with the
+  24ink-mu4 settings) instead of refusing.
+- Inkling 2 Mini with several users (`24ink-mu4`, or `24ink -np 2` to `4`) keeps its DSpark drafter when a memory
+  estimate says it fits at your `-c`; otherwise it is dropped and the log says how small `-c` must be.
+  `LLAMA_MU4_DRAFTER=0` turns it off. 4 users at `-c 36864`: 199 to 208 tokens/s in total against 181 before
+  (RTX 3090 at 300 W, 5,120-token replies, 2 runs). The default 4 x 106,496 does not fit and is unchanged.
+- New "Several requests at once" section in docs/SETUP.md and a quick-start line in the README.
+  Nothing else changed (same tokens and one-user speed as v0.8.0.3).
+
 ## What's new in v0.8.0.3
 
 - Fix: the server could crash when context shift (`--context-shift`) or cache reuse (`--cache-reuse` above 0) was on.
