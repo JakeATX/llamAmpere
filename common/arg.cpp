@@ -5987,6 +5987,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
+        {"--spec-draft-window-max"}, "N",
+        "[EXPERIMENTAL] draft window loan: with --spec-draft-window W > 0, several slots and a unified KV cache, the MTP "
+        "drafter's window may grow at runtime from W up to N positions (-1 = the whole context) while the device has "
+        "free memory, and gives it back when that memory is needed. The fit counts W only (default: 0 = fixed window)",
+        [](common_params & params, int value) {
+            params.speculative.draft.attn_window_max = value < 0 ? -1 : value;
+        }
+    ).set_env("LLAMA_ARG_SPEC_DRAFT_WINDOW_MAX").set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--spec-dspark-window"}, "N",
         "[EXPERIMENTAL] DSpark drafter attention window: its full-attention layers attend only to the last N positions "
         "plus --spec-dspark-window-sink sink positions, and their KV cache becomes a ring of that size instead of the "

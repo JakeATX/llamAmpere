@@ -718,6 +718,9 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
     cparams.kv_stream_arena_mib     = params.kv_stream_arena_mib;
     cparams.draft_attn_window       = params.draft_attn_window > 0 ? (uint32_t) params.draft_attn_window : 0;
     cparams.draft_attn_sink         = params.draft_attn_sink   > 0 ? (uint32_t) params.draft_attn_sink   : 0;
+    // fork (WIN0LOAN): UINT32_MAX = up to the whole context; only meaningful above a positive floor window
+    cparams.draft_attn_window_max   = cparams.draft_attn_window == 0 || params.draft_attn_window_max == 0 ? 0 :
+            params.draft_attn_window_max < 0 ? UINT32_MAX : std::max<uint32_t>((uint32_t) params.draft_attn_window_max, cparams.draft_attn_window);
     cparams.no_perf                 = params.no_perf;
 
     // +1: id n_layer() taps the output of the last layer ("input" of the head)
@@ -2517,6 +2520,10 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                 elastic_boot_rows = sched_reserve_tokens ? sched_reserve_tokens : cparams.n_ubatch;
                 kv->elastic_make_room = [this](size_t bytes) { return elastic_kv_make_room(bytes); };
             }
+        }
+        // fork (WIN0LOAN): an MTP draft window cache with a movable window gets the loan
+        if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && cparams.draft_attn_window_max > cparams.draft_attn_window) {
+            dloan_init();
         }
         // fork (SURGE-cache, MCDET): LLAMA_MOE_CACHE_DET=1 (off by default)
         if (const char * det = getenv("LLAMA_MOE_CACHE_DET"); det && atoi(det) != 0 && moe_cache) {
@@ -8229,7 +8236,8 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
                 const char * e = getenv("LLAMA_MOE_KVTAIL_HEADROOM");
                 return k && atoi(k) == 1 && e && atoi(e) == 1;
             }();
-            const bool headroom = kvtail_headroom && want > ink_loan_boot && want < cap && elastic_kv && elastic_kv->elastic_on();
+            const bool headroom = kvtail_headroom && want > ink_loan_boot && want < cap && elastic_kv && elastic_kv->elastic_on() &&
+                    !elastic_kv->elastic_paged();
             bool sized = headroom && moe_cache->resize(cap) && moe_cache->kvtail_prearm(ink_loan_boot, want);
             headroom_want = sized ? want : 0;
             // fork (PLOAN F1): a partial loan whose kept banks still fit is not rebuilt for a small grow: a resize to
@@ -8345,7 +8353,7 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
         // KV takes back as the context fills. Its slots become tail slots: the KV then gets them back slot by slot
         // (elastic_kv_make_room) instead of through a rebuild of the whole cache. Armed before the reserve below, so every
         // graph built from here keeps to the slots that survive a give-back. False (and nothing changes) with the flag unset.
-        if (grown && elastic_kv && elastic_kv->elastic_on()) {
+        if (grown && elastic_kv && elastic_kv->elastic_on() && !elastic_kv->elastic_paged()) {
             moe_cache->kvtail_arm(ink_loan_boot);
         }
         // the reserve above ran without the cache (its expert ops on the host): reserve again with it
@@ -9164,7 +9172,7 @@ bool llama_context::ink_stream_take(uint32_t n_tokens, llama_seq_id seq) {
         // LLAMA_ELASTIC_KV: this call's KV records are mapped before the take (elastic_kv_prepare); the next call of
         // this size maps up to depth + n_tokens more positions (+ page rounding and the 128 MiB default margin)
         size_t kv_more = 0;
-        if (elastic_kv && elastic_kv->elastic_on()) {
+        if (elastic_kv && elastic_kv->elastic_on() && !elastic_kv->elastic_paged()) { // WIN0LOAN: position-based, one stream
             const uint64_t depth = seq >= 0 ? (uint64_t) std::max<llama_pos>(0, memory->seq_pos_max(seq) + 1) : 0;
             const uint32_t want  = elastic_kv->elastic_groups_for((uint32_t) std::min<uint64_t>(UINT32_MAX, depth + 3ull*n_tokens));
             const uint32_t have  = elastic_kv->elastic_groups();
@@ -10294,6 +10302,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     }
     if (elastic_kv && !elastic_kv_prepare(batch_inp)) {
         return -2;
+    }
+    // fork (WIN0LOAN): the MTP draft context is idle before a target decode (and after the KV mapped what this call
+    // needs): its window loan grows into free memory or gives it back here
+    if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && compute_peer != nullptr && compute_peer->dloan_kv != nullptr) {
+        compute_peer->dloan_tick();
     }
     // fork (UBLOAN): streamed-prompt reserves carry n_seq_max output rows, not one per row (the logits of a
     // 2048-row reserve are 1.5 GiB); a call with more outputs gets the full reserve back for its duration
@@ -15686,6 +15699,7 @@ llama_context_params llama_context_default_params() {
         /*.draft_attn_window           =*/ 0,
         /*.draft_attn_sink             =*/ 0,
         /*.n_ctx_seq_cap               =*/ 0,
+        /*.draft_attn_window_max       =*/ 0,
     };
 
     return result;

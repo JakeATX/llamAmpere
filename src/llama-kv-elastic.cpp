@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <stdexcept>
 #include <vector>
 
@@ -51,6 +52,19 @@ void llama_kv_cache::elastic_init() {
     const long step_pos = e && e[0] ? std::max(1l, strtol(e, nullptr, 10)) : 16384;
     elastic_step     = std::max<uint32_t>(1, (uint32_t) ((step_pos + sj_kvarn.group - 1)/sj_kvarn.group));
     elastic_n_groups = sj_kvarn_n_groups; // all mapped at boot
+    if (sj_kvarn_paged) {
+        // fork (WIN0LOAN): the shared pool keeps at least this share mapped (Jake 12-04: "reserve ... like 80%")
+        const char * p = getenv("LLAMA_ELASTIC_KV_MU_PCT");
+        const long pct = std::min(100l, std::max(0l, p && p[0] ? strtol(p, nullptr, 10) : 80l));
+        elastic_floor_groups = (uint32_t) std::min<uint64_t>(sj_kvarn_n_groups, ((uint64_t) sj_kvarn_n_groups*pct + 99)/100);
+        // the free list is a stack: lowest id on top (it starts that way; sj_kvarn_free_put keeps it so)
+        std::sort(sj_kvarn_free.begin(), sj_kvarn_free.end(), std::greater<int32_t>());
+        LLAMA_LOG_WARN("%s: [ELASTICKV-MU] shared record pool of %u slots: %.0f MiB in a VMM buffer (%u groups/head, at "
+                "least %u = %ld%% kept mapped, step %u groups); records above the ones in use are lent "
+                "(LLAMA_ELASTIC_KV_MU=0 off)\n", __func__, n_stream, elastic_bytes(sj_kvarn_n_groups)/1048576.0,
+                sj_kvarn_n_groups, elastic_floor_groups, pct, elastic_step);
+        return;
+    }
     LLAMA_LOG_WARN("%s: [ELASTICKV] on: %.0f MiB of SJ-KVaRN record pools in a VMM buffer (%u groups/head, step %u groups); "
             "pages past the live context go to the MoE cache\n", __func__, elastic_bytes(sj_kvarn_n_groups)/1048576.0,
             sj_kvarn_n_groups, elastic_step);
@@ -85,7 +99,70 @@ bool llama_kv_cache::elastic_fit(uint32_t n_pos, bool shrink) {
     if (elastic_buf == nullptr) {
         return true;
     }
-    const uint32_t g = elastic_groups_for(n_pos);
+    return elastic_fit_groups(elastic_groups_for(n_pos), shrink);
+}
+
+void llama_kv_cache::sj_kvarn_free_put(int32_t r) {
+    if (elastic_buf == nullptr || !sj_kvarn_paged) {
+        sj_kvarn_free.push_back(r);
+        return;
+    }
+    // descending order, so pop_back() keeps handing out the lowest free record
+    sj_kvarn_free.insert(std::lower_bound(sj_kvarn_free.begin(), sj_kvarn_free.end(), r, std::greater<int32_t>()), r);
+}
+
+uint32_t llama_kv_cache::elastic_records_hw() const {
+    uint32_t hw = sj_kvarn_n_groups;
+    while (hw > 0 && sj_kvarn_ref[hw - 1] == 0) {
+        --hw;
+    }
+    return hw;
+}
+
+uint32_t llama_kv_cache::elastic_paged_want(uint32_t n_tokens) const {
+    // the records one call can take: its tokens' groups plus a partial group and a flush step per stream; a larger
+    // flush maps more at sj_kvarn_alloc_groups (elastic_require_groups)
+    const uint64_t need = (uint64_t) elastic_records_hw() + (n_tokens + sj_kvarn.group - 1)/sj_kvarn.group + 2ull*n_stream;
+    const uint64_t step = std::max<uint32_t>(1, elastic_step);
+    uint64_t g = std::max<uint64_t>((need + step - 1)/step*step, elastic_floor_groups);
+    if (scratch.user != nullptr) {
+        // a lent KV tail points into the mapped pages: none of them go while it is out (and the lent records are off
+        // the free list, so mapping more for them would only take memory nobody can use)
+        g = std::max<uint64_t>(g, elastic_n_groups);
+    }
+    return (uint32_t) std::min<uint64_t>(sj_kvarn_n_groups, g);
+}
+
+void llama_kv_cache::elastic_require_groups(uint32_t g) {
+    if (elastic_buf == nullptr || g <= elastic_n_groups) {
+        return;
+    }
+    const uint64_t step = std::max<uint32_t>(1, elastic_step);
+    g = (uint32_t) std::min<uint64_t>(sj_kvarn_n_groups, ((uint64_t) g + step - 1)/step*step);
+    const size_t need = elastic_bytes(g - elastic_n_groups) + (size_t(64) << 20);
+    size_t free = 0, total = 0;
+    if (ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(elastic_buf))) {
+        ggml_backend_dev_memory(dev, &free, &total);
+    }
+    if (free >= need && elastic_fit_groups(g, false)) {
+        return;
+    }
+    // the give-back chain may free part of the shortfall and still say false: ask for the shortfall only, then retry
+    // the map whatever it returned (ELASTICON review 12-04)
+    if (elastic_make_room) {
+        elastic_make_room(need > free ? need - free : need);
+        if (elastic_fit_groups(g, false)) {
+            return;
+        }
+    }
+    LLAMA_LOG_ERROR("%s: [ELASTICKV-MU] no VRAM to map %u record groups (%.0f MiB more)\n", __func__, g, need/1048576.0);
+    throw std::runtime_error("elastic KV: out of VRAM for the records of the context");
+}
+
+bool llama_kv_cache::elastic_fit_groups(uint32_t g, bool shrink) {
+    if (elastic_buf == nullptr) {
+        return true;
+    }
     if (g == elastic_n_groups || (g < elastic_n_groups && !shrink)) {
         return true;
     }
@@ -292,6 +369,14 @@ bool llama_context::elastic_kv_evict(size_t want_free) {
 bool llama_context::elastic_kv_make_room_loan(size_t bytes) {
     // the free VRAM the KV needs, measured before any give-back below (the PLOAN / KVTAIL steps shrink `bytes`)
     const size_t want_free = elastic_gpu_free(backend_ptrs, backend_tsplit_sampler) + bytes;
+    // fork (WIN0LOAN): the draft window loan goes back first (the drafter only loses speed; its floor stays)
+    if (compute_peer != nullptr && compute_peer->dloan_kv != nullptr) {
+        const size_t got = compute_peer->dloan_give_back(bytes + (size_t(64) << 20), "KV records need the memory");
+        if (got >= bytes) {
+            return true;
+        }
+        bytes -= got;
+    }
     if (moe_cache && moe_cache->partial()) {
         // fork (PLOAN): the kept bank pages go first; when they cover it nothing else shrinks (as with the whole cache lent)
         const size_t kept = moe_cache->kept_bytes();
@@ -371,6 +456,43 @@ bool llama_context::elastic_kv_make_room_loan(size_t bytes) {
 bool llama_context::elastic_kv_prepare(const llama_batch_ext & batch) {
     llama_kv_cache * kv = elastic_kv;
     if (kv == nullptr || !kv->elastic_on()) {
+        return true;
+    }
+    if (kv->elastic_paged()) {
+        // fork (WIN0LOAN, LLAMA_ELASTIC_KV_MU=1): shared record pool of several slots. Map the records this call can
+        // take (draft loan first, then the prompt compute rows give the memory back); a step or more past it: lend
+        const uint32_t want = kv->elastic_paged_want((uint32_t) batch.tokens.size());
+        const uint32_t have = kv->elastic_groups();
+        if (want > have) {
+            static const size_t margin = [] {
+                const char * e = getenv("LLAMA_ELASTIC_KV_MARGIN_MIB");
+                return (size_t) std::max(32l, e && e[0] ? strtol(e, nullptr, 10) : 128l) << 20;
+            }();
+            const size_t need = kv->elastic_bytes(want - have) + (size_t(64) << 20);
+            const size_t free = elastic_gpu_free(backend_ptrs, backend_tsplit_sampler);
+            if (free < need + margin) {
+                elastic_kv_make_room(need + margin - free);
+            }
+            bool mapped = kv->elastic_fit_groups(want, false);
+            if (!mapped) {
+                // shortfall only, and retry the map whatever make_room returned (ELASTICON review 12-04)
+                const size_t free2 = elastic_gpu_free(backend_ptrs, backend_tsplit_sampler);
+                elastic_kv_make_room(free2 < need ? need - free2 : need);
+                mapped = kv->elastic_fit_groups(want, false);
+            }
+            if (!mapped) {
+                LLAMA_LOG_ERROR("%s: [ELASTICKV-MU] no VRAM to map %u record groups\n", __func__, want);
+                return false;
+            }
+            LLAMA_LOG_INFO("%s: [ELASTICKV-MU] KV records mapped: %u -> %u groups/head (%.0f MiB)\n", __func__, have, want,
+                    kv->elastic_mapped()/1048576.0);
+        } else if (have >= want + kv->elastic_step_groups()) {
+            const size_t before = kv->elastic_mapped();
+            if (kv->elastic_fit_groups(want, true)) {
+                LLAMA_LOG_INFO("%s: [ELASTICKV-MU] KV records: %u -> %u groups/head mapped (%.0f -> %.0f MiB, the rest is lent)\n",
+                        __func__, have, want, before/1048576.0, kv->elastic_mapped()/1048576.0);
+            }
+        }
         return true;
     }
     // positions this call can reach: the end of the longest sequence or any token in the batch

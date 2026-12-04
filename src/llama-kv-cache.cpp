@@ -1412,11 +1412,17 @@ llama_kv_cache::llama_kv_cache(
             }
             // fork (SURGE-cache, elastic KV): LLAMA_ELASTIC_KV=1 puts the pools of a single-sequence cache in a VMM buffer
             ggml_backend_dev_t dev_il_elastic = dev_override ? dev_override : model.dev_layer(il);
-            if (body_ctx == ctx && offload && n_stream == 1 && n_seq_max == 1 && !sj_kvarn_paged && !other &&
+            // fork (WIN0LOAN): LLAMA_ELASTIC_KV_MU=1 (default off) does the same for the shared record pool of several
+            // slots (--kv-unified): records are handed out lowest id first, so the records in use are a prefix of the
+            // pool and the pages above it (at most 100 - LLAMA_ELASTIC_KV_MU_PCT % of the pool) are lent
+            static const bool elastic_mu = [] { const char * e = getenv("LLAMA_ELASTIC_KV_MU"); return e && atoi(e) != 0; }();
+            const bool elastic_single = n_stream == 1 && n_seq_max == 1 && !sj_kvarn_paged;
+            const bool elastic_shared = elastic_mu && sj_kvarn_paged && sj_kvarn_shared_pool;
+            if (body_ctx == ctx && offload && (elastic_single || elastic_shared) && !other &&
                     model.devices.size() == 1 &&
                     ggml_backend_dev_type(dev_il_elastic) == GGML_BACKEND_DEVICE_TYPE_GPU) {
                 static const bool elastic = [] { const char * e = getenv("LLAMA_ELASTIC_KV"); return e && atoi(e) != 0; }();
-                if (elastic) {
+                if (elastic_single ? elastic : elastic_shared) {
                     auto * dev = dev_il_elastic;
                     using elastic_type_fn = ggml_backend_buffer_type_t (*)(ggml_backend_dev_t);
                     auto * get_type = reinterpret_cast<elastic_type_fn>(ggml_backend_reg_get_proc_address(
@@ -2623,6 +2629,21 @@ llama_memory_context_ptr llama_kv_cache::init_batch(
         }
 
         g_kv_host_us.add(g_kv_host_us.split);
+        // fork (WIN0LOAN): a movable draft window takes the largest value its cells hold with this batch placed
+        if (dwin_on()) {
+            std::vector<uint32_t> n_new(n_seq_max, 0);
+            for (const auto & ub : ubatches) {
+                for (uint32_t i = 0; i < ub.n_tokens; ++i) {
+                    for (int32_t j = 0; j < ub.n_seq_id[i]; ++j) {
+                        const llama_seq_id s = ub.seq_id[i][j];
+                        if (s >= 0 && (uint32_t) s < n_seq_max) {
+                            n_new[s]++;
+                        }
+                    }
+                }
+            }
+            dwin_apply(n_new, "batch");
+        }
         auto sinfos = prepare(ubatches);
         if (sinfos.empty()) {
             break;
@@ -3160,7 +3181,7 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
         return;
     }
 
-    if (elastic_buf != nullptr && ubatch.n_tokens > 0) {
+    if (elastic_buf != nullptr && !sj_kvarn_paged && ubatch.n_tokens > 0) {
         // fork (SURGE-cache): the context maps ahead of each decode call; this catches calls it did not see
         llama_pos p_max = 0;
         for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
@@ -3717,7 +3738,9 @@ std::vector<ggml_backend_buffer_ptr> llama_kv_cache::scratch_borrow(
             }
             const size_t stride = (size_t) hparams.n_head_kv(layer.il) * layer.sj_kvarn_rec_bytes;
             record_bytes += stride;
-            const size_t size = (sj_kvarn_n_groups - group_first) * stride;
+            // fork (WIN0LOAN): an elastic shared pool lends only its mapped pages
+            const uint32_t g_end = elastic_buf != nullptr && sj_kvarn_paged ? std::min(sj_kvarn_n_groups, elastic_n_groups) : sj_kvarn_n_groups;
+            const size_t size = g_end > group_first ? (g_end - group_first) * stride : 0;
             regions.push_back({tensor, group_first * stride, size, 0, group_first});
             free_bytes += size;
         }
@@ -3853,7 +3876,8 @@ std::vector<size_t> llama_kv_cache::scratch_tails(ggml_backend_buffer_type_t buf
                 continue;
             }
             const size_t stride = (size_t) hparams.n_head_kv(layer.il) * layer.sj_kvarn_rec_bytes;
-            add(tensor, group_first * stride, (sj_kvarn_n_groups - group_first) * stride);
+            const uint32_t g_end = elastic_buf != nullptr && sj_kvarn_paged ? std::min(sj_kvarn_n_groups, elastic_n_groups) : sj_kvarn_n_groups;
+            add(tensor, group_first * stride, g_end > group_first ? (g_end - group_first) * stride : 0);
         }
     } else {
         for (const auto & layer : layers) {
@@ -4628,7 +4652,7 @@ void llama_kv_cache::sj_kvarn_release_groups(uint32_t strm, uint32_t g0) {
         }
         GGML_ASSERT(sj_kvarn_ref[r] > 0);
         if (--sj_kvarn_ref[r] == 0) {
-            sj_kvarn_free.push_back(r);
+            sj_kvarn_free_put(r);
         }
         st.table[g] = -1;
     }
@@ -4652,6 +4676,9 @@ bool llama_kv_cache::sj_kvarn_alloc_groups(uint32_t strm, uint32_t g0, uint32_t 
             continue;
         }
         const int32_t r = sj_kvarn_free.back();
+        if (elastic_buf != nullptr) {
+            elastic_require_groups((uint32_t) r + 1); // fork (WIN0LOAN): the context maps ahead; this is the backstop
+        }
         sj_kvarn_free.pop_back();
         GGML_ASSERT(sj_kvarn_ref[r] == 0);
         sj_kvarn_ref[r] = 1;
@@ -4963,7 +4990,7 @@ void llama_kv_cache::b1_sj_rewind() {
         const int32_t r = st.table[*it];
         GGML_ASSERT(r >= 0 && sj_kvarn_ref[r] == 1);
         sj_kvarn_ref[r] = 0;
-        sj_kvarn_free.push_back(r);
+        sj_kvarn_free_put(r);
         st.table[*it] = -1;
     }
     std::vector<int32_t> table = std::move(st.table);
@@ -8416,6 +8443,35 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
                         compact_dropped(n_keep);
                         LLAMA_LOG_DEBUG("%s: %u of %u saved cells are at or past the read end %d and are not restored\n",
                                 __func__, cell_count - n_keep, cell_count, (int) pos_end);
+                    }
+                }
+                // fork (WIN0LOAN): the draft window may have moved since the save. Refit it with this sequence back,
+                // then drop the saved cells it masks (the KVRESTORE rule above): they hold nothing the drafter attends
+                // again, and with a smaller window than at the save they need not fit the cells
+                if (dwin_on() && dropped != nullptr && dropped->empty() && ubatch.n_tokens > 0) {
+                    llama_pos pos_max = -1;
+                    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+                        pos_max = std::max(pos_max, ubatch.pos[i]);
+                    }
+                    std::vector<uint32_t> n_new(n_seq_max, 0);
+                    if (dest_seq_id >= 0 && (uint32_t) dest_seq_id < n_seq_max) {
+                        n_new[dest_seq_id] = (uint32_t) (pos_max + 1);
+                    }
+                    dwin_apply(n_new, "state read");
+                    const uint32_t n_cur = ubatch.n_tokens;
+                    dropped->assign(n_cur, false);
+                    uint32_t n_keep = 0;
+                    for (uint32_t i = 0; i < n_cur; ++i) {
+                        (*dropped)[i] = ubatch.pos[i] >= (llama_pos) n_swa_sink &&
+                            llama_hparams::is_masked_swa(n_swa, swa_type, ubatch.pos[i], pos_max);
+                        n_keep += (*dropped)[i] ? 0 : 1;
+                    }
+                    if (n_keep == n_cur) {
+                        dropped->clear();
+                    } else {
+                        compact_dropped(n_keep);
+                        LLAMA_LOG_INFO("%s: [DLOAN] %u of %u saved draft cells are outside the draft window %u and are not restored\n",
+                                __func__, n_cur - n_keep, n_cur, n_swa);
                     }
                 }
                 if (ubatch.n_tokens > cells.size()) {

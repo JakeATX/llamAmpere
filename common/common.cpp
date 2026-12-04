@@ -2708,6 +2708,7 @@ void common_speculative_mtp_cparams(const common_params & params, llama_context_
     if (dp.attn_window > 0) {
         cparams.draft_attn_window = dp.attn_window;
         cparams.draft_attn_sink   = dp.attn_sink >= 0 ? dp.attn_sink : 128;
+        cparams.draft_attn_window_max = dp.attn_window_max; // fork (WIN0LOAN): 0 = fixed, < 0 = whole context
     }
 }
 

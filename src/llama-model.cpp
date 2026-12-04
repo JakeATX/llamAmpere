@@ -4930,6 +4930,15 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
 
                         if (draft_window) {
                             kv->set_swa_sink(cparams.draft_attn_sink);
+                            // fork (WIN0LOAN): a ceiling above the floor window makes the window (and the ring) movable
+                            // at runtime; the boot size above is the floor's, which is what the fit counted
+                            if (cparams.draft_attn_window_max > cparams.draft_attn_window && cparams.kv_unified &&
+                                    cparams.n_seq_max > 1) {
+                                const uint64_t w_max = std::min<uint64_t>(cparams.draft_attn_window_max, cparams.n_ctx_seq);
+                                const uint64_t cap_max = std::min<uint64_t>(cparams.n_ctx_seq, GGML_PAD(
+                                        (w_max + cparams.draft_attn_sink)*cparams.n_seq_max + cparams.n_ubatch, 256));
+                                kv->dwin_init(cparams.draft_attn_window, (uint32_t) w_max, cparams.n_ubatch, (uint32_t) cap_max);
+                            }
                         }
 
                         res = kv;

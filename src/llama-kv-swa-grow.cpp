@@ -72,8 +72,13 @@ const char * llama_kv_cache::swa_resize_why_not() const {
     for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != nullptr; t = ggml_get_next_tensor(ctx.get(), t)) {
         n_own += t->view_src == nullptr ? 1 : 0;
     }
-    if (n_own != 2*layers.size()) {
-        return "the KV buffer holds more than K/V (turbo rotation or other tensors)";
+    // fork (WIN0LOAN): the turbo rotation tensors (a tq5_0/tq6_0/turbo K) may share the buffer; swa_resize moves them
+    size_t n_turbo = 0;
+    for (const ggml_tensor * t : { turbo_rotation, turbo_rotation_inv, turbo_innerq_scale_inv }) {
+        n_turbo += t != nullptr && t->buffer == buf.get() ? 1 : 0;
+    }
+    if (n_own != 2*layers.size() + n_turbo) {
+        return "the KV buffer holds more than K/V and the turbo rotation tensors";
     }
     return nullptr;
 }
@@ -169,11 +174,17 @@ bool llama_kv_cache::swa_resize(uint32_t n_new, const std::function<bool(size_t)
     }
 
     // a context + buffer with n cells per layer, the stream views inside it (allocated with the tensors)
-    struct built { ggml_context_ptr ctx; ggml_backend_buffer_ptr buf; std::vector<ggml_tensor *> k, v, ks, vs; };
+    struct built { ggml_context_ptr ctx; ggml_backend_buffer_ptr buf; std::vector<ggml_tensor *> k, v, ks, vs; ggml_tensor * t[3] = {}; };
+    // fork (WIN0LOAN): turbo rotation tensors in the old buffer move with it (contents copied)
+    ggml_tensor * const turbo_old[3] = { turbo_rotation, turbo_rotation_inv, turbo_innerq_scale_inv };
+    bool turbo_here[3];
+    for (int i = 0; i < 3; ++i) {
+        turbo_here[i] = turbo_old[i] != nullptr && turbo_old[i]->buffer == buf_old.get();
+    }
     auto build = [&](uint32_t n) -> built {
         built b;
         ggml_init_params params = {
-            /*.mem_size   =*/ (4*layers.size() + 4)*ggml_tensor_overhead(),
+            /*.mem_size   =*/ (4*layers.size() + 4 + 3)*ggml_tensor_overhead(),
             /*.mem_buffer =*/ NULL,
             /*.no_alloc   =*/ true,
         };
@@ -191,6 +202,12 @@ bool llama_kv_cache::swa_resize(uint32_t n_new, const std::function<bool(size_t)
             b.ks.push_back(ggml_view_2d(b.ctx.get(), k, k->ne[0], n, k->nb[1], 0));
             b.vs.push_back(ggml_view_2d(b.ctx.get(), v, v->ne[0], n, v->nb[1], 0));
         }
+        for (int i = 0; i < 3; ++i) {
+            if (turbo_here[i]) {
+                b.t[i] = ggml_dup_tensor(b.ctx.get(), turbo_old[i]);
+                ggml_set_name(b.t[i], turbo_old[i]->name);
+            }
+        }
         b.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(b.ctx.get(), buft));
         if (b.buf) {
             ggml_backend_buffer_clear(b.buf.get(), 0); // as at boot: no NaN in cells a masked attention reads
@@ -203,6 +220,12 @@ bool llama_kv_cache::swa_resize(uint32_t n_new, const std::function<bool(size_t)
             layers[l].v = b.v[l];
             layers[l].k_stream[0] = b.ks[l];
             layers[l].v_stream[0] = b.vs[l];
+        }
+        ggml_tensor ** turbo_dst[3] = { &turbo_rotation, &turbo_rotation_inv, &turbo_innerq_scale_inv };
+        for (int i = 0; i < 3; ++i) {
+            if (turbo_here[i]) {
+                *turbo_dst[i] = b.t[i];
+            }
         }
         ctxs_bufs.bufs[0] = { std::move(b.ctx), std::move(b.buf) };
     };
@@ -258,6 +281,11 @@ bool llama_kv_cache::swa_resize(uint32_t n_new, const std::function<bool(size_t)
             }
         }
         flush();
+        for (int i = 0; i < 3; ++i) {
+            if (turbo_here[i]) {
+                ggml_backend_tensor_copy(turbo_old[i], b.t[i]);
+            }
+        }
         set_meta();
         LLAMA_LOG_WARN("%s: [SWAGROW] window cache %u -> %u cells (%.1f -> %.1f MiB), %zu live cells %s\n", __func__, n_old, n_new,
                 bytes_old/1048576.0, ggml_backend_buffer_get_size(b.buf.get())/1048576.0, keep.size(), same ? "kept in place" : "packed");
@@ -312,6 +340,20 @@ bool llama_kv_cache::swa_resize(uint32_t n_new, const std::function<bool(size_t)
         }
     };
 
+    std::vector<uint8_t> turbo_host[3];
+    for (int i = 0; i < 3; ++i) {
+        if (turbo_here[i]) {
+            turbo_host[i].resize(ggml_nbytes(turbo_old[i]));
+            ggml_backend_tensor_get(turbo_old[i], turbo_host[i].data(), 0, turbo_host[i].size());
+        }
+    }
+    auto turbo_restore = [&](built & o) {
+        for (int i = 0; i < 3; ++i) {
+            if (turbo_here[i]) {
+                ggml_backend_tensor_set(o.t[i], turbo_host[i].data(), 0, turbo_host[i].size());
+            }
+        }
+    };
     buf_old.reset();
     b = build(n_new);
     if (!b.buf && make_room && make_room((size_t) n_new*cell_bytes)) {
@@ -319,6 +361,7 @@ bool llama_kv_cache::swa_resize(uint32_t n_new, const std::function<bool(size_t)
     }
     if (b.buf) {
         restore(b, true);
+        turbo_restore(b);
         set_meta();
         LLAMA_LOG_WARN("%s: [SWAGROW] window cache %u -> %u cells (%.1f -> %.1f MiB, host staged), %zu live cells %s\n", __func__,
                 n_old, n_new, bytes_old/1048576.0, ggml_backend_buffer_get_size(b.buf.get())/1048576.0, keep.size(),
@@ -338,6 +381,7 @@ bool llama_kv_cache::swa_resize(uint32_t n_new, const std::function<bool(size_t)
         GGML_ABORT("[SWAGROW] the window cache could not be allocated again at its old size (%u cells)", n_old);
     }
     restore(o, false);
+    turbo_restore(o);
     install(o);
     // cells dropped by the plan (SWA-masked for good) were not staged: they leave the metadata too
     std::vector<bool> kept(n_old, false);

@@ -601,6 +601,16 @@ public:
     // set by the context: make `bytes` of VRAM free (by shrinking the MoE cache); called when a fit inside the cache
     // (a ubatch past the mapping, a state read) is short of VRAM
     std::function<bool(size_t)> elastic_make_room;
+    // fork (WIN0LOAN, LLAMA_ELASTIC_KV_MU=1): the shared record pool of several slots in the VMM buffer. Records go out
+    // lowest id first, so the ones in use sit below elastic_records_hw(); the context keeps the pages of the records
+    // below the high-water mark plus one call's worth mapped, never fewer than LLAMA_ELASTIC_KV_MU_PCT % (default 80)
+    // of the pool, and lends the rest (the draft window loan, the prompt compute rows)
+    bool     elastic_paged() const { return elastic_buf != nullptr && sj_kvarn_paged; }
+    uint32_t elastic_records_hw() const;                  // highest record in use (or lent as scratch) + 1
+    uint32_t elastic_paged_want(uint32_t n_tokens) const; // groups to have mapped before a call of n_tokens tokens
+    uint32_t elastic_step_groups() const { return elastic_step; }
+    bool     elastic_fit_groups(uint32_t g, bool shrink); // map exactly g groups/head (shrink only if `shrink`)
+    void     elastic_require_groups(uint32_t g);          // at least g groups mapped (asks elastic_make_room); throws
 
     // fork (SWA-GROW, LLAMA_INK_SWA_GROW=1, off by default; llama-kv-swa-grow.cpp): a single-stream window cache
     // re-allocates its K/V tensors with n cells and keeps its live cells (indices kept when they fit, else packed in
@@ -614,6 +624,27 @@ public:
     bool   swa_resize_fits(uint32_t n) const; // the live cells (less the SWA-masked ones) fit in n cells
     bool   swa_resize(uint32_t n, const std::function<bool(size_t)> & make_room = nullptr);
     size_t swa_cell_bytes() const; // K + V bytes of one cell over all layers
+
+    // fork (WIN0LOAN, llama-kv-dwin.cpp): a multi-sequence unified MTP draft window cache whose window moves between
+    // a floor (the boot window, which the fit counted) and a ceiling. Before each batch is placed (init_batch) and
+    // before a state read, the window becomes the largest one that fits the cache's current cells with every live
+    // sequence plus its new tokens; the cells themselves change only through swa_resize (the context's draft loan).
+    void     dwin_init(uint32_t floor, uint32_t max, uint32_t slack, uint32_t cap_max);
+    bool     dwin_on() const { return dwin_max > dwin_floor; }
+    uint32_t dwin_window() const { return n_swa; }
+    uint32_t dwin_floor_window() const { return dwin_floor; }
+    uint32_t dwin_max_window() const { return dwin_max; }
+    uint32_t dwin_cells_floor() const { return dwin_cap_floor; } // boot cells: never shrunk below
+    uint32_t dwin_cells_max() const { return dwin_cap_max; }     // cells that hold the ceiling for every sequence
+    // cells that window W needs with every live sequence plus n_new[s] new tokens (empty n_new = none), + slack
+    uint64_t dwin_need(uint32_t W, const std::vector<uint32_t> & n_new, uint32_t extra_per_seq = 0) const;
+    // the largest window in [floor, max] whose need fits `cells` (floor when even that does not fit)
+    uint32_t dwin_fit(uint32_t cells, const std::vector<uint32_t> & n_new, uint32_t extra_per_seq = 0) const;
+    // longest live sequence (positions), for the loan's grow decision
+    uint32_t dwin_longest() const;
+    // set the window for `n_cells` (0 = get_size()) and these new tokens; returns the window
+    uint32_t dwin_apply(const std::vector<uint32_t> & n_new, const char * why, uint32_t n_cells = 0);
+    ggml_backend_dev_t dwin_device() const; // the device of the cache's buffer (nullptr: host / none)
     uint32_t get_swa_sink() const { return n_swa_sink; }
 
     // fork (UBLOAN, LLAMA_UBLOAN=1, off by default; llama-kv-ubloan.cpp): a full-attention SJ-KVaRN cache created
@@ -631,6 +662,14 @@ public:
     bool     ubloan_resize(uint32_t rows);
 
 private:
+    // fork (WIN0LOAN): dynamic draft window bounds (dwin_max > dwin_floor = on)
+    uint32_t dwin_floor     = 0;
+    uint32_t dwin_max       = 0;
+    uint32_t dwin_slack     = 0;
+    uint32_t dwin_cap_floor = 0;
+    uint32_t dwin_cap_max   = 0;
+    uint32_t dwin_logged    = 0; // last window logged (log at x2 steps)
+
     uint32_t ubloan_dec = 0; // rows at boot (0 = off)
     uint32_t ubloan_cur = 0; // rows now
     uint32_t ubloan_top = 0; // n_ubatch
@@ -763,6 +802,8 @@ private:
         size_t record_bytes = 0;
         ggml_backend_buffer_type_t buft = nullptr;
     } scratch;
+    void     sj_kvarn_free_put(int32_t r); // a record back on the free list (sorted, lowest on top, with elastic KV)
+    uint32_t elastic_floor_groups = 0;     // fork (WIN0LOAN): shared pool: never fewer groups mapped than this
     void     sj_kvarn_reset_stream(uint32_t strm);              // drop all records and state of one stream
     void     sj_kvarn_release_groups(uint32_t strm, uint32_t g0); // drop the stream's records of groups >= g0
     bool     sj_kvarn_alloc_groups(uint32_t strm, uint32_t g0, uint32_t g1); // allocate records for groups [g0, g1)
@@ -775,7 +816,7 @@ private:
     const uint32_t n_stream  = 1;
 
     // SWA
-    const uint32_t n_swa = 0;
+    uint32_t n_swa = 0; // fork (WIN0LOAN): moves at runtime when dwin_on() (llama-kv-dwin.cpp), else fixed
 
     // positions [0, n_swa_sink) are never SWA-masked or evicted (attention sinks)
     // used by the optional MTP drafter attention window (--spec-draft-window); 0 = off

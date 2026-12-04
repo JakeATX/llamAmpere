@@ -91,6 +91,8 @@ struct llama_cparams {
     // MTP draft context attention window (0 = full attention) and sink positions
     uint32_t draft_attn_window = 0;
     uint32_t draft_attn_sink   = 0;
+    // fork (WIN0LOAN): the window may grow at runtime up to this (0 = fixed window; UINT32_MAX = whole context)
+    uint32_t draft_attn_window_max = 0;
 
     std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
     bool embeddings_layer_inp_dev; // write enabled layer inputs to a device buffer instead of host
