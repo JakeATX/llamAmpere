@@ -1,274 +1,732 @@
-// [INKDENSE PORTMAP row 1] planar Q8_0 decode matvec (see q8p.cuh): warp per row, 128 int8 values per load, F32
-// activations, grouped launches and an in-place repack.
+// [Q8P] Bit-identical row-local planar Q8_0 decode GEMV, fused T=1 MMVQ, zero-copy planar prefill (MMQ + cuBLAS
+// dequant), centralized eligibility with G1 compatibility, and pointer-range per-device registry (GGML_CUDA_Q8P=1).
+
 #include "q8p.cuh"
+#include "q8a16.cuh"
+#include "bf16-det.cuh"
+#include "head2.cuh"
+#include "head-topk.cuh"
+#include "nk-dense-tc.cuh"
+#include "ggml-impl.h"
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#include "q8p-kern.cuh"
+#include "mmq.cuh"
+#endif
 
 #include <algorithm>
 #include <atomic>
+#include <climits>
 #include <cstdlib>
+#include <cstring>
+#include <map>
+#include <mutex>
+#include <vector>
 
-static std::atomic<uint64_t> g_q8p_generation{0};
+bool ggml_cuda_q8p_enabled() {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    return false;
+#else
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_Q8P");
+        return e != nullptr && e[0] != '\0' && strcmp(e, "0") != 0;
+    }();
+    return on;
+#endif
+}
+
+static bool q8p_env_nonzero(const char * name) {
+    const char * e = getenv(name);
+    return e != nullptr && e[0] != '\0' && strcmp(e, "0") != 0;
+}
+
+const char * ggml_cuda_q8p_excl_name(ggml_cuda_q8p_excl reason) {
+    switch (reason) {
+        case GGML_CUDA_Q8P_ELIGIBLE:           return "eligible";
+        case GGML_CUDA_Q8P_EXCL_SWITCH_OFF:    return "switch_off";
+        case GGML_CUDA_Q8P_EXCL_NON_CUDA:      return "non_cuda_or_non_weights";
+        case GGML_CUDA_Q8P_EXCL_ARCH:          return "unsupported_arch";
+        case GGML_CUDA_Q8P_EXCL_VIEW_OR_OP:    return "view_or_non_leaf";
+        case GGML_CUDA_Q8P_EXCL_DIMS_3D:       return "dims_3d";
+        case GGML_CUDA_Q8P_EXCL_ALIGN_OR_SHAPE:return "align_or_shape";
+        case GGML_CUDA_Q8P_EXCL_EMBEDDING:     return "embedding";
+        case GGML_CUDA_Q8P_EXCL_HEAD_CLAIMED:  return "head_claimed";
+        case GGML_CUDA_Q8P_EXCL_G1_HC:         return "g1_hc_compat";
+        case GGML_CUDA_Q8P_EXCL_G1_GDNG:       return "g1_gdng_compat";
+        case GGML_CUDA_Q8P_EXCL_BF16_DET:      return "bf16_det";
+        default:                               return "unknown";
+    }
+}
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+
+namespace {
+
+struct q8p_entry {
+    uintptr_t             base_ptr;
+    size_t                nbytes;
+    ggml_backend_buffer_t buffer;
+    int                   device;
+    int64_t               nb;        // blocks per row (K / 32, nb % 8 == 0)
+    int64_t               nrows;     // total rows across ne[1] * ne[2] * ne[3]
+    size_t                row_bytes; // 34 * nb
+};
+
+std::mutex                                  g_q8p_mu;
+std::map<uintptr_t, q8p_entry>              g_q8p_reg[GGML_CUDA_MAX_DEVICES];
+std::atomic<int64_t>                        g_q8p_active_count{0};
+std::atomic<uint64_t>                       g_q8p_generation{0};
+std::atomic<int64_t>                        g_q8p_decode_launches{0};
+std::atomic<int64_t>                        g_q8p_fused_t1_launches{0};
+std::atomic<int64_t>                        g_q8p_mmq_launches{0};
+std::atomic<int64_t>                        g_q8p_dequant_launches{0};
+
+constexpr size_t Q8P_SMEM_ROW_MAX = 45056; // 44 KiB <= 48 KiB default SMEM per CTA (K <= 42240)
+
+static const ggml_tensor * q8p_root_tensor(const ggml_tensor * t) {
+    while (t != nullptr && t->view_src != nullptr) {
+        t = t->view_src;
+    }
+    return t;
+}
+
+static int q8p_tensor_device(const ggml_tensor * t) {
+    if (t == nullptr) {
+        return -1;
+    }
+    const ggml_tensor * root = q8p_root_tensor(t);
+    ggml_backend_buffer_t buf = root->buffer != nullptr ? root->buffer : t->buffer;
+    if (buf != nullptr) {
+        return ggml_cuda_q8p_buffer_device(buf);
+    }
+    return ggml_cuda_get_device();
+}
+
+// Caller holds g_q8p_mu.
+static const q8p_entry * q8p_find_locked(const int dev, const uintptr_t ptr) {
+    if (dev < 0 || dev >= GGML_CUDA_MAX_DEVICES || ptr == 0) {
+        return nullptr;
+    }
+    const auto & m = g_q8p_reg[dev];
+    if (m.empty()) {
+        return nullptr;
+    }
+    auto it = m.upper_bound(ptr);
+    if (it == m.begin()) {
+        return nullptr;
+    }
+    --it;
+    const q8p_entry & e = it->second;
+    if (ptr >= e.base_ptr && ptr < e.base_ptr + e.nbytes) {
+        return &e;
+    }
+    return nullptr;
+}
+
+static dim3 q8p_row_grid(const int64_t nrows) {
+    constexpr int64_t max_x = 65535;
+    if (nrows <= max_x) {
+        return dim3((uint32_t) nrows, 1, 1);
+    }
+    const int64_t gy = (nrows + max_x - 1) / max_x;
+    return dim3((uint32_t) max_x, (uint32_t) gy, 1);
+}
+
+static void q8p_pack_buffer_device(char * data, const int64_t nrows, const int nb, const size_t row_bytes, cudaStream_t stream) {
+    if (row_bytes <= Q8P_SMEM_ROW_MAX) {
+        k_q8p_pack_rows_smem<<<q8p_row_grid(nrows), 256, row_bytes, stream>>>(data, nrows, nb, (int64_t) row_bytes);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+    const int64_t chunk_rows = std::max<int64_t>(1, std::min<int64_t>(nrows, (int64_t) ((16u << 20) / row_bytes)));
+    char * tmp = nullptr;
+    CUDA_CHECK(cudaMalloc((void **) &tmp, (size_t) chunk_rows * row_bytes));
+    for (int64_t r0 = 0; r0 < nrows; r0 += chunk_rows) {
+        const int64_t rn = std::min<int64_t>(chunk_rows, nrows - r0);
+        char * dst = data + (size_t) r0 * row_bytes;
+        CUDA_CHECK(cudaMemcpyAsync(tmp, dst, (size_t) rn * row_bytes, cudaMemcpyDeviceToDevice, stream));
+        k_q8p_pack_rows_oop<<<q8p_row_grid(rn), 256, 0, stream>>>(tmp, dst, rn, nb, (int64_t) row_bytes);
+        CUDA_CHECK(cudaGetLastError());
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    CUDA_CHECK(cudaFree(tmp));
+}
+
+static void q8p_unpack_buffer_device(char * data, const int64_t nrows, const int nb, const size_t row_bytes, cudaStream_t stream) {
+    if (row_bytes <= Q8P_SMEM_ROW_MAX) {
+        k_q8p_unpack_rows_smem<<<q8p_row_grid(nrows), 256, row_bytes, stream>>>(data, nrows, nb, (int64_t) row_bytes);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+    const int64_t chunk_rows = std::max<int64_t>(1, std::min<int64_t>(nrows, (int64_t) ((16u << 20) / row_bytes)));
+    char * tmp = nullptr;
+    CUDA_CHECK(cudaMalloc((void **) &tmp, (size_t) chunk_rows * row_bytes));
+    for (int64_t r0 = 0; r0 < nrows; r0 += chunk_rows) {
+        const int64_t rn = std::min<int64_t>(chunk_rows, nrows - r0);
+        char * dst = data + (size_t) r0 * row_bytes;
+        CUDA_CHECK(cudaMemcpyAsync(tmp, dst, (size_t) rn * row_bytes, cudaMemcpyDeviceToDevice, stream));
+        k_q8p_unpack_rows_oop<<<q8p_row_grid(rn), 256, 0, stream>>>(tmp, dst, rn, nb, (int64_t) row_bytes);
+        CUDA_CHECK(cudaGetLastError());
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    CUDA_CHECK(cudaFree(tmp));
+}
+
+static bool q8p_name_is_hc_down_inject(const char * name) {
+    return name != nullptr && strstr(name, "hc_") != nullptr && strstr(name, "_down_inject") != nullptr;
+}
+
+static bool q8p_name_is_hc_any_proj(const char * name) {
+    if (name == nullptr || strstr(name, "hc_") == nullptr) {
+        return false;
+    }
+    return strstr(name, "_down") != nullptr || strstr(name, "_inject") != nullptr || strstr(name, "_up") != nullptr;
+}
+
+static bool q8p_name_is_gdn_gates(const char * name) {
+    if (name == nullptr) {
+        return false;
+    }
+    return strstr(name, "ssm_beta_alpha") != nullptr ||
+           strstr(name, "ssm_alpha") != nullptr ||
+           strstr(name, "ssm_beta") != nullptr;
+}
+
+static bool q8p_name_is_embedding(const char * name) {
+    if (name == nullptr) {
+        return false;
+    }
+    return strstr(name, "token_embd") != nullptr ||
+           strstr(name, "embed_tokens") != nullptr ||
+           strstr(name, "tok_embd") != nullptr;
+}
+
+static bool q8p_name_is_output_head(const char * name) {
+    return name != nullptr && (strcmp(name, "output.weight") == 0 || strstr(name, "shared_head.head") != nullptr);
+}
+
+template <int T, int NW, int NI>
+static void q8p_launch_one(q8a16_args & a, const int nb, cudaStream_t stream) {
+    uint32_t blk = 0;
+    for (int k = 0; k < a.n; ++k) {
+        blk += (uint32_t) ((a.nrows[k] + NW - 1) / NW);
+        a.blk_end[k] = blk;
+    }
+    k_q8p_mmv<T, NW, NI><<<blk, 32 * NW, 0, stream>>>(a, nb);
+}
+
+template <int T, int NW>
+static void q8p_launch_ni(q8a16_args & a, const int nb, cudaStream_t stream) {
+    const int ni = nb >> 3;
+    switch (ni) {
+        case  2: q8p_launch_one<T, NW,  2>(a, nb, stream); break; // K = 512
+        case  4: q8p_launch_one<T, NW,  4>(a, nb, stream); break; // K = 1024
+        case  8: q8p_launch_one<T, NW,  8>(a, nb, stream); break; // K = 2048
+        case 16: q8p_launch_one<T, NW, 16>(a, nb, stream); break; // K = 4096
+        case 32: q8p_launch_one<T, NW, 32>(a, nb, stream); break; // K = 8192
+        default: q8p_launch_one<T, NW,  0>(a, nb, stream); break; // generic nb % 8 == 0
+    }
+}
+
+template <int T>
+static void q8p_launch_nw(q8a16_args & a, const int nb, const int64_t total_rows, cudaStream_t stream) {
+    // NW=1 for small/medium row counts (64, 260, 512) fills all 84 SMs cleanly;
+    // NW=2 for larger row counts (2048, 8192) gives 24-32 warps/SM with tight wave balance.
+    if (total_rows <= 768) {
+        q8p_launch_ni<T, 1>(a, nb, stream);
+    } else {
+        q8p_launch_ni<T, 2>(a, nb, stream);
+    }
+}
+
+} // namespace
+
+bool ggml_cuda_q8p_active() {
+    return g_q8p_active_count.load(std::memory_order_acquire) > 0;
+}
 
 uint64_t ggml_cuda_q8p_generation() {
     return g_q8p_generation.load(std::memory_order_acquire);
 }
 
-bool ggml_cuda_q8p_enabled() {
-    static const bool on = [] { const char * e = getenv("GGML_CUDA_Q8P"); return e != nullptr && atoi(e) != 0; }();
-    return on;
-}
-
-bool ggml_cuda_q8p_shape_ok(const ggml_tensor * w) {
-    return w->type == GGML_TYPE_Q8_0 && w->op == GGML_OP_NONE && w->view_src == nullptr && w->ne[0] % 128 == 0 &&
-           w->ne[1] >= 1 && w->ne[2] == 1 && w->ne[3] == 1 && ggml_is_contiguous(w) && ((uintptr_t) w->data % 16) == 0;
-}
-
-// ---- layout: block b (row r, block j of the row, b = r*K/32 + j) keeps its 32 values at q[32*b] and its scale at d[b];
-//      q = data, d = data + M*K (2-byte halves)
-
-static __global__ void q8p_pack_kernel(const block_q8_0 * __restrict__ src, int8_t * __restrict__ q, half * __restrict__ d,
-                                       const int64_t nb) {
-    const int64_t b = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (b >= nb) {
-        return;
-    }
-    const uint16_t * s = (const uint16_t *) (src + b);   // 34-byte blocks: 2-byte aligned
-    uint32_t v[8];
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        v[i] = (uint32_t) s[1 + 2*i] | ((uint32_t) s[2 + 2*i] << 16);
-    }
-    uint4 * o = (uint4 *) (q + 32*b);
-    o[0] = make_uint4(v[0], v[1], v[2], v[3]);
-    o[1] = make_uint4(v[4], v[5], v[6], v[7]);
-    d[b] = src[b].d;
-}
-
-static __global__ void q8p_unpack_kernel(const int8_t * __restrict__ q, const half * __restrict__ d, block_q8_0 * __restrict__ dst,
-                                         const int64_t nb) {
-    const int64_t b = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (b >= nb) {
-        return;
-    }
-    const uint4 * in = (const uint4 *) (q + 32*b);
-    const uint4 a0 = in[0], a1 = in[1];
-    const uint32_t v[8] = { a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w };
-    uint16_t * o = (uint16_t *) (dst + b);
-    o[0] = __half_as_ushort(d[b]);
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        o[1 + 2*i] = (uint16_t) (v[i] & 0xFFFF);
-        o[2 + 2*i] = (uint16_t) (v[i] >> 16);
-    }
-}
-
-static int64_t q8p_nblocks(const ggml_tensor * w) {
-    return w->ne[0] * w->ne[1] / QK8_0;
-}
-
-static void q8p_planes(const ggml_tensor * w, int8_t *& q, half *& d) {
-    q = (int8_t *) w->data;
-    d = (half *) ((char *) w->data + w->ne[0] * w->ne[1]);
-}
-
-// rows per chunk of the in-place conversions: about 16 MiB of blocks
-static int64_t q8p_chunk_rows(const ggml_tensor * w) {
-    return std::max<int64_t>(1, (16 << 20) / (int64_t) ggml_row_size(GGML_TYPE_Q8_0, w->ne[0]));
-}
-
-static __global__ void q8p_scales_kernel(const block_q8_0 * __restrict__ src, half * __restrict__ d, const int64_t nb) {
-    const int64_t b = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (b < nb) {
-        d[b] = src[b].d;
-    }
-}
-
-// blocks -> planes in row order: chunk c writes values below K*r1 and reads blocks from K*r0*34/32 up, so no later
-// chunk's blocks are overwritten before they are copied out; the scales go in last (they cover the last rows' blocks)
-void ggml_cuda_q8p_pack_inplace(ggml_tensor * w, cudaStream_t stream) {
-    const int64_t K = w->ne[0], M = w->ne[1], nb = q8p_nblocks(w);
-    const int64_t R = std::min(M, q8p_chunk_rows(w));
-    const size_t  row_bytes = ggml_row_size(GGML_TYPE_Q8_0, K);
-    half * d_tmp = nullptr;
-    block_q8_0 * b_tmp = nullptr;
-    CUDA_CHECK(cudaMallocAsync((void **) &d_tmp, nb * sizeof(half), stream));
-    CUDA_CHECK(cudaMallocAsync((void **) &b_tmp, R * row_bytes, stream));
-    q8p_scales_kernel<<<(nb + 255) / 256, 256, 0, stream>>>((const block_q8_0 *) w->data, d_tmp, nb);
-    CUDA_CHECK(cudaGetLastError());
-    int8_t * q; half * d;
-    q8p_planes(w, q, d);
-    half * d_junk = d_tmp;   // the pack kernel also writes scales: into the scratch copy (same values)
-    for (int64_t r0 = 0; r0 < M; r0 += R) {
-        const int64_t rn = std::min(R, M - r0), cb = rn * K / QK8_0;
-        CUDA_CHECK(cudaMemcpyAsync(b_tmp, (const char *) w->data + r0 * row_bytes, rn * row_bytes, cudaMemcpyDeviceToDevice, stream));
-        q8p_pack_kernel<<<(cb + 255) / 256, 256, 0, stream>>>(b_tmp, q + r0 * K, d_junk + r0 * K / QK8_0, cb);
-        CUDA_CHECK(cudaGetLastError());
-    }
-    CUDA_CHECK(cudaMemcpyAsync(d, d_tmp, nb * sizeof(half), cudaMemcpyDeviceToDevice, stream));
-    CUDA_CHECK(cudaFreeAsync(b_tmp, stream));
-    CUDA_CHECK(cudaFreeAsync(d_tmp, stream));
-    CUDA_CHECK(cudaStreamSynchronize(stream));
-    g_q8p_generation.fetch_add(1, std::memory_order_acq_rel);
-}
-
-void ggml_cuda_q8p_unpack_to(const ggml_tensor * w, void * dst, cudaStream_t stream) {
-    int8_t * q; half * d;
-    q8p_planes(w, q, d);
-    const int64_t nb = q8p_nblocks(w);
-    q8p_unpack_kernel<<<(nb + 255) / 256, 256, 0, stream>>>(q, d, (block_q8_0 *) dst, nb);
-    CUDA_CHECK(cudaGetLastError());
-}
-
-// planes -> blocks in reverse row order: chunk c writes blocks from K*r0*34/32 up, over values of rows >= r0 (its own,
-// copied out first, and later rows', already done); the scales are copied out before anything is written
-void ggml_cuda_q8p_unpack_inplace(ggml_tensor * w, cudaStream_t stream) {
-    const int64_t K = w->ne[0], M = w->ne[1], nb = q8p_nblocks(w);
-    const int64_t R = std::min(M, q8p_chunk_rows(w));
-    const size_t  row_bytes = ggml_row_size(GGML_TYPE_Q8_0, K);
-    int8_t * q; half * d;
-    q8p_planes(w, q, d);
-    half * d_tmp = nullptr;
-    int8_t * q_tmp = nullptr;
-    CUDA_CHECK(cudaMallocAsync((void **) &d_tmp, nb * sizeof(half), stream));
-    CUDA_CHECK(cudaMallocAsync((void **) &q_tmp, R * K, stream));
-    CUDA_CHECK(cudaMemcpyAsync(d_tmp, d, nb * sizeof(half), cudaMemcpyDeviceToDevice, stream));
-    const int64_t n_chunks = (M + R - 1) / R;
-    for (int64_t c = n_chunks - 1; c >= 0; --c) {
-        const int64_t r0 = c * R, rn = std::min(R, M - r0), cb = rn * K / QK8_0;
-        CUDA_CHECK(cudaMemcpyAsync(q_tmp, q + r0 * K, rn * K, cudaMemcpyDeviceToDevice, stream));
-        q8p_unpack_kernel<<<(cb + 255) / 256, 256, 0, stream>>>(q_tmp, d_tmp + r0 * K / QK8_0,
-                (block_q8_0 *) ((char *) w->data + r0 * row_bytes), cb);
-        CUDA_CHECK(cudaGetLastError());
-    }
-    CUDA_CHECK(cudaFreeAsync(q_tmp, stream));
-    CUDA_CHECK(cudaFreeAsync(d_tmp, stream));
-    CUDA_CHECK(cudaStreamSynchronize(stream));
-    g_q8p_generation.fetch_add(1, std::memory_order_acq_rel);
-}
-
-// ---- decode matvec: a warp per row; block b of the grid belongs to member s with s0[s] <= b < s0[s + 1]
-
-struct q8p_group {
-    const int8_t * q[GGML_CUDA_Q8P_GRP_MAX];
-    const half   * d[GGML_CUDA_Q8P_GRP_MAX];
-    const float  * x[GGML_CUDA_Q8P_GRP_MAX];
-    float        * y[GGML_CUDA_Q8P_GRP_MAX];
-    int M[GGML_CUDA_Q8P_GRP_MAX];
-    int ldx[GGML_CUDA_Q8P_GRP_MAX];    // floats between activation columns
-    int ldy[GGML_CUDA_Q8P_GRP_MAX];    // floats between output columns
-    int s0[GGML_CUDA_Q8P_GRP_MAX + 1];
-    int n;
-    int K;
-};
-
-template <int NT, int WARPS>
-static __global__ void __launch_bounds__(WARPS * WARP_SIZE) q8p_mmv_kernel(const q8p_group g) {
-    const int b = blockIdx.x;
-    int s = 0;
-#pragma unroll
-    for (int j = 1; j < GGML_CUDA_Q8P_GRP_MAX; ++j) {
-        if (j < g.n && b >= g.s0[j]) {
-            s = j;
-        }
-    }
-    const int lane = threadIdx.x % WARP_SIZE;
-    const int row  = (b - g.s0[s]) * WARPS + threadIdx.x / WARP_SIZE;
-    if (row >= g.M[s]) {
-        return;
-    }
-    const int K = g.K;
-    const uint32_t * qr = (const uint32_t *) (g.q[s] + (size_t) row * K);
-    const half     * dr = g.d[s] + (size_t) row * (K / QK8_0);
-    const float4   * x4 = (const float4 *) g.x[s];
-    const int ldx4 = g.ldx[s] / 4;
-
-    float acc[NT];
-#pragma unroll
-    for (int t = 0; t < NT; ++t) {
-        acc[t] = 0.0f;
-    }
-    const int n_it = K / 128;
-#pragma unroll 4
-    for (int it = 0; it < n_it; ++it) {
-        const uint32_t w  = __ldg(qr + it * WARP_SIZE + lane);
-        const float    dv = __half2float(dr[it * 4 + lane / 8]);
-        const float w0 = (float) (int8_t) (w & 0xFF);
-        const float w1 = (float) (int8_t) ((w >> 8) & 0xFF);
-        const float w2 = (float) (int8_t) ((w >> 16) & 0xFF);
-        const float w3 = (float) (int8_t) (w >> 24);
-#pragma unroll
-        for (int t = 0; t < NT; ++t) {
-            const float4 xv = x4[(size_t) t * ldx4 + it * WARP_SIZE + lane];
-            acc[t] += dv * (w0 * xv.x + w1 * xv.y + w2 * xv.z + w3 * xv.w);
-        }
-    }
-#pragma unroll
-    for (int t = 0; t < NT; ++t) {
-        const float a = warp_reduce_sum(acc[t]);
-        if (lane == 0) {
-            g.y[s][(size_t) t * g.ldy[s] + row] = a;
-        }
-    }
-}
-
-template <int NT>
-static void q8p_launch(const q8p_group & g, cudaStream_t stream) {
-    constexpr int WARPS = 4;
-    q8p_mmv_kernel<NT, WARPS><<<g.s0[g.n], WARPS * WARP_SIZE, 0, stream>>>(g);
-}
-
-bool ggml_cuda_q8p_mmv(ggml_backend_cuda_context & ctx, ggml_tensor * const * dsts, int n) {
-    if (n < 1 || n > GGML_CUDA_Q8P_GRP_MAX) {
+bool ggml_cuda_q8p_is_planar(const ggml_tensor * t) {
+    if (!ggml_cuda_q8p_active() || t == nullptr || t->type != GGML_TYPE_Q8_0 || t->data == nullptr) {
         return false;
     }
-    constexpr int WARPS = 4;
-    q8p_group g = {};
-    g.n = n;
-    g.K = (int) dsts[0]->src[0]->ne[0];
-    const int64_t N = dsts[0]->src[1]->ne[1];
-    if (N < 1 || N > 8) {
+    const int dev = q8p_tensor_device(t);
+    if (dev < 0) {
         return false;
     }
-    int blocks = 0;
-    for (int j = 0; j < n; ++j) {
-        const ggml_tensor * dst = dsts[j];
-        const ggml_tensor * w   = dst->src[0];
-        const ggml_tensor * x   = dst->src[1];
-        if (!ggml_cuda_q8p_is(w) || w->ne[0] != g.K || x->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
-                x->ne[0] != g.K || x->ne[1] != N || x->ne[2] != 1 || x->ne[3] != 1 || x->nb[0] != sizeof(float) ||
-                x->nb[1] % 16 != 0 || ((uintptr_t) x->data % 16) != 0 ||
-                dst->ne[0] != w->ne[1] || dst->ne[1] != N || dst->nb[0] != sizeof(float) || w->ne[1] > INT_MAX / 2) {
-            return false;
-        }
-        int8_t * q; half * d;
-        q8p_planes(w, q, d);
-        g.q[j]   = q;
-        g.d[j]   = d;
-        g.x[j]   = (const float *) x->data;
-        g.y[j]   = (float *) dst->data;
-        g.M[j]   = (int) w->ne[1];
-        g.ldx[j] = (int) (x->nb[1] / sizeof(float));
-        g.ldy[j] = (int) (dst->nb[1] / sizeof(float));
-        g.s0[j]  = blocks;
-        blocks  += (g.M[j] + WARPS - 1) / WARPS;
+    const uintptr_t ptr = (uintptr_t) t->data;
+    std::lock_guard<std::mutex> lock(g_q8p_mu);
+    const q8p_entry * e = q8p_find_locked(dev, ptr);
+    if (e == nullptr) {
+        return false;
     }
-    g.s0[n] = blocks;
-    cudaStream_t stream = ctx.stream();
-    switch (N) {
-        case 1: q8p_launch<1>(g, stream); break;
-        case 2: q8p_launch<2>(g, stream); break;
-        case 3: q8p_launch<3>(g, stream); break;
-        case 4: q8p_launch<4>(g, stream); break;
-        case 5: q8p_launch<5>(g, stream); break;
-        case 6: q8p_launch<6>(g, stream); break;
-        case 7: q8p_launch<7>(g, stream); break;
-        case 8: q8p_launch<8>(g, stream); break;
-        default: return false;
+    const size_t offs = (size_t) (ptr - e->base_ptr);
+    const size_t t_bytes = ggml_nbytes(t);
+    if (t->ne[0] != e->nb * QK8_0 || t->nb[0] != sizeof(block_q8_0) || t->nb[1] != e->row_bytes ||
+            (offs % e->row_bytes) != 0 || offs + t_bytes > e->nbytes) {
+        return false;
     }
-    CUDA_CHECK(cudaGetLastError());
-    static std::atomic<int64_t> n_launch{0};
-    const int64_t nl = n_launch.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (nl == 1 || ((nl & (nl - 1)) == 0 && nl >= 1024)) {   // first launch + 1024, 2048, ...: CUDA graphs replay without re-entering here
-        GGML_LOG_INFO("%s: [Q8P] planar matvec launches %lld (last: %d weights, %lld columns)\n", __func__, (long long) nl, n, (long long) N);
+    if (t->ne[2] > 1 && (t->nb[2] % e->row_bytes) != 0) {
+        return false;
+    }
+    if (t->ne[3] > 1 && (t->nb[3] % e->row_bytes) != 0) {
+        return false;
     }
     return true;
 }
+
+bool ggml_cuda_q8p_touches(const ggml_tensor * t) {
+    if (!ggml_cuda_q8p_active() || t == nullptr) {
+        return false;
+    }
+    const int dev = q8p_tensor_device(t);
+    if (dev < 0) {
+        return false;
+    }
+    const ggml_tensor * root = q8p_root_tensor(t);
+    std::lock_guard<std::mutex> lock(g_q8p_mu);
+    if (t->data != nullptr && q8p_find_locked(dev, (uintptr_t) t->data) != nullptr) {
+        return true;
+    }
+    if (root != t && root != nullptr && root->data != nullptr &&
+            q8p_find_locked(dev, (uintptr_t) root->data) != nullptr) {
+        return true;
+    }
+    return false;
+}
+
+bool ggml_cuda_q8p_op_touches(const ggml_tensor * dst) {
+    if (!ggml_cuda_q8p_active() || dst == nullptr) {
+        return false;
+    }
+    if (ggml_cuda_q8p_touches(dst)) {
+        return true;
+    }
+    for (int k = 0; k < GGML_MAX_SRC; ++k) {
+        if (dst->src[k] != nullptr && ggml_cuda_q8p_touches(dst->src[k])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+ggml_cuda_q8p_excl ggml_cuda_q8p_check_eligible(const ggml_tensor * w, int * out_device,
+                                                const bool allow_non_weights, const bool allow_3d) {
+    if (out_device != nullptr) {
+        *out_device = -1;
+    }
+    if ((!allow_non_weights && !ggml_cuda_q8p_enabled()) || !ggml_cuda_q8a16_enabled()) {
+        return GGML_CUDA_Q8P_EXCL_SWITCH_OFF;
+    }
+    if (w == nullptr || w->type != GGML_TYPE_Q8_0) {
+        return GGML_CUDA_Q8P_EXCL_ALIGN_OR_SHAPE;
+    }
+    if (w->view_src != nullptr || w->op != GGML_OP_NONE) {
+        return GGML_CUDA_Q8P_EXCL_VIEW_OR_OP;
+    }
+    if (w->buffer == nullptr || w->data == nullptr) {
+        return GGML_CUDA_Q8P_EXCL_NON_CUDA;
+    }
+    const int dev = ggml_cuda_q8p_buffer_device(w->buffer);
+    if (dev < 0 || dev >= ggml_cuda_info().device_count) {
+        return GGML_CUDA_Q8P_EXCL_NON_CUDA;
+    }
+    const ggml_backend_buffer_usage usage = ggml_backend_buffer_get_usage(w->buffer);
+    if (allow_non_weights ? (usage == GGML_BACKEND_BUFFER_USAGE_COMPUTE) : (usage != GGML_BACKEND_BUFFER_USAGE_WEIGHTS)) {
+        return GGML_CUDA_Q8P_EXCL_NON_CUDA;
+    }
+    const int cc        = ggml_cuda_info().devices[dev].cc;
+    const int warp_size = ggml_cuda_info().devices[dev].warp_size;
+    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || warp_size != 32) {
+        return GGML_CUDA_Q8P_EXCL_ARCH;
+    }
+    if (!allow_3d && (w->ne[2] != 1 || w->ne[3] != 1)) {
+        return GGML_CUDA_Q8P_EXCL_DIMS_3D;
+    }
+    if (allow_3d && w->ne[3] != 1) {
+        return GGML_CUDA_Q8P_EXCL_DIMS_3D;
+    }
+
+    // 16-byte alignment for every row requires 34 * nb % 16 == 0 <=> nb % 8 == 0 (K % 256 == 0) and base % 16 == 0.
+    const int64_t K  = w->ne[0];
+    const int64_t M  = w->ne[1];
+    const int64_t nb = K / QK8_0;
+    const size_t  row_bytes = (size_t) nb * sizeof(block_q8_0);
+    if (K <= 0 || (K % (8 * QK8_0)) != 0 || M <= 0 || M > INT_MAX || w->ne[2] <= 0 ||
+            w->nb[0] != sizeof(block_q8_0) || w->nb[1] != row_bytes ||
+            (w->ne[2] > 1 && w->nb[2] != row_bytes * (size_t) M) ||
+            ((uintptr_t) w->data % 16u) != 0) {
+        return GGML_CUDA_Q8P_EXCL_ALIGN_OR_SHAPE;
+    }
+
+    // Embedding tables are read via GET_ROWS (not MUL_MAT).
+    if (q8p_name_is_embedding(w->name)) {
+        return GGML_CUDA_Q8P_EXCL_EMBEDDING;
+    }
+
+    // Output heads claimed by HEAD2, HEAD_TOPK, or NK_DENSE_TC stay in GGUF layout.
+    if ((ggml_cuda_head2_active() && q8p_name_is_output_head(w->name)) ||
+            (ggml_cuda_head_topk_mode() >= 2 && q8p_name_is_output_head(w->name)) ||
+            (!allow_non_weights && ggml_cuda_nk_dense_tc_takes_rows(M))) {
+        return GGML_CUDA_Q8P_EXCL_HEAD_CLAIMED;
+    }
+
+    // Lane G1 compatibility: fused hyper-connection read reads hc_*_down_inject Q8_0 blocks directly.
+    if (q8p_env_nonzero("GGML_CUDA_Q4P_HC") && q8p_name_is_hc_down_inject(w->name)) {
+        return GGML_CUDA_Q8P_EXCL_G1_HC;
+    }
+    if ((q8p_env_nonzero("LLAMA_HC_FUSED") || q8p_env_nonzero("GGML_CUDA_HC_Q8W")) && q8p_name_is_hc_any_proj(w->name)) {
+        return GGML_CUDA_Q8P_EXCL_G1_HC;
+    }
+
+    // Lane G1 compatibility: fused GDN gate kernel reads ssm_beta_alpha (and split ssm_alpha/ssm_beta) blocks directly.
+    if (q8p_env_nonzero("GGML_CUDA_Q4P_GDNG") && q8p_name_is_gdn_gates(w->name)) {
+        return GGML_CUDA_Q8P_EXCL_G1_GDNG;
+    }
+
+    // Batch-invariant small-M kernel (GGML_CUDA_BF16_DET) reads native block_q8_0 directly.
+    if (ggml_cuda_bf16_det_enabled() && ggml_cuda_bf16_det_takes(w)) {
+        return GGML_CUDA_Q8P_EXCL_BF16_DET;
+    }
+
+    if (out_device != nullptr) {
+        *out_device = dev;
+    }
+    return GGML_CUDA_Q8P_ELIGIBLE;
+}
+
+static bool q8p_repack_one_unlocked(ggml_tensor * w, const int dev, const bool sync_now) {
+    const int64_t nb        = w->ne[0] / QK8_0;
+    const int64_t nrows     = w->ne[1] * w->ne[2] * w->ne[3];
+    const size_t  row_bytes = (size_t) nb * sizeof(block_q8_0);
+    const size_t  nbytes    = (size_t) nrows * row_bytes;
+    const uintptr_t ptr     = (uintptr_t) w->data;
+
+    {
+        std::lock_guard<std::mutex> lock(g_q8p_mu);
+        if (q8p_find_locked(dev, ptr) != nullptr) {
+            return false; // already planar (e.g. shared tensor pointer)
+        }
+    }
+
+    const int prev_dev = ggml_cuda_get_device();
+    if (prev_dev != dev) {
+        ggml_cuda_set_device(dev);
+    }
+
+    if (sync_now) {
+        CUDA_CHECK(cudaDeviceSynchronize());
+    }
+    q8p_pack_buffer_device((char *) w->data, nrows, (int) nb, row_bytes, cudaStreamPerThread);
+    if (sync_now) {
+        CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+    }
+
+    if (prev_dev != dev) {
+        ggml_cuda_set_device(prev_dev);
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(g_q8p_mu);
+        g_q8p_reg[dev][ptr] = q8p_entry{ ptr, nbytes, w->buffer, dev, nb, nrows, row_bytes };
+        g_q8p_active_count.fetch_add(1, std::memory_order_release);
+        g_q8p_generation.fetch_add(1, std::memory_order_release);
+    }
+    return true;
+}
+
+void ggml_cuda_q8p_prepare_tensors(ggml_tensor * const * tensors, const size_t n_tensors) {
+    if (!ggml_cuda_q8p_enabled()) {
+        return;
+    }
+
+    int    n_repacked = 0;
+    size_t b_repacked = 0;
+    int    excl_cnt[GGML_CUDA_Q8P_EXCL_COUNT]   = {};
+    size_t excl_bytes[GGML_CUDA_Q8P_EXCL_COUNT] = {};
+    bool   dev_touched[GGML_CUDA_MAX_DEVICES]   = {};
+
+    for (size_t i = 0; i < n_tensors; ++i) {
+        ggml_tensor * w = tensors[i];
+        if (w == nullptr || w->type != GGML_TYPE_Q8_0) {
+            continue;
+        }
+        int dev = -1;
+        const ggml_cuda_q8p_excl reason = ggml_cuda_q8p_check_eligible(w, &dev, /*allow_non_weights=*/ false, /*allow_3d=*/ false);
+        if (reason != GGML_CUDA_Q8P_ELIGIBLE) {
+            if (reason < GGML_CUDA_Q8P_EXCL_COUNT) {
+                excl_cnt[reason]++;
+                excl_bytes[reason] += ggml_nbytes(w);
+            }
+            continue;
+        }
+        if (q8p_repack_one_unlocked(w, dev, /*sync_now=*/ false)) {
+            dev_touched[dev] = true;
+            n_repacked++;
+            b_repacked += ggml_nbytes(w);
+        }
+    }
+
+    const int prev_dev = ggml_cuda_get_device();
+    for (int d = 0; d < GGML_CUDA_MAX_DEVICES; ++d) {
+        if (dev_touched[d]) {
+            ggml_cuda_set_device(d);
+            CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+        }
+    }
+    if (prev_dev >= 0 && prev_dev < ggml_cuda_info().device_count) {
+        ggml_cuda_set_device(prev_dev);
+    }
+
+    GGML_LOG_INFO("[Q8P] planar Q8_0: %d matrices, %.2f MiB, +0 MiB\n",
+                  n_repacked, (double) b_repacked / (1024.0 * 1024.0));
+    for (int r = 1; r < GGML_CUDA_Q8P_EXCL_COUNT; ++r) {
+        if (excl_cnt[r] > 0) {
+            GGML_LOG_INFO("[Q8P] excluded (%s): %d matrices, %.2f MiB\n",
+                          ggml_cuda_q8p_excl_name((ggml_cuda_q8p_excl) r),
+                          excl_cnt[r], (double) excl_bytes[r] / (1024.0 * 1024.0));
+        }
+    }
+}
+
+bool ggml_cuda_q8p_repack_test(ggml_tensor * w, const int device, const bool allow_3d) {
+    int dev = -1;
+    const ggml_cuda_q8p_excl reason = ggml_cuda_q8p_check_eligible(w, &dev, /*allow_non_weights=*/ true, allow_3d);
+    if (reason != GGML_CUDA_Q8P_ELIGIBLE) {
+        return false;
+    }
+    if (device >= 0 && dev != device) {
+        return false;
+    }
+    return q8p_repack_one_unlocked(w, dev, /*sync_now=*/ true);
+}
+
+void ggml_cuda_q8p_ensure_blocks(const ggml_tensor * t) {
+    if (!ggml_cuda_q8p_active() || t == nullptr) {
+        return;
+    }
+    const int dev = q8p_tensor_device(t);
+    if (dev < 0 || dev >= GGML_CUDA_MAX_DEVICES) {
+        return;
+    }
+    const ggml_tensor * root = q8p_root_tensor(t);
+    std::lock_guard<std::mutex> lock(g_q8p_mu);
+    auto & m = g_q8p_reg[dev];
+    if (m.empty()) {
+        return;
+    }
+    const uintptr_t cand[2] = {
+        (uintptr_t) t->data,
+        (root != nullptr && root != t) ? (uintptr_t) root->data : (uintptr_t) 0
+    };
+    for (int c = 0; c < 2; ++c) {
+        const uintptr_t ptr = cand[c];
+        if (ptr == 0) {
+            continue;
+        }
+        auto it = m.upper_bound(ptr);
+        if (it == m.begin()) {
+            continue;
+        }
+        --it;
+        if (ptr < it->second.base_ptr || ptr >= it->second.base_ptr + it->second.nbytes) {
+            continue;
+        }
+        const q8p_entry e = it->second;
+        m.erase(it);
+        g_q8p_active_count.fetch_sub(1, std::memory_order_release);
+        g_q8p_generation.fetch_add(1, std::memory_order_release);
+
+        const int prev_dev = ggml_cuda_get_device();
+        if (prev_dev != e.device) {
+            ggml_cuda_set_device(e.device);
+        }
+        CUDA_CHECK(cudaDeviceSynchronize());
+        q8p_unpack_buffer_device((char *) e.base_ptr, e.nrows, (int) e.nb, e.row_bytes, cudaStreamPerThread);
+        CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+        if (prev_dev != e.device) {
+            ggml_cuda_set_device(prev_dev);
+        }
+        return;
+    }
+}
+
+static void q8p_purge_buffer(ggml_backend_buffer_t buffer) {
+    if (!ggml_cuda_q8p_active() || buffer == nullptr) {
+        return;
+    }
+    const int dev = ggml_cuda_q8p_buffer_device(buffer);
+    if (dev < 0 || dev >= GGML_CUDA_MAX_DEVICES) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_q8p_mu);
+    auto & m = g_q8p_reg[dev];
+    bool changed = false;
+    for (auto it = m.begin(); it != m.end(); ) {
+        if (it->second.buffer == buffer) {
+            it = m.erase(it);
+            g_q8p_active_count.fetch_sub(1, std::memory_order_release);
+            changed = true;
+        } else {
+            ++it;
+        }
+    }
+    if (changed) {
+        g_q8p_generation.fetch_add(1, std::memory_order_release);
+    }
+}
+
+void ggml_cuda_q8p_on_buffer_clear(ggml_backend_buffer_t buffer) {
+    q8p_purge_buffer(buffer);
+}
+
+void ggml_cuda_q8p_on_buffer_free(ggml_backend_buffer_t buffer) {
+    q8p_purge_buffer(buffer);
+}
+
+bool ggml_cuda_q8p_launch_a16(const q8a16_args & a_in, const int T, const int nb, cudaStream_t stream) {
+    if (T < 1 || T > Q8A16_MAX_COLS || nb <= 0 || (nb % 8) != 0) {
+        return false;
+    }
+    q8a16_args a = a_in;
+    int64_t total_rows = 0;
+    for (int k = 0; k < a.n; ++k) {
+        total_rows += a.nrows[k];
+    }
+    switch (T) {
+        case 1: q8p_launch_nw<1>(a, nb, total_rows, stream); break;
+        case 2: q8p_launch_nw<2>(a, nb, total_rows, stream); break;
+        case 3: q8p_launch_nw<3>(a, nb, total_rows, stream); break;
+        case 4: q8p_launch_nw<4>(a, nb, total_rows, stream); break;
+        case 5: q8p_launch_nw<5>(a, nb, total_rows, stream); break;
+        case 6: q8p_launch_nw<6>(a, nb, total_rows, stream); break;
+        case 7: q8p_launch_nw<7>(a, nb, total_rows, stream); break;
+        case 8: q8p_launch_nw<8>(a, nb, total_rows, stream); break;
+        default: GGML_ABORT("q8p: invalid batch width T=%d", T);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    g_q8p_decode_launches.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+bool ggml_cuda_q8p_mmvq_fused_t1(const ggml_tensor * src0, const ggml_tensor * gate,
+                                 const void * vy_q8_1, ggml_tensor * dst,
+                                 const ggml_cuda_mm_fusion_args_device & fusion,
+                                 cudaStream_t stream) {
+    const bool up_planar   = ggml_cuda_q8p_is_planar(src0);
+    const bool gate_planar = gate != nullptr && ggml_cuda_q8p_is_planar(gate);
+    if (!up_planar && !gate_planar) {
+        return false;
+    }
+    const int nb    = (int) (src0->ne[0] / QK8_0);
+    const int nrows = (int) src0->ne[1];
+    const int64_t srow_x    = (int64_t) src0->nb[1];
+    const int64_t srow_gate = gate != nullptr ? (int64_t) gate->nb[1] : 0;
+    const char * vx = (const char *) src0->data;
+    const char * vg = gate != nullptr ? (const char *) gate->data : nullptr;
+    const block_q8_1 * vy = (const block_q8_1 *) vy_q8_1;
+    const float * x_bias    = (const float *) fusion.x_bias;
+    const float * gate_bias = (const float *) fusion.gate_bias;
+    const dim3 blocks((uint32_t) nrows, 1, 1);
+    const dim3 threads(32, 4, 1);
+
+    if (gate == nullptr) {
+        k_q8p_mmvq_fused_t1<true, false, false><<<blocks, threads, 0, stream>>>(
+            vx, nullptr, vy, (float *) dst->data, x_bias, nullptr, fusion.glu_op, fusion.glu_limit,
+            nb, srow_x, 0, nrows);
+    } else if (up_planar && gate_planar) {
+        k_q8p_mmvq_fused_t1<true, true, true><<<blocks, threads, 0, stream>>>(
+            vx, vg, vy, (float *) dst->data, x_bias, gate_bias, fusion.glu_op, fusion.glu_limit,
+            nb, srow_x, srow_gate, nrows);
+    } else if (up_planar) {
+        k_q8p_mmvq_fused_t1<true, true, false><<<blocks, threads, 0, stream>>>(
+            vx, vg, vy, (float *) dst->data, x_bias, gate_bias, fusion.glu_op, fusion.glu_limit,
+            nb, srow_x, srow_gate, nrows);
+    } else {
+        k_q8p_mmvq_fused_t1<false, true, true><<<blocks, threads, 0, stream>>>(
+            vx, vg, vy, (float *) dst->data, x_bias, gate_bias, fusion.glu_op, fusion.glu_limit,
+            nb, srow_x, srow_gate, nrows);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    g_q8p_fused_t1_launches.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+void ggml_cuda_mul_mat_q_q8p(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
+    mul_mat_q_case_planar_q8(ctx, args, stream);
+    g_q8p_mmq_launches.fetch_add(1, std::memory_order_relaxed);
+}
+
+void ggml_cuda_q8p_dequantize(const ggml_tensor * src0, void * dst, const ggml_type dst_type, cudaStream_t stream) {
+    GGML_ASSERT(ggml_cuda_q8p_is_planar(src0));
+    const int nb = (int) (src0->ne[0] / QK8_0);
+    const int64_t total_rows = src0->ne[1] * src0->ne[2] * src0->ne[3];
+    const dim3 grid = q8p_row_grid(total_rows);
+    switch (dst_type) {
+        case GGML_TYPE_F16:
+            k_q8p_dequant<half><<<grid, 256, 0, stream>>>(
+                (const char *) src0->data, (half *) dst, nb,
+                src0->ne[1], src0->ne[2], src0->ne[3],
+                (int64_t) src0->nb[1], (int64_t) src0->nb[2], (int64_t) src0->nb[3]);
+            break;
+        case GGML_TYPE_BF16:
+            k_q8p_dequant<nv_bfloat16><<<grid, 256, 0, stream>>>(
+                (const char *) src0->data, (nv_bfloat16 *) dst, nb,
+                src0->ne[1], src0->ne[2], src0->ne[3],
+                (int64_t) src0->nb[1], (int64_t) src0->nb[2], (int64_t) src0->nb[3]);
+            break;
+        case GGML_TYPE_F32:
+            k_q8p_dequant<float><<<grid, 256, 0, stream>>>(
+                (const char *) src0->data, (float *) dst, nb,
+                src0->ne[1], src0->ne[2], src0->ne[3],
+                (int64_t) src0->nb[1], (int64_t) src0->nb[2], (int64_t) src0->nb[3]);
+            break;
+        default:
+            GGML_ABORT("q8p: unsupported cuBLAS dequant destination type %s for %s",
+                       ggml_type_name(dst_type), src0->name);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    g_q8p_dequant_launches.fetch_add(1, std::memory_order_relaxed);
+}
+
+ggml_cuda_q8p_counters ggml_cuda_q8p_get_counters() {
+    ggml_cuda_q8p_counters c{};
+    c.decode_launches   = g_q8p_decode_launches.load(std::memory_order_relaxed);
+    c.fused_t1_launches = g_q8p_fused_t1_launches.load(std::memory_order_relaxed);
+    c.mmq_launches      = g_q8p_mmq_launches.load(std::memory_order_relaxed);
+    c.dequant_launches  = g_q8p_dequant_launches.load(std::memory_order_relaxed);
+    c.active_tensors    = g_q8p_active_count.load(std::memory_order_acquire);
+    return c;
+}
+
+#else // HIP / MUSA stubs
+
+bool     ggml_cuda_q8p_active() { return false; }
+uint64_t ggml_cuda_q8p_generation() { return 0; }
+bool     ggml_cuda_q8p_is_planar(const ggml_tensor *) { return false; }
+bool     ggml_cuda_q8p_touches(const ggml_tensor *) { return false; }
+bool     ggml_cuda_q8p_op_touches(const ggml_tensor *) { return false; }
+ggml_cuda_q8p_excl ggml_cuda_q8p_check_eligible(const ggml_tensor *, int * out_device, bool, bool) {
+    if (out_device) { *out_device = -1; }
+    return GGML_CUDA_Q8P_EXCL_ARCH;
+}
+void ggml_cuda_q8p_prepare_tensors(ggml_tensor * const *, size_t) {}
+bool ggml_cuda_q8p_repack_test(ggml_tensor *, int, bool) { return false; }
+void ggml_cuda_q8p_ensure_blocks(const ggml_tensor *) {}
+void ggml_cuda_q8p_on_buffer_clear(ggml_backend_buffer_t) {}
+void ggml_cuda_q8p_on_buffer_free(ggml_backend_buffer_t) {}
+bool ggml_cuda_q8p_launch_a16(const q8a16_args &, int, int, cudaStream_t) { return false; }
+bool ggml_cuda_q8p_mmvq_fused_t1(const ggml_tensor *, const ggml_tensor *, const void *, ggml_tensor *,
+                                 const ggml_cuda_mm_fusion_args_device &, cudaStream_t) { return false; }
+void ggml_cuda_mul_mat_q_q8p(ggml_backend_cuda_context &, const mmq_args &, cudaStream_t) {
+    GGML_ABORT("q8p: unsupported on HIP/MUSA");
+}
+void ggml_cuda_q8p_dequantize(const ggml_tensor *, void *, ggml_type, cudaStream_t) {
+    GGML_ABORT("q8p: unsupported on HIP/MUSA");
+}
+ggml_cuda_q8p_counters ggml_cuda_q8p_get_counters() { return {}; }
+
+#endif

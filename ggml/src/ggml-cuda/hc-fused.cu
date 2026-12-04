@@ -22,6 +22,7 @@
 #include "hc-fused.cuh"
 #include "hc-q4p.cuh"
 #include "rq4.cuh"
+#include "q8p.cuh"
 
 #include <atomic>
 #include <cstdlib>
@@ -1391,6 +1392,10 @@ static void hcf_down_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst, 
         GGML_ASSERT(pf.h == x->data);
     }
     if (wd->type == GGML_TYPE_Q8_0) {
+        if (ggml_cuda_q8p_touches(wd) || (wi && ggml_cuda_q8p_touches(wi))) {
+            GGML_ABORT("q8p: hc_down reads planar Q8_0 weight ('%s' / '%s'); excluded only when LLAMA_HC_FUSED=1",
+                wd->name, wi ? wi->name : "");
+        }
         // Q8_0 uses the default split-K fused-finish path; opt-in owner paths below stay BF16-only.
         GGML_ASSERT(((uintptr_t) wd->data) % 2 == 0 && wd->nb[1] % 2 == 0);
         GGML_ASSERT(wi == nullptr || (wi->type == GGML_TYPE_Q8_0 && ((uintptr_t) wi->data) % 2 == 0 && wi->nb[1] % 2 == 0));
@@ -1751,6 +1756,9 @@ static void hcf_up_launch_q8(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
     const ggml_tensor * wn   = dst->src[1];
     const ggml_tensor * down = dst->src[2];
     const ggml_tensor * wu   = dst->src[3];
+    if (ggml_cuda_q8p_touches(wu)) {
+        GGML_ABORT("q8p: hc_up_q8 reads planar Q8_0 weight '%s'", wu->name);
+    }
 
     const float   out_scale = ggml_get_op_params_f32(dst, 0);
     const int32_t hc_inj    = ggml_get_op_params_i32(dst, 1);

@@ -10,6 +10,7 @@
 #include "unary.cuh"
 #include "vecdotq.cuh"
 #include "q8a16.cuh"
+#include "q8p.cuh"
 #include "nk-dense-tc.cuh"
 #include "q8a16moe.cuh"
 #include "moeg-q4p.cuh"
@@ -3967,6 +3968,21 @@ void ggml_cuda_mul_mat_vec_q(
         return;
     }
 
+    const bool q8p_src0 = ggml_cuda_q8p_is_planar(src0);
+    const bool q8p_gate = fusion && fusion->gate && ggml_cuda_q8p_is_planar(fusion->gate);
+    const bool q8p_sh   = fusion && ((fusion->shared_up && ggml_cuda_q8p_is_planar(fusion->shared_up)) ||
+                                     (fusion->shared_gate && ggml_cuda_q8p_is_planar(fusion->shared_gate)));
+    if (q8p_src0 || q8p_gate || q8p_sh) {
+        const bool q8p_fused_ok = fusion != nullptr && !q8p_sh && !ids && !convrot &&
+            src0->type == GGML_TYPE_Q8_0 && ne11 == 1 && ne02 == 1 && ne03 == 1 &&
+            ne12 == 1 && ne13 == 1 && ne2 == 1 && ne3 == 1 &&
+            fusion->x_scale == nullptr && fusion->gate_scale == nullptr;
+        if (!q8p_fused_ok) {
+            GGML_ABORT("q8p: unsupported MMVQ path on planar Q8_0 tensor '%s' (fusion=%d, ids=%d, ne11=%lld)",
+                src0->name, fusion != nullptr ? 1 : 0, ids != nullptr ? 1 : 0, (long long) ne11);
+        }
+    }
+
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     // Other types, fused/batched ops and unsupported layouts keep the existing MMVQ route.
     if (src0->type == GGML_TYPE_IQ4_XS && ggml_cuda_iq4xs_k4_variant() != IQ4XS_K4_OFF &&
@@ -4068,6 +4084,13 @@ void ggml_cuda_mul_mat_vec_q(
         }
     }
 
+    if (q8p_src0 || q8p_gate) {
+        if (!ggml_cuda_q8p_mmvq_fused_t1(src0, fusion->gate, src1_q8_1, dst, fusion_local, stream)) {
+            GGML_ABORT("q8p: planar Q8_0 fused T=1 MMVQ failed on tensor '%s'", src0->name);
+        }
+        return;
+    }
+
     const int64_t s01 = src0->nb[1] / ts_src0;
     const int64_t s11 = ne10_padded / QK8_1;
     const int64_t s1  =  dst->nb[1] / ts_dst;
@@ -4154,6 +4177,14 @@ static bool mmvq_group_launch(ggml_backend_cuda_context & ctx, ggml_tensor * con
     // INKNVFP4K Q8A16: f32-activation group (reads each member's f32 src1; vy unused)
     if (ggml_cuda_q8a16_group(ctx, dsts, n, vy == nullptr)) {
         return true;
+    }
+    for (int k = 0; k < n; ++k) {
+        if (ggml_cuda_q8p_is_planar(dsts[k]->src[0])) {
+            if (vy != nullptr) {
+                GGML_ABORT("q8p: planar Q8_0 tensor '%s' reached native mmvq_group_launch", dsts[k]->src[0]->name);
+            }
+            return false;
+        }
     }
     const ggml_type type = GGML_TYPE_Q8_0;
     const int cc        = ggml_cuda_info().devices[ctx.device].cc;
@@ -4246,6 +4277,11 @@ bool ggml_cuda_mul_mat_vec_q_group(ggml_backend_cuda_context & ctx, ggml_tensor 
     if (ggml_cuda_q8a16_group(ctx, dsts, n, false)) {
         return true; // INKNVFP4K Q8A16: no q8_1 copy needed
     }
+    for (int k = 0; k < n; ++k) {
+        if (ggml_cuda_q8p_is_planar(dsts[k]->src[0])) {
+            return false;
+        }
+    }
     cudaStream_t stream = ctx.stream();
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
     const size_t  q8_bytes    = ne10_padded * sizeof(block_q8_1)/QK8_1;
@@ -4297,6 +4333,14 @@ static bool mmvq_group_nc_launch(ggml_backend_cuda_context & ctx, ggml_tensor * 
     // INKNVFP4K Q8A16: f32-activation group at the verify width (reads each member's f32 src1; vy unused)
     if (ggml_cuda_q8a16_group(ctx, dsts, n, vy == nullptr)) {
         return true;
+    }
+    for (int k = 0; k < n; ++k) {
+        if (ggml_cuda_q8p_is_planar(dsts[k]->src[0])) {
+            if (vy != nullptr) {
+                GGML_ABORT("q8p: planar Q8_0 tensor '%s' reached native mmvq_group_nc_launch", dsts[k]->src[0]->name);
+            }
+            return false;
+        }
     }
     constexpr ggml_type type = GGML_TYPE_Q8_0;
     const int NC = (int) dsts[0]->src[1]->ne[1];
@@ -4394,6 +4438,11 @@ bool ggml_cuda_mul_mat_vec_q_group_nc(ggml_backend_cuda_context & ctx, ggml_tens
     }
     if (ggml_cuda_q8a16_group(ctx, dsts, n, false)) {
         return true; // INKNVFP4K Q8A16: no q8_1 copy needed
+    }
+    for (int k = 0; k < n; ++k) {
+        if (ggml_cuda_q8p_is_planar(dsts[k]->src[0])) {
+            return false;
+        }
     }
     const int NC = (int) src1->ne[1];
     const int64_t ne10 = src1->ne[0];

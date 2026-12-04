@@ -2,6 +2,7 @@
 // Opt-in GGML_CUDA_Q8A16_MOE=1 (default off: NEONKERN NK_Q8_0_TC won the same-job h2h on this slice, 2026-11-24); GGML_CUDA_Q8A16=0 turns it off too.
 #include "q8a16moe.cuh"
 #include "q8a16.cuh"
+#include "q8p.cuh"
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 #include "q8a16moe-kern.cuh"
 #endif
@@ -31,6 +32,9 @@ bool ggml_cuda_q8a16_moe_mul_mat_id(ggml_backend_cuda_context & ctx, const ggml_
     // src0 Q8_0 [K, N, E]; ids I32 [n_used, T]; src1 f32 [K, 1 or n_used, T]; dst f32 [N, n_used, T]
     if (!ggml_cuda_q8a16_moe_enabled()) {
         return false;
+    }
+    if (ggml_cuda_q8p_touches(src0)) {
+        GGML_ABORT("q8p: q8a16_moe_mul_mat_id does not support planar Q8_0 tensor '%s'", src0->name);
     }
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     if (!GGML_CUDA_CC_IS_NVIDIA(cc) || ggml_cuda_info().devices[ctx.device].warp_size != 32) {

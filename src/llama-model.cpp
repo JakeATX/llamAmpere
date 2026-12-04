@@ -2234,6 +2234,7 @@ ggml_tensor * llama_model::create_derived_tensor(ggml_backend_buffer_type_t buft
 }
 
 static bool llama_head2_prepare(ggml_tensor * output, const ggml_tensor * tok_embd, float softcap, int64_t n_vocab);
+static void llama_q8p_prepare(const std::vector<ggml_context *> & ctxs);
 void llama_model_base::load_prec_policy(llama_model_loader & ml) {
     // the reference computes the router in F32: https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/blob/60d8d70770c6776ff598c94bb586a859a38244f1/inference/model.py#L565
     if (hparams.expert_gating_func == LLAMA_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS || hparams.expert_router_f32) {
@@ -3002,6 +3003,17 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     const bool head2_on = llama_head2_prepare(output, tok_embd, hparams.f_final_logit_softcapping, (int64_t) vocab.n_tokens());
     load_head_hotword(head2_on ? 1 : 0); // HOTWORD-ROWS (no-op when LLAMA_HEAD_HOTWORD is unset)
 
+    if (const char * q8p_env = getenv("GGML_CUDA_Q8P"); q8p_env != nullptr && atoi(q8p_env) != 0) {
+        std::vector<ggml_context *> q8p_ctxs;
+        q8p_ctxs.reserve(pimpl->ctxs_bufs.size());
+        for (const auto & [ctx, _] : pimpl->ctxs_bufs) {
+            if (ctx != nullptr) {
+                q8p_ctxs.push_back(ctx.get());
+            }
+        }
+        llama_q8p_prepare(q8p_ctxs);
+    }
+
     return true;
 }
 
@@ -3055,6 +3067,27 @@ static bool llama_head2_prepare(ggml_tensor * output, const ggml_tensor * tok_em
         return false;
     }
     return true;
+}
+
+// [Q8P] GGML_CUDA_Q8P=1 (default off): lossless in-place load-time repack of eligible Q8_0 matrices into row-local planes.
+static void llama_q8p_prepare(const std::vector<ggml_context *> & ctxs) {
+    using prepare_fn = void (*)(ggml_tensor * const *, size_t);
+    ggml_backend_reg_t reg = ggml_backend_reg_by_name("CUDA");
+    prepare_fn fn = reg ? (prepare_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_q8p_prepare_tensors") : nullptr;
+    if (fn == nullptr) {
+        return;
+    }
+    std::vector<ggml_tensor *> q8_tensors;
+    for (ggml_context * ctx : ctxs) {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_Q8_0) {
+                q8_tensors.push_back(t);
+            }
+        }
+    }
+    if (!q8_tensors.empty()) {
+        fn(q8_tensors.data(), q8_tensors.size());
+    }
 }
 
 // read and check the prism.hadamard metadata, and record the folded weights (load_tensors_hadamard makes the tensors)
