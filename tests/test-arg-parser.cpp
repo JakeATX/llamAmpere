@@ -576,6 +576,34 @@ static void test(void) {
             for (int slots : {2, 3, 4}) {
                 assert(window({"-np", std::to_string(slots), "--preset", "24dense"}).speculative.draft.attn_window == 0);
             }
+            // WIN0LOAN (default off): LLAMA_DRAFT_LOAN=1 keeps the preset window 4096 as the floor the fit counts, a
+            // ceiling of the whole context (-1) or LLAMA_DRAFT_LOAN_MAX, no window-0 fit; one slot and explicit windows untouched
+            const std::string loan_saved = common_get_env("LLAMA_DRAFT_LOAN");
+            const std::string lmax_saved = common_get_env("LLAMA_DRAFT_LOAN_MAX");
+            common_set_env("LLAMA_DRAFT_LOAN_MAX", "");
+            for (const char * on : {"1", "on", "true", "yes"}) {
+                common_set_env("LLAMA_DRAFT_LOAN", on);
+                for (int slots : {2, 3, 4, 5, 6}) {
+                    const common_params p = window({"-np", std::to_string(slots), "--preset", "24dense"});
+                    assert(p.speculative.draft.attn_window == 4096 && p.speculative.draft.attn_window_max == -1);
+                    assert(p.mu_win0_fallback_window == -1);
+                }
+                assert(window({"--preset", "24dense"}).speculative.draft.attn_window_max == 0);
+                const common_params ex = window({"-np", "3", "--preset", "24dense", "--spec-draft-window", "8192"});
+                assert(ex.speculative.draft.attn_window == 8192 && ex.speculative.draft.attn_window_max == 0);
+            }
+            common_set_env("LLAMA_DRAFT_LOAN_MAX", "32768");
+            assert(window({"-np", "2", "--preset", "24dense"}).speculative.draft.attn_window_max == 32768);
+            common_set_env("LLAMA_DRAFT_LOAN_MAX", "");
+            common_set_env("LLAMA_DRAFT_LOAN", "0");
+            assert(window({"-np", "2", "--preset", "24dense"}).speculative.draft.attn_window_max == 0);
+            {
+                const common_params p = window({"-np", "2", "--preset", "24dense", "--spec-draft-window", "4096",
+                        "--spec-draft-window-max", "-1"});
+                assert(p.speculative.draft.attn_window == 4096 && p.speculative.draft.attn_window_max == -1);
+            }
+            common_set_env("LLAMA_DRAFT_LOAN", loan_saved);
+            common_set_env("LLAMA_DRAFT_LOAN_MAX", lmax_saved);
             common_set_env("LLAMA_PRESET_MU_WIN0", win0_saved);
         }
         {

@@ -10039,10 +10039,6 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (!prompt_warm_join()) {
         return -2;
     }
-    // fork (WIN0LOAN): the MTP draft context is idle before a target decode: its window loan grows or gives back here
-    if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && compute_peer != nullptr && compute_peer->dloan_kv != nullptr) {
-        compute_peer->dloan_tick();
-    }
     // one-shot tag: read on entry, clear on every return, including the encode fallback and errors
     const enum llama_decode_phase tagged =
             (next_decode_phase == LLAMA_DECODE_PHASE_PROMPT || next_decode_phase == LLAMA_DECODE_PHASE_GENERATION)
@@ -10220,6 +10216,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     }
     if (elastic_kv && !elastic_kv_prepare(batch_inp)) {
         return -2;
+    }
+    // fork (WIN0LOAN): the MTP draft context is idle before a target decode (and after the KV mapped what this call
+    // needs): its window loan grows into free memory or gives it back here
+    if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && compute_peer != nullptr && compute_peer->dloan_kv != nullptr) {
+        compute_peer->dloan_tick();
     }
     // fork (UBLOAN): streamed-prompt reserves carry n_seq_max output rows, not one per row (the logits of a
     // 2048-row reserve are 1.5 GiB); a call with more outputs gets the full reserve back for its duration

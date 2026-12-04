@@ -601,6 +601,16 @@ public:
     // set by the context: make `bytes` of VRAM free (by shrinking the MoE cache); called when a fit inside the cache
     // (a ubatch past the mapping, a state read) is short of VRAM
     std::function<bool(size_t)> elastic_make_room;
+    // fork (WIN0LOAN, LLAMA_ELASTIC_KV_MU=1): the shared record pool of several slots in the VMM buffer. Records go out
+    // lowest id first, so the ones in use sit below elastic_records_hw(); the context keeps the pages of the records
+    // below the high-water mark plus one call's worth mapped, never fewer than LLAMA_ELASTIC_KV_MU_PCT % (default 80)
+    // of the pool, and lends the rest (the draft window loan, the prompt compute rows)
+    bool     elastic_paged() const { return elastic_buf != nullptr && sj_kvarn_paged; }
+    uint32_t elastic_records_hw() const;                  // highest record in use (or lent as scratch) + 1
+    uint32_t elastic_paged_want(uint32_t n_tokens) const; // groups to have mapped before a call of n_tokens tokens
+    uint32_t elastic_step_groups() const { return elastic_step; }
+    bool     elastic_fit_groups(uint32_t g, bool shrink); // map exactly g groups/head (shrink only if `shrink`)
+    void     elastic_require_groups(uint32_t g);          // at least g groups mapped (asks elastic_make_room); throws
 
     // fork (SWA-GROW, LLAMA_INK_SWA_GROW=1, off by default; llama-kv-swa-grow.cpp): a single-stream window cache
     // re-allocates its K/V tensors with n cells and keeps its live cells (indices kept when they fit, else packed in
@@ -792,6 +802,8 @@ private:
         size_t record_bytes = 0;
         ggml_backend_buffer_type_t buft = nullptr;
     } scratch;
+    void     sj_kvarn_free_put(int32_t r); // a record back on the free list (sorted, lowest on top, with elastic KV)
+    uint32_t elastic_floor_groups = 0;     // fork (WIN0LOAN): shared pool: never fewer groups mapped than this
     void     sj_kvarn_reset_stream(uint32_t strm);              // drop all records and state of one stream
     void     sj_kvarn_release_groups(uint32_t strm, uint32_t g0); // drop the stream's records of groups >= g0
     bool     sj_kvarn_alloc_groups(uint32_t strm, uint32_t g0, uint32_t g1); // allocate records for groups [g0, g1)

@@ -1432,6 +1432,11 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
                 const int    m  = mx && mx[0] ? std::atoi(mx) : -1;
                 params.speculative.draft.attn_window_max = m > 0 ? std::max(m, params.speculative.draft.attn_window) : -1;
                 params.card_preset_flags += " --spec-draft-window-max " + std::to_string(params.speculative.draft.attn_window_max);
+                // the KV record pool of the slots goes elastic with it (pages above the records in use, at most 20% of
+                // the pool, are what the draft window and the prompt compute borrow); LLAMA_ELASTIC_KV_MU=0 keeps it fixed
+                if (std::getenv("LLAMA_ELASTIC_KV_MU") == nullptr) {
+                    common_set_env("LLAMA_ELASTIC_KV_MU", "1");
+                }
                 LOG_INF("card preset 24dense, %d slots: draft window loan on: window %d (the fit counts it) up to %s while "
                         "VRAM is free (LLAMA_DRAFT_LOAN=1; =0 off)\n", params.n_parallel, params.speculative.draft.attn_window,
                         params.speculative.draft.attn_window_max < 0 ? "the whole context" : std::to_string(params.speculative.draft.attn_window_max).c_str());
@@ -1439,7 +1444,8 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
                 dloan = false;
             }
         }
-        if (!dloan && params.card_preset == "24dense" && params.n_parallel > 1 && !explicit_or_env("--spec-draft-window")) {
+        if (!dloan && params.card_preset == "24dense" && params.n_parallel > 1 && !explicit_or_env("--spec-draft-window") &&
+                !explicit_or_env("--spec-draft-window-max")) {
             const char * win0 = std::getenv("LLAMA_PRESET_MU_WIN0");
             std::string  v    = win0 ? win0 : "";
             std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) { return (char) std::tolower(c); });
