@@ -2799,10 +2799,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     } else {
         sel_group = 8;
     }
+    // QWEN4DAY0 12-04: default OFF. The route only started engaging with 846f596f3 (head-count fix); on UD-IQ4_XS (HOME 3090 Ti
+    // 350 W, -c 131072) it peaked at 23,874 MiB, over the 23,552 MiB cap (a 3K screen was also slower; no 100K gate yet). =1 opts in.
     static const bool rows_packed_env = [] {
         const char * e = getenv("LLAMA_QSA_ROWS_PACKED");
         if (e == nullptr || *e == '\0') {
-            return true;
+            return false;
         }
         return std::strcmp(e, "0") != 0 && std::strcmp(e, "off") != 0 &&
                std::strcmp(e, "false") != 0 && std::strcmp(e, "no") != 0;
