@@ -3488,6 +3488,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             q_params.resize(n_seq);
             if (pq_enabled) {
                 SPC_INF("%s", "exact p/q drafting enabled (default; LLAMA_SPEC_PQ=0 disables): draft tokens are sampled at the request's temperature and verified by rejection sampling\n");
+                (void) common_sampler_q4s_dq_enabled();
             } else {
                 SPC_INF("%s", "exact p/q drafting disabled (LLAMA_SPEC_PQ=0): drafts are verified by identity match\n");
             }
@@ -5294,7 +5295,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                         ps_total.wasted_preq++;
                     }
                     llama_mtp_pipe_cancel(ctx_dft);
-                    pipe_queued = false;
+                    if (pipestop_round) {
+                        pipe_queued = false;
+                    }
                     llama_memory_seq_rm(llama_get_memory(ctx_dft), pipe_seq, dparams[pipe_seq].pos0 + i, -1);
                     break;
                 }

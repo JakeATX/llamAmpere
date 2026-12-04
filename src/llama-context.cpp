@@ -7428,15 +7428,15 @@ build_graph:
                 if (llama_log_once(dgraph_logged)) {
                     LLAMA_LOG_INFO("%s: DSpark DGRAPH ENGAGED (LLAMA_DSPARK_DGRAPH=1): one kept drafter graph per inject row count / walk depth\n", __func__);
                 }
-            } else if (dg_slot >= 2 && model.arch == LLM_ARCH_QWEN4EXP && cparams.mtp_chain) {
-                static std::atomic<int> chain_slots_logged{-1};
-                if (llama_log_once(chain_slots_logged)) {
-                    LLAMA_LOG_INFO("%s: [MTP-CHAIN] bucketed (n_catchup, n_chain) CUDA graph plan slots enabled (slots 2..49)\n", __func__);
-                }
-            } else if (dg_slot >= 2 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && !cparams.mtp_chain) {
+            } else if (llama_q4s_pipestop_enabled() && dg_slot >= 2 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && !cparams.mtp_chain) {
                 static std::atomic<int> catchup_slots_logged{-1};
                 if (llama_log_once(catchup_slots_logged)) {
                     LLAMA_LOG_INFO("%s: [Q4S-PIPESTOP] MTP per-width catch-up graph plan slots enabled (slots 2..16)\n", __func__);
+                }
+            } else if (dg_slot >= 2 && model.arch == LLM_ARCH_QWEN4EXP) {
+                static std::atomic<int> chain_slots_logged{-1};
+                if (llama_log_once(chain_slots_logged)) {
+                    LLAMA_LOG_INFO("%s: [MTP-CHAIN] bucketed (n_catchup, n_chain) CUDA graph plan slots enabled (slots 2..49)\n", __func__);
                 }
             }
             vg_slot = use_vgraph ? want : -1;

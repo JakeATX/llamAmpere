@@ -1744,6 +1744,24 @@ static bool common_sampler_pq_grammar_enabled() {
     return on;
 }
 
+// [Q4S-DQ] LLAMA_Q4S_DQ=1 (default off): keep exact p/q verification (and mode-bias rescue when enabled)
+// active when a reasoning/answer-budget sampler (rbudget) is attached without a grammar. Off, rbudget
+// falls back to id-match unless LLAMA_SPEC_PQ_GRAMMAR=1 is set.
+bool common_sampler_q4s_dq_enabled() {
+    static const bool on = [] {
+        const char * e = std::getenv("LLAMA_Q4S_DQ");
+        if (!e || !*e) {
+            return false;
+        }
+        const bool v = std::atoi(e) != 0;
+        if (v) {
+            LOG_INF("[Q4S-DQ] engaged: exact p/q verification stays active under reasoning/answer-budget reserve (rbudget without grammar)\n");
+        }
+        return v;
+    }();
+    return on;
+}
+
 // [GRAMPQ] rev2: the law of upstream's grammar sampling (common_sampler_sample with grammar_first = false) without a full-vocab
 // grammar pass in the common case. Let c = the chain's law (rbudget, then the sampler chain, no grammar; <= top_k candidates),
 // V = c-mass of the candidates the grammar accepts and g = the grammar-first law (rbudget, grammar over the full vocab, chain).
@@ -1851,7 +1869,13 @@ static llama_token common_sampler_sample_grammar_law(struct common_sampler * gsm
 }
 
 bool common_sampler_pq_supported(const struct common_sampler * gsmpl) {
-    if (!gsmpl || ((gsmpl->grmr || gsmpl->rbudget) && !common_sampler_pq_grammar_enabled())) {
+    if (!gsmpl) {
+        return false;
+    }
+    if (gsmpl->grmr && !common_sampler_pq_grammar_enabled()) {
+        return false;
+    }
+    if (gsmpl->rbudget && !common_sampler_pq_grammar_enabled() && !common_sampler_q4s_dq_enabled()) {
         return false;
     }
     const auto & params = gsmpl->params;
@@ -2263,6 +2287,9 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_pq(struct common_sam
             }
             const double pd0 = gsmpl->pq_stats.sum_p_d, sm0 = gsmpl->pq_stats.sum_min;
             res = common_sampler_verify_pq(p, draft_q[i], draft[i], x, gsmpl->pq_rng, beat_i, gsmpl->pq_stats, vocab, ends, mb_i);
+            if (gsmpl->rbudget && !gsmpl->grmr && common_sampler_q4s_dq_enabled()) {
+                gsmpl->pq_stats.n_rbudget_pos++;
+            }
             prev_rescued = res.rescued;
             if (pq_trace_on) {
                 gsmpl->pq_trace.push_back((float) (gsmpl->pq_stats.sum_p_d - pd0));

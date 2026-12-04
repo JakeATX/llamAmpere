@@ -172,6 +172,7 @@ struct common_sampler_pq_stats {
     size_t n_lossy        = 0; // rejected by the exact test but kept because p(draft) >= p(replacement)
     size_t n_mb_weighted  = 0; // draft positions verified with the weighted mb-MTP rule (--spec-mb-kappa / --spec-mb-alpha)
     size_t n_mb_no_consec = 0; // draft positions forced exact by --spec-mb-no-consec right after a rescue
+    size_t n_rbudget_pos  = 0; // draft positions verified with p/q under rbudget (LLAMA_Q4S_DQ)
     double sum_p_d        = 0; // sum of p(draft[i]): the id-match acceptance probability
     double sum_min        = 0; // sum of sum_x min(p(x), q(x)): the p/q acceptance probability
 };
@@ -206,6 +207,9 @@ common_sampler_pq_result common_sampler_verify_pq(const llama_token_data_array &
 
 // true when the chain samples on the CPU at temperature > 0 without grammar, reasoning budget or mirostat
 bool common_sampler_pq_supported(const struct common_sampler * gsmpl);
+
+// LLAMA_Q4S_DQ=1 (default off): keep exact p/q verification active under rbudget (without grammar)
+bool common_sampler_q4s_dq_enabled();
 
 // The server re-decodes a verified prefix with a saved post-verification sampler; it does not re-decide tokens.
 std::vector<llama_token> common_sampler_sample_and_accept_n_pq(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<std::vector<llama_token_data>> & draft_q, bool grammar_first = false, bool replay = false, int32_t seq = -1, int64_t generated = -1,

@@ -2587,6 +2587,10 @@ struct server_slot {
                                 sp && sp->spec_mb_pos_weight ? 1 : 0,
                                 sp && sp->spec_mb_no_consec ? 1 : 0);
                     }
+                    if (pq.n_rbudget_pos > 0) {
+                        SLT_INF(*this, "[Q4S-DQ] rbudget p/q verified positions=%zu of %zu\n",
+                                pq.n_rbudget_pos, pq.n_pos);
+                    }
                 }
             }
         }
