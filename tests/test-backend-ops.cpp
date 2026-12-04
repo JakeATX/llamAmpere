@@ -1599,10 +1599,10 @@ struct test_case {
         return false;
     }
 
-    test_status_t eval(ggml_backend_t backend1,
-                       ggml_backend_t backend2,
-                       const char *   op_names_filter,
-                       printer *      output_printer) {
+    virtual test_status_t eval(ggml_backend_t backend1,
+                               ggml_backend_t backend2,
+                               const char *   op_names_filter,
+                               printer *      output_printer) {
         mode = MODE_TEST;
         sentinels.clear();
 
@@ -11885,6 +11885,241 @@ struct test_mul_mat_ait : public test_mul_mat {
             }
             init_tensor_ait_random(t);
         }
+    }
+};
+
+// [AIT-PF-DO] Decode-once AIT prefill path (GGML_CUDA_AIT_PF_DO): compares CUDA output with
+// GGML_CUDA_AIT_PF_DO forced ON vs forced OFF for exact bitwise equality (max abs diff == 0)
+// and verifies the fires counter advances iff expect_engage is true.
+struct test_ait_pf_do : public test_case {
+    const ggml_type type;
+    const int64_t m;
+    const int64_t n;
+    const int64_t k;
+    const bool expect_engage;
+
+    test_ait_pf_do(ggml_type type, int64_t m, int64_t n, int64_t k, bool expect_engage)
+        : type(type), m(m), n(n), k(k), expect_engage(expect_engage) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "AIT_PF_DO";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR4(type, m, n, k) + (expect_engage ? ",engage=1" : ",engage=0");
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, type, k, m);
+        ggml_set_name(a, "a");
+        ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_set_name(b, "b");
+        return ggml_mul_mat(ctx, a, b);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE) {
+                continue;
+            }
+            if (ggml_ait_rate(t->type) != 0) {
+                init_tensor_ait_random(t);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+
+    test_status_t eval(ggml_backend_t backend1,
+                       ggml_backend_t backend2,
+                       const char *   op_names_filter,
+                       printer *      output_printer) override {
+        GGML_UNUSED(backend2);
+        mode = MODE_TEST;
+        sentinels.clear();
+
+        ggml_init_params params = {
+            /* .mem_size = */ ggml_tensor_overhead() * max_tensors() + 2 * ggml_graph_overhead(),
+            /* .mem_base = */ NULL,
+            /* .no_alloc = */ true,
+        };
+        ggml_context_ptr ctx(ggml_init(params));
+        GGML_ASSERT(ctx);
+
+        add_sentinel(ctx.get());
+        ggml_tensor * a = ggml_new_tensor_2d(ctx.get(), type, k, m);
+        ggml_set_name(a, "a");
+        ggml_tensor * b = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, k, n);
+        ggml_set_name(b, "b");
+        ggml_tensor * y_off = ggml_mul_mat(ctx.get(), a, b);
+        ggml_set_name(y_off, "y_off");
+        add_sentinel(ctx.get());
+        ggml_tensor * y_on = ggml_mul_mat(ctx.get(), a, b);
+        ggml_set_name(y_on, "y_on");
+        add_sentinel(ctx.get());
+
+        current_op_name = op_desc(y_on);
+        if (!matches_filter(y_on, op_names_filter)) {
+            return test_status_t::SKIPPED;
+        }
+
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend1));
+        using ait_pf_do_set_override_t = void (*)(int);
+        using ait_pf_do_fires_t        = uint64_t (*)();
+        auto set_override = reg ? (ait_pf_do_set_override_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_ait_pf_do_set_override") : nullptr;
+        auto get_fires    = reg ? (ait_pf_do_fires_t)        ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_ait_pf_do_fires")        : nullptr;
+
+        if (!ggml_backend_supports_op(backend1, y_on) || set_override == nullptr || get_fires == nullptr) {
+            test_result result(ggml_backend_name(backend1), current_op_name, vars(), "test",
+                               false, false, "not supported");
+            print_test_result_locked(output_printer, result);
+            return test_status_t::NOT_SUPPORTED;
+        }
+
+        ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), backend1));
+        if (buf == NULL) {
+            test_result result(ggml_backend_name(backend1), current_op_name, vars(), "test",
+                               true, false, "failed to allocate tensors");
+            print_test_result_locked(output_printer, result);
+            return test_status_t::FAIL;
+        }
+
+        ggml_cgraph * gf_off = ggml_new_graph(ctx.get());
+        ggml_build_forward_expand(gf_off, y_off);
+        ggml_cgraph * gf_on = ggml_new_graph(ctx.get());
+        ggml_build_forward_expand(gf_on, y_on);
+
+        tbo_begin_case(vars());
+        init_tensor_ait_random(a);
+        init_tensor_uniform(b);
+
+        std::vector<std::vector<uint8_t>> sent_ref;
+        sent_ref.reserve(sentinels.size());
+        for (ggml_tensor * s : sentinels) {
+            init_tensor_uniform(s);
+            std::vector<uint8_t> snap(ggml_nbytes(s));
+            ggml_backend_tensor_get(s, snap.data(), 0, snap.size());
+            sent_ref.push_back(std::move(snap));
+        }
+
+        const size_t n_out = static_cast<size_t>(m) * static_cast<size_t>(n);
+        std::vector<float> h_off(n_out, std::numeric_limits<float>::quiet_NaN());
+        std::vector<float> h_on(n_out, std::numeric_limits<float>::quiet_NaN());
+        ggml_backend_tensor_set(y_off, h_off.data(), 0, n_out * sizeof(float));
+        ggml_backend_tensor_set(y_on,  h_on.data(),  0, n_out * sizeof(float));
+
+        static std::mutex ait_pf_do_mtx;
+        uint64_t fires_off0 = 0, fires_off1 = 0;
+        uint64_t fires_on0  = 0, fires_on1  = 0;
+        ggml_status st_off = GGML_STATUS_FAILED;
+        ggml_status st_on  = GGML_STATUS_FAILED;
+        {
+            std::lock_guard<std::mutex> lock(ait_pf_do_mtx);
+            struct override_reset {
+                ait_pf_do_set_override_t fn;
+                ~override_reset() { fn(-1); }
+            } reset_guard{ set_override };
+
+            fires_off0 = get_fires();
+            set_override(0);
+            st_off = ggml_backend_graph_compute(backend1, gf_off);
+            ggml_backend_synchronize(backend1);
+            fires_off1 = get_fires();
+
+            fires_on0 = get_fires();
+            set_override(1);
+            st_on = ggml_backend_graph_compute(backend1, gf_on);
+            ggml_backend_synchronize(backend1);
+            fires_on1 = get_fires();
+        }
+
+        bool ok = true;
+        std::string error_msg;
+        const auto add_err = [&](const std::string & msg) {
+            ok = false;
+            if (!error_msg.empty()) {
+                error_msg += "; ";
+            }
+            error_msg += msg;
+        };
+
+        if (st_off != GGML_STATUS_SUCCESS) {
+            add_err("off compute failed");
+        }
+        if (st_on != GGML_STATUS_SUCCESS) {
+            add_err("on compute failed");
+        }
+        if (fires_off1 != fires_off0) {
+            add_err("fires moved while forced OFF");
+        }
+        if (expect_engage) {
+            if (fires_on1 <= fires_on0) {
+                add_err("fires counter did not advance when forced ON");
+            }
+        } else {
+            if (fires_on1 != fires_on0) {
+                add_err("fires counter advanced on fallback case");
+            }
+        }
+
+        for (size_t si = 0; si < sentinels.size(); ++si) {
+            std::vector<uint8_t> cur(ggml_nbytes(sentinels[si]));
+            ggml_backend_tensor_get(sentinels[si], cur.data(), 0, cur.size());
+            if (std::memcmp(cur.data(), sent_ref[si].data(), cur.size()) != 0) {
+                add_err(std::string("sentinel mismatch: ") + sentinels[si]->name);
+                break;
+            }
+        }
+
+        if (st_off == GGML_STATUS_SUCCESS && st_on == GGML_STATUS_SUCCESS) {
+            ggml_backend_tensor_get(y_off, h_off.data(), 0, n_out * sizeof(float));
+            ggml_backend_tensor_get(y_on,  h_on.data(),  0, n_out * sizeof(float));
+
+            bool finite_ok = true;
+            double max_abs_diff = 0.0;
+            size_t first_diff = n_out;
+            for (size_t i = 0; i < n_out; ++i) {
+                if (!std::isfinite(h_off[i]) || !std::isfinite(h_on[i])) {
+                    finite_ok = false;
+                    if (first_diff == n_out) {
+                        first_diff = i;
+                    }
+                    break;
+                }
+                const double d = std::fabs(static_cast<double>(h_on[i]) - static_cast<double>(h_off[i]));
+                if (d > max_abs_diff) {
+                    max_abs_diff = d;
+                }
+                uint32_t b_off = 0, b_on = 0;
+                std::memcpy(&b_off, &h_off[i], sizeof(uint32_t));
+                std::memcpy(&b_on,  &h_on[i],  sizeof(uint32_t));
+                if (b_off != b_on && first_diff == n_out) {
+                    first_diff = i;
+                }
+            }
+            if (!finite_ok) {
+                char tmp[160];
+                std::snprintf(tmp, sizeof(tmp), "non-finite at idx %zu (off=%g on=%g)",
+                              first_diff, h_off[first_diff], h_on[first_diff]);
+                add_err(tmp);
+            } else if (max_abs_diff != 0.0 || first_diff != n_out) {
+                uint32_t b_off = 0, b_on = 0;
+                std::memcpy(&b_off, &h_off[first_diff], sizeof(uint32_t));
+                std::memcpy(&b_on,  &h_on[first_diff],  sizeof(uint32_t));
+                char tmp[220];
+                std::snprintf(tmp, sizeof(tmp),
+                              "mismatch at idx %zu (off=%.9g [0x%08x] on=%.9g [0x%08x] max_abs=%.3e)",
+                              first_diff, h_off[first_diff], b_off, h_on[first_diff], b_on, max_abs_diff);
+                add_err(tmp);
+            }
+        }
+
+        test_result result(ggml_backend_name(backend1), current_op_name, vars(), "test", true, ok, error_msg);
+        print_test_result_locked(output_printer, result);
+        return ok ? test_status_t::OK : test_status_t::FAIL;
     }
 };
 
@@ -33583,6 +33818,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new ht(20496, 20485, 256, 5, 30.0f, false, 0, { { 0, 1, 2, 3, 4 } }, { 20 }, ht::NEG_EXTRA_READER));
     }
     add_wstable_cases(test_cases, false);
+
+    // [AIT-PF-DO] Decode-once AIT prefill (GGML_CUDA_AIT_PF_DO): exact bitwise ON vs OFF comparison
+    // across AIT2/AIT3/AIT4, production FFN shapes + small shape + non-128-multiple M tail, and T=256 fallback.
+    for (ggml_type ty : { GGML_TYPE_AIT2, GGML_TYPE_AIT3, GGML_TYPE_AIT4 }) {
+        for (auto mk : std::vector<std::pair<int64_t, int64_t>>{ { 2048, 1024 }, { 17408, 5120 }, { 5120, 17408 } }) {
+            for (int64_t n : { 512, 1000, 2048, 4096 }) {
+                test_cases.emplace_back(new test_ait_pf_do(ty, mk.first, n, mk.second, true));
+            }
+        }
+        // Non-128-multiple M tail (M % 32 == 0, M % 128 == 32) at non-tile-multiple T
+        test_cases.emplace_back(new test_ait_pf_do(ty, 1056, 1000, 1024, true));
+        // Below default GGML_CUDA_AIT_PF_DO_MIN_T (512): must fall back to k_ait_mmq without firing
+        test_cases.emplace_back(new test_ait_pf_do(ty, 2048, 256, 1024, false));
+    }
 
     return test_cases;
 }

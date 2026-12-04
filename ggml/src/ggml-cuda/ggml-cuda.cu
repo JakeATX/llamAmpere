@@ -163,6 +163,7 @@ static void ggml_cuda_q8p_to_blocks(const ggml_tensor * t) {
 #include "ggml-cuda/ai4-mm.cuh"
 #include "ggml-cuda/ai4-swiglu-epi.cuh"
 #include "ggml-cuda/ait-mm.cuh"
+#include "ggml-cuda/ait-pf-do.cuh"
 #include "ggml-cuda/exl3.cuh"
 #include "ggml-cuda/chain.cuh"
 #include "ggml-cuda/pad_reflect_1d.cuh"
@@ -23826,6 +23827,9 @@ int64_t ggml_backend_cuda_fusion_count(ggml_backend_t backend, const char * name
     if (strcmp(name, "nvfp4mt_group") == 0) {
         return ggml_cuda_nvfp4mt_group_count();
     }
+    if (strcmp(name, "ait_pf_do") == 0) {
+        return (int64_t) ggml_cuda_ait_pf_do_fires();
+    }
     return -1;
 }
 
@@ -24567,6 +24571,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_cuda_gdn_record") == 0) { return (void *) ggml_backend_cuda_gdn_record; }
     if (strcmp(name, "ggml_backend_cuda_nk_q6k_head_run") == 0) {
         return (void *)ggml_backend_cuda_nk_q6k_head_run;
+    }
+    if (strcmp(name, "ggml_backend_cuda_ait_pf_do_set_override") == 0) {
+        return (void *)ggml_cuda_ait_pf_do_set_override;
+    }
+    if (strcmp(name, "ggml_backend_cuda_ait_pf_do_fires") == 0) {
+        return (void *)ggml_cuda_ait_pf_do_fires;
     }
     return nullptr;
 }
