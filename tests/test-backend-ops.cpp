@@ -24941,7 +24941,7 @@ struct test_q4p_round : public test_case {
 
     bool run_whole_graph() override { return true; }
     bool handles_skipped_ids() override { return true; }
-    int  n_graph_replays() override { return 4; }
+    int  graph_replays() override { return 4; }
 
     test_q4p_round(ggml_type w_type, int64_t ne0, int64_t n_vocab, int64_t n_init, int64_t n_chain)
         : w_type(w_type), ne0(ne0), n_vocab(n_vocab), n_init(n_init), n_chain(n_chain) {}
