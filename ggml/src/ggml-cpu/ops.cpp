@@ -15513,3 +15513,100 @@ void ggml_compute_forward_top_k_rows_packed(
         }
     }
 }
+
+void ggml_compute_forward_qwen4_attn_gate_mul(
+        const struct ggml_compute_params * params,
+        struct ggml_tensor * dst) {
+    const struct ggml_tensor * cur    = dst->src[0];
+    const struct ggml_tensor * q_full = dst->src[1];
+    const int64_t head_dim = ggml_get_op_params_i32(dst, 0);
+    const int64_t n_elems  = ggml_nelements(dst);
+    const float * cur_p    = (const float *) cur->data;
+    const float * q_full_p = (const float *) q_full->data;
+    float       * dst_p    = (float *)       dst->data;
+
+    const int64_t chunk_sz = 1024;
+    const int64_t n_chunks = (n_elems + chunk_sz - 1) / chunk_sz;
+    for (int64_t chunk = params->ith; chunk < n_chunks; chunk += params->nth) {
+        const int64_t i0 = chunk * chunk_sz;
+        const int64_t i1 = std::min<int64_t>(n_elems, i0 + chunk_sz);
+        for (int64_t idx = i0; idx < i1; ++idx) {
+            const int64_t c = idx / head_dim;
+            const int64_t d = idx - c * head_dim;
+            const float   g = q_full_p[c * (2 * head_dim) + head_dim + d];
+            dst_p[idx] = cur_p[idx] * (1.0f / (1.0f + expf(-g)));
+        }
+    }
+}
+
+static inline float qwen4_mtp_load_weight(const struct ggml_tensor * w, int64_t idx) {
+    switch (w->type) {
+        case GGML_TYPE_F32:  return ((const float *)       w->data)[idx];
+        case GGML_TYPE_F16:  return GGML_CPU_FP16_TO_FP32(((const ggml_fp16_t *) w->data)[idx]);
+        case GGML_TYPE_BF16: return GGML_BF16_TO_FP32(((const ggml_bf16_t *) w->data)[idx]);
+        default:             GGML_ABORT("unsupported weight type in qwen4_mtp_comb");
+    }
+}
+
+void ggml_compute_forward_qwen4_mtp_comb(
+        const struct ggml_compute_params * params,
+        struct ggml_tensor * dst) {
+    const struct ggml_tensor * token   = dst->src[0];
+    const struct ggml_tensor * hidden  = dst->src[1];
+    const struct ggml_tensor * w_enorm = dst->src[2];
+    const struct ggml_tensor * w_hnorm = dst->src[3];
+    const struct ggml_tensor * su_eh   = dst->src[4];
+
+    float eps = 0.0f;
+    memcpy(&eps, dst->op_params, sizeof(float));
+    const int32_t hc = ggml_get_op_params_i32(dst, 1);
+
+    const int64_t E = token->ne[0];
+    const int64_t W = token->ne[1];
+    const bool hnorm_has_hc = w_hnorm->ne[1] == hc && ggml_nelements(w_hnorm) == E * hc;
+    const bool su_has_hc    = su_eh != nullptr && su_eh->ne[1] == hc && ggml_nelements(su_eh) == 2 * E * hc;
+
+    const float * tok_p = (const float *) token->data;
+    const float * hid_p = (const float *) hidden->data;
+    const float * su_p  = su_eh ? (const float *) su_eh->data : nullptr;
+    float       * dst_p = (float *) dst->data;
+
+    // Parallelize across (w, role): role 0 = token norm + broadcast; role 1..hc = stream s = role - 1
+    const int64_t total_tasks = W * (int64_t) (1 + hc);
+    for (int64_t t = params->ith; t < total_tasks; t += params->nth) {
+        const int64_t w    = t / (1 + hc);
+        const int64_t role = t % (1 + hc);
+        if (role == 0) {
+            const float * x = tok_p + w * E;
+            ggml_float sum = 0.0;
+            for (int64_t c = 0; c < E; ++c) {
+                sum += (ggml_float) (x[c] * x[c]);
+            }
+            const float mean  = (float) (sum / E);
+            const float scale = 1.0f / sqrtf(mean + eps);
+            for (int64_t c = 0; c < E; ++c) {
+                const float e_val = (x[c] * scale) * qwen4_mtp_load_weight(w_enorm, c);
+                for (int32_t s = 0; s < hc; ++s) {
+                    const float v = su_p ? e_val * su_p[(su_has_hc ? (int64_t) s * (2 * E) : 0) + c] : e_val;
+                    dst_p[(w * hc + s) * (2 * E) + c] = v;
+                }
+            }
+        } else {
+            const int64_t s = role - 1;
+            const float * x = hid_p + (w * hc + s) * E;
+            ggml_float sum = 0.0;
+            for (int64_t c = 0; c < E; ++c) {
+                sum += (ggml_float) (x[c] * x[c]);
+            }
+            const float mean  = (float) (sum / E);
+            const float scale = 1.0f / sqrtf(mean + eps);
+            const int64_t wh_off = hnorm_has_hc ? s * E : 0;
+            const int64_t su_off = (su_has_hc ? s * (2 * E) : 0) + E;
+            float * d = dst_p + (w * hc + s) * (2 * E) + E;
+            for (int64_t c = 0; c < E; ++c) {
+                const float h_val = (x[c] * scale) * qwen4_mtp_load_weight(w_hnorm, wh_off + c);
+                d[c] = su_p ? h_val * su_p[su_off + c] : h_val;
+            }
+        }
+    }
+}

@@ -1452,6 +1452,8 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "LOOP_GATE",
     "QSA_POOL_UPDATE",
     "TOP_K_ROWS_PACKED",
+    "QWEN4_ATTN_GATE_MUL",
+    "QWEN4_MTP_COMB",
 
     "UNARY",
 
@@ -1474,7 +1476,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SIGMOID_BACK",
 };
 
-static_assert(GGML_OP_COUNT == 115, "GGML_OP_COUNT != 115");
+static_assert(GGML_OP_COUNT == 117, "GGML_OP_COUNT != 117");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1583,6 +1585,8 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "loop_gate(x, m, down, gain, forget)",
     "qsa_pool_update(pooled, raw, norm_w, idxs, dst_rows, pos)",
     "top_k_rows_packed(top_k, score, blocks, extra)",
+    "qwen4_attn_gate_mul(cur, q_full)",
+    "qwen4_mtp_comb(token, hidden)",
 
     "unary(x)",
 
@@ -1605,7 +1609,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sigmoid_back(x)",
 };
 
-static_assert(GGML_OP_COUNT == 115, "GGML_OP_COUNT != 115");
+static_assert(GGML_OP_COUNT == 117, "GGML_OP_COUNT != 117");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -8549,6 +8553,69 @@ struct ggml_tensor * ggml_qsa_pool_update(
     params[15] = n_offs;
     ggml_set_op_params(result, params, sizeof(params));
 
+    return result;
+}
+
+struct ggml_tensor * ggml_qwen4_attn_gate_mul(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * cur,
+        struct ggml_tensor  * q_full,
+        int32_t               head_dim) {
+    GGML_ASSERT(cur && q_full);
+    GGML_ASSERT(cur->type == GGML_TYPE_F32 && q_full->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(cur) && ggml_is_contiguous(q_full));
+    GGML_ASSERT(head_dim > 0 && cur->ne[0] % head_dim == 0);
+    GGML_ASSERT(q_full->ne[0] == 2 * cur->ne[0]);
+    GGML_ASSERT(q_full->ne[1] == cur->ne[1] && q_full->ne[2] == cur->ne[2] && q_full->ne[3] == cur->ne[3]);
+
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, GGML_MAX_DIMS, cur->ne);
+    result->op     = GGML_OP_QWEN4_ATTN_GATE_MUL;
+    result->src[0] = cur;
+    result->src[1] = q_full;
+
+    ggml_set_op_params_i32(result, 0, head_dim);
+    return result;
+}
+
+struct ggml_tensor * ggml_qwen4_mtp_comb(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * token,
+        struct ggml_tensor  * hidden,
+        struct ggml_tensor  * w_enorm,
+        struct ggml_tensor  * w_hnorm,
+        struct ggml_tensor  * su_eh,
+        float                 eps,
+        int32_t               hc) {
+    GGML_ASSERT(token && hidden && w_enorm && w_hnorm);
+    GGML_ASSERT(token->type == GGML_TYPE_F32 && hidden->type == GGML_TYPE_F32);
+    GGML_ASSERT(w_enorm->type == GGML_TYPE_F32 || w_enorm->type == GGML_TYPE_F16 || w_enorm->type == GGML_TYPE_BF16);
+    GGML_ASSERT(w_hnorm->type == GGML_TYPE_F32 || w_hnorm->type == GGML_TYPE_F16 || w_hnorm->type == GGML_TYPE_BF16);
+    GGML_ASSERT(ggml_is_contiguous(token) && ggml_is_contiguous(hidden));
+    GGML_ASSERT(ggml_is_contiguous(w_enorm) && ggml_is_contiguous(w_hnorm));
+    GGML_ASSERT(eps >= 0.0f && hc > 0 && hc <= 16);
+
+    const int64_t E = token->ne[0];
+    const int64_t W = token->ne[1];
+    GGML_ASSERT(E > 0 && W > 0 && token->ne[2] == 1 && token->ne[3] == 1);
+    GGML_ASSERT(ggml_nelements(hidden) == E * hc * W);
+    GGML_ASSERT(w_enorm->ne[0] == E && ggml_nelements(w_enorm) == E);
+    GGML_ASSERT(w_hnorm->ne[0] == E && (ggml_nelements(w_hnorm) == E || (w_hnorm->ne[1] == hc && ggml_nelements(w_hnorm) == E * hc)));
+    if (su_eh) {
+        GGML_ASSERT(su_eh->type == GGML_TYPE_F32 && ggml_is_contiguous(su_eh));
+        GGML_ASSERT(su_eh->ne[0] == 2 * E && (ggml_nelements(su_eh) == 2 * E || (su_eh->ne[1] == hc && ggml_nelements(su_eh) == 2 * E * hc)));
+    }
+
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2 * E, hc, W);
+    result->op     = GGML_OP_QWEN4_MTP_COMB;
+    result->src[0] = token;
+    result->src[1] = hidden;
+    result->src[2] = w_enorm;
+    result->src[3] = w_hnorm;
+    result->src[4] = su_eh;
+
+    int32_t params[2] = { 0, hc };
+    memcpy(params + 0, &eps, sizeof(float));
+    ggml_set_op_params(result, params, sizeof(params));
     return result;
 }
 

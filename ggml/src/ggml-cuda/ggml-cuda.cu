@@ -94,6 +94,8 @@ static void ggml_cuda_q8p_to_blocks(const ggml_tensor * t) {
 #include "ggml-cuda/top-k.cuh"
 #include "ggml-cuda/top-k-rows-packed.cuh"
 #include "ggml-cuda/qsa-pool-update.cuh"
+#include "ggml-cuda/qwen4-gate-mul.cuh"
+#include "ggml-cuda/qwen4-mtp-comb.cuh"
 #include "ggml-cuda/mean.cuh"
 #include "ggml-cuda/tsembd.cuh"
 #include "ggml-cuda/topk-moe.cuh"
@@ -5774,6 +5776,12 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_QSA_POOL_UPDATE:
             ggml_cuda_qsa_pool_update(ctx, dst);
             break;
+        case GGML_OP_QWEN4_ATTN_GATE_MUL:
+            ggml_cuda_qwen4_attn_gate_mul(ctx, dst);
+            break;
+        case GGML_OP_QWEN4_MTP_COMB:
+            ggml_cuda_qwen4_mtp_comb(ctx, dst);
+            break;
         case GGML_OP_LSA_PREFETCH:
             ggml_cuda_lsa_prefetch(ctx, dst); // no-op unless the body has record-page slots
             break;
@@ -6503,6 +6511,8 @@ static bool ggml_cuda_borrowed_plan(ggml_backend_cuda_context & ctx, const ggml_
             case GGML_OP_DSV4_HC_PRE:
             case GGML_OP_DSV4_HC_UP:
             case GGML_OP_QSA_POOL_UPDATE:
+            case GGML_OP_QWEN4_ATTN_GATE_MUL:
+            case GGML_OP_QWEN4_MTP_COMB:
                 break;
             case GGML_OP_DSV4_HC_DOWN: {
                 // hc-fused.cu: split-K partials [n_chunks][n_rows][T] and chunk sums of squares [n_chunks][T]
@@ -23406,6 +23416,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return ggml_cuda_loop_gate_op_supported(op);
         case GGML_OP_QSA_POOL_UPDATE:
             return ggml_cuda_qsa_pool_update_supported(op);
+        case GGML_OP_QWEN4_ATTN_GATE_MUL:
+            return ggml_cuda_qwen4_attn_gate_mul_supported(op);
+        case GGML_OP_QWEN4_MTP_COMB:
+            return ggml_cuda_qwen4_mtp_comb_supported(op);
         case GGML_OP_LSA_PREFETCH:
             return true;
         case GGML_OP_MOE_OG_SLOTS:

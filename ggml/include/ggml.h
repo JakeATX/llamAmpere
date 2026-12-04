@@ -513,6 +513,8 @@ extern "C" {
         GGML_OP_LOOP_GATE,
         GGML_OP_QSA_POOL_UPDATE,
         GGML_OP_TOP_K_ROWS_PACKED,
+        GGML_OP_QWEN4_ATTN_GATE_MUL,
+        GGML_OP_QWEN4_MTP_COMB,
 
         GGML_OP_UNARY,
 
@@ -3258,6 +3260,26 @@ extern "C" {
     GGML_API struct ggml_tensor * ggml_top_k_rows_packed_counts(
             struct ggml_context * ctx,
             struct ggml_tensor  * packed);
+
+    // Fused Qwen4 strided attention gate: dst = cur * sigmoid(gate(q_full)),
+    // where q_full holds interleaved [q_head(head_dim), gate_head(head_dim)] per head.
+    GGML_API struct ggml_tensor * ggml_qwen4_attn_gate_mul(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * cur,
+            struct ggml_tensor  * q_full,
+            int32_t               head_dim);
+
+    // Fused Qwen4 MTP pre-eh_proj combiner: RMSNorm(token, w_enorm) repeated across hc streams
+    // concatenated along dim 0 with per-stream RMSNorm(hidden, w_hnorm), with optional pre-Hadamard scale su_eh.
+    GGML_API struct ggml_tensor * ggml_qwen4_mtp_comb(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * token,
+            struct ggml_tensor  * hidden,
+            struct ggml_tensor  * w_enorm,
+            struct ggml_tensor  * w_hnorm,
+            struct ggml_tensor  * su_eh,
+            float                 eps,
+            int32_t               hc);
 
     // custom operators
 

@@ -2091,13 +2091,13 @@ static void run_qwen4exp_full_head(bool cuda) {
         }
     }
 
-    // Unsupported sampler shapes or caps above four must keep full-head sequential fallback despite the loaded map.
+    // Unsupported sampler shapes or caps above LLAMA_MTP_QWEN4EXP_CHAIN_MAX must keep full-head sequential fallback despite the loaded map.
     for (int unsupported : { 0, 1, 2, 3 }) {
         auto fallback_sampling = sampling;
         if (unsupported == 0) { fallback_sampling.min_keep = 2; }
         if (unsupported == 1) { fallback_sampling.top_k = 5; }
         const bool backend_sampling = unsupported != 2;
-        const int case_depth = unsupported == 3 ? 5 : depth;
+        const int case_depth = unsupported == 3 ? LLAMA_MTP_QWEN4EXP_CHAIN_MAX + 1 : depth;
         std::vector<full_head_round> fallback_expected;
         common_set_env("LLAMA_MTP_CHAIN_TEST_IDS", "");
         common_set_env("LLAMA_MTP_QWEN4EXP_CHAIN", "0");
@@ -2108,8 +2108,9 @@ static void run_qwen4exp_full_head(bool cuda) {
             prefill(reference, 0, prompt_size, 0);
             llama_pos pos = prompt_size;
             for (int round = 0; round < rounds; ++round) {
+                const int case_accepted = unsupported == 3 ? std::max(accepted[round], case_depth - 3) : accepted[round];
                 fallback_expected.push_back(draft_full_head_round(reference, pos, fallback_sampling, case_depth));
-                finish_full_head_round(reference, pos, fallback_expected.back(), accepted[round]);
+                finish_full_head_round(reference, pos, fallback_expected.back(), case_accepted);
             }
         }
         common_set_env("LLAMA_MTP_QWEN4EXP_CHAIN", "1");
@@ -2128,12 +2129,12 @@ static void run_qwen4exp_full_head(bool cuda) {
                 const auto graph_before = fallback_stats;
                 const auto actual = draft_full_head_round(fallback, pos, fallback_sampling, case_depth);
                 require_full_head_round(actual, fallback_expected[round], cuda, -3 - unsupported, round);
-                // Widths up to four enter chain mode and defer the seven prompt rows.
+                // Widths up to LLAMA_MTP_QWEN4EXP_CHAIN_MAX enter chain mode and defer the seven prompt rows.
                 // Rejecting the sampler flushes those rows, then queues query zero before
                 // llama_synchronize(): the perf API classifies the combined eight rows as
                 // prompt work. The other three scalar queries count as n_eval. This one-row
                 // reclassification persists in the absolute prompt count on later rounds.
-                // Cap five is rejected by the constructor, so it never defers the prompt.
+                // Caps above LLAMA_MTP_QWEN4EXP_CHAIN_MAX are rejected by the constructor, so they never defer the prompt.
                 const bool deferred_prompt = unsupported != 3;
                 const int expected_scalar = case_depth - int(deferred_prompt && round == 0);
                 const int expected_prompt = fallback_expected[round].n_p_eval + int(deferred_prompt);
@@ -2159,7 +2160,8 @@ static void run_qwen4exp_full_head(bool cuda) {
                 printf("FULL_HEAD_FALLBACK %s unsupported=%d round=%d scalar_projections=%zu n_eval=%d n_p_eval=%d cumulative_work=%d\n",
                         cuda ? "GPU" : "CPU", unsupported, round, scalar_steps, actual.n_eval, actual.n_p_eval,
                         scalar_eval_work + actual.n_p_eval);
-                finish_full_head_round(fallback, pos, actual, accepted[round]);
+                const int case_accepted = unsupported == 3 ? std::max(accepted[round], case_depth - 3) : accepted[round];
+                finish_full_head_round(fallback, pos, actual, case_accepted);
             }
         }
     }

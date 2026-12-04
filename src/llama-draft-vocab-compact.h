@@ -18,6 +18,7 @@
 
 #include "ggml.h"
 #include "ggml-ai4-decode.h"
+#include "ggml-ai8h.h"
 
 #include <algorithm>
 #include <atomic>
@@ -41,6 +42,18 @@ inline bool llama_draft_vocab_aif_head(ggml_type t) {
     return t == GGML_TYPE_AIF25_U || t == GGML_TYPE_AIF25_U2 || t == GGML_TYPE_AIF175_U2 || t == GGML_TYPE_AIF25_U2_512;
 }
 
+// Shipped AmpInt+ v1 and upcoming v2 16-row slab formats (no row-major to_float).
+inline bool llama_is_ai_slab_type(ggml_type t) {
+    return ggml_ai4_rate(t) != 0 || ggml_ait_rate(t) != 0 || ggml_ai4v2_rate(t) != 0 ||
+           llama_draft_vocab_aif_head(t) ||
+           t == GGML_TYPE_AI65NL || t == GGML_TYPE_AI8H ||
+           t == GGML_TYPE_AIF25_V3 || t == GGML_TYPE_AIF25_V3_128;
+}
+
+inline size_t llama_ai_slab_nbytes(ggml_type t, int64_t K) {
+    return t == GGML_TYPE_AI8H ? ggml_ai8h_slab_nbytes(K) : ggml_ai4_slab_nbytes(t, K);
+}
+
 // [KAIFUSE R2] LLAMA_RM24H_AIHEAD: 1 = a fractional AI+ head takes the shortlist as one-row experts (the CUDA
 // row-group kernel, ggml_cuda_mul_mat_id_aif_rows); 2 = reference: score the full head, then gather (bit-identical
 // shortlist logits, for the equivalence test); 0 (default) = the head is not eligible, as before (head_layout), so the
@@ -60,8 +73,7 @@ inline bool llama_draft_vocab_full_head(const ggml_tensor * head) {
         return llama_draft_vocab_aihead_mode() == 2;
     }
     const char * env = std::getenv("LLAMA_DRAFT_VOCAB_FULL_HEAD");
-    return env && std::atoi(env) == 1 && head &&
-        (ggml_ai4_rate(head->type) != 0 || ggml_ait_rate(head->type) != 0 || head->type == GGML_TYPE_AI65NL);
+    return env && std::atoi(env) == 1 && head && llama_is_ai_slab_type(head->type);
 }
 
 inline ggml_tensor * llama_draft_vocab_gather_logits(
@@ -99,8 +111,8 @@ inline bool llama_draft_compact_build(
     if (bits != 0 && (src.svh == nullptr || src.had == nullptr || K % 16 != 0 || N % 128 != 0)) {
         return false;
     }
-    const bool is_ai = ggml_ai4_rate(src.type) != 0 || ggml_ait_rate(src.type) != 0 || src.type == GGML_TYPE_AI65NL; // AIT: same slab decoder
-    if (is_ai && (N % 16 != 0 || ggml_ai4_slab_nbytes(src.type, K) == 0)) {
+    const bool is_ai = llama_is_ai_slab_type(src.type); // 16-row slab formats (AmpInt+ v1/v2, AI8H, AI65NL, AIF25_V3)
+    if (is_ai && (N % 16 != 0 || llama_ai_slab_nbytes(src.type, K) == 0)) {
         return false;
     }
     const ggml_type_traits * tt = ggml_get_type_traits(src.type);
@@ -154,7 +166,10 @@ inline bool llama_draft_compact_build(
                 if (s0 == s1) {
                     continue;
                 }
-                if (!ggml_ai4_dequantize_slab(src.type, src.data, K, b, slab.data())) {
+                const bool deq_ok = src.type == GGML_TYPE_AI8H
+                    ? ggml_ai8h_dequantize_slab(src.data, K, b, slab.data())
+                    : ggml_ai4_dequantize_slab(src.type, src.data, K, b, slab.data());
+                if (!deq_ok) {
                     ok = false;
                     return;
                 }
