@@ -16285,6 +16285,185 @@ struct test_mul_mat_id_shared : public test_case {
     }
 };
 
+// [VGEMV] Routed-expert verify-window MUL_MAT_ID cases (GGML_CUDA_VGEMV_EXP=1): real Qwen4 shapes
+// (IQ4_XS gate/up [2048, 512], Q4_K down [512, 2048], 256 experts, top-8), T = 1..8, cross-token repeats,
+// partial row tiles, odd super-block counts, multi-K-tiles, and >MAX_M repeat overflow.
+static void init_vgemv_exp_ids(ggml_context * ctx, int n_mats, int n_used, int repeat_mode) {
+    // repeat_mode: 0 = realistic cross-token overlap (~half shared across tokens, ~half unique per token -> m = 1..T)
+    //              1 = heavy overflow (many routes pick expert 0, forcing m > MAX_M chunking)
+    std::default_random_engine rng(4242);
+    for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+        if (t->type != GGML_TYPE_I32 || ggml_is_view_op(t->op)) {
+            continue;
+        }
+        for (int64_t r = 0; r < ggml_nrows(t); ++r) {
+            std::vector<int32_t> data(t->ne[0]);
+            if (repeat_mode == 1) {
+                for (int64_t i = 0; i < t->ne[0]; ++i) {
+                    data[i] = (i % 3 == 0) ? 0 : (int32_t)((r * 3 + i) % n_mats);
+                }
+            } else {
+                const int hot_pool = std::min(n_mats, std::max(n_used, 12));
+                std::vector<int32_t> pool(n_mats);
+                for (int i = 0; i < n_mats; ++i) { pool[i] = i; }
+                // Pick first half from a small hot set (guaranteed repeats across tokens r = 0..T-1),
+                // and second half from the full range (guaranteed single-token m == 1 experts).
+                const int n_hot = std::min<int>((int) t->ne[0], n_used / 2);
+                std::shuffle(pool.begin(), pool.begin() + hot_pool, rng);
+                for (int i = 0; i < n_hot; ++i) {
+                    data[i] = pool[i];
+                }
+                if (n_mats > hot_pool) {
+                    std::shuffle(pool.begin() + hot_pool, pool.end(), rng);
+                    for (int64_t i = n_hot; i < t->ne[0]; ++i) {
+                        data[i] = pool[hot_pool + (int)((i - n_hot) % (n_mats - hot_pool))];
+                    }
+                } else {
+                    for (int64_t i = n_hot; i < t->ne[0]; ++i) {
+                        data[i] = pool[(int)(i % n_mats)];
+                    }
+                }
+            }
+            ggml_backend_tensor_set(t, data.data(), r * t->nb[1], t->ne[0] * sizeof(int32_t));
+        }
+    }
+}
+
+struct test_mul_mat_id_vgemv : public test_mul_mat_id {
+    const int repeat_mode;
+
+    test_mul_mat_id_vgemv(ggml_type type_a, int n_mats, int n_used, bool b,
+            int64_t m, int64_t n, int64_t k, int repeat_mode = 0, int64_t m_v = 0, bool ids_offset = false)
+        : test_mul_mat_id(type_a, GGML_TYPE_F32, n_mats, n_used, b, m, n, k, m_v, ids_offset, false),
+          repeat_mode(repeat_mode) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_ID_VGEMV";
+    }
+
+    std::string vars() override {
+        return test_mul_mat_id::vars() + ",vgemv_rep=" + std::to_string(repeat_mode);
+    }
+
+    const char * required_fusion() override {
+        const char * on  = getenv("GGML_CUDA_VGEMV_EXP");
+        const char * req = getenv("GGML_TEST_VGEMV_EXP_REQUIRE");
+        return ((on != nullptr && atoi(on) != 0) || (req != nullptr && atoi(req) != 0)) ? "vgemv_exp" : nullptr;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type != GGML_TYPE_I32) {
+                init_tensor_uniform(t);
+            }
+        }
+        init_vgemv_exp_ids(ctx, n_mats, n_used, repeat_mode);
+    }
+
+    void reinit_perf_iter(ggml_context * ctx) override {
+        init_vgemv_exp_ids(ctx, n_mats, n_used, repeat_mode);
+    }
+};
+
+struct test_mul_mat_id_glu_vgemv : public test_case {
+    const ggml_type type_a;
+    const int n_mats;
+    const int n_used;
+    const int64_t m;
+    const int64_t n;
+    const int64_t k;
+    const int repeat_mode;
+
+    test_mul_mat_id_glu_vgemv(ggml_type type_a, int n_mats, int n_used,
+            int64_t m, int64_t n, int64_t k, int repeat_mode = 0)
+        : type_a(type_a), n_mats(n_mats), n_used(n_used), m(m), n(n), k(k), repeat_mode(repeat_mode) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_ID_GLU_VGEMV";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR7(type_a, n_mats, n_used, m, n, k, repeat_mode);
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override { return 5e-4; }
+
+    uint64_t op_flops(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return 4 * m * k * n * n_used;
+    }
+
+    const char * required_fusion() override {
+        const char * on  = getenv("GGML_CUDA_VGEMV_EXP");
+        const char * req = getenv("GGML_TEST_VGEMV_EXP_REQUIRE");
+        return ((on != nullptr && atoi(on) != 0) || (req != nullptr && atoi(req) != 0)) ? "vgemv_exp" : nullptr;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * gate_w = ggml_new_tensor_3d(ctx, type_a, k, m, n_mats);
+        ggml_tensor * up_w   = ggml_new_tensor_3d(ctx, type_a, k, m, n_mats);
+        ggml_tensor * x      = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, 1, n);
+        ggml_tensor * ids    = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_mats, n);
+        if (n_used != n_mats) {
+            ids = ggml_view_2d(ctx, ids, n_used, n, ids->nb[1], 0);
+        }
+        ggml_tensor * gate_out = ggml_mul_mat_id(ctx, gate_w, x, ids);
+        ggml_tensor * up_out   = ggml_mul_mat_id(ctx, up_w,   x, ids);
+        return ggml_swiglu_split(ctx, gate_out, up_out);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type != GGML_TYPE_I32) {
+                init_tensor_uniform(t);
+            }
+        }
+        init_vgemv_exp_ids(ctx, n_mats, n_used, repeat_mode);
+    }
+
+    void reinit_perf_iter(ggml_context * ctx) override {
+        init_vgemv_exp_ids(ctx, n_mats, n_used, repeat_mode);
+    }
+};
+
+static void add_vgemv_exp_cases(std::vector<std::unique_ptr<test_case>> & cases, bool perf) {
+    // Real Qwen4-35B-A3B routed expert shapes: 256 experts, top-8, IQ4_XS gate/up [2048, 512], Q4_K down [512, 2048]
+    for (int64_t n = 1; n <= 8; ++n) {
+        cases.emplace_back(new test_mul_mat_id_glu_vgemv(GGML_TYPE_IQ4_XS, 256, 8,  512, n, 2048, 0));
+        cases.emplace_back(new test_mul_mat_id_vgemv    (GGML_TYPE_IQ4_XS, 256, 8, true,   512, n, 2048, 0));
+        cases.emplace_back(new test_mul_mat_id_vgemv    (GGML_TYPE_Q4_K,   256, 8, false, 2048, n,  512, 0));
+    }
+    if (perf) {
+        return;
+    }
+    // Partial row tiles, odd super-block counts, multi-K-tiles, repeat-overflow (>MAX_M), strided/offset views
+    for (int64_t n : {1, 4, 8}) {
+        cases.emplace_back(new test_mul_mat_id_vgemv    (GGML_TYPE_IQ4_XS, 32, 8, true,   523, n, 2048, 0));
+        cases.emplace_back(new test_mul_mat_id_glu_vgemv(GGML_TYPE_IQ4_XS, 32, 8,         523, n, 2048, 0));
+        cases.emplace_back(new test_mul_mat_id_vgemv    (GGML_TYPE_Q4_K,   32, 8, false, 2061, n,  512, 0));
+    }
+    for (int64_t n : {1, 4}) {
+        // Odd super-blocks (k = 256, 768) and multi-K-tile (k = 2560 > 2048 for IQ4_XS, k = 768 > 512 for Q4_K)
+        cases.emplace_back(new test_mul_mat_id_vgemv    (GGML_TYPE_IQ4_XS, 16, 4, true,   64, n,  256, 0));
+        cases.emplace_back(new test_mul_mat_id_vgemv    (GGML_TYPE_IQ4_XS, 16, 4, true,   64, n,  768, 0));
+        cases.emplace_back(new test_mul_mat_id_glu_vgemv(GGML_TYPE_IQ4_XS, 16, 4,         64, n,  768, 0));
+        cases.emplace_back(new test_mul_mat_id_glu_vgemv(GGML_TYPE_IQ4_XS, 16, 4,         64, n, 2560, 0));
+        cases.emplace_back(new test_mul_mat_id_vgemv    (GGML_TYPE_Q4_K,   16, 4, false,  96, n,  256, 0));
+        cases.emplace_back(new test_mul_mat_id_vgemv    (GGML_TYPE_Q4_K,   16, 4, false,  96, n,  768, 0));
+        cases.emplace_back(new test_mul_mat_id_glu_vgemv(GGML_TYPE_Q4_K,   16, 4,        128, n,  512, 0));
+    }
+    // Repeat overflow (m > MAX_M chunking) + strided weight view + offset ids view
+    cases.emplace_back(new test_mul_mat_id_vgemv    (GGML_TYPE_IQ4_XS, 8, 8, true,  128, 4, 2048, 1));
+    cases.emplace_back(new test_mul_mat_id_glu_vgemv(GGML_TYPE_IQ4_XS, 8, 8,        128, 4, 2048, 1));
+    cases.emplace_back(new test_mul_mat_id_vgemv    (GGML_TYPE_Q4_K,   8, 8, false, 128, 4,  512, 1));
+    cases.emplace_back(new test_mul_mat_id_vgemv    (GGML_TYPE_IQ4_XS, 16, 4, true,  64, 4,  512, 0, 80, true));
+    cases.emplace_back(new test_mul_mat_id_vgemv    (GGML_TYPE_Q4_K,   16, 4, false, 64, 4,  512, 0, 80, true));
+}
+
 // GGML_OP_OUT_PROD
 struct test_out_prod : public test_case {
     const ggml_type type_a;
@@ -35255,6 +35434,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     add_q8p_planar_cases(test_cases);
     add_iq4xs_wide_cases(test_cases);
     add_kqrows_cases(test_cases, false);
+    add_vgemv_exp_cases(test_cases, false);
     add_frows_cases(test_cases, false);
     add_parwrev_cases(test_cases, false);
     // [PARW] few-tile long-K MMQ (stream-k CTA cap): the 48-row GDN gates and small matrices at widths 9..32
@@ -43260,6 +43440,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     add_iq4xs_k4_cases(test_cases, true);
     add_mmf_split_k_cases(test_cases, true);
     add_kqrows_cases(test_cases, true);
+    add_vgemv_exp_cases(test_cases, true);
     add_frows_cases(test_cases, true);
     add_dspine_fuse_cases(test_cases, true);
     add_dspine_mmq_few_exact_cases(test_cases, true);

@@ -25423,6 +25423,10 @@ int64_t ggml_backend_cuda_fusion_count(ggml_backend_t backend, const char * name
     if (strcmp(name, "nk_q6k_head") == 0) {
         return ggml_cuda_nk_q6k_head_count();
     }
+    if (strcmp(name, "vgemv_exp") == 0) {
+        extern int64_t ggml_cuda_vgemv_exp_count();
+        return ggml_cuda_vgemv_exp_count();
+    }
     if (strcmp(name, "conv_ring") == 0) {
         return ctx->fusion_stats.conv_ring;
     }
