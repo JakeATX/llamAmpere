@@ -31,6 +31,7 @@ class llama_ple_prefetch;
 struct llama_ple_hinter;
 struct llama_moe_output;
 class llama_kv_cache;
+class llama_vram_ledger;
 
 class llama_io_read_i;
 class llama_io_write_i;
@@ -846,13 +847,21 @@ private:
     // pages it may reach (shrinking the grown MoE cache if VRAM is short) and unmap the pages past it (lent to the cache
     // at its next refill). make_room frees `bytes` of VRAM by shrinking the cache, never below its boot size.
     llama_kv_cache * elastic_kv = nullptr;
+    // fork (ELASTICMEM): per-device VRAM ledger and unified give-back chain (llama-vram-ledger.{h,cpp})
+    std::unique_ptr<llama_vram_ledger> vram_ledger;
+    std::vector<uint64_t>              vram_peer_entries; // entries this peer registered on compute_peer->vram_ledger
+    void     vram_ledger_init();
+    void     vram_ledger_attach_peer(llama_context * target);
+    void     vram_ledger_detach_peer();
     bool     elastic_kv_prepare(const llama_batch_ext & batch);
     bool     elastic_kv_make_room(size_t bytes);
     bool     elastic_kv_make_room_loan(size_t bytes); // the loan / PLOAN / KVTAIL / compute-row give-backs
-    bool     elastic_kv_evict(size_t want_free);      // ELASTICON: expert-cache pages below the boot size, down to none
+    bool     elastic_kv_evict(size_t want_free, ggml_backend_dev_t dev = nullptr);      // ELASTICON: expert-cache pages below the boot size, down to none
     bool     prompt_oom_cut(const char * where, uint32_t rows, int try_n, bool reset_results); // PROMPTOOM
     size_t   prompt_oom_extra = 0; // PROMPTOOM: extra refill margin once a cut was needed
-    bool     elastic_kv_shrink_compute(size_t bytes);
+    bool     elastic_kv_shrink_compute(size_t bytes, ggml_backend_dev_t dev = nullptr);
+    size_t   elastic_kv_give_back_kvtail(size_t bytes);
+    size_t   elastic_kv_give_back_cache_loan(size_t bytes, ggml_backend_dev_t dev);
     uint32_t elastic_boot_rows = 0; // compute reserve rows at boot (fitted with every KV page mapped)
     // fork (WIN0LOAN, llama-context-dloan.cpp): the MTP draft context's window loan. The draft window cache boots at
     // its floor (what the fit counted); dloan_tick() (run by the target before each of its decodes) grows its cells

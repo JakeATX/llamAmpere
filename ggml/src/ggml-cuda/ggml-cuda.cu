@@ -1024,6 +1024,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
 
     ggml_cuda_buffer buffer_pool[MAX_BUFFERS] = {};
     size_t pool_size = 0;
+    size_t pool_peak = 0; // fork (ELASTICMEM): high-water bytes (slow path only)
 
     explicit ggml_cuda_pool_leg(int device) :
         device(device) {
@@ -1113,6 +1114,9 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
         CUDA_CHECK(err);
         *actual_size = look_ahead_size;
         pool_size += look_ahead_size;
+        if (pool_size > pool_peak) {
+            pool_peak = pool_size;
+        }
 #ifdef DEBUG_CUDA_MALLOC
         GGML_LOG_INFO("%s[%d]: %d buffers, max_size = %u MB, pool_size = %u MB, requested %u MB\n", __func__, device, nnz,
                            (uint32_t)(max_size / 1024 / 1024), (uint32_t)(pool_size / 1024 / 1024), (uint32_t)(size / 1024 / 1024));
@@ -1146,6 +1150,7 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
     CUdeviceptr pool_addr = 0;
     size_t pool_used = 0;
     size_t pool_size = 0;
+    size_t pool_peak = 0; // fork (ELASTICMEM): high-water bytes (slow path only)
     size_t max_size = CUDA_POOL_VMM_MAX_SIZE;
     size_t granularity;
 #if defined(GGML_USE_HIP)
@@ -1303,6 +1308,9 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
 
             // add to the pool
             pool_size += reserve_size;
+            if (pool_size > pool_peak) {
+                pool_peak = pool_size;
+            }
 
             //printf("cuda pool[%d]: size increased to %llu MB (reserved %llu MB)\n",
             //       device, (unsigned long long) (pool_size/1024/1024),
@@ -1342,6 +1350,7 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
 struct ggml_cuda_pool_debug : public ggml_cuda_pool {
     int device;
     size_t pool_size = 0;       // leak check (error if not zero at destruction)
+    size_t pool_peak = 0;       // fork (ELASTICMEM): high-water bytes
 
     explicit ggml_cuda_pool_debug(int device) :
         device(device) {
@@ -1356,6 +1365,9 @@ struct ggml_cuda_pool_debug : public ggml_cuda_pool {
         CUDA_CHECK(ggml_cuda_device_malloc(&ptr, size, device));
         *actual_size = size;
         pool_size += size;
+        if (pool_size > pool_peak) {
+            pool_peak = pool_size;
+        }
         return ptr;
     }
 
@@ -1419,6 +1431,66 @@ struct ggml_cuda_pool_borrowed : public ggml_cuda_pool {
 static std::mutex ggml_cuda_lock;
 static std::condition_variable ggml_cuda_lock_cv;
 static std::atomic<int> ggml_cuda_lock_counter;
+
+// fork (ELASTICMEM): per-context CUDA graph exec memory estimate (measured once per graph key on first instantiate).
+#ifdef USE_CUDA_GRAPH
+struct ggml_cuda_graph_mem_stats {
+    size_t cur  = 0;
+    size_t peak = 0;
+    std::unordered_map<uint64_t, size_t> keys;
+};
+static std::mutex g_cuda_graph_mem_mtx;
+static std::unordered_map<const ggml_backend_cuda_context *, ggml_cuda_graph_mem_stats> g_cuda_graph_mem;
+
+static bool ggml_cuda_graph_mem_should_measure(const ggml_backend_cuda_context * cuda_ctx, uint64_t graph_key) {
+    if (cuda_ctx == nullptr) { return false; }
+    std::lock_guard<std::mutex> lock(g_cuda_graph_mem_mtx);
+    auto it = g_cuda_graph_mem.find(cuda_ctx);
+    return it == g_cuda_graph_mem.end() || (it->second.keys.size() < 256 && it->second.keys.find(graph_key) == it->second.keys.end());
+}
+
+static void ggml_cuda_graph_mem_record(const ggml_backend_cuda_context * cuda_ctx, uint64_t graph_key, size_t delta) {
+    if (cuda_ctx == nullptr) { return; }
+    std::lock_guard<std::mutex> lock(g_cuda_graph_mem_mtx);
+    auto & st = g_cuda_graph_mem[cuda_ctx];
+    st.keys[graph_key] = delta;
+    size_t live = 0;
+    std::vector<const void *> seen_shared;
+    for (const auto & kv : cuda_ctx->cuda_graphs) {
+        const ggml_cuda_graph * g = kv.second.get();
+        if (!g || g->instance == nullptr) { continue; }
+        auto kit = st.keys.find(kv.first);
+        if (kit == st.keys.end()) { continue; }
+        if (g->share) {
+            const void * sp = g->share.get();
+            if (std::find(seen_shared.begin(), seen_shared.end(), sp) != seen_shared.end()) { continue; }
+            seen_shared.push_back(sp);
+        }
+        live += kit->second;
+    }
+    st.cur  = live;
+    st.peak = std::max(st.peak, st.cur);
+}
+#endif // USE_CUDA_GRAPH
+
+static void ggml_cuda_graph_mem_clear(const ggml_backend_cuda_context * cuda_ctx, bool erase) {
+#ifdef USE_CUDA_GRAPH
+    if (cuda_ctx == nullptr) { return; }
+    std::lock_guard<std::mutex> lock(g_cuda_graph_mem_mtx);
+    if (erase) {
+        g_cuda_graph_mem.erase(cuda_ctx);
+    } else {
+        auto it = g_cuda_graph_mem.find(cuda_ctx);
+        if (it != g_cuda_graph_mem.end()) {
+            it->second.cur = 0;
+            it->second.keys.clear();
+        }
+    }
+#else
+    GGML_UNUSED(cuda_ctx);
+    GGML_UNUSED(erase);
+#endif
+}
 
 void ggml_backend_cuda_context::release_scratch(bool preserve_blas) {
     if (scratch_borrowed) {
@@ -1525,6 +1597,7 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     ggml_cuda_moe_distinct_stats_flush();
     ggml_cuda_ai5_sk_free_ctx(this);
     ggml_cuda_ai65_sk_free_ctx(this);
+    ggml_cuda_graph_mem_clear(this, true);
 
     // [OPT9] which AI+ drop-in fusions ran (graph builds/captures, not replays); only with one of the switches on
     if (ggml_cuda_ai_fuse_act_enabled() || ggml_cuda_ai_fuse_glu_enabled() || ggml_cuda_ai_mmv_group_spec_enabled()) {
@@ -6320,6 +6393,7 @@ static void ggml_backend_cuda_graph_reset_locked(ggml_backend_cuda_context * cud
     cuda_ctx->graph_share.clear();  // [GRAPHSHARE] the shared executables went with their last graph
     cuda_ctx->last_graph_eviction_sweep = 0;
 #endif
+    ggml_cuda_graph_mem_clear(cuda_ctx, false);
     cuda_ctx->stream_context().reset();
 }
 
@@ -6430,6 +6504,47 @@ size_t ggml_backend_cuda_pool_trim(ggml_backend_t backend) {
     GGML_LOG_INFO("%s: CUDA temporary pool return bytes: released=%zu free_before=%zu free_after=%zu active_pools=%zu shared_pools=%zu\n",
             __func__, released, free_before, free_after, active_pools, shared_pools);
     return released;
+}
+
+// fork (ELASTICMEM): report device pool current/peak bytes and CUDA graph exec memory estimate (host-side reads only).
+static bool ggml_backend_cuda_mem_usage(
+        ggml_backend_t backend, size_t * pool_cur, size_t * pool_peak, size_t * graph_cur, size_t * graph_peak) {
+    if (backend == nullptr || !ggml_backend_is_cuda(backend)) {
+        return false;
+    }
+    auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
+    size_t p_cur = 0, p_peak = 0, g_cur = 0, g_peak = 0;
+    const int dev = cuda_ctx->device;
+    for (int stream = 0; stream < GGML_CUDA_MAX_STREAMS; ++stream) {
+        ggml_cuda_pool * pool = cuda_ctx->pools[dev][stream].get();
+        if (!pool) { continue; }
+        if (auto * ref = dynamic_cast<ggml_cuda_pool_shared_ref *>(pool)) { pool = ref->pool.get(); }
+        if (auto * leg = dynamic_cast<ggml_cuda_pool_leg *>(pool)) {
+            p_cur += leg->pool_size; p_peak += leg->pool_peak;
+        }
+#if defined(GGML_USE_VMM)
+        else if (auto * vmm = dynamic_cast<ggml_cuda_pool_vmm *>(pool)) {
+            p_cur += vmm->pool_size; p_peak += vmm->pool_peak;
+        }
+#endif
+        else if (auto * dbg = dynamic_cast<ggml_cuda_pool_debug *>(pool)) {
+            p_cur += dbg->pool_size; p_peak += dbg->pool_peak;
+        }
+    }
+#ifdef USE_CUDA_GRAPH
+    {
+        std::lock_guard<std::mutex> lock(g_cuda_graph_mem_mtx);
+        auto it = g_cuda_graph_mem.find(cuda_ctx);
+        if (it != g_cuda_graph_mem.end()) {
+            g_cur = it->second.cur; g_peak = it->second.peak;
+        }
+    }
+#endif
+    if (pool_cur)   { *pool_cur   = p_cur;  }
+    if (pool_peak)  { *pool_peak  = p_peak; }
+    if (graph_cur)  { *graph_cur  = g_cur;  }
+    if (graph_peak) { *graph_peak = g_peak; }
+    return true;
 }
 
 static bool ggml_backend_cuda_reset_scratch(ggml_backend_t backend) {
@@ -7502,17 +7617,35 @@ static void ggml_cuda_graph_instantiate_impl(ggml_cuda_graph * graph) {
 
 // [HOSTGAP08] GGML_CUDA_GRAPH_LOG=1 also logs the device memory each instantiate takes (cudaMemGetInfo before/after,
 // so other allocations at the same moment would show too): the small-card fit needs the graph cost per card class.
-static void ggml_cuda_graph_instantiate(ggml_cuda_graph * graph) {
-    if (!ggml_cuda_graph_log_on()) {
+// fork (ELASTICMEM): when cuda_ctx is passed (first instantiate of a graph key), measure the delta once per key.
+static void ggml_cuda_graph_instantiate(
+        ggml_cuda_graph * graph,
+        const ggml_backend_cuda_context * cuda_ctx = nullptr,
+        uint64_t graph_key = 0) {
+    const bool log_on  = ggml_cuda_graph_log_on();
+    const bool measure = cuda_ctx != nullptr && ggml_cuda_graph_mem_should_measure(cuda_ctx, graph_key);
+    if (!log_on && !measure) {
         ggml_cuda_graph_instantiate_impl(graph);
+        return;
+    }
+    size_t free0 = 0, free1 = 0, total = 0;
+    const bool got0 = cudaMemGetInfo(&free0, &total) == cudaSuccess;
+    if (!got0) {
+        (void) cudaGetLastError();
+    }
+    ggml_cuda_graph_instantiate_impl(graph);
+    const bool got1 = got0 && cudaMemGetInfo(&free1, &total) == cudaSuccess;
+    if (got0 && !got1) {
+        (void) cudaGetLastError();
+    }
+    if (measure) {
+        ggml_cuda_graph_mem_record(cuda_ctx, graph_key, got1 && free0 > free1 ? free0 - free1 : 0);
+    }
+    if (!log_on) {
         return;
     }
     static std::atomic<int64_t> n_inst{0};
     static std::atomic<int64_t> total_kib{0};
-    size_t free0 = 0, free1 = 0, total = 0;
-    CUDA_CHECK(cudaMemGetInfo(&free0, &total));
-    ggml_cuda_graph_instantiate_impl(graph);
-    CUDA_CHECK(cudaMemGetInfo(&free1, &total));
     size_t free1_log = free1;
     int phys_dev = 0;
     if (cudaGetDevice(&phys_dev) == cudaSuccess) {
@@ -7522,7 +7655,7 @@ static void ggml_cuda_graph_instantiate(ggml_cuda_graph * graph) {
     }
     size_t n_nodes = 0;
     CUDA_CHECK(cudaGraphGetNodes(graph->graph, nullptr, &n_nodes));
-    const int64_t kib = ((int64_t) free0 - (int64_t) free1) / 1024;
+    const int64_t kib = got1 ? ((int64_t) free0 - (int64_t) free1) / 1024 : 0;
     const int64_t n   = ++n_inst;
     const int64_t sum = total_kib += kib;
     GGML_LOG_INFO("cuda_graph: instantiate %lld: %zu nodes, device memory %+lld KiB (sum over instantiates %lld KiB), free %zu MiB\n",
@@ -7858,7 +7991,7 @@ static void ggml_cuda_graph_share_bind(ggml_backend_cuda_context * cuda_ctx, ggm
     ggml_cuda_graph_share_detach(graph);
     const uint64_t cls = ggml_cuda_graph_topology_class(graph->graph);
     if (cls == 0) {
-        ggml_cuda_graph_instantiate(graph);
+        ggml_cuda_graph_instantiate(graph, cuda_ctx, graph_key);
         return;
     }
     std::weak_ptr<ggml_cuda_graph_shared_exec> & slot = cuda_ctx->graph_share[cls];
@@ -7880,7 +8013,7 @@ static void ggml_cuda_graph_share_bind(ggml_backend_cuda_context * cuda_ctx, ggm
     for (auto it = cuda_ctx->graph_share.begin(); it != cuda_ctx->graph_share.end();) {
         it = (it->first != cls && it->second.expired()) ? cuda_ctx->graph_share.erase(it) : std::next(it);
     }
-    ggml_cuda_graph_instantiate(graph);
+    ggml_cuda_graph_instantiate(graph, cuda_ctx, graph_key);
     auto sx = std::make_shared<ggml_cuda_graph_shared_exec>();
     sx->exec      = graph->instance;
     sx->loaded_id = graph->share_id;
@@ -7908,7 +8041,7 @@ static void ggml_cuda_graph_chunk_launch(ggml_backend_cuda_context * cuda_ctx, g
         }
         graph->graph = cuda_graph;
         if (graph->instance == nullptr) {
-            ggml_cuda_graph_instantiate(graph);
+            ggml_cuda_graph_instantiate(graph, cuda_ctx, graph_key);
         } else {
             ggml_cuda_graph_update_executable(cuda_ctx, graph_key);
         }
@@ -21164,7 +21297,7 @@ static bool ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 }
             } else {
                 if (graph->instance == nullptr) { // Create executable graph from captured graph.
-                    ggml_cuda_graph_instantiate(graph);
+                    ggml_cuda_graph_instantiate(graph, cuda_ctx, graph_key);
                 }
                 if (cuda_graph_update_required) { // Update graph executable
                     ggml_cuda_graph_update_executable(cuda_ctx, graph_key);
@@ -24291,6 +24424,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_pool_trim") == 0) {
         return (void *) ggml_backend_cuda_pool_trim;
+    }
+    if (strcmp(name, "ggml_backend_cuda_mem_usage") == 0) {
+        return (void *) ggml_backend_cuda_mem_usage;
     }
     if (strcmp(name, "ggml_backend_cuda_set_mmq_id_tiled") == 0) {
         return (void *) ggml_backend_cuda_set_mmq_id_tiled;

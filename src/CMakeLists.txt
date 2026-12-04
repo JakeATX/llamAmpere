@@ -32,6 +32,7 @@ set(LLAMA_CORE_SOURCES
     llama-io.cpp
     llama-kv-cache.cpp
     llama-kv-elastic.cpp
+    llama-vram-ledger.cpp
     llama-kv-swa-grow.cpp
     llama-kv-dwin.cpp
     llama-context-dloan.cpp

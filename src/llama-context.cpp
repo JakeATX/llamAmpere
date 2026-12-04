@@ -43,6 +43,7 @@
 #include "llama-ub-step.h"
 #include "llama-smallfit.h"
 #include "llama-spec-leaf.h"
+#include "llama-vram-ledger.h"
 #include "llama-ink-headloan.h"
 #include "llama-ink-host.h"
 #include "llama-moe-copy-dense.h"
@@ -2543,6 +2544,11 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
 
         sched_reserve();
 
+        // fork (ELASTICMEM): build per-device VRAM ledger once boot reserves are sized
+        if (!model.no_alloc() && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT) {
+            vram_ledger_init();
+        }
+
         if (!cparams.flash_attn) {
             if (ggml_is_quantized(params.type_v)) {
                 throw std::runtime_error("quantized V cache was requested, but this requires Flash Attention");
@@ -2565,6 +2571,9 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
     // Publish the backlink only after all throwing initialization has completed.
     if (compute_peer) {
         compute_peer->compute_peer = this;
+        if (!model.no_alloc() && !hparams.vocab_only) {
+            vram_ledger_attach_peer(compute_peer);
+        }
     }
     if (ink_headloan) {
         model.output_loaned = true; // one owner per model: a second context keeps the head where it is
@@ -2721,6 +2730,7 @@ llama_context::~llama_context() {
         clients.erase(std::remove(clients.begin(), clients.end(), this), clients.end());
     }
     if (compute_peer != nullptr) {
+        vram_ledger_detach_peer();
         compute_peer->synchronize();
         if (compute_peer->sched) { ggml_backend_sched_set_donor(compute_peer->sched.get(), nullptr); }
         if (compute_peer->compute_peer == this) {
@@ -2728,6 +2738,7 @@ llama_context::~llama_context() {
         }
         compute_peer = nullptr;
     }
+    vram_ledger.reset();
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
     tree_commit_sched.reset();
@@ -16308,6 +16319,9 @@ bool llama_get_causal_attn(const llama_context * ctx) {
 void llama_context::moe_cache_request_end() {
     if (moe_cache) {
         moe_cache->request_end();
+    }
+    if (vram_ledger) {
+        vram_ledger->log_summary("request_end");
     }
 }
 

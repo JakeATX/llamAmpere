@@ -596,6 +596,10 @@ public:
     // bytes the record pools take with g groups mapped (before page rounding)
     size_t elastic_bytes(uint32_t g) const;
     size_t elastic_mapped() const;
+    // fork (ELASTICMEM): elastic buffer device, virtual reservation size, and live-position record bytes
+    ggml_backend_dev_t elastic_device() const;
+    size_t elastic_reserved() const;
+    size_t elastic_live_bytes() const;
     // map exactly the groups for positions [0, n_pos) (shrink only if `shrink`); false: no VRAM for it, nothing changed
     bool   elastic_fit(uint32_t n_pos, bool shrink);
     // set by the context: make `bytes` of VRAM free (by shrinking the MoE cache); called when a fit inside the cache
