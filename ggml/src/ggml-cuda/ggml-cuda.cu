@@ -19615,6 +19615,57 @@ static bool ggml_cuda_q4p_side_enabled() {
     return on;
 }
 
+// [Q4P_ROUND] GGML_CUDA_Q4P_ROUND=1 (default OFF): single-graph zero-sync MTP round.
+// Admits small (<= 16 rows) GGML_OP_GET_ROWS directly on CUDA when src[0] is a plain host
+// weight already page-locked and GPU-mapped via ggml_cuda_host_pin (e.g. token_embd.weight),
+// avoiding CPU splits inside the chained MTP draft graph with zero extra VRAM.
+static bool ggml_cuda_q4p_round_enabled() {
+    const char * e = getenv("GGML_CUDA_Q4P_ROUND");
+    return e != nullptr && atoi(e) != 0;
+}
+
+static bool ggml_cuda_pinned_host_get_rows_ok(ggml_backend_t backend, const ggml_tensor * op) {
+    if (!ggml_cuda_q4p_round_enabled() || !op || op->op != GGML_OP_GET_ROWS) {
+        return false;
+    }
+    if (backend != nullptr && !ggml_backend_is_cuda(backend)) {
+        return false;
+    }
+    const ggml_tensor * src0 = op->src[0];
+    const ggml_tensor * src1 = op->src[1];
+    if (!src0 || !src0->buffer || !src0->data || src0->view_src != nullptr || !src1) {
+        return false;
+    }
+    if (!ggml_backend_buffer_is_host(src0->buffer) || ggml_backend_buft_is_cuda_host(src0->buffer->buft)) {
+        return false;
+    }
+    if (src1->type != GGML_TYPE_I32 || op->ne[3] != 1 || src1->ne[3] != 1) {
+        return false;
+    }
+    const int64_t nrows = ggml_nrows(op);
+    if (nrows < 1 || nrows > 16) {
+        return false;
+    }
+    if (op->type != GGML_TYPE_F32 && op->type != GGML_TYPE_F16 &&
+        op->type != GGML_TYPE_BF16 && op->type != GGML_TYPE_I32) {
+        return false;
+    }
+    if (backend != nullptr && !ggml_backend_supports_op(backend, op)) {
+        return false;
+    }
+    if (!ggml_cuda_host_pin_contains(src0->data, ggml_nbytes(src0))) {
+        return false;
+    }
+    if (backend != nullptr) {
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true, std::memory_order_relaxed)) {
+            GGML_LOG_INFO("[Q4P_ROUND] pinned-host GET_ROWS on CUDA engaged (%s, type=%s, rows=%lld)\n",
+                    src0->name, ggml_type_name(src0->type), (long long) nrows);
+        }
+    }
+    return true;
+}
+
 static bool ggml_cuda_shexp_side_enabled() {
     static const bool on = [] { const char * e = getenv("GGML_CUDA_SHEXP_SIDE"); return e == nullptr || atoi(e) != 0; }();
     return on;
@@ -21384,7 +21435,8 @@ static bool ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                                 node->src[j]->buffer->buft->device == expected_dev) ||
                                ((integrated || ggml_cuda_host_weights_enabled()) &&
                                 ggml_backend_buft_is_cuda_host(node->src[j]->buffer->buft)) ||
-                               (moe_device_src && ggml_backend_buft_is_host(node->src[j]->buffer->buft)));
+                               (moe_device_src && ggml_backend_buft_is_host(node->src[j]->buffer->buft)) ||
+                               (j == 0 && ggml_cuda_pinned_host_get_rows_ok(nullptr, node)));
                     }
                 }
 #else
@@ -24599,6 +24651,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_host_pin") == 0) {
         return (void *)ggml_cuda_host_pin;
+    }
+    if (strcmp(name, "ggml_backend_cuda_pinned_host_get_rows_ok") == 0) {
+        return (void *)ggml_cuda_pinned_host_get_rows_ok;
     }
     // fork (INKMISS, LLAMA_INK_HOST_PIN): page-lock read-only file pages in place (unpin with ggml_backend_cuda_host_unpin)
     if (strcmp(name, "ggml_backend_cuda_host_pin_ro") == 0) {

@@ -1664,7 +1664,10 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
 
     if (cparams.mtp_chain) {
         const char * enabled = std::getenv("LLAMA_MTP_QWEN4EXP_CHAIN");
-        GGML_ASSERT(enabled && std::strcmp(enabled, "1") == 0);
+        const char * q4p_round = std::getenv("GGML_CUDA_Q4P_ROUND");
+        const bool chain_ok = (enabled && std::strcmp(enabled, "1") == 0) ||
+            (q4p_round && std::atoi(q4p_round) != 0 && !(enabled && std::strcmp(enabled, "0") == 0));
+        GGML_ASSERT(chain_ok);
         GGML_ASSERT(ubatch.n_seqs_unq == 1 && mctx_hyb->get_n_stream() == 1 && !cparams.training && !cparams.embeddings);
         GGML_ASSERT(!cparams.embeddings_nextn || cparams.embeddings_nextn_masked);
         int64_t n_catchup = 0;
@@ -3444,7 +3447,11 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
         // kernel: the gather reads the same bytes either way.
         static const size_t min_rows = [] {
             const char * v = getenv("LLAMA_PLE_PREFETCH_MIN_ROWS");
-            return v ? (size_t) std::max(0, atoi(v)) : (size_t) 0;
+            if (v != nullptr) {
+                return (size_t) std::max(0, atoi(v));
+            }
+            const char * q4p_round = getenv("GGML_CUDA_Q4P_ROUND");
+            return (q4p_round != nullptr && atoi(q4p_round) != 0) ? (size_t) 256 : (size_t) 0;
         }();
         const bool prefetch = model.can_prefetch.count(ple) && idx.size() >= min_rows;
         // [PLEPF] the context already reads this call's pages ahead: wait for this ubatch's instead

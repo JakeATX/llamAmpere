@@ -3713,7 +3713,9 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
         auto * donor = tn.tensor == LLM_TENSOR_OUTPUT ? params.tensor_borrow_from->output : params.tensor_borrow_from->tok_embd;
         if (donor && ml.try_borrow_tensor(tn, ne, donor)) {
             // fork: Keep shared CPU weights resident without locking the PLE table.
-            if (const char * pin = std::getenv("LLAMA_MTP_PIN_BORROWED_HOST"); pin && std::atoi(pin) != 0) {
+            const char * pin = std::getenv("LLAMA_MTP_PIN_BORROWED_HOST");
+            const char * q4p_round = std::getenv("GGML_CUDA_Q4P_ROUND");
+            if ((pin && std::atoi(pin) != 0) || (q4p_round && std::atoi(q4p_round) != 0 && (!pin || std::atoi(pin) != 0))) {
                 params.tensor_borrow_from->pin_borrowed_host_tensor(donor);
             }
             if (tn.tensor == LLM_TENSOR_OUTPUT) {
