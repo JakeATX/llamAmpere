@@ -2818,10 +2818,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
                 std::strncmp(ggml_backend_dev_name(layer_dev), "CUDA", 4) == 0;
         const ggml_tensor * k_cache = inp->mctx->get_k(ctx0, il);
         const ggml_tensor * v_cache = inp->mctx->get_v(ctx0, il);
+        const int64_t hkv_k = k_cache ? k_cache->ne[1] : 0;
         use_rows_packed = layer_cuda && k_cache != nullptr && v_cache != nullptr &&
                 k_cache->ne[3] == 1 && v_cache->ne[3] == 1 &&
-                k_cache->ne[2] > 0 && k_cache->ne[2] <= 65535 &&
-                k_cache->ne[2] == v_cache->ne[2] && n_head % k_cache->ne[2] == 0;
+                v_cache->nb[1] <= v_cache->nb[2] &&
+                hkv_k > 0 && hkv_k <= 65535 &&
+                hkv_k == v_cache->ne[1] && n_head % hkv_k == 0 &&
+                k_cache->ne[2] == v_cache->ne[2];
         // QWEN4DAY0 review 20261204T045238Z item 2: the SJ-KVaRN rows route can read never-written scratch rows when a
         // stream-K block starts past KV_max, and the fixup no longer drops a NaN partial. Until that has a test, SJ caches
         // keep the cand36 QSA path; LLAMA_QSA_ROWS_PACKED_SJ=1 opts in.
@@ -2844,22 +2847,18 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
                     const int64_t total_q  = (int64_t) sg * n_slices;
                     return sg > 16 || (sg > 1 && n_slices > 1 && total_q > 16) || n_slices > 32;
                 };
-                while (sel_group > 1 && is_prefill_shape(sel_group)) {
-                    const int64_t n_res_try = GGML_PAD(std::min<int64_t>(n_kv, (int64_t) sel_group * inp_kpool->n_sel), 256);
-                    const size_t kv_slice   = 2 * GGML_PAD((size_t) n_res_try * (size_t) k_cache->ne[2] * 256 * sizeof(uint16_t), 128);
-                    const size_t meta_slice = GGML_PAD((size_t) sel_group * sizeof(int32_t), 128);
-                    if (kv_slice + meta_slice <= (size_t(40) << 20)) {
-                        break;
-                    }
+                const auto sj_slice_bytes = [&](int32_t sg) -> size_t {
+                    const int64_t n_res_try = GGML_PAD(std::min<int64_t>(n_kv, (int64_t) sg * inp_kpool->n_sel), 256);
+                    const size_t kv_slice   = 2 * GGML_PAD((size_t) n_res_try * (size_t) hkv_k * 256 * sizeof(uint16_t), 128);
+                    const size_t mask_slice = GGML_PAD((size_t) sg * (size_t) (n_res_try / 32) * sizeof(uint32_t), 128);
+                    const size_t meta_slice = GGML_PAD((size_t) sg * sizeof(int32_t), 128);
+                    return kv_slice + mask_slice + meta_slice;
+                };
+                while (sel_group > 1 && is_prefill_shape(sel_group) && sj_slice_bytes(sel_group) > (size_t(40) << 20)) {
                     sel_group /= 2;
                 }
-                if (is_prefill_shape(sel_group)) {
-                    const int64_t n_res_try = GGML_PAD(std::min<int64_t>(n_kv, (int64_t) sel_group * inp_kpool->n_sel), 256);
-                    const size_t kv_slice   = 2 * GGML_PAD((size_t) n_res_try * (size_t) k_cache->ne[2] * 256 * sizeof(uint16_t), 128);
-                    const size_t meta_slice = GGML_PAD((size_t) sel_group * sizeof(int32_t), 128);
-                    if (kv_slice + meta_slice > (size_t(40) << 20)) {
-                        use_rows_packed = false;
-                    }
+                if (is_prefill_shape(sel_group) && sj_slice_bytes(sel_group) > (size_t(40) << 20)) {
+                    use_rows_packed = false;
                 }
             }
         } else if (use_rows_packed) {
@@ -2881,6 +2880,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
                     ((kt == GGML_TYPE_TQ6_0 && (vt == GGML_TYPE_TQ5_0 || vt == GGML_TYPE_TURBO4_0)) ||
                      (kt == GGML_TYPE_TQ5_0 && vt == GGML_TYPE_TURBO4_0)));
             use_rows_packed = pair_ok;
+        }
+        if (use_rows_packed && !model.no_alloc()) {
+            static std::atomic<bool> logged_rows_packed{false};
+            if (!logged_rows_packed.exchange(true, std::memory_order_relaxed)) {
+                LLAMA_LOG_INFO("[QSA-ROWS] LLAMA_QSA_ROWS_PACKED active (layer=%d, sj=%d, sel_group=%d, hkv=%lld, type=%s/%s)\n",
+                        il, inp->self_sj_kvarn_desc != nullptr ? 1 : 0, sel_group, (long long) hkv_k,
+                        ggml_type_name(k_cache->type), ggml_type_name(v_cache->type));
+            }
         }
     }
 
