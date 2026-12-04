@@ -6813,6 +6813,11 @@ common_speculative_init_result::common_speculative_init_result(
                 LOG_INF("%s: MTP draft attention window = %d, sink = %d\n",
                         __func__, cparams.draft_attn_window, cparams.draft_attn_sink);
             }
+        } else if (params.speculative.draft.file_mtp_window > 0) {
+            // fork (DRAFTCAP): an MTP head shipped as a draft file gets the default 262144 cap when the slot ctx is above it
+            common_speculative_mtp_file_cparams(params, cparams);
+            LOG_INF("%s: MTP draft file attention window = %d (default cap), sink = %d\n",
+                    __func__, cparams.draft_attn_window, cparams.draft_attn_sink);
         }
     }
     if (spec_mtp) {

@@ -537,7 +537,7 @@ static void test(void) {
             assert(!(multi.speculative.user_set & COMMON_PARAMS_SPECULATIVE_USER_DRAFT_VOCAB_MAP));
         }
         {
-            // DRAFTCAP (Jake 12-04): default --spec-draft-window = min(slot ctx, 262144) for every preset and slot count;
+            // DRAFTCAP (Jake 12-04): default --spec-draft-window = min(slot ctx, 262144) with no preset or a 24 GB preset;
             // a window equal to the slot ctx is kept as 0 (full). LLAMA_DRAFT_WINDOW_CAP=N sets the cap, =off/0/false/no
             // (or LLAMA_PRESET_MU_WIN0=off) keeps the pre-cap windows. The ladder = the fit's step-down, old window last.
             const std::string cap_saved  = common_get_env("LLAMA_DRAFT_WINDOW_CAP");
@@ -566,6 +566,8 @@ static void test(void) {
                 assert(p8.speculative.draft.attn_window == 20480 && p8.draft_window_ladder.empty());
                 const common_params p12 = window({"--preset", "12dense"});
                 assert(p12.speculative.draft.attn_window == 2048 && p12.draft_window_ladder.empty());
+                const common_params p16 = window({"--preset", "16dense"});
+                assert(p16.speculative.draft.attn_window == 2048 && p16.draft_window_ladder.empty());
             }
             // a slot ctx above the cap gives a 262144 window (still larger than the old 4096: ladder kept); one slot on a
             // SJ-KVaRN trunk keeps full attention (the SJ-KVaRN draft cache takes no window)
@@ -603,6 +605,31 @@ static void test(void) {
                 const common_params mtp = window({"-m", "model_file.gguf", "-c", "400000", "-np", "2", "--kv-unified",
                                                   "--spec-type", "draft-mtp"});
                 assert(mtp.speculative.draft.attn_window == 262144 && mtp.draft_window_ladder.empty());
+            }
+            // DSpark and an MTP draft file: capped only above 262144 slot ctx (full otherwise), no ladder
+            {
+                const common_params ds = window({"-m", "model_file.gguf", "-md", "draft_file.gguf", "--spec-type", "draft-dspark",
+                                                 "-c", "400000"});
+                assert(ds.speculative.draft.dspark_window == 262144 && ds.draft_window_ladder.empty());
+                const common_params ds_small = window({"-m", "model_file.gguf", "-md", "draft_file.gguf", "--spec-type", "draft-dspark",
+                                                       "-c", "200000"});
+                assert(ds_small.speculative.draft.dspark_window == 0);
+                const common_params ds_expl = window({"-m", "model_file.gguf", "-md", "draft_file.gguf", "--spec-type", "draft-dspark",
+                                                      "-c", "400000", "--spec-dspark-window", "8192"});
+                assert(ds_expl.speculative.draft.dspark_window == 8192);
+                const common_params mf = window({"-m", "model_file.gguf", "-md", "draft_file.gguf", "--spec-type", "draft-mtp",
+                                                 "-c", "400000"});
+                assert(mf.speculative.draft.file_mtp_window == 262144 && mf.speculative.draft.attn_window == 0);
+                llama_context_params cp = llama_context_default_params();
+                common_speculative_mtp_file_cparams(mf, cp);
+                assert(cp.draft_attn_window == 262144 && cp.draft_attn_sink == 128);
+                const common_params mf_small = window({"-m", "model_file.gguf", "-md", "draft_file.gguf", "--spec-type", "draft-mtp",
+                                                       "-c", "200000"});
+                assert(mf_small.speculative.draft.file_mtp_window == 0);
+                common_set_env("LLAMA_DRAFT_WINDOW_CAP", "off");
+                assert(window({"-m", "model_file.gguf", "-md", "draft_file.gguf", "--spec-type", "draft-dspark", "-c", "400000"})
+                           .speculative.draft.dspark_window == 0);
+                common_set_env("LLAMA_DRAFT_WINDOW_CAP", "");
             }
             // an explicit window wins (no ladder)
             const common_params expl = window({"-np", "4", "--preset", "24dense", "--spec-draft-window", "4096"});

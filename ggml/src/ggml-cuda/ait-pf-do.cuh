@@ -4,9 +4,9 @@
 
 #include <cstdint>
 
-// Opt-in decode-once int8 IMMA prefill path for AIT tile types (code 0, rates k = 2, 3, 4)
+// Decode-once int8 IMMA prefill path for AIT tile types (code 0, rates k = 2, 3, 4)
 // at prompt width (T >= GGML_CUDA_AIT_PF_DO_MIN_T, default 512) on Ampere+ NVIDIA GPUs.
-// Default ON (MERGESWEEP8); GGML_CUDA_AIT_PF_DO=0 turns it off.
+// Default ON (MERGESWEEP8); GGML_CUDA_AIT_PF_DO=0 / off / false / no turns it off.
 bool ggml_cuda_ait_pf_do_enabled();
 
 // Test-only override: -1 = defer to GGML_CUDA_AIT_PF_DO env, 0 = force OFF, 1 = force ON.

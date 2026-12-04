@@ -428,6 +428,8 @@ struct common_params_speculative_draft {
     int32_t attn_sink   = -1;    // sink positions kept with attn_window (-1 = default 128)
     int32_t dspark_window      = 0;  // fork (DSPARKWIN): > 0: the DSpark drafter's full-attention layers keep a ring of the last N positions (+ sinks)
     int32_t dspark_window_sink = -1; // sink positions kept with dspark_window (-1 = default 128)
+    int32_t file_mtp_window    = 0;  // fork (DRAFTCAP): > 0: attention window for an MTP head shipped as a draft file (set only by the
+                                     // default 262144 cap when the slot ctx is above it; --spec-draft-window still acts on the in-model head)
 
 };
 
@@ -1360,6 +1362,8 @@ bool common_speculative_mtp_pin_wanted(const common_params & params);
 void common_speculative_mtp_pin_fit(const common_params & params, llama_model_params & mparams,
                                     std::vector<ggml_backend_dev_t> & devs, std::vector<float> & split);
 
+// fork (DRAFTCAP): apply the default cap window of an MTP head shipped as a draft file (params.speculative.draft.file_mtp_window)
+void common_speculative_mtp_file_cparams(const common_params & params, llama_context_params & cparams);
 // fork (DSPARKWIN): apply --spec-dspark-window / --spec-dspark-window-sink to the llama_context_params of a DSpark
 // draft context (the ring replaces the drafter's full-context full-attention KV); no-op when off
 void common_speculative_dspark_cparams(const common_params & params, llama_context_params & cparams);

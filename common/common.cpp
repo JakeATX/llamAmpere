@@ -1495,9 +1495,12 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
             auto cparams_dft = common_context_params_to_llama(params_dft);
             if (spec_mtp) {
                 cparams_dft.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
-                // as in common_speculative_init_result: the window applies to the MTP head, not to a separate draft model
+                // as in common_speculative_init_result: --spec-draft-window applies to the MTP head; a separate MTP draft
+                // file only takes the default cap window (DRAFTCAP, file_mtp_window)
                 if (!has_draft) {
                     common_speculative_mtp_cparams(params_dft, cparams_dft);
+                } else {
+                    common_speculative_mtp_file_cparams(params_dft, cparams_dft);
                 }
             } else if (has_draft && std::find(params.speculative.types.begin(), params.speculative.types.end(),
                     COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) != params.speculative.types.end()) {
@@ -2707,6 +2710,15 @@ void common_speculative_mtp_cparams(const common_params & params, llama_context_
 
     if (dp.attn_window > 0) {
         cparams.draft_attn_window = dp.attn_window;
+        cparams.draft_attn_sink   = dp.attn_sink >= 0 ? dp.attn_sink : 128;
+    }
+}
+
+void common_speculative_mtp_file_cparams(const common_params & params, llama_context_params & cparams) {
+    const auto & dp = params.speculative.draft;
+
+    if (dp.file_mtp_window > 0) {
+        cparams.draft_attn_window = dp.file_mtp_window;
         cparams.draft_attn_sink   = dp.attn_sink >= 0 ? dp.attn_sink : 128;
     }
 }

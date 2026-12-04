@@ -11883,7 +11883,7 @@ static bool ggml_cuda_try_mmq_pair(ggml_backend_cuda_context & ctx, ggml_cgraph 
     if (tokens < 128) {
         return false;
     }
-    // [UBKLD2] products the batch-invariant small-M kernel takes (default: GDN alpha / beta) stay out of the pair fusion
+    // [UBKLD2] products the batch-invariant small-M kernel takes (opt-in, GGML_CUDA_BF16_DET=3: GDN alpha / beta) stay out of the pair fusion
     if (!with_ids && (ggml_cuda_bf16_det_takes(a->src[0]) || ggml_cuda_bf16_det_takes(b->src[0]))) {
         return false;
     }

@@ -7,6 +7,8 @@
 // 3-stage cp.async predecoded int8 IMMA GEMM (BM=128, BN=128, BK=128) with the exact ascending
 // ks = 0..K/512-1 per-slice float epilogue of k_ait_mmq (bit-identical output).
 
+#include <string>
+#include <cctype>
 #include "ait-pf-do.cuh"
 #include "../ggml-ait.h"
 
@@ -571,14 +573,16 @@ bool ggml_cuda_ait_pf_do_enabled() {
         return ov != 0;
     }
     static const bool env_on = []() {
-        // default ON (MERGESWEEP8 12-04, auto lossless-speedup rule: bit-identical logits, prefill +3.2% @3K and +4.3-4.4%
+        // default ON (MERGESWEEP8 12-04; 0 / off / false / no = off; auto lossless-speedup rule: bit-identical logits, prefill +3.2% @3K and +4.3-4.4%
         // @32K/100K 6/6 seeds, 27B 100K chat decode unchanged); GGML_CUDA_AIT_PF_DO=0 is the kill switch
         const char * e = std::getenv("GGML_CUDA_AIT_PF_DO");
-        if (e != nullptr && std::strcmp(e, "0") == 0) {
+        std::string v = e ? e : "";
+        for (char & c : v) { c = (char) std::tolower((unsigned char) c); }
+        if (v == "0" || v == "off" || v == "false" || v == "no") {
             return false;
         }
-        if (e != nullptr && e[0] != '\0' && std::strcmp(e, "1") != 0) {
-            GGML_LOG_WARN("[AIT-PF-DO] ignoring invalid GGML_CUDA_AIT_PF_DO='%s' (expected 0 or 1; default on)\n", e);
+        if (!v.empty() && v != "1" && v != "on" && v != "true" && v != "yes") {
+            GGML_LOG_WARN("[AIT-PF-DO] ignoring invalid GGML_CUDA_AIT_PF_DO='%s' (expected 0/off/false/no or 1/on/true/yes; default on)\n", e);
         }
         ait_pf_do_register_atexit();
         return true;

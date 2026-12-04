@@ -1410,14 +1410,14 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
 
     // fork (DRAFTCAP, Jake 12-04: "cap the drafter window at 256K ctx by default for all models, and iterate from there";
     // replaces MULTI08-WIN0): when the MTP head drafts (the only drafter --spec-draft-window acts on; a draft file or
-    // DSpark is not touched), the default --spec-draft-window = min(slot ctx, 262144), one slot or several; for MS7 only
-    // with no preset or a 24 GB preset (small-card presets: see the scope note below). A window equal to the slot ctx is full attention, kept as 0 (the full-attention draft paths, e.g. the
+    // DSpark is not touched), the default --spec-draft-window = min(slot ctx, 262144), one slot or several, with
+    // no preset or a 24 GB preset (small-card presets: see the scope note below). A window equal to the slot ctx is full attention, kept as 0 (the full-attention draft paths, e.g. the
     // SJ-KVaRN draft cache, need 0). A slot ctx above the cap gives a 262144 attention window (with several unified slots
     // the ring is still sized to n_ctx, so it masks, it does not save memory); one slot on a SJ-KVaRN trunk keeps 0 there,
-    // since the 4-bit SJ-KVaRN draft cache is smaller than a plain 262144 ring and does not take a window. So the presets'
-    // 4096 (24dense several slots), 2048 (10/12/16dense) and 20480 (8dense) windows are no longer the default; they are the
-    // last step of the fit's step-down (65536, 16384, old window), taken when the larger draft KV cannot keep the context
-    // and margin (common_init logs each step); fit off or skipped keeps the old window. An explicit --spec-draft-window
+    // since the 4-bit SJ-KVaRN draft cache is smaller than a plain 262144 ring and does not take a window. So 24dense with
+    // several slots no longer defaults to 4096; 4096 (Jake 12-04 floor) is the last step of the fit's step-down (65536,
+    // 16384, 4096), taken when the larger draft KV cannot keep the context and margin (common_init logs each step); fit off
+    // or skipped keeps the old window. The small-card presets keep 2048 / 20480 for now (scope note below). An explicit --spec-draft-window
     // (flag or env) wins. LLAMA_DRAFT_WINDOW_CAP=N sets the cap; =off / 0 / false / no (or the old LLAMA_PRESET_MU_WIN0=off)
     // = the pre-cap windows. A slot ctx of 0 (auto, chosen by the fit later) keeps the old window. Evidence: 24dense
     // 2 users x 100K +12.93% (window 4096 -> full, Taichi, 6/6 seeds, MERGESWEEP7) and HOME +10.28%.
@@ -1445,7 +1445,7 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
                     return t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP || t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE;
                 });
         const bool sj_draft_ok = params.n_parallel == 1 && params.sj_kvarn_bits_k > 0 && params.sj_kvarn_bits_v > 0;
-        // MS7 scope (COORD 12-04): the fit does not count the larger MTP draft KV on the small-card presets (measured
+        // Scope (COORD 12-04): the fit does not count the larger MTP draft KV on the small-card presets (measured
         // +364..+534 MiB process VRAM on 8/10/12/16dense with "fits" logged; the fit already under-projects 8dense by about
         // 600 MiB, FIT8D), so the cap applies to the 24 GB presets and to runs without a preset; small presets keep their
         // windows until the fit counts the draft KV (backlog DRAFTCAP-FIT).
@@ -1458,12 +1458,14 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
                 params.draft_window_ladder.clear();
                 if (eff > eff_prev) {
                     // larger draft KV than before: the fit may step down to these, smallest last (the old window)
+                    // floor 4096 (Jake 12-04: "a floor of 4,000 token lookback for the parallel prediction configuration")
+                    const int floor_w = std::max(prev, 4096);  // eff > eff_prev implies prev > 0
                     for (int w : {65536, 16384}) {
-                        if (w < eff && w > eff_prev) {
+                        if (w < eff && w > floor_w) {
                             params.draft_window_ladder.push_back(w);
                         }
                     }
-                    params.draft_window_ladder.push_back(prev);   // eff > eff_prev implies prev > 0
+                    params.draft_window_ladder.push_back(floor_w);
                 }
                 const std::string old_flag = " --spec-draft-window " + std::to_string(prev);
                 const size_t pos = params.card_preset_flags.find(old_flag);
@@ -1476,6 +1478,25 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
             }
         } else if ((off || !card_ok) && !win_given("--spec-draft-window") && mtp_head) {
             LOG_INF("draft window %d kept (%s)\n", prev, off ? "draft window cap off" : "small-card preset: the cap waits for the fit to count the draft KV");
+        }
+        // DSpark (24ink etc.) and an MTP head shipped as a draft file: the same cap. Their default is full attention, so the cap
+        // only ever shrinks the draft KV (a 262144 window when the slot ctx is above it): no step-down needed. The presets'
+        // slot ctx is <= 262144 today, so nothing changes for them. An explicit --spec-dspark-window wins.
+        if (!off && cap > 0 && n_slot > cap && params.speculative.has_dft()) {
+            const bool dspark = std::find(params.speculative.types.begin(), params.speculative.types.end(),
+                    COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) != params.speculative.types.end();
+            const bool mtp_file = std::any_of(params.speculative.types.begin(), params.speculative.types.end(),
+                    [](common_speculative_type t) {
+                        return t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP || t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE;
+                    });
+            if (dspark && !win_given("--spec-dspark-window") && params.speculative.draft.dspark_window == 0) {
+                params.speculative.draft.dspark_window = cap;
+                LOG_INF("DSpark draft window 0 -> %d (cap min(slot ctx %d, %d); LLAMA_DRAFT_WINDOW_CAP=off keeps full)\n", cap, n_slot, cap);
+            }
+            if (mtp_file) {
+                params.speculative.draft.file_mtp_window = cap;
+                LOG_INF("MTP draft file window full -> %d (cap min(slot ctx %d, %d); LLAMA_DRAFT_WINDOW_CAP=off keeps full)\n", cap, n_slot, cap);
+            }
         }
     }
 

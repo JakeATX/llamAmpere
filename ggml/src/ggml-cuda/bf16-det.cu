@@ -20,6 +20,8 @@
 // weights are unpacked first at 9+ tokens and then come here too; at decode sizes they stay on the planar matvec. The
 // opt-in WSTABLE grouped Q8_0 route keeps its path.
 
+#include <string>
+#include <cctype>
 #include "bf16-det.cuh"
 #include "q8p.cuh"
 
@@ -292,13 +294,22 @@ static __global__ void __launch_bounds__(BF16TC_THREADS) k_bf16_det_mma(
 
 static int bf16_det_env(const char * name, int def) {
     const char * e = getenv(name);
-    return e != nullptr ? atoi(e) : def;
+    if (e == nullptr || e[0] == '\0') {
+        return def;
+    }
+    std::string v = e;
+    for (char & c : v) { c = (char) std::tolower((unsigned char) c); }
+    if (v == "off" || v == "false" || v == "no") {
+        return 0;
+    }
+    return atoi(e);
 }
 
 // GGML_CUDA_BF16_DET unset or 0 (default): off. 3 = tensor-core kernel for the GDN alpha / beta weights only, Ampere+ only,
 // the scope that was gated (UBKLD2 12-03: ub 512/2048/4096 bit-identical, prefill within 0.3%; default off since MERGESWEEP7,
 // see the header). 1 = tensor-core kernel for every small-M BF16 / Q8_0 weight (F32 kernel before Ampere), 2 = F32 CUDA-core
-// kernel for every small-M BF16 / Q8_0 weight. Non-numeric values read as 0 (off); other numbers act like 1.
+// kernel for every small-M BF16 / Q8_0 weight. 0 / off / false / no = off; other non-numeric values also read as 0; other
+// numbers act like 1.
 static int bf16_det_mode() {
     static const int v = bf16_det_env("GGML_CUDA_BF16_DET", 0);
     return v;
