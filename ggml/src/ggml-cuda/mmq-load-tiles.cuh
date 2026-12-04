@@ -750,7 +750,8 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
 }
 
 // [Q8P] Planar row-local Q8_0 tile loader for MMQ prefill: produces byte-identical shared-memory x_qs and x_df tiles
-// to ggml_cuda_mmq_load_tiles_q8_0 with zero temporary unpack buffers.
+// to ggml_cuda_mmq_load_tiles_q8_0 with zero temporary unpack buffers, using 16-byte vectorized loads from the natural
+// row-local qs plane (LDG.E.128 -> STS.128, 0 PRMT, 0 bank conflicts) and 8-byte vectorized scale loads (uint2 -> float4).
 template <ggml_type type, int J, bool fallback, bool has_fusion> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_q8_0_planar(
         const char * __restrict__ x, const char * __restrict__ x_gate, int * __restrict__ x_tile,
         const int offset_x, const int kb0, const int i_max, const int stride) {
@@ -760,13 +761,54 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
 
 #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
     constexpr int sram_stride = ggml_cuda_mmq_get_sram_stride(type, J, fallback, GGML_PREC_Q8);
+    static_assert(MMQ_ITER_K == 256 && QI8_0 == 8 && MMQ_TILE_NE_K == 32, "Q8_0 planar MMQ tile geometry");
+    static_assert(sram_stride % 4 == 0, "Q8_0 planar MMQ 16-byte SMEM alignment");
     int   * x_qs = (int   *)  x_tile;
     float * x_df = (float *) (x_tile + 2*MMQ_TILE_NE_K);
+
+    // 16 threads/row x uint4 (16B) = 256B = 8 contiguous Q8_0 blocks (2 rows/warp on 32-lane warps).
+    constexpr int threads_per_row_qs = 16;
+    constexpr int nrows_qs = warp_size / threads_per_row_qs;
+    const int txi16 = threadIdx.x & (threads_per_row_qs - 1);
+    const int r_qs  = threadIdx.x / threads_per_row_qs;
+
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nrows_qs * nwarps) {
+        int i = i0 + threadIdx.y * nrows_qs + r_qs;
+
+        if (fallback) {
+            i = min(i, i_max);
+        }
+
+        const char  * row_ptr = (const char *) ggml_cuda_mmq_x_row<block_q8_0, has_fusion>(x, x_gate, offset_x, i, stride);
+        const uint4 * g_qs16  = (const uint4 *) (row_ptr + (size_t) kb0 * QK8_0);
+        ((uint4 *) (x_qs + i * sram_stride))[txi16] = g_qs16[txi16];
+    }
+
+    // 2 threads/row x 8B (4 fp16 scales) -> float4 STS.128 (16 rows/warp -> 1 iter for I=128, nwarps=8).
+    struct alignas(8) q8p_h2x2 { half2 a; half2 b; };
+    constexpr int threads_per_row_df = 2;
+    constexpr int nrows_df = warp_size / threads_per_row_df;
+    const int txd2 = threadIdx.x & 1;
+    const int r_df = threadIdx.x >> 1;
+
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nrows_df * nwarps) {
+        const int i_raw = i0 + threadIdx.y * nrows_df + r_df;
+        if (i0 + nrows_df * nwarps <= I || i_raw < I) {
+            const int i = fallback ? min(i_raw, i_max) : i_raw;
+            const char     * row_ptr = (const char *) ggml_cuda_mmq_x_row<block_q8_0, has_fusion>(x, x_gate, offset_x, i, stride);
+            const q8p_h2x2 * g_d4    = (const q8p_h2x2 *) (row_ptr + (size_t) stride * QK8_0 + (size_t) kb0 * sizeof(half));
+            const q8p_h2x2   d4      = g_d4[txd2];
+            const float2     f0      = __half22float2(d4.a);
+            const float2     f1      = __half22float2(d4.b);
+            ((float4 *) (x_df + i * sram_stride))[txd2] = make_float4(f0.x, f0.y, f1.x, f1.y);
+        }
+    }
 #else
     constexpr tile_x_sizes txs = mmq_get_dp4a_tile_x_sizes(GGML_TYPE_Q8_0, I);
     int   * x_qs = (int   *)  x_tile;
     float * x_df = (float *) (x_qs + txs.qs);
-#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
 
     constexpr int threads_per_row = 32;
     constexpr int nrows = warp_size / threads_per_row;
@@ -788,13 +830,8 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
         const int    ib0     = kb0 + kbx;
         const int    ib1     = kb0 + kbx + MMQ_TILE_NE_K/QI8_0;
 
-#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
-        x_qs[i*sram_stride + 0             + txi] = row_qs[q8p_qs_word_idx(ib0, kqsx, ni)];
-        x_qs[i*sram_stride + MMQ_TILE_NE_K + txi] = row_qs[q8p_qs_word_idx(ib1, kqsx, ni)];
-#else
         x_qs[i*(2*MMQ_TILE_NE_K + 1) + 0             + txi] = row_qs[q8p_qs_word_idx(ib0, kqsx, ni)];
         x_qs[i*(2*MMQ_TILE_NE_K + 1) + MMQ_TILE_NE_K + txi] = row_qs[q8p_qs_word_idx(ib1, kqsx, ni)];
-#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
     }
 
     constexpr int blocks_per_tile_x_row = 2*MMQ_TILE_NE_K / QI8_0;
@@ -813,12 +850,9 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
         const half  * row_d   = (const half *) (row_ptr + (size_t) stride * QK8_0);
         const float   dv      = __half2float(row_d[q8p_d_idx(kb0 + kbxd, ni)]);
 
-#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
-        x_df[i*sram_stride                           + kbxd] = dv;
-#else
         x_df[i*(2*MMQ_TILE_NE_K/QI8_0) + i/(QI8_0/2) + kbxd] = dv;
-#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
     }
+#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
 }
 
 // TQ4_1S MMQ (gfx90a / CDNA MFMA-i8 only). The block-local WHT is cancelled on the

@@ -25646,6 +25646,112 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
             out_5[4] = c.active_tensors;
         };
     }
+    if (strcmp(name, "ggml_backend_cuda_q8p_bench_abba") == 0) {
+        return (void *) +[](ggml_backend_t backend,
+                const ggml_tensor * const * w_base, const ggml_tensor * const * w_planar, int n_slots,
+                const ggml_tensor * x, ggml_tensor * d_base, ggml_tensor * d_planar,
+                int warmup, int iters, double * out_base_us, double * out_planar_us, int * out_used_graph) -> bool {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+            if (!ggml_backend_is_cuda(backend) || n_slots <= 0 || iters <= 0 ||
+                    !w_base || !w_planar || !x || !d_base || !d_planar || !out_base_us || !out_planar_us) {
+                return false;
+            }
+            ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+            ggml_cuda_set_device(cuda_ctx->device);
+            cudaStream_t stream = cuda_ctx->stream();
+
+            // Warmup both arms outside capture so pool buffers, dynamic SMEM limits, and L1 carveouts are initialized.
+            for (int i = 0; i < warmup; ++i) {
+                ggml_cuda_mul_mat(*cuda_ctx, w_base[i % n_slots],   x, d_base);
+                ggml_cuda_mul_mat(*cuda_ctx, w_planar[i % n_slots], x, d_planar);
+            }
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+
+            auto capture_arm = [&](const ggml_tensor * const * w_arr, ggml_tensor * dst,
+                                   cudaGraph_t & graph, cudaGraphExec_t & exec) -> bool {
+                graph = nullptr;
+                exec  = nullptr;
+                if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    return false;
+                }
+                for (int i = 0; i < iters; ++i) {
+                    ggml_cuda_mul_mat(*cuda_ctx, w_arr[i % n_slots], x, dst);
+                }
+                if (cudaStreamEndCapture(stream, &graph) != cudaSuccess || graph == nullptr) {
+                    (void) cudaGetLastError();
+                    if (graph != nullptr) { cudaGraphDestroy(graph); graph = nullptr; }
+                    return false;
+                }
+                if (cudaGraphInstantiate(&exec, graph, NULL, NULL, 0) != cudaSuccess || exec == nullptr) {
+                    (void) cudaGetLastError();
+                    if (exec  != nullptr) { cudaGraphExecDestroy(exec); exec = nullptr; }
+                    if (graph != nullptr) { cudaGraphDestroy(graph);    graph = nullptr; }
+                    return false;
+                }
+                return true;
+            };
+
+            cudaGraph_t     g_base = nullptr, g_planar = nullptr;
+            cudaGraphExec_t e_base = nullptr, e_planar = nullptr;
+            const bool cap_base   = capture_arm(w_base,   d_base,   g_base,   e_base);
+            const bool cap_planar = cap_base && capture_arm(w_planar, d_planar, g_planar, e_planar);
+            const bool use_graph  = cap_base && cap_planar;
+            if (!use_graph) {
+                if (e_base)   { cudaGraphExecDestroy(e_base);   e_base   = nullptr; }
+                if (g_base)   { cudaGraphDestroy(g_base);       g_base   = nullptr; }
+                if (e_planar) { cudaGraphExecDestroy(e_planar); e_planar = nullptr; }
+                if (g_planar) { cudaGraphDestroy(g_planar);     g_planar = nullptr; }
+            } else {
+                CUDA_CHECK(cudaGraphLaunch(e_base,   stream));
+                CUDA_CHECK(cudaGraphLaunch(e_planar, stream));
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+            }
+            if (out_used_graph) {
+                *out_used_graph = use_graph ? 1 : 0;
+            }
+
+            cudaEvent_t ev_start = nullptr, ev_stop = nullptr;
+            CUDA_CHECK(cudaEventCreate(&ev_start));
+            CUDA_CHECK(cudaEventCreate(&ev_stop));
+
+            auto time_arm = [&](cudaGraphExec_t exec, const ggml_tensor * const * w_arr, ggml_tensor * dst) -> double {
+                CUDA_CHECK(cudaEventRecord(ev_start, stream));
+                if (exec != nullptr) {
+                    CUDA_CHECK(cudaGraphLaunch(exec, stream));
+                } else {
+                    for (int i = 0; i < iters; ++i) {
+                        ggml_cuda_mul_mat(*cuda_ctx, w_arr[i % n_slots], x, dst);
+                    }
+                }
+                CUDA_CHECK(cudaEventRecord(ev_stop, stream));
+                CUDA_CHECK(cudaEventSynchronize(ev_stop));
+                float ms = 0.0f;
+                CUDA_CHECK(cudaEventElapsedTime(&ms, ev_start, ev_stop));
+                return (double) ms * 1000.0 / (double) iters;
+            };
+
+            const double a1 = time_arm(e_base,   w_base,   d_base);
+            const double b1 = time_arm(e_planar, w_planar, d_planar);
+            const double b2 = time_arm(e_planar, w_planar, d_planar);
+            const double a2 = time_arm(e_base,   w_base,   d_base);
+
+            *out_base_us   = 0.5 * (a1 + a2);
+            *out_planar_us = 0.5 * (b1 + b2);
+
+            CUDA_CHECK(cudaEventDestroy(ev_start));
+            CUDA_CHECK(cudaEventDestroy(ev_stop));
+            if (e_base)   { CUDA_CHECK(cudaGraphExecDestroy(e_base)); }
+            if (g_base)   { CUDA_CHECK(cudaGraphDestroy(g_base)); }
+            if (e_planar) { CUDA_CHECK(cudaGraphExecDestroy(e_planar)); }
+            if (g_planar) { CUDA_CHECK(cudaGraphDestroy(g_planar)); }
+            return true;
+#else
+            GGML_UNUSED_VARS(backend, w_base, w_planar, n_slots, x, d_base, d_planar, warmup, iters, out_base_us, out_planar_us, out_used_graph);
+            return false;
+#endif
+        };
+    }
     if (strcmp(name, "ggml_backend_cuda_host_pin") == 0) {
         return (void *)ggml_cuda_host_pin;
     }

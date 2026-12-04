@@ -3,10 +3,10 @@
 //
 // Each eligible Q8_0 weight matrix (nb = K / 32, nb % 8 == 0, 16-byte aligned base) is repacked once at load time
 // in place (+0 MiB lasting VRAM, outside CUDA graph capture). Within each row's unchanged 34*nb bytes:
-//   - bytes [0, 32*nb):      int8 weight plane arranged in 512-byte lane-coalesced 2-iteration chunks (16 B per lane
-//                            per pair, 16-byte aligned, plus an optional 8-byte trailing chunk for odd nb/8)
-//   - bytes [32*nb, 34*nb):  fp16 scale plane arranged in 128-byte 8-iteration tiles (16 B per 4-lane scale group,
-//                            plus pair/odd tail)
+//   - bytes [0, 32*nb):      natural block-linear int8 weight plane (8-block iteration = 256 contiguous 16B-aligned
+//                            bytes: decode reads uint2/lane = 256B coalesced; MMQ prefill reads 16 threads/row x uint4)
+//   - bytes [32*nb, 34*nb):  natural block-linear fp16 scale plane (8-block iteration = 16 contiguous 16B-aligned
+//                            bytes; 8 iterations = 128B: decode reads 1 uint32/lane + __shfl_sync; MMQ reads uint2)
 // Row-local storage keeps row strides, row views, tensor-split row shards, and MUL_MAT_ID expert strides valid.
 // Every planar tensor is tracked in a pointer-range per-device registry; every CUDA Q8_0 reader is either planar-aware
 // (0 ULP bit-identical), excluded by the single eligibility function, or guarded by a loud GGML_ABORT.

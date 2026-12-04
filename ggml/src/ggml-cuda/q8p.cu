@@ -205,37 +205,78 @@ static bool q8p_name_is_output_head(const char * name) {
     return name != nullptr && (strcmp(name, "output.weight") == 0 || strstr(name, "shared_head.head") != nullptr);
 }
 
-template <int T, int NW, int NI>
+template <int T, int RW, int NW, int HOIST, int MIN_BLKS>
 static void q8p_launch_one(q8a16_args & a, const int nb, cudaStream_t stream) {
     uint32_t blk = 0;
     for (int k = 0; k < a.n; ++k) {
-        blk += (uint32_t) ((a.nrows[k] + NW - 1) / NW);
+        blk += (uint32_t) ((a.nrows[k] + RW * NW - 1) / (RW * NW));
         a.blk_end[k] = blk;
     }
-    k_q8p_mmv<T, NW, NI><<<blk, 32 * NW, 0, stream>>>(a, nb);
-}
-
-template <int T, int NW>
-static void q8p_launch_ni(q8a16_args & a, const int nb, cudaStream_t stream) {
-    const int ni = nb >> 3;
-    switch (ni) {
-        case  2: q8p_launch_one<T, NW,  2>(a, nb, stream); break; // K = 512
-        case  4: q8p_launch_one<T, NW,  4>(a, nb, stream); break; // K = 1024
-        case  8: q8p_launch_one<T, NW,  8>(a, nb, stream); break; // K = 2048
-        case 16: q8p_launch_one<T, NW, 16>(a, nb, stream); break; // K = 4096
-        case 32: q8p_launch_one<T, NW, 32>(a, nb, stream); break; // K = 8192
-        default: q8p_launch_one<T, NW,  0>(a, nb, stream); break; // generic nb % 8 == 0
-    }
+    k_q8p_mmv<T, RW, NW, HOIST, MIN_BLKS><<<blk, 32 * NW, 0, stream>>>(a, nb);
 }
 
 template <int T>
-static void q8p_launch_nw(q8a16_args & a, const int nb, const int64_t total_rows, cudaStream_t stream) {
-    // NW=1 for small/medium row counts (64, 260, 512) fills all 84 SMs cleanly;
-    // NW=2 for larger row counts (2048, 8192) gives 24-32 warps/SM with tight wave balance.
-    if (total_rows <= 768) {
-        q8p_launch_ni<T, 1>(a, nb, stream);
+static void q8p_set_l1_carveout_t() {
+    auto set_l1 = [](const void * fn) {
+        if (cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxL1) != cudaSuccess) {
+            (void) cudaGetLastError();
+        }
+    };
+    // Regime 1 (small M <= 768)
+    set_l1((const void *) k_q8p_mmv<T, 1, 1, 8, 16>);
+    // Regime 2a (medium M <= 3072) & Regime 2b (large M > 3072)
+    if constexpr (T <= 2) {
+        set_l1((const void *) k_q8p_mmv<T, 2, 1, 2, 16>);
+        set_l1((const void *) k_q8p_mmv<T, 2, 2, 2, 16>);
+    } else if constexpr (T <= 4) {
+        set_l1((const void *) k_q8p_mmv<T, 3, 1, 2, 16>);
+        set_l1((const void *) k_q8p_mmv<T, 3, 2, 1, 12>);
     } else {
-        q8p_launch_ni<T, 2>(a, nb, stream);
+        set_l1((const void *) k_q8p_mmv<T, 3, 1, 2, 16>);
+        set_l1((const void *) k_q8p_mmv<T, 3, 2, 1, 10>);
+    }
+}
+
+// Called once per device during load-time repack (outside CUDA graph capture):
+// gives 100% of Ampere's 128 KB unified L1/SMEM cache to L1 so activations stay L1-resident (even K=8192, T=4 = 128 KB).
+static void q8p_configure_l1_carveout(const int dev) {
+    static bool done[GGML_CUDA_MAX_DEVICES] = {};
+    if (dev < 0 || dev >= GGML_CUDA_MAX_DEVICES || done[dev]) {
+        return;
+    }
+    q8p_set_l1_carveout_t<1>();
+    q8p_set_l1_carveout_t<2>();
+    q8p_set_l1_carveout_t<3>();
+    q8p_set_l1_carveout_t<4>();
+    q8p_set_l1_carveout_t<5>();
+    q8p_set_l1_carveout_t<6>();
+    q8p_set_l1_carveout_t<7>();
+    q8p_set_l1_carveout_t<8>();
+    done[dev] = true;
+}
+
+template <int T>
+static void q8p_launch_cfg(q8a16_args & a, const int nb, const int64_t total_rows, cudaStream_t stream) {
+    // Per-(shape class, T) configuration tuned for sm_86 (84 SMs, 64K regs/SM, 16 blocks/SM cap):
+    // - Small M (<= 768: 64x2048, 260x8192, 512x2048): RW=1, NW=1, HOIST=8 rolling prefetch -> max active SMs & >= 6 KB/SM in flight.
+    // - Medium M (769..3072: 2048x512, 2048x2048, 2048x4096): NW=1 (1.00 wave, zero tail), HOIST=2, RW=2 (T=1..2) / RW=3 (T=3..8).
+    // - Large M (> 3072: 8192x2048): NW=2 (unlocks 20-32 warps/SM past 16-block/SM cap), RW=2 H=2 (T=1..2) / RW=3 H=1 (T=3..8).
+    if (total_rows <= 768) {
+        q8p_launch_one<T, 1, 1, 8, 16>(a, nb, stream);
+    } else if (total_rows <= 3072) {
+        if constexpr (T <= 2) {
+            q8p_launch_one<T, 2, 1, 2, 16>(a, nb, stream);
+        } else {
+            q8p_launch_one<T, 3, 1, 2, 16>(a, nb, stream);
+        }
+    } else {
+        if constexpr (T <= 2) {
+            q8p_launch_one<T, 2, 2, 2, 16>(a, nb, stream);
+        } else if constexpr (T <= 4) {
+            q8p_launch_one<T, 3, 2, 1, 12>(a, nb, stream);
+        } else {
+            q8p_launch_one<T, 3, 2, 1, 10>(a, nb, stream);
+        }
     }
 }
 
@@ -420,6 +461,7 @@ static bool q8p_repack_one_unlocked(ggml_tensor * w, const int dev, const bool s
     if (sync_now) {
         CUDA_CHECK(cudaDeviceSynchronize());
     }
+    q8p_configure_l1_carveout(dev);
     q8p_pack_buffer_device((char *) w->data, nrows, (int) nb, row_bytes, cudaStreamPerThread);
     if (sync_now) {
         CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
@@ -597,14 +639,14 @@ bool ggml_cuda_q8p_launch_a16(const q8a16_args & a_in, const int T, const int nb
         total_rows += a.nrows[k];
     }
     switch (T) {
-        case 1: q8p_launch_nw<1>(a, nb, total_rows, stream); break;
-        case 2: q8p_launch_nw<2>(a, nb, total_rows, stream); break;
-        case 3: q8p_launch_nw<3>(a, nb, total_rows, stream); break;
-        case 4: q8p_launch_nw<4>(a, nb, total_rows, stream); break;
-        case 5: q8p_launch_nw<5>(a, nb, total_rows, stream); break;
-        case 6: q8p_launch_nw<6>(a, nb, total_rows, stream); break;
-        case 7: q8p_launch_nw<7>(a, nb, total_rows, stream); break;
-        case 8: q8p_launch_nw<8>(a, nb, total_rows, stream); break;
+        case 1: q8p_launch_cfg<1>(a, nb, total_rows, stream); break;
+        case 2: q8p_launch_cfg<2>(a, nb, total_rows, stream); break;
+        case 3: q8p_launch_cfg<3>(a, nb, total_rows, stream); break;
+        case 4: q8p_launch_cfg<4>(a, nb, total_rows, stream); break;
+        case 5: q8p_launch_cfg<5>(a, nb, total_rows, stream); break;
+        case 6: q8p_launch_cfg<6>(a, nb, total_rows, stream); break;
+        case 7: q8p_launch_cfg<7>(a, nb, total_rows, stream); break;
+        case 8: q8p_launch_cfg<8>(a, nb, total_rows, stream); break;
         default: GGML_ABORT("q8p: invalid batch width T=%d", T);
     }
     CUDA_CHECK(cudaGetLastError());

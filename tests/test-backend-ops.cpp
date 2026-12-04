@@ -13662,17 +13662,20 @@ static void add_q8p_planar_cases(std::vector<std::unique_ptr<test_case>> & cases
         {2048, 4096}, {2048, 2048}, {512, 2048}, {2048, 512}, {8192, 2048}, {64, 2048}
     };
     for (const auto & mk : real_shapes) {
-        for (int64_t t : {1, 2, 4, 8, 16}) {
+        for (int64_t t : {1, 2, 3, 4, 7, 8, 16}) {
             cases.emplace_back(new test_q8p_planar(Q8P_TEST_SINGLE, mk[0], mk[1], t));
         }
     }
     cases.emplace_back(new test_q8p_planar(Q8P_TEST_SINGLE, 2048, 4096, 512));
-    // 3. Odd-NI generic fallback (NI=1 K=256, NI=9 K=2304) and partial row counts (259, 513).
-    for (int64_t t : {1, 4, 8, 16}) {
-        cases.emplace_back(new test_q8p_planar(Q8P_TEST_SINGLE, 128, 2304, t));
-        cases.emplace_back(new test_q8p_planar(Q8P_TEST_SINGLE,  64,  256, t));
-        cases.emplace_back(new test_q8p_planar(Q8P_TEST_SINGLE, 259, 2048, t));
-        cases.emplace_back(new test_q8p_planar(Q8P_TEST_SINGLE, 513, 4096, t));
+    // 3. Odd-NI generic fallback (NI=1 K=256, NI=9 K=2304) and partial row counts across all 3 row regimes.
+    for (int64_t t : {1, 3, 4, 7, 8, 16}) {
+        cases.emplace_back(new test_q8p_planar(Q8P_TEST_SINGLE,  128, 2304, t));
+        cases.emplace_back(new test_q8p_planar(Q8P_TEST_SINGLE,   64,  256, t));
+        cases.emplace_back(new test_q8p_planar(Q8P_TEST_SINGLE,  259, 2048, t));
+        cases.emplace_back(new test_q8p_planar(Q8P_TEST_SINGLE,  513, 4096, t));
+        cases.emplace_back(new test_q8p_planar(Q8P_TEST_SINGLE, 2047, 2048, t));
+        cases.emplace_back(new test_q8p_planar(Q8P_TEST_SINGLE, 2048, 2304, t));
+        cases.emplace_back(new test_q8p_planar(Q8P_TEST_SINGLE, 4099, 2048, t));
     }
     // 4. Grouped MUL_MAT (ggml_cuda_q8a16_group planar path).
     for (int64_t t : {1, 4, 5, 8}) {
@@ -48846,7 +48849,7 @@ static int run_nvfp4_dense_hmma_check() {
     return fails ? 1 : 0;
 }
 
-// GGML_TEST_Q8P=1: 0-ULP verification + same-job ABBA bandwidth microbench (k_q8a16 vs k_q8p_mmv).
+// GGML_TEST_Q8P=1: 0-ULP verification + CUDA-event captured-graph ABBA microbench (>= 200 launches, cold-L2 weight ring).
 static int run_q8p_check() {
     ggml_backend_load_all();
     ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
@@ -48858,10 +48861,15 @@ static int run_q8p_check() {
     using repack_fn = bool (*)(ggml_tensor *, int, bool);
     using planar_fn = bool (*)(const ggml_tensor *);
     using cnt_fn    = void (*)(uint64_t *);
+    using bench_fn  = bool (*)(ggml_backend_t,
+                               const ggml_tensor * const *, const ggml_tensor * const *, int,
+                               const ggml_tensor *, ggml_tensor *, ggml_tensor *,
+                               int, int, double *, double *, int *);
     auto repack_test = (repack_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_q8p_repack_test");
     auto is_planar   = (planar_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_q8p_is_planar");
     auto get_cnt     = (cnt_fn)    ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_q8p_get_counters");
-    if (!repack_test || !is_planar || !get_cnt) {
+    auto bench_abba  = (bench_fn)  ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_q8p_bench_abba");
+    if (!repack_test || !is_planar || !get_cnt || !bench_abba) {
         fprintf(stderr, "q8p: missing CUDA q8p test procs\n");
         return 1;
     }
@@ -48889,10 +48897,14 @@ static int run_q8p_check() {
     const int64_t widths[] = { 1, 2, 3, 4, 8, 16, 512 };
 
     int fails = 0;
-    printf("\n--- Q8P planar Q8_0 ABBA microbench + 0-ULP check (base=k_q8a16/MMQ vs q8p) ---\n");
+    printf("\n--- Q8P planar Q8_0 CUDA-event graph ABBA microbench + 0-ULP check (base=k_q8a16/MMQ vs q8p, cold-L2 weight ring >= 18 MiB) ---\n");
     for (const auto & sh : shapes) {
         const size_t row_bytes = ggml_row_size(GGML_TYPE_Q8_0, sh.K);
         const size_t w_bytes   = (size_t) sh.M * row_bytes;
+        // Cycle >= 18 MiB of weight copies (> 3x 6 MiB L2) per arm so every launch streams weights cold from DRAM while x stays hot.
+        constexpr int64_t ring_target_bytes = 18ll * 1024 * 1024;
+        const int n_slots = (int) std::max<int64_t>(2, std::min<int64_t>(128, (ring_target_bytes + (int64_t) w_bytes - 1) / (int64_t) w_bytes));
+
         std::vector<float> wf((size_t) sh.M * sh.K);
         std::mt19937 rng(20261204u ^ (uint32_t) (sh.M * 31 + sh.K));
         std::normal_distribution<float> nd(0.0f, 0.25f);
@@ -48900,30 +48912,45 @@ static int run_q8p_check() {
         std::vector<uint8_t> wq(w_bytes);
         ggml_quantize_chunk(GGML_TYPE_Q8_0, wf.data(), wq.data(), 0, sh.M, sh.K, nullptr);
 
+        ggml_init_params wip = { (size_t) (2 * n_slots + 8) * ggml_tensor_overhead(), nullptr, true };
+        ggml_context * wctx = ggml_init(wip);
+        std::vector<ggml_tensor *> w_base(n_slots), w_planar(n_slots);
+        for (int s = 0; s < n_slots; ++s) {
+            w_base[s]   = ggml_new_tensor_2d(wctx, GGML_TYPE_Q8_0, sh.K, sh.M);
+            w_planar[s] = ggml_new_tensor_2d(wctx, GGML_TYPE_Q8_0, sh.K, sh.M);
+        }
+        ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx, be);
+        bool repack_ok = true;
+        for (int s = 0; s < n_slots; ++s) {
+            ggml_backend_tensor_set(w_base[s],   wq.data(), 0, wq.size());
+            ggml_backend_tensor_set(w_planar[s], wq.data(), 0, wq.size());
+            if (!repack_test(w_planar[s], -1, false) || !is_planar(w_planar[s])) {
+                repack_ok = false;
+                break;
+            }
+        }
+        if (!repack_ok) {
+            fprintf(stderr, "Q8P perf %-18s: FAIL repack_test\n", sh.name);
+            ++fails;
+            ggml_backend_buffer_free(wbuf);
+            ggml_free(wctx);
+            continue;
+        }
+
+        std::vector<const ggml_tensor *> w_base_c(w_base.begin(), w_base.end());
+        std::vector<const ggml_tensor *> w_planar_c(w_planar.begin(), w_planar.end());
+
         for (int64_t T : widths) {
             ggml_init_params ip = { 32 * ggml_tensor_overhead() + 2 * ggml_graph_overhead_custom(16, false), nullptr, true };
             ggml_context * ctx = ggml_init(ip);
-            ggml_tensor * w_base   = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, sh.K, sh.M);
-            ggml_tensor * w_planar = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, sh.K, sh.M);
-            ggml_tensor * x        = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,  sh.K, T);
-            ggml_tensor * d_base   = ggml_mul_mat(ctx, w_base, x);
-            ggml_tensor * d_planar = ggml_mul_mat(ctx, w_planar, x);
+            ggml_tensor * x        = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, sh.K, T);
+            ggml_tensor * d_base   = ggml_mul_mat(ctx, w_base[0],   x);
+            ggml_tensor * d_planar = ggml_mul_mat(ctx, w_planar[0], x);
             ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
 
             std::vector<float> hx((size_t) T * sh.K);
             for (float & v : hx) { v = nd(rng); }
-            ggml_backend_tensor_set(w_base,   wq.data(), 0, wq.size());
-            ggml_backend_tensor_set(w_planar, wq.data(), 0, wq.size());
-            ggml_backend_tensor_set(x,        hx.data(), 0, hx.size() * sizeof(float));
-
-            const bool repacked = repack_test(w_planar, -1, false) && is_planar(w_planar);
-            if (!repacked) {
-                fprintf(stderr, "Q8P perf %-18s T=%3lld: FAIL repack_test\n", sh.name, (long long) T);
-                ++fails;
-                ggml_backend_buffer_free(buf);
-                ggml_free(ctx);
-                continue;
-            }
+            ggml_backend_tensor_set(x, hx.data(), 0, hx.size() * sizeof(float));
 
             ggml_cgraph * gf_base   = ggml_new_graph_custom(ctx, 16, false);
             ggml_cgraph * gf_planar = ggml_new_graph_custom(ctx, 16, false);
@@ -48944,41 +48971,30 @@ static int run_q8p_check() {
             const bool exact = (memcmp(ref.data(), got.data(), n_out * sizeof(float)) == 0);
             const uint64_t dc = (T <= 8) ? (c1[0] - c0[0]) : ((c1[2] - c0[2]) + (c1[3] - c0[3]));
 
-            auto time_gf = [&](ggml_cgraph * gf, int warmup, int iters) -> double {
-                for (int i = 0; i < warmup; ++i) {
-                    ggml_backend_graph_compute(be, gf);
-                }
-                ggml_backend_synchronize(be);
-                const int64_t t0 = ggml_time_us();
-                for (int i = 0; i < iters; ++i) {
-                    ggml_backend_graph_compute(be, gf);
-                }
-                ggml_backend_synchronize(be);
-                return (double) (ggml_time_us() - t0) / (double) iters;
-            };
+            const int iters = (T >= 512) ? 200 : 256;
+            double base_us = 0.0, q8p_us = 0.0;
+            int used_graph = 0;
+            const bool timed = bench_abba(
+                be, w_base_c.data(), w_planar_c.data(), n_slots,
+                x, d_base, d_planar, 16, iters, &base_us, &q8p_us, &used_graph);
 
-            const int iters = (T >= 512) ? 40 : 200;
-            const double a1 = time_gf(gf_base,   8, iters);
-            const double b1 = time_gf(gf_planar, 8, iters);
-            const double b2 = time_gf(gf_planar, 4, iters);
-            const double a2 = time_gf(gf_base,   4, iters);
-            const double base_us = 0.5 * (a1 + a2);
-            const double q8p_us  = 0.5 * (b1 + b2);
-            const double bytes   = (double) w_bytes + (double) (sh.K * T + sh.M * T) * sizeof(float);
-
-            const bool pass = exact && dc > 0;
+            const double bytes = (double) w_bytes + (double) (sh.K * T + sh.M * T) * sizeof(float);
+            const bool pass = exact && dc > 0 && timed && base_us > 0.0 && q8p_us > 0.0;
             if (!pass) { ++fails; }
-            printf("Q8P perf %-18s T=%3lld (%5.2f MB): base=%7.2f us (%4.0f GB/s) -> q8p=%7.2f us (%4.0f GB/s) | delta=%+6.1f%% | 0ULP=%s | cnt=+%llu\n",
-                   sh.name, (long long) T, (double) w_bytes / 1e6,
-                   base_us, bytes / (base_us * 1e3),
-                   q8p_us,  bytes / (q8p_us  * 1e3),
-                   (q8p_us / base_us - 1.0) * 100.0,
+            printf("Q8P perf %-18s T=%3lld (%5.2f MB, slots=%3d, n=%d, g=%d): base=%7.2f us (%4.0f GB/s) -> q8p=%7.2f us (%4.0f GB/s) | delta=%+6.1f%% | 0ULP=%s | cnt=+%llu\n",
+                   sh.name, (long long) T, (double) w_bytes / 1e6, n_slots, iters, used_graph,
+                   base_us, base_us > 0.0 ? bytes / (base_us * 1e3) : 0.0,
+                   q8p_us,  q8p_us  > 0.0 ? bytes / (q8p_us  * 1e3) : 0.0,
+                   base_us > 0.0 ? (q8p_us / base_us - 1.0) * 100.0 : 0.0,
                    exact ? "OK" : "FAIL",
                    (unsigned long long) dc);
 
             ggml_backend_buffer_free(buf);
             ggml_free(ctx);
         }
+
+        ggml_backend_buffer_free(wbuf);
+        ggml_free(wctx);
     }
 
     ggml_backend_free(be);
