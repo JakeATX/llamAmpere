@@ -591,6 +591,16 @@ static void test(void) {
             common_set_env("LLAMA_PRESET_MU_WIN0", "off");   // the old kill switch still works
             assert(window({"-np", "4", "--preset", "24dense"}).speculative.draft.attn_window == 4096);
             common_set_env("LLAMA_PRESET_MU_WIN0", "");
+            // the cap touches only the MTP head: a draft file, DSpark or no drafter keeps its window and gets no ladder
+            {
+                const common_params dft = window({"-m", "model_file.gguf", "-md", "draft_file.gguf", "-c", "400000", "-np", "2", "--kv-unified"});
+                assert(dft.speculative.draft.attn_window == 0 && dft.draft_window_ladder.empty());
+                const common_params none = window({"-m", "model_file.gguf", "-c", "400000", "-np", "2", "--kv-unified"});
+                assert(none.speculative.draft.attn_window == 0 && none.draft_window_ladder.empty());
+                const common_params mtp = window({"-m", "model_file.gguf", "-c", "400000", "-np", "2", "--kv-unified",
+                                                  "--spec-type", "draft-mtp"});
+                assert(mtp.speculative.draft.attn_window == 262144 && mtp.draft_window_ladder.empty());
+            }
             // an explicit window wins (no ladder)
             const common_params expl = window({"-np", "4", "--preset", "24dense", "--spec-draft-window", "4096"});
             assert(expl.speculative.draft.attn_window == 4096 && expl.draft_window_ladder.empty());

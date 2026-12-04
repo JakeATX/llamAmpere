@@ -5967,7 +5967,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--spec-draft-window"}, "N",
         "[EXPERIMENTAL] MTP drafter attention window: the drafter attends only to its last N positions plus "
-        "--spec-draft-window-sink sink positions; its KV cache becomes a ring of that size (default: 0 = full attention)",
+        "--spec-draft-window-sink sink positions; its KV cache becomes a ring of that size (default: min(slot ctx, 262144) when "
+        "the MTP head drafts, 0 = full attention; the fit steps down when it does not fit; LLAMA_DRAFT_WINDOW_CAP=off keeps the "
+        "old preset windows)",
         [](common_params & params, int value) {
             params.speculative.draft.attn_window = std::max(0, value);
         }
@@ -5983,7 +5985,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--spec-dspark-window"}, "N",
         "[EXPERIMENTAL] DSpark drafter attention window: its full-attention layers attend only to the last N positions "
         "plus --spec-dspark-window-sink sink positions, and their KV cache becomes a ring of that size instead of the "
-        "full context (default: min(slot ctx, 262144), 0 = full attention; LLAMA_DRAFT_WINDOW_CAP). Needs the plain draft cache (not --spec-draft-sjkvarn)",
+        "full context (default: 0 = full attention). Needs the plain draft cache (not --spec-draft-sjkvarn)",
         [](common_params & params, int value) {
             params.speculative.draft.dspark_window = std::max(0, value);
         }
