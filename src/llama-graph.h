@@ -1245,6 +1245,20 @@ static inline uint32_t llm_graph_ubatch_row_groups(const llama_ubatch & ub) {
     return g;
 }
 
+// fork (Q4ARCH-G4): in-graph MTP prompt pass (LLAMA_MTP_PROMPT_INGRAPH=1)
+struct llm_mtp_ingraph_params {
+    enum mode_t {
+        MODE_OFF  = 0,
+        MODE_SKIP = 1, // prompt ubatch wholly before keep_from: crop last layer to carry row only
+        MODE_KEEP = 2, // prompt ubatch in kept tail: run MTP K/V-only block inside target graph
+    };
+    mode_t mode = MODE_OFF;
+    ggml_tensor * carry = nullptr;                     // persistent F32 [n_embd_nextn, 1] device carry row
+    const llama_memory_context_i * mctx_dft = nullptr; // draft memory context for this ubatch (MODE_KEEP only)
+    const void * mem_dft = nullptr;                    // owning draft memory identity for graph reuse
+    bool crop_to_carry_only = false;                   // MODE_SKIP: crop last layer to carry row (or single last output)
+};
+
 struct llm_graph_params {
     const llama_model * model = nullptr;
 
@@ -1347,6 +1361,7 @@ struct llm_graph_params {
     llm_gdn_state_dst_stats * gdn_state_dst = nullptr;
     // single-card MTP drafter under -sm tensor (GGML_TS_DRAFT_ONE_CARD): model weight -> single-GPU tensor
     const std::unordered_map<const ggml_tensor *, ggml_tensor *> * weight_remap = nullptr;
+    llm_mtp_ingraph_params mtp_ingraph;
 
 
     // return true if the "other" params would result in a graph with the same topology as with the current params
@@ -1448,6 +1463,15 @@ struct llm_graph_params {
         }
 
         if (moe_peer != other.moe_peer) {
+            return false;
+        }
+
+        // fork (Q4ARCH-G4): in-graph MTP prompt pass topology check
+        if (mtp_ingraph.mode != other.mtp_ingraph.mode ||
+            mtp_ingraph.carry != other.mtp_ingraph.carry ||
+            mtp_ingraph.mem_dft != other.mtp_ingraph.mem_dft ||
+            mtp_ingraph.crop_to_carry_only != other.mtp_ingraph.crop_to_carry_only ||
+            (mtp_ingraph.mctx_dft != nullptr) != (other.mtp_ingraph.mctx_dft != nullptr)) {
             return false;
         }
 
@@ -1705,6 +1729,7 @@ struct llm_graph_context {
     const bool mtp_tok_row; // see llm_graph_params
     llm_gdn_state_dst_stats * const gdn_state_dst; // see llm_graph_params
     const std::unordered_map<const ggml_tensor *, ggml_tensor *> * const weight_remap; // see llm_graph_params
+    const llm_mtp_ingraph_params mtp_ingraph; // fork (Q4ARCH-G4): see llm_graph_params
 
     ggml_tensor * remap_weight(ggml_tensor * t) const {
         if (weight_remap == nullptr || t == nullptr) {
@@ -2240,6 +2265,8 @@ struct llm_graph_context {
                     int   il) const;
 
     llm_graph_input_attn_kv * build_attn_inp_kv() const;
+    // fork (Q4ARCH-G4): store-only KV inputs targeting a draft KV cache context
+    llm_graph_input_attn_kv * build_attn_inp_kv_store(const llama_kv_cache_context * mctx_dft) const;
 
     ggml_tensor * build_attn(
             llm_graph_input_attn_kv * inp,

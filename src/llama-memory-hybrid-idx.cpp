@@ -221,6 +221,33 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr 
     return std::make_unique<llama_memory_hybrid_idx_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
 }
 
+// fork (Q4ARCH-G4): prepare one already-split single-seq ubatch on the draft hybrid-idx memory
+llama_memory_context_ptr llama_memory_hybrid_idx::init_single_ubatch(const llama_ubatch & ubatch_in) {
+    if (ubatch_in.n_tokens == 0) {
+        return std::make_unique<llama_memory_hybrid_idx_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
+    }
+
+    std::vector<llama_ubatch> ubatches;
+    ubatches.push_back(ubatch_in);
+
+    if (!get_mem_recr()->prepare(ubatches)) {
+        return std::make_unique<llama_memory_hybrid_idx_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
+    }
+
+    auto heads_attn = get_mem_attn()->prepare(ubatches);
+    if (heads_attn.empty()) {
+        return std::make_unique<llama_memory_hybrid_idx_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
+    }
+
+    llama_kv_cache::slot_info_vec_t heads_idx;
+    if (mem_idx) {
+        heads_idx = heads_attn;
+    }
+
+    return std::make_unique<llama_memory_hybrid_idx_context>(
+            this, std::move(heads_attn), std::move(heads_idx), std::move(ubatches));
+}
+
 llama_memory_context_ptr llama_memory_hybrid_idx::init_full() {
     return std::make_unique<llama_memory_hybrid_idx_context>(this);
 }
