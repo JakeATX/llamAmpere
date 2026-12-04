@@ -15,7 +15,9 @@
 const common_card_preset & common_card_preset_get(const std::string & name, bool headless) {
     static const std::vector<common_card_preset> headless_profiles = [] {
         // Timed ub QC: V07/ASYMCTX/QC_READY_asymctx_24gb.md; ceiling stays bounded by -ub.
-        // Window 4096 and GDN replay are multi-user values: with one slot arg.cpp turns both off unless set
+        // DRAFTCAP (12-04): the draft window default is min(slot ctx, 262144) (arg.cpp); the 4096 below is only the floor
+        // of the fit step-down and the LLAMA_DRAFT_WINDOW_CAP=off value. GDN replay is a multi-user value; one slot turns
+        // it off (and the window 0) unless set
         // explicitly (V07/SPEEDREG). No vocab map here, so a one-slot DSJ drafter resolves the ordered RM24H list.
         common_card_preset large {
             "24dense", "2026-11-19.1", "checked for v0.7.1", "", {

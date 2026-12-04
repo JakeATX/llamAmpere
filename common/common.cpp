@@ -1534,21 +1534,31 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
                 params.card_preset_fit_target ? &verified_free_min : nullptr, has_draft ? &extra_device_bytes : nullptr);
         };
         common_params_fit_status fit_status = run_fit();
-        // fork (MULTI08-WIN0 default, 12-03): 24dense with several slots drafts with window 0 by default (arg.cpp). Keep it
-        // only when the fit with that draft KV still proves the margin at the same context and GPU layers; otherwise go
-        // back to the preset window (pre-fit state restored, fit rerun) and say why. LLAMA_PRESET_MU_WIN0=off skips both.
-        if (params.mu_win0_fallback_window > 0 && params.speculative.draft.attn_window == 0 && (has_draft || spec_mtp)) {
-            const bool win0_fits = fit_status == COMMON_PARAMS_FIT_STATUS_SUCCESS && fit_margins_verified &&
-                cparams.n_ctx >= cparams_before.n_ctx && mparams.n_gpu_layers == mparams_before.n_gpu_layers;
-            if (win0_fits) {
-                COM_INF("card preset 24dense, %d slots: draft window 0 fits (ctx %u kept, margin verified)\n",
-                        params.n_parallel, cparams.n_ctx);
-            } else {
-                COM_WRN("card preset 24dense, %d slots: draft window 0 does not fit (fit %s, margin %s, ctx %u -> %u, gpu layers %d -> %d); "
-                        "back to draft window %d\n", params.n_parallel,
+        // fork (DRAFTCAP, Jake 12-04): the default draft window cap (arg.cpp) may make the draft KV larger than the old
+        // window. Keep it only when the fit with that draft KV still proves the margin at the same context and GPU layers;
+        // otherwise step down the ladder (pre-fit state restored, fit rerun each time) and say why. Last step = old window.
+        if (!params.draft_window_ladder.empty() && (has_draft || spec_mtp)) {
+            const std::vector<int32_t> ladder = params.draft_window_ladder;
+            params.draft_window_ladder.clear();
+            auto fits = [&]() {
+                return fit_status == COMMON_PARAMS_FIT_STATUS_SUCCESS && fit_margins_verified &&
+                    cparams.n_ctx >= cparams_before.n_ctx && mparams.n_gpu_layers == mparams_before.n_gpu_layers;
+            };
+            for (size_t i = 0; i <= ladder.size(); i++) {
+                const int32_t w = params.speculative.draft.attn_window;
+                if (fits()) {
+                    COM_INF("draft window %d fits (ctx %u kept, margin verified)\n", w, cparams.n_ctx);
+                    break;
+                }
+                if (i == ladder.size()) {
+                    COM_WRN("draft window %d: the fit still does not prove the margin (this is the old window)\n", w);
+                    break;
+                }
+                COM_WRN("draft window %d does not fit (fit %s, margin %s, ctx %u -> %u, gpu layers %d -> %d); "
+                        "stepping down to draft window %d\n", w,
                         fit_status == COMMON_PARAMS_FIT_STATUS_SUCCESS ? "ok" : "failed",
                         fit_margins_verified ? "verified" : "not verified", cparams_before.n_ctx, cparams.n_ctx,
-                        mparams_before.n_gpu_layers, mparams.n_gpu_layers, params.mu_win0_fallback_window);
+                        mparams_before.n_gpu_layers, mparams.n_gpu_layers, ladder[i]);
                 mparams = mparams_before;
                 cparams = cparams_before;
                 std::copy(tensor_split_before.begin(), tensor_split_before.end(), params.tensor_split);
@@ -1557,16 +1567,14 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
                 mparams.tensor_split = params.tensor_split;
                 mparams.tensor_buft_overrides = params.tensor_buft_overrides.empty()
                     ? nullptr : params.tensor_buft_overrides.data();
-                params.speculative.draft.attn_window = params.mu_win0_fallback_window;
-                const std::string win0_flag = " --spec-draft-window 0";
-                const size_t pos = params.card_preset_flags.find(win0_flag);
+                params.speculative.draft.attn_window = ladder[i];
+                const std::string old_flag = " --spec-draft-window " + std::to_string(w);
+                const size_t pos = params.card_preset_flags.find(old_flag);
                 if (pos != std::string::npos) {
-                    params.card_preset_flags.replace(pos, win0_flag.size(),
-                        " --spec-draft-window " + std::to_string(params.mu_win0_fallback_window));
+                    params.card_preset_flags.replace(pos, old_flag.size(), " --spec-draft-window " + std::to_string(ladder[i]));
                 }
                 fit_status = run_fit();
             }
-            params.mu_win0_fallback_window = -1;
         }
         if (fit_status == COMMON_PARAMS_FIT_STATUS_SUCCESS && has_draft && extra_device_bytes > 0 &&
                 params.moe_cache_size == 0 && common_moe_cache_auto_reserve_is_default()) {
@@ -1629,13 +1637,13 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
                 mparams.n_gpu_layers, n_cpu_layers);
         }
     }
-    // fork (MULTI08-WIN0 default): the fit did not run (-fit off), so nothing proved the window-0 draft KV fits: keep the preset window
-    if (params.mu_win0_fallback_window > 0 && params.speculative.draft.attn_window == 0) {
-        COM_WRN("card preset 24dense, %d slots: the fit did not check the draft KV (fit off or skipped, or no drafter); "
-                "draft window %d kept (the LLAMA_PRESET_MU_WIN0 default needs the device-memory fit)\n",
-                params.n_parallel, params.mu_win0_fallback_window);
-        params.speculative.draft.attn_window = params.mu_win0_fallback_window;
-        params.mu_win0_fallback_window = -1;
+    // fork (DRAFTCAP): the fit did not check the larger default draft KV (fit off or skipped): keep the old window
+    if (!params.draft_window_ladder.empty()) {
+        const int32_t old = params.draft_window_ladder.back();
+        COM_WRN("draft window %d -> %d: the device-memory fit did not check the larger draft KV (fit off or skipped, or "
+                "no drafter); the default draft window cap needs the fit\n", params.speculative.draft.attn_window, old);
+        params.speculative.draft.attn_window = old;
+        params.draft_window_ladder.clear();
     }
 }
 
