@@ -91,6 +91,7 @@ static void ggml_cuda_q8p_to_blocks(const ggml_tensor * t) {
 #include "ggml-cuda/sum.cuh"
 #include "ggml-cuda/sumrows.cuh"
 #include "ggml-cuda/top-k.cuh"
+#include "ggml-cuda/qsa-pool-update.cuh"
 #include "ggml-cuda/mean.cuh"
 #include "ggml-cuda/tsembd.cuh"
 #include "ggml-cuda/topk-moe.cuh"
@@ -5766,6 +5767,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_LOOP_GATE:
             ggml_cuda_loop_gate(ctx, dst);
             break;
+        case GGML_OP_QSA_POOL_UPDATE:
+            ggml_cuda_qsa_pool_update(ctx, dst);
+            break;
         case GGML_OP_LSA_PREFETCH:
             ggml_cuda_lsa_prefetch(ctx, dst); // no-op unless the body has record-page slots
             break;
@@ -6491,6 +6495,7 @@ static bool ggml_cuda_borrowed_plan(ggml_backend_cuda_context & ctx, const ggml_
             case GGML_OP_UNARY:
             case GGML_OP_DSV4_HC_PRE:
             case GGML_OP_DSV4_HC_UP:
+            case GGML_OP_QSA_POOL_UPDATE:
                 break;
             case GGML_OP_DSV4_HC_DOWN: {
                 // hc-fused.cu: split-K partials [n_chunks][n_rows][T] and chunk sums of squares [n_chunks][T]
@@ -6752,7 +6757,7 @@ static void ggml_backend_cuda_upload_flush(ggml_backend_t backend) {
 
 static bool ggml_backend_cuda_upload_host_small(ggml_backend_t backend, const void * src, ggml_tensor * dst, size_t size) {
     if (!backend || !ggml_backend_is_cuda(backend) || !src || !dst || !dst->data || size == 0 ||
-            size > ggml_cuda_upload_ring::RING_BYTES / 8) {
+            size > ggml_cuda_upload_ring::RING_BYTES / 4) {
         return false;
     }
     if (ggml_cuda_nvfp4_planar_any(dst)) {
@@ -8721,8 +8726,9 @@ static const ggml_tensor * ggml_cuda_lid_gather_source(const ggml_cgraph * cgrap
     const ggml_tensor * q = lid->src[0];
     const ggml_tensor * k = lid->src[1];
     if (q == nullptr || k == nullptr || q->type != GGML_TYPE_F32 || k->type != GGML_TYPE_F32 ||
-        q->ne[0] != 128 || q->ne[1] != 4 || q->ne[2] >= 8 || q->ne[3] != 1 ||
-        k->ne[0] != 128 || k->ne[1] != 1 || k->ne[3] != 1 || k->nb[0] != sizeof(float)) {
+        (q->ne[0] != 128 && q->ne[0] != 256) || (q->ne[1] != 4 && q->ne[1] != 16) ||
+        q->ne[2] >= 8 || q->ne[3] != 1 ||
+        k->ne[0] != q->ne[0] || k->ne[1] != 1 || k->ne[3] != 1 || k->nb[0] != sizeof(float)) {
         return nullptr;
     }
     const ggml_tensor * t = k;
@@ -8740,14 +8746,16 @@ static const ggml_tensor * ggml_cuda_lid_gather_source(const ggml_cgraph * cgrap
     if (G->op != GGML_OP_GET_ROWS || G->type != GGML_TYPE_F32 || G->view_src != nullptr ||
         (G->flags & GGML_TENSOR_FLAG_OUTPUT) || (G->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
         ggml_cuda_gdn_state_read_uses(cgraph, G) != 1 || !ggml_is_contiguous(G) ||
-        G->ne[0] != 128 || G->ne[1] != k->ne[2] || G->ne[2] != 1 || G->ne[3] != 1) {
+        G->ne[0] != q->ne[0] || G->ne[1] != k->ne[2] || G->ne[2] != 1 || G->ne[3] != 1) {
         return nullptr;
     }
     const ggml_tensor * cache = G->src[0];
     const ggml_tensor * rows  = G->src[1];
-    if (cache == nullptr || rows == nullptr || cache->type != GGML_TYPE_F16 || rows->type != GGML_TYPE_I32 ||
-        cache->ne[0] != 128 || cache->ne[2] != 1 || cache->ne[3] != 1 ||
-        cache->nb[0] != sizeof(half) || cache->nb[1] % 16 != 0 ||
+    if (cache == nullptr || rows == nullptr ||
+        (cache->type != GGML_TYPE_F16 && cache->type != GGML_TYPE_Q8_0) || rows->type != GGML_TYPE_I32 ||
+        cache->ne[0] != q->ne[0] || cache->ne[2] != 1 || cache->ne[3] != 1 ||
+        cache->nb[0] != ggml_type_size(cache->type) ||
+        cache->nb[1] % (cache->type == GGML_TYPE_F16 ? 16 : sizeof(ggml_fp16_t)) != 0 ||
         rows->ne[0] != G->ne[1] || rows->ne[1] != 1 || rows->ne[2] != 1 || rows->ne[3] != 1 ||
         rows->nb[0] != sizeof(int32_t)) {
         return nullptr;
@@ -8786,8 +8794,9 @@ static void ggml_cuda_lid_gather_plan(ggml_backend_cuda_context * cuda_ctx, cons
         }
         const ggml_tensor * cache = G->src[0];
         const ggml_tensor * rows  = G->src[1];
+        const size_t align = cache->type == GGML_TYPE_F16 ? 16 : sizeof(ggml_fp16_t);
         if (cache->data == nullptr || rows->data == nullptr || lid->data == nullptr ||
-            ((uintptr_t) cache->data) % 16 != 0) {
+            ((uintptr_t) cache->data) % align != 0) {
             continue;
         }
         bool ok = true;
@@ -8812,6 +8821,7 @@ static void ggml_cuda_lid_gather_plan(ggml_backend_cuda_context * cuda_ctx, cons
         e.base       = (const char *) cache->data;
         e.rows       = (const int32_t *) rows->data;
         e.row_stride = cache->nb[1];
+        e.cache_type = cache->type;
         cuda_ctx->lid_gathers.push_back(e);
     }
 }
@@ -22739,7 +22749,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             // most, not a streamed tensor. Block KV streaming builds that index in pinned host
             // memory so the copy engine can consume it, so rejecting it here would push every
             // streamed KV write to the CPU. The value and destination sources are not admitted.
-            if (op->op == GGML_OP_SET_ROWS && i == 1) {
+            if ((op->op == GGML_OP_SET_ROWS && i == 1) ||
+                (op->op == GGML_OP_QSA_POOL_UPDATE && (i >= 2 && i <= 4))) {
                 continue;
             }
             // A MoE expert stack is the one weight that is not really streamed: a token routes to
@@ -22761,7 +22772,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         const auto * src = op->src[i];
         if (src && src->buffer && ggml_backend_buft_is_cuda_qsa_raw_host(src->buffer->buft) &&
             (src->buffer->buft->device != dev || !(ggml_op_is_empty(op->op) ||
-             (i == 0 && (op->op == GGML_OP_GET_ROWS || op->op == GGML_OP_SET_ROWS))))) {
+             (i == 0 && (op->op == GGML_OP_GET_ROWS || op->op == GGML_OP_SET_ROWS || op->op == GGML_OP_QSA_POOL_UPDATE))))) {
             return false; // never stream the mapped history: only named rows cross the bus
         }
         if (src && src->buffer && ggml_cuda_qsa_resident_is_buft(src->buffer->buft)) {
@@ -23375,6 +23386,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return ggml_cuda_depth_mix_supported(op);
         case GGML_OP_LOOP_GATE:
             return ggml_cuda_loop_gate_op_supported(op);
+        case GGML_OP_QSA_POOL_UPDATE:
+            return ggml_cuda_qsa_pool_update_supported(op);
         case GGML_OP_LSA_PREFETCH:
             return true;
         case GGML_OP_MOE_OG_SLOTS:

@@ -1164,6 +1164,8 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
                 GGML_ASSERT(src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_NONE);
             } else if (tensor->op == GGML_OP_SET_ROWS) {
                 GGML_ASSERT(src_ss[2].axis == GGML_BACKEND_SPLIT_AXIS_NONE);
+            } else if (tensor->op == GGML_OP_QSA_POOL_UPDATE) {
+                GGML_ASSERT(src_ss[5].axis == GGML_BACKEND_SPLIT_AXIS_NONE);
             } else if (tensor->op == GGML_OP_SET || tensor->op == GGML_OP_ACC) {
                 GGML_ASSERT(src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_NONE);
             }
@@ -1401,6 +1403,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             } break;
             case GGML_OP_DEPTH_MIX:
             case GGML_OP_LOOP_GATE:
+            case GGML_OP_QSA_POOL_UPDATE:
             case GGML_OP_LSA_BLOCK_SELECT:
             case GGML_OP_LSA_COMP_MERGE:
             case GGML_OP_LSA_UNIT_LSE: {

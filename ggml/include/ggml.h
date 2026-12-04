@@ -511,6 +511,7 @@ extern "C" {
         GGML_OP_LSA_R2_MASS,
         GGML_OP_DEPTH_MIX,
         GGML_OP_LOOP_GATE,
+        GGML_OP_QSA_POOL_UPDATE,
 
         GGML_OP_UNARY,
 
@@ -3100,6 +3101,31 @@ extern "C" {
             struct ggml_tensor  * k,
             struct ggml_tensor  * weights,
             struct ggml_tensor  * mask);
+
+    // Fused QSA k-pool update: mean over kpool raw rows -> RMSNorm -> RoPE -> scatter into pooled cache.
+    // Writes pooled rows in-place through the returned view tensor; skips entries with dst_rows[p] < 0.
+    GGML_API struct ggml_tensor * ggml_qsa_pool_update(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * pooled,
+            struct ggml_tensor  * raw,
+            struct ggml_tensor  * norm_w,
+            struct ggml_tensor  * src_idxs,
+            struct ggml_tensor  * dst_rows,
+            struct ggml_tensor  * pos,
+            struct ggml_tensor  * freq_factors,
+            float                 eps_norm,
+            int32_t               n_dims,
+            int32_t               rope_mode,
+            int32_t               n_ctx_orig,
+            float                 freq_base,
+            float                 freq_scale,
+            float                 ext_factor,
+            float                 attn_factor,
+            float                 beta_fast,
+            float                 beta_slow,
+            const int32_t       * sections,
+            int32_t               n_offs,
+            bool                  truncate);
 
     // DeepSeek V4 hyper-connections (ref. https://arxiv.org/pdf/2512.24880)
     //

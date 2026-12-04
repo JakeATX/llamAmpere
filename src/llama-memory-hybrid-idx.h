@@ -83,6 +83,8 @@ public:
 
     bool has_compact_pool() const { return compact_pool; }
     bool has_host_raw() const { return host_raw; }
+    bool has_pool_q8() const { return pool_q8; }
+    uint32_t get_compact_capacity() const { return compact_capacity; }
     ggml_tensor * get_pool_storage(int32_t il) const;
 
     // The model's indexer pool size.
@@ -123,6 +125,8 @@ private:
     // fork: raw rows remain available for arbitrary sequence edits and rollback.
     bool compact_pool = false;
     bool host_raw = false;
+    bool pool_q8 = false;
+    uint32_t compact_capacity = 0;
     std::vector<ggml_tensor *> pool_storage;
     std::vector<std::pair<ggml_context_ptr, ggml_backend_buffer_ptr>> pool_buffers;
 
@@ -151,6 +155,8 @@ public:
         ggml_tensor * gather_key_gate(ggml_tensor * idxs) const;
         ggml_tensor * scatter_pooled(ggml_tensor * values, ggml_tensor * idxs) const;
         ggml_tensor * gather_pooled(ggml_tensor * idxs) const;
+        ggml_tensor * get_key_gate() const { return key_gate; }
+        ggml_tensor * get_pooled() const { return pooled; }
         int64_t get_n_cells() const { return pooled->ne[1]; }
         ggml_backend_buffer_type_t get_pool_buffer_type() const {
             return ggml_backend_buffer_get_type(pooled->buffer);
@@ -215,6 +221,7 @@ public:
     const llama_kv_cache_context * get_idx() const;
     bool has_compact_pool() const { return mem && mem->has_compact_pool(); }
     bool has_host_raw() const { return mem && mem->has_host_raw(); }
+    bool has_pool_q8() const { return mem && mem->has_pool_q8(); }
 
     // streams in the current slot info, the `ns` of get_k/get_v; 1 if unified
     uint32_t get_n_stream() const;
@@ -227,19 +234,19 @@ public:
     // new_pool_pos (I32 [4*n_new]): M-RoPE position of each new pool's first member, for pooled keys rotated at pooling time
     void set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
                          ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
-                         const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr) const;
+                         const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr, bool pad_neg1 = false) const;
 
     // fork: no-output Qwen4exp MTP graphs need only the fresh pool writes. Requires the incremental layout.
     bool use_kpool_store_only() const;
     void set_input_kpool_store(ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
-                               const llama_ubatch * ubatch, ggml_tensor * new_pool_pos) const;
+                               const llama_ubatch * ubatch, ggml_tensor * new_pool_pos, bool pad_neg1 = false) const;
 
 private:
-    void compact_pool_inputs(ggml_tensor * pool_cells, ggml_tensor * new_pool_rep) const;
+    void compact_pool_inputs(ggml_tensor * pool_cells, ggml_tensor * new_pool_rep, bool pad_neg1) const;
 
     void set_input_kpool_impl(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
                              ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
-                             const llama_ubatch * ubatch, ggml_tensor * new_pool_pos, bool incremental) const;
+                             const llama_ubatch * ubatch, ggml_tensor * new_pool_pos, bool incremental, bool pad_neg1 = false) const;
 
     llama_memory_hybrid_idx * mem = nullptr;
 
