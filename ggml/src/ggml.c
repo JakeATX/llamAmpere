@@ -8389,6 +8389,8 @@ struct ggml_tensor * ggml_top_k_rows_packed(
     GGML_ASSERT(n_res > 0 && n_res <= INT32_MAX && n_res % 256 == 0);
     GGML_ASSERT(n_group >= 1 && n_group <= 32);
     GGML_ASSERT(top_k->ne[1] % n_group == 0);
+    // Callers needing exact retention size n_res >= min(n_kv, n_group*(K*kpool + n_extra));
+    // any excess beyond n_res deterministically truncates to the lowest n_res cell ids.
 
     if (score) {
         GGML_ASSERT(score->type == GGML_TYPE_F32 && ggml_is_contiguous_rows(score));

@@ -42,11 +42,16 @@ inline bool llama_draft_vocab_aif_head(ggml_type t) {
     return t == GGML_TYPE_AIF25_U || t == GGML_TYPE_AIF25_U2 || t == GGML_TYPE_AIF175_U2 || t == GGML_TYPE_AIF25_U2_512;
 }
 
+// Shipped AmpInt+ v1 16-row slab formats (preserved for Inkling 2 Mini identity).
+inline bool llama_is_ai_v1_slab_type(ggml_type t) {
+    return ggml_ai4_rate(t) != 0 || ggml_ait_rate(t) != 0 || t == GGML_TYPE_AI65NL;
+}
+
 // Shipped AmpInt+ v1 and upcoming v2 16-row slab formats (no row-major to_float).
 inline bool llama_is_ai_slab_type(ggml_type t) {
-    return ggml_ai4_rate(t) != 0 || ggml_ait_rate(t) != 0 || ggml_ai4v2_rate(t) != 0 ||
+    return llama_is_ai_v1_slab_type(t) || ggml_ai4v2_rate(t) != 0 ||
            llama_draft_vocab_aif_head(t) ||
-           t == GGML_TYPE_AI65NL || t == GGML_TYPE_AI8H ||
+           t == GGML_TYPE_AI8H ||
            t == GGML_TYPE_AIF25_V3 || t == GGML_TYPE_AIF25_V3_128;
 }
 
@@ -73,7 +78,7 @@ inline bool llama_draft_vocab_full_head(const ggml_tensor * head) {
         return llama_draft_vocab_aihead_mode() == 2;
     }
     const char * env = std::getenv("LLAMA_DRAFT_VOCAB_FULL_HEAD");
-    return env && std::atoi(env) == 1 && head && llama_is_ai_slab_type(head->type);
+    return env && std::atoi(env) == 1 && head && llama_is_ai_v1_slab_type(head->type);
 }
 
 inline ggml_tensor * llama_draft_vocab_gather_logits(

@@ -3238,6 +3238,8 @@ extern "C" {
     // Pack top-k pool/block cell selections + optional tail cells into per-group deduplicated,
     // ascending cell lists [n_res], optional 1-bit row masks [n_res/32, n_group], and exact
     // live counts [1] in a plane-major I32 buffer: [sel_rows | sel_bits? | counts].
+    // Contract: callers that require lossless packing must choose n_res >= min(n_kv, n_group*(K*kpool + n_extra)).
+    // If distinct selected cells exceed n_res, both CPU and CUDA truncate by keeping the smallest n_res cell ids.
     GGML_API struct ggml_tensor * ggml_top_k_rows_packed(
             struct ggml_context * ctx,
             struct ggml_tensor  * top_k,

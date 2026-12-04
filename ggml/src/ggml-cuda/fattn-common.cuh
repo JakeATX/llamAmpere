@@ -1647,8 +1647,8 @@ static __global__ void flash_attn_stream_k_fixup_uniform(
         const float diff_val = max_val - max_val_new;
         const float diff_add = tmp.x   - max_val_new;
 
-        const float scale_val = rowsum > 0.0f && diff_val >= SOFTMAX_FTZ_THRESHOLD ? expf(diff_val) : 0.0f;
-        const float scale_add = tmp.y  > 0.0f && diff_add >= SOFTMAX_FTZ_THRESHOLD ? expf(diff_add) : 0.0f;
+        const float scale_val = !(rowsum == 0.0f) && diff_val >= SOFTMAX_FTZ_THRESHOLD ? expf(diff_val) : 0.0f;
+        const float scale_add = !(tmp.y  == 0.0f) && diff_add >= SOFTMAX_FTZ_THRESHOLD ? expf(diff_add) : 0.0f;
 
         dst_val = (scale_val == 0.0f ? 0.0f : scale_val*dst_val) + (scale_add == 0.0f ? 0.0f : scale_add*dst_add);
         rowsum  = scale_val*rowsum  + scale_add*tmp.y;
@@ -1658,11 +1658,11 @@ static __global__ void flash_attn_stream_k_fixup_uniform(
 
     if (lse != nullptr && tid == 0) {
         const int row = (sequence*ne01 + jt*query_layout::token_step + j)*ne02 + zt_Q + c;
-        lse[row] = rowsum > 0.0f ? max_val + logf(rowsum) : -INFINITY;
+        lse[row] = rowsum == 0.0f ? -INFINITY : max_val + logf(rowsum);
     }
 
     // Write back final result:
-    *dst = rowsum > 0.0f ? dst_val / rowsum : 0.0f;
+    *dst = rowsum == 0.0f ? 0.0f : dst_val / rowsum;
 }
 
 // General fixup kernel for the case where the number of blocks per tile is not uniform across tiles
@@ -1756,8 +1756,8 @@ static __global__ void flash_attn_stream_k_fixup_general(
         const float diff_val = max_val - max_val_new;
         const float diff_add = tmp.x   - max_val_new;
 
-        const float scale_val = rowsum > 0.0f && diff_val >= SOFTMAX_FTZ_THRESHOLD ? expf(diff_val) : 0.0f;
-        const float scale_add = tmp.y  > 0.0f && diff_add >= SOFTMAX_FTZ_THRESHOLD ? expf(diff_add) : 0.0f;
+        const float scale_val = !(rowsum == 0.0f) && diff_val >= SOFTMAX_FTZ_THRESHOLD ? expf(diff_val) : 0.0f;
+        const float scale_add = !(tmp.y  == 0.0f) && diff_add >= SOFTMAX_FTZ_THRESHOLD ? expf(diff_add) : 0.0f;
 
         dst_val = (scale_val == 0.0f ? 0.0f : scale_val*dst_val) + (scale_add == 0.0f ? 0.0f : scale_add*dst_add);
         rowsum  = scale_val*rowsum  + scale_add*tmp.y;
@@ -1773,7 +1773,7 @@ static __global__ void flash_attn_stream_k_fixup_general(
     }
 
     // Write back final result:
-    *dst = rowsum > 0.0f ? dst_val / rowsum : 0.0f;
+    *dst = rowsum == 0.0f ? 0.0f : dst_val / rowsum;
 }
 
 // bounded: [FA-BMERGE] GGML_CUDA_FA_BOUNDED_MERGE=1 (default off): skip parallel blocks with no visible key (l == 0, their
@@ -1848,7 +1848,7 @@ static __global__ void flash_attn_combine_results(
         ggml_cuda_l2_discard_range(VKQ_meta, (int64_t) parallel_blocks*sizeof(float2), tid, D);
     }
     if (lse != nullptr && tid == 0) { // fork: [H, T, S] row log-sum-exp, same row order as dst
-        lse[j_dst_unrolled] = VKQ_denominator > 0.0f ? kqmax + logf(VKQ_denominator) : -INFINITY;
+        lse[j_dst_unrolled] = VKQ_denominator == 0.0f ? -INFINITY : kqmax + logf(VKQ_denominator);
     }
 
     if (VKQ_denominator == 0.0f) {

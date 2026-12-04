@@ -9154,7 +9154,14 @@ void ggml_compute_forward_argsort(
 struct cmp_top_k {
     const float * data;
     bool operator()(int32_t a, int32_t b) const {
-        return data[a] > data[b];
+        const float da = data[a];
+        const float db = data[b];
+        const bool na = std::isnan(da);
+        const bool nb = std::isnan(db);
+        if (na != nb) {
+            return nb;
+        }
+        return !na && da > db;
     }
 };
 
@@ -15481,6 +15488,8 @@ void ggml_compute_forward_top_k_rows_packed(
         std::sort(all_cells.begin(), all_cells.end());
         all_cells.erase(std::unique(all_cells.begin(), all_cells.end()), all_cells.end());
 
+        // Documented contract: if distinct cells exceed n_res, keep the smallest n_res cell ids
+        // (matches top_k_rows_packed_kernel sort + truncation).
         const int32_t cnt = (int32_t) std::min<size_t>(all_cells.size(), (size_t) n_res);
         int32_t * dst_r = out_rows + grp * n_res;
         for (int32_t i = 0; i < cnt; ++i) {

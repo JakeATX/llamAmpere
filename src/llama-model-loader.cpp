@@ -1807,9 +1807,6 @@ llama_model_loader::llama_model_loader(
             llama_moe_arena_apply_flashnext_defaults();
         }
     }
-    if (llm_kv.arch == LLM_ARCH_QWEN4EXP) {
-        llama_qwen4exp_apply_runtime_defaults();
-    }
 }
 
 std::string llama_model_loader::get_arch_name() const {

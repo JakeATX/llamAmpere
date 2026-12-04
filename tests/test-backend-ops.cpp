@@ -21729,42 +21729,99 @@ struct test_flash_attn_ext_kv_rows : public test_case {
     const int64_t kv;       // list length per slice
     const int64_t nb;       // queries per slice
     const int64_t n_slices;
-    const ggml_type type_KV;
+    const ggml_type type_K;
+    const ggml_type type_V;
+    const int  mask_mode;   // 0 = F16, 1 = I32 bitmask, 2 = nullptr
+    const bool use_counts;  // attach ggml_flash_attn_ext_set_kv_rows_counts
+    const bool sj_kvarn;    // attach SJ-KVaRN 4/4 body+desc (S=128, G=128, cap=512)
+
+    static constexpr int64_t sj_S = 128;
+    static constexpr int64_t sj_G = 128;
+    static constexpr int64_t sj_ng = 4;
+    static constexpr int64_t sj_B = sj_S + sj_ng * sj_G; // 640
+    static constexpr int64_t sj_N = sj_B + 256;          // 896
+    static constexpr int64_t sj_cap = 512;
 
     std::vector<int32_t> rows;
+    std::vector<int32_t> counts_vec;
 
     std::string vars() override {
-        return VARS_TO_STR8(hs, nh, gqa, n_cells, kv, nb, n_slices, type_KV);
+        std::string s = VARS_TO_STR8(hs, nh, gqa, n_cells, kv, nb, n_slices, type_K);
+        if (type_V != type_K || mask_mode != 0 || use_counts || sj_kvarn) {
+            s += ",type_V=" + std::string(ggml_type_name(type_V)) +
+                 ",mm=" + std::to_string(mask_mode) +
+                 ",cnt=" + std::to_string(use_counts ? 1 : 0) +
+                 ",sj=" + std::to_string(sj_kvarn ? 1 : 0);
+        }
+        return s;
     }
 
     double max_nmse_err() override {
+        if (sj_kvarn || type_K != GGML_TYPE_F16 || type_V != GGML_TYPE_F16) {
+            return 1e-3;
+        }
         return 5e-4;
     }
 
     test_flash_attn_ext_kv_rows(int64_t hs = 256, int64_t nh = 2, int64_t gqa = 8, int64_t n_cells = 2048, int64_t kv = 512,
-                                int64_t nb = 8, int64_t n_slices = 4, ggml_type type_KV = GGML_TYPE_F16)
-        : hs(hs), nh(nh), gqa(gqa), n_cells(n_cells), kv(kv), nb(nb), n_slices(n_slices), type_KV(type_KV) {}
+                                int64_t nb = 8, int64_t n_slices = 4, ggml_type type_K = GGML_TYPE_F16,
+                                ggml_type type_V = GGML_TYPE_COUNT, int mask_mode = 0, bool use_counts = false, bool sj_kvarn = false)
+        : hs(hs), nh(nh), gqa(gqa), n_cells(n_cells), kv(kv), nb(nb), n_slices(n_slices),
+          type_K(type_K), type_V(type_V == GGML_TYPE_COUNT ? type_K : type_V),
+          mask_mode(mask_mode), use_counts(use_counts), sj_kvarn(sj_kvarn) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hs, nb, nh*gqa, n_slices);
         ggml_set_name(q, "q");
 
-        // cache layout [hs, nh, n_cells], shared by all slices
-        ggml_tensor * k0 = ggml_new_tensor_3d(ctx, type_KV, hs, nh, n_cells);
-        ggml_tensor * v0 = ggml_new_tensor_3d(ctx, type_KV, hs, nh, n_cells);
-        ggml_set_name(k0, "k0");
-        ggml_set_name(v0, "v0");
+        ggml_tensor * k = nullptr;
+        ggml_tensor * v = nullptr;
+        ggml_tensor * body = nullptr;
+        ggml_tensor * desc = nullptr;
+        if (sj_kvarn) {
+            k = ggml_new_tensor_4d(ctx, type_K, hs, sj_S + sj_cap, nh, 1);
+            v = ggml_new_tensor_4d(ctx, type_V, hs, sj_S + sj_cap, nh, 1);
+            ggml_set_name(k, "k");
+            ggml_set_name(v, "v");
 
-        ggml_tensor * k = ggml_permute(ctx, k0, 0, 2, 1, 3);
-        ggml_tensor * v = ggml_permute(ctx, v0, 0, 2, 1, 3);
+            const int64_t rec_b = (int64_t) ggml_sj_kvarn_rec_bytes(hs, sj_G, 4, 4);
+            body = ggml_new_tensor_1d(ctx, GGML_TYPE_I8, rec_b * nh * sj_ng);
+            body->op_params[7] = GGML_TYPE_F32;
+            ggml_set_name(body, "body");
+            desc = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, GGML_SJKVARN_DESC_N_ENTRIES);
+            ggml_set_name(desc, "desc");
+        } else {
+            // cache layout [hs, nh, n_cells], shared by all slices
+            ggml_tensor * k0 = ggml_new_tensor_3d(ctx, type_K, hs, nh, n_cells);
+            ggml_tensor * v0 = ggml_new_tensor_3d(ctx, type_V, hs, nh, n_cells);
+            ggml_set_name(k0, "k0");
+            ggml_set_name(v0, "v0");
 
-        ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1, n_slices);
-        ggml_set_name(m, "m");
+            k = ggml_permute(ctx, k0, 0, 2, 1, 3);
+            v = ggml_permute(ctx, v0, 0, 2, 1, 3);
+        }
+
+        ggml_tensor * m = nullptr;
+        if (mask_mode == 0) {
+            m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1, n_slices);
+            ggml_set_name(m, "m");
+        } else if (mask_mode == 1) {
+            m = new_tensor_kq_mask_packed(ctx, kv, nb, 1, n_slices);
+            ggml_set_name(m, "m");
+        }
 
         ggml_tensor * r = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kv, n_slices);
         ggml_set_name(r, "r");
 
-        ggml_tensor * out = ggml_flash_attn_ext_rows(ctx, q, k, v, m, r, 1.0f/sqrtf(hs), 0.0f, 0.0f);
+        ggml_tensor * out = ggml_flash_attn_ext_rows(ctx, q, k, v, m, r, 1.0f/sqrtf((float) hs), 0.0f, 0.0f);
+        if (sj_kvarn) {
+            ggml_flash_attn_ext_set_sj_kvarn(out, body, desc, 4, 4, (int32_t) ((sj_N + 255) / 256) * 256);
+        }
+        if (use_counts) {
+            ggml_tensor * cnt = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_slices);
+            ggml_set_name(cnt, "counts");
+            ggml_flash_attn_ext_set_kv_rows_counts(out, cnt);
+        }
         ggml_prec_set_acc(out, GGML_PREC_F32);
         ggml_set_name(out, "out");
 
@@ -21772,19 +21829,32 @@ struct test_flash_attn_ext_kv_rows : public test_case {
     }
 
     void initialize_tensors(ggml_context * ctx) override {
-        std::mt19937 gen(0x6B76);
+        std::mt19937 gen(0x6B76 + (uint32_t) mask_mode * 31u + (sj_kvarn ? 7u : 0u));
+        auto uni = [&](float lo, float hi) { return lo + (hi - lo) * (float) (gen() / 4294967296.0); };
 
-        // per slice: distinct random cells, the tail of the list is padding
-        rows.assign(kv*n_slices, -1);
-        std::vector<int32_t> order(n_cells);
+        counts_vec.resize((size_t) n_slices);
+        rows.assign((size_t) (kv * n_slices), -1);
+        const int64_t pool_n = sj_kvarn ? sj_N : n_cells;
+        std::vector<int32_t> order((size_t) pool_n);
         for (int64_t s = 0; s < n_slices; ++s) {
-            for (int64_t i = 0; i < n_cells; ++i) {
-                order[i] = i;
+            for (int64_t i = 0; i < pool_n; ++i) {
+                order[(size_t) i] = (int32_t) i;
             }
             std::shuffle(order.begin(), order.end(), gen);
-            const int64_t n_used = std::min<int64_t>(n_cells, kv - (s*37) % std::max<int64_t>(1, kv/2));
+            const int64_t n_used = std::min<int64_t>(pool_n, std::max<int64_t>(16,
+                (s % 2 == 0) ? (kv - ((s * 37 + 13) % std::max<int64_t>(1, kv / 2)))
+                             : (kv / 3 + ((s * 17) % std::max<int64_t>(1, kv / 3)))));
+            counts_vec[(size_t) s] = (int32_t) n_used;
             for (int64_t i = 0; i < n_used; ++i) {
-                rows[s*kv + i] = order[i];
+                if (sj_kvarn && i > 8 && (i % 19 == 0)) {
+                    // Explicit -1 and >= N OOB entries inside live slice count to test B-M4 culling when mask == nullptr
+                    rows[(size_t) (s * kv + i)] = (i % 38 == 0) ? -1 : (int32_t) (sj_N + (i % 7));
+                } else {
+                    rows[(size_t) (s * kv + i)] = order[(size_t) i];
+                }
+            }
+            if (sj_kvarn && !use_counts && n_used < kv) {
+                rows[(size_t) (s * kv + n_used)] = (int32_t) sj_N;
             }
         }
 
@@ -21794,21 +21864,90 @@ struct test_flash_attn_ext_kv_rows : public test_case {
             }
             if (strcmp(t->name, "r") == 0) {
                 ggml_backend_tensor_set(t, rows.data(), 0, rows.size()*sizeof(int32_t));
-            } else if (strcmp(t->name, "m") == 0) {
-                std::vector<float> f(ggml_nelements(t));
-                std::uniform_real_distribution<float> dis(-1.0f, 1.0f);
-                for (int64_t s = 0; s < n_slices; ++s) {
-                    for (int64_t j = 0; j < nb; ++j) {
-                        for (int64_t i = 0; i < kv; ++i) {
-                            const bool pad = rows[s*kv + i] < 0;
-                            const bool drop = (i + 3*j + 5*s) % 11 == 0;
-                            f[(s*nb + j)*kv + i] = pad || drop ? -INFINITY : dis(gen);
-                        }
+            } else if (strcmp(t->name, "counts") == 0) {
+                ggml_backend_tensor_set(t, counts_vec.data(), 0, counts_vec.size()*sizeof(int32_t));
+            } else if (strcmp(t->name, "desc") == 0) {
+                std::vector<int32_t> dd((size_t) GGML_SJKVARN_DESC_N_ENTRIES, 0);
+                dd[GGML_SJKVARN_DESC_S]         = (int32_t) sj_S;
+                dd[GGML_SJKVARN_DESC_CAP]       = (int32_t) sj_cap;
+                dd[GGML_SJKVARN_DESC_B]         = (int32_t) sj_B;
+                dd[GGML_SJKVARN_DESC_N]         = (int32_t) sj_N;
+                dd[GGML_SJKVARN_DESC_QPOS0]     = (int32_t) (sj_N - nb);
+                dd[GGML_SJKVARN_DESC_G]         = (int32_t) sj_G;
+                dd[GGML_SJKVARN_DESC_D]         = (int32_t) hs;
+                dd[GGML_SJKVARN_DESC_RECBYTES]  = (int32_t) ggml_sj_kvarn_rec_bytes(hs, sj_G, 4, 4);
+                dd[GGML_SJKVARN_DESC_HKV]       = (int32_t) nh;
+                dd[GGML_SJKVARN_DESC_BODY_TYPE] = GGML_TYPE_F32;
+                dd[GGML_SJKVARN_DESC_TYPE_K]    = type_K;
+                dd[GGML_SJKVARN_DESC_TYPE_V]    = type_V;
+                dd[GGML_SJKVARN_DESC_SINK_TYPE] = 0;
+                ggml_backend_tensor_set(t, dd.data(), 0, dd.size()*sizeof(int32_t));
+            } else if (strcmp(t->name, "body") == 0) {
+                const size_t k_row = (size_t) hs / 2, v_row = (size_t) hs / 2;
+                const size_t v_payload = k_row * sj_G;
+                const size_t k_scale = v_payload + v_row * sj_G;
+                const size_t k_zero  = k_scale + 2 * (size_t) hs;
+                const size_t k_tok   = k_zero  + 2 * (size_t) hs;
+                const size_t v_ch    = k_tok   + 2 * (size_t) sj_G;
+                const size_t v_scale = v_ch    + 2 * (size_t) hs;
+                const size_t v_zero  = v_scale + 2 * (size_t) sj_G;
+                const int64_t rec_b  = (int64_t) (v_zero + 2 * (size_t) sj_G);
+                GGML_ASSERT(rec_b == (int64_t) ggml_sj_kvarn_rec_bytes(hs, sj_G, 4, 4));
+                std::vector<uint8_t> buf((size_t) rec_b * nh * sj_ng);
+                auto put = [&](uint8_t * rec, size_t off, float x) {
+                    const ggml_fp16_t h = ggml_fp32_to_fp16(x);
+                    memcpy(rec + off, &h, 2);
+                };
+                for (int64_t rec_i = 0; rec_i < nh * sj_ng; ++rec_i) {
+                    uint8_t * rec = buf.data() + (size_t) rec_i * (size_t) rec_b;
+                    for (size_t i = 0; i < k_scale; ++i) {
+                        rec[i] = (uint8_t) (gen() & 0xFFu);
+                    }
+                    for (int64_t d = 0; d < hs; ++d) {
+                        put(rec, k_scale + 2 * (size_t) d, uni(0.02f, 0.08f));
+                        put(rec, k_zero  + 2 * (size_t) d, uni(-0.6f, -0.2f));
+                        put(rec, v_ch    + 2 * (size_t) d, uni(0.5f, 1.5f));
+                    }
+                    for (int64_t t2 = 0; t2 < sj_G; ++t2) {
+                        put(rec, k_tok   + 2 * (size_t) t2, uni(0.5f, 1.5f));
+                        put(rec, v_scale + 2 * (size_t) t2, uni(0.02f, 0.08f));
+                        put(rec, v_zero  + 2 * (size_t) t2, uni(-0.6f, -0.2f));
                     }
                 }
-                std::vector<ggml_fp16_t> h(f.size());
-                ggml_fp32_to_fp16_row(f.data(), h.data(), f.size());
-                ggml_backend_tensor_set(t, h.data(), 0, h.size()*sizeof(ggml_fp16_t));
+                ggml_backend_tensor_set(t, buf.data(), 0, buf.size());
+            } else if (strcmp(t->name, "m") == 0) {
+                if (mask_mode == 1) {
+                    std::vector<uint8_t> vis((size_t) kv * nb * n_slices, 0);
+                    for (int64_t s = 0; s < n_slices; ++s) {
+                        const int64_t lim = use_counts ? counts_vec[(size_t) s] : kv;
+                        for (int64_t j = 0; j < nb; ++j) {
+                            for (int64_t i = 0; i < kv; ++i) {
+                                const int32_t p = rows[(size_t) (s * kv + i)];
+                                const bool pad  = i >= lim || p < 0 || (sj_kvarn && p >= sj_N);
+                                const bool drop = (i + 3 * j + 5 * s) % 11 == 0;
+                                vis[(size_t) ((s * nb + j) * kv + i)] = (!pad && !drop) ? 1 : 0;
+                            }
+                        }
+                    }
+                    set_tensor_kq_mask_binary(t, vis, kv);
+                } else {
+                    std::vector<float> f(ggml_nelements(t));
+                    std::uniform_real_distribution<float> dis(-1.0f, 1.0f);
+                    for (int64_t s = 0; s < n_slices; ++s) {
+                        const int64_t lim = use_counts ? counts_vec[(size_t) s] : kv;
+                        for (int64_t j = 0; j < nb; ++j) {
+                            for (int64_t i = 0; i < kv; ++i) {
+                                const int32_t p = rows[(size_t) (s * kv + i)];
+                                const bool pad  = i >= lim || p < 0 || (sj_kvarn && p >= sj_N);
+                                const bool drop = (i + 3 * j + 5 * s) % 11 == 0;
+                                f[(size_t) ((s * nb + j) * kv + i)] = pad || drop ? -INFINITY : dis(gen);
+                            }
+                        }
+                    }
+                    std::vector<ggml_fp16_t> h(f.size());
+                    ggml_fp32_to_fp16_row(f.data(), h.data(), f.size());
+                    ggml_backend_tensor_set(t, h.data(), 0, h.size()*sizeof(ggml_fp16_t));
+                }
             } else {
                 init_tensor_uniform(t);
             }
@@ -22997,13 +23136,17 @@ struct test_top_k_rows_packed : public test_case {
             if (t == t_score) {
                 std::vector<float> s((size_t) ggml_nelements(t));
                 const int64_t nrows = ne1 * ne2 * ne3;
+                int64_t step = 37;
+                while (std::gcd(step, n_pick) != 1) {
+                    ++step;
+                }
                 for (int64_t r = 0; r < nrows; ++r) {
                     for (int64_t c = 0; c < n_pick; ++c) {
-                        // Distinct deterministic scores when fused_topk so CPU & CUDA top_k match identically; leave occasional -INFINITY when !fused_topk
+                        // Distinct exact integers when fused_topk so CPU & CUDA top_k match identically; leave occasional -INFINITY when !fused_topk
                         if (!fused_topk && ((c + r) % 7 == 0)) {
                             s[(size_t) (r * n_pick + c)] = -INFINITY;
                         } else {
-                            s[(size_t) (r * n_pick + c)] = (float) ((c * 37 + r * 11) % (int) n_pick) + 0.01f * (float) c;
+                            s[(size_t) (r * n_pick + c)] = (float) ((c * step + r * 11) % n_pick);
                         }
                     }
                 }
@@ -23413,15 +23556,16 @@ struct test_dsv4_hc_w_down_inject : public test_case {
     }
 };
 
-// TOP_K signed-zero normalization (-0.0f == +0.0f), tie breaking, ascending CUDA order, and n == k identity
+// TOP_K signed-zero normalization (-0.0f == +0.0f), NaN ranking below -Inf, tie breaking, ascending CUDA order, and n == k identity
 struct test_top_k_negzero_ties : public test_top_k {
     ggml_tensor * out_t = nullptr;
+    const bool with_nan;
 
-    test_top_k_negzero_ties(std::array<int64_t, 4> ne, int k)
-        : test_top_k(GGML_TYPE_F32, ne, k, true) {}
+    test_top_k_negzero_ties(std::array<int64_t, 4> ne, int k, bool with_nan = false)
+        : test_top_k(GGML_TYPE_F32, ne, k, true), with_nan(with_nan) {}
 
     std::string vars() override {
-        return test_top_k::vars() + ",negzero=1";
+        return test_top_k::vars() + (with_nan ? ",negzero=1,nan=1" : ",negzero=1");
     }
 
     bool deterministic(ggml_backend_t backend) override {
@@ -23444,7 +23588,20 @@ struct test_top_k_negzero_ties : public test_top_k {
             std::vector<float> data((size_t) (ncols * nrows));
             for (int64_t r = 0; r < nrows; ++r) {
                 for (int64_t c = 0; c < ncols; ++c) {
-                    if (r % 3 == 0) {
+                    if (with_nan && r % 3 == 2) {
+                        // +NaN and -NaN must both rank strictly below -INFINITY and never be selected when >= k finite/-Inf exist
+                        if (c % 7 == 0) {
+                            data[(size_t) (r * ncols + c)] = std::numeric_limits<float>::quiet_NaN();
+                        } else if (c % 7 == 1) {
+                            data[(size_t) (r * ncols + c)] = -std::numeric_limits<float>::quiet_NaN();
+                        } else if (c % 7 == 2) {
+                            data[(size_t) (r * ncols + c)] = -INFINITY;
+                        } else if (c < k / 2) {
+                            data[(size_t) (r * ncols + c)] = INFINITY;
+                        } else {
+                            data[(size_t) (r * ncols + c)] = (float) (ncols - c);
+                        }
+                    } else if (r % 3 == 0) {
                         // Mix -0.0f and +0.0f ties, plus strict winners at tail
                         if (c % 5 == 0) {
                             data[(size_t) (r * ncols + c)] = -0.0f;
@@ -23511,18 +23668,23 @@ struct test_top_k_negzero_ties : public test_top_k {
                     }
                 }
             } else {
-                // Verify threshold dominance (top-k values >= max unselected)
+                // Verify threshold dominance (top-k values >= max unselected, and no NaN picked when non-NaNs >= k)
                 std::vector<uint8_t> picked((size_t) ncols, 0);
                 float min_sel = INFINITY;
                 for (int64_t c = 0; c < k; ++c) {
                     if (picked[(size_t) rr[c]]++) {
                         return false;
                     }
+                    if (std::isnan(vr[rr[c]])) {
+                        printf("[TOP_K] selected NaN at row=%lld col=%lld idx=%d ",
+                               (long long) r, (long long) c, rr[c]);
+                        return false;
+                    }
                     const float v = vr[rr[c]] == 0.0f ? 0.0f : vr[rr[c]];
                     min_sel = std::min(min_sel, v);
                 }
                 for (int64_t c = 0; c < ncols; ++c) {
-                    if (!picked[(size_t) c]) {
+                    if (!picked[(size_t) c] && !std::isnan(vr[c])) {
                         const float v = vr[c] == 0.0f ? 0.0f : vr[c];
                         if (v > min_sel) {
                             return false;
@@ -32197,6 +32359,41 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // [QWEN4-DAY0 B-B1/B-M4] SJ-KVaRN 4/4 + kv_rows: multi-slice Tier A (n_q=8, n_slices=2, gqa=12 -> iter_j=1) & Tier B prefill,
+    // differing slice counts, F16 / I32 / nullptr masks (-1 & OOB padding), across F16 / Q8_0 / TQ6_0 caches
+    for (ggml_type tk : { GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_TQ6_0 }) {
+        for (int mm : { 0, 1, 2 }) {
+            test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 1, 12, 1024, 512,  8, 2, tk, tk, mm, true,  true));
+            test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 1, 12, 1024, 512,  8, 8, tk, tk, mm, true,  true));
+        }
+        test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 1, 12, 1024, 512,  8, 2, tk, tk, 2, false, true));
+        test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 1, 12, 1024, 512,  1, 4, tk, tk, 0, true,  true));
+        test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 1, 12, 1024, 512, 16, 2, tk, tk, 1, true,  true));
+    }
+
+    // [QWEN4-DAY0 B-M5] D=256 quantized kv_rows (VEC decode nb=1 & MMA nb=8) across F16 / I32 / nullptr masks + kv_counts
+    for (auto [tk, tv] : std::vector<std::pair<ggml_type, ggml_type>>{
+            { GGML_TYPE_F16,      GGML_TYPE_F16      },
+            { GGML_TYPE_Q8_0,     GGML_TYPE_Q8_0     },
+            { GGML_TYPE_Q8_0,     GGML_TYPE_TURBO3_0 },
+            { GGML_TYPE_Q8_0,     GGML_TYPE_TURBO4_0 },
+            { GGML_TYPE_TQ6_0,    GGML_TYPE_TQ6_0    },
+            { GGML_TYPE_TQ6_0,    GGML_TYPE_TURBO3_0 },
+            { GGML_TYPE_TQ5_0,    GGML_TYPE_TQ5_0    },
+            { GGML_TYPE_TQ5_0,    GGML_TYPE_TURBO4_0 },
+            { GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO4_0 },
+            { GGML_TYPE_TURBO2_0, GGML_TYPE_TURBO2_0 },
+        }) {
+        for (int64_t nb : { int64_t(1), int64_t(8) }) {
+            for (int mm : { 0, 2 }) {
+                test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 1, 12, 1024, 512, nb, 2, tk, tv, mm, true, false));
+            }
+        }
+    }
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 1, 12, 1024, 512, 8, 2, GGML_TYPE_F16,   GGML_TYPE_F16,      1, true, false));
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 1, 12, 1024, 512, 8, 2, GGML_TYPE_Q8_0,  GGML_TYPE_TURBO3_0, 1, true, false));
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 1, 12, 1024, 512, 8, 2, GGML_TYPE_TQ6_0, GGML_TYPE_TQ6_0,    1, true, false));
+
     // sparse mask with large batch size
     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 2048));
@@ -34484,13 +34681,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_qsa_pool_update(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 256, 8, 32, 8, 3, 3, GGML_ROPE_TYPE_NORMAL, 64, 0, true));
     test_cases.emplace_back(new test_qsa_pool_update(GGML_TYPE_F16,  GGML_TYPE_Q8_0, 128, 4, 16, 8, 2, 2, GGML_ROPE_TYPE_NORMAL,  0, 0, false));
 
-    // [QWEN4-DAY0] TOP_K_ROWS_PACKED across n_group=1/4, emit_bits, blocks/extra/score, cell-0 sentinel & fused top_k->packed
+    // [QWEN4-DAY0] TOP_K_ROWS_PACKED across n_group=1/4/8/16, emit_bits, blocks/extra/score, cell-0 sentinel,
+    // overflow (>6144), n_res truncation (4096), wide SMEM, and fused top_k->packed at n_pick={1024,8192,32768,40000}
     test_cases.emplace_back(new test_top_k_rows_packed(2048,  512,  1, false, 64,  4, 512,  3, true,  4, 1, 2, false));
     test_cases.emplace_back(new test_top_k_rows_packed(4096,  2048, 4, true,  128, 4, 1024, 7, true,  8, 1, 2, false));
     test_cases.emplace_back(new test_top_k_rows_packed(4096,  2048, 1, false, 128, 4, 1024, 3, true,  3, 1, 1, true));
     test_cases.emplace_back(new test_top_k_rows_packed(1024,  512,  1, false, 32,  0, 0,    5, false, 2, 1, 2, false));
     test_cases.emplace_back(new test_top_k_rows_packed(16384, 2560, 4, true,  256, 4, 4096, 11, true, 8, 1, 1, false));
     test_cases.emplace_back(new test_top_k_rows_packed(2048,  256,  8, true,  16,  4, 512,  0, false, 8, 2, 1, false));
+    test_cases.emplace_back(new test_top_k_rows_packed(65536, 8192,  8, true, 256, 4, 16384, 3, true, 16, 1, 1, false));
+    test_cases.emplace_back(new test_top_k_rows_packed(65536, 4096,  8, true, 256, 4, 16384, 3, true, 16, 1, 1, false));
+    test_cases.emplace_back(new test_top_k_rows_packed(8192,  4096, 16, true,  64, 4,  2048, 0, false, 32, 1, 1, false));
+    test_cases.emplace_back(new test_top_k_rows_packed(16384, 2560,  4, true, 128, 4,  8192, 3, true,  4, 1, 1, true));
+    test_cases.emplace_back(new test_top_k_rows_packed(65536, 2560,  4, true, 128, 4, 32768, 3, true,  4, 1, 1, true));
+    test_cases.emplace_back(new test_top_k_rows_packed(65536, 2560,  4, true, 128, 4, 40000, 3, true,  4, 1, 1, true));
 
     // [QWEN4-DAY0] QWEN4_ATTN_GATE_MUL vs unfused view_3d + sigmoid + mul
     for (int64_t hd : { 128, 256, 130 }) {
@@ -34518,11 +34722,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_dsv4_hc_w_down_inject(2560, 320, 4, GGML_TYPE_BF16));
 
-    // [QWEN4-DAY0] Deterministic TOP_K -0.0f/+0.0f normalization, tie breaking, ascending order, and n==k fast path
-    test_cases.emplace_back(new test_top_k_negzero_ties({ 64,   3, 1, 1 }, 16));
-    test_cases.emplace_back(new test_top_k_negzero_ties({ 1024, 3, 1, 1 }, 1024));
-    test_cases.emplace_back(new test_top_k_negzero_ties({ 4096, 6, 1, 1 }, 512));
-    test_cases.emplace_back(new test_top_k_negzero_ties({ 8192, 3, 1, 1 }, 512));
+    // [QWEN4-DAY0] Deterministic TOP_K -0.0f/+0.0f normalization, NaN ordering, wide split, tie breaking, ascending order, and n==k fast path
+    test_cases.emplace_back(new test_top_k_negzero_ties({ 64,    3, 1, 1 }, 16));
+    test_cases.emplace_back(new test_top_k_negzero_ties({ 1024,  3, 1, 1 }, 1024));
+    test_cases.emplace_back(new test_top_k_negzero_ties({ 1024,  3, 1, 1 }, 64, true));
+    test_cases.emplace_back(new test_top_k_negzero_ties({ 4096,  6, 1, 1 }, 512));
+    test_cases.emplace_back(new test_top_k_negzero_ties({ 8192,  3, 1, 1 }, 512));
+    test_cases.emplace_back(new test_top_k_negzero_ties({ 40000, 3, 1, 1 }, 20));
 
     return test_cases;
 }

@@ -13,6 +13,10 @@ bool ggml_cuda_top_k_ampere_launch(
 #ifdef __CUDACC__
 static __device__ __forceinline__ uint32_t topk_ampere_ord_key(const float v) {
     uint32_t b = __float_as_uint(v);
+    // Normalize NaNs strictly below -Inf (0u < ~0xff800000u) and collapse -0.0f to +0.0f.
+    if ((b & 0x7fffffffu) > 0x7f800000u) {
+        return 0u;
+    }
     b = (b == 0x80000000u) ? 0u : b;
     return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
 }
@@ -78,7 +82,6 @@ static __device__ __forceinline__ bool topk_ampere_check_uniform(
     }
     __syncthreads();
     const bool uniform = s_min[0] != 0u;
-    // every thread has read the flag before the caller reuses s_min / s_max (prefix scans, next group)
     __syncthreads();
     return uniform;
 }

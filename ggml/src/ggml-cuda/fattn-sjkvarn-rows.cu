@@ -243,9 +243,15 @@ static __global__ void __launch_bounds__(128) fattn_sj_rows_gather_quad(
     }
 }
 
-// Populate [n_slices, tiles_per_slice] KV_max bounds + optional tail masks (`nullptr` mask or `F16` mask w/ kv_counts).
+// Populate [n_slices, tiles_per_slice] KV_max bounds + optional validated I32 masks (`nullptr` or user `I32` mask).
 static __global__ void __launch_bounds__(256) fattn_sj_rows_prepare_i32_mask(
+        const int32_t * __restrict__ sel_rows,
         const int32_t * __restrict__ kv_counts,
+        const int32_t * __restrict__ desc,
+        const char    * __restrict__ src_mask,
+        const size_t src_nb1,
+        const size_t src_nb3,
+        const int src_ne33,
         int32_t       * __restrict__ kv_max_out,
         uint32_t      * __restrict__ mask_out,
         const int n_res,
@@ -254,23 +260,44 @@ static __global__ void __launch_bounds__(256) fattn_sj_rows_prepare_i32_mask(
         const int n_q_slice,
         const int tiles_per_slice,
         const int w_row) {
-    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int tid    = blockIdx.x * blockDim.x + threadIdx.x;
+    const int stride = gridDim.x * blockDim.x;
     const int total_bounds = n_slices * tiles_per_slice;
-    if (tid < total_bounds) {
-        const int s_local = tid / tiles_per_slice;
+    for (int idx = tid; idx < total_bounds; idx += stride) {
+        const int s_local = idx / tiles_per_slice;
         const int cnt     = kv_counts ? max(0, min(n_res, kv_counts[slice_base + s_local])) : n_res;
-        kv_max_out[tid]   = min(n_res, max(256, (cnt + 255) & ~255));
+        kv_max_out[idx]   = min(n_res, max(256, (cnt + 255) & ~255));
     }
     if (!mask_out) {
         return;
     }
-    const int total_words = n_slices * n_q_slice * w_row;
-    for (int idx = tid; idx < total_words; idx += gridDim.x * blockDim.x) {
-        const int s_local = idx / (n_q_slice * w_row);
+    const int visible_end     = max(0, desc[GGML_SJKVARN_DESC_N]);
+    const int total_col_words = n_slices * w_row;
+    for (int idx = tid; idx < total_col_words; idx += stride) {
+        const int s_local = idx / w_row;
         const int w       = idx % w_row;
-        const int cnt     = kv_counts ? max(0, min(n_res, kv_counts[slice_base + s_local])) : n_res;
-        const int rem     = cnt - w * 32;
-        mask_out[idx] = rem <= 0 ? 0u : (rem >= 32 ? 0xffffffffu : ((1u << rem) - 1u));
+        const int slice   = slice_base + s_local;
+        const int cnt     = kv_counts ? max(0, min(n_res, kv_counts[slice])) : n_res;
+        const int r0      = w * 32;
+        const int r_lim   = min(32, cnt - r0);
+        uint32_t valid    = 0u;
+        if (r_lim > 0) {
+            const int32_t * rows_w = sel_rows + (int64_t) slice * n_res + r0;
+            for (int b = 0; b < r_lim; ++b) {
+                const int32_t p = __ldg(rows_w + b);
+                if (p >= 0 && p < visible_end) {
+                    valid |= (1u << b);
+                }
+            }
+        }
+        for (int q = 0; q < n_q_slice; ++q) {
+            uint32_t out_word = valid;
+            if (src_mask && out_word != 0u) {
+                const uint32_t * m_w = (const uint32_t *) (src_mask + (size_t) (slice % src_ne33) * src_nb3 + (size_t) q * src_nb1);
+                out_word &= __ldg(m_w + w);
+            }
+            mask_out[((size_t) s_local * n_q_slice + q) * w_row + w] = out_word;
+        }
     }
 }
 
@@ -279,11 +306,13 @@ static __global__ void __launch_bounds__(256) fattn_sj_rows_copy_f16_mask(
         const size_t nb1, const size_t nb3, const int ne33,
         const int32_t * __restrict__ sel_rows,
         const int32_t * __restrict__ kv_counts,
+        const int32_t * __restrict__ desc,
         half          * __restrict__ dst_mask,
         const int n_res,
         const int n_slices,
         const int slice_base,
         const int n_q_slice) {
+    const int visible_end = max(0, desc[GGML_SJKVARN_DESC_N]);
     const size_t total = (size_t) n_slices * n_q_slice * n_res;
     for (size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += (size_t) gridDim.x * blockDim.x) {
         const int s_local = (int) (idx / ((size_t) n_q_slice * n_res));
@@ -292,8 +321,8 @@ static __global__ void __launch_bounds__(256) fattn_sj_rows_copy_f16_mask(
         const int r       = rem % n_res;
         const int slice   = slice_base + s_local;
         const int cnt     = kv_counts ? max(0, min(n_res, kv_counts[slice])) : n_res;
-        const int32_t p   = r < cnt ? sel_rows[(int64_t) slice * n_res + r] : -1;
-        if (p >= 0) {
+        const int32_t p   = r < cnt ? __ldg(sel_rows + (int64_t) slice * n_res + r) : -1;
+        if (p >= 0 && p < visible_end) {
             const half * m = (const half *) (src_mask + (size_t) (slice % ne33) * nb3 + (size_t) q * nb1);
             dst_mask[idx] = m[r];
         } else {
@@ -311,16 +340,18 @@ constexpr int UNION_CHUNK_WORDS = 64; // 64 words = 2048 positions per chunk
 static __global__ void __launch_bounds__(256) fattn_sj_rows_union_mark(
         const int32_t * __restrict__ sel_rows,
         const int32_t * __restrict__ kv_counts,
+        const int32_t * __restrict__ desc,
         uint32_t      * __restrict__ bits,
         const int n_res,
         const int n_slices,
         const int n_kv_pad) {
     const int s = blockIdx.y;
+    const int visible_end = max(0, min(n_kv_pad, desc[GGML_SJKVARN_DESC_N]));
     const int cnt = kv_counts ? max(0, min(n_res, __ldg(kv_counts + s))) : n_res;
     const int32_t * rows_s = sel_rows + (int64_t) s * n_res;
     for (int r = blockIdx.x * blockDim.x + threadIdx.x; r < cnt; r += gridDim.x * blockDim.x) {
         const int32_t p = __ldg(rows_s + r);
-        if (p >= 0 && p < n_kv_pad) {
+        if (p >= 0 && p < visible_end) {
             atomicOr(&bits[p >> 5], 1u << (p & 31));
         }
     }
@@ -478,6 +509,7 @@ static __global__ void __launch_bounds__(128) fattn_sj_rows_expand_union(
 static __global__ void __launch_bounds__(256) fattn_sj_rows_build_union_mask_i32(
         const int32_t  * __restrict__ sel_rows,
         const int32_t  * __restrict__ kv_counts,
+        const int32_t  * __restrict__ desc,
         const int32_t  * __restrict__ remap,
         const uint32_t * __restrict__ src_bits,
         const int32_t  * __restrict__ src_meta_stride_w, // unused helper: pass stride ints directly
@@ -494,6 +526,7 @@ static __global__ void __launch_bounds__(256) fattn_sj_rows_build_union_mask_i32
     const int q_flat  = blockIdx.y;
     const int s       = q_flat / n_q_slice;
     const int q_in_s  = q_flat % n_q_slice;
+    const int visible_end = max(0, min(n_kv_pad, desc[GGML_SJKVARN_DESC_N]));
     const int cnt     = kv_counts ? max(0, min(n_res, __ldg(kv_counts + s))) : n_res;
     const int r       = blockIdx.x * blockDim.x + threadIdx.x;
     if (r >= cnt) {
@@ -506,7 +539,7 @@ static __global__ void __launch_bounds__(256) fattn_sj_rows_build_union_mask_i32
         }
     }
     const int32_t p = __ldg(sel_rows + (int64_t) s * n_res + r);
-    if (p < 0 || p >= n_kv_pad) {
+    if (p < 0 || p >= visible_end) {
         return;
     }
     const int32_t u = __ldg(remap + p);
@@ -527,6 +560,7 @@ static __global__ void __launch_bounds__(256) fattn_sj_rows_init_f16_mask(
 static __global__ void __launch_bounds__(256) fattn_sj_rows_build_union_mask_f16(
         const int32_t * __restrict__ sel_rows,
         const int32_t * __restrict__ kv_counts,
+        const int32_t * __restrict__ desc,
         const int32_t * __restrict__ remap,
         const char    * __restrict__ src_mask,
         half          * __restrict__ union_mask,
@@ -541,13 +575,14 @@ static __global__ void __launch_bounds__(256) fattn_sj_rows_build_union_mask_f16
     const int q_flat = blockIdx.y;
     const int s      = q_flat / n_q_slice;
     const int q_in_s = q_flat % n_q_slice;
+    const int visible_end = max(0, min(n_kv_pad, desc[GGML_SJKVARN_DESC_N]));
     const int cnt    = kv_counts ? max(0, min(n_res, __ldg(kv_counts + s))) : n_res;
     const int r      = blockIdx.x * blockDim.x + threadIdx.x;
     if (r >= cnt) {
         return;
     }
     const int32_t p = __ldg(sel_rows + (int64_t) s * n_res + r);
-    if (p < 0 || p >= n_kv_pad) {
+    if (p < 0 || p >= visible_end) {
         return;
     }
     const int32_t u = __ldg(remap + p);
@@ -557,7 +592,13 @@ static __global__ void __launch_bounds__(256) fattn_sj_rows_build_union_mask_f16
     }
 }
 
-static void fattn_sj_rows_launch_mma_f16_d256(ggml_backend_cuda_context & ctx, ggml_tensor * out, const bool allow_prefill_policy) {
+struct sj_rows_tile {
+    int ncols1;
+    int ncols2;
+};
+
+static sj_rows_tile fattn_sj_rows_pick_tile(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * out, const bool allow_prefill_policy) {
     const ggml_tensor * Q = out->src[0];
     const ggml_tensor * K = out->src[1];
     const int cc   = ggml_cuda_info().devices[ctx.device].cc;
@@ -568,9 +609,9 @@ static void fattn_sj_rows_launch_mma_f16_d256(ggml_backend_cuda_context & ctx, g
         const int arm = ggml_cuda_fa_prefill_ncols2_env();
         if (arm != 0) {
             switch (ggml_cuda_fa_prefill_ncols2_pick(arm, cc, 256, 256, n_q, gqa, Q->ne[3] == 1, true)) {
-                case 1: ggml_cuda_flash_attn_ext_mma_f16_case<256, 256, 64, 1>(ctx, out); return;
-                case 2: ggml_cuda_flash_attn_ext_mma_f16_case<256, 256, 32, 2>(ctx, out); return;
-                case 8: ggml_cuda_flash_attn_ext_mma_f16_case<256, 256,  8, 8>(ctx, out); return;
+                case 1: return { 64,  1 };
+                case 2: return { 32,  2 };
+                case 8: return {  8,  8 };
                 default: break;
             }
         }
@@ -579,41 +620,62 @@ static void fattn_sj_rows_launch_mma_f16_d256(ggml_backend_cuda_context & ctx, g
         if (g16 != 0 && gqa > 8 && gqa <= 16 && cc >= GGML_CUDA_CC_AMPERE &&
                 n_q >= ggml_cuda_fa_sparse_g16_minq() &&
                 ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, out, g16, 16)) {
-            if (g16 == 4) {
-                ggml_cuda_flash_attn_ext_mma_f16_case<256, 256, 4, 16>(ctx, out);
-            } else {
-                ggml_cuda_flash_attn_ext_mma_f16_case<256, 256, 2, 16>(ctx, out);
-            }
-            return;
+            return { g16 == 4 ? 4 : 2, 16 };
         }
 #endif
     }
 
     if (gqa > 4) {
-        if (n_q <= 1)      { ggml_cuda_flash_attn_ext_mma_f16_case<256, 256, 1, 8>(ctx, out); return; }
-        if (n_q <= 2)      { ggml_cuda_flash_attn_ext_mma_f16_case<256, 256, 2, 8>(ctx, out); return; }
-        if (n_q <= 4)      { ggml_cuda_flash_attn_ext_mma_f16_case<256, 256, 4, 8>(ctx, out); return; }
-        ggml_cuda_flash_attn_ext_mma_f16_case<256, 256, 8, 8>(ctx, out);
-        return;
+        if (n_q <= 1)      return {  1, 8 };
+        if (n_q <= 2)      return {  2, 8 };
+        if (n_q <= 4)      return {  4, 8 };
+        return { 8, 8 };
     }
     if (gqa > 2) {
-        if (n_q <= 2)      { ggml_cuda_flash_attn_ext_mma_f16_case<256, 256,  2, 4>(ctx, out); return; }
-        if (n_q <= 4)      { ggml_cuda_flash_attn_ext_mma_f16_case<256, 256,  4, 4>(ctx, out); return; }
-        if (n_q <= 8)      { ggml_cuda_flash_attn_ext_mma_f16_case<256, 256,  8, 4>(ctx, out); return; }
-        ggml_cuda_flash_attn_ext_mma_f16_case<256, 256, 16, 4>(ctx, out);
-        return;
+        if (n_q <= 2)      return {  2, 4 };
+        if (n_q <= 4)      return {  4, 4 };
+        if (n_q <= 8)      return {  8, 4 };
+        return { 16, 4 };
     }
     if (gqa > 1) {
-        if (n_q <= 4)      { ggml_cuda_flash_attn_ext_mma_f16_case<256, 256,  4, 2>(ctx, out); return; }
-        if (n_q <= 8)      { ggml_cuda_flash_attn_ext_mma_f16_case<256, 256,  8, 2>(ctx, out); return; }
-        if (n_q <= 16)     { ggml_cuda_flash_attn_ext_mma_f16_case<256, 256, 16, 2>(ctx, out); return; }
-        ggml_cuda_flash_attn_ext_mma_f16_case<256, 256, 32, 2>(ctx, out);
-        return;
+        if (n_q <= 4)      return {  4, 2 };
+        if (n_q <= 8)      return {  8, 2 };
+        if (n_q <= 16)     return { 16, 2 };
+        return { 32, 2 };
     }
-    if (n_q <= 8)          { ggml_cuda_flash_attn_ext_mma_f16_case<256, 256,  8, 1>(ctx, out); return; }
-    if (n_q <= 16)         { ggml_cuda_flash_attn_ext_mma_f16_case<256, 256, 16, 1>(ctx, out); return; }
-    if (n_q <= 32)         { ggml_cuda_flash_attn_ext_mma_f16_case<256, 256, 32, 1>(ctx, out); return; }
-    ggml_cuda_flash_attn_ext_mma_f16_case<256, 256, 64, 1>(ctx, out);
+    if (n_q <= 8)          return {  8, 1 };
+    if (n_q <= 16)         return { 16, 1 };
+    if (n_q <= 32)         return { 32, 1 };
+    return { 64, 1 };
+}
+
+static void fattn_sj_rows_launch_mma_f16_d256_tile(
+        ggml_backend_cuda_context & ctx, ggml_tensor * out, const sj_rows_tile tile) {
+    switch ((tile.ncols1 << 8) | tile.ncols2) {
+        case ( 1 << 8) |  8: ggml_cuda_flash_attn_ext_mma_f16_case<256, 256,  1,  8>(ctx, out); return;
+        case ( 2 << 8) |  8: ggml_cuda_flash_attn_ext_mma_f16_case<256, 256,  2,  8>(ctx, out); return;
+        case ( 4 << 8) |  8: ggml_cuda_flash_attn_ext_mma_f16_case<256, 256,  4,  8>(ctx, out); return;
+        case ( 8 << 8) |  8: ggml_cuda_flash_attn_ext_mma_f16_case<256, 256,  8,  8>(ctx, out); return;
+        case ( 2 << 8) |  4: ggml_cuda_flash_attn_ext_mma_f16_case<256, 256,  2,  4>(ctx, out); return;
+        case ( 4 << 8) |  4: ggml_cuda_flash_attn_ext_mma_f16_case<256, 256,  4,  4>(ctx, out); return;
+        case ( 8 << 8) |  4: ggml_cuda_flash_attn_ext_mma_f16_case<256, 256,  8,  4>(ctx, out); return;
+        case (16 << 8) |  4: ggml_cuda_flash_attn_ext_mma_f16_case<256, 256, 16,  4>(ctx, out); return;
+        case ( 4 << 8) |  2: ggml_cuda_flash_attn_ext_mma_f16_case<256, 256,  4,  2>(ctx, out); return;
+        case ( 8 << 8) |  2: ggml_cuda_flash_attn_ext_mma_f16_case<256, 256,  8,  2>(ctx, out); return;
+        case (16 << 8) |  2: ggml_cuda_flash_attn_ext_mma_f16_case<256, 256, 16,  2>(ctx, out); return;
+        case (32 << 8) |  2: ggml_cuda_flash_attn_ext_mma_f16_case<256, 256, 32,  2>(ctx, out); return;
+        case ( 8 << 8) |  1: ggml_cuda_flash_attn_ext_mma_f16_case<256, 256,  8,  1>(ctx, out); return;
+        case (16 << 8) |  1: ggml_cuda_flash_attn_ext_mma_f16_case<256, 256, 16,  1>(ctx, out); return;
+        case (32 << 8) |  1: ggml_cuda_flash_attn_ext_mma_f16_case<256, 256, 32,  1>(ctx, out); return;
+        case (64 << 8) |  1: ggml_cuda_flash_attn_ext_mma_f16_case<256, 256, 64,  1>(ctx, out); return;
+        case ( 4 << 8) | 16: ggml_cuda_flash_attn_ext_mma_f16_case<256, 256,  4, 16>(ctx, out); return;
+        case ( 2 << 8) | 16: ggml_cuda_flash_attn_ext_mma_f16_case<256, 256,  2, 16>(ctx, out); return;
+        default: GGML_ABORT("fattn_sj_rows: unsupported (ncols1=%d, ncols2=%d)", tile.ncols1, tile.ncols2);
+    }
+}
+
+static void fattn_sj_rows_launch_mma_f16_d256(ggml_backend_cuda_context & ctx, ggml_tensor * out, const bool allow_prefill_policy) {
+    fattn_sj_rows_launch_mma_f16_d256_tile(ctx, out, fattn_sj_rows_pick_tile(ctx, out, allow_prefill_policy));
 }
 
 static void fattn_sj_rows_init_kv_f16(ggml_tensor & t, const ggml_tensor * tmpl, const int64_t n_rows, const int64_t n_slices, half * ptr) {
@@ -652,7 +714,6 @@ static size_t fattn_sj_rows_decode_scratch_bytes(const ggml_tensor * dst) {
     const ggml_tensor * K       = dst->src[1];
     const ggml_tensor * mask    = dst->src[3];
     const ggml_tensor * kv_rows = ggml_flash_attn_ext_get_kv_rows(dst);
-    const ggml_tensor * counts  = ggml_flash_attn_ext_get_kv_rows_counts(dst);
 
     const int64_t n_res    = kv_rows->ne[0];
     const int64_t n_slices = Q->ne[3];
@@ -661,9 +722,9 @@ static size_t fattn_sj_rows_decode_scratch_bytes(const ggml_tensor * dst) {
 
     const size_t kv_bytes = GGML_PAD(size_t(n_slices) * n_res * hkv * 256 * sizeof(half), 128);
     size_t mask_bytes = 0;
-    if (mask == nullptr) {
+    if (mask == nullptr || mask->type == GGML_TYPE_I32) {
         mask_bytes = GGML_PAD(size_t(n_slices) * n_q * size_t(n_res / 32) * sizeof(uint32_t), 128);
-    } else if (mask->type == GGML_TYPE_F16 && counts != nullptr) {
+    } else if (mask->type == GGML_TYPE_F16) {
         mask_bytes = GGML_PAD(size_t(n_slices) * n_q * size_t(n_res) * sizeof(half), 128);
     }
     const size_t meta_bytes = GGML_PAD(size_t(n_slices) * size_t(n_q) * sizeof(int32_t), 128);
@@ -692,8 +753,8 @@ static void fattn_sj_rows_run_slice_batch(
     cudaStream_t stream = ctx.stream();
 
     const size_t kv_bytes   = GGML_PAD(size_t(count_slices) * n_res * hkv * 256 * sizeof(half), 128);
-    const bool need_i32_m   = (mask == nullptr);
-    const bool need_f16_m   = (mask != nullptr && mask->type == GGML_TYPE_F16 && counts != nullptr);
+    const bool need_i32_m   = (mask == nullptr || mask->type == GGML_TYPE_I32);
+    const bool need_f16_m   = (mask != nullptr && mask->type == GGML_TYPE_F16);
     const size_t mask_bytes = need_i32_m ? GGML_PAD(size_t(count_slices) * n_q_slice * w_row * sizeof(uint32_t), 128) :
                               need_f16_m ? GGML_PAD(size_t(count_slices) * n_q_slice * n_res * sizeof(half), 128) : 0;
 
@@ -701,38 +762,6 @@ static void fattn_sj_rows_run_slice_batch(
     half * v_ptr = (half *) (scratch_base + kv_bytes);
     char * m_ptr = scratch_base + 2 * kv_bytes;
     int32_t * kv_max_ptr = (int32_t *) (m_ptr + mask_bytes);
-
-    {
-        const dim3 blocks(((n_res / 4) + 3) / 4, hkv, count_slices);
-        const dim3 threads(32, 4, 1);
-        fattn_sj_rows_gather_quad<<<blocks, threads, 0, stream>>>(
-            (const char *) K->data, (const char *) V->data,
-            ggml_cuda_qsa_resident_body(dst->src[5]), (const int32_t *) dst->src[6]->data,
-            K->nb[1], K->nb[2], V->nb[1], V->nb[2],
-            (const int32_t *) kv_rows->data, counts ? (const int32_t *) counts->data : nullptr,
-            (half2 *) k_ptr, (half2 *) v_ptr, n_res, slice_base);
-        CUDA_CHECK(cudaGetLastError());
-    }
-
-    {
-        const int work_words = need_i32_m ? count_slices * n_q_slice * w_row : count_slices * n_q_slice;
-        const int blocks = std::min(1024, (std::max(1, work_words) + 255) / 256);
-        fattn_sj_rows_prepare_i32_mask<<<blocks, 256, 0, stream>>>(
-            counts ? (const int32_t *) counts->data : nullptr,
-            kv_max_ptr, need_i32_m ? (uint32_t *) m_ptr : nullptr,
-            n_res, count_slices, slice_base, n_q_slice, n_q_slice, w_row);
-        CUDA_CHECK(cudaGetLastError());
-    }
-
-    if (need_f16_m) {
-        const size_t total = (size_t) count_slices * n_q_slice * n_res;
-        const int blocks = (int) std::min<size_t>(4096, (total + 255) / 256);
-        fattn_sj_rows_copy_f16_mask<<<blocks, 256, 0, stream>>>(
-            (const char *) mask->data, mask->nb[1], mask->nb[3], (int) mask->ne[3],
-            (const int32_t *) kv_rows->data, (const int32_t *) counts->data,
-            (half *) m_ptr, n_res, count_slices, slice_base, n_q_slice);
-        CUDA_CHECK(cudaGetLastError());
-    }
 
     ggml_tensor q = *Q;
     q.ne[3] = count_slices;
@@ -746,15 +775,8 @@ static void fattn_sj_rows_run_slice_batch(
     fattn_sj_rows_init_kv_f16(v, V, n_res, count_slices, v_ptr);
     if (need_i32_m) {
         fattn_sj_rows_init_mask(m, GGML_TYPE_I32, w_row, n_q_slice, count_slices, m_ptr);
-    } else if (need_f16_m) {
-        fattn_sj_rows_init_mask(m, GGML_TYPE_F16, n_res, n_q_slice, count_slices, m_ptr);
     } else {
-        m = *mask;
-        m.ne[3] = m.ne[3] == 1 ? 1 : count_slices;
-        m.data  = m.ne[3] == 1 ? mask->data : (char *) mask->data + (size_t) slice_base * mask->nb[3];
-        m.view_src = nullptr;
-        m.view_offs = 0;
-        m.buffer = nullptr;
+        fattn_sj_rows_init_mask(m, GGML_TYPE_F16, n_res, n_q_slice, count_slices, m_ptr);
     }
 
     ggml_tensor out = *dst;
@@ -776,9 +798,49 @@ static void fattn_sj_rows_run_slice_batch(
         ggml_set_op_params_i32(&out, i, 0);
     }
 
+    const sj_rows_tile tile = fattn_sj_rows_pick_tile(ctx, &out, allow_prefill_policy);
+    const int tiles_per_slice = (n_q_slice + tile.ncols1 - 1) / tile.ncols1;
+    const int32_t * desc_ptr = (const int32_t *) dst->src[6]->data;
+
+    {
+        const dim3 blocks(((n_res / 4) + 3) / 4, hkv, count_slices);
+        const dim3 threads(32, 4, 1);
+        fattn_sj_rows_gather_quad<<<blocks, threads, 0, stream>>>(
+            (const char *) K->data, (const char *) V->data,
+            ggml_cuda_qsa_resident_body(dst->src[5]), desc_ptr,
+            K->nb[1], K->nb[2], V->nb[1], V->nb[2],
+            (const int32_t *) kv_rows->data, counts ? (const int32_t *) counts->data : nullptr,
+            (half2 *) k_ptr, (half2 *) v_ptr, n_res, slice_base);
+        CUDA_CHECK(cudaGetLastError());
+    }
+
+    {
+        const int work_items = need_i32_m ? std::max(count_slices * tiles_per_slice, count_slices * w_row) : count_slices * tiles_per_slice;
+        const int blocks = std::min(1024, (std::max(1, work_items) + 255) / 256);
+        fattn_sj_rows_prepare_i32_mask<<<blocks, 256, 0, stream>>>(
+            (const int32_t *) kv_rows->data,
+            counts ? (const int32_t *) counts->data : nullptr,
+            desc_ptr,
+            (mask != nullptr && mask->type == GGML_TYPE_I32) ? (const char *) mask->data : nullptr,
+            mask ? mask->nb[1] : 0, mask ? mask->nb[3] : 0, mask ? (int) mask->ne[3] : 1,
+            kv_max_ptr, need_i32_m ? (uint32_t *) m_ptr : nullptr,
+            n_res, count_slices, slice_base, n_q_slice, tiles_per_slice, w_row);
+        CUDA_CHECK(cudaGetLastError());
+    }
+
+    if (need_f16_m) {
+        const size_t total = (size_t) count_slices * n_q_slice * n_res;
+        const int blocks = (int) std::min<size_t>(4096, (total + 255) / 256);
+        fattn_sj_rows_copy_f16_mask<<<blocks, 256, 0, stream>>>(
+            (const char *) mask->data, mask->nb[1], mask->nb[3], (int) mask->ne[3],
+            (const int32_t *) kv_rows->data, counts ? (const int32_t *) counts->data : nullptr,
+            desc_ptr, (half *) m_ptr, n_res, count_slices, slice_base, n_q_slice);
+        CUDA_CHECK(cudaGetLastError());
+    }
+
     ggml_cuda_fattn_kv_max_override       = kv_max_ptr;
     ggml_cuda_fattn_kv_max_override_multi = true;
-    fattn_sj_rows_launch_mma_f16_d256(ctx, &out, allow_prefill_policy);
+    fattn_sj_rows_launch_mma_f16_d256_tile(ctx, &out, tile);
     ggml_cuda_fattn_kv_max_override_multi = false;
     ggml_cuda_fattn_kv_max_override       = nullptr;
 }
@@ -819,11 +881,12 @@ static bool fattn_sj_rows_run_prefill_tier_a(ggml_backend_cuda_context & ctx, gg
     ggml_cuda_pool_alloc<int32_t>  union_meta(pool, 2);
 
     CUDA_CHECK(cudaMemsetAsync(bits.ptr, 0, (size_t) n_words * sizeof(uint32_t), stream));
+    const int32_t * desc_ptr = (const int32_t *) dst->src[6]->data;
     {
         const dim3 blocks((n_res + 255) / 256, n_slices);
         fattn_sj_rows_union_mark<<<blocks, 256, 0, stream>>>(
             (const int32_t *) kv_rows->data, counts ? (const int32_t *) counts->data : nullptr,
-            bits.ptr, n_res, n_slices, n_kv_pad);
+            desc_ptr, bits.ptr, n_res, n_slices, n_kv_pad);
         CUDA_CHECK(cudaGetLastError());
     }
     fattn_sj_rows_union_count_chunks<<<n_chunks, 64, 0, stream>>>(bits.ptr, chunk_counts.ptr, n_words);
@@ -927,7 +990,7 @@ static bool fattn_sj_rows_run_prefill_tier_a(ggml_backend_cuda_context & ctx, gg
 
         const dim3 b((n_res + 255) / 256, total_q);
         fattn_sj_rows_build_union_mask_f16<<<b, 256, 0, stream>>>(
-            (const int32_t *) kv_rows->data, counts ? (const int32_t *) counts->data : nullptr, remap.ptr,
+            (const int32_t *) kv_rows->data, counts ? (const int32_t *) counts->data : nullptr, desc_ptr, remap.ptr,
             (const char *) mask->data, (half *) m_ptr, n_res, n_kv_pad, U_batch, U_pad,
             n_q_slice, mask->nb[1], mask->nb[3], (int) mask->ne[3]);
         CUDA_CHECK(cudaGetLastError());
@@ -935,7 +998,7 @@ static bool fattn_sj_rows_run_prefill_tier_a(ggml_backend_cuda_context & ctx, gg
         CUDA_CHECK(cudaMemsetAsync(m_ptr, 0, (size_t) mask_rows * (U_pad / 32) * sizeof(uint32_t), stream));
         const dim3 b((n_res + 255) / 256, total_q);
         fattn_sj_rows_build_union_mask_i32<<<b, 256, 0, stream>>>(
-            (const int32_t *) kv_rows->data, counts ? (const int32_t *) counts->data : nullptr, remap.ptr,
+            (const int32_t *) kv_rows->data, counts ? (const int32_t *) counts->data : nullptr, desc_ptr, remap.ptr,
             mask ? (const uint32_t *) mask->data : nullptr, nullptr, (uint32_t *) m_ptr,
             n_res, n_kv_pad, U_batch, n_q_slice,
             mask ? mask->nb[1] / sizeof(uint32_t) : 0,
@@ -962,14 +1025,13 @@ static size_t fattn_sj_rows_slice_scratch_bytes(const ggml_tensor * dst) {
     const ggml_tensor * K       = dst->src[1];
     const ggml_tensor * mask    = dst->src[3];
     const ggml_tensor * kv_rows = ggml_flash_attn_ext_get_kv_rows(dst);
-    const ggml_tensor * counts  = ggml_flash_attn_ext_get_kv_rows_counts(dst);
 
     const int64_t n_res     = kv_rows->ne[0];
     const int64_t n_q_slice = Q->ne[1];
     const int64_t hkv       = K->ne[2];
     const size_t kv_slice   = 2 * GGML_PAD(size_t(n_res) * size_t(hkv) * 256 * sizeof(half), 128);
-    const size_t mask_slice = mask == nullptr ? GGML_PAD(size_t(n_q_slice) * (n_res / 32) * sizeof(uint32_t), 128) :
-                              (mask->type == GGML_TYPE_F16 && counts != nullptr) ? GGML_PAD(size_t(n_q_slice) * n_res * sizeof(half), 128) : 0;
+    const size_t mask_slice = (mask == nullptr || mask->type == GGML_TYPE_I32) ? GGML_PAD(size_t(n_q_slice) * (n_res / 32) * sizeof(uint32_t), 128) :
+                              (mask->type == GGML_TYPE_F16) ? GGML_PAD(size_t(n_q_slice) * n_res * sizeof(half), 128) : 0;
     const size_t meta_slice = GGML_PAD(size_t(n_q_slice) * sizeof(int32_t), 128);
     return kv_slice + mask_slice + meta_slice;
 }

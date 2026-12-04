@@ -2079,8 +2079,8 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
 
     ml.get_key_or_arr(LLM_KV_ATTENTION_HEAD_COUNT_KV, hparams.n_head_kv_arr, hparams.n_layer_all, false);
 
-    // If a NextN layer omitted trailing array entries, mirror the final trunk layer's head counts.
-    if (hparams.n_layer_nextn > 0 && hparams.n_layer() > 0) {
+    // If a qwen4exp NextN layer omitted trailing array entries, mirror the final trunk layer's head counts.
+    if (arch == LLM_ARCH_QWEN4EXP && hparams.n_layer_nextn > 0 && hparams.n_layer() > 0) {
         const uint32_t last_trunk = hparams.n_layer() - 1;
         for (uint32_t il = hparams.n_layer(); il < hparams.n_layer_all; ++il) {
             if (hparams.n_head_arr[il] == 0 && hparams.n_head_arr[last_trunk] > 0) {
@@ -2489,7 +2489,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             auto & layer = layers[i];
 
             if (hparams.has_kv(i)) {
-                const bool attn_skipped = !layer.wk && !layer.wqkv && !layer.wq_a && !layer.wkv;
+                const bool attn_skipped = !layer.wk && !layer.wqkv && !layer.wq_a && !layer.wkv && !layer.wkv_a_mqa;
                 const int kv_scale_flags = TENSOR_NOT_REQUIRED | (attn_skipped ? llama_model_loader::TENSOR_SKIP : 0);
                 layer.k_cache_s = create_tensor(tn(LLM_TENSOR_ATTN_K, "k_scale", i), {1}, kv_scale_flags);
                 layer.v_cache_s = create_tensor(tn(LLM_TENSOR_ATTN_V, "v_scale", i), {1}, kv_scale_flags);

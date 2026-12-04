@@ -53,6 +53,7 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
     qwen4exp_require_nonzero(ml, LLM_KV_SSM_TIME_STEP_RANK, hparams.ssm_dt_rank);
     qwen4exp_require_nonzero(ml, LLM_KV_SSM_GROUP_COUNT,    hparams.ssm_n_group);
 
+    // Legacy Flash-Next GGUFs omit output_gate_type and expect "sigmoid"; HF converters write the resolved value explicitly.
     std::string output_gate_type = "sigmoid";
     ml.get_key(LLM_KV_SSM_OUTPUT_GATE_TYPE, output_gate_type, false);
     if (output_gate_type == "silu") {
@@ -1387,17 +1388,18 @@ public:
     void set_input(const llama_ubatch * ubatch) override {
         if (source) {
             if (!new_pool_idxs || !new_pool_idxs->buffer || !source->new_pool_idxs || !source->new_pool_idxs->buffer ||
-                    !new_pool_rep || !new_pool_rep->buffer || !new_pool_pos || !new_pool_pos->buffer ||
-                    !source->new_pool_rep || !source->new_pool_rep->buffer || !source->new_pool_pos || !source->new_pool_pos->buffer ||
+                    !new_pool_rep || !new_pool_rep->buffer || !source->new_pool_rep || !source->new_pool_rep->buffer ||
                     !source->k_idxs || !source->k_idxs->buffer) {
                 return;
             }
+            const bool has_pos = new_pool_pos && new_pool_pos->buffer;
+            GGML_ASSERT(!has_pos || (source->new_pool_pos && source->new_pool_pos->buffer));
             const auto * src_idx = (const int32_t *) source->new_pool_idxs->data;
             const auto * src_rep = (const int64_t *) source->new_pool_rep->data;
-            const auto * src_pos = (const int32_t *) source->new_pool_pos->data;
+            const auto * src_pos = has_pos ? (const int32_t *) source->new_pool_pos->data : nullptr;
             auto * dst_idx = (int32_t *) new_pool_idxs->data;
             auto * dst_rep = (int64_t *) new_pool_rep->data;
-            auto * dst_pos = (int32_t *) new_pool_pos->data;
+            auto * dst_pos = has_pos ? (int32_t *) new_pool_pos->data : nullptr;
             const int64_t dummy = ((const int64_t *) source->k_idxs->data)[row0];
             for (uint32_t i = 0; i < n_new; ++i) {
                 const bool ready = source->new_ready[i] < row0 + width;
@@ -1405,8 +1407,10 @@ public:
                     dst_idx[(size_t) i*kpool + k] = ready ? src_idx[(size_t) i*kpool + k] : (pad_neg1 ? 0 : (int32_t) dummy);
                 }
                 dst_rep[i] = ready ? src_rep[i] : (pad_neg1 ? -1 : source->new_dummy[i]);
-                for (uint32_t d = 0; d < 4; ++d) {
-                    dst_pos[(size_t) d*n_new + i] = ready ? src_pos[(size_t) d*n_new + i] : 0;
+                if (has_pos) {
+                    for (uint32_t d = 0; d < 4; ++d) {
+                        dst_pos[(size_t) d*n_new + i] = ready ? src_pos[(size_t) d*n_new + i] : 0;
+                    }
                 }
             }
             return;
@@ -2063,8 +2067,9 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     bool can_pool_update = hparams.indexer_head_size > 0 && hparams.indexer_head_size <= 4096 &&
                            (hparams.indexer_head_size % 2) == 0 &&
                            (!mctx_hyb->has_pool_q8() || (hparams.indexer_head_size % ggml_blck_size(GGML_TYPE_Q8_0)) == 0);
+    const bool is_mtp_ctx = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP;
     for (int il = 0; il < (int) hparams.n_layer_all; ++il) {
-        if ((!hparams.is_recr(il) || il >= (int) hparams.n_layer()) && hparams.dsv4_compress_ratios[il] > 0) {
+        if ((!hparams.is_recr(il) || (is_mtp_ctx && il >= (int) hparams.n_layer())) && hparams.dsv4_compress_ratios[il] > 0) {
             if (model.get_rope_params(cparams, il).type == GGML_ROPE_TYPE_VISION) {
                 can_pool_update = false;
             }
@@ -2074,6 +2079,30 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
                     qsa_cuda = true;
                 } else if (mctx_hyb->has_host_raw() && cparams.offload_kqv) {
                     can_pool_update = false;
+                }
+            }
+            if (can_pool_update && mctx_hyb->has_host_raw() && il < (int) hparams.n_layer()) {
+                // Only emit -1 padded pool entries when pool and raw buffers resolve to the same backend (otherwise
+                // build_qsa_store takes the SET_ROWS fallback, which cannot accept -1 destination indices).
+                auto kpc = mctx_hyb->get_kpool_access(ctx0, il, hparams.indexer_head_size);
+                auto * p_buf = kpc.get_pooled()->buffer;
+                auto * r_buf = kpc.get_key_gate()->view_src ? kpc.get_key_gate()->view_src->buffer : nullptr;
+                if (p_buf && r_buf) {
+                    const auto pool_buft = ggml_backend_buffer_get_type(p_buf);
+                    const auto raw_buft  = ggml_backend_buffer_get_type(r_buf);
+                    ggml_backend_t pool_be = nullptr;
+                    for (int b = 0; b < ggml_backend_sched_get_n_backends(sched); ++b) {
+                        auto * backend = ggml_backend_sched_get_backend(sched, b);
+                        const bool same_dev = ggml_backend_buft_is_host(pool_buft) ? backend == backend_cpu :
+                                ggml_backend_get_device(backend) == ggml_backend_buft_get_device(pool_buft);
+                        if (same_dev && ggml_backend_supports_buft(backend, pool_buft)) {
+                            pool_be = backend;
+                            break;
+                        }
+                    }
+                    if (!pool_be || !ggml_backend_supports_buft(pool_be, raw_buft)) {
+                        can_pool_update = false;
+                    }
                 }
             }
         }
@@ -2267,6 +2296,7 @@ void llama_model_qwen4exp::graph::build_qsa_store(
     }
 
     // pool only the blocks this ubatch completes or regroups
+    GGML_ASSERT(!inp_kpool->pad_neg1 && "kpool SET_ROWS fallback requires non-negative indices");
     ggml_tensor * rows = kpool_cache.gather_key_gate(ggml_reshape_1d(ctx0, inp_kpool->new_pool_idxs, kpool*n_new));
     if (raw_backend) {
         ggml_backend_sched_set_tensor_backend(sched, rows, raw_backend);
@@ -2792,13 +2822,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
                 k_cache->ne[3] == 1 && v_cache->ne[3] == 1 &&
                 k_cache->ne[2] > 0 && k_cache->ne[2] <= 65535 &&
                 k_cache->ne[2] == v_cache->ne[2] && n_head % k_cache->ne[2] == 0;
-        // Review 12-04 (QWEN4DAY0): the SJ-KVaRN rows route writes its per-slice KV bounds with a stride that does not
-        // match the attention kernel's tile count when a slice holds 2+ queries (9-16 token ubatches, Tier-B prefill).
-        // Until that is fixed and tested, SJ caches keep the cand36 QSA path; LLAMA_QSA_ROWS_PACKED_SJ=1 opts back in.
-        static const bool rows_packed_sj = [] { const char * e = getenv("LLAMA_QSA_ROWS_PACKED_SJ"); return e && atoi(e) != 0; }();
-        if (use_rows_packed && inp->self_sj_kvarn_desc != nullptr && !rows_packed_sj) {
-            use_rows_packed = false;
-        }
         if (use_rows_packed && inp->self_sj_kvarn_desc != nullptr) {
             uint32_t bk = 0, bv = 0;
             inp->mctx->get_sj_kvarn_layer_tier(il, bk, bv);
