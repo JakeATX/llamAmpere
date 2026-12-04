@@ -8300,7 +8300,7 @@ struct ggml_tensor * ggml_dsv4_hc_up(
     GGML_ASSERT(x->type == GGML_TYPE_F32);
     GGML_ASSERT(w_norm->type == GGML_TYPE_F32);
     GGML_ASSERT(down->type == GGML_TYPE_F32 && down->op == GGML_OP_DSV4_HC_DOWN);
-    GGML_ASSERT(w_up->type == GGML_TYPE_BF16 || w_up->type == GGML_TYPE_Q8_0);
+    GGML_ASSERT(w_up->type == GGML_TYPE_BF16 || w_up->type == GGML_TYPE_Q8_0 || w_up->type == GGML_TYPE_Q6_K);
 
     const int64_t n_embd = x->ne[0];
     const int64_t hc     = x->ne[1];
