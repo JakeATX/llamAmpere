@@ -702,9 +702,11 @@ int ggml_cuda_try_fuse_q4_ai4_moeglu(
     if (ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || glu->src[0] == nullptr || glu->src[1] == nullptr) {
         return 0;
     }
-    const bool swapped = ggml_get_op_params_i32(glu, 1) != 0;
-    ggml_tensor * gate_n = swapped ? glu->src[1] : glu->src[0];
-    ggml_tensor * up_n   = swapped ? glu->src[0] : glu->src[1];
+    if (ggml_get_op_params_i32(glu, 1) != 0) {
+        return 0;
+    }
+    ggml_tensor * gate_n = glu->src[0];
+    ggml_tensor * up_n   = glu->src[1];
     if (!((gate_n == n0 && up_n == n1) || (gate_n == n1 && up_n == n0))) {
         return 0;
     }
@@ -738,16 +740,19 @@ int ggml_cuda_try_fuse_q4_ai4_moeglu(
             glu->ne[0] != M || glu->ne[1] != n_used || glu->ne[2] != n_tok || glu->ne[3] != 1) {
         return 0;
     }
-    // Refuse if either intermediate gate_n or up_n is read anywhere after glu (or is the graph's final output).
-    if (i + 2 == cgraph->n_nodes - 1) {
-        // glu is final output; neither gate_n nor up_n can be read after it.
-    } else {
-        for (int j = i + 3; j < cgraph->n_nodes; ++j) {
-            const ggml_tensor * nd = cgraph->nodes[j];
-            for (int s = 0; s < GGML_MAX_SRC; ++s) {
-                if (nd->src[s] == gate_n || nd->src[s] == up_n) {
-                    return 0;
-                }
+    // Refuse if either intermediate gate_n or up_n is marked as a graph output or has any reader outside glu
+    // (use_counts checks the full graph even when cgraph is a shortened fork/join slice).
+    if ((n0->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 || (n1->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) {
+        return 0;
+    }
+    if (ggml_node_get_use_count(cgraph, i) != 1 || ggml_node_get_use_count(cgraph, i + 1) != 1) {
+        return 0;
+    }
+    for (int j = i + 3; j < cgraph->n_nodes; ++j) {
+        const ggml_tensor * nd = cgraph->nodes[j];
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            if (nd->src[s] == gate_n || nd->src[s] == up_n) {
+                return 0;
             }
         }
     }
