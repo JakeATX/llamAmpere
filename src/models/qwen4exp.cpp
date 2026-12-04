@@ -2952,7 +2952,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     // keeping every [QKVSIDE] seed tensor and node name unchanged.
     static const bool q4p_qknr = [] {
         const char * e = std::getenv("GGML_CUDA_Q4P_QKNR");
-        return e != nullptr && e[0] != '\0' && (std::strcmp(e, "check") == 0 || std::atoi(e) != 0);
+        return e == nullptr || e[0] == '\0' || std::strcmp(e, "check") == 0 || std::atoi(e) != 0; // q4/perf-int: default ON
     }();
     if (q4p_qknr) {
         ggml_build_forward_expand(gf, Qcur_full);

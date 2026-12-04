@@ -67,7 +67,7 @@ int ggml_cuda_q4p_qknr_mode() {
     static const int mode = [] {
         const char * e = getenv("GGML_CUDA_Q4P_QKNR");
         if (e == nullptr || e[0] == '\0') {
-            return 0;
+            return 1; // q4/perf-int: default ON (gate g1n3 PASS: identity 8/8, KLD 0); GGML_CUDA_Q4P_QKNR=0 turns it off
         }
         if (strcmp(e, "check") == 0) {
             return 2;
