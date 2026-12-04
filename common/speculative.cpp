@@ -318,6 +318,11 @@ struct common_speculative_impl {
 
     // (optional) per-request extra diagnostics printed from common_speculative_print_stats
     virtual void print_extra_stats() const {}
+    // (optional) Q4S-TREE: commit a winning leaf token at pos_leaf and hand off target hidden column leaf_col
+    virtual bool commit_tree_leaf(llama_seq_id /*seq_id*/, llama_pos /*pos_leaf*/, llama_token /*leaf_tok*/,
+            int32_t /*parent_col*/, int32_t /*leaf_col*/) {
+        return false;
+    }
 };
 
 struct common_speculative_impl_draft_simple : public common_speculative_impl {
@@ -3370,6 +3375,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     // Row 0 corresponds to the sampled token, row N to the Nth accepted draft token.
     std::vector<int32_t> verify_h_beg;
     std::vector<int32_t> verify_h_rows;
+    std::vector<int32_t> verify_h_col_override; // [Q4S-TREE] >= 0: hand off target hidden row verify_h_beg + col in accept()
 
     std::vector<int>                i_last;
     std::vector<std::vector<float>> chain_h;
@@ -3893,6 +3899,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         verify_h_beg.assign(n_seq, 0);
         verify_h_rows.assign(n_seq, 0);
+        verify_h_col_override.assign(n_seq, -1);
     }
 
     ~common_speculative_impl_draft_mtp() override {
@@ -4185,6 +4192,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         n_last[seq_id] = header[6];
         verify_h_beg[seq_id] = 0;
         verify_h_rows[seq_id] = 0;
+        verify_h_col_override[seq_id] = -1;
 
         off = sizeof(header) + row_bytes;
         for (uint32_t i = 0; i < header[2]; ++i) {
@@ -4242,6 +4250,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             drop_deferred_from(seq_id, 0);
             verify_h_rows[seq_id] = 0;
             verify_h_beg[seq_id] = -1;
+            verify_h_col_override[seq_id] = -1;
             return true;
         }
         if (data.size() < 5 * sizeof(uint32_t)) { return false; }
@@ -4283,6 +4292,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         // These indices reference target output buffers, which are not restored.
         verify_h_rows[seq_id] = 0;
         verify_h_beg[seq_id] = -1;
+        verify_h_col_override[seq_id] = -1;
         return true;
     }
 
@@ -4741,6 +4751,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             // Target outputs remain valid until the next target decode. Accept reads one row.
             verify_h_rows[seq_id] = n_rows;
             verify_h_beg[seq_id] = output_offset + i_batch_beg[seq_id];
+            verify_h_col_override[seq_id] = -1;
 
             if (use_handoff) {
                 // the target copied this row to the host and released its pages after the ubatch
@@ -5858,6 +5869,66 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
     }
 
+    bool commit_tree_leaf(llama_seq_id seq_id, llama_pos pos_leaf, llama_token leaf_tok,
+            int32_t parent_col, int32_t leaf_col) override {
+        if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq || parent_col < 0 || leaf_col < 0 ||
+                verify_h_beg[seq_id] < 0 || verify_h_rows[seq_id] <= 0) {
+            return false;
+        }
+        verify_h_col_override[seq_id] = leaf_col;
+
+        if (is_mem_shared) {
+            return true;
+        }
+
+        // Fast path (Qwen4 chained MTP / deferred catch-up): pos_leaf is still in defer with parent_col's h_nextn.
+        // Patch its token in place to leaf_tok and drop rejected chain rows after pos_leaf.
+        for (size_t k = 0; k < defer.tok.size(); ++k) {
+            if (defer.seq[k] == seq_id && defer.pos[k] == pos_leaf) {
+                defer.tok[k] = leaf_tok;
+                drop_deferred_from(seq_id, pos_leaf + 1);
+                return true;
+            }
+        }
+
+        // Non-deferred sequential MTP: process_range() already decoded the rejected chain into ctx_dft.
+        // Rewind ctx_dft to pos_leaf and decode 1 row (leaf_tok, pos_leaf) paired with parent_col's hidden row.
+        auto * ctx_tgt = params.ctx_tgt;
+        auto * ctx_dft = params.ctx_dft;
+        auto * mem_dft = llama_get_memory(ctx_dft);
+        drop_deferred_from(seq_id, pos_leaf);
+
+        std::vector<float> h_parent((size_t) n_embd);
+        if (!llama_copy_embeddings_nextn(ctx_tgt, h_parent.data(), verify_h_beg[seq_id] + parent_col, 1)) {
+            SPC_ERR("Q4S-TREE: failed to copy parent hidden row %d for seq %d\n",
+                    verify_h_beg[seq_id] + parent_col, (int) seq_id);
+            return false;
+        }
+
+        const int n_heads = chain_heads ? n_mtp_layers : 1;
+        bool ok = true;
+        for (int head = 0; head < n_heads && ok; ++head) {
+            if (chain_heads) {
+                llama_set_nextn_layer_offset(ctx_dft, head);
+            }
+            if (!llama_memory_seq_rm(mem_dft, seq_id, pos_leaf, -1)) {
+                ok = false;
+                break;
+            }
+            common_batch_clear(batch);
+            common_batch_add(batch, leaf_tok, pos_leaf, { seq_id }, 0);
+            std::memcpy(batch.embd, h_parent.data(), (size_t) n_embd * sizeof(float));
+            if (llama_decode(ctx_dft, batch) != 0) {
+                ok = false;
+                break;
+            }
+        }
+        if (chain_heads) {
+            llama_set_nextn_layer_offset(ctx_dft, 0);
+        }
+        return ok;
+    }
+
     void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
@@ -5906,14 +5977,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
         }
 
-        const int32_t n_rows = verify_h_rows[seq_id];
+        const int32_t n_rows  = verify_h_rows[seq_id];
+        const int32_t col_ovr = verify_h_col_override[seq_id];
+        verify_h_col_override[seq_id] = -1;
         if (n_rows <= 0) {
             return;
         }
 
-        const int32_t i_h = std::min<int32_t>(n_accepted, n_rows - 1);
+        const int32_t i_h = col_ovr >= 0 ? col_ovr : std::min<int32_t>(n_accepted, n_rows - 1);
         if (use_dev_h_nextn) {
-            if (i_h != n_rows - 1 || !dev_carry_valid[seq_id]) {
+            if (col_ovr >= 0 || i_h != n_rows - 1 || !dev_carry_valid[seq_id]) {
                 GGML_ASSERT(llama_copy_embeddings_nextn_dev(params.ctx_tgt, dev_carry_row(seq_id), verify_h_beg[seq_id] + i_h, 1));
             }
             dev_carry_valid[seq_id] = 1;
@@ -8254,12 +8327,18 @@ bool common_speculative_process(common_speculative * spec, const common_batch & 
     const llama_batch b = view.render(batch);
 
     // Rows of a muted sequence (a request with images on an M-RoPE target) never reach the drafter.
+    // For MTP (supports_process_range), hidden tree columns (seq_id >= n_seq) are skipped the same way
+    // so they never enter ctx_dft or defer while preserving exact output_offset for every active run.
+    const bool skip_hidden_tree = common_speculative_supports_process_range(spec);
     const auto is_muted = [&](int32_t i) {
         const llama_seq_id s = b.seq_id[i][0];
+        if (skip_hidden_tree && (s < 0 || s >= (llama_seq_id) spec->dparams.size())) {
+            return true;
+        }
         return s >= 0 && (size_t) s < spec->muted.size() && spec->muted[s] != 0;
     };
     int32_t n_muted = 0;
-    for (int32_t i = 0; i < b.n_tokens && !spec->muted.empty(); ++i) {
+    for (int32_t i = 0; i < b.n_tokens && (!spec->muted.empty() || skip_hidden_tree); ++i) {
         n_muted += is_muted(i) ? 1 : 0;
     }
 
@@ -8790,6 +8869,20 @@ void common_speculative_set_accepted_real(common_speculative * spec, llama_seq_i
     if (common_speculative_impl * impl = spec->impl_last[seq_id]) {
         impl->n_accepted_real = n_real;
     }
+}
+
+bool common_speculative_commit_tree_leaf(common_speculative * spec, llama_seq_id seq_id,
+        llama_pos pos_leaf, llama_token leaf_tok, int32_t parent_col, int32_t leaf_col) {
+    if (spec == nullptr || seq_id < 0 || (size_t) seq_id >= spec->impl_last.size()) {
+        return false;
+    }
+    bool ok = false;
+    for (auto & impl : spec->impls) {
+        if (impl->commit_tree_leaf(seq_id, pos_leaf, leaf_tok, parent_col, leaf_col)) {
+            ok = true;
+        }
+    }
+    return ok;
 }
 
 void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, uint16_t n_accepted, int32_t n_accepted_ctrl, int32_t n_drafted) {

@@ -7707,6 +7707,233 @@ static int ggml_cuda_graph_capture_cut_ok(cudaStream_t stream) {
     return n_out == 0 ? 1 : -1;
 }
 
+// [Q4S-FCHUNK] GGML_CUDA_Q4S_FCHUNK=1 (or >= 64 to set steady-state CUDA-node target; default 0 = off):
+// Fork-aware chunked CUDA graph capture and launch. Splits large captured graphs (>= min_cuda CUDA nodes,
+// default 256) into closed sub-graphs launched sequentially on stream 0 so the GPU begins executing chunk 0
+// while the host enqueues the remaining chunks. Unlike [GLCHUNK], chunks may contain closed side-stream
+// fork/join regions ([VSHX], [QKVSIDE], [GDNSIDE]). A cut is taken only after side streams have joined back
+// to stream 0 and live capture DAG inspection proves every sink node belongs to stream 0's dependency set
+// with no external event, external semaphore, or graph-memory nodes. Same kernels, streams and dependencies:
+// bit-identical output. Optional override: GGML_CUDA_Q4S_FCHUNK_FIRST=<N> (min 16) sets chunk 0's target.
+struct ggml_cuda_q4s_fchunk_config {
+    bool   enabled     = false;
+    size_t first_cuda  = 96;
+    size_t second_cuda = 256;
+    size_t steady_cuda = 512;
+    size_t min_cuda    = 256;
+};
+
+static const ggml_cuda_q4s_fchunk_config & ggml_cuda_q4s_fchunk_cfg() {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    static const ggml_cuda_q4s_fchunk_config cfg{};
+    return cfg;
+#else
+    static const ggml_cuda_q4s_fchunk_config cfg = [] {
+        ggml_cuda_q4s_fchunk_config c{};
+        const char * e = getenv("GGML_CUDA_Q4S_FCHUNK");
+        const int v = e ? atoi(e) : 0;
+        if (v <= 0) {
+            return c;
+        }
+        if (ggml_cuda_lsa_ahead_graphs()) {
+            GGML_LOG_WARN("%s: [Q4S-FCHUNK] disabled because GGML_CUDA_LSA_AHEAD_GRAPHS is active\n", __func__);
+            return c;
+        }
+        c.enabled = true;
+        if (v >= 64) {
+            c.steady_cuda = (size_t) v;
+            c.first_cuda  = std::max<size_t>(32, c.steady_cuda / 4);
+            c.second_cuda = std::max<size_t>(c.first_cuda, c.steady_cuda / 2);
+            c.min_cuda    = std::min<size_t>(256, std::max<size_t>(64, c.first_cuda * 2));
+        }
+        const char * ef = getenv("GGML_CUDA_Q4S_FCHUNK_FIRST");
+        if (ef && atoi(ef) > 0) {
+            c.first_cuda  = (size_t) std::max(16, atoi(ef));
+            c.second_cuda = std::max(c.first_cuda, c.second_cuda);
+            c.min_cuda    = std::min(c.min_cuda, std::max<size_t>(32, c.first_cuda * 2));
+        }
+        return c;
+    }();
+    return cfg;
+#endif
+}
+
+static bool ggml_cuda_q4s_fchunk_enabled() {
+    return ggml_cuda_q4s_fchunk_cfg().enabled;
+}
+
+static size_t ggml_cuda_q4s_fchunk_target(size_t chunk_idx) {
+    const ggml_cuda_q4s_fchunk_config & cfg = ggml_cuda_q4s_fchunk_cfg();
+    if (chunk_idx == 0) {
+        return cfg.first_cuda;
+    }
+    if (chunk_idx == 1) {
+        return cfg.second_cuda;
+    }
+    return cfg.steady_cuda;
+}
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+static bool ggml_cuda_q4s_fchunk_node_type_ok(cudaGraphNodeType type) {
+    // Allowlist self-contained CUDA 10.0+ runtime node types; rejects EventRecord, WaitEvent,
+    // external semaphore signal/wait, MemAlloc/MemFree, child graphs, conditional nodes, and any
+    // future node type whose lifetime or synchronization could cross a chunk boundary.
+    switch (type) {
+        case cudaGraphNodeTypeKernel:
+        case cudaGraphNodeTypeMemcpy:
+        case cudaGraphNodeTypeMemset:
+        case cudaGraphNodeTypeHost:
+        case cudaGraphNodeTypeEmpty:
+            return true;
+        default:
+            return false;
+    }
+}
+#endif
+
+// Whole-graph eligibility check for [Q4S-FCHUNK]: large enough (>= min_cuda CUDA nodes) and free of
+// external event, external semaphore, or graph-memory nodes.
+static bool ggml_cuda_q4s_fchunk_graph_ok(cudaGraph_t cuda_graph, size_t * out_n_nodes) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    GGML_UNUSED(cuda_graph);
+    if (out_n_nodes != nullptr) {
+        *out_n_nodes = 0;
+    }
+    return false;
+#else
+    if (cuda_graph == nullptr) {
+        return false;
+    }
+    size_t n_nodes = 0;
+    if (cudaGraphGetNodes(cuda_graph, nullptr, &n_nodes) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    if (out_n_nodes != nullptr) {
+        *out_n_nodes = n_nodes;
+    }
+    if (n_nodes < ggml_cuda_q4s_fchunk_cfg().min_cuda) {
+        return false;
+    }
+    std::vector<cudaGraphNode_t> nodes(n_nodes);
+    if (cudaGraphGetNodes(cuda_graph, nodes.data(), &n_nodes) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    for (size_t k = 0; k < n_nodes; ++k) {
+        cudaGraphNodeType type;
+        if (cudaGraphNodeGetType(nodes[k], &type) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        if (!ggml_cuda_q4s_fchunk_node_type_ok(type)) {
+            return false;
+        }
+    }
+    return true;
+#endif
+}
+
+// Live capture cut check for [Q4S-FCHUNK]:
+//   1 : capture has >= min_nodes CUDA nodes, no disallowed node types, and every sink node (out-degree 0)
+//       belongs to stream 0's current capture dependency set (every forked side stream has joined back).
+//   0 : below min_nodes, nothing captured yet, or an unjoined side-stream sink is still open (retry later).
+//  -1 : capture query error or disallowed node type (abandon chunking for this graph).
+static int ggml_cuda_q4s_fchunk_capture_cut_ok(cudaStream_t stream, size_t min_nodes, size_t * out_n_nodes) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    GGML_UNUSED(stream);
+    GGML_UNUSED(min_nodes);
+    if (out_n_nodes != nullptr) {
+        *out_n_nodes = 0;
+    }
+    return -1;
+#else
+    cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+    cudaGraph_t cuda_graph = nullptr;
+    const cudaGraphNode_t * deps = nullptr;
+    size_t n_deps = 0;
+#if CUDART_VERSION >= 13000
+    cudaError_t err = cudaStreamGetCaptureInfo(stream, &st, nullptr, &cuda_graph, &deps, nullptr, &n_deps);
+#else
+    cudaError_t err = cudaStreamGetCaptureInfo(stream, &st, nullptr, &cuda_graph, &deps, &n_deps);
+#endif
+    if (err != cudaSuccess) {
+        (void) cudaGetLastError();
+        return -1;
+    }
+    if (st != cudaStreamCaptureStatusActive || cuda_graph == nullptr) {
+        return -1;
+    }
+    if (n_deps == 0 || deps == nullptr) {
+        return 0;
+    }
+    size_t n_nodes = 0;
+    if (cudaGraphGetNodes(cuda_graph, nullptr, &n_nodes) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return -1;
+    }
+    if (out_n_nodes != nullptr) {
+        *out_n_nodes = n_nodes;
+    }
+    if (n_nodes == 0 || n_nodes < min_nodes) {
+        return 0;
+    }
+    std::vector<cudaGraphNode_t> nodes(n_nodes);
+    if (cudaGraphGetNodes(cuda_graph, nodes.data(), &n_nodes) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return -1;
+    }
+    for (size_t k = 0; k < n_nodes; ++k) {
+        cudaGraphNodeType type;
+        if (cudaGraphNodeGetType(nodes[k], &type) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return -1;
+        }
+        if (!ggml_cuda_q4s_fchunk_node_type_ok(type)) {
+            return -1;
+        }
+    }
+    size_t n_edges = 0;
+#if CUDART_VERSION >= 13000
+    err = cudaGraphGetEdges(cuda_graph, nullptr, nullptr, nullptr, &n_edges);
+#else
+    err = cudaGraphGetEdges(cuda_graph, nullptr, nullptr, &n_edges);
+#endif
+    if (err != cudaSuccess) {
+        (void) cudaGetLastError();
+        return -1;
+    }
+    std::unordered_set<cudaGraphNode_t> has_out;
+    if (n_edges > 0) {
+        std::vector<cudaGraphNode_t> from(n_edges), to(n_edges);
+#if CUDART_VERSION >= 13000
+        err = cudaGraphGetEdges(cuda_graph, from.data(), to.data(), nullptr, &n_edges);
+#else
+        err = cudaGraphGetEdges(cuda_graph, from.data(), to.data(), &n_edges);
+#endif
+        if (err != cudaSuccess) {
+            (void) cudaGetLastError();
+            return -1;
+        }
+        has_out.reserve(n_nodes);
+        for (size_t e = 0; e < n_edges; ++e) {
+            has_out.insert(from[e]);
+        }
+    }
+    std::unordered_set<cudaGraphNode_t> dep_set;
+    dep_set.reserve(n_deps);
+    for (size_t d = 0; d < n_deps; ++d) {
+        dep_set.insert(deps[d]);
+    }
+    for (size_t k = 0; k < n_nodes; ++k) {
+        if (has_out.count(nodes[k]) == 0 && dep_set.count(nodes[k]) == 0) {
+            return 0;
+        }
+    }
+    return 1;
+#endif
+}
+
 // end the capture of chunk idx, create or update its executable and launch it; chunk 0 lives in graph->graph / instance
 // [GRAPHSHARE] GGML_CUDA_GRAPH_SHARE=1 (default off): cached graphs of one topology class (graph-share.h: node kinds,
 // kernel functions and edges) share one executable instead of one each, so the device memory of the executables grows
@@ -7723,6 +7950,10 @@ static bool ggml_cuda_graph_share_enabled() {
         const bool v = s != nullptr && atoi(s) > 0;
         if (v && ggml_cuda_graph_chunk_nodes() > 0) {
             GGML_LOG_WARN("%s: GGML_CUDA_GRAPH_SHARE is off with GGML_CUDA_GRAPH_CHUNK\n", __func__);
+            return false;
+        }
+        if (v && ggml_cuda_q4s_fchunk_enabled()) {
+            GGML_LOG_WARN("%s: GGML_CUDA_GRAPH_SHARE is off with GGML_CUDA_Q4S_FCHUNK\n", __func__);
             return false;
         }
         if (v) {
@@ -7934,10 +8165,20 @@ static void ggml_cuda_graph_share_bind(ggml_backend_cuda_context * cuda_ctx, ggm
     ggml_cuda_graph_share_log("new executable for", graph_key, cls);
 }
 
-static void ggml_cuda_graph_chunk_launch(ggml_backend_cuda_context * cuda_ctx, ggml_cuda_graph * graph, uint64_t graph_key, size_t idx) {
+static void ggml_cuda_graph_chunk_launch(ggml_backend_cuda_context * cuda_ctx, ggml_cuda_graph * graph, uint64_t graph_key, size_t idx,
+        bool fork_aware = false, size_t * out_n_nodes = nullptr) {
     cudaGraph_t cuda_graph = nullptr;
     CUDA_CHECK(cudaStreamEndCapture(cuda_ctx->stream(), &cuda_graph));
-    if (!ggml_cuda_graph_is_chain(cuda_graph)) {
+    if (out_n_nodes != nullptr) {
+        size_t n_nodes = 0;
+        if (cudaGraphGetNodes(cuda_graph, nullptr, &n_nodes) == cudaSuccess) {
+            *out_n_nodes = n_nodes;
+        } else {
+            (void) cudaGetLastError();
+            *out_n_nodes = 0;
+        }
+    }
+    if (!fork_aware && !ggml_cuda_graph_is_chain(cuda_graph)) {
         graph->chunk_state = -1;  // the next capture of this graph is whole again
         static bool warned = false;
         if (!warned) {
@@ -21186,13 +21427,19 @@ static bool ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
     bool graph_evaluated_or_captured = false;
     bool graph_failed = false;
 #ifdef USE_CUDA_GRAPH
-    // [GLCHUNK] chunked capture state: chunk_next = node index of the next cut (INT_MAX = no cuts this capture)
+    // [GLCHUNK] / [Q4S-FCHUNK] chunked capture state: chunk_next = node index of the next cut (INT_MAX = no cuts this capture)
     // (V08-C2, GGML_CUDA_LSA_AHEAD_GRAPHS: also cuts at record-page decode attentions, with or without GGML_CUDA_GRAPH_CHUNK)
+    const bool fchunk_on = ggml_cuda_q4s_fchunk_enabled();
     bool lsa_cut = use_cuda_graph && cuda_graph_update_required && ggml_cuda_lsa_ahead_graphs();
-    ggml_cuda_graph * chunk_graph = use_cuda_graph && (ggml_cuda_graph_chunk_nodes() > 0 || ggml_cuda_lsa_ahead_graphs()) ?
+    ggml_cuda_graph * chunk_graph = use_cuda_graph && (fchunk_on || ggml_cuda_graph_chunk_nodes() > 0 || ggml_cuda_lsa_ahead_graphs()) ?
         cuda_ctx->cuda_graph(graph_key) : nullptr;
-    int    chunk_next  = INT_MAX;
-    size_t n_chunk_cut = 0;
+    int    chunk_next         = INT_MAX;
+    bool   fchunk_env_ok      = false;
+    bool   fchunk_active      = false;
+    size_t n_chunk_cut        = 0;
+    size_t fchunk_first_nodes = 0;
+    size_t fchunk_total_nodes = 0;
+    size_t fchunk_side_runs   = 0;
 #endif
 
     // GGML_CUDA_INKGLUE_DUMP=<file> (diagnostic, off by default): write the node list (op, name, shape, sources) of the
@@ -21522,12 +21769,22 @@ static bool ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             const bool pf_on = ggml_cuda_prefill_any_on();
 #ifdef USE_CUDA_GRAPH
             // [GLCHUNK] cut this capture into chunks (see ggml_cuda_graph_chunk_launch)
-            if (use_cuda_graph && cuda_graph_update_required && chunk_graph != nullptr && chunk_graph->chunk_state == 1 &&
+            if (!fchunk_on && use_cuda_graph && cuda_graph_update_required && chunk_graph != nullptr && chunk_graph->chunk_state == 1 &&
                     shexp_runs.empty() && stream_ctx.concurrent_events.empty() && !should_launch_concurrent_events &&
                     kv_stream_runtimes.empty() && cuda_ctx->curr_stream_no == 0) {
                 chunk_next = ggml_cuda_graph_chunk_nodes() > 0 ? ggml_cuda_graph_chunk_first() : INT_MAX;
-            } else {
+            } else if (!fchunk_on) {
                 lsa_cut = false;
+            }
+            // [Q4S-FCHUNK] fork-aware chunking: allows closed [VSHX]/[QKVSIDE]/[GDNSIDE] runs inside chunks
+            if (fchunk_on && use_cuda_graph && cuda_graph_update_required && chunk_graph != nullptr) {
+                fchunk_env_ok = stream_ctx.concurrent_events.empty() && !should_launch_concurrent_events &&
+                    kv_stream_runtimes.empty() && !ggml_cuda_moe_table_prefetch_enabled() &&
+                    !ggml_cuda_lsa_j3_graphs() &&
+                    ggml_cuda_moe_cache_device_capture_generation(cuda_ctx->device) == 0 &&
+                    cuda_ctx->curr_stream_no == 0;
+                fchunk_active = fchunk_env_ok && chunk_graph->chunk_state == 2;
+                fchunk_side_runs = shexp_runs.size();
             }
             if (use_cuda_graph && cuda_graph_update_required && chunk_graph != nullptr) {
                 chunk_graph->chunk_cut_node.clear();
@@ -21607,6 +21864,35 @@ static bool ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                         CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), ggml_cuda_shexp_side_event(dev, 1), 0));
                         shexp_state = 0;
                     }
+                }
+#ifdef USE_CUDA_GRAPH
+                // [Q4S-FCHUNK] cut between completed joins above and any new side-stream fork below
+                if (fchunk_active && i + 32 <= cgraph->n_nodes &&
+                        !is_concurrent_event_active && shexp_state == 0 && cuda_ctx->curr_stream_no == 0) {
+                    const size_t target_cuda = ggml_cuda_q4s_fchunk_target(n_chunk_cut);
+                    const int cut = ggml_cuda_q4s_fchunk_capture_cut_ok(cuda_ctx->stream(), target_cuda, nullptr);
+                    if (cut < 0) {
+                        chunk_graph->chunk_state = -1;
+                        fchunk_active = false;
+                        static std::atomic<int> n_logged{0};
+                        if (n_logged.fetch_add(1) < 4) {
+                            GGML_LOG_WARN("%s: [Q4S-FCHUNK] graph %016llx: unsafe capture state at node %d, "
+                                          "captured whole from the next capture on\n", __func__, (unsigned long long) graph_key, i);
+                        }
+                    } else if (cut > 0) {
+                        size_t chunk_nodes = 0;
+                        ggml_cuda_graph_chunk_launch(cuda_ctx, chunk_graph, graph_key, n_chunk_cut, /*fork_aware=*/ true, &chunk_nodes);
+                        if (n_chunk_cut == 0) {
+                            fchunk_first_nodes = chunk_nodes;
+                        }
+                        fchunk_total_nodes += chunk_nodes;
+                        n_chunk_cut++;
+                        CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
+                    }
+                }
+#endif
+                if (!shexp_runs.empty()) {
+                    const int dev = cuda_ctx->device;
                     if (shexp_state == 0 && shexp_next < shexp_runs.size() && i >= shexp_runs[shexp_next].begin) {
                         shexp_cur = &shexp_runs[shexp_next++];
                         GGML_ASSERT(i == shexp_cur->begin && "GGML_CUDA_SHEXP_SIDE: a fused launch crossed the start of a shared-expert chain");
@@ -21983,6 +22269,14 @@ static bool ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 if (tmp_graph != nullptr) {
                     (void) cudaGraphDestroy(tmp_graph);
                 }
+                if (n_chunk_cut > 0) {
+                    ggml_cuda_graph_chunk_trim(graph, 0);
+                    if (graph->instance != nullptr && !graph->share) {
+                        CUDA_CHECK(cudaGraphExecDestroy(graph->instance));
+                        graph->instance = nullptr;
+                    }
+                    graph->chunk_state = -1;
+                }
                 std::lock_guard<std::mutex> lock(ggml_cuda_lock);
                 if (ggml_cuda_lock_counter.fetch_sub(1, std::memory_order_relaxed) == 1) {
                     ggml_cuda_lock_cv.notify_all();
@@ -21990,13 +22284,25 @@ static bool ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 return false;
             }
             if (n_chunk_cut > 0) {
-                // [GLCHUNK] the last chunk: earlier chunks were launched at their cuts
-                ggml_cuda_graph_chunk_launch(cuda_ctx, graph, graph_key, n_chunk_cut);
+                // [GLCHUNK] / [Q4S-FCHUNK] the last chunk: earlier chunks were launched at their cuts
+                size_t tail_nodes = 0;
+                ggml_cuda_graph_chunk_launch(cuda_ctx, graph, graph_key, n_chunk_cut, /*fork_aware=*/ fchunk_on, &tail_nodes);
                 ggml_cuda_graph_chunk_trim(graph, n_chunk_cut);
-                static std::atomic<int> n_logged{0};
-                if (n_logged.fetch_add(1) < 4) {
-                    GGML_LOG_INFO("%s: [GLCHUNK] graph %016llx (%d nodes) captured as %zu chunks\n", __func__,
-                                  (unsigned long long) graph_key, cgraph->n_nodes, n_chunk_cut + 1);
+                if (fchunk_on) {
+                    fchunk_total_nodes += tail_nodes;
+                    static std::atomic<bool> engaged{false};
+                    if (!engaged.exchange(true)) {
+                        GGML_LOG_WARN("%s: [Q4S-FCHUNK] engaged: graph %016llx (%d ggml nodes, %zu cuda nodes) captured as %zu chunks "
+                                      "(first %zu cuda nodes, side_runs %zu)\n", __func__,
+                                      (unsigned long long) graph_key, cgraph->n_nodes, fchunk_total_nodes,
+                                      n_chunk_cut + 1, fchunk_first_nodes, fchunk_side_runs);
+                    }
+                } else {
+                    static std::atomic<int> n_logged{0};
+                    if (n_logged.fetch_add(1) < 4) {
+                        GGML_LOG_INFO("%s: [GLCHUNK] graph %016llx (%d nodes) captured as %zu chunks\n", __func__,
+                                      (unsigned long long) graph_key, cgraph->n_nodes, n_chunk_cut + 1);
+                    }
                 }
             } else {
                 if (graph->graph != nullptr) {
@@ -22007,15 +22313,23 @@ static bool ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 CUDA_CHECK(cudaStreamEndCapture(cuda_ctx->stream(), &graph->graph));
                 if (chunk_graph != nullptr) {
                     ggml_cuda_graph_chunk_trim(graph, 0);  // captured whole: no tail chunks
-                    if (graph->chunk_state == 0) {
-                        graph->chunk_state = ggml_cuda_graph_is_chain(graph->graph) ? 1 : -1;
-                        static std::atomic<int> n_logged{0};
-                        if (graph->chunk_state < 0 && n_logged.fetch_add(1) < 4) {
-                            GGML_LOG_INFO("%s: [GLCHUNK] graph %016llx (%d nodes) is not one chain of nodes (a side-stream fork): "
-                                          "captured whole\n", __func__, (unsigned long long) graph_key, cgraph->n_nodes);
+                    if (fchunk_on) {
+                        if (graph->chunk_state == 0) {
+                            graph->chunk_state = (fchunk_env_ok && ggml_cuda_q4s_fchunk_graph_ok(graph->graph, nullptr)) ? 2 : -1;
+                        } else if (graph->chunk_state == 2) {
+                            graph->chunk_tried = true;  // a capture after the check made no cut (no forced re-capture again)
                         }
-                    } else if (graph->chunk_state == 1) {
-                        graph->chunk_tried = true;  // a capture after the check made no cut (no forced re-capture again)
+                    } else {
+                        if (graph->chunk_state == 0) {
+                            graph->chunk_state = ggml_cuda_graph_is_chain(graph->graph) ? 1 : -1;
+                            static std::atomic<int> n_logged{0};
+                            if (graph->chunk_state < 0 && n_logged.fetch_add(1) < 4) {
+                                GGML_LOG_INFO("%s: [GLCHUNK] graph %016llx (%d nodes) is not one chain of nodes (a side-stream fork): "
+                                              "captured whole\n", __func__, (unsigned long long) graph_key, cgraph->n_nodes);
+                            }
+                        } else if (graph->chunk_state == 1) {
+                            graph->chunk_tried = true;  // a capture after the check made no cut (no forced re-capture again)
+                        }
                     }
                 }
             }
@@ -22492,10 +22806,15 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
             }
         }
     }
-    // [GLCHUNK] a replayed graph that passed the chain check is captured once more, in chunks
-    if (use_cuda_graph && !cuda_graph_update_required && (ggml_cuda_graph_chunk_nodes() > 0 || ggml_cuda_lsa_ahead_graphs())) {
+    // [GLCHUNK] / [Q4S-FCHUNK] a replayed graph that passed the eligibility check is captured once more, in chunks
+    if (use_cuda_graph && !cuda_graph_update_required &&
+            (ggml_cuda_q4s_fchunk_enabled() || ggml_cuda_graph_chunk_nodes() > 0 || ggml_cuda_lsa_ahead_graphs())) {
         ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
-        if (graph->chunk_state == 1 && !graph->chunk_tried && graph->instance != nullptr &&
+        if (ggml_cuda_q4s_fchunk_enabled()) {
+            if (graph->chunk_state == 2 && !graph->chunk_tried && graph->instance != nullptr) {
+                cuda_graph_update_required = true;
+            }
+        } else if (graph->chunk_state == 1 && !graph->chunk_tried && graph->instance != nullptr &&
                 ((ggml_cuda_graph_chunk_nodes() > 0 && cgraph->n_nodes > ggml_cuda_graph_chunk_first() + 32) ||
                  (ggml_cuda_lsa_ahead_graphs() && ggml_cuda_lsa_ahead_graph_has_cut(cgraph)))) {
             cuda_graph_update_required = true;

@@ -11301,14 +11301,15 @@ static void ggml_compute_forward_ssm_conv_tree_f32(
     const int nth = params->nth;
 
     const int nc     = (int) src1->ne[0]; // d_conv
-    const int n_keep = nc - 1;
-    const int ncs    = (int) src0->ne[0]; // d_conv - 1 + n_t
+    const int dil    = (int) ggml_ssm_conv_get_tree_dilation(dst);
+    const int n_keep = (nc - 1) * dil;
+    const int ncs    = (int) src0->ne[0]; // (d_conv - 1) * dil + n_t
     const int nr     = (int) src0->ne[1]; // d_inner
     const int n_t    = (int) dst->ne[1];  // tokens per sequence
     const int n_s    = (int) dst->ne[2];  // sequences
     const int n_cols = (int) src_parent->ne[0];
 
-    GGML_ASSERT(nc >= 1 && n_cols >= 1 && n_cols <= GGML_TREE1SEQ_MAX_COLS && n_cols <= n_t);
+    GGML_ASSERT(nc >= 1 && dil >= 1 && dil <= GGML_TREE1SEQ_MAX_DIL && n_cols >= 1 && n_cols <= GGML_TREE1SEQ_MAX_COLS && n_cols <= n_t);
     GGML_ASSERT(ncs == n_keep + n_t);
     GGML_ASSERT( dst->ne[0] == nr);
     GGML_ASSERT(src0->nb[0] == sizeof(float));
@@ -11329,19 +11330,19 @@ static void ggml_compute_forward_ssm_conv_tree_f32(
     const bool use_table = nc <= 16;
     if (use_table) {
         for (int c = 0; c < n_cols; ++c) {
-            taps_small[c][n_keep] = base + c;
+            taps_small[c][nc - 1] = base + c;
             int32_t cur   = c;
             int32_t above = 0;
             for (int k = 1; k < nc; ++k) {
-                if (cur >= 0) {
-                    cur = parent[cur];
+                for (int s = 0; s < dil; ++s) {
+                    if (cur >= 0) {
+                        cur = parent[cur];
+                    }
+                    if (cur < 0) {
+                        above++;
+                    }
                 }
-                if (cur >= 0) {
-                    taps_small[c][n_keep - k] = base + cur;
-                } else {
-                    above++;
-                    taps_small[c][n_keep - k] = base - above;
-                }
+                taps_small[c][nc - 1 - k] = cur >= 0 ? (base + cur) : (base - above);
             }
         }
     }
@@ -11369,7 +11370,7 @@ static void ggml_compute_forward_ssm_conv_tree_f32(
                 const float * s_row = s + (size_t) i1 * ncs;
                 const float * c_row = c_base + (size_t) i1 * w_stride;
                 for (int i0 = 0; i0 < nc; ++i0) {
-                    sumf += s_row[i0] * c_row[i0];
+                    sumf += s_row[i0 * dil] * c_row[i0];
                 }
                 x[i1] = sumf;
             }
@@ -11396,7 +11397,7 @@ static void ggml_compute_forward_ssm_conv_tree_f32(
                     const float * s_row = s_base + (size_t) i1 * ncs;
                     const float * c_row = c_base + (size_t) i1 * w_stride;
                     for (int i0 = 0; i0 < nc; ++i0) {
-                        const int hops = n_keep - i0;
+                        const int hops = (nc - 1 - i0) * dil;
                         int32_t cur   = col;
                         int32_t above = 0;
                         for (int h = 0; h < hops; ++h) {

@@ -6966,10 +6966,62 @@ void llama_kv_cache::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, st
         }
     }
 
+    // LLAMA_Q4S_TREE stage 1: on a live 1-sequence tree verify ubatch, resolve each tree column's
+    // predecessors along its own parent chain so sibling columns sharing a depth never contaminate PLE hashes.
+    const tree1seq_state * tree_live = nullptr;
+    llama_seq_id tree_seq = -1;
+    std::vector<int32_t> row_to_col;
+    if (!by_order && !tree1.empty()) {
+        for (const auto & [seq, t] : tree1) {
+            if (!t.live) {
+                continue;
+            }
+            for (size_t c = 0; c < t.col_ubpos.size(); ++c) {
+                if (t.col_ubpos[c] == ubatch.pos) {
+                    tree_live = &t;
+                    tree_seq  = seq;
+                    break;
+                }
+            }
+            if (tree_live != nullptr) {
+                break;
+            }
+        }
+        if (tree_live != nullptr) {
+            row_to_col.assign(n_tokens, -1);
+            for (size_t c = 0; c < tree_live->col_ubpos.size(); ++c) {
+                if (tree_live->col_ubpos[c] == ubatch.pos &&
+                        tree_live->col_ub[c] >= 0 && (uint32_t) tree_live->col_ub[c] < n_tokens) {
+                    row_to_col[(uint32_t) tree_live->col_ub[c]] = (int32_t) c;
+                }
+            }
+        }
+    }
+
     for (uint32_t i = 0; i < n_tokens; ++i) {
         // TODO: a token that belongs to more than one sequence has an ambiguous history.
         //       the n-gram architectures have to reject such batches
         const llama_seq_id seq_id = ubatch.seq_id[i][0];
+
+        if (tree_live != nullptr && seq_id == tree_seq && row_to_col[i] >= 0) {
+            int32_t cur   = row_to_col[i];
+            int32_t above = 0;
+            for (uint32_t d = 1; d <= n; ++d) {
+                if (cur >= 0) {
+                    cur = tree_live->parent[(size_t) cur];
+                }
+                if (cur >= 0 && tree_live->col_ubpos[(size_t) cur] == ubatch.pos) {
+                    res[i*n + (n - d)] = ubatch.token[tree_live->col_ub[(size_t) cur]];
+                } else {
+                    above++;
+                    const llama_pos p = tree_live->pos0 - (llama_pos) above;
+                    if (p >= 0) {
+                        res[i*n + (n - d)] = v_cells[seq_to_stream[seq_id]].seq_pos_tok_le(seq_id, p);
+                    }
+                }
+            }
+            continue;
+        }
 
         for (uint32_t j = 0; j < n; ++j) {
             const llama_pos d = (llama_pos) (n - j);
@@ -9820,6 +9872,47 @@ bool llama_kv_cache::tree1seq_live(const llama_ubatch * ubatch) const {
     return false;
 }
 
+bool llama_kv_cache::tree1seq_get_live(const llama_ubatch * ubatch, tree1seq_view & out) const {
+    if (ubatch == nullptr) {
+        return false;
+    }
+    for (const auto & [seq, t] : tree1) {
+        if (!t.live || t.parent.empty() || t.col_ubpos.size() != t.parent.size()) {
+            continue;
+        }
+        bool all_here = true;
+        for (const llama_pos * p : t.col_ubpos) {
+            if (p != ubatch->pos) {
+                all_here = false;
+                break;
+            }
+        }
+        if (all_here) {
+            out.seq      = seq;
+            out.pos0     = t.pos0;
+            out.parent   = t.parent.data();
+            out.depth    = t.depth.data();
+            out.col_ub   = t.col_ub.data();
+            out.col_cell = t.col_cell.data();
+            out.n_cols   = (int32_t) t.parent.size();
+            return true;
+        }
+    }
+    return false;
+}
+
+llama_pos llama_kv_cache::tree1seq_pos0(llama_seq_id seq) const {
+    auto it = tree1.find(seq);
+    return it != tree1.end() && it->second.recorded ? it->second.pos0 : -1;
+}
+
+void llama_kv_cache::tree1seq_set_declined(llama_seq_id seq, const char * why) {
+    auto it = tree1.find(seq);
+    if (it != tree1.end() && it->second.declined == nullptr) {
+        it->second.declined = why;
+    }
+}
+
 void llama_kv_cache::tree1seq_end(const std::vector<llama_ubatch> & ubatches) {
     for (auto & [seq, t] : tree1) {
         for (const auto & ub : ubatches) {
@@ -10144,8 +10237,11 @@ bool llama_tree1seq_armed(const llama_memory_i * mem, llama_seq_id seq) {
 
 void llama_tree1seq_check_batch(const llama_memory_i * mem, const llama_batch & batch) {
     // the memory module is the context's (non-const) one; the batch allocator only holds a const view of it
-    auto * kv = const_cast<llama_kv_cache *>(dynamic_cast<const llama_kv_cache *>(mem));
-    if (kv != nullptr) {
+    if (auto * kv = const_cast<llama_kv_cache *>(dynamic_cast<const llama_kv_cache *>(mem))) {
         kv->tree1seq_check_batch(batch);
+        return;
+    }
+    if (auto * hyb = const_cast<llama_memory_hybrid *>(dynamic_cast<const llama_memory_hybrid *>(mem))) {
+        hyb->tree1seq_check_batch(batch);
     }
 }

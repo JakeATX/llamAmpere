@@ -114,7 +114,7 @@ if (CUDAToolkit_FOUND)
     file(GLOB   GGML_HEADERS_CUDA "*.cuh")
     list(APPEND GGML_HEADERS_CUDA "../../include/ggml-cuda.h")
 
-    file(GLOB   GGML_SOURCES_CUDA "*.cu") # includes ai4-prefill-v2.cu, bf16-det.cu, hc-q4p.cu, gdn-gates-q4p.cu, qknr-q4p.cu, ew-q4p.cu, qsa-topk-fattn.cu, q4p-mu.cu, q4p-round.cu (re-glob trigger)
+    file(GLOB   GGML_SOURCES_CUDA "*.cu") # includes ai4-prefill-v2.cu, bf16-det.cu, hc-q4p.cu, gdn-gates-q4p.cu, qknr-q4p.cu, ew-q4p.cu, qsa-topk-fattn.cu, q4p-mu.cu, q4p-round.cu, ssm-conv-tree-dilated.cu (re-glob trigger)
     list(APPEND GGML_SOURCES_CUDA "moe-table-model.cpp")
     list(APPEND GGML_SOURCES_CUDA "moe-cpu-split.cpp")   # fork MOEGAP: host expert pool (uses ggml-cpu kernels)
     list(APPEND GGML_SOURCES_CUDA "moe-cpu-split-dispatch.cpp" "moe-cpu-split-kernels.cpp")
