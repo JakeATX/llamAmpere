@@ -174,6 +174,7 @@ static void ggml_cuda_q8p_to_blocks(const ggml_tensor * t) {
 #include "ggml-cuda/sjkvarn-tree-compact.cuh"
 #include "ggml-cuda/mmvq-tq.cuh"
 #include "ggml-cuda/ai4-mm.cuh"
+#include "ggml-cuda/ait5a16.cuh"
 #include "ggml-cuda/ai4-swiglu-epi.cuh"
 #include "ggml-cuda/ait-mm.cuh"
 #include "ggml-cuda/exl3.cuh"
@@ -13506,6 +13507,142 @@ static bool ggml_cuda_ai_ranges_overlap(const ggml_tensor * a, const ggml_tensor
     return a0 < b0 + ggml_nbytes(b) && b0 < a0 + ggml_nbytes(a);
 }
 
+// [Q4_HC_AIPREP] Opt-in (GGML_CUDA_Q4_HC_AIPREP=1, default off): DSV4_HC_UP also writes its AI+ consumer's H256
+// rotated int8 activation directly into ctx.ai_prep_cache (eliminating separate k_quantize_act_ai4 launches on Qwen4).
+static bool ggml_cuda_q4_hc_aiprep_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_Q4_HC_AIPREP");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return on;
+}
+
+static bool ggml_cuda_q4_hc_aiprep_cache_on() {
+    static const bool on = [] {
+        const char * k = getenv("LLAMA_KAIFUSE");
+        const char * p = getenv("GGML_CUDA_AI_PREP_CACHE");
+        return (!k || atoi(k) != 0) && (!p || atoi(p) != 0);
+    }();
+    return on;
+}
+
+static bool ggml_cuda_try_hc_up_aiprep(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, const int i) {
+    if (!ggml_cuda_q4_hc_aiprep_enabled() || !ggml_cuda_q4_hc_aiprep_cache_on() ||
+            ggml_cuda_fusion_disabled() || !ggml_cuda_ai_fuse_ctx_ok(ctx) ||
+            ggml_cuda_wstable_has(GGML_CUDA_WSTABLE_DENSE_AI)) {
+        return false;
+    }
+    ggml_tensor * dst = cgraph->nodes[i];
+    if (!ggml_cuda_dsv4_hc_up_aiprep_supported(ctx, dst) ||
+            dst->data == nullptr || dst->src[2]->data == nullptr) {
+        return false;
+    }
+    const int64_t K = dst->ne[0];
+    const int64_t N = dst->ne[1];
+    const ggml_backend_dev_t dev = ggml_backend_reg_dev_get(ggml_backend_cuda_reg(), ctx.device);
+    const auto is_alias_of = [dst](const ggml_tensor * t) {
+        return t == dst || (t != nullptr && t->src[0] == dst &&
+               (t->op == GGML_OP_RESHAPE || t->op == GGML_OP_VIEW) &&
+               t->data == dst->data && ggml_is_contiguous(t));
+    };
+    int variant = -1;
+    const int end = std::min(cgraph->n_nodes, i + 1 + GGML_CUDA_AI_FUSE_SCAN);
+    for (int j = i + 1; j < end; ++j) {
+        const ggml_tensor * n = cgraph->nodes[j];
+        if ((n->op == GGML_OP_MUL_MAT || n->op == GGML_OP_MUL_MAT_ID) && is_alias_of(n->src[1])) {
+            const ggml_tensor * w = n->src[0];
+            if (w == nullptr || w->buffer == nullptr || !ggml_backend_buft_is_cuda(w->buffer->buft) ||
+                    w->buffer->buft->device != dev) {
+                continue;
+            }
+            if (w->type == GGML_TYPE_AIT5_U) {
+                if (n->op == GGML_OP_MUL_MAT && ggml_cuda_ait5a16_enabled() && N <= ggml_cuda_ait5a16_max_t()) {
+                    continue;
+                }
+                if (n->op == GGML_OP_MUL_MAT_ID && ggml_cuda_ait5a16_id_enabled()) {
+                    continue;
+                }
+            }
+            // MUL_MAT_ID through a RESHAPE/VIEW alias hits ai_prep_cache via ai4_prep_lookup_fused (GGML_CUDA_AI_FUSE_ACT).
+            if (n->op == GGML_OP_MUL_MAT_ID && n->src[1] != dst && !ggml_cuda_ai_fuse_act_enabled()) {
+                continue;
+            }
+            const int v = ggml_cuda_ai_prep_variant_for(ctx, n);
+            if (v == 0 || v == 3) {
+                variant = v;
+                break;
+            }
+            continue;
+        }
+        if (n->op != GGML_OP_NONE && n->op != GGML_OP_RESHAPE && n->op != GGML_OP_VIEW &&
+                n->op != GGML_OP_PERMUTE && n->op != GGML_OP_TRANSPOSE &&
+                n->data != nullptr && ggml_cuda_ai_ranges_overlap(n, dst)) {
+            break;
+        }
+    }
+    if (variant < 0) {
+        return false;
+    }
+    // Reserve entry in ctx.ai_prep_cache matching ai4_prep_reserve (xsh = 1 since K % 512 == 0 => K % 256 == 0).
+    static constexpr size_t AI4_PREP_CACHE_BYTES_LOCAL = 256u << 10;
+    const int    xsh    = 1;
+    const size_t ns     = (size_t) N * (K >> (7 + xsh));
+    const size_t q_off  = GGML_PAD(ns * sizeof(float), 256);
+    const size_t bytes  = q_off + (size_t) N * K;
+    if (bytes > AI4_PREP_CACHE_BYTES_LOCAL) {
+        return false;
+    }
+    const int layout = xsh | (variant << 1);
+    auto & pc = ctx.ai_prep_cache;
+    ggml_backend_cuda_context::ai_prep_entry * e = nullptr;
+    for (auto & c : pc.entries) {
+        if (c.epoch == ctx.graph_epoch && c.src1 == dst && c.data == dst->data && c.n_rows == N && c.k == K &&
+                c.layout == layout && c.dev == ctx.device) {
+            e = &c;
+            break;
+        }
+    }
+    if (e == nullptr) {
+        e = &pc.entries[0];
+        for (auto & c : pc.entries) {
+            if (c.epoch != ctx.graph_epoch) {
+                e = &c;
+                break;
+            }
+            if (c.last_use < e->last_use) {
+                e = &c;
+            }
+        }
+    }
+    if (e->ptr == nullptr || e->dev != ctx.device || e->cap < bytes) {
+        if (e->ptr != nullptr) {
+            pc.retired.push_back({ e->ptr, e->cap, e->dev });
+        }
+        const size_t alloc_sz = std::max(AI4_PREP_CACHE_BYTES_LOCAL, bytes);
+        CUDA_CHECK(ggml_cuda_device_malloc((void **) &e->ptr, alloc_sz, ctx.device));
+        e->cap = alloc_sz;
+        e->dev = ctx.device;
+    }
+    e->src1     = dst;
+    e->data     = dst->data;
+    e->epoch    = ctx.graph_epoch;
+    e->n_rows   = N;
+    e->k        = K;
+    e->layout   = layout;
+    e->last_use = ++pc.tick;
+
+    float  * sp = (float  *) e->ptr;
+    int8_t * qp = (int8_t *) (e->ptr + q_off);
+    ggml_cuda_op_dsv4_hc_up_aiprep(ctx, dst, qp, sp, variant == 3);
+    ctx.fusion_stats.ai_prep_runs++;
+    static std::atomic<bool> logged{false};
+    if (!logged.load(std::memory_order_relaxed) && !logged.exchange(true, std::memory_order_relaxed)) {
+        GGML_LOG_INFO("[Q4_HC_AIPREP] engaged (T=%d, n_embd=%d, R=%d, wu=%s, variant=%d)\n",
+                (int) N, (int) K, (int) dst->src[3]->ne[0], ggml_type_name(dst->src[3]->type), variant);
+    }
+    return true;
+}
+
 // [OPT9] GGML_CUDA_AI_FUSE_ACT: RMS_NORM + MUL that also writes its AI+ consumer's int8 activation (false: not taken)
 static bool ggml_cuda_try_rms_norm_ai4(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i,
                                        const ggml_cgraph * look_graph = nullptr,
@@ -22081,6 +22218,11 @@ static bool ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
                 // [HCPN] the hc_pre whose xn the norm did not write (GGML_CUDA_HC_PRE_XN)
                 if (ggml_cuda_hc_pre_xn_launch(*cuda_ctx, node)) {
+                    continue;
+                }
+
+                // [Q4_HC_AIPREP] the hc mix that also writes its AI+ consumers' H256 int8 activation
+                if (node->op == GGML_OP_DSV4_HC_UP && ggml_cuda_try_hc_up_aiprep(*cuda_ctx, &fusion_graph, i)) {
                     continue;
                 }
 

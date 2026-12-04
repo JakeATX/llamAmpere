@@ -40932,6 +40932,90 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // [Q4_HC_AIPREP] DSV4_HC_UP (BF16 / Q8_0) fused with H256 int8 prep -> AI+ dense MUL_MAT & routed MUL_MAT_ID (T=1..8)
+    struct test_q4_hc_aiprep : public test_case {
+        const ggml_type wu_type;
+        const ggml_type ai_type;
+        const int64_t   n_embd;
+        const int64_t   R;
+        const int64_t   n_tokens;
+        const bool      moe;
+
+        test_q4_hc_aiprep(ggml_type wu_type, ggml_type ai_type, int64_t n_embd, int64_t R, int64_t n_tokens, bool moe)
+            : wu_type(wu_type), ai_type(ai_type), n_embd(n_embd), R(R), n_tokens(n_tokens), moe(moe) {}
+
+        std::string op_desc(ggml_tensor *) override { return "Q4_HC_AIPREP"; }
+        std::string vars() override {
+            return VARS_TO_STR6(wu_type, ai_type, n_embd, R, n_tokens, moe);
+        }
+        bool run_whole_graph() override { return true; }
+        bool perf_whole_graph() override { return true; }
+        double max_nmse_err() override { return 5e-3; }
+
+        double err(const float * a, const float * b, size_t n) override {
+            const char * h = getenv("GGML_TEST_Q4_HC_AIPREP_HASH");
+            if (h != nullptr && atoi(h) != 0) {
+                std::lock_guard<std::mutex> guard(g_test_output_mutex);
+                printf("HC_AIPREP_HASH %s values=%zu hash=%016" PRIx64 "\n", vars().c_str(), n, tbo_fnv1a(a, n*sizeof(float)));
+            }
+            return test_case::err(a, b, n);
+        }
+
+        void initialize_tensors(ggml_context * ctx) override {
+            for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+                const std::string name = ggml_get_name(t);
+                if (name == "w_norm") {
+                    init_tensor_uniform(t, 0.5f, 1.5f);
+                } else if (name == "w_down" || name == "w_up") {
+                    init_tensor_uniform(t, -0.02f, 0.02f);
+                } else if (name == "ids") {
+                    std::vector<int32_t> idx(ggml_nelements(t));
+                    for (int64_t tok = 0; tok < t->ne[1]; ++tok) {
+                        for (int64_t k = 0; k < t->ne[0]; ++k) {
+                            idx[tok * t->ne[0] + k] = (int32_t) ((tok * 3 + k * 5) % 16);
+                        }
+                    }
+                    ggml_backend_tensor_set(t, idx.data(), 0, idx.size() * sizeof(int32_t));
+                } else if (t->type == GGML_TYPE_F32) {
+                    init_tensor_uniform(t, -1.0f, 1.0f);
+                } else {
+                    init_tensor_uniform(t, -0.25f, 0.25f);
+                }
+            }
+        }
+
+        ggml_tensor * build_graph(ggml_context * ctx) override {
+            constexpr int64_t hc = 4;
+            ggml_tensor * x      = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n_tokens);
+            ggml_tensor * w_norm = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, hc);
+            ggml_tensor * w_down = ggml_new_tensor_2d(ctx, wu_type, hc * n_embd, R);
+            ggml_tensor * w_up   = ggml_new_tensor_2d(ctx, wu_type, R, hc * n_embd);
+            ggml_set_name(x,      "x");
+            ggml_set_name(w_norm, "w_norm");
+            ggml_set_name(w_down, "w_down");
+            ggml_set_name(w_up,   "w_up");
+            ggml_tensor * dn    = ggml_dsv4_hc_down(ctx, x, w_norm, w_down, nullptr, 1e-6f, 0.25f, 0.25f);
+            ggml_tensor * mixed = ggml_dsv4_hc_up(ctx, x, w_norm, dn, w_up, 0.25f);
+            if (!moe) {
+                ggml_tensor * w_ai = ggml_new_tensor_2d(ctx, ai_type, n_embd, 512);
+                ggml_set_name(w_ai, "w_ai");
+                return ggml_mul_mat(ctx, w_ai, mixed);
+            }
+            ggml_tensor * w_ai   = ggml_new_tensor_3d(ctx, ai_type, n_embd, 256, 16);
+            ggml_tensor * ids    = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 4, n_tokens);
+            ggml_set_name(w_ai, "w_ai");
+            ggml_set_name(ids,  "ids");
+            ggml_tensor * mixed3 = ggml_reshape_3d(ctx, mixed, n_embd, 1, n_tokens);
+            return ggml_mul_mat_id(ctx, w_ai, mixed3, ids);
+        }
+    };
+    for (ggml_type wu_t : { GGML_TYPE_BF16, GGML_TYPE_Q8_0 }) {
+        for (int64_t nt : { 1, 2, 4, 8 }) {
+            test_cases.emplace_back(new test_q4_hc_aiprep(wu_t, GGML_TYPE_AIT4_U2_512, 2048, 256, nt, false));
+            test_cases.emplace_back(new test_q4_hc_aiprep(wu_t, GGML_TYPE_AIT4_U,      2048, 256, nt, true));
+        }
+    }
+
     // [Q4P_ROUND] Single-split CUDA pinned-host GET_ROWS inside multi-step chained MTP graphs (T = 1..8, n_chain = 1..4)
     for (int64_t nt : { 1, 2, 4, 8 }) {
         test_cases.emplace_back(new test_q4p_round(GGML_TYPE_Q6_K, 2048, 256, nt, 4));
