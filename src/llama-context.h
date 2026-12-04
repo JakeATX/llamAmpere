@@ -278,7 +278,7 @@ struct llama_context {
     bool mtp_device_feedback_init();
     int mtp_device_feedback_decode(llama_batch batch, bool use_previous);
     void mtp_device_feedback_capture(ggml_tensor * hidden, const llama_ubatch & ubatch);
-    void mtp_device_feedback_input(llm_graph_input_embd_h & input);
+    void mtp_device_feedback_input(llm_graph_input_embd_h & input, const llama_ubatch & ubatch);
     bool mtp_pipe_init();
     int  mtp_pipe_decode(llama_batch batch, bool use_previous, bool defer);
     bool mtp_pipe_supply(llama_token token);
@@ -756,6 +756,7 @@ private:
         ggml_backend_buffer_ptr buf;
         ggml_tensor * rows = nullptr;
         ggml_backend_t backend = nullptr;
+        bool (*upload_small)(ggml_backend_t, const void *, ggml_tensor *, size_t) = nullptr;
         llama_pos pos = -1;
         bool valid = false;
         bool active = false;
@@ -794,8 +795,10 @@ private:
         uint32_t * status = nullptr;
         float    * rows   = nullptr;
         int64_t n_embd = 0;
+        const ggml_tensor * tok_embd_w = nullptr;
         ggml_backend_t backend = nullptr;
         ggml_backend_event_ptr ev[2];   // recorded after each step's output copies
+        bool need_slot_sync[2] = { false, false }; // slot was cancelled while async; sync ev before reusing
         bool (*row_wait)(ggml_backend_t, ggml_tensor *, const uint32_t *, uint32_t, const float *, uint32_t *, uint64_t) = nullptr;
         uint64_t n_steps = 0, n_deferred = 0, n_cancel = 0;
     } mtp_pipe;

@@ -6998,8 +6998,11 @@ bool llama_context::mtp_device_feedback_init() {
         stage.rows = nullptr;
         throw std::runtime_error("failed to allocate MTP feedback buffer");
     }
-    LLAMA_LOG_INFO("%s: sequential MTP hidden feedback = %.3f MiB\n", __func__,
-            ggml_backend_buffer_get_size(stage.buf.get()) / 1048576.0);
+    ggml_backend_dev_t dev = ggml_backend_get_device(stage.backend);
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    stage.upload_small = reg ? (decltype(stage.upload_small)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_upload_host_small") : nullptr;
+    LLAMA_LOG_INFO("%s: sequential MTP hidden feedback = %.3f MiB (stream_upload=%d)\n", __func__,
+            ggml_backend_buffer_get_size(stage.buf.get()) / 1048576.0, stage.upload_small ? 1 : 0);
     return true;
 }
 
@@ -7015,13 +7018,26 @@ void llama_context::mtp_device_feedback_capture(ggml_tensor * hidden, const llam
     stage.valid = true;
 }
 
-void llama_context::mtp_device_feedback_input(llm_graph_input_embd_h & input) {
+void llama_context::mtp_device_feedback_input(llm_graph_input_embd_h & input, const llama_ubatch & ubatch) {
     auto & stage = mtp_feedback;
     auto * backend = ggml_backend_sched_get_tensor_backend(sched.get(), input.h);
-    GGML_ASSERT(stage.active && stage.use_previous && backend == stage.backend);
+    GGML_ASSERT(stage.active && backend == stage.backend);
     GGML_ASSERT(input.h->type == GGML_TYPE_F32 && input.h->ne[0] == stage.rows->ne[0] && input.h->ne[1] == 1);
-    auto src = mtp_row_view(stage.rows, 0, 1);
-    ggml_backend_tensor_copy_async(backend, backend, &src, input.h);
+    if (stage.use_previous) {
+        auto src = mtp_row_view(stage.rows, 0, 1);
+        ggml_backend_tensor_copy_async(backend, backend, &src, input.h);
+        return;
+    }
+    // Step 0 of a round: input.h lives in the shared GPU compute buffer (mtp_prefill_place).
+    // Upload in stream order on the helper stream so it never races with an in-flight catch-up
+    // graph on the same compute buffer (ggml_backend_tensor_set uses cudaStreamPerThread).
+    const float * src_host = ubatch.embd_state ? ubatch.embd_state : ubatch.embd;
+    GGML_ASSERT(src_host != nullptr);
+    const size_t nbytes = (size_t) input.h->ne[0] * ggml_element_size(input.h);
+    if (!stage.upload_small || !stage.upload_small(backend, src_host, input.h, nbytes)) {
+        ggml_backend_synchronize(backend);
+        ggml_backend_tensor_set(input.h, src_host, 0, nbytes);
+    }
 }
 
 int llama_context::mtp_device_feedback_decode(llama_batch batch, bool use_previous) {
@@ -7305,9 +7321,12 @@ bool llama_context::mtp_pipe_init() {
     // the stream, which here holds a kernel waiting for the host. The upload kernel is on by default in
     // ggml-backend (unset = on), so only an explicit GGML_SCHED_UPLOAD_KERNEL=0 blocks the pipeline.
     const char * upload = getenv("GGML_SCHED_UPLOAD_KERNEL");
-    if (!enabled || (upload && atoi(upload) == 0) || !mtp_feedback.rows || !mtp_feedback.backend || !model.tok_embd ||
-            !model.tok_embd->buffer || !ggml_backend_buffer_is_host(model.tok_embd->buffer) || !model.tok_embd->data ||
-            (model.tok_embd->type != GGML_TYPE_F32 && !ggml_get_type_traits(model.tok_embd->type)->to_float)) {
+    const ggml_tensor * tok_embd_w = (model.hparams.n_layer() < model.layers.size() && model.layers[model.hparams.n_layer()].nextn.embed_tokens)
+        ? model.layers[model.hparams.n_layer()].nextn.embed_tokens
+        : model.tok_embd;
+    if (!enabled || (upload && atoi(upload) == 0) || !mtp_feedback.rows || !mtp_feedback.backend || !tok_embd_w ||
+            !tok_embd_w->buffer || !ggml_backend_buffer_is_host(tok_embd_w->buffer) || !tok_embd_w->data ||
+            (tok_embd_w->type != GGML_TYPE_F32 && !ggml_get_type_traits(tok_embd_w->type)->to_float)) {
         return false;
     }
     ggml_backend_dev_t dev = ggml_backend_get_device(mtp_feedback.backend);
@@ -7317,7 +7336,8 @@ bool llama_context::mtp_pipe_init() {
     if (!pp.row_wait || !buft) {
         return false;
     }
-    pp.n_embd = model.tok_embd->ne[0];
+    pp.tok_embd_w = tok_embd_w;
+    pp.n_embd = tok_embd_w->ne[0];
     const size_t bytes = 256 + 2 * (size_t) pp.n_embd * sizeof(float);
     pp.host.reset(ggml_backend_buft_alloc_buffer(buft, bytes));
     for (auto & ev : pp.ev) {
@@ -7340,7 +7360,7 @@ bool llama_context::mtp_pipe_init() {
 
 void llama_context::mtp_pipe_publish(uint32_t seq, llama_token token) {
     auto & pp = mtp_pipe;
-    const ggml_tensor * t = model.tok_embd;
+    const ggml_tensor * t = pp.tok_embd_w ? pp.tok_embd_w : model.tok_embd;
     if (token < 0 || token >= t->ne[1]) {
         token = 0;
     }
@@ -7370,10 +7390,17 @@ void llama_context::mtp_pipe_input(llm_graph_input_embd_h & input) {
 
 int llama_context::mtp_pipe_decode(llama_batch batch, bool use_previous, bool defer) {
     auto & pp = mtp_pipe;
-    if (!pp.enabled || pp.failed || pp.pending || batch.n_tokens != 1 || !batch.token) {
+    if (!pp.enabled || pp.failed || pp.pending || batch.n_tokens != 1 || !batch.token ||
+            !batch.embd || !batch.pos || !batch.logits || !batch.logits[0] ||
+            !batch.n_seq_id || batch.n_seq_id[0] != 1 || !batch.seq_id || !batch.seq_id[0] || batch.seq_id[0][0] != 0 ||
+            (use_previous && (!mtp_feedback.valid || batch.pos[0] <= 0 || mtp_feedback.pos != batch.pos[0] - 1))) {
         return -4;
     }
     const uint32_t s = ++pp.seq;
+    if (pp.need_slot_sync[s & 1]) {
+        ggml_backend_event_synchronize(pp.ev[s & 1].get());
+        pp.need_slot_sync[s & 1] = false;
+    }
     pp.status[s & 1] = 0;
     if (!defer) {
         mtp_pipe_publish(s, batch.token[0]);
@@ -7414,6 +7441,7 @@ void llama_context::mtp_pipe_cancel() {
     auto & pp = mtp_pipe;
     if (pp.pending) {
         mtp_pipe_publish(pp.seq, 0);
+        pp.need_slot_sync[pp.seq & 1] = true;
         pp.pending = false;
         pp.n_cancel++;
         mtp_feedback.valid = false;
@@ -7989,6 +8017,11 @@ build_graph:
             bookkeep_perf->graph_rebuild_calls.fetch_add(1, std::memory_order_relaxed);
         }
         llama_lsa_multi_reuse_note(0); // an accepting LSA multi input whose graph is rebuilt after all is not counted
+        if (mtp_pipe.active && mtp_pipe.seq > 1) {
+            // Rebuilding/reallocating the graph during a pre-queued pipelined step must wait for the
+            // previous step on this stream to finish reading the old compute buffer layout.
+            ggml_backend_event_synchronize(mtp_pipe.ev[(mtp_pipe.seq - 1) & 1].get());
+        }
         gf_res_prev_active = nullptr;
         res->reset();
 
@@ -8096,6 +8129,33 @@ build_graph:
         }
     }
 
+    auto sync_compute_peer = [&]() {
+        if (!compute_is_shared() || !compute_peer->sched) {
+            return;
+        }
+        bool peer_ordered = false;
+        if (llama_q4p_round_enabled() && graph_reused) {
+            if (!compute_peer->sched_sync_pending && !compute_peer->ev_peer_compute_recorded) {
+                peer_ordered = true;
+            } else if (compute_peer->ev_peer_compute_recorded && compute_peer->ev_peer_h_nextn_only &&
+                    compute_peer->ev_peer_compute && compute_peer->ev_peer_backend) {
+                ggml_backend_t my_cuda = single_cuda_backend();
+                if (my_cuda && ggml_backend_get_device(my_cuda) == ggml_backend_get_device(compute_peer->ev_peer_backend)) {
+                    ggml_backend_event_wait(my_cuda, compute_peer->ev_peer_compute.get());
+                    peer_ordered = true;
+                }
+            }
+        }
+        if (!peer_ordered) {
+            // the peer's last graph may still be running on its own stream over the shared buffers
+            ggml_backend_sched_synchronize(compute_peer->sched.get());
+            compute_peer->sched_sync_pending = false;
+            compute_peer->ev_peer_compute_recorded = false;
+            compute_peer->ev_peer_h_nextn_only = false;
+        }
+    };
+    bool compute_peer_synced = false;
+
     bookkeep_stage.next(bookkeep_perf ? &bookkeep_perf->set_inputs_host_us : nullptr);
     // set the input data for the input tensors
     {
@@ -8104,7 +8164,7 @@ build_graph:
         // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
         for (auto & input : res->inputs) {
             if (auto * h = dynamic_cast<llm_graph_input_embd_h *>(input.get())) {
-                h->h_device = mtp_hidden_source != nullptr || mtp_feedback.use_previous;
+                h->h_device = mtp_hidden_source != nullptr || mtp_feedback.active;
             }
         }
         const int64_t pp_inputs_t0 = b1_cur.active ? ggml_time_us() : 0;
@@ -8119,6 +8179,11 @@ build_graph:
         if (b1_cur.active) {
             b1_pp_inputs_us += ggml_time_us() - pp_inputs_t0;
         }
+        if (mtp_hidden_source || mtp_feedback.active || mtp_pipe.active) {
+            // Order against any shared-buffer peer before writing device-resident MTP inputs (h, tok_row).
+            sync_compute_peer();
+            compute_peer_synced = true;
+        }
         if (mtp_hidden_source) {
             for (auto & input : res->inputs) {
                 if (auto * h = dynamic_cast<llm_graph_input_embd_h *>(input.get())) {
@@ -8126,10 +8191,10 @@ build_graph:
                 }
             }
         }
-        if (mtp_feedback.use_previous) {
+        if (mtp_feedback.active) {
             for (auto & input : res->inputs) {
                 if (auto * h = dynamic_cast<llm_graph_input_embd_h *>(input.get())) {
-                    mtp_device_feedback_input(*h);
+                    mtp_device_feedback_input(*h, ubatch);
                 }
             }
         }
@@ -8151,27 +8216,8 @@ build_graph:
     }
 
     bookkeep_stage.next(bookkeep_perf ? &bookkeep_perf->peer_sync_host_us : nullptr);
-    if (compute_is_shared() && compute_peer->sched) {
-        bool peer_ordered = false;
-        if (llama_q4p_round_enabled() && graph_reused) {
-            if (!compute_peer->sched_sync_pending && !compute_peer->ev_peer_compute_recorded) {
-                peer_ordered = true;
-            } else if (compute_peer->ev_peer_compute_recorded && compute_peer->ev_peer_h_nextn_only &&
-                    compute_peer->ev_peer_compute && compute_peer->ev_peer_backend) {
-                ggml_backend_t my_cuda = single_cuda_backend();
-                if (my_cuda && ggml_backend_get_device(my_cuda) == ggml_backend_get_device(compute_peer->ev_peer_backend)) {
-                    ggml_backend_event_wait(my_cuda, compute_peer->ev_peer_compute.get());
-                    peer_ordered = true;
-                }
-            }
-        }
-        if (!peer_ordered) {
-            // the peer's last graph may still be running on its own stream over the shared buffers
-            ggml_backend_sched_synchronize(compute_peer->sched.get());
-            compute_peer->sched_sync_pending = false;
-            compute_peer->ev_peer_compute_recorded = false;
-            compute_peer->ev_peer_h_nextn_only = false;
-        }
+    if (!compute_peer_synced) {
+        sync_compute_peer();
     }
 
     // Window kind for the expert cache's decode-only host policies (GGML_MOE_SWAP_ASYNC_AUTO): every token an output,
