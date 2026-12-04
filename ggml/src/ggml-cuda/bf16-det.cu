@@ -12,8 +12,10 @@
 // segments (S = 8, 4 or 1, chosen from K alone; the tensor-core version further down rounds activations to BF16 and uses
 // S = 8, 4, 2 or 1); each segment is one F32 accumulator over its k in order, and the S partial sums are
 // added in segment order. Nothing depends on N or on a row's position in the batch, so a token row gets the same bits at any
-// batch size. Default: the tensor-core version below (Ampere+) for the GDN alpha / beta weights; GGML_CUDA_BF16_DET=0 off,
-// =1 every small-M BF16 / Q8_0 weight, =2 this F32 CUDA-core kernel for every small-M weight (see bf16_det_mode).
+// batch size. Default OFF (MERGESWEEP7 12-04: vs the f32-activation reference, P76 KLD 0.002607 on vs 0.002258 off, +0.000349,
+// over the 0.0001 not-worse bar; L0 and AI2M10 better). GGML_CUDA_BF16_DET=3 = the gated scope (tensor-core version below,
+// Ampere+, GDN alpha / beta weights only), =1 every small-M BF16 / Q8_0 weight, =2 this F32 CUDA-core kernel for every
+// small-M weight (see bf16_det_mode).
 // GGML_CUDA_BF16_DET_MIN_N (default 9) is the smallest token count it takes; decode keeps its own routes. Planar Q8_0 (Q8P)
 // weights are unpacked first at 9+ tokens and then come here too; at decode sizes they stay on the planar matvec. The
 // opt-in WSTABLE grouped Q8_0 route keeps its path.
@@ -293,12 +295,12 @@ static int bf16_det_env(const char * name, int def) {
     return e != nullptr ? atoi(e) : def;
 }
 
-// GGML_CUDA_BF16_DET unset (default): tensor-core kernel for the GDN alpha / beta weights only, Ampere+ only,
-// the scope that was gated (UBKLD2 12-03: ub 512/2048/4096 bit-identical, prefill within 0.3%). 0 = off (kill switch),
-// 1 = tensor-core kernel for every small-M BF16 / Q8_0 weight (F32 kernel before Ampere), 2 = F32 CUDA-core kernel for every
-// small-M BF16 / Q8_0 weight. Other values act like 1.
+// GGML_CUDA_BF16_DET unset or 0 (default): off. 3 = tensor-core kernel for the GDN alpha / beta weights only, Ampere+ only,
+// the scope that was gated (UBKLD2 12-03: ub 512/2048/4096 bit-identical, prefill within 0.3%; default off since MERGESWEEP7,
+// see the header). 1 = tensor-core kernel for every small-M BF16 / Q8_0 weight (F32 kernel before Ampere), 2 = F32 CUDA-core
+// kernel for every small-M BF16 / Q8_0 weight. Non-numeric values read as 0 (off); other numbers act like 1.
 static int bf16_det_mode() {
-    static const int v = bf16_det_env("GGML_CUDA_BF16_DET", -1);
+    static const int v = bf16_det_env("GGML_CUDA_BF16_DET", 0);
     return v;
 }
 
@@ -311,8 +313,8 @@ bool ggml_cuda_bf16_det_takes(const ggml_tensor * w) {
             !(w->type == GGML_TYPE_BF16 || (w->type == GGML_TYPE_Q8_0 && !ggml_cuda_q8p_is(w)))) {
         return false;
     }
-    if (bf16_det_mode() < 0) {
-        // default scope: the gated GDN gate projections (ssm_alpha, ssm_beta, and the fused ssm_beta_alpha of the same
+    if (bf16_det_mode() == 3) {
+        // gated scope: the gated GDN gate projections (ssm_alpha, ssm_beta, and the fused ssm_beta_alpha of the same
         // family), and only where the tensor-core kernel runs (the F32 kernel costs 2.6-7.6% prefill)
         if (strstr(w->name, "ssm_alpha") == nullptr && strstr(w->name, "ssm_beta") == nullptr) {
             return false;
