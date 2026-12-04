@@ -240,7 +240,7 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
         // it is off unless --card-drafter on (which then needs a smaller -c).
         auto ink24mu4 = ink24;
         ink24mu4.name = "24ink-mu4";
-        ink24mu4.version = "2026-12-03.1"; // CONCFIX: drafter kept when the estimate fits
+        ink24mu4.version = "2026-12-04.1"; // v0.8.0.4: drafter opt-in (LLAMA_MU4_DRAFTER=1), off by default
         ink24mu4.status = "fit measured; 4-user 100K speed gate pending";
         set_ctx(ink24mu4, "425984");
         set_opt(ink24mu4, "--parallel", "4");

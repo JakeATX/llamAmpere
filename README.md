@@ -98,12 +98,9 @@ memory and sampling; any flag you add wins. Do not add `-b` or `-ub`.
 - **Several requests at once (agents, several users):** a preset serves one request at a time by default; the next
   request waits for the current one to finish. On a 24 GB card add `-np 2` to `-np 4` for that many at once:
   `--preset 24dense -np 4`, or `--preset 24ink-mu4` for Inkling (4 users, separate memory per user; from v0.8.0.4
-  `--preset 24ink -np 4` picks it for you). From v0.8.0.4 Inkling keeps its drafter with several users when a memory
-  estimate says it fits (the log prints it): with the 4.4 bpw file at the default 4 x 106K, 4 users at 100K-token
-  prompts wrote 191 tokens/s in total against 154 without the drafter; with the 5.4 bpw file it fits at `-c 244154`
-  or less (4 users, 3K-token prompts, `-c 36864`: 191 to 205 against 187 to 189). RTX 3090 at 300 W, warm,
-  5,120-token replies, 2 runs each. The context is shared, so each user gets less of it, and each user runs slower
-  than one user alone. The 8, 10, 12 and 16 GB presets serve one request at a time for now.
+  `--preset 24ink -np 4` picks it for you). Inkling runs without its drafter with several users;
+  `LLAMA_MU4_DRAFTER=1` keeps it when it fits (experimental, see docs/SETUP.md). The context is shared, so each user
+  gets less of it, and each user runs slower than one user alone. The 8, 10, 12 and 16 GB presets serve one request at a time for now.
 - **More:** every preset's defaults, several users on one card, building from source and Docker are in
   [docs/SETUP.md](docs/SETUP.md). A coding agent can do the setup for you: [docs/AI_SETUP.md](docs/AI_SETUP.md).
 
@@ -146,8 +143,7 @@ newer). Flags, presets and model files are the same as on Linux; run `llama-serv
   [v0.8.0.4 release notes](https://github.com/JakeATX/llamAmpere/releases/tag/v0.8.0.4).
 - **v0.8.0.3:** fixes a server crash when context shift (`--context-shift`) or cache reuse (`--cache-reuse`) was on.
 - **v0.8.0.4:** several requests at once: the log says when a request waits for a free slot, `--preset 24ink -np 2`
-  to `-np 4` starts instead of refusing, and Inkling keeps its drafter with several users when it fits
-  (see "Several requests at once" above).
+  to `-np 4` starts instead of refusing (see "Several requests at once" above).
 
 ¹ Release-over-release A/B: RTX 3090 Ti at 350 W, 100K-token prompts, chat template, temperature 1, replies of
 5,120+ tokens, builds alternating on the card (ABBA), 6 runs per arm, drafter off, memory capped to the card; the

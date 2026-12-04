@@ -7,12 +7,9 @@ The "What's new" sections of earlier releases, moved here from the README as the
 - Several requests at once: every card preset serves one request at a time unless you add `-np`; the server now says
   so at start and logs when a request waits for a free slot. `--preset 24ink -np 2` to `-np 4` now starts (with the
   24ink-mu4 settings) instead of refusing.
-- Inkling 2 Mini with several users (`24ink-mu4`, or `24ink -np 2` to `4`) keeps its DSpark drafter when a memory
-  estimate says it fits at your `-c`; otherwise it is dropped and the log says how small `-c` must be.
-  `LLAMA_MU4_DRAFTER=0` switches this off. 4.4 bpw file at the default 4 x 106,496, 4 users at 100K-token prompts:
-  191 tokens/s in total against 154 before; 5.4 bpw file at `-c 36864`, 4 users at 3K-token prompts: 191 to 205
-  against 187 to 189 (RTX 3090 at 300 W, 5,120-token replies, 2 runs). With the 5.4 bpw file the default
-  4 x 106,496 does not fit and is unchanged.
+- Inkling 2 Mini with several users runs without its drafter, as before. `LLAMA_MU4_DRAFTER=1` (experimental) keeps
+  it when a memory estimate says it fits; it writes more in total but some replies fell into repetition in testing,
+  so it is off by default.
 - New "Several requests at once" section in docs/SETUP.md and a quick-start line in the README.
   Nothing else changed (same tokens and one-user speed as v0.8.0.3).
 
