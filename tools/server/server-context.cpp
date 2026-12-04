@@ -10783,38 +10783,128 @@ private:
 
         if (ret != 0) {
             // fork (ELASTICMEM): paged elastic KV out of VRAM for a slot's next records -> clear idle slot first,
-            // else end only that slot with finish_reason "length" and drop its tokens so other slots continue.
+            // else pick the requester slot furthest over its admissible share (protecting slots under their --slot-ctx
+            // reservation, then newest request), return 503 if still reading prompt or finish "length" if generating,
+            // and drop only its tokens so surviving slots continue.
             // Admission (/slots capacity, LLAMA_ADMIT_WAIT_MS -> 503) plugs in later at launch_slot_with_task() and
             // SERVER_TASK_TYPE_METRICS (/slots), keeping this path for unbounded growth refusal (DESIGN 7.1(d)).
             if (ret == 1) {
                 const llama_seq_id oom_seq = llama_elastic_kv_oom_seq(ctx_tgt);
                 if (oom_seq >= 0) {
                     if (try_clear_idle_slots()) { return false; }
-                    server_slot * victim = nullptr;
-                    for (auto & s : slots) {
-                        if (s.id == oom_seq && s.is_processing()) { victim = &s; break; }
+                    const auto mem_tgt = llama_get_memory(ctx_tgt);
+                    const int64_t mapped_pos = (int64_t) llama_elastic_kv_mapped_pos(ctx_tgt);
+                    const int64_t pool_pos   = mapped_pos > 0 ? mapped_pos : (int64_t) n_ctx_slot();
+                    std::vector<int32_t> pending_toks(slots.size(), 0);
+                    std::vector<int32_t> slot_delta(slots.size(), 0);
+                    for (const auto & s : slots) {
+                        if (s.is_processing()) {
+                            slot_delta[s.id] = llama_elastic_kv_oom_seq_delta(ctx_tgt, s.id);
+                        }
                     }
-                    for (int32_t i = off; !victim && i < batch.size(); ++i) {
+                    for (int32_t i = off; i < batch.size(); ++i) {
                         const auto & t = batch.tokens[i];
-                        if ((t.seq == oom_seq || t.id_slot == oom_seq) && t.id_slot >= 0 && t.id_slot < (int32_t) slots.size() && slots[t.id_slot].is_processing()) {
-                            victim = &slots[t.id_slot];
+                        if (t.id_slot >= 0 && t.id_slot < (int32_t) slots.size() && slots[t.id_slot].is_processing()) {
+                            pending_toks[t.id_slot]++;
+                            if (t.seq != t.id_slot) {
+                                slot_delta[t.id_slot] = std::max(slot_delta[t.id_slot], llama_elastic_kv_oom_seq_delta(ctx_tgt, t.seq));
+                            }
+                        }
+                    }
+                    int32_t n_shared_slots = 0;
+                    int64_t reserved_used  = 0;
+                    std::vector<int64_t> slot_pos_cur(slots.size(), 0);
+                    for (const auto & s : slots) {
+                        const llama_pos pmax = llama_memory_seq_pos_max(mem_tgt, s.id);
+                        slot_pos_cur[s.id] = pmax >= 0 ? (int64_t) (pmax + 1) : 0;
+                        if (!params_base.slot_ctx.empty()) {
+                            if (s.ctx_shared) {
+                                ++n_shared_slots;
+                            } else {
+                                reserved_used += slot_pos_cur[s.id];
+                            }
+                        }
+                    }
+                    struct victim_rank {
+                        int     over_flag = 0;
+                        int64_t over      = 0;
+                        int     non_res   = 0;
+                        int64_t admit_us  = 0;
+                        int64_t task_id   = -1;
+                        int32_t slot_id   = -1;
+                    };
+                    auto higher_victim = [](const victim_rank & a, const victim_rank & b) {
+                        if (a.over_flag != b.over_flag) { return a.over_flag > b.over_flag; }
+                        if (a.over      != b.over)      { return a.over      > b.over; }
+                        if (a.non_res   != b.non_res)   { return a.non_res   > b.non_res; }
+                        if (a.admit_us  != b.admit_us)  { return a.admit_us  > b.admit_us; }
+                        if (a.task_id   != b.task_id)   { return a.task_id   > b.task_id; }
+                        return a.slot_id > b.slot_id;
+                    };
+                    auto rank_of = [&](const server_slot & s) -> victim_rank {
+                        const int64_t pos_after = slot_pos_cur[s.id] + pending_toks[s.id];
+                        const bool    has_res   = !params_base.slot_ctx.empty() && !s.ctx_shared && s.n_ctx_cap > 0;
+                        int64_t share = 0;
+                        if (has_res) {
+                            share = s.n_ctx_cap;
+                        } else if (!params_base.slot_ctx.empty() && s.ctx_shared) {
+                            const int64_t rem = std::max<int64_t>(0, pool_pos - reserved_used);
+                            share = n_shared_slots > 0 ? std::min<int64_t>(slot_ctx_share_budget, rem) / n_shared_slots : 0;
+                        } else {
+                            share = pool_pos / std::max<int64_t>(1, (int64_t) slots.size());
+                        }
+                        const int64_t over      = std::max<int64_t>(0, pos_after - share);
+                        const bool    under_res = has_res && pos_after <= s.n_ctx_cap;
+                        return { over > 0 ? 1 : 0, over, under_res ? 0 : 1, s.t_admit_us, s.task ? (int64_t) s.task->id : -1, s.id };
+                    };
+                    server_slot * victim = nullptr;
+                    victim_rank   victim_best;
+                    for (auto & s : slots) {
+                        if (!s.is_processing() || slot_delta[s.id] <= 0) { continue; }
+                        const victim_rank r = rank_of(s);
+                        if (victim == nullptr || higher_victim(r, victim_best)) {
+                            victim = &s; victim_best = r;
+                        }
+                    }
+                    if (victim == nullptr) {
+                        SRV_WRN("[ELASTICKV-MU] no requester slot matched oom seq %d; selecting slot with largest pending growth\n",
+                                (int) oom_seq);
+                        int32_t best_pending = -1;
+                        for (auto & s : slots) {
+                            if (!s.is_processing()) { continue; }
+                            const victim_rank r = rank_of(s);
+                            if (victim == nullptr || pending_toks[s.id] > best_pending ||
+                                    (pending_toks[s.id] == best_pending && higher_victim(r, victim_best))) {
+                                victim = &s; best_pending = pending_toks[s.id]; victim_best = r;
+                            }
                         }
                     }
                     if (victim != nullptr) {
-                        const int32_t   stop_id = victim->id;
-                        const llama_pos pmax    = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), stop_id);
-                        const int32_t   n_pos   = pmax >= 0 ? (int32_t) (pmax + 1) : 0;
-                        SRV_WRN("[ELASTICKV-MU] slot %d stopped at %d positions: no VRAM for its next records (other slots continue)\n",
-                                stop_id, n_pos);
+                        const int32_t stop_id    = victim->id;
+                        const int32_t n_pos      = (int32_t) slot_pos_cur[stop_id];
+                        const bool    generating = victim->state == SLOT_STATE_GENERATING;
+                        SRV_WRN("[ELASTICKV-MU] slot %d stopped (%s) at %d positions: no VRAM for its next records (other slots continue)\n",
+                                stop_id, generating ? "length" : "503 unavailable", n_pos);
                         if (!victim->prompt.tokens.has_mtmd && n_pos < victim->prompt.n_tokens()) {
                             victim->prompt.tokens.keep_first((size_t) n_pos);
                         }
-                        if (victim->task && victim->task->type == SERVER_TASK_TYPE_COMPLETION) {
+                        if (generating && victim->task && victim->task->type == SERVER_TASK_TYPE_COMPLETION) {
                             victim->truncated = true; victim->stop = STOP_TYPE_LIMIT; victim->has_next_token = false;
-                            victim->print_timings();
+                            if (victim->stats.n_gen > 0) {
+                                victim->print_timings();
+                            }
                             send_final_response(*victim);
                         } else {
-                            send_error(*victim, "Context memory exhausted.", ERROR_TYPE_SERVER);
+                            if (victim->task && victim->task->is_parent()) {
+                                for (auto & other : slots) {
+                                    if (other.state == SLOT_STATE_WAIT_OTHER && other.task && other.task->id_parent == victim->task->id) {
+                                        other.state = SLOT_STATE_STARTED;
+                                    }
+                                }
+                            }
+                            if (victim->task) {
+                                send_error(*victim, "context memory exhausted: retry later", ERROR_TYPE_UNAVAILABLE);
+                            }
                         }
                         victim->release();
                         victim->prompt_clear();

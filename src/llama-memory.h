@@ -70,6 +70,7 @@ struct llama_sj_kvarn_config {
     bool draft = false;
     // (draft stays right after transform: the context fills this struct positionally; ring_ubatch is set by name)
     uint32_t ring_ubatch = 0; // fork (UBLOAN): 0 = n_ubatch; else the ring/window rows at boot (llama-kv-ubloan.cpp)
+    bool     elastic_mu_owner = false; // fork (ELASTICMEM): target LLAMA_CONTEXT_TYPE_DEFAULT with n_parallel > 1
 
     bool enabled() const { return bits_k > 0 && bits_v > 0; }
 };

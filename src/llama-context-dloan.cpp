@@ -119,7 +119,7 @@ size_t llama_context::dloan_give_back(size_t bytes, const char * why) {
     return (size_t) (cur - kv->get_size())*cb;
 }
 
-void llama_context::dloan_tick() {
+void llama_context::dloan_tick(bool allow_grow) {
     llama_kv_cache * kv = dloan_kv;
     if (kv == nullptr) {
         return;
@@ -136,6 +136,10 @@ void llama_context::dloan_tick() {
     if (test_cycle > 0 && ++dloan_ticks % (uint64_t) test_cycle == 0 && cur > kv->dwin_cells_floor()) {
         dloan_resize(kv->dwin_cells_floor(), "test cycle (LLAMA_DRAFT_LOAN_TEST_CYCLE)");
         dloan_last_us = 0; // the next tick may grow again at once
+        return;
+    }
+    // fork (ELASTICMEM): do not grow the draft window while the elastic KV pool is map-capped
+    if (!allow_grow) {
         return;
     }
     // grow: at most once a second, while the cells (not the ceiling) limit the window within a quarter step

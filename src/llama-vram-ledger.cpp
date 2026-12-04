@@ -95,6 +95,11 @@ size_t llama_vram_ledger::free_for_borrow(ggml_backend_dev_t dev) const {
     return vram_sub_keep(dev_free(dev), keep_margin_bytes(), sec ? transient_peak_of(*sec) : 0);
 }
 
+size_t llama_vram_ledger::transient_peak(ggml_backend_dev_t dev) const {
+    const device_section * sec = find_device(dev);
+    return sec ? transient_peak_of(*sec) : 0;
+}
+
 llama_vram_dev_stats llama_vram_ledger::stats(ggml_backend_dev_t dev) const {
     llama_vram_dev_stats st;
     st.dev = dev;
@@ -147,7 +152,7 @@ std::vector<llama_vram_ledger::reclaimable_entry> llama_vram_ledger::reclaimable
     return out;
 }
 
-bool llama_vram_ledger::make_room(ggml_backend_dev_t dev, size_t bytes, const char * why, int max_priority) {
+bool llama_vram_ledger::make_room(ggml_backend_dev_t dev, size_t bytes, const char * why, int max_priority, bool allow_transient_trim) {
     if (bytes == 0) {
         return true;
     }
@@ -194,16 +199,19 @@ bool llama_vram_ledger::make_room(ggml_backend_dev_t dev, size_t bytes, const ch
         }
     }
 
-    // fork (ELASTICMEM, DESIGN 7.11): reported > device gain ("an allocator holds memory") -> trim TRANSIENT holders
-    // (graph reset prio 0, then CUDA pool trim prio 1; between graphs only) before the caller retries the map.
+    // fork (ELASTICMEM, DESIGN 7.11): paged MU pool only, evicting pass only (honours max_priority > PRIO_LOAN_MAX):
+    // when reported > device gain ("an allocator holds memory"), trim TRANSIENT holders (graph reset before pool trim,
+    // between graphs only) before the caller retries the map.
     size_t dev_gain = free_cur > free0 ? free_cur - free0 : 0;
-    if (allocator_holds && dev_gain < bytes) {
+    if (allow_transient_trim && max_priority > LLAMA_VRAM_PRIO_LOAN_MAX && allocator_holds && dev_gain < bytes) {
         const int64_t t_trim = ggml_time_us();
         const size_t  f_t0   = free_cur;
+        bool          any_trimmed = false;
         for (const auto & it : sec->entries) {
             const auto & e = it.entry;
-            if (e.kind != LLAMA_VRAM_TRANSIENT || !e.give_back) { continue; }
+            if (e.kind != LLAMA_VRAM_TRANSIENT || e.priority > max_priority || !e.give_back) { continue; }
             if (dev_gain >= bytes) { break; }
+            any_trimmed = true;
             const int64_t t_step = ggml_time_us();
             const size_t  freed  = e.give_back(bytes - dev_gain);
             free_cur = dev_free(dev);
@@ -214,9 +222,11 @@ bool llama_vram_ledger::make_room(ggml_backend_dev_t dev, size_t bytes, const ch
                 steps_log += buf;
             }
         }
-        progress = std::max(dev_gain, reported);
-        LLAMA_LOG_WARN("%s: [VRAM] make_room dev=%s transient trim: free %.1f -> %.1f MiB (%.1f ms)\n",
-                __func__, dev_name, f_t0 / 1048576.0, free_cur / 1048576.0, (ggml_time_us() - t_trim) / 1000.0);
+        if (any_trimmed) {
+            progress = std::max(dev_gain, reported);
+            LLAMA_LOG_WARN("%s: [VRAM] make_room dev=%s transient trim: free %.1f -> %.1f MiB (%.1f ms)\n",
+                    __func__, dev_name, f_t0 / 1048576.0, free_cur / 1048576.0, (ggml_time_us() - t_trim) / 1000.0);
+        }
     }
 
     const bool ok = progress >= bytes;

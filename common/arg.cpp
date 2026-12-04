@@ -1450,7 +1450,12 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         // 600 MiB, FIT8D), so the cap applies to the 24 GB presets and to runs without a preset; small presets keep their
         // windows until the fit counts the draft KV (backlog DRAFTCAP-FIT).
         const bool card_ok = params.card_preset.empty() || string_starts_with(params.card_preset, "24");
-        if (!win_given("--spec-draft-window") && !win_given("--spec-draft-window-max") && !off && cap > 0 && n_slot > 0 && mtp_head && card_ok) {
+        // fork (ELASTICMEM): keep the floor draft window for --spec-draft-window-max only when the paged MU elastic
+        // pool is active (n_parallel > 1, kv_unified, SJ-KVaRN, LLAMA_ELASTIC_KV_MU not off) so MU=0 / -np 1 are unchanged.
+        const bool mu_pool_on = params.n_parallel > 1 && params.kv_unified &&
+                params.sj_kvarn_bits_k > 0 && params.sj_kvarn_bits_v > 0 &&
+                !is_off(lower(std::getenv("LLAMA_ELASTIC_KV_MU")));
+        if (!win_given("--spec-draft-window") && !(mu_pool_on && win_given("--spec-draft-window-max")) && !off && cap > 0 && n_slot > 0 && mtp_head && card_ok) {
             const int target = n_slot <= cap || sj_draft_ok ? 0 : cap;   // 0 = full attention (= the slot ctx)
             const int eff    = target == 0 ? n_slot : target;     // positions the target window keeps
             const int eff_prev = prev == 0 ? n_slot : std::min(prev, n_slot);

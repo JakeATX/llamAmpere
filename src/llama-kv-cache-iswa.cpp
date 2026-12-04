@@ -379,6 +379,7 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
     if (sj_both) {
         sj_swa = sj_kvarn;
         sj_swa.sink_type = GGML_TYPE_COUNT;
+        sj_swa.elastic_mu_owner = false; // fork (ELASTICMEM): SWA sub-cache keeps 100% map
     }
     kv_swa = std::make_unique<llama_kv_cache>(
             model, no_alloc, hparams, type_k_swa, type_v_swa,

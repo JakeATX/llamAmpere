@@ -607,6 +607,10 @@ public:
     // set by the context: make `bytes` of VRAM free on `dev`; called when a fit inside the cache
     // (a ubatch past the mapping, a state read) is short of VRAM
     std::function<bool(ggml_backend_dev_t, size_t)> elastic_make_room;
+    // fork (ELASTICMEM): prepare()-safe make_room (capped below PRIO_COMPUTE_ROWS so compute rows never shrink
+    // after turn_ubatch is split) and ledger TRANSIENT peak query for the runtime mapping keep line.
+    std::function<bool(ggml_backend_dev_t, size_t)> elastic_make_room_prepare;
+    std::function<size_t(ggml_backend_dev_t)>       elastic_transient_peak;
     // fork (WIN0LOAN, LLAMA_ELASTIC_KV_MU=1): the shared record pool of several slots in the VMM buffer. Records go out
     // lowest id first, so the ones in use sit below elastic_records_hw(); the context keeps the pages of the records
     // below the high-water mark plus one call's worth mapped, never fewer than LLAMA_ELASTIC_KV_MU_PCT % (default 80)
@@ -616,15 +620,19 @@ public:
     uint32_t elastic_paged_min_groups(uint32_t n_tokens) const; // lowest mapped bound covering n_tokens from sj_kvarn_free
     uint32_t elastic_paged_want(uint32_t n_tokens) const; // groups to have mapped before a call of n_tokens tokens
     uint32_t elastic_step_groups() const { return elastic_step; }
+    size_t   elastic_keep_line(ggml_backend_dev_t dev) const; // headed reserve + ledger transient peak + 64 MiB rounding
+    bool     elastic_can_map_groups(uint32_t g) const;        // single keep-line cap check used by every MU map site
     bool     elastic_fit_groups(uint32_t g, bool shrink); // map exactly g groups/head (shrink only if `shrink`)
-    bool     elastic_try_map_groups(uint32_t g);          // map at least g groups (make_room + retry, no throw)
+    bool     elastic_try_map_groups(uint32_t g, size_t need_total = 0); // map at least g groups (make_room + recompute + retry, no throw)
     void     elastic_require_groups(uint32_t g);          // at least g groups mapped (asks elastic_make_room); throws
     // fork (ELASTICMEM): paged elastic KV per-call cap/OOM state (set in elastic_kv_prepare / prepare(), read by decode)
     bool         elastic_is_map_capped() const { return elastic_map_capped; }
     void         elastic_reset_call_failed()   { elastic_failed_g_call = UINT32_MAX; }
     void         elastic_set_map_failed(uint32_t g) { elastic_map_capped = true; elastic_failed_g_call = std::min(elastic_failed_g_call, g); }
     llama_seq_id elastic_oom_seq() const { return elastic_oom_seq_id; }
-    void         elastic_clear_oom()     { elastic_oom_seq_id = -1; }
+    int32_t      elastic_oom_seq_delta(llama_seq_id seq_id) const;
+    uint32_t     elastic_mapped_pos() const;
+    void         elastic_clear_oom()     { elastic_oom_seq_id = -1; elastic_oom_seq_deltas.clear(); }
 
     // fork (SWA-GROW, LLAMA_INK_SWA_GROW=1, off by default; llama-kv-swa-grow.cpp): a single-stream window cache
     // re-allocates its K/V tensors with n cells and keeps its live cells (indices kept when they fit, else packed in
@@ -709,6 +717,7 @@ private:
     uint32_t elastic_n_groups = 0, elastic_step = 0, elastic_boot_groups = 0, elastic_failed_g_call = UINT32_MAX;
     bool     elastic_boot_partial = false, elastic_map_capped = false;
     llama_seq_id elastic_oom_seq_id = -1; // seq whose growth could not be mapped in prepare()
+    std::vector<int32_t> elastic_oom_seq_deltas; // indexed by seq_id: new record groups needed in failed prepare()
 
     const llama_model & model;
     const llama_hparams & hparams;

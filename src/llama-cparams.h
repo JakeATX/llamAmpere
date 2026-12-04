@@ -13,6 +13,7 @@ struct llama_cparams {
     uint32_t n_batch;
     uint32_t n_ubatch;
     uint32_t n_seq_max;
+    uint32_t n_parallel;      // fork (ELASTICMEM): parallel slot count (0 -> n_seq_max)
     uint32_t n_rs_seq;        // number of recurrent-state snapshots per seq for rollback
     bool     gdn_replay;      // DRC: ingredient-replay rollback instead of full K-snapshots (opt-in)
     bool     rs_replay;       // roll back by replaying kept tokens instead of keeping n_rs_seq snapshots

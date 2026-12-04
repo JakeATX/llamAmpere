@@ -1468,7 +1468,6 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
                                std::find(params.speculative.types.begin(), params.speculative.types.end(),
             COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE) != params.speculative.types.end();
 
-        const std::string mu_pct_before = common_get_env("LLAMA_ELASTIC_KV_MU_PCT");
         bool fit_margins_verified = false;
         size_t verified_free_min = 0;
         size_t extra_device_bytes = 0;
@@ -1506,6 +1505,10 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
                 common_speculative_dspark_cparams(params_dft, cparams_dft);
             }
             cparams_dft.n_rs_seq = 0;
+            // fork (ELASTICMEM): only the target context uses the paged MU elastic pool; keep a separate draft 100% mapped in fit
+            if (!spec_mtp) {
+                cparams_dft.n_parallel = 1;
+            }
 
             // an MTP context borrows the target's compute buffers unless LLAMA_SHARED_COMPUTE=0 (see llama_context)
             const char * shared_compute_env = std::getenv("LLAMA_SHARED_COMPUTE");
@@ -1564,7 +1567,6 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
                         mparams_before.n_gpu_layers, mparams.n_gpu_layers, ladder[i]);
                 mparams = mparams_before;
                 cparams = cparams_before;
-                common_set_env("LLAMA_ELASTIC_KV_MU_PCT", mu_pct_before);
                 std::copy(tensor_split_before.begin(), tensor_split_before.end(), params.tensor_split);
                 params.tensor_buft_overrides = tbo_before;
                 params.moe_cache = moe_cache_before;
@@ -1617,7 +1619,6 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         }
         if (fit_status != COMMON_PARAMS_FIT_STATUS_SUCCESS) {
             COM_ERR("%s", "fit could not prove a viable placement; restoring the pre-fit parameters\n");
-            common_set_env("LLAMA_ELASTIC_KV_MU_PCT", mu_pct_before);
             mparams = mparams_before;
             cparams = cparams_before;
             std::copy(tensor_split_before.begin(), tensor_split_before.end(), params.tensor_split);
@@ -2555,6 +2556,7 @@ struct llama_context_params common_context_params_to_llama(const common_params &
 
     cparams.n_ctx             = params.n_ctx;
     cparams.n_seq_max         = params.n_parallel;
+    cparams.n_parallel        = params.n_parallel > 0 ? (uint32_t) params.n_parallel : 1u;
     cparams.n_outputs_max     = params.n_outputs_max;
     cparams.n_rs_seq          = params.speculative.need_n_rs_seq();
     cparams.gdn_replay        = params.gdn_replay;

@@ -856,6 +856,7 @@ private:
     void     vram_ledger_detach_peer();
     bool     elastic_kv_prepare(const llama_batch_ext & batch);
     bool     elastic_kv_make_room(ggml_backend_dev_t dev, size_t bytes);
+    bool     elastic_kv_make_room_prepare(ggml_backend_dev_t dev, size_t bytes); // capped below PRIO_COMPUTE_ROWS
     bool     elastic_kv_make_room_loan(ggml_backend_dev_t dev, size_t bytes); // the loan / PLOAN / KVTAIL / compute-row give-backs
     bool     elastic_kv_evict(size_t want_free, ggml_backend_dev_t dev = nullptr);      // ELASTICON: expert-cache pages below the boot size, down to none
     bool     prompt_oom_cut(const char * where, uint32_t rows, int try_n, bool reset_results); // PROMPTOOM
@@ -874,7 +875,7 @@ private:
     uint32_t dloan_step    = 0; // positions of look-ahead per sequence when growing
     uint64_t dloan_grows = 0, dloan_shrinks = 0, dloan_ticks = 0;
     void     dloan_init();
-    void     dloan_tick();
+    void     dloan_tick(bool allow_grow = true);
     size_t   dloan_give_back(size_t bytes, const char * why);
     bool     dloan_resize(uint32_t cells, const char * why);
     // fork (SURGE-cache, MCDET): LLAMA_MOE_CACHE_DET=1, the output of a request does not depend on what earlier

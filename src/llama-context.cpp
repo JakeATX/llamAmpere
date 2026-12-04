@@ -663,6 +663,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
     const auto & hparams = model.hparams;
 
     cparams.n_seq_max     = std::max(1u, params.n_seq_max);
+    cparams.n_parallel    = params.n_parallel > 0 ? params.n_parallel : cparams.n_seq_max;
     cparams.n_outputs_max = params.n_outputs_max;
     if (cparams.n_seq_max > LLAMA_MAX_SEQ) {
         throw std::runtime_error("n_seq_max must be <= " + std::to_string(LLAMA_MAX_SEQ));
@@ -2136,6 +2137,10 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                 }
             }
         }
+        // fork (ELASTICMEM): only the target context (LLAMA_CONTEXT_TYPE_DEFAULT without ctx_other, which runs
+        // elastic_kv_prepare) with n_parallel > 1 (not -np 1 with SPEC_TREE or CFG) gets the paged MU elastic pool.
+        params_mem.sj_kvarn.elastic_mu_owner =
+                cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && params.ctx_other == nullptr && cparams.n_parallel > 1;
         memory.reset(model.create_memory(params_mem, cparams));
 
         // GGML_TS_DRAFT_ONE_CARD: the drafter dropped the target's Meta backend assuming its shared KV was mirrored.
@@ -2514,12 +2519,14 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                 }
             }
         }
-        if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT) {
+        if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && params.ctx_other == nullptr) {
             llama_kv_cache * kv = llama_sj_kvarn_cache(memory.get());
             if (kv && kv->elastic_on()) {
                 elastic_kv = kv;
                 elastic_boot_rows = sched_reserve_tokens ? sched_reserve_tokens : cparams.n_ubatch;
-                kv->elastic_make_room = [this](ggml_backend_dev_t dev, size_t bytes) { return elastic_kv_make_room(dev, bytes); };
+                kv->elastic_make_room         = [this](ggml_backend_dev_t dev, size_t bytes) { return elastic_kv_make_room(dev, bytes); };
+                kv->elastic_make_room_prepare = [this](ggml_backend_dev_t dev, size_t bytes) { return elastic_kv_make_room_prepare(dev, bytes); };
+                kv->elastic_transient_peak    = [this](ggml_backend_dev_t dev) -> size_t { return vram_ledger ? vram_ledger->transient_peak(dev) : 0; };
             }
         }
         // fork (WIN0LOAN): an MTP draft window cache with a movable window gets the loan
@@ -4705,6 +4712,16 @@ llama_pos llama_sj_kvarn_ckpt_floor(llama_context * ctx, llama_pos pos) {
 llama_seq_id llama_elastic_kv_oom_seq(llama_context * ctx) {
     auto * kv = ctx ? llama_sj_kvarn_cache(ctx->get_memory()) : nullptr;
     return kv && kv->elastic_paged() ? kv->elastic_oom_seq() : -1;
+}
+
+int32_t llama_elastic_kv_oom_seq_delta(llama_context * ctx, llama_seq_id seq_id) {
+    auto * kv = ctx ? llama_sj_kvarn_cache(ctx->get_memory()) : nullptr;
+    return kv && kv->elastic_paged() ? kv->elastic_oom_seq_delta(seq_id) : 0;
+}
+
+uint32_t llama_elastic_kv_mapped_pos(llama_context * ctx) {
+    auto * kv = ctx ? llama_sj_kvarn_cache(ctx->get_memory()) : nullptr;
+    return kv && kv->elastic_paged() ? kv->elastic_mapped_pos() : 0;
 }
 
 enum ggml_type llama_context::get_kv_type_k() const {
@@ -10323,10 +10340,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             return -2;
         }
     }
-    // fork (WIN0LOAN): the MTP draft context is idle before a target decode (and after the KV mapped what this call
-    // needs): its window loan grows into free memory or gives it back here
+    // fork (WIN0LOAN / ELASTICMEM): the MTP draft context is idle before a target decode (and after the KV mapped
+    // what this call needs): its window loan grows into free memory (not while elastic KV map is capped) or gives back
     if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && compute_peer != nullptr && compute_peer->dloan_kv != nullptr) {
-        compute_peer->dloan_tick();
+        const bool allow_grow = !(elastic_kv && elastic_kv->elastic_is_map_capped());
+        compute_peer->dloan_tick(allow_grow);
     }
     // fork (UBLOAN): streamed-prompt reserves carry n_seq_max output rows, not one per row (the logits of a
     // 2048-row reserve are 1.5 GiB); a call with more outputs gets the full reserve back for its duration
@@ -15727,6 +15745,7 @@ llama_context_params llama_context_default_params() {
         /*.draft_attn_sink             =*/ 0,
         /*.n_ctx_seq_cap               =*/ 0,
         /*.draft_attn_window_max       =*/ 0,
+        /*.n_parallel                  =*/ 0,
     };
 
     return result;

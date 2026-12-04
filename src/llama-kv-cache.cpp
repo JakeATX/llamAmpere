@@ -1412,14 +1412,14 @@ llama_kv_cache::llama_kv_cache(
             }
             // fork (SURGE-cache, elastic KV): LLAMA_ELASTIC_KV=1 puts the pools of a single-sequence cache in a VMM buffer
             ggml_backend_dev_t dev_il_elastic = dev_override ? dev_override : model.dev_layer(il);
-            // fork (ELASTICMEM): shared record pool is default ON with several slots on one GPU
-            // (n_stream > 1, unified or shared pool); LLAMA_ELASTIC_KV_MU=0 keeps the fixed pool.
+            // fork (ELASTICMEM): shared record pool is default ON only for the target context (elastic_mu_owner:
+            // LLAMA_CONTEXT_TYPE_DEFAULT with n_parallel > 1) on one GPU; LLAMA_ELASTIC_KV_MU=0 keeps the fixed pool.
             const char * elastic_mu_e = getenv("LLAMA_ELASTIC_KV_MU");
             const bool elastic_mu = elastic_mu_e == nullptr || elastic_mu_e[0] == '\0' ||
                     (strcmp(elastic_mu_e, "0") != 0 && strcmp(elastic_mu_e, "off") != 0 &&
                      strcmp(elastic_mu_e, "false") != 0 && strcmp(elastic_mu_e, "no") != 0);
             const bool elastic_single = n_stream == 1 && n_seq_max == 1 && !sj_kvarn_paged;
-            const bool elastic_shared = elastic_mu && sj_kvarn_paged && sj_kvarn_shared_pool && !sj_kvarn_swa;
+            const bool elastic_shared = elastic_mu && sj_kvarn.elastic_mu_owner && sj_kvarn_paged && sj_kvarn_shared_pool && !sj_kvarn_swa;
             if (body_ctx == ctx && offload && (elastic_single || elastic_shared) && !other &&
                     model.devices.size() == 1 &&
                     ggml_backend_dev_type(dev_il_elastic) == GGML_BACKEND_DEVICE_TYPE_GPU) {
@@ -2588,7 +2588,7 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::memory_breakdown() 
             GGML_ASSERT(ggml_backend_buffer_get_base(buf.get()) == nullptr);
             // fork (ELASTICMEM): in no_alloc mode (fit), count the paged shared elastic record pool at its boot share
             const char * bname = ggml_backend_buft_name(buft);
-            if (sj_kvarn_paged && sj_kvarn_shared_pool && sj_kvarn_n_groups > 0 && bname != nullptr && strstr(bname, "_Elastic") != nullptr) {
+            if (sj_kvarn.elastic_mu_owner && sj_kvarn_paged && sj_kvarn_shared_pool && sj_kvarn_n_groups > 0 && bname != nullptr && strstr(bname, "_Elastic") != nullptr) {
                 ret[buft] += elastic_boot_mapped_estimate(ctx.get(), buft);
             } else {
                 ret[buft] += ggml_backend_alloc_ctx_tensors_from_buft_size(ctx.get(), buft);
@@ -2734,16 +2734,19 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
     }
     // paged pool: records the dry run has handed out (maintenance allocates them for real)
     int64_t sj_kvarn_free_left = (int64_t) sj_kvarn_free.size();
-    // fork (ELASTICMEM): track mapped free records (< elastic_n_groups) so an unmappable growth stops only that slot
+    // fork (ELASTICMEM): track mapped free records (< elastic_n_groups) and per-stream group deltas so an unmappable
+    // growth stops only the chosen requester slot.
     elastic_oom_seq_id = -1;
+    elastic_oom_seq_deltas.clear();
     int64_t elastic_mapped_free = 0;
+    std::vector<int32_t> elastic_strm_delta;
     if (sj_kvarn_paged && elastic_buf != nullptr) {
         auto it = std::upper_bound(sj_kvarn_free.begin(), sj_kvarn_free.end(), (int32_t) elastic_n_groups,
                 [](int32_t a, int32_t b) { return a > b; });
         elastic_mapped_free = (int64_t) (sj_kvarn_free.end() - it);
+        elastic_strm_delta.assign(sj_kvarn_st.size(), 0);
     }
     int64_t elastic_mapped_free_left = elastic_mapped_free;
-    int32_t elastic_oom_strm = -1;
 
     if (sj_kvarn.enabled() && !tree1.empty()) {
         const uint32_t c_base = v_cells[0].used_max_p1();
@@ -2803,9 +2806,7 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
                 sj_kvarn_free_left -= delta;
                 if (elastic_buf != nullptr && delta > 0) {
                     elastic_mapped_free_left -= delta;
-                    if (elastic_mapped_free_left < 0 && elastic_oom_strm < 0) {
-                        elastic_oom_strm = (int32_t) si;
-                    }
+                    elastic_strm_delta[si] += (int32_t) delta;
                 }
             }
             st.B = st.B_pending; // dry-run future ubatches after simulated maintenance
@@ -2818,17 +2819,33 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
     }
     in_prepare = false;
 
-    // fork (ELASTICMEM): verify every record this batch will pop is mapped (outside graph capture); on OOM fail only this seq
+    // fork (ELASTICMEM): verify every record this batch will pop is mapped (outside graph capture); on OOM fail only
+    // the chosen requester seq (server refines victim using --slot-ctx reservations and request age via oom_seq_delta).
     if (success && sj_kvarn_paged && elastic_buf != nullptr && elastic_mapped_free_left < 0) {
         const size_t need_total = (size_t) (elastic_mapped_free - elastic_mapped_free_left);
         const uint32_t target_g = (uint32_t) sj_kvarn_free[sj_kvarn_free.size() - need_total] + 1;
-        const bool ok = target_g <= elastic_n_groups || (target_g < elastic_failed_g_call && elastic_try_map_groups(target_g));
+        const bool ok = target_g <= elastic_n_groups || (target_g < elastic_failed_g_call && elastic_try_map_groups(target_g, need_total));
         if (!ok) {
-            elastic_set_map_failed(target_g);
-            elastic_oom_seq_id = (llama_seq_id) elastic_oom_strm;
+            const uint32_t failed_g = need_total <= sj_kvarn_free.size()
+                    ? (uint32_t) sj_kvarn_free[sj_kvarn_free.size() - need_total] + 1 : target_g;
+            elastic_set_map_failed(failed_g);
+            elastic_oom_seq_deltas.assign(seq_to_stream.size(), 0);
+            const uint32_t share_g = n_stream > 0 ? elastic_n_groups / n_stream : elastic_n_groups;
+            int64_t best_over = -1;
+            llama_seq_id best_seq = -1;
             for (size_t s = 0; s < seq_to_stream.size(); ++s) {
-                if ((int32_t) seq_to_stream[s] == elastic_oom_strm) { elastic_oom_seq_id = (llama_seq_id) s; break; }
+                const uint32_t si = seq_to_stream[s];
+                if (si >= elastic_strm_delta.size() || elastic_strm_delta[si] <= 0) { continue; }
+                elastic_oom_seq_deltas[s] = elastic_strm_delta[si];
+                const uint32_t cur_g   = sj_kvarn_old[si].B > sj_kvarn.sink ? (sj_kvarn_old[si].B - sj_kvarn.sink) / sj_kvarn.group : 0;
+                const uint32_t after_g = cur_g + (uint32_t) elastic_strm_delta[si];
+                const int64_t  over    = after_g > share_g ? (int64_t) (after_g - share_g) : 0;
+                if (best_seq < 0 || over > best_over || (over == best_over && (llama_seq_id) s > best_seq)) {
+                    best_over = over;
+                    best_seq  = (llama_seq_id) s;
+                }
             }
+            elastic_oom_seq_id = best_seq;
             success = false;
         }
     }

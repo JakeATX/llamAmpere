@@ -6506,6 +6506,118 @@ size_t ggml_backend_cuda_pool_trim(ggml_backend_t backend) {
     return released;
 }
 
+// fork (ELASTICMEM): synchronize only this backend context's own streams (never cudaDeviceSynchronize, which
+// would stall on an unrelated context's stream such as a pending LLAMA_MTP_PIPELINE spin kernel).
+static void ggml_backend_cuda_sync_own_streams(ggml_backend_cuda_context * cuda_ctx) {
+    for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
+        for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
+            if (cuda_ctx->streams[i][j] != nullptr) {
+                ggml_cuda_set_device(i);
+                CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->streams[i][j]));
+            }
+        }
+    }
+    ggml_cuda_set_device(cuda_ctx->device);
+}
+
+// fork (ELASTICMEM): stream-scoped CUDA graph reset (no device-wide sync).
+static bool ggml_backend_cuda_graph_reset_stream(ggml_backend_t backend) {
+    if (!ggml_backend_is_cuda(backend)) {
+        return false;
+    }
+
+    auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
+    std::unique_lock<std::mutex> lock(ggml_cuda_lock);
+    ggml_cuda_lock_cv.wait(lock, [] {
+        return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0;
+    });
+    ggml_backend_cuda_sync_own_streams(cuda_ctx);
+#ifdef USE_CUDA_GRAPH
+    cuda_ctx->cuda_graphs.clear();
+    cuda_ctx->graph_share.clear();
+    cuda_ctx->last_graph_eviction_sweep = 0;
+#endif
+    ggml_cuda_graph_mem_clear(cuda_ctx, false);
+    cuda_ctx->stream_context().reset();
+    return true;
+}
+
+// fork (ELASTICMEM): stream-scoped CUDA temporary pool trim (no device-wide sync).
+// When peer_backend is given (shared-pool mode after both graph resets, neither pending), also trims a shared
+// pool whose only two holders are backend and peer_backend once both have empty cuda_graphs and synced streams.
+static size_t ggml_backend_cuda_pool_trim_stream(ggml_backend_t backend, ggml_backend_t peer_backend) {
+    if (!ggml_backend_is_cuda(backend)) {
+        return 0;
+    }
+    if (peer_backend == backend) {
+        peer_backend = nullptr;
+    }
+    if (peer_backend != nullptr && !ggml_backend_is_cuda(peer_backend)) {
+        return 0;
+    }
+    auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
+    auto * peer_ctx = peer_backend ? static_cast<ggml_backend_cuda_context *>(peer_backend->context) : nullptr;
+    std::unique_lock<std::mutex> lock(ggml_cuda_lock);
+    ggml_cuda_lock_cv.wait(lock, [] {
+        return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0;
+    });
+#ifdef USE_CUDA_GRAPH
+    if (!cuda_ctx->cuda_graphs.empty() || (peer_ctx != nullptr && !peer_ctx->cuda_graphs.empty())) {
+        GGML_LOG_WARN("%s: retained CUDA graphs; trim skipped\n", __func__);
+        return 0;
+    }
+#endif
+    ggml_backend_cuda_sync_own_streams(cuda_ctx);
+    if (peer_ctx != nullptr) {
+        ggml_backend_cuda_sync_own_streams(peer_ctx);
+    }
+    ggml_cuda_set_device(cuda_ctx->device);
+    size_t free_before = 0, total = 0;
+    CUDA_CHECK(cudaMemGetInfo(&free_before, &total));
+    size_t released = 0;
+    size_t active_pools = 0;
+    size_t shared_pools = 0;
+    for (int dev = 0; dev < GGML_CUDA_MAX_DEVICES; ++dev) {
+        for (int stream = 0; stream < GGML_CUDA_MAX_STREAMS; ++stream) {
+            ggml_cuda_pool * pool = cuda_ctx->pools[dev][stream].get();
+            if (!pool) {
+                continue;
+            }
+            if (auto * ref = dynamic_cast<ggml_cuda_pool_shared_ref *>(pool)) {
+                bool shared_ok = ref->pool.use_count() == 1;
+                if (!shared_ok && peer_ctx != nullptr && ref->pool.use_count() == 2) {
+                    if (auto * pref = dynamic_cast<ggml_cuda_pool_shared_ref *>(peer_ctx->pools[dev][stream].get())) {
+                        shared_ok = pref->pool.get() == ref->pool.get();
+                    }
+                }
+                if (!shared_ok) {
+                    ++shared_pools;
+                    continue;
+                }
+                pool = ref->pool.get();
+            }
+            if (auto * legacy = dynamic_cast<ggml_cuda_pool_leg *>(pool)) {
+                const size_t before = legacy->pool_size;
+                legacy->clear_pool();
+                released += before - legacy->pool_size;
+                active_pools += legacy->pool_size != 0;
+            }
+#if defined(GGML_USE_VMM)
+            else if (auto * vmm = dynamic_cast<ggml_cuda_pool_vmm *>(pool)) {
+                active_pools += vmm->pool_used != 0;
+                released += vmm->trim_unused();
+            }
+#endif
+        }
+    }
+    ggml_cuda_set_device(cuda_ctx->device);
+    size_t free_after = 0;
+    CUDA_CHECK(cudaMemGetInfo(&free_after, &total));
+    GGML_LOG_INFO("%s: CUDA temporary pool return bytes: released=%zu free_before=%zu free_after=%zu active_pools=%zu shared_pools=%zu\n",
+            __func__, released, free_before, free_after, active_pools, shared_pools);
+    return released;
+}
+
 // fork (ELASTICMEM): report device pool current/peak bytes and CUDA graph exec memory estimate (host-side reads only).
 static bool ggml_backend_cuda_mem_usage(
         ggml_backend_t backend, size_t * pool_cur, size_t * pool_peak, size_t * graph_cur, size_t * graph_peak) {
@@ -24424,6 +24536,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_pool_trim") == 0) {
         return (void *) ggml_backend_cuda_pool_trim;
+    }
+    if (strcmp(name, "ggml_backend_cuda_graph_reset_stream") == 0) {
+        return (void *) ggml_backend_cuda_graph_reset_stream;
+    }
+    if (strcmp(name, "ggml_backend_cuda_pool_trim_stream") == 0) {
+        return (void *) ggml_backend_cuda_pool_trim_stream;
     }
     if (strcmp(name, "ggml_backend_cuda_mem_usage") == 0) {
         return (void *) ggml_backend_cuda_mem_usage;

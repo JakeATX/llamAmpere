@@ -1428,10 +1428,12 @@ static void common_params_fit_impl(
         }
     }
 
-    // fork (ELASTICMEM): step single-GPU elastic shared SJ-KVaRN pool boot share (80 -> 70 -> 60 -> 50; floor
-    // LLAMA_ELASTIC_KV_FIT_MIN_PCT default 50) down before touching any slot context. Kept share stays as floor.
+    // fork (ELASTICMEM): step single-GPU elastic shared SJ-KVaRN pool boot share (user's LLAMA_ELASTIC_KV_MU_PCT or 80
+    // -> ... -> LLAMA_ELASTIC_KV_FIT_MIN_PCT default 50) down before touching any slot context. Kept share stays as floor.
+    const uint32_t eff_n_par = cparams->n_parallel > 0 ? cparams->n_parallel : cparams->n_seq_max;
     if (nd == 1 && !sm_tensor && allow_kv_share_stepdown && cparams->offload_kqv &&
-            cparams->kv_unified && cparams->n_seq_max > 1 &&
+            cparams->ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && cparams->ctx_other == nullptr &&
+            cparams->kv_unified && eff_n_par > 1 &&
             cparams->sj_kvarn_bits_k > 0 && cparams->sj_kvarn_bits_v > 0 &&
             ggml_backend_dev_type(devs[0]) == GGML_BACKEND_DEVICE_TYPE_GPU) {
         const std::string mu_env = common_get_env("LLAMA_ELASTIC_KV_MU");
@@ -2344,6 +2346,15 @@ static void common_params_fit_impl(
     verify_final_fit();
 }
 
+// fork (ELASTICMEM): remember pre-first-fit user values of LLAMA_ELASTIC_KV_MU_PCT and LLAMA_ELASTIC_KV_KEEP_MIB
+// so a later fit in the same process (model reload / draft ladder) starts from the user's setting (or 80% default),
+// never from an earlier fit's stepped value, and propagates the fit's reserve margin to runtime KV mapping.
+static bool        g_elastic_fit_env_inited = false;
+static std::string g_elastic_mu_pct_user;
+static std::string g_elastic_mu_pct_written;
+static std::string g_elastic_keep_mib_user;
+static std::string g_elastic_keep_mib_written;
+
 enum common_params_fit_status common_fit_params(
         const std::vector<std::string> & paths_model,
         llama_model_params * mparams,
@@ -2366,7 +2377,26 @@ enum common_params_fit_status common_fit_params(
     if (verified_free_min) {
         *verified_free_min = 0;
     }
-    const std::string mu_pct_saved = common_get_env("LLAMA_ELASTIC_KV_MU_PCT");
+    const std::string cur_pct_env  = common_get_env("LLAMA_ELASTIC_KV_MU_PCT");
+    const std::string cur_keep_env = common_get_env("LLAMA_ELASTIC_KV_KEEP_MIB");
+    if (!g_elastic_fit_env_inited) {
+        g_elastic_mu_pct_user      = cur_pct_env;
+        g_elastic_mu_pct_written   = cur_pct_env;
+        g_elastic_keep_mib_user    = cur_keep_env;
+        g_elastic_keep_mib_written = cur_keep_env;
+        g_elastic_fit_env_inited   = true;
+    } else {
+        if (cur_pct_env != g_elastic_mu_pct_written) {
+            g_elastic_mu_pct_user = cur_pct_env;
+        }
+        if (cur_keep_env != g_elastic_keep_mib_written) {
+            g_elastic_keep_mib_user = cur_keep_env;
+        }
+    }
+    common_set_env("LLAMA_ELASTIC_KV_MU_PCT", g_elastic_mu_pct_user);
+    g_elastic_mu_pct_written = g_elastic_mu_pct_user;
+    common_set_env("LLAMA_ELASTIC_KV_KEEP_MIB", g_elastic_keep_mib_user);
+    g_elastic_keep_mib_written = g_elastic_keep_mib_user;
     common_params_fit_status status = COMMON_PARAMS_FIT_STATUS_SUCCESS;
     try {
         common_params_fit_impl(paths_model, mparams, cparams, tensor_split, tensor_buft_overrides, moe_cache, margins, n_ctx_min, extra, log_level, margins_verified, n_ctx_preset_max, preset_total_margin, verified_free_min, extra_device_bytes, allow_kv_share_stepdown);
@@ -2382,7 +2412,23 @@ enum common_params_fit_status common_fit_params(
         status = COMMON_PARAMS_FIT_STATUS_ERROR;
     }
     if (status != COMMON_PARAMS_FIT_STATUS_SUCCESS) {
-        common_set_env("LLAMA_ELASTIC_KV_MU_PCT", mu_pct_saved);
+        common_set_env("LLAMA_ELASTIC_KV_MU_PCT", g_elastic_mu_pct_user);
+        g_elastic_mu_pct_written = g_elastic_mu_pct_user;
+        common_set_env("LLAMA_ELASTIC_KV_KEEP_MIB", g_elastic_keep_mib_user);
+        g_elastic_keep_mib_written = g_elastic_keep_mib_user;
+    } else {
+        g_elastic_mu_pct_written = common_get_env("LLAMA_ELASTIC_KV_MU_PCT");
+        const std::string mu_env = common_get_env("LLAMA_ELASTIC_KV_MU");
+        const bool mu_on = mu_env.empty() || (mu_env != "0" && mu_env != "off" && mu_env != "false" && mu_env != "no");
+        const uint32_t eff_n_par = cparams != nullptr ? (cparams->n_parallel > 0 ? cparams->n_parallel : cparams->n_seq_max) : 0;
+        if (g_elastic_keep_mib_user.empty() && margins != nullptr && mu_on && cparams != nullptr &&
+                cparams->ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && cparams->ctx_other == nullptr &&
+                cparams->kv_unified && eff_n_par > 1 && cparams->sj_kvarn_bits_k > 0 && cparams->sj_kvarn_bits_v > 0) {
+            const size_t keep_mib = margins[0] == 0 ? 0 : (margins[0] + (size_t(1) << 20) - 1) >> 20;
+            const std::string keep_str = std::to_string(keep_mib);
+            common_set_env("LLAMA_ELASTIC_KV_KEEP_MIB", keep_str);
+            g_elastic_keep_mib_written = keep_str;
+        }
     }
     if (extra_device_bytes && status != COMMON_PARAMS_FIT_STATUS_SUCCESS) {
         *extra_device_bytes = 0;

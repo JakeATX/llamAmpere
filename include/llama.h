@@ -526,6 +526,10 @@ extern "C" {
         // positions while the device has free memory, and shrinks back toward the floor when that memory is needed.
         // 0 = off (the window stays draft_attn_window); < 0 = up to the whole context.
         int32_t draft_attn_window_max;
+
+        // fork (ELASTICMEM): number of parallel slots (server -np); 0 = infer from n_seq_max.
+        // Keys the paged MU elastic KV default so -np 1 with extra sequences (SPEC_TREE, CFG) keeps the fixed pool.
+        uint32_t n_parallel;
     };
 
     struct llama_model_tensor_override {
@@ -1065,6 +1069,11 @@ extern "C" {
     // fork (ELASTICMEM): when the last decode returned 1 because the paged elastic KV pool had no VRAM for a
     // sequence's next records (after give-backs), returns that sequence id; -1 otherwise.
     LLAMA_API llama_seq_id llama_elastic_kv_oom_seq(struct llama_context * ctx);
+
+    // fork (ELASTICMEM): new record groups seq_id needed in the last batch that failed elastic KV mapping (0 if none),
+    // and the current mapped record-pool capacity in positions (0 if paged elastic KV is off).
+    LLAMA_API int32_t  llama_elastic_kv_oom_seq_delta(struct llama_context * ctx, llama_seq_id seq_id);
+    LLAMA_API uint32_t llama_elastic_kv_mapped_pos(struct llama_context * ctx);
 
     // The tokens of the next prompt call on one sequence, starting at pos0, before it is decoded: models with a disk-mapped
     // per-layer embedding table start reading the rows it will need now. A following llama_decode of these tokens (or of
