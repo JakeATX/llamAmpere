@@ -362,7 +362,7 @@ static bool match_chain_sample(const ggml_cgraph * cgraph, int i, bool check_ptr
     size_t n_owned_seen = 0;
     for (int m = i; m <= end_idx; ++m) {
         const ggml_tensor * t = cgraph->nodes[m];
-        if (t == nullptr || t->op == GGML_OP_NONE || ggml_is_view_op(t->op)) {
+        if (t == nullptr || t->op == GGML_OP_NONE || (t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_PERMUTE || t->op == GGML_OP_TRANSPOSE)) {
             continue;
         }
         if (owned_compute.count(t) == 0) {
