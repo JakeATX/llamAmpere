@@ -1512,6 +1512,7 @@ public:
         // the scatter mask shape follows n_kv
         res &= n_kv              == idx->get_n_kv();
         res &= n_new             == mctx->get_n_kpool_new();
+        res &= tree1seq_live     == mctx->tree1seq_live(&params.ubatch);
 
         return res;
     }
@@ -1534,6 +1535,7 @@ public:
     bool store_only = false; // fork: genuine KV-only graph; chain roots still need the full pool metadata
     bool pad_neg1 = false;
     bool use_pool_update = false;
+    bool tree1seq_live = false;
     llm_graph_input_kpool * source = nullptr;
     uint32_t row0 = 0;
     uint32_t width = 0;
@@ -2112,9 +2114,12 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     inp->use_pool_update = can_pool_update && (e_pool_update == nullptr || std::atoi(e_pool_update) != 0);
     inp->pad_neg1        = inp->use_pool_update;
 
+    const bool tree_live = mctx_hyb->tree1seq_live(&ubatch);
+    inp->tree1seq_live = tree_live;
+
     // fork: chain roots also pass store_only, but their row-readiness inputs still need every pool.
     // Without the incremental layout, keep both allocation and fill on the original full path.
-    inp->store_only = store_only && !cparams.mtp_chain && mctx_hyb->use_kpool_store_only();
+    inp->store_only = store_only && !cparams.mtp_chain && !tree_live && mctx_hyb->use_kpool_store_only();
     inp->k_idxs = mctx_idx->build_input_k_idxs(ctx0, ubatch);
     if (!inp->store_only) {
         inp->pool_cells = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
@@ -2122,8 +2127,9 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
         // LLAMA_QSA_POOL_RANGE=1 (default ON on CUDA): each token's visible blocks are one run [lo, hi) of the block order, so the mask
         // can be two numbers per token instead of a row of n_pool 0/-inf values (the CPU fill and the copy of that row cost
         // seconds per 100K prompt). The indexer adds the same 0 or -inf, so the scores are the same bit for bit.
+        // TREE1SEQ: per-column ancestor candidate pools are non-contiguous, so use the F16 mask while a tree is live.
         const char * e_pool_range = std::getenv("LLAMA_QSA_POOL_RANGE");
-        const bool pool_range = e_pool_range != nullptr ? std::atoi(e_pool_range) != 0 : (qsa_cuda && cparams.offload_kqv);
+        const bool pool_range = !tree_live && (e_pool_range != nullptr ? std::atoi(e_pool_range) != 0 : (qsa_cuda && cparams.offload_kqv));
         inp->pool_mask  = pool_range ? ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 2, n_tokens) :
                                        ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
         inp->tail_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool - 1, n_tokens);
@@ -2189,6 +2195,7 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     inp->n_new = source->n_new;
     inp->pad_neg1 = source->pad_neg1;
     inp->use_pool_update = source->use_pool_update;
+    inp->tree1seq_live = source->tree1seq_live;
     inp->pool_cells = source->pool_cells;
     inp->pool_idxs = source->pool_idxs;
     inp->k_idxs = ggml_view_1d(ctx0, source->k_idxs, width, row0*source->k_idxs->nb[0]);
@@ -2502,6 +2509,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     // filled on the host, uploaded or kept in the compute buffer (3 GiB at ub 12288 and 128K context)
     static const bool sel_direct  = [] { const char * e = getenv("LLAMA_QSA_SEL_DIRECT"); return e && atoi(e) != 0; }();
     static const bool sel_inplace = sel_direct || [] { const char * e = getenv("LLAMA_QSA_SEL_INPLACE"); return e && atoi(e) != 0; }();
+    const bool eff_sel_direct     = sel_direct && !inp_kpool->tree1seq_live;
 
     // scatter zeros for the selected cells into an all -inf row, each dead slot into its own dump row n_kv + slot
     // seeding from sel_idx ties the scatter storage lifetime to this layer
@@ -2547,7 +2555,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
         // log(1) = 0 and log(0) = -inf, avoiding 0 * -inf for dead slots. DIRECT deliberately omits the
         // host causal input; otherwise retain every original mask value by gathering the same selected cells.
         ggml_tensor * mask = ggml_log(ctx0, live_pad);
-        if (!sel_direct) {
+        if (!eff_sel_direct) {
             ggml_tensor * causal = ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, kq_mask, 1, n_kv), *sel_ids);
             mask = ggml_add(ctx0, mask, ggml_reshape_1d(ctx0, causal, n_compact));
         }
@@ -2570,7 +2578,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     // LLAMA_LEAN_PROMPT (llama_context turns it on for small cards only; =0/=1 force it) sets DIRECT_LISTS, ROWS_MASK and LLAMA_MOE_WEIGHT_INPLACE together; an explicit flag wins
     // read per graph build: a no_alloc fit context runs before the real llama_context sets LLAMA_LEAN_PROMPT
     const int direct_lists = [] { const char * e = getenv("LLAMA_QSA_DIRECT_LISTS"); if (e) return atoi(e); const char * l = getenv("LLAMA_LEAN_PROMPT"); return l && atoi(l) != 0 ? 1 : 0; }();
-    const bool use_rows = direct_lists > 0 && sel_direct && n_tokens > 1 && kq_mask->ne[2] == 1 && kq_mask->ne[3] == 1;
+    const bool use_rows = direct_lists > 0 && eff_sel_direct && n_tokens > 1 && kq_mask->ne[2] == 1 && kq_mask->ne[3] == 1;
     if (use_rows) {
         static std::atomic<bool> logged{false};  // engagement line for gates (LEANAUTO): first graph of a real context (reserve or prompt)
         if (!model.no_alloc() && !logged.exchange(true)) {  // the muted -fit no_alloc trial pass must not use up the one-shot
@@ -2619,7 +2627,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     const size_t row = sel->nb[2];
     sel = ggml_view_4d(ctx0, sel, n_kv, kq_mask->ne[1], kq_mask->ne[2], kq_mask->ne[3],
             row, row*kq_mask->ne[1], row*kq_mask->ne[1]*kq_mask->ne[2], 0);
-    if (!sel_direct) {
+    if (!eff_sel_direct) {
         sel = sel_inplace ? ggml_add_inplace(ctx0, sel, kq_mask) : ggml_add(ctx0, sel, kq_mask);
     }
     cb(sel, "indexer_sel", il);
@@ -2813,7 +2821,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     bool use_rows_packed = rows_packed_env && qsa && !use_compact &&
             cparams.flash_attn && !cparams.training && cparams.kv_stream_arena_mib == 0 &&
             cparams.offload_kqv && llama_lsa_cfg().mode == llama_lsa_config::OFF &&
-            !mctx_hyb->get_attn()->tree1seq_live(&ubatch) &&
+            !mctx_hyb->tree1seq_live(&ubatch) &&
             inp->self_attn_mask.rows == nullptr && inp_kpool->n_kv > 0;
     if (use_rows_packed) {
         auto * layer_dev = model.dev_layer(il);

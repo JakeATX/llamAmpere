@@ -27,6 +27,7 @@
 #include "llama-io.h"
 #include "llama-kv-cache.h"
 #include "llama-memory-hybrid.h"
+#include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
 #include "llama-model.h"
 
@@ -1354,8 +1355,8 @@ static gguf_context_ptr make_qwen4exp_gguf(bool with_qsa) {
     ms.add_kv(LLM_KV_PLE_HEAD_VOCAB_SIZES,         std::vector<uint64_t>{ 64ull, 64ull, 64ull, 64ull });
 
     if (with_qsa) {
-        ms.add_kv(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT, uint32_t(2));
-        ms.add_kv(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH, uint32_t(64));
+        ms.add_kv(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT, uint32_t(4));
+        ms.add_kv(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH, uint32_t(128));
         ms.add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K,      uint32_t(16));
         ms.add_kv(LLM_KV_ATTENTION_COMPRESS_RATIOS,    std::vector<uint32_t>{ 0u, 0u, 0u, 4u });
     }
@@ -1415,13 +1416,19 @@ static void run_qwen4exp_stage1_suite(ggml_backend_dev_t gpu_dev, const char * t
         CHECK(llama_tree1seq_unsupported(ctx.get()) != nullptr);
     }
 
-    // 2. Stage-1 QSA refusal guard: with QSA indexer present, LLAMA_Q4S_TREE=1 must refuse until Stage 2.
+    // 2. QSA flag gating: LLAMA_Q4S_TREE=0 must refuse QSA; LLAMA_Q4S_TREE=1 accepts QSA (Stage 2).
     {
         auto model_qsa = make_qwen4exp_model(gpu_dev, /*with_qsa=*/ true);
-        scoped_env e1("LLAMA_Q4S_TREE", "1");
-        auto ctx = make_ctx(model_qsa.get(), is_gpu, 4, false);
-        const char * why = llama_tree1seq_unsupported(ctx.get());
-        CHECK(why != nullptr && strstr(why, "QSA") != nullptr);
+        {
+            scoped_env e0("LLAMA_Q4S_TREE", "0");
+            auto ctx = make_ctx(model_qsa.get(), is_gpu, 4, false);
+            CHECK(llama_tree1seq_unsupported(ctx.get()) != nullptr);
+        }
+        {
+            scoped_env e1("LLAMA_Q4S_TREE", "1");
+            auto ctx = make_ctx(model_qsa.get(), is_gpu, 4, false);
+            CHECK(llama_tree1seq_unsupported(ctx.get()) == nullptr);
+        }
     }
 
     // 3. LLAMA_Q4S_TREE=1: 7-col multi-leaf tree (chain of 4 + 3 leaves at depths 0 & 1) across rollback modes.
@@ -1511,6 +1518,307 @@ static void run_qwen4exp_stage1_suite(ggml_backend_dev_t gpu_dev, const char * t
     }
 }
 
+static llama_memory_hybrid_idx * get_hybrid_idx(llama_context * ctx) {
+    auto * h = dynamic_cast<llama_memory_hybrid_idx *>(ctx->get_memory());
+    CHECK(h != nullptr && h->get_mem_idx() != nullptr);
+    return h;
+}
+
+static void check_idx_cell_parity(llama_context * ctx, uint32_t expected_used) {
+    auto * h = get_hybrid_idx(ctx);
+    const auto & c_attn = h->get_mem_attn()->get_cells(0);
+    const auto & c_idx  = h->get_mem_idx()->get_cells(0);
+    CHECK(c_attn.get_used() == expected_used);
+    CHECK(c_idx.get_used()  == expected_used);
+    CHECK(c_attn.seq_pos_get(0) == c_idx.seq_pos_get(0));
+}
+
+static std::vector<llama_token> make_test_tokens(size_t n, uint32_t seed_off) {
+    std::vector<llama_token> toks(n);
+    for (size_t i = 0; i < n; ++i) {
+        toks[i] = (llama_token) (1 + ((i * 37u + seed_off * 13u + 5u) % (TEST_N_VOCAB - 2)));
+    }
+    return toks;
+}
+
+// LLAMA_Q4S_TREE stage 2: QSA sparse-attention + k-pool indexer tree verification & commit.
+static void run_qwen4exp_stage2_qsa_suite(ggml_backend_dev_t gpu_dev, const char * tag) {
+    printf("qwen4exp stage-2 QSA suite (%s):\n", tag);
+    const bool is_gpu = gpu_dev != nullptr;
+    auto model_qsa = make_qwen4exp_model(gpu_dev, /*with_qsa=*/ true);
+
+    const std::vector<int32_t>     parent    = { -1, 0, 1, 2, 1, 0, 0 };
+    const std::vector<llama_token> tree_toks = { 13, 19, 29, 31, 47, 59, 61 };
+    const std::vector<llama_token> tree2     = { 67, 71, 73, 79, 83, 89, 97 };
+    const std::vector<llama_token> cont_toks = { 101, 103, 107, 109, 113 }; // 5 > kpool=4: crosses a pool boundary
+    const std::vector<std::vector<int32_t>> paths = {
+        { 0, 1, 2, 3 }, // full chain
+        { 0, 1, 4 },    // depth-1 leaf
+        { 0, 5 },       // depth-0 leaf 1
+        { 0, 6 },       // depth-0 leaf 2
+        { 0 },          // anchor only
+    };
+
+    const double tol_abs  = is_gpu ? 2e-3 : 5e-4;
+    const double tol_nmse = is_gpu ? 1e-5 : 1e-6;
+
+    // 1. Flag OFF refusal
+    {
+        scoped_env e0("LLAMA_Q4S_TREE", "0");
+        auto ctx = make_ctx(model_qsa.get(), is_gpu, 4, false);
+        CHECK(llama_tree1seq_unsupported(ctx.get()) != nullptr);
+        CHECK(!llama_tree1seq_set(ctx.get(), 0, parent.data(), (int32_t) parent.size()));
+    }
+
+    scoped_env e1("LLAMA_Q4S_TREE", "1");
+
+    // 2. All 4 mod-kpool (r_pre in {0,1,2,3}) short prompts + long sparse prompts (P_pre = 8 > n_top_pool = 4)
+    const size_t prompt_lens[] = { 8, 9, 10, 11, 34, 35 };
+    for (size_t plen : prompt_lens) {
+        const auto prompt = make_test_tokens(plen, (uint32_t) plen);
+        for (const auto & path : paths) {
+            std::vector<llama_token> accepted_toks;
+            for (int32_t c : path) {
+                accepted_toks.push_back(tree_toks[(size_t) c]);
+            }
+
+            auto ctx_t = make_ctx(model_qsa.get(), is_gpu, 4, true);
+            auto ctx_r = make_ctx(model_qsa.get(), is_gpu, 4, true);
+            CHECK(llama_tree1seq_unsupported(ctx_t.get()) == nullptr);
+            CHECK(decode_seq_batch(ctx_t.get(), prompt, 0, false));
+            CHECK(decode_seq_batch(ctx_r.get(), prompt, 0, false));
+
+            std::vector<std::vector<float>> tree_logits;
+            CHECK(decode_tree_batch(ctx_t.get(), {}, tree_toks, parent, (llama_pos) plen, &tree_logits));
+            CHECK(llama_tree1seq_declined(ctx_t.get(), 0) == nullptr);
+            CHECK(llama_tree1seq_commit(ctx_t.get(), 0, path.data(), (int32_t) path.size()));
+            check_idx_cell_parity(ctx_t.get(), (uint32_t) (plen + path.size()));
+
+            std::vector<std::vector<float>> ref_verify;
+            CHECK(decode_seq_batch(ctx_r.get(), accepted_toks, (llama_pos) plen, true, &ref_verify));
+            check_idx_cell_parity(ctx_r.get(), (uint32_t) (plen + path.size()));
+
+            char ctag[96];
+            snprintf(ctag, sizeof(ctag), "qsa-%s-p%zu-n%zu", tag, plen, path.size());
+            for (size_t d = 0; d < path.size(); ++d) {
+                check_f32(tree_logits[(size_t) path[d]], ref_verify[d], false, tol_abs, tol_nmse, ctag);
+            }
+
+            std::vector<std::vector<float>> tree_cont, ref_cont;
+            CHECK(decode_seq_batch(ctx_t.get(), cont_toks, (llama_pos) (plen + path.size()), true, &tree_cont));
+            CHECK(decode_seq_batch(ctx_r.get(), cont_toks, (llama_pos) (plen + path.size()), true, &ref_cont));
+            check_idx_cell_parity(ctx_t.get(), (uint32_t) (plen + path.size() + cont_toks.size()));
+            for (size_t k = 0; k < cont_toks.size(); ++k) {
+                check_f32(tree_cont[k], ref_cont[k], false, tol_abs, tol_nmse, ctag);
+            }
+        }
+    }
+    printf("  QSA mod-4 & sparse top-k alignments (%s): ok\n", tag);
+
+    // 3. Mixed pre-tree + tree ubatch (t_tree0 = 2, N_pre = 34 -> P_pre = 8 > n_top_pool = 4, r_pre = 2)
+    {
+        const auto p32     = make_test_tokens(32, 7);
+        const auto ub_pref = make_test_tokens(2,  19);
+        const std::vector<std::vector<int32_t>> mpaths = { { 0, 1, 4 }, { 0, 5 } };
+        for (const auto & path : mpaths) {
+            std::vector<llama_token> chain_all = ub_pref;
+            for (int32_t c : path) {
+                chain_all.push_back(tree_toks[(size_t) c]);
+            }
+
+            auto ctx_t = make_ctx(model_qsa.get(), is_gpu, 0, false);
+            auto ctx_r = make_ctx(model_qsa.get(), is_gpu, 0, false);
+            CHECK(decode_seq_batch(ctx_t.get(), p32, 0, false));
+            CHECK(decode_seq_batch(ctx_r.get(), p32, 0, false));
+
+            std::vector<std::vector<float>> lg_t, lg_r;
+            CHECK(decode_tree_batch(ctx_t.get(), ub_pref, tree_toks, parent, 32, &lg_t));
+            CHECK(llama_tree1seq_declined(ctx_t.get(), 0) == nullptr);
+            CHECK(llama_tree1seq_commit(ctx_t.get(), 0, path.data(), (int32_t) path.size()));
+            check_idx_cell_parity(ctx_t.get(), (uint32_t) (34 + path.size()));
+
+            CHECK(decode_seq_batch(ctx_r.get(), chain_all, 32, true, &lg_r));
+            for (size_t d = 0; d < path.size(); ++d) {
+                check_f32(lg_t[(size_t) path[d]], lg_r[ub_pref.size() + d], false, tol_abs, tol_nmse, "qsa-mixed-ub");
+            }
+
+            std::vector<std::vector<float>> cont_t, cont_r;
+            CHECK(decode_seq_batch(ctx_t.get(), cont_toks, (llama_pos) (34 + path.size()), true, &cont_t));
+            CHECK(decode_seq_batch(ctx_r.get(), cont_toks, (llama_pos) (34 + path.size()), true, &cont_r));
+            for (size_t k = 0; k < cont_toks.size(); ++k) {
+                check_f32(cont_t[k], cont_r[k], false, tol_abs, tol_nmse, "qsa-mixed-cont");
+            }
+        }
+        printf("  QSA mixed pre-tree + tree ubatch (%s): ok\n", tag);
+    }
+
+    // 4. Back-to-back two-round tree verify + commit + continuation (no chain decode in between)
+    {
+        const auto p34 = make_test_tokens(34, 11);
+        const std::vector<int32_t> path1 = { 0, 1, 4 }; // commit 3 tokens -> pos 34, 35, 36
+        const std::vector<int32_t> path2 = { 0, 5 };    // commit 2 tokens -> pos 37, 38
+        std::vector<llama_token> acc1, acc2;
+        for (int32_t c : path1) { acc1.push_back(tree_toks[(size_t) c]); }
+        for (int32_t c : path2) { acc2.push_back(tree2[(size_t) c]); }
+
+        auto ctx_t = make_ctx(model_qsa.get(), is_gpu, 4, true);
+        auto ctx_r = make_ctx(model_qsa.get(), is_gpu, 4, true);
+        CHECK(decode_seq_batch(ctx_t.get(), p34, 0, false));
+        CHECK(decode_seq_batch(ctx_r.get(), p34, 0, false));
+
+        // Round 1
+        std::vector<std::vector<float>> lg_t1, lg_r1;
+        CHECK(decode_tree_batch(ctx_t.get(), {}, tree_toks, parent, 34, &lg_t1));
+        CHECK(llama_tree1seq_commit(ctx_t.get(), 0, path1.data(), (int32_t) path1.size()));
+        check_idx_cell_parity(ctx_t.get(), 37);
+        CHECK(decode_seq_batch(ctx_r.get(), acc1, 34, true, &lg_r1));
+        for (size_t d = 0; d < path1.size(); ++d) {
+            check_f32(lg_t1[(size_t) path1[d]], lg_r1[d], false, tol_abs, tol_nmse, "qsa-2round-r1");
+        }
+
+        // Round 2 (immediate second tree verify)
+        std::vector<std::vector<float>> lg_t2, lg_r2;
+        CHECK(decode_tree_batch(ctx_t.get(), {}, tree2, parent, 37, &lg_t2));
+        CHECK(llama_tree1seq_commit(ctx_t.get(), 0, path2.data(), (int32_t) path2.size()));
+        check_idx_cell_parity(ctx_t.get(), 39);
+        CHECK(decode_seq_batch(ctx_r.get(), acc2, 37, true, &lg_r2));
+        for (size_t d = 0; d < path2.size(); ++d) {
+            check_f32(lg_t2[(size_t) path2[d]], lg_r2[d], false, tol_abs, tol_nmse, "qsa-2round-r2");
+        }
+
+        std::vector<std::vector<float>> cont_t, cont_r;
+        CHECK(decode_seq_batch(ctx_t.get(), cont_toks, 39, true, &cont_t));
+        CHECK(decode_seq_batch(ctx_r.get(), cont_toks, 39, true, &cont_r));
+        for (size_t k = 0; k < cont_toks.size(); ++k) {
+            check_f32(cont_t[k], cont_r[k], false, tol_abs, tol_nmse, "qsa-2round-cont");
+        }
+        printf("  QSA back-to-back 2-round tree verify (%s): ok\n", tag);
+    }
+
+    // 5. Compact pool storage (LLAMA_QSA_POOL_COMPACT=1, with raw on device and raw on host + Q8 pool)
+    {
+        struct compact_cfg {
+            const char * raw_host;
+            const char * pool_q8;
+            const char * label;
+        };
+        const compact_cfg cfgs[] = {
+            { "0", "0", "compact-f16" },
+            { "1", "1", "compact-hostraw-q8" },
+        };
+        const auto p34 = make_test_tokens(34, 23);
+        const std::vector<int32_t> path1 = { 0, 1, 4 };
+        const std::vector<int32_t> path2 = { 0, 6 };
+        std::vector<llama_token> acc1, acc2;
+        for (int32_t c : path1) { acc1.push_back(tree_toks[(size_t) c]); }
+        for (int32_t c : path2) { acc2.push_back(tree2[(size_t) c]); }
+
+        for (const auto & cfg : cfgs) {
+            scoped_env ec("LLAMA_QSA_POOL_COMPACT", "1");
+            scoped_env er("LLAMA_QSA_RAW_HOST",     cfg.raw_host);
+            scoped_env eq("LLAMA_QSA_POOL_Q8",      cfg.pool_q8);
+
+            auto ctx_t = make_ctx(model_qsa.get(), is_gpu, 4, true);
+            auto ctx_r = make_ctx(model_qsa.get(), is_gpu, 4, true);
+            CHECK(get_hybrid_idx(ctx_t.get())->has_compact_pool());
+            CHECK(llama_tree1seq_unsupported(ctx_t.get()) == nullptr);
+
+            CHECK(decode_seq_batch(ctx_t.get(), p34, 0, false));
+            CHECK(decode_seq_batch(ctx_r.get(), p34, 0, false));
+
+            std::vector<std::vector<float>> lg_t1, lg_r1, lg_t2, lg_r2, cont_t, cont_r;
+            CHECK(decode_tree_batch(ctx_t.get(), {}, tree_toks, parent, 34, &lg_t1));
+            CHECK(llama_tree1seq_commit(ctx_t.get(), 0, path1.data(), (int32_t) path1.size()));
+            check_idx_cell_parity(ctx_t.get(), 37);
+            CHECK(decode_seq_batch(ctx_r.get(), acc1, 34, true, &lg_r1));
+            for (size_t d = 0; d < path1.size(); ++d) {
+                check_f32(lg_t1[(size_t) path1[d]], lg_r1[d], false, tol_abs, tol_nmse, cfg.label);
+            }
+
+            CHECK(decode_tree_batch(ctx_t.get(), {}, tree2, parent, 37, &lg_t2));
+            CHECK(llama_tree1seq_commit(ctx_t.get(), 0, path2.data(), (int32_t) path2.size()));
+            check_idx_cell_parity(ctx_t.get(), 39);
+            CHECK(decode_seq_batch(ctx_r.get(), acc2, 37, true, &lg_r2));
+            for (size_t d = 0; d < path2.size(); ++d) {
+                check_f32(lg_t2[(size_t) path2[d]], lg_r2[d], false, tol_abs, tol_nmse, cfg.label);
+            }
+
+            CHECK(decode_seq_batch(ctx_t.get(), cont_toks, 39, true, &cont_t));
+            CHECK(decode_seq_batch(ctx_r.get(), cont_toks, 39, true, &cont_r));
+            for (size_t k = 0; k < cont_toks.size(); ++k) {
+                check_f32(cont_t[k], cont_r[k], false, tol_abs, tol_nmse, cfg.label);
+            }
+        }
+        printf("  QSA compact pool + host-raw + Q8 (%s): ok\n", tag);
+    }
+
+    // 6. Plain-chain tree equivalence (parent = {-1, 0, 1, 2})
+    {
+        const auto p34 = make_test_tokens(34, 31);
+        const std::vector<int32_t>     chain_parent = { -1, 0, 1, 2 };
+        const std::vector<llama_token> chain_toks   = { 13, 19, 29, 31 };
+        const std::vector<int32_t>     chain_path   = { 0, 1, 2, 3 };
+
+        auto ctx_t = make_ctx(model_qsa.get(), is_gpu, 4, true);
+        auto ctx_r = make_ctx(model_qsa.get(), is_gpu, 4, true);
+        CHECK(decode_seq_batch(ctx_t.get(), p34, 0, false));
+        CHECK(decode_seq_batch(ctx_r.get(), p34, 0, false));
+
+        std::vector<std::vector<float>> lg_t, lg_r, cont_t, cont_r;
+        CHECK(decode_tree_batch(ctx_t.get(), {}, chain_toks, chain_parent, 34, &lg_t));
+        CHECK(llama_tree1seq_commit(ctx_t.get(), 0, chain_path.data(), 4));
+        CHECK(decode_seq_batch(ctx_r.get(), chain_toks, 34, true, &lg_r));
+        for (size_t d = 0; d < 4; ++d) {
+            check_f32(lg_t[d], lg_r[d], false, tol_abs, tol_nmse, "qsa-plain-chain");
+        }
+        CHECK(decode_seq_batch(ctx_t.get(), cont_toks, 38, true, &cont_t));
+        CHECK(decode_seq_batch(ctx_r.get(), cont_toks, 38, true, &cont_r));
+        for (size_t k = 0; k < cont_toks.size(); ++k) {
+            check_f32(cont_t[k], cont_r[k], false, tol_abs, tol_nmse, "qsa-plain-chain-cont");
+        }
+        printf("  QSA plain-chain equivalence (%s): ok\n", tag);
+    }
+
+    // 7. Sibling isolation negative control:
+    //    Two 7-col trees with identical {0, 1, 4} tokens and completely different sibling tokens
+    //    at cols {2, 3, 5, 6} (where siblings 5 & 6 each complete their own candidate QSA pools!).
+    //    Cols {0, 1, 4} must have ZERO sibling leakage (bit-exact on CPU, <= 1e-5 on GPU).
+    {
+        const auto p34 = make_test_tokens(34, 41); // r_pre = 2 -> cols 1, 5, 6 each complete a pool
+        const std::vector<llama_token> tree_a = { 13, 19, 29, 31, 47, 59,  61  };
+        const std::vector<llama_token> tree_b = { 13, 19, 91, 97, 47, 103, 107 };
+        const std::vector<int32_t>     path   = { 0, 1, 4 };
+
+        auto ctx_a = make_ctx(model_qsa.get(), is_gpu, 4, true);
+        auto ctx_b = make_ctx(model_qsa.get(), is_gpu, 4, true);
+        CHECK(decode_seq_batch(ctx_a.get(), p34, 0, false));
+        CHECK(decode_seq_batch(ctx_b.get(), p34, 0, false));
+
+        std::vector<std::vector<float>> lg_a, lg_b;
+        CHECK(decode_tree_batch(ctx_a.get(), {}, tree_a, parent, 34, &lg_a));
+        CHECK(decode_tree_batch(ctx_b.get(), {}, tree_b, parent, 34, &lg_b));
+
+        for (int32_t c : path) {
+            check_f32(lg_a[(size_t) c], lg_b[(size_t) c], !is_gpu, is_gpu ? 1e-5 : 0.0, is_gpu ? 1e-10 : 0.0, "qsa-sibling-iso");
+        }
+        // Sanity: sibling columns themselves must measurably differ
+        for (int32_t sc : { 2, 3, 5, 6 }) {
+            const cmp_stats st = compare_f32(lg_a[(size_t) sc], lg_b[(size_t) sc]);
+            CHECK(st.max_abs > 1e-3);
+        }
+
+        CHECK(llama_tree1seq_commit(ctx_a.get(), 0, path.data(), (int32_t) path.size()));
+        CHECK(llama_tree1seq_commit(ctx_b.get(), 0, path.data(), (int32_t) path.size()));
+        std::vector<std::vector<float>> cont_a, cont_b;
+        CHECK(decode_seq_batch(ctx_a.get(), cont_toks, 37, true, &cont_a));
+        CHECK(decode_seq_batch(ctx_b.get(), cont_toks, 37, true, &cont_b));
+        for (size_t k = 0; k < cont_toks.size(); ++k) {
+            check_f32(cont_a[k], cont_b[k], !is_gpu, is_gpu ? 1e-5 : 0.0, is_gpu ? 1e-10 : 0.0, "qsa-sibling-iso-cont");
+        }
+        printf("  QSA sibling isolation negative control (%s): ok\n", tag);
+    }
+}
+
 } // namespace
 
 int main(int argc, char ** argv) {
@@ -1542,8 +1850,10 @@ int main(int argc, char ** argv) {
     }
 
     run_qwen4exp_stage1_suite(nullptr, "cpu");
+    run_qwen4exp_stage2_qsa_suite(nullptr, "cpu");
     if (gpu_dev != nullptr) {
         run_qwen4exp_stage1_suite(gpu_dev, "gpu");
+        run_qwen4exp_stage2_qsa_suite(gpu_dev, "gpu");
     }
 
     llama_backend_free();

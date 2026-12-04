@@ -9817,6 +9817,47 @@ bool llama_kv_cache::tree1seq_live(const llama_ubatch * ubatch) const {
     return false;
 }
 
+bool llama_kv_cache::tree1seq_get_live(const llama_ubatch * ubatch, tree1seq_view & out) const {
+    if (ubatch == nullptr) {
+        return false;
+    }
+    for (const auto & [seq, t] : tree1) {
+        if (!t.live || t.parent.empty() || t.col_ubpos.size() != t.parent.size()) {
+            continue;
+        }
+        bool all_here = true;
+        for (const llama_pos * p : t.col_ubpos) {
+            if (p != ubatch->pos) {
+                all_here = false;
+                break;
+            }
+        }
+        if (all_here) {
+            out.seq      = seq;
+            out.pos0     = t.pos0;
+            out.parent   = t.parent.data();
+            out.depth    = t.depth.data();
+            out.col_ub   = t.col_ub.data();
+            out.col_cell = t.col_cell.data();
+            out.n_cols   = (int32_t) t.parent.size();
+            return true;
+        }
+    }
+    return false;
+}
+
+llama_pos llama_kv_cache::tree1seq_pos0(llama_seq_id seq) const {
+    auto it = tree1.find(seq);
+    return it != tree1.end() && it->second.recorded ? it->second.pos0 : -1;
+}
+
+void llama_kv_cache::tree1seq_set_declined(llama_seq_id seq, const char * why) {
+    auto it = tree1.find(seq);
+    if (it != tree1.end() && it->second.declined == nullptr) {
+        it->second.declined = why;
+    }
+}
+
 void llama_kv_cache::tree1seq_end(const std::vector<llama_ubatch> & ubatches) {
     for (auto & [seq, t] : tree1) {
         for (const auto & ub : ubatches) {
@@ -10146,6 +10187,6 @@ void llama_tree1seq_check_batch(const llama_memory_i * mem, const llama_batch & 
         return;
     }
     if (auto * hyb = const_cast<llama_memory_hybrid *>(dynamic_cast<const llama_memory_hybrid *>(mem))) {
-        hyb->get_mem_attn()->tree1seq_check_batch(batch);
+        hyb->tree1seq_check_batch(batch);
     }
 }

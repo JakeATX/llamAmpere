@@ -80,6 +80,10 @@ public:
     //
 
     const char * tree1seq_unsupported() const override;
+    bool         tree1seq_arm(llama_seq_id seq, const int32_t * parent, int32_t n_cols) override;
+    bool         tree1seq_armed(llama_seq_id seq) const override;
+    void         tree1seq_check_batch(const llama_batch & batch) override;
+    bool         tree1seq_commit(llama_context * lctx, llama_seq_id seq, const int32_t * path_cols, int32_t n) override;
 
     llama_kv_cache * get_mem_idx() const;   // nullptr when the model carries no indexer
 
@@ -101,7 +105,7 @@ public:
     // position on, or all of it for an edit at or before the first position, see mem_idx_stale.
     struct kpool_layout;
 
-    const kpool_layout & kpool_layout_update();
+    const kpool_layout & kpool_layout_update(const llama_kv_cache::tree1seq_view * tv = nullptr);
     const kpool_layout & kpool_layout_get() const;
 
     // The pooled keys persist in the idx cache across batches. A sequence edit can regroup the pools
@@ -269,7 +273,7 @@ private:
     // Which pools of the layout this ubatch must re-pool. The layout itself belongs to the memory.
     struct kpool_state;
     kpool_state kpool_build_sizes() const;
-    void kpool_build_state(const llama_ubatch & ubatch);
+    void kpool_build_state(const llama_ubatch & ubatch, const llama_kv_cache::tree1seq_view * tv = nullptr);
     const kpool_state & kpool_cur() const;
 
     // unique_ptr because kpool_state is incomplete here.

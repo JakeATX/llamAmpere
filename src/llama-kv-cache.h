@@ -522,11 +522,23 @@ public:
     // the batch only if its positions fall); plan (init_batch, all ubatches placed) declines a tree split across
     // ubatches or on non-consecutive cells: the mask still hides the non-ancestors (the chain columns are exact) and
     // commit keeps a chain prefix only (llama_tree1seq_declined tells the caller to walk the chain).
+    struct tree1seq_view {
+        llama_seq_id     seq      = -1;
+        llama_pos        pos0     = -1;
+        const int32_t  * parent   = nullptr;
+        const int32_t  * depth    = nullptr;
+        const int32_t  * col_ub   = nullptr;
+        const uint32_t * col_cell = nullptr;
+        int32_t          n_cols   = 0;
+    };
+
     const char * tree1seq_unsupported() const; // nullptr = supported
     bool tree1seq_arm(llama_seq_id seq, const int32_t * parent, int32_t n_cols);
     void tree1seq_disarm(llama_seq_id seq) { tree1.erase(seq); }
     bool tree1seq_armed(llama_seq_id seq) const { auto it = tree1.find(seq); return it != tree1.end() && it->second.armed; }
     const char * tree1seq_declined(llama_seq_id seq) const { auto it = tree1.find(seq); return it == tree1.end() ? nullptr : it->second.declined; }
+    void tree1seq_set_declined(llama_seq_id seq, const char * why);
+    llama_pos tree1seq_pos0(llama_seq_id seq) const;
     void tree1seq_check_batch(const llama_batch & batch);
     void tree1seq_plan(const std::vector<llama_ubatch> & ubatches, const slot_info_vec_t & sinfos);
     void tree1seq_sj_capture_pre(const slot_info & sinfo, const llama_ubatch & ubatch);
@@ -535,6 +547,7 @@ public:
     void tree1seq_end(const std::vector<llama_ubatch> & ubatches); // the decode context of these ubatches is gone
     void tree1seq_b1_decline(); // INKB1 replay applies every ubatch up front: chain fallback
     bool tree1seq_live(const llama_ubatch * ubatch) const;
+    bool tree1seq_get_live(const llama_ubatch * ubatch, tree1seq_view & out) const;
     void tree1seq_patch_mask(ggml_tensor * dst, const llama_ubatch * ubatch) const;
     bool tree1seq_commit(llama_seq_id seq, const int32_t * path_cols, int32_t n, llama_context * lctx = nullptr);
 

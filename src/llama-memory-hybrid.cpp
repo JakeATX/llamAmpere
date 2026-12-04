@@ -136,6 +136,7 @@ llama_memory_context_ptr llama_memory_hybrid::init_batch(llama_batch_allocr & ba
             LLAMA_LOG_ERROR("%s: failed to prepare attention ubatches\n", __func__);
             return std::make_unique<llama_memory_hybrid_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
         }
+        mem_attn->tree1seq_plan(ubatches, heads_attn); // TREE1SEQ: no-op unless armed
 
         return std::make_unique<llama_memory_hybrid_context>(
                 this, std::move(heads_attn), std::move(ubatches));
@@ -296,6 +297,11 @@ const char * llama_memory_hybrid::tree1seq_unsupported() const {
 }
 
 bool llama_memory_hybrid::tree1seq_arm(llama_seq_id seq, const int32_t * parent, int32_t n_cols) {
+    if (parent == nullptr || n_cols <= 0) {
+        mem_attn->tree1seq_disarm(seq);
+        mem_recr->tree1seq_arm(seq, nullptr, 0);
+        return false;
+    }
     if (tree1seq_unsupported() != nullptr) {
         return false;
     }
@@ -311,6 +317,10 @@ bool llama_memory_hybrid::tree1seq_arm(llama_seq_id seq, const int32_t * parent,
 
 bool llama_memory_hybrid::tree1seq_armed(llama_seq_id seq) const {
     return mem_attn->tree1seq_armed(seq) && mem_recr->tree1seq_armed(seq);
+}
+
+void llama_memory_hybrid::tree1seq_check_batch(const llama_batch & batch) {
+    mem_attn->tree1seq_check_batch(batch);
 }
 
 bool llama_memory_hybrid::tree1seq_commit(llama_context * lctx, llama_seq_id seq, const int32_t * path_cols, int32_t n) {

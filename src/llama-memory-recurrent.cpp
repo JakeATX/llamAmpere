@@ -86,7 +86,7 @@ llama_memory_recurrent::llama_memory_recurrent(
         if (this->q4s_tree_on && model.arch == LLM_ARCH_QWEN4EXP && !no_alloc) {
             static std::atomic<bool> q4s_tree_logged{false};
             if (!q4s_tree_logged.exchange(true)) {
-                LLAMA_LOG_INFO("%s: [Q4S-TREE] engaged: stage=1 (qwen4exp parent-indexed GDN + short-conv + dilated PLE-conv + PLE n-gram tree ops; QSA/verifier pending)\n", __func__);
+                LLAMA_LOG_INFO("%s: [Q4S-TREE] engaged: stage=2 (qwen4exp parent-indexed GDN + short-conv + dilated PLE-conv + PLE n-gram + QSA k-pool/indexer tree ops; verifier pending)\n", __func__);
             }
         }
         this->rs_ring = n_rs_seq > 0 && !this->gdn_replay && arch_ok && !env_off;

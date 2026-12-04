@@ -94,9 +94,10 @@ public:
 
     // TREE1SEQ: hybrid GDN + plain full-attention tree verify and commit (N1/N2)
     virtual const char * tree1seq_unsupported() const;
-    bool         tree1seq_arm(llama_seq_id seq, const int32_t * parent, int32_t n_cols);
-    bool         tree1seq_armed(llama_seq_id seq) const;
-    bool         tree1seq_commit(llama_context * lctx, llama_seq_id seq, const int32_t * path_cols, int32_t n);
+    virtual bool         tree1seq_arm(llama_seq_id seq, const int32_t * parent, int32_t n_cols);
+    virtual bool         tree1seq_armed(llama_seq_id seq) const;
+    virtual void         tree1seq_check_batch(const llama_batch & batch);
+    virtual bool         tree1seq_commit(llama_context * lctx, llama_seq_id seq, const int32_t * path_cols, int32_t n);
 
     // [#240] SJ-KVaRN exact checkpoint suffix of a PARTIAL_ONLY state (LLAMA_STATE_SEQ_FLAGS_SJ_EXACT)
     void state_write_sj_exact(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const;
