@@ -84,14 +84,15 @@ static void check_ordered() {
     // Hash every id in order as LE32, including the last 2048 hot slots.
     GGML_ASSERT(h.h == 0x7328d4051c382504ULL);
     GGML_ASSERT(llama_mtp_vocab_builtin_find(fp, 248320, "qwen35", 0)->n_sel == 65536);
-    GGML_ASSERT(llama_mtp_vocab_builtin_find(fp, 248320, "qwen4exp", 24576) == b);
+    GGML_ASSERT(llama_mtp_vocab_builtin_find(fp, 248320, "qwen4exp", 24576) == nullptr);
     GGML_ASSERT(llama_mtp_vocab_builtin_find(fp, 248320, "llama", 24576) == nullptr);
     GGML_ASSERT(llama_mtp_vocab_builtin_find(fp, 248320, nullptr, 24576) == nullptr);
     GGML_ASSERT(llama_mtp_vocab_builtin_find(fp ^ 1, 248320, "qwen35", 24576) == nullptr);
     GGML_ASSERT(llama_mtp_vocab_builtin_find(fp, 248321, "qwen35", 24576) == nullptr);
     int32_t n_hot = -1;
     GGML_ASSERT(llama_mtp_vocab_builtin_find_rm24h(fp, 248320, "qwen35", n_hot) == b && n_hot == 2048);
-    GGML_ASSERT(llama_mtp_vocab_builtin_find_rm24h(fp, 248320, "qwen4exp", n_hot) == b && n_hot == 2048);
+    const auto * flash = llama_mtp_vocab_builtin_find_rm24h(fp, 248320, "qwen4exp", n_hot);
+    GGML_ASSERT(flash != nullptr && flash->n_sel == 65536 && n_hot == 0);
     GGML_ASSERT(llama_mtp_vocab_builtin_find_rm24h(fp ^ 1, 248320, "qwen35", n_hot) == nullptr && n_hot == 0);
     GGML_ASSERT(llama_mtp_vocab_builtin_find_rm24h(fp, 248321, "qwen35", n_hot) == nullptr && n_hot == 0);
     GGML_ASSERT(llama_mtp_vocab_builtin_find_rm24h(fp, 248320, "llama", n_hot) == nullptr && n_hot == 0);

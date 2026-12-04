@@ -78,7 +78,7 @@ static void ggml_cuda_flash_attn_ext_mma_turbo_case_impl(ggml_backend_cuda_conte
         turbo_stage, raw_bytes, has_kv_rows, nbatch_fa).nbytes_total;
     const size_t nbytes_attr = ggml_cuda_fattn_mma_compute_smem_layout(
         Q_in_reg, nbytes_shared_Q, nbytes_shared_KV, nbytes_shared_mask, nbytes_shared_combine,
-        turbo_stage, raw_bytes, true, nbatch_fa).nbytes_total;
+        turbo_stage, raw_bytes, has_kv_rows, nbatch_fa).nbytes_total;
 
     float logit_softcap;
     memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
@@ -98,17 +98,42 @@ static void ggml_cuda_flash_attn_ext_mma_turbo_case_impl(ggml_backend_cuda_conte
         GGML_UNUSED(fn); GGML_UNUSED(raised); GGML_UNUSED(id); GGML_UNUSED(nbytes_attr);
 #endif // !defined(GGML_USE_MUSA)
     };
+    constexpr bool kv_rows_eligible = !early_v && !compact_q5g6 && (DKQ == DV) && (DKQ == 128 || DKQ == 256);
     fattn_kernel_t fattn_kernel;
     if (logit_softcap == 0.0f) {
         constexpr bool use_logit_softcap = false;
-        fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, V_is_K_view, /* use_sparse */ false, type_K, type_V, /* output_partial */ false, preserve_cand, compact_q5g6, early_v>;
-        static std::atomic<size_t> max_smem_raised[GGML_CUDA_MAX_DEVICES];
-        raise_smem(fattn_kernel, max_smem_raised[id]);
+        if constexpr (kv_rows_eligible) {
+            if (has_kv_rows) {
+                fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, V_is_K_view, /* use_sparse */ false, type_K, type_V, /* output_partial */ false, preserve_cand, compact_q5g6, early_v, false, true>;
+                static std::atomic<size_t> max_smem_raised[GGML_CUDA_MAX_DEVICES];
+                raise_smem(fattn_kernel, max_smem_raised[id]);
+            } else {
+                fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, V_is_K_view, /* use_sparse */ false, type_K, type_V, /* output_partial */ false, preserve_cand, compact_q5g6, early_v>;
+                static std::atomic<size_t> max_smem_raised[GGML_CUDA_MAX_DEVICES];
+                raise_smem(fattn_kernel, max_smem_raised[id]);
+            }
+        } else {
+            fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, V_is_K_view, /* use_sparse */ false, type_K, type_V, /* output_partial */ false, preserve_cand, compact_q5g6, early_v>;
+            static std::atomic<size_t> max_smem_raised[GGML_CUDA_MAX_DEVICES];
+            raise_smem(fattn_kernel, max_smem_raised[id]);
+        }
     } else {
         constexpr bool use_logit_softcap = true;
-        fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, V_is_K_view, /* use_sparse */ false, type_K, type_V, /* output_partial */ false, preserve_cand, compact_q5g6, early_v>;
-        static std::atomic<size_t> max_smem_raised[GGML_CUDA_MAX_DEVICES];
-        raise_smem(fattn_kernel, max_smem_raised[id]);
+        if constexpr (kv_rows_eligible) {
+            if (has_kv_rows) {
+                fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, V_is_K_view, /* use_sparse */ false, type_K, type_V, /* output_partial */ false, preserve_cand, compact_q5g6, early_v, false, true>;
+                static std::atomic<size_t> max_smem_raised[GGML_CUDA_MAX_DEVICES];
+                raise_smem(fattn_kernel, max_smem_raised[id]);
+            } else {
+                fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, V_is_K_view, /* use_sparse */ false, type_K, type_V, /* output_partial */ false, preserve_cand, compact_q5g6, early_v>;
+                static std::atomic<size_t> max_smem_raised[GGML_CUDA_MAX_DEVICES];
+                raise_smem(fattn_kernel, max_smem_raised[id]);
+            }
+        } else {
+            fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, V_is_K_view, /* use_sparse */ false, type_K, type_V, /* output_partial */ false, preserve_cand, compact_q5g6, early_v>;
+            static std::atomic<size_t> max_smem_raised[GGML_CUDA_MAX_DEVICES];
+            raise_smem(fattn_kernel, max_smem_raised[id]);
+        }
     }
 
     // [ROUNDFIX] dead-tile skip: flash_attn_mask_to_live_tiles scans mask head 0 only, so a per-head mask

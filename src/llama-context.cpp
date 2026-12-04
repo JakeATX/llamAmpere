@@ -757,6 +757,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
 
     if (model.arch == LLM_ARCH_EAGLE3 || model.arch == LLM_ARCH_DFLASH || model.arch == LLM_ARCH_QWEN4EXP) {
         const bool qwen4_needs_other = model.arch == LLM_ARCH_QWEN4EXP &&
+                params.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
                 model.hparams.n_layer_nextn > 0 &&
                 model.hparams.n_layer() < model.layers.size() &&
                 (!model.layers[model.hparams.n_layer()].nextn.hc_head_norm ||
@@ -1213,7 +1214,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
         for (const auto & layer : model.layers) {
             for (const auto * weight : {layer.ffn_gate_exps, layer.ffn_up_exps, layer.ffn_down_exps,
                                        layer.ffn_gate_up_exps}) {
-                if (weight && llama_is_ai_slab_type(weight->type)) {
+                if (weight && (ggml_ai4_rate(weight->type) != 0 || ggml_ait_rate(weight->type) != 0 || weight->type == GGML_TYPE_AI65NL)) {
                     return true;
                 }
             }
@@ -3003,7 +3004,8 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot, size_t * 
         } else if (!ggml_is_contiguous(head) || ggml_n_dims(head) != 2) {
             why = "head is not a contiguous matrix";
         } else if (ggml_get_type_traits(head->type)->to_float == nullptr || ggml_exl3_bits(head->type) != 0 ||
-                llama_is_ai_slab_type(head->type)) {
+                ggml_ai4_rate(head->type) != 0 || ggml_ait_rate(head->type) != 0 || llama_draft_vocab_aif_head(head->type) ||
+                (head_model->arch == LLM_ARCH_QWEN4EXP && llama_is_ai_slab_type(head->type))) {
             why = "head type has no plain rows (EXL3 / AI+ slabs)";
         } else if (head_model->hadamard_rotations.count(head) || head_model->hadamard_inverses.count(head)) {
             why = "the output head is Hadamard-rotated";
@@ -3065,7 +3067,8 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot, size_t * 
                 head_model->split_mode() == LLAMA_SPLIT_MODE_TENSOR ||
                 head_model->hadamard_rotations.count(head) || head_model->hadamard_inverses.count(head) ||
                 (cparams.output_dev != nullptr && (head_model->hadamard_rotations.count(head_model->output) || head_model->hadamard_inverses.count(head_model->output))) ||
-                ggml_exl3_bits(head->type) != 0 || llama_is_ai_slab_type(head->type) ||
+                ggml_exl3_bits(head->type) != 0 || ggml_ai4_rate(head->type) != 0 || ggml_ait_rate(head->type) != 0 ||
+                (head_model->arch == LLM_ARCH_QWEN4EXP && llama_is_ai_slab_type(head->type)) ||
                 (!ggml_backend_buft_is_host(hb) && (hd == nullptr || ggml_backend_dev_buffer_type(hd) != hb))) {
             LLAMA_LOG_WARN("%s: DSpine draft vocabulary shortlist not applied (head %s %s), the lattice scores the full head\n",
                     __func__, ggml_get_name(head), ggml_type_name(head->type));
@@ -3114,7 +3117,7 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot, size_t * 
         const char * env = getenv("LLAMA_DRAFT_VOCAB_COMPACT");
         const int force = env != nullptr && env[0] != '\0' ? atoi(env) : -1;
         const bool is_exl3 = ggml_exl3_bits(head->type) != 0;
-        const bool is_ai   = llama_is_ai_slab_type(head->type); // 16-row slab formats (AmpInt+ v1/v2, AI8H, AI65NL, AIF25_V3)
+        const bool is_ai   = head_model->arch == LLM_ARCH_QWEN4EXP ? llama_is_ai_slab_type(head->type) : llama_is_ai_v1_slab_type(head->type); // Keep Inkling 2 Mini on v1 slab behavior; allow Qwen4 on v1/v2/AI8H slabs
         const bool full_head = llama_draft_vocab_full_head(head);
         const bool want = (dry_bytes != nullptr || !head_model->no_alloc()) && !head_model->hadamard_rotations.count(head) &&
                 !full_head && n_sel < head->ne[1] && (force == 1 || (force != 0 && (is_exl3 || is_ai)));

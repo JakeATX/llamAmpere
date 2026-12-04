@@ -86,7 +86,7 @@ std::vector<int32_t> llama_mtp_vocab_builtin_ids(const llama_mtp_vocab_builtin &
 
 const llama_mtp_vocab_builtin * llama_mtp_vocab_builtin_find(uint64_t tok_fp, int64_t n_vocab, const char * arch, int64_t size) {
     if (size == k_builtin_rm24h.n_sel && tok_fp == k_builtin_rm24h.tok_fp && n_vocab == k_builtin_rm24h.n_vocab &&
-            arch != nullptr && (std::strcmp(arch, k_builtin_rm24h.arch) == 0 || std::strcmp(arch, "qwen4exp") == 0)) {
+            arch != nullptr && std::strcmp(arch, k_builtin_rm24h.arch) == 0) {
         return &k_builtin_rm24h;
     }
     const llama_mtp_vocab_builtin * best = nullptr;

@@ -8725,14 +8725,14 @@ static void ggml_cuda_gdn_replay_direct_finish(ggml_backend_cuda_context * cuda_
 
 // [ROUNDFIX] pooled-key gather read in place (GGML_CUDA_LID_GATHER=1).
 //
-// The Qwen4exp lightning indexer scores pooled keys gathered from the F16 key cache:
-//   L = LIGHTNING_INDEXER(q, RESHAPE(GET_ROWS(view of F16 cache rows, I32 cells) -> F32 [128, n]), w, mask)
-// The GET_ROWS writes an F32 copy of every pooled key (n x 512 B) that the indexer reads once. When
+// The Qwen4exp lightning indexer scores pooled keys gathered from the F16 or Q8_0 key cache:
+//   L = LIGHTNING_INDEXER(q, RESHAPE(GET_ROWS(view of F16/Q8_0 cache rows, I32 cells) -> F32 [D, n]), w, mask)
+// The GET_ROWS writes an F32 copy of every pooled key that the indexer reads once. When
 //  - the GET_ROWS result reaches L->src[1] only (one RESHAPE/VIEW hop, zero offset, no outputs on the way),
-//  - L takes the small-batch 4-head vector path (n_embd 128, n_head 4, n_batch < 8, one stream),
+//  - L takes a supported small-batch vector path (n_embd 128/256, n_head 4/16, n_batch < 8, one stream),
 //  - no node between the gather and L writes the cache rows or the cell list,
-// the gather is skipped and L reads row rows[i] of the F16 cache directly. F16 -> F32 widening is exact and the
-// vector kernel's F16 and F32 paths do the same float arithmetic, so L's scores are bit-identical.
+// the gather is skipped and L reads row rows[i] of the F16/Q8_0 cache directly. F16 -> F32 widening is exact
+// and the vector kernel's F16/Q8_0 and F32 paths do the same float arithmetic, so L's scores are preserved.
 static bool ggml_cuda_lid_gather_enabled() {
     static const bool enabled = [] {
         const char * e = getenv("GGML_CUDA_LID_GATHER");
@@ -12463,10 +12463,12 @@ static int ggml_cuda_try_moe_combine(ggml_backend_cuda_context & ctx, ggml_cgrap
 
 // [GATEDNORM] RMS_NORM(x) -> MUL(weight) -> UNARY SIGMOID|SILU(gate) -> MUL as one kernel (the GDN output norm of Qwen4/Flash-Next:
 // build_norm_gated). Bit-identical to the four ops (see rms_norm_rows_f32). GGML_CUDA_NO_GATED_NORM_FUSE=1 turns it
-// off; GGML_CUDA_GATED_NORM_CHECK=1 also runs the four ops and traps on any bit difference.
+// off; GGML_CUDA_GATED_NORM_SILU=1 opts in to SiLU gate fusion (off by default until Qwen 27B GPU verification);
+// GGML_CUDA_GATED_NORM_CHECK=1 also runs the four ops and traps on any bit difference.
 // returns the number of nodes to skip after node i, or -1
 static int ggml_cuda_try_gated_norm(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i) {
     static const bool off = [] { const char * e = getenv("GGML_CUDA_NO_GATED_NORM_FUSE"); return e && atoi(e) != 0; }();
+    static const bool silu_on = [] { const char * e = getenv("GGML_CUDA_GATED_NORM_SILU"); return e && atoi(e) != 0; }();
     if (off || i + 3 >= cgraph->n_nodes || !ctx.stream_context().concurrent_events.empty()) {
         return -1;
     }
@@ -12475,11 +12477,11 @@ static int ggml_cuda_try_gated_norm(ggml_backend_cuda_context & ctx, ggml_cgraph
     ggml_tensor * sig  = cgraph->nodes[i + 2];
     ggml_tensor * out  = cgraph->nodes[i + 3];
     const ggml_unary_op gate_op = sig->op == GGML_OP_UNARY ? ggml_get_unary_op(sig) : GGML_UNARY_OP_COUNT;
+    const bool is_silu = gate_op == GGML_UNARY_OP_SILU;
     if (norm->op != GGML_OP_RMS_NORM || mul->op != GGML_OP_MUL || sig->op != GGML_OP_UNARY ||
-            (gate_op != GGML_UNARY_OP_SIGMOID && gate_op != GGML_UNARY_OP_SILU) || out->op != GGML_OP_MUL) {
+            (gate_op != GGML_UNARY_OP_SIGMOID && !(is_silu && silu_on)) || out->op != GGML_OP_MUL) {
         return -1;
     }
-    const bool is_silu = gate_op == GGML_UNARY_OP_SILU;
     const ggml_tensor * x    = norm->src[0];
     const ggml_tensor * w    = mul->src[0] == norm ? mul->src[1] : mul->src[0];
     const ggml_tensor * gate = sig->src[0];
@@ -19849,7 +19851,8 @@ static void ggml_cuda_qkv_side_groups(const ggml_cgraph * g, const std::unordere
                                       const std::unordered_map<const ggml_tensor *, int> & n_use,
                                       std::vector<ggml_cuda_shexp_chain> & groups) {
     groups.clear();
-    static const char * const want[4] = { "Qcur-", "Kcur-", "Vcur-", "gate_reshaped-" };
+    static const char * const want[3]  = { "Qcur-", "Kcur-", "Vcur-" };
+    static const char * const track[6] = { "Qcur-", "Kcur-", "Vcur-", "gate_reshaped-", "Qcur_full-", "attn_gated-" };
     std::unordered_map<std::string, int> last;  // name -> last graph index
     std::vector<std::string> layers;
     for (int i = 0; i < g->n_nodes; ++i) {
@@ -19857,7 +19860,7 @@ static void ggml_cuda_qkv_side_groups(const ggml_cgraph * g, const std::unordere
         if (strncmp(nm, "indexer_score-", 14) == 0) {
             layers.push_back(nm + 14);
         }
-        for (const char * w : want) {
+        for (const char * w : track) {
             if (strncmp(nm, w, strlen(w)) == 0 && g->nodes[i]->op != GGML_OP_NONE) {
                 last[nm] = i;
             }
@@ -19871,9 +19874,26 @@ static void ggml_cuda_qkv_side_groups(const ggml_cgraph * g, const std::unordere
                 seeds.push_back(it->second);
             }
         }
+        int gate_seed = -1;
         const auto gate = last.find("gate_reshaped-" + il);
+        if (gate != last.end()) {
+            gate_seed = gate->second;
+        } else {
+            // Fused QWEN4_ATTN_GATE_MUL consumes Qcur_full directly without gate_reshaped; keep Qcur_full
+            // as the 4th seed so wq stays inside the side-stream group and stream 0 joins before QSA use.
+            const auto qfull = last.find("Qcur_full-" + il);
+            const auto gated = last.find("attn_gated-" + il);
+            if (qfull != last.end() && gated != last.end() &&
+                    g->nodes[gated->second]->op == GGML_OP_QWEN4_ATTN_GATE_MUL &&
+                    g->nodes[gated->second]->src[1] == g->nodes[qfull->second]) {
+                gate_seed = qfull->second;
+            }
+        }
+        if (gate_seed >= 0) {
+            seeds.push_back(gate_seed);
+        }
         ggml_cuda_shexp_chain c;
-        if (seeds.size() != 4 || gate == last.end() || g->nodes[gate->second]->ne[1] > 16 ||
+        if (seeds.size() != 4 || gate_seed < 0 || g->nodes[gate_seed]->ne[1] > 16 ||
                 !ggml_cuda_side_group_find(g, seeds, idx, n_use, c)) {
             continue;
         }

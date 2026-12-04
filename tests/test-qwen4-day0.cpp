@@ -14,6 +14,7 @@
 #include "../src/llama-mtp-vocab-builtin.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -71,6 +72,8 @@ struct q4_cfg {
     uint32_t hc_lr            = 64;
     uint32_t n_expert         = 0;
     uint32_t n_expert_used    = 0;
+    uint32_t indexer_n_head   = 4;
+    uint32_t indexer_top_k    = 2048;
     bool     with_qsa         = false;
     bool     merged_hc        = true;
     bool     nextn_hc_head    = true;
@@ -122,9 +125,9 @@ static void add_qwen4_kvs(gguf_context * meta, const q4_cfg & c) {
     }
 
     if (c.with_qsa) {
-        ms.add_kv(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT, uint32_t(2));
+        ms.add_kv(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT, c.indexer_n_head);
         ms.add_kv(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH, uint32_t(128));
-        ms.add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K, uint32_t(2048));
+        ms.add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K, c.indexer_top_k);
         std::vector<uint32_t> cr(c.n_layer + c.n_nextn, 0);
         for (uint32_t il = 0; il < c.n_layer + c.n_nextn; ++il) {
             const bool is_recr = (il < c.n_layer) && ((il + 1) % c.attn_interval != 0);
@@ -217,7 +220,7 @@ static std::vector<q4_tensor_spec> build_qwen4_specs(const q4_cfg & c) {
             }
 
             if (c.with_qsa) {
-                specs.push_back({ tn(LLM_TENSOR_INDEXER_Q_PROJ, "weight", bid).str(), GGML_TYPE_F32, { n_embd, 256 } });
+                specs.push_back({ tn(LLM_TENSOR_INDEXER_Q_PROJ, "weight", bid).str(), GGML_TYPE_F32, { n_embd, (int64_t) c.indexer_n_head * 128 } });
                 specs.push_back({ tn(LLM_TENSOR_INDEXER_K_PROJ, "weight", bid).str(), GGML_TYPE_F32, { n_embd, 128 } });
                 specs.push_back({ tn(LLM_TENSOR_INDEXER_Q_NORM, "weight", bid).str(), GGML_TYPE_F32, { 128 } });
                 specs.push_back({ tn(LLM_TENSOR_INDEXER_K_NORM, "weight", bid).str(), GGML_TYPE_F32, { 128 } });
@@ -340,12 +343,31 @@ static llama_model * make_qwen4_user_model(const q4_cfg & c) {
     return m;
 }
 
-static std::vector<float> decode_single_token_logits(llama_model * m, bool with_mtp) {
+static std::vector<float> decode_single_token_logits(
+        llama_model * m, bool with_mtp, bool offload_gpu = false,
+        uint32_t * out_hc_down = nullptr, uint32_t * out_hc_up = nullptr) {
+    struct hc_counts {
+        uint32_t down = 0;
+        uint32_t up   = 0;
+    } counts;
     llama_context_params cp = llama_context_default_params();
     cp.n_ctx = 128;
     cp.n_batch = 16;
     cp.n_ubatch = 16;
     cp.n_threads = cp.n_threads_batch = 2;
+    cp.offload_kqv = offload_gpu;
+    cp.cb_eval = [](struct ggml_tensor * t, bool ask, void * ud) -> bool {
+        if (!ask) {
+            auto * c = (hc_counts *) ud;
+            if (t->op == GGML_OP_DSV4_HC_DOWN) {
+                ++c->down;
+            } else if (t->op == GGML_OP_DSV4_HC_UP) {
+                ++c->up;
+            }
+        }
+        return true;
+    };
+    cp.cb_eval_user_data = &counts;
     llama_context * tgt = llama_init_from_model(m, cp);
     if (!tgt) {
         return {};
@@ -363,6 +385,8 @@ static std::vector<float> decode_single_token_logits(llama_model * m, bool with_
 
     if (with_mtp) {
         llama_context_params dcp = cp;
+        dcp.cb_eval = nullptr;
+        dcp.cb_eval_user_data = nullptr;
         dcp.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
         dcp.ctx_other = tgt;
         llama_context * dft = llama_init_from_model(m, dcp);
@@ -383,15 +407,99 @@ static std::vector<float> decode_single_token_logits(llama_model * m, bool with_
         }
     }
 
+    if (out_hc_down) { *out_hc_down = counts.down; }
+    if (out_hc_up)   { *out_hc_up   = counts.up;   }
     llama_free(tgt);
     return logits;
 }
 
+static std::vector<float> decode_np4_unified_qsa_logits(
+        llama_model * m, bool offload_gpu, uint32_t * out_rows_packed_ops = nullptr) {
+    uint32_t rows_packed_ops = 0;
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx = 512;
+    cp.n_batch = 128;
+    cp.n_ubatch = 128;
+    cp.n_seq_max = 4;
+    cp.kv_unified = true;
+    cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    cp.type_k = GGML_TYPE_F16;
+    cp.type_v = GGML_TYPE_F16;
+    cp.offload_kqv = offload_gpu;
+    cp.n_threads = cp.n_threads_batch = 2;
+    cp.cb_eval = [](struct ggml_tensor * t, bool ask, void * ud) -> bool {
+        if (!ask && t->op == GGML_OP_TOP_K_ROWS_PACKED) {
+            ++(*(uint32_t *) ud);
+        }
+        return true;
+    };
+    cp.cb_eval_user_data = &rows_packed_ops;
+    llama_context * ctx = llama_init_from_model(m, cp);
+    if (!ctx) {
+        return {};
+    }
+
+    const int32_t nv = llama_vocab_n_tokens(llama_model_get_vocab(m));
+    const int32_t lens[4] = { 19, 11, 25, 13 };
+
+    // Multi-sequence unified prefill batch (exercises sel_group > 1 + per-sequence pools + incomplete tails)
+    {
+        common_batch b(ctx);
+        for (int32_t s = 0; s < 4; ++s) {
+            for (int32_t p = 0; p < lens[s]; ++p) {
+                const llama_token tok = (llama_token) (1 + (p * 13 + s * 7) % (nv - 1));
+                b.add(tok, p, s, p == lens[s] - 1);
+            }
+        }
+        if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, b.get()) != 0) {
+            llama_free(ctx);
+            return {};
+        }
+    }
+
+    // Simultaneous 4-sequence decode step (n_tokens=4, n_seqs_unq=4 -> sel_group=1 maskless packed path)
+    std::vector<float> out;
+    {
+        common_batch b(ctx);
+        int32_t idxs[4] = {};
+        for (int32_t s = 0; s < 4; ++s) {
+            const llama_token tok = (llama_token) (1 + (s * 17 + 3) % (nv - 1));
+            idxs[s] = b.add(tok, lens[s], s, true);
+        }
+        if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, b.get()) != 0) {
+            llama_free(ctx);
+            return {};
+        }
+        out.reserve((size_t) nv * 4);
+        for (int32_t s = 0; s < 4; ++s) {
+            const float * lp = llama_get_logits_ith(ctx, idxs[s]);
+            if (!lp) {
+                llama_free(ctx);
+                return {};
+            }
+            out.insert(out.end(), lp, lp + nv);
+        }
+    }
+
+    if (out_rows_packed_ops) {
+        *out_rows_packed_ops = rows_packed_ops;
+    }
+    llama_free(ctx);
+    return out;
+}
+
 #ifndef _WIN32
-static std::vector<float> run_hc_fused_child(const char * self_exe, const std::string & path, const char * env_val) {
+struct hc_child_res {
+    uint32_t down_cnt = 0;
+    uint32_t up_cnt   = 0;
+    std::vector<float> logits;
+};
+
+static hc_child_res run_hc_fused_child(const char * self_exe, const std::string & path, const char * env_val) {
+    hc_child_res res;
     int pfd[2];
     if (pipe(pfd) != 0) {
-        return {};
+        return res;
     }
     char fd_str[32];
     std::snprintf(fd_str, sizeof(fd_str), "%d", pfd[1]);
@@ -412,14 +520,15 @@ static std::vector<float> run_hc_fused_child(const char * self_exe, const std::s
         _exit(127);
     }
     close(pfd[1]);
-    uint32_t sz = 0;
-    std::vector<float> out;
-    if (read(pfd[0], &sz, sizeof(sz)) == (ssize_t) sizeof(sz) && sz > 0) {
-        out.resize(sz);
-        const size_t bytes = (size_t) sz * sizeof(float);
+    uint32_t hdr[3] = { 0, 0, 0 };
+    if (read(pfd[0], hdr, sizeof(hdr)) == (ssize_t) sizeof(hdr) && hdr[2] > 0) {
+        res.down_cnt = hdr[0];
+        res.up_cnt   = hdr[1];
+        res.logits.resize(hdr[2]);
+        const size_t bytes = (size_t) hdr[2] * sizeof(float);
         size_t off = 0;
         while (off < bytes) {
-            const ssize_t r = read(pfd[0], (char *) out.data() + off, bytes - off);
+            const ssize_t r = read(pfd[0], (char *) res.logits.data() + off, bytes - off);
             if (r <= 0) {
                 break;
             }
@@ -430,9 +539,58 @@ static std::vector<float> run_hc_fused_child(const char * self_exe, const std::s
     int st = 0;
     waitpid(pid, &st, 0);
     if (!(WIFEXITED(st) && WEXITSTATUS(st) == 0)) {
-        out.clear();
+        res.logits.clear();
     }
-    return out;
+    return res;
+}
+
+static hc_child_res run_qsa_parity_child(
+        const char * self_exe, const std::string & path, const char * mode, const char * env_val) {
+    hc_child_res res;
+    int pfd[2];
+    if (pipe(pfd) != 0) {
+        return res;
+    }
+    char fd_str[32];
+    std::snprintf(fd_str, sizeof(fd_str), "%d", pfd[1]);
+    std::fflush(stdout);
+    std::fflush(stderr);
+    const pid_t pid = fork();
+    if (pid == 0) {
+        close(pfd[0]);
+        char * child_argv[] = {
+            const_cast<char *>(self_exe),
+            const_cast<char *>(mode),
+            const_cast<char *>(path.c_str()),
+            const_cast<char *>(env_val),
+            fd_str,
+            nullptr,
+        };
+        execvp(self_exe, child_argv);
+        _exit(127);
+    }
+    close(pfd[1]);
+    uint32_t hdr[2] = { 0, 0 };
+    if (read(pfd[0], hdr, sizeof(hdr)) == (ssize_t) sizeof(hdr) && hdr[1] > 0) {
+        res.down_cnt = hdr[0];
+        res.logits.resize(hdr[1]);
+        const size_t bytes = (size_t) hdr[1] * sizeof(float);
+        size_t off = 0;
+        while (off < bytes) {
+            const ssize_t r = read(pfd[0], (char *) res.logits.data() + off, bytes - off);
+            if (r <= 0) {
+                break;
+            }
+            off += (size_t) r;
+        }
+    }
+    close(pfd[0]);
+    int st = 0;
+    waitpid(pid, &st, 0);
+    if (!(WIFEXITED(st) && WEXITSTATUS(st) == 0)) {
+        res.logits.clear();
+    }
+    return res;
 }
 #endif
 
@@ -446,16 +604,17 @@ int main(int argc, char ** argv) {
         llama_model_params mp = llama_model_default_params();
         mp.n_gpu_layers = 0;
         llama_model * m = llama_model_load_from_file(argv[2], mp);
+        uint32_t down_cnt = 0, up_cnt = 0;
         std::vector<float> out;
         if (m) {
-            out = decode_single_token_logits(m, false);
+            out = decode_single_token_logits(m, false, false, &down_cnt, &up_cnt);
             llama_model_free(m);
         }
         llama_backend_free();
-        const uint32_t sz = (uint32_t) out.size();
-        const ssize_t w1 = write(out_fd, &sz, sizeof(sz));
-        if (w1 == (ssize_t) sizeof(sz) && sz > 0) {
-            const size_t bytes = (size_t) sz * sizeof(float);
+        const uint32_t hdr[3] = { down_cnt, up_cnt, (uint32_t) out.size() };
+        const ssize_t w1 = write(out_fd, hdr, sizeof(hdr));
+        if (w1 == (ssize_t) sizeof(hdr) && hdr[2] > 0) {
+            const size_t bytes = (size_t) hdr[2] * sizeof(float);
             size_t off = 0;
             while (off < bytes) {
                 const ssize_t w2 = write(out_fd, (const char *) out.data() + off, bytes - off);
@@ -466,19 +625,59 @@ int main(int argc, char ** argv) {
             }
         }
         close(out_fd);
-        return sz > 0 ? 0 : 2;
+        return hdr[2] > 0 ? 0 : 2;
+    }
+    if (argc == 5 && (std::strcmp(argv[1], "--qsa-direct-child") == 0 || std::strcmp(argv[1], "--qsa-rows-packed-child") == 0)) {
+        const bool is_gpu = std::strcmp(argv[1], "--qsa-rows-packed-child") == 0;
+        if (is_gpu) {
+            setenv("LLAMA_QSA_ROWS_PACKED", argv[3], 1);
+        } else {
+            setenv("LLAMA_QSA_SEL_DIRECT", argv[3], 1);
+        }
+        const int out_fd = std::atoi(argv[4]);
+        llama_log_set([](ggml_log_level, const char *, void *) {}, nullptr);
+        llama_backend_init();
+        llama_model_params mp = llama_model_default_params();
+        mp.n_gpu_layers = is_gpu ? 999 : 0;
+        llama_model * m = llama_model_load_from_file(argv[2], mp);
+        uint32_t packed_ops = 0;
+        std::vector<float> out;
+        if (m) {
+            out = decode_np4_unified_qsa_logits(m, is_gpu, &packed_ops);
+            llama_model_free(m);
+        }
+        llama_backend_free();
+        const uint32_t hdr[2] = { packed_ops, (uint32_t) out.size() };
+        const ssize_t w1 = write(out_fd, hdr, sizeof(hdr));
+        if (w1 == (ssize_t) sizeof(hdr) && hdr[1] > 0) {
+            const size_t bytes = (size_t) hdr[1] * sizeof(float);
+            size_t off = 0;
+            while (off < bytes) {
+                const ssize_t w2 = write(out_fd, (const char *) out.data() + off, bytes - off);
+                if (w2 <= 0) {
+                    break;
+                }
+                off += (size_t) w2;
+            }
+        }
+        close(out_fd);
+        return hdr[1] > 0 ? 0 : 2;
     }
 #endif
-    GGML_UNUSED(argc);
+    bool gpu_rows_packed = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--gpu-rows-packed") == 0) {
+            gpu_rows_packed = true;
+        }
+    }
 #ifndef _WIN32
     const char * self_exe = (argc > 0 && argv[0]) ? argv[0] : "test-qwen4-day0";
-#else
-    GGML_UNUSED(argv);
 #endif
     llama_log_set([](ggml_log_level, const char *, void *) {}, nullptr);
     llama_backend_init();
 
-    // 1. TENSOR_SKIP sidecar coverage: NextN weights + 8 sidecars loaded with load_mtp = false
+    // 1. TENSOR_SKIP sidecar coverage + B1: MTP-bearing GGUF loaded with load_mtp = false must initialize
+    //    a DEFAULT trunk context cleanly, while an MTP context without ctx_other refuses safely.
     {
         q4_cfg c;
         c.n_embd         = 256;
@@ -497,8 +696,27 @@ int main(int argc, char ** argv) {
         llama_model * m = llama_model_load_from_file(path.c_str(), mp);
         std::remove(path.c_str());
 
-        CHECK(m != nullptr && llama_model_n_layer(m) == 2 && llama_model_n_embd_nextn(m) == 4 * (int32_t) c.n_embd,
-              "TENSOR_SKIP sidecars (scale/input_scale/su/sv/suh/svh/k_scale/v_scale) load cleanly with load_mtp=false");
+        bool default_ctx_ok = false;
+        bool mtp_refused_ok = false;
+        if (m) {
+            const std::vector<float> default_logits = decode_single_token_logits(m, false);
+            default_ctx_ok = !default_logits.empty() && std::all_of(default_logits.begin(), default_logits.end(),
+                    [](float v) { return std::isfinite(v); });
+
+            llama_context_params mtp_cp = llama_context_default_params();
+            mtp_cp.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+            mtp_cp.ctx_other = nullptr;
+            mtp_cp.n_threads = mtp_cp.n_threads_batch = 2;
+            llama_context * mtp_ctx = llama_init_from_model(m, mtp_cp);
+            mtp_refused_ok = (mtp_ctx == nullptr);
+            if (mtp_ctx) {
+                llama_free(mtp_ctx);
+            }
+        }
+
+        CHECK(m != nullptr && llama_model_n_layer(m) == 2 && llama_model_n_embd_nextn(m) == 4 * (int32_t) c.n_embd &&
+              default_ctx_ok && mtp_refused_ok,
+              "TENSOR_SKIP sidecars load cleanly with load_mtp=false, DEFAULT context decodes, and unbacked MTP context is refused");
         if (m) {
             llama_model_free(m);
         }
@@ -641,25 +859,32 @@ int main(int argc, char ** argv) {
         if (dm) { llama_model_free(dm); }
     }
 
-    // 5. auto:rm24h shortlist matching on qwen4exp + AmpInt+ v1/v2 slab hooks
+    // 5. Builtin shortlist preservation (Flash-Next 65,536 intact, Qwen35 rm24h intact) + AmpInt+ v1/v2 slab hooks
     {
         const uint64_t fp = 0x4f951848e41f4b37ULL;
-        int32_t n_hot = -1;
-        const auto * b_rm24 = llama_mtp_vocab_builtin_find_rm24h(fp, 248320, "qwen4exp", n_hot);
-        const auto * b_sz   = llama_mtp_vocab_builtin_find(fp, 248320, "qwen4exp", 24576);
-        CHECK(b_rm24 != nullptr && b_rm24 == b_sz && b_rm24->n_sel == 24576 && n_hot == 2048,
-              "auto:rm24h resolves qwen4exp to 24,576 compact shortlist with 2,048 hot tokens");
+        int32_t n_hot_q4 = -1, n_hot_q35 = -1;
+        const auto * b_q4_auto  = llama_mtp_vocab_builtin_find(fp, 248320, "qwen4exp", 0);
+        const auto * b_q4_rm24  = llama_mtp_vocab_builtin_find_rm24h(fp, 248320, "qwen4exp", n_hot_q4);
+        const auto * b_q35_rm24 = llama_mtp_vocab_builtin_find_rm24h(fp, 248320, "qwen35", n_hot_q35);
+        CHECK(b_q4_auto != nullptr && b_q4_auto->n_sel == 65536 &&
+              b_q4_rm24 == b_q4_auto && n_hot_q4 == 0 &&
+              b_q35_rm24 != nullptr && b_q35_rm24->n_sel == 24576 && n_hot_q35 == 2048,
+              "qwen4exp preserves 65,536 Flash-Next shortlist while qwen35 resolves 24,576 rm24h shortlist");
 
-        CHECK(llama_is_ai_slab_type(GGML_TYPE_AIT4_U) &&
+        CHECK(llama_is_ai_v1_slab_type(GGML_TYPE_AIT4_U) &&
+              llama_is_ai_v1_slab_type(GGML_TYPE_AI65NL) &&
+              !llama_is_ai_v1_slab_type(GGML_TYPE_AIF25_V3) &&
+              !llama_is_ai_v1_slab_type(GGML_TYPE_AI8H) &&
+              llama_is_ai_slab_type(GGML_TYPE_AIT4_U) &&
               llama_is_ai_slab_type(GGML_TYPE_AIF25_V3) &&
               llama_is_ai_slab_type(GGML_TYPE_AI65NL) &&
               llama_is_ai_slab_type(GGML_TYPE_AI8H) &&
               !llama_is_ai_slab_type(GGML_TYPE_Q8_0) &&
               llama_ai_slab_nbytes(GGML_TYPE_AI8H, 2560) > 0,
-              "AmpInt+ v1/v2 and AI65NL/AI8H slab type & byte-size helpers operate cleanly");
+              "AmpInt+ v1 vs v2 slab type guards preserve Inkling 2 Mini and support Qwen4 AI8H/AIF25_V3");
     }
 
-    // 6. HC w_down_inject fused (LLAMA_HC_FUSED=1) vs unfused (LLAMA_HC_FUSED=0) CPU decode parity
+    // 6. HC w_down_inject fused (LLAMA_HC_FUSED=1) vs unfused (LLAMA_HC_FUSED=0) CPU decode parity + fused op execution proof
 #ifndef _WIN32
     {
         q4_cfg c_hc;
@@ -671,24 +896,86 @@ int main(int argc, char ** argv) {
         c_hc.hc_weight_type = GGML_TYPE_BF16;
 
         const std::string path = write_qwen4_gguf_file("hc-down-inject", c_hc);
-        const std::vector<float> logits_off = run_hc_fused_child(self_exe, path, "0");
-        const std::vector<float> logits_on  = run_hc_fused_child(self_exe, path, "1");
+        const hc_child_res res_off = run_hc_fused_child(self_exe, path, "0");
+        const hc_child_res res_on  = run_hc_fused_child(self_exe, path, "1");
         std::remove(path.c_str());
 
         double max_diff = 0.0;
         double mse = 0.0, ref2 = 0.0;
-        if (!logits_off.empty() && logits_off.size() == logits_on.size()) {
-            for (size_t i = 0; i < logits_off.size(); ++i) {
-                const double d = (double) logits_off[i] - (double) logits_on[i];
+        if (!res_off.logits.empty() && res_off.logits.size() == res_on.logits.size()) {
+            for (size_t i = 0; i < res_off.logits.size(); ++i) {
+                const double d = (double) res_off.logits[i] - (double) res_on.logits[i];
                 max_diff = std::max(max_diff, std::fabs(d));
                 mse  += d * d;
-                ref2 += (double) logits_off[i] * (double) logits_off[i];
+                ref2 += (double) res_off.logits[i] * (double) res_off.logits[i];
             }
         }
         const double rel = ref2 > 0.0 ? mse / ref2 : 1.0;
-        CHECK(!logits_off.empty() && logits_off.size() == logits_on.size() && rel < 1e-6,
-              "merged w_down_inject CPU decode parity: LLAMA_HC_FUSED=1 vs =0 (nmse=%.3g max_diff=%.3g)",
-              rel, max_diff);
+        CHECK(!res_off.logits.empty() && res_off.logits.size() == res_on.logits.size() &&
+              res_off.down_cnt == 0 && res_off.up_cnt == 0 &&
+              res_on.down_cnt > 0 && res_on.up_cnt > 0 && rel < 1e-6,
+              "merged w_down_inject CPU decode parity & op check: LLAMA_HC_FUSED=1 (%u/%u ops) vs =0 (%u/%u ops) nmse=%.3g",
+              res_on.down_cnt, res_on.up_cnt, res_off.down_cnt, res_off.up_cnt, rel);
+    }
+
+    // 7. Multi-sequence (-np 4, unified KV, QSA kpool=4) logits parity:
+    //    CPU: LLAMA_QSA_SEL_DIRECT=1 vs =0; --gpu-rows-packed: LLAMA_QSA_ROWS_PACKED=1 vs =0
+    {
+        q4_cfg c_qsa;
+        c_qsa.n_embd         = 512;
+        c_qsa.hc_lr          = 64;
+        c_qsa.n_head         = 8;
+        c_qsa.n_head_kv      = 2;
+        c_qsa.n_embd_head    = 256;
+        c_qsa.n_rot          = 64;
+        c_qsa.n_layer        = 2;
+        c_qsa.attn_interval  = 2;
+        c_qsa.n_expert       = 0;
+        c_qsa.n_nextn        = 0;
+        c_qsa.with_qsa       = true;
+        c_qsa.indexer_n_head = 4;
+        c_qsa.indexer_top_k  = 16;
+        c_qsa.merged_hc      = true;
+        c_qsa.hc_weight_type = GGML_TYPE_BF16;
+
+        const std::string path = write_qwen4_gguf_file("qsa-np4", c_qsa);
+        const hc_child_res dir_off = run_qsa_parity_child(self_exe, path, "--qsa-direct-child", "0");
+        const hc_child_res dir_on  = run_qsa_parity_child(self_exe, path, "--qsa-direct-child", "1");
+
+        auto calc_rel = [](const std::vector<float> & a, const std::vector<float> & b, double & max_diff) {
+            max_diff = 0.0;
+            if (a.empty() || a.size() != b.size()) {
+                return 1.0;
+            }
+            double mse = 0.0, ref2 = 0.0;
+            for (size_t i = 0; i < a.size(); ++i) {
+                const double d = (double) a[i] - (double) b[i];
+                max_diff = std::max(max_diff, std::fabs(d));
+                mse  += d * d;
+                ref2 += (double) a[i] * (double) a[i];
+            }
+            return ref2 > 0.0 ? mse / ref2 : 1.0;
+        };
+
+        double dir_max_diff = 0.0;
+        const double dir_rel = calc_rel(dir_off.logits, dir_on.logits, dir_max_diff);
+        CHECK(!dir_off.logits.empty() && dir_off.logits.size() == dir_on.logits.size() && dir_rel < 1e-6,
+              "-np 4 unified KV QSA CPU parity (LLAMA_QSA_SEL_DIRECT=1 vs =0): nmse=%.3g max_diff=%.3g",
+              dir_rel, dir_max_diff);
+
+        if (gpu_rows_packed) {
+            const hc_child_res rp_off = run_qsa_parity_child(self_exe, path, "--qsa-rows-packed-child", "0");
+            const hc_child_res rp_on  = run_qsa_parity_child(self_exe, path, "--qsa-rows-packed-child", "1");
+            double rp_max_diff = 0.0;
+            const double rp_rel = calc_rel(rp_off.logits, rp_on.logits, rp_max_diff);
+            CHECK(!rp_off.logits.empty() && rp_off.logits.size() == rp_on.logits.size() &&
+                  rp_off.down_cnt == 0 && rp_on.down_cnt > 0 && rp_rel < 1e-5,
+                  "-np 4 unified KV QSA GPU parity (LLAMA_QSA_ROWS_PACKED=1 [%u ops] vs =0 [%u ops]): nmse=%.3g max_diff=%.3g",
+                  rp_on.down_cnt, rp_off.down_cnt, rp_rel, rp_max_diff);
+        } else {
+            (void) gpu_rows_packed;
+        }
+        std::remove(path.c_str());
     }
 #endif
 

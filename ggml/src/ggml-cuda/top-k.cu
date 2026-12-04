@@ -1300,18 +1300,26 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const bool explicit_select_fast = getenv("GGML_CUDA_TOPK_SELECT_FAST") != nullptr;
     const bool explicit_upstream    = getenv("GGML_CUDA_TOPK_UPSTREAM") != nullptr && atoi(getenv("GGML_CUDA_TOPK_UPSTREAM")) != 0;
     const int  split_mode           = ggml_cuda_top_k_split_mode();
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    const int  cc                   = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    const bool can_ampere_topk      = ampere_topk_enabled && GGML_CUDA_CC_IS_NVIDIA(cc);
+#else
+    const bool can_ampere_topk      = false;
+#endif
     // [HOSTGAP08] wide rows (> 32768), small k (<= 64): multi-CTA split path across SMs for 248K vocab logits
     if (select_mode != 2 && select_mode != 3 && split_mode > 0 && ggml_cuda_top_k_split_fits(ncols, nrows, k) &&
-            (ncols > 32768 || split_mode >= 2 || !ampere_topk_enabled) &&
+            (ncols > 32768 || split_mode >= 2 || !can_ampere_topk) &&
             (split_mode >= 2 || !ggml_cuda_top_k_tiled_fits(ncols, k))) {
         ggml_cuda_top_k_split(pool, src0_d, dst_d, (int) ncols, (int) nrows, (int) k, stream);
         return;
     }
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     // Zero-scratch deterministic Ampere radix select (bypassed only when comparison/diagnostic modes are active)
-    if (ampere_topk_enabled && !explicit_select_fast && !explicit_upstream && select_mode < 2 && split_mode != 2 &&
+    if (can_ampere_topk && !explicit_select_fast && !explicit_upstream && select_mode < 2 && split_mode != 2 &&
             ggml_cuda_top_k_ampere_launch(src0_d, dst_d, ncols, nrows, k, stream)) {
         return;
     }
+#endif
     if (select_mode > 0 && ncols > 1024 && k >= 64 && k <= ncols && nrows <= INT_MAX &&
             (select_mode == 3 || !ggml_cuda_top_k_tiled_fits(ncols, k))) {
         static const bool select_fast = [] {

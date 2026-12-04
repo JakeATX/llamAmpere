@@ -47,6 +47,7 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
             hparams = ModelBase.load_hparams(dir_model, self.is_mistral_format)
             kwargs["hparams"] = hparams
         text_arch = get_model_architecture(hparams, ModelType.TEXT)
+        self._text_arch = text_arch
         if text_arch in (
             "Qwen4TextModel",
             "Qwen4MoeTextModel",
@@ -60,6 +61,12 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
         self._ple_row_dim: int | None = None
         self._mtp_fc: dict[str, Tensor] = {}
         self._ple_scale: float | None = None
+
+    def index_tensors(self, remote_hf_model_id: str | None = None):
+        tensors = super().index_tensors(remote_hf_model_id=remote_hf_model_id)
+        if not self.no_mtp and self.hparams.get("mtp_num_hidden_layers", 0) == 0 and type(self).opt_num_mtp_layers == 0:
+            self.no_mtp = True
+        return tensors
 
     def dequant_model(self):
         # FP8 checkpoints: all n-gram shards share one scale, stored under the parent module name
@@ -136,7 +143,16 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
         self.gguf_writer.add_hyper_connection_low_rank(hp["hc_lowrank"])
 
         n_layer = hp["num_hidden_layers"]
-        output_gate_type = str(hp.get("output_gate_type") or hp.get("hidden_act", "silu")).lower()
+        # Legacy Flash-Next HF configs (Qwen4ExpFor*) omit output_gate_type and expect "sigmoid";
+        # HF #51678 Qwen4*/Qwen4Moe* evaluates `output_gate_type or hidden_act` ("silu" by default).
+        # Always emit the resolved KV so legacy Flash-Next & #33626 GGUFs missing it keep "sigmoid".
+        output_gate_type = hp.get("output_gate_type")
+        if not output_gate_type:
+            if getattr(self, "_text_arch", None) in ("Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM"):
+                output_gate_type = "sigmoid"
+            else:
+                output_gate_type = hp.get("hidden_act", "silu")
+        output_gate_type = str(output_gate_type).lower()
         if output_gate_type not in ("sigmoid", "silu"):
             raise ValueError(f"Unsupported output_gate_type {output_gate_type!r}")
         self.gguf_writer.add_ssm_output_gate_type(output_gate_type)

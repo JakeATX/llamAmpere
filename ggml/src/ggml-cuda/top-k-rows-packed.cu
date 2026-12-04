@@ -78,12 +78,14 @@ static __device__ __forceinline__ bool topk_rows_hash_insert(
         return true;
     }
     uint32_t slot = ((uint32_t) c * 2654435761u) & (uint32_t) (H - 1);
+    bool found = false;
     for (int step = 0; step < H; ++step) {
         if (s_overflow && *s_overflow) {
             return false;
         }
         uint32_t prev = keys[slot];
         if (prev == (uint32_t) c) {
+            found = true;
             break;
         }
         if (prev == 0xFFFFFFFFu) {
@@ -94,13 +96,21 @@ static __device__ __forceinline__ bool topk_rows_hash_insert(
                     atomicExch(s_overflow, 1);
                     return false;
                 }
+                found = true;
                 break;
             }
             if (prev == (uint32_t) c) {
+                found = true;
                 break;
             }
         }
         slot = (slot + 1u) & (uint32_t) (H - 1);
+    }
+    if (!found) {
+        if (s_overflow) {
+            atomicExch(s_overflow, 1);
+        }
+        return false;
     }
     if (byte_masks) {
         atomicOr(&mwords[slot >> 2], gbit << ((slot & 3u) * 8u));
@@ -338,18 +348,18 @@ static __global__ void __launch_bounds__(TOPK_ROWS_BLOCK_SIZE, 1) top_k_rows_pac
     uint32_t * g_mwords = g_keys + H_glob;
 
     for (int64_t grp = blockIdx.x; grp < p.n_groups; grp += gridDim.x) {
-        if (p.out_counts[grp] >= 0) {
-            continue;
+        if (p.out_counts[grp] < 0) {
+            topk_rows_populate_and_emit<TOPK_ROWS_BLOCK_SIZE, false, emit_bits>(
+                p, grp, H_glob, H_glob, g_keys, g_mwords, s_warp, &s_uniq, nullptr);
+            __syncthreads();
         }
-        topk_rows_populate_and_emit<TOPK_ROWS_BLOCK_SIZE, false, emit_bits>(
-            p, grp, H_glob, H_glob, g_keys, g_mwords, s_warp, &s_uniq, nullptr);
     }
 }
 
 template <int BLOCK, int PER, int BINS, bool emit_bits>
 static __global__ void __launch_bounds__(BLOCK, 1) qsa_topk_to_rows_fused_reg_kernel(
         const float * __restrict__ src,
-        int32_t     * __restrict__ tk_dst,
+        int32_t     *              tk_dst,
         const int                  ncols,
         const int                  k_top,
         const topk_rows_params     p) {
@@ -591,7 +601,7 @@ static __global__ void __launch_bounds__(BLOCK, 1) qsa_topk_to_rows_fused_reg_ke
 template <int BLOCK, int BINS, bool emit_bits>
 static __global__ void __launch_bounds__(BLOCK) qsa_topk_to_rows_fused_stream_kernel(
         const float * __restrict__ src,
-        int32_t     * __restrict__ tk_dst,
+        int32_t     *              tk_dst,
         const int                  ncols,
         const int                  k_top,
         const topk_rows_params     p) {

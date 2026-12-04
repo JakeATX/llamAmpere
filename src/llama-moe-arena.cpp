@@ -730,65 +730,13 @@ llama_moe_arena::~llama_moe_arena() {
 #endif
 }
 
-namespace {
-struct flashnext_default { const char * name; const char * value; };
-
-int apply_flashnext_default_table(const flashnext_default * table, size_t n) {
-    int applied = 0;
-    for (size_t i = 0; i < n; ++i) {
-        if (getenv(table[i].name) != nullptr) { continue; }
-#ifdef _WIN32
-        if (_putenv_s(table[i].name, table[i].value) == 0) { applied++; }
-#else
-        if (setenv(table[i].name, table[i].value, 0) == 0) { applied++; }
-#endif
-    }
-    return applied;
-}
-} // namespace
-
-void llama_qwen4exp_apply_runtime_defaults() {
-    if (const char * master = getenv("LLAMA_FLASHNEXT_DEFAULTS"); master && strcmp(master, "0") == 0) { return; }
-    static bool done = false;
-    if (done) { return; }
-    done = true;
-    static const flashnext_default table[] = {
-        // exact prompt and decode kernels
-        { "GGML_CUDA_CONCAT_TILE",                "1" },
-        { "GGML_CUDA_NORM_CAST",                  "1" },
-        { "GGML_CUDA_LID_EXACT",                  "1" },
-        { "GGML_CUDA_GET_ROWS_NARROW",            "1" },
-        { "GGML_CUDA_GDN_R16",                    "1" },
-        { "GGML_CUDA_TOPK_SELECT",                "1" },
-        { "GGML_CUDA_FA_SPARSE_G16",              "4" },
-        { "LLAMA_HC_BF16_ONCE",                   "1" },
-        { "LLAMA_QSA_POOL_RANGE",                 "1" },
-        { "LLAMA_QSA_SEL_DIRECT",                 "1" },
-        { "LLAMA_PREFETCH_THREADS",               "8" },
-        { "GGML_CUDA_KQ_TC",                      "q4_K,q5_K,q6_K" },
-        { "GGML_CUDA_KQ_TC_WARPS",                "4" },
-        { "GGML_CUDA_HC_UP_Q8",                   "1" },
-        { "GGML_CUDA_KQ_ROWS",                    "1" },
-        { "LLAMA_MALLOC_TRIM",                    "1" },
-        { "LLAMA_QSA_POOL_COMPACT",               "1" },
-        { "LLAMA_SJKVARN_EXACT_CKPT",              "1" },
-        { "LLAMA_MTP_PIN_BORROWED_HOST",          "1" },
-        { "LLAMA_MTP_COMPAT_REUSE",               "1" },
-        { "LLAMA_MTP_EH_BATCH",                   "1" },
-        { "LLAMA_MTP_DRAFT_COMPUTE_LEAN",         "1" },
-    };
-    const int applied = apply_flashnext_default_table(table, sizeof(table) / sizeof(table[0]));
-    LLAMA_LOG_INFO("%s: Qwen4Exp runtime defaults: %d switches turned on (NAME=0 turns one off; set LLAMA_FLASHNEXT_DEFAULTS=0 for none)\n",
-            __func__, applied);
-}
-
 void llama_moe_arena_apply_flashnext_defaults() {
     // one master switch; later loads (fit pass, helper) find everything already set
     if (const char * master = getenv("LLAMA_FLASHNEXT_DEFAULTS"); master && strcmp(master, "0") == 0) { return; }
-    llama_qwen4exp_apply_runtime_defaults();
     static bool done = false;
     if (done) { return; }
     done = true;
+    struct flashnext_default { const char * name; const char * value; };
     static const flashnext_default table[] = {
         // expert cache on the card, filled from measured usage, missed experts copied once per layer
         { "GGML_MOE_CACHE_DEVICE",                "1" },
@@ -809,14 +757,34 @@ void llama_moe_arena_apply_flashnext_defaults() {
         { "LLAMA_B1_LAYER_RESERVE",               "1" },
         { "LLAMA_B1_MOE_CACHE_SUSPEND",           "1" },
         { "LLAMA_B1_EARLY_CACHE_SUSPEND",         "1" },
-        // verify-step matrix kernels
+        // exact prompt and decode kernels
+        { "GGML_CUDA_CONCAT_TILE",                "1" },
+        { "GGML_CUDA_NORM_CAST",                  "1" },
         { "GGML_CUDA_MMQ_ID_CAP",                 "2" },
         { "GGML_CUDA_MMID_PAR",                   "1" },
+        { "GGML_CUDA_LID_EXACT",                  "1" },
+        { "GGML_CUDA_GET_ROWS_NARROW",            "1" },
+        { "GGML_CUDA_GDN_R16",                    "1" },
+        { "GGML_CUDA_TOPK_SELECT",                "1" },
+        { "GGML_CUDA_FA_SPARSE_G16",              "4" },
+        { "LLAMA_HC_BF16_ONCE",                   "1" },
+        { "LLAMA_QSA_POOL_RANGE",                 "1" },
+        { "LLAMA_QSA_SEL_DIRECT",                 "1" },
+        { "LLAMA_PREFETCH_THREADS",               "8" },
+        // verify-step matrix kernels (MOEGAP/AIFAST trio, 100K, split on in both arms: +6.3% words/s, every task
+        // faster at 3 and 4 words). KQ_TC: valid math (tensor-core sums), K-quants only, IQ3_S stays opt-in by name.
+        // FROWS: valid math (router rows kernel).
+        // KQ_ROWS is exact but has no in-model number (never ran at width 5), so it stays opt-in.
+        { "GGML_CUDA_KQ_TC",                      "q4_K,q5_K,q6_K" },
+        { "GGML_CUDA_KQ_TC_WARPS",                "4" },
         { "GGML_CUDA_FROWS",                      "1" },
         // router weights stored as BF16 (exact: loader checks every value; F32 sum order; =0 keeps F32)
         { "GGML_CUDA_FROWS_BF16_F32_ORDER",       "1" },
         { "LLAMA_QWEN_ROUTER_BF16",               "1" },
-        // CPU expert split
+        // CPU expert split (fork MOEGAP, gated 2026-10-23: 97.5 tok/s plain vs 97.4 recipe, no loops, probe < 75 us).
+        // Host threads compute the experts that are not on the card instead of copying their weights over PCIe. The
+        // text differs run to run with the split on (CPU and card kernels round differently): valid math, not exact.
+        // Set here, not in the kernel code, so only Flash-Next models get it; --no-moe-cpu-split or =0 turns it off.
         { "GGML_MOE_CPU_SPLIT",                   "1" },
         { "GGML_MOE_CPU_SPLIT_Q2_FAST",           "1" },
         { "GGML_MOE_CPU_SPLIT_ROWS",              "1" },
@@ -827,12 +795,15 @@ void llama_moe_arena_apply_flashnext_defaults() {
         { "GGML_MOE_CPU_SPLIT_Q8_REUSE",           "1" },
         { "GGML_MOE_CPU_SPLIT_DOWN_REUSE",         "1" },
         { "GGML_CUDA_GRAPH_NODE_PRIORITY",        "1" },   // scheduling only: hit-first copies overlap the matrix-vector product
-        // expert kernels that every speed measurement ran with
+        // expert kernels that every speed measurement ran with (each also takes =check, which runs the old path next
+        // to the new one and stops on any bit difference; =0 turns one off). AI23_*: AI+ banked experts only.
         { "GGML_MOE_HIT_FUSED",                   "1" },
         { "GGML_MOE_MISS_LIST",                   "1" },      // as measured; "auto" keeps it off on AI+ bank layers
         { "GGML_MOE_DOWN_SW",                     "1" },
         { "GGML_MOE_Q8_SHARE",                    "1" },
         { "GGML_MOE_PLAN_COUNT",                  "1" },
+        { "GGML_CUDA_HC_UP_Q8",                   "1" },
+        { "GGML_CUDA_KQ_ROWS",                    "1" },
         { "GGML_CUDA_AI23_ID_REF",                "0" },
         { "GGML_CUDA_AI23_DIRECT",                "6" },
         { "GGML_CUDA_AI23_VERIFY_COMPACT",        "0" },
@@ -840,8 +811,25 @@ void llama_moe_arena_apply_flashnext_defaults() {
         { "LLAMA_B1_LEND_SCRATCH",                "1" },
         { "LLAMA_B1_REPLAN",                      "1" },
         { "LLAMA_B1_MALLOC_TRIM",                 "1" },
+        { "LLAMA_MALLOC_TRIM",                    "1" },
+        { "LLAMA_QSA_POOL_COMPACT",               "1" },
+        // fork: short prompts need a checkpoint before the restore-grid boundary for prefix reuse.
+        { "LLAMA_SJKVARN_EXACT_CKPT",              "1" },
+        // helper (MTP) memory and launch savings
+        { "LLAMA_MTP_PIN_BORROWED_HOST",          "1" },
+        { "LLAMA_MTP_COMPAT_REUSE",               "1" },
+        { "LLAMA_MTP_EH_BATCH",                   "1" },
+        { "LLAMA_MTP_DRAFT_COMPUTE_LEAN",         "1" },
     };
-    const int applied = apply_flashnext_default_table(table, sizeof(table) / sizeof(table[0]));
-    LLAMA_LOG_INFO("%s: Flash-Next MoE arena defaults: %d switches turned on (NAME=0 turns one off; set LLAMA_FLASHNEXT_DEFAULTS=0 for none)\n",
+    int applied = 0;
+    for (const auto & entry : table) {
+        if (getenv(entry.name) != nullptr) { continue; }
+#ifdef _WIN32
+        if (_putenv_s(entry.name, entry.value) == 0) { applied++; }
+#else
+        if (setenv(entry.name, entry.value, 0) == 0) { applied++; }
+#endif
+    }
+    LLAMA_LOG_INFO("%s: Flash-Next defaults: %d switches turned on (NAME=0 turns one off; set LLAMA_FLASHNEXT_DEFAULTS=0 for none)\n",
             __func__, applied);
 }
