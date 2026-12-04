@@ -36,7 +36,7 @@ int ggml_cuda_q4p_gdng_mode() {
     static const int mode = [] {
         const char * e = getenv("GGML_CUDA_Q4P_GDNG");
         if (e == nullptr || e[0] == '\0') {
-            return 0;
+            return 1; // q4/perf-int: default ON (gate g1n4gd PASS: identity 8/8, 0-ULP vs the k_q8a16 base); GGML_CUDA_Q4P_GDNG=0 turns it off
         }
         if (strcmp(e, "check") == 0) {
             return 2;
