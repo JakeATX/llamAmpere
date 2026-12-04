@@ -13,7 +13,7 @@
 // S = 8, 4, 2 or 1); each segment is one F32 accumulator over its k in order, and the S partial sums are
 // added in segment order. Nothing depends on N or on a row's position in the batch, so a token row gets the same bits at any
 // batch size. Default OFF (MERGESWEEP7 12-04: vs the f32-activation reference, P76 KLD 0.002607 on vs 0.002258 off, +0.000349,
-// over the 0.0001 not-worse bar; L0 and AI2M10 better). GGML_CUDA_BF16_DET=1 / 3 / on = the gated scope (tensor-core version
+// over the 0.0001 not-worse bar; L0 and AI2M10 better). GGML_CUDA_BF16_DET=1 / 2 / 3 / on / true / yes = the gated scope (tensor-core version
 // below, Ampere+, GDN alpha / beta weights only); =9 / =8 = ungated expert scopes (every small-M BF16 / Q8_0 weight, tensor-core
 // or this F32 CUDA-core kernel; never gated). See bf16_det_mode.
 // GGML_CUDA_BF16_DET_MIN_N (default 9) is the smallest token count it takes; decode keeps its own routes. Planar Q8_0 (Q8P)
@@ -126,7 +126,7 @@ static __global__ void k_bf16_det_reduce(const float * __restrict__ P, float * _
     Y[(int64_t) t*sy + m] = v;
 }
 
-// ---- tensor-core version (GGML_CUDA_BF16_DET=1 on Ampere+) ------------------------------------------------------------
+// ---- tensor-core version (GGML_CUDA_BF16_DET=1/3/on: gated alpha/beta scope; =9: ungated every weight; Ampere+) ----
 // Activations are rounded to BF16 (round to nearest even) as on the default cuBLAS route; BF16 weights are used as stored,
 // Q8_0 weights enter the MMA as their int8 values (exact in BF16) and each 32-wide block sum is scaled by its f32 d.
 // Every output (t, m) is one mma accumulator over its K segment in fixed k order; the MMA result of a (row, column) pair
