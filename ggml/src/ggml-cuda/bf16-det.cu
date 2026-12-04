@@ -13,9 +13,9 @@
 // S = 8, 4, 2 or 1); each segment is one F32 accumulator over its k in order, and the S partial sums are
 // added in segment order. Nothing depends on N or on a row's position in the batch, so a token row gets the same bits at any
 // batch size. Default OFF (MERGESWEEP7 12-04: vs the f32-activation reference, P76 KLD 0.002607 on vs 0.002258 off, +0.000349,
-// over the 0.0001 not-worse bar; L0 and AI2M10 better). GGML_CUDA_BF16_DET=3 = the gated scope (tensor-core version below,
-// Ampere+, GDN alpha / beta weights only), =1 every small-M BF16 / Q8_0 weight, =2 this F32 CUDA-core kernel for every
-// small-M weight (see bf16_det_mode).
+// over the 0.0001 not-worse bar; L0 and AI2M10 better). GGML_CUDA_BF16_DET=1 / 3 / on = the gated scope (tensor-core version
+// below, Ampere+, GDN alpha / beta weights only); =9 / =8 = ungated expert scopes (every small-M BF16 / Q8_0 weight, tensor-core
+// or this F32 CUDA-core kernel; never gated). See bf16_det_mode.
 // GGML_CUDA_BF16_DET_MIN_N (default 9) is the smallest token count it takes; decode keeps its own routes. Planar Q8_0 (Q8P)
 // weights are unpacked first at 9+ tokens and then come here too; at decode sizes they stay on the planar matvec. The
 // opt-in WSTABLE grouped Q8_0 route keeps its path.
@@ -305,21 +305,32 @@ static int bf16_det_env(const char * name, int def) {
     return atoi(e);
 }
 
-// GGML_CUDA_BF16_DET unset or 0 (default): off. 3 = tensor-core kernel for the GDN alpha / beta weights only, Ampere+ only,
-// the scope that was gated (UBKLD2 12-03: ub 512/2048/4096 bit-identical, prefill within 0.3%; default off since MERGESWEEP7,
-// see the header). 1 = tensor-core kernel for every small-M BF16 / Q8_0 weight (F32 kernel before Ampere), 2 = F32 CUDA-core
-// kernel for every small-M BF16 / Q8_0 weight. 0 / off / false / no = off; on / true / yes = 3; other non-numeric values
-// read as 0; other numbers act like 1.
+// GGML_CUDA_BF16_DET values (COORD 12-04: no plain value may reach an ungated scope):
+//   unset / 0 / off / false / no = off (default since MERGESWEEP7, see the header)
+//   1 / 2 / 3 / on / true / yes  = the gated scope: tensor-core kernel for the GDN alpha / beta weights only, Ampere+ only
+//                                  (UBKLD2 12-03: ub 512/2048/4096 bit-identical, prefill within 0.3%)
+//   9 = EXPERT, UNGATED: tensor-core kernel for every small-M BF16 / Q8_0 weight (F32 kernel before Ampere); never gated
+//   8 = EXPERT, UNGATED: F32 CUDA-core kernel for every small-M BF16 / Q8_0 weight; never gated
+//   anything else = off, with a warning.
+// Internal modes: 0 off, 3 gated, 9 / 8 ungated as above.
 static int bf16_det_mode() {
     static const int v = [] {
-        // on / true / yes = 3 (the gated scope), matching GGML_CUDA_AIT_PF_DO's words (COORD 12-04)
         const char * e = getenv("GGML_CUDA_BF16_DET");
         std::string w = e ? e : "";
         for (char & c : w) { c = (char) std::tolower((unsigned char) c); }
-        if (w == "on" || w == "true" || w == "yes") {
+        if (w.empty() || w == "0" || w == "off" || w == "false" || w == "no") {
+            return 0;
+        }
+        if (w == "1" || w == "2" || w == "3" || w == "on" || w == "true" || w == "yes") {
             return 3;
         }
-        return bf16_det_env("GGML_CUDA_BF16_DET", 0);
+        if (w == "9" || w == "8") {
+            GGML_LOG_WARN("[BF16-DET] GGML_CUDA_BF16_DET=%s: UNGATED expert scope (every small-M BF16 / Q8_0 weight%s)\n",
+                    e, w == "8" ? ", F32 CUDA-core kernel" : "");
+            return w == "9" ? 9 : 8;
+        }
+        GGML_LOG_WARN("[BF16-DET] ignoring invalid GGML_CUDA_BF16_DET='%s' (expected 0/off or 1/3/on; 9/8 = ungated expert scopes): off\n", e);
+        return 0;
     }();
     return v;
 }
@@ -374,7 +385,7 @@ bool ggml_cuda_bf16_det_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tens
     // the choice depends only on the mode, the device and the weight shape (never on N or on activation addresses), so one
     // product always takes the same kernel at every batch size; BF16 weight rows are read as bf16 pairs (K even, tensor data
     // is at least 32-byte aligned)
-    const bool tc = bf16_det_mode() != 2 && ampere_mma_available(cc) && K % BF16TC_TK == 0;
+    const bool tc = bf16_det_mode() != 8 && ampere_mma_available(cc) && K % BF16TC_TK == 0;
     if (tc) {
         // fixed K segments: the count depends on K only (8, 4, 2 or 1 stages of BF16TC_TK each)
         const int S    = K % (8*BF16TC_TK) == 0 ? 8 : (K % (4*BF16TC_TK) == 0 ? 4 : (K % (2*BF16TC_TK) == 0 ? 2 : 1));
