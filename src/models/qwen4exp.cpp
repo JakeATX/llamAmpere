@@ -1391,9 +1391,9 @@ public:
             for (uint32_t i = 0; i < n_new; ++i) {
                 const bool ready = source->new_ready[i] < row0 + width;
                 for (uint32_t k = 0; k < kpool; ++k) {
-                    dst_idx[(size_t) i*kpool + k] = ready ? src_idx[(size_t) i*kpool + k] : (int32_t) dummy;
+                    dst_idx[(size_t) i*kpool + k] = ready ? src_idx[(size_t) i*kpool + k] : (pad_neg1 ? 0 : (int32_t) dummy);
                 }
-                dst_rep[i] = ready ? src_rep[i] : source->new_dummy[i];
+                dst_rep[i] = ready ? src_rep[i] : (pad_neg1 ? -1 : source->new_dummy[i]);
                 for (uint32_t d = 0; d < 4; ++d) {
                     dst_pos[(size_t) d*n_new + i] = ready ? src_pos[(size_t) d*n_new + i] : 0;
                 }
@@ -1407,7 +1407,7 @@ public:
             GGML_ASSERT(!pool_cells && !pool_idxs && !pool_mask && !tail_idxs && storage_cells == 0);
             if (new_pool_idxs && new_pool_idxs->buffer && new_pool_rep && new_pool_rep->buffer) {
                 mctx->set_input_kpool_store(new_pool_idxs, new_pool_rep, ubatch,
-                        (new_pool_pos && new_pool_pos->buffer) ? new_pool_pos : nullptr);
+                        (new_pool_pos && new_pool_pos->buffer) ? new_pool_pos : nullptr, pad_neg1);
             }
             return;
         }
@@ -1417,7 +1417,7 @@ public:
             return;
         }
         mctx->set_input_kpool(pool_cells, pool_idxs, pool_mask, tail_idxs, nullptr, new_pool_idxs, new_pool_rep,
-                              ubatch, (new_pool_pos && new_pool_pos->buffer) ? new_pool_pos : nullptr);
+                              ubatch, (new_pool_pos && new_pool_pos->buffer) ? new_pool_pos : nullptr, pad_neg1);
         if (storage_cells > 0) {
             // A future chain row has no raw key yet. Pool it only after its last member is written.
             const auto * cells = (const int32_t *) pool_cells->data;
@@ -1436,6 +1436,10 @@ public:
             new_dummy.resize(n_new);
             int64_t dummy = 0;
             for (uint32_t i = 0; i < n_new; ++i) {
+                if (pad_neg1 && reps[i] < 0) {
+                    new_dummy[i] = -1;
+                    continue;
+                }
                 GGML_ASSERT(reps[i] >= 0 && reps[i] < storage_cells);
                 const int32_t ip = rep_pool[reps[i]];
                 for (uint32_t row = 0; ip >= 0 && row < ubatch->n_tokens; ++row) {
@@ -1452,6 +1456,10 @@ public:
                         new_ready[i] = row;
                         break;
                     }
+                }
+                if (pad_neg1) {
+                    new_dummy[i] = -1;
+                    continue;
                 }
                 // Dummy destinations are distinct and never hold a real pooled key.
                 while (dummy < storage_cells && rep_pool[dummy] != -1) {
@@ -1508,6 +1516,8 @@ public:
     uint32_t n_sel = 0;
     uint32_t n_kv  = 0;
     bool store_only = false; // fork: genuine KV-only graph; chain roots still need the full pool metadata
+    bool pad_neg1 = false;
+    bool use_pool_update = false;
     llm_graph_input_kpool * source = nullptr;
     uint32_t row0 = 0;
     uint32_t width = 0;
@@ -2025,6 +2035,29 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
 
     auto inp = std::make_unique<llm_graph_input_kpool>(mctx_hyb, kpool);
 
+    bool qsa_cuda = false;
+    bool can_pool_update = hparams.indexer_head_size > 0 && hparams.indexer_head_size <= 4096 &&
+                           (hparams.indexer_head_size % 2) == 0 &&
+                           (!mctx_hyb->has_pool_q8() || (hparams.indexer_head_size % ggml_blck_size(GGML_TYPE_Q8_0)) == 0);
+    for (int il = 0; il < (int) hparams.n_layer_all; ++il) {
+        if ((!hparams.is_recr(il) || il >= (int) hparams.n_layer()) && hparams.dsv4_compress_ratios[il] > 0) {
+            if (model.get_rope_params(cparams, il).type == GGML_ROPE_TYPE_VISION) {
+                can_pool_update = false;
+            }
+            auto * dev = model.dev_layer(il);
+            if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                if (std::strncmp(ggml_backend_dev_name(dev), "CUDA", 4) == 0) {
+                    qsa_cuda = true;
+                } else if (mctx_hyb->has_host_raw() && cparams.offload_kqv) {
+                    can_pool_update = false;
+                }
+            }
+        }
+    }
+    const char * e_pool_update = std::getenv("LLAMA_QSA_POOL_UPDATE");
+    inp->use_pool_update = can_pool_update && (e_pool_update == nullptr || std::atoi(e_pool_update) != 0);
+    inp->pad_neg1        = inp->use_pool_update;
+
     // fork: chain roots also pass store_only, but their row-readiness inputs still need every pool.
     // Without the incremental layout, keep both allocation and fill on the original full path.
     inp->store_only = store_only && !cparams.mtp_chain && mctx_hyb->use_kpool_store_only();
@@ -2032,10 +2065,11 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     if (!inp->store_only) {
         inp->pool_cells = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
         inp->pool_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, n_pool);
-        // LLAMA_QSA_POOL_RANGE=1 (opt-in): each token's visible blocks are one run [lo, hi) of the block order, so the mask
+        // LLAMA_QSA_POOL_RANGE=1 (default ON on CUDA): each token's visible blocks are one run [lo, hi) of the block order, so the mask
         // can be two numbers per token instead of a row of n_pool 0/-inf values (the CPU fill and the copy of that row cost
         // seconds per 100K prompt). The indexer adds the same 0 or -inf, so the scores are the same bit for bit.
-        static const bool pool_range = [] { const char * e = getenv("LLAMA_QSA_POOL_RANGE"); return e && atoi(e) != 0; }();
+        const char * e_pool_range = std::getenv("LLAMA_QSA_POOL_RANGE");
+        const bool pool_range = e_pool_range != nullptr ? std::atoi(e_pool_range) != 0 : (qsa_cuda && cparams.offload_kqv);
         inp->pool_mask  = pool_range ? ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 2, n_tokens) :
                                        ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
         inp->tail_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool - 1, n_tokens);
@@ -2099,6 +2133,8 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     inp->n_kv = source->n_kv;
     inp->n_sel = source->n_sel;
     inp->n_new = source->n_new;
+    inp->pad_neg1 = source->pad_neg1;
+    inp->use_pool_update = source->use_pool_update;
     inp->pool_cells = source->pool_cells;
     inp->pool_idxs = source->pool_idxs;
     inp->k_idxs = ggml_view_1d(ctx0, source->k_idxs, width, row0*source->k_idxs->nb[0]);
@@ -2147,9 +2183,8 @@ void llama_model_qwen4exp::graph::build_qsa_store(
     // the raw keys and the persistent pooled slots, see llama_memory_hybrid_idx::mem_idx_stale
     auto kpool_cache = mctx_hyb->get_kpool_access(ctx0, il, idx_dim);
 
-    // pool only the blocks this ubatch completes or regroups
-    ggml_tensor * rows = kpool_cache.gather_key_gate(ggml_reshape_1d(ctx0, inp_kpool->new_pool_idxs, kpool*n_new));
     ggml_backend_t pool_backend = nullptr;
+    ggml_backend_t raw_backend  = nullptr;
     if (mctx_hyb->has_host_raw()) {
         const auto pool_buft = kpool_cache.get_pool_buffer_type();
         for (int b = 0; b < ggml_backend_sched_get_n_backends(sched); ++b) {
@@ -2165,9 +2200,51 @@ void llama_model_qwen4exp::graph::build_qsa_store(
         GGML_ASSERT(pool_backend);
         // Device-mapped history: the pool's device writes fresh keys and gathers new pool members in place.
         // Plain host history: only fresh keys cross to the host and only gathered members visit the device.
-        auto * raw_backend = ggml_backend_supports_buft(pool_backend, kpool_cache.get_raw_buffer_type()) ?
+        raw_backend = ggml_backend_supports_buft(pool_backend, kpool_cache.get_raw_buffer_type()) ?
                 pool_backend : backend_cpu;
         ggml_backend_sched_set_tensor_backend(sched, raw_write, raw_backend);
+    }
+
+    const auto rp = model.get_rope_params(cparams, il);
+    if (inp_kpool->use_pool_update && (!pool_backend || pool_backend == raw_backend) &&
+            rp.type != GGML_ROPE_TYPE_VISION) {
+        int32_t rope_sections[GGML_MROPE_SECTIONS] = {};
+        if (rp.type & GGML_ROPE_TYPE_MROPE) {
+            std::copy(hparams.rope_sections.begin(), hparams.rope_sections.end(), rope_sections);
+        }
+        ggml_tensor * pooled_out = ggml_qsa_pool_update(
+                ctx0,
+                kpool_cache.get_pooled(),
+                kpool_cache.get_key_gate(),
+                model.layers[il].index_k_norm,
+                inp_kpool->new_pool_idxs,
+                inp_kpool->new_pool_rep,
+                inp_kpool->new_pool_pos,
+                rp.factors,
+                hparams.f_norm_rms_eps,
+                rp.n_rot,
+                rp.type,
+                rp.n_ctx_orig,
+                rp.freq_base,
+                rp.freq_scale,
+                rp.ext_factor,
+                rp.attn_factor,
+                rp.beta_fast,
+                rp.beta_slow,
+                rope_sections,
+                /*n_offs =*/ 0,
+                /*truncate =*/ true);
+        if (pool_backend) {
+            ggml_backend_sched_set_tensor_backend(sched, pooled_out, pool_backend);
+        }
+        cb(pooled_out, "indexer_pool_k_new", il);
+        ggml_build_forward_expand(gf, pooled_out);
+        return;
+    }
+
+    // pool only the blocks this ubatch completes or regroups
+    ggml_tensor * rows = kpool_cache.gather_key_gate(ggml_reshape_1d(ctx0, inp_kpool->new_pool_idxs, kpool*n_new));
+    if (raw_backend) {
         ggml_backend_sched_set_tensor_backend(sched, rows, raw_backend);
     }
     rows = ggml_reshape_3d(ctx0, rows, idx_dim, kpool, n_new);
@@ -2189,7 +2266,8 @@ void llama_model_qwen4exp::graph::build_qsa_store(
 
     pooled_new = ggml_reshape_3d(ctx0, pooled_new, idx_dim, 1, n_new);
     pooled_new = build_rope(pooled_new, inp_kpool->new_pool_pos, il);
-    pooled_new = ggml_reshape_2d(ctx0, pooled_new, idx_dim, n_new);
+    // Keep as a VIEW so fallback ROPE + VIEW + SET_ROWS fuses cleanly.
+    pooled_new = ggml_view_2d(ctx0, pooled_new, idx_dim, n_new, pooled_new->nb[2], 0);
     cb(pooled_new, "indexer_pool_k_new", il);
 
     // Preserve fresh pooled keys for the next query, including after a cache reload.

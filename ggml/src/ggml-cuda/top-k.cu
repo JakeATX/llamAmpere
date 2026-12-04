@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include "top-k.cuh"
+#include "top-k-ampere.cuh"
 
 // Adjusted implementation thresholds from #28547, can be overridden at build time
 #ifndef GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC
@@ -1292,10 +1293,23 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         const char * value = getenv("GGML_CUDA_TOPK_SELECT");
         return value != nullptr ? atoi(value) : 0;
     }();
-    // [HOSTGAP08] wide rows, small k: the split path (see ggml_cuda_top_k_split) before the radix select / full sort
-    if (select_mode != 2 && select_mode != 3 && ggml_cuda_top_k_split_mode() > 0 && ggml_cuda_top_k_split_fits(ncols, nrows, k) &&
-            (ggml_cuda_top_k_split_mode() >= 2 || !ggml_cuda_top_k_tiled_fits(ncols, k))) {
+    static const bool ampere_topk_enabled = [] {
+        const char * value = getenv("GGML_CUDA_TOPK_AMPERE");
+        return value == nullptr || atoi(value) != 0;
+    }();
+    const bool explicit_select_fast = getenv("GGML_CUDA_TOPK_SELECT_FAST") != nullptr;
+    const bool explicit_upstream    = getenv("GGML_CUDA_TOPK_UPSTREAM") != nullptr && atoi(getenv("GGML_CUDA_TOPK_UPSTREAM")) != 0;
+    const int  split_mode           = ggml_cuda_top_k_split_mode();
+    // [HOSTGAP08] wide rows (> 32768), small k (<= 64): multi-CTA split path across SMs for 248K vocab logits
+    if (select_mode != 2 && select_mode != 3 && split_mode > 0 && ggml_cuda_top_k_split_fits(ncols, nrows, k) &&
+            (ncols > 32768 || split_mode >= 2 || !ampere_topk_enabled) &&
+            (split_mode >= 2 || !ggml_cuda_top_k_tiled_fits(ncols, k))) {
         ggml_cuda_top_k_split(pool, src0_d, dst_d, (int) ncols, (int) nrows, (int) k, stream);
+        return;
+    }
+    // Zero-scratch deterministic Ampere radix select (bypassed only when comparison/diagnostic modes are active)
+    if (ampere_topk_enabled && !explicit_select_fast && !explicit_upstream && select_mode < 2 && split_mode != 2 &&
+            ggml_cuda_top_k_ampere_launch(src0_d, dst_d, ncols, nrows, k, stream)) {
         return;
     }
     if (select_mode > 0 && ncols > 1024 && k >= 64 && k <= ncols && nrows <= INT_MAX &&

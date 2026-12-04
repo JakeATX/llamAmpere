@@ -15234,3 +15234,116 @@ void ggml_compute_forward_lsa_r2_mass(
         }
     }
 }
+
+void ggml_compute_forward_qsa_pool_update(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * raw          = dst->src[0];
+    const ggml_tensor * norm_w       = dst->src[1];
+    const ggml_tensor * src_idxs     = dst->src[2];
+    const ggml_tensor * dst_rows     = dst->src[3];
+    const ggml_tensor * pos_t        = dst->src[4];
+    ggml_tensor *       pooled       = dst->src[5];
+    const ggml_tensor * freq_factors = dst->src[6];
+
+    const int32_t * p = dst->op_params;
+    float eps_norm, freq_base, freq_scale, ext_factor, attn_factor, beta_fast, beta_slow;
+    int32_t sections[4];
+    memcpy(&eps_norm,    p +  0, sizeof(float));
+    const int n_dims     = p[1];
+    const int mode       = p[2];
+    const bool truncate  = p[3] == 0;
+    const int n_ctx_orig = p[4];
+    memcpy(&freq_base,   p +  5, sizeof(float));
+    memcpy(&freq_scale,  p +  6, sizeof(float));
+    memcpy(&ext_factor,  p +  7, sizeof(float));
+    memcpy(&attn_factor, p +  8, sizeof(float));
+    memcpy(&beta_fast,   p +  9, sizeof(float));
+    memcpy(&beta_slow,   p + 10, sizeof(float));
+    memcpy(sections,     p + 11, sizeof(sections));
+    const int n_offs     = p[15];
+
+    const int64_t idx_dim = raw->ne[0];
+    const int64_t kpool   = src_idxs->ne[0];
+    const int64_t n_new_g = dst_rows->ne[0];
+    if (n_new_g <= 0) {
+        return;
+    }
+
+    ggml_to_float_t   const raw_to_f32    = ggml_get_type_traits(raw->type)->to_float;
+    ggml_from_float_t const pool_from_f32 = ggml_get_type_traits_cpu(pooled->type)->from_float;
+    GGML_ASSERT(raw_to_f32 != nullptr && pool_from_f32 != nullptr);
+
+    const float * nw_d     = norm_w ? (const float *) norm_w->data : nullptr;
+    const float * ff_d     = freq_factors ? (const float *) freq_factors->data : nullptr;
+    const int64_t * drow_d = (const int64_t *) dst_rows->data;
+    const int32_t * pos_d  = (const int32_t *) pos_t->data;
+
+    const bool mrope_used = (mode & GGML_ROPE_TYPE_MROPE) != 0;
+    const bool is_imrope  = mode == GGML_ROPE_TYPE_IMROPE;
+    const float theta_scale = n_dims > 0 ? powf(freq_base, -2.0f / (float) n_dims) : 1.0f;
+    float corr_dims[2] = {};
+    if (n_dims > 0) {
+        ggml_rope_yarn_corr_dims(n_dims, n_ctx_orig, freq_base, beta_fast, beta_slow, truncate, corr_dims);
+    }
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    float * work  = (float *) params->wdata + ith * (3 * idx_dim + CACHE_LINE_SIZE_F32);
+    float * x     = work;
+    float * cache = work + idx_dim;
+    float * raw_f = work + 2 * idx_dim;
+    const float inv_k = 1.0f / (float) kpool;
+
+    for (int64_t ip = ith; ip < n_new_g; ip += nth) {
+        const int64_t dst_row = drow_d[ip];
+        if (dst_row < 0 || dst_row >= pooled->ne[1]) {
+            continue;
+        }
+
+        memset(x, 0, (size_t) idx_dim * sizeof(float));
+        const int32_t * members = (const int32_t *) ((const char *) src_idxs->data + (size_t) ip * src_idxs->nb[1]);
+        for (int64_t m = 0; m < kpool; ++m) {
+            const int64_t r = (int64_t) members[m];
+            if (r >= 0 && r < raw->ne[1]) {
+                raw_to_f32((const char *) raw->data + (size_t) r * raw->nb[1], raw_f, idx_dim);
+                for (int64_t d = 0; d < idx_dim; ++d) {
+                    x[d] += raw_f[d];
+                }
+            }
+        }
+
+        ggml_float sum_sq = 0.0;
+        for (int64_t d = 0; d < idx_dim; ++d) {
+            x[d] *= inv_k;
+            sum_sq += (ggml_float) (x[d] * x[d]);
+        }
+
+        const float scale = 1.0f / sqrtf((float) (sum_sq / (ggml_float) idx_dim) + eps_norm);
+        for (int64_t d = 0; d < idx_dim; ++d) {
+            x[d] = (x[d] * scale) * (nw_d ? nw_d[d] : 1.0f);
+        }
+
+        if (n_dims > 0) {
+            if (!mrope_used) {
+                ggml_rope_cache_init((float) pos_d[ip], freq_scale, ff_d, corr_dims, n_dims, ext_factor, attn_factor, cache, 1.0f, theta_scale);
+            } else {
+                const float p_t = (float) pos_d[ip];
+                const float p_h = (float) pos_d[ip + n_new_g];
+                const float p_w = (float) pos_d[ip + n_new_g * 2];
+                const float p_e = (float) pos_d[ip + n_new_g * 3];
+                ggml_mrope_cache_init(
+                    p_t, p_h, p_w, p_e, sections, is_imrope, false,
+                    freq_scale, ff_d, corr_dims, n_dims, ext_factor, attn_factor, cache, 1.0f, theta_scale);
+            }
+            if (mode == GGML_ROPE_TYPE_NORMAL) {
+                rotate_pairs<float>(n_dims, 1, cache, x + n_offs, x + n_offs, 1);
+            } else {
+                rotate_pairs<float>(n_dims, n_dims / 2, cache, x + n_offs, x + n_offs, 2);
+            }
+        }
+
+        pool_from_f32(x, (char *) pooled->data + (size_t) dst_row * pooled->nb[1], idx_dim);
+    }
+}

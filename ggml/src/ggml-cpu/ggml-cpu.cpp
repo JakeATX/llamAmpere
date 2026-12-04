@@ -478,6 +478,10 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
                 op->type != GGML_TYPE_IQ2_S   &&
                 op->type != GGML_TYPE_IQ1_S   &&
                 op->type != GGML_TYPE_IQ1_M; // missing type_traits.from_float
+        case GGML_OP_QSA_POOL_UPDATE:
+            return op->src[0] != nullptr && op->src[5] != nullptr &&
+                   (op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_Q8_0) &&
+                   (op->src[5]->type == GGML_TYPE_F16 || op->src[5]->type == GGML_TYPE_Q8_0);
         case GGML_OP_MUL_MAT:
             if (ggml_is_aif25_v3(src0->type)) {
                 const int span = ggml_aif25_v3_span(src0->type);

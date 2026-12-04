@@ -905,7 +905,7 @@ static void run_qwen4exp_indexer_layout(bool cuda) {
         llama_context_ptr ctx(llama_init_from_model(source ? source : model.get(), cp));
         require(ctx != nullptr, "create indexer layout target");
         auto * mem = dynamic_cast<llama_memory_hybrid_idx *>(llama_get_memory(ctx.get()));
-        require(mem && mem->has_host_raw() == (host_requested && compact && parallel == 1),
+        require(mem && mem->has_host_raw() == (host_requested && compact),
                 "host history follows compact target eligibility");
         if (mem->has_host_raw()) {
             require(ggml_backend_buffer_is_host(mem->get_mem_idx()->get_k_storage(1)->buffer),
@@ -926,14 +926,12 @@ static void run_qwen4exp_indexer_layout(bool cuda) {
             return ggml_nbytes(mem->get_mem_idx()->get_k_storage(1)) + (pooled ? ggml_nbytes(pooled) : 0);
         };
         const size_t full_bytes = indexer_bytes(full.get()), compact_bytes = indexer_bytes(compact.get());
-        if (parallel == 1) {
-            require(compact_bytes < full_bytes, "compact mode actually reduces the indexer allocation");
+        require(compact_bytes < full_bytes, "compact mode reduces the indexer allocation across single and parallel streams");
+        {
             llama_model_ptr probe_model(make_model(true, geometry, LLM_ARCH_QWEN4EXP, device));
             auto probe = make_context(true, parallel, probe_model.get());
             require(llama_get_memory(probe.get())->memory_breakdown() == llama_get_memory(compact.get())->memory_breakdown(),
                     "no-allocation fit probe accounts for all compact pool buffers");
-        } else {
-            require(compact_bytes == full_bytes, "multiple streams use the full-layout fallback");
         }
         size_t checked = 0;
         auto decode = [&](llama_context * ctx, llama_seq_id seq, llama_pos from, int count, int salt) {
@@ -1067,8 +1065,23 @@ static void run_qwen4exp_indexer_layout(bool cuda) {
                 require(llama_memory_update(ctx), "empty memory update succeeds");
                 require(save(ctx, 1) == copied, "empty memory update preserves borrowed KV bytes");
             }
-            require(save(compact.get(), 1) == save(full.get(), 1), "explicit and legacy copies preserve the same receiver KV bytes");
             const auto borrowed_before = save(compact.get(), 1);
+            // Compact layout stores 128-dim raw indexer rows vs 256-dim [raw|pooled] in full layout, so
+            // verify explicit vs legacy copy byte-equality on a matching full context, plus compact copy round-trip.
+            {
+                auto explicit_full = make_context(false, parallel);
+                const auto full_donor = save(full.get(), 0);
+                require(llama_state_seq_set_data_ext(explicit_full.get(), full_donor.data(), full_donor.size(), 0,
+                            LLAMA_STATE_SEQ_FLAGS_KEEP_LAYOUT) == full_donor.size(), "seed explicit full donor");
+                llama_memory_seq_cp(llama_get_memory(explicit_full.get()), 0, 1, -1, -1);
+                require(llama_memory_update(explicit_full.get()), "finish explicit full copy");
+                require(save(explicit_full.get(), 1) == save(full.get(), 1), "explicit and legacy copies preserve the same receiver KV bytes");
+
+                auto restored_compact_copy = make_context(true, parallel);
+                require(llama_state_seq_set_data_ext(restored_compact_copy.get(), borrowed_before.data(), borrowed_before.size(), 1,
+                            LLAMA_STATE_SEQ_FLAGS_KEEP_LAYOUT) == borrowed_before.size(), "restore compact borrowed receiver");
+                require(save(restored_compact_copy.get(), 1) == borrowed_before, "compact borrowed receiver round-trip is byte exact");
+            }
             require(llama_state_seq_set_data_ext(compact.get(), replacement.data(), replacement.size(), 0,
                         LLAMA_STATE_SEQ_FLAGS_KEEP_LAYOUT) == replacement.size(), "replace donor before borrowed decode");
             require(llama_memory_seq_pos_max(llama_get_memory(compact.get()), 0) !=
@@ -1079,7 +1092,7 @@ static void run_qwen4exp_indexer_layout(bool cuda) {
         }
         printf("PASS indexer layout %s streams=%u checks=%zu pools=%zu full_bytes=%zu compact_bytes=%zu baseline_restore_error=%.9g host_raw=%d: ragged prefill, rollback, restore and exact logits\n",
                 cuda ? "GPU" : "CPU", parallel, checked, pools_checked, full_bytes, compact_bytes, restore_error,
-                host_requested && parallel == 1);
+                host_requested);
     }
 }
 
@@ -1399,21 +1412,25 @@ static void run_qwen4exp_compact_pool(bool cuda) {
         llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
         require(ctx != nullptr, "create compact pool context");
         auto * mem = dynamic_cast<llama_memory_hybrid_idx *>(llama_get_memory(ctx.get()));
-        require(mem && mem->has_compact_pool() == (compact && sequences == 1 && !draft),
-                "compact pool only changes the supported single-sequence target");
+        require(mem && mem->has_compact_pool() == (compact && !draft),
+                "compact pool applies to supported non-draft targets");
         return ctx;
     };
     auto legacy = make_context(false);
     auto compact = make_context(true);
-    auto fallback = make_context(true, 2);
+    auto multi_legacy = make_context(false, 2);
+    auto multi_compact = make_context(true, 2);
     auto draft = make_context(true, 1, true);
     auto memory = [](llama_context * ctx) {
         return dynamic_cast<llama_memory_hybrid_idx *>(llama_get_memory(ctx));
     };
-    size_t legacy_bytes = 0, compact_bytes = 0;
+    size_t legacy_bytes = 0, compact_bytes = 0, multi_legacy_bytes = 0, multi_compact_bytes = 0;
     for (const auto & entry : memory(legacy.get())->memory_breakdown()) { legacy_bytes += entry.second; }
     for (const auto & entry : memory(compact.get())->memory_breakdown()) { compact_bytes += entry.second; }
+    for (const auto & entry : memory(multi_legacy.get())->memory_breakdown()) { multi_legacy_bytes += entry.second; }
+    for (const auto & entry : memory(multi_compact.get())->memory_breakdown()) { multi_compact_bytes += entry.second; }
     require(compact_bytes < legacy_bytes, "compact pool reduces allocated cache bytes");
+    require(multi_compact_bytes < multi_legacy_bytes, "multi-sequence compact pool reduces allocated cache bytes");
     size_t rows = 0, exact = 0;
     float max_error = 0;
     auto decode = [&](llama_context * ctx, llama_pos from, llama_pos to) {

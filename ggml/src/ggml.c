@@ -1449,6 +1449,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "LSA_R2_MASS",
     "DEPTH_MIX",
     "LOOP_GATE",
+    "QSA_POOL_UPDATE",
 
     "UNARY",
 
@@ -1471,7 +1472,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SIGMOID_BACK",
 };
 
-static_assert(GGML_OP_COUNT == 113, "GGML_OP_COUNT != 113");
+static_assert(GGML_OP_COUNT == 114, "GGML_OP_COUNT != 114");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1578,6 +1579,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "lsa_r2_mass(k, q, msk)",
     "depth_mix(stack, cur, query)",
     "loop_gate(x, m, down, gain, forget)",
+    "qsa_pool_update(pooled, raw, norm_w, idxs, dst_rows, pos)",
 
     "unary(x)",
 
@@ -1600,7 +1602,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sigmoid_back(x)",
 };
 
-static_assert(GGML_OP_COUNT == 113, "GGML_OP_COUNT != 113");
+static_assert(GGML_OP_COUNT == 114, "GGML_OP_COUNT != 114");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -8336,6 +8338,86 @@ struct ggml_tensor * ggml_top_k_mask(
     return result;
 }
 
+struct ggml_tensor * ggml_qsa_pool_update(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * pooled,
+        struct ggml_tensor  * raw,
+        struct ggml_tensor  * norm_w,
+        struct ggml_tensor  * src_idxs,
+        struct ggml_tensor  * dst_rows,
+        struct ggml_tensor  * pos,
+        struct ggml_tensor  * freq_factors,
+        float                 eps_norm,
+        int32_t               n_dims,
+        int32_t               rope_mode,
+        int32_t               n_ctx_orig,
+        float                 freq_base,
+        float                 freq_scale,
+        float                 ext_factor,
+        float                 attn_factor,
+        float                 beta_fast,
+        float                 beta_slow,
+        const int32_t       * sections,
+        int32_t               n_offs,
+        bool                  truncate) {
+    GGML_ASSERT(raw && pooled && src_idxs && dst_rows && pos);
+    GGML_ASSERT(raw->type == GGML_TYPE_F16 || raw->type == GGML_TYPE_Q8_0);
+    GGML_ASSERT(pooled->type == GGML_TYPE_F16 || pooled->type == GGML_TYPE_Q8_0);
+    GGML_ASSERT(raw->ne[0] == pooled->ne[0] && raw->ne[0] > 0 && raw->ne[0] % 2 == 0);
+    GGML_ASSERT(raw->type != GGML_TYPE_Q8_0 || raw->ne[0] % QK8_0 == 0);
+    GGML_ASSERT(pooled->type != GGML_TYPE_Q8_0 || pooled->ne[0] % QK8_0 == 0);
+    GGML_ASSERT(raw->ne[2] == 1 && raw->ne[3] == 1 && pooled->ne[2] == 1 && pooled->ne[3] == 1);
+    GGML_ASSERT(ggml_is_contiguous_rows(raw) && ggml_is_contiguous_rows(pooled));
+    GGML_ASSERT(!norm_w || (norm_w->type == GGML_TYPE_F32 && norm_w->ne[0] == raw->ne[0] &&
+                            norm_w->ne[1] == 1 && norm_w->ne[2] == 1 && norm_w->ne[3] == 1 && ggml_is_contiguous(norm_w)));
+    GGML_ASSERT(src_idxs->type == GGML_TYPE_I32 && src_idxs->ne[0] >= 1 &&
+                src_idxs->ne[2] == 1 && src_idxs->ne[3] == 1 && ggml_is_contiguous_rows(src_idxs));
+    GGML_ASSERT(dst_rows->type == GGML_TYPE_I64 && dst_rows->ne[0] == src_idxs->ne[1] &&
+                dst_rows->ne[1] == 1 && dst_rows->ne[2] == 1 && dst_rows->ne[3] == 1 && ggml_is_contiguous(dst_rows));
+    GGML_ASSERT(pos->type == GGML_TYPE_I32 && ggml_is_contiguous(pos));
+    GGML_ASSERT(pos->ne[0] >= ((rope_mode & GGML_ROPE_TYPE_MROPE) ? 4 * dst_rows->ne[0] : dst_rows->ne[0]));
+    GGML_ASSERT(n_dims >= 0 && n_dims % 2 == 0 && n_offs >= 0 && n_offs % 2 == 0 && n_offs + n_dims <= raw->ne[0]);
+    GGML_ASSERT(rope_mode != GGML_ROPE_TYPE_VISION);
+    GGML_ASSERT(!freq_factors || (freq_factors->type == GGML_TYPE_F32 && freq_factors->ne[0] >= n_dims / 2 &&
+                                  ggml_is_contiguous(freq_factors)));
+
+    int32_t sects[4] = { 0, 0, 0, 0 };
+    if (sections != NULL) {
+        memcpy(sects, sections, sizeof(sects));
+    }
+    if (n_dims > 0 && (rope_mode & GGML_ROPE_TYPE_MROPE)) {
+        GGML_ASSERT(sects[0] > 0 || sects[1] > 0 || sects[2] > 0);
+    }
+
+    struct ggml_tensor * result = ggml_view_tensor(ctx, pooled);
+    result->op     = GGML_OP_QSA_POOL_UPDATE;
+    result->src[0] = raw;
+    result->src[1] = norm_w;
+    result->src[2] = src_idxs;
+    result->src[3] = dst_rows;
+    result->src[4] = pos;
+    result->src[5] = pooled;
+    result->src[6] = freq_factors;
+
+    int32_t params[16] = { 0 };
+    memcpy(params +  0, &eps_norm,    sizeof(float));
+    params[1]  = n_dims;
+    params[2]  = rope_mode;
+    params[3]  = !truncate;
+    params[4]  = n_ctx_orig;
+    memcpy(params +  5, &freq_base,   sizeof(float));
+    memcpy(params +  6, &freq_scale,  sizeof(float));
+    memcpy(params +  7, &ext_factor,  sizeof(float));
+    memcpy(params +  8, &attn_factor, sizeof(float));
+    memcpy(params +  9, &beta_fast,   sizeof(float));
+    memcpy(params + 10, &beta_slow,   sizeof(float));
+    memcpy(params + 11, sects,        sizeof(sects));
+    params[15] = n_offs;
+    ggml_set_op_params(result, params, sizeof(params));
+
+    return result;
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 
 struct ggml_hash_set ggml_hash_set_new(size_t size) {
@@ -9140,7 +9222,8 @@ void ggml_build_backward_expand(
 
         // inplace operations are currently not supported
         GGML_ASSERT(!node->view_src || node->op == GGML_OP_CPY || node->op == GGML_OP_SET_ROWS || node->op == GGML_OP_VIEW ||
-            node->op == GGML_OP_RESHAPE || node->op == GGML_OP_PERMUTE || node->op == GGML_OP_TRANSPOSE);
+            node->op == GGML_OP_RESHAPE || node->op == GGML_OP_PERMUTE || node->op == GGML_OP_TRANSPOSE ||
+            node->op == GGML_OP_QSA_POOL_UPDATE);
 
         const size_t ihash = ggml_hash_find(&cgraph->visited_hash_set, node);
         GGML_ASSERT(ihash != GGML_HASHSET_FULL);
