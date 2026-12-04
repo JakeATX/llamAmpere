@@ -7,6 +7,8 @@
 // records, another process). dloan_give_back() is the direct call for a cache that needs the memory now.
 // Env (read once): LLAMA_DRAFT_LOAN_KEEP_MIB (default 1024: free memory the loan never takes),
 // LLAMA_DRAFT_LOAN_STEP (default 16384: positions of look-ahead per sequence when it grows).
+// LLAMA_DRAFT_LOAN_TEST_CYCLE=N (tests only, default 0 = off): every N-th tick gives the whole loan back to the floor,
+// so an identity run exercises the shrink and the regrow on live cells.
 // The kill switch is on the common side: LLAMA_DRAFT_LOAN=0 (no ceiling above the floor = nothing here runs).
 
 #include "llama-context.h"
@@ -116,6 +118,12 @@ void llama_context::dloan_tick() {
     // give back: something else took memory and the device is under half the keep line
     if (free < dloan_keep/2 && cur > kv->dwin_cells_floor()) {
         dloan_give_back(dloan_keep - free, "device memory short");
+        return;
+    }
+    static const long test_cycle = [] { const char * e = getenv("LLAMA_DRAFT_LOAN_TEST_CYCLE"); return e && e[0] ? strtol(e, nullptr, 10) : 0l; }();
+    if (test_cycle > 0 && ++dloan_ticks % (uint64_t) test_cycle == 0 && cur > kv->dwin_cells_floor()) {
+        dloan_resize(kv->dwin_cells_floor(), "test cycle (LLAMA_DRAFT_LOAN_TEST_CYCLE)");
+        dloan_last_us = 0; // the next tick may grow again at once
         return;
     }
     // grow: at most once a second, while the cells (not the ceiling) limit the window within a quarter step

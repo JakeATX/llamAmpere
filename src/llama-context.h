@@ -858,7 +858,7 @@ private:
     int64_t  dloan_last_us = 0;
     size_t   dloan_keep    = 0; // free device bytes the loan never takes
     uint32_t dloan_step    = 0; // positions of look-ahead per sequence when growing
-    uint64_t dloan_grows = 0, dloan_shrinks = 0;
+    uint64_t dloan_grows = 0, dloan_shrinks = 0, dloan_ticks = 0;
     void     dloan_init();
     void     dloan_tick();
     size_t   dloan_give_back(size_t bytes, const char * why);
