@@ -21732,8 +21732,9 @@ struct test_flash_attn_ext_kv_rows : public test_case {
     const ggml_type type_K;
     const ggml_type type_V;
     const int  mask_mode;   // 0 = F16, 1 = I32 bitmask, 2 = nullptr
-    const bool use_counts;  // attach ggml_flash_attn_ext_set_kv_rows_counts
-    const bool sj_kvarn;    // attach SJ-KVaRN 4/4 body+desc (S=128, G=128, cap=512)
+    const bool use_counts;    // attach ggml_flash_attn_ext_set_kv_rows_counts
+    const bool sj_kvarn;      // attach SJ-KVaRN 4/4 body+desc (S=128, G=128, cap=512)
+    const bool invert_counts; // make slice 0 smaller than later slices (B-B1 regression check)
 
     static constexpr int64_t sj_S = 128;
     static constexpr int64_t sj_G = 128;
@@ -21747,11 +21748,14 @@ struct test_flash_attn_ext_kv_rows : public test_case {
 
     std::string vars() override {
         std::string s = VARS_TO_STR8(hs, nh, gqa, n_cells, kv, nb, n_slices, type_K);
-        if (type_V != type_K || mask_mode != 0 || use_counts || sj_kvarn) {
+        if (type_V != type_K || mask_mode != 0 || use_counts || sj_kvarn || invert_counts) {
             s += ",type_V=" + std::string(ggml_type_name(type_V)) +
                  ",mm=" + std::to_string(mask_mode) +
                  ",cnt=" + std::to_string(use_counts ? 1 : 0) +
                  ",sj=" + std::to_string(sj_kvarn ? 1 : 0);
+            if (invert_counts) {
+                s += ",inv=1";
+            }
         }
         return s;
     }
@@ -21765,10 +21769,11 @@ struct test_flash_attn_ext_kv_rows : public test_case {
 
     test_flash_attn_ext_kv_rows(int64_t hs = 256, int64_t nh = 2, int64_t gqa = 8, int64_t n_cells = 2048, int64_t kv = 512,
                                 int64_t nb = 8, int64_t n_slices = 4, ggml_type type_K = GGML_TYPE_F16,
-                                ggml_type type_V = GGML_TYPE_COUNT, int mask_mode = 0, bool use_counts = false, bool sj_kvarn = false)
+                                ggml_type type_V = GGML_TYPE_COUNT, int mask_mode = 0, bool use_counts = false, bool sj_kvarn = false,
+                                bool invert_counts = false)
         : hs(hs), nh(nh), gqa(gqa), n_cells(n_cells), kv(kv), nb(nb), n_slices(n_slices),
           type_K(type_K), type_V(type_V == GGML_TYPE_COUNT ? type_K : type_V),
-          mask_mode(mask_mode), use_counts(use_counts), sj_kvarn(sj_kvarn) {}
+          mask_mode(mask_mode), use_counts(use_counts), sj_kvarn(sj_kvarn), invert_counts(invert_counts) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hs, nb, nh*gqa, n_slices);
@@ -21841,9 +21846,10 @@ struct test_flash_attn_ext_kv_rows : public test_case {
                 order[(size_t) i] = (int32_t) i;
             }
             std::shuffle(order.begin(), order.end(), gen);
+            const int64_t parity = s + (invert_counts ? 1 : 0);
             const int64_t n_used = std::min<int64_t>(pool_n, std::max<int64_t>(16,
-                (s % 2 == 0) ? (kv - ((s * 37 + 13) % std::max<int64_t>(1, kv / 2)))
-                             : (kv / 3 + ((s * 17) % std::max<int64_t>(1, kv / 3)))));
+                (parity % 2 == 0) ? (kv - ((s * 37 + 13) % std::max<int64_t>(1, kv / 2)))
+                                  : (kv / 3 + ((s * 17) % std::max<int64_t>(1, kv / 3)))));
             counts_vec[(size_t) s] = (int32_t) n_used;
             for (int64_t i = 0; i < n_used; ++i) {
                 if (sj_kvarn && i > 8 && (i % 19 == 0)) {
@@ -32370,6 +32376,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 1, 12, 1024, 512,  1, 4, tk, tk, 0, true,  true));
         test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 1, 12, 1024, 512, 16, 2, tk, tk, 1, true,  true));
     }
+    // Slice 0 smaller than slice 1 (B-B1 regression check: catches wrong KV_max slice indexing)
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 1, 12, 1024, 512, 8, 2, GGML_TYPE_F16,   GGML_TYPE_F16,   1, true, true, true));
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 1, 12, 1024, 512, 8, 2, GGML_TYPE_TQ6_0, GGML_TYPE_TQ6_0, 2, true, true, true));
 
     // [QWEN4-DAY0 B-M5] D=256 quantized kv_rows (VEC decode nb=1 & MMA nb=8) across F16 / I32 / nullptr masks + kv_counts
     for (auto [tk, tv] : std::vector<std::pair<ggml_type, ggml_type>>{
