@@ -8958,7 +8958,7 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
                     if (!ok && !moe_cache->suspended()) {
                         moe_cache->suspend();
                     }
-                    ink_loan_grown   = false;
+                    ink_loan_grown   = ok && moe_cache->size() > ink_loan_boot; // a cut cache above boot still holds a loan
                     ink_loan_regrown = false;
                     LLAMA_LOG_WARN("%s: [PROMPTOOM] the %u-row reserve did not fit: MoE cache %.0f -> %.0f MiB%s, reserve retried "
                             "(try %d; LLAMA_PROMPT_OOM_EVICT=0 = fail the call)\n", __func__, rows, size0/1048576.0,
