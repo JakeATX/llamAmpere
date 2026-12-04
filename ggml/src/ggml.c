@@ -7,6 +7,7 @@
 #include "ggml-threading.h"
 #include "ggml-cpu.h"
 #include "ggml.h"
+#include "ggml-inkrel.h"
 
 // FIXME: required here for quantization functions
 #include "ggml-quants.h"
@@ -1450,6 +1451,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "DEPTH_MIX",
     "LOOP_GATE",
     "QSA_POOL_UPDATE",
+    "TOP_K_ROWS_PACKED",
 
     "UNARY",
 
@@ -1472,7 +1474,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SIGMOID_BACK",
 };
 
-static_assert(GGML_OP_COUNT == 114, "GGML_OP_COUNT != 114");
+static_assert(GGML_OP_COUNT == 115, "GGML_OP_COUNT != 115");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1580,6 +1582,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "depth_mix(stack, cur, query)",
     "loop_gate(x, m, down, gain, forget)",
     "qsa_pool_update(pooled, raw, norm_w, idxs, dst_rows, pos)",
+    "top_k_rows_packed(top_k, score, blocks, extra)",
 
     "unary(x)",
 
@@ -1602,7 +1605,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sigmoid_back(x)",
 };
 
-static_assert(GGML_OP_COUNT == 114, "GGML_OP_COUNT != 114");
+static_assert(GGML_OP_COUNT == 115, "GGML_OP_COUNT != 115");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6481,9 +6484,9 @@ static struct ggml_tensor * ggml_flash_attn_ext_impl(
 
     if (kv_rows) {
         // k and v are shared by all q slices, kv_rows picks the rows of each slice
-        // the kv_rows path indexes an F16 mask column per listed row: packed I32 / I64 masks are not supported
-        GGML_ASSERT(mask && mask->type == GGML_TYPE_F16 && "kv_rows (ggml_flash_attn_ext_rows) requires an F16 mask");
-        GGML_ASSERT(mask->ne[0] == kv_rows->ne[0]);
+        GGML_ASSERT((mask == NULL || mask->type == GGML_TYPE_F16 || mask->type == GGML_TYPE_I32) &&
+                "kv_rows (ggml_flash_attn_ext_rows) requires a NULL, F16, or packed I32 mask");
+        GGML_ASSERT(!mask || mask->ne[0]*(mask->type == GGML_TYPE_I32 ? 32 : 1) == kv_rows->ne[0]);
         GGML_ASSERT(kv_rows->type == GGML_TYPE_I32 && ggml_is_contiguous(kv_rows));
         GGML_ASSERT(kv_rows->ne[1] == q->ne[3] && kv_rows->ne[2] == 1 && kv_rows->ne[3] == 1);
         GGML_ASSERT(k->ne[3] == 1);
@@ -6571,8 +6574,31 @@ void ggml_flash_attn_ext_set_n_kv_max(
         int32_t              n_kv_max) {
     GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
     GGML_ASSERT(n_kv_max >= 0);
+    GGML_ASSERT(n_kv_max == 0 || ggml_flash_attn_ext_get_kv_rows(a) == NULL);
 
     ggml_set_op_params_i32(a, 4, n_kv_max);
+}
+
+void ggml_flash_attn_ext_set_kv_rows_counts(
+        struct ggml_tensor * a,
+        struct ggml_tensor * counts) {
+    GGML_ASSERT(a && a->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT(ggml_flash_attn_ext_get_kv_rows(a) != NULL);
+    GGML_ASSERT(ggml_get_op_params_i32(a, 4) == 0);
+    GGML_ASSERT(!ggml_flash_attn_ext_is_inkrel(a) && !ggml_flash_attn_ext_get_lsa_vk(a));
+    GGML_ASSERT(a->src[8] == NULL);
+    GGML_ASSERT(counts && counts->type == GGML_TYPE_I32 && ggml_is_contiguous(counts));
+    GGML_ASSERT(ggml_nelements(counts) == a->src[0]->ne[3]);
+    a->src[8] = counts;
+}
+
+struct ggml_tensor * ggml_flash_attn_ext_get_kv_rows_counts(
+        const struct ggml_tensor * a) {
+    if (!a || a->op != GGML_OP_FLASH_ATTN_EXT || ggml_flash_attn_ext_get_kv_rows(a) == NULL ||
+            ggml_flash_attn_ext_is_inkrel(a) || ggml_flash_attn_ext_get_lsa_vk(a)) {
+        return NULL;
+    }
+    return a->src[8] != NULL && a->src[8]->type == GGML_TYPE_I32 ? a->src[8] : NULL;
 }
 
 void ggml_flash_attn_ext_set_sinks(
@@ -6598,16 +6624,20 @@ void ggml_flash_attn_ext_set_sj_kvarn(
         int32_t              bits_v,
         int32_t              n_kv_pad) {
     GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
-    GGML_ASSERT(ggml_flash_attn_ext_get_kv_rows(a) == NULL && "kv_rows (ggml_flash_attn_ext_rows) is not supported with SJ-KVaRN");
     GGML_ASSERT(a->src[3] == NULL || a->src[3]->type == GGML_TYPE_F16 || a->src[3]->type == GGML_TYPE_I32); // standard FA mask convention (F16 or packed)
     GGML_ASSERT((a->src[1]->type == GGML_TYPE_F16 || a->src[1]->type == GGML_TYPE_Q8_0 || a->src[1]->type == GGML_TYPE_TQ6_0) && a->src[1]->type == a->src[2]->type);
     GGML_ASSERT(body->type == GGML_TYPE_I8 && ggml_is_contiguous(body));
     GGML_ASSERT(desc->type == GGML_TYPE_I32 && ggml_nelements(desc) >= GGML_SJKVARN_DESC_N_ENTRIES);
     GGML_ASSERT(bits_k >= 2 && bits_k <= 8 && bits_v >= 2 && bits_v <= 8);
     GGML_ASSERT(n_kv_pad > 0 && n_kv_pad % 64 == 0);
-    if (a->src[3]) {
-        const int64_t mask_width = a->src[3]->ne[0]*(a->src[3]->type == GGML_TYPE_I32 ? 32 : 1);
-        GGML_ASSERT(mask_width >= n_kv_pad);
+    {
+        const struct ggml_tensor * kv_rows = ggml_flash_attn_ext_get_kv_rows(a);
+        GGML_ASSERT(kv_rows == NULL || (bits_k == 4 && bits_v == 4 &&
+                ggml_get_op_params_i32(body, 7) != GGML_TYPE_TURBO4_0 && ggml_get_op_params_i32(body, 7) != GGML_TYPE_I16));
+        if (a->src[3]) {
+            const int64_t mask_width = a->src[3]->ne[0]*(a->src[3]->type == GGML_TYPE_I32 ? 32 : 1);
+            GGML_ASSERT(mask_width >= (kv_rows ? kv_rows->ne[0] : n_kv_pad));
+        }
     }
 
     ggml_set_op_params_i32(a, 7, ggml_get_op_params_i32(body, 7));
@@ -8336,6 +8366,110 @@ struct ggml_tensor * ggml_top_k_mask(
     result->src[4] = extra;
 
     return result;
+}
+
+// ggml_top_k_rows_packed
+
+struct ggml_tensor * ggml_top_k_rows_packed(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * top_k,
+        struct ggml_tensor  * score,
+        struct ggml_tensor  * blocks,
+        struct ggml_tensor  * extra,
+        int64_t               n_kv,
+        int64_t               n_res,
+        int32_t               n_group,
+        bool                  emit_bits) {
+    GGML_ASSERT(top_k && top_k->type == GGML_TYPE_I32 && ggml_is_contiguous_rows(top_k));
+    GGML_ASSERT(n_kv > 0 && n_kv <= INT32_MAX);
+    GGML_ASSERT(n_res > 0 && n_res <= INT32_MAX && n_res % 256 == 0);
+    GGML_ASSERT(n_group >= 1 && n_group <= 32);
+    GGML_ASSERT(top_k->ne[1] % n_group == 0);
+
+    if (score) {
+        GGML_ASSERT(score->type == GGML_TYPE_F32 && ggml_is_contiguous_rows(score));
+        GGML_ASSERT(score->ne[0] >= top_k->ne[0]);
+        GGML_ASSERT(score->ne[1] == top_k->ne[1] && score->ne[2] == top_k->ne[2] && score->ne[3] == top_k->ne[3]);
+    }
+    if (blocks) {
+        GGML_ASSERT(blocks->type == GGML_TYPE_I32 && ggml_is_contiguous_rows(blocks));
+        GGML_ASSERT(blocks->ne[0] >= 1 && blocks->ne[2] == 1 && blocks->ne[3] == 1);
+        GGML_ASSERT(!score || blocks->ne[1] == score->ne[0]);
+    }
+    if (extra) {
+        GGML_ASSERT(extra->type == GGML_TYPE_I32 && ggml_is_contiguous_rows(extra));
+        GGML_ASSERT(extra->ne[1] == top_k->ne[1] && extra->ne[2] == top_k->ne[2] && extra->ne[3] == top_k->ne[3]);
+    }
+
+    const int64_t n_grp1   = top_k->ne[1] / n_group;
+    const int64_t n_groups = n_grp1 * top_k->ne[2] * top_k->ne[3];
+    const int64_t bits_i32 = emit_bits ? (int64_t) n_group * (n_res / 32) : 0;
+    const int64_t total_i32 = n_groups * (n_res + bits_i32 + 1);
+
+    struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, total_i32);
+    result->op     = GGML_OP_TOP_K_ROWS_PACKED;
+    result->src[0] = top_k;
+    result->src[1] = score;
+    result->src[2] = blocks;
+    result->src[3] = extra;
+
+    ggml_set_op_params_i32(result, 0, (int32_t) n_kv);
+    ggml_set_op_params_i32(result, 1, (int32_t) n_res);
+    ggml_set_op_params_i32(result, 2, n_group);
+    ggml_set_op_params_i32(result, 3, emit_bits ? 1 : 0);
+
+    return result;
+}
+
+struct ggml_tensor * ggml_top_k_rows_packed_rows(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * packed) {
+    GGML_ASSERT(packed && packed->op == GGML_OP_TOP_K_ROWS_PACKED);
+    const struct ggml_tensor * top_k = packed->src[0];
+    const int64_t n_res   = ggml_get_op_params_i32(packed, 1);
+    const int32_t n_group = ggml_get_op_params_i32(packed, 2);
+    const int64_t n_grp1  = top_k->ne[1] / n_group;
+    const size_t  s1      = (size_t) n_res * sizeof(int32_t);
+    const size_t  s2      = (size_t) n_grp1 * s1;
+    const size_t  s3      = (size_t) top_k->ne[2] * s2;
+    return ggml_view_4d(ctx, packed, n_res, n_grp1, top_k->ne[2], top_k->ne[3], s1, s2, s3, 0);
+}
+
+struct ggml_tensor * ggml_top_k_rows_packed_bits(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * packed) {
+    GGML_ASSERT(packed && packed->op == GGML_OP_TOP_K_ROWS_PACKED);
+    if (ggml_get_op_params_i32(packed, 3) == 0) {
+        return NULL;
+    }
+    const struct ggml_tensor * top_k = packed->src[0];
+    const int64_t n_res    = ggml_get_op_params_i32(packed, 1);
+    const int32_t n_group  = ggml_get_op_params_i32(packed, 2);
+    const int64_t n_grp1   = top_k->ne[1] / n_group;
+    const int64_t n_groups = n_grp1 * top_k->ne[2] * top_k->ne[3];
+    const int64_t w_row    = n_res / 32;
+    const size_t  off      = (size_t) n_groups * n_res * sizeof(int32_t);
+    const size_t  s1       = (size_t) w_row * sizeof(int32_t);
+    const size_t  s2       = (size_t) top_k->ne[1] * s1;
+    const size_t  s3       = (size_t) top_k->ne[2] * s2;
+    return ggml_view_4d(ctx, packed, w_row, top_k->ne[1], top_k->ne[2], top_k->ne[3], s1, s2, s3, off);
+}
+
+struct ggml_tensor * ggml_top_k_rows_packed_counts(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * packed) {
+    GGML_ASSERT(packed && packed->op == GGML_OP_TOP_K_ROWS_PACKED);
+    const struct ggml_tensor * top_k = packed->src[0];
+    const int64_t n_res    = ggml_get_op_params_i32(packed, 1);
+    const int32_t n_group  = ggml_get_op_params_i32(packed, 2);
+    const int32_t emit     = ggml_get_op_params_i32(packed, 3);
+    const int64_t n_grp1   = top_k->ne[1] / n_group;
+    const int64_t n_groups = n_grp1 * top_k->ne[2] * top_k->ne[3];
+    const int64_t bits_i32 = emit ? (int64_t) n_group * (n_res / 32) : 0;
+    const size_t  off      = (size_t) n_groups * (n_res + bits_i32) * sizeof(int32_t);
+    const size_t  s1       = (size_t) n_grp1 * sizeof(int32_t);
+    const size_t  s2       = (size_t) top_k->ne[2] * s1;
+    return ggml_view_3d(ctx, packed, n_grp1, top_k->ne[2], top_k->ne[3], s1, s2, off);
 }
 
 struct ggml_tensor * ggml_qsa_pool_update(

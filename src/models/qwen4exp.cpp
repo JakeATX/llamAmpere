@@ -1,5 +1,6 @@
 #include "models.h"
 #include "llama-impl.h"
+#include "llama-lsa.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
 #include "llama-moe-cache.h"
@@ -2331,6 +2332,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
         ggml_tensor *                           kq_mask,
         ggml_tensor **                          sel_ids,
         ggml_tensor **                          union_ids,
+        ggml_tensor **                          rows_packed,
+        int32_t                                 sel_group,
         int                                     il) {
     const int64_t n_tokens = cur->ne[1];
     build_qsa_store(mctx_hyb, inp_kpool, cur, il);
@@ -2382,6 +2385,42 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
     ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], unordered
     cb(top_k, "indexer_top_k", il);
+
+    if (rows_packed != nullptr) {
+        GGML_ASSERT(sel_ids == nullptr && union_ids == nullptr &&
+                "LLAMA_QSA_ROWS_PACKED cannot be combined with compact sel_ids or union_ids");
+        GGML_ASSERT(sel_group >= 1 && sel_group <= 8);
+        const int64_t n_kv = inp_kpool->n_kv;
+        GGML_ASSERT(n_kv > 0);
+        const int64_t n_grp1 = (n_tokens + sel_group - 1) / sel_group;
+        const int64_t pad    = n_grp1 * sel_group - n_tokens;
+        const int64_t n_res  = GGML_PAD(std::min<int64_t>(n_kv, (int64_t) sel_group * inp_kpool->n_sel), 256);
+
+        ggml_tensor * tk_in    = top_k;
+        ggml_tensor * sc_in    = score;
+        ggml_tensor * extra_in = kpool > 1 ? inp_kpool->tail_idxs : nullptr;
+        if (pad > 0) {
+            ggml_tensor * tk_pad = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, n_top_pool, pad), -1.0f);
+            ggml_tensor * sc_pad = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_pool,     pad), -INFINITY);
+            tk_in = ggml_concat(ctx0, top_k, tk_pad, 1);
+            sc_in = ggml_concat(ctx0, score, sc_pad, 1);
+            if (extra_in) {
+                ggml_tensor * ex_pad = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool - 1, pad), -1.0f);
+                extra_in = ggml_concat(ctx0, extra_in, ex_pad, 1);
+            }
+        }
+        // Expand pool_idxs and extra_in before top_k so ggml_cuda_try_qsa_topk_rows_packed sees (top_k, packed) adjacent.
+        ggml_build_forward_expand(gf, inp_kpool->pool_idxs);
+        if (extra_in) {
+            ggml_build_forward_expand(gf, extra_in);
+        }
+        *rows_packed = ggml_top_k_rows_packed(
+                ctx0, tk_in, sc_in, inp_kpool->pool_idxs, extra_in,
+                n_kv, n_res, sel_group, sel_group > 1);
+        cb(*rows_packed, "indexer_rows_packed", il);
+        ggml_build_forward_expand(gf, *rows_packed);
+        return *rows_packed;
+    }
 
     // [UPSYNC] upstream's fused ggml_top_k_mask path (a selection without the kq_mask) is not used here: this
     // selection keeps the kq_mask folded in, which the compact / in-place / SJ-KVaRN consumers below rely on
@@ -2543,6 +2582,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         ggml_tensor *             sel,
         ggml_tensor *             sel_ids,
         ggml_tensor *             union_ids,
+        ggml_tensor *             rows_packed,
+        int32_t                   sel_group,
         int64_t                   n_sel,
         float                     kq_scale,
         int                       il) {
@@ -2584,6 +2625,52 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         sj_kvarn_pending.selected = union_ids;
     }
 
+    ggml_tensor * q = q_cur;
+    ggml_tensor * k = mctx_cur->get_k(ctx0, il);
+    ggml_tensor * v = mctx_cur->get_v(ctx0, il);
+
+    if (rows_packed != nullptr) {
+        GGML_ASSERT(!sel_ids && !union_ids && sel_group >= 1 && sel_group <= 8);
+        const int64_t n_tokens = q_cur->ne[2];
+        const int64_t n_grp1   = (n_tokens + sel_group - 1) / sel_group;
+        const int64_t pad      = n_grp1 * sel_group - n_tokens;
+
+        ggml_tensor * kv_rows    = ggml_top_k_rows_packed_rows(ctx0, rows_packed);
+        ggml_tensor * sel_counts = ggml_top_k_rows_packed_counts(ctx0, rows_packed);
+        ggml_tensor * mask       = nullptr;
+        if (sel_group > 1) {
+            ggml_tensor * bits = ggml_top_k_rows_packed_bits(ctx0, rows_packed);
+            mask = ggml_reshape_4d(ctx0, bits, bits->ne[0], sel_group, 1, n_grp1);
+        }
+        cb(kv_rows, "kv_rows_qsa", il);
+        if (mask) {
+            cb(mask, "kq_mask_qsa", il);
+        }
+
+        // Pad query slices only after Q rotation/cache writes so KV stores never see dummy positions.
+        q = build_attn_turbo_q(q, k, mctx_cur);
+        if (pad > 0) {
+            q = ggml_pad(ctx0, q, 0, 0, (int) pad, 0);
+        }
+
+        GGML_ASSERT(fa_sel_rows == nullptr && fa_kv_rows_counts == nullptr);
+        fa_kv_rows_counts = sel_counts;
+
+        ggml_tensor * cur = build_attn_mha(q, k, v, nullptr, mask, kv_rows, nullptr, nullptr, 0, kq_scale, il);
+        GGML_ASSERT(fa_kv_rows_counts == nullptr && "QSA kv_rows counts must attach to this layer's attention node");
+        GGML_ASSERT(sj_kvarn_pending.body == nullptr && "SJ-KVaRN cache requires the flash-attention path");
+        if (pad > 0) {
+            cur = ggml_cont(ctx0, ggml_view_2d(ctx0, cur, cur->ne[0], n_tokens, cur->nb[1], 0));
+        }
+        cb(cur, "kqv_out", il);
+
+        cur = build_attn_turbo_v_out(cur, v, il);
+        if (inp->self_v_rot[il]) {
+            cur = llama_mul_mat_hadamard(ctx0, cur, inp->self_v_rot[il]);
+        }
+        return cur;
+    }
+
     // the selection mask already carries the causal mask
     GGML_ASSERT(inp->self_attn_mask.rows == nullptr && "QSA needs the plain [n_kv, n_tokens] mask, not the per-sequence rows");
     ggml_tensor * kq_mask = inp->self_attn_mask.raw;
@@ -2594,9 +2681,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
             ggml_reshape_4d(ctx0, sel, kq_mask->ne[0], kq_mask->ne[1], kq_mask->ne[2], kq_mask->ne[3]) : sel;
     cb(mask, "kq_mask_qsa", il);
 
-    ggml_tensor * q = q_cur;
-    ggml_tensor * k = mctx_cur->get_k(ctx0, il);
-    ggml_tensor * v = mctx_cur->get_v(ctx0, il);
     if (sel_ids) {
         GGML_ASSERT(!sj && q_cur->ne[2] == 1);
         k = build_qsa_gather_bytes(ctx0, k, sel_ids);
@@ -2653,13 +2737,102 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
         };
         use_compact = eligible(inp->mctx->get_k(ctx0, il)) && eligible(inp->mctx->get_v(ctx0, il));
     }
+    const int64_t n_seqs_unq = std::max<int64_t>(1, (int64_t) ubatch.n_seqs_unq);
+    int32_t sel_group = 1;
+    if (n_tokens == 1 || (n_seqs_unq > 1 && n_tokens <= 8 * n_seqs_unq)) {
+        sel_group = 1;
+    } else if (n_seqs_unq == 1 && n_tokens <= 8) {
+        sel_group = (int32_t) n_tokens;
+    } else {
+        sel_group = 8;
+    }
+    static const bool rows_packed_env = [] {
+        const char * e = getenv("LLAMA_QSA_ROWS_PACKED");
+        if (e == nullptr || *e == '\0') {
+            return true;
+        }
+        return std::strcmp(e, "0") != 0 && std::strcmp(e, "off") != 0 &&
+               std::strcmp(e, "false") != 0 && std::strcmp(e, "no") != 0;
+    }();
+    bool use_rows_packed = rows_packed_env && qsa && !use_compact &&
+            cparams.flash_attn && !cparams.training && cparams.kv_stream_arena_mib == 0 &&
+            cparams.offload_kqv && llama_lsa_cfg().mode == llama_lsa_config::OFF &&
+            !mctx_hyb->get_attn()->tree1seq_live(&ubatch) &&
+            inp->self_attn_mask.rows == nullptr && inp_kpool->n_kv > 0;
+    if (use_rows_packed) {
+        auto * layer_dev = model.dev_layer(il);
+        const bool layer_cuda = layer_dev && ggml_backend_dev_type(layer_dev) == GGML_BACKEND_DEVICE_TYPE_GPU &&
+                std::strncmp(ggml_backend_dev_name(layer_dev), "CUDA", 4) == 0;
+        const ggml_tensor * k_cache = inp->mctx->get_k(ctx0, il);
+        const ggml_tensor * v_cache = inp->mctx->get_v(ctx0, il);
+        use_rows_packed = layer_cuda && k_cache != nullptr && v_cache != nullptr &&
+                k_cache->ne[3] == 1 && v_cache->ne[3] == 1 &&
+                k_cache->ne[2] > 0 && k_cache->ne[2] <= 65535 &&
+                k_cache->ne[2] == v_cache->ne[2] && n_head % k_cache->ne[2] == 0;
+        if (use_rows_packed && inp->self_sj_kvarn_desc != nullptr) {
+            uint32_t bk = 0, bv = 0;
+            inp->mctx->get_sj_kvarn_layer_tier(il, bk, bv);
+            const ggml_tensor * body = inp->mctx->get_sj_kvarn_body(il);
+            use_rows_packed = bk == 4 && bv == 4 && body != nullptr &&
+                    body->op_params[7] == GGML_TYPE_F32 &&
+                    n_embd_head == 256 && k_cache->type == v_cache->type &&
+                    (k_cache->type == GGML_TYPE_F16 || k_cache->type == GGML_TYPE_Q8_0 || k_cache->type == GGML_TYPE_TQ6_0);
+            if (use_rows_packed) {
+                const int64_t n_kv = inp_kpool->n_kv;
+                const auto is_prefill_shape = [&](int32_t sg) -> bool {
+                    const int64_t n_slices = (n_tokens + sg - 1) / sg;
+                    const int64_t total_q  = (int64_t) sg * n_slices;
+                    return sg > 16 || (sg > 1 && n_slices > 1 && total_q > 16) || n_slices > 32;
+                };
+                while (sel_group > 1 && is_prefill_shape(sel_group)) {
+                    const int64_t n_res_try = GGML_PAD(std::min<int64_t>(n_kv, (int64_t) sel_group * inp_kpool->n_sel), 256);
+                    const size_t kv_slice   = 2 * GGML_PAD((size_t) n_res_try * (size_t) k_cache->ne[2] * 256 * sizeof(uint16_t), 128);
+                    const size_t meta_slice = GGML_PAD((size_t) sel_group * sizeof(int32_t), 128);
+                    if (kv_slice + meta_slice <= (size_t(40) << 20)) {
+                        break;
+                    }
+                    sel_group /= 2;
+                }
+                if (is_prefill_shape(sel_group)) {
+                    const int64_t n_res_try = GGML_PAD(std::min<int64_t>(n_kv, (int64_t) sel_group * inp_kpool->n_sel), 256);
+                    const size_t kv_slice   = 2 * GGML_PAD((size_t) n_res_try * (size_t) k_cache->ne[2] * 256 * sizeof(uint16_t), 128);
+                    const size_t meta_slice = GGML_PAD((size_t) sel_group * sizeof(int32_t), 128);
+                    if (kv_slice + meta_slice > (size_t(40) << 20)) {
+                        use_rows_packed = false;
+                    }
+                }
+            }
+        } else if (use_rows_packed) {
+            const auto kt = k_cache->type;
+            const auto vt = v_cache->type;
+            const bool pair_ok =
+                (kt == GGML_TYPE_F16 && vt == GGML_TYPE_F16 &&
+                    (n_embd_head == 64 || n_embd_head == 80 || n_embd_head == 96 ||
+                     n_embd_head == 112 || n_embd_head == 128 || n_embd_head == 256)) ||
+                (n_embd_head == 256 && kt == GGML_TYPE_Q8_0 &&
+                    (vt == GGML_TYPE_Q8_0 || vt == GGML_TYPE_TURBO3_0 || vt == GGML_TYPE_TURBO4_0 || vt == GGML_TYPE_Q5_1)) ||
+                ((n_embd_head == 128 || n_embd_head == 256) &&
+                    ((kt == GGML_TYPE_TQ6_0 && (vt == GGML_TYPE_TQ6_0 || vt == GGML_TYPE_TURBO3_0)) ||
+                     (kt == GGML_TYPE_TQ5_0 && (vt == GGML_TYPE_TQ5_0 || vt == GGML_TYPE_TURBO3_0)) ||
+                     (kt == GGML_TYPE_TURBO4_0 && vt == GGML_TYPE_TURBO4_0) ||
+                     (kt == GGML_TYPE_TURBO3_0 && vt == GGML_TYPE_TURBO3_0) ||
+                     (kt == GGML_TYPE_TURBO2_0 && vt == GGML_TYPE_TURBO2_0))) ||
+                (n_embd_head == 256 &&
+                    ((kt == GGML_TYPE_TQ6_0 && (vt == GGML_TYPE_TQ5_0 || vt == GGML_TYPE_TURBO4_0)) ||
+                     (kt == GGML_TYPE_TQ5_0 && vt == GGML_TYPE_TURBO4_0)));
+            use_rows_packed = pair_ok;
+        }
+    }
+
     ggml_tensor * sel_ids = nullptr;
     ggml_tensor * union_ids = nullptr;
+    ggml_tensor * rows_packed = nullptr;
     const char * clock = getenv("GGML_CUDA_QSA_RESIDENT_CLOCK");
-    const bool use_union = (!clock || atoi(clock) != 0) && qsa && inp->self_sj_kvarn_desc != nullptr &&
+    const bool use_union = (!clock || atoi(clock) != 0) && qsa && !use_rows_packed && inp->self_sj_kvarn_desc != nullptr &&
             cparams.flash_attn && n_tokens <= 8 && ubatch.n_seqs == 1;
     ggml_tensor * sel = qsa ? build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, inp->self_attn_mask.raw,
-            use_compact ? &sel_ids : nullptr, use_union ? &union_ids : nullptr, il) : nullptr;
+            use_compact ? &sel_ids : nullptr, use_union ? &union_ids : nullptr,
+            use_rows_packed ? &rows_packed : nullptr, sel_group, il) : nullptr;
 
     // Qwen3Next uses a single Q projection that outputs query + gate
     // fork (LOOPQFN): q, k and v read cur: one stacked LoRA A (all null when no loop LoRA runs here)
@@ -2705,7 +2878,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
 
     if (sel) {
-        cur = build_attn_qsa(inp, Qcur, Kcur, Vcur, sel, sel_ids, union_ids, inp_kpool->n_sel, kq_scale, il);
+        cur = build_attn_qsa(inp, Qcur, Kcur, Vcur, sel, sel_ids, union_ids, rows_packed, sel_group, inp_kpool->n_sel, kq_scale, il);
     } else {
         cur = build_attn(inp,
                     nullptr, nullptr, nullptr,

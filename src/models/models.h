@@ -3037,6 +3037,8 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * sel,
                     ggml_tensor * sel_ids,
                     ggml_tensor * union_ids,
+                    ggml_tensor * rows_packed,
+                        int32_t   sel_group,
                         int64_t   n_sel,
                           float   kq_scale,
                             int   il);
@@ -3061,7 +3063,8 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * kq_mask,
                     ggml_tensor ** sel_ids,
                     ggml_tensor ** union_ids,
-
+                    ggml_tensor ** rows_packed,
+                        int32_t   sel_group,
                             int   il);
 
         ggml_tensor * build_layer_attn_linear(

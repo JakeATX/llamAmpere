@@ -512,6 +512,7 @@ extern "C" {
         GGML_OP_DEPTH_MIX,
         GGML_OP_LOOP_GATE,
         GGML_OP_QSA_POOL_UPDATE,
+        GGML_OP_TOP_K_ROWS_PACKED,
 
         GGML_OP_UNARY,
 
@@ -2670,7 +2671,7 @@ extern "C" {
     // v:       [n_embd_v, n_rows,  n_head_kv, 1  ]
     // mask:    [n_kv,     n_batch, ne32,      ne3]
     // kv_rows: [n_kv,     ne3] I32, mask column i of slice i3 uses row kv_rows[i, i3] of k and v
-    // negative rows are padding, their mask entries must be -inf
+    // negative rows are padding; their mask entries (if a mask is present) must be -inf
     GGML_API struct ggml_tensor * ggml_flash_attn_ext_rows(
             struct ggml_context * ctx,
             struct ggml_tensor  * q,
@@ -2681,6 +2682,15 @@ extern "C" {
             float                 scale,
             float                 max_bias,
             float                 logit_softcap);
+
+    // Attach optional per-slice live row counts [ne3] (I32, contiguous, each <= kv_rows->ne[0])
+    // to a kv_rows FLASH_ATTN_EXT node (stored in src[8]). Kernels skip tiles beyond counts[seq].
+    GGML_API void ggml_flash_attn_ext_set_kv_rows_counts(
+            struct ggml_tensor * a,
+            struct ggml_tensor * counts);
+
+    GGML_API struct ggml_tensor * ggml_flash_attn_ext_get_kv_rows_counts(
+            const struct ggml_tensor * a);
 
     GGML_API enum ggml_prec ggml_flash_attn_ext_get_prec(
             const struct ggml_tensor * a);
@@ -3222,6 +3232,32 @@ extern "C" {
             struct ggml_tensor  * score,
             struct ggml_tensor  * blocks,
             struct ggml_tensor  * extra);
+
+    // Pack top-k pool/block cell selections + optional tail cells into per-group deduplicated,
+    // ascending cell lists [n_res], optional 1-bit row masks [n_res/32, n_group], and exact
+    // live counts [1] in a plane-major I32 buffer: [sel_rows | sel_bits? | counts].
+    GGML_API struct ggml_tensor * ggml_top_k_rows_packed(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * top_k,
+            struct ggml_tensor  * score,
+            struct ggml_tensor  * blocks,
+            struct ggml_tensor  * extra,
+            int64_t               n_kv,
+            int64_t               n_res,
+            int32_t               n_group,
+            bool                  emit_bits);
+
+    GGML_API struct ggml_tensor * ggml_top_k_rows_packed_rows(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * packed);
+
+    GGML_API struct ggml_tensor * ggml_top_k_rows_packed_bits(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * packed);
+
+    GGML_API struct ggml_tensor * ggml_top_k_rows_packed_counts(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * packed);
 
     // custom operators
 
