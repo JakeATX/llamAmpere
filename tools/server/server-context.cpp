@@ -5784,6 +5784,8 @@ private:
     }
 
     bool launch_slot_with_task(server_slot & slot, server_task && task) {
+        // fork (ELASTICMEM): N7 admission plugs in here (LLAMA_ADMIT_WAIT_MS -> 503); N7's /slots capacity hint
+        // (SERVER_TASK_TYPE_SLOT_GET) must report guar_i - held_i per slot so a retrying client knows what fits (B3).
         // process per-request lora adapters
         if (!task.params.lora.empty()) {
             auto task_loras = construct_lora_list(task.params.lora);
@@ -7864,6 +7866,8 @@ private:
                             n_idle_slots++;
                         }
 
+                        // fork (ELASTICMEM): N7 admission /slots capacity hint must report guar_i - held_i per slot
+                        // so a client retrying after a 503 knows what fits (B3).
                         slots_data.push_back(slot.to_json(slots_debug == 0));
                     }
                     SRV_DBG("n_idle_slots = %d\n", n_idle_slots);
@@ -10805,18 +10809,20 @@ private:
 
         if (ret != 0) {
             // fork (ELASTICMEM): paged elastic KV out of VRAM for a slot's next records -> clear idle slot first,
-            // else pick the requester slot furthest over its admissible share (protecting slots under their --slot-ctx
-            // reservation, then newest request), return 503 if still reading prompt or finish "length" if generating,
-            // and drop only its tokens so surviving slots continue.
-            // Admission (/slots capacity, LLAMA_ADMIT_WAIT_MS -> 503) plugs in later at launch_slot_with_task() and
-            // SERVER_TASK_TYPE_METRICS (/slots), keeping this path for unbounded growth refusal (DESIGN 7.1(d)).
+            // else compute guarantees in descending reservation order and stop the active slot most over its
+            // guarantee (even if not a requester this step, freeing its records so the batch can retry); only when
+            // no active slot is over its guarantee does a requester stop (503 in prompt phase, "length" while generating).
+            // N7 admission (LLAMA_ADMIT_WAIT_MS -> 503) plugs in at launch_slot_with_task() and
+            // SERVER_TASK_TYPE_SLOT_GET (/slots); N7's /slots capacity hint must report guar_i - held_i per slot so a
+            // retrying client knows what fits (B3), keeping this path for unbounded growth refusal (DESIGN 7.1(d)).
             if (ret == 1) {
                 const llama_seq_id oom_seq = llama_elastic_kv_oom_seq(ctx_tgt);
                 if (oom_seq >= 0) {
                     if (try_clear_idle_slots()) { return false; }
-                    const auto mem_tgt = llama_get_memory(ctx_tgt);
-                    const int64_t mapped_pos = (int64_t) llama_elastic_kv_mapped_pos(ctx_tgt);
-                    const int64_t pool_pos   = mapped_pos > 0 ? mapped_pos : (int64_t) n_ctx_slot();
+                    const auto    mem_tgt     = llama_get_memory(ctx_tgt);
+                    const int64_t n_ctx_total = (int64_t) llama_n_ctx(ctx_tgt);
+                    const int64_t mapped_pos  = (int64_t) llama_elastic_kv_mapped_pos(ctx_tgt);
+                    const int64_t pool_pos    = mapped_pos > 0 ? std::min(mapped_pos, n_ctx_total) : n_ctx_total;
                     std::vector<int32_t> pending_toks(slots.size(), 0);
                     std::vector<int32_t> slot_delta(slots.size(), 0);
                     for (const auto & s : slots) {
@@ -10833,123 +10839,114 @@ private:
                             }
                         }
                     }
-                    int32_t n_shared_slots = 0;
-                    int64_t reserved_used  = 0;
-                    int64_t sum_caps       = 0;
-                    int32_t max_res_cap    = 0;
-                    std::vector<int64_t> slot_pos_cur(slots.size(), 0);
-                    for (const auto & s : slots) {
+                    // fork (ELASTICMEM): guarantees in descending reservation order: --slot-ctx cap descending
+                    // (reserved before shared; equal caps when no --slot-ctx), then KV-start time t_kv_nonempty_us
+                    // ascending (oldest first); guar_i = min(cap_i, max(0, avail_pos - sum of caps ranked above it)).
+                    struct slot_guar {
+                        server_slot * slot        = nullptr;
+                        int32_t       id          = -1;
+                        int64_t       res_key     = 0;
+                        int64_t       cap         = 0;
+                        int64_t       held        = 0;
+                        int64_t       kv_since_us = INT64_MAX;
+                        int64_t       guar        = 0;
+                        int64_t       over        = 0;
+                        int32_t       order_idx   = 0;
+                    };
+                    std::vector<int64_t>   slot_pos_cur(slots.size(), 0);
+                    std::vector<slot_guar> active;
+                    int64_t idle_held       = 0;
+                    int32_t n_shared_active = 0;
+                    for (auto & s : slots) {
                         const llama_pos pmax = llama_memory_seq_pos_max(mem_tgt, s.id);
                         slot_pos_cur[s.id] = pmax >= 0 ? (int64_t) (pmax + 1) : 0;
+                        if (!s.is_processing()) {
+                            idle_held += slot_pos_cur[s.id];
+                            continue;
+                        }
+                        if (s.state == SLOT_STATE_WAIT_OTHER ||
+                                (s.task && (s.task->type == SERVER_TASK_TYPE_TTS || s.task->type == SERVER_TASK_TYPE_REALTIME))) {
+                            continue;
+                        }
+                        if (!params_base.slot_ctx.empty() && s.ctx_shared) {
+                            ++n_shared_active;
+                        }
+                        const int64_t kv_us = s.t_kv_nonempty_us > 0 ? s.t_kv_nonempty_us
+                                : (slot_pos_cur[s.id] > 0 ? INT64_MAX - 1 : INT64_MAX);
+                        active.push_back({ &s, s.id, 0, 0, slot_pos_cur[s.id], kv_us, 0, 0, 0 });
+                    }
+                    const int64_t eq_cap = params_base.kv_unified_per_slot > 0 ? (int64_t) n_ctx_slot()
+                            : std::min<int64_t>((int64_t) n_ctx_slot(), n_ctx_total / std::max<int64_t>(1, (int64_t) active.size()));
+                    for (auto & a : active) {
                         if (!params_base.slot_ctx.empty()) {
-                            if (s.ctx_shared) {
-                                ++n_shared_slots;
+                            if (!a.slot->ctx_shared && a.slot->n_ctx_cap > 0) {
+                                a.res_key = (int64_t) a.slot->n_ctx_cap;
+                                a.cap     = (int64_t) a.slot->n_ctx_cap;
                             } else {
-                                reserved_used += slot_pos_cur[s.id];
-                                sum_caps      += s.n_ctx_cap;
-                                max_res_cap    = std::max(max_res_cap, s.n_ctx_cap);
+                                a.res_key = 0;
+                                a.cap     = n_shared_active > 0
+                                        ? std::min<int64_t>((int64_t) n_ctx_slot(), (int64_t) slot_ctx_share_budget / n_shared_active)
+                                        : 0;
                             }
-                        }
-                    }
-                    if (!params_base.slot_ctx.empty() && n_shared_slots > 0) {
-                        sum_caps += slot_ctx_share_budget;
-                    }
-                    // fork (ELASTICMEM): when every requester is under its --slot-ctx reservation, scale each slot's
-                    // share by (physically mappable positions / sum of caps); ties protect the largest-cap slot,
-                    // then stop the requester with the fewest positions held, then newest non-empty KV (never t_admit_us).
-                    bool any_req           = false;
-                    bool all_req_under_res = !params_base.slot_ctx.empty();
-                    for (const auto & s : slots) {
-                        if (!s.is_processing() || slot_delta[s.id] <= 0) { continue; }
-                        any_req = true;
-                        const int64_t pos_after = slot_pos_cur[s.id] + pending_toks[s.id];
-                        const bool    has_res   = !params_base.slot_ctx.empty() && !s.ctx_shared && s.n_ctx_cap > 0;
-                        if (!has_res || pos_after > s.n_ctx_cap) {
-                            all_req_under_res = false;
-                        }
-                    }
-                    if (!any_req && !params_base.slot_ctx.empty()) {
-                        all_req_under_res = true;
-                        for (const auto & s : slots) {
-                            if (!s.is_processing() || s.state == SLOT_STATE_WAIT_OTHER) { continue; }
-                            any_req = true;
-                            const int64_t pos_after = slot_pos_cur[s.id] + pending_toks[s.id];
-                            const bool    has_res   = !s.ctx_shared && s.n_ctx_cap > 0;
-                            if (!has_res || pos_after > s.n_ctx_cap) {
-                                all_req_under_res = false;
-                            }
-                        }
-                    }
-                    const bool scale_shares = any_req && all_req_under_res && sum_caps > 0;
-                    struct victim_rank {
-                        int     over_flag       = 0;
-                        int64_t over            = 0;
-                        int     non_res         = 0;
-                        int     not_largest_cap = 0;
-                        int64_t pos_cur         = 0;
-                        int64_t kv_since_us     = 0;
-                        int64_t task_id         = -1;
-                        int32_t slot_id         = -1;
-                    };
-                    auto higher_victim = [](const victim_rank & a, const victim_rank & b) {
-                        if (a.over_flag       != b.over_flag)       { return a.over_flag       > b.over_flag; }
-                        if (a.over            != b.over)            { return a.over            > b.over; }
-                        if (a.non_res         != b.non_res)         { return a.non_res         > b.non_res; }
-                        if (a.not_largest_cap != b.not_largest_cap) { return a.not_largest_cap > b.not_largest_cap; }
-                        if (a.pos_cur         != b.pos_cur)         { return a.pos_cur         < b.pos_cur; }
-                        if (a.kv_since_us     != b.kv_since_us)     { return a.kv_since_us     > b.kv_since_us; }
-                        if (a.task_id         != b.task_id)         { return a.task_id         > b.task_id; }
-                        return a.slot_id > b.slot_id;
-                    };
-                    auto rank_of = [&](const server_slot & s) -> victim_rank {
-                        const int64_t pos_after = slot_pos_cur[s.id] + pending_toks[s.id];
-                        const bool    has_res   = !params_base.slot_ctx.empty() && !s.ctx_shared && s.n_ctx_cap > 0;
-                        int64_t share = 0;
-                        if (has_res) {
-                            share = scale_shares
-                                    ? std::min<int64_t>(s.n_ctx_cap, (int64_t) ((double) s.n_ctx_cap * (double) pool_pos / (double) sum_caps))
-                                    : (int64_t) s.n_ctx_cap;
-                        } else if (!params_base.slot_ctx.empty() && s.ctx_shared) {
-                            const int64_t rem = std::max<int64_t>(0, pool_pos - reserved_used);
-                            share = n_shared_slots > 0 ? std::min<int64_t>(slot_ctx_share_budget, rem) / n_shared_slots : 0;
                         } else {
-                            share = pool_pos / std::max<int64_t>(1, (int64_t) slots.size());
-                        }
-                        const int64_t over            = std::max<int64_t>(0, pos_after - share);
-                        const bool    under_res       = has_res && pos_after <= s.n_ctx_cap;
-                        const int     not_largest_cap = (has_res && max_res_cap > 0 && s.n_ctx_cap == max_res_cap) ? 0 : 1;
-                        const int64_t kv_since_us     = s.t_kv_nonempty_us > 0 ? s.t_kv_nonempty_us : INT64_MAX;
-                        return { over > 0 ? 1 : 0, over, under_res ? 0 : 1, not_largest_cap, slot_pos_cur[s.id], kv_since_us,
-                                 s.task ? (int64_t) s.task->id : -1, s.id };
-                    };
-                    server_slot * victim = nullptr;
-                    victim_rank   victim_best;
-                    for (auto & s : slots) {
-                        if (!s.is_processing() || slot_delta[s.id] <= 0) { continue; }
-                        const victim_rank r = rank_of(s);
-                        if (victim == nullptr || higher_victim(r, victim_best)) {
-                            victim = &s; victim_best = r;
+                            a.res_key = eq_cap;
+                            a.cap     = eq_cap;
                         }
                     }
-                    if (victim == nullptr) {
+                    std::sort(active.begin(), active.end(), [](const slot_guar & a, const slot_guar & b) {
+                        if (a.res_key     != b.res_key)     { return a.res_key     > b.res_key; }
+                        if (a.kv_since_us != b.kv_since_us) { return a.kv_since_us < b.kv_since_us; }
+                        if (a.slot->t_admit_us != b.slot->t_admit_us) { return a.slot->t_admit_us < b.slot->t_admit_us; }
+                        const int64_t ta = a.slot->task ? (int64_t) a.slot->task->id : INT64_MAX;
+                        const int64_t tb = b.slot->task ? (int64_t) b.slot->task->id : INT64_MAX;
+                        if (ta != tb) { return ta < tb; }
+                        return a.id < b.id;
+                    });
+                    const int64_t     avail_pos  = std::max<int64_t>(0, pool_pos - idle_held);
+                    int64_t           caps_above = 0;
+                    const slot_guar * best_over  = nullptr;
+                    const slot_guar * best_req   = nullptr;
+                    for (size_t idx = 0; idx < active.size(); ++idx) {
+                        auto & a = active[idx];
+                        a.order_idx = (int32_t) idx;
+                        a.guar      = std::min(a.cap, std::max<int64_t>(0, avail_pos - caps_above));
+                        a.over      = std::max<int64_t>(0, a.held - a.guar);
+                        caps_above += a.cap;
+                        if (a.over > 0 && (best_over == nullptr || a.over > best_over->over ||
+                                (a.over == best_over->over && a.order_idx > best_over->order_idx))) {
+                            best_over = &a;
+                        }
+                        if (slot_delta[a.id] > 0) {
+                            const int64_t oa = std::max<int64_t>(0, a.held + (int64_t) pending_toks[a.id] - a.guar);
+                            const int64_t ob = best_req ? std::max<int64_t>(0, best_req->held + (int64_t) pending_toks[best_req->id] - best_req->guar) : -1;
+                            if (best_req == nullptr || oa > ob || (oa == ob && a.order_idx > best_req->order_idx)) {
+                                best_req = &a;
+                            }
+                        }
+                    }
+                    // fork (ELASTICMEM): never stop a slot under its guarantee while any active slot is over its own.
+                    const slot_guar * pick = best_over != nullptr ? best_over : best_req;
+                    if (pick == nullptr && !active.empty()) {
                         SRV_WRN("[ELASTICKV-MU] no requester slot matched oom seq %d; selecting slot with largest pending growth\n",
                                 (int) oom_seq);
-                        int32_t best_pending = -1;
-                        for (auto & s : slots) {
-                            if (!s.is_processing() || s.state == SLOT_STATE_WAIT_OTHER) { continue; }
-                            const victim_rank r = rank_of(s);
-                            if (victim == nullptr || pending_toks[s.id] > best_pending ||
-                                    (pending_toks[s.id] == best_pending && higher_victim(r, victim_best))) {
-                                victim = &s; best_pending = pending_toks[s.id]; victim_best = r;
+                        for (const auto & a : active) {
+                            if (pick == nullptr || pending_toks[a.id] > pending_toks[pick->id] ||
+                                    (pending_toks[a.id] == pending_toks[pick->id] && a.order_idx > pick->order_idx)) {
+                                pick = &a;
                             }
                         }
                     }
+                    server_slot * victim      = pick != nullptr ? pick->slot : nullptr;
+                    const int64_t victim_guar = pick != nullptr ? pick->guar : 0;
+                    const int64_t victim_over = pick != nullptr ? pick->over : 0;
                     if (victim != nullptr) {
                         const int32_t stop_id    = victim->id;
                         const int32_t n_pos      = (int32_t) slot_pos_cur[stop_id];
                         const bool    generating = victim->state == SLOT_STATE_GENERATING;
-                        SRV_WRN("[ELASTICKV-MU] slot %d stopped (%s) at %d positions: no VRAM for its next records (other slots continue)\n",
-                                stop_id, generating ? "length" : "503 unavailable", n_pos);
+                        SRV_WRN("[ELASTICKV-MU] slot %d stopped (%s) at %d positions (guar %" PRId64 ", over %" PRId64 ", pool %" PRId64 "): %s (other slots continue)\n",
+                                stop_id, generating ? "length" : "503 unavailable", n_pos,
+                                victim_guar, victim_over, avail_pos,
+                                victim_over > 0 ? "most over guarantee" : "no VRAM for next records");
                         if (!victim->prompt.tokens.has_mtmd && n_pos < victim->prompt.n_tokens()) {
                             victim->prompt.tokens.keep_first((size_t) n_pos);
                         }
