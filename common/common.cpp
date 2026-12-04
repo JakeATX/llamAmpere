@@ -1468,65 +1468,106 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
                                std::find(params.speculative.types.begin(), params.speculative.types.end(),
             COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE) != params.speculative.types.end();
 
-        common_params params_dft = common_base_params_to_speculative(params);
-
-        // Match common_speculative_init_result's separate-file MTP expert placement.
-        const char * shared_experts = std::getenv("GGML_MOE_CACHE_MTP_SHARED");
-        if (has_draft && spec_mtp && shared_experts && strcmp(shared_experts, "1") == 0) {
-            if (!params_dft.tensor_buft_overrides.empty() && params_dft.tensor_buft_overrides.back().pattern == nullptr) {
-                params_dft.tensor_buft_overrides.pop_back();
-            }
-            params_dft.tensor_buft_overrides.insert(params_dft.tensor_buft_overrides.begin(), llm_ffn_exps_cpu_override());
-            params_dft.tensor_buft_overrides.push_back({nullptr, nullptr});
-        }
-        auto mparams_dft = common_model_params_to_llama(params_dft);
-        // [LAYERDRAFT] book the drafter on the card it will load on
-        std::vector<ggml_backend_dev_t> pin_devs_dft;
-        std::vector<float>              pin_split_dft;
-        common_speculative_mtp_pin_fit(params_dft, mparams_dft, pin_devs_dft, pin_split_dft);
-        auto cparams_dft = common_context_params_to_llama(params_dft);
-        if (spec_mtp) {
-            cparams_dft.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
-            // as in common_speculative_init_result: the window applies to the MTP head, not to a separate draft model
-            if (!has_draft) {
-                common_speculative_mtp_cparams(params_dft, cparams_dft);
-            }
-        } else if (has_draft && std::find(params.speculative.types.begin(), params.speculative.types.end(),
-                COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) != params.speculative.types.end()) {
-            // fork (DSPARKWIN): the fit measures the drafter with its ring, as common_speculative_init_result builds it
-            common_speculative_dspark_cparams(params_dft, cparams_dft);
-        }
-        cparams_dft.n_rs_seq = 0;
-
-        // an MTP context borrows the target's compute buffers unless LLAMA_SHARED_COMPUTE=0 (see llama_context)
-        const char * shared_compute_env = std::getenv("LLAMA_SHARED_COMPUTE");
-        const bool   shared_compute     = shared_compute_env == nullptr || shared_compute_env[0] != '0';
-
-        const common_fit_extra_model extra = {
-            /*.paths_model    =*/ params_dft.model.get_paths(),
-            /*.mparams        =*/ &mparams_dft,
-            /*.cparams        =*/ &cparams_dft,
-            /*.shares_model   =*/ !has_draft, // an MTP context runs on the weights of the main model
-            /*.shares_compute =*/ spec_mtp && shared_compute,
-        };
-
         bool fit_margins_verified = false;
         size_t verified_free_min = 0;
         size_t extra_device_bytes = 0;
-        const common_params_fit_status fit_status = common_fit_params(
-            params.model.get_paths(), &mparams, &cparams,
-            params.tensor_split,
-            params.tensor_buft_overrides.data(),
-            // fork (INKSMALL2): *ink presets cache experts in llama_moe_cache (sized after the fit from what it leaves
-            // free); the provider pool allocates nothing there, so its 1 GiB minimum must not fail the 8 GB boot fit.
-            // 24ink keeps every expert on the GPU and takes the default path.
-            ncmoe_auto || (string_ends_with(params.card_preset, "ink") && params.card_preset != "24ink") ? nullptr : &params.moe_cache,
-            fit_targets.data(),
-            params.fit_params_min_ctx,
-            has_draft || spec_mtp ? &extra : nullptr,
-            params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR,
-            &fit_margins_verified, params.card_preset_ctx_default ? cparams.n_ctx : 0, params.card_preset_fit_target,
-            params.card_preset_fit_target ? &verified_free_min : nullptr, has_draft ? &extra_device_bytes : nullptr);
+        // fork (MULTI08-WIN0 default): one fit run = the draft cparams from the current params + common_fit_params
+        auto run_fit = [&]() -> common_params_fit_status {
+            fit_margins_verified = false;
+            verified_free_min = 0;
+            extra_device_bytes = 0;
+            common_params params_dft = common_base_params_to_speculative(params);
+
+            // Match common_speculative_init_result's separate-file MTP expert placement.
+            const char * shared_experts = std::getenv("GGML_MOE_CACHE_MTP_SHARED");
+            if (has_draft && spec_mtp && shared_experts && strcmp(shared_experts, "1") == 0) {
+                if (!params_dft.tensor_buft_overrides.empty() && params_dft.tensor_buft_overrides.back().pattern == nullptr) {
+                    params_dft.tensor_buft_overrides.pop_back();
+                }
+                params_dft.tensor_buft_overrides.insert(params_dft.tensor_buft_overrides.begin(), llm_ffn_exps_cpu_override());
+                params_dft.tensor_buft_overrides.push_back({nullptr, nullptr});
+            }
+            auto mparams_dft = common_model_params_to_llama(params_dft);
+            // [LAYERDRAFT] book the drafter on the card it will load on
+            std::vector<ggml_backend_dev_t> pin_devs_dft;
+            std::vector<float>              pin_split_dft;
+            common_speculative_mtp_pin_fit(params_dft, mparams_dft, pin_devs_dft, pin_split_dft);
+            auto cparams_dft = common_context_params_to_llama(params_dft);
+            if (spec_mtp) {
+                cparams_dft.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+                // as in common_speculative_init_result: the window applies to the MTP head, not to a separate draft model
+                if (!has_draft) {
+                    common_speculative_mtp_cparams(params_dft, cparams_dft);
+                }
+            } else if (has_draft && std::find(params.speculative.types.begin(), params.speculative.types.end(),
+                    COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) != params.speculative.types.end()) {
+                // fork (DSPARKWIN): the fit measures the drafter with its ring, as common_speculative_init_result builds it
+                common_speculative_dspark_cparams(params_dft, cparams_dft);
+            }
+            cparams_dft.n_rs_seq = 0;
+
+            // an MTP context borrows the target's compute buffers unless LLAMA_SHARED_COMPUTE=0 (see llama_context)
+            const char * shared_compute_env = std::getenv("LLAMA_SHARED_COMPUTE");
+            const bool   shared_compute     = shared_compute_env == nullptr || shared_compute_env[0] != '0';
+
+            const common_fit_extra_model extra = {
+                /*.paths_model    =*/ params_dft.model.get_paths(),
+                /*.mparams        =*/ &mparams_dft,
+                /*.cparams        =*/ &cparams_dft,
+                /*.shares_model   =*/ !has_draft, // an MTP context runs on the weights of the main model
+                /*.shares_compute =*/ spec_mtp && shared_compute,
+            };
+
+            return common_fit_params(
+                params.model.get_paths(), &mparams, &cparams,
+                params.tensor_split,
+                params.tensor_buft_overrides.data(),
+                // fork (INKSMALL2): *ink presets cache experts in llama_moe_cache (sized after the fit from what it leaves
+                // free); the provider pool allocates nothing there, so its 1 GiB minimum must not fail the 8 GB boot fit.
+                // 24ink keeps every expert on the GPU and takes the default path.
+                ncmoe_auto || (string_ends_with(params.card_preset, "ink") && params.card_preset != "24ink") ? nullptr : &params.moe_cache,
+                fit_targets.data(),
+                params.fit_params_min_ctx,
+                has_draft || spec_mtp ? &extra : nullptr,
+                params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR,
+                &fit_margins_verified, params.card_preset_ctx_default ? cparams.n_ctx : 0, params.card_preset_fit_target,
+                params.card_preset_fit_target ? &verified_free_min : nullptr, has_draft ? &extra_device_bytes : nullptr);
+        };
+        common_params_fit_status fit_status = run_fit();
+        // fork (MULTI08-WIN0 default, 12-03): 24dense with several slots drafts with window 0 by default (arg.cpp). Keep it
+        // only when the fit with that draft KV still proves the margin at the same context and GPU layers; otherwise go
+        // back to the preset window (pre-fit state restored, fit rerun) and say why. LLAMA_PRESET_MU_WIN0=off skips both.
+        if (params.mu_win0_fallback_window > 0 && params.speculative.draft.attn_window == 0 && (has_draft || spec_mtp)) {
+            const bool win0_fits = fit_status == COMMON_PARAMS_FIT_STATUS_SUCCESS && fit_margins_verified &&
+                cparams.n_ctx >= cparams_before.n_ctx && mparams.n_gpu_layers == mparams_before.n_gpu_layers;
+            if (win0_fits) {
+                COM_INF("card preset 24dense, %d slots: draft window 0 fits (ctx %u kept, margin verified)\n",
+                        params.n_parallel, cparams.n_ctx);
+            } else {
+                COM_WRN("card preset 24dense, %d slots: draft window 0 does not fit (fit %s, margin %s, ctx %u -> %u, gpu layers %d -> %d); "
+                        "back to draft window %d\n", params.n_parallel,
+                        fit_status == COMMON_PARAMS_FIT_STATUS_SUCCESS ? "ok" : "failed",
+                        fit_margins_verified ? "verified" : "not verified", cparams_before.n_ctx, cparams.n_ctx,
+                        mparams_before.n_gpu_layers, mparams.n_gpu_layers, params.mu_win0_fallback_window);
+                mparams = mparams_before;
+                cparams = cparams_before;
+                std::copy(tensor_split_before.begin(), tensor_split_before.end(), params.tensor_split);
+                params.tensor_buft_overrides = tbo_before;
+                params.moe_cache = moe_cache_before;
+                mparams.tensor_split = params.tensor_split;
+                mparams.tensor_buft_overrides = params.tensor_buft_overrides.empty()
+                    ? nullptr : params.tensor_buft_overrides.data();
+                params.speculative.draft.attn_window = params.mu_win0_fallback_window;
+                const std::string win0_flag = " --spec-draft-window 0";
+                const size_t pos = params.card_preset_flags.find(win0_flag);
+                if (pos != std::string::npos) {
+                    params.card_preset_flags.replace(pos, win0_flag.size(),
+                        " --spec-draft-window " + std::to_string(params.mu_win0_fallback_window));
+                }
+                fit_status = run_fit();
+            }
+            params.mu_win0_fallback_window = -1;
+        }
         if (fit_status == COMMON_PARAMS_FIT_STATUS_SUCCESS && has_draft && extra_device_bytes > 0 &&
                 params.moe_cache_size == 0 && common_moe_cache_auto_reserve_is_default()) {
             // fork (DFIT): the drafter loads after the target context; leave the fit's measurement of its weights + KV +
@@ -1587,6 +1628,14 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
             COM_INF("--n-cpu-moe auto: fitted -ngl %d (-1 = all layers), %d of those layers keep (part of) their FFN/experts in the CPU\n",
                 mparams.n_gpu_layers, n_cpu_layers);
         }
+    }
+    // fork (MULTI08-WIN0 default): the fit did not run (-fit off), so nothing proved the window-0 draft KV fits: keep the preset window
+    if (params.mu_win0_fallback_window > 0 && params.speculative.draft.attn_window == 0) {
+        COM_WRN("card preset 24dense, %d slots: the fit did not check the draft KV (fit off or skipped, or no drafter); "
+                "draft window %d kept (the LLAMA_PRESET_MU_WIN0 default needs the device-memory fit)\n",
+                params.n_parallel, params.mu_win0_fallback_window);
+        params.speculative.draft.attn_window = params.mu_win0_fallback_window;
+        params.mu_win0_fallback_window = -1;
     }
 }
 

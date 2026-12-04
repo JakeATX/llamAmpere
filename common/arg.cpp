@@ -1406,23 +1406,37 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
                     params.speculative.draft.n_max,
                     params.n_ubatch);
         }
-        // fork (MULTI08-WIN0) LLAMA_PRESET_MU_WIN0=N (default off; unset or 0 = the preset's window 4096): 24dense with
-        // N or more slots drafts with full attention (window 0); N = 1 or 2 means every multi-user slot count. Measured at
-        // 4 users only (acceptance +9.2%, speed +1.0%), so the default flip waits for its own gate. An explicit
-        // --spec-draft-window (flag or environment) still wins; one slot is the block above. GDN replay, depth and ubatch
-        // keep their multi-user values. The draft KV is no longer a 4096 ring: check the fit line when this is on.
+        // fork (MULTI08-WIN0, default on 12-03 by the auto lossless-speedup rule; drafter-only change, target output
+        // unchanged): 24dense with N or more slots drafts with full attention (window 0). LLAMA_PRESET_MU_WIN0 unset =
+        // N 2 (every multi-user slot count), as on / true / yes; =N (N > 0) sets the slot threshold; =off / 0 / false / no
+        // = the preset's window (4096). With -fit off nothing checks the draft KV, so the preset window stays (common_init).
+        // Evidence: HOME 2 users x 100K +10.28%.
+        // COORD also cites Taichi 4 users x 28K +15.15% (not checked here; an earlier 4-user row measured +1.0%), so the
+        // 2-user x 100K gate row decides whether the default stays.
+        // The draft KV is no longer a 4096 ring, so common_init checks the fit: when the fit cannot keep the preset
+        // context (or the margin) with the window-0 draft KV, it goes back to the preset window and logs why.
+        // An explicit --spec-draft-window (flag or environment) still wins; one slot is the block above.
         if (params.card_preset == "24dense" && params.n_parallel > 1 && !explicit_or_env("--spec-draft-window")) {
-            const char * win0     = std::getenv("LLAMA_PRESET_MU_WIN0");
-            const int    n_slots  = win0 ? std::atoi(win0) : 0;
+            const char * win0 = std::getenv("LLAMA_PRESET_MU_WIN0");
+            std::string  v    = win0 ? win0 : "";
+            std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) { return (char) std::tolower(c); });
+            const bool off     = v == "off" || v == "0" || v == "false" || v == "no";
+            const bool on      = v.empty() || v == "on" || v == "true" || v == "yes";
+            const int  n_slots = off ? 0 : (on ? 2 : std::max(0, std::atoi(v.c_str())));
             if (n_slots > 0 && params.n_parallel >= n_slots) {
-                const std::string preset_win = " --spec-draft-window " + std::to_string(params.speculative.draft.attn_window);
+                const int prev = params.speculative.draft.attn_window;
+                const std::string preset_win = " --spec-draft-window " + std::to_string(prev);
                 const size_t pos = params.card_preset_flags.find(preset_win);
                 if (pos != std::string::npos) {
                     params.card_preset_flags.replace(pos, preset_win.size(), " --spec-draft-window 0");
                 }
-                LOG_INF("card preset 24dense, %d slots: draft window %d -> 0 (LLAMA_PRESET_MU_WIN0=%d)\n",
-                        params.n_parallel, params.speculative.draft.attn_window, n_slots);
+                LOG_INF("card preset 24dense, %d slots: draft window %d -> 0 (%s; LLAMA_PRESET_MU_WIN0=off keeps %d)\n",
+                        params.n_parallel, prev, win0 ? "LLAMA_PRESET_MU_WIN0" : "default", prev);
                 params.speculative.draft.attn_window = 0;
+                params.mu_win0_fallback_window = prev > 0 ? prev : -1;
+            } else if (params.n_parallel > 1) {
+                LOG_INF("card preset 24dense, %d slots: draft window %d kept (LLAMA_PRESET_MU_WIN0=%s)\n",
+                        params.n_parallel, params.speculative.draft.attn_window, win0 ? win0 : "");
             }
         }
     }
