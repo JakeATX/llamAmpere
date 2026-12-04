@@ -10418,6 +10418,7 @@ struct test_ink_pfconv : public test_case {
 
     size_t max_tensors() override { return 512; }
     bool run_whole_graph() override { return true; }
+    bool handles_skipped_ids() override { return true; } // ids come from argsort_top_k (always valid, never -1)
     bool dump_hash() override { return true; }
     std::vector<ggml_tensor *> fusion_test_nodes() override { return check_nodes; }
 
@@ -23399,6 +23400,7 @@ struct test_q4p_side : public test_case {
     std::string op_desc(ggml_tensor *) override { return "Q4P_SIDE"; }
     std::string vars() override { return VARS_TO_STR5(mode, n_tokens, n_seqs, w_type, split_in); }
     bool run_whole_graph() override { return true; }
+    bool handles_skipped_ids() override { return true; } // ids come from argsort_top_k (always valid, never -1)
     bool dump_hash() override { return true; }
     int  graph_replays() override { return 4; }
     double max_nmse_err() override { return 5e-4; }
@@ -23706,36 +23708,59 @@ struct test_q4p_side : public test_case {
                 ggml_build_forward_expand(gf_s, out_s);
             }
 
-            ggml_backend_sched_t sched = ggml_backend_sched_new(&backend, nullptr, 1, GGML_DEFAULT_GRAPH_SIZE, false, false);
-            if (!ggml_backend_sched_alloc_graph(sched, gf_s)) {
-                printf("[Q4P_SIDE] sched alloc failed ");
-                ok = false;
-            }
-            for (int r = 0; ok && r < 4; ++r) {
-                if (ggml_backend_sched_graph_compute(sched, gf_s) != GGML_STATUS_SUCCESS) {
-                    printf("[Q4P_SIDE] sched compute failed (round %d) ", r);
+            ggml_backend_t be_cpu = nullptr;
+            ggml_backend_t backends[2] = { backend, nullptr };
+            int n_backends = 1;
+            if (ggml_backend_dev_type(ggml_backend_get_device(backend)) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                ggml_backend_dev_t dev_cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+                be_cpu = dev_cpu ? ggml_backend_dev_init(dev_cpu, nullptr) : nullptr;
+                if (!be_cpu) {
+                    printf("[Q4P_SIDE] missing CPU backend for sched ");
                     ok = false;
+                } else {
+                    backends[1] = be_cpu;
+                    n_backends = 2;
                 }
             }
             if (ok) {
-                const std::vector<float> f_dir = tensor_to_float(out_t);
-                const std::vector<float> f_sch = tensor_to_float(out_s);
-                for (size_t i = 0; i < f_sch.size(); ++i) {
-                    if (std::isnan(f_sch[i]) || std::isinf(f_sch[i])) {
-                        printf("[Q4P_SIDE] sched non-finite at %zu ", i);
+                ggml_backend_sched_t sched = ggml_backend_sched_new(backends, nullptr, n_backends, GGML_DEFAULT_GRAPH_SIZE, false, true);
+                if (!ggml_backend_sched_alloc_graph(sched, gf_s)) {
+                    printf("[Q4P_SIDE] sched alloc failed ");
+                    ok = false;
+                } else if (ggml_backend_sched_get_n_splits(sched) != 1 || ggml_backend_sched_get_tensor_backend(sched, out_s) != backend) {
+                    printf("[Q4P_SIDE] sched did not run as 1 split on %s (splits=%d) ",
+                           ggml_backend_name(backend), ggml_backend_sched_get_n_splits(sched));
+                    ok = false;
+                }
+                for (int r = 0; ok && r < 4; ++r) {
+                    if (ggml_backend_sched_graph_compute(sched, gf_s) != GGML_STATUS_SUCCESS) {
+                        printf("[Q4P_SIDE] sched compute failed (round %d) ", r);
                         ok = false;
-                        break;
                     }
                 }
                 if (ok) {
-                    const double e = nmse(f_dir.data(), f_sch.data(), f_dir.size());
-                    if (e > 1e-6) {
-                        printf("[Q4P_SIDE] sched vs direct NMSE = %.9f > 1e-6 ", e);
-                        ok = false;
+                    const std::vector<float> f_dir = tensor_to_float(out_t);
+                    const std::vector<float> f_sch = tensor_to_float(out_s);
+                    for (size_t i = 0; i < f_sch.size(); ++i) {
+                        if (std::isnan(f_sch[i]) || std::isinf(f_sch[i])) {
+                            printf("[Q4P_SIDE] sched non-finite at %zu ", i);
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if (ok) {
+                        const double e = nmse(f_dir.data(), f_sch.data(), f_dir.size());
+                        if (e > 1e-6) {
+                            printf("[Q4P_SIDE] sched vs direct NMSE = %.9f > 1e-6 ", e);
+                            ok = false;
+                        }
                     }
                 }
+                ggml_backend_sched_free(sched);
             }
-            ggml_backend_sched_free(sched);
+            if (be_cpu) {
+                ggml_backend_free(be_cpu);
+            }
         }
         if (buf_in) { ggml_backend_buffer_free(buf_in); }
         if (buf_w)  { ggml_backend_buffer_free(buf_w); }
@@ -24001,10 +24026,15 @@ struct test_q4p_qsatopk_select : public test_case {
         std::vector<int32_t> got((size_t) ggml_nelements(t_packed));
         ggml_backend_tensor_get(t_packed, got.data(), 0, ggml_nbytes(t_packed));
 
-        // 1. On CUDA, verify top_k is bit-for-bit identical to exact lowest-index tie-breaking reference
-        //    (matching topk_ampere_reg_kernel semantics: -0.0f == +0.0f, NaN < -Inf, ascending indices).
+        // 1. On CUDA with Q4P_QSATOPK or TOPK_AMPERE, verify top_k is bit-for-bit identical to exact lowest-index
+        //    tie-breaking reference (matching topk_ampere_reg_kernel semantics: -0.0f == +0.0f, NaN < -Inf, ascending).
+        const char * env_q4p = std::getenv("GGML_CUDA_Q4P_QSATOPK");
+        const bool q4p_on = is_cuda && env_q4p && env_q4p[0] != '\0' && std::strcmp(env_q4p, "0") != 0 &&
+                            std::strcmp(env_q4p, "off") != 0 && std::strcmp(env_q4p, "false") != 0 && std::strcmp(env_q4p, "no") != 0;
+        const char * env_amp = std::getenv("GGML_CUDA_TOPK_AMPERE");
+        const bool amp_on = is_cuda && env_amp && std::atoi(env_amp) != 0;
         std::vector<int32_t> ref_tk = tk;
-        if (is_cuda) {
+        if (q4p_on || amp_on) {
             std::vector<int32_t> order((size_t) n_pick);
             for (int64_t r = 0; r < n_q; ++r) {
                 const float * srow = sc.data() + (size_t) r * (size_t) n_pick;
@@ -24386,6 +24416,176 @@ struct test_q4p_qsatopk_attn : public test_case {
                                (long long) s, (long long) h, (long long) d, out[base + (size_t) d]);
                         return false;
                     }
+                }
+            }
+        }
+        return true;
+    }
+};
+
+// [Q4P_QSATOPK] Multi-CTA exact radix split top-k for wide rows (ncols > 32768, k <= 64):
+// covers 248K verify and 65K draft vocab logits that otherwise hit 1-CTA/row topk_ampere_stream_kernel.
+struct test_q4p_qsatopk_vocab : public test_case {
+    const int64_t ncols;
+    const int64_t nrows;
+    const int32_t k;
+    const int     pattern; // 0=distinct, 1=ties+-0.0f+-Inf+NaN across tile seams, 2=uniform+all-NaN+partial ties
+    int           replay_idx = 0;
+
+    ggml_tensor * t_src = nullptr;
+    ggml_tensor * t_out = nullptr;
+
+    std::string op_desc(ggml_tensor *) override { return "Q4P_QSATOPK"; }
+    std::string vars() override { return "kind=vocab," + VARS_TO_STR4(ncols, nrows, k, pattern); }
+    bool run_whole_graph() override { return true; }
+    int  graph_replays() override { return 4; }
+    double max_err() override { return 0.0; }
+
+    // GGML_OP_TOP_K is unordered across backends; exact verification runs in verify_backend_result().
+    double err(const float * a, const float * b, size_t n) override {
+        GGML_UNUSED_VARS(a, b, n);
+        return 0.0;
+    }
+
+    bool deterministic(ggml_backend_t backend) override {
+        const char * name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)));
+        return strcmp(name, "CUDA") == 0;
+    }
+
+    test_q4p_qsatopk_vocab(int64_t ncols, int64_t nrows, int32_t k, int pattern)
+        : ncols(ncols), nrows(nrows), k(k), pattern(pattern) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        replay_idx = 0;
+        t_src = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ncols, nrows);
+        ggml_set_name(t_src, "logits");
+        t_out = ggml_top_k(ctx, t_src, k);
+        ggml_set_name(t_out, "top_k");
+        ggml_set_output(t_out);
+        return t_out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        const int rep = replay_idx++;
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE) {
+                continue;
+            }
+            std::vector<float> data((size_t) (ncols * nrows));
+            for (int64_t r = 0; r < nrows; ++r) {
+                float * row = data.data() + (size_t) r * (size_t) ncols;
+                const uint32_t seed = (uint32_t) (0x9e3779b9u * (uint32_t) (r + 1 + 17 * rep + 97 * pattern));
+                if (pattern == 0) {
+                    // Strictly distinct finite values (no threshold ties) with winners spread across tiles
+                    for (int64_t c = 0; c < ncols; ++c) {
+                        const uint32_t h = ((uint32_t) c * 2654435761u) ^ seed;
+                        row[c] = -10.0f + (float) (h & 0x00ffffffu) * (20.0f / 16777216.0f);
+                    }
+                    // Plant k strictly distinct top winners across different tiles including tail
+                    for (int32_t j = 0; j < k; ++j) {
+                        const int64_t pos = ((int64_t) (j * 7919 + rep * 1031 + r * 313)) % ncols;
+                        row[pos] = 25.0f + (float) (j + 1) * 0.25f;
+                    }
+                } else if (pattern == 1) {
+                    // Ties at +0.0f / -0.0f across tile seams, plus -Inf, +Inf, and +/-NaN
+                    for (int64_t c = 0; c < ncols; ++c) {
+                        if ((c + r + rep) % 13 == 0) {
+                            row[c] = std::numeric_limits<float>::quiet_NaN();
+                        } else if ((c + r + rep) % 13 == 1) {
+                            row[c] = -std::numeric_limits<float>::quiet_NaN();
+                        } else if ((c + r + rep) % 13 == 2) {
+                            row[c] = -INFINITY;
+                        } else if ((c % 2048) == 0 || (c % 2048) == 2047) {
+                            row[c] = ((c / 2048) & 1) ? -0.0f : 0.0f;
+                        } else {
+                            row[c] = -1.0f - (float) ((c + r) & 255) * 0.01f;
+                        }
+                    }
+                    // Plant k/3 strict winners above 0.0f so the rest come from the +/-0.0f tie pool
+                    for (int32_t j = 0; j < k / 3; ++j) {
+                        const int64_t pos = std::min<int64_t>(ncols - 1, (int64_t) j * 4096 + (rep * 137 + r * 29) % 1024);
+                        row[pos] = 3.0f + (float) j;
+                    }
+                } else {
+                    // Row 0: uniform constant; Row 1: all NaN (checks col >= 0 vs padding -1); others: heavy ties
+                    if (r % 2 == 0) {
+                        const float v = (rep & 1) ? -0.0f : 1.5f;
+                        std::fill(row, row + ncols, v);
+                    } else {
+                        for (int64_t c = 0; c < ncols; ++c) {
+                            row[c] = (c & 1) ? -std::numeric_limits<float>::quiet_NaN()
+                                             :  std::numeric_limits<float>::quiet_NaN();
+                        }
+                    }
+                }
+            }
+            ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(float));
+        }
+    }
+
+    static uint32_t q4p_ref_ord_key(const float v) {
+        uint32_t b = 0;
+        std::memcpy(&b, &v, sizeof(b));
+        if ((b & 0x7fffffffu) > 0x7f800000u) {
+            return 0u;
+        }
+        b = (b == 0x80000000u) ? 0u : b;
+        return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+    }
+
+    bool verify_backend_result(ggml_backend_t backend) override {
+        const char * reg_name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)));
+        const bool is_cuda = reg_name && std::strcmp(reg_name, "CUDA") == 0;
+        const char * env = std::getenv("GGML_CUDA_Q4P_QSATOPK");
+        const bool q4p_on = is_cuda && env && env[0] != '\0' && std::strcmp(env, "0") != 0 &&
+                            std::strcmp(env, "off") != 0 && std::strcmp(env, "false") != 0 && std::strcmp(env, "no") != 0;
+        const char * env_amp = std::getenv("GGML_CUDA_TOPK_AMPERE");
+        const bool amp_on = is_cuda && env_amp && std::atoi(env_amp) != 0;
+        const bool strict_ampere = q4p_on || amp_on;
+
+        std::vector<float>   src((size_t) (ncols * nrows));
+        std::vector<int32_t> got((size_t) (k * nrows));
+        ggml_backend_tensor_get(t_src, src.data(), 0, src.size() * sizeof(float));
+        ggml_backend_tensor_get(t_out, got.data(), 0, got.size() * sizeof(int32_t));
+
+        std::vector<std::pair<uint32_t, int32_t>> items((size_t) ncols);
+        for (int64_t r = 0; r < nrows; ++r) {
+            const float * row = src.data() + (size_t) r * (size_t) ncols;
+            for (int64_t c = 0; c < ncols; ++c) {
+                items[(size_t) c] = { q4p_ref_ord_key(row[c]), (int32_t) c };
+            }
+            auto cmp = [](const std::pair<uint32_t, int32_t> & a, const std::pair<uint32_t, int32_t> & b) {
+                return a.first != b.first ? a.first > b.first : a.second < b.second;
+            };
+            std::nth_element(items.begin(), items.begin() + k, items.end(), cmp);
+            std::vector<int32_t> ref((size_t) k);
+            for (int32_t i = 0; i < k; ++i) {
+                ref[(size_t) i] = items[(size_t) i].second;
+            }
+            std::sort(ref.begin(), ref.end());
+
+            const int32_t * gr = got.data() + (size_t) r * (size_t) k;
+            if (strict_ampere) {
+                for (int32_t i = 0; i < k; ++i) {
+                    if (gr[i] != ref[(size_t) i]) {
+                        printf("[Q4P_QSATOPK] vocab top_k mismatch r=%lld i=%d got=%d ref=%d ",
+                               (long long) r, i, gr[i], ref[(size_t) i]);
+                        return false;
+                    }
+                }
+            } else {
+                std::vector<int32_t> gs(gr, gr + k);
+                std::sort(gs.begin(), gs.end());
+                for (int32_t i = 0; i < k; ++i) {
+                    if (gs[(size_t) i] < 0 || gs[(size_t) i] >= ncols || (i > 0 && gs[(size_t) i] == gs[(size_t) (i - 1)])) {
+                        printf("[Q4P_QSATOPK] vocab top_k invalid/dup idx r=%lld i=%d val=%d ",
+                               (long long) r, i, gs[(size_t) i]);
+                        return false;
+                    }
+                }
+                if (pattern == 0 && gs != ref) {
+                    printf("[Q4P_QSATOPK] vocab top_k set mismatch on distinct pattern r=%lld ", (long long) r);
+                    return false;
                 }
             }
         }
@@ -26151,6 +26351,7 @@ struct test_ink_dyn : public test_case {
     std::string op_desc(ggml_tensor *) override { return "INKDYN"; }
     std::string vars() override { return VARS_TO_STR7(ch, hs, M, n_seqs, K, n_units, tap_4d); }
     bool run_whole_graph() override { return true; }
+    bool handles_skipped_ids() override { return true; } // ids come from argsort_top_k (always valid, never -1)
     bool dump_hash() override { return true; }
     size_t max_tensors() override { return 512; }
     std::vector<ggml_tensor *> fusion_test_nodes() override { return checked; }
@@ -35831,6 +36032,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_q4p_qsatopk_attn(  8192, 4, 512, 4, 4, true, GGML_TYPE_TQ6_0, true,  true, false, 0));
     test_cases.emplace_back(new test_q4p_qsatopk_attn(  8192, 4, 256, 4, 4, true, GGML_TYPE_F16,   false, true, false, 1));
     test_cases.emplace_back(new test_q4p_qsatopk_attn(  8192, 4, 256, 2, 2, true, GGML_TYPE_TQ6_0, true,  true, false, 2));
+
+    // 4) Multi-CTA exact radix split top-k for wide vocab logits (248K verify / 65K draft shortlist, ties/NaN/partial tile)
+    test_cases.emplace_back(new test_q4p_qsatopk_vocab(248320, 1, 20, 0));
+    test_cases.emplace_back(new test_q4p_qsatopk_vocab(248320, 4, 20, 0));
+    test_cases.emplace_back(new test_q4p_qsatopk_vocab(248320, 4, 20, 1));
+    test_cases.emplace_back(new test_q4p_qsatopk_vocab(248320, 2, 32, 2));
+    test_cases.emplace_back(new test_q4p_qsatopk_vocab( 65536, 1, 20, 0));
+    test_cases.emplace_back(new test_q4p_qsatopk_vocab( 65536, 2, 64, 1));
+    test_cases.emplace_back(new test_q4p_qsatopk_vocab( 65540, 2, 20, 1));
 
     return test_cases;
 }
