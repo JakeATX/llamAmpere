@@ -104,7 +104,7 @@ static bool q4p_ew_tensor_span(const ggml_tensor * t, uintptr_t & begin, uintptr
         span += (size_t) (t->ne[d] - 1) * t->nb[d];
     }
     if (t->buffer != nullptr && t->view_src == nullptr) {
-        span = std::max(span, ggml_backend_buft_get_alloc_size(t->buffer->buft, t));
+        span = std::max(span, ggml_backend_buft_get_alloc_size(ggml_backend_buffer_get_type(t->buffer), t));
     }
     begin = (uintptr_t) t->data;
     if (span > UINTPTR_MAX - begin) {
