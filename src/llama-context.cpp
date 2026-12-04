@@ -8893,6 +8893,12 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
         ub_bound_next = ub_bound_cells;
         return true;
     }
+    // fork (PROMPTOOM, LLAMA_PROMPT_OOM_EVICT=1, default off): when even the floor rows do not fit (another process took
+    // VRAM, e.g. a desktop app after the cache refilled), the expert cache is suspended for this call and the reserve is
+    // retried once before the call fails; decode runs those experts on the host until the refill (next writing call or
+    // every 64 calls while suspended) sizes the cache again from the free VRAM
+    static const bool prompt_oom_evict = [] { const char * e = getenv("LLAMA_PROMPT_OOM_EVICT"); return e && atoi(e) != 0; }();
+    bool prompt_oom_tried = false;
     for (;;) {
         sched_reserve_tokens = rows;
         sched_need_reserve = true;
@@ -8916,6 +8922,42 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
             LLAMA_LOG_WARN("%s: dynamic scratch %u rows failed%s: %s\n", __func__, rows,
                     ub_loan_active ? " in the KV loan" : "", error.what());
             if (ub_loan_active) { ub_loan_end(); }
+            if (rows <= floor && prompt_oom_evict && !prompt_oom_tried && moe_cache && !moe_cache->suspended()) {
+                prompt_oom_tried = true;
+                const size_t size0 = moe_cache->size();
+                synchronize(); // no graph in flight reads a bank that goes
+                bool reset_ok = true;
+                for (ggml_backend_t backend : backend_ptrs) {
+                    auto dev = ggml_backend_get_device(backend);
+                    if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+                        continue;
+                    }
+                    using trim_fn  = size_t (*)(ggml_backend_t);
+                    using reset_fn = bool (*)(ggml_backend_t);
+                    auto reg   = ggml_backend_dev_backend_reg(dev);
+                    auto trim  = (trim_fn)  ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_pool_trim");
+                    auto reset = (reset_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_graph_reset");
+                    if (reset && !reset(backend)) {
+                        reset_ok = false;
+                        break;
+                    }
+                    if (trim) {
+                        trim(backend);
+                    }
+                }
+                if (reset_ok) {
+                    for (auto & res : gf_res_prev) {
+                        res.reset();
+                    }
+                    gf_res_prev_active = nullptr;
+                    moe_cache->suspend();
+                    ink_loan_grown   = false;
+                    ink_loan_regrown = false;
+                    LLAMA_LOG_WARN("%s: [PROMPTOOM] the %u-row reserve did not fit: MoE cache %.0f MiB suspended for this call, "
+                            "reserve retried (LLAMA_PROMPT_OOM_EVICT=0 = fail the call)\n", __func__, rows, size0/1048576.0);
+                    continue;
+                }
+            }
             if (rows <= floor) { sched_need_reserve = true; ink_cache_refill(); return false; }
             rows = llama_ub_step_next(rows, floor, fine);
             if (!ubdefault || sched_cache_mode != 0) { dynamic_ubatch_rows = rows; }
