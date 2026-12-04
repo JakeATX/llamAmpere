@@ -5,6 +5,7 @@
 #include <string>
 #include <atomic>
 #include <cstdlib>
+#include <cstring>
 #include <thread>
 #include <type_traits>
 #include <vector>
@@ -144,6 +145,25 @@ std::string format(const char * fmt, ...);
 
 std::string llama_format_tensor_shape(const std::vector<int64_t> & ne);
 std::string llama_format_tensor_shape(const struct ggml_tensor * t);
+
+// [SELFCOMMIT] LLAMA_SELFCOMMIT / GGML_CUDA_SELFCOMMIT (0/unset = off, 1 = on, check = on + bit-exact verify)
+static inline int llama_selfcommit_mode() {
+    const char * e = std::getenv("LLAMA_SELFCOMMIT");
+    if (e == nullptr || e[0] == '\0') {
+        e = std::getenv("GGML_CUDA_SELFCOMMIT");
+    }
+    if (e == nullptr || e[0] == '\0') {
+        return 0;
+    }
+    if (std::strcmp(e, "check") == 0) {
+        return 2;
+    }
+    return std::atoi(e) != 0 ? 1 : 0;
+}
+
+static inline bool llama_selfcommit_enabled() {
+    return llama_selfcommit_mode() != 0;
+}
 
 // arrays are rendered only until the result is longer than max_len
 std::string gguf_kv_to_str(const struct gguf_context * ctx_gguf, int i, size_t max_len = SIZE_MAX);

@@ -499,6 +499,19 @@ static bool server_topk_plain_enabled() {
     return on;
 }
 
+// [SELFCOMMIT] LLAMA_SELFCOMMIT=1 / GGML_CUDA_SELFCOMMIT=1 (default off): hold ctx_tgt synchronization across
+// post_decode() after decode()'s sync on plain generation steps so sampling skips the redundant 2nd stream sync.
+static bool server_selfcommit_enabled() {
+    static const bool on = [] {
+        const char * e = std::getenv("LLAMA_SELFCOMMIT");
+        if (!e || e[0] == '\0') {
+            e = std::getenv("GGML_CUDA_SELFCOMMIT");
+        }
+        return e != nullptr && e[0] != '\0' && std::strcmp(e, "0") != 0;
+    }();
+    return on;
+}
+
 static bool server_mtp_gpu_verify_sampled_enabled() {
     const char * gpu_verify = std::getenv("LLAMA_MTP_GPU_VERIFY");
     return gpu_verify != nullptr && std::strcmp(gpu_verify, "1") == 0;
@@ -8359,6 +8372,13 @@ private:
     int64_t n_decode      = 0;
     int64_t n_post_decode = 0;
     int64_t n_sampl       = 0;
+    bool selfcommit_sync_held = false;
+    void selfcommit_sync_release() {
+        if (selfcommit_sync_held) {
+            llama_synchronize_hold(ctx_tgt, false);
+            selfcommit_sync_held = false;
+        }
+    }
 // #define DEBUG_TIMINGS
 #ifdef DEBUG_TIMINGS
     struct scoped_timer {
@@ -8724,6 +8744,11 @@ private:
                     }
                 }
             }
+
+            struct selfcommit_sync_guard {
+                server_context_impl * self;
+                ~selfcommit_sync_guard() { self->selfcommit_sync_release(); }
+            } selfcommit_guard{this};
 
             try {
                 scoped_timer t(t_decode, n_decode);
@@ -10531,6 +10556,8 @@ private:
 
         metrics_pre_decode();
 
+        selfcommit_sync_release();
+
         if (batch.size() == 0) {
             SRV_WRN("%s", "no tokens to decode\n");
 
@@ -10856,7 +10883,18 @@ private:
                 }
                 if (ret == 0 && has_output && !ovl_win) {
                     // a windowed verify is waited per window by the row reads (llama_get_logits_ith)
-                    llama_synchronize(ctx_tgt);
+                    if (server_selfcommit_enabled() && !spec && !ckpt_armed && !handoff_on &&
+                            batch_phase == LLAMA_DECODE_PHASE_GENERATION) {
+                        static bool logged_selfcommit_sync = false;
+                        if (!logged_selfcommit_sync) {
+                            logged_selfcommit_sync = true;
+                            SRV_WRN("%s", "[SELFCOMMIT] plain decode redundant sync hold active (1 sync/step)\n");
+                        }
+                        llama_synchronize_hold(ctx_tgt, true);
+                        selfcommit_sync_held = true;
+                    } else {
+                        llama_synchronize(ctx_tgt);
+                    }
                 }
             });
             t_decode_pass += ggml_time_us() - t_decode_start;
@@ -11123,6 +11161,7 @@ private:
                 throw std::runtime_error("expert cache refill failed");
             }
         } else if (prompt_done && !other_work) {
+            selfcommit_sync_release();
             // The deferred range was consumed above, even if the refill stayed synchronous.
             handoff.release();
             queue_tasks.yield_to_queue([&]() {
@@ -11153,6 +11192,7 @@ private:
                     // children with their own prompt are started at the end of the shared prefix
                     GGML_ASSERT(slot.task->n_tokens_shared == 0);
 
+                    selfcommit_sync_release();
                     slot.copy_state_to(*child);
                     child->state = SLOT_STATE_DONE_PROMPT;
                 }
@@ -11227,6 +11267,7 @@ private:
             SRV_INF("PARSAMPLE: sampling runs on %d threads (LLAMA_SERVER_PAR_SAMPLE)\n", par_pool->n_threads());
         }
         // logits are final after this; the first read also applies the output row order, once, on this thread
+        selfcommit_sync_release();
         llama_synchronize(ctx_tgt);
         {
             const job & j0 = jobs.front();
@@ -11454,6 +11495,7 @@ private:
 
             if (!process_token(result, slot)) {
                 // release slot because of stop condition
+                selfcommit_sync_release();
                 slot.print_timings();
                 send_final_response(slot);
                 slot.release();

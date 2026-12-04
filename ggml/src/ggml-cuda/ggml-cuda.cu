@@ -6798,9 +6798,13 @@ static void ggml_backend_cuda_upload_flush(ggml_backend_t backend) {
     }
 }
 
-static bool ggml_backend_cuda_upload_host_small(ggml_backend_t backend, const void * src, ggml_tensor * dst, size_t size) {
+static bool ggml_backend_cuda_upload_host_small_offset(ggml_backend_t backend, const void * src, ggml_tensor * dst, size_t dst_offset, size_t size) {
     if (!backend || !ggml_backend_is_cuda(backend) || !src || !dst || !dst->data || size == 0 ||
             size > ggml_cuda_upload_ring::RING_BYTES / 4) {
+        return false;
+    }
+    const size_t dst_bytes = ggml_nbytes(dst);
+    if (dst_offset > dst_bytes || size > dst_bytes - dst_offset) {
         return false;
     }
     if (ggml_cuda_nvfp4_planar_any(dst)) {
@@ -6857,13 +6861,14 @@ static bool ggml_backend_cuda_upload_host_small(ggml_backend_t backend, const vo
     }
     memcpy(r.host + beg, src, size);
     cudaStream_t stream = ctx->stream();
+    char * dst_ptr = (char *) dst->data + dst_offset;
     if (batch) {
         auto & b = r.batches[stream];
         if (b.items.empty()) {
             b.beg = beg;
         }
         b.end = end;
-        b.items.push_back({ r.dev + beg, (char *) dst->data, size });
+        b.items.push_back({ r.dev + beg, dst_ptr, size });
         r.head = end;
         if (b.items.size() >= UPLOAD_BATCH_MAX) {
             ggml_cuda_upload_launch_batch(r, stream);
@@ -6879,12 +6884,16 @@ static bool ggml_backend_cuda_upload_host_small(ggml_backend_t backend, const vo
     }
     const int threads = 256;
     const int blocks  = (int) std::min<size_t>(256, std::max<size_t>(1, (size + 16 * threads - 1) / (16 * threads)));
-    k_cuda_upload_copy<<<blocks, threads, 0, stream>>>(r.dev + beg, (char *) dst->data, size);
+    k_cuda_upload_copy<<<blocks, threads, 0, stream>>>(r.dev + beg, dst_ptr, size);
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaEventRecord(ev, stream));
     r.inflight.push_back({ beg, end, ev });
     r.head = end;
     return true;
+}
+
+static bool ggml_backend_cuda_upload_host_small(ggml_backend_t backend, const void * src, ggml_tensor * dst, size_t size) {
+    return ggml_backend_cuda_upload_host_small_offset(backend, src, dst, 0, size);
 }
 
 // [PPIMPL] LLAMA_KQ_MASK_DEVICE: the host only computes how many leading cells each query row sees (the used cells are
@@ -25657,6 +25666,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_upload_host_small") == 0) {
         return (void *) ggml_backend_cuda_upload_host_small;
+    }
+    if (strcmp(name, "ggml_backend_cuda_upload_host_small_offset") == 0) {
+        return (void *) ggml_backend_cuda_upload_host_small_offset;
     }
     if (strcmp(name, "ggml_backend_cuda_upload_flush") == 0) {
         return (void *) ggml_backend_cuda_upload_flush;

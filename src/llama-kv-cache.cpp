@@ -4775,8 +4775,14 @@ bool llama_kv_cache::maintain_sj_kvarn_stream(llama_context * lctx, uint32_t str
     }
     const int64_t started = ggml_time_us();
     const uint32_t original_B = st.B;
-    // fork SEALQ (see below). Opt-in (port, default off): LLAMA_SJ_KVARN_SEAL_QUEUE=1; unset or 0 = the base waits.
-    static const bool seal_queue_env = [] { const char * e = getenv("LLAMA_SJ_KVARN_SEAL_QUEUE"); return e && atoi(e) != 0; }();
+    // fork SEALQ (see below). Opt-in (port, default off): LLAMA_SJ_KVARN_SEAL_QUEUE=1 (or LLAMA_SELFCOMMIT=1 / GGML_CUDA_SELFCOMMIT=1 when unset); 0 = base waits.
+    const bool seal_queue_env = []() -> bool {
+        const char * e = getenv("LLAMA_SJ_KVARN_SEAL_QUEUE");
+        if (e && e[0] != '\0') {
+            return atoi(e) != 0;
+        }
+        return llama_selfcommit_enabled();
+    }();
     if (!seal_queue_env) {
         // The current batch is already queued for timing, but has not computed yet.
         ggml_backend_sched_synchronize(lctx->get_sched());
@@ -4858,6 +4864,12 @@ bool llama_kv_cache::maintain_sj_kvarn_stream(llama_context * lctx, uint32_t str
         if (same) {
             seal_upload = (seal_upload_fn_t) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(ggml_backend_get_device(gpu)),
                     "ggml_backend_cuda_upload_host_small");
+            if (seal_upload && llama_selfcommit_enabled()) {
+                static std::atomic<int> logged_selfcommit_seal{-1};
+                if (llama_log_once(logged_selfcommit_seal)) {
+                    LLAMA_LOG_WARN("[SELFCOMMIT] SJ-KVaRN stream-queued seal active\n");
+                }
+            }
         }
         if (seal_queue_env && !seal_upload) {
             // The current batch is already queued for timing, but has not computed yet.

@@ -1572,6 +1572,15 @@ public:
             }
             return;
         }
+        if (dev_kpool_backend != nullptr) {
+            if (!pool_mask || !pool_mask->buffer || !tail_idxs || !tail_idxs->buffer ||
+                    !new_pool_idxs || !new_pool_idxs->buffer || !new_pool_rep || !new_pool_rep->buffer) {
+                return;
+            }
+            mctx->set_input_kpool_dev(dev_kpool_backend, pool_mask, tail_idxs, new_pool_idxs, new_pool_rep,
+                                      ubatch, (new_pool_pos && new_pool_pos->buffer) ? new_pool_pos : nullptr, pad_neg1);
+            return;
+        }
         if (!pool_cells || !pool_cells->buffer || !pool_idxs || !pool_idxs->buffer ||
                 !pool_mask || !pool_mask->buffer || !tail_idxs || !tail_idxs->buffer ||
                 !new_pool_idxs || !new_pool_idxs->buffer || !new_pool_rep || !new_pool_rep->buffer) {
@@ -1667,6 +1676,9 @@ public:
         res &= n_kv              == idx->get_n_kv();
         res &= n_new             == mctx->get_n_kpool_new();
         res &= tree1seq_live     == mctx->tree1seq_live(&params.ubatch);
+        if (dev_kpool_backend != nullptr) {
+            res &= mctx->has_dev_kpool() && pool_cells->view_src == mctx->get_dev_pool_cells();
+        }
 
         return res;
     }
@@ -1691,6 +1703,7 @@ public:
     bool pad_neg1 = false;
     bool use_pool_update = false;
     bool tree1seq_live = false;
+    ggml_backend_t dev_kpool_backend = nullptr;
     llm_graph_input_kpool * source = nullptr;
     uint32_t row0 = 0;
     uint32_t width = 0;
@@ -2407,8 +2420,47 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     inp->store_only = store_only && !cparams.mtp_chain && !tree_live && mctx_hyb->use_kpool_store_only();
     inp->k_idxs = mctx_idx->build_input_k_idxs(ctx0, ubatch);
     if (!inp->store_only) {
-        inp->pool_cells = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
-        inp->pool_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, n_pool);
+        ggml_backend_t dev_kpool_be = nullptr;
+        const bool b1_full_graph = b1_carry == nullptr && b1_il0 == 0 && (b1_il1 < 0 || b1_il1 == (int) n_layer);
+        if (!store_only && !is_mtp_ctx && !cparams.mtp_chain && b1_full_graph &&
+                mctx_hyb->has_dev_kpool() && n_pool <= mctx_hyb->get_dev_kpool_cap() && sched != nullptr) {
+            ggml_backend_dev_t want_dev = mctx_hyb->get_dev_kpool_dev();
+            int n_gpu = 0;
+            bool other = false;
+            ggml_backend_t cand = nullptr;
+            for (int b = 0; b < ggml_backend_sched_get_n_backends(sched); ++b) {
+                ggml_backend_t be = ggml_backend_sched_get_backend(sched, b);
+                ggml_backend_dev_t dev = ggml_backend_get_device(be);
+                if (!dev) {
+                    other = true;
+                } else if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                    continue;
+                } else if (dev == want_dev) {
+                    cand = be;
+                    ++n_gpu;
+                } else {
+                    other = true;
+                }
+            }
+            if (n_gpu == 1 && !other && cand != nullptr) {
+                ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(want_dev);
+                if (ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_upload_host_small_offset") != nullptr) {
+                    dev_kpool_be = cand;
+                }
+            }
+        }
+        if (dev_kpool_be != nullptr) {
+            ggml_tensor * dev_cells = mctx_hyb->get_dev_pool_cells();
+            ggml_tensor * dev_idxs  = mctx_hyb->get_dev_pool_idxs();
+            inp->pool_cells = ggml_view_1d(ctx0, dev_cells, n_pool, 0);
+            inp->pool_idxs  = ggml_view_2d(ctx0, dev_idxs, kpool, n_pool, dev_idxs->nb[1], 0);
+            inp->dev_kpool_backend = dev_kpool_be;
+        } else {
+            inp->pool_cells = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
+            inp->pool_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, n_pool);
+            ggml_set_input(inp->pool_cells);
+            ggml_set_input(inp->pool_idxs);
+        }
         // LLAMA_QSA_POOL_RANGE=1 (default ON on CUDA): each token's visible blocks are one run [lo, hi) of the block order, so the mask
         // can be two numbers per token instead of a row of n_pool 0/-inf values (the CPU fill and the copy of that row cost
         // seconds per 100K prompt). The indexer adds the same 0 or -inf, so the scores are the same bit for bit.
@@ -2421,8 +2473,6 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
         inp->pool_mask  = pool_range ? ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 2, n_tokens) :
                                        ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
         inp->tail_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool - 1, n_tokens);
-        ggml_set_input(inp->pool_cells);
-        ggml_set_input(inp->pool_idxs);
         ggml_set_input(inp->pool_mask);
         ggml_set_input(inp->tail_idxs);
 

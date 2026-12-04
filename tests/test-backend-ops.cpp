@@ -18108,6 +18108,140 @@ struct test_mul_mat_shared_src1 : public test_case {
     }
 };
 
+// [SELFCOMMIT] Verify ggml_backend_cuda_upload_host_small_offset: aligned and unaligned byte offsets,
+// bounds rejection, implicit flush on graph compute, explicit flush, multi-item batching, and CUDA graph replay.
+struct test_selfcommit_upload_offset : public test_case {
+    const int64_t n_elems;
+    const int64_t patch_off;
+    const int64_t patch_len;
+    uint32_t      init_round = 0;
+
+    ggml_tensor * t_tbl = nullptr;
+    ggml_tensor * t_out = nullptr;
+
+    test_selfcommit_upload_offset(int64_t n_elems, int64_t patch_off, int64_t patch_len)
+        : n_elems(n_elems), patch_off(patch_off), patch_len(patch_len) {}
+
+    std::string op_desc(ggml_tensor *) override { return "SELFCOMMIT_UPLOAD_OFFSET"; }
+    std::string vars() override { return VARS_TO_STR3(n_elems, patch_off, patch_len); }
+    double max_nmse_err() override { return 0.0; }
+    bool run_whole_graph() override { return true; }
+    int graph_replays() override { return 2; }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        const uint32_t seed = 0x5E1FC001u ^ (uint32_t) (patch_off * 17 + patch_len * 31 + init_round++ * 0x9e3779b9u);
+        std::vector<uint32_t> vals((size_t) n_elems);
+        for (int64_t i = 0; i < n_elems; ++i) {
+            vals[(size_t) i] = 0x3f800000u | ((seed ^ (uint32_t) i) & 0x007fffffu); // finite normal F32 bit patterns
+        }
+        ggml_backend_tensor_set(ggml_get_tensor(ctx, "sc_tbl"), vals.data(), 0, vals.size() * sizeof(uint32_t));
+    }
+
+    bool verify_backend_result(ggml_backend_t backend) override {
+        if (!small_gemv_is_cuda_backend(backend)) {
+            return true;
+        }
+        using upload_offset_fn_t = bool (*)(ggml_backend_t, const void *, ggml_tensor *, size_t, size_t);
+        using upload_flush_fn_t  = void (*)(ggml_backend_t);
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        auto upload_offset = (upload_offset_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_upload_host_small_offset");
+        auto upload_flush  = (upload_flush_fn_t)  ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_upload_flush");
+        if (!upload_offset || !upload_flush) {
+            fprintf(stderr, "  SELFCOMMIT_UPLOAD_OFFSET: missing CUDA proc address\n");
+            return false;
+        }
+
+        const size_t total_bytes = (size_t) n_elems * sizeof(uint32_t);
+        uint32_t dummy = 0x40000000u;
+        if (upload_offset(backend, &dummy, t_tbl, total_bytes + 4, 4) ||
+                upload_offset(backend, &dummy, t_tbl, total_bytes - 4, 8) ||
+                upload_offset(backend, &dummy, t_tbl, 0, 0)) {
+            fprintf(stderr, "  SELFCOMMIT_UPLOAD_OFFSET: bounds check failed to reject invalid upload\n");
+            return false;
+        }
+
+        std::vector<uint32_t> expected((size_t) n_elems);
+        for (int64_t i = 0; i < n_elems; ++i) {
+            expected[(size_t) i] = 0x3f000000u | ((uint32_t) (i * 13 + init_round) & 0x007fffffu);
+        }
+        ggml_backend_tensor_set(t_tbl, expected.data(), 0, total_bytes);
+
+        // Pass 1: patch via upload_offset WITHOUT calling upload_flush explicitly; graph compute must flush in stream order.
+        std::vector<uint32_t> patch1((size_t) patch_len);
+        for (int64_t k = 0; k < patch_len; ++k) {
+            patch1[(size_t) k] = 0x40400000u | ((uint32_t) (k * 29 + 7 + init_round) & 0x007fffffu);
+            expected[(size_t) (patch_off + k)] = patch1[(size_t) k];
+        }
+        if (!upload_offset(backend, patch1.data(), t_tbl, (size_t) patch_off * sizeof(uint32_t), (size_t) patch_len * sizeof(uint32_t))) {
+            fprintf(stderr, "  SELFCOMMIT_UPLOAD_OFFSET: pass 1 upload_offset returned false\n");
+            return false;
+        }
+        if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) {
+            fprintf(stderr, "  SELFCOMMIT_UPLOAD_OFFSET: pass 1 graph_compute failed\n");
+            return false;
+        }
+        std::vector<uint32_t> got((size_t) n_elems);
+        ggml_backend_tensor_get(t_out, got.data(), 0, total_bytes);
+        if (std::memcmp(got.data(), expected.data(), total_bytes) != 0) {
+            for (int64_t i = 0; i < n_elems; ++i) {
+                if (got[(size_t) i] != expected[(size_t) i]) {
+                    fprintf(stderr, "  SELFCOMMIT_UPLOAD_OFFSET pass1 mismatch at idx=%lld: got=0x%08x want=0x%08x\n",
+                            (long long) i, got[(size_t) i], expected[(size_t) i]);
+                    break;
+                }
+            }
+            return false;
+        }
+
+        // Pass 2: multi-item batch (disjoint aligned & unaligned offsets + explicit flush) and ring advance stress.
+        const int n_iters = n_elems >= 65536 ? 64 : 2;
+        const int64_t stride = 31; // > patch_len + 4 (patch_len <= 16), odd so all offsets mod 16 are exercised
+        for (int it = 0; it < n_iters; ++it) {
+            const int64_t off_a = (int64_t) it * stride;
+            const int64_t off_b = off_a + patch_len + 3;
+            GGML_ASSERT(off_b < n_elems);
+            for (int64_t k = 0; k < patch_len; ++k) {
+                patch1[(size_t) k] = 0x41000000u | ((uint32_t) (it * 97 + k * 7 + init_round) & 0x007fffffu);
+                expected[(size_t) (off_a + k)] = patch1[(size_t) k];
+            }
+            uint32_t single_val = 0x41800000u | ((uint32_t) (it * 53 + init_round) & 0x007fffffu);
+            expected[(size_t) off_b] = single_val;
+            if (!upload_offset(backend, patch1.data(), t_tbl, (size_t) off_a * sizeof(uint32_t), (size_t) patch_len * sizeof(uint32_t)) ||
+                    !upload_offset(backend, &single_val, t_tbl, (size_t) off_b * sizeof(uint32_t), sizeof(uint32_t))) {
+                fprintf(stderr, "  SELFCOMMIT_UPLOAD_OFFSET: pass 2 iter=%d upload_offset returned false\n", it);
+                return false;
+            }
+        }
+        upload_flush(backend);
+        if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) {
+            fprintf(stderr, "  SELFCOMMIT_UPLOAD_OFFSET: pass 2 graph_compute failed\n");
+            return false;
+        }
+        ggml_backend_tensor_get(t_out, got.data(), 0, total_bytes);
+        if (std::memcmp(got.data(), expected.data(), total_bytes) != 0) {
+            for (int64_t i = 0; i < n_elems; ++i) {
+                if (got[(size_t) i] != expected[(size_t) i]) {
+                    fprintf(stderr, "  SELFCOMMIT_UPLOAD_OFFSET pass2 mismatch at idx=%lld: got=0x%08x want=0x%08x\n",
+                            (long long) i, got[(size_t) i], expected[(size_t) i]);
+                    break;
+                }
+            }
+            return false;
+        }
+        return true;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        t_tbl = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_elems);
+        ggml_tensor * dst = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_elems);
+        ggml_set_name(t_tbl, "sc_tbl");
+        ggml_set_name(dst,   "sc_dst");
+        t_out = ggml_cpy(ctx, t_tbl, dst);
+        ggml_set_output(t_out);
+        return t_out;
+    }
+};
+
 // Prompt preparation reuse. Mode 2 additionally compares each product bit for
 // bit with an independent invocation of the original CUDA MMQ implementation.
 struct test_mmq_pair : public test_case {
@@ -34414,6 +34548,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_dsv4_hc_q8_up_q8(512, 64,  3, ctype));
         test_cases.emplace_back(new test_dsv4_hc_q8_up_q8(512, 512, 5, ctype));
     }
+    // [SELFCOMMIT] Stream-ordered offset upload tests (aligned, unaligned, 100K-scale kpool offsets, bounds, replay)
+    test_cases.emplace_back(new test_selfcommit_upload_offset(2048,   0,        1));
+    test_cases.emplace_back(new test_selfcommit_upload_offset(2048,   1,        1));
+    test_cases.emplace_back(new test_selfcommit_upload_offset(2048,   3,        5));
+    test_cases.emplace_back(new test_selfcommit_upload_offset(2048,   17,       16));
+    test_cases.emplace_back(new test_selfcommit_upload_offset(8192,   6249,     1));
+    test_cases.emplace_back(new test_selfcommit_upload_offset(131072, 6249 * 16, 16));
     // W-FN-3 extra Q8_0 HC cases (512/64 at T 1..8, fold off)
     for (int64_t nt = 1; nt <= 8; ++nt) {
         test_cases.emplace_back(new test_dsv4_hc_fused(512, 64, nt, true,  true, 1, GGML_TYPE_Q8_0));

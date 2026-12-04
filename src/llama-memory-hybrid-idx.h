@@ -96,6 +96,18 @@ public:
     uint32_t get_compact_capacity() const { return compact_capacity; }
     ggml_tensor * get_pool_storage(int32_t il) const;
 
+    // Persistent device k-pool map tables (LLAMA_SELFCOMMIT=1 / GGML_CUDA_SELFCOMMIT=1, opt-in).
+    int                get_selfcommit_mode() const { return selfcommit_mode; }
+    bool               has_dev_kpool()       const { return dev_kpool_buffer != nullptr && dev_pool_cells != nullptr && dev_pool_idxs != nullptr && ggml_backend_buffer_get_base(dev_kpool_buffer.get()) != nullptr; }
+    ggml_backend_dev_t get_dev_kpool_dev()   const { return dev_kpool_dev; }
+    uint32_t           get_dev_kpool_cap()   const { return dev_kpool_cap; }
+    ggml_tensor      * get_dev_pool_cells()  const { return dev_pool_cells; }
+    ggml_tensor      * get_dev_pool_idxs()   const { return dev_pool_idxs; }
+    uint64_t           get_kpool_reset_gen() const { return kpool_reset_gen; }
+
+    struct dev_kpool_sync_state;
+    dev_kpool_sync_state & get_dev_kpool_sync();
+
     // The model's indexer pool size.
     uint32_t get_kpool() const { return hparams_idx.indexer_kpool; }
 
@@ -150,6 +162,16 @@ private:
     uint32_t compact_capacity = 0;
     std::vector<ggml_tensor *> pool_storage;
     std::vector<std::pair<ggml_context_ptr, ggml_backend_buffer_ptr>> pool_buffers;
+
+    int                     selfcommit_mode  = 0;
+    ggml_backend_dev_t      dev_kpool_dev    = nullptr;
+    uint32_t                dev_kpool_cap    = 0;
+    ggml_context_ptr        dev_kpool_ctx;
+    ggml_backend_buffer_ptr dev_kpool_buffer;
+    ggml_tensor *           dev_pool_cells   = nullptr;
+    ggml_tensor *           dev_pool_idxs    = nullptr;
+    uint64_t                kpool_reset_gen  = 1;
+    std::unique_ptr<dev_kpool_sync_state> dev_kpool_sync;
 
     // the indexer cache holds one key head per layer, so it needs its own hparams:
     // llama_kv_cache keeps a reference to what it is given
@@ -243,6 +265,11 @@ public:
     bool has_compact_pool() const { return mem && mem->has_compact_pool(); }
     bool has_host_raw() const { return mem && mem->has_host_raw(); }
     bool has_pool_q8() const { return mem && mem->has_pool_q8(); }
+    bool has_dev_kpool() const { return mem && mem->has_dev_kpool(); }
+    ggml_backend_dev_t get_dev_kpool_dev() const { return mem ? mem->get_dev_kpool_dev() : nullptr; }
+    uint32_t get_dev_kpool_cap() const { return mem ? mem->get_dev_kpool_cap() : 0; }
+    ggml_tensor * get_dev_pool_cells() const { return mem ? mem->get_dev_pool_cells() : nullptr; }
+    ggml_tensor * get_dev_pool_idxs() const { return mem ? mem->get_dev_pool_idxs() : nullptr; }
 
     // streams in the current slot info, the `ns` of get_k/get_v; 1 if unified
     uint32_t get_n_stream() const;
@@ -256,6 +283,11 @@ public:
     void set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
                          ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
                          const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr, bool pad_neg1 = false) const;
+
+    // Persistent device k-pool delta self-commit (LLAMA_SELFCOMMIT=1 / GGML_CUDA_SELFCOMMIT=1).
+    void set_input_kpool_dev(ggml_backend_t backend, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
+                             ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
+                             const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr, bool pad_neg1 = false) const;
 
     // fork: no-output Qwen4exp MTP graphs need only the fresh pool writes. Requires the incremental layout.
     bool use_kpool_store_only() const;
