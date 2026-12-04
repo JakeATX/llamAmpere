@@ -95,9 +95,10 @@ size_t llama_vram_ledger::free_for_borrow(ggml_backend_dev_t dev) const {
     return vram_sub_keep(dev_free(dev), keep_margin_bytes(), sec ? transient_peak_of(*sec) : 0);
 }
 
-size_t llama_vram_ledger::transient_peak(ggml_backend_dev_t dev) const {
+size_t llama_vram_ledger::transient_peak(ggml_backend_dev_t dev, size_t * cur_out) const {
+    if (cur_out != nullptr) { *cur_out = 0; }
     const device_section * sec = find_device(dev);
-    return sec ? transient_peak_of(*sec) : 0;
+    return sec ? transient_peak_of(*sec, cur_out) : 0;
 }
 
 llama_vram_dev_stats llama_vram_ledger::stats(ggml_backend_dev_t dev) const {

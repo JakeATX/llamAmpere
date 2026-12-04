@@ -1451,8 +1451,8 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         // windows until the fit counts the draft KV (backlog DRAFTCAP-FIT).
         const bool card_ok = params.card_preset.empty() || string_starts_with(params.card_preset, "24");
         // fork (ELASTICMEM): keep the floor draft window for --spec-draft-window-max only when the paged MU elastic
-        // pool is active (n_parallel > 1, kv_unified, SJ-KVaRN, LLAMA_ELASTIC_KV_MU not off) so MU=0 / -np 1 are unchanged.
-        const bool mu_pool_on = params.n_parallel > 1 && params.kv_unified &&
+        // pool is active (auto -np resolves to n_parallel=4 and kv_unified=true in server.cpp) so MU=0 / -np 1 are unchanged.
+        const bool mu_pool_on = (params.n_parallel < 0 || (params.n_parallel > 1 && params.kv_unified)) &&
                 params.sj_kvarn_bits_k > 0 && params.sj_kvarn_bits_v > 0 &&
                 !is_off(lower(std::getenv("LLAMA_ELASTIC_KV_MU")));
         if (!win_given("--spec-draft-window") && !(mu_pool_on && win_given("--spec-draft-window-max")) && !off && cap > 0 && n_slot > 0 && mtp_head && card_ok) {

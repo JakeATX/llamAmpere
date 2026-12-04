@@ -1476,6 +1476,8 @@ struct server_slot {
     // when the current task was given to this slot (short-first prompt order, LLAMA_SERVER_SHORT_FIRST)
     int64_t t_admit_us = 0;
     int64_t t_fill_us  = 0; // last time this slot's prompt added rows to a call (short-first aging)
+    // fork (ELASTICMEM): time this slot's KV became non-empty (0 while empty; kept across multi-turn reuse)
+    int64_t t_kv_nonempty_us = 0;
 
     // generation props
     int32_t n_ctx   = 0;  // context size per slot
@@ -1562,8 +1564,19 @@ struct server_slot {
     // prompt_state at the moment id_last_task finished (read only when stagger is on)
     uint64_t prompt_state_last_task = 0;
 
+    // fork (ELASTICMEM): sync t_kv_nonempty_us with whether this slot's KV is currently non-empty
+    void note_kv_state() {
+        if (ctx_tgt == nullptr || id < 0) { return; }
+        if (llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), id) < 0) {
+            t_kv_nonempty_us = 0;
+        } else if (t_kv_nonempty_us == 0) {
+            t_kv_nonempty_us = ggml_time_us();
+        }
+    }
+
     void bump_prompt_state() {
         prompt_state = server_warm_stagger::next_slot_state(prompt_state);
+        note_kv_state();
     }
 
     stop_type stop;
@@ -1728,7 +1741,9 @@ struct server_slot {
     // [RADIX] LLAMA_CACHE_RADIX_SHARE=1: a copy of a RAM cache entry's state into this slot (the entry stays cached)
     bool prompt_share(server_prompt_cache & prompt_cache, const server_prompt_cache_state * entry, llama_pos pos_end = 0) {
         loop_guard = {};
-        return prompt_cache.share_restore(entry, ctx_tgt, ctx_dft, id, spec, pos_end);
+        const bool res = prompt_cache.share_restore(entry, ctx_tgt, ctx_dft, id, spec, pos_end);
+        note_kv_state();
+        return res;
     }
 
     void prompt_clear() {
@@ -1741,6 +1756,7 @@ struct server_slot {
 
         llama_state_seq_flush(ctx_tgt); // [CKPTASYNC] land any pending copy before checkpoints are freed
         prompt.clear();
+        t_kv_nonempty_us = 0; // fork (ELASTICMEM): KV emptied
         bump_prompt_state();
     }
 
@@ -2638,6 +2654,7 @@ struct server_slot {
 
         llama_state_seq_flush(ctx_tgt); // [CKPTASYNC] checkpoint bytes must land before cloning
         other.prompt = prompt.clone();
+        other.t_kv_nonempty_us = 0; // fork (ELASTICMEM): copied KV starts non-empty now
         other.bump_prompt_state();
     }
 
@@ -2653,6 +2670,7 @@ struct server_slot {
 
         llama_state_seq_flush(ctx_tgt); // [CKPTASYNC] checkpoint bytes must land before cloning
         other.prompt = prompt.clone();
+        other.t_kv_nonempty_us = 0; // fork (ELASTICMEM): copied KV starts non-empty now
         other.bump_prompt_state();
         other.draft_vocab_bypass = draft_vocab_bypass;
         other.draft_vocab_recent.clear();
@@ -5178,6 +5196,7 @@ private:
                 throw std::runtime_error("cannot restore borrowed speculative state");
             }
             receiver.prompt = std::move(borrowed);
+            receiver.note_kv_state();
             receiver.lora   = requested_lora;
             if (!xfer.empty()) {
                 xfer_reserve_held(receiver, need + xfer_bytes,
@@ -5274,6 +5293,7 @@ private:
                 prefix.push_back(donor->prompt.tokens[i]);
             }
             receiver.prompt.tokens = server_tokens(std::move(prefix), false);
+            receiver.note_kv_state();
             receiver.lora = requested_lora;
             counts.engaged += 1;
             counts.tokens  += best;
@@ -5611,6 +5631,7 @@ private:
 
         // the slot's projector flag, as at slot init: a later image request pushes media chunks onto these tokens
         slot.prompt.tokens = server_tokens(std::move(rec.tokens), slot.mctx != nullptr);
+        slot.note_kv_state();
         slot.eval_cache_restored = true;
         slot.loop_guard = {};
         slot.prompt.checkpoints = std::move(rec.checkpoints);
@@ -9903,6 +9924,7 @@ private:
                     }
 
                     slot.mem.seq_rm(slot.id, p0, -1);
+                    if (p0 == 0) { slot.t_kv_nonempty_us = 0; } // fork (ELASTICMEM): KV cleared for new prompt
 
                     // [PFGAP] a long text prompt: the per-layer embedding rows it needs start reading now, while the batch
                     // is still being put together
@@ -10813,6 +10835,8 @@ private:
                     }
                     int32_t n_shared_slots = 0;
                     int64_t reserved_used  = 0;
+                    int64_t sum_caps       = 0;
+                    int32_t max_res_cap    = 0;
                     std::vector<int64_t> slot_pos_cur(slots.size(), 0);
                     for (const auto & s : slots) {
                         const llama_pos pmax = llama_memory_seq_pos_max(mem_tgt, s.id);
@@ -10822,23 +10846,59 @@ private:
                                 ++n_shared_slots;
                             } else {
                                 reserved_used += slot_pos_cur[s.id];
+                                sum_caps      += s.n_ctx_cap;
+                                max_res_cap    = std::max(max_res_cap, s.n_ctx_cap);
                             }
                         }
                     }
+                    if (!params_base.slot_ctx.empty() && n_shared_slots > 0) {
+                        sum_caps += slot_ctx_share_budget;
+                    }
+                    // fork (ELASTICMEM): when every requester is under its --slot-ctx reservation, scale each slot's
+                    // share by (physically mappable positions / sum of caps); ties protect the largest-cap slot,
+                    // then stop the requester with the fewest positions held, then newest non-empty KV (never t_admit_us).
+                    bool any_req           = false;
+                    bool all_req_under_res = !params_base.slot_ctx.empty();
+                    for (const auto & s : slots) {
+                        if (!s.is_processing() || slot_delta[s.id] <= 0) { continue; }
+                        any_req = true;
+                        const int64_t pos_after = slot_pos_cur[s.id] + pending_toks[s.id];
+                        const bool    has_res   = !params_base.slot_ctx.empty() && !s.ctx_shared && s.n_ctx_cap > 0;
+                        if (!has_res || pos_after > s.n_ctx_cap) {
+                            all_req_under_res = false;
+                        }
+                    }
+                    if (!any_req && !params_base.slot_ctx.empty()) {
+                        all_req_under_res = true;
+                        for (const auto & s : slots) {
+                            if (!s.is_processing() || s.state == SLOT_STATE_WAIT_OTHER) { continue; }
+                            any_req = true;
+                            const int64_t pos_after = slot_pos_cur[s.id] + pending_toks[s.id];
+                            const bool    has_res   = !s.ctx_shared && s.n_ctx_cap > 0;
+                            if (!has_res || pos_after > s.n_ctx_cap) {
+                                all_req_under_res = false;
+                            }
+                        }
+                    }
+                    const bool scale_shares = any_req && all_req_under_res && sum_caps > 0;
                     struct victim_rank {
-                        int     over_flag = 0;
-                        int64_t over      = 0;
-                        int     non_res   = 0;
-                        int64_t admit_us  = 0;
-                        int64_t task_id   = -1;
-                        int32_t slot_id   = -1;
+                        int     over_flag       = 0;
+                        int64_t over            = 0;
+                        int     non_res         = 0;
+                        int     not_largest_cap = 0;
+                        int64_t pos_cur         = 0;
+                        int64_t kv_since_us     = 0;
+                        int64_t task_id         = -1;
+                        int32_t slot_id         = -1;
                     };
                     auto higher_victim = [](const victim_rank & a, const victim_rank & b) {
-                        if (a.over_flag != b.over_flag) { return a.over_flag > b.over_flag; }
-                        if (a.over      != b.over)      { return a.over      > b.over; }
-                        if (a.non_res   != b.non_res)   { return a.non_res   > b.non_res; }
-                        if (a.admit_us  != b.admit_us)  { return a.admit_us  > b.admit_us; }
-                        if (a.task_id   != b.task_id)   { return a.task_id   > b.task_id; }
+                        if (a.over_flag       != b.over_flag)       { return a.over_flag       > b.over_flag; }
+                        if (a.over            != b.over)            { return a.over            > b.over; }
+                        if (a.non_res         != b.non_res)         { return a.non_res         > b.non_res; }
+                        if (a.not_largest_cap != b.not_largest_cap) { return a.not_largest_cap > b.not_largest_cap; }
+                        if (a.pos_cur         != b.pos_cur)         { return a.pos_cur         < b.pos_cur; }
+                        if (a.kv_since_us     != b.kv_since_us)     { return a.kv_since_us     > b.kv_since_us; }
+                        if (a.task_id         != b.task_id)         { return a.task_id         > b.task_id; }
                         return a.slot_id > b.slot_id;
                     };
                     auto rank_of = [&](const server_slot & s) -> victim_rank {
@@ -10846,16 +10906,21 @@ private:
                         const bool    has_res   = !params_base.slot_ctx.empty() && !s.ctx_shared && s.n_ctx_cap > 0;
                         int64_t share = 0;
                         if (has_res) {
-                            share = s.n_ctx_cap;
+                            share = scale_shares
+                                    ? std::min<int64_t>(s.n_ctx_cap, (int64_t) ((double) s.n_ctx_cap * (double) pool_pos / (double) sum_caps))
+                                    : (int64_t) s.n_ctx_cap;
                         } else if (!params_base.slot_ctx.empty() && s.ctx_shared) {
                             const int64_t rem = std::max<int64_t>(0, pool_pos - reserved_used);
                             share = n_shared_slots > 0 ? std::min<int64_t>(slot_ctx_share_budget, rem) / n_shared_slots : 0;
                         } else {
                             share = pool_pos / std::max<int64_t>(1, (int64_t) slots.size());
                         }
-                        const int64_t over      = std::max<int64_t>(0, pos_after - share);
-                        const bool    under_res = has_res && pos_after <= s.n_ctx_cap;
-                        return { over > 0 ? 1 : 0, over, under_res ? 0 : 1, s.t_admit_us, s.task ? (int64_t) s.task->id : -1, s.id };
+                        const int64_t over            = std::max<int64_t>(0, pos_after - share);
+                        const bool    under_res       = has_res && pos_after <= s.n_ctx_cap;
+                        const int     not_largest_cap = (has_res && max_res_cap > 0 && s.n_ctx_cap == max_res_cap) ? 0 : 1;
+                        const int64_t kv_since_us     = s.t_kv_nonempty_us > 0 ? s.t_kv_nonempty_us : INT64_MAX;
+                        return { over > 0 ? 1 : 0, over, under_res ? 0 : 1, not_largest_cap, slot_pos_cur[s.id], kv_since_us,
+                                 s.task ? (int64_t) s.task->id : -1, s.id };
                     };
                     server_slot * victim = nullptr;
                     victim_rank   victim_best;
@@ -10871,7 +10936,7 @@ private:
                                 (int) oom_seq);
                         int32_t best_pending = -1;
                         for (auto & s : slots) {
-                            if (!s.is_processing()) { continue; }
+                            if (!s.is_processing() || s.state == SLOT_STATE_WAIT_OTHER) { continue; }
                             const victim_rank r = rank_of(s);
                             if (victim == nullptr || pending_toks[s.id] > best_pending ||
                                     (pending_toks[s.id] == best_pending && higher_victim(r, victim_best))) {
@@ -10895,15 +10960,20 @@ private:
                             }
                             send_final_response(*victim);
                         } else {
+                            // fork (ELASTICMEM): n>1 children waiting on a prompt-phase victim get the same 503 and are released
+                            const std::string oom_err = "context memory exhausted: retry later";
                             if (victim->task && victim->task->is_parent()) {
+                                const int parent_id = victim->task->id;
                                 for (auto & other : slots) {
-                                    if (other.state == SLOT_STATE_WAIT_OTHER && other.task && other.task->id_parent == victim->task->id) {
-                                        other.state = SLOT_STATE_STARTED;
+                                    if (other.state == SLOT_STATE_WAIT_OTHER && other.task && other.task->id_parent == parent_id) {
+                                        send_error(other, oom_err, ERROR_TYPE_UNAVAILABLE);
+                                        other.release();
+                                        other.i_batch = -1;
                                     }
                                 }
                             }
                             if (victim->task) {
-                                send_error(*victim, "context memory exhausted: retry later", ERROR_TYPE_UNAVAILABLE);
+                                send_error(*victim, oom_err, ERROR_TYPE_UNAVAILABLE);
                             }
                         }
                         victim->release();
@@ -10981,6 +11051,10 @@ private:
         } else {
             // success, apply batch metrics
             metrics_post_decode(off, batch.view.size(), has_output);
+            // fork (ELASTICMEM): record when an empty slot's KV first becomes non-empty
+            for (auto & s : slots) {
+                if (s.is_processing() && s.t_kv_nonempty_us == 0) { s.note_kv_state(); }
+            }
         }
 
         // PP-1: a finished prompt with nothing else running starts the target's generation phase now; its expert

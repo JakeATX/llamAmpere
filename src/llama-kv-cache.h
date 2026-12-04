@@ -608,9 +608,9 @@ public:
     // (a ubatch past the mapping, a state read) is short of VRAM
     std::function<bool(ggml_backend_dev_t, size_t)> elastic_make_room;
     // fork (ELASTICMEM): prepare()-safe make_room (capped below PRIO_COMPUTE_ROWS so compute rows never shrink
-    // after turn_ubatch is split) and ledger TRANSIENT peak query for the runtime mapping keep line.
+    // after turn_ubatch is split) and remaining TRANSIENT growth query (max(0, peak - cur)) for the keep line.
     std::function<bool(ggml_backend_dev_t, size_t)> elastic_make_room_prepare;
-    std::function<size_t(ggml_backend_dev_t)>       elastic_transient_peak;
+    std::function<size_t(ggml_backend_dev_t)>       elastic_transient_growth;
     // fork (WIN0LOAN, LLAMA_ELASTIC_KV_MU=1): the shared record pool of several slots in the VMM buffer. Records go out
     // lowest id first, so the ones in use sit below elastic_records_hw(); the context keeps the pages of the records
     // below the high-water mark plus one call's worth mapped, never fewer than LLAMA_ELASTIC_KV_MU_PCT % (default 80)
@@ -620,7 +620,7 @@ public:
     uint32_t elastic_paged_min_groups(uint32_t n_tokens) const; // lowest mapped bound covering n_tokens from sj_kvarn_free
     uint32_t elastic_paged_want(uint32_t n_tokens) const; // groups to have mapped before a call of n_tokens tokens
     uint32_t elastic_step_groups() const { return elastic_step; }
-    size_t   elastic_keep_line(ggml_backend_dev_t dev) const; // headed reserve + ledger transient peak + 64 MiB rounding
+    size_t   elastic_keep_line(ggml_backend_dev_t dev) const; // fit free target + max(0, transient_peak - cur) + 64 MiB
     bool     elastic_can_map_groups(uint32_t g) const;        // single keep-line cap check used by every MU map site
     bool     elastic_fit_groups(uint32_t g, bool shrink); // map exactly g groups/head (shrink only if `shrink`)
     bool     elastic_try_map_groups(uint32_t g, size_t need_total = 0); // map at least g groups (make_room + recompute + retry, no throw)

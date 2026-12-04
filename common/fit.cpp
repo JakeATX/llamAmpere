@@ -982,7 +982,8 @@ static void common_params_fit_impl(
         float * tensor_split, struct llama_model_tensor_buft_override * tensor_buft_overrides,
         common_moe_cache_params * moe_cache, const size_t * margins_s, uint32_t n_ctx_min,
         const common_fit_extra_model * extra, enum ggml_log_level log_level, bool * margins_verified, uint32_t n_ctx_preset_max,
-        bool preset_total_margin, size_t * verified_free_min, size_t * extra_device_bytes, bool allow_kv_share_stepdown) {
+        bool preset_total_margin, size_t * verified_free_min, size_t * extra_device_bytes, bool allow_kv_share_stepdown,
+        size_t * elastic_keep_bytes = nullptr) {
     // tensor split: every device holds a slice of every layer, so the only free variable is the context. The model is one
     // meta device whose buffers report their largest per-device slice and whose memory is that of the smallest card
     // (common_get_device_memory_data_impl), so the single-device context fit applies. LLAMA_FIT_SM_TENSOR=0: old refusal.
@@ -1257,6 +1258,10 @@ static void common_params_fit_impl(
         if (!preset_targets.empty()) {
             margins_s = preset_targets.data();
         }
+    }
+    // fork (ELASTICMEM): report the fit's actual free target (preset_targets[0] = margin - occupied, or margins[0])
+    if (elastic_keep_bytes != nullptr && margins_s != nullptr) {
+        *elastic_keep_bytes = margins_s[0];
     }
 
     // saturate instead of overflowing, this also preserves the UINT32_MAX sentinel of n_ctx_min:
@@ -2397,9 +2402,10 @@ enum common_params_fit_status common_fit_params(
     g_elastic_mu_pct_written = g_elastic_mu_pct_user;
     common_set_env("LLAMA_ELASTIC_KV_KEEP_MIB", g_elastic_keep_mib_user);
     g_elastic_keep_mib_written = g_elastic_keep_mib_user;
+    size_t fit_keep_bytes = margins != nullptr ? margins[0] : 0;
     common_params_fit_status status = COMMON_PARAMS_FIT_STATUS_SUCCESS;
     try {
-        common_params_fit_impl(paths_model, mparams, cparams, tensor_split, tensor_buft_overrides, moe_cache, margins, n_ctx_min, extra, log_level, margins_verified, n_ctx_preset_max, preset_total_margin, verified_free_min, extra_device_bytes, allow_kv_share_stepdown);
+        common_params_fit_impl(paths_model, mparams, cparams, tensor_split, tensor_buft_overrides, moe_cache, margins, n_ctx_min, extra, log_level, margins_verified, n_ctx_preset_max, preset_total_margin, verified_free_min, extra_device_bytes, allow_kv_share_stepdown, &fit_keep_bytes);
         LOG_TRC("%s: successfully fit params to free device memory\n", __func__);
     } catch (const common_params_fit_no_room & e) {
         LOG_ERR("%s: no placement fits in device memory: %s\n", __func__, e.what());
@@ -2424,7 +2430,8 @@ enum common_params_fit_status common_fit_params(
         if (g_elastic_keep_mib_user.empty() && margins != nullptr && mu_on && cparams != nullptr &&
                 cparams->ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && cparams->ctx_other == nullptr &&
                 cparams->kv_unified && eff_n_par > 1 && cparams->sj_kvarn_bits_k > 0 && cparams->sj_kvarn_bits_v > 0) {
-            const size_t keep_mib = margins[0] == 0 ? 0 : (margins[0] + (size_t(1) << 20) - 1) >> 20;
+            // fork (ELASTICMEM): pass the fit's free target (preset free target when preset_total_margin is on), not the total-relative margin
+            const size_t keep_mib = fit_keep_bytes == 0 ? 0 : (fit_keep_bytes + (size_t(1) << 20) - 1) >> 20;
             const std::string keep_str = std::to_string(keep_mib);
             common_set_env("LLAMA_ELASTIC_KV_KEEP_MIB", keep_str);
             g_elastic_keep_mib_written = keep_str;

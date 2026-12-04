@@ -2526,7 +2526,13 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                 elastic_boot_rows = sched_reserve_tokens ? sched_reserve_tokens : cparams.n_ubatch;
                 kv->elastic_make_room         = [this](ggml_backend_dev_t dev, size_t bytes) { return elastic_kv_make_room(dev, bytes); };
                 kv->elastic_make_room_prepare = [this](ggml_backend_dev_t dev, size_t bytes) { return elastic_kv_make_room_prepare(dev, bytes); };
-                kv->elastic_transient_peak    = [this](ggml_backend_dev_t dev) -> size_t { return vram_ledger ? vram_ledger->transient_peak(dev) : 0; };
+                // fork (ELASTICMEM): reserve only transient growth still to come (cur is already absent from dev_free)
+                kv->elastic_transient_growth  = [this](ggml_backend_dev_t dev) -> size_t {
+                    if (!vram_ledger) { return 0; }
+                    size_t cur = 0;
+                    const size_t peak = vram_ledger->transient_peak(dev, &cur);
+                    return peak > cur ? peak - cur : 0;
+                };
             }
         }
         // fork (WIN0LOAN): an MTP draft window cache with a movable window gets the loan

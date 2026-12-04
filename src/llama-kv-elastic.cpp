@@ -248,13 +248,13 @@ static void elastic_cover_devices_keep(const std::vector<llama_kv_cache::elastic
     }
 }
 
-// fork (ELASTICMEM): runtime keep line for paged MU elastic KV growth = fit headed reserve
-// (LLAMA_ELASTIC_KV_KEEP_MIB, default 1024 MiB) + ledger TRANSIENT peak (CUDA pool + graph high-water) + 64 MiB rounding.
+// fork (ELASTICMEM): runtime keep line for paged MU elastic KV growth = fit free target
+// (LLAMA_ELASTIC_KV_KEEP_MIB, default 1024 MiB) + remaining transient growth (max(0, peak - cur)) + 64 MiB rounding.
 size_t llama_kv_cache::elastic_keep_line(ggml_backend_dev_t dev) const {
     const char * e = getenv("LLAMA_ELASTIC_KV_KEEP_MIB");
     const long mib = std::max<long>(0l, e && e[0] ? strtol(e, nullptr, 10) : 1024l);
     const size_t reserve   = (size_t) mib << 20;
-    const size_t transient = elastic_transient_peak ? elastic_transient_peak(dev) : 0;
+    const size_t transient = elastic_transient_growth ? elastic_transient_growth(dev) : 0;
     const size_t rounding  = size_t(64) << 20;
     const size_t sum = reserve > SIZE_MAX - transient ? SIZE_MAX : reserve + transient;
     return sum > SIZE_MAX - rounding ? SIZE_MAX : sum + rounding;
@@ -982,53 +982,69 @@ bool llama_context::elastic_kv_prepare(const llama_batch_ext & batch) {
     }
     if (kv->elastic_paged()) {
         // fork (ELASTICMEM): shared record pool of several slots. Run the full give-back chain here before
-        // turn_ubatch is fixed (also when elastic_map_capped is set if any borrower is reclaimable or VRAM freed up);
-        // enforce the keep-line cap at every map site; on failure fall through to prepare() so only the requester stops.
+        // turn_ubatch is fixed; when already capped, decide and ask only for min_g (the batch's real need)
+        // and skip the chain when min_g <= have so borrowers are not drained for a rounded look-ahead.
         kv->elastic_reset_call_failed();
-        uint32_t want = kv->elastic_paged_want((uint32_t) batch.tokens.size());
+        const uint32_t n_tok = (uint32_t) batch.tokens.size();
+        uint32_t want = kv->elastic_paged_want(n_tok);
         const uint32_t have = kv->elastic_groups();
         if (want > have) {
             const bool was_capped = kv->elastic_is_map_capped();
-            auto needs = kv->elastic_need_per_device(want);
-            bool run_chain = !was_capped || kv->elastic_can_map_groups(want) ||
-                    (dynamic_ubatch && elastic_boot_rows > 0 && sched_reserve_tokens > elastic_boot_rows);
-            if (!run_chain && vram_ledger) {
-                for (const auto & dn : needs) {
-                    if (!vram_ledger->reclaimable_borrowers(dn.dev, LLAMA_VRAM_PRIO_ALL).empty()) {
-                        run_chain = true;
-                        break;
+            const uint32_t min_g0 = std::min(want, kv->elastic_paged_min_groups(n_tok));
+            uint32_t target = was_capped ? min_g0 : want;
+            bool run_chain = false;
+            std::vector<llama_kv_cache::elastic_dev_need> needs;
+            if (!was_capped) {
+                needs = kv->elastic_need_per_device(target);
+                run_chain = true;
+            } else if (min_g0 > have) {
+                needs = kv->elastic_need_per_device(target);
+                run_chain = kv->elastic_can_map_groups(target) ||
+                        (dynamic_ubatch && elastic_boot_rows > 0 && sched_reserve_tokens > elastic_boot_rows);
+                if (!run_chain && vram_ledger) {
+                    for (const auto & dn : needs) {
+                        if (!vram_ledger->reclaimable_borrowers(dn.dev, LLAMA_VRAM_PRIO_ALL).empty()) {
+                            run_chain = true;
+                            break;
+                        }
                     }
                 }
             }
             auto keep_fn = [kv](ggml_backend_dev_t d) { return kv->elastic_keep_line(d); };
+            auto refresh_target = [&]() -> uint32_t {
+                want = kv->elastic_paged_want(n_tok);
+                return was_capped ? std::min(want, kv->elastic_paged_min_groups(n_tok)) : want;
+            };
             bool mapped = false;
             if (run_chain) {
                 // fork (ELASTICMEM): per-device margin request against keep line (no-evict give-backs, no TRANSIENT trim)
                 elastic_cover_devices_keep(needs, keep_fn,
                         [this](ggml_backend_dev_t d, size_t b) { elastic_kv_make_room_loan(d, b); },
                         [](size_t) { return size_t(0); });
-                want = kv->elastic_paged_want((uint32_t) batch.tokens.size());
-                if (want <= kv->elastic_groups()) {
+                target = refresh_target();
+                if (target <= kv->elastic_groups()) {
+                    if (want > kv->elastic_groups()) { kv->elastic_set_map_failed(want); }
                     return true;
                 }
-                mapped = kv->elastic_fit_groups(want, false);
+                mapped = kv->elastic_fit_groups(target, false);
                 if (!mapped) {
-                    // shortfall only (full chain + 7.11 TRANSIENT trim), recompute want, and retry
-                    needs = kv->elastic_need_per_device(want);
+                    // shortfall only (full chain + 7.11 TRANSIENT trim), recompute target, and retry
+                    needs = kv->elastic_need_per_device(target);
                     elastic_cover_devices_keep(needs, keep_fn,
                             [this](ggml_backend_dev_t d, size_t b) { elastic_kv_make_room(d, b); },
                             [](size_t need_i) { return need_i; });
-                    want = kv->elastic_paged_want((uint32_t) batch.tokens.size());
-                    if (want <= kv->elastic_groups()) {
+                    target = refresh_target();
+                    if (target <= kv->elastic_groups()) {
+                        if (want > kv->elastic_groups()) { kv->elastic_set_map_failed(want); }
                         return true;
                     }
-                    mapped = kv->elastic_fit_groups(want, false);
+                    mapped = kv->elastic_fit_groups(target, false);
                 }
             }
             if (!mapped) {
-                const uint32_t min_g = std::min(want, kv->elastic_paged_min_groups((uint32_t) batch.tokens.size()));
+                const uint32_t min_g = std::min(want, kv->elastic_paged_min_groups(n_tok));
                 const uint32_t cur_g = kv->elastic_groups();
-                if (min_g > cur_g && min_g < want && kv->elastic_fit_groups(min_g, false)) {
+                if (!was_capped && min_g > cur_g && min_g < want && kv->elastic_fit_groups(min_g, false)) {
                     // mapped min_g but want failed: stay capped for want so dloan_tick does not grow into the remaining sliver
                     kv->elastic_set_map_failed(want);
                     LLAMA_LOG_INFO("%s: [ELASTICKV-MU] KV records mapped: %u -> %u groups/head (%.0f MiB, capped below %u)\n",
@@ -1036,6 +1052,13 @@ bool llama_context::elastic_kv_prepare(const llama_batch_ext & batch) {
                     return true;
                 }
                 kv->elastic_set_map_failed(min_g > cur_g ? min_g : want);
+                return true;
+            }
+            if (target < want) {
+                // fork (ELASTICMEM): mapped min_g while capped; stay capped below want so dloan_tick stays paused
+                kv->elastic_set_map_failed(want);
+                LLAMA_LOG_INFO("%s: [ELASTICKV-MU] KV records mapped: %u -> %u groups/head (%.0f MiB, capped below %u)\n",
+                        __func__, have, kv->elastic_groups(), kv->elastic_mapped()/1048576.0, want);
                 return true;
             }
             LLAMA_LOG_INFO("%s: [ELASTICKV-MU] KV records mapped: %u -> %u groups/head (%.0f MiB)\n", __func__, have,
