@@ -19729,8 +19729,17 @@ static void ggml_cuda_shexp_uses(const ggml_cgraph * g, std::unordered_map<const
 // split and replayed CUDA graphs). Weights are never freed. GGML_CUDA_SIDE_INPUT_KEEP=0 restores the old rule.
 static bool ggml_cuda_side_input_needs_keep(const ggml_tensor * x) {
     static const bool on = [] { const char * e = getenv("GGML_CUDA_SIDE_INPUT_KEEP"); return e == nullptr || atoi(e) != 0; }();
-    return on && x->op == GGML_OP_NONE &&
-        (x->buffer == nullptr || ggml_backend_buffer_get_usage(x->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    if (!on) {
+        return false;
+    }
+    const ggml_tensor * base = x;
+    while (base->view_src != nullptr) {
+        base = base->view_src;
+    }
+    if (base->buffer != nullptr && ggml_backend_buffer_get_usage(base->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+        return false;
+    }
+    return x->op == GGML_OP_NONE || ggml_cuda_q4p_side_enabled();
 }
 
 // the chain of node d (the ffn_shexp tensor): d and every earlier node whose readers are all in the chain
@@ -20279,9 +20288,10 @@ static void ggml_cuda_qkv_side_optimize(ggml_cgraph * g, ggml_backend_graph_opti
         }
         if (q4p && gi < metas.size()) {
             const auto ui = idx.find(until);
+            const int hoist_hi = (gi + 1 < groups.size()) ? std::min(metas[gi].hi, groups[gi + 1].insert_at) : metas[gi].hi;
             if (ui != idx.end() &&
                     ggml_cuda_qsa_sel_hoist(g, c.insert_at, c.insert_at + (int) c.nodes.size() - 1,
-                                            ui->second, metas[gi].il, metas[gi].hi, idx) > 0) {
+                                            ui->second, metas[gi].il, hoist_hi, idx) > 0) {
                 ++n_hoist_layers;
             }
         }

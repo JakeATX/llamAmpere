@@ -23396,6 +23396,7 @@ struct test_q4p_side : public test_case {
     std::vector<ggml_tensor *> w_leaves;
     std::vector<ggml_tensor *> in_leaves;
     bool                       sched_checked = false;
+    int                        replay_idx    = 0;
 
     std::string op_desc(ggml_tensor *) override { return "Q4P_SIDE"; }
     std::string vars() override { return VARS_TO_STR5(mode, n_tokens, n_seqs, w_type, split_in); }
@@ -23425,6 +23426,7 @@ struct test_q4p_side : public test_case {
         if (mode == 0) {
             const int64_t K      = 256;
             const int64_t FF     = 256;
+            const int64_t FF_sh  = 512; // distinct from routed FF so graph_optimize does not fuse shared into routed q8_1
             const int64_t n_exp  = 8;
             const int64_t n_used = 2;
             const int64_t T      = n_tokens;
@@ -23433,9 +23435,9 @@ struct test_q4p_side : public test_case {
             ggml_tensor * w_up_e    = add_w(ggml_new_tensor_3d(ctx_w, GGML_TYPE_Q8_0, K, FF, n_exp), "w_up_e");
             ggml_tensor * w_gate_e  = add_w(ggml_new_tensor_3d(ctx_w, GGML_TYPE_Q8_0, K, FF, n_exp), "w_gate_e");
             ggml_tensor * w_down_e  = add_w(ggml_new_tensor_3d(ctx_w, GGML_TYPE_Q8_0, FF, K, n_exp), "w_down_e");
-            ggml_tensor * w_sh_up   = add_w(ggml_new_tensor_2d(ctx_w, w_type, K, FF), "w_sh_up");
-            ggml_tensor * w_sh_gate = add_w(ggml_new_tensor_2d(ctx_w, w_type, K, FF), "w_sh_gate");
-            ggml_tensor * w_sh_down = add_w(ggml_new_tensor_2d(ctx_w, w_type, FF, K), "w_sh_down");
+            ggml_tensor * w_sh_up   = add_w(ggml_new_tensor_2d(ctx_w, w_type, K, FF_sh), "w_sh_up");
+            ggml_tensor * w_sh_gate = add_w(ggml_new_tensor_2d(ctx_w, w_type, K, FF_sh), "w_sh_gate");
+            ggml_tensor * w_sh_down = add_w(ggml_new_tensor_2d(ctx_w, w_type, FF_sh, K), "w_sh_down");
             ggml_tensor * w_sg      = add_w(ggml_new_tensor_1d(ctx_w, GGML_TYPE_F32, K), "w_sg");
             ggml_tensor * x_in      = add_in(ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, K, T), "x_in");
 
@@ -23509,13 +23511,15 @@ struct test_q4p_side : public test_case {
             ggml_tensor * v_base     = add_in(ggml_new_tensor_4d(ctx_in, GGML_TYPE_F16, hd, n_head_kv, n_kv, 1), "v_base");
             ggml_tensor * mask_seed  = add_in(ggml_new_tensor_4d(ctx_in, GGML_TYPE_F16, n_kv, 1, 1, 1), "mask_seed");
             ggml_tensor * zeros_seed = add_in(ggml_new_tensor_4d(ctx_in, GGML_TYPE_F16, kpool * n_top, 1, 1, 1), "zeros_seed");
+            ggml_tensor * idx_bias   = add_in(ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, n_pool, T), "idx_bias");
 
             ggml_tensor * prev = x_in;
             for (int64_t s = 0; s < n_seqs; ++s) {
                 ggml_tensor * cur = ggml_scale(ctx_op, prev, 0.5f);
                 ggml_set_name(cur, "hc_mixed-40");
 
-                ggml_tensor * score = ggml_mul_mat(ctx_op, w_idx_q, cur);
+                // Bias separates rank-4 vs rank-5 by >= 7.5 so step-1 Q8_0 (CPU) vs q8a16 (CUDA) rounding cannot flip top_k.
+                ggml_tensor * score = ggml_add(ctx_op, ggml_mul_mat(ctx_op, w_idx_q, cur), idx_bias);
                 ggml_set_name(score, "indexer_score-40");
                 ggml_tensor * top_k = ggml_top_k(ctx_op, score, (int) n_top);
                 ggml_set_name(top_k, "indexer_top_k-40");
@@ -23627,11 +23631,13 @@ struct test_q4p_side : public test_case {
         w_leaves.clear();
         in_leaves.clear();
         sched_checked = false;
+        replay_idx    = 0;
         out_t = build_mode(ctx, ctx, ctx, w_leaves, in_leaves, nullptr, nullptr);
         return out_t;
     }
 
     void initialize_tensors(ggml_context * ctx) override {
+        const int rep = replay_idx++;
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
             if (t->op != GGML_OP_NONE) {
                 continue;
@@ -23649,6 +23655,17 @@ struct test_q4p_side : public test_case {
                 std::vector<int64_t> v(ggml_nelements(t));
                 for (size_t i = 0; i < v.size(); ++i) { v[i] = (int64_t) i; }
                 ggml_backend_tensor_set(t, v.data(), 0, v.size() * sizeof(int64_t));
+            } else if (nm == "idx_bias") {
+                const int64_t np = t->ne[0];
+                const int64_t nt = t->ne[1];
+                std::vector<float> v((size_t) (np * nt), -4.0f);
+                for (int64_t ti = 0; ti < nt; ++ti) {
+                    for (int64_t j = 0; j < 4; ++j) {
+                        const int64_t p = (ti * 3 + rep * 5 + j * 3) % np;
+                        v[(size_t) (ti * np + p)] = 4.0f + 0.5f * (float) j;
+                    }
+                }
+                ggml_backend_tensor_set(t, v.data(), 0, v.size() * sizeof(float));
             } else if (nm == "kq_mask" || nm == "mask_seed" || nm == "zeros_seed") {
                 std::vector<ggml_fp16_t> v(ggml_nelements(t), ggml_fp32_to_fp16(0.0f));
                 ggml_backend_tensor_set(t, v.data(), 0, v.size() * sizeof(ggml_fp16_t));
@@ -23749,9 +23766,14 @@ struct test_q4p_side : public test_case {
                         }
                     }
                     if (ok) {
-                        const double e = nmse(f_dir.data(), f_sch.data(), f_dir.size());
-                        if (e > 1e-6) {
-                            printf("[Q4P_SIDE] sched vs direct NMSE = %.9f > 1e-6 ", e);
+                        const double e   = nmse(f_dir.data(), f_sch.data(), f_dir.size());
+                        const double tol = (mode == 0 && n_tokens > 8) ? 1e-6 : 1e-10;
+                        if (e > tol) {
+                            double max_abs = 0.0;
+                            for (size_t i = 0; i < f_dir.size(); ++i) {
+                                max_abs = std::max(max_abs, (double) std::fabs(f_dir[i] - f_sch[i]));
+                            }
+                            printf("[Q4P_SIDE] sched vs direct NMSE = %.9f > %.0e (max_abs=%.9f) ", e, tol, max_abs);
                             ok = false;
                         }
                     }
@@ -23829,7 +23851,7 @@ struct test_q4p_qsatopk_select : public test_case {
     int64_t calc_n_res() const {
         const int64_t kp = std::max<int64_t>(1, kpool);
         const int64_t cap = std::min<int64_t>(n_kv, (int64_t) n_group * (K * kp + n_extra));
-        return GGML_PAD(std::max<int64_t>(32, cap), 32);
+        return GGML_PAD(std::max<int64_t>(256, cap), 256);
     }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
@@ -24201,7 +24223,7 @@ struct test_q4p_qsatopk_attn : public test_case {
     int64_t n_extra() const { return 3; }
     int64_t calc_n_res() const {
         const int64_t cap = std::min<int64_t>(eff_n_kv(), (int64_t) n_group * (K * kpool + n_extra()));
-        return GGML_PAD(std::max<int64_t>(128, cap), 128);
+        return GGML_PAD(std::max<int64_t>(256, cap), 256);
     }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
