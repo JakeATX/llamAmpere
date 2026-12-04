@@ -18138,12 +18138,12 @@ struct test_selfcommit_upload_offset : public test_case {
     }
 
     bool verify_backend_result(ggml_backend_t backend) override {
-        if (!small_gemv_is_cuda_backend(backend)) {
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        if (!reg || strcmp(ggml_backend_reg_name(reg), "CUDA") != 0) {
             return true;
         }
         using upload_offset_fn_t = bool (*)(ggml_backend_t, const void *, ggml_tensor *, size_t, size_t);
         using upload_flush_fn_t  = void (*)(ggml_backend_t);
-        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
         auto upload_offset = (upload_offset_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_upload_host_small_offset");
         auto upload_flush  = (upload_flush_fn_t)  ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_upload_flush");
         if (!upload_offset || !upload_flush) {
