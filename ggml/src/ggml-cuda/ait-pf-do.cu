@@ -69,7 +69,7 @@ static size_t ait_pf_do_min_free_bytes() {
             char * end = nullptr;
             const long x = std::strtol(e, &end, 10);
             if (end != e && x >= 0) {
-                mib = x;
+                mib = std::min<long>(x, 1L << 20); // cap at 1 TiB so the << 20 below cannot wrap
             }
         }
         return static_cast<size_t>(mib) << 20;
@@ -97,8 +97,13 @@ static bool ait_pf_do_headroom_ok(int id, size_t need_bytes) {
     const bool ok = err == cudaSuccess && free_b >= need_bytes + ait_pf_do_min_free_bytes();
     state[id].store(ok ? 1 : 2, std::memory_order_relaxed);
     if (!ok && !refused_logged.exchange(true, std::memory_order_relaxed)) {
-        std::fprintf(stderr, "[AIT-PF-DO] skipped on device %d: free %zu MiB < scratch %zu MiB + margin %zu MiB (k_ait_mmq used)\n",
-                     id, free_b >> 20, need_bytes >> 20, ait_pf_do_min_free_bytes() >> 20);
+        if (err != cudaSuccess) {
+            std::fprintf(stderr, "[AIT-PF-DO] skipped on device %d: free-memory query failed (%s) (k_ait_mmq used)\n",
+                         id, cudaGetErrorString(err));
+        } else {
+            std::fprintf(stderr, "[AIT-PF-DO] skipped on device %d: free %zu MiB < scratch %zu MiB + margin %zu MiB (k_ait_mmq used)\n",
+                         id, free_b >> 20, need_bytes >> 20, ait_pf_do_min_free_bytes() >> 20);
+        }
     }
     return ok;
 }
