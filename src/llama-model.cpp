@@ -2924,6 +2924,34 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         llama_moe_nvme_setup(*this, ml); // fork (NVMETIER)
     }
 
+    // fork [PLERAM] (Jake 12-04: the n-gram table belongs in host RAM, not VRAM and not read lazily from disk). The
+    // lazily mapped qwen4exp per_layer_token_embd (14-22 GB) stays a CPU tensor at the same address; its pages are
+    // replaced in place by anonymous RAM holding the same bytes, so every gather path is unchanged and no request ever
+    // waits on a disk read or loses the table to page-cache eviction. On by default when the table fits with the RAM
+    // headroom left free; otherwise (or LLAMA_PLE_RESIDENT=0) the old on-demand reads stay. LLAMA_PLE_RESIDENT=1 skips
+    // the RAM check. A LLAMA_PLE_PROFILE row cache takes precedence.
+    if (per_layer_tok_embd && arch == LLM_ARCH_QWEN4EXP && can_prefetch.count(per_layer_tok_embd) &&
+            !(getenv("LLAMA_PLE_PROFILE") && *getenv("LLAMA_PLE_PROFILE"))) {
+        const char * env = getenv("LLAMA_PLE_RESIDENT");
+        const bool force = env && atoi(env) == 1;
+        const bool off   = env && (strcmp(env, "0") == 0 || strcmp(env, "off") == 0);
+        const size_t bytes = ggml_nbytes(per_layer_tok_embd);
+        const size_t avail = llama_moe_arena::available_memory();
+        const size_t floor = llama_moe_arena::ram_headroom();
+        const bool fits = avail > 1 && avail > floor && bytes <= avail - floor;
+        if (off) {
+            LLAMA_LOG_INFO("%s: [PLERAM] n-gram table read on demand (LLAMA_PLE_RESIDENT=0)\n", __func__);
+        } else if (!fits && !force) {
+            LLAMA_LOG_WARN("%s: [PLERAM] n-gram table %zu MiB read on demand from the file: %zu MiB RAM available, "
+                    "%zu MiB kept free (LLAMA_PLE_RESIDENT=1 forces it into RAM)\n",
+                    __func__, bytes >> 20, avail >> 20, floor >> 20);
+        } else if (llama_ple_make_resident(per_layer_tok_embd)) {
+            can_prefetch.erase(per_layer_tok_embd); // resident: page read-ahead has nothing to do
+            LLAMA_LOG_INFO("%s: [PLERAM] n-gram table '%s' %zu MiB resident in host RAM (not VRAM, no disk reads; "
+                    "LLAMA_PLE_RESIDENT=0 = on-demand reads)\n", __func__, per_layer_tok_embd->name, bytes >> 20);
+        }
+    }
+
     if (const char * profile = getenv("LLAMA_PLE_PROFILE"); profile && *profile && per_layer_tok_embd) {
         if (arch != LLM_ARCH_QWEN4EXP || !can_prefetch.count(per_layer_tok_embd)) {
             throw std::runtime_error("PLE RAM profile requires a lazily mapped qwen4exp table");

@@ -28,3 +28,8 @@ private:
     std::vector<int32_t> rows;
     std::unique_ptr<llama_moe_arena> storage;
 };
+
+// fork [PLERAM]: replace the pages of a host-mapped (file-backed) tensor in place with anonymous RAM holding the same
+// bytes (same address, same values; the head/tail pages shared with neighbouring tensors stay mapped). Linux only;
+// elsewhere it pre-reads the pages instead. Returns false (table left as it was, on-demand reads) when it cannot.
+bool llama_ple_make_resident(const ggml_tensor * tensor);
