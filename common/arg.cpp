@@ -5968,8 +5968,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--spec-draft-window"}, "N",
         "[EXPERIMENTAL] MTP drafter attention window: the drafter attends only to its last N positions plus "
         "--spec-draft-window-sink sink positions; its KV cache becomes a ring of that size (default: min(slot ctx, 262144) when "
-        "the MTP head drafts, 0 = full attention; the fit steps down when it does not fit; LLAMA_DRAFT_WINDOW_CAP=off keeps the "
-        "old preset windows)",
+        "the MTP head drafts, 0 = full attention; one slot on a SJ-KVaRN trunk and -c 0 keep their window; the fit steps down "
+        "when it does not fit; LLAMA_DRAFT_WINDOW_CAP=off keeps the old preset windows)",
         [](common_params & params, int value) {
             params.speculative.draft.attn_window = std::max(0, value);
         }
