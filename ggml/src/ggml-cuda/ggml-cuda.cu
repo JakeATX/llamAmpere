@@ -176,6 +176,7 @@ static void ggml_cuda_q8p_to_blocks(const ggml_tensor * t) {
 #include "ggml-cuda/ai4-mm.cuh"
 #include "ggml-cuda/ait5a16.cuh"
 #include "ggml-cuda/ai4-swiglu-epi.cuh"
+#include "ggml-cuda/ai4-qwen4-moeglu.cuh"
 #include "ggml-cuda/ait-mm.cuh"
 #include "ggml-cuda/exl3.cuh"
 #include "ggml-cuda/chain.cuh"
@@ -19217,6 +19218,22 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         }
     }
 
+    if (node->op == GGML_OP_MUL_MAT_ID && ggml_cuda_q4_ai4_moeglu_enabled() &&
+            !ggml_cuda_moe_cache_device_supports(node, cuda_ctx->device) &&
+            (i + 1 >= cgraph->n_nodes || !ggml_cuda_moe_cache_device_supports(cgraph->nodes[i + 1], cuda_ctx->device))) {
+        const auto is_local = +[](const ggml_backend_cuda_context & c, const ggml_tensor * t) -> bool {
+            if (t == nullptr || t->buffer == nullptr || !ggml_backend_buffer_is_cuda(t->buffer)) {
+                return false;
+            }
+            const auto * bctx = static_cast<const ggml_backend_cuda_buffer_context *>(t->buffer->context);
+            return bctx != nullptr && bctx->device == c.device;
+        };
+        const int n_q4_mg = ggml_cuda_try_fuse_q4_ai4_moeglu(cuda_ctx, cgraph, i, is_local);
+        if (n_q4_mg > 0) {
+            return n_q4_mg;
+        }
+    }
+
     if (node->op == GGML_OP_MUL_MAT_ID && ggml_cuda_ai4_swiglu_epi_enabled()) {
         const int n_ai4_epi = ggml_cuda_try_fuse_ai4_swiglu_epi(cuda_ctx, cgraph, i);
         if (n_ai4_epi > 0) {
@@ -23210,6 +23227,22 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
             const int n = ggml_cuda_try_fuse_dspine(nullptr, cgraph, i);
             if (n > 0) {
                 add_alloc_deps(i, i + n);
+                i += n;
+            }
+        }
+    }
+
+    if (!disable_fusion && ggml_cuda_q4_ai4_moeglu_enabled()) {
+        for (int i = 0; i < cgraph->n_nodes; ++i) {
+            const int n = ggml_cuda_try_fuse_q4_ai4_moeglu(nullptr, cgraph, i);
+            if (n > 0) {
+                ggml_tensor * n0  = cgraph->nodes[i];
+                ggml_tensor * n1  = cgraph->nodes[i + 1];
+                ggml_tensor * out = cgraph->nodes[i + n];
+                params->add_alloc_dep(params->user_data, n0->src[0], out);
+                params->add_alloc_dep(params->user_data, n1->src[0], out);
+                params->add_alloc_dep(params->user_data, n0->src[1], out);
+                params->add_alloc_dep(params->user_data, n0->src[2], out);
                 i += n;
             }
         }

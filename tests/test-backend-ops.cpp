@@ -40905,9 +40905,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_q4_sjqsa_fused(2048, 4,  64, 2, 2, true, GGML_TYPE_Q8_0,  true,  true, false, 2)); // tiny cnt empty Split-K blocks
 
     // [Q4_AI4_FAST] Native AmpInt+ Qwen4-35B-A3B decode shapes: AIT4/3/2_U2_512 dense + AIT4/3/5_U MoE (n_expert=256, n_used=8, T=1..8)
-    struct test_q4_ai4_fast_mm : public test_mul_mat {
+    struct test_q4_ai4_fast_mm : public test_mul_mat_ai4 {
         test_q4_ai4_fast_mm(ggml_type ta, int64_t m, int64_t n, int64_t k)
-            : test_mul_mat(ta, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}) {}
+            : test_mul_mat_ai4(m, n, k, ta) {}
         std::string op_desc(ggml_tensor *) override { return "Q4_AI4_FAST"; }
     };
     struct test_q4_ai4_fast_mmid : public test_mul_mat_id_ai4 {
@@ -40976,6 +40976,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                         }
                     }
                     ggml_backend_tensor_set(t, idx.data(), 0, idx.size() * sizeof(int32_t));
+                } else if (is_ai4_family(t->type)) {
+                    init_tensor_ai4_random(t);
                 } else if (t->type == GGML_TYPE_F32) {
                     init_tensor_uniform(t, -1.0f, 1.0f);
                 } else {
@@ -41013,6 +41015,85 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         for (int64_t nt : { 1, 2, 4, 8 }) {
             test_cases.emplace_back(new test_q4_hc_aiprep(wu_t, GGML_TYPE_AIT4_U2_512, 2048, 256, nt, false));
             test_cases.emplace_back(new test_q4_hc_aiprep(wu_t, GGML_TYPE_AIT4_U,      2048, 256, nt, true));
+        }
+    }
+
+    // [Q4_AI4_MOE_GLU] Fused AI+ routed-expert gate + up + SwiGLU (+ optional H256 epilogue -> down_exps)
+    struct test_q4_ai4_moeglu : public test_case {
+        const ggml_type ta;
+        const int64_t   n_expert;
+        const int64_t   n_used;
+        const int64_t   n_tokens;
+        const int64_t   K;
+        const int64_t   M;
+        const bool      with_down;
+
+        test_q4_ai4_moeglu(ggml_type ta, int64_t n_expert, int64_t n_used, int64_t n_tokens, int64_t K, int64_t M, bool with_down)
+            : ta(ta), n_expert(n_expert), n_used(n_used), n_tokens(n_tokens), K(K), M(M), with_down(with_down) {}
+
+        std::string op_desc(ggml_tensor *) override { return "Q4_AI4_MOE_GLU"; }
+        std::string vars() override {
+            return VARS_TO_STR7(ta, n_expert, n_used, n_tokens, K, M, with_down);
+        }
+        bool run_whole_graph() override { return true; }
+        bool perf_whole_graph() override { return true; }
+        double max_nmse_err() override { return with_down ? 1e-2 : 5e-3; }
+
+        double err(const float * a, const float * b, size_t n) override {
+            const char * h = getenv("GGML_TEST_Q4_MOEGLU_HASH");
+            if (h != nullptr && atoi(h) != 0) {
+                std::lock_guard<std::mutex> guard(g_test_output_mutex);
+                printf("MOEGLU_HASH %s values=%zu hash=%016" PRIx64 "\n", vars().c_str(), n, tbo_fnv1a(a, n*sizeof(float)));
+            }
+            return test_case::err(a, b, n);
+        }
+
+        void initialize_tensors(ggml_context * ctx) override {
+            for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+                const std::string name = ggml_get_name(t);
+                if (name == "ids") {
+                    std::vector<int32_t> idx(ggml_nelements(t));
+                    for (int64_t tok = 0; tok < t->ne[1]; ++tok) {
+                        for (int64_t k = 0; k < t->ne[0]; ++k) {
+                            // Deliberate duplicate experts across tokens so dgroup coalescing is exercised
+                            idx[tok * t->ne[0] + k] = (int32_t) ((k * 3 + (tok / 2)) % n_expert);
+                        }
+                    }
+                    ggml_backend_tensor_set(t, idx.data(), 0, idx.size() * sizeof(int32_t));
+                } else if (is_ai4_family(t->type)) {
+                    init_tensor_ai4_random(t);
+                } else if (t->type == GGML_TYPE_F32) {
+                    init_tensor_uniform(t, -0.5f, 0.5f);
+                } else {
+                    init_tensor_uniform(t, -0.25f, 0.25f);
+                }
+            }
+        }
+
+        ggml_tensor * build_graph(ggml_context * ctx) override {
+            ggml_tensor * w_gate = ggml_new_tensor_3d(ctx, ta, K, M, n_expert);
+            ggml_tensor * w_up   = ggml_new_tensor_3d(ctx, ta, K, M, n_expert);
+            ggml_tensor * x      = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, 1, n_tokens);
+            ggml_tensor * ids    = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_tokens);
+            ggml_set_name(w_gate, "w_gate");
+            ggml_set_name(w_up,   "w_up");
+            ggml_set_name(x,      "x");
+            ggml_set_name(ids,    "ids");
+            ggml_tensor * gate = ggml_mul_mat_id(ctx, w_gate, x, ids);
+            ggml_tensor * up   = ggml_mul_mat_id(ctx, w_up,   x, ids);
+            ggml_tensor * glu  = ggml_swiglu_split(ctx, gate, up);
+            if (!with_down) {
+                return glu;
+            }
+            ggml_tensor * w_down = ggml_new_tensor_3d(ctx, ta, M, K, n_expert);
+            ggml_set_name(w_down, "w_down");
+            return ggml_mul_mat_id(ctx, w_down, glu, ids);
+        }
+    };
+    for (ggml_type ta : { GGML_TYPE_AIT4_U, GGML_TYPE_AIT3_U, GGML_TYPE_AIT2_U }) {
+        for (int64_t nt : { 1, 2, 4, 8 }) {
+            test_cases.emplace_back(new test_q4_ai4_moeglu(ta, 64, 8, nt, 2048, 512, false));
+            test_cases.emplace_back(new test_q4_ai4_moeglu(ta, 64, 8, nt, 2048, 512, true));
         }
     }
 
