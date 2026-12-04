@@ -174,8 +174,8 @@ bool llama_ple_make_resident(const ggml_tensor * tensor) {
         return false;
     }
     const size_t len = (size_t) (last - first);
-    // fill a fresh anonymous region, then move it over the file pages in one mremap: any failure leaves the file
-    // mapping untouched and the table on on-demand reads
+    // fill a fresh anonymous region, then move it over the file pages in one mremap; an allocation failure leaves the
+    // file mapping untouched (on-demand reads), a failed move is handled below
     void * buf = mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (buf == MAP_FAILED) {
         LLAMA_LOG_WARN("%s: [PLERAM] cannot allocate %zu MiB of RAM (%s); table read on demand\n", __func__, len >> 20, strerror(errno));
@@ -192,8 +192,23 @@ bool llama_ple_make_resident(const ggml_tensor * tensor) {
     }
     mprotect(buf, len, PROT_READ);
     void * moved = mremap(buf, len, len, MREMAP_MAYMOVE | MREMAP_FIXED, (void *) first);
-    if (moved == MAP_FAILED || moved != (void *) first) {
-        LLAMA_LOG_WARN("%s: [PLERAM] remap into place failed (%s); table read on demand\n", __func__, strerror(errno));
+    if (moved == MAP_FAILED) {
+        // the kernel may already have dropped the target pages: if they are no longer readable, put the copy there
+        // with a plain fixed anonymous mapping (the copy in buf is intact because the move failed)
+        const int err = errno;
+        unsigned char vec = 0;
+        if (mincore((void *) first, page, &vec) != 0 && errno == ENOMEM) {
+            void * p = mmap((void *) first, len, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (p == MAP_FAILED) {
+                GGML_ABORT("[PLERAM] n-gram table pages lost after a failed remap (%s)", strerror(errno));
+            }
+            memcpy(p, buf, len);
+            mprotect(p, len, PROT_READ);
+            munmap(buf, len);
+            LLAMA_LOG_WARN("%s: [PLERAM] remap failed (%s); table copied into place instead\n", __func__, strerror(err));
+            return true;
+        }
+        LLAMA_LOG_WARN("%s: [PLERAM] remap into place failed (%s); table read on demand\n", __func__, strerror(err));
         munmap(buf, len);
         return false;
     }
