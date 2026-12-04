@@ -57,6 +57,9 @@ void llama_moe_arena_parallel_load(const std::vector<llama_moe_arena_copy> & cop
         bool (*progress)(size_t done, void * user), void * user, size_t ram_floor,
         llama_moe_arena_load_stats & stats);
 
+// Common Qwen4Exp kernel, KV, QSA, and MTP runtime defaults (applied for both dense and MoE Qwen4Exp models).
+void llama_qwen4exp_apply_runtime_defaults();
+
 // fork (FNDEF): Flash-Next (arch qwen4exp) with the pinned expert arena on starts with the exact, measured-positive
 // expert-cache, prompt-reading, kernel and helper switches already on. A switch the user set (any value, including
 // 0) is never overwritten, so `NAME=0` still turns each one off. Called once, from the model loader, before any

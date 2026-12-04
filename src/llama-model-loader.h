@@ -18,6 +18,7 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -267,6 +268,17 @@ struct llama_model_loader {
             const std::vector<int64_t> & ne,
             bool required,
             bool allow_reshape) const;
+
+    // Tracks skipped tensor names so weight and sidecar passes never double-skip.
+    std::unordered_set<std::string> skipped_tensors;
+
+    bool skip_tensor_meta(const struct ggml_tensor * t_meta, const char * reason = "unused");
+
+    void skip_weight_sidecars(const LLM_TN_IMPL & tn);
+
+    bool is_tensor_skipped(const std::string & name) const {
+        return skipped_tensors.count(name) > 0;
+    }
 
     struct ggml_tensor * create_tensor(
         const llama_hparams & hparams, const buft_list_t * buft_list_cpu, const buft_list_t * buft_list_input, const buft_list_t * buft_list_output,

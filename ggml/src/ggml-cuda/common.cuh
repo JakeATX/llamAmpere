@@ -2022,13 +2022,14 @@ struct ggml_backend_cuda_context {
     std::vector<gdn_replay_direct_entry> gdn_replay_directs;
 
     // [ROUNDFIX] lightning_indexer nodes whose pooled-key GET_ROWS gather is skipped (GGML_CUDA_LID_GATHER=1):
-    // the vec launch reads key i from base + rows[i] * row_stride (F16 rows) instead of src[1].
+    // the vec/rows launch reads key i from base + rows[i] * row_stride (F16 or Q8_0 rows) instead of src[1].
     // Filled by ggml_cuda_lid_gather_plan at the start of each evaluation, cleared at its end.
     struct lid_gather_entry {
         const ggml_tensor * lid        = nullptr;
         const char *        base       = nullptr;
         const int32_t *     rows       = nullptr;
-        size_t              row_stride = 0;       // bytes
+        size_t              row_stride = 0; // bytes
+        ggml_type           cache_type = GGML_TYPE_F16;
         bool                used       = false;
     };
     std::vector<lid_gather_entry> lid_gathers;

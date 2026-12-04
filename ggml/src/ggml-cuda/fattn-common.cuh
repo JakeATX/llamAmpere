@@ -1475,19 +1475,21 @@ static __global__ void flash_attn_mask_to_KV_max(
 
 #pragma unroll
         for (int j = 0; j < ncols1; ++j) {
+            const int row = jt*ncols1 + j;
             if (mask_kind == 2) {
-                const int row = jt*ncols1 + j;
                 if (row < n_queries) {
                     const int64_t limit = *(const int64_t *) (mask + row*s31);
                     all_inf = all_inf && KV_max_sj + 2*tid >= limit;
                 }
-            } else if (mask_kind == 1) {
-                const uint32_t * row = (const uint32_t *) (mask + j*s31);
-                const int k = KV_max_sj + 2*tid;
-                all_inf = all_inf && ((row[k >> 5] >> (k & 31)) & 3u) == 0;
-            } else {
-                const float2 tmp = __half22float2(mask[j*s31 + KV_max_sj/2 + tid]);
-                all_inf = all_inf && int(isinf(tmp.x)) && int(isinf(tmp.y));
+            } else if (row < n_queries) {
+                if (mask_kind == 1) {
+                    const uint32_t * row_bits = (const uint32_t *) (mask + j*s31);
+                    const int k = KV_max_sj + 2*tid;
+                    all_inf = all_inf && ((row_bits[k >> 5] >> (k & 31)) & 3u) == 0;
+                } else {
+                    const float2 tmp = __half22float2(mask[j*s31 + KV_max_sj/2 + tid]);
+                    all_inf = all_inf && int(isinf(tmp.x)) && int(isinf(tmp.y));
+                }
             }
         }
 
@@ -1645,10 +1647,10 @@ static __global__ void flash_attn_stream_k_fixup_uniform(
         const float diff_val = max_val - max_val_new;
         const float diff_add = tmp.x   - max_val_new;
 
-        const float scale_val = diff_val >= SOFTMAX_FTZ_THRESHOLD ? expf(diff_val) : 0.0f;
-        const float scale_add = diff_add >= SOFTMAX_FTZ_THRESHOLD ? expf(diff_add) : 0.0f;
+        const float scale_val = rowsum > 0.0f && diff_val >= SOFTMAX_FTZ_THRESHOLD ? expf(diff_val) : 0.0f;
+        const float scale_add = tmp.y  > 0.0f && diff_add >= SOFTMAX_FTZ_THRESHOLD ? expf(diff_add) : 0.0f;
 
-        dst_val = scale_val*dst_val + scale_add*dst_add;
+        dst_val = (scale_val == 0.0f ? 0.0f : scale_val*dst_val) + (scale_add == 0.0f ? 0.0f : scale_add*dst_add);
         rowsum  = scale_val*rowsum  + scale_add*tmp.y;
 
         max_val = max_val_new;
@@ -1660,7 +1662,7 @@ static __global__ void flash_attn_stream_k_fixup_uniform(
     }
 
     // Write back final result:
-    *dst = dst_val / rowsum;
+    *dst = rowsum > 0.0f ? dst_val / rowsum : 0.0f;
 }
 
 // General fixup kernel for the case where the number of blocks per tile is not uniform across tiles
@@ -1754,10 +1756,10 @@ static __global__ void flash_attn_stream_k_fixup_general(
         const float diff_val = max_val - max_val_new;
         const float diff_add = tmp.x   - max_val_new;
 
-        const float scale_val = diff_val >= SOFTMAX_FTZ_THRESHOLD ? expf(diff_val) : 0.0f;
-        const float scale_add = diff_add >= SOFTMAX_FTZ_THRESHOLD ? expf(diff_add) : 0.0f;
+        const float scale_val = rowsum > 0.0f && diff_val >= SOFTMAX_FTZ_THRESHOLD ? expf(diff_val) : 0.0f;
+        const float scale_add = tmp.y  > 0.0f && diff_add >= SOFTMAX_FTZ_THRESHOLD ? expf(diff_add) : 0.0f;
 
-        dst_val = scale_val*dst_val + scale_add*dst_add;
+        dst_val = (scale_val == 0.0f ? 0.0f : scale_val*dst_val) + (scale_add == 0.0f ? 0.0f : scale_add*dst_add);
         rowsum  = scale_val*rowsum  + scale_add*tmp.y;
 
         max_val = max_val_new;
@@ -1771,7 +1773,7 @@ static __global__ void flash_attn_stream_k_fixup_general(
     }
 
     // Write back final result:
-    *dst = dst_val / rowsum;
+    *dst = rowsum > 0.0f ? dst_val / rowsum : 0.0f;
 }
 
 // bounded: [FA-BMERGE] GGML_CUDA_FA_BOUNDED_MERGE=1 (default off): skip parallel blocks with no visible key (l == 0, their
@@ -1849,11 +1851,9 @@ static __global__ void flash_attn_combine_results(
         lse[j_dst_unrolled] = VKQ_denominator > 0.0f ? kqmax + logf(VKQ_denominator) : -INFINITY;
     }
 
-    if constexpr (bounded) {
-        if (VKQ_denominator == 0.0f) {
-            VKQ_numerator   = 0.0f; // [FA-BMERGE] no visible key: output 0 (after the LSE, which stays -inf; preserve NaN)
-            VKQ_denominator = 1.0f;
-        }
+    if (VKQ_denominator == 0.0f) {
+        VKQ_numerator   = 0.0f; // no visible key: output 0 (after the LSE, which stays -inf)
+        VKQ_denominator = 1.0f;
     }
 
     if constexpr (rot) {
@@ -1868,6 +1868,8 @@ static __global__ void flash_attn_combine_results(
 // fork: device pointer to one KV bound (multiple of FATTN_KQ_STRIDE) for a single-query-tile, single-sequence launch
 // that neither scans its mask nor uses sparse indices; set by the SJ compact path around its f16 attention call.
 inline thread_local const int * ggml_cuda_fattn_kv_max_override = nullptr;
+// fork: when true, ggml_cuda_fattn_kv_max_override points to [Q->ne[3] * ntiles_x] padded KV bounds (multiple of FATTN_KQ_STRIDE).
+inline thread_local bool ggml_cuda_fattn_kv_max_override_multi = false;
 // fork: SJ-KVaRN live-record list ([0] = count, then the live body record ids in order) for the stream decode kernel,
 // passed in its KV_max slot; set around the launch by the opt-in record skip (GGML_SJKVARN_LIVE_RECORDS=1).
 inline thread_local const int * ggml_cuda_fattn_sj_live_records = nullptr;
@@ -2110,9 +2112,12 @@ void launch_fattn(
     int32_t n_kv_max = 0;
     // SJ-KVaRN: K/V are the exact-row ring tensors; the attended range is the padded position count (op_params[6])
     const bool    is_sj_kvarn = KQV->src[6] != nullptr;
-    if (kv_rows && (is_sj_kvarn || KQV->src[8] != nullptr || output_partial || compact_q5g6)) {
+    const ggml_tensor * kv_counts = kv_rows ? ggml_flash_attn_ext_get_kv_rows_counts(KQV) : nullptr;
+    if (kv_rows && (is_sj_kvarn || (KQV->src[8] != nullptr && kv_counts == nullptr) || output_partial || compact_q5g6)) {
         GGML_ABORT("launch_fattn: kv_rows (src[9]) is not supported together with SJ-KVaRN, QSA rows, partial output or compact_q5g6");
     }
+    GGML_ASSERT(!kv_rows || ggml_is_contiguous(kv_rows));
+    GGML_ASSERT(!kv_counts || ggml_nelements(kv_counts) == Q->ne[3]);
     if (use_sparse) {
         GGML_ASSERT(mask != nullptr);
         const int32_t n_kv_max_query = ggml_get_op_params_i32(KQV, 4);
@@ -2132,7 +2137,7 @@ void launch_fattn(
     // Only worth the overhead if there is at lease one FATTN_KQ_STRIDE x FATTN_KQ_STRIDE square to be skipped or
     //     multiple sequences of possibly different lengths, or kv_rows lists that end with padding.
     // TREE1SEQ (N5): arbitrary masks disable scan_mask (KV_max truncation reads unpadded rows and assumes causal/prefix work splits).
-    const bool scan_mask = !use_sparse && !is_sj_kvarn && !ggml_flash_attn_ext_is_mask_arbitrary(KQV) && mask && mask->ne[2] == 1 && n_kv_cols % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1 || kv_rows);
+    const bool scan_mask = !use_sparse && !is_sj_kvarn && !kv_counts && !ggml_cuda_fattn_kv_max_override && !ggml_flash_attn_ext_is_mask_arbitrary(KQV) && mask && mask->ne[2] == 1 && n_kv_cols % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1 || kv_rows);
     if (scan_mask) {
         const int64_t s31 = mask->nb[1] / sizeof(half2);
         const int64_t s33 = mask->nb[3] / sizeof(half2);
@@ -2151,7 +2156,8 @@ void launch_fattn(
 
     const int * kv_max_ptr = KV_max.ptr;
     if (ggml_cuda_fattn_kv_max_override != nullptr) {
-        GGML_ASSERT(!use_sparse && !scan_mask && !is_sj_kvarn && !kv_rows && ntiles_x == 1 && Q->ne[3] == 1 && mask && mask->ne[3] == 1);
+        GGML_ASSERT(!use_sparse && !scan_mask && !is_sj_kvarn && !kv_rows);
+        GGML_ASSERT(ggml_cuda_fattn_kv_max_override_multi || (ntiles_x == 1 && Q->ne[3] == 1 && mask && mask->ne[3] == 1));
         GGML_ASSERT(K->ne[1] % FATTN_KQ_STRIDE == 0 && FATTN_KQ_STRIDE % nbatch_fa == 0);
         kv_max_ptr = ggml_cuda_fattn_kv_max_override;
     }
@@ -2371,7 +2377,7 @@ void launch_fattn(
         mask ? mask->ne[1] : 0, mask ? mask->ne[2] : 0, mask ? mask->ne[3] : 0,
         mask ? (mask->type == GGML_TYPE_I64 ? INT_MIN : mask->type == GGML_TYPE_I32 ? mask->nb[1] | 1 : mask->nb[1]) : 0, mask ? mask->nb[2] : 0, mask ? mask->nb[3] : 0,
         is_sj_kvarn ? ggml_cuda_qsa_resident_body(KQV->src[5]) : nullptr,
-        is_sj_kvarn ? (const int32_t *) KQV->src[6]->data : (const int32_t *) live_bits.ptr
+        is_sj_kvarn ? (const int32_t *) KQV->src[6]->data : (kv_counts ? (const int32_t *) kv_counts->data : (const int32_t *) live_bits.ptr)
     );
     CUDA_CHECK(cudaGetLastError());
 

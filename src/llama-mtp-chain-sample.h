@@ -29,7 +29,7 @@
 #define LLAMA_MTP_CHAIN_TOP_K_MAX 64
 
 // fork: Bound Qwen4exp unrolling independently of the prompt batch capacity.
-#define LLAMA_MTP_QWEN4EXP_CHAIN_MAX 4
+#define LLAMA_MTP_QWEN4EXP_CHAIN_MAX 6
 
 // the [4] F32 sampling-parameter input
 enum llama_mtp_chain_samp_idx {

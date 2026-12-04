@@ -1561,7 +1561,7 @@ static bool ggml_is_view_op(enum ggml_op op) {
 #endif
 
 #ifndef GGML_SCHED_MAX_PLANS
-#define GGML_SCHED_MAX_PLANS 16
+#define GGML_SCHED_MAX_PLANS 64
 #endif
 
 struct ggml_backend_sched_split {
