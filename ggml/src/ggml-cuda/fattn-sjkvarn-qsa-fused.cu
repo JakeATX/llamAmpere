@@ -376,17 +376,15 @@ static __device__ __forceinline__ void sjq_decode_v_tile(
 
 #if defined(AMPERE_MMA_AVAILABLE)
 
-static __device__ __forceinline__ void sjq_mma_kq_softmax(
+static __device__ __forceinline__ void sjq_mma_kq_scores(
         const half2 * __restrict__ tile_K,
         const tile<8, 8, half2>    Q_B[16],
-        tile<16, 8, float>         VKQ_C[16],
-        float                      KQ_max[2],
-        float                      KQ_rowsum[2],
-        tile<8, 8, half2>        & P_B,
+        tile<16, 8, float>       & KQ_C,
         const int                  row0,
         const uint32_t             strip_mask,
-        const float                logit_softcap) {
-    tile<16, 8, float> KQ_C;
+        const float                logit_softcap,
+        bool                     & vis_lo,
+        bool                     & vis_hi) {
 #pragma unroll
     for (int k_tile = 0; k_tile < 16; ++k_tile) {
         tile<16, 8, half2> K_A;
@@ -403,8 +401,8 @@ static __device__ __forceinline__ void sjq_mma_kq_softmax(
 
     const int i_lo = KQ_C.get_i(0);
     const int i_hi = KQ_C.get_i(2);
-    const bool vis_lo = ((strip_mask >> i_lo) & 1u) != 0u;
-    const bool vis_hi = ((strip_mask >> i_hi) & 1u) != 0u;
+    vis_lo = ((strip_mask >> i_lo) & 1u) != 0u;
+    vis_hi = ((strip_mask >> i_hi) & 1u) != 0u;
     if (!vis_lo) {
         KQ_C.x[0] = -INFINITY;
         KQ_C.x[1] = -INFINITY;
@@ -413,43 +411,6 @@ static __device__ __forceinline__ void sjq_mma_kq_softmax(
         KQ_C.x[2] = -INFINITY;
         KQ_C.x[3] = -INFINITY;
     }
-
-    float KQ_max_new[2];
-#pragma unroll
-    for (int col = 0; col < 2; ++col) {
-        float m = fmaxf(KQ_C.x[0 + col], KQ_C.x[2 + col]);
-#pragma unroll
-        for (int off = 16; off >= 4; off >>= 1) {
-            m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, off));
-        }
-        KQ_max_new[col] = fmaxf(KQ_max[col], m);
-    }
-
-#pragma unroll
-    for (int col = 0; col < 2; ++col) {
-        if (KQ_max_new[col] > -FLT_MAX / 2.0f) {
-            const float diff  = KQ_max[col] - KQ_max_new[col];
-            const float scale = (KQ_max[col] > -FLT_MAX / 2.0f && diff >= SOFTMAX_FTZ_THRESHOLD) ? expf(diff) : 0.0f;
-            KQ_rowsum[col] *= scale;
-#pragma unroll
-            for (int c_tile = 0; c_tile < 16; ++c_tile) {
-                VKQ_C[c_tile].x[0 + col] *= scale;
-                VKQ_C[c_tile].x[2 + col] *= scale;
-            }
-            KQ_max[col] = KQ_max_new[col];
-
-            const float p0 = vis_lo ? expf(KQ_C.x[0 + col] - KQ_max[col]) : 0.0f;
-            const float p2 = vis_hi ? expf(KQ_C.x[2 + col] - KQ_max[col]) : 0.0f;
-            KQ_C.x[0 + col] = p0;
-            KQ_C.x[2 + col] = p2;
-            KQ_rowsum[col] += p0 + p2;
-        } else {
-            KQ_C.x[0 + col] = 0.0f;
-            KQ_C.x[2 + col] = 0.0f;
-        }
-    }
-
-    P_B = get_transposed(get_half2(KQ_C));
 }
 
 static __device__ __forceinline__ void sjq_mma_pv(
@@ -642,15 +603,77 @@ q4_sjqsa_fused_splitk_kernel(
         __syncthreads();
 
         const uint32_t mw = (my_j < n_q) ? s_mask[my_j] : 0u;
-        tile<8, 8, half2> P_B[2 / NP];
-        bool strip_live[2 / NP];
+        constexpr int NSTRIPS = 2 / NP;
+        tile<16, 8, float> KQ_C[NSTRIPS];
+        tile<8, 8, half2>  P_B[NSTRIPS];
+        bool strip_live[NSTRIPS];
+        bool vis_lo[NSTRIPS];
+        bool vis_hi[NSTRIPS];
+        bool any_live = false;
 #pragma unroll
-        for (int s = 0; s < 2 / NP; ++s) {
+        for (int s = 0; s < NSTRIPS; ++s) {
             const int strip = (NP == 2) ? my_part : s;
             const uint32_t sm = (mw >> (strip * 16)) & 0xffffu;
             strip_live[s] = (sm != 0u);
+            vis_lo[s] = false;
+            vis_hi[s] = false;
             if (strip_live[s]) {
-                sjq_mma_kq_softmax(tile_KV, Q_B, VKQ_C, KQ_max, KQ_rowsum, P_B[s], strip * 16, sm, logit_softcap);
+                any_live = true;
+                sjq_mma_kq_scores(tile_KV, Q_B, KQ_C[s], strip * 16, sm, logit_softcap, vis_lo[s], vis_hi[s]);
+            }
+        }
+        if (any_live) {
+            float KQ_max_new[2];
+#pragma unroll
+            for (int col = 0; col < 2; ++col) {
+                float m = -INFINITY;
+#pragma unroll
+                for (int s = 0; s < NSTRIPS; ++s) {
+                    if (strip_live[s]) {
+                        m = fmaxf(m, fmaxf(KQ_C[s].x[0 + col], KQ_C[s].x[2 + col]));
+                    }
+                }
+#pragma unroll
+                for (int off = 16; off >= 4; off >>= 1) {
+                    m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, off));
+                }
+                KQ_max_new[col] = fmaxf(KQ_max[col], m);
+            }
+#pragma unroll
+            for (int col = 0; col < 2; ++col) {
+                if (KQ_max_new[col] > -FLT_MAX / 2.0f) {
+                    const float diff  = KQ_max[col] - KQ_max_new[col];
+                    const float scale = (KQ_max[col] > -FLT_MAX / 2.0f && diff >= SOFTMAX_FTZ_THRESHOLD) ? expf(diff) : 0.0f;
+                    KQ_rowsum[col] *= scale;
+#pragma unroll
+                    for (int c_tile = 0; c_tile < 16; ++c_tile) {
+                        VKQ_C[c_tile].x[0 + col] *= scale;
+                        VKQ_C[c_tile].x[2 + col] *= scale;
+                    }
+                    KQ_max[col] = KQ_max_new[col];
+#pragma unroll
+                    for (int s = 0; s < NSTRIPS; ++s) {
+                        if (strip_live[s]) {
+                            const float p0 = vis_lo[s] ? expf(KQ_C[s].x[0 + col] - KQ_max[col]) : 0.0f;
+                            const float p2 = vis_hi[s] ? expf(KQ_C[s].x[2 + col] - KQ_max[col]) : 0.0f;
+                            KQ_C[s].x[0 + col] = p0;
+                            KQ_C[s].x[2 + col] = p2;
+                            KQ_rowsum[col] += p0 + p2;
+                        }
+                    }
+                } else {
+#pragma unroll
+                    for (int s = 0; s < NSTRIPS; ++s) {
+                        KQ_C[s].x[0 + col] = 0.0f;
+                        KQ_C[s].x[2 + col] = 0.0f;
+                    }
+                }
+            }
+#pragma unroll
+            for (int s = 0; s < NSTRIPS; ++s) {
+                if (strip_live[s]) {
+                    P_B[s] = get_transposed(get_half2(KQ_C[s]));
+                }
             }
         }
         __syncthreads();
