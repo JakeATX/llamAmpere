@@ -35,7 +35,7 @@ struct llama_vram_entry {
     int                           priority = 0;
     std::function<size_t()>       bytes;       // KV_OWNER: mapped; BORROWER: held; TRANSIENT: cur
     std::function<size_t()>       floor_bytes; // KV_OWNER: live need; BORROWER: floor; TRANSIENT: peak
-    std::function<size_t(size_t)> give_back;   // BORROWER only: asked bytes -> freed bytes on dev
+    std::function<size_t(size_t)> give_back;   // BORROWER give-back, or TRANSIENT trim (DESIGN 7.11, between graphs only)
 };
 
 struct llama_vram_dev_stats {

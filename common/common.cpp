@@ -1468,11 +1468,12 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
                                std::find(params.speculative.types.begin(), params.speculative.types.end(),
             COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE) != params.speculative.types.end();
 
+        const std::string mu_pct_before = common_get_env("LLAMA_ELASTIC_KV_MU_PCT");
         bool fit_margins_verified = false;
         size_t verified_free_min = 0;
         size_t extra_device_bytes = 0;
         // fork (MULTI08-WIN0 default): one fit run = the draft cparams from the current params + common_fit_params
-        auto run_fit = [&]() -> common_params_fit_status {
+        auto run_fit = [&](bool allow_kv_share_stepdown) -> common_params_fit_status {
             fit_margins_verified = false;
             verified_free_min = 0;
             extra_device_bytes = 0;
@@ -1531,13 +1532,15 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
                 has_draft || spec_mtp ? &extra : nullptr,
                 params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR,
                 &fit_margins_verified, params.card_preset_ctx_default ? cparams.n_ctx : 0, params.card_preset_fit_target,
-                params.card_preset_fit_target ? &verified_free_min : nullptr, has_draft ? &extra_device_bytes : nullptr);
+                params.card_preset_fit_target ? &verified_free_min : nullptr, has_draft ? &extra_device_bytes : nullptr,
+                allow_kv_share_stepdown);
         };
-        common_params_fit_status fit_status = run_fit();
+        const bool has_draft_ladder = !params.draft_window_ladder.empty() && (has_draft || spec_mtp);
+        common_params_fit_status fit_status = run_fit(!has_draft_ladder);
         // fork (DRAFTCAP, Jake 12-04): the default draft window cap (arg.cpp) may make the draft KV larger than the old
         // window. Keep it only when the fit with that draft KV still proves the margin at the same context and GPU layers;
         // otherwise step down the ladder (pre-fit state restored, fit rerun each time) and say why. Last step = old window.
-        if (!params.draft_window_ladder.empty() && (has_draft || spec_mtp)) {
+        if (has_draft_ladder) {
             const std::vector<int32_t> ladder = params.draft_window_ladder;
             params.draft_window_ladder.clear();
             auto fits = [&]() {
@@ -1561,6 +1564,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
                         mparams_before.n_gpu_layers, mparams.n_gpu_layers, ladder[i]);
                 mparams = mparams_before;
                 cparams = cparams_before;
+                common_set_env("LLAMA_ELASTIC_KV_MU_PCT", mu_pct_before);
                 std::copy(tensor_split_before.begin(), tensor_split_before.end(), params.tensor_split);
                 params.tensor_buft_overrides = tbo_before;
                 params.moe_cache = moe_cache_before;
@@ -1573,7 +1577,8 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
                 if (pos != std::string::npos) {
                     params.card_preset_flags.replace(pos, old_flag.size(), " --spec-draft-window " + std::to_string(ladder[i]));
                 }
-                fit_status = run_fit();
+                // fork (ELASTICMEM): allow KV pool boot-share step-down once the draft window reaches its floor
+                fit_status = run_fit(i + 1 == ladder.size());
             }
         }
         if (fit_status == COMMON_PARAMS_FIT_STATUS_SUCCESS && has_draft && extra_device_bytes > 0 &&
@@ -1612,6 +1617,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         }
         if (fit_status != COMMON_PARAMS_FIT_STATUS_SUCCESS) {
             COM_ERR("%s", "fit could not prove a viable placement; restoring the pre-fit parameters\n");
+            common_set_env("LLAMA_ELASTIC_KV_MU_PCT", mu_pct_before);
             mparams = mparams_before;
             cparams = cparams_before;
             std::copy(tensor_split_before.begin(), tensor_split_before.end(), params.tensor_split);

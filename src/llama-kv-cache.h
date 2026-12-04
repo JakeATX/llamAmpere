@@ -613,10 +613,18 @@ public:
     // of the pool, and lends the rest (the draft window loan, the prompt compute rows)
     bool     elastic_paged() const { return elastic_buf != nullptr && sj_kvarn_paged; }
     uint32_t elastic_records_hw() const;                  // highest record in use (or lent as scratch) + 1
+    uint32_t elastic_paged_min_groups(uint32_t n_tokens) const; // lowest mapped bound covering n_tokens from sj_kvarn_free
     uint32_t elastic_paged_want(uint32_t n_tokens) const; // groups to have mapped before a call of n_tokens tokens
     uint32_t elastic_step_groups() const { return elastic_step; }
     bool     elastic_fit_groups(uint32_t g, bool shrink); // map exactly g groups/head (shrink only if `shrink`)
+    bool     elastic_try_map_groups(uint32_t g);          // map at least g groups (make_room + retry, no throw)
     void     elastic_require_groups(uint32_t g);          // at least g groups mapped (asks elastic_make_room); throws
+    // fork (ELASTICMEM): paged elastic KV per-call cap/OOM state (set in elastic_kv_prepare / prepare(), read by decode)
+    bool         elastic_is_map_capped() const { return elastic_map_capped; }
+    void         elastic_reset_call_failed()   { elastic_failed_g_call = UINT32_MAX; }
+    void         elastic_set_map_failed(uint32_t g) { elastic_map_capped = true; elastic_failed_g_call = std::min(elastic_failed_g_call, g); }
+    llama_seq_id elastic_oom_seq() const { return elastic_oom_seq_id; }
+    void         elastic_clear_oom()     { elastic_oom_seq_id = -1; }
 
     // fork (SWA-GROW, LLAMA_INK_SWA_GROW=1, off by default; llama-kv-swa-grow.cpp): a single-stream window cache
     // re-allocates its K/V tensors with n cells and keeps its live cells (indices kept when they fit, else packed in
@@ -690,11 +698,17 @@ private:
     bool swa_plan(uint32_t n_new, std::vector<uint32_t> & keep, std::vector<uint32_t> & dst, bool & same) const;
 
     void elastic_init(); // after the buffers are allocated
+    // fork (ELASTICMEM): boot-share mapping and no_alloc breakdown estimate for the paged shared record pool
+    using elastic_first_fn = void (*)(const size_t *, const size_t *, int);
+    uint32_t         elastic_mu_boot_groups() const;
+    size_t           elastic_boot_mapped_estimate(const ggml_context * ctx, ggml_backend_buffer_type_t buft) const;
+    elastic_first_fn elastic_arm_boot_ranges(const ggml_context * ctx, ggml_backend_buffer_type_t buft);
     // the body pages needed for positions up to n_pos are mapped (asks elastic_make_room if short); throws if impossible
     void elastic_require(uint32_t n_pos);
     ggml_backend_buffer_t elastic_buf = nullptr;
-    uint32_t elastic_n_groups = 0; // groups of every pool mapped now
-    uint32_t elastic_step     = 0; // mapping step in groups
+    uint32_t elastic_n_groups = 0, elastic_step = 0, elastic_boot_groups = 0, elastic_failed_g_call = UINT32_MAX;
+    bool     elastic_boot_partial = false, elastic_map_capped = false;
+    llama_seq_id elastic_oom_seq_id = -1; // seq whose growth could not be mapped in prepare()
 
     const llama_model & model;
     const llama_hparams & hparams;

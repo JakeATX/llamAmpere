@@ -179,8 +179,9 @@ common_params_fit_status common_fit_params(
                            uint32_t   n_ctx_preset_max = 0,
                                bool   preset_total_margin = false,
                              size_t * verified_free_min = nullptr,
-                             size_t * extra_device_bytes = nullptr); // out: the extra model's GPU weights + KV + compute at
+                             size_t * extra_device_bytes = nullptr, // out: the extra model's GPU weights + KV + compute at
                                                                      // the fitted context (0 if not measured or shared)
+                               bool   allow_kv_share_stepdown = true); // fork (ELASTICMEM): step elastic MU KV boot share down before ctx
 
 // print estimated memory to stdout
 void common_fit_print(

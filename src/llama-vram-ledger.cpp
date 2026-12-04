@@ -160,6 +160,7 @@ bool llama_vram_ledger::make_room(ggml_backend_dev_t dev, size_t bytes, const ch
     const char *  dev_name  = dev ? ggml_backend_dev_name(dev) : "none";
     size_t        free_cur  = free0;
     size_t        reported  = 0, progress = 0, logged_diff = 0;
+    bool          allocator_holds = false;
     std::string   steps_log;
     char          buf[128];
 
@@ -187,9 +188,35 @@ bool llama_vram_ledger::make_room(ggml_backend_dev_t dev, size_t bytes, const ch
             LLAMA_LOG_WARN("%s: [VRAM] make_room dev=%s step=%s: reported %.1f MiB vs device free +%.1f MiB (an allocator holds memory)\n",
                     __func__, dev_name, e.name.c_str(), reported / 1048576.0, dev_gain / 1048576.0);
             logged_diff = diff;
+            if (reported > dev_gain) { allocator_holds = true; }
         } else if (diff < logged_diff) {
             logged_diff = diff;
         }
+    }
+
+    // fork (ELASTICMEM, DESIGN 7.11): reported > device gain ("an allocator holds memory") -> trim TRANSIENT holders
+    // (graph reset prio 0, then CUDA pool trim prio 1; between graphs only) before the caller retries the map.
+    size_t dev_gain = free_cur > free0 ? free_cur - free0 : 0;
+    if (allocator_holds && dev_gain < bytes) {
+        const int64_t t_trim = ggml_time_us();
+        const size_t  f_t0   = free_cur;
+        for (const auto & it : sec->entries) {
+            const auto & e = it.entry;
+            if (e.kind != LLAMA_VRAM_TRANSIENT || !e.give_back) { continue; }
+            if (dev_gain >= bytes) { break; }
+            const int64_t t_step = ggml_time_us();
+            const size_t  freed  = e.give_back(bytes - dev_gain);
+            free_cur = dev_free(dev);
+            dev_gain = free_cur > free0 ? free_cur - free0 : 0;
+            if (freed > 0) {
+                std::snprintf(buf, sizeof(buf), "%s%s:%.1fMiB/%.1fms",
+                        steps_log.empty() ? "" : ", ", e.name.c_str(), freed / 1048576.0, (ggml_time_us() - t_step) / 1000.0);
+                steps_log += buf;
+            }
+        }
+        progress = std::max(dev_gain, reported);
+        LLAMA_LOG_WARN("%s: [VRAM] make_room dev=%s transient trim: free %.1f -> %.1f MiB (%.1f ms)\n",
+                __func__, dev_name, f_t0 / 1048576.0, free_cur / 1048576.0, (ggml_time_us() - t_trim) / 1000.0);
     }
 
     const bool ok = progress >= bytes;

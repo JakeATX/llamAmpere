@@ -10782,6 +10782,65 @@ private:
         }
 
         if (ret != 0) {
+            // fork (ELASTICMEM): paged elastic KV out of VRAM for a slot's next records -> clear idle slot first,
+            // else end only that slot with finish_reason "length" and drop its tokens so other slots continue.
+            // Admission (/slots capacity, LLAMA_ADMIT_WAIT_MS -> 503) plugs in later at launch_slot_with_task() and
+            // SERVER_TASK_TYPE_METRICS (/slots), keeping this path for unbounded growth refusal (DESIGN 7.1(d)).
+            if (ret == 1) {
+                const llama_seq_id oom_seq = llama_elastic_kv_oom_seq(ctx_tgt);
+                if (oom_seq >= 0) {
+                    if (try_clear_idle_slots()) { return false; }
+                    server_slot * victim = nullptr;
+                    for (auto & s : slots) {
+                        if (s.id == oom_seq && s.is_processing()) { victim = &s; break; }
+                    }
+                    for (int32_t i = off; !victim && i < batch.size(); ++i) {
+                        const auto & t = batch.tokens[i];
+                        if ((t.seq == oom_seq || t.id_slot == oom_seq) && t.id_slot >= 0 && t.id_slot < (int32_t) slots.size() && slots[t.id_slot].is_processing()) {
+                            victim = &slots[t.id_slot];
+                        }
+                    }
+                    if (victim != nullptr) {
+                        const int32_t   stop_id = victim->id;
+                        const llama_pos pmax    = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), stop_id);
+                        const int32_t   n_pos   = pmax >= 0 ? (int32_t) (pmax + 1) : 0;
+                        SRV_WRN("[ELASTICKV-MU] slot %d stopped at %d positions: no VRAM for its next records (other slots continue)\n",
+                                stop_id, n_pos);
+                        if (!victim->prompt.tokens.has_mtmd && n_pos < victim->prompt.n_tokens()) {
+                            victim->prompt.tokens.keep_first((size_t) n_pos);
+                        }
+                        if (victim->task && victim->task->type == SERVER_TASK_TYPE_COMPLETION) {
+                            victim->truncated = true; victim->stop = STOP_TYPE_LIMIT; victim->has_next_token = false;
+                            victim->print_timings();
+                            send_final_response(*victim);
+                        } else {
+                            send_error(*victim, "Context memory exhausted.", ERROR_TYPE_SERVER);
+                        }
+                        victim->release();
+                        victim->prompt_clear();
+                        victim->i_batch = -1;
+                        if (batch.ckpt_slot == stop_id) { batch.ckpt_slot = -1; batch.ckpt_spots.clear(); batch.ckpt_branch.clear(); }
+                        const int32_t old_size = batch.size();
+                        std::vector<int32_t> remap((size_t) (old_size - off), -1);
+                        int32_t dst = off;
+                        for (int32_t i = off; i < old_size; ++i) {
+                            if (batch.tokens[i].id_slot == stop_id) { continue; }
+                            remap[(size_t) (i - off)] = dst;
+                            if (dst != i) { batch.tokens[dst] = batch.tokens[i]; }
+                            ++dst;
+                        }
+                        batch.tokens.resize(dst);
+                        auto fix = [&](int32_t & idx) { if (idx >= off) { idx = idx < old_size ? remap[(size_t) (idx - off)] : -1; } };
+                        for (auto & s : slots) {
+                            if (!s.is_processing()) { continue; }
+                            fix(s.i_batch); fix(s.spec_tree1_b0); fix(s.spec_leaf_row); fix(s.spec_leaf_chk_row);
+                            for (int32_t & idx : s.spec_i_batch) { fix(idx); }
+                            for (auto & p : s.spec_tree) { for (int32_t & idx : p.rows) { fix(idx); } }
+                        }
+                        return false;
+                    }
+                }
+            }
             {
                 std::string err;
 

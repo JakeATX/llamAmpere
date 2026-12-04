@@ -1062,6 +1062,10 @@ extern "C" {
     // live cache to still hold the sealed records below that end (llama_sj_kvarn_seq_sealed_end() >= the result).
     LLAMA_API int32_t llama_sj_kvarn_ckpt_sealed_end(const uint8_t * data, size_t size, llama_pos * pos_end);
 
+    // fork (ELASTICMEM): when the last decode returned 1 because the paged elastic KV pool had no VRAM for a
+    // sequence's next records (after give-backs), returns that sequence id; -1 otherwise.
+    LLAMA_API llama_seq_id llama_elastic_kv_oom_seq(struct llama_context * ctx);
+
     // The tokens of the next prompt call on one sequence, starting at pos0, before it is decoded: models with a disk-mapped
     // per-layer embedding table start reading the rows it will need now. A following llama_decode of these tokens (or of
     // a prefix of them) at pos0 continues those reads. No-op for other models and for short calls.

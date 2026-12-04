@@ -4701,6 +4701,12 @@ llama_pos llama_sj_kvarn_ckpt_floor(llama_context * ctx, llama_pos pos) {
     return llama_sj_kvarn_group_floor(ctx, pos);
 }
 
+// fork (ELASTICMEM): sequence whose growth failed to map in paged elastic KV on the last decode (-1 = none).
+llama_seq_id llama_elastic_kv_oom_seq(llama_context * ctx) {
+    auto * kv = ctx ? llama_sj_kvarn_cache(ctx->get_memory()) : nullptr;
+    return kv && kv->elastic_paged() ? kv->elastic_oom_seq() : -1;
+}
+
 enum ggml_type llama_context::get_kv_type_k() const {
     return llama_memory_get_kv_type(memory.get(), /* want_k */ true);
 }
@@ -10311,8 +10317,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (ink_stream) {
         ink_stream->drop_residents(); // CORERES: elastic KV, the ladder and B1 size this call without the regions of the last one
     }
-    if (elastic_kv && !elastic_kv_prepare(batch_inp)) {
-        return -2;
+    if (elastic_kv) {
+        elastic_kv->elastic_clear_oom();
+        if (!elastic_kv_prepare(batch_inp)) {
+            return -2;
+        }
     }
     // fork (WIN0LOAN): the MTP draft context is idle before a target decode (and after the KV mapped what this call
     // needs): its window loan grows into free memory or gives it back here
@@ -10420,6 +10429,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 }
             case LLAMA_MEMORY_STATUS_FAILED_PREPARE:
                 {
+                    if (elastic_kv && elastic_kv->elastic_oom_seq() >= 0) {
+                        // fork (ELASTICMEM): paged elastic KV could not map the next records for this seq; do not
+                        // grow other buffers or fail with -2, return 1 so the server stops only that slot.
+                        LLAMA_LOG_WARN("%s: [ELASTICKV-MU] no VRAM for next records of seq %d (batch size %d)\n",
+                                __func__, elastic_kv->elastic_oom_seq(), balloc->get_n_tokens());
+                        return 1;
+                    }
                     if (!did_optimize) {
                         did_optimize = true;
 

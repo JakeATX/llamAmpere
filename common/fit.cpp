@@ -982,7 +982,7 @@ static void common_params_fit_impl(
         float * tensor_split, struct llama_model_tensor_buft_override * tensor_buft_overrides,
         common_moe_cache_params * moe_cache, const size_t * margins_s, uint32_t n_ctx_min,
         const common_fit_extra_model * extra, enum ggml_log_level log_level, bool * margins_verified, uint32_t n_ctx_preset_max,
-        bool preset_total_margin, size_t * verified_free_min, size_t * extra_device_bytes) {
+        bool preset_total_margin, size_t * verified_free_min, size_t * extra_device_bytes, bool allow_kv_share_stepdown) {
     // tensor split: every device holds a slice of every layer, so the only free variable is the context. The model is one
     // meta device whose buffers report their largest per-device slice and whose memory is that of the smallest card
     // (common_get_device_memory_data_impl), so the single-device context fit applies. LLAMA_FIT_SM_TENSOR=0: old refusal.
@@ -1424,6 +1424,45 @@ static void common_params_fit_impl(
                 log_stock_fit();
                 verify_final_fit();
                 return;
+            }
+        }
+    }
+
+    // fork (ELASTICMEM): step single-GPU elastic shared SJ-KVaRN pool boot share (80 -> 70 -> 60 -> 50; floor
+    // LLAMA_ELASTIC_KV_FIT_MIN_PCT default 50) down before touching any slot context. Kept share stays as floor.
+    if (nd == 1 && !sm_tensor && allow_kv_share_stepdown && cparams->offload_kqv &&
+            cparams->kv_unified && cparams->n_seq_max > 1 &&
+            cparams->sj_kvarn_bits_k > 0 && cparams->sj_kvarn_bits_v > 0 &&
+            ggml_backend_dev_type(devs[0]) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+        const std::string mu_env = common_get_env("LLAMA_ELASTIC_KV_MU");
+        if (mu_env.empty() || (mu_env != "0" && mu_env != "off" && mu_env != "false" && mu_env != "no")) {
+            const std::string orig_pct = common_get_env("LLAMA_ELASTIC_KV_MU_PCT");
+            const std::string min_env  = common_get_env("LLAMA_ELASTIC_KV_FIT_MIN_PCT");
+            int cur_pct = orig_pct.empty() ? 80 : std::clamp<int>(std::atoi(orig_pct.c_str()), 0, 100);
+            const int min_pct = min_env.empty() ? 50 : std::clamp<int>(std::atoi(min_env.c_str()), 0, 100);
+            bool stepped = false;
+            while (cur_pct > min_pct) {
+                const int next_pct = std::max(min_pct, cur_pct - 10);
+                const size_t prev_ctx_b = dmds_full[0].mb.context;
+                common_set_env("LLAMA_ELASTIC_KV_MU_PCT", std::to_string(next_pct));
+                dmds_t dmds_next = common_get_device_memory_data_impl(
+                        paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level, &moe_tensors);
+                add_extra_memory(dmds_next);
+                if (dmds_next.size() <= 1 || dmds_next[0].mb.context >= prev_ctx_b) {
+                    common_set_env("LLAMA_ELASTIC_KV_MU_PCT", stepped ? std::to_string(cur_pct) : orig_pct);
+                    break; // pool is not elastic (no VMM or non-elastic body): leave env untouched
+                }
+                LOG_INF("%s: KV pool boot share %d%% -> %d%% (ctx %" PRIu32 " kept)\n",
+                        preset_total_margin ? "card preset fit" : __func__, cur_pct, next_pct, cparams->n_ctx);
+                stepped = true; cur_pct = next_pct; dmds_full = std::move(dmds_next);
+                sum_free = dmds_full[0].free; sum_projected_used = dmds_full[0].mb.total();
+                sum_projected_free = sum_free - sum_projected_used; sum_projected_model = dmds_full[0].mb.model;
+                projected_free_per_device[0] = sum_projected_free;
+                if (projected_free_per_device[0] >= margins[0]) {
+                    log_stock_fit();
+                    verify_final_fit();
+                    if (!margins_verified || *margins_verified || !extra_complete) { return; }
+                }
             }
         }
     }
@@ -2316,7 +2355,7 @@ enum common_params_fit_status common_fit_params(
         uint32_t n_ctx_min,
         const common_fit_extra_model * extra,
         ggml_log_level log_level, bool * margins_verified, uint32_t n_ctx_preset_max, bool preset_total_margin,
-        size_t * verified_free_min, size_t * extra_device_bytes) {
+        size_t * verified_free_min, size_t * extra_device_bytes, bool allow_kv_share_stepdown) {
     const int64_t t0_us = llama_time_us();
     if (margins_verified) {
         *margins_verified = false;
@@ -2327,9 +2366,10 @@ enum common_params_fit_status common_fit_params(
     if (verified_free_min) {
         *verified_free_min = 0;
     }
+    const std::string mu_pct_saved = common_get_env("LLAMA_ELASTIC_KV_MU_PCT");
     common_params_fit_status status = COMMON_PARAMS_FIT_STATUS_SUCCESS;
     try {
-        common_params_fit_impl(paths_model, mparams, cparams, tensor_split, tensor_buft_overrides, moe_cache, margins, n_ctx_min, extra, log_level, margins_verified, n_ctx_preset_max, preset_total_margin, verified_free_min, extra_device_bytes);
+        common_params_fit_impl(paths_model, mparams, cparams, tensor_split, tensor_buft_overrides, moe_cache, margins, n_ctx_min, extra, log_level, margins_verified, n_ctx_preset_max, preset_total_margin, verified_free_min, extra_device_bytes, allow_kv_share_stepdown);
         LOG_TRC("%s: successfully fit params to free device memory\n", __func__);
     } catch (const common_params_fit_no_room & e) {
         LOG_ERR("%s: no placement fits in device memory: %s\n", __func__, e.what());
@@ -2340,6 +2380,9 @@ enum common_params_fit_status common_fit_params(
     } catch (const std::runtime_error & e) {
         LOG_ERR("%s: encountered an error while trying to fit params to free device memory: %s\n", __func__, e.what());
         status = COMMON_PARAMS_FIT_STATUS_ERROR;
+    }
+    if (status != COMMON_PARAMS_FIT_STATUS_SUCCESS) {
+        common_set_env("LLAMA_ELASTIC_KV_MU_PCT", mu_pct_saved);
     }
     if (extra_device_bytes && status != COMMON_PARAMS_FIT_STATUS_SUCCESS) {
         *extra_device_bytes = 0;
