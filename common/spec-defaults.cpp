@@ -421,6 +421,15 @@ bool common_speculative_apply_model_default(common_params & params) {
 
     common_speculative_apply_mtp_sampling_default(params);
 
+    // fork (MTPTAIL, 12-04): Qwen4 (qwen4exp) drafts with a 4096-position attention window + 128 sinks by default instead of
+    // full attention: same acceptance in the day-0 screens (0.44/0.47 vs 0.45/0.46, 3K/100K) and it lets the prompt
+    // catch-up skip the rows the head never attends (MTPTAIL in speculative.cpp; MTP prompt pass was ~25% of a 100K prefill).
+    // --spec-draft-window N > 0 or LLAMA_ARG_SPEC_DRAFT_WINDOW wins; LLAMA_QWEN4_DRAFT_WINDOW=N sets it (0 = full attention).
+    if (arch == "qwen4exp" && spec.draft.attn_window == 0 && !spec.draft.sj_kvarn && getenv("LLAMA_ARG_SPEC_DRAFT_WINDOW") == nullptr) {
+        const char * e = getenv("LLAMA_QWEN4_DRAFT_WINDOW");
+        spec.draft.attn_window = e ? std::max(0, atoi(e)) : 4096;
+    }
+
     const std::string n_min_adaptive = adaptive ? string_format(", n-min-adaptive %d", spec.draft.n_min_adaptive) : "";
 
     LOG_INF("speculative: %s on by default for %s (nextn=%u): %s, n-max %d%s, p-min %g, vocab map %s; --spec-type none disables\n",
