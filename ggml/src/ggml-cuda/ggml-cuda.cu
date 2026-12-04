@@ -21580,7 +21580,6 @@ static bool ggml_cuda_try_routergate(
         const std::vector<ggml_cuda_shexp_side_run> & shexp_runs,
         const ggml_cuda_shexp_side_run * shexp_cur,
         int shexp_state,
-        const std::vector<uint8_t> & q8p_mark,
         const std::vector<uint8_t> & lid_gather_skip,
         const std::vector<uint8_t> & gdn_state_read_skip,
         const std::vector<uint8_t> & gdn_direct_skip,
@@ -21661,8 +21660,7 @@ static bool ggml_cuda_try_routergate(
         return ap < bp + rg_span(b) && bp < ap + rg_span(a);
     };
     const auto node_blocked = [&](int idx) -> bool {
-        return (!q8p_mark.empty() && q8p_mark[idx]) ||
-               (!lid_gather_skip.empty() && lid_gather_skip[idx]) ||
+        return (!lid_gather_skip.empty() && lid_gather_skip[idx]) ||
                (!gdn_state_read_skip.empty() && gdn_state_read_skip[idx]) ||
                (!gdn_direct_skip.empty() && gdn_direct_skip[idx]) ||
                (!conv_ring_skip.empty() && conv_ring_skip[idx]) ||
@@ -22523,7 +22521,7 @@ static bool ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 if (!ok && node->op == GGML_OP_MUL_MAT && !head2_nofuse && !ggml_cuda_fusion_disabled() &&
                         autofuse == nullptr && !is_concurrent_event_active) {
                     ok = ggml_cuda_try_routergate(*cuda_ctx, cgraph, i, shexp_runs, shexp_cur, shexp_state,
-                            q8p_mark, lid_gather_skip, gdn_state_read_skip, gdn_direct_skip, conv_ring_skip,
+                            lid_gather_skip, gdn_state_read_skip, gdn_direct_skip, conv_ring_skip,
                             ink_pfconv_plan, head_topk_plan, pf_on);
                 }
                 if (!ok) {
