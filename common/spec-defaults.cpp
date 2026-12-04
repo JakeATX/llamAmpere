@@ -1,4 +1,5 @@
 #include "spec-defaults.h"
+#include "spec-pipestop.h"
 #include "speculative-inkdepth.h"
 #include "speculative-inkdepth-mu.h"
 
@@ -77,6 +78,9 @@ const common_speculative_family_default * common_speculative_apply_family_defaul
     const bool user_n_min_adaptive = spec.user_set & COMMON_PARAMS_SPECULATIVE_USER_DRAFT_N_MIN_ADAPTIVE;
 
     int32_t n_max = user_n_max ? spec.draft.n_max : row->n_max;
+    if (!user_n_max && common_q4s_pipestop::cfg().on && arch == "qwen4exp") {
+        n_max = common_q4s_pipestop::cfg().n_max_default;
+    }
     if (!user_n_max && user_n_min_adaptive) {
         n_max = std::max(n_max, spec.draft.n_min_adaptive);
     }

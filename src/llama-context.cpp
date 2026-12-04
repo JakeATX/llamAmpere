@@ -6945,9 +6945,27 @@ int llama_mtp_prefill_decode(llama_context * draft, llama_context * target, llam
     return draft && target ? draft->mtp_prefill_decode(*target, batch, carry, n_seq) : -4;
 }
 
+static bool llama_q4s_pipestop_enabled() {
+    static const bool on = [] {
+        const char * v = getenv("LLAMA_Q4S_PIPESTOP");
+        if (!v || !*v) {
+            return false;
+        }
+        char * end = nullptr;
+        const float t = std::strtof(v, &end);
+        while (end && (*end == ' ' || *end == '\t')) {
+            ++end;
+        }
+        return end != v && end && *end == '\0' && std::isfinite(t) && t > 0.0f;
+    }();
+    return on;
+}
+
 bool llama_context::mtp_device_feedback_init() {
     const char * value = getenv("LLAMA_MTP_DEVICE_FEEDBACK");
-    if (!value || strcmp(value, "1") != 0 || model.arch != LLM_ARCH_QWEN4EXP ||
+    const bool enabled = (value && strcmp(value, "1") == 0) ||
+                         (llama_q4s_pipestop_enabled() && (!value || strcmp(value, "0") != 0));
+    if (!enabled || model.arch != LLM_ARCH_QWEN4EXP ||
             model.no_alloc() || model.hparams.n_layer_nextn != 1 || model.hparams.n_embd_nextn() == 0 ||
             cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP || cparams.n_seq_max != 1 ||
             cparams.training || cparams.embeddings || !cparams.embeddings_nextn ||
@@ -7281,11 +7299,13 @@ bool llama_context::mtp_pipe_init() {
         return true;
     }
     const char * value = getenv("LLAMA_MTP_PIPELINE");
+    const bool enabled = (value && strcmp(value, "1") == 0) ||
+                         (llama_q4s_pipestop_enabled() && (!value || strcmp(value, "0") != 0));
     // the step's small host inputs must reach the card in stream order (POSTFIX c1): a plain input copy waits for
     // the stream, which here holds a kernel waiting for the host. The upload kernel is on by default in
     // ggml-backend (unset = on), so only an explicit GGML_SCHED_UPLOAD_KERNEL=0 blocks the pipeline.
     const char * upload = getenv("GGML_SCHED_UPLOAD_KERNEL");
-    if (!value || strcmp(value, "1") != 0 || (upload && atoi(upload) == 0) || !mtp_feedback.rows || !mtp_feedback.backend || !model.tok_embd ||
+    if (!enabled || (upload && atoi(upload) == 0) || !mtp_feedback.rows || !mtp_feedback.backend || !model.tok_embd ||
             !model.tok_embd->buffer || !ggml_backend_buffer_is_host(model.tok_embd->buffer) || !model.tok_embd->data ||
             (model.tok_embd->type != GGML_TYPE_F32 && !ggml_get_type_traits(model.tok_embd->type)->to_float)) {
         return false;
@@ -7396,6 +7416,7 @@ void llama_context::mtp_pipe_cancel() {
         mtp_pipe_publish(pp.seq, 0);
         pp.pending = false;
         pp.n_cancel++;
+        mtp_feedback.valid = false;
     }
 }
 
@@ -7839,10 +7860,10 @@ build_graph:
     // and their allocation are the same as without slots, so outputs are unchanged.
     const bool vgraph_env = [] {
         const char * v = getenv("LLAMA_SPEC_VGRAPH");
-        if (v != nullptr) {
+        if (v != nullptr && *v != '\0') {
             return atoi(v) != 0;
         }
-        return llama_q4p_round_enabled() || llama_q4p_mu_enabled();
+        return llama_q4p_round_enabled() || llama_q4p_mu_enabled() || llama_q4s_pipestop_enabled();
     }();
     // DGRAPH (opt-in: LLAMA_DSPARK_DGRAPH=1): the DSpark drafter keeps one allocated graph per feature-inject row count
     // (1..8 rows -> plan slots 8..15) and per draft walk depth (2..7 -> plan slots 2..7), next to its two slots (0 =
@@ -7889,6 +7910,10 @@ build_graph:
                     want = slot;
                 }
             }
+        } else if (llama_q4s_pipestop_enabled() && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
+                !cparams.mtp_chain && n_outputs == 0 && ubatch.n_tokens >= 2 && ubatch.n_tokens <= 16) {
+            // Q4S-PIPESTOP: keep one allocated catch-up graph per verify width (slots 2..16; slot 0 = prompt/other, slot 1 = draft)
+            want = (int) ubatch.n_tokens;
         } else if (dgraph_env && model.arch == LLM_ARCH_DFLASH && !dflash_split_slots) {
             if (want_slot == 0 && (ubatch.embd || ubatch.embd_row) && ubatch.n_tokens >= 1 && ubatch.n_tokens <= 8) {
                 want = 7 + (int) ubatch.n_tokens;
@@ -7902,6 +7927,11 @@ build_graph:
                 static std::atomic<int> dgraph_logged{-1};
                 if (llama_log_once(dgraph_logged)) {
                     LLAMA_LOG_INFO("%s: DSpark DGRAPH ENGAGED (LLAMA_DSPARK_DGRAPH=1): one kept drafter graph per inject row count / walk depth\n", __func__);
+                }
+            } else if (llama_q4s_pipestop_enabled() && dg_slot >= 2 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && !cparams.mtp_chain) {
+                static std::atomic<int> catchup_slots_logged{-1};
+                if (llama_log_once(catchup_slots_logged)) {
+                    LLAMA_LOG_INFO("%s: [Q4S-PIPESTOP] MTP per-width catch-up graph plan slots enabled (slots 2..16)\n", __func__);
                 }
             } else if (dg_slot >= 2 && model.arch == LLM_ARCH_QWEN4EXP) {
                 static std::atomic<int> chain_slots_logged{-1};

@@ -14,6 +14,7 @@
 #include "sampling.h"
 #include "spec-tree.h"
 #include "spec-tree-light.h"
+#include "spec-pipestop.h"
 #include "speculative-adaptive.h"
 #include "speculative-cdepth.h"
 #include "speculative-inkdepth.h"
@@ -314,6 +315,9 @@ struct common_speculative_impl {
 
     // (optional) UZU-1T: per-depth candidate marginals of the last draft of seq_id (LLAMA_SPEC_TREE), nullptr = none
     virtual const common_spec_tree_marg * tree_marg(llama_seq_id /*seq_id*/) const { return nullptr; }
+
+    // (optional) per-request extra diagnostics printed from common_speculative_print_stats
+    virtual void print_extra_stats() const {}
 };
 
 struct common_speculative_impl_draft_simple : public common_speculative_impl {
@@ -3169,6 +3173,127 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
     // backend sampler chain per seq, attached to ctx_dft
     std::vector<llama_sampler *> backend_chains;
+    std::vector<int32_t>         backend_top_k;
+    std::vector<uint8_t>         backend_failed;
+
+    // [Q4S-DQK] LLAMA_Q4S_DQK=<k> (default off): size the MTP drafter's backend top-k candidate list
+    // from the request so q is over the same candidate set the target samples from.
+    //   unset / 0 : off (base top_k(10), byte-for-byte unchanged)
+    //   1         : use the request's top_k, capped at 32 (32 if request top_k is disabled)
+    //   >= 2      : fixed backend top_k = min(k, LLAMA_MTP_CHAIN_TOP_K_MAX)
+    static constexpr int32_t dqk_auto_cap = 32;
+
+    struct dqk_config {
+        bool    enabled  = false;
+        bool    auto_req = false;
+        int32_t fixed_k  = 10;
+    };
+
+    static const dqk_config & dqk_cfg() {
+        static const dqk_config cfg = [] {
+            dqk_config c;
+            const char * e = std::getenv("LLAMA_Q4S_DQK");
+            if (!e || !e[0]) {
+                return c;
+            }
+            char * end = nullptr;
+            errno = 0;
+            const long v = std::strtol(e, &end, 10);
+            while (end && (*end == ' ' || *end == '\t')) {
+                ++end;
+            }
+            if (errno != 0 || end == e || (end && *end != '\0') || v < 0) {
+                LOG_WRN("spec: LLAMA_Q4S_DQK='%s' ignored (expected 0 = off, 1 = request top_k capped at %d, or k >= 2)\n",
+                        e, dqk_auto_cap);
+                return c;
+            }
+            if (v == 0) {
+                return c;
+            }
+            c.enabled = true;
+            if (v == 1) {
+                c.auto_req = true;
+                c.fixed_k  = 10;
+            } else {
+                c.auto_req = false;
+                c.fixed_k  = (int32_t) std::min<long>(v, LLAMA_MTP_CHAIN_TOP_K_MAX);
+            }
+            return c;
+        }();
+        return cfg;
+    }
+
+    static void dqk_log_engaged_once(int32_t k) {
+        static std::atomic<bool> logged{false};
+        if (!logged.load(std::memory_order_relaxed) && !logged.exchange(true, std::memory_order_relaxed)) {
+            LOG_INF("[Q4S-DQK] engaged k=%d\n", k);
+        }
+    }
+
+    int32_t dqk_clamp_vocab(int32_t k) const {
+        const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(params.ctx_dft)));
+        return std::max<int32_t>(1, std::min<int32_t>(k, n_vocab));
+    }
+
+    int32_t dqk_backend_k(const common_params_sampling * tgt) const {
+        const auto & cfg = dqk_cfg();
+        if (!cfg.enabled) {
+            return 10;
+        }
+        if (!cfg.auto_req) {
+            return dqk_clamp_vocab(cfg.fixed_k);
+        }
+        if (tgt == nullptr) {
+            return dqk_clamp_vocab(10);
+        }
+        bool has_top_k = false;
+        for (const auto t : tgt->samplers) {
+            if (t == COMMON_SAMPLER_TYPE_TOP_K) {
+                has_top_k = true;
+                break;
+            }
+        }
+        const int32_t req_k = (has_top_k && tgt->top_k > 0) ? std::min<int32_t>(tgt->top_k, dqk_auto_cap) : dqk_auto_cap;
+        return dqk_clamp_vocab(req_k);
+    }
+
+    bool ensure_backend_top_k(llama_seq_id seq_id, int32_t want_k) {
+        if (!params.backend_sampling || chain_graph || seq_id < 0 || seq_id >= (llama_seq_id) backend_chains.size()) {
+            return false;
+        }
+        if (backend_failed[seq_id]) {
+            return false;
+        }
+        if (backend_chains[seq_id] != nullptr && backend_top_k[seq_id] == want_k) {
+            return true;
+        }
+        auto * ctx_dft = params.ctx_dft;
+        llama_sampler * old_chain = backend_chains[seq_id];
+        if (old_chain != nullptr) {
+            llama_synchronize(ctx_dft);
+        }
+        llama_sampler * new_chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
+        llama_sampler_chain_add(new_chain, llama_sampler_init_top_k(want_k));
+        if (!llama_set_sampler(ctx_dft, seq_id, new_chain)) {
+            SPC_WRN("backend offload failed for seq_id=%d; using CPU sampler\n", (int) seq_id);
+            llama_sampler_free(new_chain);
+            if (old_chain != nullptr) {
+                llama_sampler_free(old_chain);
+            }
+            backend_chains[seq_id] = nullptr;
+            backend_top_k[seq_id]  = 0;
+            backend_failed[seq_id] = 1;
+            return false;
+        }
+        // Free old_chain after llama_set_sampler succeeds so new_chain cannot reuse its heap address,
+        // keeping pointer-based graph reuse checks (samplers_equal / llm_graph_input_sampling::can_reuse) exact.
+        if (old_chain != nullptr) {
+            llama_sampler_free(old_chain);
+        }
+        backend_chains[seq_id] = new_chain;
+        backend_top_k[seq_id]  = want_k;
+        return true;
+    }
 
     int32_t n_embd = 0;
     int32_t batch_capacity = 0;
@@ -3317,6 +3442,26 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     static float weak_cut_tau() {
         static const float t = [] { const char * e = getenv("LLAMA_SPEC_WEAK_CUT_TAU"); return e ? (float) atof(e) : 0.5f; }();
         return t;
+    }
+
+    // [Q4S-PIPESTOP] LLAMA_Q4S_PIPESTOP (default off): pipelined keep-then-decide confidence stop
+    bool                                    pipestop_on = false;
+    std::vector<common_q4s_pipestop::stats> ps_req;
+    common_q4s_pipestop::stats              ps_total;
+
+    void print_extra_stats() const override {
+        if (!pipestop_on) {
+            return;
+        }
+        for (size_t s = 0; s < ps_req.size(); ++s) {
+            const auto & st = ps_req[s];
+            if (st.rounds == 0) {
+                continue;
+            }
+            LOG_INF("[Q4S-PIPESTOP] stats: seq=%zu rounds=%" PRIu64 " mean_kept=%.2f stops(cap=%" PRIu64 " step=%" PRIu64 " surv=%" PRIu64 " both=%" PRIu64 " other=%" PRIu64 ") wasted_preq=%" PRIu64 "\n",
+                    s, st.rounds, (double) st.steps_kept / (double) st.rounds,
+                    st.stop_cap, st.stop_step, st.stop_surv, st.stop_both, st.stop_other, st.wasted_preq);
+        }
     }
 
     void note_target_conf(llama_seq_id seq_id, const float * p, size_t n) override {
@@ -3516,6 +3661,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             q_params.resize(n_seq);
             if (pq_enabled) {
                 SPC_INF("%s", "exact p/q drafting enabled (default; LLAMA_SPEC_PQ=0 disables): draft tokens are sampled at the request's temperature and verified by rejection sampling\n");
+                (void) common_sampler_q4s_dq_enabled();
             } else {
                 SPC_INF("%s", "exact p/q drafting disabled (LLAMA_SPEC_PQ=0): drafts are verified by identity match\n");
             }
@@ -3596,17 +3742,19 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         // offload draft sampling to the backend (chained drafting outputs several
         // rows per sequence, which backend sampling does not support)
         backend_chains.assign(n_seq, nullptr);
+        backend_top_k.assign(n_seq, 0);
+        backend_failed.assign(n_seq, 0);
+        const auto & dqk = dqk_cfg();
         if (this->params.backend_sampling && !chain_graph) {
+            const int32_t init_k = (dqk.enabled && !dqk.auto_req) ? dqk_clamp_vocab(dqk.fixed_k) : 10;
+            bool any_attached = false;
             for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
-                llama_sampler * chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
-                llama_sampler_chain_add(chain, llama_sampler_init_top_k(10));
-
-                if (!llama_set_sampler(ctx_dft, seq_id, chain)) {
-                    SPC_WRN("backend offload failed for seq_id=%d; using CPU sampler\n", (int) seq_id);
-                    llama_sampler_free(chain);
-                    chain = nullptr;
+                if (ensure_backend_top_k(seq_id, init_k)) {
+                    any_attached = true;
                 }
-                backend_chains[seq_id] = chain;
+            }
+            if (dqk.enabled && !dqk.auto_req && any_attached) {
+                dqk_log_engaged_once(init_k);
             }
         }
 
@@ -3632,6 +3780,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     chain_rng_seeded.assign(n_seq, 0);
                     SPC_INF("sampled draft chain enabled (LLAMA_SPEC_CHAIN_SAMPLED): steps draw in-graph over top_k <= %d, "
                             "the host re-derives each step\n", LLAMA_MTP_CHAIN_TOP_K_MAX);
+                    if (dqk.enabled && !dqk.auto_req && chain_qwen4exp && this->params.backend_sampling) {
+                        dqk_log_engaged_once(dqk_clamp_vocab(dqk.fixed_k));
+                    }
                 } else {
                     SPC_WRN("%s", "LLAMA_SPEC_CHAIN_SAMPLED needs exact p/q drafting (LLAMA_SPEC_PQ=0 is set); the chain stays argmax\n");
                 }
@@ -3719,6 +3870,23 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         pending_h.assign(n_seq, std::vector<float>(n_embd, 0.0f));
 
+        {
+            ps_req.assign(n_seq, common_q4s_pipestop::stats{});
+            const auto & pc = common_q4s_pipestop::cfg();
+            if (pc.invalid) {
+                SPC_WRN("%s", "LLAMA_Q4S_PIPESTOP value ignored (expected 0 = off, 1 = default 0.35, or threshold in (0, 1))\n");
+            }
+            pipestop_on = pc.on && !chain_heads && !same_position_draft && !is_mem_shared;
+            if (pipestop_on) {
+                const int eff_nmin = std::min(pc.n_min, std::max(1, this->params.n_max));
+                const char * vg_env = std::getenv("LLAMA_SPEC_VGRAPH");
+                const int vg_on = (vg_env && *vg_env) ? (std::atoi(vg_env) != 0 ? 1 : 0) : 1;
+                LOG_INF("[Q4S-PIPESTOP] engaged: thr=%.3f surv=%.3f n_min=%d n_max=%d pipe=%d feedback=%d chain=%d vgraph=%d\n",
+                        (double) pc.thr_step, (double) pc.thr_surv, eff_nmin, this->params.n_max,
+                        (int) mtp_pipe, (int) device_feedback, (int) chain_graph, vg_on);
+            }
+        }
+
         i_last.assign(n_seq, -1);
         i_batch_beg.assign(n_seq, -1);
         i_batch_end.assign(n_seq, -1);
@@ -3730,6 +3898,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     ~common_speculative_impl_draft_mtp() override {
         if (chain_sampled) {
             chain_log_stats();
+        }
+        if (pipestop_on && ps_total.rounds > 0) {
+            LOG_INF("[Q4S-PIPESTOP] summary: rounds=%" PRIu64 " mean_kept=%.2f stops(cap=%" PRIu64 " step=%" PRIu64 " surv=%" PRIu64 " both=%" PRIu64 " other=%" PRIu64 ") wasted_preq=%" PRIu64 "\n",
+                    ps_total.rounds, (double) ps_total.steps_kept / (double) ps_total.rounds,
+                    ps_total.stop_cap, ps_total.stop_step, ps_total.stop_surv, ps_total.stop_both, ps_total.stop_other, ps_total.wasted_preq);
         }
 
         auto * ctx_dft = this->params.ctx_dft;
@@ -4120,6 +4293,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         if (seq_id >= 0 && seq_id < (llama_seq_id) wc_cut.size()) {
             wc_cut[seq_id] = 0;
+        }
+        if (pipestop_on && seq_id >= 0 && seq_id < (llama_seq_id) ps_req.size()) {
+            ps_req[seq_id].reset();
         }
         if (seq_id >= 0 && seq_id < (llama_seq_id) prompt_len_hint.size()) {
             prompt_len_hint[seq_id] = -1; // [MTPPROMPT] the prompt is done: later batches (generation, context shift) are never skipped
@@ -4730,7 +4906,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     }
 
     void repair_qwen_chain(llama_seq_id seq, common_speculative_draft_params & dp,
-            common_sampler * sampler, std::vector<float> hidden, float conf_kept = 1.0f) {
+            common_sampler * sampler, std::vector<float> hidden, float conf_kept = 1.0f, int32_t repair_k = 10) {
         auto * ctx = params.ctx_dft;
         struct sampler_scope {
             llama_context * ctx;
@@ -4750,7 +4926,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         };
         if (params.backend_sampling) {
             backend.chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
-            llama_sampler_chain_add(backend.chain, llama_sampler_init_top_k(10));
+            llama_sampler_chain_add(backend.chain, llama_sampler_init_top_k(repair_k));
             if (!llama_set_sampler(ctx, seq, backend.chain)) {
                 fail("cannot attach the sequential top-k sampler");
                 return;
@@ -4832,9 +5008,15 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         const size_t row_bytes = (size_t) n_embd * sizeof(float);
 
         bool any_drafting = false;
+        int  n_drafting_planned = 0;
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
-            any_drafting = any_drafting || dparams[seq_id].drafting;
+            if (dparams[seq_id].drafting) {
+                any_drafting = true;
+                n_drafting_planned++;
+            }
         }
+        const bool pipestop_round = pipestop_on && n_drafting_planned == 1 && !cdepth;
+        const auto & ps_cfg = common_q4s_pipestop::cfg();
 
         if (chain_graph && chain_qwen4exp && any_drafting) {
             const bool q4p_round = common_speculative_q4p_round_enabled();
@@ -4852,9 +5034,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 }
                 int32_t k;
                 float temp, top_p, min_p;
-                // Preserve the ordinary backend top10 support and order before the CPU filters, including ties.
+                const int32_t bk = dqk_backend_k(dp.sampling);
+                // Preserve the ordinary backend top-k support and order before the CPU filters, including ties.
                 supported = chain_sampled && params.backend_sampling && dp.sampling && dp.result_q && pq_params_ok(*dp.sampling) &&
-                    chain_sampled_params(*dp.sampling, k, temp, top_p, min_p, 10, true) && k == 10;
+                    chain_sampled_params(*dp.sampling, k, temp, top_p, min_p, bk, true) && k == bk;
                 if (supported) {
                     auto * cpu_chain = common_sampler_get(pq_sampler(seq_id, *dp.sampling));
                     const int32_t n = llama_sampler_chain_n(cpu_chain);
@@ -4892,15 +5075,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 const char * env_d = getenv("LLAMA_SPEC_DEFER_CATCHUP");
                 defer_enabled = env_d != nullptr && atoi(env_d) != 0;
                 if (params.backend_sampling) {
+                    const auto & dqk = dqk_cfg();
                     for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
-                        llama_sampler * chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
-                        llama_sampler_chain_add(chain, llama_sampler_init_top_k(10));
-                        if (!llama_set_sampler(ctx_dft, seq_id, chain)) {
-                            SPC_WRN("backend offload failed for seq_id=%d; using CPU sampler\n", (int) seq_id);
-                            llama_sampler_free(chain);
-                            chain = nullptr;
+                        const auto & dpf = dparams[seq_id];
+                        const bool want_pq = dqk.enabled && dpf.drafting && pq_enabled && dpf.sampling && dpf.result_q && pq_params_ok(*dpf.sampling);
+                        const int32_t want_k = want_pq
+                            ? dqk_backend_k(dpf.sampling)
+                            : ((dqk.enabled && !dqk.auto_req) ? dqk_clamp_vocab(dqk.fixed_k) : 10);
+                        if (ensure_backend_top_k(seq_id, want_k) && dqk.enabled && (want_pq || !dqk.auto_req)) {
+                            dqk_log_engaged_once(want_k);
                         }
-                        backend_chains[seq_id] = chain;
                     }
                 }
             }
@@ -4926,7 +5110,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
                 // effective draft cap: adaptive depth (or n_max), then clamped by the
                 // per-call context bound from the server (same as the sequential path)
-                n_cap[seq_one] = adaptive ? adaptive_depth(seq_one) : params.n_max;
+                n_cap[seq_one] = (adaptive && !pipestop_round) ? adaptive_depth(seq_one) : params.n_max;
                 if (cdepth && !cd_chain_warned) {
                     cd_chain_warned = true;
                     LOG_WRN("%s: --spec-depth-policy cdepth applies to the per-token draft loop; the chained-graph draft path keeps the streak controller\n", __func__);
@@ -5037,11 +5221,15 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 float   s_temp  = 0.0f;
                 float   s_top_p = 1.0f;
                 float   s_min_p = 0.0f;
+                const int32_t chain_bk = (chain_qwen4exp && params.backend_sampling) ? dqk_backend_k(dp.sampling) : 0;
                 const bool sampled = chain_sampled && dp.sampling && dp.result_q && pq_params_ok(*dp.sampling) &&
                         chain_sampled_params(*dp.sampling, s_k, s_temp, s_top_p, s_min_p,
-                                chain_qwen4exp && params.backend_sampling ? 10 : 0, chain_qwen4exp);
+                                chain_bk, chain_qwen4exp);
                 common_sampler * qwen_cpu_sampler = nullptr;
                 if (sampled) {
+                    if (dqk_cfg().enabled && chain_qwen4exp && params.backend_sampling) {
+                        dqk_log_engaged_once(s_k);
+                    }
                     if (chain_qwen4exp) {
                         qwen_cpu_sampler = pq_sampler(seq_one, *dp.sampling);
                         if (!chain_rng_seeded[seq_one]) {
@@ -5100,6 +5288,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     std::vector<float> repair_hidden;
                     const float conf_stop = spec_conf_stop_th();
                     float conf_kept = 1.0f; // CONF_STOP: product of q(d_i) over the kept steps
+                    common_q4s_pipestop::round_state ps_chain_st;
+                    const int ps_chain_nmin = std::min(ps_cfg.n_min, std::max(1, n_chain));
+                    bool ps_chain_stopped = false;
+                    common_q4s_pipestop::stop_reason ps_chain_reason = common_q4s_pipestop::STOP_NONE;
                     for (int j = 0; j < n_chain; ++j) {
                         const float * row = lp + (size_t) W*j;
                         std::vector<llama_token_data> q;
@@ -5140,6 +5332,15 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                         dp.result_q->push_back(std::move(q));
                         chain_st.steps++;
 
+                        if (pipestop_round &&
+                                !ps_chain_st.observe_and_continue(selected_p, (int) result.size(), ps_chain_nmin, n_chain, ps_cfg)) {
+                            if ((int) result.size() < n_chain) {
+                                ps_chain_stopped = true;
+                                ps_chain_reason  = ps_chain_st.reason();
+                            }
+                            break;
+                        }
+
                         const bool mismatch = chain_qwen4exp ? row[0] != (float) id : (int32_t) row[1] != pick;
                         if (mismatch) {
                             chain_st.cut++;
@@ -5160,14 +5361,28 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                         llama_mtp_chain_qwen_commit(chain_rng_qwen[seq_one], n_consumed);
                     }
                     if (!repair_hidden.empty()) {
-                        repair_qwen_chain(seq_one, dp, qwen_cpu_sampler, std::move(repair_hidden), conf_kept);
+                        repair_qwen_chain(seq_one, dp, qwen_cpu_sampler, std::move(repair_hidden), conf_kept, s_k);
+                    }
+                    if (pipestop_round && (int) result.size() < n_chain) {
+                        llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_one, dp.pos0 + (llama_pos) result.size(), -1);
                     }
                     if ((chain_st.rounds & 1023) == 0) {
                         chain_log_stats();
                     }
 
                     n_last[seq_one] = (int) result.size();
-                    if (!adaptive && !(conf_stop > 0.0f && !dp.result_q->empty()) &&
+                    if (pipestop_round) {
+                        const uint64_t kept = (uint64_t) result.size();
+                        const bool reached_cap = (int) kept >= n_chain;
+                        ps_req[seq_one].record_round(kept, ps_chain_stopped, ps_chain_reason, reached_cap);
+                        ps_total.record_round(kept, ps_chain_stopped, ps_chain_reason, reached_cap);
+                        if (ps_chain_stopped && (int) kept < n_chain) {
+                            const uint64_t wasted = (uint64_t) (n_chain - (int) kept);
+                            ps_req[seq_one].wasted_preq += wasted;
+                            ps_total.wasted_preq        += wasted;
+                        }
+                    }
+                    if (!adaptive && !pipestop_round && !(conf_stop > 0.0f && !dp.result_q->empty()) &&
                             dp.result->size() < (size_t) (dp.n_min >= 0 ? dp.n_min : params.n_min)) {
                         dp.result->clear();
                         dp.result_q->clear();
@@ -5176,6 +5391,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 }
 
                 const int stride = 2;
+                common_q4s_pipestop::round_state ps_chain_st;
+                const int ps_chain_nmin = std::min(ps_cfg.n_min, std::max(1, n_chain));
+                bool ps_chain_stopped = false;
+                common_q4s_pipestop::stop_reason ps_chain_reason = common_q4s_pipestop::STOP_NONE;
                 for (int j = 0; j < n_chain; ++j) {
                     const llama_token id = (llama_token) lp[stride*j + 0];
                     const float       p  =               lp[stride*j + 1];
@@ -5190,16 +5409,40 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
                     result.push_back(id);
 
+                    if (pipestop_round &&
+                            !ps_chain_st.observe_and_continue(p, (int) result.size(), ps_chain_nmin, n_chain, ps_cfg)) {
+                        if ((int) result.size() < n_chain) {
+                            ps_chain_stopped = true;
+                            ps_chain_reason  = ps_chain_st.reason();
+                        }
+                        break;
+                    }
+
                     if ((int) result.size() >= n_chain) {
                         break;
                     }
                 }
 
+                if (pipestop_round && (int) result.size() < n_chain) {
+                    llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_one, dp.pos0 + (llama_pos) result.size(), -1);
+                }
+
                 n_last[seq_one] = (int) result.size();
+                if (pipestop_round) {
+                    const uint64_t kept = (uint64_t) result.size();
+                    const bool reached_cap = (int) kept >= n_chain;
+                    ps_req[seq_one].record_round(kept, ps_chain_stopped, ps_chain_reason, reached_cap);
+                    ps_total.record_round(kept, ps_chain_stopped, ps_chain_reason, reached_cap);
+                    if (ps_chain_stopped && (int) kept < n_chain) {
+                        const uint64_t wasted = (uint64_t) (n_chain - (int) kept);
+                        ps_req[seq_one].wasted_preq += wasted;
+                        ps_total.wasted_preq        += wasted;
+                    }
+                }
 
                 // the adaptive controller decides its own depth, so the generic n_min
                 // draft cutoff does not apply to it
-                if (!adaptive && dp.result->size() < (size_t) (dp.n_min >= 0 ? dp.n_min : params.n_min)) {
+                if (!adaptive && !pipestop_round && dp.result->size() < (size_t) (dp.n_min >= 0 ? dp.n_min : params.n_min)) {
                     dp.result->clear();
                 }
                 return;
@@ -5247,6 +5490,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 continue;
             }
 
+            if (dqk_cfg().enabled && params.backend_sampling) {
+                const bool want_pq = pq_enabled && dp.sampling && dp.result_q && pq_params_ok(*dp.sampling);
+                const int32_t want_k = want_pq
+                    ? dqk_backend_k(dp.sampling)
+                    : (dqk_cfg().auto_req ? 10 : dqk_clamp_vocab(dqk_cfg().fixed_k));
+                if (ensure_backend_top_k(seq_id, want_k) && (want_pq || !dqk_cfg().auto_req)) {
+                    dqk_log_engaged_once(want_k);
+                }
+            }
+
             n_drafting++;
             drafting[seq_id] = true;
             common_sampler_reset(smpls[seq_id].get());
@@ -5257,7 +5510,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             // effective draft cap for this step: adaptive depth (or the user n_max),
             // then clamped by the per-call context bound from the server
-            n_cap[seq_id] = (adaptive && !cdepth) ? adaptive_depth(seq_id) : params.n_max;
+            n_cap[seq_id] = (adaptive && !cdepth && !pipestop_round) ? adaptive_depth(seq_id) : params.n_max;
             if (cdepth) {
                 cd_state[seq_id].begin_round();
             }
@@ -5321,6 +5574,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         const bool pipe_round = mtp_pipe && n_drafting == 1 && !cdepth && !(params.p_min > 0.0f) && !(conf_stop > 0.0f);
         std::vector<float> conf_kept(n_seq, 1.0f); // CONF_STOP: product of q(d_i) over each seq's kept tokens
         bool pipe_queued = false; // step i is already on the card (queued in the previous iteration)
+        common_q4s_pipestop::round_state ps_st;
+        bool ps_stopped = false;
+        common_q4s_pipestop::stop_reason ps_reason = common_q4s_pipestop::STOP_NONE;
 
         while (n_drafting > 0) {
             // each step decodes under a different head, i.e. a different decoder layer, and
@@ -5348,7 +5604,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     }
                 }
                 pipe_queued = false;
-                if (ret == 0 && i + 1 < n_cap[pipe_seq]) {
+                const int ps_n_min_pipe = pipestop_round ? std::min(ps_cfg.n_min, std::max(1, n_cap[pipe_seq])) : 1;
+                const bool ps_allow_prequeue = !pipestop_round || ps_st.should_prequeue_next(i + 1, ps_n_min_pipe, n_cap[pipe_seq]);
+                if (ret == 0 && i + 1 < n_cap[pipe_seq] && ps_allow_prequeue) {
                     // the token is a placeholder: the step reads its row from the host once drawn below
                     common_batch_clear(batch);
                     common_batch_add(batch, 0, dparams[pipe_seq].pos0 + i + 1, { pipe_seq }, true);
@@ -5356,7 +5614,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 }
                 if (ret == 0 && !llama_mtp_pipe_step_ok(ctx_dft)) {
                     // never seen: step i waited too long for its token. Drop it and everything after it.
+                    if (pipe_queued && pipestop_round) {
+                        ps_req[pipe_seq].wasted_preq++;
+                        ps_total.wasted_preq++;
+                    }
                     llama_mtp_pipe_cancel(ctx_dft);
+                    if (pipestop_round) {
+                        pipe_queued = false;
+                    }
                     llama_memory_seq_rm(llama_get_memory(ctx_dft), pipe_seq, dparams[pipe_seq].pos0 + i, -1);
                     break;
                 }
@@ -5366,6 +5631,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             if (ret != 0) {
                 SPC_ERR("llama_decode[%d] returned %d\n", i, ret);
                 if (pipe_queued) {
+                    if (pipestop_round) {
+                        ps_req[pipe_seq].wasted_preq++;
+                        ps_total.wasted_preq++;
+                    }
                     llama_mtp_pipe_cancel(ctx_dft);
                     pipe_queued = false;
                 }
@@ -5456,7 +5725,28 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
                 result.push_back(id);
                 spec_ple_hint(params.ctx_tgt, dp, &result);
-                if (adaptive && !cdepth && !pipe_round && n_seq == 1 && result.size() <= 3 && weak_cut_enabled()) {
+                if (pipestop_round) {
+                    float q_used = cur_p->data[0].p;
+                    if (pq) {
+                        for (size_t k = 0; k < cur_p->size; ++k) {
+                            if (cur_p->data[k].id == id) {
+                                q_used = cur_p->data[k].p;
+                                break;
+                            }
+                        }
+                    }
+                    const int ps_n_min_seq = std::min(ps_cfg.n_min, std::max(1, n_cap[seq_id]));
+                    if (!ps_st.observe_and_continue(q_used, (int) result.size(), ps_n_min_seq, n_cap[seq_id], ps_cfg)) {
+                        if ((int) result.size() < n_cap[seq_id]) {
+                            ps_stopped = true;
+                            ps_reason  = ps_st.reason();
+                        }
+                        drafting[seq_id] = false;
+                        n_drafting--;
+                        continue;
+                    }
+                }
+                if (adaptive && !cdepth && !pipestop_round && !pipe_round && n_seq == 1 && result.size() <= 3 && weak_cut_enabled()) {
                     wc_prod[seq_id] *= cur_p->data[0].p;
                     if (result.size() == 3) {
                         ++wc_n_rounds;
@@ -5523,6 +5813,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     llama_mtp_pipe_cancel(ctx_dft);
                     llama_memory_seq_rm(llama_get_memory(ctx_dft), pipe_seq, dparams[pipe_seq].pos0 + i + 1, -1);
                     pipe_queued = false;
+                    if (pipestop_round) {
+                        ps_req[pipe_seq].wasted_preq++;
+                        ps_total.wasted_preq++;
+                    }
                 }
             }
 
@@ -5544,11 +5838,17 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
 
             n_last[seq_id] = (int) dp.result->size();
+            if (pipestop_round) {
+                const uint64_t kept = (uint64_t) dp.result->size();
+                const bool reached_cap = (int) kept >= n_cap[seq_id];
+                ps_req[seq_id].record_round(kept, ps_stopped, ps_reason, reached_cap);
+                ps_total.record_round(kept, ps_stopped, ps_reason, reached_cap);
+            }
 
             // the adaptive controller decides its own depth, so the generic n_min
             // draft cutoff does not apply to it
             const bool conf_sampled = conf_stop > 0.0f && dp.result_q && !dp.result_q->empty();
-            if (!adaptive && !conf_sampled && dp.result->size() < (size_t) (dp.n_min >= 0 ? dp.n_min : params.n_min)) {
+            if (!adaptive && !pipestop_round && !conf_sampled && dp.result->size() < (size_t) (dp.n_min >= 0 ? dp.n_min : params.n_min)) {
                 dp.result->clear();
                 if (dp.result_q) {
                     dp.result_q->clear();
@@ -5589,8 +5889,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 }
             }
             if (!wc_skip) {
-                // a draft cut short by CONF_STOP and fully accepted earns no climb (mirrors draft_dflash::accept)
-                if (!(spec_conf_stop_th() > 0.0f && own < depth_before && n_acc == own)) {
+                // a draft cut short by CONF_STOP or Q4S-PIPESTOP and fully accepted earns no climb (mirrors draft_dflash::accept)
+                if (!((spec_conf_stop_th() > 0.0f || pipestop_on) && own < depth_before && n_acc == own)) {
                     adaptive_ctrl[seq_id].update(own, n_acc, params.n_max, params.n_min_adaptive);
                 }
                 if (seq_id < (llama_seq_id) pos_gate.size()) {
@@ -8724,6 +9024,7 @@ void common_speculative_print_stats(const common_speculative * spec) {
                     impl->n_conf_stops,
                     impl->n_gen_drafts);
         }
+        impl->print_extra_stats();
     }
 }
 
