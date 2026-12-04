@@ -55,6 +55,9 @@ public:
             uint32_t n_ubatch,
             bool embd_all) override;
 
+    // fork (Q4ARCH-G4): prepare one already-split single-seq ubatch on the draft hybrid-idx memory
+    llama_memory_context_ptr init_single_ubatch(const llama_ubatch & ubatch_in);
+
     llama_memory_context_ptr init_full() override;
     llama_memory_context_ptr init_full_single_seq() override;
 

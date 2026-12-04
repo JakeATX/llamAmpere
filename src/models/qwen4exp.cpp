@@ -1091,8 +1091,14 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
         inp_kpool = build_inp_kpool(mctx_hyb);
     }
 
+    // fork (Q4ARCH-G4): in-graph MTP prompt pass (LLAMA_MTP_PROMPT_INGRAPH=1)
+    const bool mtp_ig_skip   = b1_last && b1_ffn_phase == 0 && mtp_ingraph.mode == llm_mtp_ingraph_params::MODE_SKIP;
+    const bool mtp_ig_keep   = b1_last && b1_ffn_phase == 0 && mtp_ingraph.mode == llm_mtp_ingraph_params::MODE_KEEP;
+    const bool mtp_ig_active = mtp_ig_skip || mtp_ig_keep;
+    const bool mtp_ig_no_out_ids = (mtp_ig_active && n_outputs == 0) || (mtp_ig_skip && mtp_ingraph.crop_to_carry_only);
+
     ggml_tensor * inp_pos     = build_inp_pos();
-    ggml_tensor * inp_out_ids = b1_last ? build_inp_out_ids() : nullptr;
+    ggml_tensor * inp_out_ids = (b1_last && !mtp_ig_no_out_ids) ? build_inp_out_ids() : nullptr;
 
     ggml_tensor * ple_emb = nullptr;
     if (hparams.ple_n_heads > 0 && b1_has_ple) {
@@ -1158,6 +1164,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
         return ggml_reshape_2d(ctx0, x, n_embd*hc, x->ne[2]);
     };
 
+    bool mtp_ig_cropped_carry = false;
     for (size_t oi = 0; oi < order.size(); ++oi) {
         const int il = order[oi];
         if (loop) {
@@ -1233,7 +1240,17 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
             cur = build_layer_attn(inp->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, il);
         }
 
-        if (il == il_last && crop_before_nextn(inp_out_ids)) {
+        if (il == il_last && mtp_ig_skip && mtp_ingraph.crop_to_carry_only) {
+            // fork (Q4ARCH-G4): skipped prompt chunk needs only the final carry row
+            const int64_t last = n_tokens - 1;
+            cur = ggml_view_2d(ctx0, cur, cur->ne[0], 1, cur->nb[1], last * cur->nb[1]);
+            if (attn_mix.inject) {
+                attn_mix.inject = ggml_view_2d(ctx0, attn_mix.inject, attn_mix.inject->ne[0], 1,
+                        attn_mix.inject->nb[1], last * attn_mix.inject->nb[1]);
+            }
+            res_hc = ggml_view_3d(ctx0, res_hc, n_embd, hc, 1, res_hc->nb[1], res_hc->nb[2], last * res_hc->nb[2]);
+            mtp_ig_cropped_carry = true;
+        } else if (il == il_last && crop_before_nextn(inp_out_ids)) {
             // everything below is per token, so drop the rows that produce no output
             cur = ggml_get_rows(ctx0, cur, inp_out_ids);
             attn_mix.inject = ggml_get_rows(ctx0, attn_mix.inject, inp_out_ids);
@@ -1352,15 +1369,135 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
         return;
     }
 
-    // the MTP head reads the hc-wide residual, before the final mixer
-    res->t_h_nextn = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]);
-    cb(res->t_h_nextn, "h_nextn", -1);
-    ggml_build_forward_expand(gf, res->t_h_nextn);
+    if (mtp_ig_skip) {
+        // fork (Q4ARCH-G4): skipped prompt chunk updates only the persistent 1-row device carry
+        GGML_ASSERT(mtp_ingraph.carry != nullptr);
+        ggml_tensor * h_flat = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]);
+        ggml_tensor * h_last = res_hc->ne[2] == 1
+                ? h_flat
+                : ggml_view_2d(ctx0, h_flat, n_embd*hc, 1, h_flat->nb[1], (res_hc->ne[2] - 1)*h_flat->nb[1]);
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, h_last, mtp_ingraph.carry));
+        if (n_outputs == 0) {
+            return;
+        }
+        if (!mtp_ig_cropped_carry && inp_out_ids != nullptr) {
+            res_hc = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]);
+            res_hc = ggml_get_rows(ctx0, res_hc, inp_out_ids);
+            res_hc = ggml_reshape_3d(ctx0, res_hc, n_embd, hc, res_hc->ne[1]);
+        }
+    } else if (mtp_ig_keep) {
+        // fork (Q4ARCH-G4): kept prompt chunk runs the MTP K/V-only block inside this target graph
+        GGML_ASSERT(mtp_ingraph.carry != nullptr && mtp_ingraph.mctx_dft != nullptr);
+        GGML_ASSERT(hparams.n_layer_nextn == 1 && "in-graph MTP prompt pass requires a single MTP block");
+        const int il_mtp = (int) hparams.n_layer();
+        const auto & mtp_layer = model.layers[il_mtp];
+        ggml_tensor * tok_embd_w = mtp_layer.nextn.embed_tokens ? mtp_layer.nextn.embed_tokens : model.tok_embd;
+        GGML_ASSERT(tok_embd_w && mtp_layer.nextn.eh_proj && mtp_layer.nextn.enorm && mtp_layer.nextn.hnorm);
 
-    if (crop_after_nextn(inp_out_ids)) {
-        res_hc = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]);
-        res_hc = ggml_get_rows(ctx0, res_hc, inp_out_ids);
-        res_hc = ggml_reshape_3d(ctx0, res_hc, n_embd, hc, res_hc->ne[1]);
+        ggml_tensor * h_tgt = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, n_tokens);
+        ggml_tensor * h_mtp = n_tokens == 1
+                ? mtp_ingraph.carry
+                : ggml_concat(ctx0, mtp_ingraph.carry,
+                        ggml_view_2d(ctx0, h_tgt, n_embd*hc, n_tokens - 1, h_tgt->nb[1], 0), 1);
+
+        // Reuse inpL when tok_embd sits on host (avoids a second CPU split); otherwise gather on device right before MTP
+        ggml_tensor * mtp_tok = nullptr;
+        if (b1_first && !mtp_layer.nextn.embed_tokens && inpL &&
+                tok_embd_w->buffer && ggml_backend_buffer_is_host(tok_embd_w->buffer)) {
+            mtp_tok = inpL;
+        } else if (b1_first && res->t_inp_tokens != nullptr) {
+            mtp_tok = ggml_get_rows(ctx0, tok_embd_w, res->t_inp_tokens);
+        } else {
+            mtp_tok = build_inp_embd(tok_embd_w);
+        }
+        cb(mtp_tok, "mtp_tok_embd", il_mtp);
+
+        static const bool qwen4_mtp_comb_fused = [] {
+            const char * e = std::getenv("LLAMA_QWEN4_MTP_COMB_FUSED");
+            return e == nullptr || std::strcmp(e, "0") != 0;
+        }();
+        ggml_tensor * eh_input = nullptr;
+        const bool can_fuse = qwen4_mtp_comb_fused &&
+            mtp_tok->type == GGML_TYPE_F32 && h_mtp->type == GGML_TYPE_F32 &&
+            ggml_is_contiguous(mtp_tok) && ggml_is_contiguous(h_mtp) &&
+            (mtp_layer.nextn.enorm->type == GGML_TYPE_F32 || mtp_layer.nextn.enorm->type == GGML_TYPE_F16 || mtp_layer.nextn.enorm->type == GGML_TYPE_BF16) &&
+            (mtp_layer.nextn.hnorm->type == GGML_TYPE_F32 || mtp_layer.nextn.hnorm->type == GGML_TYPE_F16 || mtp_layer.nextn.hnorm->type == GGML_TYPE_BF16) &&
+            ggml_is_contiguous(mtp_layer.nextn.enorm) && ggml_is_contiguous(mtp_layer.nextn.hnorm);
+        if (can_fuse) {
+            eh_input = ggml_qwen4_mtp_comb(ctx0, mtp_tok, h_mtp, mtp_layer.nextn.enorm, mtp_layer.nextn.hnorm,
+                    nullptr, hparams.f_norm_rms_eps, (int32_t) hc);
+        } else {
+            ggml_tensor * hn = build_norm(ggml_reshape_3d(ctx0, h_mtp, n_embd, hc, n_tokens),
+                    mtp_layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il_mtp);
+            ggml_tensor * en = build_norm(mtp_tok, mtp_layer.nextn.enorm, nullptr, LLM_NORM_RMS, il_mtp);
+            en = ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, en, n_embd, 1, n_tokens), n_embd, hc, n_tokens, 1);
+            eh_input = ggml_concat(ctx0, en, hn, 0);
+        }
+
+        // Match graph_mtp semantics: batch [2*n_embd, hc, T] -> [2*n_embd, hc*T] only when LLAMA_MTP_EH_BATCH=1
+        static const bool batch_eh = [] {
+            const char * value = std::getenv("LLAMA_MTP_EH_BATCH");
+            return value != nullptr && std::strcmp(value, "1") == 0;
+        }();
+        const bool eh_batched = batch_eh && n_tokens > 1 && ggml_is_contiguous(eh_input);
+        if (eh_batched) {
+            eh_input = ggml_reshape_2d(ctx0, eh_input, 2*n_embd, hc*n_tokens);
+        }
+        ggml_tensor * mtp_hc = build_lora_mm(mtp_layer.nextn.eh_proj, eh_input, mtp_layer.nextn.eh_proj_s);
+        if (eh_batched) {
+            mtp_hc = ggml_reshape_3d(ctx0, mtp_hc, n_embd, hc, n_tokens);
+        }
+        cb(mtp_hc, "mtp_eh_proj", il_mtp);
+
+        hc_mix mtp_attn_mix = build_hc_mix(mtp_hc, mtp_layer.hc_attn_norm, mtp_layer.hc_attn_down,
+                mtp_layer.hc_attn_up, mtp_layer.hc_attn_inject, mtp_layer.hc_attn_down_inject, il_mtp);
+        ggml_tensor * mtp_cur = mtp_attn_mix.cur;
+
+        const auto * mctx_dft_hyb = static_cast<const llama_memory_hybrid_idx_context *>(mtp_ingraph.mctx_dft);
+        if (mctx_dft_hyb->get_idx() && hparams.indexer_kpool > 0 && hparams.dsv4_compress_ratios[il_mtp] > 0) {
+            GGML_ASSERT(mctx_dft_hyb->get_idx()->get_n_kv() == mctx_dft_hyb->get_attn()->get_n_kv() &&
+                    "the indexer cache must track the attention cache cell for cell");
+            auto * inp_dft_kpool = build_inp_kpool(mctx_dft_hyb, /*store_only=*/ true, /*for_mtp_ingraph=*/ true);
+            build_qsa_store(mctx_dft_hyb, inp_dft_kpool, mtp_cur, il_mtp);
+        }
+
+        auto * inp_dft_attn = build_attn_inp_kv_store(mctx_dft_hyb->get_attn());
+        ggml_tensor * Kcur = build_lora_mm(mtp_layer.wk, mtp_cur, mtp_layer.wk_s);
+        cb(Kcur, "Kcur", il_mtp);
+        ggml_tensor * Vcur = build_lora_mm(mtp_layer.wv, mtp_cur, mtp_layer.wv_s);
+        cb(Vcur, "Vcur", il_mtp);
+        Kcur = ggml_reshape_3d(ctx0, Kcur, hparams.n_embd_head_k(), n_head_kv, n_tokens);
+        Kcur = build_norm(Kcur, mtp_layer.attn_k_norm, nullptr, LLM_NORM_RMS, il_mtp);
+        cb(Kcur, "Kcur_normed", il_mtp);
+        Vcur = ggml_reshape_3d(ctx0, Vcur, hparams.n_embd_head_v(), n_head_kv, n_tokens);
+        Kcur = build_rope(Kcur, inp_pos, il_mtp);
+        cb(Kcur, "Kcur", il_mtp);
+        cb(Vcur, "Vcur", il_mtp);
+        build_attn_store(inp_dft_attn, Kcur, Vcur, il_mtp);
+
+        // Update device carry AFTER MTP stores are expanded into gf so h_mtp reads the prior carry first
+        ggml_tensor * h_last = ggml_view_2d(ctx0, h_tgt, n_embd*hc, 1, h_tgt->nb[1], (n_tokens - 1)*h_tgt->nb[1]);
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, h_last, mtp_ingraph.carry));
+
+        if (n_outputs == 0) {
+            return;
+        }
+        if (inp_out_ids != nullptr) {
+            res_hc = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]);
+            res_hc = ggml_get_rows(ctx0, res_hc, inp_out_ids);
+            res_hc = ggml_reshape_3d(ctx0, res_hc, n_embd, hc, res_hc->ne[1]);
+        }
+    } else {
+        // the MTP head reads the hc-wide residual, before the final mixer
+        res->t_h_nextn = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]);
+        cb(res->t_h_nextn, "h_nextn", -1);
+        ggml_build_forward_expand(gf, res->t_h_nextn);
+
+        if (crop_after_nextn(inp_out_ids)) {
+            res_hc = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]);
+            res_hc = ggml_get_rows(ctx0, res_hc, inp_out_ids);
+            res_hc = ggml_reshape_3d(ctx0, res_hc, n_embd, hc, res_hc->ne[1]);
+        }
     }
 
     // the final mixer is the output norm: there is no separate one
@@ -1487,7 +1624,16 @@ public:
     }
 
     bool can_reuse(const llm_graph_params & params) override {
-        mctx = static_cast<const llama_memory_hybrid_idx_context *>(params.mctx);
+        if (for_mtp_ingraph) {
+            // fork (Q4ARCH-G4): rebind draft hybrid-idx memory context on graph reuse
+            if (params.mtp_ingraph.mode != llm_mtp_ingraph_params::MODE_KEEP ||
+                    params.mtp_ingraph.mctx_dft == nullptr) {
+                return false;
+            }
+            mctx = static_cast<const llama_memory_hybrid_idx_context *>(params.mtp_ingraph.mctx_dft);
+        } else {
+            mctx = static_cast<const llama_memory_hybrid_idx_context *>(params.mctx);
+        }
 
         const auto * idx = mctx->get_idx();
         if (idx == nullptr) {
@@ -1499,7 +1645,7 @@ public:
         }
         if (store_only) {
             // fork: the KV-only graph addresses fixed cache storage, not history-sized pool maps or a n_kv sentinel.
-            return !params.cparams.mtp_chain && params.n_outputs == 0 &&
+            return !params.cparams.mtp_chain && (for_mtp_ingraph || params.n_outputs == 0) &&
                 k_idxs->ne[0] == params.ubatch.n_tokens && n_new == mctx->get_n_kpool_new();
         }
         bool res = true;
@@ -1531,6 +1677,7 @@ public:
     uint32_t n_sel = 0;
     uint32_t n_kv  = 0;
     bool store_only = false; // fork: genuine KV-only graph; chain roots still need the full pool metadata
+    bool for_mtp_ingraph = false; // fork (Q4ARCH-G4): bound to params.mtp_ingraph.mctx_dft instead of params.mctx
     bool pad_neg1 = false;
     bool use_pool_update = false;
     llm_graph_input_kpool * source = nullptr;
@@ -2054,7 +2201,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_norm_gated(
     return ggml_mul(ctx0, normalized, gated);
 }
 
-llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb, bool store_only) {
+llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb, bool store_only, bool for_mtp_ingraph) {
     const auto * mctx_idx = mctx_hyb->get_idx();
     GGML_ASSERT(mctx_idx != nullptr);
 
@@ -2062,13 +2209,15 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     const uint32_t n_pool = mctx_hyb->get_n_kpool();
 
     auto inp = std::make_unique<llm_graph_input_kpool>(mctx_hyb, kpool);
+    inp->for_mtp_ingraph = for_mtp_ingraph;
 
     bool qsa_cuda = false;
     bool can_pool_update = hparams.indexer_head_size > 0 && hparams.indexer_head_size <= 4096 &&
                            (hparams.indexer_head_size % 2) == 0 &&
                            (!mctx_hyb->has_pool_q8() || (hparams.indexer_head_size % ggml_blck_size(GGML_TYPE_Q8_0)) == 0);
-    const bool is_mtp_ctx = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP;
-    for (int il = 0; il < (int) hparams.n_layer_all; ++il) {
+    const bool is_mtp_ctx = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP || for_mtp_ingraph;
+    const int il_beg = for_mtp_ingraph ? (int) hparams.n_layer() : 0;
+    for (int il = il_beg; il < (int) hparams.n_layer_all; ++il) {
         if ((!hparams.is_recr(il) || (is_mtp_ctx && il >= (int) hparams.n_layer())) && hparams.dsv4_compress_ratios[il] > 0) {
             if (model.get_rope_params(cparams, il).type == GGML_ROPE_TYPE_VISION) {
                 can_pool_update = false;

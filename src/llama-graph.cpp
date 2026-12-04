@@ -2869,6 +2869,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     mtp_tok_row      (params.mtp_tok_row),
     gdn_state_dst    (params.gdn_state_dst),
     weight_remap     (params.weight_remap),
+    mtp_ingraph      (params.mtp_ingraph),
     cb_func          (params.cb),
     res              (params.res),
     model_ref        (params.model),
@@ -6006,6 +6007,55 @@ llm_graph_input_attn_kv * llm_graph_context::build_attn_inp_kv() const {
 
     auto inp = build_attn_inp_kv_impl(ctx0, ubatch, hparams, cparams, mctx_cur, is_reserve);
 
+    return (llm_graph_input_attn_kv *) res->add_input(std::move(inp));
+}
+
+// fork (Q4ARCH-G4): store-only KV input targeting a draft KV cache context inside the target prompt graph
+class llm_graph_input_mtp_store_kv : public llm_graph_input_attn_kv {
+public:
+    llm_graph_input_mtp_store_kv(
+            const llama_hparams & hparams,
+            const llama_cparams & cparams,
+            const llama_kv_cache_context * mctx_dft) :
+        llm_graph_input_attn_kv(hparams, cparams, mctx_dft) {}
+
+    void set_input(const llama_ubatch * ubatch) override {
+        if (self_k_idxs && self_k_idxs->buffer) {
+            mctx->set_input_k_idxs(self_k_idxs, ubatch);
+        }
+        if (self_v_idxs && self_v_idxs->buffer) {
+            mctx->set_input_v_idxs(self_v_idxs, ubatch);
+        }
+    }
+
+    bool can_reuse(const llm_graph_params & params) override {
+        if (params.mtp_ingraph.mode != llm_mtp_ingraph_params::MODE_KEEP ||
+                params.mtp_ingraph.mctx_dft == nullptr) {
+            return false;
+        }
+        const auto * hyb = static_cast<const llama_memory_hybrid_context *>(params.mtp_ingraph.mctx_dft);
+        const auto * mctx_new = hyb ? hyb->get_attn() : nullptr;
+        if (!mctx_new || mctx_new->is_sj_kvarn() != (self_sj_kvarn_desc != nullptr)) {
+            return false;
+        }
+        if (!self_k_idxs || self_k_idxs->ne[0] != params.ubatch.n_tokens) {
+            return false;
+        }
+        mctx = mctx_new;
+        return true;
+    }
+};
+
+llm_graph_input_attn_kv * llm_graph_context::build_attn_inp_kv_store(const llama_kv_cache_context * mctx_dft) const {
+    auto inp = std::make_unique<llm_graph_input_mtp_store_kv>(hparams, cparams, mctx_dft);
+    inp->self_k_idxs = mctx_dft->build_input_k_idxs(ctx0, ubatch);
+    inp->self_v_idxs = mctx_dft->build_input_v_idxs(ctx0, ubatch);
+    inp->self_k_rot  = mctx_dft->get_k_rot();
+    inp->self_v_rot  = mctx_dft->get_v_rot();
+    if (mctx_dft->is_sj_kvarn()) {
+        // non-null sentinel for build_attn_store rotation check; never expanded or allocated
+        inp->self_sj_kvarn_desc = mctx_dft->build_input_sj_kvarn_desc(ctx0, ubatch);
+    }
     return (llm_graph_input_attn_kv *) res->add_input(std::move(inp));
 }
 

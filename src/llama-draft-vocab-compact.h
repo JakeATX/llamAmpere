@@ -95,11 +95,23 @@ inline bool llama_draft_compact_type_ok(ggml_type t, int64_t K) {
     switch (t) {
         case GGML_TYPE_F32: case GGML_TYPE_F16:
         case GGML_TYPE_Q8_0: case GGML_TYPE_Q6_K: case GGML_TYPE_Q5_K: case GGML_TYPE_Q4_K:
-        case GGML_TYPE_IQ4_XS: case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_Q4_0: case GGML_TYPE_IQ4_XS: case GGML_TYPE_IQ4_NL:
             return K % ggml_blck_size(t) == 0;
         default:
             return false;
     }
+}
+
+// fork (Q4ARCH-G4): opt-in 4-bit compact draft LM head (default off; flag off stays byte-identical)
+inline bool llama_draft_head_q4_enabled() {
+    const char * env = std::getenv("LLAMA_DRAFT_HEAD_Q4");
+    return env != nullptr && std::strcmp(env, "1") == 0;
+}
+
+// fork (Q4ARCH-G4): Q4_0 compact head applies only when K is block-aligned and rows strictly shrink
+inline bool llama_draft_head_q4_can_convert(ggml_type src_type, int64_t K) {
+    return K > 0 && K % ggml_blck_size(GGML_TYPE_Q4_0) == 0 &&
+           ggml_row_size(GGML_TYPE_Q4_0, K) < ggml_row_size(src_type, K);
 }
 
 // Writes the n_sel compact rows (row i = effective row of token ids[i]) into dst, ggml_row_size(qtype, K) bytes
