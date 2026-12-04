@@ -117,11 +117,11 @@ static __global__ void q8prod_bits_check_u32(
 // Exact same expression order as dsv4_hc_pre_f32 (dsv4-hc.cu).
 template <bool gated, bool Q_PLAIN, bool Q_SWZ>
 static __global__ void __launch_bounds__(CUDA_QUANTIZE_BLOCK_SIZE, 1) q8prod_dsv4_hc_pre_f32(
-        const float * GGML_CUDA_RESTRICT x,
-        const float * GGML_CUDA_RESTRICT weights,
-        float * GGML_CUDA_RESTRICT dst,
-        block_q8_1 * GGML_CUDA_RESTRICT y_plain,
-        block_q8_1 * GGML_CUDA_RESTRICT y_swz,
+        const float * x_ptr,
+        const float * weights_ptr,
+        float * dst_ptr,
+        block_q8_1 * y_plain_ptr,
+        block_q8_1 * y_swz_ptr,
         int64_t n_embd,
         int64_t ne10_padded,
         int64_t hc,
@@ -134,6 +134,11 @@ static __global__ void __launch_bounds__(CUDA_QUANTIZE_BLOCK_SIZE, 1) q8prod_dsv
         int64_t sd0,
         int64_t sd1,
         float   scale) {
+    const float * GGML_CUDA_RESTRICT x       = x_ptr;
+    const float * GGML_CUDA_RESTRICT weights = weights_ptr;
+    float * GGML_CUDA_RESTRICT       dst     = dst_ptr;
+    block_q8_1 * GGML_CUDA_RESTRICT  y_plain = y_plain_ptr;
+    block_q8_1 * GGML_CUDA_RESTRICT  y_swz   = y_swz_ptr;
     ggml_cuda_pdl_lc();
     const int64_t i0 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     const int64_t it = (int64_t) blockIdx.y;
@@ -167,12 +172,14 @@ template <bool Q_PLAIN, bool Q_SWZ>
 static __global__ void __launch_bounds__(CUDA_QUANTIZE_BLOCK_SIZE, 1) q8prod_silu_f32(
         const float * x,
         float * dst,
-        block_q8_1 * GGML_CUDA_RESTRICT y_plain,
-        block_q8_1 * GGML_CUDA_RESTRICT y_swz,
+        block_q8_1 * y_plain_ptr,
+        block_q8_1 * y_swz_ptr,
         int64_t ne00,
         int64_t ne10_padded,
         int64_t sx1,
         int64_t sd1) {
+    block_q8_1 * GGML_CUDA_RESTRICT y_plain = y_plain_ptr;
+    block_q8_1 * GGML_CUDA_RESTRICT y_swz   = y_swz_ptr;
     ggml_cuda_pdl_lc();
     const int64_t i0 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     const int64_t it = (int64_t) blockIdx.y;
@@ -195,14 +202,16 @@ template <bool Q_PLAIN, bool Q_SWZ>
 static __global__ void __launch_bounds__(CUDA_QUANTIZE_BLOCK_SIZE, 1) q8prod_scale_f32(
         const float * x,
         float * dst,
-        block_q8_1 * GGML_CUDA_RESTRICT y_plain,
-        block_q8_1 * GGML_CUDA_RESTRICT y_swz,
+        block_q8_1 * y_plain_ptr,
+        block_q8_1 * y_swz_ptr,
         int64_t ne00,
         int64_t ne10_padded,
         int64_t sx1,
         int64_t sd1,
         float   scale,
         float   bias) {
+    block_q8_1 * GGML_CUDA_RESTRICT y_plain = y_plain_ptr;
+    block_q8_1 * GGML_CUDA_RESTRICT y_swz   = y_swz_ptr;
     ggml_cuda_pdl_lc();
     const int64_t i0 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     const int64_t it = (int64_t) blockIdx.y;
@@ -226,8 +235,8 @@ template <bool is_silu, bool Q_PLAIN, bool Q_SWZ>
 static __global__ void __launch_bounds__(WARP_SIZE * Q8PROD_GATED_ROWS_PER_BLOCK) q8prod_gated_norm_f32(
         const float * x,
         float * dst,
-        block_q8_1 * GGML_CUDA_RESTRICT y_plain,
-        block_q8_1 * GGML_CUDA_RESTRICT y_swz,
+        block_q8_1 * y_plain_ptr,
+        block_q8_1 * y_swz_ptr,
         const int ncols,
         const int ib_row_stride,
         const uint32_t nrows_total,
@@ -242,6 +251,8 @@ static __global__ void __launch_bounds__(WARP_SIZE * Q8PROD_GATED_ROWS_PER_BLOCK
         const int64_t gate_stride_row,
         const int64_t gate_stride_channel,
         const int64_t gate_stride_sample) {
+    block_q8_1 * GGML_CUDA_RESTRICT y_plain = y_plain_ptr;
+    block_q8_1 * GGML_CUDA_RESTRICT y_swz   = y_swz_ptr;
     constexpr int nw = Q8PROD_GATED_MAX_COLS / WARP_SIZE;
     ggml_cuda_pdl_lc();
     const uint32_t r    = blockIdx.x * Q8PROD_GATED_ROWS_PER_BLOCK + threadIdx.y;
@@ -325,8 +336,7 @@ static bool q8prod_is_view_or_noop(const ggml_tensor * t) {
 }
 
 static bool q8prod_local_tensor(const ggml_backend_cuda_context & ctx, const ggml_tensor * t) {
-    return t != nullptr && t->buffer != nullptr && ggml_backend_buffer_is_cuda(t->buffer) &&
-           static_cast<ggml_backend_cuda_buffer_context *>(t->buffer->context)->device == ctx.device;
+    return t != nullptr && ggml_cuda_buffer_device(t->buffer) == ctx.device;
 }
 
 static bool q8prod_overlaps(const ggml_tensor * a, const ggml_tensor * b) {
@@ -511,6 +521,9 @@ static bool q8prod_try_dsv4_hc_pre(
     const int64_t sd1 = (int64_t) (dst->nb[1] / sizeof(float));
 
     auto launch = [&](auto gated_c, auto plain_c, auto swz_c) {
+        (void) gated_c;
+        (void) plain_c;
+        (void) swz_c;
         ggml_cuda_kernel_launch(
                 q8prod_dsv4_hc_pre_f32<decltype(gated_c)::value, decltype(plain_c)::value, decltype(swz_c)::value>,
                 lp,
@@ -803,6 +816,9 @@ bool ggml_cuda_q8prod_try_gated_norm(
     const ggml_cuda_kernel_launch_params lp(blocks_num, block_dims, 0, ctx.stream());
 
     auto launch = [&](auto silu_c, auto plain_c, auto swz_c) {
+        (void) silu_c;
+        (void) plain_c;
+        (void) swz_c;
         ggml_cuda_kernel_launch(
                 q8prod_gated_norm_f32<decltype(silu_c)::value, decltype(plain_c)::value, decltype(swz_c)::value>,
                 lp,

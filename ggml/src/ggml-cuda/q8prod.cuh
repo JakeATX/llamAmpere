@@ -18,6 +18,9 @@ using ggml_cuda_q8prod_classify_fn = ggml_cuda_q8prod_want (*)(
 // 0 = off (default), 1 = on, 2 = check (bit-compare trap on GPU)
 int ggml_cuda_q8prod_mode();
 
+// Returns the CUDA device index of a CUDA backend buffer, or -1 for null / non-CUDA buffers (defined in ggml-cuda.cu).
+int ggml_cuda_buffer_device(ggml_backend_buffer_t buffer);
+
 void ggml_cuda_q8prod_eval_begin(ggml_backend_cuda_context & ctx);
 void ggml_cuda_q8prod_eval_end(ggml_backend_cuda_context & ctx);
 void ggml_cuda_q8prod_unpin_side(ggml_backend_cuda_context & ctx);
