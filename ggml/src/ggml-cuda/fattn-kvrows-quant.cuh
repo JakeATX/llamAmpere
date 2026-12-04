@@ -26,7 +26,10 @@ static constexpr __host__ __device__ fattn_mma_kvrows_smem_layout ggml_cuda_fatt
     // When Q_in_reg is true, tile_Q is dead once Q is loaded into Q_B registers before the KV loop starts,
     // and combine reuses SMEM after the KV loop finishes. Placing raw staging and tile_idx after KV+mask
     // (instead of max(nbytes_Q, KV+mask)) reclaims ~16.7 KiB on D=256 (8,8), keeping Q8/TQ/T4 <= 34 KiB (2 CTAs/SM).
-    const size_t kv_end       = Q_in_reg ? (nbytes_KV + nbytes_mask) : (nbytes_Q + nbytes_KV + nbytes_mask);
+    // Review 12-04 (QWEN4DAY0): the Q-overlap saving changed occupancy (stream-k split, summation order) of every model's
+    // turbo/Q8/TQ attention. Keep the stock offset max(Q, KV+mask); kv_rows only appends its tile_idx after the staging.
+    const size_t kv_mask      = nbytes_KV + nbytes_mask;
+    const size_t kv_end       = Q_in_reg ? (nbytes_Q > kv_mask ? nbytes_Q : kv_mask) : (nbytes_Q + kv_mask);
     const size_t stage_off    = ggml_cuda_fattn_align16_sz(kv_end);
     const size_t after_stage  = turbo_stage ? stage_off + raw_bytes : kv_end;
     const size_t tile_idx_off = ggml_cuda_fattn_align16_sz(after_stage);
