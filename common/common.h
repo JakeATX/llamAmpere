@@ -666,9 +666,9 @@ struct common_params {
     std::string card_preset_flags;
     bool card_preset_kv_default = true;
     bool card_preset_ctx_default = false;
-    // fork (MULTI08-WIN0 default): 24dense with several slots drafts with window 0 by default; when the fit cannot keep
-    // the preset context with that draft KV, common_init goes back to this window (-1 = not engaged)
-    int32_t mu_win0_fallback_window = -1;
+    // fork (DRAFTCAP): when the default draft window cap made the draft KV larger, the windows the fit steps down to
+    // (largest first, the old window last); empty = not engaged. common_init consumes it.
+    std::vector<int32_t> draft_window_ladder;
     bool card_preset_headless = false;
     bool card_preset_fit_target = false;
     int32_t n_predict             =    -1; // max. number of new tokens to predict, -1 == no limit

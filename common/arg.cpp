@@ -1406,38 +1406,71 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
                     params.speculative.draft.n_max,
                     params.n_ubatch);
         }
-        // fork (MULTI08-WIN0, default on 12-03 by the auto lossless-speedup rule; drafter-only change, target output
-        // unchanged): 24dense with N or more slots drafts with full attention (window 0). LLAMA_PRESET_MU_WIN0 unset =
-        // N 2 (every multi-user slot count), as on / true / yes; =N (N > 0) sets the slot threshold; =off / 0 / false / no
-        // = the preset's window (4096). With -fit off nothing checks the draft KV, so the preset window stays (common_init).
-        // Evidence: HOME 2 users x 100K +10.28%.
-        // COORD also cites Taichi 4 users x 28K +15.15% (not checked here; an earlier 4-user row measured +1.0%), so the
-        // 2-user x 100K gate row decides whether the default stays.
-        // The draft KV is no longer a 4096 ring, so common_init checks the fit: when the fit cannot keep the preset
-        // context (or the margin) with the window-0 draft KV, it goes back to the preset window and logs why.
-        // An explicit --spec-draft-window (flag or environment) still wins; one slot is the block above.
-        if (params.card_preset == "24dense" && params.n_parallel > 1 && !explicit_or_env("--spec-draft-window")) {
-            const char * win0 = std::getenv("LLAMA_PRESET_MU_WIN0");
-            std::string  v    = win0 ? win0 : "";
+    }
+
+    // fork (DRAFTCAP, Jake 12-04: "cap the drafter window at 256K ctx by default for all models, and iterate from there";
+    // replaces MULTI08-WIN0): when the MTP head drafts (the only drafter --spec-draft-window acts on; a draft file or
+    // DSpark is not touched), the default --spec-draft-window = min(slot ctx, 262144), for every model and preset, one slot
+    // or several. A window equal to the slot ctx is full attention, kept as 0 (the full-attention draft paths, e.g. the
+    // SJ-KVaRN draft cache, need 0). A slot ctx above the cap gives a 262144 attention window (with several unified slots
+    // the ring is still sized to n_ctx, so it masks, it does not save memory); one slot on a SJ-KVaRN trunk keeps 0 there,
+    // since the 4-bit SJ-KVaRN draft cache is smaller than a plain 262144 ring and does not take a window. So the presets'
+    // 4096 (24dense several slots), 2048 (10/12/16dense) and 20480 (8dense) windows are no longer the default; they are the
+    // last step of the fit's step-down (65536, 16384, old window), taken when the larger draft KV cannot keep the context
+    // and margin (common_init logs each step); fit off or skipped keeps the old window. An explicit --spec-draft-window
+    // (flag or env) wins. LLAMA_DRAFT_WINDOW_CAP=N sets the cap; =off / 0 / false / no (or the old LLAMA_PRESET_MU_WIN0=off)
+    // = the pre-cap windows. A slot ctx of 0 (auto, chosen by the fit later) keeps the old window. Evidence: 24dense
+    // 2 users x 100K +12.93% (window 4096 -> full, Taichi, 6/6 seeds, MERGESWEEP7) and HOME +10.28%.
+    {
+        auto win_given = [&](const std::string & key) {
+            auto found = arg_to_options.find(key);
+            return found != arg_to_options.end() &&
+                (explicit_options.count(found->second.first) || found->second.first->has_value_from_env());
+        };
+        auto lower = [](const char * e) {
+            std::string v = e ? e : "";
             std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) { return (char) std::tolower(c); });
-            const bool off     = v == "off" || v == "0" || v == "false" || v == "no";
-            const bool on      = v.empty() || v == "on" || v == "true" || v == "yes";
-            const int  n_slots = off ? 0 : (on ? 2 : std::max(0, std::atoi(v.c_str())));
-            if (n_slots > 0 && params.n_parallel >= n_slots) {
-                const int prev = params.speculative.draft.attn_window;
-                const std::string preset_win = " --spec-draft-window " + std::to_string(prev);
-                const size_t pos = params.card_preset_flags.find(preset_win);
-                if (pos != std::string::npos) {
-                    params.card_preset_flags.replace(pos, preset_win.size(), " --spec-draft-window 0");
+            return v;
+        };
+        auto is_off = [](const std::string & v) { return v == "off" || v == "0" || v == "false" || v == "no"; };
+        const std::string cap_env = lower(std::getenv("LLAMA_DRAFT_WINDOW_CAP"));
+        const bool off = is_off(cap_env) || is_off(lower(std::getenv("LLAMA_PRESET_MU_WIN0")));
+        const int  cap = cap_env.empty() || cap_env == "on" || cap_env == "true" || cap_env == "yes" ? 262144 :
+                         std::max(0, std::atoi(cap_env.c_str()));
+        const int  n_slot = params.n_ctx <= 0 ? 0 : (params.kv_unified || params.n_parallel <= 1 ? params.n_ctx :
+                         params.n_ctx / std::max(1, params.n_parallel));
+        const int  prev = params.speculative.draft.attn_window;
+        const bool mtp_head = !params.speculative.has_dft() && std::any_of(params.speculative.types.begin(),
+                params.speculative.types.end(), [](common_speculative_type t) {
+                    return t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP || t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE;
+                });
+        const bool sj_draft_ok = params.n_parallel == 1 && params.sj_kvarn_bits_k > 0 && params.sj_kvarn_bits_v > 0;
+        if (!win_given("--spec-draft-window") && !off && cap > 0 && n_slot > 0 && mtp_head) {
+            const int target = n_slot <= cap || sj_draft_ok ? 0 : cap;   // 0 = full attention (= the slot ctx)
+            const int eff    = target == 0 ? n_slot : target;     // positions the target window keeps
+            const int eff_prev = prev == 0 ? n_slot : std::min(prev, n_slot);
+            if (target != prev && eff != eff_prev) {
+                params.draft_window_ladder.clear();
+                if (eff > eff_prev) {
+                    // larger draft KV than before: the fit may step down to these, smallest last (the old window)
+                    for (int w : {65536, 16384}) {
+                        if (w < eff && w > eff_prev) {
+                            params.draft_window_ladder.push_back(w);
+                        }
+                    }
+                    params.draft_window_ladder.push_back(prev);   // eff > eff_prev implies prev > 0
                 }
-                LOG_INF("card preset 24dense, %d slots: draft window %d -> 0 (%s; LLAMA_PRESET_MU_WIN0=off keeps %d)\n",
-                        params.n_parallel, prev, win0 ? "LLAMA_PRESET_MU_WIN0" : "default", prev);
-                params.speculative.draft.attn_window = 0;
-                params.mu_win0_fallback_window = prev > 0 ? prev : -1;
-            } else if (params.n_parallel > 1) {
-                LOG_INF("card preset 24dense, %d slots: draft window %d kept (LLAMA_PRESET_MU_WIN0=%s)\n",
-                        params.n_parallel, params.speculative.draft.attn_window, win0 ? win0 : "");
+                const std::string old_flag = " --spec-draft-window " + std::to_string(prev);
+                const size_t pos = params.card_preset_flags.find(old_flag);
+                if (pos != std::string::npos) {
+                    params.card_preset_flags.replace(pos, old_flag.size(), " --spec-draft-window " + std::to_string(target));
+                }
+                LOG_INF("draft window %d -> %d (cap min(slot ctx %d, %d)%s; LLAMA_DRAFT_WINDOW_CAP=off keeps %d)\n",
+                        prev, target, n_slot, cap, target == 0 ? " = full attention" : "", prev);
+                params.speculative.draft.attn_window = target;
             }
+        } else if (off && !win_given("--spec-draft-window") && mtp_head) {
+            LOG_INF("draft window %d kept (draft window cap off)\n", prev);
         }
     }
 
@@ -5934,7 +5967,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--spec-draft-window"}, "N",
         "[EXPERIMENTAL] MTP drafter attention window: the drafter attends only to its last N positions plus "
-        "--spec-draft-window-sink sink positions; its KV cache becomes a ring of that size (default: 0 = full attention)",
+        "--spec-draft-window-sink sink positions; its KV cache becomes a ring of that size (default: min(slot ctx, 262144) when "
+        "the MTP head drafts, 0 = full attention; one slot on a SJ-KVaRN trunk and -c 0 keep their window; the fit steps down "
+        "when it does not fit; LLAMA_DRAFT_WINDOW_CAP=off keeps the old preset windows)",
         [](common_params & params, int value) {
             params.speculative.draft.attn_window = std::max(0, value);
         }

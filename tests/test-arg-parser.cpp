@@ -526,56 +526,86 @@ static void test(void) {
             common_params multi;
             assert(parse_card({"-np", std::to_string(slots), "--preset", "24dense"}, multi));
             assert(multi.n_parallel == slots && multi.kv_unified && multi.speculative.draft.n_min == 4);
-            // MULTI08-WIN0 default on (unless LLAMA_PRESET_MU_WIN0 is set in the test's environment): window 0, fit fallback 4096
-            const bool win0_env = !common_get_env("LLAMA_PRESET_MU_WIN0").empty();
-            assert(win0_env || (multi.speculative.draft.attn_window == 0 && multi.mu_win0_fallback_window == 4096));
+            // DRAFTCAP default (unless a cap env is set in the test's environment): window = min(slot ctx 262144, 262144)
+            // = full (0); the fit may step down to 65536, 16384, then the preset's 4096
+            const bool cap_env = !common_get_env("LLAMA_DRAFT_WINDOW_CAP").empty() || !common_get_env("LLAMA_PRESET_MU_WIN0").empty();
+            assert(cap_env || (multi.speculative.draft.attn_window == 0 &&
+                               multi.draft_window_ladder == std::vector<int32_t>({65536, 16384, 4096})));
             assert(multi.gdn_replay);
             assert(multi.speculative.draft.n_max == 5 && multi.speculative.draft.n_min_adaptive == 4);
             assert(multi.n_ubatch == 1024);
             assert(!(multi.speculative.user_set & COMMON_PARAMS_SPECULATIVE_USER_DRAFT_VOCAB_MAP));
         }
         {
-            // MULTI08-WIN0: default on (unset or empty = every slot count >= 2); =N sets the slot threshold; =off/0/false/no
-            // keeps the preset window 4096. Window 0 records the fallback window for the fit check in common_init.
+            // DRAFTCAP (Jake 12-04): default --spec-draft-window = min(slot ctx, 262144) for every preset and slot count;
+            // a window equal to the slot ctx is kept as 0 (full). LLAMA_DRAFT_WINDOW_CAP=N sets the cap, =off/0/false/no
+            // (or LLAMA_PRESET_MU_WIN0=off) keeps the pre-cap windows. The ladder = the fit's step-down, old window last.
+            const std::string cap_saved  = common_get_env("LLAMA_DRAFT_WINDOW_CAP");
             const std::string win0_saved = common_get_env("LLAMA_PRESET_MU_WIN0");
             auto window = [&](std::vector<std::string> args) {
                 common_params p;
                 assert(parse_card(args, p));
                 return p;
             };
+            using L = std::vector<int32_t>;
+            common_set_env("LLAMA_DRAFT_WINDOW_CAP", "");
             common_set_env("LLAMA_PRESET_MU_WIN0", "");
             for (int slots : {2, 3, 4}) {
                 const common_params p = window({"-np", std::to_string(slots), "--preset", "24dense"});
-                assert(p.speculative.draft.attn_window == 0 && p.mu_win0_fallback_window == 4096);
+                assert(p.speculative.draft.attn_window == 0 && p.draft_window_ladder == L({65536, 16384, 4096}));
+                assert(p.gdn_replay && p.kv_unified && p.n_ubatch == 1024);
+            }
+            // one-slot 24dense already drafts with full attention: nothing changes, no ladder
+            assert(window({"--preset", "24dense"}).speculative.draft.attn_window == 0);
+            assert(window({"--preset", "24dense"}).draft_window_ladder.empty());
+            // small-card presets: their 2048 / 20480 windows become full (slot ctx < 262144), step-down floor = old window
+            {
+                const common_params p10 = window({"--preset", "10dense"});
+                assert(p10.speculative.draft.attn_window == 0 && p10.draft_window_ladder == L({65536, 16384, 2048}));
+                const common_params p8 = window({"--preset", "8dense"});
+                assert(p8.speculative.draft.attn_window == 0 && p8.draft_window_ladder == L({65536, 20480}));
+            }
+            // a slot ctx above the cap gives a 262144 window (still larger than the old 4096: ladder kept); one slot on a
+            // SJ-KVaRN trunk keeps full attention (the SJ-KVaRN draft cache takes no window)
+            {
+                const common_params big = window({"-np", "2", "--preset", "24dense", "-c", "400000"});
+                assert(big.speculative.draft.attn_window == 262144 && big.draft_window_ladder == L({65536, 16384, 4096}));
+                const common_params big1 = window({"--preset", "24dense", "-c", "400000"});
+                assert(big1.speculative.draft.attn_window == 0 && big1.draft_window_ladder.empty());
+                common_set_env("LLAMA_DRAFT_WINDOW_CAP", "100000");
+                const common_params c100 = window({"-np", "2", "--preset", "24dense"});
+                assert(c100.speculative.draft.attn_window == 100000 && c100.draft_window_ladder == L({65536, 16384, 4096}));
+                common_set_env("LLAMA_DRAFT_WINDOW_CAP", "");
             }
             for (const char * on : {"on", "true", "yes", "ON"}) {
-                common_set_env("LLAMA_PRESET_MU_WIN0", on);
-                const common_params p = window({"-np", "2", "--preset", "24dense"});
-                assert(p.speculative.draft.attn_window == 0 && p.mu_win0_fallback_window == 4096);
+                common_set_env("LLAMA_DRAFT_WINDOW_CAP", on);
+                assert(window({"-np", "2", "--preset", "24dense"}).speculative.draft.attn_window == 0);
             }
             for (const char * off : {"off", "0", "false", "no", "OFF"}) {
-                common_set_env("LLAMA_PRESET_MU_WIN0", off);
+                common_set_env("LLAMA_DRAFT_WINDOW_CAP", off);
                 const common_params p = window({"-np", "4", "--preset", "24dense"});
-                assert(p.speculative.draft.attn_window == 4096 && p.mu_win0_fallback_window == -1);
+                assert(p.speculative.draft.attn_window == 4096 && p.draft_window_ladder.empty());
+                assert(window({"--preset", "10dense"}).speculative.draft.attn_window == 2048);
             }
-            common_set_env("LLAMA_PRESET_MU_WIN0", "4");
-            for (int slots : {2, 3}) {
-                assert(window({"-np", std::to_string(slots), "--preset", "24dense"}).speculative.draft.attn_window == 4096);
+            common_set_env("LLAMA_DRAFT_WINDOW_CAP", "");
+            common_set_env("LLAMA_PRESET_MU_WIN0", "off");   // the old kill switch still works
+            assert(window({"-np", "4", "--preset", "24dense"}).speculative.draft.attn_window == 4096);
+            common_set_env("LLAMA_PRESET_MU_WIN0", "");
+            // the cap touches only the MTP head: a draft file (even with an MTP spec type) or no drafter keeps its window, no ladder
+            {
+                const common_params dft = window({"-m", "model_file.gguf", "-md", "draft_file.gguf", "-c", "400000", "-np", "2", "--kv-unified",
+                                                  "--spec-type", "draft-mtp"});
+                assert(dft.speculative.draft.attn_window == 0 && dft.draft_window_ladder.empty());
+                const common_params none = window({"-m", "model_file.gguf", "-c", "400000", "-np", "2", "--kv-unified"});
+                assert(none.speculative.draft.attn_window == 0 && none.draft_window_ladder.empty());
+                const common_params mtp = window({"-m", "model_file.gguf", "-c", "400000", "-np", "2", "--kv-unified",
+                                                  "--spec-type", "draft-mtp"});
+                assert(mtp.speculative.draft.attn_window == 262144 && mtp.draft_window_ladder.empty());
             }
-            const common_params four = window({"-np", "4", "--preset", "24dense"});
-            assert(four.speculative.draft.attn_window == 0 && four.gdn_replay && four.kv_unified && four.n_ubatch == 1024);
-            assert(four.speculative.draft.n_max == 5 && four.speculative.draft.n_min_adaptive == 4);
-            assert(four.mu_win0_fallback_window == 4096);
-            // an explicit window wins (no fallback), one slot and the other presets are untouched
+            // an explicit window wins (no ladder)
             const common_params expl = window({"-np", "4", "--preset", "24dense", "--spec-draft-window", "4096"});
-            assert(expl.speculative.draft.attn_window == 4096 && expl.mu_win0_fallback_window == -1);
-            assert(window({"--preset", "24dense"}).speculative.draft.attn_window == 0);
-            assert(window({"--preset", "24dense"}).mu_win0_fallback_window == -1);
-            assert(window({"--preset", "10dense"}).speculative.draft.attn_window == 2048);
-            common_set_env("LLAMA_PRESET_MU_WIN0", "1");
-            for (int slots : {2, 3, 4}) {
-                assert(window({"-np", std::to_string(slots), "--preset", "24dense"}).speculative.draft.attn_window == 0);
-            }
+            assert(expl.speculative.draft.attn_window == 4096 && expl.draft_window_ladder.empty());
+            common_set_env("LLAMA_DRAFT_WINDOW_CAP", cap_saved);
             common_set_env("LLAMA_PRESET_MU_WIN0", win0_saved);
         }
         {
