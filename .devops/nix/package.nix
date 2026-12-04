@@ -21,7 +21,7 @@
   shaderc,
   spirv-headers,
   nodejs,
-  importNpmLock,
+  buildNpmPackage,
   useBlas ?
     builtins.all (x: !x) [
       useCuda
@@ -134,21 +134,16 @@ effectiveStdenv.mkDerivation (finalAttrs: {
   };
 
   # Builds the webui locally, taking care not to require updating any sha256 hash.
-  webui = stdenvNoCC.mkDerivation {
+  webui = buildNpmPackage {
     pname = "webui";
     version = llamaVersion;
     src = lib.cleanSource ../../tools/ui;
 
     nativeBuildInputs = [
       nodejs
-      importNpmLock.linkNodeModulesHook
     ];
 
-    # no sha256 required when using buildNodeModules
-    npmDeps = importNpmLock.buildNodeModules {
-      npmRoot = ../../tools/ui;
-      inherit nodejs;
-    };
+    npmDepsHash = "sha256-0OJIueUN5oD/V2NtVcXTiRW59u2tJIG3OxW8aJ8JDBY=";
 
     installPhase = ''
       LLAMA_UI_OUT_DIR=$out npm run build --offline
