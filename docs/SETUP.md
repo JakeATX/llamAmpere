@@ -72,7 +72,7 @@ requests at once need more slots:
 llama-server --preset 24dense -m /path/to/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI4.gguf -np 4
 # one long-context user plus two others (a reserved 262,144 slot and two slots sharing the rest)
 llama-server --preset 24dense -m /path/to/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI4.gguf -np 3 -c 352256 --slot-ctx 262144,0,0
-# Inkling 2 Mini, 24 GB card: up to 4 users, 106,496 tokens each, separate KV per user (drafter off at this size)
+# Inkling 2 Mini, 24 GB card: up to 4 users, 106,496 tokens each, separate KV per user (5.4 bpw file: drafter off at this size)
 llama-server --preset 24ink-mu4 -m /path/to/Inkling-2-Mini-ATX-NVFP4Q8-5.4bpw.gguf
 # Inkling 2 Mini, 4 users with shorter context: the drafter fits and stays on (v0.8.0.4+)
 llama-server --preset 24ink -m /path/to/Inkling-2-Mini-ATX-NVFP4Q8-5.4bpw.gguf -np 4 -c 98304
@@ -83,10 +83,15 @@ llama-server --preset 24ink -m /path/to/Inkling-2-Mini-ATX-NVFP4Q8-5.4bpw.gguf -
 - From v0.8.0.4, `--preset 24ink -np 2` to `-np 4` uses the 24ink-mu4 settings; earlier releases refuse to start and
   name `--preset 24ink-mu4`.
 - From v0.8.0.4, 24ink-mu4 keeps the DSpark drafter whenever a memory estimate says it fits at your `-c` and slot
-  count, and drops it otherwise; the start-up log prints the estimate and the largest `-c` that keeps it (with the
-  5.4 bpw file: 244,154 at 4 slots, 317,650 at 2 slots; the default 4 x 106,496 is above that). `LLAMA_MU4_DRAFTER=0`
-  turns it off. Measured on an RTX 3090 at 300 W (warm, 5,120-token replies, 2 runs each, total tokens/s, drafter
-  kept vs off): 4 users x 3K 199-208 vs 181-182; 4 users x 16K 177-216 vs 176-177; 2 users x 100K 136-144 vs 115-116.
+  count, and drops it otherwise; the start-up log prints the estimate and the largest `-c` that keeps it. With the
+  5.4 bpw file that is 244,154 at 4 slots and 317,650 at 2 slots, so the default 4 x 106,496 runs without it; the
+  4.4 bpw file keeps it at the default 4 x 106,496 (estimate 22,733 MiB, measured peak 22,617 MiB).
+  `LLAMA_MU4_DRAFTER=0` switches the automatic choice off (no drafter unless you pass `-md` yourself, as before
+  v0.8.0.4). Measured on an RTX 3090 at 300 W (warm, 5,120-token replies, 2 runs each, total tokens/s, drafter kept
+  vs off): 4.4 bpw file, default preset, 4 users at 100K-token prompts: 178-191 vs 154-156 (in the 178 run one user
+  stopped early); 5.4 bpw file, `-c 36864`, 4 users at 3K-token prompts: 191-205 vs 187-189. Earlier screens of the
+  same change (5.4 bpw): 2 users at 100K, `-c 212992`: 136-144 vs 115-116; 4 users at 16K-token prompts, `-c 98304`:
+  177 and 216 vs 176-177 (one of the two runs gained nothing).
 - Inkling with several users is still being sped up: each user runs well below one-user speed, and with 2 users
   at 100K the total is still a little below one user alone.
 - The 8, 10, 12 and 16 GB presets serve one request at a time (`-np` above 1 is refused); multi-user on small cards is
