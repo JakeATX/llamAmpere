@@ -15,6 +15,7 @@
 #include "ggml.h"
 #include "ggml-backend.h"
 
+#include <algorithm>
 #include <clocale>
 #include <cstdio>
 #include <cstdlib>
@@ -74,7 +75,12 @@ static std::vector<char> read_file(const std::string & path) {
         return buf;
     }
     fseek(f, 0, SEEK_END);
-    buf.resize((size_t) ftell(f));
+    const long n = ftell(f);
+    if (n <= 0) {
+        fclose(f);
+        return buf;
+    }
+    buf.resize((size_t) n);
     fseek(f, 0, SEEK_SET);
     if (!buf.empty() && fread(buf.data(), 1, buf.size(), f) != buf.size()) {
         buf.clear();
@@ -108,6 +114,8 @@ int main(int argc, char ** argv) {
     }
     // the qwen4exp graph reads this once, before the first graph is built
     setenv("LLAMA_LOOP_ANCHOR_LAYER", std::to_string(layer).c_str(), 1);
+    // B1 layer-range prefill can make the anchor a stored leaf the eval callback never sees: keep the whole-graph path
+    setenv("LLAMA_B1", "0", 1);
     if (getenv("LLAMA_LOOP_ADAPTER")) {
         fprintf(stderr, "%s: unset LLAMA_LOOP_ADAPTER: anchors come from the stock (loop off) graph\n", argv[0]);
         return 1;
@@ -184,6 +192,10 @@ int main(int argc, char ** argv) {
         }
     }
     fclose(cbd.out);
+    if (cbd.width % llama_model_n_embd(model) != 0) {
+        LOG_ERR("anchor width %lld is not a multiple of n_embd %d\n", (long long) cbd.width, llama_model_n_embd(model));
+        return 1;
+    }
     LOG_INF("LOOP_ANCHORS rows=%lld width=%lld layer=%d out=%s\n", (long long) cbd.rows, (long long) cbd.width, layer, f_out.c_str());
     llama_backend_free();
     return 0;

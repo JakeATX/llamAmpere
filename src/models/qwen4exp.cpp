@@ -250,7 +250,7 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
             n_attn      += attn ? 1 : 0;
             n_core_attn += attn && il >= (int) loop_start && il < (int) loop_end ? 1 : 0;
         }
-        LLAMA_LOG_WARN("%s: [LOOPQ4] each extra pass adds %u attention KV layers (+%u%% of %u) and %u recurrent states\n",
+        LLAMA_LOG_WARN("%s: [LOOPQ4] each extra pass adds %u attention layers with KV (+%u%% of %u trunk attention layers) and %u recurrent states\n",
                 __func__, n_core_attn, 100*n_core_attn/std::max(1u, n_attn), n_attn, n_core - n_core_attn);
         if (loop_T > 1) {
             // move the MTP block's per-layer values to its new slot n_layer(), then fill the pass slots from the core
@@ -1216,7 +1216,8 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
         }
 
         // fork (LOOPQ4): LLAMA_LOOP_ANCHOR_LAYER=N names the full 4-stream input of layer N "loop_anchor-N" and keeps it
-        // as an output, so llama-loop-anchors can write the shipped runtime's prelude output (the loop trainer's anchor)
+        // as an output, so llama-loop-anchors can write the shipped runtime's prelude output (the loop trainer's anchor).
+        // The rename hides the previous layer's l_last name (cvec / imatrix): set it for the anchors tool only.
         static const int loop_anchor_layer = [] {
             const char * v = getenv("LLAMA_LOOP_ANCHOR_LAYER");
             return v && *v ? atoi(v) : -1;
