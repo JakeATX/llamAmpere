@@ -558,12 +558,14 @@ static void test(void) {
             // one-slot 24dense already drafts with full attention: nothing changes, no ladder
             assert(window({"--preset", "24dense"}).speculative.draft.attn_window == 0);
             assert(window({"--preset", "24dense"}).draft_window_ladder.empty());
-            // small-card presets: their 2048 / 20480 windows become full (slot ctx < 262144), step-down floor = old window
+            // small-card presets keep their 2048 / 20480 windows for MS7 (the fit does not count the larger draft KV yet)
             {
                 const common_params p10 = window({"--preset", "10dense"});
-                assert(p10.speculative.draft.attn_window == 0 && p10.draft_window_ladder == L({65536, 16384, 2048}));
+                assert(p10.speculative.draft.attn_window == 2048 && p10.draft_window_ladder.empty());
                 const common_params p8 = window({"--preset", "8dense"});
-                assert(p8.speculative.draft.attn_window == 0 && p8.draft_window_ladder == L({65536, 20480}));
+                assert(p8.speculative.draft.attn_window == 20480 && p8.draft_window_ladder.empty());
+                const common_params p12 = window({"--preset", "12dense"});
+                assert(p12.speculative.draft.attn_window == 2048 && p12.draft_window_ladder.empty());
             }
             // a slot ctx above the cap gives a 262144 window (still larger than the old 4096: ladder kept); one slot on a
             // SJ-KVaRN trunk keeps full attention (the SJ-KVaRN draft cache takes no window)
