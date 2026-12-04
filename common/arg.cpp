@@ -3546,6 +3546,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             }
             params.kv_gpu_tokens = (uint32_t) value;
             params.kv_gpu_tokens_set = true;
+            params.kv_gpu_tokens_explicit = true;
         }
     ).set_env("LLAMA_ARG_KV_GPU_TOKENS"));
     add_opt(common_arg(

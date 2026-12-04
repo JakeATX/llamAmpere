@@ -158,6 +158,11 @@ static const char * common_speculative_kv_type_name(ggml_type type) {
     return type < GGML_TYPE_COUNT ? ggml_type_name(type) : "n/a";
 }
 
+static bool common_speculative_q4p_round_enabled() {
+    const char * env = std::getenv("GGML_CUDA_Q4P_ROUND");
+    return env != nullptr && std::atoi(env) != 0;
+}
+
 static bool common_speculative_mtp_chain_enabled(const common_params_speculative_draft & params) {
     const char * env = getenv("LLAMA_SPEC_CHAIN");
     return params.chain || (env != nullptr && std::strcmp(env, "0") != 0);
@@ -3517,8 +3522,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
 
         const char * qwen_chain = std::getenv("LLAMA_MTP_QWEN4EXP_CHAIN");
+        const bool q4p_round = common_speculative_q4p_round_enabled();
+        const bool qwen_chain_on = (qwen_chain && std::strcmp(qwen_chain, "1") == 0) ||
+                (q4p_round && !(qwen_chain && std::strcmp(qwen_chain, "0") == 0));
         char arch_name[32] = {};
-        chain_qwen4exp = qwen_chain && std::strcmp(qwen_chain, "1") == 0 &&
+        chain_qwen4exp = qwen_chain_on &&
                 llama_model_meta_val_str(llama_get_model(ctx_dft), "general.architecture", arch_name, sizeof(arch_name)) >= 0 &&
                 std::strcmp(arch_name, "qwen4exp") == 0;
         const bool chain_enabled = common_speculative_mtp_chain_enabled(this->params) || chain_qwen4exp;
@@ -3612,7 +3620,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
 
             const char * env_s = getenv("LLAMA_SPEC_CHAIN_SAMPLED");
-            if (env_s != nullptr && std::strcmp(env_s, "0") != 0) {
+            const bool sampled_on = (env_s != nullptr && std::strcmp(env_s, "0") != 0) ||
+                    (q4p_round && chain_qwen4exp && !(env_s != nullptr && std::strcmp(env_s, "0") == 0));
+            if (sampled_on) {
                 if (pq_enabled) {
                     chain_sampled = true;
                     chain_rng.resize(n_seq);
@@ -3625,6 +3635,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 } else {
                     SPC_WRN("%s", "LLAMA_SPEC_CHAIN_SAMPLED needs exact p/q drafting (LLAMA_SPEC_PQ=0 is set); the chain stays argmax\n");
                 }
+            }
+            if (q4p_round && chain_qwen4exp) {
+                SPC_INF("[Q4P_ROUND] engaged: qwen4exp single-graph MTP chain (sampled=%d, h_dev=%d, n_max=%d)\n",
+                        chain_sampled ? 1 : 0, use_dev_h_nextn ? 1 : 0, this->params.n_max);
             }
         }
 
@@ -4823,16 +4837,23 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
 
         if (chain_graph && chain_qwen4exp && any_drafting) {
-            bool supported = chain_sampled;
+            const bool q4p_round = common_speculative_q4p_round_enabled();
+            const char * full_head_env = std::getenv("LLAMA_MTP_CHAIN_FULL_HEAD");
+            const bool full_head_mode = full_head_env && std::strcmp(full_head_env, "1") == 0;
+            bool supported = chain_sampled || q4p_round;
             for (llama_seq_id seq_id = 0; supported && seq_id < (llama_seq_id) n_seq; ++seq_id) {
                 const auto & dp = dparams[seq_id];
                 if (!dp.drafting) {
                     continue;
                 }
+                if (q4p_round && !full_head_mode && dp.sampling && dp.sampling->temp <= 0.0f && dp.sampling->mirostat == 0) {
+                    // Greedy requests use the in-graph argmax chain (chain_k = 0) instead of falling back to sequential MTP.
+                    continue;
+                }
                 int32_t k;
                 float temp, top_p, min_p;
                 // Preserve the ordinary backend top10 support and order before the CPU filters, including ties.
-                supported = params.backend_sampling && dp.sampling && dp.result_q && pq_params_ok(*dp.sampling) &&
+                supported = chain_sampled && params.backend_sampling && dp.sampling && dp.result_q && pq_params_ok(*dp.sampling) &&
                     chain_sampled_params(*dp.sampling, k, temp, top_p, min_p, 10, true) && k == 10;
                 if (supported) {
                     auto * cpu_chain = common_sampler_get(pq_sampler(seq_id, *dp.sampling));
@@ -7149,7 +7170,9 @@ common_params common_base_params_to_speculative(const common_params & params) {
 
     // chained MTP drafting outputs logits for every chain step in one decode
     const char * qwen_chain = std::getenv("LLAMA_MTP_QWEN4EXP_CHAIN");
-    if (common_speculative_mtp_chain_enabled(params_spec) || (qwen_chain && std::strcmp(qwen_chain, "1") == 0)) {
+    const bool qwen_chain_on = (qwen_chain && std::strcmp(qwen_chain, "1") == 0) ||
+            (common_speculative_q4p_round_enabled() && !(qwen_chain && std::strcmp(qwen_chain, "0") == 0));
+    if (common_speculative_mtp_chain_enabled(params_spec) || qwen_chain_on) {
         const int32_t per_seq = std::max(1, params_spec.n_max);
         result.n_outputs_max = std::max(result.n_outputs_max, params.n_parallel * per_seq);
     }

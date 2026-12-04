@@ -3890,34 +3890,80 @@ uint32_t llama_kv_cache::get_stream(llama_seq_id seq_id) const {
 // full-attention decode (swa_type == NONE, n_tps <= 32, used >= 4096) to reduce 256-token graph rebuild and
 // CUDA graph recapture spikes. =1 selects 2048 (8x fewer recaptures; stays <= 1 MiB upload ring even solo at 100K);
 // explicit N >= 256 selects a multiple-of-256 step up to 16384 (e.g. 4096). Unset or =0 = exact base 256.
-static uint32_t llama_nk_kv_pad_step() {
-    static const uint32_t pad = []() -> uint32_t {
+static bool llama_kv_q4p_mu_enabled() {
+    auto is_on = [](const char * v) {
+        if (!v || !*v) {
+            return false;
+        }
+        return std::strcmp(v, "0") != 0 && std::strcmp(v, "off") != 0 && std::strcmp(v, "OFF") != 0 &&
+               std::strcmp(v, "false") != 0 && std::strcmp(v, "FALSE") != 0 &&
+               std::strcmp(v, "no") != 0 && std::strcmp(v, "NO") != 0;
+    };
+    const char * e = getenv("GGML_CUDA_Q4P_MU");
+    if (e && *e) {
+        return is_on(e);
+    }
+    return is_on(getenv("LLAMA_Q4P_MU"));
+}
+
+static std::pair<bool, uint32_t> llama_nk_kv_pad_env_cfg() {
+    static const std::pair<bool, uint32_t> cfg = []() -> std::pair<bool, uint32_t> {
         const char * e = getenv("LLAMA_NK_KV_PAD");
         if (!e || !*e) {
-            return 0u;
+            return { false, 0u };
         }
         const int v = atoi(e);
         if (v <= 0) {
-            return 0u;
+            return { true, 0u };
         }
         if (v < 256) {
-            return 2048u;
+            return { true, 2048u };
         }
         const uint32_t clamped = (uint32_t) std::min(v, 16384);
-        return (clamped / 256u) * 256u;
+        return { true, (clamped / 256u) * 256u };
     }();
-    return pad;
+    return cfg;
+}
+
+static uint32_t llama_nk_kv_pad_step_for(
+        uint32_t n_stream,
+        bool     sj_enabled,
+        uint32_t sj_resident_cells,
+        bool *   from_q4p_mu = nullptr) {
+    const auto env = llama_nk_kv_pad_env_cfg();
+    if (env.first) {
+        if (from_q4p_mu) {
+            *from_q4p_mu = false;
+        }
+        return env.second;
+    }
+    // [Q4P_MU] Restrict the automatic 2048-cell decode n_kv pad to multi-stream GPU-resident SJ-KVaRN
+    // (n_stream > 1, resident_cells == 0), which runs fattn-sjkvarn-stream (non-stream-K). Single-user
+    // (-np 1), F16 KV, and host-paged QSA CLOCK caches (resident_cells > 0 -> fattn-mma-sjkvarn stream_k)
+    // keep the exact base 256-cell pad so stream-K block boundaries (iter_k = n_kv / nbatch_fa) never shift.
+    if (llama_kv_q4p_mu_enabled() && n_stream > 1u && sj_enabled && sj_resident_cells == 0u) {
+        if (from_q4p_mu) {
+            *from_q4p_mu = true;
+        }
+        return 2048u;
+    }
+    if (from_q4p_mu) {
+        *from_q4p_mu = false;
+    }
+    return 0u;
 }
 
 void llama_kv_cache::set_reserve_cap(uint32_t cells) {
     // a decode graph pads n_kv to the LLAMA_NK_KV_PAD step, so the cap is padded the same way
-    const uint32_t step = std::max<uint32_t>(256u, llama_nk_kv_pad_step());
+    const uint32_t step = std::max<uint32_t>(256u, llama_nk_kv_pad_step_for(n_stream, sj_kvarn.enabled(), sj_kvarn.resident_cells));
     reserve_cap = ((cells + step - 1) / step) * step; // the step need not be a power of 2
 }
 
 uint32_t llama_kv_cache::nk_kv_pad_for(uint32_t used_max_p1, uint32_t n_tps) const {
-    const uint32_t step = llama_nk_kv_pad_step();
-    if (step <= 256u || swa_type != LLAMA_SWA_TYPE_NONE || used_max_p1 < 4096u || n_tps == 0u || n_tps > 32u) {
+    bool from_mu = false;
+    const uint32_t step = llama_nk_kv_pad_step_for(n_stream, sj_kvarn.enabled(), sj_kvarn.resident_cells, &from_mu);
+    const uint32_t min_used = from_mu ? 16384u : 4096u;
+    if (step <= 256u || swa_type != LLAMA_SWA_TYPE_NONE || used_max_p1 < min_used || n_tps == 0u || n_tps > 32u) {
         return 256u;
     }
     static std::atomic<int> once_log{-1};
@@ -3938,7 +3984,7 @@ uint32_t llama_kv_cache::reserve_cells(uint32_t n_new) const {
     }
     // as get_n_kv(); with NEONKERN LLAMA_NK_KV_PAD a decode graph may pad n_kv to the coarser step, so the bound uses
     // that step too (it can never be below what get_n_kv() returns for the same cells)
-    const uint32_t n_pad = std::max<uint32_t>(256u, llama_nk_kv_pad_step());
+    const uint32_t n_pad = std::max<uint32_t>(256u, llama_nk_kv_pad_step_for(n_stream, sj_kvarn.enabled(), sj_kvarn.resident_cells));
     uint64_t result = 0;
     for (uint32_t s = 0; s < n_stream; ++s) {
         // new cells go to the first free cells from the head, so none lands past max(used end, head) + n_new

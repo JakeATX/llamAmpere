@@ -82,6 +82,27 @@
 #include <sys/resource.h>
 #endif
 
+static bool llama_q4p_round_enabled() {
+    const char * e = std::getenv("GGML_CUDA_Q4P_ROUND");
+    return e != nullptr && std::atoi(e) != 0;
+}
+
+static bool llama_q4p_mu_enabled() {
+    auto is_on = [](const char * v) {
+        if (!v || !*v) {
+            return false;
+        }
+        return std::strcmp(v, "0") != 0 && std::strcmp(v, "off") != 0 && std::strcmp(v, "OFF") != 0 &&
+               std::strcmp(v, "false") != 0 && std::strcmp(v, "FALSE") != 0 &&
+               std::strcmp(v, "no") != 0 && std::strcmp(v, "NO") != 0;
+    };
+    const char * e = std::getenv("GGML_CUDA_Q4P_MU");
+    if (e && *e) {
+        return is_on(e);
+    }
+    return is_on(std::getenv("LLAMA_Q4P_MU"));
+}
+
 // [PP12] host expert bytes this context uploaded through the copy callback, and copies the MoE cache served;
 // read by the normal-prefill log so a fallback prompt reports what it moved to the card
 static std::atomic<uint64_t> g_pp_upload_bytes{0};
@@ -2738,7 +2759,12 @@ llama_context::~llama_context() {
         compute_peer = nullptr;
     }
     // wait for any pending asynchronous copies into the output buffers before they are freed
+    sched_sync_pending = true;
     synchronize();
+    if (ev_h_nextn_written_recorded && ev_h_nextn_written) {
+        ggml_backend_event_synchronize(ev_h_nextn_written.get());
+        ev_h_nextn_written_recorded = false;
+    }
     tree_commit_sched.reset();
     if (mtp_hidden.consuming && mtp_hidden.consumed) {
         ggml_backend_event_synchronize(mtp_hidden.consumed.get());
@@ -4560,8 +4586,13 @@ void llama_context::synchronize_impl(bool drain_d1) {
         if (mtp_pipe.seq > 1) {
             ggml_backend_event_synchronize(mtp_pipe.ev[(mtp_pipe.seq - 1) & 1].get());
         }
-    } else {
+    } else if (!((llama_q4p_round_enabled() || llama_q4p_mu_enabled()) && !pipe_inject_pending &&
+            !split_ovl.win_pending && n_queued_tokens == 0 &&
+            (!sched_sync_pending || (!drain_d1 && llama_q4p_round_enabled() && ev_peer_h_nextn_only)))) {
         ggml_backend_sched_synchronize(sched.get());
+        sched_sync_pending = false;
+        ev_peer_compute_recorded = false;
+        ev_peer_h_nextn_only = false;
     }
     split_ovl.win_pending = false;
     if (moe_peer) {
@@ -5302,6 +5333,7 @@ float * llama_context::get_embeddings_seq(llama_seq_id seq_id) {
 }
 
 float * llama_context::get_embeddings_nextn() {
+    mtp_chain_h_materialize();
     output_reorder();
     if (output_file) { output_file->flush(); }
 
@@ -5381,6 +5413,7 @@ bool llama_context::release_embeddings_nextn(int32_t first, int32_t count) {
 }
 
 float * llama_context::get_embeddings_nextn_ith(int32_t i) {
+    mtp_chain_h_materialize();
     output_reorder();
     if (output_file) { output_file->flush(); }
 
@@ -6163,6 +6196,20 @@ bool llama_context::copy_h_nextn_dev(int64_t dst_row, int64_t src_row, int64_t n
         ggml_backend_event_record(ev_h_nextn_written.get(), h_nextn_backend);
         ev_h_nextn_written_recorded = true;
     }
+    const bool was_sched_idle = !sched_sync_pending;
+    sched_sync_pending = true;
+    if (llama_q4p_round_enabled() && compute_peer != nullptr &&
+            std::strncmp(ggml_backend_name(h_nextn_backend), "CUDA", 4) == 0) {
+        if (!ev_peer_compute) {
+            ev_peer_compute.reset(ggml_backend_event_new(ggml_backend_get_device(h_nextn_backend)));
+        }
+        if (ev_peer_compute) {
+            ggml_backend_event_record(ev_peer_compute.get(), h_nextn_backend);
+            ev_peer_backend = h_nextn_backend;
+            ev_peer_compute_recorded = true;
+            ev_peer_h_nextn_only = was_sched_idle;
+        }
+    }
     return true;
 }
 
@@ -6235,6 +6282,42 @@ bool llama_context::mtp_prefill_init() {
         model.n_devices() <= 1 && model.split_mode() != LLAMA_SPLIT_MODE_TENSOR &&
         cparams.n_batch <= (uint32_t) INT32_MAX - cparams.n_seq_max;
     return mtp_hidden.enabled;
+}
+
+ggml_backend_t llama_context::single_cuda_backend() const {
+    ggml_backend_t cuda_be = nullptr;
+    int n_gpu = 0;
+    for (const auto & b : backends) {
+        if (b.get() == backend_tsplit_sampler) {
+            continue;
+        }
+        ggml_backend_dev_t dev = ggml_backend_get_device(b.get());
+        if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+            ++n_gpu;
+            cuda_be = b.get();
+        }
+    }
+    if (n_gpu == 1 && cuda_be && std::strncmp(ggml_backend_name(cuda_be), "CUDA", 4) == 0) {
+        return cuda_be;
+    }
+    return nullptr;
+}
+
+void llama_context::mtp_chain_h_materialize() {
+    if (!mtp_chain_h.pending) {
+        return;
+    }
+    if (sched_sync_pending) {
+        synchronize();
+    }
+    mtp_chain_h.pending = false;
+    if (!mtp_chain_h.rows || !embd_nextn.data || mtp_chain_h.n_rows <= 0) {
+        return;
+    }
+    const size_t n_embd = model.hparams.n_embd_nextn();
+    GGML_ASSERT((size_t) (mtp_chain_h.offset + mtp_chain_h.n_rows) * n_embd <= embd_nextn.size);
+    ggml_backend_tensor_get(mtp_chain_h.rows, embd_nextn.data + (size_t) mtp_chain_h.offset * n_embd,
+            0, (size_t) mtp_chain_h.n_rows * n_embd * sizeof(float));
 }
 
 bool llama_context::compute_is_shared() const {
@@ -7733,9 +7816,12 @@ build_graph:
     // and its own graph result; every other ubatch uses slot 0. Without it a round whose draft depth differs from
     // the previous round's rebuilds, splits and allocates the verify graph (~7-8 ms on a 3090, MTPPUNCT). Graphs
     // and their allocation are the same as without slots, so outputs are unchanged.
-    static const bool vgraph_env = [] {
+    const bool vgraph_env = [] {
         const char * v = getenv("LLAMA_SPEC_VGRAPH");
-        return v != nullptr && atoi(v) != 0;
+        if (v != nullptr) {
+            return atoi(v) != 0;
+        }
+        return llama_q4p_round_enabled() || llama_q4p_mu_enabled();
     }();
     // DGRAPH (opt-in: LLAMA_DSPARK_DGRAPH=1): the DSpark drafter keeps one allocated graph per feature-inject row count
     // (1..8 rows -> plan slots 8..15) and per draft walk depth (2..7 -> plan slots 2..7), next to its two slots (0 =
@@ -7822,9 +7908,11 @@ build_graph:
     const auto gparams = graph_params(res, ubatch, mctx, gtype);
 
     // a peer context that grew the shared compute buffer (ggml_gallocr donor) invalidates this context's allocated graph
+    bool graph_reused = false;
     if (!graph_reuse_disable && !b1_cur.active && gf_res_prev_active == res &&
             gf_res_prev_epoch == ggml_backend_sched_get_alloc_epoch(sched.get()) &&
             res->mtp_device_input == (mtp_hidden_source != nullptr || mtp_feedback.active) && res->can_reuse(gparams)) {
+        graph_reused = true;
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
         // with pipeline parallelism, the previous graph_compute_async may still be running
@@ -8013,8 +8101,26 @@ build_graph:
 
     bookkeep_stage.next(bookkeep_perf ? &bookkeep_perf->peer_sync_host_us : nullptr);
     if (compute_is_shared() && compute_peer->sched) {
-        // the peer's last graph may still be running on its own stream over the shared buffers
-        ggml_backend_sched_synchronize(compute_peer->sched.get());
+        bool peer_ordered = false;
+        if (llama_q4p_round_enabled() && graph_reused) {
+            if (!compute_peer->sched_sync_pending && !compute_peer->ev_peer_compute_recorded) {
+                peer_ordered = true;
+            } else if (compute_peer->ev_peer_compute_recorded && compute_peer->ev_peer_h_nextn_only &&
+                    compute_peer->ev_peer_compute && compute_peer->ev_peer_backend) {
+                ggml_backend_t my_cuda = single_cuda_backend();
+                if (my_cuda && ggml_backend_get_device(my_cuda) == ggml_backend_get_device(compute_peer->ev_peer_backend)) {
+                    ggml_backend_event_wait(my_cuda, compute_peer->ev_peer_compute.get());
+                    peer_ordered = true;
+                }
+            }
+        }
+        if (!peer_ordered) {
+            // the peer's last graph may still be running on its own stream over the shared buffers
+            ggml_backend_sched_synchronize(compute_peer->sched.get());
+            compute_peer->sched_sync_pending = false;
+            compute_peer->ev_peer_compute_recorded = false;
+            compute_peer->ev_peer_h_nextn_only = false;
+        }
     }
 
     // Window kind for the expert cache's decode-only host policies (GGML_MOE_SWAP_ASYNC_AUTO): every token an output,
@@ -10825,6 +10931,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     output_swaps.clear();
     embd_batch_idxs.clear();
+    mtp_chain_h.pending = false;
     if (mtp_hidden.enabled) {
         mtp_hidden.captured.assign(n_tokens_all, false);
     }
@@ -11165,7 +11272,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         if (state_src && state_src != this) {
             state_backend = backend_from_dev(state_src->h_nextn_dev_dev);
             if (state_src->ev_h_nextn_written_recorded) {
-                if (state_backend && !compute_is_shared() &&
+                if (state_backend && (!compute_is_shared() || llama_q4p_round_enabled()) &&
                         std::strncmp(ggml_backend_name(state_backend), "CUDA", 4) == 0) {
                     ggml_backend_event_wait(state_backend, state_src->ev_h_nextn_written.get());
                 } else {
@@ -11549,11 +11656,45 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 float *        embd_nextn_out = embd_nextn.data + offset * n_embd;
 
                 GGML_ASSERT((offset + n_rows)*n_embd <= (int64_t) embd_nextn.size);
-                if (handoff_last_only && !masked) {
-                    ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn_out + (n_rows - 1)*n_embd,
-                            (size_t) (n_rows - 1)*n_embd*sizeof(float), n_embd*sizeof(float));
-                } else {
-                    ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn_out, 0, n_rows*n_embd*sizeof(float));
+                bool staged_chain_h_dev = false;
+                if (llama_q4p_round_enabled() && cparams.mtp_chain && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
+                        model.arch == LLM_ARCH_QWEN4EXP && masked && !output_file && offset == 0 &&
+                        n_rows <= LLAMA_MTP_QWEN4EXP_CHAIN_MAX && t_h_nextn->type == GGML_TYPE_F32 &&
+                        ggml_is_contiguous(t_h_nextn) &&
+                        std::strncmp(ggml_backend_name(backend_h), "CUDA", 4) == 0) {
+                    if (!mtp_chain_h.rows) {
+                        mtp_chain_h.ctx.reset(ggml_init({ggml_tensor_overhead(), nullptr, true}));
+                        if (mtp_chain_h.ctx) {
+                            mtp_chain_h.rows = ggml_new_tensor_2d(mtp_chain_h.ctx.get(), GGML_TYPE_F32, n_embd, LLAMA_MTP_QWEN4EXP_CHAIN_MAX);
+                            mtp_chain_h.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(
+                                    mtp_chain_h.ctx.get(), ggml_backend_get_default_buffer_type(backend_h)));
+                            if (mtp_chain_h.buf) {
+                                mtp_chain_h.backend = backend_h;
+                            } else {
+                                mtp_chain_h.rows = nullptr;
+                            }
+                        }
+                    }
+                    if (mtp_chain_h.rows && mtp_chain_h.backend == backend_h && t_h_nextn->ne[0] == mtp_chain_h.rows->ne[0]) {
+                        ggml_tensor dst_v = *mtp_chain_h.rows;
+                        dst_v.ne[1]    = n_rows;
+                        dst_v.nb[2]    = dst_v.nb[1] * (size_t) n_rows;
+                        dst_v.nb[3]    = dst_v.nb[2];
+                        dst_v.view_src = nullptr;
+                        ggml_backend_tensor_copy_async(backend_h, backend_h, t_h_nextn, &dst_v);
+                        mtp_chain_h.n_rows  = n_rows;
+                        mtp_chain_h.offset  = offset;
+                        mtp_chain_h.pending = true;
+                        staged_chain_h_dev  = true;
+                    }
+                }
+                if (!staged_chain_h_dev) {
+                    if (handoff_last_only && !masked) {
+                        ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn_out + (n_rows - 1)*n_embd,
+                                (size_t) (n_rows - 1)*n_embd*sizeof(float), n_embd*sizeof(float));
+                    } else {
+                        ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn_out, 0, n_rows*n_embd*sizeof(float));
+                    }
                 }
                 const char * reclaim = getenv("LLAMA_MOE_OUTPUT_RECLAIM");
                 if (output_file && reclaim && strcmp(reclaim, "1") == 0) {
@@ -13902,6 +14043,9 @@ ggml_status llama_context::graph_compute(ggml_cgraph * gf, bool batched, bool cp
                  p.other_compute_host_us, p.cpu_split_calls, p.gpu_split_calls, p.other_split_calls };
     };
     const auto bookkeep_before = bookkeep_perf ? bookkeep_snapshot() : std::array<uint64_t, 10>{};
+    sched_sync_pending = true;
+    ev_peer_compute_recorded = false;
+    ev_peer_h_nextn_only = false;
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
     if (bookkeep_perf) {
         const auto after = bookkeep_snapshot();
@@ -16956,8 +17100,10 @@ void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {
 
 bool llama_model_supports_mtp_chain(const llama_model * model) {
     const char * enabled = std::getenv("LLAMA_MTP_QWEN4EXP_CHAIN");
+    const bool qwen_on = (enabled && std::strcmp(enabled, "1") == 0) ||
+        (llama_q4p_round_enabled() && !(enabled && std::strcmp(enabled, "0") == 0));
     return model != nullptr && (model->arch == LLM_ARCH_QWEN35 ||
-            (model->arch == LLM_ARCH_QWEN4EXP && enabled && std::strcmp(enabled, "1") == 0));
+            (model->arch == LLM_ARCH_QWEN4EXP && qwen_on));
 }
 
 bool llama_model_uses_shared_position_draft(const llama_model * model) {

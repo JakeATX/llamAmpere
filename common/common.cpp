@@ -1531,7 +1531,8 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
                 has_draft || spec_mtp ? &extra : nullptr,
                 params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR,
                 &fit_margins_verified, params.card_preset_ctx_default ? cparams.n_ctx : 0, params.card_preset_fit_target,
-                params.card_preset_fit_target ? &verified_free_min : nullptr, has_draft ? &extra_device_bytes : nullptr);
+                params.card_preset_fit_target ? &verified_free_min : nullptr, has_draft ? &extra_device_bytes : nullptr,
+                params.kv_gpu_tokens_explicit);
         };
         // fork (KVGPU, COORD 12-04): Qwen4 with SJ-KVaRN 4/4 QSA KV. The default --kv-gpu-tokens 32768 seals older QSA cells
         // into pinned host RAM even when the whole body fits on the card; decode attention then reads host pages in the
@@ -1699,16 +1700,19 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
                 COM_WRN("%s", "--n-cpu-moe auto: no fitted placement, keeping all experts in the CPU (as --cpu-moe)\n");
                 ncmoe_all_cpu();
             }
-        } else if (ncmoe_auto) {
-            int n_cpu_layers = 0;
-            for (const auto & tbo : params.tensor_buft_overrides) {
-                if (tbo.pattern == nullptr) {
-                    break;
+        } else {
+            params.kv_gpu_tokens = cparams.kv_gpu_tokens;
+            if (ncmoe_auto) {
+                int n_cpu_layers = 0;
+                for (const auto & tbo : params.tensor_buft_overrides) {
+                    if (tbo.pattern == nullptr) {
+                        break;
+                    }
+                    n_cpu_layers++;
                 }
-                n_cpu_layers++;
+                COM_INF("--n-cpu-moe auto: fitted -ngl %d (-1 = all layers), %d of those layers keep (part of) their FFN/experts in the CPU\n",
+                    mparams.n_gpu_layers, n_cpu_layers);
             }
-            COM_INF("--n-cpu-moe auto: fitted -ngl %d (-1 = all layers), %d of those layers keep (part of) their FFN/experts in the CPU\n",
-                mparams.n_gpu_layers, n_cpu_layers);
         }
     }
     // fork (DRAFTCAP): the fit did not check the larger default draft KV (fit off or skipped): keep the old window

@@ -1,5 +1,7 @@
 #include <atomic>
 #include <cstring>
+#include <mutex>
+#include <unordered_map>
 #include <vector>
 #include "mmvq.cuh"
 #include "mmvq-kqrows.cuh"
@@ -3700,6 +3702,121 @@ char * ggml_cuda_q8_cache_claim(ggml_backend_cuda_context & ctx, const ggml_tens
     return qe->ptr;
 }
 
+// [Q4P_SIDE] Stream-1 shared-quantize cache (GGML_CUDA_Q4P_SIDE=1, default off): disjoint device buffers from
+// ctx.q8_cache so side-stream GEMVs sharing one src1 (e.g. Q/K/V on MTP layer 40, or non-q8a16 shared expert
+// gate/up at T=2..8) quantize src1 once per side run with no cross-stream aliasing and no common.cuh edit.
+static bool ggml_cuda_q4p_side_q8_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_Q4P_SIDE");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return on;
+}
+
+struct ggml_cuda_q8_side_cache_state {
+    ggml_backend_cuda_context::q8_cache_entry entries[2];
+    uint64_t tick = 0;
+    std::vector<ggml_backend_cuda_context::retired_buf> retired;
+};
+
+static std::mutex g_q8_side_cache_mtx;
+static std::unordered_map<const ggml_backend_cuda_context *, ggml_cuda_q8_side_cache_state> g_q8_side_cache;
+
+void ggml_cuda_q8_cache_side_free(const ggml_backend_cuda_context * ctx) {
+    ggml_cuda_q8_side_cache_state st;
+    {
+        std::lock_guard<std::mutex> lock(g_q8_side_cache_mtx);
+        auto it = g_q8_side_cache.find(ctx);
+        if (it == g_q8_side_cache.end()) {
+            return;
+        }
+        st = std::move(it->second);
+        g_q8_side_cache.erase(it);
+    }
+    auto free_buf = [](char * ptr, int dev) {
+        if (ptr != nullptr) {
+            ggml_cuda_set_device(dev);
+            CUDA_CHECK(cudaFree(ptr));
+        }
+    };
+    for (const auto & e : st.entries) {
+        free_buf(e.ptr, e.dev);
+    }
+    for (const auto & r : st.retired) {
+        free_buf(r.ptr, r.dev);
+    }
+}
+
+static bool ggml_cuda_q8_side_cacheable(const ggml_backend_cuda_context & ctx, size_t q8_bytes) {
+    static const bool q8_cache_disabled = getenv("GGML_CUDA_Q8CACHE") != nullptr && atoi(getenv("GGML_CUDA_Q8CACHE")) == 0;
+    return ggml_cuda_q4p_side_q8_enabled() && !ctx.scratch_borrowed && !q8_cache_disabled &&
+           q8_bytes <= (1u << 20) && ctx.curr_stream_no == 1 &&
+           ctx.concurrent_stream_context.concurrent_events.empty();
+}
+
+static char * ggml_cuda_q8_side_cache_lookup(ggml_backend_cuda_context & ctx, const ggml_tensor * src1,
+                                             ggml_type type_src0, size_t q8_bytes, int64_t ne10_padded) {
+    const bool swizzle = ggml_cuda_q8_cache_swizzle(type_src0);
+    std::lock_guard<std::mutex> lock(g_q8_side_cache_mtx);
+    auto it = g_q8_side_cache.find(&ctx);
+    if (it == g_q8_side_cache.end()) {
+        return nullptr;
+    }
+    auto & qc = it->second;
+    for (auto & e : qc.entries) {
+        if (e.epoch == ctx.graph_epoch && e.src1 == src1 && e.data == src1->data && e.size == q8_bytes &&
+            e.ne10_padded == ne10_padded && e.swizzle_iq4 == swizzle && e.dev == ctx.device) {
+            e.last_use = ++qc.tick;
+            ctx.fusion_stats.q8_cache_hits++;
+            return e.ptr;
+        }
+    }
+    return nullptr;
+}
+
+static char * ggml_cuda_q8_side_cache_claim(ggml_backend_cuda_context & ctx, const ggml_tensor * src1,
+                                            ggml_type type_src0, size_t q8_bytes, int64_t ne10_padded) {
+    const bool swizzle = ggml_cuda_q8_cache_swizzle(type_src0);
+    std::lock_guard<std::mutex> lock(g_q8_side_cache_mtx);
+    auto & qc = g_q8_side_cache[&ctx];
+    ggml_backend_cuda_context::q8_cache_entry * qe = nullptr;
+    for (auto & e : qc.entries) {
+        if (e.epoch == ctx.graph_epoch && e.src1 == src1 && e.data == src1->data && e.size == q8_bytes &&
+            e.ne10_padded == ne10_padded && e.swizzle_iq4 == swizzle && e.dev == ctx.device) {
+            qe = &e;
+            break;
+        }
+    }
+    if (qe == nullptr) {
+        qe = &qc.entries[0];
+        for (auto & e : qc.entries) {
+            if (e.epoch != ctx.graph_epoch) {
+                qe = &e;
+                break;
+            }
+            if (e.last_use < qe->last_use) {
+                qe = &e;
+            }
+        }
+    }
+    qe->last_use = ++qc.tick;
+    if (qe->dev != ctx.device || qe->cap < q8_bytes) {
+        if (qe->ptr != nullptr) {
+            qc.retired.push_back({ qe->ptr, qe->cap, qe->dev });
+        }
+        CUDA_CHECK(ggml_cuda_device_malloc((void **) &qe->ptr, q8_bytes, ctx.device));
+        qe->cap = q8_bytes;
+        qe->dev = ctx.device;
+    }
+    qe->src1        = src1;
+    qe->data        = src1->data;
+    qe->epoch       = ctx.graph_epoch;
+    qe->size        = q8_bytes;
+    qe->ne10_padded = ne10_padded;
+    qe->swizzle_iq4 = swizzle;
+    return qe->ptr;
+}
+
 int ggml_cuda_iq4xs_wide_max_ncols() {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     if (ggml_cuda_iq4xs_wide_mr() == 0) {
@@ -3891,11 +4008,14 @@ void ggml_cuda_mul_mat_vec_q(
     // The layout depends on src0->type only through the IQ4_XS swizzle (quantize_row_q8_1_cuda).
     // ConvRot types and MUL_MAT_ID stay uncached; oversized batches fall back too.
     auto & qc = ctx.q8_cache;
-    const bool q8_cacheable = !convrot && ids == nullptr && ggml_cuda_q8_cacheable(ctx, q8_bytes);
+    const bool q8_cacheable      = !convrot && ids == nullptr && ggml_cuda_q8_cacheable(ctx, q8_bytes);
+    const bool q8_side_cacheable = !q8_cacheable && !convrot && ids == nullptr && ggml_cuda_q8_side_cacheable(ctx, q8_bytes);
     ggml_backend_cuda_context::q8_cache_entry * qe =
         q8_cacheable ? ggml_cuda_q8_cache_find(ctx, src1, src0->type, q8_bytes, ne10_padded) : nullptr;
-    const bool q8_hit = qe != nullptr;
-    if (q8_hit) {
+    char * side_hit =
+        q8_side_cacheable ? ggml_cuda_q8_side_cache_lookup(ctx, src1, src0->type, q8_bytes, ne10_padded) : nullptr;
+    const bool q8_hit = qe != nullptr || side_hit != nullptr;
+    if (qe != nullptr) {
         qe->last_use = ++qc.tick;
     }
 
@@ -3903,11 +4023,17 @@ void ggml_cuda_mul_mat_vec_q(
     char * src1_q8_1 = nullptr;
 
     if (q8_hit) {
-        ctx.fusion_stats.q8_cache_hits++;
-        src1_q8_1 = qe->ptr;
+        if (qe != nullptr) {
+            ctx.fusion_stats.q8_cache_hits++;
+            src1_q8_1 = qe->ptr;
+        } else {
+            src1_q8_1 = side_hit;
+        }
     } else {
         if (q8_cacheable) {
             src1_q8_1 = ggml_cuda_q8_cache_claim(ctx, src1, src0->type, q8_bytes, ne10_padded);
+        } else if (q8_side_cacheable) {
+            src1_q8_1 = ggml_cuda_q8_side_cache_claim(ctx, src1, src0->type, q8_bytes, ne10_padded);
         } else {
             src1_q8_1 = src1_q8_1_local.alloc(q8_bytes);
         }
@@ -4106,17 +4232,24 @@ bool ggml_cuda_mul_mat_vec_q_group(ggml_backend_cuda_context & ctx, ggml_tensor 
 
     // same as ggml_cuda_mul_mat_vec_q: reuse or fill the shared-quantize cache
     auto & qc = ctx.q8_cache;
-    const bool q8_cacheable = ggml_cuda_q8_cacheable(ctx, q8_bytes);
+    const bool q8_cacheable      = ggml_cuda_q8_cacheable(ctx, q8_bytes);
+    const bool q8_side_cacheable = !q8_cacheable && ggml_cuda_q8_side_cacheable(ctx, q8_bytes);
     ggml_backend_cuda_context::q8_cache_entry * qe =
         q8_cacheable ? ggml_cuda_q8_cache_find(ctx, src1, type, q8_bytes, ne10_padded) : nullptr;
+    char * side_hit =
+        q8_side_cacheable ? ggml_cuda_q8_side_cache_lookup(ctx, src1, type, q8_bytes, ne10_padded) : nullptr;
     ggml_cuda_pool_alloc<char> src1_q8_1_local(ctx.pool());
     char * src1_q8_1 = nullptr;
     if (qe) {
         qe->last_use = ++qc.tick;
         ctx.fusion_stats.q8_cache_hits++;
         src1_q8_1 = qe->ptr;
+    } else if (side_hit) {
+        src1_q8_1 = side_hit;
     } else {
-        src1_q8_1 = q8_cacheable ? ggml_cuda_q8_cache_claim(ctx, src1, type, q8_bytes, ne10_padded) : src1_q8_1_local.alloc(q8_bytes);
+        src1_q8_1 = q8_cacheable      ? ggml_cuda_q8_cache_claim(ctx, src1, type, q8_bytes, ne10_padded)
+                  : q8_side_cacheable ? ggml_cuda_q8_side_cache_claim(ctx, src1, type, q8_bytes, ne10_padded)
+                                      : src1_q8_1_local.alloc(q8_bytes);
         const int64_t s11 = src1->nb[1] / sizeof(float);
         const int64_t s12 = src1->nb[2] / sizeof(float);
         const int64_t s13 = src1->nb[3] / sizeof(float);
@@ -4249,17 +4382,24 @@ bool ggml_cuda_mul_mat_vec_q_group_nc(ggml_backend_cuda_context & ctx, ggml_tens
     const size_t  q8_bytes    = NC * ne10_padded * sizeof(block_q8_1)/QK8_1;
 
     auto & qc = ctx.q8_cache;
-    const bool q8_cacheable = ggml_cuda_q8_cacheable(ctx, q8_bytes);
+    const bool q8_cacheable      = ggml_cuda_q8_cacheable(ctx, q8_bytes);
+    const bool q8_side_cacheable = !q8_cacheable && ggml_cuda_q8_side_cacheable(ctx, q8_bytes);
     ggml_backend_cuda_context::q8_cache_entry * qe =
         q8_cacheable ? ggml_cuda_q8_cache_find(ctx, src1, type, q8_bytes, ne10_padded) : nullptr;
+    char * side_hit =
+        q8_side_cacheable ? ggml_cuda_q8_side_cache_lookup(ctx, src1, type, q8_bytes, ne10_padded) : nullptr;
     ggml_cuda_pool_alloc<char> src1_q8_1_local(ctx.pool());
     char * src1_q8_1 = nullptr;
     if (qe) {
         qe->last_use = ++qc.tick;
         ctx.fusion_stats.q8_cache_hits++;
         src1_q8_1 = qe->ptr;
+    } else if (side_hit) {
+        src1_q8_1 = side_hit;
     } else {
-        src1_q8_1 = q8_cacheable ? ggml_cuda_q8_cache_claim(ctx, src1, type, q8_bytes, ne10_padded) : src1_q8_1_local.alloc(q8_bytes);
+        src1_q8_1 = q8_cacheable      ? ggml_cuda_q8_cache_claim(ctx, src1, type, q8_bytes, ne10_padded)
+                  : q8_side_cacheable ? ggml_cuda_q8_side_cache_claim(ctx, src1, type, q8_bytes, ne10_padded)
+                                      : src1_q8_1_local.alloc(q8_bytes);
         const int64_t s11 = src1->nb[1] / sizeof(float);
         const int64_t s12 = src1->nb[2] / sizeof(float);
         const int64_t s13 = src1->nb[3] / sizeof(float);

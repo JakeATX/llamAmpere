@@ -702,6 +702,24 @@ private:
     // the two never compute at the same time, each synchronizes the other before computing
     llama_context * compute_peer = nullptr;
 
+    // [Q4P_ROUND] device-side shared-compute peer ordering, clean-sync elision, and lazy chain h_nextn staging
+    ggml_backend_event_ptr ev_peer_compute;
+    ggml_backend_t         ev_peer_backend = nullptr;
+    bool                   ev_peer_compute_recorded = false;
+    bool                   ev_peer_h_nextn_only = false;
+    bool                   sched_sync_pending = true;
+    struct {
+        ggml_context_ptr        ctx;
+        ggml_backend_buffer_ptr buf;
+        ggml_tensor *           rows    = nullptr;
+        ggml_backend_t          backend = nullptr;
+        int64_t                 n_rows  = 0;
+        int64_t                 offset  = 0;
+        bool                    pending = false;
+    } mtp_chain_h;
+    ggml_backend_t single_cuda_backend() const;
+    void mtp_chain_h_materialize();
+
     // fork: Private MTP storage permits target/draft stream overlap without sharing scratch allocations.
     bool mtp_prefill_async = false;
     bool mtp_reserve_tight = false;

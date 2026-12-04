@@ -22,6 +22,8 @@ static void ggml_cuda_q8p_to_blocks(const ggml_tensor * t) {
 
 #include "ggml-cuda/allreduce.cuh"
 #include "ggml-cuda/common.cuh"
+#include "ggml-cuda/q4p-mu.cuh"
+#include "ggml-cuda/q4p-round.cuh"
 #include "ggml-cuda/graph-share.h"
 #include "ggml-cuda/moe-cache.cuh"
 #include "ggml-cuda/mu-groups.cuh"
@@ -93,6 +95,7 @@ static void ggml_cuda_q8p_to_blocks(const ggml_tensor * t) {
 #include "ggml-cuda/sumrows.cuh"
 #include "ggml-cuda/top-k.cuh"
 #include "ggml-cuda/top-k-rows-packed.cuh"
+#include "ggml-cuda/qsa-topk-fattn.cuh"
 #include "ggml-cuda/qsa-pool-update.cuh"
 #include "ggml-cuda/qwen4-gate-mul.cuh"
 #include "ggml-cuda/qwen4-mtp-comb.cuh"
@@ -1504,6 +1507,7 @@ void ggml_backend_cuda_context::release_scratch(bool preserve_blas) {
     moe_tables_retired.clear();
     moe_slabs.clear();
     ggml_cuda_prefill_glue_free(this);
+    ggml_cuda_q8_cache_side_free(this);
 
     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
@@ -1529,6 +1533,7 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     ggml_cuda_ink_ai4_preq_free(this);
     ggml_cuda_ai4_exp_turbo_free(this);
     ggml_cuda_prefill_glue_free(this);
+    ggml_cuda_q8_cache_side_free(this);
     ggml_cuda_moe_distinct_stats_flush();
     ggml_cuda_ai5_sk_free_ctx(this);
     ggml_cuda_ai65_sk_free_ctx(this);
@@ -8756,7 +8761,7 @@ static bool ggml_cuda_lid_gather_enabled() {
     return enabled;
 }
 
-static const ggml_tensor * ggml_cuda_lid_gather_source(const ggml_cgraph * cgraph, const ggml_tensor * lid) {
+static const ggml_tensor * ggml_cuda_lid_gather_source(const ggml_cgraph * cgraph, const ggml_tensor * lid, const int cc) {
     if (lid->op != GGML_OP_LIGHTNING_INDEXER || lid->type != GGML_TYPE_F32 || (lid->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
         return nullptr;
     }
@@ -8764,8 +8769,12 @@ static const ggml_tensor * ggml_cuda_lid_gather_source(const ggml_cgraph * cgrap
     const ggml_tensor * k = lid->src[1];
     if (q == nullptr || k == nullptr || q->type != GGML_TYPE_F32 || k->type != GGML_TYPE_F32 ||
         (q->ne[0] != 128 && q->ne[0] != 256) || (q->ne[1] != 4 && q->ne[1] != 16) ||
-        q->ne[2] >= 8 || q->ne[3] != 1 ||
+        q->ne[3] != 1 ||
         k->ne[0] != q->ne[0] || k->ne[1] != 1 || k->ne[3] != 1 || k->nb[0] != sizeof(float)) {
+        return nullptr;
+    }
+    const bool mu_batch = q->ne[2] >= 8;
+    if (mu_batch && !ggml_cuda_q4p_mu_lightning_indexer_can_run(cc, lid, GGML_TYPE_F16)) {
         return nullptr;
     }
     const ggml_tensor * t = k;
@@ -8797,6 +8806,9 @@ static const ggml_tensor * ggml_cuda_lid_gather_source(const ggml_cgraph * cgrap
         rows->nb[0] != sizeof(int32_t)) {
         return nullptr;
     }
+    if (mu_batch && !ggml_cuda_q4p_mu_lightning_indexer_can_run(cc, lid, cache->type)) {
+        return nullptr;
+    }
     return G;
 }
 
@@ -8810,12 +8822,13 @@ static void ggml_cuda_lid_gather_plan(ggml_backend_cuda_context * cuda_ctx, cons
         return;
     }
 
+    const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
     for (int li = 0; li < cgraph->n_nodes; ++li) {
         const ggml_tensor * lid = cgraph->nodes[li];
         if (lid->op != GGML_OP_LIGHTNING_INDEXER) {
             continue;
         }
-        const ggml_tensor * G = ggml_cuda_lid_gather_source(cgraph, lid);
+        const ggml_tensor * G = ggml_cuda_lid_gather_source(cgraph, lid, cc);
         if (G == nullptr) {
             continue;
         }
@@ -18638,11 +18651,17 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
     ggml_tensor * node = cgraph->nodes[i];
     if (node->op == GGML_OP_TOP_K && cuda_ctx->stream_context().concurrent_events.empty() &&
-            ggml_cuda_try_qsa_topk_rows_packed(*cuda_ctx, cgraph, i)) {
+            (ggml_cuda_try_q4p_qsa_topk_rows_packed(*cuda_ctx, cgraph, i) ||
+             ggml_cuda_try_qsa_topk_rows_packed(*cuda_ctx, cgraph, i))) {
         return 1;
     }
     // [INKPREFILL] Inkling rel-bias mask chain (GET_ROWS .. CPY F16) as one kernel (inkmask.cu, GGML_CUDA_INK_MASK=0 off)
     if (node->op == GGML_OP_GET_ROWS && cuda_ctx->stream_context().concurrent_events.empty()) {
+        // [Q4P_ROUND] fused single-warp MTP chain sampler (lk_0 .. id [.. row])
+        const int n_cs = ggml_cuda_try_fuse_q4p_round_chain_sample(*cuda_ctx, cgraph, i);
+        if (n_cs > 0) {
+            return n_cs;
+        }
         // the match checks the output against every tensor the kernel reads and stages it when they alias
         const int n_rm = ggml_cuda_ink_relmask_match(cgraph, i);
         if (n_rm > 0) {
@@ -19948,6 +19967,68 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 //    GGML_CUDA_SHEXP_SIDE_ROWS when that is set: BC-252); larger ones run the moved nodes in order on the main stream.
 //    Above 16 rows stream-0-only fusions decline on the side stream, so that range is not claimed bit-identical.
 // Same kernels on the same inputs in the same order within each stream: the output is bit-identical.
+// [Q4P_SIDE] GGML_CUDA_Q4P_SIDE=1 (default off): targeted side-stream extensions for qwen4exp decode/verify:
+//  - enables GDN gate/beta control branch on Stream 1 (30 linear-attention layers, unless GGML_CUDA_GDN_SIDE=0)
+//  - multi-occurrence Q/K/V and GDN group matching (fixes MTP chain n_chain > 1 duplicate-index rotation & covers all steps)
+//  - hoists pure QSA mask-build ops (indexer_sel / kq_mask_qsa) ahead of cpy_k/cpy_v so they overlap Q/K/V on Stream 1
+//  - fusion-aware [MOECOMBINE] join at T = 9..16 (multi-user decode/verify) in addition to prompt widths (> 16)
+//  - split-input insert_at = 0 when all external inputs arrive from an earlier scheduler split
+//  - disjoint Stream-1 q8_1 activation cache in mmvq.cu
+// Off = exact base graph and behaviour. Same kernels on the same inputs: bit-identical.
+static bool ggml_cuda_q4p_side_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_Q4P_SIDE");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return on;
+}
+
+// [Q4P_ROUND] GGML_CUDA_Q4P_ROUND=1 (default OFF): single-graph zero-sync MTP round.
+// Admits small (<= 16 rows) GGML_OP_GET_ROWS directly on CUDA when src[0] is a plain host
+// weight already page-locked and GPU-mapped via ggml_cuda_host_pin (e.g. token_embd.weight),
+// avoiding CPU splits inside the chained MTP draft graph with zero extra VRAM.
+static bool ggml_cuda_pinned_host_get_rows_ok(ggml_backend_t backend, const ggml_tensor * op) {
+    if (!ggml_cuda_q4p_round_enabled() || !op || op->op != GGML_OP_GET_ROWS) {
+        return false;
+    }
+    if (backend != nullptr && !ggml_backend_is_cuda(backend)) {
+        return false;
+    }
+    const ggml_tensor * src0 = op->src[0];
+    const ggml_tensor * src1 = op->src[1];
+    if (!src0 || !src0->buffer || !src0->data || src0->view_src != nullptr || !src1) {
+        return false;
+    }
+    if (!ggml_backend_buffer_is_host(src0->buffer) || ggml_backend_buft_is_cuda_host(src0->buffer->buft)) {
+        return false;
+    }
+    if (src1->type != GGML_TYPE_I32 || op->ne[3] != 1 || src1->ne[3] != 1) {
+        return false;
+    }
+    const int64_t nrows = ggml_nrows(op);
+    if (nrows < 1 || nrows > 16) {
+        return false;
+    }
+    if (op->type != GGML_TYPE_F32 && op->type != GGML_TYPE_F16 &&
+        op->type != GGML_TYPE_BF16 && op->type != GGML_TYPE_I32) {
+        return false;
+    }
+    if (backend != nullptr && !ggml_backend_supports_op(backend, op)) {
+        return false;
+    }
+    if (!ggml_cuda_host_pin_contains(src0->data, ggml_nbytes(src0))) {
+        return false;
+    }
+    if (backend != nullptr) {
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true, std::memory_order_relaxed)) {
+            GGML_LOG_INFO("[Q4P_ROUND] pinned-host GET_ROWS on CUDA engaged (%s, type=%s, rows=%lld)\n",
+                    src0->name, ggml_type_name(src0->type), (long long) nrows);
+        }
+    }
+    return true;
+}
+
 static bool ggml_cuda_shexp_side_enabled() {
     static const bool on = [] { const char * e = getenv("GGML_CUDA_SHEXP_SIDE"); return e == nullptr || atoi(e) != 0; }();
     return on;
@@ -20002,8 +20083,17 @@ static void ggml_cuda_shexp_uses(const ggml_cgraph * g, std::unordered_map<const
 // split and replayed CUDA graphs). Weights are never freed. GGML_CUDA_SIDE_INPUT_KEEP=0 restores the old rule.
 static bool ggml_cuda_side_input_needs_keep(const ggml_tensor * x) {
     static const bool on = [] { const char * e = getenv("GGML_CUDA_SIDE_INPUT_KEEP"); return e == nullptr || atoi(e) != 0; }();
-    return on && x->op == GGML_OP_NONE &&
-        (x->buffer == nullptr || ggml_backend_buffer_get_usage(x->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    if (!on) {
+        return false;
+    }
+    const ggml_tensor * base = x;
+    while (base->view_src != nullptr) {
+        base = base->view_src;
+    }
+    if (base->buffer != nullptr && ggml_backend_buffer_get_usage(base->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+        return false;
+    }
+    return x->op == GGML_OP_NONE || ggml_cuda_q4p_side_enabled();
 }
 
 // the chain of node d (the ffn_shexp tensor): d and every earlier node whose readers are all in the chain
@@ -20067,6 +20157,9 @@ static bool ggml_cuda_shexp_chain_find(const ggml_cgraph * g, int d, const std::
                 }
             }
         }
+    }
+    if (c.insert_at < 0 && ggml_cuda_q4p_side_enabled() && !c.ext.empty()) {
+        c.insert_at = 0;
     }
     if (!has_mm || c.insert_at < 0) {
         return false;
@@ -20179,6 +20272,9 @@ static bool ggml_cuda_side_group_find(const ggml_cgraph * g, const std::vector<i
             }
         }
     }
+    if (c.insert_at < 0 && ggml_cuda_q4p_side_enabled() && !c.ext.empty()) {
+        c.insert_at = 0;
+    }
     if (!has_mm || c.insert_at < 0) {
         return false;
     }
@@ -20211,13 +20307,111 @@ static bool ggml_cuda_side_group_find(const ggml_cgraph * g, const std::vector<i
     return true;
 }
 
+struct ggml_cuda_qkv_side_meta {
+    std::string il;
+    int hi = 0;
+};
+
 // the Q/K/V group of every sparse-attention layer (a layer with an "indexer_score-<il>" node); small batches only
 static void ggml_cuda_qkv_side_groups(const ggml_cgraph * g, const std::unordered_map<const ggml_tensor *, int> & idx,
                                       const std::unordered_map<const ggml_tensor *, int> & n_use,
-                                      std::vector<ggml_cuda_shexp_chain> & groups) {
+                                      std::vector<ggml_cuda_shexp_chain> & groups,
+                                      std::vector<ggml_cuda_qkv_side_meta> * metas = nullptr) {
     groups.clear();
+    if (metas) {
+        metas->clear();
+    }
     static const char * const want[3]  = { "Qcur-", "Kcur-", "Vcur-" };
     static const char * const track[6] = { "Qcur-", "Kcur-", "Vcur-", "gate_reshaped-", "Qcur_full-", "attn_gated-" };
+    if (ggml_cuda_q4p_side_enabled() || ggml_cuda_q4p_round_enabled()) {
+        // [Q4P_SIDE / Q4P_ROUND] match each "indexer_score-<il>" occurrence inside its own [lo, hi) step window so
+        // repeated layer suffixes (e.g. MTP chain n_chain > 1 on layer 40) never alias or duplicate-rotate stale indices
+        std::unordered_map<std::string, std::vector<int>> score_pos, out_pos;
+        std::vector<std::pair<std::string, size_t>> order;
+        for (int i = 0; i < g->n_nodes; ++i) {
+            if (g->nodes[i]->op == GGML_OP_NONE) {
+                continue;
+            }
+            const char * nm = g->nodes[i]->name;
+            if (strncmp(nm, "indexer_score-", 14) == 0) {
+                std::string il(nm + 14);
+                order.push_back({ il, score_pos[il].size() });
+                score_pos[il].push_back(i);
+            } else if (strncmp(nm, "attn_output-", 12) == 0) {
+                out_pos[nm + 12].push_back(i);
+            }
+        }
+        for (const auto & item : order) {
+            const std::string & il = item.first;
+            const size_t        m  = item.second;
+            const auto &        sp = score_pos[il];
+            const auto          oit = out_pos.find(il);
+            int lo = 0;
+            if (m > 0) {
+                lo = sp[m - 1] + 1;
+                if (oit != out_pos.end()) {
+                    for (const int o : oit->second) {
+                        if (o > sp[m - 1] && o < sp[m]) {
+                            lo = o + 1;
+                            break;
+                        }
+                    }
+                }
+            }
+            int hi = (m + 1 < sp.size()) ? sp[m + 1] : g->n_nodes;
+            if (oit != out_pos.end()) {
+                for (const int o : oit->second) {
+                    if (o > sp[m] && o < hi) {
+                        hi = o + 1;
+                        break;
+                    }
+                }
+            }
+            const std::string w_names[6] = {
+                "Qcur-" + il, "Kcur-" + il, "Vcur-" + il,
+                "gate_reshaped-" + il, "Qcur_full-" + il, "attn_gated-" + il,
+            };
+            int last_w[6] = { -1, -1, -1, -1, -1, -1 };
+            for (int k = lo; k < hi; ++k) {
+                if (g->nodes[k]->op == GGML_OP_NONE) {
+                    continue;
+                }
+                const char * nm = g->nodes[k]->name;
+                for (int w = 0; w < 6; ++w) {
+                    if (w_names[w] == nm) {
+                        last_w[w] = k;
+                    }
+                }
+            }
+            std::vector<int> seeds;
+            for (int w = 0; w < 3; ++w) {
+                if (last_w[w] >= 0) {
+                    seeds.push_back(last_w[w]);
+                }
+            }
+            int gate_seed = last_w[3];
+            if (gate_seed < 0 && last_w[4] >= 0 && last_w[5] >= 0 &&
+                    g->nodes[last_w[5]]->op == GGML_OP_QWEN4_ATTN_GATE_MUL &&
+                    g->nodes[last_w[5]]->src[1] == g->nodes[last_w[4]]) {
+                gate_seed = last_w[4];
+            }
+            if (gate_seed >= 0) {
+                seeds.push_back(gate_seed);
+            }
+            ggml_cuda_shexp_chain c;
+            if (seeds.size() != 4 || gate_seed < 0 || g->nodes[gate_seed]->ne[1] > 16 ||
+                    !ggml_cuda_side_group_find(g, seeds, idx, n_use, c) ||
+                    c.insert_at < lo || c.first_use >= hi ||
+                    (!groups.empty() && (c.insert_at <= groups.back().nodes.back() || c.insert_at <= groups.back().first_use))) {
+                continue;
+            }
+            groups.push_back(c);
+            if (metas) {
+                metas->push_back({ il, hi });
+            }
+        }
+        return;
+    }
     std::unordered_map<std::string, int> last;  // name -> last graph index
     std::vector<std::string> layers;
     for (int i = 0; i < g->n_nodes; ++i) {
@@ -20269,21 +20463,168 @@ static void ggml_cuda_qkv_side_groups(const ggml_cgraph * g, const std::unordere
     }
 }
 
+// [Q4P_SIDE] hoist pure QSA mask-build ops (top_score .. indexer_sel / kq_mask_qsa) ahead of cpy_k/cpy_v (until_idx)
+// so Stream 0 finishes the entire selection mask while Stream 1 computes Q/K/V. Returns hoisted node count.
+static int ggml_cuda_qsa_sel_hoist(ggml_cgraph * g, int qkv_begin, int qkv_end, int until_idx,
+                                   const std::string & il, int hi,
+                                   std::unordered_map<const ggml_tensor *, int> & idx) {
+    if (until_idx <= qkv_end || until_idx + 1 >= hi) {
+        return 0;
+    }
+    const std::string mask_qsa = "kq_mask_qsa-" + il;
+    const std::string mask_sel = "indexer_sel-" + il;
+    const std::string mask_cmp = "indexer_sel_compact-" + il;
+    const std::string cmp_ids  = "indexer_compact_ids-" + il;
+    const int scan_hi = std::min(hi, until_idx + 160);
+    int m_idx   = -1;
+    int cid_idx = -1;
+    for (int k = until_idx + 1; k < scan_hi; ++k) {
+        const ggml_tensor * t = g->nodes[k];
+        if (t->op == GGML_OP_FLASH_ATTN_EXT) {
+            break;
+        }
+        if (t->op == GGML_OP_NONE) {
+            continue;
+        }
+        if (mask_qsa == t->name || mask_sel == t->name || mask_cmp == t->name) {
+            m_idx = k;
+        } else if (cmp_ids == t->name) {
+            cid_idx = k;
+        }
+    }
+    if (m_idx <= until_idx) {
+        return 0;
+    }
+    std::unordered_set<const ggml_tensor *> in_qkv;
+    for (int k = qkv_begin; k <= qkv_end; ++k) {
+        in_qkv.insert(g->nodes[k]);
+    }
+    std::unordered_set<const ggml_tensor *> need, in_hoist;
+    const auto add_need_chain = [&](const ggml_tensor * t) -> bool {
+        while (t != nullptr) {
+            if (in_qkv.count(t)) {
+                return false;
+            }
+            need.insert(t);
+            t = t->view_src;
+        }
+        return true;
+    };
+    if (!add_need_chain(g->nodes[m_idx])) {
+        return 0;
+    }
+    if (cid_idx > until_idx && cid_idx < m_idx && !add_need_chain(g->nodes[cid_idx])) {
+        return 0;
+    }
+    std::vector<int> hoist;
+    bool has_compute = false;
+    for (int k = m_idx; k >= until_idx; --k) {
+        const ggml_tensor * t = g->nodes[k];
+        if (!need.count(t)) {
+            continue;
+        }
+        if (k == until_idx) {
+            return 0;
+        }
+        if (t->op == GGML_OP_FLASH_ATTN_EXT || t->op == GGML_OP_MUL_MAT ||
+                t->op == GGML_OP_MUL_MAT_ID || t->op == GGML_OP_CPY ||
+                (t->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+            return 0;
+        }
+        hoist.push_back(k);
+        in_hoist.insert(t);
+        has_compute = has_compute || !ggml_cuda_is_view_or_noop(t);
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            if (t->src[s] != nullptr && !add_need_chain(t->src[s])) {
+                return 0;
+            }
+        }
+        if (t->view_src != nullptr && !add_need_chain(t->view_src)) {
+            return 0;
+        }
+    }
+    if (!has_compute || hoist.empty()) {
+        return 0;
+    }
+    const auto root_of = [](const ggml_tensor * t) -> const ggml_tensor * {
+        while (t != nullptr && t->view_src != nullptr) {
+            t = t->view_src;
+        }
+        return t;
+    };
+    // Every in-place / SET_ROWS writer hoisted must mutate a backing buffer created inside hoist.
+    for (const int k : hoist) {
+        const ggml_tensor * t = g->nodes[k];
+        if (t->op == GGML_OP_SET_ROWS || (!ggml_cuda_is_view_or_noop(t) && t->view_src != nullptr)) {
+            const ggml_tensor * tgt = t->view_src ? t->view_src : t->src[2];
+            const ggml_tensor * rt  = root_of(tgt);
+            if (rt == nullptr || !in_hoist.count(rt)) {
+                return 0;
+            }
+        }
+    }
+    // No non-hoisted node in [until_idx, m_idx] may write in-place into any tensor read by hoist.
+    std::unordered_set<const ggml_tensor *> need_roots;
+    for (const ggml_tensor * x : need) {
+        if (const ggml_tensor * r = root_of(x)) {
+            need_roots.insert(r);
+        }
+    }
+    for (int k = until_idx; k <= m_idx; ++k) {
+        const ggml_tensor * t = g->nodes[k];
+        if (in_hoist.count(t)) {
+            continue;
+        }
+        if (t->op == GGML_OP_SET_ROWS || t->op == GGML_OP_CPY || (!ggml_cuda_is_view_or_noop(t) && t->view_src != nullptr)) {
+            const ggml_tensor * tgt = t->op == GGML_OP_CPY ? t->src[1] : (t->view_src ? t->view_src : t->src[2]);
+            const ggml_tensor * rt  = root_of(tgt);
+            if ((tgt && need.count(tgt)) || (rt && need_roots.count(rt))) {
+                return 0;
+            }
+        }
+    }
+    std::sort(hoist.begin(), hoist.end());
+    std::vector<ggml_tensor *> moved, rest;
+    moved.reserve(hoist.size());
+    rest.reserve((size_t) (m_idx - until_idx + 1) - hoist.size());
+    size_t hi_i = 0;
+    for (int k = until_idx; k <= m_idx; ++k) {
+        if (hi_i < hoist.size() && hoist[hi_i] == k) {
+            moved.push_back(g->nodes[k]);
+            ++hi_i;
+        } else {
+            rest.push_back(g->nodes[k]);
+        }
+    }
+    int k = until_idx;
+    for (ggml_tensor * t : moved) { g->nodes[k++] = t; }
+    for (ggml_tensor * t : rest)  { g->nodes[k++] = t; }
+    for (int j = until_idx; j <= m_idx; ++j) {
+        idx[g->nodes[j]] = j;
+    }
+    return (int) moved.size();
+}
+
 // graph_optimize: move every Q/K/V group up to its insert point and extend its lifetime (see [QKVSIDE] above)
 static void ggml_cuda_qkv_side_optimize(ggml_cgraph * g, ggml_backend_graph_optimize_params * params) {
     std::unordered_map<const ggml_tensor *, int> idx, n_use;
     ggml_cuda_shexp_uses(g, idx, n_use);
     std::vector<ggml_cuda_shexp_chain> groups;
-    ggml_cuda_qkv_side_groups(g, idx, n_use, groups);
-    for (const ggml_cuda_shexp_chain & c : groups) {
-        // groups are in separate layers and never overlap, so indices of the later ones are untouched by a move
+    std::vector<ggml_cuda_qkv_side_meta> metas;
+    const bool q4p = ggml_cuda_q4p_side_enabled();
+    const bool q4p_win = q4p || ggml_cuda_q4p_round_enabled();
+    ggml_cuda_qkv_side_groups(g, idx, n_use, groups, q4p ? &metas : nullptr);
+    int n_hoist_layers = 0;
+    for (size_t gi = 0; gi < groups.size(); ++gi) {
+        const ggml_cuda_shexp_chain & c = groups[gi];
+        // groups are in separate layers (or disjoint MTP step windows) and never overlap
         ggml_tensor * until = g->nodes[c.first_use];
         std::vector<ggml_tensor *> members;
         for (const int j : c.nodes) {
             members.push_back(g->nodes[j]);
         }
         const int last = c.nodes.back();
-        if (c.insert_at < c.nodes.front()) {
+        if (c.insert_at < c.nodes.front() || (q4p_win && last - c.nodes.front() + 1 != (int) c.nodes.size())) {
             std::vector<ggml_tensor *> chain, rest;
             size_t ci = 0;
             for (int k = c.insert_at; k <= last; ++k) {
@@ -20297,6 +20638,20 @@ static void ggml_cuda_qkv_side_optimize(ggml_cgraph * g, ggml_backend_graph_opti
             int k = c.insert_at;
             for (ggml_tensor * t : chain) { g->nodes[k++] = t; }
             for (ggml_tensor * t : rest)  { g->nodes[k++] = t; }
+            if (q4p_win) {
+                for (int j = c.insert_at; j <= last; ++j) {
+                    idx[g->nodes[j]] = j;
+                }
+            }
+        }
+        if (q4p && gi < metas.size()) {
+            const auto ui = idx.find(until);
+            const int hoist_hi = (gi + 1 < groups.size()) ? std::min(metas[gi].hi, groups[gi + 1].insert_at) : metas[gi].hi;
+            if (ui != idx.end() &&
+                    ggml_cuda_qsa_sel_hoist(g, c.insert_at, c.insert_at + (int) c.nodes.size() - 1,
+                                            ui->second, metas[gi].il, hoist_hi, idx) > 0) {
+                ++n_hoist_layers;
+            }
         }
         for (ggml_tensor * t : members) {
             params->add_alloc_dep(params->user_data, t, until);
@@ -20305,9 +20660,17 @@ static void ggml_cuda_qkv_side_optimize(ggml_cgraph * g, ggml_backend_graph_opti
             params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(x), until);
         }
     }
+    if (q4p && n_hoist_layers > 0) {
+        static std::atomic<bool> logged_hoist{false};
+        if (!logged_hoist.exchange(true)) {
+            GGML_LOG_INFO("%s: [Q4P_SIDE] hoisted QSA mask-build subgraph ahead of KV store in %d/%zu attention groups\n",
+                          __func__, n_hoist_layers, groups.size());
+        }
+    }
 }
 
-// [GDNSIDE] GGML_CUDA_GDN_SIDE=1 (default off): in a gated delta net layer the gate/beta controls (the beta and alpha
+// [GDNSIDE] GGML_CUDA_GDN_SIDE=1 (default off; also enabled by GGML_CUDA_Q4P_SIDE=1 unless GGML_CUDA_GDN_SIDE=0):
+// in a gated delta net layer the gate/beta controls (the beta and alpha
 // projections, the beta sigmoid and the alpha bias + softplus + scale) depend only on the layer's normed input, so they
 // run on the second stream while the main one runs the QKV / output-gate projections, the causal conv and the q/k norms;
 // the main stream joins before the first reader of beta or gate (the gated_delta_net launch). Same kernels on the same
@@ -20315,7 +20678,13 @@ static void ggml_cuda_qkv_side_optimize(ggml_cgraph * g, ggml_backend_graph_opti
 // them as graph edges. Small batches only (decode and verify, <= GGML_CUDA_GDN_SIDE_MAX_ROWS token rows).
 // Not combined with GGML_CUDA_GRAPH_OPT=1 (like the shared-expert and Q/K/V side runs).
 static bool ggml_cuda_gdn_side_enabled() {
-    static const bool on = [] { const char * e = getenv("GGML_CUDA_GDN_SIDE"); return e != nullptr && atoi(e) != 0; }();
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_GDN_SIDE");
+        if (e != nullptr) {
+            return atoi(e) != 0;
+        }
+        return ggml_cuda_q4p_side_enabled();
+    }();
     return on;
 }
 
@@ -20360,6 +20729,41 @@ static void ggml_cuda_gdn_side_groups(const ggml_cgraph * g, const std::unordere
                                       const std::unordered_map<const ggml_tensor *, int> & n_use,
                                       std::vector<ggml_cuda_shexp_chain> & groups) {
     groups.clear();
+    if (ggml_cuda_q4p_side_enabled()) {
+        std::unordered_map<std::string, std::vector<int>> beta, gate;
+        for (int i = 0; i < g->n_nodes; ++i) {
+            const ggml_tensor * t = g->nodes[i];
+            if (t->op == GGML_OP_UNARY && ggml_get_unary_op(t) == GGML_UNARY_OP_SIGMOID && strncmp(t->name, "beta_sigmoid-", 13) == 0) {
+                beta[t->name + 13].push_back(i);
+            } else if (t->op == GGML_OP_MUL && strncmp(t->name, "gate-", 5) == 0) {
+                gate[t->name + 5].push_back(i);
+            }
+        }
+        for (const auto & b : beta) {
+            const auto gt = gate.find(b.first);
+            if (gt == gate.end() || gt->second.size() != b.second.size()) {
+                continue;
+            }
+            for (size_t m = 0; m < b.second.size(); ++m) {
+                const int b_idx = b.second[m];
+                const int g_idx = gt->second[m];
+                const ggml_tensor * G = g->nodes[g_idx];
+                if (G->ne[0] <= 0 || ggml_nelements(G)/G->ne[0] > GGML_CUDA_GDN_SIDE_MAX_ROWS) {
+                    continue;
+                }
+                std::vector<int> seeds = { ggml_cuda_gdn_side_seed(g, b_idx, n_use), ggml_cuda_gdn_side_seed(g, g_idx, n_use) };
+                ggml_cuda_shexp_chain c;
+                if (!ggml_cuda_side_group_find(g, seeds, idx, n_use, c)) {
+                    continue;
+                }
+                groups.push_back(c);
+            }
+        }
+        std::sort(groups.begin(), groups.end(), [](const ggml_cuda_shexp_chain & a, const ggml_cuda_shexp_chain & b) {
+            return a.nodes.front() < b.nodes.front();
+        });
+        return;
+    }
     std::unordered_map<std::string, int> beta, gate;  // layer suffix -> last graph index
     for (int i = 0; i < g->n_nodes; ++i) {
         const ggml_tensor * t = g->nodes[i];
@@ -20554,9 +20958,9 @@ static void ggml_cuda_shexp_side_plan(const ggml_cgraph * g, std::vector<ggml_cu
         for (int k = c.first_use - 1; k > d; --k) {
             if (strcmp(g->nodes[k]->name, want) == 0) {
                 r.join_at = k + 1;
-                if (D->ne[1] > 16) {
-                    // [BC-252] fusion-aware join (review w-fn-4w F1): when ffn_moe_out at k ends a weighted reduction that
-                    // [MOECOMBINE] fuses with the 5 nodes k..k+4 (it reads the shared-expert output), join right before
+                if (D->ne[1] > ((ggml_cuda_q4p_side_enabled() || ggml_cuda_q4p_mu_enabled()) ? 8 : 16)) {
+                    // [BC-252] / [Q4P_SIDE] fusion-aware join: when ffn_moe_out at k ends a weighted reduction that
+                    // [MOECOMBINE] fuses with the 5 nodes k..k+4 (T > 8, it reads the shared-expert output), join right before
                     // the reduction's first node instead of at k + 1, so the fused launch starts after the join and the
                     // shared expert still overlaps every routed-expert MUL_MAT_ID before it
                     ggml_cuda_moe_combine_match cm;
@@ -20584,16 +20988,19 @@ static void ggml_cuda_shexp_side_plan(const ggml_cgraph * g, std::vector<ggml_cu
         }
         runs.push_back(r);
     }
+    const size_t n_shexp = runs.size();
     const bool qkv_side = ggml_cuda_shexp_side_enabled() && ggml_cuda_qkv_side_enabled();  // the optimize pass moves them only then
     if (qkv_side || gdn_side) {
         std::vector<ggml_cuda_shexp_chain> groups;
         if (qkv_side) {
             ggml_cuda_qkv_side_groups(g, idx, n_use, groups);
         }
+        size_t n_qkv = 0;
         for (const ggml_cuda_shexp_chain & c : groups) {
             // only groups the optimize pass left contiguous at their insert point
             if (c.nodes.back() - c.nodes.front() + 1 == (int) c.nodes.size() && c.insert_at == c.nodes.front()) {
                 runs.push_back({ c.nodes.front(), c.nodes.back(), c.first_use, c.first_use });
+                ++n_qkv;
             }
         }
         size_t n_gdn = 0;
@@ -20626,6 +21033,13 @@ static void ggml_cuda_shexp_side_plan(const ggml_cgraph * g, std::vector<ggml_cu
         if (!logged && !runs.empty()) {
             logged = true;
             GGML_LOG_INFO("%s: [QKVSIDE] first planned graph: %zu Q/K/V groups found, %zu side runs kept (with shared-expert chains)\n", __func__, groups.size(), runs.size());
+        }
+        if (ggml_cuda_q4p_side_enabled() && !runs.empty()) {
+            static std::atomic<bool> q4p_logged{false};
+            if (!q4p_logged.exchange(true)) {
+                GGML_LOG_INFO("%s: [Q4P_SIDE] engaged: shexp=%zu qkv=%zu gdn=%zu kept=%zu side runs in first planned graph\n",
+                              __func__, n_shexp, n_qkv, n_gdn, runs.size());
+            }
         }
     }
 }
@@ -21446,7 +21860,8 @@ static bool ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                                 node->src[j]->buffer->buft->device == expected_dev) ||
                                ((integrated || ggml_cuda_host_weights_enabled()) &&
                                 ggml_backend_buft_is_cuda_host(node->src[j]->buffer->buft)) ||
-                               (moe_device_src && ggml_backend_buft_is_host(node->src[j]->buffer->buft)));
+                               (moe_device_src && ggml_backend_buft_is_host(node->src[j]->buffer->buft)) ||
+                               (j == 0 && ggml_cuda_pinned_host_get_rows_ok(nullptr, node)));
                     }
                 }
 #else
@@ -22281,6 +22696,10 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                 i += n;
             }
         }
+    }
+
+    if (!disable_fusion && ggml_cuda_q4p_round_enabled()) {
+        ggml_cuda_q4p_round_chain_sample_optimize(cgraph, params);
     }
 
     if (!disable_fusion) {
@@ -24712,6 +25131,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_host_pin") == 0) {
         return (void *)ggml_cuda_host_pin;
+    }
+    if (strcmp(name, "ggml_backend_cuda_pinned_host_get_rows_ok") == 0) {
+        return (void *)ggml_cuda_pinned_host_get_rows_ok;
     }
     // fork (INKMISS, LLAMA_INK_HOST_PIN): page-lock read-only file pages in place (unpin with ggml_backend_cuda_host_unpin)
     if (strcmp(name, "ggml_backend_cuda_host_pin_ro") == 0) {
