@@ -4840,8 +4840,8 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     if (ggml_cuda_nvfp4_planar_active() && (ggml_cuda_nvfp4_planar_any(src0_) || ggml_cuda_nvfp4_planar_any(src1_))) {
         GGML_ABORT("%s: planar NVFP4 tensor reached unhooked mul_mat (%s)", __func__, src0_->name);
     }
-    // [UBKLD2] small-M BF16 / Q8_0 products (default: GDN alpha / beta) in a batch-invariant kernel (bf16-det.cu);
-    // GGML_CUDA_BF16_DET=0 turns it off
+    // [UBKLD2] small-M BF16 / Q8_0 products in a batch-invariant kernel (bf16-det.cu); default off,
+    // GGML_CUDA_BF16_DET=3 = GDN alpha / beta (the gated scope)
     if (ggml_cuda_bf16_det_takes(src0_) && src0_->buffer != nullptr &&
             src0_->buffer->buft == ggml_backend_cuda_buffer_type(ctx.device) &&
             ggml_cuda_bf16_det_mul_mat(ctx, src0_, src1_, dst)) {
