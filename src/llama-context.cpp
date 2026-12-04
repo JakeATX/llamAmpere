@@ -8183,7 +8183,8 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
                 const char * e = getenv("LLAMA_MOE_KVTAIL_HEADROOM");
                 return k && atoi(k) == 1 && e && atoi(e) == 1;
             }();
-            const bool headroom = kvtail_headroom && want > ink_loan_boot && want < cap && elastic_kv && elastic_kv->elastic_on();
+            const bool headroom = kvtail_headroom && want > ink_loan_boot && want < cap && elastic_kv && elastic_kv->elastic_on() &&
+                    !elastic_kv->elastic_paged();
             bool sized = headroom && moe_cache->resize(cap) && moe_cache->kvtail_prearm(ink_loan_boot, want);
             headroom_want = sized ? want : 0;
             // fork (PLOAN F1): a partial loan whose kept banks still fit is not rebuilt for a small grow: a resize to
@@ -8277,7 +8278,7 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
         // KV takes back as the context fills. Its slots become tail slots: the KV then gets them back slot by slot
         // (elastic_kv_make_room) instead of through a rebuild of the whole cache. Armed before the reserve below, so every
         // graph built from here keeps to the slots that survive a give-back. False (and nothing changes) with the flag unset.
-        if (grown && elastic_kv && elastic_kv->elastic_on()) {
+        if (grown && elastic_kv && elastic_kv->elastic_on() && !elastic_kv->elastic_paged()) {
             moe_cache->kvtail_arm(ink_loan_boot);
         }
         // the reserve above ran without the cache (its expert ops on the host): reserve again with it
@@ -9086,7 +9087,7 @@ bool llama_context::ink_stream_take(uint32_t n_tokens, llama_seq_id seq) {
         // LLAMA_ELASTIC_KV: this call's KV records are mapped before the take (elastic_kv_prepare); the next call of
         // this size maps up to depth + n_tokens more positions (+ page rounding and the 128 MiB default margin)
         size_t kv_more = 0;
-        if (elastic_kv && elastic_kv->elastic_on()) {
+        if (elastic_kv && elastic_kv->elastic_on() && !elastic_kv->elastic_paged()) { // WIN0LOAN: position-based, one stream
             const uint64_t depth = seq >= 0 ? (uint64_t) std::max<llama_pos>(0, memory->seq_pos_max(seq) + 1) : 0;
             const uint32_t want  = elastic_kv->elastic_groups_for((uint32_t) std::min<uint64_t>(UINT32_MAX, depth + 3ull*n_tokens));
             const uint32_t have  = elastic_kv->elastic_groups();

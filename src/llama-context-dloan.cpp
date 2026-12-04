@@ -42,6 +42,12 @@ void llama_context::dloan_init() {
         LLAMA_LOG_WARN("%s: [DLOAN] the draft window cache is not on a GPU: no loan\n", __func__);
         return;
     }
+    if (compute_peer == nullptr) {
+        // the tick runs from the target's decode through the shared-compute link (LLAMA_SHARED_COMPUTE=0 cuts it)
+        LLAMA_LOG_WARN("%s: [DLOAN] the draft context shares no compute with its target: no loan (the window moves only "
+                "inside its %u boot cells)\n", __func__, kv->get_size());
+        return;
+    }
     const char * k = getenv("LLAMA_DRAFT_LOAN_KEEP_MIB");
     const char * s = getenv("LLAMA_DRAFT_LOAN_STEP");
     dloan_keep = (size_t) std::max(64l, k && k[0] ? strtol(k, nullptr, 10) : 1024l) << 20;
@@ -70,6 +76,11 @@ bool llama_context::dloan_resize(uint32_t cells, const char * why) {
         LLAMA_LOG_DEBUG("%s: [DLOAN] resize %u -> %u skipped: %s\n", __func__, cur, cells, no);
         return false; // e.g. a lent KV tail or a pending shift: the next tick tries again
     }
+    if (mtp_pipe.pending) {
+        // LLAMA_MTP_PIPELINE: a queued draft step still reads the K/V a resize would free; the next tick tries again
+        LLAMA_LOG_DEBUG("%s: [DLOAN] resize %u -> %u skipped: a pipelined draft step is pending\n", __func__, cur, cells);
+        return false;
+    }
     const int64_t  t0 = ggml_time_us();
     const uint32_t w0 = kv->dwin_window();
     if (cells < cur) {
@@ -85,7 +96,8 @@ bool llama_context::dloan_resize(uint32_t cells, const char * why) {
     }
     LLAMA_LOG_WARN("%s: [DLOAN] draft cells %u -> %u (%.1f -> %.1f MiB), window %u -> %u, longest sequence %u, %s, %.1f ms%s\n",
             __func__, cur, kv->get_size(), cur*cb/1048576.0, kv->get_size()*cb/1048576.0, w0, kv->dwin_window(),
-            kv->dwin_longest(), why, (ggml_time_us() - t0)/1000.0, ok ? "" : " (resize refused, size kept)");
+            kv->dwin_longest(), why, (ggml_time_us() - t0)/1000.0,
+            ok ? "" : " (resize refused, size kept: e.g. masked cells shared by several sequences hold the live count up)");
     return ok;
 }
 

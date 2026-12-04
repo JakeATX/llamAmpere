@@ -112,9 +112,6 @@ void llama_kv_cache::sj_kvarn_free_put(int32_t r) {
 }
 
 uint32_t llama_kv_cache::elastic_records_hw() const {
-    if (scratch.user != nullptr) {
-        return elastic_n_groups; // a lent KV tail points into the mapped pages: none of them go while it is out
-    }
     uint32_t hw = sj_kvarn_n_groups;
     while (hw > 0 && sj_kvarn_ref[hw - 1] == 0) {
         --hw;
@@ -127,8 +124,13 @@ uint32_t llama_kv_cache::elastic_paged_want(uint32_t n_tokens) const {
     // flush maps more at sj_kvarn_alloc_groups (elastic_require_groups)
     const uint64_t need = (uint64_t) elastic_records_hw() + (n_tokens + sj_kvarn.group - 1)/sj_kvarn.group + 2ull*n_stream;
     const uint64_t step = std::max<uint32_t>(1, elastic_step);
-    const uint64_t g    = (need + step - 1)/step*step;
-    return (uint32_t) std::min<uint64_t>(sj_kvarn_n_groups, std::max<uint64_t>(g, elastic_floor_groups));
+    uint64_t g = std::max<uint64_t>((need + step - 1)/step*step, elastic_floor_groups);
+    if (scratch.user != nullptr) {
+        // a lent KV tail points into the mapped pages: none of them go while it is out (and the lent records are off
+        // the free list, so mapping more for them would only take memory nobody can use)
+        g = std::max<uint64_t>(g, elastic_n_groups);
+    }
+    return (uint32_t) std::min<uint64_t>(sj_kvarn_n_groups, g);
 }
 
 void llama_kv_cache::elastic_require_groups(uint32_t g) {
