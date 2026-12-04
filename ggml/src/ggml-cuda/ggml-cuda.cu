@@ -148,6 +148,7 @@ static void ggml_cuda_q8p_to_blocks(const ggml_tensor * t) {
 #include "ggml-cuda/dsv4-hc.cuh"
 #include "ggml-cuda/hc-fused.cuh"
 #include "ggml-cuda/gdn-gates-q4p.cuh"
+#include "ggml-cuda/qknr-q4p.cuh"
 #include "ggml-cuda/set.cuh"
 #include "ggml-cuda/set-rows-sjkvarn-rot.cuh"
 #include "ggml-cuda/set-rows.cuh"
@@ -3620,6 +3621,10 @@ static ggml_backend_cuda_kv_stream_runtime_t ggml_cuda_kv_stream_runtime_from_te
 
     auto * context = static_cast<ggml_backend_cuda_kv_stream_buffer_context *>(tensor->buffer->context);
     return context->runtime;
+}
+
+static bool ggml_cuda_tensor_is_kv_stream(const ggml_tensor * tensor) {
+    return ggml_cuda_kv_stream_runtime_from_tensor(tensor) != nullptr;
 }
 
 static bool ggml_cuda_kv_stream_fattn_fits(const ggml_tensor * dst) {
@@ -18820,6 +18825,15 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         }
     }
 
+    // [Q4P-QKNR] Opt-in fused Q/K per-head RMS-norm + RoPE (+ KV store) at T = 1..8 (GGML_CUDA_Q4P_QKNR=1|check).
+    if (node->op == GGML_OP_RMS_NORM || node->op == GGML_OP_SET_ROWS) {
+        const int n_qknr = ggml_cuda_try_fuse_q4p_qknr(*cuda_ctx, cgraph, i, look_graph,
+                ggml_cuda_is_view_or_noop, ggml_cuda_tensor_is_kv_stream);
+        if (n_qknr >= 0) {
+            return n_qknr;
+        }
+    }
+
     // [HCPN] ahead of the other RMS_NORM fusions: HC_PRE_XN supersedes NORM_CAST at the norms it applies to
     if (node->op == GGML_OP_DSV4_HC_POST || node->op == GGML_OP_RMS_NORM) {
         const int n_hc = ggml_cuda_fuse_hc_norm(*cuda_ctx, cgraph, i);
@@ -20229,6 +20243,9 @@ static void ggml_cuda_qkv_side_groups(const ggml_cgraph * g, const std::unordere
                 !ggml_cuda_side_group_find(g, seeds, idx, n_use, c)) {
             continue;
         }
+        ggml_cuda_q4p_qknr_extend_qkv_side(g, idx, n_use, seeds[0], seeds[1], seeds[2], gate_seed,
+                c.nodes, c.ext, c.insert_at, c.first_use,
+                ggml_cuda_is_view_or_noop, ggml_cuda_tensor_is_kv_stream, ggml_cuda_side_input_needs_keep);
         groups.push_back(c);
     }
 }
@@ -22489,6 +22506,11 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
             }
             i += m.count - 1;
         }
+    }
+
+    if (!disable_fusion && ggml_cuda_q4p_qknr_mode() != 0) {
+        ggml_cuda_q4p_qknr_add_alloc_deps(cgraph, params->user_data, params->add_alloc_dep,
+                ggml_cuda_is_view_or_noop, ggml_cuda_tensor_is_kv_stream);
     }
 
     // [#87] a gated_delta_net that reads its state through s_copy reads the s_copy rows at its own position, not

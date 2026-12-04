@@ -2926,9 +2926,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     cb(Qcur, "Qcur_normed", il);
 
     ggml_tensor * Kcur = loop_add(build_lora_mm(model.layers[il].wk, cur, model.layers[il].wk_s), loop_qkv[1]);
+    ggml_tensor * Kcur_mm = Kcur;
     cb(Kcur, "Kcur", il);
 
     ggml_tensor * Vcur = loop_add(build_lora_mm(model.layers[il].wv, cur, model.layers[il].wv_s), loop_qkv[2]);
+    ggml_tensor * Vcur_mm = Vcur;
     cb(Vcur, "Vcur", il);
 
     Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
@@ -2944,6 +2946,19 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     cb(Qcur, "Qcur", il);
     cb(Kcur, "Kcur", il);
     cb(Vcur, "Vcur", il);
+
+    // [Q4P-QKNR] Opt-in (GGML_CUDA_Q4P_QKNR=1|check, default off): expand wq/wk/wv ahead of the Q/K
+    // norms so Q(norm+rope), K(norm+rope), and cpy_k/cpy_v form one contiguous fusion window while
+    // keeping every [QKVSIDE] seed tensor and node name unchanged.
+    static const bool q4p_qknr = [] {
+        const char * e = std::getenv("GGML_CUDA_Q4P_QKNR");
+        return e != nullptr && e[0] != '\0' && (std::strcmp(e, "check") == 0 || std::atoi(e) != 0);
+    }();
+    if (q4p_qknr) {
+        ggml_build_forward_expand(gf, Qcur_full);
+        ggml_build_forward_expand(gf, Kcur_mm);
+        ggml_build_forward_expand(gf, Vcur_mm);
+    }
 
     const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
 

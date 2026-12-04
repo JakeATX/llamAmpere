@@ -9935,6 +9935,273 @@ struct test_gdn_gates : public test_case {
 //   gate = softplus(W_alpha y + dt) * a,  beta = sigmoid(W_beta y)
 // CUDA fuses into one launch with GGML_CUDA_Q4P_GDNG=1 (or =check for on-GPU 0-ULP bit check vs unfused).
 // warm_q8_cache=true prepends a Q8_0 matmul on y so ctx.q8_cache is hot (matching real Qwen4 stream-0 flow).
+// [Q4P-QKNR] Fused Q/K per-head RMS-norm + RoPE (+ KV cache store, F16/F32 or SJ-KVaRN ROT256 + F16 sink)
+// for Qwen4 full-attention (QSA) layers, indexer Q, MTP catch-up, and standalone KV store pairs at T = 1..8.
+// CUDA fuses into 1 launch with GGML_CUDA_Q4P_QKNR=1 (or =check for on-GPU 0-ULP bit check vs unfused CUDA).
+struct test_qknr_q4p : public test_case {
+    const int       scenario;     // 0=Q+K+KV, 1=indexer Q only, 2=MTP K+KV, 3=standalone KV pair
+    const int64_t   head_dim;
+    const int64_t   n_head_q;
+    const int64_t   n_head_kv;
+    const int64_t   n_tokens;
+    const int       n_dims;
+    const int       rope_mode;
+    const int       kv_mode;      // 0=F16, 1=F32, 2=SJ-KVaRN ROT256 TQ6_0
+    const bool      f16_sink;
+    const ggml_type idx_type;
+    const bool      strided_q;
+    const bool      keep_k_live;
+    const bool      flat_2d;
+    const bool      has_ff;
+    const float     ext_factor;
+
+    static constexpr int64_t k_cache_rows = 24;
+    static constexpr int     k_sink_rows  = 4;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        if (scenario == 1) { return "QKNR_Q4P_INDEXER"; }
+        if (scenario == 2) { return "QKNR_Q4P_MTP"; }
+        if (scenario == 3) { return "QKNR_Q4P_KVPAIR"; }
+        return kv_mode == 2 ? "QKNR_Q4P_SJKVARN" : "QKNR_Q4P";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR13(scenario, head_dim, n_head_q, n_head_kv, n_tokens, n_dims, rope_mode,
+                kv_mode, f16_sink, idx_type, strided_q, keep_k_live, has_ff);
+    }
+
+    bool run_whole_graph() override  { return true; }
+    bool perf_whole_graph() override { return true; }
+    int  graph_replays() override    { return (head_dim == 256 && n_tokens <= 8 && (scenario == 0 || scenario == 2)) ? 2 : 1; }
+
+    double max_nmse_err() override {
+        if (kv_mode == 2 && scenario != 1) {
+            return 0.005;
+        }
+        return (kv_mode == 0 && scenario != 1) ? 1e-4 : 1e-5;
+    }
+
+    test_qknr_q4p(int scenario = 0, int64_t head_dim = 256, int64_t n_head_q = 16, int64_t n_head_kv = 2,
+            int64_t n_tokens = 4, int n_dims = 64, int rope_mode = GGML_ROPE_TYPE_IMROPE,
+            int kv_mode = 0, bool f16_sink = false, ggml_type idx_type = GGML_TYPE_I64,
+            bool strided_q = true, bool keep_k_live = false, bool flat_2d = false,
+            bool has_ff = false, float ext_factor = 0.0f)
+        : scenario(scenario), head_dim(head_dim), n_head_q(n_head_q), n_head_kv(n_head_kv),
+          n_tokens(n_tokens), n_dims(n_dims), rope_mode(rope_mode), kv_mode(kv_mode),
+          f16_sink(f16_sink), idx_type(idx_type), strided_q(strided_q), keep_k_live(keep_k_live),
+          flat_2d(flat_2d), has_ff(has_ff), ext_factor(ext_factor) {}
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE || t->view_src != nullptr) {
+                continue;
+            }
+            const std::string name = ggml_get_name(t);
+            if (name == "pos") {
+                const int64_t n = ggml_nelements(t);
+                std::vector<int32_t> p((size_t) n);
+                for (int64_t i = 0; i < n; ++i) {
+                    p[(size_t) i] = (int32_t) (100000 + i * 3);
+                }
+                ggml_backend_tensor_set(t, p.data(), 0, p.size() * sizeof(int32_t));
+            } else if (name == "k_idxs" || name == "v_idxs") {
+                const int64_t n = ggml_nelements(t);
+                if (t->type == GGML_TYPE_I64) {
+                    std::vector<int64_t> idx((size_t) n);
+                    for (int64_t i = 0; i < n; ++i) {
+                        idx[(size_t) i] = (i < 3) ? i : (4 + i);
+                    }
+                    ggml_backend_tensor_set(t, idx.data(), 0, idx.size() * sizeof(int64_t));
+                } else {
+                    std::vector<int32_t> idx((size_t) n);
+                    for (int64_t i = 0; i < n; ++i) {
+                        idx[(size_t) i] = (int32_t) ((i < 3) ? i : (4 + i));
+                    }
+                    ggml_backend_tensor_set(t, idx.data(), 0, idx.size() * sizeof(int32_t));
+                }
+            } else if (name == "k_cache" || name == "v_cache") {
+                std::vector<uint8_t> zeros(ggml_nbytes(t), 0);
+                ggml_backend_tensor_set(t, zeros.data(), 0, zeros.size());
+            } else if (name == "q_norm_w" || name == "k_norm_w") {
+                init_tensor_uniform(t, 0.5f, 1.5f);
+            } else if (name == "freq_factors") {
+                init_tensor_uniform(t, 0.5f, 2.0f);
+            } else if (name == "q_full" || name == "k_in" || name == "v_in") {
+                init_tensor_uniform(t, -2.0f, 2.0f);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const float eps = 1e-6f;
+        const bool  is_multi = (rope_mode == GGML_ROPE_TYPE_IMROPE || rope_mode == GGML_ROPE_TYPE_MROPE);
+
+        ggml_tensor * pos = nullptr;
+        ggml_tensor * ff  = nullptr;
+        if (scenario != 3) {
+            pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, is_multi ? n_tokens * 4 : n_tokens);
+            ggml_set_name(pos, "pos");
+            if (has_ff) {
+                ff = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_dims / 2);
+                ggml_set_name(ff, "freq_factors");
+            }
+        }
+
+        auto apply_rope = [&](ggml_tensor * x) -> ggml_tensor * {
+            const float freq_scale = ext_factor != 0.0f ? 0.5f : 1.0f;
+            if (is_multi) {
+                int sections[4] = { 11, 11, 10, 0 };
+                if (n_dims != 64) {
+                    const int s0 = n_dims / 6;
+                    sections[0] = s0;
+                    sections[1] = s0;
+                    sections[2] = n_dims / 2 - 2 * s0;
+                    sections[3] = 0;
+                }
+                return ggml_rope_multi(ctx, x, pos, ff, n_dims, sections, rope_mode,
+                        32768, 10000000.0f, freq_scale, ext_factor, 1.0f, 32.0f, 1.0f);
+            }
+            return ggml_rope_ext(ctx, x, pos, ff, n_dims, rope_mode,
+                    32768, 10000000.0f, freq_scale, ext_factor, 1.0f, 32.0f, 1.0f);
+        };
+
+        ggml_tensor * q_out = nullptr;
+        if (scenario == 0 || scenario == 1) {
+            ggml_tensor * q_norm_w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, head_dim);
+            ggml_set_name(q_norm_w, "q_norm_w");
+
+            ggml_tensor * q_in = nullptr;
+            if (scenario == 0 && strided_q) {
+                ggml_tensor * q_full = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, head_dim * 2 * n_head_q, n_tokens);
+                ggml_set_name(q_full, "q_full");
+                q_in = ggml_view_3d(ctx, q_full, head_dim, n_head_q, n_tokens,
+                        sizeof(float) * head_dim * 2,
+                        sizeof(float) * head_dim * 2 * n_head_q, 0);
+            } else if (scenario == 1 && flat_2d) {
+                ggml_tensor * q_full = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, head_dim, n_tokens);
+                ggml_set_name(q_full, "q_full");
+                q_in = q_full;
+            } else {
+                ggml_tensor * q_full = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, head_dim, n_head_q, n_tokens);
+                ggml_set_name(q_full, "q_full");
+                q_in = q_full;
+            }
+            ggml_tensor * q_mul = ggml_mul(ctx, ggml_rms_norm(ctx, q_in, eps), q_norm_w);
+            if (scenario == 1 && flat_2d) {
+                q_mul = ggml_reshape_3d(ctx, q_mul, head_dim, 1, n_tokens);
+            }
+            q_out = apply_rope(q_mul);
+            ggml_set_name(q_out, "q_out");
+        }
+
+        if (scenario == 1) {
+            return q_out;
+        }
+
+        const int64_t kv_width = head_dim * n_head_kv;
+        ggml_tensor * k_in = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kv_width, n_tokens);
+        ggml_tensor * v_in = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kv_width, n_tokens);
+        ggml_set_name(k_in, "k_in");
+        ggml_set_name(v_in, "v_in");
+
+        ggml_tensor * k_out  = nullptr;
+        ggml_tensor * k_flat = nullptr;
+        ggml_tensor * v_v    = nullptr;
+        ggml_tensor * v_flat = nullptr;
+
+        if (scenario == 0 || scenario == 2) {
+            ggml_tensor * k_norm_w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, head_dim);
+            ggml_set_name(k_norm_w, "k_norm_w");
+            ggml_tensor * k_v = ggml_reshape_3d(ctx, k_in, head_dim, n_head_kv, n_tokens);
+            k_out  = apply_rope(ggml_mul(ctx, ggml_rms_norm(ctx, k_v, eps), k_norm_w));
+            ggml_set_name(k_out, "k_out");
+            k_flat = ggml_view_2d(ctx, k_out, kv_width, n_tokens, k_out->nb[2], 0);
+            v_v    = ggml_reshape_3d(ctx, v_in, head_dim, n_head_kv, n_tokens);
+            v_flat = ggml_view_2d(ctx, v_v, kv_width, n_tokens, v_v->nb[2], 0);
+        } else {
+            k_flat = k_in;
+            v_flat = v_in;
+        }
+
+        ggml_tensor * k_idxs = ggml_new_tensor_1d(ctx, idx_type, n_tokens);
+        ggml_tensor * v_idxs = ggml_new_tensor_1d(ctx, idx_type, n_tokens);
+        ggml_set_name(k_idxs, "k_idxs");
+        ggml_set_name(v_idxs, "v_idxs");
+
+        const ggml_type kv_type    = (kv_mode == 2) ? GGML_TYPE_TQ6_0 : (kv_mode == 1 ? GGML_TYPE_F32 : GGML_TYPE_F16);
+        const size_t    packed_row = ggml_row_size(kv_type, kv_width);
+        const int64_t   alloc_rows = k_cache_rows +
+            ((kv_mode == 2 && f16_sink) ? (k_sink_rows * kv_width * (int64_t) sizeof(ggml_fp16_t) + (int64_t) packed_row - 1) / (int64_t) packed_row : 0);
+
+        ggml_tensor * k_cache = ggml_new_tensor_2d(ctx, kv_type, kv_width, alloc_rows);
+        ggml_tensor * v_cache = ggml_new_tensor_2d(ctx, kv_type, kv_width, alloc_rows);
+        ggml_set_name(k_cache, "k_cache");
+        ggml_set_name(v_cache, "v_cache");
+
+        ggml_tensor * cpy_k = (kv_mode == 2)
+            ? ggml_set_rows_sj_kvarn_rot(ctx, k_cache, k_flat, k_idxs, 256)
+            : ggml_set_rows(ctx, k_cache, k_flat, k_idxs);
+        ggml_tensor * cpy_v = (kv_mode == 2)
+            ? ggml_set_rows_sj_kvarn_rot(ctx, v_cache, v_flat, v_idxs, 256)
+            : ggml_set_rows(ctx, v_cache, v_flat, v_idxs);
+        if (kv_mode == 2 && f16_sink) {
+            cpy_k->op_params[2] = k_sink_rows;
+            cpy_k->op_params[3] = (int32_t) k_cache_rows;
+            cpy_v->op_params[2] = k_sink_rows;
+            cpy_v->op_params[3] = (int32_t) k_cache_rows;
+        }
+        ggml_set_name(cpy_k, "cpy_k");
+        ggml_set_name(cpy_v, "cpy_v");
+
+        // Expand in the exact Qwen4 graph order so Q, K, cpy_k, cpy_v form one contiguous window before readback.
+        if (gf != nullptr) {
+            if (q_out != nullptr) { ggml_build_forward_expand(gf, q_out); }
+            if (v_v   != nullptr) { ggml_build_forward_expand(gf, v_v); }
+            if (k_out != nullptr) { ggml_build_forward_expand(gf, k_out); }
+            ggml_build_forward_expand(gf, cpy_k);
+            ggml_build_forward_expand(gf, cpy_v);
+        }
+
+        if (mode == MODE_PERF) {
+            return cpy_v;
+        }
+
+        auto read_kv = [&](ggml_tensor * sr) -> ggml_tensor * {
+            if (kv_mode == 2 && f16_sink) {
+                ggml_tensor * sink = ggml_view_2d(ctx, sr, kv_width, k_sink_rows,
+                        (size_t) kv_width * sizeof(ggml_fp16_t), (size_t) k_cache_rows * packed_row);
+                sink->type  = GGML_TYPE_F16;
+                sink->nb[0] = sizeof(ggml_fp16_t);
+                ggml_tensor * tail = ggml_view_2d(ctx, sr, kv_width, k_cache_rows - k_sink_rows,
+                        packed_row, (size_t) k_sink_rows * packed_row);
+                ggml_tensor * combined = ggml_concat(ctx,
+                        ggml_cpy(ctx, sink, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kv_width, k_sink_rows)),
+                        ggml_cpy(ctx, tail, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kv_width, k_cache_rows - k_sink_rows)), 1);
+                return ggml_reshape_1d(ctx, combined, kv_width * k_cache_rows);
+            }
+            if (kv_mode == 1) {
+                return ggml_reshape_1d(ctx, sr, kv_width * k_cache_rows);
+            }
+            return ggml_reshape_1d(ctx,
+                    ggml_cpy(ctx, sr, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kv_width, k_cache_rows)),
+                    kv_width * k_cache_rows);
+        };
+
+        ggml_tensor * out = ggml_concat(ctx, read_kv(cpy_k), read_kv(cpy_v), 0);
+        if (q_out != nullptr) {
+            out = ggml_concat(ctx, ggml_reshape_1d(ctx, q_out, ggml_nelements(q_out)), out, 0);
+        }
+        if (keep_k_live && k_out != nullptr) {
+            out = ggml_concat(ctx, out, ggml_reshape_1d(ctx, k_out, ggml_nelements(k_out)), 0);
+        }
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 struct test_gdn_gates_q4p : public test_case {
     const int64_t K;
     const int64_t rows;
@@ -29079,6 +29346,52 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_gdn_gates_q4p(2048, 32, nt, 1, false, true,  false));
         test_cases.emplace_back(new test_gdn_gates_q4p(2048, 32, nt, 1, false, false, true));
     }
+    // [Q4P-QKNR] Fused Q/K per-head RMS-norm + RoPE (+ KV store) at real Qwen4 shapes (T=1..8),
+    // F16 / F32 / SJ-KVaRN ROT256 (+ F16 sink), indexer Q, MTP catch-up, standalone KV pairs,
+    // partial head dims, all RoPE modes, live-Kcur, and T=12 non-fused fallback.
+    for (int64_t nt = 1; nt <= 8; ++nt) {
+        // Real Qwen4 QSA layer (256 x 16 Q strided, 256 x 2 K/V, IMRoPE 64): F16 and SJ-KVaRN + F16 sink
+        test_cases.emplace_back(new test_qknr_q4p(0, 256, 16, 2, nt, 64, GGML_ROPE_TYPE_IMROPE, 0, false, GGML_TYPE_I64, true,  false));
+        test_cases.emplace_back(new test_qknr_q4p(0, 256, 16, 2, nt, 64, GGML_ROPE_TYPE_IMROPE, 2, true,  GGML_TYPE_I64, true,  false));
+        // Real Qwen4 indexer_q (128 x 4, IMRoPE 64)
+        test_cases.emplace_back(new test_qknr_q4p(1, 128,  4, 0, nt, 64, GGML_ROPE_TYPE_IMROPE, 0, false, GGML_TYPE_I64, false, false));
+        // Real Qwen4 MTP catch-up (K 256 x 2 + cpy_k + cpy_v, F16)
+        test_cases.emplace_back(new test_qknr_q4p(2, 256,  0, 2, nt, 64, GGML_ROPE_TYPE_IMROPE, 0, false, GGML_TYPE_I64, false, false));
+    }
+    // SJ-KVaRN without sink, I32 indices, F32 KV, live-Kcur (write_dst=true), and T=12 non-fused fallback
+    test_cases.emplace_back(new test_qknr_q4p(0, 256, 16, 2,  4, 64, GGML_ROPE_TYPE_IMROPE, 0, false, GGML_TYPE_I32, true,  false));
+    test_cases.emplace_back(new test_qknr_q4p(0, 256, 16, 2,  4, 64, GGML_ROPE_TYPE_IMROPE, 1, false, GGML_TYPE_I64, true,  false));
+    test_cases.emplace_back(new test_qknr_q4p(0, 256, 16, 2,  1, 64, GGML_ROPE_TYPE_IMROPE, 2, false, GGML_TYPE_I64, true,  false));
+    test_cases.emplace_back(new test_qknr_q4p(0, 256, 16, 2,  4, 64, GGML_ROPE_TYPE_IMROPE, 2, false, GGML_TYPE_I32, true,  false));
+    test_cases.emplace_back(new test_qknr_q4p(0, 256, 16, 2,  8, 64, GGML_ROPE_TYPE_IMROPE, 2, false, GGML_TYPE_I64, true,  false));
+    test_cases.emplace_back(new test_qknr_q4p(0, 256, 16, 2,  4, 64, GGML_ROPE_TYPE_IMROPE, 0, false, GGML_TYPE_I64, true,  true));
+    test_cases.emplace_back(new test_qknr_q4p(0, 256, 16, 2,  4, 64, GGML_ROPE_TYPE_IMROPE, 2, true,  GGML_TYPE_I64, true,  true));
+    test_cases.emplace_back(new test_qknr_q4p(0, 256, 16, 2, 12, 64, GGML_ROPE_TYPE_IMROPE, 0, false, GGML_TYPE_I64, true,  false));
+    test_cases.emplace_back(new test_qknr_q4p(0, 256, 16, 2, 12, 64, GGML_ROPE_TYPE_IMROPE, 2, true,  GGML_TYPE_I64, true,  false));
+    test_cases.emplace_back(new test_qknr_q4p(1, 128,  4, 0, 12, 64, GGML_ROPE_TYPE_IMROPE, 0, false, GGML_TYPE_I64, false, false));
+    // All RoPE modes (MRoPE, NeoX + YaRN + freq_factors, Normal non-strided)
+    test_cases.emplace_back(new test_qknr_q4p(0, 256,  8, 2,  4, 64, GGML_ROPE_TYPE_MROPE,  0, false, GGML_TYPE_I64, true,  false));
+    test_cases.emplace_back(new test_qknr_q4p(0, 256,  8, 2,  4, 64, GGML_ROPE_TYPE_NEOX,   0, false, GGML_TYPE_I64, true,  false, false, true, 1.0f));
+    test_cases.emplace_back(new test_qknr_q4p(0, 128,  8, 2,  4, 64, GGML_ROPE_TYPE_NORMAL, 0, false, GGML_TYPE_I64, false, false));
+    // Partial head dims (< 256) and flat_2d single-head reshape
+    for (int64_t nt : { 1, 4, 7 }) {
+        test_cases.emplace_back(new test_qknr_q4p(0,  64, 8, 2, nt, 64, GGML_ROPE_TYPE_IMROPE, 0, false, GGML_TYPE_I64, true,  false));
+        test_cases.emplace_back(new test_qknr_q4p(0,  96, 8, 2, nt, 48, GGML_ROPE_TYPE_NEOX,   0, false, GGML_TYPE_I64, false, false));
+        test_cases.emplace_back(new test_qknr_q4p(0, 192, 8, 2, nt, 64, GGML_ROPE_TYPE_IMROPE, 0, false, GGML_TYPE_I64, true,  false));
+    }
+    for (int64_t nt : { 1, 4, 8 }) {
+        test_cases.emplace_back(new test_qknr_q4p(1, 128, 1, 0, nt, 64, GGML_ROPE_TYPE_IMROPE, 0, false, GGML_TYPE_I64, false, false, true));
+    }
+    // MTP catch-up with SJ-KVaRN + F16 sink
+    for (int64_t nt : { 1, 2, 4, 8 }) {
+        test_cases.emplace_back(new test_qknr_q4p(2, 256, 0, 2, nt, 64, GGML_ROPE_TYPE_IMROPE, 2, true,  GGML_TYPE_I64, false, false));
+    }
+    // Standalone cpy_k + cpy_v pairs (F16, SJ-KVaRN + sink, and partial F16 width 320)
+    for (int64_t nt : { 1, 4, 8 }) {
+        test_cases.emplace_back(new test_qknr_q4p(3, 256, 0, 2, nt, 64, GGML_ROPE_TYPE_IMROPE, 0, false, GGML_TYPE_I64, false, false));
+        test_cases.emplace_back(new test_qknr_q4p(3, 256, 0, 2, nt, 64, GGML_ROPE_TYPE_IMROPE, 2, true,  GGML_TYPE_I64, false, false));
+        test_cases.emplace_back(new test_qknr_q4p(3, 160, 0, 2, nt, 64, GGML_ROPE_TYPE_IMROPE, 0, false, GGML_TYPE_I64, false, false));
+    }
     // [SHEXPGATE] Flash-Next shared-expert gate, every token count, both add orders, and an odd size
     for (int64_t nt = 1; nt <= 8; ++nt) {
         test_cases.emplace_back(new test_shexp_gate(2560, 2560, nt, true));
@@ -36028,6 +36341,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     for (int64_t nt : { 1, 2, 4, 5, 8 }) {
         test_cases.emplace_back(new test_gdn_gates_q4p(2048, 32, nt, 1, true, true, false));
         test_cases.emplace_back(new test_gdn_gates_q4p(2048, 32, nt, 1, true, true, true));
+    }
+    // [Q4P-QKNR] Qwen4 QSA Q+K norm+rope+KV store & indexer_q perf (compare GGML_CUDA_Q4P_QKNR=0/1)
+    for (int64_t nt : { 1, 2, 4, 5, 8 }) {
+        test_cases.emplace_back(new test_qknr_q4p(0, 256, 16, 2, nt, 64, GGML_ROPE_TYPE_IMROPE, 0, false, GGML_TYPE_I64, true,  false));
+        test_cases.emplace_back(new test_qknr_q4p(0, 256, 16, 2, nt, 64, GGML_ROPE_TYPE_IMROPE, 2, true,  GGML_TYPE_I64, true,  false));
+    }
+    for (int64_t nt : { 1, 4, 8 }) {
+        test_cases.emplace_back(new test_qknr_q4p(1, 128,  4, 0, nt, 64, GGML_ROPE_TYPE_IMROPE, 0, false, GGML_TYPE_I64, false, false));
     }
     // [SHEXPGATE] shared-expert gate at verify widths (compare GGML_CUDA_SHEXP_GATE=0/1)
     for (int64_t nt : { 1, 4, 5, 8 }) {
