@@ -8,14 +8,15 @@ extern "C" {
 
 #define RPC_PROTO_MAJOR_VERSION    11
 #define RPC_PROTO_MINOR_VERSION    0
-#define RPC_PROTO_PATCH_VERSION    2
+#define RPC_PROTO_PATCH_VERSION    3
 
 #ifdef  __cplusplus
 // 111: + LSA_R2_MASS (inserted after LSA_PREFETCH; shifts DEPTH_MIX..MOE_OG_SLOTS).
 // 113 (UPSYNC 12-02): upstream sync (- ADD1, DIAG_MASK_INF/ZERO; + SLEEP, SIGMOID_BACK), GGML_MAX_SRC 10 -> 12.
 // 114: + GGML_OP_QSA_POOL_UPDATE.
 // 115: + GGML_OP_TOP_K_ROWS_PACKED.
-static_assert(GGML_OP_COUNT == 115, "GGML_OP_COUNT has changed - update RPC_PROTO_PATCH_VERSION");
+// 116-117: + GGML_OP_QWEN4_ATTN_GATE_MUL, GGML_OP_QWEN4_MTP_COMB.
+static_assert(GGML_OP_COUNT == 117, "GGML_OP_COUNT has changed - update RPC_PROTO_PATCH_VERSION");
 #endif
 
 #define GGML_RPC_MAX_SERVERS       16

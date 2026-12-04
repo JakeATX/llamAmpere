@@ -327,6 +327,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
 
     # fork: test-llama-archs, the generated models and test-fusion moved to top level with upstream (below)
     llama_build_and_test(test-mtp-state.cpp)
+    llama_build_and_test(test-qwen4-day0.cpp ../src/llama-mtp-vocab-builtin.cpp LABEL "turbo")
     llama_build(test-mtp-q5-head.cpp)
     llama_build(test-mtp-qsa-compact.cpp)
     target_include_directories(test-mtp-qsa-compact PRIVATE ${PROJECT_SOURCE_DIR}/src)

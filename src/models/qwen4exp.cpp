@@ -655,18 +655,27 @@ llama_model_qwen4exp::graph::build_hc_mix(
 
     // lo: the [hc_lr, T] down projection, inject: the [hc, T] scatter weights, both already scaled by 1/hc
     // (build_hc_combine takes inject pre-scaled, as upstream does)
-    ggml_tensor * lo_mm  = nullptr; // the plain w_down product, null with the merged weight
-    ggml_tensor * lo     = nullptr;
-    ggml_tensor * inject = nullptr;
+    ggml_tensor * lo_mm      = nullptr; // raw build_lora_mm product before 1/hc scale
+    ggml_tensor * lo         = nullptr;
+    ggml_tensor * inject     = nullptr;
+    ggml_tensor * w_down_arg = w_down;
+    ggml_tensor * w_inj_arg  = w_inject;
     if (w_down_inject) {
         // one matmul for both: the hc_down rows, then the hc_inject rows
         const int64_t n_lo = w_down_inject->ne[1] - hc;
         ggml_tensor * lo_inject = build_lora_mm(w_down_inject, xn);
+        lo_mm = lo_inject;
         // scale the combined rows before the split; both lo and inject use 1/hc
         lo_inject = ggml_scale(ctx0, lo_inject, 1.0f / (float) hc);
         lo     = ggml_view_2d(ctx0, lo_inject, n_lo, nt, lo_inject->nb[1], 0);
         inject = ggml_view_2d(ctx0, lo_inject, hc, nt, lo_inject->nb[1], ggml_row_size(lo_inject->type, n_lo));
         cb(inject, "hc_inject", il);
+        if (n_lo > 0 && w_down_inject->ne[2] == 1 && w_down_inject->ne[3] == 1 && ggml_is_contiguous(w_down_inject)) {
+            w_down_arg = ggml_view_2d(ctx0, w_down_inject, hc_dim, n_lo, w_down_inject->nb[1], 0);
+            w_inj_arg  = ggml_view_2d(ctx0, w_down_inject, hc_dim, hc,   w_down_inject->nb[1], (size_t) n_lo * w_down_inject->nb[1]);
+        } else {
+            lo_mm = nullptr;
+        }
     } else {
         lo_mm = build_lora_mm(w_down, xn);
         lo    = ggml_scale(ctx0, lo_mm, 1.0f / (float) hc);
@@ -679,8 +688,8 @@ llama_model_qwen4exp::graph::build_hc_mix(
     // into one split-K pass over W_down and W_inject, then silu and the 2*sigmoid scatter weights) and ggml_dsv4_hc_up
     // (W_up, sigmoid gate and the mean over the streams). Only plain BF16 (or Q8_0 with LLAMA_HC_FUSED=1 set) matmuls on xn / lo qualify (no LoRA, Hadamard
     // fold, scale tensor or precision policy). The activations stay f32 throughout. The unfused nodes above are left unreferenced.
-    // The merged [w_down | w_inject] weight (upstream converter) is not fused: it takes the unfused path.
-    if (lo_mm != nullptr) {
+    // Supports both split (w_down, w_inject) and merged (w_down_inject via contiguous 2D views) HC weights.
+    if (lo_mm != nullptr && w_down_arg != nullptr) {
         static const bool hc_fused = [] { const char * e = getenv("LLAMA_HC_FUSED"); return !e || atoi(e) != 0; }();
         // [HCQ8] Q8_0 HC weights take the fused path only with LLAMA_HC_FUSED=1 set explicitly (default: unfused, as before HCQ8).
         // W-FN-3's GGML_CUDA_HC_Q8W=1 is an alias: the same cand HCQ8 kernels (cand9 merge: one Q8_0 HC implementation).
@@ -702,27 +711,28 @@ llama_model_qwen4exp::graph::build_hc_mix(
             }
             return true;
         };
-        const int64_t R = w_down->ne[1];
+        const ggml_tensor * w_down_check = w_down_inject ? w_down_inject : w_down;
+        const int64_t R = w_down_arg->ne[1];
         // [B1] the FFN phases copy the injection weights to b1_ffn->inject and combine them in another graph,
         // which expects the non-activated (pre-sigmoid) weights
         bool ok = hc_fused && !hc_fused_blocked && nt >= 1 && nt <= 8 && hc == 4 && n_embd % 512 == 0 && R % 64 == 0 &&
             x->type == GGML_TYPE_F32 && ggml_is_contiguous(x) && x->ne[0] == n_embd && x->ne[1] == hc &&
             w_norm->type == GGML_TYPE_F32 && ggml_is_contiguous(w_norm) && ggml_nelements(w_norm) == hc_dim &&
-            plain_hc_mm(lo_mm, w_down, xn) && plain_hc_mm(gate, w_up, lo);
-        if (ok && w_inject) {
+            plain_hc_mm(lo_mm, w_down_check, xn) && plain_hc_mm(gate, w_up, lo);
+        if (ok && !w_down_inject && w_inject) {
             ggml_tensor * inj_mm = build_lora_mm(w_inject, xn);
-            ok = plain_hc_mm(inj_mm, w_inject, xn) && w_inject->type == w_down->type;
+            ok = plain_hc_mm(inj_mm, w_inject, xn) && w_inject->type == w_down_arg->type;
         }
         if (ok) {
             ggml_tensor * x3 = ggml_reshape_3d(ctx0, x, n_embd, hc, nt);
             ggml_tensor * wn = ggml_reshape_2d(ctx0, w_norm, n_embd, hc);
-            ggml_tensor * dn = ggml_dsv4_hc_down(ctx0, x3, wn, w_down, w_inject,
+            ggml_tensor * dn = ggml_dsv4_hc_down(ctx0, x3, wn, w_down_arg, w_inj_arg,
                     hparams.f_norm_rms_eps, 1.0f / (float) hc, 1.0f / (float) hc);
             // [BC-245] Q8_0 weights: the layer's device decides (its supports check owns the LLAMA_HC_DOWN_* variant
             // parse, so the graph cannot drift from it). Declined = the unfused graph below on the same device, never a
             // CPU run of the fused ops. BF16 weights skip the check and build exactly as before.
             ggml_tensor * mixed_q8 = nullptr;
-            if (w_down->type == GGML_TYPE_Q8_0) {
+            if (w_down_arg->type == GGML_TYPE_Q8_0) {
                 ggml_backend_dev_t dev = il >= 0 ? model.dev_layer(il) : model.dev_output();
                 mixed_q8 = ggml_dsv4_hc_up(ctx0, x3, wn, dn, w_up, 1.0f / (float) hc);
                 ok = ggml_backend_dev_supports_op(dev, dn) && ggml_backend_dev_supports_op(dev, mixed_q8);
@@ -730,7 +740,7 @@ llama_model_qwen4exp::graph::build_hc_mix(
             if (ok) {
                 cb(dn, "hc_fused_down", il);
                 ggml_tensor * inj = nullptr;
-                if (w_inject) {
+                if (w_inj_arg) {
                     // already 2*sigmoid(inject/hc): build_hc_combine sees the HC_DOWN view and skips its activation
                     inj = ggml_view_2d(ctx0, dn, hc, nt, hc*sizeof(float), R*nt*sizeof(float));
                     cb(inj, "hc_inject", il);
@@ -1624,6 +1634,30 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     ggml_tensor * inp_pos     = build_inp_pos();
     ggml_tensor * inp_out_ids = kv_only ? nullptr : build_inp_out_ids();
 
+    static const bool qwen4_mtp_comb_fused = [] {
+        const char * e = std::getenv("LLAMA_QWEN4_MTP_COMB_FUSED");
+        return e == nullptr || std::strcmp(e, "0") != 0;
+    }();
+    auto build_eh_input = [&](ggml_tensor * token, ggml_tensor * hidden, int64_t width) -> ggml_tensor * {
+        const bool can_fuse = qwen4_mtp_comb_fused &&
+            token->type == GGML_TYPE_F32 && hidden->type == GGML_TYPE_F32 &&
+            ggml_is_contiguous(token) && ggml_is_contiguous(hidden) &&
+            (layer.nextn.enorm->type == GGML_TYPE_F32 || layer.nextn.enorm->type == GGML_TYPE_F16 || layer.nextn.enorm->type == GGML_TYPE_BF16) &&
+            (layer.nextn.hnorm->type == GGML_TYPE_F32 || layer.nextn.hnorm->type == GGML_TYPE_F16 || layer.nextn.hnorm->type == GGML_TYPE_BF16) &&
+            ggml_is_contiguous(layer.nextn.enorm) && ggml_is_contiguous(layer.nextn.hnorm);
+        if (can_fuse) {
+            return ggml_qwen4_mtp_comb(ctx0, token, hidden, layer.nextn.enorm, layer.nextn.hnorm,
+                    nullptr, hparams.f_norm_rms_eps, (int32_t) hc);
+        }
+        ggml_tensor * hn = build_norm(ggml_reshape_3d(ctx0, hidden, n_embd, hc, width),
+                layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
+        cb(hn, "mtp_hnorm", il);
+        ggml_tensor * en = build_norm(token, layer.nextn.enorm, nullptr, LLM_NORM_RMS, il);
+        en = ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, en, n_embd, 1, width), n_embd, hc, width, 1);
+        cb(en, "mtp_enorm", il);
+        return ggml_concat(ctx0, en, hn, 0);
+    };
+
     if (cparams.mtp_chain) {
         const char * enabled = std::getenv("LLAMA_MTP_QWEN4EXP_CHAIN");
         GGML_ASSERT(enabled && std::strcmp(enabled, "1") == 0);
@@ -1640,11 +1674,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
         }
 
         auto build_proj = [&](ggml_tensor * token, ggml_tensor * hidden, int64_t width) {
-            ggml_tensor * hn = build_norm(ggml_reshape_3d(ctx0, hidden, n_embd, hc, width),
-                    layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
-            ggml_tensor * en = build_norm(token, layer.nextn.enorm, nullptr, LLM_NORM_RMS, il);
-            en = ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, en, n_embd, 1, width), n_embd, hc, width, 1);
-            return build_lora_mm(layer.nextn.eh_proj, ggml_concat(ctx0, en, hn, 0), layer.nextn.eh_proj_s);
+            return build_lora_mm(layer.nextn.eh_proj, build_eh_input(token, hidden, width), layer.nextn.eh_proj_s);
         };
         auto build_pos = [&](int64_t row0, int64_t width) {
             ggml_tensor * pos = ggml_cont(ctx0, ggml_view_2d(ctx0, inp_pos, width, 4,
@@ -1757,7 +1787,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
             ggml_tensor * hidden = ggml_reshape_2d(ctx0, residual, n_embd*hc, 1);
             hidden_all = hidden_all ? ggml_concat(ctx0, hidden_all, hidden, 1) : hidden;
             ggml_tensor * head = build_hc_mix(residual, w_head_norm, w_head_down,
-                    w_head_up, nullptr, nullptr, il).cur;
+                    w_head_up, nullptr, nullptr, layer.nextn.hc_head_down ? il : -1).cur;
             ggml_tensor * id = nullptr;
             ggml_tensor * provisional_logits = nullptr;
             if (batch_full_head && j + 1 < n_chain) {
@@ -1853,14 +1883,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
         return;
     }
 
-    ggml_tensor * h_norm = build_norm(ggml_reshape_3d(ctx0, h, n_embd, hc, n_tokens), layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
-    cb(h_norm, "mtp_hnorm", il);
-
-    ggml_tensor * e_norm = build_norm(tok_embd, layer.nextn.enorm, nullptr, LLM_NORM_RMS, il);
-    e_norm = ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, e_norm, n_embd, 1, n_tokens), n_embd, hc, n_tokens, 1);
-    cb(e_norm, "mtp_enorm", il);
-
-    ggml_tensor * eh_input = ggml_concat(ctx0, e_norm, h_norm, 0);
+    ggml_tensor * eh_input = build_eh_input(tok_embd, h, n_tokens);
     // The original [2*n_embd, hc, n_tokens] shape dispatches a separate
     // hc-column projection per token. Flattening the contiguous token/HC
     // columns lets prompt catch-up reuse the same weights in a large GEMM.
@@ -1931,7 +1954,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
 
     hc_mix head_mix = build_hc_mix(ggml_reshape_3d(ctx0, flat_out, n_embd, hc, flat_out->ne[1]),
             w_head_norm, w_head_down, w_head_up,
-            nullptr, nullptr, il);
+            nullptr, nullptr, layer.nextn.hc_head_down ? il : -1);
     cur = head_mix.cur;
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
@@ -2858,13 +2881,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     Kcur = build_norm(Kcur, model.layers[il].attn_k_norm, nullptr, LLM_NORM_RMS, il);
     cb(Kcur, "Kcur_normed", il);
 
-    ggml_tensor * gate = ggml_view_3d(ctx0, Qcur_full, n_embd_head, n_head, n_tokens,
-        ggml_element_size(Qcur_full) * n_embd_head * 2,
-        ggml_element_size(Qcur_full) * n_embd_head * 2 * n_head,
-        ggml_element_size(Qcur_full) * n_embd_head);
-    gate = ggml_cont_2d(ctx0, gate, n_embd_head * n_head, n_tokens);
-    cb(gate, "gate_reshaped", il);
-
     Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
 
     // Apply IMRoPE
@@ -2886,11 +2902,31 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     }
     cb(cur, "attn_pregate", il);
 
-    ggml_tensor * gate_sigmoid = ggml_sigmoid(ctx0, gate);
-    cb(gate_sigmoid, "gate_sigmoid", il);
+    static const bool qwen4_attn_gate_fused = [] {
+        const char * e = std::getenv("LLAMA_QWEN4_ATTN_GATE_FUSED");
+        return e == nullptr || std::strcmp(e, "0") != 0;
+    }();
+    if (qwen4_attn_gate_fused && model.split_mode() != LLAMA_SPLIT_MODE_TENSOR &&
+            cur->type == GGML_TYPE_F32 && Qcur_full->type == GGML_TYPE_F32 &&
+            ggml_is_contiguous(cur) && ggml_is_contiguous(Qcur_full) &&
+            Qcur_full->ne[0] == 2 * cur->ne[0] &&
+            Qcur_full->ne[1] == cur->ne[1] && Qcur_full->ne[2] == cur->ne[2] && Qcur_full->ne[3] == cur->ne[3]) {
+        cur = ggml_qwen4_attn_gate_mul(ctx0, cur, Qcur_full, (int32_t) n_embd_head);
+        cb(cur, "attn_gated", il);
+    } else {
+        ggml_tensor * gate = ggml_view_3d(ctx0, Qcur_full, n_embd_head, n_head, n_tokens,
+            ggml_element_size(Qcur_full) * n_embd_head * 2,
+            ggml_element_size(Qcur_full) * n_embd_head * 2 * n_head,
+            ggml_element_size(Qcur_full) * n_embd_head);
+        gate = ggml_cont_2d(ctx0, gate, n_embd_head * n_head, n_tokens);
+        cb(gate, "gate_reshaped", il);
 
-    cur = ggml_mul(ctx0, cur, gate_sigmoid);
-    cb(cur, "attn_gated", il);
+        ggml_tensor * gate_sigmoid = ggml_sigmoid(ctx0, gate);
+        cb(gate_sigmoid, "gate_sigmoid", il);
+
+        cur = ggml_mul(ctx0, cur, gate_sigmoid);
+        cb(cur, "attn_gated", il);
+    }
 
     ggml_tensor * attn_in = cur;
     cur = build_lora_mm(model.layers[il].wo, cur, model.layers[il].wo_s);

@@ -1213,7 +1213,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
         for (const auto & layer : model.layers) {
             for (const auto * weight : {layer.ffn_gate_exps, layer.ffn_up_exps, layer.ffn_down_exps,
                                        layer.ffn_gate_up_exps}) {
-                if (weight && (ggml_ai4_rate(weight->type) != 0 || ggml_ait_rate(weight->type) != 0 || weight->type == GGML_TYPE_AI65NL)) {
+                if (weight && llama_is_ai_slab_type(weight->type)) {
                     return true;
                 }
             }
@@ -3003,7 +3003,7 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot, size_t * 
         } else if (!ggml_is_contiguous(head) || ggml_n_dims(head) != 2) {
             why = "head is not a contiguous matrix";
         } else if (ggml_get_type_traits(head->type)->to_float == nullptr || ggml_exl3_bits(head->type) != 0 ||
-                ggml_ai4_rate(head->type) != 0 || ggml_ait_rate(head->type) != 0 || llama_draft_vocab_aif_head(head->type)) {
+                llama_is_ai_slab_type(head->type)) {
             why = "head type has no plain rows (EXL3 / AI+ slabs)";
         } else if (head_model->hadamard_rotations.count(head) || head_model->hadamard_inverses.count(head)) {
             why = "the output head is Hadamard-rotated";
@@ -3065,7 +3065,7 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot, size_t * 
                 head_model->split_mode() == LLAMA_SPLIT_MODE_TENSOR ||
                 head_model->hadamard_rotations.count(head) || head_model->hadamard_inverses.count(head) ||
                 (cparams.output_dev != nullptr && (head_model->hadamard_rotations.count(head_model->output) || head_model->hadamard_inverses.count(head_model->output))) ||
-                ggml_exl3_bits(head->type) != 0 || ggml_ai4_rate(head->type) != 0 || ggml_ait_rate(head->type) != 0 ||
+                ggml_exl3_bits(head->type) != 0 || llama_is_ai_slab_type(head->type) ||
                 (!ggml_backend_buft_is_host(hb) && (hd == nullptr || ggml_backend_dev_buffer_type(hd) != hb))) {
             LLAMA_LOG_WARN("%s: DSpine draft vocabulary shortlist not applied (head %s %s), the lattice scores the full head\n",
                     __func__, ggml_get_name(head), ggml_type_name(head->type));
@@ -3114,7 +3114,7 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot, size_t * 
         const char * env = getenv("LLAMA_DRAFT_VOCAB_COMPACT");
         const int force = env != nullptr && env[0] != '\0' ? atoi(env) : -1;
         const bool is_exl3 = ggml_exl3_bits(head->type) != 0;
-        const bool is_ai   = ggml_ai4_rate(head->type) != 0 || ggml_ait_rate(head->type) != 0 || head->type == GGML_TYPE_AI65NL; // AI+ tiles too
+        const bool is_ai   = llama_is_ai_slab_type(head->type); // 16-row slab formats (AmpInt+ v1/v2, AI8H, AI65NL, AIF25_V3)
         const bool full_head = llama_draft_vocab_full_head(head);
         const bool want = (dry_bytes != nullptr || !head_model->no_alloc()) && !head_model->hadamard_rotations.count(head) &&
                 !full_head && n_sel < head->ne[1] && (force == 1 || (force != 0 && (is_exl3 || is_ai)));
@@ -3151,7 +3151,7 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot, size_t * 
                 LLAMA_LOG_WARN("%s: EXL3 head %s has no .suh/.svh or no exl3_had128, no compact draft head\n",
                         __func__, ggml_get_name(head));
                 compact_type = GGML_TYPE_COUNT;
-            } else if (is_ai && (head->ne[1] % 16 != 0 || ggml_ai4_slab_nbytes(head->type, head->ne[0]) == 0 ||
+            } else if (is_ai && (head->ne[1] % 16 != 0 || llama_ai_slab_nbytes(head->type, head->ne[0]) == 0 ||
                         !ggml_is_contiguous(head))) {
                 LLAMA_LOG_WARN("%s: AI+ head %s (%s) is not whole 16-row slabs, no compact draft head\n",
                         __func__, ggml_get_name(head), ggml_type_name(head->type));
@@ -5137,6 +5137,13 @@ bool llama_context::copy_embeddings_nextn(float * dst, int32_t first, int32_t co
     const llama_bookkeep_context_timer bookkeep_timer(bookkeep_perf ? &bookkeep_perf->copy_calls : nullptr,
                                                       bookkeep_perf ? &bookkeep_perf->copy_host_us : nullptr);
     const size_t width = model.hparams.n_embd_nextn();
+    if (cparams.embeddings_nextn_dev && h_nextn_dev != nullptr && !cparams.embeddings_nextn_masked) {
+        if (first < 0 || count < 0 || !width || (count && !dst) ||
+                first > h_nextn_dev->ne[1] || count > h_nextn_dev->ne[1] - first) {
+            return false;
+        }
+        return count == 0 || get_h_nextn_rows(first, count, dst);
+    }
     if (cparams.embeddings_nextn_masked || first < 0 || count < 0 || !width || !embd_nextn.data ||
             (count && !dst) || (size_t) first > embd_nextn.size / width ||
             (size_t) count > embd_nextn.size / width - first) { return false; }
@@ -5875,7 +5882,9 @@ bool llama_context::h_nextn_dev_alloc() {
     };
     ctx_h_nextn_dev.reset(ggml_init(params));
 
-    h_nextn_dev = ggml_new_tensor_2d(ctx_h_nextn_dev.get(), GGML_TYPE_F32, model.hparams.n_embd_nextn(), cparams.n_batch + cparams.n_seq_max);
+    const int64_t defer_ring_rows = cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT ? 64 : 0;
+    h_nextn_dev = ggml_new_tensor_2d(ctx_h_nextn_dev.get(), GGML_TYPE_F32, model.hparams.n_embd_nextn(),
+            cparams.n_batch + cparams.n_seq_max + defer_ring_rows);
     ggml_set_name(h_nextn_dev, "h_nextn_dev");
 
     buf_h_nextn_dev.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_h_nextn_dev.get(), ggml_backend_dev_buffer_type(h_nextn_dev_dev)));
@@ -5936,6 +5945,48 @@ bool llama_context::set_h_nextn_rows(int64_t row0, int64_t n_rows, const float *
         ggml_backend_event_synchronize(ev_h_nextn_read.get());
     }
     ggml_backend_tensor_set(h_nextn_dev, data, row0*h_nextn_dev->nb[1], n_rows*h_nextn_dev->nb[1]);
+    return true;
+}
+
+bool llama_context::copy_h_nextn_dev(int64_t dst_row, int64_t src_row, int64_t n_rows) {
+    if (!cparams.embeddings_nextn_dev || h_nextn_dev == nullptr || h_nextn_backend == nullptr ||
+            n_rows < 0 || dst_row < 0 || src_row < 0 ||
+            dst_row > h_nextn_dev->ne[1] - n_rows || src_row > h_nextn_dev->ne[1] - n_rows) {
+        return false;
+    }
+    if (n_rows == 0 || dst_row == src_row) {
+        return true;
+    }
+    if (dst_row + n_rows > src_row && src_row + n_rows > dst_row) {
+        return false;
+    }
+    if (ev_h_nextn_read && ev_h_nextn_read_recorded) {
+        if (std::strncmp(ggml_backend_name(h_nextn_backend), "CUDA", 4) == 0) {
+            ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
+        } else {
+            ggml_backend_event_synchronize(ev_h_nextn_read.get());
+        }
+    }
+    const size_t row_bytes = (size_t) h_nextn_dev->nb[1];
+    ggml_tensor src_v = *h_nextn_dev;
+    src_v.ne[1]    = n_rows;
+    src_v.nb[2]    = row_bytes * (size_t) n_rows;
+    src_v.nb[3]    = src_v.nb[2];
+    src_v.data     = (char *) h_nextn_dev->data + (size_t) src_row * row_bytes;
+    src_v.view_src = nullptr;
+
+    ggml_tensor dst_v = *h_nextn_dev;
+    dst_v.ne[1]    = n_rows;
+    dst_v.nb[2]    = row_bytes * (size_t) n_rows;
+    dst_v.nb[3]    = dst_v.nb[2];
+    dst_v.data     = (char *) h_nextn_dev->data + (size_t) dst_row * row_bytes;
+    dst_v.view_src = nullptr;
+
+    ggml_backend_tensor_copy_async(h_nextn_backend, h_nextn_backend, &src_v, &dst_v);
+    if (ev_h_nextn_written) {
+        ggml_backend_event_record(ev_h_nextn_written.get(), h_nextn_backend);
+        ev_h_nextn_written_recorded = true;
+    }
     return true;
 }
 
@@ -7296,6 +7347,10 @@ build_graph:
         const char * v = getenv("LLAMA_DSPARK_DGRAPH");
         return v != nullptr && atoi(v) != 0;
     }();
+    static const bool chain_plan_slots_env = [] {
+        const char * v = getenv("LLAMA_MTP_CHAIN_PLAN_SLOTS");
+        return v == nullptr || strcmp(v, "0") != 0;
+    }();
     int plan_slot = -1;
     int dg_slot   = -1;
     vg_slot = -1;
@@ -7317,6 +7372,17 @@ build_graph:
         if (use_vgraph) {
             const bool verify = ubatch.n_tokens >= 2 && ubatch.n_tokens <= LLAMA_PLAN_SLOTS_MAX && n_outputs == ubatch.n_tokens;
             want = verify ? (int) ubatch.n_tokens - 1 : 0;
+        } else if (chain_plan_slots_env && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
+                model.arch == LLM_ARCH_QWEN4EXP && cparams.mtp_chain &&
+                n_outputs >= 1 && n_outputs <= LLAMA_MTP_QWEN4EXP_CHAIN_MAX &&
+                ubatch.n_tokens >= (uint32_t) n_outputs) {
+            const int64_t n_catchup = (int64_t) ubatch.n_tokens - (int64_t) n_outputs;
+            if (n_catchup >= 0 && n_catchup <= 7) {
+                const int slot = 2 + (int) n_catchup * LLAMA_MTP_QWEN4EXP_CHAIN_MAX + ((int) n_outputs - 1);
+                if (slot < LLAMA_PLAN_SLOTS_MAX) {
+                    want = slot;
+                }
+            }
         } else if (dgraph_env && model.arch == LLM_ARCH_DFLASH && !dflash_split_slots) {
             if (want_slot == 0 && (ubatch.embd || ubatch.embd_row) && ubatch.n_tokens >= 1 && ubatch.n_tokens <= 8) {
                 want = 7 + (int) ubatch.n_tokens;
@@ -7326,10 +7392,15 @@ build_graph:
         }
         if (ggml_backend_sched_plan_select(sched.get(), want)) {
             dg_slot = want >= 2 && !use_vgraph ? want : -1;
-            if (dg_slot > 0) {
+            if (dg_slot > 0 && model.arch == LLM_ARCH_DFLASH) {
                 static std::atomic<int> dgraph_logged{-1};
                 if (llama_log_once(dgraph_logged)) {
                     LLAMA_LOG_INFO("%s: DSpark DGRAPH ENGAGED (LLAMA_DSPARK_DGRAPH=1): one kept drafter graph per inject row count / walk depth\n", __func__);
+                }
+            } else if (dg_slot >= 2 && model.arch == LLM_ARCH_QWEN4EXP) {
+                static std::atomic<int> chain_slots_logged{-1};
+                if (llama_log_once(chain_slots_logged)) {
+                    LLAMA_LOG_INFO("%s: [MTP-CHAIN] bucketed (n_catchup, n_chain) CUDA graph plan slots enabled (slots 2..49)\n", __func__);
                 }
             }
             vg_slot = use_vgraph ? want : -1;
@@ -7369,8 +7440,8 @@ build_graph:
             bookkeep_perf->graph_reuse_calls.fetch_add(1, std::memory_order_relaxed);
         }
         llama_lsa_multi_reuse_note(2); // LLAMA_LSA_MULTI_REUSE gate count (no-op unless an LSA multi input accepted)
-        if (vg_slot > 0 && !(vg_logged_reuse & (1u << vg_slot))) {
-            vg_logged_reuse |= 1u << vg_slot;
+        if (vg_slot > 0 && vg_slot < 64 && !(vg_logged_reuse & (1ULL << vg_slot))) {
+            vg_logged_reuse |= 1ULL << vg_slot;
             vgraph_log_vram("first reuse", vg_slot);
         }
         llama_hostprof::mark("ctx.graph_reused");
@@ -7470,8 +7541,8 @@ build_graph:
             plan_epoch[plan_slot]  = gf_res_prev_epoch;
             plan_serial[plan_slot] = ggml_backend_sched_get_plan_serial(sched.get());
         }
-        if (vg_slot > 0 && !(vg_logged_alloc & (1u << vg_slot))) {
-            vg_logged_alloc |= 1u << vg_slot;
+        if (vg_slot > 0 && vg_slot < 64 && !(vg_logged_alloc & (1ULL << vg_slot))) {
+            vg_logged_alloc |= 1ULL << vg_slot;
             vgraph_log_vram("first alloc", vg_slot);
         }
     }
@@ -10615,7 +10686,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         if (state_src && state_src != this) {
             state_backend = backend_from_dev(state_src->h_nextn_dev_dev);
             if (state_src->ev_h_nextn_written_recorded) {
-                ggml_backend_event_synchronize(state_src->ev_h_nextn_written.get());
+                if (state_backend && !compute_is_shared() &&
+                        std::strncmp(ggml_backend_name(state_backend), "CUDA", 4) == 0) {
+                    ggml_backend_event_wait(state_backend, state_src->ev_h_nextn_written.get());
+                } else {
+                    ggml_backend_event_synchronize(state_src->ev_h_nextn_written.get());
+                }
             } else {
                 state_src->synchronize();
             }
@@ -16313,6 +16389,14 @@ bool llama_get_embeddings_nextn_rows(llama_context * ctx, int64_t row0, int64_t 
 
 bool llama_set_embeddings_nextn_rows(llama_context * ctx, int64_t row0, int64_t n_rows, const float * data) {
     return ctx->set_h_nextn_rows(row0, n_rows, data);
+}
+
+bool llama_copy_embeddings_nextn_dev(llama_context * ctx, int64_t dst_row, int64_t src_row, int64_t n_rows) {
+    return ctx ? ctx->copy_h_nextn_dev(dst_row, src_row, n_rows) : false;
+}
+
+int64_t llama_h_nextn_dev_rows(const llama_context * ctx) {
+    return ctx ? ctx->get_h_nextn_dev_rows() : 0;
 }
 
 bool llama_set_ctx_state_src(llama_context * ctx, llama_context * ctx_src) {
