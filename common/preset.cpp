@@ -241,7 +241,7 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
         auto ink24mu4 = ink24;
         ink24mu4.name = "24ink-mu4";
         ink24mu4.version = "2026-12-04.1"; // v0.8.0.4: drafter opt-in (LLAMA_MU4_DRAFTER=1), off by default
-        ink24mu4.status = "fit measured; 4-user 100K speed gate pending";
+        ink24mu4.status = "fit measured; multi-user drafter opt-in (LLAMA_MU4_DRAFTER=1, experimental)";
         set_ctx(ink24mu4, "425984");
         set_opt(ink24mu4, "--parallel", "4");
         // -ub stays 512 (CONCFIX r6 review): at 1024 a memory update (a KV copy between slots, n > 1 requests) re-reserves

@@ -1236,9 +1236,9 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         // (common/preset.cpp): drafter off unless --card-drafter on, as on the small cards
         const bool ink_card = string_ends_with(params.card_preset, "ink") || params.card_preset == "24ink-mu4";
         // fork (INKMU4X) LLAMA_MU4_DRAFTER=1 (opt-in, default off as in v0.8.0.3): 24ink-mu4 (and 24ink -np 2..4) keeps its
-        // drafter when the estimate says it fits at this -c and slot count. v0.8.0.4 gate: with the drafter kept at
-        // 4 slots x ~100K, 2 of 3 runs had a reply degenerate into a repeat-guard stop (one token repeated 100 times);
-        // never with the drafter off. Default stays off until that is fixed. Estimate (MiB) = model file + 631 + 1,449 per 106,496 tokens of -c + drafter (600 + 500 per slot),
+        // drafter when the estimate says it fits at this -c and slot count. v0.8.0.4 gate (4.4 bpw, 4 slots x ~100K,
+        // temp 1): with the drafter kept, 2 of 4 runs had a reply degenerate until the repeat guard stopped it (one token
+        // x100, and a repeating 59-token list); 0 of 16 replies with the drafter off. Default stays off until that is fixed. Estimate (MiB) = model file + 631 + 1,449 per 106,496 tokens of -c + drafter (600 + 500 per slot),
         // against 23,552 - 256. Fitted on RTX 3090 peaks at 4 x 106K with SJ-KVaRN 4/4: 4.4 bpw 2/3/4 slots 17,235 /
         // 18,545 / 20,133 without and 18,799 / 20,623 / 22,655 with the drafter; 5.4 bpw 4 slots 23,083 without. So at the
         // preset's 4 x 106K a 5.4 bpw file drops it (log says how small -c must be to keep it). No file size: off.
