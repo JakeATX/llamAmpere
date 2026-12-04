@@ -62,6 +62,7 @@ public:
     bool find_slot(const llama_ubatch & ubatch, bool dry_run = false);
 
     // TREE1SEQ (N1/N2): parent-indexed GDN tree verify and accepted-path commit replay
+    bool         q4s_tree_enabled() const { return q4s_tree_on; }
     const char * tree1seq_unsupported() const;
     bool         tree1seq_arm(llama_seq_id seq, const int32_t * parent, int32_t n_cols);
     void         tree1seq_disarm(llama_seq_id seq) { tree1.erase(seq); }

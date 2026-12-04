@@ -115,7 +115,7 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
                         (raw->ne[2] == 1 || raw->nb[2] == raw->nb[1]*(size_t) raw->ne[1]));
             const uint64_t n_cells    = (uint64_t) raw->ne[1] * raw->ne[2];
             const uint64_t n_pool_max = uint64_t(raw->ne[1] / get_kpool()) * n_seq_max;
-            const uint64_t tree_extra = get_mem_recr()->q4s_tree_on ? GGML_TREE1SEQ_MAX_COLS : 0;
+            const uint64_t tree_extra = get_mem_recr()->q4s_tree_enabled() ? GGML_TREE1SEQ_MAX_COLS : 0;
             const uint64_t cap        = std::min<uint64_t>(n_cells, n_pool_max) + tree_extra + 2;
             GGML_ASSERT(cap <= UINT32_MAX - 64);
             compact_capacity = (uint32_t) cap;
@@ -457,7 +457,7 @@ const char * llama_memory_hybrid_idx::tree1seq_unsupported() const {
         return why;
     }
     if (mem_idx != nullptr) {
-        if (!get_mem_recr()->q4s_tree_on) {
+        if (!get_mem_recr()->q4s_tree_enabled()) {
             return "qwen4exp QSA indexer tree verify requires LLAMA_Q4S_TREE=1";
         }
         if (const char * why = mem_idx->tree1seq_unsupported()) {
@@ -701,7 +701,7 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
     if (incremental && lay.rep_count.empty()) {
         lay.rep_count.resize((size_t) mem_idx->get_size()*n_stream_kv, 0);
         if (compact_pool) {
-            const uint32_t tree_extra = get_mem_recr()->q4s_tree_on ? GGML_TREE1SEQ_MAX_COLS : 0;
+            const uint32_t tree_extra = get_mem_recr()->q4s_tree_enabled() ? GGML_TREE1SEQ_MAX_COLS : 0;
             GGML_ASSERT(compact_capacity >= tree_extra + 2);
             lay.compact_dead_slot = compact_capacity - 1;
             lay.compact_n_slots   = compact_capacity - 1 - tree_extra;
@@ -880,7 +880,7 @@ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_hy
         mem->kpool_layout_update();
         auto st = kpool_build_sizes();
         const auto * idx = mem->get_mem_idx();
-        const uint64_t tree_extra = mem->get_mem_recr()->q4s_tree_on ? GGML_TREE1SEQ_MAX_COLS : 0;
+        const uint64_t tree_extra = mem->get_mem_recr()->q4s_tree_enabled() ? GGML_TREE1SEQ_MAX_COLS : 0;
         const uint64_t n_pool_max = uint64_t(idx->get_size() / mem->get_kpool()) * idx->get_n_seq_max() + tree_extra;
         GGML_ASSERT(n_pool_max <= UINT32_MAX - 64);
         st.n_pool_real = std::max(st.n_pool_real, uint32_t(n_pool_max));
