@@ -426,6 +426,9 @@ struct common_params_speculative_draft {
     // MTP drafter attention window (default off)
     int32_t attn_window = 0;     // > 0: the MTP drafter attends only to its last attn_window positions (+ sinks)
     int32_t attn_sink   = -1;    // sink positions kept with attn_window (-1 = default 128)
+    // fork (WIN0LOAN): > attn_window = the window may grow at runtime up to this while device memory is free and gives
+    // it back (several slots, unified KV); -1 = up to the whole context; 0 = fixed window (default)
+    int32_t attn_window_max = 0;
     int32_t dspark_window      = 0;  // fork (DSPARKWIN): > 0: the DSpark drafter's full-attention layers keep a ring of the last N positions (+ sinks)
     int32_t dspark_window_sink = -1; // sink positions kept with dspark_window (-1 = default 128)
 

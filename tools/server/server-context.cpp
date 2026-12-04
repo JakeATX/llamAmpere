@@ -3261,6 +3261,10 @@ private:
                 add("dft_n_seq", std::to_string(llama_n_seq_max(ctx_dft)));
             }
             add("dft_window", string_format("%d,%d", params_base.speculative.draft.attn_window, params_base.speculative.draft.attn_sink));
+            if (params_base.speculative.draft.attn_window_max != 0) {
+                // fork (WIN0LOAN): a drafter state saved with a movable window holds more cells than a fixed ring's
+                add("dft_window_max", std::to_string(params_base.speculative.draft.attn_window_max));
+            }
             if (params_base.speculative.draft.dspark_window > 0) {
                 // fork (DSPARKWIN): a ringed DSpark drafter state is not interchangeable with a full-context one
                 add("dft_dspark_window", string_format("%d,%d", params_base.speculative.draft.dspark_window,

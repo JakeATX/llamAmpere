@@ -718,6 +718,9 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
     cparams.kv_stream_arena_mib     = params.kv_stream_arena_mib;
     cparams.draft_attn_window       = params.draft_attn_window > 0 ? (uint32_t) params.draft_attn_window : 0;
     cparams.draft_attn_sink         = params.draft_attn_sink   > 0 ? (uint32_t) params.draft_attn_sink   : 0;
+    // fork (WIN0LOAN): UINT32_MAX = up to the whole context; only meaningful above a positive floor window
+    cparams.draft_attn_window_max   = cparams.draft_attn_window == 0 || params.draft_attn_window_max == 0 ? 0 :
+            params.draft_attn_window_max < 0 ? UINT32_MAX : std::max<uint32_t>((uint32_t) params.draft_attn_window_max, cparams.draft_attn_window);
     cparams.no_perf                 = params.no_perf;
 
     // +1: id n_layer() taps the output of the last layer ("input" of the head)
@@ -2517,6 +2520,10 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                 elastic_boot_rows = sched_reserve_tokens ? sched_reserve_tokens : cparams.n_ubatch;
                 kv->elastic_make_room = [this](size_t bytes) { return elastic_kv_make_room(bytes); };
             }
+        }
+        // fork (WIN0LOAN): an MTP draft window cache with a movable window gets the loan
+        if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && cparams.draft_attn_window_max > cparams.draft_attn_window) {
+            dloan_init();
         }
         // fork (SURGE-cache, MCDET): LLAMA_MOE_CACHE_DET=1 (off by default)
         if (const char * det = getenv("LLAMA_MOE_CACHE_DET"); det && atoi(det) != 0 && moe_cache) {
@@ -10032,6 +10039,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (!prompt_warm_join()) {
         return -2;
     }
+    // fork (WIN0LOAN): the MTP draft context is idle before a target decode: its window loan grows or gives back here
+    if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && compute_peer != nullptr && compute_peer->dloan_kv != nullptr) {
+        compute_peer->dloan_tick();
+    }
     // one-shot tag: read on entry, clear on every return, including the encode fallback and errors
     const enum llama_decode_phase tagged =
             (next_decode_phase == LLAMA_DECODE_PHASE_PROMPT || next_decode_phase == LLAMA_DECODE_PHASE_GENERATION)
@@ -15601,6 +15612,7 @@ llama_context_params llama_context_default_params() {
         /*.draft_attn_window           =*/ 0,
         /*.draft_attn_sink             =*/ 0,
         /*.n_ctx_seq_cap               =*/ 0,
+        /*.draft_attn_window_max       =*/ 0,
     };
 
     return result;

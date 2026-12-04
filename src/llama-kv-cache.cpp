@@ -2623,6 +2623,21 @@ llama_memory_context_ptr llama_kv_cache::init_batch(
         }
 
         g_kv_host_us.add(g_kv_host_us.split);
+        // fork (WIN0LOAN): a movable draft window takes the largest value its cells hold with this batch placed
+        if (dwin_on()) {
+            std::vector<uint32_t> n_new(n_seq_max, 0);
+            for (const auto & ub : ubatches) {
+                for (uint32_t i = 0; i < ub.n_tokens; ++i) {
+                    for (int32_t j = 0; j < ub.n_seq_id[i]; ++j) {
+                        const llama_seq_id s = ub.seq_id[i][j];
+                        if (s >= 0 && (uint32_t) s < n_seq_max) {
+                            n_new[s]++;
+                        }
+                    }
+                }
+            }
+            dwin_apply(n_new, "batch");
+        }
         auto sinfos = prepare(ubatches);
         if (sinfos.empty()) {
             break;
@@ -8416,6 +8431,35 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
                         compact_dropped(n_keep);
                         LLAMA_LOG_DEBUG("%s: %u of %u saved cells are at or past the read end %d and are not restored\n",
                                 __func__, cell_count - n_keep, cell_count, (int) pos_end);
+                    }
+                }
+                // fork (WIN0LOAN): the draft window may have moved since the save. Refit it with this sequence back,
+                // then drop the saved cells it masks (the KVRESTORE rule above): they hold nothing the drafter attends
+                // again, and with a smaller window than at the save they need not fit the cells
+                if (dwin_on() && dropped != nullptr && dropped->empty() && ubatch.n_tokens > 0) {
+                    llama_pos pos_max = -1;
+                    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+                        pos_max = std::max(pos_max, ubatch.pos[i]);
+                    }
+                    std::vector<uint32_t> n_new(n_seq_max, 0);
+                    if (dest_seq_id >= 0 && (uint32_t) dest_seq_id < n_seq_max) {
+                        n_new[dest_seq_id] = (uint32_t) (pos_max + 1);
+                    }
+                    dwin_apply(n_new, "state read");
+                    const uint32_t n_cur = ubatch.n_tokens;
+                    dropped->assign(n_cur, false);
+                    uint32_t n_keep = 0;
+                    for (uint32_t i = 0; i < n_cur; ++i) {
+                        (*dropped)[i] = ubatch.pos[i] >= (llama_pos) n_swa_sink &&
+                            llama_hparams::is_masked_swa(n_swa, swa_type, ubatch.pos[i], pos_max);
+                        n_keep += (*dropped)[i] ? 0 : 1;
+                    }
+                    if (n_keep == n_cur) {
+                        dropped->clear();
+                    } else {
+                        compact_dropped(n_keep);
+                        LLAMA_LOG_INFO("%s: [DLOAN] %u of %u saved draft cells are outside the draft window %u and are not restored\n",
+                                __func__, n_cur - n_keep, n_cur, n_swa);
                     }
                 }
                 if (ubatch.n_tokens > cells.size()) {

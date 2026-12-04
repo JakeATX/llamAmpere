@@ -1416,7 +1416,30 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         // The draft KV is no longer a 4096 ring, so common_init checks the fit: when the fit cannot keep the preset
         // context (or the margin) with the window-0 draft KV, it goes back to the preset window and logs why.
         // An explicit --spec-draft-window (flag or environment) still wins; one slot is the block above.
-        if (params.card_preset == "24dense" && params.n_parallel > 1 && !explicit_or_env("--spec-draft-window")) {
+        // fork (WIN0LOAN, Jake 12-04, default OFF until its gate): LLAMA_DRAFT_LOAN=1 (on/true/yes) keeps the preset
+        // window as the floor the fit counts and lets the drafter's window grow at runtime up to the whole context while
+        // the device has free memory (--spec-draft-window-max -1; LLAMA_DRAFT_LOAN_MAX=N caps it at N), instead of the
+        // window-0 default above. An explicit --spec-draft-window or --spec-draft-window-max (flag or env) wins.
+        bool dloan = false;
+        if (params.card_preset == "24dense" && params.n_parallel > 1 && !explicit_or_env("--spec-draft-window") &&
+                !explicit_or_env("--spec-draft-window-max")) {
+            const char * dl = std::getenv("LLAMA_DRAFT_LOAN");
+            std::string  v  = dl ? dl : "";
+            std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) { return (char) std::tolower(c); });
+            dloan = v == "1" || v == "on" || v == "true" || v == "yes";
+            if (dloan && params.speculative.draft.attn_window > 0) {
+                const char * mx = std::getenv("LLAMA_DRAFT_LOAN_MAX");
+                const int    m  = mx && mx[0] ? std::atoi(mx) : -1;
+                params.speculative.draft.attn_window_max = m > 0 ? std::max(m, params.speculative.draft.attn_window) : -1;
+                params.card_preset_flags += " --spec-draft-window-max " + std::to_string(params.speculative.draft.attn_window_max);
+                LOG_INF("card preset 24dense, %d slots: draft window loan on: window %d (the fit counts it) up to %s while "
+                        "VRAM is free (LLAMA_DRAFT_LOAN=1; =0 off)\n", params.n_parallel, params.speculative.draft.attn_window,
+                        params.speculative.draft.attn_window_max < 0 ? "the whole context" : std::to_string(params.speculative.draft.attn_window_max).c_str());
+            } else {
+                dloan = false;
+            }
+        }
+        if (!dloan && params.card_preset == "24dense" && params.n_parallel > 1 && !explicit_or_env("--spec-draft-window")) {
             const char * win0 = std::getenv("LLAMA_PRESET_MU_WIN0");
             std::string  v    = win0 ? win0 : "";
             std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) { return (char) std::tolower(c); });
@@ -5946,6 +5969,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.speculative.draft.attn_sink = std::max(0, value);
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--spec-draft-window-max"}, "N",
+        "[EXPERIMENTAL] draft window loan: with --spec-draft-window W > 0, several slots and a unified KV cache, the MTP "
+        "drafter's window may grow at runtime from W up to N positions (-1 = the whole context) while the device has "
+        "free memory, and gives it back when that memory is needed. The fit counts W only (default: 0 = fixed window)",
+        [](common_params & params, int value) {
+            params.speculative.draft.attn_window_max = value < 0 ? -1 : value;
+        }
+    ).set_env("LLAMA_ARG_SPEC_DRAFT_WINDOW_MAX").set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"--spec-dspark-window"}, "N",
         "[EXPERIMENTAL] DSpark drafter attention window: its full-attention layers attend only to the last N positions "

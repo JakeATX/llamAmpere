@@ -520,6 +520,12 @@ extern "C" {
         // largest slot cap). The worst-case graph is reserved over this many cells instead of the whole pool.
         // 0 = whole pool (default).
         uint32_t n_ctx_seq_cap;
+
+        // fork (WIN0LOAN) MTP draft contexts with draft_attn_window > 0 and several sequences only: the draft window
+        // may grow at runtime past draft_attn_window (the floor, which the fit and the boot size count) up to this many
+        // positions while the device has free memory, and shrinks back toward the floor when that memory is needed.
+        // 0 = off (the window stays draft_attn_window); < 0 = up to the whole context.
+        int32_t draft_attn_window_max;
     };
 
     struct llama_model_tensor_override {

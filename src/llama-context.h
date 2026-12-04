@@ -850,6 +850,19 @@ private:
     bool     elastic_kv_make_room(size_t bytes);
     bool     elastic_kv_shrink_compute(size_t bytes);
     uint32_t elastic_boot_rows = 0; // compute reserve rows at boot (fitted with every KV page mapped)
+    // fork (WIN0LOAN, llama-context-dloan.cpp): the MTP draft context's window loan. The draft window cache boots at
+    // its floor (what the fit counted); dloan_tick() (run by the target before each of its decodes) grows its cells
+    // into free device memory above the keep line while the cells limit the window, and gives them back when the
+    // device runs short; dloan_give_back() is the call for a cache that needs the memory (elastic KV records).
+    llama_kv_cache * dloan_kv = nullptr;
+    int64_t  dloan_last_us = 0;
+    size_t   dloan_keep    = 0; // free device bytes the loan never takes
+    uint32_t dloan_step    = 0; // positions of look-ahead per sequence when growing
+    uint64_t dloan_grows = 0, dloan_shrinks = 0;
+    void     dloan_init();
+    void     dloan_tick();
+    size_t   dloan_give_back(size_t bytes, const char * why);
+    bool     dloan_resize(uint32_t cells, const char * why);
     // fork (SURGE-cache, MCDET): LLAMA_MOE_CACHE_DET=1, the output of a request does not depend on what earlier
     // requests left in the MoE cache (fixed prompt crossover; see llama-moe-cache.cpp for the cache side)
     bool     moe_cache_det = false;
