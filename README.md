@@ -95,6 +95,12 @@ memory and sampling; any flag you add wins. Do not add `-b` or `-ub`.
 - **Small-card extras:** Qwen3.8 27B on 8, 10, 12 and 16 GB needs `lsa-qwen38-27b-d2048.gguf` beside the model (in the 12 GB
   and 8 GB repos), and 8 GB also `mtp-dm.gguf` (in the 8 GB repo). Inkling on small cards needs free RAM of at least the file size.
 - **No display on the card?** Add `headless` (`--preset 12dense headless`, `--preset 8ink-headless`) for more room.
+- **Several requests at once (agents, several users):** a preset serves one request at a time by default; the next
+  request waits for the current one to finish. On a 24 GB card add `-np 2` to `-np 4` for that many at once:
+  `--preset 24dense -np 4`, or `--preset 24ink-mu4` for Inkling (4 users, separate memory per user; from v0.8.0.4
+  `--preset 24ink -np 4` picks it for you). Inkling runs without its drafter with several users;
+  `LLAMA_MU4_DRAFTER=1` keeps it when it fits (experimental, see docs/SETUP.md). The context is shared, so each user
+  gets less of it, and each user runs slower than one user alone. The 8, 10, 12 and 16 GB presets serve one request at a time for now.
 - **More:** every preset's defaults, several users on one card, building from source and Docker are in
   [docs/SETUP.md](docs/SETUP.md). A coding agent can do the setup for you: [docs/AI_SETUP.md](docs/AI_SETUP.md).
 
@@ -133,8 +139,11 @@ newer). Flags, presets and model files are the same as on Linux; run `llama-serv
   [v0.8 release notes](https://github.com/JakeATX/llamAmpere/releases/tag/v0.8),
   [v0.8.0.1 release notes](https://github.com/JakeATX/llamAmpere/releases/tag/v0.8.0.1),
   [v0.8.0.2 release notes](https://github.com/JakeATX/llamAmpere/releases/tag/v0.8.0.2),
-  [v0.8.0.3 release notes](https://github.com/JakeATX/llamAmpere/releases/tag/v0.8.0.3).
+  [v0.8.0.3 release notes](https://github.com/JakeATX/llamAmpere/releases/tag/v0.8.0.3),
+  [v0.8.0.4 release notes](https://github.com/JakeATX/llamAmpere/releases/tag/v0.8.0.4).
 - **v0.8.0.3:** fixes a server crash when context shift (`--context-shift`) or cache reuse (`--cache-reuse`) was on.
+- **v0.8.0.4:** several requests at once: the log says when a request waits for a free slot, `--preset 24ink -np 2`
+  to `-np 4` starts instead of refusing (see "Several requests at once" above).
 
 ¹ Release-over-release A/B: RTX 3090 Ti at 350 W, 100K-token prompts, chat template, temperature 1, replies of
 5,120+ tokens, builds alternating on the card (ABBA), 6 runs per arm, drafter off, memory capped to the card; the
