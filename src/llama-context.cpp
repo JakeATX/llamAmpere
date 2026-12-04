@@ -4740,6 +4740,15 @@ uint32_t llama_elastic_kv_seq_owned_pos(llama_context * ctx, llama_seq_id seq_id
     return kv && kv->elastic_paged() ? kv->elastic_seq_owned_pos(seq_id) : 0;
 }
 
+uint32_t llama_elastic_kv_unowned_pos(llama_context * ctx, const llama_seq_id * active_seqs, int32_t n_active,
+        uint32_t * active_shared_pos, uint32_t * fixed_slot_pos) {
+    auto * kv = ctx ? llama_sj_kvarn_cache(ctx->get_memory()) : nullptr;
+    if (kv && kv->elastic_paged()) { return kv->elastic_unowned_pos(active_seqs, n_active, active_shared_pos, fixed_slot_pos); }
+    if (active_shared_pos && n_active > 0) { std::fill(active_shared_pos, active_shared_pos + n_active, 0u); }
+    if (fixed_slot_pos) { *fixed_slot_pos = 0; }
+    return 0;
+}
+
 enum ggml_type llama_context::get_kv_type_k() const {
     return llama_memory_get_kv_type(memory.get(), /* want_k */ true);
 }

@@ -343,6 +343,44 @@ uint32_t llama_kv_cache::elastic_seq_owned_pos(llama_seq_id seq_id) const {
     return (uint32_t) std::min<uint64_t>(UINT32_MAX, pos);
 }
 
+// fork (ELASTICMEM): records not owned exclusively by any active sequence (shared ref > 1, idle/non-active, lent scratch).
+uint32_t llama_kv_cache::elastic_unowned_pos(
+        const llama_seq_id * active_seqs, int32_t n_active,
+        uint32_t * active_shared_pos, uint32_t * fixed_slot_pos) const {
+    if (fixed_slot_pos) { *fixed_slot_pos = 0; }
+    if (active_shared_pos && n_active > 0) { std::fill(active_shared_pos, active_shared_pos + n_active, 0u); }
+    if (elastic_buf == nullptr || !sj_kvarn_paged) { return 0; }
+    if (fixed_slot_pos) { *fixed_slot_pos = sj_kvarn.sink + sj_kvarn.tail; }
+    std::vector<uint8_t> active_owned(sj_kvarn_ref.size(), 0);
+    for (int32_t i = 0; active_seqs && i < n_active; ++i) {
+        const llama_seq_id seq_id = active_seqs[i];
+        if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) { continue; }
+        const uint32_t strm = seq_to_stream[(size_t) seq_id];
+        if (strm >= sj_kvarn_st.size()) { continue; }
+        uint64_t shared = 0;
+        for (const int32_t r : sj_kvarn_st[strm].table) {
+            if (r < 0 || (size_t) r >= sj_kvarn_ref.size()) { continue; }
+            if (sj_kvarn_ref[(size_t) r] == 1) { active_owned[(size_t) r] = 1; }
+            else if (sj_kvarn_ref[(size_t) r] > 1) { ++shared; }
+        }
+        if (active_shared_pos) {
+            active_shared_pos[i] = (uint32_t) std::min<uint64_t>(UINT32_MAX, shared * sj_kvarn.group);
+        }
+    }
+    uint64_t unowned = 0;
+    for (size_t r = 0; r < sj_kvarn_ref.size(); ++r) {
+        if (sj_kvarn_ref[r] > 1 || (sj_kvarn_ref[r] == 1 && !active_owned[r])) { ++unowned; }
+    }
+    if (!scratch.records.empty()) {
+        const uint32_t cap_g = elastic_capacity_pos() / sj_kvarn.group;
+        const uint32_t bound = cap_g > 0 ? cap_g : std::min(elastic_n_groups, sj_kvarn_n_groups);
+        for (const int32_t r : scratch.records) {
+            if (r >= 0 && (uint32_t) r < bound && (size_t) r < sj_kvarn_ref.size() && sj_kvarn_ref[(size_t) r] == 0) { ++unowned; }
+        }
+    }
+    return (uint32_t) std::min<uint64_t>(UINT32_MAX, unowned * sj_kvarn.group);
+}
+
 bool llama_kv_cache::elastic_fit(uint32_t n_pos, bool shrink) {
     if (elastic_buf == nullptr) {
         return true;

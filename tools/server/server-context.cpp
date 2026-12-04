@@ -1565,12 +1565,12 @@ struct server_slot {
     uint64_t prompt_state_last_task = 0;
 
     // fork (ELASTICMEM): sync t_kv_nonempty_us with whether this slot's KV is currently non-empty
-    void note_kv_state() {
+    void note_kv_state(int64_t now_us = 0) {
         if (ctx_tgt == nullptr || id < 0) { return; }
         if (llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), id) < 0) {
             t_kv_nonempty_us = 0;
         } else if (t_kv_nonempty_us == 0) {
-            t_kv_nonempty_us = ggml_time_us();
+            t_kv_nonempty_us = now_us > 0 ? now_us : ggml_time_us();
         }
     }
 
@@ -10809,12 +10809,13 @@ private:
 
         if (ret != 0) {
             // fork (ELASTICMEM): paged elastic KV out of VRAM for a slot's next records -> clear idle slot first,
-            // else compute guarantees in descending reservation order using real keep-line record-pool capacity and
-            // per-slot exclusively-owned records (refcount == 1; shared records excluded so stopping a slot frees records).
+            // else compute guarantees in descending reservation order using real keep-line record-pool capacity minus
+            // records not owned by any single active slot (shared ref>1, lent scratch, idle/non-active sequences),
+            // with caps, capacity, and usage all in sealed-record positions (excluding fixed per-slot sink + tail).
             // With --slot-ctx: stop the active slot most over its guarantee (even if not a requester this step); only when
             // none is over does a requester stop (503 in prompt phase, "length" while generating).
-            // Without --slot-ctx: never stop an in-progress conversation to admit a newcomer; the prompt-phase newcomer
-            // gets 503, and equal-share preemption applies only when all active slots are generating.
+            // Without --slot-ctx (DESIGN 7.13 as amended): refuse the newest conversation by first-admit KV age
+            // (t_kv_nonempty_us, kept across turns), not by phase (503 in prompt phase, "length" while generating).
             // N7 admission (LLAMA_ADMIT_WAIT_MS -> 503) plugs in at launch_slot_with_task() and
             // SERVER_TASK_TYPE_SLOT_GET (/slots); N7's /slots capacity hint must report guar_i - held_i per slot so a
             // retrying client knows what fits (B3), keeping this path for unbounded growth refusal (DESIGN 7.1(d)).
@@ -10830,7 +10831,6 @@ private:
                         elastic_pool_cap_max = std::max(elastic_pool_cap_max, cap_pos);
                     }
                     const int64_t raw_pos     = cap_pos > 0 ? cap_pos : elastic_pool_cap_max;
-                    const int64_t pool_pos    = raw_pos > 0 ? std::min(raw_pos, n_ctx_total) : n_ctx_total;
                     std::vector<int32_t> pending_toks(slots.size(), 0);
                     std::vector<int32_t> slot_delta(slots.size(), 0);
                     for (const auto & s : slots) {
@@ -10857,6 +10857,7 @@ private:
                         int64_t       res_key     = 0;
                         int64_t       cap         = 0;
                         int64_t       held        = 0;
+                        int64_t       shared      = 0;
                         int64_t       kv_since_us = INT64_MAX;
                         int64_t       guar        = 0;
                         int64_t       over        = 0;
@@ -10864,14 +10865,13 @@ private:
                     };
                     std::vector<int64_t>   slot_pos_cur(slots.size(), 0);
                     std::vector<slot_guar> active;
-                    int64_t idle_held       = 0;
+                    std::vector<llama_seq_id> active_seqs;
                     int32_t n_shared_active = 0;
                     for (auto & s : slots) {
                         const llama_pos pmax  = llama_memory_seq_pos_max(mem_tgt, s.id);
                         const int64_t   owned = (int64_t) llama_elastic_kv_seq_owned_pos(ctx_tgt, s.id);
                         slot_pos_cur[s.id] = pmax >= 0 ? (int64_t) (pmax + 1) : 0;
                         if (!s.is_processing()) {
-                            idle_held += owned;
                             continue;
                         }
                         if (s.state == SLOT_STATE_WAIT_OTHER ||
@@ -10883,8 +10883,19 @@ private:
                         }
                         const int64_t kv_us = s.t_kv_nonempty_us > 0 ? s.t_kv_nonempty_us
                                 : (slot_pos_cur[s.id] > 0 ? INT64_MAX - 1 : INT64_MAX);
-                        active.push_back({ &s, s.id, 0, 0, owned, kv_us, 0, 0, 0 });
+                        active.push_back({ &s, s.id, 0, 0, owned, 0, kv_us, 0, 0, 0 });
+                        active_seqs.push_back((llama_seq_id) s.id);
                     }
+                    // fork (ELASTICMEM): subtract unowned pool records (shared ref>1, lent scratch, idle/non-active)
+                    // and align caps/pool fallback to sealed-record positions (minus per-slot sink + tail).
+                    std::vector<uint32_t> active_shared(active_seqs.size(), 0);
+                    uint32_t fixed_slot_u32 = 0;
+                    const int64_t unowned_pos = (int64_t) llama_elastic_kv_unowned_pos(
+                            ctx_tgt, active_seqs.data(), (int32_t) active_seqs.size(), active_shared.data(), &fixed_slot_u32);
+                    const int64_t fixed_slot_pos = (int64_t) fixed_slot_u32;
+                    const int64_t pool_max = std::max<int64_t>(0, n_ctx_total - fixed_slot_pos);
+                    const int64_t pool_pos = raw_pos > 0 ? std::min(raw_pos, pool_max) : pool_max;
+                    for (size_t i = 0; i < active.size(); ++i) { active[i].shared = (int64_t) active_shared[i]; }
                     const int64_t eq_cap = params_base.kv_unified_per_slot > 0 ? (int64_t) n_ctx_slot()
                             : std::min<int64_t>((int64_t) n_ctx_slot(), n_ctx_total / std::max<int64_t>(1, (int64_t) active.size()));
                     for (auto & a : active) {
@@ -10902,6 +10913,7 @@ private:
                             a.res_key = eq_cap;
                             a.cap     = eq_cap;
                         }
+                        a.cap = std::max<int64_t>(0, a.cap - fixed_slot_pos - a.shared);
                     }
                     std::sort(active.begin(), active.end(), [](const slot_guar & a, const slot_guar & b) {
                         if (a.res_key     != b.res_key)     { return a.res_key     > b.res_key; }
@@ -10912,23 +10924,19 @@ private:
                         if (ta != tb) { return ta < tb; }
                         return a.id < b.id;
                     });
-                    const int64_t     avail_pos  = std::max<int64_t>(0, pool_pos - idle_held);
+                    const int64_t     avail_pos  = std::max<int64_t>(0, pool_pos - unowned_pos);
                     int64_t           caps_above = 0;
                     const slot_guar * best_over  = nullptr;
                     const slot_guar * best_req   = nullptr;
-                    const slot_guar * newcomer   = nullptr;
-                    bool              all_gen    = true;
+                    const slot_guar * newest     = nullptr;
                     for (size_t idx = 0; idx < active.size(); ++idx) {
                         auto & a = active[idx];
                         a.order_idx = (int32_t) idx;
                         a.guar      = std::min(a.cap, std::max<int64_t>(0, avail_pos - caps_above));
                         a.over      = std::max<int64_t>(0, a.held - a.guar);
                         caps_above += a.cap;
-                        if (a.slot->state != SLOT_STATE_GENERATING) {
-                            all_gen = false;
-                            if (slot_delta[a.id] > 0 || a.held > 0) {
-                                newcomer = &a; // active is oldest-first, so later idx = newer newcomer
-                            }
+                        if (slot_delta[a.id] > 0 || a.held > 0) {
+                            newest = &a; // active is oldest-first, so later idx = newest conversation
                         }
                         if (a.held > 0 && a.over > 0 && (best_over == nullptr || a.over > best_over->over ||
                                 (a.over == best_over->over && a.order_idx > best_over->order_idx))) {
@@ -10942,12 +10950,11 @@ private:
                             }
                         }
                     }
-                    // fork (ELASTICMEM): without --slot-ctx, never stop an in-progress conversation to admit a
-                    // newcomer; refuse the prompt-phase newcomer (503) and run equal-share preemption only when
-                    // all active slots are generating. With --slot-ctx, never stop a slot under its guarantee
-                    // while any active slot with exclusively-owned records is over its own.
-                    const bool no_slot_ctx_newcomer = params_base.slot_ctx.empty() && !all_gen && newcomer != nullptr;
-                    const slot_guar * pick = no_slot_ctx_newcomer ? newcomer
+                    // fork (ELASTICMEM): without --slot-ctx (DESIGN 7.13 as amended), refuse the newest conversation by
+                    // first-admit KV age (t_kv_nonempty_us, kept across turns), not by phase. With --slot-ctx, never
+                    // stop a slot under its guarantee while any active slot with exclusively-owned records is over its own.
+                    const bool no_slot_ctx_pick = params_base.slot_ctx.empty() && newest != nullptr;
+                    const slot_guar * pick = no_slot_ctx_pick ? newest
                             : (best_over != nullptr ? best_over : best_req);
                     if (pick == nullptr && !active.empty()) {
                         SRV_WRN("[ELASTICKV-MU] no requester slot matched oom seq %d; selecting slot with largest owned/pending growth\n",
@@ -10971,14 +10978,25 @@ private:
                         const int32_t stop_id    = victim->id;
                         const int32_t n_pos      = (int32_t) slot_pos_cur[stop_id];
                         const bool    generating = victim->state == SLOT_STATE_GENERATING;
-                        if (no_slot_ctx_newcomer && (active.size() > 1 || idle_held > 0)) {
-                            SRV_WRN("[ELASTICKV-MU] no --slot-ctx: newcomer slot %d refused (503), in-progress slots keep their memory\n",
-                                    stop_id);
+                        if (no_slot_ctx_pick) {
+                            int32_t kept_id = -1; int64_t kept_pos = 0;
+                            for (const auto & a : active) {
+                                if (a.id != stop_id && (kept_id < 0 || (slot_delta[a.id] > 0 && slot_delta[kept_id] == 0))) {
+                                    kept_id = a.id; kept_pos = slot_pos_cur[a.id];
+                                }
+                            }
+                            for (const auto & s : slots) {
+                                if (kept_id < 0 && !s.is_processing() && s.id != stop_id && slot_pos_cur[s.id] > 0) { kept_id = s.id; kept_pos = slot_pos_cur[s.id]; break; }
+                            }
+                            if (kept_id >= 0) {
+                                SRV_WRN("[ELASTICKV-MU] no --slot-ctx: slot %d at %d pos refused (%s), older slot %d at %" PRId64 " pos keeps its memory\n",
+                                        stop_id, n_pos, generating ? "length" : "503", kept_id, kept_pos);
+                            }
                         }
-                        SRV_WRN("[ELASTICKV-MU] slot %d stopped (%s) at %d positions (owned %" PRId64 ", guar %" PRId64 ", over %" PRId64 ", pool %" PRId64 "): %s (other slots continue)\n",
+                        SRV_WRN("[ELASTICKV-MU] slot %d stopped (%s) at %d positions (owned %" PRId64 ", guar %" PRId64 ", over %" PRId64 ", avail %" PRId64 ", unowned %" PRId64 "): %s (other slots continue)\n",
                                 stop_id, generating ? "length" : "503 unavailable", n_pos,
-                                victim_owned, victim_guar, victim_over, avail_pos,
-                                no_slot_ctx_newcomer ? "newcomer refused without --slot-ctx"
+                                victim_owned, victim_guar, victim_over, avail_pos, unowned_pos,
+                                no_slot_ctx_pick ? "newest conversation refused without --slot-ctx"
                                         : (victim_over > 0 ? "most over guarantee" : "no VRAM for next records"));
                         if (!victim->prompt.tokens.has_mtmd && n_pos < victim->prompt.n_tokens()) {
                             victim->prompt.tokens.keep_first((size_t) n_pos);
@@ -11081,9 +11099,13 @@ private:
         } else {
             // success, apply batch metrics
             metrics_post_decode(off, batch.view.size(), has_output);
-            // fork (ELASTICMEM): record when an empty slot's KV first becomes non-empty
+            // fork (ELASTICMEM): record when an empty slot's KV first becomes non-empty (shared stamp so tie-break uses t_admit_us)
+            int64_t t_kv_now = 0;
             for (auto & s : slots) {
-                if (s.is_processing() && s.t_kv_nonempty_us == 0) { s.note_kv_state(); }
+                if (s.is_processing() && s.t_kv_nonempty_us == 0) {
+                    if (t_kv_now == 0) { t_kv_now = ggml_time_us(); }
+                    s.note_kv_state(t_kv_now);
+                }
             }
         }
 
