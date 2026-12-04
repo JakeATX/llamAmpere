@@ -76,9 +76,11 @@ static void ggml_cuda_flash_attn_ext_mma_turbo_case_impl(ggml_backend_cuda_conte
     const size_t nbytes_shared_total = ggml_cuda_fattn_mma_compute_smem_layout(
         Q_in_reg, nbytes_shared_Q, nbytes_shared_KV, nbytes_shared_mask, nbytes_shared_combine,
         turbo_stage, raw_bytes, has_kv_rows, nbatch_fa).nbytes_total;
-    const size_t nbytes_attr = ggml_cuda_fattn_mma_compute_smem_layout(
+    const size_t nbytes_attr_kvrows = ggml_cuda_fattn_mma_compute_smem_layout(
         Q_in_reg, nbytes_shared_Q, nbytes_shared_KV, nbytes_shared_mask, nbytes_shared_combine,
         turbo_stage, raw_bytes, true, nbatch_fa).nbytes_total;
+    // raise the limit to the kv_rows size only when a kv_rows launch needs it (stock launches keep their own size)
+    const size_t nbytes_attr = has_kv_rows ? nbytes_attr_kvrows : nbytes_shared_total;
 
     float logit_softcap;
     memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
