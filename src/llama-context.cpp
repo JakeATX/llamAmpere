@@ -3899,6 +3899,16 @@ bool llama_context::kv_stream_switch_phase(bool decode, uint32_t active_tokens) 
     return true;
 }
 
+// fork (Q4ARCH-G4): Qwen4 MTP prompt ubatch lever (shared cuBLAS + compact MTP indexer + B1-safe mixed KV loan); LLAMA_Q4_MTP_UB=0 off
+static bool llama_q4_mtp_ub_enabled(const llama_model & model) {
+    const char * env = model.arch == LLM_ARCH_QWEN4EXP ? getenv("LLAMA_Q4_MTP_UB") : "0";
+    return !(env && strcmp(env, "0") == 0);
+}
+static int64_t llama_b1_min_tokens() {
+    const char * env = getenv("LLAMA_B1_MIN_TOKENS");
+    return (env && env[0]) ? strtoll(env, nullptr, 10) : 16384;
+}
+
 void llama_context::detach_compute_borrower() {
     for (auto * client : mtp_scratch_clients) { client->mtp_scratch_end(); }
     // fork: Replacing the target allocator must not leave the helper's donor pointer stale.
@@ -4119,13 +4129,19 @@ void llama_context::sched_reserve(bool suspend_prompt_cache) {
                     continue;
                 }
                 auto fn = (share_pool_fn_t) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_share_pool");
-                if (fn == nullptr) {
+                // fork (Q4ARCH-G4): also share cuBLAS/cuBLASLt handle + workspace with the serialized peer on Qwen4 MTP
+                auto blas_fn = (llama_q4_mtp_ub_enabled(model) && !mtp_prefill_async && !mtp_scratch_enabled) ?
+                        (share_pool_fn_t) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_share_blas") : nullptr;
+                if (fn == nullptr && blas_fn == nullptr) {
                     continue;
                 }
                 for (auto & pb : compute_peer->backends) {
                     if (ggml_backend_get_device(pb.get()) == dev) {
-                        if (!fn(b.get(), pb.get())) {
+                        if (fn != nullptr && !fn(b.get(), pb.get())) {
                             LLAMA_LOG_WARN("%s: could not share the scratch pool of %s with the peer context\n", __func__, ggml_backend_dev_name(dev));
+                        }
+                        if (blas_fn != nullptr && !blas_fn(b.get(), pb.get())) {
+                            LLAMA_LOG_WARN("%s: could not share the cuBLAS handle of %s with the peer context\n", __func__, ggml_backend_dev_name(dev));
                         }
                         break;
                     }
@@ -9398,7 +9414,9 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
     // fork UBDEFAULT: a KV-tail loan lives only while the same prompt rows keep running and the cells this call
     // writes (plus the loan's guard) stay clear of the lent tail; anything else gives it back first.
     if (ub_loan_active && (rows != sched_reserve_tokens || trim_packed || sched_need_reserve ||
-                !ub_loan_cache->scratch_safe(n_tokens))) {
+                (ub_loan_cache && !ub_loan_cache->scratch_safe(n_tokens)) ||
+                (ub_loan_peer_cache && !ub_loan_peer_cache->scratch_safe(n_tokens)) ||
+                (b1 && (int64_t) n_tokens >= llama_b1_min_tokens()))) {
         ub_loan_end();
     }
     if (rows == sched_reserve_tokens && !trim_packed && !sched_need_reserve) {
@@ -9497,7 +9515,9 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
                 if (ub_loan_active) { ub_loan_end(); }
                 throw;
             }
-            const bool fine = llama_ub_step_fine_on(); // UBSTEP: fine ladder, floor 512, no 384
+            const bool fine = llama_ub_step_fine_on() ||
+                    (llama_q4_mtp_ub_enabled(model) && compute_peer != nullptr &&
+                     compute_peer->cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP); // UBSTEP / fork (Q4ARCH-G4)
             const uint32_t floor = fine ? llama_ub_fine_floor(std::min(cparams.n_ubatch, std::max(256u, cparams.n_seq_max)), cparams.n_ubatch)
                                         : std::min(cparams.n_ubatch, std::max(256u, cparams.n_seq_max));
             LLAMA_LOG_WARN("%s: dynamic scratch %u rows failed%s: %s\n", __func__, rows,
@@ -10284,9 +10304,17 @@ uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_to
     // Unset or 0 = old rule (no loan with a helper). Another KV-scratch user still keeps the plain path.
     const char * peer_env = getenv("LLAMA_UB_LOAN_PEER");
     const bool peer_loan = compute_peer != nullptr && compute_peer->cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
-            peer_env && atoi(peer_env) != 0;
+            ((peer_env && atoi(peer_env) != 0) ||
+             // fork (QW4NEXT merge, COORD 12-04): the Q4ARCH-G4 T6 MTP-on prompt batches (default on for Qwen4, measured with
+             // the peer loan on) keep the peer loan on for Qwen4 unless LLAMA_UB_LOAN_PEER=0; every other model keeps the
+             // v0.8.0.5 opt-in rule (LLAMA_UB_LOAN_PEER=1)
+             (llama_q4_mtp_ub_enabled(model) && !(peer_env && peer_env[0] == '0')));
+    // fork (Q4ARCH-G4): allow Qwen4 MTP prompt ubatches below LLAMA_B1_MIN_TOKENS to take a mixed KV-tail loan
+    // while B1 is idle; b1_prepare() releases any loan before B1 starts.
+    const bool q4_mtp_ub = llama_q4_mtp_ub_enabled(model) && peer_loan;
+    const bool b1_may_run = b1 != nullptr && (int64_t) n_tokens >= llama_b1_min_tokens();
     const bool loan_ok = !(loan_env && loan_env[0] == '0') && (compute_peer == nullptr || peer_loan) && mtp_scratch_clients.empty() &&
-            !mtp_scratch_active && b1_kv_backend == nullptr && !b1;
+            !mtp_scratch_active && b1_kv_backend == nullptr && (!b1 || (q4_mtp_ub && !b1_may_run));
     // The helper is measured at the loan floor rows (the target's boot reserve rows, the donor size it shares otherwise);
     // while the loan is out its prompt rows are capped there (prompt_buffers_resize), so this is what it allocates.
     if (loan_ok && peer_loan && ub_peer_need.empty() && ub_peer_tries < 3) {
@@ -10317,6 +10345,7 @@ uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_to
     std::vector<size_t> sizes(backend_ptrs.size());
     // fork (PLOAN): the kept bank pages count as free; a rung that fits only with them gets them lent too
     size_t ploan_kept = llama_ink_ploan_on() && moe_cache && moe_cache->partial() ? moe_cache->kept_bytes() : 0;
+    bool trimmed_peer = false;
     for (;;) {
         std::fill(sizes.begin(), sizes.end(), 0);
         const uint32_t outputs = tight ? 0 : std::min(rows, ubloan_outputs_max());
@@ -10349,7 +10378,13 @@ uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_to
             fits_owned = fits_owned && sizes[i] + headroom <= avail - ploan_kept;
             // A loan moves only the graph buffer; pool temporaries still need the headroom in free memory.
             // UBPEER: so does the MTP helper's own compute buffer (it cannot share the lent one).
-            const size_t peer_need = peer_loan && peer_known ? ub_peer_need[i] : 0;
+            // fork (Q4ARCH-G4): also account for mtp_hidden handoff staging above ub_peer_need's 64 MiB pad so peak stays <= 23,552 MiB.
+            size_t handoff_extra = 0;
+            if (q4_mtp_ub && mtp_hidden.ring && !mtp_hidden.buf && !mtp_ingraph.active && n_tokens > 3072) {
+                const size_t hb = (size_t) (rows + 1) * model.hparams.n_embd_nextn() * sizeof(float);
+                handoff_extra = hb > (64u << 20) ? hb - (64u << 20) : 0;
+            }
+            const size_t peer_need = (peer_loan && peer_known ? ub_peer_need[i] : 0) + handoff_extra;
             head_ok = head_ok && headroom + peer_need <= avail;
             loan_avail = avail > peer_need ? avail - peer_need : 0;
             loan_headroom = headroom;
@@ -10387,6 +10422,24 @@ uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_to
             }
             return floor;
         }
+        // fork (Q4ARCH-G4): once per fit, detach peer caches and trim unused shared VMM pool before sizing the loan
+        if (q4_mtp_ub && !trimmed_peer && n_gpu == 1 && gpu != SIZE_MAX) {
+            trimmed_peer = true;
+            synchronize();
+            detach_compute_borrower();
+            for (auto & res : gf_res_prev) { if (res) { res->reset(); } }
+            gf_res_prev_active = nullptr;
+            auto * dev = ggml_backend_get_device(backend_ptrs[gpu]);
+            auto reset = (bool (*)(ggml_backend_t)) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_graph_reset");
+            auto trim  = (size_t (*)(ggml_backend_t)) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_pool_trim");
+            if (reset && trim && reset(backend_ptrs[gpu])) {
+                const size_t released = trim(backend_ptrs[gpu]);
+                if (released > 0) {
+                    LLAMA_LOG_INFO("%s: [Q4-MTP-UB] trimmed %.2f MiB unused shared CUDA pool before fit\n", __func__, released / 1048576.0);
+                }
+            }
+            continue;
+        }
         if (gf && loan_ok && peer_known && head_ok && n_gpu == 1 && ploan_kept > 0) {
             // fork (PLOAN): the KV-tail loan's pool temporaries need the kept pages free, as with the whole cache lent
             ink_ploan_give_back("the KV-tail loan needs them");
@@ -10395,7 +10448,7 @@ uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_to
         const char * why = loan_off_why ? loan_off_why : !gf ? "graph reserve failed" : !head_ok ? "headroom above free memory" :
                 n_gpu != 1 ? "not exactly one GPU" : nullptr;
         // fork (UBSTEP): owned chunks may top the loan up to free memory minus the headroom
-        const size_t owned_budget = step_fine && loan_avail > loan_headroom ? loan_avail - loan_headroom : 0;
+        const size_t owned_budget = (step_fine || q4_mtp_ub) && loan_avail > loan_headroom ? loan_avail - loan_headroom : 0;
         if (gf && loan_ok && peer_known && head_ok && n_gpu == 1 && ub_loan_begin(rows, n_tokens, gpu, sizes[gpu], gf, owned_budget, &why)) {
             if (rows != first && (ub_warn_first != first || ub_warn_rows != rows)) { // log only
                 ub_warn_first = first; ub_warn_rows = rows;
@@ -10404,7 +10457,7 @@ uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_to
             }
             return rows;
         }
-        const uint32_t next = llama_ub_step_next(rows, floor, step_fine);
+        const uint32_t next = llama_ub_step_next(rows, floor, step_fine || q4_mtp_ub);
         last_why = why ? why : "declined";
         LLAMA_LOG_INFO("%s: dynamic ub step down %u -> %u rows (need %zu MiB incl. headroom, free %zu MiB, no KV loan: %s)\n",
                 __func__, rows, next, need_mib, free_mib, last_why);
@@ -10482,7 +10535,9 @@ bool llama_context::ub_loan_begin(uint32_t rows, uint32_t n_tokens, size_t gpu, 
     // The lent tail starts past every cell this call writes plus later calls of the same prompt (8 batches).
     const uint64_t guard64 = (uint64_t) n_tokens + 8ull * std::max(rows, cparams.n_batch);
     const uint32_t guard = (uint32_t) std::min<uint64_t>(guard64, UINT32_MAX - 1024);
-    if (llama_ub_step_fine_on()) {
+    const bool q4_mtp_ub = llama_q4_mtp_ub_enabled(model) && compute_peer != nullptr &&
+            compute_peer->cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP;
+    if (llama_ub_step_fine_on() || q4_mtp_ub) {
         // UBSTEP: the mixed plan's owned chunk holds every tensor the KV chunks cannot. Inputs/leaves are not graph
         // nodes, but GPU consumers get a copy in this compute buffer (e.g. the KQ mask at depth), so size from them too.
         size_t largest_all = largest;
@@ -10498,7 +10553,24 @@ bool llama_context::ub_loan_begin(uint32_t rows, uint32_t n_tokens, size_t gpu, 
                 }
             }
         }
-        return ub_loan_begin_fine(rows, cache, backend, buft, bytes, largest_all, guard, owned_budget, why);
+        if (!q4_mtp_ub) {
+            return ub_loan_begin_fine(rows, cache, backend, buft, bytes, largest_all, guard, owned_budget, why);
+        }
+        // fork (Q4ARCH-G4): try 8-batch guard first, then tighter guards at high fill; co-borrow draft KV up to 32 chunks
+        auto * peer_cache = llama_sj_kvarn_cache(compute_peer->memory.get());
+        const uint32_t guards[3] = {
+            guard,
+            (uint32_t) std::min<uint64_t>((uint64_t) n_tokens + rows, UINT32_MAX - 1024),
+            std::min<uint32_t>(n_tokens, UINT32_MAX - 1024),
+        };
+        for (int gi = 0; gi < 3; ++gi) {
+            if (gi > 0 && guards[gi] >= guards[gi - 1]) { continue; }
+            if (ub_loan_begin_fine(rows, cache, backend, buft, bytes, largest_all, guards[gi], owned_budget, why,
+                        32, 1, peer_cache, true)) {
+                return true;
+            }
+        }
+        return false;
     }
     // Fewest, largest chunks first (inputs and leaves are not in the node scan; big chunks leave room to pack),
     // then smaller ones while the per-layer KV tails cannot hold a chunk; at most 16 views.
@@ -10553,22 +10625,26 @@ bool llama_context::ub_loan_begin(uint32_t rows, uint32_t n_tokens, size_t gpu, 
 // of 115 MiB, not one of 116), and chunks the tails cannot hold are allocated fresh within free memory minus the
 // headroom. The current compute buffer is released first (the fit counted it as free, as for a plain reserve).
 bool llama_context::ub_loan_begin_fine(uint32_t rows, llama_kv_cache * cache, ggml_backend_t backend,
-        ggml_backend_buffer_type_t buft, size_t bytes, size_t largest, uint32_t guard, size_t owned_budget, const char ** why) {
+        ggml_backend_buffer_type_t buft, size_t bytes, size_t largest, uint32_t guard, size_t owned_budget, const char ** why,
+        size_t max_chunks, size_t slack, llama_kv_cache * peer_cache, bool q4_mix_fill) {
     static thread_local char buf[320];
     const char * tw = nullptr;
-    const auto tails = cache->scratch_tails(buft, guard, &tw);
+    const size_t use_slack = slack > 0 ? slack : llama_ub_step_fine_slack();
+    auto tails = cache->scratch_tails(buft, guard, &tw);
+    if (peer_cache && peer_cache != cache) {
+        const auto p_tails = peer_cache->scratch_tails(buft, guard, nullptr);
+        tails.insert(tails.end(), p_tails.begin(), p_tails.end());
+    }
     if (tails.empty()) {
         if (why) { *why = tw ? tw : "no unused KV tail"; }
         return false;
     }
     const size_t alignment = ggml_backend_buft_get_alignment(buft);
-    llama_ub_loan_plan_t plan = llama_ub_loan_plan(bytes, largest, alignment, tails, owned_budget, 16,
-            llama_ub_step_fine_slack());
+    llama_ub_loan_plan_t plan = llama_ub_loan_plan(bytes, largest, alignment, tails, owned_budget, max_chunks, use_slack);
     if (!plan.ok) {
         // UBSTEP: the equal plan needs chunks >= 1.25x the largest tensor; when no tail holds one, the tails take
         // tail-sized chunks and one owned chunk takes the big tensors (mixed plan, same owned budget)
-        const llama_ub_loan_plan_t mixed = llama_ub_loan_plan_mixed(bytes, largest, alignment, tails, owned_budget, 16,
-                llama_ub_step_fine_slack());
+        const llama_ub_loan_plan_t mixed = llama_ub_loan_plan_mixed(bytes, largest, alignment, tails, owned_budget, max_chunks, use_slack);
         if (mixed.ok) {
             plan = mixed;
         } else if (why) {
@@ -10581,13 +10657,35 @@ bool llama_context::ub_loan_begin_fine(uint32_t rows, llama_kv_cache * cache, gg
     if (!plan.ok) {
         return false;
     }
-    auto views = cache->scratch_borrow(buft, plan.chunk, plan.mixed ? plan.n_kv : plan.n_total, 0, guard,
-            [](void * user) { static_cast<llama_context *>(user)->ub_loan_end(); }, this);
-    const size_t planned_kv = plan.n_kv;
-    if (!llama_ub_loan_regrade(plan, views.size(), alignment, owned_budget, 16)) {
-        if (!views.empty()) {
-            cache->scratch_release();
+    // fork (Q4ARCH-G4): Qwen4 keeps res_hc (128 MiB) live beside ffn_down_exps (256 MiB); size the owned chunk up to
+    // owned_budget and borrow all available KV tails (0 extra VRAM) so mixed-chunk packing never overflows.
+    size_t desired_owned = plan.owned_chunk;
+    if (q4_mix_fill && plan.mixed) {
+        size_t fit_c = 0;
+        for (size_t u : tails) { fit_c += u / plan.chunk; }
+        const size_t owned_cap = llama_ub_align_down(owned_budget, alignment);
+        const size_t big_floor = llama_ub_align_up(2 * largest + (largest >> 1), alignment);
+        if (owned_cap >= plan.owned_chunk) {
+            desired_owned = std::min(owned_cap, std::max(plan.owned_chunk, big_floor));
+            plan.owned_chunk = desired_owned;
         }
+        plan.n_kv = std::min(fit_c, max_chunks - 2);
+        plan.n_total = plan.n_kv + 1;
+    }
+    const size_t want_kv = plan.mixed ? plan.n_kv : plan.n_total;
+    auto cancel_cb = [](void * user) { static_cast<llama_context *>(user)->ub_loan_end(); };
+    auto views = cache->scratch_borrow(buft, plan.chunk, want_kv, 0, guard, cancel_cb, this);
+    const bool main_borrowed = !views.empty();
+    bool peer_borrowed = false;
+    if (peer_cache && peer_cache != cache && views.size() < want_kv) {
+        auto pviews = peer_cache->scratch_borrow(buft, plan.chunk, want_kv - views.size(), 0, guard, cancel_cb, this);
+        peer_borrowed = !pviews.empty();
+        for (auto & v : pviews) { views.push_back(std::move(v)); }
+    }
+    const size_t planned_kv = plan.n_kv;
+    if (!llama_ub_loan_regrade(plan, views.size(), alignment, owned_budget, max_chunks)) {
+        if (main_borrowed) { cache->scratch_release(); }
+        if (peer_borrowed) { peer_cache->scratch_release(); }
         if (why) {
             snprintf(buf, sizeof(buf), "KV tails gave %zu of %zu planned chunks of %.0f MiB; owned top-up %zu x %.0f MiB, budget %.0f MiB%s",
                     views.size(), planned_kv, plan.chunk / 1048576.0, plan.n_owned, plan.owned_chunk / 1048576.0,
@@ -10596,10 +10694,18 @@ bool llama_context::ub_loan_begin_fine(uint32_t rows, llama_kv_cache * cache, gg
         }
         return false;
     }
+    if (q4_mix_fill && plan.mixed) {
+        const size_t owned_cap = llama_ub_align_down(owned_budget, alignment);
+        if (owned_cap >= plan.owned_chunk) {
+            plan.owned_chunk = std::min(owned_cap, std::max(plan.owned_chunk, desired_owned));
+        }
+    }
     const size_t n_kv = plan.n_kv;
     const size_t n_owned = plan.n_owned;
     std::vector<ggml_backend_buffer_ptr> owned;
     if (n_owned > 0) {
+        // fork (Q4ARCH-G4): detach any helper referencing donor_arena first so releasing target compute actually frees it
+        detach_compute_borrower();
         // release the current compute buffer before the owned chunks are allocated (as ub_loan_end does)
         if (sched) {
             ggml_backend_sched_synchronize(sched.get());
@@ -10624,14 +10730,16 @@ bool llama_context::ub_loan_begin_fine(uint32_t rows, llama_kv_cache * cache, gg
             ggml_backend_buffer_t b = ggml_backend_buft_alloc_buffer(buft, plan.owned_chunk);
             if (!b) {
                 owned.clear();
-                cache->scratch_release();
+                if (main_borrowed) { cache->scratch_release(); }
+                if (peer_borrowed) { peer_cache->scratch_release(); }
                 if (why) { *why = "owned top-up allocation failed"; }
                 return false;
             }
             owned.emplace_back(b);
         }
     }
-    ub_loan_cache = cache;
+    ub_loan_cache = main_borrowed ? cache : nullptr;
+    ub_loan_peer_cache = peer_borrowed ? peer_cache : nullptr;
     ub_loan_backend = backend;
     ub_loan_views = std::move(views);
     ub_loan_owned = std::move(owned);
@@ -10643,9 +10751,10 @@ bool llama_context::ub_loan_begin_fine(uint32_t rows, llama_kv_cache * cache, gg
     last_key[0] = rows; last_key[1] = n_kv; last_key[2] = n_owned; last_key[3] = plan.owned_chunk;
     llama_log_internal(changed ? GGML_LOG_LEVEL_WARN : GGML_LOG_LEVEL_INFO, "%s: [UBSTEP] KV loan engaged: prompt ubatch %u rows: compute %.2f MiB, "
             "%zu KV chunks x %.2f MiB lent from the unused KV tail (loanable %.0f MiB) + %zu owned x %.2f MiB (%s plan, "
-            "largest tensor %.0f MiB, owned budget %.0f MiB, guard %u tokens; LLAMA_UB_STEP_FINE=0 off)\n", __func__, rows,
+            "largest tensor %.0f MiB, owned budget %.0f MiB, guard %u tokens; %s off)\n", __func__, rows,
             bytes / 1048576.0, n_kv, plan.chunk / 1048576.0, plan.kv_bytes / 1048576.0, n_owned, plan.owned_chunk / 1048576.0,
-            plan.mixed ? "mixed" : "equal", largest / 1048576.0, owned_budget / 1048576.0, guard);
+            plan.mixed ? "mixed" : "equal", largest / 1048576.0, owned_budget / 1048576.0, guard,
+            q4_mix_fill ? "LLAMA_Q4_MTP_UB=0" : "LLAMA_UB_STEP_FINE=0");
     return true;
 }
 
@@ -10680,8 +10789,11 @@ void llama_context::ub_loan_end() {
     ub_loan_active = false;
     ub_loan_backend = nullptr;
     auto * cache = ub_loan_cache;
+    auto * peer_cache = ub_loan_peer_cache;
     ub_loan_cache = nullptr;
-    cache->scratch_release();
+    ub_loan_peer_cache = nullptr;
+    if (cache) { cache->scratch_release(); }
+    if (peer_cache) { peer_cache->scratch_release(); }
     sched_need_reserve = true;
     LLAMA_LOG_INFO("%s: dynamic ub KV loan returned\n", __func__);
 }
@@ -12987,11 +13099,16 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
         return 0;
     }
 
+    bool released_ub_loan = false;
     auto normal = [&]() -> int {
         b1_cache_resume();
         if (b1->dirty() && !b1->refill()) {
             LLAMA_LOG_ERROR("%s: [B1] cannot restore the lent expert layers\n", __func__);
             return -3;
+        }
+        if (released_ub_loan && sched_need_reserve) {
+            sched_reserve_tokens = std::min(sched_reserve_tokens ? sched_reserve_tokens : cparams.n_ubatch, 512u);
+            sched_reserve();
         }
         return 0;
     };
@@ -13105,6 +13222,11 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
     const bool kv_cold = memory->seq_pos_max(seq) < 0;
 
     pp_clock.mark("suspend");
+    // fork (Q4ARCH-G4): release any dynamic-ub KV loan before B1 plans or binds KV scratch
+    if (ub_loan_active) {
+        ub_loan_end();
+        released_ub_loan = true;
+    }
     detach_compute_borrower();
     bool planned = b1->begin(sizes, group_ub, lend_cap, final_home, rotating ? &borrow : nullptr, lean_legacy);
     pp_clock.mark("plan");

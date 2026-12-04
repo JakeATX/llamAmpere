@@ -59,8 +59,12 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         const bool incremental = inc == nullptr || std::atoi(inc) != 0;
         const bool rotating = type_k == GGML_TYPE_TURBO2_0 || type_k == GGML_TYPE_TURBO3_0 ||
                 type_k == GGML_TYPE_TURBO4_0 || type_k == GGML_TYPE_TQ5_0 || type_k == GGML_TYPE_TQ6_0;
+        // fork (Q4ARCH-G4): allow compact indexer pool + host raw keys on Qwen4 MTP (saves 62 MiB VRAM at -c 131072);
+        // LLAMA_Q4_MTP_UB=0 restores the prior uncompacted MTP indexer buffer.
+        const char * q4_mtp = std::getenv("LLAMA_Q4_MTP_UB");
+        const bool mtp_compact = offload && (q4_mtp == nullptr || std::atoi(q4_mtp) != 0);
         return value && std::atoi(value) != 0 && incremental && filter_idx && n_swa == 0 &&
-                model.arch == LLM_ARCH_QWEN4EXP && !filter_idx(model.hparams.n_layer()) &&
+                model.arch == LLM_ARCH_QWEN4EXP && (!filter_idx(model.hparams.n_layer()) || mtp_compact) &&
                 model.hparams.indexer_kpool_by_order && model.hparams.indexer_kpool > 1 &&
                 model.hparams.indexer_kpool_row == 2 &&
                 (sj_kvarn.enabled() || rotating || type_k == GGML_TYPE_F16);

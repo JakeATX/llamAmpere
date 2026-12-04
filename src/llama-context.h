@@ -914,6 +914,8 @@ private:
     // the context needs it). Active only between a prompt reserve and the next reserve; LLAMA_UB_KV_LOAN=0 off.
     std::vector<ggml_backend_buffer_ptr> ub_loan_views;
     llama_kv_cache * ub_loan_cache = nullptr;
+    // fork (Q4ARCH-G4): optional draft KV cache co-borrowed during Qwen4 MTP mixed KV-tail loans
+    llama_kv_cache * ub_loan_peer_cache = nullptr;
     ggml_backend_t ub_loan_backend = nullptr;
     bool ub_loan_active = false;
     bool ub_path_logged = false;
@@ -933,7 +935,8 @@ private:
     bool ub_loan_begin(uint32_t rows, uint32_t n_tokens, size_t gpu, size_t bytes, ggml_cgraph * gf,
             size_t owned_budget = 0, const char ** why = nullptr);
     bool ub_loan_begin_fine(uint32_t rows, llama_kv_cache * cache, ggml_backend_t backend, ggml_backend_buffer_type_t buft,
-            size_t bytes, size_t largest, uint32_t guard, size_t owned_budget, const char ** why);
+            size_t bytes, size_t largest, uint32_t guard, size_t owned_budget, const char ** why,
+            size_t max_chunks = 16, size_t slack = 0, llama_kv_cache * peer_cache = nullptr, bool q4_mix_fill = false);
     void ub_loan_end();
     uint32_t ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_tokens);
     // fork (UBPEER): an MTP helper that shares this context's compute cannot use a lent (KV-tail) buffer, so during the

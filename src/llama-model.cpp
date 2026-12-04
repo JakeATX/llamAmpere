@@ -4821,10 +4821,16 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                     } else if (needs_mem_idx) {
                         // fork (Q4ARCH-G4): wire --spec-draft-window into llama_memory_hybrid_idx so qwen4exp MTP
                         // gets a fixed-size sliding-window + sink ring for both attention and QSA indexer caches.
+                        // When draft_attn_window >= n_ctx_seq (e.g. default 256K window at -c 131072), no token is
+                        // ever evicted; keeping n_swa=0 preserves full attention while allowing compact indexer pools
+                        // and KV-tail loans (LLAMA_Q4_MTP_UB=0 restores prior tagging).
+                        const char * q4_mtp_ub_env = std::getenv("LLAMA_Q4_MTP_UB");
+                        const bool q4_mtp_ub_on = !(q4_mtp_ub_env && std::strcmp(q4_mtp_ub_env, "0") == 0);
                         const bool draft_window =
                             arch == LLM_ARCH_QWEN4EXP &&
                             params.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
-                            cparams.draft_attn_window > 0;
+                            cparams.draft_attn_window > 0 &&
+                            (!q4_mtp_ub_on || cparams.draft_attn_window < cparams.n_ctx_seq);
 
                         uint32_t       kv_size_cur  = cparams.n_ctx_seq;
                         uint32_t       n_swa_cur    = hparams.n_swa;

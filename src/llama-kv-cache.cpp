@@ -3681,7 +3681,8 @@ std::vector<ggml_backend_buffer_ptr> llama_kv_cache::scratch_borrow(
         ggml_backend_buffer_type_t buft, size_t chunk_bytes, size_t max_chunks, size_t min_free_bytes,
         uint32_t guard_tokens, void (*cancel)(void *), void * user) {
     std::vector<ggml_backend_buffer_ptr> result;
-    if (scratch.user || !cancel || !user || chunk_bytes == 0 || max_chunks == 0 || max_chunks > 16 ||
+    // fork (Q4ARCH-G4): match GGML_VBUFFER_MAX_CHUNKS=32 so mixed KV-tail loans span all Qwen4 KV layers
+    if (scratch.user || !cancel || !user || chunk_bytes == 0 || max_chunks == 0 || max_chunks > 32 ||
             other || kv_stream_runtime.runtime || n_swa || get_has_shift() || !sc_info.empty()) {
         return result;
     }

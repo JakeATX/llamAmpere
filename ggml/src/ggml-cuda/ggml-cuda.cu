@@ -1512,6 +1512,10 @@ void ggml_backend_cuda_context::release_scratch(bool preserve_blas) {
     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
             pools[i][j].reset();
+            // fork (Q4ARCH-G4): detach shared BLAS handle on reset_scratch (peer may go async) and drop on teardown
+            if (shared_blas[i][j] && (!preserve_blas || shared_blas[i][j].use_count() > 1)) {
+                shared_blas[i][j].reset();
+            }
             if (!preserve_blas && cublas_handles[i][j] != nullptr) {
                 ggml_cuda_set_device(i);
                 CUBLAS_CHECK(cublasDestroy(cublas_handles[i][j]));
@@ -7026,6 +7030,7 @@ static bool ggml_backend_cuda_set_scratch_buffers(ggml_backend_t backend, ggml_b
     const int cc = ggml_cuda_info().devices[dev].cc;
     if (cc < GGML_CUDA_CC_AMPERE || cc >= GGML_CUDA_CC_ADA_LOVELACE ||
             ctx->scratch_borrowed || ctx->curr_stream_no != 0 || ctx->pools[dev][0] ||
+            ctx->shared_blas[dev][0] != nullptr ||
             (ctx->cublas_handles[dev][0] && (!ctx->cublas_workspaces[dev][0] ||
                 ctx->cublas_workspace_sizes[dev] != GGML_CUDA_BORROWED_BLAS_BYTES)) || !buffers[0] ||
             ggml_backend_buffer_get_size(buffers[0]) <= GGML_CUDA_BORROWED_BLAS_BYTES) {
@@ -22498,6 +22503,30 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     }
 #endif // USE_CUDA_GRAPH
 
+    // fork (Q4ARCH-G4): serialize host-thread access and cross-stream GPU execution when sharing a cuBLAS handle + workspace
+    struct shared_blas_guard {
+        std::shared_ptr<ggml_backend_cuda_context::shared_blas_t> sb;
+        std::unique_lock<std::mutex> lock;
+        cudaStream_t stream = nullptr;
+        uint64_t ctx_id = 0;
+        ~shared_blas_guard() {
+            if (sb && sb->last_done != nullptr && stream != nullptr) {
+                CUDA_CHECK(cudaEventRecord(sb->last_done, stream));
+                sb->last_ctx_id = ctx_id;
+            }
+        }
+    } sb_guard;
+    if (auto sb = cuda_ctx->shared_blas[cuda_ctx->device][0]) {
+        sb_guard.sb = std::move(sb);
+        sb_guard.lock = std::unique_lock<std::mutex>(sb_guard.sb->mtx);
+        sb_guard.stream = cuda_ctx->stream(cuda_ctx->device, 0);
+        sb_guard.ctx_id = cuda_ctx->ctx_id;
+        if (sb_guard.sb->last_done != nullptr && sb_guard.sb->last_ctx_id != 0 &&
+                sb_guard.sb->last_ctx_id != sb_guard.ctx_id) {
+            CUDA_CHECK(cudaStreamWaitEvent(sb_guard.stream, sb_guard.sb->last_done, 0));
+        }
+    }
+
     if (use_cuda_graph && cuda_graph_update_required) {
         // Start CUDA graph capture
         {
@@ -24889,6 +24918,7 @@ static void * ggml_backend_cuda_kv_stream_runtime_new_for_device_impl(
 }
 
 static bool ggml_backend_cuda_share_pool(ggml_backend_t dst, ggml_backend_t src);
+static bool ggml_backend_cuda_share_blas(ggml_backend_t dst, ggml_backend_t src);
 
 static bool ggml_backend_cuda_dspark_head_run(
         ggml_backend_t backend,
@@ -25221,6 +25251,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_share_pool") == 0) {
         return (void *) ggml_backend_cuda_share_pool;
+    }
+    if (strcmp(name, "ggml_backend_cuda_share_blas") == 0) {
+        return (void *) ggml_backend_cuda_share_blas;
     }
     if (strcmp(name, "ggml_backend_cuda_graph_reset") == 0) {
         return (void *) ggml_backend_cuda_graph_reset;
@@ -25609,6 +25642,42 @@ static bool ggml_backend_cuda_share_pool(ggml_backend_t dst, ggml_backend_t src)
         d->pools[dev][st] = std::make_unique<ggml_cuda_pool_shared_ref>(shared);
     }
     GGML_LOG_INFO("%s: %s shares the scratch pool of %s\n", __func__, d->name.c_str(), s->name.c_str());
+    return true;
+}
+
+// fork (Q4ARCH-G4): share src's stream-0 cuBLAS/cuBLASLt handle and workspace with a serialized peer on the same device
+static bool ggml_backend_cuda_share_blas(ggml_backend_t dst, ggml_backend_t src) {
+    if (!dst || !src || dst == src || !ggml_backend_is_cuda(dst) || !ggml_backend_is_cuda(src)) { return false; }
+    auto * d = static_cast<ggml_backend_cuda_context *>(dst->context);
+    auto * s = static_cast<ggml_backend_cuda_context *>(src->context);
+    const int dev = d->device;
+    if (s->device != dev || d->curr_stream_no != 0 || s->curr_stream_no != 0 || d->scratch_borrowed || s->scratch_borrowed) { return false; }
+    if (d->shared_blas[dev][0] && d->shared_blas[dev][0] == s->shared_blas[dev][0]) { return true; }
+    if (d->cublas_handles[dev][0] != nullptr) { return false; }
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
+    if (d->cublaslt_handles[dev] != nullptr) { return false; }
+#endif
+    ggml_backend_cuda_synchronize(src);
+    ggml_backend_cuda_synchronize(dst);
+    if (!s->shared_blas[dev][0]) {
+        (void) s->cublas_handle();
+        auto sb = std::make_shared<ggml_backend_cuda_context::shared_blas_t>();
+        sb->device = dev;
+        sb->handle = s->cublas_handles[dev][0];
+        sb->workspace = s->cublas_workspaces[dev][0];
+        sb->workspace_size = s->cublas_workspace_sizes[dev];
+        s->cublas_handles[dev][0] = nullptr;
+        s->cublas_workspaces[dev][0] = nullptr;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
+        sb->lt_handle = s->cublaslt_handles[dev];
+        s->cublaslt_handles[dev] = nullptr;
+#endif
+        ggml_cuda_set_device(dev);
+        CUDA_CHECK(cudaEventCreateWithFlags(&sb->last_done, cudaEventDisableTiming));
+        s->shared_blas[dev][0] = std::move(sb);
+    }
+    d->shared_blas[dev][0] = s->shared_blas[dev][0];
+    GGML_LOG_INFO("%s: %s shares the cuBLAS handle of %s\n", __func__, d->name.c_str(), s->name.c_str());
     return true;
 }
 

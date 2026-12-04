@@ -2364,7 +2364,9 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
                     can_pool_update = false;
                 }
             }
-            if (can_pool_update && mctx_hyb->has_host_raw() && il < (int) hparams.n_layer()) {
+            // fork (Q4ARCH-G4): probe only layers present in mctx_hyb (MTP context holds il >= n_layer(), trunk holds il < n_layer())
+            const bool layer_in_mctx = is_mtp_ctx ? (il >= (int) hparams.n_layer()) : (il < (int) hparams.n_layer());
+            if (can_pool_update && mctx_hyb->has_host_raw() && layer_in_mctx) {
                 // Only emit -1 padded pool entries when pool and raw buffers resolve to the same backend (otherwise
                 // build_qsa_store takes the SET_ROWS fallback, which cannot accept -1 destination indices).
                 auto kpc = mctx_hyb->get_kpool_access(ctx0, il, hparams.indexer_head_size);
