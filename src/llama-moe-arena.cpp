@@ -765,6 +765,11 @@ void llama_qwen4exp_apply_runtime_defaults() {
         { "GGML_CUDA_TOPK_SELECT",                "1" },
         { "GGML_CUDA_TOPK_AMPERE",                "1" },   // deterministic radix top-k (off for other arches)
         { "GGML_CUDA_GATED_NORM_SILU",            "1" },   // gated RMS norm fusion for the SILU gate (Qwen4 GDN output)
+        // routers stored as BF16 when every value is exactly BF16 (the loader checks; F32 sum order kept by FROWS_BF16_F32_ORDER),
+        // as in the Flash-Next table (exact: same values, F32 sum order)
+        { "GGML_CUDA_FROWS",                      "1" },
+        { "GGML_CUDA_FROWS_BF16_F32_ORDER",       "1" },
+        { "LLAMA_QWEN_ROUTER_BF16",               "1" },
         { "GGML_CUDA_FA_SPARSE_G16",              "4" },
         { "LLAMA_HC_BF16_ONCE",                   "1" },
         { "LLAMA_QSA_POOL_RANGE",                 "1" },
