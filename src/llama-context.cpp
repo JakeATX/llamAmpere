@@ -9764,15 +9764,29 @@ uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_to
         return rows;
     }
     const char * loan_env = getenv("LLAMA_UB_KV_LOAN");
-    // A helper sharing this compute (MTP) or another KV-scratch user keeps the plain path.
-    const bool loan_ok = !(loan_env && loan_env[0] == '0') && compute_peer == nullptr && mtp_scratch_clients.empty() &&
+    // fork (UBPEER, COORD 12-04): a built-in MTP helper that shares this compute may stay attached during the loan. It
+    // cannot use the lent buffer (ggml-alloc never adopts a borrowed donor buffer), so it allocates its own compute
+    // buffer of its reserve size; the loan is taken only when that size plus the headroom fits in owned free memory.
+    // LLAMA_UB_LOAN_PEER=0 = old rule (no loan with a helper). Another KV-scratch user still keeps the plain path.
+    const char * peer_env = getenv("LLAMA_UB_LOAN_PEER");
+    const bool peer_loan = compute_peer != nullptr && compute_peer->cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
+            !(peer_env && peer_env[0] == '0');
+    const bool loan_ok = !(loan_env && loan_env[0] == '0') && (compute_peer == nullptr || peer_loan) && mtp_scratch_clients.empty() &&
             !mtp_scratch_active && b1_kv_backend == nullptr && !b1;
+    if (loan_ok && peer_loan && !ub_peer_measured) {
+        ub_peer_measured = true;
+        if (!ub_peer_need_measure()) {
+            ub_peer_need.clear();
+        }
+    }
+    // a helper whose reserve could not be measured keeps the plain path
+    const bool peer_known = !peer_loan || ub_peer_need.size() == backend_ptrs.size();
     const bool tight = (mtp_prefill_async || mtp_reserve_tight) && !cparams.embeddings &&
             (!cparams.embeddings_nextn || cparams.embeddings_nextn_masked);
     const uint32_t first = rows;
     // fork (UBSTEP): LLAMA_UB_STEP_FINE=1 tops a short KV loan up with owned chunks and tries 3072/1536/768 rungs
     const bool step_fine = llama_ub_step_fine_on();
-    const char * loan_off_why = loan_ok ? nullptr :
+    const char * loan_off_why = loan_ok && peer_known ? nullptr : loan_ok ? "the MTP helper's compute size could not be measured" :
             (loan_env && loan_env[0] == '0') ? "LLAMA_UB_KV_LOAN=0" :
             compute_peer != nullptr ? "a helper context shares this compute" :
             (!mtp_scratch_clients.empty() || mtp_scratch_active) ? "an MTP KV scratch user" :
@@ -9817,8 +9831,10 @@ uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_to
             fits = fits && sizes[i] + headroom <= avail;
             fits_owned = fits_owned && sizes[i] + headroom <= avail - ploan_kept;
             // A loan moves only the graph buffer; pool temporaries still need the headroom in free memory.
-            head_ok = head_ok && headroom <= avail;
-            loan_avail = avail;
+            // UBPEER: so does the MTP helper's own compute buffer (it cannot share the lent one).
+            const size_t peer_need = peer_loan && peer_known ? ub_peer_need[i] : 0;
+            head_ok = head_ok && headroom + peer_need <= avail;
+            loan_avail = avail > peer_need ? avail - peer_need : 0;
             loan_headroom = headroom;
         }
         if (rows == first) {
@@ -9854,7 +9870,7 @@ uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_to
             }
             return floor;
         }
-        if (gf && loan_ok && head_ok && n_gpu == 1 && ploan_kept > 0) {
+        if (gf && loan_ok && peer_known && head_ok && n_gpu == 1 && ploan_kept > 0) {
             // fork (PLOAN): the KV-tail loan's pool temporaries need the kept pages free, as with the whole cache lent
             ink_ploan_give_back("the KV-tail loan needs them");
             ploan_kept = 0;
@@ -9863,7 +9879,7 @@ uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_to
                 n_gpu != 1 ? "not exactly one GPU" : nullptr;
         // fork (UBSTEP): owned chunks may top the loan up to free memory minus the headroom
         const size_t owned_budget = step_fine && loan_avail > loan_headroom ? loan_avail - loan_headroom : 0;
-        if (gf && loan_ok && head_ok && n_gpu == 1 && ub_loan_begin(rows, n_tokens, gpu, sizes[gpu], gf, owned_budget, &why)) {
+        if (gf && loan_ok && peer_known && head_ok && n_gpu == 1 && ub_loan_begin(rows, n_tokens, gpu, sizes[gpu], gf, owned_budget, &why)) {
             if (rows != first && (ub_warn_first != first || ub_warn_rows != rows)) { // log only
                 ub_warn_first = first; ub_warn_rows = rows;
                 LLAMA_LOG_WARN("%s: -ub %u not honored: prompt ubatch %u rows in the KV loan (%u rows need %zu MiB incl. headroom, free %zu MiB; last decline: %s)\n",
@@ -9882,6 +9898,39 @@ uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_to
 // fork UBDEFAULT: lend the unused KV tail to the target's prompt compute (Jake 11-20 design: the ub starts high
 // and the context takes the space back as it fills). Same mechanism as the MTP prefill scratch (scratch_borrow +
 // ggml_backend_sched_set_buffers). Only the graph compute buffer moves; the backend pool stays owned.
+// fork (UBPEER): the MTP helper's compute reserve size per backend, measured with the helper's own reserve shape (its
+// reserve rows, outputs as its sched_reserve uses them, its full memory). The helper re-reserves afterwards (its graph
+// state was reset by the measurement; the loan's target reserve detaches it anyway).
+bool llama_context::ub_peer_need_measure() {
+    llama_context * peer = compute_peer;
+    if (!peer || !peer->memory || peer->backend_ptrs.size() != backend_ptrs.size()) {
+        return false;
+    }
+    auto mctx = peer->memory->init_full();
+    if (!mctx) {
+        return false;
+    }
+    const uint32_t reserve_tokens = peer->sched_reserve_tokens ? std::min(peer->cparams.n_ubatch, peer->sched_reserve_tokens) :
+            peer->cparams.n_ubatch;
+    const uint32_t n_tokens = std::min(peer->cparams.n_ctx, reserve_tokens);
+    const bool tight = (peer->mtp_prefill_async || peer->mtp_reserve_tight) && !peer->cparams.embeddings &&
+        (!peer->cparams.embeddings_nextn || peer->cparams.embeddings_nextn_masked);
+    const uint32_t n_outputs = tight ? 0 : std::min(n_tokens, peer->ubloan_outputs_max());
+    std::vector<size_t> sizes(peer->backend_ptrs.size(), 0);
+    peer->synchronize();
+    auto * gf = peer->graph_reserve(n_tokens, peer->cparams.n_seq_max, n_outputs, mctx.get(), true, sizes.data());
+    peer->sched_need_reserve = true;
+    if (!gf) {
+        return false;
+    }
+    ub_peer_need = sizes;
+    size_t total = 0;
+    for (size_t v : sizes) { total += v; }
+    LLAMA_LOG_INFO("%s: MTP helper compute %.1f MiB at %u rows (allocated privately while the KV-tail loan is out; "
+            "LLAMA_UB_LOAN_PEER=0 = no loan with a helper)\n", __func__, total / 1048576.0, n_tokens);
+    return true;
+}
+
 bool llama_context::ub_loan_begin(uint32_t rows, uint32_t n_tokens, size_t gpu, size_t bytes, ggml_cgraph * gf,
         size_t owned_budget, const char ** why) {
     auto * cache = llama_sj_kvarn_cache(memory.get());

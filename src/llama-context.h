@@ -885,6 +885,11 @@ private:
             size_t bytes, size_t largest, uint32_t guard, size_t owned_budget, const char ** why);
     void ub_loan_end();
     uint32_t ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_tokens);
+    // fork (UBPEER): an MTP helper that shares this context's compute cannot use a lent (KV-tail) buffer, so during the
+    // loan it allocates its own compute buffer; its reserve size per backend, measured once (0 = not measured yet)
+    std::vector<size_t> ub_peer_need;
+    bool ub_peer_measured = false;
+    bool ub_peer_need_measure();
     uint32_t dynamic_ubatch_rows = 0;
     int64_t dynamic_ubatch_pp_check_us = 0;
     // per-backend compute buffer bytes and rows of the last prompt-sized reserve (LLAMA_UB_LADDER_HOLD)
