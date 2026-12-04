@@ -260,7 +260,6 @@ struct llama_context {
             const float * carry_host, const llama_pos * ckpt_spots, int32_t n_ckpt_spots);
     void mtp_ingraph_end(bool ok, float * carry_out, int32_t * n_skipped_out, int32_t * n_kept_out);
     bool mtp_ingraph_ckpt_carry(int32_t idx, float * carry_out) const;
-    void mtp_ingraph_reset(llama_seq_id seq_id);
     bool mtp_ingraph_ubatch_prepare(const llama_ubatch & ubatch, int32_t n_out, bool & applied, llama_pos & pos0);
     void mtp_ingraph_ubatch_commit(const llama_ubatch & ubatch);
     void mtp_ingraph_ubatch_rollback(bool applied, llama_pos pos0);
@@ -747,8 +746,6 @@ private:
         ggml_backend_buffer_ptr buf;
         ggml_tensor * carry = nullptr;
         ggml_backend_t backend = nullptr;
-        llama_seq_id carry_seq = -1;
-        llama_pos carry_pos = -2;
         bool active = false;
         llama_context * ctx_dft = nullptr;
         llama_seq_id seq_id = -1;

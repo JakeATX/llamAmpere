@@ -1434,10 +1434,10 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
             eh_input = ggml_concat(ctx0, en, hn, 0);
         }
 
-        // Flatten [2*n_embd, hc, T] -> [2*n_embd, hc*T] so the prompt path uses one batched GEMM
+        // Match graph_mtp semantics: batch [2*n_embd, hc, T] -> [2*n_embd, hc*T] only when LLAMA_MTP_EH_BATCH=1
         static const bool batch_eh = [] {
             const char * value = std::getenv("LLAMA_MTP_EH_BATCH");
-            return value == nullptr || std::strcmp(value, "0") != 0;
+            return value != nullptr && std::strcmp(value, "1") == 0;
         }();
         const bool eh_batched = batch_eh && n_tokens > 1 && ggml_is_contiguous(eh_input);
         if (eh_batched) {

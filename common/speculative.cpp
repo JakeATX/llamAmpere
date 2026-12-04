@@ -281,6 +281,7 @@ struct common_speculative_impl {
     virtual bool process(const llama_batch & batch) = 0;
     virtual bool process_range(const llama_batch & batch, int32_t output_offset) { return output_offset == 0 && process(batch); }
     // fork (Q4ARCH-G4): in-graph MTP prompt pass hooks
+    virtual bool prompt_skip_enabled() const { return false; }
     virtual bool ingraph_begin(llama_seq_id /*seq_id*/, llama_pos /*pos0*/, const llama_pos * /*ckpt_spots*/, int32_t /*n_ckpt_spots*/) { return false; }
     virtual void ingraph_end(bool /*ok*/) {}
     virtual bool ingraph_ckpt_state(llama_seq_id /*seq_id*/, int32_t /*idx*/, std::vector<uint8_t> & /*data*/) const { return false; }
@@ -3282,15 +3283,15 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     std::vector<size_t>  prompt_skipped_seq;
     std::vector<uint8_t> prompt_ingraph_logged;
     size_t n_prompt_skipped = 0;
+    bool prompt_skip_enabled() const override {
+        return prompt_keep >= 0 && !is_mem_shared;
+    }
     void set_prompt_len(llama_seq_id seq_id, int32_t n_prompt) override {
         if (seq_id >= 0 && seq_id < (llama_seq_id) prompt_len_hint.size()) {
             prompt_len_hint[seq_id] = n_prompt;
             prompt_skip_logged[seq_id] = 0;
             prompt_skipped_seq[seq_id] = 0;
             prompt_ingraph_logged[seq_id] = 0;
-            if (prompt_ingraph) {
-                llama_mtp_ingraph_reset(params.ctx_tgt, seq_id);
-            }
         }
     }
     common_speculative_cdepth_model cd_model;
@@ -3984,9 +3985,6 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         drop_deferred_from(seq_id, 0);
         llama_mtp_prefill_reset(params.ctx_tgt, seq_id);
-        if (prompt_ingraph) {
-            llama_mtp_ingraph_reset(params.ctx_tgt, seq_id);
-        }
         std::memcpy(pending_h[seq_id].data(), data.data() + sizeof(header), row_bytes);
         if (use_dev_h_nextn) {
             dev_carry_valid[seq_id] = 0;
@@ -4048,9 +4046,6 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         defer_on_dev = false;
         defer_state_row.clear();
         dev_ring_mask = 0;
-        if (prompt_ingraph) {
-            llama_mtp_ingraph_reset(params.ctx_tgt, seq_id);
-        }
         if (data.empty()) {
             std::fill(pending_h[seq_id].begin(), pending_h[seq_id].end(), 0.0f);
             if (use_dev_h_nextn) {
@@ -4247,8 +4242,6 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 LOG_INF("[MTP-INGRAPH] engaged seq=%d: prompt=%d, keep=%d (skipped=%d, kept_ingraph=%d)\n",
                         (int) seq_id, prompt_len_hint[seq_id], prompt_keep, n_skip, n_keep);
             }
-        } else {
-            llama_mtp_ingraph_reset(ctx_tgt, seq_id);
         }
     }
 
@@ -8024,6 +8017,15 @@ bool common_speculative_handoff_enabled(const common_speculative * spec) {
 }
 
 // fork (Q4ARCH-G4): in-graph MTP prompt pass C wrappers (single draft-mtp impl only)
+bool common_speculative_prompt_skip_enabled(const common_speculative * spec) {
+    if (!spec) {
+        return false;
+    }
+    return std::any_of(spec->impls.begin(), spec->impls.end(), [](const auto & impl) {
+        return impl && impl->prompt_skip_enabled();
+    });
+}
+
 bool common_speculative_ingraph_begin(common_speculative * spec, llama_seq_id seq_id, llama_pos pos0,
         const llama_pos * ckpt_spots, int32_t n_ckpt_spots) {
     if (!spec || spec->impls.size() != 1 || !common_speculative_supports_process_range(spec)) {

@@ -6925,11 +6925,11 @@ private:
             }
             f = g;
         }
-        if (!settled && ctx_dft) {
-            // fork (Q4ARCH-G4): an offset draft SJ-KVaRN grid can fail to converge in 4 rounds; cutting at or below
-            // the draft sequence's start resets the draft cleanly to empty while aligning to the target's grid floor
+        if (!settled && ctx_dft && !dft_windowed() && common_speculative_prompt_skip_enabled(spec.get())) {
+            // fork (Q4ARCH-G4): an offset draft SJ-KVaRN grid from prompt skip can fail to converge in 4 rounds;
+            // cutting at or below the draft sequence's non-zero start resets the draft cleanly to empty
             const llama_pos p0_dft = llama_memory_seq_pos_min(llama_get_memory(ctx_dft), seq_id);
-            if (p0_dft >= 0) {
+            if (p0_dft > 0) {
                 f = llama_sj_kvarn_rm_floor(ctx_tgt, seq_id, std::min(f, p0_dft));
             }
         }

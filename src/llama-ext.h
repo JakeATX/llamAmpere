@@ -125,7 +125,6 @@ LLAMA_API bool llama_mtp_ingraph_begin(struct llama_context * target, struct lla
 LLAMA_API void llama_mtp_ingraph_end(struct llama_context * target, bool ok, float * carry_out,
         int32_t * n_skipped_out, int32_t * n_kept_out);
 LLAMA_API bool llama_mtp_ingraph_ckpt_carry(struct llama_context * target, int32_t idx, float * carry_out);
-LLAMA_API void llama_mtp_ingraph_reset(struct llama_context * target, llama_seq_id seq_id);
 // [RTPORT] LLAMA_MTP_PIPELINE=1 (needs feedback): queue a 1-row helper step whose token is published later, so the
 // next guess step is already on the card while the host samples the current one.
 // pipe_decode with defer=false publishes batch.token[0] itself; with defer=true the step waits on the card for

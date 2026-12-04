@@ -6832,21 +6832,15 @@ bool llama_context::mtp_ingraph_begin(llama_context & draft, llama_seq_id seq_id
         ig.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ig.ctx.get(), ggml_backend_get_default_buffer_type(backend)));
         if (!ig.buf) { ig.carry = nullptr; ig.ctx.reset(); return false; }
         ig.backend = backend;
-        ig.carry_seq = -1;
-        ig.carry_pos = -2;
         LLAMA_LOG_INFO("%s: [MTP-INGRAPH] persistent device carry = %.3f MiB\n", __func__,
                 ggml_backend_buffer_get_size(ig.buf.get()) / 1048576.0);
     }
-    const llama_pos want_pos = pos0 == 0 ? -1 : pos0 - 1;
-    if (!(ig.carry_seq == seq_id && ig.carry_pos == want_pos)) {
-        ggml_backend_sched_synchronize(sched.get());
-        if (pos0 == 0) {
-            ggml_backend_buffer_clear(ig.buf.get(), 0);
-        } else {
-            ggml_backend_tensor_set(ig.carry, carry_host, 0, ggml_nbytes(ig.carry));
-        }
-        ig.carry_seq = seq_id;
-        ig.carry_pos = want_pos;
+    // fork (Q4ARCH-G4): always initialize device carry from 0 or authoritative host carry_host (32 KiB) to avoid cross-call staleness
+    ggml_backend_sched_synchronize(sched.get());
+    if (pos0 == 0) {
+        ggml_backend_buffer_clear(ig.buf.get(), 0);
+    } else {
+        ggml_backend_tensor_set(ig.carry, carry_host, 0, ggml_nbytes(ig.carry));
     }
     ig.active = true;
     ig.ctx_dft = &draft;
@@ -6924,8 +6918,6 @@ void llama_context::mtp_ingraph_ubatch_commit(const llama_ubatch & ubatch) {
     } else {
         ig.n_skipped += (int32_t) ubatch.n_tokens;
     }
-    ig.carry_seq = ig.seq_id;
-    ig.carry_pos = ubatch.pos[ubatch.n_tokens - 1];
     if (!ig.ckpt_spots.empty() && ig.carry && ig.backend) {
         const llama_pos p_end = ubatch.pos[ubatch.n_tokens - 1] + 1;
         const size_t n_nextn = (size_t) model.hparams.n_embd_nextn();
@@ -6954,7 +6946,6 @@ void llama_context::mtp_ingraph_ubatch_rollback(bool applied, llama_pos pos0) {
     ig.cur_mode = llm_mtp_ingraph_params::MODE_OFF;
     ig.cur_crop_carry_only = false;
     ig.cur_mctx_dft.reset();
-    ig.carry_pos = -2;
 }
 
 void llama_context::mtp_ingraph_end(bool ok, float * carry_out, int32_t * n_skipped_out, int32_t * n_kept_out) {
@@ -6969,8 +6960,6 @@ void llama_context::mtp_ingraph_end(bool ok, float * carry_out, int32_t * n_skip
         } else if (ig.wrote_dft || !ig.ckpt_spots.empty()) {
             ggml_backend_sched_synchronize(sched.get());
         }
-    } else {
-        ig.carry_pos = -2;
     }
     ig.active = false;
     ig.ctx_dft = nullptr;
@@ -6992,10 +6981,6 @@ bool llama_context::mtp_ingraph_ckpt_carry(int32_t idx, float * carry_out) const
     return true;
 }
 
-void llama_context::mtp_ingraph_reset(llama_seq_id seq_id) {
-    if (seq_id < 0 || mtp_ingraph.carry_seq == seq_id) { mtp_ingraph.carry_seq = -1; mtp_ingraph.carry_pos = -2; }
-}
-
 bool llama_mtp_ingraph_can_use(llama_context * target, llama_context * draft) { return target && draft && target->mtp_ingraph_can_use(*draft); }
 bool llama_mtp_ingraph_begin(llama_context * target, llama_context * draft, llama_seq_id seq_id, llama_pos pos0, int64_t keep_from,
         const float * carry_host, const llama_pos * ckpt_spots, int32_t n_ckpt_spots) {
@@ -7007,7 +6992,6 @@ void llama_mtp_ingraph_end(llama_context * target, bool ok, float * carry_out, i
 bool llama_mtp_ingraph_ckpt_carry(llama_context * target, int32_t idx, float * carry_out) {
     return target && target->mtp_ingraph_ckpt_carry(idx, carry_out);
 }
-void llama_mtp_ingraph_reset(llama_context * target, llama_seq_id seq_id) { if (target) { target->mtp_ingraph_reset(seq_id); } }
 
 // [RTPORT] LLAMA_MTP_PIPELINE=1. Our steps keep the host p/q draw, so each step still needs
 // the host's token; what can move off the critical path is the rest of the step's host work (batch, memory slot,
@@ -10915,7 +10899,6 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             mtp_ingraph.cur_mode = llm_mtp_ingraph_params::MODE_OFF;
             mtp_ingraph.cur_crop_carry_only = false;
             mtp_ingraph.cur_mctx_dft.reset();
-            mtp_ingraph.carry_pos = -2;
         }
         switch (st) {
             case GGML_STATUS_ABORTED:      return 2;
