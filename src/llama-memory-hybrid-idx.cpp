@@ -166,7 +166,7 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         }
     }
 
-    if (selfcommit_mode != 0 && mem_idx && get_kpool() > 0 && kpool_incremental()) {
+    if (selfcommit_mode != 0 && mem_idx && get_kpool() > 0 && kpool_incremental() && !is_kpool_windowed()) {
         ggml_backend_dev_t dev = nullptr;
         bool single_cuda = !mem_idx->get_layer_ids().empty();
         for (uint32_t il : mem_idx->get_layer_ids()) {

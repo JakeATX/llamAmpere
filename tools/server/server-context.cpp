@@ -507,7 +507,8 @@ static bool server_selfcommit_enabled() {
         if (!e || e[0] == '\0') {
             e = std::getenv("GGML_CUDA_SELFCOMMIT");
         }
-        return e != nullptr && e[0] != '\0' && std::strcmp(e, "0") != 0;
+        return e != nullptr && e[0] != '\0' && std::strcmp(e, "0") != 0 &&
+               std::strcmp(e, "off") != 0 && std::strcmp(e, "false") != 0 && std::strcmp(e, "no") != 0;
     }();
     return on;
 }

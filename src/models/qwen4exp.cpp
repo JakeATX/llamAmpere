@@ -2422,7 +2422,7 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     if (!inp->store_only) {
         ggml_backend_t dev_kpool_be = nullptr;
         const bool b1_full_graph = b1_carry == nullptr && b1_il0 == 0 && (b1_il1 < 0 || b1_il1 == (int) n_layer);
-        if (!store_only && !is_mtp_ctx && !cparams.mtp_chain && b1_full_graph &&
+        if (!store_only && !is_mtp_ctx && !cparams.mtp_chain && !tree_live && b1_full_graph &&
                 mctx_hyb->has_dev_kpool() && n_pool <= mctx_hyb->get_dev_kpool_cap() && sched != nullptr) {
             ggml_backend_dev_t want_dev = mctx_hyb->get_dev_kpool_dev();
             int n_gpu = 0;
