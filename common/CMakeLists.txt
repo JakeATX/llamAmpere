@@ -120,6 +120,7 @@ add_library(${TARGET}
     sampling.h
     spec-defaults.cpp
     spec-defaults.h
+    spec-pipestop.h
     spec-tree.cpp
     spec-tree.h
     spec-tree1seq.cpp
