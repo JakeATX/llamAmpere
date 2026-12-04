@@ -93,6 +93,7 @@ static void ggml_cuda_q8p_to_blocks(const ggml_tensor * t) {
 #include "ggml-cuda/sumrows.cuh"
 #include "ggml-cuda/top-k.cuh"
 #include "ggml-cuda/top-k-rows-packed.cuh"
+#include "ggml-cuda/qsa-topk-fattn.cuh"
 #include "ggml-cuda/qsa-pool-update.cuh"
 #include "ggml-cuda/qwen4-gate-mul.cuh"
 #include "ggml-cuda/qwen4-mtp-comb.cuh"
@@ -18315,7 +18316,8 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
     ggml_tensor * node = cgraph->nodes[i];
     if (node->op == GGML_OP_TOP_K && cuda_ctx->stream_context().concurrent_events.empty() &&
-            ggml_cuda_try_qsa_topk_rows_packed(*cuda_ctx, cgraph, i)) {
+            (ggml_cuda_try_q4p_qsa_topk_rows_packed(*cuda_ctx, cgraph, i) ||
+             ggml_cuda_try_qsa_topk_rows_packed(*cuda_ctx, cgraph, i))) {
         return 1;
     }
     // [INKPREFILL] Inkling rel-bias mask chain (GET_ROWS .. CPY F16) as one kernel (inkmask.cu, GGML_CUDA_INK_MASK=0 off)

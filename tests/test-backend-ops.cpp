@@ -23408,7 +23408,7 @@ struct test_q4p_side : public test_case {
 
     ggml_tensor * build_mode(ggml_context * ctx_w, ggml_context * ctx_in, ggml_context * ctx_op,
                              std::vector<ggml_tensor *> & wl, std::vector<ggml_tensor *> & il_vec,
-                             std::vector<ggml_tensor *> * step_pre, std::vector<ggml_tensor *> * step_out) const {
+                             std::vector<ggml_tensor *> * step_pre, std::vector<ggml_tensor *> * step_out) {
         auto add_w = [&](ggml_tensor * t, const char * name) {
             ggml_set_name(t, name);
             wl.push_back(t);
@@ -23743,6 +23743,649 @@ struct test_q4p_side : public test_case {
         ggml_free(ctx_in);
         ggml_free(ctx_w);
         return ok;
+    }
+};
+
+// [Q4P_QSATOPK] Exact block-level radix top-k + pool-level union & emit (GGML_CUDA_Q4P_QSATOPK=1):
+// verifies bit-identical top_k (lowest-index tie break, -0.0f == +0.0f, NaN < -Inf, ascending order)
+// and bit-identical rows_packed (rows, per-query bitmask, live counts) across T=1..8, 3K..160K pooled,
+// heavy ties (>3072 in Pass 0 bucket), zero-radix fast exits, and non-monotonic block fallbacks.
+struct test_q4p_qsatopk_select : public test_case {
+    const int64_t n_kv;
+    const int64_t n_pick;
+    const int64_t kpool;
+    const int64_t K;
+    const int64_t n_extra;
+    const int64_t n_q;
+    const int32_t n_group;
+    const bool    emit_bits;
+    const int     pattern; // 0=distinct QSA, 1=ties+-0.0f+tail overlap, 2=heavy ties(>3072)+NaN/-Inf, 3=zero-radix/-FLT_MAX, 4=non-monotonic blocks
+    int           replay_idx = 0;
+
+    ggml_tensor * t_score  = nullptr;
+    ggml_tensor * t_top_k  = nullptr;
+    ggml_tensor * t_blocks = nullptr;
+    ggml_tensor * t_extra  = nullptr;
+    ggml_tensor * t_packed = nullptr;
+
+    std::string op_desc(ggml_tensor *) override { return "Q4P_QSATOPK"; }
+
+    std::string vars() override {
+        return "kind=select," + VARS_TO_STR9(n_kv, n_pick, kpool, K, n_extra, n_q, n_group, emit_bits, pattern);
+    }
+
+    bool run_whole_graph() override { return true; }
+    int  graph_replays() override { return 4; }
+    double max_err() override { return 0.0; }
+
+    bool deterministic(ggml_backend_t backend) override {
+        const char * name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)));
+        return strcmp(name, "CUDA") == 0;
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        // On patterns with threshold ties, CPU std::partial_sort breaks ties arbitrarily whereas CUDA enforces
+        // lowest-column-index tie breaking; exact verification is performed in verify_backend_result().
+        if (pattern != 0) {
+            return 0.0;
+        }
+        return max_abs_err(a, b, n);
+    }
+
+    test_q4p_qsatopk_select(int64_t n_kv, int64_t n_pick, int64_t kpool, int64_t K, int64_t n_extra,
+                            int64_t n_q, int32_t n_group, bool emit_bits, int pattern)
+        : n_kv(n_kv), n_pick(n_pick), kpool(kpool), K(K), n_extra(n_extra),
+          n_q(n_q), n_group(n_group), emit_bits(emit_bits), pattern(pattern) {}
+
+    int64_t calc_n_res() const {
+        const int64_t kp = std::max<int64_t>(1, kpool);
+        const int64_t cap = std::min<int64_t>(n_kv, (int64_t) n_group * (K * kp + n_extra));
+        return GGML_PAD(std::max<int64_t>(32, cap), 32);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        replay_idx = 0;
+        t_score  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, n_pick, n_q, 1, 1);
+        ggml_set_name(t_score, "score");
+        t_top_k  = ggml_top_k(ctx, t_score, (int32_t) K);
+        ggml_set_name(t_top_k, "top_k");
+        t_blocks = kpool > 0 ? ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kpool, n_pick) : nullptr;
+        if (t_blocks) { ggml_set_name(t_blocks, "blocks"); }
+        t_extra  = n_extra > 0 ? ggml_new_tensor_4d(ctx, GGML_TYPE_I32, n_extra, n_q, 1, 1) : nullptr;
+        if (t_extra) { ggml_set_name(t_extra, "extra"); }
+        t_packed = ggml_top_k_rows_packed(ctx, t_top_k, t_score, t_blocks, t_extra, n_kv, calc_n_res(), n_group, emit_bits);
+        ggml_set_name(t_packed, "out");
+        ggml_set_output(t_packed);
+        return t_packed;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        const int rep = replay_idx++;
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE) {
+                continue;
+            }
+            if (t == t_score) {
+                std::vector<float> s((size_t) (n_pick * n_q), -INFINITY);
+                int64_t step = 37 + 2 * rep;
+                while (std::gcd(step, n_pick) != 1) {
+                    ++step;
+                }
+                for (int64_t r = 0; r < n_q; ++r) {
+                    float * row = s.data() + (size_t) r * (size_t) n_pick;
+                    if (pattern == 0) {
+                        // Distinct finite scores + causal -INFINITY tail varying across replays.
+                        const int64_t n_vis = std::max<int64_t>(1, n_pick - (int64_t) ((rep * 13 + r * 7) % std::max<int64_t>(1, n_pick / 4)));
+                        for (int64_t c = 0; c < n_vis; ++c) {
+                            row[c] = (float) ((c * step + r * 19 + rep * 23) % n_pick) * 0.01f - 50.0f;
+                        }
+                    } else if (pattern == 1) {
+                        // Threshold ties with -0.0f / +0.0f normalization + strict winners + -INFINITY.
+                        const int64_t n_win = std::max<int64_t>(1, K / 3);
+                        for (int64_t c = 0; c < n_pick; ++c) {
+                            if (c >= n_pick - std::max<int64_t>(1, n_pick / 16)) {
+                                row[c] = -INFINITY;
+                            } else if ((c + r + rep) % std::max<int64_t>(2, n_pick / std::max<int64_t>(1, n_win)) == 0) {
+                                row[c] = 10.0f + (float) (c & 7);
+                            } else if ((c + r) % 3 == 0) {
+                                row[c] = -0.0f;
+                            } else if ((c + r) % 3 == 1) {
+                                row[c] = +0.0f;
+                            } else {
+                                row[c] = -2.5f;
+                            }
+                        }
+                    } else if (pattern == 2) {
+                        // Heavy ties (> 3072 identical scores in Pass 0 pivot bucket) + +NaN/-NaN + -INFINITY.
+                        const int64_t n_hi = std::max<int64_t>(1, K / 4);
+                        for (int64_t c = 0; c < n_pick; ++c) {
+                            if ((c + r) % 13 == 0) {
+                                row[c] = std::numeric_limits<float>::quiet_NaN();
+                            } else if ((c + r) % 13 == 1) {
+                                row[c] = -std::numeric_limits<float>::quiet_NaN();
+                            } else if ((c + r) % 13 == 2) {
+                                row[c] = -INFINITY;
+                            } else if (c < n_hi) {
+                                row[c] = 100.0f + (float) ((c * 17 + rep) & 63);
+                            } else if (c < n_hi + 4500) {
+                                // All in the exact same Pass 0 bucket (1.0f..1.0005f), forcing > Q4P_CAND_CAP fallback.
+                                row[c] = (c % 5 == 0) ? 1.0f : (1.0f + (float) (c & 15) * 1e-5f);
+                            } else {
+                                row[c] = -10.0f - (float) (c & 31);
+                            }
+                        }
+                    } else if (pattern == 3) {
+                        // Zero-radix fast exits + BINS==256 bin-0 (-FLT_MAX vs -INFINITY/NaN) edge case.
+                        const int mode = (int) ((r + rep) % 4);
+                        if (mode == 0) {
+                            // total_vis < K with -INFINITY and NaN tail
+                            const int64_t n_vis = std::max<int64_t>(0, std::min<int64_t>(n_pick, K / 2 + 1));
+                            for (int64_t c = 0; c < n_pick; ++c) {
+                                if (c < n_vis) {
+                                    row[c] = (float) (n_vis - c);
+                                } else if (c < n_vis + K / 3) {
+                                    row[c] = -INFINITY;
+                                } else {
+                                    row[c] = std::numeric_limits<float>::quiet_NaN();
+                                }
+                            }
+                        } else if (mode == 1) {
+                            // total_vis == K exactly
+                            for (int64_t c = 0; c < n_pick; ++c) {
+                                row[c] = (c < K) ? (float) (c + 1) : -INFINITY;
+                            }
+                        } else if (mode == 2) {
+                            // All visible values identical (vis_min == vis_max) with -INFINITY tail
+                            for (int64_t c = 0; c < n_pick; ++c) {
+                                row[c] = (c < n_pick - 3) ? ((c % 2 == 0) ? -0.0f : +0.0f) : -INFINITY;
+                            }
+                        } else {
+                            // Extremely negative finite values (-FLT_MAX) mixed with -INFINITY and NaN (tests BINS==256 bin 0)
+                            for (int64_t c = 0; c < n_pick; ++c) {
+                                if (c % 5 == 0) {
+                                    row[c] = -INFINITY;
+                                } else if (c % 5 == 1) {
+                                    row[c] = std::numeric_limits<float>::quiet_NaN();
+                                } else {
+                                    row[c] = -FLT_MAX * (0.5f + 0.45f * (float) ((c * 13 + rep) & 15) / 15.0f);
+                                }
+                            }
+                        }
+                    } else {
+                        // pattern == 4: scores for non-monotonic block map test (mix of ties and distinct values)
+                        for (int64_t c = 0; c < n_pick; ++c) {
+                            row[c] = (c % 9 == 0) ? -INFINITY : (float) ((c * 29 + r * 7 + rep) % std::max<int64_t>(1, n_pick / 3));
+                        }
+                    }
+                }
+                ggml_backend_tensor_set(t, s.data(), 0, s.size() * sizeof(float));
+            } else if (t == t_blocks) {
+                std::vector<int32_t> blks((size_t) (kpool * n_pick), -1);
+                if (pattern == 4) {
+                    // Non-monotonic / reversed pool order + intentional duplicate cell across neighboring pools.
+                    for (int64_t b = 0; b < n_pick; ++b) {
+                        const int64_t src_b = n_pick - 1 - b;
+                        for (int64_t m = 0; m < kpool; ++m) {
+                            int64_t c = src_b * kpool + (kpool - 1 - m);
+                            if (b > 0 && m == 0 && (b % 7 == 0)) {
+                                c = (src_b + 1) * kpool; // duplicate cell across pools
+                            }
+                            blks[(size_t) (b * kpool + m)] = (c >= 0 && c < n_kv) ? (int32_t) c : -1;
+                        }
+                    }
+                } else {
+                    // Monotonic QSA pool table [0..n_pick*kpool-1]
+                    for (int64_t b = 0; b < n_pick; ++b) {
+                        for (int64_t m = 0; m < kpool; ++m) {
+                            const int64_t c = b * kpool + m;
+                            blks[(size_t) (b * kpool + m)] = c < n_kv ? (int32_t) c : -1;
+                        }
+                    }
+                }
+                ggml_backend_tensor_set(t, blks.data(), 0, blks.size() * sizeof(int32_t));
+            } else if (t == t_extra) {
+                std::vector<int32_t> ex((size_t) (n_extra * n_q), -1);
+                const int64_t base_tail = std::min<int64_t>(n_kv - 1, n_pick * std::max<int64_t>(1, kpool));
+                for (int64_t r = 0; r < n_q; ++r) {
+                    for (int64_t e = 0; e < n_extra; ++e) {
+                        if (pattern == 1 && e == 0) {
+                            // Deliberately overlap cell 0 (from pool 0) to test tail-vs-pool absorption!
+                            ex[(size_t) (r * n_extra + e)] = 0;
+                        } else if (e == n_extra - 1 && (r % 2 == 1)) {
+                            ex[(size_t) (r * n_extra + e)] = -1;
+                        } else {
+                            const int64_t c = base_tail + e - ((pattern == 1) ? 1 : 0);
+                            ex[(size_t) (r * n_extra + e)] = (c >= 0 && c < n_kv) ? (int32_t) c : -1;
+                        }
+                    }
+                }
+                ggml_backend_tensor_set(t, ex.data(), 0, ex.size() * sizeof(int32_t));
+            }
+        }
+    }
+
+    static uint32_t ref_ord_key(float v) {
+        if (std::isnan(v)) {
+            return 0u;
+        }
+        if (v == 0.0f) {
+            v = 0.0f;
+        }
+        uint32_t u = 0;
+        memcpy(&u, &v, sizeof(u));
+        return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
+    }
+
+    bool verify_backend_result(ggml_backend_t backend) override {
+        const char * reg_name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)));
+        const bool is_cuda = strcmp(reg_name, "CUDA") == 0;
+
+        std::vector<float> sc((size_t) ggml_nelements(t_score));
+        ggml_backend_tensor_get(t_score, sc.data(), 0, ggml_nbytes(t_score));
+        std::vector<int32_t> tk((size_t) ggml_nelements(t_top_k));
+        ggml_backend_tensor_get(t_top_k, tk.data(), 0, ggml_nbytes(t_top_k));
+        std::vector<int32_t> blks;
+        if (t_blocks) {
+            blks.resize((size_t) ggml_nelements(t_blocks));
+            ggml_backend_tensor_get(t_blocks, blks.data(), 0, ggml_nbytes(t_blocks));
+        }
+        std::vector<int32_t> ex;
+        if (t_extra) {
+            ex.resize((size_t) ggml_nelements(t_extra));
+            ggml_backend_tensor_get(t_extra, ex.data(), 0, ggml_nbytes(t_extra));
+        }
+        std::vector<int32_t> got((size_t) ggml_nelements(t_packed));
+        ggml_backend_tensor_get(t_packed, got.data(), 0, ggml_nbytes(t_packed));
+
+        // 1. On CUDA, verify top_k is bit-for-bit identical to exact lowest-index tie-breaking reference
+        //    (matching topk_ampere_reg_kernel semantics: -0.0f == +0.0f, NaN < -Inf, ascending indices).
+        std::vector<int32_t> ref_tk = tk;
+        if (is_cuda) {
+            std::vector<int32_t> order((size_t) n_pick);
+            for (int64_t r = 0; r < n_q; ++r) {
+                const float * srow = sc.data() + (size_t) r * (size_t) n_pick;
+                for (int64_t c = 0; c < n_pick; ++c) {
+                    order[(size_t) c] = (int32_t) c;
+                }
+                std::nth_element(order.begin(), order.begin() + (ptrdiff_t) K, order.end(),
+                    [&](int32_t a, int32_t b) {
+                        const uint32_t ka = ref_ord_key(srow[a]);
+                        const uint32_t kb = ref_ord_key(srow[b]);
+                        return ka != kb ? ka > kb : a < b;
+                    });
+                std::sort(order.begin(), order.begin() + (ptrdiff_t) K);
+                const int32_t * got_row = tk.data() + (size_t) r * (size_t) K;
+                for (int64_t k = 0; k < K; ++k) {
+                    ref_tk[(size_t) (r * K + k)] = order[(size_t) k];
+                    if (got_row[k] != order[(size_t) k]) {
+                        printf("[Q4P_QSATOPK] top_k mismatch r=%lld k=%lld got=%d want=%d ",
+                               (long long) r, (long long) k, got_row[k], order[(size_t) k]);
+                        return false;
+                    }
+                }
+            }
+        }
+
+        // 2. Verify rows_packed (rows, bits, counts) bit-for-bit against ref_tk.
+        const int64_t n_res    = calc_n_res();
+        const int64_t n_groups = n_q / n_group;
+        const int64_t w_row    = n_res / 32;
+        const int32_t  * out_rows   = got.data();
+        const uint32_t * out_bits   = reinterpret_cast<const uint32_t *>(out_rows + n_groups * n_res);
+        const int32_t  * out_counts = reinterpret_cast<const int32_t *>(out_bits + (emit_bits ? n_groups * n_group * w_row : 0));
+
+        for (int64_t grp = 0; grp < n_groups; ++grp) {
+            std::vector<int32_t> all_cells;
+            std::vector<std::vector<int32_t>> row_cells(emit_bits ? (size_t) n_group : 0);
+            for (int32_t g = 0; g < n_group; ++g) {
+                const int64_t r = grp * n_group + g;
+                for (int64_t k = 0; k < K; ++k) {
+                    const int32_t id = ref_tk[(size_t) (r * K + k)];
+                    if (id < 0 || id >= n_pick) { continue; }
+                    if (!(sc[(size_t) (r * n_pick + id)] > -INFINITY)) { continue; }
+                    if (!blks.empty()) {
+                        for (int64_t m = 0; m < kpool; ++m) {
+                            const int32_t c = blks[(size_t) (id * kpool + m)];
+                            if (c >= 0 && c < n_kv) {
+                                all_cells.push_back(c);
+                                if (emit_bits) { row_cells[(size_t) g].push_back(c); }
+                            }
+                        }
+                    } else if (id < n_kv) {
+                        all_cells.push_back(id);
+                        if (emit_bits) { row_cells[(size_t) g].push_back(id); }
+                    }
+                }
+                if (!ex.empty()) {
+                    for (int64_t e = 0; e < n_extra; ++e) {
+                        const int32_t c = ex[(size_t) (r * n_extra + e)];
+                        if (c >= 0 && c < n_kv) {
+                            all_cells.push_back(c);
+                            if (emit_bits) { row_cells[(size_t) g].push_back(c); }
+                        }
+                    }
+                }
+            }
+            std::sort(all_cells.begin(), all_cells.end());
+            all_cells.erase(std::unique(all_cells.begin(), all_cells.end()), all_cells.end());
+            const int32_t want_cnt = (int32_t) std::min<size_t>(all_cells.size(), (size_t) n_res);
+            if (out_counts[grp] != want_cnt) {
+                printf("[Q4P_QSATOPK] count mismatch grp=%lld got=%d want=%d ",
+                       (long long) grp, out_counts[grp], want_cnt);
+                return false;
+            }
+            const int32_t * grp_rows = out_rows + grp * n_res;
+            for (int32_t i = 0; i < n_res; ++i) {
+                const int32_t want = i < want_cnt ? all_cells[(size_t) i] : -1;
+                if (grp_rows[i] != want) {
+                    printf("[Q4P_QSATOPK] row mismatch grp=%lld idx=%d got=%d want=%d ",
+                           (long long) grp, i, grp_rows[i], want);
+                    return false;
+                }
+            }
+            if (emit_bits) {
+                for (int32_t g = 0; g < n_group; ++g) {
+                    auto & rc = row_cells[(size_t) g];
+                    std::sort(rc.begin(), rc.end());
+                    rc.erase(std::unique(rc.begin(), rc.end()), rc.end());
+                    const uint32_t * grp_bits = out_bits + (grp * n_group + g) * w_row;
+                    for (int64_t w = 0; w < w_row; ++w) {
+                        uint32_t want_w = 0u;
+                        for (int b = 0; b < 32; ++b) {
+                            const int32_t i = (int32_t) (w * 32 + b);
+                            if (i < want_cnt && std::binary_search(rc.begin(), rc.end(), grp_rows[i])) {
+                                want_w |= 1u << b;
+                            }
+                        }
+                        if (grp_bits[w] != want_w) {
+                            printf("[Q4P_QSATOPK] bits mismatch grp=%lld g=%d w=%lld got=0x%08x want=0x%08x ",
+                                   (long long) grp, g, (long long) w, grp_bits[w], want_w);
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        return true;
+    }
+};
+
+// [Q4P_QSATOPK] End-to-end pooled radix top-k -> packed rows/bits/counts -> direct Split-K pool-indexed attention
+// (F16 KV and SJ-KVaRN 4/4, D=256, H_kv=2, GQA=8, T=1..8, partial query/KV tiles, dynamic counts across 4 replays).
+struct test_q4p_qsatopk_attn : public test_case {
+    const int64_t   n_kv;
+    const int64_t   kpool;
+    const int64_t   K;
+    const int64_t   n_q;
+    const int32_t   n_group;
+    const bool      sj_kvarn;
+    const ggml_type type_kv;
+    const bool      fused_rot;
+    const bool      perm_q;
+    const bool      has_sinks;
+    const int       partial_mode; // 0=normal+partial KV tiles, 1=one all-masked query row, 2=tiny cnt (empty Split-K blocks)
+    int             replay_idx = 0;
+
+    static constexpr int64_t hs  = 256;
+    static constexpr int64_t nh  = 2;
+    static constexpr int64_t gqa = 8;
+    static constexpr int64_t sj_S   = 128;
+    static constexpr int64_t sj_G   = 128;
+    static constexpr int64_t sj_cap = 512;
+
+    ggml_tensor * t_score  = nullptr;
+    ggml_tensor * t_blocks = nullptr;
+    ggml_tensor * t_extra  = nullptr;
+    ggml_tensor * t_out    = nullptr;
+
+    std::string op_desc(ggml_tensor *) override { return "Q4P_QSATOPK"; }
+
+    std::string vars() override {
+        return "kind=attn," + VARS_TO_STR11(n_kv, kpool, K, n_q, n_group, sj_kvarn, type_kv, fused_rot, perm_q, has_sinks, partial_mode);
+    }
+
+    bool run_whole_graph() override { return true; }
+    int  graph_replays() override { return 4; }
+
+    double max_nmse_err() override {
+        return (sj_kvarn || type_kv != GGML_TYPE_F16) ? 1e-3 : 5e-4;
+    }
+
+    test_q4p_qsatopk_attn(int64_t n_kv, int64_t kpool, int64_t K, int64_t n_q, int32_t n_group,
+                          bool sj_kvarn, ggml_type type_kv = GGML_TYPE_F16, bool fused_rot = false,
+                          bool perm_q = true, bool has_sinks = false, int partial_mode = 0)
+        : n_kv(n_kv), kpool(kpool), K(K), n_q(n_q), n_group(n_group), sj_kvarn(sj_kvarn),
+          type_kv(type_kv), fused_rot(fused_rot), perm_q(perm_q), has_sinks(has_sinks), partial_mode(partial_mode) {}
+
+    int64_t sj_ng() const {
+        return std::max<int64_t>(4, (n_kv - sj_S - 256) / sj_G);
+    }
+    int64_t sj_B() const { return sj_S + sj_ng() * sj_G; }
+    int64_t sj_N() const { return sj_B() + 256; }
+    int64_t eff_n_kv() const { return sj_kvarn ? sj_N() : n_kv; }
+    int64_t n_pick() const { return std::max<int64_t>(K, (eff_n_kv() - 3) / kpool); }
+    int64_t n_extra() const { return 3; }
+    int64_t calc_n_res() const {
+        const int64_t cap = std::min<int64_t>(eff_n_kv(), (int64_t) n_group * (K * kpool + n_extra()));
+        return GGML_PAD(std::max<int64_t>(128, cap), 128);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        replay_idx = 0;
+        const int64_t n_slices = n_q / n_group;
+        const int64_t np       = n_pick();
+        const int64_t n_res    = calc_n_res();
+        const bool    eb       = n_group > 1;
+
+        t_score = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, np, n_q, 1, 1);
+        ggml_set_name(t_score, "score");
+        ggml_tensor * top_k = ggml_top_k(ctx, t_score, (int32_t) K);
+        ggml_set_name(top_k, "top_k");
+
+        t_blocks = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kpool, np);
+        ggml_set_name(t_blocks, "blocks");
+        t_extra  = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, n_extra(), n_q, 1, 1);
+        ggml_set_name(t_extra, "extra");
+
+        ggml_tensor * packed = ggml_top_k_rows_packed(ctx, top_k, t_score, t_blocks, t_extra, eff_n_kv(), n_res, n_group, eb);
+        ggml_set_name(packed, "packed");
+
+        ggml_tensor * kv_rows = ggml_top_k_rows_packed_rows(ctx, packed);
+        ggml_tensor * counts  = ggml_top_k_rows_packed_counts(ctx, packed);
+        ggml_tensor * mask    = nullptr;
+        if (eb) {
+            ggml_tensor * bits = ggml_top_k_rows_packed_bits(ctx, packed);
+            mask = ggml_reshape_4d(ctx, bits, bits->ne[0], n_group, 1, n_slices);
+        }
+
+        ggml_tensor * q = nullptr;
+        if (perm_q) {
+            ggml_tensor * q0 = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hs, nh * gqa, n_group, n_slices);
+            ggml_set_name(q0, "q0");
+            q = ggml_permute(ctx, q0, 0, 2, 1, 3);
+        } else {
+            q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hs, n_group, nh * gqa, n_slices);
+            ggml_set_name(q, "q");
+        }
+
+        ggml_tensor * k = nullptr;
+        ggml_tensor * v = nullptr;
+        ggml_tensor * body = nullptr;
+        ggml_tensor * desc = nullptr;
+        if (sj_kvarn) {
+            k = ggml_new_tensor_4d(ctx, type_kv, hs, sj_S + sj_cap, nh, 1);
+            v = ggml_new_tensor_4d(ctx, type_kv, hs, sj_S + sj_cap, nh, 1);
+            ggml_set_name(k, "k");
+            ggml_set_name(v, "v");
+            const int64_t rec_b = (int64_t) ggml_sj_kvarn_rec_bytes(hs, sj_G, 4, 4);
+            body = ggml_new_tensor_1d(ctx, GGML_TYPE_I8, rec_b * nh * sj_ng());
+            body->op_params[7] = GGML_TYPE_F32;
+            ggml_set_name(body, "body");
+            desc = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, GGML_SJKVARN_DESC_N_ENTRIES);
+            ggml_set_name(desc, "desc");
+        } else {
+            ggml_tensor * k0 = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, hs, nh, eff_n_kv());
+            ggml_tensor * v0 = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, hs, nh, eff_n_kv());
+            ggml_set_name(k0, "k0");
+            ggml_set_name(v0, "v0");
+            k = ggml_permute(ctx, k0, 0, 2, 1, 3);
+            v = ggml_permute(ctx, v0, 0, 2, 1, 3);
+        }
+
+        t_out = ggml_flash_attn_ext_rows(ctx, q, k, v, mask, kv_rows, 1.0f / sqrtf((float) hs), 0.0f, 0.0f);
+        if (sj_kvarn) {
+            ggml_flash_attn_ext_set_sj_kvarn(t_out, body, desc, 4, 4, (int32_t) ((sj_N() + 255) / 256) * 256);
+            if (fused_rot) {
+                ggml_flash_attn_ext_set_sj_kvarn_rot(t_out, 256);
+            }
+        }
+        if (has_sinks) {
+            ggml_tensor * sinks = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, nh * gqa);
+            ggml_set_name(sinks, "sinks");
+            ggml_flash_attn_ext_set_sinks(t_out, sinks);
+        }
+        ggml_flash_attn_ext_set_kv_rows_counts(t_out, counts);
+        ggml_prec_set_acc(t_out, GGML_PREC_F32);
+        ggml_set_name(t_out, "out");
+        ggml_set_output(t_out);
+        return t_out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        const int rep = replay_idx++;
+        const int64_t np  = n_pick();
+        const int64_t nkv = eff_n_kv();
+        std::mt19937 gen(0x4A91u + (uint32_t) rep * 997u + (uint32_t) n_q * 31u + (sj_kvarn ? 17u : 0u));
+        auto uni = [&](float lo, float hi) { return lo + (hi - lo) * (float) (gen() / 4294967296.0); };
+
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE) {
+                continue;
+            }
+            if (t == t_score) {
+                // Strictly distinct finite scores so CPU and CUDA pick the exact same pools and rows.
+                std::vector<float> s((size_t) (np * n_q), -INFINITY);
+                int64_t step = 53 + 2 * rep;
+                while (std::gcd(step, np) != 1) {
+                    ++step;
+                }
+                for (int64_t r = 0; r < n_q; ++r) {
+                    if (partial_mode == 1 && (r % n_group) == 0 && n_group > 1) {
+                        continue; // leave query 0 of each group completely masked (-INFINITY)
+                    }
+                    int64_t n_vis = np;
+                    if (partial_mode == 2) {
+                        // Tiny live count (4..9 pools -> 19..39 cells) so most Split-K blocks take empty fast exit
+                        n_vis = std::min<int64_t>(np, 4 + ((rep * 3 + r) % 6));
+                    } else {
+                        // Vary live pool count across replays so runtime cnt grows & shrinks across CUDA graph replays
+                        const int64_t drop = (rep % 2 == 0) ? (r * 3) : (np / 3 + r * 5);
+                        n_vis = std::max<int64_t>(8, np - std::min<int64_t>(np - 8, drop));
+                    }
+                    for (int64_t c = 0; c < n_vis; ++c) {
+                        s[(size_t) (r * np + c)] = (float) ((c * step + r * 17 + rep * 29) % np) * 0.01f - 10.0f;
+                    }
+                }
+                ggml_backend_tensor_set(t, s.data(), 0, s.size() * sizeof(float));
+            } else if (t == t_blocks) {
+                std::vector<int32_t> blks((size_t) (kpool * np), -1);
+                for (int64_t b = 0; b < np; ++b) {
+                    for (int64_t m = 0; m < kpool; ++m) {
+                        const int64_t c = b * kpool + m;
+                        blks[(size_t) (b * kpool + m)] = c < nkv ? (int32_t) c : -1;
+                    }
+                }
+                ggml_backend_tensor_set(t, blks.data(), 0, blks.size() * sizeof(int32_t));
+            } else if (t == t_extra) {
+                std::vector<int32_t> ex((size_t) (n_extra() * n_q), -1);
+                const int64_t base_tail = np * kpool;
+                for (int64_t r = 0; r < n_q; ++r) {
+                    if (partial_mode == 1 && (r % n_group) == 0 && n_group > 1) {
+                        continue; // keep query 0 completely empty
+                    }
+                    for (int64_t e = 0; e < n_extra(); ++e) {
+                        const int64_t c = base_tail + e;
+                        ex[(size_t) (r * n_extra() + e)] = c < nkv ? (int32_t) c : -1;
+                    }
+                }
+                ggml_backend_tensor_set(t, ex.data(), 0, ex.size() * sizeof(int32_t));
+            } else if (strcmp(t->name, "desc") == 0) {
+                std::vector<int32_t> dd((size_t) GGML_SJKVARN_DESC_N_ENTRIES, 0);
+                dd[GGML_SJKVARN_DESC_S]         = (int32_t) sj_S;
+                dd[GGML_SJKVARN_DESC_CAP]       = (int32_t) sj_cap;
+                dd[GGML_SJKVARN_DESC_B]         = (int32_t) sj_B();
+                dd[GGML_SJKVARN_DESC_N]         = (int32_t) sj_N();
+                dd[GGML_SJKVARN_DESC_QPOS0]     = (int32_t) (sj_N() - n_group);
+                dd[GGML_SJKVARN_DESC_G]         = (int32_t) sj_G;
+                dd[GGML_SJKVARN_DESC_D]         = (int32_t) hs;
+                dd[GGML_SJKVARN_DESC_RECBYTES]  = (int32_t) ggml_sj_kvarn_rec_bytes(hs, sj_G, 4, 4);
+                dd[GGML_SJKVARN_DESC_HKV]       = (int32_t) nh;
+                dd[GGML_SJKVARN_DESC_BODY_TYPE] = GGML_TYPE_F32;
+                dd[GGML_SJKVARN_DESC_TYPE_K]    = type_kv;
+                dd[GGML_SJKVARN_DESC_TYPE_V]    = type_kv;
+                dd[GGML_SJKVARN_DESC_SINK_TYPE] = 0;
+                ggml_backend_tensor_set(t, dd.data(), 0, dd.size() * sizeof(int32_t));
+            } else if (strcmp(t->name, "body") == 0) {
+                const size_t k_row = (size_t) hs / 2, v_row = (size_t) hs / 2;
+                const size_t v_payload = k_row * sj_G;
+                const size_t k_scale = v_payload + v_row * sj_G;
+                const size_t k_zero  = k_scale + 2 * (size_t) hs;
+                const size_t k_tok   = k_zero  + 2 * (size_t) hs;
+                const size_t v_ch    = k_tok   + 2 * (size_t) sj_G;
+                const size_t v_scale = v_ch    + 2 * (size_t) hs;
+                const size_t v_zero  = v_scale + 2 * (size_t) sj_G;
+                const int64_t rec_b  = (int64_t) (v_zero + 2 * (size_t) sj_G);
+                GGML_ASSERT(rec_b == (int64_t) ggml_sj_kvarn_rec_bytes(hs, sj_G, 4, 4));
+                std::vector<uint8_t> buf((size_t) rec_b * nh * sj_ng());
+                auto put = [&](uint8_t * rec, size_t off, float x) {
+                    const ggml_fp16_t h = ggml_fp32_to_fp16(x);
+                    memcpy(rec + off, &h, 2);
+                };
+                for (int64_t rec_i = 0; rec_i < nh * sj_ng(); ++rec_i) {
+                    uint8_t * rec = buf.data() + (size_t) rec_i * (size_t) rec_b;
+                    for (size_t i = 0; i < k_scale; ++i) {
+                        rec[i] = (uint8_t) (gen() & 0xFFu);
+                    }
+                    for (int64_t d = 0; d < hs; ++d) {
+                        put(rec, k_scale + 2 * (size_t) d, uni(0.02f, 0.08f));
+                        put(rec, k_zero  + 2 * (size_t) d, uni(-0.6f, -0.2f));
+                        put(rec, v_ch    + 2 * (size_t) d, uni(0.5f, 1.5f));
+                    }
+                    for (int64_t t2 = 0; t2 < sj_G; ++t2) {
+                        put(rec, k_tok   + 2 * (size_t) t2, uni(0.5f, 1.5f));
+                        put(rec, v_scale + 2 * (size_t) t2, uni(0.02f, 0.08f));
+                        put(rec, v_zero  + 2 * (size_t) t2, uni(-0.6f, -0.2f));
+                    }
+                }
+                ggml_backend_tensor_set(t, buf.data(), 0, buf.size());
+            } else {
+                init_tensor_uniform(t, -0.5f, 0.5f);
+            }
+        }
+    }
+
+    bool verify_backend_result(ggml_backend_t backend) override {
+        GGML_UNUSED(backend);
+        if (partial_mode != 1 || n_group <= 1 || has_sinks) {
+            return true;
+        }
+        // Verify all-masked query 0 of each slice produced finite exact 0.0f (no NaN).
+        const std::vector<float> out = tensor_to_float(t_out);
+        const int64_t n_slices = n_q / n_group;
+        const int64_t n_head   = nh * gqa;
+        for (int64_t s = 0; s < n_slices; ++s) {
+            for (int64_t h = 0; h < n_head; ++h) {
+                const size_t base = (size_t) (((s * n_group + 0) * n_head + h) * hs);
+                for (int64_t d = 0; d < hs; ++d) {
+                    if (!std::isfinite(out[base + (size_t) d]) || out[base + (size_t) d] != 0.0f) {
+                        printf("[Q4P_QSATOPK] all-masked query non-zero/non-finite at s=%lld h=%lld d=%lld val=%f ",
+                               (long long) s, (long long) h, (long long) d, out[base + (size_t) d]);
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
     }
 };
 
@@ -35123,6 +35766,67 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_q4p_side(2, nt, 1, GGML_TYPE_Q5_K, false));
     }
     test_cases.emplace_back(new test_q4p_side(2, 4, 2, GGML_TYPE_Q5_K, false));
+
+    // [Q4P_QSATOPK] Block-level radix top-k over pooled scores + pool-level union + direct Split-K pool-indexed attention
+    // (GGML_CUDA_Q4P_QSATOPK=1): exactness incl. ties, T=1..8, n_kv 3K..160K pooled, partial tiles, F16 KV & SJ-KVaRN 4/4.
+    // 1) Top-k + pool-level union exactness: T=1..8 at 100K pooled (n_pick=25000, kpool=4, K=2048)
+    for (int64_t nt : { 1, 2, 3, 4, 5, 6, 7, 8 }) {
+        test_cases.emplace_back(new test_q4p_qsatopk_select(100000, 25000, 4, 2048, 3, nt, (int32_t) nt, nt > 1, 0));
+    }
+    // n_kv pooled sweep: 3K, 8K, 16K, 32K, 64K, 128K (max register path), 160K (L2-streaming path)
+    test_cases.emplace_back(new test_q4p_qsatopk_select(  3072,   768, 4,  768, 3, 1, 1, false, 0));
+    test_cases.emplace_back(new test_q4p_qsatopk_select(  3072,   768, 4,  512, 3, 4, 4, true,  0));
+    test_cases.emplace_back(new test_q4p_qsatopk_select(  8192,  2048, 4, 1024, 3, 4, 4, true,  0));
+    test_cases.emplace_back(new test_q4p_qsatopk_select( 16384,  4096, 4, 2048, 3, 5, 5, true,  0));
+    test_cases.emplace_back(new test_q4p_qsatopk_select( 32768,  8192, 4, 2048, 3, 3, 3, true,  0));
+    test_cases.emplace_back(new test_q4p_qsatopk_select( 65536, 16384, 4, 2048, 3, 2, 2, true,  0));
+    test_cases.emplace_back(new test_q4p_qsatopk_select(131072, 32768, 4, 2048, 3, 1, 1, false, 0));
+    test_cases.emplace_back(new test_q4p_qsatopk_select(131072, 32768, 4, 2048, 3, 8, 8, true,  0));
+    test_cases.emplace_back(new test_q4p_qsatopk_select(163840, 40960, 4, 2048, 3, 1, 1, false, 0));
+    test_cases.emplace_back(new test_q4p_qsatopk_select(163840, 40960, 4, 2048, 3, 4, 4, true,  0));
+    // Multi-slice groups (n_group < n_q)
+    test_cases.emplace_back(new test_q4p_qsatopk_select( 32768,  8192, 4, 1024, 3, 4, 1, false, 0));
+    test_cases.emplace_back(new test_q4p_qsatopk_select( 32768,  8192, 4, 1024, 3, 8, 4, true,  0));
+    // Tie-breaking, -0.0f/+0.0f, tail-vs-pool overlap (pattern=1), heavy ties >3072 + NaN/-Inf (pattern=2),
+    // zero-radix fast exits + BINS==256 -FLT_MAX (pattern=3), non-monotonic blocks + dedup (pattern=4)
+    for (int64_t nt : { 1, 4, 8 }) {
+        test_cases.emplace_back(new test_q4p_qsatopk_select(100000, 25000, 4, 2048, 3, nt, (int32_t) nt, nt > 1, 1));
+    }
+    test_cases.emplace_back(new test_q4p_qsatopk_select(  3072,   768, 4,  256, 3, 4, 4, true,  1));
+    test_cases.emplace_back(new test_q4p_qsatopk_select(100000, 25000, 4, 2048, 3, 1, 1, false, 2));
+    test_cases.emplace_back(new test_q4p_qsatopk_select(100000, 25000, 4, 2048, 3, 4, 4, true,  2));
+    test_cases.emplace_back(new test_q4p_qsatopk_select(163840, 40960, 4, 2048, 3, 2, 2, true,  2));
+    test_cases.emplace_back(new test_q4p_qsatopk_select(  3072,   768, 4,  256, 3, 4, 4, true,  3));
+    test_cases.emplace_back(new test_q4p_qsatopk_select( 12288,  3072, 4, 2048, 3, 4, 4, true,  3));
+    test_cases.emplace_back(new test_q4p_qsatopk_select(100000, 25000, 4, 2048, 3, 4, 4, true,  3));
+    test_cases.emplace_back(new test_q4p_qsatopk_select(  4096,   512, 4,  256, 4, 1, 1, true,  4));
+    test_cases.emplace_back(new test_q4p_qsatopk_select(  4096,   512, 4,  256, 4, 4, 4, true,  4));
+
+    // 2) End-to-end pooled top-k -> packed rows -> direct Split-K attention: F16 KV across T=1..8 & 3K..128K pooled
+    for (int64_t nt : { 1, 2, 3, 4, 5, 6, 7, 8 }) {
+        test_cases.emplace_back(new test_q4p_qsatopk_attn(  3072, 4, 256, nt, (int32_t) nt, false, GGML_TYPE_F16, false, (nt & 1) != 0, false, 0));
+    }
+    test_cases.emplace_back(new test_q4p_qsatopk_attn( 16384, 4, 512, 1, 1, false, GGML_TYPE_F16, false, true,  false, 0));
+    test_cases.emplace_back(new test_q4p_qsatopk_attn( 16384, 4, 512, 5, 5, false, GGML_TYPE_F16, false, true,  false, 0));
+    test_cases.emplace_back(new test_q4p_qsatopk_attn(100000, 4, 512, 1, 1, false, GGML_TYPE_F16, false, true,  false, 0));
+    test_cases.emplace_back(new test_q4p_qsatopk_attn(100000, 4, 512, 4, 4, false, GGML_TYPE_F16, false, true,  false, 0));
+    test_cases.emplace_back(new test_q4p_qsatopk_attn(131072, 4, 128, 1, 1, false, GGML_TYPE_F16, false, true,  false, 0));
+    test_cases.emplace_back(new test_q4p_qsatopk_attn(131072, 4, 128, 8, 8, false, GGML_TYPE_F16, false, true,  false, 0));
+    // Multi-slice, all-masked query (no NaN), sinks, and tiny cnt (empty Split-K blocks)
+    test_cases.emplace_back(new test_q4p_qsatopk_attn(  8192, 4, 256, 4, 1, false, GGML_TYPE_F16, false, true,  false, 0));
+    test_cases.emplace_back(new test_q4p_qsatopk_attn(  8192, 4, 256, 6, 3, false, GGML_TYPE_F16, false, false, false, 0));
+    test_cases.emplace_back(new test_q4p_qsatopk_attn(  8192, 4, 256, 4, 4, false, GGML_TYPE_F16, false, true,  false, 1));
+    test_cases.emplace_back(new test_q4p_qsatopk_attn(  8192, 4, 256, 4, 4, false, GGML_TYPE_F16, false, true,  true,  0));
+    test_cases.emplace_back(new test_q4p_qsatopk_attn(  8192, 4, 256, 3, 3, false, GGML_TYPE_F16, false, true,  false, 2));
+
+    // 3) End-to-end SJ-KVaRN 4/4 (F16 ring + TQ6_0 ring, with & without fused 256-pt Hadamard rotation, T=1..8)
+    for (int64_t nt : { 1, 2, 3, 5, 8 }) {
+        test_cases.emplace_back(new test_q4p_qsatopk_attn(  3072, 4, 256, nt, (int32_t) nt, true, GGML_TYPE_F16,   false, true, false, 0));
+        test_cases.emplace_back(new test_q4p_qsatopk_attn(  3072, 4, 256, nt, (int32_t) nt, true, GGML_TYPE_TQ6_0, true,  true, false, 0));
+    }
+    test_cases.emplace_back(new test_q4p_qsatopk_attn(  8192, 4, 512, 4, 4, true, GGML_TYPE_TQ6_0, true,  true, false, 0));
+    test_cases.emplace_back(new test_q4p_qsatopk_attn(  8192, 4, 256, 4, 4, true, GGML_TYPE_F16,   false, true, false, 1));
+    test_cases.emplace_back(new test_q4p_qsatopk_attn(  8192, 4, 256, 2, 2, true, GGML_TYPE_TQ6_0, true,  true, false, 2));
 
     return test_cases;
 }
