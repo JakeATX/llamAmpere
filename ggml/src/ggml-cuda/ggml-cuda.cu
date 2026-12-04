@@ -23,6 +23,7 @@ static void ggml_cuda_q8p_to_blocks(const ggml_tensor * t) {
 #include "ggml-cuda/allreduce.cuh"
 #include "ggml-cuda/common.cuh"
 #include "ggml-cuda/q4p-mu.cuh"
+#include "ggml-cuda/q4p-round.cuh"
 #include "ggml-cuda/graph-share.h"
 #include "ggml-cuda/moe-cache.cuh"
 #include "ggml-cuda/mu-groups.cuh"
@@ -18331,6 +18332,11 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
     // [INKPREFILL] Inkling rel-bias mask chain (GET_ROWS .. CPY F16) as one kernel (inkmask.cu, GGML_CUDA_INK_MASK=0 off)
     if (node->op == GGML_OP_GET_ROWS && cuda_ctx->stream_context().concurrent_events.empty()) {
+        // [Q4P_ROUND] fused single-warp MTP chain sampler (lk_0 .. id [.. row])
+        const int n_cs = ggml_cuda_try_fuse_q4p_round_chain_sample(*cuda_ctx, cgraph, i);
+        if (n_cs > 0) {
+            return n_cs;
+        }
         // the match checks the output against every tensor the kernel reads and stages it when they alias
         const int n_rm = ggml_cuda_ink_relmask_match(cgraph, i);
         if (n_rm > 0) {
@@ -19628,11 +19634,6 @@ static bool ggml_cuda_q4p_side_enabled() {
 // Admits small (<= 16 rows) GGML_OP_GET_ROWS directly on CUDA when src[0] is a plain host
 // weight already page-locked and GPU-mapped via ggml_cuda_host_pin (e.g. token_embd.weight),
 // avoiding CPU splits inside the chained MTP draft graph with zero extra VRAM.
-static bool ggml_cuda_q4p_round_enabled() {
-    const char * e = getenv("GGML_CUDA_Q4P_ROUND");
-    return e != nullptr && atoi(e) != 0;
-}
-
 static bool ggml_cuda_pinned_host_get_rows_ok(ggml_backend_t backend, const ggml_tensor * op) {
     if (!ggml_cuda_q4p_round_enabled() || !op || op->op != GGML_OP_GET_ROWS) {
         return false;
@@ -19969,9 +19970,9 @@ static void ggml_cuda_qkv_side_groups(const ggml_cgraph * g, const std::unordere
     }
     static const char * const want[3]  = { "Qcur-", "Kcur-", "Vcur-" };
     static const char * const track[6] = { "Qcur-", "Kcur-", "Vcur-", "gate_reshaped-", "Qcur_full-", "attn_gated-" };
-    if (ggml_cuda_q4p_side_enabled()) {
-        // [Q4P_SIDE] match each "indexer_score-<il>" occurrence inside its own [lo, hi) step window so repeated
-        // layer suffixes (e.g. MTP chain n_chain > 1 on layer 40) never alias or duplicate-rotate stale indices
+    if (ggml_cuda_q4p_side_enabled() || ggml_cuda_q4p_round_enabled()) {
+        // [Q4P_SIDE / Q4P_ROUND] match each "indexer_score-<il>" occurrence inside its own [lo, hi) step window so
+        // repeated layer suffixes (e.g. MTP chain n_chain > 1 on layer 40) never alias or duplicate-rotate stale indices
         std::unordered_map<std::string, std::vector<int>> score_pos, out_pos;
         std::vector<std::pair<std::string, size_t>> order;
         for (int i = 0; i < g->n_nodes; ++i) {
@@ -20255,6 +20256,7 @@ static void ggml_cuda_qkv_side_optimize(ggml_cgraph * g, ggml_backend_graph_opti
     std::vector<ggml_cuda_shexp_chain> groups;
     std::vector<ggml_cuda_qkv_side_meta> metas;
     const bool q4p = ggml_cuda_q4p_side_enabled();
+    const bool q4p_win = q4p || ggml_cuda_q4p_round_enabled();
     ggml_cuda_qkv_side_groups(g, idx, n_use, groups, q4p ? &metas : nullptr);
     int n_hoist_layers = 0;
     for (size_t gi = 0; gi < groups.size(); ++gi) {
@@ -20266,7 +20268,7 @@ static void ggml_cuda_qkv_side_optimize(ggml_cgraph * g, ggml_backend_graph_opti
             members.push_back(g->nodes[j]);
         }
         const int last = c.nodes.back();
-        if (c.insert_at < c.nodes.front() || (q4p && last - c.nodes.front() + 1 != (int) c.nodes.size())) {
+        if (c.insert_at < c.nodes.front() || (q4p_win && last - c.nodes.front() + 1 != (int) c.nodes.size())) {
             std::vector<ggml_tensor *> chain, rest;
             size_t ci = 0;
             for (int k = c.insert_at; k <= last; ++k) {
@@ -20280,7 +20282,7 @@ static void ggml_cuda_qkv_side_optimize(ggml_cgraph * g, ggml_backend_graph_opti
             int k = c.insert_at;
             for (ggml_tensor * t : chain) { g->nodes[k++] = t; }
             for (ggml_tensor * t : rest)  { g->nodes[k++] = t; }
-            if (q4p) {
+            if (q4p_win) {
                 for (int j = c.insert_at; j <= last; ++j) {
                     idx[g->nodes[j]] = j;
                 }
@@ -22287,6 +22289,10 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                 i += n;
             }
         }
+    }
+
+    if (!disable_fusion && ggml_cuda_q4p_round_enabled()) {
+        ggml_cuda_q4p_round_chain_sample_optimize(cgraph, params);
     }
 
     if (!disable_fusion) {

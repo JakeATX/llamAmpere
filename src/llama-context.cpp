@@ -4413,8 +4413,9 @@ void llama_context::synchronize_impl(bool drain_d1) {
         if (mtp_pipe.seq > 1) {
             ggml_backend_event_synchronize(mtp_pipe.ev[(mtp_pipe.seq - 1) & 1].get());
         }
-    } else if (!((llama_q4p_round_enabled() || llama_q4p_mu_enabled()) && !sched_sync_pending && !pipe_inject_pending &&
-            !split_ovl.win_pending && n_queued_tokens == 0)) {
+    } else if (!((llama_q4p_round_enabled() || llama_q4p_mu_enabled()) && !pipe_inject_pending &&
+            !split_ovl.win_pending && n_queued_tokens == 0 &&
+            (!sched_sync_pending || (!drain_d1 && llama_q4p_round_enabled() && ev_peer_h_nextn_only)))) {
         ggml_backend_sched_synchronize(sched.get());
         sched_sync_pending = false;
         ev_peer_compute_recorded = false;
