@@ -1,4 +1,5 @@
 #include "gated_delta_net.cuh"
+#include "gdn-q4p.cuh"
 #include "gated-delta-net-tree.cuh"
 #include "gated_delta_net_v16.cuh"
 #include "gated-delta-net-mma.cuh"
@@ -2075,9 +2076,10 @@ static ggml_cuda_gdn_mma_args ggml_cuda_gdn_mma_args_from_tensor(const ggml_tens
 }
 
 static bool ggml_cuda_op_gated_delta_net_impl(
-        ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_gated_delta_net_fused_cache * cache) {
+        ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_gated_delta_net_fused_cache * cache,
+        const ggml_cuda_q4p_gdn_norm_epilogue * norm_epi = nullptr) {
     if (ggml_gated_delta_net_get_tree_parent(dst) != nullptr) {
-        GGML_ASSERT(cache == nullptr);
+        GGML_ASSERT(cache == nullptr && norm_epi == nullptr);
         return ggml_cuda_op_gated_delta_net_tree(ctx, dst);
     }
 
@@ -2215,6 +2217,7 @@ static bool ggml_cuda_op_gated_delta_net_impl(
         state_src.guard_in_place = n_seqs > 1 && state_src.rows != nullptr && (state_src.final_dst || state_src.ckpt_dst)
             ? (force_fallback ? 2 : 1) : 0;
         if (kda) {
+            GGML_ASSERT(norm_epi == nullptr);
             if (record_ingr) {
                 launch_gated_delta_net<true, true, true, float, true>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
                     S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1, rq3, scale,
@@ -2224,9 +2227,14 @@ static bool ggml_cuda_op_gated_delta_net_impl(
                     S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1, rq3, scale,
                     state_slot_stride, K, slot_rows, ingr_w, ingr_region, state_src, stream);
             }
+        } else if (ggml_cuda_q4p_gdnr_try(GGML_TYPE_F32, true, true, record_ingr, q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
+                S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1, rq3, scale,
+                state_slot_stride, K, slot_rows, ingr_w, ingr_region, state_src, norm_epi, &ctx.pool(), stream)) {
+            // launched by Q4P-GDNR
         } else if (!ggml_cuda_gated_delta_net_v16_try(true, true, q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
                 S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1, rq3, scale,
                 state_slot_stride, K, slot_rows, ingr_w, ingr_region, state_src, &ctx.pool(), stream, record_ingr)) {
+            GGML_ASSERT(norm_epi == nullptr);
             if (record_ingr) {
                 launch_gated_delta_net<false, true, true, float, true>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
                     S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1, rq3, scale,
@@ -2236,6 +2244,8 @@ static bool ggml_cuda_op_gated_delta_net_impl(
                     S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1, rq3, scale,
                     state_slot_stride, K, slot_rows, ingr_w, ingr_region, state_src, stream);
             }
+        } else {
+            GGML_ASSERT(norm_epi == nullptr);
         }
         if (state_src.guard_in_place) {
             const int64_t D   = S_v * S_v * H;
@@ -2286,6 +2296,13 @@ static bool ggml_cuda_op_gated_delta_net_impl(
             }
         }
     }
+
+    if (!kda && ggml_cuda_q4p_gdnr_try(state_type, keep_rs, emit_ingr, record_ingr, q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
+            S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1, rq3, scale,
+            state_slot_stride, K, slot_rows, ingr_w, ingr_region, state_src, norm_epi, &ctx.pool(), stream)) {
+        return true;
+    }
+    GGML_ASSERT(norm_epi == nullptr);
 
 #define GDN_DISPATCH(T_) \
     gated_delta_net_dispatch<T_>(kda, keep_rs, emit_ingr, record_ingr, q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, \
@@ -2342,5 +2359,13 @@ bool ggml_cuda_op_gated_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor *
 void ggml_cuda_op_gated_delta_net_fused_cache(
         ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_cuda_gated_delta_net_fused_cache cache) {
     (void) ggml_cuda_op_gated_delta_net_impl(ctx, dst, &cache);
+    ggml_cuda_gdn_state_dst_copy(ctx, dst);
+}
+
+void ggml_cuda_op_gated_delta_net_with_norm(
+        ggml_backend_cuda_context & ctx, ggml_tensor * dst,
+        const ggml_cuda_gated_delta_net_fused_cache * cache,
+        const ggml_cuda_q4p_gdn_norm_epilogue * norm_epi) {
+    (void) ggml_cuda_op_gated_delta_net_impl(ctx, dst, cache, norm_epi);
     ggml_cuda_gdn_state_dst_copy(ctx, dst);
 }
