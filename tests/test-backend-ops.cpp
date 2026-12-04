@@ -18571,6 +18571,479 @@ struct test_selfcommit_upload_offset : public test_case {
     }
 };
 
+// [SMALLGEMV] Constant-trip-count K=2048 small GEMV tests (GGML_CUDA_SMALLGEMV=1).
+// Covers router (2048 -> 256, BF16-exact F32 order), standalone gate row (2048 -> 1, F32),
+// fused shared-expert gate (K = 2048, E = 2048 / 777), T = 1..4 engagement + T = 5..8 fallback,
+// 0-ULP GPU bit-exactness vs the switch-off GPU path, and CUDA graph replay.
+static bool small_gemv_env_on() {
+    const char * e = getenv("GGML_CUDA_SMALLGEMV");
+    return e != nullptr && atoi(e) != 0;
+}
+
+static bool small_gemv_frows_on() {
+    const char * e = getenv("GGML_CUDA_FROWS");
+    return e != nullptr && atoi(e) != 0;
+}
+
+static bool small_gemv_frows_bf16_f32_order_on() {
+    const char * e = getenv("GGML_CUDA_FROWS_BF16_F32_ORDER");
+    return e != nullptr && atoi(e) != 0;
+}
+
+static bool small_gemv_frows_nt256() {
+    const char * e = getenv("GGML_CUDA_FROWS_NT");
+    return e != nullptr && atoi(e) == 256;
+}
+
+static bool small_gemv_shexp_gate_on() {
+    const char * e = getenv("GGML_CUDA_SHEXP_GATE");
+    return e == nullptr || atoi(e) != 0;
+}
+
+static bool small_gemv_is_cuda_backend(ggml_backend_t backend) {
+    auto reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+    return reg != nullptr && ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_fusion_count") != nullptr;
+}
+
+static bool small_gemv_verify_prefix_bit_exact(
+        const char * tag, ggml_tensor * t_fast, ggml_tensor * t_ref, int64_t nrows, int64_t n_tokens) {
+    if (t_fast == nullptr || t_ref == nullptr) {
+        return false;
+    }
+    const int64_t nrows_ref = t_ref->ne[0];
+    std::vector<uint32_t> fa(ggml_nelements(t_fast));
+    std::vector<uint32_t> fr(ggml_nelements(t_ref));
+    ggml_backend_tensor_get(t_fast, fa.data(), 0, fa.size() * sizeof(uint32_t));
+    ggml_backend_tensor_get(t_ref,  fr.data(), 0, fr.size() * sizeof(uint32_t));
+    for (int64_t t = 0; t < n_tokens; ++t) {
+        for (int64_t r = 0; r < nrows; ++r) {
+            const uint32_t a = fa[t * nrows + r];
+            const uint32_t b = fr[t * nrows_ref + r];
+            if (a != b) {
+                float fv_a = 0.0f;
+                float fv_b = 0.0f;
+                memcpy(&fv_a, &a, sizeof(float));
+                memcpy(&fv_b, &b, sizeof(float));
+                printf("[%s] 0-ULP diff at t=%lld r=%lld (fast=%.8g 0x%08x ref=%.8g 0x%08x) ",
+                       tag, (long long) t, (long long) r, fv_a, a, fv_b, b);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static void small_gemv_init_weight_and_ref(
+        ggml_tensor * w, ggml_tensor * w_ref, std::mt19937 & rng, float lo, float hi) {
+    std::uniform_real_distribution<float> dist(lo, hi);
+    const int64_t K     = w->ne[0];
+    const int64_t M     = w->ne[1];
+    const int64_t M_ref = w_ref->ne[1];
+    if (w->type == GGML_TYPE_BF16) {
+        std::vector<ggml_bf16_t> wb(K * M);
+        for (int64_t i = 0; i < K * M; ++i) {
+            wb[i] = ggml_fp32_to_bf16(dist(rng));
+        }
+        std::vector<ggml_bf16_t> wr(K * M_ref, ggml_fp32_to_bf16(0.0f));
+        memcpy(wr.data(), wb.data(), wb.size() * sizeof(ggml_bf16_t));
+        ggml_backend_tensor_set(w,     wb.data(), 0, wb.size() * sizeof(ggml_bf16_t));
+        ggml_backend_tensor_set(w_ref, wr.data(), 0, wr.size() * sizeof(ggml_bf16_t));
+    } else {
+        std::vector<float> wf(K * M);
+        for (int64_t i = 0; i < K * M; ++i) {
+            wf[i] = dist(rng);
+        }
+        std::vector<float> wr(K * M_ref, 0.0f);
+        memcpy(wr.data(), wf.data(), wf.size() * sizeof(float));
+        ggml_backend_tensor_set(w,     wf.data(), 0, wf.size() * sizeof(float));
+        ggml_backend_tensor_set(w_ref, wr.data(), 0, wr.size() * sizeof(float));
+    }
+}
+
+struct test_small_gemv_router : public test_case {
+    static constexpr int64_t K     = 2048;
+    static constexpr int64_t M_REF = 544; // > 512 (bypasses small-gemv), <= 1024 (hits frows), mult of 32 & 4
+
+    const ggml_type w_type;
+    const int64_t   nrows;
+    const int64_t   n_tokens;
+    uint32_t        init_round = 0;
+
+    ggml_tensor * t_out = nullptr;
+    ggml_tensor * t_ref = nullptr;
+
+    test_small_gemv_router(ggml_type w_type, int64_t nrows, int64_t n_tokens)
+        : w_type(w_type), nrows(nrows), n_tokens(n_tokens) {}
+
+    std::string op_desc(ggml_tensor *) override { return "SMALLGEMV_ROUTER"; }
+    std::string vars() override { return VARS_TO_STR3(w_type, nrows, n_tokens); }
+    double max_nmse_err() override { return 5e-4; }
+    bool run_whole_graph() override { return true; }
+    int graph_replays() override { return 2; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return { t_ref, t_out }; }
+
+    bool expect_engage() const {
+        if (!small_gemv_env_on() || n_tokens < 1 || n_tokens > 4) {
+            return false;
+        }
+        if (n_tokens == 1) {
+            return true;
+        }
+        if (w_type == GGML_TYPE_BF16) {
+            return small_gemv_frows_on() && small_gemv_frows_bf16_f32_order_on() && !small_gemv_frows_nt256();
+        }
+        if (small_gemv_frows_on()) {
+            return !small_gemv_frows_nt256();
+        }
+        return n_tokens <= 3;
+    }
+
+    const char * required_fusion() override { return expect_engage() ? "small_gemv_router" : nullptr; }
+    const char * forbidden_fusion() override {
+        return (!small_gemv_env_on() || n_tokens > 4) ? "small_gemv_router" : nullptr;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 rng(0x56A10001u ^ (uint32_t) (nrows * 31 + n_tokens * 7 + init_round++ * 0x9e3779b9u));
+        ggml_tensor * w     = ggml_get_tensor(ctx, "sg_w");
+        ggml_tensor * w_ref = ggml_get_tensor(ctx, "sg_w_ref");
+        ggml_tensor * y     = ggml_get_tensor(ctx, "sg_y");
+        small_gemv_init_weight_and_ref(w, w_ref, rng, -0.5f, 0.5f);
+        std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+        std::vector<float> yv(K * n_tokens);
+        for (int64_t i = 0; i < K * n_tokens; ++i) {
+            yv[i] = dist(rng);
+        }
+        ggml_backend_tensor_set(y, yv.data(), 0, yv.size() * sizeof(float));
+    }
+
+    bool verify_backend_result(ggml_backend_t backend) override {
+        if (!small_gemv_is_cuda_backend(backend)) {
+            return true;
+        }
+        // When FROWS=0 and M is not a multiple of 32, M takes MMVF while M_REF takes MMF.
+        if (w_type == GGML_TYPE_BF16 && n_tokens >= 2 && !small_gemv_frows_on() && (nrows % 32 != 0)) {
+            return true;
+        }
+        return small_gemv_verify_prefix_bit_exact("SMALLGEMV_ROUTER", t_out, t_ref, nrows, n_tokens);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * w     = ggml_new_tensor_2d(ctx, w_type, K, nrows);
+        ggml_tensor * w_ref = ggml_new_tensor_2d(ctx, w_type, K, M_REF);
+        ggml_tensor * y     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, n_tokens);
+        ggml_set_name(w,     "sg_w");
+        ggml_set_name(w_ref, "sg_w_ref");
+        ggml_set_name(y,     "sg_y");
+        t_ref = ggml_mul_mat(ctx, w_ref, y);
+        t_out = ggml_mul_mat(ctx, w,     y);
+        ggml_prec_set_acc(t_ref, GGML_PREC_F32);
+        ggml_prec_set_acc(t_out, GGML_PREC_F32);
+        ggml_set_output(t_ref);
+        ggml_set_output(t_out);
+        ggml_build_forward_expand(gf, t_ref);
+        return t_out;
+    }
+};
+
+struct test_small_gemv_gate_row : public test_case {
+    static constexpr int64_t K     = 2048;
+    static constexpr int64_t M_REF = 520; // > 512, <= 1024, mult of 4, non-mult of 32 (matches M=1 route at every T)
+
+    const int64_t n_tokens;
+    uint32_t      init_round = 0;
+
+    ggml_tensor * t_out = nullptr;
+    ggml_tensor * t_ref = nullptr;
+
+    explicit test_small_gemv_gate_row(int64_t n_tokens) : n_tokens(n_tokens) {}
+
+    std::string op_desc(ggml_tensor *) override { return "SMALLGEMV_GATE_ROW"; }
+    std::string vars() override { return VARS_TO_STR1(n_tokens); }
+    double max_nmse_err() override { return 5e-4; }
+    bool run_whole_graph() override { return true; }
+    int graph_replays() override { return 2; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return { t_ref, t_out }; }
+
+    bool expect_engage() const {
+        if (!small_gemv_env_on() || n_tokens < 1 || n_tokens > 4) {
+            return false;
+        }
+        if (n_tokens == 1) {
+            return true;
+        }
+        if (small_gemv_frows_on()) {
+            return !small_gemv_frows_nt256();
+        }
+        return n_tokens <= 3;
+    }
+
+    const char * required_fusion() override { return expect_engage() ? "small_gemv_router" : nullptr; }
+    const char * forbidden_fusion() override {
+        return (!small_gemv_env_on() || n_tokens > 4) ? "small_gemv_router" : nullptr;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 rng(0x56A20002u ^ (uint32_t) (n_tokens * 19 + init_round++ * 0x9e3779b9u));
+        ggml_tensor * w     = ggml_get_tensor(ctx, "sg_gw");
+        ggml_tensor * w_ref = ggml_get_tensor(ctx, "sg_gw_ref");
+        ggml_tensor * y     = ggml_get_tensor(ctx, "sg_gy");
+        small_gemv_init_weight_and_ref(w, w_ref, rng, -0.1f, 0.1f);
+        std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+        std::vector<float> yv(K * n_tokens);
+        for (int64_t i = 0; i < K * n_tokens; ++i) {
+            yv[i] = dist(rng);
+        }
+        ggml_backend_tensor_set(y, yv.data(), 0, yv.size() * sizeof(float));
+    }
+
+    bool verify_backend_result(ggml_backend_t backend) override {
+        if (!small_gemv_is_cuda_backend(backend)) {
+            return true;
+        }
+        if (!small_gemv_frows_on() && n_tokens >= 4) {
+            return true; // cuBLAS fallback for FROWS=0 T>=4
+        }
+        return small_gemv_verify_prefix_bit_exact("SMALLGEMV_GATE_ROW", t_out, t_ref, 1, n_tokens);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * w     = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, K);
+        ggml_tensor * w_ref = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, M_REF);
+        ggml_tensor * y     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, n_tokens);
+        ggml_set_name(w,     "sg_gw");
+        ggml_set_name(w_ref, "sg_gw_ref");
+        ggml_set_name(y,     "sg_gy");
+        t_ref = ggml_mul_mat(ctx, w_ref, y);
+        t_out = ggml_mul_mat(ctx, w,     y);
+        ggml_set_output(t_ref);
+        ggml_set_output(t_out);
+        ggml_build_forward_expand(gf, t_ref);
+        return t_out;
+    }
+};
+
+struct test_small_gemv_shexp_gate : public test_case {
+    static constexpr int64_t K = 2048;
+
+    const int64_t E;
+    const int64_t n_tokens;
+    const bool    other_first;
+    const bool    inplace;
+    uint32_t      init_round = 0;
+
+    ggml_tensor * t_out = nullptr;
+    ggml_tensor * t_ref = nullptr;
+
+    test_small_gemv_shexp_gate(int64_t E, int64_t n_tokens, bool other_first = true, bool inplace = false)
+        : E(E), n_tokens(n_tokens), other_first(other_first), inplace(inplace) {}
+
+    std::string op_desc(ggml_tensor *) override { return "SMALLGEMV_SHEXP_GATE"; }
+    std::string vars() override { return VARS_TO_STR4(E, n_tokens, other_first, inplace); }
+    double max_nmse_err() override { return 5e-4; }
+    bool run_whole_graph() override { return true; }
+    int graph_replays() override { return 2; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return { t_ref, t_out }; }
+
+    int64_t t_ref_cols() const { return std::max<int64_t>(5, n_tokens); }
+
+    const char * required_fusion() override {
+        return (small_gemv_env_on() && small_gemv_shexp_gate_on() && n_tokens >= 1 && n_tokens <= 4)
+            ? "small_gemv_shexp" : nullptr;
+    }
+    const char * forbidden_fusion() override {
+        return (!small_gemv_env_on() || n_tokens > 4) ? "small_gemv_shexp" : nullptr;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 rng(0x56A30003u ^ (uint32_t) (E * 13 + n_tokens * 29 + (other_first ? 1 : 0) + (inplace ? 2 : 0) + init_round++ * 0x9e3779b9u));
+        std::uniform_real_distribution<float> wdist(-0.05f, 0.05f);
+        std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+        const int64_t T_ref = t_ref_cols();
+
+        auto fill_pair = [&](const char * n_a, const char * n_b, int64_t rows) {
+            std::vector<float> va(rows * n_tokens);
+            for (int64_t i = 0; i < rows * n_tokens; ++i) {
+                va[i] = dist(rng);
+            }
+            std::vector<float> vb(rows * T_ref, 0.0f);
+            memcpy(vb.data(), va.data(), va.size() * sizeof(float));
+            ggml_backend_tensor_set(ggml_get_tensor(ctx, n_a), va.data(), 0, va.size() * sizeof(float));
+            ggml_backend_tensor_set(ggml_get_tensor(ctx, n_b), vb.data(), 0, vb.size() * sizeof(float));
+        };
+
+        std::vector<float> wv(K);
+        for (int64_t i = 0; i < K; ++i) {
+            wv[i] = wdist(rng);
+        }
+        ggml_backend_tensor_set(ggml_get_tensor(ctx, "sg_sw"), wv.data(), 0, wv.size() * sizeof(float));
+        fill_pair("sg_sy",     "sg_sy_ref",     K);
+        fill_pair("sg_sx",     "sg_sx_ref",     E);
+        fill_pair("sg_sother", "sg_sother_ref", E);
+        if (ggml_tensor * tmp = ggml_get_tensor(ctx, "sg_stmp")) {
+            std::vector<float> z(E * n_tokens, 0.0f);
+            ggml_backend_tensor_set(tmp, z.data(), 0, z.size() * sizeof(float));
+        }
+    }
+
+    bool verify_backend_result(ggml_backend_t backend) override {
+        if (!small_gemv_is_cuda_backend(backend)) {
+            return true;
+        }
+        return small_gemv_verify_prefix_bit_exact("SMALLGEMV_SHEXP_GATE", t_out, t_ref, E, n_tokens);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t T_ref = t_ref_cols();
+        ggml_tensor * w         = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, K);
+        ggml_tensor * y         = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, n_tokens);
+        ggml_tensor * x         = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, E, n_tokens);
+        ggml_tensor * other     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, E, n_tokens);
+        ggml_tensor * y_ref     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, T_ref);
+        ggml_tensor * x_ref     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, E, T_ref);
+        ggml_tensor * other_ref = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, E, T_ref);
+        ggml_set_name(w,         "sg_sw");
+        ggml_set_name(y,         "sg_sy");
+        ggml_set_name(x,         "sg_sx");
+        ggml_set_name(other,     "sg_sother");
+        ggml_set_name(y_ref,     "sg_sy_ref");
+        ggml_set_name(x_ref,     "sg_sx_ref");
+        ggml_set_name(other_ref, "sg_sother_ref");
+
+        // Reference at T_ref >= 5 always runs stock shexp_gate_kernel (tokens are independent).
+        ggml_tensor * gated_ref = ggml_mul(ctx, x_ref, ggml_sigmoid(ctx, ggml_mul_mat(ctx, w, y_ref)));
+        t_ref = other_first ? ggml_add(ctx, other_ref, gated_ref) : ggml_add(ctx, gated_ref, other_ref);
+
+        if (inplace) {
+            ggml_tensor * tmp        = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, E, n_tokens);
+            ggml_set_name(tmp, "sg_stmp");
+            ggml_tensor * other_work = ggml_cpy(ctx, other, tmp);
+            ggml_tensor * gated      = ggml_mul(ctx, x, ggml_sigmoid(ctx, ggml_mul_mat(ctx, w, y)));
+            t_out = ggml_add_inplace(ctx, other_work, gated);
+        } else {
+            ggml_tensor * gated = ggml_mul(ctx, x, ggml_sigmoid(ctx, ggml_mul_mat(ctx, w, y)));
+            t_out = other_first ? ggml_add(ctx, other, gated) : ggml_add(ctx, gated, other);
+        }
+
+        ggml_set_output(t_ref);
+        ggml_set_output(t_out);
+        ggml_build_forward_expand(gf, t_ref);
+        return t_out;
+    }
+};
+
+struct test_small_gemv_engage : public test_case {
+    static constexpr int64_t K     = 2048;
+    static constexpr int64_t M     = 256;
+    static constexpr int64_t M_REF = 544;
+    static constexpr int64_t E     = 2048;
+
+    const int64_t n_tokens;
+    uint32_t      init_round = 0;
+
+    ggml_tensor * t_router     = nullptr;
+    ggml_tensor * t_router_ref = nullptr;
+    ggml_tensor * t_shexp      = nullptr;
+    ggml_tensor * t_shexp_ref  = nullptr;
+
+    explicit test_small_gemv_engage(int64_t n_tokens) : n_tokens(n_tokens) {}
+
+    std::string op_desc(ggml_tensor *) override { return "SMALLGEMV_ENGAGE"; }
+    std::string vars() override { return VARS_TO_STR1(n_tokens); }
+    double max_nmse_err() override { return 5e-4; }
+    bool run_whole_graph() override { return true; }
+    int graph_replays() override { return 2; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override {
+        return { t_router_ref, t_router, t_shexp_ref, t_shexp };
+    }
+
+    const char * required_fusion() override {
+        return (small_gemv_env_on() && n_tokens >= 1 && n_tokens <= 4) ? "small_gemv" : nullptr;
+    }
+    const char * forbidden_fusion() override {
+        return (!small_gemv_env_on() || n_tokens > 4) ? "small_gemv" : nullptr;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 rng(0x56A40004u ^ (uint32_t) (n_tokens * 41 + init_round++ * 0x9e3779b9u));
+        std::uniform_real_distribution<float> wdist(-0.05f, 0.05f);
+        std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+
+        small_gemv_init_weight_and_ref(ggml_get_tensor(ctx, "sg_ew"), ggml_get_tensor(ctx, "sg_ew_ref"), rng, -0.5f, 0.5f);
+
+        std::vector<float> sw(K);
+        for (int64_t i = 0; i < K; ++i) {
+            sw[i] = wdist(rng);
+        }
+        ggml_backend_tensor_set(ggml_get_tensor(ctx, "sg_esw"), sw.data(), 0, sw.size() * sizeof(float));
+
+        auto fill_pair = [&](const char * n_a, const char * n_b, int64_t rows) {
+            std::vector<float> va(rows * n_tokens);
+            for (int64_t i = 0; i < rows * n_tokens; ++i) {
+                va[i] = dist(rng);
+            }
+            std::vector<float> vb(rows * 5, 0.0f);
+            memcpy(vb.data(), va.data(), va.size() * sizeof(float));
+            ggml_backend_tensor_set(ggml_get_tensor(ctx, n_a), va.data(), 0, va.size() * sizeof(float));
+            ggml_backend_tensor_set(ggml_get_tensor(ctx, n_b), vb.data(), 0, vb.size() * sizeof(float));
+        };
+        fill_pair("sg_ey",     "sg_ey_ref",     K);
+        fill_pair("sg_ex",     "sg_ex_ref",     E);
+        fill_pair("sg_eother", "sg_eother_ref", E);
+    }
+
+    bool verify_backend_result(ggml_backend_t backend) override {
+        if (!small_gemv_is_cuda_backend(backend)) {
+            return true;
+        }
+        if (!small_gemv_verify_prefix_bit_exact("SMALLGEMV_ENGAGE_ROUTER", t_router, t_router_ref, M, n_tokens)) {
+            return false;
+        }
+        if (!small_gemv_verify_prefix_bit_exact("SMALLGEMV_ENGAGE_SHEXP", t_shexp, t_shexp_ref, E, n_tokens)) {
+            return false;
+        }
+        return true;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * w         = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, K, M);
+        ggml_tensor * w_ref     = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, K, M_REF);
+        ggml_tensor * sw        = ggml_new_tensor_1d(ctx, GGML_TYPE_F32,  K);
+        ggml_tensor * y         = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,  K, n_tokens);
+        ggml_tensor * y_ref     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,  K, 5);
+        ggml_tensor * x         = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,  E, n_tokens);
+        ggml_tensor * x_ref     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,  E, 5);
+        ggml_tensor * other     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,  E, n_tokens);
+        ggml_tensor * other_ref = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,  E, 5);
+        ggml_set_name(w,         "sg_ew");
+        ggml_set_name(w_ref,     "sg_ew_ref");
+        ggml_set_name(sw,        "sg_esw");
+        ggml_set_name(y,         "sg_ey");
+        ggml_set_name(y_ref,     "sg_ey_ref");
+        ggml_set_name(x,         "sg_ex");
+        ggml_set_name(x_ref,     "sg_ex_ref");
+        ggml_set_name(other,     "sg_eother");
+        ggml_set_name(other_ref, "sg_eother_ref");
+
+        t_router_ref = ggml_mul_mat(ctx, w_ref, y);
+        t_router     = ggml_mul_mat(ctx, w,     y);
+        ggml_prec_set_acc(t_router_ref, GGML_PREC_F32);
+        ggml_prec_set_acc(t_router,     GGML_PREC_F32);
+
+        t_shexp_ref = ggml_add(ctx, other_ref, ggml_mul(ctx, x_ref, ggml_sigmoid(ctx, ggml_mul_mat(ctx, sw, y_ref))));
+        t_shexp     = ggml_add(ctx, other,     ggml_mul(ctx, x,     ggml_sigmoid(ctx, ggml_mul_mat(ctx, sw, y))));
+
+        ggml_set_output(t_router_ref);
+        ggml_set_output(t_router);
+        ggml_set_output(t_shexp_ref);
+        ggml_set_output(t_shexp);
+        ggml_build_forward_expand(gf, t_router_ref);
+        ggml_build_forward_expand(gf, t_router);
+        ggml_build_forward_expand(gf, t_shexp_ref);
+        return t_shexp;
+    }
+};
+
 // Prompt preparation reuse. Mode 2 additionally compares each product bit for
 // bit with an independent invocation of the original CUDA MMQ implementation.
 struct test_mmq_pair : public test_case {
@@ -34885,6 +35358,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_selfcommit_upload_offset(2048,   17,       16));
     test_cases.emplace_back(new test_selfcommit_upload_offset(8192,   6249,     1));
     test_cases.emplace_back(new test_selfcommit_upload_offset(131072, 6249 * 16, 16));
+    // [SMALLGEMV] Constant-trip-count K=2048 small GEMVs for router (256 rows) & shared-expert gate (1 row) at T=1..4 (+ T=5..8 fallback)
+    for (int64_t nt = 1; nt <= 8; ++nt) {
+        test_cases.emplace_back(new test_small_gemv_router(GGML_TYPE_BF16, 256, nt));
+        test_cases.emplace_back(new test_small_gemv_gate_row(nt));
+        test_cases.emplace_back(new test_small_gemv_shexp_gate(2048, nt, true,  false));
+        test_cases.emplace_back(new test_small_gemv_shexp_gate(2048, nt, false, false));
+    }
+    for (int64_t nt : { 1, 4 }) {
+        test_cases.emplace_back(new test_small_gemv_router(GGML_TYPE_BF16, 257, nt));
+        test_cases.emplace_back(new test_small_gemv_router(GGML_TYPE_F32,  256, nt));
+        test_cases.emplace_back(new test_small_gemv_shexp_gate(2048, nt, true, true)); // in-place dst == other
+        test_cases.emplace_back(new test_small_gemv_shexp_gate(777,  nt, true, false)); // odd E partial CTA
+        test_cases.emplace_back(new test_small_gemv_engage(nt));
+    }
     // W-FN-3 extra Q8_0 HC cases (512/64 at T 1..8, fold off)
     for (int64_t nt = 1; nt <= 8; ++nt) {
         test_cases.emplace_back(new test_dsv4_hc_fused(512, 64, nt, true,  true, 1, GGML_TYPE_Q8_0));

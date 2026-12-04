@@ -59,6 +59,7 @@
 #include "ggml-cuda/mmvq-kq-tc.cuh"
 #include "ggml-cuda/mmvq-kqrows.cuh"
 #include "ggml-cuda/mmvf-rows.cuh"
+#include "ggml-cuda/small-gemv.cuh"
 #include "ggml-cuda/moe-weighted-reduction.cuh"
 #include "ggml-cuda/nemotron-moe.cuh"
 #include "ggml-cuda/nemotron-ssm.cuh"
@@ -5087,10 +5088,16 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         return;
     }
     if (route == GGML_CUDA_MM_ROUTE_FROWS) {
+        if (ggml_cuda_small_gemv_try_frows(ctx, src0, src1, dst)) {
+            return;
+        }
         ggml_cuda_frows_mul_mat(ctx, src0, src1, dst);
         return;
     }
     if (route == GGML_CUDA_MM_ROUTE_MMVF) {
+        if (ggml_cuda_small_gemv_try_mmvf(ctx, src0, src1, dst)) {
+            return;
+        }
         ggml_cuda_mul_mat_vec_f(ctx, src0, src1, nullptr, dst);
         return;
     }
@@ -12788,7 +12795,9 @@ static int ggml_cuda_try_fuse_shexp_gate(ggml_backend_cuda_context & ctx, ggml_c
             return refuse("output overlaps an input");
         }
     }
-    ggml_cuda_shexp_gate(ctx, mm->src[0], y, x, other, add);
+    if (!ggml_cuda_small_gemv_try_shexp_gate(ctx, mm->src[0], y, x, other, add)) {
+        ggml_cuda_shexp_gate(ctx, mm->src[0], y, x, other, add);
+    }
     return 3;
 }
 
@@ -25082,6 +25091,15 @@ int64_t ggml_backend_cuda_fusion_count(ggml_backend_t backend, const char * name
     }
     if (strcmp(name, "frows_bf16_f32_order") == 0) {
         return ggml_cuda_frows_bf16_f32_order_count;
+    }
+    if (strcmp(name, "small_gemv") == 0) {
+        return ggml_cuda_small_gemv_count();
+    }
+    if (strcmp(name, "small_gemv_router") == 0) {
+        return ggml_cuda_small_gemv_router_count();
+    }
+    if (strcmp(name, "small_gemv_shexp") == 0) {
+        return ggml_cuda_small_gemv_shexp_count();
     }
     if (strcmp(name, "kqrows") == 0) {
         extern int64_t ggml_cuda_kqrows_count; // mmvq-kqrows.cu
