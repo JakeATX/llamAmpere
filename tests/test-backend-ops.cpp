@@ -19044,6 +19044,427 @@ struct test_small_gemv_engage : public test_case {
     }
 };
 
+// [ROUTERGATE] Router GEMV + shared-expert gate row in one launch (GGML_CUDA_ROUTERGATE=1).
+// Covers:
+//   - ROUTERGATE_SHEXP: router + intervening ops + 4-node shexp_gate (MUL_MAT -> SIGMOID -> MUL -> ADD),
+//     both BF16 and F32 routers, T = 1..4 engagement + T = 5..8 fallback, in-place ADD, commuted ADD,
+//     odd router rows / odd E scalar fallback, 0-ULP bit-exact vs switch-off GPU reference, CUDA graph replay.
+//   - ROUTERGATE_STANDALONE: router + standalone F32 gate row (Path 2, skipping gate MUL_MAT), 0-ULP bit-exact.
+//   - ROUTERGATE_ENGAGE: 2-layer stacked router+shexp graph verifying multi-slot persistent scratch + graph replay.
+static bool routergate_env_on() {
+    const char * e = getenv("GGML_CUDA_ROUTERGATE");
+    return e != nullptr && atoi(e) != 0;
+}
+
+static bool routergate_router_supported(ggml_type w_type, int64_t n_tokens) {
+    if (n_tokens < 1 || n_tokens > 4) {
+        return false;
+    }
+    if (n_tokens == 1) {
+        return true;
+    }
+    if (w_type == GGML_TYPE_BF16) {
+        return small_gemv_frows_on() && small_gemv_frows_bf16_f32_order_on() && !small_gemv_frows_nt256();
+    }
+    if (small_gemv_frows_on()) {
+        return !small_gemv_frows_nt256();
+    }
+    return n_tokens <= 3;
+}
+
+struct test_routergate_shexp : public test_case {
+    static constexpr int64_t K     = 2048;
+    static constexpr int64_t M_REF = 544; // > 512 (bypasses small-gemv/routergate), <= 1024 (hits frows), mult of 32 & 4
+
+    const ggml_type w_type;
+    const int64_t   nrows;
+    const int64_t   E;
+    const int64_t   n_tokens;
+    const bool      other_first;
+    const bool      inplace;
+    uint32_t        init_round = 0;
+
+    ggml_tensor * t_router     = nullptr;
+    ggml_tensor * t_router_ref = nullptr;
+    ggml_tensor * t_shexp      = nullptr;
+    ggml_tensor * t_shexp_ref  = nullptr;
+
+    test_routergate_shexp(ggml_type w_type, int64_t nrows, int64_t E, int64_t n_tokens,
+                          bool other_first = true, bool inplace = false)
+        : w_type(w_type), nrows(nrows), E(E), n_tokens(n_tokens),
+          other_first(other_first), inplace(inplace) {}
+
+    std::string op_desc(ggml_tensor *) override { return "ROUTERGATE_SHEXP"; }
+    std::string vars() override { return VARS_TO_STR6(w_type, nrows, E, n_tokens, other_first, inplace); }
+    double max_nmse_err() override { return 5e-4; }
+    bool run_whole_graph() override { return true; }
+    int graph_replays() override { return 2; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override {
+        return { t_router_ref, t_router, t_shexp_ref, t_shexp };
+    }
+
+    int64_t t_ref_cols() const { return std::max<int64_t>(5, n_tokens); }
+
+    bool expect_engage() const {
+        return routergate_env_on() && small_gemv_shexp_gate_on() && routergate_router_supported(w_type, n_tokens);
+    }
+
+    const char * required_fusion() override { return expect_engage() ? "router_gate_shexp" : nullptr; }
+    const char * forbidden_fusion() override {
+        return (!routergate_env_on() || n_tokens > 4) ? "router_gate" : nullptr;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 rng(0x52470001u ^ (uint32_t) (nrows * 37 + E * 11 + n_tokens * 17 +
+                (other_first ? 1 : 0) + (inplace ? 2 : 0) + init_round++ * 0x9e3779b9u));
+        std::uniform_real_distribution<float> wdist(-0.05f, 0.05f);
+        std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+        const int64_t T_ref = t_ref_cols();
+
+        small_gemv_init_weight_and_ref(ggml_get_tensor(ctx, "rg_w"), ggml_get_tensor(ctx, "rg_w_ref"), rng, -0.5f, 0.5f);
+
+        std::vector<float> sw(K);
+        for (int64_t i = 0; i < K; ++i) {
+            sw[i] = wdist(rng);
+        }
+        ggml_backend_tensor_set(ggml_get_tensor(ctx, "rg_sw"), sw.data(), 0, sw.size() * sizeof(float));
+
+        auto fill_pair = [&](const char * n_a, const char * n_b, int64_t rows) {
+            std::vector<float> va(rows * n_tokens);
+            for (int64_t i = 0; i < rows * n_tokens; ++i) {
+                va[i] = dist(rng);
+            }
+            std::vector<float> vb(rows * T_ref, 0.0f);
+            memcpy(vb.data(), va.data(), va.size() * sizeof(float));
+            ggml_backend_tensor_set(ggml_get_tensor(ctx, n_a), va.data(), 0, va.size() * sizeof(float));
+            ggml_backend_tensor_set(ggml_get_tensor(ctx, n_b), vb.data(), 0, vb.size() * sizeof(float));
+        };
+        fill_pair("rg_y",     "rg_y_ref",     K);
+        fill_pair("rg_x",     "rg_x_ref",     E);
+        fill_pair("rg_other", "rg_other_ref", E);
+        if (ggml_tensor * tmp = ggml_get_tensor(ctx, "rg_tmp")) {
+            std::vector<float> z(E * n_tokens, 0.0f);
+            ggml_backend_tensor_set(tmp, z.data(), 0, z.size() * sizeof(float));
+        }
+    }
+
+    bool verify_backend_result(ggml_backend_t backend) override {
+        if (!small_gemv_is_cuda_backend(backend)) {
+            return true;
+        }
+        const bool skip_router_exact =
+                (w_type == GGML_TYPE_BF16 && n_tokens >= 2 && !small_gemv_frows_on() && (nrows % 32 != 0)) ||
+                (w_type == GGML_TYPE_F32 && n_tokens >= 4 && !small_gemv_frows_on());
+        if (!skip_router_exact && !small_gemv_verify_prefix_bit_exact("ROUTERGATE_SHEXP_ROUTER", t_router, t_router_ref, nrows, n_tokens)) {
+            return false;
+        }
+        if (small_gemv_shexp_gate_on() && !small_gemv_verify_prefix_bit_exact("ROUTERGATE_SHEXP_OUT", t_shexp, t_shexp_ref, E, n_tokens)) {
+            return false;
+        }
+        return true;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t T_ref     = t_ref_cols();
+        ggml_tensor * w         = ggml_new_tensor_2d(ctx, w_type, K, nrows);
+        ggml_tensor * w_ref     = ggml_new_tensor_2d(ctx, w_type, K, M_REF);
+        ggml_tensor * sw        = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, K);
+        ggml_tensor * y         = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, n_tokens);
+        ggml_tensor * y_ref     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, T_ref);
+        ggml_tensor * x         = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, E, n_tokens);
+        ggml_tensor * x_ref     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, E, T_ref);
+        ggml_tensor * other     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, E, n_tokens);
+        ggml_tensor * other_ref = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, E, T_ref);
+        ggml_set_name(w,         "rg_w");
+        ggml_set_name(w_ref,     "rg_w_ref");
+        ggml_set_name(sw,        "rg_sw");
+        ggml_set_name(y,         "rg_y");
+        ggml_set_name(y_ref,     "rg_y_ref");
+        ggml_set_name(x,         "rg_x");
+        ggml_set_name(x_ref,     "rg_x_ref");
+        ggml_set_name(other,     "rg_other");
+        ggml_set_name(other_ref, "rg_other_ref");
+
+        t_router_ref = ggml_mul_mat(ctx, w_ref, y);
+        ggml_prec_set_acc(t_router_ref, GGML_PREC_F32);
+
+        // Reference shexp_gate at T_ref >= 5 runs stock shexp_gate_kernel (tokens independent).
+        ggml_tensor * x_ref_mid     = ggml_silu(ctx, x_ref);
+        ggml_tensor * gated_ref     = ggml_mul(ctx, x_ref_mid, ggml_sigmoid(ctx, ggml_mul_mat(ctx, sw, y_ref)));
+        t_shexp_ref = other_first ? ggml_add(ctx, other_ref, gated_ref) : ggml_add(ctx, gated_ref, other_ref);
+
+        // Candidate pair: router first, then intervening ops simulating routed/shared experts, then 4-node shexp_gate.
+        t_router = ggml_mul_mat(ctx, w, y);
+        ggml_prec_set_acc(t_router, GGML_PREC_F32);
+
+        ggml_tensor * x_mid = ggml_silu(ctx, x);
+        if (inplace) {
+            ggml_tensor * tmp        = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, E, n_tokens);
+            ggml_set_name(tmp, "rg_tmp");
+            ggml_tensor * other_work = ggml_cpy(ctx, other, tmp);
+            ggml_tensor * gated      = ggml_mul(ctx, x_mid, ggml_sigmoid(ctx, ggml_mul_mat(ctx, sw, y)));
+            t_shexp = ggml_add_inplace(ctx, other_work, gated);
+        } else {
+            ggml_tensor * gated = ggml_mul(ctx, x_mid, ggml_sigmoid(ctx, ggml_mul_mat(ctx, sw, y)));
+            t_shexp = other_first ? ggml_add(ctx, other, gated) : ggml_add(ctx, gated, other);
+        }
+
+        ggml_set_output(t_router_ref);
+        ggml_set_output(t_router);
+        ggml_set_output(t_shexp_ref);
+        ggml_set_output(t_shexp);
+        ggml_build_forward_expand(gf, t_router_ref);
+        ggml_build_forward_expand(gf, t_shexp_ref);
+        ggml_build_forward_expand(gf, t_router);
+        return t_shexp;
+    }
+};
+
+struct test_routergate_standalone : public test_case {
+    static constexpr int64_t K          = 2048;
+    static constexpr int64_t M          = 256;
+    static constexpr int64_t M_REF      = 544; // > 512, <= 1024, mult of 32 & 4
+    static constexpr int64_t M_GATE_REF = 520; // > 512, <= 1024, mult of 4, non-mult of 32 (matches M=1 route)
+
+    const ggml_type w_type;
+    const int64_t   n_tokens;
+    uint32_t        init_round = 0;
+
+    ggml_tensor * t_router     = nullptr;
+    ggml_tensor * t_router_ref = nullptr;
+    ggml_tensor * t_gate       = nullptr;
+    ggml_tensor * t_gate_ref   = nullptr;
+
+    test_routergate_standalone(ggml_type w_type, int64_t n_tokens) : w_type(w_type), n_tokens(n_tokens) {}
+
+    std::string op_desc(ggml_tensor *) override { return "ROUTERGATE_STANDALONE"; }
+    std::string vars() override { return VARS_TO_STR2(w_type, n_tokens); }
+    double max_nmse_err() override { return 5e-4; }
+    bool run_whole_graph() override { return true; }
+    int graph_replays() override { return 2; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override {
+        return { t_router_ref, t_gate_ref, t_router, t_gate };
+    }
+
+    bool expect_engage() const {
+        return routergate_env_on() && routergate_router_supported(w_type, n_tokens);
+    }
+
+    const char * required_fusion() override { return expect_engage() ? "router_gate_skip" : nullptr; }
+    const char * forbidden_fusion() override {
+        return (!routergate_env_on() || n_tokens > 4) ? "router_gate" : nullptr;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 rng(0x52470002u ^ (uint32_t) (n_tokens * 23 + (int) w_type * 7 + init_round++ * 0x9e3779b9u));
+        small_gemv_init_weight_and_ref(ggml_get_tensor(ctx, "rgs_w"),  ggml_get_tensor(ctx, "rgs_w_ref"),  rng, -0.5f, 0.5f);
+        small_gemv_init_weight_and_ref(ggml_get_tensor(ctx, "rgs_gw"), ggml_get_tensor(ctx, "rgs_gw_ref"), rng, -0.1f, 0.1f);
+        std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+        std::vector<float> yv(K * n_tokens);
+        for (int64_t i = 0; i < K * n_tokens; ++i) {
+            yv[i] = dist(rng);
+        }
+        ggml_backend_tensor_set(ggml_get_tensor(ctx, "rgs_y"), yv.data(), 0, yv.size() * sizeof(float));
+    }
+
+    bool verify_backend_result(ggml_backend_t backend) override {
+        if (!small_gemv_is_cuda_backend(backend)) {
+            return true;
+        }
+        const bool skip_f32_cublas = (w_type == GGML_TYPE_F32 && n_tokens >= 4 && !small_gemv_frows_on());
+        if (!skip_f32_cublas && !small_gemv_verify_prefix_bit_exact("ROUTERGATE_STANDALONE_ROUTER", t_router, t_router_ref, M, n_tokens)) {
+            return false;
+        }
+        if (!small_gemv_frows_on() && n_tokens >= 4) {
+            return true;
+        }
+        return small_gemv_verify_prefix_bit_exact("ROUTERGATE_STANDALONE_GATE", t_gate, t_gate_ref, 1, n_tokens);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * w      = ggml_new_tensor_2d(ctx, w_type,        K, M);
+        ggml_tensor * w_ref  = ggml_new_tensor_2d(ctx, w_type,        K, M_REF);
+        ggml_tensor * gw     = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, K);
+        ggml_tensor * gw_ref = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, M_GATE_REF);
+        ggml_tensor * y      = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, n_tokens);
+        ggml_set_name(w,      "rgs_w");
+        ggml_set_name(w_ref,  "rgs_w_ref");
+        ggml_set_name(gw,     "rgs_gw");
+        ggml_set_name(gw_ref, "rgs_gw_ref");
+        ggml_set_name(y,      "rgs_y");
+
+        t_router_ref = ggml_mul_mat(ctx, w_ref,  y);
+        t_gate_ref   = ggml_mul_mat(ctx, gw_ref, y);
+        ggml_prec_set_acc(t_router_ref, GGML_PREC_F32);
+
+        t_router = ggml_mul_mat(ctx, w,  y);
+        t_gate   = ggml_mul_mat(ctx, gw, y);
+        ggml_prec_set_acc(t_router, GGML_PREC_F32);
+
+        ggml_set_output(t_router_ref);
+        ggml_set_output(t_gate_ref);
+        ggml_set_output(t_router);
+        ggml_set_output(t_gate);
+        ggml_build_forward_expand(gf, t_router_ref);
+        ggml_build_forward_expand(gf, t_gate_ref);
+        ggml_build_forward_expand(gf, t_router);
+        return t_gate;
+    }
+};
+
+struct test_routergate_engage : public test_case {
+    static constexpr int64_t K     = 2048;
+    static constexpr int64_t M     = 256;
+    static constexpr int64_t M_REF = 544;
+    static constexpr int64_t E     = 2048;
+
+    const int64_t n_tokens;
+    uint32_t      init_round = 0;
+
+    ggml_tensor * t_r0     = nullptr;
+    ggml_tensor * t_r0_ref = nullptr;
+    ggml_tensor * t_s0     = nullptr;
+    ggml_tensor * t_s0_ref = nullptr;
+    ggml_tensor * t_r1     = nullptr;
+    ggml_tensor * t_r1_ref = nullptr;
+    ggml_tensor * t_s1     = nullptr;
+    ggml_tensor * t_s1_ref = nullptr;
+
+    explicit test_routergate_engage(int64_t n_tokens) : n_tokens(n_tokens) {}
+
+    std::string op_desc(ggml_tensor *) override { return "ROUTERGATE_ENGAGE"; }
+    std::string vars() override { return VARS_TO_STR1(n_tokens); }
+    double max_nmse_err() override { return 5e-4; }
+    bool run_whole_graph() override { return true; }
+    int graph_replays() override { return 2; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override {
+        return { t_r0_ref, t_r0, t_s0_ref, t_s0, t_r1_ref, t_r1, t_s1_ref, t_s1 };
+    }
+
+    bool expect_engage() const {
+        return routergate_env_on() && small_gemv_shexp_gate_on() &&
+               (routergate_router_supported(GGML_TYPE_F32, n_tokens) ||
+                routergate_router_supported(GGML_TYPE_BF16, n_tokens));
+    }
+
+    const char * required_fusion() override { return expect_engage() ? "router_gate" : nullptr; }
+    const char * forbidden_fusion() override {
+        return (!routergate_env_on() || n_tokens > 4) ? "router_gate" : nullptr;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 rng(0x52470003u ^ (uint32_t) (n_tokens * 53 + init_round++ * 0x9e3779b9u));
+        std::uniform_real_distribution<float> wdist(-0.05f, 0.05f);
+        std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+
+        small_gemv_init_weight_and_ref(ggml_get_tensor(ctx, "rge_w0"), ggml_get_tensor(ctx, "rge_w0_ref"), rng, -0.5f, 0.5f);
+        small_gemv_init_weight_and_ref(ggml_get_tensor(ctx, "rge_w1"), ggml_get_tensor(ctx, "rge_w1_ref"), rng, -0.5f, 0.5f);
+
+        for (const char * name : { "rge_sw0", "rge_sw1" }) {
+            std::vector<float> sw(K);
+            for (int64_t i = 0; i < K; ++i) {
+                sw[i] = wdist(rng);
+            }
+            ggml_backend_tensor_set(ggml_get_tensor(ctx, name), sw.data(), 0, sw.size() * sizeof(float));
+        }
+
+        auto fill_pair = [&](const char * n_a, const char * n_b, int64_t rows) {
+            std::vector<float> va(rows * n_tokens);
+            for (int64_t i = 0; i < rows * n_tokens; ++i) {
+                va[i] = dist(rng);
+            }
+            std::vector<float> vb(rows * 5, 0.0f);
+            memcpy(vb.data(), va.data(), va.size() * sizeof(float));
+            ggml_backend_tensor_set(ggml_get_tensor(ctx, n_a), va.data(), 0, va.size() * sizeof(float));
+            ggml_backend_tensor_set(ggml_get_tensor(ctx, n_b), vb.data(), 0, vb.size() * sizeof(float));
+        };
+        fill_pair("rge_y0", "rge_y0_ref", K);
+        fill_pair("rge_x0", "rge_x0_ref", E);
+        fill_pair("rge_o0", "rge_o0_ref", E);
+        fill_pair("rge_x1", "rge_x1_ref", E);
+        fill_pair("rge_o1", "rge_o1_ref", E);
+    }
+
+    bool verify_backend_result(ggml_backend_t backend) override {
+        if (!small_gemv_is_cuda_backend(backend)) {
+            return true;
+        }
+        const bool skip_f32_cublas = (n_tokens >= 4 && !small_gemv_frows_on());
+        if (!skip_f32_cublas && !small_gemv_verify_prefix_bit_exact("ROUTERGATE_ENGAGE_R0", t_r0, t_r0_ref, M, n_tokens)) {
+            return false;
+        }
+        if (small_gemv_shexp_gate_on() && !small_gemv_verify_prefix_bit_exact("ROUTERGATE_ENGAGE_S0", t_s0, t_s0_ref, E, n_tokens)) {
+            return false;
+        }
+        if (!small_gemv_verify_prefix_bit_exact("ROUTERGATE_ENGAGE_R1", t_r1, t_r1_ref, M, n_tokens)) {
+            return false;
+        }
+        if (small_gemv_shexp_gate_on() && !small_gemv_verify_prefix_bit_exact("ROUTERGATE_ENGAGE_S1", t_s1, t_s1_ref, E, n_tokens)) {
+            return false;
+        }
+        return true;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * w0     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,  K, M);
+        ggml_tensor * w0_ref = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,  K, M_REF);
+        ggml_tensor * sw0    = ggml_new_tensor_1d(ctx, GGML_TYPE_F32,  K);
+        ggml_tensor * w1     = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, K, M);
+        ggml_tensor * w1_ref = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, K, M_REF);
+        ggml_tensor * sw1    = ggml_new_tensor_1d(ctx, GGML_TYPE_F32,  K);
+
+        ggml_tensor * y0     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, n_tokens);
+        ggml_tensor * y0_ref = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, 5);
+        ggml_tensor * x0     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, E, n_tokens);
+        ggml_tensor * x0_ref = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, E, 5);
+        ggml_tensor * o0     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, E, n_tokens);
+        ggml_tensor * o0_ref = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, E, 5);
+        ggml_tensor * x1     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, E, n_tokens);
+        ggml_tensor * x1_ref = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, E, 5);
+        ggml_tensor * o1     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, E, n_tokens);
+        ggml_tensor * o1_ref = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, E, 5);
+
+        ggml_set_name(w0,     "rge_w0");     ggml_set_name(w0_ref, "rge_w0_ref");
+        ggml_set_name(sw0,    "rge_sw0");
+        ggml_set_name(w1,     "rge_w1");     ggml_set_name(w1_ref, "rge_w1_ref");
+        ggml_set_name(sw1,    "rge_sw1");
+        ggml_set_name(y0,     "rge_y0");     ggml_set_name(y0_ref, "rge_y0_ref");
+        ggml_set_name(x0,     "rge_x0");     ggml_set_name(x0_ref, "rge_x0_ref");
+        ggml_set_name(o0,     "rge_o0");     ggml_set_name(o0_ref, "rge_o0_ref");
+        ggml_set_name(x1,     "rge_x1");     ggml_set_name(x1_ref, "rge_x1_ref");
+        ggml_set_name(o1,     "rge_o1");     ggml_set_name(o1_ref, "rge_o1_ref");
+
+        // Layer 0 (F32 router + shexp_gate -> produces cur1 = t_s0)
+        t_r0_ref = ggml_mul_mat(ctx, w0_ref, y0);
+        t_s0_ref = ggml_add(ctx, o0_ref, ggml_mul(ctx, x0_ref, ggml_sigmoid(ctx, ggml_mul_mat(ctx, sw0, y0_ref))));
+
+        t_r0 = ggml_mul_mat(ctx, w0, y0);
+        t_s0 = ggml_add(ctx, o0, ggml_mul(ctx, x0, ggml_sigmoid(ctx, ggml_mul_mat(ctx, sw0, y0))));
+
+        // Layer 1 (BF16 router + shexp_gate reading Layer 0 output cur1)
+        t_r1_ref = ggml_mul_mat(ctx, w1_ref, t_s0);
+        ggml_prec_set_acc(t_r1_ref, GGML_PREC_F32);
+        t_s1_ref = ggml_add(ctx, o1_ref, ggml_mul(ctx, x1_ref, ggml_sigmoid(ctx, ggml_mul_mat(ctx, sw1, t_s0_ref))));
+
+        t_r1 = ggml_mul_mat(ctx, w1, t_s0);
+        ggml_prec_set_acc(t_r1, GGML_PREC_F32);
+        t_s1 = ggml_add(ctx, o1, ggml_mul(ctx, x1, ggml_sigmoid(ctx, ggml_mul_mat(ctx, sw1, t_s0))));
+
+        ggml_set_output(t_r0_ref); ggml_set_output(t_r0);
+        ggml_set_output(t_s0_ref); ggml_set_output(t_s0);
+        ggml_set_output(t_r1_ref); ggml_set_output(t_r1);
+        ggml_set_output(t_s1_ref); ggml_set_output(t_s1);
+        ggml_build_forward_expand(gf, t_r0_ref);
+        ggml_build_forward_expand(gf, t_s0_ref);
+        ggml_build_forward_expand(gf, t_r0);
+        ggml_build_forward_expand(gf, t_s0);
+        ggml_build_forward_expand(gf, t_r1_ref);
+        ggml_build_forward_expand(gf, t_s1_ref);
+        ggml_build_forward_expand(gf, t_r1);
+        return t_s1;
+    }
+};
+
 // Prompt preparation reuse. Mode 2 additionally compares each product bit for
 // bit with an independent invocation of the original CUDA MMQ implementation.
 struct test_mmq_pair : public test_case {
@@ -35371,6 +35792,23 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_small_gemv_shexp_gate(2048, nt, true, true)); // in-place dst == other
         test_cases.emplace_back(new test_small_gemv_shexp_gate(777,  nt, true, false)); // odd E partial CTA
         test_cases.emplace_back(new test_small_gemv_engage(nt));
+    }
+    // [ROUTERGATE] Router GEMV + shared-expert gate row in one launch (GGML_CUDA_ROUTERGATE=1, T=1..4 + T=5..8 fallback)
+    for (int64_t nt = 1; nt <= 8; ++nt) {
+        test_cases.emplace_back(new test_routergate_shexp(GGML_TYPE_BF16, 256, 2048, nt, true, false));
+    }
+    for (int64_t nt = 1; nt <= 5; ++nt) {
+        test_cases.emplace_back(new test_routergate_standalone(GGML_TYPE_BF16, nt));
+    }
+    for (int64_t nt : { 1, 2, 3, 4 }) {
+        test_cases.emplace_back(new test_routergate_shexp(GGML_TYPE_F32,  256, 2048, nt, true,  false));
+        test_cases.emplace_back(new test_routergate_standalone(GGML_TYPE_F32, nt));
+        test_cases.emplace_back(new test_routergate_engage(nt));
+    }
+    for (int64_t nt : { 1, 4 }) {
+        test_cases.emplace_back(new test_routergate_shexp(GGML_TYPE_BF16, 256, 2048, nt, false, false)); // commuted ADD
+        test_cases.emplace_back(new test_routergate_shexp(GGML_TYPE_BF16, 256, 2048, nt, true,  true));  // in-place dst == other
+        test_cases.emplace_back(new test_routergate_shexp(GGML_TYPE_BF16, 257, 777,  nt, true,  false)); // odd rows + scalar apply
     }
     // W-FN-3 extra Q8_0 HC cases (512/64 at T 1..8, fold off)
     for (int64_t nt = 1; nt <= 8; ++nt) {

@@ -12733,16 +12733,18 @@ static int ggml_cuda_try_fuse_q4p_gdn_gates(ggml_backend_cuda_context & ctx, ggm
 
 // [SHEXPGATE] MUL_MAT(w[K], y[K,T]) SIGMOID MUL(x, gate) ADD(other, gated), the shared-expert gate of the
 // Qwen3-Next style FFN, as one kernel (ggml_cuda_shexp_gate in hc-fused.cu). On by default since 2026-10-22 (KLD inside noise, +4.4% Taichi); GGML_CUDA_SHEXP_GATE=0 turns it off.
-static int ggml_cuda_try_fuse_shexp_gate(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i) {
+static bool ggml_cuda_match_shexp_gate(
+        ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i,
+        ggml_tensor *& y, ggml_tensor *& x, ggml_tensor *& other, ggml_tensor *& add) {
     static const bool enabled = [] { const char * e = getenv("GGML_CUDA_SHEXP_GATE"); return e == nullptr || atoi(e) != 0; }();
     if (!enabled) {
-        return -1;
+        return false;
     }
     ggml_tensor * mm = cgraph->nodes[i];
     if (mm->op != GGML_OP_MUL_MAT || mm->src[0]->type != GGML_TYPE_F32 || mm->src[0]->ne[1] != 1 || mm->src[1]->ne[1] > 8) {
-        return -1;
+        return false;
     }
-    const auto refuse = [](const char *) { return -1; };
+    const auto refuse = [](const char *) { return false; };
     if (!ctx.stream_context().concurrent_events.empty()) {
         return refuse("concurrent streams");
     }
@@ -12751,7 +12753,7 @@ static int ggml_cuda_try_fuse_shexp_gate(ggml_backend_cuda_context & ctx, ggml_c
     }
     ggml_tensor * sig = cgraph->nodes[i + 1];
     ggml_tensor * mul = cgraph->nodes[i + 2];
-    ggml_tensor * add = cgraph->nodes[i + 3];
+    add               = cgraph->nodes[i + 3];
     if (sig->op != GGML_OP_UNARY || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || sig->src[0] != mm) {
         return refuse("matmul not followed by sigmoid");
     }
@@ -12761,9 +12763,9 @@ static int ggml_cuda_try_fuse_shexp_gate(ggml_backend_cuda_context & ctx, ggml_c
     if (add->op != GGML_OP_ADD || (add->src[0] != mul && add->src[1] != mul)) {
         return refuse("mul not followed by add");
     }
-    ggml_tensor * x     = mul->src[0];
-    ggml_tensor * other = add->src[0] == mul ? add->src[1] : add->src[0];
-    ggml_tensor * y     = mm->src[1];
+    x     = mul->src[0];
+    other = add->src[0] == mul ? add->src[1] : add->src[0];
+    y     = mm->src[1];
     if (!ggml_cuda_shexp_gate_supported(mm->src[0], y, x, other, add) || sig->ne[0] != 1 || sig->ne[1] != y->ne[1]) {
         return refuse("shapes or types");
     }
@@ -12795,7 +12797,20 @@ static int ggml_cuda_try_fuse_shexp_gate(ggml_backend_cuda_context & ctx, ggml_c
             return refuse("output overlaps an input");
         }
     }
-    if (!ggml_cuda_small_gemv_try_shexp_gate(ctx, mm->src[0], y, x, other, add)) {
+    return true;
+}
+
+static int ggml_cuda_try_fuse_shexp_gate(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i) {
+    ggml_tensor * y     = nullptr;
+    ggml_tensor * x     = nullptr;
+    ggml_tensor * other = nullptr;
+    ggml_tensor * add   = nullptr;
+    if (!ggml_cuda_match_shexp_gate(ctx, cgraph, i, y, x, other, add)) {
+        return -1;
+    }
+    ggml_tensor * mm = cgraph->nodes[i];
+    if (!ggml_cuda_routergate_try_consume_shexp(ctx, mm, x, other, add) &&
+            !ggml_cuda_small_gemv_try_shexp_gate(ctx, mm->src[0], y, x, other, add)) {
         ggml_cuda_shexp_gate(ctx, mm->src[0], y, x, other, add);
     }
     return 3;
@@ -21556,6 +21571,231 @@ static void ggml_cuda_launch_stats_add(int n_nodes, int64_t pre_us, int64_t laun
     }
 }
 
+// [ROUTERGATE] Look ahead from a qualifying K=2048 router MUL_MAT (T = 1..4) for the layer's shared-expert gate
+// MUL_MAT reading the same activation tensor. Runs both in one launch (small-gemv.cu) with 0-ULP bit-identity.
+static bool ggml_cuda_try_routergate(
+        ggml_backend_cuda_context & ctx,
+        const ggml_cgraph * cgraph,
+        int i,
+        const std::vector<ggml_cuda_shexp_side_run> & shexp_runs,
+        const ggml_cuda_shexp_side_run * shexp_cur,
+        int shexp_state,
+        const std::vector<uint8_t> & q8p_mark,
+        const std::vector<uint8_t> & lid_gather_skip,
+        const std::vector<uint8_t> & gdn_state_read_skip,
+        const std::vector<uint8_t> & gdn_direct_skip,
+        const std::vector<uint8_t> & conv_ring_skip,
+        const ink_pfconv_plan_t & ink_pfconv_plan,
+        const ggml_cuda_head_topk_plan & head_topk_plan,
+        bool pf_on) {
+    if (!ggml_cuda_routergate_enabled() || shexp_state == 1 || ctx.curr_stream_no != 0 ||
+            !ctx.stream_context().concurrent_events.empty() || ggml_cuda_head2_active()) {
+        return false;
+    }
+
+    ggml_tensor * node = cgraph->nodes[i];
+    if (node->op != GGML_OP_MUL_MAT || ggml_is_empty(node)) {
+        return false;
+    }
+    const ggml_tensor * src0 = node->src[0];
+    const ggml_tensor * src1 = node->src[1];
+    if (src0 == nullptr || src1 == nullptr || ggml_is_empty(src1)) {
+        return false;
+    }
+    if (src0->ne[0] != 2048 || src1->ne[0] != 2048 || src0->ne[1] < 2 || src0->ne[1] > 512) {
+        return false;
+    }
+    const int64_t T = src1->ne[1];
+    if (T < 1 || T > 4) {
+        return false;
+    }
+    if ((src0->type != GGML_TYPE_BF16 && src0->type != GGML_TYPE_F32) ||
+            src1->type != GGML_TYPE_F32 || node->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1 ||
+            node->ne[2] != 1 || node->ne[3] != 1 || node->ne[0] != src0->ne[1] || node->ne[1] != T) {
+        return false;
+    }
+    if (ggml_cuda_bf16_det_takes(src0) || ggml_get_op_params_i32(node, 1) == GGML_HINT_SRC0_IS_HADAMARD) {
+        return false;
+    }
+
+    const auto local = [&](const ggml_tensor * t) -> bool {
+        return t != nullptr && t->buffer != nullptr && ggml_backend_buffer_is_cuda(t->buffer) &&
+            static_cast<ggml_backend_cuda_buffer_context *>(t->buffer->context)->device == ctx.device;
+    };
+    if (!local(src0) || !local(src1) || !local(node)) {
+        return false;
+    }
+
+    const int cc        = ggml_cuda_info().devices[ctx.device].cc;
+    const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
+    const ggml_cuda_mm_route r_route = ggml_cuda_mul_mat_route(src0, src1, node, cc, warp_size);
+    if (r_route != GGML_CUDA_MM_ROUTE_MMVF && r_route != GGML_CUDA_MM_ROUTE_FROWS) {
+        return false;
+    }
+    const ggml_cuda_rg_route rg_route = (r_route == GGML_CUDA_MM_ROUTE_FROWS)
+            ? GGML_CUDA_RG_ROUTE_FROWS
+            : GGML_CUDA_RG_ROUTE_MMVF;
+
+    const auto rg_span = [](const ggml_tensor * t) -> size_t {
+        size_t span = ggml_nbytes(t);
+        if (t->ne[0] > 0 && t->ne[1] > 0 && t->ne[2] > 0 && t->ne[3] > 0) {
+            const size_t strided = ggml_row_size(t->type, t->ne[0]) +
+                (size_t) (t->ne[1] - 1) * t->nb[1] +
+                (size_t) (t->ne[2] - 1) * t->nb[2] +
+                (size_t) (t->ne[3] - 1) * t->nb[3];
+            if (strided > span) {
+                span = strided;
+            }
+        }
+        return span;
+    };
+    const auto rg_overlap = [&](const ggml_tensor * a, const ggml_tensor * b) -> bool {
+        if (a == nullptr || b == nullptr || a->data == nullptr || b->data == nullptr) {
+            return false;
+        }
+        const char * ap = (const char *) a->data;
+        const char * bp = (const char *) b->data;
+        return ap < bp + rg_span(b) && bp < ap + rg_span(a);
+    };
+    const auto node_blocked = [&](int idx) -> bool {
+        return (!q8p_mark.empty() && q8p_mark[idx]) ||
+               (!lid_gather_skip.empty() && lid_gather_skip[idx]) ||
+               (!gdn_state_read_skip.empty() && gdn_state_read_skip[idx]) ||
+               (!gdn_direct_skip.empty() && gdn_direct_skip[idx]) ||
+               (!conv_ring_skip.empty() && conv_ring_skip[idx]) ||
+               (ink_pfconv_plan.active && (ink_pfconv_plan.skip[idx] || ink_pfconv_plan.launch_at[idx] >= 0)) ||
+               (head_topk_plan.active && idx >= head_topk_plan.head_idx);
+    };
+    const auto in_side_run = [&](int idx) -> bool {
+        for (const auto & r : shexp_runs) {
+            if (idx >= r.begin && idx <= r.end) {
+                return true;
+            }
+        }
+        return false;
+    };
+    const auto crosses_side_boundary = [&](int j0, int j1) -> bool {
+        for (const auto & r : shexp_runs) {
+            if ((r.begin >= j0 && r.begin <= j1) || (r.end >= j0 && r.end <= j1) ||
+                    (r.join_at > j0 && r.join_at <= j1) || (j0 >= r.begin && j0 <= r.end)) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    static constexpr int RG_LOOKAHEAD = 96;
+    const int limit = std::min(cgraph->n_nodes, i + 1 + RG_LOOKAHEAD);
+    for (int j = i + 1; j < limit; ++j) {
+        ggml_tensor * g = cgraph->nodes[j];
+        const bool is_compute = !ggml_cuda_is_view_or_noop(g) && (g->flags & GGML_TENSOR_FLAG_COMPUTE) != 0;
+
+        if (is_compute && g->op == GGML_OP_MUL_MAT && !ggml_is_empty(g) && g->src[1] == src1 &&
+                g->src[0] != nullptr && g->src[0]->type == GGML_TYPE_F32 &&
+                g->src[0]->ne[0] == 2048 && g->src[0]->ne[1] == 1 &&
+                g->src[0]->ne[2] == 1 && g->src[0]->ne[3] == 1 && ggml_is_contiguous(g->src[0]) &&
+                g->type == GGML_TYPE_F32 && g->ne[0] == 1 && g->ne[1] == T &&
+                g->ne[2] == 1 && g->ne[3] == 1 && g->nb[0] == sizeof(float) && g->nb[1] % sizeof(float) == 0 &&
+                local(g->src[0]) && local(g) && !ggml_cuda_routergate_is_pending(g) &&
+                !node_blocked(j) && !in_side_run(j)) {
+            const ggml_tensor * w_gate = g->src[0];
+            bool inputs_clobbered = false;
+            for (int k = i; k < j && !inputs_clobbered; ++k) {
+                const ggml_tensor * nk = cgraph->nodes[k];
+                if (ggml_cuda_is_view_or_noop(nk) || (nk->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+                    continue;
+                }
+                if (rg_overlap(nk, src1) || rg_overlap(nk, w_gate)) {
+                    inputs_clobbered = true;
+                }
+            }
+            if (!inputs_clobbered && shexp_state == 2 && shexp_cur != nullptr) {
+                for (int k = shexp_cur->begin; k <= shexp_cur->end && !inputs_clobbered; ++k) {
+                    const ggml_tensor * nk = cgraph->nodes[k];
+                    if (ggml_cuda_is_view_or_noop(nk) || (nk->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+                        continue;
+                    }
+                    if (rg_overlap(nk, src1) || rg_overlap(nk, w_gate)) {
+                        inputs_clobbered = true;
+                    }
+                }
+            }
+            if (!inputs_clobbered) {
+                // Path 1: j..j+3 matches ggml_cuda_try_fuse_shexp_gate -> write sigmoid into persistent slot.
+                ggml_tensor * sy = nullptr, * sx = nullptr, * sother = nullptr, * sadd = nullptr;
+                if (ggml_cuda_match_shexp_gate(ctx, cgraph, j, sy, sx, sother, sadd)) {
+                    const bool shexp_range_ok = j + 3 < cgraph->n_nodes && !crosses_side_boundary(j, j + 3) &&
+                            !node_blocked(j + 1) && !node_blocked(j + 2) && !node_blocked(j + 3);
+                    if (shexp_range_ok && sx->nb[1] % sizeof(float) == 0 && sother->nb[1] % sizeof(float) == 0 &&
+                            sadd->nb[1] % sizeof(float) == 0 &&
+                            ggml_cuda_routergate_launch(ctx, src0, src1, node, w_gate, g, rg_route, /*use_shexp_mode=*/true)) {
+                        return true;
+                    }
+                    return false;
+                }
+
+                // Path 2: standalone gate MUL_MAT (e.g. GGML_CUDA_SHEXP_GATE=0 or direct output) -> write g->data directly
+                // when its route matches and no intervening node reads or writes overlapping storage.
+                if (!ggml_cuda_bf16_det_takes(w_gate) &&
+                        ggml_get_op_params_i32(g, 1) != GGML_HINT_SRC0_IS_HADAMARD &&
+                        ggml_cuda_mul_mat_route(w_gate, src1, g, cc, warp_size) == r_route &&
+                        !rg_overlap(w_gate, g)) {
+                    bool gate_dst_hazard = false;
+                    for (int k = i; k < j && !gate_dst_hazard; ++k) {
+                        const ggml_tensor * nk = cgraph->nodes[k];
+                        if (ggml_cuda_is_view_or_noop(nk) || (nk->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+                            continue;
+                        }
+                        if (rg_overlap(nk, g)) {
+                            gate_dst_hazard = true;
+                            break;
+                        }
+                        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                            if (nk->src[s] != nullptr && rg_overlap(nk->src[s], g)) {
+                                gate_dst_hazard = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!gate_dst_hazard && shexp_state == 2 && shexp_cur != nullptr) {
+                        for (int k = shexp_cur->begin; k <= shexp_cur->end && !gate_dst_hazard; ++k) {
+                            const ggml_tensor * nk = cgraph->nodes[k];
+                            if (ggml_cuda_is_view_or_noop(nk) || (nk->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+                                continue;
+                            }
+                            if (rg_overlap(nk, g)) {
+                                gate_dst_hazard = true;
+                                break;
+                            }
+                            for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                                if (nk->src[s] != nullptr && rg_overlap(nk->src[s], g)) {
+                                    gate_dst_hazard = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (!gate_dst_hazard &&
+                            ggml_cuda_routergate_launch(ctx, src0, src1, node, w_gate, g, rg_route, /*use_shexp_mode=*/false)) {
+                        if (pf_on) {
+                            ggml_cuda_prefill_invalidate_ptr(ctx, g->data, ggml_nbytes(g));
+                        }
+                        return true;
+                    }
+                }
+            }
+        }
+
+        if (is_compute && rg_overlap(g, src1)) {
+            break;
+        }
+    }
+    return false;
+}
+
 static bool ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, uint64_t graph_key) {
     bool graph_evaluated_or_captured = false;
     bool graph_failed = false;
@@ -22144,6 +22384,11 @@ static bool ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     continue;
                 }
 
+                // [ROUTERGATE] a standalone gate MUL_MAT already computed in the paired router launch
+                if (ggml_cuda_routergate_try_skip(*cuda_ctx, node)) {
+                    continue;
+                }
+
                 // [HCPN] the hc_pre whose xn the norm did not write (GGML_CUDA_HC_PRE_XN)
                 if (ggml_cuda_hc_pre_xn_launch(*cuda_ctx, node)) {
                     continue;
@@ -22274,6 +22519,13 @@ static bool ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 // [OPT9] GGML_CUDA_AI_FUSE_ACT: an unfused GLU that also writes its AI+ consumer's int8 activation
                 bool ok = node->op == GGML_OP_GLU && !head2_nofuse && !ggml_cuda_fusion_disabled() &&
                           ggml_cuda_try_glu_ai4(*cuda_ctx, &fusion_graph, i);
+                // [ROUTERGATE] router GEMV + shared-expert gate row in one launch (GGML_CUDA_ROUTERGATE=1, default off)
+                if (!ok && node->op == GGML_OP_MUL_MAT && !head2_nofuse && !ggml_cuda_fusion_disabled() &&
+                        autofuse == nullptr && !is_concurrent_event_active) {
+                    ok = ggml_cuda_try_routergate(*cuda_ctx, cgraph, i, shexp_runs, shexp_cur, shexp_state,
+                            q8p_mark, lid_gather_skip, gdn_state_read_skip, gdn_direct_skip, conv_ring_skip,
+                            ink_pfconv_plan, head_topk_plan, pf_on);
+                }
                 if (!ok) {
                     ok = ggml_cuda_compute_forward(*cuda_ctx, node);
                 }
@@ -22321,6 +22573,7 @@ static bool ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), ggml_cuda_shexp_side_event(dev, 1), 0));
                 shexp_state = 0;
             }
+            ggml_cuda_routergate_eval_end(*cuda_ctx, graph_failed);
             if (op_times) {
                 op_times->finish(op_times_stream, cgraph);
             }
@@ -22764,6 +23017,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     // New graph eval: invalidate the shared-quantize, TQ pre-rotation and AI+ prep caches (see q8_cache,
     // tq_rot_cache and ai_prep_cache in common.cuh).
     cuda_ctx->graph_epoch++;
+    ggml_cuda_routergate_eval_begin(*cuda_ctx);
 
     bool use_cuda_graph             = false;
     bool cuda_graph_update_required = false;
@@ -25100,6 +25354,15 @@ int64_t ggml_backend_cuda_fusion_count(ggml_backend_t backend, const char * name
     }
     if (strcmp(name, "small_gemv_shexp") == 0) {
         return ggml_cuda_small_gemv_shexp_count();
+    }
+    if (strcmp(name, "router_gate") == 0) {
+        return ggml_cuda_routergate_count();
+    }
+    if (strcmp(name, "router_gate_shexp") == 0) {
+        return ggml_cuda_routergate_shexp_count();
+    }
+    if (strcmp(name, "router_gate_skip") == 0) {
+        return ggml_cuda_routergate_skip_count();
     }
     if (strcmp(name, "kqrows") == 0) {
         extern int64_t ggml_cuda_kqrows_count; // mmvq-kqrows.cu
