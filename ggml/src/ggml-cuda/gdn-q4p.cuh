@@ -52,7 +52,7 @@ bool ggml_cuda_q4p_gdnr_try(
 
 using q4p_gdnr_is_view_fn = bool (*)(const ggml_tensor *);
 using q4p_gdnr_is_local_fn = bool (*)(const ggml_backend_cuda_context &, const ggml_tensor *);
-using q4p_gdnr_add_alloc_dep_fn = void (*)(void *, const ggml_tensor *, const ggml_tensor *);
+using q4p_gdnr_add_alloc_dep_fn = void (*)(void *, ggml_tensor *, ggml_tensor *);
 
 // Try to fuse GATED_DELTA_NET (+ optional cache SET_ROWS/CPY) + VIEWs + RMS_NORM + MUL + SILU/SIGMOID + MUL
 // at T = 1..8 into a single launch. Returns total nodes to skip after node_idx (>= 0), or -1 if declined.
