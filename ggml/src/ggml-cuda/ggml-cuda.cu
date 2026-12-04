@@ -12378,6 +12378,9 @@ static int ggml_cuda_try_fuse_q4p_gdn_gates(ggml_backend_cuda_context & ctx, ggm
             ggml_cuda_mul_mat_route(m.mm1->src[0], m.mm1->src[1], m.mm1, cc, warp_size) != GGML_CUDA_MM_ROUTE_MMVQ) {
         return -1;
     }
+    if (!ggml_cuda_q4p_gdn_gates_q8_can_fuse(ctx, m.w_alpha, m.w_beta, m.y)) {
+        return -1;
+    }
 
     const int mem_outs[2] = { (int) (std::find(cgraph->nodes + i, cgraph->nodes + i + m.count, m.gate) - cgraph->nodes),
                               (int) (std::find(cgraph->nodes + i, cgraph->nodes + i + m.count, m.beta) - cgraph->nodes) };
@@ -24037,6 +24040,9 @@ int64_t ggml_backend_cuda_fusion_count(ggml_backend_t backend, const char * name
     }
     if (strcmp(name, "mmq_route_skip") == 0) {
         return ctx->fusion_stats.mmq_route_skip;
+    }
+    if (strcmp(name, "q4p_gdn_gates") == 0) {
+        return ggml_cuda_q4p_gdng_count();
     }
     if (strcmp(name, "mmq_prefill") == 0) {
         return ctx->fusion_stats.mmq_prefill;

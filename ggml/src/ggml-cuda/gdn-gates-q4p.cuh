@@ -6,10 +6,18 @@
 //   gate = softplus(W_alpha y + dt) * a
 //   beta = sigmoid(W_beta y)
 // Supports both merged ssm_beta_alpha_cat ([K, 2*H] Q8_0) and separate ssm_alpha / ssm_beta ([K, H] Q8_0)
-// for T = 1..8 tokens. Reuses q8_cache when available, else quantizes y in-kernel with exact quantize_q8_1
-// arithmetic, and preserves the exact MMVQ Q8_0 accumulation order (0 ULP vs unfused).
+// for T = 1..8 tokens. Matches the exact unfused CUDA GEMV path (k_q8a16 when GGML_CUDA_Q8A16 takes the
+// weight, or mul_mat_vec_q with q8_cache / exact quantize_q8_1 fallback otherwise) and epilogue rounding
+// (0 ULP vs unfused).
 
 int ggml_cuda_q4p_gdng_mode();
+int64_t ggml_cuda_q4p_gdng_count();
+
+bool ggml_cuda_q4p_gdn_gates_q8_can_fuse(
+        const ggml_backend_cuda_context & ctx,
+        const ggml_tensor *               w_alpha,
+        const ggml_tensor *               w_beta,
+        const ggml_tensor *               y);
 
 bool ggml_cuda_q4p_gdn_gates_q8_supported(
         int                 device,

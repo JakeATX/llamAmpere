@@ -44,6 +44,22 @@ bool ggml_cuda_q4p_hc_enabled() {
     return enabled;
 }
 
+bool ggml_cuda_q4p_hc_exact_enabled() {
+    static const bool enabled = [] {
+        const char * e = getenv("GGML_CUDA_Q4P_HC_EXACT");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return enabled;
+}
+
+// 0-cycle compiler barrier: prevents nvcc -use_fast_math from contracting across op boundaries in EXACT mode.
+static __device__ __forceinline__ float q4p_hc_opaque(float v) {
+#if defined(__CUDA_ARCH__)
+    asm volatile("" : "+f"(v));
+#endif
+    return v;
+}
+
 static bool q4p_fused_finish_enabled() {
     static const bool fuse = [] {
         const char * e = getenv("GGML_CUDA_HC_FUSED_FINISH");
@@ -112,19 +128,25 @@ static __device__ __forceinline__ uint32_t q4p_load_u32_b2(const void * p) {
     return (uint32_t) p16[0] | ((uint32_t) p16[1] << 16);
 }
 
-// Exact int8x4 -> f32x4 via 2^23 mantissa trick (exact for all int8 values in [-128, 127]), scaled by d.
-static __device__ __forceinline__ float4 q4p_q8_unpack4(const uint32_t v, const float d) {
+// Exact int8x4 -> f32x4 via 2^23 mantissa trick (exact for all int8 values in [-128, 127]), raw (unscaled).
+static __device__ __forceinline__ float4 q4p_q8_unpack4_raw(const uint32_t v) {
     const uint32_t u = v ^ 0x80808080u;
     const float f0 = __fadd_rn(__uint_as_float(__byte_perm(u, 0x4B000000u, 0x7540)), -8388736.0f);
     const float f1 = __fadd_rn(__uint_as_float(__byte_perm(u, 0x4B000000u, 0x7541)), -8388736.0f);
     const float f2 = __fadd_rn(__uint_as_float(__byte_perm(u, 0x4B000000u, 0x7542)), -8388736.0f);
     const float f3 = __fadd_rn(__uint_as_float(__byte_perm(u, 0x4B000000u, 0x7543)), -8388736.0f);
-    return make_float4(d * f0, d * f1, d * f2, d * f3);
+    return make_float4(f0, f1, f2, f3);
+}
+
+// Exact int8x4 -> f32x4 scaled by d.
+static __device__ __forceinline__ float4 q4p_q8_unpack4(const uint32_t v, const float d) {
+    const float4 f = q4p_q8_unpack4_raw(v);
+    return make_float4(d * f.x, d * f.y, d * f.z, d * f.w);
 }
 
 // Split-K Q8_0 hyper-connection down + inject kernel with optional folded hc_post and fused finish.
 // Grid: (ceil(n_rows/32), hc_dim/512), Block: 256 (8 warps, 4 rows/warp).
-template <int T, bool FOLD, bool ALIGNED4>
+template <int T, bool FOLD, bool ALIGNED4, bool EXACT = false>
 static __global__ void __launch_bounds__(Q4P_DOWN_WARPS * WARP_SIZE, 2)
 q4p_down_partial_q8(
         const float * __restrict__ x, const float * __restrict__ wn,
@@ -260,15 +282,18 @@ q4p_down_partial_q8(
 #pragma unroll
     for (int g = 0; g < NG; ++g) {
         float4 wf[Q4P_DOWN_ROWS];
+        float  wd_sc[Q4P_DOWN_ROWS];
+        (void) wd_sc;
 #pragma unroll
         for (int q = 0; q < Q4P_DOWN_ROWS; ++q) {
+            uint32_t wq_val;
+            float    d_val;
             if constexpr (ALIGNED4) {
                 const uint32_t ww = w0[q][g];
                 const uint32_t p1 = __shfl_down_sync(0xFFFFFFFFu, ww, 1);
                 const uint32_t p2 = __shfl_down_sync(0xFFFFFFFFu, ww, 2);
                 const uint32_t dw = __shfl_sync(0xFFFFFFFFu, ww, d_src);
                 const uint16_t dh = (blk_in_g & 1) ? (uint16_t) (dw >> 16) : (uint16_t) (dw & 0xFFFFu);
-                uint32_t wq_val;
                 if (blk_in_g == 0) {
                     wq_val = __byte_perm(ww, p1, 0x5432);
                 } else if (blk_in_g == 1) {
@@ -278,10 +303,17 @@ q4p_down_partial_q8(
                 } else {
                     wq_val = lane < 30 ? p2 : w1_s[warp][q][g][lane - 30];
                 }
-                wf[q] = q4p_q8_unpack4(wq_val, __half2float(__ushort_as_half(dh)));
+                d_val = __half2float(__ushort_as_half(dh));
             } else {
                 const uint16_t dh = (uint16_t) (wd_pk[q][g >> 1] >> (16 * (g & 1)));
-                wf[q] = q4p_q8_unpack4(w0[q][g], __half2float(__ushort_as_half(dh)));
+                wq_val = w0[q][g];
+                d_val  = __half2float(__ushort_as_half(dh));
+            }
+            if constexpr (EXACT) {
+                wf[q]    = q4p_q8_unpack4_raw(wq_val);
+                wd_sc[q] = d_val;
+            } else {
+                wf[q] = q4p_q8_unpack4(wq_val, d_val);
             }
         }
 #pragma unroll
@@ -289,7 +321,15 @@ q4p_down_partial_q8(
             const float4 xv = xs[t][g * WARP_SIZE + lane];
 #pragma unroll
             for (int q = 0; q < Q4P_DOWN_ROWS; ++q) {
-                acc[q][t] += wf[q].x * xv.x + wf[q].y * xv.y + wf[q].z * xv.z + wf[q].w * xv.w;
+                if constexpr (EXACT) {
+                    float p = wf[q].x * xv.x;
+                    p = fmaf(wf[q].y, xv.y, p);
+                    p = fmaf(wf[q].z, xv.z, p);
+                    p = fmaf(wf[q].w, xv.w, p);
+                    acc[q][t] = fmaf(wd_sc[q], p, acc[q][t]);
+                } else {
+                    acc[q][t] += wf[q].x * xv.x + wf[q].y * xv.y + wf[q].z * xv.z + wf[q].w * xv.w;
+                }
             }
         }
     }
@@ -367,10 +407,20 @@ q4p_down_partial_q8(
             v += rr[s][t] * part;
         }
         if (k < R) {
-            const float a = lo_scale * v;
-            dst[t * R + k] = a / (1.0f + expf(-a));
+            if constexpr (EXACT) {
+                const float a = q4p_hc_opaque(lo_scale * v);
+                dst[t * R + k] = a / (1.0f + expf(-a));
+            } else {
+                const float a = lo_scale * v;
+                dst[t * R + k] = a / (1.0f + expf(-a));
+            }
         } else {
-            dst[R * T + t * (n_rows - R) + (k - R)] = 2.0f / (1.0f + expf(-inj_scale * v));
+            if constexpr (EXACT) {
+                const float b = q4p_hc_opaque(inj_scale * v);
+                dst[R * T + t * (n_rows - R) + (k - R)] = 2.0f * (1.0f / (1.0f + expf(-b)));
+            } else {
+                dst[R * T + t * (n_rows - R) + (k - R)] = 2.0f / (1.0f + expf(-inj_scale * v));
+            }
         }
     }
 
@@ -379,6 +429,7 @@ q4p_down_partial_q8(
     }
 }
 
+template <bool EXACT = false>
 static __global__ void q4p_down_finish(
         const float * __restrict__ P, const float * __restrict__ ssq,
         const int T, const int R, const int hc_inj, const int hc, const int n_embd,
@@ -419,10 +470,20 @@ static __global__ void q4p_down_finish(
     }
 
     if (k < R) {
-        const float a = lo_scale * v;
-        dst[t * R + k] = a / (1.0f + expf(-a));
+        if constexpr (EXACT) {
+            const float a = q4p_hc_opaque(lo_scale * v);
+            dst[t * R + k] = a / (1.0f + expf(-a));
+        } else {
+            const float a = lo_scale * v;
+            dst[t * R + k] = a / (1.0f + expf(-a));
+        }
     } else {
-        dst[R * T + t * hc_inj + (k - R)] = 2.0f / (1.0f + expf(-inj_scale * v));
+        if constexpr (EXACT) {
+            const float b = q4p_hc_opaque(inj_scale * v);
+            dst[R * T + t * hc_inj + (k - R)] = 2.0f * (1.0f / (1.0f + expf(-b)));
+        } else {
+            dst[R * T + t * hc_inj + (k - R)] = 2.0f / (1.0f + expf(-inj_scale * v));
+        }
     }
 }
 
@@ -676,19 +737,270 @@ q4p_up_gate_q6k(
     }
 }
 
-static void q4p_log_down_once(int T, int n_embd, int R, int hc_inj, bool folded, bool aligned4) {
-    static std::atomic<bool> logged{false};
-    if (!logged.load(std::memory_order_relaxed) && !logged.exchange(true, std::memory_order_relaxed)) {
-        GGML_LOG_INFO("[Q4P-HC] dsv4_hc_down Q8_0 active (T=%d, n_embd=%d, R=%d, inject=%d, folded=%d, aligned4=%d)\n",
-                T, n_embd, R, hc_inj != 0 ? 1 : 0, folded ? 1 : 0, aligned4 ? 1 : 0);
+// [Q4P-HC EXACT] Signed 6-bit (q - 32) packed as 4 int8 bytes (exact match to mmvq-kq-tc.cu).
+static __device__ __forceinline__ int q4p_vsub4_32(const uint32_t u) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    return __vsub4((int) u, 0x20202020);
+#else
+    return (int) (((u | 0x80808080u) - 0x20202020u) ^ 0x80808080u);
+#endif
+}
+
+template <int T>
+static __device__ __forceinline__ void q4p_q6k_acc4_q8(
+        const uint32_t u, const int s_lh0, const int s_lh1,
+        const int * __restrict__ act_qs_s, const float * __restrict__ act_d_s,
+        const int q8_stride_qs, const int q8_stride_d, const int j, const int l8,
+        float (&sf)[T]) {
+    const int a_s8 = q4p_vsub4_32(u);
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        int p = ggml_cuda_dp4a(a_s8, act_qs_s[t * q8_stride_qs + j * 8 + l8], 0);
+        p += __shfl_xor_sync(0xFFFFFFFFu, p, 1);
+        p += __shfl_xor_sync(0xFFFFFFFFu, p, 2);
+        const int cc1 = __shfl_xor_sync(0xFFFFFFFFu, p, 4);
+        if (l8 == 0) {
+            const float dy = act_d_s[t * q8_stride_d + j];
+            sf[t] += (float) (p   * s_lh0) * dy;
+            sf[t] += (float) (cc1 * s_lh1) * dy;
+        }
     }
 }
 
-static void q4p_log_up_once(int T, int n_embd, int R, bool q8_out) {
+template <int T>
+static __device__ __forceinline__ void q4p_q6k_half_q8(
+        const uint32_t ql_lo, const uint32_t ql_hi, const uint32_t qh,
+        const uint32_t sc_lo, const uint32_t sc_hi, const int l8,
+        const int * __restrict__ act_qs_s, const float * __restrict__ act_d_s,
+        const int q8_stride_qs, const int q8_stride_d, const int j_base,
+        float (&sf)[T]) {
+    const uint32_t u1 =  (ql_lo       & 0x0F0F0F0Fu) | ((qh & 0x03030303u) << 4);
+    const int      s0 = (int) (int8_t) (sc_lo >>  0);
+    const int      s1 = (int) (int8_t) (sc_lo >>  8);
+    q4p_q6k_acc4_q8<T>(u1, s0, s1, act_qs_s, act_d_s, q8_stride_qs, q8_stride_d, j_base + 0, l8, sf);
+
+    const uint32_t u2 =  (ql_hi       & 0x0F0F0F0Fu) | ((qh & 0x0C0C0C0Cu) << 2);
+    const int      s2 = (int) (int8_t) (sc_lo >> 16);
+    const int      s3 = (int) (int8_t) (sc_lo >> 24);
+    q4p_q6k_acc4_q8<T>(u2, s2, s3, act_qs_s, act_d_s, q8_stride_qs, q8_stride_d, j_base + 1, l8, sf);
+
+    const uint32_t u3 = ((ql_lo >> 4) & 0x0F0F0F0Fu) |  (qh & 0x30303030u);
+    const int      s4 = (int) (int8_t) (sc_hi >>  0);
+    const int      s5 = (int) (int8_t) (sc_hi >>  8);
+    q4p_q6k_acc4_q8<T>(u3, s4, s5, act_qs_s, act_d_s, q8_stride_qs, q8_stride_d, j_base + 2, l8, sf);
+
+    const uint32_t u4 = ((ql_hi >> 4) & 0x0F0F0F0Fu) | ((qh >> 2) & 0x30303030u);
+    const int      s6 = (int) (int8_t) (sc_hi >> 16);
+    const int      s7 = (int) (int8_t) (sc_hi >> 24);
+    q4p_q6k_acc4_q8<T>(u4, s6, s7, act_qs_s, act_d_s, q8_stride_qs, q8_stride_d, j_base + 3, l8, sf);
+}
+
+template <int T>
+static __device__ __forceinline__ void q4p_q6k_dot_block_q8(
+        const q4p_q6k_raw & r, const bool aligned4, const int l8,
+        const int * __restrict__ act_qs_s, const float * __restrict__ act_d_s,
+        const int R, const int blk_idx, float (&g)[T]) {
+    const int q8_stride_qs = R / 4;
+    const int q8_stride_d  = R / QK8_1;
+    const int j0           = blk_idx * 8;
+
+    float sf[T];
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        sf[t] = 0.0f;
+    }
+
+    float d;
+    if (aligned4) {
+        const uint16_t dh = (uint16_t) __shfl_sync(0xFFFFFFFFu, (uint32_t) r.edge, 0, 8);
+        d = __half2float(__ushort_as_half(dh));
+
+        const uint32_t sc_w0 = __shfl_sync(0xFFFFFFFFu, r.w6, 0, 8);
+        const uint32_t sc_w1 = __shfl_sync(0xFFFFFFFFu, r.w6, 1, 8);
+        q4p_q6k_half_q8<T>(r.w0, r.w1, r.w4, sc_w0, sc_w1, l8, act_qs_s, act_d_s, q8_stride_qs, q8_stride_d, j0 + 0, sf);
+
+        const uint32_t sc_w2 = __shfl_sync(0xFFFFFFFFu, r.w6, 2, 8);
+        const uint32_t sc_w3 = __shfl_sync(0xFFFFFFFFu, r.w6, 3, 8);
+        q4p_q6k_half_q8<T>(r.w2, r.w3, r.w5, sc_w2, sc_w3, l8, act_qs_s, act_d_s, q8_stride_qs, q8_stride_d, j0 + 4, sf);
+    } else {
+        auto realign = [&](uint32_t cur, uint32_t edge_prev) -> uint32_t {
+            uint32_t up = __shfl_up_sync(0xFFFFFFFFu, cur, 1, 8);
+            if (l8 == 0) {
+                up = edge_prev;
+            }
+            return __byte_perm(up, cur, 0x5432);
+        };
+        const uint32_t g3 = __shfl_sync(0xFFFFFFFFu, r.w6, 3, 8);
+        d = __half2float(__ushort_as_half((uint16_t) (g3 >> 16)));
+
+        const uint32_t ql_lo0 = realign(r.w0, ((uint32_t) r.edge) << 16);
+        const uint32_t ql_hi0 = realign(r.w1, __shfl_sync(0xFFFFFFFFu, r.w0, 7, 8));
+        const uint32_t qh0    = realign(r.w4, __shfl_sync(0xFFFFFFFFu, r.w3, 7, 8));
+        const uint32_t g0     = __shfl_sync(0xFFFFFFFFu, r.w6, 0, 8);
+        const uint32_t g1     = __shfl_sync(0xFFFFFFFFu, r.w6, 1, 8);
+        const uint32_t sc_w0  = __byte_perm(__shfl_sync(0xFFFFFFFFu, r.w5, 7, 8), g0, 0x5432);
+        const uint32_t sc_w1  = __byte_perm(g0, g1, 0x5432);
+        q4p_q6k_half_q8<T>(ql_lo0, ql_hi0, qh0, sc_w0, sc_w1, l8, act_qs_s, act_d_s, q8_stride_qs, q8_stride_d, j0 + 0, sf);
+
+        const uint32_t ql_lo1 = realign(r.w2, __shfl_sync(0xFFFFFFFFu, r.w1, 7, 8));
+        const uint32_t ql_hi1 = realign(r.w3, __shfl_sync(0xFFFFFFFFu, r.w2, 7, 8));
+        const uint32_t qh1    = realign(r.w5, __shfl_sync(0xFFFFFFFFu, r.w4, 7, 8));
+        const uint32_t g2     = __shfl_sync(0xFFFFFFFFu, r.w6, 2, 8);
+        const uint32_t sc_w2  = __byte_perm(g1, g2, 0x5432);
+        const uint32_t sc_w3  = __byte_perm(g2, g3, 0x5432);
+        q4p_q6k_half_q8<T>(ql_lo1, ql_hi1, qh1, sc_w2, sc_w3, l8, act_qs_s, act_d_s, q8_stride_qs, q8_stride_d, j0 + 4, sf);
+    }
+
+    if (l8 == 0) {
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            g[t] += d * sf[t];
+        }
+    }
+}
+
+// [Q4P-HC EXACT] Q6_K up + sigmoid gate + sequential stream mean matching unfused CUDA Q8_1 W_up
+// (quantize_row_q8_1_cuda + mul_mat_kq_tc<Q6_K>) and dsv4_hc_pre_f32<true> bit-for-bit at T = 2..8.
+// Dynamic SMEM: T * (R + (R/32)*4) bytes (2,304 B at R=256, T=8; 3.5x smaller than FP32 act_s).
+template <int T, int Q = 0>
+static __global__ void __launch_bounds__(Q4P_UP_WARPS * WARP_SIZE, 3)
+q4p_up_gate_q6k_exact(
+        const float * __restrict__ x, const float * __restrict__ wn,
+        const float * __restrict__ act, const float * __restrict__ r,
+        const char * __restrict__ wu, const int64_t su,
+        const int n_embd, const int R, const float out_scale,
+        float * __restrict__ dst, block_q8_1 * __restrict__ q8 = nullptr, const int cnt_off = 0) {
+    extern __shared__ int act_qs_s[]; // [T * (R/4)] ints, followed by [T * (R/32)] floats
+    float * act_d_s = (float *) (act_qs_s + T * (R / 4));
+    constexpr int hc = 4;
+    __shared__ float r_s[Q4P_MAX_T * hc];
+
+    const int warp  = threadIdx.x / WARP_SIZE;
+    const int lane  = threadIdx.x % WARP_SIZE;
+    const int i     = blockIdx.x * Q4P_UP_WARPS + warp;
+    const bool live = i < n_embd;
+
+    const int s  = lane / 8;
+    const int l8 = lane % 8;
+    const int j  = s * n_embd + (live ? i : 0);
+
+    const block_q6_K * rp = (const block_q6_K *) (wu + (int64_t) j * su);
+    const bool aligned4_0 = (((uintptr_t) rp) & 3u) == 0u;
+    const int  n_blk      = R / QK_K;
+
+    // Preload block 0 before quantizing act into shared memory so DRAM latency overlaps quantization.
+    q4p_q6k_raw raw0 = {};
+    if (live) {
+        raw0 = q4p_q6k_issue_load(rp, l8, aligned4_0);
+    }
+
+    const int n_q8 = R / QK8_1;
+    for (int idx = warp; idx < T * n_q8; idx += Q4P_UP_WARPS) {
+        const int    t    = idx / n_q8;
+        const int    b    = idx - t * n_q8;
+        const float  xi   = act[(int64_t) t * R + b * QK8_1 + lane];
+        const float  amax = warp_reduce_max<QK8_1>(fabsf(xi));
+        const float  d    = amax / 127.0f;
+        const int8_t q    = amax == 0.0f ? 0 : (int8_t) roundf(xi / d);
+        const uint32_t b0 = (uint8_t) q;
+        const uint32_t b1 = __shfl_down_sync(0xFFFFFFFFu, b0, 1);
+        const uint32_t b2 = __shfl_down_sync(0xFFFFFFFFu, b0, 2);
+        const uint32_t b3 = __shfl_down_sync(0xFFFFFFFFu, b0, 3);
+        if ((lane & 3) == 0) {
+            act_qs_s[t * (R / 4) + b * 8 + (lane >> 2)] = (int) (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+        }
+        if (lane == 0) {
+            act_d_s[t * n_q8 + b] = __half2float(__low2half(make_half2(d, 0.0f)));
+        }
+    }
+    if (threadIdx.x < T * hc) {
+        r_s[threadIdx.x] = r[threadIdx.x];
+    }
+    __syncthreads();
+
+    if (!live) {
+        return;
+    }
+
+    float g[T];
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        g[t] = 0.0f;
+    }
+
+    q4p_q6k_dot_block_q8<T>(raw0, aligned4_0, l8, act_qs_s, act_d_s, R, 0, g);
+
+#pragma unroll 1
+    for (int b = 1; b < n_blk; ++b) {
+        const block_q6_K * bp = rp + b;
+        const bool aligned4_b = (((uintptr_t) bp) & 3u) == 0u;
+        const q4p_q6k_raw raw = q4p_q6k_issue_load(bp, l8, aligned4_b);
+        q4p_q6k_dot_block_q8<T>(raw, aligned4_b, l8, act_qs_s, act_d_s, R, b, g);
+    }
+
+    // Sequential stream reduction (s = 0..3) matching dsv4_hc_pre_f32<true> bit-for-bit.
+    const float wnj = wn[j];
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        const float xnv = q4p_hc_opaque((x[(int64_t) t * hc * n_embd + j] * r_s[t * hc + s]) * wnj);
+        const float wv  = 1.0f / (1.0f + expf(-q4p_hc_opaque(g[t])));
+        const float x0  = __shfl_sync(0xFFFFFFFFu, xnv,  0);
+        const float w0  = __shfl_sync(0xFFFFFFFFu, wv,   0);
+        const float x1  = __shfl_sync(0xFFFFFFFFu, xnv,  8);
+        const float w1  = __shfl_sync(0xFFFFFFFFu, wv,   8);
+        const float x2  = __shfl_sync(0xFFFFFFFFu, xnv, 16);
+        const float w2  = __shfl_sync(0xFFFFFFFFu, wv,  16);
+        const float x3  = __shfl_sync(0xFFFFFFFFu, xnv, 24);
+        const float w3  = __shfl_sync(0xFFFFFFFFu, wv,  24);
+        if (lane == t) {
+            float sum = 0.0f;
+            sum += x0 * w0;
+            sum += x1 * w1;
+            sum += x2 * w2;
+            sum += x3 * w3;
+            dst[(int64_t) t * n_embd + i] = out_scale * sum;
+        }
+    }
+
+    if constexpr (Q != 0) {
+        static_assert(32 % Q4P_UP_WARPS == 0, "two or more CTAs per q8 block");
+        constexpr unsigned int n_cta = 32 / Q4P_UP_WARPS;
+        __shared__ unsigned int last_s;
+        const int blk = blockIdx.x * Q4P_UP_WARPS / 32;
+        __threadfence();
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            unsigned int * cnt = q4p_up_arrive + cnt_off;
+            const unsigned int old = atomicAdd(&cnt[blk], 1u);
+            last_s = old == n_cta - 1;
+            if (old == n_cta - 1) {
+                cnt[blk] = 0u;
+            }
+        }
+        __syncthreads();
+        if (last_s) {
+            __threadfence();
+            for (int t = warp; t < T; t += Q4P_UP_WARPS) {
+                const float xi = __ldcg(dst + (int64_t) t * n_embd + blk * 32 + lane);
+                q4p_up_q8_block<Q == 2>(xi, q8 + (int64_t) t * (n_embd / QK8_1) + blk, lane);
+            }
+        }
+    }
+}
+
+static void q4p_log_down_once(int T, int n_embd, int R, int hc_inj, bool folded, bool aligned4, bool exact) {
     static std::atomic<bool> logged{false};
     if (!logged.load(std::memory_order_relaxed) && !logged.exchange(true, std::memory_order_relaxed)) {
-        GGML_LOG_INFO("[Q4P-HC] dsv4_hc_up Q6_K active (T=%d, n_embd=%d, R=%d, q8_out=%d)\n",
-                T, n_embd, R, q8_out ? 1 : 0);
+        GGML_LOG_INFO("[Q4P-HC] dsv4_hc_down Q8_0 active (T=%d, n_embd=%d, R=%d, inject=%d, folded=%d, aligned4=%d, exact=%d)\n",
+                T, n_embd, R, hc_inj != 0 ? 1 : 0, folded ? 1 : 0, aligned4 ? 1 : 0, exact ? 1 : 0);
+    }
+}
+
+static void q4p_log_up_once(int T, int n_embd, int R, bool q8_out, bool exact) {
+    static std::atomic<bool> logged{false};
+    if (!logged.load(std::memory_order_relaxed) && !logged.exchange(true, std::memory_order_relaxed)) {
+        GGML_LOG_INFO("[Q4P-HC] dsv4_hc_up Q6_K active (T=%d, n_embd=%d, R=%d, q8_out=%d, exact=%d)\n",
+                T, n_embd, R, q8_out ? 1 : 0, exact ? 1 : 0);
     }
 }
 
@@ -762,42 +1074,56 @@ static void q4p_down_q8_launch(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     const int slot     = n_rb <= Q4P_CNT_RB ? q4p_down_cnt_slot(ctx) : -1;
     const int cnt_off  = slot >= 0 ? slot * Q4P_CNT_RB : -1;
 
-    q4p_log_down_once(T, n_embd, R, hc_inj, hpost != nullptr, aligned4);
+    const bool exact = ggml_cuda_q4p_hc_exact_enabled();
+    q4p_log_down_once(T, n_embd, R, hc_inj, hpost != nullptr, aligned4, exact);
 
     cudaStream_t stream = ctx.stream();
     ggml_cuda_pool_alloc<float> P(ctx.pool(), (size_t) n_chunks * n_rows * T);
     ggml_cuda_pool_alloc<float> ssq(ctx.pool(), (size_t) (cnt_off >= 0 ? n_rb : 1) * n_chunks * T);
     const dim3 grid(n_rb, n_chunks, 1);
 
-    auto launch = [&](auto fold, auto aligned) {
+    auto launch = [&](auto fold, auto aligned, auto ex) {
         constexpr bool F = decltype(fold)::value;
         constexpr bool A = decltype(aligned)::value;
-        q4p_down_partial_q8<T, F, A><<<grid, Q4P_DOWN_WARPS * WARP_SIZE, 0, stream>>>(
+        constexpr bool E = decltype(ex)::value;
+        q4p_down_partial_q8<T, F, A, E><<<grid, Q4P_DOWN_WARPS * WARP_SIZE, 0, stream>>>(
             (const float *) x->data, (const float *) wn->data,
             (const char *) wd->data, wd->nb[1],
             wi ? (const char *) wi->data : nullptr, wi ? wi->nb[1] : 0,
             R, n_rows, hc_dim, P.get(), ssq.get(),
             cnt_off, n_embd, eps, lo_scale, inj_scale, (float *) dst->data, pf);
     };
-    if (hpost != nullptr) {
-        if (aligned4) {
-            launch(std::true_type{}, std::true_type{});
+    auto launch_fa = [&](auto ex) {
+        if (hpost != nullptr) {
+            if (aligned4) {
+                launch(std::true_type{}, std::true_type{}, ex);
+            } else {
+                launch(std::true_type{}, std::false_type{}, ex);
+            }
         } else {
-            launch(std::true_type{}, std::false_type{});
+            if (aligned4) {
+                launch(std::false_type{}, std::true_type{}, ex);
+            } else {
+                launch(std::false_type{}, std::false_type{}, ex);
+            }
         }
+    };
+    if (exact) {
+        launch_fa(std::true_type{});
     } else {
-        if (aligned4) {
-            launch(std::false_type{}, std::true_type{});
-        } else {
-            launch(std::false_type{}, std::false_type{});
-        }
+        launch_fa(std::false_type{});
     }
     CUDA_CHECK(cudaGetLastError());
 
     if (cnt_off < 0) {
         const int n_out = (n_rows + hc) * T;
-        q4p_down_finish<<<(n_out + 255) / 256, 256, 0, stream>>>(
-            P.get(), ssq.get(), T, R, hc_inj, hc, n_embd, eps, lo_scale, inj_scale, (float *) dst->data);
+        if (exact) {
+            q4p_down_finish<true><<<(n_out + 255) / 256, 256, 0, stream>>>(
+                P.get(), ssq.get(), T, R, hc_inj, hc, n_embd, eps, lo_scale, inj_scale, (float *) dst->data);
+        } else {
+            q4p_down_finish<false><<<(n_out + 255) / 256, 256, 0, stream>>>(
+                P.get(), ssq.get(), T, R, hc_inj, hc, n_embd, eps, lo_scale, inj_scale, (float *) dst->data);
+        }
         CUDA_CHECK(cudaGetLastError());
     }
 }
@@ -822,25 +1148,42 @@ static void q4p_up_q6k_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     GGML_ASSERT(wu->type == GGML_TYPE_Q6_K && ((uintptr_t) wu->data) % 2 == 0 && wu->nb[1] % 2 == 0);
     GGML_ASSERT(R >= QK_K && R <= Q4P_UP_MAX_R && R % QK_K == 0);
 
-    const size_t smem = (size_t) R * T * sizeof(float);
+    const bool   exact = ggml_cuda_q4p_hc_exact_enabled();
+    const size_t smem  = exact
+        ? (size_t) T * ((size_t) R + (size_t) (R / QK8_1) * sizeof(float))
+        : (size_t) R * T * sizeof(float);
     GGML_ASSERT(smem <= 48 * 1024);
 
-    q4p_log_up_once(T, n_embd, R, q8 != nullptr);
+    q4p_log_up_once(T, n_embd, R, q8 != nullptr, exact);
     const dim3 grid((n_embd + Q4P_UP_WARPS - 1) / Q4P_UP_WARPS);
     const dim3 block(Q4P_UP_WARPS * WARP_SIZE);
 
     if (q8 == nullptr) {
-        q4p_up_gate_q6k<T, 0><<<grid, block, smem, ctx.stream()>>>(
-            (const float *) x->data, (const float *) wn->data, act, r,
-            (const char *) wu->data, wu->nb[1], n_embd, R, out_scale, (float *) dst->data, nullptr, 0);
+        if (exact) {
+            q4p_up_gate_q6k_exact<T, 0><<<grid, block, smem, ctx.stream()>>>(
+                (const float *) x->data, (const float *) wn->data, act, r,
+                (const char *) wu->data, wu->nb[1], n_embd, R, out_scale, (float *) dst->data, nullptr, 0);
+        } else {
+            q4p_up_gate_q6k<T, 0><<<grid, block, smem, ctx.stream()>>>(
+                (const float *) x->data, (const float *) wn->data, act, r,
+                (const char *) wu->data, wu->nb[1], n_embd, R, out_scale, (float *) dst->data, nullptr, 0);
+        }
     } else {
         const int slot = q4p_up_cnt_slot(ctx);
         GGML_ASSERT(slot >= 0 && n_embd % QK8_1 == 0 && n_embd / QK8_1 <= Q4P_UP_CNT);
-        auto kernel = swizzle ? q4p_up_gate_q6k<T, 2> : q4p_up_gate_q6k<T, 1>;
-        kernel<<<grid, block, smem, ctx.stream()>>>(
-            (const float *) x->data, (const float *) wn->data, act, r,
-            (const char *) wu->data, wu->nb[1], n_embd, R, out_scale, (float *) dst->data,
-            (block_q8_1 *) q8, slot * Q4P_UP_CNT);
+        if (exact) {
+            auto kernel = swizzle ? q4p_up_gate_q6k_exact<T, 2> : q4p_up_gate_q6k_exact<T, 1>;
+            kernel<<<grid, block, smem, ctx.stream()>>>(
+                (const float *) x->data, (const float *) wn->data, act, r,
+                (const char *) wu->data, wu->nb[1], n_embd, R, out_scale, (float *) dst->data,
+                (block_q8_1 *) q8, slot * Q4P_UP_CNT);
+        } else {
+            auto kernel = swizzle ? q4p_up_gate_q6k<T, 2> : q4p_up_gate_q6k<T, 1>;
+            kernel<<<grid, block, smem, ctx.stream()>>>(
+                (const float *) x->data, (const float *) wn->data, act, r,
+                (const char *) wu->data, wu->nb[1], n_embd, R, out_scale, (float *) dst->data,
+                (block_q8_1 *) q8, slot * Q4P_UP_CNT);
+        }
     }
     CUDA_CHECK(cudaGetLastError());
 }
