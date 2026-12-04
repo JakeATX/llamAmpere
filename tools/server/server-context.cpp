@@ -6915,13 +6915,23 @@ private:
             return p;
         }
         llama_pos f = p;
+        bool settled = false;
         for (int i = 0; i < 4; ++i) { // the two caches share sink/group, so this settles after one round
             const llama_pos g = ctx_dft ? llama_sj_kvarn_rm_floor(ctx_dft, seq_id, llama_sj_kvarn_rm_floor(ctx_tgt, seq_id, f))
                                         : llama_sj_kvarn_rm_floor(ctx_tgt, seq_id, f);
             if (g == f) {
+                settled = true;
                 break;
             }
             f = g;
+        }
+        if (!settled && ctx_dft) {
+            // fork (Q4ARCH-G4): an offset draft SJ-KVaRN grid can fail to converge in 4 rounds; cutting at or below
+            // the draft sequence's start resets the draft cleanly to empty while aligning to the target's grid floor
+            const llama_pos p0_dft = llama_memory_seq_pos_min(llama_get_memory(ctx_dft), seq_id);
+            if (p0_dft >= 0) {
+                f = llama_sj_kvarn_rm_floor(ctx_tgt, seq_id, std::min(f, p0_dft));
+            }
         }
         return f;
     }
@@ -9341,7 +9351,8 @@ private:
                         slot.state = SLOT_STATE_PROCESSING_PROMPT;
 
                         // [MTPPROMPT] the MTP drafter may limit its prompt catch-up to the tail (LLAMA_MTP_PROMPT_KEEP)
-                        common_speculative_set_prompt_len(slot.spec, slot.id, (int32_t) input_tokens.size());
+                        // fork (Q4ARCH-G4): use pos_next() so M-RoPE media chunks count positions, not raw tokens
+                        common_speculative_set_prompt_len(slot.spec, slot.id, (int32_t) input_tokens.pos_next());
 
                         // [VISSPEC] an M-RoPE target's image leaves a gap the draft cache cannot hold (find_slot fails on
                         // the text after it): run a prompt with media without the drafter and drop the slot's draft
@@ -10590,7 +10601,7 @@ private:
         // PP-1: defer only the final device handoff until the refill starts.
         const bool pp_overlap = spec && ctx_dft && llama_prompt_overlap_enabled();
         const bool media_slot = std::any_of(slots.begin(), slots.end(), [](const server_slot & s) { return s.spec_media; });
-        const bool handoff_on = spec && ctx_dft && !media_slot && common_speculative_handoff_enabled(spec.get()) && batch.view.size() > 3072 &&
+        const bool single_seq_prompt = batch.view.size() > 0 &&
                 std::all_of(batch.view.tokens.begin(), batch.view.tokens.end(), [&](const auto & token) {
                     return token.seq_ids_extra.empty() && token.seq_id == batch.view.tokens.front().seq_id;
                 }) && std::any_of(slots.begin(), slots.end(), [](const server_slot & slot) {
@@ -10598,6 +10609,42 @@ private:
                 }) && std::none_of(slots.begin(), slots.end(), [](const server_slot & slot) {
                     return slot.state == SLOT_STATE_GENERATING;
                 });
+        // fork (Q4ARCH-G4): LLAMA_MTP_PROMPT_INGRAPH=1: run Qwen4exp MTP prompt K/V pass inside target ubatch graph
+        struct ingraph_guard {
+            common_speculative * spec = nullptr;
+            bool active = false;
+            void finish(bool ok) {
+                if (active) {
+                    active = false;
+                    common_speculative_ingraph_end(spec, ok);
+                }
+            }
+            ~ingraph_guard() { finish(false); }
+        } ingraph;
+        bool ingraph_on = false;
+        if (spec && ctx_dft && !media_slot && !batch.has_embd() && single_seq_prompt && !(ckpt_armed && ckpt_needs_dft())) {
+            bool all_prompt = true;
+            const llama_pos pos0 = batch.view.tokens.front().pos[0];
+            for (int32_t j = 0; j < batch.view.size(); ++j) {
+                if (!batch.tokens[off + j].is_prompt || batch.view.tokens[j].pos[0] != pos0 + j) {
+                    all_prompt = false;
+                    break;
+                }
+            }
+            if (all_prompt) {
+                ingraph_on = common_speculative_ingraph_begin(spec.get(),
+                        batch.view.tokens.front().seq_id,
+                        pos0,
+                        ckpt_armed ? batch.ckpt_spots.data() : nullptr,
+                        ckpt_armed ? (int32_t) batch.ckpt_spots.size() : 0);
+                if (ingraph_on) {
+                    ingraph.spec = spec.get();
+                    ingraph.active = true;
+                }
+            }
+        }
+        const bool handoff_on = !ingraph_on && spec && ctx_dft && !media_slot && common_speculative_handoff_enabled(spec.get()) && batch.view.size() > 3072 &&
+                single_seq_prompt;
         if (handoff_on) {
             handoff.spec = spec.get();
             handoff.ctx_dft = ctx_dft;
@@ -10728,6 +10775,10 @@ private:
             t_decode_pass += ggml_time_us() - t_decode_start;
             for (auto & s : slots) { s.spec_clock.exclude_end(); }
         }
+        if (ingraph_on) {
+            // fork (Q4ARCH-G4): finalize in-graph MTP prompt pass and pull final 1-row carry before checkpoints/drafting
+            ingraph.finish(ret == 0);
+        }
         if (!prefill_cancel_ids.empty()) {
             llama_set_ubatch_abort_callback(ctx_tgt, nullptr, nullptr);
             cancel_guard.ctx = nullptr;
@@ -10850,20 +10901,14 @@ private:
 
         const int64_t t_deferred_start = handoff.deferred_count ? ggml_time_us() : 0;
         // fork: grow draft scratch only for a large prompt, then return it before generation.
-        if (ctx_dft && batch.view.size() > 3072 &&
-                std::all_of(batch.view.tokens.begin(), batch.view.tokens.end(), [&](const auto & token) {
-                    return token.seq_ids_extra.empty() && token.seq_id == batch.view.tokens.front().seq_id;
-                }) && std::any_of(slots.begin(), slots.end(), [](const server_slot & slot) {
-                    return slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_DONE_PROMPT;
-                }) && std::none_of(slots.begin(), slots.end(), [](const server_slot & slot) {
-                    return slot.state == SLOT_STATE_GENERATING;
-                })) {
+        if (ctx_dft && !ingraph_on && batch.view.size() > 3072 &&
+                single_seq_prompt) {
             llama_set_decode_phase(ctx_dft, LLAMA_DECODE_PHASE_PROMPT);
         }
 
         // in-call checkpoints: catch the hybrid draft up to each captured target boundary before saving it.
         int32_t spec_processed = 0;
-        const bool spec_ranges = ckpt_armed && !media_slot && common_speculative_supports_process_range(spec.get());
+        const bool spec_ranges = ckpt_armed && !ingraph_on && !media_slot && common_speculative_supports_process_range(spec.get());
         if (ckpt_armed) {
             server_slot * cslot = nullptr;
             for (auto & s : slots) {
@@ -10923,6 +10968,15 @@ private:
                 }
                 if (spot_handed && !cslot->prompt.checkpoints.empty()) {
                     cslot->prompt.checkpoints.back().data_spec = handoff.spot_state[k];
+                } else if (ingraph_on && !cslot->prompt.checkpoints.empty() &&
+                        cslot->prompt.checkpoints.back().n_tokens == batch.ckpt_spots[k]) {
+                    // fork (Q4ARCH-G4): populate in-call checkpoint speculative carry from the captured 1-row device carry
+                    std::vector<uint8_t> ig_state;
+                    if (!common_speculative_ingraph_ckpt_state(spec.get(), cslot->id, (int32_t) k, ig_state)) {
+                        llama_state_seq_capture_select(ctx_tgt, -1, nullptr, nullptr);
+                        throw std::runtime_error("failed to read in-graph MTP checkpoint carry");
+                    }
+                    cslot->prompt.checkpoints.back().data_spec = std::move(ig_state);
                 }
                 if (k < batch.ckpt_branch.size() && batch.ckpt_branch[k] && !cslot->prompt.checkpoints.empty() &&
                         cslot->prompt.checkpoints.back().n_tokens == batch.ckpt_spots[k]) {
@@ -10941,7 +10995,7 @@ private:
         // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
         //       for now, always re-evaluate for simplicity
         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
-        if (spec) {
+        if (spec && !ingraph_on) {
             bool ok = spec_early_ok;
             LLAMA_HOSTPROF_SCOPE("srv.spec_process");
             if (!spec_processed_early) {

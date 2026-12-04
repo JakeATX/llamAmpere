@@ -115,6 +115,17 @@ LLAMA_API int llama_mtp_handoff_decode(struct llama_context * draft, struct llam
 // These calls keep helper hidden rows on device; get_embeddings_nextn does not return their output.
 LLAMA_API bool llama_mtp_device_feedback_init(struct llama_context * draft);
 LLAMA_API int llama_mtp_device_feedback_decode(struct llama_context * draft, struct llama_batch batch, bool use_previous);
+
+// fork (Q4ARCH-G4): LLAMA_MTP_PROMPT_INGRAPH=1: run the Qwen4exp MTP K/V prompt pass inside the target ubatch graph
+// and crop skipped chunks before prompt_len - W down to the single carry row.
+LLAMA_API bool llama_mtp_ingraph_can_use(struct llama_context * target, struct llama_context * draft);
+LLAMA_API bool llama_mtp_ingraph_begin(struct llama_context * target, struct llama_context * draft,
+        llama_seq_id seq_id, llama_pos pos0, int64_t keep_from, const float * carry_host,
+        const llama_pos * ckpt_spots, int32_t n_ckpt_spots);
+LLAMA_API void llama_mtp_ingraph_end(struct llama_context * target, bool ok, float * carry_out,
+        int32_t * n_skipped_out, int32_t * n_kept_out);
+LLAMA_API bool llama_mtp_ingraph_ckpt_carry(struct llama_context * target, int32_t idx, float * carry_out);
+LLAMA_API void llama_mtp_ingraph_reset(struct llama_context * target, llama_seq_id seq_id);
 // [RTPORT] LLAMA_MTP_PIPELINE=1 (needs feedback): queue a 1-row helper step whose token is published later, so the
 // next guess step is already on the card while the host samples the current one.
 // pipe_decode with defer=false publishes batch.token[0] itself; with defer=true the step waits on the card for

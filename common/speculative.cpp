@@ -31,6 +31,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cassert>
+#include <cerrno>
 #include <cmath>
 #include <condition_variable>
 #include <cstdlib>
@@ -279,6 +280,10 @@ struct common_speculative_impl {
 
     virtual bool process(const llama_batch & batch) = 0;
     virtual bool process_range(const llama_batch & batch, int32_t output_offset) { return output_offset == 0 && process(batch); }
+    // fork (Q4ARCH-G4): in-graph MTP prompt pass hooks
+    virtual bool ingraph_begin(llama_seq_id /*seq_id*/, llama_pos /*pos0*/, const llama_pos * /*ckpt_spots*/, int32_t /*n_ckpt_spots*/) { return false; }
+    virtual void ingraph_end(bool /*ok*/) {}
+    virtual bool ingraph_ckpt_state(llama_seq_id /*seq_id*/, int32_t /*idx*/, std::vector<uint8_t> & /*data*/) const { return false; }
     virtual bool can_pipe_process(int32_t /*n_tokens*/) const { return false; }
     virtual bool is_pipe_dflash() const { return false; }
     // VERIFY-PRESTAGE: draft rows of seq_id that the last verify decode replaced in place (read once; 0 = none)
@@ -3270,11 +3275,22 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     // KV then starts contiguously at the first chunk that reaches the last W prompt positions (no holes, so a checkpoint holds
     // only positions really processed), and only the target-row carry moves on. -1 (default) = process every prompt row.
     int32_t prompt_keep = -1;
+    bool prompt_ingraph = false; // fork (Q4ARCH-G4): LLAMA_MTP_PROMPT_INGRAPH=1 (requires prompt_keep >= 0)
+    llama_seq_id ingraph_active_seq = -1;
     std::vector<int32_t> prompt_len_hint;
+    std::vector<uint8_t> prompt_skip_logged;
+    std::vector<size_t>  prompt_skipped_seq;
+    std::vector<uint8_t> prompt_ingraph_logged;
     size_t n_prompt_skipped = 0;
     void set_prompt_len(llama_seq_id seq_id, int32_t n_prompt) override {
         if (seq_id >= 0 && seq_id < (llama_seq_id) prompt_len_hint.size()) {
             prompt_len_hint[seq_id] = n_prompt;
+            prompt_skip_logged[seq_id] = 0;
+            prompt_skipped_seq[seq_id] = 0;
+            prompt_ingraph_logged[seq_id] = 0;
+            if (prompt_ingraph) {
+                llama_mtp_ingraph_reset(params.ctx_tgt, seq_id);
+            }
         }
     }
     common_speculative_cdepth_model cd_model;
@@ -3405,10 +3421,40 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         n_embd = llama_model_n_embd_nextn(llama_get_model(ctx_dft));
         {
             prompt_len_hint.assign(n_seq, -1);
+            prompt_skip_logged.assign(n_seq, 0);
+            prompt_skipped_seq.assign(n_seq, 0);
+            prompt_ingraph_logged.assign(n_seq, 0);
+            // fork (Q4ARCH-G4): strict integer parse for LLAMA_MTP_PROMPT_KEEP (reject non-numeric loudly)
             const char * e = getenv("LLAMA_MTP_PROMPT_KEEP");
-            prompt_keep = e && *e ? std::max(-1, atoi(e)) : -1;
+            prompt_keep = -1;
+            if (e && *e) {
+                char * end = nullptr;
+                errno = 0;
+                const long long v = std::strtoll(e, &end, 10);
+                if (errno == ERANGE || end == e || *end != '\0' || v < -1 || v > INT32_MAX) {
+                    LOG_ERR("%s: [MTPPROMPT] invalid LLAMA_MTP_PROMPT_KEEP='%s' (expected integer >= -1); disabling\n", __func__, e);
+                } else {
+                    prompt_keep = (int32_t) v;
+                }
+            }
+            const char * ig = getenv("LLAMA_MTP_PROMPT_INGRAPH");
+            bool ig_req = false;
+            if (ig && *ig) {
+                if (std::strcmp(ig, "1") == 0) {
+                    ig_req = true;
+                } else if (std::strcmp(ig, "0") != 0) {
+                    LOG_ERR("%s: [MTPPROMPT] invalid LLAMA_MTP_PROMPT_INGRAPH='%s' (expected 0 or 1); disabling\n", __func__, ig);
+                }
+            }
             if (prompt_keep >= 0) {
                 LOG_INF("%s: [MTPPROMPT] MTP prompt catch-up limited to the last %d prompt positions\n", __func__, prompt_keep);
+            }
+            if (ig_req) {
+                if (prompt_keep < 0) {
+                    LOG_WRN("%s: [MTPPROMPT] LLAMA_MTP_PROMPT_INGRAPH=1 requires LLAMA_MTP_PROMPT_KEEP >= 0; staying off\n", __func__);
+                } else {
+                    prompt_ingraph = true;
+                }
             }
         }
         GGML_ASSERT(n_embd == llama_model_n_embd_nextn(llama_get_model(ctx_tgt)) &&
@@ -3489,6 +3535,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         // fork: Stage prompt hidden rows once, then feed the logical catch-up batch by backend copies.
         prefill_device = !is_mem_shared && !chain_heads && llama_mtp_prefill_init(ctx_tgt);
         handoff = !is_mem_shared && !chain_heads && !prefill_device && llama_mtp_handoff_init(ctx_tgt);
+        if (prompt_ingraph) {
+            // fork (Q4ARCH-G4): verify model/context eligibility for in-graph MTP prompt pass
+            prompt_ingraph = !is_mem_shared && !chain_heads && llama_mtp_ingraph_can_use(ctx_tgt, ctx_dft);
+            if (prompt_ingraph) {
+                LOG_INF("%s: [MTP-INGRAPH] in-graph MTP prompt pass enabled (LLAMA_MTP_PROMPT_INGRAPH=1, keep=%d)\n",
+                        __func__, prompt_keep);
+            } else {
+                LOG_WRN("%s: [MTP-INGRAPH] LLAMA_MTP_PROMPT_INGRAPH=1 ineligible for this model/context; falling back\n", __func__);
+            }
+        }
         prefill_overlap = prefill_overlap || prefill_device;
         if (prefill_device) {
             std::memset(batch.embd, 0, (size_t) batch_capacity * n_embd * sizeof(float));
@@ -3928,6 +3984,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         drop_deferred_from(seq_id, 0);
         llama_mtp_prefill_reset(params.ctx_tgt, seq_id);
+        if (prompt_ingraph) {
+            llama_mtp_ingraph_reset(params.ctx_tgt, seq_id);
+        }
         std::memcpy(pending_h[seq_id].data(), data.data() + sizeof(header), row_bytes);
         if (use_dev_h_nextn) {
             dev_carry_valid[seq_id] = 0;
@@ -3989,6 +4048,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         defer_on_dev = false;
         defer_state_row.clear();
         dev_ring_mask = 0;
+        if (prompt_ingraph) {
+            llama_mtp_ingraph_reset(params.ctx_tgt, seq_id);
+        }
         if (data.empty()) {
             std::fill(pending_h[seq_id].begin(), pending_h[seq_id].end(), 0.0f);
             if (use_dev_h_nextn) {
@@ -4098,13 +4160,117 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
         const llama_pos pos_max = std::max(pos_max_mem, pos_max_defer);
 
-        if (pos_max < N - 1 && !is_mem_shared) {
+        const bool intentionally_empty = prompt_keep == 0 &&
+                seq_id >= 0 && seq_id < (llama_seq_id) prompt_skipped_seq.size() && prompt_skipped_seq[seq_id] > 0;
+        if (seq_id >= 0 && seq_id < (llama_seq_id) prompt_skipped_seq.size()) {
+            prompt_skipped_seq[seq_id] = 0;
+        }
+        if (pos_max < N - 1 && !is_mem_shared && !intentionally_empty) {
             SPC_WRN("ctx_dft pos_max=%d < N-1=%d - "
                     "process() hook may not have run on every prefill ubatch "
                     "(need_embd / logits=1 on every prompt position?). "
                     "Drafts may degrade.\n",
                     (int) pos_max, N - 1);
         }
+    }
+
+    // fork (Q4ARCH-G4): arm/commit/checkpoint hooks for in-graph MTP prompt pass
+    bool ingraph_begin(llama_seq_id seq_id, llama_pos pos0, const llama_pos * ckpt_spots, int32_t n_ckpt_spots) override {
+        if (!prompt_ingraph || prompt_keep < 0 || is_mem_shared || chain_heads ||
+                seq_id < 0 || seq_id >= (llama_seq_id) n_seq || pos0 < 0 || prompt_len_hint[seq_id] <= 0) {
+            return false;
+        }
+        auto * ctx_tgt = this->params.ctx_tgt;
+        auto * ctx_dft = this->params.ctx_dft;
+        if (!llama_mtp_ingraph_can_use(ctx_tgt, ctx_dft)) {
+            return false;
+        }
+        if (pos0 == 0) {
+            std::fill(pending_h[seq_id].begin(), pending_h[seq_id].end(), 0.0f);
+            if (use_dev_h_nextn) {
+                dev_carry_valid[seq_id] = 0;
+                pending_h_host_valid[seq_id] = 1;
+            }
+        }
+        auto * mem_dft = llama_get_memory(ctx_dft);
+        const llama_pos pos_max_pre = llama_memory_seq_pos_max(mem_dft, seq_id);
+        if (pos_max_pre >= pos0) {
+            SPC_WRN("stale draft KV for seq %d at ingraph_begin: pos_max %d >= batch start %d, trimming\n",
+                    (int) seq_id, (int) pos_max_pre, (int) pos0);
+        }
+        if (!llama_memory_seq_rm(mem_dft, seq_id, pos0, -1)) {
+            SPC_ERR("failed to trim draft memory for sequence %d from position %d\n", (int) seq_id, (int) pos0);
+            return false;
+        }
+        if (defer_enabled && !defer.tok.empty()) {
+            drop_deferred_from(seq_id, pos0);
+            if (!defer.tok.empty() && !flush_deferred()) {
+                return false;
+            }
+            if (!defer.tok.empty()) {
+                return false;
+            }
+        }
+        if (pos0 > 0) {
+            ensure_host_carry(seq_id);
+        }
+        const int64_t keep_from = std::max<int64_t>(0, (int64_t) prompt_len_hint[seq_id] - (int64_t) prompt_keep);
+        if (!llama_mtp_ingraph_begin(ctx_tgt, ctx_dft, seq_id, pos0, keep_from,
+                pending_h[seq_id].data(), ckpt_spots, n_ckpt_spots)) {
+            return false;
+        }
+        ingraph_active_seq = seq_id;
+        return true;
+    }
+
+    void ingraph_end(bool ok) override {
+        if (ingraph_active_seq < 0) {
+            return;
+        }
+        const llama_seq_id seq_id = ingraph_active_seq;
+        ingraph_active_seq = -1;
+        auto * ctx_tgt = this->params.ctx_tgt;
+        int32_t n_skip = 0;
+        int32_t n_keep = 0;
+        llama_mtp_ingraph_end(ctx_tgt, ok, ok ? pending_h[seq_id].data() : nullptr, &n_skip, &n_keep);
+        if (ok) {
+            verify_h_rows[seq_id] = 0;
+            verify_h_beg[seq_id] = -1;
+            if (use_dev_h_nextn) {
+                dev_carry_valid[seq_id] = 0;
+                pending_h_host_valid[seq_id] = 1;
+            }
+            n_prompt_skipped += (size_t) n_skip;
+            prompt_skipped_seq[seq_id] += (size_t) n_skip;
+            if (!prompt_ingraph_logged[seq_id] && (n_skip > 0 || n_keep > 0)) {
+                prompt_ingraph_logged[seq_id] = 1;
+                LOG_INF("[MTP-INGRAPH] engaged seq=%d: prompt=%d, keep=%d (skipped=%d, kept_ingraph=%d)\n",
+                        (int) seq_id, prompt_len_hint[seq_id], prompt_keep, n_skip, n_keep);
+            }
+        } else {
+            llama_mtp_ingraph_reset(ctx_tgt, seq_id);
+        }
+    }
+
+    bool ingraph_ckpt_state(llama_seq_id seq_id, int32_t idx, std::vector<uint8_t> & data) const override {
+        if (!prompt_ingraph || seq_id < 0 || seq_id >= (llama_seq_id) n_seq || n_embd <= 0) {
+            return false;
+        }
+        std::vector<float> carry((size_t) n_embd);
+        if (!llama_mtp_ingraph_ckpt_carry(params.ctx_tgt, idx, carry.data())) {
+            return false;
+        }
+        const common_speculative_adaptive ctrl = adaptive ? adaptive_ctrl[seq_id] : common_speculative_adaptive();
+        const uint32_t header[] = {
+            0x3150544d, (uint32_t) n_embd, 0u,
+            (uint32_t) ctrl.n_cur, (uint32_t) ctrl.n_climb, (uint32_t) ctrl.n_drop,
+            (uint32_t) n_last[seq_id], (adaptive ? 1u : 0u) | (defer_enabled ? 2u : 0u),
+        };
+        const size_t row_bytes = (size_t) n_embd * sizeof(float);
+        data.resize(sizeof(header) + row_bytes);
+        std::memcpy(data.data(), header, sizeof(header));
+        std::memcpy(data.data() + sizeof(header), carry.data(), row_bytes);
+        return true;
     }
 
     bool process(const llama_batch & batch_in) override {
@@ -4213,11 +4379,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                         llama_memory_seq_pos_max(llama_get_memory(ctx_dft), s0) < 0 &&
                         !(defer_enabled && !defer.tok.empty());
             if (skip_call) {
-                if (n_prompt_skipped == 0) {
-                    LOG_INF("[MTPPROMPT] engaged: prompt %d, MTP catch-up starts at the first chunk reaching position %lld\n",
-                            n_prompt, (long long) n_prompt - prompt_keep);
+                if (!prompt_skip_logged[s0]) {
+                    prompt_skip_logged[s0] = 1;
+                    LOG_INF("[MTPPROMPT] engaged seq=%d: prompt %d, MTP catch-up starts at the first chunk reaching position %lld\n",
+                            (int) s0, n_prompt, (long long) n_prompt - prompt_keep);
                 }
                 n_prompt_skipped += (size_t) n_tokens;
+                prompt_skipped_seq[s0] += (size_t) n_tokens;
             }
         }
         // if kv is shared with target (e.g Gemma4), then we can skip this catch-up decode
@@ -7853,6 +8021,30 @@ bool common_speculative_handoff_enabled(const common_speculative * spec) {
         const auto * mtp = dynamic_cast<const common_speculative_impl_draft_mtp *>(impl.get());
         return mtp && mtp->handoff;
     });
+}
+
+// fork (Q4ARCH-G4): in-graph MTP prompt pass C wrappers (single draft-mtp impl only)
+bool common_speculative_ingraph_begin(common_speculative * spec, llama_seq_id seq_id, llama_pos pos0,
+        const llama_pos * ckpt_spots, int32_t n_ckpt_spots) {
+    if (!spec || spec->impls.size() != 1 || !common_speculative_supports_process_range(spec)) {
+        return false;
+    }
+    return spec->impls[0]->ingraph_begin(seq_id, pos0, ckpt_spots, n_ckpt_spots);
+}
+
+void common_speculative_ingraph_end(common_speculative * spec, bool ok) {
+    if (!spec || spec->impls.size() != 1) {
+        return;
+    }
+    spec->impls[0]->ingraph_end(ok);
+}
+
+bool common_speculative_ingraph_ckpt_state(const common_speculative * spec, llama_seq_id seq_id, int32_t idx,
+        std::vector<uint8_t> & data) {
+    if (!spec || spec->impls.size() != 1) {
+        return false;
+    }
+    return spec->impls[0]->ingraph_ckpt_state(seq_id, idx, data);
 }
 
 bool common_speculative_process_range(common_speculative * spec, const common_batch & batch, int32_t first, int32_t count) {

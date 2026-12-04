@@ -6770,6 +6770,245 @@ int llama_mtp_device_feedback_decode(llama_context * draft, llama_batch batch, b
     return draft ? draft->mtp_device_feedback_decode(batch, use_previous) : -4;
 }
 
+// fork (Q4ARCH-G4): LLAMA_MTP_PROMPT_INGRAPH=1: run the Qwen4exp MTP K/V prompt pass inside the target ubatch graph
+bool llama_context::mtp_ingraph_can_use(const llama_context & draft) const {
+    const int il_mtp = (int) model.hparams.n_layer();
+    if (&model != &draft.model || model.arch != LLM_ARCH_QWEN4EXP || model.hparams.n_layer_nextn != 1 ||
+            model.hparams.n_embd_nextn() == 0 || model.no_alloc() || model.n_devices() > 1 ||
+            model.split_mode() == LLAMA_SPLIT_MODE_TENSOR || draft.draft_one_card_dev != nullptr ||
+            model.n_layer_loop_slots != 0 || il_mtp >= (int) model.layers.size() ||
+            !model.layers[il_mtp].nextn.eh_proj || !model.layers[il_mtp].nextn.enorm || !model.layers[il_mtp].nextn.hnorm ||
+            model.dev_layer(il_mtp) != model.dev_output() ||
+            cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT || draft.cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP ||
+            cparams.training || cparams.embeddings || cparams.pipeline_parallel ||
+            cparams.pooling_type != LLAMA_POOLING_TYPE_NONE ||
+            draft.cparams.training || draft.cparams.embeddings || draft.cparams.ctx_other == this ||
+            cparams.offload_kqv != draft.cparams.offload_kqv ||
+            (loras && !loras->empty()) || (draft.loras && !draft.loras->empty()) ||
+            cparams.rope_freq_base != draft.cparams.rope_freq_base || cparams.rope_freq_scale != draft.cparams.rope_freq_scale ||
+            cparams.yarn_ext_factor != draft.cparams.yarn_ext_factor || cparams.yarn_attn_factor != draft.cparams.yarn_attn_factor ||
+            cparams.yarn_beta_fast != draft.cparams.yarn_beta_fast || cparams.yarn_beta_slow != draft.cparams.yarn_beta_slow ||
+            cparams.n_ctx_orig_yarn != draft.cparams.n_ctx_orig_yarn) {
+        return false;
+    }
+    ggml_backend_dev_props props = {};
+    ggml_backend_dev_get_props(model.dev_output(), &props);
+    const char * kv_only_env = getenv("LLAMA_MTP_UPDATE_KV_ONLY");
+    if (props.type == GGML_BACKEND_DEVICE_TYPE_CPU || (kv_only_env && strcmp(kv_only_env, "0") == 0)) {
+        return false;
+    }
+    const auto * mem_dft = dynamic_cast<const llama_memory_hybrid_idx *>(draft.memory.get());
+    if (!mem_dft || !mem_dft->get_mem_attn() || mem_dft->get_mem_attn()->get_n_stream() != 1 ||
+            (mem_dft->get_mem_idx() && mem_dft->get_mem_idx()->get_n_stream() != 1)) {
+        return false;
+    }
+    const auto * kv_dft = mem_dft->get_mem_attn();
+    if (kv_dft->is_sj_kvarn()) {
+        if (cparams.n_ubatch > draft.cparams.n_ubatch) {
+            return false;
+        }
+        const uint32_t dft_grid = kv_dft->get_sj_kvarn_split_grid();
+        if (dft_grid > 0) {
+            const auto * kv_tgt = llama_sj_kvarn_cache(memory.get());
+            if (!kv_tgt || kv_tgt->get_sj_kvarn_split_grid() != dft_grid) { return false; }
+        }
+    }
+    return true;
+}
+
+bool llama_context::mtp_ingraph_begin(llama_context & draft, llama_seq_id seq_id, llama_pos pos0, int64_t keep_from,
+        const float * carry_host, const llama_pos * ckpt_spots, int32_t n_ckpt_spots) {
+    if (mtp_ingraph.active || !mtp_ingraph_can_use(draft) || seq_id < 0 || pos0 < 0 || (pos0 > 0 && !carry_host)) {
+        return false;
+    }
+    auto & ig = mtp_ingraph;
+    if (!ig.carry) {
+        ggml_backend_t backend = backend_from_dev(model.dev_output());
+        if (!backend) { return false; }
+        ig.ctx.reset(ggml_init({ ggml_tensor_overhead(), nullptr, true }));
+        if (!ig.ctx) { return false; }
+        ig.carry = ggml_new_tensor_2d(ig.ctx.get(), GGML_TYPE_F32, model.hparams.n_embd_nextn(), 1);
+        ggml_set_name(ig.carry, "mtp_ingraph_carry");
+        ig.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ig.ctx.get(), ggml_backend_get_default_buffer_type(backend)));
+        if (!ig.buf) { ig.carry = nullptr; ig.ctx.reset(); return false; }
+        ig.backend = backend;
+        ig.carry_seq = -1;
+        ig.carry_pos = -2;
+        LLAMA_LOG_INFO("%s: [MTP-INGRAPH] persistent device carry = %.3f MiB\n", __func__,
+                ggml_backend_buffer_get_size(ig.buf.get()) / 1048576.0);
+    }
+    const llama_pos want_pos = pos0 == 0 ? -1 : pos0 - 1;
+    if (!(ig.carry_seq == seq_id && ig.carry_pos == want_pos)) {
+        ggml_backend_sched_synchronize(sched.get());
+        if (pos0 == 0) {
+            ggml_backend_buffer_clear(ig.buf.get(), 0);
+        } else {
+            ggml_backend_tensor_set(ig.carry, carry_host, 0, ggml_nbytes(ig.carry));
+        }
+        ig.carry_seq = seq_id;
+        ig.carry_pos = want_pos;
+    }
+    ig.active = true;
+    ig.ctx_dft = &draft;
+    ig.seq_id = seq_id;
+    ig.keep_from = keep_from;
+    ig.cur_mode = llm_mtp_ingraph_params::MODE_OFF;
+    ig.cur_crop_carry_only = false;
+    ig.cur_mctx_dft.reset();
+    ig.wrote_dft = false;
+    ig.dft_synced = false;
+    ig.n_skipped = 0;
+    ig.n_kept = 0;
+    ig.ckpt_spots.assign(ckpt_spots && n_ckpt_spots > 0 ? ckpt_spots : nullptr,
+                         ckpt_spots && n_ckpt_spots > 0 ? ckpt_spots + n_ckpt_spots : nullptr);
+    ig.ckpt_carries.assign(ig.ckpt_spots.size(), {});
+    ig.ckpt_have.assign(ig.ckpt_spots.size(), false);
+    return true;
+}
+
+bool llama_context::mtp_ingraph_ubatch_prepare(const llama_ubatch & ubatch, int32_t n_out, bool & applied, llama_pos & pos0) {
+    auto & ig = mtp_ingraph;
+    GGML_ASSERT(ubatch.n_tokens > 0 && ubatch.n_seqs_unq == 1 && ubatch.seq_id_unq[0] == ig.seq_id && ubatch.token != nullptr);
+    auto * dft = ig.ctx_dft;
+    auto * mem_dft = static_cast<llama_memory_hybrid_idx *>(dft->get_memory());
+    auto * kv_dft  = mem_dft->get_mem_attn();
+    pos0 = ubatch.pos[0];
+    const llama_pos p1 = ubatch.pos[ubatch.n_tokens - 1];
+    if (kv_dft->seq_pos_max(ig.seq_id) < 0 && (int64_t) p1 < ig.keep_from) {
+        ig.cur_mode = llm_mtp_ingraph_params::MODE_SKIP;
+        ig.cur_crop_carry_only = (n_out == 0) || (n_out == 1 && ubatch.output && ubatch.output[ubatch.n_tokens - 1] != 0);
+        ig.cur_mctx_dft.reset();
+        return true;
+    }
+    if (!ig.dft_synced) {
+        dft->synchronize();
+        ig.dft_synced = true;
+    }
+    dft->memory_update(false);
+    if (dft->ubloan_sj) { dft->ubloan_fit(ubatch.n_tokens, "ubatch"); }
+    bool dft_opt = false;
+    while (true) {
+        ig.cur_mctx_dft = mem_dft->init_single_ubatch(ubatch);
+        if (ig.cur_mctx_dft && ig.cur_mctx_dft->get_status() == LLAMA_MEMORY_STATUS_SUCCESS) { break; }
+        if (!dft_opt) { dft_opt = true; if (dft->memory_update(true)) { continue; } }
+        if (dft->ubloan_sj && dft->ubloan_cur < dft->ubloan_top && dft->ubloan_full("memory slot")) { continue; }
+        LLAMA_LOG_ERROR("%s: [MTP-INGRAPH] failed to prepare draft memory for %u tokens (pos %d)\n", __func__, ubatch.n_tokens, (int) pos0);
+        return false;
+    }
+    if (!ig.cur_mctx_dft->apply()) {
+        LLAMA_LOG_ERROR("%s: [MTP-INGRAPH] failed to apply draft memory for %u tokens (pos %d)\n", __func__, ubatch.n_tokens, (int) pos0);
+        return false;
+    }
+    applied = true;
+    ig.wrote_dft = true;
+    if (kv_dft->is_sj_kvarn() && kv_dft->has_sj_kvarn_maintenance()) {
+        // Seal prior completed draft rows on ctx_dft's backend before ctx_tgt overwrites staging slots
+        ggml_backend_sched_synchronize(sched.get());
+        if (!dft->maintain_sj_kvarn()) {
+            LLAMA_LOG_ERROR("%s: [MTP-INGRAPH] draft SJ-KVaRN maintenance failed (pos %d)\n", __func__, (int) pos0);
+            return false;
+        }
+        dft->synchronize();
+    }
+    ig.cur_mode = llm_mtp_ingraph_params::MODE_KEEP;
+    ig.cur_crop_carry_only = false;
+    return true;
+}
+
+void llama_context::mtp_ingraph_ubatch_commit(const llama_ubatch & ubatch) {
+    auto & ig = mtp_ingraph;
+    if (ig.cur_mctx_dft) {
+        ig.cur_mctx_dft->next();
+        ig.cur_mctx_dft.reset();
+        ig.n_kept += (int32_t) ubatch.n_tokens;
+    } else {
+        ig.n_skipped += (int32_t) ubatch.n_tokens;
+    }
+    ig.carry_seq = ig.seq_id;
+    ig.carry_pos = ubatch.pos[ubatch.n_tokens - 1];
+    if (!ig.ckpt_spots.empty() && ig.carry && ig.backend) {
+        const llama_pos p_end = ubatch.pos[ubatch.n_tokens - 1] + 1;
+        const size_t n_nextn = (size_t) model.hparams.n_embd_nextn();
+        for (size_t k = 0; k < ig.ckpt_spots.size(); ++k) {
+            if (ig.ckpt_spots[k] == p_end) {
+                ig.ckpt_carries[k].resize(n_nextn);
+                ggml_backend_tensor_get_async(ig.backend, ig.carry, ig.ckpt_carries[k].data(), 0, n_nextn * sizeof(float));
+                ig.ckpt_have[k] = true;
+            }
+        }
+    }
+    ig.cur_mode = llm_mtp_ingraph_params::MODE_OFF;
+    ig.cur_crop_carry_only = false;
+}
+
+void llama_context::mtp_ingraph_ubatch_rollback(bool applied, llama_pos pos0) {
+    auto & ig = mtp_ingraph;
+    if (!ig.active) { return; }
+    if (applied && ig.wrote_dft && ig.ctx_dft) {
+        ggml_backend_sched_synchronize(sched.get());
+        auto * dmem = ig.ctx_dft->get_memory();
+        if (dmem && !dmem->seq_rm(ig.seq_id, pos0, -1)) {
+            dmem->seq_rm(ig.seq_id, -1, -1);
+        }
+    }
+    ig.cur_mode = llm_mtp_ingraph_params::MODE_OFF;
+    ig.cur_crop_carry_only = false;
+    ig.cur_mctx_dft.reset();
+    ig.carry_pos = -2;
+}
+
+void llama_context::mtp_ingraph_end(bool ok, float * carry_out, int32_t * n_skipped_out, int32_t * n_kept_out) {
+    auto & ig = mtp_ingraph;
+    if (!ig.active) { return; }
+    if (n_skipped_out) { *n_skipped_out = ig.n_skipped; }
+    if (n_kept_out)    { *n_kept_out    = ig.n_kept; }
+    if (ok) {
+        if (carry_out && ig.carry && ig.backend) {
+            ggml_backend_sched_synchronize(sched.get());
+            ggml_backend_tensor_get(ig.carry, carry_out, 0, ggml_nbytes(ig.carry));
+        } else if (ig.wrote_dft || !ig.ckpt_spots.empty()) {
+            ggml_backend_sched_synchronize(sched.get());
+        }
+    } else {
+        ig.carry_pos = -2;
+    }
+    ig.active = false;
+    ig.ctx_dft = nullptr;
+    ig.cur_mode = llm_mtp_ingraph_params::MODE_OFF;
+    ig.cur_crop_carry_only = false;
+    ig.cur_mctx_dft.reset();
+    ig.wrote_dft = false;
+    ig.dft_synced = false;
+}
+
+bool llama_context::mtp_ingraph_ckpt_carry(int32_t idx, float * carry_out) const {
+    const auto & ig = mtp_ingraph;
+    const size_t n = (size_t) model.hparams.n_embd_nextn();
+    if (!carry_out || idx < 0 || (size_t) idx >= ig.ckpt_have.size() || !ig.ckpt_have[(size_t) idx] ||
+            ig.ckpt_carries[(size_t) idx].size() != n) {
+        return false;
+    }
+    std::memcpy(carry_out, ig.ckpt_carries[(size_t) idx].data(), n * sizeof(float));
+    return true;
+}
+
+void llama_context::mtp_ingraph_reset(llama_seq_id seq_id) {
+    if (seq_id < 0 || mtp_ingraph.carry_seq == seq_id) { mtp_ingraph.carry_seq = -1; mtp_ingraph.carry_pos = -2; }
+}
+
+bool llama_mtp_ingraph_can_use(llama_context * target, llama_context * draft) { return target && draft && target->mtp_ingraph_can_use(*draft); }
+bool llama_mtp_ingraph_begin(llama_context * target, llama_context * draft, llama_seq_id seq_id, llama_pos pos0, int64_t keep_from,
+        const float * carry_host, const llama_pos * ckpt_spots, int32_t n_ckpt_spots) {
+    return target && draft && target->mtp_ingraph_begin(*draft, seq_id, pos0, keep_from, carry_host, ckpt_spots, n_ckpt_spots);
+}
+void llama_mtp_ingraph_end(llama_context * target, bool ok, float * carry_out, int32_t * n_skipped_out, int32_t * n_kept_out) {
+    if (target) { target->mtp_ingraph_end(ok, carry_out, n_skipped_out, n_kept_out); }
+}
+bool llama_mtp_ingraph_ckpt_carry(llama_context * target, int32_t idx, float * carry_out) {
+    return target && target->mtp_ingraph_ckpt_carry(idx, carry_out);
+}
+void llama_mtp_ingraph_reset(llama_context * target, llama_seq_id seq_id) { if (target) { target->mtp_ingraph_reset(seq_id); } }
+
 // [RTPORT] LLAMA_MTP_PIPELINE=1. Our steps keep the host p/q draw, so each step still needs
 // the host's token; what can move off the critical path is the rest of the step's host work (batch, memory slot,
 // graph reuse, input staging, launch). A step is queued with its token row read on the card from pinned memory
@@ -10665,6 +10904,19 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         const llama_pos rm0 = sj_on ? -1 : b1_pos0;
         LLAMA_LOG_WARN("%s: [B1] removing memory module entries for seq_id = %d, pos = [%d, +inf)\n", __func__, b1_seq, std::max<llama_pos>(0, rm0));
         memory->seq_rm(b1_seq, rm0, -1);
+        if (mtp_ingraph.active && mtp_ingraph.wrote_dft && mtp_ingraph.ctx_dft) {
+            // fork (Q4ARCH-G4): keep draft memory consistent with B1 whole-batch rollback
+            ggml_backend_sched_synchronize(sched.get());
+            auto * dmem = mtp_ingraph.ctx_dft->get_memory();
+            if (dmem && !dmem->seq_rm(mtp_ingraph.seq_id, b1_pos0, -1)) {
+                dmem->seq_rm(mtp_ingraph.seq_id, -1, -1);
+            }
+            mtp_ingraph.wrote_dft = false;
+            mtp_ingraph.cur_mode = llm_mtp_ingraph_params::MODE_OFF;
+            mtp_ingraph.cur_crop_carry_only = false;
+            mtp_ingraph.cur_mctx_dft.reset();
+            mtp_ingraph.carry_pos = -2;
+        }
         switch (st) {
             case GGML_STATUS_ABORTED:      return 2;
             case GGML_STATUS_ALLOC_FAILED: return -2;
@@ -10703,7 +10955,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     ggml_backend_t  state_backend = nullptr;
     const bool is_dspark_draft = model.arch == LLM_ARCH_DFLASH && model.hparams.dspark_markov_rank > 0 &&
             batch_inp.n_embd == 0 && !has_embd_row;
-    const bool      write_h_nextn = cparams.embeddings_nextn_dev && h_nextn_dev != nullptr && !is_dspark_draft;
+    const bool      write_h_nextn = cparams.embeddings_nextn_dev && h_nextn_dev != nullptr && !is_dspark_draft && !mtp_ingraph.active;
     {
         LLAMA_HOSTPROF_SCOPE("ctx.inject_wait");
         if (inject_src) {
@@ -10845,15 +11097,6 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         ggml_status status;
 
-        // [B1] the last range holds a streamed layer only when it is the last layer; match the normal path's CPU
-        // choice for an ubatch whose last-layer FFN rows are too few to offload
-        const bool b1_home = b1_mode == 1 && b1->layer_streamed(b1_final_l0) &&
-            !b1->host_rows_on_gpu(b1_final_rows(n_outputs, ubatch.n_tokens));
-        if (b1_home) {
-            b1->ubatch_home(b1_final_l0, true);
-        }
-
-        const int64_t t_compute0 = b1_mode == 1 ? ggml_time_us() : 0;
         // between ubatches of the ordinary path, a set abort check can stop the decode before this ubatch runs; it
         // is then handled like an aborted ubatch (its positions are removed, the earlier ubatches stay, returns 2)
         bool ubatch_abort = false;
@@ -10866,7 +11109,33 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         if (ubatch_abort) {
             status = GGML_STATUS_ABORTED;
         }
-        const auto * res = ubatch_abort ? nullptr :
+
+        // fork (Q4ARCH-G4): per-ubatch in-graph MTP prompt prepare + rollback guard
+        bool mtp_ig_applied = false;
+        llama_pos mtp_ig_pos0 = -1;
+        struct mtp_ig_ub_guard {
+            llama_context * lctx;
+            bool & applied;
+            llama_pos & pos0;
+            bool committed = false;
+            ~mtp_ig_ub_guard() { if (!committed) { lctx->mtp_ingraph_ubatch_rollback(applied, pos0); } }
+        } mtp_ig_guard { this, mtp_ig_applied, mtp_ig_pos0, false };
+        bool mtp_ig_prep_fail = false;
+        if (mtp_ingraph.active && !ubatch_abort && !mtp_ingraph_ubatch_prepare(ubatch, n_outputs, mtp_ig_applied, mtp_ig_pos0)) {
+            status = GGML_STATUS_ALLOC_FAILED;
+            mtp_ig_prep_fail = true;
+        }
+
+        // [B1] the last range holds a streamed layer only when it is the last layer; match the normal path's CPU
+        // choice for an ubatch whose last-layer FFN rows are too few to offload
+        const bool b1_home = !mtp_ig_prep_fail && b1_mode == 1 && b1->layer_streamed(b1_final_l0) &&
+            !b1->host_rows_on_gpu(b1_final_rows(n_outputs, ubatch.n_tokens));
+        if (b1_home) {
+            b1->ubatch_home(b1_final_l0, true);
+        }
+
+        const int64_t t_compute0 = b1_mode == 1 ? ggml_time_us() : 0;
+        const auto * res = (ubatch_abort || mtp_ig_prep_fail) ? nullptr :
                 process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
         if (b1_mode == 1) {
             const int64_t compute_us = ggml_time_us() - t_compute0;
@@ -10933,6 +11202,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         // in-call checkpoints: the normal path ran every layer, B1's last range the layers from b1_final_l0 on, INKB1's
         // last graph the slot of the last visit (ink_b1_run_prefix took the others)
+        if (mtp_ingraph.active) {
+            mtp_ig_guard.committed = true;
+            mtp_ingraph_ubatch_commit(ubatch);
+        }
         if (b1_mode == 4) {
             const int32_t il_last = model.ink_b1_visit_slot((int32_t) model.hparams.n_layer() - 1);
             capture_ubatch(ubatch, il_last, il_last + 1);
@@ -11396,7 +11669,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs, int32_t n_tokens) {
     embd.size       = has_embd ? n_embd_out * n_outputs_max : 0;
     embd_nextn.size = has_embd_nextn ? n_embd_nextn * n_outputs_max : 0;
 
-    if (has_embd_nextn && !cparams.embeddings_nextn_masked) {
+    if (has_embd_nextn && !cparams.embeddings_nextn_masked && !mtp_ingraph.active) {
         // Unmasked nextn needs every input row, including rows without logits.
         embd_nextn.size = (size_t) n_embd_nextn * nextn_rows;
     }
@@ -13047,6 +13320,10 @@ void llama_context::b1_cache_device_prepare() {
 }
 
 int64_t llama_context::b1_final_rows(int64_t n_out, int64_t n_tok) const {
+    // fork (Q4ARCH-G4): skipped in-graph MTP prompt ubatches crop the final layer to the 1 carry row
+    if (mtp_ingraph.active && mtp_ingraph.cur_mode == llm_mtp_ingraph_params::MODE_SKIP && mtp_ingraph.cur_crop_carry_only) {
+        return std::max<int64_t>(n_out, 1);
+    }
     // the graph crops the last layer to the output rows before its FFN unless the nextn hidden state needs every row
     return !cparams.embeddings_nextn || cparams.embeddings_nextn_masked ? n_out : n_tok;
 }
@@ -13285,7 +13562,7 @@ llm_graph_params llama_context::graph_params(llm_graph_result *             res,
         /*.hdmd        =*/ model.hdmd.rot.empty() ? nullptr : &model.hdmd,
         /*.layer_inp_dev =*/ (llama_dspine_pipe_mode() == 0 || layer_inp_dev_call) ? layer_inp_dev : nullptr,
         /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
-        /*.h_nextn_dev   =*/ (cparams.embeddings_nextn_dev && !(model.arch == LLM_ARCH_DFLASH && model.hparams.dspark_markov_rank > 0 && ubatch.token != nullptr)) ? h_nextn_dev : nullptr,
+        /*.h_nextn_dev   =*/ (cparams.embeddings_nextn_dev && !mtp_ingraph.active && !(model.arch == LLM_ARCH_DFLASH && model.hparams.dspark_markov_rank > 0 && ubatch.token != nullptr)) ? h_nextn_dev : nullptr,
         /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
         /*.samplers    =*/ sampling.samplers,
         /*.draft_vocab =*/ draft_vocab.bypass ? nullptr : draft_vocab.ids,
@@ -13306,6 +13583,14 @@ llm_graph_params llama_context::graph_params(llm_graph_result *             res,
     p.moe_onepath_live = ggml_moe_bank_onepath_live();
     p.gdn_state_dst = &gdn_state_dst_stats;
     p.weight_remap = draft_one_card_weights.empty() ? nullptr : &draft_one_card_weights;
+    if (mtp_ingraph.active && mtp_ingraph.cur_mode != llm_mtp_ingraph_params::MODE_OFF) {
+        // fork (Q4ARCH-G4): pass per-ubatch in-graph MTP mode to qwen4exp target graph
+        p.mtp_ingraph.mode = mtp_ingraph.cur_mode;
+        p.mtp_ingraph.carry = mtp_ingraph.carry;
+        p.mtp_ingraph.mctx_dft = mtp_ingraph.cur_mctx_dft.get();
+        p.mtp_ingraph.mem_dft = mtp_ingraph.ctx_dft ? mtp_ingraph.ctx_dft->get_memory() : nullptr;
+        p.mtp_ingraph.crop_to_carry_only = mtp_ingraph.cur_crop_carry_only;
+    }
     if (b1_cur.active) {
         p.b1_il0   = b1_cur.il0;
         p.b1_il1   = b1_cur.il1;
@@ -13350,7 +13635,7 @@ bool llama_context::prompt_plan(const llama_ubatch & ubatch, const llama_memory_
     // Only for contexts whose caller sends llama_set_next_prompt_rows() (the server), prompt-sized ubatches, and cards
     // without the expert cache / streamer (their prompt scratch is sized by the lend).
     static const bool on = [] { const char * e = getenv("LLAMA_PROMPT_PLAN"); return e && e[0] && atoi(e) != 0; }();
-    if (!on || pp_plan_off || !pp_hinted || mctx == nullptr || ubatch.n_tokens < 256 ||
+    if (!on || pp_plan_off || !pp_hinted || mctx == nullptr || ubatch.n_tokens < 256 || mtp_ingraph.active ||
             cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT || cparams.pipeline_parallel || b1_cur.active || moe_cache ||
             (ink_stream && ink_stream->armed()) || kv_stream_phase_arena.configured || cparams.kv_stream_arena_mib != 0) {
         return false;

@@ -254,6 +254,16 @@ struct llama_context {
     bool mtp_handoff_row(float * dst, int32_t row) const;
     void mtp_handoff_release();
     void set_ubatch_rows_callback(void (*cb)(void * user, int32_t first, int32_t count), void * user);
+    // fork (Q4ARCH-G4): LLAMA_MTP_PROMPT_INGRAPH=1: in-graph Qwen4exp MTP prompt K/V pass
+    bool mtp_ingraph_can_use(const llama_context & draft) const;
+    bool mtp_ingraph_begin(llama_context & draft, llama_seq_id seq_id, llama_pos pos0, int64_t keep_from,
+            const float * carry_host, const llama_pos * ckpt_spots, int32_t n_ckpt_spots);
+    void mtp_ingraph_end(bool ok, float * carry_out, int32_t * n_skipped_out, int32_t * n_kept_out);
+    bool mtp_ingraph_ckpt_carry(int32_t idx, float * carry_out) const;
+    void mtp_ingraph_reset(llama_seq_id seq_id);
+    bool mtp_ingraph_ubatch_prepare(const llama_ubatch & ubatch, int32_t n_out, bool & applied, llama_pos & pos0);
+    void mtp_ingraph_ubatch_commit(const llama_ubatch & ubatch);
+    void mtp_ingraph_ubatch_rollback(bool applied, llama_pos pos0);
     // VERIFY-PRESTAGE (llama-verify-prestage.cpp): one-shot hook of the next verify ubatch, run between set_inputs and submit
     bool set_verify_prestage(bool (*cb)(void * user, llama_seq_id seq_id, llama_pos pos0, int32_t n_tokens, llama_token * tokens), void * user);
     void verify_prestage_run(llm_graph_result * res, const llama_ubatch & ubatch);
@@ -731,6 +741,29 @@ private:
         bool active = false;
         bool use_previous = false;
     } mtp_feedback;
+    // fork (Q4ARCH-G4): LLAMA_MTP_PROMPT_INGRAPH=1: persistent 1-row device carry + per-call prompt pass state
+    struct {
+        ggml_context_ptr ctx;
+        ggml_backend_buffer_ptr buf;
+        ggml_tensor * carry = nullptr;
+        ggml_backend_t backend = nullptr;
+        llama_seq_id carry_seq = -1;
+        llama_pos carry_pos = -2;
+        bool active = false;
+        llama_context * ctx_dft = nullptr;
+        llama_seq_id seq_id = -1;
+        int64_t keep_from = 0;
+        llm_mtp_ingraph_params::mode_t cur_mode = llm_mtp_ingraph_params::MODE_OFF;
+        bool cur_crop_carry_only = false;
+        llama_memory_context_ptr cur_mctx_dft;
+        bool wrote_dft = false;
+        bool dft_synced = false;
+        int32_t n_skipped = 0;
+        int32_t n_kept = 0;
+        std::vector<llama_pos> ckpt_spots;
+        std::vector<std::vector<float>> ckpt_carries;
+        std::vector<bool> ckpt_have;
+    } mtp_ingraph;
     // [RTPORT] LLAMA_MTP_PIPELINE: guess steps queued before their token is known (see llama_mtp_pipe_decode)
     struct {
         bool enabled = false;
