@@ -5324,15 +5324,19 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             v = ggml_cast(ctx0, v, GGML_TYPE_F16);
         }
 
-        // llamAmpere: kv_rows (upstream ggml_flash_attn_ext_rows, FA src[9] in this tree) is never combined with
-        // SJ-KVaRN (src[5..7]), QSA selected rows (src[8]), the packed mask or a TurboQuant/TQ K/V cache; the mask
-        // builders do not create kv_rows for those, so reaching here with both is a bug
+        // llamAmpere: kv_rows (src[9] here) may run on unified single-stream caches (`k->ne[3] == 1`) with plain,
+        // TurboQuant/TQ, or scalar 4/4 SJ-KVaRN (src[5..6]), and optional I32 packed slice-local bit masks (`sel_bits`).
+        // It cannot be combined with QSA row lists (`src[8]`), LSA LSE output (which shares `src[9]`), or SJ `src[7]`.
         if (kv_rows) {
-            GGML_ASSERT(sj_kvarn_pending.body == nullptr && "kv_rows cannot be combined with an SJ-KVaRN body on one FA node");
+            GGML_ASSERT(k->ne[3] == 1 && v->ne[3] == 1 &&
+                    "kv_rows expects single-stream unified K/V storage (k->ne[3] == 1)");
+            GGML_ASSERT(!kq_mask || kq_mask->type == GGML_TYPE_F16 || kq_mask->type == GGML_TYPE_I32);
             GGML_ASSERT(fa_sel_rows == nullptr && "kv_rows cannot be combined with QSA selected rows (FA src[8])");
-            GGML_ASSERT(kq_mask && kq_mask->type != GGML_TYPE_I32 && "kv_rows cannot be combined with the packed KQ mask");
-            GGML_ASSERT(!llm_graph_kv_type_is_turbo(k->type) && !llm_graph_kv_type_is_turbo(v->type) &&
-                    "kv_rows cannot be combined with a TurboQuant/TQ K/V cache");
+            GGML_ASSERT(!lsa_lse_req && "kv_rows cannot be combined with LSA LSE output (FA src[9])");
+            GGML_ASSERT(sj_kvarn_pending.body == nullptr || (sj_kvarn_pending.bits_k == 4 && sj_kvarn_pending.bits_v == 4 &&
+                    sj_kvarn_pending.body->op_params[7] != GGML_TYPE_TURBO4_0 &&
+                    sj_kvarn_pending.body->op_params[7] != GGML_TYPE_I16 &&
+                    sj_kvarn_pending.selected == nullptr));
         }
 
         const bool tree_mask = mctx != nullptr && mctx->tree1seq_live(&ubatch);
@@ -5446,7 +5450,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(
 
         if (kq_mask && kq_mask->type == GGML_TYPE_I32 && sj_kvarn_pending.body == nullptr) {
             // packed mask on a plain cache: one bit per K row (SJ-KVaRN is checked in ggml_flash_attn_ext_set_sj_kvarn)
-            GGML_ASSERT(kq_mask->ne[0] >= (k->ne[1] + 31)/32);
+            GGML_ASSERT(kq_mask->ne[0] >= ((kv_rows ? kv_rows->ne[0] : k->ne[1]) + 31)/32);
         }
 
         const float max_bias = hparams.f_max_alibi_bias;
@@ -5512,9 +5516,14 @@ ggml_tensor * llm_graph_context::build_attn_mha(
 
         ggml_flash_attn_ext_add_sinks(cur, sinks);
         if (fa_sel_rows != nullptr) {
-            GGML_ASSERT(lsa_fa_sel == nullptr || kq_mask != lsa_fa_m3);
+            GGML_ASSERT(kv_rows == nullptr && (lsa_fa_sel == nullptr || kq_mask != lsa_fa_m3));
             cur->src[8] = fa_sel_rows;
             fa_sel_rows = nullptr;
+        } else if (fa_kv_rows_counts != nullptr) {
+            GGML_ASSERT(kv_rows != nullptr && "fa_kv_rows_counts requires kv_rows");
+            GGML_ASSERT(lsa_fa_sel == nullptr || kq_mask != lsa_fa_m3);
+            ggml_flash_attn_ext_set_kv_rows_counts(cur, fa_kv_rows_counts);
+            fa_kv_rows_counts = nullptr;
         }
         ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(n_kv_max));
         ggml_prec_set_acc(cur, GGML_PREC_F32);
@@ -5532,19 +5541,29 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         // staging V is a tq6_0 view in the SJ 256-pt basis; the output is un-rotated exactly once, right here)
         const bool sj_swa_plain_attn = !is_sj_kvarn_attn && sj_kvarn_pending.swa_plain;
         if (is_sj_kvarn_attn) {
-            // the attended position count: the mask width, or n_kv for the packed mask (op_params[0] of the input;
-            // a row view's op_params hold its offset, so read the source tensor's)
-            const ggml_tensor * kq_mask_src = kq_mask && kq_mask->view_src ? kq_mask->view_src : kq_mask;
-            // (a packed mask built in the graph, LLAMA_QSA_ROWS_MASK, has no n_kv there: every bit of a row counts)
-            const int64_t n_kv_packed = kq_mask && kq_mask->type == GGML_TYPE_I32 && kq_mask_src->op == GGML_OP_NONE ?
-                                        kq_mask_src->op_params[0] : 0;
-            const int64_t n_kv_pad = kq_mask && kq_mask->type == GGML_TYPE_I32 ?
-                                     (n_kv_packed > 0 ? n_kv_packed : kq_mask->ne[0]*32) :
-                                     kq_mask ? kq_mask->ne[0] : 0;
-            GGML_ASSERT(kq_mask && n_kv_pad > 0 && n_kv_pad % 64 == 0);
-            // src[9] may hold the LSA LSE output set above (F32, LLAMA_LSA_COMP=2): only kv_rows (I32) is refused
-            GGML_ASSERT(kv_rows == nullptr && ggml_flash_attn_ext_get_kv_rows(cur) == nullptr &&
-                    "kv_rows (FA src[9]) cannot be combined with an SJ-KVaRN body (src[5]) on one FA node");
+            int64_t n_kv_pad = 0;
+            if (kv_rows != nullptr) {
+                // Packed kv_rows nodes pass n_res-wide masks (or no mask when sel_group == 1), while the SJ-KVaRN body/ring
+                // still covers the full padded n_kv stored on sj_kvarn_pending.n_kv.
+                n_kv_pad = sj_kvarn_pending.n_kv;
+                GGML_ASSERT(n_kv_pad > 0 && n_kv_pad % 64 == 0);
+                GGML_ASSERT(sj_kvarn_pending.selected == nullptr && "kv_rows cannot be combined with SJ-KVaRN selected union rows (src[7])");
+                if (kq_mask != nullptr) {
+                    const int64_t mask_width = kq_mask->type == GGML_TYPE_I32 ? kq_mask->ne[0]*32 : kq_mask->ne[0];
+                    GGML_ASSERT(mask_width >= kv_rows->ne[0]);
+                }
+            } else {
+                // the attended position count: the mask width, or n_kv for the packed mask (op_params[0] of the input;
+                // a row view's op_params hold its offset, so read the source tensor's)
+                const ggml_tensor * kq_mask_src = kq_mask && kq_mask->view_src ? kq_mask->view_src : kq_mask;
+                // (a packed mask built in the graph, LLAMA_QSA_ROWS_MASK, has no n_kv there: every bit of a row counts)
+                const int64_t n_kv_packed = kq_mask && kq_mask->type == GGML_TYPE_I32 && kq_mask_src->op == GGML_OP_NONE ?
+                                            kq_mask_src->op_params[0] : 0;
+                n_kv_pad = kq_mask && kq_mask->type == GGML_TYPE_I32 ?
+                           (n_kv_packed > 0 ? n_kv_packed : kq_mask->ne[0]*32) :
+                           kq_mask ? kq_mask->ne[0] : 0;
+                GGML_ASSERT(kq_mask && n_kv_pad > 0 && n_kv_pad % 64 == 0);
+            }
             cur->src[7] = sj_kvarn_pending.selected;
             ggml_flash_attn_ext_set_sj_kvarn(cur, sj_kvarn_pending.body, sj_kvarn_pending.desc,
                     sj_kvarn_pending.bits_k, sj_kvarn_pending.bits_v, (int32_t) n_kv_pad);
@@ -5557,7 +5576,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             if (inksj) {
                 ggml_flash_attn_ext_set_inksj(cur); // INKKV: pair-packed Inkling heads (ggml-inksj.h)
             }
-            if (q->ne[1] == (int64_t) ubatch.n_tokens && q->ne[3] == 1) {
+            if (!kv_rows && q->ne[1] == (int64_t) ubatch.n_tokens && q->ne[3] == 1) {
                 // [POSTREV4] GGML_SJKVARN_MU_SPLIT (0 = no hint unless the flag is on)
                 const uint32_t groups = llm_graph_ubatch_row_groups(ubatch);
                 if (groups != 0) {
@@ -6129,6 +6148,7 @@ void llm_graph_context::build_attn_sj_kvarn_pend(
     sj_kvarn_pending.fused_rot = fused_rot;
     sj_kvarn_pending.n_kv_streams = &inp->sj_kvarn_n_kv_streams;
     sj_kvarn_pending.wush_ao = sj_wush ? sj_wush->ao : nullptr;
+    sj_kvarn_pending.n_kv = mctx_cur->get_n_kv();
 }
 
 static void build_attn_scale_kv_inputs(
@@ -9184,6 +9204,7 @@ ggml_tensor * llm_graph_context::build_attn(
                 sj_kvarn_pending.fused_rot = sj_kvarn_fused_rot;
                 sj_kvarn_pending.n_kv_streams = &inp->sj_kvarn_n_kv_streams;
                 sj_kvarn_pending.wush_ao = sj_wush ? sj_wush->ao : nullptr;
+                sj_kvarn_pending.n_kv = mctx_cur->get_n_kv();
             }
         }
 
@@ -9777,6 +9798,7 @@ static ggml_tensor * build_attn_iswa_impl(
         gctx.sj_kvarn_pending.bits_k    = (int32_t) bits_k;
         gctx.sj_kvarn_pending.bits_v    = (int32_t) bits_v;
         gctx.sj_kvarn_pending.fused_rot = fused_rot;
+        gctx.sj_kvarn_pending.n_kv      = mctx_cur->get_n_kv();
         GGML_ASSERT(gctx.sj_kvarn_pending.body != nullptr);
         ggml_tensor * k_sj = mctx_cur->get_k(ctx0, il);
         ggml_tensor * v_sj = mctx_cur->get_v(ctx0, il);
@@ -11392,6 +11414,7 @@ ggml_tensor * llm_graph_context::build_attn_sj_pair(
     sj_kvarn_pending.fused_rot    = fused_rot;
     sj_kvarn_pending.n_kv_streams = n_kv_streams;
     sj_kvarn_pending.wush_ao      = nullptr;
+    sj_kvarn_pending.n_kv         = mctx_cur->get_n_kv();
     sj_kvarn_pending.inksj        = fused_rot; // the marker needs un-rotated Q (ggml-inksj.h)
     sj_kvarn_pending.kunrot       = mctx_cur->sj_kvarn_kunrot(); // INKKV candidate A (fused node: marker; else no Q WHT)
 

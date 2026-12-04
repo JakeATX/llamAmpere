@@ -152,6 +152,7 @@ struct llama_context {
     ggml_tensor * get_layer_inp_dev() const { return layer_inp_dev; }
     int32_t       get_layer_inp_dev_rows() const { return layer_inp_dev ? (int32_t) layer_inp_dev->ne[1] : 0; }
     ggml_tensor * get_h_nextn_dev()   const { return h_nextn_dev; }
+    int64_t       get_h_nextn_dev_rows() const { return h_nextn_dev ? h_nextn_dev->ne[1] : 0; }
 
     llama_token * get_sampled_tokens() const;
     llama_token   get_sampled_token_ith(int32_t idx);
@@ -199,6 +200,7 @@ struct llama_context {
     bool set_embeddings_nextn_dev(bool value);
     bool get_h_nextn_rows(int64_t row0, int64_t n_rows, float * out);
     bool set_h_nextn_rows(int64_t row0, int64_t n_rows, const float * data);
+    bool copy_h_nextn_dev(int64_t dst_row, int64_t src_row, int64_t n_rows);
 
     // state rows read from the h_nextn device buffer of ctx_src, see llama_set_ctx_state_src()
     bool set_ctx_state_src(llama_context * ctx_src);
@@ -959,14 +961,14 @@ private:
     // fork ROUNDPREP (LLAMA_MTP_PLAN_SLOTS=1): the helper keeps its catch-up graph (slot 0) and its guess-step graph
     // (slot 1) allocated in two scheduler plans, so the first guess step of a round reuses last round's graph
     // VGRAPH (LLAMA_SPEC_VGRAPH=1) widens this to one slot per speculative verify width (slot = n_tokens - 1)
-    static constexpr int LLAMA_PLAN_SLOTS_MAX = 16; // matches GGML_SCHED_MAX_PLANS
+    static constexpr int LLAMA_PLAN_SLOTS_MAX = 64; // matches GGML_SCHED_MAX_PLANS
     std::array<llm_graph_result *, LLAMA_PLAN_SLOTS_MAX> plan_res    = {};
     std::array<uint64_t, LLAMA_PLAN_SLOTS_MAX>           plan_epoch  = {};
     std::array<uint64_t, LLAMA_PLAN_SLOTS_MAX>           plan_serial = {};
     std::array<llm_graph_result_ptr, LLAMA_PLAN_SLOTS_MAX> gf_res_vg; // VGRAPH graph results, slot >= 1
     int      vg_slot         = -1; // VGRAPH slot of the ubatch being processed (-1 off)
-    uint32_t vg_logged_alloc = 0;
-    uint32_t vg_logged_reuse = 0;
+    uint64_t vg_logged_alloc = 0;
+    uint64_t vg_logged_reuse = 0;
     size_t   vg_free0        = 0;
     uint64_t           backend_buf_exp_epoch = 0; // ggml_backend_sched_get_alloc_epoch when backend_buf_exp_size was taken
 

@@ -511,6 +511,10 @@ extern "C" {
         GGML_OP_LSA_R2_MASS,
         GGML_OP_DEPTH_MIX,
         GGML_OP_LOOP_GATE,
+        GGML_OP_QSA_POOL_UPDATE,
+        GGML_OP_TOP_K_ROWS_PACKED,
+        GGML_OP_QWEN4_ATTN_GATE_MUL,
+        GGML_OP_QWEN4_MTP_COMB,
 
         GGML_OP_UNARY,
 
@@ -2669,7 +2673,7 @@ extern "C" {
     // v:       [n_embd_v, n_rows,  n_head_kv, 1  ]
     // mask:    [n_kv,     n_batch, ne32,      ne3]
     // kv_rows: [n_kv,     ne3] I32, mask column i of slice i3 uses row kv_rows[i, i3] of k and v
-    // negative rows are padding, their mask entries must be -inf
+    // negative rows are padding; their mask entries (if a mask is present) must be -inf
     GGML_API struct ggml_tensor * ggml_flash_attn_ext_rows(
             struct ggml_context * ctx,
             struct ggml_tensor  * q,
@@ -2680,6 +2684,15 @@ extern "C" {
             float                 scale,
             float                 max_bias,
             float                 logit_softcap);
+
+    // Attach optional per-slice live row counts [ne3] (I32, contiguous, each <= kv_rows->ne[0])
+    // to a kv_rows FLASH_ATTN_EXT node (stored in src[8]). Kernels skip tiles beyond counts[seq].
+    GGML_API void ggml_flash_attn_ext_set_kv_rows_counts(
+            struct ggml_tensor * a,
+            struct ggml_tensor * counts);
+
+    GGML_API struct ggml_tensor * ggml_flash_attn_ext_get_kv_rows_counts(
+            const struct ggml_tensor * a);
 
     GGML_API enum ggml_prec ggml_flash_attn_ext_get_prec(
             const struct ggml_tensor * a);
@@ -3101,6 +3114,31 @@ extern "C" {
             struct ggml_tensor  * weights,
             struct ggml_tensor  * mask);
 
+    // Fused QSA k-pool update: mean over kpool raw rows -> RMSNorm -> RoPE -> scatter into pooled cache.
+    // Writes pooled rows in-place through the returned view tensor; skips entries with dst_rows[p] < 0.
+    GGML_API struct ggml_tensor * ggml_qsa_pool_update(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * pooled,
+            struct ggml_tensor  * raw,
+            struct ggml_tensor  * norm_w,
+            struct ggml_tensor  * src_idxs,
+            struct ggml_tensor  * dst_rows,
+            struct ggml_tensor  * pos,
+            struct ggml_tensor  * freq_factors,
+            float                 eps_norm,
+            int32_t               n_dims,
+            int32_t               rope_mode,
+            int32_t               n_ctx_orig,
+            float                 freq_base,
+            float                 freq_scale,
+            float                 ext_factor,
+            float                 attn_factor,
+            float                 beta_fast,
+            float                 beta_slow,
+            const int32_t       * sections,
+            int32_t               n_offs,
+            bool                  truncate);
+
     // DeepSeek V4 hyper-connections (ref. https://arxiv.org/pdf/2512.24880)
     //
     // hc_comb: mixes [(2 + hc)*hc, n_tokens], scale [3], base [(2 + hc)*hc]
@@ -3196,6 +3234,52 @@ extern "C" {
             struct ggml_tensor  * score,
             struct ggml_tensor  * blocks,
             struct ggml_tensor  * extra);
+
+    // Pack top-k pool/block cell selections + optional tail cells into per-group deduplicated,
+    // ascending cell lists [n_res], optional 1-bit row masks [n_res/32, n_group], and exact
+    // live counts [1] in a plane-major I32 buffer: [sel_rows | sel_bits? | counts].
+    GGML_API struct ggml_tensor * ggml_top_k_rows_packed(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * top_k,
+            struct ggml_tensor  * score,
+            struct ggml_tensor  * blocks,
+            struct ggml_tensor  * extra,
+            int64_t               n_kv,
+            int64_t               n_res,
+            int32_t               n_group,
+            bool                  emit_bits);
+
+    GGML_API struct ggml_tensor * ggml_top_k_rows_packed_rows(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * packed);
+
+    GGML_API struct ggml_tensor * ggml_top_k_rows_packed_bits(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * packed);
+
+    GGML_API struct ggml_tensor * ggml_top_k_rows_packed_counts(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * packed);
+
+    // Fused Qwen4 strided attention gate: dst = cur * sigmoid(gate(q_full)),
+    // where q_full holds interleaved [q_head(head_dim), gate_head(head_dim)] per head.
+    GGML_API struct ggml_tensor * ggml_qwen4_attn_gate_mul(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * cur,
+            struct ggml_tensor  * q_full,
+            int32_t               head_dim);
+
+    // Fused Qwen4 MTP pre-eh_proj combiner: RMSNorm(token, w_enorm) repeated across hc streams
+    // concatenated along dim 0 with per-stream RMSNorm(hidden, w_hnorm), with optional pre-Hadamard scale su_eh.
+    GGML_API struct ggml_tensor * ggml_qwen4_mtp_comb(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * token,
+            struct ggml_tensor  * hidden,
+            struct ggml_tensor  * w_enorm,
+            struct ggml_tensor  * w_hnorm,
+            struct ggml_tensor  * su_eh,
+            float                 eps,
+            int32_t               hc);
 
     // custom operators
 

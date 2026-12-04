@@ -443,6 +443,9 @@ void llama_model_saver::add_kv_from_model() {
     add_kv(LLM_KV_SSM_GROUP_COUNT,                   hparams.ssm_n_group);
     add_kv(LLM_KV_SSM_DT_B_C_RMS,                    hparams.ssm_dt_b_c_rms);
     add_kv(LLM_KV_SSM_NORM_EPS,                      hparams.ssm_norm_eps);
+    if (model->arch == LLM_ARCH_QWEN4EXP) {
+        add_kv(LLM_KV_SSM_OUTPUT_GATE_TYPE,          std::string(hparams.ssm_output_gate_silu ? "silu" : "sigmoid"));
+    }
 
     add_kv(LLM_KV_KDA_HEAD_DIM,                      hparams.n_embd_head_kda);
     add_kv(LLM_KV_KDA_SAFE_GATE,                     hparams.kda_safe_gate);

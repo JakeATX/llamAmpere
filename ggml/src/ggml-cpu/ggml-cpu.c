@@ -3215,6 +3215,22 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_loop_gate(params, tensor);
             } break;
+        case GGML_OP_QSA_POOL_UPDATE:
+            {
+                ggml_compute_forward_qsa_pool_update(params, tensor);
+            } break;
+        case GGML_OP_TOP_K_ROWS_PACKED:
+            {
+                ggml_compute_forward_top_k_rows_packed(params, tensor);
+            } break;
+        case GGML_OP_QWEN4_ATTN_GATE_MUL:
+            {
+                ggml_compute_forward_qwen4_attn_gate_mul(params, tensor);
+            } break;
+        case GGML_OP_QWEN4_MTP_COMB:
+            {
+                ggml_compute_forward_qwen4_mtp_comb(params, tensor);
+            } break;
         case GGML_OP_LSA_PREFETCH:
             {
                 // slot-map hint for a GPU record-page body: nothing to do on the CPU
@@ -3418,6 +3434,10 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_LSA_R2_MASS:
         case GGML_OP_DEPTH_MIX:
         case GGML_OP_LOOP_GATE:
+        case GGML_OP_QSA_POOL_UPDATE:
+        case GGML_OP_TOP_K_ROWS_PACKED:
+        case GGML_OP_QWEN4_ATTN_GATE_MUL:
+        case GGML_OP_QWEN4_MTP_COMB:
             {
                 n_tasks = n_threads;
             } break;
@@ -4223,6 +4243,11 @@ struct ggml_cplan ggml_graph_plan(
                         // temp buffer for dequantizing lightning indexer keys
                         const int64_t ne10 = node->src[1]->ne[0];
                         cur += sizeof(float)*ne10*n_tasks;
+                    } break;
+                case GGML_OP_QSA_POOL_UPDATE:
+                    {
+                        const int64_t ne00 = node->src[0]->ne[0];
+                        cur += (sizeof(float) * (3 * ne00) + CACHE_LINE_SIZE) * n_tasks;
                     } break;
                 case GGML_OP_COUNT:
                     {
