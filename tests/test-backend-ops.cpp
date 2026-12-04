@@ -24791,23 +24791,26 @@ struct test_q4p_mu_indexer : public test_case {
         ggml_backend_tensor_get(t_out, got.data(), 0, got.size() * sizeof(float));
 
         // Reconstruct exact widened K rows [n_kv, 128]
-        std::vector<float> kw((size_t) (n_kv * n_embd));
+        std::vector<float>   kw((size_t) (n_kv * n_embd));
+        std::vector<float>   kf_saved;
+        std::vector<int32_t> rows_saved;
+        std::vector<uint8_t> raw_saved;
         if (cache_type == GGML_TYPE_F32) {
-            std::vector<float> kf((size_t) (n_kv * n_embd));
-            ggml_backend_tensor_get(t_k_f32, kf.data(), 0, kf.size() * sizeof(float));
-            for (size_t i = 0; i < kf.size(); ++i) {
-                kw[i] = ref_widen_f16(kf[i]);
+            kf_saved.resize((size_t) (n_kv * n_embd));
+            ggml_backend_tensor_get(t_k_f32, kf_saved.data(), 0, kf_saved.size() * sizeof(float));
+            for (size_t i = 0; i < kf_saved.size(); ++i) {
+                kw[i] = ref_widen_f16(kf_saved[i]);
             }
         } else {
-            std::vector<int32_t> rows((size_t) n_kv);
-            std::vector<uint8_t> raw(ggml_nbytes(t_cache));
-            ggml_backend_tensor_get(t_rows, rows.data(), 0, rows.size() * sizeof(int32_t));
-            ggml_backend_tensor_get(t_cache, raw.data(), 0, raw.size());
+            rows_saved.resize((size_t) n_kv);
+            raw_saved.resize(ggml_nbytes(t_cache));
+            ggml_backend_tensor_get(t_rows, rows_saved.data(), 0, rows_saved.size() * sizeof(int32_t));
+            ggml_backend_tensor_get(t_cache, raw_saved.data(), 0, raw_saved.size());
             const auto * traits = ggml_get_type_traits(cache_type);
             const size_t row_bytes = ggml_row_size(cache_type, n_embd);
             std::vector<float> tmp((size_t) n_embd);
             for (int64_t i = 0; i < n_kv; ++i) {
-                traits->to_float(raw.data() + (size_t) rows[(size_t) i] * row_bytes, tmp.data(), n_embd);
+                traits->to_float(raw_saved.data() + (size_t) rows_saved[(size_t) i] * row_bytes, tmp.data(), n_embd);
                 for (int64_t e = 0; e < n_embd; ++e) {
                     kw[(size_t) (i * n_embd + e)] = ref_widen_f16(tmp[(size_t) e]);
                 }
@@ -24842,6 +24845,85 @@ struct test_q4p_mu_indexer : public test_case {
                            (long long) b, (long long) i, g, bg, ref, br);
                     return false;
                 }
+            }
+        }
+
+        // Direct CUDA-vs-CUDA 0-bit-diff check: run the stock CUDA GET_ROWS + lightning_indexer path
+        // on the same backend (F16 mask disables q4p_mu_lightning_indexer_can_run and lid_gather_source).
+        {
+            ggml_init_params ip = { 16 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+            ggml_context * rctx = ggml_init(ip);
+            if (!rctx) {
+                return false;
+            }
+            ggml_tensor * rq = ggml_new_tensor_3d(rctx, GGML_TYPE_F32, n_embd, n_head, n_batch);
+            ggml_tensor * rk_in = nullptr;
+            ggml_tensor * rcache = nullptr;
+            ggml_tensor * rrows = nullptr;
+            ggml_tensor * rk_f32 = nullptr;
+            if (cache_type == GGML_TYPE_F32) {
+                rk_f32 = ggml_new_tensor_3d(rctx, GGML_TYPE_F32, n_embd, 1, n_kv);
+                rk_in = rk_f32;
+            } else {
+                rcache = ggml_new_tensor_2d(rctx, cache_type, n_embd, n_kv + 64);
+                rrows  = ggml_new_tensor_1d(rctx, GGML_TYPE_I32, n_kv);
+                ggml_tensor * rg = ggml_get_rows(rctx, rcache, rrows);
+                ggml_set_output(rg);
+                rk_in = ggml_reshape_3d(rctx, rg, n_embd, 1, n_kv);
+            }
+            ggml_tensor * rw = ggml_new_tensor_2d(rctx, GGML_TYPE_F32, n_head, n_batch);
+            ggml_tensor * rm = ggml_new_tensor_2d(rctx, GGML_TYPE_F16, n_kv, n_batch);
+            ggml_tensor * ro = ggml_lightning_indexer(rctx, rq, rk_in, rw, rm);
+            ggml_set_output(ro);
+            ggml_cgraph * rgf = ggml_new_graph(rctx);
+            ggml_build_forward_expand(rgf, ro);
+            ggml_backend_buffer_t rbuf = ggml_backend_alloc_ctx_tensors(rctx, backend);
+            if (!rbuf) {
+                ggml_free(rctx);
+                return false;
+            }
+            ggml_backend_tensor_set(rq, q.data(), 0, q.size() * sizeof(float));
+            ggml_backend_tensor_set(rw, w.data(), 0, w.size() * sizeof(float));
+            if (cache_type == GGML_TYPE_F32) {
+                ggml_backend_tensor_set(rk_f32, kf_saved.data(), 0, kf_saved.size() * sizeof(float));
+            } else {
+                ggml_backend_tensor_set(rcache, raw_saved.data(), 0, raw_saved.size());
+                ggml_backend_tensor_set(rrows, rows_saved.data(), 0, rows_saved.size() * sizeof(int32_t));
+            }
+            std::vector<ggml_fp16_t> mf16((size_t) (n_kv * n_batch));
+            const ggml_fp16_t h0 = ggml_fp32_to_fp16(0.0f);
+            const ggml_fp16_t hninf = ggml_fp32_to_fp16(-INFINITY);
+            for (int64_t b = 0; b < n_batch; ++b) {
+                const int32_t lo = mask[(size_t) (2 * b + 0)];
+                const int32_t hi = mask[(size_t) (2 * b + 1)];
+                for (int64_t i = 0; i < n_kv; ++i) {
+                    mf16[(size_t) (b * n_kv + i)] = (i >= lo && i < hi) ? h0 : hninf;
+                }
+            }
+            ggml_backend_tensor_set(rm, mf16.data(), 0, mf16.size() * sizeof(ggml_fp16_t));
+            const ggml_status st = ggml_backend_graph_compute(backend, rgf);
+            std::vector<float> cuda_ref((size_t) (n_kv * n_batch));
+            if (st == GGML_STATUS_SUCCESS) {
+                ggml_backend_tensor_get(ro, cuda_ref.data(), 0, cuda_ref.size() * sizeof(float));
+            }
+            ggml_backend_buffer_free(rbuf);
+            ggml_free(rctx);
+            if (st != GGML_STATUS_SUCCESS) {
+                printf("[Q4P_MU] indexer CUDA ref compute failed ");
+                return false;
+            }
+            if (std::memcmp(got.data(), cuda_ref.data(), got.size() * sizeof(float)) != 0) {
+                for (size_t idx = 0; idx < got.size(); ++idx) {
+                    uint32_t bg = 0, bc = 0;
+                    std::memcpy(&bg, &got[idx], 4);
+                    std::memcpy(&bc, &cuda_ref[idx], 4);
+                    if (bg != bc) {
+                        printf("[Q4P_MU] indexer CUDA-vs-CUDA diff idx=%zu got=%g (0x%08x) base=%g (0x%08x) ",
+                               idx, got[idx], bg, cuda_ref[idx], bc);
+                        break;
+                    }
+                }
+                return false;
             }
         }
         return true;
@@ -24959,6 +25041,10 @@ struct test_q4p_mu_range_topk : public test_case {
                         // Streaming range: span > 32768 (e.g. 40,000)
                         lo = (int32_t) ((b % 2) * 12000 + rep * 7);
                         hi = (int32_t) std::min<int64_t>(n_kv, lo + 40000);
+                    } else if (pattern == 3) {
+                        // Single-user (-np 1) 100K shape: lo=0, hi ~ 25000 inside n_kv=25600
+                        lo = 0;
+                        hi = (int32_t) std::min<int64_t>(n_kv, std::max<int64_t>(k + 128, n_kv - 600 - rep * 17 + b * 4));
                     } else {
                         // Edge cases: span < k (tests prefix/mid/suffix -Inf fill), empty range, lo=0 short span
                         if (b == 0) {
@@ -25045,6 +25131,460 @@ struct test_q4p_mu_range_topk : public test_case {
                     }
                 }
             }
+        }
+
+        // Direct CUDA-vs-CUDA 0-diff check: SCALE(score, 1.0f) -> TOP_K runs stock CUDA TOP_K on the same scores.
+        if (mu_on) {
+            ggml_init_params ip = { 8 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+            ggml_context * rctx = ggml_init(ip);
+            if (!rctx) {
+                return false;
+            }
+            ggml_tensor * rin = ggml_new_tensor_2d(rctx, GGML_TYPE_F32, n_kv, n_batch);
+            ggml_tensor * rsc = ggml_scale(rctx, rin, 1.0f);
+            ggml_tensor * rtk = ggml_top_k(rctx, rsc, k);
+            ggml_set_output(rtk);
+            ggml_cgraph * rgf = ggml_new_graph(rctx);
+            ggml_build_forward_expand(rgf, rtk);
+            ggml_backend_buffer_t rbuf = ggml_backend_alloc_ctx_tensors(rctx, backend);
+            if (!rbuf) {
+                ggml_free(rctx);
+                return false;
+            }
+            ggml_backend_tensor_set(rin, scores.data(), 0, scores.size() * sizeof(float));
+            const ggml_status st = ggml_backend_graph_compute(backend, rgf);
+            std::vector<int32_t> cuda_ref((size_t) (k * n_batch));
+            if (st == GGML_STATUS_SUCCESS) {
+                ggml_backend_tensor_get(rtk, cuda_ref.data(), 0, cuda_ref.size() * sizeof(int32_t));
+            }
+            ggml_backend_buffer_free(rbuf);
+            ggml_free(rctx);
+            if (st != GGML_STATUS_SUCCESS) {
+                printf("[Q4P_MU] range_topk CUDA ref compute failed ");
+                return false;
+            }
+            const bool ampere_on = env_amp && std::atoi(env_amp) != 0;
+            if (ampere_on) {
+                if (std::memcmp(got.data(), cuda_ref.data(), got.size() * sizeof(int32_t)) != 0) {
+                    for (size_t idx = 0; idx < got.size(); ++idx) {
+                        if (got[idx] != cuda_ref[idx]) {
+                            printf("[Q4P_MU] range_topk CUDA-vs-CUDA diff idx=%zu got=%d base=%d ",
+                                   idx, got[idx], cuda_ref[idx]);
+                            break;
+                        }
+                    }
+                    return false;
+                }
+            } else if (pattern != 2) {
+                // Without GGML_CUDA_TOPK_AMPERE=1, stock TOP_K emits value-sorted order (and may break ties differently
+                // at the k-th threshold); verify exact index-set parity whenever the k-th value has no tie.
+                for (int64_t r = 0; r < n_batch; ++r) {
+                    const float * row = scores.data() + (size_t) r * (size_t) n_kv;
+                    std::vector<int32_t> cr(cuda_ref.begin() + r * k, cuda_ref.begin() + (r + 1) * k);
+                    std::sort(cr.begin(), cr.end());
+                    const int32_t * gr = got.data() + (size_t) r * (size_t) k;
+                    if (std::memcmp(gr, cr.data(), (size_t) k * sizeof(int32_t)) != 0) {
+                        std::vector<uint32_t> kg((size_t) k), kc((size_t) k);
+                        for (int32_t i = 0; i < k; ++i) {
+                            kg[(size_t) i] = ref_ord_key(row[gr[i]]);
+                            kc[(size_t) i] = ref_ord_key(row[cr[(size_t) i]]);
+                        }
+                        std::sort(kg.begin(), kg.end());
+                        std::sort(kc.begin(), kc.end());
+                        if (kg != kc) {
+                            printf("[Q4P_MU] range_topk CUDA-vs-CUDA value-set diff r=%lld ", (long long) r);
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        return true;
+    }
+};
+
+// [Q4P_MU] Single-user (-np 1) 100K host-paged QSA CLOCK SJ-KVaRN 4/4 CUDA-vs-CUDA 0-bit-diff regression test:
+// exercises QSA indexer (n_pool=25600, [0, hi)) -> range-aware top-k (k=2048) -> host-paged QSA CLOCK body
+// (ggml_backend_cuda_qsa_resident_buffer_type -> fattn-mma-sjkvarn stream_k=true) at 256-padded n_kv=4352
+// (4352 % 2048 != 0) for T=1 (draft) and T=5 (verify), asserting 0-bit diff vs stock CUDA top-k + identical FA.
+struct test_q4p_mu_sj_np1 : public test_case {
+    static constexpr int64_t n_pool  = 25600;
+    static constexpr int32_t k_pool  = 2048;
+    static constexpr int64_t hs      = 256;
+    static constexpr int64_t nh      = 16;
+    static constexpr int64_t hkv     = 2;
+    static constexpr int64_t sj_S    = 128;
+    static constexpr int64_t sj_G    = 128;
+    static constexpr int64_t sj_ng   = 32;
+    static constexpr int64_t sj_B    = sj_S + sj_ng * sj_G; // 4224
+    static constexpr int64_t sj_cap  = 128;
+    static constexpr int64_t sj_N    = sj_B + sj_cap;       // 4352 (256-padded, not 2048-padded)
+    static constexpr int32_t res_grp = 16;                  // 512 4-cell CLOCK pages (>= 5 * 64 = 320 selected)
+    static constexpr int32_t sel_p   = 64;                  // 64 4-cell pools = 256 cells per query
+
+    const int64_t n_q; // 1 (draft) or 5 (verify)
+    int           replay_idx = 0;
+
+    ggml_tensor * t_q     = nullptr;
+    ggml_tensor * t_cache = nullptr;
+    ggml_tensor * t_rows  = nullptr;
+    ggml_tensor * t_w     = nullptr;
+    ggml_tensor * t_mask  = nullptr;
+    ggml_tensor * t_score = nullptr;
+    ggml_tensor * t_out   = nullptr;
+
+    std::string op_desc(ggml_tensor *) override { return "Q4P_MU"; }
+    std::string vars() override { return "kind=sj_np1_clock," + VARS_TO_STR1(n_q); }
+    bool run_whole_graph() override { return true; }
+    int  graph_replays() override { return 4; }
+    double max_err() override { return 0.0; }
+
+    double err(const float * a, const float * b, size_t n) override {
+        GGML_UNUSED_VARS(a, b, n);
+        return 0.0;
+    }
+
+    bool deterministic(ggml_backend_t backend) override {
+        const char * name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)));
+        return strcmp(name, "CUDA") == 0;
+    }
+
+    explicit test_q4p_mu_sj_np1(int64_t n_q) : n_q(n_q) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        replay_idx = 0;
+        const int64_t n_embd = 128;
+        const int64_t n_head = 4;
+        t_q     = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, n_head, n_q);
+        t_cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n_embd, n_pool + 32);
+        t_rows  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_pool);
+        t_w     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_head, n_q);
+        t_mask  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 2, n_q);
+        ggml_tensor * gathered = ggml_get_rows(ctx, t_cache, t_rows);
+        ggml_tensor * pooled   = ggml_reshape_3d(ctx, gathered, n_embd, 1, n_pool);
+        t_score = ggml_lightning_indexer(ctx, t_q, pooled, t_w, t_mask);
+        ggml_set_name(t_score, "indexer_score");
+        ggml_set_output(t_score);
+        t_out = ggml_top_k(ctx, t_score, k_pool);
+        ggml_set_name(t_out, "top_k");
+        ggml_set_output(t_out);
+        return t_out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        const int rep = replay_idx++;
+        const int64_t n_embd = 128;
+        const int64_t n_head = 4;
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE) {
+                continue;
+            }
+            if (t == t_q) {
+                std::vector<float> q((size_t) (n_embd * n_head * n_q));
+                for (size_t i = 0; i < q.size(); ++i) {
+                    const uint32_t h = (uint32_t) ((i + 13) * 2654435761u) ^ (uint32_t) (rep * 733 + (int) n_q * 29);
+                    q[i] = -1.0f + (float) (h & 0xffffu) * (2.0f / 65535.0f);
+                }
+                ggml_backend_tensor_set(t, q.data(), 0, q.size() * sizeof(float));
+            } else if (t == t_w) {
+                std::vector<float> w((size_t) (n_head * n_q), 1.0f / sqrtf(128.0f));
+                ggml_backend_tensor_set(t, w.data(), 0, w.size() * sizeof(float));
+            } else if (t == t_rows) {
+                std::vector<int32_t> rows((size_t) n_pool);
+                const int64_t n_cache_rows = n_pool + 32;
+                for (int64_t i = 0; i < n_pool; ++i) {
+                    rows[(size_t) i] = (int32_t) ((i * 5 + rep * 13) % n_cache_rows);
+                }
+                ggml_backend_tensor_set(t, rows.data(), 0, rows.size() * sizeof(int32_t));
+            } else if (t == t_cache) {
+                const int64_t nrows_k = n_pool + 32;
+                std::vector<float> kf((size_t) (n_embd * nrows_k));
+                for (size_t i = 0; i < kf.size(); ++i) {
+                    const uint32_t h = (uint32_t) ((i + 19) * 1597334677u) ^ (uint32_t) (rep * 317);
+                    kf[i] = -1.5f + (float) (h & 0xffffu) * (3.0f / 65535.0f);
+                }
+                std::vector<uint8_t> buf(ggml_nbytes(t));
+                ggml_quantize_chunk(GGML_TYPE_F16, kf.data(), buf.data(), 0, nrows_k, n_embd, nullptr);
+                ggml_backend_tensor_set(t, buf.data(), 0, buf.size());
+            } else if (t == t_mask) {
+                std::vector<int32_t> m((size_t) (2 * n_q));
+                for (int64_t b = 0; b < n_q; ++b) {
+                    m[(size_t) (2 * b + 0)] = 0;
+                    m[(size_t) (2 * b + 1)] = (int32_t) (25000 - rep * 19 + b);
+                }
+                ggml_backend_tensor_set(t, m.data(), 0, m.size() * sizeof(int32_t));
+            }
+        }
+    }
+
+    bool verify_backend_result(ggml_backend_t backend) override {
+        const char * reg_name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)));
+        if (!reg_name || std::strcmp(reg_name, "CUDA") != 0) {
+            return true;
+        }
+        const int rep = replay_idx > 0 ? replay_idx - 1 : 0;
+        const char * env_amp = std::getenv("GGML_CUDA_TOPK_AMPERE");
+        const bool ampere_on = env_amp && std::atoi(env_amp) != 0;
+
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+        using resident_buft_fn = ggml_backend_buffer_type_t (*)(ggml_backend_dev_t, size_t, uint32_t);
+        auto resident_buft = reinterpret_cast<resident_buft_fn>(ggml_backend_reg_get_proc_address(
+                ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_qsa_resident_buffer_type"));
+        if (!resident_buft) {
+            printf("[Q4P_MU] sj_np1_clock: qsa_resident_buffer_type unavailable ");
+            return false;
+        }
+
+        std::vector<float>   scores((size_t) (n_pool * n_q));
+        std::vector<int32_t> tk_mu((size_t) (k_pool * n_q));
+        ggml_backend_tensor_get(t_score, scores.data(), 0, scores.size() * sizeof(float));
+        ggml_backend_tensor_get(t_out, tk_mu.data(), 0, tk_mu.size() * sizeof(int32_t));
+
+        // 1. Run stock CUDA TOP_K on the exact same scores (SCALE(score, 1.0f) bypasses q4p_mu_top_k_try).
+        std::vector<int32_t> tk_base((size_t) (k_pool * n_q));
+        {
+            ggml_init_params ip = { 8 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+            ggml_context * rctx = ggml_init(ip);
+            if (!rctx) {
+                return false;
+            }
+            ggml_tensor * rin = ggml_new_tensor_2d(rctx, GGML_TYPE_F32, n_pool, n_q);
+            ggml_tensor * rsc = ggml_scale(rctx, rin, 1.0f);
+            ggml_tensor * rtk = ggml_top_k(rctx, rsc, k_pool);
+            ggml_set_output(rtk);
+            ggml_cgraph * rgf = ggml_new_graph(rctx);
+            ggml_build_forward_expand(rgf, rtk);
+            ggml_backend_buffer_t rbuf = ggml_backend_alloc_ctx_tensors(rctx, backend);
+            if (!rbuf) {
+                ggml_free(rctx);
+                return false;
+            }
+            ggml_backend_tensor_set(rin, scores.data(), 0, scores.size() * sizeof(float));
+            const ggml_status st = ggml_backend_graph_compute(backend, rgf);
+            if (st == GGML_STATUS_SUCCESS) {
+                ggml_backend_tensor_get(rtk, tk_base.data(), 0, tk_base.size() * sizeof(int32_t));
+            }
+            ggml_backend_buffer_free(rbuf);
+            ggml_free(rctx);
+            if (st != GGML_STATUS_SUCCESS) {
+                printf("[Q4P_MU] sj_np1_clock: base CUDA top_k failed ");
+                return false;
+            }
+        }
+        if (ampere_on && std::memcmp(tk_mu.data(), tk_base.data(), tk_mu.size() * sizeof(int32_t)) != 0) {
+            printf("[Q4P_MU] sj_np1_clock: top_k CUDA-vs-CUDA diff ");
+            return false;
+        }
+        if (!ampere_on) {
+            for (int64_t q = 0; q < n_q; ++q) {
+                std::vector<int32_t> rm(tk_mu.begin() + q * k_pool, tk_mu.begin() + (q + 1) * k_pool);
+                std::vector<int32_t> rb(tk_base.begin() + q * k_pool, tk_base.begin() + (q + 1) * k_pool);
+                std::sort(rm.begin(), rm.end());
+                std::sort(rb.begin(), rb.end());
+                if (rm != rb) {
+                    const float * row = scores.data() + (size_t) q * (size_t) n_pool;
+                    std::vector<uint32_t> km((size_t) k_pool), kb((size_t) k_pool);
+                    for (int32_t i = 0; i < k_pool; ++i) {
+                        km[(size_t) i] = test_q4p_mu_range_topk::ref_ord_key(row[rm[(size_t) i]]);
+                        kb[(size_t) i] = test_q4p_mu_range_topk::ref_ord_key(row[rb[(size_t) i]]);
+                    }
+                    std::sort(km.begin(), km.end());
+                    std::sort(kb.begin(), kb.end());
+                    if (km != kb) {
+                        printf("[Q4P_MU] sj_np1_clock: top_k value-set diff q=%lld ", (long long) q);
+                        return false;
+                    }
+                    // Tie at k-th threshold under non-Ampere stock top_k: keep identical sorted selection for FA check.
+                    std::copy(rm.begin(), rm.end(), tk_base.begin() + q * k_pool);
+                }
+            }
+        }
+
+        // 2. Build 256-padded (n_kv=4352, not 2048-padded) masks & QSA CLOCK ids from tk_mu vs tk_base.
+        const int32_t width = sel_p * 4;
+        const int64_t body_pools = (sj_B - sj_S) / 4; // 1024 4-cell pools in [sj_S, sj_B)
+        const ggml_fp16_t h0    = ggml_fp32_to_fp16(0.0f);
+        const ggml_fp16_t hninf = ggml_fp32_to_fp16(-INFINITY);
+        auto build_sel = [&](const std::vector<int32_t> & tk, std::vector<ggml_fp16_t> & mask_out, std::vector<int32_t> & ids_out) {
+            mask_out.assign((size_t) (sj_N * n_q), hninf);
+            ids_out.assign((size_t) (width * n_q), -1);
+            for (int64_t q = 0; q < n_q; ++q) {
+                std::vector<int32_t> row(tk.begin() + q * k_pool, tk.begin() + (q + 1) * k_pool);
+                if (!ampere_on) {
+                    std::sort(row.begin(), row.end());
+                }
+                ggml_fp16_t * mrow = mask_out.data() + (size_t) q * (size_t) sj_N;
+                for (int64_t p = 0; p < sj_S; ++p) {
+                    mrow[p] = h0;
+                }
+                for (int64_t p = sj_B; p < sj_N; ++p) {
+                    mrow[p] = h0;
+                }
+                int32_t * irow = ids_out.data() + (size_t) q * (size_t) width;
+                for (int32_t j = 0; j < sel_p; ++j) {
+                    const int32_t bp = (int32_t) (((int64_t) row[(size_t) (j * (k_pool / sel_p))] + rep * 37) % body_pools);
+                    const int32_t cell0 = (int32_t) sj_S + bp * 4;
+                    for (int32_t m = 0; m < 4; ++m) {
+                        irow[j * 4 + m] = cell0 + m;
+                        mrow[cell0 + m] = h0;
+                    }
+                }
+            }
+        };
+        std::vector<ggml_fp16_t> mask_mu, mask_base;
+        std::vector<int32_t>     ids_mu,  ids_base;
+        build_sel(tk_mu,   mask_mu,   ids_mu);
+        build_sel(tk_base, mask_base, ids_base);
+
+        // 3. Run host-paged QSA CLOCK SJ-KVaRN 4/4 FLASH_ATTN_EXT (fattn-mma-sjkvarn stream_k=true) on CUDA0.
+        const size_t rec_b = ggml_sj_kvarn_rec_bytes(hs, sj_G, 4, 4);
+        ggml_backend_buffer_type_t buft = resident_buft(dev, rec_b * (size_t) hkv, (uint32_t) res_grp);
+        if (!buft) {
+            printf("[Q4P_MU] sj_np1_clock: resident_buft allocation failed ");
+            return false;
+        }
+        ggml_init_params fip = { 24 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+        ggml_context * fctx = ggml_init(fip);
+        ggml_context * bctx = ggml_init({ 4 * ggml_tensor_overhead(), nullptr, true });
+        if (!fctx || !bctx) {
+            if (bctx) { ggml_free(bctx); }
+            if (fctx) { ggml_free(fctx); }
+            return false;
+        }
+        ggml_tensor * fq     = ggml_new_tensor_4d(fctx, GGML_TYPE_F32, hs, n_q, nh, 1);
+        ggml_tensor * fk     = ggml_new_tensor_4d(fctx, GGML_TYPE_F16, hs, sj_S + sj_cap, hkv, 1);
+        ggml_tensor * fv     = ggml_new_tensor_4d(fctx, GGML_TYPE_F16, hs, sj_S + sj_cap, hkv, 1);
+        ggml_tensor * fdesc  = ggml_new_tensor_1d(fctx, GGML_TYPE_I32, GGML_SJKVARN_DESC_N_ENTRIES);
+        ggml_tensor * fm_mu  = ggml_new_tensor_4d(fctx, GGML_TYPE_F16, sj_N, n_q, 1, 1);
+        ggml_tensor * fm_bs  = ggml_new_tensor_4d(fctx, GGML_TYPE_F16, sj_N, n_q, 1, 1);
+        ggml_tensor * fi_mu  = ggml_new_tensor_2d(fctx, GGML_TYPE_I32, width, n_q);
+        ggml_tensor * fi_bs  = ggml_new_tensor_2d(fctx, GGML_TYPE_I32, width, n_q);
+        ggml_tensor * fbody  = ggml_new_tensor_1d(bctx, GGML_TYPE_I8, (int64_t) (rec_b * (size_t) hkv * (size_t) sj_ng));
+        fbody->op_params[7]  = GGML_TYPE_F32;
+
+        auto make_fa = [&](ggml_tensor * fm, ggml_tensor * fi) {
+            ggml_tensor * fa = ggml_flash_attn_ext(fctx, fq, fk, fv, fm, 1.0f / sqrtf((float) hs), 0.0f, 0.0f);
+            ggml_flash_attn_ext_set_sj_kvarn(fa, fbody, fdesc, 4, 4, (int32_t) sj_N);
+            fa->src[7] = fi;
+            ggml_prec_set_acc(fa, GGML_PREC_F32);
+            ggml_set_output(fa);
+            return fa;
+        };
+        ggml_tensor * fa_mu = make_fa(fm_mu, fi_mu);
+        ggml_tensor * fa_bs = make_fa(fm_bs, fi_bs);
+        ggml_cgraph * fgf = ggml_new_graph(fctx);
+        ggml_build_forward_expand(fgf, fa_mu);
+        ggml_build_forward_expand(fgf, fa_bs);
+
+        ggml_backend_buffer_t fbuf = ggml_backend_alloc_ctx_tensors(fctx, backend);
+        ggml_backend_buffer_t bbuf = ggml_backend_alloc_ctx_tensors_from_buft(bctx, buft);
+        if (!fbuf || !bbuf) {
+            if (bbuf) { ggml_backend_buffer_free(bbuf); }
+            if (fbuf) { ggml_backend_buffer_free(fbuf); }
+            ggml_free(bctx);
+            ggml_free(fctx);
+            return false;
+        }
+
+        std::mt19937 gen(0x7A31u + (uint32_t) rep * 991u + (uint32_t) n_q * 41u);
+        auto uni = [&](float lo, float hi) { return lo + (hi - lo) * (float) (gen() / 4294967296.0); };
+
+        std::vector<float> q_data((size_t) ggml_nelements(fq));
+        for (float & v : q_data) { v = uni(-0.5f, 0.5f); }
+        std::vector<ggml_fp16_t> k_data((size_t) ggml_nelements(fk)), v_data((size_t) ggml_nelements(fv));
+        for (size_t i = 0; i < k_data.size(); ++i) {
+            k_data[i] = ggml_fp32_to_fp16(uni(-0.5f, 0.5f));
+            v_data[i] = ggml_fp32_to_fp16(uni(-0.5f, 0.5f));
+        }
+        std::vector<int32_t> dd((size_t) GGML_SJKVARN_DESC_N_ENTRIES, 0);
+        dd[GGML_SJKVARN_DESC_S]         = (int32_t) sj_S;
+        dd[GGML_SJKVARN_DESC_CAP]       = (int32_t) sj_cap;
+        dd[GGML_SJKVARN_DESC_B]         = (int32_t) sj_B;
+        dd[GGML_SJKVARN_DESC_N]         = (int32_t) sj_N;
+        dd[GGML_SJKVARN_DESC_QPOS0]     = (int32_t) (sj_N - n_q);
+        dd[GGML_SJKVARN_DESC_G]         = (int32_t) sj_G;
+        dd[GGML_SJKVARN_DESC_D]         = (int32_t) hs;
+        dd[GGML_SJKVARN_DESC_RECBYTES]  = (int32_t) rec_b;
+        dd[GGML_SJKVARN_DESC_HKV]       = (int32_t) hkv;
+        dd[GGML_SJKVARN_DESC_BODY_TYPE] = GGML_TYPE_F32;
+        dd[GGML_SJKVARN_DESC_TYPE_K]    = GGML_TYPE_F16;
+        dd[GGML_SJKVARN_DESC_TYPE_V]    = GGML_TYPE_F16;
+        dd[GGML_SJKVARN_DESC_SINK_TYPE] = 0;
+
+        const size_t k_row = (size_t) hs / 2, v_row = (size_t) hs / 2;
+        const size_t v_payload = k_row * (size_t) sj_G;
+        const size_t k_scale = v_payload + v_row * (size_t) sj_G;
+        const size_t k_zero  = k_scale + 2 * (size_t) hs;
+        const size_t k_tok   = k_zero  + 2 * (size_t) hs;
+        const size_t v_ch    = k_tok   + 2 * (size_t) sj_G;
+        const size_t v_scale = v_ch    + 2 * (size_t) hs;
+        const size_t v_zero  = v_scale + 2 * (size_t) sj_G;
+        std::vector<uint8_t> body_data(rec_b * (size_t) hkv * (size_t) sj_ng);
+        auto put_h = [&](uint8_t * rec, size_t off, float x) {
+            const ggml_fp16_t h = ggml_fp32_to_fp16(x);
+            std::memcpy(rec + off, &h, 2);
+        };
+        for (int64_t ri = 0; ri < hkv * sj_ng; ++ri) {
+            uint8_t * rec = body_data.data() + (size_t) ri * rec_b;
+            for (size_t i = 0; i < k_scale; ++i) {
+                rec[i] = (uint8_t) (gen() & 0xFFu);
+            }
+            for (int64_t d = 0; d < hs; ++d) {
+                put_h(rec, k_scale + 2 * (size_t) d, uni(0.02f, 0.08f));
+                put_h(rec, k_zero  + 2 * (size_t) d, uni(-0.6f, -0.2f));
+                put_h(rec, v_ch    + 2 * (size_t) d, uni(0.5f, 1.5f));
+            }
+            for (int64_t t2 = 0; t2 < sj_G; ++t2) {
+                put_h(rec, k_tok   + 2 * (size_t) t2, uni(0.5f, 1.5f));
+                put_h(rec, v_scale + 2 * (size_t) t2, uni(0.02f, 0.08f));
+                put_h(rec, v_zero  + 2 * (size_t) t2, uni(-0.6f, -0.2f));
+            }
+        }
+
+        ggml_backend_tensor_set(fq,    q_data.data(),    0, q_data.size() * sizeof(float));
+        ggml_backend_tensor_set(fk,    k_data.data(),    0, k_data.size() * sizeof(ggml_fp16_t));
+        ggml_backend_tensor_set(fv,    v_data.data(),    0, v_data.size() * sizeof(ggml_fp16_t));
+        ggml_backend_tensor_set(fdesc, dd.data(),        0, dd.size() * sizeof(int32_t));
+        ggml_backend_tensor_set(fm_mu, mask_mu.data(),   0, mask_mu.size() * sizeof(ggml_fp16_t));
+        ggml_backend_tensor_set(fm_bs, mask_base.data(), 0, mask_base.size() * sizeof(ggml_fp16_t));
+        ggml_backend_tensor_set(fi_mu, ids_mu.data(),    0, ids_mu.size() * sizeof(int32_t));
+        ggml_backend_tensor_set(fi_bs, ids_base.data(),  0, ids_base.size() * sizeof(int32_t));
+        ggml_backend_tensor_set(fbody, body_data.data(), 0, body_data.size());
+
+        const ggml_status st = ggml_backend_graph_compute(backend, fgf);
+        std::vector<float> out_mu((size_t) ggml_nelements(fa_mu));
+        std::vector<float> out_bs((size_t) ggml_nelements(fa_bs));
+        if (st == GGML_STATUS_SUCCESS) {
+            ggml_backend_tensor_get(fa_mu, out_mu.data(), 0, out_mu.size() * sizeof(float));
+            ggml_backend_tensor_get(fa_bs, out_bs.data(), 0, out_bs.size() * sizeof(float));
+        }
+        ggml_backend_buffer_free(bbuf);
+        ggml_backend_buffer_free(fbuf);
+        ggml_free(bctx);
+        ggml_free(fctx);
+
+        if (st != GGML_STATUS_SUCCESS) {
+            printf("[Q4P_MU] sj_np1_clock: FA compute failed ");
+            return false;
+        }
+        for (size_t i = 0; i < out_mu.size(); ++i) {
+            if (!std::isfinite(out_mu[i]) || !std::isfinite(out_bs[i])) {
+                printf("[Q4P_MU] sj_np1_clock: non-finite output idx=%zu mu=%g base=%g ", i, out_mu[i], out_bs[i]);
+                return false;
+            }
+        }
+        if (std::memcmp(out_mu.data(), out_bs.data(), out_mu.size() * sizeof(float)) != 0) {
+            for (size_t i = 0; i < out_mu.size(); ++i) {
+                uint32_t bm = 0, bb = 0;
+                std::memcpy(&bm, &out_mu[i], 4);
+                std::memcpy(&bb, &out_bs[i], 4);
+                if (bm != bb) {
+                    printf("[Q4P_MU] sj_np1_clock: FA CUDA-vs-CUDA diff idx=%zu mu=%g (0x%08x) base=%g (0x%08x) ",
+                           i, out_mu[i], bm, out_bs[i], bb);
+                    break;
+                }
+            }
+            return false;
         }
         return true;
     }
@@ -36765,6 +37305,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_q4p_mu_range_topk(75776,  3, 2048, 0));
     test_cases.emplace_back(new test_q4p_mu_range_topk(75776, 12, 2048, 2));
     test_cases.emplace_back(new test_q4p_mu_range_topk(60000,  8, 2048, 1));
+    test_cases.emplace_back(new test_q4p_mu_range_topk(25600,  5, 2048, 3));
+    test_cases.emplace_back(new test_q4p_mu_sj_np1(1));
+    test_cases.emplace_back(new test_q4p_mu_sj_np1(5));
 
     return test_cases;
 }
