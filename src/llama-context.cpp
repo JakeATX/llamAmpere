@@ -9773,10 +9773,11 @@ uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_to
     // fork (UBPEER, COORD 12-04): a built-in MTP helper that shares this compute may stay attached during the loan. It
     // cannot use the lent buffer (ggml-alloc never adopts a borrowed donor buffer), so it allocates its own compute
     // buffer of its reserve size; the loan is taken only when that size plus the headroom fits in owned free memory.
-    // LLAMA_UB_LOAN_PEER=0 = old rule (no loan with a helper). Another KV-scratch user still keeps the plain path.
+    // Opt-in (LLAMA_UB_LOAN_PEER=1) for v0.8.0.5: no measured gain yet (Qwen4 runs B1, which keeps the loan off anyway).
+    // Unset or 0 = old rule (no loan with a helper). Another KV-scratch user still keeps the plain path.
     const char * peer_env = getenv("LLAMA_UB_LOAN_PEER");
     const bool peer_loan = compute_peer != nullptr && compute_peer->cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
-            !(peer_env && peer_env[0] == '0');
+            peer_env && atoi(peer_env) != 0;
     const bool loan_ok = !(loan_env && loan_env[0] == '0') && (compute_peer == nullptr || peer_loan) && mtp_scratch_clients.empty() &&
             !mtp_scratch_active && b1_kv_backend == nullptr && !b1;
     // The helper is measured at the loan floor rows (the target's boot reserve rows, the donor size it shares otherwise);
@@ -9945,7 +9946,7 @@ bool llama_context::ub_peer_need_measure(uint32_t rows) {
     }
     ub_peer_rows = n_tokens;
     LLAMA_LOG_INFO("%s: MTP helper compute %.1f MiB at %u prompt rows (own buffer while the KV-tail loan is out, its prompt "
-            "rows capped there; LLAMA_UB_LOAN_PEER=0 = no loan with a helper)\n", __func__, total / 1048576.0, n_tokens);
+            "rows capped there; LLAMA_UB_LOAN_PEER=1 opt-in)\n", __func__, total / 1048576.0, n_tokens);
     return true;
 }
 
