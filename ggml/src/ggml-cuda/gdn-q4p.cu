@@ -1198,29 +1198,29 @@ void ggml_cuda_q4p_gdnr_add_alloc_deps(
 
         // Keep gdn (attn_out scratch + tail), its inputs, weight, gate, and slot_rows alive until m.out
         // so ggml-alloc never aliases m.out onto any buffer still live during the fused kernel.
-        add_alloc_dep(user_data, gdn, m.out);
+        add_alloc_dep(user_data, const_cast<ggml_tensor *>(gdn), const_cast<ggml_tensor *>(m.out));
         for (int si = 0; si < 6; ++si) {
             if (gdn->src[si] != nullptr && gdn->src[si]->data == nullptr) {
-                add_alloc_dep(user_data, gdn->src[si], m.out);
+                add_alloc_dep(user_data, const_cast<ggml_tensor *>(gdn->src[si]), const_cast<ggml_tensor *>(m.out));
             }
         }
         if (ggml_get_op_params_i32(gdn, 2) > 0) {
             if (gdn->src[6] != nullptr && gdn->src[6]->data == nullptr) {
-                add_alloc_dep(user_data, gdn->src[6], m.out);
+                add_alloc_dep(user_data, const_cast<ggml_tensor *>(gdn->src[6]), const_cast<ggml_tensor *>(m.out));
             }
             if (gdn->src[7] != nullptr && gdn->src[7]->data == nullptr) {
-                add_alloc_dep(user_data, gdn->src[7], m.out);
+                add_alloc_dep(user_data, const_cast<ggml_tensor *>(gdn->src[7]), const_cast<ggml_tensor *>(m.out));
             }
         }
         if (cache_op != nullptr && cache_op->op == GGML_OP_SET_ROWS &&
                 cache_op->src[1] != nullptr && cache_op->src[1]->data == nullptr) {
-            add_alloc_dep(user_data, cache_op->src[1], m.out);
+            add_alloc_dep(user_data, const_cast<ggml_tensor *>(cache_op->src[1]), const_cast<ggml_tensor *>(m.out));
         }
         if (m.w->data == nullptr) {
-            add_alloc_dep(user_data, m.w, m.out);
+            add_alloc_dep(user_data, const_cast<ggml_tensor *>(m.w), const_cast<ggml_tensor *>(m.out));
         }
         if (m.gate->data == nullptr) {
-            add_alloc_dep(user_data, m.gate, m.out);
+            add_alloc_dep(user_data, const_cast<ggml_tensor *>(m.gate), const_cast<ggml_tensor *>(m.out));
         }
 
         i = m.out_idx;
