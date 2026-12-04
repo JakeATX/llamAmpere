@@ -274,6 +274,8 @@ struct common_speculative_impl {
     virtual ~common_speculative_impl() = default;
 
     virtual void begin(llama_seq_id seq_id, const llama_tokens & prompt) = 0;
+    // [MTPPROMPT] the server tells the drafter how long the coming prompt is (before its prefill); -1 = unknown
+    virtual void set_prompt_len(llama_seq_id /*seq_id*/, int32_t /*n_prompt*/) {}
 
     virtual bool process(const llama_batch & batch) = 0;
     virtual bool process_range(const llama_batch & batch, int32_t output_offset) { return output_offset == 0 && process(batch); }
@@ -3263,6 +3265,18 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
     // CDEPTH (--spec-depth-policy cdepth): per-token confidence stop rule between n_min_adaptive and n_max
     bool cdepth = false;
+    // [MTPPROMPT] Jake 12-04: the MTP head need not run over a whole prompt. With LLAMA_MTP_PROMPT_KEEP=W (>= 0) a prompt chunk is
+    // skipped while the draft memory of its sequence is still empty and the chunk ends before (prompt length - W): the draft
+    // KV then starts contiguously at the first chunk that reaches the last W prompt positions (no holes, so a checkpoint holds
+    // only positions really processed), and only the target-row carry moves on. -1 (default) = process every prompt row.
+    int32_t prompt_keep = -1;
+    std::vector<int32_t> prompt_len_hint;
+    size_t n_prompt_skipped = 0;
+    void set_prompt_len(llama_seq_id seq_id, int32_t n_prompt) override {
+        if (seq_id >= 0 && seq_id < (llama_seq_id) prompt_len_hint.size()) {
+            prompt_len_hint[seq_id] = n_prompt;
+        }
+    }
     common_speculative_cdepth_model cd_model;
     std::vector<common_speculative_cdepth_state> cd_state; // [n_seq]
     bool cd_chain_warned = false;
@@ -3389,6 +3403,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         GGML_ASSERT(ctx_tgt && ctx_dft && "MTP requires ctx_tgt and ctx_dft to be set");
 
         n_embd = llama_model_n_embd_nextn(llama_get_model(ctx_dft));
+        {
+            prompt_len_hint.assign(n_seq, -1);
+            const char * e = getenv("LLAMA_MTP_PROMPT_KEEP");
+            prompt_keep = e && *e ? std::max(-1, atoi(e)) : -1;
+            if (prompt_keep >= 0) {
+                LOG_INF("%s: [MTPPROMPT] MTP prompt catch-up limited to the last %d prompt positions\n", __func__, prompt_keep);
+            }
+        }
         GGML_ASSERT(n_embd == llama_model_n_embd_nextn(llama_get_model(ctx_tgt)) &&
                 "MTP input row width must match the target h_nextn width");
         n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));
@@ -4028,6 +4050,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         if (seq_id >= 0 && seq_id < (llama_seq_id) wc_cut.size()) {
             wc_cut[seq_id] = 0;
         }
+        if (seq_id >= 0 && seq_id < (llama_seq_id) prompt_len_hint.size()) {
+            prompt_len_hint[seq_id] = -1; // [MTPPROMPT] the prompt is done: later batches (generation, context shift) are never skipped
+        }
         // new request: reseed the p/q draft RNG once, then it advances across draft rounds
         if (q_smpls[seq_id]) {
             common_sampler_reset(q_smpls[seq_id].get());
@@ -4178,9 +4203,28 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
         const bool use_handoff = handoff && one_seq && llama_mtp_handoff_ready(ctx_tgt, output_offset, n_tokens);
 
+        // [MTPPROMPT] skip a single-sequence prompt chunk that ends before the kept tail while the draft memory is still empty
+        bool skip_call = false;
+        if (prompt_keep >= 0 && one_seq && !is_mem_shared) {
+            const llama_seq_id s0 = batch_in.seq_id[0][0];
+            const int32_t n_prompt = s0 >= 0 && s0 < (llama_seq_id) prompt_len_hint.size() ? prompt_len_hint[s0] : -1;
+            const llama_pos p1 = batch_in.pos[n_tokens - 1];
+            skip_call = n_prompt > 0 && (int64_t) p1 < (int64_t) n_prompt - prompt_keep &&
+                        llama_memory_seq_pos_max(llama_get_memory(ctx_dft), s0) < 0 &&
+                        !(defer_enabled && !defer.tok.empty());
+            if (skip_call) {
+                if (n_prompt_skipped == 0) {
+                    LOG_INF("[MTPPROMPT] engaged: prompt %d, MTP catch-up starts at the first chunk reaching position %lld\n",
+                            n_prompt, (long long) n_prompt - prompt_keep);
+                }
+                n_prompt_skipped += (size_t) n_tokens;
+            }
+        }
         // if kv is shared with target (e.g Gemma4), then we can skip this catch-up decode
         const int32_t defer_cap = defer_capacity();
-        if (!is_mem_shared && defer_enabled && n_tokens <= defer_cap && !use_handoff) {
+        if (skip_call) {
+            // carry only (below)
+        } else if (!is_mem_shared && defer_enabled && n_tokens <= defer_cap && !use_handoff) {
             // defer the catch-up rows; the first draft decode absorbs them, which saves
             // one eval per round. Flush first if rows from an undrafted round remain.
             if (!defer.tok.empty() && (int32_t) defer.tok.size() + n_tokens > defer_cap) {
@@ -7614,6 +7658,15 @@ common_speculative_draft_params & common_speculative_get_draft_params(
     GGML_ASSERT(seq_id < (llama_seq_id) spec->dparams.size());
 
     return spec->dparams[seq_id];
+}
+
+void common_speculative_set_prompt_len(common_speculative * spec, llama_seq_id seq_id, int32_t n_prompt) {
+    if (spec == nullptr) {
+        return;
+    }
+    for (auto & impl : spec->impls) {
+        impl->set_prompt_len(seq_id, n_prompt);
+    }
 }
 
 void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, const llama_tokens & prompt) {
