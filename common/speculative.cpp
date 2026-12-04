@@ -32,6 +32,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cassert>
+#include <cerrno>
 #include <cmath>
 #include <condition_variable>
 #include <cstdlib>
@@ -3162,6 +3163,127 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
     // backend sampler chain per seq, attached to ctx_dft
     std::vector<llama_sampler *> backend_chains;
+    std::vector<int32_t>         backend_top_k;
+    std::vector<uint8_t>         backend_failed;
+
+    // [Q4S-DQK] LLAMA_Q4S_DQK=<k> (default off): size the MTP drafter's backend top-k candidate list
+    // from the request so q is over the same candidate set the target samples from.
+    //   unset / 0 : off (base top_k(10), byte-for-byte unchanged)
+    //   1         : use the request's top_k, capped at 32 (32 if request top_k is disabled)
+    //   >= 2      : fixed backend top_k = min(k, LLAMA_MTP_CHAIN_TOP_K_MAX)
+    static constexpr int32_t dqk_auto_cap = 32;
+
+    struct dqk_config {
+        bool    enabled  = false;
+        bool    auto_req = false;
+        int32_t fixed_k  = 10;
+    };
+
+    static const dqk_config & dqk_cfg() {
+        static const dqk_config cfg = [] {
+            dqk_config c;
+            const char * e = std::getenv("LLAMA_Q4S_DQK");
+            if (!e || !e[0]) {
+                return c;
+            }
+            char * end = nullptr;
+            errno = 0;
+            const long v = std::strtol(e, &end, 10);
+            while (end && (*end == ' ' || *end == '\t')) {
+                ++end;
+            }
+            if (errno != 0 || end == e || (end && *end != '\0') || v < 0) {
+                LOG_WRN("spec: LLAMA_Q4S_DQK='%s' ignored (expected 0 = off, 1 = request top_k capped at %d, or k >= 2)\n",
+                        e, dqk_auto_cap);
+                return c;
+            }
+            if (v == 0) {
+                return c;
+            }
+            c.enabled = true;
+            if (v == 1) {
+                c.auto_req = true;
+                c.fixed_k  = 10;
+            } else {
+                c.auto_req = false;
+                c.fixed_k  = (int32_t) std::min<long>(v, LLAMA_MTP_CHAIN_TOP_K_MAX);
+            }
+            return c;
+        }();
+        return cfg;
+    }
+
+    static void dqk_log_engaged_once(int32_t k) {
+        static std::atomic<bool> logged{false};
+        if (!logged.load(std::memory_order_relaxed) && !logged.exchange(true, std::memory_order_relaxed)) {
+            LOG_INF("[Q4S-DQK] engaged k=%d\n", k);
+        }
+    }
+
+    int32_t dqk_clamp_vocab(int32_t k) const {
+        const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(params.ctx_dft)));
+        return std::max<int32_t>(1, std::min<int32_t>(k, n_vocab));
+    }
+
+    int32_t dqk_backend_k(const common_params_sampling * tgt) const {
+        const auto & cfg = dqk_cfg();
+        if (!cfg.enabled) {
+            return 10;
+        }
+        if (!cfg.auto_req) {
+            return dqk_clamp_vocab(cfg.fixed_k);
+        }
+        if (tgt == nullptr) {
+            return dqk_clamp_vocab(10);
+        }
+        bool has_top_k = false;
+        for (const auto t : tgt->samplers) {
+            if (t == COMMON_SAMPLER_TYPE_TOP_K) {
+                has_top_k = true;
+                break;
+            }
+        }
+        const int32_t req_k = (has_top_k && tgt->top_k > 0) ? std::min<int32_t>(tgt->top_k, dqk_auto_cap) : dqk_auto_cap;
+        return dqk_clamp_vocab(req_k);
+    }
+
+    bool ensure_backend_top_k(llama_seq_id seq_id, int32_t want_k) {
+        if (!params.backend_sampling || chain_graph || seq_id < 0 || seq_id >= (llama_seq_id) backend_chains.size()) {
+            return false;
+        }
+        if (backend_failed[seq_id]) {
+            return false;
+        }
+        if (backend_chains[seq_id] != nullptr && backend_top_k[seq_id] == want_k) {
+            return true;
+        }
+        auto * ctx_dft = params.ctx_dft;
+        llama_sampler * old_chain = backend_chains[seq_id];
+        if (old_chain != nullptr) {
+            llama_synchronize(ctx_dft);
+        }
+        llama_sampler * new_chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
+        llama_sampler_chain_add(new_chain, llama_sampler_init_top_k(want_k));
+        if (!llama_set_sampler(ctx_dft, seq_id, new_chain)) {
+            SPC_WRN("backend offload failed for seq_id=%d; using CPU sampler\n", (int) seq_id);
+            llama_sampler_free(new_chain);
+            if (old_chain != nullptr) {
+                llama_sampler_free(old_chain);
+            }
+            backend_chains[seq_id] = nullptr;
+            backend_top_k[seq_id]  = 0;
+            backend_failed[seq_id] = 1;
+            return false;
+        }
+        // Free old_chain after llama_set_sampler succeeds so new_chain cannot reuse its heap address,
+        // keeping pointer-based graph reuse checks (samplers_equal / llm_graph_input_sampling::can_reuse) exact.
+        if (old_chain != nullptr) {
+            llama_sampler_free(old_chain);
+        }
+        backend_chains[seq_id] = new_chain;
+        backend_top_k[seq_id]  = want_k;
+        return true;
+    }
 
     int32_t n_embd = 0;
     int32_t batch_capacity = 0;
@@ -3556,17 +3678,19 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         // offload draft sampling to the backend (chained drafting outputs several
         // rows per sequence, which backend sampling does not support)
         backend_chains.assign(n_seq, nullptr);
+        backend_top_k.assign(n_seq, 0);
+        backend_failed.assign(n_seq, 0);
+        const auto & dqk = dqk_cfg();
         if (this->params.backend_sampling && !chain_graph) {
+            const int32_t init_k = (dqk.enabled && !dqk.auto_req) ? dqk_clamp_vocab(dqk.fixed_k) : 10;
+            bool any_attached = false;
             for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
-                llama_sampler * chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
-                llama_sampler_chain_add(chain, llama_sampler_init_top_k(10));
-
-                if (!llama_set_sampler(ctx_dft, seq_id, chain)) {
-                    SPC_WRN("backend offload failed for seq_id=%d; using CPU sampler\n", (int) seq_id);
-                    llama_sampler_free(chain);
-                    chain = nullptr;
+                if (ensure_backend_top_k(seq_id, init_k)) {
+                    any_attached = true;
                 }
-                backend_chains[seq_id] = chain;
+            }
+            if (dqk.enabled && !dqk.auto_req && any_attached) {
+                dqk_log_engaged_once(init_k);
             }
         }
 
@@ -3590,6 +3714,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     chain_rng_seeded.assign(n_seq, 0);
                     SPC_INF("sampled draft chain enabled (LLAMA_SPEC_CHAIN_SAMPLED): steps draw in-graph over top_k <= %d, "
                             "the host re-derives each step\n", LLAMA_MTP_CHAIN_TOP_K_MAX);
+                    if (dqk.enabled && !dqk.auto_req && chain_qwen4exp && this->params.backend_sampling) {
+                        dqk_log_engaged_once(dqk_clamp_vocab(dqk.fixed_k));
+                    }
                 } else {
                     SPC_WRN("%s", "LLAMA_SPEC_CHAIN_SAMPLED needs exact p/q drafting (LLAMA_SPEC_PQ=0 is set); the chain stays argmax\n");
                 }
@@ -4605,7 +4732,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     }
 
     void repair_qwen_chain(llama_seq_id seq, common_speculative_draft_params & dp,
-            common_sampler * sampler, std::vector<float> hidden, float conf_kept = 1.0f) {
+            common_sampler * sampler, std::vector<float> hidden, float conf_kept = 1.0f, int32_t repair_k = 10) {
         auto * ctx = params.ctx_dft;
         struct sampler_scope {
             llama_context * ctx;
@@ -4625,7 +4752,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         };
         if (params.backend_sampling) {
             backend.chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
-            llama_sampler_chain_add(backend.chain, llama_sampler_init_top_k(10));
+            llama_sampler_chain_add(backend.chain, llama_sampler_init_top_k(repair_k));
             if (!llama_set_sampler(ctx, seq, backend.chain)) {
                 fail("cannot attach the sequential top-k sampler");
                 return;
@@ -4726,9 +4853,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 }
                 int32_t k;
                 float temp, top_p, min_p;
-                // Preserve the ordinary backend top10 support and order before the CPU filters, including ties.
+                const int32_t bk = dqk_backend_k(dp.sampling);
+                // Preserve the ordinary backend top-k support and order before the CPU filters, including ties.
                 supported = params.backend_sampling && dp.sampling && dp.result_q && pq_params_ok(*dp.sampling) &&
-                    chain_sampled_params(*dp.sampling, k, temp, top_p, min_p, 10, true) && k == 10;
+                    chain_sampled_params(*dp.sampling, k, temp, top_p, min_p, bk, true) && k == bk;
                 if (supported) {
                     auto * cpu_chain = common_sampler_get(pq_sampler(seq_id, *dp.sampling));
                     const int32_t n = llama_sampler_chain_n(cpu_chain);
@@ -4766,15 +4894,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 const char * env_d = getenv("LLAMA_SPEC_DEFER_CATCHUP");
                 defer_enabled = env_d != nullptr && atoi(env_d) != 0;
                 if (params.backend_sampling) {
+                    const auto & dqk = dqk_cfg();
                     for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
-                        llama_sampler * chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
-                        llama_sampler_chain_add(chain, llama_sampler_init_top_k(10));
-                        if (!llama_set_sampler(ctx_dft, seq_id, chain)) {
-                            SPC_WRN("backend offload failed for seq_id=%d; using CPU sampler\n", (int) seq_id);
-                            llama_sampler_free(chain);
-                            chain = nullptr;
+                        const auto & dpf = dparams[seq_id];
+                        const bool want_pq = dqk.enabled && dpf.drafting && pq_enabled && dpf.sampling && dpf.result_q && pq_params_ok(*dpf.sampling);
+                        const int32_t want_k = want_pq
+                            ? dqk_backend_k(dpf.sampling)
+                            : ((dqk.enabled && !dqk.auto_req) ? dqk_clamp_vocab(dqk.fixed_k) : 10);
+                        if (ensure_backend_top_k(seq_id, want_k) && dqk.enabled && (want_pq || !dqk.auto_req)) {
+                            dqk_log_engaged_once(want_k);
                         }
-                        backend_chains[seq_id] = chain;
                     }
                 }
             }
@@ -4911,11 +5040,15 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 float   s_temp  = 0.0f;
                 float   s_top_p = 1.0f;
                 float   s_min_p = 0.0f;
+                const int32_t chain_bk = (chain_qwen4exp && params.backend_sampling) ? dqk_backend_k(dp.sampling) : 0;
                 const bool sampled = chain_sampled && dp.sampling && dp.result_q && pq_params_ok(*dp.sampling) &&
                         chain_sampled_params(*dp.sampling, s_k, s_temp, s_top_p, s_min_p,
-                                chain_qwen4exp && params.backend_sampling ? 10 : 0, chain_qwen4exp);
+                                chain_bk, chain_qwen4exp);
                 common_sampler * qwen_cpu_sampler = nullptr;
                 if (sampled) {
+                    if (dqk_cfg().enabled && chain_qwen4exp && params.backend_sampling) {
+                        dqk_log_engaged_once(s_k);
+                    }
                     if (chain_qwen4exp) {
                         qwen_cpu_sampler = pq_sampler(seq_one, *dp.sampling);
                         if (!chain_rng_seeded[seq_one]) {
@@ -5047,7 +5180,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                         llama_mtp_chain_qwen_commit(chain_rng_qwen[seq_one], n_consumed);
                     }
                     if (!repair_hidden.empty()) {
-                        repair_qwen_chain(seq_one, dp, qwen_cpu_sampler, std::move(repair_hidden), conf_kept);
+                        repair_qwen_chain(seq_one, dp, qwen_cpu_sampler, std::move(repair_hidden), conf_kept, s_k);
                     }
                     if (pipestop_round && (int) result.size() < n_chain) {
                         llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_one, dp.pos0 + (llama_pos) result.size(), -1);
@@ -5174,6 +5307,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             if (!dp.drafting) {
                 continue;
+            }
+
+            if (dqk_cfg().enabled && params.backend_sampling) {
+                const bool want_pq = pq_enabled && dp.sampling && dp.result_q && pq_params_ok(*dp.sampling);
+                const int32_t want_k = want_pq
+                    ? dqk_backend_k(dp.sampling)
+                    : (dqk_cfg().auto_req ? 10 : dqk_clamp_vocab(dqk_cfg().fixed_k));
+                if (ensure_backend_top_k(seq_id, want_k) && (want_pq || !dqk_cfg().auto_req)) {
+                    dqk_log_engaged_once(want_k);
+                }
             }
 
             n_drafting++;
