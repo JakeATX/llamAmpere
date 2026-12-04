@@ -1,8 +1,11 @@
 #include "llama-ple-cache.h"
 #include "llama-impl.h"
+#include "ggml.h"
 #include "ggml-backend.h"
 
 #include <algorithm>
+#include <cerrno>
+#include <vector>
 #include <cstring>
 #include <cstdlib>
 #include <fstream>
@@ -154,4 +157,52 @@ bool llama_ple_cache::remap(int32_t * indices, size_t count) const {
             __func__, count, (unsigned long long) lookups.load(), (unsigned long long) misses.load());
     std::copy(mapped.begin(), mapped.end(), indices);
     return true;
+}
+
+bool llama_ple_make_resident(const ggml_tensor * tensor) {
+    if (!tensor || !tensor->data || !tensor->buffer || !ggml_backend_buffer_is_host(tensor->buffer)) {
+        LLAMA_LOG_WARN("%s: [PLERAM] table is not a host tensor; left as is\n", __func__);
+        return false;
+    }
+    const size_t bytes = ggml_nbytes(tensor);
+#ifdef __linux__
+    const size_t page = (size_t) sysconf(_SC_PAGESIZE);
+    const uintptr_t start = (uintptr_t) tensor->data;
+    const uintptr_t first = (start + page - 1) & ~(uintptr_t) (page - 1);   // whole pages inside the tensor only
+    const uintptr_t last  = (start + bytes) & ~(uintptr_t) (page - 1);
+    if (last <= first) {
+        return false;
+    }
+    constexpr size_t chunk = 64ull << 20;
+    std::vector<uint8_t> tmp(std::min(chunk, (size_t) (last - first)));
+    size_t moved = 0;
+    for (uintptr_t a = first; a < last; a += chunk) {
+        const size_t len = std::min(chunk, (size_t) (last - a));
+        if (a + len < last) {   // queue the next chunk's file read while this one is copied
+            posix_madvise((void *) (a + len), std::min(chunk, (size_t) (last - a - len)), POSIX_MADV_WILLNEED);
+        }
+        memcpy(tmp.data(), (const void *) a, len);
+        void * p = mmap((void *) a, len, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED || p != (void *) a) {
+            // a failed MAP_FIXED may have dropped the old pages of this chunk: the table is no longer readable
+            GGML_ABORT("[PLERAM] anonymous remap of the n-gram table failed at offset %zu: %s (LLAMA_PLE_RESIDENT=0 avoids this step)",
+                    (size_t) (a - start), strerror(errno));
+        }
+        madvise(p, len, MADV_HUGEPAGE);
+        memcpy(p, tmp.data(), len);
+        mprotect(p, len, PROT_READ);
+        moved += len;
+    }
+    LLAMA_LOG_INFO("%s: [PLERAM] %zu of %zu bytes moved to anonymous RAM (edge pages shared with other tensors stay mapped)\n",
+            __func__, moved, bytes);
+    return true;
+#else
+    // no in-place anonymous remap here: read every page once so the table sits in the OS file cache before requests
+    const volatile uint8_t * p = (const volatile uint8_t *) tensor->data;
+    uint64_t sum = 0;
+    for (size_t off = 0; off < bytes; off += 4096) { sum += p[off]; }
+    (void) sum;
+    LLAMA_LOG_INFO("%s: [PLERAM] %zu bytes pre-read into the OS file cache (in-place RAM copy is Linux only)\n", __func__, bytes);
+    return true;
+#endif
 }
