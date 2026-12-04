@@ -13,6 +13,7 @@
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 #include "mmvq-iq4xs-k4.cuh"
 #include "mmvq-iq4xs-wide.cuh"
+#include "vgemv-exp.cuh"
 #endif
 
 // fork AIPNEXTK BANKSKIP: the shared all-zero block that the MoE cache tables point at for the always-resident bank
@@ -3848,6 +3849,13 @@ void ggml_cuda_mul_mat_vec_q(
                  : ggml_cuda_q8a16_mul_mat(ctx, src0, src1, dst))) {
         return;
     }
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    // [VGEMV] grouped Ampere routed-expert IQ4_XS/Q4_K verify GEMV (GGML_CUDA_VGEMV_EXP=1, default off)
+    if (ids && !convrot && ggml_cuda_vgemv_exp_try(ctx, src0, src1, ids, dst, fusion)) {
+        return;
+    }
+#endif
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     // Other types, fused/batched ops and unsupported layouts keep the existing MMVQ route.
