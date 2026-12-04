@@ -9340,9 +9340,6 @@ private:
 
                         slot.state = SLOT_STATE_PROCESSING_PROMPT;
 
-                        // [MTPTAIL] the windowed MTP head needs the prompt length before the prefill to skip unattended rows
-                        common_speculative_set_prompt_len(slot.spec, slot.id, (int32_t) input_tokens.size());
-
                         // [VISSPEC] an M-RoPE target's image leaves a gap the draft cache cannot hold (find_slot fails on
                         // the text after it): run a prompt with media without the drafter and drop the slot's draft
                         // sequence. Leaving that mode, the next prompt is processed from scratch so both caches match.
