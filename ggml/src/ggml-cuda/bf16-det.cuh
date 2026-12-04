@@ -2,7 +2,7 @@
 
 #include "common.cuh"
 
-// [UBKLD2] batch-invariant small-M BF16 / Q8_0 x F32 matmul (see bf16-det.cu). Default off; GGML_CUDA_BF16_DET=3 = the GDN
+// [UBKLD2] batch-invariant small-M BF16 / Q8_0 x F32 matmul (see bf16-det.cu). Default off; GGML_CUDA_BF16_DET=3 (or on) = the GDN
 // alpha / beta projections (tensor cores on Ampere+), =1 every small-M BF16 / Q8_0 weight, =2 = every small-M weight on the
 // F32 CUDA-core kernel.
 bool ggml_cuda_bf16_det_enabled();

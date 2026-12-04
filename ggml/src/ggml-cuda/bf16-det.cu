@@ -308,10 +308,19 @@ static int bf16_det_env(const char * name, int def) {
 // GGML_CUDA_BF16_DET unset or 0 (default): off. 3 = tensor-core kernel for the GDN alpha / beta weights only, Ampere+ only,
 // the scope that was gated (UBKLD2 12-03: ub 512/2048/4096 bit-identical, prefill within 0.3%; default off since MERGESWEEP7,
 // see the header). 1 = tensor-core kernel for every small-M BF16 / Q8_0 weight (F32 kernel before Ampere), 2 = F32 CUDA-core
-// kernel for every small-M BF16 / Q8_0 weight. 0 / off / false / no = off; other non-numeric values also read as 0; other
-// numbers act like 1.
+// kernel for every small-M BF16 / Q8_0 weight. 0 / off / false / no = off; on / true / yes = 3; other non-numeric values
+// read as 0; other numbers act like 1.
 static int bf16_det_mode() {
-    static const int v = bf16_det_env("GGML_CUDA_BF16_DET", 0);
+    static const int v = [] {
+        // on / true / yes = 3 (the gated scope), matching GGML_CUDA_AIT_PF_DO's words (COORD 12-04)
+        const char * e = getenv("GGML_CUDA_BF16_DET");
+        std::string w = e ? e : "";
+        for (char & c : w) { c = (char) std::tolower((unsigned char) c); }
+        if (w == "on" || w == "true" || w == "yes") {
+            return 3;
+        }
+        return bf16_det_env("GGML_CUDA_BF16_DET", 0);
+    }();
     return v;
 }
 
