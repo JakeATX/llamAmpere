@@ -71,9 +71,14 @@ struct rg_eval_state {
     int next_slot[GGML_CUDA_MAX_DEVICES] = {};
 };
 
-static thread_local rg_eval_state tl_rg;
-static std::mutex                 g_rg_buf_mtx;
-static float *                    g_rg_dev_buf[GGML_CUDA_MAX_DEVICES] = {};
+struct rg_ctx_buf {
+    float * ptr = nullptr;
+    int     dev = -1;
+};
+
+static thread_local rg_eval_state                                      tl_rg;
+static std::mutex                                                      g_rg_buf_mtx;
+static std::unordered_map<const ggml_backend_cuda_context *, rg_ctx_buf> g_rg_ctx_buf;
 
 static float * routergate_get_dev_buf(ggml_backend_cuda_context & ctx, bool allow_alloc) {
     const int dev = ctx.device;
@@ -81,8 +86,12 @@ static float * routergate_get_dev_buf(ggml_backend_cuda_context & ctx, bool allo
         return nullptr;
     }
     std::lock_guard<std::mutex> lock(g_rg_buf_mtx);
-    if (g_rg_dev_buf[dev] != nullptr || !allow_alloc) {
-        return g_rg_dev_buf[dev];
+    auto it = g_rg_ctx_buf.find(&ctx);
+    if (it != g_rg_ctx_buf.end() && it->second.ptr != nullptr) {
+        return it->second.ptr;
+    }
+    if (!allow_alloc) {
+        return nullptr;
     }
 #ifdef USE_CUDA_GRAPH
     cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
@@ -98,7 +107,7 @@ static float * routergate_get_dev_buf(ggml_backend_cuda_context & ctx, bool allo
         (void) cudaGetLastError();
         return nullptr;
     }
-    g_rg_dev_buf[dev] = ptr;
+    g_rg_ctx_buf[&ctx] = { ptr, dev };
     return ptr;
 }
 
@@ -1440,4 +1449,21 @@ int64_t ggml_cuda_routergate_shexp_count() {
 
 int64_t ggml_cuda_routergate_skip_count() {
     return g_rg_skip_count.load(std::memory_order_relaxed);
+}
+
+void ggml_cuda_routergate_ctx_free(const ggml_backend_cuda_context * ctx) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    std::lock_guard<std::mutex> lock(g_rg_buf_mtx);
+    auto it = g_rg_ctx_buf.find(ctx);
+    if (it == g_rg_ctx_buf.end()) {
+        return;
+    }
+    if (it->second.ptr != nullptr) {
+        ggml_cuda_set_device(it->second.dev);
+        CUDA_CHECK(cudaFree(it->second.ptr));
+    }
+    g_rg_ctx_buf.erase(it);
+#else
+    GGML_UNUSED(ctx);
+#endif
 }

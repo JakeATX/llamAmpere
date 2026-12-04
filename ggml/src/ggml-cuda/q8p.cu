@@ -415,8 +415,8 @@ ggml_cuda_q8p_excl ggml_cuda_q8p_check_eligible(const ggml_tensor * w, int * out
         return GGML_CUDA_Q8P_EXCL_HEAD_CLAIMED;
     }
 
-    // Lane G1 compatibility: fused hyper-connection read reads hc_*_down_inject Q8_0 blocks directly.
-    if (q8p_env_nonzero("GGML_CUDA_Q4P_HC") && q8p_name_is_hc_down_inject(w->name)) {
+    // Lane G1 / Q4_HC_AIPREP compatibility: fused hyper-connection reads native Q8_0 blocks directly on all HC projections.
+    if ((q8p_env_nonzero("GGML_CUDA_Q4P_HC") || q8p_env_nonzero("GGML_CUDA_Q4_HC_AIPREP")) && q8p_name_is_hc_any_proj(w->name)) {
         return GGML_CUDA_Q8P_EXCL_G1_HC;
     }
     if ((q8p_env_nonzero("LLAMA_HC_FUSED") || q8p_env_nonzero("GGML_CUDA_HC_Q8W")) && q8p_name_is_hc_any_proj(w->name)) {

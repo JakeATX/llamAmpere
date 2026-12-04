@@ -33,6 +33,7 @@ enum ggml_cuda_rg_route {
 bool ggml_cuda_routergate_enabled();
 void ggml_cuda_routergate_eval_begin(ggml_backend_cuda_context & ctx);
 void ggml_cuda_routergate_eval_end(ggml_backend_cuda_context & ctx, bool graph_failed);
+void ggml_cuda_routergate_ctx_free(const ggml_backend_cuda_context * ctx);
 
 bool ggml_cuda_routergate_launch(
         ggml_backend_cuda_context & ctx,
