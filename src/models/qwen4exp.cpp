@@ -2792,6 +2792,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
                 k_cache->ne[3] == 1 && v_cache->ne[3] == 1 &&
                 k_cache->ne[2] > 0 && k_cache->ne[2] <= 65535 &&
                 k_cache->ne[2] == v_cache->ne[2] && n_head % k_cache->ne[2] == 0;
+        // Review 12-04 (QWEN4DAY0): the SJ-KVaRN rows route writes its per-slice KV bounds with a stride that does not
+        // match the attention kernel's tile count when a slice holds 2+ queries (9-16 token ubatches, Tier-B prefill).
+        // Until that is fixed and tested, SJ caches keep the cand36 QSA path; LLAMA_QSA_ROWS_PACKED_SJ=1 opts back in.
+        static const bool rows_packed_sj = [] { const char * e = getenv("LLAMA_QSA_ROWS_PACKED_SJ"); return e && atoi(e) != 0; }();
+        if (use_rows_packed && inp->self_sj_kvarn_desc != nullptr && !rows_packed_sj) {
+            use_rows_packed = false;
+        }
         if (use_rows_packed && inp->self_sj_kvarn_desc != nullptr) {
             uint32_t bk = 0, bv = 0;
             inp->mctx->get_sj_kvarn_layer_tier(il, bk, bv);
