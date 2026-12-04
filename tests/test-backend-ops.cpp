@@ -11699,6 +11699,443 @@ struct test_q4p_gdnr_replay : public test_case {
     }
 };
 
+// [Q4P-MOEG] 0-ULP CUDA-vs-CUDA test for standalone MUL_MAT_ID (IQ4_XS gate/up fused & unfused,
+// Q4_K down unfused) at T = 1..8 (+ T > 8 prefill decline) with duplicated experts across tokens
+// and 4 graph replays with different routings.
+struct test_q4p_moeg_mmid : public test_case {
+    const ggml_type type_w;
+    const int64_t   K;
+    const int64_t   N;
+    const int64_t   n_experts;
+    const int64_t   n_ids;
+    const int64_t   n_tokens;
+    const bool      use_gate;
+    const bool      bcast_x;
+
+    ggml_tensor * out_fused  = nullptr;
+    ggml_tensor * out_ref    = nullptr;
+    int           n_ids_ref  = 0;
+    int           replay_idx = 0;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "Q4P_MOEG_MMID";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR8(type_w, K, N, n_experts, n_ids, n_tokens, use_gate, bcast_x);
+    }
+
+    bool use_weight_context() override { return true; }
+    bool run_whole_graph() override { return true; }
+    bool perf_whole_graph() override { return true; }
+    int graph_replays() override { return (n_tokens <= 8) ? 4 : 1; }
+    double max_nmse_err() override { return 5e-4; }
+
+    const char * required_fusion() override {
+        if (n_tokens > 8) {
+            return nullptr;
+        }
+        const char * e = getenv("GGML_CUDA_Q4P_MOEG");
+        if (e == nullptr || e[0] == '\0' || (strcmp(e, "check") != 0 && atoi(e) == 0)) {
+            return nullptr;
+        }
+        return "q4p_moeg_mmid";
+    }
+
+    const char * forbidden_fusion() override {
+        if (n_tokens <= 8) {
+            return nullptr;
+        }
+        const char * e = getenv("GGML_CUDA_Q4P_MOEG");
+        if (e == nullptr || e[0] == '\0' || (strcmp(e, "check") != 0 && atoi(e) == 0)) {
+            return nullptr;
+        }
+        return "q4p_moeg";
+    }
+
+    test_q4p_moeg_mmid(ggml_type type_w = GGML_TYPE_IQ4_XS, int64_t K = 2048, int64_t N = 512,
+            int64_t n_experts = 32, int64_t n_ids = 8, int64_t n_tokens = 4,
+            bool use_gate = true, bool bcast_x = true)
+        : type_w(type_w), K(K), N(N), n_experts(n_experts), n_ids(n_ids), n_tokens(n_tokens),
+          use_gate(use_gate), bcast_x(bcast_x) {}
+
+    static void fill_moeg_ids(std::vector<int32_t> & ids_v, int64_t n_ids_row, int64_t n_ids_valid,
+            int64_t n_tok, int64_t n_exp, int round) {
+        ids_v.assign((size_t) (n_ids_row * n_tok), 0);
+        for (int64_t t = 0; t < n_tok; ++t) {
+            for (int64_t k = 0; k < n_ids_valid; ++k) {
+                int64_t e = 0;
+                if (round % 4 == 0) {
+                    // Correlated overlap across tokens (~50% shared experts across adjacent tokens)
+                    e = (k < n_ids_valid / 2) ? ((k * 3 + (t / 2)) % n_exp) : ((t * 5 + k * 7 + 11) % n_exp);
+                } else if (round % 4 == 1) {
+                    // Maximum duplication: every token chooses the exact same top-k experts (M == T)
+                    e = (k * 5 + 3) % n_exp;
+                } else if (round % 4 == 2) {
+                    // Duplicated expert within the same token + distinct across tokens
+                    e = (k < 2) ? ((t * 2 + 1) % n_exp) : ((t * 11 + k * 3 + 7) % n_exp);
+                } else {
+                    // Rotated distinct routing on replay 3
+                    e = (n_exp - 1 - ((t * n_ids_valid + k * 3 + 5) % n_exp));
+                }
+                ids_v[(size_t) (t * n_ids_row + k)] = (int32_t) e;
+            }
+        }
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        bool saw_ids = false;
+        std::vector<int32_t> ids_buf;
+        std::vector<float>   x_buf;
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE) {
+                continue;
+            }
+            const std::string name = ggml_get_name(t);
+            if (name == "w_up" || name == "w_gate") {
+                init_tensor_uniform(t, -0.5f, 0.5f);
+            } else if (name == "x") {
+                init_tensor_uniform(t, -1.0f, 1.0f);
+                if (!bcast_x && n_ids_ref > n_ids) {
+                    x_buf.resize((size_t) ggml_nelements(t));
+                    ggml_backend_tensor_get(t, x_buf.data(), 0, x_buf.size() * sizeof(float));
+                }
+            } else if (name == "x_ref") {
+                std::vector<float> xr((size_t) ggml_nelements(t), 0.0f);
+                if (!x_buf.empty()) {
+                    for (int64_t tok = 0; tok < n_tokens; ++tok) {
+                        for (int64_t k = 0; k < n_ids; ++k) {
+                            memcpy(xr.data() + (tok * n_ids_ref + k) * K,
+                                   x_buf.data() + (tok * n_ids + k) * K,
+                                   (size_t) K * sizeof(float));
+                        }
+                    }
+                }
+                ggml_backend_tensor_set(t, xr.data(), 0, xr.size() * sizeof(float));
+            } else if (name == "ids") {
+                saw_ids = true;
+                fill_moeg_ids(ids_buf, n_ids, n_ids, n_tokens, n_experts, replay_idx);
+                ggml_backend_tensor_set(t, ids_buf.data(), 0, ids_buf.size() * sizeof(int32_t));
+            } else if (name == "ids_ref") {
+                std::vector<int32_t> ir;
+                fill_moeg_ids(ir, n_ids_ref, n_ids, n_tokens, n_experts, replay_idx);
+                ggml_backend_tensor_set(t, ir.data(), 0, ir.size() * sizeof(int32_t));
+            } else {
+                init_tensor_uniform(t, -1.0f, 1.0f);
+            }
+        }
+        if (saw_ids) {
+            ++replay_idx;
+        }
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        return build_graph(ctx, ctx);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        replay_idx = 0;
+        out_fused  = nullptr;
+        out_ref    = nullptr;
+        n_ids_ref  = (n_tokens <= 8) ? std::max<int>((int) n_ids + 1, (int) (64 / n_tokens) + 1) : 0;
+
+        ggml_context * wctx = ctx_weights ? ctx_weights : ctx;
+        ggml_tensor * w_up   = ggml_new_tensor_3d(wctx, type_w, K, N, n_experts);
+        ggml_set_name(w_up, "w_up");
+        ggml_tensor * w_gate = nullptr;
+        if (use_gate) {
+            w_gate = ggml_new_tensor_3d(wctx, type_w, K, N, n_experts);
+            ggml_set_name(w_gate, "w_gate");
+        }
+
+        ggml_tensor * x   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, bcast_x ? 1 : n_ids, n_tokens);
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_ids, n_tokens);
+        ggml_set_name(x, "x");
+        ggml_set_name(ids, "ids");
+
+        auto build_branch = [&](ggml_tensor * bx, ggml_tensor * bids) -> ggml_tensor * {
+            if (use_gate) {
+                ggml_tensor * gate = ggml_mul_mat_id(ctx, w_gate, bx, bids);
+                ggml_tensor * up   = ggml_mul_mat_id(ctx, w_up,   bx, bids);
+                return ggml_swiglu_split(ctx, gate, up);
+            }
+            return ggml_mul_mat_id(ctx, w_up, bx, bids);
+        };
+
+        out_fused = build_branch(x, ids);
+        ggml_set_name(out_fused, "out");
+
+        if (mode == MODE_TEST && gf != nullptr && n_ids_ref > 0) {
+            ggml_tensor * x_ref   = bcast_x ? x : ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, n_ids_ref, n_tokens);
+            ggml_tensor * ids_ref = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_ids_ref, n_tokens);
+            if (!bcast_x) {
+                ggml_set_name(x_ref, "x_ref");
+            }
+            ggml_set_name(ids_ref, "ids_ref");
+            out_ref = build_branch(x_ref, ids_ref);
+            ggml_set_output(out_fused);
+            ggml_set_output(out_ref);
+            ggml_build_forward_expand(gf, out_fused);
+            ggml_build_forward_expand(gf, out_ref);
+        }
+        return out_fused;
+    }
+
+    bool verify_backend_result(ggml_backend_t backend) override {
+        GGML_UNUSED(backend);
+        if (out_ref == nullptr) {
+            return true;
+        }
+        const size_t n_f = (size_t) ggml_nelements(out_fused);
+        const size_t n_r = (size_t) ggml_nelements(out_ref);
+        std::vector<uint32_t> vf(n_f), vr(n_r);
+        ggml_backend_tensor_get(out_fused, vf.data(), 0, n_f * sizeof(uint32_t));
+        ggml_backend_tensor_get(out_ref,   vr.data(), 0, n_r * sizeof(uint32_t));
+        size_t n_diff = 0;
+        for (int64_t t = 0; t < n_tokens; ++t) {
+            for (int64_t k = 0; k < n_ids; ++k) {
+                for (int64_t r = 0; r < N; ++r) {
+                    const size_t idx_f = (size_t) ((t * n_ids     + k) * N + r);
+                    const size_t idx_r = (size_t) ((t * n_ids_ref + k) * N + r);
+                    if (vf[idx_f] != vr[idx_r]) {
+                        if (n_diff == 0) {
+                            float fa = 0.0f, fb = 0.0f;
+                            memcpy(&fa, &vf[idx_f], sizeof(float));
+                            memcpy(&fb, &vr[idx_r], sizeof(float));
+                            printf("[Q4P_MOEG_MMID] bit mismatch at (r=%lld,k=%lld,t=%lld): fused=%.9g(0x%08x) ref=%.9g(0x%08x) ",
+                                   (long long) r, (long long) k, (long long) t, fa, vf[idx_f], fb, vr[idx_r]);
+                        }
+                        ++n_diff;
+                    }
+                }
+            }
+        }
+        if (n_diff > 0) {
+            printf("total_diffs=%zu ", n_diff);
+            return false;
+        }
+        return true;
+    }
+};
+
+// [Q4P-MOEG] 0-ULP CUDA-vs-CUDA test for the full UD-IQ4_XS routed-expert chain:
+// IQ4_XS gate+up (separate or merged) + SwiGLU + Q4_K down + weighted combine (+ optional shexp_gate)
+// at T = 1..8 (+ T > 8 prefill decline), with 4 graph replays using different routings.
+struct test_q4p_moeg_chain : public test_case {
+    const int64_t K_gu;
+    const int64_t F;
+    const int64_t N_dn;
+    const int64_t n_experts;
+    const int64_t n_ids;
+    const int64_t n_tokens;
+    const bool    merged_gu;
+    const bool    with_shexp;
+
+    ggml_tensor * out_fused  = nullptr;
+    ggml_tensor * out_ref    = nullptr;
+    int           n_ids_ref  = 0;
+    int           replay_idx = 0;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "Q4P_MOEG_CHAIN";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR8(K_gu, F, N_dn, n_experts, n_ids, n_tokens, merged_gu, with_shexp);
+    }
+
+    bool use_weight_context() override { return true; }
+    bool run_whole_graph() override { return true; }
+    bool perf_whole_graph() override { return true; }
+    int graph_replays() override { return (n_tokens <= 8) ? 4 : 1; }
+    double max_nmse_err() override { return 1e-3; }
+
+    const char * required_fusion() override {
+        if (n_tokens > 8) {
+            return nullptr;
+        }
+        const char * e = getenv("GGML_CUDA_Q4P_MOEG");
+        if (e == nullptr || e[0] == '\0' || (strcmp(e, "check") != 0 && atoi(e) == 0)) {
+            return nullptr;
+        }
+        if (with_shexp) {
+            const char * sg = getenv("GGML_CUDA_SHEXP_GATE");
+            if (sg == nullptr || atoi(sg) != 0) {
+                return "q4p_moeg_shexp";
+            }
+        }
+        return "q4p_moeg_chain";
+    }
+
+    const char * forbidden_fusion() override {
+        if (n_tokens <= 8) {
+            return nullptr;
+        }
+        const char * e = getenv("GGML_CUDA_Q4P_MOEG");
+        if (e == nullptr || e[0] == '\0' || (strcmp(e, "check") != 0 && atoi(e) == 0)) {
+            return nullptr;
+        }
+        return "q4p_moeg";
+    }
+
+    test_q4p_moeg_chain(int64_t K_gu = 2048, int64_t F = 512, int64_t N_dn = 2048,
+            int64_t n_experts = 32, int64_t n_ids = 8, int64_t n_tokens = 4,
+            bool merged_gu = false, bool with_shexp = false)
+        : K_gu(K_gu), F(F), N_dn(N_dn), n_experts(n_experts), n_ids(n_ids), n_tokens(n_tokens),
+          merged_gu(merged_gu), with_shexp(with_shexp) {}
+
+    void initialize_tensors(ggml_context * ctx) override {
+        bool saw_ids = false;
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE) {
+                continue;
+            }
+            const std::string name = ggml_get_name(t);
+            if (name == "w_up" || name == "w_gate" || name == "w_gu" || name == "w_down") {
+                init_tensor_uniform(t, -0.35f, 0.35f);
+            } else if (name == "w_shg") {
+                init_tensor_uniform(t, -0.05f, 0.05f);
+            } else if (name == "rw") {
+                init_tensor_uniform(t, 0.05f, 0.35f);
+            } else if (name == "ids") {
+                saw_ids = true;
+                std::vector<int32_t> iv;
+                test_q4p_moeg_mmid::fill_moeg_ids(iv, n_ids, n_ids, n_tokens, n_experts, replay_idx);
+                ggml_backend_tensor_set(t, iv.data(), 0, iv.size() * sizeof(int32_t));
+            } else if (name == "ids_ref") {
+                std::vector<int32_t> ir;
+                test_q4p_moeg_mmid::fill_moeg_ids(ir, n_ids_ref, n_ids, n_tokens, n_experts, replay_idx);
+                ggml_backend_tensor_set(t, ir.data(), 0, ir.size() * sizeof(int32_t));
+            } else {
+                init_tensor_uniform(t, -0.75f, 0.75f);
+            }
+        }
+        if (saw_ids) {
+            ++replay_idx;
+        }
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        return build_graph(ctx, ctx);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        replay_idx = 0;
+        out_fused  = nullptr;
+        out_ref    = nullptr;
+        n_ids_ref  = (n_tokens <= 8) ? std::max<int>((int) n_ids + 1, (int) (64 / n_tokens) + 1) : 0;
+
+        ggml_context * wctx = ctx_weights ? ctx_weights : ctx;
+        ggml_tensor * w_up   = nullptr;
+        ggml_tensor * w_gate = nullptr;
+        ggml_tensor * w_gu   = nullptr;
+        if (merged_gu) {
+            w_gu = ggml_new_tensor_3d(wctx, GGML_TYPE_IQ4_XS, K_gu, 2 * F, n_experts);
+            ggml_set_name(w_gu, "w_gu");
+        } else {
+            w_up   = ggml_new_tensor_3d(wctx, GGML_TYPE_IQ4_XS, K_gu, F, n_experts);
+            w_gate = ggml_new_tensor_3d(wctx, GGML_TYPE_IQ4_XS, K_gu, F, n_experts);
+            ggml_set_name(w_up,   "w_up");
+            ggml_set_name(w_gate, "w_gate");
+        }
+        ggml_tensor * w_down = ggml_new_tensor_3d(wctx, GGML_TYPE_Q4_K, F, N_dn, n_experts);
+        ggml_set_name(w_down, "w_down");
+
+        ggml_tensor * x_2d = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K_gu, n_tokens);
+        ggml_tensor * ids  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_ids, n_tokens);
+        ggml_tensor * rw   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_ids, n_tokens);
+        ggml_set_name(x_2d, "x_2d");
+        ggml_set_name(ids,  "ids");
+        ggml_set_name(rw,   "rw");
+
+        ggml_tensor * w_shg   = nullptr;
+        ggml_tensor * shexp_x = nullptr;
+        if (with_shexp) {
+            w_shg   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, K_gu);
+            shexp_x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, N_dn, n_tokens);
+            ggml_set_name(w_shg,   "w_shg");
+            ggml_set_name(shexp_x, "shexp_x");
+        }
+
+        ggml_tensor * x_3d = ggml_reshape_3d(ctx, x_2d, K_gu, 1, n_tokens);
+
+        auto build_branch = [&](ggml_tensor * bids, bool slice_down) -> ggml_tensor * {
+            ggml_tensor * act = nullptr;
+            if (merged_gu) {
+                ggml_tensor * gu = ggml_mul_mat_id(ctx, w_gu, x_3d, bids);
+                ggml_tensor * vg = ggml_view_3d(ctx, gu, F, gu->ne[1], gu->ne[2], gu->nb[1], gu->nb[2], 0);
+                ggml_tensor * vu = ggml_view_3d(ctx, gu, F, gu->ne[1], gu->ne[2], gu->nb[1], gu->nb[2], F * gu->nb[0]);
+                act = ggml_swiglu_split(ctx, vg, vu);
+            } else {
+                ggml_tensor * gate = ggml_mul_mat_id(ctx, w_gate, x_3d, bids);
+                ggml_tensor * up   = ggml_mul_mat_id(ctx, w_up,   x_3d, bids);
+                act = ggml_swiglu_split(ctx, gate, up);
+            }
+            ggml_tensor * dn = ggml_mul_mat_id(ctx, w_down, act, bids);
+            if (slice_down) {
+                dn = ggml_cont(ctx, ggml_view_3d(ctx, dn, N_dn, n_ids, n_tokens, dn->nb[1], dn->nb[2], 0));
+            }
+            ggml_tensor * wmul = ggml_mul(ctx, dn, rw);
+            ggml_tensor * pe   = ggml_cont(ctx, ggml_permute(ctx, wmul, 1, 0, 2, 3));
+            ggml_tensor * sum  = ggml_sum_rows(ctx, pe);
+            ggml_tensor * moe  = ggml_reshape_2d(ctx, sum, N_dn, n_tokens);
+            if (with_shexp) {
+                ggml_tensor * mm  = ggml_mul_mat(ctx, w_shg, x_2d);
+                ggml_tensor * sig = ggml_sigmoid(ctx, mm);
+                ggml_tensor * mul = ggml_mul(ctx, shexp_x, sig);
+                return ggml_add(ctx, moe, mul);
+            }
+            return moe;
+        };
+
+        out_fused = build_branch(ids, false);
+        ggml_set_name(out_fused, "out");
+
+        if (mode == MODE_TEST && gf != nullptr && n_ids_ref > 0) {
+            ggml_tensor * ids_ref = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_ids_ref, n_tokens);
+            ggml_set_name(ids_ref, "ids_ref");
+            out_ref = build_branch(ids_ref, true);
+            ggml_set_output(out_fused);
+            ggml_set_output(out_ref);
+            ggml_build_forward_expand(gf, out_fused);
+            ggml_build_forward_expand(gf, out_ref);
+        }
+        return out_fused;
+    }
+
+    bool verify_backend_result(ggml_backend_t backend) override {
+        GGML_UNUSED(backend);
+        if (out_ref == nullptr) {
+            return true;
+        }
+        const size_t n = (size_t) ggml_nelements(out_fused);
+        GGML_ASSERT(n == (size_t) ggml_nelements(out_ref));
+        std::vector<uint32_t> vf(n), vr(n);
+        ggml_backend_tensor_get(out_fused, vf.data(), 0, n * sizeof(uint32_t));
+        ggml_backend_tensor_get(out_ref,   vr.data(), 0, n * sizeof(uint32_t));
+        size_t n_diff = 0;
+        for (size_t i = 0; i < n; ++i) {
+            if (vf[i] != vr[i]) {
+                if (n_diff == 0) {
+                    float fa = 0.0f, fb = 0.0f;
+                    memcpy(&fa, &vf[i], sizeof(float));
+                    memcpy(&fb, &vr[i], sizeof(float));
+                    printf("[Q4P_MOEG_CHAIN] bit mismatch at idx=%zu: fused=%.9g(0x%08x) ref=%.9g(0x%08x) ",
+                           i, fa, vf[i], fb, vr[i]);
+                }
+                ++n_diff;
+            }
+        }
+        if (n_diff > 0) {
+            printf("total_diffs=%zu ", n_diff);
+            return false;
+        }
+        return true;
+    }
+};
+
 // [SHEXPGATE] shared-expert gate of the Qwen3-Next style FFN: out = other + x * sigmoid(w . y_t).
 // CUDA fuses the four ops with GGML_CUDA_SHEXP_GATE=1.
 struct test_shexp_gate : public test_case {
@@ -34135,6 +34572,36 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_q4p_gdnr_replay(16, 2, 4, 1, 4, 3, false, true));
     test_cases.emplace_back(new test_q4p_gdnr_replay( 8, 2, 4, 2, 4, 2, true,  false));
     test_cases.emplace_back(new test_q4p_gdnr_replay(16, 2, 12, 1, 4, 0, true, true));
+    // [Q4P-MOEG] 0-ULP CUDA-vs-CUDA tests for grouped UD-IQ4_XS MoE experts (IQ4_XS gate/up + Q4_K down)
+    // Standalone MUL_MAT_ID: T = 1..8, duplicated experts across tokens, 4 replays with different routings
+    for (int64_t nt = 1; nt <= 8; ++nt) {
+        // Real Qwen4 gate+up fused shape (2048 -> 2x512, top-8) and down shape (512 -> 2048, top-8)
+        test_cases.emplace_back(new test_q4p_moeg_mmid(GGML_TYPE_IQ4_XS, 2048,  512, 32, 8, nt, true,  true));
+        test_cases.emplace_back(new test_q4p_moeg_mmid(GGML_TYPE_Q4_K,    512, 2048, 32, 8, nt, false, false));
+    }
+    // Real 256-expert Qwen4 shapes at T = 1, 4, 8 + unfused IQ4_XS + general K / partial row tiles + T = 12 decline
+    for (int64_t nt : { 1, 4, 8 }) {
+        test_cases.emplace_back(new test_q4p_moeg_mmid(GGML_TYPE_IQ4_XS, 2048,  512, 256, 8, nt, true,  true));
+        test_cases.emplace_back(new test_q4p_moeg_mmid(GGML_TYPE_Q4_K,    512, 2048, 256, 8, nt, false, false));
+    }
+    test_cases.emplace_back(new test_q4p_moeg_mmid(GGML_TYPE_IQ4_XS, 2048,  512, 32, 8, 4, false, true));
+    test_cases.emplace_back(new test_q4p_moeg_mmid(GGML_TYPE_IQ4_XS, 1024,  515, 32, 8, 4, true,  true));
+    test_cases.emplace_back(new test_q4p_moeg_mmid(GGML_TYPE_Q4_K,    768, 2050, 32, 8, 4, false, false));
+    test_cases.emplace_back(new test_q4p_moeg_mmid(GGML_TYPE_IQ4_XS, 2048,  512, 32, 8, 12, true,  true));
+    test_cases.emplace_back(new test_q4p_moeg_mmid(GGML_TYPE_Q4_K,    512, 2048, 32, 8, 12, false, false));
+    // Full routed-expert chain (gate+up+SwiGLU+down+wsum [+ optional shexp_gate]): T = 1..8, 4 replays, real 256-expert
+    for (int64_t nt = 1; nt <= 8; ++nt) {
+        test_cases.emplace_back(new test_q4p_moeg_chain(2048, 512, 2048, 32, 8, nt, false, false));
+    }
+    for (int64_t nt : { 1, 4, 8 }) {
+        test_cases.emplace_back(new test_q4p_moeg_chain(2048, 512, 2048, 256, 8, nt, false, false));
+    }
+    // Optional shexp_gate fold, merged gate_up_exps, general K/F (non-512-padded F = 256 + odd N_dn), and T = 12 decline
+    test_cases.emplace_back(new test_q4p_moeg_chain(2048, 512, 2048, 32, 8, 1, false, true));
+    test_cases.emplace_back(new test_q4p_moeg_chain(2048, 512, 2048, 32, 8, 4, false, true));
+    test_cases.emplace_back(new test_q4p_moeg_chain(2048, 512, 2048, 32, 8, 4, true,  false));
+    test_cases.emplace_back(new test_q4p_moeg_chain(1024, 256,  515, 32, 8, 4, false, false));
+    test_cases.emplace_back(new test_q4p_moeg_chain(2048, 512, 2048, 32, 8, 12, false, false));
     // [SHEXPGATE] Flash-Next shared-expert gate, every token count, both add orders, and an odd size
     for (int64_t nt = 1; nt <= 8; ++nt) {
         test_cases.emplace_back(new test_shexp_gate(2560, 2560, nt, true));
@@ -41304,6 +41771,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_q4p_gdnr_norm(16, 2, 1, 1, 1, GGML_TYPE_F32, true, false, true, true, 12288));
     for (int64_t nt : { 2, 4, 8 }) {
         test_cases.emplace_back(new test_q4p_gdnr_norm(16, 2, nt, 1, 4, GGML_TYPE_F32, true, true, true, true, 12288));
+    }
+    // [Q4P-MOEG] Qwen4 UD-IQ4_XS routed-expert FFN perf (256 experts, top-8, 2048->2x512 IQ4_XS + 512->2048 Q4_K)
+    for (int64_t nt : { 1, 2, 3, 4, 8 }) {
+        test_cases.emplace_back(new test_q4p_moeg_chain(2048, 512, 2048, 256, 8, nt, false, false));
     }
     // [SHEXPGATE] shared-expert gate at verify widths (compare GGML_CUDA_SHEXP_GATE=0/1)
     for (int64_t nt : { 1, 4, 5, 8 }) {

@@ -12,6 +12,7 @@
 #include "q8a16.cuh"
 #include "nk-dense-tc.cuh"
 #include "q8a16moe.cuh"
+#include "moeg-q4p.cuh"
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 #include "mmvq-iq4xs-k4.cuh"
 #include "mmvq-iq4xs-wide.cuh"
@@ -4000,6 +4001,21 @@ void ggml_cuda_mul_mat_vec_q(
         }
     }
 
+    // [Q4P-MOEG] Opt-in device-hit-list grouped MoE GEMV for IQ4_XS gate/up and Q4_K down (GGML_CUDA_Q4P_MOEG=1|check).
+    ggml_cuda_pool_alloc<float> moeg_check_buf(ctx.pool());
+    bool moeg_check_active = false;
+    if (ids != nullptr && !convrot && ggml_cuda_q4p_moeg_mode() != 0) {
+        if (ggml_cuda_q4p_moeg_mode() == 2) {
+            if ((src0->type == GGML_TYPE_IQ4_XS || src0->type == GGML_TYPE_Q4_K) &&
+                    ne2 >= 1 && ne2 <= 8 && ne1 >= 1 && ne1 * ne2 <= 64 && ne3 == 1) {
+                moeg_check_buf.alloc((size_t) ne01 * ne1 * ne2);
+                moeg_check_active = ggml_cuda_q4p_moeg_try_mmid(ctx, src0, src1, ids, dst, fusion, moeg_check_buf.ptr);
+            }
+        } else if (ggml_cuda_q4p_moeg_try_mmid(ctx, src0, src1, ids, dst, fusion, nullptr)) {
+            return;
+        }
+    }
+
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
     const size_t  q8_bytes = ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1;
 
@@ -4115,6 +4131,10 @@ void ggml_cuda_mul_mat_vec_q(
         ne01,              ncols_dst,     s01, stride_col_y,     stride_col_dst,
         ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
         ne03,              ne3,           s03, s13,              s3,               ids_stride, stream);
+    if (moeg_check_active) {
+        ggml_cuda_q4p_moeg_bits_check(dst_d, moeg_check_buf.ptr, ne01, nchannels_dst, ncols_dst,
+            stride_channel_dst, stride_col_dst, stream);
+    }
 }
 
 // fork (INKGLUE): grouped single-column MMVQ (see mul_mat_vec_q_group). dsts[k] = MUL_MAT(src0_k, src1) with the same

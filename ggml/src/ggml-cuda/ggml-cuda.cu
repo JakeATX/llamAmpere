@@ -154,6 +154,7 @@ static void ggml_cuda_q8p_to_blocks(const ggml_tensor * t) {
 #include "ggml-cuda/qknr-q4p.cuh"
 #include "ggml-cuda/ew-q4p.cuh"
 #include "ggml-cuda/gdn-q4p.cuh"
+#include "ggml-cuda/moeg-q4p.cuh"
 #include "ggml-cuda/set.cuh"
 #include "ggml-cuda/set-rows-sjkvarn-rot.cuh"
 #include "ggml-cuda/set-rows.cuh"
@@ -19055,6 +19056,21 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         return 0;
     }
 
+    if (node->op == GGML_OP_MUL_MAT_ID && ggml_cuda_q4p_moeg_mode() != 0) {
+        const auto is_local = +[](const ggml_backend_cuda_context & c, const ggml_tensor * t) -> bool {
+            if (t == nullptr || t->buffer == nullptr || !ggml_backend_buffer_is_cuda(t->buffer)) {
+                return false;
+            }
+            const auto * bctx = static_cast<const ggml_backend_cuda_buffer_context *>(t->buffer->context);
+            return bctx != nullptr && bctx->device == c.device;
+        };
+        const int n_moeg = ggml_cuda_try_fuse_q4p_moeg(*cuda_ctx, cgraph, i,
+                ggml_cuda_is_view_or_noop, is_local, ggml_cuda_moe_cache_device_supports);
+        if (n_moeg >= 0) {
+            return n_moeg;
+        }
+    }
+
     if (node->op == GGML_OP_MUL_MAT_ID && ggml_cuda_ai4_swiglu_epi_enabled()) {
         const int n_ai4_epi = ggml_cuda_try_fuse_ai4_swiglu_epi(cuda_ctx, cgraph, i);
         if (n_ai4_epi > 0) {
@@ -23377,6 +23393,11 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                 ggml_cuda_is_view_or_noop);
     }
 
+    if (!disable_fusion && ggml_cuda_q4p_moeg_mode() != 0) {
+        ggml_cuda_q4p_moeg_add_alloc_deps(cgraph, params->user_data, params->add_alloc_dep,
+                ggml_cuda_is_view_or_noop);
+    }
+
     // [#87] a gated_delta_net that reads its state through s_copy reads the s_copy rows at its own position, not
     // at the GET_ROWS it replaces: keep them allocated until then (the eval-time plan re-checks with pointers and
     // falls back to the GET_ROWS when anything in between writes them)
@@ -24923,6 +24944,18 @@ int64_t ggml_backend_cuda_fusion_count(ggml_backend_t backend, const char * name
     }
     if (strcmp(name, "q4p_gdnr_norm") == 0) {
         return ggml_cuda_q4p_gdnr_norm_count();
+    }
+    if (strcmp(name, "q4p_moeg") == 0) {
+        return ggml_cuda_q4p_moeg_count();
+    }
+    if (strcmp(name, "q4p_moeg_chain") == 0) {
+        return ggml_cuda_q4p_moeg_chain_count();
+    }
+    if (strcmp(name, "q4p_moeg_mmid") == 0) {
+        return ggml_cuda_q4p_moeg_mmid_count();
+    }
+    if (strcmp(name, "q4p_moeg_shexp") == 0) {
+        return ggml_cuda_q4p_moeg_shexp_count();
     }
     if (strcmp(name, "mmq_prefill") == 0) {
         return ctx->fusion_stats.mmq_prefill;
