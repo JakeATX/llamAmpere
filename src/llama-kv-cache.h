@@ -290,6 +290,10 @@ public:
     // pool sized for n_seq_max windows stay packed at the front and n_kv follows the cells in use, not the pool
     void set_first_fit(bool on) { first_fit = on; }
 
+    // fork (Q4ARCH-G4): save/restore extra SWA-purged cells during prepare() dry-run (set only on
+    // windowed qwen4exp MTP hybrid-idx rings mirrored by an indexer cache)
+    void set_swa_dryrun_keep(bool on) { swa_dryrun_keep = on; }
+
     // SJ-KVaRN on both iSWA halves: restoring an empty sequence clears it here as well (llama_kv_cache_iswa)
     void set_sj_kvarn_empty_restore_clear(bool on) { sj_kvarn_empty_restore_clear = on; }
     ggml_tensor * get_k_storage(int32_t il) const;
@@ -614,7 +618,10 @@ public:
     bool   swa_resize_fits(uint32_t n) const; // the live cells (less the SWA-masked ones) fit in n cells
     bool   swa_resize(uint32_t n, const std::function<bool(size_t)> & make_room = nullptr);
     size_t swa_cell_bytes() const; // K + V bytes of one cell over all layers
-    uint32_t get_swa_sink() const { return n_swa_sink; }
+    // fork (Q4ARCH-G4): SWA window accessors for windowed hybrid-idx and in-graph MTP guards
+    uint32_t       get_n_swa()    const { return n_swa; }
+    llama_swa_type get_swa_type() const { return swa_type; }
+    uint32_t       get_swa_sink() const { return n_swa_sink; }
 
     // fork (UBLOAN, LLAMA_UBLOAN=1, off by default; llama-kv-ubloan.cpp): a full-attention SJ-KVaRN cache created
     // with sj_kvarn.ring_ubatch < n_ubatch sizes its ring (tail + group + 2 x rows) for `rows` = ring_ubatch (the
@@ -913,6 +920,7 @@ private:
     void tree1seq_async_sync() const;
     void tree1seq_compact_rows(llama_context * lctx, const std::vector<uint32_t> & src_rows, const std::vector<uint32_t> & dst_rows, bool move_f16_sink);
     bool first_fit = false;
+    bool swa_dryrun_keep = false;
 
     // [INKB1] b1_undo_mark / b1_undo
     struct {
@@ -1111,6 +1119,8 @@ public:
     uint32_t get_n_stream_cache() const; // streams of the cache (1 = unified: one-stream masks)
     uint32_t get_n_kv_rows() const;
     uint32_t get_kv_size() const; // cells of the cache (LSA index cache rows on SJ-KVaRN)
+    // fork (Q4ARCH-G4): expose SWA window size to graph builders (QSA pool/mask selection)
+    uint32_t get_n_swa() const;
     // fork PPLAN: the n_kv the rest of this batch reaches plus `extra` cells (0 for a reserve / update context), and a
     // temporary n_kv for a graph that only sizes the compute buffers (llama_context::prompt_plan); returns the old one
     uint32_t n_kv_ahead(uint32_t extra) const;

@@ -2404,8 +2404,11 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
         // LLAMA_QSA_POOL_RANGE=1 (default ON on CUDA): each token's visible blocks are one run [lo, hi) of the block order, so the mask
         // can be two numbers per token instead of a row of n_pool 0/-inf values (the CPU fill and the copy of that row cost
         // seconds per 100K prompt). The indexer adds the same 0 or -inf, so the scores are the same bit for bit.
+        // fork (Q4ARCH-G4): windowed rings have two disjoint visible pool runs (sinks + window) that a single [lo, hi)
+        // range mask cannot encode; use the F16 pool mask on windowed rings (8-32 KiB on decode).
         const char * e_pool_range = std::getenv("LLAMA_QSA_POOL_RANGE");
-        const bool pool_range = e_pool_range != nullptr ? std::atoi(e_pool_range) != 0 : (qsa_cuda && cparams.offload_kqv);
+        const bool is_swa_idx = mctx_idx->get_n_swa() > 0;
+        const bool pool_range = !is_swa_idx && (e_pool_range != nullptr ? std::atoi(e_pool_range) != 0 : (qsa_cuda && cparams.offload_kqv));
         inp->pool_mask  = pool_range ? ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 2, n_tokens) :
                                        ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
         inp->tail_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool - 1, n_tokens);
@@ -2782,8 +2785,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     // earlier position of its sequence, and every dead slot goes to a dump row outside the n_kv-wide view), so the add
     // only ever adds 0 to 0 or something to -inf. Nothing then reads the n_kv x n_tokens causal mask, so it is never
     // filled on the host, uploaded or kept in the compute buffer (3 GiB at ub 12288 and 128K context)
-    static const bool sel_direct  = [] { const char * e = getenv("LLAMA_QSA_SEL_DIRECT"); return e && atoi(e) != 0; }();
-    static const bool sel_inplace = sel_direct || [] { const char * e = getenv("LLAMA_QSA_SEL_INPLACE"); return e && atoi(e) != 0; }();
+    // fork (Q4ARCH-G4): windowed rings keep kq_mask folded into the selection so boundary-straddling pools never leak SWA-masked cells
+    const bool is_swa_idx = mctx_hyb->get_idx() != nullptr && mctx_hyb->get_idx()->get_n_swa() > 0;
+    static const bool sel_direct_env  = [] { const char * e = getenv("LLAMA_QSA_SEL_DIRECT"); return e && atoi(e) != 0; }();
+    static const bool sel_inplace_env = [] { const char * e = getenv("LLAMA_QSA_SEL_INPLACE"); return e && atoi(e) != 0; }();
+    const bool sel_direct  = !is_swa_idx && sel_direct_env;
+    const bool sel_inplace = sel_direct || sel_inplace_env;
 
     // scatter zeros for the selected cells into an all -inf row, each dead slot into its own dump row n_kv + slot
     // seeding from sel_idx ties the scatter storage lifetime to this layer
@@ -3109,6 +3116,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
             cparams.flash_attn && !cparams.training && cparams.kv_stream_arena_mib == 0 &&
             cparams.offload_kqv && llama_lsa_cfg().mode == llama_lsa_config::OFF &&
             !mctx_hyb->get_attn()->tree1seq_live(&ubatch) &&
+            (mctx_hyb->get_idx() == nullptr || mctx_hyb->get_idx()->get_n_swa() == 0) &&
             inp->self_attn_mask.rows == nullptr && inp_kpool->n_kv > 0;
     if (use_rows_packed) {
         auto * layer_dev = model.dev_layer(il);

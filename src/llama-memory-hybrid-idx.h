@@ -93,8 +93,20 @@ public:
     // The model's indexer pool size.
     uint32_t get_kpool() const { return hparams_idx.indexer_kpool; }
 
+    // fork (Q4ARCH-G4): attention sinks for a windowed MTP ring apply to both attention and indexer caches
+    void set_swa_sink(uint32_t n);
+
+    // fork (Q4ARCH-G4): true when the indexer cache is a sliding-window ring (n_swa > 0).
+    // In a ring, SWA evictions remove cells between sinks and the window frontier; order-based grouping
+    // would shift every surviving pool whenever the evicted count is not divisible by kpool, leaving old
+    // pooled rows stale. Windowed mode uses origin-0 position-aligned pools (p0 % kpool == 0) instead,
+    // which matches order mode before wrap and stays invariant under SWA eviction after wrap.
+    bool is_kpool_windowed() const {
+        return mem_idx != nullptr && mem_idx->get_n_swa() > 0 && mem_idx->get_swa_type() != LLAMA_SWA_TYPE_NONE;
+    }
+
     // Whether pools are kpool consecutive cells in sequence order (qwen4exp) instead of kpool consecutive positions.
-    bool get_kpool_by_order() const { return hparams_idx.indexer_kpool_by_order; }
+    bool get_kpool_by_order() const { return hparams_idx.indexer_kpool_by_order && !is_kpool_windowed(); }
 
     // Which cells of a sequence make up which pool of kpool consecutive positions (or cells, in order mode).
     // It is kept here because it outlives the batch: pools are fixed by the positions relative to the

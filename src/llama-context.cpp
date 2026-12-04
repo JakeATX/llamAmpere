@@ -7059,6 +7059,11 @@ bool llama_context::mtp_ingraph_can_use(const llama_context & draft) const {
         return false;
     }
     const auto * kv_dft = mem_dft->get_mem_attn();
+    // fork (Q4ARCH-G4): exclude windowed draft rings from in-graph prompt skip/keep
+    // (MODE_SKIP skips sink positions [0, n_swa_sink), and ring evictions cannot be rolled back via seq_rm)
+    if (draft.cparams.draft_attn_window > 0 || kv_dft->get_n_swa() > 0) {
+        return false;
+    }
     if (kv_dft->is_sj_kvarn()) {
         if (cparams.n_ubatch > draft.cparams.n_ubatch) {
             return false;

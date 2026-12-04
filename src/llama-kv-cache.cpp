@@ -2685,7 +2685,10 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
         const char * e = getenv("LLAMA_INKKV_SWA_DRYRUN_KEEP");
         return !(e && *e && atoi(e) == 0);
     }();
-    const bool dryrun_keep = first_fit && dryrun_keep_env;
+    // fork (Q4ARCH-G4): also save/restore extra SWA-purged cells during prepare() dry-run when
+    // swa_dryrun_keep is set (only on windowed qwen4exp MTP hybrid-idx rings mirrored by mem_idx),
+    // so a head wrap/reset cannot drop cells on mem_attn before real apply() while mem_idx holds them.
+    const bool dryrun_keep = (first_fit || swa_dryrun_keep) && dryrun_keep_env;
 
     // remember the old state of the cells so we can restore it in the end
     std::vector<state_t> states;
@@ -9278,6 +9281,11 @@ uint32_t llama_kv_cache_context::set_n_kv_plan(uint32_t v) {
 
 uint32_t llama_kv_cache_context::get_kv_size() const {
     return kv->get_size();
+}
+
+// fork (Q4ARCH-G4): expose SWA window size to graph builders
+uint32_t llama_kv_cache_context::get_n_swa() const {
+    return kv->get_n_swa();
 }
 
 bool llama_kv_cache_context::has_kv_stream_targets() const {
