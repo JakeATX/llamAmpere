@@ -2802,6 +2802,76 @@ uint64_t llama_model_tokenizer_fingerprint(const llama_model * model) {
     return h.h;
 }
 
+// fork (Q4ARCH-G4): single load-time log line when LLAMA_DRAFT_HEAD_Q4=1 quantizes the compact draft head
+static void llama_draft_head_q4_log(
+        ggml_type src_type, ggml_type dst_type, size_t bytes_before, size_t bytes_after, int64_t t0_us) {
+    LLAMA_LOG_WARN("init_draft_vocab: [DRAFTHEADQ4] compact draft head quantized: %s -> %s, %.2f MiB -> %.2f MiB, %.1f ms\n",
+            ggml_type_name(src_type), ggml_type_name(dst_type),
+            bytes_before / 1048576.0, bytes_after / 1048576.0, (ggml_time_us() - t0_us) / 1e3);
+}
+
+// fork (Q4ARCH-G4): dequantize selected plain head rows and quantize to compact->type in <= 16 MiB host chunks
+static void llama_draft_compact_upload_converted(
+        const ggml_tensor * head,
+        ggml_tensor       * compact,
+        const int32_t     * ids,
+        int64_t             n_sel,
+        int                 n_threads,
+        llama_fnv1a64     * hash_out = nullptr) {
+    const int64_t K        = head->ne[0];
+    const size_t  src_row  = head->nb[1];
+    const size_t  dst_row  = compact->nb[1];
+    const ggml_type dst_type = compact->type;
+    const ggml_type_traits * src_tt = ggml_get_type_traits(head->type);
+    GGML_ASSERT(src_tt != nullptr && src_tt->to_float != nullptr);
+    GGML_ASSERT(dst_type != GGML_TYPE_F32 && K % ggml_blck_size(dst_type) == 0);
+    ggml_quantize_init(dst_type);
+
+    const size_t  chunk_budget = (size_t) 16 * 1024 * 1024;
+    const int64_t chunk_max    = std::max<int64_t>(1, std::min<int64_t>(n_sel,
+            (int64_t) (chunk_budget / std::max<size_t>(1, src_row + dst_row))));
+    std::vector<uint8_t> src_buf((size_t) chunk_max * src_row);
+    std::vector<uint8_t> dst_buf((size_t) chunk_max * dst_row);
+    const int n_thr = std::max(1, n_threads);
+
+    for (int64_t i0 = 0; i0 < n_sel; i0 += chunk_max) {
+        const int64_t cn = std::min(chunk_max, n_sel - i0);
+        for (int64_t r = 0; r < cn; ++r) {
+            const int32_t id = ids[i0 + r];
+            GGML_ASSERT(id >= 0 && id < head->ne[1]);
+            ggml_backend_tensor_get(head, src_buf.data() + (size_t) r * src_row, (size_t) id * src_row, src_row);
+        }
+        const int n_use = (int) std::min<int64_t>(n_thr, cn);
+        std::atomic<int64_t> next{0};
+        auto worker = [&]() {
+            std::vector<float> f32((size_t) K);
+            for (int64_t pos; (pos = next.fetch_add(32)) < cn; ) {
+                const int64_t end = std::min(cn, pos + 32);
+                for (int64_t r = pos; r < end; ++r) {
+                    src_tt->to_float(src_buf.data() + (size_t) r * src_row, f32.data(), K);
+                    ggml_quantize_chunk(dst_type, f32.data(), dst_buf.data() + (size_t) r * dst_row, 0, 1, K, nullptr);
+                }
+            }
+        };
+        std::vector<std::thread> th;
+        if (n_use > 1) {
+            th.reserve((size_t) n_use - 1);
+            for (int t = 1; t < n_use; ++t) {
+                th.emplace_back(worker);
+            }
+        }
+        worker();
+        for (auto & t : th) {
+            t.join();
+        }
+        const size_t cbytes = (size_t) cn * dst_row;
+        if (hash_out != nullptr) {
+            hash_out->add(dst_buf.data(), cbytes);
+        }
+        ggml_backend_tensor_set(compact, dst_buf.data(), (size_t) i0 * dst_row, cbytes);
+    }
+}
+
 void llama_context::init_draft_vocab(const char * path, int32_t n_hot, size_t * dry_bytes) {
     const int64_t n_vocab = model.vocab.n_tokens();
 
@@ -2945,8 +3015,14 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot, size_t * 
             types[t]  = tiered->output_tier[t]->type;
             rows_t[t] = tiered->output_tier[t]->ne[1];
         }
-        const ggml_type ct = llama_head_tiers_compact_type(types, n_tiers);
-        const int64_t   K  = head->ne[0];
+        const ggml_type orig_ct = llama_head_tiers_compact_type(types, n_tiers);
+        const int64_t   K       = head->ne[0];
+        // fork (Q4ARCH-G4): optionally store the tiered compact head as Q4_0 in <= 16 MiB host chunks
+        bool use_q4 = llama_draft_head_q4_enabled() && llama_draft_head_q4_can_convert(orig_ct, K);
+        for (int t = 0; use_q4 && t < n_tiers; ++t) {
+            use_q4 = types[t] == GGML_TYPE_Q4_0 || ggml_get_type_traits(types[t])->to_float != nullptr;
+        }
+        const ggml_type ct = use_q4 ? GGML_TYPE_Q4_0 : orig_ct;
         std::vector<int32_t> tmap(ggml_nelements(tiered->output_tier_map));
         ggml_backend_tensor_get(tiered->output_tier_map, tmap.data(), 0, tmap.size() * sizeof(int32_t));
         ggml_init_params ip = { 2*ggml_tensor_overhead(), nullptr, true };
@@ -2961,19 +3037,34 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot, size_t * 
         }
         ggml_backend_buffer_set_usage(draft_vocab.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
         ggml_backend_tensor_set(draft_vocab.ids, map.ids.data(), 0, (size_t) n_sel * sizeof(int32_t));
-        std::vector<uint8_t> rows(ggml_nbytes(draft_vocab.compact));
-        const bool ok = llama_head_tiers_gather_rows(types, rows_t, n_tiers, tmap.data(), (int64_t) tmap.size(),
-                map.ids.data(), n_sel, K, ct, rows.data(), [&](int t, int64_t r, void * out) {
-                    const ggml_tensor * w = tiered->output_tier[t];
-                    ggml_backend_tensor_get(w, out, (size_t) r * w->nb[1], w->nb[1]);
-                });
-        if (!ok) {
-            throw std::runtime_error("draft vocabulary map: a shortlist id or tier map entry is out of range");
-        }
-        ggml_backend_tensor_set(draft_vocab.compact, rows.data(), 0, rows.size());
-        draft_vocab.compact_src = head;   // output_tier[0]: the DSpark graph matches it as the target's head
         llama_fnv1a64 rh;
-        rh.add(rows.data(), rows.size());
+        const int64_t t0 = ggml_time_us();
+        const size_t  dst_row   = ggml_row_size(ct, K);
+        const int64_t chunk_max = use_q4 ? std::max<int64_t>(1, std::min<int64_t>(n_sel,
+                (int64_t) ((size_t) 16 * 1024 * 1024 / std::max<size_t>(1, dst_row)))) : n_sel;
+        if (use_q4) {
+            ggml_quantize_init(ct);
+        }
+        std::vector<uint8_t> rows((size_t) chunk_max * dst_row);
+        for (int64_t i0 = 0; i0 < n_sel; i0 += chunk_max) {
+            const int64_t cn = std::min(chunk_max, n_sel - i0);
+            const bool ok = llama_head_tiers_gather_rows(types, rows_t, n_tiers, tmap.data(), (int64_t) tmap.size(),
+                    map.ids.data() + i0, cn, K, ct, rows.data(), [&](int t, int64_t r, void * out) {
+                        const ggml_tensor * w = tiered->output_tier[t];
+                        ggml_backend_tensor_get(w, out, (size_t) r * w->nb[1], w->nb[1]);
+                    });
+            if (!ok) {
+                throw std::runtime_error("draft vocabulary map: a shortlist id or tier map entry is out of range");
+            }
+            const size_t cbytes = (size_t) cn * dst_row;
+            rh.add(rows.data(), cbytes);
+            ggml_backend_tensor_set(draft_vocab.compact, rows.data(), (size_t) i0 * dst_row, cbytes);
+        }
+        if (use_q4) {
+            llama_draft_head_q4_log(orig_ct, ct, ggml_row_size(orig_ct, K) * (size_t) n_sel,
+                    ggml_nbytes(draft_vocab.compact), t0);
+        }
+        draft_vocab.compact_src = head;   // output_tier[0]: the DSpark graph matches it as the target's head
         bool all_same = true;
         for (int t = 0; t < n_tiers; ++t) {
             all_same = all_same && types[t] == ct;
@@ -3017,11 +3108,14 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot, size_t * 
                     __func__, why, ggml_get_name(head), ggml_type_name(head->type));
             return;
         }
+        // fork (Q4ARCH-G4): optionally quantize the tensor-split shortlist head to Q4_0
+        const bool      use_q4 = llama_draft_head_q4_enabled() && llama_draft_head_q4_can_convert(head->type, head->ne[0]);
+        const ggml_type ct     = use_q4 ? GGML_TYPE_Q4_0 : head->type;
         ggml_init_params ip = { 2*ggml_tensor_overhead(), nullptr, true };
         draft_vocab.ctx.reset(ggml_init(ip));
         draft_vocab.ids = ggml_new_tensor_1d(draft_vocab.ctx.get(), GGML_TYPE_I32, n_sel);
         ggml_set_name(draft_vocab.ids, "draft_vocab_ids");
-        draft_vocab.compact = ggml_new_tensor_2d(draft_vocab.ctx.get(), head->type, head->ne[0], n_sel);
+        draft_vocab.compact = ggml_new_tensor_2d(draft_vocab.ctx.get(), ct, head->ne[0], n_sel);
         ggml_set_name(draft_vocab.compact, "draft_vocab_compact");
         draft_vocab.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(draft_vocab.ctx.get(), tb));
         if (!draft_vocab.buf) {
@@ -3029,15 +3123,22 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot, size_t * 
         }
         ggml_backend_buffer_set_usage(draft_vocab.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
         ggml_backend_tensor_set(draft_vocab.ids, map.ids.data(), 0, (size_t) n_sel * sizeof(int32_t));
-        const size_t row = head->nb[1];
-        GGML_ASSERT(row == draft_vocab.compact->nb[1]);
         const int64_t t0 = ggml_time_us();
-        std::vector<uint8_t> rows((size_t) n_sel * row);
-        for (int64_t i = 0; i < n_sel; ++i) {
-            GGML_ASSERT(map.ids[i] >= 0 && map.ids[i] < head->ne[1]);
-            ggml_backend_tensor_get(head, rows.data() + (size_t) i * row, (size_t) map.ids[i] * row, row);
+        if (use_q4) {
+            const int n_thr = std::max(1, (int) std::min<uint32_t>(cparams.n_threads_batch, 16));
+            llama_draft_compact_upload_converted(head, draft_vocab.compact, map.ids.data(), n_sel, n_thr);
+            llama_draft_head_q4_log(head->type, ct, ggml_row_size(head->type, head->ne[0]) * (size_t) n_sel,
+                    ggml_nbytes(draft_vocab.compact), t0);
+        } else {
+            const size_t row = head->nb[1];
+            GGML_ASSERT(row == draft_vocab.compact->nb[1]);
+            std::vector<uint8_t> rows((size_t) n_sel * row);
+            for (int64_t i = 0; i < n_sel; ++i) {
+                GGML_ASSERT(map.ids[i] >= 0 && map.ids[i] < head->ne[1]);
+                ggml_backend_tensor_get(head, rows.data() + (size_t) i * row, (size_t) map.ids[i] * row, row);
+            }
+            ggml_backend_tensor_set(draft_vocab.compact, rows.data(), 0, rows.size());
         }
-        ggml_backend_tensor_set(draft_vocab.compact, rows.data(), 0, rows.size());
         draft_vocab.compact_src = head;
         draft_vocab.compact_raw = true;
         draft_vocab.host  = std::move(map.ids);
@@ -3047,10 +3148,10 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot, size_t * 
         }
         // WARN so it shows at the server's default verbosity (engagement proof + resident memory on that card)
         LLAMA_LOG_WARN("%s: [TSPLITVOCAB] draft shortlist head on %s: %lld of %lld tokens from %s, %d hot slots, "
-                "%s %.1f MiB + map %.1f KiB (row copies of %s, %.2f s)\n", __func__, ggml_backend_buft_name(tb),
-                (long long) n_sel, (long long) n_vocab, source.c_str(), n_hot, ggml_type_name(head->type),
+                "%s %.1f MiB + map %.1f KiB (%s %s, %.2f s)\n", __func__, ggml_backend_buft_name(tb),
+                (long long) n_sel, (long long) n_vocab, source.c_str(), n_hot, ggml_type_name(ct),
                 ggml_nbytes(draft_vocab.compact) / 1024.0 / 1024.0, (double) n_sel * sizeof(int32_t) / 1024.0,
-                ggml_get_name(head), (ggml_time_us() - t0) / 1e6);
+                use_q4 ? "quantized from" : "row copies of", ggml_get_name(head), (ggml_time_us() - t0) / 1e6);
         return;
     }
 
@@ -3074,11 +3175,14 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot, size_t * 
                     __func__, ggml_get_name(head), ggml_type_name(head->type));
             return;
         }
+        // fork (Q4ARCH-G4): optionally quantize the DSpine shortlist head to Q4_0
+        const bool      use_q4 = llama_draft_head_q4_enabled() && llama_draft_head_q4_can_convert(head->type, head->ne[0]);
+        const ggml_type ct     = use_q4 ? GGML_TYPE_Q4_0 : head->type;
         ggml_init_params ip = { 2*ggml_tensor_overhead(), nullptr, true };
         draft_vocab.ctx.reset(ggml_init(ip));
         draft_vocab.ids = ggml_new_tensor_1d(draft_vocab.ctx.get(), GGML_TYPE_I32, n_sel);
         ggml_set_name(draft_vocab.ids, "draft_vocab_ids");
-        draft_vocab.compact = ggml_new_tensor_2d(draft_vocab.ctx.get(), head->type, head->ne[0], n_sel);
+        draft_vocab.compact = ggml_new_tensor_2d(draft_vocab.ctx.get(), ct, head->ne[0], n_sel);
         ggml_set_name(draft_vocab.compact, "draft_vocab_compact");
         draft_vocab.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(draft_vocab.ctx.get(), hb));
         if (!draft_vocab.buf) {
@@ -3086,14 +3190,22 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot, size_t * 
         }
         ggml_backend_buffer_set_usage(draft_vocab.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
         ggml_backend_tensor_set(draft_vocab.ids, map.ids.data(), 0, (size_t) n_sel * sizeof(int32_t));
-        const size_t row = head->nb[1];
-        GGML_ASSERT(row == draft_vocab.compact->nb[1]);
-        std::vector<uint8_t> rows((size_t) n_sel * row);
-        for (int64_t i = 0; i < n_sel; ++i) {
-            GGML_ASSERT(map.ids[i] >= 0 && map.ids[i] < head->ne[1]);
-            ggml_backend_tensor_get(head, rows.data() + (size_t) i * row, (size_t) map.ids[i] * row, row);
+        if (use_q4) {
+            const int64_t t0 = ggml_time_us();
+            const int n_thr = std::max(1, (int) std::min<uint32_t>(cparams.n_threads_batch, 16));
+            llama_draft_compact_upload_converted(head, draft_vocab.compact, map.ids.data(), n_sel, n_thr);
+            llama_draft_head_q4_log(head->type, ct, ggml_row_size(head->type, head->ne[0]) * (size_t) n_sel,
+                    ggml_nbytes(draft_vocab.compact), t0);
+        } else {
+            const size_t row = head->nb[1];
+            GGML_ASSERT(row == draft_vocab.compact->nb[1]);
+            std::vector<uint8_t> rows((size_t) n_sel * row);
+            for (int64_t i = 0; i < n_sel; ++i) {
+                GGML_ASSERT(map.ids[i] >= 0 && map.ids[i] < head->ne[1]);
+                ggml_backend_tensor_get(head, rows.data() + (size_t) i * row, (size_t) map.ids[i] * row, row);
+            }
+            ggml_backend_tensor_set(draft_vocab.compact, rows.data(), 0, rows.size());
         }
-        ggml_backend_tensor_set(draft_vocab.compact, rows.data(), 0, rows.size());
         draft_vocab.compact_src = head;
         draft_vocab.compact_raw = true;
         draft_vocab.host  = std::move(map.ids);
@@ -3102,9 +3214,9 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot, size_t * 
             draft_vocab.hot.init(draft_vocab.host, n_vocab, n_hot);
         }
         LLAMA_LOG_WARN("%s: draft vocabulary shortlist (DSpine lattice): %lld of %lld tokens from %s, %d hot slots, "
-                "compact head %s %.1f MiB on %s (row copies of %s)\n", __func__, (long long) n_sel, (long long) n_vocab,
-                source.c_str(), n_hot, ggml_type_name(head->type), ggml_nbytes(draft_vocab.compact) / 1024.0 / 1024.0,
-                ggml_backend_buft_name(hb), ggml_get_name(head));
+                "compact head %s %.1f MiB on %s (%s %s)\n", __func__, (long long) n_sel, (long long) n_vocab,
+                source.c_str(), n_hot, ggml_type_name(ct), ggml_nbytes(draft_vocab.compact) / 1024.0 / 1024.0,
+                ggml_backend_buft_name(hb), use_q4 ? "quantized from" : "row copies of", ggml_get_name(head));
         return;
     }
 
@@ -3112,21 +3224,33 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot, size_t * 
     // forces it on any head (A/B), =0 keeps the full-head fallback; prism-rotated heads keep their fallback.
     // Row type: iq4_xs from an EXL3 head, q6_K from an AI+ head (the IQ4_XS model's head is Q6_K: same draft-head
     // precision class); LLAMA_DRAFT_VOCAB_COMPACT_TYPE overrides.
+    const bool draft_head_q4 = llama_draft_head_q4_enabled();
+    bool is_exl3 = false;
+    bool is_ai   = false;
+    ggml_type q4_before_type = GGML_TYPE_COUNT;
     ggml_type compact_type = GGML_TYPE_COUNT;
     {
         const char * env = getenv("LLAMA_DRAFT_VOCAB_COMPACT");
         const int force = env != nullptr && env[0] != '\0' ? atoi(env) : -1;
-        const bool is_exl3 = ggml_exl3_bits(head->type) != 0;
-        const bool is_ai   = head_model->arch == LLM_ARCH_QWEN4EXP ? llama_is_ai_slab_type(head->type) : llama_is_ai_v1_slab_type(head->type); // Keep Inkling 2 Mini on v1 slab behavior; allow Qwen4 on v1/v2/AI8H slabs
+        is_exl3 = ggml_exl3_bits(head->type) != 0;
+        is_ai   = head_model->arch == LLM_ARCH_QWEN4EXP ? llama_is_ai_slab_type(head->type) : llama_is_ai_v1_slab_type(head->type); // Keep Inkling 2 Mini on v1 slab behavior; allow Qwen4 on v1/v2/AI8H slabs
         const bool full_head = llama_draft_vocab_full_head(head);
-        const bool want = (dry_bytes != nullptr || !head_model->no_alloc()) && !head_model->hadamard_rotations.count(head) &&
-                !full_head && n_sel < head->ne[1] && (force == 1 || (force != 0 && (is_exl3 || is_ai)));
+        // fork (Q4ARCH-G4): LLAMA_DRAFT_HEAD_Q4=1 builds a Q4_0 compact head when it shrinks plain or AI+ rows
+        const ggml_type q4_ref_type = is_ai ? GGML_TYPE_Q6_K : head->type;
+        const bool q4_want = draft_head_q4 && !is_exl3 && llama_draft_head_q4_can_convert(q4_ref_type, head->ne[0]);
+        const bool want = (dry_bytes != nullptr || !head_model->no_alloc() || q4_want) && !head_model->hadamard_rotations.count(head) &&
+                !full_head && n_sel < head->ne[1] && (force == 1 || (force != 0 && (is_exl3 || is_ai || q4_want)));
         if (full_head) {
             LLAMA_LOG_WARN("%s: draft shortlist uses existing %s head (%s), no compact weight copy\n",
                     __func__, ggml_get_name(head), ggml_type_name(head->type));
         }
         if (want) {
-            compact_type = is_ai ? GGML_TYPE_Q6_K : GGML_TYPE_IQ4_XS;
+            if (q4_want) {
+                compact_type   = GGML_TYPE_Q4_0;
+                q4_before_type = q4_ref_type;
+            } else {
+                compact_type = is_ai ? GGML_TYPE_Q6_K : GGML_TYPE_IQ4_XS;
+            }
             if (const char * te = getenv("LLAMA_DRAFT_VOCAB_COMPACT_TYPE"); te != nullptr && te[0] != '\0') {
                 compact_type = GGML_TYPE_COUNT;
                 for (int t = 0; t < GGML_TYPE_COUNT; ++t) {
@@ -3146,7 +3270,7 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot, size_t * 
                 }
                 if (compact_type == GGML_TYPE_COUNT || !llama_draft_compact_type_ok(compact_type, head->ne[0])) {
                     throw std::runtime_error(format("LLAMA_DRAFT_VOCAB_COMPACT_TYPE=%s is not one of f32, f16, q8_0, q6_K, "
-                                "q5_K, q4_K, iq4_xs, iq4_nl for rows of %lld", te, (long long) head->ne[0]));
+                                "q5_K, q4_K, q4_0, iq4_xs, iq4_nl for rows of %lld", te, (long long) head->ne[0]));
                 }
             }
             if (is_exl3 && (model.exl3_side_of(head) == nullptr || model.exl3_had128 == nullptr ||
@@ -3175,7 +3299,7 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot, size_t * 
             }
         }
     }
-    const bool use_compact = compact_type != GGML_TYPE_COUNT;
+    bool use_compact = compact_type != GGML_TYPE_COUNT;
     if (dry_bytes != nullptr) {
         // the same id map + compact head the live pass allocates on the head's buffer type
         ggml_backend_buffer_type_t dbt = ggml_backend_buffer_get_type(head->buffer);
@@ -3185,7 +3309,18 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot, size_t * 
                 (use_compact ? pad(ggml_row_size(compact_type, head->ne[0]) * (size_t) n_sel) : 0);
         return;
     }
-    if (use_compact && n_hot > 0) {
+    if (use_compact && head_model->no_alloc()) {
+        // fork (Q4ARCH-G4): no_alloc fit dry run cannot read head bytes; record Q4 compact head size for memory_breakdown
+        ggml_backend_buffer_type_t dbt = ggml_backend_buffer_get_type(head->buffer);
+        const size_t align = ggml_backend_buft_get_alignment(dbt);
+        const size_t bytes = ggml_row_size(compact_type, head->ne[0]) * (size_t) n_sel;
+        draft_vocab.compact_est_buft  = dbt;
+        draft_vocab.compact_est_bytes = align > 1 ? GGML_PAD(bytes, align) : bytes;
+        use_compact = false;
+    }
+    const bool q4_plain_live = use_compact && draft_head_q4 && !is_exl3 && !is_ai &&
+            compact_type == GGML_TYPE_Q4_0 && compact_type != head->type;
+    if (use_compact && n_hot > 0 && !q4_plain_live) {
         // the hot tail repoints ids at request boundaries; the compact rows are built once at load
         LLAMA_LOG_WARN("%s: the %d adaptive hot slots are disabled with the compact draft head (static map)\n", __func__, n_hot);
         n_hot = 0;
@@ -3210,7 +3345,21 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot, size_t * 
     }
     ggml_backend_tensor_set(draft_vocab.ids, map.ids.data(), 0, (size_t) n_sel * sizeof(int32_t));
 
-    if (use_compact) {
+    if (use_compact && q4_plain_live) {
+        // fork (Q4ARCH-G4): chunked plain-head conversion keeps extra host RAM under 64 MiB and keeps hot slots live
+        const int64_t t0 = ggml_time_us();
+        const int n_thr = std::max(1, (int) std::min<uint32_t>(cparams.n_threads_batch, 16));
+        llama_fnv1a64 rh;
+        llama_draft_compact_upload_converted(head, draft_vocab.compact, map.ids.data(), n_sel, n_thr, &rh);
+        draft_vocab.compact_src = head;
+        draft_vocab.compact_raw = true;
+        llama_draft_head_q4_log(head->type, compact_type,
+                ggml_row_size(head->type, head->ne[0]) * (size_t) n_sel, ggml_nbytes(draft_vocab.compact), t0);
+        LLAMA_LOG_WARN("%s: compact draft head: type %s, n_sel %lld, %.1f MiB on %s, from %s (%s) in %.2f s (%d threads), "
+                "rows fnv64 %016llx\n", __func__, ggml_type_name(compact_type), (long long) n_sel,
+                ggml_nbytes(draft_vocab.compact) / 1024.0 / 1024.0, ggml_backend_buft_name(buft),
+                ggml_get_name(head), ggml_type_name(head->type), (ggml_time_us() - t0) / 1e6, n_thr, (unsigned long long) rh.h);
+    } else if (use_compact) {
         const int64_t t0 = ggml_time_us();
         // host copies of the head and its EXL3 side data; freed when the rows are built
         std::vector<uint8_t> head_bytes(ggml_nbytes(head));
@@ -3239,6 +3388,10 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot, size_t * 
         draft_vocab.compact_src = head;
         llama_fnv1a64 rh;
         rh.add(rows.data(), rows.size());
+        if (draft_head_q4 && compact_type == GGML_TYPE_Q4_0 && q4_before_type != GGML_TYPE_COUNT) {
+            llama_draft_head_q4_log(q4_before_type, compact_type,
+                    ggml_row_size(q4_before_type, head->ne[0]) * (size_t) n_sel, ggml_nbytes(draft_vocab.compact), t0);
+        }
         // WARN so it shows at the server's default verbosity: resident memory next to the model weights
         LLAMA_LOG_WARN("%s: compact draft head: type %s, n_sel %lld, %.1f MiB on %s, from %s (%s) in %.2f s (%d threads), "
                 "rows fnv64 %016llx\n", __func__, ggml_type_name(compact_type), (long long) n_sel,
@@ -3338,7 +3491,27 @@ int32_t llama_context::draft_vocab_apply(const std::vector<llama_mtp_hot_vocab::
             (size_t) base * sizeof(int32_t), (size_t) draft_vocab.n_hot * sizeof(int32_t));
 
     // [DSPINE2] a raw-copy compact head follows its ids: copy the replaced rows from the head
-    if (draft_vocab.compact_raw && draft_vocab.compact != nullptr && draft_vocab.compact_src != nullptr) {
+    if (draft_vocab.compact_raw && draft_vocab.compact != nullptr && draft_vocab.compact_src != nullptr &&
+            draft_vocab.compact->type != draft_vocab.compact_src->type) {
+        // fork (Q4ARCH-G4): convert replaced hot-slot rows from the full head into the Q4 compact type
+        const ggml_tensor * src = draft_vocab.compact_src;
+        ggml_tensor       * dst = draft_vocab.compact;
+        const int64_t K = src->ne[0];
+        const ggml_type_traits * src_tt = ggml_get_type_traits(src->type);
+        GGML_ASSERT(src_tt != nullptr && src_tt->to_float != nullptr);
+        GGML_ASSERT(K == dst->ne[0] && K % ggml_blck_size(dst->type) == 0);
+        ggml_quantize_init(dst->type);
+        std::vector<uint8_t> src_buf(src->nb[1]);
+        std::vector<uint8_t> dst_buf(dst->nb[1]);
+        std::vector<float>   f32((size_t) K);
+        for (const auto & rep : reps) {
+            GGML_ASSERT(rep.id >= 0 && rep.id < src->ne[1]);
+            ggml_backend_tensor_get(src, src_buf.data(), (size_t) rep.id * src->nb[1], src->nb[1]);
+            src_tt->to_float(src_buf.data(), f32.data(), K);
+            ggml_quantize_chunk(dst->type, f32.data(), dst_buf.data(), 0, 1, K, nullptr);
+            ggml_backend_tensor_set(dst, dst_buf.data(), (size_t) (base + rep.slot) * dst->nb[1], dst->nb[1]);
+        }
+    } else if (draft_vocab.compact_raw && draft_vocab.compact != nullptr && draft_vocab.compact_src != nullptr) {
         const size_t row = draft_vocab.compact->nb[1];
         std::vector<uint8_t> buf(row);
         for (const auto & rep : reps) {
@@ -15658,6 +15831,13 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
             ret[ggml_backend_buffer_get_type(draft_vocab.buf.get())].model += ggml_backend_buffer_get_size(draft_vocab.buf.get());
         } else if (draft_one_card_vocab_est_bytes > 0) {
             ret[ggml_backend_dev_buffer_type(draft_one_card_dev)].model += draft_one_card_vocab_est_bytes;
+        }
+    } else if (llama_draft_head_q4_enabled()) {
+        // fork (Q4ARCH-G4): account for the Q4 compact draft head outside draft_one_card_dev (live and no_alloc fit)
+        if (draft_vocab.compact != nullptr && draft_vocab.buf != nullptr) {
+            ret[ggml_backend_buffer_get_type(draft_vocab.buf.get())].context += ggml_backend_buffer_get_size(draft_vocab.buf.get());
+        } else if (draft_vocab.compact_est_bytes > 0 && draft_vocab.compact_est_buft != nullptr) {
+            ret[draft_vocab.compact_est_buft].context += draft_vocab.compact_est_bytes;
         }
     }
     // [FOLDAHEAD] LLAMA_GDN_FOLD_AHEAD=1: the fold graph's buffer (live size once allocated, else the worst case) plus a

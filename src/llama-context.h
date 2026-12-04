@@ -645,6 +645,9 @@ private:
         ggml_tensor           * compact     = nullptr;
         const ggml_tensor     * compact_src = nullptr;
         bool                    compact_raw = false; // [DSPINE2] compact rows are raw copies of compact_src rows
+        // fork (Q4ARCH-G4): no_alloc fit estimate for Q4 compact head outside draft_one_card_dev
+        size_t                     compact_est_bytes = 0;
+        ggml_backend_buffer_type_t compact_est_buft  = nullptr;
         std::vector<int32_t>    host;          // same ids, host copy
         int32_t                 n_hot = 0;     // trailing adaptive slots (0 = fully static map)
         llama_mtp_hot_vocab     hot;           // ranking policy for those slots
