@@ -464,7 +464,7 @@ static const ggml_tensor * q4p_ew_find_direct_conv_state(
 
 static bool q4p_ew_match_conv_structural(
         const ggml_cgraph * cgraph, int conv_idx, q4p_ew_conv_match & m,
-        bool any_width, q4p_ew_tensor_pred_t is_view_or_noop) {
+        q4p_ew_tensor_pred_t is_view_or_noop) {
     m = {};
     m.conv_idx = conv_idx;
     const ggml_tensor * conv = cgraph->nodes[conv_idx];
@@ -490,7 +490,7 @@ static bool q4p_ew_match_conv_structural(
     const int64_t ch     = conv->ne[0];
     const int64_t n_t    = conv->ne[1];
     const int64_t n_s    = conv->ne[2];
-    if (d_conv != 4 || ch < 128 || (ch % 128) != 0 || n_t < 1 || (!any_width && n_t > Q4P_EW_MAX_T) ||
+    if (d_conv != 4 || ch < 128 || (ch % 128) != 0 || n_t < 1 || n_t > Q4P_EW_MAX_T ||
             n_s < 1 || conv->ne[3] != 1) {
         return false;
     }
@@ -783,10 +783,10 @@ void ggml_cuda_q4p_ew_conv_plan_build(
 
     q4p_ew_conv_match m;
     for (int i = 0; i < cgraph->n_nodes; ++i) {
-        if (cgraph->nodes[i]->op != GGML_OP_SSM_CONV || is_ext_skipped(i)) {
+        if (cgraph->nodes[i]->op != GGML_OP_SSM_CONV || cgraph->nodes[i]->ne[1] > Q4P_EW_MAX_T || is_ext_skipped(i)) {
             continue;
         }
-        if (!q4p_ew_match_conv_structural(cgraph, i, m, /*any_width =*/ false, is_view_or_noop)) {
+        if (!q4p_ew_match_conv_structural(cgraph, i, m, is_view_or_noop)) {
             continue;
         }
 
@@ -1269,6 +1269,12 @@ static bool q4p_ew_match_qsa_idx_structural(const ggml_cgraph * cgraph, int i, q
         return false;
     }
 
+    // Strictly T = 1..Q4P_EW_MAX_T: never engage on prefill graphs (T > 8).
+    // nodes[base + 3] is idx_f_0 ([n_sel, n_tokens]); checking its ne[1] rejects T > 8 in O(1).
+    if (cgraph->nodes[base + 3]->ne[1] < 1 || cgraph->nodes[base + 3]->ne[1] > Q4P_EW_MAX_T) {
+        return false;
+    }
+
     // Verify op sequence of the 18-node core [base+3 .. base+20] (plus [base+0 .. base+2] if !read_cat).
     static const ggml_op core_ops[18] = {
         GGML_OP_CPY,      // +3  idx_f_0 = cast(sel_idx_cat, F32)
@@ -1387,7 +1393,8 @@ static bool q4p_ew_match_qsa_idx_structural(const ggml_cgraph * cgraph, int i, q
     const int64_t n_tail     = tail_idxs->ne[0];
     const int64_t n_sel      = kpool * n_top_pool + n_tail;
 
-    if (kpool < 1 || kpool > (int64_t) UINT32_MAX || n_top_pool < 1 || n_tokens < 1 || n_pool < 1 || n_tail < 1 ||
+    if (kpool < 1 || kpool > (int64_t) UINT32_MAX || n_top_pool < 1 || n_tokens < 1 || n_tokens > Q4P_EW_MAX_T ||
+            n_pool < 1 || n_tail < 1 ||
             n_sel < 1 || n_sel > 16777216 || n_sel > (int64_t) UINT32_MAX || lp_rep->ne[3] != 1) {
         return false;
     }
@@ -1612,7 +1619,7 @@ static bool q4p_ew_match_qsa_mask_structural(const ggml_cgraph * cgraph, int i, 
     int n_nodes = 0;
     if (f0 == 0.0f) {
         // 8-node form: FILL(0), REPEAT, RESHAPE, RESHAPE(sel_idx), FILL(-INF), REPEAT, RESHAPE, SET_ROWS
-        if (i + 8 > cgraph->n_nodes) {
+        if (i + 8 > cgraph->n_nodes || cgraph->nodes[i + 5]->ne[1] < 1 || cgraph->nodes[i + 5]->ne[1] > Q4P_EW_MAX_T) {
             return false;
         }
         static const ggml_op ops8[8] = {
@@ -1628,7 +1635,7 @@ static bool q4p_ew_match_qsa_mask_structural(const ggml_cgraph * cgraph, int i, 
         n_nodes = 8;
     } else if (std::isinf(f0) && f0 < 0.0f) {
         // 4-node suffix form: FILL(-INF), REPEAT, RESHAPE, SET_ROWS
-        if (i + 4 > cgraph->n_nodes) {
+        if (i + 4 > cgraph->n_nodes || cgraph->nodes[i + 1]->ne[1] < 1 || cgraph->nodes[i + 1]->ne[1] > Q4P_EW_MAX_T) {
             return false;
         }
         static const ggml_op ops4[4] = {
@@ -1664,7 +1671,7 @@ static bool q4p_ew_match_qsa_mask_structural(const ggml_cgraph * cgraph, int i, 
 
     const int64_t n_row    = mask_all_0->ne[0];
     const int64_t n_tokens = mask_all_rep->ne[1];
-    if (n_row < 1 || n_tokens < 1 || mask_all_0->ne[1] != 1 || mask_all_0->ne[2] != 1 || mask_all_0->ne[3] != 1 ||
+    if (n_row < 1 || n_tokens < 1 || n_tokens > Q4P_EW_MAX_T || mask_all_0->ne[1] != 1 || mask_all_0->ne[2] != 1 || mask_all_0->ne[3] != 1 ||
             mask_all_rep->ne[0] != n_row || mask_all_rep->ne[2] != 1 || mask_all_rep->ne[3] != 1 ||
             mask_all_3d->ne[0] != 1 || mask_all_3d->ne[1] != n_row || mask_all_3d->ne[2] != n_tokens || mask_all_3d->ne[3] != 1 ||
             sel->ne[0] != 1 || sel->ne[1] != n_row || sel->ne[2] != n_tokens || sel->ne[3] != 1) {
@@ -1887,13 +1894,14 @@ void ggml_cuda_q4p_ew_add_alloc_deps(
         return;
     }
 
-    // Sub-lever A: keep conv operands alive until last_idx (any_width=true for reserve/decode parity).
+    // Sub-lever A: keep conv operands alive until last_idx (T = 1..Q4P_EW_MAX_T only;
+    // prefill graphs T > 8 never run Q4P-EW-GDNC and stay 100% identical to base).
     q4p_ew_conv_match cm;
     for (int i = 0; i < cgraph->n_nodes; ++i) {
-        if (cgraph->nodes[i]->op != GGML_OP_SSM_CONV) {
+        if (cgraph->nodes[i]->op != GGML_OP_SSM_CONV || cgraph->nodes[i]->ne[1] > Q4P_EW_MAX_T) {
             continue;
         }
-        if (!q4p_ew_match_conv_structural(cgraph, i, cm, /*any_width =*/ true, is_view_or_noop)) {
+        if (!q4p_ew_match_conv_structural(cgraph, i, cm, is_view_or_noop)) {
             continue;
         }
         if (ew_conv_owned.empty()) {
@@ -1920,11 +1928,22 @@ void ggml_cuda_q4p_ew_add_alloc_deps(
         }
     }
 
-    // Sub-lever B1: keep QSA sel-idx inputs alive until sel_idx_final.
+    // Sub-lever B1: keep QSA sel-idx inputs alive until sel_idx_final (T = 1..Q4P_EW_MAX_T only;
+    // pinning score + top_k at prefill widths T > 8 bloats peak compute memory and can step down
+    // dynamic ub at 3K-6K prompts).
     q4p_ew_qsa_idx_match qm;
     for (int i = 0; i < cgraph->n_nodes; ++i) {
-        const ggml_op op = cgraph->nodes[i]->op;
-        if (op != GGML_OP_GET_ROWS && op != GGML_OP_CPY) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        const ggml_op op = node->op;
+        if (op == GGML_OP_CPY) {
+            if (node->ne[1] > Q4P_EW_MAX_T) {
+                continue;
+            }
+        } else if (op == GGML_OP_GET_ROWS) {
+            if (i + 3 >= cgraph->n_nodes || cgraph->nodes[i + 3]->ne[1] > Q4P_EW_MAX_T) {
+                continue;
+            }
+        } else {
             continue;
         }
         if (!q4p_ew_match_qsa_idx_structural(cgraph, i, qm)) {

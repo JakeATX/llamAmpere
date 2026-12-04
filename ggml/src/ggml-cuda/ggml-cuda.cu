@@ -19103,8 +19103,9 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         }
     }
 
-    // [Q4P-EW] Opt-in QSA selection index + mask fusion (GGML_CUDA_Q4P_EW=1|check).
-    if (node->op == GGML_OP_GET_ROWS || node->op == GGML_OP_CPY || node->op == GGML_OP_FILL) {
+    // [Q4P-EW] Opt-in QSA selection index + mask fusion (GGML_CUDA_Q4P_EW=1|check, T = 1..8).
+    if (ggml_cuda_q4p_ew_mode() != 0 &&
+            (node->op == GGML_OP_GET_ROWS || node->op == GGML_OP_CPY || node->op == GGML_OP_FILL)) {
         const auto is_local = +[](const ggml_backend_cuda_context & c, const ggml_tensor * t) -> bool {
             if (t == nullptr || t->buffer == nullptr || !ggml_backend_buffer_is_cuda(t->buffer)) {
                 return false;

@@ -125,8 +125,10 @@ int ggml_cuda_try_fuse_q4p_ew(
         q4p_ew_compute_fn_t         compute_forward,
         q4p_ew_tensor_local_t       is_local);
 
-// graph_optimize hook: keep inputs live until the last fused node (any_width=true),
-// and mark ew_conv_owned[conv_idx] = 1 so legacy conv_ring does not add duplicate alloc deps.
+// graph_optimize hook: keep inputs live until the last fused node for T = 1..8 only
+// (leaves prefill graphs T > 8 completely untouched so dynamic-ub sizing and allocations
+// stay identical to base), and mark ew_conv_owned[conv_idx] = 1 so legacy conv_ring does
+// not add duplicate alloc deps at T = 1..8.
 void ggml_cuda_q4p_ew_add_alloc_deps(
         const ggml_cgraph *      cgraph,
         void *                   user_data,

@@ -10723,6 +10723,17 @@ struct test_q4p_ew_gdn_conv : public test_case {
         return "q4p_ew_conv";
     }
 
+    const char * forbidden_fusion() override {
+        if (n_tokens <= 8) {
+            return nullptr;
+        }
+        const char * e = getenv("GGML_CUDA_Q4P_EW");
+        if (e == nullptr || e[0] == '\0' || (strcmp(e, "check") != 0 && atoi(e) == 0)) {
+            return nullptr;
+        }
+        return "q4p_ew";
+    }
+
     test_q4p_ew_gdn_conv(int64_t ch = 8192, int64_t qkvz_stride = 12288, int64_t heads = 16,
             int64_t n_tokens = 4, int64_t n_seqs = 1, int64_t n_win = 4,
             bool direct_state = true, bool qk_norm = true, bool use_set_rows = false)
@@ -10951,15 +10962,29 @@ struct test_q4p_ew_qsa_sel : public test_case {
 
     bool run_whole_graph() override { return true; }
     bool perf_whole_graph() override { return true; }
-    int graph_replays() override { return (kpool == 4 && n_top_pool == 512 && mask_type == GGML_TYPE_F16 && sel_inplace) ? 2 : 1; }
+    int graph_replays() override { return (kpool == 4 && n_top_pool == 512 && mask_type == GGML_TYPE_F16 && sel_inplace && n_tokens <= 8) ? 2 : 1; }
     double max_nmse_err() override { return 1e-6; }
 
     const char * required_fusion() override {
+        if (n_tokens > 8) {
+            return nullptr;
+        }
         const char * e = getenv("GGML_CUDA_Q4P_EW");
         if (e == nullptr || e[0] == '\0' || (strcmp(e, "check") != 0 && atoi(e) == 0)) {
             return nullptr;
         }
         return req_kind == 0 ? "q4p_ew_qsa_idx" : "q4p_ew_qsa_mask";
+    }
+
+    const char * forbidden_fusion() override {
+        if (n_tokens <= 8) {
+            return nullptr;
+        }
+        const char * e = getenv("GGML_CUDA_Q4P_EW");
+        if (e == nullptr || e[0] == '\0' || (strcmp(e, "check") != 0 && atoi(e) == 0)) {
+            return nullptr;
+        }
+        return "q4p_ew";
     }
 
     test_q4p_ew_qsa_sel(int64_t n_pool = 25000, int64_t kpool = 4, int64_t n_top_pool = 512,
@@ -33554,6 +33579,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_q4p_ew_qsa_sel( 2048, 4, 512, 4,   8192, GGML_TYPE_F32, true,  1));
     test_cases.emplace_back(new test_q4p_ew_qsa_sel(  512, 4, 128, 1,   2048, GGML_TYPE_F16, true,  0));
     test_cases.emplace_back(new test_q4p_ew_qsa_sel(  512, 4, 128, 7,   2048, GGML_TYPE_F16, true,  1));
+    // T > 8 prefill decline cases (must NOT engage q4p_ew_qsa_idx or q4p_ew_qsa_mask)
+    test_cases.emplace_back(new test_q4p_ew_qsa_sel(  512, 4, 128, 12,  2048, GGML_TYPE_F16, true,  0));
+    test_cases.emplace_back(new test_q4p_ew_qsa_sel(  512, 4, 128, 12,  2048, GGML_TYPE_F16, false, 1));
     // [SHEXPGATE] Flash-Next shared-expert gate, every token count, both add orders, and an odd size
     for (int64_t nt = 1; nt <= 8; ++nt) {
         test_cases.emplace_back(new test_shexp_gate(2560, 2560, nt, true));
