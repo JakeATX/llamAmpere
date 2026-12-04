@@ -2659,7 +2659,8 @@ struct server_slot {
 
         llama_state_seq_flush(ctx_tgt); // [CKPTASYNC] checkpoint bytes must land before cloning
         other.prompt = prompt.clone();
-        other.t_kv_nonempty_us = 0; other.n_prompt_prev = 0; // fork (ELASTICMEM): copied KV starts non-empty now
+        // fork (ELASTICMEM): only n>1 children with their own prompt come here (shared prefix): they take the parent's age
+        other.t_kv_nonempty_us = t_kv_nonempty_us; other.n_prompt_prev = 0;
         other.bump_prompt_state();
     }
 
@@ -2675,7 +2676,8 @@ struct server_slot {
 
         llama_state_seq_flush(ctx_tgt); // [CKPTASYNC] checkpoint bytes must land before cloning
         other.prompt = prompt.clone();
-        other.t_kv_nonempty_us = 0; other.n_prompt_prev = 0; // fork (ELASTICMEM): copied KV starts non-empty now
+        // fork (ELASTICMEM): an n>1 child continues its parent's conversation, so it takes the parent's age
+        other.t_kv_nonempty_us = t_kv_nonempty_us; other.n_prompt_prev = n_prompt_prev;
         other.bump_prompt_state();
         other.draft_vocab_bypass = draft_vocab_bypass;
         other.draft_vocab_recent.clear();
