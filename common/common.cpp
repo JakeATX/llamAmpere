@@ -1533,7 +1533,53 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
                 &fit_margins_verified, params.card_preset_ctx_default ? cparams.n_ctx : 0, params.card_preset_fit_target,
                 params.card_preset_fit_target ? &verified_free_min : nullptr, has_draft ? &extra_device_bytes : nullptr);
         };
+        // fork (KVGPU, COORD 12-04): Qwen4 with SJ-KVaRN 4/4 QSA KV. The default --kv-gpu-tokens 32768 seals older QSA cells
+        // into pinned host RAM even when the whole body fits on the card; decode attention then reads host pages in the
+        // generic flash-attn kernel (HOME 3090 Ti, UD-IQ4_XS, 100K: 98.4 tok/s vs 141.8 with every cell on the card). Unless
+        // --kv-gpu-tokens is given, first fit with every cell on the card; keep that only when the fit succeeds with the margin
+        // proved at the same context, GPU layers, expert placement and MoE cache choice. Otherwise restore and fit with 32768.
+        // LLAMA_KVGPU_AUTO=0 = old behaviour (32768 always). The DRAFTCAP ladder below keeps the choice made here.
+        const char * kvgpu_env = std::getenv("LLAMA_KVGPU_AUTO");
+        // only with a context size given (-c or a preset): with the auto context the fit would trade context for the body
+        const bool kvgpu_try = !params.kv_gpu_tokens_set && cparams.kv_gpu_tokens > 0 && cparams.n_ctx > 0 &&
+            cparams.sj_kvarn_bits_k == 4 && cparams.sj_kvarn_bits_v == 4 && !(kvgpu_env && kvgpu_env[0] == '0') &&
+            common_arch_of_model(params.model.path) == "qwen4exp";
+        const uint32_t kvgpu_default = cparams.kv_gpu_tokens;
+        if (kvgpu_try) {
+            cparams.kv_gpu_tokens = 0;
+        }
+        uint32_t kvgpu_keep = kvgpu_default;
         common_params_fit_status fit_status = run_fit();
+        if (kvgpu_try) {
+            size_t n_tbo = 0, n_tbo_before = 0;
+            for (const auto & t : params.tensor_buft_overrides) { if (t.pattern == nullptr) { break; } n_tbo++; }
+            for (const auto & t : tbo_before) { if (t.pattern == nullptr) { break; } n_tbo_before++; }
+            const bool fits = fit_status == COMMON_PARAMS_FIT_STATUS_SUCCESS && fit_margins_verified &&
+                cparams.n_ctx >= cparams_before.n_ctx && mparams.n_gpu_layers == mparams_before.n_gpu_layers &&
+                n_tbo == n_tbo_before && params.moe_cache.fit_selected == moe_cache_before.fit_selected;
+            if (fits) {
+                kvgpu_keep = 0;
+                params.kv_gpu_tokens = 0; // contexts built later from params (server) follow the fit
+                COM_INF("KV on the card: Qwen4 QSA KV keeps every cell on the GPU at ctx %u (the fit proves the margin; "
+                        "--kv-gpu-tokens N or LLAMA_KVGPU_AUTO=0 seals older cells into host RAM)\n", cparams.n_ctx);
+            } else {
+                COM_INF("KV on the card: the whole Qwen4 QSA KV does not fit at ctx %u (fit %s, margin %s, ctx -> %u, gpu layers "
+                        "%d -> %d, expert overrides %zu -> %zu); older cells beyond %u go to pinned host RAM\n",
+                        cparams_before.n_ctx, fit_status == COMMON_PARAMS_FIT_STATUS_SUCCESS ? "ok" : "failed",
+                        fit_margins_verified ? "verified" : "not verified", cparams.n_ctx, mparams_before.n_gpu_layers,
+                        mparams.n_gpu_layers, n_tbo_before, n_tbo, kvgpu_default);
+                mparams = mparams_before;
+                cparams = cparams_before;
+                std::copy(tensor_split_before.begin(), tensor_split_before.end(), params.tensor_split);
+                params.tensor_buft_overrides = tbo_before;
+                params.moe_cache = moe_cache_before;
+                mparams.tensor_split = params.tensor_split;
+                mparams.tensor_buft_overrides = params.tensor_buft_overrides.empty()
+                    ? nullptr : params.tensor_buft_overrides.data();
+                cparams.kv_gpu_tokens = kvgpu_default;
+                fit_status = run_fit();
+            }
+        }
         // fork (DRAFTCAP, Jake 12-04): the default draft window cap (arg.cpp) may make the draft KV larger than the old
         // window. Keep it only when the fit with that draft KV still proves the margin at the same context and GPU layers;
         // otherwise step down the ladder (pre-fit state restored, fit rerun each time) and say why. Last step = old window.
@@ -1561,6 +1607,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
                         mparams_before.n_gpu_layers, mparams.n_gpu_layers, ladder[i]);
                 mparams = mparams_before;
                 cparams = cparams_before;
+                cparams.kv_gpu_tokens = kvgpu_keep; // KVGPU choice
                 std::copy(tensor_split_before.begin(), tensor_split_before.end(), params.tensor_split);
                 params.tensor_buft_overrides = tbo_before;
                 params.moe_cache = moe_cache_before;
@@ -1614,6 +1661,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
             COM_ERR("%s", "fit could not prove a viable placement; restoring the pre-fit parameters\n");
             mparams = mparams_before;
             cparams = cparams_before;
+            params.kv_gpu_tokens = cparams.kv_gpu_tokens; // KVGPU: back to the pre-fit value
             std::copy(tensor_split_before.begin(), tensor_split_before.end(), params.tensor_split);
             params.tensor_buft_overrides = tbo_before;
             params.moe_cache = moe_cache_before;
