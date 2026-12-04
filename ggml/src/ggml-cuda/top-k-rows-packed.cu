@@ -343,6 +343,8 @@ static __global__ void __launch_bounds__(TOPK_ROWS_BLOCK_SIZE) top_k_rows_packed
         }
         topk_rows_populate_and_emit<TOPK_ROWS_BLOCK_SIZE, false, emit_bits>(
             p, grp, H_glob, H_glob, g_keys, g_mwords, s_warp, &s_uniq, nullptr);
+        // the next group resets g_keys / g_mwords: wait until every warp has finished reading this one
+        __syncthreads();
     }
 }
 

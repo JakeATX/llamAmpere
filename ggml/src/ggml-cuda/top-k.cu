@@ -1294,8 +1294,9 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         return value != nullptr ? atoi(value) : 0;
     }();
     static const bool ampere_topk_enabled = [] {
+        // default off for every model (keeps the stock tie order); the qwen4exp runtime defaults turn it on for that arch
         const char * value = getenv("GGML_CUDA_TOPK_AMPERE");
-        return value == nullptr || atoi(value) != 0;
+        return value != nullptr && atoi(value) != 0;
     }();
     const bool explicit_select_fast = getenv("GGML_CUDA_TOPK_SELECT_FAST") != nullptr;
     const bool explicit_upstream    = getenv("GGML_CUDA_TOPK_UPSTREAM") != nullptr && atoi(getenv("GGML_CUDA_TOPK_UPSTREAM")) != 0;
