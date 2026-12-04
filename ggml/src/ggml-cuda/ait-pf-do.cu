@@ -1,5 +1,5 @@
-// Opt-in decode-once int8 IMMA prefill path for AIT tile types (code 0, rates k = 2, 3, 4)
-// at prompt width (GGML_CUDA_AIT_PF_DO=1, default 0; threshold GGML_CUDA_AIT_PF_DO_MIN_T, default 512).
+// Decode-once int8 IMMA prefill path for AIT tile types (code 0, rates k = 2, 3, 4)
+// at prompt width (default ON since MERGESWEEP8; GGML_CUDA_AIT_PF_DO=0 = off; threshold GGML_CUDA_AIT_PF_DO_MIN_T, default 512).
 //
 // Reuses the exact quantized activation tensor (xq [K/32][T][32]) and per-slice scales (sa [T][K/512])
 // produced by k_ait_actq_t<false> in ait.cu. For each balanced M-strip (capped at <= 48 MiB scratch
@@ -571,16 +571,17 @@ bool ggml_cuda_ait_pf_do_enabled() {
         return ov != 0;
     }
     static const bool env_on = []() {
+        // default ON (MERGESWEEP8 12-04, auto lossless-speedup rule: bit-identical logits, prefill +3.2% @3K and +4.3-4.4%
+        // @32K/100K 6/6 seeds, 27B 100K chat decode unchanged); GGML_CUDA_AIT_PF_DO=0 is the kill switch
         const char * e = std::getenv("GGML_CUDA_AIT_PF_DO");
-        if (e == nullptr || e[0] == '\0' || std::strcmp(e, "0") == 0) {
+        if (e != nullptr && std::strcmp(e, "0") == 0) {
             return false;
         }
-        if (std::strcmp(e, "1") == 0) {
-            ait_pf_do_register_atexit();
-            return true;
+        if (e != nullptr && e[0] != '\0' && std::strcmp(e, "1") != 0) {
+            GGML_LOG_WARN("[AIT-PF-DO] ignoring invalid GGML_CUDA_AIT_PF_DO='%s' (expected 0 or 1; default on)\n", e);
         }
-        GGML_LOG_WARN("[AIT-PF-DO] ignoring invalid GGML_CUDA_AIT_PF_DO='%s' (expected 0 or 1)\n", e);
-        return false;
+        ait_pf_do_register_atexit();
+        return true;
     }();
     return env_on;
 }
