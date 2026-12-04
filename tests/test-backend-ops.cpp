@@ -11607,7 +11607,7 @@ struct test_q4p_gdnr_replay : public test_case {
         auto build_branch = [&](bool force_unfused, ggml_tensor * & out_main, ggml_tensor * & out_tail) -> ggml_tensor * {
             ggml_tensor * gdn_out = ggml_gated_delta_net(ctx, q, k, v, g, beta, state_in, K, /*emit_mode=*/2);
             if (!record_ingr) {
-                ggml_gated_delta_net_set_no_record(gdn_out);
+                ggml_gated_delta_net_set_no_record(gdn_out, true);
             }
             if (prefix_n > 0) {
                 ggml_gated_delta_net_set_prefix(gdn_out, ring, prefix_w, /*emit_mode=*/2);
