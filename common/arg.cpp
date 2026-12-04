@@ -1409,16 +1409,18 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     }
 
     // fork (DRAFTCAP, Jake 12-04: "cap the drafter window at 256K ctx by default for all models, and iterate from there";
-    // replaces MULTI08-WIN0): every model and preset, one slot or several, drafts with --spec-draft-window =
-    // min(slot ctx, 262144) by default. A window equal to the slot ctx is full attention, kept as 0 (the full-attention
-    // draft paths, e.g. the SJ-KVaRN draft cache, need 0); only a slot ctx above the cap gives a 262144 ring. So the
-    // presets' 4096 (24dense several slots), 2048 (10/12/16dense) and 20480 (8dense) windows are no longer the default;
-    // they stay as the floor of the fit's step-down. common_init checks the fit with the larger draft KV and steps down
-    // (65536, 16384, then the preset value or 4096) when it cannot keep the context and margin, logging why; with the fit
-    // off or skipped the old window stays. An explicit --spec-draft-window (flag or env) wins. LLAMA_DRAFT_WINDOW_CAP=N
-    // sets the cap; =off / 0 / false / no (or the old LLAMA_PRESET_MU_WIN0=off) = the pre-cap windows. A slot ctx of 0
-    // (auto, chosen by the fit later) keeps the old window. Evidence: 24dense 2 users x 100K +12.93% (window 4096 -> full,
-    // Taichi, 6/6 seeds, MERGESWEEP7) and HOME +10.28%.
+    // replaces MULTI08-WIN0): when the MTP head drafts (the only drafter --spec-draft-window acts on; a draft file or
+    // DSpark is not touched), the default --spec-draft-window = min(slot ctx, 262144), for every model and preset, one slot
+    // or several. A window equal to the slot ctx is full attention, kept as 0 (the full-attention draft paths, e.g. the
+    // SJ-KVaRN draft cache, need 0). A slot ctx above the cap gives a 262144 attention window (with several unified slots
+    // the ring is still sized to n_ctx, so it masks, it does not save memory); one slot on a SJ-KVaRN trunk keeps 0 there,
+    // since the 4-bit SJ-KVaRN draft cache is smaller than a plain 262144 ring and does not take a window. So the presets'
+    // 4096 (24dense several slots), 2048 (10/12/16dense) and 20480 (8dense) windows are no longer the default; they are the
+    // last step of the fit's step-down (65536, 16384, old window), taken when the larger draft KV cannot keep the context
+    // and margin (common_init logs each step); fit off or skipped keeps the old window. An explicit --spec-draft-window
+    // (flag or env) wins. LLAMA_DRAFT_WINDOW_CAP=N sets the cap; =off / 0 / false / no (or the old LLAMA_PRESET_MU_WIN0=off)
+    // = the pre-cap windows. A slot ctx of 0 (auto, chosen by the fit later) keeps the old window. Evidence: 24dense
+    // 2 users x 100K +12.93% (window 4096 -> full, Taichi, 6/6 seeds, MERGESWEEP7) and HOME +10.28%.
     {
         auto win_given = [&](const std::string & key) {
             auto found = arg_to_options.find(key);
@@ -1438,8 +1440,13 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         const int  n_slot = params.n_ctx <= 0 ? 0 : (params.kv_unified || params.n_parallel <= 1 ? params.n_ctx :
                          params.n_ctx / std::max(1, params.n_parallel));
         const int  prev = params.speculative.draft.attn_window;
-        if (!win_given("--spec-draft-window") && !off && cap > 0 && n_slot > 0) {
-            const int target = n_slot <= cap ? 0 : cap;          // 0 = full attention (= the slot ctx)
+        const bool mtp_head = !params.speculative.has_dft() && std::any_of(params.speculative.types.begin(),
+                params.speculative.types.end(), [](common_speculative_type t) {
+                    return t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP || t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE;
+                });
+        const bool sj_draft_ok = params.n_parallel == 1 && params.sj_kvarn_bits_k > 0 && params.sj_kvarn_bits_v > 0;
+        if (!win_given("--spec-draft-window") && !off && cap > 0 && n_slot > 0 && mtp_head) {
+            const int target = n_slot <= cap || sj_draft_ok ? 0 : cap;   // 0 = full attention (= the slot ctx)
             const int eff    = target == 0 ? n_slot : target;     // positions the target window keeps
             const int eff_prev = prev == 0 ? n_slot : std::min(prev, n_slot);
             if (target != prev && eff != eff_prev) {
@@ -1451,7 +1458,7 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
                             params.draft_window_ladder.push_back(w);
                         }
                     }
-                    params.draft_window_ladder.push_back(prev > 0 ? prev : 4096);
+                    params.draft_window_ladder.push_back(prev);   // eff > eff_prev implies prev > 0
                 }
                 const std::string old_flag = " --spec-draft-window " + std::to_string(prev);
                 const size_t pos = params.card_preset_flags.find(old_flag);
@@ -1462,7 +1469,7 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
                         prev, target, n_slot, cap, target == 0 ? " = full attention" : "", prev);
                 params.speculative.draft.attn_window = target;
             }
-        } else if (off && !win_given("--spec-draft-window")) {
+        } else if (off && !win_given("--spec-draft-window") && mtp_head) {
             LOG_INF("draft window %d kept (draft window cap off)\n", prev);
         }
     }
@@ -5976,7 +5983,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--spec-dspark-window"}, "N",
         "[EXPERIMENTAL] DSpark drafter attention window: its full-attention layers attend only to the last N positions "
         "plus --spec-dspark-window-sink sink positions, and their KV cache becomes a ring of that size instead of the "
-        "full context (default: 0 = full attention). Needs the plain draft cache (not --spec-draft-sjkvarn)",
+        "full context (default: min(slot ctx, 262144), 0 = full attention; LLAMA_DRAFT_WINDOW_CAP). Needs the plain draft cache (not --spec-draft-sjkvarn)",
         [](common_params & params, int value) {
             params.speculative.draft.dspark_window = std::max(0, value);
         }

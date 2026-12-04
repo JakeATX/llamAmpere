@@ -1640,8 +1640,8 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
     // fork (DRAFTCAP): the fit did not check the larger default draft KV (fit off or skipped): keep the old window
     if (!params.draft_window_ladder.empty()) {
         const int32_t old = params.draft_window_ladder.back();
-        COM_WRN("draft window %d -> %d: the device-memory fit did not check the larger draft KV (fit off or skipped, or "
-                "no drafter); the default draft window cap needs the fit\n", params.speculative.draft.attn_window, old);
+        COM_INF("draft window %d -> %d: the device-memory fit did not check the larger draft KV (fit off or skipped, or "
+                "no draft context); the default draft window cap needs the fit\n", params.speculative.draft.attn_window, old);
         params.speculative.draft.attn_window = old;
         params.draft_window_ladder.clear();
     }

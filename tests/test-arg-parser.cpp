@@ -565,10 +565,13 @@ static void test(void) {
                 const common_params p8 = window({"--preset", "8dense"});
                 assert(p8.speculative.draft.attn_window == 0 && p8.draft_window_ladder == L({65536, 20480}));
             }
-            // a slot ctx above the cap gives a 262144 ring (smaller draft KV than full: no ladder)
+            // a slot ctx above the cap gives a 262144 window (still larger than the old 4096: ladder kept); one slot on a
+            // SJ-KVaRN trunk keeps full attention (the SJ-KVaRN draft cache takes no window)
             {
                 const common_params big = window({"-np", "2", "--preset", "24dense", "-c", "400000"});
-                assert(big.speculative.draft.attn_window == 262144 && big.draft_window_ladder.size() == 3);
+                assert(big.speculative.draft.attn_window == 262144 && big.draft_window_ladder == L({65536, 16384, 4096}));
+                const common_params big1 = window({"--preset", "24dense", "-c", "400000"});
+                assert(big1.speculative.draft.attn_window == 0 && big1.draft_window_ladder.empty());
                 common_set_env("LLAMA_DRAFT_WINDOW_CAP", "100000");
                 const common_params c100 = window({"-np", "2", "--preset", "24dense"});
                 assert(c100.speculative.draft.attn_window == 100000 && c100.draft_window_ladder == L({65536, 16384, 4096}));
