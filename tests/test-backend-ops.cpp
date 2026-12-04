@@ -23789,7 +23789,11 @@ struct test_q4p_qsatopk_select : public test_case {
         if (pattern != 0) {
             return 0.0;
         }
-        return max_abs_err(a, b, n);
+        double m = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            m = std::max(m, (double) std::fabs(a[i] - b[i]));
+        }
+        return m;
     }
 
     test_q4p_qsatopk_select(int64_t n_kv, int64_t n_pick, int64_t kpool, int64_t K, int64_t n_extra,
