@@ -1042,7 +1042,7 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         const int np = std::atoi(card_np.c_str());
         if (np >= 2 && np <= 4) {
             LOG_INF("--preset 24ink with -np %d: using the multi-user preset 24ink-mu4 (separate KV per user; the drafter "
-                    "stays when it fits at this -c, see the estimate line)\n", np);
+                    "stays when its memory estimate fits at this -c)\n", np);
             card_name = card_name == "24ink" ? "24ink-mu4" : "24ink-mu4-headless";
             card_remap = "24ink-mu4";
         }
@@ -6515,7 +6515,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg({"24ink", "24ink-headless"}, "alias for --preset 24ink (Inkling 2 Mini, 24 GB card, one slot, DSpark drafter; with -np 2..4 it runs 24ink-mu4)",
         [](common_params & params) { params.card_preset = "24ink"; }
     ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
-    add_opt(common_arg({"24ink-mu4", "24ink-mu4-headless"}, "alias for --preset 24ink-mu4 (Inkling 2 Mini, 24 GB card, 4 users x 106K, separate KV streams, drafter off)",
+    add_opt(common_arg({"24ink-mu4", "24ink-mu4-headless"}, "alias for --preset 24ink-mu4 (Inkling 2 Mini, 24 GB card, 4 users x 106K, separate KV streams, drafter kept when it fits at -c)",
         [](common_params & params) { params.card_preset = "24ink-mu4"; }
     ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg({"12ink", "12ink-headless"}, "alias for --preset 12ink (Inkling 2 Mini, 12 GB card, one slot)",

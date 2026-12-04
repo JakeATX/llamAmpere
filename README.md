@@ -97,9 +97,12 @@ memory and sampling; any flag you add wins. Do not add `-b` or `-ub`.
 - **No display on the card?** Add `headless` (`--preset 12dense headless`, `--preset 8ink-headless`) for more room.
 - **Several requests at once (agents, several users):** a preset serves one request at a time by default; the next
   request waits for the current one to finish. On a 24 GB card add `-np 2` to `-np 4` for that many at once:
-  `--preset 24dense -np 4`, or `--preset 24ink-mu4` for Inkling (4 users, separate memory per user, drafter off; from
-  v0.8.0.4 `--preset 24ink -np 4` picks it for you). The context is shared, so each user gets less of it, and each
-  user runs slower than one user alone. The 8, 10, 12 and 16 GB presets serve one request at a time for now.
+  `--preset 24dense -np 4`, or `--preset 24ink-mu4` for Inkling (4 users, separate memory per user; from v0.8.0.4
+  `--preset 24ink -np 4` picks it for you). From v0.8.0.4 Inkling keeps its drafter with several users when it fits:
+  `--preset 24ink -np 4 -c 36864` (4 users x 9K) gave 199 to 208 tokens/s in total against 181 without the drafter
+  (RTX 3090 at 300 W, warm, 5,120-token replies, 2 runs); at the default 4 x 106K it does not fit and stays off (the
+  log says how small `-c` must be). The context is shared, so each user gets less of it, and each user runs slower
+  than one user alone. The 8, 10, 12 and 16 GB presets serve one request at a time for now.
 - **More:** every preset's defaults, several users on one card, building from source and Docker are in
   [docs/SETUP.md](docs/SETUP.md). A coding agent can do the setup for you: [docs/AI_SETUP.md](docs/AI_SETUP.md).
 
