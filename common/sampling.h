@@ -211,6 +211,41 @@ bool common_sampler_pq_supported(const struct common_sampler * gsmpl);
 std::vector<llama_token> common_sampler_sample_and_accept_n_pq(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<std::vector<llama_token_data>> & draft_q, bool grammar_first = false, bool replay = false, int32_t seq = -1, int64_t generated = -1,
         const std::function<bool(llama_token, const llama_tokens &)> & is_stop = {});
 
+// [Q4S-TREE] exact multi-candidate without-replacement p/q verification over chain + sibling leaves
+struct common_q4s_tree_plan;
+
+struct common_sampler_pq_multi_result {
+    llama_token id           = LLAMA_TOKEN_NULL;
+    int32_t     accepted_idx = -1; // -1 = all rejected (residual replacement); 0 = chain c_0; >= 1 = leaf c_j
+    bool        rescued      = false;
+};
+
+common_sampler_pq_multi_result common_sampler_verify_pq_multi(
+        const llama_token_data_array & p,
+        const std::vector<llama_token_data> & q_base,
+        const llama_token * cands, size_t n_cands,
+        llama_token target, std::mt19937 & rng, bool beat, common_sampler_pq_stats & stats,
+        const llama_vocab * vocab = nullptr, const std::function<bool(llama_token)> & is_stop = {},
+        const common_sampler_mb_params & mb = {});
+
+struct common_sampler_tree_pq_result {
+    std::vector<llama_token> tokens;          // committed tokens (size >= 1)
+    std::vector<int32_t>     keep_cols;       // root-to-node verified columns to commit (size == tokens.size())
+    bool                     leaf_won       = false; // true if a leaf candidate was accepted
+    bool                     leaf_committed = false; // true if leaf won and was not EOG/stop (bonus sampled from leaf_col)
+    int32_t                  leaf_col       = -1;    // winning leaf column in tree (> draft.size())
+    int32_t                  leaf_depth     = -1;    // chain depth (0 or 1) where leaf replaced draft[depth]
+    llama_token              leaf_tok       = LLAMA_TOKEN_NULL;
+};
+
+common_sampler_tree_pq_result common_sampler_sample_and_accept_tree_pq(
+        struct common_sampler * gsmpl, struct llama_context * ctx,
+        int32_t b0, const llama_tokens & draft,
+        const std::vector<std::vector<llama_token_data>> & draft_q,
+        const common_q4s_tree_plan & plan,
+        bool grammar_first = false, int32_t seq = -1, int64_t generated = -1,
+        const std::function<bool(llama_token, const llama_tokens &)> & is_stop = {});
+
 const common_sampler_pq_stats & common_sampler_get_pq_stats(const struct common_sampler * gsmpl);
 
 // Marginal token law of mode-biased p/q verification at one fixed prefix. Output follows p's

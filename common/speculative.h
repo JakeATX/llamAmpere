@@ -166,6 +166,12 @@ void common_speculative_draft(common_speculative * spec);
 void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted, int32_t n_accepted_ctrl = -1, int32_t n_drafted = -1);
 void common_speculative_set_accepted_real(common_speculative * spec, llama_seq_id seq_id, int32_t n_real);
 
+// [Q4S-TREE] commit a winning tree leaf column into the MTP drafter before common_speculative_accept():
+// rewrites the drafter's row at pos_leaf from the rejected chain token to leaf_tok (keeping parent_col's
+// target hidden state) and directs the next accept() call to hand off target hidden row leaf_col.
+bool common_speculative_commit_tree_leaf(common_speculative * spec, llama_seq_id seq_id,
+        llama_pos pos_leaf, llama_token leaf_tok, int32_t parent_col, int32_t leaf_col);
+
 // whether the round last passed to common_speculative_accept for seq_id verified a copy-first span (not the drafter)
 bool common_speculative_last_round_copy(const common_speculative * spec, llama_seq_id seq_id);
 
