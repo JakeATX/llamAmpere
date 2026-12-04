@@ -1,5 +1,6 @@
 #include "fattn-sjkvarn-prefill512.cuh"
 #include "fattn-sjkvarn-rows.cuh"
+#include "fattn-sjkvarn-qsa-fused.cuh"
 #include "qsa-topk-fattn.cuh"
 #include "common.cuh"
 #include "fattn-common.cuh"
@@ -4808,6 +4809,9 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
         return ggml_nbytes(dst); // INKATTN-RAG only: scratch from the pool
     }
     if (ggml_flash_attn_ext_get_kv_rows(dst) != nullptr) {
+        if (ggml_cuda_q4_sjqsa_fused_supported(device, dst)) {
+            return ggml_cuda_q4_sjqsa_fused_alloc_size(device, dst);
+        }
         if (ggml_cuda_q4p_qsa_fattn_supported(device, dst)) {
             return ggml_cuda_q4p_qsa_fattn_alloc_size(device, dst);
         }
@@ -5289,6 +5293,9 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     }
     // kv_rows (src[9]; upstream src[5]): SJ-KVaRN 4/4 routes to fattn-sjkvarn-rows; plain/quantized routes via fused/vec/mma_f16.
     if (ggml_flash_attn_ext_get_kv_rows(dst) != nullptr) {
+        if (ggml_cuda_q4_sjqsa_fused_try(ctx, dst)) {
+            return;
+        }
         if (ggml_cuda_q4p_qsa_fattn_try(ctx, dst)) {
             return;
         }
@@ -5508,6 +5515,9 @@ bool ggml_cuda_flash_attn_ext_supported(int device, const ggml_tensor * dst) {
             (ggml_cuda_inkfa_supported(device, dst) || ggml_cuda_inkattn_supported(device, dst)); // [INKPREFILL] inkfa.cu
     }
     if (ggml_flash_attn_ext_get_kv_rows(dst) != nullptr) {
+        if (ggml_cuda_q4_sjqsa_fused_supported(device, dst)) {
+            return true;
+        }
         if (ggml_cuda_q4p_qsa_fattn_supported(device, dst)) {
             return true;
         }

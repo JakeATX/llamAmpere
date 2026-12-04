@@ -25427,6 +25427,8 @@ struct test_q4p_qsatopk_attn : public test_case {
     const bool      perm_q;
     const bool      has_sinks;
     const int       partial_mode; // 0=normal+partial KV tiles, 1=one all-masked query row, 2=tiny cnt (empty Split-K blocks)
+    const bool      f16_sink;
+    const bool      paged_table;
     int             replay_idx = 0;
 
     static constexpr int64_t hs  = 256;
@@ -25444,7 +25446,11 @@ struct test_q4p_qsatopk_attn : public test_case {
     std::string op_desc(ggml_tensor *) override { return "Q4P_QSATOPK"; }
 
     std::string vars() override {
-        return "kind=attn," + VARS_TO_STR11(n_kv, kpool, K, n_q, n_group, sj_kvarn, type_kv, fused_rot, perm_q, has_sinks, partial_mode);
+        std::string s = "kind=attn," + VARS_TO_STR11(n_kv, kpool, K, n_q, n_group, sj_kvarn, type_kv, fused_rot, perm_q, has_sinks, partial_mode);
+        if (f16_sink || paged_table) {
+            s += "," + VARS_TO_STR2(f16_sink, paged_table);
+        }
+        return s;
     }
 
     bool run_whole_graph() override { return true; }
@@ -25456,9 +25462,11 @@ struct test_q4p_qsatopk_attn : public test_case {
 
     test_q4p_qsatopk_attn(int64_t n_kv, int64_t kpool, int64_t K, int64_t n_q, int32_t n_group,
                           bool sj_kvarn, ggml_type type_kv = GGML_TYPE_F16, bool fused_rot = false,
-                          bool perm_q = true, bool has_sinks = false, int partial_mode = 0)
+                          bool perm_q = true, bool has_sinks = false, int partial_mode = 0,
+                          bool f16_sink = false, bool paged_table = false)
         : n_kv(n_kv), kpool(kpool), K(K), n_q(n_q), n_group(n_group), sj_kvarn(sj_kvarn),
-          type_kv(type_kv), fused_rot(fused_rot), perm_q(perm_q), has_sinks(has_sinks), partial_mode(partial_mode) {}
+          type_kv(type_kv), fused_rot(fused_rot), perm_q(perm_q), has_sinks(has_sinks), partial_mode(partial_mode),
+          f16_sink(f16_sink), paged_table(paged_table) {}
 
     int64_t sj_ng() const {
         return std::max<int64_t>(4, (n_kv - sj_S - 256) / sj_G);
@@ -25516,15 +25524,28 @@ struct test_q4p_qsatopk_attn : public test_case {
         ggml_tensor * body = nullptr;
         ggml_tensor * desc = nullptr;
         if (sj_kvarn) {
-            k = ggml_new_tensor_4d(ctx, type_kv, hs, sj_S + sj_cap, nh, 1);
-            v = ggml_new_tensor_4d(ctx, type_kv, hs, sj_S + sj_cap, nh, 1);
+            if (f16_sink) {
+                const size_t row_bytes = ggml_row_size(type_kv, hs * nh);
+                const int64_t rows = sj_S + sj_cap + (sj_S * hs * nh * 2 + (int64_t) row_bytes - 1) / (int64_t) row_bytes;
+                auto * ks = ggml_new_tensor_2d(ctx, type_kv, hs * nh, rows);
+                auto * vs = ggml_new_tensor_2d(ctx, type_kv, hs * nh, rows);
+                ggml_set_name(ks, "k_mixed_storage");
+                ggml_set_name(vs, "v_mixed_storage");
+                k = ggml_view_4d(ctx, ks, hs, rows, nh, 1, row_bytes, ggml_row_size(type_kv, hs), rows * row_bytes, 0);
+                v = ggml_view_4d(ctx, vs, hs, rows, nh, 1, row_bytes, ggml_row_size(type_kv, hs), rows * row_bytes, 0);
+            } else {
+                k = ggml_new_tensor_4d(ctx, type_kv, hs, sj_S + sj_cap, nh, 1);
+                v = ggml_new_tensor_4d(ctx, type_kv, hs, sj_S + sj_cap, nh, 1);
+            }
             ggml_set_name(k, "k");
             ggml_set_name(v, "v");
             const int64_t rec_b = (int64_t) ggml_sj_kvarn_rec_bytes(hs, sj_G, 4, 4);
-            body = ggml_new_tensor_1d(ctx, GGML_TYPE_I8, rec_b * nh * sj_ng());
+            const int64_t n_rec_pool = paged_table ? (sj_ng() + 2) : sj_ng();
+            body = ggml_new_tensor_1d(ctx, GGML_TYPE_I8, rec_b * nh * n_rec_pool);
             body->op_params[7] = GGML_TYPE_F32;
             ggml_set_name(body, "body");
-            desc = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, GGML_SJKVARN_DESC_N_ENTRIES);
+            const int64_t desc_len = paged_table ? (GGML_SJKVARN_DESC_N_ENTRIES + sj_ng()) : GGML_SJKVARN_DESC_N_ENTRIES;
+            desc = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, desc_len);
             ggml_set_name(desc, "desc");
         } else {
             ggml_tensor * k0 = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, hs, nh, eff_n_kv());
@@ -25616,10 +25637,11 @@ struct test_q4p_qsatopk_attn : public test_case {
                 }
                 ggml_backend_tensor_set(t, ex.data(), 0, ex.size() * sizeof(int32_t));
             } else if (strcmp(t->name, "desc") == 0) {
-                if (rep > 0) {
+                if (rep > 0 && !paged_table) {
                     continue;
                 }
-                std::vector<int32_t> dd((size_t) GGML_SJKVARN_DESC_N_ENTRIES, 0);
+                const int64_t desc_len = paged_table ? (GGML_SJKVARN_DESC_N_ENTRIES + sj_ng()) : GGML_SJKVARN_DESC_N_ENTRIES;
+                std::vector<int32_t> dd((size_t) desc_len, 0);
                 dd[GGML_SJKVARN_DESC_S]         = (int32_t) sj_S;
                 dd[GGML_SJKVARN_DESC_CAP]       = (int32_t) sj_cap;
                 dd[GGML_SJKVARN_DESC_B]         = (int32_t) sj_B();
@@ -25632,8 +25654,37 @@ struct test_q4p_qsatopk_attn : public test_case {
                 dd[GGML_SJKVARN_DESC_BODY_TYPE] = GGML_TYPE_F32;
                 dd[GGML_SJKVARN_DESC_TYPE_K]    = type_kv;
                 dd[GGML_SJKVARN_DESC_TYPE_V]    = type_kv;
-                dd[GGML_SJKVARN_DESC_SINK_TYPE] = 0;
+                dd[GGML_SJKVARN_DESC_SINK_TYPE] = f16_sink ? GGML_TYPE_F16 : 0;
+                if (paged_table) {
+                    const int64_t n_rec_pool = sj_ng() + 2;
+                    std::vector<int32_t> perm((size_t) n_rec_pool);
+                    for (int64_t i = 0; i < n_rec_pool; ++i) {
+                        perm[(size_t) i] = (int32_t) i;
+                    }
+                    std::shuffle(perm.begin(), perm.end(), gen);
+                    dd[GGML_SJKVARN_DESC_TABLE] = 1;
+                    for (int64_t g = 0; g < sj_ng(); ++g) {
+                        dd[(size_t) (GGML_SJKVARN_DESC_N_ENTRIES + g)] = perm[(size_t) g];
+                    }
+                }
                 ggml_backend_tensor_set(t, dd.data(), 0, dd.size() * sizeof(int32_t));
+            } else if (strcmp(t->name, "k_mixed_storage") == 0 || strcmp(t->name, "v_mixed_storage") == 0) {
+                if (rep > 0) {
+                    continue;
+                }
+                std::vector<float> values((size_t) ggml_nelements(t));
+                for (auto & val : values) {
+                    val = uni(-0.5f, 0.5f);
+                }
+                std::vector<uint8_t> bytes(ggml_nbytes(t));
+                ggml_quantize_chunk(type_kv, values.data(), bytes.data(), 0, t->ne[1], t->ne[0], nullptr);
+                auto * sink = (ggml_fp16_t *) (bytes.data() + (size_t) (sj_S + sj_cap) * t->nb[1]);
+                for (int64_t i = 0; i < sj_S * hs * nh; ++i) {
+                    sink[i] = ggml_fp32_to_fp16(uni(-0.5f, 0.5f));
+                }
+                ggml_backend_tensor_set(t, bytes.data(), 0, bytes.size());
+            } else if (f16_sink && (strcmp(t->name, "k") == 0 || strcmp(t->name, "v") == 0)) {
+                continue;
             } else if (strcmp(t->name, "body") == 0) {
                 if (rep > 0) {
                     continue;
@@ -25648,12 +25699,13 @@ struct test_q4p_qsatopk_attn : public test_case {
                 const size_t v_zero  = v_scale + 2 * (size_t) sj_G;
                 const int64_t rec_b  = (int64_t) (v_zero + 2 * (size_t) sj_G);
                 GGML_ASSERT(rec_b == (int64_t) ggml_sj_kvarn_rec_bytes(hs, sj_G, 4, 4));
-                std::vector<uint8_t> buf((size_t) rec_b * nh * sj_ng());
+                const int64_t n_rec_pool = paged_table ? (sj_ng() + 2) : sj_ng();
+                std::vector<uint8_t> buf((size_t) rec_b * nh * n_rec_pool);
                 auto put = [&](uint8_t * rec, size_t off, float x) {
                     const ggml_fp16_t h = ggml_fp32_to_fp16(x);
                     memcpy(rec + off, &h, 2);
                 };
-                for (int64_t rec_i = 0; rec_i < nh * sj_ng(); ++rec_i) {
+                for (int64_t rec_i = 0; rec_i < nh * n_rec_pool; ++rec_i) {
                     uint8_t * rec = buf.data() + (size_t) rec_i * (size_t) rec_b;
                     for (size_t i = 0; i < k_scale; ++i) {
                         rec[i] = (uint8_t) (gen() & 0xFFu);
@@ -39645,6 +39697,23 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_q4p_qsatopk_vocab( 65536, 1, 20, 0));
     test_cases.emplace_back(new test_q4p_qsatopk_vocab( 65536, 2, 64, 1));
     test_cases.emplace_back(new test_q4p_qsatopk_vocab( 65540, 2, 20, 1));
+
+    // [Q4_SJQSA_FUSED] Fused sparse QSA SJ-KVaRN 4/4 Split-K decode/verify attention (aligned 4-token pools + general fallback)
+    struct test_q4_sjqsa_fused : public test_q4p_qsatopk_attn {
+        using test_q4p_qsatopk_attn::test_q4p_qsatopk_attn;
+        std::string op_desc(ggml_tensor *) override { return "Q4_SJQSA_FUSED"; }
+    };
+    for (int64_t nt : { 1, 2, 3, 4, 5, 8 }) {
+        test_cases.emplace_back(new test_q4_sjqsa_fused(2048, 4, 128, nt, (int32_t) nt, true, GGML_TYPE_F16,   false, true, false, 0));
+    }
+    test_cases.emplace_back(new test_q4_sjqsa_fused(2048, 4, 128, 1, 1, true, GGML_TYPE_TQ6_0, true,  true, false, 0));
+    test_cases.emplace_back(new test_q4_sjqsa_fused(2048, 4, 128, 4, 4, true, GGML_TYPE_Q8_0,  false, true, true,  0));
+    test_cases.emplace_back(new test_q4_sjqsa_fused(2048, 4,  64, 3, 1, true, GGML_TYPE_F16,   false, true, false, 0)); // multi-slice
+    test_cases.emplace_back(new test_q4_sjqsa_fused(2048, 1, 256, 4, 4, true, GGML_TYPE_F16,   false, true, false, 0)); // unaligned fallback
+    test_cases.emplace_back(new test_q4_sjqsa_fused(2048, 4, 128, 4, 4, true, GGML_TYPE_TQ6_0, true,  true, false, 0, true,  false)); // F16 sink + TQ6_0 ring
+    test_cases.emplace_back(new test_q4_sjqsa_fused(2048, 4, 128, 4, 4, true, GGML_TYPE_F16,   false, true, false, 0, false, true));  // paged DESC_TABLE pool
+    test_cases.emplace_back(new test_q4_sjqsa_fused(2048, 4,  64, 4, 4, true, GGML_TYPE_Q8_0,  false, true, false, 1)); // all-masked query row
+    test_cases.emplace_back(new test_q4_sjqsa_fused(2048, 4,  64, 2, 2, true, GGML_TYPE_Q8_0,  true,  true, false, 2)); // tiny cnt empty Split-K blocks
 
     // [Q4P_ROUND] Single-split CUDA pinned-host GET_ROWS inside multi-step chained MTP graphs (T = 1..8, n_chain = 1..4)
     for (int64_t nt : { 1, 2, 4, 8 }) {

@@ -3120,10 +3120,23 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
         return std::strcmp(e, "0") != 0 && std::strcmp(e, "off") != 0 &&
                std::strcmp(e, "false") != 0 && std::strcmp(e, "no") != 0;
     }();
+    // [Q4_SJQSA_FUSED] Opt-in fused sparse QSA SJ-KVaRN 4/4 decode/verify attention (T = 1..8, default OFF).
+    // Bypasses the dense 100K-token SJ-KVaRN fallback and global F16 scratch gather for both trunk QSA and MTP layers.
+    static const bool q4_sjqsa_fused_env = [] {
+        const char * e = getenv("GGML_CUDA_Q4_SJQSA_FUSED");
+        if (e == nullptr || *e == '\0') {
+            return false;
+        }
+        return std::strcmp(e, "0") != 0 && std::strcmp(e, "off") != 0 &&
+               std::strcmp(e, "false") != 0 && std::strcmp(e, "no") != 0;
+    }();
+    const bool q4_sjqsa_fused_wants = q4_sjqsa_fused_env && n_tokens >= 1 && n_tokens <= 8 &&
+            n_embd_head == 256 && qsa && inp->self_sj_kvarn_desc != nullptr &&
+            inp_kpool->n_kv <= (1 << 24);
     const bool q4p_qsatopk_wants = q4p_qsatopk_env && n_tokens >= 1 && n_tokens <= 8 &&
             n_embd_head == 256 && qsa && inp_kpool->n_kv <= (1 << 24) &&
             inp_kpool->pool_cells != nullptr && inp_kpool->pool_cells->ne[0] <= 65536;
-    bool use_rows_packed = (rows_packed_env || q4p_qsatopk_wants) && qsa && !use_compact &&
+    bool use_rows_packed = (rows_packed_env || q4p_qsatopk_wants || q4_sjqsa_fused_wants) && qsa && !use_compact &&
             cparams.flash_attn && !cparams.training && cparams.kv_stream_arena_mib == 0 &&
             cparams.offload_kqv && llama_lsa_cfg().mode == llama_lsa_config::OFF &&
             !mctx_hyb->tree1seq_live(&ubatch) &&
@@ -3146,18 +3159,33 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
         // stream-K block starts past KV_max, and the fixup no longer drops a NaN partial. Until that has a test, SJ caches
         // keep the cand36 QSA path; LLAMA_QSA_ROWS_PACKED_SJ=1 opts in (GGML_CUDA_Q4P_QSATOPK=1 uses its own Split-K kernel).
         static const bool rows_packed_sj = [] { const char * e = getenv("LLAMA_QSA_ROWS_PACKED_SJ"); return e && atoi(e) != 0; }();
-        if (use_rows_packed && inp->self_sj_kvarn_desc != nullptr && !rows_packed_sj && !q4p_qsatopk_wants) {
+        if (use_rows_packed && inp->self_sj_kvarn_desc != nullptr && !rows_packed_sj && !q4p_qsatopk_wants && !q4_sjqsa_fused_wants) {
             use_rows_packed = false;
         }
         if (use_rows_packed && inp->self_sj_kvarn_desc != nullptr) {
             uint32_t bk = 0, bv = 0;
             inp->mctx->get_sj_kvarn_layer_tier(il, bk, bv);
             const ggml_tensor * body = inp->mctx->get_sj_kvarn_body(il);
-            use_rows_packed = bk == 4 && bv == 4 && body != nullptr &&
+            const bool body_is_resident = [&]() -> bool {
+                const ggml_tensor * r = body;
+                while (r && r->view_src) {
+                    r = r->view_src;
+                }
+                if (!r || !r->buffer) {
+                    return false;
+                }
+                const char * nm = ggml_backend_buft_name(ggml_backend_buffer_get_type(r->buffer));
+                return nm && (std::strncmp(nm, "CUDA_QSA_", 9) == 0 || std::strncmp(nm, "CUDA_LSA_", 9) == 0);
+            }();
+            const bool q4_sjqsa_fused_ok = q4_sjqsa_fused_wants && !body_is_resident;
+            if (!rows_packed_sj && !q4p_qsatopk_wants && !q4_sjqsa_fused_ok) {
+                use_rows_packed = false;
+            }
+            use_rows_packed = use_rows_packed && bk == 4 && bv == 4 && body != nullptr &&
                     body->op_params[7] == GGML_TYPE_F32 &&
                     n_embd_head == 256 && k_cache->type == v_cache->type &&
                     (k_cache->type == GGML_TYPE_F16 || k_cache->type == GGML_TYPE_Q8_0 || k_cache->type == GGML_TYPE_TQ6_0);
-            if (use_rows_packed && !q4p_qsatopk_wants) {
+            if (use_rows_packed && !q4p_qsatopk_wants && !q4_sjqsa_fused_ok) {
                 const int64_t n_kv = inp_kpool->n_kv;
                 const auto is_prefill_shape = [&](int32_t sg) -> bool {
                     const int64_t n_slices = (n_tokens + sg - 1) / sg;
@@ -3203,7 +3231,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
             static std::atomic<bool> logged_rows_packed{false};
             if (!logged_rows_packed.exchange(true, std::memory_order_relaxed)) {
                 LLAMA_LOG_INFO("[%s] active (layer=%d, sj=%d, n_tokens=%lld, sel_group=%d, hkv=%lld, type=%s/%s)\n",
-                        q4p_qsatopk_wants && !rows_packed_env ? "Q4P_QSATOPK" : "QSA-ROWS",
+                        q4_sjqsa_fused_wants && !rows_packed_env ? "Q4_SJQSA_FUSED" :
+                        (q4p_qsatopk_wants && !rows_packed_env ? "Q4P_QSATOPK" : "QSA-ROWS"),
                         il, inp->self_sj_kvarn_desc != nullptr ? 1 : 0, (long long) n_tokens, sel_group, (long long) hkv_k,
                         ggml_type_name(k_cache->type), ggml_type_name(v_cache->type));
             }
