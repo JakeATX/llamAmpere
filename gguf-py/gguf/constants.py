@@ -352,9 +352,10 @@ class Keys:
         INNER_SIZE     = "{arch}.ssm.inner_size"
         STATE_SIZE     = "{arch}.ssm.state_size"
         TIME_STEP_RANK = "{arch}.ssm.time_step_rank"
-        GROUP_COUNT    = "{arch}.ssm.group_count"
-        DT_B_C_RMS     = "{arch}.ssm.dt_b_c_rms"
-        NORM_EPSILON   = "{arch}.ssm.norm_epsilon"
+        GROUP_COUNT      = "{arch}.ssm.group_count"
+        DT_B_C_RMS       = "{arch}.ssm.dt_b_c_rms"
+        NORM_EPSILON     = "{arch}.ssm.norm_epsilon"
+        OUTPUT_GATE_TYPE = "{arch}.ssm.output_gate_type"
 
     class KDA:
         HEAD_DIM         = "{arch}.kda.head_dim"
@@ -3986,6 +3987,9 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.SSM_BETA,
         MODEL_TENSOR.SSM_ALPHA,
         MODEL_TENSOR.SSM_OUT,
+        MODEL_TENSOR.FFN_GATE,
+        MODEL_TENSOR.FFN_UP,
+        MODEL_TENSOR.FFN_DOWN,
         MODEL_TENSOR.FFN_GATE_INP,
         MODEL_TENSOR.FFN_GATE_INP_SHEXP,
         MODEL_TENSOR.FFN_UP_SHEXP,
@@ -4608,6 +4612,9 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.SSM_C_NORM,
         MODEL_TENSOR.SSM_D,
         MODEL_TENSOR.SSM_OUT,
+        MODEL_TENSOR.FFN_GATE,
+        MODEL_TENSOR.FFN_UP,
+        MODEL_TENSOR.FFN_DOWN,
         MODEL_TENSOR.FFN_GATE_INP,
         MODEL_TENSOR.FFN_NORM,
         MODEL_TENSOR.FFN_GATE,

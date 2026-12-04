@@ -740,6 +740,7 @@ extern "C" {
     LLAMA_API int32_t llama_model_n_embd       (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_embd_inp   (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_embd_out   (const struct llama_model * model);
+    LLAMA_API int32_t llama_model_n_embd_nextn (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_layer      (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_layer_nextn(const struct llama_model * model);
     // device that holds the weights of layer il (nullptr if il is out of range)
@@ -1560,6 +1561,9 @@ extern "C" {
     // Copy rows of the h_nextn device buffer to or from host memory, ordered after the last decode and its readers
     LLAMA_API bool llama_get_embeddings_nextn_rows(struct llama_context * ctx, int64_t row0, int64_t n_rows, float * out);
     LLAMA_API bool llama_set_embeddings_nextn_rows(struct llama_context * ctx, int64_t row0, int64_t n_rows, const float * data);
+    // Copy non-overlapping rows within this context's h_nextn device buffer on the GPU stream.
+    LLAMA_API bool llama_copy_embeddings_nextn_dev(struct llama_context * ctx, int64_t dst_row, int64_t src_row, int64_t n_rows);
+    LLAMA_API int64_t llama_h_nextn_dev_rows(const struct llama_context * ctx);
 
     // Read the state rows of batches (see llama_batch_ext_set_embd_state_row()) from the h_nextn device buffer of ctx_src.
     // Returns whether decode accepts batches with state rows.

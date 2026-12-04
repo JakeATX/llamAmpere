@@ -3178,7 +3178,19 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     // Per-sequence cross-batch carryover: pair (h_p, x_{p+1}) at MTP pos p+1.
     // The last h-row of one process() call needs the first token of the NEXT
     // call to pair with, so it's stashed here until that next call fires.
-    std::vector<std::vector<float>> pending_h;   // [n_seq][n_embd]
+    mutable std::vector<std::vector<float>> pending_h;   // [n_seq][n_embd]
+
+    // Zero-copy device carryover & deferred catch-up ring on ctx_tgt->h_nextn_dev (for Qwen4exp MTP chain).
+    bool use_dev_h_nextn = false;
+    int32_t dev_ring_base = 0;
+    int32_t dev_ring_cap  = 0;
+    std::vector<uint8_t> dev_carry_valid;
+    mutable std::vector<uint8_t> pending_h_host_valid;
+    std::vector<int32_t> defer_state_row;
+    bool defer_on_dev = false;
+    mutable bool defer_host_valid = true;
+    uint64_t dev_ring_mask = 0;
+    common_batch batch_chain;
 
     // catch-up rows deferred from process() and prepended to the first draft
     // decode, which merges the two evals. Only for the single-head own-memory
@@ -3206,7 +3218,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         uint64_t repair_steps = 0;
         uint64_t repair_failed = 0;
     } chain_st;
-    struct {
+    mutable struct {
         std::vector<llama_token>  tok;
         std::vector<llama_pos>    pos;
         std::vector<llama_seq_id> seq;
@@ -3288,7 +3300,84 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     int32_t defer_capacity() const {
         const int32_t draft_rows = std::max(this->params.n_max, (int32_t) n_seq);
         const int32_t decode_capacity = std::min(batch_capacity, ubatch_capacity);
-        return std::min(defer_max, std::max(0, decode_capacity - draft_rows));
+        const int32_t cap_max = use_dev_h_nextn ? dev_ring_cap : defer_max;
+        return std::min(cap_max, std::max(0, decode_capacity - draft_rows));
+    }
+
+    int32_t dev_carry_row(llama_seq_id seq_id) const {
+        return (int32_t) llama_n_batch(params.ctx_tgt) + seq_id;
+    }
+
+    void clear_defer() {
+        defer.tok.clear();
+        defer.pos.clear();
+        defer.seq.clear();
+        defer.embd.clear();
+        defer_state_row.clear();
+        dev_ring_mask = 0;
+        defer_on_dev = false;
+        defer_host_valid = true;
+    }
+
+    void ensure_dev_carry(llama_seq_id seq_id) {
+        if (!use_dev_h_nextn || dev_carry_valid[seq_id]) {
+            return;
+        }
+        GGML_ASSERT(llama_set_embeddings_nextn_rows(params.ctx_tgt, dev_carry_row(seq_id), 1, pending_h[seq_id].data()));
+        dev_carry_valid[seq_id] = 1;
+    }
+
+    void ensure_host_carry(llama_seq_id seq_id) const {
+        if (!use_dev_h_nextn || pending_h_host_valid[seq_id]) {
+            return;
+        }
+        GGML_ASSERT(llama_get_embeddings_nextn_rows(params.ctx_tgt, dev_carry_row(seq_id), 1, pending_h[seq_id].data()));
+        pending_h_host_valid[seq_id] = 1;
+    }
+
+    void ensure_host_defer() const {
+        if (!use_dev_h_nextn || !defer_on_dev || defer_host_valid) {
+            return;
+        }
+        const size_t n = defer.tok.size();
+        defer.embd.resize(n * (size_t) n_embd);
+        for (size_t i = 0; i < n;) {
+            const int32_t row0 = defer_state_row[i];
+            size_t j = i + 1;
+            while (j < n && defer_state_row[j] == row0 + (int32_t) (j - i)) {
+                ++j;
+            }
+            GGML_ASSERT(llama_get_embeddings_nextn_rows(params.ctx_tgt, row0, (int64_t) (j - i),
+                    defer.embd.data() + i * (size_t) n_embd));
+            i = j;
+        }
+        defer_host_valid = true;
+    }
+
+    bool alloc_dev_ring_rows(int32_t n_rows, std::vector<int32_t> & out_rows, bool & contiguous) {
+        out_rows.resize((size_t) n_rows);
+        if (n_rows <= 0) {
+            contiguous = true;
+            return true;
+        }
+        if (dev_ring_mask == 0 && n_rows <= dev_ring_cap) {
+            dev_ring_mask = n_rows == 64 ? ~UINT64_C(0) : ((UINT64_C(1) << n_rows) - 1);
+            for (int32_t i = 0; i < n_rows; ++i) {
+                out_rows[(size_t) i] = dev_ring_base + i;
+            }
+            contiguous = true;
+            return true;
+        }
+        contiguous = false;
+        int32_t found = 0;
+        for (int32_t i = 0; i < dev_ring_cap && found < n_rows; ++i) {
+            const uint64_t bit = UINT64_C(1) << i;
+            if ((dev_ring_mask & bit) == 0) {
+                dev_ring_mask |= bit;
+                out_rows[(size_t) found++] = dev_ring_base + i;
+            }
+        }
+        return found == n_rows;
     }
 
     common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq, bool adaptive = false)
@@ -3299,8 +3388,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         auto * ctx_dft = this->params.ctx_dft;
         GGML_ASSERT(ctx_tgt && ctx_dft && "MTP requires ctx_tgt and ctx_dft to be set");
 
-        n_embd = llama_model_n_embd_out(llama_get_model(ctx_dft));
-        GGML_ASSERT(n_embd == llama_model_n_embd_out(llama_get_model(ctx_tgt)) &&
+        n_embd = llama_model_n_embd_nextn(llama_get_model(ctx_dft));
+        GGML_ASSERT(n_embd == llama_model_n_embd_nextn(llama_get_model(ctx_tgt)) &&
                 "MTP input row width must match the target h_nextn width");
         n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));
 
@@ -3381,6 +3470,36 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         prefill_overlap = prefill_overlap || prefill_device;
         if (prefill_device) {
             std::memset(batch.embd, 0, (size_t) batch_capacity * n_embd * sizeof(float));
+        }
+
+        batch_chain = common_batch(ctx_dft);
+        {
+            static const bool chain_h_dev_env = [] {
+                const char * e = std::getenv("LLAMA_MTP_CHAIN_H_DEV");
+                return e == nullptr || std::strcmp(e, "0") != 0;
+            }();
+            const int64_t tgt_n_batch   = llama_n_batch(ctx_tgt);
+            const int64_t tgt_n_seq_max = llama_n_seq_max(ctx_tgt);
+            if (chain_h_dev_env && chain_qwen4exp && chain_graph && !is_mem_shared && !chain_heads &&
+                    !prefill_device && !handoff &&
+                    llama_set_embeddings_nextn_dev(ctx_tgt, true) &&
+                    llama_set_ctx_state_src(ctx_dft, ctx_tgt)) {
+                const int64_t total_rows = llama_h_nextn_dev_rows(ctx_tgt);
+                const int64_t ring_base  = tgt_n_batch + tgt_n_seq_max;
+                const int64_t ring_avail = total_rows - ring_base;
+                if (ring_avail >= defer_max) {
+                    use_dev_h_nextn = true;
+                    dev_ring_base   = (int32_t) ring_base;
+                    dev_ring_cap    = (int32_t) std::min<int64_t>(ring_avail, 64);
+                    dev_carry_valid.assign(n_seq, 0);
+                    pending_h_host_valid.assign(n_seq, 1);
+                    SPC_INF("Qwen4exp MTP chain keeps target hidden states on device (zero-copy h_nextn_dev, %d ring rows)\n",
+                            dev_ring_cap);
+                } else {
+                    llama_set_ctx_state_src(ctx_dft, nullptr);
+                    llama_set_embeddings_nextn_dev(ctx_tgt, false);
+                }
+            }
         }
 
         if (chain_enabled && !is_mem_shared && !chain_heads && !chain_graph) {
@@ -3587,22 +3706,33 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         // fork: Restoring several sequences can exceed one decode batch's deferred-row capacity.
         const size_t capacity = std::min(batch_capacity, ubatch_capacity);
         for (size_t k0 = 0; k0 < defer.tok.size(); k0 += capacity) {
-            common_batch_clear(batch);
             const size_t end = std::min(k0 + capacity, defer.tok.size());
-            for (size_t k = k0; k < end; ++k) {
-                common_batch_add(batch, defer.tok[k], defer.pos[k], { defer.seq[k] }, false);
-                std::memcpy(batch.embd + (size_t) (batch.n_tokens - 1) * n_embd, defer.embd.data() + k * (size_t) n_embd, row_bytes);
-            }
-            const int32_t rc = llama_decode(ctx_dft, batch);
-            if (rc != 0) {
-                SPC_ERR("llama_decode(ctx_dft) deferred flush failed rc=%d\n", (int) rc);
-                return false;
+            if (use_dev_h_nextn && defer_on_dev) {
+                batch_chain.clear();
+                for (size_t k = k0; k < end; ++k) {
+                    const int32_t idx = batch_chain.add(defer.tok[k], defer.pos[k], defer.seq[k], false);
+                    batch_chain.set_embd_state_row(idx, defer_state_row[k]);
+                }
+                const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_chain.get());
+                if (rc != 0) {
+                    SPC_ERR("llama_process(ctx_dft) device deferred flush failed rc=%d\n", (int) rc);
+                    return false;
+                }
+            } else {
+                ensure_host_defer();
+                common_batch_clear(batch);
+                for (size_t k = k0; k < end; ++k) {
+                    common_batch_add(batch, defer.tok[k], defer.pos[k], { defer.seq[k] }, false);
+                    std::memcpy(batch.embd + (size_t) (batch.n_tokens - 1) * n_embd, defer.embd.data() + k * (size_t) n_embd, row_bytes);
+                }
+                const int32_t rc = llama_decode(ctx_dft, batch);
+                if (rc != 0) {
+                    SPC_ERR("llama_decode(ctx_dft) deferred flush failed rc=%d\n", (int) rc);
+                    return false;
+                }
             }
         }
-        defer.tok.clear();
-        defer.pos.clear();
-        defer.seq.clear();
-        defer.embd.clear();
+        clear_defer();
         return true;
     }
 
@@ -3613,14 +3743,25 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         size_t w = 0;
         for (size_t k = 0; k < defer.tok.size(); ++k) {
             if (defer.seq[k] == seq_id && defer.pos[k] >= pos_from) {
+                if (k < defer_state_row.size() && defer_state_row[k] >= dev_ring_base) {
+                    const int32_t slot = defer_state_row[k] - dev_ring_base;
+                    if (slot >= 0 && slot < dev_ring_cap) {
+                        dev_ring_mask &= ~(UINT64_C(1) << slot);
+                    }
+                }
                 continue;
             }
             if (w != k) {
                 defer.tok[w] = defer.tok[k];
                 defer.pos[w] = defer.pos[k];
                 defer.seq[w] = defer.seq[k];
-                std::memmove(defer.embd.data() + w * (size_t) n_embd,
-                             defer.embd.data() + k * (size_t) n_embd, row_bytes);
+                if (defer_host_valid && k * (size_t) n_embd + n_embd <= defer.embd.size()) {
+                    std::memmove(defer.embd.data() + w * (size_t) n_embd,
+                                 defer.embd.data() + k * (size_t) n_embd, row_bytes);
+                }
+                if (w < defer_state_row.size() && k < defer_state_row.size()) {
+                    defer_state_row[w] = defer_state_row[k];
+                }
             }
             w++;
         }
@@ -3629,7 +3770,15 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         defer.tok.resize(w);
         defer.pos.resize(w);
         defer.seq.resize(w);
-        defer.embd.resize(w * (size_t) n_embd);
+        if (defer_host_valid) {
+            defer.embd.resize(w * (size_t) n_embd);
+        }
+        if (!defer_state_row.empty()) {
+            defer_state_row.resize(w);
+        }
+        if (w == 0) {
+            clear_defer();
+        }
 
         return dropped;
     }
@@ -3659,6 +3808,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         if (bytes == 0 || bytes == SIZE_MAX) {
             return false;
         }
+        ensure_host_carry(seq_id);
+        ensure_host_defer();
 
         uint32_t n_defer = 0;
         for (const auto s : defer.seq) {
@@ -3748,9 +3899,18 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             off += sizeof(tok) + sizeof(pos) + row_bytes;
         }
 
+        ensure_host_defer();
+        defer_on_dev = false;
+        defer_state_row.clear();
+        dev_ring_mask = 0;
+
         drop_deferred_from(seq_id, 0);
         llama_mtp_prefill_reset(params.ctx_tgt, seq_id);
         std::memcpy(pending_h[seq_id].data(), data.data() + sizeof(header), row_bytes);
+        if (use_dev_h_nextn) {
+            dev_carry_valid[seq_id] = 0;
+            pending_h_host_valid[seq_id] = 1;
+        }
         if (adaptive) {
             adaptive_ctrl[seq_id].n_cur   = header[3];
             adaptive_ctrl[seq_id].n_climb = header[4];
@@ -3780,6 +3940,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
     bool get_resume_state(llama_seq_id seq_id, std::vector<uint8_t> & data) const override {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq || n_embd <= 0 || n_embd > 65536) { return false; }
+        ensure_host_carry(seq_id);
+        ensure_host_defer();
         uint32_t n_rows = 0;
         for (auto seq : defer.seq) { n_rows += seq == seq_id; }
         if (n_rows > defer_max) { return false; }
@@ -3801,8 +3963,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
     bool set_resume_state(llama_seq_id seq_id, const std::vector<uint8_t> & data) override {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) { return false; }
+        ensure_host_defer();
+        defer_on_dev = false;
+        defer_state_row.clear();
+        dev_ring_mask = 0;
         if (data.empty()) {
             std::fill(pending_h[seq_id].begin(), pending_h[seq_id].end(), 0.0f);
+            if (use_dev_h_nextn) {
+                dev_carry_valid[seq_id] = 0;
+                pending_h_host_valid[seq_id] = 1;
+            }
             drop_deferred_from(seq_id, 0);
             verify_h_rows[seq_id] = 0;
             verify_h_beg[seq_id] = -1;
@@ -3833,6 +4003,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         defer.tok.resize(k0 + hdr[4]); defer.pos.resize(k0 + hdr[4]); defer.seq.resize(k0 + hdr[4]);
         defer.embd.resize((k0 + hdr[4]) * (size_t) n_embd);
         std::memcpy(pending_h[seq_id].data(), data.data() + sizeof(hdr), row_bytes);
+        if (use_dev_h_nextn) {
+            dev_carry_valid[seq_id] = 0;
+            pending_h_host_valid[seq_id] = 1;
+        }
         for (uint32_t i = 0; i < hdr[4]; ++i) {
             const uint8_t * row = data.data() + sizeof(hdr) + row_bytes + i * row_size;
             std::memcpy(&defer.tok[k0 + i], row, sizeof(llama_token));
@@ -3952,6 +4126,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             if (i_batch_beg[seq_id] >= 0 && batch_in.pos[i_batch_beg[seq_id]] == 0) {
                 std::fill(pending_h[seq_id].begin(), pending_h[seq_id].end(), 0.0f);
+                if (use_dev_h_nextn) {
+                    dev_carry_valid[seq_id] = 0;
+                    pending_h_host_valid[seq_id] = 1;
+                }
             }
         }
 
@@ -4015,26 +4193,70 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             defer.tok.resize(k0 + n_tokens);
             defer.pos.resize(k0 + n_tokens);
             defer.seq.resize(k0 + n_tokens);
-            defer.embd.resize((k0 + n_tokens) * (size_t) n_embd);
-
             for (int k = 0; k < n_tokens; ++k) {
                 defer.tok[k0 + k] = batch_in.token[k];
                 defer.pos[k0 + k] = batch_in.pos[k];
                 defer.seq[k0 + k] = batch_in.seq_id[k][0];
             }
-            // Shift the target rows right by one. The deferred buffer owns this
-            // bounded copy; subsequent helper decodes no longer need its source pages.
-            if (n_tokens > 1 &&
-                    (!llama_copy_embeddings_nextn(ctx_tgt, defer.embd.data() + (k0 + 1) * (size_t) n_embd,
-                            output_offset, n_tokens - 1) ||
-                     !llama_release_embeddings_nextn(ctx_tgt, output_offset, n_tokens - 1))) {
-                return false;
-            }
-            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
-                if (i_batch_beg[seq_id] < 0) {
-                    continue;
+            if (use_dev_h_nextn && (k0 == 0 || defer_on_dev)) {
+                std::vector<int32_t> ring_rows;
+                bool contiguous = false;
+                if (!alloc_dev_ring_rows(n_tokens, ring_rows, contiguous)) {
+                    return false;
                 }
-                std::memcpy(defer.embd.data() + (k0 + i_batch_beg[seq_id]) * (size_t) n_embd, pending_h[seq_id].data(), row_bytes);
+                defer_state_row.resize(k0 + n_tokens);
+                for (int k = 0; k < n_tokens; ++k) {
+                    defer_state_row[k0 + k] = ring_rows[(size_t) k];
+                }
+                defer_on_dev = true;
+                defer_host_valid = false;
+                defer.embd.clear();
+
+                if (n_tokens > 1) {
+                    if (contiguous) {
+                        if (!llama_copy_embeddings_nextn_dev(ctx_tgt, ring_rows[1], output_offset, n_tokens - 1)) {
+                            return false;
+                        }
+                    } else {
+                        for (int k = 1; k < n_tokens; ++k) {
+                            if (!llama_copy_embeddings_nextn_dev(ctx_tgt, ring_rows[(size_t) k], output_offset + k - 1, 1)) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                    if (i_batch_beg[seq_id] < 0) {
+                        continue;
+                    }
+                    ensure_dev_carry(seq_id);
+                    if (!llama_copy_embeddings_nextn_dev(ctx_tgt, ring_rows[(size_t) i_batch_beg[seq_id]], dev_carry_row(seq_id), 1)) {
+                        return false;
+                    }
+                }
+            } else {
+                if (defer_on_dev) {
+                    ensure_host_defer();
+                    defer_on_dev = false;
+                    defer_state_row.clear();
+                    dev_ring_mask = 0;
+                }
+                defer.embd.resize((k0 + n_tokens) * (size_t) n_embd);
+                // Shift the target rows right by one. The deferred buffer owns this
+                // bounded copy; subsequent helper decodes no longer need its source pages.
+                if (n_tokens > 1 &&
+                        (!llama_copy_embeddings_nextn(ctx_tgt, defer.embd.data() + (k0 + 1) * (size_t) n_embd,
+                                output_offset, n_tokens - 1) ||
+                         !llama_release_embeddings_nextn(ctx_tgt, output_offset, n_tokens - 1))) {
+                    return false;
+                }
+                for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                    if (i_batch_beg[seq_id] < 0) {
+                        continue;
+                    }
+                    ensure_host_carry(seq_id);
+                    std::memcpy(defer.embd.data() + (k0 + i_batch_beg[seq_id]) * (size_t) n_embd, pending_h[seq_id].data(), row_bytes);
+                }
             }
         } else if (!is_mem_shared) {
             if (!flush_deferred()) {
@@ -4087,6 +4309,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
                         const int32_t i = i_batch_beg[seq_id] - first;
                         if (i >= 0 && i < count) {
+                            ensure_host_carry(seq_id);
                             std::memcpy(batch.embd + (size_t) i * n_embd, pending_h[seq_id].data(), row_bytes);
                         }
                     }
@@ -4127,6 +4350,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             if (use_handoff) {
                 // the target copied this row to the host and released its pages after the ubatch
                 if (!llama_mtp_handoff_row(ctx_tgt, pending_h[seq_id].data(), output_offset + i_batch_end[seq_id])) { return false; }
+                continue;
+            }
+            if (use_dev_h_nextn) {
+                if (!llama_copy_embeddings_nextn_dev(ctx_tgt, dev_carry_row(seq_id), output_offset + i_batch_end[seq_id], 1)) {
+                    return false;
+                }
+                dev_carry_valid[seq_id] = 1;
+                pending_h_host_valid[seq_id] = 0;
                 continue;
             }
             if (!llama_copy_embeddings_nextn(ctx_tgt, pending_h[seq_id].data(), output_offset + i_batch_end[seq_id], 1) ||
@@ -4407,6 +4638,15 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             if (!supported) {
                 SPC_WRN("%s", "Qwen4exp chain cannot mirror this request's draft sampler; using sequential MTP for this context\n");
                 chain_graph = false;
+                if (use_dev_h_nextn) {
+                    ensure_host_defer();
+                    for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                        ensure_host_carry(seq_id);
+                    }
+                    defer_on_dev = false;
+                    defer_state_row.clear();
+                    dev_ring_mask = 0;
+                }
                 // Retire any carried accepted prefix before returning to the ordinary sequential path.
                 for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
                     if (dparams[seq_id].drafting) {
@@ -4415,6 +4655,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 }
                 if (!flush_deferred()) {
                     return;
+                }
+                if (use_dev_h_nextn) {
+                    use_dev_h_nextn = false;
+                    llama_set_ctx_state_src(ctx_dft, nullptr);
+                    llama_set_embeddings_nextn_dev(params.ctx_tgt, false);
                 }
                 // The flushed input rows remain in the shared batch.
                 common_batch_clear(batch);
@@ -4490,23 +4735,43 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
                 common_batch_clear(batch);
 
-                // deferred catch-up rows ride along, before the chain rows
+                const bool chain_on_dev = use_dev_h_nextn && (defer.tok.empty() || defer_on_dev);
                 const int n_catchup = (int) defer.tok.size();
-                for (int k = 0; k < n_catchup; ++k) {
-                    common_batch_add(batch, defer.tok[k], defer.pos[k], { defer.seq[k] }, false);
-                    std::memcpy(batch.embd + (size_t) k * n_embd, defer.embd.data() + (size_t) k * n_embd, row_bytes);
-                }
-                defer.tok.clear();
-                defer.pos.clear();
-                defer.seq.clear();
-                defer.embd.clear();
+                if (chain_on_dev) {
+                    batch_chain.clear();
+                    for (int k = 0; k < n_catchup; ++k) {
+                        const int32_t idx = batch_chain.add(defer.tok[k], defer.pos[k], defer.seq[k], false);
+                        batch_chain.set_embd_state_row(idx, defer_state_row[k]);
+                    }
+                    clear_defer();
+                    ensure_dev_carry(seq_one);
+                    const int32_t carry_row = dev_carry_row(seq_one);
+                    for (int j = 0; j < n_chain; ++j) {
+                        const int32_t idx = batch_chain.add(j == 0 ? dp.id_last : 0, dp.pos0 + j, seq_one, true);
+                        batch_chain.set_embd_state_row(idx, carry_row);
+                    }
+                } else {
+                    if (defer_on_dev) {
+                        ensure_host_defer();
+                        defer_on_dev = false;
+                        defer_state_row.clear();
+                        dev_ring_mask = 0;
+                    }
+                    ensure_host_carry(seq_one);
+                    // deferred catch-up rows ride along, before the chain rows
+                    for (int k = 0; k < n_catchup; ++k) {
+                        common_batch_add(batch, defer.tok[k], defer.pos[k], { defer.seq[k] }, false);
+                        std::memcpy(batch.embd + (size_t) k * n_embd, defer.embd.data() + (size_t) k * n_embd, row_bytes);
+                    }
+                    clear_defer();
 
-                for (int j = 0; j < n_chain; ++j) {
-                    common_batch_add(batch, j == 0 ? dp.id_last : 0, dp.pos0 + j, { seq_one }, true);
-                    if (j == 0) {
-                        std::memcpy(batch.embd + (size_t) n_catchup * n_embd, pending_h[seq_one].data(), row_bytes);
-                    } else {
-                        std::memset(batch.embd + (size_t) (n_catchup + j) * n_embd, 0, row_bytes);
+                    for (int j = 0; j < n_chain; ++j) {
+                        common_batch_add(batch, j == 0 ? dp.id_last : 0, dp.pos0 + j, { seq_one }, true);
+                        if (j == 0) {
+                            std::memcpy(batch.embd + (size_t) n_catchup * n_embd, pending_h[seq_one].data(), row_bytes);
+                        } else {
+                            std::memset(batch.embd + (size_t) (n_catchup + j) * n_embd, 0, row_bytes);
+                        }
                     }
                 }
 
@@ -4515,10 +4780,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 // rewind or a repeated decode). Drop the draft cells at/above the
                 // batch's own minimum position before decoding so the position
                 // consistency check (X < Y) holds; the chain re-writes that region.
-                if (batch.n_tokens > 0) {
-                    llama_pos pos_min = batch.pos[0];
-                    for (int k = 1; k < batch.n_tokens; ++k) {
-                        pos_min = std::min(pos_min, batch.pos[k]);
+                const int32_t chain_n_tokens = chain_on_dev ? batch_chain.size() : batch.n_tokens;
+                if (chain_n_tokens > 0) {
+                    llama_pos pos_min = chain_on_dev ? batch_chain.tokens[0].pos[0] : batch.pos[0];
+                    for (int k = 1; k < chain_n_tokens; ++k) {
+                        const llama_pos pk = chain_on_dev ? batch_chain.tokens[k].pos[0] : batch.pos[k];
+                        pos_min = std::min(pos_min, pk);
                     }
                     auto * mem_dft = llama_get_memory(ctx_dft);
                     // Normal flow: the chain batch starts right past the draft KV max,
@@ -4576,7 +4843,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 // backport (llama-ext.h / llama-context.cpp); the chain decode depends
                 // on its in-graph chained sampling writing [token, prob] pairs to logits
                 llama_set_mtp_chain(ctx_dft, true);
-                const int ret = llama_decode(ctx_dft, batch);
+                const int ret = chain_on_dev
+                    ? llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_chain.get())
+                    : llama_decode(ctx_dft, batch);
                 llama_set_mtp_chain(ctx_dft, false);
                 if (sampled) {
                     llama_set_mtp_chain_sampling(ctx_dft, 0, 0.0f, 0.0f, 0.0f, nullptr, 0);
@@ -4737,14 +5006,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             common_batch_clear(batch);
         }
         if (any_drafting && !defer.tok.empty()) {
+            ensure_host_defer();
             for (size_t k = 0; k < defer.tok.size(); ++k) {
                 common_batch_add(batch, defer.tok[k], defer.pos[k], { defer.seq[k] }, false);
                 std::memcpy(batch.embd + (size_t) (batch.n_tokens - 1) * n_embd, defer.embd.data() + k * (size_t) n_embd, row_bytes);
             }
-            defer.tok.clear();
-            defer.pos.clear();
-            defer.seq.clear();
-            defer.embd.clear();
+            clear_defer();
         }
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
@@ -4776,6 +5043,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             wc_prod[seq_id] = 1.0f;
             wc_cut[seq_id]  = 0;
 
+            ensure_host_carry(seq_id);
             common_batch_add(batch, dp.id_last, dp.pos0, { seq_id }, true);
             std::memcpy(batch.embd + (size_t) (batch.n_tokens - 1) * n_embd, pending_h[seq_id].data(), row_bytes);
             spec_ple_hint(params.ctx_tgt, dp, nullptr);
@@ -5118,7 +5386,15 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
 
         const int32_t i_h = std::min<int32_t>(n_accepted, n_rows - 1);
-        GGML_ASSERT(llama_copy_embeddings_nextn(params.ctx_tgt, pending_h[seq_id].data(), verify_h_beg[seq_id] + i_h, 1));
+        if (use_dev_h_nextn) {
+            if (i_h != n_rows - 1 || !dev_carry_valid[seq_id]) {
+                GGML_ASSERT(llama_copy_embeddings_nextn_dev(params.ctx_tgt, dev_carry_row(seq_id), verify_h_beg[seq_id] + i_h, 1));
+            }
+            dev_carry_valid[seq_id] = 1;
+            pending_h_host_valid[seq_id] = 0;
+        } else {
+            GGML_ASSERT(llama_copy_embeddings_nextn(params.ctx_tgt, pending_h[seq_id].data(), verify_h_beg[seq_id] + i_h, 1));
+        }
     }
 
 };

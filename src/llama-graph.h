@@ -1746,10 +1746,13 @@ struct llm_graph_context {
         bool inksj = false; // INKKV: Inkling pair-packed heads (ggml-inksj.h marker on the node)
         bool kunrot = false; // INKKV candidate A: K un-rotated in the cache, the node keeps Q un-rotated (ggml-inksj.h)
         bool swa_plain = false; // SJSWAPLAIN: body == nullptr, a plain FA node in the rotated basis; un-rotate its output
+        int64_t n_kv = 0; // padded KV length for SJ-KVaRN nodes whose mask width < n_kv (e.g. packed kv_rows)
     } sj_kvarn_pending;
     // QSA prompt (LLAMA_QSA_DIRECT_LISTS): final selected-cell rows [n_sel, n_tokens] for the next flash attention node's
     // src[8], so the CUDA sparse path builds its per-tile cell lists from them instead of scanning the n_kv-wide mask
     mutable ggml_tensor * fa_sel_rows = nullptr;
+    // QSA direct row lists (LLAMA_QSA_ROWS_PACKED): per-slice valid row counts [n_slices] attached to FA src[8] alongside kv_rows (src[9])
+    mutable ggml_tensor * fa_kv_rows_counts = nullptr;
     // LSA compensation (LLAMA_LSA_COMP=2): when set, the next plain flash attention node also writes its row
     // log-sum-exp to lsa_lse (F32 [n_head, n_tokens, n_seq]); the caller takes it and clears both
     mutable bool          lsa_lse_req = false;
