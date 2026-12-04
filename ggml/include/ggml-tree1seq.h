@@ -31,9 +31,12 @@ extern "C" {
 //   src[0..1] = sx, c
 //   src[2]    = tree_parent: contiguous 1D I32 [n_cols], 1 <= n_cols <= 64, n_cols <= n_t
 //   op_params[0] = GGML_TREE1SEQ_CONV_MAGIC when tree_parent is attached
+//   op_params[1] = dilation (0 or 1 = standard undilated conv; 2..16 = dilated PLE conv)
 #define GGML_TREE1SEQ_CONV_SRC        2
 #define GGML_TREE1SEQ_CONV_OP_PARAM   0
+#define GGML_TREE1SEQ_CONV_DIL_PARAM  1
 #define GGML_TREE1SEQ_CONV_MAGIC      0x54524532 /* "TRE2" */
+#define GGML_TREE1SEQ_MAX_DIL         16
 
 static inline void ggml_gated_delta_net_set_tree_parent(
         struct ggml_tensor * gdn,
@@ -85,7 +88,8 @@ static inline void ggml_ssm_conv_set_tree_parent(
     GGML_ASSERT(parent->ne[1] == 1 && parent->ne[2] == 1 && parent->ne[3] == 1);
     GGML_ASSERT(parent->ne[0] <= conv->ne[1]);
     conv->src[GGML_TREE1SEQ_CONV_SRC] = parent;
-    conv->op_params[GGML_TREE1SEQ_CONV_OP_PARAM] = GGML_TREE1SEQ_CONV_MAGIC;
+    conv->op_params[GGML_TREE1SEQ_CONV_OP_PARAM]  = GGML_TREE1SEQ_CONV_MAGIC;
+    conv->op_params[GGML_TREE1SEQ_CONV_DIL_PARAM] = 1;
 }
 
 static inline struct ggml_tensor * ggml_ssm_conv_get_tree_parent(
@@ -99,6 +103,56 @@ static inline struct ggml_tensor * ggml_ssm_conv_get_tree_parent(
     return conv->src[GGML_TREE1SEQ_CONV_SRC];
 }
 
+static inline int32_t ggml_ssm_conv_get_tree_dilation(
+        const struct ggml_tensor * conv) {
+    if (ggml_ssm_conv_get_tree_parent(conv) == NULL) {
+        return 1;
+    }
+    const int32_t d = conv->op_params[GGML_TREE1SEQ_CONV_DIL_PARAM];
+    return d > 1 ? d : 1;
+}
+
+// Parent-indexed dilated causal depthwise 1D conv on GGML_OP_SSM_CONV (used by qwen4exp PLE):
+//   sx     [hist + n_t, d_inner, n_s] F32, where hist = (d_conv - 1) * dilation
+//   c      [d_conv, d_inner]          F32
+//   parent [n_cols]                   I32, parent[0] == -1, 0 <= parent[col] < col
+//   result [d_inner, n_t, n_s]        F32
+static inline struct ggml_tensor * ggml_ssm_conv_tree_dilated(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * sx,
+        struct ggml_tensor  * c,
+        struct ggml_tensor  * parent,
+        int32_t               dilation) {
+    GGML_ASSERT(ctx != NULL && sx != NULL && c != NULL && parent != NULL);
+    GGML_ASSERT(ggml_is_3d(sx));
+    GGML_ASSERT(ggml_is_matrix(c));
+    GGML_ASSERT(dilation >= 1 && dilation <= GGML_TREE1SEQ_MAX_DIL);
+    GGML_ASSERT(parent->type == GGML_TYPE_I32 && ggml_is_contiguous(parent));
+    GGML_ASSERT(parent->ne[0] >= 1 && parent->ne[0] <= GGML_TREE1SEQ_MAX_COLS);
+    GGML_ASSERT(parent->ne[1] == 1 && parent->ne[2] == 1 && parent->ne[3] == 1);
+
+    const int64_t d_conv  = c->ne[0];
+    const int64_t d_inner = c->ne[1];
+    const int64_t hist    = (d_conv - 1) * (int64_t) dilation;
+    const int64_t n_t     = sx->ne[0] - hist;
+    const int64_t n_s     = sx->ne[2];
+
+    GGML_ASSERT(d_conv >= 1);
+    GGML_ASSERT(sx->ne[1] == d_inner);
+    GGML_ASSERT(n_t >= parent->ne[0]);
+
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d_inner, n_t, n_s);
+
+    result->op     = GGML_OP_SSM_CONV;
+    result->src[0] = sx;
+    result->src[1] = c;
+    result->src[GGML_TREE1SEQ_CONV_SRC]             = parent;
+    result->op_params[GGML_TREE1SEQ_CONV_OP_PARAM]  = GGML_TREE1SEQ_CONV_MAGIC;
+    result->op_params[GGML_TREE1SEQ_CONV_DIL_PARAM] = dilation;
+
+    return result;
+}
+
 static inline bool ggml_ssm_conv_tree_parent_valid(
         const struct ggml_tensor * conv) {
     const struct ggml_tensor * p = ggml_ssm_conv_get_tree_parent(conv);
@@ -110,6 +164,18 @@ static inline bool ggml_ssm_conv_tree_parent_valid(
     }
     if (p->ne[0] < 1 || p->ne[0] > GGML_TREE1SEQ_MAX_COLS ||
         p->ne[1] != 1 || p->ne[2] != 1 || p->ne[3] != 1) {
+        return false;
+    }
+    const int32_t dil_raw = conv->op_params[GGML_TREE1SEQ_CONV_DIL_PARAM];
+    if (dil_raw < 0 || dil_raw > GGML_TREE1SEQ_MAX_DIL) {
+        return false;
+    }
+    const int64_t dil = dil_raw > 1 ? (int64_t) dil_raw : 1;
+    if (conv->src[0] == NULL || conv->src[1] == NULL || conv->src[1]->ne[0] < 1) {
+        return false;
+    }
+    const int64_t hist = (conv->src[1]->ne[0] - 1) * dil;
+    if (conv->src[0]->ne[0] != hist + conv->ne[1]) {
         return false;
     }
     return p->ne[0] <= conv->ne[1];

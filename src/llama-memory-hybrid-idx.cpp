@@ -168,9 +168,10 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr 
                 // [TAG_RECURRENT_ROLLBACK_SPLITS]
                 // the trailing (1 + n_rs_seq) tokens of each seq must stay in the same ubatch
                 //   so that the rollback snapshots remain valid
-                const uint32_t n_rs_seq = get_mem_recr()->n_rs_seq;
+                const uint32_t n_rs_seq    = get_mem_recr()->n_rs_seq;
+                const uint32_t n_keep_tail = std::max<uint32_t>(n_rs_seq > 0 ? n_rs_seq + 1 : 0, get_mem_recr()->tree1seq_armed_cols());
 
-                ubatch = balloc.split_equal(n_ubatch, !unified, n_rs_seq > 0 ? n_rs_seq + 1 : 0, rsplit.fn(),
+                ubatch = balloc.split_equal(n_ubatch, !unified, n_keep_tail, rsplit.fn(),
                         rsplit.strict_fn(), rsplit.n_mixed_min(), rsplit.set_fn());
             }
 
@@ -430,6 +431,16 @@ void llama_memory_hybrid_idx::state_drop(llama_seq_id seq_id) {
         mem_idx->state_clear(seq_id);
         mem_idx_stale_set(seq_id, 0);
     }
+}
+
+const char * llama_memory_hybrid_idx::tree1seq_unsupported() const {
+    if (const char * why = llama_memory_hybrid::tree1seq_unsupported()) {
+        return why;
+    }
+    if (mem_idx != nullptr) {
+        return "qwen4exp QSA indexer tree verify pending (LLAMA_Q4S_TREE stage 2)";
+    }
+    return nullptr;
 }
 
 llama_kv_cache * llama_memory_hybrid_idx::get_mem_idx() const {

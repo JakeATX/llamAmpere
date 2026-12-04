@@ -93,7 +93,7 @@ public:
     llama_memory_recurrent * get_mem_recr() const;
 
     // TREE1SEQ: hybrid GDN + plain full-attention tree verify and commit (N1/N2)
-    const char * tree1seq_unsupported() const;
+    virtual const char * tree1seq_unsupported() const;
     bool         tree1seq_arm(llama_seq_id seq, const int32_t * parent, int32_t n_cols);
     bool         tree1seq_armed(llama_seq_id seq) const;
     bool         tree1seq_commit(llama_context * lctx, llama_seq_id seq, const int32_t * path_cols, int32_t n);

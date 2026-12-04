@@ -79,6 +79,8 @@ public:
     // llama_memory_hybrid_idx specific API
     //
 
+    const char * tree1seq_unsupported() const override;
+
     llama_kv_cache * get_mem_idx() const;   // nullptr when the model carries no indexer
 
     bool has_compact_pool() const { return compact_pool; }

@@ -1,4 +1,5 @@
 #include "models.h"
+#include "ggml-tree1seq.h"
 #include "llama-impl.h"
 #include "llama-lsa.h"
 #include "llama-memory-hybrid-idx.h"
@@ -3101,6 +3102,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     cb(state, "state_predelta", il);
 
     ggml_tensor * conv_output_proper = ggml_ssm_conv(ctx0, conv_input, conv_kernel);
+    if (inp->tree_parent != nullptr) {
+        ggml_ssm_conv_set_tree_parent(conv_output_proper, inp->tree_parent);
+    }
     cb(conv_output_proper, "conv_output_raw", il);
 
     ggml_tensor * conv_output_silu = ggml_silu(ctx0, conv_output_proper);
@@ -3545,6 +3549,21 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
         ? ggml_concat(ctx0, ggml_cont(ctx0, ggml_permute(ctx0, state, 1, 0, 2, 3)), x, 1)
         : ggml_concat(ctx0, state, ggml_transpose(ctx0, x), 0);
 
+    // LLAMA_Q4S_TREE stage 1: stage [state_cols + n_seq_tokens, channels] for llama_tree1seq_commit()
+    // without touching committed r_l[il] or p_l[il].
+    if (inp->tree_parent != nullptr) {
+        GGML_ASSERT(n_seqs == 1 && !chan_major);
+        ggml_tensor * stage_dst = (conv_states_all == mctx_cur->get_p_l(il))
+            ? mctx_cur->get_p_tree_l(il)
+            : mctx_cur->get_r_tree_l(il);
+        GGML_ASSERT(stage_dst != nullptr);
+        GGML_ASSERT(stage_dst->ne[0] >= conv_input->ne[0] && stage_dst->ne[1] == channels);
+        ggml_tensor * r_src = ggml_reshape_2d(ctx0, conv_input, conv_input->ne[0], channels);
+        ggml_tensor * r_dst = ggml_view_2d(ctx0, stage_dst, conv_input->ne[0], channels, stage_dst->nb[1], 0);
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, r_src, r_dst));
+        return conv_input;
+    }
+
     // [TAG_RECURRENT_ROLLBACK_SPLITS] keep the last state_cols columns once per rollback slot,
     // slot s ending s tokens earlier so a rollback of s tokens reads a history that never saw them
     const size_t row_size = ggml_row_size(conv_states_all->type, row_total);
@@ -3738,6 +3757,21 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
         const char * e = getenv("LLAMA_PLE_CONV_SSM");
         return e != nullptr && atoi(e) != 0;
     }();
+
+    // LLAMA_Q4S_TREE stage 1: parent-indexed dilated PLE conv on 1-sequence tree verify ubatches
+    if (inp->tree_parent != nullptr) {
+        ggml_tensor * padded = build_conv_state_at(inp, inp->mctx->get_p_l(il),
+                ggml_reshape_3d(ctx0, normalized, hc_dim, n_seq_tokens, n_seqs),
+                hist, hc_dim, il, /*chan_major=*/ false);
+        ggml_tensor * w = model.layers[il].ple_conv1d; // [kern, hc_dim]
+        w = w->type == GGML_TYPE_F32 ? w : ggml_cast(ctx0, w, GGML_TYPE_F32);
+        ggml_tensor * conv_raw = ggml_ssm_conv_tree_dilated(ctx0, padded, w, inp->tree_parent, (int32_t) dil);
+        ggml_tensor * conv_out = ggml_silu(ctx0, conv_raw); // [hc_dim, n_seq_tokens, n_seqs]
+        conv_out = ggml_reshape_3d(ctx0, conv_out, n_embd, hc, n_tokens);
+        cb(conv_out, "ple_conv_out", il);
+
+        return ggml_add(ctx0, hidden, ggml_add(ctx0, gated, conv_out));
+    }
 
     // default: [hist + n_seq_tokens, hc_dim, n_seqs], tokens on ne[0]
     ggml_tensor * padded = build_conv_state_at(inp, inp->mctx->get_p_l(il),

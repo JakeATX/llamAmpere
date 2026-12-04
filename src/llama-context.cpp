@@ -16212,8 +16212,14 @@ bool llama_tree1seq_set(llama_context * ctx, llama_seq_id seq, const int32_t * p
 }
 
 const char * llama_tree1seq_declined(llama_context * ctx, llama_seq_id seq) {
-    auto * kv = ctx ? dynamic_cast<llama_kv_cache *>(ctx->get_memory()) : nullptr;
-    return kv != nullptr ? kv->tree1seq_declined(seq) : nullptr;
+    llama_memory_t mem = ctx ? ctx->get_memory() : nullptr;
+    if (auto * kv = dynamic_cast<llama_kv_cache *>(mem)) {
+        return kv->tree1seq_declined(seq);
+    }
+    if (auto * hyb = dynamic_cast<llama_memory_hybrid *>(mem)) {
+        return hyb->get_mem_attn()->tree1seq_declined(seq);
+    }
+    return nullptr;
 }
 
 bool llama_tree1seq_commit(llama_context * ctx, llama_seq_id seq, const int32_t * path_cols, int32_t n) {

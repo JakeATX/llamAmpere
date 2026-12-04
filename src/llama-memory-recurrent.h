@@ -77,6 +77,7 @@ public:
     ggml_tensor * get_ingr_tree_l(int32_t il) const;
     ggml_tensor * get_s_tree_base_l(int32_t il) const;
     ggml_tensor * get_r_tree_l(int32_t il) const;
+    ggml_tensor * get_p_tree_l(int32_t il) const;
 
     bool get_can_shift() const override;
 
@@ -363,6 +364,7 @@ private:
     // ggml contexts for the RS cache along with the allocated backend buffers:
     llama_memory_bufs ctxs_bufs;
 
+    bool q4s_tree_on      = false;
     bool tree1seq_arch_ok = false;
 
     struct tree1seq_state {
@@ -394,9 +396,11 @@ private:
     tree_staging_bufs          tree_ingr_bufs;
     tree_staging_bufs          tree_s_base_bufs;
     tree_staging_bufs          tree_r_bufs;
+    tree_staging_bufs          tree_p_bufs;
     std::vector<ggml_tensor *> ingr_tree_l;
     std::vector<ggml_tensor *> s_tree_base_l;
     std::vector<ggml_tensor *> r_tree_l;
+    std::vector<ggml_tensor *> p_tree_l;
     uint32_t                   tree_cap_cols = 0;
     uint32_t                   tree_cap_nt   = 0;
 
@@ -566,6 +570,7 @@ public:
     ggml_tensor *   get_ingr_tree_l(int32_t il) const;
     ggml_tensor *   get_s_tree_base_l(int32_t il) const;
     ggml_tensor *   get_r_tree_l(int32_t il) const;
+    ggml_tensor *   get_p_tree_l(int32_t il) const;
 
 private:
     const llama_memory_status status;

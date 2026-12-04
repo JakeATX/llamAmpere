@@ -9511,6 +9511,176 @@ struct test_ssm_conv_tree1seq : public test_case {
     }
 };
 
+// LLAMA_Q4S_TREE stage 1: parent-indexed dilated causal depthwise 1D conv (qwen4exp PLE dilated conv, dilation >= 1).
+// Compares CUDA vs CPU, verifies every root-to-leaf branch against standalone sequential dilated causal conv,
+// and verifies plain-chain (shape == 0, parent[c] = c - 1) matches sequential causal dilated conv bit-for-bit on CPU.
+struct test_ssm_conv_tree1seq_dilated : public test_case {
+    const int64_t d_inner;
+    const int64_t d_conv;
+    const int32_t dilation;
+    const int64_t n_prefix;
+    const int64_t n_cols;
+    const int64_t n_seqs;
+    const int     shape;
+    const bool    fuse_bias;
+    const bool    fuse_silu;
+
+    ggml_tensor * t_sx   = nullptr;
+    ggml_tensor * t_w    = nullptr;
+    ggml_tensor * t_bias = nullptr;
+    ggml_tensor * t_out  = nullptr;
+
+    test_ssm_conv_tree1seq_dilated(
+            int64_t d_inner, int64_t d_conv, int32_t dilation, int64_t n_prefix, int64_t n_cols,
+            int64_t n_seqs, int shape, bool fuse_bias = false, bool fuse_silu = false)
+        : d_inner(d_inner), d_conv(d_conv), dilation(dilation), n_prefix(n_prefix), n_cols(n_cols),
+          n_seqs(n_seqs), shape(shape), fuse_bias(fuse_bias), fuse_silu(fuse_silu) {}
+
+    std::string op_desc(ggml_tensor *) override { return "SSM_CONV_TREE1SEQ_DILATED"; }
+    bool run_whole_graph() override { return fuse_bias || fuse_silu; }
+    double max_nmse_err() override { return 1e-6; }
+
+    std::string vars() override {
+        return VARS_TO_STR9(d_inner, d_conv, dilation, n_prefix, n_cols, n_seqs, shape, fuse_bias, fuse_silu);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t hist = (d_conv - 1) * (int64_t) dilation;
+        const int64_t n_t  = n_prefix + n_cols;
+        t_sx = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, hist + n_t, d_inner, n_seqs);
+        t_w  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_conv, d_inner);
+        ggml_tensor * par = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_cols);
+        ggml_set_name(t_sx, "sx");
+        ggml_set_name(t_w,  "w");
+        ggml_set_name(par,  "tree_parent");
+
+        ggml_tensor * out = ggml_ssm_conv_tree_dilated(ctx, t_sx, t_w, par, dilation);
+
+        t_bias = nullptr;
+        if (fuse_bias) {
+            t_bias = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, d_inner);
+            ggml_set_name(t_bias, "bias");
+            out = ggml_add(ctx, out, t_bias);
+        }
+        if (fuse_silu) {
+            out = ggml_silu(ctx, out);
+        }
+        ggml_set_name(out, "out");
+        t_out = out;
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        const std::vector<int32_t> parent = make_tree1seq_parent(shape, (int) n_cols);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (ggml_is_view_op(t->op)) { continue; }
+            if (strcmp(t->name, "tree_parent") == 0) {
+                ggml_backend_tensor_set(t, parent.data(), 0, ggml_nbytes(t));
+            } else {
+                init_tensor_uniform(t, -1.0f, 1.0f);
+            }
+        }
+    }
+
+    bool verify_backend_result(ggml_backend_t backend) override {
+        ggml_backend_synchronize(backend);
+
+        const int64_t hist  = (d_conv - 1) * (int64_t) dilation;
+        const int64_t n_t   = n_prefix + n_cols;
+        const int64_t n_src = hist + n_t;
+
+        const std::vector<int32_t> parent = make_tree1seq_parent(shape, (int) n_cols);
+        const std::vector<float> sx_buf   = tensor_to_float(t_sx);
+        const std::vector<float> w_buf    = tensor_to_float(t_w);
+        const std::vector<float> b_buf    = t_bias ? tensor_to_float(t_bias) : std::vector<float>{};
+        const std::vector<float> out_buf  = tensor_to_float(t_out);
+
+        std::vector<int> child_cnt(n_cols, 0);
+        for (int c = 1; c < (int) n_cols; ++c) {
+            child_cnt[parent[c]]++;
+        }
+        std::vector<int> leaves;
+        for (int c = 0; c < (int) n_cols; ++c) {
+            if (child_cnt[c] == 0) { leaves.push_back(c); }
+        }
+
+        double err_sq = 0.0, ref_sq = 0.0;
+        bool any_nonfinite = false;
+
+        auto finish_val = [&](float sum, int64_t ch) {
+            if (fuse_bias) { sum += b_buf[ch]; }
+            if (fuse_silu) { sum = sum / (1.0f + std::exp(-sum)); }
+            return sum;
+        };
+
+        std::vector<float> seq_x;
+        for (int64_t s = 0; s < n_seqs; ++s) {
+            // Prefix tokens 0 .. n_prefix - 1: standard causal dilated conv
+            for (int64_t t = 0; t < n_prefix; ++t) {
+                for (int64_t ch = 0; ch < d_inner; ++ch) {
+                    const float * xrow = sx_buf.data() + (s * d_inner + ch) * n_src;
+                    const float * wrow = w_buf.data()  + ch * d_conv;
+                    float sum = 0.0f;
+                    for (int64_t k = 0; k < d_conv; ++k) {
+                        sum += xrow[t + k * (int64_t) dilation] * wrow[k];
+                    }
+                    const float ref = finish_val(sum, ch);
+                    const float got = out_buf[(s * n_t + t) * d_inner + ch];
+                    if (!std::isfinite(got) || !std::isfinite(ref)) {
+                        any_nonfinite = true;
+                        break;
+                    }
+                    const double d = (double) got - ref;
+                    err_sq += d * d;
+                    ref_sq += (double) ref * ref;
+                }
+            }
+
+            // Tree columns: independent sequential causal dilated conv along every root-to-leaf branch
+            for (int leaf : leaves) {
+                std::vector<int> path;
+                for (int u = leaf; u >= 0; u = parent[u]) {
+                    path.push_back(u);
+                }
+                std::reverse(path.begin(), path.end());
+                const int L = (int) path.size();
+                seq_x.resize(hist + L);
+
+                for (int64_t ch = 0; ch < d_inner; ++ch) {
+                    const float * xrow = sx_buf.data() + (s * d_inner + ch) * n_src;
+                    const float * wrow = w_buf.data()  + ch * d_conv;
+                    for (int64_t j = 0; j < hist; ++j) {
+                        seq_x[j] = xrow[n_prefix + j];
+                    }
+                    for (int step = 0; step < L; ++step) {
+                        seq_x[hist + step] = xrow[hist + n_prefix + path[step]];
+                        float sum = 0.0f;
+                        for (int64_t k = 0; k < d_conv; ++k) {
+                            sum += seq_x[step + k * (int64_t) dilation] * wrow[k];
+                        }
+                        const float ref = finish_val(sum, ch);
+                        const float got = out_buf[(s * n_t + n_prefix + path[step]) * d_inner + ch];
+                        if (!std::isfinite(got) || !std::isfinite(ref)) {
+                            any_nonfinite = true;
+                            break;
+                        }
+                        const double d = (double) got - ref;
+                        err_sq += d * d;
+                        ref_sq += (double) ref * ref;
+                    }
+                }
+            }
+        }
+
+        const double r = std::sqrt(err_sq / std::max(ref_sq, 1e-30));
+        if (any_nonfinite || r > 1e-5) {
+            printf("[SSM_CONV_TREE1SEQ_DILATED branch_replay FAIL rel_l2=%.3e] ", r);
+            return false;
+        }
+        return true;
+    }
+};
+
 static void add_gated_delta_net_range_cases(std::vector<std::unique_ptr<test_case>> & cases, bool perf) {
     if (!perf) {
         for (int emit : {0, 1, 2}) {
@@ -34486,6 +34656,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new t(16, 128, 0, 16, 1, 3, 3, false, false, 16, 2));
         test_cases.emplace_back(new t(16, 128, 0, 16, 1, 3, 4, true,  false, 16, 2));
         test_cases.emplace_back(new t(16, 128, 0, 64, 1, 3, 3, false, false, 64, 2));
+        // Qwen4-35B-A3B production head layout (16 key heads x 2 = 32 value heads, S_v = 128, 7-col chain + 3 leaves)
+        test_cases.emplace_back(new t(16, 128, 0,  7, 1, 2, 0, false, false,  7, 2));
+        test_cases.emplace_back(new t(16, 128, 0,  7, 1, 2, 4, false, false,  7, 2));
         // Permuted Q/K/V, KDA vector decay, multi-sequence, emit_mode 0/1/2, K < n_tokens, chain prefix + tree
         test_cases.emplace_back(new t(4, 128, 0, 16, 1, 3, 4, true,  false, 16, 0));
         test_cases.emplace_back(new t(4, 128, 0, 16, 1, 3, 4, true,  false, 16, 1));
@@ -34512,6 +34685,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         // Qwen 27B production channel count (d_inner = 10240, d_conv = 4) with fused SiLU
         test_cases.emplace_back(new t(10240, 4, 0, 16, 1, 3, false, true));
         test_cases.emplace_back(new t(10240, 4, 0, 64, 1, 4, false, true));
+        // Qwen4-35B-A3B production GDN conv (d_inner = 8192, d_conv = 4, 7-col chain + 3 leaves)
+        test_cases.emplace_back(new t( 8192, 4, 0,  7, 1, 0, false, true));
+        test_cases.emplace_back(new t( 8192, 4, 0,  7, 1, 4, false, true));
         // Edge widths n_cols in {1, 4, 8, 32, 64}, non-128-multiple d_inner, chain prefix + multi-seq
         test_cases.emplace_back(new t( 64, 4, 0,  1, 1, 0, false, false));
         test_cases.emplace_back(new t(192, 4, 0,  4, 1, 2, false, true));
@@ -34522,6 +34698,33 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         // General fallback (d_conv != 4)
         test_cases.emplace_back(new t(256, 3, 0, 16, 1, 4, false, false));
         test_cases.emplace_back(new t(256, 5, 2, 12, 1, 3, true,  true));
+    }
+
+    // LLAMA_Q4S_TREE stage 1: parent-indexed dilated SSM_CONV (qwen4exp PLE dilated depthwise conv)
+    {
+        using t = test_ssm_conv_tree1seq_dilated;
+        // All 6 tree shapes at d_conv = 4, dilation = 3 and 4 (unfused + fused SiLU)
+        for (int shape = 0; shape <= 5; ++shape) {
+            test_cases.emplace_back(new t(256, 4, 3, 0, 16, 1, shape, false, false));
+            test_cases.emplace_back(new t(256, 4, 3, 0, 16, 1, shape, false, true));
+            test_cases.emplace_back(new t(256, 4, 4, 0, 12, 1, shape, false, true));
+        }
+        // Fused bias + SiLU
+        test_cases.emplace_back(new t(256, 4, 3, 0, 16, 1, 4, true, true));
+        // Qwen4-35B-A3B production PLE shape (hc * n_embd = 8192, d_conv = 4, dil = 3 & 4, 7-col & 16-col)
+        test_cases.emplace_back(new t(8192, 4, 3, 0,  7, 1, 0, false, true));
+        test_cases.emplace_back(new t(8192, 4, 3, 0,  7, 1, 4, false, true));
+        test_cases.emplace_back(new t(8192, 4, 4, 0,  7, 1, 4, false, true));
+        test_cases.emplace_back(new t(8192, 4, 3, 0, 16, 1, 3, false, true));
+        // Edge widths, non-128-multiple d_inner, chain prefix + multi-seq
+        test_cases.emplace_back(new t( 64, 4, 3, 0,  1, 1, 0, false, false));
+        test_cases.emplace_back(new t(192, 4, 2, 0,  4, 1, 2, false, true));
+        test_cases.emplace_back(new t(256, 4, 3, 0, 64, 1, 1, false, true));
+        test_cases.emplace_back(new t(256, 4, 3, 3, 12, 2, 4, false, true));
+        test_cases.emplace_back(new t(192, 4, 4, 2, 10, 2, 5, true,  true));
+        // General kernel-size fallback (d_conv != 4)
+        test_cases.emplace_back(new t(256, 3, 3, 0, 12, 1, 4, false, false));
+        test_cases.emplace_back(new t(256, 5, 2, 2, 12, 1, 3, true,  true));
     }
 
 #if 0

@@ -317,7 +317,7 @@ bool llama_memory_hybrid::tree1seq_commit(llama_context * lctx, llama_seq_id seq
     if (!mem_recr->tree1seq_commit(lctx, seq, path_cols, n)) {
         return false;
     }
-    return mem_attn->tree1seq_commit(seq, path_cols, n);
+    return mem_attn->tree1seq_commit(seq, path_cols, n, lctx);
 }
 
 llama_memory_hybrid_context::llama_memory_hybrid_context(llama_memory_status status) : status(status) {}
