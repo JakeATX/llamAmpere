@@ -24295,6 +24295,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_cuda_set_mmq_id_tiled") == 0) {
         return (void *) ggml_backend_cuda_set_mmq_id_tiled;
     }
+    if (strcmp(name, "ggml_backend_cuda_set_sj_wavefill") == 0) {
+        return (void *) ggml_backend_cuda_set_sj_wavefill;
+    }
     if (strcmp(name, "ggml_backend_cuda_moe_cache_fill_epoch") == 0) {
         return (void *) ggml_cuda_moe_cache_fill_epoch;
     }

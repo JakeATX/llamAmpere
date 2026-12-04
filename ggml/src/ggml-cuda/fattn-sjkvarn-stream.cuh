@@ -1769,6 +1769,9 @@ static void ggml_cuda_flash_attn_ext_sj_kvarn_stream_launch(ggml_backend_cuda_co
                 ctas, attr.numRegs, attr.localSizeBytes, NSTAGE);
         }
     }
+    char kname[64];
+    snprintf(kname, sizeof(kname), "sj_kvarn_stream_%s_w%d_n%d_r%d",
+             tile == sj_kvarn_tile::rows ? "rows" : "c", max_warps, NSTAGE, (int) rot);
     if constexpr (tile != sj_kvarn_tile::rows && max_warps > 6) {
         // [DSPINE4 VERIFY16] widths 9..16 (and 7/8, COMPACT8W): one query tile of 16 rows (ntiles_x 1); the kernel never reads blockIdx.x, so an
         // 8-row tile would launch the whole node twice
@@ -1777,7 +1780,8 @@ static void ggml_cuda_flash_attn_ext_sj_kvarn_stream_launch(ggml_backend_cuda_co
             (ctx, dst, kernel, NT*KW,
              ggml_cuda_fattn_sj_kvarn_stream_shared(NT, KW, NSTAGE, turbo4_body), UNIT,
              /*need_f16_K=*/false, /*need_f16_V=*/false, /*stream_k=*/false, /*use_sparse=*/false, WARP_SIZE, nullptr, nullptr, parallel_blocks,
-             /*async_kv_preload=*/false, /*sj_fill_kv_splits=*/turbo4_body ? 0 : KW);
+             /*async_kv_preload=*/false, /*sj_fill_kv_splits=*/turbo4_body ? 0 : KW,
+             /*skip_dead_tiles=*/false, /*sj_fill_route=*/SJ_FILL_ROUTE_STREAM, /*sj_kernel_name=*/kname);
     } else {
         if (splitkv_ok) {
             parallel_blocks = ggml_cuda_fattn_sj_splitkv_pb(reinterpret_cast<const void *>(kernel), dst, WARP_SIZE*NT*KW,
@@ -1787,7 +1791,8 @@ static void ggml_cuda_flash_attn_ext_sj_kvarn_stream_launch(ggml_backend_cuda_co
         (ctx, dst, kernel, NT*KW,
          ggml_cuda_fattn_sj_kvarn_stream_shared(NT, KW, NSTAGE, turbo4_body), UNIT,
          /*need_f16_K=*/false, /*need_f16_V=*/false, /*stream_k=*/false, /*use_sparse=*/false, WARP_SIZE, nullptr, nullptr, parallel_blocks,
-         /*async_kv_preload=*/false, /*sj_fill_kv_splits=*/turbo4_body ? 0 : KW);
+         /*async_kv_preload=*/false, /*sj_fill_kv_splits=*/turbo4_body ? 0 : KW,
+         /*skip_dead_tiles=*/false, /*sj_fill_route=*/SJ_FILL_ROUTE_STREAM, /*sj_kernel_name=*/kname);
     }
 }
 

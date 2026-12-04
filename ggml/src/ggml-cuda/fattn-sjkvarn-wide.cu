@@ -1008,9 +1008,32 @@ static void wide_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     GGML_ASSERT(ctas > 0);
     // Use plain build's occupancy for KV split sizing so fused rot and unfused rot walk identical splits (rot=2 bit-exact).
     const int ctas_pb     = rot ? wide_ctas_per_sm<M_TILES, NSTAGE, LEAD, MIN_CTAS, false, pv16>() : ctas;
-    const int pb          = wide_choose_parallel_blocks(dst, ctas_pb > 0 ? ctas_pb : ctas);
+    const int occ_pb      = std::max(1, ctas_pb > 0 ? ctas_pb : ctas);
+    int pb                = wide_choose_parallel_blocks(dst, occ_pb);
     const int n_q         = (int) dst->src[0]->ne[1];
     const int n_kv        = ggml_get_op_params_i32(dst, 6);
+    if (ggml_cuda_sj_wavefill_enabled()) {
+        const int id         = ctx.device;
+        const int nsm        = ggml_cuda_info().devices[id].nsm;
+        const int ntiles_dst = std::max(1, (int) (dst->src[1]->ne[2] * dst->src[0]->ne[3]));
+        const bool has_lse   = ggml_flash_attn_ext_get_lse(dst) != nullptr;
+        const int pb_before  = has_lse ? std::max(pb, 2) : pb;
+        const int pb_wf      = ggml_cuda_sj_wavefill_split(
+            nsm, occ_pb, ntiles_dst, n_kv, UNIT,
+            (int) dst->src[1]->ne[2], D, ggml_nrows(dst), ggml_cuda_info().devices[id].smpb,
+            has_lse ? 2 : 1);
+        const int pb_after   = has_lse ? std::max(pb_wf, 2) : pb_wf;
+        if (pb_after != pb_before) {
+            char kname[64];
+            snprintf(kname, sizeof(kname), "sj_kvarn_wide_m%d_n%d_r%d", M_TILES, NSTAGE, (int) rot);
+            const double wave_cap = (double) (nsm * occ_pb);
+            ggml_cuda_sj_wavefill_log_once(
+                kname, ntiles_dst, pb_before, pb_after,
+                (double) (int64_t(ntiles_dst) * pb_before) / wave_cap,
+                (double) (int64_t(ntiles_dst) * pb_after) / wave_cap);
+        }
+        pb = pb_wf;
+    }
 
     static std::atomic<uint32_t> logged_w{0};
     const uint32_t bit = 1u << (n_q & 31);
