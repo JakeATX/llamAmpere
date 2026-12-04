@@ -1668,6 +1668,12 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                                  !model.has_tensor_overrides() &&
                                  cparams.moe_cache_size == 0; // not supported by the MoE cache
 
+        // A draft (MTP) context decodes a few rows at a time and gains nothing from pipeline parallelism,
+        // and its plan slots (graph reuse per draft step) only run without it.
+        if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+            pipeline_parallel = false;
+        }
+
         // pipeline parallelism requires support for async compute and events in all devices
         if (pipeline_parallel) {
             for (auto & backend : backends) {
@@ -2808,6 +2814,24 @@ void llama_context::sched_new(const sched_params & params) {
     sched_params_cur = params;
 }
 
+// Layer split over several devices: tell the expert cache which backend runs each layer.
+static void llama_sched_set_moe_layer_backends(ggml_backend_sched_t sched, const llama_model & model,
+        const std::vector<ggml_backend_ptr> & backends) {
+    if (model.n_devices() <= 1 || model.split_mode() != LLAMA_SPLIT_MODE_LAYER) {
+        return;
+    }
+    std::vector<ggml_backend_t> layer_backends(model.hparams.n_layer(), nullptr);
+    for (size_t il = 0; il < layer_backends.size(); il++) {
+        for (const auto & backend : backends) {
+            if (ggml_backend_get_device(backend.get()) == model.dev_layer((int) il)) {
+                layer_backends[il] = backend.get();
+                break;
+            }
+        }
+    }
+    ggml_backend_sched_set_moe_cache_layer_backends(sched, layer_backends.data(), (int) layer_backends.size());
+}
+
 void llama_context::sched_reserve(bool suspend_prompt_cache) {
     sampler_reserve_check();
     if (!sched_need_reserve) {
@@ -2999,6 +3023,7 @@ void llama_context::sched_reserve(bool suspend_prompt_cache) {
         }
     }
     if (!preserve_cache) {
+        llama_sched_set_moe_layer_backends(sched.get(), model, backends);
         ggml_backend_sched_set_moe_cache(sched.get(), moe_cache_mode, cparams.moe_cache_budget_mib);
         ggml_backend_sched_moe_cache_prefetch_configure(sched.get(), cparams.moe_prefetch);
     }
@@ -3256,6 +3281,12 @@ void llama_context::sched_reserve(bool suspend_prompt_cache) {
             trim = trim > kept ? trim - kept : 0;
         }
         if (trim > 0) {
+            // Several devices: a loan from the expert cache retires the device tables, and the prompt then
+            // reads every expert from host memory. Smaller prompt chunks that fit without a loan are faster;
+            // prompt_buffers_resize retries with half the rows.
+            if (sched_reserve_retry && model.n_devices() > 1 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && n_tokens > 1024) {
+                throw std::runtime_error("turn scratch does not fit beside the expert cache");
+            }
             b1_cache_needs_refresh = true;
             const size_t released = ggml_backend_sched_moe_cache_trim(sched.get(), trim);
             LLAMA_LOG_INFO("%s: turn scratch borrowed %.2f MiB (requested %.2f MiB)\n", __func__, released / 1048576.0, trim / 1048576.0);
@@ -3281,6 +3312,7 @@ void llama_context::sched_reserve(bool suspend_prompt_cache) {
                 if (mtp_prefill_async || mtp_scratch_enabled || llama_kq_mask_device_enabled()) {
                     ggml_backend_sched_set_input_copy_callback(sched.get(), sched_copy_mtp_inputs, this);
                 }
+                llama_sched_set_moe_layer_backends(sched.get(), model, backends);
                 ggml_backend_sched_set_moe_cache(sched.get(), moe_cache_mode, cparams.moe_cache_budget_mib);
                 ggml_backend_sched_moe_cache_prefetch_configure(sched.get(), cparams.moe_prefetch);
                 sync_moe_keep();
@@ -7045,7 +7077,9 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
     }
     // fork: packed prefill grows single-layer graphs, not a full-model MoE graph.
     const char * packed = getenv("LLAMA_B1_FFN");
-    if (alone && n_tokens >= 16384 && packed && packed[0] == '1' &&
+    // the single-layer graphs below need B1, which needs one GPU
+    const bool one_gpu = model.n_devices() <= 1;
+    if (one_gpu && alone && n_tokens >= 16384 && packed && packed[0] == '1' &&
             cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && model.arch == LLM_ARCH_QWEN4EXP &&
             loras->empty() && model.exl3_sides.empty() && model.hadamard_inverses.empty()) {
         rows = std::min(512u, cparams.n_ubatch);
@@ -7053,7 +7087,7 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
     }
     const char * layer_reserve = getenv("LLAMA_B1_LAYER_RESERVE");
     const char * layer_major = getenv("LLAMA_B1");
-    if (!b1_ffn_scratch_active && alone && n_tokens >= 16384 && layer_reserve && layer_reserve[0] == '1' &&
+    if (one_gpu && !b1_ffn_scratch_active && alone && n_tokens >= 16384 && layer_reserve && layer_reserve[0] == '1' &&
             layer_major && layer_major[0] == '1' && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
             model.arch == LLM_ARCH_QWEN4EXP && loras->empty() && model.exl3_sides.empty() &&
             model.hadamard_inverses.empty()) {
@@ -7373,6 +7407,11 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
         ub_bound_next = ub_bound_cells;
         return true;
     }
+    struct reserve_retry_guard {
+        bool & active;
+        ~reserve_retry_guard() { active = false; }
+    } reserve_retry_guard_ { sched_reserve_retry };
+    sched_reserve_retry = true;
     for (;;) {
         sched_reserve_tokens = rows;
         sched_need_reserve = true;
@@ -7388,7 +7427,11 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
             }
             if (!dynamic_ubatch || cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT) {
                 if (ub_loan_active) { ub_loan_end(); }
-                throw;
+                // several devices: a card with little free memory gets smaller prompt chunks, not a failed request
+                if (model.n_devices() <= 1 || rows <= 512) { throw; }
+                rows = std::max(512u, rows / 2);
+                LLAMA_LOG_WARN("%s: prompt scratch does not fit, trying %u rows\n", __func__, rows);
+                continue;
             }
             const uint32_t floor = std::min(cparams.n_ubatch, std::max(256u, cparams.n_seq_max));
             LLAMA_LOG_WARN("%s: dynamic scratch %u rows failed%s: %s\n", __func__, rows,
@@ -11634,6 +11677,36 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     // fork (INKSTREAM): the visit maps of the prompt expert streamer
     if (lctx->ink_stream && lctx->ink_stream->copy(backend, src, dst)) {
         return true;
+    }
+
+    // Layer split: experts that are resident on this card are copied on the card, not uploaded again.
+    if (lctx->b1_cache_device_active && lctx->model.n_devices() > 1 && src->ne[3] == 1 && src->data &&
+            strstr(src->name, "_exps.weight") && ggml_graph_n_nodes(graph) > 0) {
+        const auto * node = ggml_graph_node(graph, 0);
+        if (node->op == GGML_OP_MUL_MAT_ID && node->src[0] == dst) {
+            const auto * ids = node->src[2];
+            std::vector<int32_t> data(ggml_nbytes(ids) / sizeof(int32_t));
+            std::vector<uint8_t> used((size_t) src->ne[2], 0);
+            if (!data.empty()) {
+                ggml_backend_tensor_get_async(backend, ids, data.data(), 0, ggml_nbytes(ids));
+                ggml_backend_synchronize(backend);
+            }
+            bool valid = true;
+            for (int64_t token = 0; token < ids->ne[1] && valid; ++token) {
+                for (int64_t rank = 0; rank < ids->ne[0]; ++rank) {
+                    const int32_t id = data[(token * ids->nb[1] + rank * ids->nb[0]) / sizeof(int32_t)];
+                    if (id < 0 || id >= src->ne[2]) {
+                        valid = false;
+                        break;
+                    }
+                    used[id] = 1;
+                }
+            }
+            if (valid && ggml_backend_sched_moe_cache_device_copy(lctx->sched.get(), backend, dst, src->data,
+                        used.data(), src->ne[2], dst->nb[2])) {
+                return true;
+            }
+        }
     }
 
     // fork: pack arena expert planes without copying the intervening roles.
