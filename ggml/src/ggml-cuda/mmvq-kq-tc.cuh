@@ -11,3 +11,7 @@
 // Returns false (caller keeps its route) when the type, shape, layout or device rules it out.
 bool ggml_cuda_mul_mat_kq_tc_try(ggml_backend_cuda_context & ctx,
     const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
+
+// [Q8PROD] true when ggml_cuda_mul_mat_kq_tc_try will accept (src0, src1, dst) and consume plain q8_1 from q8_cache.
+bool ggml_cuda_mul_mat_kq_tc_wants_q8(const ggml_backend_cuda_context & ctx,
+    const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst);

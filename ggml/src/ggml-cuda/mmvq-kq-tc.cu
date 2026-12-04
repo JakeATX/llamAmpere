@@ -413,10 +413,9 @@ static void kqtc_launch(const int nwarps, const char * vx, const block_q8_1 * vy
     }
 }
 
-bool ggml_cuda_mul_mat_kq_tc_try(ggml_backend_cuda_context & ctx,
-        const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-    const kqtc_config & cfg = kqtc_get_config();
+static bool kqtc_matches(const ggml_backend_cuda_context & ctx, const kqtc_config & cfg,
+        const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
     if (!cfg.any || src0->type >= GGML_TYPE_COUNT || !cfg.types[src0->type] ||
             src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
         return false;
@@ -437,9 +436,29 @@ bool ggml_cuda_mul_mat_kq_tc_try(ggml_backend_cuda_context & ctx,
         return false;
     }
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
-    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_AMPERE) {
+    return GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_AMPERE;
+}
+#endif
+
+bool ggml_cuda_mul_mat_kq_tc_wants_q8(const ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    const kqtc_config & cfg = kqtc_get_config();
+    return cfg.q8_cache && kqtc_matches(ctx, cfg, src0, src1, dst);
+#else
+    GGML_UNUSED_VARS(ctx, src0, src1, dst);
+    return false;
+#endif
+}
+
+bool ggml_cuda_mul_mat_kq_tc_try(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    const kqtc_config & cfg = kqtc_get_config();
+    if (!kqtc_matches(ctx, cfg, src0, src1, dst)) {
         return false;
     }
+    const int64_t ne00 = src0->ne[0], ne01 = src0->ne[1], ne11 = src1->ne[1];
 
     cudaStream_t stream = ctx.stream();
     const int64_t ne10_padded = GGML_PAD(ne00, MATRIX_ROW_PADDING);
@@ -456,6 +475,10 @@ bool ggml_cuda_mul_mat_kq_tc_try(ggml_backend_cuda_context & ctx,
                     e.ne10_padded == ne10_padded && !e.swizzle_iq4 && e.dev == ctx.device) {
                 e.last_use = ++ctx.q8_cache.tick;
                 ctx.fusion_stats.q8_cache_hits++;
+                if (e.from_q8prod && !e.q8prod_counted) {
+                    e.q8prod_counted = true;
+                    ctx.q8_cache.q8prod_eval_hits++;
+                }
                 q8 = e.ptr;
                 break;
             }
