@@ -134,6 +134,19 @@ void llama_vram_ledger::log_summary(const char * tag) const {
     }
 }
 
+std::vector<llama_vram_ledger::reclaimable_entry> llama_vram_ledger::reclaimable_borrowers(ggml_backend_dev_t dev, int max_priority) const {
+    std::vector<reclaimable_entry> out;
+    if (const device_section * sec = find_device(dev)) {
+        for (const auto & it : sec->entries) {
+            const auto & e = it.entry;
+            if (e.kind != LLAMA_VRAM_BORROWER || e.priority > max_priority || !e.give_back) { continue; }
+            const size_t cur = e.bytes ? e.bytes() : 0, flr = e.floor_bytes ? e.floor_bytes() : 0;
+            if (cur > flr) { out.push_back({ e.name, cur - flr }); }
+        }
+    }
+    return out;
+}
+
 bool llama_vram_ledger::make_room(ggml_backend_dev_t dev, size_t bytes, const char * why, int max_priority) {
     if (bytes == 0) {
         return true;
@@ -144,8 +157,9 @@ bool llama_vram_ledger::make_room(ggml_backend_dev_t dev, size_t bytes, const ch
     }
     const int64_t t0_all    = ggml_time_us();
     const size_t  free0     = dev_free(dev);
-    const size_t  want_free = bytes > SIZE_MAX - free0 ? SIZE_MAX : free0 + bytes;
+    const char *  dev_name  = dev ? ggml_backend_dev_name(dev) : "none";
     size_t        free_cur  = free0;
+    size_t        reported  = 0, progress = 0, logged_diff = 0;
     std::string   steps_log;
     char          buf[128];
 
@@ -154,23 +168,34 @@ bool llama_vram_ledger::make_room(ggml_backend_dev_t dev, size_t bytes, const ch
         if (e.kind != LLAMA_VRAM_BORROWER || e.priority > max_priority || !e.give_back) {
             continue;
         }
-        if (free_cur >= want_free) {
+        if (progress >= bytes) {
             break;
         }
         const int64_t t_step = ggml_time_us();
-        const size_t  freed  = e.give_back(want_free - free_cur);
+        const size_t  freed  = e.give_back(bytes - progress);
+        free_cur = dev_free(dev);
         if (freed > 0) {
+            reported = freed > SIZE_MAX - reported ? SIZE_MAX : reported + freed;
             std::snprintf(buf, sizeof(buf), "%s%s:%.1fMiB/%.1fms",
                     steps_log.empty() ? "" : ", ", e.name.c_str(), freed / 1048576.0, (ggml_time_us() - t_step) / 1000.0);
             steps_log += buf;
-            free_cur = dev_free(dev);
+        }
+        const size_t dev_gain = free_cur > free0 ? free_cur - free0 : 0;
+        progress = std::max(dev_gain, reported);
+        const size_t diff = reported > dev_gain ? reported - dev_gain : dev_gain - reported;
+        if (diff > (size_t(64) << 20) && diff - (size_t(64) << 20) > logged_diff) {
+            LLAMA_LOG_WARN("%s: [VRAM] make_room dev=%s step=%s: reported %.1f MiB vs device free +%.1f MiB (an allocator holds memory)\n",
+                    __func__, dev_name, e.name.c_str(), reported / 1048576.0, dev_gain / 1048576.0);
+            logged_diff = diff;
+        } else if (diff < logged_diff) {
+            logged_diff = diff;
         }
     }
 
-    const bool ok = free_cur >= want_free;
-    LLAMA_LOG_WARN("%s: [VRAM] make_room dev=%s ask=%.1f MiB why=%s steps=[%s] free=%.1f->%.1f MiB (%.1f ms) result=%s\n",
-            __func__, dev ? ggml_backend_dev_name(dev) : "none", bytes / 1048576.0, why ? why : "-",
+    const bool ok = progress >= bytes;
+    LLAMA_LOG_WARN("%s: [VRAM] make_room dev=%s ask=%.1f MiB why=%s steps=[%s] progress=%.1f MiB free=%.1f->%.1f MiB (%.1f ms) result=%s\n",
+            __func__, dev_name, bytes / 1048576.0, why ? why : "-",
             steps_log.empty() ? "none" : steps_log.c_str(),
-            free0 / 1048576.0, free_cur / 1048576.0, (ggml_time_us() - t0_all) / 1000.0, ok ? "ok" : "short");
+            progress / 1048576.0, free0 / 1048576.0, free_cur / 1048576.0, (ggml_time_us() - t0_all) / 1000.0, ok ? "ok" : "short");
     return ok;
 }

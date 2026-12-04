@@ -850,12 +850,13 @@ private:
     // fork (ELASTICMEM): per-device VRAM ledger and unified give-back chain (llama-vram-ledger.{h,cpp})
     std::unique_ptr<llama_vram_ledger> vram_ledger;
     std::vector<uint64_t>              vram_peer_entries; // entries this peer registered on compute_peer->vram_ledger
+    uint64_t                           vram_test_calls = 0;
     void     vram_ledger_init();
     void     vram_ledger_attach_peer(llama_context * target);
     void     vram_ledger_detach_peer();
     bool     elastic_kv_prepare(const llama_batch_ext & batch);
-    bool     elastic_kv_make_room(size_t bytes);
-    bool     elastic_kv_make_room_loan(size_t bytes); // the loan / PLOAN / KVTAIL / compute-row give-backs
+    bool     elastic_kv_make_room(ggml_backend_dev_t dev, size_t bytes);
+    bool     elastic_kv_make_room_loan(ggml_backend_dev_t dev, size_t bytes); // the loan / PLOAN / KVTAIL / compute-row give-backs
     bool     elastic_kv_evict(size_t want_free, ggml_backend_dev_t dev = nullptr);      // ELASTICON: expert-cache pages below the boot size, down to none
     bool     prompt_oom_cut(const char * where, uint32_t rows, int try_n, bool reset_results); // PROMPTOOM
     size_t   prompt_oom_extra = 0; // PROMPTOOM: extra refill margin once a cut was needed

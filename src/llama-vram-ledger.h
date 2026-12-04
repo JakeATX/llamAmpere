@@ -56,8 +56,11 @@ public:
     uint64_t add_entry(llama_vram_entry entry);
     void     remove_entry(uint64_t id);
 
-    // Walk BORROWERs of `dev` (priority <= max_priority) until free >= free0 + bytes.
-    bool                 make_room(ggml_backend_dev_t dev, size_t bytes, const char * why, int max_priority = LLAMA_VRAM_PRIO_ALL);
+    struct reclaimable_entry { std::string name; size_t reclaimable = 0; };
+
+    // Walk BORROWERs of `dev` (priority <= max_priority) until progress >= bytes (max(dev_free - free0, sum(freed))).
+    bool                           make_room(ggml_backend_dev_t dev, size_t bytes, const char * why, int max_priority = LLAMA_VRAM_PRIO_ALL);
+    std::vector<reclaimable_entry> reclaimable_borrowers(ggml_backend_dev_t dev, int max_priority = LLAMA_VRAM_PRIO_ALL) const;
     size_t               free_for_borrow(ggml_backend_dev_t dev) const;
     llama_vram_dev_stats stats(ggml_backend_dev_t dev) const;
     void                 log_summary(const char * tag) const;

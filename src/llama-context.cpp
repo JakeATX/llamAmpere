@@ -2519,7 +2519,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
             if (kv && kv->elastic_on()) {
                 elastic_kv = kv;
                 elastic_boot_rows = sched_reserve_tokens ? sched_reserve_tokens : cparams.n_ubatch;
-                kv->elastic_make_room = [this](size_t bytes) { return elastic_kv_make_room(bytes); };
+                kv->elastic_make_room = [this](ggml_backend_dev_t dev, size_t bytes) { return elastic_kv_make_room(dev, bytes); };
             }
         }
         // fork (WIN0LOAN): an MTP draft window cache with a movable window gets the loan

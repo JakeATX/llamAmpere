@@ -596,15 +596,17 @@ public:
     // bytes the record pools take with g groups mapped (before page rounding)
     size_t elastic_bytes(uint32_t g) const;
     size_t elastic_mapped() const;
-    // fork (ELASTICMEM): elastic buffer device, virtual reservation size, and live-position record bytes
+    // fork (ELASTICMEM): elastic buffer device, virtual reservation size, live-position record bytes, and per-device growth need
+    struct elastic_dev_need { ggml_backend_dev_t dev = nullptr; size_t bytes = 0; };
     ggml_backend_dev_t elastic_device() const;
     size_t elastic_reserved() const;
     size_t elastic_live_bytes() const;
+    std::vector<elastic_dev_need> elastic_need_per_device(uint32_t target_groups) const;
     // map exactly the groups for positions [0, n_pos) (shrink only if `shrink`); false: no VRAM for it, nothing changed
     bool   elastic_fit(uint32_t n_pos, bool shrink);
-    // set by the context: make `bytes` of VRAM free (by shrinking the MoE cache); called when a fit inside the cache
+    // set by the context: make `bytes` of VRAM free on `dev`; called when a fit inside the cache
     // (a ubatch past the mapping, a state read) is short of VRAM
-    std::function<bool(size_t)> elastic_make_room;
+    std::function<bool(ggml_backend_dev_t, size_t)> elastic_make_room;
     // fork (WIN0LOAN, LLAMA_ELASTIC_KV_MU=1): the shared record pool of several slots in the VMM buffer. Records go out
     // lowest id first, so the ones in use sit below elastic_records_hw(); the context keeps the pages of the records
     // below the high-water mark plus one call's worth mapped, never fewer than LLAMA_ELASTIC_KV_MU_PCT % (default 80)
