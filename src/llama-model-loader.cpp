@@ -1807,6 +1807,13 @@ llama_model_loader::llama_model_loader(
             llama_moe_arena_apply_flashnext_defaults();
         }
     }
+    if (llm_kv.arch == LLM_ARCH_QWEN4EXP) {
+        std::string pre;
+        get_key("tokenizer.ggml.pre", pre, false);
+        if (pre == "qwen4") {
+            llama_qwen4exp_apply_runtime_defaults();
+        }
+    }
 }
 
 std::string llama_model_loader::get_arch_name() const {

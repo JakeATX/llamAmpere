@@ -730,6 +730,63 @@ llama_moe_arena::~llama_moe_arena() {
 #endif
 }
 
+namespace {
+struct qwen4_default { const char * name; const char * value; };
+
+int apply_qwen4_default_table(const qwen4_default * table, size_t n) {
+    int applied = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (getenv(table[i].name) != nullptr) { continue; }
+#ifdef _WIN32
+        if (_putenv_s(table[i].name, table[i].value) == 0) { applied++; }
+#else
+        if (setenv(table[i].name, table[i].value, 0) == 0) { applied++; }
+#endif
+    }
+    return applied;
+}
+} // namespace
+
+// fork (QWEN4DAY0 12-04): the Qwen4 runtime switches the day-0 speed and correctness runs used, applied only to Qwen4 files
+// (tokenizer pre "qwen4"): Flash-Next keeps the cand36 defaults (arena table only). NAME=0 turns one off;
+// LLAMA_FLASHNEXT_DEFAULTS=0 turns all off.
+void llama_qwen4exp_apply_runtime_defaults() {
+    if (const char * master = getenv("LLAMA_FLASHNEXT_DEFAULTS"); master && strcmp(master, "0") == 0) { return; }
+    static bool done = false;
+    if (done) { return; }
+    done = true;
+    static const qwen4_default table[] = {
+        // exact prompt and decode kernels
+        { "GGML_CUDA_CONCAT_TILE",                "1" },
+        { "GGML_CUDA_NORM_CAST",                  "1" },
+        { "GGML_CUDA_LID_EXACT",                  "1" },
+        { "GGML_CUDA_GET_ROWS_NARROW",            "1" },
+        { "GGML_CUDA_GDN_R16",                    "1" },
+        { "GGML_CUDA_TOPK_SELECT",                "1" },
+        { "GGML_CUDA_TOPK_AMPERE",                "1" },   // deterministic radix top-k (off for other arches)
+        { "GGML_CUDA_GATED_NORM_SILU",            "1" },   // gated RMS norm fusion for the SILU gate (Qwen4 GDN output)
+        { "GGML_CUDA_FA_SPARSE_G16",              "4" },
+        { "LLAMA_HC_BF16_ONCE",                   "1" },
+        { "LLAMA_QSA_POOL_RANGE",                 "1" },
+        { "LLAMA_QSA_SEL_DIRECT",                 "1" },
+        { "LLAMA_PREFETCH_THREADS",               "8" },
+        { "GGML_CUDA_KQ_TC",                      "q4_K,q5_K,q6_K" },
+        { "GGML_CUDA_KQ_TC_WARPS",                "4" },
+        { "GGML_CUDA_HC_UP_Q8",                   "1" },
+        { "GGML_CUDA_KQ_ROWS",                    "1" },
+        { "LLAMA_MALLOC_TRIM",                    "1" },
+        { "LLAMA_QSA_POOL_COMPACT",               "1" },
+        { "LLAMA_SJKVARN_EXACT_CKPT",              "1" },
+        { "LLAMA_MTP_PIN_BORROWED_HOST",          "1" },
+        { "LLAMA_MTP_COMPAT_REUSE",               "1" },
+        { "LLAMA_MTP_EH_BATCH",                   "1" },
+        { "LLAMA_MTP_DRAFT_COMPUTE_LEAN",         "1" },
+    };
+    const int applied = apply_qwen4_default_table(table, sizeof(table) / sizeof(table[0]));
+    LLAMA_LOG_INFO("%s: Qwen4Exp runtime defaults: %d switches turned on (NAME=0 turns one off; set LLAMA_FLASHNEXT_DEFAULTS=0 for none)\n",
+            __func__, applied);
+}
+
 void llama_moe_arena_apply_flashnext_defaults() {
     // one master switch; later loads (fit pass, helper) find everything already set
     if (const char * master = getenv("LLAMA_FLASHNEXT_DEFAULTS"); master && strcmp(master, "0") == 0) { return; }
