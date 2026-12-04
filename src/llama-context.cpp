@@ -9797,9 +9797,9 @@ uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_to
     const bool step_fine = llama_ub_step_fine_on();
     const char * loan_off_why = loan_ok && peer_known ? nullptr : loan_ok ? "the MTP helper's compute size could not be measured" :
             (loan_env && loan_env[0] == '0') ? "LLAMA_UB_KV_LOAN=0" :
-            compute_peer != nullptr ? "a helper context shares this compute" :
+            (b1_kv_backend != nullptr || b1) ? "B1 layer-major prefill owns the KV scratch" :
             (!mtp_scratch_clients.empty() || mtp_scratch_active) ? "an MTP KV scratch user" :
-            "the batch-1 KV scratch is in use";
+            "a helper context shares this compute";
     size_t first_need_mib = 0;          // need at the -ub rung (log only)
     // log only: the user's -ub (the fine cap may have lowered `first` below it)
     const uint32_t ub_shown = step_fine && cparams.n_ubatch > first ? cparams.n_ubatch : first;
