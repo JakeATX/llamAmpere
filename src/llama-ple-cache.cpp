@@ -173,36 +173,41 @@ bool llama_ple_make_resident(const ggml_tensor * tensor) {
     if (last <= first) {
         return false;
     }
+    const size_t len = (size_t) (last - first);
+    // fill a fresh anonymous region, then move it over the file pages in one mremap: any failure leaves the file
+    // mapping untouched and the table on on-demand reads
+    void * buf = mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (buf == MAP_FAILED) {
+        LLAMA_LOG_WARN("%s: [PLERAM] cannot allocate %zu MiB of RAM (%s); table read on demand\n", __func__, len >> 20, strerror(errno));
+        return false;
+    }
+    madvise(buf, len, MADV_HUGEPAGE);
     constexpr size_t chunk = 64ull << 20;
-    std::vector<uint8_t> tmp(std::min(chunk, (size_t) (last - first)));
-    size_t moved = 0;
-    for (uintptr_t a = first; a < last; a += chunk) {
-        const size_t len = std::min(chunk, (size_t) (last - a));
-        if (a + len < last) {   // queue the next chunk's file read while this one is copied
-            posix_madvise((void *) (a + len), std::min(chunk, (size_t) (last - a - len)), POSIX_MADV_WILLNEED);
+    for (size_t off = 0; off < len; off += chunk) {
+        const size_t n = std::min(chunk, len - off);
+        if (off + n < len) {   // queue the next chunk's file read while this one is copied
+            posix_madvise((void *) (first + off + n), std::min(chunk, len - off - n), POSIX_MADV_WILLNEED);
         }
-        memcpy(tmp.data(), (const void *) a, len);
-        void * p = mmap((void *) a, len, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (p == MAP_FAILED || p != (void *) a) {
-            // a failed MAP_FIXED may have dropped the old pages of this chunk: the table is no longer readable
-            GGML_ABORT("[PLERAM] anonymous remap of the n-gram table failed at offset %zu: %s (LLAMA_PLE_RESIDENT=0 avoids this step)",
-                    (size_t) (a - start), strerror(errno));
-        }
-        madvise(p, len, MADV_HUGEPAGE);
-        memcpy(p, tmp.data(), len);
-        mprotect(p, len, PROT_READ);
-        moved += len;
+        memcpy((char *) buf + off, (const void *) (first + off), n);
+    }
+    mprotect(buf, len, PROT_READ);
+    void * moved = mremap(buf, len, len, MREMAP_MAYMOVE | MREMAP_FIXED, (void *) first);
+    if (moved == MAP_FAILED || moved != (void *) first) {
+        LLAMA_LOG_WARN("%s: [PLERAM] remap into place failed (%s); table read on demand\n", __func__, strerror(errno));
+        munmap(buf, len);
+        return false;
     }
     LLAMA_LOG_INFO("%s: [PLERAM] %zu of %zu bytes moved to anonymous RAM (edge pages shared with other tensors stay mapped)\n",
-            __func__, moved, bytes);
+            __func__, len, bytes);
     return true;
 #else
-    // no in-place anonymous remap here: read every page once so the table sits in the OS file cache before requests
+    // no in-place anonymous copy here: read every page once so the table starts in the OS file cache, and keep the
+    // on-demand reads (the OS may still evict those pages)
     const volatile uint8_t * p = (const volatile uint8_t *) tensor->data;
     uint64_t sum = 0;
     for (size_t off = 0; off < bytes; off += 4096) { sum += p[off]; }
     (void) sum;
-    LLAMA_LOG_INFO("%s: [PLERAM] %zu bytes pre-read into the OS file cache (in-place RAM copy is Linux only)\n", __func__, bytes);
-    return true;
+    LLAMA_LOG_INFO("%s: [PLERAM] %zu bytes pre-read into the OS file cache; on-demand reads kept (RAM copy is Linux only)\n", __func__, bytes);
+    return false;
 #endif
 }
