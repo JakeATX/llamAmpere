@@ -1071,9 +1071,13 @@ extern "C" {
     LLAMA_API llama_seq_id llama_elastic_kv_oom_seq(struct llama_context * ctx);
 
     // fork (ELASTICMEM): new record groups seq_id needed in the last batch that failed elastic KV mapping (0 if none),
-    // and the current mapped record-pool capacity in positions (0 if paged elastic KV is off).
+    // the current mapped record-pool capacity in positions (0 if paged elastic KV is off), the real record-pool
+    // capacity under the keep line (mapped + still-mappable groups, 0 if unavailable), and sealed record positions
+    // owned exclusively by seq_id (refcount == 1; excludes shared/copied records).
     LLAMA_API int32_t  llama_elastic_kv_oom_seq_delta(struct llama_context * ctx, llama_seq_id seq_id);
     LLAMA_API uint32_t llama_elastic_kv_mapped_pos(struct llama_context * ctx);
+    LLAMA_API uint32_t llama_elastic_kv_capacity_pos(struct llama_context * ctx);
+    LLAMA_API uint32_t llama_elastic_kv_seq_owned_pos(struct llama_context * ctx, llama_seq_id seq_id);
 
     // The tokens of the next prompt call on one sequence, starting at pos0, before it is decoded: models with a disk-mapped
     // per-layer embedding table start reading the rows it will need now. A following llama_decode of these tokens (or of

@@ -293,6 +293,56 @@ uint32_t llama_kv_cache::elastic_mapped_pos() const {
     return (uint32_t) std::min<uint64_t>(UINT32_MAX, pos);
 }
 
+// fork (ELASTICMEM): real paged record-pool capacity in positions under elastic_keep_line =
+// mapped groups + additional groups mappable under the same keep-line check as elastic_can_map_groups.
+uint32_t llama_kv_cache::elastic_capacity_pos() const {
+    if (elastic_buf == nullptr || !sj_kvarn_paged) {
+        return 0;
+    }
+    uint32_t cap_g = std::min(elastic_n_groups, sj_kvarn_n_groups);
+    if (cap_g < sj_kvarn_n_groups) {
+        const uint32_t rem = sj_kvarn_n_groups - cap_g;
+        uint32_t add_g = rem;
+        const auto per_group = elastic_need_per_device(cap_g + 1);
+        if (per_group.empty()) {
+            return 0;
+        }
+        for (const auto & dn : per_group) {
+            size_t free = 0, total = 0;
+            ggml_backend_dev_memory(dn.dev, &free, &total);
+            if (total == 0) {
+                return 0;
+            }
+            const size_t keep = elastic_keep_line(dn.dev);
+            const size_t room = free > keep ? free - keep : 0;
+            add_g = std::min<uint32_t>(add_g, (uint32_t) std::min<size_t>(rem, room / dn.bytes));
+        }
+        cap_g += add_g;
+    }
+    const uint64_t pos = (uint64_t) cap_g * sj_kvarn.group;
+    return (uint32_t) std::min<uint64_t>(UINT32_MAX, pos);
+}
+
+// fork (ELASTICMEM): sealed record positions referenced exclusively by seq_id (refcount == 1).
+// Shared records (seq_cp, n>1 siblings, shared prefixes) have refcount > 1 and are not counted.
+uint32_t llama_kv_cache::elastic_seq_owned_pos(llama_seq_id seq_id) const {
+    if (!sj_kvarn_paged || seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
+        return 0;
+    }
+    const uint32_t strm = seq_to_stream[(size_t) seq_id];
+    if (strm >= sj_kvarn_st.size()) {
+        return 0;
+    }
+    uint64_t owned = 0;
+    for (const int32_t r : sj_kvarn_st[strm].table) {
+        if (r >= 0 && (size_t) r < sj_kvarn_ref.size() && sj_kvarn_ref[(size_t) r] == 1) {
+            ++owned;
+        }
+    }
+    const uint64_t pos = owned * sj_kvarn.group;
+    return (uint32_t) std::min<uint64_t>(UINT32_MAX, pos);
+}
+
 bool llama_kv_cache::elastic_fit(uint32_t n_pos, bool shrink) {
     if (elastic_buf == nullptr) {
         return true;

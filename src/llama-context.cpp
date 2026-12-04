@@ -4730,6 +4730,16 @@ uint32_t llama_elastic_kv_mapped_pos(llama_context * ctx) {
     return kv && kv->elastic_paged() ? kv->elastic_mapped_pos() : 0;
 }
 
+uint32_t llama_elastic_kv_capacity_pos(llama_context * ctx) {
+    auto * kv = ctx ? llama_sj_kvarn_cache(ctx->get_memory()) : nullptr;
+    return kv && kv->elastic_paged() ? kv->elastic_capacity_pos() : 0;
+}
+
+uint32_t llama_elastic_kv_seq_owned_pos(llama_context * ctx, llama_seq_id seq_id) {
+    auto * kv = ctx ? llama_sj_kvarn_cache(ctx->get_memory()) : nullptr;
+    return kv && kv->elastic_paged() ? kv->elastic_seq_owned_pos(seq_id) : 0;
+}
+
 enum ggml_type llama_context::get_kv_type_k() const {
     return llama_memory_get_kv_type(memory.get(), /* want_k */ true);
 }

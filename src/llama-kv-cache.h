@@ -632,6 +632,8 @@ public:
     llama_seq_id elastic_oom_seq() const { return elastic_oom_seq_id; }
     int32_t      elastic_oom_seq_delta(llama_seq_id seq_id) const;
     uint32_t     elastic_mapped_pos() const;
+    uint32_t     elastic_capacity_pos() const;
+    uint32_t     elastic_seq_owned_pos(llama_seq_id seq_id) const;
     void         elastic_clear_oom()     { elastic_oom_seq_id = -1; elastic_oom_seq_deltas.clear(); }
 
     // fork (SWA-GROW, LLAMA_INK_SWA_GROW=1, off by default; llama-kv-swa-grow.cpp): a single-stream window cache
