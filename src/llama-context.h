@@ -888,8 +888,9 @@ private:
     // fork (UBPEER): an MTP helper that shares this context's compute cannot use a lent (KV-tail) buffer, so during the
     // loan it allocates its own compute buffer; its reserve size per backend, measured once (0 = not measured yet)
     std::vector<size_t> ub_peer_need;
-    bool ub_peer_measured = false;
-    bool ub_peer_need_measure();
+    uint32_t ub_peer_rows = 0;     // the helper's prompt rows while the loan is out (= the rows it was measured at)
+    int      ub_peer_tries = 0;    // failed measurements (3 = give up for this context)
+    bool ub_peer_need_measure(uint32_t rows);
     uint32_t dynamic_ubatch_rows = 0;
     int64_t dynamic_ubatch_pp_check_us = 0;
     // per-backend compute buffer bytes and rows of the last prompt-sized reserve (LLAMA_UB_LADDER_HOLD)

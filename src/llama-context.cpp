@@ -8561,6 +8561,12 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
         // allocating a larger private compute buffer when ub_fit_rows stepped the target down.
         rows = std::min(rows, compute_peer->sched_reserve_tokens);
     }
+    if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && compute_peer != nullptr && compute_peer->ub_loan_active &&
+            compute_peer->ub_peer_rows > 0) {
+        // fork (UBPEER): while the target's compute is in the KV-tail loan this helper runs on its own buffer, which the
+        // loan check sized at ub_peer_rows: stay there (larger prompt pieces run in several ubatches)
+        rows = std::min(rows, compute_peer->ub_peer_rows);
+    }
     if (ink_rows_cap && !ink_armed) {
         rows = std::min(rows, 512u);
     }
@@ -9773,10 +9779,13 @@ uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_to
             !(peer_env && peer_env[0] == '0');
     const bool loan_ok = !(loan_env && loan_env[0] == '0') && (compute_peer == nullptr || peer_loan) && mtp_scratch_clients.empty() &&
             !mtp_scratch_active && b1_kv_backend == nullptr && !b1;
-    if (loan_ok && peer_loan && !ub_peer_measured) {
-        ub_peer_measured = true;
-        if (!ub_peer_need_measure()) {
+    // The helper is measured at the loan floor rows (the target's boot reserve rows, the donor size it shares otherwise);
+    // while the loan is out its prompt rows are capped there (prompt_buffers_resize), so this is what it allocates.
+    if (loan_ok && peer_loan && ub_peer_need.empty() && ub_peer_tries < 3) {
+        if (!ub_peer_need_measure(std::max<uint32_t>(64, floor))) {
             ub_peer_need.clear();
+            ub_peer_rows = 0;
+            ub_peer_tries++;
         }
     }
     // a helper whose reserve could not be measured keeps the plain path
@@ -9901,33 +9910,42 @@ uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_to
 // fork (UBPEER): the MTP helper's compute reserve size per backend, measured with the helper's own reserve shape (its
 // reserve rows, outputs as its sched_reserve uses them, its full memory). The helper re-reserves afterwards (its graph
 // state was reset by the measurement; the loan's target reserve detaches it anyway).
-bool llama_context::ub_peer_need_measure() {
+bool llama_context::ub_peer_need_measure(uint32_t rows) {
     llama_context * peer = compute_peer;
-    if (!peer || !peer->memory || peer->backend_ptrs.size() != backend_ptrs.size()) {
+    if (!peer || !peer->memory || !peer->sched || peer->backend_ptrs.size() != backend_ptrs.size()) {
         return false;
     }
     auto mctx = peer->memory->init_full();
     if (!mctx) {
         return false;
     }
-    const uint32_t reserve_tokens = peer->sched_reserve_tokens ? std::min(peer->cparams.n_ubatch, peer->sched_reserve_tokens) :
-            peer->cparams.n_ubatch;
-    const uint32_t n_tokens = std::min(peer->cparams.n_ctx, reserve_tokens);
+    const uint32_t n_tokens = std::min({peer->cparams.n_ctx, peer->cparams.n_ubatch, rows});
+    const uint32_t n_seqs = peer->cparams.n_seq_max;
     const bool tight = (peer->mtp_prefill_async || peer->mtp_reserve_tight) && !peer->cparams.embeddings &&
         (!peer->cparams.embeddings_nextn || peer->cparams.embeddings_nextn_masked);
     const uint32_t n_outputs = tight ? 0 : std::min(n_tokens, peer->ubloan_outputs_max());
-    std::vector<size_t> sizes(peer->backend_ptrs.size(), 0);
+    // the helper's reserve keeps the larger of its prompt and its generation graph (sched_reserve), so measure both
+    std::vector<size_t> pp(peer->backend_ptrs.size(), 0), tg(peer->backend_ptrs.size(), 0);
     peer->synchronize();
-    auto * gf = peer->graph_reserve(n_tokens, peer->cparams.n_seq_max, n_outputs, mctx.get(), true, sizes.data());
+    auto * gf_pp = peer->graph_reserve(n_tokens, n_seqs, n_outputs, mctx.get(), true, pp.data());
+    const uint32_t n_tg = std::min<uint32_t>(std::max<uint32_t>(n_seqs, 64), peer->cparams.n_ubatch);
+    auto * gf_tg = gf_pp ? peer->graph_reserve(n_tg, n_seqs, n_tg, mctx.get(), true, tg.data()) : nullptr;
     peer->sched_need_reserve = true;
-    if (!gf) {
+    if (!gf_pp || !gf_tg) {
         return false;
     }
-    ub_peer_need = sizes;
+    // + 64 MiB per device for what the reserve does not size (the MTP hidden-state handoff ring may grow, pool rounding)
+    ub_peer_need.assign(pp.size(), 0);
     size_t total = 0;
-    for (size_t v : sizes) { total += v; }
-    LLAMA_LOG_INFO("%s: MTP helper compute %.1f MiB at %u rows (allocated privately while the KV-tail loan is out; "
-            "LLAMA_UB_LOAN_PEER=0 = no loan with a helper)\n", __func__, total / 1048576.0, n_tokens);
+    for (size_t i = 0; i < pp.size(); ++i) {
+        const auto dev = ggml_backend_get_device(peer->backend_ptrs[i]);
+        const bool gpu = dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU;
+        ub_peer_need[i] = std::max(pp[i], tg[i]) + (gpu ? (64u << 20) : 0);
+        total += ub_peer_need[i];
+    }
+    ub_peer_rows = n_tokens;
+    LLAMA_LOG_INFO("%s: MTP helper compute %.1f MiB at %u prompt rows (own buffer while the KV-tail loan is out, its prompt "
+            "rows capped there; LLAMA_UB_LOAN_PEER=0 = no loan with a helper)\n", __func__, total / 1048576.0, n_tokens);
     return true;
 }
 
