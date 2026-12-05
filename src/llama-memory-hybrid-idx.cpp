@@ -130,6 +130,9 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
             kv_size, n_seq_max, n_swa, swa_type,
             nullptr, filter_idx, nullptr, nullptr, "idx_", 0, nullptr, 0, llama_sj_kvarn_config(), host_raw);
     }()) {
+    if (mem_idx) {
+        mem_idx->set_pad_peer(get_mem_attn()); // cell j is the same token in both caches, so n_kv must match
+    }
     if (compact_pool) {
         pool_storage.resize(model.hparams.n_layer_all, nullptr);
         for (uint32_t il : mem_idx->get_layer_ids()) {

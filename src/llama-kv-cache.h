@@ -394,6 +394,7 @@ public:
     // SJMTP: a shared-cell cache (Gemma 4 assistant drafter) over an SJ-KVaRN cache: the source cache, else null
     const llama_kv_cache * get_sj_src() const { return other && other->is_sj_kvarn() ? other : nullptr; }
     const llama_sj_kvarn_config & get_sj_kvarn() const { return sj_kvarn; }
+    void set_pad_peer(const llama_kv_cache * peer) { pad_peer = peer; }
     // SJSWAPLAIN: the bounded SJ-KVaRN sliding-window cache (identity slots, plain rotated rows, no sealed body)
     bool is_sj_kvarn_swa() const { return sj_kvarn.enabled() && sj_kvarn_swa; }
     // SJSWAPLAIN: true on the first call per cache (the per-context "engaged" log line, printed after --fit)
@@ -709,6 +710,10 @@ private:
 
     // NEONKERN: LLAMA_NK_KV_PAD decode padding step helper (returns 256 when unset or ineligible)
     uint32_t nk_kv_pad_for(uint32_t used_max_p1, uint32_t n_tps) const;
+    // the indexer cache of qwen4exp (llama_memory_hybrid_idx) must pad n_kv exactly as its attention cache does, so it
+    // takes the pad decision (stream count, SJ-KVaRN state) from that cache
+    const llama_kv_cache * pad_peer = nullptr;
+    uint32_t nk_kv_pad_step() const;
     mutable uint32_t nk_kv_pad_last_n_kv = 0;
     mutable int      nk_kv_pad_trace_n   = 0;
 

@@ -3968,13 +3968,19 @@ static uint32_t llama_nk_kv_pad_step_for(
 
 void llama_kv_cache::set_reserve_cap(uint32_t cells) {
     // a decode graph pads n_kv to the LLAMA_NK_KV_PAD step, so the cap is padded the same way
-    const uint32_t step = std::max<uint32_t>(256u, llama_nk_kv_pad_step_for(n_stream, sj_kvarn.enabled(), sj_kvarn.resident_cells));
+    const uint32_t step = std::max<uint32_t>(256u, nk_kv_pad_step());
     reserve_cap = ((cells + step - 1) / step) * step; // the step need not be a power of 2
+}
+
+uint32_t llama_kv_cache::nk_kv_pad_step() const {
+    const llama_kv_cache * src = pad_peer ? pad_peer : this;
+    return llama_nk_kv_pad_step_for(src->n_stream, src->sj_kvarn.enabled(), src->sj_kvarn.resident_cells);
 }
 
 uint32_t llama_kv_cache::nk_kv_pad_for(uint32_t used_max_p1, uint32_t n_tps) const {
     bool from_mu = false;
-    const uint32_t step = llama_nk_kv_pad_step_for(n_stream, sj_kvarn.enabled(), sj_kvarn.resident_cells, &from_mu);
+    const llama_kv_cache * src = pad_peer ? pad_peer : this;
+    const uint32_t step = llama_nk_kv_pad_step_for(src->n_stream, src->sj_kvarn.enabled(), src->sj_kvarn.resident_cells, &from_mu);
     const uint32_t min_used = from_mu ? 16384u : 4096u;
     if (step <= 256u || swa_type != LLAMA_SWA_TYPE_NONE || used_max_p1 < min_used || n_tps == 0u || n_tps > 32u) {
         return 256u;
@@ -3997,7 +4003,7 @@ uint32_t llama_kv_cache::reserve_cells(uint32_t n_new) const {
     }
     // as get_n_kv(); with NEONKERN LLAMA_NK_KV_PAD a decode graph may pad n_kv to the coarser step, so the bound uses
     // that step too (it can never be below what get_n_kv() returns for the same cells)
-    const uint32_t n_pad = std::max<uint32_t>(256u, llama_nk_kv_pad_step_for(n_stream, sj_kvarn.enabled(), sj_kvarn.resident_cells));
+    const uint32_t n_pad = std::max<uint32_t>(256u, nk_kv_pad_step());
     uint64_t result = 0;
     for (uint32_t s = 0; s < n_stream; ++s) {
         // new cells go to the first free cells from the head, so none lands past max(used end, head) + n_new
