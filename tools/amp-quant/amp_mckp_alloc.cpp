@@ -139,23 +139,58 @@ AmpKvCacheProfile amp_inspect_gguf_kv_profile(struct gguf_context * gf, uint32_t
     const int64_t default_hd = (n_embd > 0 && n_head_scalar > 0) ? (n_embd / n_head_scalar) : 128;
     const int64_t key_len = std::max<int64_t>(1, gguf_kv_i64_scalar(gf, arch + ".attention.key_length", default_hd));
     const int64_t val_len = std::max<int64_t>(1, gguf_kv_i64_scalar(gf, arch + ".attention.value_length", key_len));
+    const int64_t key_len_mla = std::max<int64_t>(0, gguf_kv_i64_scalar(gf, arch + ".attention.key_length_mla", 0));
+    const int64_t val_len_mla = std::max<int64_t>(0, gguf_kv_i64_scalar(gf, arch + ".attention.value_length_mla", 0));
+    const bool    is_mla_kv   = (key_len_mla > 0 && val_len_mla > 0);
     const int64_t kv_lora_rank = std::max<int64_t>(0, gguf_kv_i64_scalar(gf, arch + ".attention.kv_lora_rank", 0));
     const int64_t rope_dim = std::max<int64_t>(0, gguf_kv_i64_scalar(gf, arch + ".rope.dimension_count", 64));
 
     prof.key_dim      = (uint32_t) key_len;
     prof.val_dim      = (uint32_t) val_len;
-    prof.kv_lora_rank = (uint32_t) kv_lora_rank;
+    prof.kv_lora_rank = is_mla_kv ? (uint32_t) kv_lora_rank : 0u;
 
     // Recurrent (GDN / SSM / Mamba) layer mask: explicit array OR full_attention_interval.
     std::vector<int64_t> recr_arr;
     const bool has_recr_arr = gguf_kv_i64_array(gf, arch + ".attention.recurrent_layers", recr_arr);
     const int64_t full_attn_interval = gguf_kv_i64_scalar(gf, arch + ".full_attention_interval", 0);
 
-    // SWA mask: sliding_window size + sliding_window_pattern (array or scalar interval).
-    const int64_t swa_window = std::max<int64_t>(0, gguf_kv_i64_scalar(gf, arch + ".attention.sliding_window", 0));
+    // SWA mask: sliding_window size + sliding_window_pattern (array, explicit scalar, or arch default mirroring load_swa_pattern).
+    int64_t swa_window = std::max<int64_t>(0, gguf_kv_i64_scalar(gf, arch + ".attention.sliding_window", 0));
+    if (swa_window == 0 && arch == "gemma2") {
+        swa_window = 4096; // gemma2 default in src/models/gemma2.cpp
+    }
     std::vector<int64_t> swa_pat_arr;
     const bool has_swa_arr = gguf_kv_i64_array(gf, arch + ".attention.sliding_window_pattern", swa_pat_arr);
-    const int64_t swa_pat_scalar = has_swa_arr ? 0 : gguf_kv_i64_scalar(gf, arch + ".attention.sliding_window_pattern", 0);
+    const bool has_swa_scalar_key = (!has_swa_arr && gguf_find_key(gf, (arch + ".attention.sliding_window_pattern").c_str()) >= 0);
+
+    // Default pattern & dense_first matching src/models/* load_swa_pattern() calls.
+    // For unknown architectures without an explicit sliding_window_pattern key, stay conservative (pat = 1 -> all full ctx).
+    int64_t swa_pat_scalar = 1;
+    bool    swa_dense_first = false;
+    if (arch == "gemma2" || arch == "gpt-oss" || arch == "openai-moe") {
+        swa_pat_scalar = 2;
+    } else if (arch == "gemma3" || arch == "gemma-embedding" || arch == "gemma-embedding2") {
+        swa_pat_scalar = 6;
+    } else if (arch == "gemma3n" || arch == "ricursive") {
+        swa_pat_scalar = 5;
+    } else if (arch == "cohere2" || arch == "llama4" || arch == "olmo2" || arch == "exaone4" ||
+               arch == "exaone-moe" || arch == "afmoe" || arch == "mellum" || arch == "muse-glimmer" || arch == "limite") {
+        swa_pat_scalar = 4;
+    } else if (arch == "cohere2moe" || arch == "smallthinker" || arch == "laguna") {
+        swa_pat_scalar = 4;
+        swa_dense_first = true;
+    } else if (arch == "plamo3") {
+        swa_pat_scalar = 8;
+    } else if (arch == "modern-bert") {
+        swa_pat_scalar = 3;
+        swa_dense_first = true;
+    }
+    if (has_swa_scalar_key) {
+        swa_pat_scalar = gguf_kv_i64_scalar(gf, arch + ".attention.sliding_window_pattern", swa_pat_scalar);
+    }
+
+    // Conservative SWA cell count matching llama-kv-cache-iswa.cpp: GGML_PAD(min(ctx, n_swa + n_ubatch), 256).
+    const uint64_t n_ubatch_swa = 4096u;
 
     double total_kv_bytes_d = 0.0;
     uint32_t rep_hkv = 0;
@@ -186,24 +221,26 @@ AmpKvCacheProfile amp_inspect_gguf_kv_profile(struct gguf_context * gf, uint32_t
         if (swa_window > 0) {
             if (has_swa_arr && L < swa_pat_arr.size()) {
                 is_swa = (swa_pat_arr[L] != 0);
+            } else if (swa_pat_scalar == 0 && has_swa_scalar_key) {
+                is_swa = true; // explicit sliding_window_pattern == 0 means all SWA
             } else if (swa_pat_scalar > 1) {
-                is_swa = (((int64_t) (L + 1u) % swa_pat_scalar) != 0);
-            } else if (swa_pat_scalar == 0) {
-                // Pure SWA (e.g. Mistral with sliding_window and no pattern)
-                is_swa = true;
+                is_swa = swa_dense_first
+                    ? (((int64_t) L % swa_pat_scalar) != 0)
+                    : (((int64_t) L % swa_pat_scalar) < (swa_pat_scalar - 1));
             }
         }
 
-        const uint64_t eff_ctx = is_swa ? std::min<uint64_t>(target_ctx, (uint64_t) swa_window) : (uint64_t) target_ctx;
+        const uint64_t swa_cells = (uint64_t) GGML_PAD(std::min<uint64_t>(target_ctx, (uint64_t) swa_window + n_ubatch_swa), 256u);
+        const uint64_t eff_ctx   = is_swa ? swa_cells : (uint64_t) target_ctx;
         prof.n_layers_kv += 1u;
         if (is_swa) prof.n_layers_swa_kv += 1u;
         else        prof.n_layers_full_kv += 1u;
 
         // SJ-KVaRN 4/4 KV footprint (4.5 bits/elem incl. per-group scales = 0.5625 B/elem).
         double elems_per_tok = 0.0;
-        if (kv_lora_rank > 0) {
-            // MLA compressed latent cache: kv_lora_rank + rope key dim per token (shared across heads).
-            elems_per_tok = (double) (kv_lora_rank + rope_dim);
+        if (is_mla_kv) {
+            // MLA compressed latent cache (only when BOTH key_length_mla & value_length_mla are present!).
+            elems_per_tok = (double) (kv_lora_rank > 0 ? (kv_lora_rank + rope_dim) : key_len_mla);
         } else {
             elems_per_tok = (double) hkv_L * (double) (key_len + val_len);
         }

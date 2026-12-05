@@ -519,6 +519,56 @@ static void test_mckp_allocator_guardrails() {
         gguf_free(gf_arr);
         AMP_CHECK(kp_arr.n_layers_kv == 3u && kp_arr.n_layers_recr == 1u && kp_arr.n_layers_swa_kv == 2u && kp_arr.n_layers_full_kv == 1u,
                   "Blocker #3: per-layer head_count_kv array + SWA pattern exact");
+
+        // B-1: Gemma-3 with sliding_window and NO sliding_window_pattern key -> default pattern=6 (1 full per 6 layers!)
+        struct gguf_context * gf_g3 = gguf_init_empty();
+        gguf_set_val_str(gf_g3, "general.architecture", "gemma3");
+        gguf_set_val_u32(gf_g3, "gemma3.block_count", 18u);
+        gguf_set_val_u32(gf_g3, "gemma3.attention.head_count_kv", 4u);
+        gguf_set_val_u32(gf_g3, "gemma3.attention.key_length", 256u);
+        gguf_set_val_u32(gf_g3, "gemma3.attention.sliding_window", 1024u);
+        const auto kp_g3 = amp::amp_inspect_gguf_kv_profile(gf_g3, 131072u);
+        gguf_free(gf_g3);
+        AMP_CHECK(kp_g3.n_layers_full_kv == 3u && kp_g3.n_layers_swa_kv == 15u,
+                  "B-1: Gemma-3 default SWA pattern=6 without pattern key (3 full + 15 SWA)");
+
+        // B-1: gpt-oss with sliding_window and NO sliding_window_pattern key -> default pattern=2 (half full, half SWA!)
+        struct gguf_context * gf_gpt = gguf_init_empty();
+        gguf_set_val_str(gf_gpt, "general.architecture", "gpt-oss");
+        gguf_set_val_u32(gf_gpt, "gpt-oss.block_count", 24u);
+        gguf_set_val_u32(gf_gpt, "gpt-oss.attention.head_count_kv", 8u);
+        gguf_set_val_u32(gf_gpt, "gpt-oss.attention.key_length", 64u);
+        gguf_set_val_u32(gf_gpt, "gpt-oss.attention.sliding_window", 128u);
+        const auto kp_gpt = amp::amp_inspect_gguf_kv_profile(gf_gpt, 131072u);
+        gguf_free(gf_gpt);
+        AMP_CHECK(kp_gpt.n_layers_full_kv == 12u && kp_gpt.n_layers_swa_kv == 12u,
+                  "B-1: gpt-oss default SWA pattern=2 without pattern key (12 full + 12 SWA)");
+
+        // B-1: Unknown arch with sliding_window and NO pattern key -> conservatively charges ALL layers at full ctx!
+        struct gguf_context * gf_unk = gguf_init_empty();
+        gguf_set_val_str(gf_unk, "general.architecture", "future_unknown_arch");
+        gguf_set_val_u32(gf_unk, "future_unknown_arch.block_count", 16u);
+        gguf_set_val_u32(gf_unk, "future_unknown_arch.attention.head_count_kv", 4u);
+        gguf_set_val_u32(gf_unk, "future_unknown_arch.attention.key_length", 128u);
+        gguf_set_val_u32(gf_unk, "future_unknown_arch.attention.sliding_window", 4096u);
+        const auto kp_unk = amp::amp_inspect_gguf_kv_profile(gf_unk, 131072u);
+        gguf_free(gf_unk);
+        AMP_CHECK(kp_unk.n_layers_full_kv == 16u && kp_unk.n_layers_swa_kv == 0u,
+                  "B-1: unknown arch without SWA pattern key conservatively charges all layers full ctx");
+
+        // B-1: Legacy DeepSeek (kv_lora_rank present WITHOUT key_length_mla/value_length_mla) -> NOT treated as compressed MLA!
+        struct gguf_context * gf_ds_leg = gguf_init_empty();
+        gguf_set_val_str(gf_ds_leg, "general.architecture", "deepseek2");
+        gguf_set_val_u32(gf_ds_leg, "deepseek2.block_count", 8u);
+        gguf_set_val_u32(gf_ds_leg, "deepseek2.attention.head_count_kv", 16u);
+        gguf_set_val_u32(gf_ds_leg, "deepseek2.attention.key_length", 192u);
+        gguf_set_val_u32(gf_ds_leg, "deepseek2.attention.value_length", 128u);
+        gguf_set_val_u32(gf_ds_leg, "deepseek2.attention.kv_lora_rank", 512u);
+        const auto kp_leg = amp::amp_inspect_gguf_kv_profile(gf_ds_leg, 32768u);
+        gguf_free(gf_ds_leg);
+        // Full GQA KV = 8 * 32768 * 16 * (192+128) * 0.5625 = 754 MiB (whereas compressed MLA would be ~85 MiB)
+        AMP_CHECK(kp_leg.kv_lora_rank == 0u && kp_leg.kv_cache_bytes > 700ULL * 1024ULL * 1024ULL,
+                  "B-1: legacy DeepSeek without key_length_mla charges full non-MLA KV");
     }
 
     // Major #6: Infeasible --target-vram MUST fail loudly with shortfall message (never silently fall back)!

@@ -746,6 +746,11 @@ int main(int argc, char ** argv) {
                 have_cal = true;
             } else {
                 printf("[llama-amp-quantize] No matching --cal supplied; running automatic calibration into '%s'...\n", eff_cal_path.c_str());
+                // Remove any stale config sidecar BEFORE recalibrating so a failed run never leaves stale metadata.
+                {
+                    std::error_code ec;
+                    fs::remove(auto_cal_cfg_path, ec);
+                }
                 amp::AmpCalOptions copts;
                 copts.model_path      = model_path;
                 copts.out_path        = eff_cal_path;
@@ -765,10 +770,19 @@ int main(int argc, char ** argv) {
                     cleanup_in();
                     return 2;
                 }
-                std::ofstream cofs(auto_cal_cfg_path, std::ios::binary | std::ios::trunc);
+                const fs::path tmp_cfg = amp::make_unique_tmp_path(auto_cal_cfg_path);
+                std::ofstream cofs(tmp_cfg, std::ios::binary | std::ios::trunc);
                 if (cofs) {
                     cofs << want_cfg_hex << "\n";
                     cofs.flush();
+                    const bool cfg_ok = cofs.good();
+                    cofs.close();
+                    if (cfg_ok) {
+                        (void) amp::atomic_replace_file(tmp_cfg, auto_cal_cfg_path);
+                    } else {
+                        std::error_code ec;
+                        fs::remove(tmp_cfg, ec);
+                    }
                 }
             }
         }
@@ -1342,15 +1356,19 @@ int main(int argc, char ** argv) {
         return 5;
     }
 
-    work_lock.unlock();
+    // Clean up managed shards while STILL holding work_lock to avoid unlock-then-unlink races.
     if (!keep_work && !shard_dir.empty()) {
         std::error_code ec;
         fs::remove_all(shard_dir, ec);
-        fs::remove(lock_path, ec);
         if (clean_cal && !auto_cal_path.empty()) {
             fs::remove(auto_cal_path, ec);
             fs::remove(auto_cal_cfg_path, ec);
         }
+    }
+    work_lock.unlock();
+    if (!keep_work && !shard_dir.empty()) {
+        std::error_code ec;
+        fs::remove(lock_path, ec);
         if (fs::exists(model_work_dir, ec) && fs::is_empty(model_work_dir, ec)) {
             fs::remove(model_work_dir, ec);
         }
