@@ -3828,7 +3828,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 SPC_INF("%s", "sequential MTP: catch-up rows ride along with the first draft decode (LLAMA_SPEC_DEFER_CATCHUP)\n");
             } else if (win_h_dev && use_dev_h_nextn && n_seq == 1) {
                 const char * env_wd = getenv("LLAMA_Q4S_WIN_DEFER");
-                if (env_wd == nullptr || std::strcmp(env_wd, "0") != 0) {
+                if (env_wd != nullptr && std::strcmp(env_wd, "1") == 0) {
                     win_defer     = true;
                     defer_enabled = true;
                     SPC_INF("%s", "[Q4S-WIN] fused catch-up + step-0 GPU draft active (LLAMA_Q4S_WIN_DEFER=1)\n");
