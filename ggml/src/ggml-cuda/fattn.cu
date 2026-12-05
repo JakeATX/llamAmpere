@@ -4870,6 +4870,7 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
 
 void ggml_cuda_flash_attn_sj_kvarn_lowbits(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 bool ggml_cuda_flash_attn_ext_sj_kvarn_compact_packed_ok(int device, const ggml_tensor * dst);
+bool ggml_cuda_flash_attn_ext_sj_kvarn_compact_direct_sel_skip_rows_mask(ggml_backend_cuda_context & ctx, const ggml_tensor * dst);
 bool ggml_cuda_flash_attn_ext_sj_kvarn_compact(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
         void (*run_reference)(ggml_backend_cuda_context &, ggml_tensor *));
 
@@ -5204,6 +5205,10 @@ static __global__ void ggml_cuda_fattn_rows_to_mask_bits(
 void ggml_cuda_flash_attn_ext_rows_mask(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     if (ggml_flash_attn_ext_get_kv_rows(dst) != nullptr) {
         return; // src[8] on kv_rows nodes holds kv_counts, not QSA row lists
+    }
+    if (ggml_cuda_fattn_mask_packed_native(dst) &&
+            ggml_cuda_flash_attn_ext_sj_kvarn_compact_direct_sel_skip_rows_mask(ctx, dst)) {
+        return; // [Q4_SJKVARN_COMPACT_DIRECT_SEL] compact union reads src[8] directly; skip n_kv bitmask scatter
     }
     ggml_tensor * mask = dst->src[3];
     if (mask == nullptr || mask->type != GGML_TYPE_I32 || mask->op != GGML_OP_FILL || dst->src[8] == nullptr) {

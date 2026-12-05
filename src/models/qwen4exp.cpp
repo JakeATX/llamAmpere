@@ -3191,7 +3191,18 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     // LLAMA_LEAN_PROMPT (llama_context turns it on for small cards only; =0/=1 force it) sets DIRECT_LISTS, ROWS_MASK and LLAMA_MOE_WEIGHT_INPLACE together; an explicit flag wins
     // read per graph build: a no_alloc fit context runs before the real llama_context sets LLAMA_LEAN_PROMPT
     const int direct_lists = [] { const char * e = getenv("LLAMA_QSA_DIRECT_LISTS"); if (e) return atoi(e); const char * l = getenv("LLAMA_LEAN_PROMPT"); return l && atoi(l) != 0 ? 1 : 0; }();
-    const bool use_rows = direct_lists > 0 && eff_sel_direct && n_tokens > 1 && kq_mask->ne[2] == 1 && kq_mask->ne[3] == 1;
+    const bool rows_mask = [] { const char * e = getenv("LLAMA_QSA_ROWS_MASK"); if (e) return atoi(e) != 0; const char * l = getenv("LLAMA_LEAN_PROMPT"); return l && atoi(l) != 0; }();
+    // [Q4_SJKVARN_COMPACT_DIRECT_SEL] Allow T=1 SJ-KVaRN decode (union_ids != nullptr) to pass sel_idx via src[8] + packed mask
+    // only when rows_mask is active and context is deep enough for compact eligibility (avoids short-context scatter+expand).
+    static const bool compact_direct_sel = [] {
+        const char * e = getenv("GGML_CUDA_Q4_SJKVARN_COMPACT_DIRECT_SEL");
+        return e && atoi(e) != 0;
+    }();
+    const bool use_rows_t1 = compact_direct_sel && rows_mask && n_tokens == 1 && union_ids != nullptr &&
+            n_kv % 256 == 0 && GGML_PAD(std::min<int64_t>(n_kv, n_sel), 256) < n_kv / 2;
+    const bool use_rows = direct_lists > 0 && eff_sel_direct &&
+            (n_tokens > 1 || use_rows_t1) &&
+            kq_mask->ne[2] == 1 && kq_mask->ne[3] == 1;
     if (use_rows) {
         static std::atomic<bool> logged{false};  // engagement line for gates (LEANAUTO): first graph of a real context (reserve or prompt)
         if (!model.no_alloc() && !logged.exchange(true)) {  // the muted -fit no_alloc trial pass must not use up the one-shot
@@ -3208,7 +3219,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     // a zero-filled one-bit mask (n_kv/32 I32 words per token, ~0.15 GB at 100K x 12288) instead of the f16 selection
     // (~2.4 GB filled, repeated and scattered every attention ubatch); the CUDA attention node sets the bit of each row
     // cell < n_kv before any route reads the mask (ggml_cuda_flash_attn_ext_rows_mask): the same visible cells
-    const bool rows_mask = [] { const char * e = getenv("LLAMA_QSA_ROWS_MASK"); if (e) return atoi(e) != 0; const char * l = getenv("LLAMA_LEAN_PROMPT"); return l && atoi(l) != 0; }();
     // the packed mask only exists with direct lists (use_rows); without them the f16 selection is built as before
     static bool warned = false;
     if (!warned && rows_mask && direct_lists <= 0) {
