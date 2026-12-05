@@ -2695,6 +2695,19 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.sj_kvarn_edge_bits_v = params.sj_kvarn_edge_bits_v;
     cparams.sj_kvarn_flush_chunk = params.sj_kvarn_flush_chunk;
     cparams.kv_gpu_tokens = params.kv_gpu_tokens;
+    // fork (KVNP, COORD 12-05): paged QSA KV (--kv-gpu-tokens > 0) works with one KV stream only; the llama-kv-cache check
+    // throws for several streams. With -np >= 2 (no --kv-unified) the default 32768 used to stop the boot with that error
+    // whenever SJ-KVaRN 4/4 was on (v0.8.0.5, Qwen4). Unless --kv-gpu-tokens was given, fall back to 0 = every QSA cell on
+    // the card (the fit then sizes the context for that); an explicit value keeps the error.
+    if (!params.kv_gpu_tokens_set && cparams.kv_gpu_tokens > 0 && cparams.n_seq_max > 1 && !cparams.kv_unified) {
+        cparams.kv_gpu_tokens = 0;
+        static bool kvnp_logged = false;
+        if (!kvnp_logged) {
+            kvnp_logged = true;
+            LOG_INF("%s: [KVNP] %u KV streams: --kv-gpu-tokens defaults to 0 (all QSA KV on the GPU; paged KV is single-stream only)\n",
+                    __func__, cparams.n_seq_max);
+        }
+    }
     cparams.sj_kvarn_transform = params.sj_kvarn_transform.empty() ? nullptr : params.sj_kvarn_transform.c_str();
     cparams.type_s = params.cache_type_s;
 
