@@ -488,13 +488,48 @@ static bool server_mtp_topk_verify_enabled() {
     return on;
 }
 
-// [TOPK-PLAIN] LLAMA_TOPK_PLAIN=1 (default off): a slot that does not speculate also takes the top-K candidate download,
-// so a plain step copies K logits per slot from the card instead of the whole vocabulary row. Same eligibility as the
-// verify download (chain starts with [bans,] top-k <= 64, temp > 0, no grammar / n_probs / mirostat), else unchanged.
+static bool server_parse_mode_flag(const char * e) {
+    if (!e || e[0] == '\0') {
+        return false;
+    }
+    if (std::strcmp(e, "check") == 0 ||
+            std::strcmp(e, "true") == 0 || std::strcmp(e, "TRUE") == 0 ||
+            std::strcmp(e, "on") == 0 || std::strcmp(e, "ON") == 0 ||
+            std::strcmp(e, "yes") == 0 || std::strcmp(e, "YES") == 0) {
+        return true;
+    }
+    if (std::strcmp(e, "0") == 0 ||
+            std::strcmp(e, "off") == 0 || std::strcmp(e, "OFF") == 0 ||
+            std::strcmp(e, "false") == 0 || std::strcmp(e, "FALSE") == 0 ||
+            std::strcmp(e, "no") == 0 || std::strcmp(e, "NO") == 0) {
+        return false;
+    }
+    return std::atoi(e) != 0;
+}
+
+// [Q4S-WIN] LLAMA_Q4S_WIN / GGML_CUDA_Q4S_WIN (default off): whole-window single-graph capture & zero-sync verify/decode.
+static bool server_q4s_win_enabled() {
+    static const bool on = [] {
+        const char * e = std::getenv("LLAMA_Q4S_WIN");
+        if (!e || e[0] == '\0') {
+            e = std::getenv("GGML_CUDA_Q4S_WIN");
+        }
+        return server_parse_mode_flag(e);
+    }();
+    return on;
+}
+
+// [TOPK-PLAIN] LLAMA_TOPK_PLAIN=1 (default off, or on when LLAMA_Q4S_WIN=1 and unset): a slot that does not speculate
+// also takes the top-K candidate download, so a plain step copies K logits per slot from the card instead of the whole
+// vocabulary row. Same eligibility as the verify download (chain starts with [bans,] top-k <= 64, temp > 0, no grammar
+// / n_probs / mirostat), else unchanged.
 static bool server_topk_plain_enabled() {
     static const bool on = [] {
         const char * e = std::getenv("LLAMA_TOPK_PLAIN");
-        return e != nullptr && std::atoi(e) == 1;
+        if (e != nullptr && e[0] != '\0') {
+            return std::atoi(e) == 1;
+        }
+        return server_q4s_win_enabled();
     }();
     return on;
 }
@@ -507,8 +542,7 @@ static bool server_selfcommit_enabled() {
         if (!e || e[0] == '\0') {
             e = std::getenv("GGML_CUDA_SELFCOMMIT");
         }
-        return e != nullptr && e[0] != '\0' && std::strcmp(e, "0") != 0 &&
-               std::strcmp(e, "off") != 0 && std::strcmp(e, "false") != 0 && std::strcmp(e, "no") != 0;
+        return server_parse_mode_flag(e);
     }();
     return on;
 }
@@ -10884,7 +10918,7 @@ private:
                 }
                 if (ret == 0 && has_output && !ovl_win) {
                     // a windowed verify is waited per window by the row reads (llama_get_logits_ith)
-                    if (server_selfcommit_enabled() && !spec && !ckpt_armed && !handoff_on &&
+                    if ((server_selfcommit_enabled() || server_q4s_win_enabled()) && !spec && !ckpt_armed && !handoff_on &&
                             batch_phase == LLAMA_DECODE_PHASE_GENERATION) {
                         static bool logged_selfcommit_sync = false;
                         if (!logged_selfcommit_sync) {

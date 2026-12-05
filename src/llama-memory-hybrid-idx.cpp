@@ -96,7 +96,7 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         const char * value = std::getenv("LLAMA_QSA_POOL_Q8");
         return compact_pool && model.hparams.indexer_head_size % ggml_blck_size(GGML_TYPE_Q8_0) == 0 && value && std::atoi(value) != 0;
     }()),
-    selfcommit_mode(llama_selfcommit_mode()),
+    selfcommit_mode(std::max(llama_selfcommit_mode(), llama_q4s_win_mode())),
     hparams_idx(model.hparams),
     mem_idx(filter_idx == nullptr ? nullptr : [&] {
         // MQA with a single key head of indexer_head_size, as llama_kv_cache_dsa shapes its own
@@ -166,7 +166,8 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         }
     }
 
-    if (selfcommit_mode != 0 && mem_idx && get_kpool() > 0 && kpool_incremental() && !is_kpool_windowed()) {
+    if (selfcommit_mode != 0 && mem_idx && get_kpool() > 0 && kpool_incremental() && !is_kpool_windowed() &&
+            (!filter_idx || !filter_idx(model.hparams.n_layer()))) {
         ggml_backend_dev_t dev = nullptr;
         bool single_cuda = !mem_idx->get_layer_ids().empty();
         for (uint32_t il : mem_idx->get_layer_ids()) {
@@ -374,7 +375,9 @@ void llama_memory_hybrid_idx::clear(bool data) {
 // A pooled key is only valid while the grouping that produced it holds. Grouping is sequence relative,
 // so an edit at p0 leaves every pool that ends before p0 alone.
 void llama_memory_hybrid_idx::mem_idx_stale_set(llama_seq_id seq_id, llama_pos p0) {
-    ++kpool_reset_gen;
+    if (seq_id < 0 || p0 <= 0) {
+        ++kpool_reset_gen;
+    }
     p0 = std::max<llama_pos>(p0, 0);
 
     if (seq_id < 0) {
@@ -849,9 +852,13 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
         }
     }
 
-    auto truncate = [&](kpool_layout::seq & sq, size_t count) {
+    auto truncate = [&](llama_seq_id s, kpool_layout::seq & sq, size_t count, bool suffix_rollback) {
         if (count < sq.pools.size()) {
-            ++kpool_reset_gen;
+            if (suffix_rollback && count > 0) {
+                kpool_seq_dirty_from[s] = std::min(kpool_seq_dirty_from[s], (uint32_t) count);
+            } else {
+                ++kpool_reset_gen;
+            }
         }
         if (incremental) {
             for (size_t i = sq.pool_cells.size(); i > count; --i) {
@@ -882,7 +889,7 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
 
         // a non unified cache gives each sequence its own stream, with stream local cell indices
         if (!unified && s >= (llama_seq_id) n_stream_kv) {
-            truncate(sq, 0);
+            truncate(s, sq, 0, false);
             sq = kpool_layout::seq();
             continue;
         }
@@ -905,7 +912,10 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
             const size_t prefix = std::lower_bound(sq.cells.begin(), sq.cells.end(), std::make_pair(stale, 0u)) - sq.cells.begin();
             const size_t keep = std::lower_bound(sq.pools.begin(), sq.pools.end(), stale,
                     [&](uint32_t j, llama_pos p) { return sq.cells[j + kpool - 1].first < p; }) - sq.pools.begin();
-            truncate(sq, keep);
+            truncate(s, sq, keep, !filter_tree);
+            if (filter_tree) {
+                ++kpool_reset_gen;
+            }
 
             // Only starts overlapping the edited suffix can change their pool membership.
             const size_t restart = prefix > kpool - 1 ? prefix - (kpool - 1) : 0;
@@ -933,11 +943,11 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
         // regroup a sequence without changing its cell count, so a stale sequence must rebuild regardless
         if (sq.cells.size() != sp_size || (!suffix_rebuilt && mem_idx_stale[s] != POS_CLEAN) ||
                 (incremental && !same_origin)) {
-            sq.cells.assign(sp.begin(), sp_end);
             if (!sq.cells.empty() || !sp.empty()) {
                 ++kpool_reset_gen;
             }
-            truncate(sq, 0);
+            sq.cells.assign(sp.begin(), sp_end);
+            truncate(s, sq, 0, false);
             sq.j_next  = 0;
             sq.pos_min = sp_empty ? 0 : sp.begin()->first;
         }
@@ -2377,20 +2387,18 @@ void llama_memory_hybrid_idx_context::set_input_kpool_dev(
             (n_stream_kv == 1 || sync.seq_in_ub == seq_in_ub);
     int delta_seq = -1;
     if (can_delta) {
-        bool saw_growth = false;
+        bool saw_change = false;
         for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
-            const uint32_t prev = sync.seq_pool_count[s];
-            const uint32_t cur  = (uint32_t) lay.seqs[s].pools.size();
-            if (cur < prev) {
+            const uint32_t prev  = sync.seq_pool_count[s];
+            const uint32_t cur   = (uint32_t) lay.seqs[s].pools.size();
+            const uint32_t dirty = mem->get_kpool_seq_dirty_from(s);
+            const bool changed   = (cur != prev) || (dirty < prev);
+            if (saw_change && (prev > 0 || cur > 0)) {
                 can_delta = false;
                 break;
             }
-            if (saw_growth && (prev > 0 || cur > 0)) {
-                can_delta = false;
-                break;
-            }
-            if (cur > prev) {
-                saw_growth = true;
+            if (changed) {
+                saw_change = true;
                 delta_seq = s;
             }
         }
@@ -2399,21 +2407,24 @@ void llama_memory_hybrid_idx_context::set_input_kpool_dev(
     if (can_delta) {
         if (!sync.logged_delta) {
             sync.logged_delta = true;
-            LLAMA_LOG_WARN("[SELFCOMMIT] QSA dev kpool delta fast path engaged (0 B on non-boundary tokens, %u B on pool boundary)\n",
+            LLAMA_LOG_WARN("[SELFCOMMIT] QSA dev kpool delta fast path engaged (0 B on non-boundary tokens, %u B on pool boundary/tail rollback)\n",
                     (1u + kpool) * (uint32_t) sizeof(int32_t));
         }
         if (delta_seq >= 0) {
             const auto & sq = lay.seqs[delta_seq];
-            const uint32_t sq_prev = sync.seq_pool_count[delta_seq];
-            const uint32_t p_beg   = sync.n_pool_real;
-            const uint32_t p_end   = n_pool_real;
-            GGML_ASSERT(seq_pool_start[delta_seq] + sq_prev == p_beg);
-            GGML_ASSERT(seq_pool_start[delta_seq] + sq.pools.size() == p_end);
-            GGML_ASSERT(p_end > p_beg && p_end < n_pool);
+            const uint32_t sq_prev     = sync.seq_pool_count[delta_seq];
+            const uint32_t sq_cur      = (uint32_t) sq.pools.size();
+            const uint32_t sq_dirty    = mem->get_kpool_seq_dirty_from(delta_seq);
+            const uint32_t sq_lo       = std::min(std::min(sq_prev, sq_cur), sq_dirty);
+            const uint32_t p_beg       = seq_pool_start[delta_seq] + sq_lo;
+            const uint32_t p_end_new   = seq_pool_start[delta_seq] + sq_cur;
+            const uint32_t p_end_patch = std::max(p_end_new, sync.n_pool_real);
+            GGML_ASSERT(p_end_new == n_pool_real);
+            GGML_ASSERT(p_end_patch < n_pool);
 
             const bool inert = n_stream_kv > 1 && !seq_in_ub[delta_seq];
-            for (uint32_t ip = p_beg; ip < p_end; ++ip) {
-                const uint32_t pi = sq_prev + (ip - p_beg);
+            for (uint32_t ip = p_beg; ip < p_end_new; ++ip) {
+                const uint32_t pi = sq_lo + (ip - p_beg);
                 sync.host_cells[ip] = map_cell(sq.pool_cells[pi]);
                 int32_t * dst_row = sync.host_idxs.data() + (size_t) ip * kpool;
                 if (inert) {
@@ -2422,15 +2433,23 @@ void llama_memory_hybrid_idx_context::set_input_kpool_dev(
                     std::memcpy(dst_row, sq.pool_idxs.data() + (size_t) pi * kpool, (size_t) kpool * sizeof(int32_t));
                 }
             }
-            const size_t n_delta = p_end - p_beg;
-            upload_slice(dev_cells, sync.host_cells.data() + p_beg,
-                    (size_t) p_beg * sizeof(int32_t), n_delta * sizeof(int32_t));
-            upload_slice(dev_idxs, sync.host_idxs.data() + (size_t) p_beg * kpool,
-                    (size_t) p_beg * kpool * sizeof(int32_t), n_delta * kpool * sizeof(int32_t));
+            for (uint32_t ip = p_end_new; ip < p_end_patch; ++ip) {
+                sync.host_cells[ip] = sync.dummy_cell;
+                int32_t * dst_row = sync.host_idxs.data() + (size_t) ip * kpool;
+                std::fill(dst_row, dst_row + kpool, sentinel);
+            }
+            if (p_end_patch > p_beg) {
+                const size_t n_delta = p_end_patch - p_beg;
+                upload_slice(dev_cells, sync.host_cells.data() + p_beg,
+                        (size_t) p_beg * sizeof(int32_t), n_delta * sizeof(int32_t));
+                upload_slice(dev_idxs, sync.host_idxs.data() + (size_t) p_beg * kpool,
+                        (size_t) p_beg * kpool * sizeof(int32_t), n_delta * kpool * sizeof(int32_t));
+            }
 
-            sync.n_pool_real = p_end;
-            sync.seq_pool_count[delta_seq] = (uint32_t) sq.pools.size();
+            sync.n_pool_real = p_end_new;
+            sync.seq_pool_count[delta_seq] = sq_cur;
         }
+        mem->kpool_seq_dirty_clear();
     } else {
         sync.host_cells.resize(n_pool);
         sync.host_idxs.resize((size_t) n_pool * kpool);
@@ -2473,6 +2492,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool_dev(
         sync.compact       = compact;
         sync.dummy_cell    = pad_cell_val;
         sync.seq_in_ub     = seq_in_ub;
+        mem->kpool_seq_dirty_clear();
     }
 
     if (mem->get_selfcommit_mode() == 2) {

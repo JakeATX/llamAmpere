@@ -898,6 +898,111 @@ public:
     }
 };
 
+// [Q4S-WIN] Check whether a host-resident 2D embedding table can be staged as raw quantized rows
+// and dequantized on CUDA via ggml_get_rows (eliminating the CPU split on decode/verify windows).
+static bool q4s_win_raw_get_rows_ok(const ggml_tensor * table, int64_t packed_ne0) {
+    if (!table || !table->data || !table->buffer || !ggml_backend_buffer_is_host(table->buffer)) {
+        return false;
+    }
+    if (!ggml_is_contiguous(table) || table->ne[2] != 1 || table->ne[3] != 1 || packed_ne0 <= 0) {
+        return false;
+    }
+    const ggml_type tp = table->type;
+    const int64_t bs = ggml_blck_size(tp);
+    if (bs <= 0 || packed_ne0 % bs != 0) {
+        return false;
+    }
+    switch (tp) {
+        case GGML_TYPE_F32:
+        case GGML_TYPE_F16:
+        case GGML_TYPE_BF16:
+            return true;
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q4_1:
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q5_1:
+        case GGML_TYPE_Q8_0:
+            return packed_ne0 % 2 == 0;
+        case GGML_TYPE_Q2_K:
+        case GGML_TYPE_Q3_K:
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_Q6_K:
+        case GGML_TYPE_IQ2_XXS:
+        case GGML_TYPE_IQ2_XS:
+        case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_IQ3_XXS:
+        case GGML_TYPE_IQ3_S:
+        case GGML_TYPE_IQ1_S:
+        case GGML_TYPE_IQ1_M:
+        case GGML_TYPE_IQ4_XS:
+        case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_MXFP4:
+            return packed_ne0 % 256 == 0;
+        default:
+            return false;
+    }
+}
+
+class llm_graph_input_win_tok_raw : public llm_graph_input_i {
+public:
+    llm_graph_input_win_tok_raw(const ggml_tensor * table, int64_t n_tok)
+        : table(table), n_tok(n_tok) {}
+
+    void set_input(const llama_ubatch * ubatch) override {
+        GGML_ASSERT(ubatch && ubatch->token && !ubatch->is_mixed() && (int64_t) ubatch->n_tokens == n_tok);
+        GGML_ASSERT(table && table->data && raw && raw->buffer && raw_ids && raw_ids->buffer);
+
+        const size_t row_bytes = table->nb[1];
+        GGML_ASSERT(raw->nb[1] == row_bytes && raw->ne[1] == n_tok);
+        const int64_t n_vocab = table->ne[1];
+        const uint8_t * src_base = (const uint8_t *) table->data;
+
+        if (ggml_backend_buffer_is_host(raw->buffer)) {
+            uint8_t * dst_base = (uint8_t *) raw->data;
+            for (int64_t i = 0; i < n_tok; ++i) {
+                const int64_t r = ubatch->token[i];
+                GGML_ASSERT(r >= 0 && r < n_vocab);
+                std::memcpy(dst_base + (size_t) i * row_bytes, src_base + (size_t) r * row_bytes, row_bytes);
+            }
+        } else {
+            raw_buf.resize((size_t) n_tok * row_bytes);
+            for (int64_t i = 0; i < n_tok; ++i) {
+                const int64_t r = ubatch->token[i];
+                GGML_ASSERT(r >= 0 && r < n_vocab);
+                std::memcpy(raw_buf.data() + (size_t) i * row_bytes, src_base + (size_t) r * row_bytes, row_bytes);
+            }
+            ggml_backend_tensor_set(raw, raw_buf.data(), 0, raw_buf.size());
+        }
+
+        if (ggml_backend_buffer_is_host(raw_ids->buffer)) {
+            int32_t * dst_ids = (int32_t *) raw_ids->data;
+            for (int64_t i = 0; i < n_tok; ++i) {
+                dst_ids[i] = (int32_t) i;
+            }
+        } else {
+            raw_iota.resize((size_t) n_tok);
+            for (int64_t i = 0; i < n_tok; ++i) {
+                raw_iota[i] = (int32_t) i;
+            }
+            ggml_backend_tensor_set(raw_ids, raw_iota.data(), 0, raw_iota.size() * sizeof(int32_t));
+        }
+    }
+
+    bool can_reuse(const llm_graph_params & params) override {
+        return (int64_t) params.ubatch.n_tokens == n_tok &&
+                params.ubatch.token != nullptr &&
+                !params.ubatch.is_mixed();
+    }
+
+    const ggml_tensor * table   = nullptr;
+    ggml_tensor       * raw     = nullptr; // [ne0, n_tok] in table->type
+    ggml_tensor       * raw_ids = nullptr; // I32 [n_tok] = {0..n_tok-1}
+    int64_t             n_tok   = 0;
+    std::vector<uint8_t> raw_buf;
+    std::vector<int32_t> raw_iota;
+};
+
 llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     llm_build_delta_net_base(params) {
     const int64_t hc = hparams.dsv4_hc_mult;
@@ -1074,9 +1179,43 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
         b1_has_ple = b1_has_ple || hparams.is_ple(il);
     }
 
+    // fork (Q4ARCH-G4): in-graph MTP prompt pass (LLAMA_MTP_PROMPT_INGRAPH=1)
+    const bool mtp_ig_skip   = b1_last && b1_ffn_phase == 0 && mtp_ingraph.mode == llm_mtp_ingraph_params::MODE_SKIP;
+    const bool mtp_ig_keep   = b1_last && b1_ffn_phase == 0 && mtp_ingraph.mode == llm_mtp_ingraph_params::MODE_KEEP;
+    const bool mtp_ig_active = mtp_ig_skip || mtp_ig_keep;
+    const bool mtp_ig_no_out_ids = (mtp_ig_active && n_outputs == 0) || (mtp_ig_skip && mtp_ingraph.crop_to_carry_only);
+
+    const bool win_tok_raw = llama_q4s_win_enabled() &&
+            cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
+            !cparams.training && b1_full && !mtp_ig_active &&
+            ubatch.token != nullptr && !ubatch.is_mixed() &&
+            n_tokens >= 1 && n_tokens <= 16 &&
+            q4s_win_raw_get_rows_ok(model.tok_embd, model.tok_embd->ne[0]) &&
+            hparams.n_embd_inp() == hparams.n_embd &&
+            hparams.f_embedding_scale == 0.0f &&
+            (!loras || loras->empty()) &&
+            (!hadamard_inverses || !hadamard_inverses->count(model.tok_embd)) &&
+            (!hdmd || !hdmd->inv.count(model.tok_embd));
+
     ggml_tensor * inpL = nullptr;
     if (b1_first) {
-        inpL = build_inp_embd(model.tok_embd);
+        if (win_tok_raw) {
+            auto win_inp = std::make_unique<llm_graph_input_win_tok_raw>(model.tok_embd, n_tokens);
+            win_inp->raw = ggml_new_tensor_2d(ctx0, model.tok_embd->type, model.tok_embd->ne[0], n_tokens);
+            ggml_set_input(win_inp->raw);
+            cb(win_inp->raw, "win_tok_raw", -1);
+            win_inp->raw_ids = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
+            ggml_set_input(win_inp->raw_ids);
+            cb(win_inp->raw_ids, "win_tok_raw_ids", -1);
+            ggml_tensor * raw = win_inp->raw;
+            ggml_tensor * ids = win_inp->raw_ids;
+            res->add_input(std::move(win_inp));
+            inpL = ggml_get_rows(ctx0, raw, ids);
+            res->t_inp_embd = inpL;
+            cb(inpL, "embd", -1);
+        } else {
+            inpL = build_inp_embd(model.tok_embd);
+        }
         cb(inpL, "model.input_embed", -1);
         ggml_build_forward_expand(gf, inpL);
     }
@@ -1100,12 +1239,6 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
         inp_kpool = build_inp_kpool(mctx_hyb);
     }
 
-    // fork (Q4ARCH-G4): in-graph MTP prompt pass (LLAMA_MTP_PROMPT_INGRAPH=1)
-    const bool mtp_ig_skip   = b1_last && b1_ffn_phase == 0 && mtp_ingraph.mode == llm_mtp_ingraph_params::MODE_SKIP;
-    const bool mtp_ig_keep   = b1_last && b1_ffn_phase == 0 && mtp_ingraph.mode == llm_mtp_ingraph_params::MODE_KEEP;
-    const bool mtp_ig_active = mtp_ig_skip || mtp_ig_keep;
-    const bool mtp_ig_no_out_ids = (mtp_ig_active && n_outputs == 0) || (mtp_ig_skip && mtp_ingraph.crop_to_carry_only);
-
     ggml_tensor * inp_pos     = build_inp_pos();
     ggml_tensor * inp_out_ids = (b1_last && !mtp_ig_no_out_ids) ? build_inp_out_ids() : nullptr;
 
@@ -1114,6 +1247,14 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
         ple_emb = build_inp_ple(mctx_hyb);
         // make sure ple_emb and build_inp_embd are in the same graph split
         ggml_build_forward_expand(gf, ple_emb);
+    }
+
+    if (llama_q4s_win_enabled() && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && b1_full && n_tokens >= 1 && n_tokens <= 16) {
+        static std::atomic<bool> logged_win{false};
+        if (!logged_win.exchange(true)) {
+            LLAMA_LOG_WARN("[Q4S-WIN] target single-graph window active (tok_raw=%d, dev_kpool=%d, n_tokens=%lld)\n",
+                    win_tok_raw ? 1 : 0, (inp_kpool && mctx_hyb->has_dev_kpool()) ? 1 : 0, (long long) n_tokens);
+        }
     }
 
     ggml_tensor * res_hc = nullptr;
@@ -3731,15 +3872,21 @@ public:
         mctx = static_cast<const llama_memory_hybrid_idx_context *>(params.mctx)->get_attn();
         const int64_t n = (int64_t) model.hparams.ple_n_heads * params.ubatch.n_tokens;
         if (raw) {
+            if (raw_packed) {
+                return raw->ne[1] == (int64_t) params.ubatch.n_tokens &&
+                        (!pf || !pf->decode_enabled() || (uint32_t) params.ubatch.n_tokens < pf->decode_min());
+            }
             return raw->ne[1] == n;
         }
         return emb_in ? emb_in->ne[1] == n : rows->ne[0] == n;
     }
 
-    // fork LLAMA_PLE_RAW_ROWS: the gathered rows in the table's own type [row elements, ple_n_heads * n_tokens], and the
-    // I32 row order 0..n-1 the device get_rows reads them by; when set, rows is null
+    // fork LLAMA_PLE_RAW_ROWS / LLAMA_Q4S_WIN: the gathered rows in the table's own type
+    // ([row elements, ple_n_heads * n_tokens] unpacked, or [row elements * ple_n_heads, n_tokens] packed when raw_packed),
+    // and the I32 row order 0..n-1 the device get_rows reads them by; when set, rows is null
     ggml_tensor * raw = nullptr;
     ggml_tensor * raw_ids = nullptr;
+    bool raw_packed = false;
     std::vector<uint8_t> raw_buf;
     std::vector<int32_t> raw_iota;
 
@@ -3756,6 +3903,8 @@ public:
 
     // scratch, reused across set_input() calls
     std::vector<llama_token> prev;
+    std::vector<int32_t>     idx_buf;
+    std::vector<int64_t>     ctx_buf;
 };
 
 void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
@@ -3781,7 +3930,8 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
 
     GGML_ASSERT(n_prev * per_gram == n_heads);
 
-    std::vector<int32_t> idx(n_heads * n_tokens);
+    idx_buf.resize((size_t) (n_heads * n_tokens));
+    auto & idx = idx_buf;
 
     GGML_ASSERT(mctx != nullptr);
 
@@ -3798,6 +3948,9 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
         const char * v = getenv("LLAMA_PLE_HASH_PREFIX");
         return v && atoi(v) != 0;
     }();
+    if (!hash_prefix) {
+        ctx_buf.resize((size_t) n_gram);
+    }
     for (int64_t i = 0; i < n_tokens; ++i) {
         if (hash_prefix) {
             llama_ple_hash_rows(hparams, tok_of(i), prev.data() + i*n_prev, idx.data() + i*n_heads);
@@ -3806,7 +3959,7 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
         // an EOS in the window resets everything at or before it
         // a missing predecessor (before the sequence start, or no cached cell) reads as EOS
         // the EOS of the token itself does not cut its own context, as in the reference
-        std::vector<int64_t> ctx(n_gram);
+        auto & ctx = ctx_buf;
         ctx[0] = tok_of(i);
         bool cut = false;
         for (int64_t s = 1; s < n_gram; ++s) {
@@ -3854,7 +4007,7 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
             };
             const char * q4p_mu = getenv("GGML_CUDA_Q4P_MU");
             const bool mu_on = (q4p_mu && q4p_mu[0]) ? env_on(q4p_mu) : env_on(getenv("LLAMA_Q4P_MU"));
-            if (mu_on) {
+            if (mu_on || llama_q4s_win_enabled()) {
                 return (size_t) 512;
             }
             const char * q4p_round = getenv("GGML_CUDA_Q4P_ROUND");
@@ -3880,7 +4033,12 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
         const size_t    nr  = idx.size();
         const int64_t   nt  = table->ne[1];
         const uint8_t * src = (const uint8_t *) table->data;
-        GGML_ASSERT(rb == raw->nb[1] && (int64_t) nr == raw->ne[1]);
+        if (raw_packed) {
+            GGML_ASSERT(raw->ne[0] == table->ne[0] * n_heads && raw->ne[1] == n_tokens &&
+                    raw->nb[1] == (size_t) n_heads * rb);
+        } else {
+            GGML_ASSERT(rb == raw->nb[1] && (int64_t) nr == raw->ne[1]);
+        }
         uint8_t * dst = nullptr;
         const bool direct = raw->buffer && ggml_backend_buffer_is_host(raw->buffer);
         if (direct) {
@@ -3915,13 +4073,21 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
         if (!direct) {
             ggml_backend_tensor_set(raw, raw_buf.data(), 0, nr*rb);
         }
-        if (raw_iota.size() != nr) {
-            raw_iota.resize(nr);
-            for (size_t i = 0; i < nr; ++i) {
-                raw_iota[i] = (int32_t) i;
+        const size_t n_ids = raw_packed ? (size_t) n_tokens : nr;
+        if (raw_ids->buffer && ggml_backend_buffer_is_host(raw_ids->buffer)) {
+            int32_t * dst_ids = (int32_t *) raw_ids->data;
+            for (size_t i = 0; i < n_ids; ++i) {
+                dst_ids[i] = (int32_t) i;
             }
+        } else {
+            if (raw_iota.size() != n_ids) {
+                raw_iota.resize(n_ids);
+                for (size_t i = 0; i < n_ids; ++i) {
+                    raw_iota[i] = (int32_t) i;
+                }
+            }
+            ggml_backend_tensor_set(raw_ids, raw_iota.data(), 0, n_ids*sizeof(int32_t));
         }
-        ggml_backend_tensor_set(raw_ids, raw_iota.data(), 0, nr*sizeof(int32_t));
         return;
     }
 
@@ -4064,11 +4230,30 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
     ggml_tensor * table = model.ple_cache ? model.ple_cache->tensor : model.per_layer_tok_embd;
     ggml_tensor * emb = nullptr;
     // fork LLAMA_PLE_DECODE=1: prompt ubatches take rows the context decoded ahead on the host (same values)
+    const bool win_ple_packed = llama_q4s_win_enabled() &&
+            cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
+            !model.ple_cache &&
+            n_tokens >= 1 && n_tokens <= 16 &&
+            table && table->ne[0] == hparams.ple_head_dim &&
+            q4s_win_raw_get_rows_ok(table, table->ne[0] * n_heads) &&
+            ggml_row_size(table->type, table->ne[0] * n_heads) == (size_t) n_heads * ggml_row_size(table->type, table->ne[0]);
     if (ple_pf && ple_pf->decode_enabled() && !model.ple_cache && (uint32_t) n_tokens >= ple_pf->decode_min()) {
         ple_inp->emb_in = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, table->ne[0], n_heads * n_tokens);
         ggml_set_input(ple_inp->emb_in);
         emb = ple_inp->emb_in;
         res->add_input(std::move(ple_inp));
+    } else if (win_ple_packed) {
+        // [Q4S-WIN] Pack the n_heads raw quantized PLE rows of each token into one [ple_head_dim * n_heads, n_tokens]
+        // tensor so ne[0] is a multiple of QK_K (256) for IQ4_NL/MXFP4 and CUDA get_rows executes in split 0 (0 CPU splits).
+        ple_inp->raw = ggml_new_tensor_2d(ctx0, table->type, table->ne[0] * n_heads, n_tokens);
+        ggml_set_input(ple_inp->raw);
+        ple_inp->raw_ids = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
+        ggml_set_input(ple_inp->raw_ids);
+        ple_inp->raw_packed = true;
+        ggml_tensor * raw = ple_inp->raw;
+        ggml_tensor * ids = ple_inp->raw_ids;
+        res->add_input(std::move(ple_inp));
+        emb = ggml_get_rows(ctx0, raw, ids);
     } else if (!model.ple_cache && ple_raw_rows_ok(table)) {
         // fork LLAMA_PLE_RAW_ROWS=1 (opt-in): the host copies the rows as stored and the device expands them, so the
         // upload is the table's row size (90 B for the 160-wide IQ4_NL table) instead of 640 B of F32 per row, and

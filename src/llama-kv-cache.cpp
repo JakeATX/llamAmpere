@@ -4775,13 +4775,13 @@ bool llama_kv_cache::maintain_sj_kvarn_stream(llama_context * lctx, uint32_t str
     }
     const int64_t started = ggml_time_us();
     const uint32_t original_B = st.B;
-    // fork SEALQ (see below). Opt-in (port, default off): LLAMA_SJ_KVARN_SEAL_QUEUE=1 (or LLAMA_SELFCOMMIT=1 / GGML_CUDA_SELFCOMMIT=1 when unset); 0 = base waits.
+    // fork SEALQ (see below). Opt-in (port, default off): LLAMA_SJ_KVARN_SEAL_QUEUE=1 (or LLAMA_SELFCOMMIT=1 / LLAMA_Q4S_WIN=1 when unset); 0 = base waits.
     const bool seal_queue_env = []() -> bool {
         const char * e = getenv("LLAMA_SJ_KVARN_SEAL_QUEUE");
         if (e && e[0] != '\0') {
             return atoi(e) != 0;
         }
-        return llama_selfcommit_enabled();
+        return llama_selfcommit_enabled() || llama_q4s_win_enabled();
     }();
     if (!seal_queue_env) {
         // The current batch is already queued for timing, but has not computed yet.

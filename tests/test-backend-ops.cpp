@@ -18750,6 +18750,197 @@ struct test_selfcommit_upload_offset : public test_case {
     }
 };
 
+// [Q4S-WIN] Single-split (n_splits == 1) CUDA graph capture & replay test for staged raw quantized
+// tok_embd (Q5_K [2048, T]) + packed raw PLE (IQ4_NL [128*16=2048, T]) vs CPU unpacked get_rows.
+struct test_q4s_win : public test_case {
+    const int64_t n_tokens;
+    const int64_t n_heads;
+    const int64_t head_dim;
+    const int64_t n_embd;
+
+    ggml_tensor * t_out = nullptr;
+    bool          sched_verified = false;
+
+    test_q4s_win(int64_t n_tokens, int64_t n_heads = 16, int64_t head_dim = 128, int64_t n_embd = 2048)
+        : n_tokens(n_tokens), n_heads(n_heads), head_dim(head_dim), n_embd(n_embd) {}
+
+    std::string op_desc(ggml_tensor *) override { return "Q4S_WIN"; }
+    std::string vars() override { return VARS_TO_STR4(n_tokens, n_heads, head_dim, n_embd); }
+    double max_nmse_err() override { return 1e-5; }
+    bool run_whole_graph() override { return true; }
+    int graph_replays() override { return 2; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * tok_raw = ggml_new_tensor_2d(ctx, GGML_TYPE_Q5_K, n_embd, n_tokens);
+        ggml_tensor * ple_raw = ggml_new_tensor_2d(ctx, GGML_TYPE_IQ4_NL, head_dim * n_heads, n_tokens);
+        ggml_tensor * ids     = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_tokens);
+        ggml_set_name(tok_raw, "win_tok_raw");
+        ggml_set_name(ple_raw, "win_ple_raw");
+        ggml_set_name(ids,     "win_ids");
+        ggml_tensor * tok = ggml_get_rows(ctx, tok_raw, ids);
+        ggml_tensor * ple = ggml_get_rows(ctx, ple_raw, ids);
+        t_out = ggml_add(ctx, tok, ple);
+        ggml_set_output(t_out);
+        return t_out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE) {
+                continue;
+            }
+            if (t->type == GGML_TYPE_I32) {
+                std::vector<int32_t> iota((size_t) ggml_nelements(t));
+                for (size_t i = 0; i < iota.size(); ++i) {
+                    iota[i] = (int32_t) i;
+                }
+                ggml_backend_tensor_set(t, iota.data(), 0, iota.size() * sizeof(int32_t));
+            } else {
+                init_tensor_uniform(t, -1.0f, 1.0f);
+            }
+        }
+    }
+
+    bool verify_backend_result(ggml_backend_t backend) override {
+        if (sched_verified) {
+            return true;
+        }
+        sched_verified = true;
+
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        if (!reg || strcmp(ggml_backend_reg_name(reg), "CUDA") != 0) {
+            return true;
+        }
+
+        const int64_t n_vocab   = 32;
+        const int64_t n_ple_tbl = 128;
+        const int64_t ple_dim   = head_dim * n_heads;
+        GGML_ASSERT(ple_dim == n_embd);
+
+        ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        ggml_backend_t cpu = cpu_dev ? ggml_backend_dev_init(cpu_dev, nullptr) : nullptr;
+        if (!cpu) {
+            fprintf(stderr, "  Q4S_WIN: failed to init CPU backend\n");
+            return false;
+        }
+
+        // Build quantized host tables for tok_embd (Q5_K) and per_layer_tok_embd (IQ4_NL, 128-wide rows).
+        std::vector<float> tok_f32((size_t) (n_vocab * n_embd));
+        std::vector<float> ple_f32((size_t) (n_ple_tbl * head_dim));
+        for (size_t i = 0; i < tok_f32.size(); ++i) {
+            tok_f32[i] = sinf((float) i * 0.017f) * 0.75f;
+        }
+        for (size_t i = 0; i < ple_f32.size(); ++i) {
+            ple_f32[i] = cosf((float) i * 0.031f) * 0.65f;
+        }
+        const size_t tok_rb = ggml_row_size(GGML_TYPE_Q5_K, n_embd);
+        const size_t ple_rb = ggml_row_size(GGML_TYPE_IQ4_NL, head_dim);
+        GGML_ASSERT(ggml_row_size(GGML_TYPE_IQ4_NL, ple_dim) == (size_t) n_heads * ple_rb);
+
+        std::vector<uint8_t> tok_q((size_t) n_vocab * tok_rb);
+        std::vector<uint8_t> ple_q((size_t) n_ple_tbl * ple_rb);
+        for (int64_t r = 0; r < n_vocab; ++r) {
+            ggml_quantize_chunk(GGML_TYPE_Q5_K, tok_f32.data() + r * n_embd, tok_q.data() + (size_t) r * tok_rb, 0, 1, n_embd, nullptr);
+        }
+        for (int64_t r = 0; r < n_ple_tbl; ++r) {
+            ggml_quantize_chunk(GGML_TYPE_IQ4_NL, ple_f32.data() + r * head_dim, ple_q.data() + (size_t) r * ple_rb, 0, 1, head_dim, nullptr);
+        }
+
+        // Build a single-split scheduled graph with GPU weights so CUDA0 owns every op and CPU only holds GGML_TENSOR_FLAG_INPUT.
+        ggml_context * ctx_w = ggml_init({ 4 * ggml_tensor_overhead(), nullptr, true });
+        ggml_tensor * w_scale = ggml_new_tensor_1d(ctx_w, GGML_TYPE_F32, n_embd);
+        ggml_backend_buffer_t w_buf = ggml_backend_alloc_ctx_tensors(ctx_w, backend);
+        ggml_backend_buffer_set_usage(w_buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        std::vector<float> ones((size_t) n_embd, 1.0f);
+        ggml_backend_tensor_set(w_scale, ones.data(), 0, ones.size() * sizeof(float));
+
+        ggml_context * ctx_g = ggml_init({ 32 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true });
+        ggml_tensor * g_tok_raw = ggml_new_tensor_2d(ctx_g, GGML_TYPE_Q5_K, n_embd, n_tokens);
+        ggml_tensor * g_ple_raw = ggml_new_tensor_2d(ctx_g, GGML_TYPE_IQ4_NL, ple_dim, n_tokens);
+        ggml_tensor * g_ids     = ggml_new_tensor_1d(ctx_g, GGML_TYPE_I32, n_tokens);
+        ggml_set_input(g_tok_raw);
+        ggml_set_input(g_ple_raw);
+        ggml_set_input(g_ids);
+        ggml_tensor * g_tok = ggml_get_rows(ctx_g, g_tok_raw, g_ids);
+        ggml_tensor * g_ple = ggml_get_rows(ctx_g, g_ple_raw, g_ids);
+        ggml_tensor * g_sum = ggml_mul(ctx_g, ggml_add(ctx_g, g_tok, g_ple), w_scale);
+        ggml_set_output(g_sum);
+        ggml_cgraph * gf = ggml_new_graph(ctx_g);
+        ggml_build_forward_expand(gf, g_sum);
+
+        ggml_backend_t backends[2] = { backend, cpu };
+        ggml_backend_sched_t sched = ggml_backend_sched_new(backends, nullptr, 2, 1024, false, true);
+        bool ok = true;
+        if (!ggml_backend_sched_alloc_graph(sched, gf)) {
+            fprintf(stderr, "  Q4S_WIN: sched alloc failed\n");
+            ok = false;
+        }
+        const int n_splits = ok ? ggml_backend_sched_get_n_splits(sched) : -1;
+        if (ok && n_splits != 1) {
+            fprintf(stderr, "  Q4S_WIN: expected n_splits==1, got %d\n", n_splits);
+            ok = false;
+        }
+
+        // Replay 4 rounds with varying tokens/PLE rows and verify FMA-exact match (<= 1e-5) against CPU unpacked dequant.
+        const auto * tok_traits = ggml_get_type_traits(GGML_TYPE_Q5_K);
+        const auto * ple_traits = ggml_get_type_traits(GGML_TYPE_IQ4_NL);
+        std::vector<float> got((size_t) (n_tokens * n_embd));
+        std::vector<float> ref_tok((size_t) n_embd);
+        std::vector<float> ref_ple((size_t) head_dim);
+
+        std::vector<uint8_t> step_tok((size_t) n_tokens * tok_rb);
+        std::vector<uint8_t> step_ple((size_t) (n_tokens * n_heads) * ple_rb);
+        std::vector<int32_t> step_ids((size_t) n_tokens);
+        for (int round = 0; ok && round < 4; ++round) {
+            for (int64_t t = 0; t < n_tokens; ++t) {
+                const int64_t tr = (round * 7 + t * 5) % n_vocab;
+                std::memcpy(step_tok.data() + (size_t) t * tok_rb, tok_q.data() + (size_t) tr * tok_rb, tok_rb);
+                for (int64_t h = 0; h < n_heads; ++h) {
+                    const int64_t pr = (round * 19 + t * 13 + h * 3) % n_ple_tbl;
+                    std::memcpy(step_ple.data() + ((size_t) t * (size_t) n_heads + (size_t) h) * ple_rb,
+                            ple_q.data() + (size_t) pr * ple_rb, ple_rb);
+                }
+                step_ids[t] = (int32_t) t;
+            }
+            ggml_backend_tensor_set(g_tok_raw, step_tok.data(), 0, step_tok.size());
+            ggml_backend_tensor_set(g_ple_raw, step_ple.data(), 0, step_ple.size());
+            ggml_backend_tensor_set(g_ids,     step_ids.data(), 0, step_ids.size() * sizeof(int32_t));
+            if (ggml_backend_sched_graph_compute(sched, gf) != GGML_STATUS_SUCCESS) {
+                fprintf(stderr, "  Q4S_WIN: sched compute failed on round %d\n", round);
+                ok = false;
+                break;
+            }
+            ggml_backend_tensor_get(g_sum, got.data(), 0, got.size() * sizeof(float));
+            for (int64_t t = 0; t < n_tokens && ok; ++t) {
+                const int64_t tr = (round * 7 + t * 5) % n_vocab;
+                tok_traits->to_float(tok_q.data() + (size_t) tr * tok_rb, ref_tok.data(), n_embd);
+                for (int64_t h = 0; h < n_heads && ok; ++h) {
+                    const int64_t pr = (round * 19 + t * 13 + h * 3) % n_ple_tbl;
+                    ple_traits->to_float(ple_q.data() + (size_t) pr * ple_rb, ref_ple.data(), head_dim);
+                    for (int64_t d = 0; d < head_dim; ++d) {
+                        const int64_t c = h * head_dim + d;
+                        const float want = ref_tok[(size_t) c] + ref_ple[(size_t) d];
+                        const float gval = got[(size_t) (t * n_embd + c)];
+                        if (fabsf(gval - want) > 1e-5f) {
+                            fprintf(stderr, "  Q4S_WIN: mismatch round=%d t=%lld h=%lld d=%lld got=%.7g want=%.7g\n",
+                                    round, (long long) t, (long long) h, (long long) d, gval, want);
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        ggml_backend_sched_free(sched);
+        ggml_free(ctx_g);
+        ggml_backend_buffer_free(w_buf);
+        ggml_free(ctx_w);
+        ggml_backend_free(cpu);
+        return ok;
+    }
+};
+
 // [SMALLGEMV] Constant-trip-count K=2048 small GEMV tests (GGML_CUDA_SMALLGEMV=1).
 // Covers router (2048 -> 256, BF16-exact F32 order), standalone gate row (2048 -> 1, F32),
 // fused shared-expert gate (K = 2048, E = 2048 / 777), T = 1..4 engagement + T = 5..8 fallback,
@@ -27149,7 +27340,7 @@ struct test_q4p_side : public test_case {
 
     std::string op_desc(ggml_tensor *) override { return "Q4P_SIDE"; }
     std::string vars() override { return VARS_TO_STR5(mode, n_tokens, n_seqs, w_type, split_in); }
-    size_t max_tensors() override { return 256; }
+    size_t max_tensors() override { return 512; }
     bool run_whole_graph() override { return true; }
     bool handles_skipped_ids() override { return true; } // ids come from argsort_top_k (always valid, never -1)
     bool dump_hash() override { return true; }
@@ -35959,6 +36150,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_selfcommit_upload_offset(2048,   17,       16));
     test_cases.emplace_back(new test_selfcommit_upload_offset(8192,   6249,     1));
     test_cases.emplace_back(new test_selfcommit_upload_offset(131072, 6249 * 16, 16));
+    test_cases.emplace_back(new test_q4s_win(1));
+    test_cases.emplace_back(new test_q4s_win(4));
+    test_cases.emplace_back(new test_q4s_win(16, 16, 160, 2560));
     // [SMALLGEMV] Constant-trip-count K=2048 small GEMVs for router (256 rows) & shared-expert gate (1 row) at T=1..4 (+ T=5..8 fallback)
     for (int64_t nt = 1; nt <= 8; ++nt) {
         test_cases.emplace_back(new test_small_gemv_router(GGML_TYPE_BF16, 256, nt));

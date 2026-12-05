@@ -96,7 +96,7 @@ public:
     uint32_t get_compact_capacity() const { return compact_capacity; }
     ggml_tensor * get_pool_storage(int32_t il) const;
 
-    // Persistent device k-pool map tables (LLAMA_SELFCOMMIT=1 / GGML_CUDA_SELFCOMMIT=1, opt-in).
+    // Persistent device k-pool map tables (LLAMA_SELFCOMMIT=1 / LLAMA_Q4S_WIN=1, opt-in).
     int                get_selfcommit_mode() const { return selfcommit_mode; }
     bool               has_dev_kpool()       const { return dev_kpool_buffer != nullptr && dev_pool_cells != nullptr && dev_pool_idxs != nullptr && ggml_backend_buffer_get_base(dev_kpool_buffer.get()) != nullptr; }
     ggml_backend_dev_t get_dev_kpool_dev()   const { return dev_kpool_dev; }
@@ -104,6 +104,8 @@ public:
     ggml_tensor      * get_dev_pool_cells()  const { return dev_pool_cells; }
     ggml_tensor      * get_dev_pool_idxs()   const { return dev_pool_idxs; }
     uint64_t           get_kpool_reset_gen() const { return kpool_reset_gen; }
+    uint32_t           get_kpool_seq_dirty_from(llama_seq_id s) const { return kpool_seq_dirty_from[s]; }
+    void               kpool_seq_dirty_clear() { kpool_seq_dirty_from.fill(UINT32_MAX); }
 
     struct dev_kpool_sync_state;
     dev_kpool_sync_state & get_dev_kpool_sync();
@@ -171,6 +173,11 @@ private:
     ggml_tensor *           dev_pool_cells   = nullptr;
     ggml_tensor *           dev_pool_idxs    = nullptr;
     uint64_t                kpool_reset_gen  = 1;
+    std::array<uint32_t, LLAMA_MAX_SEQ> kpool_seq_dirty_from = [] {
+        std::array<uint32_t, LLAMA_MAX_SEQ> a;
+        a.fill(UINT32_MAX);
+        return a;
+    }();
     std::unique_ptr<dev_kpool_sync_state> dev_kpool_sync;
 
     // the indexer cache holds one key head per layer, so it needs its own hparams:
