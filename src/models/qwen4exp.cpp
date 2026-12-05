@@ -1598,7 +1598,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
             const char * value = std::getenv("LLAMA_MTP_EH_BATCH");
             return value != nullptr && std::strcmp(value, "1") == 0;
         }();
-        const bool eh_batched = batch_eh && n_tokens > 1 && ggml_is_contiguous(eh_input);
+        const bool eh_batched = (batch_eh || mtp_layer.nextn.eh_proj->type == GGML_TYPE_Q8_0) && n_tokens > 1 && ggml_is_contiguous(eh_input);
         if (eh_batched) {
             eh_input = ggml_reshape_2d(ctx0, eh_input, 2*n_embd, hc*n_tokens);
         }
@@ -2156,7 +2156,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
 
         auto build_proj = [&](ggml_tensor * token, ggml_tensor * hidden, int64_t width) {
             ggml_tensor * eh_in = build_eh_input(token, hidden, width);
-            const bool flat_eh = cparams.mtp_chain_merge && width > 1 && ggml_is_contiguous(eh_in);
+            const bool flat_eh = (cparams.mtp_chain_merge || layer.nextn.eh_proj->type == GGML_TYPE_Q8_0) && width > 1 && ggml_is_contiguous(eh_in);
             if (flat_eh) {
                 eh_in = ggml_reshape_2d(ctx0, eh_in, 2*n_embd, hc*width);
             }
@@ -2441,7 +2441,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
         const char * value = std::getenv("LLAMA_MTP_EH_BATCH");
         return value != nullptr && std::strcmp(value, "1") == 0;
     }();
-    const bool eh_batched = batch_eh && kv_only && n_tokens > 1;
+    const bool eh_batched = ((batch_eh && kv_only) || layer.nextn.eh_proj->type == GGML_TYPE_Q8_0) && n_tokens > 1 && ggml_is_contiguous(eh_input);
     if (eh_batched) {
         GGML_ASSERT(ggml_is_contiguous(eh_input));
         eh_input = ggml_reshape_2d(ctx0, eh_input, 2*n_embd, hc*n_tokens);
