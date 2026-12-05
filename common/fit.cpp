@@ -153,11 +153,9 @@ std::vector<size_t> common_fit_vram_targets(const common_params & params, size_t
         return targets;
     }
     constexpr size_t stock_margin = size_t(1024) << 20;
-    // fork (ELASTICMEM): the shared elastic SJ-KVaRN pool (--kv-unified with several slots) keeps its own runtime reserve
-    // (LLAMA_ELASTIC_KV_KEEP_MIB, written from the fit margin), so the 1024 MiB multi-slot floor would be counted twice
-    const bool elastic_pool = params.kv_unified && params.sj_kvarn_bits_k > 0 && params.sj_kvarn_bits_v > 0 &&
-            llama_elastic_kv_mu_enabled();
-    if (n_seq_max > 1 && !elastic_pool) {
+    // The shared elastic SJ-KVaRN pool (--kv-unified with several slots) also keeps the fit margin as its runtime reserve
+    // (LLAMA_ELASTIC_KV_KEEP_MIB); the 1024 MiB floor stays there too, because the fit cannot tell whether the pool starts.
+    if (n_seq_max > 1) {
         // 4u x64K SJ fit with 465 MiB left and peaked at 23,848 MiB. T88-ASYM-4U100K-24ink/u4.d100k.B.p1 fit with 529 MiB left and peaked at 23,765 MiB.
         // Leave at least 1024 MiB per device to target a peak at or below 23,552 MiB on a 24 GiB card.
         for (size_t & target : targets) {
@@ -1357,8 +1355,8 @@ static void common_params_fit_impl(
             (!mparams->tensor_buft_overrides || !mparams->tensor_buft_overrides[0].pattern) &&
             (mparams->n_gpu_layers < 0 || mparams->n_gpu_layers >= int32_t(hp_ngl)) &&
             (!moe_cache || !moe_cache->mode_explicit || moe_cache->mode == COMMON_MOE_CACHE_MODE_OFF);
-    // fork (ELASTICMEM): with the shared elastic SJ-KVaRN pool the boot-share step-down below runs first; partial expert
-    // placement would return before it with experts in host RAM that a smaller share could have kept on the card
+    // fork (ELASTICMEM): with the shared elastic SJ-KVaRN pool (--kv-unified, several slots) the fit keeps the RC's order
+    // (stock probe, then the pool's boot-share step-down); partial expert placement is not combined with the pool yet
     const uint32_t n_par_elastic = cparams->n_parallel > 0 ? cparams->n_parallel : cparams->n_seq_max;
     const bool elastic_pool = cparams->kv_unified && n_par_elastic > 1 && cparams->sj_kvarn_bits_k > 0 &&
             cparams->sj_kvarn_bits_v > 0 && llama_elastic_kv_mu_enabled();

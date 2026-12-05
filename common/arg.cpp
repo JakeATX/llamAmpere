@@ -1453,8 +1453,9 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         // windows until the fit counts the draft KV (backlog DRAFTCAP-FIT).
         const bool card_ok = params.card_preset.empty() || string_starts_with(params.card_preset, "24");
         // fork (ELASTICMEM): keep the floor draft window for --spec-draft-window-max only when the paged MU elastic
-        // pool is active on a single GPU (auto -np resolves to n_parallel=4 and kv_unified=true in server.cpp).
-        const bool mu_pool_on = (params.n_parallel < 0 || (params.n_parallel > 1 && params.kv_unified)) &&
+        // pool is active on a single GPU. It needs a unified KV: auto -np is unified only with --kv-unified / --slot-ctx /
+        // --kv-unified-per-slot (kv_unified_for_auto_slots), since auto slots split the context per slot by default.
+        const bool mu_pool_on = n_parallel > 1 && kv_unified &&
                 params.sj_kvarn_bits_k > 0 && params.sj_kvarn_bits_v > 0 &&
                 llama_elastic_kv_mu_enabled();
         auto is_single_gpu = [&]() -> bool {
