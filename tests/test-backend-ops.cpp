@@ -43640,6 +43640,219 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_q4f_mtp_hc(2048, 256, 1, true,  true));
     test_cases.emplace_back(new test_q4f_mtp_hc( 512, 512, 4, true,  false));
 
+    // [Q4F-Q8P-FAST] Opt-in 0-ULP planar Q8_0 speedups:
+    //   mode=0: GGML_CUDA_Q4F_Q8P_GLU=1     (fused gate+up+SwiGLU at T=2..8, both node orders)
+    //   mode=1: GGML_CUDA_Q4F_Q8P_MMGV24=1  (grouped Q+K+V at T=2..4)
+    //   mode=2: GGML_CUDA_Q4F_Q8P_NOSPILL=1 (spill-free k_q8p_mmv launch bounds)
+    struct test_q4f_q8p_fast : public test_case {
+        const int     mode;
+        const int64_t K;
+        const int64_t M;
+        const int64_t T;
+        const bool    up_first;
+
+        ggml_tensor * w0  = nullptr;
+        ggml_tensor * w1  = nullptr;
+        ggml_tensor * w2  = nullptr;
+        ggml_tensor * g_t = nullptr;
+        ggml_tensor * u_t = nullptr;
+        ggml_tensor * q_t = nullptr;
+        ggml_tensor * k_t = nullptr;
+        ggml_tensor * v_t = nullptr;
+        ggml_tensor * out = nullptr;
+
+        test_q4f_q8p_fast(int mode, int64_t K, int64_t M, int64_t T, bool up_first = false)
+            : mode(mode), K(K), M(M), T(T), up_first(up_first) {}
+
+        std::string op_desc(ggml_tensor *) override { return "Q4F_Q8P_FAST"; }
+        std::string vars() override {
+            return VARS_TO_STR5(mode, K, M, T, up_first);
+        }
+        bool run_whole_graph() override { return true; }
+        double max_nmse_err() override { return 5e-4; }
+
+        void initialize_tensors(ggml_context * ctx) override {
+            for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+                if (t->op != GGML_OP_NONE) {
+                    continue;
+                }
+                if (t->type == GGML_TYPE_Q8_0) {
+                    init_tensor_uniform(t, -0.25f, 0.25f);
+                } else {
+                    init_tensor_uniform(t, -1.0f, 1.0f);
+                }
+            }
+        }
+
+        ggml_tensor * build_graph(ggml_context * ctx) override {
+            w0 = w1 = w2 = g_t = u_t = q_t = k_t = v_t = out = nullptr;
+            ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, T);
+            ggml_set_name(x, "x");
+            if (mode == 0) {
+                w0 = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, K, M);
+                w1 = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, K, M);
+                ggml_set_name(w0, "w_gate");
+                ggml_set_name(w1, "w_up");
+                g_t = ggml_mul_mat(ctx, w0, x);
+                u_t = ggml_mul_mat(ctx, w1, x);
+                out = ggml_swiglu_split(ctx, g_t, u_t);
+                ggml_set_name(out, "out");
+                return out;
+            }
+            if (mode == 1) {
+                w0 = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, K, M);
+                w1 = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, K, 512);
+                w2 = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, K, 512);
+                ggml_set_name(w0, "wq");
+                ggml_set_name(w1, "wk");
+                ggml_set_name(w2, "wv");
+                q_t = ggml_mul_mat(ctx, w0, x);
+                k_t = ggml_mul_mat(ctx, w1, x);
+                v_t = ggml_mul_mat(ctx, w2, x);
+                ggml_tensor * qk = ggml_concat(ctx, q_t, k_t, 0);
+                out = ggml_concat(ctx, qk, v_t, 0);
+                ggml_set_name(out, "out");
+                return out;
+            }
+            w0  = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, K, M);
+            ggml_set_name(w0, "w0");
+            out = ggml_mul_mat(ctx, w0, x);
+            ggml_set_name(out, "out");
+            return out;
+        }
+
+        bool verify_backend_result(ggml_backend_t backend) override {
+            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+            using repack_fn = bool (*)(ggml_tensor *, int, bool);
+            using planar_fn = bool (*)(const ggml_tensor *);
+            using fc_fn     = int64_t (*)(ggml_backend_t, const char *);
+            auto repack_test = reg ? (repack_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_q8p_repack_test") : nullptr;
+            auto is_planar   = reg ? (planar_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_q8p_is_planar") : nullptr;
+            auto fcount      = reg ? (fc_fn)     ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_fusion_count") : nullptr;
+            if (!repack_test || !is_planar || !fcount) {
+                return true;
+            }
+            if (w0 == nullptr || out == nullptr) {
+                return false;
+            }
+
+            const size_t n_out = (size_t) ggml_nelements(out);
+            std::vector<float> ref_cuda(n_out);
+            ggml_backend_tensor_get(out, ref_cuda.data(), 0, n_out * sizeof(float));
+
+            ggml_tensor * ws[3] = { w0, w1, w2 };
+            for (ggml_tensor * w : ws) {
+                if (w != nullptr && (!repack_test(w, -1, false) || !is_planar(w))) {
+                    fprintf(stderr, "Q4F_Q8P_FAST(%s): repack_test failed\n", vars().c_str());
+                    return false;
+                }
+            }
+
+            const char * fc_name = nullptr;
+            if (mode == 0) {
+                const char * e = getenv("GGML_CUDA_Q4F_Q8P_GLU");
+                if (e != nullptr && atoi(e) != 0) {
+                    fc_name = "q4f_q8p_glu";
+                }
+            } else if (mode == 1) {
+                const char * e = getenv("GGML_CUDA_Q4F_Q8P_MMGV24");
+                if (e != nullptr && atoi(e) != 0) {
+                    fc_name = "q4f_q8p_mmgv24";
+                }
+            } else if (mode == 2) {
+                const char * e = getenv("GGML_CUDA_Q4F_Q8P_NOSPILL");
+                if (e != nullptr && atoi(e) != 0) {
+                    fc_name = "q4f_q8p_nospill";
+                }
+            }
+            const int64_t c0 = fc_name ? fcount(backend, fc_name) : 0;
+
+            std::vector<float> h_nan(n_out, std::numeric_limits<float>::quiet_NaN());
+            for (int rep = 0; rep < 2; ++rep) {
+                ggml_backend_tensor_set(out, h_nan.data(), 0, n_out * sizeof(float));
+                ggml_init_params gip = { ggml_graph_overhead_custom(64, false), nullptr, true };
+                ggml_context * gctx = ggml_init(gip);
+                ggml_cgraph * gf = ggml_new_graph_custom(gctx, 64, false);
+                if (mode == 0) {
+                    ggml_tensor * first  = up_first ? u_t : g_t;
+                    ggml_tensor * second = up_first ? g_t : u_t;
+                    ggml_build_forward_expand(gf, first);
+                    ggml_build_forward_expand(gf, second);
+                    ggml_build_forward_expand(gf, out);
+                    if (gf->n_nodes < 3 || gf->nodes[0] != first || gf->nodes[1] != second || gf->nodes[2] != out) {
+                        fprintf(stderr, "Q4F_Q8P_FAST(%s): unexpected GLU node order\n", vars().c_str());
+                        ggml_free(gctx);
+                        return false;
+                    }
+                } else if (mode == 1) {
+                    ggml_build_forward_expand(gf, q_t);
+                    ggml_build_forward_expand(gf, k_t);
+                    ggml_build_forward_expand(gf, v_t);
+                    ggml_build_forward_expand(gf, out);
+                } else {
+                    ggml_build_forward_expand(gf, out);
+                }
+                const ggml_status st = ggml_backend_graph_compute(backend, gf);
+                ggml_backend_synchronize(backend);
+                ggml_free(gctx);
+                if (st != GGML_STATUS_SUCCESS) {
+                    fprintf(stderr, "Q4F_Q8P_FAST(%s): planar compute rep=%d failed\n", vars().c_str(), rep);
+                    return false;
+                }
+            }
+
+            const int64_t c1 = fc_name ? fcount(backend, fc_name) : 0;
+            if (fc_name != nullptr && (c1 - c0) < 2) {
+                fprintf(stderr, "Q4F_Q8P_FAST(%s): fusion '%s' did not fire twice (dc=%lld)\n",
+                        vars().c_str(), fc_name, (long long) (c1 - c0));
+                return false;
+            }
+
+            std::vector<float> got_planar(n_out);
+            ggml_backend_tensor_get(out, got_planar.data(), 0, n_out * sizeof(float));
+            const char * q8tc_env = getenv("GGML_CUDA_Q8TC");
+            const bool q8tc_on = q8tc_env != nullptr && atoi(q8tc_env) != 0 && T >= 4 && T <= 8;
+            if (!q8tc_on) {
+                for (size_t i = 0; i < n_out; ++i) {
+                    uint32_t a_bits = 0, b_bits = 0;
+                    memcpy(&a_bits, &ref_cuda[i], sizeof(uint32_t));
+                    memcpy(&b_bits, &got_planar[i], sizeof(uint32_t));
+                    if (a_bits != b_bits) {
+                        fprintf(stderr, "Q4F_Q8P_FAST(%s): bit diff at %zu: ref=%.8g (0x%08x) got=%.8g (0x%08x)\n",
+                                vars().c_str(), i, ref_cuda[i], a_bits, got_planar[i], b_bits);
+                        return false;
+                    }
+                }
+            } else {
+                const double e = nmse(ref_cuda.data(), got_planar.data(), n_out);
+                if (e > max_nmse_err()) {
+                    fprintf(stderr, "Q4F_Q8P_FAST(%s): Q8TC nmse=%.6g > %.6g\n", vars().c_str(), e, max_nmse_err());
+                    return false;
+                }
+            }
+            return true;
+        }
+    };
+    for (int64_t nt : { 2, 3, 4, 5, 8 }) {
+        test_cases.emplace_back(new test_q4f_q8p_fast(0, 2048,  512, nt, nt % 2 == 1));
+    }
+    test_cases.emplace_back(new test_q4f_q8p_fast(0, 2048, 2048, 3, false));
+    test_cases.emplace_back(new test_q4f_q8p_fast(0,  512,  512, 4, true));
+    test_cases.emplace_back(new test_q4f_q8p_fast(0, 2304, 2049, 6, false));
+    test_cases.emplace_back(new test_q4f_q8p_fast(0,  512, 1500, 7, true));
+    test_cases.emplace_back(new test_q4f_q8p_fast(0, 5120,  512, 2, false));
+    for (int64_t nt : { 2, 3, 4 }) {
+        test_cases.emplace_back(new test_q4f_q8p_fast(1, 2048, 8192, nt, false));
+    }
+    test_cases.emplace_back(new test_q4f_q8p_fast(2, 2048, 8192, 2, false));
+    test_cases.emplace_back(new test_q4f_q8p_fast(2, 2048, 8192, 4, false));
+    test_cases.emplace_back(new test_q4f_q8p_fast(2, 2048, 8192, 7, false));
+    test_cases.emplace_back(new test_q4f_q8p_fast(2, 2048, 8192, 8, false));
+    test_cases.emplace_back(new test_q4f_q8p_fast(2, 2048, 2048, 6, false));
+    test_cases.emplace_back(new test_q4f_q8p_fast(2, 2048, 2048, 8, false));
+    test_cases.emplace_back(new test_q4f_q8p_fast(2, 2048,  512, 6, false));
+    test_cases.emplace_back(new test_q4f_q8p_fast(2, 2048,  512, 8, false));
+
     // [Q4P_ROUND] Single-split CUDA pinned-host GET_ROWS inside multi-step chained MTP graphs (T = 1..8, n_chain = 1..4)
     for (int64_t nt : { 1, 2, 4, 8 }) {
         test_cases.emplace_back(new test_q4p_round(GGML_TYPE_Q6_K, 2048, 256, nt, 4));

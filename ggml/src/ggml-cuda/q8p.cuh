@@ -97,3 +97,7 @@ struct ggml_cuda_q8p_counters {
     int64_t active_tensors;
 };
 ggml_cuda_q8p_counters ggml_cuda_q8p_get_counters();
+
+// [Q4F-Q8P-NOSPILL] Opt-in spill-free launch bounds for k_q8p_mmv (GGML_CUDA_Q4F_Q8P_NOSPILL=1, default off).
+bool    ggml_cuda_q4f_q8p_nospill_enabled();
+int64_t ggml_cuda_q4f_q8p_nospill_count();

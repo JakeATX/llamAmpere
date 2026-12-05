@@ -80,6 +80,7 @@ std::atomic<int64_t>                        g_q8p_decode_launches{0};
 std::atomic<int64_t>                        g_q8p_fused_t1_launches{0};
 std::atomic<int64_t>                        g_q8p_mmq_launches{0};
 std::atomic<int64_t>                        g_q8p_dequant_launches{0};
+std::atomic<int64_t>                        g_q4f_q8p_nospill_launches{0};
 
 constexpr size_t Q8P_SMEM_ROW_MAX = 45056; // 44 KiB <= 48 KiB default SMEM per CTA (K <= 42240)
 
@@ -224,16 +225,29 @@ static void q8p_set_l1_carveout_t() {
     };
     // Regime 1 (small M <= 768)
     set_l1((const void *) k_q8p_mmv<T, 1, 1, 8, 16>);
+    if constexpr (T >= 6) {
+        set_l1((const void *) k_q8p_mmv<T, 1, 1, 2, 16>);
+    }
     // Regime 2a (medium M <= 3072) & Regime 2b (large M > 3072)
     if constexpr (T <= 2) {
         set_l1((const void *) k_q8p_mmv<T, 2, 1, 2, 16>);
         set_l1((const void *) k_q8p_mmv<T, 2, 2, 2, 16>);
+        if constexpr (T == 2) {
+            set_l1((const void *) k_q8p_mmv<2, 2, 2, 2, 12>);
+        }
     } else if constexpr (T <= 4) {
         set_l1((const void *) k_q8p_mmv<T, 3, 1, 2, 16>);
         set_l1((const void *) k_q8p_mmv<T, 3, 2, 1, 12>);
+        if constexpr (T == 4) {
+            set_l1((const void *) k_q8p_mmv<4, 3, 2, 1, 10>);
+        }
     } else {
         set_l1((const void *) k_q8p_mmv<T, 3, 1, 2, 16>);
         set_l1((const void *) k_q8p_mmv<T, 3, 2, 1, 10>);
+        if constexpr (T >= 6) {
+            set_l1((const void *) k_q8p_mmv<T, 2, 1, 2, 16>);
+            set_l1((const void *) k_q8p_mmv<T, 2, 2, 1, 8>);
+        }
     }
 }
 
@@ -261,19 +275,55 @@ static void q8p_launch_cfg(q8a16_args & a, const int nb, const int64_t total_row
     // - Small M (<= 768: 64x2048, 260x8192, 512x2048): RW=1, NW=1, HOIST=8 rolling prefetch -> max active SMs & >= 6 KB/SM in flight.
     // - Medium M (769..3072: 2048x512, 2048x2048, 2048x4096): NW=1 (1.00 wave, zero tail), HOIST=2, RW=2 (T=1..2) / RW=3 (T=3..8).
     // - Large M (> 3072: 8192x2048): NW=2 (unlocks 20-32 warps/SM past 16-block/SM cap), RW=2 H=2 (T=1..2) / RW=3 H=1 (T=3..8).
+    const bool nospill = ggml_cuda_q4f_q8p_nospill_enabled();
     if (total_rows <= 768) {
+        if constexpr (T >= 6) {
+            if (nospill) {
+                q8p_launch_one<T, 1, 1, 2, 16>(a, nb, stream);
+                g_q4f_q8p_nospill_launches.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+        }
         q8p_launch_one<T, 1, 1, 8, 16>(a, nb, stream);
     } else if (total_rows <= 3072) {
         if constexpr (T <= 2) {
             q8p_launch_one<T, 2, 1, 2, 16>(a, nb, stream);
+        } else if constexpr (T >= 6) {
+            if (nospill) {
+                q8p_launch_one<T, 2, 1, 2, 16>(a, nb, stream);
+                g_q4f_q8p_nospill_launches.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+            q8p_launch_one<T, 3, 1, 2, 16>(a, nb, stream);
         } else {
             q8p_launch_one<T, 3, 1, 2, 16>(a, nb, stream);
         }
     } else {
-        if constexpr (T <= 2) {
-            q8p_launch_one<T, 2, 2, 2, 16>(a, nb, stream);
-        } else if constexpr (T <= 4) {
-            q8p_launch_one<T, 3, 2, 1, 12>(a, nb, stream);
+        if constexpr (T == 2) {
+            if (nospill) {
+                q8p_launch_one<2, 2, 2, 2, 12>(a, nb, stream);
+                g_q4f_q8p_nospill_launches.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+            q8p_launch_one<2, 2, 2, 2, 16>(a, nb, stream);
+        } else if constexpr (T == 1) {
+            q8p_launch_one<1, 2, 2, 2, 16>(a, nb, stream);
+        } else if constexpr (T == 4) {
+            if (nospill) {
+                q8p_launch_one<4, 3, 2, 1, 10>(a, nb, stream);
+                g_q4f_q8p_nospill_launches.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+            q8p_launch_one<4, 3, 2, 1, 12>(a, nb, stream);
+        } else if constexpr (T == 3) {
+            q8p_launch_one<3, 3, 2, 1, 12>(a, nb, stream);
+        } else if constexpr (T >= 7) {
+            if (nospill) {
+                q8p_launch_one<T, 2, 2, 1, 8>(a, nb, stream);
+                g_q4f_q8p_nospill_launches.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+            q8p_launch_one<T, 3, 2, 1, 10>(a, nb, stream);
         } else {
             q8p_launch_one<T, 3, 2, 1, 10>(a, nb, stream);
         }
@@ -744,6 +794,18 @@ ggml_cuda_q8p_counters ggml_cuda_q8p_get_counters() {
     return c;
 }
 
+bool ggml_cuda_q4f_q8p_nospill_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_Q4F_Q8P_NOSPILL");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return on;
+}
+
+int64_t ggml_cuda_q4f_q8p_nospill_count() {
+    return g_q4f_q8p_nospill_launches.load(std::memory_order_relaxed);
+}
+
 #else // HIP / MUSA stubs
 
 bool     ggml_cuda_q8p_active() { return false; }
@@ -770,5 +832,7 @@ void ggml_cuda_q8p_dequantize(const ggml_tensor *, void *, ggml_type, cudaStream
     GGML_ABORT("q8p: unsupported on HIP/MUSA");
 }
 ggml_cuda_q8p_counters ggml_cuda_q8p_get_counters() { return {}; }
+bool    ggml_cuda_q4f_q8p_nospill_enabled() { return false; }
+int64_t ggml_cuda_q4f_q8p_nospill_count() { return 0; }
 
 #endif

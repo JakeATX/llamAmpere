@@ -144,6 +144,7 @@
 #include "ggml-cuda/ew-q4p.cuh"
 #include "ggml-cuda/gdn-q4p.cuh"
 #include "ggml-cuda/hc-mega-q4f.cuh"
+#include "ggml-cuda/q8p-glu-q4f.cuh"
 #include "ggml-cuda/moeg-q4p.cuh"
 #include "ggml-cuda/mtp-draft-fast.cuh"
 #include "ggml-cuda/set.cuh"
@@ -13768,6 +13769,50 @@ static int ggml_cuda_try_ai8h_swiglu(ggml_backend_cuda_context & ctx, ggml_cgrap
     return ggml_cuda_ai8a16_swiglu(ctx, gw, uw, src1, glu) ? 2 : 0;
 }
 
+// [Q4F-Q8P-GLU] Opt-in fused planar Q8_0 gate + up + SwiGLU for T = 2..8 (GGML_CUDA_Q4F_Q8P_GLU=1, default off).
+// Stream-independent (zero scratch/SMEM/shared-cache), so it engages on both Stream 0 and [VSHX] Stream 1.
+static int ggml_cuda_try_q4f_q8p_glu(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i) {
+    if (!ggml_cuda_q4f_q8p_glu_enabled() || !ggml_cuda_q8p_active()) {
+        return 0;
+    }
+    if (!ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU }, { i + 2 })) {
+        return 0;
+    }
+    ggml_tensor * glu  = cgraph->nodes[i + 2];
+    ggml_tensor * gate = glu->src[0];
+    ggml_tensor * up   = glu->src[1];
+    const bool ok = (gate == cgraph->nodes[i] && up == cgraph->nodes[i + 1]) ||
+                    (gate == cgraph->nodes[i + 1] && up == cgraph->nodes[i]);
+    if (!ok || ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || ggml_get_op_params_i32(glu, 1) != 0) {
+        return 0;
+    }
+    if (gate->src[1] != up->src[1] || ggml_get_op_params_i32(gate, 1) != 0 || ggml_get_op_params_i32(up, 1) != 0) {
+        return 0;
+    }
+    if (((gate->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) || ((up->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) ||
+            ((glu->flags & GGML_TENSOR_FLAG_COMPUTE) == 0)) {
+        return 0;
+    }
+    const ggml_tensor * gw   = gate->src[0];
+    const ggml_tensor * uw   = up->src[0];
+    const ggml_tensor * src1 = gate->src[1];
+    if (gw == nullptr || uw == nullptr || src1 == nullptr ||
+            gw->type != GGML_TYPE_Q8_0 || uw->type != GGML_TYPE_Q8_0 ||
+            src1->ne[1] < 2 || src1->ne[1] > 8 || src1->ne[2] != 1 || src1->ne[3] != 1) {
+        return 0;
+    }
+    const auto buft = ggml_backend_cuda_buffer_type(ctx.device);
+    if (!gw->buffer || gw->buffer->buft != buft || ggml_backend_buffer_get_usage(gw->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE ||
+            !uw->buffer || uw->buffer->buft != buft || ggml_backend_buffer_get_usage(uw->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+        return 0;
+    }
+    int out_nodes[] = { i + 2 };
+    if (ink_overlap(glu, src1) || !ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, out_nodes, 1)) {
+        return 0;
+    }
+    return ggml_cuda_q4f_q8p_glu_launch(ctx, gw, uw, src1, glu) ? 2 : 0;
+}
+
 // T=1 grouped AI8H MUL_MAT: 2..8 consecutive AI8H matmuls sharing one f32 src1 -> 1 kernel launch
 static int ggml_cuda_try_ai8h_group(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i) {
     ggml_tensor * a = cgraph->nodes[i];
@@ -15276,12 +15321,23 @@ static int ggml_cuda_try_fuse_ink_mix_norm(ggml_backend_cuda_context * ctx, ggml
     return last - i;
 }
 
+// [Q4F-Q8P-MMGV24] Opt-in extension of INKGLUE MMGV grouping to T = 2..4 for Q8A16/Q8P (e.g. Qwen4 QSA Q/K/V).
+static std::atomic<int64_t> g_q4f_q8p_mmgv24_count{0};
+
+static bool ggml_cuda_q4f_q8p_mmgv24_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_Q4F_Q8P_MMGV24");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return on;
+}
+
 // MUL_MAT x n (2..8) back to back on one f32 activation, Q8_0 weights, one column, plain MMVQ route -> one grouped
 // MMVQ launch (bit-identical; the model orders the products sharing an input next to each other).
 // GGML_CUDA_INKGLUE_MMG=0 = off
 static int ggml_cuda_try_fuse_ink_mmgroup(ggml_backend_cuda_context * ctx, ggml_cgraph * cgraph, int i) {
-    // [MMGV] (INKGLUE) the same at verify widths: a src1 of 5..8 columns, grouped by ggml_cuda_mul_mat_vec_q_group_nc.
-    // GGML_CUDA_INKGLUE_MMGV=0 = off
+    // [MMGV] (INKGLUE) the same at verify widths: a src1 of 5..8 columns (or 2..4 when GGML_CUDA_Q4F_Q8P_MMGV24=1),
+    // grouped by ggml_cuda_mul_mat_vec_q_group_nc. GGML_CUDA_INKGLUE_MMGV=0 = off
     static const bool on   = ggml_cuda_inkglue_on("GGML_CUDA_INKGLUE_MMG");
     static const bool on_v = ggml_cuda_inkglue_on("GGML_CUDA_INKGLUE_MMGV");
     if (cgraph->nodes[i]->op != GGML_OP_MUL_MAT || i + 1 >= cgraph->n_nodes || cgraph->nodes[i + 1]->op != GGML_OP_MUL_MAT) {
@@ -15295,7 +15351,9 @@ static int ggml_cuda_try_fuse_ink_mmgroup(ggml_backend_cuda_context * ctx, ggml_
     // as <= 8-column slices of the same grouped launch (ggml_cuda_wstable_group_try); the route is taken at 8 columns
     const bool wide = on_v && nc >= GGML_CUDA_WSTABLE_MIN_T && nc <= GGML_CUDA_WSTABLE_MAX_T &&
         ggml_cuda_wstable_has(GGML_CUDA_WSTABLE_GROUP);
-    if (!(nc == 1 ? on : (on_v && nc >= 5 && nc <= 8)) && !wide) {
+    const bool ok_v24 = on_v && ggml_cuda_q4f_q8p_mmgv24_enabled() &&
+        nc >= 2 && nc <= 4 && ggml_cuda_q8a16_enabled() && nc <= ggml_cuda_q8a16_max_t();
+    if (!(nc == 1 ? on : ((on_v && nc >= 5 && nc <= 8) || ok_v24)) && !wide) {
         return 0;
     }
     ggml_tensor src1_8;
@@ -15324,7 +15382,8 @@ static int ggml_cuda_try_fuse_ink_mmgroup(ggml_backend_cuda_context * ctx, ggml_
             w->ne[0] == src1->ne[0] && w->ne[2] == 1 && w->ne[3] == 1 && ggml_is_contiguous(w) && ggml_is_contiguous(mm) &&
             w->ne[1] <= INT_MAX && w->buffer &&
             ggml_backend_buffer_get_usage(w->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
-            ggml_get_op_params_i32(mm, 1) == 0 && (mm->flags & GGML_TENSOR_FLAG_COMPUTE) && route_ok(w, mm);
+            ggml_get_op_params_i32(mm, 1) == 0 && (mm->flags & GGML_TENSOR_FLAG_COMPUTE) && route_ok(w, mm) &&
+            (!ok_v24 || ctx == nullptr || ggml_cuda_q8p_is_planar(w));
     };
     if (!ok(cgraph->nodes[i])) {
         return 0;
@@ -15357,6 +15416,14 @@ static int ggml_cuda_try_fuse_ink_mmgroup(ggml_backend_cuda_context * ctx, ggml_
               : wide  ? ggml_cuda_wstable_group_try(*ctx, cgraph->nodes + i, n)
                       : ggml_cuda_mul_mat_vec_q_group_nc(*ctx, cgraph->nodes + i, n))) {
             return 0;
+        }
+        if (ok_v24) {
+            static std::atomic<int> logged_v24{-1};
+            if (ggml_log_once(logged_v24)) {
+                GGML_LOG_INFO("[Q4F-Q8P-MMGV24] grouped Q8_0 decode active at T=%lld (n=%d, K=%lld)\n",
+                              (long long) nc, n, (long long) src1->ne[0]);
+            }
+            g_q4f_q8p_mmgv24_count.fetch_add(1, std::memory_order_relaxed);
         }
     }
     return n - 1;
@@ -19059,6 +19126,13 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         const int n_dglu = ggml_cuda_try_ai_dense_glu(*cuda_ctx, cgraph, i);   // [OPT9] 0 at once while off
         if (n_dglu > 0) {
             return n_dglu;
+        }
+        if (node->src[0] && node->src[0]->type == GGML_TYPE_Q8_0) {
+            const int n_q8g = ggml_cuda_try_q4f_q8p_glu(*cuda_ctx, cgraph, i);
+            if (n_q8g > 0) {
+                cuda_ctx->fusion_stats.mul_mat_glu++;
+                return n_q8g;
+            }
         }
         if (node->src[0] && node->src[0]->type == GGML_TYPE_AI8H) {
             const int n_glu = ggml_cuda_try_ai8h_swiglu(*cuda_ctx, cgraph, i);
@@ -23574,6 +23648,16 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                     i += 2;
                     continue;
                 }
+                if (ok && ggml_cuda_q4f_q8p_glu_enabled() &&
+                        gate->op == GGML_OP_MUL_MAT && up->op == GGML_OP_MUL_MAT &&
+                        gate->src[0] && up->src[0] &&
+                        gate->src[0]->type == GGML_TYPE_Q8_0 && up->src[0]->type == GGML_TYPE_Q8_0 &&
+                        gate->src[1] == up->src[1] && glu_n >= 2 && glu_n <= 8 &&
+                        ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU) {
+                    add_alloc_deps(i, i + 2);
+                    i += 2;
+                    continue;
+                }
             }
             // Keep shared src1 and earlier outputs alive across grouped AI8H MUL_MAT launches so outputs never alias.
             if (ggml_cuda_ai8h_group_member(cgraph->nodes[i]) && i + 1 < cgraph->n_nodes) {
@@ -25343,6 +25427,15 @@ int64_t ggml_backend_cuda_fusion_count(ggml_backend_t backend, const char * name
     }
     if (strcmp(name, "q4f_mtp_hc_up") == 0) {
         return ggml_cuda_q4f_mtp_hc_up_count();
+    }
+    if (strcmp(name, "q4f_q8p_mmgv24") == 0) {
+        return g_q4f_q8p_mmgv24_count.load(std::memory_order_relaxed);
+    }
+    if (strcmp(name, "q4f_q8p_glu") == 0) {
+        return ggml_cuda_q4f_q8p_glu_count();
+    }
+    if (strcmp(name, "q4f_q8p_nospill") == 0) {
+        return ggml_cuda_q4f_q8p_nospill_count();
     }
     if (strcmp(name, "mmq_prefill") == 0) {
         return ctx->fusion_stats.mmq_prefill;
