@@ -877,7 +877,7 @@ bool ggml_cuda_q4_qsa_topk_split_try(
         int64_t          k,
         cudaStream_t     stream) {
     const int hist_mode = q4_qsa_topk_hist_mode();
-    const bool hist_auto_deep = (hist_mode == -1) && ggml_cuda_q4_qsa_topk_split_enabled() && ncols > 65536;
+    const bool hist_auto_deep = (hist_mode == -1) && ggml_cuda_q4_qsa_topk_split_enabled() && ncols > 24576;
     if ((hist_mode > 0 || hist_auto_deep) && ncols > 4096 && ncols <= 262144 && k >= 65 && k <= 1024 && k < ncols && nrows >= 1 && nrows <= 8) {
         q4_qsa_topk_hist11_run(pool, src, dst, (int) ncols, (int) nrows, (int) k, stream);
         if (hist_mode == 2) {

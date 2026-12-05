@@ -1135,6 +1135,17 @@ bool ggml_cuda_routergate_enabled() {
     return small_gemv_get_cfg().routergate;
 }
 
+bool ggml_cuda_frows_bf16_native_128(int prec) {
+    const small_gemv_cfg & cfg = small_gemv_get_cfg();
+    if (cfg.frows_nt == 256) {
+        return false;
+    }
+    if (prec == GGML_PREC_F32 && cfg.bf16_f32_order) {
+        return false;
+    }
+    return true;
+}
+
 void ggml_cuda_routergate_eval_begin(ggml_backend_cuda_context & ctx) {
     if (!small_gemv_get_cfg().routergate) {
         return;

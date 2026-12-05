@@ -140,6 +140,7 @@
 #include "ggml-cuda/dsv4-hc.cuh"
 #include "ggml-cuda/hc-fused.cuh"
 #include "ggml-cuda/gdn-gates-q4p.cuh"
+#include "ggml-cuda/q4-gdn-gates-bf16.cuh"
 #include "ggml-cuda/qknr-q4p.cuh"
 #include "ggml-cuda/ew-q4p.cuh"
 #include "ggml-cuda/gdn-q4p.cuh"
@@ -12541,7 +12542,12 @@ static bool ggml_cuda_match_q4p_gdn_gates(const ggml_cgraph * cgraph, int i, int
         ggml_cuda_q4p_gdn_gates_match & m, bool any_width = false) {
     m = {};
     ggml_tensor * node = cgraph->nodes[i];
-    if (node->op != GGML_OP_MUL_MAT || node->type != GGML_TYPE_F32 || node->src[0]->type != GGML_TYPE_Q8_0) {
+    if (node->op != GGML_OP_MUL_MAT || node->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const bool is_q8   = node->src[0]->type == GGML_TYPE_Q8_0 && ggml_cuda_q4p_gdng_mode() != 0;
+    const bool is_bf16 = node->src[0]->type == GGML_TYPE_BF16 && ggml_cuda_q4_gdng_bf16_mode() != 0;
+    if (!is_q8 && !is_bf16) {
         return false;
     }
     ggml_tensor * y = node->src[1];
@@ -12551,12 +12557,20 @@ static bool ggml_cuda_match_q4p_gdn_gates(const ggml_cgraph * cgraph, int i, int
         return false;
     }
     const int64_t T = y->ne[1];
+    const auto gdn_supported = [&](const ggml_tensor * wa, int64_t oa, const ggml_tensor * wb, int64_t ob,
+            int64_t nrows, const ggml_tensor * dt, const ggml_tensor * a,
+            const ggml_tensor * gate, const ggml_tensor * beta) -> bool {
+        if (is_q8) {
+            return ggml_cuda_q4p_gdn_gates_q8_supported(device, wa, oa, wb, ob, nrows, y, dt, a, gate, beta, any_width);
+        }
+        return ggml_cuda_q4_gdn_gates_bf16_supported(device, wa, oa, wb, ob, nrows, y, dt, a, gate, beta, any_width);
+    };
 
     enum ggml_op ops[32];
     int          outs[32];
     int          n_outs = 0;
 
-    // Path 1: merged ssm_beta_alpha_cat [K, 2*H] Q8_0 followed by two VIEW branches (gate & beta in either order)
+    // Path 1: merged ssm_beta_alpha_cat [K, 2*H] Q8_0/BF16 followed by two VIEW branches (gate & beta in either order)
     if (node->src[0]->ne[1] % 2 == 0 && node->ne[0] == node->src[0]->ne[1] && node->ne[1] == T &&
             node->ne[2] == 1 && node->ne[3] == 1 && ggml_is_contiguous(node)) {
         const int64_t nrows = node->src[0]->ne[1] / 2;
@@ -12576,9 +12590,9 @@ static bool ggml_cuda_match_q4p_gdn_gates(const ggml_cgraph * cgraph, int i, int
                     }
                 }
                 if (ggml_can_fuse_subgraph(cgraph, i, count, ops, outs, n_outs) &&
-                        ggml_cuda_q4p_gdn_gates_q8_supported(device, node->src[0], (int64_t) ba.half_idx * nrows,
-                            node->src[0], (int64_t) bb.half_idx * nrows, nrows, y, ba.bias, ba.scale,
-                            ba.out, bb.out, any_width)) {
+                        gdn_supported(node->src[0], (int64_t) ba.half_idx * nrows,
+                            node->src[0], (int64_t) bb.half_idx * nrows, nrows, ba.bias, ba.scale,
+                            ba.out, bb.out)) {
                     m.mm0           = node;
                     m.mm1           = nullptr;
                     m.w_alpha       = node->src[0];
@@ -12600,12 +12614,12 @@ static bool ggml_cuda_match_q4p_gdn_gates(const ggml_cgraph * cgraph, int i, int
         }
     }
 
-    // Path 2: separate ssm_alpha [K, H] and ssm_beta [K, H] Q8_0 chains back to back
+    // Path 2: separate ssm_alpha [K, H] and ssm_beta [K, H] Q8_0/BF16 chains back to back
     ggml_cuda_gdn_gates_chain c0, c1;
     if (ggml_cuda_gdn_gates_parse(cgraph, i, c0) == nullptr &&
             ggml_cuda_gdn_gates_parse(cgraph, c0.end, c1) == nullptr &&
             c0.is_beta != c1.is_beta && c0.mm->src[1] == c1.mm->src[1] &&
-            c1.mm->type == GGML_TYPE_F32 && c1.mm->src[0]->type == GGML_TYPE_Q8_0 &&
+            c1.mm->type == GGML_TYPE_F32 && c1.mm->src[0]->type == node->src[0]->type &&
             ggml_get_op_params_i32(c1.mm, 1) == GGML_HINT_NONE &&
             !ggml_cuda_bf16_det_takes(c1.mm->src[0]) && !ggml_cuda_q8p_is(c1.mm->src[0])) {
         const ggml_cuda_gdn_gates_chain & ca = c0.is_beta ? c1 : c0;
@@ -12630,8 +12644,8 @@ static bool ggml_cuda_match_q4p_gdn_gates(const ggml_cgraph * cgraph, int i, int
                 }
             }
             if (ggml_can_fuse_subgraph(cgraph, i, count, ops, outs, n_outs) &&
-                    ggml_cuda_q4p_gdn_gates_q8_supported(device, ca.mm->src[0], 0, cb.mm->src[0], 0, nrows,
-                        y, ca.bias, ca.scale, ca.out, cb.out, any_width)) {
+                    gdn_supported(ca.mm->src[0], 0, cb.mm->src[0], 0, nrows,
+                        ca.bias, ca.scale, ca.out, cb.out)) {
                 m.mm0           = c0.mm;
                 m.mm1           = c1.mm;
                 m.w_alpha       = ca.mm->src[0];
@@ -12656,8 +12670,9 @@ static bool ggml_cuda_match_q4p_gdn_gates(const ggml_cgraph * cgraph, int i, int
 }
 
 static int ggml_cuda_try_fuse_q4p_gdn_gates(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i) {
-    const int mode = ggml_cuda_q4p_gdng_mode();
-    if (mode == 0) {
+    const int q8_mode   = ggml_cuda_q4p_gdng_mode();
+    const int bf16_mode = ggml_cuda_q4_gdng_bf16_mode();
+    if (q8_mode == 0 && bf16_mode == 0) {
         return -1;
     }
     if (!ctx.stream_context().concurrent_events.empty()) {
@@ -12665,6 +12680,11 @@ static int ggml_cuda_try_fuse_q4p_gdn_gates(ggml_backend_cuda_context & ctx, ggm
     }
     ggml_cuda_q4p_gdn_gates_match m;
     if (!ggml_cuda_match_q4p_gdn_gates(cgraph, i, ctx.device, m, /*any_width =*/ false)) {
+        return -1;
+    }
+    const bool is_bf16 = (m.w_alpha->type == GGML_TYPE_BF16);
+    const int  mode    = is_bf16 ? bf16_mode : q8_mode;
+    if (mode == 0) {
         return -1;
     }
     const auto local = [&](const ggml_tensor * t) {
@@ -12681,15 +12701,34 @@ static int ggml_cuda_try_fuse_q4p_gdn_gates(ggml_backend_cuda_context & ctx, ggm
     }
     const int cc        = ggml_cuda_info().devices[ctx.device].cc;
     const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
-    if (ggml_cuda_mul_mat_route(m.mm0->src[0], m.mm0->src[1], m.mm0, cc, warp_size) != GGML_CUDA_MM_ROUTE_MMVQ) {
-        return -1;
-    }
-    if (m.mm1 != nullptr &&
-            ggml_cuda_mul_mat_route(m.mm1->src[0], m.mm1->src[1], m.mm1, cc, warp_size) != GGML_CUDA_MM_ROUTE_MMVQ) {
-        return -1;
-    }
-    if (!ggml_cuda_q4p_gdn_gates_q8_can_fuse(ctx, m.w_alpha, m.w_beta, m.y)) {
-        return -1;
+    if (!is_bf16) {
+        if (ggml_cuda_mul_mat_route(m.mm0->src[0], m.mm0->src[1], m.mm0, cc, warp_size) != GGML_CUDA_MM_ROUTE_MMVQ) {
+            return -1;
+        }
+        if (m.mm1 != nullptr &&
+                ggml_cuda_mul_mat_route(m.mm1->src[0], m.mm1->src[1], m.mm1, cc, warp_size) != GGML_CUDA_MM_ROUTE_MMVQ) {
+            return -1;
+        }
+        if (!ggml_cuda_q4p_gdn_gates_q8_can_fuse(ctx, m.w_alpha, m.w_beta, m.y)) {
+            return -1;
+        }
+    } else {
+        // For BF16, require FROWS route (T >= 2) and native nv_bfloat16 NT=128 order for exact 0-ULP replay.
+        if (m.y->ne[1] < 2) {
+            return -1;
+        }
+        const auto r0 = ggml_cuda_mul_mat_route(m.mm0->src[0], m.mm0->src[1], m.mm0, cc, warp_size);
+        if (r0 != GGML_CUDA_MM_ROUTE_FROWS ||
+                !ggml_cuda_frows_bf16_native_128(ggml_get_op_params_i32(m.mm0, 0))) {
+            return -1;
+        }
+        if (m.mm1 != nullptr) {
+            const auto r1 = ggml_cuda_mul_mat_route(m.mm1->src[0], m.mm1->src[1], m.mm1, cc, warp_size);
+            if (r1 != GGML_CUDA_MM_ROUTE_FROWS ||
+                    !ggml_cuda_frows_bf16_native_128(ggml_get_op_params_i32(m.mm1, 0))) {
+                return -1;
+            }
+        }
     }
 
     const int mem_outs[2] = { (int) (std::find(cgraph->nodes + i, cgraph->nodes + i + m.count, m.gate) - cgraph->nodes),
@@ -12718,8 +12757,15 @@ static int ggml_cuda_try_fuse_q4p_gdn_gates(ggml_backend_cuda_context & ctx, ggm
         const int64_t n = m.nrows * m.y->ne[1];
         ggml_cuda_pool_alloc<float> fused_gate(ctx.pool(), n);
         ggml_cuda_pool_alloc<float> fused_beta(ctx.pool(), n);
-        ggml_cuda_q4p_gdn_gates_q8(ctx, m.w_alpha, m.row_off_alpha, m.w_beta, m.row_off_beta, m.nrows,
-                                   m.y, m.dt, m.a, fused_gate.get(), fused_beta.get());
+        if (is_bf16) {
+            ggml_tensor fg = *m.gate; fg.data = fused_gate.get();
+            ggml_tensor fb = *m.beta; fb.data = fused_beta.get();
+            ggml_cuda_q4_gdn_gates_bf16(ctx, m.w_alpha, m.row_off_alpha, m.w_beta, m.row_off_beta, m.nrows,
+                                        m.y, m.dt, m.a, &fg, &fb);
+        } else {
+            ggml_cuda_q4p_gdn_gates_q8(ctx, m.w_alpha, m.row_off_alpha, m.w_beta, m.row_off_beta, m.nrows,
+                                       m.y, m.dt, m.a, fused_gate.get(), fused_beta.get());
+        }
         for (int k = 0; k < m.count; ++k) {
             ggml_tensor * nd = cgraph->nodes[i + k];
             if (!ggml_cuda_is_view_or_noop(nd)) {
@@ -12731,8 +12777,13 @@ static int ggml_cuda_try_fuse_q4p_gdn_gates(ggml_backend_cuda_context & ctx, ggm
         return m.count - 1;
     }
 
-    ggml_cuda_q4p_gdn_gates_q8(ctx, m.w_alpha, m.row_off_alpha, m.w_beta, m.row_off_beta, m.nrows,
-                               m.y, m.dt, m.a, (float *) m.gate->data, (float *) m.beta->data);
+    if (is_bf16) {
+        ggml_cuda_q4_gdn_gates_bf16(ctx, m.w_alpha, m.row_off_alpha, m.w_beta, m.row_off_beta, m.nrows,
+                                    m.y, m.dt, m.a, m.gate, m.beta);
+    } else {
+        ggml_cuda_q4p_gdn_gates_q8(ctx, m.w_alpha, m.row_off_alpha, m.w_beta, m.row_off_beta, m.nrows,
+                                   m.y, m.dt, m.a, (float *) m.gate->data, (float *) m.beta->data);
+    }
     return m.count - 1;
 }
 
@@ -23823,7 +23874,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
 
     // [Q4P-GDNG] Keep y, dt, a and the earlier output allocated until the later output so neither output aliases y
     // or each other. Uses any_width=true so reserved prefill and decode graphs carry the same alloc_dep positions.
-    if (!disable_fusion && ggml_cuda_q4p_gdng_mode() != 0) {
+    if (!disable_fusion && (ggml_cuda_q4p_gdng_mode() != 0 || ggml_cuda_q4_gdng_bf16_mode() != 0)) {
         ggml_cuda_q4p_gdn_gates_match m;
         for (int i = 0; i < cgraph->n_nodes; ++i) {
             if (cgraph->nodes[i]->op != GGML_OP_MUL_MAT ||

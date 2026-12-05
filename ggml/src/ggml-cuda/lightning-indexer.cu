@@ -1937,7 +1937,7 @@ static void lightning_indexer_launch_rows(
             kstride, kstream, nbw1, nbw3, nbm1, nbm3, nem3, mrange, rows_skip_dead, krows);
     } else if (tk == GGML_TYPE_F16) {
         const int lid_cfg  = q4_lid_fast_mode();
-        const int lid_fast = (lid_cfg < 0) ? ((n_kv > 65536) ? 1 : 0) : lid_cfg;
+        const int lid_fast = (lid_cfg < 0) ? ((n_kv > 24576) ? 1 : 0) : lid_cfg;
         const bool fast_ok = (NE == 128 && NH == 4 && lid_fast > 0 && n_batch >= 1 && n_batch <= 4 &&
                 (((uintptr_t) kp) & 7u) == 0 && (kstride & 7u) == 0 && (kstream & 7u) == 0);
         if constexpr (NE == 128 && NH == 4) {

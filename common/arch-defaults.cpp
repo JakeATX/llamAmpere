@@ -190,8 +190,8 @@ R"ARCHJSON(
         {"env": "LLAMA_SPEC_COPY_FIRST_INDEX",        "off": "0",    "why": "flat 2-token bigram index for copy-first src=all (default ON in code)"},
         {"env": "LLAMA_Q4S_WIN_TOPK_REARM",           "off": "0",    "why": "re-arm GPU top-K after think-block close under LLAMA_Q4S_WIN=1 (default ON in code)"},
         {"env": "LLAMA_PLE_HINT",                     "off": "0",    "why": "early async PLE page prefetch when falling back to on-demand disk reads (no-op when RAM-resident)"},
-        {"env": "GGML_CUDA_Q4_QSA_TOPK_HIST",         "off": "0",    "why": "auto multi-CTA 11-bit histogram QSA top-K above 65,536 pools (>262K ctx; =1 forces always, =0 off)"},
-        {"env": "GGML_CUDA_Q4_LID_FAST",              "off": "0",    "why": "auto streaming F16 lightning-indexer rows kernel above 65,536 pools (>262K ctx; 0-ULP, =1 forces always, =0 off)"},
+        {"env": "GGML_CUDA_Q4_QSA_TOPK_HIST",         "off": "0",    "why": "auto multi-CTA 11-bit histogram QSA top-K above 24,576 pools (>196K ctx; =1 forces always, =0 off)"},
+        {"env": "GGML_CUDA_Q4_LID_FAST",              "off": "0",    "why": "auto streaming F16 lightning-indexer rows kernel above 24,576 pools (>196K ctx; 0-ULP, =1 forces always, =0 off)"},
         {"env": "GGML_CUDA_Q4_SJKVARN_COMPACT_DIRECT_SEL", "off": "0", "why": "auto direct-sel O(K*T) compact union above 224K ctx (=1 forces always, =0 off)"}
       ],
       "apply_env": [
@@ -207,6 +207,7 @@ R"ARCHJSON(
         {"env": "GGML_CUDA_Q4_HC_AIPREP",             "value": "1",    "why": "fused HC-up + H256 rotated int8 activation prep for AmpInt+ consumers"},
         {"env": "GGML_CUDA_Q4_AI4_MOE_GLU",           "value": "1",    "why": "fused AmpInt+ routed-expert gate+up+SwiGLU decode"},
         {"env": "GGML_CUDA_Q4_AI65_GLU",              "value": "1",    "why": "fused IMMA AI6.5NL gate+up+GLU verify at T=2..8 (0-ULP)"},
+        {"env": "GGML_CUDA_Q4_GDNG_BF16",             "value": "1",    "why": "fused BF16 GDN alpha/beta gate GEMV + bias/softplus/sigmoid across 30 GDN layers (0-ULP)"},
         {"env": "LLAMA_DRAFT_HEAD_Q4",                "value": "1",    "why": "Q4_0 MTP draft LM head"},
         {"env": "LLAMA_DRAFT_HOT_AI",                 "value": "1",    "why": "live 2K prompt-hot vocab refresh on self-contained AI+ compact Q4_0 draft heads (-38 MiB VRAM)"},
         {"env": "GGML_CUDA_Q8P",                      "value": "1",    "why": "fast Q8_0 decode matvec"},
@@ -244,7 +245,7 @@ R"ARCHJSON(
         "24g": null,
         "small": null
       },
-      "best_note": "qwen4exp Super-Stack Wave 6 defaults wired (Wave 4 3090 Ti 350 W 6-seed ABBA 100K: 242.97 vs 148.05 tok/s, +64.1%; Wave 6 adds native AmpInt+ Q4_AI4_FAST/HC_AIPREP/MOE_GLU + 0-ULP Q4_AI65_GLU + live LLAMA_DRAFT_HOT_AI + auto-deep >224K/262K QSA/LID + auto LLAMA_PLE_HINT + PLERAM hugepage guard)"
+      "best_note": "qwen4exp Super-Stack Wave 7.0 defaults wired (Wave 4 3090 Ti 350 W 6-seed ABBA 100K: 242.97 vs 148.05 tok/s, +64.1%; Wave 6 adds native AmpInt+ Q4_AI4_FAST/HC_AIPREP/MOE_GLU + 0-ULP Q4_AI65_GLU + live LLAMA_DRAFT_HOT_AI + auto LLAMA_PLE_HINT + PLERAM hugepage guard; Wave 7.0 adds 0-ULP GGML_CUDA_Q4_GDNG_BF16 + >24,576 pools / >196K auto deep-ctx QSA/LID threshold)"
     }
   ]
 }
