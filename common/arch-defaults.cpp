@@ -186,7 +186,9 @@ R"ARCHJSON(
       "parallel": 1,
       "env_on": [
         {"env": "GGML_CUDA_Q4P_GDNG",                 "off": "0",    "why": "fused GDN gate projection (default ON in code)"},
-        {"env": "GGML_CUDA_Q4P_QKNR",                 "off": "0",    "why": "fused QK norm + RoPE (default ON in code)"}
+        {"env": "GGML_CUDA_Q4P_QKNR",                 "off": "0",    "why": "fused QK norm + RoPE (default ON in code)"},
+        {"env": "LLAMA_SPEC_COPY_FIRST_INDEX",        "off": "0",    "why": "flat 2-token bigram index for copy-first src=all (default ON in code)"},
+        {"env": "LLAMA_Q4S_WIN_TOPK_REARM",           "off": "0",    "why": "re-arm GPU top-K after think-block close under LLAMA_Q4S_WIN=1 (default ON in code)"}
       ],
       "apply_env": [
         {"env": "GGML_CUDA_Q4P_HC",                   "value": "1",    "why": "fused HC projection kernels (exact with HC_EXACT=1)"},
@@ -194,6 +196,9 @@ R"ARCHJSON(
         {"env": "GGML_CUDA_Q4P_EW",                   "value": "1",    "why": "fused elementwise decode ops"},
         {"env": "GGML_CUDA_Q4F_GDN_NORM",             "value": "1",    "why": "fused NC=4 GDN gated-RMSNorm epilogue + streaming state I/O"},
         {"env": "GGML_CUDA_Q4F_MTP_HC",               "value": "1",    "why": "fused Q5_K MTP draft HC projection"},
+        {"env": "GGML_CUDA_Q4F_Q8P_GLU",              "value": "1",    "why": "fused gate+up+SwiGLU planar Q8_0 decode at T=2..8 (0-ULP)"},
+        {"env": "GGML_CUDA_Q4F_Q8P_MMGV24",           "value": "1",    "why": "grouped planar Q8_0 Q+K+V at T=2..4 (0-ULP)"},
+        {"env": "GGML_CUDA_Q4F_Q8P_NOSPILL",          "value": "1",    "why": "spill-free k_q8p_mmv launch bounds (0-ULP)"},
         {"env": "LLAMA_DRAFT_HEAD_Q4",                "value": "1",    "why": "Q4_0 MTP draft LM head"},
         {"env": "GGML_CUDA_Q8P",                      "value": "1",    "why": "fast Q8_0 decode matvec"},
         {"env": "GGML_CUDA_SMALLGEMV",                "value": "1",    "why": "small-dimension decode GEMV"},
@@ -224,6 +229,8 @@ R"ARCHJSON(
       ],
       "watch": [
         {"env": "GGML_CUDA_Q4_SJKVARN_COMPACT_DIRECT_SEL", "why": "direct-sel O(K*T) compact union (opt-in; faster at 512K-1M, slower than 50-CTA bitset scan at 100K)"},
+        {"env": "GGML_CUDA_Q4_QSA_TOPK_HIST",              "why": "multi-CTA 11-bit histogram QSA top-K (opt-in; bit-exact, flat at 100K, scales to 512K-1M)"},
+        {"env": "GGML_CUDA_Q4_LID_FAST",                   "why": "streaming F16 lightning-indexer rows kernel (opt-in; bit-exact, flat at 100K, scales to 512K-1M)"},
         {"env": "GGML_CUDA_AI4_ID_TOKEN_FIRST", "why": "BC-251: gate and up expert matmuls share one activation quantize (_VIEW, _WIDE extend it); exact, gate pending"},
         {"env": "LLAMA_MOE_COPY_DENSE",         "why": "GS12: bridge short gaps in routed expert uploads with one dense copy; exact, gate pending"}
       ],
@@ -231,7 +238,7 @@ R"ARCHJSON(
         "24g": null,
         "small": null
       },
-      "best_note": "qwen4exp Super-Stack v1 defaults wired (RTX 3090 265 W 6-seed ABBA 100K SJ-KVaRN 4/4: 205.99 vs 128.62 tok/s, +60.2%, 6/6 seeds, peak 20,816 MiB); Taichi 300 W 6-seed ABBA headline gate next"
+      "best_note": "qwen4exp Super-Stack Wave 4 defaults wired (Wave 3 3090 Ti 350 W 6-seed ABBA 100K SJ-KVaRN 4/4: 237.27 vs 147.84 tok/s, +60.5%, 6/6 seeds, peak 20,878 MiB; Wave 4 adds Q8P GLU/MMGV24/NOSPILL + Q4S-WIN GPU top-K re-arm)"
     }
   ]
 }
