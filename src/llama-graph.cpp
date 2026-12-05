@@ -12973,8 +12973,20 @@ void llm_graph_context::build_sampling() const {
     }
 
     // [HEADTOPK] stays true only while every output row is covered by a top-k truncation chain and nothing else reads
-    // the logit rows (no shortlist id map, no MTP chain, no shared argmax, no inactive single-row sampler)
-    bool all_topk = llm_graph_head_topk_enabled() && !cparams.mtp_chain && res->t_logits_ids == nullptr && res->t_logits->ne[1] > 0;
+    // the logit rows (no shortlist id map, no MTP chain, no shared argmax, no inactive single-row sampler).
+    // [MTP-DRAFT-FAST] When opt-in GGML_CUDA_MTP_DRAFT_FAST=1 is active on a single-row sequential MTP context
+    // with a local backend top-k sampler, keep t_logits internal even with a shortlist id map so CUDA can fuse
+    // MUL_MAT(Q4_0) + TOP_K + GET_ROWS into one launch without exporting unused full-shortlist logits.
+    const char * mdf_env = getenv("GGML_CUDA_MTP_DRAFT_FAST");
+    const bool mdf_on = mdf_env != nullptr && mdf_env[0] != '\0' &&
+            strcmp(mdf_env, "0") != 0 &&
+            strcmp(mdf_env, "off") != 0 && strcmp(mdf_env, "OFF") != 0 &&
+            strcmp(mdf_env, "false") != 0 && strcmp(mdf_env, "FALSE") != 0 &&
+            strcmp(mdf_env, "no") != 0 && strcmp(mdf_env, "NO") != 0;
+    const bool mdf_mtp_topk = mdf_on && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && !cparams.mtp_chain &&
+            res->t_logits->ne[1] == 1 && !backend_sampler;
+    bool all_topk = (llm_graph_head_topk_enabled() && !cparams.mtp_chain && res->t_logits_ids == nullptr && res->t_logits->ne[1] > 0) ||
+            mdf_mtp_topk;
     bool any_topk = false;
     // [TSPLITBS] tensor split: the head's logits are split by vocab rows across the cards, while the sampler ops (argmax,
     // top-k, softmax) need whole rows. Gather the logits rows into one contiguous tensor on backend_sampler (a single

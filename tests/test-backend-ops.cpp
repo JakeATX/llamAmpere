@@ -31120,6 +31120,821 @@ struct test_q4p_round_chain_sample : public test_case {
     }
 };
 
+// [MTP-DRAFT-FAST] Unit tests for GGML_CUDA_MTP_DRAFT_FAST=1 (mtp-draft-fast.cu):
+//   1. MTP_DRAFT_FAST_HEAD_CHAIN: fused Q4_0 LM-head GEMV + Top-K + chain-sample vs unfused CUDA (0/1e-4 tol, 4 replays)
+//   2. MTP_DRAFT_FAST_HEAD_SEQ:   fused Q4_0 LM-head GEMV + Top-K + sequential gather vs unfused CUDA (4 replays)
+//   3. MTP_DRAFT_FAST_POOL_MASK:  fused mtp_chain pool_cells live-mask (range & F16) vs unfused CUDA (0 diff)
+//   4. MTP_DRAFT_FAST_QSA_STORE:  fused FILL(0) + CONCAT + SET_ROWS (F16 & F32) vs unfused CUDA (0 diff)
+struct test_mtp_draft_fast_head : public test_case {
+    const int64_t K;
+    const int64_t N;
+    const int32_t k;
+    const bool    is_chain;
+    const bool    use_id_map;
+    const bool    raw_candidates;
+    const bool    with_row;
+    const int     seed_mode; // 0=normal, 1=ties(incl. k-th boundary), 2=temp/min_p, 3=seq both topk+id_map
+
+    std::string op_desc(ggml_tensor *) override {
+        return is_chain ? "MTP_DRAFT_FAST_HEAD_CHAIN" : "MTP_DRAFT_FAST_HEAD_SEQ";
+    }
+    std::string vars() override {
+        return VARS_TO_STR8(K, N, k, is_chain, use_id_map, raw_candidates, with_row, seed_mode);
+    }
+    size_t max_tensors() override { return 128; }
+    size_t op_size(ggml_tensor * t) override { return ggml_nbytes(t); }
+    bool   run_whole_graph() override { return true; }
+    bool   handles_skipped_ids() override { return true; }
+
+    test_mtp_draft_fast_head(int64_t K, int64_t N, int32_t k, bool is_chain,
+            bool use_id_map, bool raw_candidates, bool with_row, int seed_mode)
+        : K(K), N(N), k(k), is_chain(is_chain), use_id_map(use_id_map),
+          raw_candidates(raw_candidates), with_row(with_row), seed_mode(seed_mode) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        // Trivial placeholder graph for base harness; full CUDA-vs-CUDA flags-OFF/ON verification runs in verify_backend_result.
+        ggml_tensor * a = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 32);
+        ggml_set_name(a, "mdf_dummy");
+        return ggml_scale(ctx, a, 1.0f);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op == GGML_OP_NONE && std::strcmp(t->name, "mdf_dummy") == 0) {
+                std::vector<float> z(32, 1.0f);
+                ggml_backend_tensor_set(t, z.data(), 0, z.size() * sizeof(float));
+            }
+        }
+    }
+
+    bool verify_backend_result(ggml_backend_t backend) override {
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        const char * reg_name  = reg ? ggml_backend_reg_name(reg) : nullptr;
+        if (!reg_name || std::strcmp(reg_name, "CUDA") != 0) {
+            return true;
+        }
+        using fire_count_fn = uint64_t (*)();
+        auto get_fires = (fire_count_fn) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_mtp_draft_fast_fire_count");
+        if (!get_fires) {
+            printf("[MTP-DRAFT-FAST] missing ggml_cuda_mtp_draft_fast_fire_count proc ");
+            return false;
+        }
+
+        const char * prev_env = std::getenv("GGML_CUDA_MTP_DRAFT_FAST");
+        std::string saved_env = prev_env ? std::string(prev_env) : std::string();
+        const bool had_env    = (prev_env != nullptr);
+        auto restore_env = [&]() {
+            if (had_env) {
+                setenv("GGML_CUDA_MTP_DRAFT_FAST", saved_env.c_str(), 1);
+            } else {
+                unsetenv("GGML_CUDA_MTP_DRAFT_FAST");
+            }
+        };
+
+        // Synthesize deterministic Q4_0 weights [K, N] with realistic ~0.18 logit spacing across planted top-k rows
+        // so softmax/top_p/min_p/inverse-CDF actually draw across multiple ranks (pick > 0).
+        const size_t rb = ggml_row_size(GGML_TYPE_Q4_0, K);
+        const size_t w_nbytes = rb * (size_t) N;
+        std::vector<uint8_t> w_q4(w_nbytes);
+        int64_t boundary_row = -1;
+        {
+            std::vector<float> row_f((size_t) K);
+            const int64_t stride = std::max<int64_t>(1, (N - 1) / std::max<int32_t>(1, k));
+            const float   step_m = (k > 20) ? 0.008f : 0.018f;
+            for (int64_t r = 0; r < N; ++r) {
+                const bool planted = (r % stride == 0) && (r / stride < k);
+                const int64_t p_idx = r / stride;
+                if (planted && p_idx == k - 1) {
+                    boundary_row = r;
+                }
+                if (seed_mode == 1 && planted && p_idx >= 2 && p_idx < k - 1 && (p_idx % 2 == 1)) {
+                    // Exact duplicate row bytes inside top-k -> guaranteed internal tie.
+                    const int64_t prev_r = (p_idx - 1) * stride;
+                    std::memcpy(w_q4.data() + (size_t) r * rb, w_q4.data() + (size_t) prev_r * rb, rb);
+                    continue;
+                }
+                if (seed_mode == 1 && r == N - 1 && boundary_row >= 0 && boundary_row != N - 1) {
+                    // Exact duplicate of the k-th planted row at the last row -> tie straddling the k-th boundary!
+                    std::memcpy(w_q4.data() + (size_t) r * rb, w_q4.data() + (size_t) boundary_row * rb, rb);
+                    continue;
+                }
+                uint32_t h = (uint32_t) (r * 2654435761u ^ (uint32_t) seed_mode * 2246822519u ^ (uint32_t) k * 97u);
+                if (planted) {
+                    // Vary fraction of +0.6f vs -0.1f columns -> clean Q4_0 quantized logit spacing (~0.18).
+                    const float target_mean = 0.55f - step_m * (float) p_idx;
+                    const int64_t n_hi = std::max<int64_t>(1, std::min<int64_t>(K,
+                            (int64_t) std::llround(((target_mean + 0.1f) / 0.7f) * (double) K)));
+                    for (int64_t c = 0; c < K; ++c) {
+                        row_f[(size_t) c] = (c < n_hi) ? 0.6f : -0.1f;
+                    }
+                } else {
+                    for (int64_t c = 0; c < K; ++c) {
+                        h = h * 1664525u + 1013904223u;
+                        row_f[(size_t) c] = ((float) (h >> 16) / 65535.0f - 0.5f) * 0.25f;
+                    }
+                }
+                ggml_quantize_chunk(GGML_TYPE_Q4_0, row_f.data(), w_q4.data() + (size_t) r * rb, 0, 1, K, nullptr);
+            }
+        }
+        std::vector<int32_t> id_map_v((size_t) N);
+        for (int64_t r = 0; r < N; ++r) {
+            id_map_v[(size_t) r] = (int32_t) (500 + r * 2);
+        }
+
+        const bool expose_both_seq = (!is_chain && use_id_map && seed_mode == 3);
+        const int  n_reps = 4;
+
+        auto run_once = [&](bool enable_fast,
+                std::vector<int32_t> & out_ids,
+                std::vector<float>   & out_f32,
+                std::vector<int32_t> & out_topk,
+                std::vector<int32_t> & out_raw_topk,
+                uint64_t             & fires_delta) -> bool {
+            setenv("GGML_CUDA_MTP_DRAFT_FAST", enable_fast ? "1" : "0", 1);
+            // Fresh CUDA backend per run prevents CUDA-graph cache key reuse between OFF and ON runs.
+            ggml_backend_t be_cuda = ggml_backend_dev_init(dev, nullptr);
+            if (!be_cuda) { return false; }
+            ggml_backend_dev_t dev_cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+            ggml_backend_t be_cpu = dev_cpu ? ggml_backend_dev_init(dev_cpu, nullptr) : nullptr;
+            if (!be_cpu) { ggml_backend_free(be_cuda); return false; }
+            ggml_backend_t backends[2] = { be_cuda, be_cpu };
+            ggml_backend_sched_t sched = ggml_backend_sched_new(backends, nullptr, 2, 1024, false, true);
+
+            // Allocate all input leaf tensors directly in a CUDA backend buffer (ensures true CUDA placement).
+            ggml_context * ctx_in = ggml_init({ ggml_tensor_overhead() * 16, nullptr, true });
+            ggml_tensor * w = ::ggml_new_tensor_2d(ctx_in, GGML_TYPE_Q4_0, K, N);
+            ggml_tensor * x = ::ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, K, 1);
+            ggml_tensor * id_map = use_id_map ? ::ggml_new_tensor_1d(ctx_in, GGML_TYPE_I32, N) : nullptr;
+            ggml_tensor * samp = is_chain ? ::ggml_new_tensor_1d(ctx_in, GGML_TYPE_F32, 4) : nullptr;
+            ggml_tensor * u    = is_chain ? ::ggml_new_tensor_1d(ctx_in, GGML_TYPE_F32, 1) : nullptr;
+            ggml_backend_buffer_t buf_in = ggml_backend_alloc_ctx_tensors(ctx_in, be_cuda);
+            if (!buf_in) {
+                ggml_free(ctx_in);
+                ggml_backend_sched_free(sched);
+                ggml_backend_free(be_cpu);
+                ggml_backend_free(be_cuda);
+                return false;
+            }
+
+            ggml_context * ctx = ggml_init({ ggml_tensor_overhead() * 256 + ggml_graph_overhead_custom(256, false), nullptr, true });
+            ggml_tensor * id_out = nullptr;
+            ggml_tensor * id_read = nullptr;
+            ggml_tensor * row_out = nullptr;
+            ggml_tensor * topk_out = nullptr;
+            ggml_tensor * cands_out = nullptr;
+            ggml_tensor * logits_out = nullptr;
+
+            ggml_cgraph * gf = ggml_new_graph_custom(ctx, 256, false);
+            ggml_tensor * logits = ggml_mul_mat(ctx, w, x);
+
+            if (is_chain) {
+                row_out = test_q4p_round_chain_sample::build_sample_sub(
+                        ctx, logits, k, samp, u, id_map, &id_out, raw_candidates);
+                // id_out is ggml_reshape_1d(ctx, id, 1); when with_row is true, only row_out (which reads id,
+                // not id_out) is expanded into gf, so read/mark the underlying id tensor when with_row is true.
+                id_read = with_row && id_out->view_src ? id_out->view_src : id_out;
+                ggml_set_output(id_read);
+                if (with_row) {
+                    ggml_set_output(row_out);
+                    ggml_build_forward_expand(gf, row_out);
+                } else {
+                    ggml_build_forward_expand(gf, id_out);
+                }
+            } else {
+                topk_out = ggml_top_k(ctx, logits, k);
+                if (use_id_map) {
+                    if (expose_both_seq) {
+                        ggml_set_output(topk_out);
+                        ggml_build_forward_expand(gf, topk_out);
+                    }
+                    cands_out = ggml_get_rows(ctx, ggml_reshape_2d(ctx, id_map, 1, N), topk_out);
+                    ggml_set_output(cands_out);
+                    ggml_build_forward_expand(gf, cands_out);
+                } else {
+                    ggml_set_output(topk_out);
+                    ggml_build_forward_expand(gf, topk_out);
+                }
+                logits_out = ggml_get_rows(ctx, ggml_reshape_2d(ctx, logits, 1, N), topk_out);
+                ggml_set_output(logits_out);
+                ggml_build_forward_expand(gf, logits_out);
+            }
+
+            ggml_backend_sched_reset(sched);
+            for (int ni = 0; ni < gf->n_nodes; ++ni) {
+                if (gf->nodes[ni] != nullptr) {
+                    ggml_backend_sched_set_tensor_backend(sched, gf->nodes[ni], be_cuda);
+                }
+            }
+            if (!ggml_backend_sched_alloc_graph(sched, gf)) {
+                ggml_backend_sched_free(sched);
+                ggml_free(ctx);
+                ggml_backend_buffer_free(buf_in);
+                ggml_free(ctx_in);
+                ggml_backend_free(be_cpu);
+                ggml_backend_free(be_cuda);
+                return false;
+            }
+            // Assert every compute node landed on CUDA (prevents silent CPU fallback false-passes).
+            for (int ni = 0; ni < gf->n_nodes; ++ni) {
+                if (gf->nodes[ni] != nullptr && gf->nodes[ni]->op != GGML_OP_NONE &&
+                        ggml_backend_sched_get_tensor_backend(sched, gf->nodes[ni]) != be_cuda) {
+                    printf("[MTP-DRAFT-FAST] node %d (%s) not placed on CUDA ", ni, ggml_op_name(gf->nodes[ni]->op));
+                    ggml_backend_sched_free(sched);
+                    ggml_free(ctx);
+                    ggml_backend_buffer_free(buf_in);
+                    ggml_free(ctx_in);
+                    ggml_backend_free(be_cpu);
+                    ggml_backend_free(be_cuda);
+                    return false;
+                }
+            }
+
+            ggml_backend_tensor_set(w, w_q4.data(), 0, w_q4.size());
+            if (id_map) {
+                ggml_backend_tensor_set(id_map, id_map_v.data(), 0, id_map_v.size() * sizeof(int32_t));
+            }
+            if (samp) {
+                float s[4] = { 1.0f, 0.95f, -1e30f, 0.0f };
+                if (seed_mode == 2) {
+                    s[0] = 1.0f / 0.7f;
+                    s[1] = 0.85f;
+                    s[2] = std::log(0.05f);
+                }
+                ggml_backend_tensor_set(samp, s, 0, sizeof(s));
+            }
+
+            out_ids.clear();
+            out_f32.clear();
+            out_topk.clear();
+            out_raw_topk.clear();
+            const uint64_t f_before = get_fires();
+            bool run_ok = true;
+            for (int rep = 0; rep < n_reps; ++rep) {
+                std::vector<float> xv((size_t) K);
+                const float x_scale = 10.0f / (float) K;
+                for (int64_t c = 0; c < K; ++c) {
+                    xv[(size_t) c] = (1.0f + 0.08f * (float) rep + 0.05f * std::sin((float) (c + rep * 13))) * x_scale;
+                }
+                ggml_backend_tensor_set(x, xv.data(), 0, xv.size() * sizeof(float));
+                if (u) {
+                    const float uv = 0.10f + 0.25f * (float) rep; // 0.10, 0.35, 0.60, 0.85
+                    ggml_backend_tensor_set(u, &uv, 0, sizeof(float));
+                }
+                if (ggml_backend_sched_graph_compute(sched, gf) != GGML_STATUS_SUCCESS) {
+                    run_ok = false;
+                    break;
+                }
+                if (is_chain) {
+                    int32_t did = -1;
+                    ggml_backend_tensor_get(id_read, &did, 0, sizeof(int32_t));
+                    out_ids.push_back(did);
+                    if (with_row) {
+                        const int32_t rl = 2 + 2 * k;
+                        const size_t off = out_f32.size();
+                        out_f32.resize(off + (size_t) rl);
+                        ggml_backend_tensor_get(row_out, out_f32.data() + off, 0, (size_t) rl * sizeof(float));
+                    }
+                } else {
+                    const size_t off_f = out_f32.size();
+                    out_f32.resize(off_f + (size_t) k);
+                    ggml_backend_tensor_get(logits_out, out_f32.data() + off_f, 0, (size_t) k * sizeof(float));
+                    const size_t off_i = out_topk.size();
+                    out_topk.resize(off_i + (size_t) k);
+                    ggml_backend_tensor_get(use_id_map ? cands_out : topk_out, out_topk.data() + off_i, 0, (size_t) k * sizeof(int32_t));
+                    if (expose_both_seq) {
+                        const size_t off_r = out_raw_topk.size();
+                        out_raw_topk.resize(off_r + (size_t) k);
+                        ggml_backend_tensor_get(topk_out, out_raw_topk.data() + off_r, 0, (size_t) k * sizeof(int32_t));
+                    }
+                }
+            }
+            fires_delta = get_fires() - f_before;
+
+            ggml_backend_sched_free(sched);
+            ggml_free(ctx);
+            ggml_backend_buffer_free(buf_in);
+            ggml_free(ctx_in);
+            ggml_backend_free(be_cpu);
+            ggml_backend_free(be_cuda);
+            return run_ok;
+        };
+
+        std::vector<int32_t> ref_ids, got_ids, ref_tk, got_tk, ref_raw_tk, got_raw_tk;
+        std::vector<float>   ref_f32, got_f32;
+        uint64_t fires_off = 0, fires_on = 0;
+        const bool ok_ref = run_once(false, ref_ids, ref_f32, ref_tk, ref_raw_tk, fires_off);
+        const bool ok_got = ok_ref && run_once(true, got_ids, got_f32, got_tk, got_raw_tk, fires_on);
+        restore_env();
+
+        if (!ok_ref || !ok_got) {
+            printf("[MTP-DRAFT-FAST] head graph compute failed (ref=%d got=%d) ", (int) ok_ref, (int) ok_got);
+            return false;
+        }
+        // Under CUDA graphs, host launch count increments on warmup/capture (fires_on >= 1) and replays on reps 3..4.
+        if (fires_off != 0 || fires_on < 1) {
+            printf("[MTP-DRAFT-FAST] head fire count invalid (off=%llu on=%llu want>=1) ",
+                   (unsigned long long) fires_off, (unsigned long long) fires_on);
+            return false;
+        }
+
+        // Strict weak ordering comparators (no non-transitive tolerance band).
+        auto sort_by_id = [](std::vector<std::pair<int32_t, float>> & v) {
+            std::sort(v.begin(), v.end(), [](const auto & a, const auto & b) {
+                return a.first < b.first;
+            });
+        };
+        auto sort_by_val_desc = [](std::vector<std::pair<int32_t, float>> & v) {
+            std::sort(v.begin(), v.end(), [](const auto & a, const auto & b) {
+                if (a.second != b.second) { return a.second > b.second; }
+                return a.first < b.first;
+            });
+        };
+
+        // Compare two top-k (id, logit) sets; tie-aware when seed_mode == 1 (reference bitonic sort is unstable on ties).
+        auto compare_topk_sets = [&](int rep, const char * tag,
+                std::vector<std::pair<int32_t, float>> rset,
+                std::vector<std::pair<int32_t, float>> gset,
+                bool check_boundary_tie, bool ids_are_mapped) -> bool {
+            if (seed_mode != 1) {
+                sort_by_id(rset);
+                sort_by_id(gset);
+                for (int32_t j = 0; j < k; ++j) {
+                    if (rset[(size_t) j].first != gset[(size_t) j].first) {
+                        printf("[MTP-DRAFT-FAST] %s cand id mismatch rep=%d j=%d got=%d ref=%d ",
+                               tag, rep, j, gset[(size_t) j].first, rset[(size_t) j].first);
+                        return false;
+                    }
+                    const float diff = std::fabs(rset[(size_t) j].second - gset[(size_t) j].second);
+                    const float tol  = 1e-5f * std::max(1.0f, std::fabs(rset[(size_t) j].second));
+                    if (diff > tol) {
+                        printf("[MTP-DRAFT-FAST] %s logit diff rep=%d j=%d got=%.6f ref=%.6f diff=%.3e tol=%.3e ",
+                               tag, rep, j, gset[(size_t) j].second, rset[(size_t) j].second, diff, tol);
+                        return false;
+                    }
+                }
+                return true;
+            }
+            // Tie mode (seed_mode == 1):
+            // 1. Multiset of sorted logit values must match within relative tol.
+            sort_by_val_desc(rset);
+            sort_by_val_desc(gset);
+            for (int32_t j = 0; j < k; ++j) {
+                const float diff = std::fabs(rset[(size_t) j].second - gset[(size_t) j].second);
+                const float tol  = 1e-5f * std::max(1.0f, std::fabs(rset[(size_t) j].second));
+                if (diff > tol) {
+                    printf("[MTP-DRAFT-FAST] %s tie logit multiset diff rep=%d j=%d got=%.6f ref=%.6f diff=%.3e ",
+                           tag, rep, j, gset[(size_t) j].second, rset[(size_t) j].second, diff);
+                    return false;
+                }
+            }
+            // 2. All IDs strictly above the k-th boundary value must match as a set.
+            const float kth_val = rset[(size_t) (k - 1)].second;
+            std::set<int32_t> r_above, g_above;
+            for (int32_t j = 0; j < k; ++j) {
+                if (rset[(size_t) j].second > kth_val + 1e-3f) { r_above.insert(rset[(size_t) j].first); }
+                if (gset[(size_t) j].second > kth_val + 1e-3f) { g_above.insert(gset[(size_t) j].first); }
+            }
+            if (r_above != g_above) {
+                printf("[MTP-DRAFT-FAST] %s tie strict-above set mismatch rep=%d (r=%zu g=%zu) ",
+                       tag, rep, r_above.size(), g_above.size());
+                return false;
+            }
+            // 3. Direct oracle check of fused kernel's deterministic smaller-index tie-breaker at k-th boundary:
+            //    boundary_row (< N-1) MUST be present in gset, and N-1 MUST be excluded.
+            if (check_boundary_tie && boundary_row >= 0 && boundary_row < N - 1) {
+                const int32_t want_id = ids_are_mapped ? id_map_v[(size_t) boundary_row] : (int32_t) boundary_row;
+                const int32_t excl_id = ids_are_mapped ? id_map_v[(size_t) (N - 1)]      : (int32_t) (N - 1);
+                bool has_want = false, has_excl = false;
+                for (const auto & p : gset) {
+                    if (p.first == want_id) { has_want = true; }
+                    if (p.first == excl_id) { has_excl = true; }
+                }
+                if (!has_want || has_excl) {
+                    printf("[MTP-DRAFT-FAST] %s boundary tie-break wrong rep=%d want=%d(%d) excl=%d(%d) ",
+                           tag, rep, want_id, (int) has_want, excl_id, (int) has_excl);
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        if (is_chain) {
+            if (seed_mode != 1) {
+                for (int rep = 0; rep < n_reps; ++rep) {
+                    if (ref_ids[rep] != got_ids[rep]) {
+                        printf("[MTP-DRAFT-FAST] chain drawn id mismatch rep=%d got=%d ref=%d ",
+                               rep, got_ids[rep], ref_ids[rep]);
+                        return false;
+                    }
+                }
+            }
+            if (with_row) {
+                if (ref_f32.size() != got_f32.size()) { return false; }
+                const int32_t rl = 2 + 2 * k;
+                std::set<int> picks_seen;
+                for (int rep = 0; rep < n_reps; ++rep) {
+                    const float * rr = ref_f32.data() + (size_t) rep * (size_t) rl;
+                    const float * gr = got_f32.data() + (size_t) rep * (size_t) rl;
+                    if (rr[1] != gr[1]) {
+                        printf("[MTP-DRAFT-FAST] chain pick mismatch rep=%d got=%.0f ref=%.0f ", rep, gr[1], rr[1]);
+                        return false;
+                    }
+                    if (seed_mode != 1 && rr[0] != gr[0]) {
+                        printf("[MTP-DRAFT-FAST] chain drawn id mismatch rep=%d got=%.0f ref=%.0f ", rep, gr[0], rr[0]);
+                        return false;
+                    }
+                    if ((int32_t) gr[0] != got_ids[rep]) {
+                        printf("[MTP-DRAFT-FAST] chain row[0] != id_out rep=%d row0=%.0f id=%d ", rep, gr[0], got_ids[rep]);
+                        return false;
+                    }
+                    picks_seen.insert((int) gr[1]);
+                    std::vector<std::pair<int32_t, float>> rset((size_t) k), gset((size_t) k);
+                    for (int32_t j = 0; j < k; ++j) {
+                        rset[(size_t) j] = { (int32_t) rr[2 + j], rr[2 + k + j] };
+                        gset[(size_t) j] = { (int32_t) gr[2 + j], gr[2 + k + j] };
+                    }
+                    if (seed_mode == 1) {
+                        // In tie mode, verify drawn_id exists in gset with the same logit as ref's drawn_id.
+                        float ref_drawn_l = -INFINITY, got_drawn_l = -INFINITY;
+                        for (int32_t j = 0; j < k; ++j) {
+                            if (rset[(size_t) j].first == (int32_t) rr[0]) { ref_drawn_l = rset[(size_t) j].second; }
+                            if (gset[(size_t) j].first == (int32_t) gr[0]) { got_drawn_l = gset[(size_t) j].second; }
+                        }
+                        const float diff = std::fabs(ref_drawn_l - got_drawn_l);
+                        const float tol  = 1e-5f * std::max(1.0f, std::fabs(ref_drawn_l));
+                        if (!std::isfinite(ref_drawn_l) || !std::isfinite(got_drawn_l) || diff > tol) {
+                            printf("[MTP-DRAFT-FAST] chain tie drawn logit mismatch rep=%d got=%.6f ref=%.6f ",
+                                   rep, got_drawn_l, ref_drawn_l);
+                            return false;
+                        }
+                    }
+                    if (!compare_topk_sets(rep, "chain", rset, gset, /*check_boundary_tie=*/true, use_id_map)) {
+                        return false;
+                    }
+                }
+                if (k >= 10 && seed_mode == 0 && picks_seen.size() < 2) {
+                    printf("[MTP-DRAFT-FAST] sampling epilogue did not draw multiple ranks (distinct_picks=%zu) ",
+                           picks_seen.size());
+                    return false;
+                }
+            }
+        } else {
+            if (ref_f32.size() != got_f32.size() || ref_tk.size() != got_tk.size()) { return false; }
+            for (int rep = 0; rep < n_reps; ++rep) {
+                std::vector<std::pair<int32_t, float>> rset((size_t) k), gset((size_t) k);
+                for (int32_t j = 0; j < k; ++j) {
+                    const size_t idx = (size_t) rep * (size_t) k + (size_t) j;
+                    rset[(size_t) j] = { ref_tk[idx], ref_f32[idx] };
+                    gset[(size_t) j] = { got_tk[idx], got_f32[idx] };
+                }
+                if (!compare_topk_sets(rep, "seq", rset, gset, /*check_boundary_tie=*/true, use_id_map)) {
+                    return false;
+                }
+                if (expose_both_seq) {
+                    std::vector<std::pair<int32_t, float>> rr((size_t) k), gr((size_t) k);
+                    for (int32_t j = 0; j < k; ++j) {
+                        const size_t idx = (size_t) rep * (size_t) k + (size_t) j;
+                        rr[(size_t) j] = { ref_raw_tk[idx], ref_f32[idx] };
+                        gr[(size_t) j] = { got_raw_tk[idx], got_f32[idx] };
+                    }
+                    if (!compare_topk_sets(rep, "seq_raw", rr, gr, /*check_boundary_tie=*/true, /*ids_are_mapped=*/false)) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+};
+
+struct test_mtp_draft_fast_pool_mask : public test_case {
+    const int64_t n_pool;
+    const bool    is_range;
+
+    std::string op_desc(ggml_tensor *) override { return "MTP_DRAFT_FAST_POOL_MASK"; }
+    std::string vars() override { return VARS_TO_STR2(n_pool, is_range); }
+    size_t max_tensors() override { return 64; }
+    size_t op_size(ggml_tensor * t) override { return ggml_nbytes(t); }
+    bool   run_whole_graph() override { return true; }
+    bool   handles_skipped_ids() override { return true; }
+
+    test_mtp_draft_fast_pool_mask(int64_t n_pool, bool is_range) : n_pool(n_pool), is_range(is_range) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 32);
+        ggml_set_name(a, "mdf_pm_dummy");
+        return ggml_scale(ctx, a, 1.0f);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op == GGML_OP_NONE && std::strcmp(t->name, "mdf_pm_dummy") == 0) {
+                std::vector<float> z(32, 1.0f);
+                ggml_backend_tensor_set(t, z.data(), 0, z.size() * sizeof(float));
+            }
+        }
+    }
+
+    bool verify_backend_result(ggml_backend_t backend) override {
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        const char * reg_name  = reg ? ggml_backend_reg_name(reg) : nullptr;
+        if (!reg_name || std::strcmp(reg_name, "CUDA") != 0) {
+            return true;
+        }
+        using fire_count_fn = uint64_t (*)();
+        auto get_fires = (fire_count_fn) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_mtp_draft_fast_fire_count");
+        if (!get_fires) {
+            printf("[MTP-DRAFT-FAST] missing ggml_cuda_mtp_draft_fast_fire_count proc ");
+            return false;
+        }
+        const char * prev_env = std::getenv("GGML_CUDA_MTP_DRAFT_FAST");
+        std::string saved_env = prev_env ? std::string(prev_env) : std::string();
+        const bool had_env    = (prev_env != nullptr);
+        auto restore_env = [&]() {
+            if (had_env) { setenv("GGML_CUDA_MTP_DRAFT_FAST", saved_env.c_str(), 1); }
+            else         { unsetenv("GGML_CUDA_MTP_DRAFT_FAST"); }
+        };
+
+        std::vector<int32_t> cells_v((size_t) n_pool);
+        for (int64_t i = 0; i < n_pool; ++i) {
+            cells_v[(size_t) i] = (int32_t) ((i * 7 + 13) % (n_pool + 50));
+        }
+
+        auto run_once = [&](bool enable_fast, std::vector<int32_t> & out_v, uint64_t & fires_delta) -> bool {
+            setenv("GGML_CUDA_MTP_DRAFT_FAST", enable_fast ? "1" : "0", 1);
+            ggml_backend_t be_cuda = ggml_backend_dev_init(dev, nullptr);
+            if (!be_cuda) { return false; }
+            ggml_backend_dev_t dev_cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+            ggml_backend_t be_cpu = dev_cpu ? ggml_backend_dev_init(dev_cpu, nullptr) : nullptr;
+            if (!be_cpu) { ggml_backend_free(be_cuda); return false; }
+            ggml_backend_t backends[2] = { be_cuda, be_cpu };
+            ggml_backend_sched_t sched = ggml_backend_sched_new(backends, nullptr, 2, 128, false, true);
+
+            ggml_context * ctx_in = ggml_init({ ggml_tensor_overhead() * 8, nullptr, true });
+            ggml_tensor * pool_cells = ::ggml_new_tensor_1d(ctx_in, GGML_TYPE_I32, n_pool);
+            ggml_tensor * pool_mask = is_range
+                ? ::ggml_new_tensor_2d(ctx_in, GGML_TYPE_I32, 2, 1)
+                : ::ggml_new_tensor_2d(ctx_in, GGML_TYPE_F16, n_pool, 1);
+            ggml_backend_buffer_t buf_in = ggml_backend_alloc_ctx_tensors(ctx_in, be_cuda);
+            if (!buf_in) {
+                ggml_free(ctx_in);
+                ggml_backend_sched_free(sched);
+                ggml_backend_free(be_cpu);
+                ggml_backend_free(be_cuda);
+                return false;
+            }
+
+            ggml_context * ctx = ggml_init({ ggml_tensor_overhead() * 128 + ggml_graph_overhead_custom(128, false), nullptr, true });
+            ggml_tensor * cells = ggml_cast(ctx, pool_cells, GGML_TYPE_F32);
+            ggml_tensor * live = nullptr;
+            if (is_range) {
+                ggml_tensor * range = ggml_cast(ctx, pool_mask, GGML_TYPE_F32);
+                ggml_tensor * lo = ggml_view_1d(ctx, range, 1, 0);
+                ggml_tensor * hi = ggml_view_1d(ctx, range, 1, sizeof(float));
+                ggml_tensor * rank = ggml_scale_bias(ctx, ggml_cumsum(ctx, ggml_fill(ctx, cells, 1.0f)), 1.0f, -1.0f);
+                live = ggml_mul(ctx,
+                        ggml_clamp(ctx, ggml_scale_bias(ctx, ggml_sub(ctx, rank, lo), 1.0f, 1.0f), 0.0f, 1.0f),
+                        ggml_clamp(ctx, ggml_neg(ctx, ggml_sub(ctx, rank, hi)), 0.0f, 1.0f));
+            } else {
+                live = ggml_reshape_1d(ctx, ggml_cast(ctx, pool_mask, GGML_TYPE_F32), n_pool);
+                live = ggml_clamp(ctx, ggml_scale_bias(ctx, live, 1.0f, 1.0f), 0.0f, 1.0f);
+            }
+            ggml_tensor * dummy = ggml_view_1d(ctx, cells, 1, (n_pool - 1) * sizeof(float));
+            ggml_tensor * dst = ggml_cast(ctx, ggml_add(ctx, ggml_mul(ctx, ggml_sub(ctx, cells, dummy), live), dummy), GGML_TYPE_I32);
+            ggml_set_output(dst);
+
+            ggml_cgraph * gf = ggml_new_graph_custom(ctx, 128, false);
+            ggml_build_forward_expand(gf, dst);
+            ggml_backend_sched_reset(sched);
+            for (int ni = 0; ni < gf->n_nodes; ++ni) {
+                if (gf->nodes[ni] != nullptr) {
+                    ggml_backend_sched_set_tensor_backend(sched, gf->nodes[ni], be_cuda);
+                }
+            }
+            if (!ggml_backend_sched_alloc_graph(sched, gf)) {
+                ggml_backend_sched_free(sched);
+                ggml_free(ctx);
+                ggml_backend_buffer_free(buf_in);
+                ggml_free(ctx_in);
+                ggml_backend_free(be_cpu);
+                ggml_backend_free(be_cuda);
+                return false;
+            }
+            for (int ni = 0; ni < gf->n_nodes; ++ni) {
+                if (gf->nodes[ni] != nullptr && gf->nodes[ni]->op != GGML_OP_NONE &&
+                        ggml_backend_sched_get_tensor_backend(sched, gf->nodes[ni]) != be_cuda) {
+                    printf("[MTP-DRAFT-FAST] pool_mask node %d not placed on CUDA ", ni);
+                    ggml_backend_sched_free(sched);
+                    ggml_free(ctx);
+                    ggml_backend_buffer_free(buf_in);
+                    ggml_free(ctx_in);
+                    ggml_backend_free(be_cpu);
+                    ggml_backend_free(be_cuda);
+                    return false;
+                }
+            }
+            ggml_backend_tensor_set(pool_cells, cells_v.data(), 0, cells_v.size() * sizeof(int32_t));
+            if (is_range) {
+                const int32_t r[2] = { (int32_t) (n_pool / 5), (int32_t) (n_pool * 4 / 5) };
+                ggml_backend_tensor_set(pool_mask, r, 0, sizeof(r));
+            } else {
+                std::vector<ggml_fp16_t> mv((size_t) n_pool);
+                for (int64_t i = 0; i < n_pool; ++i) {
+                    mv[(size_t) i] = ggml_fp32_to_fp16((i % 3 == 0) ? -INFINITY : 0.0f);
+                }
+                ggml_backend_tensor_set(pool_mask, mv.data(), 0, mv.size() * sizeof(ggml_fp16_t));
+            }
+
+            const uint64_t f_before = get_fires();
+            const bool ok = ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS;
+            fires_delta = get_fires() - f_before;
+            out_v.resize((size_t) n_pool);
+            if (ok) {
+                ggml_backend_tensor_get(dst, out_v.data(), 0, out_v.size() * sizeof(int32_t));
+            }
+            ggml_backend_sched_free(sched);
+            ggml_free(ctx);
+            ggml_backend_buffer_free(buf_in);
+            ggml_free(ctx_in);
+            ggml_backend_free(be_cpu);
+            ggml_backend_free(be_cuda);
+            return ok;
+        };
+
+        std::vector<int32_t> ref_v, got_v;
+        uint64_t fires_off = 0, fires_on = 0;
+        const bool ok_ref = run_once(false, ref_v, fires_off);
+        const bool ok_got = ok_ref && run_once(true, got_v, fires_on);
+        restore_env();
+        if (!ok_ref || !ok_got || fires_off != 0 || fires_on < 1 || ref_v != got_v) {
+            printf("[MTP-DRAFT-FAST] pool_mask fail (ref=%d got=%d off=%llu on=%llu) ",
+                   (int) ok_ref, (int) ok_got, (unsigned long long) fires_off, (unsigned long long) fires_on);
+            return false;
+        }
+        return true;
+    }
+};
+
+struct test_mtp_draft_fast_qsa_store : public test_case {
+    const int64_t   idx_dim;
+    const int64_t   n_tokens;
+    const ggml_type cache_type;
+
+    std::string op_desc(ggml_tensor *) override { return "MTP_DRAFT_FAST_QSA_STORE"; }
+    std::string vars() override { return VARS_TO_STR3(idx_dim, n_tokens, cache_type); }
+    size_t max_tensors() override { return 64; }
+    size_t op_size(ggml_tensor * t) override { return ggml_nbytes(t); }
+    bool   run_whole_graph() override { return true; }
+    bool   handles_skipped_ids() override { return true; }
+
+    test_mtp_draft_fast_qsa_store(int64_t idx_dim, int64_t n_tokens, ggml_type cache_type)
+        : idx_dim(idx_dim), n_tokens(n_tokens), cache_type(cache_type) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 32);
+        ggml_set_name(a, "mdf_qs_dummy");
+        return ggml_scale(ctx, a, 1.0f);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op == GGML_OP_NONE && std::strcmp(t->name, "mdf_qs_dummy") == 0) {
+                std::vector<float> z(32, 1.0f);
+                ggml_backend_tensor_set(t, z.data(), 0, z.size() * sizeof(float));
+            }
+        }
+    }
+
+    bool verify_backend_result(ggml_backend_t backend) override {
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        const char * reg_name  = reg ? ggml_backend_reg_name(reg) : nullptr;
+        if (!reg_name || std::strcmp(reg_name, "CUDA") != 0) {
+            return true;
+        }
+        using fire_count_fn = uint64_t (*)();
+        auto get_fires = (fire_count_fn) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_mtp_draft_fast_fire_count");
+        if (!get_fires) {
+            printf("[MTP-DRAFT-FAST] missing ggml_cuda_mtp_draft_fast_fire_count proc ");
+            return false;
+        }
+        const char * prev_env = std::getenv("GGML_CUDA_MTP_DRAFT_FAST");
+        std::string saved_env = prev_env ? std::string(prev_env) : std::string();
+        const bool had_env    = (prev_env != nullptr);
+        auto restore_env = [&]() {
+            if (had_env) { setenv("GGML_CUDA_MTP_DRAFT_FAST", saved_env.c_str(), 1); }
+            else         { unsetenv("GGML_CUDA_MTP_DRAFT_FAST"); }
+        };
+
+        const int64_t n_kv = 64;
+        std::vector<float> kraw_v((size_t) (idx_dim * n_tokens));
+        for (size_t i = 0; i < kraw_v.size(); ++i) {
+            kraw_v[i] = -1.5f + 0.01f * (float) (i % 300);
+        }
+        std::vector<int64_t> idxs_v((size_t) n_tokens);
+        for (int64_t t = 0; t < n_tokens; ++t) {
+            idxs_v[(size_t) t] = (t * 7 + 3) % n_kv;
+        }
+
+        auto run_once = [&](bool enable_fast, std::vector<uint8_t> & out_bytes, uint64_t & fires_delta) -> bool {
+            setenv("GGML_CUDA_MTP_DRAFT_FAST", enable_fast ? "1" : "0", 1);
+            ggml_backend_t be_cuda = ggml_backend_dev_init(dev, nullptr);
+            if (!be_cuda) { return false; }
+            ggml_backend_dev_t dev_cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+            ggml_backend_t be_cpu = dev_cpu ? ggml_backend_dev_init(dev_cpu, nullptr) : nullptr;
+            if (!be_cpu) { ggml_backend_free(be_cuda); return false; }
+            ggml_backend_t backends[2] = { be_cuda, be_cpu };
+            ggml_backend_sched_t sched = ggml_backend_sched_new(backends, nullptr, 2, 128, false, true);
+
+            ggml_context * ctx_in = ggml_init({ ggml_tensor_overhead() * 8, nullptr, true });
+            ggml_tensor * cache = ::ggml_new_tensor_2d(ctx_in, cache_type, 2 * idx_dim, n_kv);
+            ggml_tensor * k_raw = ::ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, idx_dim, n_tokens);
+            ggml_tensor * k_idxs = ::ggml_new_tensor_1d(ctx_in, GGML_TYPE_I64, n_tokens);
+            ggml_backend_buffer_t buf_in = ggml_backend_alloc_ctx_tensors(ctx_in, be_cuda);
+            if (!buf_in) {
+                ggml_free(ctx_in);
+                ggml_backend_sched_free(sched);
+                ggml_backend_free(be_cpu);
+                ggml_backend_free(be_cuda);
+                return false;
+            }
+
+            ggml_context * ctx = ggml_init({ ggml_tensor_overhead() * 128 + ggml_graph_overhead_custom(128, false), nullptr, true });
+            ggml_tensor * pzero = ggml_fill(ctx, k_raw, 0.0f);
+            ggml_tensor * packed = ggml_concat(ctx, k_raw, pzero, 0);
+            packed = ggml_reshape_3d(ctx, packed, 2 * idx_dim, 1, n_tokens);
+            packed = ggml_view_2d(ctx, packed, 2 * idx_dim, n_tokens, packed->nb[2], 0);
+            ggml_tensor * sr = ggml_set_rows(ctx, cache, packed, k_idxs);
+            ggml_set_output(sr);
+
+            ggml_cgraph * gf = ggml_new_graph_custom(ctx, 128, false);
+            ggml_build_forward_expand(gf, sr);
+            ggml_backend_sched_reset(sched);
+            for (int ni = 0; ni < gf->n_nodes; ++ni) {
+                if (gf->nodes[ni] != nullptr) {
+                    ggml_backend_sched_set_tensor_backend(sched, gf->nodes[ni], be_cuda);
+                }
+            }
+            if (!ggml_backend_sched_alloc_graph(sched, gf)) {
+                ggml_backend_sched_free(sched);
+                ggml_free(ctx);
+                ggml_backend_buffer_free(buf_in);
+                ggml_free(ctx_in);
+                ggml_backend_free(be_cpu);
+                ggml_backend_free(be_cuda);
+                return false;
+            }
+            for (int ni = 0; ni < gf->n_nodes; ++ni) {
+                if (gf->nodes[ni] != nullptr && gf->nodes[ni]->op != GGML_OP_NONE &&
+                        ggml_backend_sched_get_tensor_backend(sched, gf->nodes[ni]) != be_cuda) {
+                    printf("[MTP-DRAFT-FAST] qsa_store node %d not placed on CUDA ", ni);
+                    ggml_backend_sched_free(sched);
+                    ggml_free(ctx);
+                    ggml_backend_buffer_free(buf_in);
+                    ggml_free(ctx_in);
+                    ggml_backend_free(be_cpu);
+                    ggml_backend_free(be_cuda);
+                    return false;
+                }
+            }
+            const size_t cbytes = ggml_nbytes(cache);
+            std::vector<uint8_t> init_c(cbytes, 0x3c);
+            ggml_backend_tensor_set(cache, init_c.data(), 0, cbytes);
+            ggml_backend_tensor_set(k_raw, kraw_v.data(), 0, kraw_v.size() * sizeof(float));
+            ggml_backend_tensor_set(k_idxs, idxs_v.data(), 0, idxs_v.size() * sizeof(int64_t));
+
+            const uint64_t f_before = get_fires();
+            const bool ok = ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS;
+            fires_delta = get_fires() - f_before;
+            out_bytes.resize(cbytes);
+            if (ok) {
+                ggml_backend_tensor_get(sr, out_bytes.data(), 0, cbytes);
+            }
+            ggml_backend_sched_free(sched);
+            ggml_free(ctx);
+            ggml_backend_buffer_free(buf_in);
+            ggml_free(ctx_in);
+            ggml_backend_free(be_cpu);
+            ggml_backend_free(be_cuda);
+            return ok;
+        };
+
+        std::vector<uint8_t> ref_b, got_b;
+        uint64_t fires_off = 0, fires_on = 0;
+        const bool ok_ref = run_once(false, ref_b, fires_off);
+        const bool ok_got = ok_ref && run_once(true, got_b, fires_on);
+        restore_env();
+        if (!ok_ref || !ok_got || fires_off != 0 || fires_on < 1 || ref_b != got_b) {
+            printf("[MTP-DRAFT-FAST] qsa_store fail (ref=%d got=%d off=%llu on=%llu) ",
+                   (int) ok_ref, (int) ok_got, (unsigned long long) fires_off, (unsigned long long) fires_on);
+            return false;
+        }
+        return true;
+    }
+};
+
 // Deserializable generic test case
 struct input_tensor {
     ggml_type type;
@@ -42748,6 +43563,22 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_q4p_round_chain_sample(1024, 20, true,  true,  false, 1));
     test_cases.emplace_back(new test_q4p_round_chain_sample(1024, 64, true,  true,  true,  0));
     test_cases.emplace_back(new test_q4p_round_chain_sample( 512, 10, false, true,  true,  2));
+
+    // [MTP-DRAFT-FAST] Fused Q4_0 LM-head+TopK+ChainSample/Gather, pool_cells live-mask, and QSA store.
+    test_cases.emplace_back(new test_mtp_draft_fast_head( 256,   4096,  1, true,  true,  true,  true,  0));
+    test_cases.emplace_back(new test_mtp_draft_fast_head(2048,  65536, 20, true,  true,  true,  true,  0));
+    test_cases.emplace_back(new test_mtp_draft_fast_head(2048,  65536, 20, true,  true,  true,  true,  1)); // ties incl. k-th boundary
+    test_cases.emplace_back(new test_mtp_draft_fast_head(2048,  65536, 20, true,  true,  true,  true,  2)); // temp=0.7, top_p=0.85, min_p=0.05
+    test_cases.emplace_back(new test_mtp_draft_fast_head(4096,   8192, 64, true,  false, false, true,  0)); // large K + max k=64
+    test_cases.emplace_back(new test_mtp_draft_fast_head( 512,   5000, 10, true,  true,  true,  false, 0)); // id_out only (no row_out)
+    test_cases.emplace_back(new test_mtp_draft_fast_head(2048, 131072, 20, true,  true,  true,  true,  0)); // large N=131072 (many waves)
+    test_cases.emplace_back(new test_mtp_draft_fast_head(2048,  65536, 20, false, true,  false, false, 0));
+    test_cases.emplace_back(new test_mtp_draft_fast_head(2048,  65536, 20, false, true,  false, false, 3)); // seq both topk_dst + id_map
+    test_cases.emplace_back(new test_mtp_draft_fast_head( 512,  70000, 10, false, false, false, false, 1));
+    test_cases.emplace_back(new test_mtp_draft_fast_pool_mask(25000, true));
+    test_cases.emplace_back(new test_mtp_draft_fast_pool_mask( 4096, false));
+    test_cases.emplace_back(new test_mtp_draft_fast_qsa_store(128, 1, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_mtp_draft_fast_qsa_store(128, 4, GGML_TYPE_F32));
 
     // [Q4P_MU] Multi-user Qwen4 decode: direct-gather range-aware exact lightning indexer (T=8..20, F16/Q8_0/F32)
     // and range-aware Ampere top-k on pooled indexer scores (3x100K n_kv=75776, span<=32768 reg, span>32768 stream, span<k).

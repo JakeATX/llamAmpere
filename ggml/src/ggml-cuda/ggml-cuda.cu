@@ -144,6 +144,7 @@
 #include "ggml-cuda/ew-q4p.cuh"
 #include "ggml-cuda/gdn-q4p.cuh"
 #include "ggml-cuda/moeg-q4p.cuh"
+#include "ggml-cuda/mtp-draft-fast.cuh"
 #include "ggml-cuda/set.cuh"
 #include "ggml-cuda/set-rows-sjkvarn-rot.cuh"
 #include "ggml-cuda/set-rows.cuh"
@@ -18999,6 +19000,25 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
 
     ggml_tensor * node = cgraph->nodes[i];
+    // [MTP-DRAFT-FAST] Opt-in fast MTP draft fusions (GGML_CUDA_MTP_DRAFT_FAST=1, default OFF).
+    if ((node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_CPY || node->op == GGML_OP_FILL) &&
+            cuda_ctx->stream_context().concurrent_events.empty() &&
+            ggml_cuda_mtp_draft_fast_enabled()) {
+        const auto mdf_is_local = +[](const ggml_backend_cuda_context & c, const ggml_tensor * t) -> bool {
+            while (t != nullptr && t->view_src != nullptr) {
+                t = t->view_src;
+            }
+            if (t == nullptr || t->buffer == nullptr || !ggml_backend_buffer_is_cuda(t->buffer)) {
+                return false;
+            }
+            const auto * bctx = static_cast<const ggml_backend_cuda_buffer_context *>(t->buffer->context);
+            return bctx != nullptr && bctx->device == c.device;
+        };
+        const int n_mdf = ggml_cuda_try_fuse_mtp_draft_fast(*cuda_ctx, cgraph, i, mdf_is_local);
+        if (n_mdf > 0) {
+            return n_mdf;
+        }
+    }
     if (node->op == GGML_OP_TOP_K && cuda_ctx->stream_context().concurrent_events.empty() &&
             (ggml_cuda_try_q4p_qsa_topk_rows_packed(*cuda_ctx, cgraph, i) ||
              ggml_cuda_try_qsa_topk_rows_packed(*cuda_ctx, cgraph, i))) {
@@ -23422,6 +23442,10 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
         ggml_cuda_q4p_round_chain_sample_optimize(cgraph, params);
     }
 
+    if (!disable_fusion && ggml_cuda_mtp_draft_fast_enabled()) {
+        ggml_cuda_mtp_draft_fast_optimize(cgraph, params);
+    }
+
     if (!disable_fusion) {
         // add alloc deps for performance positive fusions. This may increase the overall compute buffer size.
         // TODO: consolidate fusion paths in graph_optimize and graph_compute
@@ -25852,6 +25876,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_qsa_resident_buffer_type") == 0) {
         return (void *) ggml_backend_cuda_qsa_resident_buffer_type;
+    }
+    if (strcmp(name, "ggml_cuda_mtp_draft_fast_fire_count") == 0) {
+        return (void *) ggml_cuda_mtp_draft_fast_fire_count;
     }
 #ifdef GGML_USE_NCCL
     if (strcmp(name, "ggml_backend_comm_init_rank") == 0) {
