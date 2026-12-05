@@ -3196,7 +3196,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     // only when rows_mask is active and context is deep enough for compact eligibility (avoids short-context scatter+expand).
     static const bool compact_direct_sel = [] {
         const char * e = getenv("GGML_CUDA_Q4_SJKVARN_COMPACT_DIRECT_SEL");
-        return e && atoi(e) != 0;
+        const char * c = getenv("GGML_SJKVARN_COMPACT");
+        const bool compact_mode1 = !c || !*c || strcmp(c, "1") == 0;
+        return compact_mode1 && e && atoi(e) != 0;
     }();
     const bool use_rows_t1 = compact_direct_sel && rows_mask && n_tokens == 1 && union_ids != nullptr &&
             n_kv % 256 == 0 && GGML_PAD(std::min<int64_t>(n_kv, n_sel), 256) < n_kv / 2;

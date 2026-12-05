@@ -35,7 +35,8 @@ EXTS = {'.c', '.cc', '.cpp', '.h', '.hpp', '.cu', '.cuh'}
 
 def table(root):
     txt = (root / 'common' / 'arch-defaults.cpp').read_text()
-    return json.loads(re.search(r'R"ARCHJSON\((.*?)\)ARCHJSON"', txt, re.S).group(1))
+    parts = re.findall(r'R"ARCHJSON\((.*?)\)ARCHJSON"', txt, re.S)
+    return json.loads(''.join(parts))
 
 
 def files(root):

@@ -38,7 +38,9 @@ using json = nlohmann::ordered_json;
 //   best            best config per card class for the gate: preset + extra args/env, the evidence and the file
 //   shape           layers (block_count - nextn_predict_layers) and embedding size of the model the row was measured on;
 //                   --preset auto refuses a file of the same architecture name with another shape (report: not used)
-static const char * k_arch_defaults_json = R"ARCHJSON(
+// Split across < 12 KB raw string chunks to stay well under MSVC's 16,380-byte literal limit (C2026).
+static const char * const k_arch_defaults_json_parts[] = {
+R"ARCHJSON(
 {
   "version": "2026-11-27.1",
   "protocol": {"chat": true, "temp": 1.0, "npred": 5120, "fill": 100000, "seeds": 6, "order": "ABBA",
@@ -147,6 +149,8 @@ static const char * k_arch_defaults_json = R"ARCHJSON(
                   "evidence": "V07 small-card presets (LSA + MTP)"}
       }
     },
+)ARCHJSON",
+R"ARCHJSON(
     {
       "name": "Qwen3.8 Flash-Next",
       "arch": ["qwen35moe"],
@@ -197,8 +201,9 @@ static const char * k_arch_defaults_json = R"ARCHJSON(
         {"env": "GGML_CUDA_VGEMV_EXP",                "value": "1",    "why": "expanded vector GEMV"},
         {"env": "GGML_CUDA_Q4P_MU",                   "value": "1",    "why": "Q4P multi-use decode path"},
         {"env": "GGML_CUDA_Q4_QSA_TOPK_SPLIT",        "value": "1",    "why": "two-stage split top-K QSA indexer"},
-        {"env": "GGML_CUDA_Q4_SJKVARN_COMPACT",       "value": "1",    "why": "compact 4-bit sparse SJ-KVaRN FA for gqa=8"},
-        {"env": "GGML_CUDA_Q4_SJKVARN_COMPACT_PACKED","value": "1",    "why": "direct 1-bit packed mask scan in compact SJ-KVaRN FA"},
+        {"env": "GGML_CUDA_Q4_SJKVARN_COMPACT",             "value": "1",    "why": "compact 4-bit sparse SJ-KVaRN FA for gqa=8"},
+        {"env": "GGML_CUDA_Q4_SJKVARN_COMPACT_PACKED",      "value": "1",    "why": "direct 1-bit packed mask scan in compact SJ-KVaRN FA"},
+        {"env": "GGML_CUDA_Q4_SJKVARN_COMPACT_FAST_GATHER", "value": "1",    "why": "vectorized fragment K/V gather + live_count[1] early-out in compact SJ-KVaRN FA"},
         {"env": "LLAMA_Q4S_WIN",                      "value": "1",    "single_slot": true, "why": "single-split MTP draft/verify window + SELFCOMMIT (-np 1 only)"},
         {"env": "LLAMA_TOPK_PLAIN",                   "value": "0",    "why": "keep plain no-draft decode fast under LLAMA_Q4S_WIN=1"},
         {"env": "LLAMA_NK_KV_PAD",                    "value": "4096", "single_slot": true, "why": "coarser deep-context n_kv padding step (-np 1 only; preserves Q4P_MU guard on multi-slot)"},
@@ -218,6 +223,7 @@ static const char * k_arch_defaults_json = R"ARCHJSON(
         {"env": "LLAMA_SPEC_COPY_FIRST_COOL",         "value": "2",    "single_slot": true, "why": "copy-first cooldown rounds after poor span (-np 1 only)"}
       ],
       "watch": [
+        {"env": "GGML_CUDA_Q4_SJKVARN_COMPACT_DIRECT_SEL", "why": "direct-sel O(K*T) compact union (opt-in; faster at 512K-1M, slower than 50-CTA bitset scan at 100K)"},
         {"env": "GGML_CUDA_AI4_ID_TOKEN_FIRST", "why": "BC-251: gate and up expert matmuls share one activation quantize (_VIEW, _WIDE extend it); exact, gate pending"},
         {"env": "LLAMA_MOE_COPY_DENSE",         "why": "GS12: bridge short gaps in routed expert uploads with one dense copy; exact, gate pending"}
       ],
@@ -229,7 +235,8 @@ static const char * k_arch_defaults_json = R"ARCHJSON(
     }
   ]
 }
-)ARCHJSON";
+)ARCHJSON"
+};
 
 bool common_arch_defaults_enabled() {
     static const bool on = [] {
@@ -242,7 +249,11 @@ bool common_arch_defaults_enabled() {
 static const json & arch_table() {
     static const json t = [] {
         try {
-            return json::parse(k_arch_defaults_json);
+            std::string raw;
+            for (const char * part : k_arch_defaults_json_parts) {
+                raw += part;
+            }
+            return json::parse(raw);
         } catch (const std::exception & e) {
             LOG_ERR("arch-defaults: table does not parse: %s\n", e.what());
             return json::object();

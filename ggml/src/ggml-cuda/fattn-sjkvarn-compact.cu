@@ -431,6 +431,7 @@ static __global__ void __launch_bounds__(256, 1) fattn_sj_compact_direct_sel(
                     base_pos = (int) my_hist[bin];
                     my_hist[bin] = (uint16_t) (base_pos + __popc(peers));
                 }
+                __syncwarp(0xFFFFFFFFu);
                 base_pos = __shfl_sync(0xFFFFFFFFu, base_pos, leader);
                 if (in) {
                     alt[base_pos + rank_in_bin] = kv;
@@ -800,7 +801,8 @@ static bool sj_kvarn_compact_direct_sel_rows_meta_ok(const ggml_tensor * dst, si
         return false;
     }
     const int64_t queries = dst->src[0]->ne[1];
-    if (queries < 1 || queries > 5) {
+    const int64_t positions = ggml_get_op_params_i32(dst, 6);
+    if (queries < 1 || queries > 5 || positions <= 0 || positions > (1 << 20)) {
         return false;
     }
     if (rows->type != GGML_TYPE_I32 || rows->nb[0] != sizeof(int32_t) ||
@@ -1244,11 +1246,10 @@ bool ggml_cuda_flash_attn_ext_sj_kvarn_compact(ggml_backend_cuda_context & ctx, 
     const char * body_ptr = ggml_cuda_qsa_resident_body(dst->src[5]);
     // Verify 8-byte alignment of sealed record metadata (layout::bytes=35072, k_scale=32768, k_zero=33280, v_ch=34048)
     // before issuing 64-bit uint2 loads in fattn_sj_compact_gather_fast.
+    const auto sj_lay = ggml_sj_kvarn::make_layout(256, 128, 4, 4);
     const bool fast_gather_aligned = ((uintptr_t) body_ptr & 7u) == 0 &&
-            (ggml_sj_kvarn::make_layout(256, 128, 4, 4).bytes % 8u) == 0 &&
-            (ggml_sj_kvarn::make_layout(256, 128, 4, 4).k_scale % 8u) == 0 &&
-            (ggml_sj_kvarn::make_layout(256, 128, 4, 4).k_zero % 8u) == 0 &&
-            (ggml_sj_kvarn::make_layout(256, 128, 4, 4).v_ch % 4u) == 0;
+            (sj_lay.bytes % 8u) == 0 && (sj_lay.k_scale % 8u) == 0 &&
+            (sj_lay.k_zero % 8u) == 0 && (sj_lay.v_ch % 4u) == 0;
     if (fast_gather_mode > 0 && fast_gather_aligned) {
         fattn_sj_compact_gather_fast<<<dim3((capacity + 3)/4, hkv), dim3(32, 4), 0, ctx.stream()>>>(
             (const char *) K->data, (const char *) V->data, body_ptr, (const int32_t *) dst->src[6]->data,
