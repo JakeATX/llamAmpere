@@ -2109,6 +2109,24 @@ static void test(void) {
         assert(kv_stream_disabled_params.kv_stream_arena_mib == 0);
     }
 
+    {
+        printf("test-arg-parser: test KVNP --kv-gpu-tokens default with several sequences\n\n");
+        auto conv = [&](std::vector<std::string> a, int np, bool unified) {
+            common_params p;
+            assert(true == common_params_parse(a.size(), list_str_to_char(a).data(), p, LLAMA_EXAMPLE_COMMON));
+            p.n_parallel = np; p.kv_unified = unified;
+            return common_context_params_to_llama(p).kv_gpu_tokens;
+        };
+        const std::vector<std::string> sj = {"binary_name", "-m", "model.gguf", "-ctk", "sjkvarn4", "-ctv", "sjkvarn4"};
+        std::vector<std::string> sj_x = sj; sj_x.push_back("--kv-gpu-tokens"); sj_x.push_back("32768");
+        assert(conv(sj, 1, false) == 32768);   // one sequence: default unchanged
+        assert(conv(sj, 2, false) == 0);       // -np 2
+        assert(conv(sj, 2, true)  == 0);       // -np 2 --kv-unified (SJ-KVaRN keeps one stream per sequence)
+        assert(conv(sj, 4, true)  == 0);       // server -np auto = 4 slots + unified
+        assert(conv(sj_x, 2, false) == 32768); // explicit value kept (the kv cache still reports the error)
+        assert(conv(sj_x, 1, false) == 32768);
+    }
+
     printf("test-arg-parser: test download functions\n\n");
     const char * GOOD_URL = "http://ggml.ai/";
     const char * BAD_URL  = "http://ggml.ai/404";
