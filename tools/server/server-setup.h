@@ -83,6 +83,9 @@ static void server_setup_report(const common_params & params, llama_context * ct
     }
     if (cache_status < 0) {
         warn("expert cache status is unavailable from this backend");
+    } else if (!cache_on && params.moe_cache.mode == COMMON_MOE_CACHE_MODE_OFF) {
+        // fork (REL0806 item 7): the fit turned the cache off (e.g. partial expert placement), so no pool is expected
+        SRV_INF("%s", "[FNGUARD] expert cache off (set by the fit or --moe-cache off)\n");
     } else if (!cache_on) {
         warn("expert cache has no allocated GPU pool; use --moe-cache on and enable warmup (auto may allocate nothing)");
     }
