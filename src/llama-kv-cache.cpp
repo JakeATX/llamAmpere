@@ -2896,6 +2896,9 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
     return updated;
 }
 
+// fork: keep M-RoPE embedding rows distinct from text tokens that share their PLE token ID.
+static constexpr llama_token sj_kvarn_ple_embd_marker = LLAMA_TOKEN_NULL - 1;
+
 llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch, bool cont) const {
 
     if (debug > 0) {
@@ -3017,7 +3020,11 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
             // A ubatch that does not continue its sequence (for example tokens of a slot the server purged after building the batch) fails the slot search (decode returns 1).
             const uint32_t c_next = cells.used_max_p1();
             llama_pos p_prev    = cells.seq_pos_max(seq_id); // -1 for an empty sequence
-            bool      prev_embd = c_next > 0 && ubatch.is_pos_2d() && cells.ext_get(c_next - 1).tok == LLAMA_TOKEN_NULL;
+            bool prev_embd = false;
+            if (c_next > 0 && ubatch.is_pos_2d()) {
+                const llama_token tok = cells.ext_get(c_next - 1).tok;
+                prev_embd = tok == LLAMA_TOKEN_NULL || tok == sj_kvarn_ple_embd_marker;
+            }
             const tree1seq_state * tr = nullptr;
             if (!tree1.empty()) {
                 const auto tit = tree1.find(seq_id);
@@ -3217,7 +3224,8 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
                 } else if (hparams.ple_n_heads > 0) {
                     // embd batch (multimodal input) has no token ids, need to pad it with the correct ID for PLE layers
                     // TODO @ngxson : check if we can do the same as gemma 3n / gemma 4
-                    ext.tok = hparams.ple_embd_token;
+                    ext.tok = sj_kvarn.enabled() && !sj_kvarn_swa && !sj_kvarn.draft && ubatch.is_pos_2d()
+                        ? sj_kvarn_ple_embd_marker : hparams.ple_embd_token;
                 }
 
                 cells.ext_set(idx, ext);
@@ -6939,7 +6947,8 @@ void llama_kv_cache::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, st
                 continue;
             }
 
-            res[i*n + j] = v_cells[seq_to_stream[seq_id]].seq_pos_tok_le(seq_id, p);
+            const llama_token tok = v_cells[seq_to_stream[seq_id]].seq_pos_tok_le(seq_id, p);
+            res[i*n + j] = tok == sj_kvarn_ple_embd_marker ? hparams.ple_embd_token : tok;
         }
     }
 }
