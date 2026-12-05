@@ -831,7 +831,8 @@ static void test_syrk_and_moe_math(bool cpu_only) {
             for (size_t i = 0; i < n_tri; ++i) {
                 max_rel = std::max(max_rel, std::abs(H_cpu[i] - H_gpu_tiled[i]) / std::max(1.0, std::abs(H_cpu[i])));
             }
-            AMP_CHECK(max_rel < 1e-5, "gpu tiled syrk matches cpu fp64 (< 1e-5)");
+            // cuBLAS SGEMM runs in FP32 while CPU ref accumulates in FP64 (with 25x outlier channels, ~2e-5 is expected FP32 precision).
+            AMP_CHECK(max_rel < 1e-4, "gpu tiled syrk matches cpu fp64 (< 1e-4)");
 
             std::vector<double> m_diag_gpu((size_t) Em * (size_t) Km, 0.0);
             std::vector<uint64_t> m_cnt_gpu((size_t) Em, 0u);
